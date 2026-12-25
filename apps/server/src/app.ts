@@ -551,7 +551,8 @@ export async function createApp(options: AppOptions): Promise<App> {
     const methods = auth.signInMethods(passwordMode, 'client')
     // One real provider and no local password / development login: go straight to it.
     if (methods.length === 1 && methods[0] !== undefined && methods[0].id !== 'dev' && methods[0].id !== 'password') { redirect(res, await auth.redirectTo(methods[0].id, flow)); return }
-    sendHtml(res, 200, signInPage({ organization: tenant.name, flowId: flow.id, methods, devLogin: config.devLogin, passwordLogin, audience: 'client', lang, host: host() }))
+    const branding = tenantBranding(tenant)
+    sendHtml(res, 200, signInPage({ organization: tenant.name, ...branding !== undefined && { branding }, flowId: flow.id, methods, devLogin: config.devLogin, passwordLogin, audience: 'client', lang, host: host() }))
   })
 
   router.get('/v1/auth/start/:idp', async ({ res, url, params }) => {
@@ -591,10 +592,12 @@ export async function createApp(options: AppOptions): Promise<App> {
     const lang = requestLang(ctx.req, ctx.url)
     if (result.kind === 'retry') {
       const tenant = await store.tenant()
+      const branding = tenantBranding(tenant)
       const passwordMode = passwordLoginModeOf(tenant)
       const passwordLogin = result.flow.kind === 'console' ? passwordMode !== 'off' : passwordMode === 'all'
       sendHtml(ctx.res, 401, signInPage({
         organization: tenant.name,
+        ...branding !== undefined && { branding },
         flowId: result.flow.id,
         methods: auth.signInMethods(passwordMode, result.flow.kind),
         devLogin: config.devLogin,
@@ -608,9 +611,11 @@ export async function createApp(options: AppOptions): Promise<App> {
       return
     }
     if (result.kind === 'must_change_password') {
+      const branding = tenantBranding(await store.tenant())
       sendHtml(ctx.res, 200, changePasswordPage({
         flowId: result.flow.id,
         email: result.person.email ?? email,
+        ...branding !== undefined && { branding },
         lang,
         host: host(),
       }))
@@ -632,9 +637,11 @@ export async function createApp(options: AppOptions): Promise<App> {
     const result = await auth.completePasswordChange(flowId, newPassword, confirmPassword)
     if (result.kind === 'retry') {
       const lang = requestLang(ctx.req, ctx.url)
+      const branding = tenantBranding(await store.tenant())
       sendHtml(ctx.res, 400, changePasswordPage({
         flowId: result.flow.id,
         email: result.person.email ?? '',
+        ...branding !== undefined && { branding },
         lang,
         host: host(),
         errorMessage: passwordFormErrorText(lang, result.errorCode),
@@ -1469,7 +1476,8 @@ export async function createApp(options: AppOptions): Promise<App> {
       return
     }
     const preferredMethod = requestedIdp === 'password' || requestedIdp === 'dev' ? requestedIdp : undefined
-    sendHtml(res, 200, signInPage({ organization: tenant.name, flowId: flow.id, methods, devLogin: config.devLogin, passwordLogin, audience: 'console', lang, host: host(), ...preferredMethod !== undefined && { preferredMethod } }))
+    const branding = tenantBranding(tenant)
+    sendHtml(res, 200, signInPage({ organization: tenant.name, ...branding !== undefined && { branding }, flowId: flow.id, methods, devLogin: config.devLogin, passwordLogin, audience: 'console', lang, host: host(), ...preferredMethod !== undefined && { preferredMethod } }))
   })
 
   interface AdminCapabilities {
@@ -1911,7 +1919,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const { me: current, caps } = await requireConsoleSession(ctx)
     const count = async (sql: string): Promise<number> => Number((await db.get<{ n: number }>(sql, [store.tenantId]))?.n ?? 0)
     const isFull = caps.consoleScope === 'full'
-    const [payload, members, devices, profiles, kbPendingSubmissions] = await Promise.all([
+    const [payload, members, devices, profiles, kbPendingSubmissions, skillPendingSubmissions] = await Promise.all([
       adminMe(current, caps),
       isFull ? count("SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND status = 'active'") : Promise.resolve(0),
       isFull ? count("SELECT COUNT(*) AS n FROM devices WHERE tenant_id = $1 AND status = 'active'") : Promise.resolve(0),
@@ -1919,8 +1927,11 @@ export async function createApp(options: AppOptions): Promise<App> {
       current.role === 'secadmin'
         ? Promise.resolve(0)
         : knowledgeStore.pendingSubmissionCount(isFull ? undefined : caps.managedSpaceIds),
+      isFull && current.role !== 'secadmin'
+        ? count("SELECT COUNT(*) AS n FROM skill_submissions WHERE tenant_id = $1 AND status = 'pending'")
+        : Promise.resolve(0),
     ])
-    sendJson(ctx.res, 200, { me: payload, counts: { members, devices, profiles, kbPendingSubmissions } })
+    sendJson(ctx.res, 200, { me: payload, counts: { members, devices, profiles, kbPendingSubmissions, skillPendingSubmissions } })
   })
   router.patch('/admin/api/organization', async (ctx) => {
     const { me, caps } = await requireConsoleSession(ctx)

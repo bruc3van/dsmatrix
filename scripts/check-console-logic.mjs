@@ -1042,6 +1042,7 @@ console.log('✓ usage detail status filters include success and are validated b
   const cornerViolations = []
   const borderViolations = []
   const hoverViolations = []
+  const hasSelectorViolations = []
 
   const blockStack = []
   let pendingPrelude = ''
@@ -1071,6 +1072,9 @@ console.log('✓ usage detail status filters include success and are validated b
     }
     if (/1px solid var\(--dsw-alias-(?:border-|settings-card-stroke)/.test(stripped) || /inset 0 0 0 1px var\(--dsw-alias-(?:border-|settings-card-stroke)/.test(stripped)) {
       borderViolations.push(`L${idx + 1}: ${line.trim()}`)
+    }
+    if (/:has\(/.test(stripped)) {
+      hasSelectorViolations.push(`L${idx + 1}: ${line.trim()}`)
     }
     for (let c = 0; c < stripped.length; c += 1) {
       const ch = stripped[c]
@@ -1113,6 +1117,7 @@ console.log('✓ usage detail status filters include success and are validated b
   assert.deepEqual(cornerViolations, [], 'style.css circular/pill radii must pair with corner-shape: round:\n' + cornerViolations.join('\n'))
   assert.deepEqual(borderViolations, [], 'style.css neutral borders must use 0.5px:\n' + borderViolations.join('\n'))
   assert.deepEqual(hoverViolations, [], 'style.css :hover rules must be wrapped in @media (hover: hover):\n' + hoverViolations.join('\n'))
+  assert.deepEqual(hasSelectorViolations, [], 'style.css must use explicit state classes instead of :has():\n' + hasSelectorViolations.join('\n'))
 
   const rawSelects = []
   for (const name of readdirSync(consoleDir)) {

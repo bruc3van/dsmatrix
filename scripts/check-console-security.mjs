@@ -109,24 +109,32 @@ app.whenReady().then(() => {
   await page.getByRole('button', { name: '登录并开始初始化' }).click()
   await page.locator('.shell').waitFor()
 
-  // 1. Navigate to #/security and verify cloud & client sections
+  // 1. Navigate to #/security and verify 4 tabs (overview, dlp, client, governance)
   await page.locator('aside.sidebar nav a[href="#/security"]').click()
   await page.getByRole('heading', { name: '安全防护', exact: true }).waitFor()
+  await page.locator('.tabs a', { hasText: '概览与命中' }).waitFor()
+  await page.locator('.tabs a', { hasText: '云端防泄漏' }).click()
   await page.getByText('云端防泄漏（网关检测）', { exact: true }).waitFor()
-  await page.getByText('客户端默认安全规则', { exact: true }).waitFor()
 
-  // 2. Live DLP sample simulator
-  const simTextarea = page.getByPlaceholder('粘贴测试文本（如模拟密钥或连接串）以预览命中规则与脱敏结果，不会写入审计日志')
+  // 2. Live DLP sample simulator (inside drawer)
+  await page.getByRole('button', { name: '测试规则' }).click()
+  const simDialog = page.locator('dialog[open]')
+  await simDialog.waitFor()
+  const simTextarea = simDialog.getByPlaceholder('粘贴测试文本（如模拟密钥或连接串）以预览命中规则与脱敏结果，不会写入审计日志')
   await simTextarea.fill('AWS_ACCESS_KEY_ID=AKIAIOSFODNN7LIVEKEY')
-  await page.getByRole('button', { name: '模拟扫描测试' }).click()
-  await page.getByText(/命中 1 处敏感信息/).waitFor()
-  await page.getByText(/\[REDACTED:aws-access-key:[0-9a-f]{8}\]/).waitFor()
+  await simDialog.getByRole('button', { name: '模拟扫描测试' }).click()
+  await simDialog.getByText(/命中 1 处敏感信息/).waitFor()
+  await simDialog.getByText(/\[REDACTED:aws-access-key:[0-9a-f]{8}\]/).waitFor()
+  await simDialog.locator('.dialog-foot').getByRole('button', { name: '关闭' }).click()
+  await simDialog.waitFor({ state: 'hidden' })
 
   // 3. Toggle Cloud DLP on, set mode to 自动脱敏, switch default protection level to 严格, save and verify persistence across reload
   const gwEnableSwitch = page.getByRole('switch', { name: '启用云端防泄漏' })
   assert.equal(await gwEnableSwitch.getAttribute('aria-checked'), 'false')
   await gwEnableSwitch.click()
   await page.getByRole('group', { name: '默认处置方式' }).getByRole('button', { name: '自动脱敏' }).click()
+  await page.locator('.tabs a', { hasText: '客户端规则' }).click()
+  await page.getByText('客户端默认安全规则', { exact: true }).waitFor()
   await page.getByRole('group', { name: '默认防护级别' }).getByRole('button', { name: '严格' }).click()
   assert.equal(
     await page.getByRole('switch', { name: '禁止跳过安全确认' }).getAttribute('aria-checked'),
@@ -138,11 +146,12 @@ app.whenReady().then(() => {
     'true',
     'switching profile tier to strict must sync client DLP action to block',
   )
-  await page.locator('.page-head').getByRole('button', { name: '保存安全策略' }).click()
+  await page.locator('.savebar').getByRole('button', { name: '保存安全策略' }).click()
   await page.getByText('安全策略已保存并生效').waitFor()
 
   await page.reload()
   await page.getByRole('heading', { name: '安全防护', exact: true }).waitFor()
+  await page.locator('.tabs a', { hasText: '云端防泄漏' }).click()
   assert.equal(
     await page.getByRole('switch', { name: '启用云端防泄漏' }).getAttribute('aria-checked'),
     'true',
@@ -153,6 +162,7 @@ app.whenReady().then(() => {
     'true',
     'Gateway DLP mode must persist across reload',
   )
+  await page.locator('.tabs a', { hasText: '客户端规则' }).click()
   assert.equal(
     await page.getByRole('group', { name: '默认防护级别' }).getByRole('button', { name: '严格' }).getAttribute('aria-pressed'),
     'true',
@@ -169,9 +179,14 @@ app.whenReady().then(() => {
     'Strict tier client DLP action must persist across reload',
   )
 
-  // 4. Effective member policy inspector
-  await page.getByRole('button', { name: '查询生效规则' }).click()
-  await page.getByText('生效来源层级', { exact: true }).waitFor()
+  // 4. Effective member policy inspector drawer (auto-loads first active member Alice Member)
+  await page.locator('.page-head').getByRole('button', { name: '成员策略排查' }).click()
+  const inspectDialog = page.locator('dialog[open]')
+  await inspectDialog.waitFor()
+  await inspectDialog.locator('.org-filter-trigger', { hasText: 'Alice Member' }).waitFor()
+  await inspectDialog.getByText('生效来源层级', { exact: true }).waitFor()
+  await inspectDialog.locator('.dialog-foot').getByRole('button', { name: '关闭' }).click()
+  await inspectDialog.waitFor({ state: 'hidden' })
 
   // 5. Profile editor quick templates & offline Python warning callout
   await page.evaluate((id) => { location.hash = '#/profiles/' + id + '/tools' }, profileId)
@@ -219,18 +234,21 @@ app.whenReady().then(() => {
 
   // sysadmin: read-only
   await signInAs('sys@sec.example')
-  await page.getByText('当前角色仅可只读查看安全策略与统计；修改策略或轮换密钥需由安全保密管理员执行。').waitFor()
+  await page.getByText('当前角色仅可只读查看安全策略与统计；修改策略、治理开关或轮换密钥需由安全保密管理员执行').waitFor()
+  await page.locator('.tabs a', { hasText: '云端防泄漏' }).click()
   assert.equal(await page.getByRole('switch', { name: '启用云端防泄漏' }).isDisabled(), true, 'sysadmin cannot toggle gateway DLP')
   assert.equal(await page.getByRole('button', { name: '轮换脱敏指纹密钥' }).count(), 0, 'sysadmin cannot see rotate key button')
 
-  // auditor: read-only + sees 7-day DLP stats panel
+  // auditor: read-only + sees 7-day DLP stats panel on overview tab
   await signInAs('aud@sec.example')
-  await page.getByText('当前角色仅可只读查看安全策略与统计；修改策略或轮换密钥需由安全保密管理员执行。').waitFor()
+  await page.getByText('当前角色仅可只读查看安全策略与统计；修改策略、治理开关或轮换密钥需由安全保密管理员执行').waitFor()
   await page.getByText('近 7 天网关防泄漏命中统计', { exact: true }).waitFor()
+  await page.locator('.tabs a', { hasText: '云端防泄漏' }).click()
   assert.equal(await page.getByRole('switch', { name: '启用云端防泄漏' }).isDisabled(), true, 'auditor cannot toggle gateway DLP')
 
-  // secadmin: full edit + rotate key button visible
+  // secadmin: full edit + rotate key button visible on Cloud DLP tab
   await signInAs('sec@sec.example')
+  await page.locator('.tabs a', { hasText: '云端防泄漏' }).click()
   assert.equal(await page.getByRole('switch', { name: '启用云端防泄漏' }).isDisabled(), false, 'secadmin can toggle gateway DLP')
   await page.getByRole('button', { name: '轮换脱敏指纹密钥' }).waitFor()
 

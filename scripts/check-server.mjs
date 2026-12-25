@@ -144,7 +144,7 @@ try {
   assert.equal((await admin('GET', '/admin/api/me')).body.organization.name, 'Acme')
   const initialNavigation = (await admin('GET', '/admin/api/navigation')).body
   assert.equal(initialNavigation.me.organization.name, 'Acme')
-  assert.deepEqual(initialNavigation.counts, { members: 0, devices: 0, profiles: 0, kbPendingSubmissions: 0 })
+  assert.deepEqual(initialNavigation.counts, { members: 0, devices: 0, profiles: 0, kbPendingSubmissions: 0, skillPendingSubmissions: 0 })
 
   for (const issuer of ['http://idp.acme.example', 'https://idp.acme.example/?x=1', 'https://idp.acme.example/#x', 'https://user:pass@idp.acme.example', 'ftp://idp.acme.example']) {
     const answer = await admin('PUT', '/admin/api/identity/oidc', { issuer, clientId: 'dsmatrix-console' })
@@ -212,7 +212,7 @@ try {
   await admin('POST', '/admin/api/bindings', { profileId: company.id, targetType: 'tenant' })
   await admin('POST', '/admin/api/bindings', { profileId: financeProfile.id, targetType: 'department', targetId: finance.id })
   const populatedNavigation = (await admin('GET', '/admin/api/navigation')).body
-  assert.deepEqual(populatedNavigation.counts, { members: 3, devices: 0, profiles: 3, kbPendingSubmissions: 0 }, 'navigation counts active rows without downloading them')
+  assert.deepEqual(populatedNavigation.counts, { members: 3, devices: 0, profiles: 3, kbPendingSubmissions: 0, skillPendingSubmissions: 0 }, 'navigation counts active rows without downloading them')
   // The console's list pages need every profile's current spec; the list
   // endpoint carries it so they do not fetch each profile in turn.
   const listed = (await admin('GET', '/admin/api/profiles')).body

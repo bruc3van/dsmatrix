@@ -3,8 +3,9 @@ import { deviceDrawer } from './page-devices.js'
 import { assignTargetProfilesDialog, createProfileResolver, effectiveProfilesForUser, toolLabel } from './page-profiles.js'
 import { t, tf } from './i18n.js'
 import { actionLabel, actionTone, api, DEVICE_STATE, deviceState, ROLE_LABEL } from './api.js'
+import { renderEffectiveSecuritySummary } from './page-security.js'
 import {
-  absolute, badge, busy, button, callout, confirmAction, copyButton, empty, field, h, icon, initials, openDialog, orgDisplayName, pageHead, panel, relative, searchBox, select, setFieldError,
+  absolute, auditEventDrawer, badge, busy, button, callout, confirmAction, copyButton, empty, field, h, icon, initials, openDialog, orgDisplayName, pageHead, panel, relative, searchBox, select, setFieldError,
   skeletonList, table, tabs, timeCell, toast,
 } from './ui.js'
 import { buildOrgTree, openFloatingMenu, orgTreePicker } from './org-tree.js'
@@ -472,9 +473,7 @@ export async function renderList(ctx) {
   const sidebar = h('aside', { class: 'org-sidebar' },
     h('div', { class: 'org-sidebar-head' },
       icon('building'),
-      h('span', { class: 'org-sidebar-title', 'data-tooltip': orgDisplayName(ctx.me.organization.name) }, orgDisplayName(ctx.me.organization.name)),
-      writable && h('div', { class: 'org-sidebar-actions' },
-        button('', { kind: 'ghost icon-only small', iconName: 'edit', title: t('前往品牌与个性化修改组织名称'), onclick: () => ctx.editOrganization() }))),
+      h('span', { class: 'org-sidebar-title', 'data-tooltip': orgDisplayName(ctx.me.organization.name) }, orgDisplayName(ctx.me.organization.name))),
     departments.length > 6 && h('div', { class: 'org-sidebar-search' },
       searchBox(t('搜索部门或成员'), value => {
         if (treeSearchTimer !== null) clearTimeout(treeSearchTimer)
@@ -495,9 +494,9 @@ export async function renderList(ctx) {
     tableHost,
     pagerHost)
 
-  ctx.render([{ label: t('成员与组织') }], [
+  ctx.render([{ label: t('成员与身份') }], [
     pageHead({
-      title: t('成员与组织'),
+      title: t('成员与身份'),
       actions: (writable || ctx.canManageSecurity()) ? [
         button(t('导入 CSV'), { iconName: 'upload', onclick: () => importDialog(ctx, users, path) }),
         button(t('添加成员'), { kind: 'primary', iconName: 'plus', onclick: () => memberDialog(ctx, departments, path, undefined, selectedNode.type === 'department' ? selectedNode.id : '') }),
@@ -1171,11 +1170,12 @@ export async function renderDetail(ctx, id, tab = 'config') {
     ? t('不能停用自己的账号')
     : (lastThreeRoleReason || t('组织至少需要保留一位在职管理员'))
   const isDirect = ctx.me.gateway === 'direct'
-  const validTabs = ['config', 'devices', ...(isDirect ? ['usage'] : []), 'activity']
+  const validTabs = ['config', 'security', 'devices', ...(isDirect ? ['usage'] : []), ...(ctx.canViewAudit() ? ['activity'] : [])]
   let currentTab = validTabs.includes(tab) ? tab : 'config'
   const scope = '#/members/' + encodeURIComponent(id)
 
   const preview = h('div', {}, skeletonList(3))
+  const securityHost = h('div', {}, skeletonList(3))
   const usageHost = h('div', {}, skeletonList(3))
   const usageStatValue = h('span', {}, '…')
   const usageStatSub = h('span', {}, t('正在读取…'))
@@ -1270,16 +1270,35 @@ export async function renderDetail(ctx, id, tab = 'config') {
 
   const tabItems = [
     { id: 'config', label: t('策略与配置'), href: scope },
+    { id: 'security', label: t('安全策略'), href: scope + '/security' },
     { id: 'devices', label: t('设备'), href: scope + '/devices', count: mine.length },
     ...(isDirect ? [{ id: 'usage', label: t('用量与额度'), href: scope + '/usage' }] : []),
-    { id: 'activity', label: t('最近活动'), href: scope + '/activity', count: events.length },
+    ...(ctx.canViewAudit() ? [{ id: 'activity', label: t('最近活动'), href: scope + '/activity', count: events.length }] : []),
   ]
 
   const tabBarHost = h('div')
   const tabBodyHost = h('div')
   let desiredStatePromise
+  let securityPromise
   let usageDetailPromise
   let summaryPromise
+
+  const ensureSecurityEffective = () => {
+    if (securityPromise) return
+    securityPromise = api('GET', '/admin/api/security/effective/' + encodeURIComponent(id), undefined, reqOpts).then((data) => {
+      if (ctx.signal?.aborted) return
+      securityHost.replaceChildren(panel({
+        title: t('成员生效安全策略'),
+        description: t('结合租户默认规则、部门或成员覆盖与场景包配置后的最终生效结果'),
+        actions: [h('a', { class: 'btn small ghost', href: '#/security' }, t('前往安全防护'))],
+        body: renderEffectiveSecuritySummary(data),
+      }))
+    }, (error) => {
+      if (error?.name === 'AbortError' || ctx.signal?.aborted) return
+      securityPromise = undefined
+      securityHost.replaceChildren(callout('bad', error.message))
+    })
+  }
 
   const ensureDesiredState = () => {
     if (desiredStatePromise) return
@@ -1320,13 +1339,32 @@ export async function renderDetail(ctx, id, tab = 'config') {
 
   const activityPanel = panel({
     title: t('最近活动'),
+    actions: ctx.canViewAudit() ? [h('a', { class: 'btn small ghost', href: '#/audit' }, t('查看完整审计日志'))] : [],
     flush: true,
     body: events.length === 0
       ? empty({ iconName: 'history', title: t('暂无活动记录') })
-      : h('ul', { class: 'feed' }, events.slice(0, 30).map(event => h('li', {},
-        h('div', { class: 'feed-icon ' + actionTone(event.action) }, icon('history')),
-        h('div', { class: 'feed-text' }, actionLabel(event.action)),
-        h('div', { class: 'feed-time' }, relative(event.at))))),
+      : h('ul', { class: 'feed' }, events.slice(0, 30).map(event => h('li', {
+        class: 'clickable',
+        tabindex: '0',
+        onclick: () => auditEventDrawer(event, {
+          title: actionLabel(event.action),
+          actor: person.name,
+          targetLabel: event.target || '',
+          sourceLabel: event.source === 'client' ? t('客户端上报') : t('服务端记录'),
+          showAuditLink: ctx.canViewAudit(),
+        }),
+        onkeydown: (ev) => {
+          if (ev.key === 'Enter' || ev.key === ' ') {
+            ev.preventDefault()
+            ev.currentTarget.click()
+          }
+        },
+      },
+      h('div', { class: 'feed-icon ' + actionTone(event.action) }, icon('history')),
+      h('div', { class: 'feed-text' },
+        h('div', {}, actionLabel(event.action)),
+        event.target && h('div', { class: 'cell-sub mono' }, event.target)),
+      h('div', { class: 'feed-time' }, relative(event.at))))),
   })
 
   const configPanels = [
@@ -1370,7 +1408,10 @@ export async function renderDetail(ctx, id, tab = 'config') {
   ]
 
   const renderTabBody = (targetTab) => {
-    if (targetTab === 'devices') tabBodyHost.replaceChildren(devicesPanel)
+    if (targetTab === 'security') {
+      tabBodyHost.replaceChildren(securityHost)
+      ensureSecurityEffective()
+    } else if (targetTab === 'devices') tabBodyHost.replaceChildren(devicesPanel)
     else if (targetTab === 'usage') {
       tabBodyHost.replaceChildren(usageHost)
       ensureUsageDetail()
@@ -1403,7 +1444,7 @@ export async function renderDetail(ctx, id, tab = 'config') {
   })
   tabBarHost.replaceChildren(tabsNav)
 
-  ctx.render([{ label: t('成员与组织'), href: '#/members' }, { label: person.name }], [
+  ctx.render([{ label: t('成员与身份'), href: '#/members' }, { label: person.name }], [
     person.status !== 'active' ? callout('warn', t('该成员已停用，无法登录且访问密钥已吊销')) : null,
     hero,
     tabBarHost,

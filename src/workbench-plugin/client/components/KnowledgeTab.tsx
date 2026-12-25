@@ -1784,7 +1784,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
 
       {previewOpen && (
         <div
-          className="dsh_wb_modalBackdrop"
+          className="dsh_wb_modalBackdrop is-drawer"
           role="presentation"
           onClick={closePreview}
         >
@@ -1794,7 +1794,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
             role="dialog"
             aria-modal="true"
             aria-labelledby="dsh-wb-kb-preview-title"
-            className="dsh_wb_modalCard dsh_wb_kb_modal"
+            className="dsh_wb_modalCard dsh_wb_drawerCard dsh_wb_kb_modal"
             onClick={(e) => { e.stopPropagation() }}
           >
             <div className="dsh_wb_modalHeader dsh_wb_kb_modalHead">
@@ -2019,7 +2019,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
 
       {sharersDialog !== null && (
         <div className="dsh_wb_modalBackdrop" role="presentation" onClick={() => { if (!dialogBusy) setSharersDialog(null) }}>
-          <div ref={manageModalRef} tabIndex={-1} role="dialog" aria-modal="true" className="dsh_wb_modalCard dsh_wb_kb_dialog" onClick={(e) => { e.stopPropagation() }}>
+          <div ref={manageModalRef} tabIndex={-1} role="dialog" aria-modal="true" className="dsh_wb_modalCard dsh_wb_kb_dialog is-wide" onClick={(e) => { e.stopPropagation() }}>
             <div className="dsh_wb_modalHeader dsh_wb_kb_modalHead">
               <div className="dsh_wb_kb_modalTitleWrap">
                 <h3 className="dsh_wb_modalTitle">{t('wb.kb.sharersModalTitle')}</h3>

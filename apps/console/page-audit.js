@@ -1,7 +1,8 @@
 import { t, tf } from './i18n.js'
 import { ACTION_GROUPS, actionLabel, actionTone, api, apiDownload } from './api.js'
 import { eventTargetText } from './page-overview.js'
-import { absolute, badge, busy, button, callout, empty, h, icon, openDialog, pageHead, panel, searchBox, select, table, tableRow, timeCell, toast } from './ui.js'
+import { orgTreePopover } from './org-tree.js'
+import { auditEventDrawer, badge, busy, button, callout, empty, h, icon, orgDisplayName, pageHead, panel, searchBox, select, table, tableRow, timeCell, toast } from './ui.js'
 
 const PAGE = 100
 const MAX_AUDIT_EVENTS = 2_000
@@ -230,6 +231,21 @@ export async function render(ctx) {
   }
   renderPresets()
 
+  const actorPicker = orgTreePopover({
+    orgName: orgDisplayName(ctx.me.organization.name),
+    departments,
+    users,
+    value: { type: 'tenant', id: '' },
+    allowTenant: true,
+    allowDepartment: false,
+    allowUser: true,
+    placeholder: t('全部人员'),
+    onSelect: (picked) => {
+      filters.actor = picked?.type === 'user' ? picked.id : ''
+      void load()
+    },
+  })
+
   ctx.render([{ label: t('审计日志') }], [
     pageHead({
       title: t('审计日志'),
@@ -246,9 +262,6 @@ export async function render(ctx) {
             clearTimeout(searchTimer)
             searchTimer = setTimeout(() => { void load() }, 250)
           }),
-          actionSelectNode,
-          select([['', t('全部人员')], ...users.map(user => [user.id, user.name])], '', value => { filters.actor = value; void load() }, t('操作人')),
-          select([['', t('全部来源')], ['server', t('服务端')], ['client', t('客户端')]], '', value => { filters.source = value; void load() }, t('来源')),
           select([['1', t('最近 24 小时')], ['7', t('最近 7 天')], ['30', t('最近 30 天')], ['custom', t('自定义日期')], ['', t('全部时间')]], '30', value => {
             filters.days = value
             customRangeHost.classList.toggle('hidden', value !== 'custom')
@@ -257,6 +270,10 @@ export async function render(ctx) {
           customRangeHost,
           h('span', { class: 'spacer' }),
           result),
+        h('div', { class: 'toolbar toolbar-secondary' },
+          actionSelectNode,
+          actorPicker,
+          select([['', t('全部来源')], ['server', t('服务端')], ['client', t('客户端')]], '', value => { filters.source = value; void load() }, t('来源'))),
         tableHost,
       ],
       foot: more,
@@ -266,25 +283,11 @@ export async function render(ctx) {
 }
 
 function detail(event, actor, targetText = '') {
-  return openDialog({
+  return auditEventDrawer(event, {
     title: actionLabel(event.action),
-    drawer: true,
-    build: (close) => ({
-      body: [
-        h('dl', { class: 'props' },
-          h('dt', {}, t('时间')), h('dd', {}, absolute(event.at)),
-          h('dt', {}, t('操作人')), h('dd', {}, actor),
-          h('dt', {}, t('对象')), h('dd', { 'data-tooltip': event.target || null }, targetText || event.target || '—'),
-          h('dt', {}, t('来源')), h('dd', {}, event.source === 'client' ? t('客户端上报') : t('服务端记录')),
-          h('dt', {}, t('序号')), h('dd', { class: 'num' }, '#' + event.seq)),
-        h('details', { class: 'details-box' },
-          h('summary', {}, t('技术明细')),
-          h('dl', { class: 'props state-tech-props' },
-            h('dt', {}, t('动作标识')), h('dd', { class: 'mono' }, event.action),
-            h('dt', {}, t('链式哈希')), h('dd', { class: 'mono faint' }, event.hash)),
-          event.detail !== undefined && h('pre', { class: 'code' }, JSON.stringify(event.detail, null, 2))),
-      ],
-      actions: [button(t('关闭'), { onclick: () => close() })],
-    }),
+    actor,
+    targetLabel: targetText || event.target || '—',
+    sourceLabel: event.source === 'client' ? t('客户端上报') : t('服务端记录'),
+    showAuditLink: false,
   })
 }

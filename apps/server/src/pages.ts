@@ -35,29 +35,37 @@ const MARK = '<span class="tile tile-app" aria-hidden="true"><svg viewBox="0 0 5
 const LOCK = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>'
 const ALERT = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8v5m0 3.2v.3M10.3 3.9 2.6 17.5A2 2 0 0 0 4.3 20.5h15.4a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>'
 
-const STYLE = ':root{color-scheme:light dark;--dsw-font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei","Helvetica Neue",Helvetica,Arial,sans-serif;'
+const SHARED_TOKENS_CSS = ':root{color-scheme:light dark;--dsw-font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei","Helvetica Neue",Helvetica,Arial,sans-serif;'
+  + '--ds-font-family-code:"SF Mono","JetBrains Mono","Fira Code",Consolas,"Liberation Mono",Menlo,Courier,"PingFang SC","Microsoft YaHei";'
   + '--ds-ease-in-out:cubic-bezier(0.4,0,0.2,1);--ds-transition-duration-fast:0.1s;'
-  + '--dsw-radius-sm:8px;--dsw-radius-md:12px;--dsw-radius-xl:20px;'
+  + '--dsw-radius-sm:8px;--dsw-radius-md:12px;--dsw-radius-lg:16px;--dsw-radius-xl:20px;--dsw-focus-ring-width:2px;'
   + '--dsw-alias-label-primary:rgb(15,17,21);--dsw-alias-label-secondary:rgb(97,102,107);--dsw-alias-label-tertiary:rgb(129,133,140);--dsw-alias-label-caption:rgb(173,178,184);'
   + '--dsw-alias-label-primary-foreground:#fff;--dsw-alias-bg-base:#fff;--dsw-alias-bg-layer-1:#fff;--dsw-alias-bg-layer-2:#fff;'
-  + '--dsw-alias-bg-module-platform:rgb(245,246,247);--dsw-alias-border-l2:rgba(0,0,0,.1);--dsw-alias-border-l3:rgba(0,0,0,.12);--dsw-alias-border-l4:rgba(0,0,0,.16);'
+  + '--dsw-alias-bg-module-platform:rgb(245,246,247);--dsw-alias-markdown-code-block:rgb(249,250,251);'
+  + '--dsw-alias-border-l2:rgba(0,0,0,.1);--dsw-alias-border-l3:rgba(0,0,0,.12);--dsw-alias-border-l4:rgba(0,0,0,.16);'
   + '--dsw-alias-interactive-bg-hover:rgba(38,49,72,.06);--dsw-alias-interactive-bg-active:rgba(38,49,72,.1);--dsw-alias-interactive-bg-hover-danger:rgba(236,19,19,.05);'
-  + '--dsw-alias-brand-primary:rgb(15,17,21);--dsw-alias-button-primary-fill:var(--dsw-alias-brand-primary);--dsw-alias-button-primary-hover:rgb(67,69,74);'
-  + '--dsw-alias-state-business-primary:rgb(65,118,230);--dsw-alias-state-warn-primary:rgb(245,158,11);--dsw-alias-state-warn-label:rgb(221,134,41);--dsw-alias-state-warn-tertiary:rgb(254,245,231);--dsw-alias-state-error-primary:rgb(236,19,19)}'
+  + '--dsw-alias-brand-primary:rgb(15,17,21);--dsw-alias-button-primary-fill:var(--dsw-alias-brand-primary);--dsw-alias-button-primary-hover:rgb(67,69,74);--dsw-alias-button-elevated-fill:#fff;'
+  + '--dsw-alias-state-business-primary:rgb(65,118,230);--dsw-alias-state-warn-primary:rgb(245,158,11);--dsw-alias-state-warn-label:rgb(221,134,41);--dsw-alias-state-warn-tertiary:rgb(254,245,231);--dsw-alias-state-error-primary:rgb(236,19,19);'
+  + '--console-canvas:var(--dsw-alias-markdown-code-block);--console-surface:var(--dsw-alias-bg-layer-1);'
+  + '--console-ink-secondary:color-mix(in srgb,var(--dsw-alias-label-secondary) 72%,var(--dsw-alias-label-primary));--console-ink-muted:var(--dsw-alias-label-secondary)}'
   + '@media(prefers-color-scheme:dark){:root{--dsw-alias-label-primary:rgb(249,250,251);--dsw-alias-label-secondary:rgb(207,211,214);--dsw-alias-label-tertiary:rgb(173,178,184);--dsw-alias-label-caption:rgb(129,133,140);'
   + '--dsw-alias-label-primary-foreground:rgb(15,17,21);--dsw-alias-bg-base:rgb(21,21,23);--dsw-alias-bg-layer-1:rgb(35,35,36);--dsw-alias-bg-layer-2:rgb(44,44,46);'
-  + '--dsw-alias-bg-module-platform:rgb(53,54,56);--dsw-alias-border-l2:rgba(255,255,255,.12);--dsw-alias-border-l3:rgba(255,255,255,.16);--dsw-alias-border-l4:rgba(255,255,255,.2);'
+  + '--dsw-alias-bg-module-platform:rgb(53,54,56);--dsw-alias-markdown-code-block:rgb(27,27,28);'
+  + '--dsw-alias-border-l2:rgba(255,255,255,.12);--dsw-alias-border-l3:rgba(255,255,255,.16);--dsw-alias-border-l4:rgba(255,255,255,.2);'
   + '--dsw-alias-interactive-bg-hover:rgba(255,255,255,.08);--dsw-alias-interactive-bg-active:rgba(255,255,255,.14);--dsw-alias-interactive-bg-hover-danger:rgba(242,90,90,.15);'
-  + '--dsw-alias-brand-primary:rgb(249,250,251);--dsw-alias-button-primary-hover:rgb(235,238,242);'
+  + '--dsw-alias-brand-primary:rgb(249,250,251);--dsw-alias-button-primary-hover:rgb(235,238,242);--dsw-alias-button-elevated-fill:rgb(67,69,74);'
   + '--dsw-alias-state-business-primary:rgb(122,170,255);--dsw-alias-state-warn-tertiary:rgb(39,36,31);--dsw-alias-state-error-primary:rgb(242,90,90)}}'
   + '@supports (corner-shape:superellipse(1.5)){*,*::before,*::after{corner-shape:superellipse(1.5)}}'
+  + '@media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important}}'
+
+const STYLE = SHARED_TOKENS_CSS
   + '*{box-sizing:border-box;margin:0;padding:0}'
   + 'body{font-family:var(--dsw-font-family);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px 20px;-webkit-font-smoothing:antialiased}'
   + 'main{width:min(400px,100%);background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-xl);padding:28px 24px 24px}'
   + '.identity{display:flex;align-items:center;justify-content:center;gap:10px;margin-bottom:20px}'
-  + '.tile{width:40px;height:40px;border-radius:10px;display:grid;place-items:center;flex:none}'
-  + '.tile-app{background:var(--dsw-alias-brand-primary);color:var(--dsw-alias-label-primary-foreground);border:.5px solid var(--dsw-alias-border-l3)}.tile-app svg{width:26px;height:26px}'
-  + '.tile-alert{background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-state-warn-label);border:.5px solid var(--dsw-alias-border-l3)}.tile-alert svg{width:20px;height:20px}'
+  + '.tile{width:40px;height:40px;border-radius:var(--dsw-radius-md);display:grid;place-items:center;flex:none;overflow:hidden}'
+  + '.tile-app{background:var(--dsw-alias-brand-primary);color:var(--dsw-alias-label-primary-foreground);border:.5px solid var(--dsw-alias-border-l3)}.tile-app svg{width:26px;height:26px}.tile-app img{width:100%;height:100%;object-fit:cover;display:block}'
+  + '.tile-alert{background:var(--dsw-alias-bg-module-platform);color:color-mix(in srgb,var(--dsw-alias-state-warn-label) 55%,var(--dsw-alias-label-primary));border:.5px solid var(--dsw-alias-border-l3)}.tile-alert svg{width:20px;height:20px}'
   + 'h1{font-size:20px;line-height:28px;font-weight:500;text-align:center;overflow-wrap:anywhere}'
   + '.lead{margin-top:6px;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary);text-align:center}'
   + '.methods{margin-top:24px;display:grid;gap:8px}'
@@ -65,29 +73,29 @@ const STYLE = ':root{color-scheme:light dark;--dsw-font-family:-apple-system,Bli
   + '.button,button{display:flex;align-items:center;justify-content:center;width:100%;height:36px;padding:0 14px;border-radius:var(--dsw-radius-md);border:0;font:inherit;font-size:14px;line-height:22px;font-weight:500;text-decoration:none;cursor:pointer;background:var(--dsw-alias-button-primary-fill);color:var(--dsw-alias-label-primary-foreground);transition:background var(--ds-transition-duration-fast) var(--ds-ease-in-out),opacity var(--ds-transition-duration-fast) var(--ds-ease-in-out)}'
   + '@media(hover:hover){.button:hover,button:hover{background:var(--dsw-alias-button-primary-hover)}}'
   + '.button:active,button:active{opacity:.9}'
-  + '.button:focus-visible,button:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}'
+  + ':focus-visible:not(input,textarea,select){outline:var(--dsw-focus-ring-width) solid var(--dsw-alias-state-business-primary);outline-offset:2px}'
   + '.button.secondary,button.secondary{background:transparent;color:var(--dsw-alias-label-primary);font-weight:400;box-shadow:inset 0 0 0 .5px var(--dsw-alias-border-l3)}'
   + '@media(hover:hover){.button.secondary:hover,button.secondary:hover{background:var(--dsw-alias-interactive-bg-hover)}}'
   + '.button.secondary:active,button.secondary:active{background:var(--dsw-alias-interactive-bg-active);opacity:1}'
   + '.actions{margin-top:20px;display:grid;gap:8px}'
   + '.back-row{margin-top:16px;padding-top:14px;border-top:.5px solid var(--dsw-alias-border-l2);text-align:center}'
-  + '.back-link{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);text-decoration:none}'
+  + '.back-link{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);text-decoration:none;border-radius:var(--dsw-radius-sm);padding:2px 6px}'
   + '@media(hover:hover){.back-link:hover{color:var(--dsw-alias-label-primary);text-decoration:underline;text-decoration-style:dotted;text-underline-offset:3px}}'
-  + '.or{display:flex;align-items:center;gap:12px;margin:20px 0 14px;font-size:12px;color:var(--dsw-alias-label-caption)}.or::before,.or::after{content:"";flex:1;height:.5px;background:var(--dsw-alias-border-l2)}'
+  + '.or{display:flex;align-items:center;gap:12px;margin:20px 0 14px;font-size:12px;line-height:18px;color:var(--console-ink-muted)}.or::before,.or::after{content:"";flex:1;height:.5px;background:var(--dsw-alias-border-l2)}'
   + '.dev-head{display:flex;align-items:center;gap:8px;margin-bottom:10px;font-size:13px;line-height:20px;font-weight:500}'
   + 'form{display:grid;gap:10px}'
-  + 'input{width:100%;height:34px;padding:0 12px;border-radius:var(--dsw-radius-md);border:.5px solid var(--dsw-alias-border-l4);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:20px;outline:none;transition:border-color var(--ds-transition-duration-fast) var(--ds-ease-in-out)}'
-  + 'input:focus{border-color:var(--dsw-alias-state-business-primary)}'
+  + 'input{width:100%;height:36px;padding:0 12px;border-radius:var(--dsw-radius-md);border:.5px solid var(--dsw-alias-border-l4);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:20px;outline:none;transition:border-color var(--ds-transition-duration-fast) var(--ds-ease-in-out),box-shadow var(--ds-transition-duration-fast) var(--ds-ease-in-out)}'
+  + 'input:focus{border-color:var(--dsw-alias-state-business-primary);box-shadow:0 0 0 2px color-mix(in srgb,var(--dsw-alias-state-business-primary) 20%,transparent)}'
   + 'input::placeholder{color:var(--dsw-alias-label-tertiary)}'
-  + '@media(pointer:coarse){input{font-size:16px}}'
-  + '.help{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}'
-  + '.alert-error{margin-top:16px;padding:10px 12px;border-radius:var(--dsw-radius-md);border:.5px solid color-mix(in srgb,var(--dsw-alias-state-error-primary) 18%,transparent);background:var(--dsw-alias-interactive-bg-hover-danger);color:var(--dsw-alias-state-error-primary);font-size:12px;line-height:18px}'
+  + '@media(pointer:coarse){input{font-size:16px;line-height:22px}}'
+  + '.help{font-size:12px;line-height:18px;color:var(--console-ink-muted)}'
+  + '.alert-error{margin-top:16px;padding:10px 12px;border-radius:var(--dsw-radius-md);border:.5px solid color-mix(in srgb,var(--dsw-alias-state-error-primary) 18%,transparent);background:var(--dsw-alias-interactive-bg-hover-danger);color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 78%,var(--dsw-alias-label-primary));font-size:12px;line-height:18px}'
   + '.empty{margin-top:20px;padding:12px 14px;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-module-platform);font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary);text-align:center}'
   + '.alt-methods{margin-top:18px;border-top:.5px solid var(--dsw-alias-border-l2);padding-top:12px}'
-  + '.alt-methods summary{cursor:pointer;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);list-style:none;text-align:center}'
+  + '.alt-methods summary{cursor:pointer;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);list-style:none;text-align:center;border-radius:var(--dsw-radius-sm);padding:2px 6px}'
   + '.alt-methods summary::-webkit-details-marker{display:none}'
   + '.alt-methods[open] summary{margin-bottom:12px}'
-  + 'footer{display:flex;align-items:center;justify-content:center;gap:6px;margin-top:16px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary);text-align:center}footer svg{width:13px;height:13px;flex:none}'
+  + 'footer{display:flex;align-items:center;justify-content:center;gap:6px;margin-top:16px;font-size:12px;line-height:18px;color:var(--console-ink-muted);text-align:center}footer svg{width:13px;height:13px;flex:none}'
 
 const PILLAR_LAYERS = '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>'
 const PILLAR_FOLDER = '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>'
@@ -103,30 +111,11 @@ function osLogoSvg(os: 'macos' | 'windows' | 'linux'): string {
   return OS_LOGO_LINUX
 }
 
-const PORTAL_STYLE = ':root{color-scheme:light dark;--dsw-font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei","Helvetica Neue",Helvetica,Arial,sans-serif;'
-  + '--ds-font-family-code:"SF Mono","JetBrains Mono","Fira Code",Consolas,"Liberation Mono",Menlo,Courier,"PingFang SC","Microsoft YaHei";'
-  + '--ds-ease-in-out:cubic-bezier(0.4,0,0.2,1);--ds-transition-duration-fast:0.1s;'
-  + '--dsw-radius-sm:8px;--dsw-radius-md:12px;--dsw-radius-lg:16px;--dsw-radius-xl:20px;'
-  + '--dsw-alias-label-primary:rgb(15,17,21);--dsw-alias-label-secondary:rgb(97,102,107);--dsw-alias-label-tertiary:rgb(129,133,140);--dsw-alias-label-caption:rgb(173,178,184);'
-  + '--dsw-alias-label-primary-foreground:#fff;--dsw-alias-bg-base:#fff;--dsw-alias-bg-layer-1:#fff;--dsw-alias-bg-layer-2:#fff;'
-  + '--dsw-alias-bg-module-platform:rgb(245,246,247);--dsw-alias-markdown-code-block:rgb(249,250,251);'
-  + '--dsw-alias-border-l2:rgba(0,0,0,.1);--dsw-alias-border-l3:rgba(0,0,0,.12);--dsw-alias-border-l4:rgba(0,0,0,.16);'
-  + '--dsw-alias-interactive-bg-hover:rgba(38,49,72,.06);--dsw-alias-interactive-bg-active:rgba(38,49,72,.1);'
-  + '--dsw-alias-brand-primary:rgb(15,17,21);--dsw-alias-button-primary-fill:var(--dsw-alias-brand-primary);--dsw-alias-button-primary-hover:rgb(67,69,74);--dsw-alias-button-elevated-fill:#fff;'
-  + '--dsw-alias-state-business-primary:rgb(65,118,230);--dsw-alias-state-warn-label:rgb(221,134,41);'
-  + '--console-canvas:var(--dsw-alias-markdown-code-block);--console-surface:var(--dsw-alias-bg-layer-1);'
-  + '--console-ink-secondary:color-mix(in srgb,var(--dsw-alias-label-secondary) 72%,var(--dsw-alias-label-primary));--console-ink-muted:var(--dsw-alias-label-secondary)}'
-  + '@media(prefers-color-scheme:dark){:root{--dsw-alias-label-primary:rgb(249,250,251);--dsw-alias-label-secondary:rgb(207,211,214);--dsw-alias-label-tertiary:rgb(173,178,184);--dsw-alias-label-caption:rgb(129,133,140);'
-  + '--dsw-alias-label-primary-foreground:rgb(15,17,21);--dsw-alias-bg-base:rgb(21,21,23);--dsw-alias-bg-layer-1:rgb(35,35,36);--dsw-alias-bg-layer-2:rgb(44,44,46);'
-  + '--dsw-alias-bg-module-platform:rgb(53,54,56);--dsw-alias-markdown-code-block:rgb(27,27,28);'
-  + '--dsw-alias-border-l2:rgba(255,255,255,.12);--dsw-alias-border-l3:rgba(255,255,255,.16);--dsw-alias-border-l4:rgba(255,255,255,.2);'
-  + '--dsw-alias-interactive-bg-hover:rgba(255,255,255,.08);--dsw-alias-interactive-bg-active:rgba(255,255,255,.14);'
-  + '--dsw-alias-brand-primary:rgb(249,250,251);--dsw-alias-button-primary-hover:rgb(235,238,242);--dsw-alias-button-elevated-fill:rgb(67,69,74);'
-  + '--dsw-alias-state-business-primary:rgb(122,170,255)}}'
-  + '@supports (corner-shape:superellipse(1.5)){*,*::before,*::after{corner-shape:superellipse(1.5)}}'
+const PORTAL_STYLE = SHARED_TOKENS_CSS
   + '*{box-sizing:border-box}'
   + 'html,body{margin:0}'
   + 'body{font-family:var(--dsw-font-family);font-size:14px;line-height:22px;background:var(--console-surface);color:var(--dsw-alias-label-primary);-webkit-font-smoothing:antialiased}'
+  + ':focus-visible:not(input,textarea,select){outline:var(--dsw-focus-ring-width) solid var(--dsw-alias-state-business-primary);outline-offset:2px}'
   + 'svg.icon{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}'
   + 'svg.os-logo{width:18px;height:18px;flex:none;display:block}'
   + '.login{min-height:100vh;display:grid;grid-template-columns:minmax(380px,44%) minmax(0,1fr);background:var(--console-surface)}'
@@ -192,7 +181,7 @@ const PORTAL_STYLE = ':root{color-scheme:light dark;--dsw-font-family:-apple-sys
   + '.portal-code-row{display:flex;align-items:center;gap:8px;min-width:0}'
   + '.portal-code{flex:1;min-width:0;padding:6px 8px;border-radius:var(--dsw-radius-sm);border:.5px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-module-platform);font-family:var(--ds-font-family-code);font-size:11px;line-height:16px;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere;user-select:all}'
   + '.portal-steps{margin:0 0 10px 18px;padding:0;display:grid;gap:4px;font-size:12px;line-height:18px;color:var(--console-ink-secondary)}'
-  + '.portal-warn{margin:8px 0 0;font-size:12px;line-height:18px;color:var(--dsw-alias-state-warn-label)}'
+  + '.portal-warn{margin:8px 0 0;font-size:12px;line-height:18px;color:color-mix(in srgb,var(--dsw-alias-state-warn-label) 55%,var(--dsw-alias-label-primary))}'
   + '@media(max-width:920px){.login{grid-template-columns:minmax(0,1fr)}.login-stage{display:none}.login-mobile-brand{display:flex}.login-panel{padding-top:24px}}'
 
 function page(lang: PageLanguage, title: string, body: string, host: string, options?: { mainClass?: string; scriptSrc?: string }): string {
@@ -208,6 +197,7 @@ function page(lang: PageLanguage, title: string, body: string, host: string, opt
 
 export interface SignInPageOptions {
   organization: string
+  branding?: EnterpriseBranding
   flowId: string
   methods: Array<{ id: string; label: string; labels?: { zh: string; en: string } }>
   devLogin: boolean
@@ -219,6 +209,14 @@ export interface SignInPageOptions {
   errorMessage?: string
   emailValue?: string
   preferredMethod?: 'password' | 'dev'
+}
+
+function renderCardBrandMark(branding?: EnterpriseBranding): string {
+  const safeLogo = branding?.logoSvg ? logoToSafeImageUrl(branding.logoSvg) : null
+  if (safeLogo !== null) {
+    return '<span class="tile tile-app" aria-hidden="true"><img src="' + escapeHtml(safeLogo) + '" alt=""></span>'
+  }
+  return MARK
 }
 
 /** Choosing how to sign in: the company SSO first, then password login, and evaluation login below. */
@@ -237,13 +235,13 @@ export function signInPage(options: SignInPageOptions): string {
   const renderPasswordForm = (primary: boolean): string => (primary ? '<div class="form-block">' : '<div class="or">' + t('或', 'or') + '</div><div>')
     + '<div class="dev-head">' + t('账号密码登录', 'Sign in with password') + '</div>'
     + '<form method="post" action="/v1/auth/password"><input type="hidden" name="flow" value="' + escapeHtml(options.flowId) + '">'
-    + '<input name="email" type="email" required value="' + escapeHtml(options.emailValue ?? '') + '" placeholder="name@example.com" autocomplete="email" aria-label="' + t('邮箱', 'Email') + '"' + (primary && !options.emailValue ? ' autofocus' : '') + '>'
-    + '<input name="password" type="password" required placeholder="' + t('密码', 'Password') + '" autocomplete="current-password" aria-label="' + t('密码', 'Password') + '"' + (primary && options.emailValue ? ' autofocus' : '') + '>'
+    + '<input name="email" type="email" required value="' + escapeHtml(options.emailValue ?? '') + '" placeholder="name@example.com" autocomplete="email" aria-label="' + t('邮箱', 'Email') + '">'
+    + '<input name="password" type="password" required placeholder="' + t('密码', 'Password') + '" autocomplete="current-password" aria-label="' + t('密码', 'Password') + '">'
     + '<button type="submit">' + t('登录', 'Sign in') + '</button></form></div>'
   const renderDevForm = (primary: boolean): string => (primary ? '<div class="form-block">' : '<div class="or">' + t('或', 'or') + '</div><div>')
     + '<div class="dev-head">' + t('评估登录', 'Evaluation sign-in') + '</div>'
     + '<form method="post" action="/v1/auth/dev"><input type="hidden" name="flow" value="' + escapeHtml(options.flowId) + '">'
-    + '<input name="email" type="email" required placeholder="name@example.com" autocomplete="email" aria-label="' + t('邮箱', 'Email') + '"' + (primary ? ' autofocus' : '') + '>'
+    + '<input name="email" type="email" required placeholder="name@example.com" autocomplete="email" aria-label="' + t('邮箱', 'Email') + '">'
     + '<button type="submit"' + (primary ? '' : ' class="secondary"') + '>' + t('继续', 'Continue') + '</button>'
     + '<p class="help">' + t('评估入口，正式使用前请启用企业 SSO 或账号密码登录，并将 DSMATRIX_DEV_LOGIN 设为 0 后重启服务', 'Evaluation sign-in. Enable company SSO or password sign-in, then set DSMATRIX_DEV_LOGIN=0 and restart before production use.') + '</p></form></div>'
   let content = ''
@@ -273,7 +271,7 @@ export function signInPage(options: SignInPageOptions): string {
     ? '<div class="back-row"><a class="back-link" href="/console/">' + escapeHtml(t('← 返回控制台登录', '← Back to console sign-in')) + '</a></div>'
     : ''
   return page(options.lang, heading,
-    '<div class="identity">' + MARK + '</div>'
+    '<div class="identity">' + renderCardBrandMark(options.branding) + '</div>'
     + '<h1>' + escapeHtml(heading) + '</h1><p class="lead">' + escapeHtml(lead) + '</p>'
     + errorBox
     + content + none + back,
@@ -283,6 +281,7 @@ export function signInPage(options: SignInPageOptions): string {
 export interface ChangePasswordPageOptions {
   flowId: string
   email: string
+  branding?: EnterpriseBranding
   lang: PageLanguage
   host: string
   errorMessage?: string
@@ -296,12 +295,12 @@ export function changePasswordPage(options: ChangePasswordPageOptions): string {
   const errorBox = options.errorMessage ? '<div class="alert-error" role="alert">' + escapeHtml(options.errorMessage) + '</div>' : ''
   const form = '<form class="form-block" method="post" action="/v1/auth/password/change">'
     + '<input type="hidden" name="flow" value="' + escapeHtml(options.flowId) + '">'
-    + '<input name="new_password" type="password" required minlength="8" maxlength="128" placeholder="' + t('新密码（至少 8 位，含字母和数字）', 'New password (8+ chars, letters & numbers)') + '" autocomplete="new-password" aria-label="' + t('新密码', 'New password') + '" autofocus>'
+    + '<input name="new_password" type="password" required minlength="8" maxlength="128" placeholder="' + t('新密码（至少 8 位，含字母和数字）', 'New password (8+ chars, letters & numbers)') + '" autocomplete="new-password" aria-label="' + t('新密码', 'New password') + '">'
     + '<input name="confirm_password" type="password" required minlength="8" maxlength="128" placeholder="' + t('确认新密码', 'Confirm new password') + '" autocomplete="new-password" aria-label="' + t('确认新密码', 'Confirm new password') + '">'
     + '<p class="help">' + t('密码需 8–128 位，且同时包含英文字母与数字。', 'Password must be 8–128 characters and contain both letters and numbers.') + '</p>'
     + '<button type="submit">' + t('保存并继续登录', 'Save and continue') + '</button></form>'
   return page(options.lang, heading,
-    '<div class="identity">' + MARK + '</div>'
+    '<div class="identity">' + renderCardBrandMark(options.branding) + '</div>'
     + '<h1>' + escapeHtml(heading) + '</h1><p class="lead">' + escapeHtml(lead) + '</p>'
     + errorBox + form,
     options.host)

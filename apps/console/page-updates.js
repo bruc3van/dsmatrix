@@ -3,7 +3,7 @@ import { api, apiBinary, guardDownload, verifiedDownload } from './api.js'
 import { full, percent, shareBar } from './format.js'
 import { renderMarkdown } from './markdown.js'
 import {
-  absolute, badge, busy, button, callout, checkboxCard, confirmAction, copyButton, empty, field, h, icon, openDialog, pageHead, panel, select, setFieldError, settingRow, switchControl, table, tabs, timeCell, toast,
+  absolute, badge, busy, button, callout, checkboxCard, confirmAction, copyButton, empty, field, h, icon, openDialog, pageHead, panel, saveBar, segmentedControl, select, setFieldError, settingRow, skeletonList, switchControl, table, tabs, timeCell, toast,
 } from './ui.js'
 
 const VERSION_RE = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?$/
@@ -146,12 +146,17 @@ export async function render(ctx) {
     .filter(row => isLegacyHttpBlockedClientVersion(row.version))
     .reduce((sum, row) => sum + Number(row.count ?? 0), 0)
 
-  const draft = {
+  const initialDraft = {
     mode: data.policy.mode ?? 'official',
     autoCheck: data.policy.autoCheck === undefined ? '' : (data.policy.autoCheck ? 'on' : 'off'),
     force: data.policy.force === true,
     minVersion: data.policy.minVersion ?? '',
   }
+  const draft = { ...initialDraft }
+  const isPolicyDirty = () => draft.mode !== initialDraft.mode
+    || draft.autoCheck !== initialDraft.autoCheck
+    || draft.force !== initialDraft.force
+    || draft.minVersion !== initialDraft.minVersion
 
   const MODES = [
     ['hosted', t('跟随服务端托管（推荐 · 企业内网）'), t('客户端仅从本服务端获取已发布的版本，不访问 GitHub；服务端未发布新版时客户端保持当前版本不升级')],
@@ -159,13 +164,36 @@ export async function render(ctx) {
   ]
 
   const policyHost = h('div')
+  const saveBarHost = h('div')
   const minVerError = h('div', { class: 'error', role: 'alert' })
   let currentMinVerInput = null
+  let ensureInstallersView = () => {}
+
+  const syncPolicyDirty = () => {
+    const dirty = writable && isPolicyDirty()
+    ctx.setDirty(dirty)
+    if (!dirty) {
+      saveBarHost.replaceChildren()
+      return
+    }
+    saveBarHost.replaceChildren(saveBar({
+      message: t('客户端升级策略有未保存的修改'),
+      saveLabel: t('保存升级策略'),
+      onDiscard: () => {
+        Object.assign(draft, initialDraft)
+        setFieldError(null, minVerError, '')
+        drawPolicy()
+        syncPolicyDirty()
+      },
+      onSave: (btn) => savePolicy(btn),
+    }))
+  }
 
   const savePolicy = async (btn) => busy(btn, async () => {
     setFieldError(currentMinVerInput, minVerError, '')
     const cleanMinVer = draft.minVersion.trim().replace(/^v/i, '')
     if (draft.force && cleanMinVer !== '' && !VERSION_RE.test(cleanMinVer)) {
+      ensureInstallersView()
       setFieldError(currentMinVerInput, minVerError, t('版本号格式须为 x.y.z，例如 0.11.0'))
       currentMinVerInput?.focus()
       return
@@ -178,6 +206,7 @@ export async function render(ctx) {
     }
     const res = await api('PATCH', '/admin/api/client-updates/policy', payload)
     ctx.me.organization.revision = res.revision
+    ctx.setDirty(false)
     toast(t('已保存客户端升级策略，在线设备将自动同步'))
     ctx.refresh()
   })
@@ -194,6 +223,7 @@ export async function render(ctx) {
             draft.mode = id
             setFieldError(null, minVerError, '')
             drawPolicy()
+            syncPolicyDirty()
           },
         }),
         h('div', {}, h('div', { class: 'check-title' }, title), h('div', { class: 'check-desc' }, desc)))))
@@ -202,12 +232,10 @@ export async function render(ctx) {
       value: draft.minVersion,
       disabled: !writable,
       placeholder: draft.mode === 'hosted' ? t('留空则自动跟随当前发布版本') : t('留空则强制升级到更新源最新版本'),
-      oninput: (event) => { draft.minVersion = event.target.value; setFieldError(minVerInput, minVerError, '') },
+      oninput: (event) => { draft.minVersion = event.target.value; setFieldError(minVerInput, minVerError, ''); syncPolicyDirty() },
     })
 
     currentMinVerInput = draft.force ? minVerInput : null
-
-    const saveBtn = writable ? button(t('保存升级策略'), { kind: 'primary', onclick: () => savePolicy(saveBtn) }) : null
 
     policyHost.replaceChildren(...[
       h('dl', { class: 'props' },
@@ -231,6 +259,7 @@ export async function render(ctx) {
               draft.force = checked
               setFieldError(null, minVerError, '')
               drawPolicy()
+              syncPolicyDirty()
             },
           }),
         ),
@@ -246,6 +275,7 @@ export async function render(ctx) {
           t('自动检查更新'),
           select([['', t('默认（开启）')], ['on', t('开启')], ['off', t('关闭')]], draft.autoCheck, (value) => {
             draft.autoCheck = value
+            syncPolicyDirty()
           }, t('自动检查更新')),
           t('开启强制升级时，客户端收到新策略会立即检查，不受 12 小时自动检查间隔限制'),
         ),
@@ -255,7 +285,6 @@ export async function render(ctx) {
         : t('当前托管更新源使用内网 HTTP（服务端已对清单启用 Ed25519 签名）。v2.0.6 及以上客户端可直接通过内网 HTTP 自动更新与强制升级；v2.0.5 及更早版本客户端仍强制要求 HTTPS，须先手动覆盖升级一次或为服务端配置 HTTPS 反向代理。')),
       draft.mode === 'hosted' && !published && callout('info', t('当前尚未发布任何客户端版本。客户端切换到服务端托管模式后将保持现有版本不升级，待您上传并发布新版本后才会一起升级。')),
       draft.force && data.fleet.legacyProtocolCount > 0 && callout('warn', tf('当前有 {n} 台在用设备运行旧版客户端（协议低于 v7）。这些设备会先通过已下发的内网更新源升级到新版，升级完成后即可全程受强制升级策略管控。', { n: data.fleet.legacyProtocolCount })),
-      saveBtn && h('div', { class: 'inline-add' }, saveBtn),
     ].filter(Boolean))
     if (!writable) {
       for (const el of policyHost.querySelectorAll('select')) el.disabled = true
@@ -594,7 +623,6 @@ export async function render(ctx) {
     ? [panel({
       title: t('服务端托管客户端版本'),
       description: t('上传自行打包或从 GitHub 下载的安装包，由服务端自动生成 dsmatrix-latest.json 并校验 SHA-256'),
-      actions: writable ? [button(t('上传安装包'), { kind: 'primary', iconName: 'upload', onclick: () => openUploadDialog() })] : [],
       body: empty({
         iconName: 'upload',
         title: t('暂无托管的客户端版本'),
@@ -614,7 +642,7 @@ export async function render(ctx) {
           const missing = missingFleetPlatforms(data.fleet.byPlatform, release.assets)
           const presentCount = release.assets.filter(asset => asset.filePresent).length
           const publishBtn = writable && release.status !== 'published' ? button(t('设为当前发布版本'), {
-            kind: 'primary small',
+            kind: 'small',
             disabled: presentCount === 0,
             onclick: async () => {
               const warnings = []
@@ -746,25 +774,160 @@ export async function render(ctx) {
     ], data.fleet.byVersion),
   }) : null
 
-  ctx.render([{ label: t('设备与接入') }], [
-    pageHead({ title: t('设备与接入') }),
+  let artifactView = ctx.query.get('view') === 'runtime' ? 'runtime' : 'installers'
+  const artifactSwitchHost = h('div', { class: 'filters' })
+  const artifactBodyHost = h('div')
+
+  const runtimePacksHost = h('div', {}, skeletonList(2))
+  let hostedRuntimeMaxBytes = null
+  const refreshRuntimePacks = async () => {
+    try {
+      const res = await api('GET', '/admin/api/runtime-packs', undefined, reqOpts)
+      if (ctx.signal?.aborted) return
+      if (typeof res?.maxBytes === 'number' && res.maxBytes > 0) hostedRuntimeMaxBytes = res.maxBytes
+      const list = res?.packages ?? []
+      if (list.length === 0) {
+        runtimePacksHost.replaceChildren(empty({
+          iconName: 'upload',
+          title: t('暂无托管的 Agent 运行时包'),
+          text: t('上传官方或企业构建的 Python 运行时 zip 包后，可在各场景包「版本与高级」中直接选用'),
+          action: writable ? button(t('上传运行时包 (.zip)'), { kind: 'primary', iconName: 'upload', onclick: () => runtimeFileInput.click() }) : null,
+        }))
+        return
+      }
+      runtimePacksHost.replaceChildren(table([
+        { label: t('平台与版本'), cell: p => h('div', {},
+          h('div', { class: 'cell-title' }, `${p.platform} · ${p.runtimeVersion}`),
+          h('div', { class: 'cell-sub' }, `Python ${p.pythonVersion} · ${formatMb(p.sizeBytes)}`)) },
+        { label: t('来源与校验'), cell: p => h('div', {},
+          badge(p.signed ? t('官方签名') : t('企业自建（需固定哈希）'), p.signed ? 'ok' : 'plain'),
+          !p.filePresent && ' ',
+          !p.filePresent && badge(t('文件缺失'), 'bad'),
+          h('div', { class: 'cell-sub mono', 'data-tooltip': p.sha256 }, p.sha256.slice(0, 12) + '…')) },
+        { label: t('内网下载地址'), cell: p => h('div', { class: 'title-line' },
+          h('code', { class: 'mono cell-clip', 'data-tooltip': p.downloadUrl }, p.downloadUrl),
+          copyButton(p.downloadUrl, { iconOnly: true })) },
+        { label: '', className: 'right', cell: p => writable ? button(t('删除'), {
+          kind: 'small danger ghost',
+          onclick: (event) => busy(event.currentTarget, async () => {
+            try {
+              await api('DELETE', '/admin/api/runtime-packs/' + p.sha256)
+              toast(t('已删除托管运行时包'))
+              await refreshRuntimePacks()
+            } catch (err) {
+              if (err.code === 'runtime_pack_in_use') {
+                const names = (err.profiles ?? []).map(pr => pr.name).join('、')
+                if (await confirmAction({
+                  title: t('确认强制删除正在使用的运行时包？'),
+                  text: tf('以下场景包仍引用该哈希：{profiles}。删除后客户端将无法从本服务端下载它。', { profiles: names }),
+                  confirmLabel: t('强制删除'),
+                })) {
+                  await api('DELETE', '/admin/api/runtime-packs/' + p.sha256 + '?force=1')
+                  toast(t('已强制删除托管运行时包'))
+                  await refreshRuntimePacks()
+                }
+              } else {
+                toast(err.message, 'bad')
+              }
+            }
+          }),
+        }) : null },
+      ], list))
+    } catch (err) {
+      if (err?.name === 'AbortError' || ctx.signal?.aborted) return
+      runtimePacksHost.replaceChildren(callout('bad', err.message))
+    }
+  }
+
+  const runtimeFileInput = h('input', { type: 'file', accept: '.zip', hidden: true })
+  const runtimeUploadBtn = writable ? button(t('上传运行时包 (.zip)'), {
+    kind: 'small',
+    iconName: 'upload',
+    onclick: () => runtimeFileInput.click(),
+  }) : null
+  if (writable) {
+    runtimeFileInput.addEventListener('change', async () => {
+      const file = runtimeFileInput.files?.[0]
+      runtimeFileInput.value = ''
+      if (!file) return
+      if (hostedRuntimeMaxBytes !== null && file.size > hostedRuntimeMaxBytes) {
+        toast(tf('文件体积 ({size}) 超过服务端允许上限 ({max})', {
+          size: formatMb(file.size),
+          max: formatMb(hostedRuntimeMaxBytes),
+        }), 'bad')
+        return
+      }
+      await busy(runtimeUploadBtn, async () => {
+        const uploaded = await apiBinary(
+          'POST',
+          '/admin/api/runtime-packs?filename=' + encodeURIComponent(file.name),
+          file,
+          'application/zip',
+        )
+        toast(tf('已上传 {plat} {ver}', { plat: uploaded.platform, ver: uploaded.runtimeVersion }))
+        await refreshRuntimePacks()
+      })
+    })
+  }
+
+  const runtimePanel = panel({
+    title: t('服务端托管 Agent 运行时包'),
+    description: t('集中托管离线 Python 运行时 zip 包；上传后可在任意场景包的「版本与高级」中直接引用'),
+    actions: [runtimeUploadBtn, runtimeFileInput].filter(Boolean),
+    body: runtimePacksHost,
+  })
+
+  const drawArtifactView = () => {
+    artifactSwitchHost.replaceChildren(segmentedControl([
+      { id: 'installers', label: t('客户端安装包与升级') },
+      { id: 'runtime', label: t('Agent 运行时包') },
+    ], artifactView, {
+      ariaLabel: t('托管内容切换'),
+      onchange: (next) => {
+        artifactView = next
+        ctx.replaceHash(next === 'runtime' ? '#/updates?view=runtime' : '#/updates')
+        drawArtifactView()
+        if (next === 'runtime') void refreshRuntimePacks()
+      },
+    }))
+    if (artifactView === 'runtime') {
+      artifactBodyHost.replaceChildren(runtimePanel)
+    } else {
+      artifactBodyHost.replaceChildren(
+        panel({
+          title: t('客户端升级策略'),
+          description: t('统一控制企业设备的更新源与强制升级策略，实现客户端版本跟随服务端同步迭代'),
+          body: policyHost,
+        }),
+        panel({
+          title: t('客户端下载门户'),
+          description: t('供员工免登录下载当前发布版本的安装包，用于首次冷安装或手动覆盖升级'),
+          actions: [portalActionHost],
+          body: portalHost,
+        }),
+        ...releasePanels,
+        ...[fleetPanel].filter(Boolean),
+      )
+    }
+  }
+  ensureInstallersView = () => {
+    if (artifactView === 'installers') return
+    artifactView = 'installers'
+    ctx.replaceHash('#/updates')
+    drawArtifactView()
+  }
+  drawArtifactView()
+  if (artifactView === 'runtime') void refreshRuntimePacks()
+
+  ctx.render([{ label: t('设备与分发') }], [
+    pageHead({ title: t('设备与分发') }),
     tabs([
       { id: 'devices', label: t('已接入设备'), href: '#/devices' },
       { id: 'distribution', label: t('员工接入'), href: '#/distribution' },
-      { id: 'updates', label: t('客户端更新'), href: '#/updates' },
+      { id: 'updates', label: t('客户端与运行时'), href: '#/updates' },
     ], 'updates'),
-    panel({
-      title: t('客户端升级策略'),
-      description: t('统一控制企业设备的更新源与强制升级策略，实现客户端版本跟随服务端同步迭代'),
-      body: policyHost,
-    }),
-    panel({
-      title: t('客户端下载门户'),
-      description: t('供员工免登录下载当前发布版本的安装包，用于首次冷安装或手动覆盖升级'),
-      actions: [portalActionHost],
-      body: portalHost,
-    }),
-    ...releasePanels,
-    fleetPanel,
+    artifactSwitchHost,
+    artifactBodyHost,
+    saveBarHost,
   ].filter(Boolean))
 }

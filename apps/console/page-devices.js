@@ -103,7 +103,11 @@ export async function render(ctx) {
       ? (rolloutSummary.current + rolloutSummary.pending + rolloutSummary.attention + rolloutSummary.offline + rolloutSummary.personal)
       : 0
     rolloutHost.replaceChildren(...(rolloutSummary && summaryTotal > 0 && offset === 0 && filters.text === '' && filters.user === ''
-      ? [h('section', { class: 'panel' }, rolloutPanel(rolloutSummary, revision, { compact: true }))]
+      ? [panel({
+        title: t('全组织配置下发进度'),
+        flush: true,
+        body: rolloutPanel(rolloutSummary, revision, { compact: true }),
+      })]
       : []))
     tableHost.replaceChildren(table([
       { label: t('设备'), cell: device => h('div', {}, h('div', { class: 'cell-title' }, device.hostname || t('未命名设备')), h('div', { class: 'cell-sub' }, (OS[device.platform] ?? device.platform) + ' ' + device.arch)) },
@@ -194,14 +198,14 @@ export async function render(ctx) {
     await resolveFilterUserName()
   }
 
-  ctx.render([{ label: t('设备与接入') }], [
+  ctx.render([{ label: t('设备与分发') }], [
     pageHead({
-      title: t('设备与接入'),
+      title: t('设备与分发'),
     }),
     tabs([
       { id: 'devices', label: t('已接入设备'), href: '#/devices' },
       { id: 'distribution', label: t('员工接入'), href: '#/distribution' },
-      { id: 'updates', label: t('客户端更新'), href: '#/updates' },
+      { id: 'updates', label: t('客户端与运行时'), href: '#/updates' },
     ], 'devices'),
     rolloutHost,
     panel({
@@ -250,17 +254,25 @@ export function deviceDrawer(ctx, device, revision) {
           device.applied_problems?.length > 0 && callout('bad', device.applied_problems.join('；')),
           device.agent_runtime?.integrity === 'corrupted'
             && callout('bad', tf('Agent 运行时完整性异常：{reason}', { reason: device.agent_runtime.corruptReason || t('未知原因') })),
+          h('div', { class: 'section-title' }, t('配置同步')),
           h('dl', { class: 'props' },
             h('dt', {}, t('同步状态')), h('dd', {}, badge(state.label, state.tone)),
             h('dt', {}, t('生效版本')), h('dd', { class: 'num' }, device.applied_revision === null ? t('尚未上报') : tf('r{applied}（最新 r{current}）', { applied: device.applied_revision, current: revision })),
             h('dt', {}, t('已分配场景包')), h('dd', {}, profileDisplay),
             h('dt', {}, t('最近拉取')), h('dd', { class: 'num' }, device.served_revision === null ? '—' : 'r' + device.served_revision),
-            h('dt', {}, t('上报时间')), h('dd', {}, absolute(device.applied_at)),
+            h('dt', {}, t('上报时间')), h('dd', {}, absolute(device.applied_at))),
+          h('div', { class: 'section-title' }, t('设备与系统')),
+          h('dl', { class: 'props' },
             h('dt', {}, t('成员')), h('dd', {}, h('a', { href: '#/members/' + device.user_id, onclick: () => close() }, device.user_name ?? device.user_id)),
             h('dt', {}, t('系统')), h('dd', {}, (OS[device.platform] ?? device.platform) + ' ' + device.arch),
             h('dt', {}, t('客户端')), h('dd', {}, device.client_version || '—'),
             h('dt', {}, t('DSH 运行时')), h('dd', {}, device.dsh_version || '—'),
-            h('dt', {}, t('Agent 运行时')), h('dd', {}, runtimeSummaryBadge(device.agent_runtime)),
+            h('dt', {}, t('接入时间')), h('dd', {}, absolute(device.created_at)),
+            h('dt', {}, t('最后在线')), h('dd', {}, absolute(device.last_seen_at)),
+            h('dt', {}, t('设备 ID')), h('dd', { class: 'mono' }, device.id)),
+          h('div', { class: 'section-title' }, t('Agent 运行时')),
+          h('dl', { class: 'props' },
+            h('dt', {}, t('运行时状态')), h('dd', {}, runtimeSummaryBadge(device.agent_runtime)),
             device.agent_runtime && h('dt', {}, t('运行时包版本')),
             device.agent_runtime && h('dd', { class: 'num' },
               (device.agent_runtime.installedVersion || '—')
@@ -272,10 +284,7 @@ export function deviceDrawer(ctx, device, revision) {
                 : (device.agent_runtime.hardened ? t('加固部署（只读系统目录）') : t('用户数据目录'))
                   + ' · ' + runtimeTrustLabel(device.agent_runtime.trust)),
             device.agent_runtime && h('dt', {}, t('完整性')),
-            device.agent_runtime && h('dd', {}, runtimeIntegrityLabel(device.agent_runtime)),
-            h('dt', {}, t('接入时间')), h('dd', {}, absolute(device.created_at)),
-            h('dt', {}, t('最后在线')), h('dd', {}, absolute(device.last_seen_at)),
-            h('dt', {}, t('设备 ID')), h('dd', { class: 'mono' }, device.id)),
+            device.agent_runtime && h('dd', {}, runtimeIntegrityLabel(device.agent_runtime))),
         ],
         actions: [revoke, button(t('关闭'), { onclick: () => close() })],
       }

@@ -141,8 +141,8 @@ const CSS = `
 }
 .dsh_kb_modalCard {
   box-sizing: border-box;
-  width: min(620px, 100%);
-  max-height: min(640px, calc(100vh - 48px));
+  width: min(720px, 100%);
+  max-height: min(720px, calc(100vh - 48px));
   display: flex;
   flex-direction: column;
   overflow: hidden;

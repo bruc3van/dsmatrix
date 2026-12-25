@@ -516,6 +516,7 @@ const ACTIONS = {
   'runtime-pack.uploaded': t('上传了 Agent 运行时包'),
   'runtime-pack.deleted': t('删除了 Agent 运行时包'),
   'client-update.policy.updated': t('更新了客户端升级策略'),
+  'client-download-portal.updated': t('更新了客户端下载门户'),
   'client-release.saved': t('保存了客户端版本信息'),
   'client-release.asset.uploaded': t('上传了客户端安装包'),
   'client-release.asset.deleted': t('删除了客户端安装包'),

@@ -4,7 +4,8 @@ import { api } from './api.js'
 import { loc } from './localized.js'
 import { mcpJsonErrorText, parseMcpJsonDetailed } from './mcp-json.js'
 import { full } from './format.js'
-import { badge, busy, button, callout, cardGrid, checkboxCard, confirmAction, empty, field, h, icon, openDialog, pageHead, panel, pill, resourceCard, searchBox, select, setFieldError, timeCell, toast } from './ui.js'
+import { openAssetProfilesDialog } from './asset-profiles.js'
+import { badge, busy, button, callout, cardGrid, checkboxCard, confirmAction, empty, extensionNavTabs, field, h, icon, openDialog, pageHead, panel, pill, readOnlyBanner, resourceCard, searchBox, select, setFieldError, timeCell, toast } from './ui.js'
 
 const MCP_ID = /^[A-Za-z0-9_-]{1,32}$/
 
@@ -87,10 +88,11 @@ function textToKv(text) {
 
 export async function render(ctx) {
   const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
-  const [list, profiles, attributeKeys] = await Promise.all([
+  const [list, profiles, attributeKeys, secPolicy] = await Promise.all([
     api('GET', '/admin/api/mcps', undefined, reqOpts),
     api('GET', '/admin/api/profiles', undefined, reqOpts),
     api('GET', '/admin/api/attribute-keys', undefined, reqOpts).catch(() => []),
+    api('GET', '/admin/api/security/policy', undefined, reqOpts).catch(() => null),
   ])
   const existingIds = new Set(list.map(item => item.id))
   const writable = ctx.canWrite()
@@ -113,16 +115,27 @@ export async function render(ctx) {
     ctx.refresh()
   })
 
-  ctx.render([{ label: t('MCP 库') }], [
-    pageHead({
-      title: t('MCP 库'),
-      actions: writable && list.length > 0 ? [
-        button(t('粘贴 JSON 导入'), { iconName: 'copy', onclick: () => pasteImportDialog(ctx, existingIds, attributeKeys) }),
-        button(t('添加 MCP'), { kind: 'primary', iconName: 'plus', onclick: () => mcpPickerDialog(ctx, existingIds, attributeKeys) }),
-      ] : [],
-    }),
-    panel({
-      body: cardGrid(list, item => resourceCard({
+  let searchQuery = ''
+  let distFilter = 'all'
+  let transportFilter = 'all'
+  const listHost = h('div')
+  const countHost = h('span', { class: 'result' })
+
+  const drawList = () => {
+    const q = searchQuery.trim().toLowerCase()
+    const filtered = list.filter(item => {
+      if (distFilter !== 'all' && item.distribution !== distFilter) return false
+      if (transportFilter !== 'all' && item.config.transport !== transportFilter) return false
+      if (q === '') return true
+      return item.title.toLowerCase().includes(q)
+        || item.id.toLowerCase().includes(q)
+        || (item.description ?? '').toLowerCase().includes(q)
+        || endpointSummary(item.config).toLowerCase().includes(q)
+    })
+    countHost.textContent = tf('{n} 个', { n: filtered.length })
+    listHost.replaceChildren(cardGrid(filtered, item => {
+      const refs = usedIn.get(item.id) ?? []
+      return resourceCard({
         leading: h('span', { class: 'plugin-icon letter' }, icon('plug')),
         title: item.title,
         titleExtras: [
@@ -138,18 +151,26 @@ export async function render(ctx) {
           item.proxy && (item.identityHeaders?.length ?? 0) > 0 && { label: t('身份头透传'), value: item.identityHeaders.map(rule => rule.header).join('、'), mono: true },
           { label: t('下发方式'), value: badge(DISTRIBUTION[item.distribution].label, 'plain') },
           { label: t('启用范围'), value: item.distribution === 'everyone' ? t('全员') : item.distribution === 'profile' ? t('按场景包') : tf('{n} 人', { n: full(item.subscribers) }) },
-          { label: t('场景包'), value: (usedIn.get(item.id)?.length ?? 0) === 0
+          { label: t('场景包'), value: refs.length === 0
             ? '—'
-            : usedIn.get(item.id).map((profile, index) => [index > 0 && '、', h('a', { href: '#/profiles/' + profile.id }, profile.name)]) },
+            : refs.map((profile, index) => [index > 0 && '、', h('a', { href: '#/profiles/' + profile.id }, profile.name)]) },
           { label: t('更新时间'), value: [h('span', { class: 'num' }, 'v' + String(item.version)), lang === 'en' ? ', ' : '，', timeCell(item.updatedAt)] },
         ].filter(Boolean),
         actions: writable ? [
+          button(refs.length > 0 ? tf('关联场景包 ({n})', { n: refs.length }) : t('关联场景包'), {
+            kind: 'small ghost',
+            iconName: 'layers',
+            onclick: () => openAssetProfilesDialog(ctx, { kind: 'mcp', asset: item, profiles }),
+          }),
           button(t('编辑'), { kind: 'small ghost', onclick: () => mcpDialog(ctx, { item }, attributeKeys) }),
-          button(t('删除'), { kind: 'small ghost', onclick: () => remove(item) }),
+          button(t('删除'), { kind: 'small danger ghost', onclick: () => remove(item) }),
         ] : [],
         onclick: writable ? () => mcpDialog(ctx, { item }, attributeKeys) : undefined,
-      }), {
-        emptyState: empty({
+      })
+    }, {
+      emptyState: q !== '' || distFilter !== 'all' || transportFilter !== 'all'
+        ? empty({ iconName: 'search', title: t('没有匹配的 MCP 服务'), text: t('尝试调整搜索关键词或筛选条件') })
+        : empty({
           iconName: 'plug',
           title: t('暂无 MCP 服务'),
           text: t('选择内置官方 MCP 预设，或粘贴 mcpServers JSON 一键导入'),
@@ -157,9 +178,42 @@ export async function render(ctx) {
             button(t('粘贴 JSON 导入'), { iconName: 'copy', onclick: () => pasteImportDialog(ctx, existingIds, attributeKeys) }),
             button(t('添加 MCP'), { kind: 'primary', iconName: 'plus', onclick: () => mcpPickerDialog(ctx, existingIds, attributeKeys) })),
         }),
-      }),
+    }))
+  }
+  drawList()
+
+  const mcpUserDefinedBlocked = secPolicy?.policy?.mcpAllowUserDefined === false
+
+  ctx.render([{ label: t('能力中心') }], [
+    pageHead({
+      title: t('能力中心'),
+      actions: writable && list.length > 0 ? [
+        button(t('粘贴 JSON 导入'), { iconName: 'copy', onclick: () => pasteImportDialog(ctx, existingIds, attributeKeys) }),
+        button(t('添加 MCP'), { kind: 'primary', iconName: 'plus', onclick: () => mcpPickerDialog(ctx, existingIds, attributeKeys) }),
+      ] : [],
     }),
-  ])
+    extensionNavTabs('mcps', ctx.counts),
+    !writable && readOnlyBanner(t('MCP 库由系统管理员维护，当前为只读视图')),
+    mcpUserDefinedBlocked && callout('info', h('div', { class: 'title-line' },
+      h('span', {}, t('当前全局安全规则已禁止员工自行添加企业 MCP 库之外的自定义服务')),
+      h('a', { class: 'btn small ghost', href: '#/security/client' }, t('查看安全规则')))),
+    list.length > 0 && h('div', { class: 'filters' },
+      searchBox(t('搜索 MCP 名称、ID 或服务地址'), (v) => { searchQuery = v; drawList() }),
+      select([
+        ['all', t('全部分发方式')],
+        ['everyone', t('全员下发')],
+        ['profile', t('按场景包下发')],
+        ['optional', t('员工自选')],
+      ], distFilter, (v) => { distFilter = v; drawList() }, t('分发方式筛选')),
+      select([
+        ['all', t('全部协议')],
+        ['streamable-http', 'Streamable HTTP'],
+        ['stdio', 'Stdio'],
+      ], transportFilter, (v) => { transportFilter = v; drawList() }, t('协议筛选')),
+      h('span', { class: 'spacer' }),
+      countHost),
+    panel({ bare: true, body: listHost }),
+  ].filter(Boolean))
 }
 
 function mcpPickerDialog(ctx, existingIds, attributeKeys = []) {

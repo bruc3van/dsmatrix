@@ -637,8 +637,8 @@ export async function render(ctx) {
     ], directory.runs, { emptyState: empty({ iconName: 'history', title: t('暂无同步记录') }) }),
   })
 
-  ctx.render([{ label: t('成员与组织') }], [
-    pageHead({ title: t('成员与组织') }),
+  ctx.render([{ label: t('成员与身份') }], [
+    pageHead({ title: t('成员与身份') }),
     tabs([
       { id: 'members', label: t('成员与部门'), href: '#/members' },
       { id: 'identity', label: t('登录与通讯录'), href: '#/identity' },

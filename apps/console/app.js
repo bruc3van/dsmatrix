@@ -25,30 +25,50 @@ import * as security from './page-security.js'
 
 const root = document.getElementById('app')
 let me = null
-let counts = { members: 0, devices: 0, profiles: 0, kbPendingSubmissions: 0 }
+let counts = { members: 0, devices: 0, profiles: 0, kbPendingSubmissions: 0, skillPendingSubmissions: 0 }
 let dirty = false
 /** Hash prefix within which unsaved changes survive navigation (a profile's tabs). */
 let dirtyScope = ''
 let lastHash = location.hash
 let routeVersion = 0
 
+const THEME_KEY = 'dsmatrix-console-theme'
+function readThemePreference() {
+  try {
+    const saved = localStorage.getItem(THEME_KEY)
+    return saved === 'light' || saved === 'dark' ? saved : 'system'
+  } catch { return 'system' }
+}
+function applyThemePreference(pref) {
+  const mode = pref === 'light' || pref === 'dark' ? pref : 'system'
+  if (mode === 'system') document.documentElement.removeAttribute('data-theme')
+  else document.documentElement.setAttribute('data-theme', mode)
+  try {
+    if (mode === 'system') localStorage.removeItem(THEME_KEY)
+    else localStorage.setItem(THEME_KEY, mode)
+  } catch (_storageUnavailable) { /* localStorage unavailable in restricted mode */ }
+}
+applyThemePreference(readThemePreference())
+
 const NAV = [
   { group: null, items: [{ href: '#/overview', label: t('概览'), icon: 'overview' }] },
-  { group: t('工作区配置'), items: [
+  { group: t('工作区'), items: [
     { href: '#/profiles', label: t('场景包'), icon: 'layers', count: () => counts.profiles },
-    { href: '#/models', label: t('模型库'), icon: 'cpu' },
-    { href: '#/market', label: t('插件市场'), icon: 'store' },
-    { href: '#/skills', label: t('Skill 库'), icon: 'book' },
-    { href: '#/mcps', label: t('MCP 库'), icon: 'plug' },
+    { href: '#/models', label: t('模型与网关'), icon: 'cpu' },
+    { href: '#/skills', match: ['#/capabilities', '#/extensions', '#/skills', '#/mcps', '#/market'], label: t('能力中心'), icon: 'store', warnCount: () => counts.skillPendingSubmissions },
     { href: '#/knowledge', label: t('知识库'), icon: 'folder', warnCount: () => counts.kbPendingSubmissions },
   ] },
-  { group: t('组织与管控'), items: [
-    { href: '#/members', match: ['#/members', '#/departments', '#/identity'], label: t('成员与组织'), icon: 'people', count: () => counts.members },
-    { href: '#/devices', match: ['#/devices', '#/distribution', '#/updates'], label: t('设备与接入'), icon: 'device', count: () => counts.devices },
-    { href: '#/branding', label: t('品牌与个性化'), icon: 'branding' },
-    { href: '#/usage', match: ['#/usage', '#/usage/mcp', '#/quotas'], label: t('用量与额度'), icon: 'chart' },
+  { group: t('组织与终端'), items: [
+    { href: '#/members', match: ['#/members', '#/departments', '#/identity'], label: t('成员与身份'), icon: 'people', count: () => counts.members },
+    { href: '#/devices', match: ['#/devices', '#/distribution', '#/updates'], label: t('设备与分发'), icon: 'device', count: () => counts.devices },
+  ] },
+  { group: t('安全与合规'), items: [
     { href: '#/security', label: t('安全防护'), icon: 'shield' },
+    { href: '#/usage', match: ['#/usage', '#/usage/mcp', '#/quotas'], label: t('用量与额度'), icon: 'chart' },
     { href: '#/audit', label: t('审计日志'), icon: 'history' },
+  ] },
+  { group: t('系统'), system: true, items: [
+    { href: '#/branding', label: t('组织与品牌'), icon: 'branding' },
   ] },
 ]
 
@@ -73,7 +93,8 @@ const ROUTES = [
   [/^#\/knowledge\/([^/]+)(?:\/([a-z-]+))?$/, knowledge.renderDetail],
   [/^#\/devices$/, devices.render],
   [/^#\/updates$/, updates.render],
-  [/^#\/security$/, security.render],
+  [/^#\/security$/, (ctx) => security.render(ctx, 'overview')],
+  [/^#\/security\/(overview|dlp|client|governance)$/, security.render],
   [/^#\/audit$/, audit.render],
   [/^#\/distribution$/, settings.renderDistribution],
   [/^#\/branding$/, branding.render],
@@ -137,12 +158,32 @@ function shell(crumbs, content) {
     if (menuHost.firstChild) { dismissMenu(false); return }
     closeActiveShellMenu?.(false)
     closeFloatingOverlays()
+    const themeRow = h('div', { class: 'menu-theme-row' },
+      h('span', { class: 'menu-theme-label' }, t('外观')),
+      h('div', { class: 'segmented small', role: 'group', 'aria-label': t('外观模式') },
+        [['system', t('自动')], ['light', t('浅色')], ['dark', t('深色')]].map(([mode, label]) => {
+          const active = readThemePreference() === mode
+          return h('button', {
+            type: 'button',
+            class: active ? 'active' : null,
+            'aria-pressed': active ? 'true' : 'false',
+            onclick: (ev) => {
+              ev.stopPropagation()
+              applyThemePreference(mode)
+              for (const b of ev.currentTarget.parentElement.querySelectorAll('button')) {
+                const isSelf = b === ev.currentTarget
+                b.classList.toggle('active', isSelf)
+                b.setAttribute('aria-pressed', isSelf ? 'true' : 'false')
+              }
+            },
+          }, label)
+        })))
     const menu = h('div', { class: 'menu', role: 'menu' },
       h('div', { class: 'menu-head' },
         h('div', { class: 'cell-title' }, displayName()),
         h('div', { class: 'cell-sub' }, ROLE_LABEL[me.role] ?? me.role),
         me.serverVersion && h('div', { class: 'cell-sub mono' }, 'Console v' + me.serverVersion)),
-      ctx.canWrite() && h('button', { role: 'menuitem', onclick: () => { dismissMenu(false); location.hash = '#/branding' } }, icon('branding'), t('品牌与个性化')),
+      themeRow,
       me.hasPassword === true && h('button', { role: 'menuitem', onclick: () => { dismissMenu(false); changeOwnPasswordDialog() } }, icon('key'), t('修改密码')),
       h('a', { href: DOCS_ENTERPRISE_URL(), target: '_blank', rel: 'noreferrer', role: 'menuitem', onclick: () => dismissMenu(false) }, icon('book'), t('部署指南')),
       h('button', { role: 'menuitem', onclick: () => { dismissMenu(true); void aboutDialog() } }, icon('info'), t('关于 DSMatrix')),
@@ -181,6 +222,21 @@ function shell(crumbs, content) {
     if (event.detail === 0) menu.querySelector('[role="menuitem"]')?.focus()
   }
   triggerBtn = h('button', { class: 'menu-trigger', onclick: toggleMenu, 'aria-haspopup': 'menu', 'aria-expanded': 'false' }, h('span', { class: 'avatar' }, initials(displayName())), h('span', {}, displayName()))
+  let shellNode = null
+  let navToggleBtn = null
+  const setNavOpen = (open) => {
+    if (!shellNode) return
+    shellNode.classList.toggle('nav-open', open)
+    navToggleBtn?.setAttribute('aria-expanded', open ? 'true' : 'false')
+  }
+  navToggleBtn = h('button', {
+    type: 'button',
+    class: 'btn ghost icon-only nav-toggle',
+    'aria-label': t('打开导航菜单'),
+    'aria-expanded': 'false',
+    onclick: () => setNavOpen(!shellNode?.classList.contains('nav-open')),
+  }, icon('menu'))
+  const mobileTitle = crumbs[crumbs.length - 1]?.label || shownOrg
   const topbarNav = crumbs.length > 1
     ? h('nav', { class: 'crumbs', 'aria-label': t('页面路径') }, crumbs.flatMap((crumb, index) => [
       index > 0 && h('span', { class: 'sep', 'aria-hidden': 'true' }, '/'),
@@ -188,20 +244,23 @@ function shell(crumbs, content) {
         ? h('a', { href: crumb.href }, crumb.label)
         : h('span', { class: 'here', 'aria-current': 'page' }, crumb.label),
     ]))
-    : null
-  root.replaceChildren(h('div', { class: 'shell' },
+    : h('span', { class: 'topbar-mobile-title' }, mobileTitle)
+  shellNode = h('div', { class: 'shell', onkeydown: (ev) => { if (ev.key === 'Escape' && shellNode?.classList.contains('nav-open')) setNavOpen(false) } },
+    h('div', { class: 'sidebar-backdrop', onclick: () => setNavOpen(false) }),
     h('aside', { class: 'sidebar' },
-      h('a', { class: 'workspace-head', href: capsOf(me)?.consoleScope === 'kb_manager' ? '#/knowledge' : '#/overview', 'aria-label': shownOrg, 'data-tooltip': shownOrg },
-        h('img', { class: 'brand-mark', src: '/console/logo.svg', alt: '' }),
-        h('div', { class: 'workspace-meta' },
-          h('div', { class: 'workspace-name' }, shownOrg))),
-      h('nav', { class: 'nav', 'aria-label': t('主导航') }, visibleNav(me).map(group => h('div', { class: 'nav-group' },
+      h('div', { class: 'sidebar-head-row' },
+        h('a', { class: 'workspace-head', href: capsOf(me)?.consoleScope === 'kb_manager' ? '#/knowledge' : '#/overview', 'aria-label': shownOrg, 'data-tooltip': shownOrg, onclick: () => setNavOpen(false) },
+          h('img', { class: 'brand-mark', src: '/console/logo.svg', alt: '' }),
+          h('div', { class: 'workspace-meta' },
+            h('div', { class: 'workspace-name' }, shownOrg))),
+        h('button', { type: 'button', class: 'btn ghost icon-only sidebar-close', 'aria-label': t('关闭导航菜单'), onclick: () => setNavOpen(false) }, icon('x'))),
+      h('nav', { class: 'nav', 'aria-label': t('主导航') }, visibleNav(me).map(group => h('div', { class: 'nav-group' + (group.system ? ' nav-group-system' : '') },
         group.group && h('div', { class: 'nav-group-label' }, group.group),
         group.items.map(item => {
           const prefixes = item.match ?? [item.href]
           const active = prefixes.some(prefix => hash === prefix || hash.startsWith(prefix + '/'))
           const warnCount = item.warnCount ? Number(item.warnCount() ?? 0) : 0
-          return h('a', { href: item.href, class: active ? 'active' : null, 'aria-current': active ? 'page' : null },
+          return h('a', { href: item.href, class: active ? 'active' : null, 'aria-current': active ? 'page' : null, onclick: () => setNavOpen(false) },
             icon(item.icon),
             item.label,
             item.count && h('span', { class: 'count' }, item.count()),
@@ -218,6 +277,7 @@ function shell(crumbs, content) {
           me?.serverVersion && h('span', { class: 'sidebar-version-tag mono' }, 'v' + me.serverVersion)),
         h('div', { class: 'sidebar-copyright' }, t('© 2026 DSMatrix 版权所有')))),
     h('header', { class: 'topbar' },
+      navToggleBtn,
       topbarNav,
       h('div', { class: 'spacer' }),
       me?.role === 'auditor' && badge(t('只读 · 安全审计员'), 'plain'),
@@ -255,7 +315,8 @@ function shell(crumbs, content) {
             h('div', { class: 'security-banner-sub' }, subText)),
           actionBtn)
       })(),
-      content)))
+      content))
+  root.replaceChildren(shellNode)
 }
 
 /** The bootstrap session has no person behind it; name it in the console's language. */
@@ -366,7 +427,7 @@ function capsOf(user) {
 function visibleNav(user) {
   const caps = capsOf(user)
   if (caps?.consoleScope === 'kb_manager') {
-    return [{ group: t('工作区配置'), items: [{ href: '#/knowledge', label: t('知识库'), icon: 'folder', warnCount: () => counts.kbPendingSubmissions }] }]
+    return [{ group: t('工作区'), items: [{ href: '#/knowledge', label: t('知识库'), icon: 'folder', warnCount: () => counts.kbPendingSubmissions }] }]
   }
   return NAV.map(group => ({
     ...group,
@@ -442,6 +503,9 @@ async function route() {
   } else if (bareHash === '#/departments') {
     lastHash = '#/members'
     history.replaceState(null, '', lastHash)
+  } else if (bareHash === '#/capabilities' || bareHash === '#/extensions') {
+    lastHash = '#/skills'
+    history.replaceState(null, '', lastHash)
   }
   const [hash, query = ''] = (location.hash || '#/overview').split('?')
   let currentHash = location.hash
@@ -458,6 +522,10 @@ async function route() {
       if (helpers.isKbManagerOnly() && !hash.startsWith('#/knowledge')) {
         lastHash = '#/knowledge'
         location.replace('#/knowledge')
+        return
+      }
+      if (hash === '#/audit' && !helpers.canViewAudit()) {
+        shell([{ label: t('审计日志') }], callout('warn', t('当前角色无权查看审计日志。三员分立模式下仅安全审计员可访问审计日志')))
         return
       }
       const routeCtx = {
@@ -548,11 +616,11 @@ async function login(prefetchedInfo) {
     const renderLoginForm = () => {
       const formError = h('div', { class: 'error', role: 'alert' })
       const emailInput = h('input', {
-        type: 'email', autocomplete: 'email', placeholder: 'admin@example.com',
+        id: 'login-email', type: 'email', autocomplete: 'email', placeholder: 'admin@example.com',
         oninput: () => setFieldError(emailInput, formError, ''),
       })
       const pwInput = h('input', {
-        type: 'password', autocomplete: 'current-password', placeholder: t('请输入登录密码'),
+        id: 'login-password', type: 'password', autocomplete: 'current-password', placeholder: t('请输入登录密码'),
         oninput: () => setFieldError(pwInput, formError, ''),
       })
       const submitBtn = button(t('登录'), { type: 'submit', kind: primary ? 'primary wide' : 'wide' })
@@ -587,20 +655,20 @@ async function login(prefetchedInfo) {
         }
       }
       host.replaceChildren(h('form', { onsubmit: submit },
-        h('div', { class: 'field' }, h('label', {}, t('邮箱')), emailInput),
-        h('div', { class: 'field' }, h('label', {}, t('密码')), passwordInputWrap(pwInput), formError),
+        h('div', { class: 'field' }, h('label', { for: 'login-email' }, t('邮箱')), emailInput),
+        h('div', { class: 'field' }, h('label', { for: 'login-password' }, t('密码')), passwordInputWrap(pwInput), formError),
         submitBtn))
       return emailInput
     }
     const renderChangeForm = (flowId, email) => {
       const formError = h('div', { class: 'error', role: 'alert' })
       const newInput = h('input', {
-        type: 'password', autocomplete: 'new-password',
+        id: 'login-new-password', type: 'password', autocomplete: 'new-password',
         placeholder: t('新密码（至少 8 位，含字母和数字）'),
         oninput: () => setFieldError(newInput, formError, ''),
       })
       const confirmInput = h('input', {
-        type: 'password', autocomplete: 'new-password',
+        id: 'login-confirm-password', type: 'password', autocomplete: 'new-password',
         placeholder: t('再次输入新密码'),
         oninput: () => setFieldError(confirmInput, formError, ''),
       })
@@ -636,8 +704,8 @@ async function login(prefetchedInfo) {
       }
       host.replaceChildren(h('form', { onsubmit: submit },
         callout('info', tf('首次使用密码登录须设置新密码（{email}）', { email })),
-        h('div', { class: 'field' }, h('label', {}, t('新密码')), passwordInputWrap(newInput)),
-        h('div', { class: 'field' }, h('label', {}, t('确认新密码')), passwordInputWrap(confirmInput), formError),
+        h('div', { class: 'field' }, h('label', { for: 'login-new-password' }, t('新密码')), passwordInputWrap(newInput)),
+        h('div', { class: 'field' }, h('label', { for: 'login-confirm-password' }, t('确认新密码')), passwordInputWrap(confirmInput), formError),
         submitBtn,
         button(t('返回登录'), { kind: 'ghost wide', onclick: () => { const input = renderLoginForm(); input.focus() } })))
       newInput.focus()
@@ -649,7 +717,7 @@ async function login(prefetchedInfo) {
   const buildDevForm = (primary) => {
     const formError = h('div', { class: 'error', role: 'alert' })
     const emailInput = h('input', {
-      type: 'email', autocomplete: 'email', placeholder: 'admin@example.com',
+      id: 'login-dev-email', type: 'email', autocomplete: 'email', placeholder: 'admin@example.com',
       oninput: () => setFieldError(emailInput, formError, ''),
     })
     const submitBtn = button(t('使用评估邮箱登录'), { type: 'submit', kind: primary ? 'primary wide' : 'wide' })
@@ -679,7 +747,7 @@ async function login(prefetchedInfo) {
       input: emailInput,
       node: h('form', { class: 'login-inline-form', onsubmit: submit },
         h('div', { class: 'field' },
-          h('label', {}, t('评估邮箱'), ' ', badge(t('仅限试用'), 'warn plain')),
+          h('label', { for: 'login-dev-email' }, t('评估邮箱'), ' ', badge(t('仅限试用'), 'warn plain')),
           emailInput,
           h('div', { class: 'help' }, t('由 DSMATRIX_DEV_LOGIN=1 控制，正式使用前请启用正式登录方式并将其设为 0 后重启')),
           formError),

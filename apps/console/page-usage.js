@@ -257,14 +257,16 @@ const ERROR_TEXT = {
 
 function detailFilterControls(ctx, people, here, statusOptions, status) {
   const go = (changes) => { location.hash = here(changes) }
+  const currentUserId = ctx.query.get('user') ?? ''
+  const currentUser = currentUserId ? people.get(currentUserId) : null
   return [
     select(statusOptions, status, value => go({ status: value }), t('状态')),
-    select([['', t('全部成员')], ...[...people.values()].map(user => [user.id, user.name])], ctx.query.get('user') ?? '', value => {
-      const changes = { user: value }
-      if (value) changes.department = ''
-      go(changes)
-    }, t('成员')),
-  ]
+    currentUser && button(tf('成员：{name}', { name: currentUser.name }), {
+      kind: 'small',
+      iconName: 'x',
+      onclick: () => go({ user: '' }),
+    }),
+  ].filter(Boolean)
 }
 
 async function requestsPanel(ctx, params, people, modelName, here) {

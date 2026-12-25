@@ -1,5 +1,5 @@
 import { t, tf } from './i18n.js'
-import { api, apiBinary } from './api.js'
+import { api } from './api.js'
 import { contextTokens } from './format.js'
 import { loc } from './localized.js'
 import { mcpJsonErrorText, parseMcpJsonDetailed } from './mcp-json.js'
@@ -582,13 +582,15 @@ export async function renderDetail(ctx, id, tab = 'config') {
     }) }))
   const tabsHost = h('div')
   const normalizedTab = tab === 'config' || tab === 'core' ? 'models' : tab === 'history' || tab === 'json' ? 'advanced' : tab
+  const secTierLabelFor = (tier) => tier === 'strict' ? t('严格') : tier === 'relaxed' ? t('宽松') : tier === 'standard' ? t('标准') : t('跟随组织默认')
+  let secTierNode = null
   const drawTabs = () => {
     const tabItems = [
       { id: 'models', label: t('模型'), href: scope + '/models', dirty: modelsDirty() },
-      { id: 'tools', label: t('工具权限'), href: scope + '/tools', dirty: toolsDirty() },
-      { id: 'extensions', label: t('插件、Skill 与 MCP'), href: scope + '/extensions', dirty: extensionsDirty() },
+      { id: 'extensions', label: t('能力与知识'), href: scope + '/extensions', dirty: extensionsDirty() },
+      { id: 'tools', label: t('工具与安全'), href: scope + '/tools', dirty: toolsDirty() },
       { id: 'assign', label: t('分配与生效'), href: scope + '/assign', count: mine.length },
-      { id: 'advanced', label: t('高级与历史'), href: scope + '/advanced', count: profile.versions.length, dirty: advancedDirty() },
+      { id: 'advanced', label: t('版本与高级'), href: scope + '/advanced', count: profile.versions.length, dirty: advancedDirty() },
     ]
     tabsHost.replaceChildren(tabs(tabItems, normalizedTab))
   }
@@ -599,6 +601,7 @@ export async function renderDetail(ctx, id, tab = 'config') {
     else clearStoredDraft(id)
     savebar.classList.toggle('hidden', !value || !editable)
     ctx.setDirty(value, scope)
+    if (secTierNode) secTierNode.textContent = secTierLabelFor(draft.spec?.securityProfile)
     drawTabs()
     clearTimeout(validateTimer)
     validateController?.abort()
@@ -692,13 +695,32 @@ export async function renderDetail(ctx, id, tab = 'config') {
           ])
       : [],
   })
+  const reachedDevices = devices.filter(device => device.status === 'active' && reach.has(device.user_id))
+  const syncedReachedDevices = reachedDevices.filter(device => device.in_sync === true).length
+  secTierNode = h('a', { class: 'kb-quota-metric-value', href: scope + '/tools' }, secTierLabelFor(draft.spec?.securityProfile))
+  const metaStrip = h('section', { class: 'kb-quota-strip profile-meta-strip', 'aria-label': t('场景包摘要') },
+    h('div', { class: 'kb-quota-strip-metrics' },
+      h('div', { class: 'kb-quota-metric' },
+        h('span', { class: 'kb-quota-metric-label' }, t('当前版本')),
+        h('span', { class: 'kb-quota-metric-value mono' }, 'v' + profile.current_version)),
+      h('div', { class: 'kb-quota-metric' },
+        h('span', { class: 'kb-quota-metric-label' }, t('覆盖范围')),
+        h('a', { class: 'kb-quota-metric-value num', href: scope + '/assign' }, mine.length === 0 ? t('未分配') : tf('{n} 人（{b} 条分配）', { n: reach.size, b: mine.length }))),
+      h('div', { class: 'kb-quota-metric' },
+        h('span', { class: 'kb-quota-metric-label' }, t('设备同步')),
+        h('span', { class: 'kb-quota-metric-value num' }, reachedDevices.length === 0 ? t('暂无在线设备') : tf('{s} / {t} 台已同步', { s: syncedReachedDevices, t: reachedDevices.length }))),
+      h('div', { class: 'kb-quota-metric' },
+        h('span', { class: 'kb-quota-metric-label' }, t('安全级别')),
+        secTierNode)))
+
   ctx.render([{ label: t('场景包'), href: '#/profiles' }, { label: draft.name }], [
     head,
     archived && callout('warn', t('该场景包已归档，当前仅支持查看。点击「恢复场景包」可重新启用编辑与分配')),
+    metaStrip,
     tabsHost,
     body,
     savebar,
-  ])
+  ].filter(Boolean))
   if (ctx.signal?.aborted) return
   changed()
 }
@@ -1558,14 +1580,12 @@ function advancedTab(ctx, profile, users, draft, changed, writable, openJson = f
 
     const hostedHost = h('div', {}, skeletonList(2))
     const formatMb = (bytes) => (Number(bytes) / (1024 * 1024)).toFixed(1) + ' MB'
-    let hostedMaxBytes = null
     const refreshHosted = async () => {
       try {
         const res = await api('GET', '/admin/api/runtime-packs')
-        if (typeof res?.maxBytes === 'number' && res.maxBytes > 0) hostedMaxBytes = res.maxBytes
         const list = res?.packages ?? []
         if (list.length === 0) {
-          hostedHost.replaceChildren(h('div', { class: 'help' }, t('暂无已上传的运行时包；可直接上传官方或企业构建的运行时 zip，一键填入上方下载地址')))
+          hostedHost.replaceChildren(h('div', { class: 'help' }, t('暂无已上传的运行时包；可前往「设备与分发 → 客户端与运行时」上传官方或企业构建的运行时 zip 后在此一键填入')))
           return
         }
         hostedHost.replaceChildren(table([
@@ -1586,36 +1606,7 @@ function advancedTab(ctx, profile, users, draft, changed, writable, openJson = f
                 toast(t('已填入策略草稿，保存后下发给设备'))
               },
             }) : null
-            const delBtn = writable ? button(t('删除'), {
-              kind: 'small',
-              onclick: () => busy(delBtn, async () => {
-                try {
-                  await api('DELETE', '/admin/api/runtime-packs/' + p.sha256)
-                  toast(t('已删除托管运行时包'))
-                  await refreshHosted()
-                } catch (err) {
-                  if (err.code === 'runtime_pack_in_use') {
-                    const names = (err.profiles ?? []).map(pr => pr.name).join('、')
-                    if (await confirmAction({
-                      title: t('确认强制删除正在使用的运行时包？'),
-                      text: tf('以下场景包仍引用该哈希：{profiles}。删除后客户端将无法从本服务端下载它。', { profiles: names }),
-                      confirmLabel: t('强制删除'),
-                    })) {
-                      try {
-                        await api('DELETE', '/admin/api/runtime-packs/' + p.sha256 + '?force=1')
-                        toast(t('已强制删除托管运行时包'))
-                        await refreshHosted()
-                      } catch (forceErr) {
-                        toast(forceErr.message, 'bad')
-                      }
-                    }
-                  } else {
-                    toast(err.message, 'bad')
-                  }
-                }
-              }),
-            }) : null
-            return h('div', { class: 'row-actions' }, fillBtn, delBtn)
+            return h('div', { class: 'row-actions' }, fillBtn)
           } },
         ], list))
       } catch (err) {
@@ -1623,40 +1614,6 @@ function advancedTab(ctx, profile, users, draft, changed, writable, openJson = f
       }
     }
     void refreshHosted()
-
-    const fileInput = h('input', { type: 'file', accept: '.zip', hidden: true })
-    const uploadBtn = writable ? button(t('上传运行时包 (.zip)'), {
-      kind: 'secondary',
-      onclick: () => fileInput.click(),
-    }) : null
-    if (writable) {
-      fileInput.addEventListener('change', async () => {
-        const file = fileInput.files?.[0]
-        fileInput.value = ''
-        if (!file) return
-        if (hostedMaxBytes !== null && file.size > hostedMaxBytes) {
-          toast(tf('文件体积 ({size}) 超过服务端允许上限 ({max})', {
-            size: formatMb(file.size),
-            max: formatMb(hostedMaxBytes),
-          }), 'bad')
-          return
-        }
-        await busy(uploadBtn, async () => {
-          try {
-            const uploaded = await apiBinary(
-              'POST',
-              '/admin/api/runtime-packs?filename=' + encodeURIComponent(file.name),
-              file,
-              'application/zip',
-            )
-            toast(tf('已上传 {plat} {ver}', { plat: uploaded.platform, ver: uploaded.runtimeVersion }))
-            await refreshHosted()
-          } catch (err) {
-            toast(err.message, 'bad')
-          }
-        })
-      })
-    }
 
     return panel({
       title: t('运行环境'),
@@ -1691,10 +1648,9 @@ function advancedTab(ctx, profile, users, draft, changed, writable, openJson = f
         pkgField('mac-arm64', 'macOS Apple Silicon (arm64)'),
         h('div', { class: 'subsection' },
           h('div', { class: 'toolbar' },
-            h('div', { class: 'section-title' }, t('服务端托管运行时包')),
+            h('div', { class: 'section-title' }, t('从已托管运行时包选用')),
             h('span', { class: 'spacer' }),
-            uploadBtn,
-            fileInput,
+            h('a', { class: 'btn small ghost', href: '#/updates?view=runtime' }, t('管理全局运行时包')),
           ),
           hostedHost,
         ),
@@ -1861,7 +1817,7 @@ function profileCatalogModel(catalog, model) {
 }
 
 /** Build a DesiredState/ProfileSpec ModelEntry aligned with DSH pi-ai fields from a catalog model. */
-function modelEntryFromCatalog(catalog, item) {
+export function modelEntryFromCatalog(catalog, item) {
   const model = profileCatalogModel(catalog, item)
   const entry = {
     id: model.id,
@@ -1896,7 +1852,7 @@ function catalogModelChoices(catalog, selectable, chosen) {
     }))))
 }
 
-function isCatalogRoute(ctx, route, credential) {
+export function isCatalogRoute(ctx, route, credential) {
   return ctx.me.gatewayUrl !== undefined
     && route.credential === credential && route.baseURL.replace(/\/+$/, '') === ctx.me.gatewayUrl.replace(/\/+$/, '')
 }
@@ -2139,6 +2095,7 @@ function compareDialog(versions, version) {
   const previous = versions[index + 1]
   return openDialog({
     title: previous ? tf('v{from} 到 v{to} 的变化', { from: previous.version, to: version.version }) : tf('v{n}（第一个版本）', { n: version.version }),
+    drawer: true,
     wide: true,
     build: (close) => ({
       body: lineDiff(stableJson(previous?.spec ?? {}), stableJson(version.spec)),

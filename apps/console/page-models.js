@@ -8,7 +8,8 @@ import {
   addReasoningLevel, CATALOG_MODEL_ID, findPresetByUrl, guessModelSpec, INPUT_MODALITIES, PRESET_GROUPS, presetText, PROVIDER_PRESETS,
   REASONING_LEVELS, removeReasoningLevel, renameReasoningLevel, setReasoningWire,
 } from './presets.js'
-import { badge, busy, button, callout, confirmAction, empty, field, h, openDialog, pageHead, panel, pill, searchBox, select, setFieldError, switchControl, table, toast } from './ui.js'
+import { openAssetProfilesDialog } from './asset-profiles.js'
+import { badge, busy, button, callout, confirmAction, copyButton, empty, field, h, openDialog, pageHead, panel, pill, readOnlyBanner, searchBox, select, setFieldError, switchControl, table, toast } from './ui.js'
 
 const INPUT_MODALITY_LABELS = { text: t('文本'), image: t('图片') }
 const INITIAL_REASONING_EFFORTS = { off: null, low: 'low', medium: 'medium', high: 'high' }
@@ -100,12 +101,33 @@ export async function render(ctx) {
   }
 
   const hasProviders = catalog.upstreams.length > 0
-  ctx.render([{ label: t('模型库') }], [
+  const unlinkedEnabled = catalog.models.filter(m => m.enabled && (referencedBy.get(m.id)?.length ?? 0) === 0)
+  const gatewayStrip = ctx.me.gateway === 'direct'
+    ? h('section', { class: 'kb-quota-strip', 'aria-label': t('内置网关状态') },
+      h('div', { class: 'kb-quota-strip-head' },
+        badge(t('内置直连网关运行中'), 'ok')),
+      h('div', { class: 'kb-quota-strip-metrics' },
+        ctx.me.gatewayUrl && h('div', { class: 'kb-quota-metric' },
+          h('span', { class: 'kb-quota-metric-label' }, t('网关入口')),
+          h('span', { class: 'kb-quota-metric-value mono' }, ctx.me.gatewayUrl)),
+        ctx.me.gatewayCredential && h('div', { class: 'kb-quota-metric' },
+          h('span', { class: 'kb-quota-metric-label' }, t('下发凭据名')),
+          h('span', { class: 'kb-quota-metric-value mono' }, ctx.me.gatewayCredential)),
+        h('div', { class: 'kb-quota-metric' },
+          h('span', { class: 'kb-quota-metric-label' }, t('已启用模型')),
+          h('span', { class: 'kb-quota-metric-value num' }, tf('{n} 个', { n: catalog.models.filter(m => m.enabled).length })))),
+      ctx.me.gatewayUrl && h('div', { class: 'kb-quota-strip-action' }, copyButton(ctx.me.gatewayUrl, { iconOnly: true })))
+    : null
+
+  ctx.render([{ label: t('模型与网关') }], [
     pageHead({
-      title: t('模型库'),
+      title: t('模型与网关'),
       actions: writable && hasProviders ? [button(t('添加服务商'), { kind: 'primary', iconName: 'plus', onclick: () => providerPickerDialog(ctx, catalog) })] : [],
     }),
+    !writable && readOnlyBanner(t('模型与网关由系统管理员维护，当前为只读视图')),
+    gatewayStrip,
     ctx.me.gateway !== 'direct' && callout('warn', t('模型库仅在内置托管模式下生效（DSMATRIX_GATEWAY=direct）')),
+    writable && unlinkedEnabled.length > 0 && callout('info', tf('有 {n} 个已启用模型尚未关联到任何场景包，可在下方「场景包」列直接勾选分发给员工', { n: unlinkedEnabled.length })),
     !hasProviders && panel({ body: empty({
       iconName: 'gateway',
       title: t('暂无模型服务商'),
@@ -135,7 +157,17 @@ export async function render(ctx) {
           h('div', { class: 'cell-sub mono' }, model.id, model.upstreamModel !== model.id && ' → ' + model.upstreamModel)) },
         { label: t('场景包'), className: 'wrap', cell: model => {
           const used = referencedBy.get(model.id) ?? []
-          return used.length === 0 ? h('span', { class: 'faint' }, '—') : used.map((profile, index) => [index > 0 && '、', h('a', { href: '#/profiles/' + profile.id }, profile.name)])
+          const linkBtn = writable && model.enabled
+            ? button(used.length > 0 ? tf('关联 ({n})', { n: used.length }) : t('关联场景包'), {
+              kind: 'small ghost',
+              iconName: 'layers',
+              onclick: () => openAssetProfilesDialog(ctx, { kind: 'model', asset: model, profiles: profileList, catalog }),
+            })
+            : null
+          if (used.length === 0) return linkBtn ?? h('span', { class: 'faint' }, '—')
+          return h('div', { class: 'title-line' },
+            h('span', {}, used.map((profile, index) => [index > 0 && '、', h('a', { href: '#/profiles/' + profile.id }, profile.name)])),
+            linkBtn)
         } },
         { label: t('输入 / 输出（元 / 百万 Token）'), className: 'num', cell: model => model.prices.input === null
           ? (writable

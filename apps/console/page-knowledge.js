@@ -6,7 +6,7 @@ import { renderMarkdown } from './markdown.js'
 import { orgTreePicker, openFloatingMenu } from './org-tree.js'
 import {
   badge, busy, button, callout, confirmAction, empty, field, h, icon, openDialog, orgDisplayName, pageHead, panel,
-  searchBox, select, setFieldError, skeletonList, table, tabs, timeCell, toast,
+  saveBar, searchBox, segmentedControl, select, setFieldError, skeletonList, table, tabs, timeCell, toast,
 } from './ui.js'
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/
@@ -341,13 +341,92 @@ function renderCodeWithLines(text) {
     h('pre', { class: 'kb-source-code' }, text))
 }
 
-function openPreviewDrawer({ title, relPath, sizeBytes, mimeType, previewUrl, downloadUrl }) {
+function loadPreviewInto(contentHost, { title, relPath, sizeBytes, mimeType, previewUrl }, controller) {
   const ext = fileExt(relPath)
-  const contentHost = h('div', { class: 'kb-preview-body' }, skeletonList(3))
-  const controller = new AbortController()
   const showFallback = (msg) => {
     contentHost.replaceChildren(callout('warn', msg))
   }
+  void (async () => {
+    if (ext === '.pdf') {
+      try {
+        const headRes = await fetch(previewUrl, { method: 'HEAD', credentials: 'same-origin', signal: controller.signal })
+        if (!headRes.ok) {
+          const data = headRes.status === 401 ? { error: 'unauthorized' } : { error: 'kb_preview_unsupported' }
+          if (headRes.status === 401) handleUnauthorized(previewUrl, 'unauthorized')
+          throw mapApiError(data, headRes.status)
+        }
+        if (controller.signal.aborted) return
+        contentHost.replaceChildren(h('iframe', { class: 'kb-pdf-frame', src: previewUrl, title }))
+      } catch (error) {
+        if (error?.name === 'AbortError') return
+        showFallback(error?.message || t('预览加载失败，请下载查看'))
+      }
+      return
+    }
+    if (IMAGE_EXTS.has(ext)) {
+      const img = h('img', { class: 'kb-image-preview', src: previewUrl, alt: title })
+      img.addEventListener('error', () => {
+        showFallback(t('预览加载失败，请下载查看'))
+      })
+      contentHost.replaceChildren(h('div', { class: 'kb-image-wrap' }, img))
+      return
+    }
+    if (TEXT_EXTS.has(ext) || ext === '') {
+      if ((sizeBytes ?? 0) > 1024 * 1024) {
+        showFallback(mapApiError({ error: 'kb_preview_too_large' }, 413).message)
+        return
+      }
+      try {
+        const response = await fetch(previewUrl, { credentials: 'same-origin', signal: controller.signal })
+        if (!response.ok) {
+          const data = await response.json().catch(() => null)
+          if (response.status === 401) handleUnauthorized(previewUrl, data?.error)
+          throw mapApiError(data, response.status)
+        }
+        const text = await response.text()
+        if (controller.signal.aborted) return
+        if (ext === '.md' || ext === '.markdown') {
+          contentHost.replaceChildren(renderMarkdown(text, { className: 'md-content kb-markdown', headingOffset: 1 }))
+        } else if (ext === '.csv' || ext === '.tsv') {
+          const rows = parseCsvRows(text, ext === '.tsv' ? '\t' : ',')
+          const header = rows[0] ?? []
+          const rawBodyRows = rows.slice(1, CSV_MAX_ROWS + 1)
+          const colCount = Math.min(CSV_MAX_COLS, Math.max(header.length, ...rawBodyRows.map(r => r.length), 0))
+          const maxBodyRows = colCount > 0 ? Math.max(1, Math.floor(CSV_MAX_CELLS / colCount)) : CSV_MAX_ROWS
+          const bodyRows = rawBodyRows.slice(0, maxBodyRows)
+          const colIndices = Array.from({ length: colCount }, (_, i) => i)
+          const truncatedColsOrCells = Boolean(rows.colsTruncated) || rawBodyRows.length > maxBodyRows
+          contentHost.replaceChildren(...[
+            h('div', { class: 'kb-csv-wrap' },
+              h('table', { class: 'data' },
+                h('thead', {}, h('tr', {}, colIndices.map(i => h('th', {}, header[i] ?? '')))),
+                h('tbody', {}, bodyRows.map(r => h('tr', {}, colIndices.map(i => h('td', {}, r[i] ?? ''))))))),
+            truncatedColsOrCells
+              ? h('p', { class: 'muted' }, tf('已截断预览（最多 {cols} 列 / {cells} 个单元格），完整内容请下载查看', { cols: CSV_MAX_COLS, cells: CSV_MAX_CELLS }))
+              : rows.length > CSV_MAX_ROWS + 1 ? h('p', { class: 'muted' }, tf('仅展示前 {n} 行，完整内容请下载查看', { n: CSV_MAX_ROWS })) : null,
+          ].filter(Boolean))
+        } else {
+          contentHost.replaceChildren(renderCodeWithLines(text))
+        }
+      } catch (error) {
+        if (error?.name === 'AbortError') return
+        showFallback(error?.message || t('该文件暂不支持在线预览，请下载查看'))
+      }
+      return
+    }
+    contentHost.replaceChildren(
+      callout('info', t('Office 文档与二进制文件不在控制台直接渲染，请下载查看或在客户端右侧栏打开预览')),
+      h('dl', { class: 'props' },
+        h('dt', {}, t('相对路径')), h('dd', { class: 'mono' }, relPath),
+        h('dt', {}, t('MIME 类型')), h('dd', { class: 'mono' }, mimeType || 'application/octet-stream'),
+        h('dt', {}, t('文件大小')), h('dd', {}, bytes(sizeBytes ?? 0))),
+    )
+  })()
+}
+
+function openPreviewDrawer({ title, relPath, sizeBytes, mimeType, previewUrl, downloadUrl }) {
+  const contentHost = h('div', { class: 'kb-preview-body' }, skeletonList(3))
+  const controller = new AbortController()
   void openDialog({
     title,
     wide: true,
@@ -371,82 +450,7 @@ function openPreviewDrawer({ title, relPath, sizeBytes, mimeType, previewUrl, do
           },
         }, icon('download'), t('下载')))
       }
-      void (async () => {
-        if (ext === '.pdf') {
-          try {
-            const headRes = await fetch(previewUrl, { method: 'HEAD', credentials: 'same-origin', signal: controller.signal })
-            if (!headRes.ok) {
-              const data = headRes.status === 401 ? { error: 'unauthorized' } : { error: 'kb_preview_unsupported' }
-              if (headRes.status === 401) handleUnauthorized(previewUrl, 'unauthorized')
-              throw mapApiError(data, headRes.status)
-            }
-            if (controller.signal.aborted) return
-            contentHost.replaceChildren(h('iframe', { class: 'kb-pdf-frame', src: previewUrl, title }))
-          } catch (error) {
-            if (error?.name === 'AbortError') return
-            showFallback(error?.message || t('预览加载失败，请下载查看'))
-          }
-          return
-        }
-        if (IMAGE_EXTS.has(ext)) {
-          const img = h('img', { class: 'kb-image-preview', src: previewUrl, alt: title })
-          img.addEventListener('error', () => {
-            showFallback(t('预览加载失败，请下载查看'))
-          })
-          contentHost.replaceChildren(h('div', { class: 'kb-image-wrap' }, img))
-          return
-        }
-        if (TEXT_EXTS.has(ext) || ext === '') {
-          if ((sizeBytes ?? 0) > 1024 * 1024) {
-            showFallback(mapApiError({ error: 'kb_preview_too_large' }, 413).message)
-            return
-          }
-          try {
-            const response = await fetch(previewUrl, { credentials: 'same-origin', signal: controller.signal })
-            if (!response.ok) {
-              const data = await response.json().catch(() => null)
-              if (response.status === 401) handleUnauthorized(previewUrl, data?.error)
-              throw mapApiError(data, response.status)
-            }
-            const text = await response.text()
-            if (controller.signal.aborted) return
-            if (ext === '.md' || ext === '.markdown') {
-              contentHost.replaceChildren(renderMarkdown(text, { className: 'md-content kb-markdown', headingOffset: 1 }))
-            } else if (ext === '.csv' || ext === '.tsv') {
-              const rows = parseCsvRows(text, ext === '.tsv' ? '\t' : ',')
-              const header = rows[0] ?? []
-              const rawBodyRows = rows.slice(1, CSV_MAX_ROWS + 1)
-              const colCount = Math.min(CSV_MAX_COLS, Math.max(header.length, ...rawBodyRows.map(r => r.length), 0))
-              const maxBodyRows = colCount > 0 ? Math.max(1, Math.floor(CSV_MAX_CELLS / colCount)) : CSV_MAX_ROWS
-              const bodyRows = rawBodyRows.slice(0, maxBodyRows)
-              const colIndices = Array.from({ length: colCount }, (_, i) => i)
-              const truncatedColsOrCells = Boolean(rows.colsTruncated) || rawBodyRows.length > maxBodyRows
-              contentHost.replaceChildren(...[
-                h('div', { class: 'kb-csv-wrap' },
-                  h('table', { class: 'data' },
-                    h('thead', {}, h('tr', {}, colIndices.map(i => h('th', {}, header[i] ?? '')))),
-                    h('tbody', {}, bodyRows.map(r => h('tr', {}, colIndices.map(i => h('td', {}, r[i] ?? ''))))))),
-                truncatedColsOrCells
-                  ? h('p', { class: 'muted' }, tf('已截断预览（最多 {cols} 列 / {cells} 个单元格），完整内容请下载查看', { cols: CSV_MAX_COLS, cells: CSV_MAX_CELLS }))
-                  : rows.length > CSV_MAX_ROWS + 1 ? h('p', { class: 'muted' }, tf('仅展示前 {n} 行，完整内容请下载查看', { n: CSV_MAX_ROWS })) : null,
-              ].filter(Boolean))
-            } else {
-              contentHost.replaceChildren(renderCodeWithLines(text))
-            }
-          } catch (error) {
-            if (error?.name === 'AbortError') return
-            showFallback(error?.message || t('该文件暂不支持在线预览，请下载查看'))
-          }
-          return
-        }
-        contentHost.replaceChildren(
-          callout('info', t('Office 文档与二进制文件不在控制台直接渲染，请下载查看或在客户端右侧栏打开预览')),
-          h('dl', { class: 'props' },
-            h('dt', {}, t('相对路径')), h('dd', { class: 'mono' }, relPath),
-            h('dt', {}, t('MIME 类型')), h('dd', { class: 'mono' }, mimeType || 'application/octet-stream'),
-            h('dt', {}, t('文件大小')), h('dd', {}, bytes(sizeBytes ?? 0))),
-        )
-      })()
+      loadPreviewInto(contentHost, { title, relPath, sizeBytes, mimeType, previewUrl }, controller)
       return {
         body: [
           h('div', { class: 'kb-preview-meta muted mono' }, relPath, ' · ', bytes(sizeBytes ?? 0)),
@@ -461,8 +465,10 @@ function openPreviewDrawer({ title, relPath, sizeBytes, mimeType, previewUrl, do
 }
 
 function openCreateSpaceDialog(onCreated, existingSlugs = []) {
+  let dirty = false
   openDialog({
     title: t('新建知识空间'),
+    isDirty: () => dirty,
     build: (close) => {
       let slugTouched = false
       const nameErr = h('div', { class: 'error', role: 'alert' })
@@ -471,6 +477,7 @@ function openCreateSpaceDialog(onCreated, existingSlugs = []) {
         maxlength: 120,
         placeholder: t('例如：研发工程规范'),
         oninput: () => {
+          dirty = true
           setFieldError(nameInput, nameErr, '')
           if (!slugTouched) {
             slugInput.value = suggestSpaceSlug(nameInput.value, existingSlugs)
@@ -483,6 +490,7 @@ function openCreateSpaceDialog(onCreated, existingSlugs = []) {
         class: 'mono',
         placeholder: 'engineering-specs',
         oninput: () => {
+          dirty = true
           setFieldError(slugInput, slugErr, '')
           slugTouched = slugInput.value.trim() !== ''
         },
@@ -633,11 +641,23 @@ async function openFolderRenameDialog(space, prefix, onDone) {
 function openReviewDialog(sub, onDone) {
   const previewUrl = '/admin/api/kb/submissions/' + encodeURIComponent(sub.id) + '/preview'
   const downloadUrl = '/admin/api/kb/submissions/' + encodeURIComponent(sub.id) + '/download'
-  openDialog({
+  const controller = new AbortController()
+  const noteInput = h('textarea', { rows: 3, maxlength: 1000, placeholder: t('审核意见（驳回时建议填写原因）') })
+  void openDialog({
     title: tf('审核投稿：{title}', { title: sub.title }),
+    drawer: true,
+    wide: true,
+    isDirty: () => noteInput.value.trim() !== '',
     build: (close) => {
-      const noteInput = h('textarea', { rows: 3, maxlength: 1000, placeholder: t('审核意见（驳回时建议填写原因）') })
       let submitting = false
+      const previewHost = h('div', { class: 'kb-preview-body' }, skeletonList(3))
+      loadPreviewInto(previewHost, {
+        title: sub.title,
+        relPath: sub.relPath,
+        sizeBytes: sub.sizeBytes,
+        mimeType: sub.mimeType,
+        previewUrl,
+      }, controller)
       const rejectBtn = button(t('驳回'), { kind: 'danger-outline', onclick: (event) => busy(event.currentTarget, async () => {
         if (submitting) return
         submitting = true
@@ -680,21 +700,16 @@ function openReviewDialog(sub, onDone) {
             h('dt', {}, t('目标路径')), h('dd', { class: 'mono' }, sub.relPath),
             h('dt', {}, t('文件大小')), h('dd', {}, bytes(sub.sizeBytes)),
             sub.note && h('dt', {}, t('投稿说明')), sub.note && h('dd', {}, sub.note)),
-          h('div', { class: 'title-line' },
-            button(t('预览内容'), { kind: 'small', iconName: 'fileText', onclick: () => openPreviewDrawer({
-              title: sub.title,
-              relPath: sub.relPath,
-              sizeBytes: sub.sizeBytes,
-              mimeType: sub.mimeType,
-              previewUrl,
-              downloadUrl,
-            }) }),
-            button(t('下载原文件'), { kind: 'small ghost', iconName: 'download', onclick: (event) => {
-              void guardDownload(event.currentTarget, () => verifiedDownload(downloadUrl, fileNameOf(sub.relPath))).catch((error) => {
-                if (error?.status !== 401) toast(error.message || t('下载失败'), 'bad')
-              })
-            } })),
-          field(t('审核意见'), noteInput),
+          h('div', { class: 'subsection' },
+            h('div', { class: 'subsection-head' },
+              h('div', { class: 'section-title' }, t('文档预览')),
+              button(t('下载原文件'), { kind: 'small ghost', iconName: 'download', onclick: (event) => {
+                void guardDownload(event.currentTarget, () => verifiedDownload(downloadUrl, fileNameOf(sub.relPath))).catch((error) => {
+                  if (error?.status !== 401) toast(error.message || t('下载失败'), 'bad')
+                })
+              } })),
+            previewHost),
+          h('div', { class: 'subsection' }, field(t('审核意见'), noteInput)),
         ],
         actions: [
           button(t('取消'), { onclick: () => close() }),
@@ -703,13 +718,15 @@ function openReviewDialog(sub, onDone) {
         ],
       }
     },
+  }).finally(() => {
+    controller.abort()
   })
 }
 
 function openSubmissionDetailDialog(sub) {
   openDialog({
     title: sub.title,
-    compact: true,
+    drawer: true,
     build: (close) => ({
       body: [
         h('dl', { class: 'props' },
@@ -746,14 +763,12 @@ export async function renderList(ctx) {
     ? (subRes.submissions ?? []).length
     : (ctx.counts?.kbPendingSubmissions ?? 0)
 
-  const switcher = isSecadminOnly
+  const listTabs = isSecadminOnly
     ? null
-    : h('div', { class: 'segmented small' },
-      h('a', { href: '#/knowledge', class: view === 'spaces' ? 'active' : '' }, t('企业知识库')),
-      h('a', { href: '#/knowledge?view=submissions', class: view === 'submissions' ? 'active' : '' },
-        t('员工共享审核'),
-        pendingCount > 0 && [' ', badge(String(pendingCount), 'warn plain')]),
-    )
+    : tabs([
+      { id: 'spaces', label: t('知识空间'), href: '#/knowledge' },
+      { id: 'submissions', label: t('员工共享审核'), href: '#/knowledge?view=submissions', warnCount: pendingCount },
+    ], view)
 
   const quotaStrip = h('section', { class: 'kb-quota-strip', 'aria-label': t('存储配额与去重占用') },
     h('div', { class: 'kb-quota-strip-head' },
@@ -904,10 +919,10 @@ export async function renderList(ctx) {
     pageHead({
       title: t('知识库'),
       actions: [
-        switcher,
-        canCreateSpace && button(t('新建知识空间'), { kind: 'primary', iconName: 'plus', onclick: () => openCreateSpaceDialog((created) => { location.hash = '#/knowledge/' + encodeURIComponent(created.id) }, spaces.map(s => s.slug)) }),
+        canCreateSpace && (view === 'submissions' || spaces.length > 0) && button(t('新建知识空间'), { kind: 'primary', iconName: 'plus', onclick: () => openCreateSpaceDialog((created) => { location.hash = '#/knowledge/' + encodeURIComponent(created.id) }, spaces.map(s => s.slug)) }),
       ].filter(Boolean),
     }),
+    listTabs,
     quotaStrip,
     volume?.warning && callout('warn', tf('知识库存储挂载卷剩余空间偏低（剩余 {free} / 总计 {total}，路径 {path}），请及时扩容或清理过期文件', { free: bytes(volume.freeBytes), total: bytes(volume.totalBytes), path: volume.path })),
     mainPanel,
@@ -1442,7 +1457,7 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
         const hasChildren = childDirs.length > 0 || directDocs.length > 0
         const isExpanded = activeExpanded.has(node.path)
         const isActive = selectedFolder === node.path
-        const canMenu = (writable || canEditPerms) && node.path !== ''
+        const canMenu = writable && node.path !== ''
         const label = node.path === '' ? t('根目录') : node.name
 
         rows.push(h('div', {
@@ -1908,6 +1923,43 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
         }),
       ].filter(Boolean)
     } else {
+      const permSaveHost = h('div')
+      const permTabHost = h('div')
+      const permSwitchHost = h('div', { class: 'filters' })
+      let activePermRole = canDelegateManagers ? 'manage' : 'maintain'
+
+      const serializeSel = (items) => JSON.stringify([...items].map(i => `${i.type}:${i.id}`).sort())
+      const initManageSig = serializeSel(manageSelected)
+      const initMaintainSig = serializeSel(maintainSelected)
+      const initReadSig = serializeSel(readSelected)
+
+      const updatePermDirty = () => {
+        const nextDirty = (canDelegateManagers && serializeSel(managePicker.getSelected()) !== initManageSig)
+          || serializeSel(maintainPicker.getSelected()) !== initMaintainSig
+          || serializeSel(readPicker.getSelected()) !== initReadSig
+        ctx.setDirty(nextDirty)
+        if (!nextDirty) {
+          permSaveHost.replaceChildren()
+          return
+        }
+        permSaveHost.replaceChildren(saveBar({
+          message: t('空间权限配置有未保存的更改'),
+          saveLabel: t('保存权限设置'),
+          onDiscard: () => { ctx.setDirty(false); void ctx.refresh() },
+          onSave: (btn) => busy(btn, async () => {
+            const rules = [
+              ...(canDelegateManagers ? managePicker.getSelected().map(item => ({ targetType: item.type, targetId: item.id, permission: 'manage' })) : []),
+              ...maintainPicker.getSelected().map(item => ({ targetType: item.type, targetId: item.id, permission: 'maintain' })),
+              ...readPicker.getSelected().map(item => ({ targetType: item.type, targetId: item.id, permission: 'read' })),
+            ]
+            await api('PUT', '/admin/api/kb/spaces/' + encodeURIComponent(space.id) + '/permissions', { pathPrefix: '', permissions: rules })
+            ctx.setDirty(false)
+            toast(t('已保存权限设置，在线设备将自动同步'))
+            ctx.refresh()
+          }),
+        }))
+      }
+
       const managePicker = canDelegateManagers ? orgTreePicker({
         orgName: orgDisplayName(ctx.me.organization.name),
         departments,
@@ -1920,7 +1972,7 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
         selected: manageSelected,
         showSelectedPane: true,
         showInheritance: allowDept,
-        onChange: () => {},
+        onChange: () => { updatePermDirty(); drawPermRoleSwitch() },
       }) : null
       const maintainPicker = orgTreePicker({
         orgName: orgDisplayName(ctx.me.organization.name),
@@ -1934,7 +1986,7 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
         selected: maintainSelected,
         showSelectedPane: true,
         showInheritance: allowDept,
-        onChange: () => {},
+        onChange: () => { updatePermDirty(); drawPermRoleSwitch() },
       })
       const readPicker = orgTreePicker({
         orgName: orgDisplayName(ctx.me.organization.name),
@@ -1948,8 +2000,53 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
         selected: readSelected,
         showSelectedPane: true,
         showInheritance: allowDept,
-        onChange: () => {},
+        onChange: () => { updatePermDirty(); drawPermRoleSwitch() },
       })
+
+      const managePanelNode = canDelegateManagers
+        ? panel({
+          title: isProjectSpace ? t('空间管理员（成员）') : t('空间管理员（部门 / 成员）'),
+          description: t('获委派的空间管理员可在桌面客户端新建文件夹、管理文档并从空间成员中指定文件夹分享人'),
+          body: managePicker.element,
+        })
+        : panel({
+          title: isProjectSpace ? t('空间管理员（成员）') : t('空间管理员（部门 / 成员）'),
+          description: t('仅安全保密管理员或全局管理员可调整空间管理员'),
+          body: manageSelected.length > 0
+            ? h('div', { class: 'title-line' }, rootRules.filter(p => p.permission === 'manage').map(r => badge(formatRuleLabel(r), 'accent plain')))
+            : h('p', { class: 'muted' }, t('暂未委派空间管理员')),
+        })
+      const maintainPanelNode = panel({
+        title: isProjectSpace ? t('整空间维护成员') : t('维护权限（部门 / 成员）'),
+        description: t('可上传、覆盖、移动、删除本空间文档，并审核提交至本空间的员工共享投稿'),
+        body: maintainPicker.element,
+      })
+      const readPanelNode = panel({
+        title: isProjectSpace ? t('项目空间成员') : t('访问权限（全员 / 部门 / 成员）'),
+        description: t('可同步、预览与在对话中引用本空间文档；空间允许投稿时可提交共享审核'),
+        body: readPicker.element,
+      })
+
+      const drawPermRoleSwitch = () => {
+        const manageCount = canDelegateManagers ? managePicker.getSelected().length : manageSelected.length
+        const maintainCount = maintainPicker.getSelected().length
+        const readCount = readPicker.getSelected().length
+        permSwitchHost.replaceChildren(segmentedControl([
+          { id: 'manage', label: tf('空间管理员 ({n})', { n: manageCount }) },
+          { id: 'maintain', label: tf('维护权限 ({n})', { n: maintainCount }) },
+          { id: 'read', label: tf('访问权限 ({n})', { n: readCount }) },
+        ], activePermRole, {
+          ariaLabel: t('空间权限角色'),
+          onchange: (next) => { activePermRole = next; drawPermRoleSwitch(); drawPermRolePanel() },
+        }))
+      }
+      const drawPermRolePanel = () => {
+        permTabHost.replaceChildren(
+          activePermRole === 'manage' ? managePanelNode : activePermRole === 'maintain' ? maintainPanelNode : readPanelNode,
+        )
+      }
+      drawPermRoleSwitch()
+      drawPermRolePanel()
 
       body = [
         callout('info', tf('已授予有效触达总人数：{n} 人', { n: full(space.reachCount ?? 0) })),
@@ -1962,37 +2059,8 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
           body: h('div', { class: 'title-line' }, preservedOutOfScopeRoot.map(r => badge(`${formatRuleLabel(r)} · ${r.permission === 'maintain' ? t('维护权限') : t('访问权限')}`, 'plain'))),
         }),
         !isProjectSpace && linkedProfiles.length > 0 && callout('info', tf('该空间同时被以下场景包关联（命中成员自动获得访问与自动同步权限）：{names}', { names: linkedProfiles.join('、') })),
-        canDelegateManagers
-          ? panel({
-            title: isProjectSpace ? t('空间管理员（成员）') : t('空间管理员（部门 / 成员）'),
-            description: t('获委派的空间管理员可在桌面客户端新建文件夹、管理文档并从空间成员中指定文件夹分享人'),
-            body: managePicker.element,
-          })
-          : manageSelected.length > 0 && panel({
-            title: isProjectSpace ? t('空间管理员（成员）') : t('空间管理员（部门 / 成员）'),
-            description: t('仅安全保密管理员或全局管理员可调整空间管理员'),
-            body: h('div', { class: 'title-line' }, rootRules.filter(p => p.permission === 'manage').map(r => badge(formatRuleLabel(r), 'accent plain'))),
-          }),
-        panel({
-          title: isProjectSpace ? t('整空间维护成员') : t('维护权限（部门 / 成员）'),
-          description: t('可上传、覆盖、移动、删除本空间文档，并审核提交至本空间的员工共享投稿'),
-          body: maintainPicker.element,
-        }),
-        panel({
-          title: isProjectSpace ? t('项目空间成员') : t('访问权限（全员 / 部门 / 成员）'),
-          description: t('可同步、预览与在对话中引用本空间文档；空间允许投稿时可提交共享审核'),
-          actions: [button(t('保存权限设置'), { kind: 'primary', onclick: (event) => busy(event.currentTarget, async () => {
-            const rules = [
-              ...(canDelegateManagers ? managePicker.getSelected().map(item => ({ targetType: item.type, targetId: item.id, permission: 'manage' })) : []),
-              ...maintainPicker.getSelected().map(item => ({ targetType: item.type, targetId: item.id, permission: 'maintain' })),
-              ...readPicker.getSelected().map(item => ({ targetType: item.type, targetId: item.id, permission: 'read' })),
-            ]
-            await api('PUT', '/admin/api/kb/spaces/' + encodeURIComponent(space.id) + '/permissions', { pathPrefix: '', permissions: rules })
-            toast(t('已保存权限设置，在线设备将自动同步'))
-            ctx.refresh()
-          }) })],
-          body: readPicker.element,
-        }),
+        permSwitchHost,
+        permTabHost,
         panel({
           title: t('文件夹分享人授权（只读）'),
           description: t('由空间管理员在桌面客户端按文件夹指定，此处仅用于查账核对'),
@@ -2004,41 +2072,47 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
               { label: t('权限级别'), cell: rule => permBadge(rule.permission) },
             ], subRules),
         }),
+        permSaveHost,
       ].filter(Boolean)
     }
   } else {
-    const nameInput = h('input', { value: space.name, disabled: !writable, maxlength: 120 })
-    const descInput = h('textarea', { value: space.description ?? '', disabled: !writable, rows: 3, maxlength: 500 })
-    const syncSel = select([
-      ['auto', t('自动同步')],
-      ['optional', t('员工自选')],
-    ], space.syncPolicy, () => {}, t('默认同步策略'))
-    if (!writable) syncSel.disabled = true
-    const contribCheck = h('input', { type: 'checkbox', checked: space.allowContributions, disabled: !writable, onchange: (event) => { event.target.closest('.check')?.classList.toggle('on', event.target.checked) } })
-    const quotaMbInput = h('input', {
-      type: 'number', min: 1, max: 1000000, disabled: !writable,
-      value: space.quotaBytes ? String(Math.max(1, Math.round(space.quotaBytes / (1024 ** 2)))) : '',
-      placeholder: t('留空表示不限制'),
-    })
-    const retentionDaysInput = h('input', {
-      type: 'number', min: 1, max: 3650, disabled: !writable,
-      value: space.retentionDays ? String(space.retentionDays) : '',
-      placeholder: t('留空表示永久保留'),
-    })
-    body = [
-      panel({
-        title: t('基础设置'),
-        actions: writable ? [button(t('保存设置'), { kind: 'primary', onclick: (event) => busy(event.currentTarget, async () => {
+    const initialQuotaMb = space.quotaBytes ? String(Math.max(1, Math.round(space.quotaBytes / (1024 ** 2)))) : ''
+    const initialRetention = space.retentionDays ? String(space.retentionDays) : ''
+    const quotaError = h('div', { class: 'error', role: 'alert' })
+    const retentionError = h('div', { class: 'error', role: 'alert' })
+    const settingsSaveHost = h('div')
+    const checkSettingsDirty = () => {
+      if (!writable) return
+      const isDirty = nameInput.value !== space.name
+        || descInput.value !== (space.description ?? '')
+        || syncSel.value !== space.syncPolicy
+        || contribCheck.checked !== Boolean(space.allowContributions)
+        || quotaMbInput.value !== initialQuotaMb
+        || retentionDaysInput.value !== initialRetention
+      ctx.setDirty(isDirty)
+      if (!isDirty) {
+        settingsSaveHost.replaceChildren()
+        return
+      }
+      settingsSaveHost.replaceChildren(saveBar({
+        message: t('空间设置有未保存的更改'),
+        saveLabel: t('保存设置'),
+        onDiscard: () => { ctx.setDirty(false); void ctx.refresh() },
+        onSave: (btn) => busy(btn, async () => {
+          setFieldError(quotaMbInput, quotaError, '')
+          setFieldError(retentionDaysInput, retentionError, '')
           const quotaMbRaw = quotaMbInput.value.trim()
           const quotaBytes = quotaMbRaw === '' ? null : Math.round(Number(quotaMbRaw)) * 1024 * 1024
           if (quotaBytes !== null && (!Number.isSafeInteger(quotaBytes) || quotaBytes < 1024 * 1024)) {
-            toast(t('空间容量上限至少为 1 MB'), 'bad')
+            setFieldError(quotaMbInput, quotaError, t('空间容量上限至少为 1 MB'))
+            quotaMbInput.focus()
             return
           }
           const retRaw = retentionDaysInput.value.trim()
           const retentionDays = retRaw === '' ? null : Math.round(Number(retRaw))
           if (retentionDays !== null && (!Number.isInteger(retentionDays) || retentionDays < 1 || retentionDays > 3650)) {
-            toast(t('文档自动过期天数须在 1–3650 之间'), 'bad')
+            setFieldError(retentionDaysInput, retentionError, t('文档自动过期天数须在 1–3650 之间'))
+            retentionDaysInput.focus()
             return
           }
           await api('PATCH', '/admin/api/kb/spaces/' + encodeURIComponent(space.id), {
@@ -2049,9 +2123,35 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
             quotaBytes,
             retentionDays,
           })
+          ctx.setDirty(false)
           toast(t('已保存空间设置'))
           ctx.refresh()
-        }) })] : [],
+        }),
+      }))
+    }
+    const nameInput = h('input', { value: space.name, disabled: !writable, maxlength: 120, oninput: checkSettingsDirty })
+    const descInput = h('textarea', { value: space.description ?? '', disabled: !writable, rows: 3, maxlength: 500, oninput: checkSettingsDirty })
+    const syncSel = select([
+      ['auto', t('自动同步')],
+      ['optional', t('员工自选')],
+    ], space.syncPolicy, checkSettingsDirty, t('默认同步策略'))
+    if (!writable) syncSel.disabled = true
+    const contribCheck = h('input', { type: 'checkbox', checked: space.allowContributions, disabled: !writable, onchange: (event) => { event.target.closest('.check')?.classList.toggle('on', event.target.checked); checkSettingsDirty() } })
+    const quotaMbInput = h('input', {
+      type: 'number', min: 1, max: 1000000, disabled: !writable,
+      value: initialQuotaMb,
+      placeholder: t('留空表示不限制'),
+      oninput: () => { setFieldError(quotaMbInput, quotaError, ''); checkSettingsDirty() },
+    })
+    const retentionDaysInput = h('input', {
+      type: 'number', min: 1, max: 3650, disabled: !writable,
+      value: initialRetention,
+      placeholder: t('留空表示永久保留'),
+      oninput: () => { setFieldError(retentionDaysInput, retentionError, ''); checkSettingsDirty() },
+    })
+    body = [
+      panel({
+        title: t('基础设置'),
         body: [
           field(
             t('空间类型'),
@@ -2066,8 +2166,8 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
           field(t('空间标识（slug）'), h('div', { class: 'mono muted' }, space.slug)),
           field(t('简介'), descInput),
           field(t('默认同步策略'), syncSel, t('切换为自动同步将清理该空间的员工自选订阅记录')),
-          field(t('空间容量上限（MB，选填）'), quotaMbInput, tf('当前活跃文档逻辑大小：{used}', { used: bytes(space.logicalBytes ?? 0) })),
-          field(t('文档自动过期天数（选填）'), retentionDaysInput, t('超过指定天数未更新的文档将自动进入软删除保留期')),
+          field(t('空间容量上限（MB，选填）'), quotaMbInput, tf('当前活跃文档逻辑大小：{used}', { used: bytes(space.logicalBytes ?? 0) }), quotaError),
+          field(t('文档自动过期天数（选填）'), retentionDaysInput, t('超过指定天数未更新的文档将自动进入软删除保留期'), retentionError),
           h('label', { class: 'check' + (space.allowContributions ? ' on' : '') }, contribCheck, h('div', {}, h('div', { class: 'check-title' }, t('允许获授权成员提交文档共享审核')))),
         ],
       }),
@@ -2098,6 +2198,7 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
             ctx.refresh()
           }) }),
       }),
+      settingsSaveHost,
     ]
   }
 

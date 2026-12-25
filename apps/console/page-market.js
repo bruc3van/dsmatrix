@@ -3,7 +3,7 @@ import { lang, t, tf } from './i18n.js'
 import { api, apiBinary } from './api.js'
 import { loc } from './localized.js'
 import { full } from './format.js'
-import { badge, busy, button, callout, cardGrid, checkboxCard, confirmAction, empty, field, h, icon, openDialog, pageHead, panel, resourceCard, safeHttpUrl, searchBox, select, setFieldError, switchControl, tabs, timeCell, toast } from './ui.js'
+import { badge, busy, button, callout, cardGrid, checkboxCard, confirmAction, empty, extensionNavTabs, field, h, icon, openDialog, panel, readOnlyBanner, resourceCard, safeHttpUrl, searchBox, segmentedControl, select, setFieldError, switchControl, timeCell, toast } from './ui.js'
 
 /** The community index this client offers to personal users. */
 const COMMUNITY_INDEX = 'https://dsh-market-pro.com/index.json'
@@ -137,131 +137,342 @@ export async function render(ctx, section = 'approved') {
       : manualDialog(ctx, plugin)
   }
 
-  const renderView = () => {
-    if (section === 'blocked') return views.blocked()
-    if (section === 'sources') return views.sources()
-    if (section === 'settings') return renderSettingsPanel(ctx, market, writable)
-    return views.approved()
+  let statusFilter = section === 'blocked' ? 'blocked' : 'approved'
+  let searchQuery = ''
+  const isConfigSubView = section === 'sources' || section === 'settings'
+  const listHost = h('div')
+  const countHost = h('span', { class: 'result' })
+
+  const openSourcesAndSettingsDrawer = (initialSub = 'sources') => {
+    let activeSub = initialSub === 'settings' ? 'settings' : 'sources'
+    let drawerMarket = market
+    let settingsDirty = false
+    const drawerBody = h('div')
+    const switcherHost = h('div', { class: 'filters' })
+    const reloadDrawerMarket = async () => {
+      drawerMarket = await api('GET', '/admin/api/market')
+      settingsDirty = false
+      renderSub()
+      void ctx.refresh()
+    }
+    const renderSub = () => {
+      switcherHost.replaceChildren(segmentedControl([
+        { id: 'sources', label: tf('插件来源 ({n})', { n: drawerMarket.sources.length }) },
+        { id: 'settings', label: t('镜像与源设置') },
+      ], activeSub, {
+        small: true,
+        ariaLabel: t('来源与镜像设置'),
+        onchange: async (next) => {
+          if (next === activeSub) return
+          if (activeSub === 'settings' && settingsDirty) {
+            const ok = await confirmAction({
+              title: t('放弃未保存的修改？'),
+              text: t('当前内容尚未保存，切换后修改将会丢失'),
+              confirmLabel: t('放弃修改'),
+            })
+            if (!ok) { renderSub(); return }
+            settingsDirty = false
+          }
+          activeSub = next
+          renderSub()
+        },
+      }))
+      if (activeSub === 'sources') {
+        drawerBody.replaceChildren(...[
+          writable && drawerMarket.sources.length > 0 && h('div', { class: 'inline-add' }, button(t('添加来源'), {
+            kind: 'small primary',
+            iconName: 'plus',
+            onclick: () => sourceDialog(ctx, { onSaved: reloadDrawerMarket }),
+          })),
+          cardGrid(drawerMarket.sources, source => resourceCard({
+            leading: h('span', { class: 'plugin-icon letter' }, icon('book')),
+            title: loc(source.title) || source.url,
+            subtitle: h('span', { class: 'mono' }, source.url),
+            description: loc(source.description),
+            meta: [
+              { label: t('插件数'), value: tf('{n} 个', { n: full(source.pluginCount) }) },
+              { label: t('上次同步'), value: timeCell(source.fetchedAt) },
+              ...(source.error ? [{ label: t('状态'), value: tf('上次刷新失败：{reason}', { reason: source.error }), wide: true }] : []),
+            ],
+            actions: [
+              button(t('挑选插件'), { kind: 'small ghost', onclick: () => browseDialog(ctx, drawerMarket, source.id) }),
+              writable && button(t('刷新'), { kind: 'small ghost', onclick: (event) => busy(event.currentTarget, async () => {
+                const result = await api('POST', '/admin/api/market/sources/' + encodeURIComponent(source.id) + '/refresh', undefined, { timeoutMs: 120_000 })
+                if (result.error) toast(tf('刷新失败：{reason}', { reason: result.error }), 'bad'); else toast(tf('已刷新，共 {n} 个插件', { n: result.pluginCount }))
+                await reloadDrawerMarket()
+              }) }),
+              writable && button(t('删除'), { kind: 'small danger ghost', onclick: async () => {
+                if (!await confirmAction({ title: tf('删除来源「{name}」？', { name: loc(source.title) || source.url }), text: t('删除后无法再从该来源挑选插件，已上架的插件不受影响'), confirmLabel: t('删除') })) return
+                await busy(null, async () => {
+                  await api('DELETE', '/admin/api/market/sources/' + encodeURIComponent(source.id))
+                  toast(t('已删除来源'))
+                  await reloadDrawerMarket()
+                })
+              } }),
+            ].filter(Boolean),
+          }), {
+            emptyState: empty({
+              iconName: 'book',
+              title: t('暂无插件来源'),
+              text: t('添加公开插件索引，如社区精选'),
+              action: writable && button(t('添加来源'), {
+                kind: 'primary',
+                iconName: 'plus',
+                onclick: () => sourceDialog(ctx, { onSaved: reloadDrawerMarket }),
+              }),
+            }),
+          }),
+        ].filter(Boolean))
+      } else {
+        drawerBody.replaceChildren(renderSettingsPanel(ctx, drawerMarket, writable, {
+          onDirtyChange: (isSettingDirty) => { settingsDirty = isSettingDirty },
+          onSaved: reloadDrawerMarket,
+        }))
+      }
+    }
+    renderSub()
+    openDialog({
+      title: t('插件来源与镜像设置'),
+      drawer: true,
+      wide: true,
+      isDirty: () => activeSub === 'settings' && settingsDirty,
+      build: (close) => ({
+        body: [switcherHost, drawerBody],
+        actions: [button(t('关闭'), {
+          autofocus: true,
+          onclick: async () => {
+            if (activeSub === 'settings' && settingsDirty) {
+              const ok = await confirmAction({
+                title: t('放弃未保存的修改？'),
+                text: t('当前内容尚未保存，关闭后修改将会丢失'),
+                confirmLabel: t('放弃修改'),
+              })
+              if (!ok) return
+            }
+            close()
+          },
+        })],
+      }),
+    })
   }
 
-  const views = {
-    approved: () => panel({
-      body: cardGrid(approved, plugin => {
-        const isHosted = plugin.version?.source?.type === 'hosted'
-        const externalDeps = isHosted ? (plugin.version.source.externalDependencies ?? []) : []
-        return resourceCard({
-          leading: pluginIcon(plugin),
-          title: loc(plugin.title) || plugin.name,
-          titleExtras: [
-            plugin.featured && badge(t('推荐'), 'plain'),
-            isHosted && badge(t('安装包'), 'plain ok'),
-            externalDeps.length > 0 && badge(t('含外部依赖'), 'plain warn'),
-            plugin.category && badge(loc(plugin.category.title), 'plain'),
-          ].filter(Boolean),
-          subtitle: h('span', { class: 'mono' }, plugin.name),
-          description: loc(plugin.description),
-          meta: [
-            { label: t('版本'), value: [h('span', { class: 'num' }, plugin.version?.version ?? '—'), plugin.version ? ' / ' + sourceText(plugin.version) : null] },
-            { label: t('来源'), value: isHosted ? t('安装包上传（内网直发）') : plugin.sourceId === null ? t('手动添加') : sourceName.get(plugin.sourceId) ?? t('来源已删除') },
-            { label: t('强制安装范围'), value: (requiredBy.get(plugin.name)?.length ?? 0) === 0
-              ? t('员工在发现页自选')
-              : requiredBy.get(plugin.name).map((profile, index) => [index > 0 && '、', h('a', { href: '#/profiles/' + profile.id }, profile.name)]) },
-            ...externalDeps.length > 0 ? [{ label: t('外部依赖'), value: h('span', { class: 'mono' }, externalDeps.join(', ')), wide: true }] : [],
-          ],
-          actions: writable ? [
-            h('div', { class: 'switch-inline' },
-              h('span', { class: 'switch-state' }, t('推荐')),
-              switchControl({
-                checked: plugin.featured,
-                label: tf('推荐插件 {name}', { name: loc(plugin.title) || plugin.name }),
-                tooltip: plugin.featured ? t('取消后恢复默认排序，员工仍可自行安装') : t('置顶显示在员工发现页的「公司精选插件」中'),
-                onchange: (_next, event, setChecked) => feature(plugin, event.currentTarget, setChecked),
-              })),
-            button(isHosted ? t('更新版本') : t('编辑版本'), { kind: 'small ghost', onclick: () => changeVersion(plugin) }),
-            button(t('下架'), { kind: 'small ghost', onclick: (event) => remove(plugin, event.currentTarget) }),
-          ].filter(Boolean) : [],
+  const renderApprovedCard = (plugin) => {
+    const isHosted = plugin.version?.source?.type === 'hosted'
+    const externalDeps = isHosted ? (plugin.version.source.externalDependencies ?? []) : []
+    return resourceCard({
+      leading: pluginIcon(plugin),
+      title: loc(plugin.title) || plugin.name,
+      titleExtras: [
+        plugin.featured && badge(t('推荐'), 'plain'),
+        isHosted && badge(t('安装包'), 'plain ok'),
+        externalDeps.length > 0 && badge(t('含外部依赖'), 'plain warn'),
+        plugin.category && badge(loc(plugin.category.title), 'plain'),
+      ].filter(Boolean),
+      subtitle: h('span', { class: 'mono' }, plugin.name),
+      description: loc(plugin.description),
+      meta: [
+        { label: t('版本'), value: [h('span', { class: 'num' }, plugin.version?.version ?? '—'), plugin.version ? ' / ' + sourceText(plugin.version) : null] },
+        { label: t('来源'), value: isHosted ? t('安装包上传（内网直发）') : plugin.sourceId === null ? t('手动添加') : sourceName.get(plugin.sourceId) ?? t('来源已删除') },
+        { label: t('强制安装范围'), value: (requiredBy.get(plugin.name)?.length ?? 0) === 0
+          ? t('员工在发现页自选')
+          : requiredBy.get(plugin.name).map((profile, index) => [index > 0 && '、', h('a', { href: '#/profiles/' + profile.id }, profile.name)]) },
+        ...externalDeps.length > 0 ? [{ label: t('外部依赖'), value: h('span', { class: 'mono' }, externalDeps.join(', ')), wide: true }] : [],
+      ],
+      actions: writable ? [
+        h('div', { class: 'switch-inline' },
+          h('span', { class: 'switch-state' }, t('推荐')),
+          switchControl({
+            checked: plugin.featured,
+            label: tf('推荐插件 {name}', { name: loc(plugin.title) || plugin.name }),
+            tooltip: plugin.featured ? t('取消后恢复默认排序，员工仍可自行安装') : t('置顶显示在员工发现页的「公司精选插件」中'),
+            onchange: (_next, event, setChecked) => feature(plugin, event.currentTarget, setChecked),
+          })),
+        button(isHosted ? t('更新版本') : t('编辑版本'), { kind: 'small ghost', onclick: () => changeVersion(plugin) }),
+        button(t('下架'), { kind: 'small danger ghost', onclick: (event) => remove(plugin, event.currentTarget) }),
+      ].filter(Boolean) : [],
+    })
+  }
+
+  const renderBlockedCard = (plugin) => resourceCard({
+    leading: pluginIcon(plugin),
+    title: loc(plugin.title) || plugin.name,
+    titleExtras: [badge(t('已禁用'), 'bad plain')],
+    subtitle: h('span', { class: 'mono' }, plugin.name),
+    description: loc(plugin.description),
+    meta: [
+      { label: t('操作人'), value: reviewer(plugin.reviewedBy) },
+      { label: t('时间'), value: timeCell(plugin.reviewedAt) },
+      { label: t('原因'), value: plugin.note ?? '—', wide: true },
+    ],
+    actions: secWritable ? [button(t('解除禁用'), { kind: 'small ghost', onclick: (event) => remove(plugin, event.currentTarget) })] : [],
+  })
+
+  const drawList = () => {
+    const q = searchQuery.trim().toLowerCase()
+    const pool = statusFilter === 'blocked'
+      ? blocked
+      : statusFilter === 'all'
+        ? [...approved, ...blocked]
+        : approved
+    const matched = pool.filter(plugin => {
+      if (q === '') return true
+      return (loc(plugin.title) || '').toLowerCase().includes(q)
+        || plugin.name.toLowerCase().includes(q)
+        || (loc(plugin.description) || '').toLowerCase().includes(q)
+    })
+    countHost.textContent = tf('{n} 个', { n: matched.length })
+    const emptyState = q !== ''
+      ? empty({ iconName: 'search', title: t('没有匹配的插件'), text: t('尝试调整搜索关键词或状态筛选') })
+      : statusFilter === 'blocked'
+        ? empty({
+          iconName: 'check',
+          title: t('暂无禁用插件'),
+          text: t('列入禁用列表的插件将从全部员工设备自动卸载，且禁止再次安装'),
+          action: secWritable ? button(t('禁用插件'), { kind: 'primary', iconName: 'ban', onclick: () => blockDialog(ctx) }) : null,
         })
-      }, { emptyState: empty({
-        iconName: 'store', title: t('暂无已上架插件'),
-        text: market.sources.length === 0 ? t('上传 .tgz 插件安装包、添加插件来源，或手动录入企业内部插件') : t('从插件来源中挑选审核通过的插件，或直接上传 .tgz 安装包上架'),
-        action: writable && h('div', { class: 'title-line' },
-          button(t('上传安装包'), { kind: 'primary', iconName: 'upload', onclick: () => uploadPackageDialog(ctx, market) }),
-          market.sources.length === 0
-            ? button(t('添加来源'), { iconName: 'plus', onclick: () => sourceDialog(ctx) })
-            : button(t('从来源挑选'), { iconName: 'search', onclick: () => browseDialog(ctx, market) })),
-      }) }),
-    }),
-    blocked: () => panel({
-      description: t('列入禁用列表的插件将从全部员工设备自动卸载，且禁止再次安装'),
-      body: cardGrid(blocked, plugin => resourceCard({
-        leading: pluginIcon(plugin),
-        title: loc(plugin.title) || plugin.name,
-        subtitle: h('span', { class: 'mono' }, plugin.name),
-        description: loc(plugin.description),
-        meta: [
-          { label: t('操作人'), value: reviewer(plugin.reviewedBy) },
-          { label: t('时间'), value: timeCell(plugin.reviewedAt) },
-          { label: t('原因'), value: plugin.note ?? '—', wide: true },
-        ],
-        actions: secWritable ? [button(t('解除禁用'), { kind: 'small ghost', onclick: (event) => remove(plugin, event.currentTarget) })] : [],
-      }), { emptyState: empty({ iconName: 'check', title: t('暂无禁用插件') }) }),
-    }),
-    sources: () => panel({
-      description: t('管理员从以下索引挑选并审核插件，员工仅可看到已上架的插件'),
-      body: cardGrid(market.sources, source => resourceCard({
-        leading: h('span', { class: 'plugin-icon letter' }, icon('book')),
-        title: loc(source.title) || source.url,
-        subtitle: h('span', { class: 'mono' }, source.url),
-        description: loc(source.description),
-        meta: [
-          { label: t('插件数'), value: tf('{n} 个', { n: full(source.pluginCount) }) },
-          { label: t('上次同步'), value: timeCell(source.fetchedAt) },
-          ...(source.error ? [{ label: t('状态'), value: tf('上次刷新失败：{reason}', { reason: source.error }), wide: true }] : []),
-        ],
-        actions: [
-          button(t('挑选插件'), { kind: 'small ghost', onclick: () => browseDialog(ctx, market, source.id) }),
-          writable && button(t('刷新'), { kind: 'small ghost', onclick: (event) => busy(event.currentTarget, async () => {
-            const result = await api('POST', '/admin/api/market/sources/' + encodeURIComponent(source.id) + '/refresh', undefined, { timeoutMs: 120_000 })
-            if (result.error) toast(tf('刷新失败：{reason}', { reason: result.error }), 'bad'); else toast(tf('已刷新，共 {n} 个插件', { n: result.pluginCount }))
-            ctx.refresh()
-          }) }),
-          writable && button(t('删除'), { kind: 'small ghost', onclick: async () => {
-            if (!await confirmAction({ title: tf('删除来源「{name}」？', { name: loc(source.title) || source.url }), text: t('删除后无法再从该来源挑选插件，已上架的插件不受影响'), confirmLabel: t('删除') })) return
-            await busy(null, async () => { await api('DELETE', '/admin/api/market/sources/' + encodeURIComponent(source.id)); toast(t('已删除来源')); ctx.refresh() })
-          } }),
-        ],
-      }), { emptyState: empty({ iconName: 'book', title: t('暂无插件来源'), text: t('添加公开插件索引，如社区精选'), action: writable && button(t('添加来源'), { kind: 'primary', iconName: 'plus', onclick: () => sourceDialog(ctx) }) }) }),
-    }),
+        : empty({
+          iconName: 'store',
+          title: t('暂无已上架插件'),
+          text: market.sources.length === 0 ? t('上传 .tgz 插件安装包、添加插件来源，或手动录入企业内部插件') : t('从插件来源中挑选审核通过的插件，或直接上传 .tgz 安装包上架'),
+          action: writable && h('div', { class: 'title-line' },
+            button(t('上传安装包'), { kind: 'primary', iconName: 'upload', onclick: () => uploadPackageDialog(ctx, market) }),
+            market.sources.length === 0
+              ? button(t('添加来源'), { iconName: 'plus', onclick: () => sourceDialog(ctx) })
+              : button(t('从来源挑选'), { iconName: 'search', onclick: () => browseDialog(ctx, market) })),
+        })
+    listHost.replaceChildren(cardGrid(matched, plugin => (plugin.status === 'blocked' ? renderBlockedCard(plugin) : renderApprovedCard(plugin)), { emptyState }))
   }
 
-  const headActions = section === 'blocked'
-    ? (secWritable ? [button(t('禁用插件'), { kind: 'primary', iconName: 'ban', onclick: () => blockDialog(ctx) })] : [])
-    : !writable ? []
-      : section === 'sources'
-        ? (market.sources.length > 0 ? [button(t('添加来源'), { kind: 'primary', iconName: 'plus', onclick: () => sourceDialog(ctx) })] : [])
-        : section === 'settings'
-          ? []
-          : [
-              button(t('上传安装包'), { kind: 'primary', iconName: 'upload', onclick: () => uploadPackageDialog(ctx, market) }),
-              button(t('手动添加'), { iconName: 'plus', onclick: () => manualDialog(ctx) }),
-              market.sources.length > 0 && approved.length > 0 && button(t('从来源挑选'), { iconName: 'search', onclick: () => browseDialog(ctx, market) }),
-            ].filter(Boolean)
-  ctx.render([{ label: t('插件市场') }], [
-    pageHead({
-      title: t('插件市场'),
-      actions: headActions,
-    }),
-    tabs([
-      { id: 'approved', href: '#/market', label: t('已上架'), count: approved.length },
-      { id: 'blocked', href: '#/market/blocked', label: t('已禁用'), count: blocked.length },
-      { id: 'sources', href: '#/market/sources', label: t('插件来源'), count: market.sources.length },
-      { id: 'settings', href: '#/market/settings', label: t('镜像与源设置') },
-    ], section),
-    renderView(),
-  ])
+  const headActionsHost = h('div', { class: 'actions' })
+  const drawHeadActions = () => {
+    const acts = []
+    if (statusFilter === 'blocked') {
+      if (secWritable && blocked.length > 0) acts.push(button(t('禁用插件'), { kind: 'primary', iconName: 'ban', onclick: () => blockDialog(ctx) }))
+    } else if (writable) {
+      if (approved.length > 0) {
+        if (market.sources.length > 0) acts.push(button(t('从来源挑选'), { iconName: 'search', onclick: () => browseDialog(ctx, market) }))
+        acts.push(button(t('手动添加'), { iconName: 'plus', onclick: () => manualDialog(ctx) }))
+        acts.push(button(t('上传安装包'), { kind: 'primary', iconName: 'upload', onclick: () => uploadPackageDialog(ctx, market) }))
+      } else {
+        acts.push(button(t('手动添加'), { iconName: 'plus', onclick: () => manualDialog(ctx) }))
+      }
+    }
+    acts.push(button(t('来源与源设置'), { kind: 'ghost', iconName: 'book', onclick: () => openSourcesAndSettingsDrawer('sources') }))
+    headActionsHost.replaceChildren(...acts)
+  }
+
+  const secadminGuideHost = h('div')
+  const drawSecadminGuide = () => {
+    if (writable || !secWritable) {
+      secadminGuideHost.replaceChildren()
+      return
+    }
+    const showBlockedBtn = isConfigSubView || statusFilter !== 'blocked'
+    secadminGuideHost.replaceChildren(readOnlyBanner(
+      t('已上架插件与来源由系统管理员维护；安全保密管理员可切换至「已禁用」执行插件黑名单管控'),
+      showBlockedBtn
+        ? button(t('查看已禁用插件'), {
+          kind: 'small ghost',
+          onclick: () => {
+            if (isConfigSubView) {
+              location.hash = '#/market/blocked'
+              return
+            }
+            statusFilter = 'blocked'
+            ctx.replaceHash('#/market/blocked')
+            drawSeg()
+            drawHeadActions()
+            drawSecadminGuide()
+            drawList()
+          },
+        })
+        : null,
+    ))
+  }
+
+  const segHost = h('div')
+  const drawSeg = () => {
+    segHost.replaceChildren(segmentedControl([
+      { id: 'all', label: tf('全部 ({n})', { n: approved.length + blocked.length }) },
+      { id: 'approved', label: tf('已上架 ({n})', { n: approved.length }) },
+      { id: 'blocked', label: tf('已禁用 ({n})', { n: blocked.length }) },
+    ], statusFilter, {
+      small: true,
+      ariaLabel: t('插件状态筛选'),
+      onchange: (next) => {
+        statusFilter = next
+        ctx.replaceHash(next === 'blocked' ? '#/market/blocked' : '#/market')
+        drawSeg()
+        drawHeadActions()
+        drawSecadminGuide()
+        drawList()
+      },
+    }))
+  }
+
+  drawSeg()
+  drawHeadActions()
+  drawSecadminGuide()
+  drawList()
+
+  ctx.render([{ label: t('能力中心') }], [
+    h('div', { class: 'page-head' },
+      h('div', {}, h('div', { class: 'title-line' }, h('h1', {}, t('能力中心')))),
+      headActionsHost),
+    extensionNavTabs('market', ctx.counts),
+    secadminGuideHost,
+    isConfigSubView
+      ? [
+          h('div', { class: 'filters' },
+            segmentedControl([
+              { id: 'sources', label: tf('插件来源 ({n})', { n: market.sources.length }), href: '#/market/sources' },
+              { id: 'settings', label: t('镜像与源设置'), href: '#/market/settings' },
+            ], section, { small: true, ariaLabel: t('来源与镜像设置') }),
+            h('a', { class: 'btn small ghost', href: '#/market' }, t('返回插件列表'))),
+          section === 'settings'
+            ? renderSettingsPanel(ctx, market, writable)
+            : panel({
+              title: t('插件来源'),
+              description: t('管理员从以下索引挑选并审核插件，员工仅可看到已上架的插件'),
+              actions: writable && market.sources.length > 0 ? [button(t('添加来源'), { kind: 'primary small', iconName: 'plus', onclick: () => sourceDialog(ctx) })] : [],
+              body: cardGrid(market.sources, source => resourceCard({
+                leading: h('span', { class: 'plugin-icon letter' }, icon('book')),
+                title: loc(source.title) || source.url,
+                subtitle: h('span', { class: 'mono' }, source.url),
+                description: loc(source.description),
+                meta: [
+                  { label: t('插件数'), value: tf('{n} 个', { n: full(source.pluginCount) }) },
+                  { label: t('上次同步'), value: timeCell(source.fetchedAt) },
+                  ...(source.error ? [{ label: t('状态'), value: tf('上次刷新失败：{reason}', { reason: source.error }), wide: true }] : []),
+                ],
+                actions: [
+                  button(t('挑选插件'), { kind: 'small ghost', onclick: () => browseDialog(ctx, market, source.id) }),
+                  writable && button(t('刷新'), { kind: 'small ghost', onclick: (event) => busy(event.currentTarget, async () => {
+                    const result = await api('POST', '/admin/api/market/sources/' + encodeURIComponent(source.id) + '/refresh', undefined, { timeoutMs: 120_000 })
+                    if (result.error) toast(tf('刷新失败：{reason}', { reason: result.error }), 'bad'); else toast(tf('已刷新，共 {n} 个插件', { n: result.pluginCount }))
+                    ctx.refresh()
+                  }) }),
+                  writable && button(t('删除'), { kind: 'small danger ghost', onclick: async () => {
+                    if (!await confirmAction({ title: tf('删除来源「{name}」？', { name: loc(source.title) || source.url }), text: t('删除后无法再从该来源挑选插件，已上架的插件不受影响'), confirmLabel: t('删除') })) return
+                    await busy(null, async () => { await api('DELETE', '/admin/api/market/sources/' + encodeURIComponent(source.id)); toast(t('已删除来源')); ctx.refresh() })
+                  } }),
+                ].filter(Boolean),
+              }), { emptyState: empty({ iconName: 'book', title: t('暂无插件来源'), text: t('添加公开插件索引，如社区精选'), action: writable && button(t('添加来源'), { kind: 'primary', iconName: 'plus', onclick: () => sourceDialog(ctx) }) }) }),
+            }),
+        ]
+      : [
+          h('div', { class: 'filters' },
+            segHost,
+            searchBox(t('搜索插件名称、包名或简介'), (v) => { searchQuery = v; drawList() }),
+            h('span', { class: 'spacer' }),
+            countHost),
+          panel({ bare: true, body: listHost }),
+        ],
+  ].filter(Boolean))
 }
 
-function renderSettingsPanel(ctx, market, writable) {
+function renderSettingsPanel(ctx, market, writable, options = {}) {
+  const { onDirtyChange, onSaved } = options
   const saved = {
     registry: market.settings?.registry ?? '',
     restrictFallback: Array.isArray(market.settings?.fallbackRegistries),
@@ -275,8 +486,13 @@ function renderSettingsPanel(ctx, market, writable) {
   const isDirty = () => draft.registry.trim() !== saved.registry
     || draft.restrictFallback !== saved.restrictFallback
     || JSON.stringify(draft.fallbackRegistries) !== JSON.stringify(saved.fallbackRegistries)
-  const syncDirty = () => ctx.setDirty(writable && isDirty())
-  ctx.setDirty(false)
+  const syncDirty = () => {
+    const nextDirty = writable && isDirty()
+    if (typeof onDirtyChange === 'function') onDirtyChange(nextDirty)
+    else ctx.setDirty(nextDirty)
+  }
+  if (typeof onDirtyChange === 'function') onDirtyChange(false)
+  else ctx.setDirty(false)
 
   const host = h('div')
   const registryError = h('div', { class: 'error', role: 'alert' })
@@ -347,8 +563,10 @@ function renderSettingsPanel(ctx, market, writable) {
           fallbackRegistries: (draft.restrictFallback || draft.fallbackRegistries.length > 0) ? draft.fallbackRegistries : null,
         })
         toast(t('已保存插件镜像源设置，在线设备将自动同步'))
-        ctx.setDirty(false)
-        ctx.refresh()
+        if (typeof onDirtyChange === 'function') onDirtyChange(false)
+        else ctx.setDirty(false)
+        if (typeof onSaved === 'function') await onSaved()
+        else ctx.refresh()
       }),
     })
 
@@ -518,7 +736,8 @@ function uploadPackageDialog(ctx, market, existingPlugin) {
   })
 }
 
-function sourceDialog(ctx) {
+function sourceDialog(ctx, options = {}) {
+  const { onSaved } = options
   const draft = { url: '' }
   return openDialog({
     title: t('添加来源'),
@@ -535,8 +754,12 @@ function sourceDialog(ctx) {
         const source = await api('POST', '/admin/api/market/sources', { url }, { timeoutMs: 120_000 })
         toast(tf('已添加来源，共 {n} 个插件', { n: source.pluginCount }))
         close(true)
-        location.hash = '#/market/sources'
-        ctx.refresh()
+        if (typeof onSaved === 'function') {
+          await onSaved()
+        } else {
+          location.hash = '#/market/sources'
+          ctx.refresh()
+        }
       }) })
       return {
         body: [

@@ -1367,6 +1367,11 @@ ${releaseNotesCss('.dsh_wb_updateNotes', {
   padding: max(24px, var(--dsh-frame-overlay-top, 24px)) 24px;
   background: var(--dsw-alias-bg-mask-1);
 }
+.dsh_wb_modalBackdrop.is-drawer {
+  justify-content: flex-end;
+  align-items: stretch;
+  padding: 0;
+}
 .dsh_wb_modalCard {
   max-height: calc(100vh - 48px);
   overflow: hidden;
@@ -1380,6 +1385,31 @@ ${releaseNotesCss('.dsh_wb_updateNotes', {
   flex-direction: column;
   --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
   --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
+}
+.dsh_wb_drawerCard {
+  width: min(780px, calc(100vw - 32px));
+  height: 100dvh;
+  max-height: 100dvh;
+  border-radius: 0;
+  padding-top: var(--dsh-frame-overlay-top, 0px);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .dsh_wb_drawerCard {
+    animation: dshWbDrawerIn var(--ds-transition-duration) var(--ds-ease-in-out);
+  }
+  @keyframes dshWbDrawerIn {
+    from { transform: translateX(10px); opacity: 0.85; }
+    to { transform: none; opacity: 1; }
+  }
+}
+@media (max-width: 767px) {
+  .dsh_wb_modalBackdrop:not(.is-drawer) {
+    padding: max(12px, var(--dsh-frame-overlay-top, 12px)) 12px 12px;
+  }
+  .dsh_wb_drawerCard,
+  .dsh_wb_drawerCard.dsh_wb_kb_modal {
+    width: 100vw;
+  }
 }
 .dsh_wb_modalCard:focus {
   outline: none;
@@ -1898,8 +1928,8 @@ ${releaseNotesCss('.dsh_wb_updateNotes', {
   flex: none;
 }
 .dsh_wb_kb_modal {
-  width: min(920px, 100%);
-  max-height: calc(100vh - 48px);
+  width: min(1040px, calc(100vw - 32px));
+  max-height: 100dvh;
 }
 .dsh_wb_kb_modalHead {
   flex-direction: row;
@@ -2128,6 +2158,10 @@ ${releaseNotesCss('.dsh_wb_updateNotes', {
   display: flex;
   flex-direction: column;
 }
+.dsh_wb_kb_dialog.is-wide {
+  width: min(680px, 100%);
+  max-height: min(720px, calc(100vh - 48px));
+}
 .dsh_wb_kb_memberList {
   display: flex;
   flex-direction: column;
@@ -2135,6 +2169,9 @@ ${releaseNotesCss('.dsh_wb_updateNotes', {
   max-height: 300px;
   overflow-y: auto;
   padding: 4px 0;
+}
+.dsh_wb_kb_dialog.is-wide .dsh_wb_kb_memberList {
+  max-height: 380px;
 }
 .dsh_wb_kb_memberRow {
   display: flex;
@@ -2709,7 +2746,7 @@ ${releaseNotesCss('.dsh_wb_updateNotes', {
   color: var(--dsw-alias-state-success-primary);
 }
 .dsh_wb_skillModal {
-  width: min(680px, 100%);
+  width: min(820px, 100%);
   max-height: calc(100vh - 48px);
 }
 .dsh_wb_skillModalForm {

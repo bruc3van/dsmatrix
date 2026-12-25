@@ -7,9 +7,20 @@ import { SCENE_CATEGORIES } from './scene-packs.js'
 import {
   MAX_SKILL_FILE_BYTES, SKILL_ID_RE, analyzeSkillFiles, chunkSkillBatch, createStoredZip, diffSkillFiles, discoverSkillFolders, isIgnoredSkillPath, isScriptPath, isValidSkillRelativePath, parseSkillFrontmatter,
 } from './skill-import.js'
+import { openAssetProfilesDialog } from './asset-profiles.js'
 import {
-  badge, busy, button, callout, cardGrid, confirmAction, empty, field, h, icon, openDialog, pageHead, panel, resourceCard, safeHttpUrl, searchBox, select, setFieldError, timeCell, toast,
+  badge, busy, button, callout, cardGrid, confirmAction, empty, extensionNavTabs, field, h, icon, openDialog, pageHead, panel, pill, readOnlyBanner, resourceCard, safeHttpUrl, searchBox, segmentedControl, select, setFieldError, timeCell, toast,
 } from './ui.js'
+
+function singleLangDesc(text) {
+  const raw = String(text ?? '').trim()
+  if (!raw) return ''
+  const idx = raw.search(/(?<=[。！？])\s*[A-Za-z]/)
+  if (idx < 0) return raw
+  const tail = raw.slice(idx).trim()
+  if (/[\u4e00-\u9fff]/.test(tail)) return raw
+  return lang === 'en' ? tail : raw.slice(0, idx).trim()
+}
 
 export const DISTRIBUTION = {
   profile: { label: t('按场景包下发'), help: t('保存在 Skill 库中，仅下发给引用它的场景包，修改后自动同步') },
@@ -59,7 +70,7 @@ export async function renderList(ctx) {
   let officePanel = null
   if (missingOffice.length > 0 || customizedOffice.length > 0) {
     const seed = missingOffice.length > 0 && writable
-      ? button(tf('启用 {n} 个办公 Skill', { n: missingOffice.length }), { kind: 'primary', iconName: 'plus', onclick: () => busy(seed, async () => {
+      ? button(tf('启用 {n} 个办公 Skill', { n: missingOffice.length }), { kind: 'small', iconName: 'plus', onclick: () => busy(seed, async () => {
         const names = missingOffice.map(item => item.title).join('、')
         const confirmed = await confirmAction({
           title: t('启用内置办公安全核心包？'),
@@ -78,13 +89,13 @@ export async function renderList(ctx) {
     const snapshotUrl = safeHttpUrl(office.source.repository + '/tree/' + office.source.commit)
     officePanel = panel({
       title: t('内置办公安全核心包'),
-      description: tf('Anthropic 官方 Word、Excel、PowerPoint、PDF Skill，快照固定到上游提交 {commit} 并随服务端分发；启用时只创建缺失项，不覆盖同名 Skill。Skill 内脚本以文本下发，实际执行仍受场景包工具权限约束。', { commit: office.source.commit.slice(0, 8) }),
+      description: tf('Anthropic 官方 Word、Excel、PowerPoint、PDF Skill（快照 {commit}），启用时只创建缺失项，不覆盖同名 Skill', { commit: office.source.commit.slice(0, 8) }),
       actions: seed === null ? [] : [seed],
       body: [
         customizedOffice.length > 0 && callout('warn', tf('以下同名 Skill 已存在且与内置快照或默认分发设置不同，seed 不会覆盖：{names}', { names: customizedOffice.map(item => item.id).join('、') })),
         h('div', { class: 'state-grid' }, office.skills.map(item => h('div', { class: 'state-card' },
           h('div', { class: 'state-card-head' }, item.title, badge(officeStatus[item.status][0], officeStatus[item.status][1])),
-          h('p', { class: 'muted' }, item.description),
+          h('p', { class: 'muted' }, singleLangDesc(item.description)),
           h('p', { class: 'muted' }, h('span', { class: 'mono' }, item.id), ' · ', tf('{n} 个文件', { n: full(item.fileCount) }),
             item.currentDistribution !== undefined && item.currentDistribution !== item.distribution && ' · ' + tf('当前：{distribution}', { distribution: DISTRIBUTION[item.currentDistribution]?.label ?? item.currentDistribution })),
         ))),
@@ -94,15 +105,80 @@ export async function renderList(ctx) {
           tf('许可证：{license}', { license: office.source.license }), ' · ', h('span', { class: 'mono' }, office.catalogVersion)),
       ],
     })
+  } else if (office.skills.length > 0) {
+    officePanel = callout('ok', tf('内置办公安全核心包（{n} 个办公 Skill）已全部启用', { n: office.skills.length }))
   }
 
   const hasPresetLibrary = (presetCatalog?.skills?.length ?? 0) > 0
+  let searchQuery = ''
+  let distFilter = 'all'
+  const libraryListHost = h('div')
+  const countHost = h('span', { class: 'result' })
+
+  const drawLibraryList = () => {
+    const q = searchQuery.trim().toLowerCase()
+    const filtered = skills.filter(skill => {
+      if (distFilter !== 'all' && skill.distribution !== distFilter) return false
+      if (q === '') return true
+      return skill.title.toLowerCase().includes(q)
+        || skill.id.toLowerCase().includes(q)
+        || (skill.description ?? '').toLowerCase().includes(q)
+    })
+    countHost.textContent = tf('{n} 个', { n: filtered.length })
+    libraryListHost.replaceChildren(cardGrid(filtered, skill => {
+      const refs = usedIn.get(skill.id) ?? []
+      return resourceCard({
+        leading: h('span', { class: 'plugin-icon letter' }, icon('book')),
+        title: skill.title,
+        titleExtras: [badge(DISTRIBUTION[skill.distribution].label, 'plain')],
+        subtitle: h('span', { class: 'mono' }, skill.id),
+        description: singleLangDesc(skill.description),
+        meta: [
+          { label: t('安装范围'), value: skill.distribution === 'everyone' ? t('全员') : skill.distribution === 'profile' ? t('按场景包') : tf('{n} 人', { n: full(skill.subscribers) }) },
+          { label: t('文件'), value: tf('{n} 个', { n: full(skill.files.length) }) },
+          { label: t('场景包'), value: refs.length === 0
+            ? '—'
+            : refs.map((profile, index) => [index > 0 && '、', h('a', { href: '#/profiles/' + profile.id }, profile.name)]) },
+          { label: t('更新时间'), value: [h('span', { class: 'num' }, 'v' + String(skill.version)), lang === 'en' ? ', ' : '，', timeCell(skill.updatedAt)] },
+        ],
+        actions: writable ? [
+          button(refs.length > 0 ? tf('关联场景包 ({n})', { n: refs.length }) : t('关联场景包'), {
+            kind: 'small ghost',
+            iconName: 'layers',
+            onclick: () => openAssetProfilesDialog(ctx, { kind: 'skill', asset: skill, profiles }),
+          }),
+        ] : [],
+        onclick: () => { location.hash = '#/skills/' + encodeURIComponent(skill.id) },
+      })
+    }, {
+      emptyState: q !== '' || distFilter !== 'all'
+        ? empty({ iconName: 'search', title: t('没有匹配的 Skill'), text: t('尝试调整搜索关键词或分发方式筛选') })
+        : empty({
+          iconName: 'book',
+          title: t('暂无 Skill'),
+          text: t('将团队规范与工作流写成 SKILL.md，或从开源预置库一键导入，按全员、场景包或员工自选方式分发'),
+          action: writable && h('div', { class: 'title-line' },
+            hasPresetLibrary && button(t('从预置库导入'), { kind: 'primary', iconName: 'layers', onclick: () => presetCatalogDialog(ctx, presetCatalog) }),
+            button(t('批量导入文件夹'), { iconName: 'folder', onclick: startBatchImport }),
+            button(t('新建 Skill'), { kind: hasPresetLibrary ? '' : 'primary', iconName: 'plus', onclick: () => { location.hash = '#/skills/new' } })),
+        }),
+    }))
+  }
+
   const tabBar = h('div', { class: 'filters' },
-    h('div', { class: 'segmented', role: 'group', 'aria-label': t('Skill 视图') },
-      h('a', { href: '#/skills', class: tab === 'library' ? 'active' : null, 'aria-current': tab === 'library' ? 'true' : null }, t('公司 Skill 库')),
-      h('a', { href: '#/skills?tab=submissions', class: tab === 'submissions' ? 'active' : null, 'aria-current': tab === 'submissions' ? 'true' : null },
-        t('员工投稿审核'),
-        pendingSubmissions.length > 0 && [' ', badge(String(pendingSubmissions.length), 'warn')])))
+    segmentedControl([
+      { id: 'library', label: tf('已发布 ({n})', { n: skills.length }), href: '#/skills' },
+      { id: 'submissions', label: t('员工投稿审核'), count: pendingSubmissions.length, href: '#/skills?tab=submissions' },
+    ], tab, { small: true, ariaLabel: t('Skill 视图') }),
+    tab === 'library' && skills.length > 0 && searchBox(t('搜索 Skill 名称、ID 或简介'), (v) => { searchQuery = v; drawLibraryList() }),
+    tab === 'library' && skills.length > 0 && select([
+      ['all', t('全部分发方式')],
+      ['everyone', t('全员下发')],
+      ['profile', t('按场景包下发')],
+      ['optional', t('员工自选')],
+    ], distFilter, (v) => { distFilter = v; drawLibraryList() }, t('分发方式筛选')),
+    tab === 'library' && skills.length > 0 && h('span', { class: 'spacer' }),
+    tab === 'library' && skills.length > 0 && countHost)
 
   const submissionStatus = {
     pending: [t('待审核'), 'warn'],
@@ -168,11 +244,12 @@ export async function renderList(ctx) {
 
   const existingSkillIds = new Set(skills.map(skill => skill.id))
   const startBatchImport = () => pickBatchFolder(ctx, existingSkillIds)
+  drawLibraryList()
 
-  ctx.render([{ label: t('Skill 库') }], [
+  ctx.render([{ label: t('能力中心') }], [
     pageHead({
-      title: t('Skill 库'),
-      actions: writable && skills.length > 0
+      title: t('能力中心'),
+      actions: writable && tab === 'library' && skills.length > 0
         ? [
             button(t('批量导入文件夹'), { iconName: 'folder', onclick: startBatchImport }),
             hasPresetLibrary && button(t('从预置库导入'), { iconName: 'layers', onclick: () => presetCatalogDialog(ctx, presetCatalog) }),
@@ -180,36 +257,11 @@ export async function renderList(ctx) {
           ].filter(Boolean)
         : [],
     }),
+    extensionNavTabs('skills', ctx.counts),
+    !writable && readOnlyBanner(t('Skill 库由系统管理员维护，当前为只读视图')),
     tabBar,
     tab === 'submissions' ? submissionsPanel : officePanel,
-    tab === 'library' && panel({
-      body: cardGrid(skills, skill => resourceCard({
-        leading: h('span', { class: 'plugin-icon letter' }, icon('book')),
-        title: skill.title,
-        titleExtras: [badge(DISTRIBUTION[skill.distribution].label, 'plain')],
-        subtitle: h('span', { class: 'mono' }, skill.id),
-        description: skill.description,
-        meta: [
-          { label: t('安装范围'), value: skill.distribution === 'everyone' ? t('全员') : skill.distribution === 'profile' ? t('按场景包') : tf('{n} 人', { n: full(skill.subscribers) }) },
-          { label: t('文件'), value: tf('{n} 个', { n: full(skill.files.length) }) },
-          { label: t('场景包'), value: (usedIn.get(skill.id)?.length ?? 0) === 0
-            ? '—'
-            : usedIn.get(skill.id).map((profile, index) => [index > 0 && '、', h('a', { href: '#/profiles/' + profile.id }, profile.name)]) },
-          { label: t('更新时间'), value: [h('span', { class: 'num' }, 'v' + String(skill.version)), lang === 'en' ? ', ' : '，', timeCell(skill.updatedAt)] },
-        ],
-        onclick: () => { location.hash = '#/skills/' + encodeURIComponent(skill.id) },
-      }), {
-        emptyState: empty({
-          iconName: 'book',
-          title: t('暂无 Skill'),
-          text: t('将团队规范与工作流写成 SKILL.md，或从开源预置库一键导入，按全员、场景包或员工自选方式分发'),
-          action: writable && h('div', { class: 'title-line' },
-            hasPresetLibrary && button(t('从预置库导入'), { kind: 'primary', iconName: 'layers', onclick: () => presetCatalogDialog(ctx, presetCatalog) }),
-            button(t('批量导入文件夹'), { iconName: 'folder', onclick: startBatchImport }),
-            button(t('新建 Skill'), { kind: hasPresetLibrary ? '' : 'primary', iconName: 'plus', onclick: () => { location.hash = '#/skills/new' } })),
-        }),
-      }),
-    }),
+    tab === 'library' && panel({ bare: true, body: libraryListHost }),
   ].filter(Boolean))
 }
 
@@ -705,7 +757,7 @@ function reviewSubmissionDialog(ctx, item, writable, existingSkill) {
         }),
       })
       const rejectBtn = button(t('驳回投稿'), {
-        kind: 'danger',
+        kind: 'danger-outline',
         onclick: () => busy(rejectBtn, async () => {
           await api('POST', '/admin/api/skill-submissions/' + encodeURIComponent(item.id) + '/reject', {
             reviewNote: noteInput.value.trim() || undefined,
@@ -820,8 +872,8 @@ function presetCatalogDialog(ctx, presetCatalog) {
 
       const drawCats = () => {
         const items = [{ id: 'all', label: t('全部') }, ...SCENE_CATEGORIES.map(c => ({ id: c.id, label: t(c.label) }))]
-        catsHost.replaceChildren(...items.map(c => button(c.label, {
-          kind: category === c.id ? 'small primary' : 'small ghost',
+        catsHost.replaceChildren(...items.map(c => pill(c.label, {
+          active: category === c.id,
           onclick: () => { category = c.id; drawCats(); drawList() },
         })))
       }

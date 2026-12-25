@@ -201,9 +201,10 @@ app.whenReady().then(() => {
     })
   })
   await page.locator(`a[href="#/knowledge/${spaceId}/permissions"]`).click()
+  await page.getByRole('group', { name: /空间权限角色|Space permission roles/ }).getByRole('button', { name: /访问权限|Viewers/ }).click()
   await page.locator('.org-picker').first().waitFor()
-  await page.locator('section.panel', { has: page.locator('.panel-head h2', { hasText: /访问权限|Read permission/ }) }).locator('.org-picker-row.root').click()
-  await page.getByRole('button', { name: /保存权限设置|Save permissions/ }).click()
+  await page.locator('.org-picker-row.root').click()
+  await page.locator('.savebar').getByRole('button', { name: /保存权限设置|Save permissions/ }).click()
   await page.getByText(/已保存权限设置|Permissions saved/).waitFor()
 
   // Profile links space -> archive button shows profile name in toast
@@ -248,15 +249,16 @@ app.whenReady().then(() => {
     })
   }, spaceId)
 
-  // Verify overview, volume free metric, single-file permission dialog, distribution governance panels & audit pages
+  // Verify overview, volume free metric, governance panels under Security -> Access & governance, and audit pages
   await page.locator('aside.sidebar nav a[href="#/knowledge"]').click()
   await page.locator('.kb-quota-strip').getByText(/挂载卷余量|Volume free/).waitFor()
   await page.locator('aside.sidebar nav a[href="#/devices"]').click()
   await page.locator('.tabs a[href="#/distribution"]').click()
+  await page.locator('a[href="#/security/governance"]').click()
   await page.locator('section.panel .panel-head h2', { hasText: /三员分立治理模式|Three-admin separation mode/ }).waitFor()
   await page.locator('section.panel .panel-head h2', { hasText: /知识库委派治理策略|Knowledge delegation policy/ }).waitFor()
   const switches = page.locator('button[role="switch"]')
-  assert.equal(await switches.count(), 3, 'distribution page must render 3 standard Switch controls (personal mode, idle timeout, cross-department)')
+  assert.equal(await switches.count(), 3, 'governance tab must render 3 standard Switch controls (personal mode, idle timeout, cross-department)')
   const personalSwitch = page.getByRole('switch', { name: /允许员工切换回个人模式|Allow switching to personal mode/ })
   const beforePersonal = await personalSwitch.getAttribute('aria-checked')
   await personalSwitch.click()

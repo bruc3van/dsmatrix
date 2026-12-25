@@ -82,6 +82,9 @@ const PATHS = {
   eyeOff: ['M17.94 17.94A10.94 10.94 0 0 1 12 19c-6.5 0-10-7-10-7a21.8 21.8 0 0 1 5.06-5.94', 'M9.9 4.24A10.94 10.94 0 0 1 12 5c6.5 0 10 7 10 7a21.8 21.8 0 0 1-3.16 4.19', 'M14.12 14.12a3 3 0 1 1-4.24-4.24', 'm2 2 20 20'],
   externalLink: ['M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6', 'M15 3h6v6', 'M10 14 21 3'],
   branding: ['M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z', 'M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9z'],
+  menu: ['M4 7h16', 'M4 12h16', 'M4 17h16'],
+  sun: ['M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8z', 'M12 2v2', 'M12 20v2', 'm4.93 4.93 1.41 1.41', 'm17.66 17.66 1.41 1.41', 'M2 12h2', 'M20 12h2', 'm6.34 17.66-1.41 1.41', 'm19.07 4.93-1.41 1.41'],
+  moon: ['M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z'],
 }
 
 export function icon(name) {
@@ -138,8 +141,8 @@ export function switchControl({ checked = false, label, disabled = false, toolti
   return node
 }
 
-export function settingRow({ title, description, control, controlText } = {}) {
-  return h('div', { class: 'setting-row' },
+export function settingRow({ title, description, control, controlText, noDivider = false } = {}) {
+  return h('div', { class: 'setting-row' + (noDivider ? ' no-divider' : '') },
     h('div', { class: 'setting-row-main' },
       h('div', { class: 'setting-row-title' }, title),
       description && h('div', { class: 'setting-row-desc' }, description)),
@@ -203,15 +206,99 @@ export function pageHead({ title, actions = [], badges = [] }) {
     actions.length > 0 && h('div', { class: 'actions' }, actions))
 }
 
-export function panel({ title, description, actions = [], body, flush = false, foot }) {
-  return h('section', { class: 'panel' },
+export function panel({ title, description, actions = [], body, flush = false, bare = false, foot }) {
+  const isGridBody = bare || (body instanceof HTMLElement && body.classList.contains('resource-grid'))
+  return h('section', { class: 'panel' + (isGridBody ? ' panel-bare' : '') },
     title && h('header', { class: 'panel-head' }, h('div', {}, h('h2', {}, title), description && h('p', {}, description)), actions.length > 0 && h('div', { class: 'actions' }, actions)),
     h('div', { class: 'panel-body' + (flush ? ' flush' : '') }, body),
     foot && h('footer', { class: 'panel-foot' }, foot))
 }
 
 export function empty({ iconName = 'info', title, text, action }) {
-  return h('div', { class: 'empty' }, h('div', { class: 'empty-icon' }, icon(iconName)), h('h3', {}, title), text && h('p', {}, text), action)
+  return h('div', { class: 'empty' }, h('div', { class: 'empty-icon' }, icon(iconName)), h('p', { class: 'empty-title' }, title), text && h('p', { class: 'empty-text' }, text), action)
+}
+
+export function readOnlyBanner(text, action = null) {
+  return h('div', { class: 'callout info readonly-banner' },
+    icon('info'),
+    h('div', { class: 'readonly-banner-body' },
+      h('span', {}, text),
+      action))
+}
+
+export function segmentedControl(items, active, { small = false, ariaLabel, onchange } = {}) {
+  return h('div', { class: 'segmented' + (small ? ' small' : ''), role: 'group', 'aria-label': ariaLabel || t('视图切换') },
+    items.map(item => {
+      const isActive = item.id === active
+      const badgeNode = item.count !== undefined && Number(item.count) > 0
+        ? h('span', { class: 'badge warn plain seg-count' }, String(item.count))
+        : null
+      if (item.href) {
+        return h('a', {
+          href: item.href,
+          class: isActive ? 'active' : null,
+          'aria-current': isActive ? 'page' : null,
+        }, item.label, badgeNode)
+      }
+      return h('button', {
+        type: 'button',
+        class: isActive ? 'active' : null,
+        'aria-pressed': isActive ? 'true' : 'false',
+        disabled: item.disabled === true,
+        onclick: () => {
+          if (item.disabled === true || isActive) return
+          if (typeof item.onclick === 'function') item.onclick(item.id)
+          else if (typeof onchange === 'function') onchange(item.id)
+        },
+      }, item.label, badgeNode)
+    }))
+}
+
+export function extensionNavTabs(active, counts = {}) {
+  const pendingSkills = Number(counts?.skillPendingSubmissions ?? 0)
+  return tabs([
+    { id: 'skills', label: t('Skill 库'), href: '#/skills', warnCount: pendingSkills },
+    { id: 'mcps', label: t('MCP 库'), href: '#/mcps' },
+    { id: 'market', label: t('插件市场'), href: '#/market' },
+  ], active)
+}
+
+export function saveBar({ message, noteInput, onDiscard, onSave, discardLabel, saveLabel, disabled = false }) {
+  const saveBtn = button(saveLabel || t('保存更改'), { kind: 'primary', disabled, onclick: (event) => onSave?.(event.currentTarget) })
+  const discardBtn = onDiscard ? button(discardLabel || t('放弃修改'), { onclick: () => onDiscard() }) : null
+  return h('div', { class: 'savebar', role: 'region', 'aria-label': t('保存更改') },
+    h('span', { class: 'savebar-dot', 'aria-hidden': 'true' }),
+    h('span', { class: 'savebar-msg' }, message || t('有未保存的修改')),
+    h('div', { class: 'spacer' }),
+    noteInput,
+    discardBtn,
+    saveBtn)
+}
+
+export function auditEventDrawer(event, { title, actor, targetLabel, sourceLabel, showAuditLink = false } = {}) {
+  return openDialog({
+    title: title || event.action,
+    drawer: true,
+    build: (close) => ({
+      body: [
+        h('dl', { class: 'props' },
+          h('dt', {}, t('时间')), h('dd', {}, absolute(event.at)),
+          h('dt', {}, t('操作人')), h('dd', {}, actor || event.actorId || '—'),
+          sourceLabel && [h('dt', {}, t('来源')), h('dd', {}, sourceLabel)],
+          targetLabel && [h('dt', {}, t('对象')), h('dd', {}, targetLabel)],
+          event.ip && [h('dt', {}, t('IP 地址')), h('dd', { class: 'mono' }, event.ip)],
+          event.seq !== undefined && [h('dt', {}, t('序号')), h('dd', { class: 'num' }, '#' + event.seq)],
+          event.hash && [h('dt', {}, t('记录校验值')), h('dd', { class: 'mono' }, event.hash)]),
+        event.detail !== undefined && h('details', { class: 'details-box', open: true },
+          h('summary', {}, t('变更详情')),
+          h('pre', { class: 'code' }, JSON.stringify(event.detail, null, 2))),
+      ].filter(Boolean),
+      actions: [
+        showAuditLink && h('a', { class: 'btn ghost', href: '#/audit', onclick: () => close() }, t('查看审计日志')),
+        button(t('关闭'), { autofocus: true, onclick: () => close() }),
+      ].filter(Boolean),
+    }),
+  })
 }
 
 export function callout(tone, text) {
@@ -243,7 +330,10 @@ export function setFieldError(control, errorNode, message) {
 export function tabs(items, active) {
   return h('nav', { class: 'tabs', 'aria-label': t('分栏导航') },
     items.map(item => h('a', { href: item.href, class: item.id === active ? 'active' : null, 'aria-current': item.id === active ? 'page' : null },
-      item.label, item.count !== undefined && h('span', { class: 'count' }, item.count), item.dirty && h('span', { class: 'dot', 'data-tooltip': t('有未保存的修改') }))))
+      item.label,
+      item.count !== undefined && h('span', { class: 'count' }, item.count),
+      Number(item.warnCount ?? 0) > 0 && h('span', { class: 'badge warn plain tab-warn-count' }, String(item.warnCount)),
+      item.dirty && h('span', { class: 'dot', 'data-tooltip': t('有未保存的修改') }))))
 }
 
 export function tableRow(columns, row, { onRow } = {}) {
@@ -273,18 +363,19 @@ export function cardGrid(rows, renderCard, { emptyState } = {}) {
 export function resourceCard({ leading, title, titleExtras = [], subtitle, description, meta = [], actions = [], onclick }) {
   const clickable = typeof onclick === 'function'
   const ignoreAction = (event) => event.target.closest('button, a, select, input')
+  const titleNode = clickable
+    ? h('button', { type: 'button', class: 'resource-card-title-btn', onclick: () => onclick() }, title)
+    : h('span', { class: 'resource-card-title' }, title)
   return h('article', {
     class: 'resource-card' + (clickable ? ' clickable' : ''),
-    tabindex: clickable ? '0' : null,
     onclick: clickable ? (event) => { if (!ignoreAction(event)) onclick() } : null,
-    onkeydown: clickable ? (event) => { if (event.key === 'Enter' && !ignoreAction(event)) onclick() } : null,
   },
   h('div', { class: 'resource-card-head' },
     leading,
     h('div', { class: 'resource-card-heading' },
-      h('div', { class: 'resource-card-title-line' }, h('span', { class: 'resource-card-title' }, title), titleExtras),
+      h('div', { class: 'resource-card-title-line' }, titleNode, titleExtras),
       subtitle && h('div', { class: 'resource-card-subtitle' }, subtitle)),
-    clickable && h('span', { class: 'resource-card-open' }, icon('chevron'))),
+    clickable && h('span', { class: 'resource-card-open', 'aria-hidden': 'true' }, icon('chevron'))),
   description && h('div', { class: 'resource-card-desc' }, description),
   meta.length > 0 && h('dl', { class: 'resource-card-meta' }, meta.map(item => h('div', { class: 'resource-meta' + (item.wide ? ' wide' : '') },
     h('dt', {}, item.label),
@@ -472,6 +563,7 @@ export function closeAllDialogs({ includeLeaveGuard = false } = {}) {
 export function openDialog({ title, compact = false, wide = false, drawer = false, tone, keepOnRoute = false, isDirty, build }) {
   if (typeof build !== 'function') throw new TypeError('openDialog requires a build(close) function')
   return new Promise((resolve) => {
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const classes = [compact ? 'compact' : '', wide ? 'wide' : '', drawer ? 'drawer' : ''].filter(Boolean).join(' ')
     const dialog = h('dialog', { class: classes || null, 'aria-label': title })
     let settled = false
@@ -483,6 +575,9 @@ export function openDialog({ title, compact = false, wide = false, drawer = fals
       hideTooltip()
       dialog.close()
       dialog.remove()
+      if (opener && opener.isConnected && document.activeElement === document.body) {
+        opener.focus()
+      }
       resolve(value)
     }
     entry.close = close

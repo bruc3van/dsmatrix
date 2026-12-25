@@ -6,7 +6,7 @@ import { orgTreePicker, targetKey } from './org-tree.js'
 import {
   SCENE_CATEGORIES, SCENE_PACKS, SCENE_POLICIES, buildPackSpec, defaultTargets, pickDefaultModel, shouldAutoSelectPack,
 } from './scene-packs.js'
-import { badge, busy, button, callout, h, icon, openDialog, orgDisplayName, pageHead, panel, toast } from './ui.js'
+import { badge, busy, button, callout, empty, h, icon, openDialog, orgDisplayName, pageHead, panel, pill, searchBox, toast } from './ui.js'
 
 function policyBadge(pack) {
   const policy = SCENE_POLICIES[pack.policy] ?? SCENE_POLICIES.standard
@@ -195,9 +195,8 @@ export async function render(ctx) {
     createButton.disabled = !writable || chosen.length === 0
     const hasIm = chosen.some(pack => Boolean(pack.imSource))
     const hasRestricted = hasExistingRestricted || chosen.some(pack => pack.policy !== 'standard')
-    imConflictHost.replaceChildren(hasIm && hasRestricted
-      ? callout('warn', t('已勾选办公 IM 联动包，且当前选择或已有场景包中包含「办公安全 / 严格管控」等禁用终端命令的策略：多场景包权限取并集，命中受控部门的成员将无法执行 IM CLI 终端命令。如需为这些部门开放 IM 联动，请在创建后调整其部门工具权限。'))
-      : '')
+    const conflictText = t('已勾选办公 IM 联动包，且当前选择或已有场景包中包含「办公安全 / 严格管控」等禁用终端命令的策略：多场景包权限取并集，命中受控部门的成员将无法执行 IM CLI 终端命令。如需为这些部门开放 IM 联动，请在创建后调整其部门工具权限。')
+    imConflictHost.replaceChildren(hasIm && hasRestricted ? callout('warn', conflictText) : '')
   }
 
   const redrawCard = new Map()
@@ -317,37 +316,96 @@ export async function render(ctx) {
     })
   }
 
+  let templateQuery = ''
+  const activeCategories = new Set()
+  const filterPillsHost = h('div', { class: 'title-line' })
+  const categoryPanelsHost = h('div')
+  const templateSearch = searchBox(t('搜索场景模板名称或职责'), (v) => { templateQuery = v; drawCategories() })
+
+  const drawFilterPills = () => {
+    filterPillsHost.replaceChildren(...SCENE_CATEGORIES.map(cat => pill(t(cat.label), {
+      active: activeCategories.has(cat.id),
+      onclick: () => {
+        if (activeCategories.has(cat.id)) activeCategories.delete(cat.id)
+        else activeCategories.add(cat.id)
+        drawFilterPills()
+        drawCategories()
+      },
+    })))
+  }
+
+  const drawCategories = () => {
+    const q = templateQuery.trim().toLowerCase()
+    const visiblePanels = SCENE_CATEGORIES
+      .filter(cat => activeCategories.size === 0 || activeCategories.has(cat.id))
+      .map((category) => {
+        const packs = SCENE_PACKS.filter(pack => {
+          if (pack.category !== category.id) return false
+          if (q === '') return true
+          return t(pack.name).toLowerCase().includes(q) || t(pack.description).toLowerCase().includes(q)
+        })
+        if (packs.length === 0) return null
+        const allSelectable = packs.filter(pack => !exists(pack))
+        let toggleBtn = null
+        if (writable && allSelectable.length > 1) {
+          toggleBtn = button('', { kind: 'small ghost', onclick: () => {
+            const everyOn = allSelectable.every(pack => selected.has(pack.id))
+            for (const pack of allSelectable) {
+              if (everyOn) selected.delete(pack.id)
+              else selected.add(pack.id)
+              redrawCard.get(pack.id)?.()
+            }
+            updateCategoryToggle(category.id)
+            updateSummary()
+          } })
+          categoryToggle.set(category.id, { button: toggleBtn, selectable: allSelectable })
+          updateCategoryToggle(category.id)
+        }
+        return panel({
+          title: t(category.label),
+          description: t(category.desc),
+          actions: toggleBtn ? [toggleBtn] : [],
+          body: h('div', { class: 'scene-grid' }, packs.map(card)),
+        })
+      })
+      .filter(Boolean)
+    if (visiblePanels.length === 0) {
+      categoryPanelsHost.replaceChildren(panel({
+        bare: true,
+        body: empty({
+          iconName: 'search',
+          title: t('没有匹配的场景模板'),
+          text: t('尝试调整搜索关键词或清空分类筛选'),
+          action: button(t('清空筛选'), {
+            kind: 'small',
+            onclick: () => {
+              templateQuery = ''
+              activeCategories.clear()
+              const input = templateSearch.querySelector('input')
+              if (input) input.value = ''
+              drawFilterPills()
+              drawCategories()
+            },
+          }),
+        }),
+      }))
+      return
+    }
+    categoryPanelsHost.replaceChildren(...visiblePanels)
+  }
+  drawFilterPills()
+  drawCategories()
+
   ctx.render([{ label: t('场景包'), href: '#/profiles' }, { label: t('场景模板') }], [
     pageHead({ title: t('场景模板') }),
     callout('info', t('按中国内地企业常见的部门、岗位及办公 IM（飞书/钉钉/企业微信）预置。每个模板从精选开源 Skill 预置库（官方开源与 skills.sh 规范仓库）关联对应技能并写入 Skill 库，创建后可在场景包与 Skill 库中随时互通调整。')),
     ...optionNotes,
     imConflictHost,
     optionItems.length > 0 && panel({ title: t('初始化选项'), body: h('div', { class: 'checks two' }, optionItems) }),
-    ...SCENE_CATEGORIES.map((category) => {
-      const packs = SCENE_PACKS.filter(pack => pack.category === category.id)
-      const allSelectable = packs.filter(pack => !exists(pack))
-      let toggleBtn = null
-      if (writable && allSelectable.length > 1) {
-        toggleBtn = button('', { kind: 'small ghost', onclick: () => {
-          const everyOn = allSelectable.every(pack => selected.has(pack.id))
-          for (const pack of allSelectable) {
-            if (everyOn) selected.delete(pack.id)
-            else selected.add(pack.id)
-            redrawCard.get(pack.id)?.()
-          }
-          updateCategoryToggle(category.id)
-          updateSummary()
-        } })
-        categoryToggle.set(category.id, { button: toggleBtn, selectable: allSelectable })
-        updateCategoryToggle(category.id)
-      }
-      return panel({
-        title: t(category.label),
-        description: t(category.desc),
-        actions: toggleBtn ? [toggleBtn] : [],
-        body: h('div', { class: 'scene-grid' }, packs.map(card)),
-      })
-    }),
+    h('div', { class: 'filters' },
+      templateSearch,
+      filterPillsHost),
+    categoryPanelsHost,
     h('div', { class: 'savebar-spacer' }),
     h('div', { class: 'savebar', role: 'region', 'aria-label': t('创建场景包') },
       summary, h('span', { class: 'spacer' }),

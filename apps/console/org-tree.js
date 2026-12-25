@@ -645,7 +645,7 @@ export function openFloatingMenu(anchorEl, items) {
     closeActiveFloatingMenu = null
   }
 
-  const menu = h('div', { class: 'org-floating-menu', role: 'menu' }, items.map(item => {
+  const menu = h('div', { class: 'org-floating-menu', role: 'menu', popover: 'manual' }, items.map(item => {
     if (item === 'divider') return h('div', { class: 'org-floating-divider' })
     return h('button', {
       type: 'button',
@@ -656,6 +656,7 @@ export function openFloatingMenu(anchorEl, items) {
   }))
 
   document.body.append(menu)
+  if (typeof menu.showPopover === 'function') menu.showPopover()
   const rect = anchorEl.getBoundingClientRect()
   const menuRect = menu.getBoundingClientRect()
   const left = Math.min(Math.max(8, rect.right - menuRect.width), window.innerWidth - menuRect.width - 8)
@@ -666,6 +667,7 @@ export function openFloatingMenu(anchorEl, items) {
 
   const close = () => {
     if (closeActiveFloatingMenu === close) closeActiveFloatingMenu = null
+    if (typeof menu.hidePopover === 'function' && menu.matches?.(':popover-open')) menu.hidePopover()
     menu.remove()
     document.removeEventListener('pointerdown', onOutside, true)
     document.removeEventListener('keydown', onKey)
@@ -706,19 +708,22 @@ export function openFloatingMenu(anchorEl, items) {
 /**
  * Compact toolbar filter trigger that opens an orgTreePicker in a fixed-position popover.
  */
-export function orgTreePopover({ orgName, departments, users, value, onSelect }) {
+export function orgTreePopover({ orgName, departments, users, value, onSelect, allowTenant = true, allowDepartment = true, allowUser = true, placeholder }) {
   const tree = buildOrgTree(departments, users, { onlyActive: false })
-  const activeValue = value ?? { type: 'tenant', id: '' }
+  let activeValue = value ?? (allowTenant ? { type: 'tenant', id: '' } : null)
 
-  let currentLabel = t('全部组织')
-  let leadIcon = 'building'
-  if (activeValue.type === 'department' && activeValue.id) {
-    currentLabel = tree.deptById.get(activeValue.id)?.name ?? activeValue.id
-    leadIcon = 'folder'
-  } else if (activeValue.type === 'user' && activeValue.id) {
-    currentLabel = tree.userById.get(activeValue.id)?.name ?? activeValue.id
-    leadIcon = 'user'
+  const resolveDisplay = (val) => {
+    if (val?.type === 'department' && val.id) {
+      return { label: tree.deptById.get(val.id)?.name ?? val.id, iconName: 'folder' }
+    }
+    if (val?.type === 'user' && val.id) {
+      return { label: tree.userById.get(val.id)?.name ?? val.id, iconName: 'user' }
+    }
+    return { label: placeholder || t('全部组织'), iconName: allowTenant ? 'building' : 'user' }
   }
+  const initial = resolveDisplay(activeValue)
+  const labelNode = h('span', { class: 'org-filter-label' }, initial.label)
+  const iconHost = h('span', { class: 'org-filter-icon' }, icon(initial.iconName))
 
   let popoverEl = null
   let cleanup = null
@@ -726,7 +731,11 @@ export function orgTreePopover({ orgName, departments, users, value, onSelect })
   const close = (restoreFocus = false) => {
     activeOrgPopovers.delete(close)
     if (cleanup) { cleanup(); cleanup = null }
-    if (popoverEl) { popoverEl.remove(); popoverEl = null }
+    if (popoverEl) {
+      if (typeof popoverEl.hidePopover === 'function' && popoverEl.matches?.(':popover-open')) popoverEl.hidePopover()
+      popoverEl.remove()
+      popoverEl = null
+    }
     trigger.setAttribute('aria-expanded', 'false')
     if (restoreFocus) trigger.focus()
   }
@@ -744,18 +753,24 @@ export function orgTreePopover({ orgName, departments, users, value, onSelect })
         departments,
         users,
         mode: 'single',
-        allowTenant: true,
-        allowDepartment: true,
-        allowUser: true,
+        allowTenant,
+        allowDepartment,
+        allowUser,
         compact: true,
-        selected: [activeValue],
+        selected: activeValue ? [activeValue] : [],
         onChange: (items) => {
+          const picked = items[0] ?? (allowTenant ? { type: 'tenant', id: '' } : null)
+          activeValue = picked
+          const next = resolveDisplay(picked)
+          labelNode.textContent = next.label
+          iconHost.replaceChildren(icon(next.iconName))
           close(false)
-          onSelect(items[0] ?? { type: 'tenant', id: '' })
+          onSelect(picked)
         },
       })
-      popoverEl = h('div', { class: 'org-popover', role: 'dialog', 'aria-label': t('按组织架构筛选') }, picker.element)
+      popoverEl = h('div', { class: 'org-popover', role: 'dialog', popover: 'manual', 'aria-label': t('按组织架构筛选') }, picker.element)
       document.body.append(popoverEl)
+      if (typeof popoverEl.showPopover === 'function') popoverEl.showPopover()
       trigger.setAttribute('aria-expanded', 'true')
       activeOrgPopovers.add(close)
 
@@ -772,7 +787,11 @@ export function orgTreePopover({ orgName, departments, users, value, onSelect })
         if (popoverEl && !popoverEl.contains(event.target) && !trigger.contains(event.target)) close(false)
       }
       const onKey = (event) => {
-        if (event.key === 'Escape') close(true)
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          event.stopPropagation()
+          close(true)
+        }
       }
       const onResize = () => close(false)
       document.addEventListener('pointerdown', onOutside, true)
@@ -784,7 +803,7 @@ export function orgTreePopover({ orgName, departments, users, value, onSelect })
         window.removeEventListener('resize', onResize)
       }
     },
-  }, icon(leadIcon), h('span', { class: 'org-filter-label' }, currentLabel))
+  }, iconHost, labelNode)
 
   return trigger
 }

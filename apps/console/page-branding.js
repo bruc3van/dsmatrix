@@ -310,7 +310,7 @@ export async function render(ctx) {
             toast(t('已保存组织与品牌设置，在线设备将自动同步'))
             await ctx.refresh()
           } catch (err) {
-            setFieldError(logoTile, logoError, err instanceof Error ? err.message : String(err))
+            toast(err instanceof Error ? err.message : String(err), 'bad')
           }
         }),
       })

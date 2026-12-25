@@ -22,6 +22,7 @@ DSMatrix（DS矩阵）基于 `upstream/deepseek-harness`（`dsh`）构建；桌�
   - 立即生效的二态设置必须使用 `Switch`（36×20、开启态单色 `--dsw-alias-label-primary`，禁止用分段控件、文字按钮或下拉框替代）；需提交保存的独立选项使用 `Checkbox`（16×16 R4）；2–4 项互斥模式使用 `SegmentedControl`（外 R12、内缩 4、段高 28），页面级分栏使用 `SegmentedTabs`；可点筛选芯片使用 `Pill`，只读徽标使用 `Tag`。
   - 按钮（md 36px/R12、sm 28px/R8、outline `0.5px` 内描边、单视图至多一个 `primary`）；纯图标按钮（28×28 R8，必配 `Tooltip` 与 `aria-label`，禁止原生 `title`）；菜单浮层（R16 外框、R12 项、半透明模糊材质）；弹窗（统一 R28、初始焦点用 `data-modal-autofocus`、危险确认带警告图标）；Toast（顶部居中、深色底 `--dsw-alias-toast-bg`、R16 无描边，仅用于瞬时反馈）；列表加载优先骨架屏（`--dsw-alias-bg-skeleton`）。
 - **组件库、样式策略与自动化校验**：禁止引入自带成套视觉主题的第三方组件框架（如 AntD、MUI、Tailwind），无样式功能性前端库（如远程桌面画布、虚拟滚动、图表引擎）按需评估引入；独立打包的客户端插件采用带前缀作用域样式（令牌样式参考 `src/workbench-plugin/client/styles.ts`）并允许通过内联 CSS 自定义属性传递动态数值；控制台采用 `apps/console/tokens.css`（须与 `src/pro/shell-pages/tokens.ts` 的 `hostTokensCss()` 保持一致，经 `pnpm run check:console-tokens` 校验）与 `apps/console/style.css`，遵守 `style-src 'self'` CSP（禁止 HTML 内联 `style` 属性），并由 `pnpm run check:console` 持续校验令牌、圆角、描边、字重、hover 与控件规范。
+- **演示与截图固定公司名**：所有界面截图、README 配图、演示数据与文档示例中的企业名称统一固定为「迪思矩阵科技有限公司」（不得使用其他公司名，除非用户单独明确要求）。
 
 ## 4. 已知边界、存储与安全约束
 

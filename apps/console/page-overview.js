@@ -1,11 +1,29 @@
 import { t, tf } from './i18n.js'
 import { actionLabel, actionTone, api, deviceState } from './api.js'
 import { createProfileResolver } from './page-profiles.js'
+import { dlpActionLabel, profileTierLabel } from './page-security.js'
 import { rolloutPanel, tally } from './rollout.js'
-import { absolute, badge, busy, button, callout, empty, field, h, icon, openDialog, pageHead, panel, relative, setFieldError, toast } from './ui.js'
+import { auditEventDrawer, badge, busy, button, callout, empty, field, h, icon, openDialog, pageHead, panel, relative, setFieldError, toast } from './ui.js'
 import { compact, full, percent, shiftDay, yuan } from './format.js'
 
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/
+const QUICKSTART_HIDE_PREFIX = 'dsmatrix-console-hide-quickstart:'
+
+function isQuickstartHidden(orgId) {
+  try {
+    return localStorage.getItem(QUICKSTART_HIDE_PREFIX + (orgId || 'default')) === '1'
+  } catch {
+    return false
+  }
+}
+
+function setQuickstartHidden(orgId, hidden) {
+  const key = QUICKSTART_HIDE_PREFIX + (orgId || 'default')
+  try {
+    if (hidden) localStorage.setItem(key, '1')
+    else localStorage.removeItem(key)
+  } catch (_storageUnavailable) { /* localStorage unavailable in restricted mode */ }
+}
 
 /** Audit actions that do not change organisation configuration or membership. */
 const NOISE_ACTIONS = new Set([
@@ -124,26 +142,13 @@ export function eventTargetText(event, lookup) {
   return target
 }
 
-function eventDetailDrawer(event, actor, targetLabel) {
-  return openDialog({
+function eventDetailDrawer(event, actor, targetLabel, showAuditLink = true) {
+  return auditEventDrawer(event, {
     title: actionLabel(event.action),
-    drawer: true,
-    build: (close) => ({
-      body: [
-        h('dl', { class: 'props' },
-          h('dt', {}, t('时间')), h('dd', {}, absolute(event.at)),
-          h('dt', {}, t('操作人')), h('dd', {}, actor),
-          targetLabel && [h('dt', {}, t('对象')), h('dd', {}, targetLabel)],
-          h('dt', {}, t('序号')), h('dd', { class: 'num' }, '#' + event.seq)),
-        event.detail !== undefined && h('details', { class: 'details-box', open: true },
-          h('summary', {}, t('变更详情')),
-          h('pre', { class: 'code' }, JSON.stringify(event.detail, null, 2))),
-      ].filter(Boolean),
-      actions: [
-        h('a', { class: 'btn ghost', href: '#/audit', onclick: () => close() }, t('查看审计日志')),
-        button(t('关闭'), { onclick: () => close() }),
-      ],
-    }),
+    actor,
+    targetLabel,
+    sourceLabel: event.source === 'client' ? t('客户端上报') : t('服务端记录'),
+    showAuditLink,
   })
 }
 
@@ -182,7 +187,9 @@ export async function render(ctx) {
   const isDirect = ctx.me.gateway === 'direct'
   const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const canViewAudit = ctx.canViewAudit()
-  const [users, departments, devices, profiles, events, catalog, bindings, joining, identity, market, skills, mcps, kbSpaces, usage, quotas] = await Promise.all([
+  const isSecadmin = ctx.me.role === 'secadmin'
+  const isAuditor = ctx.me.role === 'auditor'
+  const [users, departments, devices, profiles, events, catalog, bindings, joining, identity, market, skills, mcps, kbSpaces, usage, quotas, secPolicy, dlpStats] = await Promise.all([
     api('GET', '/admin/api/users', undefined, reqOpts),
     api('GET', '/admin/api/departments', undefined, reqOpts).catch(() => []),
     api('GET', '/admin/api/devices', undefined, reqOpts),
@@ -198,6 +205,8 @@ export async function render(ctx) {
     api('GET', '/admin/api/kb/spaces?includeArchived=1', undefined, reqOpts).catch(() => []),
     isDirect ? api('GET', '/admin/api/usage/summary?' + new URLSearchParams({ from: shiftDay(ctx.me.today, -29), to: ctx.me.today, topN: '20' }), undefined, reqOpts).catch(() => null) : Promise.resolve(null),
     isDirect ? api('GET', '/admin/api/quotas', undefined, reqOpts).catch(() => []) : Promise.resolve([]),
+    isSecadmin || isAuditor ? api('GET', '/admin/api/security/policy', undefined, reqOpts).catch(() => null) : Promise.resolve(null),
+    isSecadmin || isAuditor ? api('GET', '/admin/api/security/dlp-stats?days=7', undefined, reqOpts).catch(() => null) : Promise.resolve(null),
   ])
 
   const revision = ctx.me.organization.revision
@@ -314,11 +323,21 @@ export async function render(ctx) {
     ...ctx.me.role === 'bootstrap' ? [{ done: false, label: t('交接给正式管理员并关闭初始令牌'), action: readyToSwitch ? () => ctx.signOut() : undefined, href: '#/identity' }] : [],
   ]
   const doneCount = steps.filter(step => step.done).length
-  const setup = ctx.canWrite() && doneCount < steps.length && panel({
+  const orgId = ctx.me.organization.id
+  const canShowSetup = !bootstrapBanner && ctx.canWrite() && doneCount < steps.length
+  const setupHidden = canShowSetup && isQuickstartHidden(orgId)
+  const setup = canShowSetup && !setupHidden && panel({
     title: t('快速开始'),
     actions: [
       profiles.length === 0 && h('a', { class: 'btn small primary', href: '#/profiles/templates' }, icon('layers'), t('使用场景模板')),
       badge(tf('已完成 {done} / {total}', { done: doneCount, total: steps.length }), 'plain'),
+      button(t('暂不显示'), {
+        kind: 'small ghost',
+        onclick: () => {
+          setQuickstartHidden(orgId, true)
+          ctx.refresh()
+        },
+      }),
     ].filter(Boolean),
     flush: true,
     body: h('ul', { class: 'setup-steps' }, steps.map(step => h('li', {},
@@ -391,6 +410,7 @@ export async function render(ctx) {
     })
   }
   const kbPendingCount = ctx.counts?.kbPendingSubmissions ?? 0
+  const skillPendingCount = ctx.counts?.skillPendingSubmissions ?? 0
   const kbActiveSpaceCount = (kbSpaces ?? []).filter(item => item.archivedAt === null).length
   if (kbPendingCount > 0) {
     issues.push({
@@ -398,6 +418,15 @@ export async function render(ctx) {
       title: tf('{n} 条知识库投稿待审核', { n: kbPendingCount }),
       sub: t('员工提交的共享文档审核通过后将同步至对应空间'),
       href: '#/knowledge?view=submissions',
+      actionLabel: t('前往审核'),
+    })
+  }
+  if (skillPendingCount > 0) {
+    issues.push({
+      tone: 'warn',
+      title: tf('{n} 条 Skill 投稿待审核', { n: skillPendingCount }),
+      sub: t('员工提交的 Skill 分享申请待审查后上架至公司 Skill 库'),
+      href: '#/skills?tab=submissions',
       actionLabel: t('前往审核'),
     })
   }
@@ -494,27 +523,83 @@ export async function render(ctx) {
       unassignedActive > 0,
     )
 
-  const kpis = h('div', { class: 'kpis' }, adoptionKpi, deliveryKpi, costKpi, safetyKpi)
+  const kpis = isSecadmin
+    ? h('div', { class: 'kpis' },
+      kpi(
+        t('近 7 天 DLP 命中'),
+        tf('{n} 次', { n: full(dlpStats?.totalHits ?? 0) }),
+        secPolicy?.policy?.gatewayDlp?.enabled ? tf('当前动作：{a}', { a: dlpActionLabel(secPolicy.policy.gatewayDlp.action ?? 'audit') }) : t('云端防泄漏未开启'),
+        '#/security/dlp',
+        (dlpStats?.totalHits ?? 0) > 0,
+      ),
+      kpi(
+        t('客户端安全基线'),
+        profileTierLabel(secPolicy?.policy?.clientGuardrails?.profile ?? 'standard'),
+        secPolicy?.policy?.clientGuardrails?.locked ? t('已锁定桌面端安全设置') : t('允许员工自行加严'),
+        '#/security/client',
+      ),
+      kpi(
+        t('接入与会话策略'),
+        (ctx.me.organization.maxDevicesPerUser ?? 1) === 0 ? t('设备数不限') : tf('限 {n} 台设备', { n: ctx.me.organization.maxDevicesPerUser ?? 1 }),
+        ctx.me.organization.idleTimeoutEnabled ? tf('静默 {n} 分钟自动退出', { n: ctx.me.organization.idleTimeoutMinutes ?? 120 }) : t('未开启静默超时'),
+        '#/security/governance',
+      ),
+      kpi(
+        t('三员分立状态'),
+        ctx.me.organization.threeAdminMode ? t('已开启') : t('传统模式'),
+        ctx.me.organization.allowPersonal !== false ? t('允许切换个人模式') : t('已禁止个人模式'),
+        '#/security/governance',
+      ),
+    )
+    : isAuditor
+      ? h('div', { class: 'kpis' },
+        kpi(
+          t('近 7 天 DLP 命中'),
+          tf('{n} 次', { n: full(dlpStats?.totalHits ?? 0) }),
+          tf('覆盖 {n} 条检测规则', { n: full((dlpStats?.rules ?? []).length) }),
+          '#/security',
+          (dlpStats?.totalHits ?? 0) > 0,
+        ),
+        kpi(
+          t('近期审计事件'),
+          tf('{n} 条', { n: full(events.length) }),
+          t('前往审计日志执行哈希链完整性校验'),
+          '#/audit',
+        ),
+        deliveryKpi,
+        safetyKpi,
+      )
+      : h('div', { class: 'kpis' }, adoptionKpi, deliveryKpi, costKpi, safetyKpi)
 
   // ---------- Two-column operational pulse ----------
   const statRow = (label, value, href) => h('li', {}, h('a', { href },
     h('span', {}, label),
     h('span', { class: 'stat-end' }, h('span', { class: 'value' }, value), icon('chevron'))))
 
-  const capabilityPanel = panel({
-    title: t('工作区资源'),
-    flush: true,
-    body: h('ul', { class: 'stat-list' }, [
-      usage
-        ? statRow(t('场景包覆盖'), activeUsers.length > 0 ? tf('{n} / {total} 人', { n: full(coveredActive), total: full(activeUsers.length) }) : tf('{n} 个', { n: full(profiles.length) }), '#/profiles')
-        : statRow(t('场景包'), tf('{n} 个', { n: full(profiles.length) }), '#/profiles'),
-      isDirect && statRow(t('可用模型'), tf('{n} 个已启用', { n: full(enabledModels.length) }), '#/models'),
-      statRow(t('插件市场'), tf('{n} 个已上架', { n: full(approvedPlugins.length) }), '#/market'),
-      statRow(t('Skill 库'), tf('{n} 个', { n: full((skills ?? []).length) }), '#/skills'),
-      statRow(t('MCP 库'), tf('{n} 个', { n: full((mcps ?? []).length) }), '#/mcps'),
-      statRow(t('知识库'), kbPendingCount > 0 ? tf('{n} 个空间 · {p} 条待审', { n: full(kbActiveSpaceCount), p: full(kbPendingCount) }) : tf('{n} 个空间', { n: full(kbActiveSpaceCount) }), '#/knowledge'),
-    ].filter(Boolean)),
-  })
+  const capabilityPanel = isSecadmin
+    ? panel({
+      title: t('安全治理快捷入口'),
+      flush: true,
+      body: h('ul', { class: 'stat-list' }, [
+        statRow(t('云端防泄漏规则'), secPolicy?.policy?.gatewayDlp?.enabled ? dlpActionLabel(secPolicy.policy.gatewayDlp.action ?? 'audit') : t('未开启'), '#/security/dlp'),
+        statRow(t('客户端安全基线'), profileTierLabel(secPolicy?.policy?.clientGuardrails?.profile ?? 'standard'), '#/security/client'),
+        statRow(t('访问与会话治理'), ctx.me.organization.threeAdminMode ? t('三员分立') : t('传统模式'), '#/security/governance'),
+        statRow(t('插件黑名单管控'), tf('{n} 个已禁用', { n: full((market.plugins ?? []).filter(p => p.status === 'blocked').length) }), '#/market/blocked'),
+        statRow(t('身份源与登录方式'), tf('{n} 种生效', { n: full((identity?.signIn ?? []).length) }), '#/identity'),
+      ]),
+    })
+    : panel({
+      title: t('场景包覆盖与能力就绪'),
+      actions: [h('a', { class: 'btn small ghost', href: '#/profiles' }, t('管理场景包'))],
+      flush: true,
+      body: h('ul', { class: 'stat-list' }, [
+        statRow(t('在职成员场景包覆盖'), activeUsers.length > 0 ? tf('{n} / {total} 人', { n: full(coveredActive), total: full(activeUsers.length) }) : tf('{n} 个场景包', { n: full(profiles.length) }), '#/profiles'),
+        unassignedActive > 0 && statRow(t('待分配场景包成员'), tf('{n} 人', { n: full(unassignedActive) }), '#/members'),
+        isDirect && statRow(t('已启用模型'), tf('{n} 个', { n: full(enabledModels.length) }), '#/models'),
+        statRow(t('能力中心（Skill / MCP / 插件）'), tf('{s} / {m} / {p}', { s: full((skills ?? []).length), m: full((mcps ?? []).length), p: full(approvedPlugins.length) }), '#/skills'),
+        statRow(t('知识空间'), kbPendingCount > 0 ? tf('{n} 个 · {p} 条待审', { n: full(kbActiveSpaceCount), p: full(kbPendingCount) }) : tf('{n} 个', { n: full(kbActiveSpaceCount) }), '#/knowledge'),
+      ].filter(Boolean)),
+    })
 
   const leftPulse = usage
     ? panel({
@@ -530,12 +615,12 @@ export async function render(ctx) {
 
   const pulseGrid = h('div', { class: 'grid-2' }, leftPulse, capabilityPanel)
 
-  // ---------- Recent meaningful changes (filtered & contextualized) ----------
+  // ---------- Recent meaningful changes (shown only when role can view audit) ----------
   const changes = events
     .filter(event => event.actorType === 'admin' && !NOISE_ACTIONS.has(event.action))
     .slice(0, 6)
 
-  const recentChanges = panel({
+  const recentChanges = canViewAudit ? panel({
     title: t('最近变更'),
     actions: [h('a', { class: 'btn small ghost', href: '#/audit' }, t('全部日志'))],
     flush: true,
@@ -547,23 +632,41 @@ export async function render(ctx) {
         return h('li', {
           class: 'clickable',
           tabindex: '0',
-          onclick: () => eventDetailDrawer(event, actor, targetText),
-          onkeydown: (keyEvent) => { if (keyEvent.key === 'Enter' || keyEvent.key === ' ') { keyEvent.preventDefault(); eventDetailDrawer(event, actor, targetText) } },
+          onclick: () => eventDetailDrawer(event, actor, targetText, true),
+          onkeydown: (keyEvent) => { if (keyEvent.key === 'Enter' || keyEvent.key === ' ') { keyEvent.preventDefault(); eventDetailDrawer(event, actor, targetText, true) } },
         },
         h('div', { class: 'feed-icon ' + actionTone(event.action) }, icon(eventIcon(event.action))),
         h('div', { class: 'feed-text' },
           h('div', {}, actor, ' ', actionLabel(event.action), targetText && [' ', h('b', {}, targetText)])),
         h('div', { class: 'feed-time' }, relative(event.at)))
       })),
-  })
+  }) : null
 
   const headerActions = []
-  if (writable && joining) {
+  if (setupHidden) {
+    headerActions.push(button(tf('快速开始 ({done}/{total})', { done: doneCount, total: steps.length }), {
+      kind: 'ghost',
+      onclick: () => {
+        setQuickstartHidden(orgId, false)
+        ctx.refresh()
+      },
+    }))
+  }
+  if (isAuditor) {
+    headerActions.push(h('a', { class: 'btn primary', href: '#/audit' }, icon('history'), t('进入审计日志')))
+  } else if (isSecadmin) {
+    headerActions.push(h('a', { class: 'btn primary', href: '#/security' }, icon('shield'), t('安全防护')))
+  } else if (writable && joining) {
     headerActions.push(button(t('复制加入地址'), {
       iconName: 'copy',
       onclick: async () => {
-        await navigator.clipboard.writeText(joining.address)
-        toast(t('已复制员工加入地址'))
+        try {
+          if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable')
+          await navigator.clipboard.writeText(joining.address)
+          toast(t('已复制员工加入地址'))
+        } catch {
+          toast(t('无法自动复制，请前往「员工接入」页面手动复制'), 'bad')
+        }
       },
     }))
   } else if (writable) {
