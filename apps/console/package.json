@@ -1,6 +1,6 @@
 {
   "name": "@dsmatrix/console",
-  "version": "2.1.1",
+  "version": "2.1.2",
   "description": "DSMatrix web management console for DeepSeek Harness (dsh): static SPA served by the management server",
   "private": true,
   "type": "module",
