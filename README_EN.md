@@ -5,7 +5,7 @@
 **Open-source enterprise desktop client and self-hosted management platform based on DeepSeek Harness (`dsh`).**  
 Provides unified identity authentication, server-side LLM and remote MCP proxies, periodic quota governance, an enterprise knowledge base, scene-pack distribution (skills, plugins, and tool policies), an offline Python runtime, optional three-admin separation, intranet update hosting with a download portal, and tamper-evident chained audit logs. On machines without an organisation config, the same installer runs directly as a personal desktop client.
 
-[Community Group](#community-group) · [Target Organisations](#target-organisations--use-cases) · [Enterprise Deployment & AI-Assisted Setup](#enterprise-deployment--onboarding) · [Download & Personal Use](#download--personal-use) · [Prerequisites & Known Limitations](#prerequisites--known-limitations) · [Documentation & Support](#documentation--support)
+[Community Group](#community-group) · [Target Organisations](#target-organisations--use-cases) · [Enterprise Deployment & AI-Assisted Setup](#enterprise-deployment--onboarding) · [Hardware Edition (Pre-order)](#open-source-community-hardware-edition-pre-order) · [Download & Personal Use](#download--personal-use) · [Prerequisites & Known Limitations](#prerequisites--known-limitations) · [Documentation & Support](#documentation--support)
 
 ![DSMatrix management console overview](docs/images/console-overview-en.png)
 
@@ -221,6 +221,21 @@ Notes:
 1. **Initialize Console**: Open `http://<host>:<port>/console/` (default `http://127.0.0.1:8080/console/`), complete the three-step wizard to configure Feishu / DingTalk / WeCom / OIDC or password login, and create an admin account. The bootstrap token expires once formal sign-in is verified.
 2. **Configure Resources & Policies**: Register model and MCP upstreams, enable the bundled office skills in **Skill Library**, initialize department packs from **Profiles → Templates**, and adjust branding, device limits, idle timeout, and update sources as needed.
 3. **Onboard Employees**: Distribute `enrollment.json` or share the join address and public-key fingerprint. Employees launch the client, sign in, and immediately receive their role-assigned Enterprise Workbench and policies.
+
+---
+
+## Open-Source Community Hardware Edition (Pre-order)
+
+For teams looking to skip server procurement, Linux hardening, and offline package staging, **DSMatrix Box Open-Source Community Hardware Edition** delivers a compact turnkey management appliance ready for on-site rollout:
+
+<img src="docs/images/dsmatrix-box-hero.jpg" alt="DSMatrix Box Open-Source Community Hardware Edition concept render" width="680" />
+
+- **Pre-order Pricing**: **¥6,999 (CNY) per unit** (limited first-batch pre-order, provisioned and repackaged to ship within 15 days after confirmation).
+- **All Open-Source Features Included**: Built on curated brand-new commercial mini-PC hardware pre-installed with every open-source DSMatrix capability (gateway DLP & endpoint guardrails, model & MCP proxies, four-tier quotas, enterprise knowledge base, 19 templates, 74 offline skills, optional three-admin separation, and chained audit logs) with no per-seat fees for single-org internal use.
+- **Plug In and Onboard on Site**: Pre-installed with hardened Linux Server, PostgreSQL, cross-platform desktop installers, and offline Python runtime. Connect power and LAN, configure your intranet address (with 1-on-1 remote onboarding assistance), and let employees install directly via the built-in `/download` portal.
+- **Reference Hardware Baseline**: Compact quiet desktop mini-PC with quad-core+ x86_64 CPU (AVX2), 16GB RAM, 512GB / 1TB NVMe SSD (upgradeable / dual-bay optional), and 1GbE / 2.5GbE wired Ethernet; hardware carries original manufacturer warranty (illustrative render; exact model confirmed prior to dispatch).
+
+View multi-angle renders, full hardware specifications, and reservation details: [DSMatrix Box Open-Source Hardware Edition](https://dsmatrix.app/en/box/)
 
 ---
 
