@@ -2391,7 +2391,8 @@ try {
   assert.ok(confirmHtml.includes('dsmatrix-confirm:0') && confirmHtml.includes('dsmatrix-confirm:1'))
   assert.ok(confirmHtml.includes('--dsw-alias-button-primary-fill') && confirmHtml.includes('Acme &lt;Corp&gt;'))
   assert.equal(confirmHtml.includes('background: var(--dsw-alias-state-error-primary)'), false, 'confirm danger button must not use solid error fill')
-  assert.ok(confirmHtml.includes('color: var(--dsw-alias-state-error-primary)') && confirmHtml.includes('--dsw-alias-interactive-bg-hover-danger'), 'confirm danger button must follow outline error text + hover-danger spec')
+  assert.match(confirmHtml, /a\.danger\s*\{[^}]*color:\s*color-mix\([^;]*--dsw-alias-state-error-primary/, 'confirm danger button must mix error text color for AA contrast')
+  assert.ok(confirmHtml.includes('--dsw-alias-interactive-bg-hover-danger'), 'confirm danger button must keep hover-danger spec')
   assert.ok(confirmHtml.includes('font-variant-numeric: tabular-nums') && confirmHtml.includes('class="content-inner"') && confirmHtml.includes('--dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2)'), 'confirm dialog must expose tabular-nums, .content-inner, and l2 scrollbar tokens')
   const defaultConfirmHtml = shellMod.renderConfirmDialogHtml({
     chinese: true,
@@ -2404,7 +2405,7 @@ try {
   })
   assert.equal(defaultConfirmHtml.includes('<div class="eyebrow">'), false, 'default confirm dialog without eyebrow must not render .eyebrow')
   assert.equal(defaultConfirmHtml.includes('class="tone-icon'), false, 'default confirm dialog must not render a tone icon')
-  assert.match(defaultConfirmHtml, /\.eyebrow\s*\{[^}]*color:\s*var\(--dsw-alias-label-tertiary\)/, 'confirm dialog .eyebrow must use neutral tertiary label color')
+  assert.match(defaultConfirmHtml, /\.eyebrow\s*\{[^}]*color:\s*var\(--dsw-alias-label-secondary\)/, 'confirm dialog .eyebrow must use neutral secondary label color')
   assert.doesNotMatch(defaultConfirmHtml, /\.eyebrow\s*\{[^}]*--dsw-alias-state-business-primary/, 'confirm dialog .eyebrow must not use blue business color')
   const warningConfirmHtml = shellMod.renderConfirmDialogHtml({
     chinese: true,

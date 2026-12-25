@@ -60,7 +60,7 @@ const CSS = `
   flex-wrap: wrap;
   font-size: 12px;
   line-height: 18px;
-  color: var(--dsw-alias-label-caption);
+  color: var(--dsw-alias-label-secondary);
 }
 .dsh_wb_footerRight {
   display: inline-flex;
@@ -70,6 +70,9 @@ const CSS = `
 }
 .dsh_wb_footerLink {
   appearance: none;
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
   border: 0;
   background: transparent;
   padding: 2px 4px;
@@ -83,7 +86,7 @@ const CSS = `
 }
 @media (hover: hover) {
   .dsh_wb_footerLink:hover {
-    color: var(--dsw-alias-label-secondary);
+    color: var(--dsw-alias-label-primary);
   }
 }
 .dsh_wb_footerLink:focus-visible {
@@ -157,15 +160,15 @@ const CSS = `
   background: currentColor;
 }
 .dsh_wb_pill.is-ok {
-  color: var(--dsw-alias-state-success-primary);
+  color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 48%, var(--dsw-alias-label-primary));
   background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 10%, transparent);
 }
 .dsh_wb_pill.is-warn {
-  color: var(--dsw-alias-state-warn-primary);
+  color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 50%, var(--dsw-alias-label-primary));
   background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 12%, transparent);
 }
 .dsh_wb_pill.is-err {
-  color: var(--dsw-alias-state-error-primary);
+  color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 78%, var(--dsw-alias-label-primary));
   background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent);
 }
 .dsh_wb_headerActions {
@@ -544,14 +547,14 @@ ${releaseNotesCss('.dsh_wb_updateNotes', {
   height: 34px;
   padding: 0 12px;
   border-radius: var(--dsw-radius-md);
-  border: 0.5px solid var(--dsw-alias-border-l4);
+  border: 0.5px solid var(--dsw-alias-border-control, color-mix(in srgb, var(--dsw-alias-label-primary) 47%, var(--dsw-alias-bg-layer-1)));
   background: var(--dsw-alias-bg-layer-1);
   color: var(--dsw-alias-label-primary);
   font-family: inherit;
   font-size: 13px;
   line-height: 20px;
   outline: none;
-  transition: border-color var(--ds-transition-duration-fast) var(--ds-ease-in-out);
+  transition: border-color var(--ds-transition-duration-fast) var(--ds-ease-in-out), box-shadow var(--ds-transition-duration-fast) var(--ds-ease-in-out);
 }
 .dsh_wb_input.has-icon {
   padding-left: 32px;
@@ -561,6 +564,9 @@ ${releaseNotesCss('.dsh_wb_updateNotes', {
 }
 .dsh_wb_input:focus {
   border-color: var(--dsw-alias-state-business-primary);
+}
+.dsh_wb_input:focus-visible {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsw-alias-state-business-primary) 20%, transparent);
 }
 .dsh_wb_textarea {
   height: auto;

@@ -629,7 +629,7 @@ function SoftwareUpdateSection({
 }) {
   const [updateBusy, setUpdateBusy] = useState(false)
   const releaseNotes = update?.info?.notes ?? ''
-  const releaseNotesMarkup = useMemo(() => ({ __html: renderReleaseNotes(releaseNotes) }), [releaseNotes])
+  const releaseNotesMarkup = useMemo(() => ({ __html: renderReleaseNotes(releaseNotes, 3) }), [releaseNotes])
   const ent = status.enterprise
   const updateText = updateSummaryText(update, t)
   const canInstallUpdate = update?.phase === 'available'

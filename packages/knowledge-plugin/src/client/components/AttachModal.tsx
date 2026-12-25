@@ -57,7 +57,7 @@ function TreeCheckbox({
   disabled?: boolean
 }) {
   return (
-    <span className="dsh_kb_checkboxWrap" onClick={(e) => e.stopPropagation()}>
+    <label className="dsh_kb_checkboxWrap" onClick={(e) => e.stopPropagation()}>
       <input
         ref={(element) => {
           if (element !== null) element.indeterminate = state === 'indeterminate'
@@ -74,7 +74,7 @@ function TreeCheckbox({
         <CheckIcon size={12} />
       </span>
       <span className="dsh_kb_checkboxDash" aria-hidden="true" />
-    </span>
+    </label>
   )
 }
 

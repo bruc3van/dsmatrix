@@ -216,7 +216,7 @@ const CSS = `
   font-size: 12px;
   line-height: 18px;
   font-weight: 400;
-  color: var(--dsw-alias-label-tertiary);
+  color: var(--dsw-alias-label-secondary);
 }
 .dsh_kb_iconClose {
   display: inline-flex;
@@ -379,7 +379,7 @@ const CSS = `
   width: 100%;
   height: 34px;
   padding: 0 32px;
-  border: 0.5px solid var(--dsw-alias-border-l4);
+  border: 0.5px solid var(--dsw-alias-border-control, color-mix(in srgb, var(--dsw-alias-label-primary) 47%, var(--dsw-alias-bg-layer-1)));
   border-radius: var(--dsw-radius-md);
   background: var(--dsw-alias-bg-layer-1);
   color: var(--dsw-alias-label-primary);
@@ -389,12 +389,16 @@ const CSS = `
   font-weight: 400;
   outline: none;
   box-sizing: border-box;
+  transition: border-color var(--ds-transition-duration-fast) var(--ds-ease-in-out), box-shadow var(--ds-transition-duration-fast) var(--ds-ease-in-out);
 }
 .dsh_kb_searchInput::placeholder {
   color: var(--dsw-alias-label-tertiary);
 }
 .dsh_kb_searchInput:focus {
   border-color: var(--dsw-alias-state-business-primary);
+}
+.dsh_kb_searchInput:focus-visible {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsw-alias-state-business-primary) 20%, transparent);
 }
 @media (pointer: coarse) {
   .dsh_kb_searchInput {
@@ -403,17 +407,17 @@ const CSS = `
 }
 .dsh_kb_searchClear {
   position: absolute;
-  right: 6px;
+  right: 5px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: 0;
   border-radius: var(--dsw-radius-xs);
   background: transparent;
-  color: var(--dsw-alias-label-caption);
+  color: var(--dsw-alias-label-secondary);
   cursor: pointer;
 }
 @media (hover: hover) {
@@ -437,7 +441,7 @@ const CSS = `
   border-radius: var(--dsw-radius-md);
   border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 28%, transparent);
   background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 8%, transparent);
-  color: var(--dsw-alias-state-error-primary);
+  color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 78%, var(--dsw-alias-label-primary));
   font-size: 12px;
   line-height: 18px;
 }
@@ -451,9 +455,9 @@ const CSS = `
   padding: 0 8px;
   border: 0;
   border-radius: var(--dsw-radius-xs);
-  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--dsw-alias-state-error-primary) 35%, transparent);
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--dsw-alias-state-error-primary) 42%, transparent);
   background: transparent;
-  color: var(--dsw-alias-state-error-primary);
+  color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 78%, var(--dsw-alias-label-primary));
   font-family: inherit;
   font-size: 12px;
   line-height: 18px;
@@ -529,19 +533,19 @@ const CSS = `
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: 0;
   border-radius: var(--dsw-radius-xs);
   background: transparent;
-  color: var(--dsw-alias-label-tertiary);
+  color: var(--dsw-alias-label-secondary);
   cursor: pointer;
 }
 @media (hover: hover) {
   .dsh_kb_treeExpand:hover {
     background: var(--dsw-alias-interactive-bg-hover);
-    color: var(--dsw-alias-label-secondary);
+    color: var(--dsw-alias-label-primary);
   }
 }
 .dsh_kb_treeExpand:focus-visible {
@@ -551,8 +555,8 @@ const CSS = `
 .dsh_kb_treeExpandSpacer {
   display: inline-block;
   flex: 0 0 auto;
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
 }
 .dsh_kb_treeChevron {
   display: inline-flex;
@@ -570,8 +574,8 @@ const CSS = `
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
-  width: 16px;
-  height: 16px;
+  width: 24px;
+  height: 24px;
   cursor: pointer;
 }
 .dsh_kb_checkboxInput {
@@ -580,7 +584,7 @@ const CSS = `
   width: 16px;
   height: 16px;
   margin: 0;
-  border: 0.5px solid var(--dsw-alias-border-l4);
+  border: 0.5px solid var(--dsw-alias-border-control, color-mix(in srgb, var(--dsw-alias-label-primary) 47%, var(--dsw-alias-bg-layer-1)));
   border-radius: var(--dsw-radius-xs);
   background: var(--dsw-alias-bg-layer-1);
   cursor: pointer;
@@ -1449,7 +1453,7 @@ const CSS = `
   min-width: 0;
   height: 28px;
   padding: 0 8px;
-  border: 0.5px solid var(--dsw-alias-border-l4);
+  border: 0.5px solid var(--dsw-alias-border-control, color-mix(in srgb, var(--dsw-alias-label-primary) 47%, var(--dsw-alias-bg-layer-1)));
   border-radius: var(--dsw-radius-sm);
   background: var(--dsw-alias-bg-layer-1);
   color: var(--dsw-alias-label-primary);
@@ -1457,9 +1461,13 @@ const CSS = `
   font-size: 12px;
   line-height: 18px;
   outline: none;
+  transition: border-color var(--ds-transition-duration-fast) var(--ds-ease-in-out), box-shadow var(--ds-transition-duration-fast) var(--ds-ease-in-out);
 }
 .dsh_kb_folderInput:focus {
   border-color: var(--dsw-alias-state-business-primary);
+}
+.dsh_kb_folderInput:focus-visible {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsw-alias-state-business-primary) 20%, transparent);
 }
 @media (pointer: coarse) {
   .dsh_kb_folderInput,
@@ -1477,7 +1485,7 @@ const CSS = `
   width: 100%;
   height: 28px;
   padding: 0 8px;
-  border: 0.5px solid var(--dsw-alias-border-l4);
+  border: 0.5px solid var(--dsw-alias-border-control, color-mix(in srgb, var(--dsw-alias-label-primary) 47%, var(--dsw-alias-bg-layer-1)));
   border-radius: var(--dsw-radius-sm);
   background: var(--dsw-alias-bg-layer-1);
   color: var(--dsw-alias-label-primary);
@@ -1485,9 +1493,13 @@ const CSS = `
   font-size: 12px;
   line-height: 18px;
   outline: none;
+  transition: border-color var(--ds-transition-duration-fast) var(--ds-ease-in-out), box-shadow var(--ds-transition-duration-fast) var(--ds-ease-in-out);
 }
 .dsh_kb_reviewInput:focus {
   border-color: var(--dsw-alias-state-business-primary);
+}
+.dsh_kb_reviewInput:focus-visible {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsw-alias-state-business-primary) 20%, transparent);
 }
 .dsh_kb_subPreview {
   margin-top: 4px;

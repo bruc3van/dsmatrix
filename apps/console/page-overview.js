@@ -329,7 +329,6 @@ export async function render(ctx) {
   const setup = canShowSetup && !setupHidden && panel({
     title: t('快速开始'),
     actions: [
-      profiles.length === 0 && h('a', { class: 'btn small primary', href: '#/profiles/templates' }, icon('layers'), t('使用场景模板')),
       badge(tf('已完成 {done} / {total}', { done: doneCount, total: steps.length }), 'plain'),
       button(t('暂不显示'), {
         kind: 'small ghost',
@@ -338,7 +337,7 @@ export async function render(ctx) {
           ctx.refresh()
         },
       }),
-    ].filter(Boolean),
+    ],
     flush: true,
     body: h('ul', { class: 'setup-steps' }, steps.map(step => h('li', {},
       step.action
@@ -669,6 +668,9 @@ export async function render(ctx) {
         }
       },
     }))
+    if (canShowSetup && !setupHidden && profiles.length === 0) {
+      headerActions.push(h('a', { class: 'btn primary', href: '#/profiles/templates' }, icon('layers'), t('使用场景模板')))
+    }
   } else if (writable) {
     headerActions.push(h('a', { class: bootstrapBanner ? 'btn' : 'btn primary', href: '#/distribution' }, icon('download'), t('员工接入')))
   }

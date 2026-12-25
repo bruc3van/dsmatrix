@@ -180,7 +180,7 @@ export async function checkLegacyWorkbench(appDir, tempDir) {
     }))
     const notesRegion = restarted.locator('.dsh_wb_updateNotes')
     await notesRegion.waitFor()
-    assert.equal(await notesRegion.locator('h5').textContent(), '新功能')
+    assert.equal(await notesRegion.locator('h3').textContent(), '新功能')
     assert.equal(await notesRegion.locator('strong').textContent(), '加粗说明')
     assert.equal(await notesRegion.locator('a').getAttribute('href'), 'https://dsmatrix.app')
     assert.equal(await notesRegion.locator('table td').count(), 3)

@@ -113,18 +113,21 @@ function shellModalBaseCss(): string {
     .footer { flex-shrink: 0; margin-top: auto; padding: 16px 24px 20px; display: flex; flex-direction: column; gap: 12px; }
     .actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; flex-wrap: wrap; }
     .stack { display: flex; flex-direction: column; gap: 8px; }
-    button { font: inherit; appearance: none; -webkit-appearance: none; display: inline-flex; align-items: center; justify-content: center; min-width: 88px; height: 36px; border: 0; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l3); background: transparent; color: var(--dsw-alias-label-primary); border-radius: var(--dsw-radius-md); padding: 0 14px; font-size: 14px; line-height: 22px; font-weight: 400; cursor: pointer; text-align: center; transition: background var(--ds-transition-duration-fast) var(--ds-ease-in-out), opacity var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
+    button { font: inherit; appearance: none; -webkit-appearance: none; display: inline-flex; align-items: center; justify-content: center; min-width: 88px; height: 36px; border: 0; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-control); background: transparent; color: var(--dsw-alias-label-primary); border-radius: var(--dsw-radius-md); padding: 0 14px; font-size: 14px; line-height: 22px; font-weight: 400; cursor: pointer; text-align: center; transition: background var(--ds-transition-duration-fast) var(--ds-ease-in-out), opacity var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
     @media (hover: hover) { button:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); } }
     button:active:not(:disabled) { background: var(--dsw-alias-interactive-bg-active); }
     button:disabled { opacity: 0.4; cursor: not-allowed; }
     button.primary { min-width: 108px; padding: 0 16px; background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-foreground); font-weight: 500; box-shadow: none; }
     @media (hover: hover) { button.primary:hover:not(:disabled) { background: var(--dsw-alias-button-primary-hover); } }
     button.primary:active:not(:disabled) { background: var(--dsw-alias-button-primary-hover); opacity: .9; }
-    input { font: inherit; width: 100%; height: 36px; padding: 0 12px; border-radius: var(--dsw-radius-md); border: .5px solid var(--dsw-alias-border-l4); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 20px; outline: none; transition: border-color var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
+    .field { display: flex; flex-direction: column; gap: 6px; }
+    .field-label { font-size: 13px; line-height: 20px; font-weight: 500; color: var(--dsw-alias-label-primary); }
+    input { font: inherit; width: 100%; height: 36px; padding: 0 12px; border-radius: var(--dsw-radius-md); border: .5px solid var(--dsw-alias-border-control); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 20px; outline: none; transition: border-color var(--ds-transition-duration-fast) var(--ds-ease-in-out), box-shadow var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
     input:focus { border-color: var(--dsw-alias-state-business-primary); }
+    input:focus-visible { box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsw-alias-state-business-primary) 20%, transparent); }
     input::placeholder { color: var(--dsw-alias-label-tertiary); }
     @media (pointer: coarse) { input { font-size: 16px; } }
-    .err { color: var(--dsw-alias-state-error-primary); background: var(--dsw-alias-interactive-bg-hover-danger); border: .5px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 18%, transparent); border-radius: var(--dsw-radius-md); padding: 8px 12px; font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
+    .err { color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 78%, var(--dsw-alias-label-primary)); background: var(--dsw-alias-interactive-bg-hover-danger); border: .5px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 18%, transparent); border-radius: var(--dsw-radius-md); padding: 8px 12px; font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
   `
 }
 
@@ -153,7 +156,7 @@ export function renderOnboardingHtml(opts: ShellPageOptions): string {
     .card-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
     .badge-icon { width: 34px; height: 34px; border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-module-platform); color: var(--dsw-alias-label-primary); display: grid; place-items: center; flex: none; }
     .card h2 { font-size: 16px; line-height: 24px; font-weight: 500; color: var(--dsw-alias-label-primary); }
-    .desc { color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
+    .desc { color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 18px; }
     ul { list-style: none; margin: 12px 0 16px; display: grid; gap: 8px; flex: 1; }
     li { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-primary); }
     li svg { flex: none; margin-top: 2px; color: var(--dsw-alias-state-success-primary); }
@@ -164,16 +167,18 @@ export function renderOnboardingHtml(opts: ShellPageOptions): string {
     .primary { display: flex; width: 100%; height: 36px; padding: 0 14px; border: 0; background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-foreground); font-weight: 500; }
     @media (hover: hover) { .primary:hover:not(:disabled) { background: var(--dsw-alias-button-primary-hover); } }
     .primary:active:not(:disabled) { background: var(--dsw-alias-button-primary-hover); opacity: .9; }
-    .secondary { display: flex; width: 100%; height: 36px; padding: 0 14px; border: 0; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l3); background: transparent; color: var(--dsw-alias-label-primary); font-weight: 400; }
+    .secondary { display: flex; width: 100%; height: 36px; padding: 0 14px; border: 0; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-control); background: transparent; color: var(--dsw-alias-label-primary); font-weight: 400; }
     @media (hover: hover) { .secondary:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); } }
     .secondary:active:not(:disabled) { background: var(--dsw-alias-interactive-bg-active); }
     .join-form { display: flex; flex-direction: column; gap: 8px; }
-    input { font: inherit; font-size: 13px; line-height: 20px; width: 100%; height: 34px; padding: 0 12px; border: .5px solid var(--dsw-alias-border-l4); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); outline: none; transition: border-color var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
+    .field-label { font-size: 12px; line-height: 18px; font-weight: 500; color: var(--dsw-alias-label-primary); }
+    input { font: inherit; font-size: 13px; line-height: 20px; width: 100%; height: 34px; padding: 0 12px; border: .5px solid var(--dsw-alias-border-control); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); outline: none; transition: border-color var(--ds-transition-duration-fast) var(--ds-ease-in-out), box-shadow var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
     input:focus { border-color: var(--dsw-alias-state-business-primary); }
+    input:focus-visible { box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsw-alias-state-business-primary) 20%, transparent); }
     input::placeholder { color: var(--dsw-alias-label-tertiary); }
     @media (pointer: coarse) { input { font-size: 16px; } }
-    .status { margin-top: 8px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); overflow-wrap: anywhere; }
-    .status.error { color: var(--dsw-alias-state-error-primary); }
+    .status { margin-top: 8px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+    .status.error { color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 78%, var(--dsw-alias-label-primary)); }
     .status:empty { display: none; }
     footer { display: flex; justify-content: center; gap: 8px; padding: 4px 20px 18px; }
     .link { height: 28px; border: 0; background: transparent; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 18px; padding: 0 12px; border-radius: var(--dsw-radius-sm); }
@@ -208,7 +213,8 @@ export function renderOnboardingHtml(opts: ShellPageOptions): string {
         </ul>
         <div class="card-foot">
           <div class="join-form">
-            <input id="join-url" type="text" spellcheck="false" autocomplete="url" placeholder="${escapeHtml(joinAddressPlaceholder(zh))}" aria-label="${escapeHtml(h('加入地址', 'Join address'))}" />
+            <label class="field-label" for="join-url">${escapeHtml(h('组织加入地址', 'Join address'))}</label>
+            <input id="join-url" type="text" spellcheck="false" autocomplete="url" placeholder="${escapeHtml(joinAddressPlaceholder(zh))}" />
             <button id="join-btn" class="secondary" type="button">${escapeHtml(h('登录并加入', 'Sign in and join'))}</button>
           </div>
           <p id="join-status" class="status" role="status" aria-live="polite"></p>
@@ -276,7 +282,7 @@ export function renderErrorHtml(opts: ShellErrorPayload): string {
   const title = opts.title || (zh ? '启动失败' : 'Failed to start')
   return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>${escapeHtml(title)}</title><style>
     ${shellModalBaseCss()}
-    .eyebrow { font-size: 11px; line-height: 17px; font-weight: 500; color: var(--dsw-alias-state-error-primary); margin-bottom: 6px; }
+    .eyebrow { font-size: 11px; line-height: 17px; font-weight: 500; color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 78%, var(--dsw-alias-label-primary)); margin-bottom: 6px; }
     .detail-scroll { flex: 1; min-height: 0; overflow: auto; padding: 12px 24px; border-top: .5px solid var(--dsw-alias-border-l2); border-bottom: .5px solid var(--dsw-alias-border-l2); scrollbar-gutter: stable; --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2); --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2); }
     .detail { margin: 0; font-family: var(--ds-font-family-code); font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); white-space: pre-wrap; overflow-wrap: anywhere; }
     .stack button { width: 100%; }
@@ -290,8 +296,8 @@ export function renderErrorHtml(opts: ShellErrorPayload): string {
       ${opts.detail ? `<section class="detail-scroll"><pre class="detail">${escapeHtml(opts.detail)}</pre></section>` : ''}
       <footer class="footer">
         <div class="stack">
+          <button type="button" class="primary" id="disable-plugins">${zh ? '禁用第三方插件并重启' : 'Disable third-party plugins and restart'}</button>
           <button type="button" id="reset-proxy">${zh ? '重置代理为系统默认' : 'Reset proxy to system default'}</button>
-          <button type="button" id="disable-plugins">${zh ? '禁用第三方插件并重启' : 'Disable third-party plugins and restart'}</button>
           <button type="button" id="diag-or-switch">${zh ? '导出诊断包 / 切换个人或企业模式' : 'Export diagnostics / switch mode'}</button>
         </div>
       </footer>
@@ -337,7 +343,7 @@ export function renderEnterpriseLoginHtml(opts: ShellEnterpriseLoginPayload): st
         ${opts.error ? `<div class="err" role="alert">${escapeHtml(opts.error)}</div>` : ''}
         ${lockedServer
           ? `<div class="server-box">${escapeHtml(opts.serverUrl ?? '')}</div>`
-          : `<input id="server-url" type="text" value="${escapeHtml(opts.serverUrl ?? '')}" placeholder="${escapeHtml(joinAddressPlaceholder(zh))}" aria-label="${zh ? '加入地址' : 'Join address'}" />`}
+          : `<div class="field"><label class="field-label" for="server-url">${zh ? '组织加入地址' : 'Join address'}</label><input id="server-url" type="text" value="${escapeHtml(opts.serverUrl ?? '')}" placeholder="${escapeHtml(joinAddressPlaceholder(zh))}" /></div>`}
         <div id="waiting-note" class="waiting" role="status" aria-live="polite" hidden>${escapeHtml(waitingText)}</div>
       </div>
       <footer class="footer">
@@ -417,7 +423,7 @@ export function renderConfirmDialogHtml(opts: ShellConfirmPayload): string {
       main { width: 100%; height: 100%; display: flex; flex-direction: column; }
       .content { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 22px 24px 0; scrollbar-gutter: stable; --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2); --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2); }
       .content-inner { display: flex; flex-direction: column; }
-      .eyebrow { font-size: 12px; line-height: 18px; font-weight: 400; color: var(--dsw-alias-label-tertiary); margin-bottom: 4px; overflow-wrap: anywhere; }
+      .eyebrow { font-size: 12px; line-height: 18px; font-weight: 400; color: var(--dsw-alias-label-secondary); margin-bottom: 4px; overflow-wrap: anywhere; }
       h1 { margin: 0; font-size: 16px; line-height: 24px; font-weight: 500; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
       h1.has-icon { display: flex; align-items: flex-start; gap: 8px; }
       .tone-icon { flex: none; display: inline-flex; align-items: center; justify-content: center; margin-top: 3px; }
@@ -427,13 +433,13 @@ export function renderConfirmDialogHtml(opts: ShellConfirmPayload): string {
       p { margin: 6px 0 0; font-size: 13px; line-height: 20px; font-weight: 400; color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; white-space: pre-wrap; overflow-wrap: anywhere; }
       .badge + p { margin-top: 10px; }
       footer { flex: 0 0 auto; padding: 20px 24px 24px; display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
-      a { display: inline-flex; align-items: center; justify-content: center; min-width: 72px; height: 36px; padding: 0 14px; text-decoration: none; font: inherit; font-size: 14px; line-height: 22px; font-weight: 400; border: .5px solid transparent; border-radius: var(--dsw-radius-md); color: var(--dsw-alias-label-primary); background: transparent; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-l3); transition: background var(--ds-transition-duration-fast) var(--ds-ease-in-out), opacity var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
+      a { display: inline-flex; align-items: center; justify-content: center; min-width: 72px; height: 36px; padding: 0 14px; text-decoration: none; font: inherit; font-size: 14px; line-height: 22px; font-weight: 400; border: .5px solid transparent; border-radius: var(--dsw-radius-md); color: var(--dsw-alias-label-primary); background: transparent; box-shadow: inset 0 0 0 .5px var(--dsw-alias-border-control); transition: background var(--ds-transition-duration-fast) var(--ds-ease-in-out), opacity var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
       @media (hover: hover) { a:hover { background: var(--dsw-alias-interactive-bg-hover); } }
       a:active { background: var(--dsw-alias-interactive-bg-active); }
       a.primary { border: 0; background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-foreground); font-weight: 500; box-shadow: none; }
       @media (hover: hover) { a.primary:hover { background: var(--dsw-alias-button-primary-hover); } }
       a.primary:active { background: var(--dsw-alias-button-primary-hover); opacity: .9; }
-      a.danger { border: .5px solid transparent; background: transparent; color: var(--dsw-alias-state-error-primary); font-weight: 500; box-shadow: inset 0 0 0 .5px color-mix(in srgb, var(--dsw-alias-state-error-primary) 36%, transparent); }
+      a.danger { border: .5px solid transparent; background: transparent; color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 78%, var(--dsw-alias-label-primary)); font-weight: 500; box-shadow: inset 0 0 0 .5px color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, transparent); }
       @media (hover: hover) { a.danger:hover { background: var(--dsw-alias-interactive-bg-hover-danger); } }
       a.danger:active { background: var(--dsw-alias-interactive-bg-hover-danger); opacity: .88; }
     </style></head><body><main>
@@ -490,7 +496,7 @@ export function renderUpdateDialogHtml(opts: ShellUpdatePayload): string {
   return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>${escapeHtml(titleText)}</title><style>
     ${shellModalBaseCss()}
     .title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .tag-warn { display: inline-flex; align-items: center; font-size: 11px; line-height: 17px; font-weight: 500; padding: 1px 8px; border-radius: 999px; corner-shape: round; background: var(--dsw-alias-state-warn-tertiary); color: var(--dsw-alias-state-warn-label); }
+    .tag-warn { display: inline-flex; align-items: center; font-size: 11px; line-height: 17px; font-weight: 500; padding: 1px 8px; border-radius: 999px; corner-shape: round; background: var(--dsw-alias-state-warn-tertiary); color: color-mix(in srgb, var(--dsw-alias-state-warn-label) 55%, var(--dsw-alias-label-primary)); }
     .subtitle { font-variant-numeric: tabular-nums; }
     .policy-note { margin: 6px 0 0; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary); }
     .notes-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 24px; border-top: .5px solid var(--dsw-alias-border-l2); border-bottom: .5px solid var(--dsw-alias-border-l2); scrollbar-gutter: stable; --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2); --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2); }

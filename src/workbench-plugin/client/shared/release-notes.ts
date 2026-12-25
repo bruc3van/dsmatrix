@@ -166,12 +166,12 @@ export function releaseNotesCss(selector: string, tokens: ReleaseNotesTokens): s
     selector + '{margin:0 0 10px;font-size:13px;line-height:20px;color:' + tokens.text + ';max-height:220px;overflow:auto}',
     each('>:first-child') + '{margin-top:0}',
     each('>:last-child') + '{margin-bottom:0}',
-    each('h3', 'h4', 'h5', 'h6') + '{margin:12px 0 6px;font-size:13px;line-height:20px;font-weight:500;color:' + tokens.strong + '}',
+    each('h2', 'h3', 'h4', 'h5', 'h6') + '{margin:12px 0 6px;font-size:13px;line-height:20px;font-weight:500;color:' + tokens.strong + '}',
     each('p') + '{margin:0 0 8px}',
     each('ul', 'ol') + '{margin:0 0 8px;padding-left:18px}',
     each('li') + '{margin:2px 0}',
     each('strong') + '{font-weight:500;color:' + tokens.strong + '}',
-    each('a') + '{color:var(--dsw-alias-link,rgb(65,118,230));font-weight:500;text-decoration:none}',
+    each('a') + '{color:var(--dsw-alias-link,rgb(56,106,214));font-weight:500;text-decoration:none}',
     '@media(hover:hover){' + each('a:hover') + '{text-decoration:underline dotted;text-underline-offset:3px}}',
     each('a:focus-visible') + '{text-decoration:underline dotted;text-underline-offset:3px}',
     each('code') + '{font-family:var(--ds-font-family-code,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace);font-size:12px;background:' + tokens.surface + ';border-radius:var(--dsw-radius-xs,4px);padding:1px 4px}',
@@ -250,11 +250,24 @@ function renderTable(header: string[], rows: string[][]): string {
 }
 
 /** Markdown → a small, escaped HTML subset. Returns '' for empty notes. */
-export function renderReleaseNotes(markdown: string): string {
+export function renderReleaseNotes(markdown: string, baseHeadingLevel = 2): string {
   const source = markdown.trim()
   if (source === '') return ''
+  const normalizedBase = Math.max(2, Math.min(6, Math.floor(baseHeadingLevel)))
   const writer: BlockWriter = { html: [], open: null, buffer: [] }
   const lines = source.split(/\r?\n/)
+  let minHeading = 7
+  let scanFenced = false
+  for (const line of lines) {
+    if (FENCE.test(line)) {
+      scanFenced = !scanFenced
+      continue
+    }
+    if (scanFenced) continue
+    const m = HEADING.exec(line)
+    if (m !== null) minHeading = Math.min(minHeading, m[1]?.length ?? 1)
+  }
+  const headingBase = minHeading <= 6 ? minHeading : 1
   let fenced: string[] | null = null
 
   for (let cursor = 0; cursor < lines.length; cursor++) {
@@ -285,9 +298,9 @@ export function renderReleaseNotes(markdown: string): string {
     const heading = HEADING.exec(line)
     if (heading !== null) {
       closeBlock(writer)
-      // h1/h2 in a release body would tower over the surrounding card, so the
-      // whole scale is shifted down two levels and capped at h6.
-      const level = Math.min(6, (heading[1]?.length ?? 1) + 2)
+      // Normalize the shallowest heading in release notes to `normalizedBase`
+      // so modal (h1 -> h2) and settings (h2 -> h3) outlines never skip levels.
+      const level = Math.min(6, normalizedBase + Math.max(0, (heading[1]?.length ?? 1) - headingBase))
       writer.html.push('<h' + String(level) + '>' + renderInline(heading[2] ?? '') + '</h' + String(level) + '>')
       continue
     }
