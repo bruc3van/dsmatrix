@@ -5,15 +5,15 @@ import {
 } from './ui.js'
 
 const DLP_MODE_OPTIONS = [
-  { id: 'audit', label: () => t('仅审计（观察）') },
+  { id: 'audit', label: () => t('仅记录（观察）') },
   { id: 'redact', label: () => t('自动脱敏') },
-  { id: 'block', label: () => t('阻断请求') },
+  { id: 'block', label: () => t('直接拦截') },
 ]
 
 function dlpActionLabel(action) {
-  if (action === 'block') return t('阻断请求')
+  if (action === 'block') return t('直接拦截')
   if (action === 'redact') return t('自动脱敏')
-  return t('仅审计')
+  return t('仅记录')
 }
 
 const PROFILE_TIER_OPTIONS = [
@@ -21,6 +21,11 @@ const PROFILE_TIER_OPTIONS = [
   { id: 'standard', label: () => t('标准') },
   { id: 'strict', label: () => t('严格') },
 ]
+
+function profileTierLabel(profile) {
+  const matched = PROFILE_TIER_OPTIONS.find(opt => opt.id === profile)
+  return matched ? matched.label() : String(profile ?? '')
+}
 
 const COMMAND_CATEGORIES = [
   { id: 'destructive-fs', label: () => t('破坏性文件或磁盘删除'), ref: 'FS' },
@@ -188,10 +193,10 @@ export async function render(ctx) {
     const nameInput = h('input', { placeholder: t('公司内部业务令牌') })
     const patternInput = h('input', { placeholder: 'CORP-TOK-[0-9A-Z]{16}' })
     const actionSelect = select([
-      ['audit', t('仅审计（新建推荐）')],
+      ['audit', t('仅记录（新建推荐）')],
       ['redact', t('自动脱敏')],
-      ['block', t('阻断请求')],
-    ], 'audit', () => {}, t('处置动作'))
+      ['block', t('直接拦截')],
+    ], 'audit', () => {}, t('处置方式'))
     const errNode = h('div', { class: 'error', role: 'alert' })
     openDialog({
       title: t('新增企业自定义 DLP 规则'),
@@ -200,7 +205,7 @@ export async function render(ctx) {
           field(t('规则 ID'), idInput, t('仅允许字母、数字和 . _ -')),
           field(t('规则可读名称'), nameInput, t('拦截提示与审计中展示的名称')),
           field(t('匹配正则表达式'), patternInput, t('保存时服务端将执行 ReDoS 与常规样本误报冒烟检查')),
-          field(t('处置动作'), actionSelect, t('新建自定义规则默认先以审计模式灰度观察')),
+          field(t('处置方式'), actionSelect, t('新建自定义规则默认先以“仅记录”模式灰度观察')),
           errNode,
         ],
         actions: [
@@ -256,10 +261,10 @@ export async function render(ctx) {
       ['user', t('按成员覆盖')],
     ], targetType, (v) => { targetType = v; renderTargetSelect() }, t('覆盖维度'))
     const actionSelect = select([
-      ['audit', t('仅审计')],
+      ['audit', t('仅记录')],
       ['redact', t('自动脱敏')],
-      ['block', t('阻断请求')],
-    ], ovAction, (v) => { ovAction = v }, t('网关处置模式'))
+      ['block', t('直接拦截')],
+    ], ovAction, (v) => { ovAction = v }, t('云端处置方式'))
     openDialog({
       title: t('添加部门或成员分级覆盖'),
       build: (close) => ({
@@ -267,10 +272,10 @@ export async function render(ctx) {
           field(t('覆盖维度'), typeSelect),
           field(t('目标对象'), targetWrap),
           settingRow({
-            title: t('启用网关防泄漏'),
-            control: switchControl({ checked: ovEnabled, label: t('启用网关防泄漏'), onchange: (next, _e, set) => { ovEnabled = next; set(next) } }),
+            title: t('启用云端防泄漏'),
+            control: switchControl({ checked: ovEnabled, label: t('启用云端防泄漏'), onchange: (next, _e, set) => { ovEnabled = next; set(next) } }),
           }),
-          field(t('网关处置模式'), actionSelect),
+          field(t('云端处置方式'), actionSelect),
         ],
         actions: [
           button(t('取消'), { onclick: () => close() }),
@@ -301,7 +306,7 @@ export async function render(ctx) {
     const gw = policy.gatewayDlp
     const sampleInput = h('textarea', {
       rows: 3,
-      placeholder: t('粘贴测试文本（如模拟密钥或连接串）以预览命中规则与加盐 HMAC 脱敏占位符，不会写入审计日志'),
+      placeholder: t('粘贴测试文本（如模拟密钥或连接串）以预览命中规则与脱敏结果，不会写入审计日志'),
     })
     const simResultHost = h('div')
     const runSimBtn = button(t('模拟扫描测试'), {
@@ -316,7 +321,7 @@ export async function render(ctx) {
           callout('warn', tf('命中 {n} 处敏感信息（最高动作：{action}）', { n: res.matches.length, action: res.highestAction ?? 'audit' })),
           table([
             { label: t('规则'), cell: m => `${m.ruleName} (${m.ruleId})` },
-            { label: t('置信度'), cell: m => badge(m.confidence, m.confidence === 'high' ? 'accent plain' : 'plain') },
+            { label: t('准确度'), cell: m => badge(m.confidence === 'high' ? t('高') : t('一般'), m.confidence === 'high' ? 'accent plain' : 'plain') },
             { label: t('动作'), cell: m => badge(m.action, m.action === 'block' ? 'bad plain' : m.action === 'redact' ? 'warn plain' : 'plain') },
             { label: t('脱敏占位符'), cell: m => h('span', { class: 'mono' }, m.placeholder) },
           ], res.matches),
@@ -350,30 +355,30 @@ export async function render(ctx) {
     const userName = new Map(users.map(u => [u.id, u.name]))
 
     gatewayHost.replaceChildren(panel({
-      title: h('span', { class: 'title-line' }, t('服务端网关防泄漏（DLP）'), badge(t('服务端网关硬管控'), 'accent plain')),
-      description: t('在服务端模型网关（/llm/v1）与远程 MCP 代理（/mcp/:id）强制执行入站检测、加盐 HMAC 脱敏与阻断'),
+      title: t('云端防泄漏（网关检测）'),
+      description: t('经由公司网关的模型请求和远程 MCP 调用，将实时检测敏感信息并按规则记录、脱敏或拦截'),
       actions: [rotateBtn].filter(Boolean),
       body: [
-        gatewayKind !== 'direct' && callout('warn', t('当前服务端未运行在 DSMATRIX_GATEWAY=direct 内置直连网关模式，网关硬 DLP 仅在直连网关转发路径生效。')),
-        emergencyBypass && callout('bad', t('当前已启用应急旁路开关（DSMATRIX_GATEWAY_DLP_EMERGENCY_BYPASS=1），网关 DLP 临时降级为仅审计不阻断。')),
+        gatewayKind !== 'direct' && callout('warn', t('当前服务端未运行在 DSMATRIX_GATEWAY=direct 内置直连网关模式，云端防泄漏仅在直连网关转发路径生效。')),
+        emergencyBypass && callout('bad', t('当前已启用应急旁路开关（DSMATRIX_GATEWAY_DLP_EMERGENCY_BYPASS=1），云端防泄漏临时切换为仅记录不拦截。')),
         settingRow({
-          title: t('启用服务端网关硬 DLP'),
-          description: t('开启后所有经由内置网关的模型请求与代理 MCP 调用都将接受实时敏感信息检测'),
+          title: t('启用云端防泄漏'),
+          description: t('开启后所有经由公司网关的模型请求与远程 MCP 调用都将接受实时敏感信息检测'),
           control: switchControl({
             checked: gw.enabled === true,
-            label: t('启用服务端网关硬 DLP'),
+            label: t('启用云端防泄漏'),
             disabled: !canEdit,
             onchange: (next, _e, set) => { gw.enabled = next; set(next); markDirty(); drawGateway() },
           }),
         }),
         settingRow({
-          title: t('默认处置模式'),
-          description: t('建议先以「仅审计」观察 7 天命中统计，确认无业务误报后再切换至「自动脱敏」或「阻断请求」'),
+          title: t('默认处置方式'),
+          description: t('建议先以「仅记录」观察 7 天命中统计，确认无业务误报后再切换至「自动脱敏」或「直接拦截」'),
           control: segmentedGroup(DLP_MODE_OPTIONS, gw.action ?? 'audit', !canEdit, (next) => {
             gw.action = next
             markDirty()
             drawGateway()
-          }, t('默认处置模式')),
+          }, t('默认处置方式')),
         }),
         settingRow({
           title: t('阻断历史对话中的既有敏感内容'),
@@ -398,7 +403,7 @@ export async function render(ctx) {
         h('div', { class: 'section-title' }, t('内置凭据检测规则')),
         table([
           { label: t('规则名称'), cell: r => h('div', {}, h('div', { class: 'cell-title' }, r.name), h('div', { class: 'cell-sub mono' }, r.id)) },
-          { label: t('置信度'), cell: r => badge(r.confidence === 'high' ? t('高置信') : t('低置信启发式'), r.confidence === 'high' ? 'accent plain' : 'plain') },
+          { label: t('准确度'), cell: r => badge(r.confidence === 'high' ? t('高') : t('一般'), r.confidence === 'high' ? 'accent plain' : 'plain') },
           { label: t('启用'), cell: r => {
             const ov = gw.ruleOverrides?.[r.id]
             const on = ov?.enabled !== false
@@ -536,34 +541,34 @@ export async function render(ctx) {
     })
 
     clientHost.replaceChildren(panel({
-      title: h('span', { class: 'title-line' }, t('租户默认端侧护栏基线'), badge(t('本机软护栏'), 'plain')),
-      description: t('通过签名配置下发至桌面端 Cordis 工具流水线，防范间接提示词注入、误读凭据目录与高危命令（面向终端防误操作，不替代服务端硬边界）'),
+      title: t('客户端默认安全规则'),
+      description: t('下发至员工桌面端自动生效，在读取敏感文件、执行高危命令或访问外部网页时自动拦截或提醒'),
       body: [
         settingRow({
-          title: t('锁定终端护栏设置'),
-          description: t('开启后员工桌面端安全护栏设置置为只读；关闭时员工可在企业基线之上进一步收紧'),
+          title: t('锁定客户端安全设置'),
+          description: t('开启后员工桌面端安全设置改为只读；关闭时员工可在公司规则基础上进一步加严'),
           control: switchControl({
             checked: cg.locked === true,
-            label: t('锁定终端护栏设置'),
+            label: t('锁定客户端安全设置'),
             disabled: !canEdit,
             onchange: (next, _e, set) => { cg.locked = next; set(next); markDirty() },
           }),
         }),
         settingRow({
-          title: t('默认安全档位'),
-          description: t('供场景包引用的默认基线档位；切换档位会同步重置下方对应默认护栏项（保留锁定状态与自定义域名清单）'),
+          title: t('默认防护级别'),
+          description: t('场景包未单独覆盖时使用的默认级别；切换后会同步重置下方对应默认规则（保留锁定状态与自定义域名清单）'),
           control: segmentedGroup(PROFILE_TIER_OPTIONS, cg.profile ?? 'standard', !canEdit, (next) => {
             applyProfilePresetToClientGuardrails(cg, next)
             markDirty()
             drawClient()
-          }, t('默认安全档位')),
+          }, t('默认防护级别')),
         }),
         settingRow({
-          title: t('敏感凭据目录读取防护'),
-          description: t('保护 ~/.ssh、~/.gnupg、云 CLI、容器与包管理器凭据目录，防止 Agent 误读或通过搜索工具泄漏'),
+          title: t('保护敏感文件与凭据目录'),
+          description: t('保护 ~/.ssh、~/.gnupg、云账号凭据与包管理器密钥目录，防止读取或通过搜索工具泄漏'),
           control: switchControl({
             checked: cg.files.protectSensitiveRead !== false,
-            label: t('敏感凭据目录读取防护'),
+            label: t('保护敏感文件与凭据目录'),
             disabled: !canEdit,
             onchange: (next, _e, set) => { cg.files.protectSensitiveRead = next; set(next); markDirty() },
           }),
@@ -589,26 +594,26 @@ export async function render(ctx) {
           }),
         }),
         settingRow({
-          title: t('禁止切换至完全访问权限预设（danger-full-access）'),
-          description: t('开启后桌面端仅保留 read-only 与 workspace-write 预设，并强制启用写入沙箱与确认审批'),
+          title: t('禁止跳过安全确认'),
+          description: t('开启后桌面端无法切换至无审批的完全访问模式，强制保留工作区范围限制与执行前确认'),
           control: switchControl({
             checked: cg.disallowDangerFullAccess === true,
-            label: t('禁止完全访问权限预设'),
+            label: t('禁止跳过安全确认'),
             disabled: !canEdit,
             onchange: (next, _e, set) => { cg.disallowDangerFullAccess = next; set(next); markDirty() },
           }),
         }),
         settingRow({
-          title: t('封锁 PTC（run_code）宿主 Node API'),
-          description: t('开启后在 run_code 内禁用 node:fs / fetch / child_process 导入，强制所有文件与网络调用经过受监管工具流水线'),
+          title: t('禁止脚本直接读写系统'),
+          description: t('开启后限制代码执行工具直接访问本机文件系统与网络，强制通过受控工具调用'),
           control: switchControl({
             checked: cg.disablePtcNodeApi !== false,
-            label: t('封锁 PTC 宿主 Node API'),
+            label: t('禁止脚本直接读写系统'),
             disabled: !canEdit,
             onchange: (next, _e, set) => { cg.disablePtcNodeApi = next; set(next); markDirty() },
           }),
         }),
-        h('div', { class: 'section-title' }, t('MITRE ATT&CK 命令风险分类')),
+        h('div', { class: 'section-title' }, t('危险命令分类防护')),
         table([
           { label: t('风险类别'), cell: c => h('div', {}, h('div', { class: 'cell-title' }, c.label()), h('div', { class: 'cell-sub mono' }, `${c.id} · ${c.ref}`)) },
           { label: t('处置策略'), cell: c => {
@@ -647,7 +652,7 @@ export async function render(ctx) {
             }),
           }),
         ),
-        h('div', { class: 'section-title' }, t('出站网页抓取（web_fetch）策略')),
+        h('div', { class: 'section-title' }, t('网页访问规则')),
         settingRow({
           title: t('允许企业内网明文 HTTP（RFC 1918 与内部域名后缀）'),
           control: switchControl({
@@ -671,25 +676,25 @@ export async function render(ctx) {
         }),
         field(t('允许域名白名单'), allowDomainsInput, t('逗号或换行分隔，支持 *.domain.com 通配')),
         field(t('禁止域名黑名单'), denyDomainsInput, t('显式拒绝优先于白名单')),
-        h('div', { class: 'section-title' }, t('端侧敏感信息防泄漏（本地 DLP）')),
+        h('div', { class: 'section-title' }, t('客户端输出防泄漏')),
         settingRow({
-          title: t('启用端侧工具输出与外发参数扫描'),
-          description: t('在桌面端对文件读取、终端输出、代码日志及外发工具参数执行本地敏感凭据检测与脱敏'),
+          title: t('启用客户端输出与外发参数扫描'),
+          description: t('在桌面端对文件读取、终端输出、代码日志及外发参数执行本地敏感凭据检测并自动隐藏密钥'),
           control: switchControl({
             checked: cg.dlp.enabled !== false,
-            label: t('启用端侧本地 DLP'),
+            label: t('启用客户端输出防泄漏'),
             disabled: !canEdit,
             onchange: (next, _e, set) => { cg.dlp.enabled = next; set(next); markDirty(); drawClient() },
           }),
         }),
         settingRow({
-          title: t('端侧 DLP 处置动作'),
-          description: t('仅审计仅记录事件；自动脱敏在工具返回前替换明文凭据；阻断请求直接拦截包含凭据的工具输出或外发参数'),
+          title: t('客户端输出处置方式'),
+          description: t('“仅记录”只记录事件；“自动脱敏”在返回前隐藏明文凭据；“直接拦截”阻止包含凭据的输出或外发参数'),
           control: segmentedGroup(DLP_MODE_OPTIONS, cg.dlp.action ?? 'redact', !canEdit || cg.dlp.enabled === false, (next) => {
             cg.dlp.action = next
             markDirty()
             drawClient()
-          }, t('端侧 DLP 处置动作')),
+          }, t('客户端输出处置方式')),
         }),
       ],
     }))
@@ -722,22 +727,22 @@ export async function render(ctx) {
       : select(userOptions, selectedInspectUserId, (v) => {
           selectedInspectUserId = v
           void loadEffectiveForUser(v)
-        }, t('成员生效策略排查器'))
-    const queryBtn = userOptions.length > 0 && button(t('查询生效策略'), {
+        }, t('查询成员生效规则'))
+    const queryBtn = userOptions.length > 0 && button(t('查询生效规则'), {
       kind: 'small',
       onclick: () => void loadEffectiveForUser(selectedInspectUserId),
     })
 
     let resultNode = null
     if (inspectLoading) {
-      resultNode = h('p', { class: 'muted' }, t('正在解析最终合成策略…'))
+      resultNode = h('p', { class: 'muted' }, t('正在查询成员最终生效的安全规则…'))
     } else if (inspectData?.error) {
       resultNode = callout('bad', inspectData.error)
     } else if (inspectData) {
       resultNode = [
         h('div', { class: 'title-line' },
-          badge(tf('网关 DLP：{v}', { v: inspectData.gatewayDlp?.enabled ? inspectData.gatewayDlp.action : t('关闭') }), 'accent plain'),
-          badge(tf('安全档位：{v}', { v: inspectData.security?.profile ?? 'standard' }), 'plain'),
+          badge(tf('云端防泄漏：{v}', { v: inspectData.gatewayDlp?.enabled ? dlpActionLabel(inspectData.gatewayDlp.action) : t('关闭') }), 'accent plain'),
+          badge(tf('防护级别：{v}', { v: profileTierLabel(inspectData.security?.profile ?? 'standard') }), 'plain'),
           badge(tf('自定义 MCP：{v}', { v: inspectData.mcpPolicy?.allowUserDefined === false ? t('禁止') : t('允许') }), 'plain'),
         ),
         table([
@@ -749,8 +754,8 @@ export async function render(ctx) {
     }
 
     inspectHost.replaceChildren(panel({
-      title: t('成员生效策略排查器'),
-      description: t('结合租户基线、部门/成员分级覆盖与绑定场景包，查看指定成员最终下发的安全策略及来源层级'),
+      title: t('查询成员生效规则'),
+      description: t('结合公司默认规则、部门或成员覆盖与场景包配置，查看指定成员最终生效的安全规则及来源'),
       body: [
         h('div', { class: 'title-line' }, picker, queryBtn),
         resultNode,
@@ -772,9 +777,9 @@ export async function render(ctx) {
     onclick: () => void persistPolicy(topSaveBtn),
   })
 
-  ctx.render([{ label: t('安全护栏') }], [
+  ctx.render([{ label: t('安全防护') }], [
     pageHead({
-      title: t('安全护栏'),
+      title: t('安全防护'),
       badges: !canEdit ? [badge(t('只读'), 'plain')] : [],
       actions: topSaveBtn ? [topSaveBtn] : [],
     }),

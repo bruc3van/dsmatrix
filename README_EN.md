@@ -72,10 +72,10 @@ flowchart LR
 
 ### 1. Native Enterprise Workbench & Live Branding
 
-In organisation mode, the desktop client mounts the **Enterprise Workbench** into the official Web UI sidebar via plugin slots, disables Computer Use (CUA) extensions, and hides personal API key onboarding and model editing:
+In organisation mode, the desktop client mounts the **Enterprise Workbench** into the official Web UI sidebar with 4 streamlined top-level views (**Overview**, **Capabilities**, **Knowledge**, and **Client Settings**), disables Computer Use (CUA) extensions, and hides personal API key onboarding and model editing:
 
-- **Employee Self-Service**: Displays active role profiles, available models, restricted tools, periodic quota usage, active devices (with self-service removal of stale devices), and local password changes.
-- **Organisation Resources**: Browse and toggle company skills, company MCPs, and company plugins filtered by source profile, and submit custom skills to the company library for admin review.
+- **Overview & Self-Service**: Displays assigned profiles, available models, restricted tools, periodic quota progress, and 3 quick-jump status cards (**Security**, **Runtime**, **Account & Organisation**) covering active protection rules, signed-in devices (with self-service removal of stale devices), and local password changes.
+- **Unified Capabilities Center**: Search, browse, and toggle company Skills, MCP servers, and plugins in one place, and submit custom skills to the company library for admin review.
 - **Status Banner & Branding Hot-Sync**: Displays an actionable footer banner during offline grace periods, config issues, or blocking quota exhaustion. Saving organisation name, app title, nav label, and sanitized logo under **Branding & Personalization** hot-syncs to online clients without a restart.
 
 ![Desktop client native Enterprise Workbench](docs/images/dsmatrix-workbench.png)
@@ -123,7 +123,10 @@ In organisation mode, the desktop client mounts the **Enterprise Workbench** int
 | Module | Screenshot |
 |---|---|
 | Branding & Personalization | ![Console Branding & Personalization with live sidebar preview](docs/images/console-branding.png) |
-| Workbench Company Plugins | ![Enterprise Workbench Company Plugins tab](docs/images/dsmatrix-workbench-plugins.png) |
+| Workbench Capabilities Center | ![Enterprise Workbench unified Capabilities center for Skills, MCP, and Plugins](docs/images/dsmatrix-workbench-plugins.png) |
+| Desktop Settings (Personal Mode) | ![Personal mode Desktop Settings with horizontal navigation tabs](docs/images/dsmatrix-desktop-settings.png) |
+| Desktop Security & Privacy | ![Desktop Security & Privacy controls](docs/images/dsmatrix-security.png) |
+| Console Security & Leak Protection | ![Console Cloud Leak Protection and Default Client Security Rules](docs/images/console-security-policy.png) |
 | 19 Scene-Pack Templates | ![19 preset enterprise department and office IM scene-pack templates](docs/images/console-templates.png) |
 | Skill Library & Office Core | ![Company Skill Library with bundled Safe Office Core](docs/images/console-skills.png) |
 | Preset Open-Source Skills | ![Browse, preview, and import from the curated open-source preset skill catalog](docs/images/console-preset-skills.png) |
@@ -242,7 +245,7 @@ Without an organisation config, the installer runs directly as a standalone pers
 
 > [!NOTE]
 > **Upgrading from legacy DSH Desktop Pro (`0.13.x` / `console-v1.x`) is a breaking change**: DSMatrix uses separate app IDs, `DSMATRIX_*` environment variables, and an isolated data directory (`~/.dsmatrix`), installing side-by-side without overwriting legacy installs.
-> - **Personal users**: Launch DSMatrix, run **Sync legacy data** under **Desktop Settings → Connection & Data → Personal Data**, verify the result, then uninstall the legacy app.
+> - **Personal users**: Launch DSMatrix, run **Sync legacy data** under **Desktop Settings → General & Network → Personal Data**, verify the result, then uninstall the legacy app.
 > - **Enterprise deployments**: Back up your database and `/data` volume, update environment variables per [Enterprise Deployment Guide · Upgrading from Legacy DSH Desktop Pro](docs/enterprise.md#upgrading-from-legacy-dsh-desktop-pro), and run the one-time migration inside the server container:
 >   ```bash
 >   docker compose -f deploy/docker-compose.yml run --rm server node src/migrate-legacy.ts

@@ -1,4 +1,4 @@
-import { createWorkbenchController, getDesktopBridge, type WorkbenchTabId } from './bridge.ts'
+import { createWorkbenchController, getDesktopBridge, type CapabilitiesSubTab, type SettingsSectionId, type WorkbenchTabId } from './bridge.ts'
 import { EnterpriseStatusFooter } from './components/EnterpriseChrome.tsx'
 import { WorkbenchPage } from './components/WorkbenchPage.tsx'
 import { createTrackedNavIcon, EnterpriseBrandMark, EnterpriseBrandName } from './icons.tsx'
@@ -482,7 +482,7 @@ export function apply(ctx: CordisClientContext): void {
       controller.setActiveTab(tab)
     } else if (targetTab === 'quotas' || targetTab === 'overview') {
       void controller.loadQuotas()
-    } else if (targetTab === 'plugins') {
+    } else if (targetTab === 'capabilities' || targetTab === 'plugins') {
       void controller.loadPlugins()
     }
     if (targetTab === 'knowledge' && refreshKnowledgeSnapshot !== undefined) {
@@ -502,6 +502,9 @@ export function apply(ctx: CordisClientContext): void {
     hooks: { workbench: controller.store },
     isChinese: () => isChineseLocale(ctx),
     onSelectTab: (tab: WorkbenchTabId) => { controller.setActiveTab(tab) },
+    onSelectSettingsSection: (section: SettingsSectionId) => { controller.setSettingsSection(section) },
+    onSelectCapabilitiesSubTab: (subTab: CapabilitiesSubTab) => { controller.setCapabilitiesSubTab(subTab) },
+    onClearQuotaHighlight: (epoch?: number) => { controller.clearQuotaHighlight(epoch) },
     onRefreshStatus: async () => { await controller.refreshStatus() },
     onRepinToSidebar,
     onLoadSkills: async () => { await Promise.all([controller.loadSkills(), controller.loadSkillSubmissions()]) },

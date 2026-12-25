@@ -497,9 +497,9 @@ export function downloadPortalPage(options: DownloadPortalPageOptions): string {
 
   const brandMark = renderStageBrandMark(options.branding)
   const pillars = [
-    [PILLAR_LAYERS, t('场景包与能力分发', 'Profiles & distribution'), t('统一管控模型路由、插件市场、Skill 与 MCP 接入', 'Centralized models, plugins, skills, and MCP access')],
+    [PILLAR_LAYERS, t('场景包与能力分发', 'Profiles & distribution'), t('统一配置模型、插件、Skill 与 MCP 工具', 'Centralized models, plugins, skills, and MCP tools')],
     [PILLAR_FOLDER, t('企业知识库协同', 'Enterprise knowledge'), t('目录级权限管理、安全预览与客户端自动同步', 'Folder-level permissions, safe preview, and auto-sync')],
-    [PILLAR_SHIELD, t('安全管控与审计', 'Security & audit'), t('服务端密钥托管、工具策略围栏与防篡改日志', 'Server-side keys, tool guardrails, and tamper-evident audit')],
+    [PILLAR_SHIELD, t('安全防护与审计', 'Security & audit'), t('云端密钥托管、工具权限防护与安全审计', 'Cloud key custody, tool permissions, and security audit')],
   ].map(([iconSvg, title, desc]) =>
     '<li class="login-pillar">'
     + '<span class="login-pillar-icon">' + iconSvg + '</span>'
@@ -521,7 +521,7 @@ export function downloadPortalPage(options: DownloadPortalPageOptions): string {
     + '</div>'
     + '<div class="login-stage-foot">'
     + '<span class="login-stage-foot-host">' + LOCK + '<span>' + escapeHtml(hostLabel) + '</span></span>'
-    + '<span>DSMatrix License</span>'
+    + '<span>' + escapeHtml(t('© 2026 DSMatrix 版权所有 · DSMatrix License', 'Copyright © 2026 DSMatrix · DSMatrix License')) + '</span>'
     + '</div>'
     + '</aside>'
 

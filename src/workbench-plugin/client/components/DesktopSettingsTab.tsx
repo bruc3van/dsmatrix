@@ -2,13 +2,22 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { describeAgentRuntime } from '../shared/agent-runtime-copy.ts'
 import { formatMarketInstallationStatus } from '../shared/market-status-copy.ts'
 import { renderReleaseNotes } from '../shared/release-notes.ts'
-import type { WorkbenchTabId } from '../bridge.ts'
-import { PinIcon, type UseWorkbenchHook } from '../icons.tsx'
+import {
+  resolveSettingsSectionFromTab,
+  type SettingsSectionId,
+  type WorkbenchTabId,
+} from '../bridge.ts'
+import {
+  PinIcon,
+  type UseWorkbenchHook,
+} from '../icons.tsx'
 import type { ConnectionStatus, DesktopBridge, TranslateFn, UpdateState } from '../types.ts'
+import { EnterpriseAccountOrgSection, PersonalOrgSection } from './AccountOrgSection.tsx'
 import { AgentRuntimeSection } from './AgentRuntimeSection.tsx'
 import { ConfirmModal } from './ConfirmModal.tsx'
 import { DiagnosticsSection } from './DiagnosticsSection.tsx'
 import { SecurityGuardrailsSection } from './SecurityGuardrailsSection.tsx'
+import { SettingsShell, type SettingsNavItem } from './SettingsShell.tsx'
 
 export interface DesktopSettingsTabProps {
   useWorkbench: UseWorkbenchHook
@@ -24,8 +33,12 @@ export interface EnterpriseClientSettingsTabProps {
   useWorkbench: UseWorkbenchHook
   t: TranslateFn
   isChinese: () => boolean
+  activeSection?: SettingsSectionId
+  onSelectSection?: (section: SettingsSectionId) => void
   onAction: (action: 'use-personal' | 'sign-out' | 'sign-out-confirmed') => Promise<void>
   onRefreshStatus: () => Promise<void>
+  onRevokeDevice?: (id: string) => Promise<{ ok: boolean; error?: string }>
+  onChangePassword?: (payload: { currentPassword: string; newPassword: string }) => Promise<{ ok: boolean; error?: string }>
   actionBusy: boolean
   bridge: DesktopBridge
 }
@@ -35,35 +48,24 @@ export interface PersonalDesktopPageProps {
   t: TranslateFn
   isChinese: () => boolean
   activeTab: WorkbenchTabId
+  settingsSection?: SettingsSectionId
   onSelectTab: (tab: WorkbenchTabId) => void
+  onSelectSection?: (section: SettingsSectionId) => void
   onRefreshStatus: () => Promise<void>
   onRepinToSidebar: () => void
   bridge: DesktopBridge
 }
 
-function formatConnectionStatusLine(status: ConnectionStatus, chinese: boolean): string {
-  const modeLabel = status.mode === 'enterprise'
-    ? (chinese ? '官方内置运行时（企业托管）' : 'Official bundled runtime (organisation managed)')
-    : (chinese ? '官方内置运行时' : 'Official bundled runtime')
-  const versionSuffix = status.installedDshVersion ? ` v${status.installedDshVersion}` : ''
-  const target = status.targetUrl.replace(/[?#].*$/, '') || (chinese ? '（未就绪）' : '(not ready)')
-  const pid = status.childPid ? ` · PID ${status.childPid}` : ''
-  const err = status.lastError ? ` · ${status.lastError}` : ''
-  return `${modeLabel}${versionSuffix} → ${target}${pid}${err}`
-}
-
-function TrayIconRow({
+function TrayIconSection({
   status,
   t,
   bridge,
   onRefreshStatus,
-  spaced = false,
 }: {
   status: ConnectionStatus
   t: TranslateFn
   bridge: DesktopBridge
   onRefreshStatus: () => Promise<void>
-  spaced?: boolean
 }) {
   const [busy, setBusy] = useState(false)
   if (typeof bridge.connection.setTrayIconEnabled !== 'function') return null
@@ -81,21 +83,26 @@ function TrayIconRow({
   }
 
   return (
-    <div className="dsh_wb_flatRow" style={spaced ? { marginTop: 12 } : undefined}>
-      <div className="dsh_wb_groupMain">
-        <div id="dsh_wb_tray_label" className="dsh_wb_groupLabel">{t('set.tray.label')}</div>
-        <div className="dsh_wb_groupHint">{t('set.tray.hint')}</div>
-      </div>
-      <div className="dsh_wb_groupControl">
-        <button
-          type="button"
-          role="switch"
-          aria-labelledby="dsh_wb_tray_label"
-          aria-checked={enabled ? 'true' : 'false'}
-          className="dsh_wb_toggle"
-          disabled={busy}
-          onClick={() => { void toggle() }}
-        />
+    <div className="dsh_wb_group">
+      <h2 className="dsh_wb_groupTitle">{t('set.desktop.title')}</h2>
+      <div className="dsh_wb_groupCard">
+        <div className="dsh_wb_groupRow">
+          <div className="dsh_wb_groupMain">
+            <div id="dsh_wb_tray_label" className="dsh_wb_groupLabel">{t('set.tray.label')}</div>
+            <div className="dsh_wb_groupHint">{t('set.tray.hint')}</div>
+          </div>
+          <div className="dsh_wb_groupControl">
+            <button
+              type="button"
+              role="switch"
+              aria-labelledby="dsh_wb_tray_label"
+              aria-checked={enabled ? 'true' : 'false'}
+              className="dsh_wb_toggle"
+              disabled={busy}
+              onClick={() => { void toggle() }}
+            />
+          </div>
+        </div>
       </div>
     </div>
   )
@@ -181,7 +188,7 @@ function NetworkProxySection({
 
   return (
     <div className="dsh_wb_group">
-      <h3 className="dsh_wb_groupTitle">{t('set.proxy.title')}</h3>
+      <h2 className="dsh_wb_groupTitle">{t('set.proxy.title')}</h2>
       <div className="dsh_wb_groupCard">
         <div className="dsh_wb_cardSection">
           <p className="dsh_wb_caption dsh_wb_captionLead">{t('set.proxy.hint')}</p>
@@ -258,23 +265,29 @@ function NetworkProxySection({
   )
 }
 
-function PluginRegistrySection({
+function PluginSourcesSection({
   status,
+  chinese,
   t,
   bridge,
   onRefreshStatus,
 }: {
   status: ConnectionStatus
+  chinese: boolean
   t: TranslateFn
   bridge: DesktopBridge
   onRefreshStatus: () => Promise<void>
 }) {
+  const [marketBusy, setMarketBusy] = useState(false)
+  const [marketChanged, setMarketChanged] = useState(false)
+  const [marketError, setMarketError] = useState<string | null>(null)
+
   const baselineMode = status.pluginRegistryMode ?? 'auto'
   const baselineUrl = status.pluginRegistryUrl ?? ''
   const [mode, setMode] = useState<'auto' | 'npmmirror' | 'official' | 'custom'>(baselineMode)
   const [url, setUrl] = useState(baselineUrl)
-  const [busy, setBusy] = useState(false)
-  const [note, setNote] = useState<{ text: string; isError: boolean } | null>(null)
+  const [regBusy, setRegBusy] = useState(false)
+  const [regNote, setRegNote] = useState<{ text: string; isError: boolean } | null>(null)
   const prevModeRef = useRef(baselineMode)
   const prevUrlRef = useRef(baselineUrl)
 
@@ -292,102 +305,262 @@ function PluginRegistrySection({
     }
   }, [baselineUrl])
 
-  if (typeof bridge.connection.setPluginRegistry !== 'function') return null
+  const handleToggleMarket = async (): Promise<void> => {
+    setMarketBusy(true)
+    setMarketError(null)
+    try {
+      const next = !(status.bundledMarketEnabled !== false)
+      await bridge.connection.setBundledMarketEnabled(next)
+      setMarketChanged(true)
+      await onRefreshStatus()
+    } catch (err) {
+      setMarketError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setMarketBusy(false)
+    }
+  }
 
-  const save = async (nextMode: 'auto' | 'npmmirror' | 'official' | 'custom', nextUrl?: string): Promise<void> => {
-    if (busy || typeof bridge.connection.setPluginRegistry !== 'function') return
-    setBusy(true)
-    setNote(null)
+  const saveRegistry = async (nextMode: 'auto' | 'npmmirror' | 'official' | 'custom', nextUrl?: string): Promise<void> => {
+    if (regBusy || typeof bridge.connection.setPluginRegistry !== 'function') return
+    setRegBusy(true)
+    setRegNote(null)
     try {
       const res = await bridge.connection.setPluginRegistry({ mode: nextMode, ...nextUrl !== undefined && { url: nextUrl } })
       if (!res.saved) throw new Error(res.error ?? 'Failed to save plugin registry')
-      setNote({ text: res.restartRequired === true ? t('set.registry.savedRestart') : t('set.registry.saved'), isError: false })
+      setRegNote({ text: res.restartRequired === true ? t('set.registry.savedRestart') : t('set.registry.saved'), isError: false })
       await onRefreshStatus()
     } catch (error) {
       setMode(prevModeRef.current ?? baselineMode)
       setUrl(prevUrlRef.current ?? baselineUrl)
-      setNote({ text: error instanceof Error ? error.message : String(error), isError: true })
+      setRegNote({ text: error instanceof Error ? error.message : String(error), isError: true })
     } finally {
-      setBusy(false)
+      setRegBusy(false)
     }
   }
 
+  const hasRegistry = typeof bridge.connection.setPluginRegistry === 'function'
+
   return (
-    <>
-      <div className="dsh_wb_sectionDivider" />
-      <div className="dsh_wb_subhead">{t('set.registry.title')}</div>
-      <p className="dsh_wb_caption dsh_wb_captionLeadSm">{t('set.registry.hint')}</p>
-      <div className="dsh_wb_seg" role="radiogroup" aria-label={t('set.registry.title')}>
-        {([
-          ['auto', 'set.registry.auto'],
-          ['npmmirror', 'set.registry.npmmirror'],
-          ['official', 'set.registry.official'],
-          ['custom', 'set.registry.custom'],
-        ] as const).map(([value, labelKey]) => (
-          <button
-            key={value}
-            type="button"
-            role="radio"
-            aria-checked={mode === value ? 'true' : 'false'}
-            className={`dsh_wb_segBtn ${mode === value ? 'is-selected' : ''}`}
-            disabled={busy}
-            onClick={() => {
-              setMode(value)
-              if (value !== 'custom') void save(value)
-            }}
-          >
-            {t(labelKey)}
-          </button>
-        ))}
+    <div className="dsh_wb_group">
+      <h2 className="dsh_wb_groupTitle">{t('set.extensions.title')}</h2>
+      <div className="dsh_wb_groupCard">
+        <div className="dsh_wb_groupRow is-col">
+          <div className="dsh_wb_flatRow">
+            <div className="dsh_wb_groupMain">
+              <div id="dsh_wb_market_label" className="dsh_wb_groupLabel">{t('set.market.label')}</div>
+              <div className="dsh_wb_groupHint" aria-live="polite">
+                {formatMarketInstallationStatus(status, chinese)}
+              </div>
+            </div>
+            <div className="dsh_wb_groupControl">
+              {marketChanged && status.marketRestartAvailable === true && (
+                <button
+                  type="button"
+                  className="dsh_wb_btn is-primary"
+                  onClick={() => { void bridge.connection.restart() }}
+                >
+                  {t('set.market.restartShort')}
+                </button>
+              )}
+              <button
+                type="button"
+                role="switch"
+                aria-labelledby="dsh_wb_market_label"
+                aria-checked={status.bundledMarketEnabled !== false ? 'true' : 'false'}
+                className="dsh_wb_toggle"
+                disabled={marketBusy}
+                onClick={() => { void handleToggleMarket() }}
+              />
+            </div>
+          </div>
+          {(marketError !== null || marketChanged) && (
+            <p className={`dsh_wb_caption dsh_wb_captionFlat ${marketError !== null ? 'is-err' : ''}`} aria-live="polite">
+              {marketError ?? (t('set.market.savedNote') + (status.marketRestartAvailable === true ? t('set.market.savedRestartHint') : ''))}
+            </p>
+          )}
+        </div>
+
+        {hasRegistry && (
+          <div className="dsh_wb_groupRow is-col">
+            <div className="dsh_wb_groupMain">
+              <div className="dsh_wb_groupLabel">{t('set.registry.title')}</div>
+              <div className="dsh_wb_groupHint">{t('set.registry.hint')}</div>
+            </div>
+            <div className="dsh_wb_seg" role="radiogroup" aria-label={t('set.registry.title')}>
+              {([
+                ['auto', 'set.registry.auto'],
+                ['npmmirror', 'set.registry.npmmirror'],
+                ['official', 'set.registry.official'],
+                ['custom', 'set.registry.custom'],
+              ] as const).map(([value, labelKey]) => (
+                <button
+                  key={value}
+                  type="button"
+                  role="radio"
+                  aria-checked={mode === value ? 'true' : 'false'}
+                  className={`dsh_wb_segBtn ${mode === value ? 'is-selected' : ''}`}
+                  disabled={regBusy}
+                  onClick={() => {
+                    setMode(value)
+                    if (value !== 'custom') void saveRegistry(value)
+                  }}
+                >
+                  {t(labelKey)}
+                </button>
+              ))}
+            </div>
+            {mode === 'custom' && (
+              <div className="dsh_wb_fieldRow">
+                <input
+                  type="text"
+                  spellCheck={false}
+                  className="dsh_wb_input"
+                  value={url}
+                  placeholder={t('set.registry.customPlaceholder')}
+                  onChange={(event) => { setUrl(event.target.value) }}
+                />
+                <button
+                  type="button"
+                  className="dsh_wb_btn is-primary"
+                  disabled={regBusy}
+                  onClick={() => { void saveRegistry('custom', url.trim()) }}
+                >
+                  {t('set.registry.save')}
+                </button>
+              </div>
+            )}
+            {regNote !== null && (regNote.isError || status.pluginRegistryRestartRequired !== true) && (
+              <p className={`dsh_wb_caption dsh_wb_captionFlat ${regNote.isError ? 'is-err' : ''}`} role="status">
+                {regNote.text}
+              </p>
+            )}
+            {status.pluginRegistryRestartRequired === true && (
+              <div className="dsh_wb_fieldRow">
+                <span className="dsh_wb_caption">{t('set.registry.savedRestart')}</span>
+                <button
+                  type="button"
+                  className="dsh_wb_btn"
+                  disabled={regBusy}
+                  onClick={() => { void bridge.connection.restart() }}
+                >
+                  {t('set.restartNow')}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       </div>
-      {mode === 'custom' && (
-        <div className="dsh_wb_fieldRow">
-          <input
-            type="text"
-            spellCheck={false}
-            className="dsh_wb_input"
-            value={url}
-            placeholder={t('set.registry.customPlaceholder')}
-            onChange={(event) => { setUrl(event.target.value) }}
-          />
-          <button
-            type="button"
-            className="dsh_wb_btn is-primary"
-            disabled={busy}
-            onClick={() => { void save('custom', url.trim()) }}
-          >
-            {t('set.registry.save')}
-          </button>
-        </div>
-      )}
-      {note !== null && (note.isError || status.pluginRegistryRestartRequired !== true) && (
-        <p className={`dsh_wb_caption ${note.isError ? 'is-err' : ''}`} role="status">
-          {note.text}
-        </p>
-      )}
-      {status.pluginRegistryRestartRequired === true && (
-        <div className="dsh_wb_fieldRow">
-          <span className="dsh_wb_caption">{t('set.registry.savedRestart')}</span>
-          <button
-            type="button"
-            className="dsh_wb_btn"
-            disabled={busy}
-            onClick={() => { void bridge.connection.restart() }}
-          >
-            {t('set.restartNow')}
-          </button>
-        </div>
-      )}
-    </>
+    </div>
   )
+}
+
+function RuntimeStatusFactsCard({
+  status,
+  chinese,
+  t,
+}: {
+  status: ConnectionStatus
+  chinese: boolean
+  t: TranslateFn
+}) {
+  const ent = status.enterprise
+  const isEnterprise = ent !== undefined && ent.mode !== 'personal'
+  const target = status.targetUrl.replace(/[?#].*$/, '') || (chinese ? '（未就绪）' : '(not ready)')
+  const runtimeLabel = isEnterprise
+    ? (chinese ? '官方内置运行时（企业托管）' : 'Official bundled runtime (organisation managed)')
+    : (chinese ? '官方内置运行时' : 'Official bundled runtime')
+  const rawVer = status.installedDshVersion ?? status.dshVersion
+  const runtimeVersionSuffix = rawVer !== undefined && rawVer !== null && rawVer !== ''
+    ? ` · v${rawVer}`
+    : ` · ${t('set.update.unavailable')}`
+
+  return (
+    <div className="dsh_wb_group">
+      <h2 className="dsh_wb_groupTitle">{t('set.diag.runtimeTitle')}</h2>
+      <div className="dsh_wb_groupCard">
+        <div className="dsh_wb_cardSection">
+          <dl className="dsh_wb_facts">
+            <dt>{t('set.diag.runtimeLabel')}</dt>
+            <dd>{runtimeLabel}{runtimeVersionSuffix}</dd>
+            <dt>{t('set.diag.serviceAddr')}</dt>
+            <dd className="dsh_wb_mono">
+              {target}{status.childPid !== undefined ? ` · PID ${status.childPid}` : ''}
+            </dd>
+            {status.dshDataHome !== undefined && (
+              <>
+                <dt>{t('set.data.path')}</dt>
+                <dd className="dsh_wb_mono">{status.dshDataHome}</dd>
+              </>
+            )}
+            {isEnterprise && ent.revision !== undefined && (
+              <>
+                <dt>{t('wb.overview.policyCard')}</dt>
+                <dd>{t('wb.rev', { n: ent.revision })}</dd>
+              </>
+            )}
+            {status.lastError !== undefined && status.lastError !== '' && (
+              <>
+                <dt>{t('set.diag.lastError')}</dt>
+                <dd className="is-err">{status.lastError}</dd>
+              </>
+            )}
+          </dl>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+const REPO_URL = 'https://github.com/bruc3van/dsmatrix'
+
+function licenseUrlForLocale(chinese: boolean): string {
+  return `${REPO_URL}/blob/main/${chinese ? 'LICENSE.zh.md' : 'LICENSE'}`
 }
 
 const ABOUT_LINKS = [
   { url: 'https://dsmatrix.app', title: 'set.about.siteTitle', label: 'set.about.siteLink' },
-  { url: 'https://github.com/bruc3van/dsmatrix', title: 'set.about.repoTitle', label: 'set.about.repoLink' },
+  { url: REPO_URL, title: 'set.about.repoTitle', label: 'set.about.repoLink' },
 ]
 
-function AboutProSection({ t }: { t: TranslateFn }) {
+export function WorkbenchFooter({
+  version,
+  chinese,
+  t,
+  onOpenAbout,
+}: {
+  version: string
+  chinese: boolean
+  t: TranslateFn
+  onOpenAbout: () => void
+}) {
+  const licenseUrl = licenseUrlForLocale(chinese)
+  return (
+    <footer className="dsh_wb_pageFooter">
+      <button
+        type="button"
+        className="dsh_wb_footerLink"
+        aria-label={t('set.about.footerAboutTitle')}
+        onClick={onOpenAbout}
+      >
+        DSMatrix v{version}
+      </button>
+      <div className="dsh_wb_footerRight">
+        <span>{t('set.about.copyrightText')}</span>
+        <span className="dsh_wb_metaSep" aria-hidden="true">·</span>
+        <button
+          type="button"
+          className="dsh_wb_footerLink"
+          onClick={() => { window.open(licenseUrl, '_blank', 'noopener,noreferrer') }}
+        >
+          {t('set.about.footerLicense')}
+        </button>
+      </div>
+    </footer>
+  )
+}
+
+function AboutProSection({ chinese, t }: { chinese: boolean; t: TranslateFn }) {
+  const licenseUrl = licenseUrlForLocale(chinese)
   return (
     <div className="dsh_wb_group">
       <h2 className="dsh_wb_groupTitle">{t('set.about.title')}</h2>
@@ -398,10 +571,25 @@ function AboutProSection({ t }: { t: TranslateFn }) {
             <div className="dsh_wb_groupHint">{t('set.about.summary')}</div>
           </div>
         </div>
-        <div className="dsh_wb_groupRow is-col">
+        <div className="dsh_wb_groupRow">
           <div className="dsh_wb_groupMain">
             <div className="dsh_wb_groupLabel">{t('set.about.licenseTitle')}</div>
             <div className="dsh_wb_groupHint">{t('set.about.licenseHint')}</div>
+          </div>
+          <div className="dsh_wb_groupControl">
+            <button
+              type="button"
+              className="dsh_wb_btn"
+              onClick={() => { window.open(licenseUrl, '_blank', 'noopener,noreferrer') }}
+            >
+              {t('set.about.licenseLink')}
+            </button>
+          </div>
+        </div>
+        <div className="dsh_wb_groupRow is-col">
+          <div className="dsh_wb_groupMain">
+            <div className="dsh_wb_groupLabel">{t('set.about.copyrightTitle')}</div>
+            <div className="dsh_wb_groupHint">{t('set.about.copyrightText')}</div>
           </div>
         </div>
         {ABOUT_LINKS.map(({ url, title, label }) => (
@@ -426,35 +614,22 @@ function AboutProSection({ t }: { t: TranslateFn }) {
   )
 }
 
-export function EnterpriseClientSettingsTab({
-  useWorkbench,
+function SoftwareUpdateSection({
+  status,
+  update,
+  enterprise,
   t,
-  isChinese,
-  onAction,
-  onRefreshStatus,
-  actionBusy,
   bridge,
-}: EnterpriseClientSettingsTabProps) {
-  const status = useWorkbench(s => s.status)
-  const update = useWorkbench(s => s.update)
+}: {
+  status: ConnectionStatus
+  update: UpdateState | null
+  enterprise: boolean
+  t: TranslateFn
+  bridge: DesktopBridge
+}) {
   const [updateBusy, setUpdateBusy] = useState(false)
-  const [signOutModalOpen, setSignOutModalOpen] = useState(false)
-  const [section, setSection] = useState<'all' | 'general' | 'runtime' | 'updates'>('all')
-  const chinese = isChinese()
   const releaseNotes = update?.info?.notes ?? ''
   const releaseNotesMarkup = useMemo(() => ({ __html: renderReleaseNotes(releaseNotes) }), [releaseNotes])
-  const handleCancelSignOut = useCallback(() => {
-    setSignOutModalOpen(false)
-  }, [])
-  const handleConfirmSignOut = useCallback(() => {
-    setSignOutModalOpen(false)
-    void onAction('sign-out-confirmed')
-  }, [onAction])
-
-  if (status === null) {
-    return <div className="dsh_wb_settingsInner"><div className="dsh_wb_empty">Loading…</div></div>
-  }
-
   const ent = status.enterprise
   const updateText = updateSummaryText(update, t)
   const canInstallUpdate = update?.phase === 'available'
@@ -467,213 +642,91 @@ export function EnterpriseClientSettingsTab({
       : update?.mandatory === true
         ? t('set.update.install')
         : t('set.update.download')
-  const showGeneral = section === 'all' || section === 'general'
-  const showRuntime = section === 'all' || section === 'runtime'
-  const showUpdates = section === 'all' || section === 'updates'
+  const versionLine = t('set.update.versions', {
+    desktop: status.desktopVersion,
+    bundled: status.dshVersion ?? t('set.update.unavailable'),
+  }) + (status.installedDshVersion && status.installedDshVersion !== status.dshVersion
+    ? t('set.update.installedDsh', { ver: status.installedDshVersion })
+    : '')
 
   return (
-    <div className="dsh_wb_settingsInner">
-      <p className="dsh_wb_cardDesc">{t('set.client.subtitle')}</p>
-
-      <div className="dsh_wb_seg" role="radiogroup" aria-label={t('set.client.sectionNav')}>
-        {([
-          ['all', 'set.client.sectionAll'],
-          ['general', 'set.client.sectionGeneral'],
-          ['runtime', 'set.client.sectionRuntime'],
-          ['updates', 'set.client.sectionUpdates'],
-        ] as const).map(([value, labelKey]) => (
-          <button
-            key={value}
-            type="button"
-            role="radio"
-            aria-checked={section === value ? 'true' : 'false'}
-            className={`dsh_wb_segBtn ${section === value ? 'is-selected' : ''}`}
-            onClick={() => { setSection(value) }}
-          >
-            {t(labelKey)}
-          </button>
-        ))}
-      </div>
-
-      <div className="dsh_wb_settingsSection" hidden={!showGeneral}>
-        {ent?.personalAllowed === true && (
-          <div className="dsh_wb_group">
-            <h3 className="dsh_wb_groupTitle">{t('wb.overview.actionsCard')}</h3>
-            <div className="dsh_wb_groupCard">
-              <div className="dsh_wb_groupRow">
-                <div className="dsh_wb_groupMain">
-                  <div className="dsh_wb_groupLabel">{t('wb.account.personalTitle')}</div>
-                  <div className="dsh_wb_groupHint">{t('wb.account.personalHint')}</div>
-                </div>
-                <div className="dsh_wb_groupControl">
-                  <button
-                    type="button"
-                    className="dsh_wb_btn"
-                    disabled={actionBusy}
-                    onClick={() => { void onAction('use-personal') }}
-                  >
-                    {t('wb.overview.usePersonal')}
-                  </button>
-                </div>
+    <div className="dsh_wb_group">
+      <h2 className="dsh_wb_groupTitle">{t('set.update.title')}</h2>
+      <div className="dsh_wb_groupCard">
+        <div className="dsh_wb_groupRow is-col">
+          <div className="dsh_wb_groupRowInner">
+            <div className="dsh_wb_groupMain">
+              <div className="dsh_wb_groupLabel">
+                {enterprise
+                  ? t('set.update.current', { ver: update?.currentVersion ?? status.desktopVersion })
+                  : 'DSMatrix'}
               </div>
+              {!enterprise && <div className="dsh_wb_groupHint">{versionLine}</div>}
+              {enterprise && ent?.updates?.feedManaged === true && (
+                <div className="dsh_wb_groupHint">{t('set.update.managedNote')}</div>
+              )}
+              {enterprise && ent?.updates?.force === true && (
+                <div className="dsh_wb_groupHint">
+                  {ent.updates.minVersion
+                    ? t('set.update.forceMinNote', { ver: ent.updates.minVersion })
+                    : t('set.update.forceNote')}
+                </div>
+              )}
+            </div>
+            <div className="dsh_wb_groupControl">
+              <button
+                type="button"
+                className="dsh_wb_btn"
+                disabled={updateBusy || update?.phase === 'checking' || update?.phase === 'downloading' || update?.phase === 'installing'}
+                onClick={() => {
+                  setUpdateBusy(true)
+                  void bridge.update.check().finally(() => { setUpdateBusy(false) })
+                }}
+              >
+                {t('set.update.check')}
+              </button>
+              {canInstallUpdate && (
+                <button
+                  type="button"
+                  className="dsh_wb_btn is-primary"
+                  disabled={updateBusy || update?.phase === 'downloading' || update?.phase === 'installing'}
+                  onClick={() => {
+                    setUpdateBusy(true)
+                    void bridge.update.install().finally(() => { setUpdateBusy(false) })
+                  }}
+                >
+                  {updateActionLabel}
+                </button>
+              )}
             </div>
           </div>
-        )}
-
-        <NetworkProxySection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
-
-        <SecurityGuardrailsSection mode="enterprise" chinese={chinese} t={t} bridge={bridge} />
-
-        <DiagnosticsSection mode={status.mode} t={t} bridge={bridge} />
-
-        <div className="dsh_wb_group">
-          <div className="dsh_wb_groupCard">
-            <div className="dsh_wb_cardSection">
-              <TrayIconRow status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
+          {update?.phase === 'downloading' && (
+            <div className="dsh_wb_progressTrack">
+              <div
+                className="dsh_wb_progressFill"
+                style={{ width: `${Math.max(4, Math.min(100, Math.round(update.progress?.percent ?? 0)))}%` }}
+              />
             </div>
-          </div>
+          )}
+          {updateText !== '' && (
+            <div className={`dsh_wb_notice ${update?.phase === 'error' ? 'is-err' : ''}`}>{updateText}</div>
+          )}
+          {releaseNotesMarkup.__html !== '' && (
+            <section>
+              <h3 className="dsh_wb_groupLabel dsh_wb_updateNotesTitle" id="dsh-wb-update-notes-title">
+                {t('set.update.notes')}
+              </h3>
+              <div
+                className="dsh_wb_updateNotes"
+                role="region"
+                aria-labelledby="dsh-wb-update-notes-title"
+                tabIndex={0}
+                dangerouslySetInnerHTML={releaseNotesMarkup}
+              />
+            </section>
+          )}
         </div>
-
-        {(ent?.mode === 'file' || ent?.mode === 'server') && (
-          <LegacyDataImportSection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
-        )}
       </div>
-
-      <div className="dsh_wb_settingsSection" hidden={!showRuntime}>
-        <AgentRuntimeSection
-          agentRuntime={status.agentRuntime}
-          connectionMode={status.mode}
-          legacyRuntimePresent={status.legacyAgentRuntimePresent}
-          legacyRuntimeDir={status.legacyAgentRuntimeDir}
-          chinese={chinese}
-          t={t}
-          bridge={bridge}
-          onRefreshStatus={onRefreshStatus}
-        />
-      </div>
-
-      <div className="dsh_wb_settingsSection" hidden={!showUpdates}>
-        <div className="dsh_wb_group">
-          <h3 className="dsh_wb_groupTitle">{t('set.update.title')}</h3>
-          <div className="dsh_wb_groupCard">
-            <div className="dsh_wb_groupRow is-col">
-              <div className="dsh_wb_groupRowInner">
-                <div className="dsh_wb_groupMain">
-                  <div className="dsh_wb_groupLabel">{t('set.update.current', { ver: update?.currentVersion ?? status.desktopVersion })}</div>
-                  {ent?.updates?.feedManaged === true && (
-                    <div className="dsh_wb_groupHint">{t('set.update.managedNote')}</div>
-                  )}
-                  {ent?.updates?.force === true && (
-                    <div className="dsh_wb_groupHint">
-                      {ent.updates.minVersion
-                        ? t('set.update.forceMinNote', { ver: ent.updates.minVersion })
-                        : t('set.update.forceNote')}
-                    </div>
-                  )}
-                </div>
-                <div className="dsh_wb_groupControl">
-                  <button
-                    type="button"
-                    className="dsh_wb_btn"
-                    disabled={updateBusy || update?.phase === 'checking' || update?.phase === 'downloading' || update?.phase === 'installing'}
-                    onClick={() => {
-                      setUpdateBusy(true)
-                      void bridge.update.check().finally(() => { setUpdateBusy(false) })
-                    }}
-                  >
-                    {t('set.update.check')}
-                  </button>
-                  {canInstallUpdate && (
-                    <button
-                      type="button"
-                      className="dsh_wb_btn is-primary"
-                      disabled={updateBusy || update?.phase === 'downloading' || update?.phase === 'installing'}
-                      onClick={() => {
-                        setUpdateBusy(true)
-                        void bridge.update.install().finally(() => { setUpdateBusy(false) })
-                      }}
-                    >
-                      {updateActionLabel}
-                    </button>
-                  )}
-                </div>
-              </div>
-              {update?.phase === 'downloading' && (
-                <div className="dsh_wb_progressTrack">
-                  <div
-                    className="dsh_wb_progressFill"
-                    style={{ width: `${Math.max(4, Math.min(100, Math.round(update.progress?.percent ?? 0)))}%` }}
-                  />
-                </div>
-              )}
-              {updateText !== '' && (
-                <div className={`dsh_wb_notice ${update?.phase === 'error' ? 'is-err' : ''}`}>{updateText}</div>
-              )}
-              {releaseNotesMarkup.__html !== '' && (
-                <section>
-                  <h3 className="dsh_wb_groupLabel dsh_wb_updateNotesTitle" id="dsh-wb-update-notes-title">
-                    {t('set.update.notes')}
-                  </h3>
-                  <div
-                    className="dsh_wb_updateNotes"
-                    role="region"
-                    aria-labelledby="dsh-wb-update-notes-title"
-                    tabIndex={0}
-                    dangerouslySetInnerHTML={releaseNotesMarkup}
-                  />
-                </section>
-              )}
-            </div>
-          </div>
-        </div>
-
-        <AboutProSection t={t} />
-
-        {ent?.mode === 'server' && (
-          <div className="dsh_wb_group">
-            <h3 className="dsh_wb_groupTitle">{t('wb.overview.dangerCard')}</h3>
-            <div className="dsh_wb_groupCard">
-              <div className="dsh_wb_groupRow">
-                <div className="dsh_wb_groupMain">
-                  <div className="dsh_wb_groupLabel">
-                    {ent.joined === true ? t('wb.account.leaveTitle') : t('wb.account.signOutTitle')}
-                  </div>
-                  <div className="dsh_wb_groupHint">
-                    {ent.joined === true ? t('wb.account.leaveHint') : t('wb.account.signOutHint')}
-                  </div>
-                </div>
-                <div className="dsh_wb_groupControl">
-                  <button
-                    type="button"
-                    className="dsh_wb_btn is-danger"
-                    disabled={actionBusy}
-                    onClick={() => { setSignOutModalOpen(true) }}
-                  >
-                    {ent.joined === true ? t('wb.overview.leaveOrg') : t('wb.overview.signOut')}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-      </div>
-
-      {ent?.mode === 'server' && (
-        <ConfirmModal
-          open={signOutModalOpen}
-          tone="danger"
-          eyebrow={ent.joined === true ? t('modal.leave.eyebrow') : t('modal.signOut.eyebrow')}
-          title={ent.joined === true
-            ? t('modal.leave.title', { org: ent.organization ?? ent.available ?? '' })
-            : t('modal.signOut.title', { org: ent.organization ?? ent.available ?? '' })}
-          detail={ent.joined === true ? t('modal.leave.detail') : t('modal.signOut.detail')}
-          confirmLabel={ent.joined === true ? t('modal.leave.confirm') : t('modal.signOut.confirm')}
-          cancelLabel={t('modal.cancel')}
-          busy={actionBusy}
-          onCancel={handleCancelSignOut}
-          onConfirm={handleConfirmSignOut}
-        />
-      )}
     </div>
   )
 }
@@ -781,16 +834,19 @@ function LegacyDataImportSection({ status, t, bridge, onRefreshStatus }: {
             {detection.candidates.length > 1 && (
               <div className="dsh_wb_legacySources" role="radiogroup" aria-label={t('modal.legacy.choose')}>
                 <div className="dsh_wb_groupLabel">{t('modal.legacy.choose')}</div>
-                {detection.candidates.map(source => (
-                  <label key={source.sourceDataDir}>
-                    <input type="radio" name="legacySource" value={source.sourceDataDir} checked={selected === source.sourceDataDir}
-                      disabled={busy} onChange={() => setSelected(source.sourceDataDir)} />
-                    <span className="dsh_wb_groupLabel">
-                      {t('modal.legacy.' + source.kind)} · {formatLegacyBytes(source.estimatedBytes)}
-                      <span className="dsh_wb_mono">{source.sourceDataDir}</span>
-                    </span>
-                  </label>
-                ))}
+                {detection.candidates.map(source => {
+                  const isChecked = selected === source.sourceDataDir
+                  return (
+                    <label key={source.sourceDataDir} className={`dsh_wb_legacySource ${isChecked ? 'is-selected' : ''}`}>
+                      <input type="radio" name="legacySource" value={source.sourceDataDir} checked={isChecked}
+                        disabled={busy} onChange={() => setSelected(source.sourceDataDir)} />
+                      <span className="dsh_wb_groupLabel">
+                        {t('modal.legacy.' + source.kind)} · {formatLegacyBytes(source.estimatedBytes)}
+                        <span className="dsh_wb_mono">{source.sourceDataDir}</span>
+                      </span>
+                    </label>
+                  )
+                })}
               </div>
             )}
             {busy && <p role="status" className="dsh_wb_caption">{t('set.legacy.restarting')}</p>}
@@ -835,7 +891,160 @@ function LegacyDataImportSection({ status, t, bridge, onRefreshStatus }: {
   if (!enterprise) return <><div className="dsh_wb_sectionDivider" />{content}</>
   return (
     <div className="dsh_wb_group">
+      <h2 className="dsh_wb_groupTitle">{t('set.legacy.sectionTitle')}</h2>
       <div className="dsh_wb_groupCard"><div className="dsh_wb_cardSection">{content}</div></div>
+    </div>
+  )
+}
+
+function hasGeneralAttention(status: ConnectionStatus): boolean {
+  return status.networkProxyRestartRequired === true
+    || status.pluginRegistryRestartRequired === true
+    || (status.legacyImport !== undefined && status.legacyImport !== null)
+    || (status.legacyImportRemovedPluginDetails?.length ?? 0) > 0
+    || (status.legacyImportPendingPlugins?.length ?? 0) > 0
+}
+
+function hasUpdateAttention(update: UpdateState | null): boolean {
+  return update?.phase === 'available' || update?.phase === 'downloaded'
+}
+
+export function EnterpriseClientSettingsTab({
+  useWorkbench,
+  t,
+  isChinese,
+  activeSection,
+  onSelectSection,
+  onAction,
+  onRefreshStatus,
+  onRevokeDevice,
+  onChangePassword,
+  actionBusy,
+  bridge,
+}: EnterpriseClientSettingsTabProps) {
+  const status = useWorkbench(s => s.status)
+  const update = useWorkbench(s => s.update)
+  const account = useWorkbench(s => s.account)
+  const accountLoading = useWorkbench(s => s.accountLoading)
+  const accountError = useWorkbench(s => s.accountError)
+  const storeSection = useWorkbench(s => s.settingsSection)
+  const [localSection, setLocalSection] = useState<SettingsSectionId>(activeSection ?? storeSection ?? 'general')
+  const chinese = isChinese()
+
+  const currentSection = activeSection ?? storeSection ?? localSection
+  const handleSelectSection = useCallback((next: SettingsSectionId) => {
+    setLocalSection(next)
+    onSelectSection?.(next)
+  }, [onSelectSection])
+
+  if (status === null) {
+    return <div className="dsh_wb_settingsInner"><div className="dsh_wb_empty">Loading…</div></div>
+  }
+
+  const ent = status.enterprise
+  const runtimeAttention = status.agentRuntime !== undefined
+    && describeAgentRuntime(status.agentRuntime, chinese).attention
+  const navItems: SettingsNavItem[] = [
+    {
+      id: 'general',
+      label: t('set.nav.general'),
+      ...(hasGeneralAttention(status) ? { attention: 'info' as const } : {}),
+    },
+    {
+      id: 'security',
+      label: t('set.nav.security'),
+    },
+    {
+      id: 'runtime',
+      label: t('set.nav.runtime'),
+      ...(runtimeAttention ? { attention: 'warn' as const } : {}),
+    },
+    {
+      id: 'account',
+      label: t('set.nav.account'),
+    },
+    {
+      id: 'diagnostics',
+      label: t('set.nav.diagnostics'),
+    },
+    {
+      id: 'updates',
+      label: t('set.nav.updates'),
+      ...(hasUpdateAttention(update) ? { attention: 'info' as const } : {}),
+    },
+  ]
+
+  return (
+    <div className="dsh_wb_inner">
+      <SettingsShell
+        variant="pills"
+        navLabel={t('set.client.sectionNav')}
+        items={navItems}
+        activeSection={currentSection}
+        onSelectSection={handleSelectSection}
+      >
+      {currentSection === 'general' && (
+        <div className="dsh_wb_settingsInner">
+          <TrayIconSection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
+          <NetworkProxySection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
+          {(ent?.mode === 'file' || ent?.mode === 'server') && (
+            <LegacyDataImportSection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
+          )}
+        </div>
+      )}
+
+      {currentSection === 'security' && (
+        <div className="dsh_wb_settingsInner">
+          <SecurityGuardrailsSection mode="enterprise" chinese={chinese} t={t} bridge={bridge} />
+        </div>
+      )}
+
+      {currentSection === 'runtime' && (
+        <div className="dsh_wb_settingsInner">
+          <AgentRuntimeSection
+            agentRuntime={status.agentRuntime}
+            connectionMode={status.mode}
+            legacyRuntimePresent={status.legacyAgentRuntimePresent}
+            legacyRuntimeDir={status.legacyAgentRuntimeDir}
+            chinese={chinese}
+            t={t}
+            bridge={bridge}
+            onRefreshStatus={onRefreshStatus}
+          />
+        </div>
+      )}
+
+      {currentSection === 'account' && (
+        <div className="dsh_wb_settingsInner">
+          <EnterpriseAccountOrgSection
+            status={status}
+            account={account}
+            accountLoading={accountLoading}
+            accountError={accountError}
+            chinese={chinese}
+            t={t}
+            actionBusy={actionBusy}
+            onAction={onAction}
+            onRevokeDevice={onRevokeDevice}
+            onChangePassword={onChangePassword}
+          />
+        </div>
+      )}
+
+      {currentSection === 'diagnostics' && (
+        <div className="dsh_wb_settingsInner">
+          <RuntimeStatusFactsCard status={status} chinese={chinese} t={t} />
+          <DiagnosticsSection mode={status.mode} t={t} bridge={bridge} />
+        </div>
+      )}
+
+      {currentSection === 'updates' && (
+        <div className="dsh_wb_settingsInner">
+          <SoftwareUpdateSection status={status} update={update} enterprise t={t} bridge={bridge} />
+          <AboutProSection chinese={chinese} t={t} />
+        </div>
+      )}
+      </SettingsShell>
     </div>
   )
 }
@@ -845,7 +1054,9 @@ export function PersonalDesktopPage({
   t,
   isChinese,
   activeTab,
+  settingsSection,
   onSelectTab,
+  onSelectSection,
   onRefreshStatus,
   onRepinToSidebar,
   bridge,
@@ -853,82 +1064,47 @@ export function PersonalDesktopPage({
   const status = useWorkbench(s => s.status)
   const update = useWorkbench(s => s.update)
   const sidebarPinned = useWorkbench(s => s.sidebarPinned)
+  const storeSection = useWorkbench(s => s.settingsSection)
+  const [localSection, setLocalSection] = useState<SettingsSectionId>(() =>
+    resolveSettingsSectionFromTab(activeTab, settingsSection ?? storeSection ?? 'general'),
+  )
+  const [returnOrgBusy, setReturnOrgBusy] = useState(false)
+  const [returnOrgError, setReturnOrgError] = useState<string | null>(null)
   const chinese = isChinese()
-  const releaseNotes = update?.info?.notes ?? ''
-  const releaseNotesMarkup = useMemo(() => ({ __html: renderReleaseNotes(releaseNotes) }), [releaseNotes])
 
-  const [joinUrl, setJoinUrl] = useState('')
-  const [joinBusy, setJoinBusy] = useState(false)
-  const [joinNote, setJoinNote] = useState<{ text: string; isError: boolean } | null>(null)
-  const [joinPreview, setJoinPreview] = useState<{
-    input: string
-    organization: string
-    server: string
-    check: { checked: boolean; plainHttp: boolean }
-    confirmationToken?: string
-  } | null>(null)
-  const [leaveOrgModalOpen, setLeaveOrgModalOpen] = useState(false)
-  const [leaveBusy, setLeaveBusy] = useState(false)
-
-  const [marketBusy, setMarketBusy] = useState(false)
-  const [marketChanged, setMarketChanged] = useState(false)
-  const [marketError, setMarketError] = useState<string | null>(null)
-  const [updateBusy, setUpdateBusy] = useState(false)
-
-  const completeJoin = useCallback(async (targetInput: string, confirmed: boolean, confirmationToken?: string): Promise<void> => {
-    setJoinBusy(true)
-    setJoinNote({ text: t('set.org.joining'), isError: false })
+  const handleReturnToOrganisation = useCallback(async (): Promise<void> => {
+    if (returnOrgBusy) return
+    setReturnOrgBusy(true)
+    setReturnOrgError(null)
     try {
-      const res = await bridge.connection.joinOrganisation(
-        targetInput,
-        confirmed
-          ? { confirmed: true, ...(confirmationToken !== undefined ? { confirmationToken } : {}) }
-          : undefined,
-      )
-      if (!res.saved) {
-        if (res.cancelled === true) {
-          setJoinNote(null)
-          return
-        }
-        throw new Error(res.error ?? 'Failed to join')
+      const res = await bridge.connection.enterpriseAction('use-organisation')
+      if (!res.ok) {
+        setReturnOrgError(res.error ?? 'Operation failed')
       }
-      setJoinNote(null)
-    } catch (err) {
-      setJoinNote({ text: err instanceof Error ? err.message : String(err), isError: true })
+    } catch (error) {
+      setReturnOrgError(error instanceof Error ? error.message : String(error))
     } finally {
-      setJoinBusy(false)
+      setReturnOrgBusy(false)
     }
-  }, [bridge, t])
+  }, [bridge, returnOrgBusy])
 
-  const handleCancelJoin = useCallback(() => {
-    setJoinPreview(null)
-  }, [])
-  const handleConfirmJoin = useCallback(() => {
-    if (joinPreview === null) return
-    const targetInput = joinPreview.input
-    const token = joinPreview.confirmationToken
-    setJoinPreview(null)
-    void completeJoin(targetInput, true, token)
-  }, [completeJoin, joinPreview])
-  const handleCancelLeaveOrg = useCallback(() => {
-    setLeaveOrgModalOpen(false)
-  }, [])
-  const handleConfirmLeaveOrg = useCallback(() => {
-    setLeaveBusy(true)
-    void bridge.connection.enterpriseAction('sign-out-confirmed').then(
-      (res) => {
-        if (!res.ok) {
-          setJoinNote({ text: res.error ?? 'Operation failed', isError: true })
-        }
-      },
-      (err: unknown) => {
-        setJoinNote({ text: err instanceof Error ? err.message : String(err), isError: true })
-      },
-    ).finally(() => {
-      setLeaveBusy(false)
-      setLeaveOrgModalOpen(false)
-    })
-  }, [bridge])
+  const resolvedSection = resolveSettingsSectionFromTab(
+    activeTab,
+    settingsSection ?? storeSection ?? localSection,
+  )
+
+  const handleSelectSection = useCallback((next: SettingsSectionId) => {
+    setLocalSection(next)
+    if (onSelectSection !== undefined) {
+      onSelectSection(next)
+    } else {
+      onSelectTab(next)
+    }
+  }, [onSelectSection, onSelectTab])
+
+  const handleOpenAbout = useCallback(() => {
+    handleSelectSection('updates')
+  }, [handleSelectSection])
 
   if (status === null) {
     return (
@@ -944,85 +1120,42 @@ export function PersonalDesktopPage({
     )
   }
 
-  const currentTab: 'connection' | 'runtime' | 'enterprise' | 'updates' =
-    activeTab === 'runtime' || activeTab === 'enterprise' || activeTab === 'updates'
-      ? activeTab
-      : 'connection'
   const runtimeAttention = status.agentRuntime !== undefined
     && describeAgentRuntime(status.agentRuntime, chinese).attention
-
   const ent = status.enterprise
   const offerOrg = ent !== undefined && ent.mode === 'personal' && ent.available !== undefined
-
-  const updateText = updateSummaryText(update, t)
-  const canInstallUpdate = update?.phase === 'available'
-    || update?.phase === 'downloaded'
-    || (update?.phase === 'error' && update.info !== null)
-  const updateActionLabel = update?.phase === 'downloaded'
-    ? t('set.update.restartInstall')
-    : update?.phase === 'error' && update.failure === 'install'
-      ? t('set.update.retryInstall')
-      : update?.mandatory === true
-        ? t('set.update.install')
-        : t('set.update.download')
-  const versionLine = t('set.update.versions', {
-    desktop: status.desktopVersion,
-    bundled: status.dshVersion ?? t('set.update.unavailable'),
-  }) + (status.installedDshVersion && status.installedDshVersion !== status.dshVersion
-    ? t('set.update.installedDsh', { ver: status.installedDshVersion })
-    : '')
-
-  const handleToggleMarket = async (): Promise<void> => {
-    setMarketBusy(true)
-    setMarketError(null)
-    try {
-      const next = !(status.bundledMarketEnabled !== false)
-      await bridge.connection.setBundledMarketEnabled(next)
-      setMarketChanged(true)
-      await onRefreshStatus()
-    } catch (err) {
-      setMarketError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setMarketBusy(false)
-    }
-  }
-
-  const handleJoin = async (): Promise<void> => {
-    if (typeof bridge.connection.previewJoinOrganisation !== 'function') {
-      await completeJoin(joinUrl, false)
-      return
-    }
-    const submittedUrl = joinUrl
-    setJoinBusy(true)
-    setJoinNote(null)
-    try {
-      const preview = await bridge.connection.previewJoinOrganisation(submittedUrl)
-      if (!preview.ok || preview.organization === undefined || preview.server === undefined || preview.check === undefined) {
-        throw new Error(preview.error ?? 'Failed to join')
-      }
-      setJoinPreview({
-        input: submittedUrl,
-        organization: preview.organization.name,
-        server: preview.server,
-        check: preview.check,
-        ...(preview.confirmationToken !== undefined ? { confirmationToken: preview.confirmationToken } : {}),
-      })
-      setJoinBusy(false)
-    } catch (err) {
-      setJoinNote({ text: err instanceof Error ? err.message : String(err), isError: true })
-      setJoinBusy(false)
-    }
-  }
-
   const dataDescription = status.dshHomeOverridden === true
     ? t('set.data.dshHomeNote')
     : t('set.data.isolatedNote')
 
-  const tabs: Array<{ id: 'connection' | 'runtime' | 'enterprise' | 'updates'; label: string; attention?: boolean }> = [
-    { id: 'connection', label: t('set.tab.connection') },
-    { id: 'runtime', label: t('set.tab.runtime'), attention: runtimeAttention },
-    { id: 'enterprise', label: t('set.tab.enterprise') },
-    { id: 'updates', label: t('set.tab.updates') },
+  const navItems: SettingsNavItem[] = [
+    {
+      id: 'general',
+      label: t('set.nav.general'),
+      ...(hasGeneralAttention(status) ? { attention: 'info' as const } : {}),
+    },
+    {
+      id: 'security',
+      label: t('set.nav.security'),
+    },
+    {
+      id: 'runtime',
+      label: t('set.nav.runtime'),
+      ...(runtimeAttention ? { attention: 'warn' as const } : {}),
+    },
+    {
+      id: 'account',
+      label: t('set.nav.organization'),
+    },
+    {
+      id: 'diagnostics',
+      label: t('set.nav.diagnostics'),
+    },
+    {
+      id: 'updates',
+      label: t('set.nav.updates'),
+      ...(hasUpdateAttention(update) ? { attention: 'info' as const } : {}),
+    },
   ]
 
   return (
@@ -1039,6 +1172,16 @@ export function PersonalDesktopPage({
               </div>
             </div>
             <div className="dsh_wb_headerActions">
+              {offerOrg && resolvedSection !== 'account' && (
+                <button
+                  type="button"
+                  className="dsh_wb_btn"
+                  disabled={returnOrgBusy}
+                  onClick={() => { void handleReturnToOrganisation() }}
+                >
+                  {t('set.org.returnQuickBtn', { org: ent.available ?? '' })}
+                </button>
+              )}
               {!sidebarPinned && (
                 <button
                   type="button"
@@ -1059,302 +1202,95 @@ export function PersonalDesktopPage({
             </div>
           </header>
 
-          <div className="dsh_wb_tabsRow">
-            <div className="dsh_wb_tabs" role="tablist">
-              {tabs.map(tab => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={currentTab === tab.id ? 'true' : 'false'}
-                  className={`dsh_wb_tab ${currentTab === tab.id ? 'is-active' : ''}`}
-                  onClick={() => { onSelectTab(tab.id) }}
-                >
-                  <span>{tab.label}</span>
-                  {tab.attention === true && <span className="dsh_wb_tabDot" aria-hidden="true" />}
-                </button>
-              ))}
-            </div>
-          </div>
+          <SettingsShell
+            variant="tabs"
+            navLabel={t('nav.settings')}
+            items={navItems}
+            activeSection={resolvedSection}
+            onSelectSection={handleSelectSection}
+          >
+            {returnOrgError !== null && (
+              <div className="dsh_wb_notice is-err" role="alert">
+                {returnOrgError}
+              </div>
+            )}
+              {resolvedSection === 'general' && (
+                <div className="dsh_wb_settingsInner">
+                  <TrayIconSection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
 
-          <div className="dsh_wb_content">
-            <div className="dsh_wb_settingsInner">
-              {currentTab === 'connection' && (
-                <>
+                  <NetworkProxySection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
+
+                  <PluginSourcesSection status={status} chinese={chinese} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
+
                   <div className="dsh_wb_group">
-                    <h2 className="dsh_wb_groupTitle">{t('set.conn.title')}</h2>
+                    <h2 className="dsh_wb_groupTitle">
+                      {t('set.data.title')}
+                      {status.dshHomeOverridden === true && <span className="dsh_wb_tag">DSH_HOME</span>}
+                    </h2>
                     <div className="dsh_wb_groupCard">
                       <div className="dsh_wb_cardSection">
-                        <p className="dsh_wb_connStatus" role="status" aria-live="polite">
-                          {formatConnectionStatusLine(status, chinese)}
+                        {status.dshDataHome !== undefined && (
+                          <div className="dsh_wb_mono">{status.dshDataHome}</div>
+                        )}
+                        <p className={`dsh_wb_caption ${status.dshDataHome === undefined ? 'dsh_wb_captionFlat' : ''}`} aria-live="polite">
+                          {dataDescription}
                         </p>
-                        <TrayIconRow status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} spaced />
+                        <LegacyDataImportSection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
                       </div>
                     </div>
-                  </div>
-
-              <div className="dsh_wb_group">
-                <h2 className="dsh_wb_groupTitle">
-                  {t('set.data.title')}
-                  {status.dshHomeOverridden === true && <span className="dsh_wb_tag">DSH_HOME</span>}
-                </h2>
-                <div className="dsh_wb_groupCard">
-                  <div className="dsh_wb_cardSection">
-                    {status.dshDataHome !== undefined && (
-                      <div className="dsh_wb_mono">{status.dshDataHome}</div>
-                    )}
-                    <p className={`dsh_wb_caption ${status.dshDataHome === undefined ? 'dsh_wb_captionFlat' : ''}`} aria-live="polite">
-                      {dataDescription}
-                    </p>
-
-                    <LegacyDataImportSection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
-
-                    <div className="dsh_wb_sectionDivider" />
-
-                    <div className="dsh_wb_subhead">{t('set.market.sectionTitle')}</div>
-                    <div className="dsh_wb_flatRow">
-                      <div className="dsh_wb_groupMain">
-                        <div id="dsh_wb_market_label" className="dsh_wb_groupLabel">{t('set.market.label')}</div>
-                        <div className="dsh_wb_groupHint" aria-live="polite">
-                          {formatMarketInstallationStatus(status, chinese)}
-                        </div>
-                      </div>
-                      <div className="dsh_wb_groupControl">
-                        {marketChanged && status.marketRestartAvailable === true && (
-                          <button
-                            type="button"
-                            className="dsh_wb_btn is-primary"
-                            onClick={() => { void bridge.connection.restart() }}
-                          >
-                            {t('set.market.restartShort')}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-labelledby="dsh_wb_market_label"
-                          aria-checked={status.bundledMarketEnabled !== false ? 'true' : 'false'}
-                          className="dsh_wb_toggle"
-                          disabled={marketBusy}
-                          onClick={() => { void handleToggleMarket() }}
-                        />
-                      </div>
-                    </div>
-                    {(marketError !== null || marketChanged) && (
-                      <p className={`dsh_wb_caption ${marketError !== null ? 'is-err' : ''}`} aria-live="polite">
-                        {marketError ?? (t('set.market.savedNote') + (status.marketRestartAvailable === true ? t('set.market.savedRestartHint') : ''))}
-                      </p>
-                    )}
-
-                    <PluginRegistrySection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
                   </div>
                 </div>
-              </div>
+              )}
 
-              <NetworkProxySection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
-
-              <SecurityGuardrailsSection mode="personal" chinese={chinese} t={t} bridge={bridge} />
-
-              <DiagnosticsSection mode={status.mode} t={t} bridge={bridge} />
-            </>
-          )}
-
-          {currentTab === 'runtime' && (
-            <AgentRuntimeSection
-              agentRuntime={status.agentRuntime}
-              connectionMode={status.mode}
-              legacyRuntimePresent={status.legacyAgentRuntimePresent}
-              legacyRuntimeDir={status.legacyAgentRuntimeDir}
-              chinese={chinese}
-              t={t}
-              bridge={bridge}
-              onRefreshStatus={onRefreshStatus}
-            />
-          )}
-
-          {currentTab === 'enterprise' && (
-            <div className="dsh_wb_group">
-              <h2 className="dsh_wb_groupTitle">{t('set.org.title')}</h2>
-              <div className="dsh_wb_groupCard">
-                {offerOrg ? (
-                  <div className="dsh_wb_groupRow is-col">
-                    <div className="dsh_wb_groupRowInner">
-                      <div className="dsh_wb_groupMain">
-                        <div className="dsh_wb_groupLabel">{t('set.org.returnTitle', { org: ent.available ?? '' })}</div>
-                        <div className="dsh_wb_groupHint">{t('set.org.joinDesc')}</div>
-                      </div>
-                      <div className="dsh_wb_groupControl">
-                        <button
-                          type="button"
-                          className="dsh_wb_btn is-primary"
-                          disabled={leaveBusy}
-                          onClick={() => { void bridge.connection.enterpriseAction('use-organisation') }}
-                        >
-                          {t('set.org.returnBtn')}
-                        </button>
-                        {ent.joined === true && (
-                          <button
-                            type="button"
-                            className="dsh_wb_btn is-danger"
-                            disabled={leaveBusy}
-                            onClick={() => { setLeaveOrgModalOpen(true) }}
-                          >
-                            {t('set.org.leaveBtn')}
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                    {joinNote !== null && (
-                      <div className={`dsh_wb_notice ${joinNote.isError ? 'is-err' : ''}`} role={joinNote.isError ? 'alert' : 'status'}>
-                        {joinNote.text}
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="dsh_wb_groupRow is-col">
-                    <div className="dsh_wb_groupMain">
-                      <div className="dsh_wb_groupLabel">{t('set.org.title')}</div>
-                      <div className="dsh_wb_groupHint">{t('set.org.joinDesc')}</div>
-                    </div>
-                    <div className="dsh_wb_fieldRow dsh_wb_fieldRowFull">
-                      <input
-                        type="text"
-                        spellCheck={false}
-                        className="dsh_wb_input"
-                        value={joinUrl}
-                        disabled={joinBusy || joinPreview !== null}
-                        placeholder={t('set.org.joinPlaceholder')}
-                        onChange={(event) => { setJoinUrl(event.target.value) }}
-                      />
-                      <button
-                        type="button"
-                        className="dsh_wb_btn is-primary"
-                        disabled={joinBusy}
-                        onClick={() => { void handleJoin() }}
-                      >
-                        {joinBusy ? t('set.org.joining') : t('set.org.joinBtnFull')}
-                      </button>
-                    </div>
-                    {joinNote !== null && (
-                      <div className={`dsh_wb_notice ${joinNote.isError ? 'is-err' : ''}`}>{joinNote.text}</div>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-
-          {currentTab === 'updates' && (
-            <>
-              <div className="dsh_wb_group">
-                <h2 className="dsh_wb_groupTitle">{t('set.update.title')}</h2>
-                <div className="dsh_wb_groupCard">
-                  <div className="dsh_wb_groupRow is-col">
-                    <div className="dsh_wb_groupRowInner">
-                      <div className="dsh_wb_groupMain">
-                        <div className="dsh_wb_groupLabel">DSMatrix</div>
-                        <div className="dsh_wb_groupHint">{versionLine}</div>
-                      </div>
-                      <div className="dsh_wb_groupControl">
-                        <button
-                          type="button"
-                          className="dsh_wb_btn"
-                          disabled={updateBusy || update?.phase === 'checking' || update?.phase === 'downloading' || update?.phase === 'installing'}
-                          onClick={() => {
-                            setUpdateBusy(true)
-                            void bridge.update.check().finally(() => { setUpdateBusy(false) })
-                          }}
-                        >
-                          {t('set.update.check')}
-                        </button>
-                        {canInstallUpdate && (
-                          <button
-                            type="button"
-                            className="dsh_wb_btn is-primary"
-                            disabled={updateBusy || update?.phase === 'downloading' || update?.phase === 'installing'}
-                            onClick={() => {
-                              setUpdateBusy(true)
-                              void bridge.update.install().finally(() => { setUpdateBusy(false) })
-                            }}
-                          >
-                            {updateActionLabel}
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                    {update?.phase === 'downloading' && (
-                      <div className="dsh_wb_progressTrack">
-                        <div
-                          className="dsh_wb_progressFill"
-                          style={{ width: `${Math.max(4, Math.min(100, Math.round(update.progress?.percent ?? 0)))}%` }}
-                        />
-                      </div>
-                    )}
-                    {updateText !== '' && (
-                      <div className={`dsh_wb_notice ${update?.phase === 'error' ? 'is-err' : ''}`}>{updateText}</div>
-                    )}
-                    {releaseNotesMarkup.__html !== '' && (
-                      <section>
-                        <h3 className="dsh_wb_groupLabel dsh_wb_updateNotesTitle" id="dsh-wb-update-notes-title">
-                          {t('set.update.notes')}
-                        </h3>
-                        <div
-                          className="dsh_wb_updateNotes"
-                          role="region"
-                          aria-labelledby="dsh-wb-update-notes-title"
-                          tabIndex={0}
-                          dangerouslySetInnerHTML={releaseNotesMarkup}
-                        />
-                      </section>
-                    )}
-                  </div>
+              {resolvedSection === 'security' && (
+                <div className="dsh_wb_settingsInner">
+                  <SecurityGuardrailsSection mode="personal" chinese={chinese} t={t} bridge={bridge} />
                 </div>
-              </div>
+              )}
 
-              <AboutProSection t={t} />
-            </>
-          )}
-            </div>
-          </div>
+              {resolvedSection === 'runtime' && (
+                <div className="dsh_wb_settingsInner">
+                  <AgentRuntimeSection
+                    agentRuntime={status.agentRuntime}
+                    connectionMode={status.mode}
+                    legacyRuntimePresent={status.legacyAgentRuntimePresent}
+                    legacyRuntimeDir={status.legacyAgentRuntimeDir}
+                    chinese={chinese}
+                    t={t}
+                    bridge={bridge}
+                    onRefreshStatus={onRefreshStatus}
+                  />
+                </div>
+              )}
+
+              {resolvedSection === 'account' && (
+                <div className="dsh_wb_settingsInner">
+                  <PersonalOrgSection status={status} t={t} bridge={bridge} />
+                </div>
+              )}
+
+              {resolvedSection === 'diagnostics' && (
+                <div className="dsh_wb_settingsInner">
+                  <RuntimeStatusFactsCard status={status} chinese={chinese} t={t} />
+                  <DiagnosticsSection mode={status.mode} t={t} bridge={bridge} />
+                </div>
+              )}
+
+              {resolvedSection === 'updates' && (
+                <div className="dsh_wb_settingsInner">
+                  <SoftwareUpdateSection status={status} update={update} enterprise={false} t={t} bridge={bridge} />
+                  <AboutProSection chinese={chinese} t={t} />
+                </div>
+              )}
+          </SettingsShell>
+          <WorkbenchFooter
+            version={status.desktopVersion}
+            chinese={chinese}
+            t={t}
+            onOpenAbout={handleOpenAbout}
+          />
         </div>
       </div>
-
-      <ConfirmModal
-        open={joinPreview !== null}
-        eyebrow={t('modal.join.eyebrow')}
-        title={t('modal.join.title', { org: joinPreview?.organization ?? '' })}
-        badge={joinPreview?.server}
-        detail={joinPreview === null
-          ? ''
-          : t('modal.join.detail', {
-            server: joinPreview.server,
-            security: !joinPreview.check.checked
-              ? t('modal.join.secUnchecked')
-              : joinPreview.check.plainHttp
-                ? t('modal.join.secPlainHttp')
-                : t('modal.join.secHttps'),
-          })}
-        confirmLabel={t('modal.join.confirm')}
-        cancelLabel={t('modal.cancel')}
-        busy={joinBusy}
-        onCancel={handleCancelJoin}
-        onConfirm={handleConfirmJoin}
-      />
-
-      <ConfirmModal
-        open={leaveOrgModalOpen}
-        tone="danger"
-        eyebrow={t('modal.leave.eyebrow')}
-        title={t('modal.leave.title', { org: ent?.available ?? '' })}
-        detail={t('modal.leave.detail')}
-        confirmLabel={t('modal.leave.confirm')}
-        cancelLabel={t('modal.cancel')}
-        busy={leaveBusy}
-        onCancel={handleCancelLeaveOrg}
-        onConfirm={handleConfirmLeaveOrg}
-      />
-
-
     </div>
   )
 }

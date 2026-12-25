@@ -14,9 +14,9 @@ import { orgTreePicker, targetKey } from './org-tree.js'
 
 const CAPABILITY_DOMAINS = [
   { id: 'filesystem', label: t('文件系统与文档'), desc: t('读写工作区文件、目录检索、补丁修改与文档转换') },
-  { id: 'terminal', label: t('命令行与代码执行'), desc: t('Shell 命令、持久化终端、后台任务与 PTC 代码执行') },
+  { id: 'terminal', label: t('命令行与代码执行'), desc: t('终端命令、后台任务与代码运行') },
   { id: 'network', label: t('联网抓取与搜索'), desc: t('直接网页抓取与网络检索工具') },
-  { id: 'desktop-automation', label: t('桌面操控（CUA）'), desc: t('截屏与键鼠操控本机桌面（禁用时同步停用 CUA 插件）') },
+  { id: 'desktop-automation', label: t('操控电脑屏幕'), desc: t('截屏与键鼠操控本机桌面（禁用时同步停用桌面操控插件）') },
   { id: 'agent', label: t('多智能体与工作流'), desc: t('派生子智能体、团队协作与工作流编排') },
   { id: 'host-control', label: t('宿主管理与计划任务'), desc: t('插件安装管理、定时任务持久化与执行宿主切换') },
   { id: 'mcp', label: t('MCP 工具与资源'), desc: t('外部 MCP 服务资源读取与动态挂载工具') },
@@ -32,7 +32,7 @@ const TOOL_QUICK_PRESETS = [
 
 const TOOL_GROUPS = [
   { title: t('命令行与代码执行'), tools: [
-    { id: ['bash'], label: t('Bash 命令'), desc: t('在电脑上执行任意 Shell 命令') },
+    { id: ['bash'], label: t('运行终端命令'), desc: t('在电脑上执行终端命令行指令') },
     { id: ['pwsh'], label: 'PowerShell', desc: t('在 Windows 上执行 PowerShell 命令') },
     { id: ['run_code'], label: t('运行代码'), desc: t('允许模型编写并直接运行代码') },
     { id: ['terminal_open', 'terminal_send', 'terminal_read', 'terminal_signal', 'terminal_close', 'terminal_list'], label: t('终端会话'), desc: t('打开并操作交互式终端') },
@@ -40,14 +40,14 @@ const TOOL_GROUPS = [
   { title: t('修改文件'), tools: [
     { id: ['write'], label: t('写入文件'), desc: t('新建或覆盖文件') },
     { id: ['edit', 'str_replace_editor'], label: t('编辑文件'), desc: t('修改已有文件内容') },
-    { id: ['apply_patch'], label: t('应用补丁'), desc: t('通过补丁批量修改文件') },
+    { id: ['apply_patch'], label: t('修改代码文件'), desc: t('通过补丁批量修改代码文件') },
   ] },
   { title: t('联网'), tools: [
     { id: ['web_fetch'], label: t('打开网页'), desc: t('读取指定网址的内容') },
     { id: ['web_search'], label: t('网页搜索'), desc: t('通过搜索引擎检索网页信息') },
   ] },
-  { title: t('桌面操控（CUA）'), tools: [
-    { id: ['cua', 'cua_run_code'], label: t('桌面操控'), desc: t('截屏与键鼠操控本机桌面') },
+  { title: t('操控电脑屏幕'), tools: [
+    { id: ['cua', 'cua_run_code'], label: t('操控电脑屏幕'), desc: t('截屏与键鼠操控本机桌面') },
   ] },
   { title: t('宿主管理与计划任务'), tools: [
     { id: ['plugin_manager', 'plugin_market', 'cordis_inspect'], label: t('插件管理'), desc: t('安装、卸载或检查宿主插件') },
@@ -92,7 +92,7 @@ function contentSummary(spec) {
   if (mcpCount) parts.push(badge('MCP ' + mcpCount, 'plain'))
   const kbCount = spec.knowledgeLibrary?.length ?? 0
   if (kbCount) parts.push(badge(tf('知识库 {n}', { n: kbCount }), 'plain'))
-  if (spec.agentRuntime) parts.push(badge(t('智能体环境'), 'plain'))
+  if (spec.agentRuntime) parts.push(badge(t('运行环境'), 'plain'))
   if (spec.tools?.deny?.length) parts.push(badge(tf('禁用 {n} 个工具', { n: spec.tools.deny.length }), 'warn plain'))
   return parts.length === 0 ? h('span', { class: 'faint' }, t('空')) : h('div', { class: 'title-line' }, parts)
 }
@@ -1659,8 +1659,8 @@ function advancedTab(ctx, profile, users, draft, changed, writable, openJson = f
     }
 
     return panel({
-      title: t('智能体环境'),
-      description: t('控制员工电脑上 Agent 执行 Python 脚本及办公库时的运行时来源；企业模式默认与个人版一致，优先使用本机 Python 3.10+，缺少时自动使用内置运行时'),
+      title: t('运行环境'),
+      description: t('控制员工电脑运行 Python 脚本和处理 Word、Excel、PPT、PDF 办公文档时的环境来源；默认优先使用本机 Python 3.10+，未安装时自动使用内置环境'),
       body: [
         field(
           t('Python 运行时策略'),

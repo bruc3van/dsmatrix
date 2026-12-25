@@ -552,26 +552,20 @@ try {
   props.hooks.workbench.patch({ activeTab: 'mcps' })
   const mcpsJson = JSON.stringify(renderDeep(mainReg.component({ ...props, useWorkbench: useWb, t: (k) => k })))
   assert.ok(mcpsJson.includes('offline-mcp'), 'file mode McpsTab must render read-only managedMcps')
-  assert.ok(mcpsJson.includes('wb.mcps.fileModeNote'), 'file mode McpsTab must use dedicated MCP fileModeNote')
-  assert.ok(!mcpsJson.includes('wb.skills.fileModeNote'), 'file mode McpsTab must not reuse Skills fileModeNote')
+  assert.ok(mcpsJson.includes('wb.cap.fileModeNote'), 'file mode CapabilitiesTab must render unified fileModeNote')
+  assert.ok(!mcpsJson.includes('wb.skills.fileModeNote'), 'file mode CapabilitiesTab must not duplicate Skills fileModeNote')
   assert.ok(mcpsJson.includes('"aria-pressed":"true"'), 'filter pills must expose aria-pressed')
 
-  props.hooks.workbench.patch({ activeTab: 'client' })
+  props.hooks.workbench.patch({ activeTab: 'client', settingsSection: 'general' })
   const clientTree = renderDeep(mainReg.component({ ...props, useWorkbench: useWb, t: (k) => k }))
   const clientJson = JSON.stringify(clientTree)
-  assert.ok(clientJson.includes('set.proxy.title'), 'enterprise client tab must expose unified network proxy settings')
-  assert.ok(clientJson.includes('set.client.sectionNav') && clientJson.includes('"role":"radiogroup"'), 'enterprise client tab must expose section navigator')
-  assert.ok(clientJson.includes('set.update.title'), 'enterprise client tab default All view keeps updates section visible')
-  const sectionNodes = []
-  const collectSections = (node) => {
-    if (node === null || node === undefined || typeof node !== 'object') return
-    if (Array.isArray(node)) { for (const child of node) collectSections(child); return }
-    if (node.props?.className === 'dsh_wb_settingsSection') sectionNodes.push(node)
-    collectSections(node.props?.children)
-  }
-  collectSections(clientTree)
-  assert.equal(sectionNodes.length, 3, 'enterprise client settings must keep all 3 section containers mounted')
-  assert.ok(sectionNodes.every(node => node.props.hidden === false), 'all 3 section containers must be visible in default All view')
+  assert.ok(clientJson.includes('set.proxy.title'), 'enterprise client tab general section must expose unified network proxy settings')
+  assert.ok(clientJson.includes('set.client.sectionNav') && clientJson.includes('"role":"tablist"'), 'enterprise client tab must expose section tablist navigator')
+  assert.ok(clientJson.includes('dsh-wb-settings-panel-general'), 'enterprise client tab must mount active general tabpanel')
+
+  props.hooks.workbench.patch({ activeTab: 'client', settingsSection: 'updates' })
+  const clientUpdatesJson = JSON.stringify(renderDeep(mainReg.component({ ...props, useWorkbench: useWb, t: (k) => k })))
+  assert.ok(clientUpdatesJson.includes('set.update.title'), 'enterprise client tab updates section must render update controls')
 
   // Switch to personal mode and verify PluginRegistrySection exposes aligned auto/npmmirror/official/custom options
   statusListener({ ...fileModeStatus, enterprise: { mode: 'personal', joinable: true, problems: [] } })

@@ -47,7 +47,7 @@ const NAV = [
     { href: '#/devices', match: ['#/devices', '#/distribution', '#/updates'], label: t('设备与接入'), icon: 'device', count: () => counts.devices },
     { href: '#/branding', label: t('品牌与个性化'), icon: 'branding' },
     { href: '#/usage', match: ['#/usage', '#/usage/mcp', '#/quotas'], label: t('用量与额度'), icon: 'chart' },
-    { href: '#/security', label: t('安全护栏'), icon: 'shield' },
+    { href: '#/security', label: t('安全防护'), icon: 'shield' },
     { href: '#/audit', label: t('审计日志'), icon: 'history' },
   ] },
 ]
@@ -106,8 +106,10 @@ function clearReturnHash() {
   try { sessionStorage.removeItem(RETURN_HASH_KEY) } catch { /* storage unavailable */ }
 }
 
+const SITE_URL = 'https://dsmatrix.app'
 const REPO_URL = 'https://github.com/bruc3van/dsmatrix'
 const DOCS_ENTERPRISE_URL = () => REPO_URL + '/blob/main/docs/enterprise' + (lang === 'zh' ? '.zh' : '') + '.md'
+const LICENSE_URL = () => REPO_URL + '/blob/main/' + (lang === 'zh' ? 'LICENSE.zh.md' : 'LICENSE')
 
 let routeAbortController = null
 let closeActiveShellMenu = null
@@ -204,7 +206,17 @@ function shell(crumbs, content) {
             item.label,
             item.count && h('span', { class: 'count' }, item.count()),
             warnCount > 0 && h('span', { class: 'badge warn plain nav-warn-count' }, String(warnCount)))
-        }))))),
+        })))),
+      h('footer', { class: 'sidebar-foot' },
+        h('button', {
+          type: 'button',
+          class: 'sidebar-version',
+          'data-tooltip': t('查看版本与关于信息'),
+          onclick: () => { void aboutDialog() },
+        },
+          h('span', { class: 'sidebar-version-brand' }, 'DSMatrix'),
+          me?.serverVersion && h('span', { class: 'sidebar-version-tag mono' }, 'v' + me.serverVersion)),
+        h('div', { class: 'sidebar-copyright' }, t('© 2026 DSMatrix 版权所有')))),
     h('header', { class: 'topbar' },
       topbarNav,
       h('div', { class: 'spacer' }),
@@ -257,13 +269,24 @@ function aboutDialog() {
     compact: true,
     build: (close) => ({
       body: [
-        me?.serverVersion && h('p', { class: 'help mono' }, 'DSMatrix Console & Server v' + me.serverVersion),
-        h('p', {}, t('基于 DeepSeek Harness (dsh) 的开源企业级桌面客户端与私有化管理平台。支持飞书/钉钉/企微/OIDC 接入、模型与 MCP 服务端代理、统一额度、场景包分发（插件/Skill/工具权限）、离线 Python、内网更新托管与防篡改审计；无企业配置时同一安装包可直接作为个人桌面端使用。')),
-        h('p', { class: 'help' }, t('基于 DSMatrix 开源许可证（修改版 Apache-2.0）开源。')),
+        h('p', {}, t('基于 DeepSeek Harness 构建的企业与个人 AI 桌面工作台，支持企业账号接入、团队知识库、工具权限管理与本地办公处理，也可独立用于个人日常使用。')),
+        h('div', { class: 'about-meta' },
+          h('dl', { class: 'props' },
+            h('dt', {}, t('服务端与控制台版本')),
+            h('dd', { class: 'mono num' }, me?.serverVersion ? 'v' + me.serverVersion : '—'),
+            me?.protocolVersion !== undefined && [
+              h('dt', {}, t('客户端同步协议')),
+              h('dd', { class: 'mono num' }, 'v' + me.protocolVersion),
+            ],
+            h('dt', {}, t('开源协议')),
+            h('dd', {}, h('a', { href: LICENSE_URL(), target: '_blank', rel: 'noreferrer' }, t('DSMatrix 开源许可证（修改版 Apache-2.0）'))),
+            h('dt', {}, t('版权所有')),
+            h('dd', {}, t('© 2026 DSMatrix 版权所有')))),
       ],
       actions: [
+        h('a', { class: 'btn', href: SITE_URL, target: '_blank', rel: 'noreferrer' }, t('官方网站')),
         h('a', { class: 'btn', href: REPO_URL, target: '_blank', rel: 'noreferrer' }, t('查看 GitHub 仓库')),
-        button(t('关闭'), { kind: 'primary', onclick: () => close() }),
+        button(t('关闭'), { kind: 'primary', autofocus: true, onclick: () => close() }),
       ],
     }),
   })
@@ -887,22 +910,22 @@ async function login(prefetchedInfo) {
     h('div', { class: 'login-brand' },
       h('img', { class: 'brand-mark', src: '/console/logo.svg', alt: '' }),
       h('span', { class: 'login-brand-name' }, 'DSMatrix'),
-      h('span', { class: 'login-brand-pill' }, 'Console')),
+      h('span', { class: 'login-brand-pill num' }, info?.serverVersion ? 'Console v' + info.serverVersion : 'Console')),
     h('div', { class: 'login-stage-body' },
       h('div', { class: 'login-stage-title' }, orgName || t('DSMatrix 控制台')),
       h('p', { class: 'login-stage-desc' }, t('企业级 AI 智能体与私有化管理平台')),
       h('ul', { class: 'login-pillars' },
         [
-          ['layers', t('场景包与能力分发'), t('统一管控模型路由、插件市场、Skill 与 MCP 接入')],
+          ['layers', t('场景包与能力分发'), t('统一配置模型、插件、Skill 与 MCP 工具')],
           ['folder', t('企业知识库协同'), t('目录级权限管理、安全预览与客户端自动同步')],
-          ['shield', t('安全管控与审计'), t('服务端密钥托管、工具策略围栏与防篡改日志')],
+          ['shield', t('安全防护与审计'), t('云端密钥托管、工具权限防护与安全审计')],
         ].map(([iconName, title, desc]) => h('li', { class: 'login-pillar' },
           h('span', { class: 'login-pillar-icon' }, icon(iconName)),
           h('div', { class: 'login-pillar-text' },
             h('div', { class: 'login-pillar-title' }, title),
             h('div', { class: 'login-pillar-desc' }, desc)))))),
     h('div', { class: 'login-stage-foot' },
-      h('span', {}, 'DSMatrix License'),
+      h('span', {}, t('© 2026 DSMatrix 版权所有') + ' · DSMatrix License'),
       h('a', { href: DOCS_ENTERPRISE_URL(), target: '_blank', rel: 'noreferrer' }, t('部署指南'))))
 
   const mainPane = h('section', { class: 'login-main' },
@@ -916,7 +939,10 @@ async function login(prefetchedInfo) {
         statusBadges.length > 0 && h('div', { class: 'login-status-row' }, statusBadges),
         h('h1', {}, heading),
         h('p', { class: 'login-sub' }, subline)),
-      ...body))
+      ...body),
+    h('footer', { class: 'login-mobile-foot' },
+      h('span', { class: 'num' }, info?.serverVersion ? 'DSMatrix v' + info.serverVersion : 'DSMatrix'),
+      h('span', {}, t('© 2026 DSMatrix 版权所有'))))
 
   root.replaceChildren(h('main', { class: 'login' }, stage, mainPane))
   focusTarget?.focus()

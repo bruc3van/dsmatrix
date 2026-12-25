@@ -9,7 +9,6 @@ import type {
 
 export interface SecurityGuardrailsSectionProps {
   mode: 'enterprise' | 'personal'
-  compact?: boolean
   chinese: boolean
   t: TranslateFn
   bridge?: DesktopBridge
@@ -57,7 +56,6 @@ function boundaryLabel(mode: 'workspace' | 'allowlisted-roots' | 'host' | undefi
 
 export function SecurityGuardrailsSection({
   mode,
-  compact = false,
   chinese,
   t,
   bridge,
@@ -65,17 +63,23 @@ export function SecurityGuardrailsSection({
   const securityBridge = bridge?.security
   const [state, setState] = useState<SecurityGuardStateView | null>(null)
   const [loading, setLoading] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [busyKey, setBusyKey] = useState<string | null>(null)
-  const [notice, setNotice] = useState<{ text: string; isError: boolean } | null>(null)
+  const [showAllEvents, setShowAllEvents] = useState(false)
+  const [switchNotice, setSwitchNotice] = useState<{ text: string; isError: boolean } | null>(null)
+  const [eventsNotice, setEventsNotice] = useState<{ text: string; isError: boolean } | null>(null)
 
   const refresh = async (): Promise<void> => {
     if (securityBridge === undefined) return
     setLoading(true)
+    setLoadError(null)
     try {
       const next = await securityBridge.getState()
       setState(next)
     } catch (error) {
-      setNotice({ text: error instanceof Error ? error.message : String(error), isError: true })
+      const message = error instanceof Error ? error.message : String(error)
+      setLoadError(message)
+      setEventsNotice({ text: message, isError: true })
     } finally {
       setLoading(false)
     }
@@ -85,10 +89,14 @@ export function SecurityGuardrailsSection({
     if (securityBridge === undefined) return
     let cancelled = false
     setLoading(true)
+    setLoadError(null)
     void securityBridge.getState().then((next) => {
       if (!cancelled) setState(next)
     }).catch((error: unknown) => {
-      if (!cancelled) setNotice({ text: error instanceof Error ? error.message : String(error), isError: true })
+      if (!cancelled) {
+        const message = error instanceof Error ? error.message : String(error)
+        setLoadError(message)
+      }
     }).finally(() => {
       if (!cancelled) setLoading(false)
     })
@@ -101,7 +109,7 @@ export function SecurityGuardrailsSection({
     if (busyKey !== null || state === null || state.locked) return
     const nextVal = !state.localGuardrails[key]
     setBusyKey(key)
-    setNotice(null)
+    setSwitchNotice(null)
     try {
       const res = await securityBridge.updateLocal({ [key]: nextVal })
       if (!res.ok) throw new Error(res.error ?? 'Failed to update security guardrail')
@@ -113,9 +121,9 @@ export function SecurityGuardrailsSection({
         gatewayDlpSummary: res.gatewayDlpSummary,
         recentEvents: res.recentEvents,
       })
-      setNotice({ text: t('sec.saved'), isError: false })
+      setSwitchNotice({ text: t('sec.saved'), isError: false })
     } catch (error) {
-      setNotice({ text: error instanceof Error ? error.message : String(error), isError: true })
+      setSwitchNotice({ text: error instanceof Error ? error.message : String(error), isError: true })
     } finally {
       setBusyKey(null)
     }
@@ -124,14 +132,14 @@ export function SecurityGuardrailsSection({
   const handleClearAudit = async (): Promise<void> => {
     if (busyKey !== null) return
     setBusyKey('clear-audit')
-    setNotice(null)
+    setEventsNotice(null)
     try {
       const res = await securityBridge.clearLocalAudit()
       if (!res.ok) throw new Error(res.error ?? 'Failed to clear local logs')
-      setNotice({ text: t('sec.clearedLocalAudit', { n: res.removed ?? 0 }), isError: false })
+      setEventsNotice({ text: t('sec.clearedLocalAudit', { n: res.removed ?? 0 }), isError: false })
       await refresh()
     } catch (error) {
-      setNotice({ text: error instanceof Error ? error.message : String(error), isError: true })
+      setEventsNotice({ text: error instanceof Error ? error.message : String(error), isError: true })
     } finally {
       setBusyKey(null)
     }
@@ -140,13 +148,110 @@ export function SecurityGuardrailsSection({
   const handleCopyEventId = async (eventId: string): Promise<void> => {
     try {
       await navigator.clipboard?.writeText(eventId)
-      setNotice({ text: t('sec.events.copied', { id: eventId }), isError: false })
+      setEventsNotice({ text: t('sec.events.copied', { id: eventId }), isError: false })
     } catch {
-      setNotice({ text: eventId, isError: false })
+      setEventsNotice({ text: eventId, isError: false })
     }
   }
 
-  const events = (state?.recentEvents ?? []).slice(0, compact ? 5 : 15)
+  const allEvents = state?.recentEvents ?? []
+  const maxEvents = showAllEvents ? 15 : 5
+  const events = allEvents.slice(0, maxEvents)
+  const hasMoreEvents = allEvents.length > 5
+
+  const loadErrorBanner = loadError !== null ? (
+    <div className="dsh_wb_notice is-err is-compact dsh_wb_restartNotice" role="alert">
+      <span>{loadError}</span>
+      <button
+        type="button"
+        className="dsh_wb_btn"
+        disabled={loading}
+        onClick={() => { void refresh() }}
+      >
+        {t('wb.kb.retry')}
+      </button>
+    </div>
+  ) : null
+
+  const eventsBlock = (
+    <div className="dsh_wb_group">
+      <div className="dsh_wb_groupTitleRow">
+        <h3 className="dsh_wb_groupTitle">{t('sec.events.title')}</h3>
+        <div className="dsh_wb_groupControl">
+          <button
+            type="button"
+            className="dsh_wb_btn"
+            disabled={loading || busyKey !== null}
+            onClick={() => { void refresh() }}
+          >
+            {t('wb.refresh')}
+          </button>
+          <button
+            type="button"
+            className="dsh_wb_btn"
+            disabled={busyKey !== null}
+            onClick={() => { void handleClearAudit() }}
+          >
+            {busyKey === 'clear-audit' ? t('sec.clearingLocalAudit') : t('sec.clearLocalAudit')}
+          </button>
+        </div>
+      </div>
+      <div className="dsh_wb_groupCard">
+        <div className="dsh_wb_groupRow is-col">
+          {mode === 'enterprise' && (
+            <p className="dsh_wb_caption dsh_wb_captionFlat">{t('sec.clearLocalAuditEnterpriseNote')}</p>
+          )}
+          {eventsNotice !== null && (
+            <div className={`dsh_wb_notice is-compact ${eventsNotice.isError ? 'is-err' : 'is-ok'}`} role={eventsNotice.isError ? 'alert' : 'status'}>
+              {eventsNotice.text}
+            </div>
+          )}
+          {events.length === 0 ? (
+            <div className="dsh_wb_groupHint">{t('sec.events.empty')}</div>
+          ) : (
+            <div className="dsh_wb_subList">
+              {events.map((ev) => (
+                <div key={ev.eventId} className="dsh_wb_subRow">
+                  <div className="dsh_wb_subRowMain">
+                    <div className="dsh_wb_subRowTitle">
+                      <span className={`dsh_wb_badge ${actionTone(ev.action)}`}>{actionLabel(ev.action, t)}</span>
+                      <span className="dsh_wb_mono">{ev.ruleId}</span>
+                      {ev.tool !== undefined && <span className="dsh_wb_chip">{ev.tool}</span>}
+                    </div>
+                    <div className="dsh_wb_groupHint">
+                      {formatEventTime(ev.at, chinese)}
+                      {ev.targetType !== undefined ? ` · ${ev.targetType}` : ''}
+                      {` · ${ev.eventId}`}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="dsh_wb_btn"
+                    onClick={() => { void handleCopyEventId(ev.eventId) }}
+                  >
+                    {t('sec.events.copyId')}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+          {hasMoreEvents && (
+            <div>
+              <button
+                type="button"
+                className="dsh_wb_btn"
+                onClick={() => { setShowAllEvents(prev => !prev) }}
+              >
+                {showAllEvents
+                  ? t('sec.events.collapse')
+                  : t('sec.events.expandAll', { n: Math.min(allEvents.length, 15) })}
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  )
 
   if (mode === 'enterprise') {
     const policy = state?.effectivePolicy
@@ -163,123 +268,61 @@ export function SecurityGuardrailsSection({
     if (policy?.disallowDangerFullAccess === true) lockouts.push(t('sec.lockout.dangerFull'))
 
     return (
-      <section className="dsh_wb_card">
-        <div className="dsh_wb_cardHead">
-          <h2 className="dsh_wb_cardTitle">{t('sec.title')}</h2>
-          <div className="dsh_wb_chips">
-            <span className={`dsh_wb_badge ${gw?.enabled === true ? 'is-ok' : ''}`}>
-              {t('sec.sourceGatewayHard')}
-              {gw?.enabled === true ? ` · ${dlpActionLabel(gw.action, t)}` : ''}
-            </span>
-            <span className="dsh_wb_badge">
-              {t('sec.sourceEnterpriseSoft')} · {tierLabel(policy?.profile, t)}
-            </span>
+      <>
+        <div className="dsh_wb_group">
+          <div className="dsh_wb_groupTitleRow">
+            <h2 className="dsh_wb_groupTitle">{t('sec.title')}</h2>
             {state?.locked === true && (
               <span className="dsh_wb_badge is-warn">{t('sec.lockedBadge')}</span>
             )}
           </div>
-        </div>
-        <p className="dsh_wb_cardDesc">{t('sec.enterpriseDesc')}</p>
-
-        {state !== null && (
-          <dl className="dsh_wb_facts">
-            <dt>{t('sec.fact.gatewayDlp')}</dt>
-            <dd>
-              {gw?.enabled === true
-                ? t('sec.gatewayEnabled', { action: dlpActionLabel(gw.action, t) })
-                : t('sec.gatewayDisabled')}
-            </dd>
-            <dt>{t('sec.fact.clientProfile')}</dt>
-            <dd>{tierLabel(policy?.profile, t)}</dd>
-            <dt>{t('sec.fact.fileProtect')}</dt>
-            <dd>
-              {policy?.files?.protectSensitiveRead !== false
-                ? t('sec.file.detail', { boundary: boundaryLabel(policy?.files?.boundary?.mode, t) })
-                : t('sec.state.off')}
-            </dd>
-            <dt>{t('sec.fact.commandProtect')}</dt>
-            <dd>
-              {policy?.commands?.enabled !== false
-                ? t('sec.cmd.detail', { blocked: blockedCats, prompted: promptedCats })
-                : t('sec.state.off')}
-            </dd>
-            <dt>{t('sec.fact.clientDlp')}</dt>
-            <dd>
-              {policy?.dlp?.enabled !== false
-                ? `${t('sec.state.on')} · ${dlpActionLabel(policy?.dlp?.action, t)}`
-                : t('sec.state.off')}
-            </dd>
-            <dt>{t('sec.fact.runtimeLockouts')}</dt>
-            <dd>
-              {lockouts.length > 0 ? (
-                <div className="dsh_wb_chips">
-                  {lockouts.map(item => <span key={item} className="dsh_wb_chip">{item}</span>)}
-                </div>
-              ) : t('wb.overview.none')}
-            </dd>
-          </dl>
-        )}
-
-        <div className="dsh_wb_sectionDivider" />
-        <div className="dsh_wb_cardHead">
-          <div className="dsh_wb_subhead">{t('sec.events.title')}</div>
-          <div className="dsh_wb_groupControl">
-            <button
-              type="button"
-              className="dsh_wb_btn"
-              disabled={loading || busyKey !== null}
-              onClick={() => { void refresh() }}
-            >
-              {t('wb.refresh')}
-            </button>
-            <button
-              type="button"
-              className="dsh_wb_btn"
-              disabled={busyKey !== null}
-              onClick={() => { void handleClearAudit() }}
-            >
-              {busyKey === 'clear-audit' ? t('sec.clearingLocalAudit') : t('sec.clearLocalAudit')}
-            </button>
+          <div className="dsh_wb_groupCard">
+            <div className="dsh_wb_groupRow is-col">
+              <p className="dsh_wb_cardDesc">{t('sec.enterpriseDesc')}</p>
+              {loadErrorBanner}
+              {state !== null && (
+                <dl className="dsh_wb_facts">
+                  <dt>{t('sec.fact.gatewayDlp')}</dt>
+                  <dd>
+                    {gw?.enabled === true
+                      ? t('sec.gatewayEnabled', { action: dlpActionLabel(gw.action, t) })
+                      : t('sec.gatewayDisabled')}
+                  </dd>
+                  <dt>{t('sec.fact.clientProfile')}</dt>
+                  <dd>{tierLabel(policy?.profile, t)}</dd>
+                  <dt>{t('sec.fact.fileProtect')}</dt>
+                  <dd>
+                    {policy?.files?.protectSensitiveRead !== false
+                      ? t('sec.file.detail', { boundary: boundaryLabel(policy?.files?.boundary?.mode, t) })
+                      : t('sec.state.off')}
+                  </dd>
+                  <dt>{t('sec.fact.commandProtect')}</dt>
+                  <dd>
+                    {policy?.commands?.enabled !== false
+                      ? t('sec.cmd.detail', { blocked: blockedCats, prompted: promptedCats })
+                      : t('sec.state.off')}
+                  </dd>
+                  <dt>{t('sec.fact.clientDlp')}</dt>
+                  <dd>
+                    {policy?.dlp?.enabled !== false
+                      ? `${t('sec.state.on')} · ${dlpActionLabel(policy?.dlp?.action, t)}`
+                      : t('sec.state.off')}
+                  </dd>
+                  <dt>{t('sec.fact.runtimeLockouts')}</dt>
+                  <dd>
+                    {lockouts.length > 0 ? (
+                      <div className="dsh_wb_chips">
+                        {lockouts.map(item => <span key={item} className="dsh_wb_chip">{item}</span>)}
+                      </div>
+                    ) : t('wb.overview.none')}
+                  </dd>
+                </dl>
+              )}
+            </div>
           </div>
         </div>
-        <p className="dsh_wb_caption dsh_wb_captionFlat">{t('sec.clearLocalAuditEnterpriseNote')}</p>
-
-        {notice !== null && (
-          <div className={`dsh_wb_notice is-compact ${notice.isError ? 'is-err' : 'is-ok'}`} role="status">
-            {notice.text}
-          </div>
-        )}
-
-        {events.length === 0 ? (
-          <p className="dsh_wb_cardDesc">{t('sec.events.empty')}</p>
-        ) : (
-          <div className="dsh_wb_subList">
-            {events.map((ev) => (
-              <div key={ev.eventId} className="dsh_wb_subRow">
-                <div className="dsh_wb_subRowMain">
-                  <div className="dsh_wb_subRowTitle">
-                    <span className={`dsh_wb_badge ${actionTone(ev.action)}`}>{actionLabel(ev.action, t)}</span>
-                    <span className="dsh_wb_mono">{ev.ruleId}</span>
-                    {ev.tool !== undefined && <span className="dsh_wb_chip">{ev.tool}</span>}
-                  </div>
-                  <div className="dsh_wb_cardDesc">
-                    {formatEventTime(ev.at, chinese)}
-                    {ev.targetType !== undefined ? ` · ${ev.targetType}` : ''}
-                    {` · ${ev.eventId}`}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className="dsh_wb_btn"
-                  onClick={() => { void handleCopyEventId(ev.eventId) }}
-                >
-                  {t('sec.events.copyId')}
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
+        {eventsBlock}
+      </>
     )
   }
 
@@ -311,98 +354,45 @@ export function SecurityGuardrailsSection({
   ]
 
   return (
-    <div className="dsh_wb_group">
-      <h2 className="dsh_wb_groupTitle">
-        <span>{t('sec.title')}</span>
-        <span className="dsh_wb_badge">{t('sec.sourcePersonalSoft')}</span>
-      </h2>
-      <div className="dsh_wb_groupCard">
-        <div className="dsh_wb_groupRow is-col">
-          <div className="dsh_wb_groupHint">{t('sec.personalDesc')}</div>
-          {switches.map(({ key, labelKey, hintKey }) => {
-            const checked = state?.localGuardrails[key] === true
-            const labelId = `dsh_wb_sec_${key}`
-            return (
-              <div key={key} className="dsh_wb_flatRow">
-                <div className="dsh_wb_groupMain">
-                  <div id={labelId} className="dsh_wb_groupLabel">{t(labelKey)}</div>
-                  <div className="dsh_wb_groupHint">{t(hintKey)}</div>
-                </div>
-                <div className="dsh_wb_groupControl">
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-labelledby={labelId}
-                    aria-checked={checked ? 'true' : 'false'}
-                    className="dsh_wb_toggle"
-                    disabled={state === null || busyKey !== null || state.locked}
-                    onClick={() => { void handleToggle(key) }}
-                  />
-                </div>
-              </div>
-            )
-          })}
-
-          {notice !== null && (
-            <div className={`dsh_wb_notice is-compact ${notice.isError ? 'is-err' : 'is-ok'}`} role="status">
-              {notice.text}
-            </div>
-          )}
-
-          <div className="dsh_wb_sectionDivider" />
-          <div className="dsh_wb_groupRowInner">
-            <div className="dsh_wb_groupLabel">{t('sec.events.title')}</div>
-            <div className="dsh_wb_groupControl">
-              <button
-                type="button"
-                className="dsh_wb_btn"
-                disabled={loading || busyKey !== null}
-                onClick={() => { void refresh() }}
-              >
-                {t('wb.refresh')}
-              </button>
-              <button
-                type="button"
-                className="dsh_wb_btn"
-                disabled={busyKey !== null}
-                onClick={() => { void handleClearAudit() }}
-              >
-                {busyKey === 'clear-audit' ? t('sec.clearingLocalAudit') : t('sec.clearLocalAudit')}
-              </button>
-            </div>
-          </div>
-
-          {events.length === 0 ? (
-            <div className="dsh_wb_groupHint">{t('sec.events.empty')}</div>
-          ) : (
-            <div className="dsh_wb_subList">
-              {events.map((ev) => (
-                <div key={ev.eventId} className="dsh_wb_subRow">
-                  <div className="dsh_wb_subRowMain">
-                    <div className="dsh_wb_subRowTitle">
-                      <span className={`dsh_wb_badge ${actionTone(ev.action)}`}>{actionLabel(ev.action, t)}</span>
-                      <span className="dsh_wb_mono">{ev.ruleId}</span>
-                      {ev.tool !== undefined && <span className="dsh_wb_chip">{ev.tool}</span>}
-                    </div>
-                    <div className="dsh_wb_groupHint">
-                      {formatEventTime(ev.at, chinese)}
-                      {ev.targetType !== undefined ? ` · ${ev.targetType}` : ''}
-                      {` · ${ev.eventId}`}
-                    </div>
+    <>
+      <div className="dsh_wb_group">
+        <h2 className="dsh_wb_groupTitle">{t('sec.title')}</h2>
+        <div className="dsh_wb_groupCard">
+          <div className="dsh_wb_groupRow is-col">
+            <div className="dsh_wb_groupHint">{t('sec.personalDesc')}</div>
+            {loadErrorBanner}
+            {switches.map(({ key, labelKey, hintKey }) => {
+              const checked = state?.localGuardrails[key] === true
+              const labelId = `dsh_wb_sec_${key}`
+              return (
+                <div key={key} className="dsh_wb_flatRow">
+                  <div className="dsh_wb_groupMain">
+                    <div id={labelId} className="dsh_wb_groupLabel">{t(labelKey)}</div>
+                    <div className="dsh_wb_groupHint">{t(hintKey)}</div>
                   </div>
-                  <button
-                    type="button"
-                    className="dsh_wb_btn"
-                    onClick={() => { void handleCopyEventId(ev.eventId) }}
-                  >
-                    {t('sec.events.copyId')}
-                  </button>
+                  <div className="dsh_wb_groupControl">
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-labelledby={labelId}
+                      aria-checked={checked ? 'true' : 'false'}
+                      className="dsh_wb_toggle"
+                      disabled={state === null || busyKey !== null || state.locked}
+                      onClick={() => { void handleToggle(key) }}
+                    />
+                  </div>
                 </div>
-              ))}
-            </div>
-          )}
+              )
+            })}
+            {switchNotice !== null && (
+              <div className={`dsh_wb_notice is-compact ${switchNotice.isError ? 'is-err' : 'is-ok'}`} role={switchNotice.isError ? 'alert' : 'status'}>
+                {switchNotice.text}
+              </div>
+            )}
+          </div>
         </div>
       </div>
-    </div>
+      {eventsBlock}
+    </>
   )
 }

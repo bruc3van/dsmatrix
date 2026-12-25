@@ -12,13 +12,68 @@ import type {
   WorkbenchKnowledgeSpace,
 } from './types.ts'
 
-export type WorkbenchTabId = 'overview' | 'skills' | 'mcps' | 'plugins' | 'knowledge' | 'quotas' | 'client' | 'connection' | 'runtime' | 'enterprise' | 'updates'
+export type SettingsSectionId = 'general' | 'security' | 'runtime' | 'account' | 'diagnostics' | 'updates'
+
+export type CapabilitiesSubTab = 'all' | 'skills' | 'mcps' | 'plugins'
+
+export type WorkbenchTabId =
+  | 'overview'
+  | 'capabilities'
+  | 'skills'
+  | 'mcps'
+  | 'plugins'
+  | 'knowledge'
+  | 'quotas'
+  | 'client'
+  | 'connection'
+  | 'general'
+  | 'security'
+  | 'runtime'
+  | 'account'
+  | 'enterprise'
+  | 'diagnostics'
+  | 'updates'
+
+export function resolveSettingsSectionFromTab(tab: WorkbenchTabId, fallback: SettingsSectionId): SettingsSectionId {
+  switch (tab) {
+    case 'connection':
+    case 'general':
+      return 'general'
+    case 'security':
+      return 'security'
+    case 'runtime':
+      return 'runtime'
+    case 'enterprise':
+    case 'account':
+      return 'account'
+    case 'diagnostics':
+      return 'diagnostics'
+    case 'updates':
+      return 'updates'
+    default:
+      return fallback
+  }
+}
+
+export function isSettingsSectionTab(tab: WorkbenchTabId): boolean {
+  return tab === 'connection'
+    || tab === 'general'
+    || tab === 'security'
+    || tab === 'runtime'
+    || tab === 'enterprise'
+    || tab === 'account'
+    || tab === 'diagnostics'
+    || tab === 'updates'
+}
 
 export interface WorkbenchStoreState {
   status: ConnectionStatus | null
   statusError: string | null
   update: UpdateState | null
   activeTab: WorkbenchTabId
+  settingsSection: SettingsSectionId
+  capabilitiesSubTab: CapabilitiesSubTab
+  quotaHighlightEpoch: number
   sidebarPinned: boolean
   skills: CompanySkillItem[]
   skillsLoading: boolean
@@ -86,6 +141,9 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     statusError: null,
     update: null,
     activeTab: 'overview',
+    settingsSection: 'general',
+    capabilitiesSubTab: 'all',
+    quotaHighlightEpoch: 0,
     sidebarPinned: true,
     skills: [],
     skillsLoading: false,
@@ -347,12 +405,62 @@ export function createWorkbenchController(bridge: DesktopBridge) {
   }
 
   const setActiveTab = (tab: WorkbenchTabId): void => {
-    store.patch({ activeTab: tab })
-    if (tab === 'quotas' || tab === 'overview') {
+    const snap = store.getSnapshot()
+    const ent = snap.status?.enterprise
+    const isEnterprise = ent !== undefined && ent.mode !== 'personal'
+
+    if (tab === 'skills' || tab === 'mcps' || tab === 'plugins') {
+      store.patch({ activeTab: 'capabilities', capabilitiesSubTab: tab, quotaHighlightEpoch: 0 })
+      if (tab === 'plugins') void loadPlugins()
+      return
+    }
+    if (tab === 'capabilities') {
+      store.patch({ activeTab: 'capabilities', quotaHighlightEpoch: 0 })
+      void loadPlugins()
+      return
+    }
+    if (tab === 'quotas') {
+      store.patch({ activeTab: 'overview', quotaHighlightEpoch: snap.quotaHighlightEpoch + 1 })
       void loadQuotas()
-    } else if (tab === 'plugins') {
+      return
+    }
+    if (isSettingsSectionTab(tab)) {
+      const nextSection = resolveSettingsSectionFromTab(tab, snap.settingsSection)
+      store.patch({
+        activeTab: isEnterprise ? 'client' : nextSection,
+        settingsSection: nextSection,
+        quotaHighlightEpoch: 0,
+      })
+      return
+    }
+    store.patch({ activeTab: tab, quotaHighlightEpoch: 0 })
+    if (tab === 'overview') {
+      void loadQuotas()
+    }
+  }
+
+  const setSettingsSection = (section: SettingsSectionId): void => {
+    const ent = store.getSnapshot().status?.enterprise
+    const isEnterprise = ent !== undefined && ent.mode !== 'personal'
+    store.patch({
+      settingsSection: section,
+      activeTab: isEnterprise ? 'client' : section,
+      quotaHighlightEpoch: 0,
+    })
+  }
+
+  const setCapabilitiesSubTab = (subTab: CapabilitiesSubTab): void => {
+    store.patch({ activeTab: 'capabilities', capabilitiesSubTab: subTab, quotaHighlightEpoch: 0 })
+    if (subTab === 'plugins') {
       void loadPlugins()
     }
+  }
+
+  const clearQuotaHighlight = (expectedEpoch?: number): void => {
+    const current = store.getSnapshot().quotaHighlightEpoch
+    if (current === 0) return
+    if (expectedEpoch !== undefined && current !== expectedEpoch) return
+    store.patch({ quotaHighlightEpoch: 0 })
   }
 
   const setSidebarPinned = (pinned: boolean): void => {
@@ -447,6 +555,9 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     loadAccount,
     loadEnterpriseResources,
     setActiveTab,
+    setSettingsSection,
+    setCapabilitiesSubTab,
+    clearQuotaHighlight,
     setSidebarPinned,
     dispose: (): void => {
       disposed = true

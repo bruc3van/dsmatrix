@@ -312,7 +312,7 @@ export interface WorkbenchKnowledgeActions {
 
 export interface WorkbenchNavigatePayload {
   target: 'workbench' | 'settings'
-  tab?: 'overview' | 'skills' | 'mcps' | 'plugins' | 'knowledge' | 'quotas' | 'client' | 'connection' | 'runtime' | 'enterprise' | 'updates'
+  tab?: 'overview' | 'capabilities' | 'skills' | 'mcps' | 'plugins' | 'knowledge' | 'quotas' | 'client' | 'connection' | 'general' | 'security' | 'runtime' | 'account' | 'enterprise' | 'diagnostics' | 'updates'
 }
 
 export type DiagnosticsPrivacyLevelView = 'anonymous' | 'enterprise-it'

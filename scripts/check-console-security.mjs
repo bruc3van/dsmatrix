@@ -109,32 +109,32 @@ app.whenReady().then(() => {
   await page.getByRole('button', { name: '登录并开始初始化' }).click()
   await page.locator('.shell').waitFor()
 
-  // 1. Navigate to #/security and verify hard/soft scope badges
+  // 1. Navigate to #/security and verify cloud & client sections
   await page.locator('aside.sidebar nav a[href="#/security"]').click()
-  await page.getByRole('heading', { name: '安全护栏', exact: true }).waitFor()
-  await page.getByText('服务端网关硬管控', { exact: true }).waitFor()
-  await page.getByText('本机软护栏', { exact: true }).waitFor()
+  await page.getByRole('heading', { name: '安全防护', exact: true }).waitFor()
+  await page.getByText('云端防泄漏（网关检测）', { exact: true }).waitFor()
+  await page.getByText('客户端默认安全规则', { exact: true }).waitFor()
 
   // 2. Live DLP sample simulator
-  const simTextarea = page.getByPlaceholder('粘贴测试文本（如模拟密钥或连接串）以预览命中规则与加盐 HMAC 脱敏占位符，不会写入审计日志')
+  const simTextarea = page.getByPlaceholder('粘贴测试文本（如模拟密钥或连接串）以预览命中规则与脱敏结果，不会写入审计日志')
   await simTextarea.fill('AWS_ACCESS_KEY_ID=AKIAIOSFODNN7LIVEKEY')
   await page.getByRole('button', { name: '模拟扫描测试' }).click()
   await page.getByText(/命中 1 处敏感信息/).waitFor()
   await page.getByText(/\[REDACTED:aws-access-key:[0-9a-f]{8}\]/).waitFor()
 
-  // 3. Toggle Gateway DLP on, set mode to 自动脱敏, switch default client profile tier to 严格, save and verify persistence across reload
-  const gwEnableSwitch = page.getByRole('switch', { name: '启用服务端网关硬 DLP' })
+  // 3. Toggle Cloud DLP on, set mode to 自动脱敏, switch default protection level to 严格, save and verify persistence across reload
+  const gwEnableSwitch = page.getByRole('switch', { name: '启用云端防泄漏' })
   assert.equal(await gwEnableSwitch.getAttribute('aria-checked'), 'false')
   await gwEnableSwitch.click()
-  await page.getByRole('group', { name: '默认处置模式' }).getByRole('button', { name: '自动脱敏' }).click()
-  await page.getByRole('group', { name: '默认安全档位' }).getByRole('button', { name: '严格' }).click()
+  await page.getByRole('group', { name: '默认处置方式' }).getByRole('button', { name: '自动脱敏' }).click()
+  await page.getByRole('group', { name: '默认防护级别' }).getByRole('button', { name: '严格' }).click()
   assert.equal(
-    await page.getByRole('switch', { name: '禁止完全访问权限预设' }).getAttribute('aria-checked'),
+    await page.getByRole('switch', { name: '禁止跳过安全确认' }).getAttribute('aria-checked'),
     'true',
     'switching profile tier to strict must sync disallowDangerFullAccess switch',
   )
   assert.equal(
-    await page.getByRole('group', { name: '端侧 DLP 处置动作' }).getByRole('button', { name: '阻断请求' }).getAttribute('aria-pressed'),
+    await page.getByRole('group', { name: '客户端输出处置方式' }).getByRole('button', { name: '直接拦截' }).getAttribute('aria-pressed'),
     'true',
     'switching profile tier to strict must sync client DLP action to block',
   )
@@ -142,35 +142,35 @@ app.whenReady().then(() => {
   await page.getByText('安全策略已保存并生效').waitFor()
 
   await page.reload()
-  await page.getByRole('heading', { name: '安全护栏', exact: true }).waitFor()
+  await page.getByRole('heading', { name: '安全防护', exact: true }).waitFor()
   assert.equal(
-    await page.getByRole('switch', { name: '启用服务端网关硬 DLP' }).getAttribute('aria-checked'),
+    await page.getByRole('switch', { name: '启用云端防泄漏' }).getAttribute('aria-checked'),
     'true',
     'Gateway DLP toggle must persist across reload',
   )
   assert.equal(
-    await page.getByRole('group', { name: '默认处置模式' }).getByRole('button', { name: '自动脱敏' }).getAttribute('aria-pressed'),
+    await page.getByRole('group', { name: '默认处置方式' }).getByRole('button', { name: '自动脱敏' }).getAttribute('aria-pressed'),
     'true',
     'Gateway DLP mode must persist across reload',
   )
   assert.equal(
-    await page.getByRole('group', { name: '默认安全档位' }).getByRole('button', { name: '严格' }).getAttribute('aria-pressed'),
+    await page.getByRole('group', { name: '默认防护级别' }).getByRole('button', { name: '严格' }).getAttribute('aria-pressed'),
     'true',
     'Default security profile tier must persist across reload',
   )
   assert.equal(
-    await page.getByRole('switch', { name: '禁止完全访问权限预设' }).getAttribute('aria-checked'),
+    await page.getByRole('switch', { name: '禁止跳过安全确认' }).getAttribute('aria-checked'),
     'true',
     'Strict tier disallowDangerFullAccess must persist across reload',
   )
   assert.equal(
-    await page.getByRole('group', { name: '端侧 DLP 处置动作' }).getByRole('button', { name: '阻断请求' }).getAttribute('aria-pressed'),
+    await page.getByRole('group', { name: '客户端输出处置方式' }).getByRole('button', { name: '直接拦截' }).getAttribute('aria-pressed'),
     'true',
     'Strict tier client DLP action must persist across reload',
   )
 
   // 4. Effective member policy inspector
-  await page.getByRole('button', { name: '查询生效策略' }).click()
+  await page.getByRole('button', { name: '查询生效规则' }).click()
   await page.getByText('生效来源层级', { exact: true }).waitFor()
 
   // 5. Profile editor quick templates & offline Python warning callout
@@ -214,24 +214,24 @@ app.whenReady().then(() => {
     await page.evaluate(() => { location.hash = '#/security' })
     await page.reload()
     await page.locator('.shell').waitFor()
-    await page.getByRole('heading', { name: '安全护栏', exact: true }).waitFor()
+    await page.getByRole('heading', { name: '安全防护', exact: true }).waitFor()
   }
 
   // sysadmin: read-only
   await signInAs('sys@sec.example')
   await page.getByText('当前角色仅可只读查看安全策略与统计；修改策略或轮换密钥需由安全保密管理员执行。').waitFor()
-  assert.equal(await page.getByRole('switch', { name: '启用服务端网关硬 DLP' }).isDisabled(), true, 'sysadmin cannot toggle gateway DLP')
+  assert.equal(await page.getByRole('switch', { name: '启用云端防泄漏' }).isDisabled(), true, 'sysadmin cannot toggle gateway DLP')
   assert.equal(await page.getByRole('button', { name: '轮换脱敏指纹密钥' }).count(), 0, 'sysadmin cannot see rotate key button')
 
   // auditor: read-only + sees 7-day DLP stats panel
   await signInAs('aud@sec.example')
   await page.getByText('当前角色仅可只读查看安全策略与统计；修改策略或轮换密钥需由安全保密管理员执行。').waitFor()
   await page.getByText('近 7 天网关防泄漏命中统计', { exact: true }).waitFor()
-  assert.equal(await page.getByRole('switch', { name: '启用服务端网关硬 DLP' }).isDisabled(), true, 'auditor cannot toggle gateway DLP')
+  assert.equal(await page.getByRole('switch', { name: '启用云端防泄漏' }).isDisabled(), true, 'auditor cannot toggle gateway DLP')
 
   // secadmin: full edit + rotate key button visible
   await signInAs('sec@sec.example')
-  assert.equal(await page.getByRole('switch', { name: '启用服务端网关硬 DLP' }).isDisabled(), false, 'secadmin can toggle gateway DLP')
+  assert.equal(await page.getByRole('switch', { name: '启用云端防泄漏' }).isDisabled(), false, 'secadmin can toggle gateway DLP')
   await page.getByRole('button', { name: '轮换脱敏指纹密钥' }).waitFor()
 
   assert.equal(pageErrors.length, 0, `unexpected browser page errors: ${pageErrors.map(e => e.message).join('; ')}`)

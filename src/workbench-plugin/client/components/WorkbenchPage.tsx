@@ -1,15 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { describeAgentRuntime } from '../shared/agent-runtime-copy.ts'
-import type { WorkbenchTabId } from '../bridge.ts'
+import {
+  isSettingsSectionTab,
+  resolveSettingsSectionFromTab,
+  type CapabilitiesSubTab,
+  type SettingsSectionId,
+  type WorkbenchTabId,
+} from '../bridge.ts'
 import { PinIcon, type UseWorkbenchHook } from '../icons.tsx'
 import type { CompanyMcpItem, CompanyPluginItemView, CompanySkillItem, DesktopBridge, TranslateFn, WorkbenchKnowledgeActions } from '../types.ts'
-import { EnterpriseClientSettingsTab, PersonalDesktopPage } from './DesktopSettingsTab.tsx'
+import { CapabilitiesTab } from './CapabilitiesTab.tsx'
+import { EnterpriseClientSettingsTab, PersonalDesktopPage, WorkbenchFooter } from './DesktopSettingsTab.tsx'
 import { KnowledgeTab } from './KnowledgeTab.tsx'
-import { McpsTab } from './McpsTab.tsx'
 import { OverviewTab } from './OverviewTab.tsx'
-import { isPluginActionRequired, PluginsTab } from './PluginsTab.tsx'
-import { QuotasTab } from './QuotasTab.tsx'
-import { SkillsTab } from './SkillsTab.tsx'
+import { isPluginActionRequired } from './PluginsTab.tsx'
 
 const NOOP_REFRESH_PLUGINS = async (): Promise<void> => {}
 const UNSUPPORTED_INSTALL_PLUGIN = async () => ({ installed: false, error: 'Unsupported' })
@@ -21,6 +25,9 @@ export interface WorkbenchPageProps {
   t: TranslateFn
   isChinese: () => boolean
   onSelectTab: (tab: WorkbenchTabId) => void
+  onSelectSettingsSection?: (section: SettingsSectionId) => void
+  onSelectCapabilitiesSubTab?: (subTab: CapabilitiesSubTab) => void
+  onClearQuotaHighlight?: (epoch?: number) => void
   onRefreshStatus: () => Promise<void>
   onRepinToSidebar: () => void
   onLoadSkills: () => Promise<void>
@@ -48,6 +55,9 @@ export function WorkbenchPage({
   t,
   isChinese,
   onSelectTab,
+  onSelectSettingsSection,
+  onSelectCapabilitiesSubTab,
+  onClearQuotaHighlight,
   onRefreshStatus,
   onRepinToSidebar,
   onLoadSkills,
@@ -70,6 +80,9 @@ export function WorkbenchPage({
   bridge,
 }: WorkbenchPageProps) {
   const activeTab = useWorkbench(s => s.activeTab)
+  const settingsSection = useWorkbench(s => s.settingsSection)
+  const capabilitiesSubTab = useWorkbench(s => s.capabilitiesSubTab)
+  const quotaHighlightEpoch = useWorkbench(s => s.quotaHighlightEpoch)
   const status = useWorkbench(s => s.status)
   const statusError = useWorkbench(s => s.statusError)
   const sidebarPinned = useWorkbench(s => s.sidebarPinned)
@@ -87,7 +100,6 @@ export function WorkbenchPage({
   const pluginsLoading = useWorkbench(s => s.pluginsLoading)
   const pluginsError = useWorkbench(s => s.pluginsError)
   const quotas = useWorkbench(s => s.quotas)
-  const quotasLoaded = useWorkbench(s => s.quotasLoaded)
   const quotasLoading = useWorkbench(s => s.quotasLoading)
   const quotasError = useWorkbench(s => s.quotasError)
   const quotasTimeZone = useWorkbench(s => s.quotasTimeZone)
@@ -98,17 +110,9 @@ export function WorkbenchPage({
   const knowledgeSyncing = useWorkbench(s => s.knowledgeSyncing)
   const knowledgeAuthError = useWorkbench(s => s.knowledgeAuthError)
   const knowledgeSpaces = useWorkbench(s => s.knowledgeSpaces)
-  const state = {
-    activeTab, status, statusError, sidebarPinned,
-    skills, skillsLoaded, skillsLoading, skillsError, skillSubmissions,
-    mcps, mcpsLoaded, mcpsLoading, mcpsError,
-    plugins, pluginsLoaded, pluginsLoading, pluginsError,
-    quotas, quotasLoaded, quotasLoading, quotasError, quotasTimeZone,
-    account, accountLoading, accountError,
-    knowledgeAvailable, knowledgeSyncing, knowledgeAuthError, knowledgeSpaces,
-  }
+
   const chinese = isChinese()
-  const [busyAction, setBusyAction] = useState<'sync' | 'diagnostics' | 'use-personal' | 'sign-out' | 'sign-out-confirmed' | null>(null)
+  const [busyAction, setBusyAction] = useState<'sync' | 'use-personal' | 'sign-out' | 'sign-out-confirmed' | null>(null)
   const [banner, setBanner] = useState<{ text: string; isError: boolean } | null>(null)
   const mountedRef = useRef(true)
   const syncTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -124,11 +128,11 @@ export function WorkbenchPage({
   }, [])
   const onLoadQuotasRef = useRef<(() => Promise<void>) | null>(onLoadQuotas)
   onLoadQuotasRef.current = onLoadQuotas
-  const activeTabRef = useRef<WorkbenchTabId>(state.activeTab)
-  activeTabRef.current = state.activeTab
+  const activeTabRef = useRef<WorkbenchTabId>(activeTab)
+  activeTabRef.current = activeTab
 
-  const entMode = state.status?.enterprise?.mode
-  const entUser = state.status?.enterprise?.user
+  const entMode = status?.enterprise?.mode
+  const entUser = status?.enterprise?.user
   useEffect(() => {
     if (entMode !== 'server' || entUser === undefined) return
     if (activeTabRef.current === 'overview' || activeTabRef.current === 'quotas') {
@@ -142,7 +146,7 @@ export function WorkbenchPage({
     return res
   }, [onEnterpriseAction, onRefreshStatus])
 
-  const handleAction = useCallback(async (action: 'sync' | 'diagnostics' | 'use-personal' | 'sign-out' | 'sign-out-confirmed'): Promise<void> => {
+  const handleAction = useCallback(async (action: 'sync' | 'use-personal' | 'sign-out' | 'sign-out-confirmed'): Promise<void> => {
     if (busyAction !== null) return
     setBusyAction(action)
     if (action === 'sync') setBanner({ text: t('wb.syncing'), isError: false })
@@ -173,11 +177,11 @@ export function WorkbenchPage({
             ...(res.error !== undefined ? { error: res.error } : {}),
             ...(kbRes !== undefined && !kbRes.ok ? { kbError: kbRes.error ?? t('wb.kb.syncFail') } : {}),
           }
-        })().catch((err: unknown) => {
-          if (timedOut) return { ok: false as const, error: '' }
+        })().catch((err: unknown): { ok: boolean; error?: string; kbError?: string } => {
+          if (timedOut) return { ok: false, error: '' }
           throw err
         })
-        const timeoutPromise = new Promise<{ ok: false; error: string }>((resolve) => {
+        const timeoutPromise = new Promise<{ ok: false; error: string; kbError?: string }>((resolve) => {
           syncTimeoutRef.current = setTimeout(() => {
             timedOut = true
             syncTimeoutRef.current = null
@@ -208,19 +212,11 @@ export function WorkbenchPage({
       }
       const result = await onEnterpriseAction(action)
       if (!mountedRef.current) return
-      if (action === 'diagnostics' && result.cancelled === true) {
-        setBanner(null)
-        return
-      }
       if (!result.ok) {
         setBanner({ text: result.error ?? 'Operation failed', isError: true })
         return
       }
-      if (action === 'diagnostics') {
-        setBanner({ text: t('wb.exportDone'), isError: false })
-      } else {
-        setBanner(null)
-      }
+      setBanner(null)
     } catch (err) {
       if (mountedRef.current) setBanner({ text: err instanceof Error ? err.message : String(err), isError: true })
     } finally {
@@ -244,13 +240,33 @@ export function WorkbenchPage({
     t,
   ])
 
+  const handleSelectSettingsSection = useCallback((section: SettingsSectionId) => {
+    if (onSelectSettingsSection !== undefined) {
+      onSelectSettingsSection(section)
+    } else {
+      onSelectTab(section)
+    }
+  }, [onSelectSettingsSection, onSelectTab])
+
+  const handleOpenAbout = useCallback(() => {
+    handleSelectSettingsSection('updates')
+  }, [handleSelectSettingsSection])
+
+  const handleSelectCapabilitiesSubTab = useCallback((subTab: CapabilitiesSubTab) => {
+    if (onSelectCapabilitiesSubTab !== undefined) {
+      onSelectCapabilitiesSubTab(subTab)
+    } else {
+      onSelectTab(subTab === 'all' ? 'capabilities' : subTab)
+    }
+  }, [onSelectCapabilitiesSubTab, onSelectTab])
+
   if (status === null) {
     return (
       <div className="dsh_wb_page">
         <div className="dsh_wb_scroll">
           <div className="dsh_wb_container">
             <div className="dsh_wb_content">
-              <div className="dsh_wb_empty">{state.statusError ?? 'Loading…'}</div>
+              <div className="dsh_wb_empty">{statusError ?? 'Loading…'}</div>
             </div>
           </div>
         </div>
@@ -265,8 +281,10 @@ export function WorkbenchPage({
         useWorkbench={useWorkbench}
         t={t}
         isChinese={isChinese}
-        activeTab={state.activeTab}
+        activeTab={activeTab}
+        settingsSection={settingsSection}
         onSelectTab={onSelectTab}
+        onSelectSection={handleSelectSettingsSection}
         onRefreshStatus={onRefreshStatus}
         onRepinToSidebar={onRepinToSidebar}
         bridge={bridge}
@@ -274,14 +292,24 @@ export function WorkbenchPage({
     )
   }
 
-  const activeEnterpriseTab: 'overview' | 'skills' | 'mcps' | 'plugins' | 'knowledge' | 'quotas' | 'client' =
-    state.activeTab === 'skills'
-      || state.activeTab === 'mcps'
-      || state.activeTab === 'plugins'
-      || state.activeTab === 'client'
-      || ((state.activeTab === 'knowledge' || state.activeTab === 'quotas') && ent.mode === 'server')
-      ? state.activeTab
-      : 'overview'
+  const activeEnterpriseTab: 'overview' | 'capabilities' | 'knowledge' | 'client' =
+    activeTab === 'capabilities' || activeTab === 'skills' || activeTab === 'mcps' || activeTab === 'plugins'
+      ? 'capabilities'
+      : activeTab === 'knowledge' && ent.mode === 'server'
+        ? 'knowledge'
+        : activeTab === 'client' || isSettingsSectionTab(activeTab)
+          ? 'client'
+          : 'overview'
+
+  const effectiveCapabilitiesSubTab: CapabilitiesSubTab =
+    activeTab === 'skills' || activeTab === 'mcps' || activeTab === 'plugins'
+      ? activeTab
+      : capabilitiesSubTab ?? 'all'
+
+  const effectiveSettingsSection: SettingsSectionId = resolveSettingsSectionFromTab(
+    activeTab,
+    settingsSection ?? 'general',
+  )
 
   const problems = ent.problems ?? []
   const branding = ent.branding
@@ -305,18 +333,16 @@ export function WorkbenchPage({
 
   const runtimeAttention = status.agentRuntime !== undefined
     && describeAgentRuntime(status.agentRuntime, chinese).attention
-  const pluginsList = Array.isArray(state.plugins) ? state.plugins : []
-  const pluginsAttention = pluginsList.some(p => p.lastError !== undefined || isPluginActionRequired(p))
-  const tabs: Array<{ id: WorkbenchTabId; label: string; count?: number; attention?: boolean }> = [
+  const pluginsList = Array.isArray(plugins) ? plugins : []
+  const capabilitiesAttention = pluginsList.some(p => p.lastError !== undefined || isPluginActionRequired(p))
+  const capabilitiesLoaded = skillsLoaded || mcpsLoaded || pluginsLoaded
+  const capabilitiesCount = (skillsLoaded ? skills.length : 0) + (mcpsLoaded ? mcps.length : 0) + (pluginsLoaded ? pluginsList.length : 0)
+
+  const tabs: Array<{ id: 'overview' | 'capabilities' | 'knowledge' | 'client'; label: string; count?: number; attention?: boolean }> = [
     { id: 'overview', label: t('wb.tab.overview') },
-    { id: 'skills', label: t('wb.tab.skills'), count: state.skillsLoaded ? state.skills.length : undefined },
-    { id: 'mcps', label: t('wb.tab.mcps'), count: state.mcpsLoaded ? state.mcps.length : undefined },
-    { id: 'plugins', label: t('wb.tab.plugins'), count: state.pluginsLoaded ? pluginsList.length : undefined, attention: pluginsAttention },
+    { id: 'capabilities', label: t('wb.tab.capabilities'), count: capabilitiesLoaded ? capabilitiesCount : undefined, attention: capabilitiesAttention },
     ...(ent.mode === 'server'
-      ? [{ id: 'knowledge' as const, label: t('wb.tab.knowledge'), count: state.knowledgeAvailable ? state.knowledgeSpaces.length : undefined }]
-      : []),
-    ...(ent.mode === 'server'
-      ? [{ id: 'quotas' as const, label: t('wb.tab.quotas'), count: state.quotasLoaded ? state.quotas.length : undefined }]
+      ? [{ id: 'knowledge' as const, label: t('wb.tab.knowledge'), count: knowledgeAvailable ? knowledgeSpaces.length : undefined }]
       : []),
     { id: 'client', label: t('wb.tab.client'), attention: runtimeAttention },
   ]
@@ -333,17 +359,22 @@ export function WorkbenchPage({
                   <span className="dsh_wb_pillDot" aria-hidden="true" />
                   {pillLabel}
                 </span>
-                {ent.revision !== undefined && <span>{t('wb.rev', { n: ent.revision })}</span>}
                 {ent.user !== undefined && (
                   <>
                     <span className="dsh_wb_metaSep" aria-hidden="true">·</span>
-                    <span>{ent.user}</span>
+                    <button
+                      type="button"
+                      className="dsh_wb_metaLink"
+                      onClick={() => { handleSelectSettingsSection('account') }}
+                    >
+                      {ent.user}
+                    </button>
                   </>
                 )}
               </div>
             </div>
             <div className="dsh_wb_headerActions">
-              {!state.sidebarPinned && (
+              {!sidebarPinned && (
                 <button
                   type="button"
                   className="dsh_wb_btn"
@@ -356,21 +387,13 @@ export function WorkbenchPage({
               {ent.mode === 'server' && (
                 <button
                   type="button"
-                  className="dsh_wb_btn is-primary"
+                  className={`dsh_wb_btn ${activeEnterpriseTab === 'overview' ? 'is-primary' : ''}`}
                   disabled={busyAction !== null}
                   onClick={() => { void handleAction('sync') }}
                 >
                   {busyAction === 'sync' ? t('wb.syncing') : t('wb.syncNow')}
                 </button>
               )}
-              <button
-                type="button"
-                className="dsh_wb_btn"
-                disabled={busyAction !== null}
-                onClick={() => { void handleAction('diagnostics') }}
-              >
-                {t('wb.exportDiag')}
-              </button>
             </div>
           </header>
 
@@ -402,87 +425,65 @@ export function WorkbenchPage({
             {activeEnterpriseTab === 'overview' && (
               <OverviewTab
                 status={status}
-                skills={state.skills}
-                skillsLoaded={state.skillsLoaded}
-                mcps={state.mcps}
-                mcpsLoaded={state.mcpsLoaded}
                 plugins={pluginsList}
-                pluginsLoaded={state.pluginsLoaded}
-                quotas={state.quotas}
-                quotasLoaded={state.quotasLoaded}
-                quotasTimeZone={state.quotasTimeZone}
-                account={state.account}
-                accountLoading={state.accountLoading}
-                accountError={state.accountError}
-                knowledgeAvailable={state.knowledgeAvailable}
-                knowledgeSpaces={state.knowledgeSpaces}
+                quotas={quotas}
+                quotasLoading={quotasLoading}
+                quotasError={quotasError}
+                quotasTimeZone={quotasTimeZone}
+                quotaHighlightEpoch={quotaHighlightEpoch}
+                account={account}
+                accountLoading={accountLoading}
+                accountError={accountError}
                 chinese={chinese}
                 t={t}
                 onSelectTab={onSelectTab}
-                onRevokeDevice={onRevokeDevice}
-                onChangePassword={onChangePassword}
+                onSelectSettingsSection={handleSelectSettingsSection}
+                onRefreshQuotas={onLoadQuotas}
+                onClearQuotaHighlight={onClearQuotaHighlight}
                 bridge={bridge}
               />
             )}
-            {activeEnterpriseTab === 'skills' && (
-              <SkillsTab
+            {activeEnterpriseTab === 'capabilities' && (
+              <CapabilitiesTab
                 mode={ent.mode}
-                skills={state.skills}
-                submissions={state.skillSubmissions}
-                loading={state.skillsLoading}
-                error={state.skillsError}
+                subTab={effectiveCapabilitiesSubTab}
+                onSelectSubTab={handleSelectCapabilitiesSubTab}
+                skills={skills}
+                skillsLoaded={skillsLoaded}
+                skillsLoading={skillsLoading}
+                skillsError={skillsError}
+                skillSubmissions={skillSubmissions}
+                mcps={mcps}
+                mcpsLoaded={mcpsLoaded}
+                mcpsLoading={mcpsLoading}
+                mcpsError={mcpsError}
+                plugins={pluginsList}
+                pluginsLoaded={pluginsLoaded}
+                pluginsLoading={Boolean(pluginsLoading)}
+                pluginsError={pluginsError ?? null}
                 t={t}
-                onRefresh={onLoadSkills}
+                onRefreshSkills={onLoadSkills}
+                onRefreshMcps={onLoadMcps}
+                onRefreshPlugins={onLoadPlugins ?? NOOP_REFRESH_PLUGINS}
                 onToggleSkill={onToggleSkill}
+                onToggleMcp={onToggleMcp}
+                onInstallPlugin={onInstallPlugin ?? UNSUPPORTED_INSTALL_PLUGIN}
+                onRemovePlugin={onRemovePlugin ?? UNSUPPORTED_REMOVE_PLUGIN}
+                onInstallAllPlugins={onInstallAllPlugins ?? UNSUPPORTED_INSTALL_ALL_PLUGINS}
                 onSubmitSkill={onSubmitSkill}
                 onWithdrawSkillSubmission={onWithdrawSkillSubmission}
                 onOpenSkillChat={onOpenSkillChat}
               />
             )}
-            {activeEnterpriseTab === 'mcps' && (
-              <McpsTab
-                mode={ent.mode}
-                mcps={state.mcps}
-                loading={state.mcpsLoading}
-                error={state.mcpsError}
-                t={t}
-                onRefresh={onLoadMcps}
-                onToggleMcp={onToggleMcp}
-              />
-            )}
-            {activeEnterpriseTab === 'plugins' && (
-              <PluginsTab
-                mode={ent.mode}
-                plugins={pluginsList}
-                loading={Boolean(state.pluginsLoading)}
-                error={state.pluginsError ?? null}
-                t={t}
-                onRefresh={onLoadPlugins ?? NOOP_REFRESH_PLUGINS}
-                onInstallPlugin={onInstallPlugin ?? UNSUPPORTED_INSTALL_PLUGIN}
-                onRemovePlugin={onRemovePlugin ?? UNSUPPORTED_REMOVE_PLUGIN}
-                onInstallAllPending={onInstallAllPlugins ?? UNSUPPORTED_INSTALL_ALL_PLUGINS}
-              />
-            )}
             {activeEnterpriseTab === 'knowledge' && ent.mode === 'server' && (
               <KnowledgeTab
-                available={state.knowledgeAvailable}
-                syncing={state.knowledgeSyncing}
-                authError={state.knowledgeAuthError}
-                spaces={state.knowledgeSpaces}
+                available={knowledgeAvailable}
+                syncing={knowledgeSyncing}
+                authError={knowledgeAuthError}
+                spaces={knowledgeSpaces}
                 actions={knowledgeActions}
                 onRefreshEnterprise={handleRefreshEnterprise}
                 t={t}
-              />
-            )}
-            {activeEnterpriseTab === 'quotas' && ent.mode === 'server' && (
-              <QuotasTab
-                quotas={state.quotas}
-                timeZone={state.quotasTimeZone}
-                loading={state.quotasLoading}
-                error={state.quotasError}
-                chinese={chinese}
-                t={t}
-                onRefresh={onLoadQuotas}
               />
             )}
             {activeEnterpriseTab === 'client' && (
@@ -490,13 +491,24 @@ export function WorkbenchPage({
                 useWorkbench={useWorkbench}
                 t={t}
                 isChinese={isChinese}
+                activeSection={effectiveSettingsSection}
+                onSelectSection={handleSelectSettingsSection}
                 onAction={handleAction}
                 onRefreshStatus={onRefreshStatus}
+                onRevokeDevice={onRevokeDevice}
+                onChangePassword={onChangePassword}
                 actionBusy={busyAction !== null}
                 bridge={bridge}
               />
             )}
           </div>
+
+          <WorkbenchFooter
+            version={status.desktopVersion}
+            chinese={chinese}
+            t={t}
+            onOpenAbout={handleOpenAbout}
+          />
         </div>
       </div>
     </div>

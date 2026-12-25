@@ -1436,79 +1436,87 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
             }}
           />
 
-          <div className="dsh_wb_kb_viewBar">
-            <div className="dsh_wb_kb_viewTabs" role="tablist">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={viewMode === 'files' ? 'true' : 'false'}
-                className={`dsh_wb_filterPill ${viewMode === 'files' ? 'is-active' : ''}`}
-                onClick={() => { setViewMode('files') }}
-              >
-                {t('wb.kb.viewMode.files')}
-              </button>
-              {activeCanMaintain && actions?.listSubmissions !== undefined && (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={viewMode === 'reviews' ? 'true' : 'false'}
-                  className={`dsh_wb_filterPill ${viewMode === 'reviews' ? 'is-active' : ''}`}
-                  onClick={() => { setViewMode('reviews') }}
-                >
-                  {t('wb.kb.viewMode.reviews')}
-                </button>
-              )}
-              {actions?.listSubmissions !== undefined && (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={viewMode === 'mine' ? 'true' : 'false'}
-                  className={`dsh_wb_filterPill ${viewMode === 'mine' ? 'is-active' : ''}`}
-                  onClick={() => { setViewMode('mine') }}
-                >
-                  {t('wb.kb.viewMode.mine')}
-                </button>
-              )}
-            </div>
-            {viewMode === 'files' && (
-              <div className="dsh_wb_kb_toolbarBtns">
-                {selectedFolder !== '' && activeIsManager && actions?.setFolderSharers !== undefined && (() => {
-                  const currentSharerCount = sharersCountByFolder.get(normalizeKbPrefix(selectedFolder)) ?? 0
-                  return (
+          {(() => {
+            const hasViewTabs = actions?.listSubmissions !== undefined
+            const hasSharersBtn = selectedFolder !== '' && activeIsManager && actions?.setFolderSharers !== undefined
+            const hasToolbarBtns = viewMode === 'files' && (hasSharersBtn || canCreateInCurrentFolder || canUploadInCurrentFolder)
+            if (!hasViewTabs && !hasToolbarBtns) return null
+            return (
+              <div className="dsh_wb_kb_viewBar">
+                {hasViewTabs ? (
+                  <div className="dsh_wb_kb_viewTabs" role="tablist">
                     <button
                       type="button"
-                      className="dsh_wb_btn"
-                      onClick={() => { void openSharersDialog(selectedFolder) }}
+                      role="tab"
+                      aria-selected={viewMode === 'files' ? 'true' : 'false'}
+                      className={`dsh_wb_filterPill ${viewMode === 'files' ? 'is-active' : ''}`}
+                      onClick={() => { setViewMode('files') }}
                     >
-                      {currentSharerCount > 0 ? t('wb.kb.sharersCount', { n: currentSharerCount }) : t('wb.kb.sharers')}
+                      {t('wb.kb.viewMode.files')}
                     </button>
-                  )
-                })()}
-                {canCreateInCurrentFolder && (
-                  <button
-                    type="button"
-                    className="dsh_wb_btn"
-                    onClick={() => {
-                      setNewFolderName('')
-                      setNewFolderOpen(true)
-                    }}
-                  >
-                    {t('wb.kb.newFolder')}
-                  </button>
-                )}
-                {canUploadInCurrentFolder && (
-                  <button
-                    type="button"
-                    className="dsh_wb_btn is-primary"
-                    disabled={uploading}
-                    onClick={() => { uploadInputRef.current?.click() }}
-                  >
-                    {uploading ? t('wb.kb.uploading') : (uploadCurrentIsDirect ? t('wb.kb.upload') : t('wb.kb.submitUpload'))}
-                  </button>
+                    {activeCanMaintain && (
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={viewMode === 'reviews' ? 'true' : 'false'}
+                        className={`dsh_wb_filterPill ${viewMode === 'reviews' ? 'is-active' : ''}`}
+                        onClick={() => { setViewMode('reviews') }}
+                      >
+                        {t('wb.kb.viewMode.reviews')}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={viewMode === 'mine' ? 'true' : 'false'}
+                      className={`dsh_wb_filterPill ${viewMode === 'mine' ? 'is-active' : ''}`}
+                      onClick={() => { setViewMode('mine') }}
+                    >
+                      {t('wb.kb.viewMode.mine')}
+                    </button>
+                  </div>
+                ) : <div />}
+                {hasToolbarBtns && (
+                  <div className="dsh_wb_kb_toolbarBtns">
+                    {hasSharersBtn && (() => {
+                      const currentSharerCount = sharersCountByFolder.get(normalizeKbPrefix(selectedFolder)) ?? 0
+                      return (
+                        <button
+                          type="button"
+                          className="dsh_wb_btn"
+                          onClick={() => { void openSharersDialog(selectedFolder) }}
+                        >
+                          {currentSharerCount > 0 ? t('wb.kb.sharersCount', { n: currentSharerCount }) : t('wb.kb.sharers')}
+                        </button>
+                      )
+                    })()}
+                    {canCreateInCurrentFolder && (
+                      <button
+                        type="button"
+                        className="dsh_wb_btn"
+                        onClick={() => {
+                          setNewFolderName('')
+                          setNewFolderOpen(true)
+                        }}
+                      >
+                        {t('wb.kb.newFolder')}
+                      </button>
+                    )}
+                    {canUploadInCurrentFolder && (
+                      <button
+                        type="button"
+                        className="dsh_wb_btn is-primary"
+                        disabled={uploading}
+                        onClick={() => { uploadInputRef.current?.click() }}
+                      >
+                        {uploading ? t('wb.kb.uploading') : (uploadCurrentIsDirect ? t('wb.kb.upload') : t('wb.kb.submitUpload'))}
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
-            )}
-          </div>
+            )
+          })()}
 
           {viewMode === 'files' ? (
             <>

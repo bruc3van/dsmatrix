@@ -101,7 +101,7 @@ export async function checkLegacyWorkbench(appDir, tempDir) {
     })
     return application
   }
-  const getSettings = async (application, label = '桌面客户端更新') => {
+  const getSettings = async (application, label = '网络代理') => {
     let page
     for (let attempt = 0; attempt < 100 && !page; attempt++) {
       page = application.windows().find(candidate => candidate.url().startsWith('dsh-app:'))
@@ -126,7 +126,7 @@ export async function checkLegacyWorkbench(appDir, tempDir) {
     await page.getByText('old-addon · 组织已禁用').first().waitFor()
     assert.equal(await sync.count(), 0)
     await page.locator('.dsh_wb_toastActions button').click()
-    assert.equal(new URL(page.url()).hash, '#client')
+    assert.equal(new URL(page.url()).hash, '#general')
     await page.getByRole('button', { name: '知道了' }).click()
     await page.getByText('old-addon · 组织已禁用').first().waitFor({ state: 'hidden' })
     writePendingPluginReinstall(enterprise, ['delayed-addon'])
@@ -169,6 +169,7 @@ export async function checkLegacyWorkbench(appDir, tempDir) {
     assert.equal(readPendingLegacyImport(client), null)
     assert.equal(readFileSync(join(enterprise, 'dsh', 'sessions', 'source'), 'utf8'), '1')
     assert.equal(existsSync(join(client, 'dsh', 'sessions', 'source')), false)
+    await restarted.getByRole('tab', { name: '更新与关于' }).click()
     await restarted.evaluate(() => window.__setTestUpdate({
       phase: 'available',
       currentVersion: '2.0.4',
@@ -192,7 +193,7 @@ export async function checkLegacyWorkbench(appDir, tempDir) {
     application = await launch()
     const personal = await getSettings(application, '个人数据')
     await personal.locator('.dsh_wb_toastActions button').click()
-    assert.equal(new URL(personal.url()).hash, '#connection')
+    assert.equal(new URL(personal.url()).hash, '#general')
     await personal.getByText('personal-addon · 重装失败').first().waitFor()
     await personal.getByRole('button', { name: '同步旧版数据' }).click()
     const dialog = personal.getByRole('dialog')

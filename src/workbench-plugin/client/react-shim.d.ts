@@ -76,6 +76,7 @@ declare namespace React {
     'aria-current'?: string | boolean
     'aria-live'?: 'off' | 'polite' | 'assertive'
     'aria-labelledby'?: string
+    'aria-controls'?: string
     'aria-modal'?: boolean | 'true' | 'false'
   }
   interface ButtonHTMLAttributes<T> extends HTMLAttributes<T> {
@@ -164,7 +165,7 @@ declare namespace JSX {
     button: React.ButtonHTMLAttributes<HTMLButtonElement> & { ref?: React.RefObject<HTMLButtonElement | null> }
     input: React.InputHTMLAttributes<HTMLInputElement>
     textarea: React.TextareaHTMLAttributes<HTMLTextAreaElement>
-    details: React.HTMLAttributes<HTMLDetailsElement> & { open?: boolean }
+    details: React.HTMLAttributes<HTMLDetailsElement> & { open?: boolean; onToggle?: (event: { currentTarget: HTMLDetailsElement }) => void }
     summary: React.HTMLAttributes<HTMLElement>
     img: React.HTMLAttributes<HTMLImageElement> & { src?: string; alt?: string; width?: number | string; height?: number | string }
     dl: React.HTMLAttributes<HTMLDListElement>
@@ -181,6 +182,7 @@ declare namespace JSX {
 
 declare module 'react' {
   export type ReactNode = React.ReactNode
+  export type KeyboardEvent<T = Element> = React.KeyboardEvent<T>
   export function useState<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void]
   export function useEffect(effect: () => void | (() => void), deps?: readonly unknown[]): void
   export function useMemo<T>(factory: () => T, deps: readonly unknown[]): T

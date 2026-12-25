@@ -10,6 +10,8 @@ export interface McpsTabProps {
   loading: boolean
   error: string | null
   t: TranslateFn
+  embedded?: boolean
+  externalQuery?: string
   onRefresh: () => Promise<void>
   onToggleMcp: (mcp: CompanyMcpItem, installed: boolean) => Promise<{ saved: boolean; synced?: boolean; error?: string }>
 }
@@ -20,10 +22,13 @@ export function McpsTab({
   loading,
   error,
   t,
+  embedded = false,
+  externalQuery,
   onRefresh,
   onToggleMcp,
 }: McpsTabProps) {
-  const [query, setQuery] = useState('')
+  const [localQuery, setLocalQuery] = useState('')
+  const query = externalQuery ?? localQuery
   const [filter, setFilter] = useState<McpFilter>('all')
   const [busyId, setBusyId] = useState<string | null>(null)
   const [feedback, setFeedback] = useState<{ text: string; isError: boolean } | null>(null)
@@ -67,47 +72,55 @@ export function McpsTab({
 
   return (
     <div className="dsh_wb_inner">
-      {mode === 'file' && (
+      {!embedded && mode === 'file' && (
         <div className="dsh_wb_notice">{t('wb.mcps.fileModeNote')}</div>
       )}
       <div className="dsh_wb_toolbar">
-        <div className="dsh_wb_searchWrap">
-          <span className="dsh_wb_searchIcon"><SearchIcon /></span>
-          <input
-            type="search"
-            className="dsh_wb_input has-icon"
-            value={query}
-            placeholder={t('wb.searchPlaceholder')}
-            onChange={(event) => { setQuery(event.target.value) }}
-          />
+        <div className="dsh_wb_toolbarLeft">
+          {!embedded && (
+            <div className="dsh_wb_searchWrap">
+              <span className="dsh_wb_searchIcon"><SearchIcon /></span>
+              <input
+                type="search"
+                className="dsh_wb_input has-icon"
+                value={query}
+                placeholder={t('wb.searchPlaceholder')}
+                onChange={(event) => { setLocalQuery(event.target.value) }}
+              />
+            </div>
+          )}
+          <div className="dsh_wb_filters">
+            {([
+              ['all', 'wb.filter.all'],
+              ...(!readOnly && hasProfileMcps ? [['profile', 'wb.filter.profile'] as const] : []),
+              ['stdio', 'wb.filter.stdio'],
+              ['streamable-http', 'wb.filter.http'],
+              ...(!readOnly ? [['enabled', 'wb.filter.enabled'] as const] : []),
+            ] as const).map(([key, labelKey]) => (
+              <button
+                key={key}
+                type="button"
+                aria-pressed={filter === key ? 'true' : 'false'}
+                className={`dsh_wb_filterPill ${filter === key ? 'is-active' : ''}`}
+                onClick={() => { setFilter(key) }}
+              >
+                {t(labelKey)}
+              </button>
+            ))}
+          </div>
         </div>
-        <div className="dsh_wb_filters">
-          {([
-            ['all', 'wb.filter.all'],
-            ...(!readOnly && hasProfileMcps ? [['profile', 'wb.filter.profile'] as const] : []),
-            ['stdio', 'wb.filter.stdio'],
-            ['streamable-http', 'wb.filter.http'],
-            ...(!readOnly ? [['enabled', 'wb.filter.enabled'] as const] : []),
-          ] as const).map(([key, labelKey]) => (
+        {!embedded && (
+          <div className="dsh_wb_toolbarActions">
             <button
-              key={key}
               type="button"
-              aria-pressed={filter === key ? 'true' : 'false'}
-              className={`dsh_wb_filterPill ${filter === key ? 'is-active' : ''}`}
-              onClick={() => { setFilter(key) }}
+              className="dsh_wb_btn"
+              disabled={loading}
+              onClick={() => { void onRefresh() }}
             >
-              {t(labelKey)}
+              {t('wb.refresh')}
             </button>
-          ))}
-          <button
-            type="button"
-            className="dsh_wb_btn"
-            disabled={loading}
-            onClick={() => { void onRefresh() }}
-          >
-            {t('wb.refresh')}
-          </button>
-        </div>
+          </div>
+        )}
       </div>
 
       {error !== null && <div className="dsh_wb_notice is-err" role="alert">{error}</div>}
@@ -158,7 +171,7 @@ export function McpsTab({
                       )}
                       <button
                         type="button"
-                        className={`dsh_wb_btn ${mcp.installed ? 'is-danger' : 'is-primary'}`}
+                        className={`dsh_wb_btn ${mcp.installed ? 'is-danger' : ''}`}
                         disabled={busy || busyId !== null}
                         onClick={() => { void handleToggle(mcp, !mcp.installed) }}
                       >

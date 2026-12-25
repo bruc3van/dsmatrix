@@ -174,7 +174,7 @@ export async function render(ctx) {
     const res = await api('GET', '/admin/api/audit/verify', undefined, { timeoutMs: 120_000 })
     integrity.replaceChildren(res.ok
       ? badge(tf('校验通过：共 {n} 条记录，链路完整', { n: res.events }), 'ok')
-      : badge(tf('校验失败：第 {n} 条起哈希链异常', { n: res.brokenAt }), 'bad'))
+      : badge(tf('完整性校验失败：第 {n} 条记录起数据异常', { n: res.brokenAt }), 'bad'))
   }) })
   const runAuditExport = (btn, format, filename) => {
     void busy(btn, async () => {
@@ -188,7 +188,7 @@ export async function render(ctx) {
   const exportCsvBtn = button(t('导出 CSV'), { iconName: 'download', onclick: () => {
     runAuditExport(exportCsvBtn, 'csv', 'audit-log.csv')
   } })
-  const exportJsonBtn = button(t('导出 JSON（含哈希链）'), { iconName: 'download', onclick: () => {
+  const exportJsonBtn = button(t('导出 JSON（含防篡改校验）'), { iconName: 'download', onclick: () => {
     runAuditExport(exportJsonBtn, 'json', 'audit-log.json')
   } })
 
@@ -210,7 +210,7 @@ export async function render(ctx) {
     const items = [
       ['all', t('全部事件')],
       ['risk', t('高危与异常')],
-      ['denied', t('端侧工具拦截')],
+      ['denied', t('工具调用拦截')],
     ]
     presetHost.replaceChildren(...items.map(([id, label]) => h('button', {
       type: 'button',

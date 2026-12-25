@@ -1,6 +1,8 @@
-import { t } from './i18n.js'
+import { lang, t } from './i18n.js'
 import { api } from './api.js'
-import { busy, button, field, h, icon, orgDisplayName, pageHead, panel, setFieldError, toast } from './ui.js'
+import { busy, button, callout, field, h, icon, orgDisplayName, pageHead, panel, setFieldError, toast } from './ui.js'
+
+const LICENSE_URL = () => 'https://github.com/bruc3van/dsmatrix/blob/main/' + (lang === 'zh' ? 'LICENSE.zh.md' : 'LICENSE')
 
 const SAFE_RASTER_DATA_URL = /^data:image\/(?:png|webp|jpeg);base64,[A-Za-z0-9+/]+=*$/
 const MAX_LOGO_DATA_URL_LENGTH = 65_536
@@ -326,6 +328,14 @@ export async function render(ctx) {
     title: t('客户端品牌白标'),
     description: t('自定义客户端侧边栏品牌名称、Logo 与企业工作台入口名称；保存后在线设备将自动同步'),
     body: [
+      callout('info', [
+        t('上方「组织名称」免费开放商用；下方应用品牌名称、工作台导航名称与品牌 Logo 替换可在短期内部评估与汇报演示中预览体验，正式上线或面向员工分发使用品牌白标须先取得商业授权。'),
+        ' ',
+        h('a', { href: LICENSE_URL(), target: '_blank', rel: 'noreferrer' }, t('查看许可证')),
+        ' · ',
+        t('授权咨询：'),
+        h('a', { href: 'mailto:brucevan@foxmail.com' }, 'brucevan@foxmail.com'),
+      ]),
       field(t('应用品牌名称'), appNameInput, t('替换客户端左上角侧边栏及窗口标题中的品牌名称（最多 60 个字符）')),
       field(t('工作台导航名称'), workbenchTitleInput, t('客户端左侧工作台导航入口的名称（最多 40 个字符）')),
       field(

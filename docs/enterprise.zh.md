@@ -307,7 +307,7 @@ docker compose -f deploy/docker-compose.yml exec server node src/main.ts recover
 - **三种下发方式与单源互通**：
   - 「按场景包下发」：保存在 Skill 库中，供各场景包通过 `spec.skillLibrary` 引用挂载；在 Skill 库改一次，所有引用它的场景包都会同步生效。场景包内原有的内嵌 Skill 也可一键「转入 Skill 库」。
   - 「全员下发」：每位员工的电脑都会装上，员工不能移除。
-  - 「员工自选」：员工在客户端「设置 → 公司 Skill」或「企业工作台 → 公司 Skill 库」里自己安装或移除，几秒内生效；控制台能看到谁装了。
+  - 「员工自选」：员工在客户端「企业工作台 → 能力中心 → Skill」里自己安装或移除，几秒内生效；控制台能看到谁装了。
 - 改了文件，版本号加一，员工电脑在下次同步时更新。场景包里若另行保存了同名内嵌 Skill，则以场景包里的内嵌副本为准。
 
 上架、下架、禁用、改 Skill、员工安装或移除 Skill，都记入审计日志。
@@ -359,7 +359,7 @@ docker compose -f deploy/docker-compose.yml exec server node src/main.ts recover
 - **定位说明（软管控）**：强制内置用于保证团队 Python 与依赖版本一致；运行时解压在用户自己的数据目录下，与 ADR-0004 一致，属于软管控而非安全边界。
 - **自定义分发与离线覆盖（A / B 渠道）**：
   - **MDM 推送（A）**：把运行时 zip 放到系统托管目录的 `runtimes/` 子目录下（Windows：`%ProgramData%\DSMatrix\runtimes\`；macOS：`/Library/Application Support/DSMatrix/runtimes/`）。系统目录里的包必须带官方发布签名，或匹配期望状态里固定的 `sha256`。
-  - **内网地址下载与控制台托管（B）**：在控制台场景包「高级与历史 → 智能体环境」或 `managed.json` 的 `agentRuntime.packages` 中为 `win-x64` / `mac-arm64` 固定 `sha256` 并填写内网 `url`（支持 HTTP/HTTPS，下载不带凭据），客户端走系统代理和证书库下载校验。服务端模式下也可以直接在该面板上传运行时 zip 由管理服务端托管（存储目录由 `DSMATRIX_RUNTIME_PACKS_DIR` 指定，默认随 `DATABASE_URL` SQLite 文件旁边的 `runtime-packs/` 或 `./data/runtime-packs/`；单包上限由 `DSMATRIX_RUNTIME_PACK_MAX_MB` 配置，默认 512 MB），并一键填入下载地址。固定了 `sha256` 的企业自建包可以不带官方发布签名；只有企业固定哈希但低于客户端最低允许版本时仍允许导入（界面、日志和控制台均会提示）。
+  - **内网地址下载与控制台托管（B）**：在控制台场景包「高级与历史 → 运行环境」或 `managed.json` 的 `agentRuntime.packages` 中为 `win-x64` / `mac-arm64` 固定 `sha256` 并填写内网 `url`（支持 HTTP/HTTPS，下载不带凭据），客户端走系统代理和证书库下载校验。服务端模式下也可以直接在该面板上传运行时 zip 由管理服务端托管（存储目录由 `DSMATRIX_RUNTIME_PACKS_DIR` 指定，默认随 `DATABASE_URL` SQLite 文件旁边的 `runtime-packs/` 或 `./data/runtime-packs/`；单包上限由 `DSMATRIX_RUNTIME_PACK_MAX_MB` 配置，默认 512 MB），并一键填入下载地址。固定了 `sha256` 的企业自建包可以不带官方发布签名；只有企业固定哈希但低于客户端最低允许版本时仍允许导入（界面、日志和控制台均会提示）。
 - **加固部署（可选，防篡改与系统目录直连）**：IT 将解压校验后的运行时目录放到 `<systemManagedDir>/runtimes/agent/<version>/` 并设为仅管理员可写（普通用户只读），且清单带官方签名或匹配期望状态固定哈希时，客户端验证后直接通过 `current` 指向该目录、不复制到用户数据目录。若当前用户可写该目录则自动忽略并按普通 A 渠道处理；若启动核对发现异常则立即停用并上报控制台，不自动修复。
 - **设备状态上报与白名单核对**：服务端模式下客户端随状态报告向控制台上报每台设备的 Agent Python 运行时状态、版本、信任来源、部署方式（用户目录 / 加固部署）及完整性异常，可在「设备与接入」页面查看。运行时包根目录带有 `runtime.json`（含全量文件的大小与 SHA-256），每次发布附带 CycloneDX SBOM（`*.sbom.cdx.json`）及 GitHub 构建证明，可用 `gh attestation verify` 核对。
 

@@ -191,10 +191,10 @@ export function describeAgentRuntime(a: AgentRuntimeDiagnosticsView, chinese: bo
     pythonDetail = a.bundledVersion ?? ''
   } else if (py.kind === 'placeholder') {
     pythonTone = 'warn'
-    pythonLabel = chinese ? '只有占位符' : 'Placeholder only'
+    pythonLabel = chinese ? '未安装可用 Python' : 'No usable Python'
     pythonDetail = chinese
-      ? '系统自带占位符不可用，正在或可切换至内置运行时'
-      : 'OS placeholder cannot run scripts; use built-in runtime'
+      ? '当前系统的 python 命令仅指向应用商店引导，建议使用内置环境'
+      : 'The system python command is only a store shortcut; use the built-in runtime'
     attention = true
   } else if (py.kind === 'unsupported') {
     pythonTone = 'neutral'
@@ -279,9 +279,9 @@ export function describeAgentRuntime(a: AgentRuntimeDiagnosticsView, chinese: bo
     : (chinese ? '暂无内置版本信息' : 'No built-in pack metadata')
 
   const trustParts: string[] = []
-  if (a.trust === 'official-signed') trustParts.push(chinese ? '官方签名' : 'Official signed')
-  else if (a.trust === 'org-pinned') trustParts.push(chinese ? '组织指定' : 'Organisation pinned')
-  if (a.hardened === true) trustParts.push(chinese ? '加固部署（只读系统目录）' : 'Hardened (read-only system dir)')
+  if (a.trust === 'official-signed') trustParts.push(chinese ? '官方内置' : 'Official built-in')
+  else if (a.trust === 'org-pinned') trustParts.push(chinese ? '公司指定' : 'Company specified')
+  if (a.hardened === true) trustParts.push(chinese ? '由管理员锁定' : 'Locked by admin')
   const trustLabel = trustParts.join(' · ')
 
   const badgeText = a.enterpriseActive ? (chinese ? '由组织管理' : 'Managed') : ''
@@ -306,19 +306,19 @@ export function describeAgentRuntime(a: AgentRuntimeDiagnosticsView, chinese: bo
   } else if (a.personalPythonSource === 'bundled') {
     sourceNote = builtinHasOfficeLibs
       ? (chinese
-        ? '内置优先：始终使用客户端离线 Python 3.12 与完整办公库，不依赖本机环境'
-        : 'Prefer built-in: always use the bundled offline Python 3.12 and office libraries')
+        ? '始终使用内置离线 Python 3.12 与完整办公库，不受电脑本机环境影响。'
+        : 'Always use the built-in offline Python 3.12 and office libraries, independent of local Python.')
       : (chinese
-        ? '内置优先：始终使用客户端内置 Python 运行脚本，不依赖本机环境'
-        : 'Prefer built-in: always use the client\'s built-in Python without relying on local Python')
+        ? '始终使用客户端内置 Python 运行脚本，不受电脑本机环境影响。'
+        : 'Always use the client\'s built-in Python without relying on local Python.')
   } else {
     sourceNote = a.managedByUnifiedRuntime === true
       ? (chinese
-        ? '自动：本机有 Python 3.10+ 时优先用本机，否则自动使用内置运行时'
-        : 'Auto: use local Python 3.10+ when available, else use the built-in runtime')
+        ? '优先使用电脑已安装的 Python 3.10+，未安装时自动使用内置环境。'
+        : 'Uses local Python 3.10+ when available, otherwise falls back to the built-in runtime.')
       : (chinese
-        ? '自动：本机有 Python 3.10+ 时优先用本机，否则自动导入内置运行时'
-        : 'Auto: use local Python 3.10+ when available, else auto-import built-in runtime')
+        ? '优先使用电脑已安装的 Python 3.10+，未安装时自动准备内置环境。'
+        : 'Uses local Python 3.10+ when available, otherwise prepares the built-in runtime.')
   }
   const caps = a.capabilities ?? (
     py.kind === 'bundled' && a.officeLibraries === 'ready'
@@ -428,14 +428,14 @@ export function describeAgentRuntime(a: AgentRuntimeDiagnosticsView, chinese: bo
     }
   } else if (py.kind === 'placeholder') {
     heroTone = 'warn'
-    heroTitle = chinese ? '本机只有系统占位符，无法运行 Python' : 'Only an OS Python placeholder was found'
+    heroTitle = chinese ? '本机未安装可用的 Python' : 'No usable Python found on this computer'
     heroSummary = canUseBuiltinSource && !a.enterpriseActive
       ? (chinese
-        ? '无需安装 Python 或 Xcode 命令行工具，客户端内置了离线签名 Python 与办公库，点击即可一键安装。'
-        : 'No need to install Python or Xcode CLT. Install the bundled offline runtime in one click.')
+        ? '无需手动安装 Python 或命令行工具，客户端自带离线 Python 与办公组件，点击即可启用。'
+        : 'No need to install Python manually. Enable the built-in offline Python and office libraries below.')
       : (chinese
-        ? '本机仅检测到系统 Python 占位符，无法运行脚本。请联系 IT 提供离线运行时包，或在本机安装 Python 3.10+。'
-        : 'Only an OS Python placeholder was found and it cannot run scripts. Contact IT for a runtime pack or install Python 3.10+ locally.')
+        ? '当前系统的 python 命令仅指向应用商店引导，无法运行脚本。请联系 IT 提供安装包，或在本机安装 Python 3.10+。'
+        : 'The system python command is only a store shortcut and cannot run scripts. Contact IT or install Python 3.10+ locally.')
     if (canUseBuiltinSource && !a.enterpriseActive) {
       primaryCta = 'install-builtin'
       primaryCtaLabel = chinese ? '一键安装内置运行时' : 'Install Built-in Runtime'

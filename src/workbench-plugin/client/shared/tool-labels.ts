@@ -4,7 +4,7 @@
  */
 export function formatDeniedTools(tools: readonly string[], chinese: boolean): string {
   const map: Record<string, [string, string]> = {
-    bash: ['运行 Bash 命令', 'Run Bash command'],
+    bash: ['运行终端命令', 'Run terminal commands'],
     pwsh: ['PowerShell', 'PowerShell'],
     run_code: ['运行代码', 'Run code'],
     terminal_open: ['终端会话', 'Terminal sessions'],
@@ -16,9 +16,11 @@ export function formatDeniedTools(tools: readonly string[], chinese: boolean): s
     write: ['写入文件', 'Write files'],
     edit: ['编辑文件', 'Edit files'],
     str_replace_editor: ['编辑文件', 'Edit files'],
-    apply_patch: ['应用补丁', 'Apply patch'],
+    apply_patch: ['修改代码文件', 'Modify code files'],
     web_fetch: ['打开网页', 'Fetch web pages'],
     web_search: ['网页搜索', 'Web search'],
+    computer_use: ['操控电脑屏幕', 'Computer control'],
+    browser_use: ['操控浏览器', 'Browser automation'],
     subagent: ['子智能体', 'Subagents'],
     subagent_fork: ['子智能体', 'Subagents'],
     workflow: ['工作流', 'Workflows'],

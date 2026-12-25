@@ -155,7 +155,7 @@ export function EnterpriseStatusFooter({
   }
 
   if (ar !== undefined) {
-    const runtimeTab: WorkbenchTabId = isEnterprise ? 'client' : 'runtime'
+    const runtimeTab: WorkbenchTabId = 'runtime'
     if (isInstallingNow) {
       const model = describeAgentRuntime(ar, chinese)
       const pct = model.progressPercent
@@ -203,7 +203,7 @@ export function EnterpriseStatusFooter({
       title: t('set.legacy.removedTitle'),
       description: removedDetails?.map(entry => entry.name + ' · ' + t('set.legacy.' + entry.reason)).join(', ') ?? removedLegacyPlugins.join(', '),
       actionLabel: t('set.legacy.open'),
-      actionTab: isEnterprise ? 'client' : 'connection',
+      actionTab: 'general',
       dismissible: true,
       onOpen: () => dismissKey(`legacy-removed-plugins:${removedLegacyPlugins.join(',')}`),
       onDismiss: () => {

@@ -192,9 +192,9 @@ export function renderOnboardingHtml(opts: ShellPageOptions): string {
         <div class="card-head"><span class="badge-icon">${USER_SVG}</span><h2>${escapeHtml(h('个人使用', 'Personal use'))}</h2></div>
         <p class="desc">${escapeHtml(h('使用个人账号或 API Key，本地即开即用', 'Start locally with your own account or API key'))}</p>
         <ul>
-          ${item('内置官方 DSH 运行时', 'Bundled official DSH runtime')}
-          ${item('内置离线 Python 与 Word / Excel / PPT / PDF 办公库', 'Offline Python & Word / Excel / PPT / PDF libraries')}
-          ${item('独立个人数据与插件配置，内置 DSH Market Pro', 'Personal data, plugins, and bundled DSH Market Pro')}
+          ${item('打开即用，无需复杂配置', 'Ready to use out of the box')}
+          ${item('自带离线 Python 与 Word、Excel、PPT、PDF 处理能力', 'Built-in offline Python and Word, Excel, PPT, PDF support')}
+          ${item('内置精选插件与工具市场，数据保存在本机', 'Built-in plugin market with local data storage')}
         </ul>
         <div class="card-foot"><button id="personal-btn" class="primary" type="button">${escapeHtml(h('开始个人使用', 'Continue for personal use'))}</button></div>
       </section>
@@ -202,9 +202,9 @@ export function renderOnboardingHtml(opts: ShellPageOptions): string {
         <div class="card-head"><span class="badge-icon">${ORG_SVG}</span><h2>${escapeHtml(h('加入组织', 'Join organisation'))}</h2></div>
         <p class="desc">${escapeHtml(h('输入 IT 提供的组织地址或加入链接，企业账号一键接入', 'Enter the organisation address or join link from IT'))}</p>
         <ul>
-          ${item('自动配置企业模型、工具权限与托管 Python 运行时', 'Managed models, permissions, and Python runtime')}
+          ${item('自动配置公司模型、工具权限与办公环境', 'Managed company models, permissions, and office runtime')}
           ${item('自动同步团队插件、公司 Skill 与 MCP 服务', 'Synced team plugins, company skills, and MCPs')}
-          ${item('与个人数据目录完全隔离，随时可离开', 'Isolated from personal data; leave any time')}
+          ${item('与个人数据完全隔离，随时可退出', 'Isolated from personal data; leave any time')}
         </ul>
         <div class="card-foot">
           <div class="join-form">

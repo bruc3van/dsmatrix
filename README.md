@@ -72,10 +72,10 @@ flowchart LR
 
 ### 1. 原生「企业工作台」与品牌配置
 
-桌面客户端在企业模式下通过官方插件槽位加载侧边栏「企业工作台」，禁用 Computer Use（CUA）扩展，并移除个人 API Key 引导与模型编辑入口：
+桌面客户端在企业模式下通过官方插件槽位加载侧边栏「企业工作台」，提供精简的 4 项一级视图（`概览`、`能力中心`、`知识库`、`客户端设置`），禁用 Computer Use（CUA）扩展，并移除个人 API Key 引导与模型编辑入口：
 
-- **员工自助视图**：展示当前生效的岗位场景包、可用模型、受限工具、本周期额度进度、已登录设备（支持自助移除旧设备）与本地密码修改入口。
-- **企业资源管理**：按来源场景包浏览并订阅公司 Skill、公司 MCP 与公司插件，支持员工向公司 Skill 库投稿待审。
+- **概览与自助管理**：展示已分配方案、可用模型、受限工具、额度概览，以及底部 3 张状态卡片（`安全防护`、`运行环境`、`账号与组织`），支持查看当前安全防护状态、已登录设备（可自助移除旧设备）与本地密码修改。
+- **能力中心与资源管理**：在同一视图内统一搜索、浏览并切换公司 Skill、公司 MCP 与公司插件，支持员工向公司 Skill 库投稿待审。
 - **状态提示与白标同步**：设备处于离线宽限期、配置异常或阻断型额度耗尽时，底部自动显示提示条；管理员在控制台「品牌与个性化」保存组织名称、应用标题、导航名与经安全清洗的 Logo 后，在线客户端无需重启即同步生效。
 
 ![客户端原生企业工作台](docs/images/dsmatrix-workbench.png)
@@ -123,7 +123,10 @@ flowchart LR
 | 模块 | 截图 |
 |---|---|
 | 品牌与个性化 | ![控制台品牌与个性化实时侧边栏预览](docs/images/console-branding.png) |
-| 企业工作台插件页 | ![企业工作台公司插件标签页](docs/images/dsmatrix-workbench-plugins.png) |
+| 企业工作台能力中心 | ![企业工作台统一能力中心（Skill、MCP 与插件）](docs/images/dsmatrix-workbench-plugins.png) |
+| 桌面设置（个人模式） | ![个人模式桌面设置横向分页视图](docs/images/dsmatrix-desktop-settings.png) |
+| 桌面端安全防护 | ![桌面端安全防护与防泄漏设置](docs/images/dsmatrix-security.png) |
+| 控制台安全防护与防泄漏 | ![控制台云端防泄漏与客户端默认安全规则](docs/images/console-security-policy.png) |
 | 19 套预置场景包模板 | ![19 套企业部门与办公 IM 预置场景包模板](docs/images/console-templates.png) |
 | Skill 库与内置办公包 | ![公司 Skill 库与内置办公安全核心包](docs/images/console-skills.png) |
 | 开源预置 Skill 检索导入 | ![从开源预置库检索预览并一键导入 Skill](docs/images/console-preset-skills.png) |
@@ -242,7 +245,7 @@ docker compose up -d --build
 
 > [!NOTE]
 > **从旧版 DSH Desktop Pro（`0.13.x` / `console-v1.x`）升级属于破坏性变更**：DSMatrix 使用独立应用标识、环境变量前缀（`DSMATRIX_*`）与数据目录（`~/.dsmatrix`），与旧版并行安装且不自动覆盖。
-> - **个人用户**：安装 DSMatrix 后，在「桌面设置 → 连接与数据 → 个人数据」执行 **同步旧版数据**，确认无误后再卸载旧版。
+> - **个人用户**：安装 DSMatrix 后，在「桌面设置 → 常规与网络 → 个人数据」执行 **同步旧版数据**，确认无误后再卸载旧版。
 > - **企业部署**：请先备份数据库与 `/data` 卷，按 [企业部署指南 · 存量部署升级](docs/enterprise.zh.md#存量部署升级从旧版-dsh-desktop-pro-迁移至-dsmatrix) 调整环境变量并在服务端容器内运行一次性迁移脚本：
 >   ```bash
 >   docker compose -f deploy/docker-compose.yml run --rm server node src/migrate-legacy.ts

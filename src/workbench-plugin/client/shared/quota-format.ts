@@ -33,7 +33,7 @@ export function formatQuotaRuleLine(quota: QuotaShape, timeZone: string, english
     return String(val) + (english ? ' requests' : ' 次')
   }
 
-  let resetLabel = english ? 'Rolling window' : '滚动窗口'
+  let resetLabel = english ? 'Rolling' : '动态统计'
   if (quota.resetAt !== null) {
     try {
       const date = new Date(quota.resetAt)

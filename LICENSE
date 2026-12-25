@@ -17,9 +17,12 @@ third-party components listed in `NOTICE` remain governed by their own licenses.
    a. Brand, LOGO, and Emblem Replacement: Removing, hiding, or replacing the
       DSMatrix product name, LOGO, icon, or copyright attribution in any
       console, portal, or client interface, or uploading or enabling any custom
-      LOGO, emblem, or white-label branding. Only entering your organization's
-      name in the designated organization-name field is permitted without a
-      commercial license.
+      LOGO, emblem, or white-label branding. Without a commercial license, only
+      entering your organization's name in the designated organization-name
+      field is permitted for production use; configuring white-label branding
+      temporarily for internal evaluation or demonstration is permitted, and a
+      commercial license is required before production deployment or
+      distribution to organization members.
 
    b. Multi-Tenant Service or OEM Resale: Operating a multi-tenant / hosted
       service for external organizations, or rebranding, bundling, or reselling

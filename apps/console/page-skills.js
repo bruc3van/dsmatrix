@@ -114,7 +114,7 @@ export async function renderList(ctx) {
   let openingSubmissionId = null
   const submissionsPanel = tab !== 'submissions' ? null : panel({
     title: t('员工 Skill 投稿'),
-    description: t('员工可在客户端「企业工作台 → 公司 Skill」或对话（/company-skill）中提交脚本型 Skill，审核通过后发布到公司 Skill 库'),
+    description: t('员工可在客户端「企业工作台 → 能力中心 → Skill」或对话（/company-skill）中提交脚本型 Skill，审核通过后发布到公司 Skill 库'),
     body: (submissions ?? []).length === 0
       ? empty({
           iconName: 'book',

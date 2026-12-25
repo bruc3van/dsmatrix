@@ -10,6 +10,8 @@ export interface PluginsTabProps {
   loading: boolean
   error: string | null
   t: TranslateFn
+  embedded?: boolean
+  externalQuery?: string
   onRefresh: () => Promise<void>
   onInstallPlugin: (plugin: CompanyPluginItemView) => Promise<{ installed: boolean; error?: string }>
   onRemovePlugin: (plugin: CompanyPluginItemView) => Promise<{ removed: boolean; error?: string }>
@@ -44,12 +46,15 @@ export function PluginsTab({
   loading,
   error,
   t,
+  embedded = false,
+  externalQuery,
   onRefresh,
   onInstallPlugin,
   onRemovePlugin,
   onInstallAllPending,
 }: PluginsTabProps) {
-  const [query, setQuery] = useState('')
+  const [localQuery, setLocalQuery] = useState('')
+  const query = externalQuery ?? localQuery
   const [filter, setFilter] = useState<PluginFilter>('all')
   const [busyName, setBusyName] = useState<string | null>(null)
   const [batchBusy, setBatchBusy] = useState(false)
@@ -143,38 +148,44 @@ export function PluginsTab({
 
   return (
     <div className="dsh_wb_inner">
-      {mode === 'file' && (
+      {!embedded && mode === 'file' && (
         <div className="dsh_wb_notice">{t('wb.plugins.fileModeNote')}</div>
       )}
       <div className="dsh_wb_toolbar">
-        <div className="dsh_wb_searchWrap">
-          <span className="dsh_wb_searchIcon"><SearchIcon /></span>
-          <input
-            type="search"
-            className="dsh_wb_input has-icon"
-            value={query}
-            placeholder={t('wb.searchPlaceholder')}
-            onChange={(event) => { setQuery(event.target.value) }}
-          />
+        <div className="dsh_wb_toolbarLeft">
+          {!embedded && (
+            <div className="dsh_wb_searchWrap">
+              <span className="dsh_wb_searchIcon"><SearchIcon /></span>
+              <input
+                type="search"
+                className="dsh_wb_input has-icon"
+                value={query}
+                placeholder={t('wb.searchPlaceholder')}
+                onChange={(event) => { setLocalQuery(event.target.value) }}
+              />
+            </div>
+          )}
+          <div className="dsh_wb_filters">
+            {([
+              ['all', 'wb.filter.all'],
+              ['policy', 'wb.plugins.filterPolicy'],
+              ...(hasOptionalPlugins ? [['optional', 'wb.filter.optional'] as const] : []),
+              ['installed', 'wb.filter.installed'],
+              ...(hasPendingOrErrored ? [['pending', 'wb.filter.pending'] as const] : []),
+            ] as const).map(([key, labelKey]) => (
+              <button
+                key={key}
+                type="button"
+                aria-pressed={effectiveFilter === key ? 'true' : 'false'}
+                className={`dsh_wb_filterPill ${effectiveFilter === key ? 'is-active' : ''}`}
+                onClick={() => { setFilter(key) }}
+              >
+                {t(labelKey)}
+              </button>
+            ))}
+          </div>
         </div>
-        <div className="dsh_wb_filters">
-          {([
-            ['all', 'wb.filter.all'],
-            ['policy', 'wb.plugins.filterPolicy'],
-            ...(hasOptionalPlugins ? [['optional', 'wb.filter.optional'] as const] : []),
-            ['installed', 'wb.filter.installed'],
-            ...(hasPendingOrErrored ? [['pending', 'wb.filter.pending'] as const] : []),
-          ] as const).map(([key, labelKey]) => (
-            <button
-              key={key}
-              type="button"
-              aria-pressed={effectiveFilter === key ? 'true' : 'false'}
-              className={`dsh_wb_filterPill ${effectiveFilter === key ? 'is-active' : ''}`}
-              onClick={() => { setFilter(key) }}
-            >
-              {t(labelKey)}
-            </button>
-          ))}
+        <div className="dsh_wb_toolbarActions">
           {pendingPolicyPlugins.length > 0 && (
             <button
               type="button"
@@ -187,14 +198,16 @@ export function PluginsTab({
                 : t('wb.plugins.installAllBtn', { count: pendingPolicyPlugins.length })}
             </button>
           )}
-          <button
-            type="button"
-            className="dsh_wb_btn"
-            disabled={loading || anyBusy}
-            onClick={() => { void onRefresh() }}
-          >
-            {t('wb.refresh')}
-          </button>
+          {!embedded && (
+            <button
+              type="button"
+              className="dsh_wb_btn"
+              disabled={loading || anyBusy}
+              onClick={() => { void onRefresh() }}
+            >
+              {t('wb.refresh')}
+            </button>
+          )}
         </div>
       </div>
 
@@ -236,17 +249,17 @@ export function PluginsTab({
               <section key={plugin.name} className="dsh_wb_card">
                 <div className="dsh_wb_cardHead">
                   <div>
-                    <h3 className="dsh_wb_cardTitle">{plugin.title}</h3>
+                    <h3 className="dsh_wb_cardTitle">
+                      {plugin.title}
+                      {plugin.featured === true && (
+                        <span className="dsh_wb_featuredNote"> · {t('wb.plugins.featured')}</span>
+                      )}
+                    </h3>
                     <div className="dsh_wb_mono">
                       {plugin.name}{plugin.version !== '' ? `@${plugin.version}` : ''}
                     </div>
                   </div>
-                  <div className="dsh_wb_row">
-                    {plugin.featured === true && (
-                      <span className="dsh_wb_badge is-ok">{t('wb.plugins.featured')}</span>
-                    )}
-                    <span className="dsh_wb_badge">{t(policyBadgeKey(plugin.distribution))}</span>
-                  </div>
+                  <span className="dsh_wb_badge">{t(policyBadgeKey(plugin.distribution))}</span>
                 </div>
                 {plugin.description !== undefined && plugin.description !== '' && (
                   <p className="dsh_wb_cardDesc">{plugin.description}</p>
@@ -272,7 +285,7 @@ export function PluginsTab({
                     {!plugin.satisfied && (
                       <button
                         type="button"
-                        className="dsh_wb_btn is-primary"
+                        className="dsh_wb_btn"
                         disabled={loading || busy || anyBusy}
                         onClick={() => { void handleInstall(plugin) }}
                       >

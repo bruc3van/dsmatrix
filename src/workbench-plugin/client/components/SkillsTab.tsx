@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   analyzeSkillPackage,
   buildSkillPackageFromEntries,
@@ -15,6 +15,10 @@ import {
 } from '@dsmatrix/protocol/skill-package'
 import { SearchIcon } from '../icons.tsx'
 import type { CompanySkillItem, CompanySkillSubmissionItem, TranslateFn } from '../types.ts'
+import { filterTabbableElements } from './ConfirmModal.tsx'
+import { Tooltip } from './Tooltip.tsx'
+
+const MODAL_FOCUSABLE_SELECTOR = 'button:not([disabled]), [href], input:not([disabled]):not([tabindex="-1"]):not(.dsh_wb_hiddenInput), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
 
 type SkillFilter = 'all' | 'profile' | 'everyone' | 'optional' | 'installed'
 type SubmitMode = 'edit' | 'zip' | 'folder'
@@ -26,6 +30,8 @@ export interface SkillsTabProps {
   loading: boolean
   error: string | null
   t: TranslateFn
+  embedded?: boolean
+  externalQuery?: string
   onRefresh: () => Promise<void>
   onToggleSkill: (skill: CompanySkillItem, installed: boolean) => Promise<{ saved: boolean; synced?: boolean; error?: string }>
   onSubmitSkill?: (payload: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }) => Promise<{ ok: boolean; error?: string }>
@@ -109,13 +115,16 @@ export function SkillsTab({
   loading,
   error,
   t,
+  embedded = false,
+  externalQuery,
   onRefresh,
   onToggleSkill,
   onSubmitSkill,
   onWithdrawSkillSubmission,
   onOpenSkillChat,
 }: SkillsTabProps) {
-  const [query, setQuery] = useState('')
+  const [localQuery, setLocalQuery] = useState('')
+  const query = externalQuery ?? localQuery
   const [filter, setFilter] = useState<SkillFilter>('all')
   const [busyId, setBusyId] = useState<string | null>(null)
   const [withdrawingId, setWithdrawingId] = useState<string | null>(null)
@@ -129,12 +138,67 @@ export function SkillsTab({
   const [content, setContent] = useState(DEFAULT_SKILL_MD)
   const [note, setNote] = useState('')
   const [submitting, setSubmitting] = useState(false)
+  const [submitError, setSubmitError] = useState<string | null>(null)
   const [importedPkg, setImportedPkg] = useState<BuiltSkillPackage | null>(null)
   const [activeFilePath, setActiveFilePath] = useState('SKILL.md')
   const [pkgFatalError, setPkgFatalError] = useState<string | null>(null)
 
   const zipInputRef = useRef<HTMLInputElement | null>(null)
   const folderInputRef = useRef<HTMLInputElement | null>(null)
+  const modalRef = useRef<HTMLDivElement | null>(null)
+  const skillIdInputRef = useRef<HTMLInputElement | null>(null)
+  const previousFocusRef = useRef<HTMLElement | null>(null)
+
+  useEffect(() => {
+    if (!submitOpen || typeof document === 'undefined') return
+    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    if (skillIdInputRef.current !== null) {
+      skillIdInputRef.current.focus()
+    } else {
+      modalRef.current?.focus()
+    }
+    return () => {
+      const prev = previousFocusRef.current
+      previousFocusRef.current = null
+      prev?.focus()
+    }
+  }, [submitOpen])
+
+  useEffect(() => {
+    if (!submitOpen || typeof window === 'undefined') return
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape' && !submitting) {
+        setSubmitError(null)
+        setSubmitOpen(false)
+        return
+      }
+      if (event.key !== 'Tab' || typeof document === 'undefined') return
+      const container = modalRef.current
+      if (container === null) return
+      const focusables = filterTabbableElements(Array.from(container.querySelectorAll(MODAL_FOCUSABLE_SELECTOR)))
+      if (focusables.length === 0) {
+        event.preventDefault()
+        container.focus()
+        return
+      }
+      const first = focusables[0]
+      const last = focusables[focusables.length - 1]
+      const active = document.activeElement
+      if (event.shiftKey) {
+        if (active === first || !focusables.includes(active as HTMLElement)) {
+          event.preventDefault()
+          last?.focus?.()
+        }
+        return
+      }
+      if (active === last || !focusables.includes(active as HTMLElement)) {
+        event.preventDefault()
+        first?.focus?.()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => { window.removeEventListener('keydown', onKeyDown) }
+  }, [submitOpen, submitting])
 
   const hasProfileSkills = useMemo(() => skills.some(item => item.distribution === 'profile'), [skills])
 
@@ -336,20 +400,20 @@ export function SkillsTab({
     event.preventDefault()
     if (onSubmitSkill === undefined || submitting) return
     if (liveValidation.errors.length > 0) {
-      setFeedback({ text: livePkgError ?? t('wb.skills.submitMissingSkillMd'), isError: true })
+      setSubmitError(livePkgError ?? t('wb.skills.submitMissingSkillMd'))
       return
     }
     const trimmedId = skillId.trim()
     if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(trimmedId)) {
-      setFeedback({ text: t('wb.skills.submitInvalidId'), isError: true })
+      setSubmitError(t('wb.skills.submitInvalidId'))
       return
     }
     if (content.trim() === '' || !Object.hasOwn(effectiveFiles, 'SKILL.md')) {
-      setFeedback({ text: t('wb.skills.submitMissingSkillMd'), isError: true })
+      setSubmitError(t('wb.skills.submitMissingSkillMd'))
       return
     }
     setSubmitting(true)
-    setFeedback(null)
+    setSubmitError(null)
     try {
       const res = await onSubmitSkill({
         skillId: trimmedId,
@@ -369,9 +433,10 @@ export function SkillsTab({
       setPkgFatalError(null)
       setSubmitMode('edit')
       setActiveFilePath('SKILL.md')
+      setSubmitError(null)
       setSubmitOpen(false)
     } catch (err) {
-      setFeedback({ text: err instanceof Error ? err.message : String(err), isError: true })
+      setSubmitError(err instanceof Error ? err.message : String(err))
     } finally {
       setSubmitting(false)
     }
@@ -397,39 +462,45 @@ export function SkillsTab({
 
   return (
     <div className="dsh_wb_inner">
-      {mode === 'file' && (
+      {!embedded && mode === 'file' && (
         <div className="dsh_wb_notice">{t('wb.skills.fileModeNote')}</div>
       )}
 
       <div className="dsh_wb_toolbar">
-        <div className="dsh_wb_searchWrap">
-          <span className="dsh_wb_searchIcon"><SearchIcon /></span>
-          <input
-            type="search"
-            className="dsh_wb_input has-icon"
-            value={query}
-            placeholder={t('wb.searchPlaceholder')}
-            onChange={(event) => { setQuery(event.target.value) }}
-          />
+        <div className="dsh_wb_toolbarLeft">
+          {!embedded && (
+            <div className="dsh_wb_searchWrap">
+              <span className="dsh_wb_searchIcon"><SearchIcon /></span>
+              <input
+                type="search"
+                className="dsh_wb_input has-icon"
+                value={query}
+                placeholder={t('wb.searchPlaceholder')}
+                onChange={(event) => { setLocalQuery(event.target.value) }}
+              />
+            </div>
+          )}
+          <div className="dsh_wb_filters">
+            {!readOnly && ([
+              ['all', 'wb.filter.all'],
+              ...hasProfileSkills ? [['profile', 'wb.filter.profile'] as const] : [],
+              ['everyone', 'wb.filter.everyone'],
+              ['optional', 'wb.filter.optional'],
+              ['installed', 'wb.filter.installed'],
+            ] as const).map(([key, labelKey]) => (
+              <button
+                key={key}
+                type="button"
+                aria-pressed={filter === key ? 'true' : 'false'}
+                className={`dsh_wb_filterPill ${filter === key ? 'is-active' : ''}`}
+                onClick={() => { setFilter(key) }}
+              >
+                {t(labelKey)}
+              </button>
+            ))}
+          </div>
         </div>
-        <div className="dsh_wb_filters">
-          {!readOnly && ([
-            ['all', 'wb.filter.all'],
-            ...hasProfileSkills ? [['profile', 'wb.filter.profile'] as const] : [],
-            ['everyone', 'wb.filter.everyone'],
-            ['optional', 'wb.filter.optional'],
-            ['installed', 'wb.filter.installed'],
-          ] as const).map(([key, labelKey]) => (
-            <button
-              key={key}
-              type="button"
-              aria-pressed={filter === key ? 'true' : 'false'}
-              className={`dsh_wb_filterPill ${filter === key ? 'is-active' : ''}`}
-              onClick={() => { setFilter(key) }}
-            >
-              {t(labelKey)}
-            </button>
-          ))}
+        <div className="dsh_wb_toolbarActions">
           {!readOnly && onOpenSkillChat !== undefined && (
             <button
               type="button"
@@ -443,19 +514,24 @@ export function SkillsTab({
             <button
               type="button"
               className="dsh_wb_btn is-primary"
-              onClick={() => { setSubmitOpen(open => !open) }}
+              onClick={() => {
+                setSubmitError(null)
+                setSubmitOpen(true)
+              }}
             >
               {t('wb.skills.submitBtn')}
             </button>
           )}
-          <button
-            type="button"
-            className="dsh_wb_btn"
-            disabled={loading}
-            onClick={() => { void onRefresh() }}
-          >
-            {t('wb.refresh')}
-          </button>
+          {!embedded && (
+            <button
+              type="button"
+              className="dsh_wb_btn"
+              disabled={loading}
+              onClick={() => { void onRefresh() }}
+            >
+              {t('wb.refresh')}
+            </button>
+          )}
         </div>
       </div>
 
@@ -467,200 +543,265 @@ export function SkillsTab({
       )}
 
       {!readOnly && submitOpen && onSubmitSkill !== undefined && (
-        <section className="dsh_wb_card">
-          <div className="dsh_wb_cardHead">
-            <h3 className="dsh_wb_cardTitle">{t('wb.skills.submitTitle')}</h3>
-            <div className="dsh_wb_skillModeBar" role="tablist">
-              {([
-                ['edit', 'wb.skills.modeEdit'],
-                ['zip', 'wb.skills.modeZip'],
-                ['folder', 'wb.skills.modeFolder'],
-              ] as const).map(([key, labelKey]) => (
+        <div
+          className="dsh_wb_modalBackdrop"
+          role="presentation"
+          onClick={() => {
+            if (!submitting) {
+              setSubmitError(null)
+              setSubmitOpen(false)
+            }
+          }}
+        >
+          <div
+            ref={modalRef}
+            tabIndex={-1}
+            className="dsh_wb_modalCard dsh_wb_skillModal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="dsh-wb-skill-submit-title"
+            onClick={(event) => { event.stopPropagation() }}
+          >
+            <div className="dsh_wb_modalHeader dsh_wb_kb_modalHead">
+              <div className="dsh_wb_kb_modalTitleWrap">
+                <h2 id="dsh-wb-skill-submit-title" className="dsh_wb_modalTitle">{t('wb.skills.submitTitle')}</h2>
+                <div className="dsh_wb_kb_modalSub">{t('wb.skills.submitDesc')}</div>
+              </div>
+              <Tooltip label={t('wb.password.cancelBtn')}>
                 <button
-                  key={key}
                   type="button"
-                  role="tab"
-                  aria-selected={submitMode === key ? 'true' : 'false'}
-                  className={`dsh_wb_filterPill ${submitMode === key ? 'is-active' : ''}`}
-                  onClick={() => { setSubmitMode(key) }}
+                  className="dsh_wb_kb_iconClose"
+                  aria-label={t('wb.password.cancelBtn')}
+                  disabled={submitting}
+                  onClick={() => {
+                    setSubmitError(null)
+                    setSubmitOpen(false)
+                  }}
                 >
-                  {t(labelKey)}
+                  <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" aria-hidden="true">
+                    <path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6" />
+                  </svg>
                 </button>
-              ))}
+              </Tooltip>
             </div>
-          </div>
-          <p className="dsh_wb_cardDesc">{t('wb.skills.submitDesc')}</p>
-
-          <input
-            ref={zipInputRef}
-            type="file"
-            accept=".zip,application/zip"
-            className="dsh_wb_hiddenInput"
-            onChange={(event) => {
-              const file = event.target.files?.[0]
-              event.target.value = ''
-              void handleZipSelected(file)
-            }}
-          />
-          <input
-            ref={folderInputRef}
-            type="file"
-            multiple
-            className="dsh_wb_hiddenInput"
-            {...({ webkitdirectory: '' } as Record<string, string>)}
-            onChange={(event) => {
-              const files = event.target.files
-              void handleFolderSelected(files)
-              event.target.value = ''
-            }}
-          />
-
-          <form onSubmit={(event) => { void handleSubmit(event) }} className="dsh_wb_formStack">
-            {(submitMode === 'zip' || submitMode === 'folder' || importedPkg !== null) && (
-              <div className="dsh_wb_actionRow">
-                {submitMode === 'zip' && (
-                  <button type="button" className="dsh_wb_btn" onClick={() => { zipInputRef.current?.click() }}>
-                    {t('wb.skills.pickZip')}
-                  </button>
-                )}
-                {submitMode === 'folder' && (
-                  <button type="button" className="dsh_wb_btn" onClick={() => { folderInputRef.current?.click() }}>
-                    {t('wb.skills.pickFolder')}
-                  </button>
-                )}
-                {importedPkg !== null && (
-                  <button type="button" className="dsh_wb_btn" onClick={handleClearPackage}>
-                    {t('wb.skills.clearPackage')}
-                  </button>
-                )}
-              </div>
-            )}
-
-            {livePkgError !== null && (
-              <div className="dsh_wb_notice is-err" role="alert">{livePkgError}</div>
-            )}
-
-            {importedPkg !== null && (
-              <div className="dsh_wb_skillPkgMeta">
-                <span className="dsh_wb_badge is-ok">
-                  {t('wb.skills.pkgSummary', {
-                    files: liveValidation.analysis.fileCount,
-                    scripts: liveValidation.analysis.scriptFiles.length,
-                    chars: liveValidation.analysis.totalChars,
-                  })}
-                </span>
-                {importedPkg.ignoredCount > 0 && (
-                  <span>{t('wb.skills.pkgIgnored', { n: importedPkg.ignoredCount })}</span>
-                )}
-                {importedPkg.skippedFiles.length > 0 && (
-                  <span>{t('wb.skills.pkgSkipped', { n: importedPkg.skippedFiles.length })}</span>
-                )}
-              </div>
-            )}
-
-            <div className="dsh_wb_splitGrid">
-              <label className="dsh_wb_fieldCol">
-                <span>{t('wb.skills.submitId')}</span>
-                <input
-                  type="text"
-                  className="dsh_wb_input"
-                  value={skillId}
-                  placeholder={t('wb.skills.submitIdPlaceholder')}
-                  onChange={(event) => { setSkillId(event.target.value) }}
-                  required
-                />
-              </label>
-              <label className="dsh_wb_fieldCol">
-                <span>{t('wb.skills.submitName')}</span>
-                <input
-                  type="text"
-                  className="dsh_wb_input"
-                  value={title}
-                  placeholder={t('wb.skills.submitNamePlaceholder')}
-                  onChange={(event) => { setTitle(event.target.value) }}
-                  required
-                />
-              </label>
-            </div>
-            <label className="dsh_wb_fieldCol">
-              <span>{t('wb.skills.submitSummary')}</span>
-              <input
-                type="text"
-                className="dsh_wb_input"
-                value={description}
-                placeholder={t('wb.skills.submitSummaryPlaceholder')}
-                onChange={(event) => { setDescription(event.target.value) }}
-              />
-            </label>
-
-            {importedPkg !== null && importedFilePaths.length > 0 ? (
-              <div className="dsh_wb_skillFileSplit">
-                <div className="dsh_wb_skillFileList" role="tablist">
-                  {importedFilePaths.map(path => (
+            <form onSubmit={(event) => { void handleSubmit(event) }} className="dsh_wb_skillModalForm">
+              <div className="dsh_wb_modalBody dsh_wb_kb_modalBody">
+                <div className="dsh_wb_skillModeBar" role="tablist">
+                  {([
+                    ['edit', 'wb.skills.modeEdit'],
+                    ['zip', 'wb.skills.modeZip'],
+                    ['folder', 'wb.skills.modeFolder'],
+                  ] as const).map(([key, labelKey]) => (
                     <button
-                      key={path}
+                      key={key}
                       type="button"
                       role="tab"
-                      aria-selected={activeFilePath === path ? 'true' : 'false'}
-                      className={`dsh_wb_skillFileItem ${activeFilePath === path ? 'is-active' : ''}`}
-                      onClick={() => { setActiveFilePath(path) }}
+                      disabled={submitting}
+                      aria-selected={submitMode === key ? 'true' : 'false'}
+                      className={`dsh_wb_filterPill ${submitMode === key ? 'is-active' : ''}`}
+                      onClick={() => { setSubmitMode(key) }}
                     >
-                      <span className="dsh_wb_skillFileName">{path}</span>
-                      {isScriptPath(path) && <span className="dsh_wb_badge">JS/PY</span>}
+                      {t(labelKey)}
                     </button>
                   ))}
                 </div>
-                <div className="dsh_wb_skillFilePreview">
-                  <div className="dsh_wb_skillPkgMeta">
-                    <span className="dsh_wb_mono">{activeFilePath}</span>
-                    {activeFilePath !== 'SKILL.md' && <span>{t('wb.skills.pkgReadOnly')}</span>}
+
+                <input
+                  ref={zipInputRef}
+                  type="file"
+                  accept=".zip,application/zip"
+                  tabIndex={-1}
+                  disabled={submitting}
+                  className="dsh_wb_hiddenInput"
+                  onChange={(event) => {
+                    const file = event.target.files?.[0]
+                    event.target.value = ''
+                    void handleZipSelected(file)
+                  }}
+                />
+                <input
+                  ref={folderInputRef}
+                  type="file"
+                  multiple
+                  tabIndex={-1}
+                  disabled={submitting}
+                  className="dsh_wb_hiddenInput"
+                  {...({ webkitdirectory: '' } as Record<string, string>)}
+                  onChange={(event) => {
+                    const files = event.target.files
+                    void handleFolderSelected(files)
+                    event.target.value = ''
+                  }}
+                />
+
+                <div className="dsh_wb_formStack">
+                {(submitMode === 'zip' || submitMode === 'folder' || importedPkg !== null) && (
+                  <div className="dsh_wb_actionRow">
+                    {submitMode === 'zip' && (
+                      <button type="button" className="dsh_wb_btn" disabled={submitting} onClick={() => { zipInputRef.current?.click() }}>
+                        {t('wb.skills.pickZip')}
+                      </button>
+                    )}
+                    {submitMode === 'folder' && (
+                      <button type="button" className="dsh_wb_btn" disabled={submitting} onClick={() => { folderInputRef.current?.click() }}>
+                        {t('wb.skills.pickFolder')}
+                      </button>
+                    )}
+                    {importedPkg !== null && (
+                      <button type="button" className="dsh_wb_btn" disabled={submitting} onClick={handleClearPackage}>
+                        {t('wb.skills.clearPackage')}
+                      </button>
+                    )}
                   </div>
-                  {activeFilePath === 'SKILL.md' ? (
+                )}
+
+                {submitError !== null && (
+                  <div className="dsh_wb_notice is-err" role="alert">{submitError}</div>
+                )}
+
+                {livePkgError !== null && livePkgError !== submitError && (
+                  <div className="dsh_wb_notice is-err" role="alert">{livePkgError}</div>
+                )}
+
+                {importedPkg !== null && (
+                  <div className="dsh_wb_skillPkgMeta">
+                    <span className="dsh_wb_badge is-ok">
+                      {t('wb.skills.pkgSummary', {
+                        files: liveValidation.analysis.fileCount,
+                        scripts: liveValidation.analysis.scriptFiles.length,
+                        chars: liveValidation.analysis.totalChars,
+                      })}
+                    </span>
+                    {importedPkg.ignoredCount > 0 && (
+                      <span>{t('wb.skills.pkgIgnored', { n: importedPkg.ignoredCount })}</span>
+                    )}
+                    {importedPkg.skippedFiles.length > 0 && (
+                      <span>{t('wb.skills.pkgSkipped', { n: importedPkg.skippedFiles.length })}</span>
+                    )}
+                  </div>
+                )}
+
+                <div className="dsh_wb_splitGrid">
+                  <label className="dsh_wb_fieldCol">
+                    <span>{t('wb.skills.submitId')}</span>
+                    <input
+                      ref={skillIdInputRef}
+                      type="text"
+                      className="dsh_wb_input"
+                      value={skillId}
+                      disabled={submitting}
+                      placeholder={t('wb.skills.submitIdPlaceholder')}
+                      onChange={(event) => { setSkillId(event.target.value) }}
+                      required
+                    />
+                  </label>
+                  <label className="dsh_wb_fieldCol">
+                    <span>{t('wb.skills.submitName')}</span>
+                    <input
+                      type="text"
+                      className="dsh_wb_input"
+                      value={title}
+                      disabled={submitting}
+                      placeholder={t('wb.skills.submitNamePlaceholder')}
+                      onChange={(event) => { setTitle(event.target.value) }}
+                      required
+                    />
+                  </label>
+                </div>
+                <label className="dsh_wb_fieldCol">
+                  <span>{t('wb.skills.submitSummary')}</span>
+                  <input
+                    type="text"
+                    className="dsh_wb_input"
+                    value={description}
+                    disabled={submitting}
+                    placeholder={t('wb.skills.submitSummaryPlaceholder')}
+                    onChange={(event) => { setDescription(event.target.value) }}
+                  />
+                </label>
+
+                {importedPkg !== null && importedFilePaths.length > 0 ? (
+                  <div className="dsh_wb_skillFileSplit">
+                    <div className="dsh_wb_skillFileList" role="tablist">
+                      {importedFilePaths.map(path => (
+                        <button
+                          key={path}
+                          type="button"
+                          role="tab"
+                          aria-selected={activeFilePath === path ? 'true' : 'false'}
+                          className={`dsh_wb_skillFileItem ${activeFilePath === path ? 'is-active' : ''}`}
+                          onClick={() => { setActiveFilePath(path) }}
+                        >
+                          <span className="dsh_wb_skillFileName">{path}</span>
+                          {isScriptPath(path) && <span className="dsh_wb_badge">JS/PY</span>}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="dsh_wb_skillFilePreview">
+                      <div className="dsh_wb_skillPkgMeta">
+                        <span className="dsh_wb_mono">{activeFilePath}</span>
+                        {activeFilePath !== 'SKILL.md' && <span>{t('wb.skills.pkgReadOnly')}</span>}
+                      </div>
+                      {activeFilePath === 'SKILL.md' ? (
+                        <textarea
+                          className="dsh_wb_input dsh_wb_textarea"
+                          rows={9}
+                          value={content}
+                          disabled={submitting}
+                          onChange={(event) => { setContent(event.target.value) }}
+                          required
+                        />
+                      ) : (
+                        <pre className="dsh_wb_skillCode">{importedPkg.files[activeFilePath] ?? ''}</pre>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <label className="dsh_wb_fieldCol">
+                    <span>{t('wb.skills.submitContent')}</span>
                     <textarea
                       className="dsh_wb_input dsh_wb_textarea"
-                      rows={9}
+                      rows={7}
                       value={content}
+                      disabled={submitting}
                       onChange={(event) => { setContent(event.target.value) }}
                       required
                     />
-                  ) : (
-                    <pre className="dsh_wb_skillCode">{importedPkg.files[activeFilePath] ?? ''}</pre>
-                  )}
+                  </label>
+                )}
+
+                <label className="dsh_wb_fieldCol">
+                  <span>{t('wb.skills.submitNote')}</span>
+                  <input
+                    type="text"
+                    className="dsh_wb_input"
+                    value={note}
+                    disabled={submitting}
+                    placeholder={t('wb.skills.submitNotePlaceholder')}
+                    onChange={(event) => { setNote(event.target.value) }}
+                  />
+                </label>
                 </div>
               </div>
-            ) : (
-              <label className="dsh_wb_fieldCol">
-                <span>{t('wb.skills.submitContent')}</span>
-                <textarea
-                  className="dsh_wb_input dsh_wb_textarea"
-                  rows={7}
-                  value={content}
-                  onChange={(event) => { setContent(event.target.value) }}
-                  required
-                />
-              </label>
-            )}
-
-            <label className="dsh_wb_fieldCol">
-              <span>{t('wb.skills.submitNote')}</span>
-              <input
-                type="text"
-                className="dsh_wb_input"
-                value={note}
-                placeholder={t('wb.skills.submitNotePlaceholder')}
-                onChange={(event) => { setNote(event.target.value) }}
-              />
-            </label>
-            <div className="dsh_wb_actionRow">
-              <button type="button" className="dsh_wb_btn" disabled={submitting} onClick={() => { setSubmitOpen(false) }}>
-                {t('wb.password.cancelBtn')}
-              </button>
-              <button type="submit" className="dsh_wb_btn is-primary" disabled={submitting || blockedByPkg}>
-                {submitting ? t('wb.skills.submitting') : t('wb.skills.submitSend')}
-              </button>
-            </div>
-          </form>
-        </section>
+              <div className="dsh_wb_modalActions">
+                <button
+                  type="button"
+                  className="dsh_wb_btn"
+                  disabled={submitting}
+                  onClick={() => {
+                    setSubmitError(null)
+                    setSubmitOpen(false)
+                  }}
+                >
+                  {t('wb.password.cancelBtn')}
+                </button>
+                <button type="submit" className="dsh_wb_btn is-primary" disabled={submitting || blockedByPkg}>
+                  {submitting ? t('wb.skills.submitting') : t('wb.skills.submitSend')}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
       )}
 
       {filtered.length === 0 ? (
@@ -699,7 +840,7 @@ export function SkillsTab({
                       )}
                       <button
                         type="button"
-                        className={`dsh_wb_btn ${skill.installed ? 'is-danger' : 'is-primary'}`}
+                        className={`dsh_wb_btn ${skill.installed ? 'is-danger' : ''}`}
                         disabled={busy || busyId !== null}
                         onClick={() => { void handleToggle(skill, !skill.installed) }}
                       >

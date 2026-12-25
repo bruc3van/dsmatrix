@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   describeAgentRuntime,
   formatAgentRuntimeError,
@@ -59,6 +59,17 @@ export function AgentRuntimeSection({
   const showRemove = model?.showRemove === true
   const progressActive = model?.progressActive === true
   const checking = agentRuntime?.integrity === 'checking'
+  const hasLegacyCleanup = legacyRuntimePresent === true && typeof bridge.agentRuntime?.cleanupLegacy === 'function'
+  const autoOpenAdvanced = model?.attention === true || hasLegacyCleanup || confirmRemove
+  const [advancedOpen, setAdvancedOpen] = useState(autoOpenAdvanced)
+  const prevAutoOpenRef = useRef(autoOpenAdvanced)
+
+  useEffect(() => {
+    if (autoOpenAdvanced && !prevAutoOpenRef.current) {
+      setAdvancedOpen(true)
+    }
+    prevAutoOpenRef.current = autoOpenAdvanced
+  }, [autoOpenAdvanced])
 
   useEffect(() => {
     if (!shouldPoll) return
@@ -279,40 +290,6 @@ export function AgentRuntimeSection({
     }
   }
 
-  const handleCopy = async (): Promise<void> => {
-    if (bridge.diagnostics !== undefined) {
-      try {
-        const res = await bridge.diagnostics.copySummary({ privacyLevel: 'anonymous', includeProbes: false })
-        if (!res.ok) throw new Error(res.error ?? 'Failed')
-        setActionStatus({
-          text: res.redactionCount !== undefined
-            ? t('set.runtime.copiedCount', { n: res.redactionCount })
-            : t('set.runtime.copied'),
-          isError: false,
-        })
-      } catch (err) {
-        fail(err)
-      }
-      return
-    }
-    if (runtimeBridge === undefined) {
-      setActionStatus({ text: t('set.runtime.unavailable'), isError: true })
-      return
-    }
-    try {
-      const res = await runtimeBridge.copyInfo()
-      if (!res.ok) throw new Error(res.error ?? 'Failed')
-      setActionStatus({
-        text: res.redactionCount !== undefined
-          ? t('set.runtime.copiedCount', { n: res.redactionCount })
-          : t('set.runtime.copied'),
-        isError: false,
-      })
-    } catch (err) {
-      fail(err)
-    }
-  }
-
   const handlePrimaryCta = (): void => {
     if (model.primaryCta === 'enable-builtin') {
       void handleSetSource('bundled')
@@ -329,6 +306,7 @@ export function AgentRuntimeSection({
       : null
   )
   const policyRestartNotice = restartReason === null && agentRuntime.restartRequired === true
+  const hasAdvancedActions = model.showInstallBuiltin || model.showRepair || model.canImport || hasLegacyCleanup || model.showRemove
 
   void connectionMode
   return (
@@ -411,48 +389,32 @@ export function AgentRuntimeSection({
               </span>
             ))}
           </div>
-        </div>
-      </div>
 
-      <div className="dsh_wb_group">
-        <h3 className="dsh_wb_groupTitle">{t('set.runtime.detailsTitle')}</h3>
-        <div className="dsh_wb_groupCard">
-          <div className="dsh_wb_groupRow">
-            <div className="dsh_wb_groupMain">
-              <div className="dsh_wb_groupLabel">{t('set.runtime.python')}</div>
-              {model.pythonDetail !== '' && (
-                <div className="dsh_wb_mono">{model.pythonDetail}</div>
-              )}
-            </div>
-            <div className="dsh_wb_groupControl">
+          <div className="dsh_wb_runtimeMetaGrid">
+            <div className="dsh_wb_runtimeMetaItem">
+              <span className="dsh_wb_runtimeMetaLabel">{t('set.runtime.python')}</span>
               <span className={`dsh_wb_pill ${toneClass(model.pythonTone)}`}>
                 <span className="dsh_wb_pillDot" aria-hidden="true" />
                 {model.pythonLabel}
               </span>
             </div>
-          </div>
-
-          <div className="dsh_wb_groupRow">
-            <div className="dsh_wb_groupMain">
-              <div className="dsh_wb_groupLabel">{t('set.runtime.office')}</div>
-              <div className="dsh_wb_groupHint">{t('set.runtime.officeHint')}</div>
-            </div>
-            <div className="dsh_wb_groupControl">
+            <div className="dsh_wb_runtimeMetaItem">
+              <span className="dsh_wb_runtimeMetaLabel">{t('set.runtime.office')}</span>
               <span className={`dsh_wb_pill ${toneClass(model.officeTone)}`}>
                 <span className="dsh_wb_pillDot" aria-hidden="true" />
                 {model.officeLabel}
               </span>
             </div>
-          </div>
-
-          <div className="dsh_wb_groupRow">
-            <div className="dsh_wb_groupMain">
-              <div className="dsh_wb_groupLabel">{t('set.runtime.versionTrust')}</div>
-              <div className="dsh_wb_groupHint">{model.versionDetail}</div>
+            <div className="dsh_wb_runtimeMetaItem">
+              <span className="dsh_wb_runtimeMetaLabel">{t('set.runtime.versionTrust')}</span>
+              <span className="dsh_wb_runtimeMetaValue">
+                {model.versionDetail}
+                {model.trustLabel !== '' && <span className="dsh_wb_badge">{model.trustLabel}</span>}
+              </span>
             </div>
-            {model.trustLabel !== '' && (
-              <div className="dsh_wb_groupControl">
-                <span className="dsh_wb_badge">{model.trustLabel}</span>
+            {model.pythonDetail !== '' && (
+              <div className="dsh_wb_runtimeMetaPath">
+                <span className="dsh_wb_mono">{model.pythonDetail}</span>
               </div>
             )}
           </div>
@@ -490,149 +452,140 @@ export function AgentRuntimeSection({
         </div>
       </div>
 
-      <div className="dsh_wb_group">
-        <h3 className="dsh_wb_groupTitle">{t('set.runtime.advancedTitle')}</h3>
-        <div className="dsh_wb_groupCard">
-          {model.showInstallBuiltin && (
-            <div className="dsh_wb_groupRow">
-              <div className="dsh_wb_groupMain">
-                <div className="dsh_wb_groupLabel">{t('set.runtime.installTitle')}</div>
-                <div className="dsh_wb_groupHint">{t('set.runtime.installHint')}</div>
-              </div>
-              <div className="dsh_wb_groupControl">
-                <button
-                  type="button"
-                  className="dsh_wb_btn is-primary"
-                  disabled={busyActions || runtimeBridge === undefined}
-                  onClick={() => { void handleInstallBuiltin() }}
-                >
-                  {t('set.runtime.installBtn')}
-                </button>
-              </div>
-            </div>
-          )}
-
-          {model.showRepair && (
-            <div className="dsh_wb_groupRow">
-              <div className="dsh_wb_groupMain">
-                <div className="dsh_wb_groupLabel">{t('set.runtime.repairTitle')}</div>
-                <div className="dsh_wb_groupHint">{t('set.runtime.repairHint')}</div>
-              </div>
-              <div className="dsh_wb_groupControl">
-                <button
-                  type="button"
-                  className="dsh_wb_btn"
-                  disabled={busyActions || runtimeBridge === undefined}
-                  onClick={() => { void handleRepair() }}
-                >
-                  {t('set.runtime.repairBtn')}
-                </button>
-              </div>
-            </div>
-          )}
-
-          {model.canImport && (
-            <div className="dsh_wb_groupRow">
-              <div className="dsh_wb_groupMain">
-                <div className="dsh_wb_groupLabel">{t('set.runtime.importTitle')}</div>
-                <div className="dsh_wb_groupHint">{t('set.runtime.importHint')}</div>
-              </div>
-              <div className="dsh_wb_groupControl">
-                <button
-                  type="button"
-                  className="dsh_wb_btn"
-                  disabled={busyActions || runtimeBridge === undefined}
-                  onClick={() => { void handleImport() }}
-                >
-                  {t('set.runtime.importBtn')}
-                </button>
-              </div>
-            </div>
-          )}
-
-          <div className="dsh_wb_groupRow">
-            <div className="dsh_wb_groupMain">
-              <div className="dsh_wb_groupLabel">{t('set.runtime.copyTitle')}</div>
-              <div className="dsh_wb_groupHint">{t('set.runtime.copyHint')}</div>
-            </div>
-            <div className="dsh_wb_groupControl">
-              <button
-                type="button"
-                className="dsh_wb_btn"
-                disabled={runtimeBridge === undefined}
-                onClick={() => { void handleCopy() }}
-              >
-                {t('set.runtime.copyBtn')}
-              </button>
-            </div>
-          </div>
-
-          {legacyRuntimePresent === true && typeof runtimeBridge?.cleanupLegacy === 'function' && (
-            <div className="dsh_wb_groupRow">
-              <div className="dsh_wb_groupMain">
-                <div className="dsh_wb_groupLabel">{t('set.runtime.legacyCleanupTitle')}</div>
-                <div className="dsh_wb_groupHint">
-                  {legacyRuntimeDir ? `${t('set.runtime.legacyCleanupHint')} (${legacyRuntimeDir})` : t('set.runtime.legacyCleanupHint')}
-                </div>
-              </div>
-              <div className="dsh_wb_groupControl">
-                <button
-                  type="button"
-                  className="dsh_wb_btn"
-                  disabled={busyActions}
-                  onClick={() => { void handleCleanupLegacy() }}
-                >
-                  {t('set.runtime.legacyCleanupBtn')}
-                </button>
-              </div>
-            </div>
-          )}
-
-          {model.showRemove && (
-            <>
+      {hasAdvancedActions && (
+        <details
+          className="dsh_wb_groupCard dsh_wb_collapsibleCard"
+          open={advancedOpen}
+          onToggle={(event) => { setAdvancedOpen(event.currentTarget.open) }}
+        >
+          <summary className="dsh_wb_collapsibleSummary">
+            <span>{t('set.runtime.advancedTitle')}</span>
+          </summary>
+          <div className="dsh_wb_collapsibleBody">
+            {model.showInstallBuiltin && (
               <div className="dsh_wb_groupRow">
                 <div className="dsh_wb_groupMain">
-                  <div className="dsh_wb_groupLabel">{t('set.runtime.removeTitle')}</div>
-                  <div className="dsh_wb_groupHint">{t('set.runtime.removeHint')}</div>
+                  <div className="dsh_wb_groupLabel">{t('set.runtime.installTitle')}</div>
+                  <div className="dsh_wb_groupHint">{t('set.runtime.installHint')}</div>
                 </div>
                 <div className="dsh_wb_groupControl">
                   <button
                     type="button"
-                    className="dsh_wb_btn is-danger"
+                    className="dsh_wb_btn"
                     disabled={busyActions || runtimeBridge === undefined}
-                    onClick={() => { setConfirmRemove(true) }}
+                    onClick={() => { void handleInstallBuiltin() }}
                   >
-                    {t('set.runtime.removeBtn')}
+                    {t('set.runtime.installBtn')}
                   </button>
                 </div>
               </div>
-              {confirmRemove && (
-                <div className="dsh_wb_confirmRow" role="alert">
-                  <span>{t('set.runtime.removeConfirm')}</span>
+            )}
+
+            {model.showRepair && (
+              <div className="dsh_wb_groupRow">
+                <div className="dsh_wb_groupMain">
+                  <div className="dsh_wb_groupLabel">{t('set.runtime.repairTitle')}</div>
+                  <div className="dsh_wb_groupHint">{t('set.runtime.repairHint')}</div>
+                </div>
+                <div className="dsh_wb_groupControl">
+                  <button
+                    type="button"
+                    className="dsh_wb_btn"
+                    disabled={busyActions || runtimeBridge === undefined}
+                    onClick={() => { void handleRepair() }}
+                  >
+                    {t('set.runtime.repairBtn')}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {model.canImport && (
+              <div className="dsh_wb_groupRow">
+                <div className="dsh_wb_groupMain">
+                  <div className="dsh_wb_groupLabel">{t('set.runtime.importTitle')}</div>
+                  <div className="dsh_wb_groupHint">{t('set.runtime.importHint')}</div>
+                </div>
+                <div className="dsh_wb_groupControl">
+                  <button
+                    type="button"
+                    className="dsh_wb_btn"
+                    disabled={busyActions || runtimeBridge === undefined}
+                    onClick={() => { void handleImport() }}
+                  >
+                    {t('set.runtime.importBtn')}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {hasLegacyCleanup && (
+              <div className="dsh_wb_groupRow">
+                <div className="dsh_wb_groupMain">
+                  <div className="dsh_wb_groupLabel">{t('set.runtime.legacyCleanupTitle')}</div>
+                  <div className="dsh_wb_groupHint">
+                    {legacyRuntimeDir ? `${t('set.runtime.legacyCleanupHint')} (${legacyRuntimeDir})` : t('set.runtime.legacyCleanupHint')}
+                  </div>
+                </div>
+                <div className="dsh_wb_groupControl">
+                  <button
+                    type="button"
+                    className="dsh_wb_btn"
+                    disabled={busyActions}
+                    onClick={() => { void handleCleanupLegacy() }}
+                  >
+                    {t('set.runtime.legacyCleanupBtn')}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {model.showRemove && (
+              <>
+                <div className="dsh_wb_groupRow">
+                  <div className="dsh_wb_groupMain">
+                    <div className="dsh_wb_groupLabel">{t('set.runtime.removeTitle')}</div>
+                    <div className="dsh_wb_groupHint">{t('set.runtime.removeHint')}</div>
+                  </div>
                   <div className="dsh_wb_groupControl">
                     <button
                       type="button"
-                      className="dsh_wb_btn"
-                      disabled={busyActions}
-                      onClick={() => { setConfirmRemove(false) }}
-                    >
-                      {t('set.runtime.cancelBtn')}
-                    </button>
-                    <button
-                      type="button"
                       className="dsh_wb_btn is-danger"
-                      disabled={busyActions}
-                      onClick={() => { void handleRemove() }}
+                      disabled={busyActions || runtimeBridge === undefined}
+                      onClick={() => { setConfirmRemove(true) }}
                     >
-                      {t('set.runtime.removeConfirmBtn')}
+                      {t('set.runtime.removeBtn')}
                     </button>
                   </div>
                 </div>
-              )}
-            </>
-          )}
-        </div>
-      </div>
+                {confirmRemove && (
+                  <div className="dsh_wb_confirmRow" role="alert">
+                    <span>{t('set.runtime.removeConfirm')}</span>
+                    <div className="dsh_wb_groupControl">
+                      <button
+                        type="button"
+                        className="dsh_wb_btn"
+                        disabled={busyActions}
+                        onClick={() => { setConfirmRemove(false) }}
+                      >
+                        {t('set.runtime.cancelBtn')}
+                      </button>
+                      <button
+                        type="button"
+                        className="dsh_wb_btn is-danger"
+                        disabled={busyActions}
+                        onClick={() => { void handleRemove() }}
+                      >
+                        {t('set.runtime.removeConfirmBtn')}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </details>
+      )}
 
       {feedback !== null && (
         <div

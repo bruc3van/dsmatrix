@@ -310,14 +310,14 @@ assert.equal(safeHttpUrl('https://example.com'), 'https://example.com')
 console.log('✓ safeHttpUrl keeps http(s) hrefs and drops javascript/data/protocol-relative URLs')
 
 for (const key of [
-  '智能体环境',
+  '运行环境',
   '64 位十六进制 SHA-256（留空则使用客户端内置包）',
   '可选，例如 https://intranet.example.com/runtime.zip',
   'SHA-256 必须是 64 位十六进制字符',
   '固定运行时包 zip 的校验哈希；固定哈希后即使没有官方发布签名也可导入企业自建包',
   '内网下载地址（可选）',
   '客户端本地无匹配包时从该地址下载，支持 HTTP/HTTPS',
-  '控制员工电脑上 Agent 执行 Python 脚本及办公库时的运行时来源；企业模式默认与个人版一致，优先使用本机 Python 3.10+，缺少时自动使用内置运行时',
+  '控制员工电脑运行 Python 脚本和处理 Word、Excel、PPT、PDF 办公文档时的环境来源；默认优先使用本机 Python 3.10+，未安装时自动使用内置环境',
   'Python 运行时策略',
   '跟随默认（自动：本机优先，缺少时使用内置运行时）',
   '自动（优先使用本机 Python 3.10+，缺少时自动使用内置运行时）',

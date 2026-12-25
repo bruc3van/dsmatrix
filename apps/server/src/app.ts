@@ -1647,6 +1647,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       open,
       hasAdmin,
       authenticated: current !== undefined,
+      serverVersion: SERVER_VERSION,
       organization: { name: tenant.name },
       passwordLoginMode,
       devLogin: config.devLogin,

@@ -24,7 +24,7 @@ export function scopeName(quota, people, departments) {
 export function actionText(quota, modelName) {
   return quota.action === 'fallback'
     ? tf('切换至 {m}', { m: modelName.get(quota.fallbackModel) ?? quota.fallbackModel })
-    : t('拦截请求')
+    : t('暂停使用')
 }
 
 const quotaTimePartsFormatters = new Map()
@@ -57,7 +57,7 @@ function getQuotaResetFormatter(locale, timeZone, midnight) {
 }
 
 export function resetText(reset, timeZone) {
-  if (!reset) return t('滚动窗口')
+  if (!reset) return t('动态统计')
   const at = new Date(reset)
   let midnight = at.getHours() === 0 && at.getMinutes() === 0
   if (timeZone) {

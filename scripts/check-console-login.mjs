@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { _electron as electron } from 'playwright-core'
-import { createApp } from '../apps/server/src/app.ts'
+import { createApp, SERVER_VERSION } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
 import { sanitizedElectronEnv } from './lib/electron-env.mjs'
@@ -53,6 +53,11 @@ app.whenReady().then(() => {
   page.on('pageerror', (error) => { pageErrors.push(error) })
 
   await page.locator('#bootstrap-token').waitFor({ timeout: 30_000 })
+  const loginPill = await page.locator('.login-brand-pill').innerText()
+  assert.equal(loginPill, 'Console v' + SERVER_VERSION, 'login page displays server version pill')
+  const loginFoot = await page.locator('.login-stage-foot').innerText()
+  assert.match(loginFoot, /© 2026 DSMatrix/, 'login page displays copyright notice')
+  assert.match(loginFoot, /DSMatrix License/, 'login page displays license label')
   await page.locator('#bootstrap-token').fill('boot-console-e2e')
   await page.getByRole('button', { name: /登录并开始初始化|Sign in to start setup/ }).click()
   await page.locator('.bootstrap-wizard').waitFor()
@@ -104,6 +109,27 @@ app.whenReady().then(() => {
     await about.waitFor({ state: 'detached' })
     assert.equal(await trigger.evaluate(element => element === document.activeElement), true)
   }
+  const sidebarFoot = page.locator('aside.sidebar .sidebar-foot')
+  await sidebarFoot.waitFor()
+  const sidebarFootText = await sidebarFoot.innerText()
+  assert.match(sidebarFootText, new RegExp('v' + SERVER_VERSION.replace(/\./g, '\\.')), 'sidebar footer shows server version')
+  assert.match(sidebarFootText, /© 2026 DSMatrix/, 'sidebar footer shows copyright notice')
+  const sidebarVersionBtn = sidebarFoot.locator('.sidebar-version')
+  await sidebarVersionBtn.click()
+  const aboutFromSidebar = page.getByRole('dialog', { name: /关于 DSMatrix|About DSMatrix/ })
+  await aboutFromSidebar.waitFor()
+  const aboutMetaText = await aboutFromSidebar.locator('.about-meta').innerText()
+  assert.match(aboutMetaText, new RegExp('v' + SERVER_VERSION.replace(/\./g, '\\.')), 'about dialog shows server version')
+  assert.match(aboutMetaText, /DSMatrix.*Apache-2\.0/, 'about dialog shows license')
+  assert.match(aboutMetaText, /© 2026 DSMatrix/, 'about dialog shows copyright')
+  await aboutFromSidebar.locator('footer button').click()
+  await aboutFromSidebar.waitFor({ state: 'detached' })
+  await page.locator('aside.sidebar nav a[href="#/branding"]').click()
+  await page.getByRole('heading', { name: /品牌与个性化|Branding & Personalization/ }).waitFor()
+  const brandingCallout = page.locator('.branding-main .callout.info')
+  await brandingCallout.waitFor()
+  const brandingCalloutText = await brandingCallout.innerText()
+  assert.match(brandingCalloutText, /brucevan@foxmail\.com/, 'branding page shows licensing contact')
   assert.equal(await server.auth.bootstrapOpen(), false, 'the successful formal administrator login closes bootstrap')
   assert.equal(await page.locator('.bootstrap-wizard').count(), 0, 'the bootstrap wizard is gone for the formal administrator')
   console.log('✓ forced password change completes in-browser, enters the console, and closes bootstrap')

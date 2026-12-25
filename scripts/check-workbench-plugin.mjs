@@ -564,11 +564,13 @@ try {
     return node
   }
 
-  // Verify Enterprise Client Settings tab renders AgentRuntimeSection with managed lock & no remove button.
-  mainProps.hooks.workbench.patch({ activeTab: 'client' })
+  // Verify Enterprise Client Settings dual-column sections render Updates/About and managed AgentRuntimeSection cleanly.
+  mainProps.hooks.workbench.patch({ activeTab: 'client', settingsSection: 'updates' })
+  const enterpriseUpdatesJson = JSON.stringify(renderDeep(mainReg.component({ ...mainProps, useWorkbench: useEnterpriseWorkbench, t: (k) => k })))
+  assert.ok(enterpriseUpdatesJson.includes('https://dsmatrix.app'))
+  assert.ok(enterpriseUpdatesJson.includes('https://github.com/bruc3van/dsmatrix'))
+  mainProps.hooks.workbench.patch({ activeTab: 'client', settingsSection: 'runtime' })
   const enterpriseClientJson = JSON.stringify(renderDeep(mainReg.component({ ...mainProps, useWorkbench: useEnterpriseWorkbench, t: (k) => k })))
-  assert.ok(enterpriseClientJson.includes('https://dsmatrix.app'))
-  assert.ok(enterpriseClientJson.includes('https://github.com/bruc3van/dsmatrix'))
   assert.ok(enterpriseClientJson.includes('set.runtime.title'), 'enterprise client tab must render Agent runtime section')
   assert.ok(enterpriseClientJson.includes('set.runtime.importBtn'), 'enterprise client tab must expose runtime import action')
   assert.ok(enterpriseClientJson.includes('Managed'), 'enterprise client tab must show Managed badge')
@@ -643,7 +645,9 @@ try {
   personalProps.hooks.workbench.patch({ sidebarPinned: false })
   const unpinnedPersonalTree = renderDeep(personalMainReg.component({ ...personalProps, useWorkbench: usePersonalWorkbench, t: (k) => k }))
   assert.ok(JSON.stringify(unpinnedPersonalTree).includes('wb.pinToSidebar'), 'personal header should render pin button when unpinned')
-  assert.ok(JSON.stringify(unpinnedPersonalTree).includes('set.tab.runtime'), 'personal Desktop Settings must expose Agent Runtime tab')
+  assert.ok(JSON.stringify(unpinnedPersonalTree).includes('set.nav.runtime'), 'personal Desktop Settings must expose Agent Runtime nav item')
+  assert.ok(JSON.stringify(unpinnedPersonalTree).includes('set.nav.security'), 'personal Desktop Settings must expose Security Guardrails nav item')
+  assert.ok(JSON.stringify(unpinnedPersonalTree).includes('set.nav.organization'), 'personal Desktop Settings must expose Organisation nav item')
 
   // Verify Personal Agent Runtime tab renders guided hero, capability pills, recheck, import and remove actions.
   personalProps.hooks.workbench.patch({ activeTab: 'runtime' })
@@ -917,9 +921,9 @@ try {
     },
     true,
   )
-  assert.ok(disabledCopy.includes('未登记加载'), 'disabled user-installed market must report unregistered')
+  assert.ok(disabledCopy.includes('未启用'), 'disabled user-installed market must report unregistered')
   assert.ok(disabledCopy.includes('当前已在插件管理中停用'), 'disabled market must display the disabledInProfile hint')
-  assert.ok(!disabledCopy.includes('用户安装或残留阻止自动接入'), 'disabled market must not misreport leftover blocking copy')
+  assert.ok(!disabledCopy.includes('检测到手动安装的旧版本'), 'disabled market must not misreport leftover blocking copy')
 
   // Verify Personal Desktop Settings renders offerOrg return + leave button cleanly when switched from a joined org.
   statusListener({
@@ -1450,12 +1454,13 @@ try {
 
   assert.ok(!/require\(["'](?:node:|electron)/.test(clientBundle), 'built workbench client has no node:* or electron requires')
 
-  // Verify Enterprise workbench renders Knowledge tab & Overview KPI card
+  // Verify Enterprise workbench renders Knowledge tab & refactored Overview status summary
   statusListener(enterpriseStatus)
   await new Promise((resolve) => { setTimeout(resolve, 20) })
   mainProps.hooks.workbench.patch({ activeTab: 'overview' })
   const overviewWithKb = JSON.stringify(renderDeep(mainReg.component({ ...mainProps, useWorkbench: useEnterpriseWorkbench, t: (k) => k })))
-  assert.ok(overviewWithKb.includes('wb.kpi.knowledge') && overviewWithKb.includes('wb.kpi.knowledgeSub'), 'overview KPI renders knowledge summary')
+  assert.ok(overviewWithKb.includes('wb.tab.knowledge') && overviewWithKb.includes('wb.tab.capabilities'), 'enterprise header renders streamlined Capabilities and Knowledge tabs')
+  assert.ok(overviewWithKb.includes('set.nav.runtime') && overviewWithKb.includes('set.nav.account'), 'overview renders runtime and account quick-jump status cards')
   mainProps.hooks.workbench.patch({ activeTab: 'knowledge' })
   const kbTabJson = JSON.stringify(renderDeep(mainReg.component({ ...mainProps, useWorkbench: useEnterpriseWorkbench, t: (k) => k })))
   assert.ok(kbTabJson.includes('Engineering Docs') && !kbTabJson.includes('wb.kb.viewOnly'), 'knowledge tab renders space without view-only badge')
@@ -1773,11 +1778,167 @@ try {
     update: {},
   }
   const personalSecJson = JSON.stringify(renderDeep(secMod.SecurityGuardrailsSection({ mode: 'personal', chinese: true, t: (k) => k, bridge: secBridgeStub })))
-  assert.ok(personalSecJson.includes('sec.sourcePersonalSoft'), 'personal mode displays personal soft guardrails badge')
+  assert.ok(personalSecJson.includes('sec.personalDesc') && !personalSecJson.includes('sec.sourcePersonalSoft'), 'personal mode renders clean heading without redundant source badge')
   assert.ok(personalSecJson.includes('sec.sw.protectSensitiveRead') && personalSecJson.includes('sec.sw.blockDangerousCommands') && personalSecJson.includes('sec.sw.preventSecretLeakage') && personalSecJson.includes('sec.sw.promptRemotePlaintextHttp'), 'personal mode renders all 4 guardrail switches')
   const enterpriseSecJson = JSON.stringify(renderDeep(secMod.SecurityGuardrailsSection({ mode: 'enterprise', chinese: true, t: (k) => k, bridge: secBridgeStub })))
-  assert.ok(enterpriseSecJson.includes('sec.sourceGatewayHard') && enterpriseSecJson.includes('sec.sourceEnterpriseSoft'), 'enterprise mode distinguishes gateway hard control and local soft guardrails')
+  assert.ok(enterpriseSecJson.includes('sec.enterpriseDesc') && !enterpriseSecJson.includes('sec.sourceGatewayHard') && !enterpriseSecJson.includes('sec.sourceEnterpriseSoft'), 'enterprise mode omits redundant header badges already shown in policy facts')
   assert.ok(enterpriseSecJson.includes('sec.clearLocalAuditEnterpriseNote') && !enterpriseSecJson.includes('role":"switch"'), 'enterprise mode is read-only and clarifies local log clearing does not affect server audit')
+
+  // Verify complete zh/en locale parity across all workbench keys.
+  assert.deepEqual(
+    Object.keys(localeDictionaries.zh).sort(),
+    Object.keys(localeDictionaries.en).sort(),
+    'all workbench zh and en locale keys must match',
+  )
+
+  // Verify backward-compatible setActiveTab routing and quotaHighlightEpoch lifecycle in both enterprise and personal modes.
+  statusListener(enterpriseStatus)
+  await new Promise((resolve) => { setTimeout(resolve, 10) })
+  mainProps.onSelectTab('skills')
+  assert.equal(mainProps.hooks.workbench.getSnapshot().activeTab, 'capabilities')
+  assert.equal(mainProps.hooks.workbench.getSnapshot().capabilitiesSubTab, 'skills')
+  mainProps.onSelectTab('mcps')
+  assert.equal(mainProps.hooks.workbench.getSnapshot().capabilitiesSubTab, 'mcps')
+  mainProps.onSelectTab('plugins')
+  assert.equal(mainProps.hooks.workbench.getSnapshot().capabilitiesSubTab, 'plugins')
+  mainProps.onSelectTab('quotas')
+  assert.equal(mainProps.hooks.workbench.getSnapshot().activeTab, 'overview')
+  assert.ok(mainProps.hooks.workbench.getSnapshot().quotaHighlightEpoch > 0, 'quotas navigation increments quotaHighlightEpoch')
+  mainProps.onSelectTab('overview')
+  assert.equal(mainProps.hooks.workbench.getSnapshot().quotaHighlightEpoch, 0, 'regular overview navigation clears quotaHighlightEpoch')
+  for (const [legacyTab, expectedSection] of [
+    ['connection', 'general'],
+    ['general', 'general'],
+    ['security', 'security'],
+    ['runtime', 'runtime'],
+    ['enterprise', 'account'],
+    ['account', 'account'],
+    ['diagnostics', 'diagnostics'],
+    ['updates', 'updates'],
+  ]) {
+    mainProps.onSelectTab(legacyTab)
+    assert.equal(mainProps.hooks.workbench.getSnapshot().activeTab, 'client')
+    assert.equal(mainProps.hooks.workbench.getSnapshot().settingsSection, expectedSection)
+  }
+
+  // Verify CapabilitiesTab all-view, pending banner, search aria-label, and AccountOrgSection enterprise rendering.
+  mainProps.hooks.workbench.patch({
+    activeTab: 'capabilities',
+    capabilitiesSubTab: 'all',
+    skillsLoaded: true,
+    skills: [{ id: 's1', title: 'Skill One', version: 1, distribution: 'optional', installed: false, updatedAt: '' }],
+    mcpsLoaded: true,
+    mcps: [{ id: 'm1', title: 'MCP One', version: 1, transport: 'stdio', distribution: 'everyone', installed: true, updatedAt: '' }],
+    pluginsLoaded: true,
+    plugins: [{ name: 'p1', title: 'Plugin One', version: '1.0.0', spec: 'p1@1.0.0', distribution: 'exact', sourceType: 'npm', installed: false, satisfied: false, actionRequired: true, canUninstall: false }],
+  })
+  const capAllJson = JSON.stringify(renderDeep(mainReg.component({ ...mainProps, useWorkbench: useEnterpriseWorkbench, t: (k) => k })))
+  assert.ok(capAllJson.includes('wb.cap.searchPlaceholder') && capAllJson.includes('wb.cap.pendingPluginsBanner'), 'CapabilitiesTab renders unified search and pending plugin banner')
+  assert.ok(capAllJson.includes('Skill One') && capAllJson.includes('MCP One') && capAllJson.includes('Plugin One'), 'CapabilitiesTab all-view aggregates skills, mcps, and plugins')
+  assert.ok(capAllJson.includes('"role":"tabpanel"') && capAllJson.includes('dsh-wb-cap-panel-all'), 'CapabilitiesTab links sub-tabs with tabpanel')
+
+  mainProps.hooks.workbench.patch({
+    activeTab: 'client',
+    settingsSection: 'account',
+    account: {
+      user: { id: 'u1', name: 'Ada', email: 'ada@acme.example', hasPassword: true },
+      passwordLoginMode: 'all',
+      profiles: [{ id: 'p1', name: 'Engineering', version: 1 }],
+      deviceLimit: { max: 5, policy: 'reject' },
+      currentDeviceId: 'd1',
+      devices: [
+        { id: 'd1', hostname: 'ADA-LAPTOP', platform: 'win32', arch: 'x64', clientVersion: '2.1.1', createdAt: '', lastSeenAt: new Date().toISOString(), current: true },
+        { id: 'd2', hostname: 'ADA-MAC', platform: 'darwin', arch: 'arm64', clientVersion: '2.1.0', createdAt: '', lastSeenAt: new Date().toISOString(), current: false },
+      ],
+    },
+  })
+  const entAccountJson = JSON.stringify(renderDeep(mainReg.component({ ...mainProps, useWorkbench: useEnterpriseWorkbench, t: (k) => k })))
+  assert.ok(entAccountJson.includes('ADA-LAPTOP') && entAccountJson.includes('wb.overview.deviceRevoke') && entAccountJson.includes('wb.password.changeBtn'), 'AccountOrgSection renders devices, revoke action, and password management')
+  assert.ok(entAccountJson.includes('"role":"tabpanel"') && entAccountJson.includes('dsh-wb-settings-panel-account'), 'SettingsShell exposes linked tabpanel semantics')
+
+  // Verify SkillsTab modal renders submitError inside dialog body rather than outside the backdrop.
+  const skillsModalOut = join(tempDir, 'skills-modal.mjs')
+  await build({
+    entryPoints: [join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'SkillsTab.tsx')],
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    jsx: 'automatic',
+    external: ['react', 'react-dom', 'react/jsx-runtime'],
+    plugins: [{
+      name: 'stub-react-skills-modal',
+      setup(pluginBuild) {
+        pluginBuild.onResolve({ filter: /^(?:react(?:-dom|\/jsx-runtime)?)$/ }, args => ({ path: args.path, namespace: 'stub-react-skills-modal' }))
+        pluginBuild.onLoad({ filter: /.*/, namespace: 'stub-react-skills-modal' }, args => ({
+          contents: args.path === 'react/jsx-runtime'
+            ? 'export const jsx = (type, props) => ({ type, props }); export const jsxs = (type, props) => ({ type, props }); export const Fragment = Symbol("Fragment");'
+            : args.path === 'react-dom'
+              ? 'export const createPortal = (node) => node;'
+              : `
+              export const useEffect = () => {};
+              export const useRef = (v) => ({ current: v });
+              export const useMemo = (fn) => fn();
+              export const useCallback = (fn) => fn;
+              export const useState = (v) => {
+                const idx = globalThis.__skStateIdx++;
+                const preset = globalThis.__skStatePresets;
+                const val = preset && idx in preset ? preset[idx] : (typeof v === 'function' ? v() : v);
+                return [val, () => {}];
+              };
+            `,
+          loader: 'js',
+        }))
+      },
+    }],
+    outfile: skillsModalOut,
+    logLevel: 'silent',
+  })
+  const skillsModalMod = await import(pathToFileURL(skillsModalOut).href)
+  globalThis.__skStateIdx = 0
+  globalThis.__skStatePresets = {
+    5: true,
+    13: 'INVALID_SKILL_ID_ERR',
+  }
+  try {
+    const modalTree = renderDeep(skillsModalMod.SkillsTab({
+      mode: 'server',
+      skills: [],
+      submissions: [],
+      loading: false,
+      error: null,
+      t: (k) => k,
+      onRefresh: async () => {},
+      onToggleSkill: async () => ({ saved: true }),
+      onSubmitSkill: async () => ({ ok: false, error: 'boom' }),
+    }))
+    const findDialog = (node) => {
+      if (!node || typeof node !== 'object') return null
+      if (Array.isArray(node)) {
+        for (const child of node) {
+          const hit = findDialog(child)
+          if (hit !== null) return hit
+        }
+        return null
+      }
+      if (node.props?.role === 'dialog') return node
+      return findDialog(node.props?.children)
+    }
+    const dialogNode = findDialog(modalTree)
+    assert.ok(dialogNode !== null, 'SkillsTab renders role=dialog modal when submitOpen is true')
+    assert.equal(dialogNode.props.tabIndex, -1, 'SkillsTab modal container supports programmatic focus')
+    assert.ok(JSON.stringify(dialogNode).includes('INVALID_SKILL_ID_ERR'), 'SkillsTab renders submitError inside dialog body')
+  } finally {
+    delete globalThis.__skStateIdx
+    delete globalThis.__skStatePresets
+  }
+
+  // Verify copyright & license attribution in both Enterprise Overview footer and Updates & About section.
+  mainProps.hooks.workbench.patch({ activeTab: 'overview' })
+  const entOverviewFooterJson = JSON.stringify(renderDeep(mainReg.component({ ...mainProps, useWorkbench: useEnterpriseWorkbench, t: (k) => k })))
+  assert.ok(entOverviewFooterJson.includes('dsh_wb_pageFooter') && entOverviewFooterJson.includes('set.about.copyrightText') && entOverviewFooterJson.includes('set.about.footerLicense'), 'Enterprise workbench renders copyright and license footer')
+  mainProps.hooks.workbench.patch({ activeTab: 'client', settingsSection: 'updates' })
+  const entAboutJson = JSON.stringify(renderDeep(mainReg.component({ ...mainProps, useWorkbench: useEnterpriseWorkbench, t: (k) => k })))
+  assert.ok(entAboutJson.includes('set.about.copyrightTitle') && entAboutJson.includes('set.about.copyrightText') && entAboutJson.includes('set.about.licenseLink'), 'Enterprise AboutProSection renders copyright row and license button')
 
   console.log('✓ client bundle runtime smoke check passed for unified enterprise and personal panels (including Agent runtime onboarding, KnowledgeTab, DiagnosticsSection, SecurityGuardrailsSection & ConfirmModal)')
 } finally {
