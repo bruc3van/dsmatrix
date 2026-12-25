@@ -1,7 +1,7 @@
 diff --git a/apps/desktop/src/project-manager.ts b/apps/desktop/src/project-manager.ts
 --- a/apps/desktop/src/project-manager.ts
 +++ b/apps/desktop/src/project-manager.ts
-@@ -73,20 +73,28 @@
+@@ -73,20 +73,28 @@ export class DesktopProjectManager {
     * The caller must stop the Host first.
     * @returns Backup path after the locked profile write, or undefined if the patch was absent.
     */
@@ -17,7 +17,7 @@ diff --git a/apps/desktop/src/project-manager.ts b/apps/desktop/src/project-mana
 +      return backup
 +    })
    }
-
+ 
    /**
     * Load application metadata and prepare the external plugin profile without installing packages.
     */
@@ -33,7 +33,7 @@ diff --git a/apps/desktop/src/project-manager.ts b/apps/desktop/src/project-mana
 +      await afterPrepare?.(this.paths.profile)
      })
    }
-
+ 
 diff --git a/packages/boot/plugin-manager/src/index.ts b/packages/boot/plugin-manager/src/index.ts
 --- a/packages/boot/plugin-manager/src/index.ts
 +++ b/packages/boot/plugin-manager/src/index.ts
@@ -41,19 +41,19 @@ diff --git a/packages/boot/plugin-manager/src/index.ts b/packages/boot/plugin-ma
  /** Current-profile plugin and bundle management over shared dsh plugin operations. */
 -import { randomUUID } from 'node:crypto'
 -import { existsSync, readFileSync } from 'node:fs'
+-import { readFile, rm } from 'node:fs/promises'
+-import { join } from 'node:path'
 +import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
 +import { existsSync, lstatSync, readFileSync, readlinkSync, statSync } from 'node:fs'
- import { readFile, rm } from 'node:fs/promises'
--import { join } from 'node:path'
++import { mkdir, readFile, rename, rm, symlink } from 'node:fs/promises'
 +import { dirname, join, resolve } from 'node:path'
  import { pathToFileURL } from 'node:url'
  import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
  import { Context } from '@deepseek-ai/cordis'
-@@ -54,6 +54,105 @@
- export { classifyInstallFailure, type InstallFailureFacts } from './install-failure.ts'
+@@ -55,6 +55,137 @@ export { classifyInstallFailure, type InstallFailureFacts } from './install-fail
  export { PluginManagerError, type PluginManagerErrorCode } from './error.ts'
  export { InvalidInstallSpecError, parseInstallSpec, pinnedGitOrigin, type ParsedInstallSpec } from './install-spec.ts'
-+
+ 
 +const DESKTOP_PLUGIN_POLICY_ENV = 'DSH_DESKTOP_PLUGIN_POLICY'
 +const DESKTOP_PLUGIN_POLICY_KEY_ENV = 'DSH_DESKTOP_PLUGIN_POLICY_KEY'
 +const BUNDLED_SEAT_MARKER = '.dsmatrix-seat.json'
@@ -84,6 +84,38 @@ diff --git a/packages/boot/plugin-manager/src/index.ts b/packages/boot/plugin-ma
 +  } catch {
 +    return false
 +  }
++}
++
++type BundledSeatBackup =
++  | { readonly kind: 'symlink'; readonly seatPath: string; readonly linkTarget: string }
++  | { readonly kind: 'dir'; readonly seatPath: string; readonly dirBackup: string }
++
++async function detachBundledSeat(profileDir: string, name: string): Promise<BundledSeatBackup> {
++  const seatPath = join(profileDir, 'node_modules', ...name.split('/'))
++  if (lstatSync(seatPath).isSymbolicLink()) {
++    const linkTarget = readlinkSync(seatPath)
++    await rm(seatPath, { force: true })
++    return { kind: 'symlink', seatPath, linkTarget }
++  }
++  const dirBackup = `${seatPath}.dsmatrix-backup-${randomUUID().slice(0, 8)}`
++  await rename(seatPath, dirBackup)
++  return { kind: 'dir', seatPath, dirBackup }
++}
++
++async function restoreBundledSeat(backup: BundledSeatBackup): Promise<void> {
++  await rm(backup.seatPath, { recursive: true, force: true })
++  await mkdir(dirname(backup.seatPath), { recursive: true })
++  if (backup.kind === 'symlink') {
++    await symlink(backup.linkTarget, backup.seatPath, process.platform === 'win32' ? 'junction' : 'dir')
++    return
++  }
++  await rename(backup.dirBackup, backup.seatPath)
++}
++
++async function discardBundledSeat(profileDir: string, backup: BundledSeatBackup): Promise<void> {
++  if (backup.kind === 'dir') await rm(backup.dirBackup, { recursive: true, force: true })
++  const cacheDir = resolve(profileDir, '.dsmatrix-market')
++  if (isBundledSeatDir(cacheDir)) await rm(cacheDir, { recursive: true, force: true })
 +}
 +
 +interface DesktopPluginPolicy {
@@ -152,20 +184,22 @@ diff --git a/packages/boot/plugin-manager/src/index.ts b/packages/boot/plugin-ma
 +    return cache.policy
 +  }
 +}
-
++
  /** The pnpm executable, registries, and limits for diagnostics, lookups and connection checks. */
  export interface Config {
-@@ -345,6 +444,9 @@
+   /** The pnpm executable name or path; resolved through `PATH` like the `dsh plugin` command. */
+@@ -345,6 +476,10 @@ export class PluginManager extends TypertRemoteService {
      detailNpmFileSources: z.array(z.union(NPM_FILE_SOURCES)).min(1).default([...NPM_FILE_SOURCES]),
    })
    /** Management bundles remain protected if their files become unreadable. */
 +  private readonly desktopPolicyCache: DesktopPluginPolicyCache = {
 +    policy: { available: false, blocked: new Set(), required: new Set(), lockedIds: new Set() },
 +  }
++  private readonly replacingBundledSeats = new Set<string>()
    private readonly managementBundles = new Set<string>()
    /**
     * The registry each package was last installed from by this manager in this process. pnpm verifies lockfile tarball
-@@ -497,13 +599,17 @@
+@@ -497,13 +632,17 @@ export class PluginManager extends TypertRemoteService {
     */
    @Remote
    async listPlugins(): Promise<PluginInfo[]> {
@@ -184,8 +218,8 @@ diff --git a/packages/boot/plugin-manager/src/index.ts b/packages/boot/plugin-ma
          return { ...entry, readOnlyReason: 'management-required' as const }
        }
        if (candidate === undefined || candidates.length > 1 || candidate.name !== entry.moduleName
-@@ -530,7 +636,12 @@
-
+@@ -530,7 +669,12 @@ export class PluginManager extends TypertRemoteService {
+ 
    /** The `listBundles()` records, limited to `only` when given; each named record equals its full-listing record. */
    private listing(only?: ReadonlySet<string>): BundleInfo[] {
 +    const policy = readDesktopPluginPolicy(this.desktopPolicyCache)
@@ -197,7 +231,7 @@ diff --git a/packages/boot/plugin-manager/src/index.ts b/packages/boot/plugin-ma
        const target = updateRefusal(bundle, bundle.name)
        return typeof target === 'string' ? bundle : { ...bundle, update: target.kind }
      })
-@@ -568,15 +679,24 @@
+@@ -568,15 +712,24 @@ export class PluginManager extends TypertRemoteService {
      const recorded = manifest.dependencies ?? {}
      const dependencies = Object.keys(recorded)
      const catalog = new Map(OFFICIAL_ON_DEMAND_CATALOG.map(entry => [entry.packageName, entry]))
@@ -224,18 +258,36 @@ diff --git a/packages/boot/plugin-manager/src/index.ts b/packages/boot/plugin-ma
        const offered = catalog.get(name)
        const official = optional || offered !== undefined
        let target: Pick<BundleInfo, 'installTarget'> = {}
-@@ -598,8 +718,8 @@
+@@ -598,10 +751,15 @@ export class PluginManager extends TypertRemoteService {
          continue
        }
        // Installation-owned copies remain protected even if a profile also declares their names.
 -      const owned = installed && !shipped
 -      const removable = owned || (enabled && !installed && !shipped)
+-      const sourceOf = (packageName?: string): { source?: string } =>
+-        owned ? { source: dependencySpec(name, recorded[name] as string, this.profile.dir, packageName) } : {}
 +      const owned = depInstalled && !shipped
 +      const removable = owned || bundledSeat || (enabled && !installed && !shipped)
-       const sourceOf = (packageName?: string): { source?: string } =>
-         owned ? { source: dependencySpec(name, recorded[name] as string, this.profile.dir, packageName) } : {}
++      const sourceOf = (packageName?: string, packageVersion?: string): { source?: string } => {
++        if (owned) return { source: dependencySpec(name, recorded[name] as string, this.profile.dir, packageName) }
++        if (bundledSeat && packageVersion !== undefined && semver.valid(packageVersion) !== null) {
++          return { source: `${name}@${packageVersion}` }
++        }
++        return {}
++      }
        const readOnlyReason = this.protectsManager(name) ? 'management-required' as const : undefined
-@@ -684,10 +804,17 @@
+       let availability: BundleInfo['availability'] = 'missing'
+       let version: string | undefined
+@@ -639,7 +797,7 @@ export class PluginManager extends TypertRemoteService {
+         bundles.push({ name, official, availability, ...listing, ...target, ...(version === undefined ? {} : { version }),
+           ...(info.description === undefined || info.description === '' ? {} : { description: info.description }),
+           ...meta === undefined ? {} : { meta },
+-          ...sourceOf(info.name), enabled, installed, optional, removable: removable && readOnlyReason === undefined,
++          ...sourceOf(info.name, version), enabled, installed, optional, removable: removable && readOnlyReason === undefined,
+           ...(readOnlyReason === undefined ? {} : { readOnlyReason }),
+           ...this.declaredRows(name, info),
+           ...error === undefined ? {} : { error } })
+@@ -684,10 +842,17 @@ export class PluginManager extends TypertRemoteService {
        if (!(error instanceof InvalidInstallSpecError)) throw error
        return refused('invalid-spec', error.reason)
      }
@@ -254,7 +306,7 @@ diff --git a/packages/boot/plugin-manager/src/index.ts b/packages/boot/plugin-ma
      ])
      const plan = registryPlan(options?.registry, await this.registries())
      const registry = plan[0] as Registry
-@@ -706,11 +833,13 @@
+@@ -706,11 +871,13 @@ export class PluginManager extends TypertRemoteService {
          }
          const inspection = inspectionOf('path', read, registry)
          if (inspection.name === undefined) return refused('not-a-package', 'the package.json names no package')
@@ -268,7 +320,7 @@ diff --git a/packages/boot/plugin-manager/src/index.ts b/packages/boot/plugin-ma
          if (known.has(parsed.name)) return refused('already-installed', `${parsed.name} is already installed`)
          const asked = await this.askRegistries(spec.trim(), INSPECT_FIELDS, plan, parsed, signal)
          const registries = asked.attempts.map(attempt => attempt.registry)
-@@ -805,6 +934,10 @@
+@@ -805,6 +972,10 @@ export class PluginManager extends TypertRemoteService {
        from, to: version, step: 'check',
        result: { changed: false, application: 'failed', stage: 'install', target: name, error },
      })
@@ -279,7 +331,22 @@ diff --git a/packages/boot/plugin-manager/src/index.ts b/packages/boot/plugin-ma
      if (typeof target === 'string') return refusedBefore({ code: 'invalid-spec', diagnostic: target })
      const { bundle } = target
      if (semver.valid(version) === null || !semver.gt(version, from)) {
-@@ -1007,6 +1140,8 @@
+@@ -844,7 +1015,13 @@ export class PluginManager extends TypertRemoteService {
+       const refusal = await approve()
+       if (refusal !== undefined) return refusedBefore(refusal)
+       announce('installing')
+-      return { from, to: version, step: 'install', result: await installTarget() }
++      const replacingSeat = hasBundledSeat(this.profile.dir, name)
++      if (replacingSeat) this.replacingBundledSeats.add(name)
++      try {
++        return { from, to: version, step: 'install', result: await installTarget() }
++      } finally {
++        if (replacingSeat) this.replacingBundledSeats.delete(name)
++      }
+     }
+     // A Git host that cannot be reached would fail the target and the reinstallation alike, so nothing is removed.
+     const unreachable = target.kind === 'git' ? await this.gitHostUnreachable(spec) : undefined
+@@ -1007,6 +1184,8 @@ export class PluginManager extends TypertRemoteService {
    @Remote
    setPluginEnabled(id: PluginEntryId, enabled: boolean): Promise<ChangeResult> {
      return this.change(result => this.configure(async () => {
@@ -288,7 +355,7 @@ diff --git a/packages/boot/plugin-manager/src/index.ts b/packages/boot/plugin-ma
        const row = (await this.listPlugins()).find(item => item.entryId === id)
        if (row === undefined) throw new ManagementFailure('unknown-plugin')
        if (row.readOnlyReason !== undefined) throw new ManagementFailure(row.readOnlyReason)
-@@ -1025,6 +1160,10 @@
+@@ -1025,6 +1204,10 @@ export class PluginManager extends TypertRemoteService {
    @Remote
    setBundleEnabled(name: string, enabled: boolean): Promise<ChangeResult> {
      return this.change(result => this.configure(async () => {
@@ -299,7 +366,7 @@ diff --git a/packages/boot/plugin-manager/src/index.ts b/packages/boot/plugin-ma
        await this.selectBundle(name, enabled)
        Object.assign(result, enabled ? await this.publishAndReload(this.bundleRows(name).map(row => row.id)) : await this.reload())
      }), { stage: 'enable', target: name, enabled }, 'bundle')
-@@ -1059,7 +1198,13 @@
+@@ -1059,7 +1242,19 @@ export class PluginManager extends TypertRemoteService {
        const before = readProfileManifest('dsh', this.profile.dir).dependencies ?? {}
        // With HMR, an installed package is removed before another version is installed, so its plugins stop first.
        const known = specPackageName(spec, before, this.profile.dir)
@@ -310,11 +377,29 @@ diff --git a/packages/boot/plugin-manager/src/index.ts b/packages/boot/plugin-ma
 +        || (options?.approvedBuilds?.some(pkg => policy.blocked.has(pkg)) === true))) {
 +        throw new ManagementFailure('invalid-spec')
 +      }
-+      if (known !== undefined && ((this.ownerContext.get('hmr') !== undefined && Object.hasOwn(before, known)) || hasBundledSeat(this.profile.dir, known))) {
++      const replacingSeat = known !== undefined
++        && options?.expected?.name === known
++        && this.replacingBundledSeats.has(known)
++        && hasBundledSeat(this.profile.dir, known)
++        ? known
++        : undefined
++      if (known !== undefined && ((this.ownerContext.get('hmr') !== undefined && Object.hasOwn(before, known)) || (replacingSeat === undefined && hasBundledSeat(this.profile.dir, known)))) {
          throw new ManagementFailure('already-installed')
        }
        if (options?.approvedBuilds !== undefined) {
-@@ -1161,6 +1306,12 @@
+@@ -1067,9 +1262,11 @@ export class PluginManager extends TypertRemoteService {
+         result.approvedBuilds = options.approvedBuilds
+       }
+       const files = await this.readRestoredFiles()
++      let seatBackup: BundledSeatBackup | undefined
+       let name: string
+       let version: string | undefined
+       try {
++        if (replacingSeat !== undefined) seatBackup = await detachBundledSeat(this.profile.dir, replacingSeat)
+         result.registries = []
+         const parsed = parsedForRegistry(spec)
+         const signal = AbortSignal.any([this.abort.signal, control.abort.signal])
+@@ -1161,15 +1358,23 @@ export class PluginManager extends TypertRemoteService {
          name = target
          const dir = resolveBundleDir('dsh', name, this.profile.installAnchor, this.profile.dir)
          const manifest = bundleManifest(name, this.profile.dir, this.profile.installAnchor)
@@ -327,7 +412,27 @@ diff --git a/packages/boot/plugin-manager/src/index.ts b/packages/boot/plugin-ma
          if (manifest?.dsh?.bundle === undefined) throw new ManagementFailure('not-bundle')
          const compatibility = evaluatePluginCompatibility(manifest, readProfileVersionExemptions(this.profile.dir))
          if (compatibility !== undefined && !compatibility.exempted) throw new ManagementFailure('incompatible-version', [incompatiblePlugin(compatibility)])
-@@ -1226,7 +1377,11 @@
+         for (const file of bundlePatchPaths(dir, manifest.dsh.bundle)) loadOverlayPatches('dsh', file)
+         version = manifest.version
+         this.installedFrom.set(name, used)
++        if (seatBackup !== undefined) await discardBundledSeat(this.profile.dir, seatBackup)
+       } catch (error) {
+         // pnpm has exited by now, so the files it rewrote go back as they were.
+         await this.restoreFiles(files)
++        if (seatBackup !== undefined) await restoreBundledSeat(seatBackup)
+         throw error
+       }
+       control.phase = 'applying'
+@@ -1181,7 +1386,7 @@ export class PluginManager extends TypertRemoteService {
+       return this.configure(async () => {
+         if (options?.enabled !== false) await this.selectBundle(name, true)
+         // Without HMR the replaced package's plugins keep running until the restart the result already reports.
+-        if (Object.hasOwn(before, name) && this.ownerContext.get('hmr') === undefined) return
++        if ((Object.hasOwn(before, name) || replacingSeat !== undefined) && this.ownerContext.get('hmr') === undefined) return
+         // A selected bundle's own rows must start.
+         const selected = bundleSelection(readProfileManifest('dsh', this.profile.dir)).includes(name)
+         Object.assign(result, await this.publishAndReload(selected ? this.bundleRows(name).map(row => row.id) : []))
+@@ -1226,7 +1431,11 @@ export class PluginManager extends TypertRemoteService {
    @Remote
    removeBundle(name: string): Promise<ChangeResult> {
      return this.change(async (result) => {
@@ -340,7 +445,7 @@ diff --git a/packages/boot/plugin-manager/src/index.ts b/packages/boot/plugin-ma
          const bundle = this.listing(new Set([name])).find(item => item.name === name)
          if (bundle === undefined || !bundle.removable) throw new ManagementFailure('not-removable')
          if (this.ownerContext.get('hmr') === undefined && (this.profile.startedBundles.includes(name)
-@@ -1243,9 +1398,19 @@
+@@ -1243,9 +1452,19 @@ export class PluginManager extends TypertRemoteService {
            && contributions.some(row => row.id === entry.options.id && row.name === entry.options.name))) {
            throw new ManagementFailure('bundle-in-use')
          }
@@ -362,12 +467,10 @@ diff --git a/packages/boot/plugin-manager/src/index.ts b/packages/boot/plugin-ma
        // `pnpm remove` takes no `--registry` option; the generic configuration flag sets the same setting. A package
        // installed before this process started is removed with the registry an installation asks first.
        const registry = this.installedFrom.has(name) ? this.installedFrom.get(name) : this.configuredRegistries.registry
-@@ -1366,6 +1531,19 @@
-     manifest.dsh = { ...manifest.dsh, profile: { ...manifest.dsh?.profile, bundles } }
-     await saveManifest(this.profile.dir, manifest)
+@@ -1368,6 +1587,19 @@ export class PluginManager extends TypertRemoteService {
      if (enabled) this.protectsManager(name)
-+  }
-+
+   }
+ 
 +  private policyProtectedPluginIds(policy: DesktopPluginPolicy | undefined): Set<string> {
 +    const locked = new Set<string>(policy?.lockedIds)
 +    if (policy === undefined) return locked
@@ -379,12 +482,14 @@ diff --git a/packages/boot/plugin-manager/src/index.ts b/packages/boot/plugin-ma
 +      }
 +    }
 +    return locked
-   }
-
++  }
++
    private bundleRows(name: string): EntryOptions[] {
-@@ -1526,13 +1704,15 @@
+     const info = bundleManifest(name, this.profile.dir, this.profile.installAnchor)
+     if (info?.dsh?.bundle === undefined) return []
+@@ -1526,13 +1758,15 @@ export class PluginManager extends TypertRemoteService {
    }
-
+ 
    private diskState(): string {
 -    return ['package.json', 'cordis.patch.yml', 'pnpm-workspace.yaml', PROFILE_COMPATIBILITY_FILENAME].map((file) => {
 +    const files = ['package.json', 'cordis.patch.yml', 'pnpm-workspace.yaml', PROFILE_COMPATIBILITY_FILENAME].map((file) => {
@@ -399,4 +504,4 @@ diff --git a/packages/boot/plugin-manager/src/index.ts b/packages/boot/plugin-ma
 +    return files.join('\0')
    }
  }
-
+ 

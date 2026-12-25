@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -2044,9 +2046,9 @@ try {
     assert.equal(listedSeated[0].enabled, true)
     assert.equal(listedSeated[0].official, false)
     assert.equal(listedSeated[0].availability, 'profile')
-    assert.equal(listedSeated[0].source, undefined)
+    assert.equal(listedSeated[0].source, 'dsh-market-pro@1.31.0')
     assert.equal(listedSeated[0].removable, true)
-    assert.equal(listedSeated[0].update, undefined)
+    assert.equal(listedSeated[0].update, 'registry')
 
     const other = join(pmHome, 'other')
     mkdirSync(other)
@@ -2115,6 +2117,170 @@ try {
     const restarted = marketMod.seatBundledMarketForDesktop({ dshHome: pmHome, pluginDir: pmSeatSrc, runtimeAnchor })
     assert.equal(restarted.seated, false)
     assert.equal(existsSync(pmMarket), false)
+
+    // Bundled-seat dsh-market-pro can list newer registry versions, roll back cleanly on tarball failure, and upgrade to a profile dependency.
+    const pmUpHome = join(scratch, 'pm-bundled-update-home')
+    const pmUpProfileDir = join(pmUpHome, 'profiles', 'desktop')
+    mkdirSync(pmUpProfileDir, { recursive: true })
+    writeFileSync(
+      join(pmUpProfileDir, 'package.json'),
+      JSON.stringify({ name: 'dsh-profile-desktop', private: true, dsh: { profile: { bundles: ['core'] } } }, null, 2),
+      'utf8',
+    )
+    writeFileSync(join(pmUpProfileDir, 'cordis.yml'), '[]\n', 'utf8')
+    writeFileSync(join(pmUpProfileDir, 'pnpm-workspace.yaml'), 'packages: [.]\nnodeLinker: hoisted\nautoInstallPeers: false\n')
+    const pmUpSeatSrc = join(scratch, 'pm-up-seat-src')
+    mkdirSync(pmUpSeatSrc, { recursive: true })
+    writeFileSync(
+      join(pmUpSeatSrc, 'package.json'),
+      JSON.stringify({
+        name: 'dsh-market-pro',
+        version: '1.31.0',
+        description: 'Market Pro',
+        main: './plugin.mjs',
+        dsh: { bundle: { patch: './cordis.patch.yml' } },
+        peerDependencies: { '@deepseek-ai/dsh': '>=0.2.2-rc.1 <0.4.0' },
+      }),
+      'utf8',
+    )
+    writeFileSync(join(pmUpSeatSrc, 'plugin.mjs'), 'export const name = "dsh-market-pro"; export function apply() {}\n', 'utf8')
+    writeFileSync(join(pmUpSeatSrc, 'cordis.patch.yml'), '[]\n', 'utf8')
+    const pmUpSeatOutcome = marketMod.seatBundledMarketForDesktop({
+      dshHome: pmUpHome,
+      profileName: 'desktop',
+      pluginDir: pmUpSeatSrc,
+      runtimeAnchor,
+    })
+    assert.equal(pmUpSeatOutcome.seated, true, pmUpSeatOutcome.error ?? 'pmUp seat failed')
+    const pmUpMarket = join(pmUpProfileDir, 'node_modules', 'dsh-market-pro')
+    assert.ok(lstatSync(pmUpMarket).isSymbolicLink())
+
+    // Build a real npm tarball for dsh-market-pro@9.99.0 served by a local HTTP registry stub.
+    const tarStage = join(scratch, 'pm-up-tar-stage')
+    const tarPkgDir = join(tarStage, 'package')
+    mkdirSync(tarPkgDir, { recursive: true })
+    const newerManifest = {
+      name: 'dsh-market-pro',
+      version: '9.99.0',
+      description: 'Market Pro Updated',
+      main: './plugin.mjs',
+      dsh: { bundle: { patch: './cordis.patch.yml' } },
+      peerDependencies: { '@deepseek-ai/dsh': '>=0.2.2-rc.1 <0.4.0' },
+    }
+    writeFileSync(join(tarPkgDir, 'package.json'), JSON.stringify(newerManifest, null, 2), 'utf8')
+    writeFileSync(join(tarPkgDir, 'plugin.mjs'), 'export const name = "dsh-market-pro"; export const version = "9.99.0"; export function apply() {}\n', 'utf8')
+    writeFileSync(join(tarPkgDir, 'cordis.patch.yml'), '[]\n', 'utf8')
+    const tarballFile = join(scratch, 'dsh-market-pro-9.99.0.tgz')
+    const tarCmd = process.platform === 'win32' && existsSync(join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe'))
+      ? join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe')
+      : 'tar'
+    execFileSync(tarCmd, ['-czf', tarballFile, '-C', tarStage, 'package'], { stdio: 'pipe' })
+    const tarballBytes = readFileSync(tarballFile)
+    const tarballIntegrity = `sha512-${createHash('sha512').update(tarballBytes).digest('base64')}`
+    const tarballShasum = createHash('sha1').update(tarballBytes).digest('hex')
+
+    let failTarball = false
+    const regServer = createServer((req, res) => {
+      const addr = regServer.address()
+      const baseUrl = `http://127.0.0.1:${String(addr.port)}`
+      if (req.url === '/dsh-market-pro' || req.url === '/dsh-market-pro/') {
+        const body = JSON.stringify({
+          name: 'dsh-market-pro',
+          'dist-tags': { latest: '9.99.0' },
+          versions: {
+            '9.99.0': {
+              ...newerManifest,
+              dist: {
+                tarball: `${baseUrl}/dsh-market-pro/-/dsh-market-pro-9.99.0.tgz`,
+                shasum: tarballShasum,
+                integrity: tarballIntegrity,
+              },
+            },
+          },
+        })
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(body)
+        return
+      }
+      if (req.url === '/dsh-market-pro/-/dsh-market-pro-9.99.0.tgz') {
+        if (failTarball) {
+          res.writeHead(500, { 'content-type': 'text/plain' })
+          res.end('simulated tarball failure')
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(tarballBytes.length) })
+        res.end(tarballBytes)
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+    await new Promise((resolveListen) => regServer.listen(0, '127.0.0.1', resolveListen))
+    const localRegistryUrl = `http://127.0.0.1:${String(regServer.address().port)}/`
+    const pmUpProfileCtx = {
+      ...pmProfileCtx,
+      dir: pmUpProfileDir,
+      patchPath: join(pmUpProfileDir, 'cordis.patch.yml'),
+      cwd: pmUpHome,
+      home: pmUpHome,
+    }
+    const pmUpCtx = await appBootMod.boot('desktop', join(pmUpProfileDir, 'cordis.yml'), appBootMod.readProfilePatches('desktop', pmUpProfileCtx), (ctx) => {
+      ctx.provide('appReady', { onReady: (listener) => { listener(); return () => {} } })
+      ctx.provide('profileContext', pmUpProfileCtx)
+      ctx.loader.builtins.manager = pmMod.default
+    })
+    try {
+      await pmUpCtx.plugin(pmMod.default, { registry: localRegistryUrl, fallbackRegistries: [] })
+      const pmUpInstance = pmUpCtx.get('pluginManager')
+      assert.ok(pmUpInstance, 'pmUpInstance registered')
+
+      const versions = await pmUpInstance.listVersions('dsh-market-pro', { registry: localRegistryUrl })
+      assert.equal(versions.status, 'listed', JSON.stringify(versions))
+      assert.equal(versions.installed, '1.31.0')
+      assert.deepEqual(versions.versions.map((v) => v.version), ['9.99.0'])
+
+      // Failed update must restore the bundled seat symlink and keep .dsmatrix-market intact.
+      failTarball = true
+      const failedUpdate = await pmUpInstance.updateBundle('dsh-market-pro', '9.99.0', { registry: localRegistryUrl })
+      assert.equal(failedUpdate.result.application, 'failed')
+      assert.ok(lstatSync(pmUpMarket).isSymbolicLink(), 'failed update restores bundled-seat symlink')
+      assert.equal(existsSync(join(pmUpProfileDir, '.dsmatrix-market', 'package.json')), true)
+      const listedAfterFail = await pmUpInstance.listBundles({ names: ['dsh-market-pro'] })
+      assert.equal(listedAfterFail[0].version, '1.31.0')
+      assert.equal(listedAfterFail[0].update, 'registry')
+
+      // Successful update upgrades bundled seat to a managed profile dependency and cleans .dsmatrix-market.
+      failTarball = false
+      const okUpdate = await pmUpInstance.updateBundle('dsh-market-pro', '9.99.0', { registry: localRegistryUrl })
+      assert.equal(okUpdate.step, 'install')
+      assert.equal(okUpdate.result.application, 'restart-required', JSON.stringify(okUpdate))
+      assert.equal(okUpdate.result.version, '9.99.0')
+      const updatedManifest = JSON.parse(readFileSync(join(pmUpProfileDir, 'package.json'), 'utf8'))
+      assert.equal(updatedManifest.dependencies?.['dsh-market-pro'], '9.99.0')
+      assert.equal(updatedManifest.dsh?.profile?.bundles?.includes('dsh-market-pro'), true)
+      assert.equal(existsSync(join(pmUpProfileDir, '.dsmatrix-market')), false, 'bundled seat cache directory removed after upgrade')
+      const listedAfterOk = await pmUpInstance.listBundles({ names: ['dsh-market-pro'] })
+      assert.equal(listedAfterOk[0].version, '9.99.0')
+      assert.equal(listedAfterOk[0].installed, true)
+      assert.equal(listedAfterOk[0].update, 'registry')
+
+      // Next boot with older bundled 1.31.0 must defer to the user-upgraded 9.99.0 dependency.
+      const reseatAfterUpgrade = marketMod.seatBundledMarketForDesktop({
+        dshHome: pmUpHome,
+        profileName: 'desktop',
+        pluginDir: pmUpSeatSrc,
+        runtimeAnchor,
+      })
+      assert.equal(reseatAfterUpgrade.seated, true)
+      assert.equal(reseatAfterUpgrade.owned, false)
+      assert.equal(
+        JSON.parse(readFileSync(join(pmUpProfileDir, 'node_modules', 'dsh-market-pro', 'package.json'), 'utf8')).version,
+        '9.99.0',
+      )
+    } finally {
+      await pmUpCtx.fiber.dispose()
+      await new Promise((resolveClose) => regServer.close(resolveClose))
+    }
   } finally {
     await pmCtx.fiber.dispose()
   }
