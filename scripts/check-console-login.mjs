@@ -125,7 +125,7 @@ app.whenReady().then(() => {
   await aboutFromSidebar.locator('footer button').click()
   await aboutFromSidebar.waitFor({ state: 'detached' })
   await page.locator('aside.sidebar nav a[href="#/branding"]').click()
-  await page.getByRole('heading', { name: /品牌与个性化|Branding & Personalization/ }).waitFor()
+  await page.getByRole('heading', { name: /品牌与个性化|Branding & Customization/ }).waitFor()
   const brandingCallout = page.locator('.branding-main .callout.info')
   await brandingCallout.waitFor()
   const brandingCalloutText = await brandingCallout.innerText()
