@@ -56,6 +56,28 @@ const ROOT_DIR = resolve(import.meta.dirname, '..')
     assert.ok(existsSync(join(ROOT_DIR, relScript)), `registered CI check script does not exist: ${relScript}`)
   }
 
+  // Prevent Windows ERR_UNSUPPORTED_ESM_URL_SCHEME (`protocol 'd:'`) from unwrapped filesystem path dynamic imports.
+  const bareDynamicImportViolations = []
+  const scanScriptsForBareImports = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const fullPath = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        scanScriptsForBareImports(fullPath)
+      } else if (/\.(?:mjs|js|ts)$/u.test(entry.name)) {
+        const src = readFileSync(fullPath, 'utf8')
+        if (/\bimport\(\s*(?:join|resolve)\s*\(/u.test(src)) {
+          bareDynamicImportViolations.push(fullPath.slice(ROOT_DIR.length + 1).replace(/\\/gu, '/'))
+        }
+      }
+    }
+  }
+  scanScriptsForBareImports(join(ROOT_DIR, 'scripts'))
+  assert.deepEqual(
+    bareDynamicImportViolations,
+    [],
+    `dynamic import() of filesystem paths must wrap in pathToFileURL(...).href for Windows ESM compatibility: ${bareDynamicImportViolations.join(', ')}`,
+  )
+
   for (const serverOnlyScript of SERVER_ONLY_CHECK_SCRIPTS) {
     assert.ok(
       SERVER_CONSOLE_ONLY_FILES.has(serverOnlyScript),

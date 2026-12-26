@@ -3064,7 +3064,7 @@ run().catch((err) => {
 
   // Batch A4 regressions: 4-platform runtime trust, Linux AppImage sandbox check, .deb hook, macOS write preflight, Windows pending-install, telemetry overlay.
   {
-    const agentRtMod = await import(join(ROOT_DIR, 'src', 'pro', 'agent-runtime', 'index.ts'))
+    const agentRtMod = await import(pathToFileURL(join(ROOT_DIR, 'src', 'pro', 'agent-runtime', 'index.ts')).href)
     assert.equal(agentRtMod.currentRuntimePlatformKey('win32', 'x64'), 'win-x64')
     assert.equal(agentRtMod.currentRuntimePlatformKey('darwin', 'arm64'), 'mac-arm64')
     assert.equal(agentRtMod.currentRuntimePlatformKey('darwin', 'x64'), 'mac-x64')
@@ -3082,7 +3082,7 @@ run().catch((err) => {
     assert.equal(agentRtMod.buildDeviceAgentRuntimeReport(sampleState, undefined, undefined, 'darwin', 'x64').trust, 'official-signed')
     assert.equal(agentRtMod.buildDeviceAgentRuntimeReport(sampleState, undefined, undefined, 'linux', 'x64').trust, 'official-signed')
 
-    const linuxSandboxMod = await import(join(ROOT_DIR, 'src', 'pro', 'diagnostics', 'linux-sandbox.ts'))
+    const linuxSandboxMod = await import(pathToFileURL(join(ROOT_DIR, 'src', 'pro', 'diagnostics', 'linux-sandbox.ts')).href)
     assert.equal(linuxSandboxMod.shouldDisableLinuxAppImageSandbox({
       platform: 'linux',
       env: { APPIMAGE: '/tmp/DSMatrix.AppImage' },
