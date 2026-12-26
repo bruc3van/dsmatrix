@@ -319,12 +319,20 @@ export function managedPatchEntries(
   // Lock PTC runtime disableNodeApi when run_code remains available alongside file/network/tool guardrails.
   const hasNetworkRestrictions = (state.security?.network?.egress?.denyDomains?.length ?? 0) > 0
     || (state.security?.network?.egress?.allowDomains?.length ?? 0) > 0
+    || (state.security?.network?.egress?.hostnameAllowlist?.length ?? 0) > 0
+    || (state.security?.network?.egress?.allowedCidrs?.length ?? 0) > 0
     || state.security?.network?.egress?.remoteHttpEffect === 'prompt'
     || state.security?.network?.egress?.remoteHttpEffect === 'deny'
   const hasExtraToolDenials = deny.some(item => item !== 'web_search')
+  const hasFileRestrictions = state.security !== undefined && (
+    state.security.files?.protectSensitiveRead !== false
+    || state.security.files?.protectEnvFiles !== false
+    || (state.security.files?.rules?.length ?? 0) > 0
+    || (state.security.files?.boundary !== undefined && state.security.files.boundary.mode !== 'host')
+  )
   const shouldDisablePtcNodeApi = !deny.includes('run_code') && (
     state.security?.disablePtcNodeApi === true
-    || state.security?.files?.protectSensitiveRead === true
+    || hasFileRestrictions
     || hasNetworkRestrictions
     || hasExtraToolDenials
   )

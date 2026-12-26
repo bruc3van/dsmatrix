@@ -445,6 +445,237 @@ async function main() {
     const audSim = await reqAdmin('POST', '/admin/api/security/dlp-test', { sample: 'key=' + SECRET_AWS }, audCookie)
     assert.equal(audSim.status, 200, 'auditor read-only dlp-test succeeds without DB writes')
 
+    // 9b-2. Regression: partial clientGuardrails.profile switch resets omitted sub-rules to target preset
+    // while preserving non-preset custom fields and any explicitly provided sub-fields.
+    const seedCustomDomainRes = await reqAdmin('PUT', '/admin/api/security/policy', {
+      clientGuardrails: {
+        profile: 'standard',
+        locked: false,
+        network: { egress: { allowIntranetHttp: true, remoteHttpEffect: 'prompt', denyDomains: ['evil.example', '*.evil.example'] } },
+      },
+      overrides: [],
+    }, secCookie)
+    assert.equal(seedCustomDomainRes.status, 200)
+
+    const partialToStrict = await reqAdmin('PUT', '/admin/api/security/policy', {
+      clientGuardrails: { profile: 'strict', locked: true },
+    }, secCookie)
+    assert.equal(partialToStrict.status, 200)
+    const strictEff = (await reqAdmin('GET', `/admin/api/security/effective/${alice.id}`, undefined, secCookie)).body
+    const strictDesired = await app.composer.compose(
+      await app.store.user(alice.id),
+      undefined,
+      { mcp: true, branding: true, modelCapabilities: true, agentRuntime: true, forceUpdates: true, pluginPolicies: true, knowledge: true, skillBlobs: true, securityPolicy: true },
+    )
+    for (const sec of [strictEff.security, strictDesired.security]) {
+      assert.equal(sec?.profile, 'strict')
+      assert.equal(sec?.locked, true)
+      assert.equal(sec?.disallowDangerFullAccess, true, 'partial switch to strict must reset disallowDangerFullAccess')
+      assert.equal(sec?.commands?.categories?.['credential-path-access']?.effect, 'deny', 'partial switch to strict must reset credential-path-access to deny')
+      assert.equal(sec?.commands?.categories?.['script-proxy-encoded']?.effect, 'deny', 'partial switch to strict must reset script-proxy-encoded to deny')
+      assert.equal(sec?.commands?.categories?.['persistence-schedule']?.effect, 'deny', 'partial switch to strict must reset persistence-schedule to deny')
+      assert.equal(sec?.commands?.categories?.['privilege-system-config']?.effect, 'deny', 'partial switch to strict must reset privilege-system-config to deny')
+      assert.equal(sec?.commands?.optionalHardening?.wsl, true, 'partial switch to strict must enable wsl hardening')
+      assert.equal(sec?.commands?.optionalHardening?.osascript, true, 'partial switch to strict must enable osascript hardening')
+      assert.equal(sec?.network?.egress?.allowIntranetHttp, false, 'partial switch to strict must disable allowIntranetHttp')
+      assert.equal(sec?.network?.egress?.remoteHttpEffect, 'deny', 'partial switch to strict must set remoteHttpEffect=deny')
+      assert.deepEqual(sec?.network?.egress?.denyDomains, ['evil.example', '*.evil.example'], 'partial profile switch must preserve custom denyDomains')
+      assert.equal(sec?.dlp?.action, 'block', 'partial switch to strict must reset client dlp.action to block')
+    }
+
+    // Partial switch strict -> relaxed with explicit dlp.action override resets omitted fields to relaxed and keeps explicit dlp.action
+    const partialToRelaxed = await reqAdmin('PUT', '/admin/api/security/policy', {
+      clientGuardrails: { profile: 'relaxed', dlp: { action: 'redact' } },
+    }, secCookie)
+    assert.equal(partialToRelaxed.status, 200)
+    const relaxedStored = partialToRelaxed.body.policy.clientGuardrails
+    assert.equal(relaxedStored.profile, 'relaxed')
+    assert.equal(relaxedStored.locked, true, 'omitted locked field preserves current lock state')
+    assert.equal(relaxedStored.disallowDangerFullAccess, false)
+    assert.equal(relaxedStored.files?.protectEnvFiles, false)
+    assert.equal(relaxedStored.commands?.optionalHardening?.wsl, false, 'switching out of strict must reset optionalHardening.wsl')
+    assert.equal(relaxedStored.commands?.categories?.['script-proxy-encoded']?.effect, 'allow')
+    assert.equal(relaxedStored.network?.egress?.remoteHttpEffect, 'allow')
+    assert.equal(relaxedStored.dlp?.action, 'redact', 'explicit sub-field in partial profile switch must be preserved')
+
+    // Full console-style payload submission preserves explicit sub-rules even when switching profile
+    const fullConsoleSubmit = await reqAdmin('PUT', '/admin/api/security/policy', {
+      clientGuardrails: {
+        ...relaxedStored,
+        profile: 'strict',
+        files: { protectSensitiveRead: true, protectEnvFiles: false },
+      },
+    }, secCookie)
+    assert.equal(fullConsoleSubmit.status, 200)
+    assert.equal(fullConsoleSubmit.body.policy.clientGuardrails.profile, 'strict')
+    assert.equal(fullConsoleSubmit.body.policy.clientGuardrails.files?.protectEnvFiles, false, 'explicit files.protectEnvFiles=false in full submission must be preserved')
+    assert.equal(fullConsoleSubmit.body.policy.clientGuardrails.dlp?.action, 'redact', 'explicit dlp.action in full submission must be preserved')
+
+    // Reset tenant baseline back to standard and verify same-tier partial PUT preserves sibling nested fields
+    assert.equal((await reqAdmin('PUT', '/admin/api/security/policy', {
+      clientGuardrails: {
+        profile: 'standard',
+        locked: false,
+        files: {
+          protectSensitiveRead: true,
+          protectEnvFiles: true,
+          rules: [{ id: 'corp-secrets', pathPattern: '<workspace>/secrets/**', actions: ['read'], effect: 'deny', source: 'enterprise' }],
+        },
+        network: {
+          egress: {
+            allowDomains: ['docs.corp.example'],
+            denyDomains: ['evil.example'],
+            allowIntranetHttp: true,
+            remoteHttpEffect: 'prompt',
+          },
+        },
+      },
+    }, secCookie)).status, 200)
+
+    const sameTierPartial = await reqAdmin('PUT', '/admin/api/security/policy', {
+      clientGuardrails: {
+        files: { protectSensitiveRead: false },
+        network: { egress: { denyDomains: ['evil.example', '*.evil.example'] } },
+        commands: { optionalHardening: { wsl: true } },
+      },
+    }, secCookie)
+    assert.equal(sameTierPartial.status, 200)
+    const sameTierCg = sameTierPartial.body.policy.clientGuardrails
+    assert.equal(sameTierCg.files?.protectSensitiveRead, false)
+    assert.equal(sameTierCg.files?.protectEnvFiles, true, 'same-tier partial files update must preserve protectEnvFiles')
+    assert.equal(sameTierCg.files?.rules?.[0]?.id, 'corp-secrets', 'same-tier partial files update must preserve custom files.rules')
+    assert.deepEqual(sameTierCg.network?.egress?.allowDomains, ['docs.corp.example'], 'same-tier partial egress update must preserve allowDomains')
+    assert.deepEqual(sameTierCg.network?.egress?.denyDomains, ['evil.example', '*.evil.example'])
+    assert.equal(sameTierCg.network?.egress?.remoteHttpEffect, 'prompt', 'same-tier partial egress update must preserve remoteHttpEffect')
+    assert.equal(sameTierCg.commands?.optionalHardening?.wsl, true)
+    assert.equal(sameTierCg.commands?.categories?.['destructive-fs']?.effect, 'deny', 'same-tier partial commands update must preserve categories')
+
+    // Server rejects bare relative file rule pathPattern and invalid URL-shaped domain rules with 400
+    const badRelativeFileRule = await reqAdmin('PUT', '/admin/api/security/policy', {
+      clientGuardrails: {
+        files: {
+          rules: [{ id: 'bad-rel', pathPattern: 'secrets/**', actions: ['read'], effect: 'deny', source: 'enterprise' }],
+        },
+      },
+    }, secCookie)
+    assert.equal(badRelativeFileRule.status, 400, 'bare relative files.rules[].pathPattern must be rejected with 400')
+
+    const badDomainUrl = await reqAdmin('PUT', '/admin/api/security/policy', {
+      clientGuardrails: {
+        network: { egress: { denyDomains: ['https://evil.example/path'] } },
+      },
+    }, secCookie)
+    assert.equal(badDomainUrl.status, 400, 'URL with scheme/path in denyDomains must be rejected with 400')
+
+    const badHostnameAllow = await reqAdmin('PUT', '/admin/api/security/policy', {
+      clientGuardrails: {
+        network: { egress: { hostnameAllowlist: ['https://evil.example/path'] } },
+      },
+    }, secCookie)
+    assert.equal(badHostnameAllow.status, 400, 'URL with scheme/path in hostnameAllowlist must be rejected with 400')
+
+    // Blind-review Issue 7 regression: switching profile when custom profiles[tier] defines rules/domains merges instead of overwriting tenant custom arrays
+    assert.equal((await reqAdmin('PUT', '/admin/api/security/policy', {
+      profiles: {
+        strict: {
+          files: { rules: [{ id: 'preset-strict-rule', pathPattern: '<workspace>/strict-only/**', actions: ['read'], effect: 'deny', source: 'enterprise' }] },
+          network: { egress: { denyDomains: ['preset-bad.example'] } },
+        },
+      },
+      clientGuardrails: {
+        profile: 'standard',
+        files: {
+          protectSensitiveRead: true,
+          protectEnvFiles: true,
+          rules: [{ id: 'tenant-keep-rule', pathPattern: '<workspace>/keep/**', actions: ['read'], effect: 'deny', source: 'enterprise' }],
+        },
+        network: { egress: { denyDomains: ['tenant-bad.example'] } },
+      },
+    }, secCookie)).status, 200)
+    const switchWithPresetArrays = await reqAdmin('PUT', '/admin/api/security/policy', {
+      clientGuardrails: { profile: 'strict' },
+    }, secCookie)
+    assert.equal(switchWithPresetArrays.status, 200)
+    const mergedRuleIds = (switchWithPresetArrays.body.policy.clientGuardrails.files?.rules ?? []).map(r => r.id)
+    assert.ok(mergedRuleIds.includes('tenant-keep-rule'), 'switching to strict with preset rules must keep tenant custom file rules')
+    assert.ok(mergedRuleIds.includes('preset-strict-rule'), 'switching to strict with preset rules must also include preset file rules')
+    assert.deepEqual(
+      switchWithPresetArrays.body.policy.clientGuardrails.network?.egress?.denyDomains,
+      ['tenant-bad.example', 'preset-bad.example'],
+      'switching to strict with preset denyDomains must merge unique domains without dropping tenant custom domains',
+    )
+
+    // Restore standard baseline before department override test
+    assert.equal((await reqAdmin('PUT', '/admin/api/security/policy', {
+      profiles: {},
+      clientGuardrails: { profile: 'standard', locked: false, files: { protectSensitiveRead: true, protectEnvFiles: true, rules: [] }, network: { egress: { denyDomains: [] } } },
+    }, secCookie)).status, 200)
+
+    // Department override carrying partial clientGuardrails.profile='strict' (without securityProfile) also elevates rules to strict
+    // Blind-review Issue 4 regression: childUser also matches tenant profile with securityProfile='standard', so sources must attribute strict to 'department-override'
+    const deptCgOverrideRes = await reqAdmin('PUT', '/admin/api/security/policy', {
+      overrides: [
+        { id: `department:${parentDept.id}`, targetType: 'department', targetId: parentDept.id, clientGuardrails: { profile: 'strict', locked: true } },
+      ],
+    }, secCookie)
+    assert.equal(deptCgOverrideRes.status, 200)
+    const childStrictEff = (await reqAdmin('GET', `/admin/api/security/effective/${childUser.id}`, undefined, secCookie)).body
+    assert.equal(childStrictEff.security.profile, 'strict')
+    assert.equal(childStrictEff.security.commands?.categories?.['credential-path-access']?.effect, 'deny')
+    assert.equal(childStrictEff.security.dlp?.action, 'block')
+    const secProfileSource = childStrictEff.sources.find(s => s.field === 'securityProfile')
+    assert.equal(secProfileSource?.layer, 'department-override', 'securityProfile source must attribute elevation to department-override when profile tier is lower')
+    assert.equal(secProfileSource?.value, 'strict')
+
+    // Blind-review Issue 6 regression: invalid profile enum in legacy/corrupt DB row falls back safely to standard without TypeError
+    const savedRow = await db.get('SELECT client_guardrails_json FROM tenant_security_policies WHERE tenant_id = $1', [config.tenant.id])
+    await db.run(
+      'UPDATE tenant_security_policies SET client_guardrails_json = $1 WHERE tenant_id = $2',
+      [JSON.stringify({ profile: 'legacy-unknown-tier', locked: false }), config.tenant.id],
+    )
+    await app.store.bumpRevision()
+    const corruptReadRes = await reqAdmin('GET', '/admin/api/security/policy', undefined, secCookie)
+    assert.equal(corruptReadRes.status, 200, 'invalid DB profile enum must not throw 500')
+    assert.equal(corruptReadRes.body.policy.clientGuardrails.profile, 'standard')
+    await db.run(
+      'UPDATE tenant_security_policies SET client_guardrails_json = $1 WHERE tenant_id = $2',
+      [savedRow.client_guardrails_json, config.tenant.id],
+    )
+    await app.store.bumpRevision()
+
+    // 9b-3. Regression: gateway DLP excludePublicExamples exempts sequential hex doc placeholder sk-1234567890abcdef*
+    // (including Authorization: Bearer curl examples) while blocking it when excludePublicExamples=false and always blocking real high-entropy keys.
+    const SEQ_HEX_PLACEHOLDER = 'sk-1234567890abcdef1234567890abcdef'
+    const REAL_RANDOM_HEX_SK = 'sk-4f8a2c9e1b7d3a6f5e0c8b2d4a9f1e7c'
+    assert.equal((await reqAdmin('PUT', '/admin/api/security/policy', {
+      gatewayDlp: { enabled: true, action: 'block', blockHistoricalMessages: false, excludePublicExamples: true },
+      overrides: [],
+    }, secCookie)).status, 200)
+    const seqAllowedRes = await fetch(base + '/llm/v1/chat/completions', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-chat', messages: [{ role: 'user', content: `curl -H "Authorization: Bearer ${SEQ_HEX_PLACEHOLDER}" https://api.openai.com/v1/chat/completions` }] }),
+    })
+    assert.equal(seqAllowedRes.status, 200, 'excludePublicExamples=true must allow Authorization: Bearer sequential hex placeholder')
+    const realBlockedRes = await fetch(base + '/llm/v1/chat/completions', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-chat', messages: [{ role: 'user', content: `Authorization: Bearer ${REAL_RANDOM_HEX_SK}` }] }),
+    })
+    assert.equal(realBlockedRes.status, 400, 'excludePublicExamples=true must still block real random hex sk-* key')
+    assert.equal((await realBlockedRes.json()).error?.type, 'dlp_policy_blocked')
+
+    assert.equal((await reqAdmin('PUT', '/admin/api/security/policy', {
+      gatewayDlp: { enabled: true, action: 'block', blockHistoricalMessages: false, excludePublicExamples: false },
+    }, secCookie)).status, 200)
+    const seqBlockedRes = await fetch(base + '/llm/v1/chat/completions', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-chat', messages: [{ role: 'user', content: `curl -H "Authorization: Bearer ${SEQ_HEX_PLACEHOLDER}"` }] }),
+    })
+    assert.equal(seqBlockedRes.status, 400, 'excludePublicExamples=false must block Authorization: Bearer sequential hex placeholder')
+    assert.equal((await seqBlockedRes.json()).error?.type, 'dlp_policy_blocked')
+
     // 9c. Regression: ReDoS rejection across ignorePatterns / ruleOverrides / commands.customRules
     const badIgnoreOverride = await reqAdmin('PUT', '/admin/api/security/policy', {
       gatewayDlp: { enabled: true, action: 'audit', ruleOverrides: { 'aws-access-key': { ignorePatterns: ['(a+)+$'] } } },

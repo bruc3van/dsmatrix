@@ -148,6 +148,34 @@ export function classifyIpAddress(rawIp: string): NetworkAddressClass | undefine
   return undefined
 }
 
+const HOSTNAME_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/iu
+
+export function validateHostnameRulePattern(pattern: string): { ok: boolean; reason?: string } {
+  const trimmed = pattern.trim()
+  if (trimmed === '') {
+    return { ok: false, reason: '域名规则不能为空' }
+  }
+  if (trimmed.length > 255) {
+    return { ok: false, reason: '域名规则长度不能超过 255 字符' }
+  }
+  if (/\s/u.test(trimmed) || trimmed.includes('://') || trimmed.includes('/') || trimmed.includes('?') || trimmed.includes('#') || trimmed.includes(':')) {
+    return { ok: false, reason: `域名规则「${trimmed}」仅允许填写主机名或 *.domain.com，不能包含协议头、端口或路径` }
+  }
+  const normalized = trimmed.toLowerCase().replace(/\.+$/u, '')
+  const body = normalized.startsWith('*.') ? normalized.slice(2) : normalized
+  if (body.includes('*')) {
+    return { ok: false, reason: `域名规则「${trimmed}」仅支持前缀 *. 通配子域名` }
+  }
+  const labels = body.split('.')
+  if (labels.length === 0 || (normalized.startsWith('*.') && labels.length < 2)) {
+    return { ok: false, reason: `域名规则「${trimmed}」格式无效，通配规则须为 *.domain.com 形式` }
+  }
+  if (!labels.every(label => HOSTNAME_LABEL_RE.test(label))) {
+    return { ok: false, reason: `域名规则「${trimmed}」包含非法主机名字符` }
+  }
+  return { ok: true }
+}
+
 export function matchHostnamePattern(hostname: string, pattern: string): boolean {
   const host = hostname.trim().toLowerCase().replace(/^\[|\]$/gu, '').replace(/\.+$/u, '')
   const pat = pattern.trim().toLowerCase().replace(/\.+$/u, '')

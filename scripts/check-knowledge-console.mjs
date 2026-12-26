@@ -385,6 +385,19 @@ app.whenReady().then(() => {
   await page.getByText(/项目空间仅支持显式成员池授权|Project spaces use explicit member pools only/).waitFor()
   await page.getByText(/文件夹分享人授权（只读）|Folder sharers \(read-only\)/).waitFor()
 
+  // Verify profile KB picker greys out project spaces with explicit disabled state & reason while keeping department spaces selectable
+  await page.goto(`${base}/console/#/profiles/${profRes.body.id}/extensions`)
+  await page.reload()
+  await page.getByRole('button', { name: /从知识库选择|Choose from knowledge base/ }).click()
+  const kbPickerDialog = page.locator('dialog[open]')
+  await kbPickerDialog.waitFor()
+  const disabledProjectCard = kbPickerDialog.locator('.check.disabled', { hasText: 'Project X' })
+  await disabledProjectCard.waitFor()
+  assert.equal(await disabledProjectCard.locator('input[type="checkbox"]').isDisabled(), true, 'project space checkbox must be disabled in profile KB picker')
+  await disabledProjectCard.getByText(/项目空间仅通过成员池授权，不支持绑定到场景包|Project spaces use explicit member pools only and cannot be linked to profiles/).waitFor()
+  await kbPickerDialog.locator('.dialog-foot').getByRole('button', { name: /取消|Cancel/ }).click()
+  await kbPickerDialog.waitFor({ state: 'hidden' })
+
   // Verify auditor sees read-only permissions view even if inheriting space manage via department
   const audStatus = await page.evaluate(async () => {
     const res = await fetch('/admin/api/login/dev', {

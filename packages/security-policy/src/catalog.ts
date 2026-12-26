@@ -959,7 +959,9 @@ export function mergeDesiredSecurityPolicies(
 
   const mergedDlp: ClientDlpPolicyConfig | undefined = (base.dlp !== undefined || extra.dlp !== undefined)
     ? {
-        enabled: base.dlp?.enabled === true || extra.dlp?.enabled === true,
+        ...(base.dlp?.enabled !== undefined || extra.dlp?.enabled !== undefined
+          ? { enabled: base.dlp?.enabled === true || extra.dlp?.enabled === true }
+          : {}),
         ...(tightenDlpAction(base.dlp?.action, extra.dlp?.action) !== undefined
           ? { action: tightenDlpAction(base.dlp?.action, extra.dlp?.action) }
           : {}),
@@ -983,8 +985,12 @@ export function mergeDesiredSecurityPolicies(
     ...(base.files !== undefined || extra.files !== undefined
       ? {
           files: {
-            protectSensitiveRead: base.files?.protectSensitiveRead === true || extra.files?.protectSensitiveRead === true,
-            protectEnvFiles: base.files?.protectEnvFiles === true || extra.files?.protectEnvFiles === true,
+            ...(base.files?.protectSensitiveRead !== undefined || extra.files?.protectSensitiveRead !== undefined
+              ? { protectSensitiveRead: base.files?.protectSensitiveRead === true || extra.files?.protectSensitiveRead === true }
+              : {}),
+            ...(base.files?.protectEnvFiles !== undefined || extra.files?.protectEnvFiles !== undefined
+              ? { protectEnvFiles: base.files?.protectEnvFiles === true || extra.files?.protectEnvFiles === true }
+              : {}),
             ...(extra.files?.boundary ?? base.files?.boundary !== undefined
               ? { boundary: extra.files?.boundary ?? base.files?.boundary }
               : {}),
@@ -995,7 +1001,9 @@ export function mergeDesiredSecurityPolicies(
     ...(base.commands !== undefined || extra.commands !== undefined
       ? {
           commands: {
-            enabled: base.commands?.enabled === true || extra.commands?.enabled === true,
+            ...(base.commands?.enabled !== undefined || extra.commands?.enabled !== undefined
+              ? { enabled: base.commands?.enabled === true || extra.commands?.enabled === true }
+              : {}),
             ...(Object.keys(mergedCategories).length > 0 ? { categories: mergedCategories } : {}),
             ...(optionalHardening !== undefined ? { optionalHardening } : {}),
             ...(customCmdRules.length > 0 ? { customRules: customCmdRules } : {}),

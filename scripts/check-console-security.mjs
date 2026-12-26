@@ -135,6 +135,30 @@ app.whenReady().then(() => {
   await page.getByRole('group', { name: '默认处置方式' }).getByRole('button', { name: '自动脱敏' }).click()
   await page.locator('.tabs a', { hasText: '客户端规则' }).click()
   await page.getByText('客户端默认安全规则', { exact: true }).waitFor()
+  await page.getByText('显式拒绝优先于白名单；填 evil.com 仅匹配精确域名，如需包含所有子域名请同时添加 *.evil.com', { exact: true }).waitFor()
+  await page.getByRole('button', { name: '新增文件规则' }).click()
+  const fileRuleDialog = page.locator('dialog[open]')
+  await fileRuleDialog.waitFor()
+  await fileRuleDialog.getByText('支持路径前缀：<workspace>/（当前工作区目录）、~/（用户主目录）、<clientHome>/（客户端配置目录），支持 * 与 ** 通配符', { exact: true }).waitFor()
+  const fileRuleIdBox = fileRuleDialog.getByPlaceholder('corp-secrets-dir')
+  const fileRulePathBox = fileRuleDialog.getByPlaceholder('例如：<workspace>/secrets/** 或 ~/Documents/payroll/**')
+  await fileRuleIdBox.fill('corp-secrets-dir')
+  await fileRuleDialog.getByRole('button', { name: '添加规则' }).click()
+  await fileRuleDialog.getByText('请输入路径匹配模式', { exact: true }).waitFor()
+  assert.equal(await fileRuleIdBox.getAttribute('aria-invalid'), null, 'empty path must not mark valid rule ID input invalid')
+  assert.equal(await fileRulePathBox.getAttribute('aria-invalid'), 'true', 'empty path must mark path pattern input invalid')
+  await fileRulePathBox.fill('secrets/**')
+  await fileRuleDialog.getByRole('button', { name: '添加规则' }).click()
+  await fileRuleDialog.getByText('路径匹配模式须以 <workspace>/、~/、<clientHome>/、**/ 或绝对路径开头，避免相对路径不生效', { exact: true }).waitFor()
+  await fileRulePathBox.fill('<workspace>/secrets/**')
+  assert.equal(await fileRulePathBox.getAttribute('aria-invalid'), null, 'editing path pattern must clear aria-invalid')
+  await fileRuleDialog.getByRole('button', { name: '添加规则' }).click()
+  await fileRuleDialog.waitFor({ state: 'hidden' })
+  await page.locator('td', { hasText: '<workspace>/secrets/**' }).waitFor()
+  const denyDomainsBox = page.getByPlaceholder('显式拒绝域名，如 evil.com, *.evil.com')
+  await denyDomainsBox.fill('https://evil.com/path')
+  await page.getByText('域名「https://evil.com/path」仅填写主机名或 *.domain.com，请勿包含协议头、端口或路径', { exact: true }).waitFor()
+  await denyDomainsBox.fill('evil.com, *.evil.com')
   await page.getByRole('group', { name: '默认防护级别' }).getByRole('button', { name: '严格' }).click()
   assert.equal(
     await page.getByRole('switch', { name: '禁止跳过安全确认' }).getAttribute('aria-checked'),
@@ -178,6 +202,7 @@ app.whenReady().then(() => {
     'true',
     'Strict tier client DLP action must persist across reload',
   )
+  await page.locator('td', { hasText: '<workspace>/secrets/**' }).waitFor()
 
   // 4. Effective member policy inspector drawer (auto-loads first active member Alice Member)
   await page.locator('.page-head').getByRole('button', { name: '成员策略排查' }).click()

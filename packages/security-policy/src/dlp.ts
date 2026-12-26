@@ -174,8 +174,7 @@ export const BUILTIN_HIGH_CONFIDENCE_DLP_RULES: readonly DlpRule[] = [
     allowedActions: ['audit', 'redact', 'block'],
     action: 'redact',
     keywords: ['authorization', 'cookie', 'set-cookie'],
-    pattern: '\\b(?:authorization|cookie|set-cookie)\\s*:\\s*(?!\\[REDACTED:|<REDACTED)([^\\r\\n]{8,512})',
-    secretGroup: 1,
+    pattern: '"(?:authorization|cookie|set-cookie)\\s*:\\s*(?!\\[REDACTED:|<REDACTED)([^"\\r\\n]{8,512})"|\'(?:authorization|cookie|set-cookie)\\s*:\\s*(?!\\[REDACTED:|<REDACTED)([^\'\\r\\n]{8,512})\'|\\b(?:authorization|cookie|set-cookie)\\s*:\\s*(?!\\[REDACTED:|<REDACTED)([^\\r\\n]{8,512})',
   },
   {
     id: 'auth-bearer-basic',
@@ -200,7 +199,7 @@ export const BUILTIN_LOW_CONFIDENCE_DLP_RULES: readonly DlpRule[] = [
     confidence: 'low',
     allowedActions: ['audit'],
     action: 'audit',
-    pattern: '(?:["\']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|secret[_-]?key|app[_-]?secret|密码|口令|密钥)["\']?\\s*[:=：]\\s*)(?!\\[REDACTED:|<REDACTED)(?:"([^"\\r\\n]{8,256})"|\'([^\'\\r\\n]{8,256})\'|(\\$\\{[^}\\r\\n]+\\}|\\{\\{[^}\\r\\n]+\\}\\}|<[^>\\r\\n]+>|[^\\s&,;"\'}\\]\\r\\n]{8,256}))',
+    pattern: '(?:["\']?(?:api[_-]?(?:key|secret)|access[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|secret[_-]?key|app[_-]?secret|密码|口令|密钥)["\']?\\s*[:=：]\\s*)(?!\\[REDACTED:|<REDACTED)(?:"([^"\\r\\n]{8,256})"|\'([^\'\\r\\n]{8,256})\'|(\\$\\{[^}\\r\\n]+\\}|\\{\\{[^}\\r\\n]+\\}\\}|<[^>\\r\\n]+>|[^\\s&,;"\'}\\]\\r\\n]{8,256}))',
     minLength: 8,
     minEntropy: 2.6,
   },
@@ -215,7 +214,7 @@ export const BUILTIN_PUBLIC_EXAMPLE_EXCLUSIONS: readonly RegExp[] = [
   /^AKIAIOSFODNN7EXAMPLE$/u,
   /^wJalrXUtnFEMI\/K7MDENG\/bPxRfiCYEXAMPLEKEY$/u,
   /^eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ\.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c$/u,
-  /^sk-(?:test|example|placeholder|dummy|fake|sample|your)[-_A-Za-z0-9]*$/iu,
+  /^sk-(?:(?:ant-api\d{2}|proj)-)?(?:test|example|placeholder|dummy|fake|sample|your)[-_A-Za-z0-9]*$/iu,
   /^gh[pousr]_(?:0{20,}|example[A-Za-z0-9_]*|test[A-Za-z0-9_]*)$/iu,
   /^xox[abprs]-(?:0{6,}|example|test)[A-Za-z0-9-]*$/iu,
   /^(?:LTAI|AKID)(?:EXAMPLE|TEST|0{10,})[A-Za-z0-9]*$/iu,
@@ -223,6 +222,80 @@ export const BUILTIN_PUBLIC_EXAMPLE_EXCLUSIONS: readonly RegExp[] = [
   /^\[REDACTED:[^\]]+\]$/u,
   /^<REDACTED[^>]*>$/u,
 ]
+
+const PUBLIC_EXAMPLE_TOKEN_PREFIX_RE = /^(?:sk-(?!dsmatrix-)(?:ant-api\d{2}-|proj-)?|gh[pousr]_|github_pat_|xox[abprs]-|LTAI|AKID|AKIA|ASIA|AIza(?:Sy)?)/u
+const AUTH_SCHEME_VALUE_RE = /^(?:Bearer|Basic)\s+([^\s"']+)$/iu
+const AUTHORIZATION_HEADER_MATCH_RE = /^["']?\s*authorization\s*:/iu
+const CANONICAL_PLACEHOLDER_SEQUENCES = [
+  '0123456789',
+  '1234567890',
+  '9876543210',
+  '0987654321',
+  '0123456789abcdef',
+  '1234567890abcdef',
+  'fedcba9876543210',
+  'fedcba0987654321',
+  'abcdefghijklmnopqrstuvwxyz',
+  'zyxwvutsrqponmlkjihgfedcba',
+]
+
+function isLowComplexityTokenPlaceholder(secretValue: string): boolean {
+  const prefixMatch = PUBLIC_EXAMPLE_TOKEN_PREFIX_RE.exec(secretValue)
+  if (prefixMatch === null) return false
+  const body = secretValue.slice(prefixMatch[0].length)
+  if (body.length < 12) return false
+  const core = body.replace(/[-_]/gu, '')
+  if (core.length < 12) return false
+
+  const isUniformCase = core === core.toLowerCase() || core === core.toUpperCase()
+  const lower = core.toLowerCase()
+
+  if (new Set(lower).size === 1) return true
+
+  if (isUniformCase) {
+    for (const seq of CANONICAL_PLACEHOLDER_SEQUENCES) {
+      const tiled = seq.repeat(Math.ceil(lower.length / seq.length) + 1)
+      if (tiled.includes(lower)) return true
+    }
+  }
+
+  // Exact periodic repetition of a short motif (e.g. deadbeef*4 or 1234567890abcdef*2).
+  // Restrict periods > 4 to uniform-case strings of length >= 16 so mixed-case random keys never match.
+  const maxPeriod = Math.min(16, Math.floor(core.length / 2))
+  for (let period = 1; period <= maxPeriod; period += 1) {
+    if (period > 4 && (!isUniformCase || core.length < 16)) continue
+    const motif = core.slice(0, period)
+    if (motif.repeat(Math.ceil(core.length / period)).slice(0, core.length) === core) {
+      return true
+    }
+  }
+  return false
+}
+
+function matchesDirectPublicExample(secretValue: string): boolean {
+  return BUILTIN_PUBLIC_EXAMPLE_EXCLUSIONS.some(re => re.test(secretValue))
+    || isLowComplexityTokenPlaceholder(secretValue)
+}
+
+export interface PublicExampleCheckContext {
+  ruleId?: string
+  fullMatch?: string
+}
+
+export function isPublicExampleSecret(secretValue: string, context?: PublicExampleCheckContext): boolean {
+  if (matchesDirectPublicExample(secretValue)) return true
+  if (
+    context?.ruleId === 'http-auth-header'
+    && context.fullMatch !== undefined
+    && AUTHORIZATION_HEADER_MATCH_RE.test(context.fullMatch)
+  ) {
+    const schemeMatch = AUTH_SCHEME_VALUE_RE.exec(secretValue.trim())
+    if (schemeMatch !== null && schemeMatch[1] !== undefined) {
+      return matchesDirectPublicExample(schemeMatch[1])
+    }
+  }
+  return false
+}
 
 const TEMPLATE_INTERPOLATION_RE = /^\$\{[^}]+\}$|^\{\{[^}]+\}\}$|^<[^<>]+>$|^%[A-Za-z0-9_]+%$|^\$[A-Za-z_][A-Za-z0-9_]*$|^[A-Z][A-Z0-9_]{5,}$/u
 const BASE64_IMAGE_DATA_URL_RE = /data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{64,}/giu
@@ -534,7 +607,7 @@ function extractSecretSlice(match: RegExpExecArray, rule: DlpRule): { value: str
     }
     return undefined
   }
-  if (rule.id === 'kv-secret-heuristic') {
+  if (rule.id === 'kv-secret-heuristic' || rule.id === 'http-auth-header') {
     const captured = match[1] ?? match[2] ?? match[3]
     if (typeof captured !== 'string' || captured.length === 0) return undefined
     const idx = match[0].lastIndexOf(captured)
@@ -635,7 +708,7 @@ export function compileDlpEngine(rules: readonly DlpRule[]): CompiledDlpEngine {
             const secretEnd = secretStart + secretValue.length
 
             if (overlapsSkipped(secretStart, secretEnd, skippedRanges)) continue
-            if (excludePublicExamples && BUILTIN_PUBLIC_EXAMPLE_EXCLUSIONS.some(re => re.test(secretValue))) continue
+            if (excludePublicExamples && isPublicExampleSecret(secretValue, { ruleId: entry.rule.id, fullMatch: match[0] })) continue
 
             const allIgnore = [...entry.ignoreRegexes, ...extraIgnore]
             if (allIgnore.some(re => { re.lastIndex = 0; return re.test(secretValue) })) continue

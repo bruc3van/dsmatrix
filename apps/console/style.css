@@ -376,12 +376,14 @@ textarea.code { font-family: var(--ds-font-family-code); font-size: 13px; line-h
 textarea.skill { font-family: var(--ds-font-family-code); font-size: 13px; line-height: 20px; min-height: 160px; }
 .check { display: flex; align-items: flex-start; gap: 10px; padding: 11px 13px; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md); cursor: pointer; background: var(--console-canvas); transition: background-color var(--ds-transition-duration-fast) var(--ds-ease-in-out), border-color var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
 .check.on { background: var(--dsw-alias-bg-module-platform); border-color: var(--dsw-alias-brand-primary); }
+.check.disabled { opacity: 0.72; cursor: default; background: var(--console-surface); }
 .check .check-title { font-weight: 500; font-size: 14px; line-height: 22px; color: var(--dsw-alias-label-primary); }
 .check .check-desc { font-size: 13px; line-height: 20px; color: var(--console-ink-secondary); margin-top: 2px; }
 .checks { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; margin-bottom: 16px; }
 @media (hover: hover) {
   .check:hover { background: var(--dsw-alias-interactive-bg-hover); }
   .check.on:hover { background: var(--dsw-alias-bg-module-platform); }
+  .check.disabled:hover { background: var(--console-surface); }
 }
 .inline-add { display: flex; gap: 8px; margin: 10px 0 8px; }
 .inline-add input { flex: 1; min-width: 0; }

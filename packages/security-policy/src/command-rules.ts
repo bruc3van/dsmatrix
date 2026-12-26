@@ -3,9 +3,10 @@ import type {
   CommandPolicyConfig,
   CommandRiskCategory,
   FileAccessRule,
+  FileAction,
   RuleEffect,
 } from './catalog.ts'
-import { evaluateFileAccess, type FileEvaluationContext } from './file-rules.ts'
+import { buildBuiltinFileRules, evaluateFileAccess, type FileEvaluationContext } from './file-rules.ts'
 import { isPathInsideRoot, normalizePathForCompare, resolvePathWithNonExistentTail } from './path-fence.ts'
 
 export interface CommandEvaluationResult {
@@ -716,6 +717,77 @@ const SHELL_INTERPRETERS = new Set(['sh', 'bash', 'zsh', 'dash', 'pwsh', 'powers
 const REMOTE_FETCHERS = new Set(['curl', 'wget', 'iwr', 'invoke-webrequest', 'irm', 'invoke-restmethod'])
 const PERSISTENCE_FILES = new Set(['.bashrc', '.zshrc', '.profile', '.bash_profile', '.zprofile'])
 
+const BUILTIN_CREDENTIAL_PATH_RULES: readonly FileAccessRule[] = buildBuiltinFileRules({
+  protectSensitiveRead: true,
+  protectEnvFiles: false,
+})
+
+const DELETE_FILE_COMMANDS = new Set(['rm', 'rmdir', 'unlink', 'del', 'rd', 'remove-item', 'ri', 'shred'])
+const WRITE_FILE_COMMANDS = new Set(['tee', 'touch', 'truncate', 'chmod', 'chown'])
+
+function actionsForCommandArg(cmd: string, args: readonly ShellToken[], argIndex: number, rawToken: string): FileAction[] {
+  if (DELETE_FILE_COMMANDS.has(cmd)) return ['delete']
+  if (WRITE_FILE_COMMANDS.has(cmd)) return ['write']
+  if (cmd === 'dd') {
+    if (/^of=/iu.test(rawToken)) return ['write']
+    return ['read']
+  }
+  if (cmd === 'sed') {
+    const inPlace = args.some(a => a.value === '-i' || a.value.startsWith('-i') || a.value === '--in-place' || a.value.startsWith('--in-place='))
+    return inPlace ? ['read', 'write'] : ['read']
+  }
+  if (cmd === 'cp' || cmd === 'mv') {
+    let lastPositionalIdx = -1
+    for (let i = 0; i < args.length; i += 1) {
+      const val = args[i]?.value ?? ''
+      if (val !== '' && !val.startsWith('-')) lastPositionalIdx = i
+    }
+    if (argIndex === lastPositionalIdx && lastPositionalIdx >= 0) return ['write']
+    return cmd === 'mv' ? ['read', 'delete'] : ['read']
+  }
+  return ['read']
+}
+
+function evaluateCommandCredentialPath(
+  candidate: string,
+  action: FileAction,
+  config: CommandPolicyConfig | undefined,
+  fileRules: readonly FileAccessRule[],
+  fileContext: FileEvaluationContext,
+  currentCwd: string,
+  rawSegment: string,
+): CommandEvaluationResult | undefined {
+  const fileEval = evaluateFileAccess(
+    { rawPath: candidate, action, toolName: 'bash' },
+    fileRules,
+    { ...fileContext, baseDir: currentCwd },
+  )
+  const catDecision = pickCategoryDecision('credential-path-access', config, rawSegment)
+  if (fileEval.effect !== 'allow') {
+    // Hard file denials (e.g., ~/.ssh/id_rsa or DSMatrix managed state) must never be downgraded by category settings.
+    return fileEval.effect === 'deny'
+      ? {
+          ...catDecision,
+          effect: 'deny',
+          onNonInteractive: 'deny',
+          allowSessionRemember: false,
+        }
+      : catDecision
+  }
+  // Keep credential-path-access effective even when files.protectSensitiveRead is turned off.
+  if (fileEval.ruleId === 'file.default-allow' && catDecision.effect !== 'allow') {
+    const credEval = evaluateFileAccess(
+      { rawPath: candidate, action, toolName: 'bash' },
+      BUILTIN_CREDENTIAL_PATH_RULES,
+      { ...fileContext, baseDir: currentCwd, boundary: undefined },
+    )
+    if (credEval.effect !== 'allow') {
+      return catDecision
+    }
+  }
+  return undefined
+}
+
 function pickCategoryDecision(
   category: CommandRiskCategory,
   config: CommandPolicyConfig | undefined,
@@ -897,16 +969,22 @@ function evaluateSingleLevel(
       worst = stricterResult(worst, pickCategoryDecision('privilege-system-config', config, seg.raw))
     }
 
-    // 9. Credential path access check across command arguments & redirection targets
-    // Note: git/docker/kubectl/npm are allowed when their CLI args do NOT explicitly carry a protected credential path.
-    const checkPaths = [
-      ...args.flatMap((tok, idx) => (isNonExecutingLiteralSlot(cmd, args, idx) ? [] : extractPathCandidatesFromToken(tok.value))),
-      ...seg.redirectionTargets,
-      ...seg.inputRedirectionTargets,
+    // 9. Credential & custom file rule path check across command arguments & redirection targets
+    // Note: git/docker/kubectl/npm are allowed when their CLI args do NOT explicitly carry a protected path.
+    const hasCustomFileRules = fileRules.some(rule => rule.source !== 'builtin')
+    const checkTargets: Array<{ candidate: string; actions: FileAction[] }> = [
+      ...args.flatMap((tok, idx) => {
+        if (isNonExecutingLiteralSlot(cmd, args, idx)) return []
+        const actions = actionsForCommandArg(cmd, args, idx, tok.value)
+        return extractPathCandidatesFromToken(tok.value).map(candidate => ({ candidate, actions }))
+      }),
+      ...seg.redirectionTargets.map(candidate => ({ candidate, actions: ['write'] as FileAction[] })),
+      ...seg.inputRedirectionTargets.map(candidate => ({ candidate, actions: ['read'] as FileAction[] })),
     ]
-    for (const candidate of checkPaths) {
-      if (candidate === '' || candidate === '-' || candidate.startsWith('--') || /^https?:\/\//iu.test(candidate)) continue
-      const looksLikePath = candidate.includes('/')
+    for (const { candidate, actions } of checkTargets) {
+      if (candidate === '' || candidate === '-' || candidate.startsWith('-') || /^https?:\/\//iu.test(candidate)) continue
+      const looksLikePath = hasCustomFileRules
+        || candidate.includes('/')
         || candidate.includes('\\')
         || candidate.startsWith('~')
         || candidate.startsWith('$HOME')
@@ -915,45 +993,20 @@ function evaluateSingleLevel(
         || candidate.startsWith('.env')
         || candidate.startsWith('<clientHome>')
       if (!looksLikePath) continue
-      const fileEval = evaluateFileAccess(
-        { rawPath: candidate, action: 'read', toolName: 'bash' },
-        fileRules,
-        { ...fileContext, baseDir: currentCwd },
-      )
-      if (fileEval.effect !== 'allow') {
-        const catDecision = pickCategoryDecision('credential-path-access', config, seg.raw)
-        // Hard file denials (e.g., ~/.ssh/id_rsa or DSMatrix managed state) must never be downgraded by category settings.
-        const effectiveDecision: CommandEvaluationResult = fileEval.effect === 'deny'
-          ? {
-              ...catDecision,
-              effect: 'deny',
-              onNonInteractive: 'deny',
-              allowSessionRemember: false,
-            }
-          : catDecision
-        worst = stricterResult(worst, effectiveDecision)
+      for (const action of actions) {
+        const credDecision = evaluateCommandCredentialPath(candidate, action, config, fileRules, fileContext, currentCwd, seg.raw)
+        if (credDecision !== undefined) {
+          worst = stricterResult(worst, credDecision)
+        }
       }
     }
     if ((cmd === 'ssh' || cmd === 'scp') && args.some(a => a.value === '-i')) {
       const idx = args.findIndex(a => a.value === '-i')
       const keyArg = args[idx + 1]?.value
       if (keyArg !== undefined) {
-        const fileEval = evaluateFileAccess(
-          { rawPath: keyArg, action: 'read', toolName: 'bash' },
-          fileRules,
-          { ...fileContext, baseDir: currentCwd },
-        )
-        if (fileEval.effect !== 'allow') {
-          const catDecision = pickCategoryDecision('credential-path-access', config, seg.raw)
-          const effectiveDecision: CommandEvaluationResult = fileEval.effect === 'deny'
-            ? {
-                ...catDecision,
-                effect: 'deny',
-                onNonInteractive: 'deny',
-                allowSessionRemember: false,
-              }
-            : catDecision
-          worst = stricterResult(worst, effectiveDecision)
+        const credDecision = evaluateCommandCredentialPath(keyArg, 'read', config, fileRules, fileContext, currentCwd, seg.raw)
+        if (credDecision !== undefined) {
+          worst = stricterResult(worst, credDecision)
         }
       }
     }

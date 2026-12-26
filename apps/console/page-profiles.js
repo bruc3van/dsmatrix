@@ -1292,6 +1292,7 @@ function extensionsTab(draft, changed, writable, librarySkills = [], libraryMcps
 async function pickKnowledgeFromLibrary(spec, kbLibraryRef, redraw) {
   const allList = await api('GET', '/admin/api/kb/spaces?includeArchived=0&includeFolders=1')
   const list = allList.filter(item => item.spaceType !== 'project')
+  const projectSpaces = allList.filter(item => item.spaceType === 'project')
   kbLibraryRef.items = allList
   const foldersBySpace = new Map()
   const missingFolders = []
@@ -1325,13 +1326,15 @@ async function pickKnowledgeFromLibrary(spec, kbLibraryRef, redraw) {
     isDirty: () => !sameMembers(chosen, initial),
     build: (close) => {
       const listHost = h('div', { class: 'preset-picker-list' })
+      const matchesQuery = (item, q) => q === ''
+        || item.name.toLowerCase().includes(q)
+        || item.slug.toLowerCase().includes(q)
+        || (item.description ?? '').toLowerCase().includes(q)
       const drawList = () => {
         const q = query.trim().toLowerCase()
-        const matched = list.filter(item => q === ''
-          || item.name.toLowerCase().includes(q)
-          || item.slug.toLowerCase().includes(q)
-          || (item.description ?? '').toLowerCase().includes(q))
-        if (matched.length === 0) {
+        const matched = list.filter(item => matchesQuery(item, q))
+        const matchedProjects = projectSpaces.filter(item => matchesQuery(item, q))
+        if (matched.length === 0 && matchedProjects.length === 0) {
           listHost.replaceChildren(h('p', { class: 'muted' }, t('没有匹配的知识空间')))
           return
         }
@@ -1340,29 +1343,44 @@ async function pickKnowledgeFromLibrary(spec, kbLibraryRef, redraw) {
           folders.add('')
           return [...folders].sort().map(pathPrefix => ({ item, pathPrefix }))
         })
-        listHost.replaceChildren(h('div', { class: 'checks' }, options.map(({ item, pathPrefix }) => {
+        const deptCards = options.map(({ item, pathPrefix }) => {
           const key = item.id + '\0' + pathPrefix.toLowerCase()
           return h('label', { class: 'check' + (chosen.has(key) ? ' on' : '') },
-          h('input', { type: 'checkbox', checked: chosen.has(key), onchange: (event) => {
-            if (event.target.checked) chosen.add(key); else chosen.delete(key)
-            event.target.closest('.check').classList.toggle('on', event.target.checked)
-          } }),
-          h('div', {},
-            h('div', { class: 'check-title title-line' }, item.name, pathPrefix ? h('span', { class: 'mono' }, ' / ' + pathPrefix) : '', badge(item.syncPolicy === 'auto' ? t('自动同步') : t('员工自选'), 'plain')),
-            item.description && h('div', { class: 'check-desc' }, item.description),
-            h('div', { class: 'cell-sub mono' }, item.slug + ' / ' + tf('{n} 个文件', { n: item.fileCount }))))
-        })))
+            h('input', { type: 'checkbox', checked: chosen.has(key), onchange: (event) => {
+              if (event.target.checked) chosen.add(key); else chosen.delete(key)
+              event.target.closest('.check').classList.toggle('on', event.target.checked)
+            } }),
+            h('div', {},
+              h('div', { class: 'check-title title-line' }, item.name, pathPrefix ? h('span', { class: 'mono' }, ' / ' + pathPrefix) : '', badge(item.syncPolicy === 'auto' ? t('自动同步') : t('员工自选'), 'plain')),
+              item.description && h('div', { class: 'check-desc' }, item.description),
+              h('div', { class: 'cell-sub mono' }, item.slug + ' / ' + tf('{n} 个文件', { n: item.fileCount }))))
+        })
+        const projectCards = matchedProjects.map(item =>
+          h('div', { class: 'check disabled', 'aria-disabled': 'true' },
+            h('input', { type: 'checkbox', disabled: true, checked: false, 'aria-label': item.name }),
+            h('div', {},
+              h('div', { class: 'check-title title-line' }, item.name, badge(t('项目空间'), 'accent plain'), badge(t('不可绑定'), 'plain')),
+              h('div', { class: 'check-desc' }, t('项目空间仅通过成员池授权，不支持绑定到场景包')),
+              h('div', { class: 'cell-sub mono' }, item.slug + ' / ' + tf('{n} 个文件', { n: item.fileCount })))))
+        listHost.replaceChildren(h('div', { class: 'checks' }, [...deptCards, ...projectCards]))
       }
       drawList()
       return {
-        body: list.length === 0
+        body: allList.length === 0
           ? empty({ iconName: 'folder', title: t('暂无知识空间'), text: t('请先在知识库中创建空间，再在此按场景包关联下发'), action: h('a', { class: 'btn', href: '#/knowledge', onclick: () => close() }, t('前往知识库')) })
           : [
-            h('p', { class: 'muted' }, t('勾选的知识空间将按引用随此场景包自动同步给命中成员（仅支持部门空间，项目空间不参与场景包关联）')),
+            list.length === 0 && projectSpaces.length > 0
+              ? callout('info', t('当前仅有项目空间，项目空间仅通过成员池授权，不支持绑定到场景包；如需按场景包自动分发，请先在知识库中创建部门空间'))
+              : h('p', { class: 'muted' }, t('勾选的知识空间将按引用随此场景包自动同步给命中成员（仅支持部门空间，项目空间已灰显且不可绑定）')),
             h('div', { class: 'preset-picker-bar' }, searchBox(t('搜索知识空间（名称、标识、简介）'), (value) => { query = value; drawList() })),
             listHost,
           ],
-        actions: list.length === 0 ? [] : [button(t('取消'), { onclick: () => close() }), button(t('确定'), { kind: 'primary', onclick: () => close(true) })],
+        actions: allList.length === 0
+          ? []
+          : [
+              button(t('取消'), { onclick: () => close() }),
+              button(t('确定'), { kind: 'primary', disabled: list.length === 0 && chosen.size === 0, onclick: () => close(true) }),
+            ],
       }
     },
   })

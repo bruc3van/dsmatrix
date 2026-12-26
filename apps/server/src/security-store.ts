@@ -10,6 +10,8 @@ import {
   SECURITY_PROFILE_PRESETS,
   strictestSecurityProfile,
   validateCustomDlpPattern,
+  validateFileRulePathPattern,
+  validateHostnameRulePattern,
   validateSafeRegexPattern,
   type CompiledDlpEngine,
   type DesiredSecurityPolicy,
@@ -134,13 +136,182 @@ function parseStoredOverrides(rawJson: string): {
   return { overrides, mcpAllowUserDefined, ...(profiles !== undefined ? { profiles } : {}), hmacKeyRotatedAt }
 }
 
+function mergeRulesById<T extends { id: string }>(
+  primary: readonly T[] | undefined,
+  secondary: readonly T[] | undefined,
+): T[] | undefined {
+  if (primary === undefined && secondary === undefined) return undefined
+  const out: T[] = []
+  const seen = new Set<string>()
+  for (const list of [primary, secondary]) {
+    for (const item of list ?? []) {
+      if (seen.has(item.id)) continue
+      seen.add(item.id)
+      out.push(structuredClone(item))
+    }
+  }
+  return out
+}
+
+function mergeUniqueStrings(
+  primary: readonly string[] | undefined,
+  secondary: readonly string[] | undefined,
+): string[] {
+  const out: string[] = []
+  for (const list of [primary, secondary]) {
+    for (const item of list ?? []) {
+      if (!out.includes(item)) out.push(item)
+    }
+  }
+  return out
+}
+
+function mergeClientGuardrailsUpdate(
+  current: DesiredSecurityPolicy,
+  nextCg: Partial<DesiredSecurityPolicy>,
+  targetPreset: DesiredSecurityPolicy,
+  profileChanged: boolean,
+): DesiredSecurityPolicy {
+  const targetTier = nextCg.profile ?? current.profile ?? targetPreset.profile ?? 'standard'
+  const defaultEgress = DEFAULT_TENANT_SECURITY_POLICY.clientGuardrails.network?.egress ?? {}
+  const currentEgress = current.network?.egress
+  const nextEgress = nextCg.network?.egress
+
+  const mergedPresetFileRules = mergeRulesById(current.files?.rules, targetPreset.files?.rules)
+  const filesBase = profileChanged
+    ? {
+        ...(current.files?.boundary !== undefined ? { boundary: structuredClone(current.files.boundary) } : {}),
+        ...(targetPreset.files !== undefined ? structuredClone(targetPreset.files) : {}),
+        ...(mergedPresetFileRules !== undefined ? { rules: mergedPresetFileRules } : {}),
+      }
+    : (current.files !== undefined ? structuredClone(current.files) : {})
+  const mergedFiles = {
+    ...filesBase,
+    ...(nextCg.files !== undefined ? structuredClone(nextCg.files) : {}),
+  }
+
+  const baseOptionalHardening = profileChanged
+    ? {
+        wsl: false,
+        osascript: false,
+        ...(targetPreset.commands?.optionalHardening !== undefined ? structuredClone(targetPreset.commands.optionalHardening) : {}),
+      }
+    : {
+        wsl: false,
+        osascript: false,
+        ...(current.commands?.optionalHardening !== undefined ? structuredClone(current.commands.optionalHardening) : {}),
+      }
+  const mergedPresetCmdRules = mergeRulesById(current.commands?.customRules, targetPreset.commands?.customRules)
+  const commandsBase = profileChanged
+    ? {
+        ...(targetPreset.commands !== undefined ? structuredClone(targetPreset.commands) : {}),
+        ...(mergedPresetCmdRules !== undefined ? { customRules: mergedPresetCmdRules } : {}),
+      }
+    : (current.commands !== undefined ? structuredClone(current.commands) : {})
+  const categoriesBase = profileChanged
+    ? (targetPreset.commands?.categories !== undefined ? structuredClone(targetPreset.commands.categories) : {})
+    : (current.commands?.categories !== undefined ? structuredClone(current.commands.categories) : {})
+  const mergedCommands = {
+    ...commandsBase,
+    ...(nextCg.commands !== undefined ? structuredClone(nextCg.commands) : {}),
+    categories: {
+      ...categoriesBase,
+      ...(nextCg.commands?.categories !== undefined ? structuredClone(nextCg.commands.categories) : {}),
+    },
+    optionalHardening: {
+      ...baseOptionalHardening,
+      ...(nextCg.commands?.optionalHardening !== undefined ? structuredClone(nextCg.commands.optionalHardening) : {}),
+    },
+  }
+
+  const presetEgress = targetPreset.network?.egress
+  const preservedEgressCustom = {
+    allowDomains: structuredClone(currentEgress?.allowDomains ?? defaultEgress.allowDomains ?? []),
+    denyDomains: structuredClone(currentEgress?.denyDomains ?? defaultEgress.denyDomains ?? []),
+    intranetSuffixes: structuredClone(currentEgress?.intranetSuffixes ?? defaultEgress.intranetSuffixes ?? []),
+    allowedCidrs: structuredClone(currentEgress?.allowedCidrs ?? defaultEgress.allowedCidrs ?? []),
+    hostnameAllowlist: structuredClone(currentEgress?.hostnameAllowlist ?? defaultEgress.hostnameAllowlist ?? []),
+  }
+  const egressBase = profileChanged
+    ? {
+        ...(presetEgress !== undefined ? structuredClone(presetEgress) : {}),
+        allowDomains: mergeUniqueStrings(preservedEgressCustom.allowDomains, presetEgress?.allowDomains),
+        denyDomains: mergeUniqueStrings(preservedEgressCustom.denyDomains, presetEgress?.denyDomains),
+        intranetSuffixes: mergeUniqueStrings(preservedEgressCustom.intranetSuffixes, presetEgress?.intranetSuffixes),
+        allowedCidrs: mergeUniqueStrings(preservedEgressCustom.allowedCidrs, presetEgress?.allowedCidrs),
+        hostnameAllowlist: mergeUniqueStrings(preservedEgressCustom.hostnameAllowlist, presetEgress?.hostnameAllowlist),
+      }
+    : {
+        ...preservedEgressCustom,
+        ...(currentEgress !== undefined ? structuredClone(currentEgress) : {}),
+      }
+  const mergedNetwork = {
+    ...(profileChanged
+      ? (targetPreset.network !== undefined ? structuredClone(targetPreset.network) : {})
+      : (current.network !== undefined ? structuredClone(current.network) : {})),
+    ...(nextCg.network !== undefined ? structuredClone(nextCg.network) : {}),
+    egress: {
+      ...egressBase,
+      ...(nextEgress !== undefined ? structuredClone(nextEgress) : {}),
+    },
+  }
+
+  const dlpBase = profileChanged
+    ? {
+        ...(targetPreset.dlp !== undefined ? structuredClone(targetPreset.dlp) : {}),
+        ignorePatterns: mergeUniqueStrings(current.dlp?.ignorePatterns, targetPreset.dlp?.ignorePatterns),
+      }
+    : {
+        ignorePatterns: structuredClone(current.dlp?.ignorePatterns ?? []),
+        ...(current.dlp !== undefined ? structuredClone(current.dlp) : {}),
+      }
+  const mergedDlp = {
+    ...dlpBase,
+    ...(nextCg.dlp !== undefined ? structuredClone(nextCg.dlp) : {}),
+  }
+
+  const nextDisallowDanger = nextCg.disallowDangerFullAccess !== undefined
+    ? nextCg.disallowDangerFullAccess
+    : (profileChanged ? targetPreset.disallowDangerFullAccess : current.disallowDangerFullAccess)
+  const nextDisablePtc = nextCg.disablePtcNodeApi !== undefined
+    ? nextCg.disablePtcNodeApi
+    : (profileChanged ? targetPreset.disablePtcNodeApi : current.disablePtcNodeApi)
+
+  return {
+    locked: nextCg.locked ?? current.locked ?? false,
+    profile: targetTier,
+    ...(nextDisallowDanger !== undefined ? { disallowDangerFullAccess: nextDisallowDanger } : {}),
+    ...(nextDisablePtc !== undefined ? { disablePtcNodeApi: nextDisablePtc } : {}),
+    files: mergedFiles,
+    commands: mergedCommands,
+    network: mergedNetwork,
+    dlp: mergedDlp,
+    ...(nextCg.gatewayDlpSummary !== undefined
+      ? { gatewayDlpSummary: structuredClone(nextCg.gatewayDlpSummary) }
+      : current.gatewayDlpSummary !== undefined
+        ? { gatewayDlpSummary: structuredClone(current.gatewayDlpSummary) }
+        : {}),
+  }
+}
+
 function rowToDoc(row: SecurityPolicyRow | undefined): TenantSecurityPolicyDoc {
   if (row === undefined) {
     return structuredClone(DEFAULT_TENANT_SECURITY_POLICY)
   }
   const gwConfig = safeParseJson<Partial<DlpPolicyConfig>>(row.gateway_dlp_config_json, {})
-  const clientGuardrails = safeParseJson<DesiredSecurityPolicy>(row.client_guardrails_json, structuredClone(DEFAULT_TENANT_SECURITY_POLICY.clientGuardrails))
+  const rawGuardrails = safeParseJson<DesiredSecurityPolicy>(row.client_guardrails_json, structuredClone(DEFAULT_TENANT_SECURITY_POLICY.clientGuardrails))
   const meta = parseStoredOverrides(row.overrides_json)
+  const storedTier: SecurityProfileTier = typeof rawGuardrails.profile === 'string' && VALID_SECURITY_TIERS.has(rawGuardrails.profile)
+    ? rawGuardrails.profile as SecurityProfileTier
+    : 'standard'
+  const normalizedGuardrails: DesiredSecurityPolicy = {
+    ...rawGuardrails,
+    profile: storedTier,
+  }
+  const storedPreset = meta.profiles?.[storedTier] !== undefined
+    ? mergeDesiredSecurityPolicies(SECURITY_PROFILE_PRESETS[storedTier], meta.profiles[storedTier])
+    : SECURITY_PROFILE_PRESETS[storedTier]
+  const clientGuardrails = applyGuardrailsPresetDefaults(normalizedGuardrails, storedPreset)
   return {
     gatewayDlp: {
       ...structuredClone(DEFAULT_TENANT_SECURITY_POLICY.gatewayDlp),
@@ -266,6 +437,33 @@ function validateClientGuardrailsShape(value: unknown, label: string): string | 
     return `${label} 校验失败：${probe.path} ${probe.reason}`
   }
   const rec = value as DesiredSecurityPolicy
+  if (rec.files?.rules !== undefined) {
+    const seenFileRuleIds = new Set<string>()
+    for (const rule of rec.files.rules) {
+      if (seenFileRuleIds.has(rule.id)) {
+        return `${label}.files.rules 存在重复规则 ID：${rule.id}`
+      }
+      seenFileRuleIds.add(rule.id)
+      const pathCheck = validateFileRulePathPattern(rule.pathPattern)
+      if (!pathCheck.ok) {
+        return `${label}.files.rules 规则「${rule.id}」校验失败：${pathCheck.reason ?? 'invalid pathPattern'}`
+      }
+    }
+  }
+  if (rec.network?.egress !== undefined) {
+    for (const [listName, list] of [
+      ['allowDomains', rec.network.egress.allowDomains],
+      ['denyDomains', rec.network.egress.denyDomains],
+      ['hostnameAllowlist', rec.network.egress.hostnameAllowlist],
+    ] as const) {
+      for (const domain of list ?? []) {
+        const domainCheck = validateHostnameRulePattern(domain)
+        if (!domainCheck.ok) {
+          return `${label}.network.egress.${listName} 校验失败：${domainCheck.reason ?? 'invalid domain'}`
+        }
+      }
+    }
+  }
   if (rec.commands?.customRules !== undefined) {
     for (const rule of rec.commands.customRules) {
       if (typeof rule.pattern === 'string' && rule.pattern.trim() !== '') {
@@ -552,6 +750,22 @@ export function createSecurityStore(store: Store, sealer: Sealer): SecurityStore
     if (err !== undefined) throw new Error(err)
     const current = await getPolicy()
     const existingRow = await loadRow()
+    const nextProfiles = next.profiles ?? current.profiles
+    const currentTier: SecurityProfileTier = current.clientGuardrails.profile ?? 'standard'
+    const resolvedTier: SecurityProfileTier = next.clientGuardrails?.profile ?? currentTier
+    const profileChanged = next.clientGuardrails?.profile !== undefined && next.clientGuardrails.profile !== currentTier
+    const targetPreset = nextProfiles?.[resolvedTier] !== undefined
+      ? mergeDesiredSecurityPolicies(SECURITY_PROFILE_PRESETS[resolvedTier], nextProfiles[resolvedTier])
+      : SECURITY_PROFILE_PRESETS[resolvedTier]
+    const nextClientGuardrails: DesiredSecurityPolicy = next.clientGuardrails === undefined
+      ? current.clientGuardrails
+      : mergeClientGuardrailsUpdate(
+          current.clientGuardrails,
+          next.clientGuardrails,
+          targetPreset,
+          profileChanged,
+        )
+
     const merged: TenantSecurityPolicyDoc = {
       gatewayDlp: {
         ...current.gatewayDlp,
@@ -559,13 +773,11 @@ export function createSecurityStore(store: Store, sealer: Sealer): SecurityStore
         enabled: next.gatewayDlp?.enabled ?? current.gatewayDlp.enabled,
         action: normalizeDlpAction(next.gatewayDlp?.action, current.gatewayDlp.action),
       },
-      clientGuardrails: next.clientGuardrails !== undefined
-        ? { ...current.clientGuardrails, ...next.clientGuardrails }
-        : current.clientGuardrails,
+      clientGuardrails: nextClientGuardrails,
       mcpAllowUserDefined: next.mcpAllowUserDefined ?? current.mcpAllowUserDefined,
       overrides: next.overrides ?? current.overrides,
-      ...(next.profiles !== undefined || current.profiles !== undefined
-        ? { profiles: next.profiles ?? current.profiles }
+      ...(nextProfiles !== undefined
+        ? { profiles: nextProfiles }
         : {}),
       hmacKeyRotatedAt: current.hmacKeyRotatedAt ?? null,
     }
@@ -718,11 +930,15 @@ export function createSecurityStore(store: Store, sealer: Sealer): SecurityStore
 
     let deptTier: SecurityProfileTier | undefined
     for (const d of deptChain) {
-      deptTier = strictestSecurityProfile(deptTier, d.securityProfile)
+      deptTier = strictestSecurityProfile(
+        deptTier,
+        strictestSecurityProfile(d.securityProfile, d.clientGuardrails?.profile),
+      )
     }
+    const userTier = strictestSecurityProfile(user?.securityProfile, user?.clientGuardrails?.profile)
     const elevatedTier = strictestSecurityProfile(
       deptTier,
-      strictestSecurityProfile(user?.securityProfile, profileTier),
+      strictestSecurityProfile(userTier, profileTier),
     )
 
     if (elevatedTier !== undefined && SECURITY_TIER_RANK[elevatedTier] > SECURITY_TIER_RANK[baseTier]) {
@@ -730,9 +946,14 @@ export function createSecurityStore(store: Store, sealer: Sealer): SecurityStore
         ? mergeDesiredSecurityPolicies(SECURITY_PROFILE_PRESETS[elevatedTier], doc.profiles[elevatedTier])
         : SECURITY_PROFILE_PRESETS[elevatedTier]
       merged = mergeDesiredSecurityPolicies(merged, preset)
+      const sourceLayer = profileTier === elevatedTier
+        ? 'profile'
+        : userTier === elevatedTier
+          ? 'user-override'
+          : 'department-override'
       sources.push({
         field: 'securityProfile',
-        layer: profileTier !== undefined ? 'profile' : (user?.securityProfile !== undefined ? 'user-override' : 'department-override'),
+        layer: sourceLayer,
         value: elevatedTier,
       })
     } else {

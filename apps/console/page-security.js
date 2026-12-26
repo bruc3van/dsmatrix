@@ -58,6 +58,29 @@ function splitCsvLines(raw) {
     .filter(Boolean)
 }
 
+const FILE_RULE_PREFIX_RE = /^(?:~(?:$|[/\\])|<workspace>\/|<clientHome>\/|\*\*\/|\/|[A-Za-z]:[/\\])/
+const HOSTNAME_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i
+
+function validateDomainRuleList(domains) {
+  for (const raw of domains ?? []) {
+    const trimmed = String(raw ?? '').trim()
+    if (trimmed === '') continue
+    if (trimmed.length > 255) {
+      return tf('域名规则「{domain}」长度超过 255 字符', { domain: trimmed })
+    }
+    if (/\s/.test(trimmed) || trimmed.includes('://') || trimmed.includes('/') || trimmed.includes('?') || trimmed.includes('#') || trimmed.includes(':')) {
+      return tf('域名「{domain}」仅填写主机名或 *.domain.com，请勿包含协议头、端口或路径', { domain: trimmed })
+    }
+    const normalized = trimmed.toLowerCase().replace(/\.+$/, '')
+    const body = normalized.startsWith('*.') ? normalized.slice(2) : normalized
+    const labels = body.split('.')
+    if (body.includes('*') || (normalized.startsWith('*.') && labels.length < 2) || !labels.every(label => HOSTNAME_LABEL_RE.test(label))) {
+      return tf('域名「{domain}」格式无效，仅支持精确域名或 *.domain.com 通配', { domain: trimmed })
+    }
+  }
+  return ''
+}
+
 function effectiveFieldLabel(fieldName) {
   if (fieldName === 'clientGuardrails') return t('客户端安全规则')
   if (fieldName === 'securityProfile') return t('安全防护级别')
@@ -190,6 +213,13 @@ export async function render(ctx, rawTab = 'overview') {
   }
 
   const persistPolicy = async (triggerBtn) => busy(triggerBtn, async () => {
+    const egress = policy.clientGuardrails?.network?.egress
+    const domainErr = validateDomainRuleList(egress?.allowDomains) || validateDomainRuleList(egress?.denyDomains)
+    if (domainErr) {
+      if (activeTab !== 'client') switchTab('client')
+      toast(domainErr, 'bad')
+      return
+    }
     const saved = await api('PUT', '/admin/api/security/policy', policy)
     savedPolicy = structuredClone(saved.policy)
     policy = structuredClone(savedPolicy)
@@ -502,8 +532,10 @@ export async function render(ctx, rawTab = 'overview') {
       cg.commands ??= { enabled: true, categories: {}, optionalHardening: {} }
       if (preset.commands.enabled !== undefined) cg.commands.enabled = preset.commands.enabled
       if (preset.commands.categories) cg.commands.categories = structuredClone(preset.commands.categories)
-      if (preset.commands.optionalHardening) {
-        cg.commands.optionalHardening = { ...(cg.commands.optionalHardening ?? {}), ...structuredClone(preset.commands.optionalHardening) }
+      cg.commands.optionalHardening = {
+        wsl: false,
+        osascript: false,
+        ...(preset.commands.optionalHardening ? structuredClone(preset.commands.optionalHardening) : {}),
       }
     }
     if (preset.network?.egress) {
@@ -783,18 +815,146 @@ export async function render(ctx, rawTab = 'overview') {
     cg.network.egress ??= {}
     cg.dlp ??= { enabled: true, action: 'redact' }
 
+    const fileActionLabel = (act) => act === 'read' ? t('读取') : act === 'write' ? t('写入') : t('删除')
+
+    const openAddFileRuleDialog = () => {
+      const errNode = h('div', { class: 'error', role: 'alert' })
+      const idInput = h('input', {
+        placeholder: 'corp-secrets-dir',
+        'data-modal-autofocus': true,
+        oninput: () => setFieldError(idInput, errNode, ''),
+      })
+      const pathPatternInput = h('input', {
+        placeholder: t('例如：<workspace>/secrets/** 或 ~/Documents/payroll/**'),
+        oninput: () => setFieldError(pathPatternInput, errNode, ''),
+      })
+      const selectedActions = new Set(['read', 'write', 'delete'])
+      const effectSelect = select([
+        ['deny', t('直接拦截')],
+        ['prompt', t('询问确认')],
+        ['allow', t('允许')],
+      ], 'deny', () => {}, t('处置策略'))
+      const actionChecks = h('div', { class: 'checks inline' }, ['read', 'write', 'delete'].map(act =>
+        h('label', { class: 'check on' },
+          h('input', {
+            type: 'checkbox',
+            checked: true,
+            onchange: (ev) => {
+              if (ev.target.checked) selectedActions.add(act)
+              else selectedActions.delete(act)
+              ev.target.closest('.check').classList.toggle('on', ev.target.checked)
+              errNode.textContent = ''
+            },
+          }),
+          h('span', {}, fileActionLabel(act)))))
+      openDialog({
+        title: t('新增企业自定义文件访问规则'),
+        isDirty: () => idInput.value.trim() !== '' || pathPatternInput.value.trim() !== '',
+        build: (close) => ({
+          body: [
+            field(t('规则 ID'), idInput, t('仅允许字母、数字和 . _ -')),
+            field(
+              t('路径匹配模式'),
+              pathPatternInput,
+              t('支持路径前缀：<workspace>/（当前工作区目录）、~/（用户主目录）、<clientHome>/（客户端配置目录），支持 * 与 ** 通配符'),
+            ),
+            field(t('受控操作'), actionChecks),
+            field(t('处置策略'), effectSelect),
+            errNode,
+          ],
+          actions: [
+            button(t('取消'), { onclick: () => close() }),
+            button(t('添加规则'), {
+              kind: 'primary',
+              onclick: () => {
+                setFieldError(idInput, errNode, '')
+                setFieldError(pathPatternInput, errNode, '')
+                const id = idInput.value.trim()
+                const pathPattern = pathPatternInput.value.trim()
+                const actions = ['read', 'write', 'delete'].filter(act => selectedActions.has(act))
+                if (!/^[A-Za-z0-9._-]{1,64}$/.test(id)) {
+                  setFieldError(idInput, errNode, t('请填写合法的规则 ID（1–64 位字母、数字或 . _ -）'))
+                  idInput.focus()
+                  return
+                }
+                if (pathPattern === '') {
+                  setFieldError(pathPatternInput, errNode, t('请输入路径匹配模式'))
+                  pathPatternInput.focus()
+                  return
+                }
+                if (pathPattern.length > 512) {
+                  setFieldError(pathPatternInput, errNode, t('路径匹配模式长度不能超过 512 字符'))
+                  pathPatternInput.focus()
+                  return
+                }
+                if (!FILE_RULE_PREFIX_RE.test(pathPattern)) {
+                  setFieldError(pathPatternInput, errNode, t('路径匹配模式须以 <workspace>/、~/、<clientHome>/、**/ 或绝对路径开头，避免相对路径不生效'))
+                  pathPatternInput.focus()
+                  return
+                }
+                if (/\*{3,}/.test(pathPattern) || /\*\*[/\\]\*\*/.test(pathPattern) || (pathPattern.match(/\*\*/g) ?? []).length > 6 || (pathPattern.match(/[*?]+/g) ?? []).length > 16) {
+                  setFieldError(pathPatternInput, errNode, t('路径匹配模式通配符过多或包含连续冗余 **/**，请精简后再保存'))
+                  pathPatternInput.focus()
+                  return
+                }
+                if (actions.length === 0) {
+                  errNode.textContent = t('请至少选择一个受控操作')
+                  return
+                }
+                cg.files.rules ??= []
+                if (cg.files.rules.length >= 200) {
+                  errNode.textContent = t('自定义文件访问规则数量不能超过 200 条')
+                  return
+                }
+                if (cg.files.rules.some(item => item.id === id)) {
+                  setFieldError(idInput, errNode, t('已存在相同规则 ID，请使用其他标识'))
+                  idInput.focus()
+                  return
+                }
+                const effect = effectSelect.value
+                cg.files.rules.push({
+                  id,
+                  pathPattern,
+                  actions,
+                  effect,
+                  source: 'enterprise',
+                  onNonInteractive: effect === 'allow' ? 'allow' : 'deny',
+                })
+                markDirty()
+                drawBody()
+                close()
+              },
+            }),
+          ],
+        }),
+      })
+    }
+
+    const allowDomainsErr = h('div', { class: 'error', role: 'alert' })
     const allowDomainsInput = h('input', {
       value: (cg.network.egress.allowDomains ?? []).join(', '),
       disabled: !canEdit,
-      placeholder: t('留空不限制；如 *.corp.example, docs.python.org'),
-      oninput: (ev) => { cg.network.egress.allowDomains = splitCsvLines(ev.target.value); markDirty() },
+      placeholder: t('留空不限制；如 corp.example, *.corp.example'),
+      oninput: (ev) => {
+        cg.network.egress.allowDomains = splitCsvLines(ev.target.value)
+        setFieldError(allowDomainsInput, allowDomainsErr, validateDomainRuleList(cg.network.egress.allowDomains))
+        markDirty()
+      },
     })
+    setFieldError(allowDomainsInput, allowDomainsErr, validateDomainRuleList(cg.network.egress.allowDomains))
+
+    const denyDomainsErr = h('div', { class: 'error', role: 'alert' })
     const denyDomainsInput = h('input', {
       value: (cg.network.egress.denyDomains ?? []).join(', '),
       disabled: !canEdit,
-      placeholder: t('显式拒绝域名，如 *.pastebin.com'),
-      oninput: (ev) => { cg.network.egress.denyDomains = splitCsvLines(ev.target.value); markDirty() },
+      placeholder: t('显式拒绝域名，如 evil.com, *.evil.com'),
+      oninput: (ev) => {
+        cg.network.egress.denyDomains = splitCsvLines(ev.target.value)
+        setFieldError(denyDomainsInput, denyDomainsErr, validateDomainRuleList(cg.network.egress.denyDomains))
+        markDirty()
+      },
     })
+    setFieldError(denyDomainsInput, denyDomainsErr, validateDomainRuleList(cg.network.egress.denyDomains))
 
     return [
       panel({
@@ -873,6 +1033,28 @@ export async function render(ctx, rawTab = 'overview') {
         ],
       }),
       panel({
+        title: t('企业自定义文件访问规则'),
+        description: t('补充工作区或本机敏感目录的自定义读写删控制规则，支持 <workspace>/ 与 ~/ 路径前缀'),
+        actions: canEdit ? [button(t('新增文件规则'), { kind: 'small', iconName: 'plus', onclick: openAddFileRuleDialog })] : [],
+        flush: (cg.files.rules ?? []).length > 0,
+        body: (cg.files.rules ?? []).length === 0
+          ? h('p', { class: 'muted' }, t('暂未配置自定义文件访问规则（内置规则已自动保护 ~/.ssh、~/.gnupg、云凭据与 .env）'))
+          : table([
+              { label: t('规则 ID'), cell: r => h('span', { class: 'mono' }, r.id) },
+              { label: t('路径匹配模式'), cell: r => h('span', { class: 'mono' }, r.pathPattern) },
+              { label: t('受控操作'), cell: r => (r.actions ?? []).map(fileActionLabel).join(' / ') },
+              { label: t('处置策略'), cell: r => badge(commandEffectLabel(r.effect), r.effect === 'deny' ? 'bad plain' : r.effect === 'prompt' ? 'warn plain' : 'plain') },
+              { label: '', className: 'right', cell: r => canEdit && button(t('移除'), {
+                kind: 'small danger ghost',
+                onclick: () => {
+                  cg.files.rules = (cg.files.rules ?? []).filter(item => item.id !== r.id)
+                  markDirty()
+                  drawBody()
+                },
+              }) },
+            ], cg.files.rules ?? []),
+      }),
+      panel({
         title: t('危险命令分类防护'),
         description: t('对终端和脚本命令按风险类型分别设置允许、询问确认或直接拦截'),
         body: [
@@ -942,8 +1124,8 @@ export async function render(ctx, rawTab = 'overview') {
             }, t('公网远程明文 HTTP 处置')),
           }),
           h('div', { class: 'field-row' },
-            field(t('允许域名白名单'), allowDomainsInput, t('逗号或换行分隔，支持 *.domain.com 通配')),
-            field(t('禁止域名黑名单'), denyDomainsInput, t('显式拒绝优先于白名单')),
+            field(t('允许域名白名单'), allowDomainsInput, t('逗号或换行分隔；填 domain.com 仅匹配精确域名，如需包含所有子域名请同时添加 *.domain.com'), allowDomainsErr),
+            field(t('禁止域名黑名单'), denyDomainsInput, t('显式拒绝优先于白名单；填 evil.com 仅匹配精确域名，如需包含所有子域名请同时添加 *.evil.com'), denyDomainsErr),
           ),
           settingRow({
             title: t('启用客户端输出与外发参数扫描'),

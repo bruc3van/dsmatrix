@@ -26,6 +26,8 @@ import {
   resolvePathWithNonExistentTail,
   tokenizeShellSegments,
   validateCustomDlpPattern,
+  validateFileRulePathPattern,
+  validateHostnameRulePattern,
   validateSafeRegexPattern,
 } from '../packages/security-policy/src/index.ts'
 import {
@@ -86,20 +88,86 @@ async function main() {
   assert.equal(serverScanA.redactedText.includes(liveAwsKey), false)
   assert.equal(serverScanA.redactedText.includes(liveSk), false)
 
-  // Public example credential exclusions
+  // Public example credential exclusions (including sequential hex & low-complexity placeholders)
   const exampleText = [
     'AWS example: AKIAIOSFODNN7EXAMPLE',
     'JWT doc: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c',
     'OpenAI example: sk-test-1234567890abcdef123456',
     'Another example: sk-example-abcdef1234567890abcd',
+    'Sequential hex placeholder: sk-1234567890abcdef1234567890abcdef',
+    'Project sequential hex: sk-proj-0123456789abcdef0123456789abcdef',
+    'Project test placeholder: sk-proj-test-1234567890abcdef1234',
+    'Anthropic example: sk-ant-api03-example-1234567890abcdef',
+    'Google AIzaSy zero placeholder: AIzaSy000000000000000000000000000000000',
+    'Curl Authorization Bearer placeholder: curl -H "Authorization: Bearer sk-1234567890abcdef1234567890abcdef" https://api.openai.com/v1/chat/completions',
+    'Single-char placeholder: sk-xxxxxxxxxxxxxxxxxxxxxxxx',
+    'Zero placeholder: sk-000000000000000000000000',
+    'Periodic hex placeholder: sk-deadbeefdeadbeefdeadbeefdeadbeef',
   ].join('\n')
   const exampleScan = dlpEngine.scanText(exampleText, { hmacKey: 'k1', excludePublicExamples: true })
-  assert.equal(exampleScan.matches.length, 0, 'public doc examples must be excluded by default')
+  assert.equal(exampleScan.matches.length, 0, 'public doc examples, Bearer placeholders, and sequential hex placeholders must be excluded when excludePublicExamples=true')
+
+  // Disabling excludePublicExamples must still catch sequential hex placeholders and Bearer header forms
+  const seqPlaceholder = 'sk-1234567890abcdef1234567890abcdef'
+  const seqStrictScan = dlpEngine.scanText(`token=${seqPlaceholder}`, { hmacKey: 'k1', excludePublicExamples: false })
+  assert.equal(seqStrictScan.matches.length, 1, 'sequential hex placeholder must be matched when excludePublicExamples=false')
+  assert.equal(seqStrictScan.matches[0]?.ruleId, 'openai-anthropic-sk')
+  const bearerStrictScan = dlpEngine.scanText(`Authorization: Bearer ${seqPlaceholder}`, { hmacKey: 'k1', excludePublicExamples: false })
+  assert.ok(bearerStrictScan.matches.length >= 1, 'Bearer sequential placeholder must be matched when excludePublicExamples=false')
+  const multiAuthCurlScan = dlpEngine.scanText(
+    `curl -H "Authorization: Bearer ${seqPlaceholder}" -H "Authorization: Bearer liveUnprefixedToken987654321"`,
+    { hmacKey: 'k1', excludePublicExamples: true },
+  )
+  assert.ok(multiAuthCurlScan.matches.length >= 1, 'placeholder in first header must never exempt a real token in a second Authorization header on the same line')
+
+  // Blind-review Issue 1 regressions: Cookie, Set-Cookie, unquoted trailing Authorization secret, and custom rules must never be bypassed by Bearer placeholder prefix
+  for (const bypassSample of [
+    'Cookie: Bearer sk-test-123456789012" JSESSIONID=9F8E7D6C5B4A3210FEDCBA',
+    'Set-Cookie: Bearer sk-1234567890abcdef1234567890abcdef" session=a8f9c2e1d4b70635',
+    'Authorization: Bearer sk-1234567890abcdef1234567890abcdef" Token RealOpaqueSecret987654321',
+  ]) {
+    const bypassScan = dlpEngine.scanText(bypassSample, { hmacKey: 'k1', excludePublicExamples: true })
+    assert.ok(bypassScan.matches.length >= 1, `DLP public example exemption must not bypass: ${bypassSample}`)
+  }
+  const customRuleEngine = compileDlpEngine(buildEffectiveDlpRules({
+    enabled: true,
+    action: 'redact',
+    excludePublicExamples: true,
+    customRules: [
+      { id: 'corp-auth', name: 'Corp Auth', enabled: true, action: 'block', pattern: 'CORP-AUTH:\\s*([^\\r\\n]+)', secretGroup: 1 },
+    ],
+  }))
+  const customBypassScan = customRuleEngine.scanText(
+    'CORP-AUTH: Bearer sk-test-123456789012" CORP-REAL-9988776655',
+    { hmacKey: 'k1', excludePublicExamples: true },
+  )
+  assert.ok(customBypassScan.matches.some(m => m.ruleId === 'corp-auth'), 'custom DLP rules must not apply Authorization Bearer public-example stripping')
+
+  // High-entropy random hex / base62 keys and dsmatrix gateway keys must ALWAYS be caught regardless of excludePublicExamples
+  for (const realKey of [
+    'sk-4f8a2c9e1b7d3a6f5e0c8b2d4a9f1e7c',
+    'sk-proj-9kL2mP7xQ4vR8nW1zT6yB3cF5hJ0dG8s',
+    'sk-ant-api03-8xK9mN2pQ4rS6tU8vW0yZ2aB4cD6eF8gH0iJ',
+    'sk-dsmatrix-1234567890abcdef1234567890abcdef',
+  ]) {
+    for (const excludePublicExamples of [true, false]) {
+      const scan = dlpEngine.scanText(`Authorization: Bearer ${realKey}`, { hmacKey: 'k1', excludePublicExamples })
+      assert.ok(
+        scan.matches.length >= 1,
+        `real key ${realKey} must never be exempted (excludePublicExamples=${String(excludePublicExamples)})`,
+      )
+    }
+  }
 
   // Low-confidence 4-step noise reduction
   const noisyKv = [
     'password=${DB_PASSWORD}',
     'api_key={{API_KEY}}',
+    'api_secret=${API_SECRET}',
+    'api_secret: <YOUR_API_SECRET>',
+    'api_secret: string',
+    'api_secret = 1234567890',
+    '请检查 api_secret 字段是否在文档中说明',
     'token=<YOUR_TOKEN>',
     'secret=MY_CONSTANT_REF',
     'password=aaaaaaaaaa',
@@ -107,13 +175,18 @@ async function main() {
     'password=short',
   ].join('\n')
   const noisyScan = dlpEngine.scanText(noisyKv, { hmacKey: 'k1' })
-  assert.equal(noisyScan.matches.length, 0, 'low-confidence noise filter rejects interpolations and trivial strings')
+  assert.equal(noisyScan.matches.length, 0, 'low-confidence noise filter rejects interpolations, trivial strings, and normal field discussions')
 
   const realKv = '密码：K9#mP2!vQ8xL4zR7'
   const realKvScan = dlpEngine.scanText(realKv, { hmacKey: 'k1' })
   assert.equal(realKvScan.matches.length, 1)
   assert.equal(realKvScan.matches[0]?.ruleId, 'kv-secret-heuristic')
   assert.equal(realKvScan.matches[0]?.action, 'audit', 'low-confidence rule defaults to audit only')
+
+  const apiSecretKvScan = dlpEngine.scanText('api_secret = "Zq9!mX4@kL7#pR2$vN8"', { hmacKey: 'k1' })
+  assert.equal(apiSecretKvScan.matches.length, 1, 'kv-secret-heuristic must detect api_secret assignments with high-entropy values')
+  assert.equal(apiSecretKvScan.matches[0]?.ruleId, 'kv-secret-heuristic')
+  assert.equal(apiSecretKvScan.matches[0]?.action, 'audit', 'api_secret heuristic match must remain audit-only')
 
   // Base64 image data skipped
   const imgPayload = `data:image/png;base64,${'A'.repeat(120)}sk-proj-FakeInsideBase64ImageData1234567890`
@@ -199,6 +272,42 @@ async function main() {
     assert.equal(evaluateFileAccess({ rawPath: '<clientHome>/.security-hmac-salt', action: 'read', toolName: 'read' }, fileRules, fileCtx).effect, 'deny')
     assert.equal(evaluateFileAccess({ rawPath: '<clientHome>/security-guardrails.json', action: 'write', toolName: 'write' }, fileRules, fileCtx).effect, 'deny')
 
+    // Decoupled files.protectEnvFiles: works independently even when protectSensitiveRead is false
+    const envOnlyRules = buildBuiltinFileRules({ protectSensitiveRead: false, protectEnvFiles: true })
+    assert.equal(evaluateFileAccess({ rawPath: '.env', action: 'read', toolName: 'read' }, envOnlyRules, fileCtx).effect, 'prompt', 'protectEnvFiles=true must remain effective when protectSensitiveRead=false')
+    assert.equal(evaluateFileAccess({ rawPath: '.env.example', action: 'read', toolName: 'read' }, envOnlyRules, fileCtx).effect, 'allow')
+    assert.equal(evaluateFileAccess({ rawPath: '~/.ssh/id_rsa', action: 'read', toolName: 'read' }, envOnlyRules, fileCtx).effect, 'allow', 'protectSensitiveRead=false disables builtin SSH read rule on file tools')
+
+    // Custom file rule pathPrefix and hostname rule validators reject silent-no-op formats
+    assert.equal(validateFileRulePathPattern('secrets/**').ok, false, 'bare relative pathPattern must be rejected')
+    assert.equal(validateFileRulePathPattern('<workspace>/secrets/**').ok, true)
+    assert.equal(validateFileRulePathPattern('~/Documents/payroll/**').ok, true)
+    assert.equal(validateFileRulePathPattern('<clientHome>/custom/**').ok, true)
+    assert.equal(validateFileRulePathPattern('**/.secret').ok, true)
+    assert.equal(validateFileRulePathPattern('/etc/shadow').ok, true)
+    assert.equal(validateFileRulePathPattern('C:\\secrets\\**').ok, true)
+    // Blind-review Issue 2 regression: reject repeated `**/` and verify linear-time glob matching without exponential backtracking
+    const adversarialGlob = '<workspace>/' + '**/'.repeat(18) + 'x'
+    assert.equal(validateFileRulePathPattern(adversarialGlob).ok, false, 'repeated **/ glob must be rejected by validator')
+    const adversarialRules = buildBuiltinFileRules({
+      protectSensitiveRead: true,
+      protectEnvFiles: true,
+      rules: [{ id: 'adv', pathPattern: adversarialGlob, actions: ['read'], effect: 'deny', source: 'enterprise' }],
+    })
+    const deepNonMatchPath = join(workspaceDir, ...Array.from({ length: 22 }, () => 'a'), 'y')
+    const globStart = performance.now()
+    assert.equal(evaluateFileAccess({ rawPath: deepNonMatchPath, action: 'read', toolName: 'read' }, adversarialRules, fileCtx).effect, 'allow')
+    assert.ok(performance.now() - globStart < 250, 'glob matching on adversarial repeated **/ must finish linearly without ReDoS')
+
+    assert.equal(validateHostnameRulePattern('evil.com').ok, true)
+    assert.equal(validateHostnameRulePattern('*.evil.com').ok, true)
+    assert.equal(validateHostnameRulePattern('sub.evil.example.').ok, true)
+    assert.equal(validateHostnameRulePattern('https://evil.com').ok, false, 'URL with scheme must be rejected')
+    assert.equal(validateHostnameRulePattern('evil.com/path').ok, false, 'domain with path must be rejected')
+    assert.equal(validateHostnameRulePattern('evil.com:443').ok, false, 'domain with port must be rejected')
+    assert.equal(validateHostnameRulePattern('foo.*.bar').ok, false, 'mid-label wildcard must be rejected')
+    assert.equal(validateHostnameRulePattern('*.com').ok, false, 'single-label wildcard must be rejected')
+
     const patchOps = parseApplyPatchTargets([
       '*** Begin Patch',
       '*** Add File: src/new.ts',
@@ -245,6 +354,36 @@ async function main() {
     const relaxedCmdConfig = { enabled: true, categories: { 'credential-path-access': { effect: 'allow', onNonInteractive: 'allow' } } }
     assert.equal(evaluateCommand('cat ~/.ssh/id_rsa', relaxedCmdConfig, fileRules, fileCtx).effect, 'deny')
     assert.equal(evaluateCommand(`cat "${join(clientHome, '.security-hmac-salt')}"`, relaxedCmdConfig, fileRules, fileCtx).effect, 'deny')
+
+    // Decoupled credential-path-access: remains effective even when files.protectSensitiveRead is false
+    const unprotectedFileRules = buildBuiltinFileRules({ protectSensitiveRead: false, protectEnvFiles: false })
+    const denyCredCmdConfig = { enabled: true, categories: { 'credential-path-access': { effect: 'deny', onNonInteractive: 'deny' } } }
+    const promptCredCmdConfig = { enabled: true, categories: { 'credential-path-access': { effect: 'prompt', onNonInteractive: 'deny' } } }
+    const decoupledSshDeny = evaluateCommand('cat ~/.ssh/id_rsa', denyCredCmdConfig, unprotectedFileRules, fileCtx)
+    assert.equal(decoupledSshDeny.effect, 'deny', 'credential-path-access=deny must block cat ~/.ssh/id_rsa even when files.protectSensitiveRead=false')
+    assert.equal(decoupledSshDeny.category, 'credential-path-access')
+    assert.equal(evaluateCommand('ssh -i ~/.ssh/id_rsa user@host', denyCredCmdConfig, unprotectedFileRules, fileCtx).effect, 'deny')
+    assert.equal(evaluateCommand('cat ~/.aws/credentials', denyCredCmdConfig, unprotectedFileRules, fileCtx).effect, 'deny')
+    assert.equal(evaluateCommand('cat ~/.ssh/id_rsa.pub', denyCredCmdConfig, unprotectedFileRules, fileCtx).effect, 'allow', 'public key read exception remains allowed')
+    assert.equal(evaluateCommand('cat .env', denyCredCmdConfig, unprotectedFileRules, fileCtx).effect, 'allow', 'protectEnvFiles=false must not be forced by credential-path-access')
+    assert.equal(evaluateCommand('cat ~/.ssh/id_rsa', promptCredCmdConfig, unprotectedFileRules, fileCtx).effect, 'prompt', 'credential-path-access=prompt takes effect when protectSensitiveRead=false')
+    assert.equal(evaluateCommand('cat ~/.ssh/id_rsa', relaxedCmdConfig, unprotectedFileRules, fileCtx).effect, 'allow', 'both protectSensitiveRead=false and credential-path-access=allow permit reading ~/.ssh/id_rsa')
+    assert.equal(evaluateCommand(`cat "${join(clientHome, '.security-hmac-salt')}"`, relaxedCmdConfig, unprotectedFileRules, fileCtx).effect, 'deny', 'DSMatrix managed state remains hard-denied')
+
+    // Blind-review Issue 3 regression: custom file rules enforced in bash for workspace root filenames and write/delete redirections
+    const customCmdFileRules = buildBuiltinFileRules({
+      protectSensitiveRead: true,
+      protectEnvFiles: true,
+      rules: [
+        { id: 'ws-root-secret', pathPattern: '<workspace>/secret.txt', actions: ['read'], effect: 'deny', source: 'enterprise' },
+        { id: 'ws-payroll-write', pathPattern: '<workspace>/payroll/**', actions: ['write', 'delete'], effect: 'deny', source: 'enterprise' },
+      ],
+    })
+    assert.equal(evaluateCommand('cat secret.txt', cmdConfig, customCmdFileRules, fileCtx).effect, 'deny', 'bash cat on workspace root custom-denied file must be blocked')
+    assert.equal(evaluateCommand('echo secret.txt', cmdConfig, customCmdFileRules, fileCtx).effect, 'allow', 'echo literal filename without redirection stays allowed')
+    assert.equal(evaluateCommand('echo hack > payroll/salary.csv', cmdConfig, customCmdFileRules, fileCtx).effect, 'deny', 'output redirection to write-denied custom rule must be blocked')
+    assert.equal(evaluateCommand('rm payroll/salary.csv', cmdConfig, customCmdFileRules, fileCtx).effect, 'deny', 'rm on delete-denied custom rule must be blocked')
+    assert.equal(evaluateCommand('cat payroll/salary.csv', cmdConfig, customCmdFileRules, fileCtx).effect, 'allow', 'read on write/delete-only custom rule remains allowed')
     // Single `&` background operator must split segments (while `2>&1` stays intact)
     assert.equal(evaluateCommand('echo ok & rm -rf /', cmdConfig, fileRules, fileCtx).effect, 'deny')
     assert.equal(evaluateCommand('echo ok & cat ~/.ssh/id_rsa', cmdConfig, fileRules, fileCtx).effect, 'deny')
@@ -392,6 +531,16 @@ async function main() {
     assert.equal(mergedSec.dlp?.enabled, true)
     assert.equal(mergedSec.dlp?.action, 'block')
     assert.equal(mergedSec.disallowDangerFullAccess, true)
+    // Omitted default-true flags in mergeDesiredSecurityPolicies must not collapse to false
+    const mergedPartialFiles = mergeDesiredSecurityPolicies(
+      { files: { rules: [{ id: 'r1', pathPattern: '<workspace>/a/**', actions: ['read'], effect: 'deny', source: 'enterprise' }] } },
+      { files: { rules: [{ id: 'r2', pathPattern: '<workspace>/b/**', actions: ['read'], effect: 'deny', source: 'enterprise' }] }, commands: { categories: { 'destructive-fs': { effect: 'deny' } } }, dlp: { action: 'block' } },
+    )
+    assert.equal(mergedPartialFiles.files?.protectSensitiveRead, undefined, 'omitted protectSensitiveRead must stay undefined instead of collapsing to false')
+    assert.equal(mergedPartialFiles.files?.protectEnvFiles, undefined, 'omitted protectEnvFiles must stay undefined instead of collapsing to false')
+    assert.equal(mergedPartialFiles.commands?.enabled, undefined, 'omitted commands.enabled must stay undefined instead of collapsing to false')
+    assert.equal(mergedPartialFiles.dlp?.enabled, undefined, 'omitted dlp.enabled must stay undefined instead of collapsing to false')
+    assert.equal(mergedPartialFiles.files?.rules?.length, 2)
     assert.ok(BUILTIN_DLP_RULES.length >= 13)
 
     console.log('✓ security-policy engine checks passed (DLP, path-fence, file-rules, command-rules, network-rules, MCP catalog)')

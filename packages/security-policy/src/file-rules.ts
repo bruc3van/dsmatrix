@@ -311,7 +311,7 @@ export function buildBuiltinFileRules(config: FilePolicyConfig | undefined): Fil
     )
   }
 
-  if (config?.protectEnvFiles !== false && config?.protectSensitiveRead !== false) {
+  if (config?.protectEnvFiles !== false) {
     rules.push(
       {
         id: 'builtin.env.file',
@@ -375,6 +375,39 @@ export function buildBuiltinFileRules(config: FilePolicyConfig | undefined): Fil
   return [...rules, ...(config?.rules ?? [])]
 }
 
+const VALID_FILE_RULE_PREFIX_RE = /^(?:~(?:$|[/\\])|<workspace>\/|<clientHome>\/|\*\*\/|\/|[A-Za-z]:[/\\])/u
+const MAX_GLOBSTAR_SEGMENTS = 6
+const MAX_WILDCARD_RUNS = 16
+
+export function validateFileRulePathPattern(pattern: string): { ok: boolean; reason?: string } {
+  const trimmed = pattern.trim()
+  if (trimmed === '') {
+    return { ok: false, reason: '路径匹配模式不能为空' }
+  }
+  if (trimmed.length > 512) {
+    return { ok: false, reason: '路径匹配模式长度不能超过 512 字符' }
+  }
+  if (trimmed.includes('\0')) {
+    return { ok: false, reason: '路径匹配模式不能包含空字符' }
+  }
+  if (!VALID_FILE_RULE_PREFIX_RE.test(trimmed)) {
+    return {
+      ok: false,
+      reason: '路径匹配模式必须以 <workspace>/、~/、<clientHome>/、**/ 或绝对路径开头，避免相对路径静默不生效',
+    }
+  }
+  if (/\*{3,}/u.test(trimmed) || /\*\*[/\\]\*\*/u.test(trimmed)) {
+    return { ok: false, reason: '路径匹配模式不能包含连续冗余通配符（如 *** 或 **/**）' }
+  }
+  if ((trimmed.match(/\*\*/gu) ?? []).length > MAX_GLOBSTAR_SEGMENTS) {
+    return { ok: false, reason: `路径匹配模式中的 ** 通配符数量不能超过 ${String(MAX_GLOBSTAR_SEGMENTS)} 个` }
+  }
+  if ((trimmed.match(/[*?]+/gu) ?? []).length > MAX_WILDCARD_RUNS) {
+    return { ok: false, reason: `路径匹配模式中的通配符段数量不能超过 ${String(MAX_WILDCARD_RUNS)} 个` }
+  }
+  return { ok: true }
+}
+
 function expandPatternBase(pattern: string, context: FileEvaluationContext): string {
   const platform = context.platform ?? process.platform
   let expanded = pattern.trim()
@@ -390,33 +423,92 @@ function expandPatternBase(pattern: string, context: FileEvaluationContext): str
   return normalizePathForCompare(expanded, platform)
 }
 
-function globToRegExp(normPattern: string): RegExp {
-  let out = '^'
-  for (let i = 0; i < normPattern.length; i += 1) {
-    const ch = normPattern[i]
-    if (ch === '*' && normPattern[i + 1] === '*') {
-      const next = normPattern[i + 2]
-      if (next === '/') {
-        out += '(?:.*/)?'
+type GlobToken =
+  | { kind: 'globstar-dir' }
+  | { kind: 'globstar' }
+  | { kind: 'star' }
+  | { kind: 'qmark' }
+  | { kind: 'lit'; ch: string }
+
+function tokenizeGlob(normPattern: string): GlobToken[] {
+  const collapsed = normPattern
+    .replace(/\*{3,}/gu, '**')
+    .replace(/(?:\*\*\/)+/gu, '**/')
+    .replace(/\/\*\*(?:\/\*\*)+/gu, '/**')
+  const tokens: GlobToken[] = []
+  for (let i = 0; i < collapsed.length; i += 1) {
+    const ch = collapsed[i]
+    if (ch === '*' && collapsed[i + 1] === '*') {
+      if (collapsed[i + 2] === '/') {
+        tokens.push({ kind: 'globstar-dir' })
         i += 2
       } else {
-        out += '.*'
+        tokens.push({ kind: 'globstar' })
         i += 1
       }
       continue
     }
     if (ch === '*') {
-      out += '[^/]*'
+      if (tokens[tokens.length - 1]?.kind !== 'star') tokens.push({ kind: 'star' })
       continue
     }
     if (ch === '?') {
-      out += '[^/]'
+      tokens.push({ kind: 'qmark' })
       continue
     }
-    out += (ch ?? '').replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+    if (ch !== undefined) tokens.push({ kind: 'lit', ch })
   }
-  out += '$'
-  return new RegExp(out, 'u')
+  return tokens
+}
+
+// O(M * N) DP glob matcher avoids exponential RegExp backtracking on repeated `**/` segments.
+function matchGlobLinear(normTarget: string, normPattern: string): boolean {
+  const tokens = tokenizeGlob(normPattern)
+  const targetLen = normTarget.length
+  let prev = new Uint8Array(targetLen + 1)
+  let next = new Uint8Array(targetLen + 1)
+  prev[0] = 1
+
+  for (const tok of tokens) {
+    next.fill(0)
+    if (tok.kind === 'lit') {
+      for (let i = 0; i < targetLen; i += 1) {
+        if (prev[i] === 1 && normTarget[i] === tok.ch) next[i + 1] = 1
+      }
+    } else if (tok.kind === 'qmark') {
+      for (let i = 0; i < targetLen; i += 1) {
+        if (prev[i] === 1 && normTarget[i] !== '/') next[i + 1] = 1
+      }
+    } else if (tok.kind === 'star') {
+      let active = false
+      for (let i = 0; i <= targetLen; i += 1) {
+        if (prev[i] === 1) active = true
+        if (active) next[i] = 1
+        if (i < targetLen && normTarget[i] === '/') active = false
+      }
+    } else if (tok.kind === 'globstar') {
+      let active = false
+      for (let i = 0; i <= targetLen; i += 1) {
+        if (prev[i] === 1) active = true
+        if (active) next[i] = 1
+      }
+    } else {
+      let seen = false
+      for (let i = 0; i <= targetLen; i += 1) {
+        if (prev[i] === 1) {
+          next[i] = 1
+          seen = true
+        }
+        if (seen && i < targetLen && normTarget[i] === '/') {
+          next[i + 1] = 1
+        }
+      }
+    }
+    const tmp = prev
+    prev = next
+    next = tmp
+  }
+  return prev[targetLen] === 1
 }
 
 function patternSpecificity(normPattern: string): number {
@@ -434,8 +526,7 @@ function matchesPathRule(normTarget: string, normPattern: string): boolean {
   if (!normPattern.includes('*') && !normPattern.includes('?')) {
     return normTarget === normPattern || normTarget.startsWith(`${normPattern}/`)
   }
-  const re = globToRegExp(normPattern)
-  if (re.test(normTarget)) return true
+  if (matchGlobLinear(normTarget, normPattern)) return true
   // Treat `dir/**` as also matching `dir` itself when scanning directory roots.
   if (normPattern.endsWith('/**')) {
     const base = normPattern.slice(0, -3)
