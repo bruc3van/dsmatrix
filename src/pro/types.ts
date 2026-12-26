@@ -29,6 +29,7 @@ export interface ProHostLaunchResult {
   readonly environment: NodeJS.ProcessEnv
   readonly primaryRuntime: string
   readonly patchFiles: readonly string[]
+  readonly createOutputRedactor?: () => { write(chunk: string): string; end(): string }
 }
 
 export interface ProBrandingBridgeContext {

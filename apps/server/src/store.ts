@@ -313,7 +313,13 @@ export type BindingSelection = { profileId: string; targets: BindingTarget[] } |
 
 const BINDING_COLUMNS = 'id, profile_id, target_type, target_id, priority'
 
-export function createStore(db: Db, tenantId: string, sealer: Sealer, onRevisionChanged?: (reason: string, options?: { localOnly?: boolean }) => void) {
+export function createStore(
+  db: Db,
+  tenantId: string,
+  sealer: Sealer,
+  onRevisionChanged?: (reason: string, options?: { localOnly?: boolean }) => void,
+  formatRevisionPayload?: (reason: string) => string,
+) {
   const CACHE_TTL_MS = 2_000
   const SIGNING_KEY_CACHE_TTL_MS = 60_000
   let version = 0
@@ -372,7 +378,8 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer, onRevision
   async function emitRevisionAfterUpdate(inner: Db, reason: string, invalidate: () => void): Promise<void> {
     if (inner !== db && inner.onCommit !== undefined) {
       if (inner.engine === 'postgres') {
-        await inner.run('SELECT pg_notify($1, $2)', ['dsmatrix_rev', reason.slice(0, 64)])
+        const payload = formatRevisionPayload !== undefined ? formatRevisionPayload(reason) : reason.slice(0, 64)
+        await inner.run('SELECT pg_notify($1, $2)', ['dsmatrix_rev', payload])
       }
       inner.onCommit(() => {
         invalidate()
@@ -677,6 +684,7 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer, onRevision
       if (updates.length > 0) {
         const txParams = [...params, tenantId]
         await tx.run('UPDATE tenants SET ' + updates.join(', ') + ', config_revision = config_revision + 1 WHERE id = $' + String(txParams.length), txParams)
+        await emitRevisionAfterUpdate(tx, 'config', invalidateCache)
       }
       const updated = await tx.get<TenantRecord>(
         'SELECT ' + TENANT_COLUMNS + ' FROM tenants WHERE id = $1',
@@ -883,21 +891,47 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer, onRevision
 
   async function recordPasswordFailure(userId: string, now: number): Promise<{ attempts: number; lockedUntil: number | null; newlyLocked: boolean }> {
     return retryTransaction(db, async (tx) => {
+      const lockUntil = now + LOCKOUT_DURATION_MS
+      const changed = await tx.run(
+        `UPDATE users
+         SET failed_login_attempts = CASE
+               WHEN locked_until IS NOT NULL AND locked_until <= $1 THEN 1
+               ELSE failed_login_attempts + 1
+             END,
+             locked_until = CASE
+               WHEN (CASE WHEN locked_until IS NOT NULL AND locked_until <= $1 THEN 1 ELSE failed_login_attempts + 1 END) >= $2 THEN CAST($3 AS BIGINT)
+               ELSE NULL
+             END
+         WHERE tenant_id = $4 AND id = $5 AND (locked_until IS NULL OR locked_until <= $1)`,
+        [now, MAX_FAILED_LOGIN_ATTEMPTS, lockUntil, tenantId, userId],
+      )
       const row = await tx.get<{ failed_login_attempts: number; locked_until: number | null }>(
         'SELECT failed_login_attempts, locked_until FROM users WHERE tenant_id = $1 AND id = $2',
         [tenantId, userId],
       )
       if (row === undefined) return { attempts: 0, lockedUntil: null, newlyLocked: false }
-      const currentLock = row.locked_until === null || row.locked_until === undefined ? null : Number(row.locked_until)
-      if (currentLock !== null && currentLock > now) {
-        return { attempts: Number(row.failed_login_attempts ?? 0), lockedUntil: currentLock, newlyLocked: false }
+      const lockedUntil = row.locked_until === null || row.locked_until === undefined ? null : Number(row.locked_until)
+      return {
+        attempts: Number(row.failed_login_attempts ?? 0),
+        lockedUntil,
+        newlyLocked: changed === 1 && lockedUntil !== null,
       }
-      const baseAttempts = currentLock !== null && currentLock <= now ? 0 : Number(row.failed_login_attempts ?? 0)
-      const attempts = baseAttempts + 1
-      const lockedUntil = attempts >= MAX_FAILED_LOGIN_ATTEMPTS ? now + LOCKOUT_DURATION_MS : null
-      await tx.run('UPDATE users SET failed_login_attempts = $1, locked_until = $2 WHERE tenant_id = $3 AND id = $4', [attempts, lockedUntil, tenantId, userId])
-      return { attempts, lockedUntil, newlyLocked: lockedUntil !== null }
-    })
+    }, { isolation: 'read_committed' })
+  }
+
+  async function clearPasswordFailuresIfUnlocked(userId: string, now: number): Promise<{ ok: boolean; lockedUntil: number | null }> {
+    const changed = await db.run(
+      'UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE tenant_id = $1 AND id = $2 AND (locked_until IS NULL OR locked_until <= $3)',
+      [tenantId, userId, now],
+    )
+    if (changed === 1) return { ok: true, lockedUntil: null }
+    const row = await db.get<{ locked_until: number | null }>(
+      'SELECT locked_until FROM users WHERE tenant_id = $1 AND id = $2',
+      [tenantId, userId],
+    )
+    const lockedUntil = row?.locked_until === null || row?.locked_until === undefined ? null : Number(row.locked_until)
+    if (lockedUntil !== null && lockedUntil > now) return { ok: false, lockedUntil }
+    return { ok: true, lockedUntil: null }
   }
 
   async function unlockUser(userId: string): Promise<void> {
@@ -1454,7 +1488,7 @@ export function createStore(db: Db, tenantId: string, sealer: Sealer, onRevision
 
   return {
     db, tenantId, invalidateCache, invalidateTenantCache, invalidateTenantCacheIfStale, cacheVersion, audit, auditBatch, bumpRevision, bumpKbRevision, bumpConfigAndKbRevision, ensureTenant, updateTenant, updateTenantName, tenant, signingKey, publicKeys,
-    users, usersPaged, usersByIds, user, userByEmail, userAuthRecord, userAuthRecordByEmail, setUserPassword, clearUserPassword, recordPasswordFailure, unlockUser,
+    users, usersPaged, usersByIds, user, userByEmail, userAuthRecord, userAuthRecordByEmail, setUserPassword, clearUserPassword, recordPasswordFailure, clearPasswordFailuresIfUnlocked, unlockUser,
     userByIdentity, userByAttribute, hasIdentity, hasAnyIdentity, attributeKeys, linkIdentity, createUser, updateUser, syncUserAttributes, recoverAdmin,
     departments, createDepartment, departmentByPath, departmentPath, departmentChain,
     profiles, profile, profileVersions, createProfile, updateProfile, archiveProfile, restoreProfile, bindings, bind, unbind, replaceBindings, profilesFor,

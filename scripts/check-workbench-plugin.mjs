@@ -192,10 +192,6 @@ try {
   let quotasCallCount = 0
   let quotasResponse = { ok: true, timeZone: 'UTC', quotas: [] }
   let pendingQuotasHandler = null
-  const titleObservers = []
-  let fakeDocTitle = '工作区 — DSH 本地构建'
-  let titleSetCount = 0
-  const fakeTitleEl = { tagName: 'TITLE' }
   const fakeStyles = new Map()
   const fakeDocument = {
     documentElement: { lang: 'en-US' },
@@ -210,29 +206,10 @@ try {
       textContent: '',
       remove() { if (this.id) fakeStyles.delete(this.id) },
     }),
-    querySelector: (selector) => (selector === 'title' ? fakeTitleEl : null),
-    get title() { return fakeDocTitle },
-    set title(val) {
-      titleSetCount += 1
-      assert.ok(titleSetCount < 50, `title write recursion exceeded limit (${val})`)
-      fakeDocTitle = val
-      for (const obs of titleObservers) {
-        if (obs.target === fakeTitleEl) obs.cb()
-      }
-    },
-  }
-  class FakeMutationObserver {
-    constructor(cb) { this.cb = cb; this.target = null }
-    observe(target) { this.target = target; titleObservers.push(this) }
-    disconnect() {
-      const idx = titleObservers.indexOf(this)
-      if (idx >= 0) titleObservers.splice(idx, 1)
-    }
   }
   const fakeWindow = {
     __ModuleLoader__: { load: (entry) => { loadedModule = entry } },
     document: fakeDocument,
-    MutationObserver: FakeMutationObserver,
     desktop: {
       platform: 'win32',
       versions: { electron: '44', chrome: '130', node: '22' },
@@ -272,7 +249,6 @@ try {
     window: fakeWindow,
     globalThis: fakeWindow,
     document: fakeDocument,
-    MutationObserver: FakeMutationObserver,
   })
   assert.ok(loadedModule !== undefined && typeof loadedModule.factory === 'function')
 
@@ -403,39 +379,14 @@ try {
   assert.equal(registrations.find(r => r.options.name === 'settings.section'), undefined, 'settings.section must never register in enterprise mode')
   assert.equal(sidebarReg.options.label(), 'Acme Space')
 
-  // Verify document.title guard handles suffix format, prefix format, and appName starting with DeepSeek Harness without recursion.
-  assert.equal(fakeDocTitle, '工作区 — Acme AI', 'initial suffix title is rewritten to active enterprise appName')
-  fakeDocument.title = 'DeepSeek Harness'
-  assert.equal(fakeDocTitle, 'Acme AI', 'upstream title is rewritten via MutationObserver')
-  statusListener?.({
-    ...enterpriseStatus,
-    enterprise: {
-      ...enterpriseStatus.enterprise,
-      branding: { appName: 'DeepSeek Harness Enterprise', workbenchTitle: 'Acme Space' },
-    },
-  })
-  fakeDocument.title = '会话 A — DeepSeek Harness'
-  assert.equal(fakeDocTitle, '会话 A — DeepSeek Harness Enterprise', 'appName starting with DeepSeek Harness does not recurse infinitely')
-  titleSetCount = 0
-  fakeDocument.title = 'DeepSeek Harness Enterprise · Chat'
-  assert.equal(fakeDocTitle, 'DeepSeek Harness Enterprise · Chat', 'brand prefix followed by middle-dot stays stable without recursion')
-  assert.equal(titleSetCount, 1)
-  titleSetCount = 0
-  fakeDocument.title = 'DeepSeek Harness Enterprise: Settings'
-  assert.equal(fakeDocTitle, 'DeepSeek Harness Enterprise: Settings', 'brand prefix followed by colon stays stable without recursion')
-  assert.equal(titleSetCount, 1)
-  statusListener?.({
-    ...enterpriseStatus,
-    enterprise: {
-      ...enterpriseStatus.enterprise,
-      branding: { appName: 'DSMatrix Pro', workbenchTitle: 'Acme Space' },
-    },
-  })
-  titleSetCount = 0
-  fakeDocument.title = 'DSMatrix: Settings'
-  assert.equal(fakeDocTitle, 'DSMatrix Pro: Settings', 'prefix brand rewrite with colon boundary updates once without recursion')
-  assert.equal(titleSetCount, 2)
-  statusListener?.(enterpriseStatus)
+  // Verify rewriteBrandTitle directly (main-process page-title-updated owns live window title rewriting).
+  const { rewriteBrandTitle } = await import(pathToFileURL(join(APP_DIR, 'src/workbench-plugin/client/shared/brand-title.ts')).href)
+  assert.equal(rewriteBrandTitle('工作区 — DSH 本地构建', 'Acme AI').title, '工作区 — Acme AI')
+  assert.equal(rewriteBrandTitle('DeepSeek Harness', 'Acme AI').title, 'Acme AI')
+  assert.equal(rewriteBrandTitle('会话 A — DeepSeek Harness', 'DeepSeek Harness Enterprise', 'Acme AI').title, '会话 A — DeepSeek Harness Enterprise')
+  assert.equal(rewriteBrandTitle('DeepSeek Harness Enterprise · Chat', 'DeepSeek Harness Enterprise', 'DeepSeek Harness Enterprise').title, 'DeepSeek Harness Enterprise · Chat')
+  assert.equal(rewriteBrandTitle('DeepSeek Harness Enterprise: Settings', 'DeepSeek Harness Enterprise', 'DeepSeek Harness Enterprise').title, 'DeepSeek Harness Enterprise: Settings')
+  assert.equal(rewriteBrandTitle('DSMatrix: Settings', 'DSMatrix Pro', 'DeepSeek Harness Enterprise').title, 'DSMatrix Pro: Settings')
 
   const mainProps = mainReg.options.inject()
   assert.equal(typeof mainProps.onRepinToSidebar, 'function')
@@ -593,8 +544,7 @@ try {
   const defaultEnterpriseBrandNameJson = JSON.stringify(renderDeep(brandNameReg.component({ ...brandNameReg.options.inject(), useWorkbench: useEnterpriseWorkbench })))
   assert.ok(defaultEnterpriseBrandNameJson.includes('DSMatrix'), 'enterprise mode without appName should fall back to DSMatrix')
   assert.ok(!defaultEnterpriseBrandNameJson.includes('Acme Corp'), 'enterprise mode without appName must not fall back to organization name')
-  fakeDocument.title = 'DeepSeek Harness'
-  assert.equal(fakeDocTitle, 'DSMatrix', 'enterprise window title without appName should fall back to DSMatrix')
+  assert.equal(rewriteBrandTitle('DeepSeek Harness', 'DSMatrix').title, 'DSMatrix', 'enterprise window title without appName should fall back to DSMatrix')
   statusListener(enterpriseStatus)
 
   // Verify enterprise custom logoSvg renders as sanitized <img>.

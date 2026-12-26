@@ -120,7 +120,7 @@ export interface EnterpriseBranding {
 export const AGENT_RUNTIME_PYTHON_MODES = ['bundled', 'local-first'] as const
 export type AgentRuntimePythonMode = typeof AGENT_RUNTIME_PYTHON_MODES[number]
 
-export const AGENT_RUNTIME_PLATFORMS = ['win-x64', 'mac-arm64'] as const
+export const AGENT_RUNTIME_PLATFORMS = ['win-x64', 'mac-arm64', 'mac-x64', 'linux-x64'] as const
 export type AgentRuntimePlatform = typeof AGENT_RUNTIME_PLATFORMS[number]
 
 export const CLIENT_UPDATE_PLATFORMS = [

@@ -3,7 +3,6 @@ import { EnterpriseStatusFooter } from './components/EnterpriseChrome.tsx'
 import { WorkbenchPage } from './components/WorkbenchPage.tsx'
 import { createTrackedNavIcon, EnterpriseBrandMark, EnterpriseBrandName } from './icons.tsx'
 import { en, zh } from './locales.ts'
-import { rewriteBrandTitle } from './shared/brand-title.ts'
 import { stageCompanySkillPrompt, type ChatHandoffServices } from './shared/chat-handoff.ts'
 import { adoptStyles } from './styles.ts'
 import type { ConnectionStatus, CordisClientContext, WorkbenchKnowledgeActions, WorkbenchKnowledgeSnapshot } from './types.ts'
@@ -715,63 +714,7 @@ export function apply(ctx: CordisClientContext): void {
       lastNotifiedHasSidebar = hasSidebar
       bridge.workbench?.notifyMounted({ mounted: true, hasSidebar })
     }
-
-    syncDocumentTitle(status)
   }
-
-  let lastAppliedBrandName: string | undefined
-
-  const syncDocumentTitle = (status: ConnectionStatus | null): void => {
-    if (typeof document === 'undefined') return
-    const ent = status?.enterprise
-    const isEnterprise = ent !== undefined && ent.mode !== 'personal'
-    const customAppName = isEnterprise ? ent.branding?.appName?.trim() : undefined
-    const brandName = (customAppName !== undefined && customAppName !== '' ? customAppName : undefined)
-      ?? 'DSMatrix'
-    const current = document.title || ''
-    if (current === '') {
-      lastAppliedBrandName = brandName
-      document.title = brandName
-      return
-    }
-    const rewritten = rewriteBrandTitle(current, brandName, lastAppliedBrandName)
-    if (rewritten.matched) lastAppliedBrandName = brandName
-    if (rewritten.title !== current) document.title = rewritten.title
-  }
-
-  ctx.effect(() => {
-    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return
-    let titleObserver: MutationObserver | undefined
-    let observedTitle: Element | null = null
-    const bindTitleObserver = (): void => {
-      const titleEl = document.querySelector?.('title') ?? null
-      if (titleEl === observedTitle) return
-      titleObserver?.disconnect()
-      observedTitle = titleEl
-      if (titleEl !== null) {
-        titleObserver = new MutationObserver(() => {
-          syncDocumentTitle(controller.store.getSnapshot().status)
-        })
-        titleObserver.observe(titleEl, { childList: true, characterData: true, subtree: true })
-        syncDocumentTitle(controller.store.getSnapshot().status)
-      }
-    }
-    bindTitleObserver()
-    let headObserver: MutationObserver | undefined
-    const headEl = document.head ?? null
-    if (headEl !== null) {
-      headObserver = new MutationObserver(() => { bindTitleObserver() })
-      headObserver.observe(headEl, { childList: true })
-    }
-    const unsubLocale = ctx.locale.subscribe?.(() => {
-      syncDocumentTitle(controller.store.getSnapshot().status)
-    })
-    return () => {
-      titleObserver?.disconnect()
-      headObserver?.disconnect()
-      unsubLocale?.()
-    }
-  }, 'dsmatrix-workbench: title-guard')
 
   ctx.effect(() => {
     syncSlotsFromStatus(controller.store.getSnapshot().status)

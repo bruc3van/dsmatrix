@@ -28,6 +28,14 @@ import { readJsonCapped } from './bounded-fetch.ts'
 import { MANAGED_STATE_VARIABLE, type ManagedBootRequest } from './managed-boot.ts'
 import { ENROLLMENT_FILE, loadManagedSource, type ManagedSource } from './managed-source.ts'
 import {
+  createOfflineBackoffController,
+  explainEnterpriseJoinFailure,
+  explainEnterpriseSyncFailure,
+  formatErrorDetail,
+  isServerCacheUsableOffline,
+} from './offline-policy.ts'
+import { createPluginRetryScheduler, pluginPolicyFingerprint } from './plugin-scheduler.ts'
+import {
   installSinglePlugin,
   isPluginPolicySatisfied,
   planPluginSync,
@@ -44,6 +52,7 @@ import {
 import { DESKTOP_PROFILE } from './profile-name.ts'
 import { applyDesiredState, cleanupPendingKnowledgeWipe, DENIAL_LOG_FILE, KNOWLEDGE_WIPE_PENDING_FILE, LOCKED_OVERLAY_FILENAME, readManagedSeededPlugins, removeManagedConfiguration } from './reconcile.ts'
 import { discoverServer, LOCAL_SESSION_FILE, ServerSession, SessionError, type SecretCodec } from './server-session.ts'
+import { createWatchLoopRunner } from './watch-loop.ts'
 import {
   createNodeCaFetch,
   ENTERPRISE_CA_FILE,
@@ -355,138 +364,37 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   const syncProblems = (): void => {
     problems = [...localProblems, ...pluginProblems]
   }
-  interface PluginRetryEntry {
-    key: string
-    spec: string
-    operation: 'install' | 'remove'
-    attempts: number
-    exhausted: boolean
-    nextRetryAt: number
-    failure: PluginSyncFailure
-  }
-
   /** The newest revision whose local application finished, and whether it finished cleanly. */
   let lastApplication: { revision: number; applied: boolean } | undefined
-  const pluginRetryStates = new Map<string, PluginRetryEntry>()
+  const pluginScheduler = createPluginRetryScheduler({
+    maxAutoPluginRetries: options.maxAutoPluginRetries ?? MAX_AUTO_PLUGIN_RETRIES,
+    pluginRetryBaseMs: options.pluginRetryBaseMs,
+  })
   let lastPluginPolicyFingerprint = ''
   let beforeLaunchPluginSnapshot: { fingerprint: string; report: PluginSyncReport } | undefined
   const zh = (chinese: string, english: string): string => (options.chinese() ? chinese : english)
 
-  function pluginPolicyFingerprint(state: DesiredState): string {
-    return JSON.stringify({
-      revision: state.revision,
-      required: state.plugins?.required ?? [],
-      blocked: state.plugins?.blocked ?? [],
-      registries: pluginRegistries(state),
-    })
+  const resetPluginRetryBudget = (): void => { pluginScheduler.reset() }
+  const pruneStalePluginRetries = (plan: ReturnType<typeof planPluginSync>, includeGlobal = false): void => {
+    pluginScheduler.pruneStale(plan, includeGlobal)
   }
-
-  function resetPluginRetryBudget(): void {
-    pluginRetryStates.clear()
-  }
-
-  function pluginRetryKey(operation: 'install' | 'remove', name: string, stableKey?: string): string {
-    return name !== '' ? operation + ':' + name : (stableKey ?? operation + ':')
-  }
-
-  function pruneStalePluginRetries(plan: ReturnType<typeof planPluginSync>, includeGlobal = false): void {
-    const installSpecs = new Map(plan.install.map(item => [item.name, item.spec]))
-    const removeSet = new Set(plan.remove)
-    for (const [key, entry] of pluginRetryStates) {
-      if (entry.failure.name === '') {
-        if (includeGlobal) pluginRetryStates.delete(key)
-        continue
-      }
-      if (entry.operation === 'install') {
-        if (installSpecs.get(entry.failure.name) !== entry.spec) pluginRetryStates.delete(key)
-      } else if (!removeSet.has(entry.failure.name)) {
-        pluginRetryStates.delete(key)
-      }
-    }
-  }
-
-  function isRetryBlocked(operation: 'install' | 'remove', name: string, spec: string, now: number): boolean {
-    const entry = pluginRetryStates.get(pluginRetryKey(operation, name))
-    if (entry === undefined || entry.spec !== spec) return false
-    return entry.exhausted || now < entry.nextRetryAt
-  }
-
-  function hasDuePluginRetry(now: number): boolean {
-    for (const entry of pluginRetryStates.values()) {
-      if (!entry.exhausted && now >= entry.nextRetryAt) return true
-    }
-    return false
-  }
-
-  function recordPluginSyncOutcome(
+  const isRetryBlocked = (operation: 'install' | 'remove', name: string, spec: string, now: number): boolean =>
+    pluginScheduler.isBlocked(operation, name, spec, now)
+  const hasDuePluginRetry = (now: number): boolean => pluginScheduler.hasDue(now)
+  const recordPluginSyncOutcome = (
     attempted: { install: Array<{ name: string; spec: string }>; remove: string[] },
     failures: readonly PluginSyncFailure[],
     now: number,
-  ): PluginSyncFailure[] {
-    const maxRetries = options.maxAutoPluginRetries ?? MAX_AUTO_PLUGIN_RETRIES
-    const base = options.pluginRetryBaseMs ?? 5 * 60_000
-    const failedKeys = new Set<string>()
-    for (const failure of failures) {
-      const key = pluginRetryKey(failure.operation, failure.name, failure.stableKey)
-      failedKeys.add(key)
-      const prev = pluginRetryStates.get(key)
-      const attempts = prev !== undefined && prev.spec === failure.spec ? prev.attempts + 1 : 1
-      const exhausted = !failure.retryable || attempts >= maxRetries
-      const nextRetryAt = exhausted
-        ? Number.POSITIVE_INFINITY
-        : now + Math.min(30 * 60_000, base * 2 ** (attempts - 1))
-      pluginRetryStates.set(key, {
-        key,
-        spec: failure.spec,
-        operation: failure.operation,
-        attempts,
-        exhausted,
-        nextRetryAt,
-        failure,
-      })
-    }
-    for (const item of attempted.install) {
-      const key = pluginRetryKey('install', item.name)
-      if (!failedKeys.has(key)) pluginRetryStates.delete(key)
-    }
-    for (const name of attempted.remove) {
-      const key = pluginRetryKey('remove', name)
-      if (!failedKeys.has(key)) pluginRetryStates.delete(key)
-    }
-    const merged: PluginSyncFailure[] = []
-    for (const entry of pluginRetryStates.values()) merged.push(entry.failure)
-    return merged
-  }
+  ): PluginSyncFailure[] => pluginScheduler.recordOutcome(attempted, failures, now)
 
   function isAborted(signal?: AbortSignal): boolean {
     return signal?.aborted === true
   }
 
-  function errorDetail(error: unknown): string {
-    return error instanceof Error ? error.message : String(error)
-  }
-
-  function hasUsableServerCache(now = Date.now()): boolean {
-    const cached = readCache()
-    return cached !== undefined && cached.source === 'server' && usableOffline(cached.state, cached.receivedAt, now)
-  }
-
-  /** Session errors are already employee-facing; anything else needs a safe explanation around its technical detail. */
-  function explainSyncFailure(error: unknown): string {
-    if (error instanceof SessionError) return error.message
-    return zh(
-      '同步企业配置时发生意外错误。客户端会稍后重试；如果仍然失败，请联系管理员/IT。',
-      'An unexpected error occurred while synchronising the organisation configuration. The client will retry; if this keeps happening, contact your administrator/IT.')
-      + ' (' + errorDetail(error) + ')'
-  }
-
-  function explainJoinFailure(error: unknown): string {
-    if (error instanceof SessionError) return error.message
-    return zh(
-      '没有加入组织。请检查加入地址后重试；如果仍然失败，请联系管理员/IT。',
-      'The organisation was not joined. Check the join address and try again; if it still fails, contact your administrator/IT.')
-      + ' (' + errorDetail(error) + ')'
-  }
+  const errorDetail = (error: unknown): string => formatErrorDetail(error)
+  const hasUsableServerCache = (now = Date.now()): boolean => isServerCacheUsableOffline(readCache(), now)
+  const explainSyncFailure = (error: unknown): string => explainEnterpriseSyncFailure(error, zh)
+  const explainJoinFailure = (error: unknown): string => explainEnterpriseJoinFailure(error, zh)
 
   function invalidSourceProblem(): string {
     const detail = source.kind === 'invalid' ? source.file + ' ' + source.reason : ''
@@ -496,14 +404,6 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       + (detail === '' ? '' : ' (' + detail + ')')
   }
 
-  /**
-   * Why the organisation server could not be reached on the last attempt, or
-   * undefined while it answers. One value on purpose: "offline" without a
-   * reason cannot be represented, so the status and the report always say why.
-   */
-  let offlineReason: string | undefined
-  let offlineFailures = 0
-  let offlineRetryTimer: NodeJS.Timeout | undefined
   let lastCheckedAt: number | undefined
   const ACTIVITY_CHECK_INTERVAL_MS = 60_000
   const ACTIVITY_REPORT_INTERVAL_MS = 5 * 60_000
@@ -511,12 +411,37 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   let pollTimer: NodeJS.Timeout | undefined
   let activityTimer: NodeJS.Timeout | undefined
   let pollTick: ((forceReconcile?: boolean) => Promise<SyncOutcome>) | undefined
-  let watchAbort: AbortController | undefined
   let applyQueue: Promise<unknown> = Promise.resolve()
   let screenLocked = false
   let suspended = false
   let lastInteractionAt = 0
   let lastActivityReportedAt = 0
+
+  const offlineBackoff = createOfflineBackoffController({
+    zh,
+    isStopped: () => stopped,
+    triggerPoll: () => { void pollTick?.() },
+    hasPollTick: () => pollTick !== undefined,
+    onBackOnline: () => { resetPluginRetryBudget() },
+    onStatusChanged: options.onStatusChanged,
+    offlineRetryBaseMs: options.offlineRetryBaseMs ?? OFFLINE_RETRY_BASE_MS,
+    offlineRetryMaxMs: options.offlineRetryMaxMs ?? OFFLINE_RETRY_MAX_MS,
+  })
+  const watchRunner = createWatchLoopRunner({
+    isStopped: () => stopped,
+    getServerSession: () => serverSession(),
+    getCachedRevision: () => readCache()?.state.revision,
+    isOffline: () => offlineBackoff.isOffline(),
+    hasUsableServerCache: () => hasUsableServerCache(),
+    triggerMissingSession: () => triggerMissingSession(),
+    onBackOnline: () => { backOnline() },
+    onWentOffline: (error) => { wentOffline(error) },
+    onChecked: (at) => { lastCheckedAt = at },
+    uploadDenials: () => uploadDenials(),
+    watchMinIntervalMs: options.watchMinIntervalMs,
+    offlineRetryBaseMs: options.offlineRetryBaseMs ?? OFFLINE_RETRY_BASE_MS,
+    offlineRetryMaxMs: options.offlineRetryMaxMs ?? OFFLINE_RETRY_MAX_MS,
+  })
 
   function runSerialized<T>(fn: () => Promise<T>): Promise<T> {
     const next = applyQueue.then(fn, fn)
@@ -534,12 +459,8 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       clearInterval(activityTimer)
       activityTimer = undefined
     }
-    if (offlineRetryTimer !== undefined) {
-      clearTimeout(offlineRetryTimer)
-      offlineRetryTimer = undefined
-    }
-    watchAbort?.abort()
-    watchAbort = undefined
+    offlineBackoff.clearTimer()
+    watchRunner.abort()
   }
 
   function noteUserActivity(): void {
@@ -661,44 +582,12 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     }
   }
 
-  function scheduleOfflineRetry(): void {
-    if (stopped || offlineReason === undefined || pollTick === undefined || offlineRetryTimer !== undefined) return
-    const base = options.offlineRetryBaseMs ?? OFFLINE_RETRY_BASE_MS
-    const max = options.offlineRetryMaxMs ?? OFFLINE_RETRY_MAX_MS
-    const delay = Math.min(max, base * 2 ** Math.min(offlineFailures, 3))
-    offlineFailures += 1
-    offlineRetryTimer = setTimeout(() => {
-      offlineRetryTimer = undefined
-      if (!stopped && offlineReason !== undefined) void pollTick?.()
-    }, delay)
-    offlineRetryTimer.unref()
-  }
-
-  function wentOffline(error: unknown): void {
-    // explainSyncFailure already says what failed and what to do; the only fact
-    // to add up front is that the cached configuration is still in use.
-    const nextReason = zh('正在使用上次的配置。', 'Using the last configuration. ') + explainSyncFailure(error)
-    const changed = offlineReason !== nextReason
-    offlineReason = nextReason
-    scheduleOfflineRetry()
-    if (changed) options.onStatusChanged?.()
-  }
-  function backOnline(): void {
-    const wasOffline = offlineReason !== undefined
-    offlineReason = undefined
-    offlineFailures = 0
-    if (offlineRetryTimer !== undefined) {
-      clearTimeout(offlineRetryTimer)
-      offlineRetryTimer = undefined
-    }
-    if (wasOffline) {
-      resetPluginRetryBudget()
-      options.onStatusChanged?.()
-    }
-  }
+  const wentOffline = (error: unknown): void => { offlineBackoff.wentOffline(error) }
+  const backOnline = (): void => { offlineBackoff.backOnline() }
   /** The problems to show and report, led by the outage when there is one. */
   function knownProblems(): string[] {
-    return offlineReason === undefined ? problems : [offlineReason, ...problems]
+    const reason = offlineBackoff.reason()
+    return reason === undefined ? problems : [reason, ...problems]
   }
 
   function active(): boolean { return source.kind !== 'personal' && !personalChosen }
@@ -1249,7 +1138,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         continue
       }
       try {
-        const parsed = JSON.parse(readFileSync(target, 'utf8')) as unknown
+        const parsed: unknown = JSON.parse(readFileSync(target, 'utf8'))
         if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)
           || createHash('sha256').update(canonicalJson(parsed)).digest('hex') !== sha) {
           verifiedSkillBlobs.delete(sha)
@@ -1431,7 +1320,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       }
       const result = applyLocalFiles(state)
       const localChanged = JSON.stringify(localProblems) !== JSON.stringify(result.problems)
-      const nextFailures = [...pluginRetryStates.values()].map(entry => entry.failure)
+      const nextFailures = pluginScheduler.allFailures()
       const nextPluginProblems = nextFailures.map(f => f.message)
       const pluginChanged = JSON.stringify(pluginProblems) !== JSON.stringify(nextPluginProblems)
       lastPluginFailures = nextFailures
@@ -1808,96 +1697,10 @@ export function createEnterpriseController(options: EnterpriseOptions) {
    * retired), and the client fetches at once. The five-minute timer above
    * stays as the fallback when the long poll cannot get through.
    */
-  async function watchLoop(tick: () => Promise<SyncOutcome>, onTerminalError: (error: SessionError) => Promise<void>): Promise<void> {
-    let failures = 0
-    let fastReturns = 0
-    const minIntervalMs = options.watchMinIntervalMs ?? 1_000
-    const abortableSleep = (ms: number, signal: AbortSignal): Promise<void> => {
-      if (signal.aborted || ms <= 0) return Promise.resolve()
-      return new Promise((resolve) => {
-        const onAbort = (): void => { clearTimeout(timer); resolve() }
-        const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve() }, ms)
-        timer.unref()
-        signal.addEventListener('abort', onAbort, { once: true })
-      })
-    }
-    while (!stopped) {
-      const current = serverSession()
-      const revision = readCache()?.state.revision
-      if (current !== undefined && !current.isSignedIn()) {
-        await triggerMissingSession()
-        return
-      }
-      watchAbort = new AbortController()
-      if (current === undefined || revision === undefined) {
-        await abortableSleep(options.offlineRetryBaseMs ?? 30_000, watchAbort.signal)
-        continue
-      }
-      const wasOffline = offlineReason !== undefined
-      const startedAt = Date.now()
-      try {
-        const answer = await current.watch(revision, watchAbort.signal)
-        if (stopped) return
-        const elapsedMs = Date.now() - startedAt
-        let appliedUpdate = false
-        if (wasOffline || answer.changed) {
-          const outcome = await tick()
-          if (stopped) return
-          if (outcome === 'failed') {
-            failures += 1
-            const base = options.offlineRetryBaseMs ?? OFFLINE_RETRY_BASE_MS
-            const max = options.offlineRetryMaxMs ?? OFFLINE_RETRY_MAX_MS
-            const delay = Math.min(max, base * 2 ** Math.min(failures - 1, 3))
-            await abortableSleep(delay, watchAbort.signal)
-            continue
-          }
-          failures = 0
-          appliedUpdate = answer.changed && outcome === 'applied'
-        } else {
-          failures = 0
-          // Either answer means the server was reached and the document is current.
-          backOnline()
-          lastCheckedAt = Date.now()
-          await uploadDenials()
-        }
-        if (minIntervalMs > 0) {
-          let waitMs = minIntervalMs
-          if (appliedUpdate) {
-            fastReturns = 0
-          } else if (elapsedMs < minIntervalMs) {
-            fastReturns += 1
-            const max = options.offlineRetryMaxMs ?? OFFLINE_RETRY_MAX_MS
-            const backoff = Math.min(max, minIntervalMs * 2 ** Math.min(fastReturns - 1, 5))
-            waitMs = backoff + Math.floor(Math.random() * Math.min(500, Math.ceil(backoff * 0.25)))
-          } else {
-            fastReturns = 0
-          }
-          await abortableSleep(waitMs, watchAbort.signal)
-        }
-      } catch (error) {
-        if (stopped || (error instanceof SessionError && error.kind === 'cancelled')) return
-        failures += 1
-        fastReturns = 0
-        if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required' || (error.code === 'clock_skew' && !hasUsableServerCache()))) {
-          await onTerminalError(error)
-          return
-        }
-        const unsupportedWatch = error instanceof SessionError && (error.httpStatus === 404 || /HTTP 404\b/.test(error.message))
-        const serverBusy = error instanceof SessionError && error.httpStatus === 503 && error.retryAfterMs !== undefined
-        if (!unsupportedWatch && !serverBusy) wentOffline(error)
-        const base = options.offlineRetryBaseMs ?? OFFLINE_RETRY_BASE_MS
-        const max = options.offlineRetryMaxMs ?? OFFLINE_RETRY_MAX_MS
-        const delay = serverBusy
-          ? (error.retryAfterMs ?? base) + Math.floor(Math.random() * Math.min(2_000, Math.max(250, Math.ceil((error.retryAfterMs ?? base) * 0.25))))
-          : unsupportedWatch
-            ? Math.min(300_000, 15_000 * 2 ** Math.min(failures, 4))
-            : Math.min(max, base * 2 ** Math.min(failures - 1, 3))
-        await abortableSleep(delay, watchAbort.signal)
-      } finally {
-        watchAbort = undefined
-      }
-    }
-  }
+  const watchLoop = (
+    tick: () => Promise<SyncOutcome>,
+    onTerminalError: (error: SessionError) => Promise<void>,
+  ): Promise<void> => watchRunner.run(tick, onTerminalError)
 
   /** Resume from sleep (and tests): run the poll now rather than within 5 minutes. */
   async function checkNow(): Promise<SyncOutcome> {
@@ -2014,7 +1817,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       ...source.kind === 'file' && { signed: source.signed },
       ...userName !== undefined && { user: userName },
       ...cached !== undefined && { revision: cached.state.revision, receivedAt: cached.receivedAt },
-      offline: offlineReason !== undefined,
+      offline: offlineBackoff.isOffline(),
       problems: source.kind === 'invalid' ? [invalidSourceProblem()] : knownProblems(),
       ...session !== undefined && { credentialProtection: session.credentialProtection() },
       ...lastCheckedAt !== undefined && { lastCheckedAt },
@@ -2301,7 +2104,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     )
     if (res.ok) {
       manualPluginErrors.delete(item.name)
-      pluginRetryStates.delete(pluginRetryKey('install', item.name))
+      pluginScheduler.clearEntry('install', item.name)
       const hadGlobalFailure = lastPluginFailures.some(f => f.name === item.name)
       if (hadGlobalFailure) {
         lastPluginFailures = lastPluginFailures.filter(f => f.name !== item.name)
@@ -2383,7 +2186,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       })
       if (res.ok) {
         manualPluginErrors.delete(name)
-        pluginRetryStates.delete(pluginRetryKey('remove', name))
+        pluginScheduler.clearEntry('remove', name)
         if (lastPluginFailures.some(f => f.name === name)) {
           lastPluginFailures = lastPluginFailures.filter(f => f.name !== name)
           await syncGlobalPluginProblems(state)

@@ -59,9 +59,6 @@
   "packages/protocol/src/client-update-feed.ts": {
     "39f3fed565a9a68d86aea63624ba5f2d3527aefd53eddbd68bc8c906c6edd4e7": 1
   },
-  "src/pro/enterprise/controller.ts": {
-    "0a25f230059bf497396b836e9313b3e5b512b1397c13275f374473b1af34ee55": 1
-  },
   "src/pro/enterprise/managed-source.ts": {
     "968413fbc2e88755c3e0f79f46846f333872186b57f997c7d6bbca1f08e62cab": 1
   },
@@ -74,9 +71,6 @@
   },
   "src/pro/enterprise/tls-ca.ts": {
     "d83a51c8b211a8fbfd3f3a976cad71e8dc4b48904b08913dde2ba9c080a8f0c7": 1
-  },
-  "src/pro/extension.ts": {
-    "35cb86a8ad08d1e53821fc6259f36cd452b4887f95a97449b090acd29cedefcd": 1
   },
   "src/pro/migration/legacy-import.ts": {
     "19de7ba7a0b4b928ad7a0f162fb9b829768ef80339fd807dff527f0eed31fd29": 1,

@@ -12,8 +12,8 @@
 import { createHash, randomBytes, sign, verify, type KeyObject } from 'node:crypto'
 import type { EnterpriseBranding, KbSpaceType, PluginInstallPolicy } from './desired-state.ts'
 
-/** 2: device proofs cover the request body. 3: the client understands managed MCP entries. 4: enterprise branding. 5: model input modalities and reasoning efforts. 6: agent runtime policy. 7: mandatory client updates (updates.force and updates.minVersion). 8: plugin install policies (min/seed/manual) and /v1/plugins. 9: enterprise knowledge base sync config and /v1/knowledge/*. 10: content-addressed skill bundles via /v1/skills/bundles/:sha256. 11: enterprise security guardrails, tool capability policy, and mcpPolicy. 12: knowledge space types (department/project) and client space manager capability. */
-export const PROTOCOL_VERSION = 12
+/** 2: device proofs cover the request body. 3: the client understands managed MCP entries. 4: enterprise branding. 5: model input modalities and reasoning efforts. 6: agent runtime policy. 7: mandatory client updates (updates.force and updates.minVersion). 8: plugin install policies (min/seed/manual) and /v1/plugins. 9: enterprise knowledge base sync config and /v1/knowledge/*. 10: content-addressed skill bundles via /v1/skills/bundles/:sha256. 11: enterprise security guardrails, tool capability policy, and mcpPolicy. 12: knowledge space types (department/project) and client space manager capability. 13: extended four-platform agentRuntime.packages (mac-x64, linux-x64). */
+export const PROTOCOL_VERSION = 13
 
 export const API = {
   authorize: '/v1/auth/authorize',

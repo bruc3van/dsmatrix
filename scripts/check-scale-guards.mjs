@@ -5,20 +5,21 @@
  */
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test } from 'node:test'
 import {
-  canonicalJson, DESIRED_STATE_SCHEMA, DESIRED_STATE_VERSION, PROTOCOL_VERSION,
+  API, canonicalJson, createDeviceProof, DESIRED_STATE_SCHEMA, DESIRED_STATE_VERSION, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, PROTOCOL_HEADER, PROTOCOL_VERSION,
   validateDesiredState, validateProfileSpec, validateSkillFiles,
 } from '@dsmatrix/protocol'
 import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
-import { openDb } from '../apps/server/src/db.ts'
+import { leaderLockId, openDb } from '../apps/server/src/db.ts'
 import { createSealer } from '../apps/server/src/crypto.ts'
 import { migrate } from '../apps/server/src/migrations.ts'
+import { pruneStaleTempFiles } from '../apps/server/src/retention.ts'
 import { createStore } from '../apps/server/src/store.ts'
 import { applyDesiredState } from '../src/pro/enterprise/reconcile.ts'
 import { createGuard, applyEnterprisePolicy } from '../src/pro/enterprise/policy-plugin.ts'
@@ -513,6 +514,221 @@ describe('scale and security guards', () => {
     const latestAudit = (await adminCall('GET', '/admin/api/audit?action=audit.exported')).body
     assert.ok(latestAudit.length >= 2, 'audit.exported must be persisted before response completes')
 
-    assert.ok(PROTOCOL_VERSION >= 10)
+    assert.ok(PROTOCOL_VERSION >= 13)
+  })
+
+  test('multi-instance HA: leader locks, stale temp pruning, cross-instance proof replay, atomic password lockout, and live cache/identity sync', async (t) => {
+    const haDir = mkdtempSync(join(tmpdir(), 'dsmatrix-ha-guards-'))
+    const haDbUrl = process.env.DSMATRIX_CHECK_HA_DATABASE_URL
+      ? process.env.DSMATRIX_CHECK_HA_DATABASE_URL
+      : process.env.DSMATRIX_CHECK_DATABASE_URL
+        ? (() => {
+          const parsed = new URL(process.env.DSMATRIX_CHECK_DATABASE_URL)
+          parsed.pathname = '/check_scale_guards_ha'
+          return parsed.toString()
+        })()
+        : 'sqlite:' + join(haDir, 'ha.sqlite')
+
+    if (!process.env.DSMATRIX_CHECK_HA_DATABASE_URL && (haDbUrl.startsWith('postgres://') || haDbUrl.startsWith('postgresql://'))) {
+      const pg = await import('pg')
+      const adminUrl = new URL(haDbUrl)
+      const targetDb = adminUrl.pathname.replace(/^\//, '')
+      adminUrl.pathname = '/postgres'
+      const adminClient = new pg.default.Client({ connectionString: adminUrl.toString() })
+      await adminClient.connect()
+      try {
+        await adminClient.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`, [targetDb]).catch(() => undefined)
+        await adminClient.query(`DROP DATABASE IF EXISTS "${targetDb}"`)
+        await adminClient.query(`CREATE DATABASE "${targetDb}"`)
+      } finally {
+        await adminClient.end()
+      }
+    }
+
+    const dbA = await openDb(haDbUrl)
+    // On SQLite inside one single-threaded Node process, two DatabaseSync handles would deadlock
+    // synchronous busy_timeout; share the handle with a non-closing proxy while PG opens two real pools.
+    const dbB = haDbUrl.startsWith('sqlite:')
+      ? { ...dbA, close: () => Promise.resolve() }
+      : await openDb(haDbUrl)
+    await migrate(dbA)
+    const makeCfg = () => loadConfig({
+      DATABASE_URL: haDbUrl,
+      DSMATRIX_SERVER_SECRET: secret,
+      PORT: '0',
+      HOST: '127.0.0.1',
+      DSMATRIX_PUBLIC_URL: 'http://127.0.0.1',
+      DSMATRIX_GATEWAY: 'direct',
+      DSMATRIX_TENANT_ID: 'ha-org',
+      DSMATRIX_TENANT_NAME: '迪思矩阵科技有限公司',
+      DSMATRIX_DEV_LOGIN: '1',
+      DSMATRIX_BOOTSTRAP_TOKEN: bootstrapToken,
+      DSMATRIX_PASSWORD_LOGIN: '1',
+      DSMATRIX_KNOWLEDGE_DIR: join(haDir, 'kb'),
+      DSMATRIX_CLIENT_RELEASES_DIR: join(haDir, 'releases'),
+      DSMATRIX_RUNTIME_PACKS_DIR: join(haDir, 'runtime-packs'),
+    })
+    const cfgA = makeCfg()
+    const cfgB = makeCfg()
+    const appA = await createApp({ config: cfgA, db: dbA })
+    const appB = await createApp({ config: cfgB, db: dbB })
+    const baseA = await appA.listen()
+    const baseB = await appB.listen()
+    cfgA.publicUrl = baseA
+    cfgB.publicUrl = baseB
+
+    let releaseFirst
+    t.after(async () => {
+      releaseFirst?.()
+      await appA.close().catch(() => undefined)
+      await appB.close().catch(() => undefined)
+      rmSync(haDir, { recursive: true, force: true })
+    })
+
+    // 1. Non-blocking leader lock: cross-connection on PG, in-process mutex on SQLite
+    const lockKey = leaderLockId('ha-org', 'unit-test-lock')
+    const peerLockDb = dbA.engine === 'postgres' ? dbB : dbA
+    const firstEntered = new Promise(resolve => {
+      void dbA.withLeaderLock(lockKey, async () => {
+        resolve(true)
+        await new Promise(done => { releaseFirst = done })
+      })
+    })
+    await firstEntered
+    let secondRan = false
+    const secondAcquired = await peerLockDb.withLeaderLock(lockKey, async () => { secondRan = true })
+    assert.equal(secondAcquired, false, 'second worker must skip when leader lock is held')
+    assert.equal(secondRan, false)
+    releaseFirst()
+    releaseFirst = undefined
+    let reacquired = false
+    for (let i = 0; i < 20; i += 1) {
+      if (await peerLockDb.withLeaderLock(lockKey, async () => { reacquired = true })) break
+      await new Promise(r => setTimeout(r, 25))
+    }
+    assert.equal(reacquired, true, 'leader lock must be releasable and re-acquirable')
+
+    // 2. pruneStaleTempFiles preserves active (< 1h) temp files and deletes stale (> 1h) ones
+    const tmpUploadDir = join(haDir, 'shared-tmp')
+    mkdirSync(tmpUploadDir, { recursive: true })
+    const freshTmp = join(tmpUploadDir, '.tmp-active.bin')
+    const staleTmp = join(tmpUploadDir, '.tmp-stale.bin')
+    const realFile = join(tmpUploadDir, 'artifact.bin')
+    writeFileSync(freshTmp, 'in-progress')
+    writeFileSync(staleTmp, 'interrupted')
+    writeFileSync(realFile, 'committed')
+    const oldTime = new Date(Date.now() - 2 * 3_600_000)
+    utimesSync(staleTmp, oldTime, oldTime)
+    const pruned = await pruneStaleTempFiles(tmpUploadDir, 3_600_000, Date.now())
+    assert.equal(pruned, 1)
+    assert.equal(existsSync(freshTmp), true, 'fresh .tmp-* upload must not be deleted')
+    assert.equal(existsSync(staleTmp), false, 'stale .tmp-* upload must be removed')
+    assert.equal(existsSync(realFile), true, 'committed artifact must not be touched')
+
+    // Bootstrap admin & create user
+    const bootRes = await fetch(baseA + '/admin/api/session', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: bootstrapToken }),
+    })
+    assert.equal(bootRes.status, 200)
+    const cookieA = bootRes.headers.getSetCookie().map(c => c.split(';')[0]).join('; ')
+    const adminCallA = async (method, path, body) => {
+      const res = await fetch(baseA + path, {
+        method,
+        headers: { cookie: cookieA, origin: baseA, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      })
+      return { status: res.status, body: await res.json() }
+    }
+    const uRes = await adminCallA('POST', '/admin/api/users', { name: 'HA Member', email: 'member@ha.example', role: 'member' })
+    assert.equal(uRes.status, 200)
+    const memberId = uRes.body.id
+
+    // 3. Atomic password failure lockout across concurrent calls + expired lockout reset
+    const baseNow = Date.now()
+    const results = await Promise.all([
+      appA.store.recordPasswordFailure(memberId, baseNow),
+      appB.store.recordPasswordFailure(memberId, baseNow),
+      appA.store.recordPasswordFailure(memberId, baseNow),
+      appB.store.recordPasswordFailure(memberId, baseNow),
+      appA.store.recordPasswordFailure(memberId, baseNow),
+      appB.store.recordPasswordFailure(memberId, baseNow),
+    ])
+    const newlyLockedCount = results.filter(r => r.newlyLocked).length
+    assert.equal(newlyLockedCount, 1, 'exactly one concurrent failure should transition account to locked')
+    const afterLock = await appA.store.userAuthRecord(memberId)
+    assert.equal(afterLock.failed_login_attempts, 5)
+    assert.ok(afterLock.locked_until !== null && afterLock.locked_until > baseNow)
+    const clearWhileLocked = await appB.store.clearPasswordFailuresIfUnlocked(memberId, baseNow + 1000)
+    assert.equal(clearWhileLocked.ok, false, 'concurrent success unlock must refuse while locked')
+    const afterExpiry = await appB.store.recordPasswordFailure(memberId, afterLock.locked_until + 1000)
+    assert.equal(afterExpiry.attempts, 1, 'expired lockout resets failure count to 1')
+    assert.equal(afterExpiry.lockedUntil, null)
+
+    // 4. Cross-instance device proof replay protection
+    const enrollDoc = (await adminCallA('GET', '/admin/api/enrollment')).body
+    const devSession = await enrollViaDevLogin(baseA, enrollDoc, 'member@ha.example', join(haDir, 'dev-ha'))
+    const { createPrivateKey } = await import('node:crypto')
+    const devFile = JSON.parse(readFileSync(join(haDir, 'dev-ha', 'device.json'), 'utf8'))
+    const devPriv = createPrivateKey(devFile.privateKey)
+    const tokRefresh = JSON.parse(readFileSync(join(haDir, 'dev-ha', 'session.json'), 'utf8')).sealed
+    const tokRes = await fetch(baseA + API.token, {
+      method: 'POST',
+      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: tokRefresh, client_id: 'dsmatrix' }),
+    })
+    assert.equal(tokRes.status, 200)
+    const accessTok = (await tokRes.json()).access_token
+    const devRow = await dbA.get('SELECT id FROM devices WHERE tenant_id = $1 AND user_id = $2', ['ha-org', memberId])
+    const replayProof = createDeviceProof(devPriv, 'GET', API.account, Date.now(), '')
+    const reqHeaders = {
+      authorization: 'Bearer ' + accessTok,
+      [DEVICE_ID_HEADER]: devRow.id,
+      [DEVICE_PROOF_HEADER]: replayProof,
+      [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
+    }
+    const firstCall = await fetch(baseA + API.account, { headers: reqHeaders })
+    assert.equal(firstCall.status, 200)
+    const replayCall = await fetch(baseB + API.account, { headers: reqHeaders })
+    assert.equal(replayCall.status, 401, 'proof accepted on replica A must be rejected on replica B')
+    assert.equal((await replayCall.json()).error, 'replayed_device_proof')
+    void devSession
+
+    // 5. Cross-instance PG cache invalidation (metering quotas) + live identity hot-reload
+    if (dbA.engine === 'postgres') {
+      // Prime appB quota cache
+      const beforeQuotas = await appB.metering.quotas()
+      assert.equal(beforeQuotas.length, 0)
+      const qCreated = await adminCallA('POST', '/admin/api/quotas', {
+        targetType: 'llm', scopeType: 'tenant', period: 'day', metric: 'requests', amount: 100, action: 'block',
+      })
+      assert.equal(qCreated.status, 200)
+      let syncedQuotas = []
+      for (let i = 0; i < 40; i += 1) {
+        syncedQuotas = await appB.metering.quotas()
+        if (syncedQuotas.length === 1) break
+        await new Promise(r => setTimeout(r, 25))
+      }
+      assert.equal(syncedQuotas.length, 1, 'quota creation on replica A must invalidate replica B cache via pg_notify')
+
+      // Save OIDC identity config on replica A -> replica B discovery advertises oidc without restart
+      const oidcSave = await adminCallA('PUT', '/admin/api/identity/oidc', {
+        issuer: 'https://idp.ha.example',
+        clientId: 'dsmatrix-ha',
+        clientSecret: 'ha-secret',
+        label: 'HA SSO',
+      })
+      assert.equal(oidcSave.status, 200)
+      let hasOidc = false
+      for (let i = 0; i < 40; i += 1) {
+        const disc = await (await fetch(baseB + API.discovery)).json()
+        if (Array.isArray(disc.signIn) && disc.signIn.some(m => m.id === 'oidc')) {
+          hasOidc = true
+          break
+        }
+        await new Promise(r => setTimeout(r, 25))
+      }
+      assert.equal(hasOidc, true, 'OIDC update on replica A must hot-reload replica B via pg_notify')
+    }
   })
 })

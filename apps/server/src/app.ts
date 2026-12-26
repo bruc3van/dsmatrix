@@ -246,12 +246,13 @@ export async function createApp(options: AppOptions): Promise<App> {
   }
 
   const revisionNotifier = createRevisionNotifier(db, config.databaseUrl)
-  const store = createStore(db, config.tenant.id, sealer, (reason, options) => revisionNotifier.notify(reason, options))
-  // In multi-instance PostgreSQL deployments, peer replicas emit pg_notify on revision
-  // changes; subscribe so local store and securityStore caches invalidate immediately.
-  const unsubscribeCacheInvalidation = db.engine === 'postgres'
-    ? revisionNotifier.subscribe(() => { store.invalidateCache() })
-    : undefined
+  const store = createStore(
+    db,
+    config.tenant.id,
+    sealer,
+    (reason, options) => { void revisionNotifier.notify(reason, options) },
+    reason => revisionNotifier.formatPayload(reason),
+  )
   await store.ensureTenant(config.tenant.name, { passwordLoginEnabled: config.passwordLogin })
 
   // Live identity settings: database overrides .env so IT can connect Feishu,
@@ -270,10 +271,11 @@ export async function createApp(options: AppOptions): Promise<App> {
     const dirSealed = next.directory === undefined ? null : sealer.seal(JSON.stringify(next.directory))
     const oidcSealed = next.oidc === undefined ? null : sealer.seal(JSON.stringify(next.oidc))
     const now = Date.now()
-    const updated = await db.run('UPDATE identity_settings SET directory_sealed = $1, oidc_sealed = $2, updated_at = $3 WHERE tenant_id = $4', [dirSealed, oidcSealed, now, store.tenantId])
-    if (updated === 0) {
-      await db.run('INSERT INTO identity_settings (tenant_id, directory_sealed, oidc_sealed, updated_at) VALUES ($1, $2, $3, $4)', [store.tenantId, dirSealed, oidcSealed, now])
-    }
+    await db.run(
+      `INSERT INTO identity_settings (tenant_id, directory_sealed, oidc_sealed, updated_at) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (tenant_id) DO UPDATE SET directory_sealed = $2, oidc_sealed = $3, updated_at = $4`,
+      [store.tenantId, dirSealed, oidcSealed, now],
+    )
   }
 
   let storedIdentity = await loadStoredIdentity()
@@ -350,9 +352,12 @@ export async function createApp(options: AppOptions): Promise<App> {
   ) {
     throw new Error('configure a sign-in: DSMATRIX_DIRECTORY (feishu, dingtalk, wecom), OIDC_ISSUER, DSMATRIX_PASSWORD_LOGIN=1, DSMATRIX_BOOTSTRAP_TOKEN for first-time console setup, or DSMATRIX_DEV_LOGIN=1 for evaluation')
   }
-  const market = createMarket(db, store.tenantId, config, fetchImpl, sealer)
+  const market = createMarket(db, store.tenantId, config, fetchImpl, sealer, { storeCacheVersion: () => store.cacheVersion() })
   const runtimePacks = createRuntimePackStore(db, store.tenantId, config)
-  const clientReleases = createClientReleaseStore(db, store.tenantId, config, () => store.invalidateCache())
+  const clientReleases = createClientReleaseStore(db, store.tenantId, config, () => {
+    store.invalidateCache()
+    void revisionNotifier.notify('client_release')
+  })
   const downloadLimiter = createDownloadLimiter()
   const downloadPortalDefaults = {
     maxConcurrent: config.clientDownloadMaxConcurrent,
@@ -378,7 +383,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     })
   }
   await market.sealMcpConfigsAtRest()
-  const metering = createMetering(db, store.tenantId, sealer, config, () => store.departments())
+  const metering = createMetering(db, store.tenantId, sealer, config, () => store.departments(), () => store.cacheVersion())
   const composer = createComposer(
     store,
     config,
@@ -411,6 +416,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   const watchPollIntervalMs = config.watchPollIntervalMs ?? 10_000
   const stopRetention = startRetention(db, store.tenantId, {
     ...config.retention,
+    tempDirs: [clientReleases.dir(), runtimePacks.dir()],
     runKnowledgeRetention: (now) => knowledgeStore.runRetention(now).then(() => undefined),
   })
   let directory: DirectorySync | undefined = initialIdentity.directory === undefined ? undefined
@@ -457,7 +463,26 @@ export async function createApp(options: AppOptions): Promise<App> {
       await reloadIdentity(true).catch(() => undefined)
       throw error
     }
+    await revisionNotifier.notify('identity')
   }
+
+  // In multi-instance PostgreSQL deployments, peer replicas emit pg_notify on revision
+  // and identity changes; subscribe so caches invalidate and identity connectors hot-reload.
+  const unsubscribeCacheInvalidation = db.engine === 'postgres'
+    ? revisionNotifier.subscribe((reason, meta) => {
+      if (!meta.remote) return
+      store.invalidateCache()
+      if (reason === 'identity' || reason === 'reconnect') {
+        void mutateIdentity(async () => {
+          if (shuttingDown) return
+          storedIdentity = await loadStoredIdentity()
+          await reloadIdentity(true)
+        }).catch((error: unknown) => {
+          console.error('[identity] failed to hot-reload identity settings after notification:', error)
+        })
+      }
+    })
+    : undefined
 
   /**
    * The console authenticates with a cookie, so a change must come from the
@@ -754,7 +779,12 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
     const proofTs = Number(proof.split('.')[0])
     const validUntil = (Number.isFinite(proofTs) ? proofTs : now) + DEVICE_PROOF_WINDOW_MS + 5_000
+    const insertedProof = await db.run(
+      'INSERT INTO used_device_proofs (tenant_id, proof_hash, expires_at) VALUES ($1, $2, $3) ON CONFLICT (tenant_id, proof_hash) DO NOTHING',
+      [store.tenantId, proofHash, validUntil],
+    )
     usedProofs.set(proofHash, validUntil)
+    if (insertedProof === 0) throw new HttpError(401, 'replayed_device_proof')
     const seen = deviceLastSeen.get(deviceId)
     if (seen === undefined || seen.protocol !== protocol || now - seen.at >= DEVICE_LAST_SEEN_THROTTLE_MS) {
       await db.run('UPDATE devices SET last_seen_at = $1, protocol = $2 WHERE tenant_id = $3 AND id = $4', [now, protocol, store.tenantId, deviceId])
@@ -3529,8 +3559,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       return { saved, added: selected.length === 0 ? [] : await catalog.addUpstreamModels(saved.id, selected) }
     })
     metering.invalidateCache()
-    const bumpedByRename = !builtIn && id !== undefined && typeof body['name'] === 'string'
-    if (added.length > 0 || bumpedByRename) await store.bumpRevision()
+    await store.bumpRevision()
     if (!builtIn) {
       await store.audit({ actorType: 'admin', actorId, action: id === undefined ? 'catalog.upstream.created' : 'catalog.upstream.updated', target: saved.id,
         detail: { name: saved.name, baseUrl: saved.baseUrl, ...id !== undefined && { keyChanged: typeof body['apiKey'] === 'string' && body['apiKey'] !== '' } } })
@@ -3544,6 +3573,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   router.delete('/admin/api/catalog/upstreams/:id', async (ctx) => {
     const me = await admin(ctx)
     await metering.deleteUpstream(ctx.params['id'] ?? '')
+    await store.bumpRevision()
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'catalog.upstream.deleted', target: ctx.params['id'] })
     sendJson(ctx.res, 200, { ok: true })
   })
@@ -3685,18 +3715,21 @@ export async function createApp(options: AppOptions): Promise<App> {
   router.post('/admin/api/quotas', async (ctx) => {
     const me = await admin(ctx)
     const saved = await metering.saveQuota(undefined, await readJson(ctx.req) as Record<string, unknown>)
+    await store.bumpRevision()
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'quota.created', target: saved.id, detail: { ...saved } })
     sendJson(ctx.res, 200, saved)
   })
   router.patch('/admin/api/quotas/:id', async (ctx) => {
     const me = await admin(ctx)
     const saved = await metering.saveQuota(ctx.params['id'], await readJson(ctx.req) as Record<string, unknown>)
+    await store.bumpRevision()
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'quota.updated', target: saved.id, detail: { ...saved } })
     sendJson(ctx.res, 200, saved)
   })
   router.delete('/admin/api/quotas/:id', async (ctx) => {
     const me = await admin(ctx)
     await metering.deleteQuota(ctx.params['id'] ?? '')
+    await store.bumpRevision()
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'quota.deleted', target: ctx.params['id'] })
     sendJson(ctx.res, 200, { ok: true })
   })
@@ -4242,16 +4275,20 @@ export async function createApp(options: AppOptions): Promise<App> {
   router.post('/admin/api/market/sources', async (ctx) => {
     const me = await admin(ctx)
     const source = await market.addSource(await readJson(ctx.req) as Record<string, unknown>)
+    await revisionNotifier.notify('market')
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'market.source.added', target: source.id, detail: { url: source.url, plugins: source.pluginCount } })
     sendJson(ctx.res, 200, source)
   })
   router.post('/admin/api/market/sources/:id/refresh', async (ctx) => {
     await admin(ctx)
-    sendJson(ctx.res, 200, await market.refreshSource(ctx.params['id'] ?? ''))
+    const refreshed = await market.refreshSource(ctx.params['id'] ?? '')
+    await revisionNotifier.notify('market')
+    sendJson(ctx.res, 200, refreshed)
   })
   router.delete('/admin/api/market/sources/:id', async (ctx) => {
     const me = await admin(ctx)
     await market.deleteSource(ctx.params['id'] ?? '')
+    await revisionNotifier.notify('market')
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'market.source.removed', target: ctx.params['id'] })
     sendJson(ctx.res, 200, { ok: true })
   })
@@ -4276,6 +4313,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   router.patch('/admin/api/market/plugins/:name', async (ctx) => {
     const me = await admin(ctx)
     const saved = await market.update(ctx.params['name'] ?? '', await readJson(ctx.req) as Record<string, unknown>, me.id)
+    await revisionNotifier.notify('market')
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'market.plugin.updated', target: saved.name, detail: { featured: saved.featured } })
     sendJson(ctx.res, 200, saved)
   })

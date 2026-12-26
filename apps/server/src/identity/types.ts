@@ -57,6 +57,8 @@ export interface SignInConnector {
   complete(params: URLSearchParams, input: CompleteInput): Promise<SignedInIdentity>
   /** Non-destructive connectivity and credential probe. */
   test(): Promise<{ summary: string; summaries: { zh: string; en: string } }>
+  /** Clear any in-memory discovery / JWKS / token caches on configuration reload. */
+  clearCache?(): void
 }
 
 /** A department as the directory has it; IDs are the directory's own. */

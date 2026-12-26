@@ -7,7 +7,7 @@
 
 import { createHash, randomBytes } from 'node:crypto'
 import { createWriteStream, existsSync } from 'node:fs'
-import { access, mkdir, readdir, rename, rm } from 'node:fs/promises'
+import { access, mkdir, rename, rm } from 'node:fs/promises'
 import type { IncomingMessage } from 'node:http'
 import { basename, join, resolve, sep } from 'node:path'
 import { Transform } from 'node:stream'
@@ -182,21 +182,6 @@ export function createClientReleaseStore(db: Db, tenantId: string, config: Serve
   async function pruneUnreferencedFile(sha256: string): Promise<void> {
     await withSha256Lock(sha256, () => pruneUnreferencedFileLocked(sha256))
   }
-
-  // Best-effort cleanup of stale .tmp-* files left behind by interrupted uploads.
-  void (async () => {
-    try {
-      const dir = tenantDir()
-      const entries = await readdir(dir, { withFileTypes: true })
-      for (const entry of entries) {
-        if (entry.isFile() && entry.name.startsWith('.tmp-')) {
-          await rm(join(dir, entry.name), { force: true }).catch(() => undefined)
-        }
-      }
-    } catch {
-      // Directory may not exist yet
-    }
-  })()
 
   async function saveRelease(rawVersion: unknown, input: { notes?: unknown }, createdBy: string): Promise<HostedClientRelease> {
     const version = normalizeClientVersion(rawVersion)
@@ -706,6 +691,7 @@ export function createClientReleaseStore(db: Db, tenantId: string, config: Serve
   }
 
   return {
+    dir: tenantDir,
     saveRelease,
     uploadAssetFromStream,
     list,

@@ -545,6 +545,7 @@ export async function runSmoke(argv = process.argv.slice(2)) {
   const dshUnpackedRoot = join(resources, 'app.asar.unpacked', 'dsh')
   for (const required of [
     proOverlay,
+    join(resources, 'pro-plugin-manager-guard.cjs'),
     join(resources, 'workbench-plugin', 'package.json'),
     join(resources, 'workbench-plugin', 'lib', 'index.js'),
     join(resources, 'workbench-plugin', 'lib', 'client.js'),

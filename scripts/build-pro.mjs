@@ -52,6 +52,15 @@ export async function buildProArtifacts({ stageToUpstreamLib = true } = {}) {
       external: ['electron'],
       outfile: join(BUILD_DIR, 'pro-shell-preload.cjs'),
     }),
+    build({
+      entryPoints: [join(ROOT_DIR, 'src', 'pro', 'enterprise', 'plugin-manager-guard.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'cjs',
+      target: 'node24',
+      external: ['node:*'],
+      outfile: join(BUILD_DIR, 'pro-plugin-manager-guard.cjs'),
+    }),
   ])
 
   assertSandboxedPreloadBundle(join(BUILD_DIR, 'pro-preload.cjs'))

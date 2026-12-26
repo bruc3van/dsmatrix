@@ -101,6 +101,7 @@ export interface ComposeCapabilities {
   branding?: boolean
   modelCapabilities?: boolean
   agentRuntime?: boolean
+  extendedRuntimePlatforms?: boolean
   forceUpdates?: boolean
   pluginPolicies?: boolean
   knowledge?: boolean
@@ -114,6 +115,7 @@ export interface ResolvedComposeCapabilities {
   readonly branding: boolean
   readonly modelCapabilities: boolean
   readonly agentRuntime: boolean
+  readonly extendedRuntimePlatforms: boolean
   readonly forceUpdates: boolean
   readonly pluginPolicies: boolean
   readonly knowledge: boolean
@@ -128,6 +130,7 @@ export function resolveComposeCapabilities(protocol: number): ResolvedComposeCap
     branding: protocol >= 4,
     modelCapabilities: protocol >= 5,
     agentRuntime: protocol >= 6,
+    extendedRuntimePlatforms: protocol >= 13,
     forceUpdates: protocol >= 7,
     pluginPolicies: protocol >= 8,
     knowledge: protocol >= 9,
@@ -143,6 +146,7 @@ function normalizeComposeCapabilities(capabilities: ComposeCapabilities = {}): R
     branding: capabilities.branding !== false,
     modelCapabilities: capabilities.modelCapabilities !== false,
     agentRuntime: capabilities.agentRuntime !== false,
+    extendedRuntimePlatforms: capabilities.extendedRuntimePlatforms !== false,
     forceUpdates: capabilities.forceUpdates !== false,
     pluginPolicies: capabilities.pluginPolicies !== false,
     knowledge: capabilities.knowledge === true,
@@ -157,6 +161,7 @@ function capabilitiesCacheTag(caps: ResolvedComposeCapabilities): string {
     + (caps.branding ? 'b' : '-')
     + (caps.modelCapabilities ? 'c' : '-')
     + (caps.agentRuntime ? 'a' : '-')
+    + (caps.extendedRuntimePlatforms ? 'r' : '-')
     + (caps.forceUpdates ? 'u' : '-')
     + (caps.pluginPolicies ? 'p' : '-')
     + (caps.knowledge ? 'k' : '-')
@@ -251,6 +256,7 @@ export function createComposer(
       branding: includeBranding,
       modelCapabilities: includeModelCapabilities,
       agentRuntime: includeAgentRuntime,
+      extendedRuntimePlatforms: includeExtendedRuntimePlatforms,
       forceUpdates: includeForceUpdates,
       pluginPolicies: includePluginPolicies,
       knowledge: includeKnowledge,
@@ -398,7 +404,20 @@ export function createComposer(
     // document closed-world and would reject every setting if this optional key
     // were present, so the server strips the section for them per device.
     if (!includeMcp) delete merged.mcp
-    if (!includeAgentRuntime) delete merged.agentRuntime
+    if (!includeAgentRuntime) {
+      delete merged.agentRuntime
+    } else if (!includeExtendedRuntimePlatforms && merged.agentRuntime?.packages !== undefined) {
+      const legacyPackages = { ...merged.agentRuntime.packages }
+      delete legacyPackages['mac-x64']
+      delete legacyPackages['linux-x64']
+      if (Object.keys(legacyPackages).length > 0) {
+        merged.agentRuntime = { ...merged.agentRuntime, packages: legacyPackages }
+      } else {
+        const { packages: _dropped, ...restRuntime } = merged.agentRuntime
+        if (Object.keys(restRuntime).length > 0) merged.agentRuntime = restRuntime
+        else delete merged.agentRuntime
+      }
+    }
     if (!includeForceUpdates && merged.updates !== undefined) {
       delete merged.updates.force
       delete merged.updates.minVersion

@@ -152,10 +152,11 @@ export const POSTGRES_TASK_SPECS = [
   {
     name: 'pg:scale-guards',
     relScript: 'scripts/check-scale-guards.mjs',
-    databases: ['check_scale_guards', 'check_scale_guards_legacy'],
+    databases: ['check_scale_guards', 'check_scale_guards_legacy', 'check_scale_guards_ha'],
     buildEnv: (urlForDb) => ({
       DSMATRIX_CHECK_DATABASE_URL: urlForDb('check_scale_guards'),
       DSMATRIX_CHECK_LEGACY_DATABASE_URL: urlForDb('check_scale_guards_legacy'),
+      DSMATRIX_CHECK_HA_DATABASE_URL: urlForDb('check_scale_guards_ha'),
     }),
   },
   {

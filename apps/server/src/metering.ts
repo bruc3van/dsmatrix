@@ -299,12 +299,14 @@ export function createMetering(
   sealer: Sealer,
   config: ServerConfig,
   departmentsSource?: () => Promise<ReadonlyArray<{ id: string; parent_id: string | null }>>,
+  storeCacheVersion?: () => number,
 ) {
   const timeZone = config.timeZone
   const builtin = config.gateway.upstreamUrl
   const CACHE_TTL_MS = 2_000
   const MAX_UPSTREAM_TARGETS_CACHE = 500
   let cacheVersion = 0
+  let syncedStoreVersion = storeCacheVersion?.() ?? 0
   let modelsCache: { at: number; list: CatalogModel[]; byId: Map<string, CatalogModel> } | undefined
   let quotasCache: { at: number; list: Quota[] } | undefined
   const upstreamTargetsCache = new Map<string, { at: number; value: { url: string; key?: string } }>()
@@ -314,6 +316,15 @@ export function createMetering(
     modelsCache = undefined
     quotasCache = undefined
     upstreamTargetsCache.clear()
+  }
+
+  function syncStoreCacheVersion(): void {
+    if (storeCacheVersion === undefined) return
+    const current = storeCacheVersion()
+    if (current !== syncedStoreVersion) {
+      syncedStoreVersion = current
+      invalidateCache()
+    }
   }
 
   // ---------- upstreams ----------
@@ -332,6 +343,7 @@ export function createMetering(
   /** Where to send a request for this upstream, with its key; undefined when it does not exist. */
   async function upstreamTarget(id: string): Promise<{ url: string; key?: string } | undefined> {
     if (id === 'default') return builtin === undefined ? undefined : { url: builtin, ...config.gateway.upstreamKey !== undefined && { key: config.gateway.upstreamKey } }
+    syncStoreCacheVersion()
     const now = Date.now()
     const cached = upstreamTargetsCache.get(id)
     if (cached !== undefined && now - cached.at < CACHE_TTL_MS) return cached.value
@@ -391,6 +403,7 @@ export function createMetering(
   // ---------- catalog ----------
 
   async function loadModelsSnapshot(): Promise<{ list: CatalogModel[]; byId: Map<string, CatalogModel> }> {
+    syncStoreCacheVersion()
     const now = Date.now()
     if (modelsCache !== undefined && now - modelsCache.at < CACHE_TTL_MS) return modelsCache
     const fetchedVersion = cacheVersion
@@ -950,6 +963,7 @@ export function createMetering(
   // ---------- quotas ----------
 
   async function quotas(): Promise<Quota[]> {
+    syncStoreCacheVersion()
     const now = Date.now()
     if (quotasCache !== undefined && now - quotasCache.at < CACHE_TTL_MS) return quotasCache.list
     const fetchedVersion = cacheVersion

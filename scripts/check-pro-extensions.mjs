@@ -102,7 +102,11 @@ try {
     networkMod.pluginRegistrySignature('npmmirror'),
     networkMod.pluginRegistrySignature('official'),
   )
-  const extFixSource = readFileSync(join(ROOT_DIR, 'src/pro/extension.ts'), 'utf8')
+  const extFixSource = [
+    readFileSync(join(ROOT_DIR, 'src/pro/extension.ts'), 'utf8'),
+    readFileSync(join(ROOT_DIR, 'src/pro/ipc-handlers.ts'), 'utf8'),
+    readFileSync(join(ROOT_DIR, 'src/pro/shell-pages/modal-controller.ts'), 'utf8'),
+  ].join('\n')
   assert.match(extFixSource, /openShellModal\('error',\s*\{\s*replace:\s*true\s*\}\)/, 'C1-3: fatal error must replace existing shell modal')
   assert.match(extFixSource, /choice !== 'replaced'/, 'C1-3: mandatory update modal must not quit when replaced by fatal error')
   assert.match(extFixSource, /choice !== 'enterprise' && choice !== 'replaced' && !fatalErrorShowing/, 'C1-3: enterprise retired modal must not quit when replaced')
@@ -110,7 +114,7 @@ try {
   assert.match(extFixSource, /filterApplicationMenu\s*\(/, 'enterprise mode must expose application menu filter hook')
   assert.match(extFixSource, /createEnterpriseDevToolsGuard\s*\(/, 'enterprise mode must wire web-contents-created DevTools guard')
   assert.match(extFixSource, /syncEnterprisePreBootControls\s*\(\)/, 'enterprise mode must apply pre-boot menu and DevTools guard before shell modals')
-  assert.equal((extFixSource.match(/devTools:\s*!app\.isPackaged \|\| !enterprise\.active\(\)/g) ?? []).length, 3, 'all three internal shell BrowserWindows must disable webPreferences.devTools in packaged enterprise mode')
+  assert.equal((extFixSource.match(/devTools:\s*!app\.isPackaged \|\| !(?:deps\.)?enterprise\.active\(\)/g) ?? []).length, 3, 'all three internal shell BrowserWindows must disable webPreferences.devTools in packaged enterprise mode')
 
   const winPackagedMenu = [
     { label: '关于 DSMatrix' },
@@ -2418,7 +2422,11 @@ try {
   const bootSplashHtml = shellMod.renderBootSplashHtml({ chinese: true, dark: false, brandName: 'DSMatrix', version: '2.0.1' })
   assert.equal(bootSplashHtml.includes('border: .5px solid var(--dsw-alias-border-l2)'), false, 'boot splash must not add square border on frameless window')
   assert.ok(updateHtml.includes('overflow-y: auto;'), 'shell modal main container must allow vertical scroll fallback on compact heights')
-  const extSource = readFileSync(join(ROOT_DIR, 'src', 'pro', 'extension.ts'), 'utf8')
+  const extSource = [
+    readFileSync(join(ROOT_DIR, 'src', 'pro', 'extension.ts'), 'utf8'),
+    readFileSync(join(ROOT_DIR, 'src', 'pro', 'ipc-handlers.ts'), 'utf8'),
+    readFileSync(join(ROOT_DIR, 'src', 'pro', 'shell-pages', 'modal-controller.ts'), 'utf8'),
+  ].join('\n')
   assert.match(
     extSource,
     /PRO_IPC\.shellEnterpriseConnect[\s\S]{0,1200}nextReadiness\.reasonCode === 'cancelled'[\s\S]{0,200}return \{ ok: false, cancelled: true \}/,
@@ -2430,7 +2438,7 @@ try {
     && extSource.includes('minimizable: windowPolicy.minimizable')
     && extSource.includes('maximizable: windowPolicy.maximizable')
     && extSource.includes('modal: windowPolicy.modal')
-    && extSource.includes('bringWindowToFront(shellWindow)'),
+    && extSource.includes('bringWindowToFront(activeSession.win)'),
     'openShellModal must apply resolveShellModalWindowPolicy and restore minimized window via bringWindowToFront',
   )
   assert.match(extSource, /PRO_IPC\.updateInstall[\s\S]{0,900}restoreWindowsAfterUpdateFailure\(\)/, 'settings update install failure path must restore hidden main window')
@@ -3179,6 +3187,74 @@ run().catch((err) => {
     assert.equal(personalOverlayYaml.includes('id: remote-connection'), false, 'personal overlay must keep remote-connection enabled')
     const extSrc = readFileSync(join(ROOT_DIR, 'src', 'pro', 'extension.ts'), 'utf8')
     assert.ok(extSrc.includes("DSH_TELEMETRY_DISABLED: '1'"), 'extension.ts must inject DSH_TELEMETRY_DISABLED=1')
+
+    // Batch B2: verify extracted streaming host-output redactor (>16KB newline-free & chunk-split tokens).
+    const redactorMod = await import(pathToFileURL(join(ROOT_DIR, 'src', 'pro', 'host-output-redactor.ts')).href)
+    for (const prefix of ['?token=', '&token=', 'https://example.test/callback?token=', 'https://example.test/callback?state=abc&token=']) {
+      const secret = 'leak-sentinel-' + 's'.repeat(20_000) + '-end'
+      const redactor = redactorMod.createHostOutputRedactor()
+      const line = prefix + secret
+      const out = redactor.write(line.slice(0, 4096)) + redactor.write(line.slice(4096)) + redactor.end()
+      assert.equal(out, prefix + '[redacted]')
+      assert.equal(out.includes('leak-sentinel'), false)
+    }
+    const splitSecret = 'chunk-split-secret'
+    const splitLine = 'https://example.test/cb?state=abc&token=' + splitSecret + '\n'
+    for (let cut = 1; cut < splitLine.length; cut += 1) {
+      const redactor = redactorMod.createHostOutputRedactor()
+      const out = redactor.write(splitLine.slice(0, cut)) + redactor.write(splitLine.slice(cut)) + redactor.end()
+      assert.equal(out, 'https://example.test/cb?state=abc&token=[redacted]\n', `chunk split at ${cut}`)
+    }
+    const emptyTokenRedactor = redactorMod.createHostOutputRedactor()
+    assert.equal(emptyTokenRedactor.write('?token=&next=1') + emptyTokenRedactor.end(), '?token=&next=1')
+
+    // Batch B2: verify main-process createBrandTitleGuard rewrites page-title-updated and cleans up on closed.
+    const ipcMod = await bundleAndImport('src/pro/ipc-handlers.ts', 'ipc-handlers-brand-guard', {
+      external: [],
+      plugins: [{
+        name: 'electron-stub-b2',
+        setup(buildCtx) {
+          buildCtx.onResolve({ filter: /^electron$/ }, () => ({ path: 'electron', namespace: 'electron-stub-b2' }))
+          buildCtx.onLoad({ filter: /.*/, namespace: 'electron-stub-b2' }, () => ({
+            contents: 'export const app = { getAppPath() { return "" } }; export const ipcMain = { handle() {}, on() {} }; export const shell = { showItemInFolder() {} };',
+            loader: 'js',
+          }))
+        },
+      }],
+    })
+    const { rewriteBrandTitle } = await import(pathToFileURL(join(ROOT_DIR, 'src', 'workbench-plugin', 'client', 'shared', 'brand-title.ts')).href)
+    let activeBrand = 'Acme AI'
+    let lastBrand
+    const guard = ipcMod.createBrandTitleGuard({
+      applyBrandTitle: (raw) => {
+        const res = rewriteBrandTitle(raw, activeBrand, lastBrand)
+        if (res.matched) lastBrand = activeBrand
+        return res.title
+      },
+    })
+    const winEmitter = new EventEmitter()
+    const wcEmitter = new EventEmitter()
+    let winTitle = '工作区 — DSH 本地构建'
+    const fakeWin = {
+      isDestroyed: () => false,
+      getTitle: () => winTitle,
+      setTitle: (t) => { winTitle = t },
+      on: (ev, fn) => winEmitter.on(ev, fn),
+      once: (ev, fn) => winEmitter.once(ev, fn),
+      off: (ev, fn) => winEmitter.off(ev, fn),
+      webContents: { on: (ev, fn) => wcEmitter.on(ev, fn), off: (ev, fn) => wcEmitter.off(ev, fn) },
+    }
+    guard.attach(fakeWin)
+    assert.equal(winTitle, '工作区 — Acme AI')
+    let prevented = false
+    winEmitter.emit('page-title-updated', { preventDefault: () => { prevented = true } }, 'DeepSeek Harness')
+    assert.equal(prevented, true)
+    assert.equal(winTitle, 'Acme AI')
+    activeBrand = 'DeepSeek Harness Enterprise'
+    guard.refreshAll()
+    assert.equal(winTitle, 'DeepSeek Harness Enterprise')
+    winEmitter.emit('closed')
+    assert.equal(winEmitter.listenerCount('page-title-updated'), 0)
   }
 
   console.log('✓ check-pro-extensions ok')

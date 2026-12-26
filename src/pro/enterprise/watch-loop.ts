@@ -1,0 +1,136 @@
+/**
+ * Long-poll watch state machine with backoff, fast-return throttling,
+ * server-busy Retry-After handling, and clean abort lifecycle.
+ * Pure Node module: must never import `electron`.
+ */
+
+import { SessionError, type ServerSession } from './server-session.ts'
+import { DEFAULT_OFFLINE_RETRY_BASE_MS, DEFAULT_OFFLINE_RETRY_MAX_MS } from './offline-policy.ts'
+
+export type WatchSyncOutcome = 'applied' | 'partial' | 'unchanged' | 'failed' | 'unavailable'
+
+export interface WatchLoopRunner {
+  run(tick: () => Promise<WatchSyncOutcome>, onTerminalError: (error: SessionError) => Promise<void>): Promise<void>
+  abort(): void
+}
+
+export function createWatchLoopRunner(deps: {
+  readonly isStopped: () => boolean
+  readonly getServerSession: () => ServerSession | undefined
+  readonly getCachedRevision: () => number | undefined
+  readonly isOffline: () => boolean
+  readonly hasUsableServerCache: () => boolean
+  readonly triggerMissingSession: () => Promise<void>
+  readonly onBackOnline: () => void
+  readonly onWentOffline: (error: unknown) => void
+  readonly onChecked: (at: number) => void
+  readonly uploadDenials: () => Promise<void>
+  readonly watchMinIntervalMs?: number | undefined
+  readonly offlineRetryBaseMs?: number | undefined
+  readonly offlineRetryMaxMs?: number | undefined
+}): WatchLoopRunner {
+  let watchAbort: AbortController | undefined
+
+  const abortableSleep = (ms: number, signal: AbortSignal): Promise<void> => {
+    if (signal.aborted || ms <= 0) return Promise.resolve()
+    return new Promise((resolve) => {
+      const onAbort = (): void => {
+        clearTimeout(timer)
+        resolve()
+      }
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', onAbort)
+        resolve()
+      }, ms)
+      timer.unref()
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+  }
+
+  return {
+    abort() {
+      watchAbort?.abort()
+      watchAbort = undefined
+    },
+    async run(tick, onTerminalError) {
+      let failures = 0
+      let fastReturns = 0
+      const minIntervalMs = deps.watchMinIntervalMs ?? 1_000
+      while (!deps.isStopped()) {
+        const current = deps.getServerSession()
+        const revision = deps.getCachedRevision()
+        if (current !== undefined && !current.isSignedIn()) {
+          await deps.triggerMissingSession()
+          return
+        }
+        watchAbort = new AbortController()
+        if (current === undefined || revision === undefined) {
+          await abortableSleep(deps.offlineRetryBaseMs ?? 30_000, watchAbort.signal)
+          continue
+        }
+        const wasOffline = deps.isOffline()
+        const startedAt = Date.now()
+        try {
+          const answer = await current.watch(revision, watchAbort.signal)
+          if (deps.isStopped()) return
+          const elapsedMs = Date.now() - startedAt
+          let appliedUpdate = false
+          if (wasOffline || answer.changed) {
+            const outcome = await tick()
+            if (deps.isStopped()) return
+            if (outcome === 'failed') {
+              failures += 1
+              const base = deps.offlineRetryBaseMs ?? DEFAULT_OFFLINE_RETRY_BASE_MS
+              const max = deps.offlineRetryMaxMs ?? DEFAULT_OFFLINE_RETRY_MAX_MS
+              const delay = Math.min(max, base * 2 ** Math.min(failures - 1, 3))
+              await abortableSleep(delay, watchAbort.signal)
+              continue
+            }
+            failures = 0
+            appliedUpdate = answer.changed && outcome === 'applied'
+          } else {
+            failures = 0
+            deps.onBackOnline()
+            deps.onChecked(Date.now())
+            await deps.uploadDenials()
+          }
+          if (minIntervalMs > 0) {
+            let waitMs = minIntervalMs
+            if (appliedUpdate) {
+              fastReturns = 0
+            } else if (elapsedMs < minIntervalMs) {
+              fastReturns += 1
+              const max = deps.offlineRetryMaxMs ?? DEFAULT_OFFLINE_RETRY_MAX_MS
+              const backoff = Math.min(max, minIntervalMs * 2 ** Math.min(fastReturns - 1, 5))
+              waitMs = backoff + Math.floor(Math.random() * Math.min(500, Math.ceil(backoff * 0.25)))
+            } else {
+              fastReturns = 0
+            }
+            await abortableSleep(waitMs, watchAbort.signal)
+          }
+        } catch (error) {
+          if (deps.isStopped() || (error instanceof SessionError && error.kind === 'cancelled')) return
+          failures += 1
+          fastReturns = 0
+          if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required' || (error.code === 'clock_skew' && !deps.hasUsableServerCache()))) {
+            await onTerminalError(error)
+            return
+          }
+          const unsupportedWatch = error instanceof SessionError && (error.httpStatus === 404 || /HTTP 404\b/.test(error.message))
+          const serverBusy = error instanceof SessionError && error.httpStatus === 503 && error.retryAfterMs !== undefined
+          if (!unsupportedWatch && !serverBusy) deps.onWentOffline(error)
+          const base = deps.offlineRetryBaseMs ?? DEFAULT_OFFLINE_RETRY_BASE_MS
+          const max = deps.offlineRetryMaxMs ?? DEFAULT_OFFLINE_RETRY_MAX_MS
+          const delay = serverBusy
+            ? (error.retryAfterMs ?? base) + Math.floor(Math.random() * Math.min(2_000, Math.max(250, Math.ceil((error.retryAfterMs ?? base) * 0.25))))
+            : unsupportedWatch
+              ? Math.min(300_000, 15_000 * 2 ** Math.min(failures, 4))
+              : Math.min(max, base * 2 ** Math.min(failures - 1, 3))
+          await abortableSleep(delay, watchAbort.signal)
+        } finally {
+          watchAbort = undefined
+        }
+      }
+    },
+  }
+}

@@ -12,13 +12,37 @@
  * @module @dsmatrix/server/retention
  */
 
+import { readdir, rm, stat } from 'node:fs/promises'
+import { join } from 'node:path'
 import { appendAudit, lockAuditChain } from './audit.ts'
-import type { Db } from './db.ts'
+import { leaderLockId, type Db } from './db.ts'
 
 const DAY_MS = 86_400_000
 const HOUR_MS = 3_600_000
 const REQUEST_SELECT_BATCH = 1_000
 const REQUEST_DELETE_CHUNK = 200
+const STALE_TEMP_MAX_AGE_MS = HOUR_MS
+
+/** Remove interrupted `.tmp-*` upload files older than `maxAgeMs` so active uploads on shared storage are preserved. */
+export async function pruneStaleTempFiles(dir: string, maxAgeMs = STALE_TEMP_MAX_AGE_MS, now = Date.now()): Promise<number> {
+  let removed = 0
+  let entries
+  try {
+    entries = await readdir(dir, { withFileTypes: true })
+  } catch {
+    // Directory may not exist yet before the first upload.
+    return 0
+  }
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.startsWith('.tmp-')) continue
+    const filePath = join(dir, entry.name)
+    const info = await stat(filePath).catch(() => undefined)
+    if (info === undefined || now - info.mtimeMs <= maxAgeMs) continue
+    const deleted = await rm(filePath, { force: true }).then(() => true, () => false)
+    if (deleted) removed += 1
+  }
+  return removed
+}
 
 async function deleteRequestsInBatches(db: Db, tenantId: string, table: 'gateway_requests' | 'mcp_requests', cutoff: number): Promise<number> {
   let deleted = 0
@@ -46,6 +70,8 @@ export interface RetentionConfig {
   requestDays: number
   /** Days of audit events; 0 keeps them. */
   auditDays: number
+  /** Directories containing shared-volume `.tmp-*` upload artifacts to prune once stale. */
+  tempDirs?: readonly string[]
   /** Optional enterprise knowledge base housekeeping hook (soft-deleted docs, orphan tmp files, delayed CAS GC). */
   runKnowledgeRetention?: (now: number) => Promise<void>
 }
@@ -54,6 +80,8 @@ export interface RetentionResult {
   signIn: number
   requests: number
   audit: number
+  deviceProofs: number
+  staleTempFiles: number
 }
 
 export async function runRetention(db: Db, tenantId: string, config: RetentionConfig, now = Date.now()): Promise<RetentionResult> {
@@ -63,6 +91,7 @@ export async function runRetention(db: Db, tenantId: string, config: RetentionCo
   signIn += await db.run('DELETE FROM access_tokens WHERE tenant_id = $1 AND expires_at < $2', [tenantId, now])
   // Ended sessions stay a while so a reused refresh token is still recognised.
   signIn += await db.run('DELETE FROM sessions WHERE tenant_id = $1 AND (expires_at < $2 OR revoked = 1) AND created_at < $3', [tenantId, now, now - 30 * DAY_MS])
+  const deviceProofs = await db.run('DELETE FROM used_device_proofs WHERE tenant_id = $1 AND expires_at < $2', [tenantId, now])
 
   let requests = 0
   if (config.requestDays > 0) {
@@ -91,14 +120,19 @@ export async function runRetention(db: Db, tenantId: string, config: RetentionCo
     })
     if (audit > 0) await appendAudit(db, tenantId, { actorType: 'system', action: 'audit.pruned', detail: { events: audit, olderThanDays: config.auditDays } })
   }
+  let staleTempFiles = 0
+  for (const dir of config.tempDirs ?? []) {
+    staleTempFiles += await pruneStaleTempFiles(dir, STALE_TEMP_MAX_AGE_MS, now)
+  }
   if (config.runKnowledgeRetention !== undefined) {
     await config.runKnowledgeRetention(now)
   }
-  return { signIn, requests, audit }
+  return { signIn, requests, audit, deviceProofs, staleTempFiles }
 }
 
 /** Run now and then every hour after the previous pass finishes until stopped. */
 export function startRetention(db: Db, tenantId: string, config: RetentionConfig): () => Promise<void> {
+  const lockId = leaderLockId(tenantId, 'retention')
   let stopped = false
   let timer: ReturnType<typeof setTimeout> | undefined
   let running: Promise<unknown> = Promise.resolve()
@@ -107,9 +141,18 @@ export function startRetention(db: Db, tenantId: string, config: RetentionConfig
     timer = setTimeout(run, HOUR_MS)
     timer.unref()
   }
+  const executePass = async (): Promise<void> => {
+    if (db.withLeaderLock !== undefined) {
+      await db.withLeaderLock(lockId, async () => {
+        await runRetention(db, tenantId, config)
+      })
+      return
+    }
+    await runRetention(db, tenantId, config)
+  }
   const run = (): void => {
     if (stopped) return
-    running = runRetention(db, tenantId, config)
+    running = executePass()
       .catch((error: unknown) => { console.error('[retention]', error) })
       .finally(() => { schedule() })
   }

@@ -1195,6 +1195,37 @@ try {
     autoCheck: true,
   }, 'protocol-6 clients still get the hosted feedUrl without unknown force/minVersion keys')
 
+  // Verify protocol-13 vs protocol-12 capability gating for extended 4-platform agentRuntime.packages and cache isolation.
+  const rtProfileRes = await admin('POST', '/admin/api/profiles', {
+    name: 'RuntimeFourPlatform',
+    spec: {
+      agentRuntime: {
+        python: 'bundled',
+        packages: {
+          'win-x64': { sha256: '1'.repeat(64), url: 'https://intranet.acme.example/win-x64.zip' },
+          'mac-arm64': { sha256: '2'.repeat(64), url: 'https://intranet.acme.example/mac-arm64.zip' },
+          'mac-x64': { sha256: '3'.repeat(64), url: 'https://intranet.acme.example/mac-x64.zip' },
+          'linux-x64': { sha256: '4'.repeat(64), url: 'https://intranet.acme.example/linux-x64.zip' },
+        },
+      },
+    },
+  }, adaCookie)
+  assert.equal(rtProfileRes.status, 200)
+  const rtBindRes = await admin('POST', '/admin/api/bindings', {
+    profileId: rtProfileRes.body.id,
+    targetType: 'user',
+    targetId: joUser.id,
+  }, adaCookie)
+  assert.equal(rtBindRes.status, 200)
+  const proto13State = await app.composer.compose(joUser, undefined, { agentRuntime: true, extendedRuntimePlatforms: true })
+  assert.deepEqual(Object.keys(proto13State.agentRuntime?.packages ?? {}).sort(), ['linux-x64', 'mac-arm64', 'mac-x64', 'win-x64'])
+  const proto12State = await app.composer.compose(joUser, undefined, { agentRuntime: true, extendedRuntimePlatforms: false })
+  assert.deepEqual(Object.keys(proto12State.agentRuntime?.packages ?? {}).sort(), ['mac-arm64', 'win-x64'], 'protocol <= 12 strips mac-x64 and linux-x64 runtime packages')
+  const proto13Again = await app.composer.compose(joUser, undefined, { agentRuntime: true, extendedRuntimePlatforms: true })
+  assert.deepEqual(Object.keys(proto13Again.agentRuntime?.packages ?? {}).sort(), ['linux-x64', 'mac-arm64', 'mac-x64', 'win-x64'], 'v12 compose must not poison v13 cache')
+  await admin('DELETE', '/admin/api/bindings/' + encodeURIComponent(rtBindRes.body.id), undefined, adaCookie)
+  await admin('DELETE', '/admin/api/profiles/' + encodeURIComponent(rtProfileRes.body.id), undefined, adaCookie)
+
   // Verify HTTP x-dsmatrix-protocol gating on /v1/desired-state (protocol 6 omits force/minVersion; protocol 7 includes them).
   const protoSession = client('jo@acme.example', enrollment.value, 'jo-proto-gate')
   await protoSession.signIn()

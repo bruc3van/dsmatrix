@@ -211,15 +211,19 @@ describe('protocol contract', () => {
         packages: {
           'win-x64': { sha256: 'A'.repeat(64), url: 'http://intranet.example/rt.zip' },
           'mac-arm64': { sha256: 'b'.repeat(64) },
+          'mac-x64': { sha256: 'c'.repeat(64) },
+          'linux-x64': { sha256: 'd'.repeat(64) },
         },
       },
     })
     assert.equal(validAr.ok, true)
     assert.equal(validAr.value.agentRuntime.packages['win-x64'].sha256, 'a'.repeat(64), 'sha256 normalizes to lowercase')
+    assert.equal(validAr.value.agentRuntime.packages['mac-x64'].sha256, 'c'.repeat(64))
+    assert.equal(validAr.value.agentRuntime.packages['linux-x64'].sha256, 'd'.repeat(64))
 
     for (const [label, arDoc, path] of [
       ['invalid python mode', { python: 'system' }, '$.agentRuntime.python'],
-      ['unknown platform key', { packages: { 'linux-x64': { sha256: 'a'.repeat(64) } } }, '$.agentRuntime.packages.linux-x64'],
+      ['unknown platform key', { packages: { 'linux-arm64': { sha256: 'a'.repeat(64) } } }, '$.agentRuntime.packages.linux-arm64'],
       ['short sha256', { packages: { 'win-x64': { sha256: 'abcd' } } }, '$.agentRuntime.packages.win-x64.sha256'],
       ['non-hex sha256', { packages: { 'win-x64': { sha256: 'g'.repeat(64) } } }, '$.agentRuntime.packages.win-x64.sha256'],
       ['url with credentials', { packages: { 'mac-arm64': { sha256: 'a'.repeat(64), url: 'https://u:p@host/rt.zip' } } }, '$.agentRuntime.packages.mac-arm64.url'],
@@ -239,7 +243,7 @@ describe('protocol contract', () => {
     assert.equal(arMerged.agentRuntime.packages['mac-arm64'].sha256, '2'.repeat(64))
     assert.equal(validateProfileSpec(arMerged).ok, true)
 
-    assert.equal(PROTOCOL_VERSION, 12)
+    assert.equal(PROTOCOL_VERSION, 13)
     const v11Doc = validateDesiredState({
       ...base,
       mcpPolicy: { allowUserDefined: false },

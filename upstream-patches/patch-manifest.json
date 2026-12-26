@@ -9,8 +9,7 @@
       "allowedTargets": [
         "apps/desktop-host/src/index.ts",
         "apps/desktop/src/host-process.ts",
-        "packages/subprocess/subprocess/src/index.ts",
-        "apps/desktop/tests/host-process.spec.ts"
+        "packages/subprocess/subprocess/src/index.ts"
       ],
       "maxAddedLines": 159
     },

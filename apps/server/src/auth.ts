@@ -125,6 +125,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
   }
 
   function setConnectors(next: readonly SignInConnector[]): void {
+    for (const prev of connectors) prev.clearCache?.()
     connectors = [...next]
     byId = new Map(connectors.map(connector => [connector.id, connector]))
   }
@@ -455,7 +456,12 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
         await store.audit({ actorType: 'system', action: 'login.refused', ...record !== undefined && { target: record.user.id }, detail: { provider: 'password', reason: 'invalid_credentials', email } })
         return { kind: 'retry', flow: current, errorCode: 'invalid_credentials', email }
       }
-      await store.unlockUser(record.user.id)
+      const cleared = await store.clearPasswordFailuresIfUnlocked(record.user.id, Date.now())
+      if (!cleared.ok && cleared.lockedUntil !== null) {
+        const lockedMinutes = Math.max(1, Math.ceil((cleared.lockedUntil - Date.now()) / 60_000))
+        await store.audit({ actorType: 'system', action: 'login.refused', target: record.user.id, detail: { provider: 'password', reason: 'account_locked' } })
+        return { kind: 'retry', flow: current, errorCode: 'account_locked', email, lockedMinutes }
+      }
       if (record.user.status !== 'active') {
         await store.audit({ actorType: 'system', action: 'login.refused', target: record.user.id, detail: { provider: 'password', reason: 'user_disabled' } })
         if (current.kind === 'client' && current.client_redirect !== null) return { kind: 'refused', flow: current, errorCode: 'user_disabled' }

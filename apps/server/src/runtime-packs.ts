@@ -7,7 +7,7 @@
 
 import { createHash, randomBytes } from 'node:crypto'
 import { createWriteStream, existsSync } from 'node:fs'
-import { access, mkdir, open, readdir, rename, rm, stat } from 'node:fs/promises'
+import { access, mkdir, open, rename, rm, stat } from 'node:fs/promises'
 import type { IncomingMessage } from 'node:http'
 import { basename, join, resolve, sep } from 'node:path'
 import { Transform } from 'node:stream'
@@ -15,6 +15,7 @@ import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 import { crc32, inflateRaw } from 'node:zlib'
 import {
+  AGENT_RUNTIME_PLATFORMS,
   AGENT_RUNTIME_PUBLIC_KEYS,
   isSignedDocument,
   verifyDocument,
@@ -316,9 +317,10 @@ export async function readRuntimeManifestFromZip(
     throw new HttpError(400, 'invalid_runtime_pack', 'unsupported runtime manifest schema or version')
   }
   const platform = verifiedRec['platform']
-  if (platform !== 'win-x64' && platform !== 'mac-arm64') {
+  if (typeof platform !== 'string' || !(AGENT_RUNTIME_PLATFORMS as readonly string[]).includes(platform)) {
     throw new HttpError(400, 'invalid_runtime_pack', 'unsupported runtime pack platform')
   }
+  const typedPlatform = platform as AgentRuntimePlatform
   const runtimeVersion = verifiedRec['runtimeVersion']
   const pythonVersion = verifiedRec['pythonVersion']
   if (typeof runtimeVersion !== 'string' || !/^\d+\.\d+\.\d+-r\d+$/.test(runtimeVersion)) {
@@ -331,7 +333,7 @@ export async function readRuntimeManifestFromZip(
     throw new HttpError(400, 'invalid_runtime_pack', 'invalid manifest entries')
   }
 
-  return { platform, runtimeVersion, pythonVersion, signed }
+  return { platform: typedPlatform, runtimeVersion, pythonVersion, signed }
 }
 
 export function createRuntimePackStore(db: Db, tenantId: string, config: ServerConfig) {
@@ -361,21 +363,6 @@ export function createRuntimePackStore(db: Db, tenantId: string, config: ServerC
     }
     return `dsmatrix-agent-runtime-${runtimeVersion}-${platform}.zip`
   }
-
-  // Best-effort cleanup of stale .tmp-*.zip left behind by an interrupted upload.
-  void (async () => {
-    try {
-      const dir = tenantDir()
-      const entries = await readdir(dir, { withFileTypes: true })
-      for (const entry of entries) {
-        if (entry.isFile() && entry.name.startsWith('.tmp-') && entry.name.endsWith('.zip')) {
-          await rm(join(dir, entry.name), { force: true }).catch(() => undefined)
-        }
-      }
-    } catch {
-      // Directory may not exist yet
-    }
-  })()
 
   async function uploadFromStream(req: IncomingMessage, requestedFilename: string | undefined, uploadedBy: string): Promise<HostedRuntimePack> {
     const contentLengthHeader = req.headers['content-length']
@@ -557,7 +544,7 @@ export function createRuntimePackStore(db: Db, tenantId: string, config: ServerC
     }
   }
 
-  return { uploadFromStream, list, resolveDownload, remove }
+  return { dir: tenantDir, uploadFromStream, list, resolveDownload, remove }
 }
 
 export type RuntimePackStore = ReturnType<typeof createRuntimePackStore>

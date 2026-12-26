@@ -11,6 +11,7 @@
  * @module @dsmatrix/server/db
  */
 
+import { createHash, randomBytes } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 
@@ -30,7 +31,18 @@ export interface Db {
   transaction<T>(work: (db: Db) => Promise<T>, options?: TransactionOptions): Promise<T>
   /** Register a callback invoked after the enclosing transaction commits (discarded on rollback). */
   onCommit?(callback: () => void): void
+  /**
+   * Non-blocking leader lock across replicas (PostgreSQL session advisory lock on a dedicated
+   * connection) or in-process mutex on SQLite. Returns false immediately when another worker holds it.
+   */
+  withLeaderLock?(lockId: number, work: () => Promise<void>): Promise<boolean>
   close(): Promise<void>
+}
+
+/** Deterministic 32-bit signed integer advisory lock key for a tenant + task name. */
+export function leaderLockId(tenantId: string, task: string): number {
+  const digest = createHash('sha256').update('dsmatrix:lock:' + tenantId + ':' + task).digest()
+  return digest.readInt32BE(0)
 }
 
 function postgresErrorCode(error: unknown): string | undefined {
@@ -99,6 +111,7 @@ async function openSqlite(file: string): Promise<Db> {
   }
   // Keep outside statements out of a transaction even when its callback yields.
   let chain: Promise<unknown> = Promise.resolve()
+  const activeLeaderLocks = new Set<number>()
   const inner: Db = {
     engine: 'sqlite',
     all: <T extends object>(sql: string, params: Param[] = []) => Promise.resolve(prepare(sql).all(...params).map(row => normalise<T>(row as Row))),
@@ -140,6 +153,16 @@ async function openSqlite(file: string): Promise<Db> {
       }
       return result
     }),
+    async withLeaderLock(lockId: number, work: () => Promise<void>): Promise<boolean> {
+      if (activeLeaderLocks.has(lockId)) return false
+      activeLeaderLocks.add(lockId)
+      try {
+        await work()
+        return true
+      } finally {
+        activeLeaderLocks.delete(lockId)
+      }
+    },
     close: () => enqueue(() => inner.close()),
   }
 }
@@ -219,6 +242,35 @@ async function openPostgres(url: string, options?: { poolMax?: number }): Promis
         }
       }
     },
+    async withLeaderLock(lockId: number, work: () => Promise<void>): Promise<boolean> {
+      const client = await pool.connect()
+      let broken = false
+      const onError = (): void => { broken = true }
+      client.on('error', onError)
+      let locked = false
+      let releaseDestroy = false
+      try {
+        const res = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [lockId])
+        locked = res.rows[0]?.locked === true
+        if (!locked) return false
+        await work()
+        return true
+      } catch (error) {
+        if (!locked) releaseDestroy = broken
+        throw error
+      } finally {
+        if (locked) {
+          try {
+            await client.query('SELECT pg_advisory_unlock($1)', [lockId])
+          } catch {
+            // Destroy connection so a session-level advisory lock cannot leak back into the pool.
+            releaseDestroy = true
+          }
+        }
+        client.off('error', onError)
+        client.release(releaseDestroy || broken)
+      }
+    },
     close: () => pool.end(),
   }
 }
@@ -230,9 +282,17 @@ export function openDb(url: string, options?: { poolMax?: number }): Promise<Db>
   throw new Error('DATABASE_URL must start with sqlite: or postgres://')
 }
 
+export interface RevisionNotificationMeta {
+  readonly remote: boolean
+}
+
+export type RevisionListener = (reason: string, meta: RevisionNotificationMeta) => void
+
 export interface RevisionNotifier {
-  subscribe(listener: () => void): () => void
-  notify(reason?: string, options?: { localOnly?: boolean }): void
+  readonly originId: string
+  formatPayload(reason: string): string
+  subscribe(listener: RevisionListener): () => void
+  notify(reason?: string, options?: { localOnly?: boolean }): Promise<void>
   close(): Promise<void>
 }
 
@@ -243,33 +303,53 @@ const REVISION_CHANNEL = 'dsmatrix_rev'
  * a single dedicated LISTEN/NOTIFY connection on PostgreSQL with reconnect backoff.
  */
 export function createRevisionNotifier(db: Db, databaseUrl: string): RevisionNotifier {
-  const listeners = new Set<() => void>()
+  const originId = randomBytes(6).toString('hex')
+  const listeners = new Set<RevisionListener>()
   let closed = false
+  const pendingEvents = new Set<string>()
   let emitScheduled = false
 
-  const emitLocal = (): void => {
-    if (closed || emitScheduled) return
+  const formatPayload = (reason: string): string => reason.slice(0, 48) + '|' + originId
+
+  const emitLocal = (reason = 'change', remote = false): void => {
+    if (closed) return
+    pendingEvents.add((remote ? '1:' : '0:') + reason)
+    if (emitScheduled) return
     emitScheduled = true
     queueMicrotask(() => {
       emitScheduled = false
-      if (closed) return
-      for (const listener of [...listeners]) {
-        try { listener() } catch { /* listener errors must not break other waiters */ }
+      if (closed) {
+        pendingEvents.clear()
+        return
+      }
+      const events = [...pendingEvents]
+      pendingEvents.clear()
+      for (const entry of events) {
+        const isRemote = entry.startsWith('1:')
+        const eventReason = entry.slice(2)
+        const meta: RevisionNotificationMeta = { remote: isRemote }
+        for (const listener of [...listeners]) {
+          try { listener(eventReason, meta) } catch (_listenerError) { /* listener errors must not break other waiters */ }
+        }
       }
     })
   }
 
   if (db.engine !== 'postgres') {
     return {
+      originId,
+      formatPayload,
       subscribe(listener) {
         listeners.add(listener)
         return () => { listeners.delete(listener) }
       },
-      notify() {
-        emitLocal()
+      notify(reason = 'change') {
+        emitLocal(reason, false)
+        return Promise.resolve()
       },
       close() {
         closed = true
+        pendingEvents.clear()
         listeners.clear()
         return Promise.resolve()
       },
@@ -280,6 +360,7 @@ export function createRevisionNotifier(db: Db, databaseUrl: string): RevisionNot
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
   let reconnectDelayMs = 500
   let started = false
+  let hasConnectedOnce = false
 
   const scheduleReconnect = (): void => {
     if (closed || reconnectTimer !== undefined) return
@@ -308,8 +389,14 @@ export function createRevisionNotifier(db: Db, databaseUrl: string): RevisionNot
       }
       client.on('error', onDrop)
       client.on('end', onDrop)
-      client.on('notification', (msg: { channel?: string }) => {
-        if (msg.channel === REVISION_CHANNEL) emitLocal()
+      client.on('notification', (msg: { channel?: string; payload?: string }) => {
+        if (msg.channel !== REVISION_CHANNEL) return
+        const raw = typeof msg.payload === 'string' ? msg.payload : ''
+        const sep = raw.indexOf('|')
+        const reason = (sep >= 0 ? raw.slice(0, sep) : raw) || 'change'
+        const sender = sep >= 0 ? raw.slice(sep + 1) : ''
+        if (sender !== '' && sender === originId) return
+        emitLocal(reason, true)
       })
       await client.connect()
       if (closed) {
@@ -326,8 +413,10 @@ export function createRevisionNotifier(db: Db, databaseUrl: string): RevisionNot
         return
       }
       reconnectDelayMs = 500
-      // Wake waiters after reconnect so no notification emitted while disconnected is lost.
-      emitLocal()
+      const isReconnect = hasConnectedOnce
+      hasConnectedOnce = true
+      // Wake waiters after connect/reconnect so notifications emitted while disconnected are not lost.
+      emitLocal(isReconnect ? 'reconnect' : 'connect', true)
     } catch {
       if (activeClient !== undefined) {
         const stale = activeClient
@@ -340,6 +429,8 @@ export function createRevisionNotifier(db: Db, databaseUrl: string): RevisionNot
   }
 
   return {
+    originId,
+    formatPayload,
     subscribe(listener) {
       listeners.add(listener)
       if (!started && !closed) {
@@ -348,13 +439,14 @@ export function createRevisionNotifier(db: Db, databaseUrl: string): RevisionNot
       }
       return () => { listeners.delete(listener) }
     },
-    notify(reason = 'change', options?: { localOnly?: boolean }) {
-      emitLocal()
+    async notify(reason = 'change', options?: { localOnly?: boolean }) {
+      emitLocal(reason, false)
       if (closed || options?.localOnly === true) return
-      void db.run('SELECT pg_notify($1, $2)', [REVISION_CHANNEL, reason.slice(0, 64)]).catch(() => undefined)
+      await db.run('SELECT pg_notify($1, $2)', [REVISION_CHANNEL, formatPayload(reason)]).catch(() => undefined)
     },
     async close() {
       closed = true
+      pendingEvents.clear()
       listeners.clear()
       if (reconnectTimer !== undefined) {
         clearTimeout(reconnectTimer)

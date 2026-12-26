@@ -14,7 +14,7 @@
  */
 
 import { newId } from '../crypto.ts'
-import type { Db } from '../db.ts'
+import { leaderLockId, type Db } from '../db.ts'
 import type { Store } from '../store.ts'
 import type { DirectoryConnector, DirectoryDepartment, DirectorySnapshot, DirectoryUser } from './types.ts'
 
@@ -243,7 +243,7 @@ export function createDirectorySync(options: DirectorySyncOptions) {
         await tx.run('UPDATE departments SET parent_id = NULL WHERE tenant_id = $1 AND parent_id = $2', [tenantId, dep.id])
         await tx.run('DELETE FROM departments WHERE tenant_id = $1 AND id = $2', [tenantId, dep.id])
       }
-      await tx.run('UPDATE tenants SET config_revision = config_revision + 1, kb_revision = kb_revision + 1 WHERE id = $1', [tenantId])
+      await store.bumpConfigAndKbRevision(tx)
       return planned.users.disable.map(person => person.id)
     })
     store.invalidateCache()
@@ -315,6 +315,31 @@ export function createDirectorySync(options: DirectorySyncOptions) {
     return rows.map(row => ({ id: row.id, source: row.source, trigger: row.trigger, startedAt: row.started_at, finishedAt: row.finished_at, status: row.status, summary: row.summary === null ? {} : JSON.parse(row.summary) as Record<string, number>, error: row.error }))
   }
 
+  const syncLockId = leaderLockId(tenantId, 'directory-sync')
+  let interruptedCleaned = false
+
+  async function runScheduled(): Promise<void> {
+    const work = async (): Promise<void> => {
+      if (!interruptedCleaned) {
+        interruptedCleaned = true
+        await db.run(
+          "UPDATE directory_runs SET status = 'failed', error = 'interrupted', finished_at = $1 WHERE tenant_id = $2 AND status = 'running'",
+          [Date.now(), tenantId],
+        )
+      }
+      await run({ trigger: 'schedule' })
+    }
+    if (db.withLeaderLock !== undefined) {
+      await db.withLeaderLock(syncLockId, work).catch((error: unknown) => {
+        console.error('[directory-sync] scheduled run failed:', error)
+      })
+      return
+    }
+    await work().catch((error: unknown) => {
+      console.error('[directory-sync] scheduled run failed:', error)
+    })
+  }
+
   return {
     source,
     intervalMinutes: config.intervalMinutes,
@@ -323,11 +348,10 @@ export function createDirectorySync(options: DirectorySyncOptions) {
     runs,
     isRunning: () => running !== undefined,
     start() {
-      // A run shortly after start, then on the interval; a run interrupted by a restart is marked failed.
-      void db.run("UPDATE directory_runs SET status = 'failed', error = 'interrupted', finished_at = $1 WHERE tenant_id = $2 AND status = 'running'", [Date.now(), tenantId])
-      starter = setTimeout(() => { void run({ trigger: 'schedule' }) }, 10_000)
+      // Leader-locked scheduled runs avoid multi-replica sync collisions and prevent a new replica from killing an active run.
+      starter = setTimeout(() => { void runScheduled() }, 10_000)
       starter.unref()
-      timer = setInterval(() => { void run({ trigger: 'schedule' }) }, config.intervalMinutes * 60_000)
+      timer = setInterval(() => { void runScheduled() }, config.intervalMinutes * 60_000)
       timer.unref()
     },
     async stop() {

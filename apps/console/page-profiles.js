@@ -1664,6 +1664,8 @@ function advancedTab(ctx, profile, users, draft, changed, writable, openJson = f
         ),
         pkgField('win-x64', 'Windows x64'),
         pkgField('mac-arm64', 'macOS Apple Silicon (arm64)'),
+        pkgField('mac-x64', 'macOS Intel (x64)'),
+        pkgField('linux-x64', 'Linux x64'),
         h('div', { class: 'subsection' },
           h('div', { class: 'toolbar' },
             h('div', { class: 'section-title' }, t('从已托管运行时包选用')),

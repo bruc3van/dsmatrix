@@ -415,12 +415,15 @@ export interface MarketOptions {
   now?: () => number
   tokenRotateMs?: number
   tokenGraceBuckets?: number
+  storeCacheVersion?: () => number
 }
 
 export function createMarket(db: Db, tenantId: string, config: ServerConfig, fetchImpl: typeof fetch, sealer: Sealer, options: MarketOptions = {}) {
   const nowFn = options.now ?? Date.now
   const rotateMs = options.tokenRotateMs ?? MARKET_TOKEN_ROTATE_MS
   const graceBuckets = options.tokenGraceBuckets ?? MARKET_TOKEN_GRACE_BUCKETS
+  const storeCacheVersion = options.storeCacheVersion
+  let syncedStoreVersion = storeCacheVersion?.() ?? 0
   // MCP env/header values routinely carry bearer tokens. Keep the whole entry
   // sealed at rest; the prefix leaves pre-encryption rows readable once so they
   // can be resealed without a destructive migration.
@@ -520,6 +523,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
   }
 
   async function sourceDocument(id: string): Promise<SourceDocument> {
+    syncStoreCacheVersion()
     const row = await db.get<{ url: string; document: string | null; fetched_at: number | null }>(
       'SELECT url, document, fetched_at FROM market_sources WHERE tenant_id = $1 AND id = $2', [tenantId, id])
     if (row === undefined) throw new HttpError(404, 'source_not_found')
@@ -859,6 +863,17 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
     mcpCacheGeneration += 1
     if (id === undefined) mcpRowCache.clear()
     else mcpRowCache.delete(id)
+  }
+
+  function syncStoreCacheVersion(): void {
+    if (storeCacheVersion === undefined) return
+    const current = storeCacheVersion()
+    if (current !== syncedStoreVersion) {
+      syncedStoreVersion = current
+      invalidateMcpCache()
+      parsed.clear()
+      invalidateCatalogCaches()
+    }
   }
 
   async function tarballBlob(name: string, version: string): Promise<Buffer | undefined> {
@@ -1496,6 +1511,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
 
   async function mcpForProxy(id: string): Promise<LibraryMcp | undefined> {
     const now = Date.now()
+    syncStoreCacheVersion()
     const cached = mcpRowCache.get(id)
     if (cached !== undefined && now - cached.at < MCP_CACHE_TTL_MS) return cached.value
     const gen = mcpCacheGeneration

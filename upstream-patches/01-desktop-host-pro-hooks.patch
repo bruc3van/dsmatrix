@@ -31,7 +31,7 @@ index 5e6fea219f..308f4b3538 100644
      ...(pnpm === undefined ? {} : {
        packageManager: {
 diff --git a/apps/desktop/src/host-process.ts b/apps/desktop/src/host-process.ts
-index 3eac24036c..c21cc6b51a 100644
+index 3eac24036c..91fdbd48e5 100644
 --- a/apps/desktop/src/host-process.ts
 +++ b/apps/desktop/src/host-process.ts
 @@ -1,6 +1,7 @@
@@ -42,16 +42,18 @@ index 3eac24036c..c21cc6b51a 100644
  import { DesktopParentAuthentication } from './parent-authentication.ts'
  import { join } from 'node:path'
  import { z } from 'zod'
-@@ -210,6 +211,8 @@ export interface DesktopHostProcessOptions {
+@@ -210,6 +211,10 @@ export interface DesktopHostProcessOptions {
    readonly onPluginOperation?: (record: PluginOperationRecord) => void
    /** Feature exchanges attached before the spawned Host sends its first message. */
    readonly channels?: readonly DesktopHostChannel[]
 +  /** Additional Cordis overlay patch files applied above profile and home patches. */
 +  readonly patchFiles?: readonly string[]
++  /** Optional streaming output redactor factory for Host stdout and retained stderr diagnostics. */
++  readonly createOutputRedactor?: () => { write(chunk: string): string; end(): string }
  }
  
  /** One Web backend running under the Electron executable in Node mode. */
-@@ -217,6 +220,8 @@ export class DesktopHostProcess {
+@@ -217,6 +222,8 @@ export class DesktopHostProcess {
    readonly #authentication = new DesktopParentAuthentication()
    private runId: PluginOperationRunId | undefined
    private child: ChildProcess | undefined
@@ -60,7 +62,7 @@ index 3eac24036c..c21cc6b51a 100644
    private readyResolve!: (ready: DesktopHostReady) => void
    private readyReject!: (error: Error) => void
    private readonly readyPromise = new Promise<DesktopHostReady>((resolve, reject) => {
-@@ -255,6 +260,12 @@ export class DesktopHostProcess {
+@@ -255,6 +262,12 @@ export class DesktopHostProcess {
      if (this.child !== undefined) return this.readyPromise
      const entry = join(this.runtimeDir, 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'index.js')
      const { inspectPort, primaryRuntime, packageManager, frameReceiverPath, environment = process.env, channels = [] } = this.options
@@ -73,7 +75,7 @@ index 3eac24036c..c21cc6b51a 100644
      const child = spawn(this.node, [
        '--expose-internals',
        ...(inspectPort === undefined ? [] : [`--inspect=127.0.0.1:${String(inspectPort)}`]),
-@@ -265,15 +276,76 @@ export class DesktopHostProcess {
+@@ -265,15 +278,22 @@ export class DesktopHostProcess {
        primaryRuntime ?? '',
        ...packageManager === undefined ? [] : [packageManager.pnpm, packageManager.nodeBin],
        ...(frameReceiverPath === undefined ? [] : ['--frame-receiver-path', frameReceiverPath]),
@@ -87,163 +89,18 @@ index 3eac24036c..c21cc6b51a 100644
 -    child.stderr?.setEncoding('utf8')
 -    child.stderr?.on('data', (chunk: string) => { this.stderr = (this.stderr + chunk).slice(-MAX_HOST_DIAGNOSTIC_CHARS) })
 -    child.stdout?.pipe(process.stdout)
-+    const tokenBoundary = /[\s&#"'<>)\]},;]|[\x00-\x1f]/
-+    const tokenMarker = /[?&]token=/i
-+    const tokenMarkerPrefix = /[?&](?:t(?:o(?:k(?:e(?:n)?)?)?)?)?$/i
-+    const pipeRedacted = (stream: NodeJS.ReadableStream | null, write: (text: string) => void): void => {
++    const pipeOutput = (stream: NodeJS.ReadableStream | null, write: (text: string) => void): void => {
 +      if (stream === null) return
-+      // `scan` finds token markers, `marker` waits for the first value character, and `value`
-+      // withholds the value until a boundary. At most seven characters — a partial marker or a
-+      // marker awaiting its value — remain pending between chunks, so newline-free output stays bounded.
-+      let pending = ''
-+      let state: 'scan' | 'marker' | 'value' = 'scan'
-+      const flush = (final: boolean): void => {
-+        let output = ''
-+        for (;;) {
-+          if (state === 'value') {
-+            const end = pending.search(tokenBoundary)
-+            if (end < 0) { pending = ''; break }
-+            pending = pending.slice(end)
-+            state = 'scan'
-+            continue
-+          }
-+          if (state === 'marker') {
-+            if (pending.length < 8) {
-+              if (!final) break
-+              output += pending
-+              pending = ''
-+              break
-+            }
-+            if (tokenBoundary.test(pending.charAt(7))) {
-+              // `token=` with no value is not a token match; rescan from the character after it.
-+              output += pending.slice(0, 7)
-+              pending = pending.slice(7)
-+              state = 'scan'
-+              continue
-+            }
-+            output += pending.slice(0, 7) + '[redacted]'
-+            pending = pending.slice(7)
-+            state = 'value'
-+            continue
-+          }
-+          const found = pending.search(tokenMarker)
-+          if (found >= 0) {
-+            output += pending.slice(0, found)
-+            pending = pending.slice(found)
-+            state = 'marker'
-+            continue
-+          }
-+          if (final) { output += pending; pending = ''; break }
-+          let held = 0
-+          for (let length = Math.min(pending.length, 6); length > 0; length -= 1) {
-+            if (tokenMarkerPrefix.test(pending.slice(-length))) { held = length; break }
-+          }
-+          output += pending.slice(0, pending.length - held)
-+          pending = pending.slice(pending.length - held)
-+          break
-+        }
-+        if (output !== '') write(output)
-+      }
++      const redactor = this.options.createOutputRedactor?.()
 +      stream.setEncoding('utf8')
-+      stream.on('data', (chunk: string) => { pending += chunk; flush(false) })
-+      stream.on('end', () => { flush(true) })
++      stream.on('data', (chunk: string) => { const out = redactor ? redactor.write(chunk) : chunk; if (out !== '') write(out) })
++      stream.on('end', () => { const tail = redactor?.end() ?? ''; if (tail !== '') write(tail) })
 +    }
-+    pipeRedacted(child.stderr, (text) => { this.stderr = (this.stderr + text).slice(-MAX_HOST_DIAGNOSTIC_CHARS) })
-+    pipeRedacted(child.stdout, (text) => { process.stdout.write(text) })
++    pipeOutput(child.stderr, (text) => { this.stderr = (this.stderr + text).slice(-MAX_HOST_DIAGNOSTIC_CHARS) })
++    pipeOutput(child.stdout, (text) => { process.stdout.write(text) })
      const receivers = channels.map(channel => channel.attach(child, {
        fail: (error) => { this.fail(error) },
        stopping: () => this.stopping,
-diff --git a/apps/desktop/tests/host-process.spec.ts b/apps/desktop/tests/host-process.spec.ts
-index 8bd4db0b09..303781e1ee 100644
---- a/apps/desktop/tests/host-process.spec.ts
-+++ b/apps/desktop/tests/host-process.spec.ts
-@@ -106,6 +106,34 @@ function hostProcess(
-   return host
- }
- 
-+async function captureFailingHost(runtime: string): Promise<{ written: string; error: string; stdoutChunks: string[] }> {
-+  const realSpawn = (await vi.importActual<typeof import('node:child_process')>('node:child_process')).spawn
-+  const stdout = vi.spyOn(process.stdout, 'write').mockReturnValue(true)
-+  const stdoutChunks: string[] = []
-+  const stdoutEnded = Promise.withResolvers<undefined>()
-+  vi.mocked(childProcess.spawn).mockImplementationOnce((...args) => {
-+    const child = Reflect.apply(realSpawn, childProcess, args)
-+    child.stdout?.setEncoding('utf8')
-+    child.stdout?.on('data', (chunk: string) => { stdoutChunks.push(chunk) })
-+    child.stdout?.once('end', () => { stdoutEnded.resolve(undefined) })
-+    return child
-+  })
-+  // The exit failure can settle before the last stdout data event; wait for the pipe to end too.
-+  try {
-+    const [failure] = await Promise.all([
-+      hostProcess(runtime).start().catch((error: unknown) => error),
-+      stdoutEnded.promise,
-+    ])
-+    return {
-+      written: stdout.mock.calls.map(([chunk]) => String(chunk)).join(''),
-+      error: String(failure),
-+      stdoutChunks,
-+    }
-+  } finally {
-+    stdout.mockRestore()
-+  }
-+}
-+
- afterEach(async () => {
-   await Promise.all(hosts.splice(0).map(host => host.stop()))
-   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
-@@ -445,6 +473,51 @@ process.send({ type: 'starting', runId: randomUUID() })
-     expect(message.length).toBeLessThan(66_000)
-   })
- 
-+  it.each([
-+    ['a query token at index zero', '?token='],
-+    ['an ampersand token at index zero', '&token='],
-+    ['a query token after a path', 'https://example.test/callback?token='],
-+    ['an ampersand token after a state parameter', 'https://example.test/callback?state=abc&token='],
-+  ])('redacts a >16KB newline-free token (%s) from stdout and retained stderr', async (_label, prefix) => {
-+    const secret = 'leak-sentinel-' + 's'.repeat(20_000) + '-end'
-+    const runtime = projectWithHost(`
-+      const line = ${JSON.stringify(prefix + secret)}
-+      process.stderr.write(line, () => process.stdout.write(line, () => process.exit(7)))
-+    `)
-+    const { written, error } = await captureFailingHost(runtime)
-+    expect(written).toBe(prefix + '[redacted]')
-+    expect(error).toContain(prefix + '[redacted]')
-+    for (const text of [written, error]) {
-+      expect(text).not.toContain(secret)
-+      expect(text).not.toContain('leak-sentinel')
-+      expect(text).not.toContain('s'.repeat(64))
-+    }
-+  })
-+
-+  it('redacts token keys and values split across chunk boundaries', async () => {
-+    const secret = 'chunk-split-secret'
-+    const line = 'https://example.test/cb?state=abc&token=' + secret + '\n'
-+    const expected = 'https://example.test/cb?state=abc&token=[redacted]\n'
-+    const splits = Array.from({ length: line.length - 1 }, (_, index) => [line.slice(0, index + 1), line.slice(index + 1)])
-+    const stderrChunks = ['plugin warning: https://example.test/cb?state=abc', '&token=', secret + '\n']
-+    const runtime = projectWithHost(`
-+      const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
-+      for (const chunks of ${JSON.stringify(splits)}) {
-+        for (const chunk of chunks) { process.stdout.write(chunk); await sleep(15) }
-+      }
-+      for (const chunk of ${JSON.stringify(stderrChunks)}) { process.stderr.write(chunk); await sleep(15) }
-+      process.stderr.write('', () => { process.exitCode = 7; process.disconnect() })
-+    `)
-+    const { written, error, stdoutChunks } = await captureFailingHost(runtime)
-+    expect(stdoutChunks.length).toBeGreaterThan(1)
-+    expect(written).toBe(expected.repeat(splits.length))
-+    expect(error).toContain('plugin warning: https://example.test/cb?state=abc&token=[redacted]')
-+    for (const text of [written, error]) {
-+      expect(text).not.toContain(secret)
-+      expect(text).toContain('[redacted]')
-+    }
-+  })
-+
-   it('settles teardown when the executable cannot be spawned', async () => {
-     const runtime = projectWithHost()
-     const host = new DesktopHostProcess(join(runtime, 'missing-node'), runtime, runtime)
 diff --git a/packages/subprocess/subprocess/src/index.ts b/packages/subprocess/subprocess/src/index.ts
 index b134ffb6c1..6575937ffe 100644
 --- a/packages/subprocess/subprocess/src/index.ts

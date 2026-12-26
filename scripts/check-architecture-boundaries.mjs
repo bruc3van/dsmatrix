@@ -378,16 +378,20 @@ export async function checkArchitectureBoundaries({ skipUnboundMethods = false }
 
   // 5. In-app confirmation convergence: dialog.showMessageBox stays confined to OS permission prompts,
   // and two-phase join preview + confirmed sign-out + in-page runtime confirm hooks exist.
-  const extensionSource = readNormalized(join(ROOT_DIR, 'src', 'pro', 'extension.ts'))
+  const extensionSource = [
+    readNormalized(join(ROOT_DIR, 'src', 'pro', 'extension.ts')),
+    readNormalized(join(ROOT_DIR, 'src', 'pro', 'ipc-handlers.ts')),
+    readNormalized(join(ROOT_DIR, 'src', 'pro', 'shell-pages', 'modal-controller.ts')),
+  ].join('\n')
   const msgBoxMatches = extensionSource.match(/\bdialog\.showMessageBox\b/g) ?? []
   assert.ok(
     msgBoxMatches.length <= 4,
     `expected <= 4 dialog.showMessageBox calls (confirmAuthorization & macFolderAccess.ask), got ${msgBoxMatches.length}`,
   )
-  assert.ok(extensionSource.includes('PRO_IPC.enterpriseJoinPreview'), 'extension.ts must handle enterpriseJoinPreview')
-  assert.ok(extensionSource.includes('pendingJoinConfirmations') && extensionSource.includes('confirmationToken'), 'extension.ts must bind join preview confirmation tokens')
-  assert.ok(extensionSource.includes("'sign-out-confirmed'"), 'extension.ts must handle sign-out-confirmed')
-  assert.ok(extensionSource.includes('confirmInPage'), 'extension.ts must handle agentRuntimeSetSource confirmInPage')
+  assert.ok(extensionSource.includes('PRO_IPC.enterpriseJoinPreview'), 'main process IPC must handle enterpriseJoinPreview')
+  assert.ok(extensionSource.includes('pendingJoinConfirmations') && extensionSource.includes('confirmationToken'), 'main process IPC must bind join preview confirmation tokens')
+  assert.ok(extensionSource.includes("'sign-out-confirmed'"), 'main process IPC must handle sign-out-confirmed')
+  assert.ok(extensionSource.includes('confirmInPage'), 'main process IPC must handle agentRuntimeSetSource confirmInPage')
 
   // 6. Upstream patch manifest targets and added-line budgets.
   const patchCount = validatePatchManifest(join(ROOT_DIR, 'upstream-patches'))

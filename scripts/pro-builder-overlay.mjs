@@ -58,6 +58,7 @@ export function applyProBuilderOverlay(baseConfig, env = process.env, { buildDir
       join(buildDir, 'pro-extension.mjs'),
       join(buildDir, 'pro-preload.cjs'),
       join(buildDir, 'pro-shell-preload.cjs'),
+      join(buildDir, 'pro-plugin-manager-guard.cjs'),
       join(buildDir, 'welcome-brand.svg'),
       join(buildDir, 'workbench-plugin', 'package.json'),
       join(buildDir, 'workbench-plugin', 'lib', 'index.js'),
@@ -109,6 +110,9 @@ export function applyProBuilderOverlay(baseConfig, env = process.env, { buildDir
       : []),
     ...(existsSync(join(buildDir, 'bundled-plugins'))
       ? [{ from: join(buildDir, 'bundled-plugins'), to: 'bundled-plugins', filter: ['**/*'] }]
+      : []),
+    ...(existsSync(join(buildDir, 'pro-plugin-manager-guard.cjs'))
+      ? [{ from: join(buildDir, 'pro-plugin-manager-guard.cjs'), to: 'pro-plugin-manager-guard.cjs' }]
       : []),
     ...(existsSync(join(ROOT_DIR, 'src', 'pro', 'pro-overlay.patch.yml'))
       ? [{ from: join(ROOT_DIR, 'src', 'pro', 'pro-overlay.patch.yml'), to: 'pro-overlay.patch.yml' }]

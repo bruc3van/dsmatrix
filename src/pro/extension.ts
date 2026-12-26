@@ -1,9 +1,8 @@
 import { execFile } from 'node:child_process'
 import { randomBytes, type X509Certificate } from 'node:crypto'
-import { existsSync, mkdirSync, realpathSync, renameSync, rmSync } from 'node:fs'
+import { existsSync, renameSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
-import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import {
   BrowserWindow,
@@ -11,7 +10,6 @@ import {
   app,
   clipboard,
   dialog,
-  ipcMain,
   nativeTheme,
   net,
   powerMonitor,
@@ -23,14 +21,12 @@ import {
   type IpcMainInvokeEvent,
   type MenuItemConstructorOptions,
 } from 'electron'
-import { dump } from 'js-yaml'
 import { API, isValidPluginPackageName } from '@dsmatrix/protocol'
 import { rewriteBrandTitle } from '../workbench-plugin/client/shared/brand-title.ts'
 import {
   buildAgentRuntimeDiagnosticsView,
   buildAgentRuntimeLaunchEnv,
   buildDeviceAgentRuntimeReport,
-  cleanupLegacyAgentRuntime,
   currentRuntimePlatformKey,
   detectLocalPythonAsync,
   inspectLegacyAgentRuntime,
@@ -48,11 +44,9 @@ import {
   type LocalPythonProbe,
 } from './agent-runtime/index.ts'
 import {
-  clearBundledMarketUninstallRecord,
   inspectBundledMarketInstallation,
   PLUGIN_MARKET_BUNDLE,
   seatBundledMarketForDesktop,
-  withdrawBundledPlugin,
 } from './bundled-market/index.ts'
 import {
   buildEnterprisePreBootMenuTemplate,
@@ -67,7 +61,6 @@ import {
   type ConnectivityProbeTarget,
   type DiagnosticsCopyResult,
   type DiagnosticsExportResult,
-  type DiagnosticsPreviewResult,
   type DiagnosticsPrivacyLevel,
   type DiagnosticsRequestOptions,
 } from './diagnostics/index.ts'
@@ -82,7 +75,7 @@ import {
   writeDesktopPluginPolicyFile,
 } from './enterprise/plugin-policy-cache.ts'
 import {
-  applyDesiredState, cleanupPendingKnowledgeWipe, KNOWLEDGE_PACKAGE_NAME, KNOWLEDGE_PLUGIN_ID, readManagedRequiredPlugins, WORKBENCH_PLUGIN_ID,
+  applyDesiredState, cleanupPendingKnowledgeWipe, readManagedRequiredPlugins,
 } from './enterprise/reconcile.ts'
 import {
   buildNodeCaEnv,
@@ -90,30 +83,18 @@ import {
   verifyPeerCertificateAgainstCa,
   type ActiveEnterpriseCa,
 } from './enterprise/tls-ca.ts'
-import {
-  mergeEnterpriseAndLocalSecurity,
-  type LocalSecurityGuardrails,
-} from '@dsmatrix/security-policy/catalog'
-import {
-  clearLocalSecurityAuditLogs,
-  readRecentLocalSecurityEvents,
-} from '../workbench-plugin/host/security/audit-log.ts'
-import {
-  readLocalSecurityGuardrails,
-  writeLocalSecurityGuardrails,
-} from '../workbench-plugin/host/security/policy-store.ts'
+import { createHostOutputRedactor } from './host-output-redactor.ts'
+import { assembleHostOverlays, HostOverlayTracker, resolvePluginManagerGuardPath } from './host-overlays.ts'
 import { PRO_IPC } from './ipc-channels.ts'
-import { isAllowedModalNavigationUrl, isAllowedModalSender, validateSkillSubmissionPayload } from './ipc-validation.ts'
+import { createBrandTitleGuard, registerProIpcHandlers } from './ipc-handlers.ts'
+import { validateSkillSubmissionPayload } from './ipc-validation.ts'
 import {
   clearPendingLegacyImport,
-  clearRemovedLegacyPlugins,
-  detectLegacyInstall,
   hasPendingLegacyImport,
   legacyTargetHome,
   listLegacyBackupDirs,
   readPendingPluginReinstall,
   readRemovedLegacyPlugins,
-  requestLegacyImport,
   runPendingLegacyImport,
   type LegacyImportScope,
 } from './migration/legacy-import.ts'
@@ -124,25 +105,20 @@ import {
   buildPluginManagerOverlayConfig,
   networkProxySignature,
   normalizeDesktopProxyMode,
-  normalizeDesktopProxyUrl,
   normalizePluginRegistryMode,
-  normalizePluginRegistryUrl,
   parseElectronProxyResult,
   pluginRegistrySignature,
   readExistingPluginManagerPatchConfig,
   readUserNpmRegistry,
   redactPluginRegistryUrlForDisplay,
   redactProxyUrlForDisplay,
-  removeRuntimeNetworkOverlayPatch,
   runtimeNetworkEnv,
-  writeRuntimeNetworkOverlayPatch,
 } from './network/index.ts'
 import {
   PRO_WELCOME_BRAND_SVG,
   readPackageVersion,
   resolveKeychainRuntimeRoot,
   resolveResourceDirs,
-  shellPreloadPath,
   writeAtomicFile,
 } from './resources.ts'
 import {
@@ -158,9 +134,9 @@ import {
   renderErrorHtml,
   renderOnboardingHtml,
   renderUpdateDialogHtml,
-  resolveShellModalWindowPolicy,
   type ShellConfirmButton,
 } from './shell-pages/index.ts'
+import { createShellModalController, type ActiveShellEnterpriseState, type ShellModalController } from './shell-pages/modal-controller.ts'
 import { ProTrayAndDockController } from './tray-and-dock.ts'
 import type {
   ProAfterApplyReleaseOptions,
@@ -247,12 +223,12 @@ export function createProExtension(): ProExtensionHooks {
   let localPythonWarmingKey: string | undefined
   let localPythonWarmingPromise: Promise<void> | undefined
   let creatingBootstrapSession = false
-  let shellEnterpriseConnecting = false
   let lastAutoCheckAttemptAt = 0
   const initialRaiseAttached = new WeakSet<BrowserWindow>()
   const mainRaiseAttached = new WeakSet<BrowserWindow>()
   let resolvedSystemProxy: string | undefined
   let bridgeContext: ProBrandingBridgeContext | undefined
+  const hostOverlayTracker = new HostOverlayTracker()
   const stopHostAndRecord = async (reason: string): Promise<void> => {
     if (bridgeContext === undefined) return
     try {
@@ -270,23 +246,10 @@ export function createProExtension(): ProExtensionHooks {
   let signingOut = false
   let signOutPrompting = false
   let mandatoryUpdateEnforcing = false
-  let shellWindow: BrowserWindow | undefined
-  let shellWindowRoute: 'onboarding' | 'error' | 'enterprise' | 'update' | undefined
-  let shellWindowReload: (() => void) | undefined
-  let shellWindowSettle: ((value: string | null) => void) | undefined
+  let shellModals: ShellModalController | undefined
   let activeShellError: { title?: string; message: string; detail?: string } = { message: '' }
-  let activeShellEnterprise: { serverUrl?: string; orgName?: string; error?: string; reasonCode?: string; personalAllowed?: boolean; lockedServer?: boolean } = {}
-  let shellEnterpriseAbort: AbortController | undefined
+  let activeShellEnterprise: ActiveShellEnterpriseState = {}
   const managedSessions = new Set<Electron.Session>()
-  const pendingJoinConfirmations = new Map<string, {
-    input: string
-    server: string
-    orgId: string
-    orgName: string
-    checked: boolean
-    plainHttp: boolean
-    expiresAt: number
-  }>()
   const policyHmacKey = createDesktopPluginPolicyKey()
   let lastActivityNotedAt = 0
 
@@ -742,8 +705,9 @@ export function createProExtension(): ProExtensionHooks {
         bridgeContext.focusPrimaryWindow()
         return
       }
-      const target = (shellWindow && !shellWindow.isDestroyed())
-        ? shellWindow
+      const currentShellWin = shellModals?.getWindow()
+      const target = (currentShellWin && !currentShellWin.isDestroyed())
+        ? currentShellWin
         : (splashWindow && !splashWindow.isDestroyed())
           ? splashWindow
           : undefined
@@ -948,16 +912,17 @@ export function createProExtension(): ProExtensionHooks {
           : state
         mainWin.webContents.send(PRO_IPC.updateStatusChanged, payload)
       }
-      if (shellWindowRoute === 'update' && shellWindow && !shellWindow.isDestroyed()) {
+      const currentShellWin = shellModals?.getWindow()
+      if (shellModals?.getRoute() === 'update' && currentShellWin && !currentShellWin.isDestroyed()) {
         if (state.phase === 'downloading' && prevPhase === 'downloading') {
           const percent = Math.max(0, Math.min(100, Math.round(state.progress?.percent ?? 0)))
           const label = isChineseLocale() ? `正在下载 ${String(percent)}%…` : `Downloading ${String(percent)}%…`
           const width = `${String(Math.max(4, percent))}%`
-          void shellWindow.webContents.executeJavaScript(
+          void currentShellWin.webContents.executeJavaScript(
             `(() => { const fill = document.getElementById('progress-fill'); if (fill) fill.style.width = ${JSON.stringify(width)}; const btn = document.getElementById('install-btn'); if (btn) btn.textContent = ${JSON.stringify(label)}; })();`,
           ).catch(() => undefined)
         } else {
-          shellWindowReload?.()
+          shellModals.reload()
         }
       }
       if (state.phase === 'error' && prevPhase !== 'error') {
@@ -1080,8 +1045,11 @@ export function createProExtension(): ProExtensionHooks {
   }
 
   let brandedWindow: BrowserWindow | undefined
-  const titleGuards = new Map<BrowserWindow, { enforce: () => void; cleanup: () => void }>()
   let splashWindow: BrowserWindow | undefined
+  const brandTitleGuard = createBrandTitleGuard({
+    applyBrandTitle,
+    isExcluded: win => win === splashWindow || win === shellModals?.getWindow(),
+  })
   let creatingInternalWindow = false
   let initialWindowRaised = false
   let mainWindowRaised = false
@@ -1208,36 +1176,7 @@ export function createProExtension(): ProExtensionHooks {
   }
 
   const attachBrandTitleGuard = (win: BrowserWindow): void => {
-    if (win.isDestroyed() || win === splashWindow || win === shellWindow) return
-    const enforceTitle = (): void => {
-      if (win.isDestroyed()) return
-      const next = applyBrandTitle(win.getTitle() || 'DeepSeek Harness')
-      if (win.getTitle() !== next) win.setTitle(next)
-    }
-    if (!titleGuards.has(win)) {
-      const handleTitleUpdated = (event: Electron.Event, title: string): void => {
-        const next = applyBrandTitle(title)
-        if (next !== title && !win.isDestroyed()) {
-          event.preventDefault()
-          win.setTitle(next)
-        }
-      }
-      const cleanup = (): void => {
-        titleGuards.delete(win)
-        if (!win.isDestroyed()) {
-          win.off('page-title-updated', handleTitleUpdated)
-          win.off('show', enforceTitle)
-          win.off('closed', cleanup)
-          win.webContents.off('did-finish-load', enforceTitle)
-        }
-      }
-      titleGuards.set(win, { enforce: enforceTitle, cleanup })
-      win.on('page-title-updated', handleTitleUpdated)
-      win.webContents.on('did-finish-load', enforceTitle)
-      win.on('show', enforceTitle)
-      win.once('closed', cleanup)
-    }
-    enforceTitle()
+    brandTitleGuard.attach(win)
   }
 
   const devToolsGuard = createEnterpriseDevToolsGuard({
@@ -1271,13 +1210,13 @@ export function createProExtension(): ProExtensionHooks {
   }
 
   const attachInitialWindowRaise = (win: BrowserWindow): void => {
-    if (initialWindowRaised || win.isDestroyed() || win === splashWindow || win === shellWindow) return
+    if (initialWindowRaised || win.isDestroyed() || win === splashWindow || win === shellModals?.getWindow()) return
     const finishBoot = (): void => {
       closeBootSplash()
       releaseBootKeepAlive()
     }
     const raiseOnce = (): void => {
-      if (initialWindowRaised || win.isDestroyed() || win === splashWindow || win === shellWindow) return
+      if (initialWindowRaised || win.isDestroyed() || win === splashWindow || win === shellModals?.getWindow()) return
       initialWindowRaised = true
       finishBoot()
       bringWindowToFront(win)
@@ -1330,9 +1269,10 @@ export function createProExtension(): ProExtensionHooks {
   }
 
   const onMainConsoleMessage = (details: Electron.Event<Electron.WebContentsConsoleMessageEventParams>, legacyLevel?: unknown, legacyMessage?: unknown): void => {
-    const ev = details as unknown as { level?: unknown; message?: unknown }
-    const level = typeof ev.level === 'string' || typeof ev.level === 'number' ? ev.level : legacyLevel
-    const message = typeof ev.message === 'string' ? ev.message : typeof legacyMessage === 'string' ? legacyMessage : ''
+    const rawLevel: unknown = 'level' in details ? details.level : undefined
+    const rawMessage: unknown = 'message' in details ? details.message : undefined
+    const level = typeof rawLevel === 'string' || typeof rawLevel === 'number' ? rawLevel : legacyLevel
+    const message = typeof rawMessage === 'string' ? rawMessage : typeof legacyMessage === 'string' ? legacyMessage : ''
     if (level !== 3 && level !== 'error') return
     const now = Date.now()
     while (rendererErrorTimestamps.length > 0 && now - (rendererErrorTimestamps[0] ?? 0) >= 1_000) {
@@ -1353,10 +1293,7 @@ export function createProExtension(): ProExtensionHooks {
   }
 
   const syncWindowBranding = (): void => {
-    for (const [candidate, guard] of [...titleGuards.entries()]) {
-      if (candidate.isDestroyed()) guard.cleanup()
-      else guard.enforce()
-    }
+    brandTitleGuard.refreshAll()
     const win = bridgeContext?.getMainWindow()
     if (!win || win.isDestroyed()) return
     attachInitialWindowRaise(win)
@@ -1607,7 +1544,8 @@ export function createProExtension(): ProExtensionHooks {
         const bundle = await collectDesktopDiagnostics(rawOptions)
         const zipBuffer = buildDiagnosticsZipBundle(bundle)
         const stamp = new Date().toISOString().replaceAll(/[:.]/gu, '-')
-        const saveTarget = (shellWindow && !shellWindow.isDestroyed() ? shellWindow : bridgeContext?.getMainWindow())
+        const activeShellWin = shellModals?.getWindow()
+        const saveTarget = (activeShellWin && !activeShellWin.isDestroyed() ? activeShellWin : bridgeContext?.getMainWindow())
         const dialogOptions: Electron.SaveDialogOptions = {
           defaultPath: `dsmatrix-diagnostics-${stamp}.zip`,
           filters: [{ name: 'ZIP Archive', extensions: ['zip'] }],
@@ -1794,8 +1732,9 @@ export function createProExtension(): ProExtensionHooks {
   }): Promise<number> => {
     const cancelId = options.cancelId ?? Math.max(0, options.buttons.length - 1)
     const mainWin = bridgeContext?.getMainWindow()
+    const activeShellWin = shellModals?.getWindow()
     const candidateParent = options.parentWindow
-      ?? (shellWindow && !shellWindow.isDestroyed() ? shellWindow : undefined)
+      ?? (activeShellWin && !activeShellWin.isDestroyed() ? activeShellWin : undefined)
       ?? (mainWin && !mainWin.isDestroyed() && mainWin.isVisible() && !mainWin.isMinimized() ? mainWin : undefined)
     if (candidateParent === undefined) {
       acquireBootKeepAlive()
@@ -1924,410 +1863,41 @@ export function createProExtension(): ProExtensionHooks {
     })
   }
 
-  // Serialize shell modal close-and-mount transitions so concurrent replace:true calls
-  // cannot overlap dynamic ipcMain.handle registration for the same modal channels.
-  let shellModalMountChain: Promise<void> = Promise.resolve()
+  const modalController = createShellModalController({
+    clientHome,
+    preloadImportMetaUrl: import.meta.url,
+    enterprise,
+    updater,
+    isChineseLocale,
+    resolveBrandName,
+    hasBridgeContext: () => bridgeContext !== undefined,
+    getMainWindow: () => bridgeContext?.getMainWindow(),
+    acquireBootKeepAlive,
+    bringWindowToFront,
+    setCreatingInternalWindow: (creating) => { creatingInternalWindow = creating },
+    renderShellRouteHtml,
+    getActiveShellError: () => activeShellError,
+    getActiveShellEnterprise: () => activeShellEnterprise,
+    setActiveShellEnterprise: (next) => { activeShellEnterprise = next },
+    patchSettings: (patch, removeKeys) => { settingsStore.patchSettings(patch, removeKeys) },
+    loadSettings: () => settingsStore.loadSettings(),
+    applyProxyToAllSessions,
+    setResolvedSystemProxy: (proxy) => { resolvedSystemProxy = proxy },
+    handleJoinOrganisation: (serverInput, options) => handleJoinOrganisation(serverInput, options),
+    disableThirdPartyPluginsSafely,
+    openShellConfirmModal,
+    exportEnterpriseDiagnostics,
+    restoreWindowsAfterUpdateFailure,
+    relaunchClient,
+    quitClient,
+  })
 
-  const openShellModal = async (
+  shellModals = modalController
+
+  const openShellModal = (
     route: 'onboarding' | 'error' | 'enterprise' | 'update',
     options: { readonly replace?: boolean } = {},
-  ): Promise<string | null> => {
-    let releaseMount!: () => void
-    const prevMount = shellModalMountChain
-    shellModalMountChain = new Promise<void>((resolve) => { releaseMount = resolve })
-    await prevMount
-
-    let choicePromise: Promise<string | null>
-    try {
-      const mainWindow = bridgeContext?.getMainWindow()
-      const hasMainWindow = mainWindow !== undefined && !mainWindow.isDestroyed()
-      if (shellWindow && !shellWindow.isDestroyed()) {
-        if (options.replace === true) {
-          const previous = shellWindow
-          const previousSettle = shellWindowSettle
-          shellWindowSettle = undefined
-          previousSettle?.('replaced')
-          await new Promise<void>((resolveClosed) => {
-            previous.once('closed', () => resolveClosed())
-            previous.close()
-          })
-        } else {
-          bringWindowToFront(shellWindow)
-          return 'busy'
-        }
-      }
-      if (!hasMainWindow) {
-        acquireBootKeepAlive()
-      }
-      const useCustomProtocol = bridgeContext !== undefined
-      const shellPagesDir = join(clientHome, '.shell-pages')
-      if (!useCustomProtocol) {
-        mkdirSync(shellPagesDir, { recursive: true })
-      }
-      const resolvedShellPagesDir = !useCustomProtocol && existsSync(shellPagesDir)
-        ? realpathSync.native(shellPagesDir)
-        : shellPagesDir
-      const tempHtmlPath = join(resolvedShellPagesDir, `${route}.html`)
-      const allowedRouteUrl = useCustomProtocol
-        ? `dsh-app://shell/pro/${route}`
-        : pathToFileURL(tempHtmlPath).href
-      const ignoreAbortedNavigation = (error: unknown): void => {
-        const code = (error as { code?: unknown } | undefined)?.code
-        if (code === 'ERR_ABORTED') return
-        console.warn(`[pro] shell modal ${route} load failed:`, error)
-      }
-      const computeContentSize = (): { readonly width: number; readonly height: number } => {
-        if (route === 'onboarding') return { width: 820, height: 560 }
-        if (route === 'update') {
-          const state = updater.getState()
-          const hasNotes = Boolean(state.info?.notes?.trim())
-          if (hasNotes) {
-            const extra = (state.mandatory ? 24 : 0) + (state.error ? 44 : 0)
-            return { width: 520, height: 480 + extra }
-          }
-          const height = 220
-            + (state.mandatory ? 36 : 0)
-            + (state.error ? 56 : 0)
-            + (state.phase === 'restartRequired' ? 52 : 0)
-            + (state.phase === 'downloading' ? (state.mandatory === true ? 20 : 56) : 0)
-          return { width: 520, height }
-        }
-        if (route === 'error') {
-          const hasDetail = Boolean(activeShellError.detail?.trim())
-          return { width: 520, height: hasDetail ? 460 : 340 }
-        }
-        const hasEnterpriseError = Boolean(activeShellEnterprise.error?.trim())
-        return { width: 480, height: hasEnterpriseError ? 360 : 290 }
-      }
-      const loadCurrentRoute = (win: BrowserWindow): void => {
-        if (win.isDestroyed()) return
-        const nextSize = computeContentSize()
-        win.setContentSize(nextSize.width, nextSize.height)
-        if (!useCustomProtocol) {
-          const html = renderShellRouteHtml(route) ?? ''
-          writeAtomicFile(tempHtmlPath, html)
-        }
-        void win.loadURL(allowedRouteUrl).catch(ignoreAbortedNavigation)
-      }
-
-      choicePromise = new Promise((resolveChoice) => {
-      creatingInternalWindow = true
-      let win: BrowserWindow
-      try {
-        const { width, height } = computeContentSize()
-        const windowPolicy = resolveShellModalWindowPolicy({
-          route,
-          hasMainWindow,
-          mandatoryUpdate: route === 'update' && updater.getState().mandatory === true,
-        })
-        win = new BrowserWindow({
-          width,
-          height,
-          useContentSize: true,
-          resizable: false,
-          minimizable: windowPolicy.minimizable,
-          maximizable: windowPolicy.maximizable,
-          skipTaskbar: false,
-          show: false,
-          autoHideMenuBar: true,
-          title: resolveBrandName(),
-          backgroundColor: nativeTheme.shouldUseDarkColors ? '#151517' : '#ffffff',
-          modal: windowPolicy.modal,
-          ...(windowPolicy.attachParent && mainWindow !== undefined ? { parent: mainWindow } : {}),
-          webPreferences: {
-            preload: shellPreloadPath(import.meta.url),
-            sandbox: true,
-            contextIsolation: true,
-            nodeIntegration: false,
-            devTools: !app.isPackaged || !enterprise.active(),
-          },
-        })
-        shellWindow = win
-        shellWindowRoute = route
-        shellWindowReload = () => { loadCurrentRoute(win) }
-      } finally {
-        creatingInternalWindow = false
-      }
-      win.removeMenu()
-      win.webContents.setWindowOpenHandler(({ url }) => {
-        if (route === 'update') {
-          try {
-            const parsed = new URL(url)
-            if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-              void shell.openExternal(parsed.toString()).catch(() => undefined)
-            }
-          } catch {
-            // ignore malformed link
-          }
-        }
-        return { action: 'deny' }
-      })
-      win.webContents.on('will-navigate', (event, targetUrl) => {
-        if (!isAllowedModalNavigationUrl(targetUrl, allowedRouteUrl)) event.preventDefault()
-      })
-      win.once('ready-to-show', () => {
-        if (!win.isDestroyed()) bringWindowToFront(win)
-      })
-      let settled = false
-      const settle = (value: string | null): void => {
-        if (settled) return
-        settled = true
-        if (shellWindowSettle === settle) shellWindowSettle = undefined
-        resolveChoice(value)
-      }
-      shellWindowSettle = settle
-      const assertModalSender = (event: IpcMainInvokeEvent): void => {
-        if (!isAllowedModalSender({
-          sender: event.sender,
-          senderFrame: event.senderFrame,
-          expectedWebContents: win.webContents,
-          expectedMainFrame: win.webContents.mainFrame,
-          allowedUrlPrefix: allowedRouteUrl,
-        })) {
-          throw new Error('pro-shell: rejected IPC from unknown modal sender')
-        }
-      }
-
-      const channels = [
-        PRO_IPC.shellOnboardingChoose,
-        PRO_IPC.shellOnboardingJoin,
-        PRO_IPC.shellErrorAction,
-        PRO_IPC.shellEnterpriseConnect,
-        PRO_IPC.shellEnterpriseCancel,
-        PRO_IPC.shellEnterpriseSwitchPersonal,
-        PRO_IPC.shellUpdateInstall,
-        PRO_IPC.shellUpdateLater,
-      ]
-
-      ipcMain.handle(PRO_IPC.shellOnboardingChoose, (event: IpcMainInvokeEvent, choice: unknown) => {
-        assertModalSender(event)
-        if (typeof choice === 'string') {
-          settle(choice)
-          if (!win.isDestroyed()) win.close()
-          return true
-        }
-        return false
-      })
-      ipcMain.handle(PRO_IPC.shellOnboardingJoin, async (event: IpcMainInvokeEvent, serverInput: unknown) => {
-        assertModalSender(event)
-        const trimmed = typeof serverInput === 'string' ? serverInput.trim() : ''
-        const joined = await handleJoinOrganisation(trimmed, { parentWindow: win })
-        if (joined.saved) {
-          settingsStore.patchSettings({ onboardingCompleted: true })
-          settle('enterprise')
-          if (!win.isDestroyed()) win.close()
-          return { saved: true }
-        }
-        return {
-          saved: false,
-          ...(joined.cancelled === true ? { cancelled: true } : {}),
-          ...(joined.error !== undefined ? { error: joined.error } : {}),
-        }
-      })
-      ipcMain.handle(PRO_IPC.shellErrorAction, async (event: IpcMainInvokeEvent, action: unknown) => {
-        assertModalSender(event)
-        if (action === 'reset-proxy') {
-          settingsStore.patchSettings({ networkProxyMode: 'system' }, ['networkProxyUrl'])
-          resolvedSystemProxy = await applyProxyToAllSessions(settingsStore.loadSettings())
-          settle('reset-proxy')
-          if (!win.isDestroyed()) win.close()
-          relaunchClient()
-          return true
-        }
-        if (action === 'disable-plugins') {
-          disableThirdPartyPluginsSafely()
-          settle('disable-plugins')
-          if (!win.isDestroyed()) win.close()
-          relaunchClient()
-          return true
-        }
-        if (action === 'diagnostics-or-switch') {
-          const zh = isChineseLocale()
-          if (enterprise.active() && enterprise.personalOption()) {
-            const answer = await openShellConfirmModal({
-              title: zh ? '故障恢复' : 'Recovery options',
-              message: zh ? '选择恢复方式' : 'Choose recovery option',
-              buttons: [
-                { label: zh ? '取消' : 'Cancel', variant: 'secondary' },
-                { label: zh ? '导出诊断包' : 'Export diagnostics', variant: 'secondary' },
-                { label: zh ? '切换到个人模式' : 'Switch to personal mode', variant: 'primary' },
-              ],
-              defaultId: 1,
-              cancelId: 0,
-              parentWindow: win,
-            })
-            if (answer === 2) {
-              await enterprise.choosePersonal(true)
-              settle('personal')
-              if (!win.isDestroyed()) win.close()
-              relaunchClient()
-              return true
-            }
-            if (answer !== 1) return false
-          }
-          await exportEnterpriseDiagnostics({
-            privacyLevel: enterprise.active() ? 'enterprise-it' : 'anonymous',
-            includeProbes: true,
-          })
-          return true
-        }
-        return false
-      })
-      ipcMain.handle(PRO_IPC.shellEnterpriseCancel, (event: IpcMainInvokeEvent) => {
-        assertModalSender(event)
-        shellEnterpriseAbort?.abort()
-        return { ok: true }
-      })
-      ipcMain.handle(PRO_IPC.shellEnterpriseConnect, async (event: IpcMainInvokeEvent, serverInput: unknown) => {
-        assertModalSender(event)
-        if (shellEnterpriseConnecting) {
-          return { ok: false }
-        }
-        shellEnterpriseConnecting = true
-        const ac = new AbortController()
-        shellEnterpriseAbort = ac
-        try {
-          const trimmed = typeof serverInput === 'string' ? serverInput.trim() : ''
-          if (enterprise.active() && (trimmed === '' || trimmed === activeShellEnterprise.serverUrl)) {
-            const retryOnly = activeShellEnterprise.reasonCode === 'clock_skew'
-            const nextReadiness = await enterprise.prepare(true, ac.signal, retryOnly ? { retryOnly: true } : undefined)
-            if (nextReadiness.kind === 'ready') {
-              settle('enterprise')
-              if (!win.isDestroyed()) win.close()
-              if (bridgeContext) {
-                relaunchClient()
-              }
-              return { ok: true }
-            }
-            if (win.isDestroyed() || ac.signal.aborted || (nextReadiness.kind === 'sign-in' && nextReadiness.reasonCode === 'cancelled')) {
-              return { ok: false, cancelled: true }
-            }
-            const errMsg = nextReadiness.kind === 'sign-in' || nextReadiness.kind === 'blocked'
-              ? (nextReadiness.reason ?? (isChineseLocale() ? '企业认证未完成' : 'Organisation sign-in did not finish'))
-              : undefined
-            const nextReasonCode = nextReadiness.kind === 'sign-in' ? nextReadiness.reasonCode : undefined
-            activeShellEnterprise = { ...activeShellEnterprise, error: errMsg, reasonCode: nextReasonCode }
-            loadCurrentRoute(win)
-            return { ok: false, error: errMsg }
-          }
-          if (!trimmed) {
-            activeShellEnterprise = { ...activeShellEnterprise, error: isChineseLocale() ? '请输入企业服务地址或加入链接' : 'Enter an organisation server URL or join link', reasonCode: undefined }
-            loadCurrentRoute(win)
-            return { ok: false }
-          }
-          const joined = await handleJoinOrganisation(trimmed, { parentWindow: win, signal: ac.signal })
-          if (joined.saved) {
-            settingsStore.patchSettings({ onboardingCompleted: true })
-            settle('enterprise')
-            if (!win.isDestroyed()) win.close()
-            if (bridgeContext) {
-              relaunchClient()
-            }
-            return { ok: true }
-          }
-          if (joined.cancelled === true) {
-            return { ok: false, cancelled: true }
-          }
-          activeShellEnterprise = { ...activeShellEnterprise, serverUrl: trimmed, error: joined.error, reasonCode: undefined }
-          loadCurrentRoute(win)
-          return { ok: false, error: joined.error }
-        } finally {
-          if (shellEnterpriseAbort === ac) shellEnterpriseAbort = undefined
-          shellEnterpriseConnecting = false
-        }
-      })
-      ipcMain.handle(PRO_IPC.shellEnterpriseSwitchPersonal, async (event: IpcMainInvokeEvent) => {
-        assertModalSender(event)
-        if (enterprise.active()) {
-          const ok = await enterprise.choosePersonal(true)
-          if (!ok) {
-            activeShellEnterprise = {
-              ...activeShellEnterprise,
-              error: isChineseLocale() ? '组织策略禁止切换到个人模式' : 'Your organisation policy does not allow switching to Personal Mode',
-            }
-            loadCurrentRoute(win)
-            return false
-          }
-        }
-        settle('personal')
-        if (!win.isDestroyed()) win.close()
-        return true
-      })
-      ipcMain.handle(PRO_IPC.shellUpdateInstall, async (event: IpcMainInvokeEvent) => {
-        assertModalSender(event)
-        try {
-          const state = updater.getState()
-          if (state.phase === 'restartRequired') {
-            const downloaded = updater.getDownloadedFile()
-            if (downloaded) shell.showItemInFolder(downloaded)
-            return { ok: true }
-          }
-          if (state.mandatory === true) {
-            await updater.downloadAndInstall()
-          } else if (state.phase === 'downloaded' || (state.phase === 'error' && state.failure === 'install')) {
-            await updater.installDownloaded()
-          } else {
-            await updater.downloadInstaller()
-            return { ok: true }
-          }
-          const nextPhase = updater.getState().phase
-          if (nextPhase === 'restartRequired' || nextPhase === 'downloaded') {
-            if (!win.isDestroyed()) loadCurrentRoute(win)
-            return { ok: true }
-          }
-          settle('install')
-          if (!win.isDestroyed()) win.close()
-          return { ok: true }
-        } catch (error) {
-          restoreWindowsAfterUpdateFailure(win)
-          if (!win.isDestroyed()) loadCurrentRoute(win)
-          return { ok: false, error: error instanceof Error ? error.message : String(error) }
-        }
-      })
-      ipcMain.handle(PRO_IPC.shellUpdateLater, (event: IpcMainInvokeEvent) => {
-        assertModalSender(event)
-        const state = updater.getState()
-        if (state.phase === 'restartRequired') {
-          settle('restartRequired')
-          if (!win.isDestroyed()) win.close()
-          if (state.manualInstallReason !== 'mac-permission' || state.mandatory === true) {
-            quitClient()
-          }
-          return true
-        }
-        if (state.mandatory === true) return false
-        if (state.phase === 'downloading' || state.phase === 'downloaded') {
-          settle('background')
-          if (!win.isDestroyed()) win.close()
-          return true
-        }
-        updater.dismiss()
-        settle('later')
-        if (!win.isDestroyed()) win.close()
-        return true
-      })
-
-      win.once('closed', () => {
-        if (route === 'enterprise') {
-          shellEnterpriseAbort?.abort()
-        }
-        if (shellWindow === win) {
-          shellWindow = undefined
-          shellWindowRoute = undefined
-          shellWindowReload = undefined
-          shellWindowSettle = undefined
-        }
-        for (const ch of channels) ipcMain.removeHandler(ch)
-        rmSync(tempHtmlPath, { force: true })
-        settle(null)
-      })
-      loadCurrentRoute(win)
-      })
-    } finally {
-      releaseMount()
-    }
-    return await choicePromise
-  }
+  ): Promise<string | null> => modalController.open(route, options)
 
   const enforceMandatoryUpdateModal = async (): Promise<void> => {
     if (mandatoryUpdateEnforcing) return
@@ -2629,633 +2199,56 @@ export function createProExtension(): ProExtensionHooks {
   const registerIpcHandlers = (): void => {
     if (ipcRegistered) return
     ipcRegistered = true
-
-    ipcMain.handle(PRO_IPC.connectionStatusGet, (event) => {
-      assertProductSender(event)
-      return buildStatusSnapshot()
-    })
-    ipcMain.handle(PRO_IPC.connectionRestart, async (event) => {
-      assertProductSender(event)
-      relaunchClient()
-      return { started: true }
-    })
-    ipcMain.handle(PRO_IPC.connectionSetNetworkProxy, async (event, payload: unknown) => {
-      assertProductSender(event)
-      const raw = (payload && typeof payload === 'object' ? payload : {}) as { mode?: unknown; url?: unknown }
-      const mode = normalizeDesktopProxyMode(raw.mode)
-      let normalizedUrl: string | undefined
-      if (mode === 'custom') {
-        normalizedUrl = normalizeDesktopProxyUrl(raw.url)
-        if (normalizedUrl === undefined) {
-          return { saved: false, error: isChineseLocale() ? '代理地址无效，需以 http:// 或 https:// 开头' : 'Invalid proxy URL' }
-        }
-      }
-      settingsStore.patchSettings({
-        networkProxyMode: mode,
-        ...(mode === 'custom' && normalizedUrl !== undefined ? { networkProxyUrl: normalizedUrl } : {}),
-      })
-      const next = settingsStore.loadSettings()
-      resolvedSystemProxy = await applyProxyToAllSessions(next)
-      const nextProxySig = networkProxySignature(normalizeDesktopProxyMode(next.networkProxyMode), next.networkProxyUrl, resolvedSystemProxy)
-      const restartRequired = activeHostProxySignature !== undefined && nextProxySig !== activeHostProxySignature
-      diagnosticsRecorder.record({ category: 'network', level: 'info', code: 'proxy_changed', message: `mode=${mode} restartRequired=${String(restartRequired)}` })
-      broadcastStatus()
-      return {
-        saved: true,
-        networkProxyMode: next.networkProxyMode,
-        networkProxyUrl: redactProxyUrlForDisplay(next.networkProxyUrl),
-        resolvedSystemProxy,
-        applied: !restartRequired,
-        restartRequired,
-      }
-    })
-    ipcMain.handle(PRO_IPC.connectionSetPluginRegistry, (event, payload: unknown) => {
-      assertProductSender(event)
-      if (enterprise.active()) {
-        return {
-          saved: false,
-          error: isChineseLocale()
-            ? '企业模式下由组织策略管理插件源'
-            : 'Plugin registry is managed by your organisation',
-        }
-      }
-      const raw = (payload && typeof payload === 'object' ? payload : {}) as { mode?: unknown; url?: unknown }
-      const mode = normalizePluginRegistryMode(raw.mode)
-      let normalizedUrl: string | undefined
-      if (mode === 'custom') {
-        normalizedUrl = normalizePluginRegistryUrl(raw.url)
-        if (normalizedUrl === undefined) {
-          return { saved: false, error: isChineseLocale() ? 'npm 源地址无效' : 'Invalid registry URL' }
-        }
-      }
-      settingsStore.patchSettings({
-        pluginRegistryMode: mode,
-        ...(mode === 'custom' && normalizedUrl !== undefined ? { pluginRegistryUrl: normalizedUrl } : {}),
-      })
-      const next = settingsStore.loadSettings()
-      const dshHome = activeDshHome ?? computeEffectiveDshHome()
-      const profileDir = join(dshHome, 'profiles', 'desktop')
-      const networkConfig = buildPluginManagerOverlayConfig({
-        enterpriseActive: false,
-        chinese: isChineseLocale(),
-        registryMode: next.pluginRegistryMode ?? 'auto',
-        registryUrl: next.pluginRegistryUrl,
-        userNpmRegistry: readUserNpmRegistry(userHome, profileDir, lastHostBaseEnv ?? process.env),
-        existingConfig: readExistingPluginManagerPatchConfig(profileDir, dshHome),
-      })
-      if (networkConfig !== undefined) writeRuntimeNetworkOverlayPatch(clientHome, networkConfig)
-      else removeRuntimeNetworkOverlayPatch(clientHome)
-      const nextRegistrySig = pluginRegistrySignature(normalizePluginRegistryMode(next.pluginRegistryMode), next.pluginRegistryUrl)
-      const restartRequired = activeHostRegistrySignature !== undefined && nextRegistrySig !== activeHostRegistrySignature
-      diagnosticsRecorder.record({ category: 'plugin', level: 'info', code: 'registry_changed', message: `mode=${mode} restartRequired=${String(restartRequired)}` })
-      broadcastStatus()
-      return {
-        saved: true,
-        pluginRegistryMode: next.pluginRegistryMode,
-        pluginRegistryUrl: redactPluginRegistryUrlForDisplay(next.pluginRegistryUrl),
-        applied: !restartRequired,
-        restartRequired,
-      }
-    })
-    ipcMain.handle(PRO_IPC.connectionSetBundledMarket, (event, enabled: unknown) => {
-      assertProductSender(event)
-      if (enterprise.active()) {
-        return {
-          enabled: false,
-          error: isChineseLocale()
-            ? '企业模式下由组织策略管理插件市场'
-            : 'Plugin market is managed by your organisation',
-        }
-      }
-      const nextEnabled = enabled !== false
-      settingsStore.patchSettings({ bundledMarketDisabled: !nextEnabled })
-      const dshHome = activeDshHome ?? computeEffectiveDshHome()
-      if (nextEnabled) {
-        clearBundledMarketUninstallRecord(dshHome, 'desktop')
-        const { bundledMarketDir } = resolveResourceDirs()
-        const runtimeAnchor = activeRuntimeAnchor || join(app.getAppPath(), 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'package.json')
-        seatBundledMarketForDesktop({ dshHome, profileName: 'desktop', pluginDir: bundledMarketDir, runtimeAnchor })
-      } else {
-        withdrawBundledPlugin(dshHome, 'desktop')
-      }
-      broadcastStatus()
-      return { enabled: nextEnabled }
-    })
-    ipcMain.handle(PRO_IPC.connectionSetTrayIcon, (event, enabled: unknown) => {
-      assertProductSender(event)
-      const nextEnabled = enabled !== false
-      settingsStore.patchSettings({ trayIconEnabled: nextEnabled })
-      broadcastStatus()
-      return { saved: true, trayIconEnabled: nextEnabled }
-    })
-    ipcMain.handle(PRO_IPC.connectionGetLegacyImportInfo, async (event) => {
-      assertProductSender(event)
-      const scope = legacyScope()
-      const root = legacyTargetHome(clientHome, scope)
-      return {
-        detection: matchesLegacyTarget(scope, activeDshHome ?? computeEffectiveDshHome())
-          ? await detectLegacyInstall(userHome, scope)
-          : null,
-        backupDirs: listLegacyBackupDirs(root),
-        removedPlugins: readRemovedLegacyPlugins(root),
-      }
-    })
-    ipcMain.handle(PRO_IPC.connectionRequestLegacyImport, async (event, options: unknown) => {
-      assertProductSender(event)
-      const scope = legacyScope()
-      if (!matchesLegacyTarget(scope, activeDshHome ?? computeEffectiveDshHome())) {
-        return {
-          started: false,
-          error: isChineseLocale()
-            ? '当前数据目录由 DSH_HOME 指定。请取消该环境变量并重启客户端后再同步。'
-            : 'DSH_HOME overrides the data directory. Unset it and restart the client before syncing.',
-        }
-      }
-      try {
-        await requestLegacyImport(userHome, clientHome, scope, options, isChineseLocale())
-      } catch (error) {
-        return { started: false, error: error instanceof Error ? error.message : String(error) }
-      }
-      setImmediate(() => { relaunchClient() })
-      return { started: true }
-    })
-    ipcMain.handle(PRO_IPC.connectionDismissRemovedPlugins, (event) => {
-      assertProductSender(event)
-      clearRemovedLegacyPlugins(legacyTargetHome(clientHome, legacyScope()))
-      broadcastStatus()
-      return { ok: true }
-    })
-    ipcMain.handle(PRO_IPC.agentRuntimeSetSource, async (event, source: unknown, rawOptions?: unknown) => {
-      assertProductSender(event)
-      if (enterprise.active()) {
-        return {
-          saved: false,
-          error: isChineseLocale()
-            ? '企业模式下由组织策略管理 Python 来源'
-            : 'Python source is managed by your organisation',
-        }
-      }
-      const confirmInPage = (rawOptions !== null && typeof rawOptions === 'object' ? (rawOptions as { confirmInPage?: unknown }).confirmInPage : undefined) === true
-      const previous = settingsStore.loadSettings().agentPythonSource ?? 'auto'
-      const normalized = source === 'auto' ? 'auto' : 'bundled'
-      settingsStore.patchSettings({ agentPythonSource: normalized })
-      refreshActiveAgentRuntime(settingsStore.loadSettings())
-      cachedLocalPython = undefined
-      broadcastStatus()
-      let restartRequired = false
-      let activeTasks = false
-      if (previous !== normalized) {
-        const quitState = await bridgeContext?.setHostUpdateControl.inspectQuit?.().catch(() => undefined)
-        let shouldRestart = true
-        if (quitState?.activeTasks === true) {
-          if (confirmInPage) {
-            shouldRestart = false
-            activeTasks = true
-          } else {
-            const zh = isChineseLocale()
-            const answer = await openShellConfirmModal({
-              title: zh ? '切换 Python 来源' : 'Switch Python source',
-              message: zh ? '立即重启以应用新的 Python 环境？' : 'Restart to apply the new Python environment?',
-              detail: zh
-                ? '当前有正在执行的 Agent 任务，立即重启将会中断这些任务。'
-                : 'An Agent task is currently running. Restarting now will interrupt it.',
-              buttons: [
-                { label: zh ? '稍后重启' : 'Restart later', variant: 'secondary' },
-                { label: zh ? '立即重启' : 'Restart now', variant: 'primary' },
-              ],
-              defaultId: 1,
-              cancelId: 0,
-            })
-            shouldRestart = answer === 1
-          }
-        }
-        if (shouldRestart) {
-          setImmediate(() => { relaunchClient() })
-        } else {
-          restartRequired = true
-          agentRuntimeRestartPending = true
-          broadcastStatus()
-        }
-      }
-      return {
-        saved: true,
-        needsInstall: false,
-        ...(restartRequired ? { restartRequired: true } : {}),
-        ...(activeTasks ? { activeTasks: true } : {}),
-      }
-    })
-    ipcMain.handle(PRO_IPC.agentRuntimeRecheck, async (event) => {
-      assertProductSender(event)
-      cachedLocalPython = undefined
-      localPythonWarmingKey = undefined
-      localPythonWarmingPromise = undefined
-      const state = refreshActiveAgentRuntime(settingsStore.loadSettings())
-      if (state?.mode === 'local-first') {
-        await warmLocalPythonObservation(state)
-      }
-      let restartRequired = agentRuntimeRestartPending
-      if (state !== undefined && activeHostEffectivePython !== undefined) {
-        const obs = getLocalPythonObservation(state)
-        const nextEffective: 'bundled' | 'local' | 'missing' = state.mode === 'local-first' && obs.probe?.kind === 'found'
-          ? 'local'
-          : (state.bundledReady ? 'bundled' : 'missing')
-        restartRequired = restartRequired || nextEffective !== activeHostEffectivePython || state.effectivePrimaryRuntime !== activeHostPrimaryRuntimeDir
-      }
-      if (restartRequired) agentRuntimeRestartPending = true
-      broadcastStatus()
-      enterprise.reportAgentRuntimeChange()
-      return { ok: true, restartRequired }
-    })
-    ipcMain.handle(PRO_IPC.agentRuntimeCleanupLegacy, (event) => {
-      assertProductSender(event)
-      const removed = cleanupLegacyAgentRuntime(clientHome)
-      broadcastStatus()
-      return { ok: true, removed }
-    })
-    ipcMain.handle(PRO_IPC.agentRuntimeCopyInfo, async (event) => {
-      assertProductSender(event)
-      return await copyDiagnosticsSummary({ privacyLevel: 'anonymous', includeProbes: false })
-    })
-    ipcMain.handle(PRO_IPC.securityGetState, (event) => {
-      assertProductSender(event)
-      const isEnterprise = enterprise.active()
-      const desired = isEnterprise ? enterprise.currentDesiredState() : undefined
-      const enterpriseSecurity = desired?.security
-      const { guardrails: localGuardrails } = readLocalSecurityGuardrails(clientHome)
-      const effectivePolicy = mergeEnterpriseAndLocalSecurity(enterpriseSecurity, localGuardrails)
-      return {
-        enterprise: isEnterprise,
-        locked: isEnterprise && enterpriseSecurity?.locked === true,
-        localGuardrails,
-        effectivePolicy,
-        gatewayDlpSummary: enterpriseSecurity?.gatewayDlpSummary ?? null,
-        recentEvents: readRecentLocalSecurityEvents(clientHome, 30),
-      }
-    })
-    ipcMain.handle(PRO_IPC.securityUpdateLocal, (event, rawPatch?: unknown) => {
-      assertProductSender(event)
-      const isEnterprise = enterprise.active()
-      const desired = isEnterprise ? enterprise.currentDesiredState() : undefined
-      if (isEnterprise && desired?.security?.locked === true) {
-        return { ok: false, error: 'locked_by_enterprise' }
-      }
-      const patch = rawPatch !== null && typeof rawPatch === 'object' && !Array.isArray(rawPatch)
-        ? rawPatch as Partial<LocalSecurityGuardrails>
-        : {}
-      const localGuardrails = writeLocalSecurityGuardrails(clientHome, patch)
-      const effectivePolicy = mergeEnterpriseAndLocalSecurity(desired?.security, localGuardrails)
-      return {
-        ok: true,
-        enterprise: isEnterprise,
-        locked: false,
-        localGuardrails,
-        effectivePolicy,
-        gatewayDlpSummary: desired?.security?.gatewayDlpSummary ?? null,
-        recentEvents: readRecentLocalSecurityEvents(clientHome, 30),
-      }
-    })
-    ipcMain.handle(PRO_IPC.securityClearLocalAudit, (event) => {
-      assertProductSender(event)
-      const removed = clearLocalSecurityAuditLogs(clientHome)
-      return { ok: true, removed }
-    })
-    ipcMain.handle(PRO_IPC.diagnosticsPreview, async (event, rawOptions?: unknown): Promise<DiagnosticsPreviewResult> => {
-      assertProductSender(event)
-      try {
-        const bundle = await collectDesktopDiagnostics(rawOptions)
-        return {
-          ok: true,
-          summary: bundle.summaryMarkdown,
-          privacyLevel: bundle.snapshot.privacyLevel,
-          redaction: bundle.snapshot.redaction,
-          probeSummary: bundle.probeSummary,
-        }
-      } catch (error) {
-        const privacyLevel: DiagnosticsPrivacyLevel = enterprise.active() && rawOptions !== null && typeof rawOptions === 'object' && (rawOptions as { privacyLevel?: unknown }).privacyLevel === 'enterprise-it'
-          ? 'enterprise-it'
-          : 'anonymous'
-        return {
-          ok: false,
-          summary: '',
-          privacyLevel,
-          redaction: { privacyLevel, totalRedactions: 0, counts: { secret: 0, path: 0, identity: 0, privateHost: 0, urlParam: 0, truncated: 0 }, excludedDataNotice: [] },
-          probeSummary: { total: 0, ok: 0, failed: 0, skipped: 0 },
-          error: error instanceof Error ? error.message : String(error),
-        }
-      }
-    })
-    ipcMain.handle(PRO_IPC.diagnosticsCopySummary, async (event, rawOptions?: unknown) => {
-      assertProductSender(event)
-      return await copyDiagnosticsSummary(rawOptions)
-    })
-    ipcMain.handle(PRO_IPC.diagnosticsExportBundle, async (event, rawOptions?: unknown) => {
-      assertProductSender(event)
-      return await exportEnterpriseDiagnostics(rawOptions)
-    })
-    for (const unsupported of [PRO_IPC.agentRuntimeImportZip, PRO_IPC.agentRuntimeInstallBuiltin, PRO_IPC.agentRuntimeRepair, PRO_IPC.agentRuntimeRemove]) {
-      ipcMain.handle(unsupported, (event) => {
-        assertProductSender(event)
-        return { ok: false, error: isChineseLocale() ? '当前使用官方内置统一运行时' : 'Managed by the official bundled primary runtime' }
-      })
-    }
-    ipcMain.handle(PRO_IPC.updateGetStatus, (event) => {
-      assertProductSender(event)
-      return updater.getState()
-    })
-    ipcMain.handle(PRO_IPC.updateCheck, async (event) => {
-      assertProductSender(event)
-      const state = await updater.checkForUpdates(true)
-      return state.phase === 'available' && state.info ? { hasUpdate: true, info: state.info } : { hasUpdate: false }
-    })
-    ipcMain.handle(PRO_IPC.updateInstall, async (event) => {
-      assertProductSender(event)
-      try {
-        const state = updater.getState()
-        if (state.phase === 'restartRequired') {
-          const downloaded = updater.getDownloadedFile()
-          if (downloaded) shell.showItemInFolder(downloaded)
-          return { started: true }
-        }
-        if (state.mandatory === true) await updater.downloadAndInstall()
-        else if (state.phase === 'downloaded' || (state.phase === 'error' && state.failure === 'install')) await updater.installDownloaded()
-        else await updater.downloadInstaller()
-        return { started: true }
-      } catch (error) {
-        restoreWindowsAfterUpdateFailure()
-        return { started: false, error: error instanceof Error ? error.message : String(error) }
-      }
-    })
-    ipcMain.handle(PRO_IPC.updateDismiss, (event) => {
-      assertProductSender(event)
-      updater.dismiss()
-    })
-    ipcMain.handle(PRO_IPC.enterpriseAction, async (event, action: unknown) => {
-      assertProductSender(event)
-      try {
-        if (action === 'sync') {
-          const wasFileMode = enterprise.status().mode === 'file'
-          const outcome = await enterprise.checkNow()
-          broadcastStatus()
-          if (wasFileMode && outcome === 'unavailable' && enterprise.source.kind === 'file' && enterprise.source.state.wipe === true) {
-            const zh = isChineseLocale()
-            void handleEnterpriseRetired({
-              kind: 'blocked',
-              title: zh ? '此设备已停用' : 'This device was retired',
-              reason: zh ? 'IT 管理员已移除这台设备的企业配置。' : 'Your IT administrator removed the organisation configuration from this device.',
-            })
-            return { ok: true }
-          }
-          if (outcome === 'applied' || outcome === 'unchanged') {
-            return { ok: true }
-          }
-          const firstProblem = enterprise.status().problems[0]
-          return {
-            ok: false,
-            error: firstProblem ?? (isChineseLocale() ? '同步企业配置失败，请检查网络或配置' : 'Failed to synchronise organisation configuration'),
-          }
-        }
-        if (action === 'diagnostics') {
-          return await exportEnterpriseDiagnostics({
-            privacyLevel: enterprise.active() ? 'enterprise-it' : 'anonymous',
-            includeProbes: true,
-          })
-        }
-        if (action === 'sign-out') {
-          return await confirmAndSignOutOrganisation(false)
-        }
-        if (action === 'sign-out-confirmed') {
-          return await confirmAndSignOutOrganisation(true)
-        }
-        if (action === 'use-personal' || action === 'use-organisation') {
-          const ok = await enterprise.choosePersonal(action === 'use-personal')
-          if (ok) {
-            relaunchClient()
-          }
-          return { ok }
-        }
-        return { ok: false, error: 'Unsupported action' }
-      } catch (error) {
-        return { ok: false, error: error instanceof Error ? error.message : String(error) }
-      }
-    })
-    ipcMain.handle(PRO_IPC.enterpriseJoinPreview, async (event, server: unknown) => {
-      assertProductSender(event)
-      if (typeof server !== 'string') return { ok: false, error: 'Invalid server URL' }
-      const preview = await enterprise.previewJoinOrganisation(server)
-      if (!preview.ok) return preview
-      const now = Date.now()
-      for (const [token, item] of pendingJoinConfirmations.entries()) {
-        if (item.expiresAt <= now) pendingJoinConfirmations.delete(token)
-      }
-      while (pendingJoinConfirmations.size >= 8) {
-        const oldestKey = pendingJoinConfirmations.keys().next().value
-        if (oldestKey === undefined) break
-        pendingJoinConfirmations.delete(oldestKey)
-      }
-      const confirmationToken = randomBytes(16).toString('hex')
-      pendingJoinConfirmations.set(confirmationToken, {
-        input: server,
-        server: preview.server,
-        orgId: preview.organization.id,
-        orgName: preview.organization.name,
-        checked: preview.check.checked,
-        plainHttp: preview.check.plainHttp,
-        expiresAt: now + 5 * 60_000,
-      })
-      return { ...preview, confirmationToken }
-    })
-    ipcMain.handle(PRO_IPC.enterpriseJoin, async (event, server: unknown, joinOptions?: unknown) => {
-      assertProductSender(event)
-      if (typeof server !== 'string') return { saved: false, error: 'Invalid server URL' }
-      const rawToken = joinOptions !== null && typeof joinOptions === 'object'
-        ? (joinOptions as { confirmationToken?: unknown }).confirmationToken
-        : undefined
-      let confirmedPreview: {
-        server: string
-        orgId: string
-        orgName: string
-        checked: boolean
-        plainHttp: boolean
-      } | undefined
-      if (typeof rawToken === 'string' && rawToken !== '') {
-        const record = pendingJoinConfirmations.get(rawToken)
-        pendingJoinConfirmations.delete(rawToken)
-        if (record !== undefined && record.expiresAt > Date.now() && record.input === server) {
-          confirmedPreview = {
-            server: record.server,
-            orgId: record.orgId,
-            orgName: record.orgName,
-            checked: record.checked,
-            plainHttp: record.plainHttp,
-          }
-        }
-      }
-      const result = await handleJoinOrganisation(
-        server,
-        confirmedPreview !== undefined ? { confirmedPreview } : undefined,
-      )
-      if (result.saved) {
-        relaunchClient()
-      }
-      return result
-    })
-    ipcMain.handle(PRO_IPC.enterpriseSkills, async (event) => {
-      assertProductSender(event)
-      try {
-        return { ok: true, skills: await enterprise.companySkills() }
-      } catch (error) {
-        return { ok: false, error: error instanceof Error ? error.message : String(error) }
-      }
-    })
-    ipcMain.handle(PRO_IPC.enterpriseSetSkill, async (event, payload: unknown) => {
-      assertProductSender(event)
-      const p = (payload && typeof payload === 'object' ? payload : {}) as { id?: unknown; installed?: unknown }
-      if (typeof p.id !== 'string' || typeof p.installed !== 'boolean') return { saved: false, error: 'Invalid request' }
-      try {
-        const res = await enterprise.setCompanySkill(p.id, p.installed)
-        return { saved: true, skills: res.skills, synced: res.synced }
-      } catch (error) {
-        return { saved: false, error: error instanceof Error ? error.message : String(error) }
-      }
-    })
-    ipcMain.handle(PRO_IPC.enterpriseMcps, async (event) => {
-      assertProductSender(event)
-      try {
-        return { ok: true, mcps: await enterprise.companyMcps() }
-      } catch (error) {
-        return { ok: false, error: error instanceof Error ? error.message : String(error) }
-      }
-    })
-    ipcMain.handle(PRO_IPC.enterpriseSetMcp, async (event, payload: unknown) => {
-      assertProductSender(event)
-      const p = (payload && typeof payload === 'object' ? payload : {}) as { id?: unknown; installed?: unknown }
-      if (typeof p.id !== 'string' || typeof p.installed !== 'boolean') return { saved: false, error: 'Invalid request' }
-      try {
-        const res = await enterprise.setCompanyMcp(p.id, p.installed)
-        return { saved: true, mcps: res.mcps, synced: res.synced }
-      } catch (error) {
-        return { saved: false, error: error instanceof Error ? error.message : String(error) }
-      }
-    })
-    ipcMain.handle(PRO_IPC.enterprisePlugins, async (event) => {
-      assertProductSender(event)
-      try {
-        return { ok: true, plugins: await enterprise.companyPlugins() }
-      } catch (error) {
-        return { ok: false, error: error instanceof Error ? error.message : String(error) }
-      }
-    })
-    ipcMain.handle(PRO_IPC.enterpriseInstallPlugin, async (event, payload: unknown) => {
-      assertProductSender(event)
-      const p = (payload && typeof payload === 'object' ? payload : {}) as { name?: unknown }
-      if (!isValidPluginPackageName(p.name)) return { installed: false, error: 'Invalid plugin name' }
-      try {
-        return await enterprise.installCompanyPlugin(p.name)
-      } catch (error) {
-        return { installed: false, error: error instanceof Error ? error.message : String(error) }
-      }
-    })
-    ipcMain.handle(PRO_IPC.enterpriseRemovePlugin, async (event, payload: unknown) => {
-      assertProductSender(event)
-      const p = (payload && typeof payload === 'object' ? payload : {}) as { name?: unknown }
-      if (!isValidPluginPackageName(p.name)) return { removed: false, error: 'Invalid plugin name' }
-      try {
-        return await enterprise.removeCompanyPlugin(p.name)
-      } catch (error) {
-        return { removed: false, error: error instanceof Error ? error.message : String(error) }
-      }
-    })
-    ipcMain.handle(PRO_IPC.enterpriseInstallAllPlugins, async (event) => {
-      assertProductSender(event)
-      try {
-        return { ok: true, ...(await enterprise.installAllPendingPlugins()) }
-      } catch (error) {
-        return { ok: false, attempted: 0, succeeded: 0, failed: 0, errors: [error instanceof Error ? error.message : String(error)] }
-      }
-    })
-    ipcMain.handle(PRO_IPC.enterpriseQuotas, async (event) => {
-      assertProductSender(event)
-      try {
-        const q = await enterprise.companyQuotas()
-        return { ok: true, timeZone: q.timeZone, quotas: q.quotas }
-      } catch (error) {
-        return { ok: false, error: error instanceof Error ? error.message : String(error) }
-      }
-    })
-    ipcMain.handle(PRO_IPC.enterpriseAccount, async (event) => {
-      assertProductSender(event)
-      try {
-        return { ok: true, account: await enterprise.companyAccount() }
-      } catch (error) {
-        return { ok: false, error: error instanceof Error ? error.message : String(error) }
-      }
-    })
-    ipcMain.handle(PRO_IPC.enterpriseRevokeDevice, async (event, id: unknown) => {
-      assertProductSender(event)
-      if (typeof id !== 'string') return { ok: false, error: 'Invalid device ID' }
-      try {
-        return { ok: true, account: await enterprise.revokeOwnDevice(id) }
-      } catch (error) {
-        return { ok: false, error: error instanceof Error ? error.message : String(error) }
-      }
-    })
-    ipcMain.handle(PRO_IPC.enterpriseChangePassword, async (event, payload: unknown) => {
-      assertProductSender(event)
-      const p = (payload && typeof payload === 'object' ? payload : {}) as { currentPassword?: unknown; newPassword?: unknown }
-      if (typeof p.currentPassword !== 'string' || typeof p.newPassword !== 'string' || p.currentPassword.length > 1024 || p.newPassword.length > 1024) {
-        return { ok: false, error: 'Invalid password payload' }
-      }
-      try {
-        await enterprise.changeOwnPassword(p.currentPassword, p.newPassword)
-        return { ok: true }
-      } catch (error) {
-        return { ok: false, error: error instanceof Error ? error.message : String(error) }
-      }
-    })
-    ipcMain.handle(PRO_IPC.enterpriseSkillSubmissions, async (event) => {
-      assertProductSender(event)
-      try {
-        return { ok: true, submissions: await enterprise.companySkillSubmissions() }
-      } catch (error) {
-        return { ok: false, error: error instanceof Error ? error.message : String(error) }
-      }
-    })
-    ipcMain.handle(PRO_IPC.enterpriseSubmitSkill, async (event, payload: unknown) => {
-      assertProductSender(event)
-      const validated = validateSkillSubmissionPayload(payload)
-      if (!validated.ok) return { ok: false, error: validated.error }
-      try {
-        const submissions = await enterprise.submitCompanySkill(validated.value)
-        return { ok: true, submissions }
-      } catch (error) {
-        return { ok: false, error: error instanceof Error ? error.message : String(error) }
-      }
-    })
-    ipcMain.handle(PRO_IPC.enterpriseWithdrawSkillSubmission, async (event, id: unknown) => {
-      assertProductSender(event)
-      if (typeof id !== 'string' || id.trim() === '') return { ok: false, error: 'invalid_submission_id' }
-      try {
-        const submissions = await enterprise.withdrawCompanySkillSubmission(id.trim())
-        return { ok: true, submissions }
-      } catch (error) {
-        return { ok: false, error: error instanceof Error ? error.message : String(error) }
-      }
-    })
-    ipcMain.on(PRO_IPC.workbenchMounted, (event) => {
-      try {
-        assertProductSender(event)
-        void macFolderAccess.onWebUiLoaded()
-      } catch {
-        // ignore unowned sender notifications
-      }
-    })
-    ipcMain.on(PRO_IPC.workbenchOpenSettings, (event) => {
-      try {
-        assertProductSender(event)
-        sendNavigate(enterprise.active() ? 'client' : 'connection')
-      } catch {
-        // ignore unowned sender notifications
-      }
+    registerProIpcHandlers({
+      clientHome,
+      userHome,
+      enterprise,
+      updater,
+      diagnosticsRecorder,
+      assertProductSender,
+      isChineseLocale,
+      buildStatusSnapshot,
+      broadcastStatus,
+      relaunchClient,
+      loadSettings: () => settingsStore.loadSettings(),
+      patchSettings: (patch, removeKeys) => { settingsStore.patchSettings(patch, removeKeys) },
+      applyProxyToAllSessions,
+      getResolvedSystemProxy: () => resolvedSystemProxy,
+      setResolvedSystemProxy: (proxy) => { resolvedSystemProxy = proxy },
+      getActiveHostProxySignature: () => activeHostProxySignature,
+      getActiveHostRegistrySignature: () => activeHostRegistrySignature,
+      getActiveDshHome: () => activeDshHome,
+      computeEffectiveDshHome,
+      getLastHostBaseEnv: () => lastHostBaseEnv,
+      resolveResourceDirs,
+      getActiveRuntimeAnchor: () => activeRuntimeAnchor,
+      legacyScope,
+      matchesLegacyTarget,
+      refreshActiveAgentRuntime: (settings) => refreshActiveAgentRuntime(settings),
+      clearLocalPythonCache: () => {
+        cachedLocalPython = undefined
+        localPythonWarmingKey = undefined
+        localPythonWarmingPromise = undefined
+      },
+      inspectQuit: () => bridgeContext?.setHostUpdateControl.inspectQuit?.() ?? Promise.resolve(undefined),
+      openShellConfirmModal,
+      getAgentRuntimeRestartPending: () => agentRuntimeRestartPending,
+      setAgentRuntimeRestartPending: (pending) => { agentRuntimeRestartPending = pending },
+      warmLocalPythonObservation,
+      getLocalPythonObservation,
+      getActiveHostEffectivePython: () => activeHostEffectivePython,
+      getActiveHostPrimaryRuntimeDir: () => activeHostPrimaryRuntimeDir,
+      collectDesktopDiagnostics,
+      copyDiagnosticsSummary,
+      exportEnterpriseDiagnostics,
+      restoreWindowsAfterUpdateFailure: () => { restoreWindowsAfterUpdateFailure() },
+      handleEnterpriseRetired,
+      confirmAndSignOutOrganisation,
+      handleJoinOrganisation: (serverInput, options) => handleJoinOrganisation(serverInput, options),
+      isValidPluginPackageName,
+      validateSkillSubmissionPayload,
+      onWebUiLoaded: () => macFolderAccess.onWebUiLoaded(),
+      sendNavigate,
     })
   }
 
@@ -3634,49 +2627,6 @@ export function createProExtension(): ProExtensionHooks {
       })
 
       const { workbenchPluginEntry, knowledgePluginEntry, bundledOverlayFile } = resolveResourceDirs()
-      const pluginsOverlayPath = join(clientHome, 'desktop-plugins-overlay.patch.yml')
-      const insertEntries: Array<Record<string, unknown>> = []
-      if (workbenchPluginEntry !== undefined) {
-        insertEntries.push({
-          id: WORKBENCH_PLUGIN_ID,
-          name: workbenchPluginEntry.replaceAll('\\', '/'),
-          config: { clientHome, enterprise: enterprise.active() },
-        })
-      }
-      const hasInstalledMarketKnowledge = existsSync(join(dshHome, 'node_modules', ...KNOWLEDGE_PACKAGE_NAME.split('/')))
-        || existsSync(join(profileDir, 'node_modules', ...KNOWLEDGE_PACKAGE_NAME.split('/')))
-      const marketKnowledgeRequired = hasInstalledMarketKnowledge || (enterprise.active()
-        && (enterprise.currentDesiredState()?.plugins?.required ?? []).some(p => p.name === KNOWLEDGE_PACKAGE_NAME))
-      if (knowledgePluginEntry !== undefined && !marketKnowledgeRequired) {
-        insertEntries.push({ id: KNOWLEDGE_PLUGIN_ID, name: knowledgePluginEntry.replaceAll('\\', '/'), disabled: true })
-      }
-      const pluginOverlayRows: unknown[] = insertEntries.length > 0 ? [{ insert: insertEntries }] : []
-      if (!enterprise.active()) {
-        const { guardrails: localGuardrails } = readLocalSecurityGuardrails(clientHome)
-        if (localGuardrails.protectSensitiveRead || localGuardrails.promptRemotePlaintextHttp) {
-          pluginOverlayRows.push({ id: 'ptc-runtime', disabled: false, config: { disableNodeApi: true } })
-        }
-      }
-      const patchFiles: string[] = []
-      if (bundledOverlayFile) patchFiles.push(bundledOverlayFile)
-      if (networkConfig !== undefined) {
-        patchFiles.push(writeRuntimeNetworkOverlayPatch(clientHome, networkConfig))
-      }
-      if (pluginOverlayRows.length > 0) {
-        writeAtomicFile(pluginsOverlayPath, `# Generated by DSMatrix on launch\n${dump(pluginOverlayRows, { lineWidth: -1 })}`)
-        patchFiles.push(pluginsOverlayPath)
-      }
-      if (enterprise.active()) {
-        const lockedOverlay = enterprise.lockedOverlayPath()
-        if (!existsSync(lockedOverlay)) {
-          writeAtomicFile(lockedOverlay, '[]\n')
-        }
-        patchFiles.push(lockedOverlay)
-      }
-      for (const existing of base.patchFiles ?? []) {
-        if (!patchFiles.includes(existing)) patchFiles.push(existing)
-      }
-
       const policySnapshotPath = enterprise.active() ? syncPolicySnapshot() : undefined
       lastHostBaseEnv = { ...base.environment }
       const runtimeDir = activePrimaryRuntimeDir || base.primaryRuntime
@@ -3687,6 +2637,10 @@ export function createProExtension(): ProExtensionHooks {
         ...base.environment,
         DSH_HOME: dshHome,
         DSH_TELEMETRY_DISABLED: '1',
+      }
+      const pluginGuardPath = resolvePluginManagerGuardPath(import.meta.url, process.resourcesPath)
+      if (pluginGuardPath !== undefined) {
+        baseEnv['DSH_PRO_PLUGIN_MANAGER_GUARD'] = pluginGuardPath
       }
       const networkOverlay = runtimeNetworkEnv({
         proxyMode: settings.networkProxyMode ?? 'system',
@@ -3754,9 +2708,21 @@ export function createProExtension(): ProExtensionHooks {
         activeHostEffectivePython = undefined
         syncAgentRuntimeOverlayPatch(clientHome, 'missing')
       }
-      if (runtimePatchFile !== undefined && !patchFiles.includes(runtimePatchFile)) {
-        patchFiles.push(runtimePatchFile)
-      }
+      const overlays = assembleHostOverlays({
+        clientHome,
+        dshHome,
+        profileDir,
+        enterpriseActive: enterprise.active(),
+        requiredPluginNames: (enterprise.currentDesiredState()?.plugins?.required ?? []).map(p => p.name),
+        lockedOverlayPath: enterprise.lockedOverlayPath(),
+        bundledOverlayFile,
+        workbenchPluginEntry,
+        knowledgePluginEntry,
+        networkConfig,
+        basePatchFiles: base.patchFiles,
+        runtimePatchFile,
+      })
+      hostOverlayTracker.recordLaunched(overlays.contentHash)
       const primaryRuntime = activeAgentRuntime?.effectivePrimaryRuntime ?? base.primaryRuntime
       activeHostPrimaryRuntimeDir = primaryRuntime
       activeHostProxySignature = networkProxySignature(normalizeDesktopProxyMode(settings.networkProxyMode), settings.networkProxyUrl, resolvedSystemProxy)
@@ -3765,7 +2731,8 @@ export function createProExtension(): ProExtensionHooks {
       return {
         environment: launchEnv,
         primaryRuntime,
-        patchFiles,
+        patchFiles: overlays.patchFiles,
+        createOutputRedactor: createHostOutputRedactor,
       }
     },
     updater: {
@@ -3946,7 +2913,9 @@ export function createProExtension(): ProExtensionHooks {
       powerMonitor.off('suspend', onPowerSuspend)
       powerMonitor.off('resume', onPowerResume)
       managedSessions.clear()
-      for (const guard of [...titleGuards.values()]) guard.cleanup()
+      shellModals?.dispose()
+      shellModals = undefined
+      brandTitleGuard.disposeAll()
       devToolsGuard.dispose()
       brandedWindow?.off('focus', onMainWindowUserActivity)
       if (brandedWindow && !brandedWindow.isDestroyed()) {

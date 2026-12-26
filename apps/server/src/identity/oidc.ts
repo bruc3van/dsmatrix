@@ -70,6 +70,10 @@ export function createOidc(config: OidcConfig, fetchImpl: typeof fetch = fetch):
   return {
     id: 'oidc',
     label: { zh: config.label, en: config.label },
+    clearCache() {
+      metadata = undefined
+      jwks = undefined
+    },
     async authorizeUrl(input) {
       const url = new URL((await discover()).authorization_endpoint)
       url.searchParams.set('response_type', 'code')

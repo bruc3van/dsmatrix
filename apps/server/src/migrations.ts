@@ -639,6 +639,17 @@ const MIGRATIONS: Array<{ id: number; statements: string[] }> = [
       'CREATE INDEX IF NOT EXISTS kb_folders_space ON kb_folders (tenant_id, space_id)',
     ],
   },
+  {
+    id: 34,
+    statements: [
+      `CREATE TABLE IF NOT EXISTS used_device_proofs (
+        tenant_id TEXT NOT NULL,
+        proof_hash TEXT NOT NULL,
+        expires_at BIGINT NOT NULL,
+        PRIMARY KEY (tenant_id, proof_hash))`,
+      'CREATE INDEX IF NOT EXISTS used_device_proofs_exp ON used_device_proofs (expires_at)',
+    ],
+  },
 ]
 
 export async function migrate(db: Db): Promise<void> {
