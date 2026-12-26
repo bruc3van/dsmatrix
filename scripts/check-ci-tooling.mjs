@@ -245,11 +245,34 @@ for (const fallbackScope of [
   assert.equal(fallbackScope.run_desktop_package, true)
 }
 
-// Multi-commit shallow push where explicit `--base` SHA is missing locally must fail-safe to forceFull, never narrow to HEAD.
+// Multi-commit shallow push where explicit `--base` SHA is missing locally or is ZERO_SHA must fail-safe to forceFull, never narrow to HEAD.
 assert.deepEqual(
   readChangedFiles({ base: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef', head: 'HEAD', event: 'push' }),
   { files: [], forceFull: true },
 )
+assert.deepEqual(
+  readChangedFiles({ base: '0000000000000000000000000000000000000000', head: 'HEAD', event: 'push' }),
+  { files: [], forceFull: true },
+)
+assert.equal(
+  classifyChangedFiles(['.gitattributes']).docs_only,
+  false,
+  '.gitattributes changes affect skill manifest line endings and must not be treated as docs-only',
+)
+{
+  const attrCheck = spawnSync(
+    'git',
+    ['check-attr', 'text', 'eol', '--', 'apps/server/office-skills/x.sh', 'apps/server/preset-skills/y.sh', 'scripts/package-offline-server.sh'],
+    { cwd: ROOT_DIR, encoding: 'utf8' },
+  )
+  assert.equal(attrCheck.status, 0)
+  assert.match(attrCheck.stdout, /apps\/server\/office-skills\/x\.sh: text: unset/u)
+  assert.match(attrCheck.stdout, /apps\/server\/office-skills\/x\.sh: eol: unset/u)
+  assert.match(attrCheck.stdout, /apps\/server\/preset-skills\/y\.sh: text: unset/u)
+  assert.match(attrCheck.stdout, /apps\/server\/preset-skills\/y\.sh: eol: unset/u)
+  assert.match(attrCheck.stdout, /scripts\/package-offline-server\.sh: text: set/u)
+  assert.match(attrCheck.stdout, /scripts\/package-offline-server\.sh: eol: lf/u)
+}
 
 // 4. Verify Docker smoke CLI & port parser helpers.
 assert.deepEqual(parseDockerSmokeArgs([]), { image: '', timeoutMs: 30_000, keepImage: false })

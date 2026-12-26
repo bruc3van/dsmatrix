@@ -5,7 +5,7 @@
 
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -886,9 +886,30 @@ try {
       assert.equal(existsSync(join(fallbackWork, '.ledger.json')), false, 'legacy .ledger.json must be removed after migration')
       if (process.platform !== 'win32') {
         assert.equal(fallbackEngine.getPhysicalBytes(), fallbackBlob.length, 'physical bytes must deduplicate identical hardlinked blobs')
+        // Verify hardlinked workspace replacement/deletion never strips 0o444 from shared `.objects/<sha256>.bin`
+        const objFile = join(fallbackWork, '.objects', `${fallbackSha}.bin`)
+        assert.equal(lstatSync(objFile).mode & 0o222, 0, 'CAS object must remain read-only 0o444 after sync')
+        const aFile = join(fallbackWork, 'legacy-srv', 'copy1.txt')
+        rmSync(aFile, { force: true })
+        await fallbackEngine.syncNow()
+        assert.equal(lstatSync(objFile).mode & 0o222, 0, 'CAS object must stay 0o444 after workspace self-heal')
+        // Tamper with `.objects/<sha256>.bin` and workspace file -> !needsManifest self-heal must detect SHA-256 mismatch and re-download
+        chmodSync(objFile, 0o644)
+        writeFileSync(objFile, Buffer.alloc(fallbackBlob.length, 0x58))
+        chmodSync(objFile, 0o444)
+        rmSync(aFile, { force: true })
+        await fallbackEngine.syncNow()
+        assert.equal(readFileSync(aFile).equals(fallbackBlob), true, 'tampered CAS object must be rejected by SHA-256 verification and re-downloaded')
       }
+      // Verify synced local file reads prefix directly with synced=true without creating `.on-demand/` copy
+      const bigFilePath = join(fallbackWork, 'legacy-srv', 'copy1.txt')
+      const syncedRead = await fallbackEngine.readDocumentOnDemand({ spaceId: legacySpaceId, relPath: 'copy1.txt', maxChars: 300 })
+      assert.equal(syncedRead.synced, true)
+      assert.equal(syncedRead.localPath.endsWith('/legacy-srv/copy1.txt'), true)
+      assert.equal(existsSync(join(fallbackWork, '.on-demand')), false, 'reading synced file must not populate .on-demand cache')
+      assert.ok(existsSync(bigFilePath))
     } finally {
-      fallbackEngine.dispose()
+      await fallbackEngine.close()
     }
   } finally {
     await new Promise(resolveFn => legacyServer.close(resolveFn))
@@ -1190,6 +1211,19 @@ try {
               totalBytes: 256,
               syncedFiles: 1,
             },
+            {
+              id: 'sp-4',
+              slug: 'opt-cloud',
+              name: '云端可选库',
+              permission: 'read',
+              syncPolicy: 'optional',
+              subscribed: false,
+              allowContributions: false,
+              status: 'idle',
+              fileCount: 0,
+              totalBytes: 0,
+              syncedFiles: 0,
+            },
           ]
           const noiseEntries = Array.from({ length: 55 }, (_, idx) => ({
             kind: 'file',
@@ -1294,11 +1328,23 @@ try {
             searchFiles: async (q, limit = 50, spaceId) => {
               rpcCounts.searchFiles += 1
               const ql = q.toLowerCase()
-              const all = [...noiseEntries, ...tree['sp-1:'].filter(e => e.kind === 'file'), ...tree['sp-1:国标']]
+              const unsyncedCloudEntry = {
+                kind: 'file',
+                id: 'd-cloud-1',
+                spaceId: 'sp-4',
+                slug: 'opt-cloud',
+                relPath: 'handbook/cloud-guide.md',
+                absPath: '/kb/opt-cloud/handbook/cloud-guide.md',
+                name: 'cloud-guide.md',
+                sizeBytes: 512,
+                snippet: 'CloudOnlySearchToken excerpt',
+                synced: false,
+              }
+              const all = [...noiseEntries, ...tree['sp-1:'].filter(e => e.kind === 'file'), ...tree['sp-1:国标'], unsyncedCloudEntry]
               return {
                 ok: true,
                 value: all
-                  .filter(e => (!spaceId || e.spaceId === spaceId) && (e.name.toLowerCase().includes(ql) || e.relPath.toLowerCase().includes(ql)))
+                  .filter(e => (!spaceId || e.spaceId === spaceId) && (e.name.toLowerCase().includes(ql) || e.relPath.toLowerCase().includes(ql) || (e.snippet && e.snippet.toLowerCase().includes(ql))))
                   .slice(0, limit),
               }
             },
@@ -1587,6 +1633,18 @@ app.whenReady().then(() => {
       await rightbar.getByRole('tab', { name: '单文件授权' }).click()
       await rightbar.locator('[data-kb-panel-node="dir:sp-3:reports"]').waitFor()
       assert.equal(await rightbar.getByRole('button', { name: '上传文档' }).count(), 0, 'C5-2: single-file maintainPrefixes must not become default upload directory')
+
+      // Unsynced optional space (sp-4): inline search must render server hits with unsynced badge and NO Pin button
+      await rightbar.getByRole('tab', { name: '云端可选库' }).click()
+      await rightbar.getByText('该可选知识空间尚未同步到本地').waitFor()
+      await rightbar.getByRole('button', { name: '搜索文档' }).click()
+      await rightbar.getByRole('textbox', { name: '搜索文档…' }).fill('CloudOnlySearchToken')
+      const unsyncedRow = rightbar.locator('[data-kb-search-node="sp-4:handbook/cloud-guide.md"]')
+      await unsyncedRow.waitFor()
+      await unsyncedRow.locator('.dsh_kb_unsyncedBadge').waitFor()
+      assert.equal(await unsyncedRow.locator('.dsh_kb_rowActBtn').count(), 0, 'unsynced search hit must not render Pin or Delete buttons')
+      await rightbar.getByRole('button', { name: '清空搜索' }).click()
+      await rightbar.getByRole('button', { name: '搜索文档' }).click()
 
       // Open modal via SessionPanel bottom manage row, verify drag-out release does not close, then Escape closes
       await kbSection.locator('[data-kb-panel-manage]').getByRole('button', { name: '管理知识库引用' }).click()

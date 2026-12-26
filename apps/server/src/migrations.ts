@@ -655,14 +655,19 @@ const MIGRATIONS: readonly Migration[] = [
         expires_at BIGINT NOT NULL,
         PRIMARY KEY (tenant_id, proof_hash))`,
       'CREATE INDEX IF NOT EXISTS used_device_proofs_exp ON used_device_proofs (expires_at)',
+      'CREATE INDEX IF NOT EXISTS used_device_proofs_tenant_exp ON used_device_proofs (tenant_id, expires_at)',
     ],
   },
   {
     id: 35,
     statements: [
+      'ALTER TABLE kb_spaces ADD COLUMN min_incremental_revision BIGINT NOT NULL DEFAULT 1',
       'ALTER TABLE kb_documents ADD COLUMN change_revision BIGINT NOT NULL DEFAULT 1',
       'ALTER TABLE kb_folders ADD COLUMN change_revision BIGINT NOT NULL DEFAULT 1',
       'ALTER TABLE kb_folders ADD COLUMN deleted_at BIGINT',
+      'UPDATE kb_spaces SET min_incremental_revision = manifest_revision',
+      'UPDATE kb_documents SET change_revision = COALESCE((SELECT manifest_revision FROM kb_spaces s WHERE s.tenant_id = kb_documents.tenant_id AND s.id = kb_documents.space_id), 1)',
+      'UPDATE kb_folders SET change_revision = COALESCE((SELECT manifest_revision FROM kb_spaces s WHERE s.tenant_id = kb_folders.tenant_id AND s.id = kb_folders.space_id), 1)',
       'CREATE INDEX IF NOT EXISTS kb_documents_space_rev ON kb_documents (tenant_id, space_id, change_revision)',
       'CREATE INDEX IF NOT EXISTS kb_folders_space_rev ON kb_folders (tenant_id, space_id, change_revision)',
       `CREATE TABLE IF NOT EXISTS kb_document_search (
@@ -674,11 +679,12 @@ const MIGRATIONS: readonly Migration[] = [
         tags_text TEXT NOT NULL,
         summary_text TEXT NOT NULL,
         body_text TEXT NOT NULL,
+        indexed_sha256 TEXT NOT NULL DEFAULT '',
         updated_at BIGINT NOT NULL,
         PRIMARY KEY (tenant_id, document_id))`,
       'CREATE INDEX IF NOT EXISTS kb_document_search_space ON kb_document_search (tenant_id, space_id)',
-      `INSERT INTO kb_document_search (tenant_id, document_id, space_id, rel_path, title, tags_text, summary_text, body_text, updated_at)
-       SELECT tenant_id, id, space_id, rel_path, title, COALESCE(tags, ''), COALESCE(summary, ''), '', updated_at
+      `INSERT INTO kb_document_search (tenant_id, document_id, space_id, rel_path, title, tags_text, summary_text, body_text, indexed_sha256, updated_at)
+       SELECT tenant_id, id, space_id, rel_path, title, COALESCE(tags, ''), COALESCE(summary, ''), '', '', updated_at
        FROM kb_documents
        WHERE deleted_at IS NULL
        ON CONFLICT (tenant_id, document_id) DO NOTHING`,

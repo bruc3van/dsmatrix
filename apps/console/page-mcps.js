@@ -360,12 +360,16 @@ function mcpDialog(ctx, { item, preset, pasted, pastedUnsupported = false, exist
     cwd: srcConfig.cwd ?? '',
     enabled: srcConfig.enabled !== false,
     proxy: item !== undefined ? item.proxy === true : (preset?.proxy === true && ctx.me?.gateway === 'direct'),
-    identityHeaders: (item?.identityHeaders ?? preset?.identityHeaders ?? []).map(rule => ({
+    identityHeaders: (item !== undefined
+      ? (item.identityHeaders ?? [])
+      : (preset?.proxy === true && ctx.me?.gateway !== 'direct' ? [] : (preset?.identityHeaders ?? []))
+    ).map(rule => ({
       header: rule.header ?? '',
       value: rule.value ?? '',
       required: rule.required === true,
     })),
   }
+  const presetProxyDisabledByGateway = item === undefined && preset?.proxy === true && ctx.me?.gateway !== 'direct'
   const pristine = JSON.stringify(draft)
   let jsonText = ''
   let jsonError = ''
@@ -389,6 +393,7 @@ function mcpDialog(ctx, { item, preset, pasted, pastedUnsupported = false, exist
       let idInput = null
       let urlInput = null
       let cmdInput = null
+      let identityRowInputs = []
       let lastTemplateInput = null
       let jsonInputEl = null
       let jsonApplyBtn = null
@@ -464,18 +469,23 @@ function mcpDialog(ctx, { item, preset, pasted, pastedUnsupported = false, exist
         const identityHeaders = []
         if (draft.transport === 'streamable-http' && draft.proxy) {
           let ruleErr = ''
-          for (const rule of draft.identityHeaders) {
+          let offendingInput = null
+          for (let i = 0; i < draft.identityHeaders.length; i += 1) {
+            const rule = draft.identityHeaders[i]
             const header = rule.header.trim()
             const value = rule.value.trim()
             if (header === '' && value === '') continue
-            if (!/^[A-Za-z][A-Za-z0-9-]{0,63}$/.test(header) || value === '') {
+            const badHeader = !/^[A-Za-z][A-Za-z0-9-]{0,63}$/.test(header)
+            if (badHeader || value === '') {
               ruleErr = t('请填写有效的 Header 名称（字母开头，仅含字母、数字和连字符）与值模板')
+              const rowRef = identityRowInputs[i]
+              offendingInput = badHeader ? rowRef?.headerInput : rowRef?.valueInput
               break
             }
             identityHeaders.push({ header, value, ...rule.required && { required: true } })
           }
           identityError.textContent = ruleErr
-          if (ruleErr !== '') firstInvalid ??= identityError
+          if (ruleErr !== '') firstInvalid ??= offendingInput ?? identityError
         }
         if (firstInvalid) { firstInvalid.focus?.(); return }
         if (creating && existingIds?.has(id)) {
@@ -523,6 +533,7 @@ function mcpDialog(ctx, { item, preset, pasted, pastedUnsupported = false, exist
         idInput = h('input', { value: draft.id, class: 'mono', disabled: !creating, placeholder: 'context7', oninput: (e) => { draft.id = e.target.value; setFieldError(idInput, idError, '') } })
         urlInput = h('input', { value: draft.url, class: 'mono', placeholder: 'https://mcp.example.com/mcp', oninput: (e) => { draft.url = e.target.value; setFieldError(urlInput, urlError, '') } })
         cmdInput = h('input', { value: draft.command, class: 'mono', placeholder: 'npx', oninput: (e) => { draft.command = e.target.value; setFieldError(cmdInput, cmdError, '') } })
+        identityRowInputs = []
         const insertVar = (token) => {
           identityError.textContent = ''
           if (draft.identityHeaders.length === 0) {
@@ -572,6 +583,7 @@ function mcpDialog(ctx, { item, preset, pasted, pastedUnsupported = false, exist
             h('div', { class: 'mcp-json-actions' }, jsonApplyBtn),
             jsonFeedbackHost),
           showTopFeedback && jsonFeedbackHost,
+          presetProxyDisabledByGateway && callout('warn', t('当前服务端未开启内置托管模式（DSMATRIX_GATEWAY=direct），已自动关闭该预设的服务端代理与身份头透传')),
           h('div', { class: 'field-row' },
             field(t('名称'), h('input', { value: draft.title, placeholder: 'Context7', oninput: (e) => { draft.title = e.target.value } })),
             field('MCP ID', idInput, creating ? t('字母、数字、下划线或连字符，创建后不可修改') : null, idError)),
@@ -592,20 +604,25 @@ function mcpDialog(ctx, { item, preset, pasted, pastedUnsupported = false, exist
                 h('div', { class: 'check-desc' }, t('开启后，真实地址与密钥仅保存在服务端，客户端改由服务端转发请求，并支持权限校验、调用限额与用量统计')))),
             ctx.me.gateway !== 'direct' ? t('仅内置托管模式（DSMATRIX_GATEWAY=direct）支持 MCP 服务端代理') : null),
             draft.proxy && field(t('透传员工身份头（服务端注入，防篡改）'), h('div', {},
-              ...draft.identityHeaders.map((rule, index) => h('div', { class: 'field-row mcp-identity-row' },
-                h('input', {
+              ...draft.identityHeaders.map((rule, index) => {
+                const headerInput = h('input', {
                   class: 'mono', value: rule.header, placeholder: 'X-Employee-Id',
                   oninput: (e) => { rule.header = e.target.value; identityError.textContent = '' },
-                }),
-                h('input', {
+                })
+                const valueInput = h('input', {
                   class: 'mono', value: rule.value, placeholder: '{{user.attr.employee_id}}',
                   onfocus: () => { lastTemplateInput = index },
                   oninput: (e) => { rule.value = e.target.value; lastTemplateInput = index; identityError.textContent = '' },
-                }),
-                h('label', { class: 'title-line mcp-required-toggle' },
-                  h('input', { type: 'checkbox', checked: rule.required, onchange: (e) => { rule.required = e.target.checked } }),
-                  t('必填')),
-                button(t('删除'), { kind: 'small ghost', onclick: () => { draft.identityHeaders.splice(index, 1); draw() } }))),
+                })
+                identityRowInputs[index] = { headerInput, valueInput }
+                return h('div', { class: 'field-row mcp-identity-row' },
+                  headerInput,
+                  valueInput,
+                  h('label', { class: 'title-line mcp-required-toggle' },
+                    h('input', { type: 'checkbox', checked: rule.required, onchange: (e) => { rule.required = e.target.checked } }),
+                    t('必填')),
+                  button(t('删除'), { kind: 'small ghost', onclick: () => { draft.identityHeaders.splice(index, 1); draw() } }))
+              }),
               h('div', { class: 'title-line mcp-identity-actions' },
                 button(t('添加身份头'), { kind: 'small', iconName: 'plus', onclick: () => {
                   draft.identityHeaders.push(draft.identityHeaders.length === 0 ? { header: 'X-Employee-Id', value: '{{user.attr.employee_id}}', required: true } : { header: '', value: '', required: false })

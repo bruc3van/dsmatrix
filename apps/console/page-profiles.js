@@ -687,8 +687,7 @@ export async function renderDetail(ctx, id, tab = 'config') {
             button(t('编辑名称'), { iconName: 'edit', onclick: () => renameDialog(draft, () => {
               const h1 = head.querySelector('h1')
               if (h1) h1.textContent = draft.name
-              const crumbHere = document.querySelector('.crumbs .here')
-              if (crumbHere) crumbHere.textContent = draft.name
+              ctx.setCrumbs([{ label: t('场景包'), href: '#/profiles' }, { label: draft.name }])
               changed()
             }) }),
             button(t('归档'), { kind: 'ghost', onclick: () => archiveProfile() }),

@@ -442,8 +442,8 @@ index cf03e38c36..59bd614738 100644
 +}): () => readonly string[] {
 +  if (process.platform === 'linux' && process.env.APPIMAGE && process.env.DSMATRIX_APPARMOR_EXEMPT !== '1' && !existsSync('/etc/apparmor.d/dsmatrix-appimage')) {
 +    try {
-+      if (readFileSync('/proc/sys/kernel/apparmor_restrict_unprivileged_userns', 'utf8').trim() === '1' && !application.commandLine?.hasSwitch('no-sandbox')) {
-+        application.commandLine?.appendSwitch('no-sandbox')
++      if (readFileSync('/proc/sys/kernel/apparmor_restrict_unprivileged_userns', 'utf8').trim() === '1') {
++        if (!application.commandLine?.hasSwitch('no-sandbox')) application.commandLine?.appendSwitch('no-sandbox')
 +        process.env.DSMATRIX_LINUX_SANDBOX_FALLBACK = 'appimage-userns'
 +      }
 +    } catch { /* non-AppArmor kernel */ }

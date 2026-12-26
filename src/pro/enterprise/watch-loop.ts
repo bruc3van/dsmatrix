@@ -16,6 +16,7 @@ export interface WatchLoopRunner {
 
 export function createWatchLoopRunner(deps: {
   readonly isStopped: () => boolean
+  readonly isRetired?: () => boolean
   readonly getServerSession: () => ServerSession | undefined
   readonly getCachedRevision: () => number | undefined
   readonly isOffline: () => boolean
@@ -47,6 +48,8 @@ export function createWatchLoopRunner(deps: {
     })
   }
 
+  const isDone = (): boolean => deps.isStopped() || deps.isRetired?.() === true
+
   return {
     abort() {
       watchAbort?.abort()
@@ -56,7 +59,7 @@ export function createWatchLoopRunner(deps: {
       let failures = 0
       let fastReturns = 0
       const minIntervalMs = deps.watchMinIntervalMs ?? 1_000
-      while (!deps.isStopped()) {
+      while (!isDone()) {
         const current = deps.getServerSession()
         const revision = deps.getCachedRevision()
         if (current !== undefined && !current.isSignedIn()) {
@@ -72,12 +75,12 @@ export function createWatchLoopRunner(deps: {
         const startedAt = Date.now()
         try {
           const answer = await current.watch(revision, watchAbort.signal)
-          if (deps.isStopped()) return
+          if (isDone()) return
           const elapsedMs = Date.now() - startedAt
           let appliedUpdate = false
           if (wasOffline || answer.changed) {
             const outcome = await tick()
-            if (deps.isStopped()) return
+            if (isDone()) return
             if (outcome === 'failed') {
               failures += 1
               const base = deps.offlineRetryBaseMs ?? DEFAULT_OFFLINE_RETRY_BASE_MS
@@ -109,7 +112,7 @@ export function createWatchLoopRunner(deps: {
             await abortableSleep(waitMs, watchAbort.signal)
           }
         } catch (error) {
-          if (deps.isStopped() || (error instanceof SessionError && error.kind === 'cancelled')) return
+          if (isDone() || (error instanceof SessionError && error.kind === 'cancelled')) return
           failures += 1
           fastReturns = 0
           if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required' || (error.code === 'clock_skew' && !deps.hasUsableServerCache()))) {

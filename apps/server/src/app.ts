@@ -245,7 +245,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
   }
 
-  const revisionNotifier = createRevisionNotifier(db, config.databaseUrl)
+  const revisionNotifier = createRevisionNotifier(db, config.databaseUrl, config.tenant.id)
   const store = createStore(
     db,
     config.tenant.id,
@@ -418,6 +418,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     ...config.retention,
     tempDirs: [clientReleases.dir(), runtimePacks.dir()],
     runKnowledgeRetention: (now) => knowledgeStore.runRetention(now).then(() => undefined),
+    backfillKnowledgeSearch: () => knowledgeStore.backfillSearchIndexBatch(50).then(() => undefined),
   })
   let directory: DirectorySync | undefined = initialIdentity.directory === undefined ? undefined
     : createDirectorySync({
@@ -5573,7 +5574,11 @@ export async function createApp(options: AppOptions): Promise<App> {
 
   router.get(API.knowledgeSearch, async (ctx) => {
     const { person } = await authenticateKnowledgeToken(ctx, false)
-    const query = (ctx.url.searchParams.get('q') ?? '').trim()
+    const rawQuery = ctx.url.searchParams.get('q') ?? ''
+    if (rawQuery.includes('\0')) {
+      throw new HttpError(400, 'invalid_query', 'search query contains invalid NUL byte')
+    }
+    const query = rawQuery.trim().slice(0, 256)
     const spaceId = ctx.url.searchParams.get('spaceId') ?? undefined
     const pathPrefix = ctx.url.searchParams.get('pathPrefix') ?? undefined
     const rawLimit = ctx.url.searchParams.get('limit')

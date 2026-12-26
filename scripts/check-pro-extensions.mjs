@@ -763,13 +763,13 @@ try {
   assert.equal(metadataOnlyOverlay.appId, 'app.dsmatrix.desktop', 'metadata-only overlay evaluation must succeed without packaging artifacts')
   assert.ok(overlayApplied.deb.fpm.some((rule) => rule.includes('linux-package-type=/opt/DSMatrix/resources/package-type')))
   assert.ok(
-    overlayApplied.deb.fpm.some((rule) => rule.includes('dsmatrix-deb.apparmor=/opt/DSMatrix/resources/apparmor-profile')),
-    'deb.fpm must stage apparmor-profile in resources for deb-after-install.sh ABI check',
+    typeof overlayApplied.deb.appArmorProfile === 'string' && overlayApplied.deb.appArmorProfile.endsWith('dsmatrix-deb.apparmor'),
+    'deb.appArmorProfile must stage dsmatrix-deb.apparmor into resources/apparmor-profile without being shadowed by electron-builder defaults',
   )
   assert.equal(
-    overlayApplied.deb.fpm.some((rule) => rule.includes('/etc/apparmor.d/')),
+    overlayApplied.deb.fpm.some((rule) => rule.includes('/opt/DSMatrix/resources/apparmor-profile') || rule.includes('/etc/apparmor.d/')),
     false,
-    'deb.fpm must not write directly to /etc/apparmor.d/',
+    'deb.fpm must not duplicate resources/apparmor-profile or write directly to /etc/apparmor.d/',
   )
   assert.ok(Array.isArray(overlayApplied.deb.depends) && overlayApplied.deb.depends.includes('libsecret-1-0') && overlayApplied.deb.depends.includes('apparmor'))
   assert.deepEqual(overlayApplied.appImage.executableArgs, [])
@@ -2429,7 +2429,7 @@ try {
   ].join('\n')
   assert.match(
     extSource,
-    /PRO_IPC\.shellEnterpriseConnect[\s\S]{0,1200}nextReadiness\.reasonCode === 'cancelled'[\s\S]{0,200}return \{ ok: false, cancelled: true \}/,
+    /PRO_IPC\.shellEnterpriseConnect[\s\S]{0,1600}nextReadiness\.reasonCode === 'cancelled'[\s\S]{0,200}return \{ ok: false, cancelled: true \}/,
     'cancelling locked-server prepare() must preserve prior reasonCode (e.g. clock_skew) without reloading modal',
   )
   assert.ok(extSource.includes('useContentSize: true') && extSource.includes('win.setContentSize('), 'shell modals must use content sizing and resize on route reload')
@@ -3114,6 +3114,11 @@ run().catch((err) => {
       true,
       'deb-after-install.sh must strip chrome-sandbox SUID only after AppArmor profile successfully loads',
     )
+    assert.equal(
+      debHookSrc.includes('if [ "$apparmor_loaded" -eq 0 ] && [ -f \'/opt/DSMatrix/chrome-sandbox\' ]; then\n    chown root:root \'/opt/DSMatrix/chrome-sandbox\'\n    chmod 4755 \'/opt/DSMatrix/chrome-sandbox\''),
+      true,
+      'deb-after-install.sh must restore root:root 4755 SUID fallback when AppArmor profile is not loaded',
+    )
     const linesBeforeParser = debHookSrc.split('apparmor_parser --replace')[0] ?? ''
     assert.equal(linesBeforeParser.includes('chmod 0755'), false, 'deb-after-install.sh must not unconditionally chmod 0755 chrome-sandbox')
 
@@ -3207,8 +3212,58 @@ run().catch((err) => {
     }
     const emptyTokenRedactor = redactorMod.createHostOutputRedactor()
     assert.equal(emptyTokenRedactor.write('?token=&next=1') + emptyTokenRedactor.end(), '?token=&next=1')
+    const anchorRedactor = redactorMod.createHostOutputRedactor()
+    assert.equal(anchorRedactor.write('foo?t') + anchorRedactor.write('ext=1') + anchorRedactor.end(), 'foo?text=1')
 
-    // Batch B2: verify main-process createBrandTitleGuard rewrites page-title-updated and cleans up on closed.
+    // Hardening regressions: non-localhost file:// rejection, non-64-hex HMAC key rejection, and watch-loop isRetired exit
+    const ipcValMod = await import(pathToFileURL(join(ROOT_DIR, 'src', 'pro', 'ipc-validation.ts')).href)
+    assert.equal(
+      ipcValMod.isAllowedModalNavigationUrl('file://evil.example/tmp/onboarding.html', 'file:///tmp/onboarding.html'),
+      false,
+      'non-localhost file:// host must be rejected by normalizeModalRouteUrl',
+    )
+    assert.equal(
+      ipcValMod.isAllowedModalNavigationUrl('file://localhost/tmp/onboarding.html', 'file:///tmp/onboarding.html'),
+      true,
+      'file://localhost/ must normalize cleanly',
+    )
+
+    const guardMod = await import(pathToFileURL(join(ROOT_DIR, 'src', 'pro', 'enterprise', 'plugin-manager-guard.ts')).href)
+    const badKeyPolicyPath = join(scratch, 'bad-key-policy.json')
+    writeFileSync(badKeyPolicyPath, JSON.stringify({ available: true, blocked: [], required: [], lockedIds: [], hmac: 'a'.repeat(64) }))
+    const prevPolicyEnv = process.env[guardMod.DESKTOP_PLUGIN_POLICY_ENV]
+    const prevKeyEnv = process.env[guardMod.DESKTOP_PLUGIN_POLICY_KEY_ENV]
+    try {
+      process.env[guardMod.DESKTOP_PLUGIN_POLICY_ENV] = badKeyPolicyPath
+      process.env[guardMod.DESKTOP_PLUGIN_POLICY_KEY_ENV] = 'not-64-hex-key'
+      const badPolicy = guardMod.readDesktopPluginPolicy({ policy: { available: false, blocked: new Set(), required: new Set(), lockedIds: new Set() } })
+      assert.equal(badPolicy?.available, false, 'non-64-hex HMAC key must fail-closed')
+    } finally {
+      if (prevPolicyEnv === undefined) Reflect.deleteProperty(process.env, guardMod.DESKTOP_PLUGIN_POLICY_ENV)
+      else process.env[guardMod.DESKTOP_PLUGIN_POLICY_ENV] = prevPolicyEnv
+      if (prevKeyEnv === undefined) Reflect.deleteProperty(process.env, guardMod.DESKTOP_PLUGIN_POLICY_KEY_ENV)
+      else process.env[guardMod.DESKTOP_PLUGIN_POLICY_KEY_ENV] = prevKeyEnv
+    }
+
+    const watchMod = await import(pathToFileURL(join(ROOT_DIR, 'src', 'pro', 'enterprise', 'watch-loop.ts')).href)
+    let watchCalls = 0
+    const retiredRunner = watchMod.createWatchLoopRunner({
+      isStopped: () => false,
+      isRetired: () => true,
+      getServerSession: () => ({ isSignedIn: () => true, watch: async () => { watchCalls += 1; return { changed: false } } }),
+      getCachedRevision: () => 1,
+      isOffline: () => false,
+      hasUsableServerCache: () => true,
+      triggerMissingSession: async () => {},
+      onBackOnline: () => {},
+      onWentOffline: () => {},
+      onChecked: () => {},
+      uploadDenials: async () => {},
+    })
+    await retiredRunner.run(async () => 'unchanged', async () => {})
+    assert.equal(watchCalls, 0, 'watch loop must exit immediately when isRetired() is true')
+
+    // Batch B2: verify main-process createBrandTitleGuard tracks per-window lastAppliedBrandName independently.
     const ipcMod = await bundleAndImport('src/pro/ipc-handlers.ts', 'ipc-handlers-brand-guard', {
       external: [],
       plugins: [{
@@ -3224,12 +3279,10 @@ run().catch((err) => {
     })
     const { rewriteBrandTitle } = await import(pathToFileURL(join(ROOT_DIR, 'src', 'workbench-plugin', 'client', 'shared', 'brand-title.ts')).href)
     let activeBrand = 'Acme AI'
-    let lastBrand
     const guard = ipcMod.createBrandTitleGuard({
-      applyBrandTitle: (raw) => {
-        const res = rewriteBrandTitle(raw, activeBrand, lastBrand)
-        if (res.matched) lastBrand = activeBrand
-        return res.title
+      applyBrandTitle: (raw, prevBrand) => {
+        const res = rewriteBrandTitle(raw, activeBrand, prevBrand)
+        return { title: res.title, matched: res.matched, brandName: activeBrand }
       },
     })
     const winEmitter = new EventEmitter()
@@ -3244,8 +3297,22 @@ run().catch((err) => {
       off: (ev, fn) => winEmitter.off(ev, fn),
       webContents: { on: (ev, fn) => wcEmitter.on(ev, fn), off: (ev, fn) => wcEmitter.off(ev, fn) },
     }
+    const winEmitter2 = new EventEmitter()
+    const wcEmitter2 = new EventEmitter()
+    let winTitle2 = '工作区 2 — DeepSeek Harness'
+    const fakeWin2 = {
+      isDestroyed: () => false,
+      getTitle: () => winTitle2,
+      setTitle: (t) => { winTitle2 = t },
+      on: (ev, fn) => winEmitter2.on(ev, fn),
+      once: (ev, fn) => winEmitter2.once(ev, fn),
+      off: (ev, fn) => winEmitter2.off(ev, fn),
+      webContents: { on: (ev, fn) => wcEmitter2.on(ev, fn), off: (ev, fn) => wcEmitter2.off(ev, fn) },
+    }
     guard.attach(fakeWin)
+    guard.attach(fakeWin2)
     assert.equal(winTitle, '工作区 — Acme AI')
+    assert.equal(winTitle2, '工作区 2 — Acme AI')
     let prevented = false
     winEmitter.emit('page-title-updated', { preventDefault: () => { prevented = true } }, 'DeepSeek Harness')
     assert.equal(prevented, true)
@@ -3253,7 +3320,9 @@ run().catch((err) => {
     activeBrand = 'DeepSeek Harness Enterprise'
     guard.refreshAll()
     assert.equal(winTitle, 'DeepSeek Harness Enterprise')
+    assert.equal(winTitle2, '工作区 2 — DeepSeek Harness Enterprise')
     winEmitter.emit('closed')
+    winEmitter2.emit('closed')
     assert.equal(winEmitter.listenerCount('page-title-updated'), 0)
   }
 

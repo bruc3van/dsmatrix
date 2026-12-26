@@ -299,7 +299,9 @@ export function isPublicExampleSecret(secretValue: string, context?: PublicExamp
 
 const TEMPLATE_INTERPOLATION_RE = /^\$\{[^}]+\}$|^\{\{[^}]+\}\}$|^<[^<>]+>$|^%[A-Za-z0-9_]+%$|^\$[A-Za-z_][A-Za-z0-9_]*$|^[A-Z][A-Z0-9_]{5,}$/u
 const BASE64_DATA_URI_PREFIX_RE = /^data:([^;,\s]+)((?:;[^;,\s]+)*);base64,([\s\S]*)$/iu
-const INLINE_BINARY_DATA_URL_RE = /data:(?:image|audio|video)\/[a-z0-9.+-]+(?:;[^;,\s]+)*;base64,[A-Za-z0-9+/=]{64,}(?:\r?\n[A-Za-z0-9+/=]+)*|data:application\/(?:pdf|zip|x-zip-compressed|msword|vnd\.ms-[a-z0-9.+-]+|vnd\.openxmlformats-officedocument\.[a-z0-9.+-]+)(?:;[^;,\s]+)*;base64,[A-Za-z0-9+/=]{64,}(?:\r?\n[A-Za-z0-9+/=]+)*/giu
+const STRICT_BASE64_COMPACT_RE = /^[A-Za-z0-9+/]+={0,2}$/u
+const HORIZONTAL_WHITESPACE_RE = /[ \t\f\v]/u
+const INLINE_BINARY_DATA_URL_RE = /data:(?:image\/(?!svg\+xml(?:[;,\s]|$))[a-z0-9.+-]+|(?:audio|video)\/[a-z0-9.+-]+)(?:;[^;,\s]+)*;base64,[A-Za-z0-9+/=]{64,}|data:application\/(?:pdf|zip|x-zip-compressed|msword|vnd\.ms-[a-z0-9.+-]+|vnd\.openxmlformats-officedocument\.[a-z0-9.+-]+)(?:;[^;,\s]+)*;base64,[A-Za-z0-9+/=]{64,}/giu
 const SIMPLE_SEQ_SAMPLES = ['0123456789', '9876543210', 'abcdefghijklmnopqrstuvwxyz', 'zyxwvutsrqponmlkjihgfedcba', 'qwertyuiopasdfghjklzxcvbnm']
 const COMMON_NON_SECRETS = new Set(['password', 'password123', 'passw0rd', 'changeme', '12345678', '123456789', '1234567890', 'qwertyui', 'abcdefgh', 'your_password', 'secret_key', 'undefined', 'null'])
 
@@ -310,8 +312,15 @@ export interface ParsedBase64DataUri {
   prefix: string
 }
 
+export function isStrictBase64Payload(value: string): boolean {
+  if (value.length === 0 || HORIZONTAL_WHITESPACE_RE.test(value)) return false
+  const compact = value.replace(/[\r\n]/gu, '')
+  if (compact.length < 4 || compact.length % 4 === 1) return false
+  return STRICT_BASE64_COMPACT_RE.test(compact)
+}
+
 export function parseBase64DataUri(value: string): ParsedBase64DataUri | null {
-  if (!value.startsWith('data:') && !value.startsWith('DATA:')) return null
+  if (!/^data:/iu.test(value)) return null
   const match = BASE64_DATA_URI_PREFIX_RE.exec(value)
   if (match === null || match[1] === undefined || match[3] === undefined) return null
   const rawMime = match[1]
@@ -351,6 +360,7 @@ export function isTextDataUriMime(mime: string): boolean {
 
 export function isBinaryAttachmentMime(mime: string): boolean {
   const m = mime.trim().toLowerCase()
+  if (m === 'image/svg+xml' || m.endsWith('+xml') || m.endsWith('+json')) return false
   if (m.startsWith('image/') || m.startsWith('audio/') || m.startsWith('video/')) return true
   if (
     m === 'application/pdf'

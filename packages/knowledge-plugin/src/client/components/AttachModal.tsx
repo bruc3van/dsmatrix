@@ -329,7 +329,7 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
       void remote.searchFiles(trimmed, 50, undefined).then((res) => {
         if (seq !== searchSeqRef.current) return
         if (res.ok) {
-          setSearchResults(res.value.filter(entry => spaceByIdRef.current.has(entry.spaceId)))
+          setSearchResults(res.value.filter(entry => entry.synced !== false && spaceByIdRef.current.has(entry.spaceId)))
         } else {
           setSearchResults([])
         }

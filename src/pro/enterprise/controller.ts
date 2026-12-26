@@ -429,6 +429,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   })
   const watchRunner = createWatchLoopRunner({
     isStopped: () => stopped,
+    isRetired: () => isRetiredOrRetiring(),
     getServerSession: () => serverSession(),
     getCachedRevision: () => readCache()?.state.revision,
     isOffline: () => offlineBackoff.isOffline(),
@@ -523,6 +524,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     if (callback === undefined || source.kind !== 'server' || !active()) return Promise.resolve()
     const enrollment = source.enrollment
     return retireOnce(async () => {
+      watchRunner.abort()
       if (error.kind === 'device-revoked') {
         await wipe('the server revoked this device', { reason: error.message, kind: 'retired', ...error.code !== undefined && { code: error.code } })
         callback({ kind: 'blocked', title: zh('此设备已停用', 'This device was retired'), reason: error.message })
@@ -549,6 +551,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     const reason = notice?.reason ?? fallbackReason ?? zh('登录状态已失效，请重新登录。', 'Your sign-in is no longer valid. Sign in again.')
     const reasonCode = notice?.code
     return retireOnce(async () => {
+      watchRunner.abort()
       if (notice?.kind === 'retired') {
         callback({ kind: 'blocked', title: zh('此设备已停用', 'This device was retired'), reason })
         return

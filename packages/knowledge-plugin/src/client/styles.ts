@@ -754,12 +754,13 @@ const CSS = `
   flex: 0 0 auto;
   height: 18px;
   padding: 0 6px;
-  border-radius: var(--dsw-radius-xs);
-  background: var(--dsw-alias-bg-layer-2);
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--dsw-alias-bg-module-platform);
   color: var(--dsw-alias-label-secondary);
   font-size: 11px;
-  line-height: 16px;
-  font-weight: 400;
+  line-height: 14px;
+  font-weight: 500;
 }
 .dsh_kb_skelList {
   display: flex;

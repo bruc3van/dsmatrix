@@ -414,7 +414,7 @@ export async function verifyPackagedDesktopWindowBoot({ electronBin, target }) {
       if (!onboardingCompleted) {
         const onboardingWin = electronApp
           .windows()
-          .find((candidate) => !candidate.isClosed() && candidate.url().endsWith('/onboarding.html'))
+          .find((candidate) => !candidate.isClosed() && /\/onboarding(?:-[0-9a-f]+)?\.html$/u.test(candidate.url()))
         if (onboardingWin) {
           const ignoreTargetClosed = (err) => {
             if (!/Target page, context or browser has been closed/u.test(String(err?.message ?? err))) {

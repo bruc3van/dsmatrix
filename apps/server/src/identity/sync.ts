@@ -15,6 +15,7 @@
 
 import { newId } from '../crypto.ts'
 import { leaderLockId, type Db } from '../db.ts'
+import { HttpError } from '../http.ts'
 import type { Store } from '../store.ts'
 import type { DirectoryConnector, DirectoryDepartment, DirectorySnapshot, DirectoryUser } from './types.ts'
 
@@ -90,6 +91,7 @@ export function createDirectorySync(options: DirectorySyncOptions) {
   const source = connector.source
   const tenantId = store.tenantId
   let running: Promise<SyncRun> | undefined
+  let scheduledInFlight: Promise<unknown> | undefined
   let timer: ReturnType<typeof setInterval> | undefined
   let starter: ReturnType<typeof setTimeout> | undefined
 
@@ -274,39 +276,74 @@ export function createDirectorySync(options: DirectorySyncOptions) {
     return plan(await connector.fetch())
   }
 
-  /** One run at a time; a request made during a run gets that run's result. */
+  const syncLockId = leaderLockId(tenantId, 'directory-sync')
+  let interruptedCleaned = false
+
+  async function executeRun(input: { trigger: string; force?: boolean; actor?: string }): Promise<SyncRun> {
+    const current: SyncRun = { id: newId('dsr'), source, trigger: input.trigger, startedAt: Date.now(), finishedAt: null, status: 'running', summary: {}, error: null }
+    await db.run('INSERT INTO directory_runs (id, tenant_id, source, trigger, started_at, status) VALUES ($1, $2, $3, $4, $5, $6)', [current.id, tenantId, source, input.trigger, current.startedAt, 'running'])
+    try {
+      const planned = await plan(await connector.fetch())
+      current.summary = summary(planned)
+      if (planned.removesLastAdmin) current.summary['removesLastAdmin'] = 1
+      if (planned.blocked !== null && input.force !== true) {
+        current.status = 'blocked'
+        current.summary = { ...current.summary, limit: planned.blocked.limit, managedActive: planned.blocked.managedActive }
+      } else if (changes(planned) === 0) {
+        current.status = 'unchanged'
+      } else {
+        await apply(planned)
+        current.status = 'applied'
+      }
+    } catch (error) {
+      current.status = 'failed'
+      current.error = error instanceof Error ? error.message.slice(0, 1000) : String(error)
+    }
+    current.finishedAt = Date.now()
+    await record(current)
+    if (current.status !== 'unchanged') {
+      await store.audit({
+        actorType: input.actor === undefined ? 'system' : 'admin', ...input.actor !== undefined && { actorId: input.actor },
+        action: 'directory.sync.' + current.status, target: source, detail: { ...current.summary, trigger: input.trigger, ...input.force === true && { forced: true }, ...current.error !== null && { error: current.error.slice(0, 200) } },
+      })
+    }
+    return current
+  }
+
+  /** One run at a time across replicas; a request made during a local run shares that run's result. */
   function run(input: { trigger: string; force?: boolean; actor?: string }): Promise<SyncRun> {
-    running ??= (async () => {
-      const current: SyncRun = { id: newId('dsr'), source, trigger: input.trigger, startedAt: Date.now(), finishedAt: null, status: 'running', summary: {}, error: null }
-      await db.run('INSERT INTO directory_runs (id, tenant_id, source, trigger, started_at, status) VALUES ($1, $2, $3, $4, $5, $6)', [current.id, tenantId, source, input.trigger, current.startedAt, 'running'])
-      try {
-        const planned = await plan(await connector.fetch())
-        current.summary = summary(planned)
-        if (planned.removesLastAdmin) current.summary['removesLastAdmin'] = 1
-        if (planned.blocked !== null && input.force !== true) {
-          current.status = 'blocked'
-          current.summary = { ...current.summary, limit: planned.blocked.limit, managedActive: planned.blocked.managedActive }
-        } else if (changes(planned) === 0) {
-          current.status = 'unchanged'
-        } else {
-          await apply(planned)
-          current.status = 'applied'
+    if (running !== undefined) return running
+    const task = (async (): Promise<SyncRun> => {
+      if (db.withLeaderLock === undefined) {
+        return executeRun(input)
+      }
+      let result: SyncRun | undefined
+      const acquired = await db.withLeaderLock(syncLockId, async () => {
+        result = await executeRun(input)
+      })
+      if (acquired && result !== undefined) return result
+      const active = await db.get<{ id: string; source: string; trigger: string; started_at: number; finished_at: number | null; status: SyncRun['status']; summary: string | null; error: string | null }>(
+        "SELECT id, source, trigger, started_at, finished_at, status, summary, error FROM directory_runs WHERE tenant_id = $1 AND status = 'running' ORDER BY started_at DESC LIMIT 1",
+        [tenantId],
+      )
+      if (active !== undefined) {
+        return {
+          id: active.id,
+          source: active.source,
+          trigger: active.trigger,
+          startedAt: active.started_at,
+          finishedAt: active.finished_at,
+          status: active.status,
+          summary: active.summary === null ? {} : JSON.parse(active.summary) as Record<string, number>,
+          error: active.error,
         }
-      } catch (error) {
-        current.status = 'failed'
-        current.error = error instanceof Error ? error.message.slice(0, 1000) : String(error)
       }
-      current.finishedAt = Date.now()
-      await record(current)
-      if (current.status !== 'unchanged') {
-        await store.audit({
-          actorType: input.actor === undefined ? 'system' : 'admin', ...input.actor !== undefined && { actorId: input.actor },
-          action: 'directory.sync.' + current.status, target: source, detail: { ...current.summary, trigger: input.trigger, ...input.force === true && { forced: true }, ...current.error !== null && { error: current.error.slice(0, 200) } },
-        })
-      }
-      return current
-    })().finally(() => { running = undefined })
-    return running
+      throw new HttpError(409, 'sync_already_running', 'directory sync is already running on another instance')
+    })().finally(() => {
+      if (running === task) running = undefined
+    })
+    running = task
+    return task
   }
 
   async function runs(limit = 20): Promise<SyncRun[]> {
@@ -315,10 +352,8 @@ export function createDirectorySync(options: DirectorySyncOptions) {
     return rows.map(row => ({ id: row.id, source: row.source, trigger: row.trigger, startedAt: row.started_at, finishedAt: row.finished_at, status: row.status, summary: row.summary === null ? {} : JSON.parse(row.summary) as Record<string, number>, error: row.error }))
   }
 
-  const syncLockId = leaderLockId(tenantId, 'directory-sync')
-  let interruptedCleaned = false
-
-  async function runScheduled(): Promise<void> {
+  function runScheduled(): void {
+    if (scheduledInFlight !== undefined || running !== undefined) return
     const work = async (): Promise<void> => {
       if (!interruptedCleaned) {
         interruptedCleaned = true
@@ -327,17 +362,23 @@ export function createDirectorySync(options: DirectorySyncOptions) {
           [Date.now(), tenantId],
         )
       }
-      await run({ trigger: 'schedule' })
+      const task = executeRun({ trigger: 'schedule' })
+      running = task
+      try {
+        await task
+      } finally {
+        if (running === task) running = undefined
+      }
     }
-    if (db.withLeaderLock !== undefined) {
-      await db.withLeaderLock(syncLockId, work).catch((error: unknown) => {
-        console.error('[directory-sync] scheduled run failed:', error)
-      })
-      return
-    }
-    await work().catch((error: unknown) => {
+    const flight = (db.withLeaderLock !== undefined
+      ? db.withLeaderLock(syncLockId, work)
+      : work()
+    ).catch((error: unknown) => {
       console.error('[directory-sync] scheduled run failed:', error)
+    }).finally(() => {
+      if (scheduledInFlight === flight) scheduledInFlight = undefined
     })
+    scheduledInFlight = flight
   }
 
   return {
@@ -346,18 +387,21 @@ export function createDirectorySync(options: DirectorySyncOptions) {
     preview,
     run,
     runs,
-    isRunning: () => running !== undefined,
+    isRunning: () => running !== undefined || scheduledInFlight !== undefined,
     start() {
       // Leader-locked scheduled runs avoid multi-replica sync collisions and prevent a new replica from killing an active run.
-      starter = setTimeout(() => { void runScheduled() }, 10_000)
+      starter = setTimeout(() => { runScheduled() }, 10_000)
       starter.unref()
-      timer = setInterval(() => { void runScheduled() }, config.intervalMinutes * 60_000)
+      timer = setInterval(() => { runScheduled() }, config.intervalMinutes * 60_000)
       timer.unref()
     },
     async stop() {
       if (starter !== undefined) clearTimeout(starter)
       if (timer !== undefined) clearInterval(timer)
-      await running?.catch(() => undefined)
+      const pending: Array<Promise<unknown>> = []
+      if (running !== undefined) pending.push(running)
+      if (scheduledInFlight !== undefined) pending.push(scheduledInFlight)
+      if (pending.length > 0) await Promise.allSettled(pending)
     },
   }
 }

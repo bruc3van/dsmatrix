@@ -2,7 +2,7 @@
 
 - 日期：2026-12-24
 - 状态：修订定稿（已对齐 `v2.2.0` 协议 v13 / Migration 35 代码基线、安全护栏方案与上游源码契约）
-- 基线版本：代码库 `v2.2.0` 基线 `PROTOCOL_VERSION = 13`、`Migration 35`（含安全护栏 `Migration 32`、自定义运行时包与多实例防重放 `Migration 34`、知识库增量修订与全文索引 `Migration 35`），本设计依次演进 `PROTOCOL_VERSION = 14–16` 与 `Migration 36–38`
+- 基线版本：代码库 `v2.2.0` 基线 `PROTOCOL_VERSION = 13`、`Migration 35`（含安全护栏 `Migration 32`、知识库空间类型与显式目录 `Migration 33`、多实例设备证明防重放 `Migration 34`、知识库增量修订与全文索引 `Migration 35`），本设计依次演进 `PROTOCOL_VERSION = 14–16` 与 `Migration 36–38`
 - 关联文档：[ADR-0002](adr/0002-desired-state-reconciliation.md)、[ADR-0003](adr/0003-signatures-and-device-proof.md)、[ADR-0004](adr/0004-hard-and-soft-controls.md)、[ADR-0005](adr/0005-portable-storage-tenant-id.md)、[ADR-0010](adr/0010-agent-runtime-pack.md)、[enterprise-knowledge-base-design.md](enterprise-knowledge-base-design.md)、[security-guardrails-design.md](security-guardrails-design.md)、[user-requirements-2026-12-18.md](user-requirements-2026-12-18.md)
 
 ---

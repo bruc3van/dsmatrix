@@ -76,41 +76,51 @@ export interface BrandTitleWindowLike {
  * `page-title-updated`, `did-finish-load`, and `show`.
  */
 export function createBrandTitleGuard(options: {
-  readonly applyBrandTitle: (rawTitle: string) => string
+  readonly applyBrandTitle: (rawTitle: string, previousBrandName?: string) => string | { readonly title: string; readonly matched: boolean; readonly brandName: string }
   readonly isExcluded?: (win: BrandTitleWindowLike) => boolean
 }) {
   const guards = new Map<BrandTitleWindowLike, { enforce(): void; cleanup(): void }>()
 
   const attach = (win: BrandTitleWindowLike): void => {
     if (win.isDestroyed() || options.isExcluded?.(win) === true) return
+    const existing = guards.get(win)
+    if (existing !== undefined) {
+      existing.enforce()
+      return
+    }
+    let lastAppliedBrandName: string | undefined
+    const computeTitle = (rawTitle: string): string => {
+      const result = options.applyBrandTitle(rawTitle, lastAppliedBrandName)
+      if (typeof result === 'string') return result
+      if (result.matched) lastAppliedBrandName = result.brandName
+      return result.title
+    }
     const enforceTitle = (): void => {
       if (win.isDestroyed()) return
-      const next = options.applyBrandTitle(win.getTitle() || 'DeepSeek Harness')
+      const next = computeTitle(win.getTitle() || 'DeepSeek Harness')
       if (win.getTitle() !== next) win.setTitle(next)
     }
-    if (!guards.has(win)) {
-      const handleTitleUpdated = (event: { preventDefault(): void }, title: string): void => {
-        const next = options.applyBrandTitle(title)
-        if (next !== title && !win.isDestroyed()) {
-          event.preventDefault()
-          win.setTitle(next)
-        }
+    const handleTitleUpdated = (event: { preventDefault(): void }, title: string): void => {
+      const next = computeTitle(title)
+      if (next !== title && !win.isDestroyed()) {
+        event.preventDefault()
+        win.setTitle(next)
       }
-      const cleanup = (): void => {
-        guards.delete(win)
-        if (!win.isDestroyed()) {
-          win.off('page-title-updated', handleTitleUpdated)
-          win.off('show', enforceTitle)
-          win.off('closed', cleanup)
-          win.webContents.off('did-finish-load', enforceTitle)
-        }
-      }
-      guards.set(win, { enforce: enforceTitle, cleanup })
-      win.on('page-title-updated', handleTitleUpdated)
-      win.webContents.on('did-finish-load', enforceTitle)
-      win.on('show', enforceTitle)
-      win.once('closed', cleanup)
     }
+    const cleanup = (): void => {
+      guards.delete(win)
+      if (!win.isDestroyed()) {
+        win.off('page-title-updated', handleTitleUpdated)
+        win.off('show', enforceTitle)
+        win.off('closed', cleanup)
+        win.webContents.off('did-finish-load', enforceTitle)
+      }
+    }
+    guards.set(win, { enforce: enforceTitle, cleanup })
+    win.on('page-title-updated', handleTitleUpdated)
+    win.webContents.on('did-finish-load', enforceTitle)
+    win.on('show', enforceTitle)
+    win.once('closed', cleanup)
     enforceTitle()
   }
 

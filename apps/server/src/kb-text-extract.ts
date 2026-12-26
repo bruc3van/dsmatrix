@@ -37,15 +37,19 @@ const TEXT_EXTENSIONS = new Set([
 
 const OPENXML_EXTENSIONS = new Set(['.docx', '.xlsx', '.pptx'])
 
+function isValidXmlCodePoint(code: number): boolean {
+  return Number.isFinite(code) && code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)
+}
+
 function decodeXmlEntities(text: string): string {
   return text.replace(/&(?:#x([0-9a-fA-F]+)|#(\d+)|(amp|lt|gt|quot|apos|nbsp));/g, (_match, hex, dec, named) => {
     if (hex !== undefined) {
       const code = Number.parseInt(hex, 16)
-      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : ' '
+      return isValidXmlCodePoint(code) ? String.fromCodePoint(code) : ' '
     }
     if (dec !== undefined) {
       const code = Number.parseInt(dec, 10)
-      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : ' '
+      return isValidXmlCodePoint(code) ? String.fromCodePoint(code) : ' '
     }
     switch (named) {
       case 'amp': return '&'
@@ -61,8 +65,11 @@ function decodeXmlEntities(text: string): string {
 
 function stripXmlToText(xml: string): string {
   const spaced = xml
-    .replace(/<\/(?:w:p|w:tr|p|tr|a:p|row|si|t|v|c|li|h[1-6]|div|br)\b[^>]*>/gi, '\n')
-    .replace(/<[^>]+>/g, ' ')
+    .replace(/<(?:w:br|a:br|br)\b[^>]*\/?>/gi, '\n')
+    .replace(/<\/(?:w:p|w:tr|p|tr|a:p|row|si|li|h[1-6]|div)\b[^>]*>/gi, '\n')
+    .replace(/<(?:w:tab|a:tab)\b[^>]*\/?>/gi, ' ')
+    .replace(/<\/(?:w:tc|tc|td|th|c|v)\b[^>]*>/gi, ' ')
+    .replace(/<[^>]+>/g, '')
   return decodeXmlEntities(spaced).replace(/[ \t\r]+/g, ' ').replace(/\n[ \t]+/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
 }
 
@@ -148,23 +155,38 @@ async function extractOpenXmlFromBuffer(buf: Buffer, ext: string): Promise<strin
   }
 
   matched.sort((a, b) => a.name.localeCompare(b.name))
+  const seenLfhOffsets = new Set<number>()
+  const seenDataRanges: Array<[number, number]> = []
   const parts: string[] = []
   let totalUncomp = 0
   let totalTextBytes = 0
+  let failedInflates = 0
+  const MAX_FAILED_INFLATES = 3
   for (const entry of matched) {
-    if (totalUncomp + entry.uncompSize > MAX_OPENXML_UNCOMPRESSED_TOTAL) break
+    if (totalUncomp >= MAX_OPENXML_UNCOMPRESSED_TOTAL) break
+    if (seenLfhOffsets.has(entry.lfhOff)) continue
     if (entry.lfhOff + 30 > totalSize || buf.readUInt32LE(entry.lfhOff) !== LFH_SIG) continue
     const dataOffset = entry.lfhOff + 30 + buf.readUInt16LE(entry.lfhOff + 26) + buf.readUInt16LE(entry.lfhOff + 28)
-    if (dataOffset + entry.compSize > totalSize) continue
-    const comp = buf.subarray(dataOffset, dataOffset + entry.compSize)
+    const dataEnd = dataOffset + entry.compSize
+    if (dataEnd > totalSize) continue
+    if (seenDataRanges.some(([start, end]) => dataOffset < end && dataEnd > start)) continue
+    seenLfhOffsets.add(entry.lfhOff)
+    seenDataRanges.push([dataOffset, dataEnd])
+    const remainingBudget = Math.min(MAX_OPENXML_ENTRY_BYTES, MAX_OPENXML_UNCOMPRESSED_TOTAL - totalUncomp)
+    if (remainingBudget <= 0) break
+    const comp = buf.subarray(dataOffset, dataEnd)
     let rawXml: Buffer
     if (entry.method === 0) {
+      if (comp.length > remainingBudget) break
       rawXml = comp
     } else if (entry.method === 8) {
       try {
-        rawXml = await inflateRawAsync(comp, { maxOutputLength: MAX_OPENXML_ENTRY_BYTES })
+        rawXml = await inflateRawAsync(comp, { maxOutputLength: remainingBudget })
       } catch (_inflateFailed) {
-        // Corrupt or oversized compressed XML entry is skipped so indexing stays fail-soft.
+        // Count failed inflates against the total decompression budget to prevent repeated bomb probes.
+        failedInflates += 1
+        totalUncomp += remainingBudget
+        if (failedInflates >= MAX_FAILED_INFLATES || totalUncomp >= MAX_OPENXML_UNCOMPRESSED_TOTAL) break
         continue
       }
     } else {

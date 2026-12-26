@@ -1,6 +1,7 @@
 import {
   formatBlockNotice,
   isBinaryAttachmentMime,
+  isStrictBase64Payload,
   isTextDataUriMime,
   parseBase64DataUri,
   type DlpAction,
@@ -23,16 +24,16 @@ const MAX_TEXT_DATA_URI_DECODED_BYTES = 2 * 1024 * 1024
 const MAX_TEXT_DATA_URI_BASE64_CHARS = Math.ceil((MAX_TEXT_DATA_URI_DECODED_BYTES * 4) / 3) + 1024
 const AUDIO_FORMAT_SET = new Set(['wav', 'mp3', 'ogg', 'flac', 'm4a', 'aac', 'pcm16', 'opus', 'webm', 'mp4', 'aiff'])
 const BINARY_FILE_EXT_RE = /\.(?:pdf|zip|docx|xlsx|pptx|doc|xls|ppt|png|jpe?g|gif|webp|bmp|tiff?|ico|heic|mp3|wav|ogg|flac|m4a|aac|mp4|mov|avi|mkv|webm)$/iu
-const BASE64_ONLY_RE = /^[A-Za-z0-9+/=\s]{64,}$/u
+const BASE64_ONLY_RE = /^[A-Za-z0-9+/=\r\n]{64,}$/u
 
 function looksLikeBinaryRawBase64(value: string, filename?: string): boolean {
   const trimmed = value.trim()
   if (trimmed.length < 64) return false
   if (trimmed.startsWith('JVBERi0') || trimmed.startsWith('UEsDB') || trimmed.startsWith('/9j/') || trimmed.startsWith('iVBORw0KGgo')) {
-    return BASE64_ONLY_RE.test(trimmed)
+    return BASE64_ONLY_RE.test(trimmed) && isStrictBase64Payload(trimmed)
   }
   if (typeof filename === 'string' && BINARY_FILE_EXT_RE.test(filename.trim())) {
-    return BASE64_ONLY_RE.test(trimmed)
+    return BASE64_ONLY_RE.test(trimmed) && isStrictBase64Payload(trimmed)
   }
   return false
 }
@@ -43,17 +44,17 @@ function addAttachmentDataSlot(
   isHistorical: boolean,
   targetType: string,
   slots: GatewayDlpTextSlot[],
-  options: { filename?: string; audioFormat?: string } = {},
+  options: { filename?: string; audioFormat?: string; mimeType?: string } = {},
 ): void {
   const raw = container[field]
   if (typeof raw !== 'string' || raw.length === 0) return
 
   const parsed = parseBase64DataUri(raw)
   if (parsed !== null) {
-    if (isBinaryAttachmentMime(parsed.mime)) {
+    if (isBinaryAttachmentMime(parsed.mime) && isStrictBase64Payload(parsed.base64)) {
       return
     }
-    if (isTextDataUriMime(parsed.mime)) {
+    if (isTextDataUriMime(parsed.mime) && isStrictBase64Payload(parsed.base64)) {
       if (parsed.base64.length > MAX_TEXT_DATA_URI_BASE64_CHARS) {
         slots.push({
           get: () => '',
@@ -88,7 +89,7 @@ function addAttachmentDataSlot(
       })
       return
     }
-    // Unknown data URI MIME: keep fail-closed plaintext scan.
+    // Unknown data URI MIME or non-strict base64 payload: keep fail-closed plaintext scan.
     slots.push({
       get: () => String(container[field] ?? ''),
       set: (next) => { container[field] = next },
@@ -98,9 +99,50 @@ function addAttachmentDataSlot(
     return
   }
 
+  const trimmedRaw = raw.trim()
+  if (options.mimeType !== undefined) {
+    if (isBinaryAttachmentMime(options.mimeType) && isStrictBase64Payload(trimmedRaw)) {
+      return
+    }
+    if (isTextDataUriMime(options.mimeType) && isStrictBase64Payload(trimmedRaw)) {
+      if (trimmedRaw.length > MAX_TEXT_DATA_URI_BASE64_CHARS) {
+        slots.push({
+          get: () => '',
+          set: () => undefined,
+          isHistorical,
+          targetType,
+          preTruncated: true,
+        })
+        return
+      }
+      const decodedBuf = Buffer.from(trimmedRaw, 'base64')
+      if (decodedBuf.byteLength > MAX_TEXT_DATA_URI_DECODED_BYTES) {
+        slots.push({
+          get: () => '',
+          set: () => undefined,
+          isHistorical,
+          targetType,
+          preTruncated: true,
+        })
+        return
+      }
+      let decodedText = decodedBuf.toString('utf8')
+      slots.push({
+        get: () => decodedText,
+        set: (next) => {
+          decodedText = next
+          container[field] = Buffer.from(next, 'utf8').toString('base64')
+        },
+        isHistorical,
+        targetType,
+      })
+      return
+    }
+  }
+
   if (options.audioFormat !== undefined) {
     const fmt = options.audioFormat.trim().toLowerCase()
-    if (AUDIO_FORMAT_SET.has(fmt) && BASE64_ONLY_RE.test(raw.trim())) {
+    if (AUDIO_FORMAT_SET.has(fmt) && BASE64_ONLY_RE.test(trimmedRaw) && isStrictBase64Payload(trimmedRaw)) {
       return
     }
   }
@@ -465,6 +507,14 @@ function collectMcpResponseContentItem(
       targetType,
     })
   }
+  if (typeof rec['blob'] === 'string') {
+    const mimeType = typeof rec['mimeType'] === 'string' ? rec['mimeType'] : undefined
+    addAttachmentDataSlot(rec, 'blob', false, `${targetType}.blob`, slots, { mimeType })
+  }
+  if (typeof rec['data'] === 'string') {
+    const mimeType = typeof rec['mimeType'] === 'string' ? rec['mimeType'] : undefined
+    addAttachmentDataSlot(rec, 'data', false, `${targetType}.data`, slots, { mimeType })
+  }
   const resource = rec['resource']
   if (resource !== null && typeof resource === 'object' && !Array.isArray(resource)) {
     const resRec = resource as Record<string, unknown>
@@ -475,6 +525,10 @@ function collectMcpResponseContentItem(
         isHistorical: false,
         targetType: `${targetType}.resource.text`,
       })
+    }
+    if (typeof resRec['blob'] === 'string') {
+      const mimeType = typeof resRec['mimeType'] === 'string' ? resRec['mimeType'] : undefined
+      addAttachmentDataSlot(resRec, 'blob', false, `${targetType}.resource.blob`, slots, { mimeType })
     }
   }
   if (rec['structuredContent'] !== undefined) {
@@ -489,6 +543,31 @@ function extractSingleMcpResponseSlots(
 ): void {
   if (msg === null || typeof msg !== 'object' || Array.isArray(msg)) return
   const rec = msg as Record<string, unknown>
+  const errVal = rec['error']
+  if (errVal !== null && typeof errVal === 'object' && !Array.isArray(errVal)) {
+    const errObj = errVal as Record<string, unknown>
+    if (typeof errObj['message'] === 'string') {
+      slots.push({
+        get: () => String(errObj['message'] ?? ''),
+        set: (next) => { errObj['message'] = next },
+        isHistorical: false,
+        targetType: 'mcp.response.error.message',
+      })
+    }
+    if (typeof errObj['data'] === 'string') {
+      slots.push({
+        get: () => String(errObj['data'] ?? ''),
+        set: (next) => { errObj['data'] = next },
+        isHistorical: false,
+        targetType: 'mcp.response.error.data',
+      })
+    } else if (errObj['data'] !== undefined) {
+      walkJsonStringSlots(errObj['data'], 'mcp.response.error.data', slots, state)
+    }
+  }
+  if (rec['params'] !== undefined) {
+    walkJsonStringSlots(rec['params'], 'mcp.response.params', slots, state)
+  }
   const result = rec['result']
   if (result === null || typeof result !== 'object' || Array.isArray(result)) return
   const resObj = result as Record<string, unknown>
@@ -818,6 +897,8 @@ export function createResponseDlpObserver(options: {
   const WINDOW_TRIGGER_CHARS = 16_384
   let buffer = ''
 
+  const MAX_AUDITS_PER_WINDOW = 8
+
   const scanWindow = (windowText: string): void => {
     if (windowText.length === 0) return
     const res = dlp.engine.scanText(windowText, {
@@ -826,28 +907,35 @@ export function createResponseDlpObserver(options: {
       actionOverride: 'audit',
     })
     if (res.matches.length === 0) return
-    const first = res.matches[0]
-    if (first === undefined) return
-    if (!securityStore.shouldEmitObservedAudit(deviceId, first.ruleId, first.hmacFingerprint)) return
-    const eventId = newId('dlp')
-    void store.audit({
-      actorType: 'user',
-      actorId: person.id,
-      action: 'gateway.dlp.detected',
-      target: first.ruleId,
-      detail: {
-        eventId,
-        ruleId: first.ruleId,
-        category: 'dlp',
-        confidence: first.confidence,
-        action: 'audit',
-        endpoint,
-        targetType: 'response.stream',
-        matchCount: res.matches.length,
-        hmacFingerprint: first.hmacFingerprint,
-        deviceId,
-      },
-    }).catch(() => undefined)
+    const seen = new Set<string>()
+    let emitted = 0
+    for (const match of res.matches) {
+      if (emitted >= MAX_AUDITS_PER_WINDOW) break
+      const key = match.ruleId + ':' + match.hmacFingerprint
+      if (seen.has(key)) continue
+      seen.add(key)
+      if (!securityStore.shouldEmitObservedAudit(deviceId, match.ruleId, match.hmacFingerprint)) continue
+      emitted += 1
+      const eventId = newId('dlp')
+      void store.audit({
+        actorType: 'user',
+        actorId: person.id,
+        action: 'gateway.dlp.detected',
+        target: match.ruleId,
+        detail: {
+          eventId,
+          ruleId: match.ruleId,
+          category: 'dlp',
+          confidence: match.confidence,
+          action: 'audit',
+          endpoint,
+          targetType: 'response.stream',
+          matchCount: res.matches.length,
+          hmacFingerprint: match.hmacFingerprint,
+          deviceId,
+        },
+      }).catch(() => undefined)
+    }
   }
 
   return {

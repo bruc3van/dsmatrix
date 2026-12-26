@@ -7,6 +7,7 @@
  * `ipcMain.removeHandler` races across rapid open/replace/close transitions.
  */
 
+import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, realpathSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -94,8 +95,11 @@ interface ActiveModalSession {
   readonly route: ShellModalRoute
   readonly allowedRouteUrl: string
   readonly tempHtmlPath: string
+  readonly useCustomProtocol: boolean
   readonly settle: (value: string | null) => void
   readonly loadCurrentRoute: () => void
+  connecting: boolean
+  abortController?: AbortController | undefined
 }
 
 export interface ShellModalController {
@@ -110,14 +114,13 @@ export interface ShellModalController {
 export function createShellModalController(deps: ShellModalControllerDeps): ShellModalController {
   let registered = false
   let activeSession: ActiveModalSession | undefined
-  let shellEnterpriseConnecting = false
-  let shellEnterpriseAbort: AbortController | undefined
   let mountChain: Promise<void> = Promise.resolve()
 
-  const assertActiveModalSender = (event: IpcMainInvokeEvent): ActiveModalSession => {
+  const assertActiveModalSender = (event: IpcMainInvokeEvent, expectedRoute: ShellModalRoute): ActiveModalSession => {
     const session = activeSession
     if (
       session === undefined
+      || session.route !== expectedRoute
       || session.win.isDestroyed()
       || event.sender.id !== session.webContentsId
       || !isAllowedModalSender({
@@ -138,7 +141,7 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
     registered = true
 
     ipcMain.handle(PRO_IPC.shellOnboardingChoose, (event: IpcMainInvokeEvent, choice: unknown) => {
-      const session = assertActiveModalSender(event)
+      const session = assertActiveModalSender(event, 'onboarding')
       if (typeof choice === 'string') {
         session.settle(choice)
         if (!session.win.isDestroyed()) session.win.close()
@@ -148,9 +151,12 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
     })
 
     ipcMain.handle(PRO_IPC.shellOnboardingJoin, async (event: IpcMainInvokeEvent, serverInput: unknown) => {
-      const session = assertActiveModalSender(event)
+      const session = assertActiveModalSender(event, 'onboarding')
       const trimmed = typeof serverInput === 'string' ? serverInput.trim() : ''
       const joined = await deps.handleJoinOrganisation(trimmed, { parentWindow: session.win })
+      if (activeSession !== session || session.win.isDestroyed()) {
+        return { saved: false, cancelled: true }
+      }
       if (joined.saved) {
         deps.patchSettings({ onboardingCompleted: true })
         session.settle('enterprise')
@@ -165,10 +171,12 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
     })
 
     ipcMain.handle(PRO_IPC.shellErrorAction, async (event: IpcMainInvokeEvent, action: unknown) => {
-      const session = assertActiveModalSender(event)
+      const session = assertActiveModalSender(event, 'error')
       if (action === 'reset-proxy') {
         deps.patchSettings({ networkProxyMode: 'system' }, ['networkProxyUrl'])
-        deps.setResolvedSystemProxy(await deps.applyProxyToAllSessions(deps.loadSettings()))
+        const resolved = await deps.applyProxyToAllSessions(deps.loadSettings())
+        deps.setResolvedSystemProxy(resolved)
+        if (activeSession !== session || session.win.isDestroyed()) return false
         session.settle('reset-proxy')
         if (!session.win.isDestroyed()) session.win.close()
         deps.relaunchClient()
@@ -196,8 +204,10 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
             cancelId: 0,
             parentWindow: session.win,
           })
+          if (activeSession !== session || session.win.isDestroyed()) return false
           if (answer === 2) {
             await deps.enterprise.choosePersonal(true)
+            if (activeSession !== session || session.win.isDestroyed()) return false
             session.settle('personal')
             if (!session.win.isDestroyed()) session.win.close()
             deps.relaunchClient()
@@ -215,25 +225,28 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
     })
 
     ipcMain.handle(PRO_IPC.shellEnterpriseCancel, (event: IpcMainInvokeEvent) => {
-      assertActiveModalSender(event)
-      shellEnterpriseAbort?.abort()
+      const session = assertActiveModalSender(event, 'enterprise')
+      session.abortController?.abort()
       return { ok: true }
     })
 
     ipcMain.handle(PRO_IPC.shellEnterpriseConnect, async (event: IpcMainInvokeEvent, serverInput: unknown) => {
-      const session = assertActiveModalSender(event)
-      if (shellEnterpriseConnecting) {
+      const session = assertActiveModalSender(event, 'enterprise')
+      if (session.connecting) {
         return { ok: false }
       }
-      shellEnterpriseConnecting = true
+      session.connecting = true
       const ac = new AbortController()
-      shellEnterpriseAbort = ac
+      session.abortController = ac
       try {
         const currentEnterprise = deps.getActiveShellEnterprise()
         const trimmed = typeof serverInput === 'string' ? serverInput.trim() : ''
         if (deps.enterprise.active() && (trimmed === '' || trimmed === currentEnterprise.serverUrl)) {
           const retryOnly = currentEnterprise.reasonCode === 'clock_skew'
           const nextReadiness = await deps.enterprise.prepare(true, ac.signal, retryOnly ? { retryOnly: true } : undefined)
+          if (activeSession !== session || session.win.isDestroyed() || ac.signal.aborted) {
+            return { ok: false, cancelled: true }
+          }
           if (nextReadiness.kind === 'ready') {
             session.settle('enterprise')
             if (!session.win.isDestroyed()) session.win.close()
@@ -242,7 +255,7 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
             }
             return { ok: true }
           }
-          if (session.win.isDestroyed() || ac.signal.aborted || (nextReadiness.kind === 'sign-in' && nextReadiness.reasonCode === 'cancelled')) {
+          if (nextReadiness.kind === 'sign-in' && nextReadiness.reasonCode === 'cancelled') {
             return { ok: false, cancelled: true }
           }
           const errMsg = nextReadiness.kind === 'sign-in' || nextReadiness.kind === 'blocked'
@@ -263,6 +276,9 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
           return { ok: false }
         }
         const joined = await deps.handleJoinOrganisation(trimmed, { parentWindow: session.win, signal: ac.signal })
+        if (activeSession !== session || session.win.isDestroyed() || ac.signal.aborted) {
+          return { ok: false, cancelled: true }
+        }
         if (joined.saved) {
           deps.patchSettings({ onboardingCompleted: true })
           session.settle('enterprise')
@@ -279,15 +295,16 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
         session.loadCurrentRoute()
         return { ok: false, error: joined.error }
       } finally {
-        if (shellEnterpriseAbort === ac) shellEnterpriseAbort = undefined
-        shellEnterpriseConnecting = false
+        if (session.abortController === ac) session.abortController = undefined
+        session.connecting = false
       }
     })
 
     ipcMain.handle(PRO_IPC.shellEnterpriseSwitchPersonal, async (event: IpcMainInvokeEvent) => {
-      const session = assertActiveModalSender(event)
+      const session = assertActiveModalSender(event, 'enterprise')
       if (deps.enterprise.active()) {
         const ok = await deps.enterprise.choosePersonal(true)
+        if (activeSession !== session || session.win.isDestroyed()) return false
         if (!ok) {
           deps.setActiveShellEnterprise({
             ...deps.getActiveShellEnterprise(),
@@ -303,7 +320,7 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
     })
 
     ipcMain.handle(PRO_IPC.shellUpdateInstall, async (event: IpcMainInvokeEvent) => {
-      const session = assertActiveModalSender(event)
+      const session = assertActiveModalSender(event, 'update')
       try {
         const state = deps.updater.getState()
         if (state.phase === 'restartRequired') {
@@ -319,9 +336,10 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
           await deps.updater.downloadInstaller()
           return { ok: true }
         }
+        if (activeSession !== session || session.win.isDestroyed()) return { ok: true }
         const nextPhase = deps.updater.getState().phase
         if (nextPhase === 'restartRequired' || nextPhase === 'downloaded') {
-          if (!session.win.isDestroyed()) session.loadCurrentRoute()
+          session.loadCurrentRoute()
           return { ok: true }
         }
         session.settle('install')
@@ -329,13 +347,13 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
         return { ok: true }
       } catch (error) {
         deps.restoreWindowsAfterUpdateFailure(session.win)
-        if (!session.win.isDestroyed()) session.loadCurrentRoute()
+        if (activeSession === session && !session.win.isDestroyed()) session.loadCurrentRoute()
         return { ok: false, error: error instanceof Error ? error.message : String(error) }
       }
     })
 
     ipcMain.handle(PRO_IPC.shellUpdateLater, (event: IpcMainInvokeEvent) => {
-      const session = assertActiveModalSender(event)
+      const session = assertActiveModalSender(event, 'update')
       const state = deps.updater.getState()
       if (state.phase === 'restartRequired') {
         session.settle('restartRequired')
@@ -398,7 +416,8 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
       const resolvedShellPagesDir = !useCustomProtocol && existsSync(shellPagesDir)
         ? realpathSync.native(shellPagesDir)
         : shellPagesDir
-      const tempHtmlPath = join(resolvedShellPagesDir, `${route}.html`)
+      const sessionId = randomBytes(6).toString('hex')
+      const tempHtmlPath = join(resolvedShellPagesDir, `${route}-${sessionId}.html`)
       const allowedRouteUrl = useCustomProtocol
         ? `dsh-app://shell/pro/${route}`
         : pathToFileURL(tempHtmlPath).href
@@ -491,8 +510,10 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
           route,
           allowedRouteUrl,
           tempHtmlPath,
+          useCustomProtocol,
           settle,
           loadCurrentRoute,
+          connecting: false,
         }
         activeSession = session
 
@@ -514,13 +535,13 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
           if (!win.isDestroyed()) deps.bringWindowToFront(win)
         })
         win.once('closed', () => {
-          if (route === 'enterprise') {
-            shellEnterpriseAbort?.abort()
-          }
+          session.abortController?.abort()
           if (activeSession === session) {
             activeSession = undefined
           }
-          rmSync(tempHtmlPath, { force: true })
+          if (!session.useCustomProtocol) {
+            rmSync(tempHtmlPath, { force: true })
+          }
           settle(null)
         })
         loadCurrentRoute()
@@ -540,14 +561,15 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
       const session = activeSession
       if (!session) return
       activeSession = undefined
+      session.abortController?.abort()
       session.settle(settleValue)
       if (!session.win.isDestroyed()) session.win.close()
     },
     dispose: () => {
-      shellEnterpriseAbort?.abort()
       const session = activeSession
       activeSession = undefined
       if (session) {
+        session.abortController?.abort()
         session.settle(null)
         if (!session.win.isDestroyed()) session.win.close()
       }

@@ -1,27 +1,11 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { app } from 'electron'
 import { BUNDLED_PLUGIN_NAME } from './bundled-market/index.ts'
 
+export { writeAtomicFile } from './atomic-file.ts'
 export { PRO_WELCOME_BRAND_SVG } from './brand-mark.ts'
-
-export function writeAtomicFile(filePath: string, content: string | Uint8Array): void {
-  mkdirSync(dirname(filePath), { recursive: true })
-  const temporary = `${filePath}.${String(process.pid)}.tmp`
-  writeFileSync(temporary, content, { mode: 0o600 })
-  try {
-    renameSync(temporary, filePath)
-  } catch {
-    try {
-      rmSync(filePath, { force: true })
-      renameSync(temporary, filePath)
-    } catch (error) {
-      rmSync(temporary, { force: true })
-      throw error
-    }
-  }
-}
 
 export function shellPreloadPath(moduleUrl: string): string {
   const adjacent = fileURLToPath(new URL('./pro-shell-preload.cjs', moduleUrl))

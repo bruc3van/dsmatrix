@@ -15,12 +15,13 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { dirname, join, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 import { app, dialog, net, shell } from 'electron'
 import { verifyClientUpdateFeed, type PublicKeyRecord } from '@dsmatrix/protocol'
+import { writeAtomicFile } from '../atomic-file.ts'
 import { readJsonCapped, readTextCapped } from '../enterprise/bounded-fetch.ts'
 import {
   DEFAULT_ALLOWED_UPDATE_HOSTS,
@@ -102,16 +103,15 @@ export const PENDING_INSTALL_FILENAME = 'pending-install.json'
 const PENDING_INSTALL_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 
 function isPathInsideDir(parentDir: string, candidatePath: string): boolean {
-  const rel = relative(resolve(parentDir), resolve(candidatePath))
-  return rel !== '' && !rel.startsWith('..') && !resolve(rel).startsWith('..') && !rel.includes('..\\') && !rel.includes('../')
+  const base = process.platform === 'win32' ? resolve(parentDir).toLowerCase() : resolve(parentDir)
+  const target = process.platform === 'win32' ? resolve(candidatePath).toLowerCase() : resolve(candidatePath)
+  const rel = relative(base, target)
+  return rel !== '' && !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep)
 }
 
 export function writePendingInstall(downloadDir: string, record: PendingInstallRecord): void {
-  mkdirSync(downloadDir, { recursive: true })
   const target = join(downloadDir, PENDING_INSTALL_FILENAME)
-  const tmp = `${target}.${String(process.pid)}.tmp`
-  writeFileSync(tmp, JSON.stringify(record, null, 2) + '\n', { mode: 0o600 })
-  renameSync(tmp, target)
+  writeAtomicFile(target, JSON.stringify(record, null, 2) + '\n')
 }
 
 export function readPendingInstall(downloadDir: string): PendingInstallRecord | undefined {
@@ -1330,13 +1330,20 @@ export class ProUpdater {
         let child: ReturnType<typeof spawn>
         try {
           child = spawn(installerFile, ['/S', '--updated', '--force-run'], { detached: true, stdio: 'ignore' })
+          await new Promise<void>((resolveSpawn, rejectSpawn) => {
+            const cleanup = (): void => {
+              child.off('spawn', onSpawn)
+              child.off('error', onError)
+            }
+            const onSpawn = (): void => { cleanup(); resolveSpawn() }
+            const onError = (err: Error): void => { cleanup(); rejectSpawn(err) }
+            child.once('spawn', onSpawn)
+            child.once('error', onError)
+          })
         } catch (spawnErr) {
           clearPendingInstall(this.options.downloadDir)
           throw spawnErr
         }
-        child.once('error', () => {
-          clearPendingInstall(this.options.downloadDir)
-        })
         child.unref()
         if (this.options.quitForUpdate) this.options.quitForUpdate()
         else app.quit()

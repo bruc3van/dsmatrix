@@ -133,6 +133,7 @@ export interface KbSpaceRow {
   quota_bytes: number | null
   retention_days: number | null
   manifest_revision: number
+  min_incremental_revision?: number
   manifest_hash: string
   created_by: string | null
   created_at: number
@@ -2520,6 +2521,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         }
       }
       await pruneUnauthorizedSubscriptions(tx, { spaceId })
+      await recomputeSpaceManifest(tx, spaceId, now)
       await store.bumpConfigAndKbRevision(tx)
     }, { isolation: 'read_committed' })
     store.invalidateCache()
@@ -2675,8 +2677,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         const nextLower = nextPath.toLowerCase()
         await assertNoPathCollision(tx, spaceId, nextLower, doc.id)
         await tx.run('UPDATE kb_documents SET rel_path = $1, rel_path_lower = $2, updated_at = $3, change_revision = $4 WHERE tenant_id = $5 AND id = $6', [nextPath, nextLower, now, nextRev, tenantId, doc.id])
-        const prevSearch = await tx.get<{ body_text: string }>(
-          'SELECT body_text FROM kb_document_search WHERE tenant_id = $1 AND document_id = $2',
+        const prevSearch = await tx.get<{ body_text: string; indexed_sha256: string }>(
+          'SELECT body_text, indexed_sha256 FROM kb_document_search WHERE tenant_id = $1 AND document_id = $2',
           [tenantId, doc.id],
         )
         await upsertKbDocumentSearch(tx, {
@@ -2688,6 +2690,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
           tagsText: parseTags(doc.tags).join(' '),
           summaryText: doc.summary ?? '',
           bodyText: prevSearch?.body_text ?? '',
+          indexedSha256: prevSearch?.indexed_sha256 ?? '',
           updatedAt: now,
         })
       }
@@ -2963,6 +2966,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         tagsText: parseTags(tagsJson).join(' '),
         summaryText: summary ?? '',
         bodyText: input.bodyText ?? '',
+        indexedSha256: input.digest,
         updatedAt: input.now,
       })
       await pruneVersions(tx, existing.id)
@@ -3012,6 +3016,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       tagsText: (input.tags ?? []).join(' '),
       summaryText: input.summary ?? '',
       bodyText: input.bodyText ?? '',
+      indexedSha256: input.digest,
       updatedAt: input.now,
     })
     await recomputeSpaceManifest(tx, input.spaceId, input.now, nextRev)
@@ -3136,8 +3141,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
            WHERE tenant_id = $10 AND id = $11`,
           [nextPath.relPath, nextPath.relPathLower, rawTitle, mimeType, tags, rawSummary, input.actorId, now, nextRev, tenantId, existing.id],
         )
-        const prevSearch = await tx.get<{ body_text: string }>(
-          'SELECT body_text FROM kb_document_search WHERE tenant_id = $1 AND document_id = $2',
+        const prevSearch = await tx.get<{ body_text: string; indexed_sha256: string }>(
+          'SELECT body_text, indexed_sha256 FROM kb_document_search WHERE tenant_id = $1 AND document_id = $2',
           [tenantId, existing.id],
         )
         await upsertKbDocumentSearch(tx, {
@@ -3149,6 +3154,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
           tagsText: parseTags(tags).join(' '),
           summaryText: rawSummary ?? '',
           bodyText: prevSearch?.body_text ?? '',
+          indexedSha256: prevSearch?.indexed_sha256 ?? '',
           updatedAt: now,
         })
       }
@@ -3289,6 +3295,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         tagsText: parseTags(existing.tags).join(' '),
         summaryText: existing.summary ?? '',
         bodyText,
+        indexedSha256: snapshot.sha256,
         updatedAt: now,
       })
       await tx.run('UPDATE kb_blobs SET last_referenced_at = $1 WHERE tenant_id = $2 AND sha256 = $3', [now, tenantId, snapshot.sha256])
@@ -3861,7 +3868,6 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       const expireCutoff = now - retentionDays * DAY_MS
       let spaceRemoved = 0
       let spaceRemovedPerms = 0
-      let lastExpireRev: number | undefined
       for (;;) {
         const batch = await db.transaction(async (tx) => {
           await lockSpace(tx, tenantId, space.id)
@@ -3869,8 +3875,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
             `SELECT id, rel_path_lower FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL AND updated_at < $3 ORDER BY id ASC LIMIT ${String(EXPIRE_BATCH)}`,
             [tenantId, space.id, expireCutoff],
           )
-          if (expiring.length === 0) return { removed: 0, removedPerms: 0, rev: undefined as number | undefined }
-          const nextRev = lastExpireRev ?? await nextSpaceRevision(tx, space.id)
+          if (expiring.length === 0) return { removed: 0, removedPerms: 0 }
+          const nextRev = await nextSpaceRevision(tx, space.id)
           let removed = 0
           for (const idChunk of chunkItems(expiring.map(doc => doc.id))) {
             const placeholders = idChunk.map((_, i) => '$' + String(i + 5)).join(', ')
@@ -3891,20 +3897,18 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
               [tenantId, space.id, ...pathChunk],
             )
           }
-          return { removed, removedPerms, rev: nextRev }
+          if (removed > 0) {
+            await recomputeSpaceManifest(tx, space.id, now, nextRev)
+            if (removedPerms > 0) await store.bumpConfigAndKbRevision(tx)
+            else await store.bumpKbRevision(tx)
+          }
+          return { removed, removedPerms }
         }, { isolation: 'read_committed' })
         spaceRemoved += batch.removed
         spaceRemovedPerms += batch.removedPerms
-        if (batch.rev !== undefined) lastExpireRev = batch.rev
         if (batch.removed === 0) break
       }
       if (spaceRemoved > 0) {
-        await db.transaction(async (tx) => {
-          await lockSpace(tx, tenantId, space.id)
-          await recomputeSpaceManifest(tx, space.id, now, lastExpireRev)
-          if (spaceRemovedPerms > 0) await store.bumpConfigAndKbRevision(tx)
-          else await store.bumpKbRevision(tx)
-        }, { isolation: 'read_committed' })
         expiredDocs += spaceRemoved
         if (spaceRemovedPerms > 0) store.invalidateCache()
         else store.invalidateTenantCache()
@@ -3922,11 +3926,15 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       const cutoff = now - config.knowledgeTrashRetentionDays * DAY_MS
       for (;;) {
         const removed = await db.transaction(async (tx) => {
-          const expired = await tx.all<{ id: string }>(
-            `SELECT id FROM kb_documents WHERE tenant_id = $1 AND deleted_at IS NOT NULL AND deleted_at < $2 ORDER BY id ASC LIMIT ${String(TRASH_BATCH)}`,
+          const expired = await tx.all<{ id: string; space_id: string }>(
+            `SELECT id, space_id FROM kb_documents WHERE tenant_id = $1 AND deleted_at IS NOT NULL AND deleted_at < $2 ORDER BY id ASC LIMIT ${String(TRASH_BATCH)}`,
             [tenantId, cutoff],
           )
           if (expired.length === 0) return 0
+          const affectedSpaceIds = [...new Set(expired.map(doc => doc.space_id))].sort()
+          for (const spaceId of affectedSpaceIds) {
+            await lockSpace(tx, tenantId, spaceId)
+          }
           for (const idChunk of chunkItems(expired.map(doc => doc.id))) {
             const placeholders = idChunk.map((_, i) => '$' + String(i + 2)).join(', ')
             await tx.run(
@@ -3936,6 +3944,13 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
             await tx.run(
               `DELETE FROM kb_documents WHERE tenant_id = $1 AND id IN (${placeholders})`,
               [tenantId, ...idChunk],
+            )
+          }
+          // Once tombstones are physically purged, older revisions can no longer produce complete incremental deltas.
+          for (const spaceId of affectedSpaceIds) {
+            await tx.run(
+              'UPDATE kb_spaces SET min_incremental_revision = manifest_revision WHERE tenant_id = $1 AND id = $2 AND min_incremental_revision < manifest_revision',
+              [tenantId, spaceId],
             )
           }
           return expired.length
@@ -4085,19 +4100,54 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     const sinceRevision = Number.isSafeInteger(options.sinceRevision) && (options.sinceRevision ?? 0) > 0
       ? Number(options.sinceRevision)
       : 0
-    const cursor = typeof options.cursor === 'string' ? options.cursor.trim() : ''
+    const rawCursor = typeof options.cursor === 'string' ? options.cursor.trim() : ''
     const limit = Number.isFinite(options.limit) ? Math.max(1, Math.min(1000, Math.floor(options.limit ?? 1000))) : 1000
     const manifestRevision = Number(space.manifest_revision)
+    const minIncrementalRevision = Math.max(1, Number(space.min_incremental_revision ?? 1))
     const access = options.person === undefined ? undefined : await requireSpaceAccess(options.person, spaceId, 'read')
     const prefixes = access?.readPrefixes ?? ['']
     const fullAccess = prefixes.includes('')
-    const incremental = sinceRevision > 0
 
-    if (incremental && sinceRevision >= manifestRevision) {
+    let upperRevision = manifestRevision
+    let lastId = ''
+    if (rawCursor !== '') {
+      const match = /^v1:(\d+):(.+)$/.exec(rawCursor)
+      if (match === null || match[1] === undefined || match[2] === undefined) {
+        throw new HttpError(400, 'invalid_cursor', 'invalid changes cursor')
+      }
+      const parsedUpper = Number.parseInt(match[1], 10)
+      if (!Number.isSafeInteger(parsedUpper) || parsedUpper < 1 || parsedUpper > manifestRevision) {
+        throw new HttpError(400, 'invalid_cursor', 'changes cursor revision out of range')
+      }
+      upperRevision = parsedUpper
+      lastId = match[2]
+    }
+
+    // Prefix-scoped users or revisions behind purged tombstones fall back to full filtered pagination
+    // so ACL revocations never rely on emitting unauthorized document IDs in deletedDocumentIds.
+    const incremental = fullAccess && sinceRevision > 0 && sinceRevision >= minIncrementalRevision
+
+    const computeFilteredManifestHash = async (): Promise<string> => {
+      if (fullAccess) return space.manifest_hash
+      const [allDocs, allFolders] = await Promise.all([
+        listDocuments(spaceId),
+        db.all<{ path: string; path_lower: string }>(
+          'SELECT path, path_lower FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL ORDER BY path_lower ASC',
+          [tenantId, spaceId],
+        ),
+      ])
+      const visibleDocs = allDocs.filter(doc => prefixes.some(prefix => matchPathPrefix(doc.rel_path_lower, prefix.toLowerCase())))
+      const visibleFolders = allFolders
+        .filter(folder => prefixes.some(prefix => matchPathPrefix(folder.path_lower, prefix.toLowerCase())))
+        .map(folder => folder.path)
+      return computeManifestHash(visibleDocs, visibleFolders)
+    }
+
+    if (incremental && sinceRevision >= upperRevision) {
       return {
         spaceId: space.id,
         slug: space.slug,
-        manifestRevision,
+        manifestRevision: upperRevision,
         manifestHash: space.manifest_hash,
         incremental: true,
         nextCursor: null,
@@ -4106,6 +4156,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         deletedDocumentIds: [],
       }
     }
+
+    const effectiveManifestHash = await computeFilteredManifestHash()
 
     const toEntry = (doc: KbDocumentRow): KnowledgeManifestEntry => ({
       id: doc.id,
@@ -4125,8 +4177,12 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     if (incremental) {
       params.push(sinceRevision)
       clauses.push('change_revision > $' + String(params.length))
+      params.push(upperRevision)
+      clauses.push('change_revision <= $' + String(params.length))
     } else {
       clauses.push('deleted_at IS NULL')
+      params.push(upperRevision)
+      clauses.push('change_revision <= $' + String(params.length))
       if (!fullAccess) {
         const prefixParts: string[] = []
         for (const rawPrefix of prefixes) {
@@ -4142,8 +4198,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
           return {
             spaceId: space.id,
             slug: space.slug,
-            manifestRevision,
-            manifestHash: space.manifest_hash,
+            manifestRevision: upperRevision,
+            manifestHash: effectiveManifestHash,
             incremental: false,
             nextCursor: null,
             hasMore: false,
@@ -4154,8 +4210,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         clauses.push('(' + prefixParts.join(' OR ') + ')')
       }
     }
-    if (cursor !== '') {
-      params.push(cursor)
+    if (lastId !== '') {
+      params.push(lastId)
       clauses.push('id > $' + String(params.length))
     }
 
@@ -4165,13 +4221,15 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     )
     const hasMore = rows.length > limit
     const pageRows = hasMore ? rows.slice(0, limit) : rows
-    const nextCursor = hasMore ? (pageRows.at(-1)?.id ?? null) : null
+    const nextLastId = pageRows.at(-1)?.id
+    const nextCursor = hasMore && nextLastId !== undefined ? `v1:${String(upperRevision)}:${nextLastId}` : null
 
     const documents: KnowledgeManifestEntry[] = []
     const deletedDocumentIds: string[] = []
     for (const doc of pageRows) {
       const allowed = fullAccess || prefixes.some(prefix => matchPathPrefix(doc.rel_path_lower, prefix.toLowerCase()))
-      if (doc.deleted_at !== null || !allowed) {
+      if (!allowed) continue
+      if (doc.deleted_at !== null) {
         if (incremental) deletedDocumentIds.push(doc.id)
       } else {
         documents.push(toEntry(doc))
@@ -4180,11 +4238,11 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
 
     let folders: string[] | undefined
     let deletedFolders: string[] | undefined
-    if (cursor === '') {
+    if (rawCursor === '') {
       if (incremental) {
         const folderRows = await db.all<{ path: string; path_lower: string; deleted_at: number | null }>(
-          'SELECT path, path_lower, deleted_at FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND change_revision > $3 ORDER BY path_lower ASC',
-          [tenantId, spaceId, sinceRevision],
+          'SELECT path, path_lower, deleted_at FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND change_revision > $3 AND change_revision <= $4 ORDER BY path_lower ASC',
+          [tenantId, spaceId, sinceRevision, upperRevision],
         )
         const activeList: string[] = []
         const deletedList: string[] = []
@@ -4198,8 +4256,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         if (deletedList.length > 0) deletedFolders = deletedList
       } else {
         const folderRows = await db.all<{ path: string; path_lower: string }>(
-          'SELECT path, path_lower FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL ORDER BY path_lower ASC',
-          [tenantId, spaceId],
+          'SELECT path, path_lower FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL AND change_revision <= $3 ORDER BY path_lower ASC',
+          [tenantId, spaceId, upperRevision],
         )
         const activeList = folderRows
           .filter(row => fullAccess || prefixes.some(prefix => matchPathPrefix(row.path_lower, prefix.toLowerCase())))
@@ -4211,8 +4269,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     return {
       spaceId: space.id,
       slug: space.slug,
-      manifestRevision,
-      manifestHash: space.manifest_hash,
+      manifestRevision: upperRevision,
+      manifestHash: effectiveManifestHash,
       incremental,
       nextCursor,
       hasMore,
@@ -4229,7 +4287,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
   ): Promise<KnowledgeSearchResponse> {
     const query = options.query.trim()
     if (query === '') return { query: '', results: [] }
-    const spaces = await resolveUserSpaces(person)
+    const spaces = await resolveUserSpaces(person, undefined, { includeDocuments: false, includeStats: false })
     if (spaces.length === 0) return { query, results: [] }
     const spaceById = new Map(spaces.map(s => [s.id, s]))
     const scopes = spaces.map(s => ({
@@ -4256,7 +4314,10 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     for (const hit of rawHits) {
       const doc = docById.get(hit.documentId)
       const space = spaceById.get(hit.spaceId)
-      if (doc === undefined || space === undefined) continue
+      if (doc === undefined || space === undefined || doc.space_id !== space.id) continue
+      const prefixes = space.readPrefixes ?? ['']
+      const allowed = prefixes.includes('') || prefixes.some(prefix => matchPathPrefix(doc.rel_path_lower, prefix.toLowerCase()))
+      if (!allowed) continue
       results.push({
         documentId: doc.id,
         spaceId: space.id,
@@ -4274,6 +4335,48 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       })
     }
     return { query, results }
+  }
+
+  async function backfillSearchIndexBatch(limit = 50): Promise<number> {
+    const batchSize = Math.max(1, Math.min(200, Math.floor(limit)))
+    const pending = await db.all<Pick<KbDocumentRow, 'id' | 'space_id' | 'rel_path' | 'title' | 'tags' | 'summary' | 'sha256' | 'updated_at'>>(
+      `SELECT d.id, d.space_id, d.rel_path, d.title, d.tags, d.summary, d.sha256, d.updated_at
+       FROM kb_documents d
+       LEFT JOIN kb_document_search s ON s.tenant_id = d.tenant_id AND s.document_id = d.id
+       WHERE d.tenant_id = $1 AND d.deleted_at IS NULL
+         AND (s.document_id IS NULL OR s.indexed_sha256 = '' OR s.indexed_sha256 <> d.sha256)
+       ORDER BY d.updated_at DESC, d.id ASC
+       LIMIT ${String(batchSize)}`,
+      [tenantId],
+    )
+    let updated = 0
+    for (const doc of pending) {
+      const bodyText = SHA256_RE.test(doc.sha256)
+        ? await extractSearchableText(blobPath(doc.sha256), doc.rel_path)
+        : ''
+      const didUpdate = await db.transaction(async (tx) => {
+        const live = await tx.get<Pick<KbDocumentRow, 'id' | 'space_id' | 'rel_path' | 'title' | 'tags' | 'summary' | 'sha256' | 'updated_at'>>(
+          'SELECT id, space_id, rel_path, title, tags, summary, sha256, updated_at FROM kb_documents WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL',
+          [tenantId, doc.id],
+        )
+        if (live === undefined || live.sha256 !== doc.sha256) return false
+        await upsertKbDocumentSearch(tx, {
+          tenantId,
+          documentId: live.id,
+          spaceId: live.space_id,
+          relPath: live.rel_path,
+          title: live.title,
+          tagsText: parseTags(live.tags).join(' '),
+          summaryText: live.summary ?? '',
+          bodyText,
+          indexedSha256: live.sha256,
+          updatedAt: Number(live.updated_at),
+        })
+        return true
+      }, { isolation: 'read_committed' })
+      if (didUpdate) updated += 1
+    }
+    return updated
   }
 
   return {
@@ -4320,6 +4423,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     buildManifest,
     getSpaceChanges,
     searchDocuments,
+    backfillSearchIndexBatch,
     precheckSubmission,
     createSubmission,
     listSubmissions,

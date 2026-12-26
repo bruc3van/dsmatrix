@@ -2599,6 +2599,7 @@ export const EN = {
   // Rename "Models & gateway" to "Model library" and remove gateway jargon
   '仅远程 Streamable HTTP 类型的 MCP 支持开启服务端代理': 'Server proxy is only supported for remote Streamable HTTP MCP servers',
   '仅内置托管模式（DSMATRIX_GATEWAY=direct）支持 MCP 服务端代理': 'MCP server proxy requires built-in managed hosting (DSMATRIX_GATEWAY=direct)',
+  '当前服务端未开启内置托管模式（DSMATRIX_GATEWAY=direct），已自动关闭该预设的服务端代理与身份头透传': 'Built-in managed hosting (DSMATRIX_GATEWAY=direct) is disabled on this server; server proxy and identity header forwarding have been turned off for this preset.',
   '签发了访问密钥': 'issued an access key',
   '吊销了访问密钥': 'revoked an access key',
   '访问密钥': 'Access keys',

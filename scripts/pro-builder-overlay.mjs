@@ -258,8 +258,8 @@ export function applyProBuilderOverlay(baseConfig, env = process.env, { buildDir
       ],
       afterInstall: join(RESOURCES_DIR, 'deb-after-install.sh'),
       afterRemove: join(RESOURCES_DIR, 'deb-after-remove.sh'),
+      appArmorProfile: join(RESOURCES_DIR, 'dsmatrix-deb.apparmor'),
       fpm: [
-        join(RESOURCES_DIR, 'dsmatrix-deb.apparmor') + '=/opt/DSMatrix/resources/apparmor-profile',
         join(RESOURCES_DIR, 'linux-package-type') + '=/opt/DSMatrix/resources/package-type',
       ],
     },

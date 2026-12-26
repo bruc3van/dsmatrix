@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url'
 import { dump } from 'js-yaml'
 import { readLocalSecurityGuardrails } from '../workbench-plugin/host/security/policy-store.ts'
 import { writeRuntimeNetworkOverlayPatch, type buildPluginManagerOverlayConfig } from './network/index.ts'
-import { writeAtomicFile } from './resources.ts'
+import { writeAtomicFile } from './atomic-file.ts'
 
 export const WORKBENCH_PLUGIN_ID = 'dsmatrix-workbench'
 export const KNOWLEDGE_PLUGIN_ID = 'dsmatrix-knowledge'
@@ -127,10 +127,14 @@ export class HostOverlayTracker {
 
 /** Locate the bundled `pro-plugin-manager-guard.cjs` artifact for desktop-host child injection. */
 export function resolvePluginManagerGuardPath(importMetaUrl: string, resourcesPath?: string): string | undefined {
+  const here = dirname(fileURLToPath(importMetaUrl))
   const candidates = [
     typeof resourcesPath === 'string' && resourcesPath !== '' ? join(resourcesPath, 'pro-plugin-manager-guard.cjs') : undefined,
-    resolve(dirname(fileURLToPath(importMetaUrl)), '..', '..', '.build', 'pro-plugin-manager-guard.cjs'),
-    resolve(dirname(fileURLToPath(importMetaUrl)), '..', 'pro-plugin-manager-guard.cjs'),
+    resolve(here, 'pro-plugin-manager-guard.cjs'),
+    resolve(here, '..', 'pro-plugin-manager-guard.cjs'),
+    resolve(here, '..', '..', '.build', 'pro-plugin-manager-guard.cjs'),
+    resolve(here, '..', '..', '..', '..', '..', '.build', 'pro-plugin-manager-guard.cjs'),
+    join(process.cwd(), '.build', 'pro-plugin-manager-guard.cjs'),
   ]
   for (const candidate of candidates) {
     if (candidate !== undefined && existsSync(candidate)) return candidate

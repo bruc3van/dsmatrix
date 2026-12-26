@@ -33,7 +33,11 @@ export function shouldDisableLinuxAppImageSandbox(deps: LinuxSandboxCheckDeps = 
   return restricted === '1'
 }
 
-export function readLinuxSandboxFallbackStatus(env: NodeJS.ProcessEnv = process.env): 'appimage-userns' | undefined {
+export function readLinuxSandboxFallbackStatus(
+  env: NodeJS.ProcessEnv = process.env,
+  deps: Omit<LinuxSandboxCheckDeps, 'env'> = {},
+): 'appimage-userns' | undefined {
   const value = env[LINUX_SANDBOX_FALLBACK_ENV]?.trim()
-  return value === 'appimage-userns' ? value : undefined
+  if (value === 'appimage-userns') return value
+  return shouldDisableLinuxAppImageSandbox({ ...deps, env }) ? 'appimage-userns' : undefined
 }

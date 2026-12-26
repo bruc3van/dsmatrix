@@ -384,6 +384,7 @@ jobs:
         run: |
           set -euo pipefail
           cert_dir="$(mktemp -d "${RUNNER_TEMP}/dsmatrix-ci-mac-cert-XXXXXX")"
+          trap 'rm -rf "${cert_dir}"' EXIT
           cat > "${cert_dir}/cert.cnf" <<'EOF'
           [req]
           distinguished_name = dn

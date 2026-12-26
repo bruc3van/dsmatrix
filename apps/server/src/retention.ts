@@ -65,6 +65,27 @@ async function deleteRequestsInBatches(db: Db, tenantId: string, table: 'gateway
   return deleted
 }
 
+async function deleteExpiredDeviceProofsInBatches(db: Db, tenantId: string, now: number): Promise<number> {
+  let deleted = 0
+  for (;;) {
+    const rows = await db.all<{ proof_hash: string }>(
+      `SELECT proof_hash FROM used_device_proofs WHERE tenant_id = $1 AND expires_at < $2 LIMIT ${String(REQUEST_SELECT_BATCH)}`,
+      [tenantId, now],
+    )
+    if (rows.length === 0) break
+    for (let i = 0; i < rows.length; i += REQUEST_DELETE_CHUNK) {
+      const slice = rows.slice(i, i + REQUEST_DELETE_CHUNK).map(row => row.proof_hash)
+      const placeholders = slice.map((_, idx) => '$' + String(idx + 2)).join(', ')
+      deleted += await db.run(
+        `DELETE FROM used_device_proofs WHERE tenant_id = $1 AND proof_hash IN (${placeholders})`,
+        [tenantId, ...slice],
+      )
+    }
+    if (rows.length < REQUEST_SELECT_BATCH) break
+  }
+  return deleted
+}
+
 export interface RetentionConfig {
   /** Days of per-request gateway records; 0 keeps them. */
   requestDays: number
@@ -74,6 +95,8 @@ export interface RetentionConfig {
   tempDirs?: readonly string[]
   /** Optional enterprise knowledge base housekeeping hook (soft-deleted docs, orphan tmp files, delayed CAS GC). */
   runKnowledgeRetention?: (now: number) => Promise<void>
+  /** Optional incremental search index backfill hook for upgraded knowledge base documents. */
+  backfillKnowledgeSearch?: () => Promise<void>
 }
 
 export interface RetentionResult {
@@ -91,7 +114,7 @@ export async function runRetention(db: Db, tenantId: string, config: RetentionCo
   signIn += await db.run('DELETE FROM access_tokens WHERE tenant_id = $1 AND expires_at < $2', [tenantId, now])
   // Ended sessions stay a while so a reused refresh token is still recognised.
   signIn += await db.run('DELETE FROM sessions WHERE tenant_id = $1 AND (expires_at < $2 OR revoked = 1) AND created_at < $3', [tenantId, now, now - 30 * DAY_MS])
-  const deviceProofs = await db.run('DELETE FROM used_device_proofs WHERE tenant_id = $1 AND expires_at < $2', [tenantId, now])
+  const deviceProofs = await deleteExpiredDeviceProofsInBatches(db, tenantId, now)
 
   let requests = 0
   if (config.requestDays > 0) {
@@ -126,6 +149,9 @@ export async function runRetention(db: Db, tenantId: string, config: RetentionCo
   }
   if (config.runKnowledgeRetention !== undefined) {
     await config.runKnowledgeRetention(now)
+  }
+  if (config.backfillKnowledgeSearch !== undefined) {
+    await config.backfillKnowledgeSearch()
   }
   return { signIn, requests, audit, deviceProofs, staleTempFiles }
 }

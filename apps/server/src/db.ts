@@ -256,7 +256,8 @@ async function openPostgres(url: string, options?: { poolMax?: number }): Promis
         await work()
         return true
       } catch (error) {
-        if (!locked) releaseDestroy = broken
+        // Destroy the connection on any lock or query failure so a session advisory lock never leaks back into the pool.
+        releaseDestroy = true
         throw error
       } finally {
         if (locked) {
@@ -302,14 +303,19 @@ const REVISION_CHANNEL = 'dsmatrix_rev'
  * Portable revision change broadcaster: in-process listeners on SQLite, plus
  * a single dedicated LISTEN/NOTIFY connection on PostgreSQL with reconnect backoff.
  */
-export function createRevisionNotifier(db: Db, databaseUrl: string): RevisionNotifier {
+export function createRevisionNotifier(db: Db, databaseUrl: string, tenantId?: string): RevisionNotifier {
   const originId = randomBytes(6).toString('hex')
+  const tenantTag = tenantId !== undefined && tenantId !== ''
+    ? createHash('sha256').update(tenantId).digest('hex').slice(0, 8)
+    : ''
   const listeners = new Set<RevisionListener>()
   let closed = false
   const pendingEvents = new Set<string>()
   let emitScheduled = false
 
-  const formatPayload = (reason: string): string => reason.slice(0, 48) + '|' + originId
+  const formatPayload = (reason: string): string => tenantTag !== ''
+    ? tenantTag + '|' + reason.slice(0, 48) + '|' + originId
+    : reason.slice(0, 48) + '|' + originId
 
   const emitLocal = (reason = 'change', remote = false): void => {
     if (closed) return
@@ -392,6 +398,15 @@ export function createRevisionNotifier(db: Db, databaseUrl: string): RevisionNot
       client.on('notification', (msg: { channel?: string; payload?: string }) => {
         if (msg.channel !== REVISION_CHANNEL) return
         const raw = typeof msg.payload === 'string' ? msg.payload : ''
+        if (tenantTag !== '') {
+          const parts = raw.split('|')
+          if (parts.length < 3 || parts[0] !== tenantTag) return
+          const reason = parts[1] || 'change'
+          const sender = parts[2] ?? ''
+          if (sender !== '' && sender === originId) return
+          emitLocal(reason, true)
+          return
+        }
         const sep = raw.indexOf('|')
         const reason = (sep >= 0 ? raw.slice(0, sep) : raw) || 'change'
         const sender = sep >= 0 ? raw.slice(sep + 1) : ''
@@ -471,6 +486,7 @@ export interface KbSearchRow {
   readonly tagsText: string
   readonly summaryText: string
   readonly bodyText: string
+  readonly indexedSha256?: string
   readonly updatedAt: number
 }
 
@@ -493,13 +509,15 @@ function escapeSqlLike(value: string): string {
   return value.replace(/[!%_]/g, ch => '!' + ch)
 }
 
+const CJK_QUERY_RE = /[\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]/u
+
 function buildSqliteFtsQuery(raw: string): string | undefined {
   const tokens = raw
     .trim()
     .split(/\s+/)
     .map(tok => tok.replace(/"/g, '').trim())
     .filter(tok => tok.length > 0)
-    .slice(0, 12)
+    .slice(0, 8)
   if (tokens.length === 0) return undefined
   return tokens.map(tok => `"${tok}"`).join(' AND ')
 }
@@ -533,12 +551,13 @@ function buildSearchSnippet(row: {
 }
 
 export async function upsertKbDocumentSearch(db: Db, row: KbSearchRow): Promise<void> {
+  const indexedSha = row.indexedSha256 ?? ''
   await db.run(
-    `INSERT INTO kb_document_search (tenant_id, document_id, space_id, rel_path, title, tags_text, summary_text, body_text, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+    `INSERT INTO kb_document_search (tenant_id, document_id, space_id, rel_path, title, tags_text, summary_text, body_text, indexed_sha256, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
      ON CONFLICT (tenant_id, document_id) DO UPDATE SET
-       space_id = $3, rel_path = $4, title = $5, tags_text = $6, summary_text = $7, body_text = $8, updated_at = $9`,
-    [row.tenantId, row.documentId, row.spaceId, row.relPath, row.title, row.tagsText, row.summaryText, row.bodyText, row.updatedAt],
+       space_id = $3, rel_path = $4, title = $5, tags_text = $6, summary_text = $7, body_text = $8, indexed_sha256 = $9, updated_at = $10`,
+    [row.tenantId, row.documentId, row.spaceId, row.relPath, row.title, row.tagsText, row.summaryText, row.bodyText, indexedSha, row.updatedAt],
   )
   if (db.engine === 'sqlite') {
     await db.run('DELETE FROM kb_document_search_fts WHERE tenant_id = $1 AND document_id = $2', [row.tenantId, row.documentId])
@@ -557,16 +576,21 @@ export async function deleteKbDocumentSearch(db: Db, tenantId: string, documentI
   }
 }
 
-export async function deleteKbSpaceSearch(db: Db, tenantId: string, spaceId: string): Promise<void> {
-  await db.run('DELETE FROM kb_document_search WHERE tenant_id = $1 AND space_id = $2', [tenantId, spaceId])
-  if (db.engine === 'sqlite') {
-    await db.run('DELETE FROM kb_document_search_fts WHERE tenant_id = $1 AND space_id = $2', [tenantId, spaceId])
-  }
+interface KbSearchRawRow {
+  document_id: string
+  space_id: string
+  rel_path: string
+  title: string
+  tags_text: string
+  summary_text: string
+  body_text: string
+  updated_at: number
 }
 
 /**
  * Portable full-text + CJK substring knowledge search with SQL-level ACL scope filtering.
- * Uses PostgreSQL GIN `to_tsvector('simple', ...)` + `ILIKE` or SQLite FTS5 `unicode61` + `LIKE`.
+ * Uses index-backed PostgreSQL GIN `to_tsvector('simple', ...)` or SQLite FTS5 `unicode61`
+ * first for space-segmented queries, falling back to bounded substring matching for CJK or partial tokens.
  */
 export async function searchKbDocuments(
   db: Db,
@@ -579,7 +603,7 @@ export async function searchKbDocuments(
     readonly limit?: number | undefined
   },
 ): Promise<KbSearchHit[]> {
-  const cleaned = params.query.trim()
+  const cleaned = params.query.split('\0').join('').trim()
   if (cleaned === '' || params.scopes.length === 0) return []
   const limit = Math.max(1, Math.min(50, Math.floor(params.limit ?? 20)))
   const filteredScopes = params.spaceId !== undefined && params.spaceId !== ''
@@ -587,25 +611,26 @@ export async function searchKbDocuments(
     : params.scopes
   if (filteredScopes.length === 0) return []
 
-  const sqlParams: Param[] = [params.tenantId]
-  const push = (val: Param): string => {
-    sqlParams.push(val)
-    return '$' + String(sqlParams.length)
+  const baseParams: Param[] = [params.tenantId]
+  const pushBase = (val: Param): string => {
+    baseParams.push(val)
+    return '$' + String(baseParams.length)
   }
 
   const scopeClauses: string[] = []
   for (const scope of filteredScopes) {
-    const spaceParam = push(scope.spaceId)
-    if (scope.prefixes === null || scope.prefixes.length === 0 || scope.prefixes.includes('')) {
+    const spaceParam = pushBase(scope.spaceId)
+    if (scope.prefixes === null || scope.prefixes.includes('')) {
       scopeClauses.push(`s.space_id = ${spaceParam}`)
       continue
     }
+    if (scope.prefixes.length === 0) continue
     const prefixParts: string[] = []
     for (const rawPrefix of scope.prefixes) {
       const cleanPrefix = rawPrefix.replace(/^\/+|\/+$/g, '').toLowerCase()
       if (cleanPrefix === '') continue
-      const exactParam = push(cleanPrefix)
-      const likeParam = push(escapeSqlLike(cleanPrefix) + '/%')
+      const exactParam = pushBase(cleanPrefix)
+      const likeParam = pushBase(escapeSqlLike(cleanPrefix) + '/%')
       prefixParts.push(`(LOWER(s.rel_path) = ${exactParam} OR LOWER(s.rel_path) LIKE ${likeParam} ESCAPE '!')`)
     }
     if (prefixParts.length > 0) {
@@ -618,64 +643,84 @@ export async function searchKbDocuments(
   if (params.pathPrefix !== undefined && params.pathPrefix.trim() !== '') {
     const cleanPrefix = params.pathPrefix.trim().replace(/^\/+|\/+$/g, '').toLowerCase()
     if (cleanPrefix !== '') {
-      const exactP = push(cleanPrefix)
-      const likeP = push(escapeSqlLike(cleanPrefix) + '/%')
+      const exactP = pushBase(cleanPrefix)
+      const likeP = pushBase(escapeSqlLike(cleanPrefix) + '/%')
       pathFilterSql = ` AND (LOWER(s.rel_path) = ${exactP} OR LOWER(s.rel_path) LIKE ${likeP} ESCAPE '!')`
     }
   }
 
   const terms = cleaned.toLowerCase().split(/\s+/).filter(Boolean).slice(0, 8)
+  if (terms.length === 0) return []
   const likeOp = db.engine === 'postgres' ? 'ILIKE' : 'LIKE'
-  const substringParts: string[] = []
-  for (const term of terms) {
-    const pattern = '%' + escapeSqlLike(term) + '%'
-    const p = push(pattern)
-    substringParts.push(
-      `(s.title ${likeOp} ${p} ESCAPE '!' OR s.rel_path ${likeOp} ${p} ESCAPE '!' OR s.tags_text ${likeOp} ${p} ESCAPE '!' OR s.summary_text ${likeOp} ${p} ESCAPE '!' OR s.body_text ${likeOp} ${p} ESCAPE '!')`,
+  const fetchLimit = Math.min(200, limit * 3)
+  const titleBoostValue = '%' + escapeSqlLike(terms[0] ?? cleaned.toLowerCase()) + '%'
+  const hasCjk = CJK_QUERY_RE.test(cleaned)
+
+  const runFilteredQuery = async (buildMatch: (push: (val: Param) => string) => string | undefined, maxRows: number): Promise<KbSearchRawRow[]> => {
+    const sqlParams: Param[] = [...baseParams]
+    const push = (val: Param): string => {
+      sqlParams.push(val)
+      return '$' + String(sqlParams.length)
+    }
+    const matchClause = buildMatch(push)
+    if (matchClause === undefined) return []
+    const titleBoostPattern = push(titleBoostValue)
+    return db.all<KbSearchRawRow>(
+      `SELECT s.document_id, s.space_id, s.rel_path, s.title, s.tags_text, s.summary_text, s.body_text, s.updated_at
+       FROM kb_document_search s
+       WHERE s.tenant_id = $1
+         AND (${scopeClauses.join(' OR ')})
+         ${pathFilterSql}
+         AND ${matchClause}
+       ORDER BY
+         CASE WHEN s.title ${likeOp} ${titleBoostPattern} ESCAPE '!' OR s.rel_path ${likeOp} ${titleBoostPattern} ESCAPE '!' THEN 0 ELSE 1 END ASC,
+         s.updated_at DESC,
+         s.document_id ASC
+       LIMIT ${String(maxRows)}`,
+      sqlParams,
     )
   }
-  const substringClause = '(' + substringParts.join(' AND ') + ')'
 
-  let matchClause = substringClause
-  if (db.engine === 'postgres') {
-    const ftsParam = push(cleaned)
-    const pgFts = `to_tsvector('simple', coalesce(s.title, '') || ' ' || coalesce(s.rel_path, '') || ' ' || coalesce(s.tags_text, '') || ' ' || coalesce(s.summary_text, '') || ' ' || coalesce(s.body_text, '')) @@ plainto_tsquery('simple', ${ftsParam})`
-    matchClause = `(${pgFts} OR ${substringClause})`
-  } else {
-    const ftsQuery = buildSqliteFtsQuery(cleaned)
-    if (ftsQuery !== undefined) {
-      const ftsParam = push(ftsQuery)
-      matchClause = `(s.document_id IN (SELECT document_id FROM kb_document_search_fts WHERE tenant_id = $1 AND kb_document_search_fts MATCH ${ftsParam}) OR ${substringClause})`
+  const combined: KbSearchRawRow[] = []
+  const seenIds = new Set<string>()
+  const appendRows = (rows: readonly KbSearchRawRow[]): void => {
+    for (const row of rows) {
+      if (seenIds.has(row.document_id)) continue
+      seenIds.add(row.document_id)
+      combined.push(row)
+      if (combined.length >= limit) break
     }
   }
 
-  const titleBoostPattern = push('%' + escapeSqlLike(terms[0] ?? cleaned.toLowerCase()) + '%')
-  const fetchLimit = Math.min(200, limit * 3)
-  const rows = await db.all<{
-    document_id: string
-    space_id: string
-    rel_path: string
-    title: string
-    tags_text: string
-    summary_text: string
-    body_text: string
-    updated_at: number
-  }>(
-    `SELECT s.document_id, s.space_id, s.rel_path, s.title, s.tags_text, s.summary_text, s.body_text, s.updated_at
-     FROM kb_document_search s
-     WHERE s.tenant_id = $1
-       AND (${scopeClauses.join(' OR ')})
-       ${pathFilterSql}
-       AND ${matchClause}
-     ORDER BY
-       CASE WHEN s.title ${likeOp} ${titleBoostPattern} ESCAPE '!' OR s.rel_path ${likeOp} ${titleBoostPattern} ESCAPE '!' THEN 0 ELSE 1 END ASC,
-       s.updated_at DESC,
-       s.document_id ASC
-     LIMIT ${String(fetchLimit)}`,
-    sqlParams,
-  )
+  if (!hasCjk) {
+    const ftsRows = await runFilteredQuery((push) => {
+      if (db.engine === 'postgres') {
+        const ftsParam = push(terms.join(' '))
+        return `to_tsvector('simple', coalesce(s.title, '') || ' ' || coalesce(s.rel_path, '') || ' ' || coalesce(s.tags_text, '') || ' ' || coalesce(s.summary_text, '') || ' ' || coalesce(s.body_text, '')) @@ plainto_tsquery('simple', ${ftsParam})`
+      }
+      const ftsQuery = buildSqliteFtsQuery(cleaned)
+      if (ftsQuery === undefined) return undefined
+      const ftsParam = push(ftsQuery)
+      return `s.document_id IN (SELECT document_id FROM kb_document_search_fts WHERE tenant_id = $1 AND kb_document_search_fts MATCH ${ftsParam})`
+    }, fetchLimit)
+    appendRows(ftsRows)
+  }
 
-  return rows.slice(0, limit).map(row => ({
+  if (combined.length < limit) {
+    const subRows = await runFilteredQuery((push) => {
+      const substringParts: string[] = []
+      for (const term of terms) {
+        const p = push('%' + escapeSqlLike(term) + '%')
+        substringParts.push(
+          `(s.title ${likeOp} ${p} ESCAPE '!' OR s.rel_path ${likeOp} ${p} ESCAPE '!' OR s.tags_text ${likeOp} ${p} ESCAPE '!' OR s.summary_text ${likeOp} ${p} ESCAPE '!' OR s.body_text ${likeOp} ${p} ESCAPE '!')`,
+        )
+      }
+      return '(' + substringParts.join(' AND ') + ')'
+    }, fetchLimit)
+    appendRows(subRows)
+  }
+
+  return combined.slice(0, limit).map(row => ({
     documentId: row.document_id,
     spaceId: row.space_id,
     relPath: row.rel_path,

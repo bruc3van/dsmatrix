@@ -1035,13 +1035,10 @@ export function createProExtension(): ProExtensionHooks {
     }
   }
 
-  let lastAppliedBrandName: string | undefined
-
-  const applyBrandTitle = (title: string): string => {
+  const applyBrandTitle = (title: string, previousBrandName?: string) => {
     const targetName = resolveBrandName()
-    const rewritten = rewriteBrandTitle(title, targetName, lastAppliedBrandName)
-    if (rewritten.matched) lastAppliedBrandName = targetName
-    return rewritten.title
+    const rewritten = rewriteBrandTitle(title, targetName, previousBrandName)
+    return { title: rewritten.title, matched: rewritten.matched, brandName: targetName }
   }
 
   let brandedWindow: BrowserWindow | undefined

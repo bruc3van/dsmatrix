@@ -95,6 +95,9 @@ function normalizeModalRouteUrl(rawUrl: string): string | undefined {
     parsed.search = ''
     parsed.hash = ''
     if (parsed.protocol === 'file:') {
+      if (parsed.hostname !== '' && parsed.hostname.toLowerCase() !== 'localhost') {
+        return undefined
+      }
       // Windows file URLs may differ in drive-letter casing (`file:///C:/...` vs `file:///c:/...`)
       // or percent-encoding between Node `pathToFileURL` and Chromium frame URLs.
       const decodedPath = decodeURIComponent(parsed.pathname).replace(/\\/gu, '/')

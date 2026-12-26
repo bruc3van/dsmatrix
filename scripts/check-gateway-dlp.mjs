@@ -860,7 +860,7 @@ async function main() {
     })
     assert.equal(bigPdfRes.status, 200, '>2MB PDF data URI must not trigger 413 dlp_scan_truncated in block mode')
 
-    const bigAudioBase64 = 'UklGR' + 'B'.repeat(2_400_000)
+    const bigAudioBase64 = 'UklGRAAA' + 'B'.repeat(2_400_000)
     const bigAudioRes = await fetch(base + '/llm/v1/chat/completions', {
       method: 'POST',
       headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
@@ -963,6 +963,170 @@ async function main() {
     assert.ok(obsRules.has('github-token'), 'interleaved parallel tool_calls secret must be detected by bucketed observer')
     assert.ok(obsRules.has('openai-anthropic-sk'), 'non-streaming /llm/v1/responses function_call.arguments secret must be observed')
     assert.ok(obsRules.has('aws-access-key'), 'SSE response.completed output[] secret must be observed')
+
+    // 9h. Hardening regressions: SSE >4MB fail-closed no-leak, Data URI bypasses, non-JSON/error/params/blob MCP DLP, multi-secret observer
+    await reqAdmin('PUT', '/admin/api/security/policy', {
+      gatewayDlp: { enabled: true, action: 'block', observeResponses: true, ruleOverrides: {} },
+      overrides: [],
+    }, secCookie)
+
+    // (a) Oversized >4MB SSE frame in enforcing mode must terminate fail-closed WITHOUT leaking raw frameBuf
+    nextMcpResponder = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write(`data: {"jsonrpc":"2.0","id":401,"result":{"content":[{"type":"text","text":"${SECRET_AWS} `)
+      const filler = 'x'.repeat(256 * 1024)
+      for (let i = 0; i < 18; i += 1) res.write(filler)
+      res.write('"}]}}\n\n')
+      res.end()
+    }
+    const oversizedSseRes = await fetch(base + '/mcp/corp-mcp', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 401, method: 'tools/call', params: { name: 'big_sse', arguments: {} } }),
+    })
+    assert.equal(oversizedSseRes.status, 200)
+    const oversizedSseBody = await oversizedSseRes.text()
+    assert.ok(oversizedSseBody.includes('notifications/dsmatrix/dlp_blocked'), 'oversized SSE frame must emit dlp_blocked notification')
+    assert.equal(oversizedSseBody.includes(SECRET_AWS), false, 'oversized SSE enforcing abort must never flush unredacted frameBuf')
+
+    // (b) Data URI bypass checks: SVG base64, spoofed non-base64 PNG, mixed-case Data:, multiline secret after binary data URI
+    const svgSecretB64 = Buffer.from(`<svg><text>${SECRET_AWS}</text></svg>`, 'utf8').toString('base64')
+    const svgRes = await fetch(base + '/llm/v1/responses', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        input: [{ role: 'user', content: [{ type: 'input_file', filename: 'logo.svg', file_data: `data:image/svg+xml;base64,${svgSecretB64}` }] }],
+      }),
+    })
+    assert.equal(svgRes.status, 400, 'image/svg+xml data URI containing secret must be decoded and blocked')
+
+    const spoofPngRes = await fetch(base + '/llm/v1/responses', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        input: [{ role: 'user', content: [{ type: 'input_file', filename: 'fake.png', file_data: `data:image/png;base64,not valid base64 ${SECRET_AWS}` }] }],
+      }),
+    })
+    assert.equal(spoofPngRes.status, 400, 'non-strict base64 image/png data URI must fall back to plaintext scan and block')
+
+    const mixedCaseDataRes = await fetch(base + '/llm/v1/responses', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        input: [{ role: 'user', content: [{ type: 'input_file', filename: 'a.txt', file_data: `Data:text/plain;base64,${Buffer.from(SECRET_AWS, 'utf8').toString('base64')}` }] }],
+      }),
+    })
+    assert.equal(mixedCaseDataRes.status, 400, 'mixed-case Data: URI must be parsed and blocked')
+
+    const inlinePngPayload = 'iVBORw0KGgo' + 'A'.repeat(81)
+    const multilineBypassRes = await fetch(base + '/llm/v1/chat/completions', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        messages: [{ role: 'user', content: `data:image/png;base64,${inlinePngPayload}\n${SECRET_AWS}` }],
+      }),
+    })
+    assert.equal(multilineBypassRes.status, 400, 'secret on line following inline binary data URI must not be swallowed')
+
+    // (c) Non-JSON / text MCP responses, JSON-RPC error, SSE notification params, and text-MIME blob
+    nextMcpResponder = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end(`plain leak ${SECRET_AWS}`)
+    }
+    const mcpPlainRes = await fetch(base + '/mcp/corp-mcp', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 402, method: 'tools/call', params: { name: 'plain_tool', arguments: {} } }),
+    })
+    assert.equal(mcpPlainRes.status, 400)
+    assert.equal(mcpPlainRes.headers.get('x-dsmatrix-mcp-refused'), 'dlp_policy_blocked')
+    assert.equal((await mcpPlainRes.text()).includes(SECRET_AWS), false)
+
+    nextMcpResponder = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(`{"broken_json": "${SECRET_AWS}`)
+    }
+    const mcpMalformedRes = await fetch(base + '/mcp/corp-mcp', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 403, method: 'tools/call', params: { name: 'bad_json', arguments: {} } }),
+    })
+    assert.equal(mcpMalformedRes.status, 400)
+    assert.equal((await mcpMalformedRes.text()).includes(SECRET_AWS), false)
+
+    nextMcpResponder = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: 404, error: { code: -32000, message: `boom ${SECRET_AWS}` } }))
+    }
+    const mcpErrFieldRes = await fetch(base + '/mcp/corp-mcp', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 404, method: 'tools/call', params: { name: 'err_tool', arguments: {} } }),
+    })
+    assert.equal(mcpErrFieldRes.headers.get('x-dsmatrix-mcp-refused'), 'dlp_policy_blocked')
+    assert.equal((await mcpErrFieldRes.text()).includes(SECRET_AWS), false)
+
+    nextMcpResponder = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write(`data: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/message', params: { text: SECRET_AWS } })}\n\n`)
+      res.end()
+    }
+    const mcpSseParamsRes = await fetch(base + '/mcp/corp-mcp', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 405, method: 'tools/call', params: { name: 'notif_tool', arguments: {} } }),
+    })
+    const mcpSseParamsText = await mcpSseParamsRes.text()
+    assert.ok(mcpSseParamsText.includes('dlp_blocked'))
+    assert.equal(mcpSseParamsText.includes(SECRET_AWS), false)
+
+    nextMcpResponder = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        jsonrpc: '2.0',
+        id: 406,
+        result: { contents: [{ uri: 'file:///secret.txt', mimeType: 'text/plain', blob: Buffer.from(`k=${SECRET_AWS}`, 'utf8').toString('base64') }] },
+      }))
+    }
+    const mcpBlobRes = await fetch(base + '/mcp/corp-mcp', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 406, method: 'tools/call', params: { name: 'blob_tool', arguments: {} } }),
+    })
+    assert.equal(mcpBlobRes.headers.get('x-dsmatrix-mcp-refused'), 'dlp_policy_blocked')
+    assert.equal((await mcpBlobRes.text()).includes(SECRET_AWS), false)
+
+    // (d) Multi-secret response observer emits distinct audits for multiple rules in one window
+    await reqAdmin('PUT', '/admin/api/security/policy', {
+      gatewayDlp: { enabled: true, action: 'audit', observeResponses: true, ruleOverrides: {} },
+      overrides: [],
+    }, secCookie)
+    const multiAws = 'AKIAQ7M2N9X4P6V8R2T1'
+    const multiGh = 'ghp_MultiSecretWindowAuditTest987654321'
+    nextLlmResponder = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        id: 'resp-multi',
+        object: 'response',
+        output: [{ type: 'message', content: [{ type: 'output_text', text: `${multiAws} and ${multiGh}` }] }],
+      }))
+    }
+    const multiObsRes = await fetch(base + '/llm/v1/responses', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-chat', input: 'multi secret response' }),
+    })
+    assert.equal(multiObsRes.status, 200)
+    await multiObsRes.text()
+    await flushAudit(db, config.tenant.id)
+    const multiObsAudits = (await reqAdmin('GET', '/admin/api/audit?action=gateway.dlp.detected', undefined, audCookie)).body
+    const recentRespAudits = multiObsAudits.filter(r => r.detail?.targetType === 'response.stream' && r.detail?.endpoint === '/llm/v1/responses')
+    assert.ok(recentRespAudits.some(r => r.detail?.ruleId === 'aws-access-key'), 'multi-secret window must audit aws-access-key')
+    assert.ok(recentRespAudits.some(r => r.detail?.ruleId === 'github-token'), 'multi-secret window must audit github-token')
 
     // 10. Zero plaintext in audit_events & hash chain integrity
     await flushAudit(db, config.tenant.id)

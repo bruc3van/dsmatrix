@@ -260,6 +260,15 @@ describe('console full-route browser smoke (18 page modules)', () => {
         await page.getByText('客户端品牌白标', { exact: true }).waitFor()
       })
 
+      // Mobile nav drawer must close automatically on programmatic route navigation
+      await page.setViewportSize({ width: 600, height: 800 })
+      await page.locator('button.nav-toggle').click()
+      assert.equal(await page.evaluate(() => document.querySelector('.shell')?.classList.contains('nav-open')), true)
+      await page.evaluate(() => { location.hash = '#/mcps' })
+      await page.getByRole('heading', { level: 1, name: '能力中心', exact: true }).waitFor()
+      assert.equal(await page.evaluate(() => document.querySelector('.shell')?.classList.contains('nav-open')), false, 'mobile nav drawer must close on programmatic route change')
+      await page.setViewportSize({ width: 1280, height: 800 })
+
       // User menu: theme switch (light -> dark -> system) and About modal
       await page.locator('button.menu-trigger').click()
       const themeGroup = page.getByRole('group', { name: '外观模式', exact: true })

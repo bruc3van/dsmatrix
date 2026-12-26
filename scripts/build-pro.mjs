@@ -86,6 +86,7 @@ export async function buildProArtifacts({ stageToUpstreamLib = true } = {}) {
     copyFileSync(join(BUILD_DIR, 'pro-extension.mjs'), join(upstreamLibDir, 'pro-extension.mjs'))
     copyFileSync(join(BUILD_DIR, 'pro-preload.cjs'), join(upstreamLibDir, 'pro-preload.cjs'))
     copyFileSync(join(BUILD_DIR, 'pro-shell-preload.cjs'), join(upstreamLibDir, 'pro-shell-preload.cjs'))
+    copyFileSync(join(BUILD_DIR, 'pro-plugin-manager-guard.cjs'), join(upstreamLibDir, 'pro-plugin-manager-guard.cjs'))
     copyFileSync(join(BUILD_DIR, 'pro-preload.cjs'), join(upstreamTypesDir, 'pro-preload.cjs'))
   }
 }

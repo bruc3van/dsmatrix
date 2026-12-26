@@ -1,6 +1,6 @@
-# The Office and Preset Skill manifests hash the original file bytes.
-apps/server/office-skills/** -text
-apps/server/preset-skills/** -text
-
 # Packaging and CI shell scripts must preserve LF line endings across Windows checkouts.
 *.sh text eol=lf
+
+# The Office and Preset Skill manifests hash the original file bytes (placed after *.sh so skill scripts stay untouched).
+apps/server/office-skills/** -text -eol
+apps/server/preset-skills/** -text -eol

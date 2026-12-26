@@ -5,7 +5,7 @@
 
 const TOKEN_BOUNDARY_CHARS = /[\s&#"'<>)\]},;]/
 const TOKEN_MARKER = /[?&]token=/i
-const TOKEN_MARKER_PREFIX = /[?&](?:t(?:o(?:k(?:e(?:n)?)?)?)?)?$/i
+const TOKEN_MARKER_PREFIX = /^[?&](?:t(?:o(?:k(?:e(?:n)?)?)?)?)?$/i
 
 function isTokenBoundaryChar(ch: string): boolean {
   if (ch === '') return false

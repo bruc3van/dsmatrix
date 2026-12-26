@@ -140,7 +140,12 @@ function navSignatureOf(user) {
   const caps = capsOf(user)
   return [
     user?.role ?? '',
+    user?.gateway ?? '',
     caps?.consoleScope ?? '',
+    String(caps?.canManageSystem === true),
+    String(caps?.canManageSecurity === true),
+    String(caps?.canManageKbGlobal === true),
+    String(caps?.canCreateKbSpace === true),
     String(caps?.canViewAudit !== false),
     String(user?.hasPassword === true),
     user?.serverVersion ?? '',
@@ -327,7 +332,7 @@ function mountPersistentShell() {
           type: 'button',
           class: 'sidebar-version',
           'data-tooltip': t('查看版本与关于信息'),
-          onclick: () => { void aboutDialog() },
+          onclick: () => { setNavOpen(false); void aboutDialog() },
         },
           h('span', { class: 'sidebar-version-brand' }, 'DSMatrix'),
           me?.serverVersion && h('span', { class: 'sidebar-version-tag mono' }, 'v' + me.serverVersion)),
@@ -349,6 +354,7 @@ function mountPersistentShell() {
   persistentShell = {
     node: shellNode,
     signature: navSignatureOf(me),
+    setNavOpen,
     workspaceLink,
     workspaceNameNode,
     avatarNode,
@@ -436,6 +442,7 @@ function syncPersistentShellMeta() {
 function shell(crumbs, content) {
   hideTooltip()
   closeActiveShellMenu?.(false)
+  persistentShell?.setNavOpen(false)
   const baseTitle = t('DSMatrix 控制台')
   const crumbTitles = crumbs.map(crumb => crumb.label).filter(Boolean).reverse()
   document.title = crumbTitles.length > 0 ? crumbTitles.join(' · ') + ' · ' + baseTitle : baseTitle
@@ -635,6 +642,7 @@ async function route(options = {}) {
   routeAbortController = controller
   hideTooltip()
   closeActiveShellMenu?.(false)
+  persistentShell?.setNavOpen(false)
   closeFloatingOverlays()
   const bareHash = location.hash.split('?')[0]
   if (bareHash === '#/gateway') {
@@ -668,18 +676,26 @@ async function route(options = {}) {
           const prevSig = navSignatureOf(me)
           me = navigation.me
           counts = navigation.counts
-          syncPersistentShellMeta()
           const nextHelpers = makeRoleHelpers(me)
           if (nextHelpers.isKbManagerOnly() && !hash.startsWith('#/knowledge')) {
+            controller.abort()
+            routeVersion += 1
+            dirty = false
+            dirtyScope = ''
             lastHash = '#/knowledge'
             location.replace('#/knowledge')
             return
           }
           if (hash === '#/audit' && !nextHelpers.canViewAudit()) {
+            controller.abort()
+            routeVersion += 1
             shell([{ label: t('审计日志') }], callout('warn', t('当前角色无权查看审计日志。三员分立模式下仅安全审计员可访问审计日志')))
             return
           }
-          if (prevSig !== navSignatureOf(me)) syncPersistentShellMeta()
+          syncPersistentShellMeta()
+          if (prevSig !== navSignatureOf(me)) {
+            void route({ refreshNav: false })
+          }
         }).catch(() => undefined)
       }
       const helpers = makeRoleHelpers(me)
@@ -708,6 +724,17 @@ async function route(options = {}) {
           routeCtx.query = new URLSearchParams(nextQuery)
         },
         render: (crumbs, content) => { if (isCurrent()) shell(crumbs, content) },
+        setCrumbs: (crumbs) => {
+          if (!isCurrent() || !persistentShell) return
+          const shownOrg = orgDisplayName(me.organization.name)
+          const nextTopbarNav = buildTopbarNav(crumbs, shownOrg)
+          persistentShell.topbarNav.replaceWith(nextTopbarNav)
+          persistentShell.topbarNav = nextTopbarNav
+          persistentShell.lastCrumbs = crumbs
+          const baseTitle = t('DSMatrix 控制台')
+          const crumbTitles = crumbs.map(crumb => crumb.label).filter(Boolean).reverse()
+          document.title = crumbTitles.length > 0 ? crumbTitles.join(' · ') + ' · ' + baseTitle : baseTitle
+        },
         setDirty: (value, scope = '') => { if (isCurrent()) { dirty = value; dirtyScope = scope } },
         refresh: () => { if (isCurrent()) return route({ refreshNav: true }) },
       }

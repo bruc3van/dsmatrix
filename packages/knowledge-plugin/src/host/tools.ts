@@ -92,20 +92,14 @@ export function registerKnowledgeTools(ctx: ToolsContextLike, sync: KnowledgeSyn
       })
       if (serverHits.length > 0) {
         const lines = serverHits.map((hit, idx) => {
-          const syncTag = hit.synced ? 'synced' : 'on-demand'
+          const syncTag = sync.isDocumentSyncedLocally(hit.spaceId, hit.relPath) ? 'synced' : 'on-demand'
           const snippetPart = hit.snippet !== '' ? `\n   Snippet: ${hit.snippet}` : ''
           return `${String(idx + 1)}. [${hit.spaceSlug}] ${hit.relPath} (spaceId: ${hit.spaceId}, title: ${hit.title}, v${String(hit.version)}, ${syncTag})${snippetPart}`
         })
         return `Found ${String(serverHits.length)} matching knowledge document(s):\n${lines.join('\n')}\n\nUse dsmatrix_kb_read with spaceId and relPath to read a document's content.`
       }
 
-      const localHits = sync.searchFiles(query, limit, resolvedSpaceId)
-        .filter((item) => {
-          if (pathPrefix === undefined) return true
-          const cleanPrefix = pathPrefix.replace(/^\/+|\/+$/g, '').toLowerCase()
-          const lower = item.relPath.toLowerCase()
-          return lower === cleanPrefix || lower.startsWith(cleanPrefix + '/')
-        })
+      const localHits = sync.searchFiles(query, limit, resolvedSpaceId, pathPrefix)
       if (localHits.length === 0) {
         return `No matching knowledge documents found for "${query}".`
       }

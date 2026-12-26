@@ -6,7 +6,7 @@
 
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
 import { lstatSync, readFileSync, readlinkSync, statSync } from 'node:fs'
-import { mkdir, rename, rm, symlink } from 'node:fs/promises'
+import { lstat, mkdir, rename, rm, rmdir, symlink, unlink } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 
 export const DESKTOP_PLUGIN_POLICY_ENV = 'DSH_DESKTOP_PLUGIN_POLICY'
@@ -59,11 +59,30 @@ export function hasBundledSeat(profileDir: string, name: string): boolean {
   }
 }
 
+async function removeLinkOrDir(targetPath: string): Promise<void> {
+  const info = await lstat(targetPath).catch(() => undefined)
+  if (info === undefined) return
+  if (info.isSymbolicLink()) {
+    try {
+      await unlink(targetPath)
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code
+      if (process.platform === 'win32' && (code === 'EPERM' || code === 'EISDIR' || code === 'EACCES')) {
+        await rmdir(targetPath)
+        return
+      }
+      throw error
+    }
+    return
+  }
+  await rm(targetPath, { recursive: true, force: true })
+}
+
 export async function detachBundledSeat(profileDir: string, name: string): Promise<BundledSeatBackup> {
   const seatPath = join(profileDir, 'node_modules', ...name.split('/'))
   if (lstatSync(seatPath).isSymbolicLink()) {
     const linkTarget = readlinkSync(seatPath)
-    await rm(seatPath, { force: true })
+    await removeLinkOrDir(seatPath)
     return { kind: 'symlink', seatPath, linkTarget }
   }
   const dirBackup = `${seatPath}.dsmatrix-backup-${randomUUID().slice(0, 8)}`
@@ -72,7 +91,7 @@ export async function detachBundledSeat(profileDir: string, name: string): Promi
 }
 
 export async function restoreBundledSeat(backup: BundledSeatBackup): Promise<void> {
-  await rm(backup.seatPath, { recursive: true, force: true })
+  await removeLinkOrDir(backup.seatPath)
   await mkdir(dirname(backup.seatPath), { recursive: true })
   if (backup.kind === 'symlink') {
     await symlink(backup.linkTarget, backup.seatPath, process.platform === 'win32' ? 'junction' : 'dir')
@@ -88,7 +107,7 @@ export async function discardBundledSeat(profileDir: string, backup: BundledSeat
 }
 
 export async function removeBundledSeat(profileDir: string, name: string): Promise<void> {
-  await rm(join(profileDir, 'node_modules', ...name.split('/')), { recursive: true, force: true })
+  await removeLinkOrDir(join(profileDir, 'node_modules', ...name.split('/')))
   const cacheDir = resolve(profileDir, '.dsmatrix-market')
   if (isBundledSeatDir(cacheDir)) await rm(cacheDir, { recursive: true, force: true })
 }
@@ -118,8 +137,8 @@ export function readDesktopPluginPolicy(cache: DesktopPluginPolicyCache): Deskto
     const blockedList = asList(parsed.blocked)
     const requiredList = asList(parsed.required)
     const lockedIdsList = asList(parsed.lockedIds)
-    if (hmacKey === '') {
-      throw new Error('desktop plugin policy HMAC key is missing')
+    if (!/^[0-9a-f]{64}$/iu.test(hmacKey)) {
+      throw new Error('desktop plugin policy HMAC key is invalid or missing')
     }
     const provided = typeof parsed.hmac === 'string' && /^[0-9a-f]{64}$/iu.test(parsed.hmac) ? parsed.hmac.toLowerCase() : ''
     const canonical = JSON.stringify({ available, blocked: blockedList, required: requiredList, lockedIds: lockedIdsList })

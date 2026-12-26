@@ -1689,6 +1689,56 @@ try {
     })).json()
     assert.equal(searchOutsider.results.length, 0, 'unauthorized user must receive zero search hits')
 
+    // Hardening regressions: NUL byte query rejected 400, invalid cursor rejected 400, OpenXML split <w:r><w:t> runs, backfillSearchIndexBatch, and prefix-scoped ACL revocation
+    const nulSearchRes = await fetch(base + `${API.knowledgeSearch}?q=${encodeURIComponent('abc\0def')}`, {
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })
+    assert.equal(nulSearchRes.status, 400, 'NUL byte in search query must return 400')
+
+    const badCursorRes = await fetch(base + `${API.knowledgeSpaces}/${searchSpace.id}/changes?sinceRevision=0&cursor=bad-cursor`, {
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })
+    assert.equal(badCursorRes.status, 400, 'malformed /changes cursor must return 400')
+    assert.ok(page1.nextCursor.startsWith('v1:'), '/changes cursor must carry structured v1:<upperRevision>:<lastId> format')
+
+    const splitDocx = await uploadKb(
+      'handbook/alpha/split-runs.docx',
+      '拆分词组测试',
+      makeZip([['word/document.xml', '<w:document><w:body><w:p><w:r><w:t>SplitWord</w:t></w:r><w:r><w:t>ConcatToken</w:t></w:r></w:p></w:body></w:document>']]),
+    )
+    const searchSplit = await (await fetch(base + `${API.knowledgeSearch}?q=${encodeURIComponent('SplitWordConcatToken')}`, {
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })).json()
+    assert.ok(searchSplit.results.some(hit => hit.documentId === splitDocx.id), 'split <w:r><w:t> runs must concatenate without inserting stray spaces')
+
+    // Backfill search index for legacy rows with empty indexed_sha256
+    const ksBackfill = createKnowledgeStore(app.store, cfg, createSealer(secret))
+    await db.run(
+      "UPDATE kb_document_search SET body_text = '', indexed_sha256 = '' WHERE tenant_id = $1 AND document_id = $2",
+      [tenantId, docMd.id],
+    )
+    const backfilledCount = await ksBackfill.backfillSearchIndexBatch(50)
+    assert.ok(backfilledCount >= 1, 'backfillSearchIndexBatch must re-index rows with empty indexed_sha256')
+    const searchAfterBackfill = await (await fetch(base + `${API.knowledgeSearch}?q=${encodeURIComponent('QuantumLedgerOnboardingToken')}`, {
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })).json()
+    assert.ok(searchAfterBackfill.results.some(hit => hit.documentId === docMd.id), 'backfilled document must be searchable again')
+
+    // Trash purge advances min_incremental_revision so old revisions fall back to full sync (incremental=false)
+    const prePurgeRev = (await (await fetch(base + `${API.knowledgeSpaces}/${searchSpace.id}/changes?sinceRevision=0`, {
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })).json()).manifestRevision
+    await db.run(
+      'UPDATE kb_documents SET deleted_at = $1 WHERE tenant_id = $2 AND id = $3',
+      [Date.now() - 40 * 86_400_000, tenantId, docPptx.id],
+    )
+    const purgeResult = await ksBackfill.runRetention(Date.now())
+    assert.ok(purgeResult.trashedDocs >= 1)
+    const postPurgeChanges = await (await fetch(base + `${API.knowledgeSpaces}/${searchSpace.id}/changes?sinceRevision=${Math.max(1, prePurgeRev - 1)}`, {
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })).json()
+    assert.equal(postPurgeChanges.incremental, false, 'sinceRevision behind min_incremental_revision must downgrade to incremental=false')
+
     assert.equal((await verifyAudit(db, tenantId)).ok, true)
   } finally {
     await app.close()

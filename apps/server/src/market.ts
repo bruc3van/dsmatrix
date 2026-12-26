@@ -1703,6 +1703,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
   }
 
   async function pluginCatalog(cacheKey?: string): Promise<PluginCatalogSnapshot> {
+    syncStoreCacheVersion()
     if (cacheKey !== undefined && pluginCatalogCache?.key === cacheKey) return pluginCatalogCache.snapshot
     const snapshot = Promise.all([plugins(), hostedPackageVersions()])
       .then(([all, hostedVersions]) => ({ all, hostedVersions }))
@@ -1716,6 +1717,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
   }
 
   async function librarySnapshot(cacheKey: string | undefined): Promise<LibrarySnapshot> {
+    syncStoreCacheVersion()
     if (cacheKey !== undefined && libraryCache?.key === cacheKey) return libraryCache.snapshot
     const snapshot = Promise.all([plugins(), skills(), mcps(), hostedPackageVersions()])
       .then(([all, allSkills, mcpLibrary, hostedVersions]) => ({ all, allSkills, mcpLibrary, hostedVersions }))

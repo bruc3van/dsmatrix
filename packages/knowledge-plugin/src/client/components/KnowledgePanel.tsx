@@ -1378,17 +1378,6 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
       )
     }
 
-    if (!activeSpaceSynced) {
-      return (
-        <div className="dsh_kb_emptyState">
-          <span>{t('panel.notSubscribed')}</span>
-          <button type="button" className="dsh_kb_btn" onClick={() => void handleSubscription(activeSpace.id, true)}>
-            {t('sync.subscribe')}
-          </button>
-        </div>
-      )
-    }
-
     const trimmedSearch = search.trim()
     if (trimmedSearch !== '') {
       if (searching && searchResults.length === 0) {
@@ -1422,6 +1411,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
             const rowKey = `search:${entry.spaceId}:${entry.relPath}`
             const isUnsynced = entry.synced === false
             const canDelete = !isUnsynced && entry.id !== undefined && canMaintainKnowledgePath(activeSpace, entry.relPath, activeKnownFilePaths)
+            const canPin = activeSessionId !== undefined && !isUnsynced
             const confirmingDelete = pendingDeleteKey === rowKey
             return (
               <div
@@ -1475,9 +1465,9 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
                     <span className="dsh_kb_panelRowMeta">
                       {isAttached && <span className="dsh_kb_attachDot" title={t('panel.attached')} />}
                     </span>
-                    {(activeSessionId !== undefined || canDelete) && (
+                    {(canPin || canDelete) && (
                       <div className="dsh_kb_panelRowActions">
-                        {activeSessionId !== undefined && (
+                        {canPin && (
                           <Tooltip label={isAttached ? t('panel.detachRow') : t('panel.attachRow')} side="top">
                             <button
                               type="button"
@@ -1515,6 +1505,17 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
               </div>
             )
           })}
+        </div>
+      )
+    }
+
+    if (!activeSpaceSynced) {
+      return (
+        <div className="dsh_kb_emptyState">
+          <span>{t('panel.notSubscribed')}</span>
+          <button type="button" className="dsh_kb_btn" onClick={() => void handleSubscription(activeSpace.id, true)}>
+            {t('sync.subscribe')}
+          </button>
         </div>
       )
     }

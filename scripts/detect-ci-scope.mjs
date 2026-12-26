@@ -15,7 +15,6 @@ const DOCS_FILES = new Set([
   'CONTRIBUTING.md',
   'LICENSE',
   'LICENSE.zh.md',
-  '.gitattributes',
 ])
 
 export const SERVER_CONSOLE_ONLY_FILES = new Set([
@@ -156,6 +155,7 @@ function verifyCommit(ref) {
 
 export function readChangedFiles({ base, head, event }) {
   if (event === 'workflow_dispatch') return { files: [], forceFull: true }
+  if (event === 'push' && base === ZERO_SHA) return { files: [], forceFull: true }
   const resolvedHead = head || 'HEAD'
   const hasExplicitBase = Boolean(base && base !== ZERO_SHA)
   if (hasExplicitBase) {

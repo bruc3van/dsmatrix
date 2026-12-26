@@ -431,7 +431,9 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     if (email === '' || password === '') {
       return { kind: 'retry', flow: current, errorCode: 'invalid_credentials', email }
     }
-    return serializePasswordAuth(store.tenantId + ':' + email, async () => {
+    const preLookup = await store.userAuthRecordByEmail(email)
+    const lockKey = preLookup !== undefined ? store.tenantId + ':user:' + preLookup.user.id : store.tenantId + ':email:' + email
+    return serializePasswordAuth(lockKey, async () => {
       const now = Date.now()
       const record = await store.userAuthRecordByEmail(email)
       if (record !== undefined && record.locked_until !== null && record.locked_until > now) {
@@ -549,7 +551,10 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
         }
         throw new HttpError(400, 'invalid_current_password', 'Current password is incorrect.')
       }
-      await store.unlockUser(userId)
+      const cleared = await store.clearPasswordFailuresIfUnlocked(userId, Date.now())
+      if (!cleared.ok) {
+        throw new HttpError(429, 'account_locked', 'Too many failed password attempts; account is temporarily locked.')
+      }
       const strength = validatePasswordStrength(newPassword)
       if (!strength.ok) {
         throw new HttpError(400, 'password_too_weak', 'Password must be 8–128 characters and include both letters and numbers.')
