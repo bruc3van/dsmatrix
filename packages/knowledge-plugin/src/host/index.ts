@@ -61,7 +61,7 @@ export function apply(ctx: HostContextLike | undefined, config: KnowledgePluginC
   const attachments = new KnowledgeAttachmentsStore(knowledgeDir)
 
   let liveCredentials: HostContextLike['credentials'] | undefined = safeGet<HostContextLike['credentials']>(ctx, 'credentials')
-  let syncStarted = false
+  let lifecycleState: 'idle' | 'running' | 'disposed' = 'idle'
 
   const resolveToken = async (refName: string): Promise<string | undefined> => {
     const svc = liveCredentials ?? safeGet<{ resolve?(ref: string): Promise<string | { value?: string } | undefined> }>(ctx, 'credentials')
@@ -149,8 +149,8 @@ export function apply(ctx: HostContextLike | undefined, config: KnowledgePluginC
       if (typeof unsubSessionEvent === 'function') disposers.push(unsubSessionEvent)
     }
     const startSyncOnce = (): void => {
-      if (syncStarted) return
-      syncStarted = true
+      if (lifecycleState !== 'idle') return
+      lifecycleState = 'running'
       sync.start()
     }
     // Wait for the Cordis credentials service when neither it nor an env fallback is ready yet.
@@ -158,7 +158,7 @@ export function apply(ctx: HostContextLike | undefined, config: KnowledgePluginC
       startSyncOnce()
     }
     disposers.push(() => {
-      syncStarted = false
+      lifecycleState = 'disposed'
       sync.dispose()
       remoteService.dispose()
     })
@@ -198,8 +198,9 @@ export function apply(ctx: HostContextLike | undefined, config: KnowledgePluginC
       const nextCreds = safeGet<HostContextLike['credentials']>(credCtx, 'credentials')
       const changed = nextCreds !== liveCredentials
       liveCredentials = nextCreds
-      if (!syncStarted) {
-        syncStarted = true
+      if (lifecycleState === 'disposed') return
+      if (lifecycleState === 'idle') {
+        lifecycleState = 'running'
         sync.start()
       } else if (changed) {
         sync.onCredentialUpdated(credentialRef)

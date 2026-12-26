@@ -1751,6 +1751,8 @@ export async function renderDetail(ctx, spaceId, rawTab = 'documents') {
         uploadStatus.textContent = ''
       }
     }
+    fileInput.addEventListener('cancel', () => { uploadTargetOverride = null })
+    dirInput.addEventListener('cancel', () => { uploadTargetOverride = null })
     fileInput.addEventListener('change', () => {
       const items = [...(fileInput.files ?? [])].map(file => ({ file, rel: file.name }))
       const explicit = uploadTargetOverride

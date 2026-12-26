@@ -211,9 +211,11 @@ export async function render(ctx) {
     },
   })
 
+  let logoPickSeq = 0
   const resetLogoBtn = writable
     ? button(t('恢复默认'), {
         onclick: () => {
+          logoPickSeq += 1
           currentLogo = ''
           setFieldError(logoTile, logoError, '')
           updateState()
@@ -226,15 +228,19 @@ export async function render(ctx) {
   const mockWorkbenchLabel = h('span', {})
 
   async function handlePickedFile(file) {
+    const seq = ++logoPickSeq
     setFieldError(logoTile, logoError, '')
     if (file.size > 5 * 1024 * 1024) {
       setFieldError(logoTile, logoError, t('图片文件不能超过 5 MB'))
       return
     }
     try {
-      currentLogo = await processLogoFile(file)
+      const processed = await processLogoFile(file)
+      if (seq !== logoPickSeq) return
+      currentLogo = processed
       updateState()
     } catch (err) {
+      if (seq !== logoPickSeq) return
       setFieldError(logoTile, logoError, err instanceof Error ? err.message : String(err))
     }
   }

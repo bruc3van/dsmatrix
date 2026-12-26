@@ -247,6 +247,11 @@ export async function createApp(options: AppOptions): Promise<App> {
 
   const revisionNotifier = createRevisionNotifier(db, config.databaseUrl)
   const store = createStore(db, config.tenant.id, sealer, (reason, options) => revisionNotifier.notify(reason, options))
+  // In multi-instance PostgreSQL deployments, peer replicas emit pg_notify on revision
+  // changes; subscribe so local store and securityStore caches invalidate immediately.
+  const unsubscribeCacheInvalidation = db.engine === 'postgres'
+    ? revisionNotifier.subscribe(() => { store.invalidateCache() })
+    : undefined
   await store.ensureTenant(config.tenant.name, { passwordLoginEnabled: config.passwordLogin })
 
   // Live identity settings: database overrides .env so IT can connect Feishu,
@@ -436,7 +441,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         onDisabled: userId => offboard(userId),
         onTopologyChanged: async () => { await knowledgeStore.pruneUnauthorizedSubscriptions() },
       })
-    if (startTimer) directory?.start()
+    if (startTimer && !shuttingDown) directory?.start()
   }
 
   /** Persist before committing process state; roll the write back if the new connectors cannot be loaded. */
@@ -6671,13 +6676,15 @@ export async function createApp(options: AppOptions): Promise<App> {
       shuttingDown = true
       for (const wake of [...activeWatchWakers]) wake()
       clearInterval(usedProofsTimer)
+      unsubscribeCacheInvalidation?.()
       await revisionNotifier.close()
-      await stopRetention()
-      await directory?.stop()
       const closing = new Promise<void>(resolve => { server.close(() => { resolve() }) })
-      // Long polls wake every two seconds; idle keep-alive sockets close now.
+      // Long polls wake immediately; idle keep-alive sockets close now so no new identity writes enqueue.
       server.closeIdleConnections()
       await closing
+      await stopRetention()
+      await identityChain
+      await directory?.stop()
       await metering.flush()
       await flushAudit(db, store.tenantId)
       await db.close()

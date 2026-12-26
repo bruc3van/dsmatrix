@@ -567,7 +567,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
         tenantId, name, values.status, JSON.stringify(values.entry), values.version?.version ?? null, values.version === null ? null : JSON.stringify(values.version),
         values.sourceId, values.featured ? 1 : 0, values.note, values.actor, Date.now(),
       ])
-      if (values.status === 'approved' && values.version?.source.type !== 'hosted') {
+      if (values.version?.source.type !== 'hosted') {
         await tx.run('DELETE FROM market_package_blobs WHERE tenant_id = $1 AND name = $2', [tenantId, name])
         await tx.run('DELETE FROM market_packages WHERE tenant_id = $1 AND name = $2', [tenantId, name])
       }

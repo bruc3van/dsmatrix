@@ -27,6 +27,8 @@ import {
 import type { KnowledgeAttachmentsStore } from './attachments.ts'
 import type { KnowledgeSyncEngine } from './sync.ts'
 
+type UploadSessionPhase = 'receiving' | 'finishing' | 'closed'
+
 interface UploadSession {
   id: string
   spaceId: string
@@ -37,6 +39,8 @@ interface UploadSession {
   receivedBytes: number
   tempPath: string
   lastActivityAt: number
+  phase: UploadSessionPhase
+  writeChain: Promise<void>
 }
 
 const MAX_ACTIVE_UPLOADS = 16
@@ -116,9 +120,10 @@ export function createKnowledgeRemoteService(
   }
   const pruneExpiredUploads = (now = Date.now()) => {
     for (const [id, session] of uploads.entries()) {
-      if (now - session.lastActivityAt > UPLOAD_IDLE_TTL_MS) {
-        rmSync(session.tempPath, { force: true })
+      if (session.phase === 'receiving' && now - session.lastActivityAt > UPLOAD_IDLE_TTL_MS) {
+        session.phase = 'closed'
         uploads.delete(id)
+        void session.writeChain.finally(() => { rmSync(session.tempPath, { force: true }) })
       }
     }
   }
@@ -302,6 +307,8 @@ export function createKnowledgeRemoteService(
         receivedBytes: 0,
         tempPath,
         lastActivityAt: Date.now(),
+        phase: 'receiving',
+        writeChain: Promise.resolve(),
       })
       return { uploadId }
     },
@@ -310,27 +317,40 @@ export function createKnowledgeRemoteService(
       void signal
       pruneExpiredUploads()
       const session = uploads.get(uploadId)
-      if (session === undefined) throw new Error('upload session not found')
+      if (session === undefined || session.phase !== 'receiving') throw new Error('upload session not found')
       const cleaned = chunkBase64.replace(/\s+/g, '')
-      if (!BASE64_RE.test(cleaned)) {
-        rmSync(session.tempPath, { force: true })
-        uploads.delete(uploadId)
-        throw new Error('invalid base64 chunk')
-      }
-      const buf = Buffer.from(cleaned, 'base64')
-      if (buf.length > MAX_CHUNK_BYTES) {
-        rmSync(session.tempPath, { force: true })
-        uploads.delete(uploadId)
-        throw new Error(`chunk exceeds limit of ${MAX_CHUNK_BYTES} bytes`)
-      }
-      if (session.receivedBytes + buf.length > options.maxFileBytes) {
-        rmSync(session.tempPath, { force: true })
-        uploads.delete(uploadId)
-        throw new Error(`file exceeds limit of ${options.maxFileBytes} bytes`)
-      }
-      await appendFile(session.tempPath, buf)
-      session.receivedBytes += buf.length
-      session.lastActivityAt = Date.now()
+      const isSessionClosed = (): boolean => session.phase === 'closed'
+      const run = session.writeChain.then(async () => {
+        if (isSessionClosed()) throw new Error('upload session not found')
+        if (!BASE64_RE.test(cleaned)) {
+          session.phase = 'closed'
+          uploads.delete(uploadId)
+          rmSync(session.tempPath, { force: true })
+          throw new Error('invalid base64 chunk')
+        }
+        const buf = Buffer.from(cleaned, 'base64')
+        if (buf.length > MAX_CHUNK_BYTES) {
+          session.phase = 'closed'
+          uploads.delete(uploadId)
+          rmSync(session.tempPath, { force: true })
+          throw new Error(`chunk exceeds limit of ${MAX_CHUNK_BYTES} bytes`)
+        }
+        if (session.receivedBytes + buf.length > options.maxFileBytes) {
+          session.phase = 'closed'
+          uploads.delete(uploadId)
+          rmSync(session.tempPath, { force: true })
+          throw new Error(`file exceeds limit of ${options.maxFileBytes} bytes`)
+        }
+        await appendFile(session.tempPath, buf)
+        if (isSessionClosed()) {
+          rmSync(session.tempPath, { force: true })
+          throw new Error('upload session closed')
+        }
+        session.receivedBytes += buf.length
+        session.lastActivityAt = Date.now()
+      })
+      session.writeChain = run.catch(() => undefined)
+      await run
       return { ok: true }
     },
 
@@ -338,7 +358,9 @@ export function createKnowledgeRemoteService(
       void signal
       const session = uploads.get(uploadId)
       if (session !== undefined) {
+        session.phase = 'closed'
         uploads.delete(uploadId)
+        await session.writeChain
         rmSync(session.tempPath, { force: true })
       }
       return { ok: true }
@@ -347,8 +369,10 @@ export function createKnowledgeRemoteService(
     async finishUpload(uploadId: string, signal?: AbortSignal): Promise<{ ok: boolean; id: string }> {
       pruneExpiredUploads()
       const session = uploads.get(uploadId)
-      if (session === undefined) throw new Error('upload session not found')
+      if (session === undefined || session.phase !== 'receiving') throw new Error('upload session not found')
+      session.phase = 'finishing'
       uploads.delete(uploadId)
+      await session.writeChain
       try {
         if (session.totalBytes > 0 && session.receivedBytes !== session.totalBytes) {
           throw new Error(`upload incomplete: expected ${session.totalBytes} bytes, received ${session.receivedBytes}`)
@@ -367,6 +391,7 @@ export function createKnowledgeRemoteService(
           signal,
         })
       } finally {
+        session.phase = 'closed'
         rmSync(session.tempPath, { force: true })
       }
     },
@@ -429,11 +454,15 @@ export function createKnowledgeRemoteService(
     },
 
     dispose(): void {
-      for (const session of uploads.values()) {
-        rmSync(session.tempPath, { force: true })
-      }
+      const active = [...uploads.values()]
       uploads.clear()
-      cleanupUploadDir()
+      for (const session of active) {
+        session.phase = 'closed'
+        void session.writeChain.finally(() => {
+          rmSync(session.tempPath, { force: true })
+        })
+      }
+      if (active.length === 0) cleanupUploadDir()
     },
   }
 

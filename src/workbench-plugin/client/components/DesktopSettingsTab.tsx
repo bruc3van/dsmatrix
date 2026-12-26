@@ -680,7 +680,7 @@ function SoftwareUpdateSection({
                 disabled={updateBusy || update?.phase === 'checking' || update?.phase === 'downloading' || update?.phase === 'installing'}
                 onClick={() => {
                   setUpdateBusy(true)
-                  void bridge.update.check().finally(() => { setUpdateBusy(false) })
+                  void bridge.update.check().catch(() => undefined).finally(() => { setUpdateBusy(false) })
                 }}
               >
                 {t('set.update.check')}
@@ -692,7 +692,7 @@ function SoftwareUpdateSection({
                   disabled={updateBusy || update?.phase === 'downloading' || update?.phase === 'installing'}
                   onClick={() => {
                     setUpdateBusy(true)
-                    void bridge.update.install().finally(() => { setUpdateBusy(false) })
+                    void bridge.update.install().catch(() => undefined).finally(() => { setUpdateBusy(false) })
                   }}
                 >
                   {updateActionLabel}

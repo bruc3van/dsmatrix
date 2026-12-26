@@ -191,15 +191,17 @@ export function createMacFolderAccessController(options: MacFolderAccessOptions)
   let watcher: FSWatcher | undefined
   let watchedHome: string | undefined
   let debounce: ReturnType<typeof setTimeout> | undefined
+  let disposed = false
 
   async function checkPaths(workspaces: readonly string[]): Promise<void> {
-    if (!options.managesRuntime() || workspaces.length === 0) return
+    if (disposed || !options.managesRuntime() || workspaces.length === 0) return
     const skip = new Set([...options.dismissed(), ...raised])
     const denied = await findDeniedFolders(workspaces, options.home, skip, options.probe)
-    // The runtime may have been replaced while probing.
-    if (denied.length === 0 || !options.managesRuntime()) return
+    // The runtime may have been replaced or disposed while probing.
+    if (disposed || denied.length === 0 || !options.managesRuntime()) return
     for (const entry of denied) raised.add(entry.folder)
     const answer = await options.ask(folderAccessMessage(denied, options.chinese()))
+    if (disposed) return
     if (answer.checkboxChecked) options.dismiss(denied.map(entry => entry.folder))
     if (answer.response === 0) options.openSettings()
   }
@@ -217,12 +219,12 @@ export function createMacFolderAccessController(options: MacFolderAccessOptions)
 
   /** Probe now; a request made mid-check runs once more afterwards. */
   function check(targetWorkspaces?: readonly string[]): Promise<void> {
-    if (platform !== 'darwin') return Promise.resolve()
+    if (disposed || platform !== 'darwin') return Promise.resolve()
     mergePendingTargets(targetWorkspaces)
     if (running !== undefined) return running
     running = (async () => {
       try {
-        while (pendingTargets !== undefined) {
+        while (!disposed && pendingTargets !== undefined) {
           const next = pendingTargets
           pendingTargets = undefined
           const paths = next === 'all' ? readWorkspacePaths(options.dshHome()) : [...next]
@@ -260,6 +262,7 @@ export function createMacFolderAccessController(options: MacFolderAccessOptions)
         if (debounce !== undefined) clearTimeout(debounce)
         debounce = setTimeout(() => {
           debounce = undefined
+          if (disposed) return
           const current = tryReadWorkspacePaths(home)
           if (current === undefined) return
           const added = current.filter(path => !knownWorkspaces.has(path))
@@ -275,12 +278,13 @@ export function createMacFolderAccessController(options: MacFolderAccessOptions)
 
   /** Called whenever the Web UI finishes loading. */
   function onWebUiLoaded(): Promise<void> {
-    if (platform !== 'darwin' || !options.managesRuntime()) return Promise.resolve()
+    if (disposed || platform !== 'darwin' || !options.managesRuntime()) return Promise.resolve()
     watchWorkspaces()
     return Promise.resolve()
   }
 
   function dispose(): void {
+    disposed = true
     if (debounce !== undefined) {
       clearTimeout(debounce)
       debounce = undefined

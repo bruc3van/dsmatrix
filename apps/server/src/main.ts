@@ -49,7 +49,12 @@ if (process.argv[2] === 'recover-admin') {
     }
   }
 
+  let shuttingDown = false
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
-    process.on(signal, () => { void app.close().finally(() => process.exit(0)) })
+    process.on(signal, () => {
+      if (shuttingDown) return
+      shuttingDown = true
+      void app.close().finally(() => process.exit(0))
+    })
   }
 }

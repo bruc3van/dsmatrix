@@ -422,7 +422,10 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     if (mode === 'off') throw new HttpError(403, 'password_login_disabled', 'Password sign-in is disabled for this organisation.')
     const current = await flow(flowId)
     if (current.kind === 'client' && mode !== 'all') throw new HttpError(403, 'password_login_disabled', 'Password sign-in is disabled for this organisation.')
-    await store.db.run('UPDATE login_flows SET pending_user_id = NULL WHERE tenant_id = $1 AND id = $2 AND pending_user_id IS NOT NULL', [store.tenantId, current.id])
+    await store.db.run(
+      'UPDATE login_flows SET idp = NULL, idp_nonce = NULL, idp_verifier = NULL, pending_user_id = NULL WHERE tenant_id = $1 AND id = $2',
+      [store.tenantId, current.id],
+    )
     const email = rawEmail.trim().toLowerCase()
     if (email === '' || password === '') {
       return { kind: 'retry', flow: current, errorCode: 'invalid_credentials', email }
@@ -685,9 +688,9 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
 
   async function revokeSession(sessionId: string, reason?: string): Promise<void> {
     if (reason !== undefined) {
-      await store.db.run('UPDATE sessions SET revoked = 1, revoked_reason = $1 WHERE id = $2', [reason, sessionId])
+      await store.db.run('UPDATE sessions SET revoked = 1, revoked_reason = $1 WHERE id = $2 AND revoked = 0', [reason, sessionId])
     } else {
-      await store.db.run('UPDATE sessions SET revoked = 1 WHERE id = $1', [sessionId])
+      await store.db.run('UPDATE sessions SET revoked = 1 WHERE id = $1 AND revoked = 0', [sessionId])
     }
     await store.db.run('DELETE FROM access_tokens WHERE session_id = $1', [sessionId])
   }

@@ -85,8 +85,11 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
   const open = modalSessionId !== null && modalSessionId !== ''
   const sessionId = modalSessionId ?? ''
 
-  const [loading, setLoading] = useState(false)
-  const [saving, setSaving] = useState(false)
+  type ModalPhase = 'idle' | 'loading' | 'load_error' | 'ready' | 'saving'
+  const [modalPhase, setModalPhase] = useState<ModalPhase>('idle')
+  const loading = modalPhase === 'loading'
+  const saving = modalPhase === 'saving'
+  const retryLoadNeeded = modalPhase === 'load_error'
   const [scope, setScope] = useState<AttachScope>('workspace')
   const [workspacePath, setWorkspacePath] = useState<string | undefined>(undefined)
   const [initialByScope, setInitialByScope] = useState<ScopeBuckets>(emptyBuckets)
@@ -99,7 +102,6 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
   const [searchResults, setSearchResults] = useState<KnowledgeEntryItem[]>([])
   const [searching, setSearching] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
-  const [retryLoadNeeded, setRetryLoadNeeded] = useState(false)
 
   const modalRef = useRef<HTMLDivElement | null>(null)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
@@ -140,9 +142,8 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
     const remote = ctx.remote.knowledge
     if (remote === undefined) return
     const seq = ++loadSeqRef.current
-    setLoading(true)
+    setModalPhase('loading')
     setErrorMsg(null)
-    setRetryLoadNeeded(false)
 
     const ws = resolveSessionWorkspace(ctx, targetSessionId)
     setWorkspacePath(ws)
@@ -171,8 +172,7 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
       setEntriesByNode(loadedEntries)
       setExpandedSpaces(syncedSpaces.length === 1 && syncedSpaces[0] !== undefined ? new Set([syncedSpaces[0].id]) : new Set())
       setErrorMsg(formatRemoteError(attResult.error, formatText(t, 'attach.loadFail'), t))
-      setRetryLoadNeeded(true)
-      setLoading(false)
+      setModalPhase('load_error')
       return
     }
 
@@ -239,7 +239,7 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
     setEntriesByNode(loadedEntries)
     setExpandedSpaces(initialExpandedSpaces)
     setExpandedDirs(nextExpandedDirs)
-    setLoading(false)
+    setModalPhase('ready')
   }, [ctx, spaceById, store, syncedSpaces, t])
 
   const closeModal = useCallback(() => {
@@ -248,6 +248,7 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
     searchSeqRef.current += 1
     loadedSessionRef.current = null
     backdropPointerDownRef.current = false
+    setModalPhase('idle')
     store.closeAttachModal()
   }, [saving, store])
 
@@ -413,8 +414,10 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
   }
 
   const toggleNode = useCallback(async (ref: KnowledgeAttachmentRef) => {
+    if (modalPhase !== 'ready') return
     const spaceMeta = spaceById.get(ref.spaceId)
     if (spaceMeta === undefined) return
+    const seq = loadSeqRef.current
     setErrorMsg(null)
     const targetScope = scope
     const currentBucket = selectedByScope[targetScope]
@@ -442,6 +445,7 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
           }
         }
       }))
+      if (seq !== loadSeqRef.current) return
       const failed = fetched.find(item => !item.res.ok)
       if (failed !== undefined && !failed.res.ok) {
         setErrorMsg(formatRemoteError(failed.res.error, formatText(t, 'attach.loadFail'), t))
@@ -454,22 +458,27 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
       setEntriesByNode(prev => ({ ...prev, ...fetchedMap }))
       mergedEntries = { ...entriesByNodeRef.current, ...fetchedMap }
     }
+    if (seq !== loadSeqRef.current) return
     setSelectedByScope((prev) => ({
       ...prev,
       [targetScope]: toggleSelectionNode(prev[targetScope], ref, { id: spaceMeta.id, slug: spaceMeta.slug }, mergedEntries),
     }))
-  }, [ctx, scope, selectedByScope, spaceById, t])
+  }, [ctx, modalPhase, scope, selectedByScope, spaceById, t])
 
   const clearCurrentScope = () => {
+    if (modalPhase !== 'ready') return
     setSelectedByScope(prev => ({ ...prev, [scope]: new Map() }))
   }
 
   const save = async () => {
     const remote = ctx.remote.knowledge
-    if (remote === undefined || saving || !open) return
-    setSaving(true)
+    if (remote === undefined || modalPhase !== 'ready' || !open) return
+    loadSeqRef.current += 1
+    searchSeqRef.current += 1
+    setModalPhase('saving')
     setErrorMsg(null)
     let anySaved = false
+    let closed = false
     try {
       const wsChanged = workspacePath !== undefined && !areAttachmentMapsEqual(initialByScope.workspace, selectedByScope.workspace)
       const sessChanged = !areAttachmentMapsEqual(initialByScope.session, selectedByScope.session)
@@ -502,12 +511,14 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
       if (anySaved) store.notifyAttachmentsChanged()
       loadedSessionRef.current = null
       backdropPointerDownRef.current = false
+      closed = true
+      setModalPhase('idle')
       store.closeAttachModal()
     } catch (error) {
       if (anySaved) store.notifyAttachmentsChanged()
       setErrorMsg(error instanceof Error ? error.message : formatText(t, 'browse.saveFail'))
     } finally {
-      setSaving(false)
+      if (!closed) setModalPhase('ready')
     }
   }
 
@@ -921,7 +932,7 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
             <button
               type="button"
               className="dsh_kb_actionBtn is-primary"
-              disabled={saving || loading}
+              disabled={modalPhase !== 'ready'}
               onClick={() => void save()}
             >
               {saving ? formatText(t, 'attach.saving') : formatText(t, 'attach.save')}

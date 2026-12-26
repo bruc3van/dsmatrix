@@ -511,7 +511,18 @@ export function EnterpriseAccountOrgSection({
                     />
                     <div className="dsh_wb_groupHint">{t('wb.password.hint')}</div>
                     <div className="dsh_wb_actionRow">
-                      <button type="button" className="dsh_wb_btn" disabled={pwdBusy} onClick={() => { setPwdOpen(false); setPwdNote(null) }}>
+                      <button
+                        type="button"
+                        className="dsh_wb_btn"
+                        disabled={pwdBusy}
+                        onClick={() => {
+                          setCurrentPwd('')
+                          setNextPwd('')
+                          setConfirmPwd('')
+                          setPwdOpen(false)
+                          setPwdNote(null)
+                        }}
+                      >
                         {t('wb.password.cancelBtn')}
                       </button>
                       <button type="submit" className="dsh_wb_btn is-primary" disabled={pwdBusy}>

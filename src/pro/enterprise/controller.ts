@@ -556,30 +556,45 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   }
   let stopped = false
   let onRetiredCallback: ((readiness: Readiness) => void) | undefined
-  let retired = false
-  let retiringPromise: Promise<void> | undefined
+  type RetirementMachineState =
+    | { readonly kind: 'active' }
+    | { readonly kind: 'retiring'; readonly token: symbol; readonly promise: Promise<void> }
+    | { readonly kind: 'retired' }
+  let retirementState: RetirementMachineState = { kind: 'active' }
+  const isRetiredOrRetiring = (): boolean => retirementState.kind !== 'active'
+  const awaitRetiringIfAny = async (): Promise<void> => {
+    if (retirementState.kind === 'retiring') await retirementState.promise
+  }
+  const finishRetiring = (token: symbol, failed: boolean): void => {
+    if (retirementState.kind === 'retiring' && retirementState.token === token) {
+      retirementState = failed ? { kind: 'active' } : { kind: 'retired' }
+    }
+  }
   let lastReportedAgentRuntimeJson = ''
   let reportingAgentRuntime = false
   let pendingAgentRuntimeReport = false
 
   const retireOnce = async (run: () => Promise<void>): Promise<void> => {
-    if (stopped && retiringPromise === undefined) return
-    if (retiringPromise !== undefined) {
-      await retiringPromise
+    if (retirementState.kind === 'retired') return
+    if (retirementState.kind === 'retiring') {
+      await retirementState.promise
       return
     }
-    if (retired) return
-    retiringPromise = (async () => {
-      retired = true
+    if (stopped) return
+    const token = Symbol('retire')
+    let failed = false
+    const promise = (async () => {
       try {
         await run()
       } catch (error) {
-        retired = false
-        retiringPromise = undefined
+        failed = true
         options.log('[enterprise] retirement handler failed: ' + errorDetail(error))
+      } finally {
+        finishRetiring(token, failed)
       }
     })()
-    await retiringPromise
+    retirementState = { kind: 'retiring', token, promise }
+    await promise
   }
 
   const triggerTerminalSessionError = (error: SessionError): Promise<void> => {
@@ -1612,8 +1627,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   function startPolling(onRetired: (readiness: Readiness) => void): void {
     if (source.kind !== 'server' || !active() || pollTimer !== undefined) return
     onRetiredCallback = onRetired
-    retired = false
-    retiringPromise = undefined
+    retirementState = { kind: 'active' }
     let activeTick: Promise<SyncOutcome> | undefined
     let queuedForcedTick: Promise<SyncOutcome> | undefined
     let activeTickForced = false
@@ -1623,8 +1637,8 @@ export function createEnterpriseController(options: EnterpriseOptions) {
 
     const runTick = async (forceReconcile = false): Promise<SyncOutcome> => {
       const current = serverSession()
-      if (stopped || retired || current === undefined) {
-        if (retiringPromise !== undefined) await retiringPromise
+      if (stopped || isRetiredOrRetiring() || current === undefined) {
+        await awaitRetiringIfAny()
         return 'unavailable'
       }
       if (!current.isSignedIn()) {
@@ -1658,8 +1672,8 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       }
       try {
         const state = await current.fetchDesiredState()
-        if (stopped || retired) {
-          if (retiringPromise !== undefined) await retiringPromise
+        if (stopped || isRetiredOrRetiring()) {
+          await awaitRetiringIfAny()
           return 'unavailable'
         }
         backOnline()
@@ -1702,8 +1716,8 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         emitSync(result, { revision: state.revision })
         return result
       } catch (error) {
-        if (stopped || retired) {
-          if (retiringPromise !== undefined) await retiringPromise
+        if (stopped || isRetiredOrRetiring()) {
+          await awaitRetiringIfAny()
           return 'unavailable'
         }
         if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required' || (error.code === 'clock_skew' && !hasUsableServerCache()))) {
@@ -1757,7 +1771,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     const checkPeriod = Math.min(ACTIVITY_CHECK_INTERVAL_MS, activityInterval)
     activityTimer = setInterval(() => {
       void (async () => {
-        if (stopped || retired || screenLocked || suspended || reportingActivity) return
+        if (stopped || isRetiredOrRetiring() || screenLocked || suspended || reportingActivity) return
         const current = serverSession()
         if (current === undefined) return
         if (!current.isSignedIn()) {
@@ -1798,6 +1812,15 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     let failures = 0
     let fastReturns = 0
     const minIntervalMs = options.watchMinIntervalMs ?? 1_000
+    const abortableSleep = (ms: number, signal: AbortSignal): Promise<void> => {
+      if (signal.aborted || ms <= 0) return Promise.resolve()
+      return new Promise((resolve) => {
+        const onAbort = (): void => { clearTimeout(timer); resolve() }
+        const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve() }, ms)
+        timer.unref()
+        signal.addEventListener('abort', onAbort, { once: true })
+      })
+    }
     while (!stopped) {
       const current = serverSession()
       const revision = readCache()?.state.revision
@@ -1805,22 +1828,13 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         await triggerMissingSession()
         return
       }
+      watchAbort = new AbortController()
       if (current === undefined || revision === undefined) {
-        await new Promise(resolve => setTimeout(resolve, options.offlineRetryBaseMs ?? 30_000).unref())
+        await abortableSleep(options.offlineRetryBaseMs ?? 30_000, watchAbort.signal)
         continue
       }
       const wasOffline = offlineReason !== undefined
       const startedAt = Date.now()
-      watchAbort = new AbortController()
-      const abortableSleep = (ms: number, signal: AbortSignal): Promise<void> => {
-        if (signal.aborted || ms <= 0) return Promise.resolve()
-        return new Promise((resolve) => {
-          const onAbort = (): void => { clearTimeout(timer); resolve() }
-          const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve() }, ms)
-          timer.unref()
-          signal.addEventListener('abort', onAbort, { once: true })
-        })
-      }
       try {
         const answer = await current.watch(revision, watchAbort.signal)
         if (stopped) return
@@ -1935,8 +1949,8 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       await triggerMissingSession()
       return 'unavailable'
     }
-    if (retired) {
-      if (retiringPromise !== undefined) await retiringPromise
+    if (isRetiredOrRetiring()) {
+      await awaitRetiringIfAny()
       return 'unavailable'
     }
     if (pollTick === undefined) {

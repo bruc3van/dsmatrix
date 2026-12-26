@@ -81,13 +81,15 @@ export function ConfirmModal({
 }: ConfirmModalProps) {
   const modalRef = useRef<HTMLDivElement | null>(null)
   const cancelButtonRef = useRef<HTMLButtonElement | null>(null)
+  const busyRef = useRef(busy)
+  busyRef.current = busy
 
   useEffect(() => {
     if (!open || typeof document === 'undefined') return
     const previousFocus = document.activeElement as unknown as FocusableElementLike | null
     const cancelBtn = cancelButtonRef.current as unknown as FocusableElementLike | null
     const container = modalRef.current as unknown as ModalContainerLike | null
-    if (!busy && cancelBtn !== null && typeof cancelBtn.focus === 'function') {
+    if (!busyRef.current && cancelBtn !== null && typeof cancelBtn.focus === 'function') {
       cancelBtn.focus()
     } else if (container !== null && typeof container.focus === 'function') {
       container.focus()
@@ -97,7 +99,7 @@ export function ConfirmModal({
         previousFocus.focus()
       }
     }
-  }, [open, busy])
+  }, [open])
 
   useEffect(() => {
     if (!open || typeof window === 'undefined') return

@@ -148,6 +148,19 @@ export function SkillsTab({
   const modalRef = useRef<HTMLDivElement | null>(null)
   const skillIdInputRef = useRef<HTMLInputElement | null>(null)
   const previousFocusRef = useRef<HTMLElement | null>(null)
+  const importSeqRef = useRef<number>(0)
+  const nextImportSeq = (): number => {
+    const next = (importSeqRef.current ?? 0) + 1
+    importSeqRef.current = next
+    return next
+  }
+
+  const readOnly = mode !== 'server'
+  const closeSubmitModal = (): void => {
+    nextImportSeq()
+    setSubmitError(null)
+    setSubmitOpen(false)
+  }
 
   useEffect(() => {
     if (!submitOpen || typeof document === 'undefined') return
@@ -168,6 +181,7 @@ export function SkillsTab({
     if (!submitOpen || typeof window === 'undefined') return
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key === 'Escape' && !submitting) {
+        nextImportSeq()
         setSubmitError(null)
         setSubmitOpen(false)
         return
@@ -201,21 +215,22 @@ export function SkillsTab({
   }, [submitOpen, submitting])
 
   const hasProfileSkills = useMemo(() => skills.some(item => item.distribution === 'profile'), [skills])
+  const effectiveFilter: SkillFilter = readOnly || (!hasProfileSkills && filter === 'profile') ? 'all' : filter
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
     return skills.filter((item) => {
-      if (filter === 'profile' && item.distribution !== 'profile') return false
-      if (filter === 'everyone' && item.distribution !== 'everyone') return false
-      if (filter === 'optional' && item.distribution !== 'optional') return false
-      if (filter === 'installed' && !item.installed) return false
+      if (effectiveFilter === 'profile' && item.distribution !== 'profile') return false
+      if (effectiveFilter === 'everyone' && item.distribution !== 'everyone') return false
+      if (effectiveFilter === 'optional' && item.distribution !== 'optional') return false
+      if (effectiveFilter === 'installed' && !item.installed) return false
       if (q !== '') {
         const hay = `${item.title} ${item.description ?? ''} ${item.id} ${(item.sourceProfiles ?? []).join(' ')}`.toLowerCase()
         if (!hay.includes(q)) return false
       }
       return true
     })
-  }, [skills, query, filter])
+  }, [skills, query, effectiveFilter])
 
   const effectiveFiles = useMemo<Record<string, string>>(
     () => (importedPkg !== null ? { ...importedPkg.files, 'SKILL.md': content } : { 'SKILL.md': content }),
@@ -284,6 +299,7 @@ export function SkillsTab({
 
   const handleZipSelected = async (file: File | undefined): Promise<void> => {
     if (file === undefined) return
+    const seq = nextImportSeq()
     if (file.size > MAX_SKILL_ZIP_BYTES) {
       setPkgFatalError(t('wb.skills.zipTooLarge', {
         max: String(Math.round(MAX_SKILL_ZIP_BYTES / (1024 * 1024))),
@@ -292,10 +308,13 @@ export function SkillsTab({
     }
     try {
       const buffer = await file.arrayBuffer()
+      if (seq !== importSeqRef.current) return
       const fallbackName = file.name.replace(/\.zip$/i, '')
       const parsed = await parseSkillZip(new Uint8Array(buffer), inflateRawBrowser, { fallbackName })
+      if (seq !== importSeqRef.current) return
       applyImportedPackage(parsed, parsed.ok ? undefined : parsed.fatalError)
     } catch (err) {
+      if (seq !== importSeqRef.current) return
       applyImportedPackage(
         {
           ok: false,
@@ -321,6 +340,7 @@ export function SkillsTab({
 
   const handleFolderSelected = async (fileList: FileList | null): Promise<void> => {
     if (fileList === null || fileList.length === 0) return
+    const seq = nextImportSeq()
     const MAX_FOLDER_SCAN_ENTRIES = 10_000
     try {
       const entries: Array<{ relativePath: string; size: number; readBytes: () => Promise<Uint8Array> }> = []
@@ -349,16 +369,19 @@ export function SkillsTab({
         return
       }
       const built = await buildSkillPackageFromEntries(entries)
+      if (seq !== importSeqRef.current) return
       applyImportedPackage(
         ignoredSkipped > 0 ? { ...built, ignoredCount: built.ignoredCount + ignoredSkipped } : built,
         truncated ? t('wb.skills.folderTruncated', { max: String(MAX_FOLDER_SCAN_ENTRIES) }) : undefined,
       )
     } catch (err) {
+      if (seq !== importSeqRef.current) return
       setPkgFatalError(t('wb.skills.pkgParseErr', { reason: err instanceof Error ? err.message : String(err) }))
     }
   }
 
   const handleClearPackage = (): void => {
+    nextImportSeq()
     setImportedPkg(null)
     setPkgFatalError(null)
     setActiveFilePath('SKILL.md')
@@ -457,7 +480,6 @@ export function SkillsTab({
     }
   }
 
-  const readOnly = mode !== 'server'
   const blockedByPkg = liveValidation.errors.length > 0
 
   return (
@@ -491,8 +513,8 @@ export function SkillsTab({
               <button
                 key={key}
                 type="button"
-                aria-pressed={filter === key ? 'true' : 'false'}
-                className={`dsh_wb_filterPill ${filter === key ? 'is-active' : ''}`}
+                aria-pressed={effectiveFilter === key ? 'true' : 'false'}
+                className={`dsh_wb_filterPill ${effectiveFilter === key ? 'is-active' : ''}`}
                 onClick={() => { setFilter(key) }}
               >
                 {t(labelKey)}
@@ -548,8 +570,7 @@ export function SkillsTab({
           role="presentation"
           onClick={() => {
             if (!submitting) {
-              setSubmitError(null)
-              setSubmitOpen(false)
+              closeSubmitModal()
             }
           }}
         >
@@ -574,8 +595,7 @@ export function SkillsTab({
                   aria-label={t('wb.password.cancelBtn')}
                   disabled={submitting}
                   onClick={() => {
-                    setSubmitError(null)
-                    setSubmitOpen(false)
+                    closeSubmitModal()
                   }}
                 >
                   <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" aria-hidden="true">
@@ -599,7 +619,11 @@ export function SkillsTab({
                       disabled={submitting}
                       aria-selected={submitMode === key ? 'true' : 'false'}
                       className={`dsh_wb_filterPill ${submitMode === key ? 'is-active' : ''}`}
-                      onClick={() => { setSubmitMode(key) }}
+                      onClick={() => {
+                        nextImportSeq()
+                        setSubmitMode(key)
+                        if (key === 'edit') setPkgFatalError(null)
+                      }}
                     >
                       {t(labelKey)}
                     </button>
@@ -789,8 +813,7 @@ export function SkillsTab({
                   className="dsh_wb_btn"
                   disabled={submitting}
                   onClick={() => {
-                    setSubmitError(null)
-                    setSubmitOpen(false)
+                    closeSubmitModal()
                   }}
                 >
                   {t('wb.password.cancelBtn')}

@@ -3,7 +3,7 @@ import { lang, setLang, t, tf } from './i18n.js'
 import { api, ROLE_LABEL, setUnauthorizedHandler } from './api.js'
 import { sameDirtyScope } from './hash-scope.js'
 import { closeFloatingOverlays } from './org-tree.js'
-import { badge, button, callout, closeAllDialogs, confirmAction, field, h, hideTooltip, icon, initials, openDialog, orgDisplayName, passwordInputWrap, setFieldError, toast } from './ui.js'
+import { badge, button, callout, closeAllDialogs, confirmAction, empty, field, h, hideTooltip, icon, initials, openDialog, orgDisplayName, passwordInputWrap, setFieldError, toast } from './ui.js'
 import * as overview from './page-overview.js'
 import * as members from './page-members.js'
 import * as profiles from './page-profiles.js'
@@ -557,6 +557,7 @@ async function route() {
   location.replace('#/overview')
 }
 
+let leaveConfirmOpen = false
 window.addEventListener('hashchange', () => {
   if (me === null) { rememberReturnHash(); return }
   const nextHash = location.hash
@@ -574,7 +575,10 @@ window.addEventListener('hashchange', () => {
   }
   if (dirty && !staying) {
     history.replaceState(null, '', lastHash)
+    if (leaveConfirmOpen) return
+    leaveConfirmOpen = true
     void confirmAction({ title: t('离开当前页面？'), text: t('未保存的修改将会丢失'), confirmLabel: t('离开'), keepOnRoute: true }).then((confirmed) => {
+      leaveConfirmOpen = false
       if (!confirmed) return
       history.replaceState(null, '', nextHash)
       proceed()
@@ -1052,11 +1056,14 @@ window.addEventListener('storage', (event) => {
   } catch { /* ignore malformed payload */ }
   handleSessionLost(reason, false)
 })
-let initialBootstrap = null
-try { initialBootstrap = await api('GET', '/admin/api/bootstrap') } catch { initialBootstrap = null }
-if (initialBootstrap?.authenticated === false) {
-  await login(initialBootstrap)
-} else {
+async function boot() {
+  root.replaceChildren(h('div', { class: 'center' }, h('span', { class: 'spinner', role: 'status', 'aria-label': t('正在加载') })))
+  let initialBootstrap = null
+  try { initialBootstrap = await api('GET', '/admin/api/bootstrap') } catch { initialBootstrap = null }
+  if (initialBootstrap?.authenticated === false) {
+    await login(initialBootstrap)
+    return
+  }
   try {
     me = await api('GET', '/admin/api/me')
     const savedHash = consumeReturnHash()
@@ -1064,7 +1071,18 @@ if (initialBootstrap?.authenticated === false) {
     lastHash = location.hash
     await route()
   } catch (error) {
-    if (error.status === 401) await login(initialBootstrap)
-    else toast(error.message, 'bad')
+    if (error.status === 401) {
+      await login(initialBootstrap)
+      return
+    }
+    const retryBtn = button(t('刷新'), { kind: 'primary', onclick: () => void boot() })
+    root.replaceChildren(
+      h('main', { class: 'center' },
+        h('section', { class: 'panel' },
+          empty({ iconName: 'alert', title: t('出错了'), text: error.message || t('出错了'), action: retryBtn }))),
+    )
+    toast(error.message, 'bad')
   }
 }
+
+await boot()

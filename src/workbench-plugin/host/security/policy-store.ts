@@ -120,8 +120,10 @@ export function createHostSecurityPolicyStore(options: {
   const listeners = new Set<() => void>()
   let watcher: FSWatcher | undefined
   let pollTimer: ReturnType<typeof setInterval> | undefined
+  let disposed = false
 
   const notify = (): void => {
+    if (disposed) return
     for (const listener of listeners) {
       try {
         listener()
@@ -138,6 +140,7 @@ export function createHostSecurityPolicyStore(options: {
   }
 
   const reload = (): void => {
+    if (disposed) return
     const prevSerialized = JSON.stringify(localGuardrails)
     const { guardrails, corrupt } = readLocalSecurityGuardrails(clientHome)
     if (corrupt) {
@@ -155,9 +158,18 @@ export function createHostSecurityPolicyStore(options: {
   try {
     mkdirSync(clientHome, { recursive: true })
     watcher = watch(clientHome, (_eventType, filename) => {
+      if (disposed) return
       if (filename === null || filename === undefined || String(filename) === LOCAL_GUARDRAILS_FILENAME) {
         reload()
       }
+    })
+    watcher.on('error', () => {
+      try {
+        watcher?.close()
+      } catch (_watcherErr) {
+        // Fall back to periodic polling when fs.watch fails.
+      }
+      watcher = undefined
     })
     watcher.unref?.()
   } catch {
@@ -182,18 +194,19 @@ export function createHostSecurityPolicyStore(options: {
     isEnterprise: () => enterprise,
     isLocked: () => enterprise && enterprisePolicy?.locked === true,
     updateEnterprisePolicy(policy: DesiredSecurityPolicy | undefined): void {
-      if (policy !== undefined) {
-        enterprisePolicy = structuredClone(policy)
-      }
+      if (disposed) return
+      enterprisePolicy = policy !== undefined ? structuredClone(policy) : undefined
       recompute()
       notify()
     },
     reload,
     onChange(listener: () => void): () => void {
+      if (disposed) return () => undefined
       listeners.add(listener)
       return () => { listeners.delete(listener) }
     },
     dispose(): void {
+      disposed = true
       if (watcher !== undefined) {
         try {
           watcher.close()

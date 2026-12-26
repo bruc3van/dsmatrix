@@ -54,8 +54,8 @@ export class KnowledgeClientStore {
   private readonly ctx: KnowledgeClientContext
   private listeners = new Set<() => void>()
   private streamDispose: (() => Promise<void> | void) | undefined
-  private stopped = false
-  private started = false
+  private lifecycleState: 'idle' | 'starting' | 'streaming' | 'disposed' = 'idle'
+  private lifecycleEpoch = 0
 
   constructor(ctx: KnowledgeClientContext) {
     this.ctx = ctx
@@ -86,7 +86,9 @@ export class KnowledgeClientStore {
 
   openAttachModal(sessionId: string, returnFocusEl?: FocusableElementLike | null): void {
     if (this.attachModalSessionId === sessionId) return
-    this.returnFocusEl = returnFocusEl !== undefined ? returnFocusEl : captureActiveElement()
+    if (this.attachModalSessionId === null || returnFocusEl !== undefined) {
+      this.returnFocusEl = returnFocusEl !== undefined ? returnFocusEl : captureActiveElement()
+    }
     this.attachModalSessionId = sessionId
     for (const listener of this.listeners) listener()
   }
@@ -120,44 +122,45 @@ export class KnowledgeClientStore {
   }
 
   async start(): Promise<void> {
-    if (this.started) return
-    this.started = true
-    this.stopped = false
+    if (this.lifecycleState !== 'idle') return
     const remote = this.ctx.remote.knowledge
-    if (remote === undefined) {
-      this.started = false
-      return
-    }
+    if (remote === undefined) return
+    const epoch = ++this.lifecycleEpoch
+    this.lifecycleState = 'starting'
     try {
       const initial = await remote.getSnapshot()
-      if (this.stopped) return
+      if (this.lifecycleEpoch !== epoch || this.lifecycleState !== 'starting') return
       if (initial.ok) this.setSnapshot(initial.value)
     } catch {
-      if (this.stopped) return
+      if (this.lifecycleEpoch !== epoch || this.lifecycleState !== 'starting') return
     }
-    if (this.stopped) return
+    if (this.lifecycleEpoch !== epoch || this.lifecycleState !== 'starting') return
     const stream = this.ctx.remote.$stream({
       name: 'knowledge-watch',
       open: (signal) => remote.watch(signal),
       ended: () => createCarrierLostError('knowledge stream ended'),
     })
+    this.lifecycleState = 'streaming'
     this.streamDispose = () => stream.dispose()
     void (async () => {
-      try {
+      const consumeStream = async (): Promise<void> => {
         for await (const item of stream) {
-          if (this.stopped) break
+          if (this.lifecycleEpoch !== epoch) break
           item.accept()
           this.setSnapshot(item.value)
         }
-      } catch {
+      }
+      try {
+        await consumeStream()
+      } catch (_streamEnded) {
         // Stream terminated during unload or reconnect.
       }
     })()
   }
 
   async dispose(): Promise<void> {
-    this.stopped = true
-    this.started = false
+    this.lifecycleEpoch += 1
+    this.lifecycleState = 'disposed'
     const disposeStream = this.streamDispose
     this.streamDispose = undefined
     await disposeStream?.()

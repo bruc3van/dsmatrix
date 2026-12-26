@@ -210,6 +210,7 @@ export function createOidc(config: OidcConfig, fetchImpl: typeof fetch = fetch):
     },
     async test() {
       metadata = undefined
+      jwks = undefined
       const found = await discover()
       for (const key of ['issuer', 'authorization_endpoint', 'token_endpoint', 'jwks_uri'] as const) {
         if (typeof found[key] !== 'string' || found[key].trim() === '') {

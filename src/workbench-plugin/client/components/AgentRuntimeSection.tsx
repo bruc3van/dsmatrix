@@ -125,6 +125,7 @@ export function AgentRuntimeSection({
   }
 
   const handleSetSource = async (source: 'auto' | 'bundled'): Promise<void> => {
+    if (busy) return
     if (runtimeBridge === undefined) {
       setActionStatus({ text: t('set.runtime.unavailable'), isError: true })
       return
@@ -148,15 +149,17 @@ export function AgentRuntimeSection({
           clearMode: res.needsInstall === true ? 'on-progress-done' : 'auto-dismiss',
         })
       }
+      await onRefreshStatus()
     } catch (err) {
       fail(err)
+      await onRefreshStatus()
     } finally {
       setBusy(false)
-      await onRefreshStatus()
     }
   }
 
   const handleInstallBuiltin = async (): Promise<void> => {
+    if (busy) return
     if (runtimeBridge === undefined) {
       setActionStatus({ text: t('set.runtime.unavailable'), isError: true })
       return
@@ -174,15 +177,17 @@ export function AgentRuntimeSection({
         if (!res.saved) throw new Error(res.error ?? 'Failed')
         setActionStatus({ text: t('set.runtime.savedInstalling'), isError: false, clearMode: 'on-progress-done' })
       }
+      await onRefreshStatus()
     } catch (err) {
       fail(err)
+      await onRefreshStatus()
     } finally {
       setBusy(false)
-      await onRefreshStatus()
     }
   }
 
   const handleRecheck = async (): Promise<void> => {
+    if (busy) return
     if (runtimeBridge === undefined) {
       setActionStatus({ text: t('set.runtime.unavailable'), isError: true })
       return
@@ -211,6 +216,7 @@ export function AgentRuntimeSection({
   }
 
   const handleImport = async (): Promise<void> => {
+    if (busy) return
     if (runtimeBridge === undefined) {
       setActionStatus({ text: t('set.runtime.unavailable'), isError: true })
       return
@@ -226,15 +232,17 @@ export function AgentRuntimeSection({
       }
       if (!res.ok) throw new Error(res.error ?? 'Failed')
       setActionStatus({ text: t('set.runtime.imported', { ver: res.version ?? '' }), isError: false })
+      await onRefreshStatus()
     } catch (err) {
       fail(err)
+      await onRefreshStatus()
     } finally {
       setBusy(false)
-      await onRefreshStatus()
     }
   }
 
   const handleRepair = async (): Promise<void> => {
+    if (busy) return
     if (runtimeBridge === undefined) {
       setActionStatus({ text: t('set.runtime.unavailable'), isError: true })
       return
@@ -246,15 +254,17 @@ export function AgentRuntimeSection({
       const res = await runtimeBridge.repair()
       if (!res.ok) throw new Error(res.error ?? 'Failed')
       setActionStatus({ text: t('set.runtime.repaired'), isError: false })
+      await onRefreshStatus()
     } catch (err) {
       fail(err)
+      await onRefreshStatus()
     } finally {
       setBusy(false)
-      await onRefreshStatus()
     }
   }
 
   const handleRemove = async (): Promise<void> => {
+    if (busy) return
     if (runtimeBridge === undefined) {
       setActionStatus({ text: t('set.runtime.unavailable'), isError: true })
       return
@@ -266,27 +276,29 @@ export function AgentRuntimeSection({
       const res = await runtimeBridge.remove()
       if (!res.ok) throw new Error(res.error ?? 'Failed')
       setActionStatus({ text: t('set.runtime.removed'), isError: false })
+      await onRefreshStatus()
     } catch (err) {
       fail(err)
+      await onRefreshStatus()
     } finally {
       setBusy(false)
-      await onRefreshStatus()
     }
   }
 
   const handleCleanupLegacy = async (): Promise<void> => {
-    if (runtimeBridge?.cleanupLegacy === undefined) return
+    if (busy || runtimeBridge?.cleanupLegacy === undefined) return
     setBusy(true)
     setActionStatus({ text: t('set.runtime.legacyCleanupBusy'), isError: false })
     try {
       const res = await runtimeBridge.cleanupLegacy()
       if (!res.ok) throw new Error(res.error ?? 'Failed')
       setActionStatus({ text: t('set.runtime.legacyCleanupDone'), isError: false, clearMode: 'auto-dismiss' })
+      await onRefreshStatus()
     } catch (err) {
       fail(err)
+      await onRefreshStatus()
     } finally {
       setBusy(false)
-      await onRefreshStatus()
     }
   }
 

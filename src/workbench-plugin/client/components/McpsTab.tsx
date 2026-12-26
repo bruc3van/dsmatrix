@@ -34,23 +34,29 @@ export function McpsTab({
   const [feedback, setFeedback] = useState<{ text: string; isError: boolean } | null>(null)
 
   const hasProfileMcps = useMemo(() => mcps.some(item => item.distribution === 'profile'), [mcps])
+  const readOnly = mode !== 'server'
+  const effectiveFilter: McpFilter =
+    (readOnly && (filter === 'profile' || filter === 'enabled')) || (!hasProfileMcps && filter === 'profile')
+      ? 'all'
+      : filter
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
     return mcps.filter((item) => {
-      if (filter === 'profile' && item.distribution !== 'profile') return false
-      if (filter === 'stdio' && item.transport !== 'stdio') return false
-      if (filter === 'streamable-http' && item.transport !== 'streamable-http') return false
-      if (filter === 'enabled' && !item.installed) return false
+      if (effectiveFilter === 'profile' && item.distribution !== 'profile') return false
+      if (effectiveFilter === 'stdio' && item.transport !== 'stdio') return false
+      if (effectiveFilter === 'streamable-http' && item.transport !== 'streamable-http') return false
+      if (effectiveFilter === 'enabled' && !item.installed) return false
       if (q !== '') {
         const hay = `${item.title} ${item.description ?? ''} ${item.id} ${(item.sourceProfiles ?? []).join(' ')}`.toLowerCase()
         if (!hay.includes(q)) return false
       }
       return true
     })
-  }, [mcps, query, filter])
+  }, [mcps, query, effectiveFilter])
 
   const handleToggle = async (mcp: CompanyMcpItem, nextInstalled: boolean): Promise<void> => {
+    if (busyId !== null) return
     setBusyId(mcp.id)
     setFeedback({ text: nextInstalled ? t('wb.mcps.enabling') : t('wb.mcps.disabling'), isError: false })
     try {
@@ -67,8 +73,6 @@ export function McpsTab({
       setBusyId(null)
     }
   }
-
-  const readOnly = mode !== 'server'
 
   return (
     <div className="dsh_wb_inner">
@@ -100,8 +104,8 @@ export function McpsTab({
               <button
                 key={key}
                 type="button"
-                aria-pressed={filter === key ? 'true' : 'false'}
-                className={`dsh_wb_filterPill ${filter === key ? 'is-active' : ''}`}
+                aria-pressed={effectiveFilter === key ? 'true' : 'false'}
+                className={`dsh_wb_filterPill ${effectiveFilter === key ? 'is-active' : ''}`}
                 onClick={() => { setFilter(key) }}
               >
                 {t(labelKey)}

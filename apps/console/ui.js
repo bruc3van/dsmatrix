@@ -566,11 +566,11 @@ export function openDialog({ title, compact = false, wide = false, drawer = fals
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const classes = [compact ? 'compact' : '', wide ? 'wide' : '', drawer ? 'drawer' : ''].filter(Boolean).join(' ')
     const dialog = h('dialog', { class: classes || null, 'aria-label': title })
-    let settled = false
+    let dialogState = 'open'
     const entry = { keepOnRoute, close: null }
     const close = (value) => {
-      if (settled) return
-      settled = true
+      if (dialogState === 'closed') return
+      dialogState = 'closed'
       openDialogs.delete(entry)
       hideTooltip()
       dialog.close()
@@ -583,15 +583,23 @@ export function openDialog({ title, compact = false, wide = false, drawer = fals
     entry.close = close
     openDialogs.add(entry)
     const dismiss = () => {
-      if (settled) return
+      if (dialogState !== 'open') return
       let dirty = false
       try { dirty = typeof isDirty === 'function' && Boolean(isDirty()) } catch { dirty = false }
       if (!dirty) { close(undefined); return }
+      dialogState = 'confirming-dismiss'
       void confirmAction({
         title: t('放弃未保存的修改？'),
         text: t('当前内容尚未保存，关闭后修改将会丢失'),
         confirmLabel: t('放弃修改'),
-      }).then((confirmed) => { if (confirmed) close(undefined) })
+      }).then((confirmed) => {
+        if (dialogState !== 'confirming-dismiss') return
+        if (confirmed) {
+          close(undefined)
+        } else {
+          dialogState = 'open'
+        }
+      })
     }
     const { body, actions = [], onMount } = build(close)
     const headTitle = tone === 'warning'

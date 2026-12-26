@@ -1079,12 +1079,17 @@ export function createProExtension(): ProExtensionHooks {
   let initialWindowRaised = false
   let mainWindowRaised = false
   let bootKeepAliveActive = false
+  let bootKeepAliveReleaseTimer: ReturnType<typeof setTimeout> | undefined
 
   // Prevent Electron's default window-all-closed -> app.quit() from firing when closing
   // pre-boot modals (onboarding / enterprise login / boot splash) before main.ts mounts mainWindow.
   const keepAliveDuringBoot = (): void => {}
 
   const acquireBootKeepAlive = (): void => {
+    if (bootKeepAliveReleaseTimer !== undefined) {
+      clearTimeout(bootKeepAliveReleaseTimer)
+      bootKeepAliveReleaseTimer = undefined
+    }
     if (bootKeepAliveActive || initialWindowRaised) return
     bootKeepAliveActive = true
     app.on('window-all-closed', keepAliveDuringBoot)
@@ -1093,7 +1098,11 @@ export function createProExtension(): ProExtensionHooks {
   const releaseBootKeepAlive = (): void => {
     if (!bootKeepAliveActive) return
     bootKeepAliveActive = false
-    setTimeout(() => { app.off('window-all-closed', keepAliveDuringBoot) }, 100)
+    if (bootKeepAliveReleaseTimer !== undefined) clearTimeout(bootKeepAliveReleaseTimer)
+    bootKeepAliveReleaseTimer = setTimeout(() => {
+      bootKeepAliveReleaseTimer = undefined
+      if (!bootKeepAliveActive) app.off('window-all-closed', keepAliveDuringBoot)
+    }, 100)
   }
 
   const closeBootSplash = (): void => {
@@ -1907,77 +1916,88 @@ export function createProExtension(): ProExtensionHooks {
     })
   }
 
+  // Serialize shell modal close-and-mount transitions so concurrent replace:true calls
+  // cannot overlap dynamic ipcMain.handle registration for the same modal channels.
+  let shellModalMountChain: Promise<void> = Promise.resolve()
+
   const openShellModal = async (
     route: 'onboarding' | 'error' | 'enterprise' | 'update',
     options: { readonly replace?: boolean } = {},
   ): Promise<string | null> => {
-    const mainWindow = bridgeContext?.getMainWindow()
-    const hasMainWindow = mainWindow !== undefined && !mainWindow.isDestroyed()
-    if (shellWindow && !shellWindow.isDestroyed()) {
-      if (options.replace === true) {
-        const previous = shellWindow
-        const previousSettle = shellWindowSettle
-        shellWindowSettle = undefined
-        previousSettle?.('replaced')
-        await new Promise<void>((resolveClosed) => {
-          previous.once('closed', () => resolveClosed())
-          previous.close()
-        })
-      } else {
-        bringWindowToFront(shellWindow)
-        return 'busy'
-      }
-    }
-    if (!hasMainWindow) {
-      acquireBootKeepAlive()
-    }
-    const useCustomProtocol = bridgeContext !== undefined
-    const tempHtmlPath = join(clientHome, '.shell-pages', `${route}.html`)
-    const allowedRouteUrl = useCustomProtocol
-      ? `dsh-app://shell/pro/${route}`
-      : pathToFileURL(tempHtmlPath).href
-    const ignoreAbortedNavigation = (error: unknown): void => {
-      const code = (error as { code?: unknown } | undefined)?.code
-      if (code === 'ERR_ABORTED') return
-      console.warn(`[pro] shell modal ${route} load failed:`, error)
-    }
-    const computeContentSize = (): { readonly width: number; readonly height: number } => {
-      if (route === 'onboarding') return { width: 820, height: 560 }
-      if (route === 'update') {
-        const state = updater.getState()
-        const hasNotes = Boolean(state.info?.notes?.trim())
-        if (hasNotes) {
-          const extra = (state.mandatory ? 24 : 0) + (state.error ? 44 : 0)
-          return { width: 520, height: 480 + extra }
-        }
-        const height = 220
-          + (state.mandatory ? 36 : 0)
-          + (state.error ? 56 : 0)
-          + (state.phase === 'restartRequired' ? 52 : 0)
-          + (state.phase === 'downloading' ? (state.mandatory === true ? 20 : 56) : 0)
-        return { width: 520, height }
-      }
-      if (route === 'error') {
-        const hasDetail = Boolean(activeShellError.detail?.trim())
-        return { width: 520, height: hasDetail ? 460 : 340 }
-      }
-      const hasEnterpriseError = Boolean(activeShellEnterprise.error?.trim())
-      return { width: 480, height: hasEnterpriseError ? 360 : 290 }
-    }
-    const loadCurrentRoute = (win: BrowserWindow): void => {
-      if (win.isDestroyed()) return
-      const nextSize = computeContentSize()
-      win.setContentSize(nextSize.width, nextSize.height)
-      if (useCustomProtocol) {
-        void win.loadURL(allowedRouteUrl).catch(ignoreAbortedNavigation)
-        return
-      }
-      const html = renderShellRouteHtml(route) ?? ''
-      writeAtomicFile(tempHtmlPath, html)
-      void win.loadFile(tempHtmlPath).catch(ignoreAbortedNavigation)
-    }
+    let releaseMount!: () => void
+    const prevMount = shellModalMountChain
+    shellModalMountChain = new Promise<void>((resolve) => { releaseMount = resolve })
+    await prevMount
 
-    return await new Promise((resolveChoice) => {
+    let choicePromise: Promise<string | null>
+    try {
+      const mainWindow = bridgeContext?.getMainWindow()
+      const hasMainWindow = mainWindow !== undefined && !mainWindow.isDestroyed()
+      if (shellWindow && !shellWindow.isDestroyed()) {
+        if (options.replace === true) {
+          const previous = shellWindow
+          const previousSettle = shellWindowSettle
+          shellWindowSettle = undefined
+          previousSettle?.('replaced')
+          await new Promise<void>((resolveClosed) => {
+            previous.once('closed', () => resolveClosed())
+            previous.close()
+          })
+        } else {
+          bringWindowToFront(shellWindow)
+          return 'busy'
+        }
+      }
+      if (!hasMainWindow) {
+        acquireBootKeepAlive()
+      }
+      const useCustomProtocol = bridgeContext !== undefined
+      const tempHtmlPath = join(clientHome, '.shell-pages', `${route}.html`)
+      const allowedRouteUrl = useCustomProtocol
+        ? `dsh-app://shell/pro/${route}`
+        : pathToFileURL(tempHtmlPath).href
+      const ignoreAbortedNavigation = (error: unknown): void => {
+        const code = (error as { code?: unknown } | undefined)?.code
+        if (code === 'ERR_ABORTED') return
+        console.warn(`[pro] shell modal ${route} load failed:`, error)
+      }
+      const computeContentSize = (): { readonly width: number; readonly height: number } => {
+        if (route === 'onboarding') return { width: 820, height: 560 }
+        if (route === 'update') {
+          const state = updater.getState()
+          const hasNotes = Boolean(state.info?.notes?.trim())
+          if (hasNotes) {
+            const extra = (state.mandatory ? 24 : 0) + (state.error ? 44 : 0)
+            return { width: 520, height: 480 + extra }
+          }
+          const height = 220
+            + (state.mandatory ? 36 : 0)
+            + (state.error ? 56 : 0)
+            + (state.phase === 'restartRequired' ? 52 : 0)
+            + (state.phase === 'downloading' ? (state.mandatory === true ? 20 : 56) : 0)
+          return { width: 520, height }
+        }
+        if (route === 'error') {
+          const hasDetail = Boolean(activeShellError.detail?.trim())
+          return { width: 520, height: hasDetail ? 460 : 340 }
+        }
+        const hasEnterpriseError = Boolean(activeShellEnterprise.error?.trim())
+        return { width: 480, height: hasEnterpriseError ? 360 : 290 }
+      }
+      const loadCurrentRoute = (win: BrowserWindow): void => {
+        if (win.isDestroyed()) return
+        const nextSize = computeContentSize()
+        win.setContentSize(nextSize.width, nextSize.height)
+        if (useCustomProtocol) {
+          void win.loadURL(allowedRouteUrl).catch(ignoreAbortedNavigation)
+          return
+        }
+        const html = renderShellRouteHtml(route) ?? ''
+        writeAtomicFile(tempHtmlPath, html)
+        void win.loadFile(tempHtmlPath).catch(ignoreAbortedNavigation)
+      }
+
+      choicePromise = new Promise((resolveChoice) => {
       creatingInternalWindow = true
       let win: BrowserWindow
       try {
@@ -2287,7 +2307,11 @@ export function createProExtension(): ProExtensionHooks {
         settle(null)
       })
       loadCurrentRoute(win)
-    })
+      })
+    } finally {
+      releaseMount()
+    }
+    return await choicePromise
   }
 
   const enforceMandatoryUpdateModal = async (): Promise<void> => {
@@ -2776,6 +2800,8 @@ export function createProExtension(): ProExtensionHooks {
           setImmediate(() => { relaunchClient() })
         } else {
           restartRequired = true
+          agentRuntimeRestartPending = true
+          broadcastStatus()
         }
       }
       return {
@@ -2802,6 +2828,7 @@ export function createProExtension(): ProExtensionHooks {
           : (state.bundledReady ? 'bundled' : 'missing')
         restartRequired = restartRequired || nextEffective !== activeHostEffectivePython || state.effectivePrimaryRuntime !== activeHostPrimaryRuntimeDir
       }
+      if (restartRequired) agentRuntimeRestartPending = true
       broadcastStatus()
       enterprise.reportAgentRuntimeChange()
       return { ok: true, restartRequired }
@@ -3830,6 +3857,10 @@ export function createProExtension(): ProExtensionHooks {
     },
     dispose() {
       closeBootSplash()
+      if (bootKeepAliveReleaseTimer !== undefined) {
+        clearTimeout(bootKeepAliveReleaseTimer)
+        bootKeepAliveReleaseTimer = undefined
+      }
       bootKeepAliveActive = false
       app.off('window-all-closed', keepAliveDuringBoot)
       app.off('browser-window-created', onBrowserWindowCreated)

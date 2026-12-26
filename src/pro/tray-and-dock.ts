@@ -142,7 +142,7 @@ export class ProTrayAndDockController {
   private watchedWindow: BrowserWindow | undefined
   private taskbarProbeTimer: NodeJS.Timeout | undefined
   private taskbarPrefersDarkCache: boolean | undefined
-  private themeQueryInFlight = false
+  private themeQueryState: 'idle' | 'querying' | 'querying-pending' = 'idle'
   private disposed = false
 
   private applyIcon(): void {
@@ -152,16 +152,22 @@ export class ProTrayAndDockController {
   }
 
   private refreshTaskbarThemeAsync(): void {
-    if (process.platform !== 'win32' || this.themeQueryInFlight || this.disposed) return
-    this.themeQueryInFlight = true
+    if (process.platform !== 'win32' || this.disposed) return
+    if (this.themeQueryState !== 'idle') {
+      this.themeQueryState = 'querying-pending'
+      return
+    }
+    this.themeQueryState = 'querying'
     void queryWindowsTaskbarPrefersDarkAsync().then((prefersDark) => {
-      this.themeQueryInFlight = false
+      const rerun = this.themeQueryState === 'querying-pending'
+      this.themeQueryState = 'idle'
       if (this.disposed || !this.tray) return
       const next = prefersDark ?? true
       if (this.taskbarPrefersDarkCache !== next) {
         this.taskbarPrefersDarkCache = next
         this.applyIcon()
       }
+      if (rerun) this.refreshTaskbarThemeAsync()
     })
   }
 
@@ -188,7 +194,7 @@ export class ProTrayAndDockController {
   }
 
   watchTaskbarTheme(window: BrowserWindow): void {
-    if (process.platform !== 'win32' || window.isDestroyed() || this.watchedWindow === window) return
+    if (this.disposed || process.platform !== 'win32' || window.isDestroyed() || this.watchedWindow === window) return
     this.unwatchTaskbarTheme()
     this.watchedWindow = window
     window.hookWindowMessage(WM_SETTINGCHANGE, () => {
@@ -202,6 +208,7 @@ export class ProTrayAndDockController {
   }
 
   sync(state: TrayAndDockState): void {
+    if (this.disposed) return
     if (process.platform === 'darwin') {
       app.dock?.setMenu(Menu.buildFromTemplate(buildDockTemplate(state)))
     }

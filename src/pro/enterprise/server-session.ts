@@ -469,6 +469,7 @@ export class ServerSession {
   private readonly fetch: typeof fetch
   private accessToken: string | undefined
   private accessExpiresAt = 0
+  private sessionEpoch = 0
   private signInInFlight: Promise<void> | undefined
   private activitySupported = true
   private sessionDecryptedCache: { stamp: string; value: SessionFile | undefined } | undefined
@@ -700,6 +701,8 @@ export class ServerSession {
       const token = await this.tokenRequest({
         grant_type: 'authorization_code', code: code.code, code_verifier: verifier, redirect_uri: code.redirectUri, client_id: OAUTH_CLIENT_ID,
       }, signal)
+      // Invalidate any pre-sign-in in-flight refresh so it cannot overwrite or wipe the fresh session.
+      this.sessionEpoch += 1
       this.acceptToken(token)
       await this.ensureEnrolled(signal)
       finishCallback(true)
@@ -784,17 +787,23 @@ export class ServerSession {
   }
 
   private async refresh(): Promise<void> {
+    const epoch = this.sessionEpoch
     const session = this.readSession()
     if (session === undefined) throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, 'not signed in'))
     try {
-      this.acceptToken(await this.tokenRequest({ grant_type: 'refresh_token', refresh_token: session.refreshToken, client_id: OAUTH_CLIENT_ID }))
+      const token = await this.tokenRequest({ grant_type: 'refresh_token', refresh_token: session.refreshToken, client_id: OAUTH_CLIENT_ID })
+      if (this.sessionEpoch !== epoch) {
+        throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, 'signed out while refreshing'))
+      }
+      this.acceptToken(token)
     } catch (error) {
-      if (error instanceof SessionError && error.kind === 'sign-in-required') this.forgetSession()
+      if (error instanceof SessionError && error.kind === 'sign-in-required' && this.sessionEpoch === epoch) this.forgetSession()
       throw error
     }
   }
 
   private forgetSession(): void {
+    this.sessionEpoch += 1
     this.accessToken = undefined
     this.accessExpiresAt = 0
     rmSync(this.sessionFile, { force: true })

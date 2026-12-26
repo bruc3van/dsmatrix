@@ -507,7 +507,7 @@ function renderSettingsPanel(ctx, market, writable, options = {}) {
     }
   }
 
-  const draw = () => {
+  const draw = (focusRegistry = null) => {
     const regInput = h('input', {
       class: 'mono',
       value: draft.registry,
@@ -515,12 +515,14 @@ function renderSettingsPanel(ctx, market, writable, options = {}) {
       placeholder: 'https://npm.internal.example/',
       oninput: (event) => {
         const hadRegistry = draft.registry.trim() !== ''
+        const selStart = event.target.selectionStart
+        const selEnd = event.target.selectionEnd
         draft.registry = event.target.value
         setFieldError(regInput, registryError, '')
         if (!hadRegistry && draft.registry.trim() !== '' && !draft.restrictFallback) {
           draft.restrictFallback = true
           syncDirty()
-          draw()
+          draw({ start: selStart, end: selEnd })
           return
         }
         syncDirty()
@@ -637,6 +639,12 @@ function renderSettingsPanel(ctx, market, writable, options = {}) {
         ].filter(Boolean),
       }),
     )
+    if (focusRegistry !== null) {
+      regInput.focus()
+      if (typeof focusRegistry.start === 'number' && typeof focusRegistry.end === 'number') {
+        regInput.setSelectionRange(focusRegistry.start, focusRegistry.end)
+      }
+    }
   }
 
   draw()
@@ -795,7 +803,18 @@ function browseDialog(ctx, market, sourceId = market.sources[0]?.id, focus) {
         list.replaceChildren(...(state.entries.length === 0
           ? [empty({ iconName: 'search', title: t('未找到匹配插件'), text: t('请尝试更换关键词') })]
           : state.entries.map(entry => pickRow(entry))))
-        more.replaceChildren(...(state.entries.length < state.total ? [button(tf('再加载 20 个（共 {n} 个）', { n: state.total }), { kind: 'small', onclick: () => { state.offset = state.entries.length; void busy(null, () => load(true)) } })] : []))
+        more.replaceChildren(...(state.entries.length < state.total
+          ? [(() => {
+              const moreBtn = button(tf('再加载 20 个（共 {n} 个）', { n: state.total }), {
+                kind: 'small',
+                onclick: () => {
+                  state.offset = state.entries.length
+                  void busy(moreBtn, () => load(true))
+                },
+              })
+              return moreBtn
+            })()]
+          : []))
       }
       const pickRow = (entry) => {
         const versions = Array.isArray(entry.versions) ? entry.versions : []

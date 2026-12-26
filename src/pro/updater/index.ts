@@ -185,14 +185,99 @@ function toAbortError(signal: AbortSignal): Error {
   return signal.reason instanceof Error ? signal.reason : new Error('update request aborted')
 }
 
+type UpdaterMachineState =
+  | { readonly phase: 'idle' }
+  | { readonly phase: 'checking'; readonly info: UpdateInfo | null; readonly dismissed: boolean; readonly downloadedFile: string | undefined }
+  | { readonly phase: 'upToDate' }
+  | { readonly phase: 'unsupportedPlatform' }
+  | { readonly phase: 'available'; readonly info: UpdateInfo; readonly dismissed: boolean }
+  | { readonly phase: 'downloading'; readonly info: UpdateInfo; readonly dismissed: boolean; readonly progress: UpdateProgress }
+  | { readonly phase: 'downloaded'; readonly info: UpdateInfo; readonly dismissed: boolean; readonly downloadedFile: string }
+  | { readonly phase: 'confirmingInstall'; readonly info: UpdateInfo; readonly dismissed: boolean; readonly downloadedFile: string }
+  | { readonly phase: 'installing'; readonly info: UpdateInfo; readonly dismissed: boolean; readonly downloadedFile: string }
+  | { readonly phase: 'restartRequired'; readonly info: UpdateInfo; readonly dismissed: boolean; readonly downloadedFile: string }
+  | {
+    readonly phase: 'error'
+    readonly failure: 'check' | 'download' | 'install'
+    readonly error: string
+    readonly info: UpdateInfo | null
+    readonly dismissed: boolean
+    readonly downloadedFile: string | undefined
+  }
+
+function assertNeverUpdaterState(value: never): never {
+  throw new Error(`unexpected updater state: ${JSON.stringify(value)}`)
+}
+
+function stateInfo(state: UpdaterMachineState): UpdateInfo | null {
+  switch (state.phase) {
+    case 'idle':
+    case 'upToDate':
+    case 'unsupportedPlatform':
+      return null
+    case 'checking':
+    case 'error':
+      return state.info
+    case 'available':
+    case 'downloading':
+    case 'downloaded':
+    case 'confirmingInstall':
+    case 'installing':
+    case 'restartRequired':
+      return state.info
+    default:
+      return assertNeverUpdaterState(state)
+  }
+}
+
+function stateDismissed(state: UpdaterMachineState): boolean {
+  switch (state.phase) {
+    case 'idle':
+    case 'upToDate':
+    case 'unsupportedPlatform':
+      return false
+    case 'checking':
+    case 'available':
+    case 'downloading':
+    case 'downloaded':
+    case 'confirmingInstall':
+    case 'installing':
+    case 'restartRequired':
+    case 'error':
+      return state.dismissed
+    default:
+      return assertNeverUpdaterState(state)
+  }
+}
+
+function stateDownloadedFile(state: UpdaterMachineState): string | undefined {
+  switch (state.phase) {
+    case 'idle':
+    case 'upToDate':
+    case 'unsupportedPlatform':
+    case 'available':
+    case 'downloading':
+      return undefined
+    case 'checking':
+    case 'error':
+      return state.downloadedFile
+    case 'downloaded':
+    case 'confirmingInstall':
+    case 'installing':
+    case 'restartRequired':
+      return state.downloadedFile
+    default:
+      return assertNeverUpdaterState(state)
+  }
+}
+
+function isUpdaterBusy(state: UpdaterMachineState): boolean {
+  return state.phase === 'downloading' || state.phase === 'confirmingInstall' || state.phase === 'installing'
+}
+
 export class ProUpdater {
-  private phase: UpdaterPhase = 'idle'
-  private info: UpdateInfo | null = null
-  private progress: UpdateProgress | null = null
-  private error: string | null = null
-  private failure: 'check' | 'download' | 'install' | undefined
-  private dismissed = false
-  private downloadedFile: string | undefined
+  private machine: UpdaterMachineState = { phase: 'idle' }
+  private transitionEpoch = 0
   private lastVerifiedFeedRevision: number | undefined
   private checkInFlight: Promise<UpdateState> | undefined
   private checkManualRequested = false
@@ -205,15 +290,17 @@ export class ProUpdater {
   }
 
   getState(): UpdateState {
+    const info = stateInfo(this.machine)
+    const publicPhase: UpdaterPhase = this.machine.phase === 'confirmingInstall' ? 'downloaded' : this.machine.phase
     return {
-      phase: this.phase,
+      phase: publicPhase,
       currentVersion: this.options.currentVersion,
-      info: this.info,
-      progress: this.progress,
-      error: this.error,
-      ...(this.failure !== undefined ? { failure: this.failure } : {}),
-      dismissed: this.dismissed,
-      mandatory: isMandatoryUpdate(this.options.managedPolicy?.(), this.options.currentVersion, this.info?.availableVersion),
+      info,
+      progress: this.machine.phase === 'downloading' ? this.machine.progress : null,
+      error: this.machine.phase === 'error' ? this.machine.error : null,
+      ...(this.machine.phase === 'error' ? { failure: this.machine.failure } : {}),
+      dismissed: stateDismissed(this.machine),
+      mandatory: isMandatoryUpdate(this.options.managedPolicy?.(), this.options.currentVersion, info?.availableVersion),
     }
   }
 
@@ -222,23 +309,40 @@ export class ProUpdater {
     this.options.onStateChange?.(state, toDesktopUpdatePresentation(state))
   }
 
-  private setPhase(phase: UpdaterPhase): void {
-    this.phase = phase
+  private transition(next: UpdaterMachineState): void {
+    this.transitionEpoch += 1
+    this.machine = next
     this.emit()
   }
 
   dismiss(): void {
     if (this.getState().mandatory === true) return
-    if (this.info) {
-      this.dismissed = true
-      const current = this.options.loadPersistence()
-      this.options.savePersistence({ ...current, dismissedVersion: this.info.availableVersion })
-      this.emit()
+    const info = stateInfo(this.machine)
+    if (info === null) return
+    const current = this.options.loadPersistence()
+    this.options.savePersistence({ ...current, dismissedVersion: info.availableVersion })
+    switch (this.machine.phase) {
+      case 'idle':
+      case 'upToDate':
+      case 'unsupportedPlatform':
+        return
+      case 'checking':
+      case 'available':
+      case 'downloading':
+      case 'downloaded':
+      case 'confirmingInstall':
+      case 'installing':
+      case 'restartRequired':
+      case 'error':
+        this.transition({ ...this.machine, dismissed: true })
+        return
+      default:
+        assertNeverUpdaterState(this.machine)
     }
   }
 
   async checkForUpdates(manual = false): Promise<UpdateState> {
-    if (this.phase === 'downloading' || this.phase === 'installing') return this.getState()
+    if (isUpdaterBusy(this.machine)) return this.getState()
     if (this.checkInFlight !== undefined) {
       if (manual) this.checkManualRequested = true
       return this.checkInFlight
@@ -252,12 +356,20 @@ export class ProUpdater {
   }
 
   private async runCheckForUpdates(): Promise<UpdateState> {
-    const alreadyDownloadedVersion = this.phase === 'downloaded' && this.getDownloadedFile() !== undefined
-      ? this.info?.availableVersion
+    const prevInfo = stateInfo(this.machine)
+    const prevDismissed = stateDismissed(this.machine)
+    const prevDownloadedFile = this.getDownloadedFile()
+    const alreadyDownloadedVersion = this.machine.phase === 'downloaded' && prevDownloadedFile !== undefined
+      ? prevInfo?.availableVersion
       : undefined
-    this.error = null
-    this.failure = undefined
-    this.setPhase('checking')
+    this.transition({
+      phase: 'checking',
+      info: prevInfo,
+      dismissed: prevDismissed,
+      downloadedFile: prevDownloadedFile,
+    })
+    const checkEpoch = this.transitionEpoch
+    const stillChecking = (): boolean => this.transitionEpoch === checkEpoch && this.machine.phase === 'checking'
     const policy = this.options.managedPolicy?.()
     const trust = this.options.managedUpdateTrust?.()
     const allowHttpOrigins = trust !== undefined ? new Set([trust.serverOrigin]) : undefined
@@ -275,17 +387,16 @@ export class ProUpdater {
         : await this.fetchDefaultFeed(validatedFeedUrl, key, policy?.minVersion)
       const persisted = this.options.loadPersistence()
       this.options.savePersistence({ ...persisted, lastCheckedAt: Date.now() })
+      if (!stillChecking()) return this.getState()
 
       if (compareVersions(parsed.version, this.options.currentVersion) <= 0) {
-        this.info = null
-        this.setPhase('upToDate')
+        this.transition({ phase: 'upToDate' })
         return this.getState()
       }
 
       const platformEntry = parsed.platforms[key]
       if (!platformEntry) {
-        this.info = null
-        this.setPhase('unsupportedPlatform')
+        this.transition({ phase: 'unsupportedPlatform' })
         return this.getState()
       }
 
@@ -321,7 +432,7 @@ export class ProUpdater {
             { allowHttpLoopback: false, allowedHosts: DEFAULT_ALLOWED_UPDATE_HOSTS },
           )
         : undefined
-      this.info = {
+      const nextInfo: UpdateInfo = {
         currentVersion: this.options.currentVersion,
         availableVersion: parsed.version,
         notes: parsed.notes,
@@ -333,17 +444,24 @@ export class ProUpdater {
         ...(parsed.verifiedByOrgSignature ? { verifiedByOrgSignature: true } : {}),
       }
       const mandatory = isMandatoryUpdate(policy, this.options.currentVersion, parsed.version)
-      this.dismissed = !this.checkManualRequested && !mandatory && persisted.dismissedVersion === parsed.version
-      if (alreadyDownloadedVersion === parsed.version && this.getDownloadedFile() !== undefined) {
-        this.setPhase('downloaded')
+      const dismissed = !this.checkManualRequested && !mandatory && persisted.dismissedVersion === parsed.version
+      if (!stillChecking()) return this.getState()
+      if (alreadyDownloadedVersion === parsed.version && prevDownloadedFile !== undefined) {
+        this.transition({ phase: 'downloaded', info: nextInfo, dismissed, downloadedFile: prevDownloadedFile })
         return this.getState()
       }
-      this.setPhase('available')
+      this.transition({ phase: 'available', info: nextInfo, dismissed })
       return this.getState()
     } catch (err) {
-      this.error = err instanceof Error ? err.message : String(err)
-      this.failure = 'check'
-      this.setPhase('error')
+      if (!stillChecking()) return this.getState()
+      this.transition({
+        phase: 'error',
+        failure: 'check',
+        error: err instanceof Error ? err.message : String(err),
+        info: prevInfo,
+        dismissed: prevDismissed,
+        downloadedFile: prevDownloadedFile,
+      })
       return this.getState()
     }
   }
@@ -787,64 +905,59 @@ export class ProUpdater {
   }
 
   async downloadInstaller(): Promise<string | undefined> {
-    if (!this.info) throw new Error('no update available')
-    if (this.phase === 'downloading' || this.phase === 'installing') return undefined
+    const info = stateInfo(this.machine)
+    if (info === null) throw new Error('no update available')
+    if (isUpdaterBusy(this.machine)) return undefined
+    const dismissed = stateDismissed(this.machine)
 
     const policy = this.options.managedPolicy?.()
     const trust = this.options.managedUpdateTrust?.()
     const allowHttpOrigins = trust !== undefined ? new Set([trust.serverOrigin]) : undefined
     const isManagedFeed = Boolean(policy?.feedUrl)
     const chinese = this.options.chinese()
-    if (!isValidSha256(this.info.sha256)) {
-      const msg = chinese
+    const failDownload = (msg: string): never => {
+      this.transition({ phase: 'error', failure: 'download', error: msg, info, dismissed, downloadedFile: undefined })
+      throw new Error(msg)
+    }
+    if (!isValidSha256(info.sha256)) {
+      return failDownload(chinese
         ? '更新清单缺少有效的 SHA-256 校验值，已拒绝自动下载安装。请前往发布页手动核验后安装。'
-        : 'Update metadata is missing a valid SHA-256 checksum; refusing automatic installation. Verify and download manually from the Releases page.'
-      this.error = msg
-      this.failure = 'download'
-      this.setPhase('error')
-      throw new Error(msg)
+        : 'Update metadata is missing a valid SHA-256 checksum; refusing automatic installation. Verify and download manually from the Releases page.')
     }
-    const expectedSha = this.info.sha256.trim().toLowerCase()
+    const expectedSha = info.sha256.trim().toLowerCase()
     const policyUsesIntranetHttp = policy?.feedUrl !== undefined && isPlainHttpNonLoopback(policy.feedUrl)
-    if (policyUsesIntranetHttp && (this.info.verifiedByOrgSignature !== true || trust === undefined)) {
-      const msg = chinese
+    if (policyUsesIntranetHttp && (info.verifiedByOrgSignature !== true || trust === undefined)) {
+      failDownload(chinese
         ? '内网 HTTP 更新策略下的安装包未通过组织签名校验，已拒绝下载。'
-        : 'Installer under intranet HTTP update policy failed organisation signature verification.'
-      this.error = msg
-      this.failure = 'download'
-      this.setPhase('error')
-      throw new Error(msg)
+        : 'Installer under intranet HTTP update policy failed organisation signature verification.')
     }
-    const downloadUrl = validateUpdateUrl(this.info.downloadUrl, {
+    const downloadUrl = validateUpdateUrl(info.downloadUrl, {
       allowHttpLoopback: isManagedFeed,
       ...(isManagedFeed && allowHttpOrigins !== undefined ? { allowHttpOrigins } : {}),
       ...(isManagedFeed ? {} : { allowedHosts: DEFAULT_ALLOWED_UPDATE_HOSTS }),
     })
     if (isPlainHttpNonLoopback(downloadUrl)) {
-      if (this.info.verifiedByOrgSignature !== true || trust === undefined || new URL(downloadUrl).origin !== trust.serverOrigin) {
-        const msg = chinese
+      if (info.verifiedByOrgSignature !== true || trust === undefined || new URL(downloadUrl).origin !== trust.serverOrigin) {
+        failDownload(chinese
           ? '内网 HTTP 安装包未通过组织签名与同源校验，已拒绝下载。'
-          : 'Intranet HTTP installer download failed organisation signature or origin verification.'
-        this.error = msg
-        this.failure = 'download'
-        this.setPhase('error')
-        throw new Error(msg)
+          : 'Intranet HTTP installer download failed organisation signature or origin verification.')
       }
     }
 
     mkdirSync(this.options.downloadDir, { recursive: true })
-    const destination = join(this.options.downloadDir, this.info.fileName)
-    this.error = null
-    this.failure = undefined
-    this.progress = { total: 0, downloaded: 0, percent: 0 }
-    this.setPhase('downloading')
+    const destination = join(this.options.downloadDir, info.fileName)
+    this.transition({
+      phase: 'downloading',
+      info,
+      dismissed,
+      progress: { total: 0, downloaded: 0, percent: 0 },
+    })
 
     try {
       if (existsSync(destination)) {
         const existingHash = await sha256File(destination)
         if (existingHash === expectedSha) {
-          this.downloadedFile = destination
-          this.setPhase('downloaded')
+          this.transition({ phase: 'downloaded', info, dismissed: stateDismissed(this.machine), downloadedFile: destination })
           return destination
         }
       }
@@ -859,8 +972,8 @@ export class ProUpdater {
         ...(lockDownloadOrigin !== undefined ? { lockOrigin: lockDownloadOrigin } : {}),
         forbidHttpsDowngrade: true,
       }
-      const fallbackUrl = !isManagedFeed && this.info.fallbackDownloadUrl !== undefined
-        ? validateUpdateUrl(this.info.fallbackDownloadUrl, {
+      const fallbackUrl = !isManagedFeed && info.fallbackDownloadUrl !== undefined
+        ? validateUpdateUrl(info.fallbackDownloadUrl, {
             allowHttpLoopback: false,
             allowedHosts: DEFAULT_ALLOWED_UPDATE_HOSTS,
           })
@@ -881,13 +994,17 @@ export class ProUpdater {
           undefined,
         )
       }
-      this.downloadedFile = destination
-      this.setPhase('downloaded')
+      this.transition({ phase: 'downloaded', info, dismissed: stateDismissed(this.machine), downloadedFile: destination })
       return destination
     } catch (err) {
-      this.error = err instanceof Error ? err.message : String(err)
-      this.failure = 'download'
-      this.setPhase('error')
+      this.transition({
+        phase: 'error',
+        failure: 'download',
+        error: err instanceof Error ? err.message : String(err),
+        info,
+        dismissed: stateDismissed(this.machine),
+        downloadedFile: undefined,
+      })
       throw err
     }
   }
@@ -930,7 +1047,9 @@ export class ProUpdater {
         }
         hasher.update(chunk)
         const percent = total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : 0
-        this.progress = { total, downloaded, percent }
+        if (this.machine.phase === 'downloading') {
+          this.machine = { ...this.machine, progress: { total, downloaded, percent } }
+        }
         const now = Date.now()
         const shouldEmit = total > 0
           ? (percent !== lastEmittedPercent && (percent === 100 || now - lastEmittedAt >= 150))
@@ -960,64 +1079,76 @@ export class ProUpdater {
   }
 
   async installDownloaded(): Promise<void> {
-    if (!this.info) throw new Error('no update available')
-    if (this.phase === 'downloading' || this.phase === 'installing') return
+    const info = stateInfo(this.machine)
+    if (info === null) throw new Error('no update available')
+    if (isUpdaterBusy(this.machine)) return
     const cached = this.getDownloadedFile()
-    if (cached !== undefined && isValidSha256(this.info.sha256)) {
-      const expectedSha = this.info.sha256.trim().toLowerCase()
+    if (cached !== undefined && isValidSha256(info.sha256)) {
+      const prevState = this.machine
+      const expectedSha = info.sha256.trim().toLowerCase()
+      // Enter confirmingInstall before hashing the cached installer so concurrent calls cannot re-enter.
+      this.transitionEpoch += 1
+      this.machine = { phase: 'confirmingInstall', info, dismissed: stateDismissed(prevState), downloadedFile: cached }
       const actual = await sha256File(cached).catch(() => undefined)
       if (actual === expectedSha) {
-        this.error = null
-        this.failure = undefined
-        await this.handoffInstall(cached, this.info.availableVersion)
+        await this.handoffInstall(cached, info)
         return
       }
+      this.transitionEpoch += 1
+      this.machine = prevState
     }
     await this.downloadAndInstall()
   }
 
   async downloadAndInstall(): Promise<void> {
-    if (!this.info) throw new Error('no update available')
-    if (this.phase === 'downloading' || this.phase === 'installing') return
+    const info = stateInfo(this.machine)
+    if (info === null) throw new Error('no update available')
+    if (isUpdaterBusy(this.machine)) return
     const destination = await this.downloadInstaller()
     if (destination === undefined) return
-    await this.handoffInstall(destination, this.info.availableVersion)
+    const currentInfo = stateInfo(this.machine) ?? info
+    await this.handoffInstall(destination, currentInfo)
   }
 
-  private async handoffInstall(installerFile: string, version: string): Promise<void> {
+  private async handoffInstall(installerFile: string, info: UpdateInfo): Promise<void> {
+    const version = info.availableVersion
     const chinese = this.options.chinese()
     if (process.platform === 'linux') {
       shell.showItemInFolder(installerFile)
-      this.setPhase('restartRequired')
+      this.transition({ phase: 'restartRequired', info, dismissed: stateDismissed(this.machine), downloadedFile: installerFile })
       return
     }
 
-    const host = this.options.hostControl?.()
-    let activeAtInspect = false
-    if (host?.updateTasks) {
-      activeAtInspect = await host.updateTasks('inspect').catch(() => false)
-      if (activeAtInspect) {
-        const { response } = await dialog.showMessageBox({
-          type: 'warning',
-          title: chinese ? '确认安装更新' : 'Confirm Update Installation',
-          message: chinese ? '当前仍有进行中的 Agent 任务' : 'Agent tasks are currently running',
-          detail: chinese ? '安装更新会终止当前任务并重启客户端。' : 'Installing the update will stop running tasks and restart the app.',
-          buttons: [chinese ? '停止任务并安装' : 'Stop Tasks & Install', chinese ? '稍后' : 'Later'],
-          defaultId: 1,
-          cancelId: 1,
-        })
-        if (response !== 0) {
-          this.setPhase('downloaded')
-          return
-        }
-      }
-    }
-
-    this.setPhase('installing')
+    // Lock against concurrent check/download/install calls while the user answers the confirmation dialog.
+    this.transitionEpoch += 1
+    this.machine = { phase: 'confirmingInstall', info, dismissed: stateDismissed(this.machine), downloadedFile: installerFile }
     let locked = false
     let stopped = false
     let macStaged: { readonly stageDir: string; readonly scriptPath: string; readonly targetApp: string } | undefined
+    let host: ReturnType<NonNullable<ProUpdaterOptions['hostControl']>> | undefined
     try {
+      host = this.options.hostControl?.()
+      let activeAtInspect = false
+      if (host?.updateTasks) {
+        activeAtInspect = await host.updateTasks('inspect').catch(() => false)
+        if (activeAtInspect) {
+          const { response } = await dialog.showMessageBox({
+            type: 'warning',
+            title: chinese ? '确认安装更新' : 'Confirm Update Installation',
+            message: chinese ? '当前仍有进行中的 Agent 任务' : 'Agent tasks are currently running',
+            detail: chinese ? '安装更新会终止当前任务并重启客户端。' : 'Installing the update will stop running tasks and restart the app.',
+            buttons: [chinese ? '停止任务并安装' : 'Stop Tasks & Install', chinese ? '稍后' : 'Later'],
+            defaultId: 1,
+            cancelId: 1,
+          })
+          if (response !== 0) {
+            this.transition({ phase: 'downloaded', info, dismissed: stateDismissed(this.machine), downloadedFile: installerFile })
+            return
+          }
+        }
+      }
+
+      this.transition({ phase: 'installing', info, dismissed: stateDismissed(this.machine), downloadedFile: installerFile })
       if (process.platform === 'darwin') {
         macStaged = await this.stageMacDmg(installerFile, version, chinese)
       }
@@ -1043,7 +1174,7 @@ export class ProUpdater {
               try { rmSync(macStaged.stageDir, { recursive: true, force: true }) } catch { /* noop */ }
               macStaged = undefined
             }
-            this.setPhase('downloaded')
+            this.transition({ phase: 'downloaded', info, dismissed: stateDismissed(this.machine), downloadedFile: installerFile })
             return
           }
           await host.updateTasks('lock').catch(() => false)
@@ -1072,9 +1203,14 @@ export class ProUpdater {
       if (locked && !stopped) {
         await host?.updateTasks?.('unlock').catch(() => false)
       }
-      this.error = err instanceof Error ? err.message : String(err)
-      this.failure = 'install'
-      this.setPhase('error')
+      this.transition({
+        phase: 'error',
+        failure: 'install',
+        error: err instanceof Error ? err.message : String(err),
+        info,
+        dismissed: stateDismissed(this.machine),
+        downloadedFile: installerFile,
+      })
       throw err
     }
   }
@@ -1143,6 +1279,7 @@ export class ProUpdater {
   }
 
   getDownloadedFile(): string | undefined {
-    return this.downloadedFile && statSync(this.downloadedFile, { throwIfNoEntry: false }) ? this.downloadedFile : undefined
+    const file = stateDownloadedFile(this.machine)
+    return file !== undefined && statSync(file, { throwIfNoEntry: false }) ? file : undefined
   }
 }

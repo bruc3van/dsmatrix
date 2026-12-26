@@ -1025,6 +1025,8 @@ function reconcileKnowledge(dshHome: string, state: DesiredState | undefined, re
     return
   }
   if (state.knowledge !== undefined) {
+    // Re-enabling knowledge cancels any deferred wipe scheduled during a prior locked removal.
+    if (existsSync(marker)) rmSync(marker, { force: true })
     const payload = JSON.stringify({ version: 1, spaces: state.knowledge.spaces }, null, 2) + '\n'
     if (writeAtomic(desiredPath, payload)) result.changed = true
   } else if (existsSync(knowledgeDir)) {

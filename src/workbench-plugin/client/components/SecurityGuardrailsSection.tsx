@@ -68,64 +68,87 @@ export function SecurityGuardrailsSection({
   const [showAllEvents, setShowAllEvents] = useState(false)
   const [switchNotice, setSwitchNotice] = useState<{ text: string; isError: boolean } | null>(null)
   const [eventsNotice, setEventsNotice] = useState<{ text: string; isError: boolean } | null>(null)
+  const [tracker] = useState(() => ({ stateSeq: 0, activeLoads: 0, mounted: true }))
+
+  useEffect(() => {
+    tracker.mounted = true
+    return () => { tracker.mounted = false }
+  }, [tracker])
+
+  const nextStateSeq = (): number => {
+    tracker.stateSeq += 1
+    return tracker.stateSeq
+  }
 
   const refresh = async (): Promise<void> => {
     if (securityBridge === undefined) return
+    const seq = nextStateSeq()
+    tracker.activeLoads += 1
     setLoading(true)
     setLoadError(null)
     try {
       const next = await securityBridge.getState()
+      if (!tracker.mounted || seq !== tracker.stateSeq) return
       setState(next)
     } catch (error) {
+      if (!tracker.mounted || seq !== tracker.stateSeq) return
       const message = error instanceof Error ? error.message : String(error)
       setLoadError(message)
-      setEventsNotice({ text: message, isError: true })
     } finally {
-      setLoading(false)
+      tracker.activeLoads = Math.max(0, tracker.activeLoads - 1)
+      if (tracker.mounted && tracker.activeLoads === 0) setLoading(false)
     }
   }
 
   useEffect(() => {
     if (securityBridge === undefined) return
-    let cancelled = false
+    tracker.stateSeq += 1
+    const seq = tracker.stateSeq
+    tracker.activeLoads += 1
     setLoading(true)
     setLoadError(null)
     void securityBridge.getState().then((next) => {
-      if (!cancelled) setState(next)
+      if (tracker.mounted && seq === tracker.stateSeq) setState(next)
     }).catch((error: unknown) => {
-      if (!cancelled) {
+      if (tracker.mounted && seq === tracker.stateSeq) {
         const message = error instanceof Error ? error.message : String(error)
         setLoadError(message)
       }
     }).finally(() => {
-      if (!cancelled) setLoading(false)
+      tracker.activeLoads = Math.max(0, tracker.activeLoads - 1)
+      if (tracker.mounted && tracker.activeLoads === 0) setLoading(false)
     })
-    return () => { cancelled = true }
-  }, [securityBridge])
+  }, [securityBridge, tracker])
 
   if (securityBridge === undefined) return null
 
   const handleToggle = async (key: keyof LocalSecurityGuardrailsView): Promise<void> => {
     if (busyKey !== null || state === null || state.locked) return
+    const seq = nextStateSeq()
     const nextVal = !state.localGuardrails[key]
     setBusyKey(key)
     setSwitchNotice(null)
     try {
       const res = await securityBridge.updateLocal({ [key]: nextVal })
+      if (!tracker.mounted) return
       if (!res.ok) throw new Error(res.error ?? 'Failed to update security guardrail')
-      setState({
-        enterprise: res.enterprise,
-        locked: res.locked,
-        localGuardrails: res.localGuardrails,
-        effectivePolicy: res.effectivePolicy,
-        gatewayDlpSummary: res.gatewayDlpSummary,
-        recentEvents: res.recentEvents,
-      })
+      if (seq === tracker.stateSeq) {
+        setState({
+          enterprise: res.enterprise,
+          locked: res.locked,
+          localGuardrails: res.localGuardrails,
+          effectivePolicy: res.effectivePolicy,
+          gatewayDlpSummary: res.gatewayDlpSummary,
+          recentEvents: res.recentEvents,
+        })
+      }
       setSwitchNotice({ text: t('sec.saved'), isError: false })
     } catch (error) {
-      setSwitchNotice({ text: error instanceof Error ? error.message : String(error), isError: true })
+      if (tracker.mounted) {
+        setSwitchNotice({ text: error instanceof Error ? error.message : String(error), isError: true })
+      }
     } finally {
-      setBusyKey(null)
+      if (tracker.mounted) setBusyKey(null)
     }
   }
 
