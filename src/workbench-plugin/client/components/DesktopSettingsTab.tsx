@@ -120,8 +120,11 @@ function updateSummaryText(state: UpdateState | null, t: TranslateFn): string {
     case 'downloaded':
       return t('set.update.downloaded', { ver: state.info?.availableVersion ?? '' })
     case 'installing':
-    case 'restartRequired':
       return t('set.update.installing')
+    case 'restartRequired':
+      return state.manualInstallReason === 'mac-permission'
+        ? t('set.update.macPermissionHint')
+        : t('set.update.manualReady')
     case 'upToDate':
       return t('set.update.upToDate')
     case 'error':
@@ -634,14 +637,19 @@ function SoftwareUpdateSection({
   const updateText = updateSummaryText(update, t)
   const canInstallUpdate = update?.phase === 'available'
     || update?.phase === 'downloaded'
+    || update?.phase === 'restartRequired'
     || (update?.phase === 'error' && update.info !== null)
-  const updateActionLabel = update?.phase === 'downloaded'
-    ? t('set.update.restartInstall')
-    : update?.phase === 'error' && update.failure === 'install'
-      ? t('set.update.retryInstall')
-      : update?.mandatory === true
-        ? t('set.update.install')
-        : t('set.update.download')
+  const updateActionLabel = update?.phase === 'restartRequired'
+    ? (update.manualInstallReason === 'mac-permission'
+      ? t('set.update.revealDmg')
+      : t('set.update.revealInstaller'))
+    : update?.phase === 'downloaded'
+      ? t('set.update.restartInstall')
+      : update?.phase === 'error' && update.failure === 'install'
+        ? t('set.update.retryInstall')
+        : update?.mandatory === true
+          ? t('set.update.install')
+          : t('set.update.download')
   const versionLine = t('set.update.versions', {
     desktop: status.desktopVersion,
     bundled: status.dshVersion ?? t('set.update.unavailable'),

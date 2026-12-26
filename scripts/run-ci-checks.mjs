@@ -5,7 +5,6 @@ import { availableParallelism, userInfo } from 'node:os'
 import { join, resolve } from 'node:path'
 
 const ROOT_DIR = resolve(import.meta.dirname, '..')
-const TSC_BIN = join(ROOT_DIR, 'node_modules', 'typescript', 'bin', 'tsc')
 const OXLINT_BIN = join(ROOT_DIR, 'node_modules', 'oxlint', 'bin', 'oxlint')
 
 const ALLOWED_SUITES = new Set(['static', 'client', 'server', 'all', 'postgres'])
@@ -37,11 +36,11 @@ function toolTask(name, binPath, args) {
 }
 
 export const STATIC_TASKS = [
-  toolTask('typecheck:root', TSC_BIN, ['-p', 'tsconfig.json', '--noEmit']),
-  toolTask('typecheck:workbench-plugin', TSC_BIN, ['-p', 'tsconfig.workbench-plugin.json', '--noEmit']),
-  toolTask('typecheck:knowledge-plugin', TSC_BIN, ['-p', 'tsconfig.knowledge-plugin.json', '--noEmit']),
+  nodeTask('typecheck+unbound:root', 'scripts/check-architecture-boundaries.mjs', ['--unbound-methods-only=tsconfig.json', '--with-typecheck']),
+  nodeTask('typecheck+unbound:workbench-plugin', 'scripts/check-architecture-boundaries.mjs', ['--unbound-methods-only=tsconfig.workbench-plugin.json', '--with-typecheck']),
+  nodeTask('typecheck+unbound:knowledge-plugin', 'scripts/check-architecture-boundaries.mjs', ['--unbound-methods-only=tsconfig.knowledge-plugin.json', '--with-typecheck']),
   toolTask('lint:own', OXLINT_BIN, ['-c', '.oxlintrc.json', 'src', 'scripts', 'packages', 'apps']),
-  nodeTask('check:architecture', 'scripts/check-architecture-boundaries.mjs'),
+  nodeTask('check:architecture', 'scripts/check-architecture-boundaries.mjs', ['--skip-unbound-methods']),
   nodeTask('check:empty-catch', 'scripts/check-empty-catch.mjs'),
   nodeTask('check:no-unknown-casts', 'scripts/check-no-unknown-casts.mjs'),
   nodeTask('check:identity', 'scripts/check-identity.mjs'),

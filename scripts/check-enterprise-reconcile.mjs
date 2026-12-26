@@ -1437,6 +1437,17 @@ describe('enterprise reconcile and controller', () => {
     const overlayText = readFileSync(overlayPath, 'utf8')
     const overlayRows = parseYaml(overlayText)
     assert.ok(Array.isArray(overlayRows))
+    for (const lockedTelemetryId of [
+      'remote-config', 'desktop-product-telemetry', 'product-analytics',
+      'otel', 'session-telemetry-otel', 'session-log-deepseek', 'command-feedback',
+      'message-feedback', 'ui-message-feedback', 'ui-settings-session-log', 'deepseek-chat-import',
+      'remote-connection', 'ui-device-info',
+      'plugin-recommendations', 'client-ui-plugin-recommendations',
+    ]) {
+      assert.ok(LOCKED_PATCH_IDS.has(lockedTelemetryId), `LOCKED_PATCH_IDS must contain ${lockedTelemetryId}`)
+      const row = overlayRows.find(entry => entry.id === lockedTelemetryId)
+      assert.equal(row?.disabled, true, `enterprise-locked.patch.yml must lock ${lockedTelemetryId} disabled`)
+    }
     assert.equal(overlayRows.some(row => row.id === 'agent-default-model'), false)
     const modelConfig = file => parseYaml(readFileSync(file, 'utf8')).findLast(row => row.id === 'agent-default-model')?.config
     assert.deepEqual(modelConfig(join(dir, 'profiles', 'desktop', 'cordis.patch.yml')), { provider: 'gw', model: 'm' })

@@ -50,6 +50,7 @@ jobs:
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
       prerelease: ${{ steps.version.outputs.prerelease }}
+      target: ${{ steps.version.outputs.target }}
       matrix: ${{ steps.version.outputs.matrix }}
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
@@ -120,6 +121,7 @@ jobs:
           echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "target=${BUILD_TARGET:-all}" >> "$GITHUB_OUTPUT"
           echo "matrix=$MATRIX_JSON" >> "$GITHUB_OUTPUT"
 
       - name: 计算上游子模块缓存指纹 / Compute upstream cache key
@@ -380,6 +382,8 @@ jobs:
       - build
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      feed_written: ${{ steps.update-feed.outputs.feed_written }}
     permissions:
       contents: write
     env:
@@ -421,9 +425,11 @@ jobs:
           gh release upload "$RELEASE_TAG" SHA256SUMS.txt --clobber
 
       - name: 生成并上传在线更新清单 / Generate and upload update feed
+        id: update-feed
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          BUILD_TARGET: ${{ needs.validate.outputs.target }}
         run: |
           set -euo pipefail
           node scripts/write-release-notes.mjs \
@@ -431,22 +437,34 @@ jobs:
             --changelog CHANGELOG.md \
             --out assets/release-notes.md \
             --changes-out assets/release-changes.md
-          node scripts/write-update-feed.mjs \
-            --dir assets \
-            --version "$RELEASE_VERSION" \
-            --repo "$GH_REPO" \
-            --notes-file assets/release-changes.md \
+          FEED_ARGS=(
+            --dir assets
+            --version "$RELEASE_VERSION"
+            --repo "$GH_REPO"
+            --notes-file assets/release-changes.md
             --out assets/dsmatrix-latest.json
-          gh release upload "$RELEASE_TAG" assets/dsmatrix-latest.json --clobber
-          if [[ "$IS_PRERELEASE" != "true" ]]; then
-            node scripts/write-legacy-update-feed.mjs \
-              --changelog CHANGELOG.md \
-              --repo "$GH_REPO" \
-              --out assets/latest.json
-            gh release upload "$RELEASE_TAG" assets/latest.json --clobber
+          )
+          if [[ "$BUILD_TARGET" != "all" ]]; then
+            FEED_ARGS+=(--allow-incomplete)
+          fi
+          node scripts/write-update-feed.mjs "${FEED_ARGS[@]}"
+          if [[ -f assets/dsmatrix-latest.json ]]; then
+            gh release upload "$RELEASE_TAG" assets/dsmatrix-latest.json --clobber
+            if [[ "$IS_PRERELEASE" != "true" ]]; then
+              node scripts/write-legacy-update-feed.mjs \
+                --changelog CHANGELOG.md \
+                --repo "$GH_REPO" \
+                --out assets/latest.json
+              gh release upload "$RELEASE_TAG" assets/latest.json --clobber
+            fi
+            echo "feed_written=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "单平台补跑后资产尚未齐备，已保留上传资产并跳过 dsmatrix-latest.json 生成 / Incomplete platform assets after single-target build; skipped update feed"
+            echo "feed_written=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: 将草稿转为正式发布 / Publish completed release
+        if: steps.update-feed.outputs.feed_written == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -461,7 +479,7 @@ jobs:
 
   mirror-downloads:
     needs: [validate, publish]
-    if: needs.validate.outputs.prerelease != 'true'
+    if: needs.validate.outputs.prerelease != 'true' && needs.publish.outputs.feed_written == 'true'
     permissions:
       contents: read
       packages: read

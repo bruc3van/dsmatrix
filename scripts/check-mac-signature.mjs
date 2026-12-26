@@ -17,7 +17,7 @@ import { existsSync, readdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { PIN_FILE, readPinnedFingerprint } from './sign-mac.mjs'
+import { PIN_FILE, readExpectedFingerprint } from './sign-mac.mjs'
 
 const execFile = promisify(execFileCallback)
 const APP_DIR = fileURLToPath(new URL('..', import.meta.url))
@@ -31,6 +31,7 @@ export function resolveSignatureTargetArgs(
 ) {
   let targetRaw
   let explicitPath
+  let expectedSha1
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     if (arg === '--') continue
@@ -39,6 +40,11 @@ export function resolveSignatureTargetArgs(
       if (!targetRaw) throw new Error('check-mac-signature: --target requires mac-arm64 or mac-x64')
     } else if (arg.startsWith('--target=')) {
       targetRaw = arg.slice('--target='.length)
+    } else if (arg === '--expected-sha1') {
+      expectedSha1 = argv[++i]
+      if (!expectedSha1) throw new Error('check-mac-signature: --expected-sha1 requires a 40-hex SHA-1 fingerprint')
+    } else if (arg.startsWith('--expected-sha1=')) {
+      expectedSha1 = arg.slice('--expected-sha1='.length)
     } else if (arg.startsWith('-')) {
       throw new Error(`check-mac-signature: unsupported flag ${JSON.stringify(arg)}`)
     } else if (explicitPath === undefined) {
@@ -46,6 +52,16 @@ export function resolveSignatureTargetArgs(
     } else {
       throw new Error(`check-mac-signature: expected at most one app path, got ${arg}`)
     }
+  }
+  if (expectedSha1 !== undefined) {
+    if (env.DSH_PRO_RELEASE === '1') {
+      throw new Error('check-mac-signature: --expected-sha1 is forbidden when DSH_PRO_RELEASE=1')
+    }
+    const normalized = expectedSha1.trim().toLowerCase()
+    if (!/^[0-9a-f]{40}$/.test(normalized)) {
+      throw new Error(`check-mac-signature: invalid --expected-sha1 ${JSON.stringify(expectedSha1)}`)
+    }
+    expectedSha1 = normalized
   }
   let targetArch = hostArch
   if (targetRaw !== undefined) {
@@ -59,7 +75,9 @@ export function resolveSignatureTargetArgs(
     }
     targetArch = envArch
   }
-  return { targetArch, explicitPath }
+  return expectedSha1 !== undefined
+    ? { targetArch, explicitPath, expectedSha1 }
+    : { targetArch, explicitPath }
 }
 
 /** electron-builder writes release/mac-arm64 or release/mac (x64). */
@@ -94,8 +112,8 @@ async function main() {
     console.error('check-mac-signature is macOS-only')
     process.exit(1)
   }
-  const { targetArch, explicitPath } = resolveSignatureTargetArgs()
-  const pinned = readPinnedFingerprint()
+  const { targetArch, explicitPath, expectedSha1 } = resolveSignatureTargetArgs()
+  const pinned = expectedSha1 ?? readExpectedFingerprint(process.env)
   if (pinned === undefined) {
     console.log('✗ no pinned certificate at ' + PIN_FILE)
     process.exit(1)

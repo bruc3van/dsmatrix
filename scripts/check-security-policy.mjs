@@ -16,13 +16,16 @@ import {
   evaluateNetworkUrl,
   expandCapabilities,
   extractFileOperationsFromToolCall,
+  isBinaryAttachmentMime,
   isPathInsideRoot,
+  isTextDataUriMime,
   isToolDeniedByCompiled,
   looksLikeSecretMcpEntry,
   matchCidr,
   mergeDesiredSecurityPolicies,
   normalizePathForCompare,
   parseApplyPatchTargets,
+  parseBase64DataUri,
   publicToolName,
   resolvePathWithNonExistentTail,
   tokenizeShellSegments,
@@ -530,5 +533,35 @@ describe('security-policy engine', () => {
     assert.equal(mergedPartialFiles.dlp?.enabled, undefined)
     assert.equal(mergedPartialFiles.files?.rules?.length, 2)
     assert.ok(BUILTIN_DLP_RULES.length >= 13)
+  })
+
+  test('data URI MIME classification and large binary attachment skip without false truncation', () => {
+    const parsedPdf = parseBase64DataUri('data:application/pdf;base64,' + 'A'.repeat(128))
+    assert.ok(parsedPdf !== null)
+    assert.equal(parsedPdf.mime, 'application/pdf')
+    assert.equal(isBinaryAttachmentMime(parsedPdf.mime), true)
+    assert.equal(isTextDataUriMime(parsedPdf.mime), false)
+
+    const parsedDocx = parseBase64DataUri('data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,' + 'B'.repeat(128))
+    assert.ok(parsedDocx !== null)
+    assert.equal(isBinaryAttachmentMime(parsedDocx.mime), true)
+
+    const parsedTxt = parseBase64DataUri('data:text/plain;charset=utf-8;base64,SGVsbG8=')
+    assert.ok(parsedTxt !== null)
+    assert.equal(parsedTxt.mime, 'text/plain')
+    assert.equal(parsedTxt.prefix, 'data:text/plain;charset=utf-8;base64,')
+    assert.equal(isTextDataUriMime(parsedTxt.mime), true)
+    assert.equal(isBinaryAttachmentMime(parsedTxt.mime), false)
+    assert.equal(isTextDataUriMime('application/json'), true)
+    assert.equal(isTextDataUriMime('application/x-yaml'), true)
+    assert.equal(isTextDataUriMime('application/sql'), true)
+    assert.equal(isBinaryAttachmentMime('audio/mpeg'), true)
+    assert.equal(isBinaryAttachmentMime('video/mp4'), true)
+
+    const engine = compileDlpEngine(BUILTIN_DLP_RULES.map(r => ({ ...r, action: r.allowedActions.includes('block') ? 'block' : 'audit' })))
+    const bigPdfInline = 'Summary prefix ' + 'data:application/pdf;base64,' + 'A'.repeat(2_300_000) + ' suffix AKIAIOSFODNN7LIVEKEY'
+    const res = engine.scanText(bigPdfInline, { hmacKey: 'test-key', excludePublicExamples: true })
+    assert.equal(res.truncated, false, 'large inline binary PDF data URI must not trigger false truncation')
+    assert.ok(res.matches.some(m => m.ruleId === 'aws-access-key'), 'secret after skipped large binary data URI must still be detected')
   })
 })

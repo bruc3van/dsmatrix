@@ -298,9 +298,73 @@ export function isPublicExampleSecret(secretValue: string, context?: PublicExamp
 }
 
 const TEMPLATE_INTERPOLATION_RE = /^\$\{[^}]+\}$|^\{\{[^}]+\}\}$|^<[^<>]+>$|^%[A-Za-z0-9_]+%$|^\$[A-Za-z_][A-Za-z0-9_]*$|^[A-Z][A-Z0-9_]{5,}$/u
-const BASE64_IMAGE_DATA_URL_RE = /data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{64,}/giu
+const BASE64_DATA_URI_PREFIX_RE = /^data:([^;,\s]+)((?:;[^;,\s]+)*);base64,([\s\S]*)$/iu
+const INLINE_BINARY_DATA_URL_RE = /data:(?:image|audio|video)\/[a-z0-9.+-]+(?:;[^;,\s]+)*;base64,[A-Za-z0-9+/=]{64,}(?:\r?\n[A-Za-z0-9+/=]+)*|data:application\/(?:pdf|zip|x-zip-compressed|msword|vnd\.ms-[a-z0-9.+-]+|vnd\.openxmlformats-officedocument\.[a-z0-9.+-]+)(?:;[^;,\s]+)*;base64,[A-Za-z0-9+/=]{64,}(?:\r?\n[A-Za-z0-9+/=]+)*/giu
 const SIMPLE_SEQ_SAMPLES = ['0123456789', '9876543210', 'abcdefghijklmnopqrstuvwxyz', 'zyxwvutsrqponmlkjihgfedcba', 'qwertyuiopasdfghjklzxcvbnm']
 const COMMON_NON_SECRETS = new Set(['password', 'password123', 'passw0rd', 'changeme', '12345678', '123456789', '1234567890', 'qwertyui', 'abcdefgh', 'your_password', 'secret_key', 'undefined', 'null'])
+
+export interface ParsedBase64DataUri {
+  mime: string
+  params: string
+  base64: string
+  prefix: string
+}
+
+export function parseBase64DataUri(value: string): ParsedBase64DataUri | null {
+  if (!value.startsWith('data:') && !value.startsWith('DATA:')) return null
+  const match = BASE64_DATA_URI_PREFIX_RE.exec(value)
+  if (match === null || match[1] === undefined || match[3] === undefined) return null
+  const rawMime = match[1]
+  const params = match[2] ?? ''
+  const base64 = match[3]
+  return {
+    mime: rawMime.trim().toLowerCase(),
+    params,
+    base64,
+    prefix: `data:${rawMime}${params};base64,`,
+  }
+}
+
+export function isTextDataUriMime(mime: string): boolean {
+  const m = mime.trim().toLowerCase()
+  if (m.startsWith('text/')) return true
+  if (
+    m === 'application/json'
+    || m.endsWith('+json')
+    || m === 'application/xml'
+    || m.endsWith('+xml')
+    || m === 'application/javascript'
+    || m === 'application/x-javascript'
+    || m === 'application/ecmascript'
+    || m === 'application/x-yaml'
+    || m === 'application/yaml'
+    || m === 'application/sql'
+    || m === 'application/x-sql'
+    || m === 'application/toml'
+    || m === 'application/x-sh'
+    || m === 'application/x-shellscript'
+  ) {
+    return true
+  }
+  return false
+}
+
+export function isBinaryAttachmentMime(mime: string): boolean {
+  const m = mime.trim().toLowerCase()
+  if (m.startsWith('image/') || m.startsWith('audio/') || m.startsWith('video/')) return true
+  if (
+    m === 'application/pdf'
+    || m === 'application/zip'
+    || m === 'application/x-zip-compressed'
+    || m === 'application/msword'
+    || m.startsWith('application/vnd.ms-')
+    || m.startsWith('application/vnd.openxmlformats-officedocument.')
+    || m === 'application/octet-stream'
+  ) {
+    return true
+  }
+  return false
+}
 
 export function shannonEntropy(text: string): number {
   if (text.length === 0) return 0
@@ -579,11 +643,11 @@ export function buildEffectiveDlpRules(config: DlpPolicyConfig | undefined): Dlp
 
 function collectSkippedRanges(text: string): Array<[number, number]> {
   const ranges: Array<[number, number]> = []
-  BASE64_IMAGE_DATA_URL_RE.lastIndex = 0
+  INLINE_BINARY_DATA_URL_RE.lastIndex = 0
   let match: RegExpExecArray | null
-  while ((match = BASE64_IMAGE_DATA_URL_RE.exec(text)) !== null) {
+  while ((match = INLINE_BINARY_DATA_URL_RE.exec(text)) !== null) {
     ranges.push([match.index, match.index + match[0].length])
-    if (match[0].length === 0) BASE64_IMAGE_DATA_URL_RE.lastIndex += 1
+    if (match[0].length === 0) INLINE_BINARY_DATA_URL_RE.lastIndex += 1
   }
   return ranges
 }
@@ -666,15 +730,32 @@ export function compileDlpEngine(rules: readonly DlpRule[]): CompiledDlpEngine {
       let timedOut = false
       let truncated = false
 
-      const scanLimit = Math.min(text.length, maxScanBytes)
-      if (scanLimit < text.length) truncated = true
-      const skippedRanges = collectSkippedRanges(text.slice(0, scanLimit))
+      let skippedRanges: Array<[number, number]>
+      let scanLimit = Math.min(text.length, maxScanBytes)
+      if (text.length > maxScanBytes) {
+        const fullSkipped = collectSkippedRanges(text)
+        let skippedTotal = 0
+        for (const [s, e] of fullSkipped) skippedTotal += e - s
+        if (text.length - skippedTotal <= maxScanBytes) {
+          // Excess length comes solely from skipped binary data URIs; scan the full text without truncating.
+          scanLimit = text.length
+          skippedRanges = fullSkipped
+        } else {
+          truncated = true
+          skippedRanges = fullSkipped.filter(([s]) => s < scanLimit)
+        }
+      } else {
+        skippedRanges = collectSkippedRanges(text)
+      }
 
       const rawMatches: DlpMatch[] = []
       const seenSpanKey = new Set<string>()
 
       for (let chunkStart = 0; chunkStart < scanLimit; chunkStart += CHUNK_SIZE_CHARS - CHUNK_OVERLAP_CHARS) {
         const chunkEnd = Math.min(scanLimit, chunkStart + CHUNK_SIZE_CHARS)
+        if (skippedRanges.some(([s, e]) => chunkStart >= s && chunkEnd <= e)) {
+          continue
+        }
         const slice = text.slice(chunkStart, chunkEnd)
         const sliceLower = slice.toLowerCase()
 

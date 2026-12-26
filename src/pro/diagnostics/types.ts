@@ -185,6 +185,7 @@ export interface DiagnosticsEnvironmentSnapshot {
   readonly timezone: string
   readonly mode: 'personal' | 'enterprise'
   readonly dshHomeOverridden: boolean
+  readonly linuxSandboxFallback?: 'appimage-userns'
   readonly envFlags: {
     readonly httpProxy?: string
     readonly httpsProxy?: string

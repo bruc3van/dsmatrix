@@ -79,10 +79,15 @@ const ALLOWED_STATIC_DETACHED_METHODS = new Set(['Date.now'])
 
 // Oxlint's `typescript/unbound-method` requires `oxlint-tsgolint`, which is not bundled;
 // enforce the same invariant directly via the workspace TypeScript compiler.
-export async function checkUnboundMethods(rootDir = ROOT_DIR) {
+export async function checkUnboundMethods(rootDir = ROOT_DIR, { tsconfigs = UNBOUND_METHOD_TSCONFIGS, withTypecheck = false } = {}) {
   const { default: ts } = await import('typescript')
   const violations = []
   const seen = new Set()
+  const formatHost = {
+    getCurrentDirectory: () => rootDir,
+    getCanonicalFileName: (fileName) => fileName,
+    getNewLine: () => '\n',
+  }
 
   const hasMethodDecl = (sym) => {
     const decls = sym?.getDeclarations() ?? []
@@ -140,7 +145,7 @@ export async function checkUnboundMethods(rootDir = ROOT_DIR) {
     return hasMethodDecl(type.getProperty(propName))
   }
 
-  for (const cfgName of UNBOUND_METHOD_TSCONFIGS) {
+  for (const cfgName of tsconfigs) {
     const cfgPath = join(rootDir, cfgName)
     assert.ok(existsSync(cfgPath), `missing tsconfig for unbound-method check: ${cfgPath}`)
     const parsed = ts.readConfigFile(cfgPath, ts.sys.readFile)
@@ -155,7 +160,13 @@ export async function checkUnboundMethods(rootDir = ROOT_DIR) {
       [],
       `failed to parse ${cfgName}`,
     )
-    const program = ts.createProgram(cmd.fileNames, cmd.options)
+    const program = ts.createProgram(cmd.fileNames, { ...cmd.options, noEmit: true })
+    if (withTypecheck) {
+      const diagnostics = ts.getPreEmitDiagnostics(program)
+      if (diagnostics.length > 0) {
+        throw new Error(`TypeScript diagnostics failed for ${cfgName}:\n${ts.formatDiagnosticsWithColorAndContext(diagnostics, formatHost)}`)
+      }
+    }
     const checker = program.getTypeChecker()
 
     for (const sf of program.getSourceFiles()) {
@@ -225,7 +236,32 @@ export async function checkUnboundMethods(rootDir = ROOT_DIR) {
     [],
     `unbound method reference(s) detected (preserve receiver or wrap in arrow / .bind):\n  ${violations.join('\n  ')}`,
   )
-  return UNBOUND_METHOD_TSCONFIGS.length
+  return tsconfigs.length
+}
+
+export function parseArchitectureCliArgs(argv = process.argv.slice(2)) {
+  let skipUnboundMethods = false
+  let unboundMethodsOnly = null
+  let withTypecheck = false
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]
+    if (arg === '--skip-unbound-methods') {
+      skipUnboundMethods = true
+    } else if (arg === '--with-typecheck') {
+      withTypecheck = true
+    } else if (arg === '--unbound-methods-only') {
+      const next = argv[++i]
+      if (!next) throw new Error('check-architecture-boundaries: --unbound-methods-only requires a tsconfig filename')
+      unboundMethodsOnly = next
+    } else if (arg.startsWith('--unbound-methods-only=')) {
+      const val = arg.slice('--unbound-methods-only='.length)
+      if (!val) throw new Error('check-architecture-boundaries: --unbound-methods-only requires a tsconfig filename')
+      unboundMethodsOnly = val
+    } else {
+      throw new Error(`check-architecture-boundaries: unsupported flag ${JSON.stringify(arg)}`)
+    }
+  }
+  return { skipUnboundMethods, unboundMethodsOnly, withTypecheck }
 }
 
 export async function checkArchitectureBoundaries({ skipUnboundMethods = false } = {}) {
@@ -362,9 +398,16 @@ export async function checkArchitectureBoundaries({ skipUnboundMethods = false }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
-  const skipUnboundMethods = process.argv.includes('--skip-unbound-methods')
-  const summary = await checkArchitectureBoundaries({ skipUnboundMethods })
-  console.log(
-    `✓ architecture boundaries verified (pureNodeFiles=${summary.pureNodeFiles}, clientFiles=${summary.clientFiles}, patches=${summary.patchCount}, unboundMethodTsconfigs=${summary.checkedTsconfigs})`,
-  )
+  const { skipUnboundMethods, unboundMethodsOnly, withTypecheck } = parseArchitectureCliArgs()
+  if (unboundMethodsOnly !== null) {
+    const count = await checkUnboundMethods(ROOT_DIR, { tsconfigs: [unboundMethodsOnly], withTypecheck })
+    console.log(
+      `✓ ${withTypecheck ? 'typecheck + ' : ''}unbound methods verified (${unboundMethodsOnly}, count=${count})`,
+    )
+  } else {
+    const summary = await checkArchitectureBoundaries({ skipUnboundMethods })
+    console.log(
+      `✓ architecture boundaries verified (pureNodeFiles=${summary.pureNodeFiles}, clientFiles=${summary.clientFiles}, patches=${summary.patchCount}, unboundMethodTsconfigs=${summary.checkedTsconfigs})`,
+    )
+  }
 }

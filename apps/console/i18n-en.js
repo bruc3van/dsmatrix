@@ -4021,6 +4021,8 @@ export const EN = {
   '默认关闭：阻断模式下仅阻断本轮新增输入，历史上下文中的既有敏感片段自动就地脱敏放行，避免整段会话卡死': 'Default off: auto-redacts historical secrets in place while blocking new turns',
   '排除公开文档示例与测试占位凭据': 'Exclude Public Doc Examples & Test Keys',
   '自动跳过 AKIAIOSFODNN7EXAMPLE、jwt.io 示例与 sk-test-* 等公开示例值，降低开发文档误报': 'Skips AKIAIOSFODNN7EXAMPLE, jwt.io sample, and sk-test-* placeholders',
+  '模型出站响应敏感信息观察审计': 'Observe Model Outbound Responses for Secrets',
+  '开启后以仅记录方式扫描模型流式与非流式出站响应（含工具调用参数与 Responses 输出），不影响响应转发': 'Scans streaming and non-streaming model responses (including tool call arguments and Responses outputs) in audit-only mode without blocking forwarding',
   '内置凭据检测规则': 'Built-in Credential Rules',
   '规则名称': 'Rule Name',
   '高置信': 'High Confidence',

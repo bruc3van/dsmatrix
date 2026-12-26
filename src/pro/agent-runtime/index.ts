@@ -7,7 +7,14 @@ import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 import { dump } from 'js-yaml'
-import type { AgentRuntimePolicy, AgentRuntimePythonMode, DeviceAgentRuntimeReport } from '@dsmatrix/protocol'
+import {
+  AGENT_RUNTIME_PLATFORMS,
+  type AgentRuntimePackageSpec,
+  type AgentRuntimePlatform,
+  type AgentRuntimePolicy,
+  type AgentRuntimePythonMode,
+  type DeviceAgentRuntimeReport,
+} from '@dsmatrix/protocol'
 
 const execFileAsync = promisify(execFile)
 const MAX_CUSTOM_RUNTIME_BYTES = 2 * 1024 * 1024 * 1024
@@ -601,13 +608,30 @@ export function cleanupLegacyAgentRuntime(clientHome: string): boolean {
   return true
 }
 
+export type RuntimePlatformKey = 'win-x64' | 'mac-arm64' | 'mac-x64' | 'linux-x64'
+
 export function currentRuntimePlatformKey(
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,
-): 'win-x64' | 'mac-arm64' | undefined {
+): RuntimePlatformKey | undefined {
   if (platform === 'win32' && arch === 'x64') return 'win-x64'
   if (platform === 'darwin' && arch === 'arm64') return 'mac-arm64'
+  if (platform === 'darwin' && arch === 'x64') return 'mac-x64'
+  if (platform === 'linux' && arch === 'x64') return 'linux-x64'
   return undefined
+}
+
+function isProtocolRuntimePlatform(key: RuntimePlatformKey): key is AgentRuntimePlatform {
+  return (AGENT_RUNTIME_PLATFORMS as readonly string[]).includes(key)
+}
+
+export function lookupAgentRuntimePackage(
+  policy: AgentRuntimePolicy | undefined,
+  platformKey: RuntimePlatformKey | undefined,
+): AgentRuntimePackageSpec | undefined {
+  if (policy?.packages === undefined || platformKey === undefined) return undefined
+  if (!isProtocolRuntimePlatform(platformKey)) return undefined
+  return policy.packages[platformKey]
 }
 
 export function clearCustomAgentRuntime(clientHome: string): void {
@@ -620,10 +644,11 @@ export function resolveEffectiveAgentRuntime(options: {
   policy?: AgentRuntimePolicy
   preferredMode?: AgentRuntimePythonMode
   platform?: NodeJS.Platform
+  arch?: string
 }): AgentRuntimeState {
   const customStateFile = join(options.clientHome, 'runtimes', 'custom-agent', 'active.json')
-  const platformKey = currentRuntimePlatformKey(options.platform)
-  const expectedPin = platformKey !== undefined ? options.policy?.packages?.[platformKey] : undefined
+  const platformKey = currentRuntimePlatformKey(options.platform, options.arch)
+  const expectedPin = lookupAgentRuntimePackage(options.policy, platformKey)
   let customDir: string | undefined
   let customVersion: string | undefined
   if (expectedPin !== undefined && existsSync(customStateFile)) {
@@ -665,7 +690,7 @@ export function resolveEffectiveAgentRuntime(options: {
 
 function deriveAgentRuntimeFacts(
   state: AgentRuntimeState,
-  platform: 'win-x64' | 'mac-arm64' | undefined,
+  platform: RuntimePlatformKey | undefined,
   localPython?: LocalPythonProbe,
   localOfficeReady?: boolean,
 ) {
@@ -736,7 +761,7 @@ export function buildAgentRuntimeDiagnosticsView(options: {
   const { state } = options
   const platform = currentRuntimePlatformKey(options.platform, options.arch)
   const facts = deriveAgentRuntimeFacts(state, platform, options.localPython, options.localOfficeReady)
-  const pinnedCustom = platform ? options.policy?.packages?.[platform] : undefined
+  const pinnedCustom = lookupAgentRuntimePackage(options.policy, platform)
   const version = state.customVersion ?? state.pythonVersion ?? '3.12'
   const localOfficeReady = options.localOfficeReady === true
 

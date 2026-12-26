@@ -710,6 +710,16 @@ export async function render(ctx, rawTab = 'overview') {
               onchange: (next, _e, set) => { gw.excludePublicExamples = next; set(next); markDirty() },
             }),
           }),
+          settingRow({
+            title: t('模型出站响应敏感信息观察审计'),
+            description: t('开启后以仅记录方式扫描模型流式与非流式出站响应（含工具调用参数与 Responses 输出），不影响响应转发'),
+            control: switchControl({
+              checked: gw.observeResponses === true,
+              label: t('模型出站响应敏感信息观察审计'),
+              disabled: !canEdit,
+              onchange: (next, _e, set) => { gw.observeResponses = next; set(next); markDirty() },
+            }),
+          }),
         ] : [
           callout('info', h('div', { class: 'title-line' },
             h('span', {}, tf('云端防泄漏当前已关闭，已内置 {n} 条敏感凭据检测规则。开启开关后可配置默认处置与逐条规则。', { n: builtinRules.length })),

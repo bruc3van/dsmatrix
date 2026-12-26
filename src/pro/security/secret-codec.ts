@@ -51,14 +51,13 @@ export function createPlatformSecretCodecManager(deps: SecretCodecDependencies):
   }
 
   let inFlight: Promise<SecretCodec> | undefined
-  let restartRequired = false
+  let previousAccessDenied = false
 
   async function authorizeMacKeychain(): Promise<SecretCodec> {
     const zh = deps.chinese()
-    const retryAfterRestart = zh
-      ? '客户端未获得钥匙串访问权限。请重新启动客户端并重试，再在 macOS 弹窗中点按「始终允许」。'
-      : 'Keychain access was not granted. Restart the client and try again, then choose Always Allow in the macOS dialog.'
-    if (restartRequired) throw new MacKeychainAccessError(retryAfterRestart, { restartRequired: true })
+    const retryPrompt = zh
+      ? '客户端未获得钥匙串访问权限。请点击「重试」，并在接下来的 macOS 系统弹窗中点按「始终允许」。'
+      : 'Keychain access was not granted. Click Retry and choose Always Allow in the macOS system dialog.'
 
     if (!deps.openKeychain) {
       throw new MacKeychainAccessError(zh
@@ -77,7 +76,8 @@ export function createPlatformSecretCodecManager(deps: SecretCodecDependencies):
         : 'The login keychain is unavailable. In Keychain Access, check that the login keychain is present and unlocked, then try again.')
     }
 
-    if (needsAuthorization && deps.confirmAuthorization) {
+    const interactivePrompt = needsAuthorization || previousAccessDenied
+    if (interactivePrompt && deps.confirmAuthorization) {
       const answer = await deps.confirmAuthorization({
         title: 'DSMatrix',
         message: zh ? '允许访问钥匙串' : 'Allow Keychain access',
@@ -96,13 +96,16 @@ export function createPlatformSecretCodecManager(deps: SecretCodecDependencies):
       }
     }
 
-    const available = needsAuthorization
+    const available = interactivePrompt
       ? deps.isEncryptionAvailable()
       : keychain.silently(() => deps.isEncryptionAvailable())
-    if (available) return encryptedCodec
+    if (available) {
+      previousAccessDenied = false
+      return encryptedCodec
+    }
 
-    restartRequired = true
-    throw new MacKeychainAccessError(retryAfterRestart, { restartRequired: true })
+    previousAccessDenied = true
+    throw new MacKeychainAccessError(retryPrompt, { restartRequired: false })
   }
 
   return () => {

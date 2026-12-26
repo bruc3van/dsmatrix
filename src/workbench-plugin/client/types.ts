@@ -179,6 +179,7 @@ export interface UpdateState {
   progress: { total: number; downloaded: number; percent: number } | null
   error: string | null
   failure?: 'check' | 'download' | 'install'
+  manualInstallReason?: 'linux' | 'mac-permission'
   dismissed: boolean
   mandatory?: boolean
 }

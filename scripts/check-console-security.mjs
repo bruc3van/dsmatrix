@@ -237,6 +237,7 @@ try {
   await page.getByText('当前角色仅可只读查看安全策略与统计；修改策略、治理开关或轮换密钥需由安全保密管理员执行').waitFor()
   await page.locator('.tabs a', { hasText: '云端防泄漏' }).click()
   assert.equal(await page.getByRole('switch', { name: '启用云端防泄漏' }).isDisabled(), true, 'sysadmin cannot toggle gateway DLP')
+  assert.equal(await page.getByRole('switch', { name: '模型出站响应敏感信息观察审计' }).isDisabled(), true, 'sysadmin cannot toggle observeResponses')
   assert.equal(await page.getByRole('button', { name: '轮换脱敏指纹密钥' }).count(), 0, 'sysadmin cannot see rotate key button')
 
   // auditor: read-only + sees 7-day DLP stats panel on overview tab
@@ -245,11 +246,26 @@ try {
   await page.getByText('近 7 天网关防泄漏命中统计', { exact: true }).waitFor()
   await page.locator('.tabs a', { hasText: '云端防泄漏' }).click()
   assert.equal(await page.getByRole('switch', { name: '启用云端防泄漏' }).isDisabled(), true, 'auditor cannot toggle gateway DLP')
+  assert.equal(await page.getByRole('switch', { name: '模型出站响应敏感信息观察审计' }).isDisabled(), true, 'auditor cannot toggle observeResponses')
 
-  // secadmin: full edit + rotate key button visible on Cloud DLP tab
+  // secadmin: full edit + observeResponses toggle persistence + rotate key button visible on Cloud DLP tab
   await signInAs('sec@sec.example')
   await page.locator('.tabs a', { hasText: '云端防泄漏' }).click()
   assert.equal(await page.getByRole('switch', { name: '启用云端防泄漏' }).isDisabled(), false, 'secadmin can toggle gateway DLP')
+  const observeSwitch = page.getByRole('switch', { name: '模型出站响应敏感信息观察审计' })
+  assert.equal(await observeSwitch.isDisabled(), false, 'secadmin can toggle observeResponses')
+  assert.equal(await observeSwitch.getAttribute('aria-checked'), 'false')
+  await observeSwitch.click()
+  await page.getByRole('button', { name: '保存' }).click()
+  await page.getByText('安全策略已保存').waitFor()
+  await page.reload()
+  await page.locator('.shell').waitFor()
+  await page.locator('.tabs a', { hasText: '云端防泄漏' }).click()
+  assert.equal(
+    await page.getByRole('switch', { name: '模型出站响应敏感信息观察审计' }).getAttribute('aria-checked'),
+    'true',
+    'observeResponses toggle must persist across reload',
+  )
   await page.getByRole('button', { name: '轮换脱敏指纹密钥' }).waitFor()
 
   assert.equal(pageErrors.length, 0, `unexpected browser page errors: ${pageErrors.map(e => e.message).join('; ')}`)

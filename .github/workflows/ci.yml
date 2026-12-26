@@ -378,13 +378,60 @@ jobs:
       - name: 关闭 Spotlight 索引以防占用构建卷 / Disable Spotlight indexing on runner
         shell: bash
         run: sudo mdutil -a -i off || true
+      - name: 生成一次性测试自签名证书 / Generate ephemeral test signing cert
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cert_dir="$(mktemp -d "${RUNNER_TEMP}/dsmatrix-ci-mac-cert-XXXXXX")"
+          cat > "${cert_dir}/cert.cnf" <<'EOF'
+          [req]
+          distinguished_name = dn
+          prompt = no
+          x509_extensions = ext
+          [dn]
+          CN = DSMatrix CI Test Signing
+          [ext]
+          basicConstraints = critical, CA:false
+          keyUsage = critical, digitalSignature
+          extendedKeyUsage = critical, codeSigning
+          subjectKeyIdentifier = hash
+          EOF
+          /usr/bin/openssl req -x509 -newkey rsa:2048 -sha256 -days 2 -nodes \
+            -keyout "${cert_dir}/key.pem" \
+            -out "${cert_dir}/cert.pem" \
+            -config "${cert_dir}/cert.cnf" >/dev/null 2>&1
+          p12_pass="$(node -e "console.log(require('node:crypto').randomBytes(18).toString('base64url'))")"
+          printf '%s' "$p12_pass" > "${cert_dir}/pass.txt"
+          chmod 600 "${cert_dir}/pass.txt"
+          /usr/bin/openssl pkcs12 -export \
+            -inkey "${cert_dir}/key.pem" \
+            -in "${cert_dir}/cert.pem" \
+            -name "DSMatrix CI Test Signing" \
+            -out "${cert_dir}/test.p12" \
+            -passout "file:${cert_dir}/pass.txt"
+          test_sha1="$(/usr/bin/openssl x509 -in "${cert_dir}/cert.pem" -noout -fingerprint -sha1 | sed 's/^.*=//; s/://g' | tr '[:upper:]' '[:lower:]')"
+          p12_b64="$(base64 -i "${cert_dir}/test.p12" | tr -d '\r\n')"
+          echo "::add-mask::${p12_pass}"
+          echo "::add-mask::${p12_b64}"
+          echo "DSH_MAC_SIGN_REQUIRED=1" >> "$GITHUB_ENV"
+          echo "DSH_MAC_SIGN_TEST_SHA1=${test_sha1}" >> "$GITHUB_ENV"
+          echo "DSH_MAC_SIGN_P12_BASE64=${p12_b64}" >> "$GITHUB_ENV"
+          echo "DSH_MAC_SIGN_P12_PASSWORD=${p12_pass}" >> "$GITHUB_ENV"
+          rm -rf "${cert_dir}"
       - name: 打包并冒烟验证 macOS 应用 / Package and smoke macOS desktop app
         env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
           DSH_DESKTOP_UNSIGNED: "1"
           DSH_DESKTOP_PACKAGE_CACHE_DIR: ${{ runner.temp }}/dsmatrix-cache
           ELECTRON_BUILDER_CACHE: ${{ runner.temp }}/dsmatrix-cache/electron-builder
           UV_CACHE_DIR: ${{ runner.temp }}/dsmatrix-cache/uv
-        run: node scripts/package-desktop.mjs ${{ matrix.target }} --dir && node scripts/smoke-upstream-desktop.mjs --target ${{ matrix.target }}
+        run: |
+          node scripts/package-desktop.mjs ${{ matrix.target }} --dir
+          if [[ -n "${DSH_MAC_SIGN_TEST_SHA1:-}" ]]; then
+            node scripts/check-mac-signature.mjs --target ${{ matrix.target }} --expected-sha1 "$DSH_MAC_SIGN_TEST_SHA1"
+          fi
+          node scripts/smoke-upstream-desktop.mjs --target ${{ matrix.target }}
 
   package-windows:
     name: Windows x64 打包冒烟 / Windows package smoke

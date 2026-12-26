@@ -550,7 +550,18 @@ export async function runSmoke(argv = process.argv.slice(2)) {
   }
 
   const overlayContent = readFileSync(proOverlay, 'utf8')
-  for (const disabledId of ['remote-config', 'desktop-product-telemetry', 'product-analytics']) {
+  for (const disabledId of [
+    'remote-config',
+    'desktop-product-telemetry',
+    'product-analytics',
+    'otel',
+    'session-telemetry-otel',
+    'session-log-deepseek',
+    'command-feedback',
+    'message-feedback',
+    'ui-message-feedback',
+    'ui-settings-session-log',
+  ]) {
     assert(overlayContent.includes(`id: ${disabledId}`) && overlayContent.includes('disabled: true'), `overlay missing disabled entry ${disabledId}`)
   }
 

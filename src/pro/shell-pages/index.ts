@@ -31,6 +31,7 @@ export interface ShellUpdatePayload extends ShellPageOptions {
   readonly percent?: number
   readonly phase: string
   readonly failure?: 'check' | 'download' | 'install'
+  readonly manualInstallReason?: 'linux' | 'mac-permission'
   readonly error?: string
 }
 
@@ -464,6 +465,7 @@ export function renderUpdateDialogHtml(opts: ShellUpdatePayload): string {
   const busy = downloading || installing
   const percent = Math.max(0, Math.min(100, Math.round(opts.percent ?? 0)))
   const manualInstall = opts.phase === 'restartRequired'
+  const macPermissionManual = manualInstall && opts.manualInstallReason === 'mac-permission'
   const titleText = zh
     ? `发现新版本 v${opts.availableVersion}`
     : `Update available: v${opts.availableVersion}`
@@ -471,15 +473,17 @@ export function renderUpdateDialogHtml(opts: ShellUpdatePayload): string {
     ? (zh ? `正在下载 ${String(percent)}%…` : `Downloading ${String(percent)}%…`)
     : installing
       ? (zh ? '正在安装更新…' : 'Installing update…')
-      : manualInstall
-        ? (zh ? '在文件夹中查看安装包' : 'Show installer in folder')
-        : opts.phase === 'downloaded'
-          ? (zh ? '重启并安装' : 'Restart and install')
-          : opts.phase === 'error' && opts.failure === 'install'
-            ? (zh ? '重试安装' : 'Retry install')
-            : mandatory
-              ? (zh ? '立即下载并安装' : 'Download and install')
-              : (zh ? '下载更新' : 'Download update')
+      : macPermissionManual
+        ? (zh ? '在访达中定位已验证的 DMG 安装包' : 'Reveal verified DMG in Finder')
+        : manualInstall
+          ? (zh ? '在文件夹中查看安装包' : 'Show installer in folder')
+          : opts.phase === 'downloaded'
+            ? (zh ? '重启并安装' : 'Restart and install')
+            : opts.phase === 'error' && opts.failure === 'install'
+              ? (zh ? '重试安装' : 'Retry install')
+              : mandatory
+                ? (zh ? '立即下载并安装' : 'Download and install')
+                : (zh ? '下载更新' : 'Download update')
   const laterLabel = manualInstall
     ? (zh ? '关闭' : 'Close')
     : downloading
@@ -487,9 +491,11 @@ export function renderUpdateDialogHtml(opts: ShellUpdatePayload): string {
       : opts.phase === 'downloaded'
         ? (zh ? '稍后安装' : 'Install later')
         : (zh ? '稍后提醒' : 'Later')
-  const manualHint = manualInstall
-    ? `<p class="hint">${zh ? '安装包已校验并下载完成，请在打开的文件夹中运行安装包完成升级，然后重新启动客户端' : 'The verified installer has been downloaded. Run it from the opened folder to complete the upgrade, then relaunch the app.'}</p>`
-    : ''
+  const manualHint = macPermissionManual
+    ? `<p class="hint">${zh ? '当前账号无权直接写入应用程序目录，已为您在访达中定位校验通过的 DMG 安装包。请双击打开并将 DSMatrix 拖入「应用程序」以管理员身份完成覆盖安装。' : 'Your account does not have write permission to the Applications folder. The verified DMG installer has been revealed in Finder — open it and drag DSMatrix to Applications with administrator privileges.'}</p>`
+    : manualInstall
+      ? `<p class="hint">${zh ? '安装包已校验并下载完成，请在打开的文件夹中运行安装包完成升级，然后重新启动客户端' : 'The verified installer has been downloaded. Run it from the opened folder to complete the upgrade, then relaunch the app.'}</p>`
+      : ''
   const backgroundHint = !mandatory && downloading
     ? `<p class="hint">${zh ? '可关闭此窗口在后台继续下载，完成后可在主界面左下角或托盘重启安装' : 'You can close this window to continue downloading in the background, then restart from the app or tray when ready.'}</p>`
     : ''

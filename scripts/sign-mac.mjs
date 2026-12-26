@@ -57,6 +57,26 @@ export function readPinnedFingerprint() {
 }
 
 /**
+ * Expected certificate SHA-1 for signing/verification.
+ * In release builds (`DSH_PRO_RELEASE=1`), overriding the pinned certificate is forbidden.
+ * In non-release CI verification builds, `DSH_MAC_SIGN_TEST_SHA1` may pin an ephemeral self-signed test cert.
+ */
+export function readExpectedFingerprint(env = process.env) {
+  const testPin = env.DSH_MAC_SIGN_TEST_SHA1?.trim()
+  if (testPin) {
+    if (env.DSH_PRO_RELEASE === '1') {
+      throw new Error('DSH_MAC_SIGN_TEST_SHA1 is forbidden when DSH_PRO_RELEASE=1; release builds must use ' + PIN_FILE)
+    }
+    const normalized = testPin.toLowerCase()
+    if (!/^[0-9a-f]{40}$/.test(normalized)) {
+      throw new Error('DSH_MAC_SIGN_TEST_SHA1 does not hold a SHA-1 fingerprint: ' + JSON.stringify(testPin))
+    }
+    return normalized
+  }
+  return readPinnedFingerprint()
+}
+
+/**
  * The osx-sign copy electron-builder itself uses. It is not a direct
  * dependency, and pnpm only exposes it from app-builder-lib's own directory.
  */
@@ -139,7 +159,7 @@ async function signWithCertificate(signAsync, opts, p12Base64) {
     await security(['list-keychains', '-d', 'user', '-s', keychain, ...searchList])
 
     const identity = await findSigningIdentity(keychain)
-    const pinned = readPinnedFingerprint()
+    const pinned = readExpectedFingerprint(process.env)
     if (pinned === undefined) {
       throw new Error('no pinned certificate at ' + PIN_FILE + '; commit the SHA-1 printed by scripts/create-mac-signing-cert.mjs')
     }

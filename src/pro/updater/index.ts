@@ -9,12 +9,13 @@ import {
   existsSync,
   mkdirSync,
   readdirSync,
+  readFileSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
@@ -84,8 +85,120 @@ export interface UpdateState {
   progress: UpdateProgress | null
   error: string | null
   failure?: 'check' | 'download' | 'install'
+  manualInstallReason?: 'linux' | 'mac-permission'
   dismissed: boolean
   mandatory?: boolean
+}
+
+export interface PendingInstallRecord {
+  readonly targetVersion: string
+  readonly fromVersion: string
+  readonly installerFile: string
+  readonly fileName: string
+  readonly startedAt: number
+}
+
+export const PENDING_INSTALL_FILENAME = 'pending-install.json'
+const PENDING_INSTALL_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
+
+function isPathInsideDir(parentDir: string, candidatePath: string): boolean {
+  const rel = relative(resolve(parentDir), resolve(candidatePath))
+  return rel !== '' && !rel.startsWith('..') && !resolve(rel).startsWith('..') && !rel.includes('..\\') && !rel.includes('../')
+}
+
+export function writePendingInstall(downloadDir: string, record: PendingInstallRecord): void {
+  mkdirSync(downloadDir, { recursive: true })
+  const target = join(downloadDir, PENDING_INSTALL_FILENAME)
+  const tmp = `${target}.${String(process.pid)}.tmp`
+  writeFileSync(tmp, JSON.stringify(record, null, 2) + '\n', { mode: 0o600 })
+  renameSync(tmp, target)
+}
+
+export function readPendingInstall(downloadDir: string): PendingInstallRecord | undefined {
+  const target = join(downloadDir, PENDING_INSTALL_FILENAME)
+  if (!existsSync(target)) return undefined
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(readFileSync(target, 'utf8'))
+  } catch (_corruptPendingInstall) {
+    return undefined
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  const rec = parsed as Record<string, unknown>
+  if (
+    typeof rec['targetVersion'] !== 'string' || rec['targetVersion'].trim() === ''
+    || typeof rec['fromVersion'] !== 'string'
+    || typeof rec['installerFile'] !== 'string' || rec['installerFile'].trim() === ''
+    || typeof rec['fileName'] !== 'string' || rec['fileName'].trim() === ''
+    || typeof rec['startedAt'] !== 'number' || !Number.isFinite(rec['startedAt'])
+  ) {
+    return undefined
+  }
+  return {
+    targetVersion: rec['targetVersion'],
+    fromVersion: rec['fromVersion'],
+    installerFile: rec['installerFile'],
+    fileName: rec['fileName'],
+    startedAt: rec['startedAt'],
+  }
+}
+
+export function clearPendingInstall(downloadDir: string): void {
+  const target = join(downloadDir, PENDING_INSTALL_FILENAME)
+  try { rmSync(target, { force: true }) } catch (_clearPendingFailed) { /* Best-effort cleanup of pending-install marker. */ }
+}
+
+export type PendingInstallEvaluation =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'cleared'; readonly reason: 'completed' | 'invalid' | 'expired' | 'missing-installer' }
+  | { readonly kind: 'stuck'; readonly record: PendingInstallRecord }
+
+export function evaluatePendingInstall(options: {
+  readonly downloadDir: string
+  readonly currentVersion: string
+  readonly now?: number
+}): PendingInstallEvaluation {
+  const target = join(options.downloadDir, PENDING_INSTALL_FILENAME)
+  if (!existsSync(target)) return { kind: 'none' }
+  const record = readPendingInstall(options.downloadDir)
+  if (record === undefined) {
+    clearPendingInstall(options.downloadDir)
+    return { kind: 'cleared', reason: 'invalid' }
+  }
+  const now = options.now ?? Date.now()
+  if (compareVersions(options.currentVersion, record.targetVersion) >= 0) {
+    clearPendingInstall(options.downloadDir)
+    return { kind: 'cleared', reason: 'completed' }
+  }
+  if (now - record.startedAt > PENDING_INSTALL_MAX_AGE_MS || record.startedAt > now + 24 * 60 * 60 * 1000) {
+    clearPendingInstall(options.downloadDir)
+    return { kind: 'cleared', reason: 'expired' }
+  }
+  if (!isPathInsideDir(options.downloadDir, record.installerFile) || !existsSync(record.installerFile)) {
+    clearPendingInstall(options.downloadDir)
+    return { kind: 'cleared', reason: 'missing-installer' }
+  }
+  return { kind: 'stuck', record }
+}
+
+export type MacTargetWritableResult =
+  | { readonly ok: true; readonly targetApp: string }
+  | { readonly ok: false; readonly reason: 'not-app-bundle' | 'read-only-volume' | 'no-write-permission'; readonly targetApp: string }
+
+export function checkMacTargetWritable(execPath: string = process.execPath): MacTargetWritableResult {
+  const targetApp = dirname(dirname(dirname(execPath)))
+  if (!targetApp.endsWith('.app')) {
+    return { ok: false, reason: 'not-app-bundle', targetApp }
+  }
+  if (targetApp.startsWith('/Volumes/')) {
+    return { ok: false, reason: 'read-only-volume', targetApp }
+  }
+  try {
+    accessSync(dirname(targetApp), constants.W_OK)
+    return { ok: true, targetApp }
+  } catch (_noWriteAccess) {
+    return { ok: false, reason: 'no-write-permission', targetApp }
+  }
 }
 
 export interface HostUpdateControl {
@@ -195,7 +308,7 @@ type UpdaterMachineState =
   | { readonly phase: 'downloaded'; readonly info: UpdateInfo; readonly dismissed: boolean; readonly downloadedFile: string }
   | { readonly phase: 'confirmingInstall'; readonly info: UpdateInfo; readonly dismissed: boolean; readonly downloadedFile: string }
   | { readonly phase: 'installing'; readonly info: UpdateInfo; readonly dismissed: boolean; readonly downloadedFile: string }
-  | { readonly phase: 'restartRequired'; readonly info: UpdateInfo; readonly dismissed: boolean; readonly downloadedFile: string }
+  | { readonly phase: 'restartRequired'; readonly info: UpdateInfo; readonly dismissed: boolean; readonly downloadedFile: string; readonly manualInstallReason?: 'linux' | 'mac-permission' }
   | {
     readonly phase: 'error'
     readonly failure: 'check' | 'download' | 'install'
@@ -299,6 +412,9 @@ export class ProUpdater {
       progress: this.machine.phase === 'downloading' ? this.machine.progress : null,
       error: this.machine.phase === 'error' ? this.machine.error : null,
       ...(this.machine.phase === 'error' ? { failure: this.machine.failure } : {}),
+      ...(this.machine.phase === 'restartRequired' && this.machine.manualInstallReason !== undefined
+        ? { manualInstallReason: this.machine.manualInstallReason }
+        : {}),
       dismissed: stateDismissed(this.machine),
       mandatory: isMandatoryUpdate(this.options.managedPolicy?.(), this.options.currentVersion, info?.availableVersion),
     }
@@ -1115,8 +1231,28 @@ export class ProUpdater {
     const chinese = this.options.chinese()
     if (process.platform === 'linux') {
       shell.showItemInFolder(installerFile)
-      this.transition({ phase: 'restartRequired', info, dismissed: stateDismissed(this.machine), downloadedFile: installerFile })
+      this.transition({
+        phase: 'restartRequired',
+        info,
+        dismissed: stateDismissed(this.machine),
+        downloadedFile: installerFile,
+        manualInstallReason: 'linux',
+      })
       return
+    }
+    if (process.platform === 'darwin') {
+      const writableCheck = checkMacTargetWritable(process.execPath)
+      if (!writableCheck.ok && writableCheck.reason === 'no-write-permission') {
+        shell.showItemInFolder(installerFile)
+        this.transition({
+          phase: 'restartRequired',
+          info,
+          dismissed: stateDismissed(this.machine),
+          downloadedFile: installerFile,
+          manualInstallReason: 'mac-permission',
+        })
+        return
+      }
     }
 
     // Lock against concurrent check/download/install calls while the user answers the confirmation dialog.
@@ -1184,7 +1320,23 @@ export class ProUpdater {
       await this.options.stopRuntimeForUpdate()
       stopped = true
       if (process.platform === 'win32') {
-        const child = spawn(installerFile, ['/S', '--updated', '--force-run'], { detached: true, stdio: 'ignore' })
+        writePendingInstall(this.options.downloadDir, {
+          targetVersion: version,
+          fromVersion: this.options.currentVersion,
+          installerFile,
+          fileName: info.fileName,
+          startedAt: Date.now(),
+        })
+        let child: ReturnType<typeof spawn>
+        try {
+          child = spawn(installerFile, ['/S', '--updated', '--force-run'], { detached: true, stdio: 'ignore' })
+        } catch (spawnErr) {
+          clearPendingInstall(this.options.downloadDir)
+          throw spawnErr
+        }
+        child.once('error', () => {
+          clearPendingInstall(this.options.downloadDir)
+        })
         child.unref()
         if (this.options.quitForUpdate) this.options.quitForUpdate()
         else app.quit()

@@ -3,9 +3,12 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { parseArchitectureCliArgs } from './check-architecture-boundaries.mjs'
 import { classifyChangedFiles, SERVER_CONSOLE_ONLY_FILES } from './detect-ci-scope.mjs'
 import { canExtendRuntimeOnHost } from './extend-primary-runtime.mjs'
-import { RELEASE_TARGETS } from './release-artifacts.mjs'
+import { artifactName, RELEASE_TARGETS } from './release-artifacts.mjs'
+import { readExpectedFingerprint, readPinnedFingerprint } from './sign-mac.mjs'
+import { buildUpdateFeed } from './write-update-feed.mjs'
 import {
   buildPostgresTasks,
   CLIENT_TASKS,
@@ -306,6 +309,24 @@ assert.deepEqual(resolveSignatureTargetArgs(['--', '/tmp/DSMatrix.app'], {}, 'ar
   explicitPath: '/tmp/DSMatrix.app',
 })
 assert.throws(() => resolveSignatureTargetArgs(['--target', 'linux-x64'], {}, 'arm64'))
+const testSha1 = '0123456789abcdef0123456789abcdef01234567'
+assert.deepEqual(
+  resolveSignatureTargetArgs(['--target', 'mac-arm64', '--expected-sha1', testSha1.toUpperCase()], {}, 'arm64'),
+  { targetArch: 'arm64', explicitPath: undefined, expectedSha1: testSha1 },
+)
+assert.throws(() => resolveSignatureTargetArgs(['--expected-sha1', testSha1], { DSH_PRO_RELEASE: '1' }, 'arm64'))
+assert.throws(() => resolveSignatureTargetArgs(['--expected-sha1', 'not-a-sha1'], {}, 'arm64'))
+assert.equal(readExpectedFingerprint({ DSH_MAC_SIGN_TEST_SHA1: testSha1.toUpperCase() }), testSha1)
+assert.equal(readExpectedFingerprint({}), readPinnedFingerprint())
+assert.throws(() => readExpectedFingerprint({ DSH_PRO_RELEASE: '1', DSH_MAC_SIGN_TEST_SHA1: testSha1 }))
+
+assert.deepEqual(parseArchitectureCliArgs(['--unbound-methods-only=tsconfig.json', '--with-typecheck']), {
+  skipUnboundMethods: false,
+  unboundMethodsOnly: 'tsconfig.json',
+  withTypecheck: true,
+})
+assert.throws(() => parseArchitectureCliArgs(['--unbound-methods-only']))
+assert.throws(() => parseArchitectureCliArgs(['--unknown']))
 
 const work = mkdtempSync(join(tmpdir(), 'dsmatrix-ci-tooling-'))
 try {
@@ -363,6 +384,29 @@ try {
     const asar = readAsarHeader(asarPath)
     assert.equal(readAsarText(asar, ['lib', 'preload-app.cjs']), preloadBytes.toString('utf8'))
   }
+
+  // Verify buildUpdateFeed strict vs --allow-incomplete single-platform rerun behavior.
+  const partialFeedDir = join(work, 'feed-partial')
+  const fullFeedDir = join(work, 'feed-full')
+  const { mkdirSync } = await import('node:fs')
+  mkdirSync(partialFeedDir, { recursive: true })
+  mkdirSync(fullFeedDir, { recursive: true })
+  writeFileSync(join(partialFeedDir, artifactName('2.2.0', RELEASE_TARGETS[0])), 'mac-arm64-bytes')
+  assert.throws(
+    () => buildUpdateFeed({ dir: partialFeedDir, version: '2.2.0', allowIncomplete: false }),
+    /refusing to write an incomplete update feed/u,
+  )
+  const skipped = buildUpdateFeed({ dir: partialFeedDir, version: '2.2.0', allowIncomplete: true })
+  assert.equal(skipped.written, false)
+  assert.equal(skipped.found.length, 1)
+  assert.equal(skipped.missing.length, RELEASE_TARGETS.length - 1)
+  for (const target of RELEASE_TARGETS) {
+    writeFileSync(join(fullFeedDir, artifactName('2.2.0', target)), `bytes-${target.key}`)
+  }
+  const complete = buildUpdateFeed({ dir: fullFeedDir, version: '2.2.0', allowIncomplete: true, notes: 'release notes' })
+  assert.equal(complete.written, true)
+  assert.equal(complete.missing.length, 0)
+  assert.equal(Object.keys(complete.feed.platforms).length, RELEASE_TARGETS.length)
 } finally {
   rmSync(work, { recursive: true, force: true })
 }

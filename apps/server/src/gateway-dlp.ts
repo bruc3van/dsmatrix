@@ -1,5 +1,8 @@
 import {
   formatBlockNotice,
+  isBinaryAttachmentMime,
+  isTextDataUriMime,
+  parseBase64DataUri,
   type DlpAction,
   type DlpMatch,
 } from '@dsmatrix/security-policy'
@@ -12,6 +15,104 @@ export interface GatewayDlpTextSlot {
   set(next: string): void
   isHistorical: boolean
   targetType: string
+  /** Set when a text-MIME attachment exceeded bounded decode limits prior to scanning. */
+  preTruncated?: boolean
+}
+
+const MAX_TEXT_DATA_URI_DECODED_BYTES = 2 * 1024 * 1024
+const MAX_TEXT_DATA_URI_BASE64_CHARS = Math.ceil((MAX_TEXT_DATA_URI_DECODED_BYTES * 4) / 3) + 1024
+const AUDIO_FORMAT_SET = new Set(['wav', 'mp3', 'ogg', 'flac', 'm4a', 'aac', 'pcm16', 'opus', 'webm', 'mp4', 'aiff'])
+const BINARY_FILE_EXT_RE = /\.(?:pdf|zip|docx|xlsx|pptx|doc|xls|ppt|png|jpe?g|gif|webp|bmp|tiff?|ico|heic|mp3|wav|ogg|flac|m4a|aac|mp4|mov|avi|mkv|webm)$/iu
+const BASE64_ONLY_RE = /^[A-Za-z0-9+/=\s]{64,}$/u
+
+function looksLikeBinaryRawBase64(value: string, filename?: string): boolean {
+  const trimmed = value.trim()
+  if (trimmed.length < 64) return false
+  if (trimmed.startsWith('JVBERi0') || trimmed.startsWith('UEsDB') || trimmed.startsWith('/9j/') || trimmed.startsWith('iVBORw0KGgo')) {
+    return BASE64_ONLY_RE.test(trimmed)
+  }
+  if (typeof filename === 'string' && BINARY_FILE_EXT_RE.test(filename.trim())) {
+    return BASE64_ONLY_RE.test(trimmed)
+  }
+  return false
+}
+
+function addAttachmentDataSlot(
+  container: Record<string, unknown>,
+  field: string,
+  isHistorical: boolean,
+  targetType: string,
+  slots: GatewayDlpTextSlot[],
+  options: { filename?: string; audioFormat?: string } = {},
+): void {
+  const raw = container[field]
+  if (typeof raw !== 'string' || raw.length === 0) return
+
+  const parsed = parseBase64DataUri(raw)
+  if (parsed !== null) {
+    if (isBinaryAttachmentMime(parsed.mime)) {
+      return
+    }
+    if (isTextDataUriMime(parsed.mime)) {
+      if (parsed.base64.length > MAX_TEXT_DATA_URI_BASE64_CHARS) {
+        slots.push({
+          get: () => '',
+          set: () => undefined,
+          isHistorical,
+          targetType,
+          preTruncated: true,
+        })
+        return
+      }
+      const decodedBuf = Buffer.from(parsed.base64, 'base64')
+      if (decodedBuf.byteLength > MAX_TEXT_DATA_URI_DECODED_BYTES) {
+        slots.push({
+          get: () => '',
+          set: () => undefined,
+          isHistorical,
+          targetType,
+          preTruncated: true,
+        })
+        return
+      }
+      let decodedText = decodedBuf.toString('utf8')
+      const prefix = parsed.prefix
+      slots.push({
+        get: () => decodedText,
+        set: (next) => {
+          decodedText = next
+          container[field] = prefix + Buffer.from(next, 'utf8').toString('base64')
+        },
+        isHistorical,
+        targetType,
+      })
+      return
+    }
+    // Unknown data URI MIME: keep fail-closed plaintext scan.
+    slots.push({
+      get: () => String(container[field] ?? ''),
+      set: (next) => { container[field] = next },
+      isHistorical,
+      targetType,
+    })
+    return
+  }
+
+  if (options.audioFormat !== undefined) {
+    const fmt = options.audioFormat.trim().toLowerCase()
+    if (AUDIO_FORMAT_SET.has(fmt) && BASE64_ONLY_RE.test(raw.trim())) {
+      return
+    }
+  }
+  if (looksLikeBinaryRawBase64(raw, options.filename)) {
+    return
+  }
+  slots.push({
+    get: () => String(container[field] ?? ''),
+    set: (next) => { container[field] = next },
+    isHistorical,
+    targetType,
+  })
 }
 
 export interface GatewayDlpOutcome {
@@ -83,13 +184,21 @@ function collectMultimodalContentSlots(
     const fileObj = block['file']
     if (fileObj !== null && typeof fileObj === 'object' && !Array.isArray(fileObj)) {
       const fileRec = fileObj as Record<string, unknown>
-      if (typeof fileRec['file_data'] === 'string' && !fileRec['file_data'].startsWith('data:image/')) {
-        slots.push({
-          get: () => String(fileRec['file_data'] ?? ''),
-          set: (next) => { fileRec['file_data'] = next },
-          isHistorical,
-          targetType: `${targetType}.file_data`,
-        })
+      if (typeof fileRec['file_data'] === 'string') {
+        const filename = typeof fileRec['filename'] === 'string' ? fileRec['filename'] : undefined
+        addAttachmentDataSlot(fileRec, 'file_data', isHistorical, `${targetType}.file_data`, slots, { filename })
+      }
+    }
+    if (typeof block['file_data'] === 'string') {
+      const filename = typeof block['filename'] === 'string' ? block['filename'] : undefined
+      addAttachmentDataSlot(block, 'file_data', isHistorical, `${targetType}.file_data`, slots, { filename })
+    }
+    const audioObj = block['input_audio']
+    if (audioObj !== null && typeof audioObj === 'object' && !Array.isArray(audioObj)) {
+      const audioRec = audioObj as Record<string, unknown>
+      if (typeof audioRec['data'] === 'string') {
+        const audioFormat = typeof audioRec['format'] === 'string' ? audioRec['format'] : ''
+        addAttachmentDataSlot(audioRec, 'data', isHistorical, `${targetType}.input_audio`, slots, { audioFormat })
       }
     }
   }
@@ -201,6 +310,10 @@ export function extractLlmSlots(endpoint: string, body: Record<string, unknown>)
         const isHistorical = lastModelIdx >= 0 && i <= lastModelIdx
         const type = typeof rec['type'] === 'string' ? rec['type'] : 'message'
         collectMultimodalContentSlots(rec, 'content', isHistorical, `responses.${type}.content`, slots)
+        if (typeof rec['file_data'] === 'string') {
+          const filename = typeof rec['filename'] === 'string' ? rec['filename'] : undefined
+          addAttachmentDataSlot(rec, 'file_data', isHistorical, `responses.${type}.file_data`, slots, { filename })
+        }
         if (typeof rec['arguments'] === 'string') {
           slots.push({
             get: () => String(rec['arguments'] ?? ''),
@@ -336,6 +449,98 @@ export function extractMcpMessageSlots(msg: Record<string, unknown>): McpExtract
   return { slots, depthTruncated: state.depthTruncated }
 }
 
+function collectMcpResponseContentItem(
+  item: unknown,
+  targetType: string,
+  slots: GatewayDlpTextSlot[],
+  state: { depthTruncated: boolean },
+): void {
+  if (item === null || typeof item !== 'object' || Array.isArray(item)) return
+  const rec = item as Record<string, unknown>
+  if (typeof rec['text'] === 'string') {
+    slots.push({
+      get: () => String(rec['text'] ?? ''),
+      set: (next) => { rec['text'] = next },
+      isHistorical: false,
+      targetType,
+    })
+  }
+  const resource = rec['resource']
+  if (resource !== null && typeof resource === 'object' && !Array.isArray(resource)) {
+    const resRec = resource as Record<string, unknown>
+    if (typeof resRec['text'] === 'string') {
+      slots.push({
+        get: () => String(resRec['text'] ?? ''),
+        set: (next) => { resRec['text'] = next },
+        isHistorical: false,
+        targetType: `${targetType}.resource.text`,
+      })
+    }
+  }
+  if (rec['structuredContent'] !== undefined) {
+    walkJsonStringSlots(rec['structuredContent'], `${targetType}.structuredContent`, slots, state)
+  }
+}
+
+function extractSingleMcpResponseSlots(
+  msg: unknown,
+  slots: GatewayDlpTextSlot[],
+  state: { depthTruncated: boolean },
+): void {
+  if (msg === null || typeof msg !== 'object' || Array.isArray(msg)) return
+  const rec = msg as Record<string, unknown>
+  const result = rec['result']
+  if (result === null || typeof result !== 'object' || Array.isArray(result)) return
+  const resObj = result as Record<string, unknown>
+
+  if (Array.isArray(resObj['content'])) {
+    for (const item of resObj['content']) {
+      collectMcpResponseContentItem(item, 'mcp.response.content', slots, state)
+    }
+  }
+  if (resObj['structuredContent'] !== undefined) {
+    walkJsonStringSlots(resObj['structuredContent'], 'mcp.response.structuredContent', slots, state)
+  }
+  if (Array.isArray(resObj['contents'])) {
+    for (const item of resObj['contents']) {
+      collectMcpResponseContentItem(item, 'mcp.response.contents', slots, state)
+    }
+  }
+  if (Array.isArray(resObj['messages'])) {
+    for (const promptMsg of resObj['messages']) {
+      if (promptMsg === null || typeof promptMsg !== 'object' || Array.isArray(promptMsg)) continue
+      const pm = promptMsg as Record<string, unknown>
+      if (typeof pm['content'] === 'string') {
+        slots.push({
+          get: () => String(pm['content'] ?? ''),
+          set: (next) => { pm['content'] = next },
+          isHistorical: false,
+          targetType: 'mcp.response.messages.content',
+        })
+      } else if (Array.isArray(pm['content'])) {
+        for (const item of pm['content']) {
+          collectMcpResponseContentItem(item, 'mcp.response.messages.content', slots, state)
+        }
+      } else {
+        collectMcpResponseContentItem(pm['content'], 'mcp.response.messages.content', slots, state)
+      }
+    }
+  }
+}
+
+export function extractMcpResponseSlots(payload: unknown): McpExtractedSlots {
+  const slots: GatewayDlpTextSlot[] = []
+  const state = { depthTruncated: false }
+  if (Array.isArray(payload)) {
+    for (const entry of payload) {
+      extractSingleMcpResponseSlots(entry, slots, state)
+    }
+  } else {
+    extractSingleMcpResponseSlots(payload, slots, state)
+  }
+  return { slots, depthTruncated: state.depthTruncated }
+}
+
 export async function inspectGatewaySlots(options: {
   store: Store
   securityStore: SecurityStore
@@ -369,6 +574,7 @@ export async function inspectGatewaySlots(options: {
 
   try {
     for (const slot of slots) {
+      if (slot.preTruncated === true) anyTruncated = true
       const original = slot.get()
       if (original.length === 0) continue
       const result = dlp.engine.scanText(original, {

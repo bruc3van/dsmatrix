@@ -514,8 +514,16 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
       let streamedTextBytes = 0
       const isEventStream = stream && type.includes('event-stream')
       const sseDecoder = isEventStream ? new StringDecoder('utf8') : undefined
-      const responseObserver = securityStore !== undefined && activeDlp !== undefined && activeDlp.enabled && activeDlp.config.observeResponses === true
-        ? createResponseDlpObserver({
+      const observeEnabled = securityStore !== undefined && activeDlp !== undefined && activeDlp.enabled && activeDlp.config.observeResponses === true
+      const MAX_OBSERVER_BUCKETS = 64
+      const MAX_RESPONSE_JSON_OBSERVE_BYTES = 2 * 1024 * 1024
+      const observerBuckets = new Map<string, ReturnType<typeof createResponseDlpObserver>>()
+      const pushObserved = (bucket: string, text: string): void => {
+        if (!observeEnabled || text.length === 0 || securityStore === undefined || activeDlp === undefined) return
+        const key = observerBuckets.has(bucket) || observerBuckets.size < MAX_OBSERVER_BUCKETS ? bucket : 'overflow'
+        let obs = observerBuckets.get(key)
+        if (obs === undefined) {
+          obs = createResponseDlpObserver({
             store,
             securityStore,
             dlp: activeDlp,
@@ -523,22 +531,100 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
             deviceId,
             endpoint: PROXY_PREFIX + '/' + path,
           })
-        : undefined
-      const responseTextDecoder = responseObserver !== undefined && sseDecoder === undefined ? new StringDecoder('utf8') : undefined
+          observerBuckets.set(key, obs)
+        }
+        obs.push(text)
+      }
+      const flushAllObservers = (): void => {
+        for (const obs of observerBuckets.values()) obs.flush()
+      }
+      const observeStructuredOutputItem = (item: unknown, bucketPrefix: string): void => {
+        if (item === null || typeof item !== 'object' || Array.isArray(item)) return
+        const rec = item as Record<string, unknown>
+        if (typeof rec['arguments'] === 'string') {
+          pushObserved(`${bucketPrefix}:args`, rec['arguments'])
+        }
+        if (typeof rec['input'] === 'string') {
+          pushObserved(`${bucketPrefix}:input`, rec['input'])
+        }
+        if (typeof rec['text'] === 'string') {
+          pushObserved(`${bucketPrefix}:text`, rec['text'])
+        }
+        if (Array.isArray(rec['content'])) {
+          for (const part of rec['content']) {
+            if (part === null || typeof part !== 'object' || Array.isArray(part)) continue
+            const partRec = part as Record<string, unknown>
+            if (typeof partRec['text'] === 'string') {
+              pushObserved(`${bucketPrefix}:text`, partRec['text'])
+            }
+          }
+        }
+      }
+      const observeStructuredResponseBody = (parsed: unknown): boolean => {
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false
+        const rec = parsed as Record<string, unknown>
+        let observedAny = false
+        if (typeof rec['output_text'] === 'string') {
+          pushObserved('responses:output_text', rec['output_text'])
+          observedAny = true
+        }
+        if (Array.isArray(rec['output'])) {
+          for (let i = 0; i < rec['output'].length; i += 1) {
+            observeStructuredOutputItem(rec['output'][i], `responses:out:${String(i)}`)
+          }
+          observedAny = true
+        }
+        if (Array.isArray(rec['choices'])) {
+          for (let i = 0; i < rec['choices'].length; i += 1) {
+            const choice = rec['choices'][i]
+            if (choice === null || typeof choice !== 'object' || Array.isArray(choice)) continue
+            const choiceRec = choice as Record<string, unknown>
+            if (typeof choiceRec['text'] === 'string') pushObserved(`choice:${String(i)}:text`, choiceRec['text'])
+            const message = choiceRec['message']
+            if (message !== null && typeof message === 'object' && !Array.isArray(message)) {
+              const msgRec = message as Record<string, unknown>
+              if (typeof msgRec['content'] === 'string') pushObserved(`choice:${String(i)}:content`, msgRec['content'])
+              if (typeof msgRec['reasoning_content'] === 'string') pushObserved(`choice:${String(i)}:reasoning`, msgRec['reasoning_content'])
+              if (Array.isArray(msgRec['tool_calls'])) {
+                for (let j = 0; j < msgRec['tool_calls'].length; j += 1) {
+                  const tc = msgRec['tool_calls'][j]
+                  if (tc === null || typeof tc !== 'object' || Array.isArray(tc)) continue
+                  const fn = (tc as Record<string, unknown>)['function']
+                  if (fn !== null && typeof fn === 'object' && !Array.isArray(fn) && typeof (fn as Record<string, unknown>)['arguments'] === 'string') {
+                    pushObserved(`choice:${String(i)}:tool:${String(j)}`, String((fn as Record<string, unknown>)['arguments']))
+                  }
+                }
+              }
+            }
+          }
+          observedAny = true
+        }
+        return observedAny
+      }
+      const responseTextDecoder = observeEnabled && sseDecoder === undefined ? new StringDecoder('utf8') : undefined
+      const responseBodyChunks: Buffer[] = []
+      let responseBodyBytes = 0
+      let responseBodyOverflow = false
       let sseLineBuf = ''
+      const maxSseLineChars = observeEnabled ? 2 * 1024 * 1024 : 65_536
       const accumulateSseDataLine = (rawLine: string): void => {
         const line = rawLine.trim()
         if (!line.startsWith('data:')) return
         const payload = line.slice(5).trim()
         if (payload === '' || payload === '[DONE]') return
         let parsed: {
+          type?: unknown
+          item_id?: unknown
+          output_index?: unknown
           delta?: unknown
+          item?: unknown
+          response?: { output?: unknown; output_text?: unknown }
           choices?: Array<{
             text?: unknown
             delta?: {
               content?: unknown
               reasoning_content?: unknown
-              tool_calls?: Array<{ function?: { arguments?: unknown } }>
+              tool_calls?: Array<{ index?: unknown; function?: { arguments?: unknown } }>
             }
           }>
         }
@@ -550,29 +636,51 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
         }
         if (typeof parsed.delta === 'string') {
           streamedTextBytes += Buffer.byteLength(parsed.delta, 'utf8')
-          responseObserver?.push(parsed.delta)
+          const deltaBucket = typeof parsed.item_id === 'string' && parsed.item_id !== ''
+            ? 'item:' + parsed.item_id
+            : typeof parsed.output_index === 'number'
+              ? 'out:' + String(parsed.output_index)
+              : 'delta'
+          pushObserved(deltaBucket, parsed.delta)
+        }
+        // Scan completed Responses API output items without mutating streamedTextBytes (avoids double-counting delta tokens).
+        if (observeEnabled) {
+          if (parsed.type === 'response.completed' && parsed.response !== undefined && typeof parsed.response === 'object') {
+            if (typeof parsed.response.output_text === 'string') {
+              pushObserved('completed:output_text', parsed.response.output_text)
+            }
+            if (Array.isArray(parsed.response.output)) {
+              for (let i = 0; i < parsed.response.output.length; i += 1) {
+                observeStructuredOutputItem(parsed.response.output[i], `completed:out:${String(i)}`)
+              }
+            }
+          } else if (parsed.type === 'response.output_item.done' && parsed.item !== undefined) {
+            const doneKey = typeof parsed.output_index === 'number' ? `done:${String(parsed.output_index)}` : 'done'
+            observeStructuredOutputItem(parsed.item, doneKey)
+          }
         }
         if (Array.isArray(parsed.choices)) {
           for (const choice of parsed.choices) {
             if (typeof choice.text === 'string') {
               streamedTextBytes += Buffer.byteLength(choice.text, 'utf8')
-              responseObserver?.push(choice.text)
+              pushObserved('text', choice.text)
             }
             const delta = choice.delta
             if (delta === undefined) continue
             if (typeof delta.content === 'string') {
               streamedTextBytes += Buffer.byteLength(delta.content, 'utf8')
-              responseObserver?.push(delta.content)
+              pushObserved('content', delta.content)
             }
             if (typeof delta.reasoning_content === 'string') {
               streamedTextBytes += Buffer.byteLength(delta.reasoning_content, 'utf8')
-              responseObserver?.push(delta.reasoning_content)
+              pushObserved('reasoning', delta.reasoning_content)
             }
             if (Array.isArray(delta.tool_calls)) {
               for (const call of delta.tool_calls) {
                 if (typeof call.function?.arguments === 'string') {
                   streamedTextBytes += Buffer.byteLength(call.function.arguments, 'utf8')
-                  responseObserver?.push(call.function.arguments)
+                  const toolIndex = typeof call.index === 'number' && Number.isInteger(call.index) ? call.index : 0
+                  pushObserved('tool:' + String(toolIndex), call.function.arguments)
                 }
               }
             }
@@ -617,9 +725,21 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
                 nl = sseLineBuf.indexOf('\n', lineStart)
               }
               sseLineBuf = lineStart > 0 ? sseLineBuf.slice(lineStart) : sseLineBuf
-              if (sseLineBuf.length > 65_536) sseLineBuf = ''
-            } else if (responseTextDecoder !== undefined && responseObserver !== undefined) {
-              responseObserver.push(responseTextDecoder.write(buf))
+              if (sseLineBuf.length > maxSseLineChars) sseLineBuf = ''
+            } else if (responseTextDecoder !== undefined && observeEnabled) {
+              if (!responseBodyOverflow) {
+                responseBodyBytes += buf.length
+                if (responseBodyBytes <= MAX_RESPONSE_JSON_OBSERVE_BYTES) {
+                  responseBodyChunks.push(buf)
+                } else {
+                  responseBodyOverflow = true
+                  for (const prev of responseBodyChunks) pushObserved('raw', responseTextDecoder.write(prev))
+                  responseBodyChunks.length = 0
+                  pushObserved('raw', responseTextDecoder.write(buf))
+                }
+              } else {
+                pushObserved('raw', responseTextDecoder.write(buf))
+              }
             }
             tailChunks.push(buf)
             tailBytes += buf.length
@@ -656,10 +776,22 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
           nl = sseLineBuf.indexOf('\n', lineStart)
         }
         if (lineStart < sseLineBuf.length) accumulateSseDataLine(sseLineBuf.slice(lineStart))
-      } else if (responseTextDecoder !== undefined && responseObserver !== undefined) {
-        responseObserver.push(responseTextDecoder.end())
+      } else if (responseTextDecoder !== undefined && observeEnabled) {
+        if (!responseBodyOverflow && responseBodyChunks.length > 0) {
+          const fullText = Buffer.concat(responseBodyChunks, responseBodyBytes).toString('utf8')
+          let handledStructured = false
+          try {
+            const parsedBody: unknown = JSON.parse(fullText)
+            handledStructured = observeStructuredResponseBody(parsedBody)
+          } catch (_nonJsonResponse) {
+            handledStructured = false
+          }
+          if (!handledStructured) pushObserved('raw', fullText)
+        } else {
+          pushObserved('raw', responseTextDecoder.end())
+        }
       }
-      responseObserver?.flush()
+      flushAllObservers()
       const joinedTail = tailChunks.length === 0 ? Buffer.alloc(0) : (tailChunks.length === 1 ? (tailChunks[0] as Buffer) : Buffer.concat(tailChunks, tailBytes))
       let tailSlice = joinedTail.length > TAIL_LIMIT_BYTES ? joinedTail.subarray(joinedTail.length - TAIL_LIMIT_BYTES) : joinedTail
       if (joinedTail.length > TAIL_LIMIT_BYTES) {

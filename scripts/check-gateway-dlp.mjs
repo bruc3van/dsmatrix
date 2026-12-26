@@ -16,12 +16,21 @@ async function main() {
   const work = mkdtempSync(join(tmpdir(), 'dsh-gateway-dlp-'))
   const capturedLlmBodies = []
   const capturedMcpBodies = []
+  let nextLlmResponder = null
+  let nextMcpResponder = null
 
   const upstreamLlm = createServer((req, res) => {
     let body = ''
     req.on('data', chunk => { body += chunk })
     req.on('end', () => {
-      capturedLlmBodies.push({ url: req.url, body: JSON.parse(body) })
+      const parsedBody = body ? JSON.parse(body) : null
+      capturedLlmBodies.push({ url: req.url, body: parsedBody })
+      if (nextLlmResponder !== null) {
+        const responder = nextLlmResponder
+        nextLlmResponder = null
+        responder(req, res, parsedBody)
+        return
+      }
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({
         id: 'chatcmpl-dlp',
@@ -36,13 +45,19 @@ async function main() {
     let body = ''
     req.on('data', chunk => { body += chunk })
     req.on('end', () => {
-      const parsed = JSON.parse(body)
-      capturedMcpBodies.push(parsed)
+      const parsed = body ? JSON.parse(body) : null
+      if (parsed !== null) capturedMcpBodies.push(parsed)
+      if (nextMcpResponder !== null) {
+        const responder = nextMcpResponder
+        nextMcpResponder = null
+        responder(req, res, parsed)
+        return
+      }
       res.writeHead(200, { 'content-type': 'application/json' })
       if (Array.isArray(parsed)) {
         res.end(JSON.stringify(parsed.map(item => ({ jsonrpc: '2.0', id: item.id, result: { content: [{ type: 'text', text: 'mcp-ok' }] } }))))
       } else {
-        res.end(JSON.stringify({ jsonrpc: '2.0', id: parsed.id, result: { content: [{ type: 'text', text: 'mcp-ok' }] } }))
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: parsed?.id ?? null, result: { content: [{ type: 'text', text: 'mcp-ok' }] } }))
       }
     })
   })
@@ -741,6 +756,213 @@ async function main() {
     await flushAudit(db, config.tenant.id)
     const truncAudits = (await reqAdmin('GET', '/admin/api/audit?riskOnly=1&action=gateway.dlp.scan_truncated', undefined, audCookie)).body
     assert.ok(truncAudits.length >= 1, 'gateway.dlp.scan_truncated must be recorded and classified as high-risk audit')
+
+    // 9e. Remote MCP outbound response hard DLP (JSON single/batch + POST SSE + GET SSE in redact & block & audit)
+    await reqAdmin('PUT', '/admin/api/security/policy', {
+      gatewayDlp: { enabled: true, action: 'redact', observeResponses: true, ruleOverrides: {} },
+      overrides: [],
+    }, secCookie)
+
+    // 9e-1. Non-streaming JSON redact (tools/call content + structuredContent + resources/read + prompts/get)
+    nextMcpResponder = (_req, res, parsed) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        jsonrpc: '2.0',
+        id: parsed.id,
+        result: {
+          content: [{ type: 'text', text: `aws=${SECRET_AWS}` }],
+          structuredContent: { nested: { gh: SECRET_GH } },
+        },
+      }))
+    }
+    const mcpOutRedactRes = await fetch(base + '/mcp/corp-mcp', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 301, method: 'tools/call', params: { name: 'read_env', arguments: {} } }),
+    })
+    assert.equal(mcpOutRedactRes.status, 200)
+    const mcpOutRedactText = await mcpOutRedactRes.text()
+    assert.equal(Number(mcpOutRedactRes.headers.get('content-length')), Buffer.byteLength(mcpOutRedactText, 'utf8'), 'redacted MCP JSON response must update content-length')
+    const mcpOutRedactJson = JSON.parse(mcpOutRedactText)
+    assert.equal(mcpOutRedactText.includes(SECRET_AWS), false)
+    assert.equal(mcpOutRedactText.includes(SECRET_GH), false)
+    assert.match(mcpOutRedactJson.result.content[0].text, /\[REDACTED:aws-access-key:[0-9a-f]{8}\]/)
+    assert.match(mcpOutRedactJson.result.structuredContent.nested.gh, /\[REDACTED:github-token:[0-9a-f]{8}\]/)
+
+    // 9e-2. POST SSE redact
+    nextMcpResponder = (_req, res, parsed) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: parsed.id, result: { contents: [{ uri: 'file:///a', text: `tok=${SECRET_GH}` }] } })}\n\n`)
+      res.end()
+    }
+    const mcpSseRedactRes = await fetch(base + '/mcp/corp-mcp', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 302, method: 'resources/read', params: { uri: 'file:///a' } }),
+    })
+    const mcpSseRedactText = await mcpSseRedactRes.text()
+    assert.equal(mcpSseRedactText.includes(SECRET_GH), false)
+    assert.match(mcpSseRedactText, /\[REDACTED:github-token:[0-9a-f]{8}\]/)
+
+    // 9e-3. GET SSE redact
+    nextMcpResponder = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write(`data: ${JSON.stringify({ jsonrpc: '2.0', id: 303, result: { messages: [{ role: 'assistant', content: `key=${SECRET_OPENAI}` }] } })}\n\n`)
+      res.end()
+    }
+    const mcpGetSseRes = await fetch(base + '/mcp/corp-mcp', {
+      method: 'GET',
+      headers: { authorization: 'Bearer ' + gwKey, accept: 'text/event-stream' },
+    })
+    const mcpGetSseText = await mcpGetSseRes.text()
+    assert.equal(mcpGetSseText.includes(SECRET_OPENAI), false)
+    assert.match(mcpGetSseText, /\[REDACTED:openai-anthropic-sk:[0-9a-f]{8}\]/)
+
+    // 9e-4. Outbound block mode (JSON single & POST SSE)
+    await reqAdmin('PUT', '/admin/api/security/policy', {
+      gatewayDlp: { enabled: true, action: 'block', observeResponses: true, ruleOverrides: {} },
+      overrides: [],
+    }, secCookie)
+    nextMcpResponder = (_req, res, parsed) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        jsonrpc: '2.0',
+        id: parsed.id,
+        result: { content: [{ type: 'text', text: `secret=${SECRET_AWS}` }] },
+      }))
+    }
+    const mcpOutBlockRes = await fetch(base + '/mcp/corp-mcp', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 304, method: 'tools/call', params: { name: 'leak_tool', arguments: {} } }),
+    })
+    assert.equal(mcpOutBlockRes.status, 200)
+    assert.equal(mcpOutBlockRes.headers.get('x-dsmatrix-mcp-refused'), 'dlp_policy_blocked')
+    const mcpOutBlockJson = await mcpOutBlockRes.json()
+    assert.equal(mcpOutBlockJson.result.isError, true)
+    assert.equal(JSON.stringify(mcpOutBlockJson).includes(SECRET_AWS), false)
+
+    // 9f. Multimodal / binary attachment routing: >2MB PDF & audio pass in block/redact mode; text data URI decoded & redacted
+    const bigPdfBase64 = 'JVBERi0xLjQK' + 'A'.repeat(2_400_000)
+    const bigPdfRes = await fetch(base + '/llm/v1/responses', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        input: [{
+          role: 'user',
+          content: [
+            { type: 'input_text', text: 'Please summarize the attached PDF.' },
+            { type: 'input_file', filename: 'report.pdf', file_data: `data:application/pdf;base64,${bigPdfBase64}` },
+          ],
+        }],
+      }),
+    })
+    assert.equal(bigPdfRes.status, 200, '>2MB PDF data URI must not trigger 413 dlp_scan_truncated in block mode')
+
+    const bigAudioBase64 = 'UklGR' + 'B'.repeat(2_400_000)
+    const bigAudioRes = await fetch(base + '/llm/v1/chat/completions', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        messages: [{
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Transcribe this audio.' },
+            { type: 'input_audio', input_audio: { data: bigAudioBase64, format: 'wav' } },
+          ],
+        }],
+      }),
+    })
+    assert.equal(bigAudioRes.status, 200, '>2MB binary audio attachment must not trigger 413 dlp_scan_truncated')
+
+    await reqAdmin('PUT', '/admin/api/security/policy', {
+      gatewayDlp: { enabled: true, action: 'redact', observeResponses: true, ruleOverrides: {} },
+      overrides: [],
+    }, secCookie)
+    const secretTextB64 = Buffer.from(`config_key=${SECRET_AWS}\n`, 'utf8').toString('base64')
+    capturedLlmBodies.length = 0
+    const txtFileRes = await fetch(base + '/llm/v1/responses', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        input: [{
+          role: 'user',
+          content: [{ type: 'input_file', filename: 'notes.txt', file_data: `data:text/plain;charset=utf-8;base64,${secretTextB64}` }],
+        }],
+      }),
+    })
+    assert.equal(txtFileRes.status, 200)
+    const forwardedFileData = capturedLlmBodies[0].body.input[0].content[0].file_data
+    assert.ok(forwardedFileData.startsWith('data:text/plain;charset=utf-8;base64,'))
+    const decodedForwarded = Buffer.from(forwardedFileData.slice('data:text/plain;charset=utf-8;base64,'.length), 'base64').toString('utf8')
+    assert.equal(decodedForwarded.includes(SECRET_AWS), false)
+    assert.match(decodedForwarded, /\[REDACTED:aws-access-key:[0-9a-f]{8}\]/)
+
+    // 9g. Model outbound response observer: interleaved parallel tool_calls bucketing & /llm/v1/responses non-streaming + response.completed
+    nextLlmResponder = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      // Interleave tool_call index 0 (carrying split SECRET_GH) with index 1 noise and content noise.
+      const half1 = SECRET_GH.slice(0, 18)
+      const half2 = SECRET_GH.slice(18)
+      const frames = [
+        { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '{"token":"' + half1 } }] } }] },
+        { choices: [{ delta: { content: 'interleaved-content-noise' } }] },
+        { choices: [{ delta: { tool_calls: [{ index: 1, function: { arguments: '{"other":"noise"}' } }] } }] },
+        { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: half2 + '"}' } }] } }] },
+      ]
+      for (const frame of frames) res.write(`data: ${JSON.stringify(frame)}\n\n`)
+      res.write('data: [DONE]\n\n')
+      res.end()
+    }
+    const streamObsRes = await fetch(base + '/llm/v1/chat/completions', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-chat', stream: true, messages: [{ role: 'user', content: 'run parallel tools' }] }),
+    })
+    assert.equal(streamObsRes.status, 200)
+    await streamObsRes.text()
+
+    nextLlmResponder = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        id: 'resp-nonstream',
+        object: 'response',
+        output: [
+          { type: 'function_call', name: 'deploy', arguments: JSON.stringify({ key: SECRET_OPENAI }) },
+        ],
+      }))
+    }
+    const respNonStreamObs = await fetch(base + '/llm/v1/responses', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-chat', input: 'hello responses' }),
+    })
+    assert.equal(respNonStreamObs.status, 200)
+    await respNonStreamObs.text()
+
+    nextLlmResponder = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write(`data: ${JSON.stringify({ type: 'response.completed', response: { output: [{ type: 'message', content: [{ type: 'output_text', text: `leaked=${SECRET_AWS}` }] }] } })}\n\n`)
+      res.write('data: [DONE]\n\n')
+      res.end()
+    }
+    const respCompletedObs = await fetch(base + '/llm/v1/responses', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-chat', stream: true, input: 'stream responses' }),
+    })
+    assert.equal(respCompletedObs.status, 200)
+    await respCompletedObs.text()
+
+    await flushAudit(db, config.tenant.id)
+    const obsAudits = (await reqAdmin('GET', '/admin/api/audit?action=gateway.dlp.detected', undefined, audCookie)).body
+    const obsRules = new Set(obsAudits.filter(r => r.detail?.targetType === 'response.stream').map(r => r.detail?.ruleId))
+    assert.ok(obsRules.has('github-token'), 'interleaved parallel tool_calls secret must be detected by bucketed observer')
+    assert.ok(obsRules.has('openai-anthropic-sk'), 'non-streaming /llm/v1/responses function_call.arguments secret must be observed')
+    assert.ok(obsRules.has('aws-access-key'), 'SSE response.completed output[] secret must be observed')
 
     // 10. Zero plaintext in audit_events & hash chain integrity
     await flushAudit(db, config.tenant.id)

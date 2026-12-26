@@ -35,6 +35,7 @@ import {
   detectLocalPythonAsync,
   inspectLegacyAgentRuntime,
   installEnterpriseCustomRuntime,
+  lookupAgentRuntimePackage,
   probeLocalOfficeCapabilities,
   probeLocalOfficeCapabilitiesAsync,
   readPathEnv,
@@ -170,7 +171,12 @@ import type {
   ProHostLaunchBase,
   ProHostLaunchResult,
 } from './types.ts'
-import { ProUpdater, toDesktopUpdatePresentation } from './updater/index.ts'
+import {
+  ProUpdater,
+  clearPendingInstall,
+  evaluatePendingInstall,
+  toDesktopUpdatePresentation,
+} from './updater/index.ts'
 
 export type {
   ProAfterApplyReleaseOptions,
@@ -317,7 +323,7 @@ export function createProExtension(): ProExtensionHooks {
       if (!enterprise.active()) return
       const runtimePolicy = enterprise.agentRuntimePolicy()
       const platformKey = currentRuntimePlatformKey()
-      const customPkg = platformKey ? runtimePolicy?.packages?.[platformKey] : undefined
+      const customPkg = lookupAgentRuntimePackage(runtimePolicy, platformKey)
       if (
         customPkg?.url
         && customPkg.sha256
@@ -683,6 +689,7 @@ export function createProExtension(): ProExtensionHooks {
       ...process.env,
       ELECTRON_RUN_AS_NODE: '1',
       DSH_HOME: targetHome,
+      DSH_TELEMETRY_DISABLED: '1',
     }
     const netEnv = runtimeNetworkEnv({
       proxyMode: settings.networkProxyMode ?? 'system',
@@ -1742,6 +1749,7 @@ export function createProExtension(): ProExtensionHooks {
         percent: state.progress?.percent,
         phase: state.phase,
         failure: state.failure,
+        manualInstallReason: state.manualInstallReason,
         error: state.error ?? undefined,
       })
     }
@@ -2277,7 +2285,9 @@ export function createProExtension(): ProExtensionHooks {
         if (state.phase === 'restartRequired') {
           settle('restartRequired')
           if (!win.isDestroyed()) win.close()
-          quitClient()
+          if (state.manualInstallReason !== 'mac-permission' || state.mandatory === true) {
+            quitClient()
+          }
           return true
         }
         if (state.mandatory === true) return false
@@ -2422,7 +2432,13 @@ export function createProExtension(): ProExtensionHooks {
         return
       }
       const choice = await openShellModal('update')
-      if (choice !== 'replaced' && !fatalErrorShowing && updater.getState().phase === 'restartRequired') {
+      const postState = updater.getState()
+      if (
+        choice !== 'replaced'
+        && !fatalErrorShowing
+        && postState.phase === 'restartRequired'
+        && (postState.manualInstallReason !== 'mac-permission' || postState.mandatory === true)
+      ) {
         quitClient()
       }
       return
@@ -2438,7 +2454,13 @@ export function createProExtension(): ProExtensionHooks {
         return
       }
       const choice = await openShellModal('update')
-      if (choice !== 'replaced' && !fatalErrorShowing && updater.getState().phase === 'restartRequired') {
+      const postState = updater.getState()
+      if (
+        choice !== 'replaced'
+        && !fatalErrorShowing
+        && postState.phase === 'restartRequired'
+        && (postState.manualInstallReason !== 'mac-permission' || postState.mandatory === true)
+      ) {
         quitClient()
       }
       return
@@ -2450,7 +2472,13 @@ export function createProExtension(): ProExtensionHooks {
         return
       }
       const choice = await openShellModal('update')
-      if (choice !== 'replaced' && !fatalErrorShowing && updater.getState().phase === 'restartRequired') {
+      const postState = updater.getState()
+      if (
+        choice !== 'replaced'
+        && !fatalErrorShowing
+        && postState.phase === 'restartRequired'
+        && (postState.manualInstallReason !== 'mac-permission' || postState.mandatory === true)
+      ) {
         quitClient()
       }
       return
@@ -2938,6 +2966,11 @@ export function createProExtension(): ProExtensionHooks {
       assertProductSender(event)
       try {
         const state = updater.getState()
+        if (state.phase === 'restartRequired') {
+          const downloaded = updater.getDownloadedFile()
+          if (downloaded) shell.showItemInFolder(downloaded)
+          return { started: true }
+        }
         if (state.mandatory === true) await updater.downloadAndInstall()
         else if (state.phase === 'downloaded' || (state.phase === 'error' && state.failure === 'install')) await updater.installDownloaded()
         else await updater.downloadInstaller()
@@ -3475,7 +3508,7 @@ export function createProExtension(): ProExtensionHooks {
       activeDshHome = dshHome
       const runtimePolicy = enterprise.active() ? enterprise.agentRuntimePolicy() : undefined
       const platformKey = currentRuntimePlatformKey()
-      const customPkg = platformKey ? runtimePolicy?.packages?.[platformKey] : undefined
+      const customPkg = lookupAgentRuntimePackage(runtimePolicy, platformKey)
       if (customPkg?.url && customPkg.sha256) {
         await installEnterpriseCustomRuntime({
           clientHome,
@@ -3645,7 +3678,11 @@ export function createProExtension(): ProExtensionHooks {
       if (runtimeDir) {
         refreshActiveAgentRuntime(settings, runtimeDir)
       }
-      const baseEnv: NodeJS.ProcessEnv = { ...base.environment, DSH_HOME: dshHome }
+      const baseEnv: NodeJS.ProcessEnv = {
+        ...base.environment,
+        DSH_HOME: dshHome,
+        DSH_TELEMETRY_DISABLED: '1',
+      }
       const networkOverlay = runtimeNetworkEnv({
         proxyMode: settings.networkProxyMode ?? 'system',
         proxyUrl: settings.networkProxyUrl,
@@ -3766,6 +3803,40 @@ export function createProExtension(): ProExtensionHooks {
 
       if (pendingDeepLinks.length > 0) {
         void drainPendingDeepLinks()
+      }
+
+      if (process.platform === 'win32') {
+        const updatesDir = join(clientHome, 'updates')
+        const pendingEval = evaluatePendingInstall({
+          downloadDir: updatesDir,
+          currentVersion: desktopVersion,
+        })
+        if (pendingEval.kind === 'stuck' && updater.getState().mandatory !== true) {
+          const rec = pendingEval.record
+          const zh = isChineseLocale()
+          void openShellConfirmModal({
+            tone: 'warning',
+            title: zh ? '检测到未完成的更新安装' : 'Pending Update Installation Detected',
+            message: zh
+              ? `版本 v${rec.targetVersion} 的自动安装未能完成`
+              : `Automatic installation of v${rec.targetVersion} did not complete`,
+            detail: zh
+              ? '安装程序可能被 Windows SmartScreen 或系统策略（AppLocker）拦截。你可以直接打开下载目录手动双击运行安装包完成升级。'
+              : 'The installer may have been blocked by Windows SmartScreen or AppLocker. Open the download folder and run the installer manually to finish upgrading.',
+            buttons: [
+              { label: zh ? '打开下载目录手动安装' : 'Open Download Folder', variant: 'primary' },
+              { label: zh ? '稍后处理' : 'Dismiss', variant: 'secondary' },
+            ],
+            defaultId: 0,
+            cancelId: 1,
+          }).then((choice) => {
+            if (choice === 0) {
+              if (existsSync(rec.installerFile)) shell.showItemInFolder(rec.installerFile)
+              else void shell.openPath(updatesDir)
+            }
+            clearPendingInstall(updatesDir)
+          }).catch(() => undefined)
+        }
       }
 
       return {

@@ -48,6 +48,12 @@ export const LOCKED_PATCH_IDS = new Set([
   'ptc-runtime', 'permission', 'approval', 'sandbox-policy',
   'plugin-market',
   'plugin-manager',
+  // Block upstream telemetry, session log uploads, feedback prompts, external pairing and recommendation cards.
+  'remote-config', 'desktop-product-telemetry', 'product-analytics',
+  'otel', 'session-telemetry-otel', 'session-log-deepseek', 'command-feedback',
+  'message-feedback', 'ui-message-feedback', 'ui-settings-session-log', 'deepseek-chat-import',
+  'remote-connection', 'ui-device-info',
+  'plugin-recommendations', 'client-ui-plugin-recommendations',
   WORKBENCH_PLUGIN_ID,
   POLICY_PLUGIN_ID,
   KNOWLEDGE_PLUGIN_ID,
@@ -239,6 +245,22 @@ export function managedPatchEntries(
     { id: 'web-search-deepseek', disabled: true },
     { id: 'web-deepseek-api', disabled: true },
     { id: 'web', config: { fetchProvider: 'http' } },
+    // Lock out upstream telemetry, session-log exfiltration, feedback reporting, external browser pairing and recommendation cards.
+    { id: 'remote-config', disabled: true },
+    { id: 'desktop-product-telemetry', disabled: true },
+    { id: 'product-analytics', disabled: true },
+    { id: 'otel', disabled: true },
+    { id: 'session-telemetry-otel', disabled: true },
+    { id: 'session-log-deepseek', disabled: true },
+    { id: 'command-feedback', disabled: true },
+    { id: 'message-feedback', disabled: true },
+    { id: 'ui-message-feedback', disabled: true },
+    { id: 'ui-settings-session-log', disabled: true },
+    { id: 'deepseek-chat-import', disabled: true },
+    { id: 'remote-connection', disabled: true },
+    { id: 'ui-device-info', disabled: true },
+    { id: 'plugin-recommendations', disabled: true },
+    { id: 'client-ui-plugin-recommendations', disabled: true },
   )
   const denyCapabilities = state.tools?.denyCapabilities ?? []
   const rawToolDeny = state.tools?.deny ?? []

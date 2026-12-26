@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events'
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join, relative, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { describe, test } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { build } from 'esbuild'
@@ -396,27 +396,39 @@ try {
   )
   assert.ok(zhPrompts[0]?.detail.includes('始终允许'), 'Chinese keychain guidance must recommend 始终允许')
 
+  let allowOnRetry = false
+  let silentlyCalls = 0
+  let interactiveCalls = 0
   const deniedSafeStorageCodec = secretCodecMod.createPlatformSecretCodecManager({
     platform: 'darwin',
-    isEncryptionAvailable: () => false,
+    isEncryptionAvailable: () => {
+      interactiveCalls += 1
+      return allowOnRetry
+    },
     encryptString: (plain) => Buffer.from(plain),
     decryptString: (buf) => buf.toString(),
     applicationName: 'DSMatrix',
     chinese: () => false,
-    openKeychain: () => ({ silently: (fn) => fn(), needsAuthorization: () => false }),
+    openKeychain: () => ({
+      silently: (fn) => {
+        silentlyCalls += 1
+        return fn()
+      },
+      needsAuthorization: () => false,
+    }),
   })
   await assert.rejects(
     () => Promise.resolve(deniedSafeStorageCodec()),
     (error) => error instanceof secretCodecMod.MacKeychainAccessError
-      && error.restartRequired === true
+      && error.restartRequired === false
       && error.cancelled === false,
   )
-  await assert.rejects(
-    () => Promise.resolve(deniedSafeStorageCodec()),
-    (error) => error instanceof secretCodecMod.MacKeychainAccessError
-      && error.restartRequired === true
-      && error.cancelled === false,
-  )
+  assert.equal(silentlyCalls, 1, 'initial check runs silently when needsAuthorization is false')
+  allowOnRetry = true
+  const retriedCodec = await Promise.resolve(deniedSafeStorageCodec())
+  assert.equal(retriedCodec.encrypted, true, 'keychain retry succeeds without requiring client restart')
+  assert.equal(silentlyCalls, 1, 'retry after denial skips silently() so macOS can re-prompt')
+  assert.equal(interactiveCalls, 2)
 
   const clientHome = join(scratch, 'client-home')
   mkdirSync(clientHome, { recursive: true })
@@ -2385,7 +2397,7 @@ try {
     && extSource.includes('bringWindowToFront(shellWindow)'),
     'openShellModal must apply resolveShellModalWindowPolicy and restore minimized window via bringWindowToFront',
   )
-  assert.match(extSource, /PRO_IPC\.updateInstall[\s\S]{0,600}restoreWindowsAfterUpdateFailure\(\)/, 'settings update install failure path must restore hidden main window')
+  assert.match(extSource, /PRO_IPC\.updateInstall[\s\S]{0,900}restoreWindowsAfterUpdateFailure\(\)/, 'settings update install failure path must restore hidden main window')
   const updaterSource = readFileSync(join(ROOT_DIR, 'src', 'pro', 'updater', 'index.ts'), 'utf8')
   assert.ok(updaterSource.includes('activeAtLock && !activeAtInspect'), 'updater must re-confirm if tasks started during macOS staging before stopping host')
   assert.equal(lockedEnterpriseHtml.includes('id="personal-btn"'), false, 'personalAllowed: false must hide Switch to Personal button')
@@ -3004,6 +3016,133 @@ run().catch((err) => {
     assert.equal(existsSync(probeResultPath), true, 'electron updater 302 probe did not write result.json')
     const probeJson = JSON.parse(readFileSync(probeResultPath, 'utf8'))
     assert.equal(probeJson.ok, true)
+  }
+
+  // Batch A4 regressions: 4-platform runtime trust, Linux AppImage sandbox check, .deb hook, macOS write preflight, Windows pending-install, telemetry overlay.
+  {
+    const agentRtMod = await import(join(ROOT_DIR, 'src', 'pro', 'agent-runtime', 'index.ts'))
+    assert.equal(agentRtMod.currentRuntimePlatformKey('win32', 'x64'), 'win-x64')
+    assert.equal(agentRtMod.currentRuntimePlatformKey('darwin', 'arm64'), 'mac-arm64')
+    assert.equal(agentRtMod.currentRuntimePlatformKey('darwin', 'x64'), 'mac-x64')
+    assert.equal(agentRtMod.currentRuntimePlatformKey('linux', 'x64'), 'linux-x64')
+    const sampleState = {
+      primaryRuntimeDir: scratch,
+      effectivePrimaryRuntime: scratch,
+      pythonExecutable: join(scratch, 'python3'),
+      bundledReady: true,
+      pythonVersion: '3.12.8',
+      mode: 'bundled',
+      packages: { pdfplumber: '0.11.0' },
+      legacyCleanup: { legacyDir: join(scratch, 'legacy'), present: false },
+    }
+    assert.equal(agentRtMod.buildDeviceAgentRuntimeReport(sampleState, undefined, undefined, 'darwin', 'x64').trust, 'official-signed')
+    assert.equal(agentRtMod.buildDeviceAgentRuntimeReport(sampleState, undefined, undefined, 'linux', 'x64').trust, 'official-signed')
+
+    const linuxSandboxMod = await import(join(ROOT_DIR, 'src', 'pro', 'diagnostics', 'linux-sandbox.ts'))
+    assert.equal(linuxSandboxMod.shouldDisableLinuxAppImageSandbox({
+      platform: 'linux',
+      env: { APPIMAGE: '/tmp/DSMatrix.AppImage' },
+      readText: () => '1\n',
+      fileExists: () => false,
+    }), true)
+    assert.equal(linuxSandboxMod.shouldDisableLinuxAppImageSandbox({
+      platform: 'linux',
+      env: { APPIMAGE: '/tmp/DSMatrix.AppImage' },
+      readText: () => '1\n',
+      fileExists: () => true,
+    }), false, 'external AppArmor profile exempts AppImage from --no-sandbox fallback')
+    assert.equal(linuxSandboxMod.shouldDisableLinuxAppImageSandbox({
+      platform: 'linux',
+      env: { APPIMAGE: '/tmp/DSMatrix.AppImage' },
+      readText: () => '0\n',
+      fileExists: () => false,
+    }), false)
+    assert.equal(linuxSandboxMod.shouldDisableLinuxAppImageSandbox({
+      platform: 'darwin',
+      env: { APPIMAGE: '/tmp/DSMatrix.AppImage' },
+      readText: () => '1\n',
+      fileExists: () => false,
+    }), false)
+
+    const debHookSrc = readFileSync(join(ROOT_DIR, 'resources', 'deb-after-install.sh'), 'utf8')
+    assert.equal(
+      debHookSrc.includes('apparmor_parser --replace --write-cache --skip-read-cache "$profile_target" >/dev/null 2>&1; then\n            chmod 0755'),
+      true,
+      'deb-after-install.sh must strip chrome-sandbox SUID only after AppArmor profile successfully loads',
+    )
+    const linesBeforeParser = debHookSrc.split('apparmor_parser --replace')[0] ?? ''
+    assert.equal(linesBeforeParser.includes('chmod 0755'), false, 'deb-after-install.sh must not unconditionally chmod 0755 chrome-sandbox')
+
+    const updaterHelpers = await bundleAndImport('src/pro/updater/index.ts', 'updater-a4-helpers', {
+      external: [],
+      plugins: [{
+        name: 'electron-stub-a4',
+        setup(buildCtx) {
+          buildCtx.onResolve({ filter: /^electron$/ }, () => ({ path: 'electron', namespace: 'electron-stub-a4' }))
+          buildCtx.onLoad({ filter: /.*/, namespace: 'electron-stub-a4' }, () => ({
+            contents: 'export const app = { quit() {} }; export const dialog = { async showMessageBox() { return { response: 1 } } }; export const net = {}; export const shell = { showItemInFolder() {}, async openExternal() {}, async openPath() { return "" } };',
+            loader: 'js',
+          }))
+        },
+      }],
+    })
+    assert.equal(updaterHelpers.checkMacTargetWritable('/Volumes/DSMatrix/DSMatrix.app/Contents/MacOS/DSMatrix').ok, false)
+    assert.equal(updaterHelpers.checkMacTargetWritable('/usr/local/bin/dsmatrix').ok, false)
+    const writableAppExec = join(scratch, 'writable-apps', 'DSMatrix.app', 'Contents', 'MacOS', 'DSMatrix')
+    mkdirSync(dirname(writableAppExec), { recursive: true })
+    assert.equal(updaterHelpers.checkMacTargetWritable(writableAppExec).ok, true)
+
+    const pendingDir = join(scratch, 'pending-updates')
+    mkdirSync(pendingDir, { recursive: true })
+    const installerPath = join(pendingDir, 'dsmatrix-2.2.0-win-x64.exe')
+    writeFileSync(installerPath, 'fake-installer')
+    updaterHelpers.writePendingInstall(pendingDir, {
+      targetVersion: '2.2.0',
+      fromVersion: '2.1.3',
+      installerFile: installerPath,
+      fileName: 'dsmatrix-2.2.0-win-x64.exe',
+      startedAt: 1_700_000_000_000,
+    })
+    assert.equal(updaterHelpers.evaluatePendingInstall({
+      downloadDir: pendingDir,
+      currentVersion: '2.1.3',
+      now: 1_700_000_060_000,
+    }).kind, 'stuck', 'old version relaunch with existing installer reports stuck pending install')
+    assert.equal(updaterHelpers.evaluatePendingInstall({
+      downloadDir: pendingDir,
+      currentVersion: '2.2.0',
+      now: 1_700_000_060_000,
+    }).kind, 'cleared', 'upgraded version clears pending-install.json')
+    assert.equal(existsSync(join(pendingDir, updaterHelpers.PENDING_INSTALL_FILENAME)), false)
+
+    // Path traversal or expired record must be silently cleared.
+    updaterHelpers.writePendingInstall(pendingDir, {
+      targetVersion: '2.2.0',
+      fromVersion: '2.1.3',
+      installerFile: join(scratch, 'outside.exe'),
+      fileName: 'outside.exe',
+      startedAt: 1_700_000_000_000,
+    })
+    const traversalEval = updaterHelpers.evaluatePendingInstall({
+      downloadDir: pendingDir,
+      currentVersion: '2.1.3',
+      now: 1_700_000_060_000,
+    })
+    assert.equal(traversalEval.kind, 'cleared')
+    assert.equal(traversalEval.reason, 'missing-installer')
+
+    const personalOverlayYaml = readFileSync(join(ROOT_DIR, 'src', 'pro', 'pro-overlay.patch.yml'), 'utf8')
+    for (const id of [
+      'remote-config', 'desktop-product-telemetry', 'product-analytics',
+      'otel', 'session-telemetry-otel', 'session-log-deepseek', 'command-feedback',
+      'message-feedback', 'ui-message-feedback', 'ui-settings-session-log',
+    ]) {
+      assert.ok(personalOverlayYaml.includes(`id: ${id}`), `pro-overlay.patch.yml must disable ${id}`)
+    }
+    assert.equal(personalOverlayYaml.includes('id: deepseek-chat-import'), false, 'personal overlay must keep deepseek-chat-import enabled')
+    assert.equal(personalOverlayYaml.includes('id: remote-connection'), false, 'personal overlay must keep remote-connection enabled')
+    const extSrc = readFileSync(join(ROOT_DIR, 'src', 'pro', 'extension.ts'), 'utf8')
+    assert.ok(extSrc.includes("DSH_TELEMETRY_DISABLED: '1'"), 'extension.ts must inject DSH_TELEMETRY_DISABLED=1')
   }
 
   console.log('✓ check-pro-extensions ok')
