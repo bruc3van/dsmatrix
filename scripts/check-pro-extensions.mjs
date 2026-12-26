@@ -1681,6 +1681,42 @@ try {
     }),
     true,
   )
+  const winDriveFrame = { url: 'file:///c:/Users/RUNNER%7E1/AppData/Local/Temp/onboarding.html#top' }
+  assert.equal(
+    ipcValidationMod.isAllowedModalSender({
+      sender: expectedWc,
+      senderFrame: winDriveFrame,
+      expectedWebContents: expectedWc,
+      expectedMainFrame: winDriveFrame,
+      allowedUrlPrefix: 'file:///C:/Users/RUNNER~1/AppData/Local/Temp/onboarding.html',
+    }),
+    true,
+  )
+  const customSchemeFrame = { url: 'dsh-app://shell/pro/onboarding?lang=zh#start' }
+  assert.equal(
+    ipcValidationMod.isAllowedModalSender({
+      sender: expectedWc,
+      senderFrame: customSchemeFrame,
+      expectedWebContents: expectedWc,
+      expectedMainFrame: customSchemeFrame,
+      allowedUrlPrefix: 'dsh-app://shell/pro/onboarding',
+    }),
+    true,
+  )
+  assert.equal(
+    ipcValidationMod.isAllowedModalNavigationUrl(
+      'dsh-app://shell/pro/onboarding-evil',
+      'dsh-app://shell/pro/onboarding',
+    ),
+    false,
+  )
+  assert.equal(
+    ipcValidationMod.isAllowedModalNavigationUrl(
+      'file:///C:/Users/Temp/onboarding.html.evil',
+      'file:///C:/Users/Temp/onboarding.html',
+    ),
+    false,
+  )
   assert.equal(
     ipcValidationMod.isAllowedModalSender({
       sender: { id: 2 },

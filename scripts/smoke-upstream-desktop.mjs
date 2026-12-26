@@ -1,6 +1,6 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -326,7 +326,7 @@ function waitForProcessExit(proc, maxWaitMs = 5_000) {
   })
 }
 
-async function verifyPackagedDesktopWindowBoot({ electronBin, target }) {
+export async function verifyPackagedDesktopWindowBoot({ electronBin, target }) {
   if (process.env.DSMATRIX_SKIP_GUI_SMOKE === '1') {
     console.log('! skipping packaged desktop window boot check (DSMATRIX_SKIP_GUI_SMOKE=1)')
     return
@@ -335,7 +335,7 @@ async function verifyPackagedDesktopWindowBoot({ electronBin, target }) {
     import('playwright-core'),
     import('./lib/electron-env.mjs'),
   ])
-  const guiScratch = mkdtempSync(join(tmpdir(), 'dsmatrix-gui-smoke-'))
+  const guiScratch = realpathSync.native(mkdtempSync(join(tmpdir(), 'dsmatrix-gui-smoke-')))
   const homeDir = join(guiScratch, 'home')
   const clientHome = join(guiScratch, 'dsmatrix-home')
   const dshHome = join(guiScratch, 'dsh-home')
@@ -353,6 +353,7 @@ async function verifyPackagedDesktopWindowBoot({ electronBin, target }) {
 
   let electronApp = null
   const pageErrors = []
+  const consoleErrors = []
   let stderr = ''
   try {
     electronApp = await _electron.launch({
@@ -376,11 +377,17 @@ async function verifyPackagedDesktopWindowBoot({ electronBin, target }) {
     const proc = electronApp.process()
     proc?.stderr?.on('data', (chunk) => { stderr += chunk.toString() })
 
-    electronApp.on('window', (win) => {
+    const attachWindowDiagnostics = (win) => {
       win.on('pageerror', (err) => { pageErrors.push(err) })
-    })
+      win.on('console', (msg) => {
+        if (msg.type() === 'error' || msg.type() === 'warning') {
+          consoleErrors.push(`[${msg.type()}] ${msg.text()}`)
+        }
+      })
+    }
+    electronApp.on('window', attachWindowDiagnostics)
     for (const existingWin of electronApp.windows()) {
-      existingWin.on('pageerror', (err) => { pageErrors.push(err) })
+      attachWindowDiagnostics(existingWin)
     }
 
     const readJournalText = () => {
@@ -407,24 +414,56 @@ async function verifyPackagedDesktopWindowBoot({ electronBin, target }) {
       if (!onboardingCompleted) {
         const onboardingWin = electronApp
           .windows()
-          .find((candidate) => candidate.url().endsWith('/onboarding.html'))
+          .find((candidate) => !candidate.isClosed() && candidate.url().endsWith('/onboarding.html'))
         if (onboardingWin) {
-          let btnCount = 0
-          try {
-            btnCount = await onboardingWin.locator('#personal-btn').count()
-          } catch (_onboardingClosing) {
-            // Frame may detach if window is already transitioning.
+          const ignoreTargetClosed = (err) => {
+            if (!/Target page, context or browser has been closed/u.test(String(err?.message ?? err))) {
+              throw err
+            }
           }
-          if (btnCount > 0) {
-            const closedPromise = onboardingWin.waitForEvent('close', { timeout: 10_000 })
-            await onboardingWin.locator('#personal-btn').click().catch((clickErr) => {
-              if (!/Target page, context or browser has been closed/u.test(String(clickErr?.message ?? clickErr))) {
-                throw clickErr
+          await onboardingWin.waitForLoadState('domcontentloaded', { timeout: 10_000 }).catch(ignoreTargetClosed)
+          if (!onboardingWin.isClosed()) {
+            const closedPromise = onboardingWin.waitForEvent('close', { timeout: 15_000 })
+            await onboardingWin.locator('#personal-btn').waitFor({ state: 'visible', timeout: 10_000 }).catch(ignoreTargetClosed)
+            if (!onboardingWin.isClosed()) {
+              await onboardingWin.locator('#personal-btn').click({ timeout: 5_000 }).catch(ignoreTargetClosed)
+            }
+            const closedQuickly = await Promise.race([
+              closedPromise.then(() => true, () => false),
+              new Promise((resolveWait) => {
+                const timer = setTimeout(() => resolveWait(false), 2_000)
+                timer.unref()
+              }),
+            ])
+            if (!closedQuickly && !onboardingWin.isClosed()) {
+              // On Win32 headless sessions, the initial synthetic click during DWM topmost promotion can
+              // activate the HWND without dispatching a DOM click; trigger DOM click if button was not engaged.
+              await onboardingWin.evaluate(() => {
+                const btn = document.getElementById('personal-btn')
+                if (btn instanceof HTMLButtonElement && !btn.disabled) {
+                  btn.click()
+                }
+              }).catch(ignoreTargetClosed)
+            }
+            try {
+              await closedPromise
+            } catch (closeErr) {
+              let modalDiag = null
+              if (!onboardingWin.isClosed()) {
+                modalDiag = await onboardingWin.evaluate(() => ({
+                  href: location.href,
+                  disabled: document.getElementById('personal-btn')?.hasAttribute('disabled') ?? null,
+                  status: document.getElementById('join-status')?.textContent ?? null,
+                  hasShellBridge: typeof window.dsmatrixShell?.invoke === 'function',
+                })).catch((evalErr) => ({ evalError: String(evalErr?.message ?? evalErr) }))
               }
-            })
-            await closedPromise
-            onboardingCompleted = true
+              throw new Error(
+                `onboarding modal did not close after choosing personal mode: ${String(closeErr?.message ?? closeErr)}; modal=${JSON.stringify(modalDiag)}; console=${JSON.stringify(consoleErrors)}; pageErrors=${JSON.stringify(pageErrors.map((e) => e.message))}; stderr=${stderr}`,
+                { cause: closeErr },
+              )
+            }
           }
+          onboardingCompleted = true
         }
       }
       const dshAppWin = electronApp.windows().find((candidate) => candidate.url().startsWith('dsh-app://'))

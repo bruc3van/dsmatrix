@@ -242,11 +242,23 @@ export function renderOnboardingHtml(opts: ShellPageOptions): string {
       if (busy) return;
       busy = true;
       setDisabled(true);
-      window.dsmatrixShell.invoke('pro-shell:onboarding-choose', 'personal');
+      window.dsmatrixShell.invoke('pro-shell:onboarding-choose', 'personal').catch((err) => {
+        busy = false;
+        setDisabled(false);
+        joinStatus.className = 'status error';
+        joinStatus.textContent = (err && err.message) ? err.message : String(err);
+      });
     });
     quitBtn.addEventListener('click', () => {
       if (busy) return;
-      window.dsmatrixShell.invoke('pro-shell:onboarding-choose', 'quit');
+      busy = true;
+      setDisabled(true);
+      window.dsmatrixShell.invoke('pro-shell:onboarding-choose', 'quit').catch((err) => {
+        busy = false;
+        setDisabled(false);
+        joinStatus.className = 'status error';
+        joinStatus.textContent = (err && err.message) ? err.message : String(err);
+      });
     });
     const submitJoin = async () => {
       if (busy) return;

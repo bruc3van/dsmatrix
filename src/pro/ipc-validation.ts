@@ -88,6 +88,33 @@ export function validateSkillSubmissionPayload(
   }
 }
 
+function normalizeModalRouteUrl(rawUrl: string): string | undefined {
+  if (!rawUrl) return undefined
+  try {
+    const parsed = new URL(rawUrl)
+    parsed.search = ''
+    parsed.hash = ''
+    if (parsed.protocol === 'file:') {
+      // Windows file URLs may differ in drive-letter casing (`file:///C:/...` vs `file:///c:/...`)
+      // or percent-encoding between Node `pathToFileURL` and Chromium frame URLs.
+      const decodedPath = decodeURIComponent(parsed.pathname).replace(/\\/gu, '/')
+      if (/^\/[A-Za-z]:\//u.test(decodedPath)) {
+        return `file://${decodedPath.toLowerCase()}`
+      }
+      return `file://${decodedPath}`
+    }
+    return parsed.href
+  } catch {
+    return undefined
+  }
+}
+
+export function isAllowedModalNavigationUrl(targetUrl: string, allowedUrlPrefix: string): boolean {
+  const normalizedTarget = normalizeModalRouteUrl(targetUrl)
+  const normalizedAllowed = normalizeModalRouteUrl(allowedUrlPrefix)
+  return normalizedTarget !== undefined && normalizedTarget === normalizedAllowed
+}
+
 export function isAllowedModalSender(options: {
   readonly sender: unknown
   readonly senderFrame: { readonly url?: string } | null | undefined
@@ -97,6 +124,5 @@ export function isAllowedModalSender(options: {
 }): boolean {
   if (options.sender !== options.expectedWebContents) return false
   if (options.senderFrame !== options.expectedMainFrame) return false
-  const url = options.senderFrame?.url ?? ''
-  return url === options.allowedUrlPrefix || url.startsWith(`${options.allowedUrlPrefix}?`) || url.startsWith(`${options.allowedUrlPrefix}#`)
+  return isAllowedModalNavigationUrl(options.senderFrame?.url ?? '', options.allowedUrlPrefix)
 }

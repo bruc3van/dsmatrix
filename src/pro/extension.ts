@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { randomBytes, type X509Certificate } from 'node:crypto'
-import { existsSync, renameSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, realpathSync, renameSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -103,7 +103,7 @@ import {
   writeLocalSecurityGuardrails,
 } from '../workbench-plugin/host/security/policy-store.ts'
 import { PRO_IPC } from './ipc-channels.ts'
-import { isAllowedModalSender, validateSkillSubmissionPayload } from './ipc-validation.ts'
+import { isAllowedModalNavigationUrl, isAllowedModalSender, validateSkillSubmissionPayload } from './ipc-validation.ts'
 import {
   clearPendingLegacyImport,
   clearRemovedLegacyPlugins,
@@ -1960,7 +1960,14 @@ export function createProExtension(): ProExtensionHooks {
         acquireBootKeepAlive()
       }
       const useCustomProtocol = bridgeContext !== undefined
-      const tempHtmlPath = join(clientHome, '.shell-pages', `${route}.html`)
+      const shellPagesDir = join(clientHome, '.shell-pages')
+      if (!useCustomProtocol) {
+        mkdirSync(shellPagesDir, { recursive: true })
+      }
+      const resolvedShellPagesDir = !useCustomProtocol && existsSync(shellPagesDir)
+        ? realpathSync.native(shellPagesDir)
+        : shellPagesDir
+      const tempHtmlPath = join(resolvedShellPagesDir, `${route}.html`)
       const allowedRouteUrl = useCustomProtocol
         ? `dsh-app://shell/pro/${route}`
         : pathToFileURL(tempHtmlPath).href
@@ -1996,13 +2003,11 @@ export function createProExtension(): ProExtensionHooks {
         if (win.isDestroyed()) return
         const nextSize = computeContentSize()
         win.setContentSize(nextSize.width, nextSize.height)
-        if (useCustomProtocol) {
-          void win.loadURL(allowedRouteUrl).catch(ignoreAbortedNavigation)
-          return
+        if (!useCustomProtocol) {
+          const html = renderShellRouteHtml(route) ?? ''
+          writeAtomicFile(tempHtmlPath, html)
         }
-        const html = renderShellRouteHtml(route) ?? ''
-        writeAtomicFile(tempHtmlPath, html)
-        void win.loadFile(tempHtmlPath).catch(ignoreAbortedNavigation)
+        void win.loadURL(allowedRouteUrl).catch(ignoreAbortedNavigation)
       }
 
       choicePromise = new Promise((resolveChoice) => {
@@ -2058,7 +2063,7 @@ export function createProExtension(): ProExtensionHooks {
         return { action: 'deny' }
       })
       win.webContents.on('will-navigate', (event, targetUrl) => {
-        if (targetUrl !== allowedRouteUrl) event.preventDefault()
+        if (!isAllowedModalNavigationUrl(targetUrl, allowedRouteUrl)) event.preventDefault()
       })
       win.once('ready-to-show', () => {
         if (!win.isDestroyed()) bringWindowToFront(win)
