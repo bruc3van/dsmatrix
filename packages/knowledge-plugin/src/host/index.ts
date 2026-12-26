@@ -12,6 +12,7 @@ import {
 import { KnowledgeAttachmentsStore } from './attachments.ts'
 import { createKnowledgeRemoteService } from './remote.ts'
 import { DESIRED_SPACES_FILENAME, KnowledgeSyncEngine } from './sync.ts'
+import { registerKnowledgeTools, type ToolsServiceLike } from './tools.ts'
 
 interface HostContextLike {
   get?(name: string): unknown
@@ -36,6 +37,7 @@ interface HostContextLike {
     }): () => void
   }
   workingDirectory?: { get(session: { id: string }): string }
+  tools?: ToolsServiceLike
   sessions?: { get?(id: string): { id: string } | undefined }
   sessionPersistence?: { stat?(id: string, options?: { signal?: AbortSignal }): Promise<{ header: { cwd?: string } } | undefined> }
   sessionProjections?: { getProjectionsFromCache?(header: { cwd?: string }, keys: readonly string[]): { values?: { workingDirectory?: string } } | undefined }
@@ -212,6 +214,7 @@ export function apply(ctx: HostContextLike | undefined, config: KnowledgePluginC
       }
     })
     ctx.inject(['typert'], (typertCtx) => registerTypert(typertCtx))
+    ctx.inject(['tools'], (toolsCtx) => registerKnowledgeTools(toolsCtx, sync))
     ctx.inject(['systemPrompt', 'workingDirectory'], (child) => {
       const promptSvc = safeGet<HostContextLike['systemPrompt']>(child, 'systemPrompt')
       const wdSvc = safeGet<HostContextLike['workingDirectory']>(child, 'workingDirectory')
@@ -232,5 +235,6 @@ export function apply(ctx: HostContextLike | undefined, config: KnowledgePluginC
     })
   } else {
     registerTypert(ctx)
+    registerKnowledgeTools(ctx, sync)
   }
 }

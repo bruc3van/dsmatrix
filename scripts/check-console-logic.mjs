@@ -18,7 +18,7 @@ const { absolute, diffLines, safeHttpUrl, timestamp } = await import('../apps/co
 const { hostedFeedTransportState, isLegacyHttpBlockedClientVersion, missingFleetPlatforms, parseInstallerFilename } = await import('../apps/console/page-updates.js')
 const { MCP_USAGE_STATUS_FILTERS, MODEL_USAGE_STATUS_FILTERS, usageQuery, usageStatusMeta } = await import('../apps/console/page-usage.js')
 const {
-  addReasoningLevel, CATALOG_MODEL_ID, guessModelSpec, INPUT_MODALITIES, removeReasoningLevel, renameReasoningLevel, REASONING_LEVELS, setReasoningWire,
+  addReasoningLevel, CATALOG_MODEL_ID, guessModelSpec, INPUT_MODALITIES, MCP_PRESETS, removeReasoningLevel, renameReasoningLevel, REASONING_LEVELS, setReasoningWire,
 } = await import('../apps/console/presets.js')
 const { createProfileResolver, effectiveProfilesForUser, installSpec, companyModelRoute, formatPluginSpecVersion, mergeMarketPluginSelection, pluginRegistryMismatchWarning } = await import('../apps/console/page-profiles.js')
 const {
@@ -1218,6 +1218,23 @@ test('apiDownload and verifiedDownload 401 unauthorized routing and auth broadca
   const appSource = readFileSync(new URL('app.js', consoleDir), 'utf8')
   assert.match(appSource, /handleSelfPasswordReset\(\)[\s\S]{0,400}broadcastAuthInvalid\('password_changed'\)/, 'self password reset must broadcast password_changed rather than password_reset')
   console.log('✓ audit export 401 suppression and self-password-change broadcast verified')
+}
+
+{
+  // MCP_PRESETS exported from presets.js must include enterprise RAGFlow and Dify templates with tamper-proof identityHeaders.
+  const ragflow = MCP_PRESETS.find(item => item.id === 'ragflow')
+  const dify = MCP_PRESETS.find(item => item.id === 'dify')
+  assert.ok(ragflow !== undefined, 'MCP_PRESETS must include ragflow preset')
+  assert.ok(dify !== undefined, 'MCP_PRESETS must include dify preset')
+  for (const preset of [ragflow, dify]) {
+    assert.equal(preset.proxy, true, `${preset.id} preset must default proxy=true`)
+    assert.equal(preset.config.transport, 'streamable-http')
+    assert.ok(Array.isArray(preset.identityHeaders) && preset.identityHeaders.length >= 3, `${preset.id} preset must configure identityHeaders`)
+    assert.ok(preset.identityHeaders.some(rule => rule.value === '{{user.id}}' && rule.required === true), `${preset.id} must require {{user.id}} identity header`)
+    assert.ok(preset.identityHeaders.some(rule => rule.value === '{{user.email}}'), `${preset.id} must pass {{user.email}} identity header`)
+    assert.ok(preset.identityHeaders.some(rule => rule.value === '{{user.department}}'), `${preset.id} must pass {{user.department}} identity header`)
+  }
+  console.log('✓ MCP_PRESETS RAGFlow and Dify enterprise RAG presets with identityHeaders verified')
 }
 })
 })

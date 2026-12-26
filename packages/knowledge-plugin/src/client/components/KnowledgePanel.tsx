@@ -625,6 +625,10 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
       return
     }
     setErrorMsg(null)
+    if (entry.synced === false) {
+      setNotice(t('browse.unsyncedHint'))
+      return
+    }
     if (entry.sizeBytes > KNOWLEDGE_PREVIEW_LIMIT_BYTES) {
       setFallbackEntry(entry)
       setNotice(t('browse.largeHint'))
@@ -1416,7 +1420,8 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
             const isAttached = getNodeCheckState(ref, effectiveMap) === 'checked'
             const crumb = parentDirOf(entry.relPath)
             const rowKey = `search:${entry.spaceId}:${entry.relPath}`
-            const canDelete = entry.id !== undefined && canMaintainKnowledgePath(activeSpace, entry.relPath, activeKnownFilePaths)
+            const isUnsynced = entry.synced === false
+            const canDelete = !isUnsynced && entry.id !== undefined && canMaintainKnowledgePath(activeSpace, entry.relPath, activeKnownFilePaths)
             const confirmingDelete = pendingDeleteKey === rowKey
             return (
               <div
@@ -1434,7 +1439,13 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
                   <span className="dsh_kb_searchText">
                     <span className="dsh_kb_treeName">{entry.name}</span>
                     {crumb !== '' && <span className="dsh_kb_treeSub">{crumb}</span>}
+                    {entry.snippet !== undefined && entry.snippet !== '' && (
+                      <span className="dsh_kb_searchSnippet">{entry.snippet}</span>
+                    )}
                   </span>
+                  {isUnsynced && (
+                    <span className="dsh_kb_unsyncedBadge">{t('status.idle')}</span>
+                  )}
                 </button>
                 {confirmingDelete ? (
                   <div className="dsh_kb_inlineConfirm">
@@ -1545,7 +1556,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
           )}
         </div>
         <div className="dsh_kb_panelTools">
-          {activeSpaceSynced && (
+          {activeSpace !== undefined && (
             <Tooltip label={t('panel.searchToggle')} side="bottom">
               <button
                 type="button"
@@ -1744,7 +1755,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
         </div>
       )}
 
-      {searchOpen && !showReviews && activeSpaceSynced && (
+      {searchOpen && !showReviews && activeSpace !== undefined && (
         <div className="dsh_kb_panelSearch">
           <div className="dsh_kb_searchWrap">
             <span className="dsh_kb_searchIcon" aria-hidden="true">

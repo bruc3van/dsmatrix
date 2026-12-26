@@ -134,14 +134,60 @@ const LICENSE_URL = () => REPO_URL + '/blob/main/' + (lang === 'zh' ? 'LICENSE.z
 
 let routeAbortController = null
 let closeActiveShellMenu = null
+let persistentShell = null
 
-function shell(crumbs, content) {
-  hideTooltip()
-  closeActiveShellMenu?.(false)
-  const baseTitle = t('DSMatrix 控制台')
-  const crumbTitles = crumbs.map(crumb => crumb.label).filter(Boolean).reverse()
-  document.title = crumbTitles.length > 0 ? crumbTitles.join(' · ') + ' · ' + baseTitle : baseTitle
-  const hash = (location.hash || '#/overview').split('?')[0]
+function navSignatureOf(user) {
+  const caps = capsOf(user)
+  return [
+    user?.role ?? '',
+    caps?.consoleScope ?? '',
+    String(caps?.canViewAudit !== false),
+    String(user?.hasPassword === true),
+    user?.serverVersion ?? '',
+  ].join('|')
+}
+
+function renderSecurityBanner(user) {
+  const health = user?.authHealth
+  if (health?.devLoginEnabled !== true) return null
+  const hasSso = (health.formalSsoCount ?? 0) > 0
+  const hasPw = Boolean(health.passwordLoginMode && health.passwordLoginMode !== 'off')
+  const hasMethod = hasSso || hasPw
+  const hasVerifiedSsoAdmin = (health.verifiedSsoAdminCount ?? 0) > 0
+  const hasUsableAdmin = (health.activeAdminCount ?? 0) > 0 && (hasVerifiedSsoAdmin || (hasPw && (health.passwordAdminCount ?? 0) > 0))
+  const subText = (!hasMethod
+    ? t('任何能访问服务端的人均可用成员邮箱免密登录。请先在「登录与通讯录」启用企业 SSO 或账号密码登录，再将 DSMATRIX_DEV_LOGIN 设为 0 并重启')
+    : !hasUsableAdmin
+      ? t('已开启正式登录方式，但尚无已验证可登录的正式管理员。请创建管理员、设置密码，或使用当前 SSO 完成一次成功登录验证，再将 DSMATRIX_DEV_LOGIN 设为 0 并重启')
+      : t('正式登录方式与管理员账号已配置。请先用正式管理员账号验证登录无误，再将服务端环境变量 DSMATRIX_DEV_LOGIN 设为 0 并重启服务')) + t('；免密登录不计入正式登录方式，也不会绕过防锁死保护')
+  const actionBtn = !makeRoleHelpers(user).canManageSecurity()
+    ? null
+    : !hasMethod
+      ? h('a', { class: 'btn small', href: '#/identity' }, t('前往配置'))
+      : !hasUsableAdmin
+        ? h('a', { class: 'btn small', href: '#/members' }, t('前往成员管理'))
+        : null
+  return h('div', { class: 'security-banner', role: 'alert' },
+    icon('alert'),
+    h('div', { class: 'security-banner-text' },
+      h('div', { class: 'security-banner-title' }, t('当前已开启免密评估登录（DSMATRIX_DEV_LOGIN=1）'), badge(t('高危模式'), 'bad')),
+      h('div', { class: 'security-banner-sub' }, subText)),
+    actionBtn)
+}
+
+function buildTopbarNav(crumbs, shownOrg) {
+  const mobileTitle = crumbs[crumbs.length - 1]?.label || shownOrg
+  return crumbs.length > 1
+    ? h('nav', { class: 'crumbs', 'aria-label': t('页面路径') }, crumbs.flatMap((crumb, index) => [
+      index > 0 && h('span', { class: 'sep', 'aria-hidden': 'true' }, '/'),
+      index < crumbs.length - 1 && crumb.href
+        ? h('a', { href: crumb.href }, crumb.label)
+        : h('span', { class: 'here', 'aria-current': 'page' }, crumb.label),
+    ]))
+    : h('span', { class: 'topbar-mobile-title' }, mobileTitle)
+}
+
+function mountPersistentShell() {
   const shownOrg = orgDisplayName(me.organization.name)
   const menuHost = h('div')
   let closeMenu = null
@@ -221,7 +267,9 @@ function shell(crumbs, content) {
     closeActiveShellMenu = dismissMenu
     if (event.detail === 0) menu.querySelector('[role="menuitem"]')?.focus()
   }
-  triggerBtn = h('button', { class: 'menu-trigger', onclick: toggleMenu, 'aria-haspopup': 'menu', 'aria-expanded': 'false' }, h('span', { class: 'avatar' }, initials(displayName())), h('span', {}, displayName()))
+  const avatarNode = h('span', { class: 'avatar' }, initials(displayName()))
+  const nameNode = h('span', {}, displayName())
+  triggerBtn = h('button', { class: 'menu-trigger', onclick: toggleMenu, 'aria-haspopup': 'menu', 'aria-expanded': 'false' }, avatarNode, nameNode)
   let shellNode = null
   let navToggleBtn = null
   const setNavOpen = (open) => {
@@ -236,36 +284,44 @@ function shell(crumbs, content) {
     'aria-expanded': 'false',
     onclick: () => setNavOpen(!shellNode?.classList.contains('nav-open')),
   }, icon('menu'))
-  const mobileTitle = crumbs[crumbs.length - 1]?.label || shownOrg
-  const topbarNav = crumbs.length > 1
-    ? h('nav', { class: 'crumbs', 'aria-label': t('页面路径') }, crumbs.flatMap((crumb, index) => [
-      index > 0 && h('span', { class: 'sep', 'aria-hidden': 'true' }, '/'),
-      index < crumbs.length - 1 && crumb.href
-        ? h('a', { href: crumb.href }, crumb.label)
-        : h('span', { class: 'here', 'aria-current': 'page' }, crumb.label),
-    ]))
-    : h('span', { class: 'topbar-mobile-title' }, mobileTitle)
+
+  const workspaceNameNode = h('div', { class: 'workspace-name' }, shownOrg)
+  const workspaceLink = h('a', {
+    class: 'workspace-head',
+    href: capsOf(me)?.consoleScope === 'kb_manager' ? '#/knowledge' : '#/overview',
+    'aria-label': shownOrg,
+    'data-tooltip': shownOrg,
+    onclick: () => setNavOpen(false),
+  },
+  h('img', { class: 'brand-mark', src: '/console/logo.svg', alt: '' }),
+  h('div', { class: 'workspace-meta' }, workspaceNameNode))
+
+  const navEntries = []
+  const navNode = h('nav', { class: 'nav', 'aria-label': t('主导航') }, visibleNav(me).map(group => h('div', { class: 'nav-group' + (group.system ? ' nav-group-system' : '') },
+    group.group && h('div', { class: 'nav-group-label' }, group.group),
+    group.items.map(item => {
+      const countNode = item.count ? h('span', { class: 'count' }, item.count()) : null
+      const initialWarn = item.warnCount ? Number(item.warnCount() ?? 0) : 0
+      const warnNode = item.warnCount && initialWarn > 0 ? h('span', { class: 'badge warn plain nav-warn-count' }, String(initialWarn)) : null
+      const link = h('a', { href: item.href, onclick: () => setNavOpen(false) },
+        icon(item.icon),
+        item.label,
+        countNode,
+        warnNode)
+      navEntries.push({ item, link, countNode, warnNode })
+      return link
+    }))))
+
+  const topbarNav = buildTopbarNav([], shownOrg)
+  const mainNode = h('main', { class: 'content' })
+
   shellNode = h('div', { class: 'shell', onkeydown: (ev) => { if (ev.key === 'Escape' && shellNode?.classList.contains('nav-open')) setNavOpen(false) } },
     h('div', { class: 'sidebar-backdrop', onclick: () => setNavOpen(false) }),
     h('aside', { class: 'sidebar' },
       h('div', { class: 'sidebar-head-row' },
-        h('a', { class: 'workspace-head', href: capsOf(me)?.consoleScope === 'kb_manager' ? '#/knowledge' : '#/overview', 'aria-label': shownOrg, 'data-tooltip': shownOrg, onclick: () => setNavOpen(false) },
-          h('img', { class: 'brand-mark', src: '/console/logo.svg', alt: '' }),
-          h('div', { class: 'workspace-meta' },
-            h('div', { class: 'workspace-name' }, shownOrg))),
+        workspaceLink,
         h('button', { type: 'button', class: 'btn ghost icon-only sidebar-close', 'aria-label': t('关闭导航菜单'), onclick: () => setNavOpen(false) }, icon('x'))),
-      h('nav', { class: 'nav', 'aria-label': t('主导航') }, visibleNav(me).map(group => h('div', { class: 'nav-group' + (group.system ? ' nav-group-system' : '') },
-        group.group && h('div', { class: 'nav-group-label' }, group.group),
-        group.items.map(item => {
-          const prefixes = item.match ?? [item.href]
-          const active = prefixes.some(prefix => hash === prefix || hash.startsWith(prefix + '/'))
-          const warnCount = item.warnCount ? Number(item.warnCount() ?? 0) : 0
-          return h('a', { href: item.href, class: active ? 'active' : null, 'aria-current': active ? 'page' : null, onclick: () => setNavOpen(false) },
-            icon(item.icon),
-            item.label,
-            item.count && h('span', { class: 'count' }, item.count()),
-            warnCount > 0 && h('span', { class: 'badge warn plain nav-warn-count' }, String(warnCount)))
-        })))),
+      navNode,
       h('footer', { class: 'sidebar-foot' },
         h('button', {
           type: 'button',
@@ -287,36 +343,119 @@ function shell(crumbs, content) {
       languageSwitch(),
       triggerBtn,
       menuHost),
-    h('main', { class: 'content' },
-      (() => {
-        const health = me?.authHealth
-        if (health?.devLoginEnabled !== true) return null
-        const hasSso = (health.formalSsoCount ?? 0) > 0
-        const hasPw = Boolean(health.passwordLoginMode && health.passwordLoginMode !== 'off')
-        const hasMethod = hasSso || hasPw
-        const hasVerifiedSsoAdmin = (health.verifiedSsoAdminCount ?? 0) > 0
-        const hasUsableAdmin = (health.activeAdminCount ?? 0) > 0 && (hasVerifiedSsoAdmin || (hasPw && (health.passwordAdminCount ?? 0) > 0))
-        const subText = (!hasMethod
-          ? t('任何能访问服务端的人均可用成员邮箱免密登录。请先在「登录与通讯录」启用企业 SSO 或账号密码登录，再将 DSMATRIX_DEV_LOGIN 设为 0 并重启')
-          : !hasUsableAdmin
-            ? t('已开启正式登录方式，但尚无已验证可登录的正式管理员。请创建管理员、设置密码，或使用当前 SSO 完成一次成功登录验证，再将 DSMATRIX_DEV_LOGIN 设为 0 并重启')
-            : t('正式登录方式与管理员账号已配置。请先用正式管理员账号验证登录无误，再将服务端环境变量 DSMATRIX_DEV_LOGIN 设为 0 并重启服务')) + t('；免密登录不计入正式登录方式，也不会绕过防锁死保护')
-        const actionBtn = !ctx.canManageSecurity()
-          ? null
-          : !hasMethod
-            ? h('a', { class: 'btn small', href: '#/identity' }, t('前往配置'))
-            : !hasUsableAdmin
-              ? h('a', { class: 'btn small', href: '#/members' }, t('前往成员管理'))
-              : null
-        return h('div', { class: 'security-banner', role: 'alert' },
-          icon('alert'),
-          h('div', { class: 'security-banner-text' },
-            h('div', { class: 'security-banner-title' }, t('当前已开启免密评估登录（DSMATRIX_DEV_LOGIN=1）'), badge(t('高危模式'), 'bad')),
-            h('div', { class: 'security-banner-sub' }, subText)),
-          actionBtn)
-      })(),
-      content))
+    mainNode)
+
   root.replaceChildren(shellNode)
+  persistentShell = {
+    node: shellNode,
+    signature: navSignatureOf(me),
+    workspaceLink,
+    workspaceNameNode,
+    avatarNode,
+    nameNode,
+    navEntries,
+    topbarNav,
+    mainNode,
+    lastCrumbs: [],
+    lastContentNodes: [],
+    lastAuthHealthKey: '',
+    bannerNode: null,
+  }
+}
+
+function updatePersistentShellActiveNav(hash) {
+  if (!persistentShell) return
+  for (const entry of persistentShell.navEntries) {
+    const prefixes = entry.item.match ?? [entry.item.href]
+    const active = prefixes.some(prefix => hash === prefix || hash.startsWith(prefix + '/'))
+    entry.link.classList.toggle('active', active)
+    if (active) entry.link.setAttribute('aria-current', 'page')
+    else entry.link.removeAttribute('aria-current')
+  }
+}
+
+function syncPersistentShellMeta() {
+  if (!persistentShell || !me) return
+  if (!persistentShell.node.isConnected || persistentShell.signature !== navSignatureOf(me)) {
+    const prevCrumbs = persistentShell.lastCrumbs
+    const prevContent = persistentShell.lastContentNodes
+    mountPersistentShell()
+    shell(prevCrumbs, prevContent)
+    return
+  }
+  const shownOrg = orgDisplayName(me.organization.name)
+  if (persistentShell.workspaceNameNode.textContent !== shownOrg) {
+    persistentShell.workspaceNameNode.textContent = shownOrg
+    persistentShell.workspaceLink.setAttribute('aria-label', shownOrg)
+    persistentShell.workspaceLink.setAttribute('data-tooltip', shownOrg)
+  }
+  const shownName = displayName()
+  if (persistentShell.nameNode.textContent !== shownName) {
+    persistentShell.nameNode.textContent = shownName
+    persistentShell.avatarNode.textContent = initials(shownName)
+  }
+  for (const entry of persistentShell.navEntries) {
+    if (entry.countNode && entry.item.count) {
+      const nextCount = String(entry.item.count())
+      if (entry.countNode.textContent !== nextCount) entry.countNode.textContent = nextCount
+    }
+    if (entry.item.warnCount) {
+      const nextWarn = Number(entry.item.warnCount() ?? 0)
+      if (nextWarn > 0) {
+        if (!entry.warnNode) {
+          entry.warnNode = h('span', { class: 'badge warn plain nav-warn-count' }, String(nextWarn))
+          entry.link.append(entry.warnNode)
+        } else if (entry.warnNode.textContent !== String(nextWarn)) {
+          entry.warnNode.textContent = String(nextWarn)
+        }
+      } else if (entry.warnNode) {
+        entry.warnNode.remove()
+        entry.warnNode = null
+      }
+    }
+  }
+  const nextHealthKey = JSON.stringify(me.authHealth ?? null) + '|' + String(makeRoleHelpers(me).canManageSecurity())
+  if (nextHealthKey !== persistentShell.lastAuthHealthKey) {
+    persistentShell.lastAuthHealthKey = nextHealthKey
+    const nextBanner = renderSecurityBanner(me)
+    if (persistentShell.bannerNode) {
+      if (nextBanner) {
+        persistentShell.bannerNode.replaceWith(nextBanner)
+        persistentShell.bannerNode = nextBanner
+      } else {
+        persistentShell.bannerNode.remove()
+        persistentShell.bannerNode = null
+      }
+    } else if (nextBanner) {
+      persistentShell.mainNode.prepend(nextBanner)
+      persistentShell.bannerNode = nextBanner
+    }
+  }
+}
+
+function shell(crumbs, content) {
+  hideTooltip()
+  closeActiveShellMenu?.(false)
+  const baseTitle = t('DSMatrix 控制台')
+  const crumbTitles = crumbs.map(crumb => crumb.label).filter(Boolean).reverse()
+  document.title = crumbTitles.length > 0 ? crumbTitles.join(' · ') + ' · ' + baseTitle : baseTitle
+  const hash = (location.hash || '#/overview').split('?')[0]
+  if (!persistentShell || !persistentShell.node.isConnected || persistentShell.signature !== navSignatureOf(me)) {
+    mountPersistentShell()
+  }
+  const shownOrg = orgDisplayName(me.organization.name)
+  const nextTopbarNav = buildTopbarNav(crumbs, shownOrg)
+  persistentShell.topbarNav.replaceWith(nextTopbarNav)
+  persistentShell.topbarNav = nextTopbarNav
+  updatePersistentShellActiveNav(hash)
+  persistentShell.lastCrumbs = crumbs
+  const contentList = Array.isArray(content) ? content.flat().filter(Boolean) : (content ? [content] : [])
+  persistentShell.lastContentNodes = contentList
+  persistentShell.lastAuthHealthKey = JSON.stringify(me.authHealth ?? null) + '|' + String(makeRoleHelpers(me).canManageSecurity())
+  const banner = renderSecurityBanner(me)
+  persistentShell.bannerNode = banner
+  persistentShell.mainNode.replaceChildren(...[banner, ...contentList].filter(Boolean))
+  syncPersistentShellMeta()
 }
 
 /** The bootstrap session has no person behind it; name it in the console's language. */
@@ -474,6 +613,7 @@ const ctx = {
   },
   handleSelfPasswordReset() {
     me = null
+    persistentShell = null
     dirty = false
     dirtyScope = ''
     routeVersion += 1
@@ -488,7 +628,7 @@ const ctx = {
   },
 }
 
-async function route() {
+async function route(options = {}) {
   const version = ++routeVersion
   routeAbortController?.abort()
   const controller = new AbortController()
@@ -514,11 +654,35 @@ async function route() {
     const match = pattern.exec(hash)
     if (match === null) continue
     try {
-      const navigation = await api('GET', '/admin/api/navigation', undefined, { signal: controller.signal })
-      if (!isCurrent()) return
-      me = navigation.me
-      counts = navigation.counts
-      const helpers = makeRoleHelpers(navigation.me)
+      const needSyncNav = options.refreshNav === true || me === null || persistentShell === null || !persistentShell.node.isConnected
+      if (needSyncNav) {
+        const navigation = await api('GET', '/admin/api/navigation', undefined, { signal: controller.signal })
+        if (!isCurrent()) return
+        me = navigation.me
+        counts = navigation.counts
+      } else {
+        // Keep shell mounted and update sidebar active state immediately; diff navigation badges in background.
+        updatePersistentShellActiveNav(hash)
+        void api('GET', '/admin/api/navigation', undefined, { signal: controller.signal }).then((navigation) => {
+          if (!isCurrent()) return
+          const prevSig = navSignatureOf(me)
+          me = navigation.me
+          counts = navigation.counts
+          syncPersistentShellMeta()
+          const nextHelpers = makeRoleHelpers(me)
+          if (nextHelpers.isKbManagerOnly() && !hash.startsWith('#/knowledge')) {
+            lastHash = '#/knowledge'
+            location.replace('#/knowledge')
+            return
+          }
+          if (hash === '#/audit' && !nextHelpers.canViewAudit()) {
+            shell([{ label: t('审计日志') }], callout('warn', t('当前角色无权查看审计日志。三员分立模式下仅安全审计员可访问审计日志')))
+            return
+          }
+          if (prevSig !== navSignatureOf(me)) syncPersistentShellMeta()
+        }).catch(() => undefined)
+      }
+      const helpers = makeRoleHelpers(me)
       if (helpers.isKbManagerOnly() && !hash.startsWith('#/knowledge')) {
         lastHash = '#/knowledge'
         location.replace('#/knowledge')
@@ -531,8 +695,8 @@ async function route() {
       const routeCtx = {
         ...ctx,
         ...helpers,
-        me: navigation.me,
-        counts: navigation.counts,
+        me,
+        counts,
         query: new URLSearchParams(query),
         signal: controller.signal,
         replaceHash: (nextHash) => {
@@ -545,7 +709,7 @@ async function route() {
         },
         render: (crumbs, content) => { if (isCurrent()) shell(crumbs, content) },
         setDirty: (value, scope = '') => { if (isCurrent()) { dirty = value; dirtyScope = scope } },
-        refresh: () => { if (isCurrent()) return route() },
+        refresh: () => { if (isCurrent()) return route({ refreshNav: true }) },
       }
       await handler(routeCtx, ...match.slice(1))
     } catch (error) {
@@ -590,6 +754,7 @@ window.addEventListener('hashchange', () => {
 window.addEventListener('beforeunload', (event) => { if (dirty) event.preventDefault() })
 
 async function login(prefetchedInfo) {
+  persistentShell = null
   dirty = false
   dirtyScope = ''
   document.title = t('DSMatrix 控制台')
@@ -1024,6 +1189,7 @@ document.title = t('DSMatrix 控制台')
 function handleSessionLost(code, shouldBroadcast) {
   if (me === null) return
   me = null
+  persistentShell = null
   dirty = false
   dirtyScope = ''
   routeVersion += 1
@@ -1057,6 +1223,7 @@ window.addEventListener('storage', (event) => {
   handleSessionLost(reason, false)
 })
 async function boot() {
+  persistentShell = null
   root.replaceChildren(h('div', { class: 'center' }, h('span', { class: 'spinner', role: 'status', 'aria-label': t('正在加载') })))
   let initialBootstrap = null
   try { initialBootstrap = await api('GET', '/admin/api/bootstrap') } catch { initialBootstrap = null }

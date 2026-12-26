@@ -5,7 +5,10 @@ import { loc } from './localized.js'
 import { mcpJsonErrorText, parseMcpJsonDetailed } from './mcp-json.js'
 import { full } from './format.js'
 import { openAssetProfilesDialog } from './asset-profiles.js'
+import { MCP_PRESETS } from './presets.js'
 import { badge, busy, button, callout, cardGrid, checkboxCard, confirmAction, empty, extensionNavTabs, field, h, icon, openDialog, pageHead, panel, pill, readOnlyBanner, resourceCard, searchBox, select, setFieldError, timeCell, toast } from './ui.js'
+
+export { MCP_PRESETS }
 
 const MCP_ID = /^[A-Za-z0-9_-]{1,32}$/
 
@@ -16,51 +19,6 @@ const DISTRIBUTION = {
 }
 
 const TRANSPORT_LABEL = { 'streamable-http': 'Streamable HTTP', stdio: 'Stdio' }
-
-export const MCP_PRESETS = [
-  {
-    id: 'context7',
-    title: 'Context7',
-    description: { zh: '实时获取最新开源库与框架官方文档', en: 'Fetch up-to-date library and framework documentation' },
-    config: { transport: 'streamable-http', url: 'https://mcp.context7.com/mcp' },
-  },
-  {
-    id: 'github',
-    title: 'GitHub MCP',
-    description: { zh: '查询仓库、Issue、PR 与代码评审', en: 'Access GitHub repositories, issues, and pull requests' },
-    config: { transport: 'streamable-http', url: 'https://api.githubcopilot.com/mcp/', headers: { Authorization: 'Bearer <YOUR_GITHUB_PAT>' } },
-  },
-  {
-    id: 'playwright',
-    title: 'Playwright',
-    description: { zh: '浏览器自动化、页面调试与截图验证', en: 'Browser automation, inspection, and screenshots' },
-    config: { transport: 'stdio', command: 'npx', args: ['-y', '@playwright/mcp@0.0.86'] },
-  },
-  {
-    id: 'filesystem',
-    title: 'Filesystem',
-    description: { zh: '安全读写指定本地目录的文件', en: 'Read and edit files inside allowed local directories' },
-    config: { transport: 'stdio', command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem@2.4.1', '.'] },
-  },
-  {
-    id: 'fetch',
-    title: 'Fetch',
-    description: { zh: '抓取网页并转换为 Markdown 供模型阅读', en: 'Fetch web pages and convert them to Markdown' },
-    config: { transport: 'stdio', command: 'uvx', args: ['mcp-server-fetch==2026.11.27'] },
-  },
-  {
-    id: 'postgres',
-    title: 'PostgreSQL',
-    description: { zh: '只读查询数据库表结构与业务数据', en: 'Read-only schema inspection and SQL queries' },
-    config: { transport: 'stdio', command: 'npx', args: ['-y', '@modelcontextprotocol/server-postgres@0.6.2', 'postgres://user:pass@host:5432/db'] },
-  },
-  {
-    id: 'sequential-thinking',
-    title: 'Sequential Thinking',
-    description: { zh: '结构化分步推理与复杂问题拆解', en: 'Structured step-by-step reasoning and decomposition' },
-    config: { transport: 'stdio', command: 'npx', args: ['-y', '@modelcontextprotocol/server-sequential-thinking@2.2.0'] },
-  },
-]
 
 function endpointSummary(config) {
   if (config.transport === 'streamable-http') return config.url ?? ''
@@ -401,8 +359,8 @@ function mcpDialog(ctx, { item, preset, pasted, pastedUnsupported = false, exist
     envText: kvToText(srcConfig.env),
     cwd: srcConfig.cwd ?? '',
     enabled: srcConfig.enabled !== false,
-    proxy: item?.proxy === true,
-    identityHeaders: (item?.identityHeaders ?? []).map(rule => ({
+    proxy: item !== undefined ? item.proxy === true : (preset?.proxy === true && ctx.me?.gateway === 'direct'),
+    identityHeaders: (item?.identityHeaders ?? preset?.identityHeaders ?? []).map(rule => ({
       header: rule.header ?? '',
       value: rule.value ?? '',
       required: rule.required === true,

@@ -429,3 +429,72 @@ export function addReasoningLevel(efforts) {
   if (!level) return Object.fromEntries(entries)
   return Object.fromEntries([...entries, [level, level === 'off' ? null : level]])
 }
+
+export const MCP_PRESETS = [
+  {
+    id: 'context7',
+    title: 'Context7',
+    description: { zh: '实时获取最新开源库与框架官方文档', en: 'Fetch up-to-date library and framework documentation' },
+    config: { transport: 'streamable-http', url: 'https://mcp.context7.com/mcp' },
+  },
+  {
+    id: 'github',
+    title: 'GitHub MCP',
+    description: { zh: '查询仓库、Issue、PR 与代码评审', en: 'Access GitHub repositories, issues, and pull requests' },
+    config: { transport: 'streamable-http', url: 'https://api.githubcopilot.com/mcp/', headers: { Authorization: 'Bearer <YOUR_GITHUB_PAT>' } },
+  },
+  {
+    id: 'ragflow',
+    title: 'RAGFlow',
+    description: { zh: '连接企业私有 RAGFlow 知识检索 MCP 服务，自动透传防篡改员工身份头', en: 'Connect private RAGFlow knowledge MCP server with tamper-proof user identity headers' },
+    proxy: true,
+    identityHeaders: [
+      { header: 'X-DSMatrix-User-Id', value: '{{user.id}}', required: true },
+      { header: 'X-DSMatrix-User-Email', value: '{{user.email}}', required: false },
+      { header: 'X-DSMatrix-Department', value: '{{user.department}}', required: false },
+    ],
+    config: { transport: 'streamable-http', url: 'https://ragflow.example.com/mcp', headers: { Authorization: 'Bearer <YOUR_RAGFLOW_API_KEY>' } },
+  },
+  {
+    id: 'dify',
+    title: 'Dify Knowledge',
+    description: { zh: '连接企业私有 Dify 知识库与工作流 MCP 服务，自动透传防篡改员工身份头', en: 'Connect private Dify knowledge/workflow MCP server with tamper-proof user identity headers' },
+    proxy: true,
+    identityHeaders: [
+      { header: 'X-DSMatrix-User-Id', value: '{{user.id}}', required: true },
+      { header: 'X-DSMatrix-User-Email', value: '{{user.email}}', required: false },
+      { header: 'X-DSMatrix-Department', value: '{{user.department}}', required: false },
+    ],
+    config: { transport: 'streamable-http', url: 'https://dify.example.com/mcp', headers: { Authorization: 'Bearer <YOUR_DIFY_API_KEY>' } },
+  },
+  {
+    id: 'playwright',
+    title: 'Playwright',
+    description: { zh: '浏览器自动化、页面调试与截图验证', en: 'Browser automation, inspection, and screenshots' },
+    config: { transport: 'stdio', command: 'npx', args: ['-y', '@playwright/mcp@0.0.86'] },
+  },
+  {
+    id: 'filesystem',
+    title: 'Filesystem',
+    description: { zh: '安全读写指定本地目录的文件', en: 'Read and edit files inside allowed local directories' },
+    config: { transport: 'stdio', command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem@2.4.1', '.'] },
+  },
+  {
+    id: 'fetch',
+    title: 'Fetch',
+    description: { zh: '抓取网页并转换为 Markdown 供模型阅读', en: 'Fetch web pages and convert them to Markdown' },
+    config: { transport: 'stdio', command: 'uvx', args: ['mcp-server-fetch==2026.11.27'] },
+  },
+  {
+    id: 'postgres',
+    title: 'PostgreSQL',
+    description: { zh: '只读查询数据库表结构与业务数据', en: 'Read-only schema inspection and SQL queries' },
+    config: { transport: 'stdio', command: 'npx', args: ['-y', '@modelcontextprotocol/server-postgres@0.6.2', 'postgres://user:pass@host:5432/db'] },
+  },
+  {
+    id: 'sequential-thinking',
+    title: 'Sequential Thinking',
+    description: { zh: '结构化分步推理与复杂问题拆解', en: 'Structured step-by-step reasoning and decomposition' },
+    config: { transport: 'stdio', command: 'npx', args: ['-y', '@modelcontextprotocol/server-sequential-thinking@2.2.0'] },
+  },
+]

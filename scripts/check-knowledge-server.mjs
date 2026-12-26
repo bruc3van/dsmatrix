@@ -10,6 +10,7 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { deflateRawSync } from 'node:zlib'
 import { API, PROTOCOL_HEADER, PROTOCOL_VERSION, verifyDocument } from '@dsmatrix/protocol'
 import { createApp } from '../apps/server/src/app.ts'
 import { verifyAudit } from '../apps/server/src/audit.ts'
@@ -1475,6 +1476,218 @@ try {
     assert.equal(isSafeDirectOpenExtension('script.command'), false)
     assert.equal(isSafeDirectOpenExtension('macro.docm'), false)
     assert.equal(isSafeDirectOpenExtension('xss.svg'), false)
+
+    // 2.9 Incremental /changes pagination, folder tombstones, OpenXML extraction, and ACL-scoped FTS search
+    function makeZip(entries) {
+      const localParts = []
+      const centralParts = []
+      let offset = 0
+      for (const [name, content] of entries) {
+        const nameBuf = Buffer.from(name, 'utf8')
+        const rawBuf = Buffer.from(content, 'utf8')
+        const deflated = deflateRawSync(rawBuf)
+        const local = Buffer.alloc(30)
+        local.writeUInt32LE(0x04034b50, 0)
+        local.writeUInt16LE(20, 4)
+        local.writeUInt16LE(0, 6)
+        local.writeUInt16LE(8, 8)
+        local.writeUInt32LE(deflated.length, 18)
+        local.writeUInt32LE(rawBuf.length, 22)
+        local.writeUInt16LE(nameBuf.length, 26)
+        local.writeUInt16LE(0, 28)
+        localParts.push(local, nameBuf, deflated)
+
+        const central = Buffer.alloc(46)
+        central.writeUInt32LE(0x02014b50, 0)
+        central.writeUInt16LE(20, 4)
+        central.writeUInt16LE(20, 6)
+        central.writeUInt16LE(0, 8)
+        central.writeUInt16LE(8, 10)
+        central.writeUInt32LE(deflated.length, 20)
+        central.writeUInt32LE(rawBuf.length, 24)
+        central.writeUInt16LE(nameBuf.length, 28)
+        central.writeUInt16LE(0, 30)
+        central.writeUInt16LE(0, 32)
+        central.writeUInt32LE(offset, 42)
+        centralParts.push(central, nameBuf)
+        offset += local.length + nameBuf.length + deflated.length
+      }
+      const centralBuf = Buffer.concat(centralParts)
+      const eocd = Buffer.alloc(22)
+      eocd.writeUInt32LE(0x06054b50, 0)
+      eocd.writeUInt16LE(entries.length, 8)
+      eocd.writeUInt16LE(entries.length, 10)
+      eocd.writeUInt32LE(centralBuf.length, 12)
+      eocd.writeUInt32LE(offset, 16)
+      eocd.writeUInt16LE(0, 20)
+      return Buffer.concat([...localParts, centralBuf, eocd])
+    }
+
+    const searchSpace = (await adminCall('POST', '/admin/api/kb/spaces', {
+      name: 'Searchable Optional Space',
+      slug: 'searchable-optional',
+      syncPolicy: 'optional',
+    })).body
+    assert.equal((await adminCall('PUT', `/admin/api/kb/spaces/${searchSpace.id}/permissions`, {
+      permissions: [
+        { targetType: 'user', targetId: projMgr.id, permission: 'manage' },
+        { targetType: 'user', targetId: projMember.id, permission: 'read' },
+      ],
+    })).status, 200)
+
+    assert.equal((await fetch(base + `${API.knowledgeSpaces}/${searchSpace.id}/folders`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + projMgrToken, 'content-type': 'application/json' },
+      body: JSON.stringify({ path: 'handbook/alpha' }),
+    })).status, 201)
+
+    const uploadKb = async (relPath, title, body) => {
+      const res = await fetch(base + `${API.knowledgeSpaces}/${searchSpace.id}/documents`, {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer ' + projMgrToken,
+          'content-type': 'application/octet-stream',
+          'X-KB-Rel-Path': encodeURIComponent(relPath),
+          'X-KB-Title': encodeURIComponent(title),
+        },
+        body,
+      })
+      assert.equal(res.status, 201, `upload ${relPath} failed: ${res.status}`)
+      return res.json()
+    }
+
+    const docMd = await uploadKb(
+      'handbook/alpha/onboarding.md',
+      '新员工入职手册',
+      Buffer.from('# 入职指南\n\n报销流程审批与企业差旅规范：QuantumLedgerOnboardingToken'),
+    )
+    const docDocx = await uploadKb(
+      'handbook/alpha/policy.docx',
+      '差旅政策',
+      makeZip([['word/document.xml', '<w:document><w:body><w:p><w:r><w:t>季度差旅补贴 DocxUniqueKeyword &amp; 报销标准</w:t></w:r></w:p></w:body></w:document>']]),
+    )
+    const docXlsx = await uploadKb(
+      'handbook/budget.xlsx',
+      '年度预算表',
+      makeZip([['xl/sharedStrings.xml', '<sst><si><t>XlsxBudgetKeyword 研发经费核算</t></si></sst>']]),
+    )
+    const docPptx = await uploadKb(
+      'handbook/roadmap.pptx',
+      '季度路线图',
+      makeZip([['ppt/slides/slide1.xml', '<p:sld><a:t>PptxRoadmapKeyword 产品架构演进</a:t></p:sld>']]),
+    )
+
+    // Initial paginated /changes?sinceRevision=0&limit=2
+    const page1Res = await fetch(base + `${API.knowledgeSpaces}/${searchSpace.id}/changes?sinceRevision=0&limit=2`, {
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })
+    assert.equal(page1Res.status, 200)
+    const page1 = await page1Res.json()
+    assert.equal(page1.incremental, false)
+    assert.equal(page1.documents.length, 2)
+    assert.equal(page1.hasMore, true)
+    assert.ok(typeof page1.nextCursor === 'string' && page1.nextCursor.length > 0)
+    assert.ok(page1.folders.includes('handbook/alpha'))
+
+    const page2Res = await fetch(base + `${API.knowledgeSpaces}/${searchSpace.id}/changes?sinceRevision=0&limit=2&cursor=${encodeURIComponent(page1.nextCursor)}`, {
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })
+    assert.equal(page2Res.status, 200)
+    const page2 = await page2Res.json()
+    assert.equal(page2.documents.length, 2)
+    assert.equal(page2.hasMore, false)
+    assert.equal(page2.nextCursor, null)
+    const initialRev = page2.manifestRevision
+    assert.ok(initialRev >= 4)
+
+    // Incremental /changes with no changes returns empty
+    const noChange = await (await fetch(base + `${API.knowledgeSpaces}/${searchSpace.id}/changes?sinceRevision=${initialRev}`, {
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })).json()
+    assert.equal(noChange.incremental, true)
+    assert.equal(noChange.documents.length, 0)
+    assert.equal(noChange.deletedDocumentIds.length, 0)
+
+    // Delete docPptx + create & delete folder -> incremental /changes surfaces tombstones
+    assert.equal((await fetch(base + `${API.knowledgeSpaces}/${searchSpace.id}/documents/${docPptx.id}`, {
+      method: 'DELETE',
+      headers: { authorization: 'Bearer ' + projMgrToken },
+    })).status, 200)
+    assert.equal((await fetch(base + `${API.knowledgeSpaces}/${searchSpace.id}/folders`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + projMgrToken, 'content-type': 'application/json' },
+      body: JSON.stringify({ path: 'temp-folder' }),
+    })).status, 201)
+    assert.equal((await fetch(base + `${API.knowledgeSpaces}/${searchSpace.id}/folders?path=temp-folder`, {
+      method: 'DELETE',
+      headers: { authorization: 'Bearer ' + projMgrToken },
+    })).status, 200)
+    assert.equal((await fetch(base + `${API.knowledgeSpaces}/${searchSpace.id}/folders`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + projMgrToken, 'content-type': 'application/json' },
+      body: JSON.stringify({ path: 'new-folder' }),
+    })).status, 201)
+
+    const deltaRes = await fetch(base + `${API.knowledgeSpaces}/${searchSpace.id}/changes?sinceRevision=${initialRev}`, {
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })
+    assert.equal(deltaRes.status, 200)
+    const delta = await deltaRes.json()
+    assert.equal(delta.incremental, true)
+    assert.ok(delta.manifestRevision > initialRev)
+    assert.ok(delta.deletedDocumentIds.includes(docPptx.id), 'incremental changes must include deleted document tombstone')
+    assert.ok(delta.folders?.includes('new-folder'), 'incremental changes must include created folder')
+    assert.ok(delta.deletedFolders?.includes('temp-folder'), 'incremental changes must include deleted folder tombstone')
+
+    // Full-text + CJK + OpenXML search across unsubscribed optional space (projMember has not subscribed)
+    const searchEn = await (await fetch(base + `${API.knowledgeSearch}?q=${encodeURIComponent('QuantumLedgerOnboardingToken')}`, {
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })).json()
+    assert.equal(searchEn.results.length, 1)
+    assert.equal(searchEn.results[0].documentId, docMd.id)
+    assert.equal(searchEn.results[0].synced, false, 'unsubscribed optional space must report synced=false')
+    assert.ok(searchEn.results[0].snippet.includes('QuantumLedgerOnboardingToken'))
+
+    // On-demand blob download works for unsubscribed optional space hits
+    const onDemandBlob = await fetch(base + `${API.knowledgeBlobs}/${searchEn.results[0].sha256}`, {
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })
+    assert.equal(onDemandBlob.status, 200)
+    assert.ok((await onDemandBlob.text()).includes('QuantumLedgerOnboardingToken'))
+
+    // CJK substring search + Office OpenXML body search (.docx & .xlsx)
+    const searchCjk = await (await fetch(base + `${API.knowledgeSearch}?q=${encodeURIComponent('企业差旅规范')}`, {
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })).json()
+    assert.ok(searchCjk.results.some(hit => hit.documentId === docMd.id), 'CJK body substring search must match')
+
+    const searchDocx = await (await fetch(base + `${API.knowledgeSearch}?q=${encodeURIComponent('DocxUniqueKeyword')}`, {
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })).json()
+    assert.ok(searchDocx.results.some(hit => hit.documentId === docDocx.id), '.docx body text must be indexed')
+
+    const searchXlsx = await (await fetch(base + `${API.knowledgeSearch}?q=${encodeURIComponent('XlsxBudgetKeyword')}`, {
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })).json()
+    assert.ok(searchXlsx.results.some(hit => hit.documentId === docXlsx.id), '.xlsx sharedStrings text must be indexed')
+
+    // Deleted .pptx document must not appear in search results
+    const searchDeleted = await (await fetch(base + `${API.knowledgeSearch}?q=${encodeURIComponent('PptxRoadmapKeyword')}`, {
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })).json()
+    assert.equal(searchDeleted.results.length, 0, 'deleted document must be removed from search index')
+
+    // pathPrefix filter scopes results
+    const searchScoped = await (await fetch(base + `${API.knowledgeSearch}?q=${encodeURIComponent('XlsxBudgetKeyword')}&spaceId=${searchSpace.id}&pathPrefix=${encodeURIComponent('handbook/alpha')}`, {
+      headers: { authorization: 'Bearer ' + projMemberToken },
+    })).json()
+    assert.equal(searchScoped.results.length, 0, 'pathPrefix must exclude documents outside prefix')
+
+    // ACL isolation: outsider without space access gets zero hits
+    const searchOutsider = await (await fetch(base + `${API.knowledgeSearch}?q=${encodeURIComponent('QuantumLedgerOnboardingToken')}`, {
+      headers: { authorization: 'Bearer ' + projOutsiderToken },
+    })).json()
+    assert.equal(searchOutsider.results.length, 0, 'unauthorized user must receive zero search hits')
 
     assert.equal((await verifyAudit(db, tenantId)).ok, true)
   } finally {

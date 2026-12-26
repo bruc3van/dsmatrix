@@ -10,11 +10,12 @@ import { mkdir, open, readdir, rename, rm, stat, statfs } from 'node:fs/promises
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { extname, join, resolve, sep } from 'node:path'
 import { pipeline } from 'node:stream/promises'
-import { KB_SLUG, KB_SPACE_TYPES, normalizeFolderPrefix as normalizeProtocolFolderPrefix, type KbSpaceType, type KnowledgeLibraryEntry, type KnowledgeLibraryRef, type KnowledgeManifestEntry, type KnowledgeManifestResponse, type KnowledgeSpaceSummary, type KnowledgeSubmissionItem, type ManagedKnowledgeSpace } from '@dsmatrix/protocol'
+import { KB_SLUG, KB_SPACE_TYPES, normalizeFolderPrefix as normalizeProtocolFolderPrefix, type KbSpaceType, type KnowledgeLibraryEntry, type KnowledgeLibraryRef, type KnowledgeManifestEntry, type KnowledgeManifestResponse, type KnowledgeSearchHit, type KnowledgeSearchResponse, type KnowledgeSpaceChangesResponse, type KnowledgeSpaceSummary, type KnowledgeSubmissionItem, type ManagedKnowledgeSpace } from '@dsmatrix/protocol'
 import type { ServerConfig } from './config.ts'
 import { newId, randomToken, sha256, type Sealer } from './crypto.ts'
-import type { Db, Param } from './db.ts'
+import { deleteKbDocumentSearch, searchKbDocuments, upsertKbDocumentSearch, type Db, type Param } from './db.ts'
 import { HttpError, parseSingleRange, type ParsedRange } from './http.ts'
+import { extractSearchableText } from './kb-text-extract.ts'
 
 export { parseSingleRange, type ParsedRange }
 import type { Store, User } from './store.ts'
@@ -820,23 +821,27 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     }
   }
 
-  async function recomputeSpaceManifest(tx: Db, spaceId: string, now: number): Promise<{ revision: number; hash: string }> {
+  async function nextSpaceRevision(tx: Db, spaceId: string): Promise<number> {
+    const space = await tx.get<{ manifest_revision: number }>(
+      'SELECT manifest_revision FROM kb_spaces WHERE tenant_id = $1 AND id = $2',
+      [tenantId, spaceId],
+    )
+    return Number(space?.manifest_revision ?? 1) + 1
+  }
+
+  async function recomputeSpaceManifest(tx: Db, spaceId: string, now: number, fixedRevision?: number): Promise<{ revision: number; hash: string }> {
     const [docs, folderRows] = await Promise.all([
       tx.all<{ id: string; rel_path: string; rel_path_lower: string; current_version: number; sha256: string; size_bytes: number; title: string; tags: string; summary: string | null }>(
         'SELECT id, rel_path, rel_path_lower, current_version, sha256, size_bytes, title, tags, summary FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
         [tenantId, spaceId],
       ),
       tx.all<{ path: string }>(
-        'SELECT path FROM kb_folders WHERE tenant_id = $1 AND space_id = $2',
+        'SELECT path FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
         [tenantId, spaceId],
       ),
     ])
     const hash = computeManifestHash(docs, folderRows.map(row => row.path))
-    const space = await tx.get<{ manifest_revision: number }>(
-      'SELECT manifest_revision FROM kb_spaces WHERE tenant_id = $1 AND id = $2',
-      [tenantId, spaceId],
-    )
-    const revision = Number(space?.manifest_revision ?? 1) + 1
+    const revision = fixedRevision ?? await nextSpaceRevision(tx, spaceId)
     await tx.run(
       'UPDATE kb_spaces SET manifest_revision = $1, manifest_hash = $2, updated_at = $3 WHERE tenant_id = $4 AND id = $5',
       [revision, hash, now, tenantId, spaceId],
@@ -1302,7 +1307,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         ? Promise.resolve(new Map([...suppliedProfileIds].map(id => [id, ['']])))
         : suppliedProfileIds !== undefined ? Promise.resolve(suppliedProfileIds) : profileKnowledgeForUser(person),
       includeDocuments
-        ? db.all<{ space_id: string; path: string; path_lower: string }>('SELECT space_id, path, path_lower FROM kb_folders WHERE tenant_id = $1', [tenantId])
+        ? db.all<{ space_id: string; path: string; path_lower: string }>('SELECT space_id, path, path_lower FROM kb_folders WHERE tenant_id = $1 AND deleted_at IS NULL', [tenantId])
         : Promise.resolve([]),
     ])
     const deptSet = new Set(chain)
@@ -1674,7 +1679,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
           [tenantId, ...slice],
         ),
         db.all<{ space_id: string; path: string }>(
-          `SELECT space_id, path FROM kb_folders WHERE tenant_id = $1 AND space_id IN (${placeholders})`,
+          `SELECT space_id, path FROM kb_folders WHERE tenant_id = $1 AND deleted_at IS NULL AND space_id IN (${placeholders})`,
           [tenantId, ...slice],
         ),
       ])
@@ -2134,7 +2139,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     return roles
   }
 
-  async function ensureFoldersInTx(tx: Db, spaceId: string, rawPath: string, actorId: string, now: number): Promise<string> {
+  async function ensureFoldersInTx(tx: Db, spaceId: string, rawPath: string, actorId: string, now: number, changeRevision = 1): Promise<string> {
     const clean = normalizeFolderPrefix(rawPath)
     if (clean === '') return ''
     const parts = clean.split('/')
@@ -2142,14 +2147,19 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     for (const seg of parts) {
       acc = acc === '' ? seg : acc + '/' + seg
       const lower = acc.toLowerCase()
-      const existing = await tx.get<{ id: string }>(
-        'SELECT id FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND path_lower = $3',
+      const existing = await tx.get<{ id: string; deleted_at: number | null }>(
+        'SELECT id, deleted_at FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND path_lower = $3',
         [tenantId, spaceId, lower],
       )
       if (existing === undefined) {
         await tx.run(
-          'INSERT INTO kb_folders (id, tenant_id, space_id, path, path_lower, created_by, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $7)',
-          [newId('kbf'), tenantId, spaceId, acc, lower, actorId, now],
+          'INSERT INTO kb_folders (id, tenant_id, space_id, path, path_lower, created_by, created_at, updated_at, change_revision, deleted_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, NULL)',
+          [newId('kbf'), tenantId, spaceId, acc, lower, actorId, now, changeRevision],
+        )
+      } else if (existing.deleted_at !== null) {
+        await tx.run(
+          'UPDATE kb_folders SET path = $1, deleted_at = NULL, change_revision = $2, updated_at = $3 WHERE tenant_id = $4 AND id = $5',
+          [acc, changeRevision, now, tenantId, existing.id],
         )
       }
     }
@@ -2344,7 +2354,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
             throw new HttpError(403, 'kb_target_not_space_member', 'folder sharers must already belong to this knowledge space')
           }
         }
-        await ensureFoldersInTx(tx, spaceId, folderPath, actorId, now)
+        const nextRev = await nextSpaceRevision(tx, spaceId)
+        await ensureFoldersInTx(tx, spaceId, folderPath, actorId, now, nextRev)
         await tx.run(
           'DELETE FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2 AND path_prefix_lower = $3',
           [tenantId, spaceId, folderLower],
@@ -2355,7 +2366,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
             [newId('kbp'), tenantId, spaceId, rule.targetType, rule.targetId, rule.permission, folderPath, folderLower, actorId, now],
           )
         }
-        await recomputeSpaceManifest(tx, spaceId, now)
+        await recomputeSpaceManifest(tx, spaceId, now, nextRev)
         await store.bumpConfigAndKbRevision(tx)
         return
       }
@@ -2544,12 +2555,13 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       await assertSpaceActiveForWrite(tx, spaceId)
       await assertFolderAncestorsNoFileCollision(tx, spaceId, clean)
       const already = await tx.get<{ id: string }>(
-        'SELECT id FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND path_lower = $3',
+        'SELECT id FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND path_lower = $3 AND deleted_at IS NULL',
         [tenantId, spaceId, clean.toLowerCase()],
       )
-      await ensureFoldersInTx(tx, spaceId, clean, actorId, now)
+      const nextRev = already === undefined ? await nextSpaceRevision(tx, spaceId) : undefined
+      await ensureFoldersInTx(tx, spaceId, clean, actorId, now, nextRev ?? 1)
       if (already === undefined) {
-        await recomputeSpaceManifest(tx, spaceId, now)
+        await recomputeSpaceManifest(tx, spaceId, now, nextRev)
         await store.bumpConfigAndKbRevision(tx)
       }
       return { path: clean, created: already === undefined }
@@ -2576,7 +2588,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
           [tenantId, spaceId],
         ),
         tx.all<KbFolderRow>(
-          'SELECT * FROM kb_folders WHERE tenant_id = $1 AND space_id = $2',
+          'SELECT * FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
           [tenantId, spaceId],
         ),
       ])
@@ -2588,14 +2600,19 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       if (matchedDocs.length > 0 && options?.recursive !== true) {
         throw new HttpError(409, 'kb_folder_not_empty', `folder still contains ${matchedDocs.length} document(s)`)
       }
+      const nextRev = await nextSpaceRevision(tx, spaceId)
       for (const doc of matchedDocs) {
         await tx.run(
-          'UPDATE kb_documents SET deleted_at = $1, deleted_flag_key = $2, updated_at = $1 WHERE tenant_id = $3 AND id = $4',
-          [now, doc.id, tenantId, doc.id],
+          'UPDATE kb_documents SET deleted_at = $1, deleted_flag_key = $2, updated_at = $1, change_revision = $3 WHERE tenant_id = $4 AND id = $5',
+          [now, doc.id, nextRev, tenantId, doc.id],
         )
+        await deleteKbDocumentSearch(tx, tenantId, doc.id)
       }
       for (const folder of matchedFolders) {
-        await tx.run('DELETE FROM kb_folders WHERE tenant_id = $1 AND id = $2', [tenantId, folder.id])
+        await tx.run(
+          'UPDATE kb_folders SET deleted_at = $1, change_revision = $2, updated_at = $1 WHERE tenant_id = $3 AND id = $4',
+          [now, nextRev, tenantId, folder.id],
+        )
       }
       const perms = await tx.all<KbPermissionRow>(
         "SELECT * FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2 AND path_prefix_lower <> ''",
@@ -2605,7 +2622,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       for (const rule of removedPerms) {
         await tx.run('DELETE FROM kb_permissions WHERE tenant_id = $1 AND id = $2', [tenantId, rule.id])
       }
-      await recomputeSpaceManifest(tx, spaceId, now)
+      await recomputeSpaceManifest(tx, spaceId, now, nextRev)
       await store.bumpConfigAndKbRevision(tx)
       return {
         path: clean,
@@ -2635,7 +2652,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
           [tenantId, spaceId],
         ),
         tx.all<KbFolderRow>(
-          'SELECT * FROM kb_folders WHERE tenant_id = $1 AND space_id = $2',
+          'SELECT * FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
           [tenantId, spaceId],
         ),
       ])
@@ -2651,22 +2668,41 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       if (folders.some(folder => !sourceFolders.includes(folder) && (folder.path_lower === destinationLower || folder.path_lower.startsWith(destinationLower + '/')))) {
         throw new HttpError(409, 'kb_path_conflict', 'destination folder already exists')
       }
+      const nextRev = await nextSpaceRevision(tx, spaceId)
       const renamePath = (path: string): string => path.slice(fromPrefix.length) === '' ? toPrefix : toPrefix + path.slice(fromPrefix.length)
       for (const doc of sourceDocs) {
         const nextPath = normalizeRelPath(renamePath(doc.rel_path)).relPath
         const nextLower = nextPath.toLowerCase()
         await assertNoPathCollision(tx, spaceId, nextLower, doc.id)
-        await tx.run('UPDATE kb_documents SET rel_path = $1, rel_path_lower = $2, updated_at = $3 WHERE tenant_id = $4 AND id = $5', [nextPath, nextLower, now, tenantId, doc.id])
+        await tx.run('UPDATE kb_documents SET rel_path = $1, rel_path_lower = $2, updated_at = $3, change_revision = $4 WHERE tenant_id = $5 AND id = $6', [nextPath, nextLower, now, nextRev, tenantId, doc.id])
+        const prevSearch = await tx.get<{ body_text: string }>(
+          'SELECT body_text FROM kb_document_search WHERE tenant_id = $1 AND document_id = $2',
+          [tenantId, doc.id],
+        )
+        await upsertKbDocumentSearch(tx, {
+          tenantId,
+          documentId: doc.id,
+          spaceId,
+          relPath: nextPath,
+          title: doc.title,
+          tagsText: parseTags(doc.tags).join(' '),
+          summaryText: doc.summary ?? '',
+          bodyText: prevSearch?.body_text ?? '',
+          updatedAt: now,
+        })
       }
       for (const folder of sourceFolders) {
-        await tx.run('DELETE FROM kb_folders WHERE tenant_id = $1 AND id = $2', [tenantId, folder.id])
+        await tx.run(
+          'UPDATE kb_folders SET deleted_at = $1, change_revision = $2, updated_at = $1 WHERE tenant_id = $3 AND id = $4',
+          [now, nextRev, tenantId, folder.id],
+        )
       }
       if (sourceFolders.length > 0) {
         for (const folder of sourceFolders) {
-          await ensureFoldersInTx(tx, spaceId, renamePath(folder.path), actorId, now)
+          await ensureFoldersInTx(tx, spaceId, renamePath(folder.path), actorId, now, nextRev)
         }
       } else {
-        await ensureFoldersInTx(tx, spaceId, toPrefix, actorId, now)
+        await ensureFoldersInTx(tx, spaceId, toPrefix, actorId, now, nextRev)
       }
       const permissions = await tx.all<KbPermissionRow>('SELECT * FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2', [tenantId, spaceId])
       const movedRules = permissions.filter(rule => matchPathPrefix(rule.path_prefix_lower ?? '', fromPrefix.toLowerCase()))
@@ -2720,7 +2756,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         await tx.run('INSERT INTO profile_versions (tenant_id, profile_id, version, spec, note, created_by, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)', [tenantId, profile.id, version, JSON.stringify({ ...spec, knowledgeLibrary: nextEntries }), 'knowledge folder renamed', actorId, now])
         updatedProfiles += 1
       }
-      await recomputeSpaceManifest(tx, spaceId, now)
+      await recomputeSpaceManifest(tx, spaceId, now, nextRev)
       await store.bumpConfigAndKbRevision(tx)
       return { fromPrefix, toPrefix, movedDocuments: sourceDocs.length, updatedRules: movedRules.length, updatedProfiles }
     }, { isolation: 'read_committed' })
@@ -2875,6 +2911,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       summary?: string | null
       changeNote?: string | null
       expectedVersion?: number
+      bodyText?: string
+      changeRevision?: number
       actorId: string
       now: number
     },
@@ -2887,6 +2925,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       "SELECT * FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND rel_path_lower = $3 AND deleted_flag_key = 'active'",
       [tenantId, input.spaceId, input.relPathLower],
     )
+    const nextRev = input.changeRevision ?? await nextSpaceRevision(tx, input.spaceId)
     if (existing !== undefined) {
       if (input.expectedVersion !== undefined && Number(existing.current_version) !== input.expectedVersion) {
         throw new HttpError(409, 'kb_version_conflict', 'document version conflict', { currentVersion: Number(existing.current_version) })
@@ -2906,17 +2945,28 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       const summary = input.summary !== undefined ? input.summary : existing.summary
       await tx.run(
         `UPDATE kb_documents
-         SET rel_path = $1, title = $2, mime_type = $3, sha256 = $4, size_bytes = $5, current_version = $6, tags = $7, summary = $8, updated_by = $9, updated_at = $10
-         WHERE tenant_id = $11 AND id = $12`,
-        [input.relPath, input.title, input.mimeType, input.digest, input.sizeBytes, nextVersion, tagsJson, summary, input.actorId, input.now, tenantId, existing.id],
+         SET rel_path = $1, title = $2, mime_type = $3, sha256 = $4, size_bytes = $5, current_version = $6, tags = $7, summary = $8, updated_by = $9, updated_at = $10, change_revision = $11
+         WHERE tenant_id = $12 AND id = $13`,
+        [input.relPath, input.title, input.mimeType, input.digest, input.sizeBytes, nextVersion, tagsJson, summary, input.actorId, input.now, nextRev, tenantId, existing.id],
       )
       await tx.run(
         `INSERT INTO kb_document_versions (tenant_id, document_id, version, sha256, size_bytes, mime_type, change_note, created_by, created_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
         [tenantId, existing.id, nextVersion, input.digest, input.sizeBytes, input.mimeType, input.changeNote ?? null, input.actorId, input.now],
       )
+      await upsertKbDocumentSearch(tx, {
+        tenantId,
+        documentId: existing.id,
+        spaceId: input.spaceId,
+        relPath: input.relPath,
+        title: input.title,
+        tagsText: parseTags(tagsJson).join(' '),
+        summaryText: summary ?? '',
+        bodyText: input.bodyText ?? '',
+        updatedAt: input.now,
+      })
       await pruneVersions(tx, existing.id)
-      await recomputeSpaceManifest(tx, input.spaceId, input.now)
+      await recomputeSpaceManifest(tx, input.spaceId, input.now, nextRev)
       const doc = await tx.get<KbDocumentRow>('SELECT * FROM kb_documents WHERE tenant_id = $1 AND id = $2', [tenantId, existing.id])
       if (doc === undefined) throw new Error('failed to load updated document')
       return { document: doc, created: false }
@@ -2944,16 +2994,27 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     const id = newId('kbd')
     const tagsJson = JSON.stringify(input.tags ?? [])
     await tx.run(
-      `INSERT INTO kb_documents (id, tenant_id, space_id, rel_path, rel_path_lower, title, mime_type, sha256, size_bytes, current_version, tags, summary, created_by, updated_by, created_at, updated_at, deleted_at, deleted_flag_key)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, $10, $11, $12, $12, $13, $13, NULL, 'active')`,
-      [id, tenantId, input.spaceId, input.relPath, input.relPathLower, input.title, input.mimeType, input.digest, input.sizeBytes, tagsJson, input.summary ?? null, input.actorId, input.now],
+      `INSERT INTO kb_documents (id, tenant_id, space_id, rel_path, rel_path_lower, title, mime_type, sha256, size_bytes, current_version, tags, summary, created_by, updated_by, created_at, updated_at, deleted_at, deleted_flag_key, change_revision)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, $10, $11, $12, $12, $13, $13, NULL, 'active', $14)`,
+      [id, tenantId, input.spaceId, input.relPath, input.relPathLower, input.title, input.mimeType, input.digest, input.sizeBytes, tagsJson, input.summary ?? null, input.actorId, input.now, nextRev],
     )
     await tx.run(
       `INSERT INTO kb_document_versions (tenant_id, document_id, version, sha256, size_bytes, mime_type, change_note, created_by, created_at)
        VALUES ($1, $2, 1, $3, $4, $5, $6, $7, $8)`,
       [tenantId, id, input.digest, input.sizeBytes, input.mimeType, input.changeNote ?? null, input.actorId, input.now],
     )
-    await recomputeSpaceManifest(tx, input.spaceId, input.now)
+    await upsertKbDocumentSearch(tx, {
+      tenantId,
+      documentId: id,
+      spaceId: input.spaceId,
+      relPath: input.relPath,
+      title: input.title,
+      tagsText: (input.tags ?? []).join(' '),
+      summaryText: input.summary ?? '',
+      bodyText: input.bodyText ?? '',
+      updatedAt: input.now,
+    })
+    await recomputeSpaceManifest(tx, input.spaceId, input.now, nextRev)
     const doc = await tx.get<KbDocumentRow>('SELECT * FROM kb_documents WHERE tenant_id = $1 AND id = $2', [tenantId, id])
     if (doc === undefined) throw new Error('failed to load created document')
     return { document: doc, created: true }
@@ -2985,6 +3046,9 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     const mimeType = inferMimeType(normalized.relPath, input.mimeHint)
     const digest = input.staged !== undefined ? input.staged.sha256 : (input.digest ?? '')
     const sizeBytes = input.staged !== undefined ? input.staged.sizeBytes : (input.sizeBytes ?? 0)
+    const extractSource = input.staged !== undefined ? input.staged.tmpPath : (SHA256_RE.test(digest) ? blobPath(digest) : '')
+    // Extract text before entering the DB transaction so large/Office documents never hold row locks.
+    const bodyText = extractSource !== '' ? await extractSearchableText(extractSource, normalized.relPath) : ''
     const limits = input.staged !== undefined ? await tenantLimits() : undefined
     const now = Date.now()
     const result = await db.transaction(async (tx) => {
@@ -3002,6 +3066,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         ...(summary !== undefined ? { summary } : {}),
         changeNote,
         ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
+        bodyText,
         actorId: input.actorId,
         now,
       })
@@ -3062,12 +3127,31 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       assertNoNul(rawSummary, 'invalid_kb_summary')
       const mimeType = moved || pathCaseChanged ? inferMimeType(nextPath.relPath, existing.mime_type) : existing.mime_type
       const metadataChanged = rawTitle !== existing.title || tags !== existing.tags || rawSummary !== existing.summary
-      await tx.run(
-        `UPDATE kb_documents
-         SET rel_path = $1, rel_path_lower = $2, title = $3, mime_type = $4, tags = $5, summary = $6, updated_by = $7, updated_at = $8
-         WHERE tenant_id = $9 AND id = $10`,
-        [nextPath.relPath, nextPath.relPathLower, rawTitle, mimeType, tags, rawSummary, input.actorId, now, tenantId, existing.id],
-      )
+      const docChanged = moved || pathCaseChanged || mimeType !== existing.mime_type || metadataChanged
+      const nextRev = docChanged ? await nextSpaceRevision(tx, existing.space_id) : undefined
+      if (nextRev !== undefined) {
+        await tx.run(
+          `UPDATE kb_documents
+           SET rel_path = $1, rel_path_lower = $2, title = $3, mime_type = $4, tags = $5, summary = $6, updated_by = $7, updated_at = $8, change_revision = $9
+           WHERE tenant_id = $10 AND id = $11`,
+          [nextPath.relPath, nextPath.relPathLower, rawTitle, mimeType, tags, rawSummary, input.actorId, now, nextRev, tenantId, existing.id],
+        )
+        const prevSearch = await tx.get<{ body_text: string }>(
+          'SELECT body_text FROM kb_document_search WHERE tenant_id = $1 AND document_id = $2',
+          [tenantId, existing.id],
+        )
+        await upsertKbDocumentSearch(tx, {
+          tenantId,
+          documentId: existing.id,
+          spaceId: existing.space_id,
+          relPath: nextPath.relPath,
+          title: rawTitle,
+          tagsText: parseTags(tags).join(' '),
+          summaryText: rawSummary ?? '',
+          bodyText: prevSearch?.body_text ?? '',
+          updatedAt: now,
+        })
+      }
       let permMoved = false
       if (moved) {
         const filePerms = await tx.all<KbPermissionRow>(
@@ -3098,8 +3182,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
           }
         }
       }
-      if (moved || pathCaseChanged || mimeType !== existing.mime_type || metadataChanged || permMoved) {
-        await recomputeSpaceManifest(tx, existing.space_id, now)
+      if (docChanged || permMoved) {
+        await recomputeSpaceManifest(tx, existing.space_id, now, nextRev)
         if (permMoved) await store.bumpConfigAndKbRevision(tx)
         else await store.bumpKbRevision(tx)
         revisionBumped = true
@@ -3128,15 +3212,17 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       if (expectedVersion !== undefined && Number(existing.current_version) !== expectedVersion) {
         throw new HttpError(409, 'kb_version_conflict', 'document version conflict', { currentVersion: Number(existing.current_version) })
       }
+      const nextRev = await nextSpaceRevision(tx, existing.space_id)
       await tx.run(
-        'UPDATE kb_documents SET deleted_at = $1, deleted_flag_key = id, updated_at = $1 WHERE tenant_id = $2 AND id = $3',
-        [now, tenantId, docId],
+        'UPDATE kb_documents SET deleted_at = $1, deleted_flag_key = id, updated_at = $1, change_revision = $2 WHERE tenant_id = $3 AND id = $4',
+        [now, nextRev, tenantId, docId],
       )
+      await deleteKbDocumentSearch(tx, tenantId, docId)
       const removedPerms = await tx.run(
         'DELETE FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2 AND path_prefix_lower = $3',
         [tenantId, existing.space_id, existing.rel_path_lower],
       )
-      await recomputeSpaceManifest(tx, existing.space_id, now)
+      await recomputeSpaceManifest(tx, existing.space_id, now, nextRev)
       if (removedPerms > 0) await store.bumpConfigAndKbRevision(tx)
       else await store.bumpKbRevision(tx)
       return { document: existing, removedPerms }
@@ -3147,6 +3233,16 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
   }
 
   async function rollbackDocument(docId: string, targetVersion: number, expectedVersion: number | undefined, actorId: string): Promise<KbDocumentRow> {
+    const preDoc = await db.get<KbDocumentRow>('SELECT * FROM kb_documents WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL', [tenantId, docId])
+    const preSnapshot = preDoc === undefined
+      ? undefined
+      : await db.get<KbDocumentVersionRow>(
+          'SELECT * FROM kb_document_versions WHERE tenant_id = $1 AND document_id = $2 AND version = $3',
+          [tenantId, docId, targetVersion],
+        )
+    const bodyText = preDoc !== undefined && preSnapshot !== undefined && SHA256_RE.test(preSnapshot.sha256)
+      ? await extractSearchableText(blobPath(preSnapshot.sha256), preDoc.rel_path)
+      : ''
     const now = Date.now()
     const updated = await db.transaction(async (tx) => {
       const target = await tx.get<KbDocumentRow>('SELECT * FROM kb_documents WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL', [tenantId, docId])
@@ -3174,18 +3270,30 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         }
       }
       const nextVersion = Number(existing.current_version) + 1
+      const nextRev = await nextSpaceRevision(tx, existing.space_id)
       await tx.run(
-        'UPDATE kb_documents SET sha256 = $1, size_bytes = $2, mime_type = $3, current_version = $4, updated_by = $5, updated_at = $6 WHERE tenant_id = $7 AND id = $8',
-        [snapshot.sha256, snapshot.size_bytes, snapshot.mime_type, nextVersion, actorId, now, tenantId, docId],
+        'UPDATE kb_documents SET sha256 = $1, size_bytes = $2, mime_type = $3, current_version = $4, updated_by = $5, updated_at = $6, change_revision = $7 WHERE tenant_id = $8 AND id = $9',
+        [snapshot.sha256, snapshot.size_bytes, snapshot.mime_type, nextVersion, actorId, now, nextRev, tenantId, docId],
       )
       await tx.run(
         `INSERT INTO kb_document_versions (tenant_id, document_id, version, sha256, size_bytes, mime_type, change_note, created_by, created_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
         [tenantId, docId, nextVersion, snapshot.sha256, snapshot.size_bytes, snapshot.mime_type, `rollback to v${targetVersion}`, actorId, now],
       )
+      await upsertKbDocumentSearch(tx, {
+        tenantId,
+        documentId: docId,
+        spaceId: existing.space_id,
+        relPath: existing.rel_path,
+        title: existing.title,
+        tagsText: parseTags(existing.tags).join(' '),
+        summaryText: existing.summary ?? '',
+        bodyText,
+        updatedAt: now,
+      })
       await tx.run('UPDATE kb_blobs SET last_referenced_at = $1 WHERE tenant_id = $2 AND sha256 = $3', [now, tenantId, snapshot.sha256])
       await pruneVersions(tx, docId)
-      await recomputeSpaceManifest(tx, existing.space_id, now)
+      await recomputeSpaceManifest(tx, existing.space_id, now, nextRev)
       await store.bumpKbRevision(tx)
       const doc = await tx.get<KbDocumentRow>('SELECT * FROM kb_documents WHERE tenant_id = $1 AND id = $2', [tenantId, docId])
       if (doc === undefined) throw new Error('failed to load rolled back document')
@@ -3205,7 +3313,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       const [allDocs, folderRows] = await Promise.all([
         listDocuments(spaceId),
         db.all<{ path: string; path_lower: string }>(
-          'SELECT path, path_lower FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 ORDER BY path_lower ASC',
+          'SELECT path, path_lower FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL ORDER BY path_lower ASC',
           [tenantId, spaceId],
         ),
       ])
@@ -3470,6 +3578,13 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     const now = Date.now()
     assertNoNul(input.reviewNote, 'invalid_kb_note')
     const reviewNote = input.reviewNote !== undefined && input.reviewNote.trim() !== '' ? input.reviewNote.trim().slice(0, 1000) : null
+    let bodyText = ''
+    if (input.decision === 'approve') {
+      const preSub = await db.get<KbSubmissionRow>('SELECT * FROM kb_submissions WHERE tenant_id = $1 AND id = $2', [tenantId, input.submissionId])
+      if (preSub !== undefined && SHA256_RE.test(preSub.sha256)) {
+        bodyText = await extractSearchableText(blobPath(preSub.sha256), preSub.rel_path)
+      }
+    }
     const result = await db.transaction(async (tx) => {
       const target = await tx.get<KbSubmissionRow>('SELECT * FROM kb_submissions WHERE tenant_id = $1 AND id = $2', [tenantId, input.submissionId])
       if (target === undefined) throw new HttpError(404, 'kb_submission_not_found', 'submission not found')
@@ -3502,6 +3617,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         digest: sub.sha256,
         sizeBytes: Number(sub.size_bytes),
         changeNote: sub.note ?? 'approved submission',
+        bodyText,
         actorId: input.reviewerId,
         now,
       })
@@ -3745,6 +3861,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       const expireCutoff = now - retentionDays * DAY_MS
       let spaceRemoved = 0
       let spaceRemovedPerms = 0
+      let lastExpireRev: number | undefined
       for (;;) {
         const batch = await db.transaction(async (tx) => {
           await lockSpace(tx, tenantId, space.id)
@@ -3752,14 +3869,18 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
             `SELECT id, rel_path_lower FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL AND updated_at < $3 ORDER BY id ASC LIMIT ${String(EXPIRE_BATCH)}`,
             [tenantId, space.id, expireCutoff],
           )
-          if (expiring.length === 0) return { removed: 0, removedPerms: 0 }
+          if (expiring.length === 0) return { removed: 0, removedPerms: 0, rev: undefined as number | undefined }
+          const nextRev = lastExpireRev ?? await nextSpaceRevision(tx, space.id)
           let removed = 0
           for (const idChunk of chunkItems(expiring.map(doc => doc.id))) {
-            const placeholders = idChunk.map((_, i) => '$' + String(i + 4)).join(', ')
+            const placeholders = idChunk.map((_, i) => '$' + String(i + 5)).join(', ')
             removed += await tx.run(
-              `UPDATE kb_documents SET deleted_at = $1, deleted_flag_key = id, updated_at = $1 WHERE tenant_id = $2 AND space_id = $3 AND deleted_at IS NULL AND id IN (${placeholders})`,
-              [now, tenantId, space.id, ...idChunk],
+              `UPDATE kb_documents SET deleted_at = $1, deleted_flag_key = id, updated_at = $1, change_revision = $2 WHERE tenant_id = $3 AND space_id = $4 AND deleted_at IS NULL AND id IN (${placeholders})`,
+              [now, nextRev, tenantId, space.id, ...idChunk],
             )
+            for (const docId of idChunk) {
+              await deleteKbDocumentSearch(tx, tenantId, docId)
+            }
           }
           let removedPerms = 0
           const expiredPaths = [...new Set(expiring.map(doc => doc.rel_path_lower))]
@@ -3770,16 +3891,17 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
               [tenantId, space.id, ...pathChunk],
             )
           }
-          return { removed, removedPerms }
+          return { removed, removedPerms, rev: nextRev }
         }, { isolation: 'read_committed' })
         spaceRemoved += batch.removed
         spaceRemovedPerms += batch.removedPerms
+        if (batch.rev !== undefined) lastExpireRev = batch.rev
         if (batch.removed === 0) break
       }
       if (spaceRemoved > 0) {
         await db.transaction(async (tx) => {
           await lockSpace(tx, tenantId, space.id)
-          await recomputeSpaceManifest(tx, space.id, now)
+          await recomputeSpaceManifest(tx, space.id, now, lastExpireRev)
           if (spaceRemovedPerms > 0) await store.bumpConfigAndKbRevision(tx)
           else await store.bumpKbRevision(tx)
         }, { isolation: 'read_committed' })
@@ -3954,6 +4076,206 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     return { expiredDocs, trashedDocs, removedTmp, removedBlobs: gcDigests.length + removedOrphans }
   }
 
+  async function getSpaceChanges(
+    spaceId: string,
+    options: { sinceRevision?: number; cursor?: string; limit?: number; person?: User },
+  ): Promise<KnowledgeSpaceChangesResponse> {
+    const space = await getSpaceRow(spaceId)
+    if (space === undefined || space.archived_at !== null) throw new HttpError(404, 'kb_space_not_found', 'knowledge space not found')
+    const sinceRevision = Number.isSafeInteger(options.sinceRevision) && (options.sinceRevision ?? 0) > 0
+      ? Number(options.sinceRevision)
+      : 0
+    const cursor = typeof options.cursor === 'string' ? options.cursor.trim() : ''
+    const limit = Number.isFinite(options.limit) ? Math.max(1, Math.min(1000, Math.floor(options.limit ?? 1000))) : 1000
+    const manifestRevision = Number(space.manifest_revision)
+    const access = options.person === undefined ? undefined : await requireSpaceAccess(options.person, spaceId, 'read')
+    const prefixes = access?.readPrefixes ?? ['']
+    const fullAccess = prefixes.includes('')
+    const incremental = sinceRevision > 0
+
+    if (incremental && sinceRevision >= manifestRevision) {
+      return {
+        spaceId: space.id,
+        slug: space.slug,
+        manifestRevision,
+        manifestHash: space.manifest_hash,
+        incremental: true,
+        nextCursor: null,
+        hasMore: false,
+        documents: [],
+        deletedDocumentIds: [],
+      }
+    }
+
+    const toEntry = (doc: KbDocumentRow): KnowledgeManifestEntry => ({
+      id: doc.id,
+      relPath: doc.rel_path,
+      title: doc.title,
+      mimeType: doc.mime_type,
+      sha256: doc.sha256,
+      sizeBytes: Number(doc.size_bytes),
+      version: Number(doc.current_version),
+      tags: parseTags(doc.tags),
+      ...(doc.summary !== null && doc.summary !== '' ? { summary: doc.summary } : {}),
+      updatedAt: isIsoDate(Number(doc.updated_at)),
+    })
+
+    const params: Param[] = [tenantId, spaceId]
+    const clauses = ['tenant_id = $1', 'space_id = $2']
+    if (incremental) {
+      params.push(sinceRevision)
+      clauses.push('change_revision > $' + String(params.length))
+    } else {
+      clauses.push('deleted_at IS NULL')
+      if (!fullAccess) {
+        const prefixParts: string[] = []
+        for (const rawPrefix of prefixes) {
+          const cleanPrefix = rawPrefix.toLowerCase()
+          if (cleanPrefix === '') continue
+          params.push(cleanPrefix)
+          const exactIdx = params.length
+          params.push(escapeLike(cleanPrefix) + '/%')
+          const likeIdx = params.length
+          prefixParts.push(`(rel_path_lower = $${String(exactIdx)} OR rel_path_lower LIKE $${String(likeIdx)} ESCAPE '!')`)
+        }
+        if (prefixParts.length === 0) {
+          return {
+            spaceId: space.id,
+            slug: space.slug,
+            manifestRevision,
+            manifestHash: space.manifest_hash,
+            incremental: false,
+            nextCursor: null,
+            hasMore: false,
+            documents: [],
+            deletedDocumentIds: [],
+          }
+        }
+        clauses.push('(' + prefixParts.join(' OR ') + ')')
+      }
+    }
+    if (cursor !== '') {
+      params.push(cursor)
+      clauses.push('id > $' + String(params.length))
+    }
+
+    const rows = await db.all<KbDocumentRow>(
+      `SELECT * FROM kb_documents WHERE ${clauses.join(' AND ')} ORDER BY id ASC LIMIT ${String(limit + 1)}`,
+      params,
+    )
+    const hasMore = rows.length > limit
+    const pageRows = hasMore ? rows.slice(0, limit) : rows
+    const nextCursor = hasMore ? (pageRows.at(-1)?.id ?? null) : null
+
+    const documents: KnowledgeManifestEntry[] = []
+    const deletedDocumentIds: string[] = []
+    for (const doc of pageRows) {
+      const allowed = fullAccess || prefixes.some(prefix => matchPathPrefix(doc.rel_path_lower, prefix.toLowerCase()))
+      if (doc.deleted_at !== null || !allowed) {
+        if (incremental) deletedDocumentIds.push(doc.id)
+      } else {
+        documents.push(toEntry(doc))
+      }
+    }
+
+    let folders: string[] | undefined
+    let deletedFolders: string[] | undefined
+    if (cursor === '') {
+      if (incremental) {
+        const folderRows = await db.all<{ path: string; path_lower: string; deleted_at: number | null }>(
+          'SELECT path, path_lower, deleted_at FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND change_revision > $3 ORDER BY path_lower ASC',
+          [tenantId, spaceId, sinceRevision],
+        )
+        const activeList: string[] = []
+        const deletedList: string[] = []
+        for (const row of folderRows) {
+          const allowed = fullAccess || prefixes.some(prefix => matchPathPrefix(row.path_lower, prefix.toLowerCase()))
+          if (!allowed) continue
+          if (row.deleted_at !== null) deletedList.push(row.path)
+          else activeList.push(row.path)
+        }
+        if (activeList.length > 0) folders = activeList
+        if (deletedList.length > 0) deletedFolders = deletedList
+      } else {
+        const folderRows = await db.all<{ path: string; path_lower: string }>(
+          'SELECT path, path_lower FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL ORDER BY path_lower ASC',
+          [tenantId, spaceId],
+        )
+        const activeList = folderRows
+          .filter(row => fullAccess || prefixes.some(prefix => matchPathPrefix(row.path_lower, prefix.toLowerCase())))
+          .map(row => row.path)
+        if (activeList.length > 0) folders = activeList
+      }
+    }
+
+    return {
+      spaceId: space.id,
+      slug: space.slug,
+      manifestRevision,
+      manifestHash: space.manifest_hash,
+      incremental,
+      nextCursor,
+      hasMore,
+      documents,
+      deletedDocumentIds,
+      ...(folders !== undefined ? { folders } : {}),
+      ...(deletedFolders !== undefined ? { deletedFolders } : {}),
+    }
+  }
+
+  async function searchDocuments(
+    person: User,
+    options: { query: string; spaceId?: string; pathPrefix?: string; limit?: number },
+  ): Promise<KnowledgeSearchResponse> {
+    const query = options.query.trim()
+    if (query === '') return { query: '', results: [] }
+    const spaces = await resolveUserSpaces(person)
+    if (spaces.length === 0) return { query, results: [] }
+    const spaceById = new Map(spaces.map(s => [s.id, s]))
+    const scopes = spaces.map(s => ({
+      spaceId: s.id,
+      prefixes: s.readPrefixes ?? [''],
+    }))
+    const rawHits = await searchKbDocuments(db, {
+      tenantId,
+      query,
+      scopes,
+      ...(options.spaceId !== undefined && options.spaceId.trim() !== '' ? { spaceId: options.spaceId.trim() } : {}),
+      ...(options.pathPrefix !== undefined && options.pathPrefix.trim() !== '' ? { pathPrefix: options.pathPrefix.trim() } : {}),
+      ...(options.limit !== undefined ? { limit: options.limit } : {}),
+    })
+    if (rawHits.length === 0) return { query, results: [] }
+    const docIds = [...new Set(rawHits.map(hit => hit.documentId))]
+    const placeholders = docIds.map((_, idx) => '$' + String(idx + 2)).join(', ')
+    const docRows = await db.all<KbDocumentRow>(
+      `SELECT * FROM kb_documents WHERE tenant_id = $1 AND deleted_at IS NULL AND id IN (${placeholders})`,
+      [tenantId, ...docIds],
+    )
+    const docById = new Map(docRows.map(row => [row.id, row]))
+    const results: KnowledgeSearchHit[] = []
+    for (const hit of rawHits) {
+      const doc = docById.get(hit.documentId)
+      const space = spaceById.get(hit.spaceId)
+      if (doc === undefined || space === undefined) continue
+      results.push({
+        documentId: doc.id,
+        spaceId: space.id,
+        spaceSlug: space.slug,
+        spaceName: space.name,
+        relPath: doc.rel_path,
+        title: doc.title,
+        snippet: hit.snippet,
+        sha256: doc.sha256,
+        sizeBytes: Number(doc.size_bytes),
+        version: Number(doc.current_version),
+        mimeType: doc.mime_type,
+        synced: space.subscribed || space.effectiveSyncMode === 'auto',
+        updatedAt: isIsoDate(Number(doc.updated_at)),
+      })
+    }
+    return { query, results }
+  }
+
   return {
     tenantRoot,
     blobPath,
@@ -3996,6 +4318,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     deleteDocument,
     rollbackDocument,
     buildManifest,
+    getSpaceChanges,
+    searchDocuments,
     precheckSubmission,
     createSubmission,
     listSubmissions,

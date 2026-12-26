@@ -27,18 +27,22 @@ export function registerKnowledgeAtSource(ctx: KnowledgeClientContext, t: Transl
       if (remote === undefined) return []
       const res = await remote.searchFiles(req.query ?? '', 40, undefined, req.signal)
       if (!res.ok) return []
-      return res.value.map((item) => {
-        const normAbs = normalizePosixPath(item.absPath).replace(/\/+$/, '')
-        const isDir = item.kind === 'directory'
-        return {
-          name: item.name,
-          label: item.name,
-          description: `${item.slug}/${item.relPath}`,
-          section: t('mention.section'),
-          icon: isDir ? 'folder' : 'file',
-          value: isDir ? normAbs + '/' : normAbs,
-        }
-      })
+      return res.value
+        .filter(item => item.synced !== false)
+        .map((item) => {
+          const normAbs = normalizePosixPath(item.absPath).replace(/\/+$/, '')
+          const isDir = item.kind === 'directory'
+          const pathDesc = `${item.slug}/${item.relPath}`
+          const snippet = item.snippet?.trim() ?? ''
+          return {
+            name: item.name,
+            label: item.name,
+            description: snippet !== '' ? `${pathDesc} · ${snippet}` : pathDesc,
+            section: t('mention.section'),
+            icon: isDir ? 'folder' : 'file',
+            value: isDir ? normAbs + '/' : normAbs,
+          }
+        })
     },
     onPick(pick: { candidate?: { name?: string; label?: string; icon?: string; value?: string } }) {
       const candidate = pick.candidate ?? {}

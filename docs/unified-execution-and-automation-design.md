@@ -1,8 +1,8 @@
 # 统一执行节点、Web 工作台与自主任务调度技术设计
 
 - 日期：2026-12-24
-- 状态：修订定稿（已对齐协议 v10 / Migration 31 代码基线、安全护栏方案与上游源码契约）
-- 基线版本：代码库当前 `PROTOCOL_VERSION = 10`、`Migration 31`；衔接 [security-guardrails-design.md](security-guardrails-design.md)（`PROTOCOL_VERSION = 11`、`Migration 32`），本设计依次演进 `PROTOCOL_VERSION = 12–14` 与 `Migration 33–35`
+- 状态：修订定稿（已对齐 `v2.2.0` 协议 v13 / Migration 35 代码基线、安全护栏方案与上游源码契约）
+- 基线版本：代码库 `v2.2.0` 基线 `PROTOCOL_VERSION = 13`、`Migration 35`（含安全护栏 `Migration 32`、自定义运行时包与多实例防重放 `Migration 34`、知识库增量修订与全文索引 `Migration 35`），本设计依次演进 `PROTOCOL_VERSION = 14–16` 与 `Migration 36–38`
 - 关联文档：[ADR-0002](adr/0002-desired-state-reconciliation.md)、[ADR-0003](adr/0003-signatures-and-device-proof.md)、[ADR-0004](adr/0004-hard-and-soft-controls.md)、[ADR-0005](adr/0005-portable-storage-tenant-id.md)、[ADR-0010](adr/0010-agent-runtime-pack.md)、[enterprise-knowledge-base-design.md](enterprise-knowledge-base-design.md)、[security-guardrails-design.md](security-guardrails-design.md)、[user-requirements-2026-12-18.md](user-requirements-2026-12-18.md)
 
 ---
@@ -38,7 +38,7 @@
 ```mermaid
 flowchart TB
   subgraph Shared["共享协议与安全引擎"]
-    PROTO["packages/protocol (v12-v14)"]
+    PROTO["packages/protocol (v14-v16)"]
     SECPOL["packages/security-policy (DLP / 路径 / 命令 / 网络规则)"]
   end
 
@@ -47,7 +47,7 @@ flowchart TB
     CFG["期望状态合成 (ResolvedComposeCapabilities + 运行级交集裁剪)"]
     SCHED["调度与协同中心 (Cron 队列 / TaskRun 账本 / 审批中心 / 轻量会话目录)"]
     GW["模型与 MCP 代理网关 (运行级密钥鉴权 + 硬 DLP + 链式审计)"]
-    DB["PostgreSQL / SQLite (Migration 33-35)"]
+    DB["PostgreSQL / SQLite (Migration 36-38)"]
     KB_CAS["知识库 CAS (kb_blobs)"]
     ART_CAS["运行产物与截图 CAS (artifact_blobs)"]
     ORCH["容器编排隔离代理 (packages/orchestrator: runc / runsc + 网络与配额隔离)"]
@@ -252,9 +252,9 @@ flowchart TB
 
 ## 4. 数据模型迁移与协议扩展
 
-数据库迁移严格遵循 [ADR-0005](adr/0005-portable-storage-tenant-id.md)：租户域业务表均含 `tenant_id`，兼容 PostgreSQL 与 SQLite 可移植 SQL 子集（`BIGINT` 毫秒时间戳、`INTEGER` 0/1 布尔值、JSON 文本列），编号顺延在当前代码库 `Migration 31` 及安全护栏方案 `Migration 32` 之后。
+数据库迁移严格遵循 [ADR-0005](adr/0005-portable-storage-tenant-id.md)：租户域业务表均含 `tenant_id`，兼容 PostgreSQL 与 SQLite 可移植 SQL 子集（`BIGINT` 毫秒时间戳、`INTEGER` 0/1 布尔值、JSON 文本列），编号顺延在 `v2.2.0` 代码库 `Migration 35` 之后。
 
-### 4.1 Migration 33（阶段一：服务账号、部门作用域执行池、运行级收窄与产物 CAS）
+### 4.1 Migration 36（阶段一：服务账号、部门作用域执行池、运行级收窄与产物 CAS）
 
 ```sql
 ALTER TABLE users
@@ -465,7 +465,7 @@ CREATE INDEX IF NOT EXISTS task_run_artifacts_sha ON task_run_artifacts (tenant_
 4. 所有 `/v1/runner/runs/:id/*` 事件、产物与完成状态回写接口强制校验当前活跃 `lease_token`，阻断旧租约迟到请求覆写。
 5. `TaskRun` 处于 `awaiting_approval` 或 `awaiting_takeover` 期间，执行节点继续定时上报心跳延长 `lease_expires_at`；挂起过期由 `approval_requests.expires_at` 独立裁决，不触发僵尸租约重派。
 
-### 4.2 Migration 34（阶段二：个人偏好同步、托管 Web 工作区与跨端轻量会话目录）
+### 4.2 Migration 37（阶段二：个人偏好同步、托管 Web 工作区与跨端轻量会话目录）
 
 ```sql
 CREATE TABLE IF NOT EXISTS user_preferences (
@@ -512,7 +512,7 @@ CREATE INDEX IF NOT EXISTS session_catalog_user_time
   ON session_catalog (tenant_id, user_id, deleted_at, updated_at);
 ```
 
-### 4.3 Migration 35（阶段三：远程审批、人工接管与企业 IM 渠道绑定）
+### 4.3 Migration 38（阶段三：远程审批、人工接管与企业 IM 渠道绑定）
 
 ```sql
 CREATE TABLE IF NOT EXISTS approval_requests (
@@ -562,20 +562,20 @@ CREATE UNIQUE INDEX IF NOT EXISTS im_channel_bindings_route
 
 ### 4.4 协议版本与服务端接口规划
 
-衔接 `PROTOCOL_VERSION = 10`（现网代码）与 `PROTOCOL_VERSION = 11`（[security-guardrails-design.md](security-guardrails-design.md) 统一重构的 `ResolvedComposeCapabilities`）：
+衔接 `v2.2.0` 现网基线 `PROTOCOL_VERSION = 13`（含 [security-guardrails-design.md](security-guardrails-design.md) 统一重构的 `ResolvedComposeCapabilities` 与四平台自定义运行时包门控）：
 
 | 协议版本 | 对应阶段 | `DesiredState` / `ProfileSpec` 扩展 | 新增客户端与节点 API（`/v1/*`） | 新增管理台与网关路由 |
 |---|---|---|---|---|
-| `PROTOCOL_VERSION = 12` | 阶段一 | `DesiredState.telemetry`（上报端点与批量策略） | `/v1/runner/register`、`/v1/runner/poll`、`/v1/runner/runs/:id/heartbeat`、`/v1/runner/runs/:id/events`、`/v1/runner/runs/:id/artifacts`、`/v1/artifacts/:id` | `/admin/api/service-accounts/*`、`/admin/api/runners/*`、`/admin/api/schedules/*`、`/admin/api/runs/*` |
-| `PROTOCOL_VERSION = 13` | 阶段二 | `DesiredState.preferences`（手动插件、默认模型与 UI 偏好快照） | `/v1/auth/device-code`、`/v1/preferences`、`/v1/sessions/index` | `/app/:workspaceId/*`（托管 Web 实例认证反向代理与唤醒过渡页）、`/admin/api/workspaces/*` |
-| `PROTOCOL_VERSION = 14` | 阶段三 | `DesiredState.cua.mode`（`'disabled' \| 'approval-required' \| 'enabled'`）、`ProfileSpec.schedule`（`{ personalEnabled?: boolean }`） | `/v1/computer-nodes`、`/v1/runs`、`/v1/runs/:id`、`/v1/runs/:id/cancel`、`/v1/schedules`、`/v1/approvals/*`、`/v1/approvals/:id/screenshot`、`/v1/computer-nodes/:id/vnc`、`/v1/im/:provider/webhook` | `/admin/api/approvals/*`、`/admin/api/im-bindings/*` |
+| `PROTOCOL_VERSION = 14` | 阶段一 | `DesiredState.telemetry`（上报端点与批量策略） | `/v1/runner/register`、`/v1/runner/poll`、`/v1/runner/runs/:id/heartbeat`、`/v1/runner/runs/:id/events`、`/v1/runner/runs/:id/artifacts`、`/v1/artifacts/:id` | `/admin/api/service-accounts/*`、`/admin/api/runners/*`、`/admin/api/schedules/*`、`/admin/api/runs/*` |
+| `PROTOCOL_VERSION = 15` | 阶段二 | `DesiredState.preferences`（手动插件、默认模型与 UI 偏好快照） | `/v1/auth/device-code`、`/v1/preferences`、`/v1/sessions/index` | `/app/:workspaceId/*`（托管 Web 实例认证反向代理与唤醒过渡页）、`/admin/api/workspaces/*` |
+| `PROTOCOL_VERSION = 16` | 阶段三 | `DesiredState.cua.mode`（`'disabled' \| 'approval-required' \| 'enabled'`）、`ProfileSpec.schedule`（`{ personalEnabled?: boolean }`） | `/v1/computer-nodes`、`/v1/runs`、`/v1/runs/:id`、`/v1/runs/:id/cancel`、`/v1/schedules`、`/v1/approvals/*`、`/v1/approvals/:id/screenshot`、`/v1/computer-nodes/:id/vnc`、`/v1/im/:provider/webhook` | `/admin/api/approvals/*`、`/admin/api/im-bindings/*` |
 
 **向后兼容裁剪规则（`ResolvedComposeCapabilities`）**：
 
 - `packages/protocol/src/desired-state.ts` 对顶层与 `cua` 子对象执行 `onlyKeys` 闭世界校验。`apps/server/src/compose.ts` 在 `resolveComposeCapabilities(protocol)` 中：
-  - 对 `protocol < 12` 剥离 `telemetry`；
-  - 对 `protocol < 13` 剥离 `preferences`；
-  - 对 `protocol < 14` 剥离 `cua.mode`，当 `cua.mode === 'disabled'` 时降级输出 `{ disabled: true }`，其他模式在未命中 `denyCapabilities: ['desktop-automation']` 时省略 `cua.mode`。
+  - 对 `protocol < 14` 剥离 `telemetry`；
+  - 对 `protocol < 15` 剥离 `preferences`；
+  - 对 `protocol < 16` 剥离 `cua.mode`，当 `cua.mode === 'disabled'` 时降级输出 `{ disabled: true }`，其他模式在未命中 `denyCapabilities: ['desktop-automation']` 时省略 `cua.mode`。
 - `ProfileSpec.schedule` 在 `packages/protocol/src/profile.ts` 的 `validateProfileSpec()` 中单独解构校验，`mergeProfiles` 采用非对称限制合并（任一上层显式设置 `personalEnabled: false` 即锁定关闭）。
 
 ---
@@ -600,10 +600,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS im_channel_bindings_route
 
 | 阶段 | 交付范围 | 验收条件 |
 |---|---|---|
-| **阶段一：定时调度与隔离无头执行** | 1. `Migration 33` 与 `PROTOCOL_VERSION = 12`（含部门级 `runners`、`artifact_blobs.last_referenced_at`、`kb_run_tokens`、`proxy_keys` 运行级收窄列、`authenticateDeviceKeyDetailed` 双分支鉴权、`task_run_events` 非空序号唯一约束与 `retention.ts` 运行清理）；<br>2. 管理台服务账号、Runner 令牌（含部门作用域）、定时任务与运行详情视图（遵循三员分立权限）；<br>3. `packages/runtime-reconciler`、`packages/runner`（单次运行独立 `dsh-home` + `work` 隔离、`DSH_TELEMETRY_DISABLED=1`、`--approval-policy never`）、`packages/enterprise-host-plugin`（`telemetry` 子模块）；<br>4. `deploy/Dockerfile.runner`（含 Python 3.12 + Node + LibreOffice + Poppler）接入 `deploy/docker-compose.yml` 受限执行网络。 | 无桌面端在线时，管理台创建绑定服务账号的定时任务，`dsmatrix-runner` 在独立瞬态 `dsh-home` 与 `work` 目录执行任务并在结束后完整销毁目录（后序其他部门任务无法读取前序会话或知识文件）；跨部门任务无法被其他部门私有 Runner 领取；运行级密钥与内联 Skill Bundle 正常生效，越界调用模型/MCP/知识空间在执行面与网关层双双拦截并记入 `run_id` 审计；`tool-document` 与 `present` 正常产出 PDF/Office 文件至 `artifact_blobs`，经知识库 GC 后仍可鉴权下载；`ops` 事件重传幂等零重复；`SIGTERM` 超时准确标记 `timed_out`。 |
-| **阶段二（2.1）：无桌面服务器 Web CLI** | 1. `Migration 34` 中 `user_preferences`、`session_catalog` 与 `PROTOCOL_VERSION = 13`；<br>2. 设备码登录流（`/v1/auth/device-code`）与 Linux 无密钥环凭据密封；<br>3. 演进 `src/workbench-plugin`（纯浏览器兼容 + 本地控制桥通信）与 `packages/enterprise-host-plugin`（`auth` 子模块）；<br>4. 桌面客户端接入 `user_preferences` 与 `session_catalog` 同步。 | 在无 GUI Linux 服务器执行 `dsmatrix login` 与 `dsmatrix web` 后，浏览器经企业身份认证进入 Web UI 与「企业工作台」；`plugin_manager` 模型工具默认被拦截；父子进程并发切换订阅与刷新令牌零 `session.refresh_reused` 报错；同一账号桌面端与 Web 端偏好及轻量会话目录实时同步。 |
-| **阶段二（2.2）：中心化按需托管 Web 平台** | 1. `Migration 34` 中 `web_workspaces` 与 `packages/orchestrator`（支持 `runc` / `runsc`、内存/CPU/磁盘配额与 `dsmatrix-exec-net` 东西向隔离）；<br>2. `/app/:workspaceId/*` 反向代理（满足全部 8 项规则，含 `--no-open`、`--public-url`、双语唤醒过渡页与登出实时断连）；<br>3. 挂载 `packages/enterprise-host-plugin`（`scheduleSync` 子模块，严格区分 `status === 'active'` 的 `scheduledAt`）；<br>4. 休眠容器定时唤醒与静默回收联动。 | 管理服务端零 `docker.sock` 挂载，员工 SSO 登录后展示唤醒过渡页并自动进入隔离的 `dsh --profile web` 容器（容器内无法探测 `postgres:5432` 或其他员工容器）；闲置超期自动休眠保留磁盘数据；已暂停或已结束的个人定时任务不会误唤醒休眠容器，活跃定时任务到期前自动唤醒容器完成投递；控制面登出或停用账号后，已打开的浏览器 WebSocket 连接被立即强制切断。 |
-| **阶段三：自主电脑节点、成员派单与审批接管** | 1. `Migration 35` 与 `PROTOCOL_VERSION = 14`（含 `cua.mode` 兼容裁剪、成员侧 `/v1/runs` / `/v1/computer-nodes` / `/v1/schedules` API 与 `im_channel_bindings`）；<br>2. `deploy/Dockerfile.virtual-desktop`（固定编译 `/usr/local/bin/cua-driver` + `cua-driver-mcp`）与限时鉴权 noVNC 代理；<br>3. 桌面客户端「专职执行节点模式」、日常办公机保护策略与工作台「执行与审批」界面；<br>4. `packages/enterprise-host-plugin`（`remoteApproval` 子模块：`tools/pre-execute` 主动拦截 + 双瀑布 + `request_human_takeover`）与企业 IM 回调路由。 | 普通成员在 Web 工作台、桌面工作台或企业 IM 向个人云端虚拟桌面或绑定的物理主机派发多步骤任务，关闭网页后持续执行；`cua-driver-mcp` 桌面动作与敏感业务 MCP 调用在 `tools/pre-execute` 被主动挂起并推送带脱敏参数与截图的审批卡片；遇到登录或图形验证码时模型调用 `request_human_takeover` 进入 `awaiting_takeover`，仅发起人或授权审批人可接入限时 noVNC（`auditor` 接入被拒），恢复或超时后立即断开画面流并写入哈希链审计。 |
+| **阶段一：定时调度与隔离无头执行** | 1. `Migration 36` 与 `PROTOCOL_VERSION = 14`（含部门级 `runners`、`artifact_blobs.last_referenced_at`、`kb_run_tokens`、`proxy_keys` 运行级收窄列、`authenticateDeviceKeyDetailed` 双分支鉴权、`task_run_events` 非空序号唯一约束与 `retention.ts` 运行清理）；<br>2. 管理台服务账号、Runner 令牌（含部门作用域）、定时任务与运行详情视图（遵循三员分立权限）；<br>3. `packages/runtime-reconciler`、`packages/runner`（单次运行独立 `dsh-home` + `work` 隔离、`DSH_TELEMETRY_DISABLED=1`、`--approval-policy never`）、`packages/enterprise-host-plugin`（`telemetry` 子模块）；<br>4. `deploy/Dockerfile.runner`（含 Python 3.12 + Node + LibreOffice + Poppler）接入 `deploy/docker-compose.yml` 受限执行网络。 | 无桌面端在线时，管理台创建绑定服务账号的定时任务，`dsmatrix-runner` 在独立瞬态 `dsh-home` 与 `work` 目录执行任务并在结束后完整销毁目录（后序其他部门任务无法读取前序会话或知识文件）；跨部门任务无法被其他部门私有 Runner 领取；运行级密钥与内联 Skill Bundle 正常生效，越界调用模型/MCP/知识空间在执行面与网关层双双拦截并记入 `run_id` 审计；`tool-document` 与 `present` 正常产出 PDF/Office 文件至 `artifact_blobs`，经知识库 GC 后仍可鉴权下载；`ops` 事件重传幂等零重复；`SIGTERM` 超时准确标记 `timed_out`。 |
+| **阶段二（2.1）：无桌面服务器 Web CLI** | 1. `Migration 37` 中 `user_preferences`、`session_catalog` 与 `PROTOCOL_VERSION = 15`；<br>2. 设备码登录流（`/v1/auth/device-code`）与 Linux 无密钥环凭据密封；<br>3. 演进 `src/workbench-plugin`（纯浏览器兼容 + 本地控制桥通信）与 `packages/enterprise-host-plugin`（`auth` 子模块）；<br>4. 桌面客户端接入 `user_preferences` 与 `session_catalog` 同步。 | 在无 GUI Linux 服务器执行 `dsmatrix login` 与 `dsmatrix web` 后，浏览器经企业身份认证进入 Web UI 与「企业工作台」；`plugin_manager` 模型工具默认被拦截；父子进程并发切换订阅与刷新令牌零 `session.refresh_reused` 报错；同一账号桌面端与 Web 端偏好及轻量会话目录实时同步。 |
+| **阶段二（2.2）：中心化按需托管 Web 平台** | 1. `Migration 37` 中 `web_workspaces` 与 `packages/orchestrator`（支持 `runc` / `runsc`、内存/CPU/磁盘配额与 `dsmatrix-exec-net` 东西向隔离）；<br>2. `/app/:workspaceId/*` 反向代理（满足全部 8 项规则，含 `--no-open`、`--public-url`、双语唤醒过渡页与登出实时断连）；<br>3. 挂载 `packages/enterprise-host-plugin`（`scheduleSync` 子模块，严格区分 `status === 'active'` 的 `scheduledAt`）；<br>4. 休眠容器定时唤醒与静默回收联动。 | 管理服务端零 `docker.sock` 挂载，员工 SSO 登录后展示唤醒过渡页并自动进入隔离的 `dsh --profile web` 容器（容器内无法探测 `postgres:5432` 或其他员工容器）；闲置超期自动休眠保留磁盘数据；已暂停或已结束的个人定时任务不会误唤醒休眠容器，活跃定时任务到期前自动唤醒容器完成投递；控制面登出或停用账号后，已打开的浏览器 WebSocket 连接被立即强制切断。 |
+| **阶段三：自主电脑节点、成员派单与审批接管** | 1. `Migration 38` 与 `PROTOCOL_VERSION = 16`（含 `cua.mode` 兼容裁剪、成员侧 `/v1/runs` / `/v1/computer-nodes` / `/v1/schedules` API 与 `im_channel_bindings`）；<br>2. `deploy/Dockerfile.virtual-desktop`（固定编译 `/usr/local/bin/cua-driver` + `cua-driver-mcp`）与限时鉴权 noVNC 代理；<br>3. 桌面客户端「专职执行节点模式」、日常办公机保护策略与工作台「执行与审批」界面；<br>4. `packages/enterprise-host-plugin`（`remoteApproval` 子模块：`tools/pre-execute` 主动拦截 + 双瀑布 + `request_human_takeover`）与企业 IM 回调路由。 | 普通成员在 Web 工作台、桌面工作台或企业 IM 向个人云端虚拟桌面或绑定的物理主机派发多步骤任务，关闭网页后持续执行；`cua-driver-mcp` 桌面动作与敏感业务 MCP 调用在 `tools/pre-execute` 被主动挂起并推送带脱敏参数与截图的审批卡片；遇到登录或图形验证码时模型调用 `request_human_takeover` 进入 `awaiting_takeover`，仅发起人或授权审批人可接入限时 noVNC（`auditor` 接入被拒），恢复或超时后立即断开画面流并写入哈希链审计。 |
 
 ### 5.3 自动化测试与上游升级门禁
 

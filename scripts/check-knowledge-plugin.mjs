@@ -4,7 +4,8 @@
  */
 
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -31,6 +32,7 @@ import { Context as CordisContext } from '../upstream/deepseek-harness/vendor/co
 import { TypertRegistry } from '../upstream/deepseek-harness/packages/typert/registry/lib/index.js'
 import * as TypertRegistryClient from '../upstream/deepseek-harness/packages/typert/registry/lib/client.node.js'
 import * as GatewayClient from '../upstream/deepseek-harness/packages/api/gateway/lib/client.node.js'
+import { assertObjectJsonSchema, assertSupportedJsonSchema } from '../upstream/deepseek-harness/packages/core/tools/lib/index.js'
 
 const root = process.cwd()
 const pluginDir = join(root, '.build', 'knowledge-plugin')
@@ -240,11 +242,21 @@ try {
 
   let promptEntry
   let activeToken = kbToken
+  const registeredTools = new Map()
   const hostCtx = new CordisContext()
   hostCtx.provide('credentials', { resolve: async () => activeToken })
   hostCtx.provide('sessions', { get: (id) => (id === 'sess-1' ? { id: 'sess-1' } : undefined) })
   hostCtx.provide('workingDirectory', { get: () => workspaceDir })
   hostCtx.provide('systemPrompt', { context: (entry) => { promptEntry = entry; return () => {} } })
+  hostCtx.provide('tools', {
+    register: (definition) => {
+      assertObjectJsonSchema(definition.parameters)
+      assertSupportedJsonSchema(definition.output.schema)
+      assert.equal(typeof definition.output.render, 'function')
+      registeredTools.set(definition.name, definition)
+      return () => { registeredTools.delete(definition.name) }
+    },
+  })
 
   applyDesiredState(ds.payload, { dshHome, lockedOverlayPath, policyPluginAvailable: true })
   const hostFiber = hostCtx.plugin(hostMod, {
@@ -271,9 +283,24 @@ try {
   const localFile = join(dshHome, KNOWLEDGE_DIRNAME, 'specs', 'guide', 'readme.md')
   assert.ok(existsSync(localFile))
   assert.equal(readFileSync(localFile, 'utf8'), docContent.toString('utf8'))
+  const objDir = join(dshHome, KNOWLEDGE_DIRNAME, '.objects')
+  const objFiles = readdirSync(objDir).filter(f => f.endsWith('.bin'))
+  assert.ok(objFiles.length >= 1, '.objects must contain downloaded CAS blob')
+  const firstObjPath = join(objDir, objFiles[0])
   if (process.platform !== 'win32') {
     assert.equal(statSync(localFile).mode & 0o222, 0, 'synced file must be read-only (0o444)')
+    assert.equal(statSync(firstObjPath).mode & 0o222, 0, '.objects blob must be read-only (0o444)')
+    assert.equal(statSync(localFile).ino, statSync(firstObjPath).ino, 'same-volume synced file must hardlink to .objects blob')
   }
+  const perSpaceLedgerFile = join(dshHome, KNOWLEDGE_DIRNAME, '.ledger', `${space.id}.json`)
+  assert.ok(existsSync(perSpaceLedgerFile), 'per-space ledger .ledger/<spaceId>.json must exist')
+  assert.equal(existsSync(join(dshHome, KNOWLEDGE_DIRNAME, '.ledger.json')), false, 'legacy single .ledger.json must not be written')
+  assert.ok(registeredTools.has('dsmatrix_kb_search'), 'dsmatrix_kb_search tool must be registered and pass upstream JSON Schema validation')
+  assert.ok(registeredTools.has('dsmatrix_kb_read'), 'dsmatrix_kb_read tool must be registered and pass upstream JSON Schema validation')
+  assert.equal(registeredTools.get('dsmatrix_kb_search').host, 'independent')
+  assert.equal(registeredTools.get('dsmatrix_kb_search').isConcurrencySafe(), true)
+  assert.equal(registeredTools.get('dsmatrix_kb_read').host, 'independent')
+  assert.equal(registeredTools.get('dsmatrix_kb_read').isConcurrencySafe(), true)
 
   // Document listing, preview, and download
   const docList = await providedService.listSpaceDocuments(space.id)
@@ -759,6 +786,114 @@ try {
   assert.ok(filteredSearch.ok && filteredSearch.value.length >= 1, 'searchFiles filters matching spaceId')
   const emptySpaceSearch = await remoteKb.searchFiles('readme', 50, 'no-such-space')
   assert.ok(emptySpaceSearch.ok && emptySpaceSearch.value.length === 0, 'searchFiles excludes non-matching spaces')
+
+  // Verify fused server FTS search + dsmatrix_kb_search / dsmatrix_kb_read across unsubscribed optional space
+  const optSpace = (await adminCall('POST', '/admin/api/kb/spaces', { name: 'Optional OnDemand', slug: 'opt-ondemand', syncPolicy: 'optional' })).body
+  assert.equal((await adminCall('PUT', `/admin/api/kb/spaces/${optSpace.id}/permissions`, {
+    permissions: [{ targetType: 'user', targetId: alice.id, permission: 'read' }],
+  })).status, 200)
+  const optBody = Buffer.from('# Optional Policy\n\nOnDemandUniqueToken9988 企业专项规范说明\n')
+  assert.equal((await adminCall('POST', `/admin/api/kb/spaces/${optSpace.id}/documents`, optBody, {
+    'X-KB-Rel-Path': encodeURIComponent('policies/special.md'),
+    'X-KB-Title': encodeURIComponent('专项规范'),
+  })).status, 201)
+  const optProof = createDeviceProof(kp.privateKey, 'GET', API.desiredState, Date.now(), '')
+  const dsWithOpt = await (await fetch(base + API.desiredState, {
+    headers: { authorization: 'Bearer ' + tokens.access_token, [DEVICE_ID_HEADER]: enrolled.deviceId, [DEVICE_PROOF_HEADER]: optProof, [PROTOCOL_HEADER]: '13' },
+  })).json()
+  applyDesiredState(dsWithOpt.payload, { dshHome, lockedOverlayPath, policyPluginAvailable: true })
+  await providedService.syncNow()
+  const fusedBodySearch = await remoteKb.searchFiles('OnDemandUniqueToken9988', 20, undefined)
+  assert.ok(fusedBodySearch.ok && fusedBodySearch.value.some(h => h.spaceId === optSpace.id && h.synced === false && (h.snippet ?? '').includes('OnDemandUniqueToken9988')), 'fused searchFiles must include unsynced optional space FTS hits with snippet')
+  const toolSearchOut = await registeredTools.get('dsmatrix_kb_search').execute({ query: 'OnDemandUniqueToken9988' })
+  assert.ok(typeof toolSearchOut === 'string' && toolSearchOut.includes('policies/special.md') && toolSearchOut.includes('on-demand'), 'dsmatrix_kb_search must find unsynced optional space document')
+  const toolReadOut = await registeredTools.get('dsmatrix_kb_read').execute({ spaceId: optSpace.id, relPath: 'policies/special.md' })
+  assert.ok(typeof toolReadOut === 'string' && toolReadOut.includes('OnDemandUniqueToken9988') && toolReadOut.includes('.on-demand'), 'dsmatrix_kb_read must fetch and cache unsynced optional space document into .on-demand')
+
+  // Verify legacy .ledger.json migration + physical maxLocalBytes dedup + 404 /changes -> /manifest fallback
+  const fallbackWork = join(work, 'fallback-ledger-test')
+  mkdirSync(fallbackWork, { recursive: true })
+  const legacySpaceId = 'kbs_legacy_fallback'
+  const fallbackBlob = Buffer.from('A'.repeat(2048))
+  const fallbackSha = createHash('sha256').update(fallbackBlob).digest('hex')
+  let sawChanges404 = false
+  let sawManifestFallback = false
+  const legacyServer = createServer((req, res) => {
+    if (req.url?.includes('/changes')) {
+      sawChanges404 = true
+      res.writeHead(404, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: 'not_found' }))
+      return
+    }
+    if (req.url?.includes('/manifest')) {
+      sawManifestFallback = true
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        spaceId: legacySpaceId,
+        slug: 'legacy-srv',
+        manifestRevision: 2,
+        manifestHash: 'c'.repeat(64),
+        documents: [
+          { id: 'd1', relPath: 'copy1.txt', title: 'copy1', mimeType: 'text/plain', sha256: fallbackSha, sizeBytes: fallbackBlob.length, version: 1, tags: [], updatedAt: new Date().toISOString() },
+          { id: 'd2', relPath: 'copy2.txt', title: 'copy2', mimeType: 'text/plain', sha256: fallbackSha, sizeBytes: fallbackBlob.length, version: 1, tags: [], updatedAt: new Date().toISOString() },
+        ],
+      }))
+      return
+    }
+    if (req.url?.includes(`/blobs/${fallbackSha}`)) {
+      res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(fallbackBlob.length) })
+      res.end(fallbackBlob)
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise(resolveFn => legacyServer.listen(0, '127.0.0.1', resolveFn))
+  const legacyPort = legacyServer.address().port
+  try {
+    writeFileSync(join(fallbackWork, '.ledger.json'), JSON.stringify({
+      version: 1,
+      spaces: {
+        [legacySpaceId]: { id: legacySpaceId, slug: 'legacy-srv', manifestRevision: 1, manifestHash: 'a'.repeat(64), files: {} },
+      },
+    }))
+    const fallbackDesired = join(fallbackWork, '.desired-spaces.json')
+    writeFileSync(fallbackDesired, JSON.stringify({
+      version: 1,
+      spaces: [{ id: legacySpaceId, slug: 'legacy-srv', name: 'Legacy', permission: 'read', syncPolicy: 'auto', subscribed: true, manifestRevision: 2, manifestHash: 'c'.repeat(64) }],
+    }))
+    // maxLocalBytes = 2500 (< 2 * 2048) succeeds because both files share one hardlinked CAS blob!
+    const fallbackEngine = new KnowledgeSyncEngine(
+      {
+        enabled: true,
+        serverUrl: `http://127.0.0.1:${legacyPort}`,
+        credential: 'DSMATRIX_KB_TOKEN',
+        knowledgeDir: fallbackWork,
+        desiredFile: fallbackDesired,
+        maxFileBytes: 1024 * 1024,
+        maxLocalBytes: 2500,
+      },
+      async () => 'kb-dsmatrix-legacy-token',
+      new KnowledgeAttachmentsStore(fallbackWork),
+    )
+    try {
+      const fbSnap = await fallbackEngine.syncNow()
+      assert.equal(sawChanges404, true, 'sync engine must try /changes first')
+      assert.equal(sawManifestFallback, true, 'sync engine must fall back to /manifest on 404')
+      assert.equal(fbSnap.spaces[0].status, 'synced', 'hardlink dedup must allow two identical 2KB files within 2500B maxLocalBytes')
+      assert.equal(fbSnap.spaces[0].syncedFiles, 2)
+      assert.ok(existsSync(join(fallbackWork, '.ledger', `${legacySpaceId}.json`)), 'legacy .ledger.json must migrate to .ledger/<spaceId>.json')
+      assert.equal(existsSync(join(fallbackWork, '.ledger.json')), false, 'legacy .ledger.json must be removed after migration')
+      if (process.platform !== 'win32') {
+        assert.equal(fallbackEngine.getPhysicalBytes(), fallbackBlob.length, 'physical bytes must deduplicate identical hardlinked blobs')
+      }
+    } finally {
+      fallbackEngine.dispose()
+    }
+  } finally {
+    await new Promise(resolveFn => legacyServer.close(resolveFn))
+  }
+  console.log('✓ hardlink dedup, read-only .objects, per-space ledger migration, 404 /changes fallback, fused FTS search, and Agent KB tools verified')
 
   // Dispose & hot remount cleanly (verifies Fiber disposal and remote $mount cleanup)
   await clientFiber1.dispose()

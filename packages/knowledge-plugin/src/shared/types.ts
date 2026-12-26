@@ -113,6 +113,8 @@ export interface KnowledgeEntryItem {
   mimeType?: string
   sha256?: string
   mtimeMs?: number
+  snippet?: string
+  synced?: boolean
 }
 
 export interface KnowledgeAttachmentRef {

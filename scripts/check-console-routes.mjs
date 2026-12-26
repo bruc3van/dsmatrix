@@ -127,6 +127,38 @@ describe('console full-route browser smoke (18 page modules)', () => {
       await page.locator('.shell').waitFor()
       await page.locator('.workspace-name', { hasText: '迪思矩阵科技有限公司' }).waitFor()
 
+      // Capture persistent shell, sidebar, and scrollable nav DOM references to assert zero-flicker reuse across route transitions
+      await page.evaluate(() => {
+        const shellEl = document.querySelector('.shell')
+        const sidebarEl = document.querySelector('aside.sidebar')
+        const navEl = document.querySelector('aside.sidebar nav.nav')
+        window.__dsmatrixShellRef = shellEl
+        window.__dsmatrixSidebarRef = sidebarEl
+        window.__dsmatrixNavRef = navEl
+        if (sidebarEl && navEl) {
+          sidebarEl.style.height = '320px'
+          navEl.scrollTop = 64
+        }
+      })
+
+      const assertPersistentShellIntact = async (label) => {
+        const state = await page.evaluate(() => {
+          const shellEl = document.querySelector('.shell')
+          const sidebarEl = document.querySelector('aside.sidebar')
+          const navEl = document.querySelector('aside.sidebar nav.nav')
+          return {
+            sameShell: shellEl !== null && shellEl === window.__dsmatrixShellRef,
+            sameSidebar: sidebarEl !== null && sidebarEl === window.__dsmatrixSidebarRef,
+            sameNav: navEl !== null && navEl === window.__dsmatrixNavRef,
+            scrollTop: navEl ? navEl.scrollTop : -1,
+          }
+        })
+        assert.equal(state.sameShell, true, `persistent .shell DOM node must be reused across navigation (${label})`)
+        assert.equal(state.sameSidebar, true, `persistent aside.sidebar DOM node must be reused across navigation (${label})`)
+        assert.equal(state.sameNav, true, `persistent aside.sidebar nav.nav DOM node must be reused across navigation (${label})`)
+        assert.ok(state.scrollTop >= 40, `sidebar nav scrollTop must be preserved across navigation (${label}), got ${state.scrollTop}`)
+      }
+
       const navigateAndVerify = async (hash, expectedHeading, extraCheck) => {
         await page.evaluate((nextHash) => {
           location.hash = nextHash
@@ -137,18 +169,22 @@ describe('console full-route browser smoke (18 page modules)', () => {
 
       // 1. page-overview.js
       await navigateAndVerify('#/overview', '概览')
+      await assertPersistentShellIntact('#/overview')
 
       // 2. page-profiles.js (list + detail)
       await navigateAndVerify('#/profiles', '场景包', async () => {
         await page.getByText('研发标准场景包', { exact: true }).waitFor()
       })
+      await assertPersistentShellIntact('#/profiles')
       await navigateAndVerify(`#/profiles/${profileId}`, '研发标准场景包')
+      await assertPersistentShellIntact('#/profiles/:id')
 
       // 3. page-scene-packs.js
       await navigateAndVerify('#/profiles/templates', '场景模板')
 
       // 4. page-models.js
       await navigateAndVerify('#/models', '模型与网关')
+      await assertPersistentShellIntact('#/models')
 
       // 5. page-skills.js (list + detail)
       await navigateAndVerify('#/skills', '能力中心', async () => {
@@ -170,7 +206,14 @@ describe('console full-route browser smoke (18 page modules)', () => {
       await navigateAndVerify('#/knowledge', '知识库', async () => {
         await page.getByText('技术架构知识库', { exact: true }).waitFor()
       })
+      await assertPersistentShellIntact('#/knowledge')
       await navigateAndVerify(`#/knowledge/${spaceId}`, '技术架构知识库')
+      await page.evaluate(() => {
+        const sidebarEl = document.querySelector('aside.sidebar')
+        const navEl = document.querySelector('aside.sidebar nav.nav')
+        if (sidebarEl) sidebarEl.style.height = ''
+        if (navEl) navEl.scrollTop = 0
+      })
 
       // 9. page-members.js (list + detail)
       await navigateAndVerify('#/members', '成员与身份', async () => {

@@ -8,7 +8,14 @@
 
 import type { Db } from './db.ts'
 
-const MIGRATIONS: Array<{ id: number; statements: string[] }> = [
+export interface Migration {
+  readonly id: number
+  readonly statements: readonly string[]
+  readonly sqliteStatements?: readonly string[]
+  readonly postgresStatements?: readonly string[]
+}
+
+const MIGRATIONS: readonly Migration[] = [
   {
     id: 1,
     statements: [
@@ -650,6 +657,53 @@ const MIGRATIONS: Array<{ id: number; statements: string[] }> = [
       'CREATE INDEX IF NOT EXISTS used_device_proofs_exp ON used_device_proofs (expires_at)',
     ],
   },
+  {
+    id: 35,
+    statements: [
+      'ALTER TABLE kb_documents ADD COLUMN change_revision BIGINT NOT NULL DEFAULT 1',
+      'ALTER TABLE kb_folders ADD COLUMN change_revision BIGINT NOT NULL DEFAULT 1',
+      'ALTER TABLE kb_folders ADD COLUMN deleted_at BIGINT',
+      'CREATE INDEX IF NOT EXISTS kb_documents_space_rev ON kb_documents (tenant_id, space_id, change_revision)',
+      'CREATE INDEX IF NOT EXISTS kb_folders_space_rev ON kb_folders (tenant_id, space_id, change_revision)',
+      `CREATE TABLE IF NOT EXISTS kb_document_search (
+        tenant_id TEXT NOT NULL,
+        document_id TEXT NOT NULL,
+        space_id TEXT NOT NULL,
+        rel_path TEXT NOT NULL,
+        title TEXT NOT NULL,
+        tags_text TEXT NOT NULL,
+        summary_text TEXT NOT NULL,
+        body_text TEXT NOT NULL,
+        updated_at BIGINT NOT NULL,
+        PRIMARY KEY (tenant_id, document_id))`,
+      'CREATE INDEX IF NOT EXISTS kb_document_search_space ON kb_document_search (tenant_id, space_id)',
+      `INSERT INTO kb_document_search (tenant_id, document_id, space_id, rel_path, title, tags_text, summary_text, body_text, updated_at)
+       SELECT tenant_id, id, space_id, rel_path, title, COALESCE(tags, ''), COALESCE(summary, ''), '', updated_at
+       FROM kb_documents
+       WHERE deleted_at IS NULL
+       ON CONFLICT (tenant_id, document_id) DO NOTHING`,
+    ],
+    postgresStatements: [
+      `CREATE INDEX IF NOT EXISTS kb_document_search_fts ON kb_document_search USING GIN (
+        to_tsvector('simple', coalesce(title, '') || ' ' || coalesce(rel_path, '') || ' ' || coalesce(tags_text, '') || ' ' || coalesce(summary_text, '') || ' ' || coalesce(body_text, ''))
+      )`,
+    ],
+    sqliteStatements: [
+      `CREATE VIRTUAL TABLE IF NOT EXISTS kb_document_search_fts USING fts5(
+        tenant_id UNINDEXED,
+        document_id UNINDEXED,
+        space_id UNINDEXED,
+        rel_path,
+        title,
+        tags_text,
+        summary_text,
+        body_text,
+        tokenize='unicode61')`,
+      `INSERT INTO kb_document_search_fts (tenant_id, document_id, space_id, rel_path, title, tags_text, summary_text, body_text)
+       SELECT tenant_id, document_id, space_id, rel_path, title, tags_text, summary_text, body_text
+       FROM kb_document_search`,
+    ],
+  },
 ]
 
 export async function migrate(db: Db): Promise<void> {
@@ -660,6 +714,10 @@ export async function migrate(db: Db): Promise<void> {
     await db.transaction(async (tx) => {
       if (tx.engine === 'postgres') await tx.run('SET LOCAL statement_timeout = 0')
       for (const statement of migration.statements) await tx.run(statement)
+      const dialectStatements = tx.engine === 'postgres' ? migration.postgresStatements : migration.sqliteStatements
+      if (dialectStatements !== undefined) {
+        for (const statement of dialectStatements) await tx.run(statement)
+      }
       const appliedAt = Date.now()
       if (migration.id === 13) await tx.run('UPDATE audit_events SET received_at = $1 WHERE received_at IS NULL', [appliedAt])
       await tx.run('INSERT INTO schema_migrations (id, applied_at) VALUES ($1, $2)', [migration.id, appliedAt])

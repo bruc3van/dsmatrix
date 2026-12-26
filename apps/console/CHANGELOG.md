@@ -2,6 +2,29 @@
 
 本文件记录 **DSMatrix（DS矩阵）企业管理控制台与服务端**（`apps/console`、`apps/server`，发布 tag 前缀为 `console-v*`；`1.9.1` 及更早版本原名为 DSH Desktop Pro）的独立版本变更。桌面客户端的更新记录请查看 [客户端更新日志](../../CHANGELOG.md)（`v*`）。
 
+## [Unreleased]
+
+### 新功能
+
+- **企业知识库增量变更接口与双引擎可移植全文检索**：新增分页增量接口 `GET /v1/knowledge/spaces/:spaceId/changes` 与受实时 ACL 裁剪的跨空间检索接口 `GET /v1/knowledge/search`；文档上传、回滚及投稿审核入库时在数据库事务外自动提取 UTF-8 文本/代码及 `.docx`、`.xlsx`、`.pptx` 正文，在 PostgreSQL 下通过 `to_tsvector('simple', ...)` + GIN 索引检索，在 SQLite 下通过 FTS5 `unicode61` 检索并辅以中英子串匹配，支持跨全部已授权空间（含未订阅本地同步的 `optional` 空间）检索与按需下载。
+- **企业外部 RAG MCP 预设模板**：管理控制台 MCP 库新增内置 RAGFlow 与 Dify Knowledge 预设，默认在内置托管网关模式下开启服务端代理并预填防篡改员工身份头（`X-DSMatrix-User-Id`、`X-DSMatrix-User-Email`、`X-DSMatrix-Department`）。
+- **模型网关 `/llm/v1/responses` 流式观测**：扩展内置托管模型网关对 `/llm/v1/responses` SSE 响应流与分桶工具调用参数的实时 DLP 观测，并在管理控制台「安全防护 → 云端防泄漏」补充对应观测开关。
+
+### 改进
+
+- **管理控制台持久化外壳局部路由**：控制台顶栏与左侧导航栏在首次挂载后保持常驻，路由切换仅更新激活项样式、面包屑与主内容区，导航徽标计数改为后台静默差分刷新，消除切页整屏闪烁并保留侧边导航滚动位置。
+- **多实例 PostgreSQL 高可用状态一致性增强**：引入跨副本分布式领主锁（`pg_try_advisory_lock`），防止定时通讯录同步与留存清理任务在多实例下并发冲突；在线修改身份源配置时通过 `pg_notify('identity')` 实时广播各实例重载并清空 OIDC 元数据与 JWKS 缓存；`metering` 与 `market` 内存缓存代数绑定至 `store.cacheVersion()` 并在配额与上游变更时即时失效；共享卷 `.tmp-*` 残留文件改由留存清理任务按 1 小时宽限周期清理，避免多实例滚动启动误删在途上传临时文件。
+- **四平台自定义 Agent 运行时包分发**：协议 `PROTOCOL_VERSION = 13` 扩展自定义运行时包支持平台至 `win-x64`、`mac-arm64`、`mac-x64`、`linux-x64`，管理控制台运行时包上传与展示同步适配四平台。
+
+### 安全加固
+
+- **模型网关入站二进制附件与 MCP 代理响应硬 DLP**：按 MIME 类型分流检测 data URI 二进制附件及 `/llm/v1/responses` `input_file`、`input_audio` 载荷，消除纯文本敏感词对 Base64 二进制块的误报与漏检；为 MCP 代理网关补齐 JSON 响应与 POST/GET SSE 流式事件的硬 DLP 拦截。
+- **跨实例防爆破锁定与设备证明防重放**：密码登录失败计数与锁定状态改用数据库原子条件更新，消除多实例并发绕过风险；新增数据库表 `used_device_proofs` 作为设备请求证明 5 分钟时间窗的二级防重放校验并纳入周期清理。
+
+### 升级兼容性说明
+
+本版本协议版本由 `PROTOCOL_VERSION = 12` 升级至 `13`，新增增量数据库迁移 **Migration 34**（`used_device_proofs` 设备证明防重放表）与 **Migration 35**（`kb_documents`/`kb_folders` 增量修订列 `change_revision`、`kb_folders.deleted_at` 与 `kb_document_search` 全文检索索引表，兼容 PostgreSQL GIN 与 SQLite FTS5，服务端启动时自动执行迁移并回填既有文档元数据索引）。企业部署请按标准顺序先升级管理服务端至 `console-v2.2.0`，再升级桌面客户端至 `v2.2.0`；存量 `v2.1.3` 及更早桌面客户端连接本版本服务端时，服务端将通过 `ComposeCapabilities` 自动裁剪 `mac-x64` 与 `linux-x64` 运行时包字段并保留 `/v1/knowledge/spaces/:spaceId/manifest` 全量接口向下兼容。
+
 ## [2.1.3] - 2026-12-26
 
 ### 改进

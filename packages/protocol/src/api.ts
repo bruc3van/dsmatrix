@@ -52,6 +52,8 @@ export const API = {
   quotas: '/v1/quotas',
   /** Enterprise knowledge base spaces, manifests, and subscriptions. */
   knowledgeSpaces: '/v1/knowledge/spaces',
+  /** Enterprise knowledge base cross-space full-text search. */
+  knowledgeSearch: '/v1/knowledge/search',
   /** Enterprise knowledge base content-addressed blob downloads. */
   knowledgeBlobs: '/v1/knowledge/blobs',
   /** Enterprise knowledge base employee submissions. */
@@ -302,6 +304,41 @@ export interface KnowledgeManifestResponse {
   manifestHash: string
   documents: KnowledgeManifestEntry[]
   folders?: string[]
+}
+
+export interface KnowledgeSpaceChangesResponse {
+  spaceId: string
+  slug: string
+  manifestRevision: number
+  manifestHash: string
+  incremental: boolean
+  nextCursor: string | null
+  hasMore: boolean
+  documents: KnowledgeManifestEntry[]
+  deletedDocumentIds: string[]
+  folders?: string[]
+  deletedFolders?: string[]
+}
+
+export interface KnowledgeSearchHit {
+  documentId: string
+  spaceId: string
+  spaceSlug: string
+  spaceName: string
+  relPath: string
+  title: string
+  snippet: string
+  sha256: string
+  sizeBytes: number
+  version: number
+  mimeType: string
+  synced: boolean
+  updatedAt: string
+}
+
+export interface KnowledgeSearchResponse {
+  query: string
+  results: KnowledgeSearchHit[]
 }
 
 export interface KnowledgeSubmissionItem {

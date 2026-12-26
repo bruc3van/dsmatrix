@@ -5541,6 +5541,53 @@ export async function createApp(options: AppOptions): Promise<App> {
     await sendJsonCompressed(ctx.req, ctx.res, 200, manifest)
   })
 
+  router.get(API.knowledgeSpaces + '/:spaceId/changes', async (ctx) => {
+    const { person } = await authenticateKnowledgeToken(ctx, false)
+    const spaceId = ctx.params['spaceId'] ?? ''
+    const rawSince = ctx.url.searchParams.get('sinceRevision')
+    const parsedSince = rawSince !== null && rawSince !== '' ? Number.parseInt(rawSince, 10) : 0
+    if (rawSince !== null && rawSince !== '' && (!Number.isSafeInteger(parsedSince) || parsedSince < 0)) {
+      throw new HttpError(400, 'invalid_since_revision', 'sinceRevision must be a non-negative integer')
+    }
+    const rawLimit = ctx.url.searchParams.get('limit')
+    const parsedLimit = rawLimit !== null && rawLimit !== '' ? Number.parseInt(rawLimit, 10) : 1000
+    if (rawLimit !== null && rawLimit !== '' && (!Number.isSafeInteger(parsedLimit) || parsedLimit < 1)) {
+      throw new HttpError(400, 'invalid_limit', 'limit must be a positive integer')
+    }
+    const cursor = ctx.url.searchParams.get('cursor') ?? undefined
+    try {
+      const changes = await knowledgeStore.getSpaceChanges(spaceId, {
+        sinceRevision: parsedSince,
+        ...(cursor !== undefined ? { cursor } : {}),
+        limit: Math.min(1000, parsedLimit),
+        person,
+      })
+      await sendJsonCompressed(ctx.req, ctx.res, 200, changes)
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 403) {
+        await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: truncateAuditTarget(spaceId), detail: { reason: 'changes_forbidden' } })
+      }
+      throw error
+    }
+  })
+
+  router.get(API.knowledgeSearch, async (ctx) => {
+    const { person } = await authenticateKnowledgeToken(ctx, false)
+    const query = (ctx.url.searchParams.get('q') ?? '').trim()
+    const spaceId = ctx.url.searchParams.get('spaceId') ?? undefined
+    const pathPrefix = ctx.url.searchParams.get('pathPrefix') ?? undefined
+    const rawLimit = ctx.url.searchParams.get('limit')
+    const parsedLimit = rawLimit !== null && rawLimit !== '' ? Number.parseInt(rawLimit, 10) : 20
+    const limit = Number.isSafeInteger(parsedLimit) && parsedLimit >= 1 ? Math.min(50, parsedLimit) : 20
+    const payload = await knowledgeStore.searchDocuments(person, {
+      query,
+      ...(spaceId !== undefined && spaceId !== '' ? { spaceId } : {}),
+      ...(pathPrefix !== undefined && pathPrefix !== '' ? { pathPrefix } : {}),
+      limit,
+    })
+    sendJson(ctx.res, 200, payload)
+  })
+
   router.get(API.knowledgeBlobs + '/:sha256', async (ctx) => {
     const { person } = await authenticateKnowledgeToken(ctx, false)
     const digest = ctx.params['sha256'] ?? ''
