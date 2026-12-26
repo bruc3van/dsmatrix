@@ -374,7 +374,7 @@ try {
   // Verify profile KB picker greys out project spaces with explicit disabled state & reason while keeping department spaces selectable
   await page.goto(`${base}/console/#/profiles/${profRes.body.id}/extensions`)
   await page.reload()
-  await page.getByRole('button', { name: /从知识库选择|Choose from knowledge base/ }).click()
+  await page.getByRole('button', { name: /从知识库选择|Select from knowledge base/ }).click()
   const kbPickerDialog = page.locator('dialog[open]')
   await kbPickerDialog.waitFor()
   const disabledProjectCard = kbPickerDialog.locator('.check.disabled', { hasText: 'Project X' })
