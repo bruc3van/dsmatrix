@@ -1,6 +1,7 @@
-/** The shared protocol: validation, signatures, profile merge and device proofs. */
+/** The shared protocol: validation, signatures, profile merge and device proofs (node:test suite). */
 import assert from 'node:assert/strict'
 import { createPrivateKey, generateKeyPairSync } from 'node:crypto'
+import { describe, test } from 'node:test'
 import {
   canonicalJson, checkDeviceProof, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, generateOrganizationKey, isLoopbackHost, keyFingerprint, logoToSafeImageUrl, mergeProfiles,
   OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION, parseAndValidateCaPem, signClientUpdateFeed, signDocument, TLS_CA_SCHEMA, usableOffline, validateDesiredState, validateEnrollment, validateProfileSpec,
@@ -12,6 +13,7 @@ const base = {
   schema: 'dsmatrix/desired-state', version: 1, revision: 3, issuedAt: '2026-11-15T00:00:00Z',
   organization: { id: 'acme', name: 'Acme' },
 }
+
 const full = {
   ...base,
   models: { providers: { 'acme-gateway': { api: 'openai-completions', baseURL: 'https://llm.acme.example/v1', credential: 'DSMATRIX_ORG_GATEWAY_KEY', models: [{ id: 'deepseek-chat', contextWindow: 128000, maxTokens: 16384, input: ['text', 'image'], reasoningEfforts: { off: null, low: 'low', medium: 'medium', high: 'high' } }] } } },
@@ -21,514 +23,507 @@ const full = {
   tools: { deny: ['bash', 'pwsh'], message: 'Blocked by Acme IT' },
   updates: { feedUrl: 'https://mirror.acme.example/dsmatrix-latest.json' }, offline: { graceDays: 3 },
 }
-assert.equal(validateDesiredState(full).ok, true, JSON.stringify(validateDesiredState(full)))
-for (const [label, doc, path] of [
-  ['unknown field', { ...base, colour: 'blue' }, '$.colour'],
-  ['future version', { ...base, version: 2 }, '$.version'],
-  ['floating plugin version', { ...base, plugins: { required: [{ name: 'x', spec: 'x@^1.0.0' }] } }, '$.plugins.required[0].spec'],
-  ['unpinned git', { ...base, plugins: { required: [{ name: 'x', spec: 'git+https://example.com/x.git#main' }] } }, '$.plugins.required[0].spec'],
-  ['required and blocked', { ...base, plugins: { blocked: ['x'], required: [{ name: 'x', spec: 'x@1.0.0' }] } }, '$.plugins.required[0].name'],
-  ['escaping skill path', { ...base, skills: [{ name: 's', files: { 'SKILL.md': '', '../x': '' } }] }, '$.skills[0].files.../x'],
-  ['skill without SKILL.md', { ...base, skills: [{ name: 's', files: { 'a.md': '' } }] }, '$.skills[0].files'],
-  ['credential-bearing URL', { ...base, plugins: { indexes: ['https://u:p@x.example/i.json'] } }, '$.plugins.indexes[0]'],
-  ['lowercase credential', { ...base, credentials: { key: 'v' } }, '$.credentials.key'],
-  ['empty model input', { ...base, models: { providers: { p: { api: 'openai-completions', baseURL: 'https://x.example/v1', models: [{ id: 'm', input: [] }] } } } }, '$.models.providers.p.models[0].input'],
-  ['unknown model modality', { ...base, models: { providers: { p: { api: 'openai-completions', baseURL: 'https://x.example/v1', models: [{ id: 'm', input: ['text', 'video'] }] } } } }, '$.models.providers.p.models[0].input[1]'],
-  ['empty reasoningEfforts', { ...base, models: { providers: { p: { api: 'openai-completions', baseURL: 'https://x.example/v1', models: [{ id: 'm', reasoningEfforts: {} }] } } } }, '$.models.providers.p.models[0].reasoningEfforts'],
-  ['reasoningEfforts off only', { ...base, models: { providers: { p: { api: 'openai-completions', baseURL: 'https://x.example/v1', models: [{ id: 'm', reasoningEfforts: { off: null } }] } } } }, '$.models.providers.p.models[0].reasoningEfforts'],
-  ['reasoningEfforts null non-off', { ...base, models: { providers: { p: { api: 'openai-completions', baseURL: 'https://x.example/v1', models: [{ id: 'm', reasoningEfforts: { low: null } }] } } } }, '$.models.providers.p.models[0].reasoningEfforts.low'],
-  ['reasoningEfforts empty wire', { ...base, models: { providers: { p: { api: 'openai-completions', baseURL: 'https://x.example/v1', models: [{ id: 'm', reasoningEfforts: { high: '' } }] } } } }, '$.models.providers.p.models[0].reasoningEfforts.high'],
-  ['reasoningEfforts unknown level', { ...base, models: { providers: { p: { api: 'openai-completions', baseURL: 'https://x.example/v1', models: [{ id: 'm', reasoningEfforts: { ultra: 'ultra' } }] } } } }, '$.models.providers.p.models[0].reasoningEfforts.ultra'],
-]) {
-  const result = validateDesiredState(doc)
-  assert.equal(result.ok, false, label)
-  assert.equal(result.path, path, label + ': ' + JSON.stringify(result))
-}
-assert.equal(validateDesiredState({
-  ...base,
-  models: { providers: { p: { api: 'openai-completions', baseURL: 'https://x.example/v1', models: [{ id: 'm', reasoningEfforts: false, input: ['text', 'text'] }] } } },
-}).ok, true, 'reasoningEfforts: false and deduplicated input modalities are valid')
-console.log('✓ desired-state validation accepts the full shape and names the first violation')
 
-const repeatedArgs = validateDesiredState({
-  ...base,
-  mcp: [{ name: 'docker', transport: 'stdio', command: 'docker', args: ['--volume', '/a:/a', '--volume', '/b:/b'] }],
-})
-assert.equal(repeatedArgs.ok, true, 'repeated CLI flags are meaningful and must be accepted')
-assert.equal(validateDesiredState({ ...base, mcp: [{ name: 'bad', transport: 'stdio', command: 'x', args: [1] }] }).ok, false, 'args remain strings')
-console.log('✓ MCP validation keeps ordered duplicate process arguments')
+describe('protocol contract', () => {
+  test('desired-state validation accepts the full shape and names the first violation', () => {
+    assert.equal(validateDesiredState(full).ok, true, JSON.stringify(validateDesiredState(full)))
+    for (const [label, doc, path] of [
+      ['unknown field', { ...base, colour: 'blue' }, '$.colour'],
+      ['future version', { ...base, version: 2 }, '$.version'],
+      ['floating plugin version', { ...base, plugins: { required: [{ name: 'x', spec: 'x@^1.0.0' }] } }, '$.plugins.required[0].spec'],
+      ['unpinned git', { ...base, plugins: { required: [{ name: 'x', spec: 'git+https://example.com/x.git#main' }] } }, '$.plugins.required[0].spec'],
+      ['required and blocked', { ...base, plugins: { blocked: ['x'], required: [{ name: 'x', spec: 'x@1.0.0' }] } }, '$.plugins.required[0].name'],
+      ['escaping skill path', { ...base, skills: [{ name: 's', files: { 'SKILL.md': '', '../x': '' } }] }, '$.skills[0].files.../x'],
+      ['skill without SKILL.md', { ...base, skills: [{ name: 's', files: { 'a.md': '' } }] }, '$.skills[0].files'],
+      ['credential-bearing URL', { ...base, plugins: { indexes: ['https://u:p@x.example/i.json'] } }, '$.plugins.indexes[0]'],
+      ['lowercase credential', { ...base, credentials: { key: 'v' } }, '$.credentials.key'],
+      ['empty model input', { ...base, models: { providers: { p: { api: 'openai-completions', baseURL: 'https://x.example/v1', models: [{ id: 'm', input: [] }] } } } }, '$.models.providers.p.models[0].input'],
+      ['unknown model modality', { ...base, models: { providers: { p: { api: 'openai-completions', baseURL: 'https://x.example/v1', models: [{ id: 'm', input: ['text', 'video'] }] } } } }, '$.models.providers.p.models[0].input[1]'],
+      ['empty reasoningEfforts', { ...base, models: { providers: { p: { api: 'openai-completions', baseURL: 'https://x.example/v1', models: [{ id: 'm', reasoningEfforts: {} }] } } } }, '$.models.providers.p.models[0].reasoningEfforts'],
+      ['reasoningEfforts off only', { ...base, models: { providers: { p: { api: 'openai-completions', baseURL: 'https://x.example/v1', models: [{ id: 'm', reasoningEfforts: { off: null } }] } } } }, '$.models.providers.p.models[0].reasoningEfforts'],
+      ['reasoningEfforts null non-off', { ...base, models: { providers: { p: { api: 'openai-completions', baseURL: 'https://x.example/v1', models: [{ id: 'm', reasoningEfforts: { low: null } }] } } } }, '$.models.providers.p.models[0].reasoningEfforts.low'],
+      ['reasoningEfforts empty wire', { ...base, models: { providers: { p: { api: 'openai-completions', baseURL: 'https://x.example/v1', models: [{ id: 'm', reasoningEfforts: { high: '' } }] } } } }, '$.models.providers.p.models[0].reasoningEfforts.high'],
+      ['reasoningEfforts unknown level', { ...base, models: { providers: { p: { api: 'openai-completions', baseURL: 'https://x.example/v1', models: [{ id: 'm', reasoningEfforts: { ultra: 'ultra' } }] } } } }, '$.models.providers.p.models[0].reasoningEfforts.ultra'],
+    ]) {
+      const result = validateDesiredState(doc)
+      assert.equal(result.ok, false, label)
+      assert.equal(result.path, path, label + ': ' + JSON.stringify(result))
+    }
+    assert.equal(validateDesiredState({
+      ...base,
+      models: { providers: { p: { api: 'openai-completions', baseURL: 'https://x.example/v1', models: [{ id: 'm', reasoningEfforts: false, input: ['text', 'text'] }] } } },
+    }).ok, true, 'reasoningEfforts: false and deduplicated input modalities are valid')
 
-assert.equal(canonicalJson({ b: 1, a: [true, { d: null, c: 'x' }], u: undefined }), '{"a":[true,{"c":"x","d":null}],"b":1}')
-const org = generateOrganizationKey()
-const signed = signDocument(full, org.privateKeyPem)
-assert.deepEqual(verifyDocument(JSON.parse(JSON.stringify(signed)), [org.record]), { ok: true, value: full })
-const signedWithKeyObject = signDocument(full, createPrivateKey(org.privateKeyPem), org.record.keyId)
-assert.deepEqual(verifyDocument(JSON.parse(JSON.stringify(signedWithKeyObject)), [org.record]), { ok: true, value: full }, 'signDocument accepts cached KeyObject and keyId')
-const tampered = structuredClone(signed); tampered.payload.tools.deny = []
-assert.equal(verifyDocument(tampered, [org.record]).ok, false, 'a changed payload fails')
-assert.equal(verifyDocument(signed, [generateOrganizationKey().record]).ok, false, 'an unpinned key fails')
-const forged = { ...org.record, keyId: signed.signature.keyId, publicKey: generateOrganizationKey().record.publicKey }
-assert.equal(verifyDocument(signed, [forged]).ok, false, 'a key relabelled with another id fails')
-console.log('✓ signatures verify only with a pinned key and only for the exact payload')
-
-const enrollment = { schema: 'dsmatrix/enrollment', version: 1, server: 'https://dsh.acme.example', organization: { id: 'acme', name: 'Acme' }, keys: [org.record] }
-assert.equal(validateEnrollment(enrollment).ok, true)
-assert.equal(validateEnrollment({ ...enrollment, server: 'https://dsh.acme.example/app' }).ok, false)
-assert.equal(validateEnrollment({ ...enrollment, keys: [] }).ok, false)
-console.log('✓ enrollment files name an origin and pin at least one key')
-
-assert.equal(OAUTH_CLIENT_ID, 'dsmatrix')
-assert.equal(DEVICE_ID_HEADER, 'x-dsmatrix-device-id')
-assert.equal(DEVICE_PROOF_HEADER, 'x-dsmatrix-device-proof')
-assert.equal(PROTOCOL_HEADER, 'x-dsmatrix-protocol')
-assert.equal(validateDesiredState({ ...base, schema: 'dsh-desktop-pro/desired-state' }).ok, false, 'legacy desired-state schema must be rejected')
-assert.equal(validateEnrollment({ ...enrollment, schema: 'dsh-desktop-pro/enrollment' }).ok, false, 'legacy enrollment schema must be rejected')
-console.log('✓ DSMatrix protocol constants and legacy schema rejection verified')
-
-const company = validateProfileSpec({ tools: { deny: ['bash'] }, plugins: { blocked: ['dsh-purge'], required: [{ name: 'a', spec: 'a@1.0.0' }] }, offline: { graceDays: 7 } })
-const finance = validateProfileSpec({ tools: { deny: ['web_fetch'] }, plugins: { required: [{ name: 'a', spec: 'a@2.0.0' }, { name: 'dsh-purge', spec: 'dsh-purge@1.0.0' }] }, offline: { graceDays: 30 } })
-assert.equal(company.ok && finance.ok, true)
-const merged = mergeProfiles([company.value, finance.value])
-assert.deepEqual(merged.tools.deny, ['bash', 'web_fetch'], 'denials accumulate')
-assert.deepEqual(merged.plugins.required, [{ name: 'a', spec: 'a@2.0.0' }], 'specific wins, blocked never required')
-assert.equal(merged.offline.graceDays, 7, 'the shorter grace wins')
-assert.equal(validateProfileSpec({ credentials: {} }).ok, false, 'profiles never carry credentials')
-const route = id => ({ api: 'openai-completions', baseURL: 'https://example.invalid/v1', models: [{ id }] })
-const sharedModels = { models: { providers: { shared: route('old') }, default: { provider: 'shared', model: 'old' } } }
-const personalModels = { models: { providers: { shared: route('new') } } }
-const combined = mergeProfiles([sharedModels, personalModels])
-assert.equal(combined.models.default, undefined, 'an inherited default cannot point at a replaced model')
-assert.equal(validateProfileSpec(combined).ok, true)
-assert.deepEqual(mergeProfiles([sharedModels, personalModels, { models: { providers: { shared: route('old') } } }]).models.default, sharedModels.models.default)
-const withMcpLibs = mergeProfiles([{ mcpLibrary: ['context7', 'github'] }, { mcpLibrary: ['github', 'fetch'] }])
-assert.deepEqual(withMcpLibs.mcpLibrary, ['context7', 'github', 'fetch'], 'mcpLibrary unions across profile layers in order')
-console.log('✓ profile merge: settings follow the most specific profile, restrictions only accumulate')
-
-const { privateKey, publicKey } = generateKeyPairSync('ed25519')
-const proof = createDeviceProof(privateKey, 'get', '/v1/desired-state', 1_800_000_000_000)
-assert.equal(checkDeviceProof(publicKey, proof, 'GET', '/v1/desired-state', 1_800_000_060_000), true)
-assert.equal(checkDeviceProof(publicKey, proof, 'GET', '/v1/status', 1_800_000_060_000), false, 'bound to the path')
-assert.equal(checkDeviceProof(publicKey, proof, 'GET', '/v1/desired-state', 1_800_001_000_000), false, 'expires')
-const posted = createDeviceProof(privateKey, 'POST', '/v1/status', 1_800_000_000_000, '{"result":"applied"}')
-assert.equal(checkDeviceProof(publicKey, posted, 'POST', '/v1/status', 1_800_000_000_000, '{"result":"applied"}'), true)
-assert.equal(checkDeviceProof(publicKey, posted, 'POST', '/v1/status', 1_800_000_000_000, '{"result":"failed"}'), false, 'bound to the body')
-const proofA = createDeviceProof(privateKey, 'GET', '/v1/desired-state', 1_800_000_000_000, '')
-const proofB = createDeviceProof(privateKey, 'GET', '/v1/desired-state', 1_800_000_000_000, '')
-assert.notEqual(proofA, proofB, 'same-millisecond device proofs include unique nonces')
-assert.equal(checkDeviceProof(publicKey, proofA, 'GET', '/v1/desired-state', 1_800_000_000_000, ''), true)
-assert.equal(checkDeviceProof(publicKey, proofB, 'GET', '/v1/desired-state', 1_800_000_000_000, ''), true)
-const legacyProof = createDeviceProof(privateKey, 'GET', '/v1/desired-state', 1_800_000_000_000, '', '')
-assert.equal(legacyProof.split('.').length, 2, 'empty nonce produces legacy 2-part proof')
-assert.equal(checkDeviceProof(publicKey, legacyProof, 'GET', '/v1/desired-state', 1_800_000_000_000, ''), true, 'legacy 2-part proof remains accepted')
-console.log('✓ device proofs bind method, path, time, nonce and body (with legacy 2-part compatibility)')
-
-const day = 86_400_000
-assert.equal(usableOffline({ ...base, offline: { graceDays: 3 } }, 0, 2 * day), true)
-assert.equal(usableOffline({ ...base, offline: { graceDays: 3 } }, 0, 4 * day), false)
-assert.equal(usableOffline({ ...base, expiresAt: '1970-01-02T00:00:00Z' }, 0, 1.5 * day), false)
-console.log('✓ cached documents expire after their grace period')
-
-const branded = validateDesiredState({
-  ...base,
-  branding: {
-    appName: 'Acme AI',
-    workbenchTitle: 'Acme Workspace',
-    logoSvg: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/></svg>',
-  },
-})
-assert.equal(branded.ok, true)
-assert.equal(branded.value.branding.appName, 'Acme AI')
-assert.equal(validateDesiredState({
-  ...base,
-  branding: { logoSvg: '<svg><script>alert(1)</script></svg>' },
-}).ok, false, 'unsafe SVG in branding must be rejected')
-assert.throws(() => validateSafeLogoSvg('<svg onload="x()"></svg>'))
-assert.equal(
-  validateSafeLogoSvg('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=').startsWith('data:image/png;base64,'),
-  true,
-)
-assert.equal(
-  validateSafeLogoSvg('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><defs><linearGradient id="g"><stop offset="0%" stop-color="#111"/></linearGradient></defs><path fill="url(#g)" d="M0 0h24v24H0z"/></svg>').includes('xmlns="http://www.w3.org/2000/svg"'),
-  true,
-  'legitimate SVG with xmlns and local gradient url(#id) must be accepted',
-)
-assert.ok(logoToSafeImageUrl('<svg viewBox="0 0 24 24"><rect width="20" height="20"/></svg>')?.startsWith('data:image/svg+xml;charset=utf-8,'))
-assert.equal(logoToSafeImageUrl('<svg><script>alert(1)</script></svg>'), null)
-assert.throws(() => validateSafeLogoSvg('data:image/svg+xml;base64,PHN2Zz48L3N2Zz4='))
-for (const attack of [
-  '<svg><a href="jav&#x61;script:alert(1)"><rect width="10" height="10"/></a></svg>',
-  '<svg><rect fill="url(//evil.com/track)" width="10" height="10"/></svg>',
-  '<svg><path d="M0 0" fill="&#x6a;avascript:x"/></svg>',
-  '<svg><style>body{background:url(//evil.com)}</style></svg>',
-  '<svg><animate attributeName="href" to="javascript:alert(1)"/></svg>',
-  '<svg><set attributeName="onbegin" to="alert(1)"/></svg>',
-  '<svg style="background:url(//evil.com/x)"><rect/></svg>',
-  '<svg xmlns="http://evil.example/ns"><rect/></svg>',
-  '<svg><rect/><script/></svg>',
-]) {
-  assert.throws(() => validateSafeLogoSvg(attack), 'must reject unsafe SVG vector: ' + attack)
-}
-for (const spec of ['http://npm.internal/a.tgz', 'https://cdn.example/a.tar.gz']) {
-  assert.equal(validateDesiredState({ ...base, plugins: { required: [{ name: 'a', spec }] } }).ok, true, 'tarball spec accepted: ' + spec)
-}
-for (const [label, spec] of [
-  ['tarball with credentials', 'http://u:p@host/a.tgz'],
-  ['non-tarball URL', 'http://host/a.zip'],
-]) {
-  const res = validateDesiredState({ ...base, plugins: { required: [{ name: 'a', spec }] } })
-  assert.equal(res.ok, false, label)
-  assert.equal(res.path, '$.plugins.required[0].spec')
-}
-console.log('✓ enterprise branding validates inline SVG / safe PNG data URLs and rejects unsafe payloads')
-
-// Offline Agent runtime policy validation & profile merging
-const validAr = validateDesiredState({
-  ...base,
-  agentRuntime: {
-    python: 'bundled',
-    packages: {
-      'win-x64': { sha256: 'A'.repeat(64), url: 'http://intranet.example/rt.zip' },
-      'mac-arm64': { sha256: 'b'.repeat(64) },
-    },
-  },
-})
-assert.equal(validAr.ok, true)
-assert.equal(validAr.value.agentRuntime.packages['win-x64'].sha256, 'a'.repeat(64), 'sha256 normalizes to lowercase')
-
-for (const [label, arDoc, path] of [
-  ['invalid python mode', { python: 'system' }, '$.agentRuntime.python'],
-  ['unknown platform key', { packages: { 'linux-x64': { sha256: 'a'.repeat(64) } } }, '$.agentRuntime.packages.linux-x64'],
-  ['short sha256', { packages: { 'win-x64': { sha256: 'abcd' } } }, '$.agentRuntime.packages.win-x64.sha256'],
-  ['non-hex sha256', { packages: { 'win-x64': { sha256: 'g'.repeat(64) } } }, '$.agentRuntime.packages.win-x64.sha256'],
-  ['url with credentials', { packages: { 'mac-arm64': { sha256: 'a'.repeat(64), url: 'https://u:p@host/rt.zip' } } }, '$.agentRuntime.packages.mac-arm64.url'],
-  ['non-http url', { packages: { 'mac-arm64': { sha256: 'a'.repeat(64), url: 'file:///tmp/rt.zip' } } }, '$.agentRuntime.packages.mac-arm64.url'],
-]) {
-  const res = validateDesiredState({ ...base, agentRuntime: arDoc })
-  assert.equal(res.ok, false, label)
-  assert.equal(res.path, path, label + ': ' + JSON.stringify(res))
-}
-
-const arMerged = mergeProfiles([
-  { agentRuntime: { python: 'bundled', packages: { 'win-x64': { sha256: '1'.repeat(64) } } } },
-  { agentRuntime: { python: 'local-first', packages: { 'mac-arm64': { sha256: '2'.repeat(64) } } } },
-])
-assert.equal(arMerged.agentRuntime.python, 'local-first')
-assert.equal(arMerged.agentRuntime.packages['win-x64'].sha256, '1'.repeat(64))
-assert.equal(arMerged.agentRuntime.packages['mac-arm64'].sha256, '2'.repeat(64))
-assert.equal(validateProfileSpec(arMerged).ok, true)
-console.log('✓ agentRuntime policy validation and profile merge rules verified')
-
-// Knowledge space validation & protocol v10/v11/v12 extensions
-assert.equal(PROTOCOL_VERSION, 12)
-const v11Doc = validateDesiredState({
-  ...base,
-  mcpPolicy: { allowUserDefined: false },
-  tools: {
-    deny: ['bash', 'mcp__GitHub__get-Issue'],
-    denyCapabilities: ['desktop-automation', 'host-control'],
-    denyMcp: [{ server: 'github', tool: 'admin.reset' }, { server: 'jira' }],
-    message: 'Disabled by policy',
-  },
-  security: {
-    locked: true,
-    profile: 'strict',
-    disallowDangerFullAccess: true,
-    disablePtcNodeApi: true,
-    files: { protectSensitiveRead: true, protectEnvFiles: true },
-    commands: { enabled: true, optionalHardening: { wsl: true, osascript: false } },
-    network: { egress: { allowIntranetHttp: false, remoteHttpEffect: 'deny', denyDomains: ['*.evil.example'] } },
-    dlp: { enabled: true, action: 'redact', excludePublicExamples: true },
-    gatewayDlpSummary: { enabled: true, action: 'block' },
-  },
-})
-assert.equal(v11Doc.ok, true, 'protocol v11 desired state with security, mcpPolicy, denyCapabilities, and mixed-case MCP tool names must validate')
-assert.equal(validateDesiredState({
-  ...base,
-  tools: { denyCapabilities: ['unknown-cap'] },
-}).ok, false, 'unknown tool capability must be rejected')
-const v11ProfileA = validateProfileSpec({
-  tools: { denyCapabilities: ['desktop-automation'], denyMcp: [{ server: 'jira' }] },
-  mcpPolicy: { allowUserDefined: true },
-  securityProfile: 'relaxed',
-})
-const v11ProfileB = validateProfileSpec({
-  tools: { denyCapabilities: ['host-control', 'desktop-automation'], denyMcp: [{ server: 'jira' }, { server: 'github', tool: 'delete' }] },
-  mcpPolicy: { allowUserDefined: false },
-  securityProfile: 'strict',
-})
-assert.equal(v11ProfileA.ok && v11ProfileB.ok, true)
-const v11Merged = mergeProfiles([v11ProfileA.value, v11ProfileB.value])
-assert.deepEqual(v11Merged.tools.denyCapabilities, ['desktop-automation', 'host-control'])
-assert.deepEqual(v11Merged.tools.denyMcp, [{ server: 'jira' }, { server: 'github', tool: 'delete' }])
-assert.equal(v11Merged.mcpPolicy.allowUserDefined, false, 'false allowUserDefined wins monotonically')
-assert.equal(v11Merged.securityProfile, 'strict', 'strictest securityProfile wins on merge')
-const bundleDoc = validateDesiredState({
-  ...base,
-  skills: [{ name: 'bundled-skill', bundle: { sha256: 'a'.repeat(64), fileCount: 2, totalBytes: 128 } }],
-})
-assert.equal(bundleDoc.ok, true, 'protocol v10 skill.bundle must validate')
-assert.equal(validateDesiredState({
-  ...base,
-  skills: [{ name: 'both', files: { 'SKILL.md': '# hi' }, bundle: { sha256: 'a'.repeat(64), fileCount: 1, totalBytes: 4 } }],
-}).ok, false, 'skill must not set both files and bundle')
-assert.equal(validateDesiredState({
-  ...base,
-  skills: [{ name: 'bad-sha', bundle: { sha256: 'not-hex', fileCount: 1, totalBytes: 4 } }],
-}).ok, false, 'skill.bundle.sha256 must be 64-char hex')
-const kbDoc = validateDesiredState({
-  ...base,
-  knowledge: {
-    serverUrl: 'https://kb.example',
-    credential: 'DSMATRIX_KB_TOKEN',
-    spaces: [
-      { id: 'kbs_1', slug: 'specs', name: 'Specs', spaceType: 'department', isManager: true, permission: 'maintain', syncPolicy: 'auto', subscribed: true },
-      { id: 'kbs_2', slug: 'docs', name: 'Docs', spaceType: 'project', isManager: false, permission: 'read', syncPolicy: 'auto', subscribed: true },
-    ],
-  },
-})
-assert.equal(kbDoc.ok, true)
-assert.equal(validateDesiredState({
-  ...base,
-  knowledge: {
-    serverUrl: 'https://kb.example',
-    credential: 'DSMATRIX_KB_TOKEN',
-    spaces: [
-      { id: 'kbs_1', slug: 'specs', name: 'Specs', spaceType: 'invalid', permission: 'read', syncPolicy: 'auto', subscribed: true },
-    ],
-  },
-}).ok, false, 'invalid spaceType must be rejected')
-const kbDownloadRejected = validateDesiredState({
-  ...base,
-  knowledge: {
-    serverUrl: 'https://kb.example',
-    credential: 'DSMATRIX_KB_TOKEN',
-    spaces: [
-      { id: 'kbs_1', slug: 'specs', name: 'Specs', permission: 'read', syncPolicy: 'auto', subscribed: true, allowDownload: false },
-    ],
-  },
-})
-assert.equal(kbDownloadRejected.ok, false)
-assert.equal(kbDownloadRejected.path, '$.knowledge.spaces[0].allowDownload')
-console.log('✓ protocol v9 knowledge space closed-world validation verified')
-const mandatoryDoc = validateDesiredState({
-  ...base,
-  updates: { feedUrl: 'https://intranet.example/v1/client-updates/dsmatrix-latest.json', autoCheck: true, force: true, minVersion: '0.11.0-rc.1' },
-})
-assert.equal(mandatoryDoc.ok, true)
-assert.equal(mandatoryDoc.value.updates.force, true)
-assert.equal(mandatoryDoc.value.updates.minVersion, '0.11.0-rc.1')
-for (const [label, updatesDoc, path] of [
-  ['non-boolean force', { force: 'yes' }, '$.updates.force'],
-  ['invalid minVersion prefix', { force: true, minVersion: 'v0.11.0' }, '$.updates.minVersion'],
-  ['invalid minVersion text', { force: true, minVersion: 'latest' }, '$.updates.minVersion'],
-  ['unknown updates key', { channel: 'beta' }, '$.updates.channel'],
-]) {
-  const res = validateDesiredState({ ...base, updates: updatesDoc })
-  assert.equal(res.ok, false, label)
-  assert.equal(res.path, path, label + ': ' + JSON.stringify(res))
-}
-const mergedUpdates = mergeProfiles([
-  { updates: { feedUrl: 'https://server.example/v1/client-updates/dsmatrix-latest.json', autoCheck: true, force: true, minVersion: '0.11.0' } },
-  { updates: { minVersion: '0.12.0' } },
-])
-assert.deepEqual(mergedUpdates.updates, {
-  feedUrl: 'https://server.example/v1/client-updates/dsmatrix-latest.json',
-  autoCheck: true,
-  force: true,
-  minVersion: '0.12.0',
-})
-assert.equal(validateProfileSpec(mergedUpdates).ok, true)
-console.log('✓ mandatory client update policy (force/minVersion) validation and profile merge verified')
-
-const cuaDoc = validateDesiredState({ ...base, cua: { disabled: true } })
-assert.equal(cuaDoc.ok, true)
-assert.equal(cuaDoc.value.cua?.disabled, true)
-assert.equal(validateDesiredState({ ...base, cua: { disabled: 'yes' } }).ok, false)
-const cuaMerged = mergeProfiles([{ cua: { disabled: true } }, { cua: { disabled: false } }])
-assert.equal(cuaMerged.cua?.disabled, true)
-assert.equal(validateProfileSpec(cuaMerged).ok, true)
-console.log('✓ CUA policy validation and restrictive merge verified')
-
-// Plugin install policies (exact / min / seed / manual) validation & profile merge
-const pluginPoliciesDoc = validateDesiredState({
-  ...base,
-  plugins: {
-    required: [
-      { name: 'pkg-exact', spec: 'pkg-exact@1.0.0' },
-      { name: 'pkg-min', spec: 'pkg-min@1.2.0', policy: 'min' },
-      { name: 'pkg-seed', spec: 'pkg-seed@1.0.6', policy: 'seed' },
-      { name: 'pkg-manual', spec: 'pkg-manual@2.0.0', policy: 'manual' },
-    ],
-  },
-})
-assert.equal(pluginPoliciesDoc.ok, true)
-assert.deepEqual(pluginPoliciesDoc.value.plugins?.required?.map(p => p.policy), [undefined, 'min', 'seed', 'manual'])
-for (const [label, badPlugin] of [
-  ['invalid policy value', { name: 'pkg', spec: 'pkg@1.0.0', policy: 'always' }],
-  ['non-string policy', { name: 'pkg', spec: 'pkg@1.0.0', policy: 1 }],
-]) {
-  const res = validateDesiredState({ ...base, plugins: { required: [badPlugin] } })
-  assert.equal(res.ok, false, label)
-  assert.equal(res.path, '$.plugins.required[0].policy', label)
-}
-const mergedPlugins = mergeProfiles([
-  { plugins: { required: [{ name: 'pkg-a', spec: 'pkg-a@1.0.0', policy: 'seed' }, { name: 'pkg-b', spec: 'pkg-b@1.0.0', policy: 'exact' }] } },
-  { plugins: { required: [{ name: 'pkg-a', spec: 'pkg-a@1.1.0', policy: 'min' }], blocked: ['pkg-b'] } },
-])
-assert.deepEqual(mergedPlugins.plugins?.required, [{ name: 'pkg-a', spec: 'pkg-a@1.1.0', policy: 'min' }])
-assert.equal(validateProfileSpec(mergedPlugins).ok, true)
-console.log('✓ plugin install policies (exact/min/seed/manual) validation and profile merge verified')
-
-// Enterprise knowledge base config validation & ProfileSpec.knowledgeLibrary
-const validKnowledge = validateDesiredState({
-  ...base,
-  credentials: { DSMATRIX_KB_TOKEN: 'kb-dsmatrix-token' },
-  knowledge: {
-    serverUrl: 'https://kb.acme.example',
-    credential: 'DSMATRIX_KB_TOKEN',
-    maxFileBytes: 50 * 1024 * 1024,
-    maxLocalBytes: 5 * 1024 * 1024 * 1024,
-    spaces: [
-      {
-        id: 'kbs_eng-01',
-        slug: 'engineering-specs',
-        name: '研发规范',
-        permission: 'maintain',
-        syncPolicy: 'auto',
-        subscribed: true,
-        allowContributions: true,
-        manifestRevision: 4,
-        manifestHash: 'a'.repeat(64),
-      },
-      {
-        id: 'kbs_fin-01',
-        slug: 'finance-policies',
-        name: '财务制度',
-        permission: 'read',
-        syncPolicy: 'optional',
-        subscribed: false,
-        allowContributions: false,
-      },
-    ],
-  },
-})
-assert.equal(validKnowledge.ok, true, JSON.stringify(validKnowledge))
-for (const [label, knowledge, path] of [
-  ['unknown knowledge key', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [], extra: true }, '$.knowledge.extra'],
-  ['invalid space id', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [{ id: 'bad_1', slug: 'eng', name: 'Eng', permission: 'read', syncPolicy: 'auto', subscribed: true }] }, '$.knowledge.spaces[0].id'],
-  ['invalid slug dot prefix', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [{ id: 'kbs_1', slug: '.objects', name: 'Eng', permission: 'read', syncPolicy: 'auto', subscribed: true }] }, '$.knowledge.spaces[0].slug'],
-  ['duplicate space id', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [{ id: 'kbs_1', slug: 'a', name: 'A', permission: 'read', syncPolicy: 'auto', subscribed: true }, { id: 'kbs_1', slug: 'b', name: 'B', permission: 'read', syncPolicy: 'auto', subscribed: true }] }, '$.knowledge.spaces[1].id'],
-  ['duplicate space slug', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [{ id: 'kbs_1', slug: 'dup', name: 'A', permission: 'read', syncPolicy: 'auto', subscribed: true }, { id: 'kbs_2', slug: 'dup', name: 'B', permission: 'read', syncPolicy: 'auto', subscribed: true }] }, '$.knowledge.spaces[1].slug'],
-  ['uppercase manifestHash', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [{ id: 'kbs_1', slug: 'a', name: 'A', permission: 'read', syncPolicy: 'auto', subscribed: true, manifestHash: 'A'.repeat(64) }] }, '$.knowledge.spaces[0].manifestHash'],
-  ['maxFileBytes out of range', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [], maxFileBytes: 524_288_001 }, '$.knowledge.maxFileBytes'],
-  ['maxLocalBytes out of range', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [], maxLocalBytes: 107_374_182_401 }, '$.knowledge.maxLocalBytes'],
-  ['invalid allowContributions type', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [{ id: 'kbs_1', slug: 'a', name: 'A', permission: 'read', syncPolicy: 'auto', subscribed: true, allowContributions: 'yes' }] }, '$.knowledge.spaces[0].allowContributions'],
-  ['invalid credential ref', { serverUrl: 'https://kb.acme.example', credential: 'lower_ref', spaces: [] }, '$.knowledge.credential'],
-]) {
-  const res = validateDesiredState({ ...base, knowledge })
-  assert.equal(res.ok, false, label)
-  assert.equal(res.path, path, label + ': ' + JSON.stringify(res))
-}
-const kbProfileA = validateProfileSpec({ knowledgeLibrary: ['kbs_alpha', 'kbs_beta', 'kbs_alpha'] })
-const kbProfileB = validateProfileSpec({ knowledgeLibrary: ['kbs_beta', 'kbs_gamma'] })
-assert.equal(kbProfileA.ok && kbProfileB.ok, true)
-assert.deepEqual(kbProfileA.value.knowledgeLibrary, ['kbs_alpha', 'kbs_beta'])
-assert.deepEqual(mergeProfiles([kbProfileA.value, kbProfileB.value]).knowledgeLibrary, ['kbs_alpha', 'kbs_beta', 'kbs_gamma'])
-const kbFolders = validateProfileSpec({ knowledgeLibrary: [{ spaceId: 'kbs_alpha', pathPrefix: '/eng\\frontend/' }, { spaceId: 'kbs_alpha', pathPrefix: 'eng' }, 'kbs_alpha'] })
-assert.equal(kbFolders.ok, true)
-assert.deepEqual(kbFolders.value.knowledgeLibrary, ['kbs_alpha'], 'whole-space reference reduces folder references')
-assert.equal(validateProfileSpec({ knowledgeLibrary: [{ spaceId: 'kbs_alpha', pathPrefix: 'eng//frontend' }] }).ok, false)
-assert.equal(validateProfileSpec({ knowledgeLibrary: ['invalid-id'] }).ok, false)
-console.log('✓ knowledge desired-state config and ProfileSpec.knowledgeLibrary validation/merge verified')
-
-// Signed client update feed (Ed25519) & enterprise TLS CA bundle contract.
-{
-  const feedKey = generateOrganizationKey()
-  const otherKey = generateOrganizationKey()
-  const feedPayload = {
-    version: '2.0.6',
-    pubDate: '2026-12-21T00:00:00.000Z',
-    notes: '### v2.0.6',
-    server: 'http://10.188.199.22:8080',
-    organizationId: 'acme',
-    revision: 7,
-    issuedAt: '2026-12-21T00:00:00.000Z',
-    platforms: {
-      'win-x64': {
-        url: 'http://10.188.199.22:8080/v1/client-updates/files/' + 'a'.repeat(64) + '/dsmatrix-2.0.6-win-x64.exe',
-        sha256: 'a'.repeat(64),
-      },
-    },
-  }
-  const signedFeed = signClientUpdateFeed(feedPayload, feedKey.privateKeyPem, feedKey.record.keyId)
-  const verifiedFeed = verifyClientUpdateFeed(signedFeed, [feedKey.record])
-  assert.equal(verifiedFeed.ok, true, JSON.stringify(verifiedFeed))
-  assert.equal(verifiedFeed.value.version, '2.0.6')
-  assert.equal(verifiedFeed.value.revision, 7)
-  assert.equal(verifiedFeed.value.server, 'http://10.188.199.22:8080')
-  assert.equal(verifiedFeed.value.organizationId, 'acme')
-  assert.equal(verifyClientUpdateFeed(feedPayload, [feedKey.record]).ok, false, 'unsigned feed rejected')
-  assert.equal(verifyClientUpdateFeed({ ...signedFeed, version: '2.0.7' }, [feedKey.record]).ok, false, 'tampered version rejected')
-  assert.equal(verifyClientUpdateFeed({ ...signedFeed, revision: 8 }, [feedKey.record]).ok, false, 'tampered revision rejected')
-  assert.equal(verifyClientUpdateFeed({ ...signedFeed, server: 'http://10.188.199.99:8080' }, [feedKey.record]).ok, false, 'tampered server rejected')
-  assert.equal(verifyClientUpdateFeed({ ...signedFeed, organizationId: 'other' }, [feedKey.record]).ok, false, 'tampered org id rejected')
-  assert.equal(verifyClientUpdateFeed({ ...signedFeed, platforms: { 'win-x64': { url: 'http://evil/a.exe', sha256: 'a'.repeat(64) } } }, [feedKey.record]).ok, false, 'tampered url rejected')
-  assert.equal(verifyClientUpdateFeed(signedFeed, [otherKey.record]).ok, false, 'unknown key rejected')
-
-  assert.equal(isLoopbackHost('localhost'), true)
-  assert.equal(isLoopbackHost('sub.localhost'), true)
-  assert.equal(isLoopbackHost('127.0.0.1'), true)
-  assert.equal(isLoopbackHost('127.0.0.2'), true)
-  assert.equal(isLoopbackHost('::1'), true)
-  assert.equal(isLoopbackHost('[::1]'), true)
-  assert.equal(isLoopbackHost('10.188.199.22'), false)
-
-  const { caCertPem, leafCertPem, leafKeyPem } = generateTestCaAndLeaf()
-  const expiredLeaf = generateTestCaAndLeaf({
-    notBefore: new Date(Date.now() - 48 * 3600_000),
-    notAfter: new Date(Date.now() - 24 * 3600_000),
+    const repeatedArgs = validateDesiredState({
+      ...base,
+      mcp: [{ name: 'docker', transport: 'stdio', command: 'docker', args: ['--volume', '/a:/a', '--volume', '/b:/b'] }],
+    })
+    assert.equal(repeatedArgs.ok, true, 'repeated CLI flags are meaningful and must be accepted')
+    assert.equal(validateDesiredState({ ...base, mcp: [{ name: 'bad', transport: 'stdio', command: 'x', args: [1] }] }).ok, false, 'args remain strings')
   })
-  assert.equal(parseAndValidateCaPem(caCertPem, { checkValidity: true }).certs.length, 1)
-  assert.equal(parseAndValidateCaPem(caCertPem + '\n' + caCertPem).certs.length, 2)
-  assert.throws(() => parseAndValidateCaPem(leafCertPem, { checkValidity: true }), /neither a CA certificate nor self-signed/i)
-  assert.throws(() => parseAndValidateCaPem(expiredLeaf.leafCertPem, { checkValidity: true }), /not currently valid/i)
-  assert.throws(() => parseAndValidateCaPem(''), /empty/i)
-  assert.throws(() => parseAndValidateCaPem(caCertPem + '\n' + leafKeyPem), /only X\.509/i)
 
-  const caDoc = {
-    schema: TLS_CA_SCHEMA,
-    version: 1,
-    server: 'https://10.188.199.22:8443',
-    organization: { id: 'acme', name: 'Acme' },
-    keys: [feedKey.record],
-    caPem: caCertPem,
-  }
-  const signedCa = signDocument(caDoc, feedKey.privateKeyPem, feedKey.record.keyId)
-  const fp = keyFingerprint([feedKey.record])
-  assert.equal(verifyEnterpriseTlsCaBundle(signedCa, { expectedServerOrigin: 'https://10.188.199.22:8443', pinnedKeys: [feedKey.record] }).ok, true)
-  assert.equal(verifyEnterpriseTlsCaBundle(signedCa, { expectedServerOrigin: 'https://10.188.199.22:8443', expectedFingerprint: fp }).ok, true)
-  assert.equal(verifyEnterpriseTlsCaBundle(signedCa, { expectedServerOrigin: 'https://10.188.199.22:8443', expectedFingerprint: '0000-0000-0000-0000-0000-0000-0000-0000' }).ok, false, 'wrong fingerprint rejected')
-  assert.equal(verifyEnterpriseTlsCaBundle(signedCa, { expectedServerOrigin: 'https://other.example:8443', expectedFingerprint: fp }).ok, false, 'server origin mismatch rejected')
-  console.log('✓ signed client update feed and enterprise TLS CA bundle verification passed')
-}
+  test('Ed25519 signatures, enrollment origins, and protocol constants', () => {
+    assert.equal(canonicalJson({ b: 1, a: [true, { d: null, c: 'x' }], u: undefined }), '{"a":[true,{"c":"x","d":null}],"b":1}')
+    const org = generateOrganizationKey()
+    const signed = signDocument(full, org.privateKeyPem)
+    assert.deepEqual(verifyDocument(JSON.parse(JSON.stringify(signed)), [org.record]), { ok: true, value: full })
+    const signedWithKeyObject = signDocument(full, createPrivateKey(org.privateKeyPem), org.record.keyId)
+    assert.deepEqual(verifyDocument(JSON.parse(JSON.stringify(signedWithKeyObject)), [org.record]), { ok: true, value: full }, 'signDocument accepts cached KeyObject and keyId')
+    const tampered = structuredClone(signed); tampered.payload.tools.deny = []
+    assert.equal(verifyDocument(tampered, [org.record]).ok, false, 'a changed payload fails')
+    assert.equal(verifyDocument(signed, [generateOrganizationKey().record]).ok, false, 'an unpinned key fails')
+    const forged = { ...org.record, keyId: signed.signature.keyId, publicKey: generateOrganizationKey().record.publicKey }
+    assert.equal(verifyDocument(signed, [forged]).ok, false, 'a key relabelled with another id fails')
 
-{
-  const { publicKey, privateKey } = generateKeyPairSync('ed25519')
-  const now = 1_800_000_000_000
-  const validProof = createDeviceProof(privateKey, 'GET', '/v1/desired-state', now, '')
-  assert.deepEqual(verifyDeviceProof(publicKey, validProof, 'GET', '/v1/desired-state', now, ''), { ok: true })
-  assert.deepEqual(verifyDeviceProof(publicKey, 'not-a-proof', 'GET', '/v1/desired-state', now, ''), { ok: false, reason: 'malformed' })
+    const enrollment = { schema: 'dsmatrix/enrollment', version: 1, server: 'https://dsh.acme.example', organization: { id: 'acme', name: 'Acme' }, keys: [org.record] }
+    assert.equal(validateEnrollment(enrollment).ok, true)
+    assert.equal(validateEnrollment({ ...enrollment, server: 'https://dsh.acme.example/app' }).ok, false)
+    assert.equal(validateEnrollment({ ...enrollment, keys: [] }).ok, false)
 
-  const skewedProof = createDeviceProof(privateKey, 'GET', '/v1/desired-state', now - 10 * 60_000, '')
-  assert.deepEqual(verifyDeviceProof(publicKey, skewedProof, 'GET', '/v1/desired-state', now, ''), { ok: false, reason: 'clock_skew' })
-  assert.equal(checkDeviceProof(publicKey, skewedProof, 'GET', '/v1/desired-state', now, ''), false)
+    assert.equal(OAUTH_CLIENT_ID, 'dsmatrix')
+    assert.equal(DEVICE_ID_HEADER, 'x-dsmatrix-device-id')
+    assert.equal(DEVICE_PROOF_HEADER, 'x-dsmatrix-device-proof')
+    assert.equal(PROTOCOL_HEADER, 'x-dsmatrix-protocol')
+    assert.equal(validateDesiredState({ ...base, schema: 'dsh-desktop-pro/desired-state' }).ok, false, 'legacy desired-state schema must be rejected')
+    assert.equal(validateEnrollment({ ...enrollment, schema: 'dsh-desktop-pro/enrollment' }).ok, false, 'legacy enrollment schema must be rejected')
+  })
 
-  const parts = skewedProof.split('.')
-  const tamperedSig = parts[0] + '.' + parts[1] + '.' + Buffer.from('tampered-signature').toString('base64')
-  assert.deepEqual(
-    verifyDeviceProof(publicKey, tamperedSig, 'GET', '/v1/desired-state', now, ''),
-    { ok: false, reason: 'invalid_signature' },
-    'invalid signature must fail before disclosing clock_skew',
-  )
-  console.log('✓ verifyDeviceProof distinguishes ok, malformed, clock_skew and invalid_signature')
-}
+  test('profile merge accumulates restrictions and follows most specific settings', () => {
+    const company = validateProfileSpec({ tools: { deny: ['bash'] }, plugins: { blocked: ['dsh-purge'], required: [{ name: 'a', spec: 'a@1.0.0' }] }, offline: { graceDays: 7 } })
+    const finance = validateProfileSpec({ tools: { deny: ['web_fetch'] }, plugins: { required: [{ name: 'a', spec: 'a@2.0.0' }, { name: 'dsh-purge', spec: 'dsh-purge@1.0.0' }] }, offline: { graceDays: 30 } })
+    assert.equal(company.ok && finance.ok, true)
+    const merged = mergeProfiles([company.value, finance.value])
+    assert.deepEqual(merged.tools.deny, ['bash', 'web_fetch'], 'denials accumulate')
+    assert.deepEqual(merged.plugins.required, [{ name: 'a', spec: 'a@2.0.0' }], 'specific wins, blocked never required')
+    assert.equal(merged.offline.graceDays, 7, 'the shorter grace wins')
+    assert.equal(validateProfileSpec({ credentials: {} }).ok, false, 'profiles never carry credentials')
+    const route = id => ({ api: 'openai-completions', baseURL: 'https://example.invalid/v1', models: [{ id }] })
+    const sharedModels = { models: { providers: { shared: route('old') }, default: { provider: 'shared', model: 'old' } } }
+    const personalModels = { models: { providers: { shared: route('new') } } }
+    const combined = mergeProfiles([sharedModels, personalModels])
+    assert.equal(combined.models.default, undefined, 'an inherited default cannot point at a replaced model')
+    assert.equal(validateProfileSpec(combined).ok, true)
+    assert.deepEqual(mergeProfiles([sharedModels, personalModels, { models: { providers: { shared: route('old') } } }]).models.default, sharedModels.models.default)
+    const withMcpLibs = mergeProfiles([{ mcpLibrary: ['context7', 'github'] }, { mcpLibrary: ['github', 'fetch'] }])
+    assert.deepEqual(withMcpLibs.mcpLibrary, ['context7', 'github', 'fetch'], 'mcpLibrary unions across profile layers in order')
+  })
+
+  test('device proofs, nonces, clock skew classification, and offline grace window', () => {
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519')
+    const proof = createDeviceProof(privateKey, 'get', '/v1/desired-state', 1_800_000_000_000)
+    assert.equal(checkDeviceProof(publicKey, proof, 'GET', '/v1/desired-state', 1_800_000_060_000), true)
+    assert.equal(checkDeviceProof(publicKey, proof, 'GET', '/v1/status', 1_800_000_060_000), false, 'bound to the path')
+    assert.equal(checkDeviceProof(publicKey, proof, 'GET', '/v1/desired-state', 1_800_001_000_000), false, 'expires')
+    const posted = createDeviceProof(privateKey, 'POST', '/v1/status', 1_800_000_000_000, '{"result":"applied"}')
+    assert.equal(checkDeviceProof(publicKey, posted, 'POST', '/v1/status', 1_800_000_000_000, '{"result":"applied"}'), true)
+    assert.equal(checkDeviceProof(publicKey, posted, 'POST', '/v1/status', 1_800_000_000_000, '{"result":"failed"}'), false, 'bound to the body')
+    const proofA = createDeviceProof(privateKey, 'GET', '/v1/desired-state', 1_800_000_000_000, '')
+    const proofB = createDeviceProof(privateKey, 'GET', '/v1/desired-state', 1_800_000_000_000, '')
+    assert.notEqual(proofA, proofB, 'same-millisecond device proofs include unique nonces')
+    assert.equal(checkDeviceProof(publicKey, proofA, 'GET', '/v1/desired-state', 1_800_000_000_000, ''), true)
+    assert.equal(checkDeviceProof(publicKey, proofB, 'GET', '/v1/desired-state', 1_800_000_000_000, ''), true)
+    const legacyProof = createDeviceProof(privateKey, 'GET', '/v1/desired-state', 1_800_000_000_000, '', '')
+    assert.equal(legacyProof.split('.').length, 2, 'empty nonce produces legacy 2-part proof')
+    assert.equal(checkDeviceProof(publicKey, legacyProof, 'GET', '/v1/desired-state', 1_800_000_000_000, ''), true, 'legacy 2-part proof remains accepted')
+
+    const now = 1_800_000_000_000
+    const validProof = createDeviceProof(privateKey, 'GET', '/v1/desired-state', now, '')
+    assert.deepEqual(verifyDeviceProof(publicKey, validProof, 'GET', '/v1/desired-state', now, ''), { ok: true })
+    assert.deepEqual(verifyDeviceProof(publicKey, 'not-a-proof', 'GET', '/v1/desired-state', now, ''), { ok: false, reason: 'malformed' })
+
+    const skewedProof = createDeviceProof(privateKey, 'GET', '/v1/desired-state', now - 10 * 60_000, '')
+    assert.deepEqual(verifyDeviceProof(publicKey, skewedProof, 'GET', '/v1/desired-state', now, ''), { ok: false, reason: 'clock_skew' })
+    assert.equal(checkDeviceProof(publicKey, skewedProof, 'GET', '/v1/desired-state', now, ''), false)
+
+    const parts = skewedProof.split('.')
+    const tamperedSig = parts[0] + '.' + parts[1] + '.' + Buffer.from('tampered-signature').toString('base64')
+    assert.deepEqual(
+      verifyDeviceProof(publicKey, tamperedSig, 'GET', '/v1/desired-state', now, ''),
+      { ok: false, reason: 'invalid_signature' },
+      'invalid signature must fail before disclosing clock_skew',
+    )
+
+    const day = 86_400_000
+    assert.equal(usableOffline({ ...base, offline: { graceDays: 3 } }, 0, 2 * day), true)
+    assert.equal(usableOffline({ ...base, offline: { graceDays: 3 } }, 0, 4 * day), false)
+    assert.equal(usableOffline({ ...base, expiresAt: '1970-01-02T00:00:00Z' }, 0, 1.5 * day), false)
+  })
+
+  test('enterprise branding SVG sanitization and tarball plugin specs', () => {
+    const branded = validateDesiredState({
+      ...base,
+      branding: {
+        appName: 'Acme AI',
+        workbenchTitle: 'Acme Workspace',
+        logoSvg: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/></svg>',
+      },
+    })
+    assert.equal(branded.ok, true)
+    assert.equal(branded.value.branding.appName, 'Acme AI')
+    assert.equal(validateDesiredState({
+      ...base,
+      branding: { logoSvg: '<svg><script>alert(1)</script></svg>' },
+    }).ok, false, 'unsafe SVG in branding must be rejected')
+    assert.throws(() => validateSafeLogoSvg('<svg onload="x()"></svg>'))
+    assert.equal(
+      validateSafeLogoSvg('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=').startsWith('data:image/png;base64,'),
+      true,
+    )
+    assert.equal(
+      validateSafeLogoSvg('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><defs><linearGradient id="g"><stop offset="0%" stop-color="#111"/></linearGradient></defs><path fill="url(#g)" d="M0 0h24v24H0z"/></svg>').includes('xmlns="http://www.w3.org/2000/svg"'),
+      true,
+      'legitimate SVG with xmlns and local gradient url(#id) must be accepted',
+    )
+    assert.ok(logoToSafeImageUrl('<svg viewBox="0 0 24 24"><rect width="20" height="20"/></svg>')?.startsWith('data:image/svg+xml;charset=utf-8,'))
+    assert.equal(logoToSafeImageUrl('<svg><script>alert(1)</script></svg>'), null)
+    assert.throws(() => validateSafeLogoSvg('data:image/svg+xml;base64,PHN2Zz48L3N2Zz4='))
+    for (const attack of [
+      '<svg><a href="jav&#x61;script:alert(1)"><rect width="10" height="10"/></a></svg>',
+      '<svg><rect fill="url(//evil.com/track)" width="10" height="10"/></svg>',
+      '<svg><path d="M0 0" fill="&#x6a;avascript:x"/></svg>',
+      '<svg><style>body{background:url(//evil.com)}</style></svg>',
+      '<svg><animate attributeName="href" to="javascript:alert(1)"/></svg>',
+      '<svg><set attributeName="onbegin" to="alert(1)"/></svg>',
+      '<svg style="background:url(//evil.com/x)"><rect/></svg>',
+      '<svg xmlns="http://evil.example/ns"><rect/></svg>',
+      '<svg><rect/><script/></svg>',
+    ]) {
+      assert.throws(() => validateSafeLogoSvg(attack), 'must reject unsafe SVG vector: ' + attack)
+    }
+    for (const spec of ['http://npm.internal/a.tgz', 'https://cdn.example/a.tar.gz']) {
+      assert.equal(validateDesiredState({ ...base, plugins: { required: [{ name: 'a', spec }] } }).ok, true, 'tarball spec accepted: ' + spec)
+    }
+    for (const [label, spec] of [
+      ['tarball with credentials', 'http://u:p@host/a.tgz'],
+      ['non-tarball URL', 'http://host/a.zip'],
+    ]) {
+      const res = validateDesiredState({ ...base, plugins: { required: [{ name: 'a', spec }] } })
+      assert.equal(res.ok, false, label)
+      assert.equal(res.path, '$.plugins.required[0].spec')
+    }
+  })
+
+  test('agentRuntime, updates, CUA, plugin install policies, security v11, and knowledge extensions', () => {
+    const validAr = validateDesiredState({
+      ...base,
+      agentRuntime: {
+        python: 'bundled',
+        packages: {
+          'win-x64': { sha256: 'A'.repeat(64), url: 'http://intranet.example/rt.zip' },
+          'mac-arm64': { sha256: 'b'.repeat(64) },
+        },
+      },
+    })
+    assert.equal(validAr.ok, true)
+    assert.equal(validAr.value.agentRuntime.packages['win-x64'].sha256, 'a'.repeat(64), 'sha256 normalizes to lowercase')
+
+    for (const [label, arDoc, path] of [
+      ['invalid python mode', { python: 'system' }, '$.agentRuntime.python'],
+      ['unknown platform key', { packages: { 'linux-x64': { sha256: 'a'.repeat(64) } } }, '$.agentRuntime.packages.linux-x64'],
+      ['short sha256', { packages: { 'win-x64': { sha256: 'abcd' } } }, '$.agentRuntime.packages.win-x64.sha256'],
+      ['non-hex sha256', { packages: { 'win-x64': { sha256: 'g'.repeat(64) } } }, '$.agentRuntime.packages.win-x64.sha256'],
+      ['url with credentials', { packages: { 'mac-arm64': { sha256: 'a'.repeat(64), url: 'https://u:p@host/rt.zip' } } }, '$.agentRuntime.packages.mac-arm64.url'],
+      ['non-http url', { packages: { 'mac-arm64': { sha256: 'a'.repeat(64), url: 'file:///tmp/rt.zip' } } }, '$.agentRuntime.packages.mac-arm64.url'],
+    ]) {
+      const res = validateDesiredState({ ...base, agentRuntime: arDoc })
+      assert.equal(res.ok, false, label)
+      assert.equal(res.path, path, label + ': ' + JSON.stringify(res))
+    }
+
+    const arMerged = mergeProfiles([
+      { agentRuntime: { python: 'bundled', packages: { 'win-x64': { sha256: '1'.repeat(64) } } } },
+      { agentRuntime: { python: 'local-first', packages: { 'mac-arm64': { sha256: '2'.repeat(64) } } } },
+    ])
+    assert.equal(arMerged.agentRuntime.python, 'local-first')
+    assert.equal(arMerged.agentRuntime.packages['win-x64'].sha256, '1'.repeat(64))
+    assert.equal(arMerged.agentRuntime.packages['mac-arm64'].sha256, '2'.repeat(64))
+    assert.equal(validateProfileSpec(arMerged).ok, true)
+
+    assert.equal(PROTOCOL_VERSION, 12)
+    const v11Doc = validateDesiredState({
+      ...base,
+      mcpPolicy: { allowUserDefined: false },
+      tools: {
+        deny: ['bash', 'mcp__GitHub__get-Issue'],
+        denyCapabilities: ['desktop-automation', 'host-control'],
+        denyMcp: [{ server: 'github', tool: 'admin.reset' }, { server: 'jira' }],
+        message: 'Disabled by policy',
+      },
+      security: {
+        locked: true,
+        profile: 'strict',
+        disallowDangerFullAccess: true,
+        disablePtcNodeApi: true,
+        files: { protectSensitiveRead: true, protectEnvFiles: true },
+        commands: { enabled: true, optionalHardening: { wsl: true, osascript: false } },
+        network: { egress: { allowIntranetHttp: false, remoteHttpEffect: 'deny', denyDomains: ['*.evil.example'] } },
+        dlp: { enabled: true, action: 'redact', excludePublicExamples: true },
+        gatewayDlpSummary: { enabled: true, action: 'block' },
+      },
+    })
+    assert.equal(v11Doc.ok, true)
+    assert.equal(validateDesiredState({
+      ...base,
+      tools: { denyCapabilities: ['unknown-cap'] },
+    }).ok, false)
+    const v11ProfileA = validateProfileSpec({
+      tools: { denyCapabilities: ['desktop-automation'], denyMcp: [{ server: 'jira' }] },
+      mcpPolicy: { allowUserDefined: true },
+      securityProfile: 'relaxed',
+    })
+    const v11ProfileB = validateProfileSpec({
+      tools: { denyCapabilities: ['host-control', 'desktop-automation'], denyMcp: [{ server: 'jira' }, { server: 'github', tool: 'delete' }] },
+      mcpPolicy: { allowUserDefined: false },
+      securityProfile: 'strict',
+    })
+    assert.equal(v11ProfileA.ok && v11ProfileB.ok, true)
+    const v11Merged = mergeProfiles([v11ProfileA.value, v11ProfileB.value])
+    assert.deepEqual(v11Merged.tools.denyCapabilities, ['desktop-automation', 'host-control'])
+    assert.deepEqual(v11Merged.tools.denyMcp, [{ server: 'jira' }, { server: 'github', tool: 'delete' }])
+    assert.equal(v11Merged.mcpPolicy.allowUserDefined, false)
+    assert.equal(v11Merged.securityProfile, 'strict')
+
+    const bundleDoc = validateDesiredState({
+      ...base,
+      skills: [{ name: 'bundled-skill', bundle: { sha256: 'a'.repeat(64), fileCount: 2, totalBytes: 128 } }],
+    })
+    assert.equal(bundleDoc.ok, true)
+    assert.equal(validateDesiredState({
+      ...base,
+      skills: [{ name: 'both', files: { 'SKILL.md': '# hi' }, bundle: { sha256: 'a'.repeat(64), fileCount: 1, totalBytes: 4 } }],
+    }).ok, false)
+    assert.equal(validateDesiredState({
+      ...base,
+      skills: [{ name: 'bad-sha', bundle: { sha256: 'not-hex', fileCount: 1, totalBytes: 4 } }],
+    }).ok, false)
+
+    const kbDoc = validateDesiredState({
+      ...base,
+      knowledge: {
+        serverUrl: 'https://kb.example',
+        credential: 'DSMATRIX_KB_TOKEN',
+        spaces: [
+          { id: 'kbs_1', slug: 'specs', name: 'Specs', spaceType: 'department', isManager: true, permission: 'maintain', syncPolicy: 'auto', subscribed: true },
+          { id: 'kbs_2', slug: 'docs', name: 'Docs', spaceType: 'project', isManager: false, permission: 'read', syncPolicy: 'auto', subscribed: true },
+        ],
+      },
+    })
+    assert.equal(kbDoc.ok, true)
+    assert.equal(validateDesiredState({
+      ...base,
+      knowledge: {
+        serverUrl: 'https://kb.example',
+        credential: 'DSMATRIX_KB_TOKEN',
+        spaces: [
+          { id: 'kbs_1', slug: 'specs', name: 'Specs', spaceType: 'invalid', permission: 'read', syncPolicy: 'auto', subscribed: true },
+        ],
+      },
+    }).ok, false)
+    const kbDownloadRejected = validateDesiredState({
+      ...base,
+      knowledge: {
+        serverUrl: 'https://kb.example',
+        credential: 'DSMATRIX_KB_TOKEN',
+        spaces: [
+          { id: 'kbs_1', slug: 'specs', name: 'Specs', permission: 'read', syncPolicy: 'auto', subscribed: true, allowDownload: false },
+        ],
+      },
+    })
+    assert.equal(kbDownloadRejected.ok, false)
+    assert.equal(kbDownloadRejected.path, '$.knowledge.spaces[0].allowDownload')
+
+    const mandatoryDoc = validateDesiredState({
+      ...base,
+      updates: { feedUrl: 'https://intranet.example/v1/client-updates/dsmatrix-latest.json', autoCheck: true, force: true, minVersion: '0.11.0-rc.1' },
+    })
+    assert.equal(mandatoryDoc.ok, true)
+    assert.equal(mandatoryDoc.value.updates.force, true)
+    assert.equal(mandatoryDoc.value.updates.minVersion, '0.11.0-rc.1')
+    for (const [label, updatesDoc, path] of [
+      ['non-boolean force', { force: 'yes' }, '$.updates.force'],
+      ['invalid minVersion prefix', { force: true, minVersion: 'v0.11.0' }, '$.updates.minVersion'],
+      ['invalid minVersion text', { force: true, minVersion: 'latest' }, '$.updates.minVersion'],
+      ['unknown updates key', { channel: 'beta' }, '$.updates.channel'],
+    ]) {
+      const res = validateDesiredState({ ...base, updates: updatesDoc })
+      assert.equal(res.ok, false, label)
+      assert.equal(res.path, path, label + ': ' + JSON.stringify(res))
+    }
+    const mergedUpdates = mergeProfiles([
+      { updates: { feedUrl: 'https://server.example/v1/client-updates/dsmatrix-latest.json', autoCheck: true, force: true, minVersion: '0.11.0' } },
+      { updates: { minVersion: '0.12.0' } },
+    ])
+    assert.deepEqual(mergedUpdates.updates, {
+      feedUrl: 'https://server.example/v1/client-updates/dsmatrix-latest.json',
+      autoCheck: true,
+      force: true,
+      minVersion: '0.12.0',
+    })
+    assert.equal(validateProfileSpec(mergedUpdates).ok, true)
+
+    const cuaDoc = validateDesiredState({ ...base, cua: { disabled: true } })
+    assert.equal(cuaDoc.ok, true)
+    assert.equal(cuaDoc.value.cua?.disabled, true)
+    assert.equal(validateDesiredState({ ...base, cua: { disabled: 'yes' } }).ok, false)
+    const cuaMerged = mergeProfiles([{ cua: { disabled: true } }, { cua: { disabled: false } }])
+    assert.equal(cuaMerged.cua?.disabled, true)
+    assert.equal(validateProfileSpec(cuaMerged).ok, true)
+
+    const pluginPoliciesDoc = validateDesiredState({
+      ...base,
+      plugins: {
+        required: [
+          { name: 'pkg-exact', spec: 'pkg-exact@1.0.0' },
+          { name: 'pkg-min', spec: 'pkg-min@1.2.0', policy: 'min' },
+          { name: 'pkg-seed', spec: 'pkg-seed@1.0.6', policy: 'seed' },
+          { name: 'pkg-manual', spec: 'pkg-manual@2.0.0', policy: 'manual' },
+        ],
+      },
+    })
+    assert.equal(pluginPoliciesDoc.ok, true)
+    assert.deepEqual(pluginPoliciesDoc.value.plugins?.required?.map(p => p.policy), [undefined, 'min', 'seed', 'manual'])
+    for (const [label, badPlugin] of [
+      ['invalid policy value', { name: 'pkg', spec: 'pkg@1.0.0', policy: 'always' }],
+      ['non-string policy', { name: 'pkg', spec: 'pkg@1.0.0', policy: 1 }],
+    ]) {
+      const res = validateDesiredState({ ...base, plugins: { required: [badPlugin] } })
+      assert.equal(res.ok, false, label)
+      assert.equal(res.path, '$.plugins.required[0].policy', label)
+    }
+    const mergedPlugins = mergeProfiles([
+      { plugins: { required: [{ name: 'pkg-a', spec: 'pkg-a@1.0.0', policy: 'seed' }, { name: 'pkg-b', spec: 'pkg-b@1.0.0', policy: 'exact' }] } },
+      { plugins: { required: [{ name: 'pkg-a', spec: 'pkg-a@1.1.0', policy: 'min' }], blocked: ['pkg-b'] } },
+    ])
+    assert.deepEqual(mergedPlugins.plugins?.required, [{ name: 'pkg-a', spec: 'pkg-a@1.1.0', policy: 'min' }])
+    assert.equal(validateProfileSpec(mergedPlugins).ok, true)
+
+    const validKnowledge = validateDesiredState({
+      ...base,
+      credentials: { DSMATRIX_KB_TOKEN: 'kb-dsmatrix-token' },
+      knowledge: {
+        serverUrl: 'https://kb.acme.example',
+        credential: 'DSMATRIX_KB_TOKEN',
+        maxFileBytes: 50 * 1024 * 1024,
+        maxLocalBytes: 5 * 1024 * 1024 * 1024,
+        spaces: [
+          {
+            id: 'kbs_eng-01',
+            slug: 'engineering-specs',
+            name: '研发规范',
+            permission: 'maintain',
+            syncPolicy: 'auto',
+            subscribed: true,
+            allowContributions: true,
+            manifestRevision: 4,
+            manifestHash: 'a'.repeat(64),
+          },
+          {
+            id: 'kbs_fin-01',
+            slug: 'finance-policies',
+            name: '财务制度',
+            permission: 'read',
+            syncPolicy: 'optional',
+            subscribed: false,
+            allowContributions: false,
+          },
+        ],
+      },
+    })
+    assert.equal(validKnowledge.ok, true, JSON.stringify(validKnowledge))
+    for (const [label, knowledge, path] of [
+      ['unknown knowledge key', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [], extra: true }, '$.knowledge.extra'],
+      ['invalid space id', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [{ id: 'bad_1', slug: 'eng', name: 'Eng', permission: 'read', syncPolicy: 'auto', subscribed: true }] }, '$.knowledge.spaces[0].id'],
+      ['invalid slug dot prefix', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [{ id: 'kbs_1', slug: '.objects', name: 'Eng', permission: 'read', syncPolicy: 'auto', subscribed: true }] }, '$.knowledge.spaces[0].slug'],
+      ['duplicate space id', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [{ id: 'kbs_1', slug: 'a', name: 'A', permission: 'read', syncPolicy: 'auto', subscribed: true }, { id: 'kbs_1', slug: 'b', name: 'B', permission: 'read', syncPolicy: 'auto', subscribed: true }] }, '$.knowledge.spaces[1].id'],
+      ['duplicate space slug', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [{ id: 'kbs_1', slug: 'dup', name: 'A', permission: 'read', syncPolicy: 'auto', subscribed: true }, { id: 'kbs_2', slug: 'dup', name: 'B', permission: 'read', syncPolicy: 'auto', subscribed: true }] }, '$.knowledge.spaces[1].slug'],
+      ['uppercase manifestHash', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [{ id: 'kbs_1', slug: 'a', name: 'A', permission: 'read', syncPolicy: 'auto', subscribed: true, manifestHash: 'A'.repeat(64) }] }, '$.knowledge.spaces[0].manifestHash'],
+      ['maxFileBytes out of range', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [], maxFileBytes: 524_288_001 }, '$.knowledge.maxFileBytes'],
+      ['maxLocalBytes out of range', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [], maxLocalBytes: 107_374_182_401 }, '$.knowledge.maxLocalBytes'],
+      ['invalid allowContributions type', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [{ id: 'kbs_1', slug: 'a', name: 'A', permission: 'read', syncPolicy: 'auto', subscribed: true, allowContributions: 'yes' }] }, '$.knowledge.spaces[0].allowContributions'],
+      ['invalid credential ref', { serverUrl: 'https://kb.acme.example', credential: 'lower_ref', spaces: [] }, '$.knowledge.credential'],
+    ]) {
+      const res = validateDesiredState({ ...base, knowledge })
+      assert.equal(res.ok, false, label)
+      assert.equal(res.path, path, label + ': ' + JSON.stringify(res))
+    }
+    const kbProfileA = validateProfileSpec({ knowledgeLibrary: ['kbs_alpha', 'kbs_beta', 'kbs_alpha'] })
+    const kbProfileB = validateProfileSpec({ knowledgeLibrary: ['kbs_beta', 'kbs_gamma'] })
+    assert.equal(kbProfileA.ok && kbProfileB.ok, true)
+    assert.deepEqual(kbProfileA.value.knowledgeLibrary, ['kbs_alpha', 'kbs_beta'])
+    assert.deepEqual(mergeProfiles([kbProfileA.value, kbProfileB.value]).knowledgeLibrary, ['kbs_alpha', 'kbs_beta', 'kbs_gamma'])
+    const kbFolders = validateProfileSpec({ knowledgeLibrary: [{ spaceId: 'kbs_alpha', pathPrefix: '/eng\\frontend/' }, { spaceId: 'kbs_alpha', pathPrefix: 'eng' }, 'kbs_alpha'] })
+    assert.equal(kbFolders.ok, true)
+    assert.deepEqual(kbFolders.value.knowledgeLibrary, ['kbs_alpha'])
+    assert.equal(validateProfileSpec({ knowledgeLibrary: [{ spaceId: 'kbs_alpha', pathPrefix: 'eng//frontend' }] }).ok, false)
+    assert.equal(validateProfileSpec({ knowledgeLibrary: ['invalid-id'] }).ok, false)
+  })
+
+  test('signed client update feed and enterprise TLS CA bundle verification', () => {
+    const feedKey = generateOrganizationKey()
+    const otherKey = generateOrganizationKey()
+    const feedPayload = {
+      version: '2.0.6',
+      pubDate: '2026-12-21T00:00:00.000Z',
+      notes: '### v2.0.6',
+      server: 'http://10.188.199.22:8080',
+      organizationId: 'acme',
+      revision: 7,
+      issuedAt: '2026-12-21T00:00:00.000Z',
+      platforms: {
+        'win-x64': {
+          url: 'http://10.188.199.22:8080/v1/client-updates/files/' + 'a'.repeat(64) + '/dsmatrix-2.0.6-win-x64.exe',
+          sha256: 'a'.repeat(64),
+        },
+      },
+    }
+    const signedFeed = signClientUpdateFeed(feedPayload, feedKey.privateKeyPem, feedKey.record.keyId)
+    const verifiedFeed = verifyClientUpdateFeed(signedFeed, [feedKey.record])
+    assert.equal(verifiedFeed.ok, true, JSON.stringify(verifiedFeed))
+    assert.equal(verifiedFeed.value.version, '2.0.6')
+    assert.equal(verifiedFeed.value.revision, 7)
+    assert.equal(verifiedFeed.value.server, 'http://10.188.199.22:8080')
+    assert.equal(verifiedFeed.value.organizationId, 'acme')
+    assert.equal(verifyClientUpdateFeed(feedPayload, [feedKey.record]).ok, false, 'unsigned feed rejected')
+    assert.equal(verifyClientUpdateFeed({ ...signedFeed, version: '2.0.7' }, [feedKey.record]).ok, false, 'tampered version rejected')
+    assert.equal(verifyClientUpdateFeed({ ...signedFeed, revision: 8 }, [feedKey.record]).ok, false, 'tampered revision rejected')
+    assert.equal(verifyClientUpdateFeed({ ...signedFeed, server: 'http://10.188.199.99:8080' }, [feedKey.record]).ok, false, 'tampered server rejected')
+    assert.equal(verifyClientUpdateFeed({ ...signedFeed, organizationId: 'other' }, [feedKey.record]).ok, false, 'tampered org id rejected')
+    assert.equal(verifyClientUpdateFeed({ ...signedFeed, platforms: { 'win-x64': { url: 'http://evil/a.exe', sha256: 'a'.repeat(64) } } }, [feedKey.record]).ok, false, 'tampered url rejected')
+    assert.equal(verifyClientUpdateFeed(signedFeed, [otherKey.record]).ok, false, 'unknown key rejected')
+
+    assert.equal(isLoopbackHost('localhost'), true)
+    assert.equal(isLoopbackHost('sub.localhost'), true)
+    assert.equal(isLoopbackHost('127.0.0.1'), true)
+    assert.equal(isLoopbackHost('127.0.0.2'), true)
+    assert.equal(isLoopbackHost('::1'), true)
+    assert.equal(isLoopbackHost('[::1]'), true)
+    assert.equal(isLoopbackHost('10.188.199.22'), false)
+
+    const { caCertPem, leafCertPem, leafKeyPem } = generateTestCaAndLeaf()
+    const expiredLeaf = generateTestCaAndLeaf({
+      notBefore: new Date(Date.now() - 48 * 3600_000),
+      notAfter: new Date(Date.now() - 24 * 3600_000),
+    })
+    assert.equal(parseAndValidateCaPem(caCertPem, { checkValidity: true }).certs.length, 1)
+    assert.equal(parseAndValidateCaPem(caCertPem + '\n' + caCertPem).certs.length, 2)
+    assert.throws(() => parseAndValidateCaPem(leafCertPem, { checkValidity: true }), /neither a CA certificate nor self-signed/i)
+    assert.throws(() => parseAndValidateCaPem(expiredLeaf.leafCertPem, { checkValidity: true }), /not currently valid/i)
+    assert.throws(() => parseAndValidateCaPem(''), /empty/i)
+    assert.throws(() => parseAndValidateCaPem(caCertPem + '\n' + leafKeyPem), /only X\.509/i)
+
+    const caDoc = {
+      schema: TLS_CA_SCHEMA,
+      version: 1,
+      server: 'https://10.188.199.22:8443',
+      organization: { id: 'acme', name: 'Acme' },
+      keys: [feedKey.record],
+      caPem: caCertPem,
+    }
+    const signedCa = signDocument(caDoc, feedKey.privateKeyPem, feedKey.record.keyId)
+    const fp = keyFingerprint([feedKey.record])
+    assert.equal(verifyEnterpriseTlsCaBundle(signedCa, { expectedServerOrigin: 'https://10.188.199.22:8443', pinnedKeys: [feedKey.record] }).ok, true)
+    assert.equal(verifyEnterpriseTlsCaBundle(signedCa, { expectedServerOrigin: 'https://10.188.199.22:8443', expectedFingerprint: fp }).ok, true)
+    assert.equal(verifyEnterpriseTlsCaBundle(signedCa, { expectedServerOrigin: 'https://10.188.199.22:8443', expectedFingerprint: '0000-0000-0000-0000-0000-0000-0000-0000' }).ok, false, 'wrong fingerprint rejected')
+    assert.equal(verifyEnterpriseTlsCaBundle(signedCa, { expectedServerOrigin: 'https://other.example:8443', expectedFingerprint: fp }).ok, false, 'server origin mismatch rejected')
+  })
+})

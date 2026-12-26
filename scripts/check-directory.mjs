@@ -49,7 +49,13 @@ async function startServer(env, name) {
     DSMATRIX_DIRECTORY_MAX_DISABLE_PERCENT: '20', ...env,
   })
   // DSMATRIX_CHECK_DATABASE_URL=postgres://… runs the same checks against PostgreSQL (needs an empty database per platform; see CI).
-  const database = process.env.DSMATRIX_CHECK_DATABASE_URL === undefined ? 'sqlite:' + join(work, name + '.sqlite') : process.env.DSMATRIX_CHECK_DATABASE_URL.replace(/\/[^/]*$/, '/check_directory_' + name)
+  const database = process.env.DSMATRIX_CHECK_DATABASE_URL === undefined
+    ? 'sqlite:' + join(work, name + '.sqlite')
+    : (() => {
+        const parsed = new URL(process.env.DSMATRIX_CHECK_DATABASE_URL)
+        parsed.pathname = '/check_directory_' + name
+        return parsed.toString()
+      })()
   const app = await createApp({ config, db: await openDb(database) })
   // The checks drive every run themselves.
   await app.directory.stop()

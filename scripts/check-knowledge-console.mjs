@@ -11,17 +11,19 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { _electron as electron } from 'playwright-core'
 import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
-import { sanitizedElectronEnv } from './lib/electron-env.mjs'
+import { captureConsoleFailureArtifacts, launchConsoleWindow } from './lib/console-e2e-harness.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const work = mkdtempSync(join(tmpdir(), 'dsmatrix-kb-console-e2e-'))
 let db
 let server
 let browser
+let page
+let pageErrors = []
+let consoleErrors = []
 
 try {
   const cfg = loadConfig({
@@ -41,27 +43,11 @@ try {
   const base = await server.listen()
   cfg.publicUrl = base
 
-  const main = join(work, 'main.cjs')
-  writeFileSync(main, `const { app, BrowserWindow } = require('electron');
-app.setPath('userData', ${JSON.stringify(join(work, 'chromium'))});
-app.whenReady().then(() => {
-  const win = new BrowserWindow({
-    width: 1280, height: 900, show: false,
-    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
-  });
-  win.loadURL(process.env.CONSOLE_URL);
-});
-`)
-
-  const headlessLinux = process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY
-  browser = await electron.launch({
-    args: headlessLinux ? ['--ozone-platform=headless', main] : [main],
-    env: sanitizedElectronEnv({ CONSOLE_URL: base + '/console/' }),
-    cwd: root,
-  })
-  const page = await browser.firstWindow()
-  const pageErrors = []
-  page.on('pageerror', (err) => { pageErrors.push(err) })
+  const launched = await launchConsoleWindow({ work, consoleUrl: base + '/console/', rootDir: root })
+  browser = launched.browser
+  page = launched.page
+  pageErrors = launched.pageErrors
+  consoleErrors = launched.consoleErrors
 
   await page.locator('#bootstrap-token').waitFor({ timeout: 30_000 })
   const forcedLang = process.env.DSMATRIX_CONSOLE_LANG
@@ -417,9 +403,12 @@ app.whenReady().then(() => {
 
   assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.map(String).join('; ')}`)
   console.log('✓ enterprise knowledge base console E2E passed (filechooser, PDF/PNG/MD/CSV/HTML preview, XSS guard, orgTree save, profile 409 name, auditor read-only, overview, audit)')
+} catch (error) {
+  await captureConsoleFailureArtifacts('knowledge-console', { page, pageErrors, consoleErrors, rootDir: root })
+  throw error
 } finally {
-  if (browser !== undefined) await browser.close()
-  if (server !== undefined) await server.close()
-  else if (db !== undefined) await db.close()
-  rmSync(work, { recursive: true, force: true })
+  if (browser !== undefined) await browser.close().catch(() => undefined)
+  if (server !== undefined) await server.close().catch(() => undefined)
+  else if (db !== undefined) await db.close().catch(() => undefined)
+  rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 }

@@ -96,7 +96,7 @@ function parseBaseline(raw, baselinePath, gateName) {
 }
 
 export function verifyInventory(gate, repoRoot, options = {}) {
-  const { prune = false } = options
+  const { prune = false, allowStale = false } = options
   const findings = gate.scan(repoRoot)
   const observed = countInventory(findings)
   const baselineFile = resolve(repoRoot, gate.baselinePath)
@@ -123,8 +123,14 @@ export function verifyInventory(gate, repoRoot, options = {}) {
   }
 
   let stale = 0
-  for (const byFingerprint of Object.values(remaining)) {
-    for (const left of Object.values(byFingerprint)) stale += left
+  const staleFiles = []
+  for (const [file, byFingerprint] of Object.entries(remaining)) {
+    let fileStale = 0
+    for (const left of Object.values(byFingerprint)) fileStale += left
+    if (fileStale > 0) {
+      stale += fileStale
+      staleFiles.push(`  - ${file} (${fileStale} retired entry(ies))`)
+    }
   }
 
   if (prune && stale > 0) {
@@ -132,12 +138,19 @@ export function verifyInventory(gate, repoRoot, options = {}) {
     return { count: findings.length, pruned: stale, stale: 0 }
   }
 
+  if (!allowStale && stale > 0) {
+    throw new Error(
+      `${gate.name}: ${stale} retired baseline entry(ies) remain in ${gate.baselinePath}; run with --prune to tighten the baseline:\n${staleFiles.join('\n')}`,
+    )
+  }
+
   return { count: findings.length, pruned: 0, stale }
 }
 
 export function runInventoryGate(gate, repoRoot) {
   const prune = process.argv.includes('--prune')
-  const result = verifyInventory(gate, repoRoot, { prune })
+  const allowStale = process.argv.includes('--allow-stale')
+  const result = verifyInventory(gate, repoRoot, { prune, allowStale })
   console.log(gate.success(result.count))
   if (result.pruned > 0) {
     console.log(`${gate.name}: pruned ${result.pruned} retired baseline entry(ies) from ${gate.baselinePath}.`)

@@ -16,6 +16,7 @@ import { createServer } from 'node:http'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { describe, test } from 'node:test'
 import { crc32 } from 'node:zlib'
 import { API, keyFingerprint, normalizeKeyFingerprint, validateEnrollment, verifyDocument } from '@dsmatrix/protocol'
 import { createApp } from '../apps/server/src/app.ts'
@@ -28,6 +29,8 @@ import { migrate } from '../apps/server/src/migrations.ts'
 import { discoverServer, PLAIN_CODEC, ServerSession, SessionError } from '../src/pro/enterprise/server-session.ts'
 import { createEnterpriseController, parseJoinAddress } from '../src/pro/enterprise/controller.ts'
 
+describe('management server integration', () => {
+test('full enterprise lifecycle: CSV import, PKCE, device proofs, profiles, audit chain, and hosted releases', async () => {
 const work = mkdtempSync(join(tmpdir(), 'dsmatrix-server-check-'))
 const litellm = { issued: [], deleted: [], deleteFailuresLeft: 0 }
 const gateway = createServer((req, res) => {
@@ -1708,8 +1711,10 @@ try {
   gateway.close()
   rmSync(work, { recursive: true, force: true })
 }
+})
 
 // Offline legacy server migration (dsh-server.sqlite -> dsmatrix-server.sqlite, salt rotation, schema/index cleanup, rollback & idempotency).
+test('offline legacy server migration (SQLite rename, orphan WAL guard, and optional PostgreSQL migration)', async () => {
 function buildStoredZip(filename, content) {
   const nameBuf = Buffer.from(filename, 'utf8')
   const data = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8')
@@ -2167,9 +2172,10 @@ if (process.env.DSMATRIX_CHECK_MIGRATE_DATABASE_URL) {
     expectSqliteRename: false,
   })
 }
+})
 
 // Self-signed HTTPS + DSMATRIX_TLS_CA_FILE end-to-end integration test.
-{
+test('self-signed HTTPS + DSMATRIX_TLS_CA_FILE end-to-end join, download, and MDM precedence', async () => {
   const { createServer: createHttpsServer } = await import('node:https')
   const { request: httpReq } = await import('node:http')
   const { generateTestCaAndLeaf } = await import('./lib/test-x509.mjs')
@@ -2415,10 +2421,10 @@ if (process.env.DSMATRIX_CHECK_MIGRATE_DATABASE_URL) {
     else if (tlsDb) await tlsDb.close()
     rmSync(tlsWork, { recursive: true, force: true })
   }
-}
+})
 
 // ---- malformed URI/Cookie handling & multi-batch verifyAudit (>1,000 events) ----
-{
+test('malformed URI/Cookie rejection and multi-batch verifyAudit (>1,000 events)', async () => {
   const edgeWork = mkdtempSync(join(tmpdir(), 'dsmatrix-edge-audit-'))
   const edgeDb = await openDb('sqlite:' + join(edgeWork, 'edge.sqlite'))
   const edgeCfg = loadConfig({
@@ -2473,4 +2479,5 @@ if (process.env.DSMATRIX_CHECK_MIGRATE_DATABASE_URL) {
     await edgeApp.close()
     rmSync(edgeWork, { recursive: true, force: true })
   }
-}
+})
+})

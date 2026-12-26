@@ -1,6 +1,7 @@
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { availableParallelism } from 'node:os'
+import { createRequire } from 'node:module'
+import { availableParallelism, userInfo } from 'node:os'
 import { join, resolve } from 'node:path'
 
 const ROOT_DIR = resolve(import.meta.dirname, '..')
@@ -8,10 +9,17 @@ const TSC_BIN = join(ROOT_DIR, 'node_modules', 'typescript', 'bin', 'tsc')
 const OXLINT_BIN = join(ROOT_DIR, 'node_modules', 'oxlint', 'bin', 'oxlint')
 
 const ALLOWED_SUITES = new Set(['static', 'client', 'server', 'all', 'postgres'])
+const DEFAULT_TASK_TIMEOUT_MS = 180_000
+
+export const STANDALONE_CHECK_SCRIPTS = new Set([
+  'scripts/check-dco.mjs',
+  'scripts/check-mac-signature.mjs',
+])
 
 function nodeTask(name, relScript, args = [], extraEnv = {}) {
   return {
     name,
+    relScript,
     command: process.execPath,
     args: [join(ROOT_DIR, relScript), ...args],
     env: extraEnv,
@@ -21,64 +29,212 @@ function nodeTask(name, relScript, args = [], extraEnv = {}) {
 function toolTask(name, binPath, args) {
   return {
     name,
+    relScript: null,
     command: process.execPath,
     args: [binPath, ...args],
     env: {},
   }
 }
 
-const STATIC_TASKS = [
+export const STATIC_TASKS = [
   toolTask('typecheck:root', TSC_BIN, ['-p', 'tsconfig.json', '--noEmit']),
   toolTask('typecheck:workbench-plugin', TSC_BIN, ['-p', 'tsconfig.workbench-plugin.json', '--noEmit']),
   toolTask('typecheck:knowledge-plugin', TSC_BIN, ['-p', 'tsconfig.knowledge-plugin.json', '--noEmit']),
   toolTask('lint:own', OXLINT_BIN, ['-c', '.oxlintrc.json', 'src', 'scripts', 'packages', 'apps']),
-  nodeTask('check:identity', 'scripts/check-identity.mjs'),
   nodeTask('check:architecture', 'scripts/check-architecture-boundaries.mjs'),
   nodeTask('check:empty-catch', 'scripts/check-empty-catch.mjs'),
   nodeTask('check:no-unknown-casts', 'scripts/check-no-unknown-casts.mjs'),
+  nodeTask('check:identity', 'scripts/check-identity.mjs'),
   nodeTask('check:console-tokens', 'scripts/check-console-tokens.mjs'),
   nodeTask('check:ci-tooling', 'scripts/check-ci-tooling.mjs'),
 ]
 
-const CLIENT_TASKS = [
-  nodeTask('check:pro', 'scripts/check-pro-extensions.mjs'),
-  nodeTask('check:diagnostics', 'scripts/check-diagnostics.mjs'),
-  nodeTask('check:legacy-import', 'scripts/check-legacy-import.mjs'),
-  nodeTask('check:legacy-update-feed', 'scripts/check-legacy-update-feed.mjs'),
-  nodeTask('check:web-to-desktop-migration', 'scripts/check-web-to-desktop-migration.mjs'),
-  nodeTask('check:workbench-plugin', 'scripts/check-workbench-plugin.mjs'),
-  nodeTask('check:workbench-security', 'scripts/check-workbench-security.mjs'),
-  nodeTask('check:runtime-network', 'scripts/check-runtime-network.mjs'),
-  nodeTask('check:mac-folder-access', 'scripts/check-mac-folder-access.mjs'),
-  nodeTask('check:protocol', 'scripts/check-protocol.mjs'),
+// Ordered from heaviest to lightest to prevent worker-pool tail stalls.
+export const CLIENT_TASKS = [
   nodeTask('check:enterprise', 'scripts/check-enterprise-reconcile.mjs'),
-  nodeTask('check:role-workflows', 'scripts/check-role-workflows.mjs'),
-  nodeTask('check:security-policy', 'scripts/check-security-policy.mjs'),
-  nodeTask('check:security', 'scripts/check-security-controls.mjs'),
+  nodeTask('check:pro', 'scripts/check-pro-extensions.mjs'),
+  nodeTask('check:workbench-plugin', 'scripts/check-workbench-plugin.mjs'),
   nodeTask('check:knowledge-plugin', 'scripts/check-knowledge-plugin.mjs'),
+  nodeTask('check:legacy-import', 'scripts/check-legacy-import.mjs'),
+  nodeTask('check:security', 'scripts/check-security-controls.mjs'),
+  nodeTask('check:workbench-security', 'scripts/check-workbench-security.mjs'),
+  nodeTask('check:role-workflows', 'scripts/check-role-workflows.mjs'),
+  nodeTask('check:protocol', 'scripts/check-protocol.mjs'),
+  nodeTask('check:security-policy', 'scripts/check-security-policy.mjs'),
+  nodeTask('check:diagnostics', 'scripts/check-diagnostics.mjs'),
+  nodeTask('check:mac-folder-access', 'scripts/check-mac-folder-access.mjs'),
+  nodeTask('check:web-to-desktop-migration', 'scripts/check-web-to-desktop-migration.mjs'),
+  nodeTask('check:runtime-network', 'scripts/check-runtime-network.mjs'),
+  nodeTask('check:legacy-update-feed', 'scripts/check-legacy-update-feed.mjs'),
 ]
 
-const SERVER_TASKS = [
-  nodeTask('check:protocol', 'scripts/check-protocol.mjs'),
+// Ordered from heaviest integration / browser suites to fast pure checks.
+export const SERVER_TASKS = [
   nodeTask('check:server', 'scripts/check-server.mjs'),
-  nodeTask('check:scale-guards', 'scripts/check-scale-guards.mjs'),
-  nodeTask('check:gateway', 'scripts/check-gateway.mjs'),
-  nodeTask('check:gateway-dlp', 'scripts/check-gateway-dlp.mjs'),
-  nodeTask('check:mcp-gateway', 'scripts/check-mcp-gateway.mjs'),
-  nodeTask('check:market', 'scripts/check-market.mjs'),
-  nodeTask('check:skill-submissions', 'scripts/check-skill-submissions.mjs'),
-  nodeTask('check:office-catalog', 'scripts/check-office-catalog.mjs'),
-  nodeTask('check:preset-catalog', 'scripts/check-preset-catalog.mjs'),
-  nodeTask('check:oidc', 'scripts/check-oidc.mjs'),
-  nodeTask('check:directory', 'scripts/check-directory.mjs'),
   nodeTask('check:knowledge-server', 'scripts/check-knowledge-server.mjs'),
-  nodeTask('check:console-logic', 'scripts/check-console-logic.mjs'),
-  nodeTask('check:console-select', 'scripts/check-console-select.mjs'),
-  nodeTask('check:console-login', 'scripts/check-console-login.mjs'),
+  nodeTask('check:console-routes', 'scripts/check-console-routes.mjs'),
+  nodeTask('check:knowledge-console', 'scripts/check-knowledge-console.mjs'),
   nodeTask('check:console-skills-batch', 'scripts/check-console-skills-batch.mjs'),
   nodeTask('check:console-security', 'scripts/check-console-security.mjs'),
-  nodeTask('check:knowledge-console', 'scripts/check-knowledge-console.mjs'),
+  nodeTask('check:console-login', 'scripts/check-console-login.mjs'),
+  nodeTask('check:gateway', 'scripts/check-gateway.mjs'),
+  nodeTask('check:mcp-gateway', 'scripts/check-mcp-gateway.mjs'),
+  nodeTask('check:gateway-dlp', 'scripts/check-gateway-dlp.mjs'),
+  nodeTask('check:skill-submissions', 'scripts/check-skill-submissions.mjs'),
+  nodeTask('check:market', 'scripts/check-market.mjs'),
+  nodeTask('check:scale-guards', 'scripts/check-scale-guards.mjs'),
+  nodeTask('check:directory', 'scripts/check-directory.mjs'),
+  nodeTask('check:console-logic', 'scripts/check-console-logic.mjs'),
+  nodeTask('check:protocol', 'scripts/check-protocol.mjs'),
+  nodeTask('check:preset-catalog', 'scripts/check-preset-catalog.mjs'),
+  nodeTask('check:oidc', 'scripts/check-oidc.mjs'),
+  nodeTask('check:office-catalog', 'scripts/check-office-catalog.mjs'),
+  nodeTask('check:console-select', 'scripts/check-console-select.mjs'),
 ]
+
+export const POSTGRES_TASK_SPECS = [
+  {
+    name: 'pg:server',
+    relScript: 'scripts/check-server.mjs',
+    databases: ['check_server', 'check_server_migrate'],
+    buildEnv: (urlForDb) => ({
+      DSMATRIX_CHECK_DATABASE_URL: urlForDb('check_server'),
+      DSMATRIX_CHECK_MIGRATE_DATABASE_URL: urlForDb('check_server_migrate'),
+    }),
+  },
+  {
+    name: 'pg:knowledge-server',
+    relScript: 'scripts/check-knowledge-server.mjs',
+    databases: ['check_knowledge'],
+    buildEnv: (urlForDb) => ({
+      DSMATRIX_CHECK_DATABASE_URL: urlForDb('check_knowledge'),
+    }),
+  },
+  {
+    name: 'pg:gateway',
+    relScript: 'scripts/check-gateway.mjs',
+    databases: ['check_gateway'],
+    buildEnv: (urlForDb) => ({
+      DSMATRIX_CHECK_DATABASE_URL: urlForDb('check_gateway'),
+    }),
+  },
+  {
+    name: 'pg:mcp-gateway',
+    relScript: 'scripts/check-mcp-gateway.mjs',
+    databases: ['check_mcp_gateway'],
+    buildEnv: (urlForDb) => ({
+      DSMATRIX_CHECK_DATABASE_URL: urlForDb('check_mcp_gateway'),
+    }),
+  },
+  {
+    name: 'pg:gateway-dlp',
+    relScript: 'scripts/check-gateway-dlp.mjs',
+    databases: ['check_gateway_dlp'],
+    buildEnv: (urlForDb) => ({
+      DSMATRIX_CHECK_DATABASE_URL: urlForDb('check_gateway_dlp'),
+    }),
+  },
+  {
+    name: 'pg:skill-submissions',
+    relScript: 'scripts/check-skill-submissions.mjs',
+    databases: ['check_skill_submissions'],
+    buildEnv: (urlForDb) => ({
+      DSMATRIX_CHECK_DATABASE_URL: urlForDb('check_skill_submissions'),
+    }),
+  },
+  {
+    name: 'pg:market',
+    relScript: 'scripts/check-market.mjs',
+    databases: ['check_market'],
+    buildEnv: (urlForDb) => ({
+      DSMATRIX_CHECK_DATABASE_URL: urlForDb('check_market'),
+    }),
+  },
+  {
+    name: 'pg:scale-guards',
+    relScript: 'scripts/check-scale-guards.mjs',
+    databases: ['check_scale_guards', 'check_scale_guards_legacy'],
+    buildEnv: (urlForDb) => ({
+      DSMATRIX_CHECK_DATABASE_URL: urlForDb('check_scale_guards'),
+      DSMATRIX_CHECK_LEGACY_DATABASE_URL: urlForDb('check_scale_guards_legacy'),
+    }),
+  },
+  {
+    name: 'pg:directory',
+    relScript: 'scripts/check-directory.mjs',
+    databases: [
+      'check_directory_feishu',
+      'check_directory_dingtalk',
+      'check_directory_wecom',
+      'check_directory_three_admin_dir',
+      'check_directory_std_recover',
+    ],
+    buildEnv: (urlForDb) => ({
+      DSMATRIX_CHECK_DATABASE_URL: urlForDb('check_directory'),
+    }),
+  },
+  {
+    name: 'pg:preset-catalog',
+    relScript: 'scripts/check-preset-catalog.mjs',
+    databases: ['check_preset_catalog'],
+    buildEnv: (urlForDb) => ({
+      DSMATRIX_CHECK_DATABASE_URL: urlForDb('check_preset_catalog'),
+    }),
+  },
+  {
+    name: 'pg:oidc',
+    relScript: 'scripts/check-oidc.mjs',
+    databases: ['check_oidc'],
+    buildEnv: (urlForDb) => ({
+      DSMATRIX_CHECK_DATABASE_URL: urlForDb('check_oidc'),
+    }),
+  },
+  {
+    name: 'pg:office-catalog',
+    relScript: 'scripts/check-office-catalog.mjs',
+    databases: ['check_office_catalog'],
+    buildEnv: (urlForDb) => ({
+      DSMATRIX_CHECK_DATABASE_URL: urlForDb('check_office_catalog'),
+    }),
+  },
+]
+
+const nonServerOnlyScripts = new Set(
+  [...STATIC_TASKS, ...CLIENT_TASKS]
+    .map((task) => task.relScript)
+    .filter(Boolean),
+)
+
+export const SERVER_ONLY_CHECK_SCRIPTS = new Set(
+  SERVER_TASKS
+    .map((task) => task.relScript)
+    .filter((rel) => Boolean(rel) && !nonServerOnlyScripts.has(rel)),
+)
+
+export function collectRegisteredCheckScripts() {
+  return new Set(
+    [...STATIC_TASKS, ...CLIENT_TASKS, ...SERVER_TASKS]
+      .map((task) => task.relScript)
+      .filter(Boolean),
+  )
+}
+
+export function collectPostgresDatabases() {
+  const out = []
+  const seen = new Set()
+  for (const spec of POSTGRES_TASK_SPECS) {
+    for (const db of spec.databases) {
+      if (!/^[a-z][a-z0-9_]*$/u.test(db)) {
+        throw new Error(`run-ci-checks: invalid PostgreSQL database identifier ${JSON.stringify(db)}`)
+      }
+      if (!seen.has(db)) {
+        seen.add(db)
+        out.push(db)
+      }
+    }
+  }
+  return out
+}
 
 function dedupeTasks(tasks) {
   const seen = new Set()
@@ -89,44 +245,169 @@ function dedupeTasks(tasks) {
   })
 }
 
-function buildPostgresTasks(pgBaseUrl) {
-  const base = pgBaseUrl.replace(/\/+$/u, '')
-  return [
-    nodeTask('pg:server', 'scripts/check-server.mjs', [], {
-      DSMATRIX_CHECK_DATABASE_URL: `${base}/check_server`,
-      DSMATRIX_CHECK_MIGRATE_DATABASE_URL: `${base}/check_server_migrate`,
-    }),
-    nodeTask('pg:gateway', 'scripts/check-gateway.mjs', [], {
-      DSMATRIX_CHECK_DATABASE_URL: `${base}/check_gateway`,
-    }),
-    nodeTask('pg:gateway-dlp', 'scripts/check-gateway-dlp.mjs', [], {
-      DSMATRIX_CHECK_DATABASE_URL: `${base}/check_gateway_dlp`,
-    }),
-    nodeTask('pg:mcp-gateway', 'scripts/check-mcp-gateway.mjs', [], {
-      DSMATRIX_CHECK_DATABASE_URL: `${base}/check_mcp_gateway`,
-    }),
-    nodeTask('pg:market', 'scripts/check-market.mjs', [], {
-      DSMATRIX_CHECK_DATABASE_URL: `${base}/check_market`,
-    }),
-    nodeTask('pg:office-catalog', 'scripts/check-office-catalog.mjs', [], {
-      DSMATRIX_CHECK_DATABASE_URL: `${base}/check_office_catalog`,
-    }),
-    nodeTask('pg:preset-catalog', 'scripts/check-preset-catalog.mjs', [], {
-      DSMATRIX_CHECK_DATABASE_URL: `${base}/check_preset_catalog`,
-    }),
-    nodeTask('pg:oidc', 'scripts/check-oidc.mjs', [], {
-      DSMATRIX_CHECK_DATABASE_URL: `${base}/check_oidc`,
-    }),
-    nodeTask('pg:directory', 'scripts/check-directory.mjs', [], {
-      DSMATRIX_CHECK_DATABASE_URL: `${base}/check_directory`,
-    }),
-    nodeTask('pg:knowledge-server', 'scripts/check-knowledge-server.mjs', [], {
-      DSMATRIX_CHECK_DATABASE_URL: `${base}/check_knowledge`,
-    }),
-  ]
+export function parsePgConnectionTemplate(pgBaseUrl) {
+  const parsed = new URL(pgBaseUrl)
+  const explicitDb = decodeURIComponent(parsed.pathname.replace(/^\/+|\/+$/gu, ''))
+  const search = parsed.search
+  parsed.pathname = ''
+  parsed.search = ''
+  parsed.hash = ''
+  const originBase = parsed.toString().replace(/\/+$/u, '')
+  return {
+    originBase,
+    explicitDb,
+    search,
+    urlForDb: (dbName) => `${originBase}/${dbName}${search}`,
+  }
 }
 
-function runTask(task) {
+export function normalizePgBaseUrl(pgBaseUrl) {
+  const { originBase, search } = parsePgConnectionTemplate(pgBaseUrl)
+  return `${originBase}${search}`
+}
+
+export function buildPostgresTasks(pgBaseUrl) {
+  const { urlForDb } = parsePgConnectionTemplate(pgBaseUrl)
+  return POSTGRES_TASK_SPECS.map((spec) =>
+    nodeTask(spec.name, spec.relScript, [], spec.buildEnv(urlForDb)),
+  )
+}
+
+export async function ensurePostgresDatabases(
+  pgBaseUrl,
+  dbNames = collectPostgresDatabases(),
+  { allowLocalRoleFallback = false } = {},
+) {
+  const primaryTemplate = parsePgConnectionTemplate(pgBaseUrl)
+  const candidateTemplates = [primaryTemplate]
+  if (allowLocalRoleFallback) {
+    let localUser = ''
+    try {
+      localUser = userInfo().username
+    } catch (_userInfoUnavailable) {
+      // Containerized environments without passwd entry skip OS username fallback.
+    }
+    if (localUser) {
+      candidateTemplates.push(
+        parsePgConnectionTemplate(`postgres://${encodeURIComponent(localUser)}@127.0.0.1:5432${primaryTemplate.search}`),
+      )
+    }
+    candidateTemplates.push(
+      parsePgConnectionTemplate(`postgres://postgres@127.0.0.1:5432${primaryTemplate.search}`),
+    )
+  }
+
+  const serverRequire = createRequire(join(ROOT_DIR, 'apps', 'server', 'package.json'))
+  const { Client } = serverRequire('pg')
+
+  let client = null
+  let resolvedUrl = pgBaseUrl
+  let lastConnectError = null
+  const seenOrigins = new Set()
+
+  outer: for (const tmpl of candidateTemplates) {
+    if (seenOrigins.has(tmpl.originBase)) continue
+    seenOrigins.add(tmpl.originBase)
+    const adminCandidates = [...new Set([
+      ...(tmpl.explicitDb ? [tmpl.explicitDb] : []),
+      'dsmatrix',
+      'postgres',
+    ])]
+    for (const adminDb of adminCandidates) {
+      const candidate = new Client({ connectionString: tmpl.urlForDb(adminDb) })
+      try {
+        await candidate.connect()
+        client = candidate
+        resolvedUrl = tmpl.explicitDb ? tmpl.urlForDb(tmpl.explicitDb) : `${tmpl.originBase}${tmpl.search}`
+        break outer
+      } catch (error) {
+        lastConnectError = error
+        try {
+          await candidate.end()
+        } catch (_ignoreEndError) {
+          // Failed connection cleanup does not mask lastConnectError.
+        }
+        if (error?.code === '3D000') continue
+        if (allowLocalRoleFallback && (error?.code === '28000' || error?.code === '28P01')) break
+        throw error
+      }
+    }
+  }
+  if (!client) {
+    throw lastConnectError ?? new Error('run-ci-checks: could not connect to PostgreSQL admin database')
+  }
+
+  try {
+    for (const dbName of dbNames) {
+      if (!/^[a-z][a-z0-9_]*$/u.test(dbName)) {
+        throw new Error(`run-ci-checks: invalid PostgreSQL database identifier ${JSON.stringify(dbName)}`)
+      }
+      try {
+        await client.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`)
+      } catch (dropError) {
+        if (dropError?.code === '42601') {
+          await client.query(`DROP DATABASE IF EXISTS "${dbName}"`)
+        } else {
+          throw dropError
+        }
+      }
+      await client.query(`CREATE DATABASE "${dbName}"`)
+    }
+  } finally {
+    await client.end()
+  }
+  return resolvedUrl
+}
+
+export async function dropPostgresDatabases(pgBaseUrl, dbNames = collectPostgresDatabases()) {
+  const tmpl = parsePgConnectionTemplate(pgBaseUrl)
+  const serverRequire = createRequire(join(ROOT_DIR, 'apps', 'server', 'package.json'))
+  const { Client } = serverRequire('pg')
+  let client = null
+  const adminCandidates = [...new Set([
+    ...(tmpl.explicitDb ? [tmpl.explicitDb] : []),
+    'dsmatrix',
+    'postgres',
+  ])]
+  for (const adminDb of adminCandidates) {
+    const candidate = new Client({ connectionString: tmpl.urlForDb(adminDb) })
+    try {
+      await candidate.connect()
+      client = candidate
+      break
+    } catch (error) {
+      try {
+        await candidate.end()
+      } catch (_ignoreEndError) {
+        // Ignore cleanup failure on failed admin connect.
+      }
+      if (error?.code !== '3D000') throw error
+    }
+  }
+  if (!client) return
+  try {
+    for (const dbName of dbNames) {
+      if (!/^[a-z][a-z0-9_]*$/u.test(dbName)) continue
+      try {
+        await client.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`)
+      } catch (_dropFallback) {
+        await client.query(`DROP DATABASE IF EXISTS "${dbName}"`)
+      }
+    }
+  } finally {
+    await client.end()
+  }
+}
+
+function tailLines(text, maxLines = 100) {
+  const trimmed = text.trimEnd()
+  if (!trimmed) return ''
+  const lines = trimmed.split(/\r?\n/u)
+  if (lines.length <= maxLines) return trimmed
+  return `... (${lines.length - maxLines} earlier line(s) omitted)\n${lines.slice(-maxLines).join('\n')}`
+}
+
+export function runTask(task, { timeoutMs = DEFAULT_TASK_TIMEOUT_MS } = {}) {
   const startedAt = performance.now()
   return new Promise((resolveTask) => {
     const child = spawn(task.command, task.args, {
@@ -136,32 +417,64 @@ function runTask(task) {
     })
     let stdout = ''
     let stderr = ''
+    let timedOut = false
+    let killTimer = null
+    let settled = false
+
+    const timeoutTimer = timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true
+          if (process.platform === 'win32' && typeof child.pid === 'number') {
+            spawnSync('taskkill', ['/F', '/T', '/PID', String(child.pid)], { stdio: 'ignore' })
+            return
+          }
+          child.kill('SIGTERM')
+          killTimer = setTimeout(() => {
+            child.kill('SIGKILL')
+          }, 5_000)
+          killTimer.unref()
+        }, timeoutMs)
+      : null
+    timeoutTimer?.unref()
+
+    const finish = (payload) => {
+      if (settled) return
+      settled = true
+      if (timeoutTimer) clearTimeout(timeoutTimer)
+      if (killTimer) clearTimeout(killTimer)
+      resolveTask(payload)
+    }
+
     child.stdout.on('data', (chunk) => { stdout += chunk.toString() })
     child.stderr.on('data', (chunk) => { stderr += chunk.toString() })
     child.once('error', (error) => {
-      resolveTask({
+      finish({
         name: task.name,
         ok: false,
+        timedOut,
         seconds: (performance.now() - startedAt) / 1000,
         stdout,
         stderr: `${stderr}\n${error.message}`.trim(),
         status: null,
+        signal: null,
       })
     })
     child.once('close', (code, signal) => {
-      resolveTask({
+      finish({
         name: task.name,
-        ok: code === 0,
+        ok: !timedOut && code === 0 && signal === null,
+        timedOut,
         seconds: (performance.now() - startedAt) / 1000,
         stdout,
         stderr,
-        status: code ?? signal,
+        status: code,
+        signal: signal ?? null,
       })
     })
   })
 }
 
-async function runPool(label, tasks, concurrency) {
+async function runPool(label, tasks, concurrency, taskOptions = {}) {
   const startedAt = performance.now()
   const results = new Array(tasks.length)
   let nextIndex = 0
@@ -170,14 +483,19 @@ async function runPool(label, tasks, concurrency) {
   async function worker() {
     while (nextIndex < tasks.length) {
       const idx = nextIndex++
-      const result = await runTask(tasks[idx])
+      const result = await runTask(tasks[idx], taskOptions)
       results[idx] = result
       if (result.ok) {
         console.log(`✓ ${result.name} (${result.seconds.toFixed(2)}s)`)
       } else {
-        console.error(`✗ ${result.name} (${result.seconds.toFixed(2)}s, exit=${String(result.status)})`)
-        if (result.stdout.trim()) console.error(result.stdout.trimEnd())
-        if (result.stderr.trim()) console.error(result.stderr.trimEnd())
+        const exitDesc = result.timedOut
+          ? `TIMED OUT after ${result.seconds.toFixed(2)}s, exit=${String(result.status ?? result.signal)}`
+          : `${result.seconds.toFixed(2)}s, exit=${String(result.status ?? result.signal)}`
+        console.error(`✗ ${result.name} (${exitDesc})`)
+        const outTail = result.timedOut ? tailLines(result.stdout) : result.stdout.trimEnd()
+        const errTail = result.timedOut ? tailLines(result.stderr) : result.stderr.trimEnd()
+        if (outTail) console.error(outTail)
+        if (errTail) console.error(errTail)
       }
     }
   }
@@ -194,15 +512,26 @@ async function runPool(label, tasks, concurrency) {
   return { failed, wallSeconds, cpuSeconds }
 }
 
-function hasServerBuildArtifact() {
-  return existsSync(join(ROOT_DIR, '.build', 'pro-extension.mjs'))
+function hasBuildArtifacts() {
+  return (
+    existsSync(join(ROOT_DIR, '.build', 'pro-extension.mjs'))
+    && existsSync(join(ROOT_DIR, '.build', 'workbench-plugin', 'lib', 'index.js'))
+    && existsSync(join(ROOT_DIR, '.build', 'knowledge-plugin', 'lib', 'index.js'))
+  )
 }
 
-function parseCliArgs(argv) {
+export function parseCliArgs(argv) {
+  const envTimeout = process.env.DSMATRIX_CI_TASK_TIMEOUT_MS
+    ? Number.parseInt(process.env.DSMATRIX_CI_TASK_TIMEOUT_MS, 10)
+    : DEFAULT_TASK_TIMEOUT_MS
   const options = {
     suite: '',
     concurrency: Math.min(4, availableParallelism()),
     pgBaseUrl: process.env.DSMATRIX_PG_BASE_URL ?? 'postgres://dsmatrix:dsmatrix@127.0.0.1:5432',
+    explicitPgBaseUrl: Boolean(process.env.DSMATRIX_PG_BASE_URL),
+    taskTimeoutMs: envTimeout,
+    skipPgCreate: false,
+    dropPgAfter: false,
   }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
@@ -216,8 +545,18 @@ function parseCliArgs(argv) {
       options.concurrency = Number.parseInt(arg.slice('--concurrency='.length), 10)
     } else if (arg === '--pg-base-url') {
       options.pgBaseUrl = argv[++i] ?? ''
+      options.explicitPgBaseUrl = true
     } else if (arg.startsWith('--pg-base-url=')) {
       options.pgBaseUrl = arg.slice('--pg-base-url='.length)
+      options.explicitPgBaseUrl = true
+    } else if (arg === '--task-timeout-ms') {
+      options.taskTimeoutMs = Number.parseInt(argv[++i] ?? '', 10)
+    } else if (arg.startsWith('--task-timeout-ms=')) {
+      options.taskTimeoutMs = Number.parseInt(arg.slice('--task-timeout-ms='.length), 10)
+    } else if (arg === '--skip-pg-create') {
+      options.skipPgCreate = true
+    } else if (arg === '--drop-pg-after') {
+      options.dropPgAfter = true
     } else {
       throw new Error(`run-ci-checks: unknown argument ${JSON.stringify(arg)}`)
     }
@@ -228,37 +567,42 @@ function parseCliArgs(argv) {
   if (!Number.isSafeInteger(options.concurrency) || options.concurrency < 1) {
     throw new Error(`run-ci-checks: invalid --concurrency ${String(options.concurrency)}`)
   }
+  if (!Number.isSafeInteger(options.taskTimeoutMs) || options.taskTimeoutMs < 0) {
+    throw new Error(`run-ci-checks: invalid --task-timeout-ms ${String(options.taskTimeoutMs)}`)
+  }
   return options
 }
 
-async function ensureBuild() {
-  const buildOutcome = await runPool('build-pro', [nodeTask('build:pro', 'scripts/build-pro.mjs')], 1)
+async function ensureBuild(taskOptions) {
+  const buildOutcome = await runPool('build-pro', [nodeTask('build:pro', 'scripts/build-pro.mjs')], 1, taskOptions)
   return buildOutcome.failed.length === 0
 }
 
 // electron/index.js downloads its binary lazily on first require; parallel Electron checks would race on the same file (ETXTBSY).
-async function ensureElectronBinary() {
+async function ensureElectronBinary(taskOptions) {
   const task = {
     name: 'prepare:electron-binary',
+    relScript: null,
     command: process.execPath,
     args: ['-e', "require('electron')"],
     env: {},
   }
-  const outcome = await runPool('prepare', [task], 1)
+  const outcome = await runPool('prepare', [task], 1, taskOptions)
   return outcome.failed.length === 0
 }
 
 async function main() {
-  const { suite, concurrency, pgBaseUrl } = parseCliArgs(process.argv.slice(2))
+  const { suite, concurrency, pgBaseUrl, explicitPgBaseUrl, taskTimeoutMs, skipPgCreate, dropPgAfter } = parseCliArgs(process.argv.slice(2))
+  const taskOptions = { timeoutMs: taskTimeoutMs }
   const totalFailed = []
 
   if (suite === 'static' || suite === 'all') {
-    const built = await ensureBuild()
+    const built = await ensureBuild(taskOptions)
     if (!built) {
       process.exitCode = 1
       return
     }
-    const staticOutcome = await runPool('static', STATIC_TASKS, concurrency)
+    const staticOutcome = await runPool('static', STATIC_TASKS, concurrency, taskOptions)
     totalFailed.push(...staticOutcome.failed)
     if (staticOutcome.failed.length > 0 && suite === 'all') {
       process.exitCode = 1
@@ -266,29 +610,50 @@ async function main() {
     }
   }
 
-  if ((suite === 'client' || suite === 'server' || suite === 'all') && !(await ensureElectronBinary())) {
+  if ((suite === 'client' || suite === 'server' || suite === 'all') && !(await ensureElectronBinary(taskOptions))) {
     process.exitCode = 1
     return
   }
 
   if (suite === 'client' || suite === 'server') {
-    if (suite === 'client' || !hasServerBuildArtifact()) {
-      const built = await ensureBuild()
+    if (suite === 'client' || !hasBuildArtifacts()) {
+      const built = await ensureBuild(taskOptions)
       if (!built) {
         process.exitCode = 1
         return
       }
     }
     const tasks = suite === 'client' ? CLIENT_TASKS : SERVER_TASKS
-    const outcome = await runPool(suite, tasks, concurrency)
+    const outcome = await runPool(suite, tasks, concurrency, taskOptions)
     totalFailed.push(...outcome.failed)
   } else if (suite === 'all') {
     const combined = dedupeTasks([...CLIENT_TASKS, ...SERVER_TASKS])
-    const outcome = await runPool('contracts', combined, concurrency)
+    const outcome = await runPool('contracts', combined, concurrency, taskOptions)
     totalFailed.push(...outcome.failed)
   } else if (suite === 'postgres') {
-    const outcome = await runPool('postgres', buildPostgresTasks(pgBaseUrl), concurrency)
-    totalFailed.push(...outcome.failed)
+    if (!hasBuildArtifacts()) {
+      const built = await ensureBuild(taskOptions)
+      if (!built) {
+        process.exitCode = 1
+        return
+      }
+    }
+    const dbs = collectPostgresDatabases()
+    let effectivePgBaseUrl = pgBaseUrl
+    if (!skipPgCreate) {
+      console.log(`[run-ci-checks] postgres: preparing ${dbs.length} isolated database(s)...`)
+      effectivePgBaseUrl = await ensurePostgresDatabases(pgBaseUrl, dbs, {
+        allowLocalRoleFallback: !explicitPgBaseUrl,
+      })
+    }
+    try {
+      const outcome = await runPool('postgres', buildPostgresTasks(effectivePgBaseUrl), concurrency, taskOptions)
+      totalFailed.push(...outcome.failed)
+    } finally {
+      if (dropPgAfter) {
+        await dropPostgresDatabases(effectivePgBaseUrl, dbs)
+      }
+    }
   }
 
   if (totalFailed.length > 0) {

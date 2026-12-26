@@ -74,10 +74,14 @@ pnpm run check:directory                # 组织通讯录同步测试（飞书/�
 pnpm run check:role-workflows           # 岗位工作流模板测试
 pnpm run check:security                 # 安全控制与企业策略插件测试
 pnpm run check:console-tokens           # 控制台令牌测试
+pnpm run check:console-routes           # 控制台 18 个页面模块双语全路由浏览器 E2E 冒烟
 pnpm run check:console                  # Web 管理控制台构建与集成测试
 pnpm run check:knowledge-server         # 企业知识库服务端与权限集成测试
 pnpm run check:knowledge-plugin         # 企业知识库插件真实 Loader 集成测试
 pnpm run check:knowledge-console        # 企业知识库控制台交互测试
+pnpm run check:ci:postgres              # 自动创建隔离数据库并并行运行全量 PostgreSQL 服务端测试
+pnpm run check:coverage                 # 输出核心协议、安全策略与控制台逻辑源码覆盖率报告
+pnpm run smoke:server-docker            # 构建生产 Dockerfile 并验证非特权容器 /healthz 与控制台探活
 ```
 
 ## 打包与冒烟验证

@@ -5,6 +5,7 @@
  * write, and fully removable. Sources: personal / file / server / invalid,
  * signed file mode, and fail-closed handling of broken files.
  */
+import { after, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { generateKeyPairSync } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
@@ -48,8 +49,12 @@ const state = {
   tools: { deny: ['bash'] },
 }
 
-try {
-  {
+describe('enterprise reconcile and controller', () => {
+  after(() => {
+    rmSync(work, { recursive: true, force: true })
+  })
+
+  test('plugin policy caching preserves the last good view and recovers after replacement', async () => {
     const cached = join(work, 'plugin-policy.json')
     const readPolicy = createPluginPolicyReader(cached)
     assert.equal(readPolicy().available, false)
@@ -67,8 +72,9 @@ try {
     assert.deepEqual([...readPolicy().blocked], ['two'], 'an atomic replacement refreshes the snapshot')
     assert.ok(readPolicy().required.has('@deepseek-ai/dsh-experimental-plugin-market-bundle'), 'plugin policy reader protects market bundle when indexes are managed')
     console.log('✓ plugin policy caching preserves the last good view and recovers after replacement')
-  }
-  {
+  })
+
+  test('a narrower document and a wipe remove only what the client wrote', async () => {
     const userCredentials = 'version: 1\nrefs:\n  MY_OWN_KEY: mine\nrecords:\n  client-connection/browser-session:\n    kind: grant\n    payload:\n      version: 1\n      secret: s\n'
     const dir = home({ credentials: userCredentials })
     assert.deepEqual(applyDesiredState(state, { dshHome: dir, policyPluginAvailable: true }), { problems: [], changed: true })
@@ -118,8 +124,9 @@ try {
     assert.equal(read(dir, 'profiles', 'desktop', 'cordis.patch.yml'), TEMPLATE, 'the patch layer returns to the user template')
     assert.doesNotMatch(read(dir, 'cordis.patch.yml'), /ui-settings-models|llm-pi-ai|web-search-deepseek/)
     console.log('✓ a narrower document and a wipe remove only what the client wrote')
-  }
-  {
+  })
+
+  test('a same-named personal skill and a missing policy plugin are reported, not overwritten', async () => {
     const dir = home()
     mkdirSync(join(dir, 'skills', 'acme'), { recursive: true })
     writeFileSync(join(dir, 'skills', 'acme', 'SKILL.md'), 'personal')
@@ -128,8 +135,9 @@ try {
     assert.ok(result.problems.some(problem => /acme/.test(problem)))
     assert.ok(result.problems.some(problem => /policy plugin/.test(problem)), 'a missing policy plugin is reported, not silent')
     console.log('✓ a same-named personal skill and a missing policy plugin are reported, not overwritten')
-  }
-  {
+  })
+
+  test('enterprise MCP entries merge by name with personal static entries and retract cleanly', async () => {
     const userPatch = '# mine\n- id: mcp-manager\n  config:\n    servers:\n      personal:\n        transport: stdio\n        command: npx\n        args: ["-y", "personal-mcp"]\n      shared:\n        transport: stdio\n        command: personal-shared\n'
     const dir = home({ patch: userPatch })
     const mcpState = {
@@ -150,8 +158,9 @@ try {
     assert.doesNotMatch(removed, /enterprise-shared|mcp\.acme\.example/, 'removed enterprise MCP entries leave with the managed block')
     assert.match(removed, /personal:/, 'personal entries remain when enterprise MCP is removed')
     console.log('✓ enterprise MCP entries merge by name with personal static entries and retract cleanly')
-  }
-  {
+  })
+
+  test('patch and credential files in shapes the client cannot edit are left untouched', async () => {
     const userPatch = '# mine\n- id: webserver\n  config:\n    port: !!js "Number(3090)"\n'
     const next = patchWithManagedBlock(userPatch, [{ id: 'x', disabled: true }])
     assert.ok(next.startsWith(userPatch), 'user rows, comments and !!js stay byte for byte')
@@ -167,8 +176,9 @@ try {
     assert.ok(result.problems.some(problem => /credential file/.test(problem)))
     assert.equal(read(unreadable, '.credentials.yaml'), 'version: 1\nrefs: [broken\n', 'an unparsable credential file is never overwritten')
     console.log('✓ patch and credential files in shapes the client cannot edit are left untouched')
-  }
-  {
+  })
+
+  test('user settings appended inside the managed block are rescued outside on reconcile', async () => {
     const dir = home()
     const stateWithMcp = { ...state, mcp: [{ name: 'corp-mcp', transport: 'streamable-http', url: 'https://mcp.acme.example/mcp' }] }
     assert.deepEqual(applyDesiredState(stateWithMcp, { dshHome: dir, policyPluginAvailable: true }), { problems: [], changed: true })
@@ -213,8 +223,9 @@ try {
     assert.match(afterRemove, /id:\s*ui-shortcuts/)
     assert.doesNotMatch(afterRemove, /^\[\]\s*$/m, 'no orphan empty array alongside user entries')
     console.log('✓ user settings appended inside the managed block are rescued outside on reconcile')
-  }
-  {
+  })
+
+  test('plugin sync installs missing or mis-versioned required plugins and removes blocked ones', async () => {
     const dir = home({ bundles: ['a', 'dsh-purge'], dependencies: { a: '1.0.0', 'dsh-purge': '1.0.0' } })
     mkdirSync(join(dir, 'profiles', 'desktop', 'node_modules', 'a'), { recursive: true })
     writeFileSync(join(dir, 'profiles', 'desktop', 'node_modules', 'a', 'package.json'), JSON.stringify({ version: '1.0.0' }))
@@ -245,8 +256,9 @@ try {
     }), { chinese: () => true })
     assert.match(gitFail[0], /Git 插件仓库|内部 npm 镜像|\.tgz/)
     console.log('✓ plugin sync installs missing or mis-versioned required plugins and removes blocked ones')
-  }
-  {
+  })
+
+  test('the policy guard denies exactly the listed tools, records refusals, and masks them from agents', async () => {
     const guard = createGuard({ deny: ['bash'], message: 'no' })
     assert.equal(guard({ name: 'bash' }), 'no')
     assert.equal(guard({ name: 'read' }), undefined)
@@ -258,8 +270,9 @@ try {
     assert.deepEqual(recorded, ['bash'], 'only refused calls are recorded, by name')
     assert.deepEqual(maskableNames({ deny: ['bash', 'run_code', 'missing'] }, name => name !== 'missing'), ['bash'], 'present tools are masked; the code-mode transport stays guarded only')
     console.log('✓ the policy guard denies exactly the listed tools, records refusals, and masks them from agents')
-  }
-  {
+  })
+
+  test('managed sources: personal, file, signed file, server, and fail-closed invalid files', async () => {
     const dir = (name) => { const d = join(work, 'managed-' + name); mkdirSync(d); return d }
     assert.equal(loadManagedSource(dir('none')).kind, 'personal')
     const plain = dir('plain')
@@ -303,8 +316,9 @@ try {
     writeFileSync(join(server, 'managed.json'), JSON.stringify(state))
     assert.equal(loadManagedSource(server).kind, 'server', 'an enrollment wins over a managed file')
     console.log('✓ managed sources: personal, file, signed file, server, and fail-closed invalid files')
-  }
-  {
+  })
+
+  test('managed llm-pi-ai provider aligns streamIdleTimeoutMs and retryPolicy with llm-pi-ai defaults', async () => {
     const entries = managedPatchEntries(state, { policyPluginAvailable: true, dshHome: '/tmp/dsh-home' })
     const piAi = entries.find(entry => entry && typeof entry === 'object' && entry.id === 'llm-pi-ai')
     const gw = piAi?.config?.providers?.gw
@@ -314,8 +328,9 @@ try {
     assert.equal(gw.retryPolicy?.mode, 'normal')
     assert.equal(gw.retryPolicy?.maxRetries, 5, 'provider aligns retryPolicy.maxRetries with llm-pi-ai default (5)')
     console.log('✓ managed llm-pi-ai provider aligns streamIdleTimeoutMs and retryPolicy with llm-pi-ai defaults')
-  }
-  {
+  })
+
+  test('client recovers from offline state via short backoff without manual sync (FIX-019)', async () => {
     // FIX-019: after going offline, the client retries quickly with short backoff and clears offline state automatically on recovery.
     const org = generateOrganizationKey()
     let serverHealthy = true
@@ -392,8 +407,9 @@ try {
       mockServer.closeAllConnections()
       await new Promise(resolve => mockServer.close(resolve))
     }
-  }
-  {
+  })
+
+  test('organisation policy summary exposes models, defaultModel, and Chinese/English denied tool labels (FIX-021)', async () => {
     // FIX-021: status().policy exposes cached models & deniedTools, and formatDeniedTools maps tool IDs to readable Chinese/English labels.
     const managedDir = join(work, 'policy-summary-managed')
     const clientHome = join(work, 'policy-summary-client')
@@ -425,8 +441,9 @@ try {
     assert.equal(formatDeniedTools(st.policy.deniedTools, false), 'Run Bash command, Terminal sessions, Fetch web pages')
     ctrl.stop()
     console.log('✓ organisation policy summary exposes models, defaultModel, and Chinese/English denied tool labels (FIX-021)')
-  }
-  {
+  })
+
+  test('diagnostics redact rotating market tokens and plugin-sync backoff holds across fresh issuedAt polls', async () => {
     // Diagnostics token redaction + plugin sync failure backoff on unchanged revision.
     const org = generateOrganizationKey()
     const syncState = {
@@ -510,8 +527,9 @@ try {
       mockServer.closeAllConnections()
       await new Promise(resolve => mockServer.close(resolve))
     }
-  }
-  {
+  })
+
+  test('poll ignores a still-signed older revision and keeps the newer document on disk', async () => {
     // I9: after revision 5 is cached and applied, a still-signed revision 3 must
     // not overwrite disk. HTTP self-join would otherwise replay an old document.
     const org = generateOrganizationKey()
@@ -598,8 +616,9 @@ try {
       mockServer.closeAllConnections()
       await new Promise(resolve => mockServer.close(resolve))
     }
-  }
-  {
+  })
+
+  test('aligned model capabilities reconcile into dsh-llm-pi-ai and org rename syncs in status()', async () => {
     // Aligned model capabilities (maxTokens, input, reasoningEfforts) reconcile into cordis.patch.yml
     // and pass @deepseek-ai/dsh-llm-pi-ai runtime validation; org rename updates controller status.
     const dir = home()
@@ -704,8 +723,9 @@ try {
     assert.equal(renameCtrl.personalOption(), 'Acme Renamed', 'personalOption() reads latest organization name from cached DesiredState')
     renameCtrl.stop()
     console.log('✓ aligned model capabilities reconcile into dsh-llm-pi-ai and org rename syncs in status()')
-  }
-  {
+  })
+
+  test('required-plugin ledger handles Git self-heal, withdrawal uninstall, orphan bundle prune, retry isolation, manifest errors, and wipe', async () => {
     // Managed required-plugin lifecycle: adopt, heal broken Git packages, uninstall when withdrawn,
     // prune orphan bundle entries without pnpm remove, isolate per-plugin removal failures, and wipe cleanly.
     const commit = 'a'.repeat(40)
@@ -797,8 +817,9 @@ try {
     assert.equal(corruptWipeProblems.length, 1, 'corrupted manifest reports a wipe problem')
     assert.deepEqual(JSON.parse(read(stuckDir, LEDGER_FILE)).requiredPlugins, ['stuck-pkg'], 'wipe preserves ledger when manifest is unreadable')
     console.log('✓ required-plugin ledger handles Git self-heal, withdrawal uninstall, orphan bundle prune, retry isolation, manifest errors, and wipe')
-  }
-  {
+  })
+
+  test('personal MCPs survive/delete cleanly and enterprise MCP guard reloads/disposes cleanly through Cordis Proxy', async () => {
     // Personal MCP added via official UI (inside managed block's mcp-manager row) survives sync and retraction;
     // deleting an originally-outside personal MCP inside the managed block does not resurrect it;
     // installManagedMcpGuard cleanly updates/disposes through a Cordis-style traceable Proxy.
@@ -908,8 +929,9 @@ try {
     await makeCordisProxy().edit({ options: { id: 'mcp-manager' } }, () => ({ servers: {} }))
     assert.equal(rawCalls, 4, 'disposing active guard through Cordis Proxy unlocks all servers')
     console.log('✓ personal MCPs survive/delete cleanly and enterprise MCP guard reloads/disposes cleanly through Cordis Proxy')
-  }
-  {
+  })
+
+  test('patched plugin-manager protects policy plugin, mcp-manager (when managed), and required/blocked bundle sub-rows', async () => {
     // Verify the patched plugin-manager policy helper protects policy plugin, mcp-manager (when MCPs are managed),
     // and both required-bundle and blocked-bundle sub-rows.
     const policyHelperPath = join(process.cwd(), '.runtime', 'node_modules', '@deepseek-ai', 'dsh-plugin-manager', 'lib', 'types', 'desktop-plugin-policy.js')
@@ -937,8 +959,9 @@ try {
         globalThis[sym] = prev
       }
     }
-  }
-  {
+  })
+
+  test('desired-state retries transient body glitches, separates transport/JSON errors from signature checks, coalesces ticks, and backs off watchLoop', async () => {
     // Transient truncated/interrupted desired-state responses retry once transparently;
     // persistent body/JSON errors report network/malformed errors (never fake signature mismatch);
     // concurrent checkNow() coalesces and watchLoop backs off instead of tight-looping when tick() fails.
@@ -1055,8 +1078,9 @@ try {
       mockServer.closeAllConnections()
       await new Promise(resolve => mockServer.close(resolve))
     }
-  }
-  {
+  })
+
+  test('enterprise pythonMode defaults to local-first and honours explicit bundled policy', async () => {
     const modeDirDefault = join(work, 'python-mode-default')
     const modeClientDefault = join(work, 'python-mode-default-client')
     mkdirSync(modeDirDefault, { recursive: true })
@@ -1083,8 +1107,9 @@ try {
     assert.equal(bundledCtrl.pythonMode(), 'bundled', 'explicit agentRuntime.python = bundled still enforces bundled mode')
     bundledCtrl.stop()
     console.log('✓ enterprise pythonMode defaults to local-first and honours explicit bundled policy')
-  }
-  {
+  })
+
+  test('host policy guards lock plugin-market, hide settings document, protect managed credentials, and protect market bundle', async () => {
     // Host policy plugin guards: configEditor lockedIds (plugin-market etc.), settingsController document hiding,
     // and credentialsController managed-credential write protection + serializeDesktopPluginPolicy market bundle.
     let editorEditCalls = 0
@@ -1208,8 +1233,9 @@ try {
     await assert.rejects(makeProxy(credentialsController, ['set']).set('USER_KEY', 'x'), /USER_KEY/)
     proxyCredDispose2()
     console.log('✓ host policy guards lock plugin-market, hide settings document, protect managed credentials, and protect market bundle')
-  }
-  {
+  })
+
+  test('same-revision drift heals deleted plugin indexes/bundles/skills and signOut never triggers onRetired', async () => {
     // Issue 1 & Issue 3A regression: same-revision manual deletion of plugin-market / market bundle / skill marker heals on checkNow(),
     // and signOut() aborts watchLoop so a 403 device_revoked during leave never invokes onRetired.
     const org = generateOrganizationKey()
@@ -1343,8 +1369,9 @@ try {
       mockServer.closeAllConnections()
       await new Promise(resolve => mockServer.close(resolve))
     }
-  }
-  {
+  })
+
+  test('file-mode checkNow handles wipe: true cleanly', async () => {
     // File-mode checkNow() observing wipe: true removes managed config, records retiredNotice, and returns unavailable.
     const fileClientHome = join(work, 'file-wipe-client')
     const fileManagedDir = join(work, 'file-wipe-managed')
@@ -1374,8 +1401,9 @@ try {
     } finally {
       fileCtrl.stop()
     }
-  }
-  {
+  })
+
+  test('Stage 1+2: locked overlay isolates enterprise rows, cleans legacy home patch, and composes cleanly with Cordis', async () => {
     // Stage 1 + Stage 2: locked rows write to dedicated read-only --patch-file overlay,
     // legacy dshHome/cordis.patch.yml managed blocks migrate away while keeping user rows,
     // and Cordis applyEntryPatches composes dsmatrix-workbench insert + enterprise config cleanly.
@@ -1509,8 +1537,9 @@ try {
     assert.match(readFileSync(homePatchPath, 'utf8'), /id: user-home-plugin/)
     assert.ok(LOCKED_PATCH_IDS.has(WORKBENCH_PLUGIN_ID))
     console.log('✓ Stage 1+2: locked overlay isolates enterprise rows, cleans legacy home patch, and composes cleanly with Cordis')
-  }
-  {
+  })
+
+  test('Stage 3 & Stage 1 bad-profile decoupling: previewJoinOrganisation, locked overlay decoupling, and corrupted global patch self-heal verified', async () => {
     // Stage 3: previewJoinOrganisation discovers and validates join targets without launching a browser or writing files.
     const org = generateOrganizationKey()
     const fp = keyFingerprint([org.record])
@@ -1640,8 +1669,9 @@ try {
       mockServer.closeAllConnections()
       await new Promise(resolve => mockServer.close(resolve))
     }
-  }
-  {
+  })
+
+  test('plugin policies (seed/min/exact/manual), 404 stop-retry, bounded network retry, startup dedupe, and workbench plugin APIs verified', async () => {
     // Plugin policies (seed / min / exact / manual) + policy cache filtering + controller retry budget & workbench plugin actions.
     const installPluginPkg = (dir, name, version) => {
       const pkgPath = join(dir, 'profiles', 'desktop', 'package.json')
@@ -2278,10 +2308,9 @@ try {
       mockSrv.closeAllConnections()
       await new Promise(resolve => mockSrv.close(resolve))
     }
-  }
+  })
 
-  // Controller integration: background sync isolates hosted required plugins AND concurrent forced sync never short-circuits on applied old revision.
-  {
+  test('background hosted plugin isolation and concurrent forced sync verified', async () => {
     const org = generateOrganizationKey()
     let rev = 1
     let releaseRev1
@@ -2410,8 +2439,9 @@ try {
       srv.closeAllConnections()
       await new Promise(resolve => srv.close(resolve))
     }
-  }
-  {
+  })
+
+  test('C2-1 join rollback & C2-2 device key fail-closed verified', async () => {
     // C2-1: joinOrganisation rolls back enrollment.json and user ca.pem when a post-write hook fails.
     const org = generateOrganizationKey()
     const srv = createServer((req, res) => {
@@ -2567,8 +2597,9 @@ try {
       blockedCtrl.stop()
     }
     console.log('✓ C2-1 join rollback & C2-2 device key fail-closed verified')
-  }
-  {
+  })
+
+  test('skillSubmit config gating verified', async () => {
     const baseState = {
       schema: 'dsmatrix/desired-state',
       version: 1,
@@ -2593,8 +2624,9 @@ try {
     const wbWithoutToken = withoutToken.find(row => row.id === WORKBENCH_PLUGIN_ID)
     assert.equal(wbWithoutToken?.config?.skillSubmit, undefined, 'skillSubmit must be omitted when DSMATRIX_SKILL_TOKEN is absent')
     console.log('✓ skillSubmit config gating verified')
-  }
-  {
+  })
+
+  test('controller terminal error routing, abortable sign-in/join, invalid_device_proof retry, clock_skew offline/expired handling, wipe code persistence, concurrent 401 dedup, and no double-browser loop verified', async () => {
     // Controller-level terminal session error handling, no double browser open on prepare(true), abortable signIn, and concurrent 401 single refresh.
     const { record, privateKeyPem } = generateOrganizationKey()
     const entHome = join(work, 'ent-terminal-test')
@@ -3077,7 +3109,6 @@ try {
       skewTickCtrl.stop()
     }
     console.log('✓ controller terminal error routing, abortable sign-in/join, invalid_device_proof retry, clock_skew offline/expired handling, wipe code persistence, concurrent 401 dedup, and no double-browser loop verified')
-  }
-} finally {
-  rmSync(work, { recursive: true, force: true })
-}
+  })
+
+})

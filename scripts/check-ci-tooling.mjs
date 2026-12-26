@@ -1,21 +1,119 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { classifyChangedFiles } from './detect-ci-scope.mjs'
+import { classifyChangedFiles, SERVER_CONSOLE_ONLY_FILES } from './detect-ci-scope.mjs'
 import { canExtendRuntimeOnHost } from './extend-primary-runtime.mjs'
 import { RELEASE_TARGETS } from './release-artifacts.mjs'
+import {
+  buildPostgresTasks,
+  CLIENT_TASKS,
+  collectPostgresDatabases,
+  collectRegisteredCheckScripts,
+  normalizePgBaseUrl,
+  parseCliArgs as parseRunCiArgs,
+  parsePgConnectionTemplate,
+  POSTGRES_TASK_SPECS,
+  runTask,
+  SERVER_ONLY_CHECK_SCRIPTS,
+  SERVER_TASKS,
+  STANDALONE_CHECK_SCRIPTS,
+} from './run-ci-checks.mjs'
+import { parseDockerSmokeArgs, parseDockerMappedPort } from './smoke-server-docker.mjs'
 import { assertMachOArch, readAsarHeader, readAsarText, resolveSmokeTarget, resolveSmokeTargetArch } from './smoke-upstream-desktop.mjs'
 import { resolveSignatureTargetArgs } from './check-mac-signature.mjs'
 
 const ROOT_DIR = resolve(import.meta.dirname, '..')
 
+// 1. Verify every `scripts/check-*.mjs` is registered in `run-ci-checks.mjs` (or STANDALONE_CHECK_SCRIPTS) and `package.json`.
+{
+  const pkg = JSON.parse(readFileSync(join(ROOT_DIR, 'package.json'), 'utf8'))
+  const pkgScriptCommands = Object.values(pkg.scripts ?? {}).join('\n')
+  const registeredInCi = collectRegisteredCheckScripts()
+  const diskCheckFiles = readdirSync(join(ROOT_DIR, 'scripts'))
+    .filter((name) => name.startsWith('check-') && name.endsWith('.mjs'))
+    .map((name) => `scripts/${name}`)
+    .sort()
+
+  for (const relScript of diskCheckFiles) {
+    assert.ok(
+      pkgScriptCommands.includes(relScript),
+      `${relScript} must be wired into package.json scripts`,
+    )
+    if (!STANDALONE_CHECK_SCRIPTS.has(relScript)) {
+      assert.ok(
+        registeredInCi.has(relScript),
+        `${relScript} must be registered in scripts/run-ci-checks.mjs (or explicitly listed in STANDALONE_CHECK_SCRIPTS)`,
+      )
+    }
+  }
+
+  for (const relScript of registeredInCi) {
+    assert.ok(existsSync(join(ROOT_DIR, relScript)), `registered CI check script does not exist: ${relScript}`)
+  }
+
+  for (const serverOnlyScript of SERVER_ONLY_CHECK_SCRIPTS) {
+    assert.ok(
+      SERVER_CONSOLE_ONLY_FILES.has(serverOnlyScript),
+      `detect-ci-scope SERVER_CONSOLE_ONLY_FILES must include server-only check script ${serverOnlyScript}`,
+    )
+    const classified = classifyChangedFiles([serverOnlyScript])
+    assert.equal(classified.run_server, true)
+    assert.equal(classified.run_client_contracts, false, `${serverOnlyScript} must not trigger client contracts matrix`)
+  }
+
+  assert.equal(
+    classifyChangedFiles(['scripts/check-protocol.mjs']).run_client_contracts,
+    true,
+    'shared check-protocol.mjs must still trigger client contracts',
+  )
+
+  const pgDbs = collectPostgresDatabases()
+  assert.ok(pgDbs.length >= 18, `expected >= 18 isolated PostgreSQL databases, got ${String(pgDbs.length)}`)
+  assert.ok(POSTGRES_TASK_SPECS.some((s) => s.relScript === 'scripts/check-scale-guards.mjs'))
+  assert.ok(POSTGRES_TASK_SPECS.some((s) => s.relScript === 'scripts/check-skill-submissions.mjs'))
+  assert.equal(normalizePgBaseUrl('postgres://dsmatrix:dsmatrix@127.0.0.1:5432/dsmatrix/'), 'postgres://dsmatrix:dsmatrix@127.0.0.1:5432')
+  assert.equal(
+    normalizePgBaseUrl('postgres://dsmatrix:dsmatrix@127.0.0.1:5432/custom_admin?sslmode=require'),
+    'postgres://dsmatrix:dsmatrix@127.0.0.1:5432?sslmode=require',
+  )
+  const pgTmpl = parsePgConnectionTemplate('postgres://u:p@db.example:5433/admin_db?sslmode=require&connect_timeout=5')
+  assert.equal(pgTmpl.explicitDb, 'admin_db')
+  assert.equal(pgTmpl.urlForDb('check_server'), 'postgres://u:p@db.example:5433/check_server?sslmode=require&connect_timeout=5')
+  const pgBuiltTasks = buildPostgresTasks('postgres://u:p@db.example:5433/admin_db?sslmode=require')
+  assert.equal(
+    pgBuiltTasks.find((t) => t.name === 'pg:server')?.env.DSMATRIX_CHECK_DATABASE_URL,
+    'postgres://u:p@db.example:5433/check_server?sslmode=require',
+  )
+  assert.equal(CLIENT_TASKS[0].name, 'check:enterprise', 'heaviest client task should start first')
+  assert.equal(SERVER_TASKS[0].name, 'check:server', 'heaviest server task should start first')
+  assert.equal(parseRunCiArgs(['--suite', 'static', '--task-timeout-ms=45000']).taskTimeoutMs, 45_000)
+}
+
+// 2. Verify runTask orthogonal timeout reporting preserves buffered output and terminates cleanly.
+{
+  const timedOutResult = await runTask(
+    {
+      name: 'synthetic-timeout-probe',
+      command: process.execPath,
+      args: ['-e', "console.log('before-hang'); setInterval(() => {}, 1000)"],
+      env: {},
+    },
+    { timeoutMs: 120 },
+  )
+  assert.equal(timedOutResult.ok, false)
+  assert.equal(timedOutResult.timedOut, true)
+  assert.match(timedOutResult.stdout, /before-hang/u)
+}
+
+// 3. Verify detect-ci-scope classification rules (including run_server_docker).
 assert.deepEqual(
   classifyChangedFiles(['docs/roadmap.md', 'AGENTS.md', 'README.md']),
   {
     docs_only: true,
     run_server: false,
+    run_server_docker: false,
     run_client_contracts: false,
     run_upstream_lint: false,
     run_desktop_package: false,
@@ -28,6 +126,7 @@ assert.deepEqual(
   {
     docs_only: false,
     run_server: true,
+    run_server_docker: false,
     run_client_contracts: true,
     run_upstream_lint: false,
     run_desktop_package: true,
@@ -40,6 +139,7 @@ assert.deepEqual(
   {
     docs_only: false,
     run_server: true,
+    run_server_docker: true,
     run_client_contracts: false,
     run_upstream_lint: false,
     run_desktop_package: false,
@@ -48,10 +148,24 @@ assert.deepEqual(
 )
 
 assert.deepEqual(
+  classifyChangedFiles(['scripts/check-gateway-dlp.mjs', 'scripts/check-console-security.mjs', 'scripts/check-console-routes.mjs']),
+  {
+    docs_only: false,
+    run_server: true,
+    run_server_docker: false,
+    run_client_contracts: false,
+    run_upstream_lint: false,
+    run_desktop_package: false,
+    changed_count: 3,
+  },
+)
+
+assert.deepEqual(
   classifyChangedFiles(['src/pro/extension.ts', 'packages/knowledge-plugin/src/host/index.ts']),
   {
     docs_only: false,
     run_server: true,
+    run_server_docker: false,
     run_client_contracts: true,
     run_upstream_lint: false,
     run_desktop_package: false,
@@ -64,6 +178,7 @@ assert.deepEqual(
   {
     docs_only: false,
     run_server: true,
+    run_server_docker: false,
     run_client_contracts: true,
     run_upstream_lint: false,
     run_desktop_package: true,
@@ -76,6 +191,7 @@ assert.deepEqual(
   {
     docs_only: false,
     run_server: true,
+    run_server_docker: false,
     run_client_contracts: true,
     run_upstream_lint: true,
     run_desktop_package: true,
@@ -98,9 +214,47 @@ for (const fallbackScope of [
 ]) {
   assert.equal(fallbackScope.docs_only, false)
   assert.equal(fallbackScope.run_server, true)
+  assert.equal(fallbackScope.run_server_docker, true)
   assert.equal(fallbackScope.run_client_contracts, true)
   assert.equal(fallbackScope.run_upstream_lint, true)
   assert.equal(fallbackScope.run_desktop_package, true)
+}
+
+// 4. Verify Docker smoke CLI & port parser helpers.
+assert.deepEqual(parseDockerSmokeArgs([]), { image: '', timeoutMs: 30_000, keepImage: false })
+assert.deepEqual(parseDockerSmokeArgs(['--image', 'ghcr.io/org/dsmatrix-server:2.1.3', '--timeout-ms=15000']), {
+  image: 'ghcr.io/org/dsmatrix-server:2.1.3',
+  timeoutMs: 15_000,
+  keepImage: true,
+})
+assert.equal(parseDockerMappedPort('127.0.0.1:49155\n'), 49_155)
+assert.throws(() => parseDockerSmokeArgs(['--image']))
+assert.throws(() => parseDockerSmokeArgs(['--unknown']))
+
+// 5. Verify baseline-inventory rejects stale retired baseline entries by default when TypeScript is installed.
+if (existsSync(join(ROOT_DIR, 'node_modules', 'typescript', 'package.json'))) {
+  const { verifyInventory } = await import('./lib/baseline-inventory.mjs')
+  const invDir = mkdtempSync(join(tmpdir(), 'dsmatrix-inv-gate-'))
+  try {
+    writeFileSync(join(invDir, 'baseline.json'), JSON.stringify({ 'src/a.ts': { deadbeef: 1 } }, null, 2))
+    const syntheticGate = {
+      name: 'check:synthetic',
+      baselinePath: 'baseline.json',
+      scan: () => [],
+      rejection: 'unexpected violation',
+      describe: (f) => f.file,
+      success: () => 'ok',
+    }
+    assert.throws(
+      () => verifyInventory(syntheticGate, invDir),
+      /retired baseline entry\(ies\) remain/u,
+    )
+    assert.equal(verifyInventory(syntheticGate, invDir, { allowStale: true }).stale, 1)
+    assert.equal(verifyInventory(syntheticGate, invDir, { prune: true }).pruned, 1)
+    assert.deepEqual(JSON.parse(readFileSync(join(invDir, 'baseline.json'), 'utf8')), {})
+  } finally {
+    rmSync(invDir, { recursive: true, force: true })
+  }
 }
 
 assert.deepEqual(canExtendRuntimeOnHost({ platform: 'darwin', arch: 'arm64' }, 'darwin', 'arm64'), {

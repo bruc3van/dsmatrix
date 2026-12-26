@@ -8,35 +8,23 @@
  */
 
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { _electron as electron } from 'playwright-core'
 import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
-import { sanitizedElectronEnv } from './lib/electron-env.mjs'
+import { apiJson, captureConsoleFailureArtifacts, launchConsoleWindow } from './lib/console-e2e-harness.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const work = mkdtempSync(join(tmpdir(), 'dsmatrix-security-console-e2e-'))
 let db
 let server
 let browser
-
-async function apiJson(base, cookie, method, path, body) {
-  const res = await fetch(base + path, {
-    method,
-    headers: {
-      ...(cookie ? { cookie } : {}),
-      ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
-    },
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  })
-  const text = await res.text()
-  const json = text ? JSON.parse(text) : null
-  return { status: res.status, json, setCookie: res.headers.getSetCookie?.() ?? [] }
-}
+let page
+let pageErrors = []
+let consoleErrors = []
 
 try {
   const cfg = loadConfig({
@@ -75,29 +63,16 @@ try {
   assert.ok(createdProfile.status === 200 || createdProfile.status === 201)
   const profileId = createdProfile.json.id
 
-  const main = join(work, 'main.cjs')
-  writeFileSync(main, `const { app, BrowserWindow } = require('electron');
-app.setPath('userData', ${JSON.stringify(join(work, 'chromium'))});
-app.whenReady().then(() => {
-  const win = new BrowserWindow({
-    width: 1280, height: 900, show: false,
-    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
-  });
-  win.loadURL(process.env.CONSOLE_URL);
-});
-`)
-
-  const headlessLinux = process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY
-  browser = await electron.launch({
-    args: headlessLinux ? ['--ozone-platform=headless', main] : [main],
-    env: sanitizedElectronEnv({ CONSOLE_URL: base + '/console/' }),
-    cwd: root,
+  const launched = await launchConsoleWindow({
+    work,
+    consoleUrl: base + '/console/',
+    rootDir: root,
+    logConsoleErrors: true,
   })
-  const page = await browser.firstWindow()
-  const pageErrors = []
-  const consoleErrors = []
-  page.on('pageerror', (err) => { pageErrors.push(err); console.error('[pageerror]', err.message) })
-  page.on('console', (msg) => { if (msg.type() === 'error') { consoleErrors.push(msg.text()); console.error('[console.error]', msg.text()) } })
+  browser = launched.browser
+  page = launched.page
+  pageErrors = launched.pageErrors
+  consoleErrors = launched.consoleErrors
 
   await page.locator('#bootstrap-token').waitFor({ timeout: 30_000 })
   await page.evaluate(() => {
@@ -279,9 +254,12 @@ app.whenReady().then(() => {
 
   assert.equal(pageErrors.length, 0, `unexpected browser page errors: ${pageErrors.map(e => e.message).join('; ')}`)
   console.log('✓ console #/security E2E (badges, DLP simulator, persistence, inspector, profiles warning, three-admin RBAC) verified')
+} catch (error) {
+  await captureConsoleFailureArtifacts('console-security', { page, pageErrors, consoleErrors, rootDir: root })
+  throw error
 } finally {
   if (browser) await browser.close().catch(() => undefined)
   if (server) await server.close().catch(() => undefined)
   if (db) await db.close().catch(() => undefined)
-  rmSync(work, { recursive: true, force: true })
+  rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 }

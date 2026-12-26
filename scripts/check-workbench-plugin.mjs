@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import vm from 'node:vm'
-import { checkLegacyWorkbench } from './check-legacy-workbench.mjs'
+import { checkLegacyWorkbench } from './lib/legacy-workbench.mjs'
 import { build } from 'esbuild'
 import { logoToSafeImageUrl, validateSafeLogoSvg } from '@dsmatrix/protocol'
 

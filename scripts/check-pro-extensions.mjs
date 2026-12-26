@@ -6,6 +6,7 @@ import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readF
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
+import { describe, test } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { build } from 'esbuild'
 import { verifySandboxedPreloadBundle } from './lib/verify-sandboxed-preload.mjs'
@@ -28,6 +29,8 @@ async function bundleAndImport(relPath, outName, extraOptions = {}) {
   return import(pathToFileURL(out).href)
 }
 
+describe('pro extensions integration', () => {
+test('pro desktop hooks, data home, network, runtime, updater, shell pages, and Electron 302 updater probe', async () => {
 try {
   const [dataHomeMod, settingsMod, networkMod, runtimeMod, marketMod, shellMod, reconcileMod, policyCacheMod, enterpriseIndexMod, secretCodecMod, ipcChannelsMod, ipcValidationMod, updaterMod, runtimeCopyMod, appMenuMod, brandMarkMod] = await Promise.all([
     bundleAndImport('src/pro/data-home.ts', 'data-home'),
@@ -3007,3 +3010,5 @@ run().catch((err) => {
 } finally {
   rmSync(scratch, { recursive: true, force: true })
 }
+})
+})

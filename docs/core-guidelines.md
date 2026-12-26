@@ -26,7 +26,7 @@
 - **原因**：依赖人工记忆的机械规则会随迭代回退。将规则固化为静态门禁，并用语法指纹基线（`scripts/lib/baseline-inventory.mjs`）锁定存量，可使新代码立即受约束且不阻塞当前开发。
 - **要求**：
   - 语法、导入边界、特定文本模式等无需语义裁决的规则，优先接入 `scripts/run-ci-checks.mjs` 的 `STATIC_TASKS` 或 `.oxlintrc.json`。
-  - 基线清单只减不增：常规检查允许失效的旧基线条目并提示 `--prune` 清理，审查拒绝向基线新增条目。
+  - 基线清单只减不增：常规检查默认拒绝新增违规与残留已消除的过期基线条目（消除存量违规后须运行 `--prune` 收紧基线，仅显式传入 `--allow-stale` 时放行过期条目），审查拒绝向基线新增条目。
 - **现有基线门禁**：`pnpm run check:empty-catch`、`pnpm run check:no-unknown-casts`。
 
 <a id="g4"></a>

@@ -74,10 +74,14 @@ pnpm run check:directory                # directory sync tests (Feishu / DingTal
 pnpm run check:role-workflows           # role workflow templates tests
 pnpm run check:security                 # security controls & enterprise policy plugin tests
 pnpm run check:console-tokens           # console UI tokens tests
+pnpm run check:console-routes           # full-route bilingual browser smoke across all 18 console pages
 pnpm run check:console                  # admin console build & integration tests
 pnpm run check:knowledge-server         # enterprise knowledge base server & permissions suite
 pnpm run check:knowledge-plugin         # enterprise knowledge base real Loader plugin suite
 pnpm run check:knowledge-console        # enterprise knowledge base console UI checks
+pnpm run check:ci:postgres              # auto-provision isolated databases and run PostgreSQL server suites
+pnpm run check:coverage                 # emit source coverage report across core node:test suites
+pnpm run smoke:server-docker            # build production Dockerfile and verify container /healthz & console
 ```
 
 ## Packaging and smoke verification

@@ -1,0 +1,295 @@
+/**
+ * End-to-end browser route smoke test across all 18 console page modules (`apps/console/page-*.js`):
+ * - Seeds realistic tenant fixtures under "迪思矩阵科技有限公司" (department, member, profile, skill,
+ *   MCP service, knowledge space) on a real SQLite server with direct gateway enabled.
+ * - Traverses every top-level and detail hash route in Chinese (`zh`), verifying headings,
+ *   seeded entity rendering, theme switcher, about dialog, audit hash-chain verification,
+ *   and 401 export redirect suppression without uncaught page or console errors.
+ * - Switches console locale to English (`en`) and verifies translated headings across core routes.
+ */
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { createApp } from '../apps/server/src/app.ts'
+import { loadConfig } from '../apps/server/src/config.ts'
+import { openDb } from '../apps/server/src/db.ts'
+import { apiJson, captureConsoleFailureArtifacts, launchConsoleWindow } from './lib/console-e2e-harness.mjs'
+
+const root = fileURLToPath(new URL('..', import.meta.url))
+
+describe('console full-route browser smoke (18 page modules)', () => {
+  test('renders all 18 console page modules in zh/en, verifies audit chain, theme menu, and 401 export redirect', async () => {
+    const work = mkdtempSync(join(tmpdir(), 'dsmatrix-console-routes-e2e-'))
+    let db
+    let server
+    let browser
+    let page
+    let pageErrors = []
+    let consoleErrors = []
+
+    try {
+      const cfg = loadConfig({
+        DSMATRIX_PUBLIC_URL: 'http://127.0.0.1',
+        DSMATRIX_SERVER_SECRET: 'r'.repeat(40),
+        PORT: '0',
+        HOST: '127.0.0.1',
+        DSMATRIX_TENANT_ID: 'dsmatrix-demo',
+        DSMATRIX_TENANT_NAME: '迪思矩阵科技有限公司',
+        DSMATRIX_GATEWAY: 'direct',
+        DSMATRIX_BOOTSTRAP_TOKEN: 'boot-routes-e2e',
+        DSMATRIX_DEV_LOGIN: '1',
+        DSMATRIX_KNOWLEDGE_DIR: join(work, 'kb-blobs'),
+        DSMATRIX_CLIENT_RELEASES_DIR: join(work, 'client-releases'),
+        DSMATRIX_RUNTIME_PACKS_DIR: join(work, 'runtime-packs'),
+      })
+      db = await openDb('sqlite:' + join(work, 'server.sqlite'))
+      server = await createApp({ config: cfg, db })
+      const base = await server.listen()
+      cfg.publicUrl = base
+
+      const boot = await apiJson(base, null, 'POST', '/admin/api/session', { token: 'boot-routes-e2e' })
+      assert.equal(boot.status, 200, 'bootstrap session must succeed')
+      const adminCookie = boot.setCookie.map((c) => c.split(';')[0]).join('; ')
+
+      const deptRes = await apiJson(base, adminCookie, 'POST', '/admin/api/departments', {
+        name: '平台研发部',
+      })
+      assert.ok(deptRes.status === 200 || deptRes.status === 201)
+      const deptId = deptRes.json.id
+
+      const memberRes = await apiJson(base, adminCookie, 'POST', '/admin/api/users', {
+        name: '李明',
+        email: 'liming@dsmatrix.example',
+        role: 'member',
+        departmentId: deptId,
+      })
+      assert.ok(memberRes.status === 200 || memberRes.status === 201)
+      const memberId = memberRes.json.id
+
+      const profileRes = await apiJson(base, adminCookie, 'POST', '/admin/api/profiles', {
+        name: '研发标准场景包',
+        description: '用于验证全路由挂载与详情渲染',
+        spec: { tools: { deny: ['cua'] } },
+      })
+      assert.ok(profileRes.status === 200 || profileRes.status === 201)
+      const profileId = profileRes.json.id
+
+      const skillRes = await apiJson(base, adminCookie, 'PUT', '/admin/api/skills/corp-coding-guide', {
+        title: '企业编码规范指南',
+        description: '统一代码风格与安全红线',
+        distribution: 'optional',
+        files: { 'SKILL.md': '---\nname: corp-coding-guide\n---\n\n# 企业编码规范指南\n' },
+      })
+      assert.equal(skillRes.status, 200)
+
+      const mcpRes = await apiJson(base, adminCookie, 'PUT', '/admin/api/mcps/corp-search', {
+        title: '企业知识检索服务',
+        distribution: 'optional',
+        proxy: false,
+        config: {
+          name: 'corp-search',
+          transport: 'streamable-http',
+          url: 'https://mcp.dsmatrix.example/mcp',
+          enabled: true,
+        },
+      })
+      assert.equal(mcpRes.status, 200)
+
+      const kbRes = await apiJson(base, adminCookie, 'POST', '/admin/api/kb/spaces', {
+        name: '技术架构知识库',
+        slug: 'tech-arch',
+        description: '研发架构设计文档空间',
+      })
+      assert.ok(kbRes.status === 200 || kbRes.status === 201)
+      const spaceId = kbRes.json.id
+
+      const launched = await launchConsoleWindow({
+        work,
+        consoleUrl: base + '/console/',
+        rootDir: root,
+      })
+      browser = launched.browser
+      page = launched.page
+      pageErrors = launched.pageErrors
+      consoleErrors = launched.consoleErrors
+
+      await page.locator('#bootstrap-token').waitFor({ timeout: 30_000 })
+      await page.evaluate(() => {
+        localStorage.setItem('dsmatrix-console-lang', 'zh')
+      })
+      await page.reload()
+      await page.locator('#bootstrap-token').waitFor({ timeout: 30_000 })
+      await page.locator('#bootstrap-token').fill('boot-routes-e2e')
+      await page.getByRole('button', { name: '登录并开始初始化', exact: true }).click()
+      await page.locator('.shell').waitFor()
+      await page.locator('.workspace-name', { hasText: '迪思矩阵科技有限公司' }).waitFor()
+
+      const navigateAndVerify = async (hash, expectedHeading, extraCheck) => {
+        await page.evaluate((nextHash) => {
+          location.hash = nextHash
+        }, hash)
+        await page.getByRole('heading', { level: 1, name: expectedHeading, exact: true }).waitFor()
+        if (extraCheck) await extraCheck()
+      }
+
+      // 1. page-overview.js
+      await navigateAndVerify('#/overview', '概览')
+
+      // 2. page-profiles.js (list + detail)
+      await navigateAndVerify('#/profiles', '场景包', async () => {
+        await page.getByText('研发标准场景包', { exact: true }).waitFor()
+      })
+      await navigateAndVerify(`#/profiles/${profileId}`, '研发标准场景包')
+
+      // 3. page-scene-packs.js
+      await navigateAndVerify('#/profiles/templates', '场景模板')
+
+      // 4. page-models.js
+      await navigateAndVerify('#/models', '模型与网关')
+
+      // 5. page-skills.js (list + detail)
+      await navigateAndVerify('#/skills', '能力中心', async () => {
+        await page.getByText('企业编码规范指南', { exact: true }).waitFor()
+      })
+      await navigateAndVerify('#/skills/corp-coding-guide', '企业编码规范指南')
+
+      // 6. page-mcps.js
+      await navigateAndVerify('#/mcps', '能力中心', async () => {
+        await page.getByText('企业知识检索服务', { exact: true }).waitFor()
+      })
+
+      // 7. page-market.js (approved, blocked, sources, settings)
+      for (const marketRoute of ['#/market', '#/market/blocked', '#/market/sources', '#/market/settings']) {
+        await navigateAndVerify(marketRoute, '能力中心')
+      }
+
+      // 8. page-knowledge.js (list + detail)
+      await navigateAndVerify('#/knowledge', '知识库', async () => {
+        await page.getByText('技术架构知识库', { exact: true }).waitFor()
+      })
+      await navigateAndVerify(`#/knowledge/${spaceId}`, '技术架构知识库')
+
+      // 9. page-members.js (list + detail)
+      await navigateAndVerify('#/members', '成员与身份', async () => {
+        await page.getByText('李明', { exact: true }).waitFor()
+      })
+      await navigateAndVerify(`#/members/${memberId}`, '李明')
+
+      // 10. page-identity.js
+      await navigateAndVerify('#/identity', '成员与身份')
+
+      // 11. page-devices.js
+      await navigateAndVerify('#/devices', '设备与分发')
+
+      // 12. page-settings.js (#/distribution)
+      await navigateAndVerify('#/distribution', '设备与分发', async () => {
+        await page.getByText('加入地址', { exact: true }).waitFor()
+      })
+
+      // 13. page-updates.js
+      await navigateAndVerify('#/updates', '设备与分发', async () => {
+        await page.getByText('服务端托管客户端版本', { exact: true }).waitFor()
+      })
+
+      // 14. page-security.js (all 4 tabs)
+      for (const secRoute of ['#/security', '#/security/dlp', '#/security/client', '#/security/governance']) {
+        await navigateAndVerify(secRoute, '安全防护')
+      }
+
+      // 15. page-usage.js (LLM & MCP usage)
+      await navigateAndVerify('#/usage', '用量与额度')
+      await navigateAndVerify('#/usage/mcp', '用量与额度')
+
+      // 16. page-quotas.js
+      await navigateAndVerify('#/quotas', '用量与额度')
+
+      // 17. page-audit.js (including real browser hash-chain verification)
+      await navigateAndVerify('#/audit', '审计日志', async () => {
+        await page.getByRole('button', { name: '校验日志完整性', exact: true }).click()
+        await page.getByText(/校验通过：共 \d+ 条记录，链路完整/u).waitFor()
+      })
+
+      // 18. page-branding.js
+      await navigateAndVerify('#/branding', '品牌与个性化', async () => {
+        await page.getByText('客户端品牌白标', { exact: true }).waitFor()
+      })
+
+      // User menu: theme switch (light -> dark -> system) and About modal
+      await page.locator('button.menu-trigger').click()
+      const themeGroup = page.getByRole('group', { name: '外观模式', exact: true })
+      await themeGroup.waitFor()
+      await themeGroup.getByRole('button', { name: '深色', exact: true }).click()
+      assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-theme')), 'dark')
+      await themeGroup.getByRole('button', { name: '浅色', exact: true }).click()
+      assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-theme')), 'light')
+      await themeGroup.getByRole('button', { name: '自动', exact: true }).click()
+      assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-theme')), null)
+      await page.getByRole('menuitem', { name: '关于 DSMatrix', exact: true }).click()
+      const aboutDialog = page.locator('dialog[open]')
+      await aboutDialog.waitFor()
+      await page.keyboard.press('Escape')
+      await aboutDialog.waitFor({ state: 'detached' })
+
+      // English locale traversal across primary routes
+      await page.evaluate(() => {
+        localStorage.setItem('dsmatrix-console-lang', 'en')
+        location.hash = '#/overview'
+      })
+      await page.reload()
+      await page.locator('.shell').waitFor()
+
+      for (const [enRoute, enHeading] of [
+        ['#/overview', 'Overview'],
+        ['#/profiles', 'Profiles'],
+        ['#/profiles/templates', 'Scene templates'],
+        ['#/models', 'Models & gateway'],
+        ['#/skills', 'Capabilities'],
+        ['#/knowledge', 'Knowledge base'],
+        ['#/members', 'Members & identity'],
+        ['#/devices', 'Devices & distribution'],
+        ['#/security', 'Security'],
+        ['#/usage', 'Usage and limits'],
+        ['#/audit', 'Audit log'],
+        ['#/branding', 'Branding & Customization'],
+      ]) {
+        await navigateAndVerify(enRoute, enHeading)
+      }
+
+      assert.deepEqual(
+        pageErrors,
+        [],
+        `console emitted uncaught pageerror(s): ${pageErrors.map((e) => e.message).join('; ')}`,
+      )
+
+      // Browser-level verification for 401 audit export: invalidating session and clicking Export CSV returns cleanly to login without error toast
+      await page.evaluate(async () => {
+        localStorage.setItem('dsmatrix-console-lang', 'zh')
+        location.hash = '#/audit'
+      })
+      await page.reload()
+      await page.getByRole('heading', { level: 1, name: '审计日志', exact: true }).waitFor()
+      // Clear the HttpOnly admin session cookie via same-origin logout API without reloading tab, then click Export CSV
+      const logoutStatus = await page.evaluate(async () => {
+        const res = await fetch('/admin/api/logout', { method: 'POST', credentials: 'same-origin' })
+        return res.status
+      })
+      assert.equal(logoutStatus, 200)
+      await page.getByRole('button', { name: '导出 CSV', exact: true }).click()
+      await page.locator('main.login').waitFor()
+      await page.locator('.toast.bad', { hasText: '登录状态已过期，请重新登录' }).waitFor()
+      assert.equal(await page.locator('.toast.bad').count(), 1, '401 audit export must emit only the single session-expired toast without duplicate export toast')
+      assert.deepEqual(pageErrors, [], '401 audit export redirect must emit zero pageerror')
+    } catch (error) {
+      await captureConsoleFailureArtifacts('console-routes', { page, pageErrors, consoleErrors, rootDir: root })
+      throw error
+    } finally {
+      if (browser) await browser.close().catch(() => undefined)
+      if (server) await server.close().catch(() => undefined)
+      else if (db) await db.close().catch(() => undefined)
+      rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  })
+})

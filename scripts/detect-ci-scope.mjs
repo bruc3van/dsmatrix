@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { appendFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { SERVER_ONLY_CHECK_SCRIPTS } from './run-ci-checks.mjs'
 
 const ROOT_DIR = resolve(import.meta.dirname, '..')
 const ZERO_SHA = '0000000000000000000000000000000000000000'
@@ -17,25 +18,14 @@ const DOCS_FILES = new Set([
   '.gitattributes',
 ])
 
-const SERVER_CONSOLE_ONLY_FILES = new Set([
+export const SERVER_CONSOLE_ONLY_FILES = new Set([
   '.dockerignore',
   '.github/workflows/release-console.yml',
   'scripts/write-console-release-notes.mjs',
   'scripts/sync-preset-skills.mjs',
-  'scripts/check-server.mjs',
-  'scripts/check-gateway.mjs',
-  'scripts/check-mcp-gateway.mjs',
-  'scripts/check-market.mjs',
-  'scripts/check-office-catalog.mjs',
-  'scripts/check-preset-catalog.mjs',
-  'scripts/check-oidc.mjs',
-  'scripts/check-directory.mjs',
-  'scripts/check-console-logic.mjs',
-  'scripts/check-console-select.mjs',
-  'scripts/check-console-login.mjs',
-  'scripts/check-console-skills-batch.mjs',
-  'scripts/check-knowledge-server.mjs',
-  'scripts/check-knowledge-console.mjs',
+  'scripts/smoke-server-docker.mjs',
+  'scripts/lib/console-e2e-harness.mjs',
+  ...SERVER_ONLY_CHECK_SCRIPTS,
 ])
 
 const DESKTOP_PACKAGE_FILES = new Set([
@@ -62,6 +52,21 @@ const DESKTOP_PACKAGE_FILES = new Set([
   'scripts/smoke-upstream-desktop.mjs',
   'scripts/mac-signing-cert.sha1',
   'scripts/prepare-pro-windows-installer.ps1',
+])
+
+const SERVER_DOCKER_TRIGGER_PREFIXES = [
+  'apps/server/',
+  'apps/console/',
+  'packages/protocol/',
+  'packages/security-policy/',
+]
+
+const SERVER_DOCKER_TRIGGER_FILES = new Set([
+  '.dockerignore',
+  'package.json',
+  'pnpm-lock.yaml',
+  'pnpm-workspace.yaml',
+  'scripts/smoke-server-docker.mjs',
 ])
 
 function normalizePath(filePath) {
@@ -100,12 +105,20 @@ function isDesktopPackageTrigger(p) {
   )
 }
 
+function isServerDockerTrigger(p) {
+  return (
+    SERVER_DOCKER_TRIGGER_FILES.has(p) ||
+    SERVER_DOCKER_TRIGGER_PREFIXES.some((prefix) => p.startsWith(prefix))
+  )
+}
+
 export function classifyChangedFiles(files, { forceFull = false } = {}) {
   const normalized = files.map(normalizePath).filter(Boolean)
   if (forceFull || normalized.length === 0) {
     return {
       docs_only: false,
       run_server: true,
+      run_server_docker: true,
       run_client_contracts: true,
       run_upstream_lint: true,
       run_desktop_package: true,
@@ -120,6 +133,7 @@ export function classifyChangedFiles(files, { forceFull = false } = {}) {
   return {
     docs_only: docsOnly,
     run_server: !docsOnly,
+    run_server_docker: !docsOnly && nonDocFiles.some(isServerDockerTrigger),
     run_client_contracts: !docsOnly && !serverOnly,
     run_upstream_lint: !docsOnly && nonDocFiles.some(isUpstreamLintTrigger),
     run_desktop_package: !docsOnly && nonDocFiles.some(isDesktopPackageTrigger),
@@ -208,6 +222,7 @@ if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
     const lines = [
       `docs_only=${scope.docs_only}`,
       `run_server=${scope.run_server}`,
+      `run_server_docker=${scope.run_server_docker}`,
       `run_client_contracts=${scope.run_client_contracts}`,
       `run_upstream_lint=${scope.run_upstream_lint}`,
       `run_desktop_package=${scope.run_desktop_package}`,

@@ -19,6 +19,7 @@ if [[ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]] &&
 abi <abi/4.0>,
 include <tunables/global>
 profile dsmatrix-electron-ci "$GITHUB_WORKSPACE/node_modules/**/dist/electron" flags=(unconfined) { userns, }
+profile dsmatrix-target-unpacked-ci "$GITHUB_WORKSPACE/upstream/deepseek-harness/apps/desktop/.desktop-build/targets/*/unsigned-artifacts/linux-unpacked/dsmatrix" flags=(unconfined) { userns, }
 profile dsmatrix-unpacked-ci "$GITHUB_WORKSPACE/release/linux-unpacked/dsmatrix" flags=(unconfined) { userns, }
 profile dsmatrix-appimage-ci "$GITHUB_WORKSPACE/release/dsmatrix-*-linux-x86_64.AppImage" flags=(unconfined) { userns, }
 profile dsmatrix-apprun-ci "$smoke_tmp/dsmatrix-appimage-*/squashfs-root/AppRun" flags=(unconfined) { userns, }

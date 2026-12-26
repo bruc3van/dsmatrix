@@ -153,13 +153,34 @@ async function main() {
     assert.equal(proxyProbe[0]?.dnsErrorCode, undefined, 'proxy probe skips local DNS lookup')
     assert.equal(proxyProbe[0]?.requestId, undefined, 'includeRequestId=false strips probe requestId')
 
-    const directDnsFailProbe = await runConnectivityProbes({
-      targets: [{ target: 'update-feed', url: 'https://nonexistent.invalid.test/healthz', method: 'HEAD' }],
-      resolveProxy: async () => 'DIRECT',
-      fetchImpl: async () => new Response(null, { status: 200 }),
-      timeoutMs: 2_000,
-      redactor: probeRedactor,
+    // Real local UDP DNS stand-in returning RFC 1035 RCODE=3 (NXDOMAIN) so Fake-IP / ISP hijacking cannot mask DNS failure probes.
+    const { createSocket } = await import('node:dgram')
+    const { Resolver } = await import('node:dns/promises')
+    const nxdomainDns = createSocket('udp4')
+    nxdomainDns.on('message', (msg, rinfo) => {
+      if (msg.length < 12) return
+      const reply = Buffer.from(msg)
+      // QR=1 (response), RD preserved, RA=1, RCODE=3 (NXDOMAIN)
+      reply[2] = 0x81
+      reply[3] = 0x83
+      nxdomainDns.send(reply, rinfo.port, rinfo.address)
     })
+    await new Promise((resolveListen) => nxdomainDns.bind(0, '127.0.0.1', resolveListen))
+    let directDnsFailProbe
+    try {
+      const resolver = new Resolver()
+      resolver.setServers([`127.0.0.1:${String(nxdomainDns.address().port)}`])
+      directDnsFailProbe = await runConnectivityProbes({
+        targets: [{ target: 'update-feed', url: 'https://nonexistent.invalid/healthz', method: 'HEAD' }],
+        resolveProxy: async () => 'DIRECT',
+        lookupImpl: (hostname) => resolver.resolve4(hostname),
+        fetchImpl: async () => new Response(null, { status: 200 }),
+        timeoutMs: 2_000,
+        redactor: probeRedactor,
+      })
+    } finally {
+      await new Promise((resolveClose) => nxdomainDns.close(resolveClose))
+    }
     assert.equal(directDnsFailProbe[0]?.ok, true, 'direct probe still attempts fetch after DNS error')
     assert.ok(typeof directDnsFailProbe[0]?.dnsErrorCode === 'string' && directDnsFailProbe[0].dnsErrorCode.length > 0)
 

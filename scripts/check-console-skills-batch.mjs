@@ -11,11 +11,10 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { _electron as electron } from 'playwright-core'
 import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
-import { sanitizedElectronEnv } from './lib/electron-env.mjs'
+import { captureConsoleFailureArtifacts, launchConsoleWindow } from './lib/console-e2e-harness.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const work = mkdtempSync(join(tmpdir(), 'dsmatrix-console-skills-batch-'))
@@ -32,6 +31,9 @@ const config = loadConfig({
 })
 const server = await createApp({ config, db: await openDb('sqlite:' + join(work, 'server.sqlite')) })
 let browser
+let page
+let pageErrors = []
+let consoleErrors = []
 
 try {
   const base = await server.listen()
@@ -62,27 +64,11 @@ try {
     '---\nname: clean-skill\ndescription: Clean folder test\n---\n\n# Clean Skill\n',
   )
 
-  const main = join(work, 'main.cjs')
-  writeFileSync(main, `const { app, BrowserWindow } = require('electron');
-app.setPath('userData', ${JSON.stringify(join(work, 'chromium'))});
-app.whenReady().then(() => {
-  const win = new BrowserWindow({
-    width: 1280, height: 900, show: false,
-    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
-  });
-  win.loadURL(process.env.CONSOLE_URL);
-});
-`)
-
-  const headlessLinux = process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY
-  browser = await electron.launch({
-    args: headlessLinux ? ['--ozone-platform=headless', main] : [main],
-    env: sanitizedElectronEnv({ CONSOLE_URL: base + '/console/' }),
-    cwd: root,
-  })
-  const page = await browser.firstWindow()
-  const pageErrors = []
-  page.on('pageerror', (error) => { pageErrors.push(error) })
+  const launched = await launchConsoleWindow({ work, consoleUrl: base + '/console/', rootDir: root })
+  browser = launched.browser
+  page = launched.page
+  pageErrors = launched.pageErrors
+  consoleErrors = launched.consoleErrors
 
   await page.locator('#bootstrap-token').waitFor({ timeout: 30_000 })
   await page.locator('#bootstrap-token').fill('boot-skills-batch')
@@ -293,8 +279,11 @@ app.whenReady().then(() => {
 
   assert.deepEqual(pageErrors, [], 'console must not emit uncaught page errors')
   console.log('console-skills-batch: PASS')
+} catch (error) {
+  await captureConsoleFailureArtifacts('console-skills-batch', { page, pageErrors, consoleErrors, rootDir: root })
+  throw error
 } finally {
   if (browser !== undefined) await browser.close().catch(() => undefined)
-  await server.close()
-  rmSync(work, { recursive: true, force: true })
+  await server.close().catch(() => undefined)
+  rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 }

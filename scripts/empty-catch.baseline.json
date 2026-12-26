@@ -74,9 +74,6 @@
   "packages/knowledge-plugin/src/client/index.ts": {
     "cc6206e1621c02347a7fa9b6204f0a05f18f427dbaad056a6e280c0a45020a73": 1
   },
-  "packages/knowledge-plugin/src/client/store.ts": {
-    "f0ef24323803a3103844268b54619ec845f9aef44d9f27a5beb8aaabe456b9bf": 1
-  },
   "packages/knowledge-plugin/src/host/remote.ts": {
     "45708d5585e722269d8f3205dbb2b95e807b5e55afb409bfa2708dd6acd39f6e": 1
   },
@@ -105,9 +102,6 @@
   },
   "scripts/check-role-workflows.mjs": {
     "9a3db26d8edec5509e4d19c44fe94b4419aeca1e3c716236a201adee57fcce72": 1
-  },
-  "scripts/check-skill-submissions.mjs": {
-    "9b183a999a18d7b82f534832c65617933e790e3f3fc98cba726d44a2079c78ba": 1
   },
   "scripts/make-tray-icons.cjs": {
     "78b5995f8f1edcc6a58c81fa776c8423190276970dd9c6d7bc3baaa0d9e16102": 1
@@ -220,8 +214,7 @@
     "fc886152f7ac123412b62bb3e940aef56f18ba33dfa24810f84b9971740aec9e": 1
   },
   "src/workbench-plugin/client/bridge.ts": {
-    "20416a4290028a4813034433bfe6ae0ac958074ba512ab4abf8ed8c07e9b4e51": 1,
-    "c7f1608ffa98865f63dc9c5c6ef402ecd553ff7fe7a7ad8805a76d67575a4eab": 1
+    "20416a4290028a4813034433bfe6ae0ac958074ba512ab4abf8ed8c07e9b4e51": 1
   },
   "src/workbench-plugin/client/index.ts": {
     "3398dc048cfefb4f7f4da81164b4c988a6a1f4516b3860b16bc5a57236f498c6": 1,

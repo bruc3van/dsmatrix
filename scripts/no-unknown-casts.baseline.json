@@ -107,8 +107,5 @@
   },
   "src/workbench-plugin/host/security/policy-store.ts": {
     "e7a318ca496a69de3fa310bf3588be6f6cf3da52f1a13e03e60e29bc184e39e6": 1
-  },
-  "src/workbench-plugin/index.ts": {
-    "38a7cf3dfd5da2f739390f5b233b97731f3bfa1ac3a51fdb8e1594735764bb80": 1
   }
 }

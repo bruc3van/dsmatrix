@@ -7,15 +7,14 @@
  * console; no client shell code is involved.
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { _electron as electron } from 'playwright-core'
 import { createApp, SERVER_VERSION } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
-import { sanitizedElectronEnv } from './lib/electron-env.mjs'
+import { captureConsoleFailureArtifacts, launchConsoleWindow } from './lib/console-e2e-harness.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const work = mkdtempSync(join(tmpdir(), 'dsmatrix-console-login-'))
@@ -26,31 +25,18 @@ const config = loadConfig({
 })
 const server = await createApp({ config, db: await openDb('sqlite:' + join(work, 'server.sqlite')) })
 let browser
+let page
+let pageErrors = []
+let consoleErrors = []
 try {
   const base = await server.listen()
   config.publicUrl = base
 
-  const main = join(work, 'main.cjs')
-  writeFileSync(main, `const { app, BrowserWindow } = require('electron');
-app.setPath('userData', ${JSON.stringify(join(work, 'chromium'))});
-app.whenReady().then(() => {
-  const win = new BrowserWindow({
-    width: 1280, height: 900, show: false,
-    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
-  });
-  win.loadURL(process.env.CONSOLE_URL);
-});
-`)
-
-  const headlessLinux = process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY
-  browser = await electron.launch({
-    args: headlessLinux ? ['--ozone-platform=headless', main] : [main],
-    env: sanitizedElectronEnv({ CONSOLE_URL: base + '/console/' }),
-    cwd: root,
-  })
-  const page = await browser.firstWindow()
-  const pageErrors = []
-  page.on('pageerror', (error) => { pageErrors.push(error) })
+  const launched = await launchConsoleWindow({ work, consoleUrl: base + '/console/', rootDir: root })
+  browser = launched.browser
+  page = launched.page
+  pageErrors = launched.pageErrors
+  consoleErrors = launched.consoleErrors
 
   await page.locator('#bootstrap-token').waitFor({ timeout: 30_000 })
   const loginPill = await page.locator('.login-brand-pill').innerText()
@@ -182,8 +168,11 @@ app.whenReady().then(() => {
 
   assert.deepEqual(pageErrors, [], 'console must not emit uncaught page errors')
   console.log('console-login: PASS')
+} catch (error) {
+  await captureConsoleFailureArtifacts('console-login', { page, pageErrors, consoleErrors, rootDir: root })
+  throw error
 } finally {
   if (browser !== undefined) await browser.close().catch(() => undefined)
-  await server.close()
-  rmSync(work, { recursive: true, force: true })
+  await server.close().catch(() => undefined)
+  rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 }

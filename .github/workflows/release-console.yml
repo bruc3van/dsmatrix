@@ -108,27 +108,7 @@ jobs:
           pnpm run check:ci:static
           pnpm run check:ci:server
 
-      - name: 批量创建隔离测试数据库 / Create isolated check databases
-        run: |
-          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -U dsmatrix -d dsmatrix <<'SQL'
-          CREATE DATABASE check_server;
-          CREATE DATABASE check_server_migrate;
-          CREATE DATABASE check_gateway;
-          CREATE DATABASE check_gateway_dlp;
-          CREATE DATABASE check_mcp_gateway;
-          CREATE DATABASE check_market;
-          CREATE DATABASE check_office_catalog;
-          CREATE DATABASE check_preset_catalog;
-          CREATE DATABASE check_oidc;
-          CREATE DATABASE check_directory_feishu;
-          CREATE DATABASE check_directory_dingtalk;
-          CREATE DATABASE check_directory_wecom;
-          CREATE DATABASE check_directory_three_admin_dir;
-          CREATE DATABASE check_directory_std_recover;
-          CREATE DATABASE check_knowledge;
-          SQL
-
-      - name: 并行验证 PostgreSQL 服务端 / Verify server on PostgreSQL
+      - name: 并行验证 PostgreSQL 服务端（自动创建隔离库） / Verify server on PostgreSQL
         run: pnpm run check:ci:postgres
 
   docker:
@@ -152,6 +132,11 @@ jobs:
           ref: ${{ env.RELEASE_TAG }}
           fetch-depth: 1
           submodules: false
+
+      - name: 安装 Node.js / Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
 
       - name: 登录 GHCR / Login to GHCR
         shell: bash
@@ -185,6 +170,7 @@ jobs:
             done
           }
           docker build "${ARGS[@]}" .
+          node scripts/smoke-server-docker.mjs --image "$IMAGE:$RELEASE_VERSION"
           push_with_retry "$IMAGE:$RELEASE_VERSION"
           if [[ "$IS_PRERELEASE" != "true" ]]; then
             push_with_retry "$IMAGE:latest"

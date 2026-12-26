@@ -31,6 +31,7 @@ jobs:
     outputs:
       docs_only: ${{ steps.detect.outputs.docs_only }}
       run_server: ${{ steps.detect.outputs.run_server }}
+      run_server_docker: ${{ steps.detect.outputs.run_server_docker }}
       run_client_contracts: ${{ steps.detect.outputs.run_client_contracts }}
       run_upstream_lint: ${{ steps.detect.outputs.run_upstream_lint }}
       run_desktop_package: ${{ steps.detect.outputs.run_desktop_package }}
@@ -109,6 +110,19 @@ jobs:
           pnpm run check:ci:static
           pnpm run check:ci:server
 
+      - name: 服务端生产容器镜像构建与探活冒烟 / Smoke production server Docker image
+        if: needs.scope.outputs.run_server_docker == 'true'
+        run: pnpm run smoke:server-docker
+
+      - name: 上传浏览器 E2E 失败现场制品 / Upload browser E2E failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: console-e2e-artifacts-server
+          if-no-files-found: ignore
+          retention-days: 3
+          path: .build/test-artifacts/**
+
   postgres:
     name: 管理服务端 PostgreSQL / Server on PostgreSQL
     needs: scope
@@ -150,27 +164,7 @@ jobs:
       - name: 安装根工作区依赖 / Install root dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: 批量创建隔离测试数据库 / Create isolated check databases
-        run: |
-          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -U dsmatrix -d dsmatrix <<'SQL'
-          CREATE DATABASE check_server;
-          CREATE DATABASE check_server_migrate;
-          CREATE DATABASE check_gateway;
-          CREATE DATABASE check_gateway_dlp;
-          CREATE DATABASE check_mcp_gateway;
-          CREATE DATABASE check_market;
-          CREATE DATABASE check_office_catalog;
-          CREATE DATABASE check_preset_catalog;
-          CREATE DATABASE check_oidc;
-          CREATE DATABASE check_directory_feishu;
-          CREATE DATABASE check_directory_dingtalk;
-          CREATE DATABASE check_directory_wecom;
-          CREATE DATABASE check_directory_three_admin_dir;
-          CREATE DATABASE check_directory_std_recover;
-          CREATE DATABASE check_knowledge;
-          SQL
-
-      - name: 并行验证 PostgreSQL 服务端 / Verify server on PostgreSQL
+      - name: 并行验证 PostgreSQL 服务端（自动创建隔离库） / Verify server on PostgreSQL
         run: pnpm run check:ci:postgres
 
   contracts:
@@ -252,6 +246,19 @@ jobs:
         if: runner.os == 'Linux'
         run: pnpm run check:ci
 
+      - name: 服务端生产容器镜像构建与探活冒烟 / Smoke production server Docker image
+        if: runner.os == 'Linux' && needs.scope.outputs.run_server_docker == 'true'
+        run: pnpm run smoke:server-docker
+
+      - name: 上传浏览器 E2E 失败现场制品 / Upload browser E2E failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: console-e2e-artifacts-${{ runner.os }}
+          if-no-files-found: ignore
+          retention-days: 3
+          path: .build/test-artifacts/**
+
       - name: 并行执行跨平台客户端契约检查 / Run client contracts on Windows and macOS
         if: runner.os != 'Linux'
         run: pnpm run check:ci:client
@@ -313,7 +320,7 @@ jobs:
   package-macos:
     name: macOS ${{ matrix.arch }} 打包冒烟 / macOS package smoke
     needs: scope
-    if: needs.scope.outputs.run_desktop_package == 'true' && github.event_name != 'pull_request'
+    if: needs.scope.outputs.run_desktop_package == 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:package-all'))
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -382,7 +389,7 @@ jobs:
   package-windows:
     name: Windows x64 打包冒烟 / Windows package smoke
     needs: scope
-    if: needs.scope.outputs.run_desktop_package == 'true' && github.event_name != 'pull_request'
+    if: needs.scope.outputs.run_desktop_package == 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:package-all'))
     runs-on: windows-latest
     timeout-minutes: 60
     steps:

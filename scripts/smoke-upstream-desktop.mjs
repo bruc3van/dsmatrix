@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -299,6 +299,196 @@ async function verifyDesktopHostOverlayAndSubprocess({ electronBin, dshRoot, pri
   }
 }
 
+function forceKillProcessTree(proc) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return
+  if (process.platform === 'win32' && typeof proc.pid === 'number') {
+    spawnSync('taskkill', ['/F', '/T', '/PID', String(proc.pid)], { stdio: 'ignore' })
+    return
+  }
+  try {
+    proc.kill('SIGKILL')
+  } catch (_alreadyExited) {
+    // Process exited between status check and kill signal.
+  }
+}
+
+function waitForProcessExit(proc, maxWaitMs = 5_000) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) {
+    return Promise.resolve()
+  }
+  return new Promise((resolveExit) => {
+    const timer = setTimeout(resolveExit, maxWaitMs)
+    timer.unref()
+    proc.once('close', () => {
+      clearTimeout(timer)
+      resolveExit()
+    })
+  })
+}
+
+async function verifyPackagedDesktopWindowBoot({ electronBin, target }) {
+  if (process.env.DSMATRIX_SKIP_GUI_SMOKE === '1') {
+    console.log('! skipping packaged desktop window boot check (DSMATRIX_SKIP_GUI_SMOKE=1)')
+    return
+  }
+  const [{ _electron }, { sanitizedElectronEnv }] = await Promise.all([
+    import('playwright-core'),
+    import('./lib/electron-env.mjs'),
+  ])
+  const guiScratch = mkdtempSync(join(tmpdir(), 'dsmatrix-gui-smoke-'))
+  const homeDir = join(guiScratch, 'home')
+  const clientHome = join(guiScratch, 'dsmatrix-home')
+  const dshHome = join(guiScratch, 'dsh-home')
+  const userDataDir = join(guiScratch, 'user-data')
+  const journalDir = join(guiScratch, 'update-journal')
+  for (const dir of [homeDir, clientHome, dshHome, userDataDir, journalDir]) {
+    mkdirSync(dir, { recursive: true })
+  }
+
+  const headlessLinux = process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY
+  const launchArgs = [
+    ...(headlessLinux ? ['--ozone-platform=headless'] : []),
+    `--user-data-dir=${userDataDir}`,
+  ]
+
+  let electronApp = null
+  const pageErrors = []
+  let stderr = ''
+  try {
+    electronApp = await _electron.launch({
+      executablePath: electronBin,
+      args: launchArgs,
+      cwd: homeDir,
+      timeout: 60_000,
+      env: sanitizedElectronEnv({
+        HOME: homeDir,
+        USERPROFILE: homeDir,
+        XDG_CONFIG_HOME: join(homeDir, '.config'),
+        APPDATA: join(homeDir, 'AppData', 'Roaming'),
+        LOCALAPPDATA: join(homeDir, 'AppData', 'Local'),
+        DSMATRIX_HOME: clientHome,
+        DSH_HOME: dshHome,
+        DSH_DESKTOP_UPDATE_JOURNAL_DIR: journalDir,
+        DSH_DESKTOP_OPEN_DEVTOOLS: '0',
+      }),
+    })
+
+    const proc = electronApp.process()
+    proc?.stderr?.on('data', (chunk) => { stderr += chunk.toString() })
+
+    electronApp.on('window', (win) => {
+      win.on('pageerror', (err) => { pageErrors.push(err) })
+    })
+    for (const existingWin of electronApp.windows()) {
+      existingWin.on('pageerror', (err) => { pageErrors.push(err) })
+    }
+
+    const readJournalText = () => {
+      if (!existsSync(journalDir)) return ''
+      return readdirSync(journalDir)
+        .map((file) => {
+          try {
+            return readFileSync(join(journalDir, file), 'utf8')
+          } catch (_readFailed) {
+            return ''
+          }
+        })
+        .join('\n')
+    }
+
+    const deadline = performance.now() + 45_000
+    let readyWindow = null
+    let onboardingCompleted = false
+    while (performance.now() < deadline) {
+      const journalText = readJournalText()
+      if (journalText.includes('workspace-failed')) {
+        throw new Error(`packaged desktop reported workspace-failed; stderr=${stderr}`)
+      }
+      if (!onboardingCompleted) {
+        const onboardingWin = electronApp
+          .windows()
+          .find((candidate) => candidate.url().endsWith('/onboarding.html'))
+        if (onboardingWin) {
+          let btnCount = 0
+          try {
+            btnCount = await onboardingWin.locator('#personal-btn').count()
+          } catch (_onboardingClosing) {
+            // Frame may detach if window is already transitioning.
+          }
+          if (btnCount > 0) {
+            const closedPromise = onboardingWin.waitForEvent('close', { timeout: 10_000 })
+            await onboardingWin.locator('#personal-btn').click().catch((clickErr) => {
+              if (!/Target page, context or browser has been closed/u.test(String(clickErr?.message ?? clickErr))) {
+                throw clickErr
+              }
+            })
+            await closedPromise
+            onboardingCompleted = true
+          }
+        }
+      }
+      const dshAppWin = electronApp.windows().find((candidate) => candidate.url().startsWith('dsh-app://'))
+      if (journalText.includes('workspace-ready') && dshAppWin) {
+        readyWindow = dshAppWin
+        break
+      }
+      await new Promise((r) => setTimeout(r, 250))
+    }
+
+    assert(
+      onboardingCompleted,
+      `packaged desktop (${target}) did not render first-run onboarding shell window (#personal-btn)`,
+    )
+    assert(
+      readyWindow !== null,
+      `packaged desktop (${target}) did not reach workspace-ready with a dsh-app:// window within 45s; windows=${JSON.stringify(electronApp.windows().map((w) => w.url()))}; journal=${readJournalText()}; stderr=${stderr}`,
+    )
+
+    await readyWindow.waitForLoadState('domcontentloaded', { timeout: 15_000 })
+    const savedSettingsPath = join(clientHome, 'settings.json')
+    assert(
+      existsSync(savedSettingsPath) && JSON.parse(readFileSync(savedSettingsPath, 'utf8')).onboardingCompleted === true,
+      `packaged desktop onboarding choice did not persist onboardingCompleted=true to ${savedSettingsPath}`,
+    )
+    const initializedProfile = join(clientHome, 'dsh', 'profiles', 'desktop', 'package.json')
+    assert(
+      existsSync(initializedProfile),
+      `packaged desktop boot did not initialize isolated desktop profile at ${initializedProfile}`,
+    )
+    assert(
+      pageErrors.length === 0,
+      `packaged desktop window emitted uncaught pageerror(s): ${pageErrors.map((e) => e.message).join('; ')}`,
+    )
+  } finally {
+    if (electronApp) {
+      const proc = electronApp.process()
+      let closeTimer = null
+      try {
+        await Promise.race([
+          electronApp.close(),
+          new Promise((_, rejectClose) => {
+            closeTimer = setTimeout(() => rejectClose(new Error('electronApp.close timed out')), 10_000)
+            closeTimer.unref()
+          }),
+        ])
+      } catch (_closeFailed) {
+        // Fall back to force-killing the process tree below if graceful Electron shutdown did not complete.
+      } finally {
+        if (closeTimer) clearTimeout(closeTimer)
+      }
+      if (proc && proc.exitCode === null && proc.signalCode === null) {
+        forceKillProcessTree(proc)
+      }
+      await waitForProcessExit(proc, 5_000)
+    }
+    try {
+      rmSync(guiScratch, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 })
+    } catch (_scratchCleanupBusy) {
+      // Transient Windows file-handle release lag must not overwrite a primary assertion result.
+    }
+  }
+}
+
 export async function runSmoke(argv = process.argv.slice(2)) {
   const smokeTarget = resolveSmokeTarget(argv)
   const { target, platform, arch: targetArch } = smokeTarget
@@ -409,6 +599,7 @@ export async function runSmoke(argv = process.argv.slice(2)) {
   assert(!welcomeBrandSvg.includes('clip0_2141_5628'), 'app.asar renderer/assets/welcome-brand.svg still contains upstream DeepSeek Harness artwork')
 
   await verifyDesktopHostOverlayAndSubprocess({ electronBin, dshRoot, primaryRuntime, proOverlay, workbenchEntryPath })
+  await verifyPackagedDesktopWindowBoot({ electronBin, target })
   console.log(`smoke-upstream-desktop ok (target=${target}, app=${appPath}, version=${expectedVersion}, helpers=${helperCount})`)
 }
 

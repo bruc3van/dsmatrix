@@ -13,6 +13,7 @@ export interface ConnectivityProbeTarget {
 export interface RunConnectivityProbesOptions {
   readonly targets: readonly ConnectivityProbeTarget[]
   readonly fetchImpl?: typeof fetch
+  readonly lookupImpl?: (hostname: string) => Promise<unknown>
   readonly resolveProxy?: (url: string) => Promise<string | undefined>
   readonly timeoutMs?: number
   readonly includeRequestId?: boolean
@@ -62,6 +63,7 @@ function sanitizeProxyResult(raw: string | undefined, redactor: Redactor): strin
 async function probeOnce(
   entry: ConnectivityProbeTarget,
   fetchImpl: typeof fetch,
+  lookupImpl: (hostname: string) => Promise<unknown>,
   resolveProxy: ((url: string) => Promise<string | undefined>) | undefined,
   timeoutMs: number,
   includeRequestId: boolean,
@@ -120,7 +122,7 @@ async function probeOnce(
     const dnsStart = performance.now()
     try {
       await Promise.race([
-        dnsLookup(parsed.hostname),
+        lookupImpl(parsed.hostname),
         new Promise<never>((_, reject) => {
           setTimeout(() => reject(Object.assign(new Error('dns timeout'), { code: 'DNS_TIMEOUT' })), Math.min(2_000, timeoutMs)).unref()
         }),
@@ -193,10 +195,11 @@ async function probeOnce(
 
 export async function runConnectivityProbes(options: RunConnectivityProbesOptions): Promise<DiagnosticsProbeResult[]> {
   const fetchImpl = options.fetchImpl ?? fetch
+  const lookupImpl = options.lookupImpl ?? dnsLookup
   const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS
   const includeRequestId = options.includeRequestId !== false
   const settled = await Promise.allSettled(
-    options.targets.map(target => probeOnce(target, fetchImpl, options.resolveProxy, timeoutMs, includeRequestId, options.redactor)),
+    options.targets.map(target => probeOnce(target, fetchImpl, lookupImpl, options.resolveProxy, timeoutMs, includeRequestId, options.redactor)),
   )
   return settled.map((result, index) => {
     if (result.status === 'fulfilled') return result.value

@@ -3,6 +3,7 @@
  * cycle safety, plugin install specs, and the line diff's edit-script invariant.
  */
 import assert from 'node:assert/strict'
+import { describe, test } from 'node:test'
 
 Object.defineProperty(globalThis, 'localStorage', { value: { getItem: () => 'zh', setItem: () => undefined } })
 Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' } })
@@ -42,6 +43,8 @@ const {
 } = await import('../apps/console/page-knowledge.js')
 const { parseMarkdownBlocks, parseMarkdownInline } = await import('../apps/console/markdown.js')
 
+describe('console pure logic and static design guards', () => {
+test('smart paste, MCP JSON, org tree, diff edit scripts, scene packs, updates, and usage filters', () => {
 // Smart paste: curl, dotenv/OpenAI-style variables, OpenCode JSON and labelled plain text.
 const curl = parsePastedConfig('curl https://api.deepseek.com/chat/completions -H "Authorization: Bearer sk-test123456789" -d \'{"model":"deepseek-chat"}\'')
 assert.equal(curl.baseUrl, 'https://api.deepseek.com')
@@ -423,8 +426,10 @@ assert.equal(usageQuery(usageCtx).params.get('status'), 'ok')
 assert.equal(usageQuery({ ...usageCtx, query: new URLSearchParams('status=fallback') }).params.get('status'), 'fallback')
 assert.equal(usageQuery({ ...usageCtx, query: new URLSearchParams('status=not-a-status') }).params.get('status'), null)
 console.log('✓ usage detail status filters include success and are validated before server queries')
+})
 
 // Skill folder discovery, ignore filters (.git/node_modules/__pycache__/etc.), nested scripts, conflict & chunking checks.
+test('skill folder discovery, frontmatter, knowledge helpers, markdown blocks, profile resolver, and request signals', async () => {
 {
   const { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } = await import('node:fs')
   const { tmpdir } = await import('node:os')
@@ -1026,9 +1031,10 @@ console.log('✓ usage detail status filters include success and are validated b
   assert.ok(resetText(futureMs, 'Invalid/Zone').length > 0)
   console.log('✓ timeout EN copy, absolute() year format, createRequestSignal and resetText timezone fallback verified')
 }
+})
 
 // Console design-guide static compliance guard (tokens, 0.5px borders, radius, weight, hover, theme selectors, raw select, EN keys).
-{
+test('console design-guide static compliance guard (tokens, borders, radii, hover, tooltips, EN keys)', async () => {
   const { readFileSync, readdirSync } = await import('node:fs')
   const consoleDir = new URL('../apps/console/', import.meta.url)
   const rawCss = readFileSync(new URL('style.css', consoleDir), 'utf8')
@@ -1170,8 +1176,9 @@ console.log('✓ usage detail status filters include success and are validated b
 
   assert.deepEqual(missingEnKeys, [], 'console Chinese UI keys must have EN translations:\n' + missingEnKeys.join('\n'))
   console.log('✓ console design-guide static guard verified (colors, static tokens, theme selectors, weights, radii, corner-shape, 0.5px borders, hover guard, select, native title, copyButton, EN keys)')
-}
+})
 
+test('apiDownload and verifiedDownload 401 unauthorized routing and auth broadcast', async () => {
 {
   // apiDownload and verifiedDownload must trigger unauthorizedHandler on 401 without navigating to raw JSON.
   const origFetch = globalThis.fetch
@@ -1212,5 +1219,5 @@ console.log('✓ usage detail status filters include success and are validated b
   assert.match(appSource, /handleSelfPasswordReset\(\)[\s\S]{0,400}broadcastAuthInvalid\('password_changed'\)/, 'self password reset must broadcast password_changed rather than password_reset')
   console.log('✓ audit export 401 suppression and self-password-change broadcast verified')
 }
-
-console.log('console-logic: PASS')
+})
+})
