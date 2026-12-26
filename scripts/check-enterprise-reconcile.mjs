@@ -3119,7 +3119,88 @@ describe('enterprise reconcile and controller', () => {
     } finally {
       skewTickCtrl.stop()
     }
-    console.log('✓ controller terminal error routing, abortable sign-in/join, invalid_device_proof retry, clock_skew offline/expired handling, wipe code persistence, concurrent 401 dedup, and no double-browser loop verified')
+
+    // Regression: checkNow() must await in-flight watchLoop retirement even after wipe() sets stopped=true.
+    const retireRaceHome = join(work, 'ent-retire-race')
+    const retireRaceManaged = join(work, 'ent-retire-race-managed')
+    mkdirSync(retireRaceManaged, { recursive: true })
+    mkdirSync(join(retireRaceHome, 'enterprise'), { recursive: true })
+    writeFileSync(join(retireRaceManaged, 'enrollment.json'), JSON.stringify(enrollment))
+    writeFileSync(join(retireRaceHome, 'enterprise', 'session.json'), JSON.stringify({
+      server: enrollment.server,
+      user: { id: 'u1', name: 'Alice', email: 'alice@term.example' },
+      sealed: 'rt-race',
+      encrypted: false,
+    }))
+    writeFileSync(join(retireRaceHome, 'enterprise', 'device.json'), JSON.stringify({
+      server: enrollment.server,
+      deviceId: 'dev_race',
+      publicKey: devKeys.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+      privateKey: devKeys.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    }))
+    let enteredWipeResolve
+    const enteredWipePromise = new Promise((resolveEntered) => { enteredWipeResolve = resolveEntered })
+    let releaseWipeResolve
+    const releaseWipePromise = new Promise((resolveRelease) => { releaseWipeResolve = resolveRelease })
+    let watchShouldRevoke = false
+    let wakeWatchResolve
+    const retireRaceCtrl = createEnterpriseController({
+      clientHome: retireRaceHome,
+      managedDir: retireRaceManaged,
+      clientVersion: '2.0.9',
+      chinese: () => true,
+      policyPluginAvailable: () => true,
+      secrets: () => PLAIN_CODEC,
+      openBrowser: async () => {},
+      runPluginCommand: async () => ({ ok: true, output: '' }),
+      beforeWipe: async () => {
+        enteredWipeResolve()
+        await releaseWipePromise
+      },
+      dshVersion: () => '0.3.0',
+      fetchImpl: async (url) => {
+        const href = String(url)
+        if (href.includes(API.token)) {
+          return new Response(JSON.stringify({
+            access_token: 'race-at',
+            token_type: 'Bearer',
+            expires_in: 3600,
+            refresh_token: 'rt-race-2',
+            user: { id: 'u1', name: 'Alice', email: 'alice@term.example' },
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (href.includes(API.watch)) {
+          if (!watchShouldRevoke) {
+            await new Promise((resolveWake) => { wakeWatchResolve = resolveWake })
+          }
+          return new Response(JSON.stringify({ error: 'device_revoked' }), { status: 403, headers: { 'content-type': 'application/json' } })
+        }
+        if (href.includes(API.desiredState)) {
+          return new Response(JSON.stringify(desiredPayload), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+      },
+      log: () => {},
+    })
+    try {
+      assert.equal((await retireRaceCtrl.prepare(false)).kind, 'ready')
+      const raceRetiredEvents = []
+      retireRaceCtrl.startPolling((next) => { raceRetiredEvents.push(next) })
+      watchShouldRevoke = true
+      wakeWatchResolve?.()
+      await enteredWipePromise
+      assert.equal(raceRetiredEvents.length, 0, 'callback has not fired yet while beforeWipe is still running')
+      const checkNowDuringWipe = retireRaceCtrl.checkNow()
+      setTimeout(() => { releaseWipeResolve() }, 40)
+      await checkNowDuringWipe
+      assert.equal(raceRetiredEvents.length, 1, 'checkNow() must await in-flight retirement callback completion')
+      assert.equal(raceRetiredEvents[0]?.kind, 'blocked')
+    } finally {
+      releaseWipeResolve?.()
+      wakeWatchResolve?.()
+      retireRaceCtrl.stop()
+    }
+    console.log('✓ controller terminal error routing, abortable sign-in/join, invalid_device_proof retry, clock_skew offline/expired handling, wipe code persistence, checkNow retirement barrier, concurrent 401 dedup, and no double-browser loop verified')
   })
 
 })

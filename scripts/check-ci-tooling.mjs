@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parseArchitectureCliArgs } from './check-architecture-boundaries.mjs'
-import { classifyChangedFiles, SERVER_CONSOLE_ONLY_FILES } from './detect-ci-scope.mjs'
+import { classifyChangedFiles, readChangedFiles, SERVER_CONSOLE_ONLY_FILES } from './detect-ci-scope.mjs'
 import { canExtendRuntimeOnHost } from './extend-primary-runtime.mjs'
 import { artifactName, RELEASE_TARGETS } from './release-artifacts.mjs'
 import { readExpectedFingerprint, readPinnedFingerprint } from './sign-mac.mjs'
@@ -244,6 +244,12 @@ for (const fallbackScope of [
   assert.equal(fallbackScope.run_upstream_lint, true)
   assert.equal(fallbackScope.run_desktop_package, true)
 }
+
+// Multi-commit shallow push where explicit `--base` SHA is missing locally must fail-safe to forceFull, never narrow to HEAD.
+assert.deepEqual(
+  readChangedFiles({ base: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef', head: 'HEAD', event: 'push' }),
+  { files: [], forceFull: true },
+)
 
 // 4. Verify Docker smoke CLI & port parser helpers.
 assert.deepEqual(parseDockerSmokeArgs([]), { image: '', timeoutMs: 30_000, keepImage: false })

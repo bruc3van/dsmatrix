@@ -154,10 +154,14 @@ function verifyCommit(ref) {
   return runGit(['rev-parse', '--verify', `${ref}^{commit}`]).status === 0
 }
 
-function readChangedFiles({ base, head, event }) {
+export function readChangedFiles({ base, head, event }) {
   if (event === 'workflow_dispatch') return { files: [], forceFull: true }
   const resolvedHead = head || 'HEAD'
-  if (verifyCommit(base) && verifyCommit(resolvedHead)) {
+  const hasExplicitBase = Boolean(base && base !== ZERO_SHA)
+  if (hasExplicitBase) {
+    if (!verifyCommit(base) || !verifyCommit(resolvedHead)) {
+      return { files: [], forceFull: true }
+    }
     const diff = runGit(['diff', '--name-only', base, resolvedHead])
     if (diff.status === 0) {
       return {
@@ -165,6 +169,7 @@ function readChangedFiles({ base, head, event }) {
         forceFull: false,
       }
     }
+    return { files: [], forceFull: true }
   }
   if (verifyCommit(resolvedHead)) {
     const tree = runGit(['diff-tree', '--no-commit-id', '--name-only', '-r', resolvedHead])

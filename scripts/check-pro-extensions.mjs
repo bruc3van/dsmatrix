@@ -3108,7 +3108,7 @@ run().catch((err) => {
       fileExists: () => false,
     }), false)
 
-    const debHookSrc = readFileSync(join(ROOT_DIR, 'resources', 'deb-after-install.sh'), 'utf8')
+    const debHookSrc = readFileSync(join(ROOT_DIR, 'resources', 'deb-after-install.sh'), 'utf8').replace(/\r\n/gu, '\n')
     assert.equal(
       debHookSrc.includes('apparmor_parser --replace --write-cache --skip-read-cache "$profile_target" >/dev/null 2>&1; then\n            chmod 0755'),
       true,

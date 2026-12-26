@@ -1704,6 +1704,10 @@ export function createEnterpriseController(options: EnterpriseOptions) {
 
   /** Resume from sleep (and tests): run the poll now rather than within 5 minutes. */
   async function checkNow(): Promise<SyncOutcome> {
+    if (isRetiredOrRetiring()) {
+      await awaitRetiringIfAny()
+      return 'unavailable'
+    }
     if (stopped) return 'unavailable'
     if (source.kind === 'file' && active()) {
       const startedAt = Date.now()
@@ -1750,10 +1754,6 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     }
     if (source.kind === 'server' && active() && serverSession()?.isSignedIn() !== true) {
       await triggerMissingSession()
-      return 'unavailable'
-    }
-    if (isRetiredOrRetiring()) {
-      await awaitRetiringIfAny()
       return 'unavailable'
     }
     if (pollTick === undefined) {
