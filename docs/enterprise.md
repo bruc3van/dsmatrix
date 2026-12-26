@@ -13,10 +13,18 @@ DSMatrix is built on DeepSeek Harness (`dsh`) and licensed under the [DSMatrix O
 | Fits | Small teams whose configuration rarely changes | Organisations that need SSO, per-department settings, off-boarding and audit |
 | Deploy | Nothing | The management server (Docker, with a built-in model gateway), optionally LiteLLM |
 | Sign-in | None | Company SSO (any OpenID Connect provider) |
-| Model keys | One shared gateway key | One personal gateway key each, revoked on off-boarding |
+| Model keys | One shared gateway key | One gateway key per device, revoked when the device or member is disabled |
 | Changes | Redistribute the file | Edit in the console; online devices apply within seconds |
 
 Both use the same desired-state document and the same client logic, so a file-mode pilot moves to server mode without changes on the desktop.
+
+### Intranet architecture
+
+In server mode, administrators assign permissions by role in the console (`/console/`). When an employee signs in, the desktop client syncs the assigned models and tools and uses a device-specific gateway key for requests.
+
+[![DSMatrix intranet architecture. The dashed line shows access policies from the console. Solid lines trace requests from desktop clients through the management server to internal models and MCP services.](images/dsmatrix-architecture-en.png)](images/dsmatrix-architecture-en.png)
+
+The built-in gateway accepts model requests at `/llm/v1/*` and proxied remote MCP requests at `/mcp/:id`. It checks device identity, permissions and applicable quotas before forwarding requests with credentials stored on the server.
 
 ## What employees experience
 
@@ -78,6 +86,18 @@ node scripts/org-key.mjs sign managed.json ./org-keys/organization-key.pem
 Distribute the signed `managed.json` with `organization-keys.json`; keep `organization-key.pem` with IT. With `organization-keys.json` present, only a `managed.json` signed by one of those keys is accepted.
 
 ## Server mode
+
+### Offline deployment
+
+On a Linux x86-64 host, follow the [offline bundle instructions (Chinese)](../deploy/offline/README.zh.md) to load the DSMatrix and PostgreSQL 16 images. The bundle binds the server to `127.0.0.1:8080` by default. Configure an HTTPS reverse proxy on the host to forward requests to that address. Set `DSMATRIX_PUBLIC_URL` to the HTTPS address employees use.
+
+[![Single-host DSMatrix deployment with Docker Compose. PostgreSQL 16 stores settings, usage and audit records. The /data volume holds knowledge base files, client installers and runtime packs.](images/dsmatrix-deployment-en.png)](images/dsmatrix-deployment-en.png)
+
+Before upgrading, back up `.env`, the PostgreSQL database and the file volume mounted at `/data`.
+
+### Server setup
+
+To build the server from the repository, use `deploy/docker-compose.yml` and fill in `.env` before starting the services.
 
 ```bash
 cd deploy

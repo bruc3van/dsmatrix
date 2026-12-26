@@ -18,6 +18,14 @@ DSMatrix 基于 DeepSeek Harness（`dsh`）构建，采用 [DSMatrix 开源许�
 
 两种方式用的是同一份「期望状态」配置格式，客户端用同一套逻辑应用它，所以可以先用文件模式试点，之后无缝换成服务端模式。
 
+### 内网架构与请求路径
+
+在服务端模式下，管理员通过控制台（`/console/`）配置岗位权限。员工登录后，客户端自动同步可用的模型和工具，并使用设备专属的网关密钥发起请求。
+
+[![DSMatrix 内网架构。虚线表示控制台下发的策略与授权，实线表示客户端经管理服务端访问内网模型和 MCP 服务的请求。](images/dsmatrix-architecture.png)](images/dsmatrix-architecture.png)
+
+使用内置网关时，模型请求发往 `/llm/v1/*`，启用代理的远程 MCP 请求发往 `/mcp/:id`。网关校验设备身份和权限，按策略检查调用额度，再使用服务端保存的上游凭据转发请求。
+
 ## 员工那边会发生什么
 
 只要电脑上有企业配置，客户端就进入**企业模式**：
@@ -83,13 +91,13 @@ IT 把文件放进系统目录（普通用户没有写权限）。可以用 MDM�
   "version": 1,
   "revision": 1,
   "issuedAt": "2026-11-15T00:00:00Z",
-  "organization": { "id": "youjigeyisi", "name": "广州有几个意思科技有限公司" },
+  "organization": { "id": "dsmatrix", "name": "迪思矩阵科技有限公司" },
   "models": {
     "providers": {
       "company-gateway": {
         "displayName": "公司模型网关",
         "api": "openai-completions",
-        "baseURL": "https://llm.youjigeyisi.example/v1",
+        "baseURL": "https://llm.dsmatrix.example/v1",
         "credential": "DSMATRIX_ORG_GATEWAY_KEY",
         "models": [{ "id": "deepseek-chat", "name": "DeepSeek Chat" }]
       }
@@ -116,7 +124,17 @@ node scripts/org-key.mjs sign managed.json ./org-keys/organization-key.pem
 
 ## 服务端模式
 
+### 离线部署
+
+在 Linux x86-64 主机上，按[离线安装包说明](../deploy/offline/README.zh.md)导入 DSMatrix 和 PostgreSQL 16 镜像。离线包默认将服务端口绑定到 `127.0.0.1:8080`。请在主机上单独配置 HTTPS 反向代理，将请求转发到该地址，并将 `DSMATRIX_PUBLIC_URL` 设为员工实际访问的 HTTPS 地址。
+
+[![DSMatrix 单机离线部署。Docker Compose 运行服务端和 PostgreSQL 16，数据库保存配置、用量与审计记录，/data 卷保存知识文档、客户端安装包与运行时。](images/dsmatrix-deployment.png)](images/dsmatrix-deployment.png)
+
+升级前备份 `.env`、PostgreSQL 数据库和挂载到 `/data` 的文件卷。
+
 ### 部署
+
+从仓库构建服务端时，使用 `deploy/docker-compose.yml`，在启动前填写 `.env`。
 
 ```bash
 cd deploy

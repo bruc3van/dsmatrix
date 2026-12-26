@@ -5,7 +5,7 @@
 **基于 DeepSeek Harness（`dsh`）的开源企业级桌面客户端与私有化管理平台。**  
 面向组织提供统一身份认证、模型与远程 MCP 服务端代理、周期额度管控、企业知识库、场景包分发（Skill / 插件 / 工具策略）、离线 Python 运行时、三员分立治理、内网更新托管与下载门户，以及防篡改链式审计；在无企业配置的设备上，同一安装包可直接作为个人桌面端运行。
 
-[社区交流群](#社区交流群) · [适用组织与场景](#适用组织与典型场景) · [企业部署与 AI 辅助安装](#企业部署与接入) · [开源社区硬件版（预售）](#开源社区硬件版预售) · [下载安装与个人使用](#下载安装与个人使用) · [前提条件与已知限制](#前提条件与已知限制) · [文档与支持](#文档与支持)
+[社区交流群](#社区交流群) · [适用组织与场景](#适用组织与典型场景) · [核心架构](#核心架构与版本模式) · [企业部署与 AI 辅助安装](#企业部署与接入) · [开源社区硬件版（预售）](#开源社区硬件版预售) · [下载安装与个人使用](#下载安装与个人使用) · [前提条件与已知限制](#前提条件与已知限制) · [文档与支持](#文档与支持)
 
 ![DSMatrix 企业管理控制台概览](docs/images/console-overview.png)
 
@@ -41,17 +41,9 @@ DSMatrix 由两个独立发布但协同工作的组件构成：
 - **桌面客户端（发布标签 `v*`）**：基于上游 `deepseek-harness` 官方桌面底座构建，内置固定版本官方 `@deepseek-ai/dsh` 运行时，无需终端单独安装 Node.js 或 `dsh` CLI，使用独立数据目录 `~/.dsmatrix`。
 - **管理服务端与 Web 控制台（发布标签 `console-v*`）**：私有化管理后端（`apps/server`）与单页管理控制台（`apps/console`），负责身份同步、策略编排、代理网关、计量计费、包托管与审计日志。
 
-```mermaid
-flowchart LR
-  C["DSMatrix 客户端<br/>企业工作台 · 企业知识库 · 离线 Python"] -->|"登录认证 · 期望状态同步 · 托管更新"| S["管理服务端 apps/server<br/>场景包 · 知识库 · 下载门户 · 包托管"]
-  C -->|"单设备网关密钥"| LLM["模型代理 /llm/v1/*"]
-  C -->|"单设备网关密钥"| MCP["远程 MCP 代理 /mcp/:id"]
-  LLM -->|"鉴权 · 限额/降级 · 注入上游密钥"| UP1["OpenAI 兼容上游 / LiteLLM"]
-  MCP -->|"权限校验 · tools/call 计数 · 身份头注入"| UP2["远程 Streamable HTTP MCP"]
-  IT["管理员 / 审计员 / 委派空间管理员"] -->|"Web 控制台 /console/"| S
-  IDP["飞书 / 钉钉 / 企业微信 / OIDC"] <-->|"通讯录同步与 SSO"| S
-  S --> DB[("PostgreSQL / SQLite")]
-```
+在[内网部署](docs/enterprise.zh.md#内网架构与请求路径)中，管理员按岗位分配模型、技能和工具。员工用单位账号登录后，客户端自动同步配置，无需逐台填写上游密钥。
+
+[![DSMatrix 内网架构与请求路径。管理员通过控制台授权，员工桌面客户端经管理服务端访问内网模型和内部 MCP 服务。](docs/images/dsmatrix-architecture.png)](docs/images/dsmatrix-architecture.png)
 
 ### 企业模式与个人模式对比
 
@@ -148,6 +140,10 @@ flowchart LR
 ## 企业部署与接入
 
 管理模式支持服务端模式（推荐，启用完整控制台与网关能力）与文件模式（零服务端，通过签名的 `managed.json` 下发静态策略），完整配置见 [企业部署指南](docs/enterprise.zh.md)。
+
+下图以 Linux x86-64 单机[离线部署](docs/enterprise.zh.md#离线部署)为例。管理员在主机上配置 HTTPS 反向代理，使用 Docker Compose 启动 DSMatrix 服务端和 PostgreSQL。
+
+[![DSMatrix 离线部署拓扑。反向代理将请求转发到本机服务端，PostgreSQL 和文件卷分别保存业务数据和文件。](docs/images/dsmatrix-deployment.png)](docs/images/dsmatrix-deployment.png)
 
 ### 方式一：AI 原生部署（先备好文件并装客户端，再由 Harness 协助部署服务端）
 

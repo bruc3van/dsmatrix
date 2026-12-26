@@ -5,7 +5,7 @@
 **Open-source enterprise desktop client and self-hosted management platform based on DeepSeek Harness (`dsh`).**  
 Provides unified identity authentication, server-side LLM and remote MCP proxies, periodic quota governance, an enterprise knowledge base, scene-pack distribution (skills, plugins, and tool policies), an offline Python runtime, optional three-admin separation, intranet update hosting with a download portal, and tamper-evident chained audit logs. On machines without an organisation config, the same installer runs directly as a personal desktop client.
 
-[Community Group](#community-group) · [Target Organisations](#target-organisations--use-cases) · [Enterprise Deployment & AI-Assisted Setup](#enterprise-deployment--onboarding) · [Hardware Edition (Pre-order)](#open-source-community-hardware-edition-pre-order) · [Download & Personal Use](#download--personal-use) · [Prerequisites & Known Limitations](#prerequisites--known-limitations) · [Documentation & Support](#documentation--support)
+[Community Group](#community-group) · [Target Organisations](#target-organisations--use-cases) · [Architecture](#architecture--editions) · [Enterprise Deployment & AI-Assisted Setup](#enterprise-deployment--onboarding) · [Hardware Edition (Pre-order)](#open-source-community-hardware-edition-pre-order) · [Download & Personal Use](#download--personal-use) · [Prerequisites & Known Limitations](#prerequisites--known-limitations) · [Documentation & Support](#documentation--support)
 
 ![DSMatrix management console overview](docs/images/console-overview-en.png)
 
@@ -41,17 +41,9 @@ DSMatrix consists of two independently versioned components that work together:
 - **Desktop Client (tags `v*`)**: Built on the upstream `deepseek-harness` official desktop base, bundling a pinned official `@deepseek-ai/dsh` runtime so workstations need no separate Node.js or `dsh` CLI installation, with an isolated data home at `~/.dsmatrix`.
 - **Management Server & Web Console (tags `console-v*`)**: Self-hosted backend (`apps/server`) and single-page admin console (`apps/console`) handling directory sync, policy composition, proxy gateways, metering, package hosting, and audit logging.
 
-```mermaid
-flowchart LR
-  C["DSMatrix Client<br/>Enterprise Workbench · Knowledge Base · Offline Python"] -->|"Auth · Desired-State Sync · Hosted Updates"| S["Management Server apps/server<br/>Scene Packs · KB · Download Portal · Hosting"]
-  C -->|"Per-Device Gateway Key"| LLM["Model Proxy /llm/v1/*"]
-  C -->|"Per-Device Gateway Key"| MCP["Remote MCP Proxy /mcp/:id"]
-  LLM -->|"AuthZ · Quotas/Fallback · Inject Upstream Key"| UP1["OpenAI-Compatible Upstreams / LiteLLM"]
-  MCP -->|"AuthZ · tools/call Metering · Identity Headers"| UP2["Remote Streamable HTTP MCP"]
-  IT["Admin / Auditor / Space Manager"] -->|"Web Console /console/"| S
-  IDP["Feishu / DingTalk / WeCom / OIDC"] <-->|"Directory Sync & SSO"| S
-  S --> DB[("PostgreSQL / SQLite")]
-```
+In an [intranet deployment](docs/enterprise.md#intranet-architecture), administrators assign models, skills and tools by role. When employees sign in with their work accounts, the desktop client syncs their settings automatically. Employees never need to enter upstream API keys.
+
+[![DSMatrix intranet architecture. Administrators set permissions in the console. Desktop clients access internal models and MCP services through the management server.](docs/images/dsmatrix-architecture-en.png)](docs/images/dsmatrix-architecture-en.png)
 
 ### Organisation Mode vs. Personal Mode
 
@@ -148,6 +140,10 @@ In organisation mode, the desktop client mounts the **Enterprise Workbench** int
 ## Enterprise Deployment & Onboarding
 
 DSMatrix supports **Server Mode** (recommended for full console and gateway governance) and **File Mode** (zero-server static distribution via signed `managed.json`). Full setup details are in the [Enterprise Deployment Guide](docs/enterprise.md).
+
+This [offline deployment](docs/enterprise.md#offline-deployment) runs on a single Linux x86-64 host. Administrators configure an HTTPS reverse proxy on the host and start DSMatrix and PostgreSQL with Docker Compose.
+
+[![DSMatrix offline deployment. A reverse proxy forwards requests to the local server. PostgreSQL stores records and a separate volume stores files.](docs/images/dsmatrix-deployment-en.png)](docs/images/dsmatrix-deployment-en.png)
 
 ### Option 1: AI-Native Deployment (Stage Files & Client Locally, Let Harness Deploy the Server)
 

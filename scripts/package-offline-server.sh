@@ -45,14 +45,20 @@ sed \
   -e "s/__OWNER__/$owner/g" \
   -e "s/__SERVER_DIGEST__/${server_digest##*sha256:}/g" \
   -e "s/__POSTGRES_DIGEST__/${postgres_digest##*sha256:}/g" \
+  -e 's|\.\./\.\./docs/images/||g' \
   deploy/offline/README.zh.md > "$bundle_dir/README.zh.md"
-cp deploy/offline/.env.example "$bundle_dir/"
+cp deploy/offline/.env.example docs/images/dsmatrix-deployment.png "$bundle_dir/"
 tar -C "$work" -czf "$output/$bundle_name.tar.gz" "$bundle_name"
 
 # 独立验证归档解压、无本地 tag 条件下的 docker load 与宿主机端口健康检查。
 docker rmi -f "$server_tag" "$postgres_tag"
 tar -C "$work/verify" -xzf "$output/$bundle_name.tar.gz"
 cd "$verify_dir"
+test -f dsmatrix-deployment.png
+if grep -Eq '\.\./\.\./docs/images/|__[A-Z0-9_]+__' README.zh.md; then
+  echo "Offline README.zh.md still contains unresolved asset paths or placeholders" >&2
+  exit 1
+fi
 docker load -i images.tar
 check_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
 sed "s/^DSMATRIX_LOCAL_PORT=.*/DSMATRIX_LOCAL_PORT=${check_port}/" .env.example > .env

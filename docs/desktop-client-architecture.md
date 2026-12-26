@@ -6,6 +6,8 @@
 
 `dsmatrix` builds its desktop client on top of the official `upstream/deepseek-harness` Electron shell (`apps/desktop`) and headless daemon host (`apps/desktop-host`), rather than maintaining an independent Electron shell or `dsh web` reverse-proxy wrapper. Enterprise governance, macOS privacy/keychain hardening, custom data paths, profile migration, Agent Python runtime wiring, built-in marketplace, in-app GitHub updater, and tray/dock controls live in a decoupled extension layer (`src/pro/` + `src/workbench-plugin/`) connected through seven minimal, audited upstream patches (`upstream-patches/`).
 
+See [Intranet architecture](enterprise.md#intranet-architecture) for how the client connects to the management server, model gateway and MCP proxy. The diagram below shows the desktop client's internal extension layers.
+
 ```mermaid
 flowchart LR
   U["upstream/deepseek-harness (apps/desktop + apps/desktop-host)"] -->|"7 minimal upstream-patches/"| H["Runtime Pro Hooks (.build/pro-extension.mjs)"]
@@ -32,7 +34,7 @@ flowchart LR
    - `07-desktop-welcome-optional-account.patch`: lets users bypass optional DeepSeek platform account sign-in during onboarding to enter local or enterprise workspaces directly.
 
 3. **Compiled Pro Extensions (`src/pro/`)**
-   - Bundled separately with `esbuild` into `.build/pro-extension.mjs`, `.build/pro-preload.cjs`, `.build/pro-shell-preload.cjs`, and `.build/policy-plugin.mjs`.
+   - Bundled separately with `esbuild` into `.build/pro-extension.mjs`, `.build/pro-preload.cjs`, `.build/pro-shell-preload.cjs`, and `.build/pro-plugin-manager-guard.cjs`.
    - Must not import `upstream/deepseek-harness` or `@deepseek-ai/*` modules (`scripts/upstream-check.mjs` enforces this boundary).
    - Owns:
      - `data-home.ts`, `client-settings.ts`, `tray-and-dock.ts`, `resources.ts`, `ipc-validation.ts`: client data directory defaults (`~/.dsmatrix` or `DSMATRIX_HOME`, with `resolveEffectiveDshHome` ignoring external `DSH_HOME` overrides in packaged builds and enterprise mode so runtime data stays under `<DSMATRIX_HOME>/dsh` or `<DSMATRIX_HOME>/enterprise/dsh`), tray toggle, dock/menu customization, IPC sender/payload validation, and legacy runtime cleanup.
@@ -41,4 +43,4 @@ flowchart LR
      - `network/`, `agent-runtime/`, `bundled-market/`, `updater/`, `shell-pages/`: enterprise HTTP proxy/NO_PROXY injection, bundled Agent Python runtime setup, DSH Market Pro overlay, HTTPS + SHA-256 verified `dsmatrix-latest.json` updater flow (plus Ed25519-signed same-origin intranet HTTP enterprise feeds), OS CA inheritance (`net.fetch` + `NODE_USE_SYSTEM_CA=1`) and in-app enterprise custom CA trust (`enterprise/tls-ca.ts`), and auxiliary shell pages.
 
 4. **Single Extended Runtime (`primary-runtime`)**
-   - Packaging extends one `primary-runtime` tree with locked Python and Node office dependencies from `runtime-packs/agent/requirements.lock` and `runtime-packs/agent/pnpm-lock.yaml` via `scripts/extend-primary-runtime.mjs`; Pro resources (`policy-plugin.mjs`, `workbench-plugin`, `pro-overlay.patch.yml`, `bundled-plugins`) are bundled into the app resources directory by `scripts/pro-builder-overlay.mjs`.
+   - Packaging extends one `primary-runtime` tree with locked Python and Node office dependencies from `runtime-packs/agent/requirements.lock` and `runtime-packs/agent/pnpm-lock.yaml` via `scripts/extend-primary-runtime.mjs`; Pro resources (`pro-plugin-manager-guard.cjs`, `workbench-plugin`, `knowledge-plugin`, `pro-overlay.patch.yml`, `bundled-plugins`) are bundled into the app resources directory by `scripts/pro-builder-overlay.mjs`.

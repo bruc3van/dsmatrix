@@ -6,6 +6,8 @@
 
 `dsmatrix` 基于官方 `upstream/deepseek-harness` 桌面应用（`apps/desktop`）与宿主进程（`apps/desktop-host`）构建，不再自建独立 Electron 外壳或 `dsh web` 反向代理层。企业管控、macOS 钥匙串与文件夹权限加固、独立数据目录、`profiles/web -> profiles/desktop` 迁移、Agent Python 运行时、内置插件市场、应用内更新器以及托盘/Dock 控制均位于解耦的扩展层（`src/pro/` 与 `src/workbench-plugin/`），并通过七份受审计的最小补丁（`upstream-patches/`）接入官方外壳。
 
+客户端与管理服务端、模型网关和 MCP 代理的关系见[内网架构与请求路径](enterprise.zh.md#内网架构与请求路径)。下图展示桌面客户端内部的扩展结构。
+
 ```mermaid
 flowchart LR
   U["upstream/deepseek-harness (apps/desktop + apps/desktop-host)"] -->|"7 份最小化 upstream-patches/"| H["运行时 Pro 钩子 (.build/pro-extension.mjs)"]
@@ -32,7 +34,7 @@ flowchart LR
    - `07-desktop-welcome-optional-account.patch`：允许未登录 DeepSeek 平台账号的用户跳过引导直接进入本地或企业工作台。
 
 3. **独立编译的 Pro 扩展包（`src/pro/`）**
-   - 通过 `esbuild` 编译为 `.build/pro-extension.mjs`、`.build/pro-preload.cjs`、`.build/pro-shell-preload.cjs` 与 `.build/policy-plugin.mjs`。
+   - 通过 `esbuild` 编译为 `.build/pro-extension.mjs`、`.build/pro-preload.cjs`、`.build/pro-shell-preload.cjs` 与 `.build/pro-plugin-manager-guard.cjs`。
    - 禁止导入 `upstream/deepseek-harness` 或 `@deepseek-ai/*` 模块（由 `scripts/upstream-check.mjs` 强制扫描）。
    - 核心模块分工：
      - `data-home.ts`、`client-settings.ts`、`tray-and-dock.ts`、`resources.ts`、`ipc-validation.ts`：管理默认数据目录（`~/.dsmatrix` 或 `DSMATRIX_HOME`，通过 `resolveEffectiveDshHome` 在打包版本与企业模式下忽略外部 `DSH_HOME` 覆盖，固定收口至 `<DSMATRIX_HOME>/dsh` 或 `<DSMATRIX_HOME>/enterprise/dsh`）、托盘开关、Dock/菜单定制、IPC 来源与载荷校验及历史旧运行时残留清理。
@@ -41,4 +43,4 @@ flowchart LR
      - `network/`、`agent-runtime/`、`bundled-market/`、`updater/`、`shell-pages/`：负责企业代理与 `NO_PROXY` 注入、Agent Python 运行时装配、DSH Market Pro 叠加、强制 HTTPS + SHA-256 校验（以及支持组织 Ed25519 签名清单的已登记同源内网 HTTP 更新）的 `dsmatrix-latest.json` 更新流、全链路系统 CA 继承（`net.fetch` + `NODE_USE_SYSTEM_CA=1`）与应用内企业 CA 信任（`enterprise/tls-ca.ts`）及受控扩展壳页面。
 
 4. **单一扩展运行时（`primary-runtime`）**
-   - 打包阶段通过 `scripts/extend-primary-runtime.mjs` 依据锁定的 `runtime-packs/agent/requirements.lock` 与 `runtime-packs/agent/pnpm-lock.yaml` 向单一 `primary-runtime` 注入办公依赖；Pro 产物（`policy-plugin.mjs`、`workbench-plugin`、`pro-overlay.patch.yml`、`bundled-plugins`）由 `scripts/pro-builder-overlay.mjs` 随安装包资源目录一并封装。
+   - 打包阶段通过 `scripts/extend-primary-runtime.mjs` 依据锁定的 `runtime-packs/agent/requirements.lock` 与 `runtime-packs/agent/pnpm-lock.yaml` 向单一 `primary-runtime` 注入办公依赖；Pro 产物（`pro-plugin-manager-guard.cjs`、`workbench-plugin`、`knowledge-plugin`、`pro-overlay.patch.yml`、`bundled-plugins`）由 `scripts/pro-builder-overlay.mjs` 随安装包资源目录一并封装。
