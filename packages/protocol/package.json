@@ -7,7 +7,10 @@
   "license": "SEE LICENSE IN LICENSE",
   "exports": {
     ".": "./src/index.ts",
-    "./skill-package": "./src/skill-package.ts"
+    "./desired-state": "./src/desired-state.ts",
+    "./profile": "./src/profile.ts",
+    "./skill-package": "./src/skill-package.ts",
+    "./svg-sanitize": "./src/svg-sanitize.ts"
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0"

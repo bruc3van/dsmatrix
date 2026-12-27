@@ -72,6 +72,7 @@ const UNBOUND_METHOD_TSCONFIGS = [
   'tsconfig.json',
   'tsconfig.workbench-plugin.json',
   'tsconfig.knowledge-plugin.json',
+  'tsconfig.console.json',
 ]
 
 // Standard static methods that never read `this` and are commonly passed as callbacks.
@@ -289,7 +290,13 @@ export async function checkArchitectureBoundaries({ skipUnboundMethods = false }
     ...collectSourceFiles(join(ROOT_DIR, 'src', 'workbench-plugin', 'client')),
     ...collectSourceFiles(join(ROOT_DIR, 'packages', 'knowledge-plugin', 'src', 'client')),
     ...collectSourceFiles(join(ROOT_DIR, 'packages', 'knowledge-plugin', 'src', 'shared')),
+    ...collectSourceFiles(join(ROOT_DIR, 'apps', 'console', 'src')),
     join(ROOT_DIR, 'packages', 'security-policy', 'src', 'catalog.ts'),
+    join(ROOT_DIR, 'packages', 'protocol', 'src', 'desired-state.ts'),
+    join(ROOT_DIR, 'packages', 'protocol', 'src', 'profile.ts'),
+    join(ROOT_DIR, 'packages', 'protocol', 'src', 'svg-sanitize.ts'),
+    join(ROOT_DIR, 'packages', 'protocol', 'src', 'skill-package.ts'),
+    join(ROOT_DIR, 'packages', 'protocol', 'src', 'validation.ts'),
   ]
   const nodeBuiltinRe = /(?:from|import|require)\s*(?:\(\s*|\s+)['"](?:node:|electron['"]|(?:fs|path|child_process|crypto|http|https|os|net|tls|worker_threads)['"]|[^'"\n]*\/pro\/(?!brand-mark\.ts['"]))/u
   for (const file of clientFiles) {
@@ -344,12 +351,22 @@ export async function checkArchitectureBoundaries({ skipUnboundMethods = false }
   const hostForbiddenRe = /(?:(?:from|import|require)\s*(?:\(\s*|\s+)['"]electron['"]|extension\.ts|shell-pages)/u
   const knowledgeHostFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'knowledge-plugin', 'src', 'host'))
   const securityPolicyFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'security-policy', 'src'))
+  const runtimeReconcilerFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'runtime-reconciler', 'src'))
   const knowledgeHostForbiddenRe = /(?:from|import|require)\s*(?:\(\s*|\s+)['"](?:@deepseek-ai\/|zod['"/])/u
-  for (const file of [...knowledgeHostFiles, ...securityPolicyFiles]) {
+  for (const file of [...knowledgeHostFiles, ...securityPolicyFiles, ...runtimeReconcilerFiles]) {
     const content = readNormalized(file)
     if (knowledgeHostForbiddenRe.test(content)) {
       throw new Error(`Shared package / host must not statically import @deepseek-ai/* or zod: ${file}`)
     }
+  }
+  const srcProImportRe = /(?:from|import|require)\s*(?:\(\s*|\s+)['"][^'"]*(?:\/src\/pro\/|\/pro\/)/u
+  for (const file of runtimeReconcilerFiles) {
+    const content = readNormalized(file)
+    assert.equal(
+      srcProImportRe.test(content),
+      false,
+      `packages/runtime-reconciler must not back-import src/pro/: ${file}`,
+    )
   }
   for (const hostFile of hostPluginFiles) {
     const content = readNormalized(hostFile)

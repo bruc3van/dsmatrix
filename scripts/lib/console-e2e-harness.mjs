@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { _electron as electron } from 'playwright-core'
 import { sanitizedElectronEnv } from './electron-env.mjs'
@@ -27,6 +27,12 @@ export async function launchConsoleWindow({
   height = 900,
   logConsoleErrors = false,
 }) {
+  if (consoleUrl.includes('/console/')) {
+    const consoleIndex = join(rootDir, 'apps', 'console', 'dist', 'index.html')
+    if (!existsSync(consoleIndex)) {
+      throw new Error(`Console bundle missing at ${consoleIndex}. Run \`pnpm run build:console\` first.`)
+    }
+  }
   const mainPath = join(work, 'console-e2e-main.cjs')
   writeFileSync(
     mainPath,

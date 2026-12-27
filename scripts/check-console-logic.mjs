@@ -9,40 +9,40 @@ Object.defineProperty(globalThis, 'localStorage', { value: { getItem: () => 'zh'
 Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' } })
 Object.defineProperty(globalThis, 'document', { value: { documentElement: {}, cookie: '' } })
 
-const { parsePastedConfig } = await import('../apps/console/paste.js')
-const { mcpJsonErrorText, parseMcpJson, parseMcpJsonDetailed } = await import('../apps/console/mcp-json.js')
-const { loc } = await import('../apps/console/localized.js')
-const { buildOrgTree } = await import('../apps/console/org-tree.js')
-const { sameDirtyScope } = await import('../apps/console/hash-scope.js')
-const { absolute, diffLines, safeHttpUrl, timestamp } = await import('../apps/console/ui.js')
-const { hostedFeedTransportState, isLegacyHttpBlockedClientVersion, missingFleetPlatforms, parseInstallerFilename } = await import('../apps/console/page-updates.js')
-const { MCP_USAGE_STATUS_FILTERS, MODEL_USAGE_STATUS_FILTERS, usageQuery, usageStatusMeta } = await import('../apps/console/page-usage.js')
+const { parsePastedConfig } = await import('../apps/console/src/paste.ts')
+const { mcpJsonErrorText, parseMcpJson, parseMcpJsonDetailed } = await import('../apps/console/src/mcp-json.ts')
+const { loc } = await import('../apps/console/src/localized.ts')
+const { buildOrgTree } = await import('../apps/console/src/org-tree.ts')
+const { sameDirtyScope } = await import('../apps/console/src/hash-scope.ts')
+const { absolute, diffLines, safeHttpUrl, timestamp } = await import('../apps/console/src/ui.ts')
+const { hostedFeedTransportState, isLegacyHttpBlockedClientVersion, missingFleetPlatforms, parseInstallerFilename } = await import('../apps/console/src/page-updates.ts')
+const { MCP_USAGE_STATUS_FILTERS, MODEL_USAGE_STATUS_FILTERS, usageQuery, usageStatusMeta } = await import('../apps/console/src/page-usage.ts')
 const {
   addReasoningLevel, CATALOG_MODEL_ID, guessModelSpec, INPUT_MODALITIES, MCP_PRESETS, removeReasoningLevel, renameReasoningLevel, REASONING_LEVELS, setReasoningWire,
-} = await import('../apps/console/presets.js')
-const { buildKnowledgeSelectionMap, createProfileResolver, effectiveProfilesForUser, installSpec, companyModelRoute, formatPluginSpecVersion, mergeMarketPluginSelection, pluginRegistryMismatchWarning, serializeKnowledgeSelectionMap } = await import('../apps/console/page-profiles.js')
-const { SAFE_PLUGIN_ICON_DATA_URL_RE } = await import('../apps/console/page-market.js')
+} = await import('../apps/console/src/presets.ts')
+const { buildKnowledgeSelectionMap, createProfileResolver, effectiveProfilesForUser, installSpec, companyModelRoute, formatPluginSpecVersion, mergeMarketPluginSelection, pluginRegistryMismatchWarning, serializeKnowledgeSelectionMap } = await import('../apps/console/src/page-profiles.ts')
+const { SAFE_PLUGIN_ICON_DATA_URL_RE } = await import('../apps/console/src/page-market.ts')
 const {
   SCENE_CATEGORIES, SCENE_PACKS, SCENE_POLICIES, buildPackSpec, defaultTargets, keywordMatches, matchDepartments, pickDefaultModel, shouldAutoSelectPack,
-} = await import('../apps/console/scene-packs.js')
-const { EN } = await import('../apps/console/i18n-en.js')
+} = await import('../apps/console/src/scene-packs.ts')
+const { EN } = await import('../apps/console/src/i18n-en.ts')
 const {
   ALLOWED_SVG_ATTRS, ALLOWED_SVG_ELEMENTS, MAX_SVG_DEPTH, MODEL_INPUT_MODALITIES, MODEL_REASONING_LEVELS, validateProfileSpec,
 } = await import('@dsmatrix/protocol')
 const { CATALOG_MODEL_ID: SERVER_CATALOG_MODEL_ID } = await import('../apps/server/src/metering.ts')
 const {
   ALLOWED_SVG_ATTRS: CONSOLE_SVG_ATTRS, ALLOWED_SVG_ELEMENTS: CONSOLE_SVG_ELEMENTS, MAX_SVG_DEPTH: CONSOLE_MAX_SVG_DEPTH,
-} = await import('../apps/console/page-branding.js')
-const { isAllowedOidcIssuer } = await import('../apps/console/page-identity.js')
-const { actionTone, apiDownload, createRequestSignal, deviceState, setUnauthorizedHandler, verifiedDownload } = await import('../apps/console/api.js')
-const { resetText } = await import('../apps/console/page-quotas.js')
+} = await import('../apps/console/src/page-branding.ts')
+const { isAllowedOidcIssuer } = await import('../apps/console/src/page-identity.ts')
+const { actionTone, apiDownload, createRequestSignal, deviceState, setUnauthorizedHandler, verifiedDownload } = await import('../apps/console/src/api.ts')
+const { resetText } = await import('../apps/console/src/page-quotas.ts')
 const {
   chunkSkillBatch, deriveSkillId, discoverSkillFolders, isIgnoredSkillPath, normalizeSkillId, parseSkillFrontmatter,
-} = await import('../apps/console/skill-import.js')
+} = await import('../apps/console/src/skill-import.ts')
 const {
   buildDirectoryTree, directoryBreadcrumbs, fileTypeIconName, suggestSpaceSlug,
-} = await import('../apps/console/page-knowledge.js')
-const { parseMarkdownBlocks, parseMarkdownInline } = await import('../apps/console/markdown.js')
+} = await import('../apps/console/src/page-knowledge.ts')
+const { parseMarkdownBlocks, parseMarkdownInline } = await import('../apps/console/src/markdown.ts')
 
 describe('console pure logic and static design guards', () => {
 test('smart paste, MCP JSON, org tree, diff edit scripts, scene packs, updates, and usage filters', () => {
@@ -758,19 +758,47 @@ test('skill folder discovery, frontmatter, knowledge helpers, markdown blocks, p
 
 // Console scripts and HTML must never emit inline styles (blocked by CSP style-src 'self').
 {
-  const { readdirSync, readFileSync } = await import('node:fs')
+  const { existsSync, readdirSync, readFileSync } = await import('node:fs')
   const consoleDir = new URL('../apps/console/', import.meta.url)
+  const consoleSrcDir = new URL('../apps/console/src/', import.meta.url)
+  const consoleDistDir = new URL('../apps/console/dist/', import.meta.url)
+  const collectTsFiles = (dirUrl, prefix = '') => {
+    const out = []
+    for (const entry of readdirSync(dirUrl, { withFileTypes: true })) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+      if (entry.isDirectory()) {
+        out.push(...collectTsFiles(new URL(entry.name + '/', dirUrl), rel))
+      } else if (entry.isFile() && entry.name.endsWith('.ts')) {
+        out.push({ rel, url: new URL(entry.name, dirUrl) })
+      }
+    }
+    return out
+  }
   const indexHtml = readFileSync(new URL('index.html', consoleDir), 'utf8')
   assert.equal(/<style\b/i.test(indexHtml), false, 'apps/console/index.html must not contain <style> tags')
   assert.equal(/\bstyle\s*=/i.test(indexHtml), false, 'apps/console/index.html must not contain inline style attributes')
-  for (const name of readdirSync(consoleDir)) {
-    if (!name.endsWith('.js') || name === 'i18n-en.js') continue
-    const text = readFileSync(new URL(name, consoleDir), 'utf8')
-    assert.equal(/(?:['"]style['"]|\bstyle)\s*:/u.test(text), false, `apps/console/${name} must not use inline style attribute object property`)
-    assert.equal(/\bstyle\s*=\s*['"`]/u.test(text), false, `apps/console/${name} must not embed HTML inline style attribute`)
-    assert.equal(/setAttribute\s*\(\s*['"`]style['"`]/u.test(text), false, `apps/console/${name} must not call setAttribute('style', ...)`)
-    assert.equal(/\.cssText\b/u.test(text), false, `apps/console/${name} must not write .cssText`)
-    assert.equal(/createElement\s*\(\s*['"`]style['"`]/u.test(text), false, `apps/console/${name} must not create <style> elements`)
+  const assertNoInlineStyles = (label, text) => {
+    assert.equal(/(?:['"]style['"]|\bstyle)\s*:/u.test(text), false, `${label} must not use inline style attribute object property`)
+    assert.equal(/\bstyle\s*=\s*['"`]/u.test(text), false, `${label} must not embed HTML inline style attribute`)
+    assert.equal(/setAttribute\s*\(\s*['"`]style['"`]/u.test(text), false, `${label} must not call setAttribute('style', ...)`)
+    assert.equal(/\.cssText\b/u.test(text), false, `${label} must not write .cssText`)
+    assert.equal(/createElement\s*\(\s*['"`]style['"`]/u.test(text), false, `${label} must not create <style> elements`)
+  }
+  for (const { rel, url } of collectTsFiles(consoleSrcDir)) {
+    if (rel === 'i18n-en.ts') continue
+    assertNoInlineStyles(`apps/console/src/${rel}`, readFileSync(url, 'utf8'))
+  }
+  assert.equal(
+    existsSync(new URL('app.js', consoleDistDir)),
+    true,
+    'apps/console/dist/app.js must exist before running check-console-logic (run `pnpm run build:console`)',
+  )
+  const distJsFiles = readdirSync(consoleDistDir).filter((name) => name.endsWith('.js'))
+  const i18nEnChunks = distJsFiles.filter((name) => /^chunk-i18n-en-.*\.js$/.test(name))
+  assert.equal(i18nEnChunks.length, 1, `expected split i18n-en chunk in apps/console/dist, got: ${distJsFiles.join(', ')}`)
+  for (const name of distJsFiles) {
+    if (name === 'i18n-en.js' || /^chunk-i18n-en-.*\.js$/.test(name)) continue
+    assertNoInlineStyles(`apps/console/dist/${name}`, readFileSync(new URL(name, consoleDistDir), 'utf8'))
   }
   console.log('✓ console HTML and scripts contain zero inline styles (CSP style-src safe)')
 }
@@ -1126,18 +1154,32 @@ test('console design-guide static compliance guard (tokens, borders, radii, hove
   assert.deepEqual(hoverViolations, [], 'style.css :hover rules must be wrapped in @media (hover: hover):\n' + hoverViolations.join('\n'))
   assert.deepEqual(hasSelectorViolations, [], 'style.css must use explicit state classes instead of :has():\n' + hasSelectorViolations.join('\n'))
 
+  const consoleSrcDir = new URL('../apps/console/src/', import.meta.url)
+  const collectSrcTs = (dirUrl, prefix = '') => {
+    const out = []
+    for (const entry of readdirSync(dirUrl, { withFileTypes: true })) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+      if (entry.isDirectory()) {
+        out.push(...collectSrcTs(new URL(entry.name + '/', dirUrl), rel))
+      } else if (entry.isFile() && entry.name.endsWith('.ts')) {
+        out.push({ rel, url: new URL(entry.name, dirUrl) })
+      }
+    }
+    return out
+  }
+  const allSrcTsFiles = collectSrcTs(consoleSrcDir)
   const rawSelects = []
-  for (const name of readdirSync(consoleDir)) {
-    if (!name.endsWith('.js') || name === 'ui.js') continue
-    const src = readFileSync(new URL(name, consoleDir), 'utf8')
+  for (const { rel, url } of allSrcTsFiles) {
+    if (rel === 'ui.ts' || rel === 'types.ts') continue
+    const src = readFileSync(url, 'utf8')
     src.split(/\r?\n/).forEach((line, idx) => {
       if (/h\(['"]select['"]/.test(line) && !/selectedcontent/.test(line)) {
-        rawSelects.push(`${name}:L${idx + 1}`)
+        rawSelects.push(`${rel}:L${idx + 1}`)
       }
     })
   }
-  assert.equal(rawSelects.length, 1, 'only page-models.js dynamic picker may call h("select") directly: ' + rawSelects.join(', '))
-  assert.ok(rawSelects[0].startsWith('page-models.js:'), 'unexpected raw h("select"): ' + rawSelects[0])
+  assert.equal(rawSelects.length, 1, 'only page-models.ts dynamic picker may call h("select") directly: ' + rawSelects.join(', '))
+  assert.ok(rawSelects[0].startsWith('page-models.ts:'), 'unexpected raw h("select"): ' + rawSelects[0])
 
   const unescapeJsLiteral = (raw) => raw
     .replace(/\\n/g, '\n')
@@ -1148,27 +1190,27 @@ test('console design-guide static compliance guard (tokens, borders, radii, hove
     .replace(/\\\\/g, '\\')
 
   const missingEnKeys = []
-  for (const name of readdirSync(consoleDir)) {
-    if (!name.endsWith('.js') || name === 'i18n.js' || name === 'i18n-en.js') continue
-    const src = readFileSync(new URL(name, consoleDir), 'utf8')
+  for (const { rel, url } of allSrcTsFiles) {
+    if (rel === 'i18n.ts' || rel === 'i18n-en.ts' || rel === 'types.ts') continue
+    const src = readFileSync(url, 'utf8')
     for (const m of src.matchAll(/(?<![.\w])tf?\(\s*(['"])((?:\\.|(?!\1)[^\\])*)\1/g)) {
       const key = unescapeJsLiteral(m[2])
-      if (/[\u4e00-\u9fff]/.test(key) && !Object.hasOwn(EN, key)) missingEnKeys.push(`${name}: ${key}`)
+      if (/[\u4e00-\u9fff]/.test(key) && !Object.hasOwn(EN, key)) missingEnKeys.push(`${rel}: ${key}`)
     }
   }
   const nativeTitleViolations = []
-  for (const name of readdirSync(consoleDir)) {
-    if (!name.endsWith('.js') || name === 'i18n.js' || name === 'i18n-en.js') continue
-    const src = readFileSync(new URL(name, consoleDir), 'utf8')
+  for (const { rel, url } of allSrcTsFiles) {
+    if (rel === 'i18n.ts' || rel === 'i18n-en.ts' || rel === 'types.ts') continue
+    const src = readFileSync(url, 'utf8')
     src.split(/\r?\n/).forEach((line, idx) => {
       if (/\bh\(\s*['"][^'"]+['"]\s*,\s*\{[^}]*\btitle\s*:/.test(line)) {
-        nativeTitleViolations.push(`${name}:L${idx + 1}: ${line.trim()}`)
+        nativeTitleViolations.push(`${rel}:L${idx + 1}: ${line.trim()}`)
       }
       if (/(?<!document|draft|entry|item|preset|pack|skill|plugin|space|node|meta|row|model|rule|option)\.title\s*=(?!=)/.test(line)) {
-        nativeTitleViolations.push(`${name}:L${idx + 1}: ${line.trim()}`)
+        nativeTitleViolations.push(`${rel}:L${idx + 1}: ${line.trim()}`)
       }
       if (/\.setAttribute\s*\(\s*['"]title['"]/.test(line)) {
-        nativeTitleViolations.push(`${name}:L${idx + 1}: ${line.trim()}`)
+        nativeTitleViolations.push(`${rel}:L${idx + 1}: ${line.trim()}`)
       }
     })
   }
@@ -1198,17 +1240,17 @@ test('console design-guide static compliance guard (tokens, borders, radii, hove
   assert.equal(SAFE_PLUGIN_ICON_DATA_URL_RE.test('data:text/html;base64,PHNjcmlwdD4='), false)
 
   // M11-8, M11-10: scene-packs external link uses safeHttpUrl, overview EN key exists, branding nav/page title unified.
-  const scenePacksSrc = readFileSync(new URL('page-scene-packs.js', consoleDir), 'utf8')
-  assert.match(scenePacksSrc, /safeHttpUrl\(\s*meta\?\.upstream\?\.url\s*\)/, 'page-scene-packs.js must sanitize upstream URL with safeHttpUrl()')
-  assert.ok(Object.hasOwn(EN, '{s} / {m} / {p}'), 'i18n-en.js must include {s} / {m} / {p}')
-  const appNavSrc = readFileSync(new URL('app.js', consoleDir), 'utf8')
-  const brandingSrc = readFileSync(new URL('page-branding.js', consoleDir), 'utf8')
-  assert.match(appNavSrc, /href:\s*'#\/branding',\s*label:\s*t\('品牌与个性化'\)/, 'app.js #/branding nav label must match page-branding.js title')
-  assert.match(brandingSrc, /title:\s*t\('品牌与个性化'\)/, 'page-branding.js title must match app.js #/branding nav label')
-  assert.match(appNavSrc, /function displayName\(\)\s*\{\s*if \(!me\) return ''/, 'displayName() must guard null me during session loss')
-  assert.match(appNavSrc, /toggleMenu\s*=\s*\(event\)\s*=>\s*\{\s*event\.stopPropagation\(\)\s*if \(!me\) return/, 'toggleMenu() must guard null me during session loss')
+  const scenePacksSrc = readFileSync(new URL('page-scene-packs.ts', consoleSrcDir), 'utf8')
+  assert.match(scenePacksSrc, /safeHttpUrl\(\s*meta\?\.upstream\?\.url\s*\)/, 'page-scene-packs.ts must sanitize upstream URL with safeHttpUrl()')
+  assert.ok(Object.hasOwn(EN, '{s} / {m} / {p}'), 'i18n-en.ts must include {s} / {m} / {p}')
+  const appNavSrc = readFileSync(new URL('app.ts', consoleSrcDir), 'utf8')
+  const brandingSrc = readFileSync(new URL('page-branding.ts', consoleSrcDir), 'utf8')
+  assert.match(appNavSrc, /href:\s*'#\/branding',\s*label:\s*t\('品牌与个性化'\)/, 'app.ts #/branding nav label must match page-branding.ts title')
+  assert.match(brandingSrc, /title:\s*t\('品牌与个性化'\)/, 'page-branding.ts title must match app.ts #/branding nav label')
+  assert.match(appNavSrc, /function displayName\(\)(?::\s*string)?\s*\{\s*if \(!me\) return ''/, 'displayName() must guard null me during session loss')
+  assert.match(appNavSrc, /toggleMenu\s*=\s*\(event(?::\s*[^)]+)?\)(?::\s*void)?\s*=>\s*\{\s*event\.stopPropagation\(\)\s*if \(!me\) return/, 'toggleMenu() must guard null me during session loss')
 
-  const uiSrc = readFileSync(new URL('ui.js', consoleDir), 'utf8')
+  const uiSrc = readFileSync(new URL('ui.ts', consoleSrcDir), 'utf8')
   const copyFnMatch = uiSrc.match(/export function copyButton[\s\S]*?return button\(/)
   assert.ok(copyFnMatch && /\btitle:\s*t\('复制'\)/.test(copyFnMatch[0]), 'copyButton iconOnly mode must pass title to button() for aria-label and data-tooltip')
 
@@ -1249,17 +1291,17 @@ test('apiDownload and verifiedDownload 401 unauthorized routing and auth broadca
 {
   // Audit export must handle 401 inside busy() rather than chaining .catch() onto busy() (which swallows errors and toasts).
   const { readFileSync } = await import('node:fs')
-  const consoleDir = new URL('../apps/console/', import.meta.url)
-  const auditSource = readFileSync(new URL('page-audit.js', consoleDir), 'utf8')
+  const consoleSrcDir = new URL('../apps/console/src/', import.meta.url)
+  const auditSource = readFileSync(new URL('page-audit.ts', consoleSrcDir), 'utf8')
   assert.doesNotMatch(auditSource, /busy\([\s\S]{0,120}apiDownload[\s\S]{0,120}\)\.catch\(/, 'audit export must not chain .catch() on busy(), which double-toasts 401')
-  assert.match(auditSource, /catch \(error\) \{\s*if \(error\?\.status !== 401\)/, 'audit export must skip toast on 401 inside busy() callback')
-  const appSource = readFileSync(new URL('app.js', consoleDir), 'utf8')
-  assert.match(appSource, /handleSelfPasswordReset\(\)[\s\S]{0,400}broadcastAuthInvalid\('password_changed'\)/, 'self password reset must broadcast password_changed rather than password_reset')
+  assert.match(auditSource, /catch \(error\) \{\s*if \((?:!isApiError\(error\) \|\| error\.status !== 401|error\?\.status !== 401)\)/, 'audit export must skip toast on 401 inside busy() callback')
+  const appSource = readFileSync(new URL('app.ts', consoleSrcDir), 'utf8')
+  assert.match(appSource, /handleSelfPasswordReset\(\)(?::\s*void)?[\s\S]{0,400}broadcastAuthInvalid\('password_changed'\)/, 'self password reset must broadcast password_changed rather than password_reset')
   console.log('✓ audit export 401 suppression and self-password-change broadcast verified')
 }
 
 {
-  // MCP_PRESETS exported from presets.js must include enterprise RAGFlow and Dify templates with tamper-proof identityHeaders.
+  // MCP_PRESETS exported from presets.ts must include enterprise RAGFlow and Dify templates with tamper-proof identityHeaders.
   const ragflow = MCP_PRESETS.find(item => item.id === 'ragflow')
   const dify = MCP_PRESETS.find(item => item.id === 'dify')
   assert.ok(ragflow !== undefined, 'MCP_PRESETS must include ragflow preset')

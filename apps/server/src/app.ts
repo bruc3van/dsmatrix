@@ -6,7 +6,7 @@
 import { readFileSync } from 'node:fs'
 import { open, readFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
-import { extname, join, normalize, sep } from 'node:path'
+import { extname, join, normalize, resolve, sep } from 'node:path'
 import { createHash, createPublicKey, randomBytes, type KeyObject } from 'node:crypto'
 import { pipeline } from 'node:stream/promises'
 import {
@@ -6758,12 +6758,12 @@ export async function createApp(options: AppOptions): Promise<App> {
 
   // ---------- console static files ----------
 
-  const consoleDir = config.consoleDir ?? join(import.meta.dirname, '..', '..', 'console')
+  const consoleDir = resolve(config.consoleDir ?? join(import.meta.dirname, '..', '..', 'console', 'dist'))
   const types: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' }
   async function serveConsole(ctx: Context): Promise<void> {
     const relative = ctx.url.pathname.replace(/^\/console\/?/, '') || 'index.html'
     const file = normalize(join(consoleDir, relative))
-    if (!file.startsWith(normalize(consoleDir) + sep)) throw new HttpError(404, 'not_found')
+    if (!file.startsWith(consoleDir + sep)) throw new HttpError(404, 'not_found')
     let body: Buffer
     try { body = await readFile(file) } catch { throw new HttpError(404, 'not_found') }
     ctx.res.writeHead(200, {

@@ -1,9 +1,26 @@
 # DSMatrix management server. Build from the repository root:
 #   docker build -f apps/server/Dockerfile -t dsmatrix-server .
 #
-# Node 24 runs the TypeScript sources directly, so there is no build step.
-# The workspace layout is kept on purpose: Node refuses to strip types inside
-# node_modules, and the protocol package must resolve to its real path.
+# Stage 1 compiles the TypeScript management console into flat static assets
+# under apps/console/dist. Stage 2 runs the server directly on Node 24 with
+# production dependencies only.
+FROM node:24-alpine AS builder
+WORKDIR /repo
+RUN corepack enable
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY packages/protocol/package.json packages/protocol/package.json
+COPY packages/security-policy/package.json packages/security-policy/package.json
+COPY packages/runtime-reconciler/package.json packages/runtime-reconciler/package.json
+COPY packages/knowledge-plugin/package.json packages/knowledge-plugin/package.json
+COPY apps/server/package.json apps/server/package.json
+COPY apps/console/package.json apps/console/package.json
+RUN pnpm install --frozen-lockfile --filter "@dsmatrix/console..."
+COPY packages/protocol packages/protocol
+COPY packages/security-policy packages/security-policy
+COPY apps/console apps/console
+COPY scripts/build-console.mjs scripts/build-console.mjs
+RUN node scripts/build-console.mjs
+
 FROM node:24-alpine
 LABEL org.opencontainers.image.title="DSMatrix Management Server" \
   org.opencontainers.image.description="Open-source self-hosted management server and console for DeepSeek Harness (dsh): SSO, LLM & MCP proxies, unified quotas, scene-pack distribution, hosted updates, and tamper-evident audit." \
@@ -12,13 +29,19 @@ LABEL org.opencontainers.image.title="DSMatrix Management Server" \
 WORKDIR /repo
 RUN corepack enable
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY packages/protocol/package.json packages/protocol/package.json
+COPY packages/security-policy/package.json packages/security-policy/package.json
+COPY packages/runtime-reconciler/package.json packages/runtime-reconciler/package.json
+COPY packages/knowledge-plugin/package.json packages/knowledge-plugin/package.json
+COPY apps/server/package.json apps/server/package.json
+COPY apps/console/package.json apps/console/package.json
+RUN pnpm install --frozen-lockfile --prod --filter "@dsmatrix/server..." \
+  && addgroup -S dsmatrix && adduser -S dsmatrix -G dsmatrix && mkdir -p /data && chown dsmatrix:dsmatrix /data
 COPY LICENSE NOTICE LICENSE.zh.md ./
 COPY packages/protocol packages/protocol
 COPY packages/security-policy packages/security-policy
 COPY apps/server apps/server
-COPY apps/console apps/console
-RUN pnpm install --frozen-lockfile --prod --filter "@dsmatrix/server..." \
-  && addgroup -S dsmatrix && adduser -S dsmatrix -G dsmatrix && mkdir -p /data && chown dsmatrix:dsmatrix /data
+COPY --from=builder /repo/apps/console/dist /repo/apps/console/dist
 ENV NODE_ENV=production PORT=8080 DATABASE_URL=sqlite:/data/dsmatrix-server.sqlite \
   DSMATRIX_RUNTIME_PACKS_DIR=/data/runtime-packs \
   DSMATRIX_CLIENT_RELEASES_DIR=/data/client-releases \

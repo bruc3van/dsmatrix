@@ -1,0 +1,23 @@
+{
+  "name": "@dsmatrix/runtime-reconciler",
+  "version": "1.0.0",
+  "description": "Multi-profile desired-state reconciler, plugin sync planner, bundled-seat helpers, and YAML patch utilities shared by DSMatrix desktop and runner",
+  "private": true,
+  "type": "module",
+  "license": "SEE LICENSE IN LICENSE",
+  "exports": {
+    ".": "./src/index.ts",
+    "./patch-yaml": "./src/patch-yaml.ts",
+    "./bundled-seat": "./src/bundled-seat.ts",
+    "./plugin-sync": "./src/plugin-sync.ts",
+    "./reconcile": "./src/reconcile.ts"
+  },
+  "dependencies": {
+    "@dsmatrix/protocol": "workspace:*",
+    "@dsmatrix/security-policy": "workspace:*",
+    "js-yaml": "^4.1.0"
+  },
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  }
+}

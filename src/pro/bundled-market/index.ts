@@ -14,16 +14,15 @@ import {
 } from 'node:fs'
 import { createRequire } from 'node:module'
 import { basename, dirname, join, relative, resolve } from 'node:path'
-import { DEFAULT_SCHEMA, load, Type } from 'js-yaml'
+import { BUNDLED_PLUGIN_NAME, parsePatch, PATCH_SCHEMA, PLUGIN_MARKET_BUNDLE } from '@dsmatrix/runtime-reconciler'
 import gt from 'semver/functions/gt.js'
 import parseVersion from 'semver/functions/parse.js'
 import satisfies from 'semver/functions/satisfies.js'
 import valid from 'semver/functions/valid.js'
 import { removePathOrLinkSync, writeAtomicFile } from '../atomic-file.ts'
 
-export const BUNDLED_PLUGIN_NAME = 'dsh-market-pro'
+export { BUNDLED_PLUGIN_NAME, parsePatch, PATCH_SCHEMA, PLUGIN_MARKET_BUNDLE }
 export const PRESET_INDEX_URL = 'https://dsh-market-pro.com/index.json'
-export const PLUGIN_MARKET_BUNDLE = '@deepseek-ai/dsh-experimental-plugin-market-bundle'
 export const PRESET_RECORD_FILE = '.dsmatrix-preset.json'
 
 const MARKET_ROW_ID = 'plugin-market'
@@ -52,15 +51,6 @@ interface PackageManifest {
   peerDependencies?: Record<string, string>
   peerDependenciesMeta?: Record<string, { optional?: boolean }>
 }
-
-export const PATCH_SCHEMA = DEFAULT_SCHEMA.extend([
-  new Type('!js', { kind: 'scalar', construct: (data: unknown) => String(data) }),
-  new Type('!js', { kind: 'mapping', construct: (data: unknown) => data }),
-  new Type('!js', { kind: 'sequence', construct: (data: unknown) => data }),
-  new Type('tag:yaml.org,2002:js', { kind: 'scalar', construct: (data: unknown) => String(data) }),
-  new Type('tag:yaml.org,2002:js', { kind: 'mapping', construct: (data: unknown) => data }),
-  new Type('tag:yaml.org,2002:js', { kind: 'sequence', construct: (data: unknown) => data }),
-])
 
 export type PresetOutcome =
   | 'offered'
@@ -286,10 +276,6 @@ export function withdrawBundledPlugin(dshHome: string, profileName = 'desktop'):
     changed = true
   }
   return changed
-}
-
-export function parsePatch(source: string): unknown {
-  return load(source, { schema: PATCH_SCHEMA }) ?? []
 }
 
 function patchConfiguresMarket(entries: readonly unknown[]): boolean {

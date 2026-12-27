@@ -39,6 +39,7 @@ export const STATIC_TASKS = [
   nodeTask('typecheck+unbound:root', 'scripts/check-architecture-boundaries.mjs', ['--unbound-methods-only=tsconfig.json', '--with-typecheck']),
   nodeTask('typecheck+unbound:workbench-plugin', 'scripts/check-architecture-boundaries.mjs', ['--unbound-methods-only=tsconfig.workbench-plugin.json', '--with-typecheck']),
   nodeTask('typecheck+unbound:knowledge-plugin', 'scripts/check-architecture-boundaries.mjs', ['--unbound-methods-only=tsconfig.knowledge-plugin.json', '--with-typecheck']),
+  nodeTask('typecheck+unbound:console', 'scripts/check-architecture-boundaries.mjs', ['--unbound-methods-only=tsconfig.console.json', '--with-typecheck']),
   toolTask('lint:own', OXLINT_BIN, ['-c', '.oxlintrc.json', 'src', 'scripts', 'packages', 'apps']),
   nodeTask('check:architecture', 'scripts/check-architecture-boundaries.mjs', ['--skip-unbound-methods']),
   nodeTask('check:empty-catch', 'scripts/check-empty-catch.mjs'),
@@ -624,6 +625,11 @@ async function ensureBuild(taskOptions) {
   return buildOutcome.failed.length === 0
 }
 
+async function ensureConsoleBuild(taskOptions) {
+  const buildOutcome = await runPool('build-console', [nodeTask('build:console', 'scripts/build-console.mjs')], 1, taskOptions)
+  return buildOutcome.failed.length === 0
+}
+
 // electron/index.js downloads its binary lazily on first require; parallel Electron checks would race on the same file (ETXTBSY).
 async function ensureElectronBinary(taskOptions) {
   const task = {
@@ -669,10 +675,18 @@ async function main() {
         return
       }
     }
+    if (suite === 'server' && !(await ensureConsoleBuild(taskOptions))) {
+      process.exitCode = 1
+      return
+    }
     const tasks = suite === 'client' ? CLIENT_TASKS : SERVER_TASKS
     const outcome = await runPool(suite, tasks, concurrency, taskOptions)
     totalFailed.push(...outcome.failed)
   } else if (suite === 'all') {
+    if (!(await ensureConsoleBuild(taskOptions))) {
+      process.exitCode = 1
+      return
+    }
     const combined = dedupeTasks([...CLIENT_TASKS, ...SERVER_TASKS])
     const outcome = await runPool('contracts', combined, concurrency, taskOptions)
     totalFailed.push(...outcome.failed)
@@ -683,6 +697,10 @@ async function main() {
         process.exitCode = 1
         return
       }
+    }
+    if (!(await ensureConsoleBuild(taskOptions))) {
+      process.exitCode = 1
+      return
     }
     const dbs = collectPostgresDatabases()
     let effectivePgBaseUrl = pgBaseUrl

@@ -8,24 +8,41 @@
 import { after, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { generateKeyPairSync } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { load as parseYaml } from 'js-yaml'
 import { API, generateOrganizationKey, keyFingerprint, PROTOCOL_VERSION, signDocument } from '@dsmatrix/protocol'
-import { applyDesiredState, DENIAL_LOG_FILE, LEDGER_FILE, LOCKED_PATCH_IDS, MANAGED_BLOCK_END, MANAGED_BLOCK_START, managedPatchEntries, patchWithManagedBlock, readManagedRequiredPlugins, readManagedSeededPlugins, removeManagedConfiguration, WORKBENCH_PLUGIN_ID } from '../src/pro/enterprise/reconcile.ts'
+import {
+  applyDesiredState,
+  DENIAL_LOG_FILE,
+  ENTERPRISE_HOST_PLUGIN_ID,
+  KNOWLEDGE_PACKAGE_NAME,
+  KNOWLEDGE_PLUGIN_ID,
+  LEDGER_FILE,
+  ledgerFileName,
+  LEGACY_LEDGER_FILE,
+  LOCKED_PATCH_IDS,
+  MANAGED_BLOCK_END,
+  MANAGED_BLOCK_START,
+  managedPatchEntries,
+  patchWithManagedBlock,
+  readManagedRequiredPlugins,
+  readManagedSeededPlugins,
+  removeManagedConfiguration,
+  WORKBENCH_PLUGIN_ID,
+  compareSemver, installSinglePlugin, isPluginPolicySatisfied, planPluginSync, pluginRegistries,
+  readLocalInstalledPlugins, removeManagedPlugins, removeSinglePlugin, runPluginSync, syncManagedPlugins,
+  syncManagedPluginsDetailed,
+} from '@dsmatrix/runtime-reconciler'
+import { writeAtomic } from '../packages/runtime-reconciler/src/atomic-file.ts'
 import { createEnterpriseController } from '../src/pro/enterprise/controller.ts'
 import { isServerCacheUsableOffline } from '../src/pro/enterprise/offline-policy.ts'
 import { PLAIN_CODEC, ServerSession } from '../src/pro/enterprise/server-session.ts'
 import { CredentialEncryptionError } from '../src/pro/security/secret-codec.ts'
 import { loadManagedSource } from '../src/pro/enterprise/managed-source.ts'
-import {
-  compareSemver, installSinglePlugin, isPluginPolicySatisfied, planPluginSync, pluginRegistries,
-  readLocalInstalledPlugins, removeManagedPlugins, removeSinglePlugin, runPluginSync, syncManagedPlugins,
-  syncManagedPluginsDetailed,
-} from '../src/pro/enterprise/plugin-sync.ts'
 import { assertManagedMcpEdit, createGuard, DEFAULT_MESSAGE, installConfigEditorGuard, installCredentialsGuard, installManagedMcpGuard, installSettingsDocumentGuard, maskableNames } from '../src/pro/enterprise/policy-plugin.ts'
 import { createPluginPolicyReader, serializeDesktopPluginPolicy } from '../src/pro/enterprise/plugin-policy-cache.ts'
 
@@ -3561,6 +3578,315 @@ describe('enterprise reconcile and controller', () => {
     assert.equal(secondRemove.changed, false, 'idempotent removeManagedConfiguration with absent knowledge dir must report changed === false')
 
     console.log('✓ M3 hardening regressions verified')
+  })
+
+  test('Phase 0.1 @dsmatrix/runtime-reconciler: multi-profile bucketed ledgers, shared-asset claims, legacy migration, empty credential filter, atomic write hardening, builtin plugin inserts, launchRequest clientHome, and multi-profile plugin-sync', async () => {
+    // 1. Multi-profile bucketed ledgers isolate profile state and protect shared root credentials, skills, and knowledge.
+    const multiHome = home()
+    for (const profile of ['headless', 'web']) {
+      mkdirSync(join(multiHome, 'profiles', profile), { recursive: true })
+      writeFileSync(join(multiHome, 'profiles', profile, 'cordis.patch.yml'), TEMPLATE)
+      writeFileSync(
+        join(multiHome, 'profiles', profile, 'package.json'),
+        JSON.stringify({ name: `dsh-profile-${profile}`, dependencies: {}, dsh: { profile: { bundles: [] } } }, null, 2),
+      )
+    }
+    const desktopOverlay = join(multiHome, 'desktop-locked.patch.yml')
+    const headlessOverlay = join(multiHome, 'headless-locked.patch.yml')
+    const webOverlay = join(multiHome, 'web-locked.patch.yml')
+
+    assert.equal(LEDGER_FILE, '.dsmatrix-managed.desktop.json')
+    assert.equal(ledgerFileName('headless'), '.dsmatrix-managed.headless.json')
+    assert.equal(ledgerFileName('web'), '.dsmatrix-managed.web.json')
+
+    const sharedKnowledge = {
+      serverUrl: 'https://server.acme.example',
+      credential: 'SHARED_KEY',
+      spaces: [{ id: 'sp-shared', slug: 'shared', name: 'Shared', role: 'read' }],
+    }
+    const sharedSkill = { name: 'shared-skill', files: { 'SKILL.md': '# Shared\n' } }
+
+    applyDesiredState(
+      { ...state, credentials: { ...state.credentials, SHARED_KEY: 'sk-shared' }, skills: [sharedSkill], knowledge: sharedKnowledge },
+      { dshHome: multiHome, targetProfile: 'desktop', lockedOverlayPath: desktopOverlay, policyPluginAvailable: true },
+    )
+    applyDesiredState(
+      { ...base, revision: 2, credentials: { HEADLESS_KEY: 'sk-h', SHARED_KEY: 'sk-shared' }, skills: [sharedSkill, { name: 'headless-only-skill', files: { 'SKILL.md': '# H\n' } }], knowledge: sharedKnowledge },
+      { dshHome: multiHome, targetProfile: 'headless', lockedOverlayPath: headlessOverlay, policyPluginAvailable: true },
+    )
+    applyDesiredState(
+      { ...base, revision: 3, credentials: { WEB_KEY: 'sk-w' } },
+      { dshHome: multiHome, targetProfile: 'web', lockedOverlayPath: webOverlay, policyPluginAvailable: true },
+    )
+
+    assert.equal(existsSync(join(multiHome, ledgerFileName('desktop'))), true)
+    assert.equal(existsSync(join(multiHome, ledgerFileName('headless'))), true)
+    assert.equal(existsSync(join(multiHome, ledgerFileName('web'))), true)
+
+    removeManagedConfiguration({ dshHome: multiHome, targetProfile: 'headless', lockedOverlayPath: headlessOverlay })
+    assert.equal(existsSync(join(multiHome, ledgerFileName('headless'))), false)
+    assert.equal(existsSync(join(multiHome, ledgerFileName('desktop'))), true, 'removing headless ledger must keep desktop ledger')
+    assert.equal(existsSync(join(multiHome, ledgerFileName('web'))), true, 'removing headless ledger must keep web ledger')
+    const credsAfterHeadlessRemove = read(multiHome, '.credentials.yaml')
+    assert.doesNotMatch(credsAfterHeadlessRemove, /HEADLESS_KEY/, 'headless-only credential must be removed')
+    assert.match(credsAfterHeadlessRemove, /SHARED_KEY: sk-shared/, 'shared credential held by desktop must survive headless removal')
+    assert.match(credsAfterHeadlessRemove, /WEB_KEY: sk-w/, 'web credential must survive headless removal')
+    assert.equal(existsSync(join(multiHome, 'skills', 'headless-only-skill')), false, 'headless-only skill must be removed')
+    assert.equal(existsSync(join(multiHome, 'skills', 'shared-skill', 'SKILL.md')), true, 'shared skill held by desktop must survive headless removal')
+    assert.equal(existsSync(join(multiHome, 'knowledge', '.desired-spaces.json')), true, 'shared knowledge dir held by desktop must survive headless removal')
+
+    // Once desktop also removes managed config, shared credential, shared skill, and knowledge dir are cleaned up.
+    removeManagedConfiguration({ dshHome: multiHome, targetProfile: 'desktop', lockedOverlayPath: desktopOverlay })
+    assert.equal(existsSync(join(multiHome, 'skills', 'shared-skill')), false)
+    assert.equal(existsSync(join(multiHome, 'knowledge')), false)
+    assert.doesNotMatch(read(multiHome, '.credentials.yaml'), /SHARED_KEY/)
+    assert.match(read(multiHome, '.credentials.yaml'), /WEB_KEY: sk-w/)
+
+    // 2. Legacy desktop ledger (.dsmatrix-managed.json) migrates smoothly and recovers from corruption.
+    const legacyHome = home({ credentials: 'version: 1\nrefs:\n  OLD_MANAGED_KEY: old-val\n  PERSONAL_KEY: keep-me\n' })
+    writeFileSync(join(legacyHome, LEGACY_LEDGER_FILE), JSON.stringify({
+      credentials: ['OLD_MANAGED_KEY'],
+      skills: [],
+      bundles: [],
+      mcps: [],
+      requiredPlugins: ['legacy-plugin'],
+      seededPlugins: [],
+    }, null, 2))
+    assert.deepEqual(readManagedRequiredPlugins(legacyHome, 'desktop'), ['legacy-plugin'])
+    assert.deepEqual(readManagedRequiredPlugins(legacyHome, 'headless'), [], 'non-desktop profile must not read legacy desktop ledger')
+    applyDesiredState({ ...base, credentials: { NEW_KEY: 'new-val' } }, { dshHome: legacyHome, targetProfile: 'desktop', policyPluginAvailable: true })
+    assert.equal(existsSync(join(legacyHome, LEGACY_LEDGER_FILE)), false, 'legacy ledger removed after desktop migration')
+    assert.equal(existsSync(join(legacyHome, ledgerFileName('desktop'))), true)
+    const migratedCreds = read(legacyHome, '.credentials.yaml')
+    assert.doesNotMatch(migratedCreds, /OLD_MANAGED_KEY/, 'migrated desktop ledger removes stale managed credential')
+    assert.match(migratedCreds, /NEW_KEY: new-val/)
+    assert.match(migratedCreds, /PERSONAL_KEY: keep-me/)
+    assert.deepEqual(readManagedRequiredPlugins(legacyHome, 'desktop'), ['legacy-plugin'])
+
+    const corruptLegacyHome = home()
+    writeFileSync(join(corruptLegacyHome, LEGACY_LEDGER_FILE), '{not-valid-json')
+    const corruptRes = applyDesiredState({ ...base, credentials: { RECOVERED_KEY: 'sk-rec' } }, { dshHome: corruptLegacyHome, targetProfile: 'desktop', policyPluginAvailable: true })
+    assert.ok(corruptRes.problems.some((p) => p.includes('ledger was corrupted')), 'corrupt legacy ledger should report diagnostic problem')
+    assert.equal(existsSync(join(corruptLegacyHome, LEGACY_LEDGER_FILE)), false, 'corrupt legacy ledger must be cleaned up once desktop ledger is rewritten')
+    assert.equal(existsSync(join(corruptLegacyHome, ledgerFileName('desktop'))), true)
+
+    // 3. Empty string credentials are filtered out (including skillSubmit/managedCredentials), all-empty does not create .credentials.yaml, and 0o600 is enforced.
+    const emptyOnlyHome = home()
+    applyDesiredState({ ...base, credentials: { EMPTY_ONLY: '', DSMATRIX_SKILL_TOKEN: '' } }, { dshHome: emptyOnlyHome, targetProfile: 'desktop', policyPluginAvailable: true, serverUrl: 'https://server.acme.example' })
+    assert.equal(existsSync(join(emptyOnlyHome, '.credentials.yaml')), false, 'all-empty credentials must not create .credentials.yaml')
+    const emptyEntries = managedPatchEntries(
+      { ...base, credentials: { GOOD_KEY: 'sk-good', EMPTY_KEY: '', DSMATRIX_SKILL_TOKEN: '' } },
+      { policyPluginAvailable: true, serverUrl: 'https://server.acme.example' },
+    )
+    const wbEmptyRow = emptyEntries.find((row) => row && typeof row === 'object' && row.id === WORKBENCH_PLUGIN_ID)
+    assert.deepEqual(wbEmptyRow?.config?.managedCredentials, ['GOOD_KEY'])
+    assert.equal(wbEmptyRow?.config?.skillSubmit, undefined, 'empty DSMATRIX_SKILL_TOKEN must not emit skillSubmit config')
+
+    const credHome = home()
+    applyDesiredState({ ...base, credentials: { GOOD_KEY: 'sk-good', EMPTY_KEY: '' } }, { dshHome: credHome, targetProfile: 'desktop', policyPluginAvailable: true })
+    const credText1 = read(credHome, '.credentials.yaml')
+    assert.match(credText1, /GOOD_KEY: sk-good/)
+    assert.doesNotMatch(credText1, /EMPTY_KEY/, 'empty credential values must be filtered out before writing .credentials.yaml')
+    if (process.platform !== 'win32') {
+      chmodSync(join(credHome, '.credentials.yaml'), 0o644)
+      const tightened = applyDesiredState({ ...base, credentials: { GOOD_KEY: 'sk-good', EMPTY_KEY: '' } }, { dshHome: credHome, targetProfile: 'desktop', policyPluginAvailable: true })
+      assert.equal(tightened.changed, true, 'widened .credentials.yaml permissions must be tightened back to 0o600')
+      assert.equal(statSync(join(credHome, '.credentials.yaml')).mode & 0o777, 0o600)
+    }
+    applyDesiredState({ ...base, revision: 2, credentials: { GOOD_KEY: '' } }, { dshHome: credHome, targetProfile: 'desktop', policyPluginAvailable: true })
+    assert.doesNotMatch(read(credHome, '.credentials.yaml'), /GOOD_KEY/, 'clearing a managed credential to empty string removes it from .credentials.yaml')
+
+    // 3b. writeAtomic refuses directory targets on POSIX without moving the directory or leaving temp/backup files.
+    const atomicDirTarget = join(credHome, 'dir-conflict')
+    mkdirSync(atomicDirTarget, { recursive: true })
+    assert.throws(() => writeAtomic(atomicDirTarget, 'hello\n'))
+    assert.equal(lstatSync(atomicDirTarget).isDirectory(), true, 'directory target must remain untouched after writeAtomic failure')
+    assert.deepEqual(
+      readdirSync(credHome).filter((name) => name.includes('.managed.tmp') || name.includes('.managed.bak')),
+      [],
+      'failed writeAtomic must not leave staging or backup artifacts behind',
+    )
+
+    // 4. Builtin plugin absolute-path - insert: deduplication (requires package.json and ignores policy: manual) and real Cordis applyEntryPatches verification.
+    const builtinHome = home()
+    const builtinClientHome = join(work, 'builtin-client-home')
+    const builtinOverlay = join(builtinHome, 'single-locked.patch.yml')
+    const builtinState = {
+      ...state,
+      knowledge: {
+        serverUrl: 'https://server.acme.example',
+        credential: 'DSMATRIX_KB_TOKEN',
+        spaces: [{ id: 'sp1', slug: 'handbook', name: 'Handbook', role: 'read' }],
+      },
+      credentials: { ...state.credentials, DSMATRIX_KB_TOKEN: 'kb-tok-1' },
+    }
+    const builtinRes = applyDesiredState(builtinState, {
+      dshHome: builtinHome,
+      targetProfile: 'headless',
+      clientHome: builtinClientHome,
+      lockedOverlayPath: builtinOverlay,
+      builtinPlugins: {
+        workbench: '/opt/dsmatrix/workbench-plugin/lib/index.js',
+        knowledge: '/opt/dsmatrix/knowledge-plugin/lib/index.js',
+        enterpriseHost: '/opt/dsmatrix/enterprise-host/lib/index.js',
+      },
+    })
+    assert.deepEqual(builtinRes.problems, [])
+    const singleOverlayRows = parseYaml(readFileSync(builtinOverlay, 'utf8'))
+    assert.ok(Array.isArray(singleOverlayRows))
+    const insertRow = singleOverlayRows.find((row) => Array.isArray(row?.insert))
+    assert.ok(insertRow, 'single locked overlay must contain builtin plugin - insert: row')
+    assert.deepEqual(
+      insertRow.insert.map((item) => item.id),
+      [WORKBENCH_PLUGIN_ID, KNOWLEDGE_PLUGIN_ID, ENTERPRISE_HOST_PLUGIN_ID],
+    )
+
+    const includeEntry = join(process.cwd(), 'upstream', 'deepseek-harness', 'packages', 'boot', 'app-boot', 'node_modules', '@deepseek-ai', 'cordis-plugin-include', 'lib', 'index.js')
+    assert.ok(existsSync(includeEntry), 'upstream cordis-plugin-include build artifact must exist for real Cordis verification')
+    const { applyEntryPatches } = await import(pathToFileURL(includeEntry).href)
+    const composed = applyEntryPatches([], singleOverlayRows)
+    const wb = composed.data.filter((row) => row.id === WORKBENCH_PLUGIN_ID)
+    const kb = composed.data.filter((row) => row.id === KNOWLEDGE_PLUGIN_ID)
+    const eh = composed.data.filter((row) => row.id === ENTERPRISE_HOST_PLUGIN_ID)
+    assert.equal(wb.length, 1, 'workbench must be inserted exactly once')
+    assert.equal(wb[0]?.config?.clientHome, builtinClientHome)
+    assert.equal(wb[0]?.config?.enterprise, true)
+    assert.equal(kb.length, 1, 'knowledge must be inserted exactly once')
+    assert.equal(kb[0]?.disabled, false)
+    assert.equal(eh.length, 1)
+
+    // policy: 'manual' and an empty package directory without package.json must NOT suppress builtin knowledge insert.
+    const marketKnowledgeDir = join(builtinHome, 'profiles', 'headless', 'node_modules', ...KNOWLEDGE_PACKAGE_NAME.split('/'))
+    mkdirSync(marketKnowledgeDir, { recursive: true })
+    applyDesiredState(
+      { ...builtinState, plugins: { required: [{ name: KNOWLEDGE_PACKAGE_NAME, spec: `${KNOWLEDGE_PACKAGE_NAME}@1.0.0`, policy: 'manual' }] } },
+      {
+        dshHome: builtinHome,
+        targetProfile: 'headless',
+        clientHome: builtinClientHome,
+        lockedOverlayPath: builtinOverlay,
+        builtinPlugins: {
+          workbench: '/opt/dsmatrix/workbench-plugin/lib/index.js',
+          knowledge: '/opt/dsmatrix/knowledge-plugin/lib/index.js',
+          enterpriseHost: '/opt/dsmatrix/enterprise-host/lib/index.js',
+        },
+      },
+    )
+    const manualOverlayRows = parseYaml(readFileSync(builtinOverlay, 'utf8'))
+    const manualInsert = manualOverlayRows.find((row) => Array.isArray(row?.insert))
+    assert.deepEqual(
+      manualInsert.insert.map((item) => item.id),
+      [WORKBENCH_PLUGIN_ID, KNOWLEDGE_PLUGIN_ID, ENTERPRISE_HOST_PLUGIN_ID],
+      'empty directory and policy: manual must not skip builtin knowledge insert',
+    )
+
+    // Once package.json exists in market knowledge package, builtin knowledge insert is deduplicated.
+    writeFileSync(join(marketKnowledgeDir, 'package.json'), JSON.stringify({ name: KNOWLEDGE_PACKAGE_NAME, version: '1.0.0' }))
+    applyDesiredState(builtinState, {
+      dshHome: builtinHome,
+      targetProfile: 'headless',
+      clientHome: builtinClientHome,
+      lockedOverlayPath: builtinOverlay,
+      builtinPlugins: {
+        workbench: '/opt/dsmatrix/workbench-plugin/lib/index.js',
+        knowledge: '/opt/dsmatrix/knowledge-plugin/lib/index.js',
+        enterpriseHost: '/opt/dsmatrix/enterprise-host/lib/index.js',
+      },
+    })
+    const dedupOverlayRows = parseYaml(readFileSync(builtinOverlay, 'utf8'))
+    const dedupInsert = dedupOverlayRows.find((row) => Array.isArray(row?.insert))
+    assert.deepEqual(
+      dedupInsert.insert.map((item) => item.id),
+      [WORKBENCH_PLUGIN_ID, ENTERPRISE_HOST_PLUGIN_ID],
+      'installed market knowledge package with package.json must deduplicate builtin knowledge insert',
+    )
+
+    // 4b. controller.launchRequest() passes clientHome into ManagedBootRequest.
+    const launchClientHome = join(work, 'launch-client-home')
+    const launchManagedDir = join(work, 'launch-managed-dir')
+    mkdirSync(launchClientHome, { recursive: true })
+    mkdirSync(launchManagedDir, { recursive: true })
+    writeFileSync(join(launchManagedDir, 'managed.json'), JSON.stringify(base))
+    const launchCtrl = createEnterpriseController({
+      clientHome: launchClientHome,
+      managedDir: launchManagedDir,
+      clientVersion: '2.2.0',
+      chinese: () => false,
+      policyPluginAvailable: () => true,
+      secrets: () => PLAIN_CODEC,
+      openBrowser: async () => {},
+      runPluginCommand: async () => ({ ok: true }),
+      dshVersion: () => undefined,
+      log: () => {},
+    })
+    assert.deepEqual(await launchCtrl.prepare(false), { kind: 'ready' })
+    const launchReqJson = launchCtrl.launchRequest()
+    assert.ok(launchReqJson !== undefined, 'active file-mode controller must produce launchRequest')
+    assert.equal(JSON.parse(launchReqJson).clientHome, launchClientHome, 'launchRequest must include clientHome')
+    launchCtrl.stop()
+
+    // 5. Multi-profile plugin-sync uses --profile <targetProfile> across headless and web and isolates bucketed ledgers.
+    const syncHome = home()
+    for (const prof of ['headless', 'web']) {
+      mkdirSync(join(syncHome, 'profiles', prof), { recursive: true })
+      writeFileSync(
+        join(syncHome, 'profiles', prof, 'package.json'),
+        JSON.stringify({ name: `dsh-profile-${prof}`, dependencies: {}, dsh: { profile: { bundles: [] } } }, null, 2),
+      )
+    }
+    const invokedArgs = []
+    const makeFakeRunner = (profile) => async (args) => {
+      invokedArgs.push(args)
+      const manifestFile = join(syncHome, 'profiles', profile, 'package.json')
+      const m = JSON.parse(readFileSync(manifestFile, 'utf8'))
+      if (args.includes('add')) {
+        const spec = args[args.indexOf('add') + 1]
+        const name = spec.split('@')[0]
+        m.dependencies[name] = '1.0.0'
+        if (!m.dsh.profile.bundles.includes(name)) m.dsh.profile.bundles.push(name)
+        writeFileSync(manifestFile, JSON.stringify(m, null, 2))
+        mkdirSync(join(syncHome, 'profiles', profile, 'node_modules', name), { recursive: true })
+        writeFileSync(join(syncHome, 'profiles', profile, 'node_modules', name, 'package.json'), JSON.stringify({ name, version: '1.0.0' }))
+      } else if (args.includes('remove')) {
+        const name = args[args.indexOf('remove') + 1]
+        Reflect.deleteProperty(m.dependencies, name)
+        m.dsh.profile.bundles = m.dsh.profile.bundles.filter((b) => b !== name)
+        writeFileSync(manifestFile, JSON.stringify(m, null, 2))
+        rmSync(join(syncHome, 'profiles', profile, 'node_modules', name), { recursive: true, force: true })
+      }
+      return { ok: true, output: '' }
+    }
+    const headlessSyncProblems = await syncManagedPlugins(
+      { ...base, plugins: { required: [{ name: 'pkg-h', spec: 'pkg-h@1.0.0' }] } },
+      syncHome,
+      makeFakeRunner('headless'),
+      { targetProfile: 'headless' },
+    )
+    const webSyncProblems = await syncManagedPlugins(
+      { ...base, plugins: { required: [{ name: 'pkg-w', spec: 'pkg-w@1.0.0' }] } },
+      syncHome,
+      makeFakeRunner('web'),
+      { targetProfile: 'web' },
+    )
+    assert.deepEqual(headlessSyncProblems, [])
+    assert.deepEqual(webSyncProblems, [])
+    assert.deepEqual(invokedArgs, [
+      ['plugin', '--profile', 'headless', 'add', 'pkg-h@1.0.0'],
+      ['plugin', '--profile', 'web', 'add', 'pkg-w@1.0.0'],
+    ])
+    assert.deepEqual(readManagedRequiredPlugins(syncHome, 'headless'), ['pkg-h'])
+    assert.deepEqual(readManagedRequiredPlugins(syncHome, 'web'), ['pkg-w'])
+    assert.deepEqual(readManagedRequiredPlugins(syncHome, 'desktop'), [])
+    assert.deepEqual([...readLocalInstalledPlugins(syncHome, 'headless').keys()], ['pkg-h'])
+    assert.deepEqual([...readLocalInstalledPlugins(syncHome, 'web').keys()], ['pkg-w'])
+    assert.equal(planPluginSync({ ...base, plugins: { required: [{ name: 'pkg-h', spec: 'pkg-h@1.0.0' }] } }, syncHome, 'headless').install.length, 0)
+
+    const removeHeadlessProblems = await removeManagedPlugins(syncHome, makeFakeRunner('headless'), { targetProfile: 'headless' })
+    assert.deepEqual(removeHeadlessProblems, [])
+    assert.deepEqual(readManagedRequiredPlugins(syncHome, 'headless'), [])
+    assert.deepEqual(readManagedRequiredPlugins(syncHome, 'web'), ['pkg-w'], 'removing headless plugins must keep web plugins intact')
+
+    console.log('✓ Phase 0.1 @dsmatrix/runtime-reconciler multi-profile suite verified')
   })
 
 })

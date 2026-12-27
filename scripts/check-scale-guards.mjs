@@ -21,7 +21,7 @@ import { createSealer } from '../apps/server/src/crypto.ts'
 import { migrate } from '../apps/server/src/migrations.ts'
 import { pruneStaleTempFiles } from '../apps/server/src/retention.ts'
 import { createStore } from '../apps/server/src/store.ts'
-import { applyDesiredState } from '../src/pro/enterprise/reconcile.ts'
+import { applyDesiredState } from '@dsmatrix/runtime-reconciler'
 import { createGuard, applyEnterprisePolicy } from '../src/pro/enterprise/policy-plugin.ts'
 import { readEnterpriseCaPemFile } from '../src/pro/enterprise/tls-ca.ts'
 import { PLAIN_CODEC, ServerSession } from '../src/pro/enterprise/server-session.ts'
@@ -30,9 +30,9 @@ Object.defineProperty(globalThis, 'localStorage', { value: { getItem: () => 'zh'
 Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' } })
 Object.defineProperty(globalThis, 'document', { value: { documentElement: {}, cookie: '' } })
 
-const { parseMarkdownInline } = await import('../apps/console/markdown.js')
-const { parsePastedConfig } = await import('../apps/console/paste.js')
-const { parseMcpJson } = await import('../apps/console/mcp-json.js')
+const { parseMarkdownInline } = await import('../apps/console/src/markdown.ts')
+const { parsePastedConfig } = await import('../apps/console/src/paste.ts')
+const { parseMcpJson } = await import('../apps/console/src/mcp-json.ts')
 
 const secret = 'scale-guard-test-secret-must-be-long-enough-123456'
 const bootstrapToken = 'scale-guard-bootstrap-token-1234567890'

@@ -8,6 +8,11 @@
 !LICENSE.zh.md
 !packages/protocol
 !packages/security-policy
+!packages/runtime-reconciler/package.json
+!packages/knowledge-plugin/package.json
 !apps/server
 !apps/console
+!scripts/build-console.mjs
+apps/console/dist
+apps/console/.dist-*
 **/node_modules

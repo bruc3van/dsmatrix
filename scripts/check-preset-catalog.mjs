@@ -18,7 +18,7 @@ import { openDb } from '../apps/server/src/db.ts'
 import {
   PRESET_SKILLS, PRESET_SKILLS_BY_ID, PRESET_SKILLS_CATALOG_VERSION,
 } from '../apps/server/src/preset-skills-catalog.ts'
-import { SCENE_CATEGORIES, SCENE_PACKS, buildPackSpec } from '../apps/console/scene-packs.js'
+import { SCENE_CATEGORIES, SCENE_PACKS, buildPackSpec } from '../apps/console/src/scene-packs.ts'
 
 const ALLOWED_LICENSES = new Set(['MIT', 'Apache-2.0'])
 const ALLOWED_SOURCES = new Set(['lark-official', 'dingtalk-official', 'wecom-official', 'skills-sh'])

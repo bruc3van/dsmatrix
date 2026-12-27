@@ -101,6 +101,7 @@
   ],
   "ignorePatterns": [
     "dist/**",
+    "apps/console/dist/**",
     ".build/**",
     "node_modules/**",
     "shots/**",

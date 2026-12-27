@@ -9,14 +9,19 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import {
+  buildBuiltinPluginInsertRow,
+  DESKTOP_PROFILE,
+  KNOWLEDGE_PACKAGE_NAME,
+  KNOWLEDGE_PLUGIN_ID,
+  WORKBENCH_PLUGIN_ID,
+} from '@dsmatrix/runtime-reconciler'
 import { dump } from 'js-yaml'
 import { readLocalSecurityGuardrails } from '../workbench-plugin/host/security/policy-store.ts'
 import { writeRuntimeNetworkOverlayPatch, type buildPluginManagerOverlayConfig } from './network/index.ts'
 import { writeAtomicFile } from './atomic-file.ts'
 
-export const WORKBENCH_PLUGIN_ID = 'dsmatrix-workbench'
-export const KNOWLEDGE_PLUGIN_ID = 'dsmatrix-knowledge'
-export const KNOWLEDGE_PACKAGE_NAME = '@dsmatrix/plugin-knowledge'
+export { WORKBENCH_PLUGIN_ID, KNOWLEDGE_PLUGIN_ID, KNOWLEDGE_PACKAGE_NAME }
 
 export interface DesktopPluginsOverlayInput {
   readonly clientHome: string
@@ -45,22 +50,19 @@ export function localSecurityDisableNodeApi(clientHome: string): boolean {
 /** Write or remove `desktop-plugins-overlay.patch.yml` without touching network or enterprise overlays. */
 export function syncDesktopPluginsOverlay(input: DesktopPluginsOverlayInput): string | undefined {
   const pluginsOverlayPath = join(input.clientHome, 'desktop-plugins-overlay.patch.yml')
-  const insertEntries: Array<Record<string, unknown>> = []
-  if (input.workbenchPluginEntry !== undefined) {
-    insertEntries.push({
-      id: WORKBENCH_PLUGIN_ID,
-      name: input.workbenchPluginEntry.replaceAll('\\', '/'),
-      config: { clientHome: input.clientHome, enterprise: input.enterpriseActive },
-    })
-  }
-  const hasInstalledMarketKnowledge = existsSync(join(input.dshHome, 'node_modules', ...KNOWLEDGE_PACKAGE_NAME.split('/')))
-    || existsSync(join(input.profileDir, 'node_modules', ...KNOWLEDGE_PACKAGE_NAME.split('/')))
-  const marketKnowledgeRequired = hasInstalledMarketKnowledge
-    || (input.enterpriseActive && input.requiredPluginNames.includes(KNOWLEDGE_PACKAGE_NAME))
-  if (input.knowledgePluginEntry !== undefined && !marketKnowledgeRequired) {
-    insertEntries.push({ id: KNOWLEDGE_PLUGIN_ID, name: input.knowledgePluginEntry.replaceAll('\\', '/'), disabled: true })
-  }
-  const pluginOverlayRows: unknown[] = insertEntries.length > 0 ? [{ insert: insertEntries }] : []
+  const insertRow = buildBuiltinPluginInsertRow({
+    dshHome: input.dshHome,
+    targetProfile: DESKTOP_PROFILE,
+    profileDir: input.profileDir,
+    clientHome: input.clientHome,
+    enterpriseActive: input.enterpriseActive,
+    requiredPluginNames: input.requiredPluginNames,
+    builtinPlugins: {
+      workbench: input.workbenchPluginEntry,
+      knowledge: input.knowledgePluginEntry,
+    },
+  })
+  const pluginOverlayRows: unknown[] = insertRow !== undefined ? [insertRow] : []
   if (!input.enterpriseActive && localSecurityDisableNodeApi(input.clientHome)) {
     pluginOverlayRows.push({ id: 'ptc-runtime', disabled: false, config: { disableNodeApi: true } })
   }

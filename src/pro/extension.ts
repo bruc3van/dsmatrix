@@ -75,8 +75,8 @@ import {
   writeDesktopPluginPolicyFile,
 } from './enterprise/plugin-policy-cache.ts'
 import {
-  applyDesiredState, cleanupPendingKnowledgeWipe, readManagedRequiredPlugins,
-} from './enterprise/reconcile.ts'
+  applyDesiredState, cleanupPendingKnowledgeWipe, DESKTOP_PROFILE, profileDir as resolveProfileDir, readManagedRequiredPlugins,
+} from '@dsmatrix/runtime-reconciler'
 import {
   buildNodeCaEnv,
   normalizeTlsHost,
@@ -1705,7 +1705,7 @@ export function createProExtension(): ProExtensionHooks {
 
   const disableThirdPartyPluginsSafely = (): void => {
     const dshHome = activeDshHome ?? computeEffectiveDshHome()
-    const patchPath = join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml')
+    const patchPath = join(resolveProfileDir(dshHome, DESKTOP_PROFILE), 'cordis.patch.yml')
     if (existsSync(patchPath)) {
       const backupPath = `${patchPath}.backup-${String(Date.now())}`
       renameSync(patchPath, backupPath)
@@ -1717,6 +1717,8 @@ export function createProExtension(): ProExtensionHooks {
       if (cached !== undefined) {
         applyDesiredState(cached, {
           dshHome,
+          targetProfile: DESKTOP_PROFILE,
+          clientHome,
           lockedOverlayPath: enterprise.lockedOverlayPath(),
           skillBlobsDir: enterprise.skillBlobsDir(),
           policyPluginAvailable: workbenchPluginEntry !== undefined,
@@ -2581,7 +2583,7 @@ export function createProExtension(): ProExtensionHooks {
       const state = managed ? enterprise.currentDesiredState() : null
       if (prepared && ready && state !== undefined) {
         showBootSplash(isChineseLocale() ? '正在重新安装插件…' : 'Reinstalling plugins…')
-        const profileDir = join(options.dshHome, 'profiles', 'desktop')
+        const profileDir = resolveProfileDir(options.dshHome, DESKTOP_PROFILE)
         const overlay = buildPluginManagerOverlayConfig({
           enterpriseActive: managed,
           chinese: isChineseLocale(),
@@ -2639,7 +2641,7 @@ export function createProExtension(): ProExtensionHooks {
       diagnosticsRecorder.noteHostSpawn()
       const settings = settingsStore.loadSettings()
       const dshHome = activeDshHome ?? computeEffectiveDshHome()
-      const profileDir = join(dshHome, 'profiles', 'desktop')
+      const profileDir = resolveProfileDir(dshHome, DESKTOP_PROFILE)
       const networkConfig = buildPluginManagerOverlayConfig({
         enterpriseActive: enterprise.active(),
         chinese: isChineseLocale(),
@@ -2738,7 +2740,9 @@ export function createProExtension(): ProExtensionHooks {
         dshHome,
         profileDir,
         enterpriseActive: enterprise.active(),
-        requiredPluginNames: (enterprise.currentDesiredState()?.plugins?.required ?? []).map(p => p.name),
+        requiredPluginNames: (enterprise.currentDesiredState()?.plugins?.required ?? [])
+          .filter(p => p.policy !== 'manual')
+          .map(p => p.name),
         lockedOverlayPath: enterprise.lockedOverlayPath(),
         bundledOverlayFile,
         workbenchPluginEntry,
@@ -2891,7 +2895,7 @@ export function createProExtension(): ProExtensionHooks {
       const cached = enterprise.currentDesiredState()
       const managedBundles = [
         ...new Set([
-          ...readManagedRequiredPlugins(dshHome),
+          ...readManagedRequiredPlugins(dshHome, DESKTOP_PROFILE),
           ...(cached?.plugins?.required?.map((plugin) => plugin.name) ?? []),
           ...((cached?.plugins?.indexes?.length ?? 0) > 0 ? [PLUGIN_MARKET_BUNDLE] : []),
         ]),
@@ -2903,6 +2907,8 @@ export function createProExtension(): ProExtensionHooks {
           if (cached !== undefined) {
             applyDesiredState(cached, {
               dshHome,
+              targetProfile: DESKTOP_PROFILE,
+              clientHome,
               lockedOverlayPath: enterprise.lockedOverlayPath(),
               skillBlobsDir: enterprise.skillBlobsDir(),
               policyPluginAvailable: workbenchPluginEntry !== undefined,

@@ -4,6 +4,8 @@ node_modules/
 .runtime/
 .runtime-archive/
 dist/
+apps/console/dist/
+apps/console/.dist-*
 release/
 /shots/
 /output/

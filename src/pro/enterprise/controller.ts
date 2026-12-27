@@ -35,23 +35,29 @@ import {
   formatErrorDetail,
   isServerCacheUsableOffline,
 } from './offline-policy.ts'
-import { createPluginRetryScheduler, pluginPolicyFingerprint } from './plugin-scheduler.ts'
 import {
+  applyDesiredState,
+  cleanupPendingKnowledgeWipe,
+  DENIAL_LOG_FILE,
+  DESKTOP_PROFILE,
   installSinglePlugin,
   isPluginPolicySatisfied,
+  KNOWLEDGE_WIPE_PENDING_FILE,
+  LOCKED_OVERLAY_FILENAME,
   planPluginSync,
   pluginRegistries,
   readLocalInstalledPlugins,
+  readManagedSeededPlugins,
   redactMarketTokens,
+  removeManagedConfiguration,
   removeManagedPlugins,
   removeSinglePlugin,
   syncManagedPluginsDetailed,
   type PluginCommandRunner,
   type PluginSyncFailure,
   type PluginSyncReport,
-} from './plugin-sync.ts'
-import { DESKTOP_PROFILE } from './profile-name.ts'
-import { applyDesiredState, cleanupPendingKnowledgeWipe, DENIAL_LOG_FILE, KNOWLEDGE_WIPE_PENDING_FILE, LOCKED_OVERLAY_FILENAME, readManagedSeededPlugins, removeManagedConfiguration } from './reconcile.ts'
+} from '@dsmatrix/runtime-reconciler'
+import { createPluginRetryScheduler, pluginPolicyFingerprint } from './plugin-scheduler.ts'
 import { discoverServer, LOCAL_SESSION_FILE, ServerSession, SessionError, type SecretCodec } from './server-session.ts'
 import { createWatchLoopRunner } from './watch-loop.ts'
 import {
@@ -769,11 +775,12 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       }
       const cached = readCache()
       const pluginProblems = await removeManagedPlugins(dshHome(), options.runPluginCommand, {
+        targetProfile: DESKTOP_PROFILE,
         chinese: options.chinese,
         registries: cached === undefined ? [] : pluginRegistries(cached.state),
       }).catch((error: unknown) => [errorDetail(error)])
       for (const problem of pluginProblems) options.log('[enterprise] ' + problem)
-      removeManagedConfiguration({ dshHome: dshHome(), lockedOverlayPath: lockedOverlayFile })
+      removeManagedConfiguration({ dshHome: dshHome(), targetProfile: DESKTOP_PROFILE, lockedOverlayPath: lockedOverlayFile })
       rmSync(join(dshHome(), DENIAL_LOG_FILE), { force: true })
       rmSync(join(dshHome(), DENIAL_LOG_FILE + '.sending'), { force: true })
       rmSync(statePath, { force: true })
@@ -1043,6 +1050,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     const policyPluginAvailable = options.policyPluginAvailable()
     const request: ManagedBootRequest = {
       home: dshHome(),
+      clientHome: options.clientHome,
       statePath,
       lockedOverlayPath: lockedOverlayFile,
       ...source.kind === 'server' && { serverUrl: source.enrollment.server },
@@ -1104,6 +1112,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   function applyLocalFiles(state: DesiredState) {
     return applyDesiredState(state, {
       dshHome: dshHome(),
+      targetProfile: DESKTOP_PROFILE,
       clientHome: options.clientHome,
       lockedOverlayPath: lockedOverlayFile,
       skillBlobsDir,
@@ -1256,7 +1265,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       : undefined
     beforeLaunchPluginSnapshot = undefined
     const now = Date.now()
-    const plan = planPluginSync(state, dshHome())
+    const plan = planPluginSync(state, dshHome(), DESKTOP_PROFILE)
     let combinedFailures: PluginSyncFailure[]
     if (consumedLaunchSnapshot !== undefined) {
       combinedFailures = recordPluginSyncOutcome(plan, consumedLaunchSnapshot.failures, now)
@@ -1272,6 +1281,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         ? await resolveHostedPluginRegistries(state)
         : new Map<string, string>()
       const reportResult = await syncManagedPluginsDetailed(state, dshHome(), options.runPluginCommand, {
+        targetProfile: DESKTOP_PROFILE,
         chinese: options.chinese,
         registries: pluginRegistries(state),
         ...(hostedMap.size > 0
@@ -1294,7 +1304,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     }
     if (stopped) return 'unavailable'
     const failedNames = new Set(combinedFailures.map(f => f.name).filter(Boolean))
-    const installedAfterSync = readLocalInstalledPlugins(dshHome())
+    const installedAfterSync = readLocalInstalledPlugins(dshHome(), DESKTOP_PROFILE)
     const requiredPolicies = new Map((state.plugins?.required ?? []).map(p => [p.name, p]))
     for (const errName of [...manualPluginErrors.keys()]) {
       if (failedNames.has(errName)) {
@@ -1333,7 +1343,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       const now = Date.now()
       const hasManifest = existsSync(join(dshHome(), 'profiles', DESKTOP_PROFILE, 'package.json'))
       if (hasManifest) {
-        const plan = planPluginSync(state, dshHome())
+        const plan = planPluginSync(state, dshHome(), DESKTOP_PROFILE)
         pruneStalePluginRetries(plan, forcePluginSync)
         const hasRunnablePluginWork = plan.install.some(item => !isRetryBlocked('install', item.name, item.spec, now))
           || plan.remove.some(name => !isRetryBlocked('remove', name, name, now))
@@ -1589,7 +1599,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     if (!active()) return
     const cached = readCache()
     if (cached === undefined || !existsSync(join(dshHome(), 'profiles', DESKTOP_PROFILE, 'package.json'))) return
-    const plan = planPluginSync(cached.state, dshHome())
+    const plan = planPluginSync(cached.state, dshHome(), DESKTOP_PROFILE)
     if (plan.install.length === 0 && plan.remove.length === 0) return
     onProgress(plan.install.length > 0
       ? zh('正在安装组织要求的插件…', 'Installing plugins your organisation requires…')
@@ -1598,6 +1608,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       ? await resolveHostedPluginRegistries(cached.state)
       : new Map<string, string>()
     const reportResult = await syncManagedPluginsDetailed(cached.state, dshHome(), options.runPluginCommand, {
+      targetProfile: DESKTOP_PROFILE,
       chinese: options.chinese,
       registries: pluginRegistries(cached.state),
       ...(hostedMap.size > 0
@@ -2108,8 +2119,8 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   }
 
   function decorateCompanyPlugins(items: readonly CompanyPluginItem[]): CompanyPluginView[] {
-    const installedMap = readLocalInstalledPlugins(dshHome())
-    const seededSet = new Set(readManagedSeededPlugins(dshHome()))
+    const installedMap = readLocalInstalledPlugins(dshHome(), DESKTOP_PROFILE)
+    const seededSet = new Set(readManagedSeededPlugins(dshHome(), DESKTOP_PROFILE))
     const state = readCache()?.state
     const failureByName = new Map(lastPluginFailures.filter(f => f.name !== '').map(f => [f.name, f]))
     return items.map((item) => {
@@ -2208,7 +2219,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       ? undefined
       : state?.plugins?.required?.find(req => req.name === item.name)
     const effectiveSpec = signedReq?.spec ?? item.spec
-    const enforced = isEnforcedPluginItem(item, new Set(readManagedSeededPlugins(dshHome())))
+    const enforced = isEnforcedPluginItem(item, new Set(readManagedSeededPlugins(dshHome(), DESKTOP_PROFILE)))
     const res = await installSinglePlugin(
       {
         name: item.name,
@@ -2219,6 +2230,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       dshHome(),
       options.runPluginCommand,
       {
+        targetProfile: DESKTOP_PROFILE,
         chinese: options.chinese,
         registries: allowedRegistriesForItem(item, state),
       },
@@ -2306,6 +2318,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         return { ok: false, error: lockedError }
       }
       const res = await removeSinglePlugin(name, dshHome(), options.runPluginCommand, {
+        targetProfile: DESKTOP_PROFILE,
         chinese: options.chinese,
         registries: state === undefined ? [] : pluginRegistries(state),
       })

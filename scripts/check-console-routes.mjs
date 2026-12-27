@@ -1,5 +1,5 @@
 /**
- * End-to-end browser route smoke test across all 18 console page modules (`apps/console/page-*.js`):
+ * End-to-end browser route smoke test across all 18 console page modules (`apps/console/src/page-*.ts`):
  * - Seeds realistic tenant fixtures under "迪思矩阵科技有限公司" (department, member, profile, skill,
  *   MCP service, knowledge space) on a real SQLite server with direct gateway enabled.
  * - Traverses every top-level and detail hash route in Chinese (`zh`), verifying headings,
@@ -167,11 +167,11 @@ describe('console full-route browser smoke (18 page modules)', () => {
         if (extraCheck) await extraCheck()
       }
 
-      // 1. page-overview.js
+      // 1. page-overview.ts
       await navigateAndVerify('#/overview', '概览')
       await assertPersistentShellIntact('#/overview')
 
-      // 2. page-profiles.js (list + detail)
+      // 2. page-profiles.ts (list + detail)
       await navigateAndVerify('#/profiles', '场景包', async () => {
         await page.getByText('研发标准场景包', { exact: true }).waitFor()
       })
@@ -179,25 +179,25 @@ describe('console full-route browser smoke (18 page modules)', () => {
       await navigateAndVerify(`#/profiles/${profileId}`, '研发标准场景包')
       await assertPersistentShellIntact('#/profiles/:id')
 
-      // 3. page-scene-packs.js
+      // 3. page-scene-packs.ts
       await navigateAndVerify('#/profiles/templates', '场景模板')
 
-      // 4. page-models.js
+      // 4. page-models.ts
       await navigateAndVerify('#/models', '模型与网关')
       await assertPersistentShellIntact('#/models')
 
-      // 5. page-skills.js (list + detail)
+      // 5. page-skills.ts (list + detail)
       await navigateAndVerify('#/skills', '能力中心', async () => {
         await page.getByText('企业编码规范指南', { exact: true }).waitFor()
       })
       await navigateAndVerify('#/skills/corp-coding-guide', '企业编码规范指南')
 
-      // 6. page-mcps.js
+      // 6. page-mcps.ts
       await navigateAndVerify('#/mcps', '能力中心', async () => {
         await page.getByText('企业知识检索服务', { exact: true }).waitFor()
       })
 
-      // 7. page-market.js (approved, blocked, sources, settings)
+      // 7. page-market.ts (approved, blocked, sources, settings)
       await navigateAndVerify('#/market', '能力中心', async () => {
         await page.locator('.tabs a.active[href="#/market"]').waitFor()
         await page.getByRole('group', { name: '插件状态筛选', exact: true }).getByRole('button', { name: /已上架/, pressed: true }).waitFor()
@@ -216,7 +216,7 @@ describe('console full-route browser smoke (18 page modules)', () => {
         await page.getByRole('button', { name: '保存设置', exact: true }).waitFor()
       })
 
-      // 8. page-knowledge.js (list + detail)
+      // 8. page-knowledge.ts (list + detail)
       await navigateAndVerify('#/knowledge', '知识库', async () => {
         await page.getByText('技术架构知识库', { exact: true }).waitFor()
       })
@@ -229,35 +229,35 @@ describe('console full-route browser smoke (18 page modules)', () => {
         if (navEl) navEl.scrollTop = 0
       })
 
-      // 9. page-members.js (list + detail)
+      // 9. page-members.ts (list + detail)
       await navigateAndVerify('#/members', '成员与身份', async () => {
         await page.getByText('李明', { exact: true }).waitFor()
       })
       await navigateAndVerify(`#/members/${memberId}`, '李明')
 
-      // 10. page-identity.js
+      // 10. page-identity.ts
       await navigateAndVerify('#/identity', '成员与身份', async () => {
         await page.locator('.tabs a.active[href="#/identity"]').waitFor()
         await page.getByText('当前生效的登录方式', { exact: true }).waitFor()
       })
 
-      // 11. page-devices.js
+      // 11. page-devices.ts
       await navigateAndVerify('#/devices', '设备与分发', async () => {
         await page.locator('.tabs a.active[href="#/devices"]').waitFor()
         await page.getByText('暂无已接入设备', { exact: true }).waitFor()
       })
 
-      // 12. page-settings.js (#/distribution)
+      // 12. page-settings.ts (#/distribution)
       await navigateAndVerify('#/distribution', '设备与分发', async () => {
         await page.getByText('加入地址', { exact: true }).waitFor()
       })
 
-      // 13. page-updates.js
+      // 13. page-updates.ts
       await navigateAndVerify('#/updates', '设备与分发', async () => {
         await page.getByText('服务端托管客户端版本', { exact: true }).waitFor()
       })
 
-      // 14. page-security.js (all 4 tabs)
+      // 14. page-security.ts (all 4 tabs)
       await navigateAndVerify('#/security', '安全防护', async () => {
         await page.locator('.tabs a.active[href="#/security"]').waitFor()
         await page.getByText('近 7 天无敏感信息命中', { exact: true }).waitFor()
@@ -275,7 +275,7 @@ describe('console full-route browser smoke (18 page modules)', () => {
         await page.getByText('单人同时在线设备上限', { exact: true }).waitFor()
       })
 
-      // 15. page-usage.js (LLM & MCP usage)
+      // 15. page-usage.ts (LLM & MCP usage)
       await navigateAndVerify('#/usage', '用量与额度', async () => {
         await page.locator('.tabs a.active[href="#/usage"]').waitFor()
         await page.getByText('暂无请求记录', { exact: true }).waitFor()
@@ -285,19 +285,19 @@ describe('console full-route browser smoke (18 page modules)', () => {
         await page.getByText('暂无 MCP 调用记录', { exact: true }).waitFor()
       })
 
-      // 16. page-quotas.js
+      // 16. page-quotas.ts
       await navigateAndVerify('#/quotas', '用量与额度', async () => {
         await page.locator('.tabs a.active[href="#/quotas"]').waitFor()
         await page.getByText('推荐起步配置', { exact: true }).waitFor()
       })
 
-      // 17. page-audit.js (including real browser hash-chain verification)
+      // 17. page-audit.ts (including real browser hash-chain verification)
       await navigateAndVerify('#/audit', '审计日志', async () => {
         await page.getByRole('button', { name: '校验日志完整性', exact: true }).click()
         await page.getByText(/校验通过：共 \d+ 条记录，链路完整/u).waitFor()
       })
 
-      // 18. page-branding.js
+      // 18. page-branding.ts
       await navigateAndVerify('#/branding', '品牌与个性化', async () => {
         await page.getByText('客户端品牌白标', { exact: true }).waitFor()
       })

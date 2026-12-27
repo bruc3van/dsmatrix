@@ -11,6 +11,7 @@ const EXCLUDED_PREFIXES = [
   '.build/',
   'node_modules/',
   'shots/',
+  'apps/console/dist/',
   'apps/server/office-skills/',
   'apps/server/preset-skills/',
 ]

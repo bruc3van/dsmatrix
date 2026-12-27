@@ -160,8 +160,8 @@ export function assertDistributionContract() {
     if (consolePkg.type !== 'module') {
       failures.push('apps/console/package.json type: ' + String(consolePkg.type))
     }
-    if (consolePkg.scripts?.build !== undefined) {
-      failures.push('apps/console/package.json must not have a build script')
+    if (consolePkg.scripts?.build !== 'node ../../scripts/build-console.mjs') {
+      failures.push('apps/console/package.json scripts.build must be "node ../../scripts/build-console.mjs"')
     }
     if (consolePkg.version !== serverPkg.version) {
       failures.push('apps/console/package.json version ' + String(consolePkg.version)

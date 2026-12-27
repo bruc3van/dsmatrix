@@ -1,4 +1,6 @@
 /** Entry point: `node src/main.ts` (Node 24 runs the TypeScript sources directly). */
+import { existsSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { createApp, SERVER_VERSION } from './app.ts'
 import { loadConfig } from './config.ts'
 import { createSealer } from './crypto.ts'
@@ -35,6 +37,10 @@ if (process.argv[2] === 'recover-admin') {
     .join(', ') || 'none'
   console.log('[server] DSMatrix management server v' + SERVER_VERSION + ' for "' + config.tenant.name + '" listening on ' + address + ' (public URL ' + config.publicUrl + ')')
   console.log('[server] Active sign-in methods: ' + methodDesc)
+  const resolvedConsoleDir = resolve(config.consoleDir ?? join(import.meta.dirname, '..', '..', 'console', 'dist'))
+  if (!existsSync(join(resolvedConsoleDir, 'index.html'))) {
+    console.warn('[server] Console bundle not found at ' + resolvedConsoleDir + '. Run `pnpm run build:console` before opening /console/.')
+  }
   if (config.devLogin) {
     console.warn('[server] DSMATRIX_DEV_LOGIN is on: anyone who can reach this server can sign in as any imported e-mail address.')
     if (signIn.hasFormal) {

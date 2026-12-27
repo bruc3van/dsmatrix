@@ -246,6 +246,58 @@ assert.deepEqual(
 )
 
 assert.deepEqual(
+  classifyChangedFiles(['scripts/build-console.mjs']),
+  {
+    docs_only: false,
+    run_server: true,
+    run_server_docker: true,
+    run_client_contracts: false,
+    run_upstream_lint: false,
+    run_desktop_package: false,
+    changed_count: 1,
+  },
+)
+
+assert.deepEqual(
+  classifyChangedFiles(['tsconfig.console.json']),
+  {
+    docs_only: false,
+    run_server: true,
+    run_server_docker: false,
+    run_client_contracts: false,
+    run_upstream_lint: false,
+    run_desktop_package: false,
+    changed_count: 1,
+  },
+)
+
+assert.deepEqual(
+  classifyChangedFiles(['apps/console/src/app.ts']),
+  {
+    docs_only: false,
+    run_server: true,
+    run_server_docker: true,
+    run_client_contracts: false,
+    run_upstream_lint: false,
+    run_desktop_package: false,
+    changed_count: 1,
+  },
+)
+
+assert.deepEqual(
+  classifyChangedFiles(['packages/runtime-reconciler/src/reconcile.ts']),
+  {
+    docs_only: false,
+    run_server: true,
+    run_server_docker: false,
+    run_client_contracts: true,
+    run_upstream_lint: false,
+    run_desktop_package: false,
+    changed_count: 1,
+  },
+)
+
+assert.deepEqual(
   classifyChangedFiles(['scripts/check-gateway-dlp.mjs', 'scripts/check-console-security.mjs', 'scripts/check-console-routes.mjs']),
   {
     docs_only: false,

@@ -20,6 +20,8 @@ const DOCS_FILES = new Set([
 export const SERVER_CONSOLE_ONLY_FILES = new Set([
   '.dockerignore',
   '.github/workflows/release-console.yml',
+  'tsconfig.console.json',
+  'scripts/build-console.mjs',
   'scripts/write-console-release-notes.mjs',
   'scripts/sync-preset-skills.mjs',
   'scripts/smoke-server-docker.mjs',
@@ -76,6 +78,7 @@ const SERVER_DOCKER_TRIGGER_FILES = new Set([
   'package.json',
   'pnpm-lock.yaml',
   'pnpm-workspace.yaml',
+  'scripts/build-console.mjs',
   'scripts/smoke-server-docker.mjs',
 ])
 

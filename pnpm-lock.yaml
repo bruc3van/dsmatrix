@@ -16,6 +16,9 @@ importers:
       '@dsmatrix/protocol':
         specifier: workspace:*
         version: link:packages/protocol
+      '@dsmatrix/runtime-reconciler':
+        specifier: workspace:*
+        version: link:packages/runtime-reconciler
       '@dsmatrix/security-policy':
         specifier: workspace:*
         version: link:packages/security-policy
@@ -53,7 +56,17 @@ importers:
         specifier: ^6.0.3
         version: 6.0.3
 
-  apps/console: {}
+  apps/console:
+    devDependencies:
+      '@dsmatrix/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      '@dsmatrix/security-policy':
+        specifier: workspace:*
+        version: link:../../packages/security-policy
+      esbuild:
+        specifier: ^0.25.0
+        version: 0.25.0
 
   apps/server:
     dependencies:
@@ -77,6 +90,18 @@ importers:
   packages/knowledge-plugin: {}
 
   packages/protocol: {}
+
+  packages/runtime-reconciler:
+    dependencies:
+      '@dsmatrix/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+      '@dsmatrix/security-policy':
+        specifier: workspace:*
+        version: link:../security-policy
+      js-yaml:
+        specifier: ^4.1.0
+        version: 4.3.2
 
   packages/security-policy: {}
 

@@ -1,39 +1,4 @@
 {
-  "apps/console/api.js": {
-    "20705249b59e9eebc90bd6b43339d40c627193fae1b7bae1cb033d1799e189d3": 1
-  },
-  "apps/console/app.js": {
-    "5f4c16ae4a61b0196d0ceaa046c0190b08335ff5e43f03c6212effdf0422b0b3": 1,
-    "76a37bc15167cb7b1d6a8fb1cd94759115f776dd15ee03cac56f133a3268922f": 1,
-    "e0d893a6e5dca68d592121527f75c44f4ef362ba5a6aa9437bf40608f6664494": 1,
-    "f7c791995d3ae56c33215b51b79d04b6dfe5e52ba1a95eff5a54fe908d369c84": 1
-  },
-  "apps/console/i18n.js": {
-    "34280c125489c7f9739ef86546b71696bd141b33e5d40605d7b6d433834643c4": 1,
-    "483d0a1c58b42d4716dddf2aa7a471fcd6424db2c928b89a0425f0ff15092b73": 1,
-    "d610d618c36e3ac276638a56f4f0ca54f9d796808a7943cd5a07c9c84c779ab0": 1
-  },
-  "apps/console/mcp-json.js": {
-    "bb63cf78b8a85f6f1babbd42cc87ada99fd2c4ba319a0298e50d8f1073dbd2c7": 1
-  },
-  "apps/console/page-profiles.js": {
-    "2a3a25689aba6912d7196c1dbda63e91eaad63a30af971ff89be20bd294ca3fe": 1,
-    "7d3383e59f760bbc0d073aa85ed95b637a75dae6cca3d4de64c24412511b8f05": 1,
-    "bf710a7f5ad3b34e0adfe88646cc86532e6bc36b7c6e83f9c5c80779495754ef": 1
-  },
-  "apps/console/page-quotas.js": {
-    "b05f2e4a76f401d4683df1152c91a2cf85861b8740b39eea48b59190eec756d8": 1
-  },
-  "apps/console/paste.js": {
-    "14d03d57810bf1a0e0bb1b777a7907420ee7d146d2fdd904ea77908c320f974f": 1,
-    "c22efec541030693fccbe876b1e95ae4a27a2408fdb3e8768cc8d39985384fc7": 1
-  },
-  "apps/console/presets.js": {
-    "eec7939eb593ed40b9576e9e707a8fc198c3078c6444f21be6a074de67d7f9ca": 1
-  },
-  "apps/console/ui.js": {
-    "76e4d763b00b065a19e087dde21efab0e1232f9299c6e57dff6f64d18b446948": 1
-  },
   "apps/server/src/app.ts": {
     "dbcd25de227c2350db8ae36ff66ed0b574b800a5cc9dca7011bb1d81e3c1c258": 1
   },
@@ -135,26 +100,11 @@
   "src/pro/enterprise/plugin-policy-cache.ts": {
     "44ae492072848385621b98e287e773dc1a234c52eafc79c46b0c6fcf4bf9d858": 1
   },
-  "src/pro/enterprise/plugin-sync.ts": {
-    "229c2fcdc77c9898fa48a946287ee98d114ae8f3b0139e9579ba85e09b1f2796": 1,
-    "7a81c97c27c058fc2fb702bedcdb30d53a8e52ace334cb7d7994f0466580aeae": 1,
-    "a373a72e8bbdc95b64ec0c9617a0fb821a0bb9deced3c54b4e3b6c8f89f5d980": 2,
-    "c56da1c0f2777447324b2d62e7bf6e40f33898b9e50554886cb9ee33b0e8263d": 1
-  },
   "src/pro/enterprise/policy-plugin.ts": {
     "37dcad88bfde00dd1a4cd371dbe4ded206806a66c8648a47dbd547c4f104a34b": 1,
     "925268b1439f0bd255eb7d0e60dcf8a5f844051ef39dfe4dbf68a89b08053471": 1,
     "bd7a7a4b750b7f65b4b732b35f76c4f0c67c2c3534a2019e8e37574a0c5076c2": 1,
     "d70a2a62010238cc2dd9dd804c72f249e933136fbffb70e85898d61a56d50487": 1
-  },
-  "src/pro/enterprise/reconcile.ts": {
-    "229c2fcdc77c9898fa48a946287ee98d114ae8f3b0139e9579ba85e09b1f2796": 1,
-    "2385490fd0ea9f66a812e61983f86a8ace31a70d31b4012f960533d0109774aa": 1,
-    "65f7379914c9d2570cd7e76c56a2630b2728d6b9b2460823c5c6843829a02b49": 1,
-    "7a81c97c27c058fc2fb702bedcdb30d53a8e52ace334cb7d7994f0466580aeae": 1,
-    "a373a72e8bbdc95b64ec0c9617a0fb821a0bb9deced3c54b4e3b6c8f89f5d980": 2,
-    "c56da1c0f2777447324b2d62e7bf6e40f33898b9e50554886cb9ee33b0e8263d": 1,
-    "c7db08918da53c8dcd89b3518a9ff4662bec8431c85e7ade6d6a402d794f2460": 1
   },
   "src/pro/enterprise/server-session.ts": {
     "bc671304b467091dd4e1db003ce6d6ec2c3cef15f48ffa1dc5b279866793d306": 1

@@ -18,5 +18,5 @@
     "noEmit": true
   },
   "include": ["src", "scripts", "packages/*/src", "apps/*/src"],
-  "exclude": ["src/workbench-plugin/client", "packages/knowledge-plugin/src/client"]
+  "exclude": ["src/workbench-plugin/client", "packages/knowledge-plugin/src/client", "apps/console/src"]
 }

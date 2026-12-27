@@ -4,5 +4,13 @@
   "description": "DSMatrix web management console for DeepSeek Harness (dsh): static SPA served by the management server",
   "private": true,
   "type": "module",
-  "license": "SEE LICENSE IN LICENSE"
+  "license": "SEE LICENSE IN LICENSE",
+  "scripts": {
+    "build": "node ../../scripts/build-console.mjs"
+  },
+  "devDependencies": {
+    "@dsmatrix/protocol": "workspace:*",
+    "@dsmatrix/security-policy": "workspace:*",
+    "esbuild": "^0.25.0"
+  }
 }
