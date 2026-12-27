@@ -52,8 +52,23 @@ export const REQUIRED_UPSTREAM_OUTPUTS = [
   'apps/desktop/lib/types/preload-app.js',
 ]
 
+function requiredHostNativeAddonPaths() {
+  if (process.platform === 'darwin') {
+    return [`native/system/packages/darwin-${process.arch}/bin/system.node`]
+  }
+  if (process.platform === 'linux') {
+    const report = process.report?.getReport?.()
+    const glibc = typeof report === 'object' && report !== null && report.header?.glibcVersionRuntime
+    const libc = glibc ? 'glibc' : 'musl'
+    return [`native/system/packages/linux-${process.arch}/bin/${libc}/system.node`]
+  }
+  return []
+}
+
 function findMissingOutputs() {
-  return REQUIRED_UPSTREAM_OUTPUTS.filter((relPath) => !existsSync(join(UPSTREAM_DIR, relPath)))
+  return [...REQUIRED_UPSTREAM_OUTPUTS, ...requiredHostNativeAddonPaths()].filter(
+    (relPath) => !existsSync(join(UPSTREAM_DIR, relPath)),
+  )
 }
 
 function assertRequiredOutputs(contextLabel) {
@@ -82,8 +97,9 @@ export function computeUpstreamHostStamp() {
     hasher.update(content)
   }
   return {
-    schema: 2,
+    schema: 3,
     platform: process.platform,
+    arch: process.arch,
     submoduleCommit: head.stdout.trim(),
     patchesSha256: hasher.digest('hex'),
   }
@@ -104,6 +120,7 @@ function stampsEqual(a, b) {
     b !== undefined &&
     a.schema === b.schema &&
     a.platform === b.platform &&
+    a.arch === b.arch &&
     a.submoduleCommit === b.submoduleCommit &&
     a.patchesSha256 === b.patchesSha256
   )
@@ -212,6 +229,7 @@ export function prepareUpstreamHost({ cacheArchive = false } = {}) {
   runCorepackPnpm(['--filter', '@deepseek-ai/dsh-typert-registry', 'run', 'bundle'])
   runCorepackPnpm(['--filter', '@deepseek-ai/dsh-api-gateway', 'run', 'bundle'])
   runCorepackPnpm(['run', 'build:lib:client'])
+  runCorepackPnpm(['run', 'build:native-system'])
   assertRequiredOutputs('cold-build')
 
   mkdirSync(CACHE_DIR, { recursive: true })
