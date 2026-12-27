@@ -19,6 +19,16 @@ import type {
   KnowledgeLibraryRef,
   ProfileSpec,
 } from '@dsmatrix/protocol/profile'
+import type {
+  OverlapPolicy,
+  RunnerStatus,
+  ScheduleKind,
+  TaskRunEventChannel,
+  TaskRunEventSeverity,
+  TaskRunPermissionMode,
+  TaskRunStatus,
+  TaskRunTriggerKind,
+} from '@dsmatrix/protocol/automation'
 import type { ToolCapability, ToolCapabilityDefinition } from '@dsmatrix/security-policy/catalog'
 import type { Child } from './ui.ts'
 
@@ -301,4 +311,140 @@ export interface IdentityHeaderRule {
   header: string
   value: string
   required?: boolean
+}
+
+export interface ServiceAccountRecord {
+  id: string
+  name: string
+  status: 'active' | 'disabled'
+  department_id: string | null
+  departmentName?: string | null
+  owner_user_id: string | null
+  ownerName?: string | null
+  jobCount?: number
+  attributes?: Record<string, string>
+  created_at: number
+}
+
+export interface RunnerRecord {
+  id: string
+  department_id: string | null
+  departmentName?: string | null
+  name: string
+  labels: string[]
+  max_concurrency: number
+  status: RunnerStatus
+  version: string | null
+  last_seen_at: number | null
+  created_at: number
+  revoked_at: number | null
+}
+
+export interface RunnerTokenRecord {
+  id: string
+  department_id: string | null
+  departmentName?: string | null
+  name: string
+  labels: string[]
+  max_uses: number | null
+  used_count: number
+  expires_at: number | null
+  created_at: number
+  revoked_at: number | null
+}
+
+export interface ScheduledJobRecord {
+  id: string
+  name: string
+  owner_user_id: string
+  ownerName?: string
+  prompt: string
+  schedule_kind: ScheduleKind
+  schedule_expr: string
+  time_zone: string
+  runnerLabels: string[]
+  allowedModels: string[] | null
+  default_model: string | null
+  allowedMcpIds: string[]
+  allowedSkillIds: string[] | null
+  allowedKbSpaceIds: string[]
+  kbPreloadFiles: boolean
+  security_profile: 'relaxed' | 'standard' | 'strict'
+  permission_mode: TaskRunPermissionMode
+  max_concurrency: number
+  overlap_policy: OverlapPolicy
+  max_attempts: number
+  timeout_seconds: number
+  archive_kb_space_id: string | null
+  archiveKbSpaceName?: string | null
+  archive_kb_prefix: string | null
+  enabled: boolean
+  next_run_at: number | null
+  last_run_at: number | null
+  last_run_status: TaskRunStatus | null
+  created_at: number
+}
+
+export interface TaskRunRecord {
+  id: string
+  job_id: string | null
+  jobName?: string | null
+  trigger_kind: TaskRunTriggerKind
+  triggered_by: string | null
+  user_id: string
+  userName?: string
+  runner_id: string | null
+  runnerName?: string | null
+  status: TaskRunStatus
+  attempt: number
+  max_attempts: number
+  dsh_session_id: string | null
+  exit_code: number | null
+  exit_signal: string | null
+  timedOut: boolean
+  cancelled: boolean
+  final_reason: string | null
+  error_summary: string | null
+  queued_at: number
+  started_at: number | null
+  finished_at: number | null
+  input_tokens: number
+  cache_read_tokens: number
+  output_tokens: number
+  cost_micros: number
+  mcp_calls: number
+  denial_count: number
+}
+
+export interface TaskRunEventRecord {
+  id: string
+  run_id: string
+  dsh_session_id: string
+  channel: TaskRunEventChannel
+  format_version: number
+  seq: number
+  event_type: string
+  severity: TaskRunEventSeverity
+  payload: unknown
+  occurred_at: number
+  received_at: number
+}
+
+export interface TaskRunArtifactRecord {
+  id: string
+  run_id: string
+  rel_path: string
+  sha256: string
+  sizeBytes: number
+  mime_type: string | null
+  kb_space_id: string | null
+  kb_document_id: string | null
+  created_at: number
+  downloadUrl: string
+}
+
+export interface TaskRunDetailResponse {
+  run: TaskRunRecord
+  events: TaskRunEventRecord[]
+  artifacts: TaskRunArtifactRecord[]
 }

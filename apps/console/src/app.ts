@@ -33,6 +33,10 @@ import * as mcps from './page-mcps.ts'
 import * as branding from './page-branding.ts'
 import * as knowledge from './page-knowledge.ts'
 import * as security from './page-security.ts'
+import * as serviceAccounts from './page-service-accounts.ts'
+import * as runners from './page-runners.ts'
+import * as schedules from './page-schedules.ts'
+import * as runs from './page-runs.ts'
 
 type ThemePreference = 'system' | 'light' | 'dark'
 
@@ -175,6 +179,15 @@ const NAV: readonly NavGroup[] = [
     ],
   },
   {
+    group: t('自动执行'),
+    items: [
+      { href: '#/service-accounts', label: t('服务账号'), icon: 'bot' },
+      { href: '#/runners', label: t('执行节点'), icon: 'terminal' },
+      { href: '#/schedules', label: t('定时任务'), icon: 'clock' },
+      { href: '#/runs', match: ['#/runs'], label: t('运行记录'), icon: 'play' },
+    ],
+  },
+  {
     group: t('安全与合规'),
     items: [
       { href: '#/security', label: t('安全防护'), icon: 'shield' },
@@ -215,6 +228,11 @@ const ROUTES: ReadonlyArray<readonly [RegExp, RouteHandler]> = [
   [/^#\/security$/, (routeCtx) => security.render(routeCtx, 'overview')],
   [/^#\/security\/(overview|dlp|client|governance)$/, (routeCtx, match) => security.render(routeCtx, match[1] ?? 'overview')],
   [/^#\/audit$/, (routeCtx) => audit.render(routeCtx)],
+  [/^#\/service-accounts$/, (routeCtx) => serviceAccounts.render(routeCtx)],
+  [/^#\/runners$/, (routeCtx) => runners.render(routeCtx)],
+  [/^#\/schedules$/, (routeCtx) => schedules.render(routeCtx)],
+  [/^#\/runs$/, (routeCtx) => runs.renderList(routeCtx)],
+  [/^#\/runs\/([^/]+)$/, (routeCtx, match) => runs.renderDetail(routeCtx, decodeURIComponent(match[1] ?? ''))],
   [/^#\/distribution$/, (routeCtx) => settings.renderDistribution(routeCtx)],
   [/^#\/branding$/, (routeCtx) => branding.render(routeCtx)],
 ]

@@ -45,6 +45,8 @@ export interface IdentityHeaderContext {
     email: string | null
     department_id: string | null
     attributes: Record<string, string>
+    account_kind?: 'human' | 'service'
+    owner_user_id?: string | null
   }
   departmentPath: string | null
 }
@@ -156,13 +158,26 @@ export function parseClaimMappings(raw: unknown): Record<string, string> {
 const TEMPLATE_TOKEN_RE = /\{\{\s*([^{}\s]+)\s*\}\}/g
 
 export function isValidIdentityTemplateExpr(expr: string): boolean {
-  if (expr === 'user.id' || expr === 'user.name' || expr === 'user.email' || expr === 'user.departmentId' || expr === 'user.department') {
+  if (
+    expr === 'user.id'
+    || expr === 'user.name'
+    || expr === 'user.email'
+    || expr === 'user.departmentId'
+    || expr === 'user.department'
+    || expr === 'user.account_kind'
+    || expr === 'user.owner_id'
+  ) {
     return true
   }
   if (expr.startsWith('user.attr.')) {
     return ATTRIBUTE_KEY_RE.test(expr.slice('user.attr.'.length))
   }
   return false
+}
+
+export function hasRequiredEmailIdentityHeader(headers: readonly McpIdentityHeader[] | undefined): boolean {
+  if (headers === undefined || headers.length === 0) return false
+  return headers.some(rule => rule.required === true && /\{\{\s*user\.email\s*\}\}/.test(rule.value))
 }
 
 /** Validate MCP proxy identity header forwarding rules. */
@@ -230,6 +245,8 @@ function resolveTemplateExpr(expr: string, context: IdentityHeaderContext): stri
   if (expr === 'user.email') return context.user.email ?? undefined
   if (expr === 'user.departmentId') return context.user.department_id ?? undefined
   if (expr === 'user.department') return context.departmentPath ?? undefined
+  if (expr === 'user.account_kind') return context.user.account_kind ?? 'human'
+  if (expr === 'user.owner_id') return context.user.owner_user_id ?? undefined
   if (expr.startsWith('user.attr.')) {
     const key = expr.slice('user.attr.'.length)
     const val = context.user.attributes[key]

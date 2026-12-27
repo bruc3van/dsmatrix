@@ -12,6 +12,8 @@ COPY packages/protocol/package.json packages/protocol/package.json
 COPY packages/security-policy/package.json packages/security-policy/package.json
 COPY packages/runtime-reconciler/package.json packages/runtime-reconciler/package.json
 COPY packages/knowledge-plugin/package.json packages/knowledge-plugin/package.json
+COPY packages/enterprise-host-plugin/package.json packages/enterprise-host-plugin/package.json
+COPY packages/runner/package.json packages/runner/package.json
 COPY apps/server/package.json apps/server/package.json
 COPY apps/console/package.json apps/console/package.json
 RUN pnpm install --frozen-lockfile --filter "@dsmatrix/console..."
@@ -33,6 +35,8 @@ COPY packages/protocol/package.json packages/protocol/package.json
 COPY packages/security-policy/package.json packages/security-policy/package.json
 COPY packages/runtime-reconciler/package.json packages/runtime-reconciler/package.json
 COPY packages/knowledge-plugin/package.json packages/knowledge-plugin/package.json
+COPY packages/enterprise-host-plugin/package.json packages/enterprise-host-plugin/package.json
+COPY packages/runner/package.json packages/runner/package.json
 COPY apps/server/package.json apps/server/package.json
 COPY apps/console/package.json apps/console/package.json
 RUN pnpm install --frozen-lockfile --prod --filter "@dsmatrix/server..." \
@@ -45,7 +49,8 @@ COPY --from=builder /repo/apps/console/dist /repo/apps/console/dist
 ENV NODE_ENV=production PORT=8080 DATABASE_URL=sqlite:/data/dsmatrix-server.sqlite \
   DSMATRIX_RUNTIME_PACKS_DIR=/data/runtime-packs \
   DSMATRIX_CLIENT_RELEASES_DIR=/data/client-releases \
-  DSMATRIX_KNOWLEDGE_DIR=/data/knowledge-blobs
+  DSMATRIX_KNOWLEDGE_DIR=/data/knowledge-blobs \
+  DSMATRIX_ARTIFACTS_DIR=/data/artifact-blobs
 USER dsmatrix
 WORKDIR /repo/apps/server
 EXPOSE 8080

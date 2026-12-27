@@ -86,6 +86,14 @@ describe('protocol contract', () => {
     assert.equal(PROTOCOL_HEADER, 'x-dsmatrix-protocol')
     assert.equal(validateDesiredState({ ...base, schema: 'dsh-desktop-pro/desired-state' }).ok, false, 'legacy desired-state schema must be rejected')
     assert.equal(validateEnrollment({ ...enrollment, schema: 'dsh-desktop-pro/enrollment' }).ok, false, 'legacy enrollment schema must be rejected')
+    assert.equal(PROTOCOL_VERSION, 14)
+    assert.equal(validateDesiredState({
+      ...base,
+      telemetry: { enabled: true, endpoint: 'https://srv.acme.example/v1/runner/runs/r1/events', batchSize: 50, flushIntervalMs: 5000, maxSpoolBytes: 1024 * 1024, uploadArtifacts: true },
+    }).ok, true, 'valid telemetry block accepted')
+    assert.equal(validateDesiredState({ ...base, telemetry: { batchSize: 0 } }).ok, false, 'batchSize below 1 rejected')
+    assert.equal(validateDesiredState({ ...base, telemetry: { endpoint: 'ftp://invalid.example/e' } }).ok, false, 'non-http telemetry endpoint rejected')
+    assert.equal(validateDesiredState({ ...base, telemetry: { extra: true } }).ok, false, 'unknown telemetry field rejected')
   })
 
   test('profile merge accumulates restrictions and follows most specific settings', () => {
@@ -243,7 +251,7 @@ describe('protocol contract', () => {
     assert.equal(arMerged.agentRuntime.packages['mac-arm64'].sha256, '2'.repeat(64))
     assert.equal(validateProfileSpec(arMerged).ok, true)
 
-    assert.equal(PROTOCOL_VERSION, 13)
+    assert.equal(PROTOCOL_VERSION, 14)
     const v11Doc = validateDesiredState({
       ...base,
       mcpPolicy: { allowUserDefined: false },

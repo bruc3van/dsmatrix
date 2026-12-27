@@ -112,28 +112,96 @@ function formatResetZh(resetMs: number, timeZone: string): string {
 
 const USER_JOIN_COLUMNS = USER_COLUMNS.split(', ').map(col => 'u.' + col).join(', ')
 
+function parseStringListJson(raw: string | null | undefined): string[] | null {
+  if (typeof raw !== 'string' || raw.trim() === '') return null
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return null
+    if (!parsed.every((item): item is string => typeof item === 'string')) return null
+    return parsed
+  } catch {
+    return null
+  }
+}
+
 export type DeviceKeyAuthResult =
-  | { ok: true; person: User; deviceId: string }
+  | {
+      ok: true
+      person: User
+      deviceId: string | null
+      runId?: string
+      allowedModels?: readonly string[] | null
+      allowedMcpIds?: readonly string[] | null
+    }
   | { ok: false; code: 'invalid_api_key' | 'session_idle_expired' | 'session_expired'; message: string }
 
-/** Detailed gateway-key check that enforces active client sessions even when idle timeout is disabled. */
+/** Detailed gateway-key check supporting both interactive device keys and run-scoped keys. */
 export async function authenticateDeviceKeyDetailed(store: Store, ctx: Context, auth?: Auth): Promise<DeviceKeyAuthResult> {
   const key = bearer(ctx.req) ?? String(ctx.req.headers['x-api-key'] ?? '')
   if (!key.startsWith('sk-dsmatrix-')) {
     return { ok: false, code: 'invalid_api_key', message: 'Invalid or revoked DSMatrix gateway key' }
   }
-  const row = await store.db.get<UserRow & { user_id: string; device_id: string | null; device_status: string | null }>(
-    'SELECT k.user_id AS user_id, k.device_id AS device_id, d.status AS device_status, ' + USER_JOIN_COLUMNS
+  const row = await store.db.get<UserRow & {
+    user_id: string
+    device_id: string | null
+    device_status: string | null
+    run_id: string | null
+    allowed_models_json: string | null
+    allowed_mcp_ids_json: string | null
+    run_status: string | null
+    run_lease_expires_at: number | null
+    run_cancelled: number | null
+    run_user_id: string | null
+  }>(
+    'SELECT k.user_id AS user_id, k.device_id AS device_id, k.run_id AS run_id,'
+      + ' k.allowed_models_json AS allowed_models_json, k.allowed_mcp_ids_json AS allowed_mcp_ids_json,'
+      + ' d.status AS device_status, r.status AS run_status, r.lease_expires_at AS run_lease_expires_at,'
+      + ' r.cancelled AS run_cancelled, r.user_id AS run_user_id, ' + USER_JOIN_COLUMNS
       + ' FROM proxy_keys k'
       + ' LEFT JOIN devices d ON d.id = k.device_id AND d.tenant_id = k.tenant_id'
+      + ' LEFT JOIN task_runs r ON r.id = k.run_id AND r.tenant_id = k.tenant_id'
       + ' LEFT JOIN users u ON u.id = k.user_id AND u.tenant_id = k.tenant_id'
       + ' WHERE k.key_hash = $1 AND k.tenant_id = $2',
     [sha256(key), store.tenantId])
-  if (row === undefined || row.device_id === null || row.device_status !== 'active' || row.id === null || row.id === undefined) {
+  if (row === undefined || row.id === null || row.id === undefined) {
     return { ok: false, code: 'invalid_api_key', message: 'Invalid or revoked DSMatrix gateway key' }
   }
   const found = toUser(row)
   if (found.status !== 'active') {
+    return { ok: false, code: 'invalid_api_key', message: 'Invalid or revoked DSMatrix gateway key' }
+  }
+  // Branch 2: Run-scoped key (bound to active TaskRun lease; bypasses client sessions table).
+  if (row.run_id !== null && row.run_id !== '') {
+    const activeRunStatuses = new Set(['leased', 'running', 'awaiting_approval', 'awaiting_takeover'])
+    if (
+      row.run_status === null
+      || !activeRunStatuses.has(row.run_status)
+      || Number(row.run_cancelled ?? 0) !== 0
+      || row.run_user_id !== row.user_id
+      || row.run_lease_expires_at === null
+      || Number(row.run_lease_expires_at) <= Date.now()
+    ) {
+      return { ok: false, code: 'invalid_api_key', message: 'Run-scoped gateway key expired or lease inactive' }
+    }
+    if (row.device_id !== null && row.device_status !== 'active') {
+      return { ok: false, code: 'invalid_api_key', message: 'Bound device is no longer active' }
+    }
+    const allowedModels = parseStringListJson(row.allowed_models_json)
+    const allowedMcpIds = parseStringListJson(row.allowed_mcp_ids_json)
+    if (allowedModels === null || allowedMcpIds === null) {
+      return { ok: false, code: 'invalid_api_key', message: 'Run-scoped gateway key allowlist is missing or corrupted' }
+    }
+    return {
+      ok: true,
+      person: found,
+      deviceId: row.device_id,
+      runId: row.run_id,
+      allowedModels,
+      allowedMcpIds,
+    }
+  }
+  // Branch 1: Interactive device key.
+  if (row.device_id === null || row.device_status !== 'active') {
     return { ok: false, code: 'invalid_api_key', message: 'Invalid or revoked DSMatrix gateway key' }
   }
   if (auth !== undefined) {
@@ -149,9 +217,9 @@ export async function authenticateDeviceKeyDetailed(store: Store, ctx: Context, 
 }
 
 /** The person behind a device gateway key; undefined when the key, the device, the person or its session is no longer active. */
-export async function authenticateDeviceKey(store: Store, ctx: Context, auth?: Auth): Promise<{ person: User; deviceId: string } | undefined> {
+export async function authenticateDeviceKey(store: Store, ctx: Context, auth?: Auth): Promise<{ person: User; deviceId: string | null; runId?: string } | undefined> {
   const result = await authenticateDeviceKeyDetailed(store, ctx, auth)
-  return result.ok ? { person: result.person, deviceId: result.deviceId } : undefined
+  return result.ok ? { person: result.person, deviceId: result.deviceId, ...(result.runId !== undefined ? { runId: result.runId } : {}) } : undefined
 }
 
 export interface SharedGatewayBudget {
@@ -227,7 +295,12 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
     if (!authRes.ok) { openAiError(ctx.res, 401, authRes.code, authRes.message); return }
     const found = authRes.person
     const catalog = new Map((await metering.models()).map(model => [model.id, model]))
-    const models = (await allowedModelsSnapshot(found)).list.filter(id => catalog.get(id)?.enabled === true)
+    const runModelSet = authRes.allowedModels !== undefined && authRes.allowedModels !== null
+      ? new Set(authRes.allowedModels)
+      : undefined
+    const models = (await allowedModelsSnapshot(found)).list.filter(
+      id => catalog.get(id)?.enabled === true && (runModelSet === undefined || runModelSet.has(id)),
+    )
     ctx.res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
     ctx.res.end(JSON.stringify({ object: 'list', data: models.map(id => ({ id, object: 'model', created: 0, owned_by: 'organization', ...catalog.get(id) !== undefined && { name: catalog.get(id)?.name } })) }))
   })
@@ -278,7 +351,7 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
         return adjustBytes(receivedBytes)
       }
       try {
-        await forward(ctx, path, found, from.deviceId, startedAt, reserveChunk, adjustBytes, releaseBytes)
+        await forward(ctx, path, found, from.deviceId, startedAt, reserveChunk, adjustBytes, releaseBytes, from.runId, from.allowedModels ?? null)
       } finally {
         releaseBytes()
         budget.totalInFlight = Math.max(0, budget.totalInFlight - 1)
@@ -295,11 +368,13 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
     ctx: Context,
     path: string,
     found: User,
-    deviceId: string,
+    deviceId: string | null,
     startedAt: number,
     reserveChunk: (chunkBytes: number) => boolean,
     adjustBytes: (actualBytes: number) => boolean,
     releaseBytes: () => void,
+    runId?: string,
+    runAllowedModels?: readonly string[] | null,
   ): Promise<void> {
     {
       let text: string | undefined
@@ -337,7 +412,7 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
       const asked = typeof body.model === 'string' ? body.model : ''
       const stream = body.stream === true
       const base: Omit<RequestRecord, 'status' | 'httpStatus' | 'durationMs' | 'tokens' | 'costMicros'> = {
-        userId: found.id, deviceId, departmentId: found.department_id, startedAt, endpoint: path, model: asked, client: clientName(ctx.req.headers['user-agent']), stream,
+        userId: found.id, deviceId, ...(runId !== undefined ? { runId } : {}), departmentId: found.department_id, startedAt, endpoint: path, model: asked, client: clientName(ctx.req.headers['user-agent']), stream,
       }
       const refuse = async (status: number, type: string, message: string, headers: Record<string, string> = {}, extra: Record<string, unknown> = {}): Promise<void> => {
         await recorded({ ...base, status: 'refused', httpStatus: status, error: type, tokens: NO_TOKENS, costMicros: null, durationMs: Date.now() - startedAt })
@@ -351,8 +426,23 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
       }
 
       const allowed = await allowedModelsSnapshot(found)
-      if (!allowed.set.has(asked)) {
-        await refuse(400, 'model_not_allowed', '当前账号未获授权使用模型「' + asked + '」' + (allowed.list.length > 0 ? '，可用模型：' + allowed.list.join('、') : '') + '。 (Model "' + asked + '" is not enabled for you by your organisation.)')
+      const runModelSet = runAllowedModels !== undefined && runAllowedModels !== null
+        ? new Set(runAllowedModels)
+        : undefined
+      const effectiveList = runModelSet === undefined
+        ? allowed.list
+        : allowed.list.filter(id => runModelSet.has(id))
+      if (!allowed.set.has(asked) || (runModelSet !== undefined && !runModelSet.has(asked))) {
+        if (runId !== undefined) {
+          await store.audit({
+            actorType: 'user',
+            actorId: found.id,
+            action: 'gateway.model.denied',
+            target: asked,
+            detail: { runId, endpoint: PROXY_PREFIX + '/' + path, reason: 'model_not_allowed' },
+          }).catch(() => undefined)
+        }
+        await refuse(400, 'model_not_allowed', '当前账号或任务未获授权使用模型「' + asked + '」' + (effectiveList.length > 0 ? '，可用模型：' + effectiveList.join('、') : '') + '。 (Model "' + asked + '" is not enabled for you by your organisation.)')
         return
       }
       let entry = await metering.model(asked)
@@ -377,6 +467,7 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
             dlp: activeDlp,
             person: found,
             deviceId,
+            ...(runId !== undefined ? { runId } : {}),
             endpoint: PROXY_PREFIX + '/' + path,
             slots,
           })
@@ -434,6 +525,33 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
         return
       }
       if (verdict.kind === 'fallback' && verdict.model !== asked) {
+        if (runModelSet !== undefined && !runModelSet.has(verdict.model)) {
+          const quota = verdict.quota
+          const resetAt = verdict.reset === null ? null : new Date(verdict.reset).toISOString()
+          const retry = verdict.reset === null ? 300 : Math.max(1, Math.ceil((verdict.reset - Date.now()) / 1000))
+          if (runId !== undefined) {
+            await store.audit({
+              actorType: 'user',
+              actorId: found.id,
+              action: 'gateway.model.denied',
+              target: verdict.model,
+              detail: { runId, endpoint: PROXY_PREFIX + '/' + path, reason: 'fallback_model_not_allowed' },
+            }).catch(() => undefined)
+          }
+          await refuse(429, 'quota_exceeded', '已达配额上限，且降级模型不在当前任务授权范围内' + (effectiveList.length > 0 ? '，可用模型：' + effectiveList.join('、') : '') + ' / Quota exceeded and fallback model is outside run allowlist', { 'retry-after': String(retry) }, {
+            quota: {
+              id: quota.id,
+              scopeType: quota.scopeType,
+              metric: quota.metric,
+              amount: quota.amount,
+              used: verdict.used,
+              period: quota.period,
+              resetAt,
+              timeZone: metering.timeZone,
+            },
+          })
+          return
+        }
         const replacement = await metering.model(verdict.model)
         if (replacement !== undefined && replacement.enabled) { fallbackFrom = asked; model = verdict.model; entry = replacement }
       }
@@ -560,6 +678,7 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
             dlp: activeDlp,
             person: found,
             deviceId,
+            ...(runId !== undefined ? { runId } : {}),
             endpoint: PROXY_PREFIX + '/' + path,
           })
           observerBuckets.set(key, obs)

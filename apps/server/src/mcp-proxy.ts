@@ -351,7 +351,8 @@ interface OutboundDlpContext {
   securityStore: SecurityStore
   dlp: EffectiveGatewayDlp
   person: User
-  deviceId: string
+  deviceId: string | null
+  runId?: string
   endpoint: string
   budget: SharedGatewayBudget
   toolCallIds?: ReadonlySet<string | number | null>
@@ -445,6 +446,7 @@ async function handleUpstreamResponseWithDlp(
           dlp: dlpCtx.dlp,
           person: dlpCtx.person,
           deviceId: dlpCtx.deviceId,
+          ...(dlpCtx.runId !== undefined ? { runId: dlpCtx.runId } : {}),
           endpoint: dlpCtx.endpoint,
           slots: headerSlots,
         })
@@ -474,6 +476,7 @@ async function handleUpstreamResponseWithDlp(
             dlp: dlpCtx.dlp,
             person: dlpCtx.person,
             deviceId: dlpCtx.deviceId,
+          ...(dlpCtx.runId !== undefined ? { runId: dlpCtx.runId } : {}),
             endpoint: dlpCtx.endpoint,
             slots: headerSlots,
           })
@@ -512,6 +515,7 @@ async function handleUpstreamResponseWithDlp(
           dlp: dlpCtx.dlp,
           person: dlpCtx.person,
           deviceId: dlpCtx.deviceId,
+          ...(dlpCtx.runId !== undefined ? { runId: dlpCtx.runId } : {}),
           endpoint: dlpCtx.endpoint,
           slots: [
             ...headerSlots,
@@ -558,6 +562,7 @@ async function handleUpstreamResponseWithDlp(
         dlp: dlpCtx.dlp,
         person: dlpCtx.person,
         deviceId: dlpCtx.deviceId,
+        ...(dlpCtx.runId !== undefined ? { runId: dlpCtx.runId } : {}),
         endpoint: dlpCtx.endpoint,
         slots: combinedSlots,
         preTruncated: extracted.depthTruncated,
@@ -680,6 +685,7 @@ async function handleUpstreamResponseWithDlp(
               dlp: dlpCtx.dlp,
               person: dlpCtx.person,
               deviceId: dlpCtx.deviceId,
+          ...(dlpCtx.runId !== undefined ? { runId: dlpCtx.runId } : {}),
               endpoint: dlpCtx.endpoint,
             })
             if (frameBuf.length > 4) {
@@ -704,6 +710,7 @@ async function handleUpstreamResponseWithDlp(
                 dlp: dlpCtx.dlp,
                 person: dlpCtx.person,
                 deviceId: dlpCtx.deviceId,
+          ...(dlpCtx.runId !== undefined ? { runId: dlpCtx.runId } : {}),
                 endpoint: dlpCtx.endpoint,
                 slots: [],
                 preTruncated: true,
@@ -730,6 +737,7 @@ async function handleUpstreamResponseWithDlp(
               dlp: dlpCtx.dlp,
               person: dlpCtx.person,
               deviceId: dlpCtx.deviceId,
+          ...(dlpCtx.runId !== undefined ? { runId: dlpCtx.runId } : {}),
               endpoint: dlpCtx.endpoint,
             })
             if (frameBuf.length > 4) {
@@ -884,6 +892,7 @@ async function handleUpstreamResponseWithDlp(
                 dlp: dlpCtx.dlp,
                 person: dlpCtx.person,
                 deviceId: dlpCtx.deviceId,
+          ...(dlpCtx.runId !== undefined ? { runId: dlpCtx.runId } : {}),
                 endpoint: dlpCtx.endpoint,
               })
               decoder = new StringDecoder('utf8')
@@ -942,6 +951,7 @@ async function handleUpstreamResponseWithDlp(
             dlp: dlpCtx.dlp,
             person: dlpCtx.person,
             deviceId: dlpCtx.deviceId,
+            ...(dlpCtx.runId !== undefined ? { runId: dlpCtx.runId } : {}),
             endpoint: dlpCtx.endpoint,
             slots: [],
             preTruncated: true,
@@ -1012,6 +1022,7 @@ async function handleUpstreamResponseWithDlp(
           dlp: dlpCtx.dlp,
           person: dlpCtx.person,
           deviceId: dlpCtx.deviceId,
+          ...(dlpCtx.runId !== undefined ? { runId: dlpCtx.runId } : {}),
           endpoint: dlpCtx.endpoint,
           slots: [{
             get: () => plainBody,
@@ -1072,6 +1083,7 @@ async function handleUpstreamResponseWithDlp(
               endpoint: dlpCtx.endpoint,
               contentType: type.slice(0, 120),
               deviceId: dlpCtx.deviceId,
+              ...(dlpCtx.runId !== undefined ? { runId: dlpCtx.runId } : {}),
             },
           }).catch(() => undefined)
           const unsupportedHeaders = {
@@ -1141,6 +1153,7 @@ async function handleUpstreamResponseWithDlp(
             dlp: dlpCtx.dlp,
             person: dlpCtx.person,
             deviceId: dlpCtx.deviceId,
+            ...(dlpCtx.runId !== undefined ? { runId: dlpCtx.runId } : {}),
             endpoint: dlpCtx.endpoint,
             slots: extracted.slots,
             preTruncated: extracted.depthTruncated,
@@ -1251,7 +1264,9 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
     if (cached !== undefined && cached.storeVersion === storeVersion && now - cached.at < MCP_ACCESS_CACHE_TTL_MS) {
       return cached.allowed
     }
-    let allowed = item.distribution === 'everyone' || (item.distribution === 'optional' && await market.isSubscribedMcp(person.id, item.id))
+    let allowed = person.account_kind === 'service'
+      ? false
+      : item.distribution === 'everyone' || (item.distribution === 'optional' && await market.isSubscribedMcp(person.id, item.id))
     let enabled = item.config.enabled !== false
     for (const layer of await store.profilesFor(person)) {
       if (layer.spec.mcpLibrary?.includes(item.id) === true) {
@@ -1276,7 +1291,7 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
     return verdict
   }
 
-  async function authorize(ctx: Context, recordRefusal: boolean): Promise<{ person: User; deviceId: string; item: LibraryMcp } | undefined> {
+  async function authorize(ctx: Context, recordRefusal: boolean): Promise<{ person: User; deviceId: string | null; runId?: string; item: LibraryMcp } | undefined> {
     const startedAt = Date.now()
     const from = await authenticateDeviceKeyDetailed(store, ctx, auth)
     if (!from.ok) {
@@ -1294,10 +1309,28 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
       return undefined
     }
     const client = clientName(ctx.req.headers['user-agent'])
+    if (from.runId !== undefined && (!Array.isArray(from.allowedMcpIds) || !from.allowedMcpIds.includes(mcpId))) {
+      await store.audit({
+        actorType: 'user',
+        actorId: from.person.id,
+        action: 'mcp.access.denied',
+        target: mcpId,
+        detail: { runId: from.runId, method: ctx.method, reason: 'mcp_not_allowed' },
+      }).catch(() => undefined)
+      if (recordRefusal) {
+        await recorded({
+          userId: from.person.id, deviceId: from.deviceId, runId: from.runId, departmentId: from.person.department_id,
+          startedAt, mcpId, method: ctx.method, client, status: 'refused', httpStatus: 403, error: 'mcp_not_allowed',
+          durationMs: Date.now() - startedAt,
+        })
+      }
+      sendJsonError(ctx.res, 403, 'mcp_not_allowed', 'MCP server "' + mcpId + '" is outside this task run allowlist')
+      return undefined
+    }
     if (item.config.enabled === false) {
       if (recordRefusal) {
         await recorded({
-          userId: from.person.id, deviceId: from.deviceId, departmentId: from.person.department_id,
+          userId: from.person.id, deviceId: from.deviceId, ...(from.runId !== undefined ? { runId: from.runId } : {}), departmentId: from.person.department_id,
           startedAt, mcpId, method: ctx.method, client, status: 'refused', httpStatus: 403, error: 'mcp_disabled',
           durationMs: Date.now() - startedAt,
         })
@@ -1308,7 +1341,7 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
     if (!(await personCanUseMcp(from.person, item))) {
       if (recordRefusal) {
         await recorded({
-          userId: from.person.id, deviceId: from.deviceId, departmentId: from.person.department_id,
+          userId: from.person.id, deviceId: from.deviceId, ...(from.runId !== undefined ? { runId: from.runId } : {}), departmentId: from.person.department_id,
           startedAt, mcpId, method: ctx.method, client, status: 'refused', httpStatus: 403, error: 'mcp_not_allowed',
           durationMs: Date.now() - startedAt,
         })
@@ -1322,7 +1355,7 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
   async function forwardSimple(ctx: Context, method: 'GET' | 'DELETE'): Promise<void> {
     const auth = await authorize(ctx, false)
     if (auth === undefined) return
-    const { person, deviceId, item } = auth
+    const { person, deviceId, runId, item } = auth
     if (method === 'GET') {
       const running = sseInFlight.get(person.id) ?? 0
       if (running >= gateway.maxConcurrent * 4) {
@@ -1393,6 +1426,7 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
             dlp: activeDlp,
             person,
             deviceId,
+            ...(runId !== undefined ? { runId } : {}),
             endpoint: MCP_PROXY_PREFIX + '/' + item.id,
             budget,
           })
@@ -1425,7 +1459,7 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
     const startedAt = Date.now()
     const auth = await authorize(ctx, true)
     if (auth === undefined) return
-    const { person, deviceId, item } = auth
+    const { person, deviceId, runId, item } = auth
     const running = inFlight.get(person.id) ?? 0
     if (running >= gateway.maxConcurrent) {
       sendJsonError(ctx.res, 429, 'too_many_requests', 'You already have ' + String(running) + ' MCP requests running through the organisation gateway; wait for one to finish', { 'retry-after': '5' })
@@ -1501,7 +1535,7 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
       const recordCalls = async (status: McpRequestRecord['status'], httpStatus: number, error: string | null): Promise<void> => {
         const durationMs = Date.now() - startedAt
         await recordedBatch(parsed.toolCalls.map(call => ({
-          userId: person.id, deviceId, departmentId: person.department_id, startedAt,
+          userId: person.id, deviceId, ...(runId !== undefined ? { runId } : {}), departmentId: person.department_id, startedAt,
           mcpId, method: 'tools/call', toolName: call.toolName || null, client,
           status, httpStatus, error, durationMs,
         })))
@@ -1525,6 +1559,7 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
               dlp: activeDlp,
               person,
               deviceId,
+              ...(runId !== undefined ? { runId } : {}),
               endpoint: MCP_PROXY_PREFIX + '/' + mcpId,
               slots: extracted.slots,
               preTruncated: extracted.depthTruncated,
@@ -1708,6 +1743,7 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
             dlp: activeDlp,
             person,
             deviceId,
+            ...(runId !== undefined ? { runId } : {}),
             endpoint: MCP_PROXY_PREFIX + '/' + item.id,
             budget,
             toolCallIds,

@@ -581,7 +581,7 @@ try {
       await migDb.run('CREATE TABLE IF NOT EXISTS tenants (id TEXT PRIMARY KEY)')
       await migDb.run('CREATE TABLE IF NOT EXISTS devices (tenant_id TEXT NOT NULL, id TEXT NOT NULL, user_id TEXT NOT NULL, status TEXT NOT NULL, last_seen_at BIGINT NOT NULL DEFAULT 0, PRIMARY KEY (tenant_id, id))')
       await migDb.run('CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, created_at BIGINT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, prev_refresh_hash TEXT)')
-      await migDb.run('CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL)')
+      await migDb.run("CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active')")
       await migDb.run('CREATE TABLE IF NOT EXISTS login_flows (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, expires_at BIGINT NOT NULL DEFAULT 0)')
       await migDb.run('CREATE TABLE IF NOT EXISTS auth_codes (code_hash TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, expires_at BIGINT NOT NULL DEFAULT 0)')
       await migDb.run('CREATE TABLE IF NOT EXISTS access_tokens (token_hash TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, session_id TEXT NOT NULL, user_id TEXT NOT NULL, expires_at BIGINT NOT NULL DEFAULT 0)')
@@ -591,6 +591,9 @@ try {
       await migDb.run('CREATE TABLE IF NOT EXISTS mcp_subscriptions (tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, mcp_id TEXT NOT NULL, PRIMARY KEY (tenant_id, user_id, mcp_id))')
       await migDb.run('CREATE TABLE IF NOT EXISTS market_skills (tenant_id TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (tenant_id, id))')
       await migDb.run('CREATE TABLE IF NOT EXISTS gateway_usage (tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, day TEXT NOT NULL, PRIMARY KEY (tenant_id, user_id, day))')
+      await migDb.run('CREATE TABLE IF NOT EXISTS proxy_keys (key_hash TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, device_id TEXT, created_at BIGINT NOT NULL DEFAULT 0)')
+      await migDb.run('CREATE TABLE IF NOT EXISTS gateway_requests (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL)')
+      await migDb.run('CREATE TABLE IF NOT EXISTS mcp_requests (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL)')
       await migDb.run('CREATE TABLE IF NOT EXISTS audit_events (seq BIGINT NOT NULL, tenant_id TEXT NOT NULL, at BIGINT NOT NULL, action TEXT NOT NULL, received_at BIGINT, PRIMARY KEY (tenant_id, seq))')
       await migDb.run(`CREATE TABLE IF NOT EXISTS catalog_models (
         tenant_id TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, upstream_id TEXT NOT NULL, upstream_model TEXT NOT NULL,

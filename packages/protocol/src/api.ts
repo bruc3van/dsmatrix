@@ -12,8 +12,8 @@
 import { createHash, randomBytes, sign, verify, type KeyObject } from 'node:crypto'
 import type { EnterpriseBranding, KbSpaceType, PluginInstallPolicy } from './desired-state.ts'
 
-/** 2: device proofs cover the request body. 3: the client understands managed MCP entries. 4: enterprise branding. 5: model input modalities and reasoning efforts. 6: agent runtime policy. 7: mandatory client updates (updates.force and updates.minVersion). 8: plugin install policies (min/seed/manual) and /v1/plugins. 9: enterprise knowledge base sync config and /v1/knowledge/*. 10: content-addressed skill bundles via /v1/skills/bundles/:sha256. 11: enterprise security guardrails, tool capability policy, and mcpPolicy. 12: knowledge space types (department/project) and client space manager capability. 13: extended four-platform agentRuntime.packages (mac-x64, linux-x64). */
-export const PROTOCOL_VERSION = 13
+/** 2: device proofs cover the request body. 3: the client understands managed MCP entries. 4: enterprise branding. 5: model input modalities and reasoning efforts. 6: agent runtime policy. 7: mandatory client updates (updates.force and updates.minVersion). 8: plugin install policies (min/seed/manual) and /v1/plugins. 9: enterprise knowledge base sync config and /v1/knowledge/*. 10: content-addressed skill bundles via /v1/skills/bundles/:sha256. 11: enterprise security guardrails, tool capability policy, and mcpPolicy. 12: knowledge space types (department/project) and client space manager capability. 13: extended four-platform agentRuntime.packages (mac-x64, linux-x64). 14: headless runner telemetry, run-scoped credentials, and /v1/runner/* + /v1/artifacts/*. */
+export const PROTOCOL_VERSION = 14
 
 export const API = {
   authorize: '/v1/auth/authorize',
@@ -58,6 +58,14 @@ export const API = {
   knowledgeBlobs: '/v1/knowledge/blobs',
   /** Enterprise knowledge base employee submissions. */
   knowledgeSubmissions: '/v1/knowledge/submissions',
+  /** Headless runner registration endpoint (protocol >= 14). */
+  runnerRegister: '/v1/runner/register',
+  /** Headless runner long/short poll endpoint (protocol >= 14). */
+  runnerPoll: '/v1/runner/poll',
+  /** Headless runner leased-run lifecycle base path (protocol >= 14). */
+  runnerRuns: '/v1/runner/runs',
+  /** Run artifact CAS download endpoint (protocol >= 14). */
+  artifacts: '/v1/artifacts',
 } as const
 
 export const DEVICE_ID_HEADER = 'x-dsmatrix-device-id'

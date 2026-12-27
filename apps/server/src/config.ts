@@ -113,7 +113,7 @@ export interface ServerConfig {
   /** Fallback polling interval (ms) for `/v1/desired-state/watch` when no push notification arrives. */
   watchPollIntervalMs: number
   /** How long records are kept; see retention.ts. */
-  retention: { requestDays: number; auditDays: number }
+  retention: { requestDays: number; auditDays: number; runDays: number }
   directory?: DirectoryConfig
   directorySync: DirectorySyncConfig
   /** Maximum uploaded `.tgz` plugin package size in bytes. */
@@ -142,6 +142,8 @@ export interface ServerConfig {
   knowledgeTrashRetentionDays: number
   /** Maximum retained version history entries per document. */
   knowledgeMaxVersions: number
+  /** Directory storing content-addressed task run artifacts (`artifact_blobs`). */
+  artifactsDir: string
 }
 
 function directoryFrom(env: NodeJS.ProcessEnv): DirectoryConfig | undefined {
@@ -303,6 +305,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     }
     return './data/knowledge-blobs'
   })()
+  const defaultArtifactsDir = (() => {
+    if (databaseUrl.startsWith('sqlite:')) {
+      const dbPath = databaseUrl.slice('sqlite:'.length)
+      if (dbPath !== '' && dbPath !== ':memory:') return join(dirname(dbPath), 'artifact-blobs')
+    }
+    return './data/artifact-blobs'
+  })()
   const tenantId = env['DSMATRIX_TENANT_ID']?.trim() || 'default'
   if (tenantId === '.' || tenantId === '..' || !TENANT_ID_RE.test(tenantId)) {
     throw new Error('DSMATRIX_TENANT_ID must start with an alphanumeric character and only contain A-Za-z0-9._- (max 128 chars)')
@@ -324,7 +333,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     timeZone,
     watchMaxConcurrent: boundedInt(env['DSMATRIX_WATCH_MAX_CONCURRENT'], 2000, 10, 100_000, 'DSMATRIX_WATCH_MAX_CONCURRENT'),
     watchPollIntervalMs: boundedInt(env['DSMATRIX_WATCH_POLL_INTERVAL_MS'], 10_000, 100, 60_000, 'DSMATRIX_WATCH_POLL_INTERVAL_MS'),
-    retention: { requestDays: days(env['DSMATRIX_REQUEST_RETENTION_DAYS'], 400), auditDays: days(env['DSMATRIX_AUDIT_RETENTION_DAYS'], 0) },
+    retention: {
+      requestDays: days(env['DSMATRIX_REQUEST_RETENTION_DAYS'], 400),
+      auditDays: days(env['DSMATRIX_AUDIT_RETENTION_DAYS'], 0),
+      runDays: days(env['DSMATRIX_RUN_RETENTION_DAYS'], 90),
+    },
     directorySync: {
       intervalMinutes: Math.max(1, days(env['DSMATRIX_DIRECTORY_SYNC_MINUTES'], 15)),
       maxDisablePercent: Math.min(100, days(env['DSMATRIX_DIRECTORY_MAX_DISABLE_PERCENT'], 20)),
@@ -342,6 +355,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     knowledgeDefaultQuotaBytes: boundedInt(env['DSMATRIX_KNOWLEDGE_DEFAULT_QUOTA_GB'], 10, 1, 10_000, 'DSMATRIX_KNOWLEDGE_DEFAULT_QUOTA_GB') * 1024 * 1024 * 1024,
     knowledgeTrashRetentionDays: days(env['DSMATRIX_KNOWLEDGE_TRASH_RETENTION_DAYS'], 30),
     knowledgeMaxVersions: boundedInt(env['DSMATRIX_KNOWLEDGE_MAX_VERSIONS'], 50, 1, 500, 'DSMATRIX_KNOWLEDGE_MAX_VERSIONS'),
+    artifactsDir: env['DSMATRIX_ARTIFACTS_DIR']?.trim() || defaultArtifactsDir,
   }
   const directory = directoryFrom(env)
   if (directory !== undefined) config.directory = directory

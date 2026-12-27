@@ -292,6 +292,7 @@ export async function checkArchitectureBoundaries({ skipUnboundMethods = false }
     ...collectSourceFiles(join(ROOT_DIR, 'packages', 'knowledge-plugin', 'src', 'shared')),
     ...collectSourceFiles(join(ROOT_DIR, 'apps', 'console', 'src')),
     join(ROOT_DIR, 'packages', 'security-policy', 'src', 'catalog.ts'),
+    join(ROOT_DIR, 'packages', 'protocol', 'src', 'automation.ts'),
     join(ROOT_DIR, 'packages', 'protocol', 'src', 'desired-state.ts'),
     join(ROOT_DIR, 'packages', 'protocol', 'src', 'profile.ts'),
     join(ROOT_DIR, 'packages', 'protocol', 'src', 'svg-sanitize.ts'),
@@ -346,26 +347,29 @@ export async function checkArchitectureBoundaries({ skipUnboundMethods = false }
     ...collectSourceFiles(join(ROOT_DIR, 'src', 'workbench-plugin'))
       .filter((file) => !file.startsWith(workbenchClientDir)),
     ...collectSourceFiles(join(ROOT_DIR, 'packages', 'knowledge-plugin', 'src', 'host')),
+    ...collectSourceFiles(join(ROOT_DIR, 'packages', 'enterprise-host-plugin', 'src')),
     join(ROOT_DIR, 'src', 'pro', 'enterprise', 'policy-plugin.ts'),
   ]
   const hostForbiddenRe = /(?:(?:from|import|require)\s*(?:\(\s*|\s+)['"]electron['"]|extension\.ts|shell-pages)/u
   const knowledgeHostFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'knowledge-plugin', 'src', 'host'))
+  const enterpriseHostFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'enterprise-host-plugin', 'src'))
   const securityPolicyFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'security-policy', 'src'))
   const runtimeReconcilerFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'runtime-reconciler', 'src'))
+  const runnerFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'runner', 'src'))
   const knowledgeHostForbiddenRe = /(?:from|import|require)\s*(?:\(\s*|\s+)['"](?:@deepseek-ai\/|zod['"/])/u
-  for (const file of [...knowledgeHostFiles, ...securityPolicyFiles, ...runtimeReconcilerFiles]) {
+  for (const file of [...knowledgeHostFiles, ...enterpriseHostFiles, ...securityPolicyFiles, ...runtimeReconcilerFiles, ...runnerFiles]) {
     const content = readNormalized(file)
     if (knowledgeHostForbiddenRe.test(content)) {
-      throw new Error(`Shared package / host must not statically import @deepseek-ai/* or zod: ${file}`)
+      throw new Error(`Shared package / host / runner must not statically import @deepseek-ai/* or zod: ${file}`)
     }
   }
   const srcProImportRe = /(?:from|import|require)\s*(?:\(\s*|\s+)['"][^'"]*(?:\/src\/pro\/|\/pro\/)/u
-  for (const file of runtimeReconcilerFiles) {
+  for (const file of [...runtimeReconcilerFiles, ...runnerFiles]) {
     const content = readNormalized(file)
     assert.equal(
       srcProImportRe.test(content),
       false,
-      `packages/runtime-reconciler must not back-import src/pro/: ${file}`,
+      `packages/runtime-reconciler and packages/runner must not back-import src/pro/: ${file}`,
     )
   }
   for (const hostFile of hostPluginFiles) {

@@ -24,6 +24,7 @@
     "build:pro": "node scripts/build-pro.mjs",
     "build:workbench-plugin": "node scripts/build-workbench-plugin.mjs",
     "build:knowledge-plugin": "node scripts/build-knowledge-plugin.mjs",
+    "build:enterprise-host-plugin": "node scripts/build-enterprise-host-plugin.mjs",
     "build:console": "node scripts/build-console.mjs",
     "build": "node scripts/build-pro.mjs",
     "package:desktop": "node scripts/package-desktop.mjs",
@@ -81,7 +82,10 @@
     "check:console-security": "node scripts/build-console.mjs && node scripts/check-console-security.mjs",
     "check:knowledge-server": "node scripts/check-knowledge-server.mjs",
     "check:knowledge-plugin": "node scripts/check-knowledge-plugin.mjs",
-    "check:knowledge-console": "node scripts/build-console.mjs && node scripts/check-knowledge-console.mjs"
+    "check:knowledge-console": "node scripts/build-console.mjs && node scripts/check-knowledge-console.mjs",
+    "check:upstream-cordis-seams": "node scripts/check-upstream-cordis-seams.mjs",
+    "check:automation-server": "node scripts/check-automation-server.mjs",
+    "check:runner": "node scripts/check-runner.mjs"
   },
   "devDependencies": {
     "@dsmatrix/protocol": "workspace:*",

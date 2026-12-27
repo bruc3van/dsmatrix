@@ -10,6 +10,8 @@
 !packages/security-policy
 !packages/runtime-reconciler/package.json
 !packages/knowledge-plugin/package.json
+!packages/enterprise-host-plugin/package.json
+!packages/runner/package.json
 !apps/server
 !apps/console
 !scripts/build-console.mjs

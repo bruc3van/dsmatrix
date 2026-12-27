@@ -109,6 +109,7 @@ export interface ComposeCapabilities {
   knowledgeWorkspace?: boolean
   skillBlobs?: boolean
   securityPolicy?: boolean
+  telemetry?: boolean
 }
 
 export interface ResolvedComposeCapabilities {
@@ -124,6 +125,7 @@ export interface ResolvedComposeCapabilities {
   readonly knowledgeWorkspace: boolean
   readonly skillBlobs: boolean
   readonly securityPolicy: boolean
+  readonly telemetry: boolean
 }
 
 export function resolveComposeCapabilities(protocol: number): ResolvedComposeCapabilities {
@@ -140,6 +142,7 @@ export function resolveComposeCapabilities(protocol: number): ResolvedComposeCap
     knowledgeWorkspace: protocol >= 12,
     skillBlobs: protocol >= 10,
     securityPolicy: protocol >= 11,
+    telemetry: protocol >= 14,
   }
 }
 
@@ -157,6 +160,7 @@ function normalizeComposeCapabilities(capabilities: ComposeCapabilities = {}): R
     knowledgeWorkspace: capabilities.knowledgeWorkspace === true,
     skillBlobs: capabilities.skillBlobs === true,
     securityPolicy: capabilities.securityPolicy === true,
+    telemetry: capabilities.telemetry === true,
   }
 }
 
@@ -192,15 +196,64 @@ export interface ExpectedDeviceInput {
   }
 }
 
+export interface ComposeForRunOptions {
+  readonly runId: string
+  readonly allowedModels?: readonly string[] | null
+  readonly defaultModel?: string | null
+  readonly allowedMcpIds?: readonly string[]
+  readonly allowedSkillIds?: readonly string[] | null
+  readonly allowedKbSpaceIds?: readonly string[]
+  readonly securityProfile?: 'relaxed' | 'standard' | 'strict'
+  readonly skillBlobs?: boolean
+  readonly gatewayKey?: string
+  readonly kbRunToken?: string
+  readonly issueCredentials?: (scope: {
+    allowedModels: string[]
+    allowedMcpIds: string[]
+    allowedKbSpaceIds: string[]
+    needsGatewayKey: boolean
+    needsKnowledgeToken: boolean
+  }) => Promise<{ gatewayKey?: string; kbRunToken?: string }>
+}
+
+export type ComposeForRunResult =
+  | {
+      ok: true
+      signed: SignedDocument<DesiredState>
+      state: DesiredState
+      allowedModels: string[]
+      allowedMcpIds: string[]
+      allowedSkillDigests: string[]
+      allowedKbSpaceIds: string[]
+      securityProfile: 'relaxed' | 'standard' | 'strict'
+      needsGatewayKey: boolean
+      needsKnowledgeToken: boolean
+    }
+  | {
+      ok: false
+      reason: 'no_allowed_models' | 'inline_skills_too_large' | 'invalid_state'
+      message: string
+    }
+
+const MAX_INLINE_SKILLS_BYTES = 4 * 1024 * 1024
+const SECURITY_PROFILE_RANK: Record<'relaxed' | 'standard' | 'strict', number> = {
+  relaxed: 1,
+  standard: 2,
+  strict: 3,
+}
+
 export interface Composer {
   /** Without a device this is a preview: nothing is issued, the key is a placeholder. */
   compose(person: User, deviceId?: string, capabilities?: ComposeCapabilities): Promise<DesiredState>
   /** The signed document for a device, and the fingerprint of what it carries. */
   signedFor(person: User, deviceId: string, capabilities?: ComposeCapabilities): Promise<{ signed: SignedDocument<DesiredState>; fingerprint: string }>
+  /** Side-effect-free composition narrowed strictly to one TaskRun scope. */
+  composeForRun(person: User, options: ComposeForRunOptions): Promise<ComposeForRunResult>
   /** The fingerprint each device should currently hold. Read-only: issues nothing. */
   expected(devices: ReadonlyArray<ExpectedDeviceInput>): Promise<Map<string, string>>
   /** Resolve a skill bundle by SHA-256 only if it belongs to this person's active desired state. */
-  skillBundleFor(person: User, sha256Hex: string): Promise<Record<string, string> | undefined>
+  /** Return the skill bundle files for a digest, optionally narrowed to a task run's skill allowlist. */
+  skillBundleFor(person: User, sha256Hex: string, allowedSkillIds?: readonly string[] | null): Promise<Record<string, string> | undefined>
   /** End one device's gateway key. */
   revokeDeviceKey(deviceId: string): Promise<void>
   /** End every gateway key of a person. */
@@ -583,7 +636,11 @@ export function createComposer(
           profileSpaceIds.set(ref.spaceId, prefixes)
         }
       }
-      const userSpaces = await knowledgeStore.resolveUserSpaces(person, profileSpaceIds, { includeDocuments: true, includeStats: false })
+      const userSpaces = await knowledgeStore.resolveUserSpaces(
+        person,
+        person.account_kind === 'service' ? undefined : profileSpaceIds,
+        { includeDocuments: true, includeStats: false },
+      )
       if (userSpaces.length > 0) {
         const maxFileBytes = tenant.kb_max_file_bytes ?? config.knowledgeMaxFileBytes
         const maxLocalBytes = Math.min(107_374_182_400, Math.max(maxFileBytes, tenant.kb_storage_quota_bytes ?? config.knowledgeDefaultQuotaBytes))
@@ -807,13 +864,294 @@ export function createComposer(
         ),
       }
     },
-    async skillBundleFor(person, sha256Hex) {
+    async skillBundleFor(person, sha256Hex, allowedSkillIds) {
       const configuration = await content(person, resolveComposeCapabilities(PROTOCOL_VERSION))
+      const allowSet = allowedSkillIds !== undefined && allowedSkillIds !== null
+        ? new Set(allowedSkillIds)
+        : undefined
       for (const skill of configuration.state.skills ?? []) {
+        if (allowSet !== undefined && !allowSet.has(skill.name)) continue
         if (skill.files === undefined) continue
         if (skillBundleMeta(skill.files).sha256 === sha256Hex) return skill.files
       }
       return undefined
+    },
+    async composeForRun(person, options) {
+      const fullCaps = resolveComposeCapabilities(PROTOCOL_VERSION)
+      const configuration = await content(person, fullCaps)
+      const cloned = structuredClone(configuration.state)
+      cloned.issuedAt = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')
+
+      // 1. Models intersection (fail-closed if empty).
+      const allowedModelFilter = options.allowedModels !== undefined && options.allowedModels !== null
+        ? new Set(options.allowedModels)
+        : undefined
+      let finalModels: string[] = []
+      if (cloned.models !== undefined) {
+        const nextProviders: Record<string, typeof cloned.models.providers[string]> = {}
+        for (const [key, route] of Object.entries(cloned.models.providers)) {
+          const kept = allowedModelFilter === undefined
+            ? route.models
+            : route.models.filter(m => allowedModelFilter.has(m.id))
+          if (kept.length > 0) {
+            nextProviders[key] = { ...route, models: kept }
+            for (const m of kept) finalModels.push(m.id)
+          }
+        }
+        finalModels = [...new Set(finalModels)]
+        if (finalModels.length === 0) {
+          return {
+            ok: false,
+            reason: 'no_allowed_models',
+            message: 'Effective model intersection for this task run is empty.',
+          }
+        }
+        let nextDefault = cloned.models.default
+        if (options.defaultModel !== undefined && options.defaultModel !== null && options.defaultModel !== '') {
+          for (const [providerKey, route] of Object.entries(nextProviders)) {
+            if (route.models.some(m => m.id === options.defaultModel)) {
+              nextDefault = { provider: providerKey, model: options.defaultModel }
+              break
+            }
+          }
+        }
+        if (nextDefault === undefined || !nextProviders[nextDefault.provider]?.models.some(m => m.id === nextDefault?.model)) {
+          const firstProvider = Object.keys(nextProviders)[0]
+          const firstModel = firstProvider !== undefined ? nextProviders[firstProvider]?.models[0]?.id : undefined
+          nextDefault = firstProvider !== undefined && firstModel !== undefined
+            ? { provider: firstProvider, model: firstModel }
+            : undefined
+        }
+        cloned.models = {
+          providers: nextProviders,
+          ...(nextDefault !== undefined ? { default: nextDefault } : {}),
+        }
+      } else {
+        return {
+          ok: false,
+          reason: 'no_allowed_models',
+          message: 'No model routes are available for this service account.',
+        }
+      }
+
+      // 2. MCP intersection (default empty set).
+      const allowedMcpSet = new Set(options.allowedMcpIds ?? [])
+      const nextMcp = (cloned.mcp ?? []).filter(entry => allowedMcpSet.has(entry.name))
+      if (nextMcp.length > 0) {
+        cloned.mcp = nextMcp
+      } else {
+        Reflect.deleteProperty(cloned, 'mcp')
+      }
+      const allowedMcpIds = nextMcp.map(entry => entry.name)
+
+      // 3. Skill intersection + bundle digest projection (4 MiB cap when inlined).
+      const allowedSkillFilter = options.allowedSkillIds !== undefined && options.allowedSkillIds !== null
+        ? new Set(options.allowedSkillIds)
+        : undefined
+      const rawSkills = (cloned.skills ?? []).filter(skill => allowedSkillFilter === undefined || allowedSkillFilter.has(skill.name))
+      const allowedSkillDigests: string[] = []
+      const useSkillBlobs = options.skillBlobs !== false
+      if (rawSkills.length > 0) {
+        if (useSkillBlobs) {
+          cloned.skills = rawSkills.map((skill) => {
+            if (skill.files !== undefined) {
+              const meta = skillBundleMeta(skill.files)
+              allowedSkillDigests.push(meta.sha256)
+              return { name: skill.name, bundle: meta }
+            }
+            if (skill.bundle !== undefined) allowedSkillDigests.push(skill.bundle.sha256)
+            return skill
+          })
+        } else {
+          let totalInlineBytes = 0
+          for (const skill of rawSkills) {
+            if (skill.files === undefined) continue
+            const meta = skillBundleMeta(skill.files)
+            allowedSkillDigests.push(meta.sha256)
+            totalInlineBytes += meta.totalBytes
+          }
+          if (totalInlineBytes > MAX_INLINE_SKILLS_BYTES) {
+            return {
+              ok: false,
+              reason: 'inline_skills_too_large',
+              message: 'Inline skills exceed the 4 MiB limit; enable skillBlobs mode.',
+            }
+          }
+          cloned.skills = rawSkills
+        }
+      } else {
+        Reflect.deleteProperty(cloned, 'skills')
+      }
+
+      // 4. Knowledge space intersection (default empty set; omit block when empty).
+      const allowedKbSet = new Set(options.allowedKbSpaceIds ?? [])
+      let allowedKbSpaceIds: string[] = []
+      if (cloned.knowledge !== undefined && allowedKbSet.size > 0) {
+        const keptSpaces = cloned.knowledge.spaces.filter(space => allowedKbSet.has(space.id))
+        if (keptSpaces.length > 0) {
+          cloned.knowledge = { ...cloned.knowledge, spaces: keptSpaces }
+          allowedKbSpaceIds = keptSpaces.map(space => space.id)
+        } else {
+          Reflect.deleteProperty(cloned, 'knowledge')
+        }
+      } else {
+        Reflect.deleteProperty(cloned, 'knowledge')
+      }
+
+      // 5. Monotonic strictest security_profile merge.
+      const existingProfile = cloned.security?.profile
+      const requestedProfile = options.securityProfile ?? 'strict'
+      const mergedProfile: 'relaxed' | 'standard' | 'strict' = existingProfile !== undefined
+        && SECURITY_PROFILE_RANK[existingProfile] >= SECURITY_PROFILE_RANK[requestedProfile]
+        ? existingProfile
+        : requestedProfile
+      if (securityStore !== undefined && mergedProfile !== existingProfile) {
+        const resolvedSec = await securityStore.effectiveClientSecurity(person, mergedProfile)
+        cloned.security = resolvedSec.security
+        if (!resolvedSec.mcpAllowUserDefined) {
+          cloned.mcpPolicy = { allowUserDefined: false }
+        }
+      }
+      cloned.security = {
+        ...cloned.security,
+        profile: mergedProfile,
+        ...(mergedProfile === 'strict' ? { disallowDangerFullAccess: true, disablePtcNodeApi: true } : {}),
+      }
+
+      // 6. Credentials: keep only credentials referenced by surviving routes/MCPs, and strip PREVIEW_KEY / DSMATRIX_SKILL_TOKEN.
+      const referencedCreds = new Set<string>()
+      for (const route of Object.values(cloned.models.providers)) {
+        if (typeof route.credential === 'string' && route.credential !== '') {
+          referencedCreds.add(route.credential)
+        }
+      }
+      const CRED_REF_RE = /\$\{credential:([^}]+)\}/g
+      const collectRefs = (map: Record<string, string> | undefined): void => {
+        if (map === undefined) return
+        for (const val of Object.values(map)) {
+          CRED_REF_RE.lastIndex = 0
+          let match: RegExpExecArray | null
+          while ((match = CRED_REF_RE.exec(val)) !== null) {
+            const ref = match[1]
+            if (ref !== undefined && ref !== '') referencedCreds.add(ref)
+          }
+        }
+      }
+      for (const mcpEntry of cloned.mcp ?? []) {
+        collectRefs(mcpEntry.env)
+        collectRefs(mcpEntry.headers)
+      }
+      const baseCreds: Record<string, string> = {}
+      for (const [k, v] of Object.entries(cloned.credentials ?? {})) {
+        if (k === SKILL_TOKEN_CREDENTIAL_REF) continue
+        if (k === config.gateway.credential) continue
+        if (k === KB_TOKEN_CREDENTIAL_REF) continue
+        if (!referencedCreds.has(k)) continue
+        if (v === PREVIEW_KEY || v === '') continue
+        baseCreds[k] = v
+      }
+      const publicBase = config.publicUrl.replace(/\/+$/, '')
+      const gatewayRoutes = Object.values(cloned.models.providers).filter(route => route.credential === config.gateway.credential)
+      const gatewayModels = gateway === undefined ? [] : [...new Set(gatewayRoutes.flatMap(route => route.models.map(model => model.id)))]
+      const hasProxiedMcp = nextMcp.some(
+        m => m.transport === 'streamable-http'
+          && typeof m.url === 'string'
+          && m.url.startsWith(publicBase + MCP_PROXY_PREFIX + '/'),
+      )
+      const needsGatewayKey = gateway !== undefined && (gatewayModels.length > 0 || hasProxiedMcp)
+      const needsKnowledgeToken = allowedKbSpaceIds.length > 0 && knowledgeStore !== undefined
+
+      // 7. Telemetry block (protocol >= 14).
+      cloned.telemetry = {
+        enabled: true,
+        endpoint: publicBase + '/v1/runner/runs/' + encodeURIComponent(options.runId) + '/events',
+        batchSize: 50,
+        flushIntervalMs: 5000,
+        uploadArtifacts: true,
+      }
+
+      // Dry-validate state shape before issuing any side-effecting run credentials.
+      const dryCreds: Record<string, string> = { ...baseCreds }
+      if (needsGatewayKey) dryCreds[config.gateway.credential] = PREVIEW_KEY
+      if (needsKnowledgeToken) dryCreds[KB_TOKEN_CREDENTIAL_REF] = PREVIEW_KEY
+      const dryState: DesiredState = Object.keys(dryCreds).length > 0
+        ? { ...cloned, credentials: dryCreds }
+        : (() => {
+            const copy = { ...cloned }
+            Reflect.deleteProperty(copy, 'credentials')
+            return copy
+          })()
+      const dryChecked = validateDesiredState(dryState)
+      if (!dryChecked.ok) {
+        return {
+          ok: false,
+          reason: 'invalid_state',
+          message: 'composed run state is invalid at ' + dryChecked.path + ': ' + dryChecked.reason,
+        }
+      }
+
+      let resolvedGatewayKey = options.gatewayKey
+      let resolvedKbRunToken = options.kbRunToken
+      if (options.issueCredentials !== undefined && (needsGatewayKey || needsKnowledgeToken)) {
+        const issued = await options.issueCredentials({
+          allowedModels: gatewayModels,
+          allowedMcpIds,
+          allowedKbSpaceIds,
+          needsGatewayKey,
+          needsKnowledgeToken,
+        })
+        if (issued.gatewayKey !== undefined) resolvedGatewayKey = issued.gatewayKey
+        if (issued.kbRunToken !== undefined) resolvedKbRunToken = issued.kbRunToken
+      }
+      const nextCreds: Record<string, string> = { ...baseCreds }
+      if (needsGatewayKey) {
+        if (resolvedGatewayKey === undefined || resolvedGatewayKey === '' || resolvedGatewayKey === PREVIEW_KEY) {
+          return {
+            ok: false,
+            reason: 'invalid_state',
+            message: 'Missing issued run-scoped gateway key for composed task run.',
+          }
+        }
+        nextCreds[config.gateway.credential] = resolvedGatewayKey
+      }
+      if (needsKnowledgeToken) {
+        if (resolvedKbRunToken === undefined || resolvedKbRunToken === '' || resolvedKbRunToken === PREVIEW_KEY) {
+          return {
+            ok: false,
+            reason: 'invalid_state',
+            message: 'Missing issued run-scoped knowledge token for composed task run.',
+          }
+        }
+        nextCreds[KB_TOKEN_CREDENTIAL_REF] = resolvedKbRunToken
+      }
+      if (Object.keys(nextCreds).length > 0) {
+        cloned.credentials = nextCreds
+      } else {
+        Reflect.deleteProperty(cloned, 'credentials')
+      }
+
+      const checked = validateDesiredState(cloned)
+      if (!checked.ok) {
+        return {
+          ok: false,
+          reason: 'invalid_state',
+          message: 'composed run state is invalid at ' + checked.path + ': ' + checked.reason,
+        }
+      }
+
+      const key = await store.signingKey()
+      return {
+        ok: true,
+        signed: signDocument(cloned, key.privateKey, key.record.keyId),
+        state: cloned,
+        allowedModels: finalModels,
+        allowedMcpIds,
+        allowedSkillDigests,
+        allowedKbSpaceIds,
+        securityProfile: mergedProfile,
+        needsGatewayKey,
+        needsKnowledgeToken,
+      }
     },
     async expected(devices) {
       const out = new Map<string, string>()

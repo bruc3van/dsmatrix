@@ -1761,9 +1761,14 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
 
   /** The market's part of one person's desired state. */
   async function forPerson(person: User, cacheKey?: string) {
-    const [snapshot, mine, mineMcp] = await Promise.all([librarySnapshot(cacheKey), subscribed(person.id), subscribedMcps(person.id)])
+    const isService = person.account_kind === 'service'
+    const [snapshot, mine, mineMcp] = isService
+      ? [await librarySnapshot(cacheKey), new Set<string>(), new Set<string>()]
+      : await Promise.all([librarySnapshot(cacheKey), subscribed(person.id), subscribedMcps(person.id)])
     const { all, allSkills, mcpLibrary, hostedVersions } = snapshot
-    const library = allSkills.filter(item => item.distribution === 'everyone' || (item.distribution === 'optional' && mine.has(item.id)))
+    const library = person.account_kind === 'service'
+      ? []
+      : allSkills.filter(item => item.distribution === 'everyone' || (item.distribution === 'optional' && mine.has(item.id)))
     const hostedNames = new Set<string>()
     const approvedRegistries = new Map<string, string>()
     for (const item of all) {
@@ -1784,7 +1789,9 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
       blocked: all.filter(item => item.status === 'blocked').map(item => item.name),
       skills: library.map(item => ({ name: item.id, files: item.files })),
       skillsById: new Map<string, ManagedSkill>(allSkills.map(item => [item.id, { name: item.id, files: item.files }])),
-      mcp: enabledMcps.filter(item => item.distribution === 'everyone' || (item.distribution === 'optional' && mineMcp.has(item.id))).map(item => item.config),
+      mcp: person.account_kind === 'service'
+        ? []
+        : enabledMcps.filter(item => item.distribution === 'everyone' || (item.distribution === 'optional' && mineMcp.has(item.id))).map(item => item.config),
       mcpById: new Map(enabledMcps.map(item => [item.id, item.config])),
       proxiedMcpIds: new Set(mcpLibrary.filter(item => item.proxy && item.config.transport === 'streamable-http').map(item => item.id)),
     }

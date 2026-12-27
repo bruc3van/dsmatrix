@@ -19,27 +19,48 @@ const MAX_LITELLM_RESPONSE_BYTES = 1024 * 1024
 
 export interface IssuedKey { key: string; expiresAt?: number }
 
+export interface IssueKeyTarget {
+  deviceId?: string | null
+  runId?: string | null
+  allowedModels?: readonly string[] | null
+  allowedMcpIds?: readonly string[] | null
+}
+
 export interface GatewayAdapter {
   readonly kind: string
-  issue(person: { id: string; email?: string | null; name: string }, models: string[], deviceId: string): Promise<IssuedKey>
+  issue(person: { id: string; email?: string | null; name: string }, models: string[], target: string | IssueKeyTarget): Promise<IssuedKey>
   revoke(key: string): Promise<void>
+}
+
+function normalizeTarget(target: string | IssueKeyTarget): IssueKeyTarget {
+  return typeof target === 'string' ? { deviceId: target } : target
 }
 
 function litellm(config: GatewayConfig, fetchImpl: typeof fetch): GatewayAdapter {
   const headers = { authorization: 'Bearer ' + (config.masterKey ?? ''), 'content-type': 'application/json' }
   return {
     kind: 'litellm',
-    async issue(person, models, deviceId) {
+    async issue(person, models, rawTarget) {
+      const target = normalizeTarget(rawTarget)
+      const aliasSuffix = target.runId !== undefined && target.runId !== null
+        ? 'run-' + target.runId + '-' + randomToken(4)
+        : String(Date.now()) + '-' + randomToken(4)
       const response = await fetchImpl(config.url + '/key/generate', {
         method: 'POST',
         headers,
         body: JSON.stringify({
           user_id: person.id,
-          key_alias: 'dsmatrix-' + person.id + '-' + String(Date.now()),
+          key_alias: 'dsmatrix-' + person.id + '-' + aliasSuffix,
           duration: config.duration,
           ...models.length > 0 && { models },
           ...config.maxBudget !== undefined && { max_budget: config.maxBudget },
-          metadata: { issued_by: 'dsmatrix-server', email: person.email ?? undefined, name: person.name, device: deviceId },
+          metadata: {
+            issued_by: 'dsmatrix-server',
+            email: person.email ?? undefined,
+            name: person.name,
+            ...(target.deviceId !== undefined && target.deviceId !== null ? { device: target.deviceId } : {}),
+            ...(target.runId !== undefined && target.runId !== null ? { run_id: target.runId } : {}),
+          },
         }),
         signal: AbortSignal.timeout(20_000),
       })
@@ -67,9 +88,28 @@ function litellm(config: GatewayConfig, fetchImpl: typeof fetch): GatewayAdapter
 function direct(db: Db, tenantId: string): GatewayAdapter {
   return {
     kind: 'direct',
-    async issue(person, _models, deviceId) {
+    async issue(person, _models, rawTarget) {
+      const target = normalizeTarget(rawTarget)
       const key = 'sk-dsmatrix-' + randomToken(32)
-      await db.run('INSERT INTO proxy_keys (key_hash, tenant_id, user_id, device_id, created_at) VALUES ($1, $2, $3, $4, $5)', [sha256(key), tenantId, person.id, deviceId, Date.now()])
+      const allowedModelsJson = target.allowedModels !== undefined && target.allowedModels !== null
+        ? JSON.stringify(target.allowedModels)
+        : null
+      const allowedMcpIdsJson = target.allowedMcpIds !== undefined && target.allowedMcpIds !== null
+        ? JSON.stringify(target.allowedMcpIds)
+        : null
+      await db.run(
+        'INSERT INTO proxy_keys (key_hash, tenant_id, user_id, device_id, run_id, allowed_models_json, allowed_mcp_ids_json, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+        [
+          sha256(key),
+          tenantId,
+          person.id,
+          target.deviceId ?? null,
+          target.runId ?? null,
+          allowedModelsJson,
+          allowedMcpIdsJson,
+          Date.now(),
+        ],
+      )
       return { key }
     },
     async revoke(key) {

@@ -890,12 +890,14 @@ export async function inspectGatewaySlots(options: {
   securityStore: SecurityStore
   dlp: EffectiveGatewayDlp
   person: User
-  deviceId: string
+  deviceId: string | null
+  runId?: string
   endpoint: string
   slots: readonly GatewayDlpTextSlot[]
   preTruncated?: boolean
 }): Promise<GatewayDlpOutcome> {
-  const { store, securityStore, dlp, person, deviceId, endpoint, slots, preTruncated = false } = options
+  const { store, securityStore, dlp, person, deviceId, runId, endpoint, slots, preTruncated = false } = options
+  const auditScopeKey = deviceId ?? (runId !== undefined ? 'run:' + runId : 'unknown')
   if (!dlp.enabled || (slots.length === 0 && !preTruncated)) {
     return { verdict: 'allow', rewroteBody: false }
   }
@@ -996,6 +998,7 @@ export async function inspectGatewaySlots(options: {
           action: dlp.action,
           endpoint,
           deviceId,
+          ...(runId !== undefined ? { runId } : {}),
         },
       })
     } catch {
@@ -1035,6 +1038,7 @@ export async function inspectGatewaySlots(options: {
           action: dlp.action,
           endpoint,
           deviceId,
+          ...(runId !== undefined ? { runId } : {}),
         },
       })
     } catch {
@@ -1114,7 +1118,7 @@ export async function inspectGatewaySlots(options: {
     // Apply 60-second sliding-window deduplication per (ruleId, hmacFingerprint) only for observe-mode `gateway.dlp.detected`.
     if (
       entryAuditAction === 'gateway.dlp.detected'
-      && !securityStore.shouldEmitObservedAudit(deviceId, item.match.ruleId, item.match.hmacFingerprint)
+      && !securityStore.shouldEmitObservedAudit(auditScopeKey, item.match.ruleId, item.match.hmacFingerprint)
     ) {
       continue
     }
@@ -1138,6 +1142,7 @@ export async function inspectGatewaySlots(options: {
           hmacFingerprint: item.match.hmacFingerprint,
           historical: item.isHistorical,
           deviceId,
+          ...(runId !== undefined ? { runId } : {}),
         },
       })
     } catch (error) {
@@ -1189,10 +1194,12 @@ export function createResponseDlpObserver(options: {
   securityStore: SecurityStore
   dlp: EffectiveGatewayDlp
   person: User
-  deviceId: string
+  deviceId: string | null
+  runId?: string
   endpoint: string
 }): { push(text: string): void; flush(): void } {
-  const { store, securityStore, dlp, person, deviceId, endpoint } = options
+  const { store, securityStore, dlp, person, deviceId, runId, endpoint } = options
+  const auditScopeKey = deviceId ?? (runId !== undefined ? 'run:' + runId : 'unknown')
   const OVERLAP_CHARS = 4096
   const WINDOW_TRIGGER_CHARS = 16_384
   let buffer = ''
@@ -1220,7 +1227,7 @@ export function createResponseDlpObserver(options: {
       const key = match.ruleId + ':' + match.hmacFingerprint
       if (seen.has(key)) continue
       seen.add(key)
-      if (!securityStore.shouldEmitObservedAudit(deviceId, match.ruleId, match.hmacFingerprint)) continue
+      if (!securityStore.shouldEmitObservedAudit(auditScopeKey, match.ruleId, match.hmacFingerprint)) continue
       emitted += 1
       const eventId = newId('dlp')
       void store.audit({
@@ -1239,6 +1246,7 @@ export function createResponseDlpObserver(options: {
           matchCount: res.matches.length,
           hmacFingerprint: match.hmacFingerprint,
           deviceId,
+          ...(runId !== undefined ? { runId } : {}),
         },
       }).catch(() => undefined)
     }

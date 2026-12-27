@@ -339,6 +339,10 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
   async function resolvePerson(identity: SignedInIdentity, configFingerprint?: string): Promise<User> {
     const { provider, subject, name } = identity
     let person = await store.userByIdentity(provider, subject)
+    if (person !== undefined && person.account_kind !== 'human') {
+      await store.audit({ actorType: 'system', action: 'login.refused', target: person.id, detail: { provider, reason: 'service_account_forbidden' } })
+      throw new HttpError(403, 'service_account_operation_forbidden', 'Service accounts cannot sign in interactively.')
+    }
     if (person === undefined && identity.directoryBound) {
       // People of a directory source come only from its directory.
       await store.audit({ actorType: 'system', action: 'login.refused', detail: { provider, reason: 'not_in_directory' } })
@@ -525,6 +529,10 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
         await store.audit({ actorType: 'system', action: 'login.refused', target: record.user.id, detail: { provider: 'password', reason: 'account_locked' } })
         return { kind: 'retry', flow: current, errorCode: 'account_locked', email, lockedMinutes }
       }
+      if (record.user.account_kind !== 'human') {
+        await store.audit({ actorType: 'system', action: 'login.refused', target: record.user.id, detail: { provider: 'password', reason: 'service_account_forbidden' } })
+        throw new HttpError(403, 'service_account_operation_forbidden', 'Service accounts cannot sign in interactively.')
+      }
       if (record.user.status !== 'active') {
         await store.audit({ actorType: 'system', action: 'login.refused', target: record.user.id, detail: { provider: 'password', reason: 'user_disabled' } })
         if (current.kind === 'client' && current.client_redirect !== null) return { kind: 'refused', flow: current, errorCode: 'user_disabled' }
@@ -555,6 +563,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     if (current.pending_user_id === null) throw new HttpError(400, 'login_state')
     const record = await store.userAuthRecord(current.pending_user_id)
     if (record === undefined) throw new HttpError(400, 'login_state')
+    if (record.user.account_kind !== 'human') throw new HttpError(403, 'service_account_operation_forbidden', 'Service accounts cannot sign in interactively.')
     if (record.password_hash === null || record.must_change_password === 0) throw new HttpError(400, 'login_state')
     if (record.user.status !== 'active') throw new HttpError(403, 'user_disabled', 'Your DSMatrix access is disabled.')
     if (current.kind === 'console' && !(await allowedInConsole(record.user))) {
@@ -597,6 +606,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
       const now = Date.now()
       const record = await store.userAuthRecord(userId)
       if (record === undefined) throw new HttpError(404, 'user_not_found')
+      if (record.user.account_kind !== 'human') throw new HttpError(400, 'service_account_operation_forbidden', 'Service accounts do not support passwords.')
       if (record.password_hash === null) throw new HttpError(400, 'password_not_set', 'No local password is set for this account.')
       if (record.locked_until !== null && record.locked_until > now) {
         throw new HttpError(429, 'account_locked', 'Too many failed password attempts; account is temporarily locked.')
@@ -701,7 +711,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
       if (row.client_redirect !== form.get('redirect_uri')) throw new HttpError(400, 'invalid_grant')
       if (!safeEqual(pkceChallenge(form.get('code_verifier') ?? ''), row.code_challenge)) throw new HttpError(400, 'invalid_grant')
       person = await store.user(row.user_id)
-      if (person?.status !== 'active') throw new HttpError(400, 'invalid_grant')
+      if (person?.status !== 'active' || person.account_kind !== 'human') throw new HttpError(400, 'invalid_grant')
       issued = await createSession(person, 'client')
     } else if (grant === 'refresh_token') {
       const presented = sha256(form.get('refresh_token') ?? '')
@@ -719,7 +729,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
       person = await store.user(session.user_id)
       // Off-boarded: say so explicitly (before "revoked", which off-boarding
       // also sets), so the device removes the organisation's configuration.
-      if (person?.status !== 'active') throw new HttpError(403, 'user_disabled')
+      if (person?.status !== 'active' || person.account_kind !== 'human') throw new HttpError(403, 'user_disabled')
       if (Number(session.revoked) !== 0) {
         if (session.revoked_reason === 'device_evicted') throw new HttpError(401, 'device_evicted', 'This device was signed out because the account signed in on another device.')
         if (session.revoked_reason === 'idle_timeout') throw new HttpError(401, 'session_idle_expired', 'Your session expired due to inactivity.')
@@ -854,12 +864,15 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
       return { status: 'invalid', code: 'session_idle_expired' }
     }
     const person = await store.user(row.user_id)
-    if (person === undefined) return { status: 'invalid', code: 'unauthorized' }
+    if (person === undefined || person.account_kind !== 'human') return { status: 'invalid', code: 'unauthorized' }
     return { status: 'ok', person, sessionId: row.session_id, deviceId: session.device_id ?? null, lastActiveAt: session.last_active_at ?? null }
   }
 
   /** Console sign-in finished: a browser session cookie value. */
   async function consoleSession(person: User, flowId?: string, options?: { closeBootstrap?: boolean }): Promise<string> {
+    if (person.account_kind !== 'human') {
+      throw new HttpError(403, 'service_account_operation_forbidden', 'Service accounts cannot open the console.')
+    }
     if (!(await allowedInConsole(person))) {
       throw new HttpError(403, 'not_an_administrator', 'Only administrators, auditors, and delegated knowledge base managers can open the console.')
     }
@@ -942,7 +955,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
       return { status: 'invalid', code: 'session_idle_expired' }
     }
     const person = await store.user(session.user_id)
-    if (person?.status !== 'active' || !(await allowedInConsole(person))) return { status: 'invalid', code: 'unauthorized' }
+    if (person?.status !== 'active' || person.account_kind !== 'human' || !(await allowedInConsole(person))) return { status: 'invalid', code: 'unauthorized' }
     if (options.touch !== false) await touchSession(session.id, session.last_active_at, now)
     return { status: 'ok', person, sessionId: session.id }
   }

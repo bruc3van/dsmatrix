@@ -12,6 +12,8 @@ services:
       DSMATRIX_BOOTSTRAP_TOKEN: ${DSMATRIX_BOOTSTRAP_TOKEN:-}
       DSMATRIX_DEV_LOGIN: ${DSMATRIX_DEV_LOGIN:-0}
       DSMATRIX_AUTO_PROVISION: ${DSMATRIX_AUTO_PROVISION:-0}
+      DSMATRIX_ARTIFACTS_DIR: /data/artifact-blobs
+      DSMATRIX_RUN_RETENTION_DAYS: ${DSMATRIX_RUN_RETENTION_DAYS:-90}
       DATABASE_URL: postgres://dsmatrix:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/dsmatrix
     ports:
       - '127.0.0.1:${DSMATRIX_LOCAL_PORT:-8080}:8080'
@@ -20,6 +22,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    networks:
+      - dsmatrix-backend-net
   postgres:
     image: dsmatrix-offline/postgres:16-amd64
     platform: linux/amd64
@@ -36,6 +40,15 @@ services:
       interval: 3s
       timeout: 3s
       retries: 20
+    networks:
+      - dsmatrix-backend-net
+networks:
+  dsmatrix-backend-net:
+    internal: true
+  dsmatrix-exec-net:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_icc: "false"
 volumes:
   postgres-data:
   server-data:

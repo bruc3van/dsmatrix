@@ -170,6 +170,8 @@ export interface RequestRecord {
   userId: string
   /** The device whose key sent the request. */
   deviceId?: string | null
+  /** The task run whose key sent the request. */
+  runId?: string | null
   departmentId: string | null
   startedAt: number
   endpoint: string
@@ -194,6 +196,7 @@ export interface UsageFilter { from: string; to: string; userId?: string; depart
 export interface McpRequestRecord {
   userId: string
   deviceId?: string | null
+  runId?: string | null
   departmentId: string | null
   startedAt: number
   mcpId: string
@@ -547,14 +550,14 @@ export function createMetering(
         newId('req'), tenantId, entry.userId, entry.departmentId, entry.startedAt, item.day, entry.endpoint, entry.model,
         entry.servedModel ?? null, entry.upstreamId ?? null, entry.fallbackFrom ?? null, entry.client ?? null, entry.stream ? 1 : 0,
         entry.status, entry.httpStatus, entry.error ?? null, entry.stopReason ?? null,
-        entry.tokens.input, entry.tokens.cacheRead, entry.tokens.output, entry.tokens.reasoning, entry.costMicros, entry.ttftMs ?? null, entry.durationMs, entry.deviceId ?? null,
+        entry.tokens.input, entry.tokens.cacheRead, entry.tokens.output, entry.tokens.reasoning, entry.costMicros, entry.ttftMs ?? null, entry.durationMs, entry.deviceId ?? null, entry.runId ?? null,
       )
       valuesSql.push(
         '($' + String(offset + 1) + ', $' + String(offset + 2) + ', $' + String(offset + 3) + ', $' + String(offset + 4) + ', $' + String(offset + 5)
         + ', $' + String(offset + 6) + ', $' + String(offset + 7) + ', $' + String(offset + 8) + ', $' + String(offset + 9) + ', $' + String(offset + 10)
         + ', $' + String(offset + 11) + ', $' + String(offset + 12) + ', $' + String(offset + 13) + ', $' + String(offset + 14) + ', $' + String(offset + 15)
         + ', $' + String(offset + 16) + ', $' + String(offset + 17) + ', $' + String(offset + 18) + ', $' + String(offset + 19) + ', $' + String(offset + 20)
-        + ', $' + String(offset + 21) + ', $' + String(offset + 22) + ', $' + String(offset + 23) + ', $' + String(offset + 24) + ', $' + String(offset + 25) + ')',
+        + ', $' + String(offset + 21) + ', $' + String(offset + 22) + ', $' + String(offset + 23) + ', $' + String(offset + 24) + ', $' + String(offset + 25) + ', $' + String(offset + 26) + ')',
       )
       if (item.daily !== undefined) {
         const key = item.daily.userId + '|' + item.day
@@ -578,7 +581,7 @@ export function createMetering(
       }
     }
     const insertSql = 'INSERT INTO gateway_requests (id, tenant_id, user_id, department_id, started_at, day, endpoint, model, served_model, upstream_id, fallback_from, client, stream, '
-      + 'status, http_status, error, stop_reason, input_tokens, cache_read_tokens, output_tokens, reasoning_tokens, cost_micros, ttft_ms, duration_ms, device_id) '
+      + 'status, http_status, error, stop_reason, input_tokens, cache_read_tokens, output_tokens, reasoning_tokens, cost_micros, ttft_ms, duration_ms, device_id, run_id) '
       + 'VALUES ' + valuesSql.join(', ')
     if (dailyTotals.size === 0) {
       await db.run(insertSql, params)
@@ -802,15 +805,15 @@ export function createMetering(
         valuesSql.push(
           '($' + String(base + 1) + ', $' + String(base + 2) + ', $' + String(base + 3) + ', $' + String(base + 4) + ', $' + String(base + 5)
           + ', $' + String(base + 6) + ', $' + String(base + 7) + ', $' + String(base + 8) + ', $' + String(base + 9) + ', $' + String(base + 10)
-          + ', $' + String(base + 11) + ', $' + String(base + 12) + ', $' + String(base + 13) + ', $' + String(base + 14) + ', $' + String(base + 15) + ')',
+          + ', $' + String(base + 11) + ', $' + String(base + 12) + ', $' + String(base + 13) + ', $' + String(base + 14) + ', $' + String(base + 15) + ', $' + String(base + 16) + ')',
         )
         params.push(
-          newId('mreq'), tenantId, entry.userId, entry.deviceId ?? null, entry.departmentId, entry.startedAt, localDay(entry.startedAt, timeZone),
+          newId('mreq'), tenantId, entry.userId, entry.deviceId ?? null, entry.runId ?? null, entry.departmentId, entry.startedAt, localDay(entry.startedAt, timeZone),
           entry.mcpId, entry.method, entry.toolName ?? null, entry.client ?? null, entry.status, entry.httpStatus, entry.error ?? null, entry.durationMs,
         )
       }
       await db.run(
-        'INSERT INTO mcp_requests (id, tenant_id, user_id, device_id, department_id, started_at, day, mcp_id, method, tool_name, client, status, http_status, error, duration_ms) VALUES '
+        'INSERT INTO mcp_requests (id, tenant_id, user_id, device_id, run_id, department_id, started_at, day, mcp_id, method, tool_name, client, status, http_status, error, duration_ms) VALUES '
         + valuesSql.join(', '),
         params,
       )
@@ -1036,7 +1039,7 @@ export function createMetering(
   }
 
   /** The limits that cover one person: the organisation's, their departments', and their own or the member default. */
-  async function quotasFor(person: { id: string; department_id: string | null }, filter?: { targetType?: QuotaTarget; targetId?: string | null }): Promise<Quota[]> {
+  async function quotasFor(person: { id: string; department_id: string | null; account_kind?: 'human' | 'service' }, filter?: { targetType?: QuotaTarget; targetId?: string | null }): Promise<Quota[]> {
     let all = await quotas()
     if (filter?.targetType !== undefined) {
       all = all.filter(quota => quota.targetType === filter.targetType)
@@ -1047,10 +1050,11 @@ export function createMetering(
     if (all.length === 0) return []
     const departments = await ancestors(person.department_id)
     const own = all.filter(quota => quota.scopeType === 'user' && quota.scopeId === person.id)
+    const isService = person.account_kind === 'service'
     return all.filter(quota => quota.scopeType === 'tenant'
       || (quota.scopeType === 'department' && quota.scopeId !== null && departments.includes(quota.scopeId))
       || (quota.scopeType === 'user' && quota.scopeId === person.id)
-      || (quota.scopeType === 'member_default' && !own.some(mine => mine.targetType === quota.targetType && mine.targetId === quota.targetId && mine.period === quota.period && mine.metric === quota.metric)))
+      || (!isService && quota.scopeType === 'member_default' && !own.some(mine => mine.targetType === quota.targetType && mine.targetId === quota.targetId && mine.period === quota.period && mine.metric === quota.metric)))
   }
 
   /** What a limit has used in its current window, for one person when the limit is per person. */
@@ -1084,7 +1088,7 @@ export function createMetering(
   }
 
   /** Every limit that covers a person, with what is used and when it resets. */
-  async function statusFor(person: { id: string; department_id: string | null }, now = Date.now()) {
+  async function statusFor(person: { id: string; department_id: string | null; account_kind?: 'human' | 'service' }, now = Date.now()) {
     const out = []
     for (const quota of await quotasFor(person)) {
       const { used, reset } = await usedBy(quota, person.id, now)
@@ -1154,7 +1158,7 @@ export function createMetering(
    * Whether a request may go ahead. A spent blocking limit refuses it; a
    * spent fallback limit sends it to its fallback model instead.
    */
-  async function check(person: { id: string; department_id: string | null }, now = Date.now()) {
+  async function check(person: { id: string; department_id: string | null; account_kind?: 'human' | 'service' }, now = Date.now()) {
     const applicable = await quotasFor(person, { targetType: 'llm' })
     if (applicable.length === 0) return { kind: 'ok' as const }
     const measured = await usageForApplicable(applicable, person.id, now)
@@ -1167,7 +1171,7 @@ export function createMetering(
   }
 
   /** Whether an MCP tool call batch of `count` calls may go ahead. */
-  async function checkMcp(person: { id: string; department_id: string | null }, mcpId: string, now = Date.now(), count = 1) {
+  async function checkMcp(person: { id: string; department_id: string | null; account_kind?: 'human' | 'service' }, mcpId: string, now = Date.now(), count = 1) {
     const applicable = await quotasFor(person, { targetType: 'mcp', targetId: mcpId })
     if (applicable.length === 0) return { kind: 'ok' as const }
     const measured = await usageForApplicable(applicable, person.id, now)
@@ -1181,11 +1185,16 @@ export function createMetering(
   async function overview(now = Date.now()) {
     const all = await quotas()
     const out = []
+    let humanIds: Set<string> | undefined
     for (const quota of all) {
       if (quota.scopeType !== 'member_default') {
         const { used, reset } = await usedBy(quota, undefined, now)
         out.push({ quota, used, reset, people: [] as Array<{ userId: string; used: number }> })
         continue
+      }
+      if (humanIds === undefined) {
+        const humans = await db.all<{ id: string }>("SELECT id FROM users WHERE tenant_id = $1 AND account_kind = 'human'", [tenantId])
+        humanIds = new Set(humans.map(u => u.id))
       }
       const window = periodWindow(quota.period, now, timeZone)
       let rows: Array<{ user_id: string; used: number }>
@@ -1205,7 +1214,7 @@ export function createMetering(
       }
       const overridden = new Set(all.filter(item => item.scopeType === 'user' && item.targetType === quota.targetType && item.targetId === quota.targetId && item.period === quota.period && item.metric === quota.metric).map(item => item.scopeId))
       const matchedPeople = rows.map(row => ({ userId: row.user_id, used: Number(row.used) || 0 }))
-        .filter(row => !overridden.has(row.userId) && row.used >= quota.amount * 0.8).sort((a, b) => b.used - a.used)
+        .filter(row => humanIds?.has(row.userId) === true && !overridden.has(row.userId) && row.used >= quota.amount * 0.8).sort((a, b) => b.used - a.used)
       out.push({ quota, used: null, reset: window.rolling ? null : window.reset ?? null, people: matchedPeople.slice(0, 100), totalPeople: matchedPeople.length })
     }
     return out

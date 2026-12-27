@@ -769,7 +769,9 @@ export class KnowledgeSyncEngine {
     this.cleanupOnDemandCache()
     this.refreshSpacesFromDesired()
     this.startWatching()
-    void this.syncNow()
+    if (this.config.onDemandOnly !== true) {
+      void this.syncNow()
+    }
   }
 
   dispose(): void {
@@ -935,7 +937,9 @@ export class KnowledgeSyncEngine {
     this.activeAbort = undefined
     this.snapshot = { ...this.snapshot, authError: undefined }
     this.emit()
-    this.scheduleSync(50)
+    if (this.config.onDemandOnly !== true) {
+      this.scheduleSync(50)
+    }
   }
 
   private waitForCredentialSettle(ms: number, signal?: AbortSignal): Promise<void> {
@@ -967,10 +971,14 @@ export class KnowledgeSyncEngine {
     if (this.disposed) return
     const dir = dirname(this.desiredFile)
     mkdirSync(dir, { recursive: true })
-    try {
+    const installWatcher = (): void => {
       this.watcher?.close()
       const watcher = watch(dir, (_eventType, filename) => {
         if (filename !== null && filename !== this.desiredFile.split(/[/\\]/).pop()) return
+        if (this.config.onDemandOnly === true) {
+          this.refreshSpacesFromDesired()
+          return
+        }
         this.scheduleSync(120)
       })
       watcher.on('error', () => {
@@ -986,7 +994,10 @@ export class KnowledgeSyncEngine {
       })
       watcher.unref?.()
       this.watcher = watcher
-    } catch {
+    }
+    try {
+      installWatcher()
+    } catch (_watcherUnsupported) {
       // Directory watcher unsupported on some virtual filesystems; syncNow still works.
     }
   }
@@ -1790,6 +1801,10 @@ export class KnowledgeSyncEngine {
   }
 
   async syncNow(options?: { forceManifest?: boolean }): Promise<KnowledgeSnapshot> {
+    if (this.config.onDemandOnly === true) {
+      this.refreshSpacesFromDesired()
+      return this.snapshot
+    }
     const forceManifest = options?.forceManifest === true
     if (forceManifest) this.resetLockedRetry()
     if (this.syncRunning) {

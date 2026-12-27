@@ -42,6 +42,9 @@ export const LOCKED_PATCH_IDS = new Set([
   'message-feedback', 'ui-message-feedback', 'ui-settings-session-log', 'deepseek-chat-import',
   'remote-connection', 'ui-device-info',
   'plugin-recommendations', 'client-ui-plugin-recommendations',
+  'credentials', 'authorization',
+  'headless-tool-present', 'headless-deliverable-file-references',
+  'headless-office-kit', 'headless-tool-document', 'headless-skill-office',
   WORKBENCH_PLUGIN_ID,
   POLICY_PLUGIN_ID,
   KNOWLEDGE_PLUGIN_ID,
@@ -72,6 +75,8 @@ export interface ReconcileOptions {
   builtinPlugins?: BuiltinPluginEntries
   serverUrl?: string
   skillBlobsDir?: string
+  kbPreloadFiles?: boolean
+  enterpriseHostConfig?: Record<string, unknown>
   chinese?(): boolean
 }
 
@@ -322,6 +327,8 @@ export function managedPatchEntries(
     dshHome?: string
     clientHome?: string
     serverUrl?: string
+    kbPreloadFiles?: boolean
+    enterpriseHostConfig?: Record<string, unknown>
     inheritedMcpServers?: Record<string, unknown>
   } = {},
 ): unknown[] {
@@ -378,6 +385,52 @@ export function managedPatchEntries(
     { id: 'plugin-recommendations', disabled: true },
     { id: 'client-ui-plugin-recommendations', disabled: true },
   )
+  const isHeadless = targetProfile === 'headless'
+  const mcps = state.mcp ?? []
+  const mcpServers: Record<string, unknown> = { ...inheritedMcpServers }
+  for (const server of mcps) {
+    mcpServers[server.name] = server.transport === 'stdio'
+      ? {
+          transport: 'stdio',
+          command: server.command,
+          ...server.args !== undefined && server.args.length > 0 && { args: [...server.args] },
+          ...server.env !== undefined && Object.keys(server.env).length > 0 && { env: { ...server.env } },
+          ...server.cwd !== undefined && { cwd: server.cwd },
+          enabled: server.enabled !== false,
+        }
+      : {
+          transport: 'streamable-http',
+          url: server.url,
+          ...server.headers !== undefined && Object.keys(server.headers).length > 0 && { headers: { ...server.headers } },
+          enabled: server.enabled !== false,
+        }
+  }
+  if (isHeadless) {
+    // Upstream headless patch disables credentials by default; re-enable for managed MCP and KB tokens.
+    // Keep mcp-manager in its own insert entry so locked-overlay partitioning stays explicit.
+    entries.push(
+      { id: 'credentials', disabled: false },
+      { id: 'authorization', disabled: false },
+      {
+        insert: [
+          { id: 'mcp-manager', name: '@deepseek-ai/dsh-mcp-manager', config: { servers: mcpServers } },
+        ],
+      },
+      {
+        insert: [
+          { id: 'headless-tool-present', name: '@deepseek-ai/dsh-tool-present' },
+          { id: 'headless-deliverable-file-references', name: '@deepseek-ai/dsh-deliverable-file-references' },
+          {
+            id: 'headless-office-kit',
+            name: '@deepseek-ai/dsh-office-kit',
+            ...(options.dshHome !== undefined ? { config: { outputDirectory: join(options.dshHome, 'office-kit', 'outputs') } } : {}),
+          },
+          { id: 'headless-tool-document', name: '@deepseek-ai/dsh-tool-document' },
+          { id: 'headless-skill-office', name: '@deepseek-ai/dsh-skill-office', config: { pythonEnvironment: 'user' } },
+        ],
+      },
+    )
+  }
   const denyCapabilities = state.tools?.denyCapabilities ?? []
   const rawToolDeny = state.tools?.deny ?? []
   const cuaDisabled = state.cua?.disabled === true
@@ -428,31 +481,13 @@ export function managedPatchEntries(
       },
     })
   }
-  const mcps = state.mcp ?? []
-  if (mcps.length > 0 || !allowUserDefinedMcp) {
-    const servers: Record<string, unknown> = { ...inheritedMcpServers }
-    for (const server of mcps) {
-      servers[server.name] = server.transport === 'stdio'
-        ? {
-            transport: 'stdio',
-            command: server.command,
-            ...server.args !== undefined && server.args.length > 0 && { args: [...server.args] },
-            ...server.env !== undefined && Object.keys(server.env).length > 0 && { env: { ...server.env } },
-            ...server.cwd !== undefined && { cwd: server.cwd },
-            enabled: server.enabled !== false,
-          }
-        : {
-            transport: 'streamable-http',
-            url: server.url,
-            ...server.headers !== undefined && Object.keys(server.headers).length > 0 && { headers: { ...server.headers } },
-            enabled: server.enabled !== false,
-          }
-    }
-    entries.push({ id: 'mcp-manager', disabled: false, config: { servers } })
+  if (!isHeadless && (mcps.length > 0 || !allowUserDefinedMcp)) {
+    entries.push({ id: 'mcp-manager', disabled: false, config: { servers: mcpServers } })
   }
   const managedMcps = mcps.map(server => server.name)
   const compiledDeny = compileDeniedTools(state.tools, managedMcps)
-  const deny = [...new Set([...compiledDeny.exact, 'web_search'])]
+  const headlessDefaultDeny = isHeadless ? ['ask_user_question', 'plugin_manager', 'plugin_market'] : []
+  const deny = [...new Set([...compiledDeny.exact, 'web_search', ...headlessDefaultDeny])]
 
   const hasNetworkRestrictions = (state.security?.network?.egress?.denyDomains?.length ?? 0) > 0
     || (state.security?.network?.egress?.allowDomains?.length ?? 0) > 0
@@ -468,7 +503,8 @@ export function managedPatchEntries(
     || (state.security.files?.boundary !== undefined && state.security.files.boundary.mode !== 'host')
   )
   const shouldDisablePtcNodeApi = !deny.includes('run_code') && (
-    state.security?.disablePtcNodeApi === true
+    isHeadless
+    || state.security?.disablePtcNodeApi === true
     || hasFileRestrictions
     || hasNetworkRestrictions
     || hasExtraToolDenials
@@ -506,6 +542,7 @@ export function managedPatchEntries(
         knowledgeDir,
         desiredFile: join(knowledgeDir, KNOWLEDGE_DESIRED_FILE),
         dshHome: options.dshHome,
+        ...(isHeadless ? { onDemandOnly: options.kbPreloadFiles !== true } : {}),
         ...(state.knowledge.maxFileBytes !== undefined ? { maxFileBytes: state.knowledge.maxFileBytes } : {}),
         ...(state.knowledge.maxLocalBytes !== undefined ? { maxLocalBytes: state.knowledge.maxLocalBytes } : {}),
       },
@@ -516,11 +553,44 @@ export function managedPatchEntries(
       disabled: true,
     })
   }
+  if (options.builtinPlugins?.enterpriseHost !== undefined && options.builtinPlugins.enterpriseHost !== '' && (state.telemetry !== undefined || options.enterpriseHostConfig !== undefined)) {
+    const existingTelemetryCfg = options.enterpriseHostConfig?.['telemetry'] !== undefined && typeof options.enterpriseHostConfig['telemetry'] === 'object' && options.enterpriseHostConfig['telemetry'] !== null
+      ? options.enterpriseHostConfig['telemetry'] as Record<string, unknown>
+      : {}
+    const existingDlpCfg = existingTelemetryCfg['dlp'] !== undefined && typeof existingTelemetryCfg['dlp'] === 'object' && existingTelemetryCfg['dlp'] !== null
+      ? existingTelemetryCfg['dlp'] as Record<string, unknown>
+      : {}
+    const stateDlp = state.security?.dlp
+    const mergedDlp = stateDlp !== undefined || Object.keys(existingDlpCfg).length > 0
+      ? {
+          enabled: stateDlp?.enabled ?? true,
+          ...(stateDlp?.excludePublicExamples !== undefined ? { excludePublicExamples: stateDlp.excludePublicExamples } : {}),
+          ...(stateDlp?.ignorePatterns !== undefined ? { ignorePatterns: [...stateDlp.ignorePatterns] } : {}),
+          ...existingDlpCfg,
+          action: 'redact' as const,
+        }
+      : undefined
+    const telemetryCfg = {
+      ...(state.telemetry ?? {}),
+      ...existingTelemetryCfg,
+      ...(mergedDlp !== undefined ? { dlp: mergedDlp } : {}),
+      ...(options.dshHome !== undefined ? { dshHome: options.dshHome } : {}),
+    }
+    entries.push({
+      id: ENTERPRISE_HOST_PLUGIN_ID,
+      disabled: false,
+      config: {
+        ...(options.enterpriseHostConfig ?? {}),
+        telemetry: telemetryCfg,
+      },
+    })
+  }
+  const lockedIdSet = isHeadless ? new Set([...LOCKED_PATCH_IDS, 'mcp-manager']) : LOCKED_PATCH_IDS
+  const entryIds = new Set<string>()
+  collectEntryIds(entries, entryIds)
   const lockedIds = [
     ...new Set([
-      ...entries
-        .map(row => (row as { id?: unknown }).id)
-        .filter((id): id is string => typeof id === 'string' && LOCKED_PATCH_IDS.has(id)),
+      ...[...entryIds].filter(id => lockedIdSet.has(id)),
       WORKBENCH_PLUGIN_ID,
     ]),
   ]
@@ -824,6 +894,8 @@ function reconcilePatch(
         dshHome,
         ...(options.clientHome !== undefined ? { clientHome: options.clientHome } : {}),
         ...(options.serverUrl !== undefined ? { serverUrl: options.serverUrl } : {}),
+        ...(options.kbPreloadFiles !== undefined ? { kbPreloadFiles: options.kbPreloadFiles } : {}),
+        ...(options.enterpriseHostConfig !== undefined ? { enterpriseHostConfig: options.enterpriseHostConfig } : {}),
         inheritedMcpServers: personalMcps.effective,
       })
   const homePatch = join(dshHome, 'cordis.patch.yml')
@@ -831,7 +903,10 @@ function reconcilePatch(
   try { homeSource = readFileSync(homePatch, 'utf8') } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
   }
-  const locked = rows.filter(row => isManagedPatchEntry(row, LOCKED_PATCH_IDS))
+  const effectiveLockedIds: ReadonlySet<string> = targetProfile === 'headless'
+    ? new Set([...LOCKED_PATCH_IDS, 'mcp-manager'])
+    : LOCKED_PATCH_IDS
+  const locked = rows.filter(row => isManagedPatchEntry(row, effectiveLockedIds))
   const entries = rows.filter(row => !locked.includes(row))
   const lockedHasDefaultModel = locked.some(row => isManagedPatchEntry(row, new Set(['agent-default-model'])))
   const homeModelSource = effectiveLockedOverlayPath !== undefined ? homeSource : withoutManagedBlock(homeSource)
@@ -857,7 +932,7 @@ function reconcilePatch(
     const editHome = homeEntries.length > 0 || homeSource.includes(MANAGED_BLOCK_START)
     const homePatchExists = existsSync(homePatch)
     const validatedHomePatch = homePatchExists && homeSource.trim() !== ''
-      ? patchWithManagedBlock(homeSource, homeEntries, LOCKED_PATCH_IDS)
+      ? patchWithManagedBlock(homeSource, homeEntries, effectiveLockedIds)
       : homeSource
     let resetCorruptedHome = false
     if (validatedHomePatch === undefined) {

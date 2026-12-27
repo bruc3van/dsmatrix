@@ -104,6 +104,8 @@ export interface RetentionConfig {
   runKnowledgeRetention?: (now: number) => Promise<void>
   /** Optional incremental search index backfill hook for upgraded knowledge base documents. */
   backfillKnowledgeSearch?: () => Promise<void>
+  /** Optional automation run / event / orphan artifact blob retention hook. */
+  runAutomationRetention?: (now: number) => Promise<void>
 }
 
 export interface RetentionResult {
@@ -159,6 +161,9 @@ export async function runRetention(db: Db, tenantId: string, config: RetentionCo
   }
   if (config.backfillKnowledgeSearch !== undefined) {
     await config.backfillKnowledgeSearch()
+  }
+  if (config.runAutomationRetention !== undefined) {
+    await config.runAutomationRetention(now)
   }
   return { signIn, requests, audit, deviceProofs, staleTempFiles }
 }

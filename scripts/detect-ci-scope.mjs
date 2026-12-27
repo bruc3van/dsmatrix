@@ -46,6 +46,7 @@ const DESKTOP_PACKAGE_FILES = new Set([
   'scripts/build-pro.mjs',
   'scripts/build-workbench-plugin.mjs',
   'scripts/build-knowledge-plugin.mjs',
+  'scripts/build-enterprise-host-plugin.mjs',
   'scripts/prepare-upstream-host.mjs',
   'scripts/lib/verify-sandboxed-preload.mjs',
   'scripts/package-desktop.mjs',

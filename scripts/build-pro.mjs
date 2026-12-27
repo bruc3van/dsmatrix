@@ -77,6 +77,11 @@ export async function buildProArtifacts({ stageToUpstreamLib = true } = {}) {
     const { buildKnowledgePlugin } = await import('./build-knowledge-plugin.mjs')
     await buildKnowledgePlugin()
   }
+  const buildEnterpriseHostScript = join(ROOT_DIR, 'scripts', 'build-enterprise-host-plugin.mjs')
+  if (existsSync(buildEnterpriseHostScript)) {
+    const { buildEnterpriseHostPlugin } = await import('./build-enterprise-host-plugin.mjs')
+    await buildEnterpriseHostPlugin()
+  }
 
   if (stageToUpstreamLib && existsSync(UPSTREAM_DESKTOP_DIR)) {
     const upstreamLibDir = join(UPSTREAM_DESKTOP_DIR, 'lib')

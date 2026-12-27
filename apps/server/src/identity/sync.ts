@@ -13,6 +13,7 @@
  * @module @dsmatrix/server/identity/sync
  */
 
+import { appendAuditInTransaction } from '../audit.ts'
 import { newId } from '../crypto.ts'
 import { leaderLockId, retryTransaction, type Db } from '../db.ts'
 import { HttpError } from '../http.ts'
@@ -101,8 +102,8 @@ export function createDirectorySync(options: DirectorySyncOptions) {
 
   async function plan(snapshot: DirectorySnapshot): Promise<SyncPlan> {
     const managedDepartments = await db.all<ManagedDepartment>('SELECT id, name, parent_id, external_id FROM departments WHERE tenant_id = $1 AND source = $2', [tenantId, source])
-    const managedUsers = await db.all<ManagedUser>('SELECT id, name, email, status, disabled_by, department_id, external_id FROM users WHERE tenant_id = $1 AND source = $2', [tenantId, source])
-    const unmanaged = await db.all<{ id: string; name: string; email: string | null }>('SELECT id, name, email FROM users WHERE tenant_id = $1 AND source IS NULL AND email IS NOT NULL', [tenantId])
+    const managedUsers = await db.all<ManagedUser>("SELECT id, name, email, status, disabled_by, department_id, external_id FROM users WHERE tenant_id = $1 AND source = $2 AND account_kind = 'human'", [tenantId, source])
+    const unmanaged = await db.all<{ id: string; name: string; email: string | null }>("SELECT id, name, email FROM users WHERE tenant_id = $1 AND source IS NULL AND email IS NOT NULL AND account_kind = 'human'", [tenantId])
 
     // Departments: only ones the snapshot can place (a parent outside the visible range makes it top level).
     const listed = new Map(snapshot.departments.map(dep => [dep.externalId, dep]))
@@ -174,7 +175,7 @@ export function createDirectorySync(options: DirectorySyncOptions) {
     if (result.users.disable.length > 0) {
       const tenantRow = await db.get<{ three_admin_mode: number }>('SELECT three_admin_mode FROM tenants WHERE id = $1', [tenantId])
       const three = Number(tenantRow?.three_admin_mode ?? 0) !== 0
-      const admins = await db.all<{ id: string; role: string; status: string }>("SELECT id, role, status FROM users WHERE tenant_id = $1 AND role IN ('admin', 'sysadmin', 'secadmin')", [tenantId])
+      const admins = await db.all<{ id: string; role: string; status: string }>("SELECT id, role, status FROM users WHERE tenant_id = $1 AND account_kind = 'human' AND role IN ('admin', 'sysadmin', 'secadmin')", [tenantId])
       const disabling = new Set(result.users.disable.map(person => person.id))
       const enabling = new Set(result.users.enable.map(person => person.id))
       if (three) {
@@ -208,7 +209,7 @@ export function createDirectorySync(options: DirectorySyncOptions) {
       }
       const departmentOf = (user: DirectoryUser): string | null => user.departmentExternalId === null ? null : departmentId.get(user.departmentExternalId) ?? null
       const emailOwner = new Map<string, string>()
-      for (const existing of await tx.all<{ id: string; email: string }>('SELECT id, email FROM users WHERE tenant_id = $1 AND email IS NOT NULL', [tenantId])) {
+      for (const existing of await tx.all<{ id: string; email: string }>("SELECT id, email FROM users WHERE tenant_id = $1 AND email IS NOT NULL AND account_kind = 'human'", [tenantId])) {
         emailOwner.set(existing.email.toLowerCase(), existing.id)
       }
       const claimEmail = (email: string | null, ownerId: string): string | null => {
@@ -243,12 +244,36 @@ export function createDirectorySync(options: DirectorySyncOptions) {
         await tx.run("UPDATE users SET status = 'active', disabled_by = NULL, updated_at = $1 WHERE tenant_id = $2 AND id = $3", [now, tenantId, person.id])
       }
       for (const dep of planned.departments.remove) {
+        const affectedServices = await tx.all<{ id: string; name: string }>(
+          "SELECT id, name FROM users WHERE tenant_id = $1 AND department_id = $2 AND account_kind = 'service'",
+          [tenantId, dep.id],
+        )
+        const affectedRunners = await tx.all<{ id: string; name: string }>(
+          "SELECT id, name FROM runners WHERE tenant_id = $1 AND department_id = $2 AND status <> 'revoked'",
+          [tenantId, dep.id],
+        )
         // Its people move to no department, its assignments go, its sub-departments move up.
         await tx.run('UPDATE users SET department_id = NULL WHERE tenant_id = $1 AND department_id = $2', [tenantId, dep.id])
         await tx.run("DELETE FROM profile_bindings WHERE tenant_id = $1 AND target_type = 'department' AND target_id = $2", [tenantId, dep.id])
         await tx.run("DELETE FROM kb_permissions WHERE tenant_id = $1 AND target_type = 'department' AND target_id = $2", [tenantId, dep.id])
         await tx.run('UPDATE departments SET parent_id = NULL WHERE tenant_id = $1 AND parent_id = $2', [tenantId, dep.id])
         await tx.run('DELETE FROM departments WHERE tenant_id = $1 AND id = $2', [tenantId, dep.id])
+        for (const svc of affectedServices) {
+          await appendAuditInTransaction(tx, tenantId, {
+            actorType: 'system',
+            action: 'directory.department.service_account_unbound',
+            target: svc.id,
+            detail: { departmentId: dep.id, departmentName: dep.name, serviceAccountName: svc.name },
+          })
+        }
+        for (const runner of affectedRunners) {
+          await appendAuditInTransaction(tx, tenantId, {
+            actorType: 'system',
+            action: 'directory.department.runner_unbound',
+            target: runner.id,
+            detail: { departmentId: dep.id, departmentName: dep.name, runnerName: runner.name },
+          })
+        }
       }
       await store.bumpConfigAndKbRevision(tx)
       return planned.users.disable.map(person => person.id)

@@ -370,6 +370,46 @@ const KNOWN_ERRORS: Record<string, string> = {
   password_login_disabled: t('当前组织未启用账号密码登录'),
   account_locked: t('连续输错密码次数过多，账号已暂时锁定'),
   session_already_bound: t('当前会话已绑定其他活跃设备，请刷新后重试'),
+  service_account_not_found: t('未找到该服务账号'),
+  service_account_operation_forbidden: t('服务账号不支持该个人成员操作'),
+  service_account_disabled: t('该服务账号已停用，无法触发运行'),
+  service_account_owner_required: t('请为服务账号指定一名在职自然人责任人'),
+  owner_must_be_active_human: t('服务账号责任人必须是在职自然人成员'),
+  invalid_owner_user: t('执行身份账号不存在、已停用或不是有效的服务账号'),
+  service_account_email_header_incompatible: t('服务账号无邮箱，无法关联必填 user.email 身份头的代理 MCP'),
+  runner_token_invalid: t('Runner 注册令牌无效或已撤销'),
+  runner_token_expired: t('Runner 注册令牌已过期'),
+  runner_token_exhausted: t('Runner 注册令牌已达到使用次数上限'),
+  runner_token_not_found: t('未找到该注册令牌'),
+  runner_not_found: t('未找到该执行节点'),
+  runner_revoked: t('该执行节点已被吊销'),
+  runner_already_revoked: t('已吊销的执行节点不可重新启用'),
+  runner_labels_not_allowed: t('节点声明的标签超出注册令牌允许范围'),
+  invalid_max_uses: t('最大注册次数须为 1–1000 的正整数'),
+  invalid_labels: t('节点标签格式无效，仅支持小写字母、数字及 . _ : -'),
+  schedule_not_found: t('未找到该定时任务'),
+  invalid_schedule_kind: t('不支持的调度类型'),
+  invalid_schedule_expr: t('调度表达式格式无效，请检查后重试'),
+  invalid_time_zone: t('时区标识无效，请填写有效的 IANA 时区名称'),
+  invalid_prompt: t('任务指令须为 1–64000 个字符'),
+  invalid_permission_mode: t('权限模式无效，或严格安全等级下禁止完全访问'),
+  invalid_security_profile: t('安全防护等级无效'),
+  invalid_overlap_policy: t('重叠策略无效'),
+  invalid_max_concurrency: t('最大并发数须为 1–20 的整数'),
+  invalid_max_attempts: t('最大尝试次数须为 1–5 的整数'),
+  invalid_timeout_seconds: t('超时时间须为 30–86400 秒的整数'),
+  invalid_notify_policy: t('通知策略无效'),
+  kb_archive_forbidden: t('当前操作者对所选归档知识空间或目录缺少维护权限'),
+  run_not_found: t('未找到该运行记录'),
+  lease_expired_or_mismatch: t('运行租约已过期或已被其他节点接管'),
+  artifact_not_found: t('未找到该交付产物'),
+  artifact_blob_not_found: t('未找到交付产物文件内容对象'),
+  artifact_too_large: t('交付产物超过 100 MB 单文件上限'),
+  artifact_limit_exceeded: t('单次运行交付产物数量已达上限'),
+  invalid_artifact_path: t('交付产物路径格式无效'),
+  invalid_content_sha256: t('交付产物 SHA-256 校验头格式无效'),
+  sha256_mismatch: t('交付产物内容哈希与校验头不匹配'),
+  kb_run_read_only: t('运行级知识库令牌仅限只读检索与读取'),
 }
 
 const ALL_ERROR_DESCRIPTIONS: Record<string, string> = {
@@ -460,6 +500,8 @@ const ALL_ERROR_DESCRIPTIONS: Record<string, string> = {
   kb_folder_perms_client_managed: t('文件夹级分享人权限已移至桌面客户端，由空间管理员在客户端配置'),
   kb_target_not_space_member: t('仅可从当前空间已有成员中指定文件夹分享人'),
   kb_folder_not_empty: t('该文件夹内仍有文件，请先清理文件或确认连同文件一并删除'),
+  run_not_cancellable: t('仅排队中或执行中的运行记录支持取消'),
+  archive_kb_permission_denied: t('所选服务账号对归档知识空间缺少维护权限'),
 }
 
 function describeError(code: string | undefined, status: number): string {
@@ -641,6 +683,81 @@ const ACTIONS: Record<string, string> = {
   'client.security.detected': t('客户端记录到敏感信息（仅记录）'),
   'client.security.prompted': t('客户端触发了高风险确认'),
   'client.security.queue_dropped': t('客户端本地安全记录超出缓存上限'),
+  'service_account.created': t('创建了服务账号'),
+  'service_account.updated': t('更新了服务账号'),
+  'service_account.transferred': t('移交了服务账号责任人'),
+  'service_account.paused_by_owner_offboard': t('因责任人离职自动暂停服务账号'),
+  'runner.token_created': t('创建了执行节点注册令牌'),
+  'runner.token_revoked': t('撤销了执行节点注册令牌'),
+  'runner.registered': t('注册了执行节点'),
+  'runner.updated': t('更新了执行节点状态'),
+  'runner.disabled': t('停用了执行节点'),
+  'runner.enabled': t('启用了执行节点'),
+  'runner.revoked': t('吊销了执行节点'),
+  'schedule.created': t('创建了定时任务'),
+  'schedule.updated': t('更新了定时任务'),
+  'schedule.deleted': t('删除了定时任务'),
+  'schedule.overlap_skipped': t('因并发重叠跳过了定时任务调度'),
+  'run.triggered': t('手动触发了定时任务运行'),
+  'run.scheduled': t('调度器触发了定时任务运行'),
+  'run.cancelled': t('取消了自动执行运行'),
+  'run.compose_failed': t('运行配置下发合成失败'),
+  'run.completed': t('自动执行运行已结束'),
+  'run.succeeded': t('自动执行运行成功'),
+  'run.finished': t('自动执行运行结束'),
+  'run.lease_reclaimed': t('回收了超期运行租约并重新入队'),
+  'run.lease_timed_out': t('运行租约超时终止'),
+  'run.archive_skipped': t('跳过了自动执行产物归档'),
+  'automation.owner_offboarded': t('因责任人离职暂停了关联自动化任务'),
+  'artifact.downloaded': t('下载了自动执行交付产物'),
+  'gateway.model.denied': t('拒绝了越界模型调用'),
+  'gateway.key.revoke_failed': t('网关访问密钥吊销失败'),
+  'mcp.access.denied': t('拒绝了越界 MCP 访问'),
+  'directory.department.service_account_unbound': t('部门删除后解绑了服务账号'),
+  'directory.department.runner_unbound': t('部门删除后解绑了执行节点'),
+}
+
+export function runStatusMeta(status: string): { label: string; tone: string } {
+  switch (status) {
+    case 'queued': return { label: t('排队中'), tone: 'plain' }
+    case 'leased': return { label: t('已领取'), tone: 'warn' }
+    case 'running': return { label: t('执行中'), tone: 'warn' }
+    case 'awaiting_approval': return { label: t('待审批'), tone: 'warn' }
+    case 'awaiting_takeover': return { label: t('待接管'), tone: 'warn' }
+    case 'succeeded': return { label: t('成功'), tone: 'ok' }
+    case 'failed': return { label: t('失败'), tone: 'bad' }
+    case 'timed_out': return { label: t('超时'), tone: 'bad' }
+    case 'cancelled': return { label: t('已取消'), tone: 'plain' }
+    default: return { label: status, tone: 'plain' }
+  }
+}
+
+export function triggerKindLabel(kind: string): string {
+  switch (kind) {
+    case 'schedule': return t('定时触发')
+    case 'manual': return t('手动触发')
+    case 'im': return t('IM 触发')
+    case 'webhook': return t('Webhook 触发')
+    case 'retry': return t('重试触发')
+    default: return kind
+  }
+}
+
+export function eventSeverityMeta(severity: string): { label: string; tone: string } {
+  switch (severity) {
+    case 'error': return { label: t('错误'), tone: 'bad' }
+    case 'warn': return { label: t('警告'), tone: 'warn' }
+    case 'info': return { label: t('信息'), tone: 'plain' }
+    default: return { label: severity, tone: 'plain' }
+  }
+}
+
+export function eventChannelLabel(channel: string): string {
+  switch (channel) {
+    case 'ledger': return t('执行记录')
+    case 'ops': return t('运维事件')
+    default: return channel
+  }
 }
 
 export function actionLabel(action: string): string {
@@ -678,6 +795,12 @@ export const ACTION_GROUPS: Array<[string, string]> = [
   ['skill', t('Skill 库')],
   ['mcp', t('MCP 库')],
   ['kb', t('知识库')],
+  ['service_account', t('服务账号')],
+  ['runner', t('执行节点')],
+  ['schedule', t('定时任务')],
+  ['run', t('运行记录')],
+  ['automation', t('自动化联动')],
+  ['artifact', t('交付产物')],
   ['agent-runtime', t('Agent 运行时')],
   ['runtime-pack', t('运行时包')],
   ['client', t('客户端事件')],

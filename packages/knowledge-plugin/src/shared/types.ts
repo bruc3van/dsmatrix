@@ -186,6 +186,7 @@ export interface KnowledgePluginConfig {
   dshHome?: string
   maxFileBytes?: number
   maxLocalBytes?: number
+  onDemandOnly?: boolean
 }
 
 export function normalizePosixPath(input: string): string {

@@ -1,0 +1,313 @@
+import {
+  api, errorMessage, eventChannelLabel, eventSeverityMeta, guardDownload, isApiError, runStatusMeta, triggerKindLabel, verifiedDownload,
+} from './api.ts'
+import { t, tf } from './i18n.ts'
+import {
+  absolute, badge, busy, button, confirmAction, empty, h, pageHead, panel, readOnlyBanner, relative, segmentedControl, select, table, toast,
+} from './ui.ts'
+import type {
+  ConsoleContext,
+  RunnerRecord,
+  ScheduledJobRecord,
+  TaskRunArtifactRecord,
+  TaskRunDetailResponse,
+  TaskRunEventRecord,
+  TaskRunRecord,
+} from './types.ts'
+
+const ACTIVE_STATUSES = new Set(['queued', 'leased', 'running', 'awaiting_approval', 'awaiting_takeover'])
+
+function formatRunStatusBadge(run: Pick<TaskRunRecord, 'status' | 'cancelled'>): HTMLSpanElement {
+  if (run.cancelled && ACTIVE_STATUSES.has(run.status)) {
+    return badge(t('取消中'), 'warn')
+  }
+  const meta = runStatusMeta(run.status)
+  return badge(meta.label, meta.tone)
+}
+
+function formatDuration(startedAt: number | null, finishedAt: number | null): string {
+  if (!startedAt) return '—'
+  const end = finishedAt ?? Date.now()
+  const sec = Math.max(0, Math.round((end - startedAt) / 1000))
+  return `${String(sec)}s`
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${String(bytes)} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+export async function renderList(ctx: ConsoleContext): Promise<void> {
+  const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
+  const canCancel = ctx.canManageSystem() || ctx.canManageSecurity()
+  const statusFilter = ctx.query.get('status') ?? ''
+  const jobFilter = ctx.query.get('jobId') ?? ''
+  const runnerFilter = ctx.query.get('runnerId') ?? ''
+
+  const params = new URLSearchParams()
+  if (statusFilter) params.set('status', statusFilter)
+  if (jobFilter) params.set('jobId', jobFilter)
+  if (runnerFilter) params.set('runnerId', runnerFilter)
+  params.set('limit', '100')
+
+  const [runs, jobs, runnerResp] = await Promise.all([
+    api<TaskRunRecord[]>('GET', `/admin/api/runs?${params.toString()}`, undefined, reqOpts),
+    api<ScheduledJobRecord[]>('GET', '/admin/api/schedules', undefined, reqOpts).catch(() => [] as ScheduledJobRecord[]),
+    api<{ runners: RunnerRecord[] }>('GET', '/admin/api/runners', undefined, reqOpts).catch(() => ({ runners: [] as RunnerRecord[] })),
+  ])
+  if (ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) return
+
+  const updateFilter = (key: string, value: string): void => {
+    const next = new URLSearchParams(ctx.query)
+    if (value) next.set(key, value)
+    else next.delete(key)
+    const qs = next.toString()
+    location.hash = qs ? `#/runs?${qs}` : '#/runs'
+  }
+
+  const cancelRun = async (run: TaskRunRecord): Promise<void> => {
+    const ok = await confirmAction({
+      title: t('取消运行'),
+      text: tf('确定取消运行「{id}」？正在执行的节点将在下次心跳收到取消信号。', { id: run.id }),
+      confirmLabel: t('确认取消'),
+      danger: true,
+    })
+    if (!ok) return
+    await api('POST', `/admin/api/runs/${encodeURIComponent(run.id)}/cancel`, { reason: 'admin_cancelled' })
+    toast(t('已发送取消指令'))
+    await ctx.refresh()
+  }
+
+  const statusOptions: Array<[string, string]> = [
+    ['', t('全部状态')],
+    ['queued', t('排队中')],
+    ['running', t('执行中')],
+    ['succeeded', t('成功')],
+    ['failed', t('失败')],
+    ['timed_out', t('超时')],
+    ['cancelled', t('已取消')],
+  ]
+  const jobOptions: Array<[string, string]> = [['', t('全部任务')], ...jobs.map((j): [string, string] => [j.id, j.name])]
+  const runnerOptions: Array<[string, string]> = [['', t('全部节点')], ...runnerResp.runners.map((r): [string, string] => [r.id, r.name])]
+
+  const toolbar = h('div', { class: 'toolbar' },
+    select(statusOptions, statusFilter, (val) => updateFilter('status', val), t('筛选状态')),
+    select(jobOptions, jobFilter, (val) => updateFilter('jobId', val), t('筛选任务')),
+    select(runnerOptions, runnerFilter, (val) => updateFilter('runnerId', val), t('筛选节点')))
+
+  const runsTable = table<TaskRunRecord>(
+    [
+      {
+        label: t('运行 ID'),
+        cell: (row) => h('a', { class: 'mono', href: `#/runs/${encodeURIComponent(row.id)}` }, row.id),
+      },
+      {
+        label: t('任务 / 触发'),
+        cell: (row) => h('div', {},
+          h('div', { class: 'cell-title' }, row.jobName ?? t('手动运行')),
+          h('div', { class: 'cell-sub' }, triggerKindLabel(row.trigger_kind))),
+      },
+      { label: t('服务账号'), cell: (row) => row.userName ?? row.user_id },
+      { label: t('执行节点'), cell: (row) => row.runnerName ?? '—' },
+      { label: t('状态'), cell: (row) => formatRunStatusBadge(row) },
+      { label: t('开始时间'), cell: (row) => row.started_at ? relative(row.started_at) : relative(row.queued_at) },
+      { label: t('耗时'), cell: (row) => h('span', { class: 'num' }, formatDuration(row.started_at, row.finished_at)) },
+      {
+        label: t('拦截'),
+        cell: (row) => row.denial_count > 0 ? badge(String(row.denial_count), 'bad') : h('span', { class: 'num' }, '0'),
+      },
+      {
+        label: t('操作'),
+        className: 'right',
+        cell: (row) => canCancel && ACTIVE_STATUSES.has(row.status) && !row.cancelled
+          ? button(t('取消'), {
+            kind: 'small danger-outline',
+            onclick: (ev) => { void busy(ev.currentTarget as HTMLButtonElement, () => cancelRun(row)) },
+          })
+          : h('a', { class: 'btn small ghost', href: `#/runs/${encodeURIComponent(row.id)}` }, t('详情')),
+      },
+    ],
+    runs,
+    {
+      onRow: (row) => { location.hash = `#/runs/${encodeURIComponent(row.id)}` },
+      emptyState: empty({
+        iconName: 'play',
+        title: t('暂无运行记录'),
+        text: t('在定时任务页触发任务或等待调度器到期后，运行记录将显示在此处'),
+      }),
+    },
+  )
+
+  ctx.render([{ label: t('运行记录') }], [
+    pageHead({
+      title: t('运行记录'),
+      actions: [button(t('刷新'), { iconName: 'refresh', onclick: () => { void ctx.refresh() } })],
+    }),
+    !canCancel ? readOnlyBanner(t('当前角色仅可只读查看运行记录、事件与产物')) : null,
+    panel({ title: t('执行历史'), body: [toolbar, runsTable], flush: true }),
+  ].filter(Boolean))
+}
+
+export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<void> {
+  const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
+  const canCancel = ctx.canManageSystem() || ctx.canManageSecurity()
+  const isSecadmin = ctx.me.role === 'secadmin'
+  const detail = await api<TaskRunDetailResponse>('GET', `/admin/api/runs/${encodeURIComponent(runId)}`, undefined, reqOpts)
+  if (ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) return
+
+  const { run, artifacts } = detail
+  let currentEvents: TaskRunEventRecord[] = detail.events
+  let channelFilter = 'all'
+  let loadSeq = 0
+  const eventsHost = h('div')
+  const filterHost = h('div')
+
+  const drawEvents = (): void => {
+    const node = table<TaskRunEventRecord>(
+      [
+        { label: t('通道'), cell: (e) => badge(eventChannelLabel(e.channel), e.channel === 'ops' ? 'warn' : 'plain') },
+        { label: t('序号'), cell: (e) => h('span', { class: 'mono num' }, String(e.seq)) },
+        { label: t('事件类型'), cell: (e) => h('span', { class: 'mono' }, e.event_type) },
+        {
+          label: t('级别'),
+          cell: (e) => {
+            const meta = eventSeverityMeta(e.severity)
+            return badge(meta.label, meta.tone)
+          },
+        },
+        { label: t('发生时间'), cell: (e) => absolute(e.occurred_at) },
+        { label: t('载荷'), cell: (e) => h('pre', { class: 'code run-event-payload' }, JSON.stringify(e.payload ?? {}, null, 0)) },
+      ],
+      currentEvents,
+      { emptyState: empty({ iconName: 'history', title: t('暂无事件记录') }) },
+    )
+    if (node instanceof Node) eventsHost.replaceChildren(node)
+  }
+
+  const loadChannelEvents = async (channel: string): Promise<void> => {
+    const mySeq = ++loadSeq
+    const query = channel === 'all' ? '' : `?channel=${encodeURIComponent(channel)}`
+    try {
+      const next = await api<TaskRunDetailResponse>('GET', `/admin/api/runs/${encodeURIComponent(runId)}${query}`, undefined, reqOpts)
+      if (mySeq !== loadSeq || ctx.signal?.aborted) return
+      currentEvents = next.events
+      drawEvents()
+    } catch (error) {
+      if (mySeq !== loadSeq || ctx.signal?.aborted) return
+      toast(errorMessage(error), 'bad')
+    }
+  }
+
+  const drawFilter = (restoreFocus = false): void => {
+    filterHost.replaceChildren(segmentedControl(
+      [
+        { id: 'all', label: t('全部') },
+        { id: 'ledger', label: t('执行记录') },
+        { id: 'ops', label: t('运维事件') },
+      ],
+      channelFilter,
+      {
+        small: true,
+        ariaLabel: t('事件通道'),
+        onchange: (val) => {
+          channelFilter = val
+          drawFilter(true)
+          void loadChannelEvents(val)
+        },
+      },
+    ))
+    if (restoreFocus) {
+      const activeBtn = filterHost.querySelector<HTMLButtonElement>('[aria-pressed="true"], [aria-checked="true"]')
+      activeBtn?.focus()
+    }
+  }
+  drawFilter(false)
+  drawEvents()
+
+  const downloadArtifact = async (art: TaskRunArtifactRecord, btn: HTMLButtonElement): Promise<void> => {
+    const fileName = art.rel_path.split('/').at(-1) || art.id
+    await guardDownload(btn, async () => {
+      await busy(btn, async () => {
+        try {
+          await verifiedDownload(art.downloadUrl, fileName)
+        } catch (error) {
+          if (!isApiError(error) || error.status !== 401) throw error
+        }
+      })
+    })
+  }
+
+  const cancelRun = async (): Promise<void> => {
+    const ok = await confirmAction({
+      title: t('取消运行'),
+      text: tf('确定取消运行「{id}」？', { id: run.id }),
+      confirmLabel: t('确认取消'),
+      danger: true,
+    })
+    if (!ok) return
+    await api('POST', `/admin/api/runs/${encodeURIComponent(run.id)}/cancel`, { reason: 'admin_cancelled' })
+    toast(t('已发送取消指令'))
+    await ctx.refresh()
+  }
+
+  const summaryPanel = panel({
+    title: t('运行摘要'),
+    body: h('dl', { class: 'props' },
+      h('dt', {}, t('状态')), h('dd', {}, formatRunStatusBadge(run)),
+      h('dt', {}, t('所属任务')), h('dd', {}, run.jobName ?? t('手动运行')),
+      h('dt', {}, t('触发方式')), h('dd', {}, triggerKindLabel(run.trigger_kind)),
+      h('dt', {}, t('服务账号')), h('dd', {}, run.userName ?? run.user_id),
+      h('dt', {}, t('执行节点')), h('dd', {}, run.runnerName ?? '—'),
+      h('dt', {}, t('会话 ID')), h('dd', { class: 'mono' }, run.dsh_session_id ?? '—'),
+      h('dt', {}, t('退出码 / 信号')), h('dd', { class: 'mono' }, `${run.exit_code ?? '—'} / ${run.exit_signal ?? '—'}`),
+      h('dt', {}, t('超时 / 取消')), h('dd', {}, `${run.timedOut ? t('是') : t('否')} / ${run.cancelled ? t('是') : t('否')}`),
+      h('dt', {}, t('结束原因')), h('dd', { class: 'mono' }, run.final_reason ?? '—'),
+      h('dt', {}, t('错误摘要')), h('dd', {}, run.error_summary ?? '—')),
+  })
+
+  const kpis = h('div', { class: 'kpis' },
+    h('div', { class: 'kpi' }, h('div', { class: 'kpi-label' }, t('输入 Token')), h('div', { class: 'kpi-value num' }, String(run.input_tokens))),
+    h('div', { class: 'kpi' }, h('div', { class: 'kpi-label' }, t('缓存读取 Token')), h('div', { class: 'kpi-value num' }, String(run.cache_read_tokens))),
+    h('div', { class: 'kpi' }, h('div', { class: 'kpi-label' }, t('输出 Token')), h('div', { class: 'kpi-value num' }, String(run.output_tokens))),
+    h('div', { class: 'kpi' }, h('div', { class: 'kpi-label' }, t('策略拦截')), h('div', { class: 'kpi-value num' }, String(run.denial_count))))
+
+  const artifactsTable = table<TaskRunArtifactRecord>(
+    [
+      { label: t('相对路径'), cell: (a) => h('span', { class: 'mono' }, a.rel_path) },
+      { label: t('摘要'), cell: (a) => h('span', { class: 'mono' }, a.sha256.slice(0, 12)) },
+      { label: t('大小'), cell: (a) => h('span', { class: 'num' }, formatBytes(a.sizeBytes)) },
+      { label: t('归档状态'), cell: (a) => a.kb_document_id ? badge(t('已归档'), 'ok') : badge(t('未归档'), 'plain') },
+      {
+        label: t('操作'),
+        className: 'right',
+        cell: (a) => isSecadmin
+          ? h('span', { class: 'cell-sub' }, t('按三员隔离不可下载'))
+          : button(t('下载'), {
+            kind: 'small',
+            iconName: 'download',
+            onclick: (ev) => { void downloadArtifact(a, ev.currentTarget as HTMLButtonElement) },
+          }),
+      },
+    ],
+    artifacts,
+    { emptyState: empty({ iconName: 'file', title: t('暂无交付产物') }) },
+  )
+
+  ctx.render(
+    [{ label: t('运行记录'), href: '#/runs' }, { label: run.id }],
+    [
+      pageHead({
+        title: run.id,
+        badges: [formatRunStatusBadge(run)],
+        actions: canCancel && ACTIVE_STATUSES.has(run.status) && !run.cancelled
+          ? [button(t('取消运行'), { kind: 'danger-outline', onclick: (ev) => { void busy(ev.currentTarget as HTMLButtonElement, cancelRun) } })]
+          : [],
+      }),
+      kpis,
+      summaryPanel,
+      panel({ title: t('交付产物'), body: artifactsTable, flush: true }),
+      panel({ title: t('运行事件'), actions: [filterHost], body: eventsHost, flush: true }),
+    ],
+  )
+}

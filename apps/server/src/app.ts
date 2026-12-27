@@ -10,9 +10,10 @@ import { extname, join, normalize, resolve, sep } from 'node:path'
 import { createHash, createPublicKey, randomBytes, type KeyObject } from 'node:crypto'
 import { pipeline } from 'node:stream/promises'
 import {
-  API, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, DEVICE_PROOF_WINDOW_MS, ENROLLMENT_SCHEMA, isLoopbackHost, isScriptPath, keyFingerprint, mergeProfiles, OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION,
+  API, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, DEVICE_PROOF_WINDOW_MS, ENROLLMENT_SCHEMA, isLoopbackHost, isScriptPath, KB_RUN_TOKEN_PREFIX, keyFingerprint, mergeProfiles, OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION,
+  RUNNER_ID_HEADER, RUNNER_LEASE_HEADER, RUNNER_PROOF_HEADER,
   signClientUpdateFeed, signDocument, TLS_CA_SCHEMA, verifyDeviceProof,
-  validateProfileSpec, type AuditBatch, type ClientAccountOverview, type ClientSkillSubmission, type CompanyPluginItem, type DeviceAgentRuntimeReport, type DiscoveryResponse, type EnterpriseTlsCaDocument, type ManagedMcpServer, type McpListResponse, type PluginInstallPolicy, type PluginListResponse, type ProfileSpec, type QuotaListResponse, type SkillListResponse, type SkillSubmissionListResponse, type Enrollment, type EnrollRequest, type StatusReport, type WatchResponse,
+  validateProfileSpec, type AuditBatch, type ClientAccountOverview, type ClientSkillSubmission, type CompanyPluginItem, type DeviceAgentRuntimeReport, type DiscoveryResponse, type EnterpriseTlsCaDocument, type ManagedMcpServer, type McpListResponse, type PluginInstallPolicy, type PluginListResponse, type ProfileSpec, type QuotaListResponse, type RunnerCompleteRequest, type RunnerEventInput, type SkillListResponse, type SkillSubmissionListResponse, type Enrollment, type EnrollRequest, type StatusReport, type WatchResponse,
 } from '@dsmatrix/protocol'
 import {
   BUILTIN_DLP_RULES,
@@ -25,8 +26,11 @@ import {
   type TenantSecurityPolicyDoc,
 } from '@dsmatrix/security-policy'
 import { appendAuditInTransaction, flushAudit, queryAudit, verifyAudit } from './audit.ts'
-import { ATTRIBUTE_KEY_RE, CLAIM_PATH_RE, normalizeUserAttributes, parseClaimMappings } from './attributes.ts'
+import { ATTRIBUTE_KEY_RE, CLAIM_PATH_RE, hasRequiredEmailIdentityHeader, normalizeUserAttributes, parseClaimMappings, validateIdentityHeaders } from './attributes.ts'
 import { createAuth, isLoopbackRedirect, type Auth } from './auth.ts'
+import { openArtifactStream, putArtifactBlobFromStream, runAutomationRetention } from './artifacts.ts'
+import { createAutomationStore, type AutomationStore } from './automation-store.ts'
+import { startAutomationScheduler, type SchedulerHandle } from './scheduler.ts'
 import { changePasswordPage, detectVisitorPlatform, DOWNLOAD_PORTAL_SCRIPT, downloadPortalPage, messagePage, pageLanguage, signInPage, type MessageAction, type PageLanguage } from './pages.ts'
 import { generateInitialPassword, hashPassword, validatePasswordStrength } from './password.ts'
 import { createComposer, GATEWAY_KEY_RENEW_BEFORE_MS, resolveComposeCapabilities, type Composer } from './compose.ts'
@@ -117,6 +121,8 @@ export interface App {
   auth: Auth
   composer: Composer
   securityStore: SecurityStore
+  automationStore: AutomationStore
+  scheduler: SchedulerHandle
   /** The upstream directory sync, when DSMATRIX_DIRECTORY is set. */
   directory: DirectorySync | undefined
   signInSummary(): Promise<StartupSignInSummary>
@@ -396,11 +402,12 @@ export async function createApp(options: AppOptions): Promise<App> {
   }
   await market.sealMcpConfigsAtRest()
   const metering = createMetering(db, store.tenantId, sealer, config, () => store.departments(), () => store.cacheVersion())
+  const gatewayAdapter = createGateway(config.gateway, fetchImpl, db, store.tenantId)
   const composer = createComposer(
     store,
     config,
     sealer,
-    createGateway(config.gateway, fetchImpl, db, store.tenantId),
+    gatewayAdapter,
     market,
     config.gateway.kind === 'direct'
       ? async () => ({ models: await metering.models(), upstreams: await metering.upstreams() })
@@ -409,6 +416,18 @@ export async function createApp(options: AppOptions): Promise<App> {
     knowledgeStore,
     securityStore,
   )
+  const automationStore = createAutomationStore({
+    db,
+    tenantId: store.tenantId,
+    serverUrl: config.publicUrl,
+    artifactsDir: config.artifactsDir,
+    store,
+    composer,
+    metering,
+    knowledgeStore,
+    gateway: gatewayAdapter,
+    sealer,
+  })
   const router = createRouter()
   /** The server's own address, named on browser pages so people can see who serves them. */
   const host = (): string => { try { return new URL(config.publicUrl).host } catch { return '' } }
@@ -428,10 +447,12 @@ export async function createApp(options: AppOptions): Promise<App> {
   const watchPollIntervalMs = config.watchPollIntervalMs ?? 10_000
   const stopRetention = startRetention(db, store.tenantId, {
     ...config.retention,
-    tempDirs: [clientReleases.dir(), runtimePacks.dir()],
+    tempDirs: [clientReleases.dir(), runtimePacks.dir(), config.artifactsDir],
     runKnowledgeRetention: (now) => knowledgeStore.runRetention(now).then(() => undefined),
     backfillKnowledgeSearch: () => knowledgeStore.backfillSearchIndexBatch(50).then(() => undefined),
+    runAutomationRetention: (now) => runAutomationRetention(db, store.tenantId, config.artifactsDir, config.retention.runDays, now).then(() => undefined),
   })
+  const scheduler = startAutomationScheduler(db, store.tenantId, automationStore)
   let directory: DirectorySync | undefined = initialIdentity.directory === undefined ? undefined
     : createDirectorySync({
       db, store, connector: initialIdentity.directory, config: config.directorySync,
@@ -889,7 +910,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       const limitPolicy = tenantRow?.device_limit_policy === 'reject' ? 'reject' : 'kick_oldest'
 
       const activeDevices = await tx.all<{ id: string; public_key: string; last_seen_at: number; created_at: number }>(
-        "SELECT id, public_key, last_seen_at, created_at FROM devices WHERE tenant_id = $1 AND user_id = $2 AND status = 'active' ORDER BY last_seen_at ASC, created_at ASC, id ASC",
+        "SELECT id, public_key, last_seen_at, created_at FROM devices WHERE tenant_id = $1 AND user_id = $2 AND status = 'active' AND device_kind = 'desktop' ORDER BY last_seen_at ASC, created_at ASC, id ASC",
         [store.tenantId, person.id],
       )
       const existing = (requestedDeviceId !== undefined
@@ -1473,21 +1494,21 @@ export async function createApp(options: AppOptions): Promise<App> {
 
   async function hasActiveAdmin(): Promise<boolean> {
     const row = await db.get<{ found: number }>(
-      "SELECT 1 AS found FROM users WHERE tenant_id = $1 AND role IN ('admin', 'sysadmin', 'secadmin') AND status = 'active' LIMIT 1",
+      "SELECT 1 AS found FROM users WHERE tenant_id = $1 AND account_kind = 'human' AND role IN ('admin', 'sysadmin', 'secadmin') AND status = 'active' LIMIT 1",
       [store.tenantId])
     return row !== undefined
   }
 
   async function activeAdminCount(): Promise<number> {
     const row = await db.get<{ n: number | string }>(
-      "SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND role IN ('admin', 'sysadmin', 'secadmin') AND status = 'active'",
+      "SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND account_kind = 'human' AND role IN ('admin', 'sysadmin', 'secadmin') AND status = 'active'",
       [store.tenantId])
     return Number(row?.n ?? 0)
   }
 
   async function activeRoleCount(role: Role): Promise<number> {
     const row = await db.get<{ n: number | string }>(
-      "SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND role = $2 AND status = 'active'",
+      "SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND account_kind = 'human' AND role = $2 AND status = 'active'",
       [store.tenantId, role])
     return Number(row?.n ?? 0)
   }
@@ -1848,8 +1869,8 @@ export async function createApp(options: AppOptions): Promise<App> {
     const [tenant, bootstrapOpen, activeAdminRow, passwordAdminRow, verifiedSsoAdmins] = await Promise.all([
       store.tenant(),
       auth.bootstrapOpen(),
-      db.get<{ n: number }>("SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND role IN ('admin', 'sysadmin', 'secadmin') AND status = 'active'", [store.tenantId]),
-      db.get<{ n: number }>("SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND role IN ('admin', 'sysadmin', 'secadmin') AND status = 'active' AND password_hash IS NOT NULL AND password_hash <> ''", [store.tenantId]),
+      db.get<{ n: number }>("SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND account_kind = 'human' AND role IN ('admin', 'sysadmin', 'secadmin') AND status = 'active'", [store.tenantId]),
+      db.get<{ n: number }>("SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND account_kind = 'human' AND role IN ('admin', 'sysadmin', 'secadmin') AND status = 'active' AND password_hash IS NOT NULL AND password_hash <> ''", [store.tenantId]),
       verifiedSsoAdminCount(proofs),
     ])
     const passwordLoginMode = passwordLoginModeOf(tenant)
@@ -1867,11 +1888,11 @@ export async function createApp(options: AppOptions): Promise<App> {
   async function passwordAdminCount(excludingAdminId?: string): Promise<number> {
     const row = excludingAdminId !== undefined
       ? await db.get<{ n: number }>(
-          "SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND role IN ('admin', 'sysadmin', 'secadmin') AND status = 'active' AND password_hash IS NOT NULL AND password_hash <> '' AND id <> $2",
+          "SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND account_kind = 'human' AND role IN ('admin', 'sysadmin', 'secadmin') AND status = 'active' AND password_hash IS NOT NULL AND password_hash <> '' AND id <> $2",
           [store.tenantId, excludingAdminId],
         )
       : await db.get<{ n: number }>(
-          "SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND role IN ('admin', 'sysadmin', 'secadmin') AND status = 'active' AND password_hash IS NOT NULL AND password_hash <> ''",
+          "SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND account_kind = 'human' AND role IN ('admin', 'sysadmin', 'secadmin') AND status = 'active' AND password_hash IS NOT NULL AND password_hash <> ''",
           [store.tenantId],
         )
     return Number(row?.n ?? 0)
@@ -1991,7 +2012,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const isFull = caps.consoleScope === 'full'
     const [payload, members, devices, profiles, kbPendingSubmissions, skillPendingSubmissions] = await Promise.all([
       adminMe(current, caps),
-      isFull ? count("SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND status = 'active'") : Promise.resolve(0),
+      isFull ? count("SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND account_kind = 'human' AND status = 'active'") : Promise.resolve(0),
       isFull ? count("SELECT COUNT(*) AS n FROM devices WHERE tenant_id = $1 AND status = 'active'") : Promise.resolve(0),
       isFull ? count('SELECT COUNT(*) AS n FROM profiles WHERE tenant_id = $1 AND archived_at IS NULL') : Promise.resolve(0),
       current.role === 'secadmin'
@@ -2294,6 +2315,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const id = ctx.params['id'] ?? ''
     const person = await store.user(id)
     if (person === undefined) throw new HttpError(404, 'user_not_found')
+    if (person.account_kind !== 'human') throw new HttpError(400, 'service_account_operation_forbidden', 'Use the service accounts API for service accounts.')
     if (person.email === null || person.email === '') throw new HttpError(400, 'email_required_for_password')
     const body = await readJson(ctx.req) as { password?: unknown; mustChangePassword?: unknown }
     const strength = validatePasswordStrength(body.password)
@@ -2315,6 +2337,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const person = await mutateIdentity(async () => {
       const target = await store.user(id)
       if (target === undefined) throw new HttpError(404, 'user_not_found')
+      if (target.account_kind !== 'human') throw new HttpError(400, 'service_account_operation_forbidden', 'Use the service accounts API for service accounts.')
       if (isFullOrSplitAdminRole(target.role) && target.status === 'active' && target.has_password) {
         const tenant = await store.tenant()
         await assertFormalLoginRemains({
@@ -2334,6 +2357,9 @@ export async function createApp(options: AppOptions): Promise<App> {
   router.post('/admin/api/users/:id/unlock', async (ctx) => {
     const me = await requireSecurityWrite(ctx)
     const id = ctx.params['id'] ?? ''
+    const target = await store.user(id)
+    if (target === undefined) throw new HttpError(404, 'user_not_found')
+    if (target.account_kind !== 'human') throw new HttpError(400, 'service_account_operation_forbidden', 'Use the service accounts API for service accounts.')
     await store.unlockUser(id)
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'user.unlocked', target: id })
     sendJson(ctx.res, 200, (await store.user(id)) as User)
@@ -2347,6 +2373,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const id = ctx.params['id'] ?? ''
     const before = await store.user(id)
     if (before === undefined) throw new HttpError(404, 'user_not_found')
+    if (before.account_kind !== 'human') throw new HttpError(400, 'service_account_operation_forbidden', 'Use the service accounts API for service accounts.')
     const body = await readJson(ctx.req) as { role?: unknown; status?: unknown; departmentId?: unknown; name?: unknown; email?: unknown; attributes?: unknown; canCreateKbSpace?: unknown }
     const patch: Parameters<Store['updateUser']>[1] = {}
     if (body.role !== undefined) { if (!(ROLES as readonly unknown[]).includes(body.role)) throw new HttpError(400, 'invalid_role'); patch.role = body.role as Role }
@@ -2419,10 +2446,178 @@ export async function createApp(options: AppOptions): Promise<App> {
     await composer.revokeGatewayKey(userId)
     await knowledgeStore.revokeUserTokens(userId)
     await market.revokeUserSkillTokens(userId)
+    await automationStore.pauseAndRevokeForOffboard(userId)
     await db.run('DELETE FROM kb_subscriptions WHERE tenant_id = $1 AND user_id = $2', [store.tenantId, userId])
     await db.run("UPDATE devices SET status = 'revoked' WHERE tenant_id = $1 AND user_id = $2 AND status = 'active'", [store.tenantId, userId])
     revisionNotifier.notify('user_disabled')
   }
+
+  async function mcpIdsWithRequiredEmailHeader(mcpIds: readonly string[]): Promise<string[]> {
+    if (mcpIds.length === 0) return []
+    const allMcps = await market.mcps()
+    const idSet = new Set(mcpIds)
+    return allMcps
+      .filter(m => idSet.has(m.id) && m.proxy && hasRequiredEmailIdentityHeader(m.identityHeaders))
+      .map(m => m.id)
+  }
+
+  async function profileHasRequiredEmailMcp(spec: ProfileSpec | undefined): Promise<boolean> {
+    if (spec === undefined) return false
+    const ids = new Set<string>(spec.mcpLibrary ?? [])
+    for (const entry of spec.mcp ?? []) ids.add(entry.name)
+    return (await mcpIdsWithRequiredEmailHeader([...ids])).length > 0
+  }
+
+  async function assertProfileSpecCompatibleWithServiceAccounts(profileId: string, spec: ProfileSpec | undefined): Promise<void> {
+    if (!(await profileHasRequiredEmailMcp(spec))) return
+    const [serviceAccounts, bindings] = await Promise.all([store.listServiceAccounts(), store.bindings()])
+    const profileBindings = bindings.filter(b => b.profile_id === profileId)
+    for (const svc of serviceAccounts) {
+      if (svc.status !== 'active') continue
+      for (const b of profileBindings) {
+        if (
+          b.target_type === 'tenant'
+          || (b.target_type === 'user' && b.target_id === svc.id)
+          || (b.target_type === 'department' && await automationStore.isUserInDepartmentSubtree(svc.department_id, b.target_id))
+        ) {
+          throw new HttpError(400, 'service_account_email_header_incompatible', 'This profile applies to service account "' + svc.name + '" and cannot include a proxied MCP requiring user.email.')
+        }
+      }
+    }
+  }
+
+  async function assertBindingsCompatibleWithServiceAccounts(
+    profileIds: readonly string[],
+    targets: ReadonlyArray<{ type: 'tenant' | 'department' | 'user'; id: string }>,
+  ): Promise<void> {
+    if (profileIds.length === 0 || targets.length === 0) return
+    const specs = await Promise.all(profileIds.map(pid => currentProfileSpec(pid)))
+    let anyNeedsEmail = false
+    for (const spec of specs) {
+      if (await profileHasRequiredEmailMcp(spec)) {
+        anyNeedsEmail = true
+        break
+      }
+    }
+    if (!anyNeedsEmail) return
+    const serviceAccounts = await store.listServiceAccounts()
+    for (const target of targets) {
+      for (const svc of serviceAccounts) {
+        if (svc.status !== 'active') continue
+        if (target.type === 'user' && target.id === svc.id) {
+          throw new HttpError(400, 'service_account_email_header_incompatible', 'Cannot bind a profile with a proxied MCP requiring user.email to service account "' + svc.name + '".')
+        }
+        if (target.type === 'tenant') {
+          throw new HttpError(400, 'service_account_email_header_incompatible', 'Tenant scope includes service account "' + svc.name + '", which lacks email for a proxied MCP in this profile.')
+        }
+        if (target.type === 'department' && await automationStore.isUserInDepartmentSubtree(svc.department_id, target.id)) {
+          throw new HttpError(400, 'service_account_email_header_incompatible', 'Department scope includes service account "' + svc.name + '", which lacks email for a proxied MCP in this profile.')
+        }
+      }
+    }
+  }
+
+  async function assertServiceAccountEmailHeadersCompatible(owner: Pick<User, 'id' | 'department_id' | 'account_kind'>, allowedMcpIds?: readonly string[]): Promise<void> {
+    if (owner.account_kind !== 'service') return
+    if (allowedMcpIds !== undefined) {
+      const bad = await mcpIdsWithRequiredEmailHeader(allowedMcpIds)
+      if (bad.length > 0) {
+        throw new HttpError(400, 'service_account_email_header_incompatible', 'Service accounts do not have email; adjust identityHeaders for MCP(s): ' + bad.join(', '))
+      }
+      return
+    }
+    const profiles = await store.profilesFor(owner)
+    for (const prof of profiles) {
+      if (await profileHasRequiredEmailMcp(prof.spec)) {
+        throw new HttpError(400, 'service_account_email_header_incompatible', 'Bound profile "' + prof.id + '" includes a proxied MCP requiring user.email, which service accounts do not have.')
+      }
+    }
+  }
+
+  // ---------- service accounts ----------
+
+  router.get('/admin/api/service-accounts', async (ctx) => {
+    await requireFullRead(ctx)
+    const [accounts, jobs, humans, depts] = await Promise.all([
+      store.listServiceAccounts(),
+      automationStore.listJobs(),
+      store.users(),
+      store.departments(),
+    ])
+    const humanById = new Map(humans.map(u => [u.id, u]))
+    const deptById = new Map(depts.map(d => [d.id, d.name]))
+    const jobCountByOwner = new Map<string, number>()
+    for (const job of jobs) jobCountByOwner.set(job.owner_user_id, (jobCountByOwner.get(job.owner_user_id) ?? 0) + 1)
+    sendJson(ctx.res, 200, accounts.map(acc => ({
+      ...acc,
+      ownerName: acc.owner_user_id !== null ? humanById.get(acc.owner_user_id)?.name ?? acc.owner_user_id : null,
+      departmentName: acc.department_id !== null ? deptById.get(acc.department_id) ?? null : null,
+      jobCount: jobCountByOwner.get(acc.id) ?? 0,
+    })))
+  })
+
+  router.post('/admin/api/service-accounts', async (ctx) => {
+    const me = await requireSystemWrite(ctx)
+    const body = await readJsonObject(ctx.req)
+    const name = str(body['name'], 'name')
+    const ownerUserId = str(body['ownerUserId'], 'ownerUserId')
+    const departmentId = typeof body['departmentId'] === 'string' && body['departmentId'].trim() !== '' ? body['departmentId'].trim() : null
+    const attributes = body['attributes'] !== undefined ? normalizeUserAttributes(body['attributes']) : undefined
+    await assertServiceAccountEmailHeadersCompatible({
+      id: '__pending_service_account__',
+      department_id: departmentId,
+      account_kind: 'service',
+    })
+    const created = await store.createServiceAccount({
+      name,
+      ownerUserId,
+      departmentId,
+      ...(attributes !== undefined ? { attributes } : {}),
+    })
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'service_account.created', target: created.id, detail: { name, ownerUserId, departmentId } })
+    sendJson(ctx.res, 201, created)
+  })
+
+  router.patch('/admin/api/service-accounts/:id', async (ctx) => {
+    const me = await requireSystemWrite(ctx)
+    const id = ctx.params['id'] ?? ''
+    const before = await store.user(id)
+    if (before === undefined || before.account_kind !== 'service') throw new HttpError(404, 'service_account_not_found')
+    const body = await readJsonObject(ctx.req)
+    const patch: Parameters<Store['updateServiceAccount']>[1] = {}
+    if (body['name'] !== undefined) patch.name = str(body['name'], 'name')
+    if (body['departmentId'] !== undefined) patch.departmentId = typeof body['departmentId'] === 'string' && body['departmentId'].trim() !== '' ? body['departmentId'].trim() : null
+    if (body['ownerUserId'] !== undefined) patch.ownerUserId = str(body['ownerUserId'], 'ownerUserId')
+    if (body['status'] !== undefined) {
+      if (body['status'] !== 'active' && body['status'] !== 'disabled') throw new HttpError(400, 'invalid_status')
+      patch.status = body['status']
+    }
+    if (body['attributes'] !== undefined) patch.attributes = normalizeUserAttributes(body['attributes'])
+    const nextStatus = patch.status ?? before.status
+    if (nextStatus === 'active') {
+      await assertServiceAccountEmailHeadersCompatible({
+        id: before.id,
+        department_id: patch.departmentId !== undefined ? patch.departmentId : before.department_id,
+        account_kind: 'service',
+      })
+    }
+    const updated = await store.updateServiceAccount(id, patch)
+    if (patch.status === 'disabled') {
+      await automationStore.pauseAndRevokeForOffboard(id)
+    }
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'service_account.updated', target: id, detail: { status: updated.status, ownerUserId: updated.owner_user_id } })
+    sendJson(ctx.res, 200, updated)
+  })
+
+  router.post('/admin/api/service-accounts/:id/transfer', async (ctx) => {
+    const me = await requireSystemWrite(ctx)
+    const id = ctx.params['id'] ?? ''
+    const body = await readJsonObject(ctx.req)
+    const newOwnerUserId = str(body['ownerUserId'], 'ownerUserId')
+    const updated = await store.updateServiceAccount(id, { ownerUserId: newOwnerUserId })
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'service_account.transferred', target: id, detail: { ownerUserId: newOwnerUserId } })
+    sendJson(ctx.res, 200, updated)
+  })
 
   /** CSV columns: name,email,department[,role][,employee_id][,attr:<key>] — department as a path like Finance/Payables. */
   router.post('/admin/api/users/import', async (ctx) => {
@@ -2778,12 +2973,17 @@ export async function createApp(options: AppOptions): Promise<App> {
       throw new HttpError(400, 'invalid_base_version')
     }
     let nextKnowledgeLibrary: ProfileSpec['knowledgeLibrary']
+    let nextValidatedSpec: ProfileSpec | undefined
     if (body.spec !== undefined && typeof body.spec === 'object' && body.spec !== null && !Array.isArray(body.spec)) {
       const checked = validateProfileSpec(body.spec)
       if (checked.ok) {
         await knowledgeStore.assertProfileKnowledgeAllowed(checked.value.knowledgeLibrary)
         nextKnowledgeLibrary = checked.value.knowledgeLibrary
+        nextValidatedSpec = checked.value
       }
+    }
+    if (nextValidatedSpec !== undefined) {
+      await assertProfileSpecCompatibleWithServiceAccounts(profileId, nextValidatedSpec)
     }
     const prevSpec = await currentProfileSpec(profileId)
     const profile = await store.updateProfile(profileId, {
@@ -2810,6 +3010,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const target = versions.find(entry => entry.version === body.version)
     if (target === undefined) throw new HttpError(404, 'version_not_found')
     await knowledgeStore.assertProfileKnowledgeAllowed(target.spec.knowledgeLibrary)
+    await assertProfileSpecCompatibleWithServiceAccounts(profileId, target.spec)
     const profile = await store.updateProfile(profileId, { spec: target.spec, note: 'rollback to v' + String(target.version) }, me.id)
     if (JSON.stringify(prevSpec?.knowledgeLibrary ?? []) !== JSON.stringify(target.spec.knowledgeLibrary ?? [])) {
       await knowledgeStore.bumpMinIncrementalRevisions([
@@ -2832,9 +3033,10 @@ export async function createApp(options: AppOptions): Promise<App> {
   router.post('/admin/api/profiles/:id/restore', async (ctx) => {
     const me = await admin(ctx)
     const profileId = ctx.params['id'] ?? ''
+    const candidateSpec = await currentProfileSpec(profileId)
+    await assertProfileSpecCompatibleWithServiceAccounts(profileId, candidateSpec)
     const profile = await store.restoreProfile(profileId)
-    const restoredSpec = await currentProfileSpec(profileId)
-    await knowledgeStore.bumpMinIncrementalRevisions(profileKnowledgeSpaceIds(restoredSpec))
+    await knowledgeStore.bumpMinIncrementalRevisions(profileKnowledgeSpaceIds(candidateSpec))
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'profile.restored', target: profile.id, detail: { name: profile.name } })
     sendJson(ctx.res, 200, profile)
   })
@@ -2850,11 +3052,12 @@ export async function createApp(options: AppOptions): Promise<App> {
     const body = await readJson(ctx.req) as { profileId?: unknown; targetType?: unknown; targetId?: unknown; priority?: unknown }
     const target = bindingTarget(body.targetType, body.targetId)
     const profileId = str(body.profileId, 'profile')
+    await assertBindingsCompatibleWithServiceAccounts([profileId], [target])
+    const spec = await currentProfileSpec(profileId)
     const binding = await store.bind({
       profileId, targetType: target.type, targetId: target.id,
       ...typeof body.priority === 'number' && { priority: body.priority },
     }, me.id)
-    const spec = await currentProfileSpec(profileId)
     await knowledgeStore.bumpMinIncrementalRevisions(profileKnowledgeSpaceIds(spec))
     sendJson(ctx.res, 200, binding)
   })
@@ -2869,6 +3072,11 @@ export async function createApp(options: AppOptions): Promise<App> {
         ? { target: bindingTarget(body.target?.type, body.target?.id), profileIds: body.profileIds.map(id => str(id, 'profile')) }
         : undefined
     if (selection === undefined) throw new HttpError(400, 'invalid_bindings')
+    if (selection.profileId !== undefined) {
+      await assertBindingsCompatibleWithServiceAccounts([selection.profileId], selection.targets)
+    } else {
+      await assertBindingsCompatibleWithServiceAccounts(selection.profileIds, [selection.target])
+    }
     const affectedProfileIds = new Set<string>()
     if (selection.profileId !== undefined) {
       affectedProfileIds.add(selection.profileId)
@@ -3425,7 +3633,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         maxDisablePercent: config.directorySync.maxDisablePercent,
         running: directory.isRunning(),
         runs: await directory.runs(20),
-        managed: (await db.get<{ count: number }>("SELECT COUNT(*) AS count FROM users WHERE tenant_id = $1 AND source = $2 AND status = 'active'", [store.tenantId, directory.source]))?.count ?? 0,
+        managed: (await db.get<{ count: number }>("SELECT COUNT(*) AS count FROM users WHERE tenant_id = $1 AND account_kind = 'human' AND source = $2 AND status = 'active'", [store.tenantId, directory.source]))?.count ?? 0,
       },
     })
   })
@@ -3456,7 +3664,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       // trees do not translate automatically. Refuse it while legacy rows exist;
       // otherwise the first sync of the new source can duplicate the whole organisation.
       const legacy = await db.get<{ count: number }>(
-        'SELECT (SELECT COUNT(*) FROM users WHERE tenant_id = $1 AND source IS NOT NULL AND source <> $2) + (SELECT COUNT(*) FROM departments WHERE tenant_id = $1 AND source IS NOT NULL AND source <> $2) AS count',
+        "SELECT (SELECT COUNT(*) FROM users WHERE tenant_id = $1 AND account_kind = 'human' AND source IS NOT NULL AND source <> $2) + (SELECT COUNT(*) FROM departments WHERE tenant_id = $1 AND source IS NOT NULL AND source <> $2) AS count",
         [store.tenantId, kind])
       if ((legacy?.count ?? 0) > 0) {
         throw new HttpError(409, 'identity_provider_switch', 'Refusing to switch directory provider while members or departments managed by the previous provider still exist.')
@@ -3812,7 +4020,11 @@ export async function createApp(options: AppOptions): Promise<App> {
   /** Every request in the selected range, with only metadata. */
   async function exportUsage(ctx: Context, mcp: boolean): Promise<void> {
     const me = await admin(ctx, false)
-    const [filter, users, deps] = await Promise.all([mcp ? mcpUsageFilter(ctx) : usageFilter(ctx), store.users(), store.departments()])
+    const [filter, users, deps] = await Promise.all([
+      mcp ? mcpUsageFilter(ctx) : usageFilter(ctx),
+      store.users({ accountKind: 'all' }),
+      store.departments(),
+    ])
     const people = new Map(users.map(user => [user.id, user]))
     const departments = new Map(deps.map(department => [department.id, department.name]))
     const fields = mcp
@@ -4116,10 +4328,102 @@ export async function createApp(options: AppOptions): Promise<App> {
   }
 
   router.get(API.skillBundles + '/:sha256', async (ctx) => {
-    const { person } = await device(ctx)
     const digest = ctx.params['sha256'] ?? ''
     if (!/^[0-9a-f]{64}$/.test(digest)) throw new HttpError(400, 'invalid_digest')
-    const files = await composer.skillBundleFor(person, digest)
+    const parseRunAllowedSkills = (raw: string | null): string[] | null => {
+      if (raw === null || raw.trim() === '') return null
+      try {
+        const parsed: unknown = JSON.parse(raw)
+        if (!Array.isArray(parsed) || !parsed.every((x): x is string => typeof x === 'string')) {
+          throw new HttpError(403, 'skill_not_allowed', 'run skill allowlist is malformed')
+        }
+        return parsed
+      } catch (err) {
+        if (err instanceof HttpError) throw err
+        throw new HttpError(403, 'skill_not_allowed', 'run skill allowlist is corrupted')
+      }
+    }
+    const activeRunStatuses = ['leased', 'running', 'awaiting_approval', 'awaiting_takeover']
+    const runnerIdHeader = ctx.req.headers[RUNNER_ID_HEADER]
+    const runnerProofHeader = ctx.req.headers[RUNNER_PROOF_HEADER]
+    const leaseTokenHeader = ctx.req.headers[RUNNER_LEASE_HEADER]
+    const deviceIdHeader = ctx.req.headers[DEVICE_ID_HEADER]
+    const deviceProofHeader = ctx.req.headers[DEVICE_PROOF_HEADER]
+    const rawBearer = bearer(ctx.req)
+    let person: User
+    let files: Record<string, string> | undefined
+    if (typeof runnerIdHeader === 'string' && runnerIdHeader !== '' && typeof runnerProofHeader === 'string' && runnerProofHeader !== '') {
+      const runner = await authenticateRunnerRequest(ctx, '')
+      if (typeof leaseTokenHeader !== 'string' || leaseTokenHeader === '') {
+        throw new HttpError(401, 'unauthorized', 'lease token required for runner skill download')
+      }
+      const runRow = await db.get<{ user_id: string; allowed_skill_ids_json: string | null; status: string; lease_expires_at: number | null; cancelled: number }>(
+        `SELECT user_id, allowed_skill_ids_json, status, lease_expires_at, cancelled
+         FROM task_runs
+         WHERE tenant_id = $1 AND runner_id = $2 AND lease_token = $3`,
+        [store.tenantId, runner.id, leaseTokenHeader],
+      )
+      if (
+        runRow === undefined
+        || !activeRunStatuses.includes(runRow.status)
+        || Number(runRow.cancelled) !== 0
+        || runRow.lease_expires_at === null
+        || Number(runRow.lease_expires_at) <= Date.now()
+      ) {
+        throw new HttpError(401, 'unauthorized', 'invalid or expired run lease')
+      }
+      const found = await store.user(runRow.user_id)
+      if (found === undefined || found.status !== 'active') throw new HttpError(401, 'unauthorized')
+      person = found
+      files = await composer.skillBundleFor(person, digest, parseRunAllowedSkills(runRow.allowed_skill_ids_json))
+    } else if (typeof deviceIdHeader === 'string' && deviceIdHeader !== '' && typeof deviceProofHeader === 'string' && deviceProofHeader !== '') {
+      const dev = await device(ctx)
+      person = dev.person
+      files = await composer.skillBundleFor(person, digest)
+    } else if (rawBearer !== undefined && rawBearer !== '') {
+      const tokenHash = sha256(rawBearer)
+      let runAuthRow = await db.get<{ user_id: string; allowed_skill_ids_json: string | null; status: string; lease_expires_at: number | null; cancelled: number }>(
+        `SELECT user_id, allowed_skill_ids_json, status, lease_expires_at, cancelled
+         FROM task_runs
+         WHERE tenant_id = $1 AND gateway_key_hash = $2`,
+        [store.tenantId, tokenHash],
+      )
+      if (runAuthRow === undefined && rawBearer.startsWith('sk-dsmatrix-')) {
+        const keyRow = await db.get<{ user_id: string; run_id: string | null; allowed_skill_ids_json: string | null; status: string | null; lease_expires_at: number | null; cancelled: number | null; run_user_id: string | null }>(
+          `SELECT k.user_id, k.run_id, r.allowed_skill_ids_json, r.status, r.lease_expires_at, r.cancelled, r.user_id AS run_user_id
+           FROM proxy_keys k
+           LEFT JOIN task_runs r ON r.tenant_id = k.tenant_id AND r.id = k.run_id
+           WHERE k.tenant_id = $1 AND k.key_hash = $2`,
+          [store.tenantId, tokenHash],
+        )
+        if (keyRow !== undefined && keyRow.run_id !== null && keyRow.status !== null && keyRow.run_user_id === keyRow.user_id) {
+          runAuthRow = {
+            user_id: keyRow.user_id,
+            allowed_skill_ids_json: keyRow.allowed_skill_ids_json,
+            status: keyRow.status,
+            lease_expires_at: keyRow.lease_expires_at,
+            cancelled: Number(keyRow.cancelled ?? 0),
+          }
+        }
+      }
+      if (runAuthRow === undefined) {
+        throw new HttpError(401, 'unauthorized', 'invalid or expired run key')
+      }
+      if (
+        !activeRunStatuses.includes(runAuthRow.status)
+        || Number(runAuthRow.cancelled) !== 0
+        || runAuthRow.lease_expires_at === null
+        || Number(runAuthRow.lease_expires_at) <= Date.now()
+      ) {
+        throw new HttpError(401, 'unauthorized', 'invalid or expired run key')
+      }
+      const found = await store.user(runAuthRow.user_id)
+      if (found === undefined || found.status !== 'active') throw new HttpError(401, 'unauthorized')
+      person = found
+      files = await composer.skillBundleFor(person, digest, parseRunAllowedSkills(runAuthRow.allowed_skill_ids_json))
+    } else {
+      throw new HttpError(401, 'unauthorized', 'authentication required for skill bundle download')
+    }
     if (files === undefined) throw new HttpError(404, 'skill_bundle_not_found')
     ctx.res.setHeader('cache-control', 'private, max-age=31536000, immutable')
     await sendJsonCompressed(ctx.req, ctx.res, 200, { sha256: digest, files })
@@ -5383,19 +5687,31 @@ export async function createApp(options: AppOptions): Promise<App> {
     const id = ctx.params['id'] ?? ''
     const input = await readJsonObject(ctx.req)
     const createOnly = input['createOnly'] === true
-    if (!createOnly) {
-      const currentMcp = await market.mcp(id)
-      if (currentMcp !== undefined) {
-        const rawConfig = input['config'] !== null && typeof input['config'] === 'object' && !Array.isArray(input['config'])
-          ? input['config'] as Record<string, unknown>
-          : undefined
-        let nextProxy = currentMcp.proxy
-        if (typeof input['proxy'] === 'boolean') nextProxy = input['proxy']
-        else if (rawConfig?.['transport'] === 'stdio') nextProxy = false
-        restoreMaskedMcpSecrets(input['config'], currentMcp.config, false, {
-          currentProxy: currentMcp.proxy,
-          nextProxy,
-        })
+    const currentMcp = !createOnly ? await market.mcp(id) : undefined
+    const rawConfig = input['config'] !== null && typeof input['config'] === 'object' && !Array.isArray(input['config'])
+      ? input['config'] as Record<string, unknown>
+      : undefined
+    let effectiveProxy = currentMcp?.proxy ?? false
+    if (typeof input['proxy'] === 'boolean') effectiveProxy = input['proxy']
+    else if (rawConfig?.['transport'] === 'stdio') effectiveProxy = false
+    if (currentMcp !== undefined) {
+      restoreMaskedMcpSecrets(input['config'], currentMcp.config, false, {
+        currentProxy: currentMcp.proxy,
+        nextProxy: effectiveProxy,
+      })
+    }
+    const effectiveIdentityHeaders = input['identityHeaders'] !== undefined
+      ? validateIdentityHeaders(input['identityHeaders'])
+      : (currentMcp?.identityHeaders ?? [])
+    if (effectiveProxy && hasRequiredEmailIdentityHeader(effectiveIdentityHeaders)) {
+      const services = await store.listServiceAccounts()
+      for (const svc of services) {
+        if (svc.status !== 'active') continue
+        const profiles = await store.profilesFor(svc)
+        const referenced = profiles.some(p => (p.spec.mcpLibrary?.includes(id) === true) || (p.spec.mcp?.some(m => m.name === id) === true))
+        if (referenced) {
+          throw new HttpError(400, 'service_account_email_header_incompatible', 'MCP "' + id + '" is used by service account "' + svc.name + '" and cannot require user.email in identityHeaders.')
+        }
       }
     }
     const result = await market.saveMcp(id, input, me.id, { createOnly })
@@ -5532,12 +5848,39 @@ export async function createApp(options: AppOptions): Promise<App> {
     ctx: Context,
     touchActivity: boolean,
     options?: { write?: boolean; resumeOnReject?: boolean },
-  ): Promise<{ deviceId: string; userId: string; person: User }> {
+  ): Promise<{ deviceId: string | null; userId: string; person: User; runId?: string; allowedSpaceIds?: ReadonlySet<string> }> {
     const fail = (error: HttpError): HttpError => {
       if (options?.resumeOnReject === true) ctx.req.resume()
       return error
     }
     const raw = bearer(ctx.req)
+    // Must check KB_RUN_TOKEN_PREFIX ('kb-dsmatrix-run-') before KB_TOKEN_PREFIX ('kb-dsmatrix-').
+    if (raw !== undefined && raw.startsWith(KB_RUN_TOKEN_PREFIX)) {
+      const runAuth = await knowledgeStore.authenticateRunToken(raw)
+      if (runAuth === undefined) {
+        throw fail(new HttpError(401, 'unauthorized', 'run knowledge token invalid or lease expired'))
+      }
+      if (options?.write === true) {
+        await store.audit({
+          actorType: 'user',
+          actorId: runAuth.userId,
+          action: 'kb.access.denied',
+          target: truncateAuditTarget(ctx.url.pathname),
+          detail: { reason: 'kb_run_read_only', runId: runAuth.runId },
+        })
+        throw fail(new HttpError(403, 'kb_run_read_only', 'run-scoped knowledge tokens are read-only'))
+      }
+      if (runAuth.person.role === 'secadmin') {
+        throw fail(new HttpError(403, 'kb_forbidden', 'security administrators cannot access knowledge base content'))
+      }
+      return {
+        deviceId: null,
+        userId: runAuth.userId,
+        person: runAuth.person,
+        runId: runAuth.runId,
+        allowedSpaceIds: runAuth.allowedSpaceIds,
+      }
+    }
     if (raw === undefined || !raw.startsWith(KB_TOKEN_PREFIX)) {
       throw fail(new HttpError(401, 'unauthorized', 'valid knowledge base token required'))
     }
@@ -5632,15 +5975,41 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
   }
 
+  async function assertRunAllowedSpace(
+    allowedSpaceIds: ReadonlySet<string> | undefined,
+    spaceId: string,
+    actorId: string,
+    runId?: string,
+  ): Promise<void> {
+    if (allowedSpaceIds !== undefined && !allowedSpaceIds.has(spaceId)) {
+      await store.audit({
+        actorType: 'user',
+        actorId,
+        action: 'kb.access.denied',
+        target: truncateAuditTarget(spaceId),
+        detail: { reason: 'space_not_in_run_allowlist', ...(runId !== undefined ? { runId } : {}) },
+      }).catch(() => undefined)
+      throw new HttpError(403, 'kb_forbidden', `space "${spaceId}" is outside run ${runId ?? ''} allowlist`)
+    }
+  }
+
+  function assertNotRunKnowledgeToken(runId: string | undefined): void {
+    if (runId !== undefined) {
+      throw new HttpError(403, 'kb_run_read_only', 'run-scoped knowledge tokens are read-only')
+    }
+  }
+
   // Client plugin API (/v1/knowledge/*)
   router.get(API.knowledgeSpaces, async (ctx) => {
-    const { person } = await authenticateKnowledgeToken(ctx, false)
-    const spaces = await knowledgeStore.resolveUserSpaces(person)
+    const { person, allowedSpaceIds } = await authenticateKnowledgeToken(ctx, false)
+    const allSpaces = await knowledgeStore.resolveUserSpaces(person)
+    const spaces = allowedSpaceIds === undefined ? allSpaces : allSpaces.filter(s => allowedSpaceIds.has(s.id))
     sendJson(ctx.res, 200, { spaces })
   })
 
   router.put(API.knowledgeSpaces + '/:spaceId/subscription', async (ctx) => {
-    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const { person, runId } = await authenticateKnowledgeToken(ctx, true, { write: true })
+    assertNotRunKnowledgeToken(runId)
     const spaceId = ctx.params['spaceId'] ?? ''
     let space
     try {
@@ -5656,7 +6025,8 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.delete(API.knowledgeSpaces + '/:spaceId/subscription', async (ctx) => {
-    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const { person, runId } = await authenticateKnowledgeToken(ctx, true, { write: true })
+    assertNotRunKnowledgeToken(runId)
     const spaceId = ctx.params['spaceId'] ?? ''
     let space
     try {
@@ -5672,8 +6042,9 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.get(API.knowledgeSpaces + '/:spaceId/manifest', async (ctx) => {
-    const { person } = await authenticateKnowledgeToken(ctx, false)
+    const { person, allowedSpaceIds, runId } = await authenticateKnowledgeToken(ctx, false)
     const spaceId = ctx.params['spaceId'] ?? ''
+    await assertRunAllowedSpace(allowedSpaceIds, spaceId, person.id, runId)
     let access: Awaited<ReturnType<typeof knowledgeStore.requireSpaceAccess>>
     try {
       access = await knowledgeStore.requireSpaceAccess(person, spaceId, 'read')
@@ -5705,8 +6076,9 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.get(API.knowledgeSpaces + '/:spaceId/changes', async (ctx) => {
-    const { person } = await authenticateKnowledgeToken(ctx, false)
+    const { person, allowedSpaceIds, runId } = await authenticateKnowledgeToken(ctx, false)
     const spaceId = ctx.params['spaceId'] ?? ''
+    await assertRunAllowedSpace(allowedSpaceIds, spaceId, person.id, runId)
     const rawSince = ctx.url.searchParams.get('sinceRevision')
     const parsedSince = rawSince !== null && rawSince !== '' ? Number.parseInt(rawSince, 10) : 0
     if (rawSince !== null && rawSince !== '' && (!Number.isSafeInteger(parsedSince) || parsedSince < 0)) {
@@ -5738,7 +6110,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.get(API.knowledgeSearch, async (ctx) => {
-    const { person } = await authenticateKnowledgeToken(ctx, false)
+    const { person, allowedSpaceIds, runId } = await authenticateKnowledgeToken(ctx, false)
     const rawQuery = ctx.url.searchParams.get('q') ?? ''
     if (rawQuery.includes('\0') || rawQuery.length > 1024) {
       throw new HttpError(400, 'invalid_query', 'search query is invalid or too long')
@@ -5747,6 +6119,9 @@ export async function createApp(options: AppOptions): Promise<App> {
     const rawSpaceId = ctx.url.searchParams.get('spaceId') ?? undefined
     if (rawSpaceId !== undefined && (rawSpaceId.includes('\0') || rawSpaceId.length > 128)) {
       throw new HttpError(400, 'invalid_space_id', 'spaceId is invalid or too long')
+    }
+    if (rawSpaceId !== undefined && rawSpaceId !== '') {
+      await assertRunAllowedSpace(allowedSpaceIds, rawSpaceId, person.id, runId)
     }
     const rawPathPrefix = ctx.url.searchParams.get('pathPrefix') ?? undefined
     if (rawPathPrefix !== undefined && (rawPathPrefix.includes('\0') || rawPathPrefix.length > 512)) {
@@ -5762,17 +6137,18 @@ export async function createApp(options: AppOptions): Promise<App> {
       query,
       ...(rawSpaceId !== undefined && rawSpaceId !== '' ? { spaceId: rawSpaceId } : {}),
       ...(pathPrefix !== undefined && pathPrefix !== '' ? { pathPrefix } : {}),
+      ...(allowedSpaceIds !== undefined ? { allowedSpaceIds } : {}),
       limit,
     })
     sendJson(ctx.res, 200, payload)
   })
 
   router.get(API.knowledgeBlobs + '/:sha256', async (ctx) => {
-    const { person } = await authenticateKnowledgeToken(ctx, false)
+    const { person, allowedSpaceIds, runId } = await authenticateKnowledgeToken(ctx, false)
     const digest = ctx.params['sha256'] ?? ''
-    const allowed = await knowledgeStore.canReadBlob(person, digest)
+    const allowed = await knowledgeStore.canReadBlob(person, digest, allowedSpaceIds)
     if (!allowed) {
-      await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: truncateAuditTarget(digest), detail: { reason: 'blob_forbidden' } })
+      await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: truncateAuditTarget(digest), detail: { reason: 'blob_forbidden', ...(runId !== undefined ? { runId } : {}) } })
       throw new HttpError(403, 'kb_forbidden', 'access to blob denied')
     }
     await knowledgeStore.streamBlob(ctx.req, ctx.res, digest, {
@@ -5887,7 +6263,8 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.get(API.knowledgeSubmissions, async (ctx) => {
-    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const { person, runId } = await authenticateKnowledgeToken(ctx, true)
+    assertNotRunKnowledgeToken(runId)
     const submissions = await knowledgeStore.listSubmissions({ userId: person.id })
     sendJson(ctx.res, 200, { submissions })
   })
@@ -5950,7 +6327,8 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.get(API.knowledgeSpaces + '/:spaceId/submissions', async (ctx) => {
-    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const { person, runId } = await authenticateKnowledgeToken(ctx, true)
+    assertNotRunKnowledgeToken(runId)
     const spaceId = ctx.params['spaceId'] ?? ''
     try {
       await knowledgeStore.requireSpaceAccess(person, spaceId, 'maintain')
@@ -6001,7 +6379,8 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.get(API.knowledgeSubmissions + '/:id/preview', async (ctx) => {
-    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const { person, runId } = await authenticateKnowledgeToken(ctx, true)
+    assertNotRunKnowledgeToken(runId)
     const id = ctx.params['id'] ?? ''
     const sub = await knowledgeStore.getSubmission(id)
     if (sub === undefined) throw new HttpError(404, 'kb_submission_not_found', 'submission not found')
@@ -6016,7 +6395,8 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.get(API.knowledgeSubmissions + '/:id/download', async (ctx) => {
-    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const { person, runId } = await authenticateKnowledgeToken(ctx, true)
+    assertNotRunKnowledgeToken(runId)
     const id = ctx.params['id'] ?? ''
     const sub = await knowledgeStore.getSubmission(id)
     if (sub === undefined) throw new HttpError(404, 'kb_submission_not_found', 'submission not found')
@@ -6119,7 +6499,8 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.get(API.knowledgeSpaces + '/:spaceId/members', async (ctx) => {
-    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const { person, runId } = await authenticateKnowledgeToken(ctx, true)
+    assertNotRunKnowledgeToken(runId)
     const spaceId = ctx.params['spaceId'] ?? ''
     await requireClientSpaceManager(person, spaceId)
     const members = await knowledgeStore.listSpaceMembers(spaceId)
@@ -6127,7 +6508,8 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.get(API.knowledgeSpaces + '/:spaceId/folder-permissions', async (ctx) => {
-    const { person } = await authenticateKnowledgeToken(ctx, true)
+    const { person, runId } = await authenticateKnowledgeToken(ctx, true)
+    assertNotRunKnowledgeToken(runId)
     const spaceId = ctx.params['spaceId'] ?? ''
     await requireClientSpaceManager(person, spaceId)
     const permissions = await knowledgeStore.listFolderPermissions(spaceId)
@@ -6167,18 +6549,435 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 200, { permissions })
   })
 
+  // ---------- automation runner API (/v1/runner/* & /v1/artifacts/:id) ----------
+
+  function assertRunnerProofHeadersPresent(ctx: Context): void {
+    const runnerId = ctx.req.headers[RUNNER_ID_HEADER]
+    const proof = ctx.req.headers[RUNNER_PROOF_HEADER]
+    if (typeof runnerId !== 'string' || runnerId.trim() === '' || typeof proof !== 'string' || proof.trim() === '') {
+      ctx.req.resume()
+      throw new HttpError(401, 'unauthorized', 'runner identity and proof headers required')
+    }
+  }
+
+  async function authenticateRunnerRequest(ctx: Context, bodyText = '') {
+    const runnerId = ctx.req.headers[RUNNER_ID_HEADER]
+    const proof = ctx.req.headers[RUNNER_PROOF_HEADER]
+    const pathWithQuery = ctx.url.pathname + ctx.url.search
+    return automationStore.authenticateRunnerProof(
+      typeof runnerId === 'string' ? runnerId : undefined,
+      typeof proof === 'string' ? proof : undefined,
+      ctx.method,
+      pathWithQuery,
+      bodyText,
+    )
+  }
+
+  router.post(API.runnerRegister, async (ctx) => {
+    const body = await readJsonObject(ctx.req)
+    const runner = await automationStore.registerRunner({
+      token: str(body['token'], 'token'),
+      name: str(body['name'], 'name'),
+      publicKey: str(body['publicKey'], 'publicKey'),
+      labels: body['labels'],
+      ...(typeof body['maxConcurrency'] === 'number' ? { maxConcurrency: body['maxConcurrency'] } : {}),
+      ...(typeof body['version'] === 'string' ? { version: body['version'] } : {}),
+    })
+    const keys = await store.publicKeys()
+    sendJson(ctx.res, 201, {
+      runnerId: runner.id,
+      tenantId: runner.tenant_id,
+      departmentId: runner.department_id,
+      name: runner.name,
+      labels: JSON.parse(runner.labels_json) as string[],
+      maxConcurrency: runner.max_concurrency,
+      serverUrl: config.publicUrl,
+      organization: { id: store.tenantId, name: (await store.tenant()).name },
+      keys,
+    })
+  })
+
+  router.post(API.runnerPoll, async (ctx) => {
+    assertRunnerProofHeadersPresent(ctx)
+    const bodyText = await readText(ctx.req, 64_000)
+    const runner = await authenticateRunnerRequest(ctx, bodyText)
+    let body: Record<string, unknown> = {}
+    if (bodyText.trim() !== '') {
+      try {
+        const parsed: unknown = JSON.parse(bodyText)
+        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          body = parsed as Record<string, unknown>
+        }
+      } catch {
+        throw new HttpError(400, 'invalid_json')
+      }
+    }
+    if (typeof body['version'] === 'string' && body['version'].trim() !== '') {
+      await db.run('UPDATE runners SET version = $1 WHERE tenant_id = $2 AND id = $3', [body['version'].trim().slice(0, 64), store.tenantId, runner.id])
+    }
+    const availableSlots = typeof body['availableSlots'] === 'number' ? body['availableSlots'] : 1
+    if (availableSlots < 1) {
+      sendJson(ctx.res, 200, { run: null, pollIntervalMs: 3000 })
+      return
+    }
+    const run = await automationStore.pollNextRun(runner, { skillBlobs: body['skillBlobs'] !== false })
+    sendJson(ctx.res, 200, { run, pollIntervalMs: run === null ? 3000 : 100 })
+  })
+
+  router.post(API.runnerRuns + '/:id/heartbeat', async (ctx) => {
+    assertRunnerProofHeadersPresent(ctx)
+    const bodyText = await readText(ctx.req, 64_000)
+    const runner = await authenticateRunnerRequest(ctx, bodyText)
+    const leaseToken = typeof ctx.req.headers[RUNNER_LEASE_HEADER] === 'string' ? ctx.req.headers[RUNNER_LEASE_HEADER] : undefined
+    let body: Record<string, unknown> = {}
+    if (bodyText.trim() !== '') {
+      try { body = JSON.parse(bodyText) as Record<string, unknown> } catch { throw new HttpError(400, 'invalid_json') }
+    }
+    const statusRaw = body['status']
+    const status = statusRaw === 'running' || statusRaw === 'awaiting_approval' || statusRaw === 'awaiting_takeover' ? statusRaw : undefined
+    const dshSessionId = typeof body['dshSessionId'] === 'string' && body['dshSessionId'].trim() !== '' ? body['dshSessionId'].trim() : undefined
+    const out = await automationStore.heartbeatRun(ctx.params['id'] ?? '', runner.id, leaseToken, { status, dshSessionId })
+    sendJson(ctx.res, 200, out)
+  })
+
+  router.post(API.runnerRuns + '/:id/events', async (ctx) => {
+    assertRunnerProofHeadersPresent(ctx)
+    const bodyText = await readText(ctx.req, 4 * 1024 * 1024)
+    const runner = await authenticateRunnerRequest(ctx, bodyText)
+    const leaseToken = typeof ctx.req.headers[RUNNER_LEASE_HEADER] === 'string' ? ctx.req.headers[RUNNER_LEASE_HEADER] : undefined
+    let body: { events?: unknown }
+    try { body = JSON.parse(bodyText) as { events?: unknown } } catch { throw new HttpError(400, 'invalid_json') }
+    if (!Array.isArray(body.events)) throw new HttpError(400, 'invalid_events', 'events must be an array')
+    const out = await automationStore.ingestRunEvents(ctx.params['id'] ?? '', runner.id, leaseToken, body.events as RunnerEventInput[])
+    sendJson(ctx.res, 200, out)
+  })
+
+  router.post(API.runnerRuns + '/:id/artifacts', async (ctx) => {
+    const rejectStream = (err: HttpError): never => {
+      ctx.req.resume()
+      throw err
+    }
+    const runnerId = ctx.req.headers[RUNNER_ID_HEADER]
+    const proof = ctx.req.headers[RUNNER_PROOF_HEADER]
+    const rawBodySha = ctx.req.headers['x-dsmatrix-content-sha256']
+    if (typeof rawBodySha !== 'string' || !/^[0-9a-f]{64}$/i.test(rawBodySha.trim())) {
+      rejectStream(new HttpError(400, 'invalid_content_sha256', 'x-dsmatrix-content-sha256 header must be a 64-char hex SHA-256 digest'))
+    }
+    const expectedSha256 = (rawBodySha as string).trim().toLowerCase()
+    const queryRelPath = ctx.url.searchParams.get('relPath')
+    const headerRelPath = decodeKbHeader(ctx.req.headers['x-artifact-rel-path'])
+    if (queryRelPath !== null && headerRelPath !== undefined && queryRelPath !== headerRelPath) {
+      rejectStream(new HttpError(400, 'invalid_artifact_path', 'relPath query parameter and x-artifact-rel-path header must match'))
+    }
+    const relPath = queryRelPath ?? headerRelPath ?? ''
+    let runner: Awaited<ReturnType<typeof automationStore.authenticateRunnerProof>>
+    try {
+      runner = await automationStore.authenticateRunnerProof(
+        typeof runnerId === 'string' ? runnerId : undefined,
+        typeof proof === 'string' ? proof : undefined,
+        ctx.method,
+        ctx.url.pathname + ctx.url.search,
+        expectedSha256,
+      )
+    } catch (err) {
+      ctx.req.resume()
+      throw err
+    }
+    const leaseToken = typeof ctx.req.headers[RUNNER_LEASE_HEADER] === 'string' ? ctx.req.headers[RUNNER_LEASE_HEADER] : undefined
+    const runId = ctx.params['id'] ?? ''
+    let normalizedRelPath: string
+    try {
+      normalizedRelPath = await automationStore.verifyActiveLeaseForArtifact(runId, runner.id, leaseToken, relPath)
+    } catch (err) {
+      ctx.req.resume()
+      throw err
+    }
+    const mimeType = typeof ctx.req.headers['content-type'] === 'string' ? ctx.req.headers['content-type'] : undefined
+    const blob = await putArtifactBlobFromStream(db, store.tenantId, config.artifactsDir, ctx.req, expectedSha256)
+    const artifact = await automationStore.attachRunArtifact(runId, runner.id, leaseToken, normalizedRelPath, blob, mimeType)
+    sendJson(ctx.res, 201, {
+      id: artifact.id,
+      runId: artifact.run_id,
+      relPath: artifact.rel_path,
+      sha256: artifact.sha256,
+      sizeBytes: Number(artifact.size_bytes),
+      mimeType: artifact.mime_type,
+      createdAt: Number(artifact.created_at),
+    })
+  })
+
+  router.post(API.runnerRuns + '/:id/complete', async (ctx) => {
+    assertRunnerProofHeadersPresent(ctx)
+    const bodyText = await readText(ctx.req, 256_000)
+    const runner = await authenticateRunnerRequest(ctx, bodyText)
+    const leaseToken = typeof ctx.req.headers[RUNNER_LEASE_HEADER] === 'string' ? ctx.req.headers[RUNNER_LEASE_HEADER] : undefined
+    let body: Record<string, unknown>
+    try { body = JSON.parse(bodyText) as Record<string, unknown> } catch { throw new HttpError(400, 'invalid_json') }
+    const payload: RunnerCompleteRequest = {
+      ...(typeof body['dshSessionId'] === 'string' ? { dshSessionId: body['dshSessionId'] } : {}),
+      exitCode: typeof body['exitCode'] === 'number' && Number.isSafeInteger(body['exitCode']) ? body['exitCode'] : null,
+      exitSignal: typeof body['exitSignal'] === 'string' ? body['exitSignal'] : null,
+      timedOut: body['timedOut'] === true,
+      cancelled: body['cancelled'] === true,
+      ...(typeof body['finalReason'] === 'string' ? { finalReason: body['finalReason'] } : {}),
+      ...(typeof body['errorSummary'] === 'string' ? { errorSummary: body['errorSummary'] } : {}),
+    }
+    const out = await automationStore.completeRun(ctx.params['id'] ?? '', runner.id, leaseToken, payload)
+    sendJson(ctx.res, 200, out)
+  })
+
+  router.get(API.artifacts + '/:id', async (ctx) => {
+    // Allow console admins (full read, excluding secadmin per 3-role isolation) to download artifacts.
+    const me = await requireFullRead(ctx)
+    if (me.role === 'secadmin') {
+      throw new HttpError(403, 'kb_forbidden', 'security administrators cannot download task run artifact content')
+    }
+    const id = ctx.params['id'] ?? ''
+    const art = await db.get<{ id: string; run_id: string; rel_path: string; sha256: string; mime_type: string | null }>(
+      'SELECT id, run_id, rel_path, sha256, mime_type FROM task_run_artifacts WHERE tenant_id = $1 AND id = $2',
+      [store.tenantId, id],
+    )
+    if (art === undefined) throw new HttpError(404, 'artifact_not_found')
+    const opened = await openArtifactStream(db, store.tenantId, config.artifactsDir, art.sha256)
+    if (opened === undefined) throw new HttpError(404, 'artifact_blob_not_found')
+    await store.audit({
+      actorType: 'admin',
+      actorId: me.id,
+      action: 'artifact.downloaded',
+      target: art.id,
+      detail: { runId: art.run_id, relPath: art.rel_path, sizeBytes: opened.sizeBytes },
+    })
+    const fileName = art.rel_path.split('/').at(-1) ?? art.rel_path
+    ctx.res.writeHead(200, {
+      'content-type': art.mime_type ?? 'application/octet-stream',
+      'content-length': String(opened.sizeBytes),
+      'content-disposition': formatRfc5987Attachment(fileName),
+      'x-content-type-options': 'nosniff',
+      'content-security-policy': "default-src 'none'; sandbox",
+      'cache-control': 'private, max-age=3600',
+    })
+    try {
+      await pipeline(opened.stream, ctx.res)
+    } catch (streamErr) {
+      const code = typeof streamErr === 'object' && streamErr !== null && 'code' in streamErr ? streamErr.code : undefined
+      if (code !== 'ERR_STREAM_PREMATURE_CLOSE' && code !== 'EPIPE' && code !== 'ECONNRESET') {
+        throw streamErr
+      }
+    }
+  })
+
+  // ---------- admin automation API (/admin/api/{runners,runner-tokens,schedules,runs}/*) ----------
+
+  router.get('/admin/api/runners', async (ctx) => {
+    await requireFullRead(ctx)
+    const [runners, tokens, depts] = await Promise.all([
+      automationStore.listRunners(),
+      automationStore.listRunnerTokens(),
+      store.departments(),
+    ])
+    const deptById = new Map(depts.map(d => [d.id, d.name]))
+    sendJson(ctx.res, 200, {
+      publicUrl: config.publicUrl,
+      runners: runners.map(r => ({
+        ...r,
+        labels: JSON.parse(r.labels_json) as string[],
+        departmentName: r.department_id !== null ? deptById.get(r.department_id) ?? null : null,
+      })),
+      tokens: tokens.map(t => ({
+        ...t,
+        labels: JSON.parse(t.labels_json) as string[],
+        departmentName: t.department_id !== null ? deptById.get(t.department_id) ?? null : null,
+      })),
+    })
+  })
+
+  router.post('/admin/api/runners/tokens', async (ctx) => {
+    const me = await requireSystemWrite(ctx)
+    const body = await readJsonObject(ctx.req)
+    const created = await automationStore.createRunnerToken({
+      name: str(body['name'], 'name'),
+      departmentId: typeof body['departmentId'] === 'string' && body['departmentId'].trim() !== '' ? body['departmentId'].trim() : null,
+      labels: body['labels'],
+      maxUses: typeof body['maxUses'] === 'number' ? body['maxUses'] : null,
+      expiresAt: typeof body['expiresAt'] === 'number' ? body['expiresAt'] : null,
+      createdBy: me.id,
+    })
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'runner.token_created', target: created.record.id, detail: { name: created.record.name, departmentId: created.record.department_id } })
+    sendJson(ctx.res, 201, { token: created.token, record: created.record })
+  })
+
+  router.delete('/admin/api/runners/tokens/:id', async (ctx) => {
+    const me = await requireSystemWrite(ctx)
+    const id = ctx.params['id'] ?? ''
+    await automationStore.revokeRunnerToken(id)
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'runner.token_revoked', target: id })
+    sendJson(ctx.res, 200, { ok: true })
+  })
+
+  router.patch('/admin/api/runners/:id', async (ctx) => {
+    const { me, caps } = await adminWithCaps(ctx)
+    if (caps.consoleScope !== 'full') throw new HttpError(403, 'kb_manager_scope_only')
+    if (me.role === 'auditor') throw new HttpError(403, 'read_only')
+    const body = await readJsonObject(ctx.req)
+    const status = body['status']
+    if (status !== 'active' && status !== 'disabled' && status !== 'revoked') throw new HttpError(400, 'invalid_status')
+    if (status === 'revoked') {
+      if (!caps.canManageSystem && !caps.canManageSecurity) throw new HttpError(403, 'security_role_required')
+    } else if (!caps.canManageSystem) {
+      throw new HttpError(403, 'system_role_required')
+    }
+    const updated = await automationStore.updateRunnerStatus(ctx.params['id'] ?? '', status, me.id)
+    sendJson(ctx.res, 200, updated)
+  })
+
+  router.get('/admin/api/schedules', async (ctx) => {
+    await requireFullRead(ctx)
+    const [jobs, accounts, spaces] = await Promise.all([
+      automationStore.listJobs(),
+      store.listServiceAccounts(),
+      knowledgeStore.listSpacesAdmin(false),
+    ])
+    const accountById = new Map(accounts.map(a => [a.id, a]))
+    const spaceById = new Map(spaces.map(s => [s.id, s]))
+    sendJson(ctx.res, 200, jobs.map(j => ({
+      ...j,
+      ownerName: accountById.get(j.owner_user_id)?.name ?? j.owner_user_id,
+      archiveKbSpaceName: j.archive_kb_space_id !== null ? spaceById.get(j.archive_kb_space_id)?.name ?? null : null,
+      runnerLabels: JSON.parse(j.runner_labels_json) as string[],
+      allowedModels: j.allowed_models_json !== null ? JSON.parse(j.allowed_models_json) as string[] : null,
+      allowedMcpIds: JSON.parse(j.allowed_mcp_ids_json) as string[],
+      allowedSkillIds: j.allowed_skill_ids_json !== null ? JSON.parse(j.allowed_skill_ids_json) as string[] : null,
+      allowedKbSpaceIds: JSON.parse(j.allowed_kb_space_ids_json) as string[],
+      kbPreloadFiles: j.kb_preload_files === 1,
+      enabled: j.enabled === 1,
+    })))
+  })
+
+  router.post('/admin/api/schedules', async (ctx) => {
+    const me = await requireSystemWrite(ctx)
+    const body = await readJsonObject(ctx.req)
+    const saved = await automationStore.saveJob(undefined, body, me.id, me.person, (owner, allowedMcps) => assertServiceAccountEmailHeadersCompatible(owner, allowedMcps))
+    sendJson(ctx.res, 201, saved)
+  })
+
+  router.put('/admin/api/schedules/:id', async (ctx) => {
+    const me = await requireSystemWrite(ctx)
+    const body = await readJsonObject(ctx.req)
+    const saved = await automationStore.saveJob(ctx.params['id'] ?? '', body, me.id, me.person, (owner, allowedMcps) => assertServiceAccountEmailHeadersCompatible(owner, allowedMcps))
+    sendJson(ctx.res, 200, saved)
+  })
+
+  router.delete('/admin/api/schedules/:id', async (ctx) => {
+    const me = await requireSystemWrite(ctx)
+    await automationStore.deleteJob(ctx.params['id'] ?? '', me.id)
+    sendJson(ctx.res, 200, { ok: true })
+  })
+
+  router.post('/admin/api/schedules/:id/trigger', async (ctx) => {
+    const me = await requireSystemWrite(ctx)
+    const job = await automationStore.getJob(ctx.params['id'] ?? '')
+    if (job === undefined) throw new HttpError(404, 'schedule_not_found')
+    const owner = await store.user(job.owner_user_id)
+    if (owner === undefined || owner.status !== 'active') {
+      throw new HttpError(400, 'service_account_disabled', 'owner account is disabled or missing')
+    }
+    const run = await automationStore.enqueueRunForJob(job, 'manual', me.id)
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'run.triggered', target: run.id, detail: { jobId: job.id } })
+    sendJson(ctx.res, 201, run)
+  })
+
+  router.get('/admin/api/runs', async (ctx) => {
+    await requireFullRead(ctx)
+    const runs = await automationStore.listRuns({
+      status: ctx.url.searchParams.get('status') ?? undefined,
+      jobId: ctx.url.searchParams.get('jobId') ?? undefined,
+      userId: ctx.url.searchParams.get('userId') ?? undefined,
+      runnerId: ctx.url.searchParams.get('runnerId') ?? undefined,
+      limit: parseBoundedInt(ctx.url.searchParams.get('limit'), 100, 1, 200),
+    })
+    const [jobs, runners, accounts] = await Promise.all([
+      automationStore.listJobs(),
+      automationStore.listRunners(),
+      store.usersByIds([...new Set(runs.map(r => r.user_id))]),
+    ])
+    const jobById = new Map(jobs.map(j => [j.id, j.name]))
+    const runnerById = new Map(runners.map(r => [r.id, r.name]))
+    const userById = new Map(accounts.map(u => [u.id, u.name]))
+    sendJson(ctx.res, 200, runs.map(r => ({
+      ...r,
+      gateway_key_sealed: undefined,
+      lease_token: undefined,
+      jobName: r.job_id !== null ? jobById.get(r.job_id) ?? r.job_id : null,
+      runnerName: r.runner_id !== null ? runnerById.get(r.runner_id) ?? r.runner_id : null,
+      userName: userById.get(r.user_id) ?? r.user_id,
+      timedOut: r.timed_out === 1,
+      cancelled: r.cancelled === 1,
+      kbPreloadFiles: r.kb_preload_files === 1,
+    })))
+  })
+
+  router.get('/admin/api/runs/:id', async (ctx) => {
+    await requireFullRead(ctx)
+    const id = ctx.params['id'] ?? ''
+    const run = await automationStore.getRun(id)
+    if (run === undefined) throw new HttpError(404, 'run_not_found')
+    const [events, artifacts, user, job, runner] = await Promise.all([
+      automationStore.listRunEvents(id, { channel: ctx.url.searchParams.get('channel') ?? undefined }),
+      automationStore.listRunArtifacts(id),
+      store.user(run.user_id),
+      run.job_id !== null ? automationStore.getJob(run.job_id) : Promise.resolve(undefined),
+      run.runner_id !== null ? automationStore.getRunner(run.runner_id) : Promise.resolve(undefined),
+    ])
+    sendJson(ctx.res, 200, {
+      run: {
+        ...run,
+        gateway_key_sealed: undefined,
+        lease_token: undefined,
+        userName: user?.name ?? run.user_id,
+        jobName: job?.name ?? null,
+        runnerName: runner?.name ?? null,
+        timedOut: run.timed_out === 1,
+        cancelled: run.cancelled === 1,
+      },
+      events: events.map(e => ({
+        ...e,
+        payload: ((): unknown => {
+          try { return JSON.parse(e.payload_json) } catch { return {} }
+        })(),
+      })),
+      artifacts: artifacts.map(a => ({
+        ...a,
+        sizeBytes: Number(a.size_bytes),
+        downloadUrl: API.artifacts + '/' + encodeURIComponent(a.id),
+      })),
+    })
+  })
+
+  router.post('/admin/api/runs/:id/cancel', async (ctx) => {
+    const { me, caps } = await adminWithCaps(ctx)
+    if (caps.consoleScope !== 'full') throw new HttpError(403, 'kb_manager_scope_only')
+    if (me.role === 'auditor') throw new HttpError(403, 'read_only')
+    if (!caps.canManageSystem && !caps.canManageSecurity) throw new HttpError(403, 'security_role_required')
+    const body = await readJsonObject(ctx.req).catch(() => ({} as Record<string, unknown>))
+    const reason = typeof body['reason'] === 'string' && body['reason'].trim() !== '' ? body['reason'].trim().slice(0, 200) : 'admin_cancelled'
+    const cancelled = await automationStore.cancelRun(ctx.params['id'] ?? '', me.id, reason)
+    sendJson(ctx.res, 200, { ...cancelled, gateway_key_sealed: undefined, lease_token: undefined })
+  })
+
   // Admin console API (/admin/api/kb/*)
   router.get('/admin/api/kb/org-picker', async (ctx) => {
     const { me, caps } = await requireConsoleSession(ctx)
     const canPick = caps.canManageSecurity || caps.canManageKbGlobal || caps.managedSpaceIds.length > 0 || caps.consoleScope === 'full'
     if (!canPick) throw new HttpError(403, 'kb_forbidden', 'not allowed to list organization targets')
-    const [allDepts, allUsers] = await Promise.all([store.departments(), store.users()])
+    const [allDepts, allUsers, serviceAccounts] = await Promise.all([store.departments(), store.users(), store.listServiceAccounts()])
     const activeUsers = allUsers.filter(u => u.status === 'active')
+    const activeServices = serviceAccounts.filter(u => u.status === 'active')
     const restrictToOwnDept = caps.consoleScope === 'kb_manager' && !caps.kbCrossDeptAllowed
     if (!restrictToOwnDept) {
       sendJson(ctx.res, 200, {
         departments: allDepts.map(d => ({ id: d.id, name: d.name, parent_id: d.parent_id })),
         users: activeUsers.map(u => ({ id: u.id, name: u.name, email: u.email, department_id: u.department_id, status: u.status })),
+        serviceAccounts: activeServices.map(u => ({ id: u.id, name: u.name, department_id: u.department_id, owner_user_id: u.owner_user_id, status: u.status })),
         allowTenant: true,
         crossDeptAllowed: true,
       })
@@ -6186,7 +6985,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
     const actorDeptId = me.person?.department_id ?? null
     if (actorDeptId === null) {
-      sendJson(ctx.res, 200, { departments: [], users: [], allowTenant: false, crossDeptAllowed: false })
+      sendJson(ctx.res, 200, { departments: [], users: [], serviceAccounts: [], allowTenant: false, crossDeptAllowed: false })
       return
     }
     const allowedDeptIds = new Set<string>([actorDeptId])
@@ -6206,9 +7005,13 @@ export async function createApp(options: AppOptions): Promise<App> {
     const scopedUsers = activeUsers
       .filter(u => u.department_id !== null && allowedDeptIds.has(u.department_id))
       .map(u => ({ id: u.id, name: u.name, email: u.email, department_id: u.department_id, status: u.status }))
+    const scopedServices = activeServices
+      .filter(u => u.department_id !== null && allowedDeptIds.has(u.department_id))
+      .map(u => ({ id: u.id, name: u.name, department_id: u.department_id, owner_user_id: u.owner_user_id, status: u.status }))
     sendJson(ctx.res, 200, {
       departments: scopedDepts,
       users: scopedUsers,
+      serviceAccounts: scopedServices,
       allowTenant: false,
       crossDeptAllowed: false,
     })
@@ -6922,7 +7725,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   server.requestTimeout = 300_000
 
   return {
-    server, store, metering, market, runtimePacks, clientReleases, auth, composer, securityStore,
+    server, store, metering, market, runtimePacks, clientReleases, auth, composer, securityStore, automationStore, scheduler,
     get directory() { return directory },
     signInSummary: async () => {
       const [tenant, bootstrapOpen] = await Promise.all([store.tenant(), auth.bootstrapOpen()])
@@ -6957,6 +7760,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       // Long polls wake immediately; idle keep-alive sockets close now so no new identity writes enqueue.
       server.closeIdleConnections()
       await closing
+      await scheduler.stop()
       await stopRetention()
       await identityChain
       await directory?.stop()

@@ -7,6 +7,7 @@
   "license": "SEE LICENSE IN LICENSE",
   "exports": {
     ".": "./src/index.ts",
+    "./automation": "./src/automation.ts",
     "./desired-state": "./src/desired-state.ts",
     "./profile": "./src/profile.ts",
     "./skill-package": "./src/skill-package.ts",

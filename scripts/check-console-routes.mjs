@@ -1,5 +1,5 @@
 /**
- * End-to-end browser route smoke test across all 18 console page modules (`apps/console/src/page-*.ts`):
+ * End-to-end browser route smoke test across all 22 console page modules (`apps/console/src/page-*.ts`):
  * - Seeds realistic tenant fixtures under "迪思矩阵科技有限公司" (department, member, profile, skill,
  *   MCP service, knowledge space) on a real SQLite server with direct gateway enabled.
  * - Traverses every top-level and detail hash route in Chinese (`zh`), verifying headings,
@@ -20,8 +20,8 @@ import { apiJson, captureConsoleFailureArtifacts, launchConsoleWindow } from './
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 
-describe('console full-route browser smoke (18 page modules)', () => {
-  test('renders all 18 console page modules in zh/en, verifies audit chain, theme menu, and 401 export redirect', async () => {
+describe('console full-route browser smoke (22 page modules)', () => {
+  test('renders all 22 console page modules in zh/en, verifies audit chain, theme menu, three-admin matrix, and 401 export redirect', async () => {
     const work = mkdtempSync(join(tmpdir(), 'dsmatrix-console-routes-e2e-'))
     let db
     let server
@@ -105,6 +105,50 @@ describe('console full-route browser smoke (18 page modules)', () => {
       })
       assert.ok(kbRes.status === 200 || kbRes.status === 201)
       const spaceId = kbRes.json.id
+
+      const svcRes = await apiJson(base, adminCookie, 'POST', '/admin/api/service-accounts', {
+        name: '自动化巡检账号',
+        ownerUserId: memberId,
+        departmentId: deptId,
+      })
+      assert.equal(svcRes.status, 201)
+      const svcId = svcRes.json.id
+
+      const tokRes = await apiJson(base, adminCookie, 'POST', '/admin/api/runners/tokens', {
+        name: '研发节点注册令牌',
+        departmentId: deptId,
+        labels: ['linux'],
+        maxUses: 1,
+      })
+      assert.equal(tokRes.status, 201)
+      const { generateKeyPairSync } = await import('node:crypto')
+      const rKey = generateKeyPairSync('ed25519')
+      const regRes = await apiJson(base, null, 'POST', '/v1/runner/register', {
+        token: tokRes.json.token,
+        name: 'runner-demo-01',
+        labels: ['linux'],
+        publicKey: rKey.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+      })
+      assert.equal(regRes.status, 201)
+
+      const schedRes = await apiJson(base, adminCookie, 'POST', '/admin/api/schedules', {
+        name: '每日研发巡检',
+        ownerUserId: svcId,
+        prompt: '执行研发巡检',
+        scheduleKind: 'cron',
+        scheduleExpr: '0 9 * * *',
+        timeZone: 'Asia/Shanghai',
+        runnerLabels: ['linux'],
+        permissionMode: 'workspace-write',
+        securityProfile: 'strict',
+        maxConcurrency: 1,
+        timeoutSeconds: 600,
+      })
+      assert.equal(schedRes.status, 201)
+      assert.ok(typeof schedRes.json.next_run_at === 'number' && schedRes.json.next_run_at > Date.now(), 'cron schedule must compute future next_run_at')
+      const trigRes = await apiJson(base, adminCookie, 'POST', `/admin/api/schedules/${schedRes.json.id}/trigger`, {})
+      assert.equal(trigRes.status, 201)
+      const seededRunId = trigRes.json.id
 
       const launched = await launchConsoleWindow({
         work,
@@ -302,6 +346,29 @@ describe('console full-route browser smoke (18 page modules)', () => {
         await page.getByText('客户端品牌白标', { exact: true }).waitFor()
       })
 
+      // 19-22. Phase 1 automation views
+      await navigateAndVerify('#/service-accounts', '服务账号', async () => {
+        await page.getByText('自动化巡检账号', { exact: true }).waitFor()
+      })
+      await navigateAndVerify('#/runners', '执行节点', async () => {
+        await page.getByText('runner-demo-01', { exact: true }).waitFor()
+        await page.getByText('研发节点注册令牌', { exact: true }).waitFor()
+      })
+      await navigateAndVerify('#/schedules', '定时任务', async () => {
+        await page.getByText('每日研发巡检', { exact: true }).waitFor()
+        const schedRow = page.locator('tbody tr', { hasText: '每日研发巡检' })
+        await schedRow.waitFor()
+        const rowText = await schedRow.innerText()
+        assert.match(rowText, /\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/u, 'next_run_at must display exact timestamp rather than relative "刚刚"')
+        assert.equal(rowText.includes('刚刚'), false, 'future next_run_at must never render as 刚刚')
+      })
+      await navigateAndVerify('#/runs', '运行记录', async () => {
+        await page.getByText(seededRunId, { exact: true }).waitFor()
+      })
+      await navigateAndVerify(`#/runs/${seededRunId}`, seededRunId, async () => {
+        await page.getByText('运行摘要', { exact: true }).waitFor()
+      })
+
       // Mobile nav drawer must close automatically on programmatic route navigation
       await page.setViewportSize({ width: 600, height: 800 })
       await page.locator('button.nav-toggle').click()
@@ -347,6 +414,10 @@ describe('console full-route browser smoke (18 page modules)', () => {
         ['#/security', 'Security'],
         ['#/usage', 'Usage and limits'],
         ['#/audit', 'Audit log'],
+        ['#/service-accounts', 'Service accounts'],
+        ['#/runners', 'Runners'],
+        ['#/schedules', 'Schedules'],
+        ['#/runs', 'Task runs'],
         ['#/branding', 'Branding & Customization'],
       ]) {
         await navigateAndVerify(enRoute, enHeading)
@@ -383,9 +454,72 @@ describe('console full-route browser smoke (18 page modules)', () => {
         `console emitted unexpected console.error(s): ${consoleErrors.join('; ')}`,
       )
 
+      // Three-admin role matrix across automation pages (sysadmin / secadmin / auditor).
+      for (const spec of [
+        { name: '系统管理员', email: 'sysadmin@dsmatrix.example', role: 'sysadmin' },
+        { name: '安全保密员', email: 'secadmin@dsmatrix.example', role: 'secadmin' },
+        { name: '安全审计员', email: 'auditor@dsmatrix.example', role: 'auditor' },
+      ]) {
+        const uRes = await apiJson(base, adminCookie, 'POST', '/admin/api/users', spec)
+        assert.ok(uRes.status === 200 || uRes.status === 201)
+      }
+      const threeAdminRes = await apiJson(base, adminCookie, 'PATCH', '/admin/api/organization', { threeAdminMode: true })
+      assert.equal(threeAdminRes.status, 200)
+
+      const signInRole = async (email) => {
+        const ok = await page.evaluate(async (targetEmail) => {
+          localStorage.setItem('dsmatrix-console-lang', 'zh')
+          const res = await fetch('/admin/api/login/dev', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ email: targetEmail }),
+          })
+          return res.ok
+        }, email)
+        assert.equal(ok, true, `dev login for ${email} must succeed`)
+        await page.evaluate(() => { location.hash = '#/service-accounts' })
+        await page.reload()
+        await page.locator('.shell').waitFor()
+      }
+
+      // secadmin: read-only on service-accounts/schedules, can revoke on runners with specific banner.
+      await signInRole('secadmin@dsmatrix.example')
+      await navigateAndVerify('#/service-accounts', '服务账号', async () => {
+        await page.getByText('当前角色仅可只读查看服务账号；新建、编辑或移交需由系统管理员操作', { exact: true }).waitFor()
+        assert.equal(await page.getByRole('button', { name: '新建服务账号', exact: true }).count(), 0)
+      })
+      await navigateAndVerify('#/runners', '执行节点', async () => {
+        await page.getByText('安全保密员可查看节点并在紧急情况下吊销节点；签发令牌与启停节点需由系统管理员操作', { exact: true }).waitFor()
+        assert.equal(await page.getByRole('button', { name: '签发注册令牌', exact: true }).count(), 0)
+        assert.equal(await page.locator('tbody tr', { hasText: 'runner-demo-01' }).getByRole('button', { name: '吊销', exact: true }).count(), 1)
+      })
+      await navigateAndVerify('#/schedules', '定时任务', async () => {
+        await page.getByText('当前角色仅可只读查看定时任务；创建、触发或编辑需由系统管理员操作', { exact: true }).waitFor()
+      })
+
+      // auditor: strictly read-only across all automation views.
+      await signInRole('auditor@dsmatrix.example')
+      await navigateAndVerify('#/runners', '执行节点', async () => {
+        await page.getByText('当前角色仅可只读查看执行节点与注册令牌', { exact: true }).waitFor()
+        assert.equal(await page.getByRole('button', { name: '吊销', exact: true }).count(), 0)
+      })
+      await navigateAndVerify('#/runs', '运行记录', async () => {
+        await page.getByText('当前角色仅可只读查看运行记录、事件与产物', { exact: true }).waitFor()
+      })
+
+      // sysadmin: full system write permissions on automation pages.
+      await signInRole('sysadmin@dsmatrix.example')
+      await navigateAndVerify('#/service-accounts', '服务账号', async () => {
+        assert.equal(await page.getByRole('button', { name: '新建服务账号', exact: true }).count(), 1)
+      })
+      await navigateAndVerify('#/runners', '执行节点', async () => {
+        assert.equal(await page.getByRole('button', { name: '签发注册令牌', exact: true }).count(), 1)
+      })
+
       // Browser-level verification for 401 audit export: invalidating session and clicking Export CSV
       // must synchronously unmount the stale persistent .shell before /admin/api/bootstrap resolves,
       // then return cleanly to login without error toast duplication or pageerror.
+      await signInRole('auditor@dsmatrix.example')
       await page.evaluate(async () => {
         localStorage.setItem('dsmatrix-console-lang', 'zh')
         location.hash = '#/audit'

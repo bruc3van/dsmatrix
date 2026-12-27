@@ -1,0 +1,519 @@
+/**
+ * Dual-engine (SQLite / PostgreSQL via DSMATRIX_CHECK_DATABASE_URL) integration
+ * suite for Phase 1 automation control plane:
+ * - PROTOCOL_VERSION 14 + Migration 36 schema
+ * - Service account isolation across users/OIDC/passwords/market/KB/quotas/org-picker
+ * - Attributes user.account_kind/user.owner_id + save-time user.email MCP guard
+ * - Department-scoped runner pools + Ed25519 request proof replay protection
+ * - LIMIT 10 candidate polling + parent job max_concurrency + overlap_policy
+ * - Side-effect-free composeForRun intersections + run-scoped LLM/MCP/KB/Skill gateways
+ * - Quota fallback outside run allowlist returns 429 quota_exceeded
+ * - Idempotent task_run_events (ledger seq >= 0, ops format_version=0 seq >= 1)
+ * - Artifact CAS GC 1-hour grace window + knowledge base archive permission recheck
+ * - Orthogonal completion status (timedOut: true beats exitCode: 0)
+ * - Owner offboard cascade + three-admin role read/write boundaries
+ */
+
+import assert from 'node:assert/strict'
+import { createHash, generateKeyPairSync } from 'node:crypto'
+import { createServer } from 'node:http'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, test } from 'node:test'
+import {
+  API,
+  createDeviceProof,
+  PROTOCOL_VERSION,
+  RUNNER_ID_HEADER,
+  RUNNER_LEASE_HEADER,
+  RUNNER_PROOF_HEADER,
+} from '@dsmatrix/protocol'
+import { createApp } from '../apps/server/src/app.ts'
+import { putArtifactBlobFromBuffer, runAutomationRetention } from '../apps/server/src/artifacts.ts'
+import { computeNextRunAt, validateScheduleExpr } from '../apps/server/src/automation-store.ts'
+import { loadConfig } from '../apps/server/src/config.ts'
+import { openDb } from '../apps/server/src/db.ts'
+
+async function reqJson(base, method, path, body, headers = {}) {
+  const rawBody = body === undefined ? '' : JSON.stringify(body)
+  const res = await fetch(base + path, {
+    method,
+    headers: {
+      ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+      ...headers,
+    },
+    ...(body !== undefined ? { body: rawBody } : {}),
+  })
+  const text = await res.text()
+  let json = null
+  try { json = text === '' ? null : JSON.parse(text) } catch { json = null }
+  return { status: res.status, json, text, setCookie: res.headers.getSetCookie?.() ?? [] }
+}
+
+function signedRunnerHeaders(runnerId, privateKey, method, pathWithQuery, rawBody = '', leaseToken) {
+  const proof = createDeviceProof(privateKey, method, pathWithQuery, Date.now(), rawBody)
+  return {
+    [RUNNER_ID_HEADER]: runnerId,
+    [RUNNER_PROOF_HEADER]: proof,
+    ...(leaseToken !== undefined ? { [RUNNER_LEASE_HEADER]: leaseToken } : {}),
+  }
+}
+
+async function startFakeLlmUpstream() {
+  const server = createServer((req, res) => {
+    const chunks = []
+    req.on('data', c => chunks.push(c))
+    req.on('end', () => {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        id: 'chatcmpl-fake',
+        object: 'chat.completion',
+        model: parsed.model ?? 'model-a',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      }))
+    })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const addr = server.address()
+  return {
+    url: `http://127.0.0.1:${addr.port}/v1`,
+    close: () => new Promise(resolve => server.close(resolve)),
+  }
+}
+
+describe('automation server (phase 1)', () => {
+  test('enforces service account isolation, runner scoping, run-scoped gateways, idempotency, GC and offboard cascade', async () => {
+    const work = mkdtempSync(join(tmpdir(), 'dsmatrix-auto-srv-'))
+    const pgUrl = process.env.DSMATRIX_CHECK_DATABASE_URL
+    const databaseUrl = pgUrl && pgUrl.trim() !== '' ? pgUrl.trim() : 'sqlite:' + join(work, 'server.sqlite')
+    const upstream = await startFakeLlmUpstream()
+    let db
+    let app
+
+    try {
+      const cfg = loadConfig({
+        DSMATRIX_PUBLIC_URL: 'http://127.0.0.1',
+        DSMATRIX_SERVER_SECRET: 's'.repeat(48),
+        PORT: '0',
+        HOST: '127.0.0.1',
+        DSMATRIX_TENANT_ID: 'dsmatrix-test',
+        DSMATRIX_TENANT_NAME: '迪思矩阵科技有限公司',
+        DSMATRIX_GATEWAY: 'direct',
+        DSMATRIX_UPSTREAM_URL: upstream.url,
+        DSMATRIX_UPSTREAM_KEY: 'fake-upstream-key',
+        DSMATRIX_BOOTSTRAP_TOKEN: 'boot-auto-test',
+        DSMATRIX_DEV_LOGIN: '1',
+        DSMATRIX_KNOWLEDGE_DIR: join(work, 'kb-blobs'),
+        DSMATRIX_ARTIFACTS_DIR: join(work, 'artifact-blobs'),
+        DSMATRIX_CLIENT_RELEASES_DIR: join(work, 'client-releases'),
+        DSMATRIX_RUNTIME_PACKS_DIR: join(work, 'runtime-packs'),
+      })
+      db = await openDb(databaseUrl)
+      app = await createApp({ config: cfg, db })
+      const base = await app.listen()
+      cfg.publicUrl = base
+
+      // Bootstrap admin session.
+      const boot = await reqJson(base, 'POST', '/admin/api/session', { token: 'boot-auto-test' })
+      assert.equal(boot.status, 200)
+      const adminCookie = boot.setCookie.map(c => c.split(';')[0]).join('; ')
+      const adminHdr = { cookie: adminCookie }
+
+      // Verify protocol version 14.
+      const me = await reqJson(base, 'GET', '/admin/api/me', undefined, adminHdr)
+      assert.equal(me.status, 200)
+      assert.equal(me.json.protocolVersion, PROTOCOL_VERSION)
+      assert.equal(PROTOCOL_VERSION, 14)
+
+      // Seed departments (Finance & Engineering), human owner, models.
+      const depFin = (await reqJson(base, 'POST', '/admin/api/departments', { name: '财务部' }, adminHdr)).json
+      const depEng = (await reqJson(base, 'POST', '/admin/api/departments', { name: '研发部' }, adminHdr)).json
+      const owner = (await reqJson(base, 'POST', '/admin/api/users', {
+        name: '王明', email: 'wangming@dsmatrix.example', role: 'member', departmentId: depFin.id,
+        attributes: { employee_id: 'E100' },
+      }, adminHdr)).json
+
+      await reqJson(base, 'PUT', '/admin/api/catalog/models/model-a', {
+        name: 'Model A', upstreamId: 'default', upstreamModel: 'model-a', enabled: true, inputPrice: 1, outputPrice: 2,
+      }, adminHdr)
+      await reqJson(base, 'PUT', '/admin/api/catalog/models/model-b', {
+        name: 'Model B', upstreamId: 'default', upstreamModel: 'model-b', enabled: true, inputPrice: 1, outputPrice: 2,
+      }, adminHdr)
+
+      // Create service account under Finance with same employee_id attribute (must not collide with human OIDC lookup).
+      const svcRes = await reqJson(base, 'POST', '/admin/api/service-accounts', {
+        name: '财务月结机器人', ownerUserId: owner.id, departmentId: depFin.id,
+        attributes: { employee_id: 'E100', system_code: 'FIN-BOT' },
+      }, adminHdr)
+      assert.equal(svcRes.status, 201)
+      const svc = svcRes.json
+      assert.equal(svc.account_kind, 'service')
+      assert.equal(svc.email, null)
+      assert.equal(svc.role, 'member')
+
+      // Service account must be excluded from /admin/api/users and blocked on single-user write endpoints.
+      const usersList = (await reqJson(base, 'GET', '/admin/api/users', undefined, adminHdr)).json
+      assert.equal(usersList.some(u => u.id === svc.id), false, 'service account hidden from /admin/api/users')
+      const patchSvcAsUser = await reqJson(base, 'PATCH', `/admin/api/users/${svc.id}`, { name: 'bad' }, adminHdr)
+      assert.equal(patchSvcAsUser.status, 400)
+      assert.equal(patchSvcAsUser.json.error, 'service_account_operation_forbidden')
+
+      // store.userByAttribute must ignore service accounts.
+      const attrMatch = await app.store.userByAttribute('employee_id', 'E100')
+      assert.equal(attrMatch.ambiguous, false)
+      assert.equal(attrMatch.match?.id, owner.id)
+
+      // Seed KB spaces (allowed vs forbidden).
+      const spAllowed = (await reqJson(base, 'POST', '/admin/api/kb/spaces', { name: '财务规范', slug: 'fin-docs' }, adminHdr)).json
+      const spOther = (await reqJson(base, 'POST', '/admin/api/kb/spaces', { name: '全员公开', slug: 'public-all' }, adminHdr)).json
+      const p1 = await reqJson(base, 'PUT', `/admin/api/kb/spaces/${spOther.id}/permissions`, {
+        permissions: [{ targetType: 'tenant', targetId: 'dsmatrix-test', permission: 'read' }],
+      }, adminHdr)
+      assert.equal(p1.status, 200)
+      const p2 = await reqJson(base, 'PUT', `/admin/api/kb/spaces/${spAllowed.id}/permissions`, {
+        permissions: [{ targetType: 'user', targetId: svc.id, permission: 'read' }, { targetType: 'user', targetId: owner.id, permission: 'maintain' }],
+      }, adminHdr)
+      assert.equal(p2.status, 200)
+
+      // Service account must NOT inherit tenant-wide KB space.
+      const svcSpaces = await app.store.user(svc.id).then(u => u)
+      const orgPicker = (await reqJson(base, 'GET', '/admin/api/kb/org-picker', undefined, adminHdr)).json
+      assert.equal(orgPicker.users.some(u => u.id === svc.id), false)
+      assert.equal(orgPicker.serviceAccounts.some(u => u.id === svc.id), true)
+
+      // Seed a proxied MCP with required user.email identity header and verify save-time block.
+      const emailMcp = await reqJson(base, 'PUT', '/admin/api/mcps/email-mcp', {
+        title: '需要邮箱MCP', distribution: 'optional', proxy: true,
+        config: { name: 'email-mcp', transport: 'streamable-http', url: 'https://mcp.example.invalid/mcp', enabled: true },
+        identityHeaders: [{ header: 'X-User-Email', value: '{{user.email}}', required: true }],
+      }, adminHdr)
+      assert.equal(emailMcp.status, 200)
+
+      // Create profile with both model-a & model-b and allowed skill + bind to service account.
+      await reqJson(base, 'PUT', '/admin/api/skills/fin-report', {
+        title: '财务报表', distribution: 'everyone',
+        files: { 'SKILL.md': '---\nname: fin-report\n---\n\n# 财务报表\n' },
+      }, adminHdr)
+      const prof = (await reqJson(base, 'POST', '/admin/api/profiles', {
+        name: '财务机器人场景包',
+        spec: {
+          models: {
+            providers: {
+              gw: {
+                api: 'openai-completions',
+                baseURL: `${base}/llm/v1`,
+                credential: 'DSMATRIX_ORG_GATEWAY_KEY',
+                models: [{ id: 'model-a' }, { id: 'model-b' }],
+              },
+            },
+            default: { provider: 'gw', model: 'model-a' },
+          },
+          skillLibrary: ['fin-report'],
+        },
+      }, adminHdr)).json
+      await reqJson(base, 'POST', '/admin/api/bindings', {
+        profileId: prof.id, targetType: 'user', targetId: svc.id,
+      }, adminHdr)
+
+      // Schedule save referencing email-mcp for service account must be rejected.
+      const badJob = await reqJson(base, 'POST', '/admin/api/schedules', {
+        name: '阻断任务', ownerUserId: svc.id, prompt: 'test',
+        scheduleKind: 'cron', scheduleExpr: '0 9 * * *', timeZone: 'Asia/Shanghai',
+        allowedMcpIds: ['email-mcp'],
+      }, adminHdr)
+      assert.equal(badJob.status, 400)
+      assert.equal(badJob.json.error, 'service_account_email_header_incompatible')
+
+      // Binding a profile containing email-mcp to service account must be rejected.
+      const badProf = (await reqJson(base, 'POST', '/admin/api/profiles', {
+        name: '带邮箱MCP场景包',
+        spec: { mcpLibrary: ['email-mcp'] },
+      }, adminHdr)).json
+      const badBind = await reqJson(base, 'POST', '/admin/api/bindings', {
+        profileId: badProf.id, targetType: 'user', targetId: svc.id,
+      }, adminHdr)
+      assert.equal(badBind.status, 400)
+      assert.equal(badBind.json.error, 'service_account_email_header_incompatible')
+
+      // Create valid scheduled job narrowed strictly to model-a + spAllowed.
+      const jobRes = await reqJson(base, 'POST', '/admin/api/schedules', {
+        name: '财务日报', ownerUserId: svc.id, prompt: '生成财务日报',
+        scheduleKind: 'cron', scheduleExpr: '*/5 * * * *', timeZone: 'Asia/Shanghai',
+        runnerLabels: ['linux'],
+        allowedModels: ['model-a'], defaultModel: 'model-a',
+        allowedMcpIds: [],
+        allowedSkillIds: ['fin-report'],
+        allowedKbSpaceIds: [spAllowed.id, spOther.id],
+        maxConcurrency: 1, overlapPolicy: 'skip', maxAttempts: 1, timeoutSeconds: 300,
+        permissionMode: 'workspace-write', securityProfile: 'strict',
+        enabled: true,
+      }, adminHdr)
+      assert.equal(jobRes.status, 201)
+      const job = jobRes.json
+
+      // Trigger two manual runs to verify max_concurrency gating.
+      const trig1 = (await reqJson(base, 'POST', `/admin/api/schedules/${job.id}/trigger`, {}, adminHdr)).json
+      const trig2 = (await reqJson(base, 'POST', `/admin/api/schedules/${job.id}/trigger`, {}, adminHdr)).json
+      assert.ok(trig1.id && trig2.id)
+
+      // Register Engineering runner (must NOT lease Finance task).
+      const engTok = (await reqJson(base, 'POST', '/admin/api/runners/tokens', {
+        name: '研发私有令牌', departmentId: depEng.id, labels: ['linux'], maxUses: 1,
+      }, adminHdr)).json
+      const engKey = generateKeyPairSync('ed25519')
+      const engReg = await reqJson(base, 'POST', API.runnerRegister, {
+        token: engTok.token, name: 'eng-runner', labels: ['linux'],
+        publicKey: engKey.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+      })
+      assert.equal(engReg.status, 201)
+      const engPollBody = JSON.stringify({ version: '1.0.0', availableSlots: 1 })
+      const engPoll = await reqJson(base, 'POST', API.runnerPoll, JSON.parse(engPollBody),
+        signedRunnerHeaders(engReg.json.runnerId, engKey.privateKey, 'POST', API.runnerPoll, engPollBody))
+      assert.equal(engPoll.status, 200)
+      assert.equal(engPoll.json.run, null, 'engineering runner cannot lease finance task')
+
+      // Register Finance runner and lease run #1.
+      const finTok = (await reqJson(base, 'POST', '/admin/api/runners/tokens', {
+        name: '财务私有令牌', departmentId: depFin.id, labels: ['linux'], maxUses: 1,
+      }, adminHdr)).json
+      const finKey = generateKeyPairSync('ed25519')
+      const finReg = await reqJson(base, 'POST', API.runnerRegister, {
+        token: finTok.token, name: 'fin-runner', labels: ['linux'],
+        publicKey: finKey.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+      })
+      assert.equal(finReg.status, 201)
+      const finId = finReg.json.runnerId
+      const pollBody = JSON.stringify({ version: '1.0.0', availableSlots: 1, skillBlobs: true })
+      const leaseRes = await reqJson(base, 'POST', API.runnerPoll, JSON.parse(pollBody),
+        signedRunnerHeaders(finId, finKey.privateKey, 'POST', API.runnerPoll, pollBody))
+      assert.equal(leaseRes.status, 200)
+      const leased = leaseRes.json.run
+      assert.ok(leased, 'finance runner should lease run #1')
+      assert.ok(leased.runId === trig1.id || leased.runId === trig2.id)
+      const otherRunId = leased.runId === trig1.id ? trig2.id : trig1.id
+      assert.ok(leased.gatewayKey.startsWith('sk-dsmatrix-'))
+      assert.ok(leased.kbRunToken?.startsWith('kb-dsmatrix-run-'))
+      assert.ok(svcSpaces !== undefined)
+
+      // max_concurrency=1 prevents leasing run #2 while run #1 is active.
+      const lease2 = await reqJson(base, 'POST', API.runnerPoll, JSON.parse(pollBody),
+        signedRunnerHeaders(finId, finKey.privateKey, 'POST', API.runnerPoll, pollBody))
+      assert.equal(lease2.json.run, null, 'max_concurrency=1 blocks second concurrent run')
+
+      // Replayed runner proof must be rejected.
+      const replayHdr = signedRunnerHeaders(finId, finKey.privateKey, 'POST', API.runnerPoll, pollBody)
+      assert.equal((await reqJson(base, 'POST', API.runnerPoll, JSON.parse(pollBody), replayHdr)).status, 200)
+      assert.equal((await reqJson(base, 'POST', API.runnerPoll, JSON.parse(pollBody), replayHdr)).status, 401)
+
+      // Verify run-scoped LLM gateway: model-a allowed, model-b blocked.
+      const okLlm = await reqJson(base, 'POST', '/llm/v1/chat/completions',
+        { model: 'model-a', messages: [{ role: 'user', content: 'hi' }] },
+        { authorization: 'Bearer ' + leased.gatewayKey })
+      assert.equal(okLlm.status, 200)
+      const badLlm = await reqJson(base, 'POST', '/llm/v1/chat/completions',
+        { model: 'model-b', messages: [{ role: 'user', content: 'hi' }] },
+        { authorization: 'Bearer ' + leased.gatewayKey })
+      assert.equal(badLlm.status, 400)
+      assert.equal(badLlm.json.error.code, 'model_not_allowed')
+
+      // Verify quota fallback to model-b (outside run allowlist) returns 429 quota_exceeded.
+      const quotaRes = await reqJson(base, 'POST', '/admin/api/quotas', {
+        targetType: 'llm', scopeType: 'user', scopeId: svc.id,
+        period: 'day', metric: 'requests', amount: 1, action: 'fallback', fallbackModel: 'model-b',
+      }, adminHdr)
+      assert.equal(quotaRes.status, 200)
+      await app.metering.flush()
+      const fallbackBlocked = await reqJson(base, 'POST', '/llm/v1/chat/completions',
+        { model: 'model-a', messages: [{ role: 'user', content: 'hi again' }] },
+        { authorization: 'Bearer ' + leased.gatewayKey })
+      assert.equal(fallbackBlocked.status, 429)
+      assert.equal(fallbackBlocked.json.error.code, 'quota_exceeded')
+
+      // Verify run-scoped KB token: allowed space readable, tenant space denied, writes forbidden.
+      const kbSpacesRes = await reqJson(base, 'GET', API.knowledgeSpaces, undefined,
+        { authorization: 'Bearer ' + leased.kbRunToken })
+      assert.equal(kbSpacesRes.status, 200)
+      assert.deepEqual(kbSpacesRes.json.spaces.map(s => s.id), [spAllowed.id])
+      const kbDenied = await reqJson(base, 'GET', `${API.knowledgeSpaces}/${spOther.id}/manifest`, undefined,
+        { authorization: 'Bearer ' + leased.kbRunToken })
+      assert.equal(kbDenied.status, 403)
+      const kbWriteDenied = await reqJson(base, 'PUT', `${API.knowledgeSpaces}/${spAllowed.id}/subscription`, {},
+        { authorization: 'Bearer ' + leased.kbRunToken })
+      assert.equal(kbWriteDenied.status, 403)
+      assert.equal(kbWriteDenied.json.error, 'kb_run_read_only')
+
+      // Verify skill bundle download works via both run-scoped gateway key and Runner Proof + Lease.
+      const skillDigest = leased.signedDesiredState.payload.skills?.[0]?.bundle?.sha256
+      assert.ok(skillDigest, 'skill bundle digest must be present')
+      const skillRes = await reqJson(base, 'GET', `${API.skillBundles}/${skillDigest}`, undefined,
+        { authorization: 'Bearer ' + leased.gatewayKey })
+      assert.equal(skillRes.status, 200)
+      assert.equal(skillRes.json.sha256, skillDigest)
+      const skillProofPath = `${API.skillBundles}/${skillDigest}`
+      const skillProofRes = await reqJson(base, 'GET', skillProofPath, undefined,
+        signedRunnerHeaders(finId, finKey.privateKey, 'GET', skillProofPath, '', leased.leaseToken))
+      assert.equal(skillProofRes.status, 200)
+      assert.equal(skillProofRes.json.sha256, skillDigest)
+
+      // Verify artifact streaming upload enforces SHA-256 verification, query relPath, and secadmin 403 isolation.
+      const artContent = Buffer.from('quarterly report payload\n', 'utf8')
+      const artSha = createHash('sha256').update(artContent).digest('hex')
+      const badSha = '0'.repeat(64)
+      const artPath = `${API.runnerRuns}/${leased.runId}/artifacts?relPath=${encodeURIComponent('reports/q1.txt')}`
+      const badArtUpload = await fetch(base + artPath, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/octet-stream',
+          'x-dsmatrix-content-sha256': badSha,
+          ...signedRunnerHeaders(finId, finKey.privateKey, 'POST', artPath, badSha, leased.leaseToken),
+        },
+        body: artContent,
+      })
+      assert.equal(badArtUpload.status, 400, 'mismatched artifact SHA-256 must be rejected')
+      const okArtUpload = await fetch(base + artPath, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/octet-stream',
+          'x-dsmatrix-content-sha256': artSha,
+          ...signedRunnerHeaders(finId, finKey.privateKey, 'POST', artPath, artSha, leased.leaseToken),
+        },
+        body: artContent,
+      })
+      assert.equal(okArtUpload.status, 201)
+      const uploadedArt = await okArtUpload.json()
+      assert.equal(uploadedArt.mimeType, 'text/plain; charset=utf-8', 'generic octet-stream falls back to extension inference')
+
+      // Overwriting the same relPath updates cleanly.
+      const artContent2 = Buffer.from('quarterly report payload v2\n', 'utf8')
+      const artSha2 = createHash('sha256').update(artContent2).digest('hex')
+      const overwriteUpload = await fetch(base + artPath, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/octet-stream',
+          'x-dsmatrix-content-sha256': artSha2,
+          ...signedRunnerHeaders(finId, finKey.privateKey, 'POST', artPath, artSha2, leased.leaseToken),
+        },
+        body: artContent2,
+      })
+      assert.equal(overwriteUpload.status, 201)
+
+      // Verify /v1/knowledge/search pushes allowedSpaceIds down to SQL.
+      const kbSearch = await reqJson(base, 'GET', `${API.knowledgeSearch}?q=test`, undefined,
+        { authorization: 'Bearer ' + leased.kbRunToken })
+      assert.equal(kbSearch.status, 200)
+      assert.equal(kbSearch.json.results.every(hit => hit.spaceId === spAllowed.id), true)
+
+      // Verify sub-department service account is blocked when parent department binds an email-MCP profile via PUT /admin/api/bindings.
+      const depFinSub = (await reqJson(base, 'POST', '/admin/api/departments', { name: '核算组', parentId: depFin.id }, adminHdr)).json
+      const subSvc = (await reqJson(base, 'POST', '/admin/api/service-accounts', {
+        name: '核算子部门机器人', ownerUserId: owner.id, departmentId: depFinSub.id,
+      }, adminHdr)).json
+      assert.ok(subSvc.id)
+      const curBindings = (await reqJson(base, 'GET', '/admin/api/bindings', undefined, adminHdr)).json
+      const badBulkBind = await reqJson(base, 'PUT', '/admin/api/bindings', {
+        profileId: badProf.id,
+        targets: [{ type: 'department', id: depFin.id }],
+        baseIds: curBindings.filter(b => b.profile_id === badProf.id).map(b => b.id),
+      }, adminHdr)
+      assert.equal(badBulkBind.status, 400)
+      assert.equal(badBulkBind.json.error, 'service_account_email_header_incompatible')
+
+      // Verify schedule expressions across all 7 kinds (leap year Feb 29, 5-7 dow, invalid Feb 30, daily/weekly/every/after/rrule).
+      assert.throws(() => validateScheduleExpr('cron', '0 9 30 2 *', 'UTC'), /invalid_schedule_expr|never occurs/)
+      const leapNext = computeNextRunAt('cron', '0 9 29 2 *', 'UTC', Date.parse('2025-03-01T00:00:00Z'))
+      assert.equal(leapNext, Date.parse('2028-02-29T09:00:00Z'))
+      const sunNext = computeNextRunAt('cron', '0 9 * * 5-7', 'UTC', Date.parse('2026-01-03T10:00:00Z'))
+      assert.equal(sunNext, Date.parse('2026-01-04T09:00:00Z'))
+      const dailyNext = computeNextRunAt('daily', '09:00', 'UTC', Date.parse('2026-01-01T08:00:00Z'))
+      assert.equal(dailyNext, Date.parse('2026-01-01T09:00:00Z'))
+      const weeklyNext = computeNextRunAt('weekly', 'MON,WED 09:00', 'UTC', Date.parse('2026-01-04T00:00:00Z'))
+      assert.equal(weeklyNext, Date.parse('2026-01-05T09:00:00Z'))
+      const everyNext = computeNextRunAt('every', '15m', 'UTC', 1_000_000)
+      assert.equal(everyNext, 1_900_000)
+      const afterNext = computeNextRunAt('after', '10m', 'UTC', 1_000_000)
+      assert.equal(afterNext, 1_600_000)
+      const rruleNext = computeNextRunAt('rrule', 'FREQ=WEEKLY;BYDAY=MO,FR;BYHOUR=9;BYMINUTE=0', 'UTC', Date.parse('2026-01-04T00:00:00Z'))
+      assert.equal(rruleNext, Date.parse('2026-01-05T09:00:00Z'))
+
+      // Verify strict profile forbids danger-full-access permission mode.
+      const strictBadPerm = await reqJson(base, 'POST', '/admin/api/schedules', {
+        name: '非法权限任务', ownerUserId: svc.id, prompt: 'test',
+        scheduleKind: 'daily', scheduleExpr: '09:00', timeZone: 'Asia/Shanghai',
+        securityProfile: 'strict', permissionMode: 'danger-full-access',
+      }, adminHdr)
+      assert.equal(strictBadPerm.status, 400)
+      assert.equal(strictBadPerm.json.error, 'invalid_permission_mode')
+
+      // Verify secadmin cannot download task run artifacts (3-admin isolation).
+      const secUser = (await reqJson(base, 'POST', '/admin/api/users', {
+        name: '安全员', email: 'secadmin@dsmatrix.example', role: 'secadmin',
+      }, adminHdr)).json
+      assert.ok(secUser.id)
+      const secLogin = await reqJson(base, 'POST', '/admin/api/login/dev', { email: 'secadmin@dsmatrix.example' })
+      assert.equal(secLogin.status, 200)
+      const secCookie = secLogin.setCookie.map(c => c.split(';')[0]).join('; ')
+      const secArtDownload = await reqJson(base, 'GET', `${API.artifacts}/${uploadedArt.id}`, undefined, { cookie: secCookie })
+      assert.equal(secArtDownload.status, 403)
+      assert.equal(secArtDownload.json.error, 'kb_forbidden')
+
+      // Verify idempotent event ingestion (ledger seq >= 0, ops format_version=0 seq >= 1).
+      const eventsPath = `${API.runnerRuns}/${leased.runId}/events`
+      const eventsBody = JSON.stringify({
+        events: [
+          { dshSessionId: 'ses-1', channel: 'ledger', formatVersion: 4, seq: 0, eventType: 'session/start', severity: 'info', payload: {}, occurredAt: Date.now() },
+          { dshSessionId: 'ses-1', channel: 'ops', formatVersion: 0, seq: 1, eventType: 'tool.denied', severity: 'warn', payload: { tool: 'bash' }, occurredAt: Date.now() },
+        ],
+      })
+      const ev1 = await reqJson(base, 'POST', eventsPath, JSON.parse(eventsBody),
+        signedRunnerHeaders(finId, finKey.privateKey, 'POST', eventsPath, eventsBody, leased.leaseToken))
+      assert.equal(ev1.status, 200)
+      assert.deepEqual(ev1.json, { accepted: 2, duplicates: 0 })
+      const ev2 = await reqJson(base, 'POST', eventsPath, JSON.parse(eventsBody),
+        signedRunnerHeaders(finId, finKey.privateKey, 'POST', eventsPath, eventsBody, leased.leaseToken))
+      assert.equal(ev2.status, 200)
+      assert.deepEqual(ev2.json, { accepted: 0, duplicates: 2 })
+
+      // Verify artifact CAS GC 1h grace window keeps fresh unreferenced blobs.
+      const freshBlob = await putArtifactBlobFromBuffer(db, 'dsmatrix-test', cfg.artifactsDir, Buffer.from('fresh-gc-test'))
+      const gcRes = await runAutomationRetention(db, 'dsmatrix-test', cfg.artifactsDir, 90, Date.now())
+      assert.equal(gcRes.deletedBlobs, 0, 'fresh orphan blob protected by 1h grace window')
+      const gcAfter = await runAutomationRetention(db, 'dsmatrix-test', cfg.artifactsDir, 90, Date.now() + 2 * 3_600_000)
+      assert.equal(gcAfter.deletedBlobs >= 1, true, 'expired orphan blob collected after grace window')
+      assert.ok(freshBlob.sha256)
+
+      // Complete run #1 with exitCode: 0 and timedOut: true -> status MUST be timed_out.
+      const completePath = `${API.runnerRuns}/${leased.runId}/complete`
+      const completeBody = JSON.stringify({
+        dshSessionId: 'ses-1', exitCode: 0, exitSignal: 'SIGTERM', timedOut: true, cancelled: false, finalReason: 'timeout',
+      })
+      const compRes = await reqJson(base, 'POST', completePath, JSON.parse(completeBody),
+        signedRunnerHeaders(finId, finKey.privateKey, 'POST', completePath, completeBody, leased.leaseToken))
+      assert.equal(compRes.status, 200)
+      assert.equal(compRes.json.status, 'timed_out')
+
+      // Run-scoped gateway key must be revoked immediately after completion.
+      const afterComplete = await reqJson(base, 'POST', '/llm/v1/chat/completions',
+        { model: 'model-a', messages: [{ role: 'user', content: 'late' }] },
+        { authorization: 'Bearer ' + leased.gatewayKey })
+      assert.equal(afterComplete.status, 401)
+
+      // Offboard owner -> service account disabled, scheduled job disabled, queued run #2 cancelled.
+      const offRes = await reqJson(base, 'PATCH', `/admin/api/users/${owner.id}`, { status: 'disabled' }, adminHdr)
+      assert.equal(offRes.status, 200)
+      const svcAfter = await app.store.user(svc.id)
+      assert.equal(svcAfter?.status, 'disabled')
+      const jobAfter = await app.automationStore.getJob(job.id)
+      assert.equal(jobAfter?.enabled, 0)
+      const run2After = await app.automationStore.getRun(otherRunId)
+      assert.equal(run2After?.status, 'cancelled')
+    } finally {
+      await app?.close().catch(() => undefined)
+      await upstream.close().catch(() => undefined)
+      if (!app && db) await db.close().catch(() => undefined)
+      rmSync(work, { recursive: true, force: true })
+    }
+  })
+})

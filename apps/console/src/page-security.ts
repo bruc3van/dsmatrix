@@ -370,11 +370,14 @@ export async function render(ctx: SecurityContext, rawTab = 'overview'): Promise
   const validTabs = new Set(['overview', 'dlp', 'client', 'governance'])
   let activeTab = validTabs.has(rawTab) ? rawTab : 'overview'
 
-  const [policyResp, statsResp, users, departments] = await Promise.all([
+  const [policyResp, statsResp, users, departments, recentRuns] = await Promise.all([
     api<SecurityPolicyApiResponse>('GET', '/admin/api/security/policy', undefined, reqOpts),
     canViewStats ? api<DlpStatsResponse>('GET', '/admin/api/security/dlp-stats?days=7', undefined, reqOpts).catch(() => null) : Promise.resolve(null),
     api<ConsoleUserRecord[]>('GET', '/admin/api/users', undefined, reqOpts).catch(() => [] as ConsoleUserRecord[]),
     api<DepartmentRecord[]>('GET', '/admin/api/departments', undefined, reqOpts).catch(() => [] as DepartmentRecord[]),
+    canViewStats
+      ? api<Array<{ id: string; status: string; denial_count: number }>>('GET', '/admin/api/runs?limit=20', undefined, reqOpts).catch(() => [])
+      : Promise.resolve([]),
   ])
   if (ctx.signal?.aborted) return
 
@@ -894,7 +897,19 @@ export async function render(ctx: SecurityContext, rawTab = 'overview'): Promise
       body: statsBody,
     })
 
-    return [summaryCards, statsPanel]
+    const totalDenials = recentRuns.reduce((sum, r) => sum + (Number(r.denial_count) || 0), 0)
+    const failedRunsCount = recentRuns.filter(r => r.status === 'failed' || r.status === 'timed_out').length
+    const autoAlert = (canViewStats && (totalDenials > 0 || failedRunsCount > 0))
+      ? callout(
+          totalDenials > 0 ? 'bad' : 'warn',
+          h('span', {},
+            tf('近期运行中累计出现 {d} 次策略拦截、{f} 次异常终态。', { d: totalDenials, f: failedRunsCount }),
+            ' ',
+            h('a', { href: '#/runs' }, t('查看运行记录'))),
+        )
+      : null
+
+    return [autoAlert, summaryCards, statsPanel].filter((node): node is HTMLElement => node !== null)
   }
 
   const buildDlpTab = (): HTMLElement[] => {

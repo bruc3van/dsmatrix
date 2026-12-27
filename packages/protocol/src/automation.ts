@@ -1,0 +1,171 @@
+/**
+ * Browser-safe automation, runner, service-account and task-run contract types
+ * shared by `@dsmatrix/protocol`, `@dsmatrix/server`, `@dsmatrix/runner` and `@dsmatrix/console`.
+ * Zero `node:*` imports.
+ * @module @dsmatrix/protocol/automation
+ */
+
+export const ACCOUNT_KINDS = ['human', 'service'] as const
+export type AccountKind = typeof ACCOUNT_KINDS[number]
+
+export const DEVICE_KINDS = ['desktop', 'web_cli', 'web_managed', 'computer_node'] as const
+export type DeviceKind = typeof DEVICE_KINDS[number]
+
+export const RUNNER_STATUSES = ['active', 'disabled', 'revoked'] as const
+export type RunnerStatus = typeof RUNNER_STATUSES[number]
+
+export const SCHEDULE_KINDS = ['after', 'at', 'every', 'daily', 'weekly', 'cron', 'rrule'] as const
+export type ScheduleKind = typeof SCHEDULE_KINDS[number]
+
+export const SCHEDULE_SOURCE_KINDS = ['managed', 'personal_synced'] as const
+export type ScheduleSourceKind = typeof SCHEDULE_SOURCE_KINDS[number]
+
+export const OVERLAP_POLICIES = ['skip', 'queue'] as const
+export type OverlapPolicy = typeof OVERLAP_POLICIES[number]
+
+export const NOTIFY_POLICIES = ['on_failure', 'always'] as const
+export type NotifyPolicy = typeof NOTIFY_POLICIES[number]
+
+export const TASK_RUN_STATUSES = [
+  'queued',
+  'leased',
+  'running',
+  'awaiting_approval',
+  'awaiting_takeover',
+  'succeeded',
+  'failed',
+  'timed_out',
+  'cancelled',
+] as const
+export type TaskRunStatus = typeof TASK_RUN_STATUSES[number]
+
+export const ACTIVE_TASK_RUN_STATUSES = [
+  'leased',
+  'running',
+  'awaiting_approval',
+  'awaiting_takeover',
+] as const
+
+export const TERMINAL_TASK_RUN_STATUSES = [
+  'succeeded',
+  'failed',
+  'timed_out',
+  'cancelled',
+] as const
+
+export const TASK_RUN_TRIGGER_KINDS = ['schedule', 'manual', 'remote', 'im'] as const
+export type TaskRunTriggerKind = typeof TASK_RUN_TRIGGER_KINDS[number]
+
+export const TASK_RUN_EVENT_CHANNELS = ['ledger', 'ops'] as const
+export type TaskRunEventChannel = typeof TASK_RUN_EVENT_CHANNELS[number]
+
+export const TASK_RUN_EVENT_SEVERITIES = ['info', 'warn', 'error'] as const
+export type TaskRunEventSeverity = typeof TASK_RUN_EVENT_SEVERITIES[number]
+
+export const TASK_RUN_PERMISSION_MODES = ['read-only', 'workspace-write', 'danger-full-access'] as const
+export type TaskRunPermissionMode = typeof TASK_RUN_PERMISSION_MODES[number]
+
+export const RUNNER_ID_HEADER = 'x-dsmatrix-runner-id'
+export const RUNNER_PROOF_HEADER = 'x-dsmatrix-runner-proof'
+export const RUNNER_LEASE_HEADER = 'x-dsmatrix-lease-token'
+
+export const RUNNER_TOKEN_PREFIX = 'dsmrt_'
+export const KB_RUN_TOKEN_PREFIX = 'kb-dsmatrix-run-'
+
+export interface RunnerRegisterRequest {
+  token: string
+  name: string
+  publicKey: string
+  labels?: string[]
+  maxConcurrency?: number
+  version?: string
+}
+
+export interface RunnerRegisterResponse {
+  runnerId: string
+  tenantId: string
+  departmentId: string | null
+  name: string
+  labels: string[]
+  maxConcurrency: number
+  serverUrl: string
+  organization: { id: string; name: string }
+  keys: Array<{ keyId: string; publicKey: string }>
+}
+
+export interface RunnerPollRequest {
+  version?: string
+  availableSlots?: number
+  skillBlobs?: boolean
+}
+
+export interface RunnerLeasedRun {
+  runId: string
+  jobId: string | null
+  userId: string
+  leaseToken: string
+  leaseExpiresAt: number
+  attempt: number
+  maxAttempts: number
+  timeoutSeconds: number
+  permissionMode: TaskRunPermissionMode
+  securityProfile: 'relaxed' | 'standard' | 'strict'
+  kbPreloadFiles: boolean
+  prompt: string
+  signedDesiredState: unknown
+  gatewayKey: string
+  kbRunToken?: string
+}
+
+export interface RunnerPollResponse {
+  run: RunnerLeasedRun | null
+  pollIntervalMs?: number
+}
+
+export interface RunnerHeartbeatRequest {
+  status?: 'running' | 'awaiting_approval' | 'awaiting_takeover'
+  dshSessionId?: string
+}
+
+export interface RunnerHeartbeatResponse {
+  ok: true
+  leaseExpiresAt: number
+  cancel: boolean
+}
+
+export interface RunnerEventInput {
+  dshSessionId: string
+  channel: TaskRunEventChannel
+  formatVersion: number
+  seq: number
+  eventType: string
+  severity: TaskRunEventSeverity
+  payload: Record<string, unknown>
+  occurredAt: number
+}
+
+export interface RunnerEventsBatchRequest {
+  events: RunnerEventInput[]
+}
+
+export interface RunnerEventsBatchResponse {
+  accepted: number
+  duplicates: number
+}
+
+export interface RunnerCompleteRequest {
+  dshSessionId?: string
+  exitCode: number | null
+  exitSignal: string | null
+  timedOut: boolean
+  cancelled: boolean
+  finalReason?: string
+  errorSummary?: string
+}
+
+export interface RunnerCompleteResponse {
+  ok: true
+  status: TaskRunStatus
+  archivedCount: number
+  archiveWarning?: string
+}

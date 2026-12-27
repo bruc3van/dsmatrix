@@ -3889,4 +3889,103 @@ describe('enterprise reconcile and controller', () => {
     console.log('✓ Phase 0.1 @dsmatrix/runtime-reconciler multi-profile suite verified')
   })
 
+  test('Phase 1 targetProfile: headless re-enables credentials/auth, inserts 6 headless packages, enforces ptc & knowledge onDemandOnly, and mounts enterprise-host', () => {
+    const hDir = join(work, 'headless-profile-test')
+    mkdirSync(join(hDir, 'profiles', 'headless'), { recursive: true })
+    writeFileSync(join(hDir, 'profiles', 'headless', 'cordis.patch.yml'), TEMPLATE)
+    writeFileSync(
+      join(hDir, 'profiles', 'headless', 'package.json'),
+      JSON.stringify({ name: 'dsh-profile-headless', dependencies: {}, dsh: { profile: { bundles: [] } } }, null, 2),
+    )
+    const state = {
+      ...base,
+      telemetry: { enabled: true, endpoint: 'http://127.0.0.1:9999/events', batchSize: 20 },
+      knowledge: { spaces: [{ id: 'sp-h', slug: 'specs', name: 'Specs', role: 'read', spaceType: 'tenant' }] },
+      security: {
+        profile: 'strict',
+        dlp: { enabled: true, excludePublicExamples: true, ignorePatterns: ['foo-test'] },
+      },
+    }
+    const entries = managedPatchEntries(state, {
+      targetProfile: 'headless',
+      dshHome: hDir,
+      policyPluginAvailable: true,
+      builtinPlugins: {
+        workbench: join(work, 'fake-workbench'),
+        enterpriseHost: join(work, 'fake-enterprise-host'),
+        knowledge: join(work, 'fake-knowledge'),
+      },
+      serverUrl: 'http://127.0.0.1:9999',
+      kbPreloadFiles: false,
+      enterpriseHostConfig: { telemetry: { enabled: true, endpoint: 'http://127.0.0.1:9999/events' } },
+    })
+    assert.deepEqual(entries.find(e => e && e.id === 'credentials'), { id: 'credentials', disabled: false })
+    assert.deepEqual(entries.find(e => e && e.id === 'authorization'), { id: 'authorization', disabled: false })
+    const inserted = entries.flatMap(e => (e && Array.isArray(e.insert) ? e.insert : []))
+    for (const id of [
+      'mcp-manager',
+      'headless-tool-present',
+      'headless-deliverable-file-references',
+      'headless-office-kit',
+      'headless-tool-document',
+      'headless-skill-office',
+    ]) {
+      assert.ok(inserted.some(row => row.id === id), `headless overlay must insert ${id}`)
+    }
+    assert.equal(inserted.find(row => row.id === 'headless-office-kit')?.config?.outputDirectory, join(hDir, 'office-kit', 'outputs'))
+    assert.equal(inserted.find(row => row.id === 'headless-skill-office')?.config?.pythonEnvironment, 'user')
+    assert.equal(entries.find(e => e && e.id === KNOWLEDGE_PLUGIN_ID)?.config?.onDemandOnly, true)
+    const hostCfg = entries.find(e => e && e.id === ENTERPRISE_HOST_PLUGIN_ID)?.config
+    assert.equal(hostCfg?.telemetry?.enabled, true)
+    assert.equal(hostCfg?.telemetry?.dlp?.action, 'redact')
+    assert.equal(hostCfg?.telemetry?.dlp?.excludePublicExamples, true)
+    assert.deepEqual(hostCfg?.telemetry?.dlp?.ignorePatterns, ['foo-test'])
+    assert.equal(entries.find(e => e && e.id === 'ptc-runtime')?.config?.disableNodeApi, true)
+    const denied = entries.find(e => e && e.id === WORKBENCH_PLUGIN_ID)?.config?.deny ?? []
+    for (const tool of ['ask_user_question', 'plugin_manager', 'plugin_market']) {
+      assert.ok(denied.includes(tool), `headless must deny ${tool} by default`)
+    }
+    // Verify applyDesiredState places mcp-manager + all 5 headless packages inside enterprise-locked.patch.yml.
+    const lockedPath = join(hDir, 'enterprise-locked.patch.yml')
+    const applyRes = applyDesiredState(state, {
+      targetProfile: 'headless',
+      dshHome: hDir,
+      lockedOverlayPath: lockedPath,
+      policyPluginAvailable: true,
+      builtinPlugins: {
+        workbench: join(work, 'fake-workbench'),
+        enterpriseHost: join(work, 'fake-enterprise-host'),
+        knowledge: join(work, 'fake-knowledge'),
+      },
+      serverUrl: 'http://127.0.0.1:9999',
+      kbPreloadFiles: false,
+      enterpriseHostConfig: { telemetry: { enabled: true, endpoint: 'http://127.0.0.1:9999/events' } },
+    })
+    assert.deepEqual(applyRes.problems, [])
+    const lockedText = readFileSync(lockedPath, 'utf8')
+    const writableText = readFileSync(join(hDir, 'profiles', 'headless', 'cordis.patch.yml'), 'utf8')
+    for (const id of [
+      'mcp-manager',
+      'headless-tool-present',
+      'headless-deliverable-file-references',
+      'headless-office-kit',
+      'headless-tool-document',
+      'headless-skill-office',
+    ]) {
+      assert.ok(lockedText.includes(id), `enterprise-locked.patch.yml must include ${id}`)
+      assert.equal(writableText.includes(id), false, `writable cordis.patch.yml must not hold ${id}`)
+    }
+    const preloadEntries = managedPatchEntries(state, {
+      targetProfile: 'headless',
+      dshHome: hDir,
+      builtinPlugins: { knowledge: join(work, 'fake-knowledge') },
+      serverUrl: 'http://127.0.0.1:9999',
+      kbPreloadFiles: true,
+    })
+    assert.equal(preloadEntries.find(e => e && e.id === KNOWLEDGE_PLUGIN_ID)?.config?.onDemandOnly, false)
+    assert.equal(ledgerFileName('headless'), '.dsmatrix-managed.headless.json')
+    assert.equal(ledgerFileName('desktop'), '.dsmatrix-managed.desktop.json')
+    console.log('✓ Phase 1 headless managedPatchEntries verified')
+  })
+
 })

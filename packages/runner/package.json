@@ -1,0 +1,24 @@
+{
+  "name": "@dsmatrix/runner",
+  "version": "0.1.0",
+  "description": "Isolated headless execution runner daemon and CLI for DSMatrix automated scheduled jobs",
+  "private": true,
+  "type": "module",
+  "license": "SEE LICENSE IN LICENSE",
+  "main": "./src/index.ts",
+  "bin": {
+    "dsmatrix-runner": "./src/cli.ts"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./package.json": "./package.json"
+  },
+  "dependencies": {
+    "@dsmatrix/protocol": "workspace:*",
+    "@dsmatrix/runtime-reconciler": "workspace:*",
+    "@dsmatrix/security-policy": "workspace:*"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  }
+}

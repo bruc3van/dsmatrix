@@ -9,8 +9,9 @@ import { createWriteStream } from 'node:fs'
 import { mkdir, open, readdir, rename, rm, stat, statfs } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { extname, join, resolve, sep } from 'node:path'
+import type { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
-import { KB_SLUG, KB_SPACE_TYPES, normalizeFolderPrefix as normalizeProtocolFolderPrefix, type KbSpaceType, type KnowledgeLibraryEntry, type KnowledgeLibraryRef, type KnowledgeManifestEntry, type KnowledgeManifestResponse, type KnowledgeSearchHit, type KnowledgeSearchResponse, type KnowledgeSpaceChangesResponse, type KnowledgeSpaceSummary, type KnowledgeSubmissionItem, type ManagedKnowledgeSpace } from '@dsmatrix/protocol'
+import { KB_RUN_TOKEN_PREFIX, KB_SLUG, KB_SPACE_TYPES, normalizeFolderPrefix as normalizeProtocolFolderPrefix, type KbSpaceType, type KnowledgeLibraryEntry, type KnowledgeLibraryRef, type KnowledgeManifestEntry, type KnowledgeManifestResponse, type KnowledgeSearchHit, type KnowledgeSearchResponse, type KnowledgeSpaceChangesResponse, type KnowledgeSpaceSummary, type KnowledgeSubmissionItem, type ManagedKnowledgeSpace } from '@dsmatrix/protocol'
 import type { ServerConfig } from './config.ts'
 import { newId, randomToken, sha256, type Sealer } from './crypto.ts'
 import { deleteKbDocumentSearch, searchKbDocuments, upsertKbDocumentSearch, type Db, type Param } from './db.ts'
@@ -722,8 +723,28 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
   }
 
   async function profileKnowledgeForUser(person: User): Promise<Map<string, string[]>> {
-    const layers = await store.profilesFor(person)
     const refs = new Map<string, string[]>()
+    if (person.account_kind === 'service') {
+      const directBindings = await db.all<{ profile_id: string }>(
+        "SELECT profile_id FROM profile_bindings WHERE tenant_id = $1 AND target_type = 'user' AND target_id = $2",
+        [tenantId, person.id],
+      )
+      if (directBindings.length === 0) return refs
+      const directIds = new Set(directBindings.map(b => b.profile_id))
+      const allProfiles = await store.profiles()
+      for (const profile of allProfiles) {
+        if (profile.archived_at !== null || !directIds.has(profile.id)) continue
+        for (const entry of profile.spec.knowledgeLibrary ?? []) {
+          const ref = knowledgeRef(entry)
+          const prefixes = refs.get(ref.spaceId) ?? []
+          prefixes.push(normalizeFolderPrefix(ref.pathPrefix ?? ''))
+          refs.set(ref.spaceId, prefixes)
+        }
+      }
+      for (const [spaceId, prefixes] of refs) refs.set(spaceId, reducePrefixes(prefixes))
+      return refs
+    }
+    const layers = await store.profilesFor(person)
     for (const layer of layers) {
       for (const entry of layer.spec.knowledgeLibrary ?? []) {
         const ref = knowledgeRef(entry)
@@ -865,7 +886,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
   }
 
   async function stageStreamToTemp(
-    req: IncomingMessage,
+    req: Readable & { headers?: IncomingMessage['headers']; complete?: boolean; aborted?: boolean },
     options?: { maxBytes?: number; errorCode?: string; spaceId?: string; relPath?: string; submissionUserId?: string },
   ): Promise<StagedBlob> {
     try {
@@ -874,7 +895,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       req.resume()
       throw error
     }
-    const declaredHeader = req.headers['content-length']
+    const declaredHeader = req.headers?.['content-length']
     const declaredRaw = declaredHeader !== undefined ? Number(declaredHeader) : Number.NaN
     const declared = Number.isFinite(declaredRaw) && declaredRaw >= 0 ? declaredRaw : Number.NaN
     const hasDeclaredLength = Number.isFinite(declared)
@@ -1163,9 +1184,12 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       const onReqError = (error: unknown): void => { finish(error) }
       const onAborted = (): void => { finish(new Error('request aborted')) }
       const onClose = (): void => {
-        if (!ended && !req.complete) finish(new Error('request closed prematurely'))
+        if (!ended && (req.complete === false || (req.complete === undefined && !req.readableEnded))) {
+          finish(new Error('request closed prematurely'))
+        }
       }
-      if (req.aborted || req.destroyed) {
+      const isAborted = (): boolean => req.aborted === true || req.destroyed
+      if (isAborted()) {
         finish(new Error('request aborted'))
         return
       }
@@ -1179,7 +1203,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       req.once('aborted', onAborted)
       req.once('close', onClose)
       req.resume()
-      if (req.aborted || req.destroyed) {
+      if (isAborted()) {
         finish(new Error('request aborted'))
       } else if (req.readableEnded) {
         onEnd()
@@ -1335,9 +1359,10 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       foldersBySpaceAll.set(row.space_id, list)
     }
     const permsBySpace = new Map<string, KbPermissionRow[]>()
+    const isServiceAccount = person.account_kind === 'service'
     for (const perm of perms) {
-      const hit = (perm.target_type === 'tenant' && perm.target_id === tenantId)
-        || (perm.target_type === 'department' && deptSet.has(perm.target_id))
+      const hit = (!isServiceAccount && perm.target_type === 'tenant' && perm.target_id === tenantId)
+        || (!isServiceAccount && perm.target_type === 'department' && deptSet.has(perm.target_id))
         || (perm.target_type === 'user' && perm.target_id === person.id)
       if (!hit) continue
       const list = permsBySpace.get(perm.space_id) ?? []
@@ -1756,7 +1781,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
   }
 
   async function managedSpaceIds(person: User): Promise<Set<string>> {
-    if (person.status !== 'active' || person.role === 'secadmin' || person.role === 'auditor') return new Set()
+    if (person.account_kind !== 'human' || person.status !== 'active' || person.role === 'secadmin' || person.role === 'auditor') return new Set()
     const [perms, chain] = await Promise.all([
       db.all<{ space_id: string; target_type: string; target_id: string }>(
         "SELECT space_id, target_type, target_id FROM kb_permissions WHERE tenant_id = $1 AND permission = 'manage'",
@@ -1975,8 +2000,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       conn.all<{ id: string; sync_policy: string; space_type: string | null }>('SELECT id, sync_policy, space_type FROM kb_spaces WHERE tenant_id = $1 AND archived_at IS NULL', [tenantId]),
       conn.all<KbPermissionRow>('SELECT * FROM kb_permissions WHERE tenant_id = $1', [tenantId]),
       conn.all<{ id: string; parent_id: string | null }>('SELECT id, parent_id FROM departments WHERE tenant_id = $1', [tenantId]),
-      conn.all<{ id: string; department_id: string | null; status: string; role: string }>(
-        `SELECT id, department_id, status, role FROM users WHERE tenant_id = $1 AND id IN (${userPlaceholders})`,
+      conn.all<{ id: string; department_id: string | null; status: string; role: string; account_kind: string }>(
+        `SELECT id, department_id, status, role, account_kind FROM users WHERE tenant_id = $1 AND id IN (${userPlaceholders})`,
         [tenantId, ...userIds],
       ),
       conn.all<{ profile_id: string; target_type: string; target_id: string }>(
@@ -2018,16 +2043,17 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       let allowed = false
       if (person !== undefined && person.status === 'active' && person.role !== 'secadmin' && activeSpaceSet.has(sub.space_id)) {
         const chain = chainOf(person.department_id)
+        const isService = person.account_kind === 'service'
         const direct = (permsBySpace.get(sub.space_id) ?? []).some(perm => (
-          (perm.target_type === 'tenant' && perm.target_id === tenantId)
-          || (perm.target_type === 'department' && chain.has(perm.target_id))
+          (!isService && perm.target_type === 'tenant' && perm.target_id === tenantId)
+          || (!isService && perm.target_type === 'department' && chain.has(perm.target_id))
           || (perm.target_type === 'user' && perm.target_id === person.id)
         ))
         const viaProfile = !projectSpaceSet.has(sub.space_id) && bindings.some(b => {
           const linked = profileSpacesByProfile.get(b.profile_id)
           if (linked === undefined || !linked.includes(sub.space_id)) return false
-          return (b.target_type === 'tenant' && b.target_id === tenantId)
-            || (b.target_type === 'department' && chain.has(b.target_id))
+          return (!isService && b.target_type === 'tenant' && b.target_id === tenantId)
+            || (!isService && b.target_type === 'department' && chain.has(b.target_id))
             || (b.target_type === 'user' && b.target_id === person.id)
         })
         allowed = direct && !viaProfile
@@ -2056,8 +2082,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     rootPerms: readonly KbPermissionRow[],
   ): Promise<Map<string, KbAccessPermission>> {
     const [allUsers, allDepts] = await Promise.all([
-      conn.all<{ id: string; department_id: string | null; status: string }>(
-        "SELECT id, department_id, status FROM users WHERE tenant_id = $1 AND status = 'active'",
+      conn.all<{ id: string; department_id: string | null; status: string; account_kind: string }>(
+        "SELECT id, department_id, status, account_kind FROM users WHERE tenant_id = $1 AND status = 'active'",
         [tenantId],
       ),
       conn.all<{ id: string; parent_id: string | null }>(
@@ -2071,6 +2097,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       if (cur === undefined || permRank(perm) > permRank(cur)) roles.set(userId, perm)
     }
     const activeUserIds = new Set(allUsers.map(u => u.id))
+    const activeHumanIds = new Set(allUsers.filter(u => u.account_kind !== 'service').map(u => u.id))
     const childrenByDept = new Map<string, string[]>()
     for (const dept of allDepts) {
       if (dept.parent_id !== null) {
@@ -2081,6 +2108,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     }
     const usersByDept = new Map<string, string[]>()
     for (const user of allUsers) {
+      if (user.account_kind === 'service') continue
       if (user.department_id !== null) {
         const list = usersByDept.get(user.department_id) ?? []
         list.push(user.id)
@@ -2103,7 +2131,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     for (const perm of rootPerms) {
       if ((perm.path_prefix_lower ?? '') !== '') continue
       if (perm.target_type === 'tenant') {
-        for (const uid of activeUserIds) grant(uid, perm.permission)
+        for (const uid of activeHumanIds) grant(uid, perm.permission)
       } else if (perm.target_type === 'user') {
         if (activeUserIds.has(perm.target_id)) grant(perm.target_id, perm.permission)
       } else if (perm.target_type === 'department') {
@@ -2145,7 +2173,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         for (const binding of bindings) {
           if (!referencingProfileIds.has(binding.profile_id)) continue
           if (binding.target_type === 'tenant') {
-            for (const uid of activeUserIds) grant(uid, 'read')
+            for (const uid of activeHumanIds) grant(uid, 'read')
           } else if (binding.target_type === 'user') {
             if (activeUserIds.has(binding.target_id)) grant(binding.target_id, 'read')
           } else if (binding.target_type === 'department') {
@@ -2829,8 +2857,11 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     const maintain: string[] = []
     let canManage = false
     const sources: KnowledgeAccess['sources'] = []
+    const isServiceAccount = person.account_kind === 'service'
     for (const rule of perms) {
-      const hit = (rule.target_type === 'tenant' && rule.target_id === tenantId) || (rule.target_type === 'department' && chain.has(rule.target_id)) || (rule.target_type === 'user' && rule.target_id === person.id)
+      const hit = (!isServiceAccount && rule.target_type === 'tenant' && rule.target_id === tenantId)
+        || (!isServiceAccount && rule.target_type === 'department' && chain.has(rule.target_id))
+        || (rule.target_type === 'user' && rule.target_id === person.id)
       if (!hit) continue
       const prefix = normalizeFolderPrefix(rule.path_prefix ?? '')
       if (rule.permission === 'manage') {
@@ -3678,7 +3709,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     return result
   }
 
-  async function canReadBlob(person: User, digest: string): Promise<boolean> {
+  async function canReadBlob(person: User, digest: string, allowedSpaceIds?: ReadonlySet<string>): Promise<boolean> {
     if (!SHA256_RE.test(digest) || person.status !== 'active' || person.role === 'secadmin') return false
     const docSpaces = await db.all<{ space_id: string; rel_path_lower: string; space_type: string | null }>(
       `SELECT DISTINCT d.space_id, d.rel_path_lower, s.space_type
@@ -3687,9 +3718,12 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
        WHERE d.tenant_id = $1 AND d.sha256 = $2 AND d.deleted_at IS NULL AND s.archived_at IS NULL`,
       [tenantId, digest],
     )
-    if (docSpaces.length === 0) return false
+    const scopedDocSpaces = allowedSpaceIds === undefined
+      ? docSpaces
+      : docSpaces.filter(row => allowedSpaceIds.has(row.space_id))
+    if (scopedDocSpaces.length === 0) return false
     const spaceTypeById = new Map<string, KbSpaceType>()
-    for (const row of docSpaces) spaceTypeById.set(row.space_id, row.space_type === 'project' ? 'project' : 'department')
+    for (const row of scopedDocSpaces) spaceTypeById.set(row.space_id, row.space_type === 'project' ? 'project' : 'department')
     const candidateIds = [...spaceTypeById.keys()]
     const [perms, chain, profileRefs] = await Promise.all([
       db.all<KbPermissionRow>(
@@ -3700,10 +3734,11 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       profileKnowledgeForUser(person),
     ])
     const deptSet = new Set(chain)
+    const isService = person.account_kind === 'service'
     const prefixesBySpace = new Map<string, string[]>()
     for (const perm of perms) {
-      const hit = (perm.target_type === 'tenant' && perm.target_id === tenantId)
-        || (perm.target_type === 'department' && deptSet.has(perm.target_id))
+      const hit = (!isService && perm.target_type === 'tenant' && perm.target_id === tenantId)
+        || (!isService && perm.target_type === 'department' && deptSet.has(perm.target_id))
         || (perm.target_type === 'user' && perm.target_id === person.id)
       if (!hit) continue
       const list = prefixesBySpace.get(perm.space_id) ?? []
@@ -3719,7 +3754,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         prefixesBySpace.set(spaceId, list)
       }
     }
-    for (const row of docSpaces) {
+    for (const row of scopedDocSpaces) {
       const prefixes = prefixesBySpace.get(row.space_id)
       if (prefixes === undefined || prefixes.length === 0) continue
       if (prefixes.some(prefix => matchPathPrefix(row.rel_path_lower, prefix.toLowerCase()))) return true
@@ -3782,6 +3817,80 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     const person = await store.user(row.user_id)
     if (person?.status !== 'active') return undefined
     return { deviceId: row.device_id, userId: row.user_id, person }
+  }
+
+  async function issueRunToken(
+    runId: string,
+    userId: string,
+    allowedSpaceIds: readonly string[],
+    expiresAt: number,
+  ): Promise<{ token: string; tokenHash: string }> {
+    const token = KB_RUN_TOKEN_PREFIX + randomToken(32)
+    const tokenHash = sha256(token)
+    const now = Date.now()
+    const spaceJson = JSON.stringify([...new Set(allowedSpaceIds)])
+    await db.run(
+      `INSERT INTO kb_run_tokens (run_id, tenant_id, user_id, token_hash, allowed_space_ids_json, created_at, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       ON CONFLICT (run_id) DO UPDATE SET
+         tenant_id = $2, user_id = $3, token_hash = $4, allowed_space_ids_json = $5, created_at = $6, expires_at = $7`,
+      [runId, tenantId, userId, tokenHash, spaceJson, now, expiresAt],
+    )
+    return { token, tokenHash }
+  }
+
+  async function revokeRunToken(runId: string): Promise<void> {
+    await db.run('DELETE FROM kb_run_tokens WHERE tenant_id = $1 AND run_id = $2', [tenantId, runId])
+  }
+
+  async function authenticateRunToken(rawToken: string | undefined): Promise<{
+    runId: string
+    userId: string
+    person: User
+    allowedSpaceIds: ReadonlySet<string>
+  } | undefined> {
+    if (rawToken === undefined || !rawToken.startsWith(KB_RUN_TOKEN_PREFIX)) return undefined
+    const row = await db.get<{
+      run_id: string
+      user_id: string
+      allowed_space_ids_json: string
+      expires_at: number
+      run_status: string | null
+      run_lease_expires_at: number | null
+      run_cancelled: number | null
+      run_user_id: string | null
+    }>(
+      `SELECT t.run_id, t.user_id, t.allowed_space_ids_json, t.expires_at,
+              r.status AS run_status, r.lease_expires_at AS run_lease_expires_at,
+              r.cancelled AS run_cancelled, r.user_id AS run_user_id
+       FROM kb_run_tokens t
+       LEFT JOIN task_runs r ON r.tenant_id = t.tenant_id AND r.id = t.run_id
+       WHERE t.tenant_id = $1 AND t.token_hash = $2`,
+      [tenantId, sha256(rawToken)],
+    )
+    const now = Date.now()
+    if (row === undefined || Number(row.expires_at) <= now) return undefined
+    if (
+      row.run_status === null
+      || !['leased', 'running', 'awaiting_approval', 'awaiting_takeover'].includes(row.run_status)
+      || Number(row.run_cancelled ?? 0) !== 0
+      || row.run_user_id !== row.user_id
+      || row.run_lease_expires_at === null
+      || Number(row.run_lease_expires_at) <= now
+    ) {
+      return undefined
+    }
+    const person = await store.user(row.user_id)
+    if (person?.status !== 'active') return undefined
+    let parsedSpaces: unknown
+    try {
+      parsedSpaces = JSON.parse(row.allowed_space_ids_json)
+    } catch {
+      return undefined
+    }
+    if (!Array.isArray(parsedSpaces)) return undefined
+    const allowedSpaceIds = new Set(parsedSpaces.filter((item): item is string => typeof item === 'string'))
+    return { runId: row.run_id, userId: row.user_id, person, allowedSpaceIds }
   }
 
   async function revokeDeviceToken(deviceId: string): Promise<void> {
@@ -4381,11 +4490,14 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
 
   async function searchDocuments(
     person: User,
-    options: { query: string; spaceId?: string; pathPrefix?: string; limit?: number },
+    options: { query: string; spaceId?: string; pathPrefix?: string; limit?: number; allowedSpaceIds?: ReadonlySet<string> },
   ): Promise<KnowledgeSearchResponse> {
     const query = options.query.trim()
     if (query === '' || person.status !== 'active' || person.role === 'secadmin') return { query, results: [] }
-    const spaces = await resolveUserSpaces(person, undefined, { includeDocuments: false, includeStats: false })
+    const allSpaces = await resolveUserSpaces(person, undefined, { includeDocuments: false, includeStats: false })
+    const spaces = options.allowedSpaceIds !== undefined
+      ? allSpaces.filter(s => options.allowedSpaceIds?.has(s.id))
+      : allSpaces
     if (spaces.length === 0) return { query, results: [] }
     const spaceById = new Map(spaces.map(s => [s.id, s]))
     const scopes = spaces.map(s => ({
@@ -4536,6 +4648,9 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     canReadBlob,
     ensureDeviceToken,
     authenticateToken,
+    issueRunToken,
+    revokeRunToken,
+    authenticateRunToken,
     revokeDeviceToken,
     revokeUserTokens,
     revokeOtherUserTokens,

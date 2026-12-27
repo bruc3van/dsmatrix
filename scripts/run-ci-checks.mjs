@@ -66,6 +66,8 @@ export const CLIENT_TASKS = [
   nodeTask('check:web-to-desktop-migration', 'scripts/check-web-to-desktop-migration.mjs'),
   nodeTask('check:runtime-network', 'scripts/check-runtime-network.mjs'),
   nodeTask('check:legacy-update-feed', 'scripts/check-legacy-update-feed.mjs'),
+  nodeTask('check:upstream-cordis-seams', 'scripts/check-upstream-cordis-seams.mjs'),
+  nodeTask('check:runner', 'scripts/check-runner.mjs'),
 ]
 
 // Ordered from heaviest integration / browser suites to fast pure checks.
@@ -92,6 +94,8 @@ export const SERVER_TASKS = [
   nodeTask('check:oidc', 'scripts/check-oidc.mjs'),
   nodeTask('check:office-catalog', 'scripts/check-office-catalog.mjs'),
   nodeTask('check:console-select', 'scripts/check-console-select.mjs'),
+  nodeTask('check:automation-server', 'scripts/check-automation-server.mjs'),
+  nodeTask('check:runner', 'scripts/check-runner.mjs'),
 ]
 
 export const POSTGRES_TASK_SPECS = [
@@ -198,6 +202,22 @@ export const POSTGRES_TASK_SPECS = [
     databases: ['check_office_catalog'],
     buildEnv: (urlForDb) => ({
       DSMATRIX_CHECK_DATABASE_URL: urlForDb('check_office_catalog'),
+    }),
+  },
+  {
+    name: 'pg:automation-server',
+    relScript: 'scripts/check-automation-server.mjs',
+    databases: ['check_automation'],
+    buildEnv: (urlForDb) => ({
+      DSMATRIX_CHECK_DATABASE_URL: urlForDb('check_automation'),
+    }),
+  },
+  {
+    name: 'pg:runner',
+    relScript: 'scripts/check-runner.mjs',
+    databases: ['check_runner'],
+    buildEnv: (urlForDb) => ({
+      DSMATRIX_CHECK_DATABASE_URL: urlForDb('check_runner'),
     }),
   },
 ]
@@ -564,6 +584,7 @@ function hasBuildArtifacts() {
     existsSync(join(ROOT_DIR, '.build', 'pro-extension.mjs'))
     && existsSync(join(ROOT_DIR, '.build', 'workbench-plugin', 'lib', 'index.js'))
     && existsSync(join(ROOT_DIR, '.build', 'knowledge-plugin', 'lib', 'index.js'))
+    && existsSync(join(ROOT_DIR, '.build', 'enterprise-host-plugin', 'lib', 'index.js'))
   )
 }
 

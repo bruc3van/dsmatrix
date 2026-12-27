@@ -1,0 +1,279 @@
+/**
+ * Per-run local control bridge between parent runner daemon and isolated child `dsh` process.
+ * POSIX binds a `0o600` Unix domain socket inside the transient run dir; Windows binds `127.0.0.1:0`.
+ * Authenticates callers with constant-time Bearer token comparison and signs outbound requests
+ * with the runner's Ed25519 private key + per-run lease token so long-term secrets never enter child env.
+ */
+
+import { createHash, createPrivateKey, randomBytes, timingSafeEqual } from 'node:crypto'
+import { chmodSync, createReadStream, createWriteStream, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import http, { type IncomingMessage, type ServerResponse } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Readable, Transform } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import {
+  API,
+  createDeviceProof,
+  RUNNER_ID_HEADER,
+  RUNNER_LEASE_HEADER,
+  RUNNER_PROOF_HEADER,
+} from '@dsmatrix/protocol'
+
+export interface ControlBridgeOptions {
+  runDir: string
+  runId: string
+  runnerId: string
+  privateKeyPem: string
+  leaseToken: string
+  serverUrl: string
+  fetchImpl?: typeof fetch
+}
+
+export interface ControlBridgeHandle {
+  readonly socketEndpoint: string
+  readonly token: string
+  close(): Promise<void>
+}
+
+interface StreamingRequestInit extends RequestInit {
+  duplex?: 'half'
+}
+
+const MAX_EVENTS_BODY_BYTES = 4 * 1024 * 1024
+const MAX_ARTIFACT_BODY_BYTES = 100 * 1024 * 1024
+const UPSTREAM_TIMEOUT_MS = 30_000
+
+function readBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  return new Promise((resolveReq, rejectReq) => {
+    const chunks: Buffer[] = []
+    let total = 0
+    req.on('data', (chunk: Buffer) => {
+      total += chunk.byteLength
+      if (total > maxBytes) {
+        req.destroy()
+        rejectReq(new Error('payload_too_large'))
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => resolveReq(Buffer.concat(chunks)))
+    req.on('error', rejectReq)
+  })
+}
+
+async function streamBodyToTempFile(
+  req: IncomingMessage,
+  tmpFile: string,
+  maxBytes: number,
+): Promise<{ sha256: string; byteLength: number }> {
+  const hasher = createHash('sha256')
+  let total = 0
+  const meter = new Transform({
+    transform(chunk: Buffer | string, _encoding, callback) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      total += buf.byteLength
+      if (total > maxBytes) {
+        callback(new Error('payload_too_large'))
+        return
+      }
+      hasher.update(buf)
+      callback(null, buf)
+    },
+  })
+  const writer = createWriteStream(tmpFile, { mode: 0o600 })
+  await pipeline(req, meter, writer)
+  return { sha256: hasher.digest('hex'), byteLength: total }
+}
+
+function decodeRelPathHeader(raw: string | string[] | undefined): string | undefined {
+  if (typeof raw !== 'string' || raw.trim() === '') return undefined
+  try {
+    return decodeURIComponent(raw.trim())
+  } catch {
+    return raw.trim()
+  }
+}
+
+function constantTimeBearerMatch(headerValue: string | undefined, expectedToken: string): boolean {
+  if (typeof headerValue !== 'string' || !headerValue.startsWith('Bearer ')) return false
+  const provided = Buffer.from(headerValue.slice(7), 'utf8')
+  const expected = Buffer.from(expectedToken, 'utf8')
+  if (provided.byteLength !== expected.byteLength) return false
+  return timingSafeEqual(provided, expected)
+}
+
+function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  const body = Buffer.from(JSON.stringify(payload), 'utf8')
+  res.writeHead(status, {
+    'content-type': 'application/json',
+    'content-length': String(body.byteLength),
+  })
+  res.end(body)
+}
+
+export async function startControlBridge(options: ControlBridgeOptions): Promise<ControlBridgeHandle> {
+  const token = randomBytes(32).toString('base64url')
+  const baseUrl = options.serverUrl.replace(/\/+$/, '')
+  const doFetch = options.fetchImpl ?? fetch
+  const privateKey = createPrivateKey(options.privateKeyPem)
+  const bridgeAbort = new AbortController()
+  const runTmpDir = join(options.runDir, 'tmp')
+  mkdirSync(runTmpDir, { recursive: true, mode: 0o700 })
+
+  const useUnixSocket = process.platform !== 'win32'
+  let tempSocketDir: string | undefined
+  let socketPath: string | undefined
+  if (useUnixSocket) {
+    const candidate = join(options.runDir, 'bridge.sock')
+    if (Buffer.byteLength(candidate, 'utf8') < 100) {
+      socketPath = candidate
+    } else {
+      // macOS sun_path is capped at 104 bytes; fall back to a short 0o700 dir under /tmp.
+      const shortBase = process.platform === 'darwin' ? '/tmp' : tmpdir()
+      tempSocketDir = mkdtempSync(join(shortBase, 'dsm-'))
+      chmodSync(tempSocketDir, 0o700)
+      socketPath = join(tempSocketDir, 'b.sock')
+    }
+    rmSync(socketPath, { force: true })
+  }
+
+  const upstreamSignal = (): AbortSignal => AbortSignal.any([bridgeAbort.signal, AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)])
+
+  const server = http.createServer((req, res) => {
+    void (async () => {
+      if (!constantTimeBearerMatch(req.headers.authorization, token)) {
+        req.resume()
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      const reqUrl = new URL(req.url ?? '/', 'http://localhost')
+      if (req.method === 'POST' && reqUrl.pathname === '/events') {
+        const raw = await readBody(req, MAX_EVENTS_BODY_BYTES)
+        const text = raw.toString('utf8')
+        const pathWithQuery = `${API.runnerRuns}/${encodeURIComponent(options.runId)}/events`
+        const proof = createDeviceProof(privateKey, 'POST', pathWithQuery, Date.now(), text)
+        const upstream = await doFetch(baseUrl + pathWithQuery, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            [RUNNER_ID_HEADER]: options.runnerId,
+            [RUNNER_PROOF_HEADER]: proof,
+            [RUNNER_LEASE_HEADER]: options.leaseToken,
+          },
+          body: text,
+          signal: upstreamSignal(),
+        })
+        const respText = await upstream.text()
+        res.writeHead(upstream.status, {
+          'content-type': upstream.headers.get('content-type') ?? 'application/json',
+        })
+        res.end(respText)
+        return
+      }
+      if (req.method === 'POST' && reqUrl.pathname === '/artifacts') {
+        const queryRelPath = reqUrl.searchParams.get('relPath')
+        const headerRelPath = decodeRelPathHeader(req.headers['x-artifact-rel-path'])
+        if (queryRelPath !== null && headerRelPath !== undefined && queryRelPath !== headerRelPath) {
+          req.resume()
+          sendJson(res, 400, { error: 'invalid_artifact_path' })
+          return
+        }
+        const relPath = (queryRelPath ?? headerRelPath ?? '').trim()
+        if (relPath === '') {
+          req.resume()
+          sendJson(res, 400, { error: 'invalid_artifact_path' })
+          return
+        }
+        const tmpFile = join(runTmpDir, `.bridge-art-${randomBytes(8).toString('hex')}`)
+        try {
+          const { sha256: computedSha, byteLength } = await streamBodyToTempFile(req, tmpFile, MAX_ARTIFACT_BODY_BYTES)
+          const providedSha = typeof req.headers['x-dsmatrix-content-sha256'] === 'string'
+            ? req.headers['x-dsmatrix-content-sha256'].trim().toLowerCase()
+            : computedSha
+          if (providedSha !== computedSha) {
+            sendJson(res, 400, { error: 'sha256_mismatch' })
+            return
+          }
+          const contentType = typeof req.headers['content-type'] === 'string'
+            ? req.headers['content-type']
+            : 'application/octet-stream'
+          const pathWithQuery = `${API.runnerRuns}/${encodeURIComponent(options.runId)}/artifacts?relPath=${encodeURIComponent(relPath)}`
+          // Streaming server route binds pathWithQuery (including relPath) + x-dsmatrix-content-sha256.
+          const proof = createDeviceProof(privateKey, 'POST', pathWithQuery, Date.now(), computedSha)
+          const fileStream = createReadStream(tmpFile)
+          const init: StreamingRequestInit = {
+            method: 'POST',
+            headers: {
+              'content-type': contentType,
+              'content-length': String(byteLength),
+              'x-artifact-rel-path': encodeURIComponent(relPath),
+              'x-dsmatrix-content-sha256': computedSha,
+              [RUNNER_ID_HEADER]: options.runnerId,
+              [RUNNER_PROOF_HEADER]: proof,
+              [RUNNER_LEASE_HEADER]: options.leaseToken,
+            },
+            body: Readable.toWeb(fileStream) as ReadableStream<Uint8Array>,
+            duplex: 'half',
+            signal: upstreamSignal(),
+          }
+          const upstream = await doFetch(baseUrl + pathWithQuery, init)
+          const respText = await upstream.text()
+          res.writeHead(upstream.status, {
+            'content-type': upstream.headers.get('content-type') ?? 'application/json',
+          })
+          res.end(respText)
+          return
+        } finally {
+          rmSync(tmpFile, { force: true })
+        }
+      }
+      req.resume()
+      sendJson(res, 404, { error: 'not_found' })
+    })().catch((err: unknown) => {
+      const message = err instanceof Error ? err.message : String(err)
+      if (!res.headersSent) {
+        sendJson(res, message === 'payload_too_large' ? 413 : 502, { error: message })
+      } else {
+        res.end()
+      }
+    })
+  })
+
+  const socketEndpoint = await new Promise<string>((resolveListen, rejectListen) => {
+    server.once('error', rejectListen)
+    if (socketPath !== undefined) {
+      server.listen(socketPath, () => {
+        try {
+          chmodSync(socketPath, 0o600)
+          resolveListen(socketPath)
+        } catch (err) {
+          rejectListen(err)
+        }
+      })
+    } else {
+      server.listen(0, '127.0.0.1', () => {
+        const addr = server.address()
+        if (addr === null || typeof addr === 'string') {
+          rejectListen(new Error('unexpected TCP listener address'))
+          return
+        }
+        resolveListen(`http://127.0.0.1:${String(addr.port)}`)
+      })
+    }
+  })
+
+  return {
+    socketEndpoint,
+    token,
+    close: async () => {
+      bridgeAbort.abort()
+      await new Promise<void>((resolveClose) => {
+        server.close(() => resolveClose())
+        server.closeIdleConnections?.()
+      })
+      if (socketPath !== undefined) rmSync(socketPath, { force: true })
+      if (tempSocketDir !== undefined) rmSync(tempSocketDir, { recursive: true, force: true })
+    },
+  }
+}

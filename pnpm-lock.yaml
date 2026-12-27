@@ -87,9 +87,27 @@ importers:
         specifier: ^8.15.0
         version: 8.23.1
 
+  packages/enterprise-host-plugin:
+    dependencies:
+      '@dsmatrix/security-policy':
+        specifier: workspace:*
+        version: link:../security-policy
+
   packages/knowledge-plugin: {}
 
   packages/protocol: {}
+
+  packages/runner:
+    dependencies:
+      '@dsmatrix/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+      '@dsmatrix/runtime-reconciler':
+        specifier: workspace:*
+        version: link:../runtime-reconciler
+      '@dsmatrix/security-policy':
+        specifier: workspace:*
+        version: link:../security-policy
 
   packages/runtime-reconciler:
     dependencies:

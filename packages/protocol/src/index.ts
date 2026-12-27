@@ -1,4 +1,5 @@
 export * from './validation.ts'
+export * from './automation.ts'
 export * from './svg-sanitize.ts'
 export * from './desired-state.ts'
 export * from './signing.ts'

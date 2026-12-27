@@ -1986,6 +1986,47 @@ app.whenReady().then(() => {
     }
   }
   console.log('✓ Playwright E2E UI test (Plan A: commandUi, active chip, SessionPanel section, KnowledgePanel quick-attach & search) verified')
+
+  // Phase 1: onDemandOnly mode must skip eager full sync on start() and syncNow() while keeping on-demand search/read intact.
+  {
+    const { KnowledgeSyncEngine, KnowledgeAttachmentsStore } = await import(pathToFileURL(patrolBundleOut).href)
+    const odHome = join(work, 'kb-on-demand-home')
+    const odKbDir = join(odHome, KNOWLEDGE_DIRNAME)
+    const odDesiredPath = join(odKbDir, KNOWLEDGE_DESIRED_FILE)
+    mkdirSync(odKbDir, { recursive: true })
+    writeFileSync(
+      odDesiredPath,
+      JSON.stringify({
+        spaces: [
+          { id: space.id, slug: 'specs', name: 'Specs', role: 'read', spaceType: 'tenant' },
+          { id: optSpace.id, slug: 'opt-policies', name: 'Opt', role: 'read', spaceType: 'tenant' },
+        ],
+      }),
+    )
+    const odAttach = new KnowledgeAttachmentsStore(odKbDir)
+    const odEngine = new KnowledgeSyncEngine(
+      {
+        enabled: true,
+        serverUrl: base,
+        credential: 'DSMATRIX_KB_TOKEN',
+        knowledgeDir: odKbDir,
+        desiredFile: odDesiredPath,
+        dshHome: odHome,
+        onDemandOnly: true,
+        maxFileBytes: 10 * 1024 * 1024,
+      },
+      async () => activeToken,
+      odAttach,
+    )
+    odEngine.start()
+    const afterStart = await odEngine.syncNow()
+    assert.equal(afterStart.spaces[0]?.status, 'idle', 'onDemandOnly syncNow must stay idle without eager download')
+    assert.equal(existsSync(join(odKbDir, 'specs', 'guide', 'readme.md')), false, 'onDemandOnly must not eagerly materialize synced files')
+    const hits = await odEngine.searchFilesFused('OnDemandUniqueToken9988', 20, optSpace.id)
+    assert.ok(hits.length > 0, 'onDemandOnly must still serve on-demand fused search queries')
+    odEngine.dispose()
+    console.log('✓ knowledge-plugin onDemandOnly skips eager sync and serves on-demand search')
+  }
 } finally {
   if (app !== undefined) await app.close()
   else if (db !== undefined) await db.close()

@@ -8,7 +8,7 @@
  */
 
 import { createPrivateKey, type KeyObject } from 'node:crypto'
-import { CLIENT_VERSION_RE, generateOrganizationKey, validateProfileSpec, validateSafeLogoSvg, type EnterpriseBranding, type ProfileSpec, type PublicKeyRecord } from '@dsmatrix/protocol'
+import { CLIENT_VERSION_RE, generateOrganizationKey, validateProfileSpec, validateSafeLogoSvg, type AccountKind, type EnterpriseBranding, type ProfileSpec, type PublicKeyRecord } from '@dsmatrix/protocol'
 import { appendAudit, appendAuditBatch, appendAuditInTransaction, type AuditInput } from './audit.ts'
 import { MAX_USER_ATTRIBUTES, normalizeUserAttributes, parseStoredAttributes } from './attributes.ts'
 import { newId, type Sealer } from './crypto.ts'
@@ -42,6 +42,9 @@ export interface User {
   password_updated_at: number | null
   locked_until: number | null
   can_create_kb_space: boolean
+  account_kind: AccountKind
+  owner_user_id: string | null
+  created_at: number
 }
 
 export interface UserRow {
@@ -59,6 +62,9 @@ export interface UserRow {
   must_change_password: number
   locked_until: number | null
   can_create_kb_space: number
+  account_kind?: AccountKind | null
+  owner_user_id?: string | null
+  created_at?: number | null
 }
 
 export interface UserAuthRecord {
@@ -85,12 +91,15 @@ export function toUser(row: UserRow): User {
     password_updated_at: row.password_updated_at === null || row.password_updated_at === undefined ? null : Number(row.password_updated_at),
     locked_until: row.locked_until === null || row.locked_until === undefined ? null : Number(row.locked_until),
     can_create_kb_space: Number(row.can_create_kb_space ?? 0) !== 0,
+    account_kind: row.account_kind === 'service' ? 'service' : 'human',
+    owner_user_id: row.owner_user_id ?? null,
+    created_at: row.created_at === null || row.created_at === undefined ? 0 : Number(row.created_at),
   }
 }
 
 export interface Department { id: string; parent_id: string | null; name: string; external_id: string | null; source: string | null }
 
-export const USER_COLUMNS = 'id, name, email, role, status, department_id, source, disabled_by, attributes, password_hash, password_updated_at, must_change_password, locked_until, can_create_kb_space'
+export const USER_COLUMNS = 'id, name, email, role, status, department_id, source, disabled_by, attributes, password_hash, password_updated_at, must_change_password, locked_until, can_create_kb_space, account_kind, owner_user_id, created_at'
 
 export const DEVICE_LIMIT_POLICIES = ['kick_oldest', 'reject'] as const
 export type DeviceLimitPolicy = typeof DEVICE_LIMIT_POLICIES[number]
@@ -739,8 +748,12 @@ export function createStore(
 
   // ---- people and departments ----
 
-  async function users(): Promise<User[]> {
-    return (await db.all<UserRow>('SELECT ' + USER_COLUMNS + ' FROM users WHERE tenant_id = $1 ORDER BY name', [tenantId])).map(toUser)
+  async function users(options?: { accountKind?: AccountKind | 'all' }): Promise<User[]> {
+    const kind = options?.accountKind ?? 'human'
+    if (kind === 'all') {
+      return (await db.all<UserRow>('SELECT ' + USER_COLUMNS + ' FROM users WHERE tenant_id = $1 ORDER BY name', [tenantId])).map(toUser)
+    }
+    return (await db.all<UserRow>('SELECT ' + USER_COLUMNS + ' FROM users WHERE tenant_id = $1 AND account_kind = $2 ORDER BY name', [tenantId, kind])).map(toUser)
   }
 
   async function usersPaged(options: {
@@ -749,11 +762,17 @@ export function createStore(
     status?: string
     departmentId?: string
     q?: string
+    accountKind?: AccountKind | 'all'
   }): Promise<{ items: User[]; total: number; hasMore: boolean }> {
     const limit = Number.isFinite(options.limit) ? Math.max(1, Math.min(Math.floor(options.limit), 200)) : 100
     const offset = Number.isFinite(options.offset) ? Math.max(0, Math.floor(options.offset)) : 0
+    const kind = options.accountKind ?? 'human'
     const params: Param[] = [tenantId]
     let whereSql = 'tenant_id = $1'
+    if (kind !== 'all') {
+      params.push(kind)
+      whereSql += ' AND account_kind = $' + String(params.length)
+    }
     if (options.status === 'active' || options.status === 'disabled') {
       params.push(options.status)
       whereSql += ' AND status = $' + String(params.length)
@@ -808,18 +827,18 @@ export function createStore(
           throw new HttpError(400, 'admin_role_disabled_in_three_admin_mode', 'The legacy admin role cannot be assigned when three-admin separation mode is enabled.')
         }
         const roleToGrant: Role = targetRole === 'secadmin' ? 'secadmin' : 'sysadmin'
-        const activeRole = await tx.get<{ id: string }>('SELECT id FROM users WHERE tenant_id = $1 AND role = $2 AND status = \'active\' LIMIT 1', [tenantId, roleToGrant])
+        const activeRole = await tx.get<{ id: string }>("SELECT id FROM users WHERE tenant_id = $1 AND role = $2 AND status = 'active' AND account_kind = 'human' LIMIT 1", [tenantId, roleToGrant])
         if (activeRole !== undefined) {
           throw new HttpError(409, 'active_admin_exists', 'An active administrator for role ' + roleToGrant + ' can restore access from the console.')
         }
-        const candidate = await tx.get<{ id: string; role: Role; status: string }>('SELECT id, role, status FROM users WHERE tenant_id = $1 AND id = $2', [tenantId, id])
+        const candidate = await tx.get<{ id: string; role: Role; status: string }>("SELECT id, role, status FROM users WHERE tenant_id = $1 AND id = $2 AND account_kind = 'human'", [tenantId, id])
         if (candidate === undefined || candidate.status !== 'active') {
           throw new HttpError(404, 'active_member_not_found', 'Choose an active member of this organisation.')
         }
         if ((candidate.role === 'sysadmin' || candidate.role === 'secadmin' || candidate.role === 'auditor') && candidate.role !== roleToGrant) {
           throw new HttpError(409, 'cannot_overwrite_split_role', 'Choose a member who does not already hold another separation-of-duties role.')
         }
-        const changed = await tx.run("UPDATE users SET role = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4 AND status = 'active'", [roleToGrant, Date.now(), tenantId, id])
+        const changed = await tx.run("UPDATE users SET role = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4 AND status = 'active' AND account_kind = 'human'", [roleToGrant, Date.now(), tenantId, id])
         if (changed !== 1) throw new HttpError(404, 'active_member_not_found', 'Choose an active member of this organisation.')
         await appendAuditInTransaction(tx, tenantId, { actorType: 'system', action: 'user.admin-recovered', target: id, detail: { role: roleToGrant, threeAdminMode: true } })
         return roleToGrant
@@ -828,9 +847,9 @@ export function createStore(
         throw new HttpError(400, 'split_role_requires_three_admin_mode', 'Recovering sysadmin or secadmin is only supported when three-admin separation mode is enabled.')
       }
       const roleToGrant: Role = 'admin'
-      const active = await tx.get("SELECT id FROM users WHERE tenant_id = $1 AND role IN ('admin', 'sysadmin', 'secadmin') AND status = 'active' LIMIT 1", [tenantId])
+      const active = await tx.get("SELECT id FROM users WHERE tenant_id = $1 AND role IN ('admin', 'sysadmin', 'secadmin') AND status = 'active' AND account_kind = 'human' LIMIT 1", [tenantId])
       if (active !== undefined) throw new HttpError(409, 'active_admin_exists', 'An active administrator can restore access from the console.')
-      const changed = await tx.run("UPDATE users SET role = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4 AND status = 'active'", [roleToGrant, Date.now(), tenantId, id])
+      const changed = await tx.run("UPDATE users SET role = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4 AND status = 'active' AND account_kind = 'human'", [roleToGrant, Date.now(), tenantId, id])
       if (changed !== 1) throw new HttpError(404, 'active_member_not_found', 'Choose an active member of this organisation.')
       await appendAuditInTransaction(tx, tenantId, { actorType: 'system', action: 'user.admin-recovered', target: id, detail: { role: roleToGrant, threeAdminMode: false } })
       return roleToGrant
@@ -845,7 +864,7 @@ export function createStore(
   }
 
   async function userByEmail(email: string): Promise<User | undefined> {
-    const row = await db.get<UserRow>('SELECT ' + USER_COLUMNS + ' FROM users WHERE tenant_id = $1 AND email = $2', [tenantId, email.toLowerCase()])
+    const row = await db.get<UserRow>("SELECT " + USER_COLUMNS + " FROM users WHERE tenant_id = $1 AND email = $2 AND account_kind = 'human'", [tenantId, email.toLowerCase()])
     return row === undefined ? undefined : toUser(row)
   }
 
@@ -862,7 +881,7 @@ export function createStore(
   }
 
   async function userAuthRecordByEmail(email: string): Promise<UserAuthRecord | undefined> {
-    const row = await db.get<UserRow & { failed_login_attempts: number }>('SELECT ' + USER_COLUMNS + ', failed_login_attempts FROM users WHERE tenant_id = $1 AND email = $2', [tenantId, email.toLowerCase()])
+    const row = await db.get<UserRow & { failed_login_attempts: number }>("SELECT " + USER_COLUMNS + ", failed_login_attempts FROM users WHERE tenant_id = $1 AND email = $2 AND account_kind = 'human'", [tenantId, email.toLowerCase()])
     if (row === undefined) return undefined
     return {
       user: toUser(row),
@@ -876,7 +895,7 @@ export function createStore(
   async function setUserPassword(userId: string, passwordHash: string, mustChangePassword: boolean): Promise<void> {
     const now = Date.now()
     const updated = await db.run(
-      'UPDATE users SET password_hash = $1, password_updated_at = $2, must_change_password = $3, failed_login_attempts = 0, locked_until = NULL, updated_at = $2 WHERE tenant_id = $4 AND id = $5',
+      "UPDATE users SET password_hash = $1, password_updated_at = $2, must_change_password = $3, failed_login_attempts = 0, locked_until = NULL, updated_at = $2 WHERE tenant_id = $4 AND id = $5 AND account_kind = 'human'",
       [passwordHash, now, mustChangePassword ? 1 : 0, tenantId, userId],
     )
     if (updated === 0) throw new HttpError(404, 'user_not_found')
@@ -885,7 +904,7 @@ export function createStore(
   async function clearUserPassword(userId: string): Promise<void> {
     const now = Date.now()
     const updated = await db.run(
-      'UPDATE users SET password_hash = NULL, password_updated_at = NULL, must_change_password = 0, failed_login_attempts = 0, locked_until = NULL, updated_at = $1 WHERE tenant_id = $2 AND id = $3',
+      "UPDATE users SET password_hash = NULL, password_updated_at = NULL, must_change_password = 0, failed_login_attempts = 0, locked_until = NULL, updated_at = $1 WHERE tenant_id = $2 AND id = $3 AND account_kind = 'human'",
       [now, tenantId, userId],
     )
     if (updated === 0) throw new HttpError(404, 'user_not_found')
@@ -937,7 +956,7 @@ export function createStore(
   }
 
   async function unlockUser(userId: string): Promise<void> {
-    const updated = await db.run('UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE tenant_id = $1 AND id = $2', [tenantId, userId])
+    const updated = await db.run("UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE tenant_id = $1 AND id = $2 AND account_kind = 'human'", [tenantId, userId])
     if (updated === 0) throw new HttpError(404, 'user_not_found')
   }
 
@@ -1032,7 +1051,7 @@ export function createStore(
     const indexedRows = await db.all<UserRow>(
       'SELECT ' + USER_COLUMNS.split(', ').map(c => 'u.' + c).join(', ')
         + ' FROM user_attributes ua JOIN users u ON u.tenant_id = ua.tenant_id AND u.id = ua.user_id'
-        + ' WHERE ua.tenant_id = $1 AND ua.attr_key = $2 AND ua.attr_value = $3 LIMIT 2',
+        + " WHERE ua.tenant_id = $1 AND ua.attr_key = $2 AND ua.attr_value = $3 AND u.account_kind = 'human' LIMIT 2",
       [tenantId, key, value],
     )
     if (indexedRows.length === 0) return { ambiguous: false }
@@ -1052,7 +1071,7 @@ export function createStore(
     const now = Date.now()
     if (attributeKeysCache !== undefined && now - attributeKeysCache.at < CACHE_TTL_MS) return attributeKeysCache.value
     const fetchedAttrVersion = attributeKeysVersion
-    const rows = await db.all<{ attributes: string | null }>("SELECT attributes FROM users WHERE tenant_id = $1 AND attributes <> '{}'", [tenantId])
+    const rows = await db.all<{ attributes: string | null }>("SELECT attributes FROM users WHERE tenant_id = $1 AND account_kind = 'human' AND attributes <> '{}'", [tenantId])
     const keys = new Set<string>()
     for (const row of rows) {
       for (const key of Object.keys(parseStoredAttributes(row.attributes))) keys.add(key)
@@ -1084,7 +1103,7 @@ export function createStore(
     const attributes = input.attributes === undefined ? {} : normalizeUserAttributes(input.attributes)
     await db.transaction(async (tx) => {
       await tx.run(
-        'INSERT INTO users (id, tenant_id, name, email, role, status, department_id, attributes, password_hash, password_updated_at, must_change_password, can_create_kb_space, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13)',
+        "INSERT INTO users (id, tenant_id, name, email, role, status, department_id, attributes, password_hash, password_updated_at, must_change_password, can_create_kb_space, account_kind, owner_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'human', NULL, $13, $13)",
         [
           id, tenantId, input.name, input.email?.toLowerCase() ?? null, input.role ?? 'member', 'active', input.departmentId ?? null,
           JSON.stringify(attributes), input.password?.hash ?? null, input.password !== undefined ? now : null,
@@ -1096,6 +1115,138 @@ export function createStore(
     if (input.attributes !== undefined) invalidateAttributeKeysCache()
     if (input.bumpRevision !== false) await bumpRevision()
     return (await user(id)) as User
+  }
+
+  async function listServiceAccounts(): Promise<User[]> {
+    return (await db.all<UserRow>(
+      'SELECT ' + USER_COLUMNS + " FROM users WHERE tenant_id = $1 AND account_kind = 'service' ORDER BY name ASC, id ASC",
+      [tenantId],
+    )).map(toUser)
+  }
+
+  async function listServiceAccountsByOwner(ownerUserId: string): Promise<User[]> {
+    return (await db.all<UserRow>(
+      'SELECT ' + USER_COLUMNS + " FROM users WHERE tenant_id = $1 AND account_kind = 'service' AND owner_user_id = $2 ORDER BY name ASC, id ASC",
+      [tenantId, ownerUserId],
+    )).map(toUser)
+  }
+
+  async function assertActiveHumanOwner(tx: Db, ownerUserId: string): Promise<void> {
+    const owner = await tx.get<{ id: string; status: string; account_kind: string }>(
+      'SELECT id, status, account_kind FROM users WHERE tenant_id = $1 AND id = $2',
+      [tenantId, ownerUserId],
+    )
+    if (owner === undefined || owner.account_kind !== 'human' || owner.status !== 'active') {
+      throw new HttpError(400, 'invalid_owner_user', 'Service accounts must belong to an active human owner.')
+    }
+  }
+
+  async function createServiceAccount(input: {
+    name: string
+    ownerUserId: string
+    departmentId?: string | null
+    attributes?: Record<string, string>
+  }): Promise<User> {
+    const id = newId('svc')
+    const now = Date.now()
+    const trimmedName = input.name.trim()
+    if (trimmedName === '' || trimmedName.length > 120) {
+      throw new HttpError(400, 'invalid_name', 'Service account name must be 1-120 characters.')
+    }
+    const attributes = input.attributes === undefined ? {} : normalizeUserAttributes(input.attributes)
+    const normalizedDept = typeof input.departmentId === 'string' && input.departmentId.trim() !== '' ? input.departmentId.trim() : null
+    await db.transaction(async (tx) => {
+      await assertActiveHumanOwner(tx, input.ownerUserId)
+      if (normalizedDept !== null) {
+        const dep = await tx.get<{ id: string }>('SELECT id FROM departments WHERE tenant_id = $1 AND id = $2', [tenantId, normalizedDept])
+        if (dep === undefined) throw new HttpError(404, 'department_not_found')
+      }
+      await tx.run(
+        `INSERT INTO users (
+          id, tenant_id, name, email, role, status, department_id, source, external_id,
+          attributes, password_hash, password_updated_at, must_change_password, can_create_kb_space,
+          account_kind, owner_user_id, created_at, updated_at
+        ) VALUES ($1, $2, $3, NULL, 'member', 'active', $4, NULL, NULL, $5, NULL, NULL, 0, 0, 'service', $6, $7, $7)`,
+        [id, tenantId, trimmedName, normalizedDept, JSON.stringify(attributes), input.ownerUserId, now],
+      )
+      await writeUserAttributesRows(tx, id, attributes)
+    })
+    await bumpRevision()
+    return (await user(id)) as User
+  }
+
+  async function updateServiceAccount(
+    id: string,
+    patch: {
+      name?: string
+      departmentId?: string | null
+      ownerUserId?: string
+      status?: 'active' | 'disabled'
+      attributes?: Record<string, string>
+    },
+  ): Promise<User> {
+    await db.transaction(async (tx) => {
+      const row = await tx.get<UserRow>(
+        'SELECT ' + USER_COLUMNS + " FROM users WHERE tenant_id = $1 AND id = $2 AND account_kind = 'service'",
+        [tenantId, id],
+      )
+      if (row === undefined) throw new HttpError(404, 'service_account_not_found')
+      const current = toUser(row)
+      if (patch.ownerUserId !== undefined) {
+        await assertActiveHumanOwner(tx, patch.ownerUserId)
+      }
+      const normalizedPatchDept = patch.departmentId === undefined
+        ? undefined
+        : (typeof patch.departmentId === 'string' && patch.departmentId.trim() !== '' ? patch.departmentId.trim() : null)
+      if (normalizedPatchDept !== undefined && normalizedPatchDept !== null) {
+        const dep = await tx.get<{ id: string }>('SELECT id FROM departments WHERE tenant_id = $1 AND id = $2', [tenantId, normalizedPatchDept])
+        if (dep === undefined) throw new HttpError(404, 'department_not_found')
+      }
+      const nextName = patch.name !== undefined ? patch.name.trim() : current.name
+      if (nextName === '' || nextName.length > 120) {
+        throw new HttpError(400, 'invalid_name', 'Service account name must be 1-120 characters.')
+      }
+      const nextStatus = patch.status ?? current.status
+      const nextOwner = patch.ownerUserId ?? current.owner_user_id
+      if (nextStatus === 'active' && (nextOwner === null || nextOwner === '')) {
+        throw new HttpError(400, 'invalid_owner_user', 'Service accounts must belong to an active human owner.')
+      }
+      if (nextStatus === 'active' && patch.ownerUserId === undefined && nextOwner !== null) {
+        await assertActiveHumanOwner(tx, nextOwner)
+      }
+      const nextDepartment = normalizedPatchDept === undefined ? current.department_id : normalizedPatchDept
+      const nextAttributes = patch.attributes === undefined ? current.attributes : normalizeUserAttributes(patch.attributes)
+      const disabledBy: User['disabled_by'] = patch.status === undefined ? current.disabled_by : patch.status === 'disabled' ? 'admin' : null
+      await tx.run(
+        `UPDATE users
+         SET name = $1, email = NULL, role = 'member', status = $2, department_id = $3,
+             source = NULL, external_id = NULL, disabled_by = $4, attributes = $5,
+             password_hash = NULL, password_updated_at = NULL, must_change_password = 0,
+             can_create_kb_space = 0, owner_user_id = $6, updated_at = $7
+         WHERE tenant_id = $8 AND id = $9 AND account_kind = 'service'`,
+        [nextName, nextStatus, nextDepartment, disabledBy, JSON.stringify(nextAttributes), nextOwner, Date.now(), tenantId, id],
+      )
+      if (patch.attributes !== undefined) {
+        await writeUserAttributesRows(tx, id, nextAttributes)
+      }
+    })
+    await bumpRevision()
+    return (await user(id)) as User
+  }
+
+  async function pauseServiceAccountsByOwner(ownerUserId: string): Promise<string[]> {
+    const owned = await listServiceAccountsByOwner(ownerUserId)
+    const activeIds = owned.filter(svc => svc.status === 'active').map(svc => svc.id)
+    if (activeIds.length === 0) return []
+    const now = Date.now()
+    for (const svcId of activeIds) {
+      await db.run(
+        "UPDATE users SET status = 'disabled', disabled_by = 'admin', updated_at = $1 WHERE tenant_id = $2 AND id = $3 AND account_kind = 'service'",
+        [now, tenantId, svcId],
+      )
+    }
+    await bumpRevision()
+    return activeIds
   }
 
   /**
@@ -1112,6 +1263,7 @@ export function createStore(
       const row = await tx.get<UserRow>('SELECT ' + USER_COLUMNS + ' FROM users WHERE tenant_id = $1 AND id = $2', [tenantId, id])
       if (row === undefined) throw new HttpError(404, 'user_not_found')
       const current = toUser(row)
+      if (current.account_kind !== 'human') throw new HttpError(400, 'service_account_operation_forbidden', 'Use service-account endpoints to modify service accounts.')
       const nextEmail = patch.email?.trim().toLowerCase()
       if (current.source !== null && (
         (patch.name !== undefined && patch.name !== current.name)
@@ -1490,7 +1642,7 @@ export function createStore(
    * The profiles that apply to a person, lowest priority first:
    * organisation-wide, then each department from the root down, then personal.
    */
-  async function profilesFor(person: User): Promise<Array<{ id: string; version: number; spec: ProfileSpec }>> {
+  async function profilesFor(person: Pick<User, 'id' | 'department_id'>): Promise<Array<{ id: string; version: number; spec: ProfileSpec }>> {
     const [{ bindings: all, specsById }, chain] = await Promise.all([profileSnapshot(), departmentChain(person.department_id)])
     const ordered: Binding[] = [
       ...all.filter(binding => binding.target_type === 'tenant'),
@@ -1509,6 +1661,7 @@ export function createStore(
     db, tenantId, invalidateCache, invalidateTenantCache, invalidateTenantCacheIfStale, cacheVersion, audit, auditBatch, bumpRevision, bumpKbRevision, bumpConfigAndKbRevision, ensureTenant, updateTenant, updateTenantName, tenant, signingKey, publicKeys,
     users, usersPaged, usersByIds, user, userByEmail, userAuthRecord, userAuthRecordByEmail, setUserPassword, clearUserPassword, recordPasswordFailure, clearPasswordFailuresIfUnlocked, unlockUser,
     userByIdentity, userByAttribute, hasIdentity, hasAnyIdentity, attributeKeys, linkIdentity, createUser, updateUser, syncUserAttributes, recoverAdmin,
+    listServiceAccounts, listServiceAccountsByOwner, createServiceAccount, updateServiceAccount, pauseServiceAccountsByOwner,
     departments, createDepartment, findDepartmentByPath, departmentByPath, departmentPath, departmentChain,
     profiles, profile, profileVersions, createProfile, updateProfile, archiveProfile, restoreProfile, bindings, bind, unbind, replaceBindings, profilesFor,
   }

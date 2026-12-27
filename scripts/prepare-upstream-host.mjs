@@ -30,6 +30,12 @@ export const REQUIRED_UPSTREAM_OUTPUTS = [
   'packages/util/plugin-market-index/lib/index.js',
   'packages/typert/registry/lib/index.js',
   'packages/api/gateway/lib/client.node.js',
+  'packages/credentials/authorization/lib/index.js',
+  'packages/deliverables/tool-present/lib/index.js',
+  'packages/deliverables/deliverable-file-references/lib/index.js',
+  'packages/document/office-kit/lib/index.js',
+  'packages/document/tool-document/lib/index.js',
+  'packages/skill/skill-office/lib/index.js',
   'apps/desktop/lib/types/preload-app.js',
 ]
 

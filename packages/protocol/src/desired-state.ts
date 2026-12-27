@@ -291,6 +291,15 @@ export interface AgentRuntimePolicy {
   packages?: Partial<Record<AgentRuntimePlatform, AgentRuntimePackageSpec>>
 }
 
+export interface DesiredTelemetryConfig {
+  enabled?: boolean
+  endpoint?: string
+  batchSize?: number
+  flushIntervalMs?: number
+  maxSpoolBytes?: number
+  uploadArtifacts?: boolean
+}
+
 export interface DesiredState {
   schema: typeof DESIRED_STATE_SCHEMA
   version: typeof DESIRED_STATE_VERSION
@@ -361,6 +370,8 @@ export interface DesiredState {
   cua?: CuaPolicy
   /** Enterprise knowledge base sync configuration and authorized space summaries. */
   knowledge?: DesiredKnowledgeConfig
+  /** Managed run telemetry and artifact upload policy (protocol >= 14). */
+  telemetry?: DesiredTelemetryConfig
 }
 
 const PROVIDER_KEY = /^[a-z][a-z0-9-]{0,62}$/
@@ -894,10 +905,25 @@ function parseKnowledge(value: unknown, path: string): DesiredKnowledgeConfig {
   return out
 }
 
+function parseTelemetry(value: unknown, path: string): DesiredTelemetryConfig {
+  const raw = record(value, path)
+  onlyKeys(raw, path, ['enabled', 'endpoint', 'batchSize', 'flushIntervalMs', 'maxSpoolBytes', 'uploadArtifacts'])
+  const out: DesiredTelemetryConfig = {}
+  const enabled = optionalBoolean(raw['enabled'], path + '.enabled')
+  if (enabled !== undefined) out.enabled = enabled
+  if (raw['endpoint'] !== undefined) out.endpoint = httpUrl(raw['endpoint'], path + '.endpoint')
+  if (raw['batchSize'] !== undefined) out.batchSize = integer(raw['batchSize'], path + '.batchSize', 1, 500)
+  if (raw['flushIntervalMs'] !== undefined) out.flushIntervalMs = integer(raw['flushIntervalMs'], path + '.flushIntervalMs', 1000, 300_000)
+  if (raw['maxSpoolBytes'] !== undefined) out.maxSpoolBytes = integer(raw['maxSpoolBytes'], path + '.maxSpoolBytes', 65_536, 104_857_600)
+  const uploadArtifacts = optionalBoolean(raw['uploadArtifacts'], path + '.uploadArtifacts')
+  if (uploadArtifacts !== undefined) out.uploadArtifacts = uploadArtifacts
+  return out
+}
+
 function parse(value: unknown): DesiredState {
   const doc = record(value, '$')
   onlyKeys(doc, '$', ['schema', 'version', 'revision', 'issuedAt', 'expiresAt', 'organization', 'source', 'models',
-    'credentials', 'plugins', 'skills', 'mcp', 'mcpPolicy', 'tools', 'security', 'updates', 'offline', 'wipe', 'allowPersonal', 'branding', 'agentRuntime', 'cua', 'knowledge'])
+    'credentials', 'plugins', 'skills', 'mcp', 'mcpPolicy', 'tools', 'security', 'updates', 'offline', 'wipe', 'allowPersonal', 'branding', 'agentRuntime', 'cua', 'knowledge', 'telemetry'])
   if (doc['schema'] !== DESIRED_STATE_SCHEMA) fail('$.schema', 'must be ' + DESIRED_STATE_SCHEMA)
   if (doc['version'] !== DESIRED_STATE_VERSION) fail('$.version', 'unsupported version; update DSMatrix')
   const organization = record(doc['organization'], '$.organization')
@@ -1107,6 +1133,9 @@ function parse(value: unknown): DesiredState {
   }
   if (doc['knowledge'] !== undefined) {
     state.knowledge = parseKnowledge(doc['knowledge'], '$.knowledge')
+  }
+  if (doc['telemetry'] !== undefined) {
+    state.telemetry = parseTelemetry(doc['telemetry'], '$.telemetry')
   }
   return state
 }

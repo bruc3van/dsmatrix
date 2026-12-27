@@ -1,0 +1,19 @@
+{
+  "name": "@dsmatrix/plugin-enterprise-host",
+  "version": "0.1.0",
+  "description": "Host-only Cordis runtime governance plugin for DSMatrix headless, Web and virtual-desktop nodes",
+  "private": true,
+  "type": "module",
+  "license": "SEE LICENSE IN LICENSE",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./package.json": "./package.json"
+  },
+  "dependencies": {
+    "@dsmatrix/security-policy": "workspace:*"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  }
+}

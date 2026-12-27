@@ -1,0 +1,12 @@
+.git
+node_modules
+upstream/deepseek-harness/node_modules
+.build
+dist
+release
+apps/console/dist
+**/*.log
+.env
+.env.*
+.DS_Store
+.dsmatrix-runner
