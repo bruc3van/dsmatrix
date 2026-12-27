@@ -2,7 +2,7 @@
 
 本文件记录 **DSMatrix（DS矩阵）企业管理控制台与服务端**（`apps/console`、`apps/server`，发布 tag 前缀为 `console-v*`；`1.9.1` 及更早版本原名为 DSH Desktop Pro）的独立版本变更。桌面客户端的更新记录请查看 [客户端更新日志](../../CHANGELOG.md)（`v*`）。
 
-## [Unreleased]
+## [2.3.0-rc.1] - 2026-12-28
 
 ### 新功能
 
@@ -28,15 +28,25 @@
 
 - **离线编排与多镜像发布流水线**：`deploy/offline/compose.yaml` 补充 `DSMATRIX_VIRTUAL_DESKTOP_IMAGE`、`DSMATRIX_VNC_TAKEOVER_TIMEOUT_SECONDS` 与可选 `--profile runner` 服务；`.github/workflows/release-console.yml` 与 `scripts/smoke-execution-docker.mjs` 扩展构建、容器级冒烟并发布全部 5 个容器镜像（`dsmatrix-server`、`dsmatrix-orchestrator`、`dsmatrix-runner`、`dsmatrix-web`、`dsmatrix-virtual-desktop`）。
 - **服务账号与三员分立隔离**：自然人登录、通讯录接管、默认配额预警、全员市场资源与知识空间隐式继承均过滤 `account_kind = 'human'`；代理 MCP 身份头支持 `{{ user.account_kind }}` 与 `{{ user.owner_id }}` 并在保存期阻断服务账号引用 `{{ user.email }}`；责任人离职时自动暂停关联服务账号与定时任务、吊销在途密钥、禁用 IM 绑定并将待审审批单转入管理员公共待审池。
+- **Docker 存储配额说明与编排器健康缓存**：明确 Docker `local` 卷驱动下磁盘配额仅用于容量规划并在控制台标注「规划值」，同时支持通过 `DSMATRIX_DOCKER_VOLUME_DRIVER`、`DSMATRIX_DOCKER_VOLUME_SIZE_OPT`、`DSMATRIX_DOCKER_STORAGE_OPT_SIZE` 对接支持硬配额的存储驱动；服务端对编排器 `/healthz` 探测增加 15 秒 TTL 缓存并严格校验 `200` 与 `ok: true`。
+- **控制台表单与管理体验细节完善**：定时任务与 IM 绑定编辑保留合法定向设备及离线已绑定设备选项并修正未保存状态比对，审批页在切换选项或输入备注时及时清除 `aria-invalid` 状态，统一双语文案并遵循设计规范令牌。
+
+### 错误修复
+
+- **修复独立 Runner 空闲退出与调度状态机缺陷**：移除 Runner 轮询等待定时器上的 `unref()`，避免空闲常驻节点提前退出；修正延迟单次任务（`after`）首次触发后重复执行的问题；支持无时区偏移本地 ISO 定时表达式按任务时区换算，并在编辑非调度字段时保留既有 `next_run_at`。
+- **修复任务权限固化、槽位回收与取消竞态**：组织任务入队时固化权限模式与超时上限并在领取时与最新安全策略取最严值；`schedulerTick` 采用两阶段回收令牌确保凭据与待审审批单先撤销再重新入队；取消 `awaiting_approval` / `awaiting_takeover` 运行时同步释放执行槽位。
+- **修复首次 IM 派单至未初始化工作区的绑定竞态**：新增 `task_runs.target_workspace_id` 字段，IM 派单在未绑定设备的工作区上先事务级入队再唤醒容器，重复执行工作区引导返回 `409 workspace_already_bootstrapped`，并在未配置编排器时拒绝创建孤儿队列任务。
+- **修复 Kubernetes 编排器就绪检查与 noVNC 画布缩放**：Kubernetes 驱动改用 Pod `readinessProbe` 的 `Ready: True` 条件并在超时时清理新创建的 Pod，`deploy/k8s/network-policy.yaml` 仅对 `dsmatrix-orchestrator` 开放 3080 端口；修复限时 noVNC 接管页在 `1280×720` 视口下的 `<canvas>` 自适应缩放及倒计时结束后的按钮与定时器清理。
 
 ### 安全加固
 
 - **运行级双分支鉴权与产物 CAS 隔离**：模型与 MCP 网关按 `proxy_keys.run_id` 执行运行级模型/MCP 白名单硬拦截（含配额 `fallback` 越界阻断与 LiteLLM 虚拟密钥主动吊销）；`/v1/knowledge/*` 对 `kb-dsmatrix-run-` 子前缀令牌执行空间交集围栏；运行产物与审批截图独立存储于 `DSMATRIX_ARTIFACTS_DIR` 并受 1 小时 `last_referenced_at` 宽限期保护；`auditor` 角色禁止发起审批决策、取消任务或接入 noVNC。
-- **成员个人任务与企业服务账号任务隐私隔离**：按 `users.account_kind` 严格区分审批与数据可见范围。在职员工个人任务（`human`）的审批单、载荷与截图不再暴露给管理员或计入待审徽标（离职转入公共待审池后仅允许系统管理员执行终止或拒绝，禁止代签批准/恢复/回复）；管理台运行记录对员工个人任务仅展示状态、资源消耗与合规拦截元数据，隐藏 `prompt`、`error_summary`、运行事件与交付产物，产物下载接口 `/v1/artifacts/:id` 仅对所属成员本人开放；`/admin/api/schedules` 对 `personal_synced` 个人同步日程隐藏 `prompt` 正文。
+- **成员个人任务与企业服务账号任务隐私隔离**：按 `users.account_kind` 严格区分审批与数据可见范围。在职员工个人任务（`human`）的审批单、载荷与截图不再暴露给管理员或计入待审徽标（离职转入公共待审池后仅允许系统管理员执行终止或拒绝，禁止代签批准/恢复/回复）；管理台运行记录与写操作响应（取消运行、禁用个人日程）统一剥离个人 `prompt`、`error_summary`、运行事件与交付产物，产物下载接口 `/v1/artifacts/:id` 仅对所属成员本人开放；跨用户 `dshSessionId` 校验统一返回 `404` 消除存在性探测。
+- **编排器环境变量白名单、PVC 归属校验与定向派单约束**：Docker 与 Kubernetes 驱动均对容器环境变量执行默认拒绝白名单校验并拒绝 NUL 字符；Kubernetes 删除 PVC 前强制校验 `dsmatrix.app/workspace-id` 标签一致；组织定时任务在管理端校验定向设备归属并标记跨主体失配状态。
 
 ### 升级兼容性说明
 
-本版本将协议版本由 `PROTOCOL_VERSION = 13` 升级至 `16`，并新增增量数据库迁移 **Migration 36**（服务账号、部门作用域 `runners`/`runner_tokens`、`scheduled_jobs`、`task_runs`、`kb_run_tokens`、`task_run_events`、`artifact_blobs`、`task_run_artifacts`）、**Migration 37**（`user_preferences`、`web_workspaces`、`session_catalog`）与 **Migration 38**（`approval_requests`、`im_channel_bindings` 及 `im_webhook_dedup` 等 Phase 3 表结构），兼容 PostgreSQL 与 SQLite 可移植子集。服务端新增可选环境变量 `DSMATRIX_ARTIFACTS_DIR`（默认 `/data/artifact-blobs`）、`DSMATRIX_RUN_RETENTION_DAYS`（默认 `90`）、`DSMATRIX_ORCHESTRATOR_*`、`DSMATRIX_K8S_*` 与 `FEISHU_*`/`DINGTALK_*`/`WECOM_*` Webhook 凭据。企业部署请先升级管理服务端并完成增量迁移，再按需部署编排器与执行面镜像及升级桌面客户端；连接 `PROTOCOL_VERSION < 16` 的存量桌面客户端时，`resolveComposeCapabilities` 会自动裁剪 `telemetry`、`preferences` 与 `cua.mode` 字段以保持向下兼容。
+本版本为预发布候选版本（`console-v2.3.0-rc.1`），配套桌面客户端版本为 `v2.3.0-rc.1`。协议版本由 `PROTOCOL_VERSION = 13` 升级至 `16`，并新增增量数据库迁移 **Migration 36**（服务账号、部门作用域 `runners`/`runner_tokens`、`scheduled_jobs`、`task_runs`、`kb_run_tokens`、`task_run_events`、`artifact_blobs`、`task_run_artifacts`）、**Migration 37**（`user_preferences`、`web_workspaces`、`session_catalog`）、**Migration 38**（`approval_requests`、`im_channel_bindings` 与 `im_webhook_dedup` 等 Phase 3 表结构）与 **Migration 39**（`task_runs.target_workspace_id` 及对应索引），兼容 PostgreSQL 与 SQLite 可移植子集。服务端新增可选环境变量 `DSMATRIX_ARTIFACTS_DIR`（默认 `/data/artifact-blobs`）、`DSMATRIX_RUN_RETENTION_DAYS`（默认 `90`）、`DSMATRIX_ORCHESTRATOR_*`、`DSMATRIX_DOCKER_VOLUME_DRIVER`、`DSMATRIX_DOCKER_VOLUME_SIZE_OPT`、`DSMATRIX_DOCKER_STORAGE_OPT_SIZE`、`DSMATRIX_K8S_*` 与 `FEISHU_*`/`DINGTALK_*`/`WECOM_*` Webhook 凭据。企业部署请先升级管理服务端并完成增量迁移，再按需部署编排器与执行面镜像及升级桌面客户端至 `v2.3.0-rc.1`；连接 `PROTOCOL_VERSION < 16` 的存量桌面客户端时，`resolveComposeCapabilities` 会自动裁剪 `telemetry`、`preferences` 与 `cua.mode` 字段以保持向下兼容。
 
 ## [2.2.0] - 2026-12-27
 
