@@ -22,7 +22,7 @@ jobs:
   validate:
     name: 校验服务端与控制台 / Validate server and console
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
@@ -43,6 +43,7 @@ jobs:
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
       PGPASSWORD: dsmatrix
+      DSH_TYPESCRIPT_COMPILER: typescript6
 
     steps:
       - name: 检出 tag / Checkout tag
@@ -60,7 +61,9 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
-          cache-dependency-path: pnpm-lock.yaml
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            upstream/deepseek-harness/pnpm-lock.yaml
 
       - name: 校验 tag 并解析版本 / Validate tag and resolve version
         id: version
@@ -98,6 +101,28 @@ jobs:
 
       - name: 安装根工作区依赖 / Install root dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: 计算上游子模块缓存指纹 / Compute upstream cache key
+        id: upstream-key
+        shell: bash
+        run: |
+          node -e "const cp=require('node:child_process'),fs=require('node:fs');const sha=cp.execFileSync('git',['-C','upstream/deepseek-harness','rev-parse','HEAD'],{encoding:'utf8'}).trim();fs.appendFileSync(process.env.GITHUB_OUTPUT,'sha='+sha+'\n')"
+
+      - name: 缓存上游 Host 编译产物 / Cache upstream host build outputs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build/upstream-host-cache
+          key: dsmatrix-upstream-host-${{ runner.os }}-${{ steps.upstream-key.outputs.sha }}-${{ hashFiles('upstream-patches/**', 'scripts/prepare-upstream-host.mjs') }}
+
+      - name: 安装上游子模块依赖 / Install upstream submodule dependencies
+        working-directory: upstream/deepseek-harness
+        env:
+          CI: "true"
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: corepack pnpm install --frozen-lockfile
+
+      - name: 准备上游 Host 产物与补丁校验 / Prepare upstream host outputs
+        run: node scripts/prepare-upstream-host.mjs --cache-archive
 
       - name: 准备 Linux 图形测试环境 / Prepare Linux display
         shell: bash

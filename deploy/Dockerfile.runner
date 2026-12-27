@@ -27,6 +27,7 @@ RUN node scripts/upstream-apply.mjs \
         && corepack pnpm exec tsx scripts/compile-referenced-projects.ts host-libraries \
         && corepack pnpm --filter @deepseek-ai/dsh-typert-registry run bundle \
         && corepack pnpm --filter @deepseek-ai/dsh-api-gateway run bundle \
+        && corepack pnpm run build:lib:client \
         && corepack pnpm --dir native/system run build:native) \
     && node scripts/build-pro.mjs \
     && UV_PYTHON_INSTALL_DIR=/opt/dsmatrix-python uv python install 3.12 \

@@ -81,7 +81,7 @@ jobs:
     needs: scope
     if: needs.scope.outputs.run_server == 'true' && needs.scope.outputs.run_client_contracts != 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: 检出 / Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -97,10 +97,34 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
-          cache-dependency-path: pnpm-lock.yaml
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            upstream/deepseek-harness/pnpm-lock.yaml
 
       - name: 安装根工作区依赖 / Install root dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: 计算上游子模块缓存指纹 / Compute upstream cache key
+        id: upstream-key
+        shell: bash
+        run: |
+          node -e "const cp=require('node:child_process'),fs=require('node:fs');const sha=cp.execFileSync('git',['-C','upstream/deepseek-harness','rev-parse','HEAD'],{encoding:'utf8'}).trim();fs.appendFileSync(process.env.GITHUB_OUTPUT,'sha='+sha+'\n')"
+
+      - name: 缓存上游 Host 编译产物 / Cache upstream host build outputs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build/upstream-host-cache
+          key: dsmatrix-upstream-host-${{ runner.os }}-${{ steps.upstream-key.outputs.sha }}-${{ hashFiles('upstream-patches/**', 'scripts/prepare-upstream-host.mjs') }}
+
+      - name: 安装上游子模块依赖 / Install upstream submodule dependencies
+        working-directory: upstream/deepseek-harness
+        env:
+          CI: "true"
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: corepack pnpm install --frozen-lockfile
+
+      - name: 准备上游 Host 产物与补丁校验 / Prepare upstream host outputs
+        run: node scripts/prepare-upstream-host.mjs --cache-archive
 
       - name: 准备 Linux 图形测试环境 / Prepare Linux display
         shell: bash
@@ -131,7 +155,7 @@ jobs:
     needs: scope
     if: needs.scope.outputs.run_server == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     services:
       postgres:
         image: postgres:16-alpine
@@ -162,10 +186,34 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
-          cache-dependency-path: pnpm-lock.yaml
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            upstream/deepseek-harness/pnpm-lock.yaml
 
       - name: 安装根工作区依赖 / Install root dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: 计算上游子模块缓存指纹 / Compute upstream cache key
+        id: upstream-key
+        shell: bash
+        run: |
+          node -e "const cp=require('node:child_process'),fs=require('node:fs');const sha=cp.execFileSync('git',['-C','upstream/deepseek-harness','rev-parse','HEAD'],{encoding:'utf8'}).trim();fs.appendFileSync(process.env.GITHUB_OUTPUT,'sha='+sha+'\n')"
+
+      - name: 缓存上游 Host 编译产物 / Cache upstream host build outputs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build/upstream-host-cache
+          key: dsmatrix-upstream-host-${{ runner.os }}-${{ steps.upstream-key.outputs.sha }}-${{ hashFiles('upstream-patches/**', 'scripts/prepare-upstream-host.mjs') }}
+
+      - name: 安装上游子模块依赖 / Install upstream submodule dependencies
+        working-directory: upstream/deepseek-harness
+        env:
+          CI: "true"
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: corepack pnpm install --frozen-lockfile
+
+      - name: 准备上游 Host 产物与补丁校验 / Prepare upstream host outputs
+        run: node scripts/prepare-upstream-host.mjs --cache-archive
 
       - name: 并行验证 PostgreSQL 服务端（自动创建隔离库） / Verify server on PostgreSQL
         run: pnpm run check:ci:postgres
@@ -221,7 +269,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .build/upstream-host-cache
-          key: dsmatrix-upstream-host-${{ runner.os }}-${{ runner.os == 'Windows' && steps.upstream-key.outputs.sha || steps.upstream-key-unix.outputs.sha }}-${{ hashFiles('upstream-patches/**') }}
+          key: dsmatrix-upstream-host-${{ runner.os }}-${{ runner.os == 'Windows' && steps.upstream-key.outputs.sha || steps.upstream-key-unix.outputs.sha }}-${{ hashFiles('upstream-patches/**', 'scripts/prepare-upstream-host.mjs') }}
 
       - name: 安装根工作区依赖 / Install root dependencies
         run: pnpm install --frozen-lockfile

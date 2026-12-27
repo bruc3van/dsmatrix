@@ -37,6 +37,8 @@ export const REQUIRED_UPSTREAM_OUTPUTS = [
   'packages/document/tool-document/lib/index.js',
   'packages/skill/skill-office/lib/index.js',
   'packages/client/connection/lib/index.js',
+  'packages/client/modules/lib/index.js',
+  'apps/cli/lib/bin.js',
   'packages/host/webserver/lib/index.js',
   'packages/host/device-hub/lib/index.js',
   'packages/schedule/schedule/lib/index.js',
@@ -80,7 +82,7 @@ export function computeUpstreamHostStamp() {
     hasher.update(content)
   }
   return {
-    schema: 1,
+    schema: 2,
     platform: process.platform,
     submoduleCommit: head.stdout.trim(),
     patchesSha256: hasher.digest('hex'),
@@ -209,6 +211,7 @@ export function prepareUpstreamHost({ cacheArchive = false } = {}) {
   runCorepackPnpm(['exec', 'tsx', 'scripts/compile-referenced-projects.ts', 'host-libraries'])
   runCorepackPnpm(['--filter', '@deepseek-ai/dsh-typert-registry', 'run', 'bundle'])
   runCorepackPnpm(['--filter', '@deepseek-ai/dsh-api-gateway', 'run', 'bundle'])
+  runCorepackPnpm(['run', 'build:lib:client'])
   assertRequiredOutputs('cold-build')
 
   mkdirSync(CACHE_DIR, { recursive: true })
