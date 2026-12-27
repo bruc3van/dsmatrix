@@ -94,11 +94,22 @@ export function callLocalControlBridge(
           method,
           headers,
         }
+    const MAX_BRIDGE_RESPONSE_BYTES = 16 * 1024 * 1024
     const requester = isHttps ? https.request : http.request
     const req = requester(reqOpts, (res) => {
       const chunks: Buffer[] = []
-      res.on('data', (chunk: Buffer) => { chunks.push(chunk) })
+      let totalBytes = 0
+      res.on('data', (chunk: Buffer) => {
+        totalBytes += chunk.length
+        if (totalBytes > MAX_BRIDGE_RESPONSE_BYTES) {
+          req.destroy()
+          finish({ status: 502, data: { ok: false, error: 'bridge_response_too_large' } })
+          return
+        }
+        chunks.push(chunk)
+      })
       res.on('end', () => {
+        if (settled) return
         const raw = Buffer.concat(chunks).toString('utf8').trim()
         let parsed: unknown = {}
         if (raw !== '') {
@@ -287,6 +298,76 @@ export function createWorkbenchRemoteService(config: WorkbenchRpcConfig) {
         gatewayDlpSummary: gwDlp,
         recentEvents,
       }
+    },
+    async listComputerNodes(signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('GET', '/computer-nodes', undefined, signal)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        const rec = res.data as Record<string, unknown>
+        return { ok: true, nodes: Array.isArray(rec['nodes']) ? rec['nodes'] : [] }
+      }
+      return { ok: false, nodes: [], error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
+    },
+    async listSchedules(signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('GET', '/schedules', undefined, signal)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        const rec = res.data as Record<string, unknown>
+        return { ok: true, schedules: Array.isArray(rec['schedules']) ? rec['schedules'] : [] }
+      }
+      return { ok: false, schedules: [], error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
+    },
+    async listRuns(status?: string, signal?: AbortSignal): Promise<unknown> {
+      const q = status !== undefined && status !== '' ? `?status=${encodeURIComponent(status)}` : ''
+      const res = await callLocalControlBridge('GET', `/runs${q}`, undefined, signal)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        const rec = res.data as Record<string, unknown>
+        return { ok: true, runs: Array.isArray(rec['runs']) ? rec['runs'] : [] }
+      }
+      return { ok: false, runs: [], error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
+    },
+    async getRunDetail(runId: string, signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('GET', `/runs/${encodeURIComponent(runId)}`, undefined, signal)
+      if (res.status >= 200 && res.status < 300) return { ok: true, detail: res.data }
+      return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
+    },
+    async createRun(payload: unknown, signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('POST', '/runs', payload, signal)
+      if (res.status >= 200 && res.status < 300) return { ok: true, run: res.data }
+      return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'failed') }
+    },
+    async cancelRun(runId: string, reason?: string, signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('POST', `/runs/${encodeURIComponent(runId)}/cancel`, reason !== undefined ? { reason } : {}, signal)
+      if (res.status >= 200 && res.status < 300) return { ok: true, result: res.data }
+      return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'failed') }
+    },
+    async listApprovals(status?: string, signal?: AbortSignal): Promise<unknown> {
+      const q = status !== undefined && status !== '' ? `?status=${encodeURIComponent(status)}` : ''
+      const res = await callLocalControlBridge('GET', `/approvals${q}`, undefined, signal)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        const rec = res.data as Record<string, unknown>
+        return { ok: true, approvals: Array.isArray(rec['approvals']) ? rec['approvals'] : [] }
+      }
+      return { ok: false, approvals: [], error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
+    },
+    async decideApproval(id: string, payload: unknown, signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('POST', `/approvals/${encodeURIComponent(id)}/decision`, payload, signal)
+      if (res.status >= 200 && res.status < 300) return { ok: true, approval: res.data }
+      return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'failed') }
+    },
+    async requestVncTicket(id: string, signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('POST', `/approvals/${encodeURIComponent(id)}/vnc-ticket`, {}, signal)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        const rec = res.data as Record<string, unknown>
+        return { ok: true, ticket: rec['ticket'], url: rec['url'], expiresAt: rec['expiresAt'] }
+      }
+      return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
+    },
+    async getApprovalScreenshot(id: string, signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('GET', `/approvals/${encodeURIComponent(id)}/screenshot`, undefined, signal)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        const rec = res.data as Record<string, unknown>
+        return { ok: true, dataUrl: typeof rec['dataUrl'] === 'string' ? rec['dataUrl'] : null }
+      }
+      return { ok: false, dataUrl: null, error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
     },
   }
   service['typertRemote'] = {

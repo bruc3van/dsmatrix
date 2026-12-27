@@ -377,6 +377,31 @@ export async function runAutomationRetention(
       }
       if (rows.length < DELETE_BATCH_SIZE) break
     }
+    for (;;) {
+      const oldApprovals = await db.all<{ id: string }>(
+        `SELECT id FROM approval_requests
+         WHERE tenant_id = $1
+           AND status IN ('approved', 'denied', 'answered', 'expired', 'cancelled')
+           AND COALESCE(decided_at, expires_at, created_at) < $2
+         LIMIT ${String(DELETE_BATCH_SIZE)}`,
+        [tenantId, cutoff],
+      )
+      if (oldApprovals.length === 0) break
+      for (let i = 0; i < oldApprovals.length; i += DELETE_CHUNK_SIZE) {
+        const slice = oldApprovals.slice(i, i + DELETE_CHUNK_SIZE).map(r => r.id)
+        const placeholders = slice.map((_, idx) => '$' + String(idx + 2)).join(', ')
+        await db.run(`DELETE FROM approval_requests WHERE tenant_id = $1 AND id IN (${placeholders})`, [tenantId, ...slice])
+      }
+      if (oldApprovals.length < DELETE_BATCH_SIZE) break
+    }
+    await db.run(
+      'DELETE FROM approval_screenshot_uploads WHERE tenant_id = $1 AND created_at < $2',
+      [tenantId, cutoff],
+    )
+    await db.run(
+      'DELETE FROM im_webhook_dedup WHERE tenant_id = $1 AND expires_at < $2',
+      [tenantId, now],
+    )
   }
 
   let deletedBlobs = 0
@@ -390,6 +415,9 @@ export async function runAutomationRetention(
          AND NOT EXISTS (
            SELECT 1 FROM task_run_artifacts a WHERE a.tenant_id = b.tenant_id AND a.sha256 = b.sha256
          )
+         AND NOT EXISTS (
+           SELECT 1 FROM approval_requests ar WHERE ar.tenant_id = b.tenant_id AND ar.screenshot_sha256 = b.sha256
+         )
        LIMIT ${String(DELETE_BATCH_SIZE)}`,
       [tenantId, orphanCutoff],
     )
@@ -400,6 +428,9 @@ export async function runAutomationRetention(
          WHERE tenant_id = $1 AND sha256 = $2 AND last_referenced_at < $3
            AND NOT EXISTS (
              SELECT 1 FROM task_run_artifacts a WHERE a.tenant_id = $1 AND a.sha256 = $2
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM approval_requests ar WHERE ar.tenant_id = $1 AND ar.screenshot_sha256 = $2
            )`,
         [tenantId, orphan.sha256, orphanCutoff],
       )

@@ -27,6 +27,7 @@ export type WorkbenchTabId =
   | 'mcps'
   | 'plugins'
   | 'knowledge'
+  | 'execution'
   | 'quotas'
   | 'client'
   | 'connection'
@@ -189,6 +190,34 @@ export function createRemoteWorkbenchBridge(remote: RemoteWorkbenchApi): Desktop
       enterprisePreferences: async () => unwrapRemoteResult(await remote.getPreferences()),
       revokeEnterpriseDevice: async (id) => unwrapRemoteResult(await remote.revokeDevice(id)),
       changeEnterprisePassword: async (payload) => unwrapRemoteResult(await remote.changePassword(payload)),
+      enterpriseComputerNodes: async () => remote.listComputerNodes ? unwrapRemoteResult(await remote.listComputerNodes()) : { ok: true, nodes: [] },
+      enterpriseSchedules: async () => remote.listSchedules ? unwrapRemoteResult(await remote.listSchedules()) : { ok: true, schedules: [] },
+      enterpriseRuns: async (status) => remote.listRuns ? unwrapRemoteResult(await remote.listRuns(status)) : { ok: true, runs: [] },
+      enterpriseRunDetail: async (runId) => remote.getRunDetail ? unwrapRemoteResult(await remote.getRunDetail(runId)) : { ok: false, error: 'unsupported' },
+      createEnterpriseRun: async (payload) => remote.createRun ? unwrapRemoteResult(await remote.createRun(payload)) : { ok: false, error: 'unsupported' },
+      cancelEnterpriseRun: async (runId, reason) => remote.cancelRun ? unwrapRemoteResult(await remote.cancelRun(runId, reason)) : { ok: false, error: 'unsupported' },
+      enterpriseApprovals: async (status) => remote.listApprovals ? unwrapRemoteResult(await remote.listApprovals(status)) : { ok: true, approvals: [] },
+      decideEnterpriseApproval: async (id, payload) => remote.decideApproval ? unwrapRemoteResult(await remote.decideApproval(id, payload)) : { ok: false, error: 'unsupported' },
+      enterpriseApprovalScreenshot: async (id) => remote.getApprovalScreenshot ? unwrapRemoteResult(await remote.getApprovalScreenshot(id)) : { ok: true, dataUrl: null },
+      openEnterpriseTakeoverVnc: async (approvalId) => {
+        if (!remote.requestVncTicket) return { ok: false, error: 'unsupported' }
+        const ticket = unwrapRemoteResult(await remote.requestVncTicket(approvalId))
+        if (!ticket.ok || typeof ticket.url !== 'string') {
+          return { ok: false, error: ticket.error ?? 'unavailable' }
+        }
+        let resolved: URL
+        try {
+          resolved = new URL(ticket.url, window.location.origin)
+        } catch (_badUrl) {
+          // Reject malformed VNC launch URLs.
+          return { ok: false, error: 'invalid_vnc_url' }
+        }
+        if (resolved.origin !== window.location.origin || !resolved.pathname.startsWith('/v1/computer-nodes/')) {
+          return { ok: false, error: 'invalid_vnc_url' }
+        }
+        window.open(resolved.pathname + resolved.search, '_blank', 'noopener,noreferrer')
+        return { ok: true }
+      },
       setBundledMarketEnabled: async () => ({ enabled: false }),
     },
     security: {

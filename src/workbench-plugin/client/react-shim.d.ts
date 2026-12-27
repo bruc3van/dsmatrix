@@ -161,10 +161,13 @@ declare namespace JSX {
     td: React.HTMLAttributes<HTMLTableCellElement>
     iframe: React.HTMLAttributes<HTMLIFrameElement> & { src?: string }
     form: React.HTMLAttributes<HTMLFormElement> & { onSubmit?: (event: React.FormEvent<HTMLFormElement>) => void }
-    label: React.HTMLAttributes<HTMLLabelElement>
+    label: React.HTMLAttributes<HTMLLabelElement> & { htmlFor?: string }
     button: React.ButtonHTMLAttributes<HTMLButtonElement> & { ref?: React.RefObject<HTMLButtonElement | null> }
     input: React.InputHTMLAttributes<HTMLInputElement>
     textarea: React.TextareaHTMLAttributes<HTMLTextAreaElement>
+    select: React.HTMLAttributes<HTMLSelectElement> & { value?: string; disabled?: boolean; onChange?: (event: React.ChangeEvent<HTMLSelectElement>) => void }
+    option: React.HTMLAttributes<HTMLOptionElement> & { value?: string; disabled?: boolean }
+    a: React.HTMLAttributes<HTMLAnchorElement> & { href?: string; target?: string; rel?: string; download?: string | boolean }
     details: React.HTMLAttributes<HTMLDetailsElement> & { open?: boolean; onToggle?: (event: { currentTarget: HTMLDetailsElement }) => void }
     summary: React.HTMLAttributes<HTMLElement>
     img: React.HTMLAttributes<HTMLImageElement> & { src?: string; alt?: string; width?: number | string; height?: number | string }

@@ -142,8 +142,16 @@ export interface AgentRuntimePackageSpec {
   url?: string
 }
 
+export const CUA_MODES = ['disabled', 'approval-required', 'enabled'] as const
+export type CuaMode = typeof CUA_MODES[number]
+
 export interface CuaPolicy {
   disabled?: boolean
+  mode?: CuaMode
+}
+
+export interface DesiredSchedulePolicy {
+  personalEnabled?: boolean
 }
 
 export const PROTOCOL_TOOL_CAPABILITIES = [
@@ -381,6 +389,8 @@ export interface DesiredState {
   telemetry?: DesiredTelemetryConfig
   /** Cross-surface member preferences synchronized across desktop and web (protocol >= 15). */
   preferences?: DesiredPreferencesConfig
+  /** Personal schedule enablement policy (protocol >= 16). */
+  schedule?: DesiredSchedulePolicy
 }
 
 const PROVIDER_KEY = /^[a-z][a-z0-9-]{0,62}$/
@@ -627,10 +637,32 @@ function parseAgentRuntime(value: unknown, path: string): AgentRuntimePolicy {
 
 function parseCua(value: unknown, path: string): CuaPolicy {
   const raw = record(value, path)
-  onlyKeys(raw, path, ['disabled'])
+  onlyKeys(raw, path, ['disabled', 'mode'])
   const out: CuaPolicy = {}
   const disabled = optionalBoolean(raw['disabled'], path + '.disabled')
   if (disabled !== undefined) out.disabled = disabled
+  if (raw['mode'] !== undefined) {
+    const mode = string(raw['mode'], path + '.mode')
+    if (!(CUA_MODES as readonly string[]).includes(mode)) {
+      fail(path + '.mode', 'must be one of ' + CUA_MODES.join(', '))
+    }
+    if (disabled === true && mode !== 'disabled') {
+      fail(path + '.mode', 'cannot enable CUA when disabled is true')
+    }
+    if (disabled === false && mode === 'disabled') {
+      fail(path + '.mode', 'cannot set disabled to false when mode is disabled')
+    }
+    out.mode = mode as CuaMode
+  }
+  return out
+}
+
+function parseSchedulePolicy(value: unknown, path: string): DesiredSchedulePolicy {
+  const raw = record(value, path)
+  onlyKeys(raw, path, ['personalEnabled'])
+  const out: DesiredSchedulePolicy = {}
+  const personalEnabled = optionalBoolean(raw['personalEnabled'], path + '.personalEnabled')
+  if (personalEnabled !== undefined) out.personalEnabled = personalEnabled
   return out
 }
 
@@ -991,7 +1023,7 @@ function parsePreferences(value: unknown, path: string): DesiredPreferencesConfi
 function parse(value: unknown): DesiredState {
   const doc = record(value, '$')
   onlyKeys(doc, '$', ['schema', 'version', 'revision', 'issuedAt', 'expiresAt', 'organization', 'source', 'models',
-    'credentials', 'plugins', 'skills', 'mcp', 'mcpPolicy', 'tools', 'security', 'updates', 'offline', 'wipe', 'allowPersonal', 'branding', 'agentRuntime', 'cua', 'knowledge', 'telemetry', 'preferences'])
+    'credentials', 'plugins', 'skills', 'mcp', 'mcpPolicy', 'tools', 'security', 'updates', 'offline', 'wipe', 'allowPersonal', 'branding', 'agentRuntime', 'cua', 'knowledge', 'telemetry', 'preferences', 'schedule'])
   if (doc['schema'] !== DESIRED_STATE_SCHEMA) fail('$.schema', 'must be ' + DESIRED_STATE_SCHEMA)
   if (doc['version'] !== DESIRED_STATE_VERSION) fail('$.version', 'unsupported version; update DSMatrix')
   const organization = record(doc['organization'], '$.organization')
@@ -1207,6 +1239,9 @@ function parse(value: unknown): DesiredState {
   }
   if (doc['preferences'] !== undefined) {
     state.preferences = parsePreferences(doc['preferences'], '$.preferences')
+  }
+  if (doc['schedule'] !== undefined) {
+    state.schedule = parseSchedulePolicy(doc['schedule'], '$.schedule')
   }
   return state
 }

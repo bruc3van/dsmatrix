@@ -86,6 +86,7 @@
     "check:upstream-cordis-seams": "node scripts/check-upstream-cordis-seams.mjs",
     "check:automation-server": "node scripts/check-automation-server.mjs",
     "check:web-platform": "node scripts/check-web-platform.mjs",
+    "check:phase3-autonomous": "node scripts/check-phase3-autonomous.mjs",
     "check:runner": "node scripts/check-runner.mjs"
   },
   "devDependencies": {

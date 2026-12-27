@@ -1,11 +1,12 @@
 import {
-  api, errorMessage, eventChannelLabel, eventSeverityMeta, guardDownload, isApiError, runStatusMeta, triggerKindLabel, verifiedDownload,
+  api, approvalKindLabel, approvalStatusMeta, errorMessage, eventChannelLabel, eventSeverityMeta, guardDownload, isApiError, runStatusMeta, triggerKindLabel, verifiedDownload,
 } from './api.ts'
 import { t, tf } from './i18n.ts'
 import {
-  absolute, badge, busy, button, confirmAction, empty, h, pageHead, panel, readOnlyBanner, relative, segmentedControl, select, table, toast,
+  absolute, badge, busy, button, confirmAction, empty, h, pageHead, panel, readOnlyBanner, relative, segmentedControl, select, table, timestamp, toast,
 } from './ui.ts'
 import type {
+  ConsoleApprovalRecord,
   ConsoleContext,
   RunnerRecord,
   ScheduledJobRecord,
@@ -82,7 +83,10 @@ export async function renderList(ctx: ConsoleContext): Promise<void> {
   const statusOptions: Array<[string, string]> = [
     ['', t('全部状态')],
     ['queued', t('排队中')],
+    ['leased', t('已领取')],
     ['running', t('执行中')],
+    ['awaiting_approval', t('待审批')],
+    ['awaiting_takeover', t('待接管')],
     ['succeeded', t('成功')],
     ['failed', t('失败')],
     ['timed_out', t('超时')],
@@ -108,8 +112,8 @@ export async function renderList(ctx: ConsoleContext): Promise<void> {
           h('div', { class: 'cell-title' }, row.jobName ?? t('手动运行')),
           h('div', { class: 'cell-sub' }, triggerKindLabel(row.trigger_kind))),
       },
-      { label: t('服务账号'), cell: (row) => row.userName ?? row.user_id },
-      { label: t('执行节点'), cell: (row) => row.runnerName ?? '—' },
+      { label: t('执行身份'), cell: (row) => row.userName ?? row.user_id },
+      { label: t('执行节点'), cell: (row) => row.deviceName ?? row.runnerName ?? row.device_id ?? row.target_device_id ?? '—' },
       { label: t('状态'), cell: (row) => formatRunStatusBadge(row) },
       { label: t('开始时间'), cell: (row) => row.started_at ? relative(row.started_at) : relative(row.queued_at) },
       { label: t('耗时'), cell: (row) => h('span', { class: 'num' }, formatDuration(row.started_at, row.finished_at)) },
@@ -157,6 +161,7 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
   if (ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) return
 
   const { run, artifacts } = detail
+  const runApprovals = Array.isArray(detail.approvals) ? detail.approvals : []
   let currentEvents: TaskRunEventRecord[] = detail.events
   let channelFilter = 'all'
   let loadSeq = 0
@@ -257,8 +262,8 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
       h('dt', {}, t('状态')), h('dd', {}, formatRunStatusBadge(run)),
       h('dt', {}, t('所属任务')), h('dd', {}, run.jobName ?? t('手动运行')),
       h('dt', {}, t('触发方式')), h('dd', {}, triggerKindLabel(run.trigger_kind)),
-      h('dt', {}, t('服务账号')), h('dd', {}, run.userName ?? run.user_id),
-      h('dt', {}, t('执行节点')), h('dd', {}, run.runnerName ?? '—'),
+      h('dt', {}, t('执行身份')), h('dd', {}, run.userName ?? run.user_id),
+      h('dt', {}, t('执行节点')), h('dd', {}, run.deviceName ?? run.runnerName ?? run.device_id ?? run.target_device_id ?? '—'),
       h('dt', {}, t('会话 ID')), h('dd', { class: 'mono' }, run.dsh_session_id ?? '—'),
       h('dt', {}, t('退出码 / 信号')), h('dd', { class: 'mono' }, `${run.exit_code ?? '—'} / ${run.exit_signal ?? '—'}`),
       h('dt', {}, t('超时 / 取消')), h('dd', {}, `${run.timedOut ? t('是') : t('否')} / ${run.cancelled ? t('是') : t('否')}`),
@@ -294,6 +299,17 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
     { emptyState: empty({ iconName: 'file', title: t('暂无交付产物') }) },
   )
 
+  const approvalsTable = table<ConsoleApprovalRecord>(
+    [
+      { label: t('类型'), cell: (a) => badge(approvalKindLabel(a.kind), a.kind === 'desktop_takeover' ? 'warn' : 'plain') },
+      { label: t('工具 / 原因'), cell: (a) => h('div', {}, a.toolName ? h('div', { class: 'mono' }, a.toolName) : null, h('div', { class: 'cell-sub' }, a.reason)) },
+      { label: t('状态'), cell: (a) => { const m = approvalStatusMeta(a.status); return badge(m.label, m.tone) } },
+      { label: t('发起时间'), cell: (a) => timestamp(a.createdAt) },
+    ],
+    runApprovals,
+    { emptyState: empty({ iconName: 'shield', title: t('暂无关联审批记录') }) },
+  )
+
   ctx.render(
     [{ label: t('运行记录'), href: '#/runs' }, { label: run.id }],
     [
@@ -306,6 +322,7 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
       }),
       kpis,
       summaryPanel,
+      ...(runApprovals.length > 0 ? [panel({ title: t('关联审批与接管'), body: approvalsTable, flush: true })] : []),
       panel({ title: t('交付产物'), body: artifactsTable, flush: true }),
       panel({ title: t('运行事件'), actions: [filterHost], body: eventsHost, flush: true }),
     ],

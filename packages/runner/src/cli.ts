@@ -247,6 +247,7 @@ async function main(): Promise<void> {
     const onSig = (): void => ac.abort()
     process.once('SIGINT', onSig)
     process.once('SIGTERM', onSig)
+    const virtualDesktop = flags.get('virtual-desktop') === true || process.env['DSMATRIX_VIRTUAL_DESKTOP'] === '1'
     const res = await runWebHost({
       session,
       dataDir,
@@ -256,6 +257,7 @@ async function main(): Promise<void> {
       publicUrl,
       trustedHosts,
       webManaged,
+      virtualDesktop,
       workspaceId,
       ticketSecret,
       ...(personalScheduleEnabled !== undefined ? { personalScheduleEnabled } : {}),

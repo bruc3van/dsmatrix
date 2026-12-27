@@ -121,6 +121,7 @@ const PATHS: Record<string, readonly string[]> = {
   clock: ['M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z', 'M12 6v6l4 2'],
   terminal: ['m4 17 6-6-6-6', 'M12 19h8'],
   play: ['m6 4 14 8-14 8V4z'],
+  message: ['M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z'],
 }
 
 export function icon(name: string): SVGSVGElement {

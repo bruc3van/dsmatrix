@@ -22,6 +22,8 @@ export function resolveResourceDirs(): {
   readonly workbenchPluginEntry: string | undefined
   readonly knowledgePluginDir: string
   readonly knowledgePluginEntry: string | undefined
+  readonly enterpriseHostPluginDir: string
+  readonly enterpriseHostPluginEntry: string | undefined
   readonly iconsDir: string
   readonly bundledMarketDir: string | undefined
   readonly bundledOverlayFile: string | undefined
@@ -51,6 +53,16 @@ export function resolveResourceDirs(): {
   const knowledgeEntryCandidate = join(knowledgePluginDir, 'lib', 'index.js')
   const knowledgePluginEntry = existsSync(knowledgeEntryCandidate) ? knowledgeEntryCandidate : undefined
 
+  const packagedEnterpriseHost = join(resourcesDir, 'enterprise-host-plugin')
+  const devEnterpriseHost = join(process.cwd(), '.build', 'enterprise-host-plugin')
+  const enterpriseHostPluginDir = existsSync(join(packagedEnterpriseHost, 'package.json'))
+    ? packagedEnterpriseHost
+    : !packaged && existsSync(join(devEnterpriseHost, 'package.json'))
+      ? devEnterpriseHost
+      : packagedEnterpriseHost
+  const enterpriseHostEntryCandidate = join(enterpriseHostPluginDir, 'lib', 'index.js')
+  const enterpriseHostPluginEntry = existsSync(enterpriseHostEntryCandidate) ? enterpriseHostEntryCandidate : undefined
+
   const packagedIcons = join(resourcesDir, 'pro-icons')
   const devIcons = join(process.cwd(), 'resources')
   const iconsDir = existsSync(packagedIcons) || packaged ? packagedIcons : devIcons
@@ -77,7 +89,7 @@ export function resolveResourceDirs(): {
       ? devOverlay
       : undefined
 
-  return { resourcesDir, workbenchPluginDir, workbenchPluginEntry, knowledgePluginDir, knowledgePluginEntry, iconsDir, bundledMarketDir, bundledOverlayFile }
+  return { resourcesDir, workbenchPluginDir, workbenchPluginEntry, knowledgePluginDir, knowledgePluginEntry, enterpriseHostPluginDir, enterpriseHostPluginEntry, iconsDir, bundledMarketDir, bundledOverlayFile }
 }
 
 export function readPackageVersion(): string {

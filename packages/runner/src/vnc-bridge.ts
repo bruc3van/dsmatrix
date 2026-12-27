@@ -1,0 +1,439 @@
+/**
+ * Authenticated WebSocket-to-RFB TCP bridge for Phase 3 virtual desktop containers.
+ *
+ * - Listens on concrete `${bindHost}:${vncPort}` (reachable through Docker port mapping).
+ * - Verifies `x-dsmatrix-vnc-ticket` HMAC-SHA256 signed with `DSMATRIX_WEB_TICKET_SECRET`
+ *   and bound to `{ tenantId, workspaceId, approvalId, exp }` before upgrading.
+ * - Connects to loopback `127.0.0.1:5900` (`x11vnc -localhost -passwdfile <0o600>`) and
+ *   transparently satisfies RFB 3.8 SecurityType=2 (VNCAuth DES challenge) using a
+ *   self-contained bit-reversed DES implementation, while exposing SecurityType=1 (None)
+ *   to the already-authenticated server tunnel.
+ * @module @dsmatrix/runner/vnc-bridge
+ */
+
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
+import http, { type IncomingMessage } from 'node:http'
+import net from 'node:net'
+import type { Duplex } from 'node:stream'
+
+const WS_MAGIC = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+export const VNC_TICKET_HEADER = 'x-dsmatrix-vnc-ticket'
+
+// Standard DES tables for RFB VNCAuth (16-byte challenge encrypted in two 8-byte ECB blocks).
+const IP = [58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4, 62, 54, 46, 38, 30, 22, 14, 6, 64, 56, 48, 40, 32, 24, 16, 8, 57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19, 11, 3, 61, 53, 45, 37, 29, 21, 13, 5, 63, 55, 47, 39, 31, 23, 15, 7]
+const FP = [40, 8, 48, 16, 56, 24, 64, 32, 39, 7, 47, 15, 55, 23, 63, 31, 38, 6, 46, 14, 54, 22, 62, 30, 37, 5, 45, 13, 53, 21, 61, 29, 36, 4, 44, 12, 52, 20, 60, 28, 35, 3, 43, 11, 51, 19, 59, 27, 34, 2, 42, 10, 50, 18, 58, 26, 33, 1, 41, 9, 49, 17, 57, 25]
+const E_TAB = [32, 1, 2, 3, 4, 5, 4, 5, 6, 7, 8, 9, 8, 9, 10, 11, 12, 13, 12, 13, 14, 15, 16, 17, 16, 17, 18, 19, 20, 21, 20, 21, 22, 23, 24, 25, 24, 25, 26, 27, 28, 29, 28, 29, 30, 31, 32, 1]
+const P_TAB = [16, 7, 20, 21, 29, 12, 28, 17, 1, 15, 23, 26, 5, 18, 31, 10, 2, 8, 24, 14, 32, 27, 3, 9, 19, 13, 30, 6, 22, 11, 4, 25]
+const PC1 = [57, 49, 41, 33, 25, 17, 9, 1, 58, 50, 42, 34, 26, 18, 10, 2, 59, 51, 43, 35, 27, 19, 11, 3, 60, 52, 44, 36, 63, 55, 47, 39, 31, 23, 15, 7, 62, 54, 46, 38, 30, 22, 14, 6, 61, 53, 45, 37, 29, 21, 13, 5, 28, 20, 12, 4]
+const PC2 = [14, 17, 11, 24, 1, 5, 3, 28, 15, 6, 21, 10, 23, 19, 12, 4, 26, 8, 16, 7, 27, 20, 13, 2, 41, 52, 31, 37, 47, 55, 30, 40, 51, 45, 33, 48, 44, 49, 39, 56, 34, 53, 46, 42, 50, 36, 29, 32]
+const SHIFTS = [1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1]
+const SBOX: readonly (readonly number[])[] = [
+  [14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7, 0, 15, 7, 4, 14, 2, 13, 1, 10, 6, 12, 11, 9, 5, 3, 8, 4, 1, 14, 8, 13, 6, 2, 11, 15, 12, 9, 7, 3, 10, 5, 0, 15, 12, 8, 2, 4, 9, 1, 7, 5, 11, 3, 14, 10, 0, 6, 13],
+  [15, 1, 8, 14, 6, 11, 3, 4, 9, 7, 2, 13, 12, 0, 5, 10, 3, 13, 4, 7, 15, 2, 8, 14, 12, 0, 1, 10, 6, 9, 11, 5, 0, 14, 7, 11, 10, 4, 13, 1, 5, 8, 12, 6, 9, 3, 2, 15, 13, 8, 10, 1, 3, 15, 4, 2, 11, 6, 7, 12, 0, 5, 14, 9],
+  [10, 0, 9, 14, 6, 3, 15, 5, 1, 13, 12, 7, 11, 4, 2, 8, 13, 7, 0, 9, 3, 4, 6, 10, 2, 8, 5, 14, 12, 11, 15, 1, 13, 6, 4, 9, 8, 15, 3, 0, 11, 1, 2, 12, 5, 10, 14, 7, 1, 10, 13, 0, 6, 9, 8, 7, 4, 15, 14, 3, 11, 5, 2, 12],
+  [7, 13, 14, 3, 0, 6, 9, 10, 1, 2, 8, 5, 11, 12, 4, 15, 13, 8, 11, 5, 6, 15, 0, 3, 4, 7, 2, 12, 1, 10, 14, 9, 10, 6, 9, 0, 12, 11, 7, 13, 15, 1, 3, 14, 5, 2, 8, 4, 3, 15, 0, 6, 10, 1, 13, 8, 9, 4, 5, 11, 12, 7, 2, 14],
+  [2, 12, 4, 1, 7, 10, 11, 6, 8, 5, 3, 15, 13, 0, 14, 9, 14, 11, 2, 12, 4, 7, 13, 1, 5, 0, 15, 10, 3, 9, 8, 6, 4, 2, 1, 11, 10, 13, 7, 8, 15, 9, 12, 5, 6, 3, 0, 14, 11, 8, 12, 7, 1, 14, 2, 13, 6, 15, 0, 9, 10, 4, 5, 3],
+  [12, 1, 10, 15, 9, 2, 6, 8, 0, 13, 3, 4, 14, 7, 5, 11, 10, 15, 4, 2, 7, 12, 9, 5, 6, 1, 13, 14, 0, 11, 3, 8, 9, 14, 15, 5, 2, 8, 12, 3, 7, 0, 4, 10, 1, 13, 11, 6, 4, 3, 2, 12, 9, 5, 15, 10, 11, 14, 1, 7, 6, 0, 8, 13],
+  [4, 11, 2, 14, 15, 0, 8, 13, 3, 12, 9, 7, 5, 10, 6, 1, 13, 0, 11, 7, 4, 9, 1, 10, 14, 3, 5, 12, 2, 15, 8, 6, 1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2, 6, 11, 13, 8, 1, 4, 10, 7, 9, 5, 0, 15, 14, 2, 3, 12],
+  [13, 2, 8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7, 1, 15, 13, 8, 10, 3, 7, 4, 12, 5, 6, 11, 0, 14, 9, 2, 7, 11, 4, 1, 9, 12, 14, 2, 0, 6, 10, 13, 15, 3, 5, 8, 2, 1, 14, 7, 4, 10, 8, 13, 15, 12, 9, 0, 3, 5, 6, 11],
+]
+
+function permuteBits(src: Uint8Array, table: readonly number[]): Uint8Array {
+  const out = new Uint8Array(table.length)
+  for (let i = 0; i < table.length; i += 1) {
+    out[i] = src[(table[i] ?? 1) - 1] ?? 0
+  }
+  return out
+}
+
+function bytesToBits(bytes: Uint8Array): Uint8Array {
+  const bits = new Uint8Array(bytes.length * 8)
+  for (let i = 0; i < bytes.length; i += 1) {
+    const b = bytes[i] ?? 0
+    for (let j = 0; j < 8; j += 1) bits[i * 8 + j] = (b >> (7 - j)) & 1
+  }
+  return bits
+}
+
+function bitsToBytes(bits: Uint8Array): Uint8Array {
+  const bytes = new Uint8Array(bits.length / 8)
+  for (let i = 0; i < bytes.length; i += 1) {
+    let v = 0
+    for (let j = 0; j < 8; j += 1) v = (v << 1) | (bits[i * 8 + j] ?? 0)
+    bytes[i] = v
+  }
+  return bytes
+}
+
+function reverseByteBits(b: number): number {
+  let r = 0
+  for (let i = 0; i < 8; i += 1) r = (r << 1) | ((b >> i) & 1)
+  return r
+}
+
+function generateDesSubkeys(password: string): Uint8Array[] {
+  const raw = Buffer.alloc(8, 0)
+  Buffer.from(password, 'utf8').copy(raw, 0, 0, 8)
+  for (let i = 0; i < 8; i += 1) raw[i] = reverseByteBits(raw[i] ?? 0)
+  const keyBits = permuteBits(bytesToBits(raw), PC1)
+  let c = keyBits.slice(0, 28)
+  let d = keyBits.slice(28, 56)
+  const subkeys: Uint8Array[] = []
+  for (let r = 0; r < 16; r += 1) {
+    const s = SHIFTS[r] ?? 1
+    const nc = new Uint8Array(28)
+    const nd = new Uint8Array(28)
+    nc.set(c.subarray(s), 0); nc.set(c.subarray(0, s), 28 - s)
+    nd.set(d.subarray(s), 0); nd.set(d.subarray(0, s), 28 - s)
+    c = nc; d = nd
+    const cd = new Uint8Array(56)
+    cd.set(c, 0); cd.set(d, 28)
+    subkeys.push(permuteBits(cd, PC2))
+  }
+  return subkeys
+}
+
+function desEncryptBlock(block8: Uint8Array, subkeys: readonly Uint8Array[]): Uint8Array {
+  const permuted = permuteBits(bytesToBits(block8), IP)
+  let l = permuted.slice(0, 32)
+  let r = permuted.slice(32, 64)
+  for (let round = 0; round < 16; round += 1) {
+    const exp = permuteBits(r, E_TAB)
+    const sk = subkeys[round] as Uint8Array
+    const x = new Uint8Array(48)
+    for (let i = 0; i < 48; i += 1) x[i] = (exp[i] ?? 0) ^ (sk[i] ?? 0)
+    const sOut = new Uint8Array(32)
+    for (let box = 0; box < 8; box += 1) {
+      const off = box * 6
+      const row = ((x[off] ?? 0) << 1) | (x[off + 5] ?? 0)
+      const col = ((x[off + 1] ?? 0) << 3) | ((x[off + 2] ?? 0) << 2) | ((x[off + 3] ?? 0) << 1) | (x[off + 4] ?? 0)
+      const val = SBOX[box]?.[row * 16 + col] ?? 0
+      for (let b = 0; b < 4; b += 1) sOut[box * 4 + b] = (val >> (3 - b)) & 1
+    }
+    const pOut = permuteBits(sOut, P_TAB)
+    const nextR = new Uint8Array(32)
+    for (let i = 0; i < 32; i += 1) nextR[i] = (l[i] ?? 0) ^ (pOut[i] ?? 0)
+    l = r
+    r = nextR
+  }
+  const combined = new Uint8Array(64)
+  combined.set(r, 0); combined.set(l, 32)
+  return bitsToBytes(permuteBits(combined, FP))
+}
+
+export function encryptVncAuthChallenge(challenge16: Buffer, password: string): Buffer {
+  const subkeys = generateDesSubkeys(password)
+  const out = Buffer.alloc(16)
+  out.set(desEncryptBlock(challenge16.subarray(0, 8), subkeys), 0)
+  out.set(desEncryptBlock(challenge16.subarray(8, 16), subkeys), 8)
+  return out
+}
+
+function verifyUpstreamVncTicket(
+  ticketHeader: string | undefined,
+  secret: string,
+  expectedTenantId: string,
+  expectedWorkspaceId: string,
+  now = Date.now(),
+): boolean {
+  if (typeof ticketHeader !== 'string' || ticketHeader === '') return false
+  const dot = ticketHeader.indexOf('.')
+  if (dot <= 0 || dot >= ticketHeader.length - 1) return false
+  const encoded = ticketHeader.slice(0, dot)
+  const sig = ticketHeader.slice(dot + 1)
+  const expected = createHmac('sha256', secret).update(encoded).digest('base64url')
+  const a = Buffer.from(sig, 'utf8')
+  const b = Buffer.from(expected, 'utf8')
+  if (a.byteLength !== b.byteLength || !timingSafeEqual(a, b)) return false
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'))
+  } catch {
+    return false
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false
+  const rec = parsed as Record<string, unknown>
+  return rec['v'] === 1
+    && rec['tenantId'] === expectedTenantId
+    && rec['workspaceId'] === expectedWorkspaceId
+    && typeof rec['exp'] === 'number'
+    && rec['exp'] > now
+}
+
+function encodeWsBinaryFrame(payload: Buffer): Buffer {
+  const len = payload.byteLength
+  if (len < 126) {
+    const hdr = Buffer.alloc(2)
+    hdr[0] = 0x82
+    hdr[1] = len
+    return Buffer.concat([hdr, payload])
+  }
+  if (len < 65536) {
+    const hdr = Buffer.alloc(4)
+    hdr[0] = 0x82
+    hdr[1] = 126
+    hdr.writeUInt16BE(len, 2)
+    return Buffer.concat([hdr, payload])
+  }
+  const hdr = Buffer.alloc(10)
+  hdr[0] = 0x82
+  hdr[1] = 127
+  hdr.writeBigUInt64BE(BigInt(len), 2)
+  return Buffer.concat([hdr, payload])
+}
+
+export interface VncBridgeHandle {
+  readonly port: number
+  close(): Promise<void>
+}
+
+export interface StartVncBridgeOptions {
+  readonly bindHost: string
+  readonly port: number
+  readonly ticketSecret: string
+  readonly expectedTenantId: string
+  readonly expectedWorkspaceId: string
+  readonly vncHost?: string
+  readonly vncPort?: number
+  readonly getVncPassword: () => string | undefined
+}
+
+export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions): Promise<VncBridgeHandle> {
+  const vncHost = options.vncHost ?? '127.0.0.1'
+  const vncPort = options.vncPort ?? 5900
+  const activeSockets = new Set<Duplex>()
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(426, { 'content-type': 'text/plain' })
+    res.end('Upgrade Required')
+  })
+
+  server.on('upgrade', (req: IncomingMessage, clientSocket: Duplex, head: Buffer) => {
+    const rawTicket = Array.isArray(req.headers[VNC_TICKET_HEADER])
+      ? req.headers[VNC_TICKET_HEADER][0]
+      : req.headers[VNC_TICKET_HEADER]
+    const wsKey = typeof req.headers['sec-websocket-key'] === 'string' ? req.headers['sec-websocket-key'].trim() : ''
+    const password = options.getVncPassword()
+    if (
+      wsKey === ''
+      || password === undefined
+      || !verifyUpstreamVncTicket(rawTicket, options.ticketSecret, options.expectedTenantId, options.expectedWorkspaceId)
+    ) {
+      clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+      clientSocket.destroy()
+      return
+    }
+    const acceptKey = createHash('sha1').update(wsKey + WS_MAGIC).digest('base64')
+    clientSocket.write(
+      'HTTP/1.1 101 Switching Protocols\r\n'
+      + 'Upgrade: websocket\r\n'
+      + 'Connection: Upgrade\r\n'
+      + `Sec-WebSocket-Accept: ${acceptKey}\r\n\r\n`,
+    )
+    activeSockets.add(clientSocket)
+
+    const tcpSocket = net.connect(vncPort, vncHost)
+    const cleanup = (): void => {
+      activeSockets.delete(clientSocket)
+      if (!clientSocket.destroyed) clientSocket.destroy()
+      if (!tcpSocket.destroyed) tcpSocket.destroy()
+    }
+    clientSocket.once('close', cleanup)
+    clientSocket.once('error', cleanup)
+    tcpSocket.once('close', cleanup)
+    tcpSocket.once('error', cleanup)
+
+    // RFB 3.8 server-side proxy state: satisfy VNCAuth (type 2) with x11vnc while presenting None (type 1) to client.
+    let rfbStage: 'srv-ver' | 'srv-sec-types' | 'srv-challenge' | 'srv-sec-result' | 'passthrough' = 'srv-ver'
+    let tcpBuf = Buffer.alloc(0)
+    let clientStage: 'cli-ver' | 'cli-sec-choice' | 'passthrough' = 'cli-ver'
+    let clientRawBuf = Buffer.alloc(0)
+    let wsFrameBuf = head.byteLength > 0 ? Buffer.from(head) : Buffer.alloc(0)
+    let pendingClientAfterAuth: Buffer[] = []
+
+    const sendToClient = (payload: Buffer): void => {
+      if (!clientSocket.destroyed) clientSocket.write(encodeWsBinaryFrame(payload))
+    }
+
+    const flushTcpRfb = (): void => {
+      while (rfbStage !== 'passthrough') {
+        if (rfbStage === 'srv-ver') {
+          if (tcpBuf.byteLength < 12) return
+          const ver = tcpBuf.subarray(0, 12)
+          tcpBuf = tcpBuf.subarray(12)
+          sendToClient(ver)
+          tcpSocket.write('RFB 003.008\n')
+          rfbStage = 'srv-sec-types'
+        } else if (rfbStage === 'srv-sec-types') {
+          if (tcpBuf.byteLength < 1) return
+          const count = tcpBuf[0] ?? 0
+          if (count === 0) {
+            cleanup()
+            return
+          }
+          if (tcpBuf.byteLength < 1 + count) return
+          const types = tcpBuf.subarray(1, 1 + count)
+          tcpBuf = tcpBuf.subarray(1 + count)
+          if (types.includes(2)) {
+            tcpSocket.write(Buffer.from([2]))
+            rfbStage = 'srv-challenge'
+          } else if (types.includes(1)) {
+            tcpSocket.write(Buffer.from([1]))
+            rfbStage = 'srv-sec-result'
+          } else {
+            cleanup()
+            return
+          }
+        } else if (rfbStage === 'srv-challenge') {
+          if (tcpBuf.byteLength < 16) return
+          const challenge = tcpBuf.subarray(0, 16)
+          tcpBuf = tcpBuf.subarray(16)
+          tcpSocket.write(encryptVncAuthChallenge(challenge, password))
+          rfbStage = 'srv-sec-result'
+        } else if (rfbStage === 'srv-sec-result') {
+          if (tcpBuf.byteLength < 4) return
+          const res = tcpBuf.subarray(0, 4)
+          tcpBuf = tcpBuf.subarray(4)
+          if (res.readUInt32BE(0) !== 0) {
+            cleanup()
+            return
+          }
+          rfbStage = 'passthrough'
+          // Advertise SecurityType=1 (None) to authenticated browser RFB client.
+          sendToClient(Buffer.from([1, 1]))
+          if (tcpBuf.byteLength > 0) {
+            sendToClient(tcpBuf)
+            tcpBuf = Buffer.alloc(0)
+          }
+          if (clientStage === 'passthrough' && pendingClientAfterAuth.length > 0) {
+            for (const item of pendingClientAfterAuth) tcpSocket.write(item)
+            pendingClientAfterAuth = []
+          }
+        }
+      }
+    }
+
+    tcpSocket.on('data', (chunk: Buffer) => {
+      if (rfbStage === 'passthrough') {
+        sendToClient(chunk)
+        return
+      }
+      tcpBuf = Buffer.concat([tcpBuf, chunk])
+      flushTcpRfb()
+    })
+
+    const handleClientRfbPayload = (payload: Buffer): void => {
+      if (clientStage === 'passthrough') {
+        if (rfbStage === 'passthrough') tcpSocket.write(payload)
+        else pendingClientAfterAuth.push(payload)
+        return
+      }
+      clientRawBuf = Buffer.concat([clientRawBuf, payload])
+      while (clientStage !== 'passthrough') {
+        if (clientStage === 'cli-ver') {
+          if (clientRawBuf.byteLength < 12) return
+          clientRawBuf = clientRawBuf.subarray(12)
+          clientStage = 'cli-sec-choice'
+        } else if (clientStage === 'cli-sec-choice') {
+          if (clientRawBuf.byteLength < 1) return
+          const chosen = clientRawBuf[0] ?? 0
+          clientRawBuf = clientRawBuf.subarray(1)
+          if (chosen !== 1) {
+            cleanup()
+            return
+          }
+          // Reply SecurityResult OK (0) to client; next byte is ClientInit which goes straight to x11vnc.
+          sendToClient(Buffer.alloc(4, 0))
+          clientStage = 'passthrough'
+          if (clientRawBuf.byteLength > 0) {
+            if (rfbStage === 'passthrough') tcpSocket.write(clientRawBuf)
+            else pendingClientAfterAuth.push(clientRawBuf)
+            clientRawBuf = Buffer.alloc(0)
+          }
+        }
+      }
+    }
+
+    const processWsFrames = (): void => {
+      while (wsFrameBuf.byteLength >= 2) {
+        const b0 = wsFrameBuf[0] ?? 0
+        const b1 = wsFrameBuf[1] ?? 0
+        const opcode = b0 & 0x0f
+        const masked = (b1 & 0x80) !== 0
+        let payloadLen = b1 & 0x7f
+        let offset = 2
+        if (payloadLen === 126) {
+          if (wsFrameBuf.byteLength < 4) return
+          payloadLen = wsFrameBuf.readUInt16BE(2)
+          offset = 4
+        } else if (payloadLen === 127) {
+          if (wsFrameBuf.byteLength < 10) return
+          const big = wsFrameBuf.readBigUInt64BE(2)
+          if (big > 16_777_216n) {
+            cleanup()
+            return
+          }
+          payloadLen = Number(big)
+          offset = 10
+        }
+        const maskLen = masked ? 4 : 0
+        if (wsFrameBuf.byteLength < offset + maskLen + payloadLen) return
+        const mask = masked ? wsFrameBuf.subarray(offset, offset + 4) : undefined
+        const data = Buffer.from(wsFrameBuf.subarray(offset + maskLen, offset + maskLen + payloadLen))
+        wsFrameBuf = wsFrameBuf.subarray(offset + maskLen + payloadLen)
+        if (mask !== undefined) {
+          for (let i = 0; i < data.byteLength; i += 1) {
+            data[i] = (data[i] ?? 0) ^ (mask[i % 4] ?? 0)
+          }
+        }
+        if (opcode === 0x8) {
+          cleanup()
+          return
+        }
+        if (opcode === 0x9) {
+          const pong = Buffer.alloc(2 + data.byteLength)
+          pong[0] = 0x8a
+          pong[1] = data.byteLength & 0x7f
+          data.copy(pong, 2)
+          if (!clientSocket.destroyed) clientSocket.write(pong)
+          continue
+        }
+        if (opcode === 0x1 || opcode === 0x2 || opcode === 0x0) {
+          handleClientRfbPayload(data)
+        }
+      }
+    }
+
+    clientSocket.on('data', (chunk: Buffer) => {
+      wsFrameBuf = Buffer.concat([wsFrameBuf, chunk])
+      processWsFrames()
+    })
+    if (wsFrameBuf.byteLength > 0) processWsFrames()
+  })
+
+  const boundPort = await new Promise<number>((resolvePort, rejectPort) => {
+    server.once('error', rejectPort)
+    server.listen(options.port, options.bindHost, () => {
+      const addr = server.address()
+      if (addr === null || typeof addr === 'string') {
+        rejectPort(new Error('unexpected VNC bridge address'))
+        return
+      }
+      resolvePort(addr.port)
+    })
+  })
+
+  return {
+    port: boundPort,
+    async close(): Promise<void> {
+      for (const s of [...activeSockets]) {
+        if (!s.destroyed) s.destroy()
+      }
+      activeSockets.clear()
+      await new Promise<void>((resolveClose) => {
+        server.close(() => resolveClose())
+        server.closeIdleConnections?.()
+      })
+    },
+  }
+}

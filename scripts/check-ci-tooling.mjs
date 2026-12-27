@@ -780,4 +780,16 @@ assert backfill_del == ['desktop/v2.0.7/aaaaaaaaaaaaaaaa/v207.dmg'], backfill_de
   assert.equal(pyTest.status, 0, `publish-r2-release.py checks failed:\n${pyTest.stdout}\n${pyTest.stderr}`)
 }
 
+// Verify deploy/Dockerfile.virtual-desktop pins cua-driver-rs-v0.28.0, commit SHA, 64-hex tarball SHA256 with unconditional sha256sum -c, and checks `cua-driver --version`.
+{
+  const vdDockerfile = readFileSync(join(ROOT_DIR, 'deploy', 'Dockerfile.virtual-desktop'), 'utf8')
+  assert.ok(vdDockerfile.includes('cua-driver-rs-v0.28.0'), 'Dockerfile.virtual-desktop must pin cua-driver-rs-v0.28.0')
+  assert.ok(vdDockerfile.includes('1b50c02e2d34734f64d2d22f54eb76cc97b4a663'), 'Dockerfile.virtual-desktop must pin commit 1b50c02e2d34734f64d2d22f54eb76cc97b4a663')
+  assert.match(vdDockerfile, /ARG\s+CUA_DRIVER_TARBALL_SHA256=[0-9a-f]{64}\b/u, 'Dockerfile.virtual-desktop must pin a 64-hex CUA_DRIVER_TARBALL_SHA256')
+  assert.ok(vdDockerfile.includes('sha256sum -c'), 'Dockerfile.virtual-desktop must unconditionally verify tarball with sha256sum -c')
+  assert.ok(vdDockerfile.includes('tini'), 'Dockerfile.virtual-desktop must install tini entrypoint')
+  assert.ok(vdDockerfile.includes('cua-driver --version'), 'Dockerfile.virtual-desktop must verify cua-driver --version during build')
+  assert.ok(existsSync(join(ROOT_DIR, 'deploy', 'Dockerfile.virtual-desktop.dockerignore')), 'Dockerfile.virtual-desktop.dockerignore must exist')
+}
+
 console.log('✓ check-ci-tooling passed')

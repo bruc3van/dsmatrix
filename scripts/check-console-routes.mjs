@@ -1,5 +1,5 @@
 /**
- * End-to-end browser route smoke test across all 22 console page modules (`apps/console/src/page-*.ts`):
+ * End-to-end browser route smoke test across all 24 console page modules (`apps/console/src/page-*.ts`):
  * - Seeds realistic tenant fixtures under "迪思矩阵科技有限公司" (department, member, profile, skill,
  *   MCP service, knowledge space) on a real SQLite server with direct gateway enabled.
  * - Traverses every top-level and detail hash route in Chinese (`zh`), verifying headings,
@@ -20,8 +20,8 @@ import { apiJson, captureConsoleFailureArtifacts, launchConsoleWindow } from './
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 
-describe('console full-route browser smoke (22 page modules)', () => {
-  test('renders all 22 console page modules in zh/en, verifies audit chain, theme menu, three-admin matrix, and 401 export redirect', async () => {
+describe('console full-route browser smoke (24 page modules)', () => {
+  test('renders all 24 console page modules in zh/en, verifies audit chain, theme menu, three-admin matrix, and 401 export redirect', async () => {
     const work = mkdtempSync(join(tmpdir(), 'dsmatrix-console-routes-e2e-'))
     let db
     let server
@@ -150,15 +150,62 @@ describe('console full-route browser smoke (22 page modules)', () => {
       assert.equal(trigRes.status, 201)
       const seededRunId = trigRes.json.id
 
-      // Seed a managed workspace and two personal_synced schedules to verify ISO timestamp, owner name, and remote-disable badge/RBAC.
+      // Seed a managed virtual-desktop workspace, physical device, pending takeover approvals, IM binding, and personal_synced schedules.
       const nowMs = Date.now()
       await db.run(
+        `INSERT INTO devices (
+           id, tenant_id, user_id, public_key, platform, arch, client_version, hostname,
+           status, created_at, last_seen_at, device_kind, remote_dispatch_enabled
+         ) VALUES
+           ($1, $2, $3, 'pk-vd', 'linux', 'x64', '2.4.0', 'cloud-vd-01', 'active', $4, $4, 'web_managed', 1),
+           ($5, $2, $3, 'pk-phys', 'darwin', 'arm64', '2.4.0', 'macbook-pro-01', 'active', $4, $4, 'desktop', 1)`,
+        ['dev-vd-demo-01', 'dsmatrix-demo', memberId, nowMs, 'dev-phys-demo-01'],
+      )
+      await db.run(
         `INSERT INTO web_workspaces (
-           id, tenant_id, user_id, device_id, status, volume_ref,
+           id, tenant_id, user_id, device_id, workspace_kind, vnc_internal_endpoint, status, volume_ref,
            disk_quota_bytes, memory_limit_bytes, internal_endpoint,
            last_active_at, started_at, stopped_at, updated_at
-         ) VALUES ($1, $2, $3, NULL, 'sleeping', $4, 5368709120, 2147483648, NULL, $5, $5, $5, $5)`,
-        ['ws-demo-01', 'dsmatrix-demo', memberId, 'dsm-ws-demo-01', nowMs - 60_000],
+         ) VALUES ($1, $2, $3, $4, 'virtual_desktop', 'http://127.0.0.1:6080', 'running', $5, 5368709120, 2147483648, 'http://127.0.0.1:18080', $6, $6, NULL, $6)`,
+        ['ws-demo-01', 'dsmatrix-demo', memberId, 'dev-vd-demo-01', 'dsm-ws-demo-01', nowMs - 60_000],
+      )
+      // Verify schedule targetDeviceId round-trip persistence via admin API.
+      const schedTargetRes = await apiJson(base, adminCookie, 'POST', '/admin/api/schedules', {
+        name: '定向桌面巡检',
+        ownerUserId: svcId,
+        prompt: '检查桌面状态',
+        scheduleKind: 'cron',
+        scheduleExpr: '0 10 * * *',
+        timeZone: 'Asia/Shanghai',
+        targetDeviceId: 'dev-vd-demo-01',
+        permissionMode: 'workspace-write',
+        securityProfile: 'strict',
+        maxConcurrency: 1,
+        timeoutSeconds: 600,
+      })
+      assert.equal(schedTargetRes.status, 201)
+      assert.equal(schedTargetRes.json.target_device_id, 'dev-vd-demo-01', 'schedule save must persist targetDeviceId')
+      const schedListRes = await apiJson(base, adminCookie, 'GET', '/admin/api/schedules')
+      assert.equal(schedListRes.status, 200)
+      assert.equal(
+        schedListRes.json.find((j) => j.id === schedTargetRes.json.id)?.target_device_id,
+        'dev-vd-demo-01',
+        'schedule list must return persisted target_device_id',
+      )
+      await db.run(
+        `INSERT INTO approval_requests (
+           id, tenant_id, run_id, user_id, approver_user_id, device_id, runner_id, kind, tool_name,
+           reason, payload_json, screenshot_sha256, status, created_at, expires_at
+         ) VALUES
+           ($1, $2, $3, $4, $4, $5, NULL, 'desktop_takeover', 'request_human_takeover', '云端虚拟桌面验证码接管', '{}', NULL, 'pending', $6, $7),
+           ($8, $2, $3, $4, $4, $9, NULL, 'desktop_takeover', 'request_human_takeover', '物理桌面本地验证接管', '{}', NULL, 'pending', $6, $7)`,
+        ['apr-vd-demo-01', 'dsmatrix-demo', seededRunId, memberId, 'dev-vd-demo-01', nowMs, nowMs + 300_000, 'apr-phys-demo-01', 'dev-phys-demo-01'],
+      )
+      await db.run(
+        `INSERT INTO im_channel_bindings (
+           id, tenant_id, provider, external_chat_id, target_kind, target_user_id, target_job_id, target_device_id, enabled, created_at, updated_at
+         ) VALUES ($1, $2, 'feishu', 'oc_demo_chat_01', 'web_workspace', $3, NULL, 'dev-vd-demo-01', 1, $4, $4)`,
+        ['imb-demo-01', 'dsmatrix-demo', memberId, nowMs],
       )
       await db.run(
         `INSERT INTO scheduled_jobs (
@@ -310,7 +357,8 @@ describe('console full-route browser smoke (22 page modules)', () => {
       // 11. page-devices.ts
       await navigateAndVerify('#/devices', '设备与分发', async () => {
         await page.locator('.tabs a.active[href="#/devices"]').waitFor()
-        await page.getByText('暂无已接入设备', { exact: true }).waitFor()
+        await page.getByText('cloud-vd-01', { exact: true }).waitFor()
+        await page.getByText('macbook-pro-01', { exact: true }).waitFor()
       })
 
       // 12. page-settings.ts (#/distribution)
@@ -400,6 +448,30 @@ describe('console full-route browser smoke (22 page modules)', () => {
         await wsRow.waitFor()
         const wsText = await wsRow.innerText()
         assert.match(wsText, /\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/u, 'workspace ISO timestamp must render formatted YYYY-MM-DD HH:MM rather than —')
+        assert.ok(wsText.includes('虚拟桌面'), 'virtual_desktop workspace must render 虚拟桌面 badge')
+        // Verify clicking workspace status filter pill updates hash and re-renders list.
+        await page.locator('.filter-pills').getByRole('button', { name: '已休眠', exact: true }).click()
+        await page.getByText('暂无托管工作区', { exact: true }).waitFor()
+        assert.equal(await page.evaluate(() => location.hash), '#/workspaces?status=sleeping')
+        await page.locator('.filter-pills').getByRole('button', { name: '全部', exact: true }).click()
+        await page.locator('tbody tr', { hasText: '李明' }).waitFor()
+      })
+      await navigateAndVerify('#/approvals', '审批与接管', async () => {
+        const vdRow = page.locator('tbody tr', { hasText: '云端虚拟桌面验证码接管' })
+        await vdRow.waitFor()
+        assert.equal(await vdRow.locator('a[href*="/v1/computer-nodes/dev-vd-demo-01/vnc"]').count(), 1, 'virtual desktop takeover must show noVNC link for admin')
+        const physRow = page.locator('tbody tr', { hasText: '物理桌面本地验证接管' })
+        await physRow.waitFor()
+        assert.equal(await physRow.locator('a[href*="/vnc"]').count(), 0, 'physical desktop takeover must never show noVNC link')
+        // Verify clicking approval status filter pill updates hash and re-renders list.
+        await page.locator('.filter-pills').getByRole('button', { name: '已批准', exact: true }).click()
+        await page.getByText('暂无审批与接管记录', { exact: true }).waitFor()
+        assert.equal(await page.evaluate(() => location.hash), '#/approvals?status=approved')
+        await page.locator('.filter-pills').getByRole('button', { name: '待处理', exact: true }).click()
+        await page.locator('tbody tr', { hasText: '云端虚拟桌面验证码接管' }).waitFor()
+      })
+      await navigateAndVerify('#/im-bindings', 'IM 渠道绑定', async () => {
+        await page.getByText('oc_demo_chat_01', { exact: true }).waitFor()
       })
 
       // Mobile nav drawer must close automatically on programmatic route navigation
@@ -451,6 +523,8 @@ describe('console full-route browser smoke (22 page modules)', () => {
         ['#/runners', 'Runners'],
         ['#/schedules', 'Schedules'],
         ['#/runs', 'Task runs'],
+        ['#/approvals', 'Approvals & takeover'],
+        ['#/im-bindings', 'IM channel bindings'],
         ['#/workspaces', 'Managed workspaces'],
         ['#/branding', 'Branding & Customization'],
       ]) {
@@ -487,6 +561,17 @@ describe('console full-route browser smoke (22 page modules)', () => {
         [],
         `console emitted unexpected console.error(s): ${consoleErrors.join('; ')}`,
       )
+
+      // Verify authenticated HTML5 noVNC takeover viewer page renders 200 text/html with zero CSP/page errors.
+      {
+        const vncResp = await page.goto(`${base}/v1/computer-nodes/dev-vd-demo-01/vnc?approvalId=apr-vd-demo-01`, { waitUntil: 'domcontentloaded' })
+        assert.equal(vncResp?.status(), 200, 'noVNC viewer page must return 200 OK for authorized admin')
+        assert.match(String(vncResp?.headers()['content-type'] ?? ''), /^text\/html/u)
+        await page.locator('canvas#vnc-canvas').waitFor()
+        assert.deepEqual(pageErrors, [], `noVNC viewer page emitted pageerror(s): ${pageErrors.map((e) => e.message).join('; ')}`)
+        await page.goto(`${base}/console/#/overview`, { waitUntil: 'domcontentloaded' })
+        await page.locator('.shell').waitFor()
+      }
 
       // Three-admin role matrix across automation pages (sysadmin / secadmin / auditor).
       for (const spec of [
@@ -534,6 +619,15 @@ describe('console full-route browser smoke (22 page modules)', () => {
       await navigateAndVerify('#/workspaces', '托管工作区', async () => {
         await page.getByText('安全保密管理员可查看工作区并在应急处置时强制休眠；唤醒与删除需由系统管理员操作', { exact: true }).waitFor()
       })
+      await navigateAndVerify('#/approvals', '审批与接管', async () => {
+        await page.getByText('安全保密管理员可查看审批记录与脱敏参数；成员业务截屏、人工接管与 noVNC 会话按三员隔离不开放', { exact: true }).waitFor()
+        assert.equal(await page.locator('tbody a[href*="/vnc"]').count(), 0, 'secadmin must see 0 noVNC takeover links on #/approvals')
+        assert.equal(await page.locator('tbody button', { hasText: /恢复执行|批准|拒绝|终止/u }).count(), 0, 'secadmin must see 0 member takeover/decision buttons on #/approvals')
+      })
+      await navigateAndVerify('#/im-bindings', 'IM 渠道绑定', async () => {
+        await page.getByText('仅系统管理员可维护 IM 渠道绑定；当前角色仅支持只读查看', { exact: true }).waitFor()
+        assert.equal(await page.getByRole('button', { name: '新增绑定', exact: true }).count(), 0)
+      })
 
       // auditor: strictly read-only across all automation views.
       await signInRole('auditor@dsmatrix.example')
@@ -551,6 +645,15 @@ describe('console full-route browser smoke (22 page modules)', () => {
       await navigateAndVerify('#/workspaces', '托管工作区', async () => {
         await page.getByText('当前角色仅可只读查看托管工作区；唤醒或删除需由系统管理员操作，应急休眠可由安全保密管理员操作', { exact: true }).waitFor()
       })
+      await navigateAndVerify('#/approvals', '审批与接管', async () => {
+        await page.getByText('审计员仅可只读查看审批与人工接管记录，不能执行审批决定或打开 noVNC 接管会话', { exact: true }).waitFor()
+        assert.equal(await page.locator('tbody button', { hasText: /恢复执行|批准|拒绝|终止/u }).count(), 0, 'auditor must see 0 decision buttons on #/approvals')
+        assert.equal(await page.locator('tbody a[href*="/vnc"]').count(), 0, 'auditor must see 0 noVNC takeover links on #/approvals')
+      })
+      await navigateAndVerify('#/im-bindings', 'IM 渠道绑定', async () => {
+        await page.getByText('仅系统管理员可维护 IM 渠道绑定；当前角色仅支持只读查看', { exact: true }).waitFor()
+        assert.equal(await page.getByRole('button', { name: '新增绑定', exact: true }).count(), 0)
+      })
 
       // sysadmin: full system write permissions on automation pages.
       await signInRole('sysadmin@dsmatrix.example')
@@ -559,6 +662,9 @@ describe('console full-route browser smoke (22 page modules)', () => {
       })
       await navigateAndVerify('#/runners', '执行节点', async () => {
         assert.equal(await page.getByRole('button', { name: '签发注册令牌', exact: true }).count(), 1)
+      })
+      await navigateAndVerify('#/im-bindings', 'IM 渠道绑定', async () => {
+        assert.equal(await page.getByRole('button', { name: '新增绑定', exact: true }).count(), 1)
       })
 
       // Browser-level verification for 401 audit export: invalidating session and clicking Export CSV

@@ -115,7 +115,7 @@ export interface MarketInstallation {
 
 export interface CrossDeviceSessionItem {
   deviceId: string
-  deviceKind?: 'desktop' | 'web_cli' | 'web_managed' | 'headless_runner'
+  deviceKind?: 'desktop' | 'web_cli' | 'web_managed' | 'headless_runner' | 'computer_node'
   deviceName?: string
   deviceHostname?: string
   sessionId?: string
@@ -123,6 +123,95 @@ export interface CrossDeviceSessionItem {
   title: string
   workspaceLabel?: string | null
   updatedAt: number | string
+}
+
+export interface ComputerNodeItem {
+  deviceId: string
+  hostname: string
+  platform: string
+  arch: string
+  deviceKind: 'desktop' | 'web_cli' | 'web_managed' | 'computer_node'
+  workspaceId: string | null
+  workspaceKind: 'web' | 'virtual_desktop' | null
+  vncAvailable: boolean
+  remoteDispatchEnabled: boolean
+  online: boolean
+  lastSeenAt: string
+}
+
+export interface MemberRunArtifactItem {
+  id: string
+  relPath: string
+  sizeBytes: number
+  mimeType: string | null
+  downloadUrl: string
+}
+
+export interface PersonalScheduleItem {
+  id: string
+  name: string
+  prompt?: string
+  scheduleKind?: string
+  schedule_kind?: string
+  scheduleExpr?: string
+  schedule_expr?: string
+  timeZone?: string
+  time_zone?: string
+  enabled?: boolean | number
+  status?: string
+  targetDeviceId?: string | null
+  target_device_id?: string | null
+  sourceKind?: string
+  source_kind?: string
+  nextRunAt?: number | string | null
+  next_run_at?: number | string | null
+}
+
+export interface MemberRunItem {
+  id: string
+  status: string
+  triggerKind?: string
+  trigger_kind?: string
+  prompt: string
+  targetDeviceId?: string | null
+  target_device_id?: string | null
+  deviceId?: string | null
+  device_id?: string | null
+  deviceName?: string | null
+  dshSessionId?: string | null
+  dsh_session_id?: string | null
+  createdAt?: number | string
+  queued_at?: number | string
+  startedAt?: number | string | null
+  started_at?: number | string | null
+  finishedAt?: number | string | null
+  finished_at?: number | string | null
+  errorSummary?: string | null
+  error_summary?: string | null
+  artifacts?: MemberRunArtifactItem[]
+}
+
+export interface ApprovalItem {
+  id: string
+  runId: string | null
+  userId: string
+  approverUserId: string | null
+  deviceId: string | null
+  runnerId: string | null
+  kind: 'tool_approval' | 'user_question' | 'desktop_takeover'
+  toolName: string | null
+  reason: string
+  payload: Record<string, unknown>
+  screenshotSha256: string | null
+  status: 'pending' | 'approved' | 'denied' | 'answered' | 'expired' | 'cancelled'
+  decision: Record<string, unknown> | null
+  decidedBy: string | null
+  createdAt: number | string
+  expiresAt: number | string
+  decidedAt: number | string | null
+  vncAvailable?: boolean
+  canDecide?: boolean
+  canOpenVnc?: boolean
 }
 
 export interface RemoteWorkbenchCallResult<T = unknown> {
@@ -153,6 +242,16 @@ export interface RemoteWorkbenchApi {
   listSessions(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; sessions?: CrossDeviceSessionItem[]; error?: string }>>
   enterpriseAction(action: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; cancelled?: boolean; error?: string }>>
   getSecurityState(signal?: AbortSignal): Promise<RemoteWorkbenchResult<SecurityGuardStateView>>
+  listComputerNodes?(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; nodes?: ComputerNodeItem[]; error?: string }>>
+  listSchedules?(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; schedules?: PersonalScheduleItem[]; error?: string }>>
+  listRuns?(status?: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; runs?: MemberRunItem[]; error?: string }>>
+  getRunDetail?(runId: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; detail?: unknown; error?: string }>>
+  createRun?(payload: { targetDeviceId: string; prompt: string; dshSessionId?: string; timeoutSeconds?: number }, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; run?: MemberRunItem; error?: string }>>
+  cancelRun?(runId: string, reason?: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; result?: unknown; error?: string }>>
+  listApprovals?(status?: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; approvals?: ApprovalItem[]; error?: string }>>
+  decideApproval?(id: string, payload: { action: 'approve' | 'deny' | 'answer' | 'resume' | 'cancel'; note?: string; answers?: Array<{ id: string; selected: string[]; custom?: string }> }, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; approval?: ApprovalItem; error?: string }>>
+  requestVncTicket?(id: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; ticket?: string; url?: string; expiresAt?: string; error?: string }>>
+  getApprovalScreenshot?(id: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; dataUrl?: string | null; error?: string }>>
 }
 
 export interface ConnectionStatus {
@@ -169,6 +268,10 @@ export interface ConnectionStatus {
   dshDataHome?: string
   dshHomeOverridden?: boolean
   trayIconEnabled?: boolean
+  computerNodeMode?: boolean
+  allowRemoteDispatch?: boolean
+  emergencyStopShortcut?: string
+  emergencyStopShortcutRegistered?: boolean
   networkProxyMode?: 'system' | 'direct' | 'custom'
   networkProxyUrl?: string
   resolvedSystemProxy?: string
@@ -478,6 +581,19 @@ export interface DesktopBridge {
     enterpriseSkillSubmissions?(): Promise<{ ok: boolean; submissions?: CompanySkillSubmissionItem[]; error?: string }>
     submitEnterpriseSkill?(payload: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }): Promise<{ ok: boolean; submissions?: CompanySkillSubmissionItem[]; error?: string }>
     withdrawEnterpriseSkillSubmission?(id: string): Promise<{ ok: boolean; submissions?: CompanySkillSubmissionItem[]; error?: string }>
+    enterpriseComputerNodes?(): Promise<{ ok: boolean; nodes?: ComputerNodeItem[]; error?: string }>
+    enterpriseSchedules?(): Promise<{ ok: boolean; schedules?: PersonalScheduleItem[]; error?: string }>
+    setEnterpriseNodeMode?(payload: { computerNodeMode?: boolean; allowRemoteDispatch?: boolean; emergencyStopShortcut?: string }): Promise<{ ok: boolean; computerNodeMode?: boolean; allowRemoteDispatch?: boolean; emergencyStopShortcut?: string; restartRequired?: boolean; error?: string }>
+    enterpriseRuns?(status?: string): Promise<{ ok: boolean; runs?: MemberRunItem[]; error?: string }>
+    enterpriseRunDetail?(runId: string): Promise<{ ok: boolean; detail?: unknown; error?: string }>
+    createEnterpriseRun?(payload: { targetDeviceId: string; prompt: string; dshSessionId?: string; timeoutSeconds?: number }): Promise<{ ok: boolean; run?: MemberRunItem; error?: string }>
+    cancelEnterpriseRun?(runId: string, reason?: string): Promise<{ ok: boolean; result?: unknown; error?: string }>
+    enterpriseApprovals?(status?: string): Promise<{ ok: boolean; approvals?: ApprovalItem[]; error?: string }>
+    decideEnterpriseApproval?(id: string, payload: { action: 'approve' | 'deny' | 'answer' | 'resume' | 'cancel'; note?: string; answers?: Array<{ id: string; selected: string[]; custom?: string }> }): Promise<{ ok: boolean; approval?: ApprovalItem; error?: string }>
+    enterpriseApprovalScreenshot?(id: string): Promise<{ ok: boolean; dataUrl?: string | null; error?: string }>
+    openEnterpriseTakeoverVnc?(approvalId: string): Promise<{ ok: boolean; error?: string }>
+    downloadEnterpriseRunArtifact?(artifactId: string, suggestedName?: string): Promise<{ ok: boolean; cancelled?: boolean; filePath?: string; sizeBytes?: number; error?: string }>
+    triggerEnterpriseEmergencyStop?(): Promise<{ ok: boolean; cancelled: number; error?: string }>
     setNetworkProxy?(payload: { mode: 'system' | 'direct' | 'custom'; url?: string }): Promise<{ saved: boolean; networkProxyMode?: string; networkProxyUrl?: string; resolvedSystemProxy?: string; applied?: boolean; restartRequired?: boolean; error?: string }>
     setPluginRegistry?(payload: { mode: 'auto' | 'npmmirror' | 'official' | 'custom'; url?: string }): Promise<{ saved: boolean; pluginRegistryMode?: string; pluginRegistryUrl?: string; applied?: boolean; restartRequired?: boolean; error?: string }>
     setBundledMarketEnabled(enabled: boolean): Promise<{ enabled: boolean }>

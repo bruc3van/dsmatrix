@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { randomBytes, type X509Certificate } from 'node:crypto'
 import { existsSync, renameSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -10,6 +10,7 @@ import {
   app,
   clipboard,
   dialog,
+  globalShortcut,
   nativeTheme,
   net,
   powerMonitor,
@@ -21,7 +22,7 @@ import {
   type IpcMainInvokeEvent,
   type MenuItemConstructorOptions,
 } from 'electron'
-import { API, CONTROL_BRIDGE_SOCKET_ENV, CONTROL_BRIDGE_TOKEN_ENV, isValidPluginPackageName } from '@dsmatrix/protocol'
+import { API, CONTROL_BRIDGE_SOCKET_ENV, CONTROL_BRIDGE_TOKEN_ENV, isValidPluginPackageName, type RunnerLeasedRun } from '@dsmatrix/protocol'
 import { startUserControlBridge, type UserControlBridgeHandle } from '@dsmatrix/runner/user-control-bridge'
 import { rewriteBrandTitle } from '../workbench-plugin/client/shared/brand-title.ts'
 import {
@@ -76,7 +77,7 @@ import {
   writeDesktopPluginPolicyFile,
 } from './enterprise/plugin-policy-cache.ts'
 import {
-  applyDesiredState, cleanupPendingKnowledgeWipe, DESKTOP_PROFILE, profileDir as resolveProfileDir, readManagedRequiredPlugins,
+  cleanupPendingKnowledgeWipe, DESKTOP_PROFILE, profileDir as resolveProfileDir, readManagedRequiredPlugins,
 } from '@dsmatrix/runtime-reconciler'
 import {
   buildNodeCaEnv,
@@ -292,11 +293,256 @@ export function createProExtension(): ProExtensionHooks {
           }
           return { ok: false, error: 'unsupported_bridge_action' }
         },
+        listComputerNodes: () => enterprise.listComputerNodes(),
+        listSchedules: () => enterprise.listSchedules(),
+        listRuns: (status) => enterprise.listRuns(status),
+        getRunDetail: (runId) => enterprise.getRunDetail(runId),
+        createRun: (payload) => enterprise.createRun(payload),
+        cancelRun: (runId, reason) => enterprise.cancelRun(runId, reason),
+        listApprovals: (status) => enterprise.listApprovals(status),
+        createApproval: (input) => enterprise.createApproval(input),
+        getApproval: (id, waitMs, signal) => enterprise.getApproval(id, waitMs, signal),
+        decideApproval: (id, input) => enterprise.decideApproval(id, input),
+        requestVncTicket: (id) => enterprise.requestVncTicket(id),
+        uploadApprovalScreenshot: (png) => enterprise.uploadApprovalScreenshot(png),
+        getApprovalScreenshotDataUrl: (id) => enterprise.fetchApprovalScreenshotDataUrl(id),
       },
     })
   }
+  const DEFAULT_EMERGENCY_STOP_SHORTCUT = 'CommandOrControl+Alt+Shift+Escape'
+  let registeredEmergencyShortcut: string | undefined
+  let deviceRunPollerAc: AbortController | undefined
+  let deviceRunPollerTask: Promise<void> | undefined
+  let activeDeviceRunChild: ChildProcess | undefined
+  const stopChildProcess = (child: ChildProcess | undefined, graceMs = 3_000): Promise<void> => {
+    if (child === undefined || child.exitCode !== null || child.signalCode !== null) {
+      return Promise.resolve()
+    }
+    return new Promise((resolveStop) => {
+      let done = false
+      const finish = (): void => {
+        if (done) return
+        done = true
+        clearTimeout(killTimer)
+        resolveStop()
+      }
+      child.once('exit', finish)
+      const killTimer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          try { child.kill('SIGKILL') } catch (_alreadyExited) { /* Process exited before SIGKILL. */ }
+        }
+        finish()
+      }, graceMs)
+      killTimer.unref()
+      try { child.kill('SIGTERM') } catch (_sigtermErr) { finish() }
+    })
+  }
+  const stopDeviceRunPoller = async (): Promise<void> => {
+    const ac = deviceRunPollerAc
+    deviceRunPollerAc = undefined
+    ac?.abort()
+    await stopChildProcess(activeDeviceRunChild, 3_000)
+    const task = deviceRunPollerTask
+    deviceRunPollerTask = undefined
+    if (task !== undefined) {
+      await task.catch(() => undefined)
+    }
+  }
+  const executeLeasedDesktopRun = async (leased: RunnerLeasedRun, pollSignal: AbortSignal): Promise<void> => {
+    const targetHome = activeDshHome ?? enterprise.dshHome()
+    const desktopCliEntry = activeRuntimeAnchor
+      ? join(dirname(dirname(activeRuntimeAnchor)), 'dsh-desktop-host', 'lib', 'cli.js')
+      : ''
+    const fallbackCliEntry = activeRuntimeAnchor ? join(dirname(activeRuntimeAnchor), 'lib', 'bin.js') : ''
+    const cliEntry = desktopCliEntry && existsSync(desktopCliEntry) ? desktopCliEntry : fallbackCliEntry
+    if (!cliEntry || !existsSync(cliEntry)) {
+      await enterprise.completeDeviceRun(leased.runId, leased.leaseToken, {
+        exitCode: 1,
+        exitSignal: null,
+        timedOut: false,
+        cancelled: false,
+        errorSummary: 'bundled dsh CLI entry is unavailable',
+      }).catch(() => undefined)
+      return
+    }
+    const settings = settingsStore.loadSettings()
+    const baseEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: '1',
+      DSH_HOME: targetHome,
+      DSH_TELEMETRY_DISABLED: '1',
+      DSMATRIX_RUN_ID: leased.runId,
+      DSH_PERMISSION_MODE: leased.permissionMode,
+    }
+    const devId = enterprise.currentDeviceId()
+    if (devId !== undefined) baseEnv['DSMATRIX_DEVICE_ID'] = devId
+    if (activeControlBridge !== undefined) {
+      baseEnv[CONTROL_BRIDGE_SOCKET_ENV] = activeControlBridge.socketEndpoint
+      baseEnv[CONTROL_BRIDGE_TOKEN_ENV] = activeControlBridge.token
+    }
+    const netEnv = runtimeNetworkEnv({
+      proxyMode: settings.networkProxyMode ?? 'system',
+      proxyUrl: settings.networkProxyUrl,
+      systemProxy: resolvedSystemProxy,
+      baseEnv,
+    })
+    const env: NodeJS.ProcessEnv = { ...baseEnv }
+    for (const [key, value] of Object.entries(netEnv)) {
+      if (value === undefined) Reflect.deleteProperty(env, key)
+      else env[key] = value
+    }
+    applyCaEnvToTarget(env)
+    const runChild = spawn(process.execPath, [
+      '--expose-internals',
+      cliEntry,
+      '--profile', DESKTOP_PROFILE,
+      '--patch', enterprise.lockedOverlayPath(),
+      '--json',
+      '--permission-mode', leased.permissionMode,
+      '--approval-policy', 'ask',
+      '-',
+    ], {
+      cwd: targetHome,
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    })
+    activeDeviceRunChild = runChild
+    let cancelled = false
+    let timedOut = false
+    let dshSessionId: string | undefined
+    let stderrTail = ''
+    let nextSeq = 1
+    const onPollAbort = (): void => {
+      cancelled = true
+      void stopChildProcess(runChild, 3_000)
+    }
+    pollSignal.addEventListener('abort', onPollAbort, { once: true })
+    const hbTimer = setInterval(() => {
+      void enterprise.heartbeatDeviceRun(leased.runId, leased.leaseToken, {
+        ...(dshSessionId !== undefined ? { dshSessionId } : {}),
+      }).then((hb) => {
+        if (hb.cancel && !cancelled) {
+          cancelled = true
+          void stopChildProcess(runChild, 3_000)
+        }
+      }).catch(() => undefined)
+    }, 15_000)
+    hbTimer.unref()
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true
+      void stopChildProcess(runChild, 3_000)
+    }, Math.max(30, leased.timeoutSeconds) * 1000)
+    timeoutTimer.unref()
+    runChild.stdin?.end(leased.prompt, 'utf8')
+    let stdoutBuf = ''
+    runChild.stdout?.on('data', (chunk: Buffer) => {
+      stdoutBuf += chunk.toString('utf8')
+      const lines = stdoutBuf.split('\n')
+      stdoutBuf = lines.pop() ?? ''
+      for (const line of lines) {
+        const trimmed = line.trim()
+        if (trimmed === '') continue
+        let parsed: Record<string, unknown> | undefined
+        try {
+          parsed = JSON.parse(trimmed) as Record<string, unknown>
+        } catch (_nonJsonLine) {
+          // Ignore non-JSON diagnostic lines from stdout.
+        }
+        if (parsed === undefined || parsed === null || typeof parsed !== 'object') continue
+        if (typeof parsed['sessionId'] === 'string' && dshSessionId === undefined) {
+          dshSessionId = parsed['sessionId']
+        }
+        const seq = nextSeq
+        nextSeq += 1
+        void enterprise.postDeviceRunEvents(leased.runId, leased.leaseToken, {
+          events: [{
+            dshSessionId: dshSessionId ?? leased.runId,
+            channel: 'ledger',
+            formatVersion: 0,
+            seq,
+            eventType: typeof parsed['type'] === 'string' ? parsed['type'] : 'stdout',
+            severity: 'info',
+            payload: parsed,
+            occurredAt: Date.now(),
+          }],
+        }).catch(() => undefined)
+      }
+    })
+    runChild.stderr?.on('data', (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-4000)
+    })
+    const { code, sig } = await new Promise<{ code: number | null; sig: string | null }>((resolveRun) => {
+      runChild.once('error', () => resolveRun({ code: 1, sig: null }))
+      runChild.once('exit', (exitCodeVal, signalVal) => resolveRun({ code: exitCodeVal, sig: signalVal }))
+    })
+    pollSignal.removeEventListener('abort', onPollAbort)
+    clearInterval(hbTimer)
+    clearTimeout(timeoutTimer)
+    if (activeDeviceRunChild === runChild) activeDeviceRunChild = undefined
+    await enterprise.completeDeviceRun(leased.runId, leased.leaseToken, {
+      ...(dshSessionId !== undefined ? { dshSessionId } : {}),
+      exitCode: code,
+      exitSignal: sig,
+      timedOut,
+      cancelled,
+      ...(code !== 0 && stderrTail.trim() !== '' ? { errorSummary: stderrTail.trim() } : {}),
+    }).catch(() => undefined)
+  }
+  const syncDeviceRunPoller = (): void => {
+    const settings = settingsStore.loadSettings()
+    const shouldPoll = enterprise.active()
+      && enterprise.source.kind === 'server'
+      && (settings.allowRemoteDispatch === true || settings.computerNodeMode === true)
+    if (!shouldPoll) {
+      if (deviceRunPollerAc !== undefined) {
+        void stopDeviceRunPoller()
+      }
+      return
+    }
+    if (deviceRunPollerAc !== undefined) return
+    const ac = new AbortController()
+    deviceRunPollerAc = ac
+    deviceRunPollerTask = (async (): Promise<void> => {
+      while (!ac.signal.aborted) {
+        let pollDelayMs = 3_000
+        try {
+          const polled = await enterprise.pollDeviceRun(ac.signal)
+          pollDelayMs = Math.max(500, Math.min(15_000, polled.pollIntervalMs || 3_000))
+          if (polled.run !== null && !ac.signal.aborted) {
+            await executeLeasedDesktopRun(polled.run, ac.signal)
+            continue
+          }
+        } catch (_pollErr) {
+          if (ac.signal.aborted) break
+        }
+        await new Promise<void>((resolveWait) => {
+          const timer = setTimeout(() => {
+            ac.signal.removeEventListener('abort', onStop)
+            resolveWait()
+          }, pollDelayMs)
+          const onStop = (): void => {
+            clearTimeout(timer)
+            resolveWait()
+          }
+          ac.signal.addEventListener('abort', onStop, { once: true })
+        })
+      }
+    })()
+  }
+  const unregisterEmergencyStopShortcut = (): void => {
+    if (registeredEmergencyShortcut === undefined) return
+    try {
+      globalShortcut.unregister(registeredEmergencyShortcut)
+    } catch (_unregisterErr) {
+      // Ignore shortcut teardown errors during shutdown.
+    }
+    registeredEmergencyShortcut = undefined
+  }
   const stopHostAndRecord = async (reason: string): Promise<void> => {
     if (reason !== 'update') {
+      unregisterEmergencyStopShortcut()
+      await stopDeviceRunPoller()
       await closeControlBridge()
     }
     if (bridgeContext === undefined) return
@@ -762,6 +1008,14 @@ export function createProExtension(): ProExtensionHooks {
     clientVersion: desktopVersion,
     chinese: isChineseLocale,
     policyPluginAvailable: () => resolveResourceDirs().workbenchPluginEntry !== undefined,
+    enterpriseHostPluginAvailable: () => resolveResourceDirs().enterpriseHostPluginEntry !== undefined,
+    desktopNodeOptions: () => {
+      const s = settingsStore.loadSettings()
+      return {
+        allowRemoteDispatch: s.allowRemoteDispatch === true,
+        computerNodeMode: s.computerNodeMode === true,
+      }
+    },
     beforeWipe: async () => {
       await stopHostAndRecord('wipe')
     },
@@ -1056,6 +1310,10 @@ export function createProExtension(): ProExtensionHooks {
       dshDataHome: dshHome,
       dshHomeOverridden,
       trayIconEnabled: settings.trayIconEnabled !== false,
+      computerNodeMode: settings.computerNodeMode === true,
+      allowRemoteDispatch: settings.allowRemoteDispatch === true,
+      emergencyStopShortcut: settings.emergencyStopShortcut ?? DEFAULT_EMERGENCY_STOP_SHORTCUT,
+      emergencyStopShortcutRegistered: registeredEmergencyShortcut !== undefined,
       networkProxyMode: normalizeDesktopProxyMode(settings.networkProxyMode),
       ...(settings.networkProxyUrl !== undefined
         ? { networkProxyUrl: redactProxyUrlForDisplay(settings.networkProxyUrl) }
@@ -1769,20 +2027,7 @@ export function createProExtension(): ProExtensionHooks {
       writeAtomicFile(patchPath, '[]\n')
     }
     if (enterprise.active()) {
-      const cached = enterprise.currentDesiredState()
-      const { workbenchPluginEntry } = resolveResourceDirs()
-      if (cached !== undefined) {
-        applyDesiredState(cached, {
-          dshHome,
-          targetProfile: DESKTOP_PROFILE,
-          clientHome,
-          lockedOverlayPath: enterprise.lockedOverlayPath(),
-          skillBlobsDir: enterprise.skillBlobsDir(),
-          policyPluginAvailable: workbenchPluginEntry !== undefined,
-          ...(enterprise.source.kind === 'server' ? { serverUrl: enterprise.source.enrollment.server } : {}),
-          chinese: isChineseLocale,
-        })
-      }
+      enterprise.reapplyLocalFiles()
     }
   }
 
@@ -2011,6 +2256,8 @@ export function createProExtension(): ProExtensionHooks {
     if (signingOut || readiness.kind === 'ready' || enterpriseRetiring) return
     enterpriseRetiring = true
     try {
+      unregisterEmergencyStopShortcut()
+      await stopDeviceRunPoller()
       await stopHostAndRecord('retired').catch(() => undefined)
       if (signingOut) return
       if (readiness.kind === 'sign-in') {
@@ -2250,6 +2497,8 @@ export function createProExtension(): ProExtensionHooks {
     }
     signingOut = true
     try {
+      unregisterEmergencyStopShortcut()
+      await stopDeviceRunPoller()
       enterprise.stop()
       await stopHostAndRecord('sign_out').catch(() => undefined)
       await enterprise.signOut()
@@ -2262,6 +2511,59 @@ export function createProExtension(): ProExtensionHooks {
       signingOut = false
       return { ok: false, error: error instanceof Error ? error.message : String(error) }
     }
+  }
+
+  const triggerEmergencyStop = async (): Promise<{ readonly ok: boolean; readonly cancelled: number; readonly error?: string }> => {
+    let cancelled = 0
+    try {
+      await stopChildProcess(activeDeviceRunChild, 3_000)
+      if (enterprise.active()) {
+        const currentDevId = enterprise.currentDeviceId()
+        const { runs } = await enterprise.listRuns()
+        for (const item of runs) {
+          const rec = item !== null && typeof item === 'object' ? item as Record<string, unknown> : undefined
+          const runId = typeof rec?.['id'] === 'string' ? rec['id'] : ''
+          const status = typeof rec?.['status'] === 'string' ? rec['status'] : ''
+          const targetDev = typeof rec?.['deviceId'] === 'string'
+            ? rec['deviceId']
+            : typeof rec?.['device_id'] === 'string'
+              ? rec['device_id']
+              : typeof rec?.['targetDeviceId'] === 'string'
+                ? rec['targetDeviceId']
+                : typeof rec?.['target_device_id'] === 'string'
+                  ? rec['target_device_id']
+                  : ''
+          const active = status === 'queued'
+            || status === 'leased'
+            || status === 'running'
+            || status === 'awaiting_approval'
+            || status === 'awaiting_takeover'
+          const matchesThisDevice = currentDevId !== undefined && targetDev === currentDevId
+          if (runId !== '' && active && matchesThisDevice) {
+            cancelled += await enterprise.cancelRun(runId, 'emergency_stop').then(() => 1, () => 0)
+          }
+        }
+      }
+      broadcastStatus()
+      return { ok: true, cancelled }
+    } catch (error) {
+      return { ok: false, cancelled, error: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  const syncEmergencyStopShortcut = (): void => {
+    unregisterEmergencyStopShortcut()
+    if (!app.isReady() || !enterprise.active()) return
+    const settings = settingsStore.loadSettings()
+    if (settings.allowRemoteDispatch !== true && settings.computerNodeMode !== true) return
+    const accel = settings.emergencyStopShortcut ?? DEFAULT_EMERGENCY_STOP_SHORTCUT
+    let registered = false
+    try {
+      registered = globalShortcut.register(accel, () => { void triggerEmergencyStop() })
+    } catch (_registerErr) {
+      // Ignore invalid or OS-reserved global shortcut accelerators.
+    }
+    if (registered) registeredEmergencyShortcut = accel
   }
 
   const registerIpcHandlers = (): void => {
@@ -2327,6 +2629,16 @@ export function createProExtension(): ProExtensionHooks {
       validateSkillSubmissionPayload,
       onWebUiLoaded: () => macFolderAccess.onWebUiLoaded(),
       sendNavigate,
+      onEmergencyStop: triggerEmergencyStop,
+      syncEmergencyStopShortcut,
+      reapplyEnterpriseOverlay: () => enterprise.reapplyLocalFiles().changed,
+      syncDeviceRunPoller,
+      showSaveDialog: async (options) => {
+        const mainWin = bridgeContext?.getMainWindow()
+        return mainWin && !mainWin.isDestroyed()
+          ? await dialog.showSaveDialog(mainWin, options)
+          : await dialog.showSaveDialog(options)
+      },
     })
   }
 
@@ -2677,6 +2989,7 @@ export function createProExtension(): ProExtensionHooks {
         await ensureControlBridge().catch((err: unknown) => {
           console.warn('[pro] failed to start local user control bridge:', err)
         })
+        syncDeviceRunPoller()
         enterprise.startPolling((readiness) => {
           void handleEnterpriseRetired(readiness)
         })
@@ -2711,7 +3024,7 @@ export function createProExtension(): ProExtensionHooks {
         existingConfig: readExistingPluginManagerPatchConfig(profileDir, dshHome),
       })
 
-      const { workbenchPluginEntry, knowledgePluginEntry, bundledOverlayFile } = resolveResourceDirs()
+      const { workbenchPluginEntry, knowledgePluginEntry, enterpriseHostPluginEntry, bundledOverlayFile } = resolveResourceDirs()
       const policySnapshotPath = enterprise.active() ? syncPolicySnapshot() : undefined
       lastHostBaseEnv = { ...base.environment }
       const runtimeDir = activePrimaryRuntimeDir || base.primaryRuntime
@@ -2754,6 +3067,12 @@ export function createProExtension(): ProExtensionHooks {
       } else {
         Reflect.deleteProperty(env, CONTROL_BRIDGE_SOCKET_ENV)
         Reflect.deleteProperty(env, CONTROL_BRIDGE_TOKEN_ENV)
+      }
+      const activeDevId = enterprise.active() ? enterprise.currentDeviceId() : undefined
+      if (activeDevId !== undefined) {
+        env['DSMATRIX_DEVICE_ID'] = activeDevId
+      } else {
+        Reflect.deleteProperty(env, 'DSMATRIX_DEVICE_ID')
       }
       let launchEnv = env
       let runtimePatchFile: string | undefined
@@ -2814,6 +3133,7 @@ export function createProExtension(): ProExtensionHooks {
         bundledOverlayFile,
         workbenchPluginEntry,
         knowledgePluginEntry,
+        enterpriseHostPluginEntry,
         networkConfig,
         basePatchFiles: base.patchFiles,
         runtimePatchFile,
@@ -2830,6 +3150,7 @@ export function createProExtension(): ProExtensionHooks {
         requiredPluginNames: overlayInput.requiredPluginNames,
         workbenchPluginEntry: overlayInput.workbenchPluginEntry,
         knowledgePluginEntry: overlayInput.knowledgePluginEntry,
+        enterpriseHostPluginEntry: overlayInput.enterpriseHostPluginEntry,
       }
       hostOverlayTracker.recordLaunched(overlays.contentHash)
       const primaryRuntime = activeAgentRuntime?.effectivePrimaryRuntime ?? base.primaryRuntime
@@ -2879,6 +3200,7 @@ export function createProExtension(): ProExtensionHooks {
         iconPath: context.appIconPath,
       })
       registerIpcHandlers()
+      syncEmergencyStopShortcut()
       syncWindowBranding()
       syncTray()
 
@@ -2967,22 +3289,10 @@ export function createProExtension(): ProExtensionHooks {
           ...((cached?.plugins?.indexes?.length ?? 0) > 0 ? [PLUGIN_MARKET_BUNDLE] : []),
         ]),
       ]
-      const { workbenchPluginEntry } = resolveResourceDirs()
       return [
         managedBundles,
         async () => {
-          if (cached !== undefined) {
-            applyDesiredState(cached, {
-              dshHome,
-              targetProfile: DESKTOP_PROFILE,
-              clientHome,
-              lockedOverlayPath: enterprise.lockedOverlayPath(),
-              skillBlobsDir: enterprise.skillBlobsDir(),
-              policyPluginAvailable: workbenchPluginEntry !== undefined,
-              ...(enterprise.source.kind === 'server' ? { serverUrl: enterprise.source.enrollment.server } : {}),
-              chinese: isChineseLocale,
-            })
-          }
+          enterprise.reapplyLocalFiles()
           syncPolicySnapshot()
         },
       ]
@@ -3049,6 +3359,8 @@ export function createProExtension(): ProExtensionHooks {
       process.off('unhandledRejection', onUnhandledRejection)
       flushRendererErrorSuppressed()
       diagnosticsRecorder.dispose()
+      unregisterEmergencyStopShortcut()
+      void stopDeviceRunPoller()
       void closeControlBridge()
       enterprise.stop()
       macFolderAccess.dispose()

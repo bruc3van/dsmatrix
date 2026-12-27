@@ -15,17 +15,19 @@
  */
 
 import { createHash, createPrivateKey, generateKeyPairSync, randomBytes, type KeyObject } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createWriteStream, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer, type Server, type ServerResponse } from 'node:http'
 import { hostname as osHostname } from 'node:os'
 import { dirname, join } from 'node:path'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import { CredentialEncryptionError, MacKeychainAccessError } from '../security/secret-codec.ts'
 import { hostTokensCss } from '../shell-pages/tokens.ts'
 import { readJsonCapped, readTextCapped, ResponseTooLargeError } from './bounded-fetch.ts'
 import {
-  API, canonicalJson, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, isValidPluginPackageName, isValidPluginRegistryUrl, isValidPluginSpec, MAX_SKILL_BUNDLE_BYTES, OAUTH_CLIENT_ID, pkceChallenge, PLUGIN_INSTALL_POLICIES, PROTOCOL_HEADER, PROTOCOL_VERSION,
+  API, canonicalJson, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, isValidPluginPackageName, isValidPluginRegistryUrl, isValidPluginSpec, MAX_SKILL_BUNDLE_BYTES, OAUTH_CLIENT_ID, pkceChallenge, PLUGIN_INSTALL_POLICIES, PROTOCOL_HEADER, PROTOCOL_VERSION, RUNNER_LEASE_HEADER,
   validateDesiredState, validateEnrollment, validateSkillFiles, verifyDocument,
-  type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanyPluginItem, type CompanySkill, type DesiredState, type DiscoveryResponse, type Enrollment, type EnrollResponse, type PersonalScheduleSyncRequest, type PersonalScheduleSyncResponse, type PluginInstallPolicy, type QuotaListResponse, type SessionCatalogEntry, type SessionCatalogEntryInput, type SkillSubmissionListResponse, type StatusReport, type TokenResponse, type UserPreferencesPayload, type UserPreferencesResponse, type WatchResponse,
+  type ApprovalRequestRecord, type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanyPluginItem, type CompanySkill, type ComputerNodeRecord, type CreateApprovalRequestInput, type CreateMemberRunRequest, type DecideApprovalRequestInput, type DesiredState, type DeviceRunPollResponse, type DiscoveryResponse, type Enrollment, type EnrollResponse, type PersonalScheduleSyncRequest, type PersonalScheduleSyncResponse, type PluginInstallPolicy, type QuotaListResponse, type RunnerCompleteRequest, type RunnerEventsBatchRequest, type RunnerHeartbeatRequest, type SessionCatalogEntry, type SessionCatalogEntryInput, type SkillSubmissionListResponse, type StatusReport, type TokenResponse, type UserPreferencesPayload, type UserPreferencesResponse, type WatchResponse,
 } from '@dsmatrix/protocol'
 
 export interface SecretCodec {
@@ -255,6 +257,8 @@ export interface ServerSessionOptions {
   clientVersion: string
   /** Employee-facing errors follow the host UI language. */
   chinese?: () => boolean
+  /** Device kind sent during device enrollment (`desktop` or `computer_node`). */
+  deviceKind?: () => 'desktop' | 'computer_node'
   platform?: string
   arch?: string
   fetchImpl?: typeof fetch
@@ -852,9 +856,11 @@ export class ServerSession {
 
   private async runEnsureEnrolled(signal?: AbortSignal): Promise<void> {
     const { record } = this.device()
+    const kind = this.options.deviceKind?.()
     const body = {
       publicKey: record.publicKey,
       ...record.deviceId !== undefined && { deviceId: record.deviceId },
+      ...kind !== undefined && { deviceKind: kind },
       platform: this.options.platform ?? process.platform,
       arch: this.options.arch ?? process.arch,
       clientVersion: this.options.clientVersion,
@@ -964,7 +970,7 @@ export class ServerSession {
         throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, detail), { httpStatus: 401, code: code ?? 'unauthorized' })
       }
       if (response.status === 403) {
-        const reason = await readJsonCapped<{ error?: string }>(response, 64 * 1024, 'error response').catch(() => ({} as { error?: string }))
+        const reason = await readJsonCapped<{ error?: string; message?: string }>(response, 64 * 1024, 'error response').catch(() => ({} as { error?: string; message?: string }))
         const code = typeof reason.error === 'string' && reason.error !== '' ? reason.error : undefined
         if (code === 'device_revoked' || code === 'user_disabled') {
           throw new SessionError('device-revoked', retiredMessage(this.options.chinese, code), { httpStatus: 403, code })
@@ -972,6 +978,13 @@ export class ServerSession {
         if (code === 'device_limit_reached') {
           this.forgetSession()
           throw new SessionError('sign-in-required', deviceLimitMessage(this.options.chinese, code), { httpStatus: 403, code })
+        }
+        if (code === 'session_revoked' || code === 'token_revoked' || code === 'invalid_device_proof') {
+          this.forgetSession()
+          throw new SessionError('sign-in-required', accessRefusedMessage(this.options.chinese, 'forbidden: ' + code), { httpStatus: 403, code })
+        }
+        if (options.returnClientError === true) {
+          return new Response(JSON.stringify(reason), { status: 403, headers: { 'content-type': 'application/json' } })
         }
         throw new SessionError('sign-in-required', accessRefusedMessage(this.options.chinese, 'forbidden: ' + String(code ?? 'unknown')), { httpStatus: 403, ...code !== undefined && { code } })
       }
@@ -1333,6 +1346,288 @@ export class ServerSession {
         ? body.disableExternalIds.filter((v): v is string => typeof v === 'string')
         : [],
     }
+  }
+
+  private async unwrapBusinessJson<T>(response: Response, maxBytes: number, label: string): Promise<T> {
+    if (!response.ok) {
+      const errBody = await readJsonCapped<{ error?: string; message?: string }>(response, 64 * 1024, label).catch(() => ({} as { error?: string; message?: string }))
+      const msg = typeof errBody.error === 'string' && errBody.error !== ''
+        ? errBody.error
+        : typeof errBody.message === 'string' && errBody.message !== ''
+          ? errBody.message
+          : `HTTP ${String(response.status)}`
+      throw Object.assign(new Error(msg), { httpStatus: response.status, code: errBody.error })
+    }
+    return readJsonCapped<T>(response, maxBytes, label)
+  }
+
+  /** List online computer nodes & virtual desktops belonging to the current member (protocol >= 16). */
+  async listComputerNodes(): Promise<{ nodes: ComputerNodeRecord[] }> {
+    const response = await this.call('GET', API.computerNodes, undefined, { returnClientError: true })
+    const body = await this.unwrapBusinessJson<{ nodes?: unknown }>(response, 512 * 1024, 'computer nodes')
+    return { nodes: Array.isArray(body?.nodes) ? body.nodes as ComputerNodeRecord[] : [] }
+  }
+
+  /** List synced personal schedules for the current member (protocol >= 16). */
+  async listSchedules(): Promise<{ schedules: unknown[] }> {
+    const response = await this.call('GET', API.schedules, undefined, { returnClientError: true })
+    const body = await this.unwrapBusinessJson<{ schedules?: unknown }>(response, 512 * 1024, 'personal schedules')
+    return { schedules: Array.isArray(body?.schedules) ? body.schedules : [] }
+  }
+
+  /** Update remote-dispatch / device-kind settings for one of the member's devices (protocol >= 16). */
+  async updateComputerNode(deviceId: string, patch: { remoteDispatchEnabled?: boolean; deviceKind?: 'desktop' | 'computer_node' }): Promise<{ ok: boolean }> {
+    const response = await this.call('PATCH', `${API.computerNodes}/${encodeURIComponent(deviceId)}`, patch, { returnClientError: true })
+    const body = await this.unwrapBusinessJson<{ ok?: unknown }>(response, 64 * 1024, 'update computer node')
+    return { ok: body?.ok !== false }
+  }
+
+  /** List personal runs initiated by or owned by the current member (protocol >= 16). */
+  async listRuns(status?: string): Promise<{ runs: unknown[] }> {
+    const query = status !== undefined && status !== '' ? `?status=${encodeURIComponent(status)}` : undefined
+    const response = await this.call('GET', API.runs, undefined, { ...(query !== undefined ? { query } : {}), returnClientError: true })
+    const body = await this.unwrapBusinessJson<{ runs?: unknown }>(response, 1024 * 1024, 'runs list')
+    return { runs: Array.isArray(body?.runs) ? body.runs : [] }
+  }
+
+  /** Fetch detailed run events, artifacts, and linked approvals (protocol >= 16). */
+  async getRunDetail(runId: string): Promise<unknown> {
+    const response = await this.call('GET', `${API.runs}/${encodeURIComponent(runId)}`, undefined, { returnClientError: true })
+    return await this.unwrapBusinessJson<unknown>(response, 2 * 1024 * 1024, 'run detail')
+  }
+
+  /** Dispatch a remote execution run to one of the member's online computer nodes (protocol >= 16). */
+  async createRun(input: CreateMemberRunRequest): Promise<unknown> {
+    const response = await this.call('POST', API.runs, input, { returnClientError: true })
+    return await this.unwrapBusinessJson<unknown>(response, 256 * 1024, 'create run')
+  }
+
+  /** Cancel an active personal run (protocol >= 16). */
+  async cancelRun(runId: string, reason?: string): Promise<unknown> {
+    const response = await this.call('POST', `${API.runs}/${encodeURIComponent(runId)}/cancel`, reason !== undefined ? { reason } : {}, { returnClientError: true })
+    return await this.unwrapBusinessJson<unknown>(response, 128 * 1024, 'cancel run')
+  }
+
+  /** Poll for the next queued device-targeted run on this desktop/computer_node. */
+  async pollDeviceRun(signal?: AbortSignal): Promise<DeviceRunPollResponse> {
+    const response = await this.call('POST', API.deviceRunsPoll, { skillBlobs: true }, { returnClientError: true, signal })
+    return await this.unwrapBusinessJson<DeviceRunPollResponse>(response, 4 * 1024 * 1024, 'poll device run')
+  }
+
+  private async callWithLeaseHeader(
+    method: 'POST',
+    path: string,
+    leaseToken: string,
+    body: unknown,
+    signal?: AbortSignal,
+  ): Promise<Response> {
+    const rawBody = JSON.stringify(body)
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const usedToken = await this.bearer()
+      const dev = this.device()
+      if (dev.record.deviceId === undefined) {
+        throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, 'device not enrolled'))
+      }
+      const proof = createDeviceProof(dev.privateKey, method, path, Date.now(), rawBody)
+      const res = await this.fetch(new URL(path, this.server), {
+        method,
+        headers: {
+          authorization: 'Bearer ' + usedToken,
+          [DEVICE_ID_HEADER]: dev.record.deviceId,
+          [DEVICE_PROOF_HEADER]: proof,
+          [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
+          [RUNNER_LEASE_HEADER]: leaseToken,
+          'content-type': 'application/json',
+        },
+        body: rawBody,
+        signal: signal !== undefined ? AbortSignal.any([AbortSignal.timeout(20_000), signal]) : AbortSignal.timeout(20_000),
+      })
+      if (res.status === 401 && attempt === 0) {
+        await drainResponse(res)
+        if (this.accessToken === usedToken) {
+          this.accessToken = undefined
+          this.accessExpiresAt = 0
+        }
+        continue
+      }
+      return res
+    }
+    throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, 'session invalid'))
+  }
+
+  async heartbeatDeviceRun(runId: string, leaseToken: string, body: RunnerHeartbeatRequest): Promise<{ ok: true; leaseExpiresAt: number; cancel: boolean }> {
+    const res = await this.callWithLeaseHeader('POST', `${API.deviceRuns}/${encodeURIComponent(runId)}/heartbeat`, leaseToken, body)
+    return await this.unwrapBusinessJson<{ ok: true; leaseExpiresAt: number; cancel: boolean }>(res, 64 * 1024, 'device run heartbeat')
+  }
+
+  async postDeviceRunEvents(runId: string, leaseToken: string, body: RunnerEventsBatchRequest): Promise<{ accepted: number; duplicates: number }> {
+    const res = await this.callWithLeaseHeader('POST', `${API.deviceRuns}/${encodeURIComponent(runId)}/events`, leaseToken, body)
+    return await this.unwrapBusinessJson<{ accepted: number; duplicates: number }>(res, 64 * 1024, 'device run events')
+  }
+
+  async completeDeviceRun(runId: string, leaseToken: string, body: RunnerCompleteRequest): Promise<unknown> {
+    const res = await this.callWithLeaseHeader('POST', `${API.deviceRuns}/${encodeURIComponent(runId)}/complete`, leaseToken, body)
+    return await this.unwrapBusinessJson<unknown>(res, 128 * 1024, 'device run complete')
+  }
+
+  /** List pending or recent remote approval / takeover requests for this member (protocol >= 16). */
+  async listApprovals(status?: string): Promise<{ approvals: ApprovalRequestRecord[] }> {
+    const query = status !== undefined && status !== '' ? `?status=${encodeURIComponent(status)}` : undefined
+    const response = await this.call('GET', API.approvals, undefined, { ...(query !== undefined ? { query } : {}), returnClientError: true })
+    const body = await this.unwrapBusinessJson<{ approvals?: unknown }>(response, 1024 * 1024, 'approvals list')
+    return { approvals: Array.isArray(body?.approvals) ? body.approvals as ApprovalRequestRecord[] : [] }
+  }
+
+  /** Create a remote approval / user-question / desktop-takeover request (protocol >= 16). */
+  async createApproval(input: CreateApprovalRequestInput): Promise<ApprovalRequestRecord> {
+    const response = await this.call('POST', API.approvals, input, { returnClientError: true })
+    return await this.unwrapBusinessJson<ApprovalRequestRecord>(response, 256 * 1024, 'create approval')
+  }
+
+  /** Long-poll or fetch a single approval request (protocol >= 16). */
+  async getApproval(id: string, waitMs = 0, signal?: AbortSignal): Promise<ApprovalRequestRecord> {
+    const query = waitMs > 0 ? `?waitMs=${String(waitMs)}` : undefined
+    const response = await this.call('GET', `${API.approvals}/${encodeURIComponent(id)}`, undefined, {
+      ...(query !== undefined ? { query } : {}),
+      timeoutMs: Math.max(20_000, waitMs + 10_000),
+      returnClientError: true,
+      signal,
+    })
+    return await this.unwrapBusinessJson<ApprovalRequestRecord>(response, 256 * 1024, 'get approval')
+  }
+
+  /** Decide an approval / user-question / desktop-takeover request (protocol >= 16). */
+  async decideApproval(id: string, input: DecideApprovalRequestInput): Promise<ApprovalRequestRecord> {
+    const response = await this.call('POST', `${API.approvals}/${encodeURIComponent(id)}/decision`, input, { returnClientError: true })
+    return await this.unwrapBusinessJson<ApprovalRequestRecord>(response, 256 * 1024, 'decide approval')
+  }
+
+  /** Request a short-lived signed URL for opening timed noVNC takeover in the system browser. */
+  async requestVncTicket(approvalId: string): Promise<{ ticket: string; url: string; expiresAt: string }> {
+    const response = await this.call('POST', `${API.approvals}/${encodeURIComponent(approvalId)}/vnc-ticket`, {}, { returnClientError: true })
+    return await this.unwrapBusinessJson<{ ticket: string; url: string; expiresAt: string }>(response, 64 * 1024, 'request vnc ticket')
+  }
+
+  /** Authenticated stream download of a task run artifact to a local file path. */
+  async downloadRunArtifact(artifactId: string, destPath: string, signal?: AbortSignal): Promise<{ sizeBytes: number }> {
+    const response = await this.call('GET', `${API.artifacts}/${encodeURIComponent(artifactId)}`, undefined, {
+      returnClientError: true,
+      timeoutMs: 120_000,
+      signal,
+    })
+    if (!response.ok) {
+      await this.unwrapBusinessJson(response, 64 * 1024, 'download run artifact')
+    }
+    if (response.body === null) throw new Error('empty_artifact_body')
+    mkdirSync(dirname(destPath), { recursive: true })
+    let sizeBytes = 0
+    const MAX_ARTIFACT_DOWNLOAD_BYTES = 100 * 1024 * 1024
+    const reader = Readable.fromWeb(response.body as import('node:stream/web').ReadableStream<Uint8Array>)
+    reader.on('data', (chunk: Buffer) => {
+      sizeBytes += chunk.byteLength
+      if (sizeBytes > MAX_ARTIFACT_DOWNLOAD_BYTES) {
+        reader.destroy(new Error('artifact_too_large'))
+      }
+    })
+    await pipeline(reader, createWriteStream(destPath, { mode: 0o600 }))
+    return { sizeBytes }
+  }
+
+  /** Upload a PNG screenshot for an approval/takeover request (protocol >= 16). */
+  async uploadApprovalScreenshot(png: Buffer, signal?: AbortSignal): Promise<{ sha256: string; sizeBytes: number }> {
+    const MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+    if (png.byteLength === 0 || png.byteLength > MAX_UPLOAD_BYTES) {
+      throw new Error('screenshot_size_invalid')
+    }
+    const digest = createHash('sha256').update(png).digest('hex')
+    const path = `${API.approvals}/screenshot`
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const usedToken = await this.bearer()
+      let dev = this.device()
+      if (dev.record.deviceId === undefined) {
+        await this.ensureEnrolled(signal)
+        dev = this.device()
+      }
+      if (dev.record.deviceId === undefined) {
+        throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, 'device not enrolled'))
+      }
+      const proof = createDeviceProof(dev.privateKey, 'POST', path, Date.now(), digest)
+      const res = await this.fetch(new URL(path, this.server), {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer ' + usedToken,
+          [DEVICE_ID_HEADER]: dev.record.deviceId,
+          [DEVICE_PROOF_HEADER]: proof,
+          [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
+          'content-type': 'image/png',
+          'x-dsmatrix-content-sha256': digest,
+        },
+        body: new Uint8Array(png),
+        signal: signal !== undefined ? AbortSignal.any([AbortSignal.timeout(20_000), signal]) : AbortSignal.timeout(20_000),
+      })
+      if (res.status === 401 && attempt === 0) {
+        const errBody = await readJsonCapped<{ error?: string }>(res, 16 * 1024, 'upload screenshot error').catch(() => ({} as { error?: string }))
+        if (errBody.error === 'replayed_device_proof') continue
+        if (this.accessToken === usedToken) {
+          this.accessToken = undefined
+          this.accessExpiresAt = 0
+        }
+        continue
+      }
+      if (res.status === 403) {
+        const errBody = await readJsonCapped<{ error?: string }>(res, 16 * 1024, 'upload screenshot error').catch(() => ({} as { error?: string }))
+        if (errBody.error === 'device_revoked' || errBody.error === 'user_disabled') {
+          throw new SessionError('device-revoked', retiredMessage(this.options.chinese, errBody.error), { httpStatus: 403, code: errBody.error })
+        }
+        throw new Error(errBody.error ?? 'forbidden')
+      }
+      return await this.unwrapBusinessJson<{ sha256: string; sizeBytes: number }>(res, 64 * 1024, 'upload screenshot')
+    }
+    throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, 'session invalid'))
+  }
+
+  /** Fetch an approval screenshot as a bounded bitmap data URL (or null if none attached). */
+  async fetchApprovalScreenshotDataUrl(id: string, signal?: AbortSignal): Promise<string | null> {
+    const response = await this.call('GET', `${API.approvals}/${encodeURIComponent(id)}/screenshot`, undefined, { returnClientError: true, signal })
+    if (response.status === 404) {
+      await drainResponse(response)
+      return null
+    }
+    if (!response.ok) {
+      await this.unwrapBusinessJson(response, 64 * 1024, 'screenshot fetch')
+    }
+    const rawCt = (response.headers.get('content-type') ?? 'image/png').split(';')[0]?.trim().toLowerCase() ?? ''
+    if (rawCt !== 'image/png' && rawCt !== 'image/jpeg' && rawCt !== 'image/webp') {
+      await drainResponse(response)
+      throw new Error('unsupported_screenshot_content_type')
+    }
+    const MAX_SHOT_BYTES = 8 * 1024 * 1024
+    const chunks: Buffer[] = []
+    let total = 0
+    if (response.body !== null) {
+      const reader = response.body.getReader()
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (value !== undefined) {
+          total += value.byteLength
+          if (total > MAX_SHOT_BYTES) {
+            await reader.cancel().catch(() => undefined)
+            throw new Error('screenshot_too_large')
+          }
+          chunks.push(Buffer.from(value))
+        }
+      }
+    }
+    const buf = Buffer.concat(chunks)
+    const isPng = buf.byteLength >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
+    const isJpeg = buf.byteLength >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff
+    const isWebp = buf.byteLength >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    if (!isPng && !isJpeg && !isWebp) {
+      throw new Error('invalid_screenshot_magic')
+    }
+    const verifiedMime = isPng ? 'image/png' : isJpeg ? 'image/jpeg' : 'image/webp'
+    return `data:${verifiedMime};base64,${buf.toString('base64')}`
   }
 
   /** Revoke the refresh token on the server (best effort) and forget it locally. */

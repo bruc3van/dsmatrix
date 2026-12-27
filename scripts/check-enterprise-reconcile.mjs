@@ -17,6 +17,9 @@ import { load as parseYaml } from 'js-yaml'
 import { API, generateOrganizationKey, keyFingerprint, PROTOCOL_VERSION, signDocument } from '@dsmatrix/protocol'
 import {
   applyDesiredState,
+  CUA_ANIMATIONS_ID,
+  CUA_COMPUTER_USE_ID,
+  CUA_DRIVER_MCP_ID,
   DENIAL_LOG_FILE,
   ENTERPRISE_HOST_PLUGIN_ID,
   KNOWLEDGE_PACKAGE_NAME,
@@ -4044,6 +4047,104 @@ describe('enterprise reconcile and controller', () => {
     assert.deepEqual(persisted.manualPlugins, ['@acme/plugin-helper'])
     assert.equal(persisted.uiPrefs.theme, 'dark')
     console.log('✓ Phase 2 web profile overlay and preferences reconciliation verified')
+  })
+
+  test('Phase 3 reconciler: effectiveCuaMode, virtual desktop cua-driver-mcp insert, desktop cua-animations, schedule lock-off, and remoteApproval config', () => {
+    const vdDir = join(work, 'phase3-vd-dsh')
+    mkdirSync(join(vdDir, 'profiles', 'web'), { recursive: true })
+    mkdirSync(join(vdDir, 'profiles', 'desktop'), { recursive: true })
+
+    // 1. CUA disabled appends cua-driver-mcp to denyMcp and disables ui-cua + cua-runtime.
+    const disabledEntries = managedPatchEntries({ ...base, cua: { disabled: true, mode: 'disabled' } }, {
+      targetProfile: 'web',
+      dshHome: vdDir,
+      builtinPlugins: { workbench: '/opt/wb', enterpriseHost: '/opt/eh' },
+      virtualDesktopCua: { cuaDriverMcpEntry: '/opt/cua-driver-mcp' },
+    })
+    assert.deepEqual(disabledEntries.find((e) => e?.id === 'ui-cua'), { id: 'ui-cua', disabled: true })
+    assert.deepEqual(disabledEntries.find((e) => e?.id === 'cua-runtime'), { id: 'cua-runtime', disabled: true })
+    const denyMcp = disabledEntries.find((e) => e?.id === WORKBENCH_PLUGIN_ID)?.config?.denyMcp ?? []
+    assert.ok(denyMcp.some((m) => m.server === 'cua-driver-mcp'), 'disabled CUA must deny cua-driver-mcp server')
+    assert.equal(disabledEntries.flatMap((e) => Array.isArray(e?.insert) ? e.insert : []).some((r) => r.id === CUA_DRIVER_MCP_ID), false)
+
+    // 2. Virtual desktop with approval-required inserts @deepseek-ai/dsh-computer-use + cua-driver-mcp with absolute /usr/local/bin/cua-driver.
+    const vdEntries = managedPatchEntries({ ...base, cua: { mode: 'approval-required' }, schedule: { personalEnabled: false } }, {
+      targetProfile: 'web',
+      dshHome: vdDir,
+      webManaged: true,
+      builtinPlugins: { workbench: '/opt/wb', enterpriseHost: '/opt/eh' },
+      virtualDesktopCua: {
+        driverCommand: '/usr/local/bin/cua-driver',
+        cuaDriverMcpEntry: '/opt/cua-driver-mcp/lib/index.js',
+      },
+      remoteApprovalConfig: { deviceId: 'dev-vd-1' },
+    })
+    const vdInserted = vdEntries.flatMap((e) => Array.isArray(e?.insert) ? e.insert : [])
+    const cuaRow = vdInserted.find((r) => r.id === CUA_COMPUTER_USE_ID)
+    const driverRow = vdInserted.find((r) => r.id === CUA_DRIVER_MCP_ID)
+    assert.equal(cuaRow?.name, '@deepseek-ai/dsh-computer-use')
+    assert.equal(driverRow?.config?.command, '/usr/local/bin/cua-driver')
+    assert.deepEqual(driverRow?.config?.args, ['mcp'])
+    const ehRow = vdEntries.find((e) => e?.id === ENTERPRISE_HOST_PLUGIN_ID)
+    assert.equal(ehRow?.config?.remoteApproval?.cuaMode, 'approval-required')
+    assert.equal(ehRow?.config?.remoteApproval?.deviceId, 'dev-vd-1')
+    assert.deepEqual(vdEntries.find((e) => e?.id === 'schedule'), { id: 'schedule', disabled: true })
+    assert.deepEqual(vdEntries.find((e) => e?.id === 'ui-schedule'), { id: 'ui-schedule', disabled: true })
+
+    // 3. Desktop with enterpriseHostAvailable + forceCuaApprovalRequired + enableCuaAnimations forwards through applyDesiredState.
+    const deskLocked = join(vdDir, 'desktop-locked.patch.yml')
+    const deskRes = applyDesiredState({ ...base, cua: { mode: 'enabled' }, schedule: { personalEnabled: false } }, {
+      targetProfile: 'desktop',
+      dshHome: vdDir,
+      lockedOverlayPath: deskLocked,
+      policyPluginAvailable: true,
+      enterpriseHostAvailable: true,
+      forceCuaApprovalRequired: true,
+      enableCuaAnimations: true,
+      remoteApprovalConfig: { enabled: true },
+    })
+    assert.deepEqual(deskRes.problems, [])
+    const deskLockedRows = parseYaml(readFileSync(deskLocked, 'utf8'))
+    assert.deepEqual(deskLockedRows.find((r) => r?.id === CUA_ANIMATIONS_ID), { id: CUA_ANIMATIONS_ID, disabled: false })
+    assert.deepEqual(deskLockedRows.find((r) => r?.id === 'ui-cua'), { id: 'ui-cua', config: { blockAnimations: false } })
+    const deskEh = deskLockedRows.find((r) => r?.id === ENTERPRISE_HOST_PLUGIN_ID)
+    assert.equal(deskEh?.config?.remoteApproval?.cuaMode, 'approval-required')
+    assert.deepEqual(deskLockedRows.find((r) => r?.id === 'schedule'), { id: 'schedule', disabled: true })
+    assert.ok(LOCKED_PATCH_IDS.has(CUA_COMPUTER_USE_ID) && LOCKED_PATCH_IDS.has(CUA_DRIVER_MCP_ID) && LOCKED_PATCH_IDS.has(CUA_ANIMATIONS_ID))
+
+    // 4. Fail-closed downgrade: approval-required without enterpriseHostPlugin must disable CUA and report problem.
+    const noHostLocked = join(vdDir, 'no-host-locked.patch.yml')
+    const noHostRes = applyDesiredState({ ...base, cua: { mode: 'approval-required' } }, {
+      targetProfile: 'desktop',
+      dshHome: vdDir,
+      lockedOverlayPath: noHostLocked,
+      policyPluginAvailable: true,
+      enterpriseHostAvailable: false,
+    })
+    assert.ok(noHostRes.problems.length > 0, 'approval-required without enterpriseHostPlugin must record a fail-closed problem')
+    const noHostRows = parseYaml(readFileSync(noHostLocked, 'utf8'))
+    assert.deepEqual(noHostRows.find((r) => r?.id === 'ui-cua'), { id: 'ui-cua', disabled: true })
+    assert.deepEqual(noHostRows.find((r) => r?.id === 'cua-runtime'), { id: 'cua-runtime', disabled: true })
+
+    // 5. virtualDesktopCua.browserUseEntries IDs stay locked inside the locked overlay & workbench lockedIds.
+    const vdLockedPath = join(vdDir, 'vd-browser-locked.patch.yml')
+    const vdBrowserRes = applyDesiredState({ ...base, cua: { mode: 'approval-required' } }, {
+      targetProfile: 'web',
+      dshHome: vdDir,
+      lockedOverlayPath: vdLockedPath,
+      builtinPlugins: { workbench: '/opt/wb', enterpriseHost: '/opt/eh' },
+      virtualDesktopCua: {
+        cuaDriverMcpEntry: '/opt/cua-driver-mcp/lib/index.js',
+        browserUseEntries: [{ id: 'vd-browser-use', entry: '@deepseek-ai/dsh-browser-use' }],
+      },
+    })
+    assert.deepEqual(vdBrowserRes.problems, [])
+    const vdLockedRows = parseYaml(readFileSync(vdLockedPath, 'utf8'))
+    const vdLockedInserted = vdLockedRows.flatMap((r) => (Array.isArray(r?.insert) ? r.insert : []))
+    assert.ok(vdLockedInserted.some((r) => r.id === 'vd-browser-use'), 'browserUseEntries must land in locked overlay')
+    const wbLockedIds = vdLockedRows.find((r) => r?.id === WORKBENCH_PLUGIN_ID)?.config?.lockedIds ?? []
+    assert.ok(wbLockedIds.includes('vd-browser-use'), 'browserUseEntries IDs must be included in workbench lockedIds')
+    console.log('✓ Phase 3 reconciler CUA modes, fail-closed downgrade, virtual desktop insert, schedule lock-off, and remoteApproval config verified')
   })
 
 })

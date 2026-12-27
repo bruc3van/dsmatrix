@@ -150,11 +150,39 @@ export interface ServerConfig {
     token: string
     internalServerUrl?: string
     webImage: string
+    virtualDesktopImage?: string
+    virtualDesktopCpus: number
+    virtualDesktopMemoryBytes: number
+    vncTakeoverTimeoutSeconds: number
     defaultMemoryBytes: number
     defaultDiskQuotaBytes: number
     defaultCpus: number
     idleTimeoutMinutes: number
     maxActivePerTenant: number
+  }
+  /** Optional enterprise IM webhook verification & outbound notification configuration (Phase 3). */
+  imWebhook?: {
+    feishu?: {
+      verificationToken?: string
+      encryptKey?: string
+      appId?: string
+      appSecret?: string
+      apiBase: string
+    }
+    dingtalk?: {
+      signSecret?: string
+      clientId?: string
+      clientSecret?: string
+      apiBase: string
+    }
+    wecom?: {
+      callbackToken?: string
+      callbackAesKey?: string
+      corpId?: string
+      agentId?: string
+      secret?: string
+      apiBase: string
+    }
   }
   /** Lifetime (seconds) of short-lived HMAC `X-DSMatrix-Ticket` headers injected by `/app/:workspaceId/*`. */
   webTicketTtlSeconds: number
@@ -382,17 +410,68 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     const internalServerUrl = internalServerUrlRaw !== undefined && internalServerUrlRaw !== ''
       ? new URL(internalServerUrlRaw).origin
       : undefined
+    const virtualDesktopImage = env['DSMATRIX_VIRTUAL_DESKTOP_IMAGE']?.trim() || undefined
     config.orchestrator = {
       url: new URL(orchestratorUrl).href.replace(/\/+$/u, ''),
       token: orchestratorToken,
       ...(internalServerUrl !== undefined ? { internalServerUrl } : {}),
       webImage: env['DSMATRIX_WEB_IMAGE']?.trim() || 'dsmatrix-web:latest',
+      ...(virtualDesktopImage !== undefined ? { virtualDesktopImage } : {}),
+      virtualDesktopCpus: boundedInt(env['DSMATRIX_VIRTUAL_DESKTOP_CPUS'], 2, 1, 32, 'DSMATRIX_VIRTUAL_DESKTOP_CPUS'),
+      virtualDesktopMemoryBytes: boundedInt(env['DSMATRIX_VIRTUAL_DESKTOP_MEMORY_MB'], 4096, 512, 65536, 'DSMATRIX_VIRTUAL_DESKTOP_MEMORY_MB') * 1024 * 1024,
+      vncTakeoverTimeoutSeconds: boundedInt(env['DSMATRIX_VNC_TAKEOVER_TIMEOUT_SECONDS'], 300, 30, 3600, 'DSMATRIX_VNC_TAKEOVER_TIMEOUT_SECONDS'),
       defaultMemoryBytes: boundedInt(env['DSMATRIX_WEB_MEMORY_MB'], 2048, 256, 65536, 'DSMATRIX_WEB_MEMORY_MB') * 1024 * 1024,
       defaultDiskQuotaBytes: boundedInt(env['DSMATRIX_WEB_DISK_QUOTA_MB'], 2048, 256, 512000, 'DSMATRIX_WEB_DISK_QUOTA_MB') * 1024 * 1024,
       defaultCpus: boundedInt(env['DSMATRIX_WEB_CPUS'], 2, 1, 32, 'DSMATRIX_WEB_CPUS'),
       idleTimeoutMinutes: boundedInt(env['DSMATRIX_WEB_IDLE_MINUTES'], 30, 1, 1440, 'DSMATRIX_WEB_IDLE_MINUTES'),
       maxActivePerTenant: boundedInt(env['DSMATRIX_WEB_MAX_ACTIVE'], 50, 1, 1000, 'DSMATRIX_WEB_MAX_ACTIVE'),
     }
+  }
+  const imWebhook: NonNullable<ServerConfig['imWebhook']> = {}
+  const feishuVerify = env['FEISHU_VERIFICATION_TOKEN']?.trim() || undefined
+  const feishuEncrypt = env['FEISHU_ENCRYPT_KEY']?.trim() || undefined
+  const feishuAppId = env['FEISHU_BOT_APP_ID']?.trim() || env['FEISHU_APP_ID']?.trim() || undefined
+  const feishuAppSecret = env['FEISHU_BOT_APP_SECRET']?.trim() || env['FEISHU_APP_SECRET']?.trim() || undefined
+  const feishuApiBase = (env['FEISHU_API_BASE']?.trim() || env['FEISHU_API_URL']?.trim() || 'https://open.feishu.cn').replace(/\/+$/u, '')
+  if (feishuVerify !== undefined || feishuEncrypt !== undefined) {
+    imWebhook.feishu = {
+      ...(feishuVerify !== undefined ? { verificationToken: feishuVerify } : {}),
+      ...(feishuEncrypt !== undefined ? { encryptKey: feishuEncrypt } : {}),
+      ...(feishuAppId !== undefined ? { appId: feishuAppId } : {}),
+      ...(feishuAppSecret !== undefined ? { appSecret: feishuAppSecret } : {}),
+      apiBase: new URL(feishuApiBase).origin,
+    }
+  }
+  const dingSignSecret = env['DINGTALK_WEBHOOK_SIGN_SECRET']?.trim() || undefined
+  const dingClientId = env['DINGTALK_CLIENT_ID']?.trim() || undefined
+  const dingClientSecret = env['DINGTALK_CLIENT_SECRET']?.trim() || undefined
+  const dingApiBase = (env['DINGTALK_API_BASE']?.trim() || env['DINGTALK_API_URL']?.trim() || 'https://api.dingtalk.com').replace(/\/+$/u, '')
+  if (dingSignSecret !== undefined) {
+    imWebhook.dingtalk = {
+      signSecret: dingSignSecret,
+      ...(dingClientId !== undefined ? { clientId: dingClientId } : {}),
+      ...(dingClientSecret !== undefined ? { clientSecret: dingClientSecret } : {}),
+      apiBase: new URL(dingApiBase).origin,
+    }
+  }
+  const wecomToken = env['WECOM_CALLBACK_TOKEN']?.trim() || undefined
+  const wecomAesKey = env['WECOM_CALLBACK_AES_KEY']?.trim() || undefined
+  const wecomCorpId = env['WECOM_CORP_ID']?.trim() || undefined
+  const wecomAgentId = env['WECOM_AGENT_ID']?.trim() || undefined
+  const wecomSecret = env['WECOM_SECRET']?.trim() || undefined
+  const wecomApiBase = (env['WECOM_API_BASE']?.trim() || env['WECOM_API_URL']?.trim() || 'https://qyapi.weixin.qq.com').replace(/\/+$/u, '')
+  if (wecomToken !== undefined && wecomAesKey !== undefined) {
+    imWebhook.wecom = {
+      callbackToken: wecomToken,
+      callbackAesKey: wecomAesKey,
+      ...(wecomCorpId !== undefined ? { corpId: wecomCorpId } : {}),
+      ...(wecomAgentId !== undefined ? { agentId: wecomAgentId } : {}),
+      ...(wecomSecret !== undefined ? { secret: wecomSecret } : {}),
+      apiBase: new URL(wecomApiBase).origin,
+    }
+  }
+  if (Object.keys(imWebhook).length > 0) {
+    config.imWebhook = imWebhook
   }
   const directory = directoryFrom(env)
   if (directory !== undefined) config.directory = directory

@@ -1,0 +1,103 @@
+# DSMatrix cloud Linux virtual desktop container (Phase 3).
+# Based on glibc Debian bookworm with full upstream Web frontend, pinned Rust `cua-driver`
+# binary (`cua-driver-rs-v0.28.0` / `1b50c02e2d34734f64d2d22f54eb76cc97b4a663`), Xvfb,
+# fluxbox, Chromium, LibreOffice/Poppler/CJK fonts, locked Python 3.12 + Node office libs,
+# and on-demand loopback-only X11VNC/websockify for timed human takeover.
+# Build from repository root:
+#   docker build -f deploy/Dockerfile.virtual-desktop -t dsmatrix-virtual-desktop:latest .
+
+FROM rust:1.86-bookworm AS cua-driver-builder
+ARG CUA_DRIVER_REPO=https://github.com/trycua/cua
+ARG CUA_DRIVER_TAG=cua-driver-rs-v0.28.0
+ARG CUA_DRIVER_COMMIT=1b50c02e2d34734f64d2d22f54eb76cc97b4a663
+ARG CUA_DRIVER_TARBALL_SHA256=9d27ed3c32830045245dc5fad38b74dacf75c6b4a36f241ed445fad3c3511ebf
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl pkg-config libx11-dev libxtst-dev libxi-dev libxrandr-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src/cua
+RUN curl -fsSL "${CUA_DRIVER_REPO}/archive/${CUA_DRIVER_COMMIT}.tar.gz" -o /tmp/cua.tar.gz \
+    && echo "${CUA_DRIVER_TARBALL_SHA256}  /tmp/cua.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/cua.tar.gz --strip-components=1 \
+    && rm -f /tmp/cua.tar.gz \
+    && cargo build --release --manifest-path libs/cua-driver/rust/Cargo.toml --bin cua-driver \
+    && install -m 0755 libs/cua-driver/rust/target/release/cua-driver /usr/local/bin/cua-driver \
+    && /usr/local/bin/cua-driver --version
+
+FROM node:24-bookworm-slim AS builder
+WORKDIR /repo
+ENV CI=true COREPACK_ENABLE_DOWNLOAD_PROMPT=0 DSH_TYPESCRIPT_COMPILER=typescript6
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates git python3 python3-pip python3-venv make g++ musl-tools pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+RUN corepack enable
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY packages/protocol/package.json packages/protocol/package.json
+COPY packages/security-policy/package.json packages/security-policy/package.json
+COPY packages/runtime-reconciler/package.json packages/runtime-reconciler/package.json
+COPY packages/knowledge-plugin/package.json packages/knowledge-plugin/package.json
+COPY packages/enterprise-host-plugin/package.json packages/enterprise-host-plugin/package.json
+COPY packages/orchestrator/package.json packages/orchestrator/package.json
+COPY packages/runner/package.json packages/runner/package.json
+COPY apps/server/package.json apps/server/package.json
+COPY apps/console/package.json apps/console/package.json
+RUN pnpm install --frozen-lockfile
+COPY . .
+RUN node scripts/upstream-apply.mjs \
+    && node scripts/upstream-check.mjs \
+    && (cd upstream/deepseek-harness && corepack pnpm install --frozen-lockfile \
+        && corepack pnpm exec tsx scripts/compile-referenced-projects.ts host-libraries \
+        && corepack pnpm --filter @deepseek-ai/dsh-typert-registry run bundle \
+        && corepack pnpm --filter @deepseek-ai/dsh-api-gateway run bundle \
+        && corepack pnpm run build:lib:client \
+        && corepack pnpm run build:web \
+        && corepack pnpm --dir native/system run build:native) \
+    && node scripts/build-pro.mjs \
+    && python3 -m venv /opt/dsmatrix-venv \
+    && /opt/dsmatrix-venv/bin/pip install --no-cache-dir --require-hashes -r runtime-packs/agent/requirements.lock \
+    && mkdir -p /opt/dsmatrix-node-libs \
+    && cp runtime-packs/agent/package.json runtime-packs/agent/pnpm-lock.yaml runtime-packs/agent/pnpm-workspace.yaml /opt/dsmatrix-node-libs/ \
+    && (cd /opt/dsmatrix-node-libs && pnpm install --frozen-lockfile --prod)
+
+FROM node:24-bookworm-slim
+LABEL org.opencontainers.image.title="DSMatrix Virtual Desktop Workspace" \
+  org.opencontainers.image.description="Isolated persistent Linux virtual desktop with CUA driver, Chromium, office suite, and on-demand loopback noVNC." \
+  org.opencontainers.image.source="https://github.com/bruc3van/dsmatrix" \
+  org.opencontainers.image.licenses="LicenseRef-DSMatrix-Open-Source-License"
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates tini bubblewrap xvfb fluxbox x11vnc chromium \
+      libreoffice poppler-utils fonts-noto-cjk python3 python3-venv \
+      libx11-6 libxtst6 libxi6 libxrandr2 \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system dsmatrix && useradd --system --gid dsmatrix --create-home --home-dir /home/dsmatrix dsmatrix \
+    && mkdir -p /data/workspace /data/workspace/chromium-profile && chown -R dsmatrix:dsmatrix /data/workspace
+WORKDIR /repo
+COPY --from=cua-driver-builder /usr/local/bin/cua-driver /usr/local/bin/cua-driver
+COPY --from=builder /repo/node_modules /repo/node_modules
+COPY --from=builder /repo/package.json /repo/pnpm-workspace.yaml /repo/LICENSE /repo/NOTICE ./
+COPY --from=builder /repo/packages /repo/packages
+COPY --from=builder /repo/.build /repo/.build
+COPY --from=builder /repo/upstream/deepseek-harness /repo/upstream/deepseek-harness
+COPY --from=builder /opt/dsmatrix-venv /opt/dsmatrix-venv
+COPY --from=builder /opt/dsmatrix-node-libs /opt/dsmatrix-node-libs
+RUN /usr/local/bin/cua-driver --version
+ENV NODE_ENV=production \
+  DISPLAY=:99 \
+  PATH="/opt/dsmatrix-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+  VIRTUAL_ENV=/opt/dsmatrix-venv \
+  NODE_PATH=/opt/dsmatrix-node-libs/node_modules \
+  DSMATRIX_WEB_DATA_DIR=/data/workspace \
+  DSMATRIX_VIRTUAL_DESKTOP=1 \
+  DSMATRIX_VNC_PORT=6080 \
+  DSMATRIX_CUA_DRIVER_CMD=/usr/local/bin/cua-driver \
+  DSMATRIX_CUA_DRIVER_MCP_ENTRY=/repo/upstream/deepseek-harness/packages/experimental/computer-use-cua-driver-mcp/lib/index.js \
+  DSMATRIX_WORKBENCH_PLUGIN=/repo/.build/workbench-plugin/lib/index.js \
+  DSMATRIX_KNOWLEDGE_PLUGIN=/repo/.build/knowledge-plugin/lib/index.js \
+  DSMATRIX_ENTERPRISE_HOST_PLUGIN=/repo/.build/enterprise-host-plugin/lib/index.js \
+  DSH_TELEMETRY_DISABLED=1 \
+  DSH_PRO_PLUGIN_MANAGER_GUARD=/repo/.build/pro-plugin-manager-guard.cjs \
+  DSH_BIN=/repo/upstream/deepseek-harness/apps/cli/lib/bin.js
+USER dsmatrix
+WORKDIR /data/workspace
+EXPOSE 3080 6080
+ENTRYPOINT ["/usr/bin/tini", "--", "node", "/repo/packages/runner/src/cli.ts"]
+CMD ["web", "--managed", "--virtual-desktop"]

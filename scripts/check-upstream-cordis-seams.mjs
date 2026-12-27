@@ -746,7 +746,365 @@ describe('upstream Cordis seams contract probe', () => {
         assert.ok(webDenied.includes('plugin_manager') && webDenied.includes('plugin_market'))
       }
 
-      console.log('✓ Phase 2 upstream Cordis seams verified (enterprise-host auth/scheduleSync + web profile overlay)')
+      // 9. Phase 3: real compiled upstream SessionStore, AgentRegistry, ApprovalService, UserQuestionService, ToolsService, SystemPrompt + guard-plugin + enterprise-host-plugin remoteApproval synergy (zero mocks).
+      {
+        const { Context: CordisContext } = await importFile(join(UPSTREAM_DIR, 'vendor', 'cordis', 'lib', 'index.js'))
+        const { default: SessionStore } = await importFile(join(UPSTREAM_DIR, 'packages', 'core', 'session-store', 'lib', 'index.js'))
+        const { buildSessionHeader } = await importFile(join(UPSTREAM_DIR, 'packages', 'core', 'session', 'lib', 'index.js'))
+        const { default: AgentRegistry } = await importFile(join(UPSTREAM_DIR, 'packages', 'core', 'agent', 'lib', 'index.js'))
+        const { default: PersistedSessionDataService } = await importFile(join(UPSTREAM_DIR, 'packages', 'session', 'session-data-persisted', 'lib', 'index.js'))
+        const { default: SessionProjectionRegistry } = await importFile(join(UPSTREAM_DIR, 'packages', 'session', 'session-projection', 'lib', 'index.js'))
+        const { ApprovalService } = await importFile(join(UPSTREAM_DIR, 'packages', 'interaction', 'user-approval', 'lib', 'index.js'))
+        const { UserQuestionService, UserQuestionError, TIMED_WAIT_PARAMETER } = await importFile(join(UPSTREAM_DIR, 'packages', 'interaction', 'user-questions', 'lib', 'index.js'))
+        const { ToolsService } = await importFile(join(UPSTREAM_DIR, 'packages', 'core', 'tools', 'lib', 'index.js'))
+        const NativeToolRegistry = await importFile(join(UPSTREAM_DIR, 'packages', 'core', 'tool-registry-native', 'lib', 'index.js'))
+        const { SystemPrompt } = await importFile(join(UPSTREAM_DIR, 'packages', 'core', 'system-prompt', 'lib', 'index.js'))
+        const { createToolResultMessage, createUserMessage } = await importFile(join(UPSTREAM_DIR, 'packages', 'llm', 'llm', 'lib', 'index.js'))
+        const { applySecurityGuard } = await importFile(join(ROOT_DIR, 'src', 'workbench-plugin', 'host', 'security', 'guard-plugin.ts'))
+
+        let nextOutcome = 'approved'
+        const vncActions = []
+        const createdApprovals = []
+        let lateReplyDelayMs = 0
+        const aprMap = new Map()
+        const bridgeTimers = new Set()
+        let aprSeq = 0
+        const scheduleBridgeTimer = (fn, ms) => {
+          const timer = setTimeout(() => {
+            bridgeTimers.delete(timer)
+            fn()
+          }, ms)
+          bridgeTimers.add(timer)
+          return timer
+        }
+        const bridgeSrv = createServer((req, res) => {
+          const chunks = []
+          req.on('data', (c) => chunks.push(c))
+          req.on('end', () => {
+            const raw = Buffer.concat(chunks).toString('utf8')
+            const body = raw.trim() ? JSON.parse(raw) : {}
+            const u = new URL(req.url ?? '/', 'http://127.0.0.1')
+            if (req.method === 'POST' && u.pathname === '/vnc/session') {
+              vncActions.push(body.action)
+              res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true }))
+              return
+            }
+            if (req.method === 'POST' && u.pathname === '/approvals') {
+              const id = `apr-seam-${String(++aprSeq)}`
+              const rec = {
+                id,
+                ...body,
+                status: lateReplyDelayMs > 0 ? 'pending' : nextOutcome,
+                decision: lateReplyDelayMs > 0 ? null : { note: `decision-${nextOutcome}` },
+              }
+              aprMap.set(id, rec)
+              createdApprovals.push(rec)
+              if (lateReplyDelayMs > 0) {
+                const delay = lateReplyDelayMs
+                const finalStatus = nextOutcome
+                scheduleBridgeTimer(() => {
+                  const item = aprMap.get(id)
+                  if (item) {
+                    item.status = finalStatus
+                    item.decision = { note: 'late-remote-answer' }
+                  }
+                }, delay)
+              }
+              res.writeHead(201, { 'content-type': 'application/json' }).end(JSON.stringify(rec))
+              return
+            }
+            if (req.method === 'GET' && u.pathname.startsWith('/approvals/')) {
+              const id = decodeURIComponent(u.pathname.slice('/approvals/'.length))
+              const waitMs = Math.min(2000, Number(u.searchParams.get('waitMs') ?? '0'))
+              const item = aprMap.get(id)
+              if (!item) {
+                res.writeHead(404, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'not_found' }))
+                return
+              }
+              if (item.status !== 'pending' || waitMs <= 0) {
+                res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(item))
+                return
+              }
+              const deadline = Date.now() + waitMs
+              const poll = () => {
+                if (res.writableEnded || res.destroyed) return
+                if (item.status !== 'pending' || Date.now() >= deadline) {
+                  res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(item))
+                  return
+                }
+                scheduleBridgeTimer(poll, 25)
+              }
+              poll()
+              return
+            }
+            res.writeHead(404).end()
+          })
+        })
+        await new Promise((ok) => bridgeSrv.listen(0, '127.0.0.1', ok))
+        const bridgeUrl = `http://127.0.0.1:${String(bridgeSrv.address().port)}`
+
+        const seamCtx = new CordisContext()
+        let guardRuntime
+        try {
+          await seamCtx.plugin(SessionStore)
+          await seamCtx.plugin(PersistedSessionDataService)
+          await seamCtx.plugin(SessionProjectionRegistry)
+          await seamCtx.plugin(AgentRegistry)
+          await seamCtx.plugin(SystemPrompt)
+          await seamCtx.plugin(ToolsService)
+          await seamCtx.plugin(NativeToolRegistry)
+          await seamCtx.plugin(ApprovalService, { policy: 'ask' })
+          await seamCtx.plugin(UserQuestionService)
+          seamCtx.provide('workingDirectory', { get: () => work })
+          // Mount workbench security guardrails FIRST (with both a deny category and a prompt category),
+          // then enterprise-host remoteApproval to verify zero-loss dual-plugin synergy.
+          guardRuntime = applySecurityGuard(seamCtx, {
+            enterprise: true,
+            clientHome: work,
+            deny: ['web_search'],
+            security: {
+              locked: false,
+              commands: {
+                enabled: true,
+                categories: {
+                  'destructive-fs': { effect: 'deny', onNonInteractive: 'deny' },
+                },
+              },
+              network: {
+                egress: {
+                  allowIntranetHttp: false,
+                  remoteHttpEffect: 'prompt',
+                },
+              },
+            },
+          })
+          await seamCtx.plugin(hostPlugin, {
+            remoteApproval: {
+              enabled: true,
+              cuaMode: 'approval-required',
+              requiredApprovalMcpServers: ['erp'],
+              bridgeSocket: bridgeUrl,
+              bridgeToken: 'seam-tok',
+              timeoutMs: 2000,
+              pollWaitMs: 100,
+              timedForegroundMs: 120,
+            },
+          })
+          for (let i = 0; i < 40 && seamCtx.get('tools')?.get('request_human_takeover') === undefined; i += 1) {
+            await new Promise((r) => setTimeout(r, 10))
+          }
+
+          // Create a real store-owned upstream Session via PersistedSessionDataService + SessionStore and enter an agent backed by it in AgentRegistry.
+          const sessionDataSvc = seamCtx.get('sessionData')
+          const sessionStore = seamCtx.get('sessions')
+          const realSessionData = await sessionDataSvc.create(buildSessionHeader('sess-seam-real-1', { cwd: work }))
+          const realSession = sessionStore.prepare(realSessionData, { mode: 'create' })
+          sessionStore.enter(realSession)
+          sessionStore.announce(realSession)
+          realSession.append('turn/start', { turn: 1 })
+          realSession.append('user/message', createUserMessage({
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'seam test turn' }],
+          }), { surfaceOp: 'append' })
+
+          const steeredMessages = []
+          const realAgent = {
+            id: realSession.id,
+            session: realSession,
+            inbox: { nextTurn: [], nextStep: steeredMessages },
+            steer: (msg) => { steeredMessages.push(msg) },
+            inject: () => {},
+          }
+          seamCtx.get('agents').enter(realAgent)
+
+          const approvalAuditEvents = []
+          seamCtx.on('session/event', (subject, event) => {
+            if (subject === realSession && (event.type === 'approval/asked' || event.type === 'approval/decided')) {
+              approvalAuditEvents.push({ type: event.type, data: { ...event.data } })
+            }
+          })
+
+          // 9a. `tools/pre-execute`: guard-plugin deny for dangerous shell command wins with zero duplicate approvals.
+          const bashDecision = await seamCtx.waterfall('tools/pre-execute', {
+            name: 'bash',
+            callId: 'c-bash-1',
+            arguments: { command: 'rm -rf /' },
+          }, async () => ({ kind: 'allow' }))
+          assert.equal(bashDecision.kind, 'deny', 'guard-plugin deny must win over remoteApproval')
+          assert.equal(createdApprovals.length, 0)
+
+          // 9b. `tools/pre-execute`: native `cua`, `cua_run_code`, `mcp__cua-driver-mcp__click`, `mcp__erp__pay`,
+          // AND guard-plugin `effect: 'prompt'` (remote HTTP) all return `{ kind: 'ask' }`.
+          const nativeCuaDecision = await seamCtx.waterfall('tools/pre-execute', {
+            name: 'cua',
+            callId: 'c-cua-native',
+            arguments: { action: 'screenshot' },
+          }, async () => ({ kind: 'allow' }))
+          assert.equal(nativeCuaDecision.kind, 'ask', 'native cua tool must trigger ask under approval-required')
+          const nativeCuaCodeDecision = await seamCtx.waterfall('tools/pre-execute', {
+            name: 'cua_run_code',
+            callId: 'c-cua-code',
+            arguments: { code: 'click(1, 2)' },
+          }, async () => ({ kind: 'allow' }))
+          assert.equal(nativeCuaCodeDecision.kind, 'ask', 'native cua_run_code tool must trigger ask under approval-required')
+          const cuaDecision = await seamCtx.waterfall('tools/pre-execute', {
+            name: 'mcp__cua-driver-mcp__click',
+            callId: 'c-cua-1',
+            arguments: { x: 10, y: 20, password: 'plain-user-pass' },
+          }, async () => ({ kind: 'allow' }))
+          assert.equal(cuaDecision.kind, 'ask')
+          const erpDecision = await seamCtx.waterfall('tools/pre-execute', {
+            name: 'mcp__erp__pay',
+            callId: 'c-erp-1',
+            arguments: { amount: 100 },
+          }, async () => ({ kind: 'allow' }))
+          assert.equal(erpDecision.kind, 'ask')
+          const guardPromptDecision = await seamCtx.waterfall('tools/pre-execute', {
+            name: 'web_fetch',
+            callId: 'c-http-prompt-1',
+            arguments: { url: 'http://example.com/data', token: 'secret-tok-123' },
+          }, async () => ({ kind: 'allow' }))
+          assert.equal(guardPromptDecision.kind, 'ask', 'guard-plugin remoteHttpEffect=prompt must return ask')
+
+          // 9c. Real upstream ApprovalService.request() inside an open turn maps all 4 states cleanly,
+          // appends real `approval/asked` + `approval/decided` events, and preserves redacted arguments even when guard-plugin short-circuits!
+          const approvalSvc = seamCtx.get('approval')
+          nextOutcome = 'approved'
+          assert.equal(
+            await approvalSvc.request({ agent: realAgent, toolName: 'mcp__cua-driver-mcp__click', callId: 'c-cua-1', reason: 'click' }),
+            'allowed-once',
+          )
+          assert.equal(createdApprovals.at(-1)?.payload?.arguments?.password, '[REDACTED]')
+          assert.equal(
+            await approvalSvc.request({ agent: realAgent, toolName: 'web_fetch', callId: 'c-http-prompt-1', reason: 'remote plaintext http' }),
+            'allowed-once',
+          )
+          assert.equal(
+            createdApprovals.at(-1)?.payload?.arguments?.token,
+            '[REDACTED]',
+            'prepend observer must preserve redacted arguments when guard-plugin short-circuits tools/pre-execute with ask',
+          )
+          nextOutcome = 'denied'
+          assert.equal(
+            await approvalSvc.request({ agent: realAgent, toolName: 'mcp__erp__pay', callId: 'c-erp-1', reason: 'pay' }),
+            'rejected',
+          )
+          nextOutcome = 'expired'
+          assert.equal(
+            await approvalSvc.request({ agent: realAgent, toolName: 'mcp__erp__pay', callId: 'c-erp-2', reason: 'pay' }),
+            'unavailable',
+          )
+          const aborter = new AbortController()
+          aborter.abort()
+          assert.equal(
+            await approvalSvc.request({ agent: realAgent, toolName: 'mcp__erp__pay', callId: 'c-erp-3', reason: 'pay', signal: aborter.signal }),
+            'cancelled',
+          )
+          assert.equal(approvalAuditEvents.filter((e) => e.type === 'approval/asked').length, 5, 'real ApprovalService must append approval/asked for each request')
+          assert.equal(approvalAuditEvents.filter((e) => e.type === 'approval/decided').length, 5, 'real ApprovalService must append approval/decided for each request')
+
+          // 9d. Real upstream UserQuestionService: native CUA approval (timeout -> reconstructed UserQuestionError)
+          // + real askTimed + real userQuestionProjection + real uqSvc.answer() steering (zero monkey-patching)!
+          const uqSvc = seamCtx.get('userQuestions')
+          nextOutcome = 'approved'
+          lateReplyDelayMs = 0
+          const approvedQ = await uqSvc.ask({
+            questions: [{
+              id: 'q1',
+              question: 'Allow click?',
+              detail: 'Click submit button on ERP window',
+              options: [{ label: 'Allow' }, { label: 'Deny' }],
+              intent: { kind: 'approval', approve: 'Allow', reject: 'Deny' },
+            }],
+          })
+          assert.deepEqual(approvedQ.answers[0]?.selected, ['Allow'])
+
+          nextOutcome = 'expired'
+          await assert.rejects(
+            () => uqSvc.ask({
+              questions: [{ id: 'q2', question: 'Expired?' }],
+            }),
+            (err) => err instanceof UserQuestionError && err.code === 'ASK_TIMED_OUT',
+            'duck-typed UserQuestionError must be reconstructed into real upstream UserQuestionError',
+          )
+
+          // Real askTimed flow: append step/start + request/header + tool/call to realSession,
+          // call real uqSvc.askTimed(...) -> foreground cap expires -> returns { pending: true, callId } ->
+          // append tool/result -> background watcher calls real uqSvc.answer(realAgent, callId, answer) -> steers reply into realAgent!
+          const timedQuestions = [{ id: 'q3', question: 'Choose option', options: [{ label: 'OptA' }] }]
+          realSession.append('step/start', { turn: 1, step: 1 })
+          realSession.append('request/header', {
+            header: {
+              config: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+              tools: [{
+                name: 'ask_user_question',
+                description: 'Ask brief questions.',
+                parameters: {
+                  type: 'object',
+                  properties: {
+                    questions: { type: 'array' },
+                    [TIMED_WAIT_PARAMETER]: { type: 'integer' },
+                  },
+                },
+              }],
+            },
+            reason: 'initial',
+          })
+          realSession.append('tool/call', {
+            turn: 1,
+            step: 1,
+            callId: 'timed-call-1',
+            name: 'ask_user_question',
+            arguments: JSON.stringify({ questions: timedQuestions }),
+          })
+          nextOutcome = 'answered'
+          lateReplyDelayMs = 280
+          const timedResult = await uqSvc.askTimed({ agent: realAgent, questions: timedQuestions }, 'timed-call-1', 500)
+          assert.deepEqual(timedResult, { pending: true, callId: 'timed-call-1' }, 'askTimed must resolve pending when remote foreground cap expires')
+          realSession.append('tool/result', {
+            turn: 1,
+            step: 1,
+            message: createToolResultMessage({
+              callId: 'timed-call-1',
+              content: [{ type: 'text', text: JSON.stringify(timedResult) }],
+              isError: false,
+            }),
+          }, { surfaceOp: 'append' })
+          for (let i = 0; i < 60 && steeredMessages.length === 0; i += 1) {
+            await new Promise((r) => setTimeout(r, 25))
+          }
+          assert.equal(steeredMessages.length, 1, 'askTimed background watcher must invoke real uqSvc.answer and steer late reply into realAgent')
+          assert.deepEqual(steeredMessages[0].source, {
+            kind: 'user-question-reply',
+            callId: 'timed-call-1',
+            outcome: 'answered',
+          })
+          lateReplyDelayMs = 0
+
+          // 9e. Real upstream ToolsService registered `request_human_takeover` (host: 'independent') and SystemPrompt registered override context.
+          const toolsSvc = seamCtx.get('tools')
+          const takeoverTool = toolsSvc.get('request_human_takeover')
+          assert.ok(takeoverTool !== undefined, 'request_human_takeover tool must be registered in upstream ToolsService')
+          assert.equal(takeoverTool.host, 'independent')
+          nextOutcome = 'approved'
+          const takeoverOut = await takeoverTool.execute({ category: 'captcha', reason: 'Solve slider CAPTCHA' }, {})
+          assert.equal(takeoverOut.status, 'resumed')
+          assert.deepEqual(vncActions, ['start', 'stop'], 'request_human_takeover must start and stop /vnc/session')
+
+          const spSvc = seamCtx.get('systemPrompt')
+          const assembled = await spSvc.assemble()
+          assert.ok(JSON.stringify(assembled).includes('request_human_takeover'), 'systemPrompt.assemble() must include dsmatrix-human-takeover-policy context')
+        } finally {
+          for (const timer of bridgeTimers) clearTimeout(timer)
+          bridgeTimers.clear()
+          guardRuntime?.dispose?.()
+          await seamCtx.stop?.()
+          bridgeSrv.closeAllConnections?.()
+          await new Promise((ok) => bridgeSrv.close(ok))
+        }
+      }
+
+      console.log('✓ Phase 2+3 upstream Cordis seams verified (enterprise-host auth/scheduleSync/remoteApproval + web/VD overlays)')
     } finally {
       await sink.close()
       rmSync(work, { recursive: true, force: true })

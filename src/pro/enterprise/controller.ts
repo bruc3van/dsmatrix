@@ -19,7 +19,7 @@
 import { createHash, randomBytes, type X509Certificate } from 'node:crypto'
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
-import { API, canonicalJson, ENROLLMENT_SCHEMA, isLoopbackHost, keyFingerprint, MAX_SKILL_BUNDLE_BYTES, normalizeKeyFingerprint, parseAndValidateCaPem, validateDesiredState, verifyEnterpriseTlsCaBundle, type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanyPluginItem, type CompanySkill, type DesiredState, type DeviceAgentRuntimeReport, type EnterpriseBranding, type PersonalScheduleSyncRequest, type PersonalScheduleSyncResponse, type PublicKeyRecord, type QuotaListResponse, type SessionCatalogEntry, type SessionCatalogEntryInput, type StatusReport, type UserPreferencesPayload, type UserPreferencesResponse } from '@dsmatrix/protocol'
+import { API, canonicalJson, ENROLLMENT_SCHEMA, isLoopbackHost, keyFingerprint, MAX_SKILL_BUNDLE_BYTES, normalizeKeyFingerprint, parseAndValidateCaPem, validateDesiredState, verifyEnterpriseTlsCaBundle, type ApprovalRequestRecord, type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanyPluginItem, type CompanySkill, type ComputerNodeRecord, type CreateApprovalRequestInput, type CreateMemberRunRequest, type DecideApprovalRequestInput, type DesiredState, type DeviceAgentRuntimeReport, type EnterpriseBranding, type PersonalScheduleSyncRequest, type PersonalScheduleSyncResponse, type PublicKeyRecord, type QuotaListResponse, type SessionCatalogEntry, type SessionCatalogEntryInput, type StatusReport, type UserPreferencesPayload, type UserPreferencesResponse } from '@dsmatrix/protocol'
 import { writeAtomicFile } from '../atomic-file.ts'
 import { PLUGIN_MARKET_BUNDLE } from '../bundled-market/index.ts'
 import type { ClientSettings } from '../client-settings.ts'
@@ -99,6 +99,10 @@ export interface EnterpriseOptions {
   chinese: () => boolean
   /** Whether the unified workbench/policy plugin is present in this build. */
   policyPluginAvailable(): boolean
+  /** Whether the bundled enterprise-host plugin is present in this build. */
+  enterpriseHostPluginAvailable?(): boolean
+  /** Desktop computer-node / remote-dispatch mode toggle from client settings. */
+  desktopNodeOptions?(): { readonly allowRemoteDispatch: boolean; readonly computerNodeMode: boolean }
   secrets(): SecretCodec | Promise<SecretCodec>
   openBrowser: (url: string) => Promise<void>
   /** Bring the client back in front once the browser sign-in has finished. */
@@ -642,6 +646,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       openBrowser: options.openBrowser,
       clientVersion: options.clientVersion,
       chinese: options.chinese,
+      deviceKind: () => (options.desktopNodeOptions?.().computerNodeMode === true ? 'computer_node' : 'desktop'),
       fetchImpl: options.fetchImpl ?? (ca !== undefined ? createNodeCaFetch(ca.pem) : undefined),
       callbackPage: callbackPage(),
     })
@@ -1110,6 +1115,12 @@ export function createEnterpriseController(options: EnterpriseOptions) {
   const skillBlobsDir = join(root, 'skill-blobs')
 
   function applyLocalFiles(state: DesiredState) {
+    const nodeOpts = options.desktopNodeOptions?.()
+    const allowRemoteDispatch = nodeOpts?.allowRemoteDispatch === true
+    const computerNodeMode = nodeOpts?.computerNodeMode === true
+    const isEverydayRemoteDesktop = allowRemoteDispatch && !computerNodeMode
+    const devId = currentDeviceId()
+    const enableRemoteApproval = allowRemoteDispatch || computerNodeMode || state.cua?.mode === 'approval-required'
     return applyDesiredState(state, {
       dshHome: dshHome(),
       targetProfile: DESKTOP_PROFILE,
@@ -1117,9 +1128,25 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       lockedOverlayPath: lockedOverlayFile,
       skillBlobsDir,
       policyPluginAvailable: options.policyPluginAvailable(),
+      enterpriseHostAvailable: options.enterpriseHostPluginAvailable?.() ?? false,
+      ...(isEverydayRemoteDesktop ? { forceCuaApprovalRequired: true, enableCuaAnimations: true } : {}),
+      ...(enableRemoteApproval ? { remoteApprovalConfig: { enabled: true, ...(devId !== undefined ? { deviceId: devId } : {}) } } : {}),
+      enterpriseHostConfig: {
+        scheduleSync: {
+          enabled: state.schedule?.personalEnabled !== false,
+          ...(devId !== undefined ? { sourceDeviceId: devId } : {}),
+        },
+      },
       ...source.kind === 'server' && { serverUrl: source.enrollment.server },
       chinese: options.chinese,
     })
+  }
+
+  function reapplyLocalFiles(): { changed: boolean } {
+    const cached = readCache()
+    if (cached === undefined) return { changed: false }
+    const res = applyLocalFiles(cached.state)
+    return { changed: res.changed }
   }
 
   const inFlightSkillBundles = new Map<string, Promise<void>>()
@@ -2869,6 +2896,143 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     )
   }
 
+  async function listComputerNodes(): Promise<{ nodes: ComputerNodeRecord[] }> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能查看在线电脑节点', 'Sign in to your organisation to view computer nodes'),
+      current => current.listComputerNodes(),
+    )
+  }
+
+  async function listSchedules(): Promise<{ schedules: unknown[] }> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能查看个人日程', 'Sign in to your organisation to view personal schedules'),
+      current => current.listSchedules(),
+    )
+  }
+
+  async function updateComputerNode(deviceId: string, patch: { remoteDispatchEnabled?: boolean; deviceKind?: 'desktop' | 'computer_node' }): Promise<{ ok: boolean }> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能修改电脑节点配置', 'Sign in to your organisation to update computer node settings'),
+      current => current.updateComputerNode(deviceId, patch),
+    )
+  }
+
+  async function listRuns(status?: string): Promise<{ runs: unknown[] }> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能查看任务记录', 'Sign in to your organisation to view task runs'),
+      current => current.listRuns(status),
+    )
+  }
+
+  async function getRunDetail(runId: string): Promise<unknown> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能查看任务详情', 'Sign in to your organisation to view run detail'),
+      current => current.getRunDetail(runId),
+    )
+  }
+
+  async function createRun(input: CreateMemberRunRequest): Promise<unknown> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能远程派发任务', 'Sign in to your organisation to dispatch remote runs'),
+      current => current.createRun(input),
+    )
+  }
+
+  async function cancelRun(runId: string, reason?: string): Promise<unknown> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能取消任务', 'Sign in to your organisation to cancel runs'),
+      current => current.cancelRun(runId, reason),
+    )
+  }
+
+  async function pollDeviceRun(signal?: AbortSignal): Promise<import('@dsmatrix/protocol').DeviceRunPollResponse> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能接收远程任务', 'Sign in to your organisation to poll device runs'),
+      current => current.pollDeviceRun(signal),
+    )
+  }
+
+  async function heartbeatDeviceRun(runId: string, leaseToken: string, body: import('@dsmatrix/protocol').RunnerHeartbeatRequest): Promise<{ ok: true; leaseExpiresAt: number; cancel: boolean }> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能续租任务', 'Sign in to your organisation to heartbeat device runs'),
+      current => current.heartbeatDeviceRun(runId, leaseToken, body),
+    )
+  }
+
+  async function postDeviceRunEvents(runId: string, leaseToken: string, body: import('@dsmatrix/protocol').RunnerEventsBatchRequest): Promise<{ accepted: number; duplicates: number }> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能上报任务事件', 'Sign in to your organisation to upload device run events'),
+      current => current.postDeviceRunEvents(runId, leaseToken, body),
+    )
+  }
+
+  async function completeDeviceRun(runId: string, leaseToken: string, body: import('@dsmatrix/protocol').RunnerCompleteRequest): Promise<unknown> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能提交任务结果', 'Sign in to your organisation to complete device runs'),
+      current => current.completeDeviceRun(runId, leaseToken, body),
+    )
+  }
+
+  async function requestVncTicket(approvalId: string): Promise<{ ticket: string; url: string; expiresAt: string }> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能打开远程桌面接管', 'Sign in to your organisation to open takeover VNC'),
+      current => current.requestVncTicket(approvalId),
+    )
+  }
+
+  async function downloadRunArtifact(artifactId: string, destPath: string, signal?: AbortSignal): Promise<{ sizeBytes: number }> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能下载交付物', 'Sign in to your organisation to download run artifacts'),
+      current => current.downloadRunArtifact(artifactId, destPath, signal),
+    )
+  }
+
+  async function listApprovals(status?: string): Promise<{ approvals: ApprovalRequestRecord[] }> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能查看审批列表', 'Sign in to your organisation to view approvals'),
+      current => current.listApprovals(status),
+    )
+  }
+
+  async function createApproval(input: CreateApprovalRequestInput): Promise<ApprovalRequestRecord> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能发起审批请求', 'Sign in to your organisation to create approval requests'),
+      current => current.createApproval(input),
+    )
+  }
+
+  async function getApproval(id: string, waitMs = 0, signal?: AbortSignal): Promise<ApprovalRequestRecord> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能查询审批状态', 'Sign in to your organisation to query approval status'),
+      current => current.getApproval(id, waitMs, signal),
+    )
+  }
+
+  async function decideApproval(id: string, input: DecideApprovalRequestInput): Promise<ApprovalRequestRecord> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能处理审批', 'Sign in to your organisation to decide approvals'),
+      current => current.decideApproval(id, input),
+    )
+  }
+
+  async function uploadApprovalScreenshot(png: Buffer, signal?: AbortSignal): Promise<{ sha256: string; sizeBytes: number }> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能上传审批截图', 'Sign in to your organisation to upload approval screenshots'),
+      current => current.uploadApprovalScreenshot(png, signal),
+    )
+  }
+
+  async function fetchApprovalScreenshotDataUrl(id: string, signal?: AbortSignal): Promise<string | null> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能查看审批截图', 'Sign in to your organisation to view approval screenshots'),
+      current => current.fetchApprovalScreenshotDataUrl(id, signal),
+    )
+  }
+
+  function currentDeviceId(): string | undefined {
+    return serverSession()?.deviceId()
+  }
+
   function needsStartupSecrets(): boolean {
     return active() && source.kind === 'server' && existsSync(join(root, LOCAL_SESSION_FILE))
   }
@@ -2880,6 +3044,9 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     overlaySettings, status, diagnostics, signOut, previewJoinOrganisation, joinOrganisation, companySkills, setCompanySkill, companyMcps, setCompanyMcp, companyPlugins, installCompanyPlugin, removeCompanyPlugin, installAllPendingPlugins, companyQuotas,
     companyAccount, revokeOwnDevice, changeOwnPassword, companySkillSubmissions, submitCompanySkill, withdrawCompanySkillSubmission,
     getPreferences, updatePreferences, listSessionCatalog, syncSessionCatalog, syncPersonalSchedules,
+    listComputerNodes, listSchedules, updateComputerNode, listRuns, getRunDetail, createRun, cancelRun,
+    pollDeviceRun, heartbeatDeviceRun, postDeviceRunEvents, completeDeviceRun, requestVncTicket, downloadRunArtifact, reapplyLocalFiles,
+    listApprovals, createApproval, getApproval, decideApproval, uploadApprovalScreenshot, fetchApprovalScreenshotDataUrl, currentDeviceId,
     managedUpdates, managedUpdateTrust, activeEnterpriseCa, agentRuntimePolicy, pythonMode, reportAgentRuntimeChange, personalOption, choosePersonal, beforeLaunch,
     currentDesiredState: () => readCache()?.state,
     branding: () => (personalChosen || source.kind === 'personal' ? undefined : readCache()?.state.branding),

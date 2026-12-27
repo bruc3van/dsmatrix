@@ -12,6 +12,9 @@ export interface EnsureWorkspaceRequest {
   memoryLimitBytes: number
   diskQuotaBytes: number
   pidsLimit: number
+  enableVnc?: boolean
+  vncPort?: number
+  shmSizeBytes?: number
   publicUrl: string
   trustedHost: string
   env?: Record<string, string>
@@ -22,6 +25,7 @@ export interface WorkspaceRuntimeStatus {
   status: WebWorkspaceStatus
   containerId?: string
   internalEndpoint?: string
+  vncInternalEndpoint?: string
   volumeRef: string
   startedAt?: number
   error?: string

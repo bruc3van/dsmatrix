@@ -5,7 +5,7 @@ import { loc, type LocalizedText } from './localized.ts'
 import { mcpJsonErrorText, parseMcpJsonDetailed } from './mcp-json.ts'
 import { rolloutPanel } from './rollout.ts'
 import {
-  badge, busy, button, callout, confirmAction, empty, field, h, icon, lineDiff, openDialog, orgDisplayName, searchBox, setFieldError, skeletonList, stableJson, pageHead, panel, select, table,
+  badge, busy, button, callout, confirmAction, empty, field, h, icon, lineDiff, openDialog, orgDisplayName, searchBox, segmentedControl, setFieldError, skeletonList, stableJson, switchControl, pageHead, panel, select, table,
   tabs, timeCell, toast, type Child,
 } from './ui.ts'
 import { orgTreePicker, targetKey, type ExtraSelectedTarget } from './org-tree.ts'
@@ -360,6 +360,9 @@ function contentSummary(spec: ProfileSpec): HTMLElement {
   const kbCount = spec.knowledgeLibrary?.length ?? 0
   if (kbCount) parts.push(badge(tf('知识库 {n}', { n: kbCount }), 'plain'))
   if (spec.agentRuntime) parts.push(badge(t('运行环境'), 'plain'))
+  if (spec.cua?.mode === 'disabled' || spec.cua?.disabled === true) parts.push(badge(t('桌面操控：禁用'), 'warn plain'))
+  else if (spec.cua?.mode === 'approval-required') parts.push(badge(t('桌面操控：需审批'), 'plain'))
+  if (spec.schedule?.personalEnabled === false) parts.push(badge(t('个人日程：禁用'), 'warn plain'))
   if (spec.tools?.deny?.length) parts.push(badge(tf('禁用 {n} 个工具', { n: spec.tools.deny.length }), 'warn plain'))
   return parts.length === 0 ? h('span', { class: 'faint' }, t('空')) : h('div', { class: 'title-line' }, parts)
 }
@@ -1318,6 +1321,54 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
           if (target.value === '') delete spec.tools.message; else spec.tools.message = target.value
           changed()
         } }), t('工具被拦截时返回给模型的提示，模型会据此向员工说明原因')),
+        field(
+          t('桌面屏幕操控策略 (CUA)'),
+          (() => {
+            let activeCuaMode: 'disabled' | 'approval-required' | 'enabled' = 'enabled'
+            if (spec.cua?.disabled === true || spec.cua?.mode === 'disabled') activeCuaMode = 'disabled'
+            else if (spec.cua?.mode === 'approval-required') activeCuaMode = 'approval-required'
+            return segmentedControl(
+              [
+                { id: 'disabled', label: t('禁用'), disabled: !writable },
+                { id: 'approval-required', label: t('需审批'), disabled: !writable },
+                { id: 'enabled', label: t('启用'), disabled: !writable },
+              ],
+              activeCuaMode,
+              {
+                ariaLabel: t('桌面屏幕操控策略 (CUA)'),
+                onchange: (val) => {
+                  if (!writable) return
+                  if (val === 'disabled') {
+                    spec.cua = { disabled: true, mode: 'disabled' }
+                  } else if (val === 'approval-required') {
+                    spec.cua = { mode: 'approval-required' }
+                  } else {
+                    delete spec.cua
+                  }
+                  redraw()
+                },
+              },
+            )
+          })(),
+          t('多场景包合并时按严格度单调收紧：禁用 > 需审批 > 启用'),
+        ),
+        field(
+          t('个人定时任务'),
+          switchControl({
+            checked: spec.schedule?.personalEnabled !== false,
+            disabled: !writable,
+            label: t('允许成员使用个人定时任务'),
+            onchange: (checked) => {
+              if (checked) {
+                delete spec.schedule
+              } else {
+                spec.schedule = { personalEnabled: false }
+              }
+              redraw()
+            },
+          }),
+          t('关闭后成员客户端与托管工作区将锁定禁用个人计划任务工具'),
+        ),
       ],
     })
   }

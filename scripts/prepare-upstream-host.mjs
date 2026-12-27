@@ -41,6 +41,12 @@ export const REQUIRED_UPSTREAM_OUTPUTS = [
   'packages/host/device-hub/lib/index.js',
   'packages/schedule/schedule/lib/index.js',
   'packages/bundle/web-app/lib/startup.js',
+  'packages/interaction/user-approval/lib/index.js',
+  'packages/interaction/user-questions/lib/index.js',
+  'packages/computer-use/computer-use/lib/index.js',
+  'packages/experimental/computer-use-cua-driver-mcp/lib/index.js',
+  'packages/core/system-prompt/lib/index.js',
+  'packages/core/tools/lib/index.js',
   'apps/desktop/lib/types/preload-app.js',
 ]
 

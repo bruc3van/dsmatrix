@@ -88,6 +88,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     const initialTimeout = String(existing?.timeout_seconds ?? 1800)
     const initialArchiveSpace = existing?.archive_kb_space_id ?? ''
     const initialArchivePrefix = existing?.archive_kb_prefix ?? ''
+    const initialTargetDeviceId = existing?.target_device_id ?? ''
 
     let ownerUserId = initialOwnerUserId
     let scheduleKind: ScheduledJobRecord['schedule_kind'] = initialScheduleKind
@@ -118,6 +119,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     const maxAttemptsInput = h('input', { type: 'number', min: '1', max: '5', value: initialMaxAttempts })
     const timeoutInput = h('input', { type: 'number', min: '30', max: '86400', value: initialTimeout })
     const archivePrefixInput = h('input', { type: 'text', value: initialArchivePrefix, placeholder: 'reports/daily' })
+    const targetDeviceInput = h('input', { type: 'text', value: initialTargetDeviceId, placeholder: t('留空按节点标签调度，填写则定向派发至指定电脑节点') })
     const nameErr = h('div', { class: 'error', role: 'alert' })
     const promptErr = h('div', { class: 'error', role: 'alert' })
     const ownerErr = h('div', { class: 'error', role: 'alert' })
@@ -195,7 +197,8 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         || maxAttemptsInput.value !== initialMaxAttempts
         || timeoutInput.value !== initialTimeout
         || archiveSpaceId !== initialArchiveSpace
-        || archivePrefixInput.value !== initialArchivePrefix,
+        || archivePrefixInput.value !== initialArchivePrefix
+        || targetDeviceInput.value !== initialTargetDeviceId,
       build: (close) => ({
         body: [
           noActiveAccounts ? callout('warn', t('暂无启用中的服务账号，请先前往「服务账号」创建后再配置定时任务')) : null,
@@ -211,6 +214,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           field(t('调度表达式'), exprInput, exprHintEl, exprErr),
           field(t('时区 (IANA)'), tzInput),
           field(t('目标节点标签'), labelsInput, t('逗号分隔，留空匹配任意可用节点')),
+          field(t('定向电脑节点 ID（可选）'), targetDeviceInput, t('指定后任务仅派发到该自主电脑节点或虚拟桌面执行')),
           field(t('安全防护等级'), secHost),
           field(t('权限模式'), select(permOptions, permissionMode, (v) => {
             permissionMode = v as ScheduledJobRecord['permission_mode']
@@ -276,6 +280,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
                 kbPreloadFiles,
                 archiveKbSpaceId: archiveSpaceId || null,
                 archiveKbPrefix: archivePrefixInput.value.trim() || null,
+                targetDeviceId: targetDeviceInput.value.trim() || null,
               }
               const btn = ev.currentTarget as HTMLButtonElement
               void busy(btn, async () => {

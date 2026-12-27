@@ -69,7 +69,7 @@ function normalizeKnowledgeLibrary(entries: readonly KnowledgeLibraryEntry[]): K
   })
 }
 
-export type ProfileSpec = Pick<DesiredState, 'models' | 'plugins' | 'skills' | 'mcp' | 'mcpPolicy' | 'tools' | 'updates' | 'offline' | 'agentRuntime' | 'cua'> & {
+export type ProfileSpec = Pick<DesiredState, 'models' | 'plugins' | 'skills' | 'mcp' | 'mcpPolicy' | 'tools' | 'updates' | 'offline' | 'agentRuntime' | 'cua' | 'schedule'> & {
   /** Library IDs resolved by the server before composing a device document. */
   skillLibrary?: string[]
   mcpLibrary?: string[]
@@ -78,7 +78,7 @@ export type ProfileSpec = Pick<DesiredState, 'models' | 'plugins' | 'skills' | '
   securityProfile?: ProtocolSecurityProfileTier
 }
 
-const PROFILE_KEYS = ['models', 'plugins', 'skills', 'mcp', 'mcpPolicy', 'tools', 'updates', 'offline', 'agentRuntime', 'cua'] as const
+const PROFILE_KEYS = ['models', 'plugins', 'skills', 'mcp', 'mcpPolicy', 'tools', 'updates', 'offline', 'agentRuntime', 'cua', 'schedule'] as const
 
 const SECURITY_PROFILE_RANK: Record<ProtocolSecurityProfileTier, number> = {
   relaxed: 1,
@@ -288,10 +288,27 @@ export function mergeProfiles(layers: readonly ProfileSpec[]): ProfileSpec {
       merged.agentRuntime = next
     }
     if (layer.cua !== undefined) {
-      if (layer.cua.disabled === true) {
-        merged.cua = { disabled: true }
-      } else if (merged.cua === undefined) {
-        merged.cua = { ...layer.cua }
+      const rankOf = (cua?: ProfileSpec['cua']): number => {
+        if (cua === undefined) return 0
+        if (cua.disabled === true || cua.mode === 'disabled') return 3
+        if (cua.mode === 'approval-required') return 2
+        if (cua.mode === 'enabled' || cua.disabled === false) return 1
+        return 0
+      }
+      const nextRank = Math.max(rankOf(merged.cua), rankOf(layer.cua))
+      if (nextRank === 3) {
+        merged.cua = { disabled: true, mode: 'disabled' }
+      } else if (nextRank === 2) {
+        merged.cua = { disabled: false, mode: 'approval-required' }
+      } else if (nextRank === 1) {
+        merged.cua = { disabled: false, mode: 'enabled' }
+      }
+    }
+    if (layer.schedule !== undefined) {
+      if (layer.schedule.personalEnabled === false) {
+        merged.schedule = { personalEnabled: false }
+      } else if (merged.schedule === undefined && layer.schedule.personalEnabled !== undefined) {
+        merged.schedule = { personalEnabled: layer.schedule.personalEnabled }
       }
     }
   }

@@ -373,6 +373,7 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
       ...(Object.keys(nextCredentials).length > 0 ? { credentials: nextCredentials } : {}),
     }
 
+    const needsRemoteApproval = effectiveState.cua?.mode === 'approval-required'
     const reconcileResult = applyDesiredState(effectiveState, {
       targetProfile: 'headless',
       dshHome,
@@ -383,6 +384,7 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
       serverUrl: baseUrl,
       skillBlobsDir: cacheStats.dir,
       kbPreloadFiles: run.kbPreloadFiles,
+      ...(needsRemoteApproval ? { remoteApprovalConfig: { enabled: true, runId: run.runId, cuaMode: 'approval-required' } } : {}),
       enterpriseHostConfig: {
         telemetry: {
           enabled: true,
@@ -402,6 +404,7 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
     writeSignedPluginPolicyFile(pluginPolicyPath, effectiveState, pluginPolicyKeyHex)
 
     const permissionMode = run.permissionMode
+    const approvalPolicy = needsRemoteApproval ? 'ask' : 'never'
     const spawnSpec: SpawnSpec = options.spawnSpec ?? {
       command: options.dshBin ?? 'dsh',
       args: (p) => [
@@ -409,7 +412,7 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
         '--patch', p.lockedOverlayPath,
         '--json',
         '--permission-mode', p.permissionMode,
-        '--approval-policy', 'never',
+        '--approval-policy', approvalPolicy,
         '-',
       ],
     }
@@ -494,7 +497,7 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
           runnerId: options.runnerId,
           privateKeyPem: options.privateKeyPem,
           leaseToken: run.leaseToken,
-          body: { status: 'running', ...(dshSessionId !== undefined ? { dshSessionId } : {}) },
+          body: { ...(dshSessionId !== undefined ? { dshSessionId } : {}) },
           fetchImpl: doFetch,
         })
         if (hb.cancel) triggerTerminate('cancel')

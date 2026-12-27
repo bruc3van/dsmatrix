@@ -4,7 +4,7 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { app, ipcMain, shell, type BrowserWindow, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron'
 import {
   mergeEnterpriseAndLocalSecurity,
@@ -215,7 +215,24 @@ export interface ProIpcHandlerDeps {
   readonly sendNavigate: (tab: 'client' | 'connection') => void
   readonly syncLocalSecurityOverlay?: () => boolean
   readonly isLocalSecurityOverlayRestartRequired?: () => boolean
+  readonly onEmergencyStop?: () => Promise<{ readonly ok: boolean; readonly cancelled: number; readonly error?: string }>
+  readonly syncEmergencyStopShortcut?: () => void
+  readonly reapplyEnterpriseOverlay?: () => boolean
+  readonly syncDeviceRunPoller?: () => void
+  readonly showSaveDialog?: (options: { readonly defaultPath: string }) => Promise<{ readonly canceled: boolean; readonly filePath?: string }>
 }
+
+const DEFAULT_EMERGENCY_STOP_SHORTCUT = 'CommandOrControl+Alt+Shift+Escape'
+const VALID_RUN_STATUSES = new Set([
+  'queued', 'leased', 'running', 'awaiting_approval', 'awaiting_takeover',
+  'succeeded', 'failed', 'cancelled', 'timed_out',
+])
+const VALID_APPROVAL_STATUSES = new Set([
+  'pending', 'approved', 'denied', 'answered', 'expired', 'cancelled',
+])
+const VALID_PERMISSION_MODES = new Set(['workspace-write', 'read-only', 'danger-full-access'])
+const SHORTCUT_RE = /^[A-Za-z0-9+_-]{1,64}$/u
+const ARTIFACT_ID_RE = /^[A-Za-z0-9_-]+$/u
 
 export function registerProIpcHandlers(deps: ProIpcHandlerDeps): void {
   const pendingJoinConfirmations = new Map<string, PendingJoinConfirmation>()
@@ -864,6 +881,278 @@ export function registerProIpcHandlers(deps: ProIpcHandlerDeps): void {
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) }
     }
+  })
+  ipcMain.handle(PRO_IPC.enterpriseComputerNodes, async (event) => {
+    deps.assertProductSender(event)
+    try {
+      const res = await deps.enterprise.listComputerNodes()
+      return { ok: true, nodes: res.nodes }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  })
+  ipcMain.handle(PRO_IPC.enterpriseSchedules, async (event) => {
+    deps.assertProductSender(event)
+    try {
+      const res = await deps.enterprise.listSchedules()
+      return { ok: true, schedules: res.schedules }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  })
+  ipcMain.handle(PRO_IPC.enterpriseSetNodeMode, async (event, payload: unknown) => {
+    deps.assertProductSender(event)
+    if (!deps.enterprise.active()) {
+      return { ok: false, error: 'enterprise_not_active' }
+    }
+    const raw = (payload !== null && typeof payload === 'object' ? payload : {}) as {
+      computerNodeMode?: unknown
+      allowRemoteDispatch?: unknown
+      emergencyStopShortcut?: unknown
+    }
+    const patch: Partial<ClientSettings> = {}
+    if (typeof raw.computerNodeMode === 'boolean') patch.computerNodeMode = raw.computerNodeMode
+    if (typeof raw.allowRemoteDispatch === 'boolean') patch.allowRemoteDispatch = raw.allowRemoteDispatch
+    if (raw.emergencyStopShortcut !== undefined) {
+      if (typeof raw.emergencyStopShortcut !== 'string' || !SHORTCUT_RE.test(raw.emergencyStopShortcut.trim())) {
+        return { ok: false, error: 'invalid_shortcut' }
+      }
+      patch.emergencyStopShortcut = raw.emergencyStopShortcut.trim()
+    }
+    const prev = deps.loadSettings()
+    deps.patchSettings(patch)
+    const next = deps.loadSettings()
+    const deviceId = deps.enterprise.currentDeviceId()
+    if (deviceId !== undefined) {
+      try {
+        await deps.enterprise.updateComputerNode(deviceId, {
+          remoteDispatchEnabled: next.allowRemoteDispatch === true,
+          deviceKind: next.computerNodeMode === true ? 'computer_node' : 'desktop',
+        })
+      } catch (error) {
+        deps.patchSettings({
+          ...(prev.computerNodeMode !== undefined ? { computerNodeMode: prev.computerNodeMode } : {}),
+          ...(prev.allowRemoteDispatch !== undefined ? { allowRemoteDispatch: prev.allowRemoteDispatch } : {}),
+          ...(prev.emergencyStopShortcut !== undefined ? { emergencyStopShortcut: prev.emergencyStopShortcut } : {}),
+        }, [
+          ...(prev.computerNodeMode === undefined ? ['computerNodeMode' as const] : []),
+          ...(prev.allowRemoteDispatch === undefined ? ['allowRemoteDispatch' as const] : []),
+          ...(prev.emergencyStopShortcut === undefined ? ['emergencyStopShortcut' as const] : []),
+        ])
+        deps.broadcastStatus()
+        return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    }
+    const restartRequired = deps.reapplyEnterpriseOverlay?.() === true
+    deps.syncDeviceRunPoller?.()
+    deps.syncEmergencyStopShortcut?.()
+    deps.broadcastStatus()
+    return {
+      ok: true,
+      computerNodeMode: next.computerNodeMode === true,
+      allowRemoteDispatch: next.allowRemoteDispatch === true,
+      emergencyStopShortcut: next.emergencyStopShortcut ?? DEFAULT_EMERGENCY_STOP_SHORTCUT,
+      restartRequired,
+    }
+  })
+  ipcMain.handle(PRO_IPC.enterpriseRuns, async (event, status?: unknown) => {
+    deps.assertProductSender(event)
+    let validStatus: string | undefined
+    if (typeof status === 'string' && status.trim() !== '') {
+      const normalized = status.trim()
+      if (!VALID_RUN_STATUSES.has(normalized)) return { ok: false, error: 'invalid_run_status' }
+      validStatus = normalized
+    }
+    try {
+      const res = await deps.enterprise.listRuns(validStatus)
+      return { ok: true, runs: res.runs }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  })
+  ipcMain.handle(PRO_IPC.enterpriseRunDetail, async (event, runId: unknown) => {
+    deps.assertProductSender(event)
+    if (typeof runId !== 'string' || runId.trim() === '') return { ok: false, error: 'invalid_run_id' }
+    try {
+      const detail = await deps.enterprise.getRunDetail(runId.trim())
+      return { ok: true, detail }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  })
+  ipcMain.handle(PRO_IPC.enterpriseCreateRun, async (event, payload: unknown) => {
+    deps.assertProductSender(event)
+    const raw = (payload !== null && typeof payload === 'object' ? payload : {}) as {
+      targetDeviceId?: unknown
+      prompt?: unknown
+      dshSessionId?: unknown
+      permissionMode?: unknown
+      timeoutSeconds?: unknown
+    }
+    const targetDeviceId = typeof raw.targetDeviceId === 'string' ? raw.targetDeviceId.trim() : ''
+    const prompt = typeof raw.prompt === 'string' ? raw.prompt.trim() : ''
+    if (targetDeviceId === '' || prompt === '' || prompt.length > 32_000) {
+      return { ok: false, error: 'invalid_run_payload' }
+    }
+    let permissionMode: 'workspace-write' | 'read-only' | 'danger-full-access' | undefined
+    if (raw.permissionMode !== undefined) {
+      if (typeof raw.permissionMode !== 'string' || !VALID_PERMISSION_MODES.has(raw.permissionMode)) {
+        return { ok: false, error: 'invalid_permission_mode' }
+      }
+      permissionMode = raw.permissionMode as 'workspace-write' | 'read-only' | 'danger-full-access'
+    }
+    let timeoutSeconds: number | undefined
+    if (raw.timeoutSeconds !== undefined) {
+      if (typeof raw.timeoutSeconds !== 'number' || !Number.isInteger(raw.timeoutSeconds) || raw.timeoutSeconds < 30 || raw.timeoutSeconds > 86_400) {
+        return { ok: false, error: 'invalid_timeout_seconds' }
+      }
+      timeoutSeconds = raw.timeoutSeconds
+    }
+    try {
+      const run = await deps.enterprise.createRun({
+        targetDeviceId,
+        prompt,
+        ...(typeof raw.dshSessionId === 'string' && raw.dshSessionId.trim() !== '' ? { dshSessionId: raw.dshSessionId.trim() } : {}),
+        ...(permissionMode !== undefined ? { permissionMode } : {}),
+        ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+      })
+      return { ok: true, run }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  })
+  ipcMain.handle(PRO_IPC.enterpriseCancelRun, async (event, runId: unknown, reason?: unknown) => {
+    deps.assertProductSender(event)
+    if (typeof runId !== 'string' || runId.trim() === '') return { ok: false, error: 'invalid_run_id' }
+    try {
+      const res = await deps.enterprise.cancelRun(runId.trim(), typeof reason === 'string' ? reason.slice(0, 500) : undefined)
+      return { ok: true, result: res }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  })
+  ipcMain.handle(PRO_IPC.enterpriseApprovals, async (event, status?: unknown) => {
+    deps.assertProductSender(event)
+    let validStatus: string | undefined
+    if (typeof status === 'string' && status.trim() !== '') {
+      const normalized = status.trim()
+      if (!VALID_APPROVAL_STATUSES.has(normalized)) return { ok: false, error: 'invalid_approval_status' }
+      validStatus = normalized
+    }
+    try {
+      const res = await deps.enterprise.listApprovals(validStatus)
+      return { ok: true, approvals: res.approvals }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  })
+  ipcMain.handle(PRO_IPC.enterpriseDecideApproval, async (event, id: unknown, payload: unknown) => {
+    deps.assertProductSender(event)
+    if (typeof id !== 'string' || id.trim() === '') return { ok: false, error: 'invalid_approval_id' }
+    const raw = (payload !== null && typeof payload === 'object' ? payload : {}) as {
+      action?: unknown
+      note?: unknown
+      answers?: unknown
+    }
+    if (raw.action !== 'approve' && raw.action !== 'deny' && raw.action !== 'answer' && raw.action !== 'resume' && raw.action !== 'cancel') {
+      return { ok: false, error: 'invalid_decision_action' }
+    }
+    if (raw.note !== undefined && (typeof raw.note !== 'string' || raw.note.length > 4000)) {
+      return { ok: false, error: 'invalid_decision_note' }
+    }
+    let validatedAnswers: Array<{ id: string; selected: string[]; custom?: string }> | undefined
+    if (raw.answers !== undefined) {
+      if (!Array.isArray(raw.answers) || raw.answers.length > 50) {
+        return { ok: false, error: 'invalid_decision_answers' }
+      }
+      validatedAnswers = []
+      for (const entry of raw.answers) {
+        if (entry === null || typeof entry !== 'object') return { ok: false, error: 'invalid_decision_answers' }
+        const rec = entry as { id?: unknown; selected?: unknown; custom?: unknown }
+        if (
+          typeof rec.id !== 'string'
+          || rec.id.trim() === ''
+          || !Array.isArray(rec.selected)
+          || !rec.selected.every((s) => typeof s === 'string')
+          || (rec.custom !== undefined && typeof rec.custom !== 'string')
+        ) {
+          return { ok: false, error: 'invalid_decision_answers' }
+        }
+        validatedAnswers.push({
+          id: rec.id,
+          selected: rec.selected,
+          ...(typeof rec.custom === 'string' ? { custom: rec.custom.slice(0, 4000) } : {}),
+        })
+      }
+    }
+    try {
+      const approval = await deps.enterprise.decideApproval(id.trim(), {
+        action: raw.action,
+        ...(typeof raw.note === 'string' ? { note: raw.note } : {}),
+        ...(validatedAnswers !== undefined ? { answers: validatedAnswers } : {}),
+      })
+      return { ok: true, approval }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  })
+  ipcMain.handle(PRO_IPC.enterpriseApprovalScreenshot, async (event, id: unknown) => {
+    deps.assertProductSender(event)
+    if (typeof id !== 'string' || id.trim() === '') return { ok: false, error: 'invalid_approval_id' }
+    try {
+      const dataUrl = await deps.enterprise.fetchApprovalScreenshotDataUrl(id.trim())
+      return { ok: true, dataUrl }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  })
+  ipcMain.handle(PRO_IPC.enterpriseOpenTakeoverVnc, async (event, approvalId: unknown) => {
+    deps.assertProductSender(event)
+    if (typeof approvalId !== 'string' || approvalId.trim() === '') {
+      return { ok: false, error: 'invalid_approval_id' }
+    }
+    if (!deps.enterprise.active() || deps.enterprise.source.kind !== 'server') {
+      return { ok: false, error: 'enterprise_not_active' }
+    }
+    try {
+      const serverOrigin = new URL(deps.enterprise.source.enrollment.server).origin
+      const ticket = await deps.enterprise.requestVncTicket(approvalId.trim())
+      const resolved = new URL(ticket.url, serverOrigin)
+      if ((resolved.protocol !== 'https:' && resolved.protocol !== 'http:') || resolved.origin !== serverOrigin) {
+        return { ok: false, error: 'invalid_vnc_url' }
+      }
+      await shell.openExternal(resolved.toString())
+      return { ok: true }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  })
+  ipcMain.handle(PRO_IPC.enterpriseDownloadRunArtifact, async (event, artifactId: unknown, suggestedName?: unknown) => {
+    deps.assertProductSender(event)
+    if (typeof artifactId !== 'string' || !ARTIFACT_ID_RE.test(artifactId.trim())) {
+      return { ok: false, error: 'invalid_artifact_id' }
+    }
+    const cleanId = artifactId.trim()
+    const rawName = typeof suggestedName === 'string' && suggestedName.trim() !== '' ? basename(suggestedName.trim()) : `${cleanId}.bin`
+    const safeDefaultName = rawName === '' || rawName === '.' || rawName === '..' ? `${cleanId}.bin` : rawName
+    try {
+      if (deps.showSaveDialog === undefined) {
+        return { ok: false, error: 'save_dialog_unavailable' }
+      }
+      const saveResult = await deps.showSaveDialog({ defaultPath: safeDefaultName })
+      if (saveResult.canceled || !saveResult.filePath) {
+        return { ok: false, cancelled: true }
+      }
+      const downloaded = await deps.enterprise.downloadRunArtifact(cleanId, saveResult.filePath)
+      return { ok: true, filePath: saveResult.filePath, sizeBytes: downloaded.sizeBytes }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  })
+  ipcMain.handle(PRO_IPC.enterpriseEmergencyStop, async (event) => {
+    deps.assertProductSender(event)
+    if (deps.onEmergencyStop === undefined) return { ok: true, cancelled: 0 }
+    return await deps.onEmergencyStop()
   })
   ipcMain.on(PRO_IPC.workbenchMounted, (event) => {
     try { deps.assertProductSender(event) } catch (_unownedSender) { /* Ignore workbench mount pings from unowned frames. */ return }

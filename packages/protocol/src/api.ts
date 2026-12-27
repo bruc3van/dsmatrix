@@ -13,8 +13,8 @@ import { createHash, randomBytes, sign, verify, type KeyObject } from 'node:cryp
 import type { DeviceKind } from './automation.ts'
 import type { EnterpriseBranding, KbSpaceType, PluginInstallPolicy } from './desired-state.ts'
 
-/** 2: device proofs cover the request body. 3: the client understands managed MCP entries. 4: enterprise branding. 5: model input modalities and reasoning efforts. 6: agent runtime policy. 7: mandatory client updates (updates.force and updates.minVersion). 8: plugin install policies (min/seed/manual) and /v1/plugins. 9: enterprise knowledge base sync config and /v1/knowledge/*. 10: content-addressed skill bundles via /v1/skills/bundles/:sha256. 11: enterprise security guardrails, tool capability policy, and mcpPolicy. 12: knowledge space types (department/project) and client space manager capability. 13: extended four-platform agentRuntime.packages (mac-x64, linux-x64). 14: headless runner telemetry, run-scoped credentials, and /v1/runner/* + /v1/artifacts/*. 15: device-code login, cross-surface user preferences (DesiredState.preferences + /v1/preferences), lightweight session catalog (/v1/sessions/index), personal schedule sync, and hosted web workspaces. */
-export const PROTOCOL_VERSION = 15
+/** 2: device proofs cover the request body. 3: the client understands managed MCP entries. 4: enterprise branding. 5: model input modalities and reasoning efforts. 6: agent runtime policy. 7: mandatory client updates (updates.force and updates.minVersion). 8: plugin install policies (min/seed/manual) and /v1/plugins. 9: enterprise knowledge base sync config and /v1/knowledge/*. 10: content-addressed skill bundles via /v1/skills/bundles/:sha256. 11: enterprise security guardrails, tool capability policy, and mcpPolicy. 12: knowledge space types (department/project) and client space manager capability. 13: extended four-platform agentRuntime.packages (mac-x64, linux-x64). 14: headless runner telemetry, run-scoped credentials, and /v1/runner/* + /v1/artifacts/*. 15: device-code login, cross-surface user preferences (DesiredState.preferences + /v1/preferences), lightweight session catalog (/v1/sessions/index), personal schedule sync, and hosted web workspaces. 16: autonomous computer nodes, CUA approval mode (DesiredState.cua.mode), personal schedule policy (DesiredState.schedule), member remote runs, remote approvals, timed noVNC takeover, and enterprise IM webhooks. */
+export const PROTOCOL_VERSION = 16
 
 export const API = {
   authorize: '/v1/auth/authorize',
@@ -80,6 +80,20 @@ export const API = {
   webWorkspaces: '/v1/web/workspaces',
   /** One-time bootstrap exchange for managed web workspace containers (protocol >= 15). */
   webWorkspaceBootstrap: '/v1/web/workspaces/bootstrap',
+  /** Member dispatchable computer nodes & desktop remote-dispatch settings (protocol >= 16). */
+  computerNodes: '/v1/computer-nodes',
+  /** Member remote task runs dispatch, listing, detail, and cancellation (protocol >= 16). */
+  runs: '/v1/runs',
+  /** Member personal schedules view (protocol >= 16). */
+  schedules: '/v1/schedules',
+  /** Remote approvals, interactive user questions, and desktop takeover requests (protocol >= 16). */
+  approvals: '/v1/approvals',
+  /** Enterprise IM provider webhook ingress base path (protocol >= 16). */
+  imWebhookBase: '/v1/im',
+  /** Device-targeted run poll for computer_node / web_managed / remote-enabled desktop (protocol >= 16). */
+  deviceRunsPoll: '/v1/device/runs/poll',
+  /** Device-targeted run lifecycle base path (heartbeat/events/artifacts/complete) (protocol >= 16). */
+  deviceRuns: '/v1/device/runs',
 } as const
 
 export const DEVICE_ID_HEADER = 'x-dsmatrix-device-id'

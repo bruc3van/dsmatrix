@@ -28,11 +28,14 @@ export const KNOWLEDGE_DIRNAME = 'knowledge'
 export const KNOWLEDGE_DESIRED_FILE = '.desired-spaces.json'
 export const KNOWLEDGE_WIPE_PENDING_FILE = '.knowledge-wipe-pending'
 export const LOCKED_OVERLAY_FILENAME = 'enterprise-locked.patch.yml'
+export const CUA_COMPUTER_USE_ID = 'cua-computer-use'
+export const CUA_DRIVER_MCP_ID = 'cua-driver-mcp'
+export const CUA_ANIMATIONS_ID = 'cua-animations'
 export const LOCKED_PATCH_IDS = new Set([
   'ui-settings-account', 'ui-account-notifications', 'deepseek-account',
   'ui-settings-models', 'llm-pi-ai', 'llm-deepseek', 'llm-deepseek-account', 'agent-default-model',
   'ui-settings-web-search', 'web-search-deepseek', 'web-deepseek-api', 'web',
-  'ui-cua', 'cua-runtime',
+  'ui-cua', 'cua-runtime', CUA_COMPUTER_USE_ID, CUA_DRIVER_MCP_ID, CUA_ANIMATIONS_ID,
   'ptc-runtime', 'permission', 'approval', 'sandbox-policy',
   'plugin-market',
   'plugin-manager',
@@ -67,6 +70,16 @@ export interface BuiltinPluginEntries {
   readonly enterpriseHost?: string | undefined
 }
 
+export interface VirtualDesktopCuaOptions {
+  readonly driverCommand?: string | undefined
+  readonly cuaDriverMcpEntry?: string | undefined
+  readonly browserUseEntries?: ReadonlyArray<{
+    readonly id: string
+    readonly entry: string
+    readonly config?: Record<string, unknown> | undefined
+  }> | undefined
+}
+
 export interface ReconcileOptions {
   dshHome: string
   targetProfile?: TargetProfile
@@ -79,6 +92,11 @@ export interface ReconcileOptions {
   kbPreloadFiles?: boolean
   webManaged?: boolean
   personalScheduleEnabled?: boolean
+  virtualDesktopCua?: VirtualDesktopCuaOptions
+  forceCuaApprovalRequired?: boolean
+  enableCuaAnimations?: boolean
+  remoteApprovalConfig?: Record<string, unknown>
+  enterpriseHostAvailable?: boolean
   enterpriseHostConfig?: Record<string, unknown>
   chinese?(): boolean
 }
@@ -333,6 +351,11 @@ export function managedPatchEntries(
     kbPreloadFiles?: boolean
     webManaged?: boolean
     personalScheduleEnabled?: boolean
+    virtualDesktopCua?: VirtualDesktopCuaOptions
+    forceCuaApprovalRequired?: boolean
+    enableCuaAnimations?: boolean
+    remoteApprovalConfig?: Record<string, unknown>
+    enterpriseHostAvailable?: boolean
     enterpriseHostConfig?: Record<string, unknown>
     inheritedMcpServers?: Record<string, unknown>
   } = {},
@@ -392,17 +415,29 @@ export function managedPatchEntries(
     { id: 'client-ui-plugin-recommendations', disabled: true },
   )
   const isHeadless = targetProfile === 'headless'
+  const effectivePersonalScheduleEnabled = state.schedule?.personalEnabled === false
+    ? false
+    : options.personalScheduleEnabled !== undefined
+      ? options.personalScheduleEnabled
+      : isWeb
+        ? state.schedule?.personalEnabled === true
+        : true
   if (isWeb) {
     entries.push({ id: 'authentication-token', disabled: true })
     if (options.webManaged === true) {
       entries.push({ id: 'ui-plugin-manager', disabled: true })
     }
-    if (options.personalScheduleEnabled === false) {
+    if (!effectivePersonalScheduleEnabled) {
       entries.push(
         { id: 'schedule', disabled: true },
         { id: 'ui-schedule', disabled: true },
       )
     }
+  } else if (!isHeadless && !effectivePersonalScheduleEnabled) {
+    entries.push(
+      { id: 'schedule', disabled: true },
+      { id: 'ui-schedule', disabled: true },
+    )
   }
   const mcps = state.mcp ?? []
   const mcpServers: Record<string, unknown> = { ...inheritedMcpServers }
@@ -451,13 +486,49 @@ export function managedPatchEntries(
   }
   const denyCapabilities = state.tools?.denyCapabilities ?? []
   const rawToolDeny = state.tools?.deny ?? []
+  const hasEnterpriseHostPlugin = options.enterpriseHostAvailable === true
+    || (options.builtinPlugins?.enterpriseHost !== undefined && options.builtinPlugins.enterpriseHost !== '')
   const cuaDisabled = state.cua?.disabled === true
+    || state.cua?.mode === 'disabled'
     || denyCapabilities.includes('desktop-automation')
     || (rawToolDeny.includes('cua') && rawToolDeny.includes('cua_run_code'))
-  if (cuaDisabled) {
+  const requestedApprovalCua = !cuaDisabled && (options.forceCuaApprovalRequired === true || state.cua?.mode === 'approval-required')
+  // Fail-closed: if policy requires CUA approval but enterprise-host-plugin is unavailable, disable CUA entirely.
+  const effectiveCuaMode: 'disabled' | 'approval-required' | 'enabled' = cuaDisabled || (requestedApprovalCua && !hasEnterpriseHostPlugin)
+    ? 'disabled'
+    : requestedApprovalCua
+      ? 'approval-required'
+      : 'enabled'
+  const extraBrowserUseIds = (options.virtualDesktopCua?.browserUseEntries ?? []).map((e) => e.id)
+  if (effectiveCuaMode === 'disabled') {
     entries.push(
       { id: 'ui-cua', disabled: true },
       { id: 'cua-runtime', disabled: true },
+    )
+  } else if (isWeb && options.virtualDesktopCua?.cuaDriverMcpEntry !== undefined && options.virtualDesktopCua.cuaDriverMcpEntry !== '') {
+    const vdInsert: Array<Record<string, unknown>> = [
+      { id: CUA_COMPUTER_USE_ID, name: '@deepseek-ai/dsh-computer-use' },
+      {
+        id: CUA_DRIVER_MCP_ID,
+        name: options.virtualDesktopCua.cuaDriverMcpEntry,
+        config: {
+          command: options.virtualDesktopCua.driverCommand ?? '/usr/local/bin/cua-driver',
+          args: ['mcp'],
+        },
+      },
+    ]
+    for (const extra of options.virtualDesktopCua.browserUseEntries ?? []) {
+      vdInsert.push({
+        id: extra.id,
+        name: extra.entry,
+        ...(extra.config !== undefined ? { config: extra.config } : {}),
+      })
+    }
+    entries.push({ insert: vdInsert })
+  } else if (targetProfile === DESKTOP_PROFILE && options.enableCuaAnimations === true) {
+    entries.push(
+      { id: CUA_ANIMATIONS_ID, disabled: false },
+      { id: 'ui-cua', config: { blockAnimations: false } },
     )
   }
   if (state.models !== undefined && Object.keys(state.models.providers).length > 0) {
@@ -509,11 +580,13 @@ export function managedPatchEntries(
     ? [
         'plugin_manager',
         'plugin_market',
-        ...(options.personalScheduleEnabled === false
+        ...(!effectivePersonalScheduleEnabled
           ? ['schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit']
           : []),
       ]
-    : []
+    : (!isHeadless && !effectivePersonalScheduleEnabled
+      ? ['schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit']
+      : [])
   const deny = [...new Set([...compiledDeny.exact, 'web_search', ...headlessDefaultDeny, ...webDefaultDeny])]
 
   const hasNetworkRestrictions = (state.security?.network?.egress?.denyDomains?.length ?? 0) > 0
@@ -581,7 +654,9 @@ export function managedPatchEntries(
       disabled: true,
     })
   }
-  if (options.builtinPlugins?.enterpriseHost !== undefined && options.builtinPlugins.enterpriseHost !== '' && (state.telemetry !== undefined || options.enterpriseHostConfig !== undefined)) {
+  const hasRemoteApproval = options.remoteApprovalConfig !== undefined
+    || effectiveCuaMode === 'approval-required'
+  if (hasEnterpriseHostPlugin && (state.telemetry !== undefined || options.enterpriseHostConfig !== undefined || hasRemoteApproval)) {
     const rawHostConfig = options.enterpriseHostConfig
     const rawExistingTelemetry = rawHostConfig?.['telemetry']
     const hasExistingTelemetry = rawExistingTelemetry !== undefined
@@ -612,16 +687,33 @@ export function managedPatchEntries(
           ...(options.dshHome !== undefined ? { dshHome: options.dshHome } : {}),
         }
       : undefined
+    const rawExistingApproval = rawHostConfig?.['remoteApproval']
+    const existingApprovalCfg = rawExistingApproval !== undefined && typeof rawExistingApproval === 'object' && rawExistingApproval !== null
+      ? rawExistingApproval as Record<string, unknown>
+      : {}
+    const remoteApprovalCfg = hasRemoteApproval || Object.keys(existingApprovalCfg).length > 0
+      ? {
+          enabled: true,
+          ...existingApprovalCfg,
+          ...(options.remoteApprovalConfig ?? {}),
+          cuaMode: effectiveCuaMode,
+        }
+      : undefined
     entries.push({
       id: ENTERPRISE_HOST_PLUGIN_ID,
       disabled: false,
       config: {
         ...(options.enterpriseHostConfig ?? {}),
         ...(telemetryCfg !== undefined ? { telemetry: telemetryCfg } : {}),
+        ...(remoteApprovalCfg !== undefined ? { remoteApproval: remoteApprovalCfg } : {}),
       },
     })
   }
-  const lockedIdSet = isHeadless ? new Set([...LOCKED_PATCH_IDS, 'mcp-manager']) : LOCKED_PATCH_IDS
+  const lockedIdSet = new Set([
+    ...LOCKED_PATCH_IDS,
+    ...(isHeadless ? ['mcp-manager'] : []),
+    ...extraBrowserUseIds,
+  ])
   const entryIds = new Set<string>()
   collectEntryIds(entries, entryIds)
   const lockedIds = [
@@ -643,6 +735,12 @@ export function managedPatchEntries(
     : undefined
   const policyAvailable = options.policyPluginAvailable
     ?? (options.dshHome !== undefined && options.builtinPlugins?.workbench !== undefined && options.builtinPlugins.workbench !== '')
+  const effectiveDenyMcp = [
+    ...(state.tools?.denyMcp ?? []),
+    ...(effectiveCuaMode === 'disabled' && !(state.tools?.denyMcp ?? []).some((m) => m.server === 'cua-driver-mcp' && m.tool === undefined)
+      ? [{ server: 'cua-driver-mcp' }]
+      : []),
+  ]
   if (policyAvailable) {
     entries.push({
       id: WORKBENCH_PLUGIN_ID,
@@ -654,7 +752,7 @@ export function managedPatchEntries(
         ...options.clientHome !== undefined && { clientHome: options.clientHome },
         deny,
         ...denyCapabilities.length > 0 && { denyCapabilities },
-        ...(state.tools?.denyMcp?.length ?? 0) > 0 && { denyMcp: state.tools?.denyMcp },
+        ...effectiveDenyMcp.length > 0 && { denyMcp: effectiveDenyMcp },
         ...state.tools?.message !== undefined && { message: state.tools.message },
         ...managedMcps.length > 0 && { managedMcps },
         ...!allowUserDefinedMcp && { allowUserDefinedMcp: false },
@@ -935,6 +1033,11 @@ function reconcilePatch(
         ...(options.kbPreloadFiles !== undefined ? { kbPreloadFiles: options.kbPreloadFiles } : {}),
         ...(options.webManaged !== undefined ? { webManaged: options.webManaged } : {}),
         ...(options.personalScheduleEnabled !== undefined ? { personalScheduleEnabled: options.personalScheduleEnabled } : {}),
+        ...(options.virtualDesktopCua !== undefined ? { virtualDesktopCua: options.virtualDesktopCua } : {}),
+        ...(options.forceCuaApprovalRequired !== undefined ? { forceCuaApprovalRequired: options.forceCuaApprovalRequired } : {}),
+        ...(options.enableCuaAnimations !== undefined ? { enableCuaAnimations: options.enableCuaAnimations } : {}),
+        ...(options.remoteApprovalConfig !== undefined ? { remoteApprovalConfig: options.remoteApprovalConfig } : {}),
+        ...(options.enterpriseHostAvailable !== undefined ? { enterpriseHostAvailable: options.enterpriseHostAvailable } : {}),
         ...(options.enterpriseHostConfig !== undefined ? { enterpriseHostConfig: options.enterpriseHostConfig } : {}),
         inheritedMcpServers: personalMcps.effective,
       })
@@ -943,9 +1046,12 @@ function reconcilePatch(
   try { homeSource = readFileSync(homePatch, 'utf8') } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
   }
-  const effectiveLockedIds: ReadonlySet<string> = targetProfile === 'headless'
-    ? new Set([...LOCKED_PATCH_IDS, 'mcp-manager'])
-    : LOCKED_PATCH_IDS
+  const extraBrowserUseIds = (options.virtualDesktopCua?.browserUseEntries ?? []).map((e) => e.id)
+  const effectiveLockedIds: ReadonlySet<string> = new Set([
+    ...LOCKED_PATCH_IDS,
+    ...(targetProfile === 'headless' ? ['mcp-manager'] : []),
+    ...extraBrowserUseIds,
+  ])
   const locked = rows.filter(row => isManagedPatchEntry(row, effectiveLockedIds))
   const entries = rows.filter(row => !locked.includes(row))
   const lockedHasDefaultModel = locked.some(row => isManagedPatchEntry(row, new Set(['agent-default-model'])))
@@ -1014,6 +1120,17 @@ function reconcilePatch(
     result.problems.push(zh(options,
       '企业工具限制没有生效：此客户端安装包缺少策略插件。请联系管理员/IT 重新安装或升级客户端。（the tool policy plugin is not available in this build）',
       'Organisation tool restrictions are not enforced: this client build does not include the policy plugin. Contact your administrator/IT to reinstall or upgrade the client. (the tool policy plugin is not available in this build)'))
+  }
+  const hasEnterpriseHostPlugin = options.enterpriseHostAvailable === true
+    || (options.builtinPlugins?.enterpriseHost !== undefined && options.builtinPlugins.enterpriseHost !== '')
+  const needsApprovalCua = state !== undefined
+    && state.cua?.disabled !== true
+    && state.cua?.mode !== 'disabled'
+    && (options.forceCuaApprovalRequired === true || state.cua?.mode === 'approval-required')
+  if (needsApprovalCua && !hasEnterpriseHostPlugin) {
+    result.problems.push(zh(options,
+      '企业桌面控制审批插件不可用，已按默认拒绝原则临时禁用桌面自动化能力。（enterprise-host-plugin is required for cua.mode=approval-required）',
+      'Desktop automation has been disabled (fail-closed) because enterprise-host-plugin is unavailable for cua.mode=approval-required.'))
   }
 }
 

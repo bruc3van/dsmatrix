@@ -4,7 +4,7 @@
  * serialized OAuth `refresh_token` rotation (eliminating concurrent `refresh_reused`).
  */
 
-import { createPrivateKey, generateKeyPairSync, hkdfSync, randomBytes } from 'node:crypto'
+import { createHash, createPrivateKey, generateKeyPairSync, hkdfSync, randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { hostname as osHostname } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -19,17 +19,27 @@ import {
   PROTOCOL_VERSION,
   validateDesiredState,
   verifyDocument,
+  type ApprovalRequestRecord,
+  type ComputerNodeRecord,
+  type CreateApprovalRequestInput,
+  type CreateMemberRunRequest,
+  type DecideApprovalRequestInput,
   type DesiredState,
   type DeviceCodeStartResponse,
   type DeviceKind,
+  type DeviceRunPollResponse,
   type PersonalScheduleSyncRequest,
   type PersonalScheduleSyncResponse,
+  type RunnerCompleteRequest,
+  type RunnerEventsBatchRequest,
+  type RunnerHeartbeatRequest,
   type SessionCatalogEntry,
   type SessionCatalogSyncRequest,
   type SignedDocument,
   type TokenResponse,
   type UserPreferencesPayload,
   type UserPreferencesResponse,
+  RUNNER_LEASE_HEADER,
 } from '@dsmatrix/protocol'
 import { resolveMasterKey, sealJson, unsealJson, type SealedEnvelope } from './seal.ts'
 
@@ -388,6 +398,7 @@ export class UserSessionClient {
           client_id: OAUTH_CLIENT_ID,
           refresh_token: this.state.refreshToken,
         }).toString(),
+        signal: AbortSignal.timeout(20_000),
       })
       const text = await res.text()
       if (!res.ok) {
@@ -537,5 +548,227 @@ export class UserSessionClient {
 
   syncPersonalSchedules(payload: PersonalScheduleSyncRequest): Promise<PersonalScheduleSyncResponse> {
     return this.requestJson<PersonalScheduleSyncResponse>('PUT', API.schedulesSync, payload)
+  }
+
+  listComputerNodes(): Promise<{ nodes: ComputerNodeRecord[] }> {
+    return this.requestJson<{ nodes: ComputerNodeRecord[] }>('GET', API.computerNodes)
+  }
+
+  updateComputerNode(deviceId: string, patch: { deviceKind?: 'desktop' | 'computer_node'; remoteDispatchEnabled?: boolean }): Promise<unknown> {
+    return this.requestJson('PATCH', `${API.computerNodes}/${encodeURIComponent(deviceId)}`, patch)
+  }
+
+  listSchedules(): Promise<{ schedules: unknown[] }> {
+    return this.requestJson<{ schedules: unknown[] }>('GET', API.schedules)
+  }
+
+  requestVncTicket(approvalId: string): Promise<{ ticket: string; url: string; expiresAt: string }> {
+    return this.requestJson<{ ticket: string; url: string; expiresAt: string }>(
+      'POST',
+      `${API.approvals}/${encodeURIComponent(approvalId)}/vnc-ticket`,
+      {},
+    )
+  }
+
+  async uploadDeviceRunArtifact(
+    runId: string,
+    leaseToken: string,
+    relPath: string,
+    data: Buffer,
+    contentType = 'application/octet-stream',
+  ): Promise<unknown> {
+    const digest = createHash('sha256').update(data).digest('hex')
+    const pathWithQuery = `${API.deviceRuns}/${encodeURIComponent(runId)}/artifacts?relPath=${encodeURIComponent(relPath)}`
+    const executeOnce = (token: string): Promise<Response> => {
+      const proof = createDeviceProof(this.privateKey, 'POST', pathWithQuery, Date.now(), digest)
+      return this.fetchImpl(this.state.serverUrl + pathWithQuery, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${token}`,
+          [DEVICE_ID_HEADER]: this.state.deviceId,
+          [DEVICE_PROOF_HEADER]: proof,
+          [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
+          [RUNNER_LEASE_HEADER]: leaseToken,
+          'content-type': contentType,
+          'x-dsmatrix-content-sha256': digest,
+        },
+        body: new Uint8Array(data),
+        signal: AbortSignal.timeout(60_000),
+      })
+    }
+    let token = await this.ensureAccessToken()
+    let res = await executeOnce(token)
+    if (res.status === 401) {
+      await res.body?.cancel()
+      token = await this.refreshAccessToken()
+      res = await executeOnce(token)
+    }
+    const text = await res.text()
+    if (!res.ok) throw Object.assign(new Error(`Artifact upload failed (${String(res.status)}): ${text}`), { httpStatus: res.status })
+    return text.trim() === '' ? {} : JSON.parse(text)
+  }
+
+  listRuns(status?: string): Promise<{ runs: unknown[] }> {
+    const query = status !== undefined && status !== '' ? `?status=${encodeURIComponent(status)}` : ''
+    return this.requestJson<{ runs: unknown[] }>('GET', API.runs + query)
+  }
+
+  getRunDetail(runId: string): Promise<unknown> {
+    return this.requestJson('GET', `${API.runs}/${encodeURIComponent(runId)}`)
+  }
+
+  createRun(payload: CreateMemberRunRequest): Promise<unknown> {
+    return this.requestJson('POST', API.runs, payload)
+  }
+
+  cancelRun(runId: string, reason?: string): Promise<unknown> {
+    return this.requestJson('POST', `${API.runs}/${encodeURIComponent(runId)}/cancel`, reason !== undefined ? { reason } : {})
+  }
+
+  pollDeviceRun(signal?: AbortSignal): Promise<DeviceRunPollResponse> {
+    return this.requestJson<DeviceRunPollResponse>('POST', API.deviceRunsPoll, { skillBlobs: true }, { signal })
+  }
+
+  async heartbeatDeviceRun(runId: string, leaseToken: string, body: RunnerHeartbeatRequest): Promise<{ ok: true; leaseExpiresAt: number; cancel: boolean }> {
+    return this.requestJsonWithHeaders('POST', `${API.deviceRuns}/${encodeURIComponent(runId)}/heartbeat`, body, { [RUNNER_LEASE_HEADER]: leaseToken })
+  }
+
+  async postDeviceRunEvents(runId: string, leaseToken: string, body: RunnerEventsBatchRequest): Promise<{ accepted: number; duplicates: number }> {
+    return this.requestJsonWithHeaders('POST', `${API.deviceRuns}/${encodeURIComponent(runId)}/events`, body, { [RUNNER_LEASE_HEADER]: leaseToken })
+  }
+
+  async completeDeviceRun(runId: string, leaseToken: string, body: RunnerCompleteRequest): Promise<unknown> {
+    return this.requestJsonWithHeaders('POST', `${API.deviceRuns}/${encodeURIComponent(runId)}/complete`, body, { [RUNNER_LEASE_HEADER]: leaseToken })
+  }
+
+  listApprovals(status?: string): Promise<{ approvals: ApprovalRequestRecord[] }> {
+    const query = status !== undefined && status !== '' ? `?status=${encodeURIComponent(status)}` : ''
+    return this.requestJson<{ approvals: ApprovalRequestRecord[] }>('GET', API.approvals + query)
+  }
+
+  createApproval(input: CreateApprovalRequestInput): Promise<ApprovalRequestRecord> {
+    return this.requestJson<ApprovalRequestRecord>('POST', API.approvals, input)
+  }
+
+  getApproval(id: string, waitMs = 0, signal?: AbortSignal): Promise<ApprovalRequestRecord> {
+    const query = waitMs > 0 ? `?waitMs=${String(waitMs)}` : ''
+    return this.requestJson<ApprovalRequestRecord>('GET', `${API.approvals}/${encodeURIComponent(id)}${query}`, undefined, {
+      signal,
+      timeoutMs: Math.max(20_000, waitMs + 10_000),
+    })
+  }
+
+  decideApproval(id: string, input: DecideApprovalRequestInput): Promise<ApprovalRequestRecord> {
+    return this.requestJson<ApprovalRequestRecord>('POST', `${API.approvals}/${encodeURIComponent(id)}/decision`, input)
+  }
+
+  async uploadApprovalScreenshot(png: Buffer, signal?: AbortSignal): Promise<{ sha256: string; sizeBytes: number }> {
+    const digest = createHash('sha256').update(png).digest('hex')
+    const path = `${API.approvals}/screenshot`
+    const executeOnce = (token: string): Promise<Response> => {
+      const proof = createDeviceProof(this.privateKey, 'POST', path, Date.now(), digest)
+      return this.fetchImpl(this.state.serverUrl + path, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${token}`,
+          [DEVICE_ID_HEADER]: this.state.deviceId,
+          [DEVICE_PROOF_HEADER]: proof,
+          [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
+          'content-type': 'image/png',
+          'x-dsmatrix-content-sha256': digest,
+        },
+        body: new Uint8Array(png),
+        signal: combinedSignal(signal, 20_000),
+      })
+    }
+    let token = await this.ensureAccessToken()
+    let res = await executeOnce(token)
+    if (res.status === 401) {
+      await res.body?.cancel().catch(() => undefined)
+      if (this.accessToken === token) {
+        this.accessToken = undefined
+        this.accessExpiresAt = 0
+      }
+      token = await this.ensureAccessToken()
+      res = await executeOnce(token)
+    }
+    if (!res.ok) {
+      throw new Error(`Screenshot upload failed (${String(res.status)}): ${await res.text()}`)
+    }
+    return await res.json() as { sha256: string; sizeBytes: number }
+  }
+
+  async fetchApprovalScreenshotDataUrl(id: string, signal?: AbortSignal): Promise<string | null> {
+    const path = `${API.approvals}/${encodeURIComponent(id)}/screenshot`
+    const executeOnce = (token: string): Promise<Response> => {
+      const proof = createDeviceProof(this.privateKey, 'GET', path, Date.now(), '')
+      return this.fetchImpl(this.state.serverUrl + path, {
+        method: 'GET',
+        headers: {
+          authorization: `Bearer ${token}`,
+          [DEVICE_ID_HEADER]: this.state.deviceId,
+          [DEVICE_PROOF_HEADER]: proof,
+          [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
+        },
+        signal: combinedSignal(signal, 15_000),
+      })
+    }
+    let token = await this.ensureAccessToken()
+    let res = await executeOnce(token)
+    if (res.status === 401) {
+      await res.body?.cancel().catch(() => undefined)
+      if (this.accessToken === token) {
+        this.accessToken = undefined
+        this.accessExpiresAt = 0
+      }
+      token = await this.ensureAccessToken()
+      res = await executeOnce(token)
+    }
+    if (res.status === 404) return null
+    if (!res.ok) throw new Error(`Screenshot fetch failed (${String(res.status)})`)
+    const buf = Buffer.from(await res.arrayBuffer())
+    const mime = res.headers.get('content-type') || 'image/png'
+    return `data:${mime};base64,${buf.toString('base64')}`
+  }
+
+  private async requestJsonWithHeaders<T>(
+    method: string,
+    path: string,
+    body: unknown,
+    extraHeaders: Record<string, string>,
+  ): Promise<T> {
+    const rawBody = body === undefined ? '' : JSON.stringify(body)
+    const pathname = new URL(path, 'http://localhost').pathname
+    const executeOnce = (token: string): Promise<Response> => {
+      const proof = createDeviceProof(this.privateKey, method, pathname, Date.now(), rawBody)
+      return this.fetchImpl(this.state.serverUrl + path, {
+        method,
+        headers: {
+          authorization: `Bearer ${token}`,
+          [DEVICE_ID_HEADER]: this.state.deviceId,
+          [DEVICE_PROOF_HEADER]: proof,
+          [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
+          ...extraHeaders,
+          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+        },
+        ...(body !== undefined ? { body: rawBody } : {}),
+        signal: combinedSignal(undefined, 20_000),
+      })
+    }
+    let token = await this.ensureAccessToken()
+    let res = await executeOnce(token)
+    if (res.status === 401) {
+      await res.body?.cancel().catch(() => undefined)
+      if (this.accessToken === token) {
+        this.accessToken = undefined
+        this.accessExpiresAt = 0
+      }
+      token = await this.ensureAccessToken()
+      res = await executeOnce(token)
+    }
+    if (!res.ok) {
+      throw Object.assign(new Error(`${method} ${path} failed (${String(res.status)}): ${await res.text()}`), { httpStatus: res.status })
+    }
+    return await res.json() as T
   }
 }

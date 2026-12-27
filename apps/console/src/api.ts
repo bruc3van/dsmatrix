@@ -413,6 +413,28 @@ const KNOWN_ERRORS: Record<string, string> = {
   invalid_content_sha256: t('交付产物 SHA-256 校验头格式无效'),
   sha256_mismatch: t('交付产物内容哈希与校验头不匹配'),
   kb_run_read_only: t('运行级知识库令牌仅限只读检索与读取'),
+  approval_not_found: t('未找到该审批或接管请求'),
+  approval_already_decided: t('该审批请求已处理完成，无法重复操作'),
+  approval_expired: t('该审批请求已过期失效'),
+  approval_forbidden: t('当前角色无权处理审批或接管请求'),
+  auditor_readonly: t('审计员仅支持只读查看，无权执行写操作'),
+  invalid_decision_action: t('审批决定操作类型无效'),
+  invalid_im_binding: t('IM 渠道绑定参数无效，请检查渠道类型与会话 ID'),
+  invalid_im_provider: t('不支持的 IM 渠道平台'),
+  invalid_target_kind: t('不支持的 IM 绑定目标类型'),
+  invalid_external_chat_id: t('外部会话 ID 格式无效'),
+  invalid_target_user: t('关联成员不存在或已停用'),
+  target_device_required: t('目标类型为自主电脑节点时必须填写目标设备 ID'),
+  target_device_not_found: t('未找到指定的目标电脑节点设备'),
+  target_job_required: t('目标类型为企业定时任务时必须选择定时任务'),
+  im_binding_not_found: t('未找到指定的 IM 渠道绑定'),
+  im_binding_conflict: t('该 IM 渠道会话已存在绑定记录'),
+  target_device_unavailable: t('目标电脑节点离线或未开启远程派单'),
+  remote_dispatch_disabled: t('目标电脑节点未开启远程派单'),
+  web_managed_locked: t('托管工作区受组织锁定，无法执行该操作'),
+  forbidden: t('当前角色无权执行该操作'),
+  virtual_desktop_image_not_configured: t('服务端尚未配置虚拟桌面镜像（DSMATRIX_VIRTUAL_DESKTOP_IMAGE）'),
+  workspace_kind_invalid: t('工作区类型无效'),
 }
 
 const ALL_ERROR_DESCRIPTIONS: Record<string, string> = {
@@ -731,6 +753,19 @@ const ACTIONS: Record<string, string> = {
   'mcp.access.denied': t('拒绝了越界 MCP 访问'),
   'directory.department.service_account_unbound': t('部门删除后解绑了服务账号'),
   'directory.department.runner_unbound': t('部门删除后解绑了执行节点'),
+  'approval.requested': t('发起了工具执行审批请求'),
+  'approval.decided': t('处理了工具执行审批请求'),
+  'approval.expired': t('审批请求已超时失效'),
+  'approval.reassigned': t('因责任人离职重新分配了待审批请求'),
+  'approval.approver_offboarded': t('因审批人离职将待审批请求转交管理员池'),
+  'takeover.requested': t('发起了人工接管请求'),
+  'takeover.vnc_connected': t('建立了限时 noVNC 接管会话'),
+  'takeover.vnc_disconnected': t('断开了限时 noVNC 接管会话'),
+  'takeover.resumed': t('完成了人工接管并恢复执行'),
+  'im_binding.created': t('新增了 IM 渠道绑定'),
+  'im_binding.updated': t('更新了 IM 渠道绑定'),
+  'im_binding.deleted': t('删除了 IM 渠道绑定'),
+  'im_webhook.dispatched': t('受理并派发了 IM 渠道任务'),
 }
 
 export function runStatusMeta(status: string): { label: string; tone: string } {
@@ -757,10 +792,32 @@ export function triggerKindLabel(kind: string): string {
   switch (kind) {
     case 'schedule': return t('定时触发')
     case 'manual': return t('手动触发')
+    case 'remote': return t('远程派单')
     case 'im': return t('IM 触发')
     case 'webhook': return t('Webhook 触发')
     case 'retry': return t('重试触发')
     default: return kind
+  }
+}
+
+export function approvalKindLabel(kind: string): string {
+  switch (kind) {
+    case 'tool_approval': return t('工具审批')
+    case 'user_question': return t('交互询问')
+    case 'desktop_takeover': return t('人工接管')
+    default: return kind
+  }
+}
+
+export function approvalStatusMeta(status: string): { label: string; tone: string } {
+  switch (status) {
+    case 'pending': return { label: t('待处理'), tone: 'warn' }
+    case 'approved': return { label: t('已批准'), tone: 'ok' }
+    case 'answered': return { label: t('已回复'), tone: 'ok' }
+    case 'denied': return { label: t('已拒绝'), tone: 'bad' }
+    case 'expired': return { label: t('已过期'), tone: 'plain' }
+    case 'cancelled': return { label: t('已取消'), tone: 'plain' }
+    default: return { label: status, tone: 'plain' }
   }
 }
 
@@ -831,6 +888,10 @@ export const ACTION_GROUPS: Array<[string, string]> = [
   ['runner', t('执行节点')],
   ['schedule', t('定时任务')],
   ['run', t('运行记录')],
+  ['approval', t('审批与接管')],
+  ['takeover', t('人工接管')],
+  ['im_binding', t('IM 渠道绑定')],
+  ['im_webhook', t('IM 渠道回调')],
   ['automation', t('自动化联动')],
   ['artifact', t('交付产物')],
   ['agent-runtime', t('Agent 运行时')],

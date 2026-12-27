@@ -166,6 +166,13 @@ export function createOrchestratorServer(
         env[k] = v
       }
     }
+    const enableVnc = body['enableVnc'] === true
+    const vncPort = typeof body['vncPort'] === 'number' && Number.isSafeInteger(body['vncPort']) && body['vncPort'] >= 1024 && body['vncPort'] <= 65535
+      ? body['vncPort']
+      : 6080
+    const shmSizeBytes = typeof body['shmSizeBytes'] === 'number' && Number.isSafeInteger(body['shmSizeBytes'])
+      ? Math.max(64 * 1024 * 1024, Math.min(2 * 1024 * 1024 * 1024, body['shmSizeBytes']))
+      : undefined
     return {
       tenantId,
       userId,
@@ -176,6 +183,8 @@ export function createOrchestratorServer(
       memoryLimitBytes,
       diskQuotaBytes,
       pidsLimit,
+      ...(enableVnc ? { enableVnc: true, vncPort } : {}),
+      ...(shmSizeBytes !== undefined ? { shmSizeBytes } : {}),
       publicUrl,
       trustedHost,
       ...(env !== undefined ? { env } : {}),

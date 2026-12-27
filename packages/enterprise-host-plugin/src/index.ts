@@ -4,11 +4,13 @@
  */
 
 import { attachAuthModule } from './auth.ts'
+import { attachRemoteApprovalModule } from './remote-approval.ts'
 import { attachScheduleSyncModule } from './schedule-sync.ts'
 import { attachTelemetryModule } from './telemetry.ts'
 import type { EnterpriseHostPluginConfig, HostContextLike } from './types.ts'
 
 export { attachAuthModule, signEnterpriseSessionCookie, verifyEnterpriseSessionCookie, verifyWorkspaceTicket } from './auth.ts'
+export { attachRemoteApprovalModule } from './remote-approval.ts'
 export { attachScheduleSyncModule, extractRRuleTimeZone, mapScheduleCatalogEntry } from './schedule-sync.ts'
 export { attachTelemetryModule } from './telemetry.ts'
 export type * from './types.ts'
@@ -29,6 +31,10 @@ export function apply(ctx: HostContextLike | undefined, config: EnterpriseHostPl
     if (config?.scheduleSync !== undefined) {
       const schedHandle = attachScheduleSyncModule(ctx, config.scheduleSync)
       cleanups.push(() => schedHandle.cleanup())
+    }
+    if (config?.remoteApproval !== undefined) {
+      const approvalHandle = attachRemoteApprovalModule(ctx, config.remoteApproval)
+      cleanups.push(() => approvalHandle.cleanup())
     }
     return async () => {
       for (const cleanup of cleanups.reverse()) {

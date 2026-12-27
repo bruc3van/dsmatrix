@@ -12,6 +12,7 @@ import type {
   SessionCatalogEntryInput,
   UserPreferencesPayload,
   UserPreferencesResponse,
+  WebWorkspaceKind,
   WebWorkspaceRecord,
   WebWorkspaceStatus,
 } from '@dsmatrix/protocol'
@@ -34,6 +35,8 @@ export interface WebWorkspaceRow {
   tenant_id: string
   user_id: string
   device_id: string | null
+  workspace_kind?: WebWorkspaceKind
+  vnc_internal_endpoint?: string | null
   status: WebWorkspaceStatus
   volume_ref: string
   disk_quota_bytes: number
@@ -141,12 +144,15 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
     row: WebWorkspaceRow,
     user?: { name?: string; email?: string | null },
   ): WebWorkspaceRecord {
+    const kind: WebWorkspaceKind = row.workspace_kind === 'virtual_desktop' ? 'virtual_desktop' : 'web'
     return {
       id: row.id,
       userId: row.user_id,
       ...(user?.name !== undefined ? { userName: user.name } : {}),
       ...(user !== undefined ? { userEmail: user.email ?? null } : {}),
       deviceId: row.device_id,
+      workspaceKind: kind,
+      vncAvailable: kind === 'virtual_desktop' && row.status === 'running' && typeof row.vnc_internal_endpoint === 'string' && row.vnc_internal_endpoint !== '',
       status: row.status,
       volumeRef: row.volume_ref,
       diskQuotaBytes: Number(row.disk_quota_bytes),
@@ -337,9 +343,16 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
     )
   }
 
+  async function getWorkspaceByDevice(deviceId: string): Promise<WebWorkspaceRow | undefined> {
+    return db.get<WebWorkspaceRow>(
+      'SELECT * FROM web_workspaces WHERE tenant_id = $1 AND device_id = $2',
+      [tenantId, deviceId],
+    )
+  }
+
   async function getOrCreateWorkspace(
     userId: string,
-    defaults: { diskQuotaBytes: number; memoryLimitBytes: number; deviceId?: string | null },
+    defaults: { diskQuotaBytes: number; memoryLimitBytes: number; deviceId?: string | null; workspaceKind?: WebWorkspaceKind },
     now = Date.now(),
   ): Promise<WebWorkspaceRow> {
     const existing = await getWorkspaceByUser(userId)
@@ -347,11 +360,12 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
     const id = newId('ws')
     const safeTenant = tenantId.toLowerCase().replace(/[^a-z0-9._-]/gu, '-').slice(0, 32) || 'default'
     const volumeRef = `dsm-ws-${safeTenant}-${id.toLowerCase().replace(/[^a-z0-9._-]/gu, '-')}`
+    const kind: WebWorkspaceKind = defaults.workspaceKind === 'virtual_desktop' ? 'virtual_desktop' : 'web'
     await db.run(
-      `INSERT INTO web_workspaces (id, tenant_id, user_id, device_id, status, volume_ref, disk_quota_bytes, memory_limit_bytes, internal_endpoint, last_active_at, started_at, stopped_at, updated_at)
-       VALUES ($1, $2, $3, $4, 'sleeping', $5, $6, $7, NULL, $8, NULL, NULL, $8)
+      `INSERT INTO web_workspaces (id, tenant_id, user_id, device_id, workspace_kind, vnc_internal_endpoint, status, volume_ref, disk_quota_bytes, memory_limit_bytes, internal_endpoint, last_active_at, started_at, stopped_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, NULL, 'sleeping', $6, $7, $8, NULL, $9, NULL, NULL, $9)
        ON CONFLICT (tenant_id, user_id) DO NOTHING`,
-      [id, tenantId, userId, defaults.deviceId ?? null, volumeRef, defaults.diskQuotaBytes, defaults.memoryLimitBytes, now],
+      [id, tenantId, userId, defaults.deviceId ?? null, kind, volumeRef, defaults.diskQuotaBytes, defaults.memoryLimitBytes, now],
     )
     const created = await getWorkspaceByUser(userId)
     if (created === undefined) throw new Error('failed to create web workspace')
@@ -363,7 +377,9 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
     patch: {
       status?: WebWorkspaceStatus
       deviceId?: string | null
+      workspaceKind?: WebWorkspaceKind
       internalEndpoint?: string | null
+      vncInternalEndpoint?: string | null
       lastActiveAt?: number | null
       startedAt?: number | null
       stoppedAt?: number | null
@@ -376,11 +392,13 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
     if (patch.expectedStatus !== undefined && existing.status !== patch.expectedStatus) return undefined
     const status = patch.status ?? existing.status
     const deviceId = patch.deviceId !== undefined ? patch.deviceId : existing.device_id
+    const workspaceKind: WebWorkspaceKind = patch.workspaceKind ?? (existing.workspace_kind === 'virtual_desktop' ? 'virtual_desktop' : 'web')
     const internalEndpoint = patch.internalEndpoint !== undefined ? patch.internalEndpoint : existing.internal_endpoint
+    const vncInternalEndpoint = patch.vncInternalEndpoint !== undefined ? patch.vncInternalEndpoint : (existing.vnc_internal_endpoint ?? null)
     const lastActiveAt = patch.lastActiveAt !== undefined ? patch.lastActiveAt : existing.last_active_at
     const startedAt = patch.startedAt !== undefined ? patch.startedAt : existing.started_at
     const stoppedAt = patch.stoppedAt !== undefined ? patch.stoppedAt : existing.stopped_at
-    const params: Param[] = [status, deviceId, internalEndpoint, lastActiveAt, startedAt, stoppedAt, now, tenantId, id]
+    const params: Param[] = [status, deviceId, workspaceKind, internalEndpoint, vncInternalEndpoint, lastActiveAt, startedAt, stoppedAt, now, tenantId, id]
     let whereExtra = ''
     if (patch.expectedStatus !== undefined) {
       params.push(patch.expectedStatus)
@@ -388,8 +406,8 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
     }
     const updated = await db.run(
       `UPDATE web_workspaces
-       SET status = $1, device_id = $2, internal_endpoint = $3, last_active_at = $4, started_at = $5, stopped_at = $6, updated_at = $7
-       WHERE tenant_id = $8 AND id = $9${whereExtra}`,
+       SET status = $1, device_id = $2, workspace_kind = $3, internal_endpoint = $4, vnc_internal_endpoint = $5, last_active_at = $6, started_at = $7, stopped_at = $8, updated_at = $9
+       WHERE tenant_id = $10 AND id = $11${whereExtra}`,
       params,
     )
     if (patch.expectedStatus !== undefined && updated === 0) return undefined
@@ -498,6 +516,7 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
     listSessionCatalog,
     getWorkspace,
     getWorkspaceByUser,
+    getWorkspaceByDevice,
     getOrCreateWorkspace,
     updateWorkspace,
     countActiveWorkspaces,

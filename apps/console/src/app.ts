@@ -38,6 +38,8 @@ import * as runners from './page-runners.ts'
 import * as schedules from './page-schedules.ts'
 import * as runs from './page-runs.ts'
 import * as workspaces from './page-workspaces.ts'
+import * as approvals from './page-approvals.ts'
+import * as imBindings from './page-im-bindings.ts'
 
 type ThemePreference = 'system' | 'light' | 'dark'
 
@@ -186,6 +188,8 @@ const NAV: readonly NavGroup[] = [
       { href: '#/runners', label: t('执行节点'), icon: 'terminal' },
       { href: '#/schedules', label: t('定时任务'), icon: 'clock' },
       { href: '#/runs', match: ['#/runs'], label: t('运行记录'), icon: 'play' },
+      { href: '#/approvals', label: t('审批与接管'), icon: 'checkCircle' },
+      { href: '#/im-bindings', label: t('IM 渠道绑定'), icon: 'message' },
       { href: '#/workspaces', label: t('托管工作区'), icon: 'gateway' },
     ],
   },
@@ -235,6 +239,8 @@ const ROUTES: ReadonlyArray<readonly [RegExp, RouteHandler]> = [
   [/^#\/schedules$/, (routeCtx) => schedules.render(routeCtx)],
   [/^#\/runs$/, (routeCtx) => runs.renderList(routeCtx)],
   [/^#\/runs\/([^/]+)$/, (routeCtx, match) => runs.renderDetail(routeCtx, decodeURIComponent(match[1] ?? ''))],
+  [/^#\/approvals$/, (routeCtx) => approvals.render(routeCtx)],
+  [/^#\/im-bindings$/, (routeCtx) => imBindings.render(routeCtx)],
   [/^#\/workspaces$/, (routeCtx) => workspaces.render(routeCtx)],
   [/^#\/distribution$/, (routeCtx) => settings.renderDistribution(routeCtx)],
   [/^#\/branding$/, (routeCtx) => branding.render(routeCtx)],

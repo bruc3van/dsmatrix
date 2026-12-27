@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { createPrivateKey, generateKeyPairSync } from 'node:crypto'
 import { describe, test } from 'node:test'
 import {
-  canonicalJson, checkDeviceProof, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, generateOrganizationKey, isLoopbackHost, isValidSkillRelativePath, keyFingerprint, logoToSafeImageUrl, mergeProfiles,
+  API, canonicalJson, checkDeviceProof, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, generateOrganizationKey, isLoopbackHost, isValidSkillRelativePath, keyFingerprint, logoToSafeImageUrl, mergeProfiles,
   OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION, parseAndValidateCaPem, signClientUpdateFeed, signDocument, TLS_CA_SCHEMA, usableOffline, validateDesiredState, validateEnrollment, validateProfileSpec,
   validateSafeLogoSvg, verifyClientUpdateFeed, verifyDeviceProof, verifyDocument, verifyEnterpriseTlsCaBundle,
 } from '@dsmatrix/protocol'
@@ -86,7 +86,7 @@ describe('protocol contract', () => {
     assert.equal(PROTOCOL_HEADER, 'x-dsmatrix-protocol')
     assert.equal(validateDesiredState({ ...base, schema: 'dsh-desktop-pro/desired-state' }).ok, false, 'legacy desired-state schema must be rejected')
     assert.equal(validateEnrollment({ ...enrollment, schema: 'dsh-desktop-pro/enrollment' }).ok, false, 'legacy enrollment schema must be rejected')
-    assert.equal(PROTOCOL_VERSION, 15)
+    assert.equal(PROTOCOL_VERSION, 16)
     const v15PrefsDoc = validateDesiredState({
       ...base,
       preferences: {
@@ -278,7 +278,7 @@ describe('protocol contract', () => {
     assert.equal(arMerged.agentRuntime.packages['mac-arm64'].sha256, '2'.repeat(64))
     assert.equal(validateProfileSpec(arMerged).ok, true)
 
-    assert.equal(PROTOCOL_VERSION, 15)
+    assert.equal(PROTOCOL_VERSION, 16)
     const v15PrefsDoc = validateDesiredState({
       ...base,
       preferences: {
@@ -431,6 +431,7 @@ describe('protocol contract', () => {
     assert.equal(cuaDoc.ok, true)
     assert.equal(cuaDoc.value.cua?.disabled, true)
     assert.equal(validateDesiredState({ ...base, cua: { disabled: 'yes' } }).ok, false)
+    assert.equal(validateDesiredState({ ...base, cua: { disabled: false, mode: 'disabled' } }).ok, false, 'parseCua must reject contradictory disabled:false with mode:disabled')
     const cuaMerged = mergeProfiles([{ cua: { disabled: true } }, { cua: { disabled: false } }])
     assert.equal(cuaMerged.cua?.disabled, true)
     assert.equal(validateProfileSpec(cuaMerged).ok, true)
@@ -631,5 +632,47 @@ describe('protocol contract', () => {
     assert.equal(isValidSkillRelativePath('sub/.Dsmatrix-Managed'), false)
     assert.equal(isValidSkillRelativePath('__PROTO__/x.md'), false)
     assert.equal(isValidSkillRelativePath('SKILL.md'), true)
+  })
+
+  test('Phase 3 Protocol v16: CuaPolicy.mode, schedule policy, monotonic mergeProfiles, and Phase 3 API paths', () => {
+    assert.equal(PROTOCOL_VERSION, 16)
+    assert.equal(API.computerNodes, '/v1/computer-nodes')
+    assert.equal(API.runs, '/v1/runs')
+    assert.equal(API.schedules, '/v1/schedules')
+    assert.equal(API.approvals, '/v1/approvals')
+    assert.equal(API.imWebhookBase, '/v1/im')
+    assert.equal(API.deviceRunsPoll, '/v1/device/runs/poll')
+    assert.equal(API.deviceRuns, '/v1/device/runs')
+
+    assert.equal(validateDesiredState({ ...base, cua: { mode: 'approval-required' }, schedule: { personalEnabled: false } }).ok, true)
+    assert.equal(validateDesiredState({ ...base, cua: { disabled: true, mode: 'disabled' } }).ok, true)
+    assert.equal(validateDesiredState({ ...base, cua: { disabled: true, mode: 'enabled' } }).ok, false, 'contradictory disabled:true + mode:enabled must be rejected')
+    assert.equal(validateDesiredState({ ...base, cua: { disabled: true, mode: 'approval-required' } }).ok, false, 'contradictory disabled:true + mode:approval-required must be rejected')
+    assert.equal(validateDesiredState({ ...base, cua: { mode: 'invalid-mode' } }).ok, false)
+
+    // Monotonic CUA mode merge: disabled > approval-required > enabled.
+    const mergedApproval = mergeProfiles([
+      { cua: { mode: 'enabled' } },
+      { cua: { mode: 'approval-required' } },
+      { cua: { mode: 'enabled' } },
+    ])
+    assert.equal(mergedApproval.cua?.mode, 'approval-required')
+    assert.equal(mergedApproval.cua?.disabled, false)
+
+    const mergedDisabled = mergeProfiles([
+      { cua: { mode: 'approval-required' } },
+      { cua: { disabled: true, mode: 'disabled' } },
+      { cua: { mode: 'enabled' } },
+    ])
+    assert.equal(mergedDisabled.cua?.mode, 'disabled')
+    assert.equal(mergedDisabled.cua?.disabled, true)
+
+    // Monotonic personal schedule lock-off.
+    const mergedSched = mergeProfiles([
+      { schedule: { personalEnabled: true } },
+      { schedule: { personalEnabled: false } },
+      { schedule: { personalEnabled: true } },
+    ])
+    assert.equal(mergedSched.schedule?.personalEnabled, false)
   })
 })

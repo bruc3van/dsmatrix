@@ -12,10 +12,10 @@
  *   `WebServer`'s `isIP(host) !== 0 && !isWildcardHost(host)` requirement).
  */
 
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash, createHmac, randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { isIP } from 'node:net'
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import net, { isIP } from 'node:net'
 import { networkInterfaces } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -23,6 +23,7 @@ import {
   CONTROL_BRIDGE_SOCKET_ENV,
   CONTROL_BRIDGE_TOKEN_ENV,
   type DesiredState,
+  type RunnerLeasedRun,
 } from '@dsmatrix/protocol'
 import {
   applyDesiredState,
@@ -33,6 +34,7 @@ import {
 } from '@dsmatrix/runtime-reconciler'
 import { startUserControlBridge, type UserControlBridgeHandle } from './user-control-bridge.ts'
 import type { UserSessionClient } from './user-session.ts'
+import { startAuthenticatedVncBridge, type VncBridgeHandle } from './vnc-bridge.ts'
 
 export interface RunWebHostOptions {
   session: UserSessionClient
@@ -43,6 +45,10 @@ export interface RunWebHostOptions {
   publicUrl?: string
   trustedHosts?: string[]
   webManaged?: boolean
+  virtualDesktop?: boolean
+  cuaDriverCommand?: string
+  cuaDriverMcpEntry?: string
+  vncPort?: number
   workspaceId?: string
   ticketSecret?: string
   personalScheduleEnabled?: boolean
@@ -74,7 +80,50 @@ const PASSTHROUGH_ENV_KEYS = [
   'NODE_EXTRA_CA_CERTS',
   'SSL_CERT_FILE',
   'LC_ALL',
+  'XDG_RUNTIME_DIR',
 ] as const
+
+async function stopChildGracefully(child: ChildProcess | undefined, timeoutMs = 4_000): Promise<void> {
+  if (child === undefined || child.exitCode !== null || child.signalCode !== null) return
+  await new Promise<void>((resolveStop) => {
+    let settled = false
+    const done = (): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(killTimer)
+      resolveStop()
+    }
+    child.once('exit', done)
+    child.once('error', done)
+    const killTimer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL')
+      }
+      done()
+    }, timeoutMs)
+    killTimer.unref()
+    child.kill('SIGTERM')
+  })
+}
+
+async function waitForTcpPort(host: string, port: number, timeoutMs = 5_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const ok = await new Promise<boolean>((resolveProbe) => {
+      const sock = net.connect(port, host)
+      const finish = (v: boolean): void => {
+        sock.destroy()
+        resolveProbe(v)
+      }
+      sock.once('connect', () => finish(true))
+      sock.once('error', () => finish(false))
+      sock.setTimeout(300, () => finish(false))
+    })
+    if (ok) return true
+    await new Promise((r) => setTimeout(r, 100))
+  }
+  return false
+}
 
 function isWildcardIp(host: string): boolean {
   const normalized = host.trim().toLowerCase().replace(/^\[|\]$/gu, '')
@@ -194,6 +243,99 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
 
   let latestState: DesiredState | undefined
 
+  const virtualDesktop = options.virtualDesktop === true || process.env['DSMATRIX_VIRTUAL_DESKTOP'] === '1'
+  const vncPort = options.vncPort ?? (Number(process.env['DSMATRIX_VNC_PORT'] ?? '6080') || 6080)
+  const displayName = process.env['DISPLAY']?.trim() || ':99'
+  const cuaDriverCommand = options.cuaDriverCommand ?? process.env['DSMATRIX_CUA_DRIVER_CMD']?.trim() ?? '/usr/local/bin/cua-driver'
+  const cuaDriverMcpEntry = options.cuaDriverMcpEntry ?? process.env['DSMATRIX_CUA_DRIVER_MCP_ENTRY']?.trim()
+
+  // Start virtual display (Xvfb + fluxbox) before launching dsh in virtual desktop containers.
+  let xvfbChild: ChildProcess | undefined
+  let fluxboxChild: ChildProcess | undefined
+  if (virtualDesktop && process.platform === 'linux') {
+    const displayNum = displayName.replace(/^:/u, '').split('.')[0] ?? '99'
+    const x11Socket = `/tmp/.X11-unix/X${displayNum}`
+    if (!existsSync(x11Socket)) {
+      xvfbChild = spawn('Xvfb', [displayName, '-screen', '0', '1280x800x24', '-nolisten', 'tcp'], {
+        stdio: 'ignore',
+      })
+      xvfbChild.on('error', () => { xvfbChild = undefined })
+      const deadline = Date.now() + 5_000
+      while (!existsSync(x11Socket) && Date.now() < deadline && xvfbChild !== undefined && xvfbChild.exitCode === null) {
+        await new Promise((r) => setTimeout(r, 100))
+      }
+    }
+    fluxboxChild = spawn('fluxbox', [], {
+      env: { ...process.env, DISPLAY: displayName },
+      stdio: 'ignore',
+    })
+    fluxboxChild.on('error', () => { fluxboxChild = undefined })
+  }
+
+  let vncChild: ChildProcess | undefined
+  let vncBridge: VncBridgeHandle | undefined
+  let vncPasswordFile: string | undefined
+  let vncPassword: string | undefined
+  let vncRefCount = 0
+
+  const stopVncServices = async (force = false): Promise<void> => {
+    if (!force && vncRefCount > 0) {
+      vncRefCount -= 1
+      if (vncRefCount > 0) return
+    } else if (force) {
+      vncRefCount = 0
+    }
+    const bridgeToClose = vncBridge
+    vncBridge = undefined
+    const childToStop = vncChild
+    vncChild = undefined
+    const pwFile = vncPasswordFile
+    vncPasswordFile = undefined
+    vncPassword = undefined
+    if (bridgeToClose !== undefined) await bridgeToClose.close().catch(() => undefined)
+    await stopChildGracefully(childToStop)
+    if (pwFile !== undefined) rmSync(pwFile, { force: true })
+  }
+
+  const startVncServices = async (): Promise<boolean> => {
+    if (!virtualDesktop) return false
+    vncRefCount += 1
+    if (vncChild !== undefined && vncChild.exitCode === null && vncBridge !== undefined) {
+      return true
+    }
+    vncPassword = randomBytes(6).toString('base64url').slice(0, 8)
+    vncPasswordFile = join(clientHome, `.vnc-pass-${randomBytes(6).toString('hex')}`)
+    writeFileSync(vncPasswordFile, `${vncPassword}\n`, { mode: 0o600 })
+    chmodSync(vncPasswordFile, 0o600)
+    vncChild = spawn('x11vnc', [
+      '-display', displayName,
+      '-localhost',
+      '-passwdfile', vncPasswordFile,
+      '-noshared',
+      '-forever',
+      '-rfbport', '5900',
+    ], {
+      stdio: 'ignore',
+    })
+    vncChild.on('error', () => { vncChild = undefined })
+    const rfbReady = await waitForTcpPort('127.0.0.1', 5900, 5_000)
+    if (!rfbReady) {
+      await stopVncServices(true)
+      return false
+    }
+    vncBridge = await startAuthenticatedVncBridge({
+      bindHost,
+      port: vncPort,
+      ticketSecret,
+      expectedTenantId: persisted.organization.id,
+      expectedWorkspaceId: workspaceId,
+      vncHost: '127.0.0.1',
+      vncPort: 5900,
+      getVncPassword: () => vncPassword,
+    })
+    return true
+  }
+
   const syncAndReconcile = async (): Promise<{ ok: boolean; error?: string }> => {
     try {
       const fetched = await options.session.fetchDesiredState()
@@ -209,6 +351,15 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
         builtinPlugins: options.builtinPlugins,
         serverUrl: persisted.serverUrl,
         webManaged,
+        ...(virtualDesktop && cuaDriverMcpEntry !== undefined && cuaDriverMcpEntry !== ''
+          ? {
+              virtualDesktopCua: {
+                driverCommand: cuaDriverCommand,
+                cuaDriverMcpEntry,
+              },
+            }
+          : {}),
+        ...(virtualDesktop ? { remoteApprovalConfig: { enabled: true, deviceId: persisted.deviceId } } : {}),
         ...(options.personalScheduleEnabled !== undefined ? { personalScheduleEnabled: options.personalScheduleEnabled } : {}),
         enterpriseHostConfig: {
           auth: {
@@ -220,7 +371,7 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
             expectedWorkspaceId: workspaceId,
           },
           scheduleSync: {
-            enabled: options.personalScheduleEnabled !== false,
+            enabled: options.personalScheduleEnabled !== false && fetched.state.schedule?.personalEnabled !== false,
             sourceDeviceId: persisted.deviceId,
           },
         },
@@ -295,6 +446,24 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
         if (action === 'sync') return syncAndReconcile()
         return { ok: false, error: `unsupported_action:${action}` }
       },
+      listComputerNodes: () => options.session.listComputerNodes(),
+      listSchedules: () => options.session.listSchedules(),
+      listRuns: (status) => options.session.listRuns(status),
+      getRunDetail: (runId) => options.session.getRunDetail(runId),
+      createRun: (payload) => options.session.createRun(payload),
+      cancelRun: (runId, reason) => options.session.cancelRun(runId, reason),
+      listApprovals: (status) => options.session.listApprovals(status),
+      createApproval: (input) => options.session.createApproval(input),
+      getApproval: (id, waitMs, signal) => options.session.getApproval(id, waitMs, signal),
+      decideApproval: (id, input) => options.session.decideApproval(id, input),
+      requestVncTicket: (id) => options.session.requestVncTicket(id),
+      uploadApprovalScreenshot: (png) => options.session.uploadApprovalScreenshot(png),
+      getApprovalScreenshotDataUrl: (id) => options.session.fetchApprovalScreenshotDataUrl(id),
+      setVncSession: async (action) => {
+        if (action === 'start') return { ok: true, active: await startVncServices() }
+        await stopVncServices(false)
+        return { ok: true, active: vncRefCount > 0 }
+      },
     },
   })
 
@@ -328,6 +497,7 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
     DSH_DESKTOP_PLUGIN_POLICY_KEY: policyHmacKey,
     DSMATRIX_WEB_TICKET_SECRET: ticketSecret,
     DSMATRIX_DEVICE_ID: persisted.deviceId,
+    ...(virtualDesktop ? { DISPLAY: displayName } : {}),
   }
   for (const key of PASSTHROUGH_ENV_KEYS) {
     const val = process.env[key]
@@ -383,6 +553,133 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
   const spawnCmd = isJsEntry ? process.execPath : dshBin
   const spawnArgs = isJsEntry ? [dshBin, ...args] : args
 
+  // Single-slot serial device-run poller for web_managed / virtual_desktop nodes.
+  let activeRunChild: ChildProcess | undefined
+  const executeLeasedDeviceRun = async (leased: RunnerLeasedRun): Promise<void> => {
+    const runEnv: NodeJS.ProcessEnv = {
+      ...childEnv,
+      DSMATRIX_RUN_ID: leased.runId,
+      DSH_PERMISSION_MODE: leased.permissionMode,
+    }
+    const runArgs = [
+      ...(isJsEntry ? [dshBin] : []),
+      '--profile', 'web',
+      '--patch', lockedOverlayPath,
+      '--json',
+      '--permission-mode', leased.permissionMode,
+      '--approval-policy', 'ask',
+      '-',
+    ]
+    const runChild = spawn(spawnCmd, runArgs, {
+      cwd: options.dataDir,
+      env: runEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    activeRunChild = runChild
+    let cancelled = false
+    let timedOut = false
+    let dshSessionId: string | undefined
+    let stderrTail = ''
+    let nextSeq = 1
+    const hbTimer = setInterval(() => {
+      void options.session.heartbeatDeviceRun(leased.runId, leased.leaseToken, {
+        ...(dshSessionId !== undefined ? { dshSessionId } : {}),
+      }).then((hb) => {
+        if (hb.cancel && !cancelled) {
+          cancelled = true
+          void stopChildGracefully(runChild, 3_000)
+        }
+      }).catch(() => undefined)
+    }, 15_000)
+    hbTimer.unref()
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true
+      void stopChildGracefully(runChild, 3_000)
+    }, Math.max(30, leased.timeoutSeconds) * 1000)
+    timeoutTimer.unref()
+    runChild.stdin?.end(leased.prompt, 'utf8')
+    let stdoutBuf = ''
+    runChild.stdout?.on('data', (chunk: Buffer) => {
+      stdoutBuf += chunk.toString('utf8')
+      const lines = stdoutBuf.split('\n')
+      stdoutBuf = lines.pop() ?? ''
+      for (const line of lines) {
+        const trimmed = line.trim()
+        if (trimmed === '') continue
+        let parsed: Record<string, unknown> | undefined
+        try {
+          parsed = JSON.parse(trimmed) as Record<string, unknown>
+        } catch (_nonJsonOut) {
+          // Ignore non-JSON diagnostic lines on stdout.
+        }
+        if (parsed === undefined || parsed === null || typeof parsed !== 'object') continue
+        if (typeof parsed['sessionId'] === 'string' && dshSessionId === undefined) {
+          dshSessionId = parsed['sessionId']
+        }
+        const seq = nextSeq
+        nextSeq += 1
+        void options.session.postDeviceRunEvents(leased.runId, leased.leaseToken, {
+          events: [{
+            dshSessionId: dshSessionId ?? leased.runId,
+            channel: 'ledger',
+            formatVersion: 0,
+            seq,
+            eventType: typeof parsed['type'] === 'string' ? parsed['type'] : 'stdout',
+            severity: 'info',
+            payload: parsed,
+            occurredAt: Date.now(),
+          }],
+        }).catch(() => undefined)
+      }
+    })
+    runChild.stderr?.on('data', (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-4000)
+    })
+    const { code, sig } = await new Promise<{ code: number | null; sig: string | null }>((resolveRun) => {
+      runChild.once('error', () => resolveRun({ code: 1, sig: null }))
+      runChild.once('exit', (exitCodeVal, signalVal) => resolveRun({ code: exitCodeVal, sig: signalVal }))
+    })
+    clearInterval(hbTimer)
+    clearTimeout(timeoutTimer)
+    if (activeRunChild === runChild) activeRunChild = undefined
+    await options.session.completeDeviceRun(leased.runId, leased.leaseToken, {
+      ...(dshSessionId !== undefined ? { dshSessionId } : {}),
+      exitCode: code,
+      exitSignal: sig,
+      timedOut,
+      cancelled,
+      ...(code !== 0 && stderrTail.trim() !== '' ? { errorSummary: stderrTail.trim() } : {}),
+    }).catch(() => undefined)
+  }
+
+  const deviceRunPollLoop = (async (): Promise<void> => {
+    if (!webManaged && !virtualDesktop) return
+    while (!isWatchAborted()) {
+      let pollDelayMs = 3_000
+      try {
+        const polled = await options.session.pollDeviceRun(watchAbort.signal)
+        pollDelayMs = Math.max(500, Math.min(15_000, polled.pollIntervalMs || 3_000))
+        if (polled.run !== null && !isWatchAborted()) {
+          await executeLeasedDeviceRun(polled.run)
+          continue
+        }
+      } catch (_pollErr) {
+        if (isWatchAborted()) break
+      }
+      await new Promise<void>((resolveWait) => {
+        const timer = setTimeout(() => {
+          watchAbort.signal.removeEventListener('abort', onStop)
+          resolveWait()
+        }, pollDelayMs)
+        const onStop = (): void => {
+          clearTimeout(timer)
+          resolveWait()
+        }
+        watchAbort.signal.addEventListener('abort', onStop, { once: true })
+      })
+    }
+  })()
+
   const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
     const child = spawn(spawnCmd, spawnArgs, {
       cwd: options.dataDir,
@@ -424,6 +721,11 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
     })
   }).finally(async () => {
     watchAbort.abort()
+    await stopChildGracefully(activeRunChild, 3_000)
+    await deviceRunPollLoop.catch(() => undefined)
+    await stopVncServices(true)
+    await stopChildGracefully(fluxboxChild, 2_000)
+    await stopChildGracefully(xvfbChild, 2_000)
     await watchLoop.catch(() => undefined)
     await bridge.close()
   })

@@ -2180,6 +2180,18 @@ try {
         res.end(JSON.stringify({ manualPlugins: ['@acme/a'], defaultModel: null, uiPrefs: {} }))
         return
       }
+      if (req.url === '/computer-nodes') {
+        res.end(JSON.stringify({ nodes: [{ deviceId: 'dev-vd-1', hostname: 'vd-host', platform: 'linux', arch: 'x64', deviceKind: 'web_managed', workspaceId: 'ws-1', workspaceKind: 'virtual_desktop', vncAvailable: true, remoteDispatchEnabled: true, online: true, lastSeenAt: new Date().toISOString() }] }))
+        return
+      }
+      if (req.url?.startsWith('/approvals')) {
+        res.end(JSON.stringify({ approvals: [{ id: 'apr-1', runId: 'run-1', userId: 'u-1', approverUserId: 'u-1', deviceId: 'dev-vd-1', runnerId: null, kind: 'desktop_takeover', toolName: 'request_human_takeover', reason: 'CAPTCHA verification', payload: {}, screenshotSha256: null, status: 'pending', decision: null, decidedBy: null, createdAt: Date.now(), expiresAt: Date.now() + 60_000, decidedAt: null, vncAvailable: true }] }))
+        return
+      }
+      if (req.url?.startsWith('/runs')) {
+        res.end(JSON.stringify({ runs: [] }))
+        return
+      }
       res.end(JSON.stringify({ ok: true }))
     })
     await new Promise((ok) => bridgeServer.listen(0, '127.0.0.1', ok))
@@ -2201,6 +2213,9 @@ try {
       await new Promise((r) => setTimeout(r, 40))
 
       const contrib = createWorkbenchRemoteContribution()
+      for (const phase3Method of ['listComputerNodes', 'listRuns', 'getRunDetail', 'createRun', 'cancelRun', 'listApprovals', 'decideApproval', 'getApprovalScreenshot']) {
+        assert.ok(contrib.descriptors.some((d) => d.method === phase3Method), `remote-contract must declare ${phase3Method}`)
+      }
       const descByEndpoint = new Map(contrib.descriptors.map((d) => [`${d.namespace}/${d.method}`, d]))
       const clientCtx = new CordisContext()
       clientCtx.plugin(TypertRegistryClient)
@@ -2242,13 +2257,32 @@ try {
         const lockedRes = await remote.workbench.enterpriseAction('sign-out')
         assert.equal(lockedRes.ok, true)
         assert.equal(lockedRes.value.error, 'web_managed_locked')
-        assert.deepEqual(bridgeHits, ['GET /status', 'GET /sessions/index', 'GET /preferences'])
+        const nodesRes = await remote.workbench.listComputerNodes()
+        assert.equal(nodesRes.ok, true)
+        assert.equal(nodesRes.value.nodes[0]?.workspaceKind, 'virtual_desktop')
+        const approvalsRes = await remote.workbench.listApprovals('pending')
+        assert.equal(approvalsRes.ok, true)
+        assert.equal(approvalsRes.value.approvals[0]?.kind, 'desktop_takeover')
+        assert.deepEqual(bridgeHits, ['GET /status', 'GET /sessions/index', 'GET /preferences', 'GET /computer-nodes', 'GET /approvals?status=pending'])
       } finally {
         unmount()
       }
       await clientCtx.stop?.()
       await hostCtx.stop?.()
-      console.log('✓ Phase 2 workbench TypertRegistry + GatewayClient descriptor validation and live RPC round-trip verified')
+
+      // Verify Phase 3 ExecutionApprovalsTab uses dsh_wb_toggle (never dsh_wb_switch), safe root-relative VNC/artifact paths, schedules section, and zh/en parity.
+      const execTabSrc = readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'ExecutionApprovalsTab.tsx'), 'utf8')
+      assert.equal(execTabSrc.includes('dsh_wb_switch'), false, 'ExecutionApprovalsTab must not reference nonexistent dsh_wb_switch class')
+      assert.ok(execTabSrc.includes('dsh_wb_toggle'), 'ExecutionApprovalsTab must use dsh_wb_toggle switch class')
+      assert.ok(execTabSrc.includes('/v1/computer-nodes/'), 'ExecutionApprovalsTab must use root-relative /v1/computer-nodes/ VNC URL for web')
+      assert.ok(execTabSrc.includes('enterpriseSchedules'), 'ExecutionApprovalsTab must render personal schedules section')
+      assert.ok(clientBundle.includes('dsh_wb_toggle') && clientBundle.includes('wb.exec.schedulesTitle'), 'built client bundle must include toggle class and schedules section')
+      const zhExecKeys = Object.keys(localeDictionaries.zh).filter((k) => k === 'wb.tab.execution' || k.startsWith('wb.exec.')).sort()
+      const enExecKeys = Object.keys(localeDictionaries.en).filter((k) => k === 'wb.tab.execution' || k.startsWith('wb.exec.')).sort()
+      assert.ok(zhExecKeys.length >= 40, 'wb.exec.* translations must be populated')
+      assert.deepEqual(zhExecKeys, enExecKeys, 'wb.exec.* zh and en dictionary keys must match 100%')
+
+      console.log('✓ Phase 2+3 workbench TypertRegistry + GatewayClient descriptor validation, execution tab, and live RPC round-trip verified')
     } finally {
       if (prevSock === undefined) delete process.env.DSH_PRO_CONTROL_BRIDGE_SOCKET
       else process.env.DSH_PRO_CONTROL_BRIDGE_SOCKET = prevSock

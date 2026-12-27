@@ -40,6 +40,10 @@ const ALLOWED_ENV_KEYS = new Set([
   'DSMATRIX_DEVICE_ID',
   'DSMATRIX_WEB_BOOTSTRAP_TOKEN',
   'DSMATRIX_PERSONAL_SCHEDULE_ENABLED',
+  'DSMATRIX_VIRTUAL_DESKTOP',
+  'DSMATRIX_VNC_PORT',
+  'DSMATRIX_CUA_MODE',
+  'DSMATRIX_CUA_DRIVER_CMD',
 ])
 const VOLUME_REF_RE = /^dsm-ws-[a-z0-9][a-z0-9._-]{1,120}$/u
 const WORKSPACE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{1,80}$/u
@@ -63,6 +67,9 @@ function computeSpecHash(req: EnsureWorkspaceRequest, runtime: ContainerRuntimeN
     cpus: req.cpus,
     memoryLimitBytes: req.memoryLimitBytes,
     pidsLimit: req.pidsLimit,
+    enableVnc: req.enableVnc === true,
+    vncPort: req.enableVnc === true ? (req.vncPort ?? 6080) : null,
+    shmSizeBytes: req.enableVnc === true ? (req.shmSizeBytes ?? 512 * 1024 * 1024) : null,
     volumeRef: req.volumeRef,
     publicUrl: req.publicUrl,
     trustedHost: req.trustedHost,
@@ -166,12 +173,12 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
     networkVerified = true
   }
 
-  const extractMappedPort = (inspectData: Record<string, unknown>): string | undefined => {
+  const extractMappedPortFor = (inspectData: Record<string, unknown>, targetPort: number): string | undefined => {
     const netSettings = inspectData['NetworkSettings']
     if (netSettings === null || typeof netSettings !== 'object') return undefined
     const ports = (netSettings as Record<string, unknown>)['Ports']
     if (ports === null || typeof ports !== 'object') return undefined
-    const bindings = (ports as Record<string, unknown>)[`${String(containerPort)}/tcp`]
+    const bindings = (ports as Record<string, unknown>)[`${String(targetPort)}/tcp`]
     if (!Array.isArray(bindings) || bindings.length === 0) return undefined
     const first = bindings[0]
     if (first === null || typeof first !== 'object') return undefined
@@ -183,6 +190,7 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
     workspaceId: string,
     inspectData: Record<string, unknown>,
     fallbackVolumeRef: string,
+    vncPortOverride?: number,
   ): WorkspaceRuntimeStatus => {
     const id = typeof inspectData['Id'] === 'string' ? inspectData['Id'] : undefined
     const stateObj = inspectData['State']
@@ -190,17 +198,24 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
     const labelsObj = inspectData['Config'] !== null && typeof inspectData['Config'] === 'object'
       ? (inspectData['Config'] as Record<string, unknown>)['Labels']
       : undefined
-    const volumeRef = labelsObj !== null && typeof labelsObj === 'object'
-      && typeof (labelsObj as Record<string, unknown>)['dsmatrix.volume_ref'] === 'string'
-      ? String((labelsObj as Record<string, unknown>)['dsmatrix.volume_ref'])
+    const labelsRec = labelsObj !== null && typeof labelsObj === 'object' ? labelsObj as Record<string, unknown> : undefined
+    const volumeRef = typeof labelsRec?.['dsmatrix.volume_ref'] === 'string'
+      ? String(labelsRec['dsmatrix.volume_ref'])
       : fallbackVolumeRef
-    const hostPort = running ? extractMappedPort(inspectData) : undefined
+    const labelVncPort = typeof labelsRec?.['dsmatrix.vnc_port'] === 'string' && /^\d+$/u.test(labelsRec['dsmatrix.vnc_port'])
+      ? Number(labelsRec['dsmatrix.vnc_port'])
+      : undefined
+    const vncPort = vncPortOverride ?? labelVncPort ?? 6080
+    const hostPort = running ? extractMappedPortFor(inspectData, containerPort) : undefined
     const internalEndpoint = hostPort !== undefined ? `http://${returnHost}:${hostPort}` : undefined
+    const mappedVncPort = running ? extractMappedPortFor(inspectData, vncPort) : undefined
+    const vncInternalEndpoint = mappedVncPort !== undefined ? `http://${returnHost}:${mappedVncPort}` : undefined
     return {
       workspaceId,
       status: running ? 'running' : 'sleeping',
       ...(id !== undefined ? { containerId: id } : {}),
       ...(internalEndpoint !== undefined ? { internalEndpoint } : {}),
+      ...(vncInternalEndpoint !== undefined ? { vncInternalEndpoint } : {}),
       volumeRef,
     }
   }
@@ -282,7 +297,8 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
         const parsed = parseJsonObject(inspectExisting.body)
         const existingHash = extractSpecHash(parsed)
         if (existingHash === specHash) {
-          const current = extractContainerStatus(req.workspaceId, parsed, req.volumeRef)
+          const requestedVncPort = req.enableVnc === true ? (req.vncPort ?? 6080) : undefined
+          const current = extractContainerStatus(req.workspaceId, parsed, req.volumeRef, requestedVncPort)
           if (current.status === 'running' && current.internalEndpoint !== undefined) {
             return current
           }
@@ -291,7 +307,7 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
             throw new Error(`Docker start failed (${String(startRes.status)}): ${startRes.body}`)
           }
           const inspectStarted = await dockerRequest('GET', `/containers/${encodeURIComponent(name)}/json`)
-          const started = extractContainerStatus(req.workspaceId, parseJsonObject(inspectStarted.body), req.volumeRef)
+          const started = extractContainerStatus(req.workspaceId, parseJsonObject(inspectStarted.body), req.volumeRef, requestedVncPort)
           if (started.internalEndpoint === undefined) {
             throw new Error('Docker container started without mapped port')
           }
@@ -338,10 +354,21 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
       )
 
       const portKey = `${String(containerPort)}/tcp`
+      const enableVnc = req.enableVnc === true
+      const vncPort = enableVnc ? (req.vncPort ?? 6080) : 6080
+      const vncPortKey = `${String(vncPort)}/tcp`
+      const exposedPorts: Record<string, Record<string, never>> = { [portKey]: {} }
+      const portBindings: Record<string, Array<{ HostIp: string; HostPort: string }>> = {
+        [portKey]: [{ HostIp: bindHost, HostPort: '' }],
+      }
+      if (enableVnc) {
+        exposedPorts[vncPortKey] = {}
+        portBindings[vncPortKey] = [{ HostIp: bindHost, HostPort: '' }]
+      }
       const createRes = await dockerRequest('POST', `/containers/create?name=${encodeURIComponent(name)}`, {
         Image: req.image,
         Env: envPairs,
-        ExposedPorts: { [portKey]: {} },
+        ExposedPorts: exposedPorts,
         Labels: {
           'dsmatrix.managed': '1',
           'dsmatrix.tenant_id': req.tenantId,
@@ -349,6 +376,7 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
           'dsmatrix.workspace_id': req.workspaceId,
           'dsmatrix.volume_ref': req.volumeRef,
           'dsmatrix.spec_hash': specHash,
+          ...(enableVnc ? { 'dsmatrix.vnc_port': String(vncPort) } : {}),
         },
         HostConfig: {
           Init: true,
@@ -359,12 +387,11 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
           NanoCpus: Math.round(req.cpus * 1e9),
           Memory: req.memoryLimitBytes,
           MemorySwap: req.memoryLimitBytes,
+          ...(enableVnc ? { ShmSize: req.shmSizeBytes ?? 512 * 1024 * 1024 } : {}),
           PidsLimit: req.pidsLimit,
           SecurityOpt: ['no-new-privileges:true'],
           CapDrop: ['ALL'],
-          PortBindings: {
-            [portKey]: [{ HostIp: bindHost, HostPort: '' }],
-          },
+          PortBindings: portBindings,
         },
       })
       if (createRes.status !== 201) {
@@ -376,7 +403,7 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
           throw new Error(`Docker container start failed (${String(startRes.status)}): ${startRes.body}`)
         }
         const inspectAfter = await dockerRequest('GET', `/containers/${encodeURIComponent(name)}/json`)
-        const status = extractContainerStatus(req.workspaceId, parseJsonObject(inspectAfter.body), req.volumeRef)
+        const status = extractContainerStatus(req.workspaceId, parseJsonObject(inspectAfter.body), req.volumeRef, enableVnc ? vncPort : undefined)
         if (status.internalEndpoint === undefined) {
           throw new Error('Docker container started without mapped port')
         }
@@ -468,15 +495,23 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
         const volRef = typeof labels['dsmatrix.volume_ref'] === 'string' ? labels['dsmatrix.volume_ref'] : `dsm-ws-${wsId}`
         const running = rec['State'] === 'running'
         const ports = Array.isArray(rec['Ports']) ? rec['Ports'] as Array<Record<string, unknown>> : []
+        const vncLabelPort = typeof labels['dsmatrix.vnc_port'] === 'string' && /^\d+$/u.test(labels['dsmatrix.vnc_port'])
+          ? Number(labels['dsmatrix.vnc_port'])
+          : 6080
         const mapped = ports.find((p) => Number(p['PrivatePort']) === containerPort && typeof p['PublicPort'] === 'number')
+        const mappedVnc = ports.find((p) => Number(p['PrivatePort']) === vncLabelPort && typeof p['PublicPort'] === 'number')
         const internalEndpoint = running && mapped !== undefined
           ? `http://${returnHost}:${String(mapped['PublicPort'])}`
+          : undefined
+        const vncInternalEndpoint = running && mappedVnc !== undefined
+          ? `http://${returnHost}:${String(mappedVnc['PublicPort'])}`
           : undefined
         out.push({
           workspaceId: wsId,
           status: running ? 'running' : 'sleeping',
           ...(typeof rec['Id'] === 'string' ? { containerId: rec['Id'] } : {}),
           ...(internalEndpoint !== undefined ? { internalEndpoint } : {}),
+          ...(vncInternalEndpoint !== undefined ? { vncInternalEndpoint } : {}),
           volumeRef: volRef,
         })
       }

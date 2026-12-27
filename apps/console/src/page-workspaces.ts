@@ -1,9 +1,9 @@
-import { api, workspaceStatusMeta } from './api.ts'
+import { api, errorMessage, workspaceStatusMeta } from './api.ts'
 import { t, tf } from './i18n.ts'
 import {
-  badge, busy, button, callout, confirmAction, empty, h, pageHead, panel, pill, readOnlyBanner, safeHttpUrl, table, timestamp, toast,
+  badge, busy, button, callout, confirmAction, empty, field, h, openDialog, pageHead, panel, pill, readOnlyBanner, safeHttpUrl, segmentedControl, select, setFieldError, table, timestamp, toast,
 } from './ui.ts'
-import type { ConsoleContext, WebWorkspaceConsoleRecord, WebWorkspaceListResponse, WebWorkspaceStatus } from './types.ts'
+import type { ConsoleContext, ConsoleUserRecord, WebWorkspaceConsoleRecord, WebWorkspaceListResponse, WebWorkspaceStatus } from './types.ts'
 
 function formatBytesGiB(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '—'
@@ -27,31 +27,125 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     : 'all'
 
   const query = activeFilter === 'all' ? '' : `?status=${encodeURIComponent(activeFilter)}`
-  const resp = await api<WebWorkspaceListResponse>('GET', `/admin/api/workspaces${query}`, undefined, reqOpts)
+  const [resp, users] = await Promise.all([
+    api<WebWorkspaceListResponse>('GET', `/admin/api/workspaces${query}`, undefined, reqOpts),
+    canSystem
+      ? api<ConsoleUserRecord[]>('GET', '/admin/api/users', undefined, reqOpts).catch(() => [] as ConsoleUserRecord[])
+      : Promise.resolve([] as ConsoleUserRecord[]),
+  ])
   if (ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) return
 
   const workspaces = Array.isArray(resp.workspaces) ? resp.workspaces : []
   const orchestratorConfigured = resp.orchestratorConfigured === true
+  const virtualDesktopConfigured = resp.virtualDesktopConfigured === true
   const deletingIds = new Set<string>()
+  const activeHumanUsers = users.filter((u) => u.status === 'active')
 
   const setFilter = (next: 'all' | WebWorkspaceStatus): void => {
     const hash = next === 'all' ? '#/workspaces' : `#/workspaces?status=${encodeURIComponent(next)}`
     ctx.replaceHash(hash)
+    void ctx.refresh()
+  }
+
+  const openProvisionDialog = (): void => {
+    let selectedUserId = activeHumanUsers[0]?.id ?? ''
+    let workspaceKind: 'web' | 'virtual_desktop' = 'web'
+    const userErr = h('div', { class: 'error', role: 'alert' })
+    const kindHost = h('div')
+    const userOptions: Array<[string, string]> = activeHumanUsers.map((u) => [u.id, u.email ? `${u.name} (${u.email})` : u.name])
+
+    const drawKind = (): void => {
+      kindHost.replaceChildren(segmentedControl(
+        [
+          { id: 'web', label: t('Web 工作区') },
+          { id: 'virtual_desktop', label: t('虚拟桌面'), disabled: !virtualDesktopConfigured },
+        ],
+        workspaceKind,
+        {
+          ariaLabel: t('工作区类型'),
+          onchange: (val) => {
+            workspaceKind = val === 'virtual_desktop' ? 'virtual_desktop' : 'web'
+            drawKind()
+          },
+        },
+      ))
+    }
+    drawKind()
+
+    void openDialog({
+      title: t('创建托管工作区'),
+      build: (close) => ({
+        body: [
+          field(t('目标成员'), select(userOptions, selectedUserId, (val) => {
+            selectedUserId = val
+            setFieldError(null, userErr, '')
+          }, t('目标成员')), null, userErr),
+          field(
+            t('工作区类型'),
+            kindHost,
+            virtualDesktopConfigured
+              ? t('虚拟桌面内置 Xvfb、CUA 驱动与限时 noVNC 接管能力')
+              : t('服务端未配置 DSMATRIX_VIRTUAL_DESKTOP_IMAGE，暂仅支持创建 Web 工作区'),
+          ),
+        ],
+        actions: [
+          button(t('取消'), { onclick: () => close() }),
+          button(t('创建'), {
+            kind: 'primary',
+            onclick: (ev) => {
+              if (setFieldError(null, userErr, selectedUserId === '' ? t('请选择目标成员') : '')) return
+              const btn = ev.currentTarget as HTMLButtonElement
+              void busy(btn, async () => {
+                try {
+                  await api('POST', '/admin/api/workspaces', { userId: selectedUserId, workspaceKind })
+                  toast(t('托管工作区已创建'))
+                  close(true)
+                  await ctx.refresh()
+                } catch (err) {
+                  toast(errorMessage(err), 'bad')
+                }
+              })
+            },
+          }),
+        ],
+      }),
+    })
+  }
+
+  const switchWorkspaceKind = async (row: WebWorkspaceConsoleRecord, btn: HTMLButtonElement): Promise<void> => {
+    const nextKind: 'web' | 'virtual_desktop' = row.workspaceKind === 'virtual_desktop' ? 'web' : 'virtual_desktop'
+    await busy(btn, async () => {
+      try {
+        await api('PATCH', `/admin/api/workspaces/${encodeURIComponent(row.id)}`, { workspaceKind: nextKind })
+        toast(nextKind === 'virtual_desktop' ? t('已切换为虚拟桌面工作区') : t('已切换为 Web 工作区'))
+        await ctx.refresh()
+      } catch (err) {
+        toast(errorMessage(err), 'bad')
+      }
+    })
   }
 
   const wakeWorkspace = async (row: WebWorkspaceConsoleRecord, btn: HTMLButtonElement): Promise<void> => {
     await busy(btn, async () => {
-      await api('POST', `/admin/api/workspaces/${encodeURIComponent(row.id)}/wake`, {})
-      toast(t('已唤醒托管工作区'))
-      await ctx.refresh()
+      try {
+        await api('POST', `/admin/api/workspaces/${encodeURIComponent(row.id)}/wake`, {})
+        toast(t('已唤醒托管工作区'))
+        await ctx.refresh()
+      } catch (err) {
+        toast(errorMessage(err), 'bad')
+      }
     })
   }
 
   const sleepWorkspace = async (row: WebWorkspaceConsoleRecord, btn: HTMLButtonElement): Promise<void> => {
     await busy(btn, async () => {
-      await api('POST', `/admin/api/workspaces/${encodeURIComponent(row.id)}/sleep`, {})
-      toast(t('已休眠托管工作区'))
-      await ctx.refresh()
+      try {
+        await api('POST', `/admin/api/workspaces/${encodeURIComponent(row.id)}/sleep`, {})
+        toast(t('已休眠托管工作区'))
+        await ctx.refresh()
+      } catch (err) {
+        toast(errorMessage(err), 'bad')
+      }
     })
   }
 
@@ -62,15 +156,19 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       const memberLabel = row.userName || row.userEmail || row.userId
       const ok = await confirmAction({
         title: t('删除托管工作区'),
-        text: tf('确定删除「{name}」的托管工作区及其持久化数据卷？该操作不可撤销。', { name: memberLabel }),
+        text: tf('确定删除「{name}」的托管工作区及其持久化数据卷？该操作不可撤销', { name: memberLabel }),
         confirmLabel: t('确认删除'),
         danger: true,
       })
       if (!ok) return
       await busy(btn, async () => {
-        await api('DELETE', `/admin/api/workspaces/${encodeURIComponent(row.id)}?removeVolume=1`)
-        toast(t('托管工作区已删除'))
-        await ctx.refresh()
+        try {
+          await api('DELETE', `/admin/api/workspaces/${encodeURIComponent(row.id)}?removeVolume=1`)
+          toast(t('托管工作区已删除'))
+          await ctx.refresh()
+        } catch (err) {
+          toast(errorMessage(err), 'bad')
+        }
       })
     } finally {
       deletingIds.delete(row.id)
@@ -104,7 +202,10 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         label: t('状态'),
         cell: (row) => {
           const meta = workspaceStatusMeta(row.status)
-          return badge(meta.label, meta.tone)
+          return h('div', { class: 'title-line' },
+            badge(meta.label, meta.tone),
+            badge(row.workspaceKind === 'virtual_desktop' ? t('虚拟桌面') : t('Web 工作区'), 'plain'),
+            row.vncAvailable === true ? badge('noVNC', 'ok') : null)
         },
       },
       {
@@ -141,6 +242,12 @@ export async function render(ctx: ConsoleContext): Promise<void> {
               disabled: !orchestratorConfigured,
               onclick: (ev) => { void wakeWorkspace(row, ev.currentTarget as HTMLButtonElement) },
             }))
+            if (row.workspaceKind === 'virtual_desktop' || virtualDesktopConfigured) {
+              actions.push(button(row.workspaceKind === 'virtual_desktop' ? t('切为 Web') : t('切为虚拟桌面'), {
+                kind: 'small',
+                onclick: (ev) => { void switchWorkspaceKind(row, ev.currentTarget as HTMLButtonElement) },
+              }))
+            }
           }
           if (canSleep && (row.status === 'running' || row.status === 'starting')) {
             actions.push(button(t('休眠'), {
@@ -178,7 +285,12 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   ctx.render([{ label: t('托管工作区') }], [
     pageHead({
       title: t('托管工作区'),
-      actions: [filterBar],
+      actions: [
+        filterBar,
+        ...(canSystem && activeHumanUsers.length > 0
+          ? [button(t('创建工作区'), { kind: 'primary', iconName: 'plus', onclick: openProvisionDialog })]
+          : []),
+      ],
     }),
     !orchestratorConfigured
       ? callout('warn', t('尚未连接独立容器编排服务（DSMATRIX_ORCHESTRATOR_URL），工作区自动唤醒与休眠编排暂不可用'))

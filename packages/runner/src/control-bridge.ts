@@ -228,6 +228,92 @@ export async function startControlBridge(options: ControlBridgeOptions): Promise
           rmSync(tmpFile, { force: true })
         }
       }
+      if (req.method === 'POST' && reqUrl.pathname === '/approvals/screenshot') {
+        const raw = await readBody(req, 10 * 1024 * 1024)
+        const digest = createHash('sha256').update(raw).digest('hex')
+        const pathWithQuery = `${API.runnerRuns}/${encodeURIComponent(options.runId)}/approvals/screenshot`
+        const proof = createDeviceProof(privateKey, 'POST', pathWithQuery, Date.now(), digest)
+        const upstream = await doFetch(baseUrl + pathWithQuery, {
+          method: 'POST',
+          headers: {
+            'content-type': 'image/png',
+            'x-dsmatrix-content-sha256': digest,
+            [RUNNER_ID_HEADER]: options.runnerId,
+            [RUNNER_PROOF_HEADER]: proof,
+            [RUNNER_LEASE_HEADER]: options.leaseToken,
+          },
+          body: new Uint8Array(raw),
+          signal: upstreamSignal(),
+        })
+        const respText = await upstream.text()
+        res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') ?? 'application/json' })
+        res.end(respText)
+        return
+      }
+      if (req.method === 'POST' && reqUrl.pathname === '/approvals') {
+        const raw = await readBody(req, 64 * 1024)
+        const text = raw.toString('utf8')
+        const pathWithQuery = `${API.runnerRuns}/${encodeURIComponent(options.runId)}/approvals`
+        const proof = createDeviceProof(privateKey, 'POST', pathWithQuery, Date.now(), text)
+        const upstream = await doFetch(baseUrl + pathWithQuery, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            [RUNNER_ID_HEADER]: options.runnerId,
+            [RUNNER_PROOF_HEADER]: proof,
+            [RUNNER_LEASE_HEADER]: options.leaseToken,
+          },
+          body: text,
+          signal: upstreamSignal(),
+        })
+        const respText = await upstream.text()
+        res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') ?? 'application/json' })
+        res.end(respText)
+        return
+      }
+      const aprDecideMatch = /^\/approvals\/([^/]+)\/decision$/u.exec(reqUrl.pathname)
+      if (req.method === 'POST' && aprDecideMatch !== null) {
+        const raw = await readBody(req, 16 * 1024)
+        const text = raw.toString('utf8')
+        const approvalId = aprDecideMatch[1] ?? ''
+        const pathWithQuery = `${API.runnerRuns}/${encodeURIComponent(options.runId)}/approvals/${approvalId}/decision`
+        const proof = createDeviceProof(privateKey, 'POST', pathWithQuery, Date.now(), text)
+        const upstream = await doFetch(baseUrl + pathWithQuery, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            [RUNNER_ID_HEADER]: options.runnerId,
+            [RUNNER_PROOF_HEADER]: proof,
+            [RUNNER_LEASE_HEADER]: options.leaseToken,
+          },
+          body: text,
+          signal: upstreamSignal(),
+        })
+        const respText = await upstream.text()
+        res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') ?? 'application/json' })
+        res.end(respText)
+        return
+      }
+      const aprGetMatch = /^\/approvals\/([^/]+)$/u.exec(reqUrl.pathname)
+      if (req.method === 'GET' && aprGetMatch !== null) {
+        const approvalId = aprGetMatch[1] ?? ''
+        const qs = reqUrl.search
+        const pathWithQuery = `${API.runnerRuns}/${encodeURIComponent(options.runId)}/approvals/${approvalId}${qs}`
+        const proof = createDeviceProof(privateKey, 'GET', pathWithQuery, Date.now(), '')
+        const upstream = await doFetch(baseUrl + pathWithQuery, {
+          method: 'GET',
+          headers: {
+            [RUNNER_ID_HEADER]: options.runnerId,
+            [RUNNER_PROOF_HEADER]: proof,
+            [RUNNER_LEASE_HEADER]: options.leaseToken,
+          },
+          signal: upstreamSignal(),
+        })
+        const respText = await upstream.text()
+        res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') ?? 'application/json' })
+        res.end(respText)
+        return
+      }
       req.resume()
       sendJson(res, 404, { error: 'not_found' })
     })().catch((err: unknown) => {

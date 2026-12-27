@@ -20,6 +20,11 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type {
+  ApprovalRequestRecord,
+  ComputerNodeRecord,
+  CreateApprovalRequestInput,
+  CreateMemberRunRequest,
+  DecideApprovalRequestInput,
   PersonalScheduleSyncRequest,
   PersonalScheduleSyncResponse,
   SessionCatalogEntry,
@@ -47,6 +52,21 @@ export interface UserControlBridgeBackend {
   syncPersonalSchedules(payload: PersonalScheduleSyncRequest): Promise<PersonalScheduleSyncResponse>
   syncNow(): Promise<{ ok: boolean; error?: string }>
   enterpriseAction(action: string): Promise<{ ok: boolean; error?: string }>
+  listComputerNodes?: () => Promise<{ nodes: ComputerNodeRecord[] }>
+  listSchedules?: () => Promise<{ schedules: unknown[] }>
+  listRuns?: (status?: string) => Promise<{ runs: unknown[] }>
+  getRunDetail?: (runId: string) => Promise<unknown>
+  createRun?: (payload: CreateMemberRunRequest) => Promise<unknown>
+  cancelRun?: (runId: string, reason?: string) => Promise<unknown>
+  listApprovals?: (status?: string) => Promise<{ approvals: ApprovalRequestRecord[] }>
+  createApproval?: (input: CreateApprovalRequestInput) => Promise<ApprovalRequestRecord>
+  getApproval?: (id: string, waitMs?: number, signal?: AbortSignal) => Promise<ApprovalRequestRecord>
+  decideApproval?: (id: string, input: DecideApprovalRequestInput) => Promise<ApprovalRequestRecord>
+  requestVncTicket?: (id: string) => Promise<{ ticket: string; url: string; expiresAt: string }>
+  uploadApprovalScreenshot?: (png: Buffer) => Promise<{ sha256: string; sizeBytes: number }>
+  captureApprovalScreenshot?: () => Promise<{ sha256: string; sizeBytes: number } | undefined>
+  getApprovalScreenshotDataUrl?: (id: string) => Promise<string | null>
+  setVncSession?: (action: 'start' | 'stop') => Promise<{ ok: boolean; active?: boolean }>
 }
 
 export interface UserControlBridgeOptions {
@@ -95,6 +115,30 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
     'cache-control': 'no-store',
   })
   res.end(body)
+}
+
+function readRawBody(req: IncomingMessage, maxBytes = 8 * 1024 * 1024): Promise<Buffer> {
+  return new Promise((resolveBody, rejectBody) => {
+    const chunks: Buffer[] = []
+    let total = 0
+    let oversized = false
+    req.on('data', (chunk: Buffer) => {
+      total += chunk.byteLength
+      if (total > maxBytes) {
+        if (!oversized) {
+          oversized = true
+          req.pause()
+          rejectBody(Object.assign(new Error('payload_too_large'), { status: 413 }))
+        }
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      if (!oversized) resolveBody(Buffer.concat(chunks))
+    })
+    req.on('error', rejectBody)
+  })
 }
 
 function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -276,6 +320,178 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
           return
         }
         sendJson(res, 200, await options.backend.enterpriseAction(action))
+        return
+      }
+      if (method === 'GET' && path === '/computer-nodes') {
+        if (options.backend.listComputerNodes === undefined) {
+          sendJson(res, 200, { nodes: [] })
+          return
+        }
+        sendJson(res, 200, await options.backend.listComputerNodes())
+        return
+      }
+      if (method === 'GET' && path === '/schedules') {
+        if (options.backend.listSchedules === undefined) {
+          sendJson(res, 200, { schedules: [] })
+          return
+        }
+        sendJson(res, 200, await options.backend.listSchedules())
+        return
+      }
+      if (method === 'GET' && path === '/runs') {
+        if (options.backend.listRuns === undefined) {
+          sendJson(res, 200, { runs: [] })
+          return
+        }
+        sendJson(res, 200, await options.backend.listRuns(url.searchParams.get('status') ?? undefined))
+        return
+      }
+      if (method === 'POST' && path === '/runs') {
+        if (options.backend.createRun === undefined) {
+          sendJson(res, 501, { ok: false, error: 'not_supported' })
+          return
+        }
+        const body = await readJson(req)
+        sendJson(res, 201, await options.backend.createRun({
+          targetDeviceId: String(body['targetDeviceId'] ?? ''),
+          prompt: String(body['prompt'] ?? ''),
+          ...(typeof body['dshSessionId'] === 'string' ? { dshSessionId: body['dshSessionId'] } : {}),
+          ...(typeof body['permissionMode'] === 'string' ? { permissionMode: body['permissionMode'] as CreateMemberRunRequest['permissionMode'] } : {}),
+          ...(typeof body['timeoutSeconds'] === 'number' && Number.isFinite(body['timeoutSeconds']) ? { timeoutSeconds: body['timeoutSeconds'] } : {}),
+        }))
+        return
+      }
+      const runCancelMatch = /^\/runs\/([^/]+)\/cancel$/u.exec(path)
+      if (method === 'POST' && runCancelMatch !== null) {
+        if (options.backend.cancelRun === undefined) {
+          sendJson(res, 501, { ok: false, error: 'not_supported' })
+          return
+        }
+        const runId = safeDecodeParam(runCancelMatch[1] ?? '')
+        const body = await readJson(req)
+        sendJson(res, 200, await options.backend.cancelRun(runId, typeof body['reason'] === 'string' ? body['reason'] : undefined))
+        return
+      }
+      const runDetailMatch = /^\/runs\/([^/]+)$/u.exec(path)
+      if (method === 'GET' && runDetailMatch !== null) {
+        if (options.backend.getRunDetail === undefined) {
+          sendJson(res, 501, { ok: false, error: 'not_supported' })
+          return
+        }
+        sendJson(res, 200, await options.backend.getRunDetail(safeDecodeParam(runDetailMatch[1] ?? '')))
+        return
+      }
+      if (method === 'GET' && path === '/approvals') {
+        if (options.backend.listApprovals === undefined) {
+          sendJson(res, 200, { approvals: [] })
+          return
+        }
+        sendJson(res, 200, await options.backend.listApprovals(url.searchParams.get('status') ?? undefined))
+        return
+      }
+      if (method === 'POST' && path === '/approvals/screenshot') {
+        if (options.backend.uploadApprovalScreenshot === undefined) {
+          sendJson(res, 501, { ok: false, error: 'not_supported' })
+          return
+        }
+        const buf = await readRawBody(req)
+        sendJson(res, 201, await options.backend.uploadApprovalScreenshot(buf))
+        return
+      }
+      if (method === 'POST' && path === '/approvals/capture-screenshot') {
+        if (options.backend.captureApprovalScreenshot === undefined) {
+          sendJson(res, 204, {})
+          return
+        }
+        const captured = await options.backend.captureApprovalScreenshot()
+        if (captured === undefined) {
+          sendJson(res, 204, {})
+          return
+        }
+        sendJson(res, 201, captured)
+        return
+      }
+      const aprTicketMatch = /^\/approvals\/([^/]+)\/vnc-ticket$/u.exec(path)
+      if (method === 'POST' && aprTicketMatch !== null) {
+        if (options.backend.requestVncTicket === undefined) {
+          sendJson(res, 501, { ok: false, error: 'not_supported' })
+          return
+        }
+        sendJson(res, 200, await options.backend.requestVncTicket(safeDecodeParam(aprTicketMatch[1] ?? '')))
+        return
+      }
+      if (method === 'POST' && path === '/approvals') {
+        if (options.backend.createApproval === undefined) {
+          sendJson(res, 501, { ok: false, error: 'not_supported' })
+          return
+        }
+        const body = await readJson(req)
+        const createInput: CreateApprovalRequestInput = {
+          runId: typeof body['runId'] === 'string' ? body['runId'] : null,
+          approverUserId: typeof body['approverUserId'] === 'string' ? body['approverUserId'] : null,
+          deviceId: typeof body['deviceId'] === 'string' ? body['deviceId'] : null,
+          runnerId: typeof body['runnerId'] === 'string' ? body['runnerId'] : null,
+          kind: String(body['kind'] ?? 'tool_approval') as CreateApprovalRequestInput['kind'],
+          toolName: typeof body['toolName'] === 'string' ? body['toolName'] : null,
+          reason: typeof body['reason'] === 'string' ? body['reason'] : '',
+          payload: body['payload'] !== null && typeof body['payload'] === 'object' && !Array.isArray(body['payload'])
+            ? body['payload'] as Record<string, unknown>
+            : {},
+          screenshotSha256: typeof body['screenshotSha256'] === 'string' ? body['screenshotSha256'] : null,
+          ...(typeof body['timeoutSeconds'] === 'number' ? { timeoutSeconds: body['timeoutSeconds'] } : {}),
+        }
+        sendJson(res, 201, await options.backend.createApproval(createInput))
+        return
+      }
+      const aprDecideMatch = /^\/approvals\/([^/]+)\/decision$/u.exec(path)
+      if (method === 'POST' && aprDecideMatch !== null) {
+        if (options.backend.decideApproval === undefined) {
+          sendJson(res, 501, { ok: false, error: 'not_supported' })
+          return
+        }
+        const body = await readJson(req)
+        const decideInput: DecideApprovalRequestInput = {
+          action: String(body['action'] ?? '') as DecideApprovalRequestInput['action'],
+          ...(typeof body['note'] === 'string' ? { note: body['note'] } : {}),
+          ...(Array.isArray(body['answers']) ? { answers: body['answers'] as DecideApprovalRequestInput['answers'] } : {}),
+        }
+        sendJson(res, 200, await options.backend.decideApproval(safeDecodeParam(aprDecideMatch[1] ?? ''), decideInput))
+        return
+      }
+      const aprShotMatch = /^\/approvals\/([^/]+)\/screenshot$/u.exec(path)
+      if (method === 'GET' && aprShotMatch !== null) {
+        if (options.backend.getApprovalScreenshotDataUrl === undefined) {
+          sendJson(res, 404, { ok: false, error: 'not_supported' })
+          return
+        }
+        const dataUrl = await options.backend.getApprovalScreenshotDataUrl(safeDecodeParam(aprShotMatch[1] ?? ''))
+        sendJson(res, 200, { ok: true, dataUrl })
+        return
+      }
+      const aprGetMatch = /^\/approvals\/([^/]+)$/u.exec(path)
+      if (method === 'GET' && aprGetMatch !== null) {
+        if (options.backend.getApproval === undefined) {
+          sendJson(res, 501, { ok: false, error: 'not_supported' })
+          return
+        }
+        const waitMs = Number(url.searchParams.get('waitMs') ?? '0')
+        const ac = new AbortController()
+        req.once('close', () => ac.abort())
+        sendJson(res, 200, await options.backend.getApproval(
+          safeDecodeParam(aprGetMatch[1] ?? ''),
+          Number.isFinite(waitMs) ? waitMs : 0,
+          ac.signal,
+        ))
+        return
+      }
+      if (method === 'POST' && path === '/vnc/session') {
+        const body = await readJson(req)
+        const action = body['action'] === 'start' ? 'start' : 'stop'
+        if (options.backend.setVncSession === undefined) {
+          sendJson(res, 200, { ok: true, active: false })
+          return
+        }
+        sendJson(res, 200, await options.backend.setVncSession(action))
         return
       }
 

@@ -66,6 +66,8 @@ export function applyProBuilderOverlay(baseConfig, env = process.env, { buildDir
       join(buildDir, 'knowledge-plugin', 'package.json'),
       join(buildDir, 'knowledge-plugin', 'lib', 'index.js'),
       join(buildDir, 'knowledge-plugin', 'lib', 'client.js'),
+      join(buildDir, 'enterprise-host-plugin', 'package.json'),
+      join(buildDir, 'enterprise-host-plugin', 'lib', 'index.js'),
       join(buildDir, 'bundled-plugins', 'dsh-market-pro', 'package.json'),
       join(ROOT_DIR, 'src', 'pro', 'pro-overlay.patch.yml'),
       join(ROOT_DIR, 'NOTICE'),
@@ -107,6 +109,9 @@ export function applyProBuilderOverlay(baseConfig, env = process.env, { buildDir
       : []),
     ...(existsSync(join(buildDir, 'knowledge-plugin'))
       ? [{ from: join(buildDir, 'knowledge-plugin'), to: 'knowledge-plugin', filter: ['**/*'] }]
+      : []),
+    ...(existsSync(join(buildDir, 'enterprise-host-plugin'))
+      ? [{ from: join(buildDir, 'enterprise-host-plugin'), to: 'enterprise-host-plugin', filter: ['**/*'] }]
       : []),
     ...(existsSync(join(buildDir, 'bundled-plugins'))
       ? [{ from: join(buildDir, 'bundled-plugins'), to: 'bundled-plugins', filter: ['**/*'] }]

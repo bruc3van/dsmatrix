@@ -1,4 +1,6 @@
 import type {
+  AgentRuntimePythonMode,
+  CuaMode,
   DesiredState,
   EnterpriseBranding,
   ManagedMcpServer,
@@ -20,6 +22,10 @@ import type {
   ProfileSpec,
 } from '@dsmatrix/protocol/profile'
 import type {
+  ApprovalRequestKind,
+  ApprovalRequestStatus,
+  ImBindingTargetKind,
+  ImProvider,
   OverlapPolicy,
   RunnerStatus,
   ScheduleKind,
@@ -28,11 +34,14 @@ import type {
   TaskRunPermissionMode,
   TaskRunStatus,
   TaskRunTriggerKind,
+  WebWorkspaceKind,
 } from '@dsmatrix/protocol/automation'
 import type { ToolCapability, ToolCapabilityDefinition } from '@dsmatrix/security-policy/catalog'
 import type { Child } from './ui.ts'
 
 export type {
+  AgentRuntimePythonMode,
+  CuaMode,
   DesiredState,
   EnterpriseBranding,
   KnowledgeLibraryEntry,
@@ -383,6 +392,7 @@ export interface ScheduledJobRecord {
   archive_kb_space_id: string | null
   archiveKbSpaceName?: string | null
   archive_kb_prefix: string | null
+  target_device_id?: string | null
   enabled: boolean
   next_run_at: number | null
   last_run_at: number | null
@@ -398,6 +408,8 @@ export interface WebWorkspaceConsoleRecord {
   userName?: string
   userEmail?: string | null
   deviceId: string | null
+  workspaceKind?: WebWorkspaceKind
+  vncAvailable?: boolean
   status: WebWorkspaceStatus
   volumeRef: string
   diskQuotaBytes: number
@@ -412,6 +424,7 @@ export interface WebWorkspaceConsoleRecord {
 export interface WebWorkspaceListResponse {
   workspaces: WebWorkspaceConsoleRecord[]
   orchestratorConfigured: boolean
+  virtualDesktopConfigured?: boolean
 }
 
 export interface TaskRunRecord {
@@ -424,6 +437,9 @@ export interface TaskRunRecord {
   userName?: string
   runner_id: string | null
   runnerName?: string | null
+  device_id?: string | null
+  target_device_id?: string | null
+  deviceName?: string | null
   status: TaskRunStatus
   attempt: number
   max_attempts: number
@@ -472,8 +488,52 @@ export interface TaskRunArtifactRecord {
   downloadUrl: string
 }
 
+export interface ConsoleApprovalRecord {
+  id: string
+  runId: string | null
+  userId: string
+  userName?: string | null
+  approverUserId: string | null
+  approverName?: string | null
+  deviceId: string | null
+  runnerId: string | null
+  kind: ApprovalRequestKind
+  toolName: string | null
+  reason: string
+  payload: Record<string, unknown>
+  screenshotSha256: string | null
+  status: ApprovalRequestStatus
+  decision: Record<string, unknown> | null
+  decidedBy: string | null
+  createdAt: string
+  expiresAt: string
+  decidedAt: string | null
+  vncAvailable?: boolean
+  canDecide?: boolean
+  canOpenVnc?: boolean
+}
+
+export interface ConsoleImBindingRecord {
+  id: string
+  provider: ImProvider
+  externalChatId: string
+  externalThreadId?: string | null
+  externalUserId?: string | null
+  targetKind: ImBindingTargetKind
+  targetUserId: string
+  targetUserName?: string | null
+  targetJobId: string | null
+  targetJobName?: string | null
+  targetDeviceId: string | null
+  targetDeviceName?: string | null
+  enabled: boolean
+  createdAt: string
+  updatedAt?: string
+}
+
 export interface TaskRunDetailResponse {
   run: TaskRunRecord
   events: TaskRunEventRecord[]
   artifacts: TaskRunArtifactRecord[]
+  approvals?: ConsoleApprovalRecord[]
 }

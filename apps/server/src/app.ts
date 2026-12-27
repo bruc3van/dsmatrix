@@ -5,16 +5,16 @@
 
 import { readFileSync } from 'node:fs'
 import { open, readFile } from 'node:fs/promises'
-import { createServer, type Server } from 'node:http'
+import { createServer, type IncomingMessage, type Server } from 'node:http'
 import { extname, join, normalize, resolve, sep } from 'node:path'
 import { createHash, createPublicKey, generateKeyPairSync, randomBytes, type KeyObject } from 'node:crypto'
 import { pipeline } from 'node:stream/promises'
 import { createOrchestratorClient, type OrchestratorClient } from '@dsmatrix/orchestrator/client'
 import {
-  API, DEVICE_ID_HEADER, DEVICE_KINDS, DEVICE_PROOF_HEADER, DEVICE_PROOF_WINDOW_MS, ENROLLMENT_SCHEMA, isLoopbackHost, isScriptPath, KB_RUN_TOKEN_PREFIX, keyFingerprint, mergeProfiles, OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION,
+  API, APPROVAL_REQUEST_KINDS, APPROVAL_REQUEST_STATUSES, DEVICE_ID_HEADER, DEVICE_KINDS, DEVICE_PROOF_HEADER, DEVICE_PROOF_WINDOW_MS, ENROLLMENT_SCHEMA, IM_PROVIDERS, isLoopbackHost, isScriptPath, KB_RUN_TOKEN_PREFIX, keyFingerprint, mergeProfiles, OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION,
   RUNNER_ID_HEADER, RUNNER_LEASE_HEADER, RUNNER_PROOF_HEADER,
   signClientUpdateFeed, signDocument, TLS_CA_SCHEMA, verifyDeviceProof,
-  validateProfileSpec, type AuditBatch, type ClientAccountOverview, type ClientSkillSubmission, type CompanyPluginItem, type DeviceAgentRuntimeReport, type DeviceKind, type DiscoveryResponse, type EnterpriseTlsCaDocument, type ManagedMcpServer, type McpListResponse, type PersonalScheduleSyncRequest, type PluginInstallPolicy, type PluginListResponse, type ProfileSpec, type QuotaListResponse, type RunnerCompleteRequest, type RunnerEventInput, type SessionCatalogSyncRequest, type SkillListResponse, type SkillSubmissionListResponse, type Enrollment, type EnrollRequest, type StatusReport, type WatchResponse, type WebWorkspaceStatus,
+  validateProfileSpec, type ApprovalRequestKind, type ApprovalRequestStatus, type AuditBatch, type ClientAccountOverview, type ClientSkillSubmission, type CompanyPluginItem, type ComputerNodeRecord, type CreateApprovalRequestInput, type DecideApprovalRequestInput, type DeviceAgentRuntimeReport, type DeviceKind, type DiscoveryResponse, type EnterpriseTlsCaDocument, type ImBindingTargetKind, type ImProvider, type ManagedMcpServer, type McpListResponse, type PersonalScheduleSyncRequest, type PluginInstallPolicy, type PluginListResponse, type ProfileSpec, type QuotaListResponse, type RunnerCompleteRequest, type RunnerEventInput, type SessionCatalogSyncRequest, type SkillListResponse, type SkillSubmissionListResponse, type Enrollment, type EnrollRequest, type StatusReport, type TaskRunPermissionMode, type WatchResponse, type WebWorkspaceStatus,
 } from '@dsmatrix/protocol'
 import {
   BUILTIN_DLP_RULES,
@@ -26,11 +26,13 @@ import {
   type DlpPolicyConfig,
   type TenantSecurityPolicyDoc,
 } from '@dsmatrix/security-policy'
+import { createApprovalStore, type ApprovalActor, type ApprovalStore } from './approval-store.ts'
 import { appendAuditInTransaction, flushAudit, queryAudit, verifyAudit } from './audit.ts'
 import { ATTRIBUTE_KEY_RE, CLAIM_PATH_RE, hasRequiredEmailIdentityHeader, normalizeUserAttributes, parseClaimMappings, validateIdentityHeaders } from './attributes.ts'
 import { createAuth, isLoopbackRedirect, type Auth } from './auth.ts'
-import { openArtifactStream, putArtifactBlobFromStream, runAutomationRetention } from './artifacts.ts'
+import { openArtifactStream, putArtifactBlobFromBuffer, putArtifactBlobFromStream, runAutomationRetention } from './artifacts.ts'
 import { createAutomationStore, type AutomationStore } from './automation-store.ts'
+import { createImGateway, verifyDingTalkWebhook, verifyFeishuWebhook, verifyWeComWebhook, type ImGateway } from './im-gateway.ts'
 import { startAutomationScheduler, type SchedulerHandle } from './scheduler.ts'
 import { changePasswordPage, detectVisitorPlatform, deviceConfirmPage, deviceVerifyPage, DOWNLOAD_PORTAL_SCRIPT, downloadPortalPage, messagePage, pageLanguage, signInPage, WORKSPACE_WAKE_CSS, WORKSPACE_WAKE_POLL_SCRIPT, type MessageAction, type PageLanguage } from './pages.ts'
 import { generateInitialPassword, hashPassword, validatePasswordStrength } from './password.ts'
@@ -68,8 +70,9 @@ import { installMcpProxy, MCP_PROXY_PREFIX } from './mcp-proxy.ts'
 import { createSharedGatewayBudget, installProxy, PROXY_PREFIX } from './proxy.ts'
 import { createSecurityStore, validateSecurityPolicyUpdate, type SecurityStore } from './security-store.ts'
 import { createStore, isFullOrSplitAdminRole, PASSWORD_LOGIN_MODES, passwordLoginModeOf, ROLES, tenantBranding, tenantClientDownloadPortal, tenantClientUpdatePolicy, tenantPluginRegistry, type BindingTarget, type PasswordLoginMode, type Role, type Store, type TenantRecord, type User } from './store.ts'
-import { createWebProxy, WEB_COOKIE, type WebProxy } from './web-proxy.ts'
+import { createWebProxy, signVncLaunchTicket, verifyVncLaunchTicket, WEB_COOKIE, type WebProxy } from './web-proxy.ts'
 import { createWebWorkspaceStore, validateUserPreferencesInput, type WebWorkspaceStore } from './web-workspace-store.ts'
+import { renderVncTakeoverPage, VNC_VIEWER_CSP, VNC_VIEWER_CSS, VNC_VIEWER_JS } from './vnc-page.ts'
 
 function redactMcp<T extends { config: ManagedMcpServer }>(item: T): T {
   return { ...item, config: redactMcpConfig(item.config) } as T
@@ -126,6 +129,8 @@ export interface App {
   composer: Composer
   securityStore: SecurityStore
   automationStore: AutomationStore
+  approvalStore: ApprovalStore
+  imGateway: ImGateway
   webWorkspaceStore: WebWorkspaceStore
   webProxy: WebProxy
   scheduler: SchedulerHandle
@@ -433,6 +438,43 @@ export async function createApp(options: AppOptions): Promise<App> {
     securityStore,
     webWorkspaceStore,
   )
+  const resolvePersonApprovalActor = async (person: User): Promise<ApprovalActor> => {
+    const tenant = await store.tenant()
+    const caps = computeCapabilities({ id: person.id, name: person.name, role: person.role, hasPassword: person.has_password, person }, tenant, [])
+    return {
+      userId: person.id,
+      isAdmin: caps.consoleScope === 'full',
+      isAuditor: person.role === 'auditor',
+      canManageSystem: caps.canManageSystem,
+      canManageSecurity: caps.canManageSecurity,
+    }
+  }
+  const approvalStore: ApprovalStore = createApprovalStore(db, store.tenantId, {
+    ...(config.orchestrator?.vncTakeoverTimeoutSeconds !== undefined
+      ? { defaultTakeoverTimeoutSeconds: config.orchestrator.vncTakeoverTimeoutSeconds }
+      : {}),
+    dlpHmacSecret: config.secret,
+    getTenantDlpEngine: async () => {
+      const policy = await securityStore.getPolicy()
+      const rules = buildEffectiveDlpRules(policy.gatewayDlp)
+      return rules.length > 0 ? compileDlpEngine(rules) : undefined
+    },
+    onDecision: (row) => {
+      webProxyRef.current?.closeTakeoverVnc(row.id)
+    },
+    onExpired: (row) => {
+      webProxyRef.current?.closeTakeoverVnc(row.id)
+    },
+    onBroadcastWake: (approvalId) => {
+      void revisionNotifier.notify(`apr_wake:${approvalId}`)
+    },
+  })
+  const imGateway: ImGateway = createImGateway(db, store.tenantId, config, fetchImpl, {
+    redactText: (text: string) => {
+      const scanned = compileDlpEngine(BUILTIN_DLP_RULES.filter((r) => r.confidence === 'high')).scanText(text, { hmacKey: config.secret, actionOverride: 'redact' })
+      return scanned.matches.length > 0 ? scanned.redactedText : text
+    },
+  })
   const automationStore = createAutomationStore({
     db,
     tenantId: store.tenantId,
@@ -444,12 +486,50 @@ export async function createApp(options: AppOptions): Promise<App> {
     knowledgeStore,
     gateway: gatewayAdapter,
     sealer,
+    approvalStore,
   })
+  const resolveAdminSessionActor = async (req: IncomingMessage): Promise<{ actor: ApprovalActor; sessionId: string } | undefined> => {
+    const cookie = cookies(req)[CONSOLE_COOKIE] ?? bearer(req) ?? ''
+    if (cookie === '') return undefined
+    if (cookie.startsWith('bootstrap:')) {
+      const token = cookie.slice(10)
+      const boot = await auth.authenticateBootstrap(token, { touch: false })
+      if (boot.status === 'invalid') return undefined
+      return {
+        actor: { userId: 'bootstrap', isAdmin: true, isAuditor: false, canManageSystem: true, canManageSecurity: true },
+        sessionId: `console:${sha256(token).slice(0, 24)}`,
+      }
+    }
+    const found = await auth.authenticateConsole(cookie, { touch: false })
+    if (found.status === 'invalid') return undefined
+    const actor = await resolvePersonApprovalActor(found.person)
+    return {
+      actor,
+      sessionId: `console:${sha256(cookie).slice(0, 24)}`,
+    }
+  }
+  const ensureWorkspaceDevice = async (userId: string, workspaceId: string): Promise<string> => {
+    const existing = await db.get<{ id: string }>(
+      "SELECT id FROM devices WHERE tenant_id = $1 AND user_id = $2 AND device_kind = 'web_managed' AND status = 'active' ORDER BY created_at DESC LIMIT 1",
+      [store.tenantId, userId],
+    )
+    if (existing !== undefined) return existing.id
+    const { publicKey } = generateKeyPairSync('ed25519')
+    const pubDer = publicKey.export({ type: 'spki', format: 'der' }).toString('base64')
+    const devId = newId('dev')
+    const now = Date.now()
+    await db.run(
+      "INSERT INTO devices (id, tenant_id, user_id, public_key, platform, arch, hostname, client_version, status, created_at, last_seen_at, protocol, device_kind) VALUES ($1, $2, $3, $4, 'linux', 'x64', $5, $6, 'active', $7, $7, $8, 'web_managed')",
+      [devId, store.tenantId, userId, pubDer, `workspace-${workspaceId}`, SERVER_VERSION, now, PROTOCOL_VERSION],
+    )
+    return devId
+  }
   const webProxy = createWebProxy({
     config,
     store,
     auth,
     workspaceStore: webWorkspaceStore,
+    approvalStore,
     ...(orchestratorClient !== undefined ? { orchestrator: orchestratorClient } : {}),
     issueWorkspaceBootstrapToken: (userId: string, workspaceId: string) => auth.issueWorkspaceBootstrapToken(userId, workspaceId),
     onBroadcastRevocation: (info) => {
@@ -457,22 +537,13 @@ export async function createApp(options: AppOptions): Promise<App> {
       else if (info.userId !== undefined) void revisionNotifier.notify(`ws_rev_u:${info.userId}`)
       else if (info.workspaceId !== undefined) void revisionNotifier.notify(`ws_rev_w:${info.workspaceId}`)
     },
-    ensureWorkspaceDevice: async (userId: string, workspaceId: string): Promise<string> => {
-      const existing = await db.get<{ id: string }>(
-        "SELECT id FROM devices WHERE tenant_id = $1 AND user_id = $2 AND device_kind = 'web_managed' AND status = 'active' ORDER BY created_at DESC LIMIT 1",
-        [store.tenantId, userId],
-      )
-      if (existing !== undefined) return existing.id
-      const { publicKey } = generateKeyPairSync('ed25519')
-      const pubDer = publicKey.export({ type: 'spki', format: 'der' }).toString('base64')
-      const devId = newId('dev')
-      const now = Date.now()
-      await db.run(
-        "INSERT INTO devices (id, tenant_id, user_id, public_key, platform, arch, hostname, client_version, status, created_at, last_seen_at, protocol, device_kind) VALUES ($1, $2, $3, $4, 'linux', 'x64', $5, $6, 'active', $7, $7, $8, 'web_managed')",
-        [devId, store.tenantId, userId, pubDer, `workspace-${workspaceId}`, SERVER_VERSION, now, PROTOCOL_VERSION],
-      )
-      return devId
+    resolveAdminActor: resolveAdminSessionActor,
+    resolvePersonActor: resolvePersonApprovalActor,
+    getRunTriggeredBy: async (runId: string): Promise<string | null> => {
+      const run = await automationStore.getRun(runId)
+      return run?.triggered_by ?? null
     },
+    ensureWorkspaceDevice,
   })
   webProxyRef.current = webProxy
   const router = createRouter()
@@ -625,6 +696,12 @@ export async function createApp(options: AppOptions): Promise<App> {
         webProxyRef.current?.revokeWorkspace(reason.slice('ws_rev_w:'.length))
         return
       }
+      if (reason.startsWith('apr_wake:')) {
+        const aprId = reason.slice('apr_wake:'.length)
+        approvalStore.notifyLocalWake(aprId)
+        webProxyRef.current?.closeTakeoverVnc(aprId)
+        return
+      }
       store.invalidateCache()
       if (reason === 'identity' || reason === 'reconnect' || reason === 'connect') {
         void mutateIdentity(async () => {
@@ -693,7 +770,9 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (method !== 'GET' && method !== 'HEAD') return false
     const isKbDownload = /^\/admin\/api\/kb\/(?:documents\/[^/]+\/(?:download|preview)|submissions\/[^/]+\/(?:download|preview))$/.test(pathname)
     const isAdminClientDownload = /^\/admin\/api\/client-updates\/releases\/[^/]+\/assets\/[^/]+\/download$/.test(pathname)
-    if (!isKbDownload && !isAdminClientDownload && pathname !== '/admin/api/usage/export' && pathname !== '/admin/api/usage/mcp/export' && pathname !== '/admin/api/enrollment' && pathname !== '/admin/api/audit/export') return false
+    const isArtifactOrShot = /^\/v1\/artifacts\/[^/]+$/u.test(pathname)
+      || /^\/admin\/api\/approvals\/[^/]+\/screenshot$/u.test(pathname)
+    if (!isKbDownload && !isAdminClientDownload && !isArtifactOrShot && pathname !== '/admin/api/usage/export' && pathname !== '/admin/api/usage/mcp/export' && pathname !== '/admin/api/enrollment' && pathname !== '/admin/api/audit/export') return false
     const site = req.headers['sec-fetch-site']
     return typeof site === 'string' && site !== 'same-origin' && site !== 'none'
   }
@@ -1261,6 +1340,67 @@ export async function createApp(options: AppOptions): Promise<App> {
   }
 
   /**
+   * Same bearer + Ed25519 device proof verification as `device()`, but signs a caller-supplied
+   * digest (e.g. `x-dsmatrix-content-sha256`) so binary upload streams can be piped without buffering.
+   */
+  async function deviceStream(
+    ctx: Context,
+    signedPayload: string,
+    options: { touchActivity?: boolean } = {},
+  ): Promise<{ person: User; deviceId: string; sessionId: string; protocol: number }> {
+    const { person, sessionId, deviceId: sessionDeviceId, lastActiveAt } = await signedIn(ctx)
+    const deviceId = String(ctx.req.headers[DEVICE_ID_HEADER] ?? '')
+    const protocol = requestedProtocol(ctx.req.headers[PROTOCOL_HEADER])
+    const row = await db.get<{ user_id: string; public_key: string; status: string }>(
+      'SELECT user_id, public_key, status FROM devices WHERE tenant_id = $1 AND id = $2',
+      [store.tenantId, deviceId],
+    )
+    if (row === undefined || row.user_id !== person.id) throw new HttpError(401, 'unknown_device')
+    if (row.status === 'evicted') throw new HttpError(401, 'device_evicted', 'This device was signed out because the account signed in on another device.')
+    if (row.status !== 'active') throw new HttpError(403, 'device_revoked')
+    if (sessionDeviceId !== null && sessionDeviceId !== deviceId) throw new HttpError(401, 'session_device_mismatch')
+    const key = getDevicePublicKey(deviceId, row.public_key)
+    const proof = String(ctx.req.headers[DEVICE_PROOF_HEADER] ?? '')
+    const now = Date.now()
+    const signedPath = ctx.url.pathname + ctx.url.search
+    const verified = verifyDeviceProof(key, proof, ctx.method, signedPath, now, signedPayload)
+    if (!verified.ok) {
+      if (verified.reason === 'clock_skew') {
+        throw new HttpError(401, 'clock_skew', 'Device clock differs from server time by more than 5 minutes.', { serverTime: now })
+      }
+      throw new HttpError(401, 'invalid_device_proof')
+    }
+    const proofParts = proof.split('.')
+    const canonicalProof = proofParts.length === 3
+      ? (proofParts[0] ?? '') + '.' + (proofParts[1] ?? '') + '.' + Buffer.from(proofParts[2] ?? '', 'base64').toString('base64')
+      : proof
+    const proofHash = createHash('sha256').update(canonicalProof).digest('base64url')
+    pruneUsedProofs(now)
+    if ((usedProofs.get(proofHash) ?? 0) > now) throw new HttpError(401, 'replayed_device_proof')
+    if (usedProofs.size >= MAX_USED_PROOFS) {
+      pruneUsedProofs(now, true)
+      if (usedProofs.size >= MAX_USED_PROOFS) {
+        if (now - lastProofOverflowLogAt >= 30_000) {
+          lastProofOverflowLogAt = now
+          console.warn('[server] usedProofs capacity reached (' + String(MAX_USED_PROOFS) + '); rejecting new device requests to preserve replay protection')
+        }
+        throw new HttpError(429, 'too_many_requests', 'Server replay-protection buffer is full; retry shortly.')
+      }
+    }
+    const proofTs = Number(proof.split('.')[0])
+    const validUntil = (Number.isFinite(proofTs) ? proofTs : now) + DEVICE_PROOF_WINDOW_MS + 5_000
+    const insertedProof = await db.run(
+      'INSERT INTO used_device_proofs (tenant_id, proof_hash, expires_at) VALUES ($1, $2, $3) ON CONFLICT (tenant_id, proof_hash) DO NOTHING',
+      [store.tenantId, proofHash, validUntil],
+    )
+    usedProofs.set(proofHash, validUntil)
+    if (insertedProof === 0) throw new HttpError(401, 'replayed_device_proof')
+    if (sessionDeviceId === null) await auth.ensureSessionDevice(sessionId, deviceId)
+    if (options.touchActivity === true) await auth.touchSession(sessionId, lastActiveAt, now)
+    return { person, deviceId, sessionId, protocol }
+  }
+
+  /**
    * The enrollment for a person who joined from the client instead of being
    * enrolled by IT. Only a signed-in device gets it: the organisation's keys
    * and the fact that this machine belongs to it come after the person's own
@@ -1326,7 +1466,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         "SELECT id, public_key, device_kind, last_seen_at, created_at FROM devices WHERE tenant_id = $1 AND user_id = $2 AND status = 'active' ORDER BY last_seen_at ASC, created_at ASC, id ASC",
         [store.tenantId, person.id],
       )
-      const activeDesktopDevices = allActiveUserDevices.filter(item => item.device_kind === 'desktop')
+      const activeDesktopDevices = allActiveUserDevices.filter(item => item.device_kind === 'desktop' || item.device_kind === 'computer_node')
       const sameKindDevices = allActiveUserDevices.filter(item => item.device_kind === deviceKind)
       const existing = (requestedDeviceId !== undefined
         ? sameKindDevices.find(item => item.id === requestedDeviceId && item.public_key === canonicalPublicKey)
@@ -1362,7 +1502,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       }
 
       const evictedIds: string[] = []
-      if (deviceKind === 'desktop' && maxDevices > 0 && activeDesktopDevices.length >= maxDevices) {
+      if ((deviceKind === 'desktop' || deviceKind === 'computer_node') && maxDevices > 0 && activeDesktopDevices.length >= maxDevices) {
         if (limitPolicy === 'reject') {
           return { kind: 'rejected' as const, maxDevices, activeCount: activeDesktopDevices.length }
         }
@@ -2285,7 +2425,13 @@ export async function createApp(options: AppOptions): Promise<App> {
 
   router.post('/admin/api/logout', async ({ req, res }) => {
     const cookie = cookies(req)[CONSOLE_COOKIE] ?? ''
-    await auth.consoleLogout(cookie.startsWith('bootstrap:') ? cookie.slice(10) : cookie)
+    const rawTok = cookie.startsWith('bootstrap:') ? cookie.slice(10) : cookie
+    if (rawTok !== '') {
+      const consoleSessionId = `console:${sha256(rawTok).slice(0, 24)}`
+      webProxy.revokeSession(consoleSessionId)
+      void revisionNotifier.notify(`ws_rev_s:${consoleSessionId}`)
+    }
+    await auth.consoleLogout(rawTok)
     setCookie(res, CONSOLE_COOKIE, '', { secure: secureCookies, maxAge: 0 })
     sendJson(res, 200, { ok: true })
   })
@@ -2928,6 +3074,910 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 200, { ok: true, ...result })
   })
 
+  // Phase 3: Member computer nodes, remote task dispatch, personal schedules, remote approvals & IM webhooks.
+  router.get(API.computerNodes, async (ctx) => {
+    const { person } = await device(ctx)
+    const now = Date.now()
+    const [devRows, ws] = await Promise.all([
+      db.all<{
+        id: string
+        hostname: string | null
+        platform: string
+        arch: string
+        device_kind: string | null
+        remote_dispatch_enabled: number | null
+        last_seen_at: number
+      }>(
+        "SELECT id, hostname, platform, arch, device_kind, remote_dispatch_enabled, last_seen_at FROM devices WHERE tenant_id = $1 AND user_id = $2 AND status = 'active' ORDER BY last_seen_at DESC",
+        [store.tenantId, person.id],
+      ),
+      webWorkspaceStore.getWorkspaceByUser(person.id),
+    ])
+    const nodes: ComputerNodeRecord[] = devRows.map((d) => {
+      const kind = (d.device_kind ?? 'desktop') as DeviceKind
+      const isWsDevice = ws !== undefined && ws.device_id === d.id
+      const wsKind = isWsDevice ? (ws.workspace_kind === 'virtual_desktop' ? 'virtual_desktop' : 'web') : null
+      const vncAvailable = isWsDevice && wsKind === 'virtual_desktop' && ws.status === 'running' && typeof ws.vnc_internal_endpoint === 'string' && ws.vnc_internal_endpoint !== ''
+      const online = isWsDevice
+        ? ws.status === 'running'
+        : (now - Number(d.last_seen_at) <= 5 * 60_000)
+      return {
+        deviceId: d.id,
+        hostname: d.hostname ?? d.id,
+        platform: d.platform,
+        arch: d.arch,
+        deviceKind: kind,
+        workspaceId: isWsDevice ? ws.id : null,
+        workspaceKind: wsKind,
+        workspaceStatus: isWsDevice ? ws.status : null,
+        vncAvailable,
+        remoteDispatchEnabled: kind === 'computer_node' || kind === 'web_managed' || Number(d.remote_dispatch_enabled ?? 0) === 1,
+        online,
+        lastSeenAt: new Date(Number(d.last_seen_at)).toISOString(),
+      }
+    })
+    sendJson(ctx.res, 200, { nodes })
+  })
+
+  router.patch(API.computerNodes + '/:id', async (ctx) => {
+    const { person, body } = await device(ctx, { touchActivity: true })
+    const targetId = ctx.params['id'] ?? ''
+    const existing = await db.get<{ id: string; user_id: string; status: string; device_kind: string | null; remote_dispatch_enabled: number | null }>(
+      'SELECT id, user_id, status, device_kind, remote_dispatch_enabled FROM devices WHERE tenant_id = $1 AND id = $2',
+      [store.tenantId, targetId],
+    )
+    if (existing === undefined || existing.status !== 'active') throw new HttpError(404, 'device_not_found')
+    if (existing.user_id !== person.id) throw new HttpError(403, 'forbidden')
+    const curKind = (existing.device_kind ?? 'desktop') as DeviceKind
+    const payload = (body !== null && typeof body === 'object' ? body : {}) as Record<string, unknown>
+    let nextKind = curKind
+    if (typeof payload['deviceKind'] === 'string') {
+      if (curKind === 'web_managed' || payload['deviceKind'] === 'web_managed') {
+        throw new HttpError(403, 'web_managed_locked', 'cannot change deviceKind to/from web_managed')
+      }
+      if (payload['deviceKind'] !== 'desktop' && payload['deviceKind'] !== 'computer_node') {
+        throw new HttpError(400, 'invalid_device_kind')
+      }
+      nextKind = payload['deviceKind']
+    }
+    const nextRemote = typeof payload['remoteDispatchEnabled'] === 'boolean'
+      ? (payload['remoteDispatchEnabled'] ? 1 : 0)
+      : (nextKind === 'computer_node' ? 1 : Number(existing.remote_dispatch_enabled ?? 0))
+    await retryTransaction(db, async (tx) => {
+      if (nextKind === 'desktop' && curKind !== 'desktop') {
+        const tenantRow = await tx.get<{ max_devices_per_user: number }>(
+          'SELECT max_devices_per_user FROM tenants WHERE id = $1',
+          [store.tenantId],
+        )
+        const maxDevices = Math.max(0, Number(tenantRow?.max_devices_per_user ?? 1))
+        if (maxDevices > 0) {
+          const activeCount = await tx.get<{ n: number }>(
+            "SELECT COUNT(*) AS n FROM devices WHERE tenant_id = $1 AND user_id = $2 AND status = 'active' AND device_kind IN ('desktop', 'computer_node')",
+            [store.tenantId, person.id],
+          )
+          if (Number(activeCount?.n ?? 0) > maxDevices) {
+            throw new HttpError(403, 'device_limit_reached', 'active device quota exceeded')
+          }
+        }
+      }
+      await tx.run(
+        'UPDATE devices SET device_kind = $1, remote_dispatch_enabled = $2 WHERE tenant_id = $3 AND id = $4',
+        [nextKind, nextRemote, store.tenantId, targetId],
+      )
+    })
+    revisionNotifier.notify('device_mode_updated')
+    await store.audit({
+      actorType: 'device',
+      actorId: person.id,
+      action: 'device.node_mode_updated',
+      target: targetId,
+      detail: { deviceKind: nextKind, remoteDispatchEnabled: nextRemote === 1 },
+    })
+    sendJson(ctx.res, 200, { ok: true, deviceId: targetId, deviceKind: nextKind, remoteDispatchEnabled: nextRemote === 1 })
+  })
+
+  router.get('/v1/assets/vnc-viewer.js', async (ctx) => {
+    ctx.res.writeHead(200, {
+      'content-type': 'application/javascript; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+    })
+    ctx.res.end(VNC_VIEWER_JS)
+  })
+
+  router.get('/v1/assets/vnc-viewer.css', async (ctx) => {
+    ctx.res.writeHead(200, {
+      'content-type': 'text/css; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+    })
+    ctx.res.end(VNC_VIEWER_CSS)
+  })
+
+  router.get(API.computerNodes + '/:id/vnc', async (ctx) => {
+    const nodeId = ctx.params['id'] ?? ''
+    const requestedApprovalId = ctx.url.searchParams.get('approvalId') ?? undefined
+    const ticketParam = ctx.url.searchParams.get('ticket') ?? ''
+    let actor: ApprovalActor | undefined
+    let isConsoleAuth = false
+    if (ticketParam !== '') {
+      const verified = verifyVncLaunchTicket(config.secret, ticketParam)
+      if (
+        verified !== undefined
+        && verified.tenantId === store.tenantId
+        && (requestedApprovalId === undefined || verified.approvalId === requestedApprovalId)
+      ) {
+        const person = await store.user(verified.userId)
+        if (person !== undefined && person.status === 'active') {
+          actor = await resolvePersonApprovalActor(person)
+        }
+      }
+    }
+    if (actor === undefined) {
+      const webToken = cookies(ctx.req)[WEB_COOKIE]
+      if (webToken !== undefined && webToken !== '') {
+        const sessionCheck = await auth.authenticateWeb(webToken, { touch: true })
+        if (sessionCheck.status === 'ok') {
+          actor = await resolvePersonApprovalActor(sessionCheck.person)
+        }
+      }
+    }
+    if (actor === undefined) {
+      const adminResolved = await resolveAdminSessionActor(ctx.req)
+      if (adminResolved !== undefined) {
+        actor = adminResolved.actor
+        isConsoleAuth = true
+      }
+    }
+    if (actor === undefined) throw new HttpError(401, 'unauthorized')
+    if (actor.isAuditor === true) throw new HttpError(403, 'auditor_readonly', 'auditor cannot access takeover VNC')
+    const workspace = await webWorkspaceStore.getWorkspaceByDevice(nodeId) ?? await webWorkspaceStore.getWorkspace(nodeId)
+    if (
+      workspace === undefined
+      || workspace.workspace_kind !== 'virtual_desktop'
+      || workspace.status !== 'running'
+      || workspace.device_id === null
+      || workspace.vnc_internal_endpoint === null
+      || workspace.vnc_internal_endpoint === ''
+    ) {
+      throw new HttpError(403, 'vnc_unavailable', 'virtual desktop VNC is not active')
+    }
+    const approval = await approvalStore.findActiveTakeoverForDevice(workspace.device_id, requestedApprovalId)
+    if (approval === undefined || approval.user_id !== workspace.user_id || approval.device_id !== workspace.device_id) {
+      throw new HttpError(403, 'forbidden', 'no active takeover approval for this virtual desktop')
+    }
+    const runTriggeredBy = approval.run_id !== null ? (await automationStore.getRun(approval.run_id))?.triggered_by ?? null : null
+    if (!approvalStore.canAccessTakeoverVnc(approval, runTriggeredBy, actor)) {
+      throw new HttpError(403, 'forbidden', 'not authorized to open takeover VNC')
+    }
+    const devRow = await db.get<{ hostname: string | null }>(
+      'SELECT hostname FROM devices WHERE tenant_id = $1 AND id = $2',
+      [store.tenantId, workspace.device_id],
+    )
+    const lang = pageLanguage(ctx.req.headers['accept-language'], ctx.url.searchParams.get('lang') ?? cookies(ctx.req)[LANG_COOKIE])
+    const canDecide = approvalStore.canDecideApproval(approval, actor, 'resume')
+    const decisionEndpoint = isConsoleAuth
+      ? `/admin/api/approvals/${encodeURIComponent(approval.id)}/decision`
+      : `/v1/approvals/${encodeURIComponent(approval.id)}/decision`
+    const html = renderVncTakeoverPage({
+      lang,
+      deviceId: workspace.device_id,
+      deviceLabel: devRow?.hostname ?? workspace.device_id,
+      approvalId: approval.id,
+      reason: approval.reason,
+      expiresAtMs: Number(approval.expires_at),
+      decisionEndpoint,
+      ...(ticketParam !== '' ? { ticket: ticketParam } : {}),
+      canDecide,
+    })
+    ctx.res.writeHead(200, {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+      'content-security-policy': VNC_VIEWER_CSP,
+      'x-content-type-options': 'nosniff',
+      'x-frame-options': 'DENY',
+    })
+    ctx.res.end(html)
+  })
+
+  router.get(API.schedules, async (ctx) => {
+    const { person } = await device(ctx)
+    const own = await automationStore.listPersonalJobsByOwner(person.id)
+    sendJson(ctx.res, 200, {
+      schedules: own.map((j) => ({
+        id: j.id,
+        name: j.name,
+        sourceDeviceId: j.source_device_id,
+        externalScheduleId: j.external_schedule_id,
+        scheduleKind: j.schedule_kind,
+        scheduleExpr: j.schedule_expr,
+        timeZone: j.time_zone,
+        enabled: j.enabled === 1,
+        nextRunAt: j.next_run_at !== null ? new Date(Number(j.next_run_at)).toISOString() : null,
+        lastRunStatus: j.last_run_status,
+      })),
+    })
+  })
+
+  router.get(API.runs, async (ctx) => {
+    const { person } = await device(ctx)
+    const limit = parseBoundedInt(ctx.url.searchParams.get('limit'), 50, 1, 200)
+    const runs = await automationStore.listRuns({
+      userId: person.id,
+      includeTriggeredBy: true,
+      status: ctx.url.searchParams.get('status') ?? undefined,
+      limit,
+    })
+    const deviceIds = [...new Set(runs.map((r) => r.device_id).filter((v): v is string => v !== null))]
+    const deviceRows = deviceIds.length > 0
+      ? await db.all<{ id: string; hostname: string | null }>(
+          `SELECT id, hostname FROM devices WHERE tenant_id = $1 AND id IN (${deviceIds.map((_, i) => '$' + String(i + 2)).join(', ')})`,
+          [store.tenantId, ...deviceIds],
+        )
+      : []
+    const deviceById = new Map(deviceRows.map((d) => [d.id, d.hostname ?? d.id]))
+    const runIds = runs.map((r) => r.id)
+    const artRows = runIds.length > 0
+      ? await db.all<{ id: string; run_id: string; rel_path: string; size_bytes: number; mime_type: string | null }>(
+          `SELECT id, run_id, rel_path, size_bytes, mime_type FROM task_run_artifacts WHERE tenant_id = $1 AND run_id IN (${runIds.map((_, i) => '$' + String(i + 2)).join(', ')}) ORDER BY created_at ASC`,
+          [store.tenantId, ...runIds],
+        )
+      : []
+    const artsByRun = new Map<string, Array<{ id: string; relPath: string; sizeBytes: number; mimeType: string | null; downloadUrl: string }>>()
+    for (const a of artRows) {
+      const list = artsByRun.get(a.run_id) ?? []
+      list.push({
+        id: a.id,
+        relPath: a.rel_path,
+        sizeBytes: Number(a.size_bytes),
+        mimeType: a.mime_type,
+        downloadUrl: `${API.artifacts}/${encodeURIComponent(a.id)}`,
+      })
+      artsByRun.set(a.run_id, list)
+    }
+    sendJson(ctx.res, 200, {
+      runs: runs.map((r) => ({
+        ...r,
+        gateway_key_sealed: undefined,
+        gateway_key_hash: undefined,
+        lease_token: undefined,
+        deviceId: r.device_id,
+        targetDeviceId: r.device_id,
+        deviceName: r.device_id !== null ? (deviceById.get(r.device_id) ?? r.device_id) : null,
+        triggerKind: r.trigger_kind,
+        errorSummary: r.error_summary,
+        queuedAt: new Date(Number(r.queued_at)).toISOString(),
+        startedAt: r.started_at !== null ? new Date(Number(r.started_at)).toISOString() : null,
+        finishedAt: r.finished_at !== null ? new Date(Number(r.finished_at)).toISOString() : null,
+        artifacts: artsByRun.get(r.id) ?? [],
+        timedOut: r.timed_out === 1,
+        cancelled: r.cancelled === 1,
+      })),
+    })
+  })
+
+  router.post(API.runs, async (ctx) => {
+    const { person, body } = await device(ctx, { touchActivity: true })
+    const payload = (body !== null && typeof body === 'object' ? body : {}) as Record<string, unknown>
+    const targetDeviceId = typeof payload['targetDeviceId'] === 'string' ? payload['targetDeviceId'].trim() : ''
+    const prompt = typeof payload['prompt'] === 'string' ? payload['prompt'] : ''
+    const dshSessionId = typeof payload['dshSessionId'] === 'string' ? payload['dshSessionId'].trim() : undefined
+    const permissionMode = typeof payload['permissionMode'] === 'string' ? payload['permissionMode'] as TaskRunPermissionMode : undefined
+    const timeoutSeconds = typeof payload['timeoutSeconds'] === 'number' && Number.isFinite(payload['timeoutSeconds'])
+      ? payload['timeoutSeconds']
+      : undefined
+    const run = await automationStore.createMemberRun({
+      userId: person.id,
+      triggeredBy: person.id,
+      targetDeviceId,
+      prompt,
+      triggerKind: 'remote',
+      ...(dshSessionId !== undefined && dshSessionId !== '' ? { dshSessionId } : {}),
+      ...(permissionMode !== undefined ? { permissionMode } : {}),
+      ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+    })
+    // Wake sleeping managed workspace automatically when dispatched to its device.
+    const ws = await webWorkspaceStore.getWorkspaceByDevice(targetDeviceId)
+    if (ws !== undefined && ws.status === 'sleeping' && orchestratorClient !== undefined) {
+      void webProxy.ensureWorkspaceRunning(ws).catch(() => undefined)
+    }
+    sendJson(ctx.res, 201, { ...run, gateway_key_sealed: undefined, gateway_key_hash: undefined, lease_token: undefined })
+  })
+
+  router.get(API.runs + '/:id', async (ctx) => {
+    const { person } = await device(ctx)
+    const runId = ctx.params['id'] ?? ''
+    const run = await automationStore.getRun(runId)
+    if (run === undefined) throw new HttpError(404, 'run_not_found')
+    if (run.user_id !== person.id && run.triggered_by !== person.id) {
+      throw new HttpError(403, 'forbidden')
+    }
+    const [events, artifacts, approvals] = await Promise.all([
+      automationStore.listRunEvents(runId, { channel: ctx.url.searchParams.get('channel') ?? undefined }),
+      automationStore.listRunArtifacts(runId),
+      approvalStore.listApprovals({ runId, limit: 50 }),
+    ])
+    sendJson(ctx.res, 200, {
+      run: {
+        ...run,
+        gateway_key_sealed: undefined,
+        lease_token: undefined,
+        timedOut: run.timed_out === 1,
+        cancelled: run.cancelled === 1,
+      },
+      events: events.map((e) => ({
+        ...e,
+        payload: ((): unknown => {
+          try { return JSON.parse(e.payload_json) } catch { return {} }
+        })(),
+      })),
+      artifacts: artifacts.map((a) => ({
+        ...a,
+        sizeBytes: Number(a.size_bytes),
+        downloadUrl: API.artifacts + '/' + encodeURIComponent(a.id),
+      })),
+      approvals,
+    })
+  })
+
+  router.post(API.runs + '/:id/cancel', async (ctx) => {
+    const { person, body } = await device(ctx, { touchActivity: true })
+    const runId = ctx.params['id'] ?? ''
+    const run = await automationStore.getRun(runId)
+    if (run === undefined) throw new HttpError(404, 'run_not_found')
+    if (run.user_id !== person.id && run.triggered_by !== person.id) {
+      throw new HttpError(403, 'forbidden')
+    }
+    const payload = (body !== null && typeof body === 'object' ? body : {}) as Record<string, unknown>
+    const reason = typeof payload['reason'] === 'string' && payload['reason'].trim() !== ''
+      ? payload['reason'].trim().slice(0, 200)
+      : 'user_cancelled'
+    const cancelled = await automationStore.cancelRun(runId, person.id, reason, 'user')
+    sendJson(ctx.res, 200, { ...cancelled, gateway_key_sealed: undefined, lease_token: undefined })
+  })
+
+  // Device-targeted run execution endpoints (computer_node / web_managed / remote-enabled desktop).
+  router.post(API.deviceRunsPoll, async (ctx) => {
+    const { person, deviceId, body } = await device(ctx, { touchActivity: true })
+    const payload = (body !== null && typeof body === 'object' ? body : {}) as Record<string, unknown>
+    const run = await automationStore.pollNextDeviceRun(deviceId, person.id, {
+      skillBlobs: payload['skillBlobs'] !== false,
+    })
+    sendJson(ctx.res, 200, { run, pollIntervalMs: 3000 })
+  })
+
+  router.post(API.deviceRuns + '/:id/heartbeat', async (ctx) => {
+    const { deviceId, body } = await device(ctx, { touchActivity: true })
+    const leaseToken = typeof ctx.req.headers[RUNNER_LEASE_HEADER] === 'string' ? ctx.req.headers[RUNNER_LEASE_HEADER] : undefined
+    const payload = (body !== null && typeof body === 'object' ? body : {}) as Record<string, unknown>
+    const statusRaw = payload['status']
+    const status = statusRaw === 'running' || statusRaw === 'awaiting_approval' || statusRaw === 'awaiting_takeover'
+      ? statusRaw
+      : undefined
+    const dshSessionId = typeof payload['dshSessionId'] === 'string' && payload['dshSessionId'].trim() !== ''
+      ? payload['dshSessionId'].trim()
+      : undefined
+    const out = await automationStore.heartbeatRun(
+      ctx.params['id'] ?? '',
+      { kind: 'device', id: deviceId },
+      leaseToken,
+      { ...(status !== undefined ? { status } : {}), ...(dshSessionId !== undefined ? { dshSessionId } : {}) },
+    )
+    sendJson(ctx.res, 200, out)
+  })
+
+  router.post(API.deviceRuns + '/:id/events', async (ctx) => {
+    const { deviceId, body } = await device(ctx, { touchActivity: true, maxBodyBytes: 2 * 1024 * 1024 })
+    const leaseToken = typeof ctx.req.headers[RUNNER_LEASE_HEADER] === 'string' ? ctx.req.headers[RUNNER_LEASE_HEADER] : undefined
+    const payload = (body !== null && typeof body === 'object' ? body : {}) as Record<string, unknown>
+    if (!Array.isArray(payload['events'])) throw new HttpError(400, 'invalid_events')
+    const out = await automationStore.ingestRunEvents(
+      ctx.params['id'] ?? '',
+      { kind: 'device', id: deviceId },
+      leaseToken,
+      payload['events'] as RunnerEventInput[],
+    )
+    sendJson(ctx.res, 200, out)
+  })
+
+  router.post(API.deviceRuns + '/:id/artifacts', async (ctx) => {
+    const relPath = ctx.url.searchParams.get('relPath') ?? ''
+    const expectedSha256 = typeof ctx.req.headers['x-dsmatrix-content-sha256'] === 'string'
+      ? ctx.req.headers['x-dsmatrix-content-sha256'].trim().toLowerCase()
+      : ''
+    if (!/^[0-9a-f]{64}$/u.test(expectedSha256)) {
+      ctx.req.resume()
+      throw new HttpError(400, 'invalid_content_sha256', 'valid x-dsmatrix-content-sha256 header required')
+    }
+    let verifiedDeviceId: string
+    try {
+      const verified = await deviceStream(ctx, expectedSha256, { touchActivity: true })
+      verifiedDeviceId = verified.deviceId
+    } catch (err) {
+      ctx.req.resume()
+      throw err
+    }
+    const leaseToken = typeof ctx.req.headers[RUNNER_LEASE_HEADER] === 'string' ? ctx.req.headers[RUNNER_LEASE_HEADER] : undefined
+    const runId = ctx.params['id'] ?? ''
+    let normalizedRelPath: string
+    try {
+      normalizedRelPath = await automationStore.verifyActiveLeaseForArtifact(runId, { kind: 'device', id: verifiedDeviceId }, leaseToken, relPath)
+    } catch (err) {
+      ctx.req.resume()
+      throw err
+    }
+    const mimeType = typeof ctx.req.headers['content-type'] === 'string' ? ctx.req.headers['content-type'] : undefined
+    const blob = await putArtifactBlobFromStream(db, store.tenantId, config.artifactsDir, ctx.req, expectedSha256)
+    const artifact = await automationStore.attachRunArtifact(runId, { kind: 'device', id: verifiedDeviceId }, leaseToken, normalizedRelPath, blob, mimeType)
+    sendJson(ctx.res, 201, {
+      id: artifact.id,
+      runId: artifact.run_id,
+      relPath: artifact.rel_path,
+      sha256: artifact.sha256,
+      sizeBytes: Number(artifact.size_bytes),
+      mimeType: artifact.mime_type,
+      createdAt: Number(artifact.created_at),
+    })
+  })
+
+  router.post(API.deviceRuns + '/:id/complete', async (ctx) => {
+    const { deviceId, body } = await device(ctx, { touchActivity: true })
+    const leaseToken = typeof ctx.req.headers[RUNNER_LEASE_HEADER] === 'string' ? ctx.req.headers[RUNNER_LEASE_HEADER] : undefined
+    const rec = (body !== null && typeof body === 'object' ? body : {}) as Record<string, unknown>
+    const payload: RunnerCompleteRequest = {
+      ...(typeof rec['dshSessionId'] === 'string' ? { dshSessionId: rec['dshSessionId'] } : {}),
+      exitCode: typeof rec['exitCode'] === 'number' && Number.isSafeInteger(rec['exitCode']) ? rec['exitCode'] : null,
+      exitSignal: typeof rec['exitSignal'] === 'string' ? rec['exitSignal'] : null,
+      timedOut: rec['timedOut'] === true,
+      cancelled: rec['cancelled'] === true,
+      ...(typeof rec['finalReason'] === 'string' ? { finalReason: rec['finalReason'] } : {}),
+      ...(typeof rec['errorSummary'] === 'string' ? { errorSummary: rec['errorSummary'] } : {}),
+    }
+    const out = await automationStore.completeRun(ctx.params['id'] ?? '', { kind: 'device', id: deviceId }, leaseToken, payload)
+    sendJson(ctx.res, 200, out)
+  })
+
+  const MAX_APPROVAL_SCREENSHOT_BYTES = 10 * 1024 * 1024
+  const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  const screenshotUploadWindows = new Map<string, { windowStart: number; count: number }>()
+  const checkScreenshotRateLimit = (actorKey: string): void => {
+    const now = Date.now()
+    const entry = screenshotUploadWindows.get(actorKey)
+    if (entry === undefined || now - entry.windowStart >= 60_000) {
+      if (screenshotUploadWindows.size > 4096) screenshotUploadWindows.clear()
+      screenshotUploadWindows.set(actorKey, { windowStart: now, count: 1 })
+      return
+    }
+    entry.count += 1
+    if (entry.count > 60) {
+      throw new HttpError(429, 'too_many_requests', 'approval screenshot upload rate limit exceeded')
+    }
+  }
+
+  // Member remote approvals & screenshot upload/download (/v1/approvals/*).
+  router.get(API.approvals, async (ctx) => {
+    const { person } = await device(ctx)
+    const rawStatus = ctx.url.searchParams.get('status') ?? undefined
+    const status = rawStatus !== undefined && (APPROVAL_REQUEST_STATUSES as readonly string[]).includes(rawStatus)
+      ? rawStatus as ApprovalRequestStatus
+      : undefined
+    const runId = ctx.url.searchParams.get('runId') ?? undefined
+    const actor = await resolvePersonApprovalActor(person)
+    const rawApprovals = await approvalStore.listApprovals({
+      userId: person.id,
+      approverUserId: person.id,
+      ...(status !== undefined ? { status } : {}),
+      ...(runId !== undefined ? { runId } : {}),
+      limit: parseBoundedInt(ctx.url.searchParams.get('limit'), 100, 1, 200),
+    })
+    const approvals = await approvalStore.attachActorCapabilities(rawApprovals, actor)
+    sendJson(ctx.res, 200, { approvals })
+  })
+
+  router.post(API.approvals + '/screenshot', async (ctx) => {
+    const expectedSha256 = typeof ctx.req.headers['x-dsmatrix-content-sha256'] === 'string'
+      ? ctx.req.headers['x-dsmatrix-content-sha256'].trim().toLowerCase()
+      : ''
+    if (!/^[0-9a-f]{64}$/u.test(expectedSha256)) {
+      ctx.req.resume()
+      throw new HttpError(400, 'invalid_content_sha256', 'valid x-dsmatrix-content-sha256 header required')
+    }
+    let uploaderPerson: User
+    try {
+      const verified = await deviceStream(ctx, expectedSha256, { touchActivity: true })
+      uploaderPerson = verified.person
+      checkScreenshotRateLimit(uploaderPerson.id)
+    } catch (err) {
+      ctx.req.resume()
+      throw err
+    }
+    const rawBuf = await readBuffer(ctx.req, MAX_APPROVAL_SCREENSHOT_BYTES)
+    if (rawBuf.byteLength < 8 || !rawBuf.subarray(0, 8).equals(PNG_MAGIC)) {
+      throw new HttpError(400, 'invalid_screenshot_format', 'approval screenshot must be a valid PNG image')
+    }
+    const actualSha256 = createHash('sha256').update(rawBuf).digest('hex')
+    if (actualSha256 !== expectedSha256) {
+      throw new HttpError(400, 'checksum_mismatch', 'screenshot sha256 mismatch')
+    }
+    const blob = await putArtifactBlobFromBuffer(db, store.tenantId, config.artifactsDir, rawBuf)
+    await approvalStore.recordScreenshotUpload(blob.sha256, uploaderPerson.id)
+    sendJson(ctx.res, 201, { sha256: blob.sha256, sizeBytes: blob.sizeBytes })
+  })
+
+  router.post(API.approvals, async (ctx) => {
+    const { person, deviceId, body } = await device(ctx, { touchActivity: true })
+    const rec = (body !== null && typeof body === 'object' ? body : {}) as Record<string, unknown>
+    // Force deviceId to the authenticated device; reject cross-device spoofing.
+    if (typeof rec['deviceId'] === 'string' && rec['deviceId'].trim() !== '' && rec['deviceId'].trim() !== deviceId) {
+      throw new HttpError(403, 'forbidden', 'cannot create approval for another device')
+    }
+    const runId = typeof rec['runId'] === 'string' && rec['runId'].trim() !== '' ? rec['runId'].trim() : null
+    if (runId !== null) {
+      const runRow = await automationStore.getRun(runId)
+      if (runRow === undefined) throw new HttpError(404, 'run_not_found')
+      if (runRow.user_id !== person.id) throw new HttpError(403, 'forbidden', 'run belongs to another user')
+      if (runRow.device_id !== null && runRow.device_id !== deviceId) {
+        throw new HttpError(403, 'forbidden', 'run is bound to a different device')
+      }
+      if (runRow.status !== 'leased' && runRow.status !== 'running' && runRow.status !== 'awaiting_approval' && runRow.status !== 'awaiting_takeover') {
+        throw new HttpError(409, 'run_not_active', 'cannot create approval for inactive run')
+      }
+    }
+    const requestedApprover = typeof rec['approverUserId'] === 'string' && rec['approverUserId'].trim() !== ''
+      ? rec['approverUserId'].trim()
+      : null
+    if (requestedApprover !== null && requestedApprover !== person.id) {
+      throw new HttpError(403, 'forbidden', 'member devices cannot assign arbitrary approvers')
+    }
+    const input: CreateApprovalRequestInput = {
+      runId,
+      approverUserId: requestedApprover,
+      deviceId,
+      runnerId: null,
+      kind: String(rec['kind'] ?? '') as ApprovalRequestKind,
+      toolName: typeof rec['toolName'] === 'string' ? rec['toolName'] : null,
+      reason: typeof rec['reason'] === 'string' ? rec['reason'] : '',
+      payload: rec['payload'] !== null && typeof rec['payload'] === 'object' && !Array.isArray(rec['payload'])
+        ? rec['payload'] as Record<string, unknown>
+        : {},
+      screenshotSha256: typeof rec['screenshotSha256'] === 'string' ? rec['screenshotSha256'] : null,
+      ...(typeof rec['timeoutSeconds'] === 'number' ? { timeoutSeconds: rec['timeoutSeconds'] } : {}),
+    }
+    const created = await approvalStore.createApproval(person.id, input, Date.now(), { uploadedBy: person.id })
+    await store.audit({
+      actorType: 'device',
+      actorId: person.id,
+      action: created.kind === 'desktop_takeover' ? 'takeover.requested' : 'approval.requested',
+      target: created.id,
+      detail: {
+        kind: created.kind,
+        toolName: created.toolName ?? '',
+        runId: created.runId ?? '',
+        deviceId: created.deviceId ?? '',
+      },
+    })
+    // Push async IM card to active binding of the target approver (or initiator).
+    const notifyUserId = created.approverUserId ?? person.id
+    const matchingBindings = await imGateway.findActiveBindingsForUser(notifyUserId)
+    const matchingBinding = matchingBindings[0]
+    if (matchingBinding !== undefined) {
+      const publicBase = config.publicUrl.replace(/\/+$/u, '')
+      const targetUser = await store.user(notifyUserId)
+      const isAdminTarget = targetUser !== undefined && isFullOrSplitAdminRole(targetUser.role)
+      const actionUrl = created.vncPath !== null
+        ? `${publicBase}${created.vncPath}`
+        : isAdminTarget
+          ? `${publicBase}/console/#/approvals`
+          : `${publicBase}/app/`
+      void imGateway.sendNotification(matchingBinding.provider, matchingBinding.external_chat_id, {
+        kind: created.kind === 'desktop_takeover' ? 'takeover' : 'approval',
+        title: created.kind === 'desktop_takeover' ? 'DSMatrix 人工接管请求' : 'DSMatrix 工具执行审批',
+        body: `${created.toolName ? `[${created.toolName}] ` : ''}${created.reason}`,
+        actionUrl,
+      }).catch(() => undefined)
+    }
+    sendJson(ctx.res, 201, created)
+  })
+
+  router.post(API.approvals + '/:id/vnc-ticket', async (ctx) => {
+    const { person } = await device(ctx, { touchActivity: true })
+    const id = ctx.params['id'] ?? ''
+    const row = await approvalStore.getApprovalRow(id)
+    if (row === undefined) throw new HttpError(404, 'approval_not_found')
+    if (row.device_id === null || row.kind !== 'desktop_takeover' || row.status !== 'pending' || Number(row.expires_at) <= Date.now()) {
+      throw new HttpError(403, 'vnc_unavailable', 'no active desktop takeover for this approval')
+    }
+    const workspace = await webWorkspaceStore.getWorkspaceByDevice(row.device_id)
+    if (
+      workspace === undefined
+      || workspace.workspace_kind !== 'virtual_desktop'
+      || workspace.status !== 'running'
+      || workspace.user_id !== row.user_id
+      || workspace.vnc_internal_endpoint === null
+      || workspace.vnc_internal_endpoint === ''
+    ) {
+      throw new HttpError(403, 'vnc_unavailable', 'virtual desktop is not running')
+    }
+    const actor = await resolvePersonApprovalActor(person)
+    const runTriggeredBy = row.run_id !== null ? (await automationStore.getRun(row.run_id))?.triggered_by ?? null : null
+    if (!approvalStore.canAccessTakeoverVnc(row, runTriggeredBy, actor)) {
+      throw new HttpError(403, 'forbidden')
+    }
+    const now = Date.now()
+    const exp = Math.min(Number(row.expires_at), now + 120_000)
+    const ticket = signVncLaunchTicket(config.secret, {
+      v: 1,
+      tenantId: store.tenantId,
+      userId: person.id,
+      deviceId: row.device_id,
+      approvalId: row.id,
+      iat: now,
+      exp,
+    })
+    const url = `${config.publicUrl.replace(/\/+$/u, '')}/v1/computer-nodes/${encodeURIComponent(row.device_id)}/vnc?approvalId=${encodeURIComponent(row.id)}&ticket=${encodeURIComponent(ticket)}`
+    sendJson(ctx.res, 200, { ticket, url, expiresAt: new Date(exp).toISOString() })
+  })
+
+  router.get(API.approvals + '/:id', async (ctx) => {
+    const { person } = await device(ctx)
+    const id = ctx.params['id'] ?? ''
+    const row = await approvalStore.getApprovalRow(id)
+    if (row === undefined) throw new HttpError(404, 'approval_not_found')
+    if (row.user_id !== person.id && row.approver_user_id !== person.id) {
+      throw new HttpError(403, 'forbidden')
+    }
+    const waitMs = parseBoundedInt(ctx.url.searchParams.get('waitMs'), 0, 0, 25_000)
+    if (waitMs > 0 && row.status === 'pending') {
+      const ac = new AbortController()
+      const onClose = (): void => ac.abort()
+      ctx.req.once('close', onClose)
+      try {
+        const waited = await approvalStore.waitForDecision(id, waitMs, ac.signal)
+        if (waited === undefined) throw new HttpError(404, 'approval_not_found')
+        sendJson(ctx.res, 200, waited)
+        return
+      } finally {
+        ctx.req.off('close', onClose)
+      }
+    }
+    const hydrated = await approvalStore.getApproval(id)
+    if (hydrated === undefined) throw new HttpError(404, 'approval_not_found')
+    sendJson(ctx.res, 200, hydrated)
+  })
+
+  router.post(API.approvals + '/:id/decision', async (ctx) => {
+    const id = ctx.params['id'] ?? ''
+    let person: User | undefined
+    let bodyObj: Record<string, unknown> = {}
+    const hasDeviceHeaders = bearer(ctx.req) !== undefined && typeof ctx.req.headers[DEVICE_ID_HEADER] === 'string'
+    if (hasDeviceHeaders) {
+      const devCtx = await device(ctx, { touchActivity: true })
+      person = devCtx.person
+      bodyObj = (devCtx.body !== null && typeof devCtx.body === 'object' ? devCtx.body : {}) as Record<string, unknown>
+    } else {
+      const ticketParam = ctx.url.searchParams.get('ticket') ?? ''
+      if (ticketParam !== '') {
+        const verified = verifyVncLaunchTicket(config.secret, ticketParam)
+        if (verified !== undefined && verified.tenantId === store.tenantId && verified.approvalId === id) {
+          const ticketUser = await store.user(verified.userId)
+          if (ticketUser !== undefined && ticketUser.status === 'active') person = ticketUser
+        }
+      }
+      if (person === undefined) {
+        const webToken = cookies(ctx.req)[WEB_COOKIE]
+        if (webToken !== undefined && webToken !== '') {
+          const check = await auth.authenticateWeb(webToken, { touch: true })
+          if (check.status === 'ok') person = check.person
+        }
+      }
+      if (person === undefined) throw new HttpError(401, 'unauthorized')
+      bodyObj = await readJsonObject(ctx.req)
+    }
+    const input: DecideApprovalRequestInput = {
+      action: String(bodyObj['action'] ?? '') as DecideApprovalRequestInput['action'],
+      ...(typeof bodyObj['note'] === 'string' ? { note: bodyObj['note'] } : {}),
+      ...(Array.isArray(bodyObj['answers']) ? { answers: bodyObj['answers'] as DecideApprovalRequestInput['answers'] } : {}),
+    }
+    const actor = await resolvePersonApprovalActor(person)
+    const decided = await approvalStore.decideApproval(id, actor, input)
+    await store.audit({
+      actorType: 'user',
+      actorId: person.id,
+      action: decided.kind === 'desktop_takeover' ? 'takeover.resumed' : 'approval.decided',
+      target: decided.id,
+      detail: { action: input.action, status: decided.status, runId: decided.runId ?? '' },
+    })
+    sendJson(ctx.res, 200, decided)
+  })
+
+  router.get(API.approvals + '/:id/screenshot', async (ctx) => {
+    const { person } = await device(ctx)
+    const id = ctx.params['id'] ?? ''
+    const row = await approvalStore.getApprovalRow(id)
+    if (row === undefined) throw new HttpError(404, 'approval_not_found')
+    if (row.user_id !== person.id && row.approver_user_id !== person.id) {
+      throw new HttpError(403, 'forbidden')
+    }
+    if (row.screenshot_sha256 === null) throw new HttpError(404, 'screenshot_not_found')
+    const opened = await openArtifactStream(db, store.tenantId, config.artifactsDir, row.screenshot_sha256)
+    if (opened === undefined) throw new HttpError(404, 'screenshot_blob_not_found')
+    ctx.res.writeHead(200, {
+      'content-type': 'image/png',
+      'content-length': String(opened.sizeBytes),
+      'cache-control': 'no-store',
+      'content-security-policy': "default-src 'none'; sandbox",
+      'x-content-type-options': 'nosniff',
+    })
+    await pipeline(opened.stream, ctx.res)
+  })
+
+  // Enterprise IM unified webhook ingress (/v1/im/:provider/webhook).
+  router.get(API.imWebhookBase + '/:provider/webhook', async (ctx) => {
+    const provider = String(ctx.params['provider'] ?? '')
+    if (provider !== 'wecom') throw new HttpError(405, 'method_not_allowed')
+    const cfg = config.imWebhook?.wecom
+    if (cfg === undefined) throw new HttpError(404, 'im_provider_not_configured')
+    const msg = verifyWeComWebhook('', ctx.url.searchParams, cfg)
+    ctx.res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff' })
+    ctx.res.end(msg.challenge ?? '')
+  })
+
+  router.post(API.imWebhookBase + '/:provider/webhook', async (ctx) => {
+    const providerRaw = String(ctx.params['provider'] ?? '')
+    if (!(IM_PROVIDERS as readonly string[]).includes(providerRaw)) {
+      throw new HttpError(404, 'unknown_im_provider')
+    }
+    const provider = providerRaw as ImProvider
+    const rawBody = await readText(ctx.req, 256_000)
+    const imCfg = config.imWebhook
+    let inbound
+    if (provider === 'feishu') {
+      if (imCfg?.feishu === undefined) throw new HttpError(404, 'im_provider_not_configured')
+      inbound = verifyFeishuWebhook(rawBody, ctx.req.headers, imCfg.feishu)
+      if (inbound.challenge !== undefined) {
+        sendJson(ctx.res, 200, { challenge: inbound.challenge })
+        return
+      }
+    } else if (provider === 'dingtalk') {
+      if (imCfg?.dingtalk === undefined) throw new HttpError(404, 'im_provider_not_configured')
+      inbound = verifyDingTalkWebhook(rawBody, ctx.req.headers, imCfg.dingtalk)
+    } else {
+      if (imCfg?.wecom === undefined) throw new HttpError(404, 'im_provider_not_configured')
+      inbound = verifyWeComWebhook(rawBody, ctx.url.searchParams, imCfg.wecom)
+      if (inbound.challenge !== undefined) {
+        ctx.res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff' })
+        ctx.res.end(inbound.challenge)
+        return
+      }
+    }
+    if (inbound.dedupKey !== null) {
+      const fresh = await imGateway.recordWebhookDedup(provider, inbound.dedupKey)
+      if (!fresh) {
+        throw new HttpError(409, 'im_webhook_replay', 'duplicate IM webhook event rejected')
+      }
+    }
+    if (inbound.externalChatId === '' || (inbound.text === '' && inbound.approvalCallback === undefined)) {
+      sendJson(ctx.res, 200, { ok: true, ignored: true })
+      return
+    }
+    const binding = await imGateway.resolveBinding(provider, inbound.externalChatId)
+    if (binding === undefined) {
+      sendJson(ctx.res, 200, { ok: true, dispatched: false, reason: 'no_binding' })
+      return
+    }
+    if (binding.external_user_id !== null) {
+      if (inbound.externalUserId === null || !safeEqual(inbound.externalUserId, binding.external_user_id)) {
+        await store.audit({
+          actorType: 'system',
+          action: 'im_webhook.rejected',
+          target: binding.id,
+          detail: { provider, reason: 'sender_not_allowed' },
+        })
+        sendJson(ctx.res, 200, { ok: true, dispatched: false, reason: 'sender_not_allowed' })
+        return
+      }
+    }
+    const targetPerson = await store.user(binding.target_user_id)
+    if (targetPerson === undefined || targetPerson.status !== 'active') {
+      sendJson(ctx.res, 200, { ok: true, dispatched: false, reason: 'target_user_inactive' })
+      return
+    }
+    // Interactive approval card callback from IM platform.
+    if (inbound.approvalCallback !== undefined) {
+      if (binding.external_user_id === null || inbound.externalUserId === null || !safeEqual(inbound.externalUserId, binding.external_user_id)) {
+        throw new HttpError(403, 'forbidden', 'approval card callback requires a sender-pinned IM binding')
+      }
+      const actor = await resolvePersonApprovalActor(targetPerson)
+      const decided = await approvalStore.decideApproval(inbound.approvalCallback.approvalId, actor, {
+        action: inbound.approvalCallback.action,
+        ...(inbound.approvalCallback.note !== undefined ? { note: inbound.approvalCallback.note } : {}),
+      })
+      await store.audit({
+        actorType: 'user',
+        actorId: targetPerson.id,
+        action: 'approval.decided_via_im',
+        target: decided.id,
+        detail: { provider, action: inbound.approvalCallback.action, status: decided.status },
+      })
+      sendJson(ctx.res, 200, { ok: true, approvalId: decided.id, status: decided.status })
+      return
+    }
+
+    let dispatchedRunId: string | null = null
+    if (binding.target_kind === 'service_job' && binding.target_job_id !== null) {
+      const job = await automationStore.getJob(binding.target_job_id)
+      if (job === undefined || job.enabled !== 1 || job.source_kind !== 'managed') {
+        sendJson(ctx.res, 200, { ok: true, dispatched: false, reason: 'job_disabled_or_missing' })
+        return
+      }
+      const jobOwner = await store.user(job.owner_user_id)
+      if (jobOwner === undefined || jobOwner.status !== 'active') {
+        sendJson(ctx.res, 200, { ok: true, dispatched: false, reason: 'job_owner_inactive' })
+        return
+      }
+      const run = await automationStore.enqueueRunForJob(job, 'im', binding.target_user_id)
+      dispatchedRunId = run.id
+    } else if (binding.target_kind === 'web_workspace') {
+      let ws = await webWorkspaceStore.getWorkspaceByUser(binding.target_user_id)
+      if (ws === undefined && config.orchestrator !== undefined) {
+        ws = await webWorkspaceStore.getOrCreateWorkspace(binding.target_user_id, {
+          diskQuotaBytes: config.orchestrator.defaultDiskQuotaBytes,
+          memoryLimitBytes: config.orchestrator.defaultMemoryBytes,
+        })
+      }
+      if (ws !== undefined && ws.device_id === null) {
+        const provisionedDevId = await ensureWorkspaceDevice(binding.target_user_id, ws.id)
+        ws = (await webWorkspaceStore.updateWorkspace(ws.id, { deviceId: provisionedDevId })) ?? ws
+      }
+      if (ws !== undefined && ws.status === 'sleeping' && orchestratorClient !== undefined) {
+        void webProxy.ensureWorkspaceRunning(ws).catch(() => undefined)
+      }
+      const targetDev = binding.target_device_id ?? ws?.device_id
+      if (targetDev !== null && targetDev !== undefined && targetDev !== '') {
+        const run = await automationStore.createMemberRun({
+          userId: binding.target_user_id,
+          triggeredBy: binding.target_user_id,
+          targetDeviceId: targetDev,
+          prompt: inbound.text,
+          triggerKind: 'im',
+        })
+        dispatchedRunId = run.id
+      }
+    } else if (binding.target_kind === 'computer_node' && binding.target_device_id !== null) {
+      const run = await automationStore.createMemberRun({
+        userId: binding.target_user_id,
+        triggeredBy: binding.target_user_id,
+        targetDeviceId: binding.target_device_id,
+        prompt: inbound.text,
+        triggerKind: 'im',
+      })
+      dispatchedRunId = run.id
+    }
+    await store.audit({
+      actorType: 'system',
+      action: 'im_webhook.dispatched',
+      target: binding.id,
+      detail: {
+        provider,
+        externalChatId: inbound.externalChatId,
+        targetKind: binding.target_kind,
+        runId: dispatchedRunId ?? '',
+      },
+    })
+    if (dispatchedRunId !== null) {
+      const isAdminTarget = isFullOrSplitAdminRole(targetPerson.role)
+      void imGateway.sendNotification(provider, inbound.externalChatId, {
+        kind: 'run_result',
+        title: 'DSMatrix 任务已受理',
+        body: `任务已入队（ID: ${dispatchedRunId}）`,
+        actionUrl: isAdminTarget
+          ? `${config.publicUrl.replace(/\/+$/u, '')}/console/#/runs/${encodeURIComponent(dispatchedRunId)}`
+          : `${config.publicUrl.replace(/\/+$/u, '')}/app/`,
+      }).catch(() => undefined)
+    }
+    sendJson(ctx.res, 200, { ok: true, dispatched: dispatchedRunId !== null, runId: dispatchedRunId })
+  })
+
   async function offboard(userId: string): Promise<void> {
     await auth.revokeUserSessions(userId, 'user_disabled')
     webProxy.revokeUser(userId)
@@ -2938,6 +3988,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     await composer.revokeGatewayKey(userId)
     await knowledgeStore.revokeUserTokens(userId)
     await market.revokeUserSkillTokens(userId)
+    await imGateway.disableBindingsForUser(userId)
     await automationStore.pauseAndRevokeForOffboard(userId)
     await db.run('DELETE FROM kb_subscriptions WHERE tenant_id = $1 AND user_id = $2', [store.tenantId, userId])
     await db.run("UPDATE devices SET status = 'revoked' WHERE tenant_id = $1 AND user_id = $2 AND status = 'active'", [store.tenantId, userId])
@@ -7229,23 +8280,190 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 200, out)
   })
 
-  router.get(API.artifacts + '/:id', async (ctx) => {
-    // Allow console admins (full read, excluding secadmin per 3-role isolation) to download artifacts.
-    const me = await requireFullRead(ctx)
-    if (me.role === 'secadmin') {
-      throw new HttpError(403, 'kb_forbidden', 'security administrators cannot download task run artifact content')
+  // Headless runner lease-authenticated remote approval endpoints (/v1/runner/runs/:id/approvals/*).
+  router.post(API.runnerRuns + '/:id/approvals/screenshot', async (ctx) => {
+    assertRunnerProofHeadersPresent(ctx)
+    const expectedSha256 = typeof ctx.req.headers['x-dsmatrix-content-sha256'] === 'string'
+      ? ctx.req.headers['x-dsmatrix-content-sha256'].trim().toLowerCase()
+      : ''
+    if (!/^[0-9a-f]{64}$/u.test(expectedSha256)) {
+      ctx.req.resume()
+      throw new HttpError(400, 'invalid_content_sha256', 'valid x-dsmatrix-content-sha256 header required')
     }
+    let runnerId: string
+    const runId = ctx.params['id'] ?? ''
+    const leaseToken = typeof ctx.req.headers[RUNNER_LEASE_HEADER] === 'string' ? ctx.req.headers[RUNNER_LEASE_HEADER] : undefined
+    try {
+      const runner = await authenticateRunnerRequest(ctx, expectedSha256)
+      runnerId = runner.id
+      await automationStore.verifyActiveLeaseForArtifact(runId, runnerId, leaseToken, 'screenshot.png')
+    } catch (err) {
+      ctx.req.resume()
+      throw err
+    }
+    const rawBuf = await readBuffer(ctx.req, MAX_APPROVAL_SCREENSHOT_BYTES)
+    if (rawBuf.byteLength < 8 || !rawBuf.subarray(0, 8).equals(PNG_MAGIC)) {
+      throw new HttpError(400, 'invalid_screenshot_format', 'approval screenshot must be a valid PNG image')
+    }
+    const actualSha256 = createHash('sha256').update(rawBuf).digest('hex')
+    if (actualSha256 !== expectedSha256) {
+      throw new HttpError(400, 'checksum_mismatch', 'screenshot sha256 mismatch')
+    }
+    const blob = await putArtifactBlobFromBuffer(db, store.tenantId, config.artifactsDir, rawBuf)
+    await approvalStore.recordScreenshotUpload(blob.sha256, `runner:${runnerId}`, runId)
+    sendJson(ctx.res, 201, { sha256: blob.sha256, sizeBytes: blob.sizeBytes })
+  })
+
+  router.post(API.runnerRuns + '/:id/approvals', async (ctx) => {
+    assertRunnerProofHeadersPresent(ctx)
+    const bodyText = await readText(ctx.req, 64_000)
+    const runner = await authenticateRunnerRequest(ctx, bodyText)
+    const runId = ctx.params['id'] ?? ''
+    const leaseToken = typeof ctx.req.headers[RUNNER_LEASE_HEADER] === 'string' ? ctx.req.headers[RUNNER_LEASE_HEADER] : undefined
+    await automationStore.verifyActiveLeaseForArtifact(runId, runner.id, leaseToken, 'approval.json')
+    const run = await automationStore.getRun(runId)
+    if (run === undefined) throw new HttpError(404, 'run_not_found')
+    let rec: Record<string, unknown> = {}
+    if (bodyText.trim() !== '') {
+      try { rec = JSON.parse(bodyText) as Record<string, unknown> } catch { throw new HttpError(400, 'invalid_json') }
+    }
+    const created = await approvalStore.createApproval(run.user_id, {
+      runId,
+      deviceId: run.device_id,
+      runnerId: runner.id,
+      kind: String(rec['kind'] ?? '') as ApprovalRequestKind,
+      toolName: typeof rec['toolName'] === 'string' ? rec['toolName'] : null,
+      reason: typeof rec['reason'] === 'string' ? rec['reason'] : '',
+      payload: rec['payload'] !== null && typeof rec['payload'] === 'object' && !Array.isArray(rec['payload'])
+        ? rec['payload'] as Record<string, unknown>
+        : {},
+      screenshotSha256: typeof rec['screenshotSha256'] === 'string' ? rec['screenshotSha256'] : null,
+      ...(typeof rec['timeoutSeconds'] === 'number' ? { timeoutSeconds: rec['timeoutSeconds'] } : {}),
+    }, Date.now(), { uploadedBy: `runner:${runner.id}` })
+    await store.audit({
+      actorType: 'system',
+      actorId: runner.id,
+      action: 'approval.requested',
+      target: created.id,
+      detail: { kind: created.kind, runId, runnerId: runner.id, toolName: created.toolName ?? '' },
+    })
+    sendJson(ctx.res, 201, created)
+  })
+
+  router.get(API.runnerRuns + '/:id/approvals/:approvalId', async (ctx) => {
+    assertRunnerProofHeadersPresent(ctx)
+    const runner = await authenticateRunnerRequest(ctx, '')
+    const runId = ctx.params['id'] ?? ''
+    const approvalId = ctx.params['approvalId'] ?? ''
+    const row = await approvalStore.getApprovalRow(approvalId)
+    if (row === undefined || row.run_id !== runId || row.runner_id !== runner.id) {
+      throw new HttpError(404, 'approval_not_found')
+    }
+    const waitMs = parseBoundedInt(ctx.url.searchParams.get('waitMs'), 0, 0, 25_000)
+    if (waitMs > 0 && row.status === 'pending') {
+      const ac = new AbortController()
+      const onClose = (): void => ac.abort()
+      ctx.req.once('close', onClose)
+      try {
+        const waited = await approvalStore.waitForDecision(approvalId, waitMs, ac.signal)
+        if (waited === undefined) throw new HttpError(404, 'approval_not_found')
+        sendJson(ctx.res, 200, waited)
+        return
+      } finally {
+        ctx.req.off('close', onClose)
+      }
+    }
+    const hydrated = await approvalStore.getApproval(approvalId)
+    if (hydrated === undefined) throw new HttpError(404, 'approval_not_found')
+    sendJson(ctx.res, 200, hydrated)
+  })
+
+  router.post(API.runnerRuns + '/:id/approvals/:approvalId/decision', async (ctx) => {
+    assertRunnerProofHeadersPresent(ctx)
+    const bodyText = await readText(ctx.req, 16_000)
+    const runner = await authenticateRunnerRequest(ctx, bodyText)
+    const runId = ctx.params['id'] ?? ''
+    const approvalId = ctx.params['approvalId'] ?? ''
+    const row = await approvalStore.getApprovalRow(approvalId)
+    if (row === undefined || row.run_id !== runId || row.runner_id !== runner.id) {
+      throw new HttpError(404, 'approval_not_found')
+    }
+    let rec: Record<string, unknown> = {}
+    if (bodyText.trim() !== '') {
+      try { rec = JSON.parse(bodyText) as Record<string, unknown> } catch { throw new HttpError(400, 'invalid_json') }
+    }
+    // Runners may only cancel their own in-flight approvals on abort/timeout.
+    if (rec['action'] !== 'cancel') {
+      throw new HttpError(403, 'forbidden', 'runners may only cancel pending approvals')
+    }
+    const decided = await approvalStore.decideApproval(approvalId, { userId: row.user_id }, {
+      action: 'cancel',
+      ...(typeof rec['note'] === 'string' ? { note: rec['note'] } : {}),
+    })
+    sendJson(ctx.res, 200, decided)
+  })
+
+  router.get(API.artifacts + '/:id', async (ctx) => {
+    // Authenticate BEFORE querying task_run_artifacts; allow device proof, console admin (non-secadmin), or owning web user with clean fallback.
     const id = ctx.params['id'] ?? ''
+    let actorType: 'admin' | 'user' = 'admin'
+    let actorId: string | undefined
+    let checkMemberOwnerId: string | undefined
+    const hasDeviceHeaders = bearer(ctx.req) !== undefined && typeof ctx.req.headers[DEVICE_ID_HEADER] === 'string'
+    const webCookie = cookies(ctx.req)[WEB_COOKIE]
+    const consoleCookie = cookies(ctx.req)[CONSOLE_COOKIE]
+    if (hasDeviceHeaders) {
+      const { person } = await device(ctx)
+      actorType = 'user'
+      actorId = person.id
+      checkMemberOwnerId = person.id
+    } else {
+      let authedAdmin = false
+      if (consoleCookie !== undefined && consoleCookie !== '') {
+        try {
+          const me = await requireFullRead(ctx)
+          if (me.role !== 'secadmin') {
+            actorType = 'admin'
+            actorId = me.id
+            authedAdmin = true
+          } else if (webCookie === undefined || webCookie === '') {
+            throw new HttpError(403, 'kb_forbidden', 'security administrators cannot download task run artifact content')
+          }
+        } catch (adminErr) {
+          if (webCookie === undefined || webCookie === '') throw adminErr
+        }
+      }
+      if (!authedAdmin && webCookie !== undefined && webCookie !== '') {
+        const webCheck = await auth.authenticateWeb(webCookie, { touch: true })
+        if (webCheck.status !== 'ok') throw new HttpError(401, webCheck.code)
+        actorType = 'user'
+        actorId = webCheck.person.id
+        checkMemberOwnerId = webCheck.person.id
+      } else if (!authedAdmin) {
+        const me = await requireFullRead(ctx)
+        if (me.role === 'secadmin') {
+          throw new HttpError(403, 'kb_forbidden', 'security administrators cannot download task run artifact content')
+        }
+        actorType = 'admin'
+        actorId = me.id
+      }
+    }
     const art = await db.get<{ id: string; run_id: string; rel_path: string; sha256: string; mime_type: string | null }>(
       'SELECT id, run_id, rel_path, sha256, mime_type FROM task_run_artifacts WHERE tenant_id = $1 AND id = $2',
       [store.tenantId, id],
     )
     if (art === undefined) throw new HttpError(404, 'artifact_not_found')
+    if (checkMemberOwnerId !== undefined) {
+      const run = await automationStore.getRun(art.run_id)
+      if (run === undefined || (run.user_id !== checkMemberOwnerId && run.triggered_by !== checkMemberOwnerId)) {
+        throw new HttpError(403, 'forbidden')
+      }
+    }
     const opened = await openArtifactStream(db, store.tenantId, config.artifactsDir, art.sha256)
     if (opened === undefined) throw new HttpError(404, 'artifact_blob_not_found')
     await store.audit({
-      actorType: 'admin',
-      actorId: me.id,
+      actorType,
+      actorId,
       action: 'artifact.downloaded',
       target: art.id,
       detail: { runId: art.run_id, relPath: art.rel_path, sizeBytes: opened.sizeBytes },
@@ -7414,7 +8632,73 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 200, {
       workspaces,
       orchestratorConfigured: orchestratorClient !== undefined,
+      virtualDesktopConfigured: config.orchestrator?.virtualDesktopImage !== undefined,
     })
+  })
+
+  router.post('/admin/api/workspaces', async (ctx) => {
+    const me = await requireSystemWrite(ctx)
+    const body = await readJsonObject(ctx.req)
+    const userId = typeof body['userId'] === 'string' ? body['userId'].trim() : ''
+    const kindRaw = body['workspaceKind'] === 'virtual_desktop' ? 'virtual_desktop' : 'web'
+    if (userId === '') throw new HttpError(400, 'invalid_user_id')
+    const targetUser = await store.user(userId)
+    if (targetUser === undefined || targetUser.status !== 'active' || targetUser.account_kind !== 'human') {
+      throw new HttpError(400, 'workspace_owner_inactive', 'workspace must bind to an active human member')
+    }
+    if (kindRaw === 'virtual_desktop' && config.orchestrator !== undefined && config.orchestrator.virtualDesktopImage === undefined) {
+      throw new HttpError(400, 'virtual_desktop_image_not_configured', 'DSMATRIX_VIRTUAL_DESKTOP_IMAGE is not configured')
+    }
+    const existing = await webWorkspaceStore.getWorkspaceByUser(userId)
+    let ws = existing
+    if (ws === undefined) {
+      ws = await webWorkspaceStore.getOrCreateWorkspace(userId, {
+        diskQuotaBytes: config.orchestrator?.defaultDiskQuotaBytes ?? 2 * 1024 * 1024 * 1024,
+        memoryLimitBytes: kindRaw === 'virtual_desktop'
+          ? (config.orchestrator?.virtualDesktopMemoryBytes ?? 4 * 1024 * 1024 * 1024)
+          : (config.orchestrator?.defaultMemoryBytes ?? 2 * 1024 * 1024 * 1024),
+        workspaceKind: kindRaw,
+      })
+    } else if (ws.workspace_kind !== kindRaw) {
+      if (ws.status === 'running' || ws.status === 'starting') {
+        await webProxy.sleepWorkspace(ws)
+      }
+      ws = (await webWorkspaceStore.updateWorkspace(ws.id, { workspaceKind: kindRaw, vncInternalEndpoint: null })) ?? ws
+    }
+    await store.audit({
+      actorType: 'admin',
+      actorId: me.id,
+      action: 'workspace.configured',
+      target: ws.id,
+      detail: { userId, workspaceKind: kindRaw },
+    })
+    sendJson(ctx.res, existing === undefined ? 201 : 200, webWorkspaceStore.formatWorkspace(ws, { name: targetUser.name, email: targetUser.email }))
+  })
+
+  router.patch('/admin/api/workspaces/:id', async (ctx) => {
+    const me = await requireSystemWrite(ctx)
+    const ws = await webWorkspaceStore.getWorkspace(ctx.params['id'] ?? '')
+    if (ws === undefined) throw new HttpError(404, 'workspace_not_found')
+    const body = await readJsonObject(ctx.req)
+    const kindRaw = body['workspaceKind']
+    if (kindRaw !== 'web' && kindRaw !== 'virtual_desktop') {
+      throw new HttpError(400, 'invalid_workspace_kind', 'workspaceKind must be web or virtual_desktop')
+    }
+    if (kindRaw === 'virtual_desktop' && config.orchestrator !== undefined && config.orchestrator.virtualDesktopImage === undefined) {
+      throw new HttpError(400, 'virtual_desktop_image_not_configured', 'DSMATRIX_VIRTUAL_DESKTOP_IMAGE is not configured')
+    }
+    if (ws.workspace_kind !== kindRaw && (ws.status === 'running' || ws.status === 'starting')) {
+      await webProxy.sleepWorkspace(ws)
+    }
+    const updated = await webWorkspaceStore.updateWorkspace(ws.id, { workspaceKind: kindRaw, vncInternalEndpoint: null })
+    await store.audit({
+      actorType: 'admin',
+      actorId: me.id,
+      action: 'workspace.configured',
+      target: ws.id,
+      detail: { userId: ws.user_id, workspaceKind: kindRaw },
+    })
+    sendJson(ctx.res, 200, webWorkspaceStore.formatWorkspace(updated ?? ws))
   })
 
   router.post('/admin/api/workspaces/:id/wake', async (ctx) => {
@@ -7468,20 +8752,30 @@ export async function createApp(options: AppOptions): Promise<App> {
       runnerId: ctx.url.searchParams.get('runnerId') ?? undefined,
       limit: parseBoundedInt(ctx.url.searchParams.get('limit'), 100, 1, 200),
     })
-    const [jobs, runners, accounts] = await Promise.all([
+    const deviceIds = [...new Set(runs.map((r) => r.device_id).filter((v): v is string => v !== null))]
+    const [jobs, runners, accounts, deviceRows] = await Promise.all([
       automationStore.listJobs(),
       automationStore.listRunners(),
       store.usersByIds([...new Set(runs.map(r => r.user_id))]),
+      deviceIds.length > 0
+        ? db.all<{ id: string; hostname: string | null }>(
+            `SELECT id, hostname FROM devices WHERE tenant_id = $1 AND id IN (${deviceIds.map((_, i) => '$' + String(i + 2)).join(', ')})`,
+            [store.tenantId, ...deviceIds],
+          )
+        : Promise.resolve([]),
     ])
     const jobById = new Map(jobs.map(j => [j.id, j.name]))
     const runnerById = new Map(runners.map(r => [r.id, r.name]))
     const userById = new Map(accounts.map(u => [u.id, u.name]))
+    const deviceById = new Map(deviceRows.map(d => [d.id, d.hostname ?? d.id]))
     sendJson(ctx.res, 200, runs.map(r => ({
       ...r,
       gateway_key_sealed: undefined,
+      gateway_key_hash: undefined,
       lease_token: undefined,
       jobName: r.job_id !== null ? jobById.get(r.job_id) ?? r.job_id : null,
       runnerName: r.runner_id !== null ? runnerById.get(r.runner_id) ?? r.runner_id : null,
+      deviceName: r.device_id !== null ? deviceById.get(r.device_id) ?? r.device_id : null,
       userName: userById.get(r.user_id) ?? r.user_id,
       timedOut: r.timed_out === 1,
       cancelled: r.cancelled === 1,
@@ -7494,21 +8788,27 @@ export async function createApp(options: AppOptions): Promise<App> {
     const id = ctx.params['id'] ?? ''
     const run = await automationStore.getRun(id)
     if (run === undefined) throw new HttpError(404, 'run_not_found')
-    const [events, artifacts, user, job, runner] = await Promise.all([
+    const [events, artifacts, user, job, runner, devRow, approvals] = await Promise.all([
       automationStore.listRunEvents(id, { channel: ctx.url.searchParams.get('channel') ?? undefined }),
       automationStore.listRunArtifacts(id),
       store.user(run.user_id),
       run.job_id !== null ? automationStore.getJob(run.job_id) : Promise.resolve(undefined),
       run.runner_id !== null ? automationStore.getRunner(run.runner_id) : Promise.resolve(undefined),
+      run.device_id !== null
+        ? db.get<{ hostname: string | null }>('SELECT hostname FROM devices WHERE tenant_id = $1 AND id = $2', [store.tenantId, run.device_id])
+        : Promise.resolve(undefined),
+      approvalStore.listApprovals({ runId: id, limit: 50 }),
     ])
     sendJson(ctx.res, 200, {
       run: {
         ...run,
         gateway_key_sealed: undefined,
+        gateway_key_hash: undefined,
         lease_token: undefined,
         userName: user?.name ?? run.user_id,
         jobName: job?.name ?? null,
         runnerName: runner?.name ?? null,
+        deviceName: run.device_id !== null ? (devRow?.hostname ?? run.device_id) : null,
         timedOut: run.timed_out === 1,
         cancelled: run.cancelled === 1,
       },
@@ -7523,6 +8823,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         sizeBytes: Number(a.size_bytes),
         downloadUrl: API.artifacts + '/' + encodeURIComponent(a.id),
       })),
+      approvals,
     })
   })
 
@@ -7535,6 +8836,164 @@ export async function createApp(options: AppOptions): Promise<App> {
     const reason = typeof body['reason'] === 'string' && body['reason'].trim() !== '' ? body['reason'].trim().slice(0, 200) : 'admin_cancelled'
     const cancelled = await automationStore.cancelRun(ctx.params['id'] ?? '', me.id, reason)
     sendJson(ctx.res, 200, { ...cancelled, gateway_key_sealed: undefined, lease_token: undefined })
+  })
+
+  // Phase 3 Admin Approvals & IM Channel Bindings APIs.
+  router.get('/admin/api/approvals', async (ctx) => {
+    const { me, caps } = await requireConsoleSession(ctx)
+    if (caps.consoleScope !== 'full') throw new HttpError(403, 'kb_manager_scope_only')
+    const rawStatus = ctx.url.searchParams.get('status') ?? undefined
+    const status = rawStatus !== undefined && (APPROVAL_REQUEST_STATUSES as readonly string[]).includes(rawStatus)
+      ? rawStatus as ApprovalRequestStatus
+      : undefined
+    const rawKind = ctx.url.searchParams.get('kind') ?? undefined
+    const kind = rawKind !== undefined && (APPROVAL_REQUEST_KINDS as readonly string[]).includes(rawKind)
+      ? rawKind as ApprovalRequestKind
+      : undefined
+    const rawApprovals = await approvalStore.listApprovals({
+      ...(status !== undefined ? { status } : {}),
+      ...(kind !== undefined ? { kind } : {}),
+      limit: parseBoundedInt(ctx.url.searchParams.get('limit'), 100, 1, 200),
+    })
+    const actor: ApprovalActor = {
+      userId: me.id,
+      isAdmin: true,
+      isAuditor: me.role === 'auditor',
+      canManageSystem: caps.canManageSystem,
+      canManageSecurity: caps.canManageSecurity,
+    }
+    const approvals = await approvalStore.attachActorCapabilities(rawApprovals, actor)
+    sendJson(ctx.res, 200, { approvals })
+  })
+
+  router.get('/admin/api/approvals/:id', async (ctx) => {
+    await requireFullRead(ctx)
+    const item = await approvalStore.getApproval(ctx.params['id'] ?? '')
+    if (item === undefined) throw new HttpError(404, 'approval_not_found')
+    sendJson(ctx.res, 200, item)
+  })
+
+  router.get('/admin/api/approvals/:id/screenshot', async (ctx) => {
+    const me = await requireFullRead(ctx)
+    const row = await approvalStore.getApprovalRow(ctx.params['id'] ?? '')
+    if (row === undefined) throw new HttpError(404, 'approval_not_found')
+    if (me.role === 'secadmin' && row.user_id !== me.id && row.approver_user_id !== me.id) {
+      throw new HttpError(403, 'kb_forbidden', 'security administrators cannot view member desktop screenshots')
+    }
+    if (row.screenshot_sha256 === null) throw new HttpError(404, 'screenshot_not_found')
+    const opened = await openArtifactStream(db, store.tenantId, config.artifactsDir, row.screenshot_sha256)
+    if (opened === undefined) throw new HttpError(404, 'screenshot_blob_not_found')
+    ctx.res.writeHead(200, {
+      'content-type': 'image/png',
+      'content-length': String(opened.sizeBytes),
+      'cache-control': 'no-store',
+      'content-security-policy': "default-src 'none'; sandbox",
+      'x-content-type-options': 'nosniff',
+    })
+    await pipeline(opened.stream, ctx.res)
+  })
+
+  router.post('/admin/api/approvals/:id/decision', async (ctx) => {
+    const { me, caps } = await requireConsoleSession(ctx)
+    if (caps.consoleScope !== 'full') throw new HttpError(403, 'kb_manager_scope_only')
+    if (me.role === 'auditor') throw new HttpError(403, 'auditor_readonly', 'auditor cannot decide approvals')
+    if (!caps.canManageSystem && !caps.canManageSecurity) throw new HttpError(403, 'forbidden')
+    const body = await readJsonObject(ctx.req)
+    const input: DecideApprovalRequestInput = {
+      action: String(body['action'] ?? '') as DecideApprovalRequestInput['action'],
+      ...(typeof body['note'] === 'string' ? { note: body['note'] } : {}),
+      ...(Array.isArray(body['answers']) ? { answers: body['answers'] as DecideApprovalRequestInput['answers'] } : {}),
+    }
+    const decided = await approvalStore.decideApproval(
+      ctx.params['id'] ?? '',
+      {
+        userId: me.id,
+        isAdmin: true,
+        isAuditor: false,
+        canManageSystem: caps.canManageSystem,
+        canManageSecurity: caps.canManageSecurity,
+      },
+      input,
+    )
+    await store.audit({
+      actorType: 'admin',
+      actorId: me.id,
+      action: decided.kind === 'desktop_takeover' ? 'takeover.resumed' : 'approval.decided',
+      target: decided.id,
+      detail: { action: input.action, status: decided.status, runId: decided.runId ?? '' },
+    })
+    sendJson(ctx.res, 200, decided)
+  })
+
+  router.get('/admin/api/im-bindings', async (ctx) => {
+    await requireFullRead(ctx)
+    const rawProvider = ctx.url.searchParams.get('provider') ?? undefined
+    const provider = rawProvider !== undefined && (IM_PROVIDERS as readonly string[]).includes(rawProvider)
+      ? rawProvider as ImProvider
+      : undefined
+    const bindings = await imGateway.listBindings(provider)
+    sendJson(ctx.res, 200, { bindings })
+  })
+
+  router.post('/admin/api/im-bindings', async (ctx) => {
+    const me = await requireSystemWrite(ctx)
+    const body = await readJsonObject(ctx.req)
+    const saved = await imGateway.saveBinding({
+      provider: String(body['provider'] ?? '') as ImProvider,
+      externalChatId: String(body['externalChatId'] ?? ''),
+      externalUserId: typeof body['externalUserId'] === 'string' ? body['externalUserId'] : null,
+      targetKind: String(body['targetKind'] ?? '') as ImBindingTargetKind,
+      targetUserId: String(body['targetUserId'] ?? ''),
+      targetDeviceId: typeof body['targetDeviceId'] === 'string' ? body['targetDeviceId'] : null,
+      targetJobId: typeof body['targetJobId'] === 'string' ? body['targetJobId'] : null,
+      enabled: body['enabled'] !== false,
+    }, me.id)
+    await store.audit({
+      actorType: 'admin',
+      actorId: me.id,
+      action: 'im_binding.created',
+      target: saved.id,
+      detail: { provider: saved.provider, externalChatId: saved.externalChatId, targetKind: saved.targetKind },
+    })
+    sendJson(ctx.res, 201, saved)
+  })
+
+  router.put('/admin/api/im-bindings/:id', async (ctx) => {
+    const me = await requireSystemWrite(ctx)
+    const body = await readJsonObject(ctx.req)
+    const id = ctx.params['id'] ?? ''
+    const saved = await imGateway.saveBinding({
+      provider: String(body['provider'] ?? '') as ImProvider,
+      externalChatId: String(body['externalChatId'] ?? ''),
+      externalUserId: typeof body['externalUserId'] === 'string' ? body['externalUserId'] : null,
+      targetKind: String(body['targetKind'] ?? '') as ImBindingTargetKind,
+      targetUserId: String(body['targetUserId'] ?? ''),
+      targetDeviceId: typeof body['targetDeviceId'] === 'string' ? body['targetDeviceId'] : null,
+      targetJobId: typeof body['targetJobId'] === 'string' ? body['targetJobId'] : null,
+      enabled: body['enabled'] !== false,
+    }, me.id, id)
+    await store.audit({
+      actorType: 'admin',
+      actorId: me.id,
+      action: 'im_binding.updated',
+      target: saved.id,
+      detail: { provider: saved.provider, enabled: saved.enabled },
+    })
+    sendJson(ctx.res, 200, saved)
+  })
+
+  router.delete('/admin/api/im-bindings/:id', async (ctx) => {
+    const me = await requireSystemWrite(ctx)
+    const id = ctx.params['id'] ?? ''
+    const deleted = await imGateway.deleteBinding(id)
+    if (!deleted) throw new HttpError(404, 'im_binding_not_found')
+    await store.audit({
+      actorType: 'admin',
+      actorId: me.id,
+      action: 'im_binding.deleted',
+      target: id,
+    })
+    sendJson(ctx.res, 200, { ok: true })
   })
 
   // Admin console API (/admin/api/kb/*)
@@ -8300,8 +9759,13 @@ export async function createApp(options: AppOptions): Promise<App> {
     })
   })
   server.on('upgrade', (req, socket, head) => {
-    void webProxy.handleAppUpgrade(req, socket, head).catch((error: unknown) => {
-      console.error('[web-proxy:upgrade]', error)
+    const rawUrl = req.url ?? '/'
+    const isVnc = rawUrl.startsWith('/v1/computer-nodes/') && rawUrl.includes('/vnc')
+    const handler = isVnc
+      ? webProxy.handleVncUpgrade(req, socket, head)
+      : webProxy.handleAppUpgrade(req, socket, head)
+    void handler.catch((error: unknown) => {
+      console.error(isVnc ? '[web-proxy:vnc-upgrade]' : '[web-proxy:upgrade]', error)
       if (!socket.destroyed) socket.destroy()
     })
   })
@@ -8312,7 +9776,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   server.requestTimeout = 300_000
 
   return {
-    server, store, metering, market, runtimePacks, clientReleases, auth, composer, securityStore, automationStore, webWorkspaceStore, webProxy, scheduler,
+    server, store, metering, market, runtimePacks, clientReleases, auth, composer, securityStore, automationStore, approvalStore, imGateway, webWorkspaceStore, webProxy, scheduler,
     get directory() { return directory },
     signInSummary: async () => {
       const [tenant, bootstrapOpen] = await Promise.all([store.tenant(), auth.bootstrapOpen()])

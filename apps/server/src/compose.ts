@@ -106,12 +106,14 @@ export interface ComposeCapabilities {
   forceUpdates?: boolean
   pluginPolicies?: boolean
   cua?: boolean
+  cuaMode?: boolean
   knowledge?: boolean
   knowledgeWorkspace?: boolean
   skillBlobs?: boolean
   securityPolicy?: boolean
   telemetry?: boolean
   preferences?: boolean
+  schedulePolicy?: boolean
 }
 
 export interface ResolvedComposeCapabilities {
@@ -123,12 +125,14 @@ export interface ResolvedComposeCapabilities {
   readonly forceUpdates: boolean
   readonly pluginPolicies: boolean
   readonly cua: boolean
+  readonly cuaMode: boolean
   readonly knowledge: boolean
   readonly knowledgeWorkspace: boolean
   readonly skillBlobs: boolean
   readonly securityPolicy: boolean
   readonly telemetry: boolean
   readonly preferences: boolean
+  readonly schedulePolicy: boolean
 }
 
 export function resolveComposeCapabilities(protocol: number): ResolvedComposeCapabilities {
@@ -141,12 +145,14 @@ export function resolveComposeCapabilities(protocol: number): ResolvedComposeCap
     forceUpdates: protocol >= 7,
     pluginPolicies: protocol >= 8,
     cua: protocol >= 8,
+    cuaMode: protocol >= 16,
     knowledge: protocol >= 9,
     knowledgeWorkspace: protocol >= 12,
     skillBlobs: protocol >= 10,
     securityPolicy: protocol >= 11,
     telemetry: protocol >= 14,
     preferences: protocol >= 15,
+    schedulePolicy: protocol >= 16,
   }
 }
 
@@ -160,12 +166,14 @@ function normalizeComposeCapabilities(capabilities: ComposeCapabilities = {}): R
     forceUpdates: capabilities.forceUpdates !== false,
     pluginPolicies: capabilities.pluginPolicies !== false,
     cua: capabilities.cua !== false,
+    cuaMode: capabilities.cuaMode === true,
     knowledge: capabilities.knowledge === true,
     knowledgeWorkspace: capabilities.knowledgeWorkspace === true,
     skillBlobs: capabilities.skillBlobs === true,
     securityPolicy: capabilities.securityPolicy === true,
     telemetry: capabilities.telemetry === true,
     preferences: capabilities.preferences === true,
+    schedulePolicy: capabilities.schedulePolicy === true,
   }
 }
 
@@ -178,10 +186,13 @@ function capabilitiesCacheTag(caps: ResolvedComposeCapabilities): string {
     + (caps.forceUpdates ? 'u' : '-')
     + (caps.pluginPolicies ? 'p' : '-')
     + (caps.cua ? 'd' : '-')
+    + (caps.cuaMode ? 'M' : '-')
     + (caps.knowledge ? 'k' : '-')
     + (caps.knowledgeWorkspace ? 'w' : '-')
     + (caps.securityPolicy ? 's' : '-')
+    + (caps.telemetry ? 't' : '-')
     + (caps.preferences ? 'f' : '-')
+    + (caps.schedulePolicy ? 'S' : '-')
 }
 
 export interface CatalogSnapshot {
@@ -204,11 +215,13 @@ export interface ExpectedDeviceInput {
 
 export interface ComposeForRunOptions {
   readonly runId: string
+  readonly targetKind?: 'runner' | 'device'
+  readonly protocol?: number
   readonly allowedModels?: readonly string[] | null
   readonly defaultModel?: string | null
-  readonly allowedMcpIds?: readonly string[]
+  readonly allowedMcpIds?: readonly string[] | null
   readonly allowedSkillIds?: readonly string[] | null
-  readonly allowedKbSpaceIds?: readonly string[]
+  readonly allowedKbSpaceIds?: readonly string[] | null
   readonly securityProfile?: 'relaxed' | 'standard' | 'strict'
   readonly skillBlobs?: boolean
   readonly gatewayKey?: string
@@ -325,10 +338,12 @@ export function createComposer(
       forceUpdates: includeForceUpdates,
       pluginPolicies: includePluginPolicies,
       cua: includeCua,
+      cuaMode: includeCuaMode,
       knowledge: includeKnowledge,
       knowledgeWorkspace: includeKnowledgeWorkspace,
       securityPolicy: includeSecurityPolicy,
       preferences: includePreferences,
+      schedulePolicy: includeSchedulePolicy,
     } = caps
     const cacheVer = store.cacheVersion()
     const tenant = await store.tenant()
@@ -612,12 +627,27 @@ export function createComposer(
       // Sync CUA plugin disable when desktop-automation capability or both CUA tools are denied.
       const deniedCaps = mergedStateFields.tools?.denyCapabilities ?? []
       const deniedList = mergedStateFields.tools?.deny ?? []
-      if (
-        deniedCaps.includes('desktop-automation')
+      const forcedDisabled = deniedCaps.includes('desktop-automation')
         || (deniedList.includes('cua') && deniedList.includes('cua_run_code'))
-      ) {
-        mergedStateFields.cua = { disabled: true }
+      const effectiveDisabled = forcedDisabled
+        || mergedStateFields.cua?.disabled === true
+        || mergedStateFields.cua?.mode === 'disabled'
+      if (effectiveDisabled) {
+        mergedStateFields.cua = includeCuaMode
+          ? { disabled: true, mode: 'disabled' }
+          : { disabled: true }
+      } else if (mergedStateFields.cua !== undefined) {
+        if (includeCuaMode) {
+          const mode = mergedStateFields.cua.mode ?? 'enabled'
+          mergedStateFields.cua = { disabled: false, mode }
+        } else {
+          // Protocol < 16 clients reject unknown `cua.mode`; omit when CUA is not disabled.
+          delete mergedStateFields.cua
+        }
       }
+    }
+    if (!includeSchedulePolicy) {
+      delete mergedStateFields.schedule
     }
     const branding = includeBranding ? tenantBranding(tenant) : undefined
     let desiredPreferences: DesiredState['preferences']
@@ -797,6 +827,7 @@ export function createComposer(
     key: { created_at: number } | undefined,
     kbToken: { created_at: number; token_hash?: string } | undefined,
     skillToken: { created_at: number; token_hash?: string } | undefined,
+    deviceModeTag = '',
   ): string {
     const gatewayPart = !configuration.needsGatewayKey
       ? ''
@@ -813,14 +844,27 @@ export function createComposer(
       : skillToken !== undefined
         ? (skillToken.token_hash !== undefined && skillToken.token_hash !== '' ? skillToken.token_hash.slice(0, 16) : String(skillToken.created_at))
         : 'pending'
-    return sha256(configuration.fingerprint + '|' + gatewayPart + (kbPart === '' ? '' : '|' + kbPart) + (skillPart === '' ? '' : '|s:' + skillPart))
+    return sha256(configuration.fingerprint + '|' + gatewayPart + (kbPart === '' ? '' : '|' + kbPart) + (skillPart === '' ? '' : '|s:' + skillPart) + deviceModeTag)
   }
 
-  async function buildState(person: User, deviceId: string | undefined, capabilities: ComposeCapabilities = {}): Promise<{ state: DesiredState; configuration: Content; keyCreatedAt: number | undefined; kbToken: { created_at: number; token_hash?: string } | undefined; skillToken: { created_at: number; token_hash?: string } | undefined }> {
+  async function buildState(person: User, deviceId: string | undefined, capabilities: ComposeCapabilities = {}): Promise<{ state: DesiredState; configuration: Content; keyCreatedAt: number | undefined; kbToken: { created_at: number; token_hash?: string } | undefined; skillToken: { created_at: number; token_hash?: string } | undefined; deviceModeTag: string }> {
     const resolvedCaps = normalizeComposeCapabilities(capabilities)
     const configuration = await content(person, resolvedCaps)
     // A fresh object each time: the cached one must not pick up a device's key or bundle projection.
     const state: DesiredState = { ...configuration.state, issuedAt: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z') }
+    let deviceModeTag = ''
+    if (deviceId !== undefined && resolvedCaps.cuaMode) {
+      const devMeta = await store.db.get<{ device_kind: string | null; remote_dispatch_enabled: number | null }>(
+        'SELECT device_kind, remote_dispatch_enabled FROM devices WHERE tenant_id = $1 AND id = $2',
+        [store.tenantId, deviceId],
+      )
+      const isEverydayDesktopRemote = (devMeta?.device_kind ?? 'desktop') === 'desktop'
+        && Number(devMeta?.remote_dispatch_enabled ?? 0) === 1
+      if (isEverydayDesktopRemote && state.cua?.disabled !== true && state.cua?.mode !== 'disabled') {
+        state.cua = { disabled: false, mode: 'approval-required' }
+        deviceModeTag = '|d_cua:ar'
+      }
+    }
     if (resolvedCaps.skillBlobs && state.skills !== undefined) {
       state.skills = state.skills.map((skill) => {
         if (skill.files === undefined) return skill
@@ -858,7 +902,7 @@ export function createComposer(
         skillToken = { created_at: issued.createdAt, token_hash: issued.tokenHash }
       }
     }
-    return { state, configuration, keyCreatedAt, kbToken, skillToken }
+    return { state, configuration, keyCreatedAt, kbToken, skillToken, deviceModeTag }
   }
 
   async function compose(person: User, deviceId?: string, capabilities: ComposeCapabilities = {}): Promise<DesiredState> {
@@ -873,7 +917,7 @@ export function createComposer(
   return {
     compose,
     async signedFor(person, deviceId, capabilities) {
-      const { state, configuration, keyCreatedAt, kbToken, skillToken } = await buildState(person, deviceId, capabilities)
+      const { state, configuration, keyCreatedAt, kbToken, skillToken, deviceModeTag } = await buildState(person, deviceId, capabilities)
       const key = await store.signingKey()
       return {
         signed: signDocument(state, key.privateKey, key.record.keyId),
@@ -882,6 +926,7 @@ export function createComposer(
           keyCreatedAt === undefined ? undefined : { created_at: keyCreatedAt },
           kbToken,
           skillToken,
+          deviceModeTag,
         ),
       }
     },
@@ -955,9 +1000,10 @@ export function createComposer(
         }
       }
 
-      // 2. MCP intersection (default empty set).
-      const allowedMcpSet = new Set(options.allowedMcpIds ?? [])
-      const nextMcp = (cloned.mcp ?? []).filter(entry => allowedMcpSet.has(entry.name))
+      // 2. MCP intersection: `null` inherits personal subscriptions; omitted defaults to empty set for org jobs.
+      const nextMcp = options.allowedMcpIds === null
+        ? [...(cloned.mcp ?? [])]
+        : (cloned.mcp ?? []).filter(entry => new Set(options.allowedMcpIds ?? []).has(entry.name))
       if (nextMcp.length > 0) {
         cloned.mcp = nextMcp
       } else {
@@ -1004,11 +1050,12 @@ export function createComposer(
         Reflect.deleteProperty(cloned, 'skills')
       }
 
-      // 4. Knowledge space intersection (default empty set; omit block when empty).
-      const allowedKbSet = new Set(options.allowedKbSpaceIds ?? [])
+      // 4. Knowledge space intersection (`null` inherits personal subscriptions; omitted defaults to empty set).
       let allowedKbSpaceIds: string[] = []
-      if (cloned.knowledge !== undefined && allowedKbSet.size > 0) {
-        const keptSpaces = cloned.knowledge.spaces.filter(space => allowedKbSet.has(space.id))
+      if (cloned.knowledge !== undefined) {
+        const keptSpaces = options.allowedKbSpaceIds === null
+          ? cloned.knowledge.spaces
+          : cloned.knowledge.spaces.filter(space => new Set(options.allowedKbSpaceIds ?? []).has(space.id))
         if (keptSpaces.length > 0) {
           cloned.knowledge = { ...cloned.knowledge, spaces: keptSpaces }
           allowedKbSpaceIds = keptSpaces.map(space => space.id)
@@ -1082,11 +1129,25 @@ export function createComposer(
       const needsGatewayKey = gateway !== undefined && (gatewayModels.length > 0 || hasProxiedMcp)
       const needsKnowledgeToken = allowedKbSpaceIds.length > 0 && knowledgeStore !== undefined
 
-      // 7. Telemetry block (protocol >= 14). Strip v15 preferences for v14 Runner compatibility.
+      // 7. Telemetry block & protocol-aware fields. Device nodes on v16 keep cua.mode and use /v1/device/runs/:id/events.
+      const isDeviceRun = options.targetKind === 'device'
+      const effectiveProto = options.protocol ?? (isDeviceRun ? PROTOCOL_VERSION : 14)
       Reflect.deleteProperty(cloned, 'preferences')
+      if (!isDeviceRun || effectiveProto < 16) {
+        Reflect.deleteProperty(cloned, 'schedule')
+        if (cloned.cua !== undefined && cloned.cua.mode !== undefined) {
+          cloned.cua = cloned.cua.disabled === true || cloned.cua.mode === 'disabled'
+            ? { disabled: true }
+            : undefined
+          if (cloned.cua === undefined) Reflect.deleteProperty(cloned, 'cua')
+        }
+      }
+      const eventsPath = isDeviceRun
+        ? '/v1/device/runs/' + encodeURIComponent(options.runId) + '/events'
+        : '/v1/runner/runs/' + encodeURIComponent(options.runId) + '/events'
       cloned.telemetry = {
         enabled: true,
-        endpoint: publicBase + '/v1/runner/runs/' + encodeURIComponent(options.runId) + '/events',
+        endpoint: publicBase + eventsPath,
         batchSize: 50,
         flushIntervalMs: 5000,
         uploadArtifacts: true,

@@ -26,6 +26,9 @@ export interface ClientSettings {
   networkProxyUrl?: string
   pluginRegistryMode?: DesktopPluginRegistryMode
   pluginRegistryUrl?: string
+  computerNodeMode?: boolean
+  allowRemoteDispatch?: boolean
+  emergencyStopShortcut?: string
 }
 
 export function shouldShowOnboarding(options: {
@@ -68,6 +71,12 @@ function sanitizeClientSettings(raw: Partial<ClientSettings>): ClientSettings {
   if (raw.pluginRegistryMode !== undefined) next.pluginRegistryMode = normalizePluginRegistryMode(raw.pluginRegistryMode)
   const registryUrl = normalizePluginRegistryUrl(raw.pluginRegistryUrl)
   if (registryUrl !== undefined) next.pluginRegistryUrl = registryUrl
+  if (typeof raw.computerNodeMode === 'boolean') next.computerNodeMode = raw.computerNodeMode
+  if (typeof raw.allowRemoteDispatch === 'boolean') next.allowRemoteDispatch = raw.allowRemoteDispatch
+  if (typeof raw.emergencyStopShortcut === 'string') {
+    const trimmed = raw.emergencyStopShortcut.trim()
+    if (trimmed !== '' && trimmed.length <= 64) next.emergencyStopShortcut = trimmed
+  }
   return next
 }
 

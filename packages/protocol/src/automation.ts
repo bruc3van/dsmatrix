@@ -266,12 +266,17 @@ export interface PersonalScheduleSyncResponse {
   disableExternalIds: string[]
 }
 
+export const WEB_WORKSPACE_KINDS = ['web', 'virtual_desktop'] as const
+export type WebWorkspaceKind = typeof WEB_WORKSPACE_KINDS[number]
+
 export interface WebWorkspaceRecord {
   id: string
   userId: string
   userName?: string
   userEmail?: string | null
   deviceId: string | null
+  workspaceKind?: WebWorkspaceKind
+  vncAvailable?: boolean
   status: WebWorkspaceStatus
   volumeRef: string
   diskQuotaBytes: number
@@ -286,6 +291,7 @@ export interface WebWorkspaceRecord {
 export interface WebWorkspaceListResponse {
   workspaces: WebWorkspaceRecord[]
   orchestratorConfigured: boolean
+  virtualDesktopConfigured?: boolean
 }
 
 export interface WebWorkspaceStatusResponse {
@@ -294,4 +300,116 @@ export interface WebWorkspaceStatusResponse {
   ready: boolean
   appUrl: string
   updatedAt: string
+}
+
+export const APPROVAL_REQUEST_KINDS = ['tool_approval', 'user_question', 'desktop_takeover'] as const
+export type ApprovalRequestKind = typeof APPROVAL_REQUEST_KINDS[number]
+
+export const APPROVAL_REQUEST_STATUSES = [
+  'pending',
+  'approved',
+  'denied',
+  'answered',
+  'expired',
+  'cancelled',
+] as const
+export type ApprovalRequestStatus = typeof APPROVAL_REQUEST_STATUSES[number]
+
+export const IM_PROVIDERS = ['feishu', 'dingtalk', 'wecom'] as const
+export type ImProvider = typeof IM_PROVIDERS[number]
+
+export const IM_BINDING_TARGET_KINDS = ['web_workspace', 'computer_node', 'service_job'] as const
+export type ImBindingTargetKind = typeof IM_BINDING_TARGET_KINDS[number]
+
+export interface ApprovalRequestRecord {
+  id: string
+  runId: string | null
+  userId: string
+  userName?: string
+  approverUserId: string | null
+  approverName?: string | null
+  deviceId: string | null
+  deviceKind?: DeviceKind | null
+  runnerId: string | null
+  kind: ApprovalRequestKind
+  toolName: string | null
+  reason: string
+  payload: Record<string, unknown>
+  screenshotSha256: string | null
+  status: ApprovalRequestStatus
+  decision: Record<string, unknown> | null
+  decidedBy: string | null
+  decidedByName?: string | null
+  vncAvailable?: boolean
+  vncPath?: string | null
+  canDecide?: boolean
+  canOpenVnc?: boolean
+  createdAt: string
+  expiresAt: string
+  decidedAt: string | null
+}
+
+export interface CreateApprovalRequestInput {
+  runId?: string | null
+  approverUserId?: string | null
+  deviceId?: string | null
+  runnerId?: string | null
+  kind: ApprovalRequestKind
+  toolName?: string | null
+  reason: string
+  payload?: Record<string, unknown>
+  screenshotSha256?: string | null
+  timeoutSeconds?: number
+}
+
+export interface DecideApprovalRequestInput {
+  action: 'approve' | 'deny' | 'answer' | 'resume' | 'cancel'
+  note?: string
+  answers?: Array<{ id: string; selected: string[]; custom?: string }>
+}
+
+export interface ImChannelBindingRecord {
+  id: string
+  provider: ImProvider
+  externalChatId: string
+  externalUserId: string | null
+  targetKind: ImBindingTargetKind
+  targetUserId: string
+  targetUserName?: string
+  targetDeviceId: string | null
+  targetDeviceName?: string | null
+  targetJobId: string | null
+  targetJobName?: string | null
+  enabled: boolean
+  createdBy: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface ComputerNodeRecord {
+  deviceId: string
+  hostname: string
+  platform: string
+  arch: string
+  deviceKind: DeviceKind
+  workspaceId: string | null
+  workspaceKind: WebWorkspaceKind | null
+  workspaceStatus: WebWorkspaceStatus | null
+  vncAvailable: boolean
+  remoteDispatchEnabled: boolean
+  online: boolean
+  lastSeenAt: string
+}
+
+export interface CreateMemberRunRequest {
+  targetDeviceId: string
+  prompt: string
+  dshSessionId?: string
+  timeoutSeconds?: number
+  permissionMode?: TaskRunPermissionMode
+}
+
+export interface DeviceRunPollResponse {
+  run: RunnerLeasedRun | null
+  pollIntervalMs?: number
 }

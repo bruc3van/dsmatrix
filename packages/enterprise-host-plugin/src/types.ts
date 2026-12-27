@@ -55,10 +55,96 @@ export interface EnterpriseHostScheduleSyncConfig {
   periodicSyncMs?: number
 }
 
+export interface EnterpriseHostRemoteApprovalConfig {
+  enabled?: boolean
+  cuaMode?: 'disabled' | 'approval-required' | 'enabled'
+  requiredApprovalMcpServers?: string[]
+  runId?: string
+  deviceId?: string
+  bridgeSocket?: string
+  bridgeToken?: string
+  timeoutMs?: number
+  pollWaitMs?: number
+  timedForegroundMs?: number
+  captureScreenshot?: () => Promise<Buffer | undefined>
+}
+
 export interface EnterpriseHostPluginConfig {
   auth?: EnterpriseHostAuthConfig
   telemetry?: EnterpriseHostTelemetryConfig
   scheduleSync?: EnterpriseHostScheduleSyncConfig
+  remoteApproval?: EnterpriseHostRemoteApprovalConfig
+}
+
+export type ApprovalOutcomeLike = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'
+
+export interface ApprovalRequestEventLike {
+  readonly agent?: unknown
+  readonly toolName: string
+  readonly callId?: string
+  readonly reason?: string
+  readonly displayReason?: Readonly<Record<string, string>>
+  readonly signal?: AbortSignal
+}
+
+export interface PreToolDecisionLike {
+  readonly kind: 'allow' | 'deny' | 'cancel' | 'ask'
+  readonly reason?: string
+  readonly displayReason?: { readonly en: string; readonly [locale: string]: string }
+  readonly info?: { readonly name: string; readonly code: string; readonly reason?: string }
+}
+
+export interface ToolExecutionLike {
+  readonly name: string
+  readonly callId?: string
+  readonly arguments?: unknown
+  readonly signal?: AbortSignal
+  readonly agent?: unknown
+}
+
+export interface UserQuestionItemLike {
+  readonly id: string
+  readonly question: string
+  readonly detail?: string
+  readonly header?: string
+  readonly options?: ReadonlyArray<{ readonly label: string; readonly description?: string }>
+  readonly multiSelect?: boolean
+  readonly intent?:
+    | { readonly kind: 'plan-review'; readonly approve: string; readonly callId?: string }
+    | { readonly kind: 'approval'; readonly approve: string; readonly reject: string }
+}
+
+export interface UserQuestionRequestEventLike {
+  readonly questions: readonly UserQuestionItemLike[]
+  readonly agent?: unknown
+  readonly signal?: AbortSignal
+  readonly wait?: { readonly callId: string; readonly timed?: boolean }
+}
+
+export interface UserQuestionAnswerLike {
+  readonly answers: Array<{
+    readonly id: string
+    readonly selected: string[]
+    readonly custom?: string
+  }>
+}
+
+export interface UserQuestionsServiceLike {
+  answer(agent: unknown, callId: string, answer: UserQuestionAnswerLike): boolean
+}
+
+export interface ToolsServiceLike {
+  register(definition: Record<string, unknown>): () => void
+}
+
+export interface SystemPromptServiceLike {
+  context(entry: {
+    readonly name: string
+    readonly order: number
+    readonly text: string | ((context: unknown) => string)
+    readonly interpolate?: boolean
+    readonly required?: boolean
+  }): () => void
 }
 
 export interface PeerScopeLike {
@@ -129,7 +215,7 @@ export interface ScheduleServiceLike {
 
 export interface HostContextLike {
   get?(name: string): unknown
-  on?(event: string, listener: (...args: unknown[]) => unknown): () => void
+  on?(event: string, listener: (...args: unknown[]) => unknown, options?: { prepend?: boolean; global?: boolean }): () => void
   effect?(fn: () => void | (() => void | Promise<void>), label?: string): () => void
   inject?(services: readonly string[], callback: (child: HostContextLike) => void | (() => void | Promise<void>)): unknown
   waterfall?(event: string, value: unknown, next?: () => unknown): unknown

@@ -11,6 +11,7 @@ import { PinIcon, type UseWorkbenchHook } from '../icons.tsx'
 import type { CompanyMcpItem, CompanyPluginItemView, CompanySkillItem, DesktopBridge, TranslateFn, WorkbenchKnowledgeActions } from '../types.ts'
 import { CapabilitiesTab } from './CapabilitiesTab.tsx'
 import { EnterpriseClientSettingsTab, PersonalDesktopPage, WorkbenchFooter } from './DesktopSettingsTab.tsx'
+import { ExecutionApprovalsTab } from './ExecutionApprovalsTab.tsx'
 import { KnowledgeTab } from './KnowledgeTab.tsx'
 import { OverviewTab } from './OverviewTab.tsx'
 import { isPluginActionRequired } from './PluginsTab.tsx'
@@ -117,6 +118,7 @@ export function WorkbenchPage({
   const chinese = isChinese()
   const [busyAction, setBusyAction] = useState<'sync' | 'use-personal' | 'sign-out' | 'sign-out-confirmed' | null>(null)
   const [banner, setBanner] = useState<{ text: string; isError: boolean } | null>(null)
+  const [execSyncEpoch, setExecSyncEpoch] = useState<number>(0)
   const mountedRef = useRef(true)
   const syncTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(() => {
@@ -212,6 +214,7 @@ export function WorkbenchPage({
           return
         }
         setBanner({ text: t('wb.syncDone'), isError: false })
+        setExecSyncEpoch((n) => n + 1)
         return
       }
       const result = await onEnterpriseAction(action)
@@ -297,14 +300,16 @@ export function WorkbenchPage({
     )
   }
 
-  const activeEnterpriseTab: 'overview' | 'capabilities' | 'knowledge' | 'client' =
+  const activeEnterpriseTab: 'overview' | 'capabilities' | 'knowledge' | 'execution' | 'client' =
     activeTab === 'capabilities' || activeTab === 'skills' || activeTab === 'mcps' || activeTab === 'plugins'
       ? 'capabilities'
       : activeTab === 'knowledge' && ent.mode === 'server'
         ? 'knowledge'
-        : activeTab === 'client' || isSettingsSectionTab(activeTab)
-          ? 'client'
-          : 'overview'
+        : activeTab === 'execution' && ent.mode === 'server'
+          ? 'execution'
+          : activeTab === 'client' || isSettingsSectionTab(activeTab)
+            ? 'client'
+            : 'overview'
 
   const effectiveCapabilitiesSubTab: CapabilitiesSubTab =
     activeTab === 'skills' || activeTab === 'mcps' || activeTab === 'plugins'
@@ -343,11 +348,14 @@ export function WorkbenchPage({
   const capabilitiesLoaded = skillsLoaded || mcpsLoaded || pluginsLoaded
   const capabilitiesCount = (skillsLoaded ? skills.length : 0) + (mcpsLoaded ? mcps.length : 0) + (pluginsLoaded ? pluginsList.length : 0)
 
-  const tabs: Array<{ id: 'overview' | 'capabilities' | 'knowledge' | 'client'; label: string; count?: number; attention?: boolean }> = [
+  const tabs: Array<{ id: 'overview' | 'capabilities' | 'knowledge' | 'execution' | 'client'; label: string; count?: number; attention?: boolean }> = [
     { id: 'overview', label: t('wb.tab.overview') },
     { id: 'capabilities', label: t('wb.tab.capabilities'), count: capabilitiesLoaded ? capabilitiesCount : undefined, attention: capabilitiesAttention },
     ...(ent.mode === 'server'
-      ? [{ id: 'knowledge' as const, label: t('wb.tab.knowledge'), count: knowledgeAvailable ? knowledgeSpaces.length : undefined }]
+      ? [
+          { id: 'knowledge' as const, label: t('wb.tab.knowledge'), count: knowledgeAvailable ? knowledgeSpaces.length : undefined },
+          { id: 'execution' as const, label: t('wb.tab.execution') },
+        ]
       : []),
     { id: 'client', label: t('wb.tab.client'), attention: runtimeAttention },
   ]
@@ -491,6 +499,16 @@ export function WorkbenchPage({
                 actions={knowledgeActions}
                 onRefreshEnterprise={handleRefreshEnterprise}
                 t={t}
+              />
+            )}
+            {activeEnterpriseTab === 'execution' && ent.mode === 'server' && (
+              <ExecutionApprovalsTab
+                status={status}
+                sessionsCatalog={sessionsCatalog}
+                syncEpoch={execSyncEpoch}
+                t={t}
+                bridge={bridge}
+                onRefreshStatus={onRefreshStatus}
               />
             )}
             {activeEnterpriseTab === 'client' && (

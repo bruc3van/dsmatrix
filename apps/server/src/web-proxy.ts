@@ -6,12 +6,13 @@
  * @module @dsmatrix/server/web-proxy
  */
 
-import { createHmac } from 'node:crypto'
+import { createHmac, timingSafeEqual } from 'node:crypto'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import net from 'node:net'
 import type { Duplex } from 'node:stream'
 import type { OrchestratorClient } from '@dsmatrix/orchestrator/client'
 import { WEB_TICKET_HEADER } from '@dsmatrix/protocol'
+import type { ApprovalActor, ApprovalStore } from './approval-store.ts'
 import type { Auth } from './auth.ts'
 import type { ServerConfig } from './config.ts'
 import { cookies, redirect, sendJson } from './http.ts'
@@ -46,6 +47,91 @@ export interface WorkspaceTicketPayload {
   sessionId: string
   iat: number
   exp: number
+}
+
+export const VNC_TICKET_HEADER = 'x-dsmatrix-vnc-ticket'
+
+export interface VncLaunchTicketPayload {
+  v: 1
+  tenantId: string
+  userId: string
+  deviceId: string
+  approvalId: string
+  iat: number
+  exp: number
+}
+
+export interface UpstreamVncTicketPayload {
+  v: 1
+  tenantId: string
+  workspaceId: string
+  approvalId: string
+  iat: number
+  exp: number
+}
+
+export function deriveVncLaunchTicketSecret(serverSecret: string): string {
+  return createHmac('sha256', serverSecret)
+    .update('dsmatrix:vnc-launch-ticket')
+    .digest('hex')
+}
+
+export function signVncLaunchTicket(serverSecret: string, payload: VncLaunchTicketPayload): string {
+  const secret = deriveVncLaunchTicketSecret(serverSecret)
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')
+  const sig = createHmac('sha256', secret).update(encoded).digest('base64url')
+  return `${encoded}.${sig}`
+}
+
+export function verifyVncLaunchTicket(
+  serverSecret: string,
+  token: string,
+  now = Date.now(),
+): VncLaunchTicketPayload | undefined {
+  const dot = token.indexOf('.')
+  if (dot <= 0 || dot >= token.length - 1) return undefined
+  const encoded = token.slice(0, dot)
+  const sig = token.slice(dot + 1)
+  const secret = deriveVncLaunchTicketSecret(serverSecret)
+  const expected = createHmac('sha256', secret).update(encoded).digest('base64url')
+  const a = Buffer.from(sig, 'utf8')
+  const b = Buffer.from(expected, 'utf8')
+  if (a.byteLength !== b.byteLength || !timingSafeEqual(a, b)) return undefined
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'))
+  } catch {
+    return undefined
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  const rec = parsed as Record<string, unknown>
+  if (rec['v'] !== 1) return undefined
+  if (
+    typeof rec['tenantId'] !== 'string'
+    || typeof rec['userId'] !== 'string'
+    || typeof rec['deviceId'] !== 'string'
+    || typeof rec['approvalId'] !== 'string'
+    || typeof rec['iat'] !== 'number'
+    || typeof rec['exp'] !== 'number'
+  ) {
+    return undefined
+  }
+  if (rec['exp'] <= now) return undefined
+  return {
+    v: 1,
+    tenantId: rec['tenantId'],
+    userId: rec['userId'],
+    deviceId: rec['deviceId'],
+    approvalId: rec['approvalId'],
+    iat: rec['iat'],
+    exp: rec['exp'],
+  }
+}
+
+export function signUpstreamVncTicket(secret: string, payload: UpstreamVncTicketPayload): string {
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')
+  const sig = createHmac('sha256', secret).update(encoded).digest('base64url')
+  return `${encoded}.${sig}`
 }
 
 export function deriveWorkspaceTicketSecret(serverSecret: string, workspaceId: string): string {
@@ -131,8 +217,11 @@ interface ActiveTunnel {
   readonly sessionId: string
   readonly userId: string
   readonly workspaceId: string
+  readonly approvalId?: string
+  readonly kind?: 'app' | 'vnc'
   readonly clientSocket: Duplex
-  readonly upstreamSocket: Duplex
+  upstreamSocket: Duplex | null
+  readonly onDestroyed?: () => void
 }
 
 export interface WebProxyDeps {
@@ -140,10 +229,14 @@ export interface WebProxyDeps {
   store: Store
   auth: Auth
   workspaceStore: WebWorkspaceStore
+  approvalStore?: ApprovalStore
   orchestrator?: OrchestratorClient
   ensureWorkspaceDevice?: (userId: string, workspaceId: string) => Promise<string>
   issueWorkspaceBootstrapToken?: (userId: string, workspaceId: string) => Promise<string>
-  onBroadcastRevocation?: (info: { sessionId?: string; userId?: string; workspaceId?: string }) => void
+  onBroadcastRevocation?: (info: { sessionId?: string; userId?: string; workspaceId?: string; approvalId?: string }) => void
+  resolveAdminActor?: (req: IncomingMessage) => Promise<{ actor: ApprovalActor; sessionId: string } | undefined>
+  resolvePersonActor?: (person: User) => Promise<ApprovalActor>
+  getRunTriggeredBy?: (runId: string) => Promise<string | null>
 }
 
 export function createWebProxy(deps: WebProxyDeps) {
@@ -240,8 +333,14 @@ export function createWebProxy(deps: WebProxyDeps) {
       })
       const ticketSecret = deriveWorkspaceTicketSecret(config.secret, workspace.id)
       const orchCfg = config.orchestrator
-      const image = orchCfg?.webImage ?? 'dsmatrix-web:latest'
-      const cpus = orchCfg?.defaultCpus ?? 2
+      const isVirtualDesktop = workspace.workspace_kind === 'virtual_desktop'
+      const image = isVirtualDesktop
+        ? (orchCfg?.virtualDesktopImage ?? orchCfg?.webImage ?? 'dsmatrix-virtual-desktop:latest')
+        : (orchCfg?.webImage ?? 'dsmatrix-web:latest')
+      const cpus = isVirtualDesktop ? (orchCfg?.virtualDesktopCpus ?? 2) : (orchCfg?.defaultCpus ?? 2)
+      const memBytes = isVirtualDesktop
+        ? Math.max(Number(workspace.memory_limit_bytes), orchCfg?.virtualDesktopMemoryBytes ?? 4 * 1024 * 1024 * 1024)
+        : Number(workspace.memory_limit_bytes)
       const pubUrl = getPublicUrl()
       const internalServerUrl = orchCfg?.internalServerUrl ?? pubUrl.origin
       try {
@@ -252,9 +351,10 @@ export function createWebProxy(deps: WebProxyDeps) {
           volumeRef: workspace.volume_ref,
           image,
           cpus,
-          memoryLimitBytes: Number(workspace.memory_limit_bytes),
+          memoryLimitBytes: memBytes,
           diskQuotaBytes: Number(workspace.disk_quota_bytes),
           pidsLimit: 256,
+          ...(isVirtualDesktop ? { enableVnc: true, vncPort: 6080, shmSizeBytes: 512 * 1024 * 1024 } : {}),
           publicUrl: `${pubUrl.origin}/app/${encodeURIComponent(workspace.id)}/`,
           trustedHost: pubUrl.host.toLowerCase(),
           env: {
@@ -263,6 +363,7 @@ export function createWebProxy(deps: WebProxyDeps) {
             DSMATRIX_USER_ID: workspace.user_id,
             DSMATRIX_WORKSPACE_ID: workspace.id,
             DSMATRIX_WEB_TICKET_SECRET: ticketSecret,
+            ...(isVirtualDesktop ? { DSMATRIX_VIRTUAL_DESKTOP: '1', DSMATRIX_VNC_PORT: '6080' } : {}),
             ...(deviceId !== null ? { DSMATRIX_DEVICE_ID: deviceId } : {}),
             ...(bootstrapToken !== undefined ? { DSMATRIX_WEB_BOOTSTRAP_TOKEN: bootstrapToken } : {}),
           },
@@ -271,12 +372,13 @@ export function createWebProxy(deps: WebProxyDeps) {
         return await workspaceStore.updateWorkspace(workspace.id, {
           status: runtime.status,
           internalEndpoint: runtime.internalEndpoint ?? null,
+          ...(runtime.vncInternalEndpoint !== undefined ? { vncInternalEndpoint: runtime.vncInternalEndpoint } : {}),
           startedAt: runtime.startedAt ?? now,
           lastActiveAt: now,
           expectedStatus: 'starting',
         }, now)
       } catch (err) {
-        await workspaceStore.updateWorkspace(workspace.id, { status: 'error', expectedStatus: 'starting' })
+        await workspaceStore.updateWorkspace(workspace.id, { status: 'error', internalEndpoint: null, vncInternalEndpoint: null, expectedStatus: 'starting' })
         throw err
       }
     })().finally(() => {
@@ -299,6 +401,7 @@ export function createWebProxy(deps: WebProxyDeps) {
     return workspaceStore.updateWorkspace(workspace.id, {
       status: 'sleeping',
       internalEndpoint: null,
+      vncInternalEndpoint: null,
       stoppedAt: Date.now(),
     })
   }
@@ -325,9 +428,23 @@ export function createWebProxy(deps: WebProxyDeps) {
   }
 
   function destroyTunnel(tunnel: ActiveTunnel): void {
-    activeTunnels.delete(tunnel)
+    const existed = activeTunnels.delete(tunnel)
     if (!tunnel.clientSocket.destroyed) tunnel.clientSocket.destroy()
-    if (!tunnel.upstreamSocket.destroyed) tunnel.upstreamSocket.destroy()
+    if (tunnel.upstreamSocket !== null && !tunnel.upstreamSocket.destroyed) tunnel.upstreamSocket.destroy()
+    if (existed && tunnel.onDestroyed !== undefined) {
+      tunnel.onDestroyed()
+    }
+  }
+
+  function closeTakeoverVnc(approvalId: string): number {
+    let closed = 0
+    for (const tunnel of [...activeTunnels]) {
+      if (tunnel.kind === 'vnc' && tunnel.approvalId === approvalId) {
+        destroyTunnel(tunnel)
+        closed += 1
+      }
+    }
+    return closed
   }
 
   function revokeSession(sessionId: string): void {
@@ -793,6 +910,299 @@ export function createWebProxy(deps: WebProxyDeps) {
     })
   }
 
+  async function handleVncUpgrade(req: IncomingMessage, clientSocket: Duplex, head: Buffer): Promise<void> {
+    clientSocket.pause()
+    clientSocket.on('error', () => {
+      if (!clientSocket.destroyed) clientSocket.destroy()
+    })
+    const rejectUpgrade = (status: number, reason: string): void => {
+      if (!clientSocket.destroyed) {
+        clientSocket.write(`HTTP/1.1 ${String(status)} ${reason}\r\nConnection: close\r\n\r\n`)
+        clientSocket.destroy()
+      }
+    }
+    const upgradeHeader = String(req.headers['upgrade'] ?? '').trim().toLowerCase()
+    if (upgradeHeader !== 'websocket') {
+      rejectUpgrade(400, 'Bad Request')
+      return
+    }
+    const pubUrl = getPublicUrl()
+    if (isInvalidHost(req, pubUrl)) {
+      rejectUpgrade(400, 'Bad Request')
+      return
+    }
+    if (isCrossOriginRequest(req, pubUrl)) {
+      rejectUpgrade(403, 'Forbidden')
+      return
+    }
+    const rawReqUrl = req.url ?? '/'
+    if (!rawReqUrl.startsWith('/') || rawReqUrl.startsWith('//')) {
+      rejectUpgrade(400, 'Bad Request')
+      return
+    }
+    let url: URL
+    try {
+      url = new URL(rawReqUrl, pubUrl.origin)
+    } catch {
+      rejectUpgrade(400, 'Bad Request')
+      return
+    }
+    const match = /^\/v1\/computer-nodes\/([^/]+)\/vnc$/u.exec(url.pathname)
+    if (match === null || match[1] === undefined) {
+      rejectUpgrade(404, 'Not Found')
+      return
+    }
+    let nodeId: string
+    try {
+      nodeId = decodeURIComponent(match[1])
+    } catch {
+      rejectUpgrade(400, 'Bad Request')
+      return
+    }
+    const approvalStore = deps.approvalStore
+    if (approvalStore === undefined) {
+      rejectUpgrade(503, 'Service Unavailable')
+      return
+    }
+    // Authenticate via web session, admin console session, or short-lived HMAC launch ticket.
+    let actor: ApprovalActor | undefined
+    let sessionId = ''
+    const requestedApprovalId = url.searchParams.get('approvalId') ?? undefined
+    const ticketParam = url.searchParams.get('ticket') ?? ''
+    if (ticketParam !== '') {
+      const verifiedTicket = verifyVncLaunchTicket(config.secret, ticketParam)
+      if (
+        verifiedTicket !== undefined
+        && verifiedTicket.tenantId === store.tenantId
+        && (requestedApprovalId === undefined || verifiedTicket.approvalId === requestedApprovalId)
+      ) {
+        const ticketPerson = await store.user(verifiedTicket.userId)
+        if (ticketPerson !== undefined && ticketPerson.status === 'active') {
+          actor = deps.resolvePersonActor !== undefined
+            ? await deps.resolvePersonActor(ticketPerson)
+            : { userId: ticketPerson.id, isAuditor: ticketPerson.role === 'auditor' }
+          sessionId = `vnc-ticket:${verifiedTicket.approvalId}:${ticketPerson.id}`
+        }
+      }
+    }
+    if (actor === undefined) {
+      const webToken = cookies(req)[WEB_COOKIE]
+      if (webToken !== undefined && webToken !== '') {
+        const sessionCheck = await auth.authenticateWeb(webToken, { touch: true })
+        if (sessionCheck.status === 'ok') {
+          const { person } = sessionCheck
+          sessionId = sessionCheck.sessionId
+          actor = deps.resolvePersonActor !== undefined
+            ? await deps.resolvePersonActor(person)
+            : { userId: person.id, isAuditor: person.role === 'auditor' }
+        }
+      }
+    }
+    if (actor === undefined && deps.resolveAdminActor !== undefined) {
+      const resolvedAdmin = await deps.resolveAdminActor(req)
+      if (resolvedAdmin !== undefined) {
+        actor = resolvedAdmin.actor
+        sessionId = resolvedAdmin.sessionId
+      }
+    }
+    if (clientSocket.destroyed) return
+    if (actor === undefined) {
+      rejectUpgrade(401, 'Unauthorized')
+      return
+    }
+    if (actor.isAuditor === true) {
+      rejectUpgrade(403, 'Forbidden')
+      return
+    }
+    const workspace = await workspaceStore.getWorkspaceByDevice(nodeId) ?? await workspaceStore.getWorkspace(nodeId)
+    if (clientSocket.destroyed) return
+    if (
+      workspace === undefined
+      || workspace.workspace_kind !== 'virtual_desktop'
+      || workspace.status !== 'running'
+      || workspace.device_id === null
+      || workspace.vnc_internal_endpoint === null
+      || workspace.vnc_internal_endpoint === undefined
+      || workspace.vnc_internal_endpoint === ''
+    ) {
+      rejectUpgrade(403, 'Forbidden')
+      return
+    }
+    const targetDeviceId = workspace.device_id
+    const approval = await approvalStore.findActiveTakeoverForDevice(targetDeviceId, requestedApprovalId)
+    if (clientSocket.destroyed) return
+    if (
+      approval === undefined
+      || approval.user_id !== workspace.user_id
+      || approval.device_id !== workspace.device_id
+    ) {
+      rejectUpgrade(403, 'Forbidden')
+      return
+    }
+    const runTriggeredBy = approval.run_id !== null && deps.getRunTriggeredBy !== undefined
+      ? await deps.getRunTriggeredBy(approval.run_id)
+      : null
+    if (clientSocket.destroyed) return
+    if (!approvalStore.canAccessTakeoverVnc(approval, runTriggeredBy, actor)) {
+      rejectUpgrade(403, 'Forbidden')
+      return
+    }
+    let vncUrl: URL
+    try {
+      vncUrl = new URL(workspace.vnc_internal_endpoint)
+    } catch {
+      rejectUpgrade(502, 'Bad Gateway')
+      return
+    }
+    const vncPort = Number(vncUrl.port || (vncUrl.protocol === 'https:' ? 443 : 80))
+    let auditDisconnected = false
+    let connected = false
+    const recordDisconnect = (reason: string): void => {
+      if (!connected || auditDisconnected) return
+      auditDisconnected = true
+      void store.audit({
+        actorType: actor.isAdmin ? 'admin' : 'user',
+        actorId: actor.userId,
+        action: 'takeover.vnc_disconnected',
+        target: approval.id,
+        detail: { workspaceId: workspace.id, deviceId: targetDeviceId, runId: approval.run_id ?? '', reason },
+      }).catch(() => undefined)
+    }
+    const tunnel: ActiveTunnel = {
+      sessionId,
+      userId: actor.userId,
+      workspaceId: workspace.id,
+      approvalId: approval.id,
+      kind: 'vnc',
+      clientSocket,
+      upstreamSocket: null,
+      onDestroyed: () => recordDisconnect('closed_or_revoked'),
+    }
+    activeTunnels.add(tunnel)
+
+    // Re-check approval state after registering the tunnel to close the TOCTOU window,
+    // before opening the upstream TCP socket so 'connect'/'error' listeners attach synchronously.
+    const rechecked = await approvalStore.findActiveTakeoverForDevice(targetDeviceId, approval.id)
+    if (rechecked === undefined || clientSocket.destroyed || !activeTunnels.has(tunnel)) {
+      activeTunnels.delete(tunnel)
+      rejectUpgrade(403, 'Forbidden')
+      return
+    }
+
+    const upstreamSocket = net.connect(vncPort, vncUrl.hostname)
+    tunnel.upstreamSocket = upstreamSocket
+
+    const remainingMs = Math.max(100, Number(approval.expires_at) - Date.now())
+    const expireTimer = setTimeout(() => {
+      recordDisconnect('expired')
+      destroyTunnel(tunnel)
+    }, remainingMs)
+    expireTimer.unref()
+
+    let handshakeDone = false
+    const handshakeTimer = setTimeout(() => {
+      if (!handshakeDone) {
+        clearTimeout(expireTimer)
+        destroyTunnel(tunnel)
+      }
+    }, UPGRADE_TIMEOUT_MS)
+    handshakeTimer.unref()
+
+    const cleanup = (): void => {
+      clearTimeout(handshakeTimer)
+      clearTimeout(expireTimer)
+      destroyTunnel(tunnel)
+    }
+    clientSocket.once('close', cleanup)
+    upstreamSocket.once('close', cleanup)
+    upstreamSocket.once('error', cleanup)
+
+    const nowMs = Date.now()
+    const upstreamVncTicket = signUpstreamVncTicket(
+      deriveWorkspaceTicketSecret(config.secret, workspace.id),
+      {
+        v: 1,
+        tenantId: store.tenantId,
+        workspaceId: workspace.id,
+        approvalId: approval.id,
+        iat: nowMs,
+        exp: Math.min(Number(approval.expires_at), nowMs + Math.max(ticketTtlMs, 60_000)),
+      },
+    )
+    const headerLines = [
+      `GET / HTTP/1.1`,
+      `Host: ${vncUrl.host}`,
+      `${VNC_TICKET_HEADER}: ${upstreamVncTicket}`,
+    ]
+    for (const key of ['upgrade', 'connection', 'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-protocol']) {
+      const val = req.headers[key]
+      if (typeof val === 'string' && val !== '') headerLines.push(`${key}: ${val}`)
+    }
+    headerLines.push('', '')
+
+    upstreamSocket.once('connect', () => {
+      if (clientSocket.destroyed) {
+        cleanup()
+        return
+      }
+      upstreamSocket.write(headerLines.join('\r\n'))
+      if (head.byteLength > 0) upstreamSocket.write(head)
+
+      let headBuf = Buffer.alloc(0)
+      const onData = (chunk: Buffer): void => {
+        headBuf = Buffer.concat([headBuf, chunk])
+        const sepIdx = headBuf.indexOf('\r\n\r\n')
+        if (sepIdx < 0) {
+          if (headBuf.byteLength > MAX_UPGRADE_HEAD_BYTES) cleanup()
+          return
+        }
+        if (sepIdx > MAX_UPGRADE_HEAD_BYTES) {
+          cleanup()
+          return
+        }
+        upstreamSocket.off('data', onData)
+        upstreamSocket.pause()
+        handshakeDone = true
+        clearTimeout(handshakeTimer)
+        const rawHead = headBuf.subarray(0, sepIdx).toString('latin1')
+        const remainder = headBuf.subarray(sepIdx + 4)
+        const statusLine = rawHead.split('\r\n')[0] ?? ''
+        if (!/^HTTP\/1\.1\s+101(?:\s|$)/iu.test(statusLine)) {
+          activeTunnels.delete(tunnel)
+          clearTimeout(expireTimer)
+          clientSocket.write(rawHead + '\r\n\r\n')
+          if (remainder.byteLength > 0) clientSocket.write(remainder)
+          clientSocket.end()
+          upstreamSocket.destroy()
+          return
+        }
+        void approvalStore.findActiveTakeoverForDevice(targetDeviceId, approval.id).then((stillActive) => {
+          if (stillActive === undefined || clientSocket.destroyed || !activeTunnels.has(tunnel)) {
+            cleanup()
+            return
+          }
+          connected = true
+          void store.audit({
+            actorType: actor.isAdmin ? 'admin' : 'user',
+            actorId: actor.userId,
+            action: 'takeover.vnc_connected',
+            target: approval.id,
+            detail: { workspaceId: workspace.id, deviceId: targetDeviceId, runId: approval.run_id ?? '' },
+          }).catch(() => undefined)
+          clientSocket.write(rawHead + '\r\n\r\n')
+          if (remainder.byteLength > 0) clientSocket.write(remainder)
+          upstreamSocket.pipe(clientSocket)
+          clientSocket.pipe(upstreamSocket)
+          upstreamSocket.resume()
+          clientSocket.resume()
+        }, () => {
+          cleanup()
+        })
+      }
+      upstreamSocket.on('data', onData)
+    })
+  }
+
   return {
     parseAppRoute,
     ensureWorkspaceRunning,
@@ -802,9 +1212,11 @@ export function createWebProxy(deps: WebProxyDeps) {
     revokeSession,
     revokeUser,
     revokeWorkspace,
+    closeTakeoverVnc,
     closeAll,
     handleAppHttpRequest,
     handleAppUpgrade,
+    handleVncUpgrade,
   }
 }
 

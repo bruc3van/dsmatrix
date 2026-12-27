@@ -31,6 +31,7 @@ export interface DesktopPluginsOverlayInput {
   readonly requiredPluginNames: readonly string[]
   readonly workbenchPluginEntry?: string | undefined
   readonly knowledgePluginEntry?: string | undefined
+  readonly enterpriseHostPluginEntry?: string | undefined
 }
 
 export interface AssembleHostOverlaysInput extends DesktopPluginsOverlayInput {
@@ -60,6 +61,7 @@ export function syncDesktopPluginsOverlay(input: DesktopPluginsOverlayInput): st
     builtinPlugins: {
       workbench: input.workbenchPluginEntry,
       knowledge: input.knowledgePluginEntry,
+      ...(input.enterpriseActive ? { enterpriseHost: input.enterpriseHostPluginEntry } : {}),
     },
   })
   const pluginOverlayRows: unknown[] = insertRow !== undefined ? [insertRow] : []
