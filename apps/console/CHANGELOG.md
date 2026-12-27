@@ -2,7 +2,7 @@
 
 本文件记录 **DSMatrix（DS矩阵）企业管理控制台与服务端**（`apps/console`、`apps/server`，发布 tag 前缀为 `console-v*`；`1.9.1` 及更早版本原名为 DSH Desktop Pro）的独立版本变更。桌面客户端的更新记录请查看 [客户端更新日志](../../CHANGELOG.md)（`v*`）。
 
-## [2.3.0-rc.1] - 2026-12-28
+## [2.3.0-rc.2] - 2026-12-28
 
 ### 新功能
 
@@ -46,7 +46,7 @@
 
 ### 升级兼容性说明
 
-本版本为预发布候选版本（`console-v2.3.0-rc.1`），配套桌面客户端版本为 `v2.3.0-rc.1`。协议版本由 `PROTOCOL_VERSION = 13` 升级至 `16`，并新增增量数据库迁移 **Migration 36**（服务账号、部门作用域 `runners`/`runner_tokens`、`scheduled_jobs`、`task_runs`、`kb_run_tokens`、`task_run_events`、`artifact_blobs`、`task_run_artifacts`）、**Migration 37**（`user_preferences`、`web_workspaces`、`session_catalog`）、**Migration 38**（`approval_requests`、`im_channel_bindings` 与 `im_webhook_dedup` 等 Phase 3 表结构）与 **Migration 39**（`task_runs.target_workspace_id` 及对应索引），兼容 PostgreSQL 与 SQLite 可移植子集。服务端新增可选环境变量 `DSMATRIX_ARTIFACTS_DIR`（默认 `/data/artifact-blobs`）、`DSMATRIX_RUN_RETENTION_DAYS`（默认 `90`）、`DSMATRIX_ORCHESTRATOR_*`、`DSMATRIX_DOCKER_VOLUME_DRIVER`、`DSMATRIX_DOCKER_VOLUME_SIZE_OPT`、`DSMATRIX_DOCKER_STORAGE_OPT_SIZE`、`DSMATRIX_K8S_*` 与 `FEISHU_*`/`DINGTALK_*`/`WECOM_*` Webhook 凭据。企业部署请先升级管理服务端并完成增量迁移，再按需部署编排器与执行面镜像及升级桌面客户端至 `v2.3.0-rc.1`；连接 `PROTOCOL_VERSION < 16` 的存量桌面客户端时，`resolveComposeCapabilities` 会自动裁剪 `telemetry`、`preferences` 与 `cua.mode` 字段以保持向下兼容。
+本版本为预发布候选版本（`console-v2.3.0-rc.2`），配套桌面客户端版本为 `v2.3.0-rc.2`。协议版本由 `PROTOCOL_VERSION = 13` 升级至 `16`，并新增增量数据库迁移 **Migration 36**（服务账号、部门作用域 `runners`/`runner_tokens`、`scheduled_jobs`、`task_runs`、`kb_run_tokens`、`task_run_events`、`artifact_blobs`、`task_run_artifacts`）、**Migration 37**（`user_preferences`、`web_workspaces`、`session_catalog`）、**Migration 38**（`approval_requests`、`im_channel_bindings` 与 `im_webhook_dedup` 等 Phase 3 表结构）与 **Migration 39**（`task_runs.target_workspace_id` 及对应索引），兼容 PostgreSQL 与 SQLite 可移植子集。服务端新增可选环境变量 `DSMATRIX_ARTIFACTS_DIR`（默认 `/data/artifact-blobs`）、`DSMATRIX_RUN_RETENTION_DAYS`（默认 `90`）、`DSMATRIX_ORCHESTRATOR_*`、`DSMATRIX_DOCKER_VOLUME_DRIVER`、`DSMATRIX_DOCKER_VOLUME_SIZE_OPT`、`DSMATRIX_DOCKER_STORAGE_OPT_SIZE`、`DSMATRIX_K8S_*` 与 `FEISHU_*`/`DINGTALK_*`/`WECOM_*` Webhook 凭据。企业部署请先升级管理服务端并完成增量迁移，再按需部署编排器与执行面镜像及升级桌面客户端至 `v2.3.0-rc.2`；连接 `PROTOCOL_VERSION < 16` 的存量桌面客户端时，`resolveComposeCapabilities` 会自动裁剪 `telemetry`、`preferences` 与 `cua.mode` 字段以保持向下兼容。
 
 ## [2.2.0] - 2026-12-27
 
