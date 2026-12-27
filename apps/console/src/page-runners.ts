@@ -77,6 +77,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
                 })
                 close(true)
                 const cmd = `dsmatrix-runner register --server ${serverPublicUrl} --token ${res.token} --name runner-01`
+                const dockerCmd = `docker run -d --name dsmatrix-runner -e DSMATRIX_RUNNER_MASTER_KEY=<64-hex-key> -v dsmatrix-runner-data:/data/runner ghcr.io/bruc3van/dsmatrix-runner:latest register --server ${serverPublicUrl} --token ${res.token} --name runner-01`
                 void openDialog({
                   title: t('注册令牌已签发'),
                   compact: true,
@@ -89,6 +90,10 @@ export async function render(ctx: ConsoleContext): Promise<void> {
                       h('div', { class: 'portal-inline-status' },
                         h('code', { class: 'mono' }, cmd),
                         copyButton(cmd)),
+                      h('div', { class: 'label' }, t('Docker 容器部署示例')),
+                      h('div', { class: 'portal-inline-status' },
+                        h('code', { class: 'mono' }, dockerCmd),
+                        copyButton(dockerCmd)),
                     ],
                     actions: [button(t('完成'), { kind: 'primary', autofocus: true, onclick: () => closeShow() })],
                   }),

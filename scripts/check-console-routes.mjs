@@ -449,6 +449,7 @@ describe('console full-route browser smoke (24 page modules)', () => {
         const wsText = await wsRow.innerText()
         assert.match(wsText, /\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/u, 'workspace ISO timestamp must render formatted YYYY-MM-DD HH:MM rather than —')
         assert.ok(wsText.includes('虚拟桌面'), 'virtual_desktop workspace must render 虚拟桌面 badge')
+        assert.ok(wsText.includes('仅成员本人可访问'), 'workspace URL cell must note owning member access and avoid direct admin 403 link')
         // Verify clicking workspace status filter pill updates hash and re-renders list.
         await page.locator('.filter-pills').getByRole('button', { name: '已休眠', exact: true }).click()
         await page.getByText('暂无托管工作区', { exact: true }).waitFor()
@@ -457,6 +458,8 @@ describe('console full-route browser smoke (24 page modules)', () => {
         await page.locator('tbody tr', { hasText: '李明' }).waitFor()
       })
       await navigateAndVerify('#/approvals', '审批与接管', async () => {
+        const navBadge = await page.locator('aside.sidebar nav.nav a[href="#/approvals"]').innerText()
+        assert.ok(navBadge.includes('2'), `sidebar approvals link must show pendingApprovals count badge (2), got: ${navBadge}`)
         const vdRow = page.locator('tbody tr', { hasText: '云端虚拟桌面验证码接管' })
         await vdRow.waitFor()
         assert.equal(await vdRow.locator('a[href*="/v1/computer-nodes/dev-vd-demo-01/vnc"]').count(), 1, 'virtual desktop takeover must show noVNC link for admin')
@@ -472,6 +475,8 @@ describe('console full-route browser smoke (24 page modules)', () => {
       })
       await navigateAndVerify('#/im-bindings', 'IM 渠道绑定', async () => {
         await page.getByText('oc_demo_chat_01', { exact: true }).waitFor()
+        const imText = await page.locator('.panel').first().innerText()
+        assert.ok(imText.includes('未配置环境变量') || imText.includes('已配置密钥'), 'IM ingress panel must display platform configuration status badges')
       })
 
       // Mobile nav drawer must close automatically on programmatic route navigation

@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs'
 import { open, readFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type Server } from 'node:http'
 import { extname, join, normalize, resolve, sep } from 'node:path'
-import { createHash, createPublicKey, generateKeyPairSync, randomBytes, type KeyObject } from 'node:crypto'
+import { createHash, createHmac, createPublicKey, generateKeyPairSync, randomBytes, type KeyObject } from 'node:crypto'
 import { pipeline } from 'node:stream/promises'
 import { createOrchestratorClient, type OrchestratorClient } from '@dsmatrix/orchestrator/client'
 import {
@@ -487,6 +487,113 @@ export async function createApp(options: AppOptions): Promise<App> {
     gateway: gatewayAdapter,
     sealer,
     approvalStore,
+    onRunTerminal: async (run) => {
+      const isFailure = run.status === 'failed' || run.status === 'timed_out' || run.status === 'cancelled'
+      const targets = new Map<string, { provider: 'feishu' | 'dingtalk' | 'wecom'; externalChatId: string; targetUserId: string }>()
+      let jobName: string | undefined
+
+      if (run.job_id !== null) {
+        const job = await automationStore.getJob(run.job_id)
+        if (job === undefined) return
+        if (job.notify_policy === 'on_failure' && !isFailure) return
+        jobName = job.name
+        const jobBindings = await imGateway.findActiveBindingsForJob(job.id)
+        for (const b of jobBindings) {
+          targets.set(`${b.provider}:${b.external_chat_id}`, {
+            provider: b.provider,
+            externalChatId: b.external_chat_id,
+            targetUserId: b.target_user_id,
+          })
+        }
+        const ownerBindings = await imGateway.findActiveBindingsForUser(job.owner_user_id)
+        for (const b of ownerBindings) {
+          targets.set(`${b.provider}:${b.external_chat_id}`, {
+            provider: b.provider,
+            externalChatId: b.external_chat_id,
+            targetUserId: b.target_user_id,
+          })
+        }
+        const execUser = await store.user(job.owner_user_id)
+        if (execUser?.account_kind === 'service' && execUser.owner_user_id !== null) {
+          const respBindings = await imGateway.findActiveBindingsForUser(execUser.owner_user_id)
+          for (const b of respBindings) {
+            targets.set(`${b.provider}:${b.external_chat_id}`, {
+              provider: b.provider,
+              externalChatId: b.external_chat_id,
+              targetUserId: b.target_user_id,
+            })
+          }
+        }
+      } else if (run.trigger_kind === 'im') {
+        const notifyUserId = run.triggered_by ?? run.user_id
+        const userBindings = await imGateway.findActiveBindingsForUser(notifyUserId)
+        const matched = run.device_id !== null
+          ? userBindings.filter((b) => b.target_device_id === run.device_id)
+          : []
+        const chosen = matched.length > 0 ? matched : userBindings
+        for (const b of chosen) {
+          targets.set(`${b.provider}:${b.external_chat_id}`, {
+            provider: b.provider,
+            externalChatId: b.external_chat_id,
+            targetUserId: b.target_user_id,
+          })
+        }
+      } else {
+        return
+      }
+
+      if (targets.size === 0) return
+
+      const artifacts = await automationStore.listRunArtifacts(run.id)
+      const statusLabel = run.status === 'succeeded'
+        ? '成功'
+        : run.status === 'timed_out'
+          ? '超时'
+          : run.status === 'cancelled'
+            ? '已取消'
+            : '失败'
+      const durationSec = run.started_at !== null && run.finished_at !== null
+        ? Math.max(0, Math.round((Number(run.finished_at) - Number(run.started_at)) / 1000))
+        : undefined
+      const title = isFailure
+        ? `DSMatrix 任务${statusLabel}告警${jobName !== undefined ? ` · ${jobName}` : ''}`
+        : `DSMatrix 任务完成 · ${jobName ?? run.id}`
+      const lines = [
+        `状态：${statusLabel}（${run.status}）`,
+        `运行 ID：${run.id}`,
+      ]
+      if (durationSec !== undefined) lines.push(`耗时：${String(durationSec)}s`)
+      lines.push(`Token：输入 ${String(run.input_tokens)} / 输出 ${String(run.output_tokens)}`)
+      if (artifacts.length > 0) lines.push(`交付产物：${String(artifacts.length)} 个`)
+      if (run.error_summary !== null && run.error_summary !== '') lines.push(`摘要：${run.error_summary}`)
+      const body = lines.join('\n')
+      const publicBase = config.publicUrl.replace(/\/+$/u, '')
+
+      for (const target of targets.values()) {
+        const recipient = await store.user(target.targetUserId)
+        const isAdminTarget = recipient !== undefined && isFullOrSplitAdminRole(recipient.role)
+        const actionUrl = isAdminTarget
+          ? `${publicBase}/console/#/runs/${encodeURIComponent(run.id)}`
+          : `${publicBase}/app/`
+        const delivered = await imGateway.sendNotification(target.provider, target.externalChatId, {
+          kind: 'run_result',
+          title,
+          body,
+          actionUrl,
+        })
+        await store.audit({
+          actorType: 'system',
+          action: 'im_webhook.result_notified',
+          target: run.id,
+          detail: {
+            provider: target.provider,
+            externalChatId: target.externalChatId,
+            status: run.status,
+            delivered,
+          },
+        }).catch(() => undefined)
+      }
+    },
   })
   const resolveAdminSessionActor = async (req: IncomingMessage): Promise<{ actor: ApprovalActor; sessionId: string } | undefined> => {
     const cookie = cookies(req)[CONSOLE_COOKIE] ?? bearer(req) ?? ''
@@ -847,10 +954,59 @@ export async function createApp(options: AppOptions): Promise<App> {
   function safeAppReturnTo(raw: string | null): string {
     if (raw === null || raw.trim() === '') return '/app/'
     const trimmed = raw.trim()
-    if ((trimmed !== '/app' && !trimmed.startsWith('/app/')) || trimmed.startsWith('//') || trimmed.includes('\\') || /[\r\n]/u.test(trimmed)) {
+    if (trimmed.startsWith('//') || trimmed.includes('\\') || /[\r\n]/u.test(trimmed)) {
       return '/app/'
     }
-    return trimmed
+    if (trimmed === '/app' || trimmed.startsWith('/app/')) {
+      return trimmed
+    }
+    if (/^\/v1\/computer-nodes\/[A-Za-z0-9_-]{1,80}\/vnc(?:\?approvalId=[A-Za-z0-9_-]{1,80})?$/u.test(trimmed)) {
+      return trimmed
+    }
+    return '/app/'
+  }
+
+  function acceptsHtml(req: IncomingMessage): boolean {
+    const accept = req.headers.accept
+    return typeof accept === 'string' && accept.includes('text/html')
+  }
+
+  function signArtifactDownloadTicket(artifactId: string, userId: string, ttlMs = 120_000): { ticket: string; expiresAt: number } {
+    const exp = Date.now() + ttlMs
+    const secret = createHmac('sha256', config.secret).update('dsmatrix:artifact-download-ticket').digest('hex')
+    const encoded = Buffer.from(JSON.stringify({ v: 1, kind: 'artifact', tenantId: store.tenantId, userId, artifactId, exp }), 'utf8').toString('base64url')
+    const sig = createHmac('sha256', secret).update(encoded).digest('base64url')
+    return { ticket: `${encoded}.${sig}`, expiresAt: exp }
+  }
+
+  function verifyArtifactDownloadTicket(token: string, expectedArtifactId: string, now = Date.now()): { userId: string } | undefined {
+    const dot = token.indexOf('.')
+    if (dot <= 0 || dot >= token.length - 1) return undefined
+    const encoded = token.slice(0, dot)
+    const sig = token.slice(dot + 1)
+    const secret = createHmac('sha256', config.secret).update('dsmatrix:artifact-download-ticket').digest('hex')
+    const expected = createHmac('sha256', secret).update(encoded).digest('base64url')
+    if (!safeEqual(sig, expected)) return undefined
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'))
+    } catch {
+      return undefined
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+    const rec = parsed as Record<string, unknown>
+    if (
+      rec['v'] !== 1
+      || rec['kind'] !== 'artifact'
+      || rec['tenantId'] !== store.tenantId
+      || rec['artifactId'] !== expectedArtifactId
+      || typeof rec['userId'] !== 'string'
+      || typeof rec['exp'] !== 'number'
+      || rec['exp'] <= now
+    ) {
+      return undefined
+    }
+    return { userId: rec['userId'] }
   }
 
   async function finishLogin(ctx: Context, done: Awaited<ReturnType<Auth['callback']>>, options?: { closeBootstrap?: boolean }): Promise<void> {
@@ -2584,7 +2740,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const { me: current, caps } = await requireConsoleSession(ctx)
     const count = async (sql: string): Promise<number> => Number((await db.get<{ n: number }>(sql, [store.tenantId]))?.n ?? 0)
     const isFull = caps.consoleScope === 'full'
-    const [payload, members, devices, profiles, kbPendingSubmissions, skillPendingSubmissions] = await Promise.all([
+    const [payload, members, devices, profiles, kbPendingSubmissions, skillPendingSubmissions, pendingApprovals] = await Promise.all([
       adminMe(current, caps),
       isFull ? count("SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND account_kind = 'human' AND status = 'active'") : Promise.resolve(0),
       isFull ? count("SELECT COUNT(*) AS n FROM devices WHERE tenant_id = $1 AND status = 'active'") : Promise.resolve(0),
@@ -2595,8 +2751,11 @@ export async function createApp(options: AppOptions): Promise<App> {
       isFull && current.role !== 'secadmin'
         ? count("SELECT COUNT(*) AS n FROM skill_submissions WHERE tenant_id = $1 AND status = 'pending'")
         : Promise.resolve(0),
+      isFull
+        ? db.get<{ n: number }>("SELECT COUNT(*) AS n FROM approval_requests WHERE tenant_id = $1 AND status = 'pending' AND expires_at > $2", [store.tenantId, Date.now()]).then((r) => Number(r?.n ?? 0))
+        : Promise.resolve(0),
     ])
-    sendJson(ctx.res, 200, { me: payload, counts: { members, devices, profiles, kbPendingSubmissions, skillPendingSubmissions } })
+    sendJson(ctx.res, 200, { me: payload, counts: { members, devices, profiles, kbPendingSubmissions, skillPendingSubmissions, pendingApprovals } })
   })
   router.patch('/admin/api/organization', async (ctx) => {
     const { me, caps } = await requireConsoleSession(ctx)
@@ -3229,7 +3388,14 @@ export async function createApp(options: AppOptions): Promise<App> {
         isConsoleAuth = true
       }
     }
-    if (actor === undefined) throw new HttpError(401, 'unauthorized')
+    if (actor === undefined) {
+      if (ticketParam === '' && acceptsHtml(ctx.req)) {
+        const returnTo = safeAppReturnTo(ctx.url.pathname + ctx.url.search)
+        redirect(ctx.res, `/v1/auth/web-login?returnTo=${encodeURIComponent(returnTo)}`)
+        return
+      }
+      throw new HttpError(401, 'unauthorized')
+    }
     if (actor.isAuditor === true) throw new HttpError(403, 'auditor_readonly', 'auditor cannot access takeover VNC')
     const workspace = await webWorkspaceStore.getWorkspaceByDevice(nodeId) ?? await webWorkspaceStore.getWorkspace(nodeId)
     if (
@@ -3656,11 +3822,15 @@ export async function createApp(options: AppOptions): Promise<App> {
         deviceId: created.deviceId ?? '',
       },
     })
-    // Push async IM card to active binding of the target approver (or initiator).
+    // Push async IM card to active bindings of the target approver (or initiator).
     const notifyUserId = created.approverUserId ?? person.id
     const matchingBindings = await imGateway.findActiveBindingsForUser(notifyUserId)
-    const matchingBinding = matchingBindings[0]
-    if (matchingBinding !== undefined) {
+    const preferredBindings = matchingBindings.filter(
+      (b) => b.target_kind !== 'service_job' && (created.deviceId === null || b.target_device_id === null || b.target_device_id === created.deviceId),
+    )
+    const candidateBindings = preferredBindings.length > 0 ? preferredBindings : matchingBindings
+    if (candidateBindings.length > 0) {
+      const seenTargets = new Set<string>()
       const publicBase = config.publicUrl.replace(/\/+$/u, '')
       const targetUser = await store.user(notifyUserId)
       const isAdminTarget = targetUser !== undefined && isFullOrSplitAdminRole(targetUser.role)
@@ -3669,12 +3839,18 @@ export async function createApp(options: AppOptions): Promise<App> {
         : isAdminTarget
           ? `${publicBase}/console/#/approvals`
           : `${publicBase}/app/`
-      void imGateway.sendNotification(matchingBinding.provider, matchingBinding.external_chat_id, {
-        kind: created.kind === 'desktop_takeover' ? 'takeover' : 'approval',
-        title: created.kind === 'desktop_takeover' ? 'DSMatrix 人工接管请求' : 'DSMatrix 工具执行审批',
-        body: `${created.toolName ? `[${created.toolName}] ` : ''}${created.reason}`,
-        actionUrl,
-      }).catch(() => undefined)
+      for (const binding of candidateBindings) {
+        const key = `${binding.provider}:${binding.external_chat_id}`
+        if (seenTargets.has(key)) continue
+        seenTargets.add(key)
+        void imGateway.sendNotification(binding.provider, binding.external_chat_id, {
+          kind: created.kind === 'desktop_takeover' ? 'takeover' : 'approval',
+          approvalId: created.id,
+          title: created.kind === 'desktop_takeover' ? 'DSMatrix 人工接管请求' : 'DSMatrix 工具执行审批',
+          body: `${created.toolName ? `[${created.toolName}] ` : ''}${created.reason}`,
+          actionUrl,
+        }).catch(() => undefined)
+      }
     }
     sendJson(ctx.res, 201, created)
   })
@@ -6673,6 +6849,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       visitor: detectVisitorPlatform(ctx.req.headers),
       showJoinAddress: portal.showJoinAddress,
       ...joinAddress !== undefined && { joinAddress },
+      ...(config.orchestrator !== undefined ? { webWorkspaceUrl: '/app/' } : {}),
     })
     ctx.res.setHeader('cache-control', 'no-cache')
     sendDownloadPortalHtml(ctx.res, 200, html)
@@ -8403,13 +8580,31 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 200, decided)
   })
 
+  router.post(API.artifacts + '/:id/download-ticket', async (ctx) => {
+    const { person } = await device(ctx, { touchActivity: true })
+    const id = ctx.params['id'] ?? ''
+    const art = await db.get<{ id: string; run_id: string }>(
+      'SELECT id, run_id FROM task_run_artifacts WHERE tenant_id = $1 AND id = $2',
+      [store.tenantId, id],
+    )
+    if (art === undefined) throw new HttpError(404, 'artifact_not_found')
+    const run = await automationStore.getRun(art.run_id)
+    if (run === undefined || (run.user_id !== person.id && run.triggered_by !== person.id)) {
+      throw new HttpError(403, 'forbidden')
+    }
+    const issued = signArtifactDownloadTicket(art.id, person.id)
+    const url = `${config.publicUrl.replace(/\/+$/u, '')}${API.artifacts}/${encodeURIComponent(art.id)}?ticket=${encodeURIComponent(issued.ticket)}`
+    sendJson(ctx.res, 200, { ticket: issued.ticket, url, expiresAt: new Date(issued.expiresAt).toISOString() })
+  })
+
   router.get(API.artifacts + '/:id', async (ctx) => {
-    // Authenticate BEFORE querying task_run_artifacts; allow device proof, console admin (non-secadmin), or owning web user with clean fallback.
+    // Authenticate BEFORE querying task_run_artifacts; allow device proof, signed download ticket, console admin (non-secadmin), or owning web user.
     const id = ctx.params['id'] ?? ''
     let actorType: 'admin' | 'user' = 'admin'
     let actorId: string | undefined
     let checkMemberOwnerId: string | undefined
     const hasDeviceHeaders = bearer(ctx.req) !== undefined && typeof ctx.req.headers[DEVICE_ID_HEADER] === 'string'
+    const ticketParam = ctx.url.searchParams.get('ticket') ?? ''
     const webCookie = cookies(ctx.req)[WEB_COOKIE]
     const consoleCookie = cookies(ctx.req)[CONSOLE_COOKIE]
     if (hasDeviceHeaders) {
@@ -8417,6 +8612,14 @@ export async function createApp(options: AppOptions): Promise<App> {
       actorType = 'user'
       actorId = person.id
       checkMemberOwnerId = person.id
+    } else if (ticketParam !== '') {
+      const verified = verifyArtifactDownloadTicket(ticketParam, id)
+      if (verified === undefined) throw new HttpError(401, 'invalid_download_ticket')
+      const ticketUser = await store.user(verified.userId)
+      if (ticketUser === undefined || ticketUser.status !== 'active') throw new HttpError(401, 'unauthorized')
+      actorType = 'user'
+      actorId = ticketUser.id
+      checkMemberOwnerId = ticketUser.id
     } else {
       let authedAdmin = false
       if (consoleCookie !== undefined && consoleCookie !== '') {
@@ -8932,7 +9135,13 @@ export async function createApp(options: AppOptions): Promise<App> {
       ? rawProvider as ImProvider
       : undefined
     const bindings = await imGateway.listBindings(provider)
-    sendJson(ctx.res, 200, { bindings })
+    const imCfg = config.imWebhook
+    const configured = {
+      feishu: Boolean(imCfg?.feishu && (imCfg.feishu.encryptKey || imCfg.feishu.verificationToken)),
+      dingtalk: Boolean(imCfg?.dingtalk?.signSecret),
+      wecom: Boolean(imCfg?.wecom && imCfg.wecom.callbackToken && imCfg.wecom.callbackAesKey && imCfg.wecom.corpId),
+    }
+    sendJson(ctx.res, 200, { bindings, configured })
   })
 
   router.post('/admin/api/im-bindings', async (ctx) => {

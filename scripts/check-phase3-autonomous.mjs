@@ -901,6 +901,157 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
       }
       assert.ok(imOutboundHits.length >= 3, `expected >= 3 outbound IM card requests to local stub, got ${imOutboundHits.length}`)
 
+      // 5a. Verify unauthenticated browser navigation to VNC redirects 302 to /v1/auth/web-login?returnTo=...
+      // and Feishu approval cards include interactive approve/deny action buttons.
+      const unauthVncNav = await fetch(
+        `${base}/v1/computer-nodes/${encodeURIComponent(aliceVd.deviceId)}/vnc?approvalId=${encodeURIComponent(aprId)}`,
+        { headers: { accept: 'text/html' }, redirect: 'manual' },
+      )
+      assert.equal(unauthVncNav.status, 302, 'unauthenticated HTML navigation to VNC must redirect to web-login')
+      const locHeader = unauthVncNav.headers.get('location') ?? ''
+      assert.ok(locHeader.startsWith('/v1/auth/web-login?returnTo='), `unexpected VNC login redirect: ${locHeader}`)
+      assert.ok(decodeURIComponent(locHeader.split('returnTo=')[1] ?? '').startsWith('/v1/computer-nodes/'), 'returnTo must preserve VNC path')
+
+      const hitsBeforeFeishuApr = imOutboundHits.length
+      const feishuApr = await aliceVdV16.call('POST', API.approvals, {
+        deviceId: aliceVd.deviceId,
+        kind: 'tool_approval',
+        toolName: 'mcp__erp__submit',
+        reason: 'Feishu interactive card button test',
+      })
+      assert.equal(feishuApr.status, 201)
+      let feishuAprCard
+      for (let i = 0; i < 60; i += 1) {
+        feishuAprCard = imOutboundHits.slice(hitsBeforeFeishuApr).find((h) => String(h.url ?? '').includes('/open-apis/im/v1/messages'))
+        if (feishuAprCard !== undefined) break
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      assert.ok(feishuAprCard, 'expected outbound Feishu approval card')
+      const feishuPayload = JSON.parse(String(feishuAprCard.body))
+      const cardContent = JSON.parse(String(feishuPayload.content))
+      assert.ok(
+        Array.isArray(cardContent.elements) && cardContent.elements.some((el) => el.tag === 'action' && Array.isArray(el.actions) && el.actions.length >= 2),
+        'Feishu approval card must include native approve/deny action buttons',
+      )
+
+      // Verify signed artifact download ticket (200 with ticket, 401 tampered, 403 non-owner cannot mint).
+      const artTicketRes = await aliceVdV16.call('POST', `${API.artifacts}/${encodeURIComponent(artId)}/download-ticket`, {})
+      assert.equal(artTicketRes.status, 200, `artifact download-ticket failed: ${artTicketRes.text}`)
+      assert.ok(typeof artTicketRes.json.url === 'string' && artTicketRes.json.url.includes('ticket='))
+      const artByTicket = await fetch(artTicketRes.json.url)
+      assert.equal(artByTicket.status, 200, 'artifact download via signed ticket must return 200')
+      const artTampered = await fetch(`${base}${API.artifacts}/${encodeURIComponent(artId)}?ticket=bad.sig`)
+      assert.equal(artTampered.status, 401, 'tampered artifact download ticket must return 401')
+      const bobMintDenied = await bobClient.call('POST', `${API.artifacts}/${encodeURIComponent(artId)}/download-ticket`, {})
+      assert.equal(bobMintDenied.status, 403, 'non-owner must be denied artifact download ticket')
+
+      // 5b. Verify terminal TaskRun notifications honor scheduled_jobs.notify_policy ('on_failure' vs 'always')
+      // and IM-triggered run completions push result cards back to the bound IM chat.
+      const waitOutboundMatch = async (startIdx, needle) => {
+        for (let i = 0; i < 60; i += 1) {
+          if (imOutboundHits.slice(startIdx).some((h) => String(h.body).includes(needle))) {
+            return true
+          }
+          await new Promise((r) => setTimeout(r, 25))
+        }
+        return false
+      }
+      const makeJobForNotify = async (name, notifyPolicy, chatId) => {
+        const jobRes = await reqJson(base, 'POST', '/admin/api/schedules', {
+          name,
+          ownerUserId: svcAccRes.json.id,
+          prompt: 'notify policy check',
+          scheduleKind: 'cron',
+          scheduleExpr: '0 9 * * *',
+          timeZone: 'Asia/Shanghai',
+          targetDeviceId: aliceVd.deviceId,
+          permissionMode: 'workspace-write',
+          securityProfile: 'strict',
+          notifyPolicy,
+          maxConcurrency: 2,
+          timeoutSeconds: 600,
+        }, { cookie: adminCookie })
+        assert.equal(jobRes.status, 201)
+        const bindRes = await reqJson(base, 'POST', '/admin/api/im-bindings', {
+          provider: 'dingtalk',
+          externalChatId: chatId,
+          targetKind: 'service_job',
+          targetUserId: aliceId,
+          targetJobId: jobRes.json.id,
+          enabled: true,
+        }, { cookie: adminCookie })
+        assert.equal(bindRes.status, 201)
+        return jobRes.json.id
+      }
+      const runJobToTerminal = async (jobId, exitCode, errorSummary) => {
+        const trig = await reqJson(base, 'POST', `/admin/api/schedules/${jobId}/trigger`, {}, { cookie: adminCookie })
+        assert.equal(trig.status, 201)
+        const runId = trig.json.id
+        const leaseToken = 'lease-notify-' + randomBytes(6).toString('hex')
+        await db.run(
+          "UPDATE task_runs SET status = 'running', device_id = $1, runner_id = NULL, lease_token = $2, lease_expires_at = $3, started_at = $4 WHERE tenant_id = $5 AND id = $6",
+          [aliceVd.deviceId, leaseToken, Date.now() + 60_000, Date.now() - 1000, 'phase3-org', runId],
+        )
+        const done = await aliceVdV16.call(
+          'POST',
+          `/v1/device/runs/${encodeURIComponent(runId)}/complete`,
+          { exitCode, exitSignal: null, timedOut: false, cancelled: false, ...(errorSummary ? { errorSummary } : {}) },
+          { [RUNNER_LEASE_HEADER]: leaseToken },
+        )
+        assert.equal(done.status, 200)
+        return runId
+      }
+
+      // on_failure + succeeded -> must NOT push to that chat
+      const onFailJobId = await makeJobForNotify('仅失败告警任务', 'on_failure', 'cid_ding_notify_on_fail')
+      const hitsBeforeOnFailOk = imOutboundHits.length
+      const onFailOkRunId = await runJobToTerminal(onFailJobId, 0)
+      await new Promise((r) => setTimeout(r, 150))
+      assert.equal(
+        imOutboundHits.slice(hitsBeforeOnFailOk).some((h) => String(h.body).includes(onFailOkRunId)),
+        false,
+        'notifyPolicy=on_failure must not push card when run succeeds',
+      )
+
+      // on_failure + failed -> MUST push failure alert card
+      const hitsBeforeOnFailErr = imOutboundHits.length
+      const onFailErrRunId = await runJobToTerminal(onFailJobId, 1, 'simulated_exit_error')
+      assert.equal(
+        await waitOutboundMatch(hitsBeforeOnFailErr, onFailErrRunId),
+        true,
+        'notifyPolicy=on_failure must push alert card when run fails',
+      )
+
+      // always + succeeded -> MUST push completion card
+      const alwaysJobId = await makeJobForNotify('总是通知任务', 'always', 'cid_ding_notify_always')
+      const hitsBeforeAlwaysOk = imOutboundHits.length
+      const alwaysOkRunId = await runJobToTerminal(alwaysJobId, 0)
+      assert.equal(
+        await waitOutboundMatch(hitsBeforeAlwaysOk, alwaysOkRunId),
+        true,
+        'notifyPolicy=always must push completion card when run succeeds',
+      )
+
+      // IM-triggered standalone device run completion -> MUST push result card
+      const hitsBeforeImRunDone = imOutboundHits.length
+      const imLease = 'lease-im-done-' + randomBytes(6).toString('hex')
+      await db.run(
+        "UPDATE task_runs SET status = 'running', device_id = $1, runner_id = NULL, lease_token = $2, lease_expires_at = $3, started_at = $4 WHERE tenant_id = $5 AND id = $6",
+        [aliceVd.deviceId, imLease, Date.now() + 60_000, Date.now() - 1000, 'phase3-org', feishuJson.runId],
+      )
+      const imRunDone = await aliceVdV16.call(
+        'POST',
+        `/v1/device/runs/${encodeURIComponent(feishuJson.runId)}/complete`,
+        { exitCode: 0, exitSignal: null, timedOut: false, cancelled: false },
+        { [RUNNER_LEASE_HEADER]: imLease },
+      )
+      assert.equal(imRunDone.status, 200)
+      assert.equal(
+        await waitOutboundMatch(hitsBeforeImRunDone, feishuJson.runId),
+        true,
+        'IM-triggered run completion must push result card back to bound IM chat',
+      )
+
       // 6. Three-admin boundaries (secadmin isolation) + Member offboard reassigns pending approval to NULL (admin pool), disables IM bindings, and allows sysadmin to decide!
       const sysRes = await reqJson(base, 'POST', '/admin/api/users', { name: 'SysAdmin', email: 'sysadmin@dsmatrix.example', role: 'sysadmin' }, { cookie: adminCookie })
       const secRes = await reqJson(base, 'POST', '/admin/api/users', { name: 'SecAdmin', email: 'secadmin@dsmatrix.example', role: 'secadmin' }, { cookie: adminCookie })
@@ -957,6 +1108,7 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
         'takeover.resumed',
         'im_binding.created',
         'im_webhook.dispatched',
+        'im_webhook.result_notified',
         'approval.approver_offboarded',
       ]) {
         assert.ok(actions.has(expectedAction), `expected Phase 3 audit action ${expectedAction}`)

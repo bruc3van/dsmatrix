@@ -2,6 +2,41 @@
 
 本文件记录 **DSMatrix（DS矩阵）企业管理控制台与服务端**（`apps/console`、`apps/server`，发布 tag 前缀为 `console-v*`；`1.9.1` 及更早版本原名为 DSH Desktop Pro）的独立版本变更。桌面客户端的更新记录请查看 [客户端更新日志](../../CHANGELOG.md)（`v*`）。
 
+## [Unreleased]
+
+### 新功能
+
+#### 场景包与分发
+
+- **自主执行节点、服务账号与定时任务调度**：新增服务账号（`account_kind = 'service'`，绑定活跃自然人责任人）、部门级隔离执行节点池（`runners`、`runner_tokens`）、支持 7 类日程规则的定时任务（`scheduled_jobs`，同时纳管组织级 `managed` 任务与员工端 `personal_synced` 个人同步日程）及运行记录与交付产物管理（`task_runs`、`task_run_events`、`artifact_blobs`、`task_run_artifacts`）。
+- **场景包桌面操控三态策略与个人定时任务开关**：场景包详情「工具与安全」页新增 `cua.mode`（禁用 / 需审批 / 启用）分段控件与个人定时任务 `Switch` 开关；多场景包合并按 `disabled > approval-required > enabled` 单调取最严值。
+
+#### 控制台界面
+
+- **新增 6 个自动化与自主执行管理页**：管理控制台迁移至 TypeScript + `esbuild` 编译链路（`tsconfig.console.json`、`apps/console/dist/`），新增「服务账号」「执行节点」「定时任务」「运行记录/详情」「审批与接管」「IM 渠道绑定」与「托管工作区」视图，复用 `@dsmatrix/protocol` 与 `@dsmatrix/security-policy/catalog` 类型。
+
+#### 身份与安全
+
+- **远程审批、限时鉴权 HTML5 noVNC 接管与企业 IM 网关**：新增 `approval_requests` 与 `/v1/approvals/*` 长轮询决策接口；云端虚拟桌面 `awaiting_takeover` 窗口期内开放严格 CSP 的 HTML5 RFB 3.8 noVNC 代理（`/v1/computer-nodes/:id/vnc`）并写入接管连接/断开审计；新增飞书、钉钉、企业微信回调网关（`/v1/im/:provider/webhook`）、`im_channel_bindings` 路由绑定、审批交互卡片回调及基于 `notify_policy`（`'on_failure' | 'always'`）的任务终态异步通知回推。
+- **成员侧设备码登录与跨端协同 API**：新增 `/v1/auth/device-code`、`/v1/preferences`、`/v1/sessions/index`、`/v1/computer-nodes`、`/v1/runs`、`/v1/schedules` 及 `/app/:workspaceId/*` 顶层前缀认证反向代理与 WebSocket `upgrade` 隧道（含 `X-DSMatrix-Ticket`、唤醒过渡页与登出实时断流）。
+
+#### 其他
+
+- **双驱动隔离容器编排器与 4 份执行面容器镜像**：新增 `@dsmatrix/orchestrator`（支持 `DSMATRIX_ORCHESTRATOR_DRIVER=docker|kubernetes`，Docker 驱动强制 `enable_icc=false` 网络与 `runc`/`runsc`，Kubernetes 驱动配合 `deploy/k8s/` 清单提供命名空间隔离、最小权限 RBAC、`NetworkPolicy`、`ResourceQuota` 与 PVC 配额），以及 `deploy/Dockerfile.orchestrator`、`deploy/Dockerfile.runner`、`deploy/Dockerfile.web`、`deploy/Dockerfile.virtual-desktop`（固定 `cua-driver-rs-v0.28.0` 源码与 SHA-256 校验）。
+
+### 改进
+
+- **离线编排与多镜像发布流水线**：`deploy/offline/compose.yaml` 补充 `DSMATRIX_VIRTUAL_DESKTOP_IMAGE`、`DSMATRIX_VNC_TAKEOVER_TIMEOUT_SECONDS` 与可选 `--profile runner` 服务；`.github/workflows/release-console.yml` 与 `scripts/smoke-execution-docker.mjs` 扩展构建、容器级冒烟并发布全部 5 个容器镜像（`dsmatrix-server`、`dsmatrix-orchestrator`、`dsmatrix-runner`、`dsmatrix-web`、`dsmatrix-virtual-desktop`）。
+- **服务账号与三员分立隔离**：自然人登录、通讯录接管、默认配额预警、全员市场资源与知识空间隐式继承均过滤 `account_kind = 'human'`；代理 MCP 身份头支持 `{{ user.account_kind }}` 与 `{{ user.owner_id }}` 并在保存期阻断服务账号引用 `{{ user.email }}`；责任人离职时自动暂停关联服务账号与定时任务、吊销在途密钥、禁用 IM 绑定并将待审审批单转入管理员公共待审池。
+
+### 安全加固
+
+- **运行级双分支鉴权与产物 CAS 隔离**：模型与 MCP 网关按 `proxy_keys.run_id` 执行运行级模型/MCP 白名单硬拦截（含配额 `fallback` 越界阻断与 LiteLLM 虚拟密钥主动吊销）；`/v1/knowledge/*` 对 `kb-dsmatrix-run-` 子前缀令牌执行空间交集围栏；运行产物与审批截图独立存储于 `DSMATRIX_ARTIFACTS_DIR` 并受 1 小时 `last_referenced_at` 宽限期保护；`auditor` 角色禁止发起审批决策、取消任务或接入 noVNC。
+
+### 升级兼容性说明
+
+本版本将协议版本由 `PROTOCOL_VERSION = 13` 升级至 `16`，并新增增量数据库迁移 **Migration 36**（服务账号、部门作用域 `runners`/`runner_tokens`、`scheduled_jobs`、`task_runs`、`kb_run_tokens`、`task_run_events`、`artifact_blobs`、`task_run_artifacts`）、**Migration 37**（`user_preferences`、`web_workspaces`、`session_catalog`）与 **Migration 38**（`approval_requests`、`im_channel_bindings` 及 `im_webhook_dedup` 等 Phase 3 表结构），兼容 PostgreSQL 与 SQLite 可移植子集。服务端新增可选环境变量 `DSMATRIX_ARTIFACTS_DIR`（默认 `/data/artifact-blobs`）、`DSMATRIX_RUN_RETENTION_DAYS`（默认 `90`）、`DSMATRIX_ORCHESTRATOR_*`、`DSMATRIX_K8S_*` 与 `FEISHU_*`/`DINGTALK_*`/`WECOM_*` Webhook 凭据。企业部署请先升级管理服务端并完成增量迁移，再按需部署编排器与执行面镜像及升级桌面客户端；连接 `PROTOCOL_VERSION < 16` 的存量桌面客户端时，`resolveComposeCapabilities` 会自动裁剪 `telemetry`、`preferences` 与 `cua.mode` 字段以保持向下兼容。
+
 ## [2.2.0] - 2026-12-27
 
 ### 新功能

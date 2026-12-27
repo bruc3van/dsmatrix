@@ -112,7 +112,7 @@ if (!(rootElement instanceof HTMLElement)) {
 const root: HTMLElement = rootElement
 
 let me: ConsoleMe | null = null
-let counts: ConsoleNavCounts = { members: 0, devices: 0, profiles: 0, kbPendingSubmissions: 0, skillPendingSubmissions: 0 }
+let counts: ConsoleNavCounts = { members: 0, devices: 0, profiles: 0, kbPendingSubmissions: 0, skillPendingSubmissions: 0, pendingApprovals: 0 }
 let dirty = false
 /** Hash prefix within which unsaved changes survive navigation (a profile's tabs). */
 let dirtyScope = ''
@@ -188,7 +188,7 @@ const NAV: readonly NavGroup[] = [
       { href: '#/runners', label: t('执行节点'), icon: 'terminal' },
       { href: '#/schedules', label: t('定时任务'), icon: 'clock' },
       { href: '#/runs', match: ['#/runs'], label: t('运行记录'), icon: 'play' },
-      { href: '#/approvals', label: t('审批与接管'), icon: 'checkCircle' },
+      { href: '#/approvals', label: t('审批与接管'), icon: 'checkCircle', warnCount: () => counts.pendingApprovals },
       { href: '#/im-bindings', label: t('IM 渠道绑定'), icon: 'message' },
       { href: '#/workspaces', label: t('托管工作区'), icon: 'gateway' },
     ],

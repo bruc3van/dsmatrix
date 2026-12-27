@@ -1,5 +1,6 @@
 import { api, errorMessage } from './api.ts'
 import { t, tf } from './i18n.ts'
+import { assignTargetProfilesDialog } from './page-profiles.ts'
 import {
   badge, busy, button, callout, confirmAction, empty, field, h, openDialog, pageHead, panel, readOnlyBanner, relative, select, setFieldError, table, toast,
 } from './ui.ts'
@@ -233,6 +234,16 @@ export async function render(ctx: ConsoleContext): Promise<void> {
             button(row.status === 'active' ? t('停用') : t('启用'), {
               kind: 'small',
               onclick: (ev) => { void toggleStatus(row, ev.currentTarget as HTMLButtonElement) },
+            }),
+            button(t('场景包'), {
+              kind: 'small',
+              onclick: () => {
+                void assignTargetProfilesDialog(ctx, {
+                  targetType: 'user',
+                  targetId: row.id,
+                  targetName: row.name,
+                })
+              },
             }),
             button(t('编辑'), { kind: 'small', onclick: () => openEditor(row) }),
             button(t('移交'), { kind: 'small', onclick: () => openTransfer(row) }))

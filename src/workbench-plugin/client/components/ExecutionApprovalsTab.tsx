@@ -18,6 +18,7 @@ export interface ExecutionApprovalsTabProps {
   t: TranslateFn
   bridge: DesktopBridge
   onRefreshStatus: () => Promise<void>
+  onPendingApprovalsChange?: (count: number) => void
 }
 
 interface ParsedQuestionOption {
@@ -111,12 +112,15 @@ export function ExecutionApprovalsTab({
   t,
   bridge,
   onRefreshStatus,
+  onPendingApprovalsChange,
 }: ExecutionApprovalsTabProps) {
   const isDesktop = status.runtimeEnvironment !== 'web_cli' && status.runtimeEnvironment !== 'web_managed'
   const [nodes, setNodes] = useState<ComputerNodeItem[]>([])
   const [schedules, setSchedules] = useState<PersonalScheduleItem[]>([])
   const [approvals, setApprovals] = useState<ApprovalItem[]>([])
   const [runs, setRuns] = useState<MemberRunItem[]>([])
+  const [expandedRunIds, setExpandedRunIds] = useState<Record<string, boolean>>({})
+  const [runDetails, setRunDetails] = useState<Record<string, { loading: boolean; error?: string; inputTokens?: number; outputTokens?: number; events: Array<{ id?: string; eventType: string; severity: string; occurredAt?: string | number }> }>>({})
   const [loading, setLoading] = useState<boolean>(true)
   const [runFilter, setRunFilter] = useState<string>('')
   const [selectedNodeId, setSelectedNodeId] = useState<string>('')
@@ -155,21 +159,69 @@ export function ExecutionApprovalsTab({
       return nextDispatchable[0]?.deviceId ?? ''
     })
     setSchedules(Array.isArray(schedRes?.schedules) ? schedRes.schedules : [])
-    setApprovals(Array.isArray(appRes?.approvals) ? appRes.approvals : [])
+    const nextApprovals = Array.isArray(appRes?.approvals) ? appRes.approvals : []
+    setApprovals(nextApprovals)
+    onPendingApprovalsChange?.(nextApprovals.length)
     setRuns(Array.isArray(runsRes?.runs) ? runsRes.runs : [])
     setLoading(false)
-  }, [bridge.connection, runFilter])
+  }, [bridge.connection, onPendingApprovalsChange, runFilter])
 
   useEffect(() => {
     void refreshAll()
   }, [refreshAll, syncEpoch])
 
+  const hasActiveItems = approvals.length > 0 || runs.some((r) =>
+    r.status === 'queued' || r.status === 'leased' || r.status === 'running' || r.status === 'awaiting_approval' || r.status === 'awaiting_takeover')
+
   useEffect(() => {
+    const intervalMs = hasActiveItems ? 8_000 : 15_000
     const timer = setInterval(() => {
+      if (busy) return
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       void refreshAll()
-    }, 10_000)
+    }, intervalMs)
     return () => { clearInterval(timer) }
-  }, [refreshAll])
+  }, [busy, hasActiveItems, refreshAll])
+
+  const handleToggleRunDetail = async (runId: string) => {
+    const nextOpen = expandedRunIds[runId] !== true
+    setExpandedRunIds((prev) => ({ ...prev, [runId]: nextOpen }))
+    if (!nextOpen || typeof bridge.connection.enterpriseRunDetail !== 'function') return
+    if (runDetails[runId] && !runDetails[runId].error) return
+    setRunDetails((prev) => ({ ...prev, [runId]: { loading: true, events: [] } }))
+    try {
+      const res = await bridge.connection.enterpriseRunDetail(runId)
+      if (!mountedRef.current) return
+      if (!res.ok || res.detail === null || typeof res.detail !== 'object') {
+        setRunDetails((prev) => ({ ...prev, [runId]: { loading: false, error: res.error ?? t('wb.exec.opFail'), events: [] } }))
+        return
+      }
+      const detail = res.detail as Record<string, unknown>
+      const runObj = detail['run'] !== null && typeof detail['run'] === 'object' ? detail['run'] as Record<string, unknown> : detail
+      const rawEvents = Array.isArray(detail['events']) ? detail['events'] : []
+      const parsedEvents = rawEvents.map((ev) => {
+        const rec = (ev !== null && typeof ev === 'object' ? ev : {}) as Record<string, unknown>
+        return {
+          ...(typeof rec['id'] === 'string' ? { id: rec['id'] } : {}),
+          eventType: String(rec['event_type'] ?? rec['eventType'] ?? 'event'),
+          severity: String(rec['severity'] ?? 'info'),
+          ...(typeof rec['occurred_at'] === 'number' || typeof rec['occurred_at'] === 'string' ? { occurredAt: rec['occurred_at'] } : {}),
+        }
+      })
+      const inputTokens = Number(runObj['input_tokens'] ?? runObj['inputTokens'] ?? 0)
+      const outputTokens = Number(runObj['output_tokens'] ?? runObj['outputTokens'] ?? 0)
+      setRunDetails((prev) => ({
+        ...prev,
+        [runId]: { loading: false, inputTokens, outputTokens, events: parsedEvents },
+      }))
+    } catch (error) {
+      if (!mountedRef.current) return
+      setRunDetails((prev) => ({
+        ...prev,
+        [runId]: { loading: false, error: error instanceof Error ? error.message : String(error), events: [] },
+      }))
+    }
+  }
 
   const handleToggleNodeSetting = async (patch: { allowRemoteDispatch?: boolean; computerNodeMode?: boolean }) => {
     if (typeof bridge.connection.setEnterpriseNodeMode !== 'function') return
@@ -472,33 +524,36 @@ export function ExecutionApprovalsTab({
             <>
               <div className="dsh_wb_sectionDivider" />
               <h3 className="dsh_wb_subhead">{t('wb.exec.desktopToggleTitle')}</h3>
-              <div className="dsh_wb_flatRow">
-                <label className="dsh_wb_caption dsh_wb_captionFlat" htmlFor="dsh-wb-remote-dispatch">
-                  {t('wb.exec.allowRemoteDispatchLabel')}
-                </label>
-                <button
-                  id="dsh-wb-remote-dispatch"
-                  type="button"
-                  role="switch"
-                  aria-checked={status.allowRemoteDispatch === true ? 'true' : 'false'}
-                  className="dsh_wb_toggle"
-                  disabled={busy}
-                  onClick={() => { void handleToggleNodeSetting({ allowRemoteDispatch: status.allowRemoteDispatch !== true }) }}
-                />
-              </div>
-              <div className="dsh_wb_flatRow">
-                <label className="dsh_wb_caption dsh_wb_captionFlat" htmlFor="dsh-wb-node-mode">
-                  {t('wb.exec.computerNodeModeLabel')}
-                </label>
-                <button
-                  id="dsh-wb-node-mode"
-                  type="button"
-                  role="switch"
-                  aria-checked={status.computerNodeMode === true ? 'true' : 'false'}
-                  className="dsh_wb_toggle"
-                  disabled={busy}
-                  onClick={() => { void handleToggleNodeSetting({ computerNodeMode: status.computerNodeMode !== true }) }}
-                />
+              <p className="dsh_wb_caption">{t('wb.exec.nodeModeHint')}</p>
+              <div className="dsh_wb_execSwitchList">
+                <div className="dsh_wb_flatRow">
+                  <label className="dsh_wb_caption dsh_wb_captionFlat" htmlFor="dsh-wb-remote-dispatch">
+                    {t('wb.exec.allowRemoteDispatchLabel')}
+                  </label>
+                  <button
+                    id="dsh-wb-remote-dispatch"
+                    type="button"
+                    role="switch"
+                    aria-checked={status.allowRemoteDispatch === true ? 'true' : 'false'}
+                    className="dsh_wb_toggle"
+                    disabled={busy}
+                    onClick={() => { void handleToggleNodeSetting({ allowRemoteDispatch: status.allowRemoteDispatch !== true }) }}
+                  />
+                </div>
+                <div className="dsh_wb_flatRow">
+                  <label className="dsh_wb_caption dsh_wb_captionFlat" htmlFor="dsh-wb-node-mode">
+                    {t('wb.exec.computerNodeModeLabel')}
+                  </label>
+                  <button
+                    id="dsh-wb-node-mode"
+                    type="button"
+                    role="switch"
+                    aria-checked={status.computerNodeMode === true ? 'true' : 'false'}
+                    className="dsh_wb_toggle"
+                    disabled={busy}
+                    onClick={() => { void handleToggleNodeSetting({ computerNodeMode: status.computerNodeMode !== true }) }}
+                  />
+                </div>
               </div>
               <div className="dsh_wb_actionRow">
                 <button type="button" className="dsh_wb_btn is-danger" disabled={busy} onClick={() => { void handleEmergencyStop() }}>
@@ -691,7 +746,7 @@ export function ExecutionApprovalsTab({
                       </div>
                       <div className="dsh_wb_actionRow">
                         {isCloudVncTakeover && item.deviceId !== null && (
-                          isDesktop && typeof bridge.connection.openEnterpriseTakeoverVnc === 'function' ? (
+                          typeof bridge.connection.openEnterpriseTakeoverVnc === 'function' ? (
                             <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { void handleOpenVnc(item.id) }}>
                               {t('wb.exec.openVnc')}
                             </button>
@@ -840,36 +895,67 @@ export function ExecutionApprovalsTab({
                     {runTarget !== '' && <span>{runTarget}</span>}
                     {runError !== null && runError !== '' && <span>· {runError}</span>}
                   </div>
-                  {(canCancel || safeArtifacts.length > 0) && (
-                    <div className="dsh_wb_actionRow">
-                      {canCancel && (
-                        <button type="button" className="dsh_wb_btn is-danger" disabled={busy} onClick={() => { void handleCancelRun(run.id) }}>
-                          {t('wb.exec.runCancel')}
+                  <div className="dsh_wb_actionRow">
+                    {typeof bridge.connection.enterpriseRunDetail === 'function' && (
+                      <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { void handleToggleRunDetail(run.id) }}>
+                        {expandedRunIds[run.id] ? t('wb.exec.runDetailHide') : t('wb.exec.runDetailShow')}
+                      </button>
+                    )}
+                    {canCancel && (
+                      <button type="button" className="dsh_wb_btn is-danger" disabled={busy} onClick={() => { void handleCancelRun(run.id) }}>
+                        {t('wb.exec.runCancel')}
+                      </button>
+                    )}
+                    {safeArtifacts.map((art) => (
+                      typeof bridge.connection.downloadEnterpriseRunArtifact === 'function' ? (
+                        <button
+                          key={art.id}
+                          type="button"
+                          className="dsh_wb_btn"
+                          disabled={busy}
+                          onClick={() => { void handleDownloadArtifact(art) }}
+                        >
+                          {t('wb.exec.runArtifacts')}: {art.relPath}
                         </button>
+                      ) : (
+                        <a
+                          key={art.id}
+                          className="dsh_wb_execLink"
+                          href={art.downloadUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          {t('wb.exec.runArtifacts')}: {art.relPath}
+                        </a>
+                      )
+                    ))}
+                  </div>
+                  {expandedRunIds[run.id] && (
+                    <div className="dsh_wb_execDetailBox">
+                      {runDetails[run.id]?.loading ? (
+                        <span className="dsh_wb_caption">{t('wb.exec.runDetailLoading')}</span>
+                      ) : runDetails[run.id]?.error ? (
+                        <span className="dsh_wb_caption">{runDetails[run.id]?.error}</span>
+                      ) : (
+                        <>
+                          <div className="dsh_wb_execMetaRow">
+                            <span>{t('wb.exec.runDetailTokens', {
+                              input: runDetails[run.id]?.inputTokens ?? 0,
+                              output: runDetails[run.id]?.outputTokens ?? 0,
+                            })}</span>
+                          </div>
+                          {(runDetails[run.id]?.events.length ?? 0) === 0 ? (
+                            <span className="dsh_wb_caption">{t('wb.exec.runDetailEmpty')}</span>
+                          ) : (
+                            runDetails[run.id]?.events.slice(-20).map((ev, idx) => (
+                              <div key={ev.id ?? `${run.id}-ev-${String(idx)}`} className="dsh_wb_execEventRow">
+                                <span className="dsh_wb_mono">{ev.eventType}</span>
+                                <span>{ev.severity}</span>
+                              </div>
+                            ))
+                          )}
+                        </>
                       )}
-                      {safeArtifacts.map((art) => (
-                        isDesktop && typeof bridge.connection.downloadEnterpriseRunArtifact === 'function' ? (
-                          <button
-                            key={art.id}
-                            type="button"
-                            className="dsh_wb_btn"
-                            disabled={busy}
-                            onClick={() => { void handleDownloadArtifact(art) }}
-                          >
-                            {t('wb.exec.runArtifacts')}: {art.relPath}
-                          </button>
-                        ) : (
-                          <a
-                            key={art.id}
-                            className="dsh_wb_execLink"
-                            href={art.downloadUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                          >
-                            {t('wb.exec.runArtifacts')}: {art.relPath}
-                          </a>
-                        )
-                      ))}
                     </div>
                   )}
                 </div>

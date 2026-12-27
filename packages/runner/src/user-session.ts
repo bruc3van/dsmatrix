@@ -731,6 +731,10 @@ export class UserSessionClient {
     return `data:${mime};base64,${buf.toString('base64')}`
   }
 
+  requestArtifactDownloadTicket(artifactId: string): Promise<{ ticket: string; url: string; expiresAt: string }> {
+    return this.requestJson('POST', `${API.artifacts}/${encodeURIComponent(artifactId)}/download-ticket`, {})
+  }
+
   private async requestJsonWithHeaders<T>(
     method: string,
     path: string,

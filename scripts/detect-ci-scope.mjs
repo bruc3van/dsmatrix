@@ -84,6 +84,27 @@ const SERVER_DOCKER_TRIGGER_FILES = new Set([
   'scripts/smoke-server-docker.mjs',
 ])
 
+const EXECUTION_DOCKER_TRIGGER_PREFIXES = [
+  'packages/runner/',
+  'packages/enterprise-host-plugin/',
+  'packages/runtime-reconciler/',
+  'packages/orchestrator/',
+  'runtime-packs/agent/',
+  'upstream-patches/',
+]
+
+const EXECUTION_DOCKER_TRIGGER_FILES = new Set([
+  'deploy/Dockerfile.runner',
+  'deploy/Dockerfile.runner.dockerignore',
+  'deploy/Dockerfile.web',
+  'deploy/Dockerfile.web.dockerignore',
+  'deploy/Dockerfile.virtual-desktop',
+  'deploy/Dockerfile.virtual-desktop.dockerignore',
+  'deploy/Dockerfile.orchestrator',
+  'scripts/smoke-execution-docker.mjs',
+  'upstream/deepseek-harness',
+])
+
 function normalizePath(filePath) {
   return filePath.replace(/\\/gu, '/').replace(/^\.\//u, '').trim()
 }
@@ -128,6 +149,13 @@ function isServerDockerTrigger(p) {
   )
 }
 
+function isExecutionDockerTrigger(p) {
+  return (
+    EXECUTION_DOCKER_TRIGGER_FILES.has(p) ||
+    EXECUTION_DOCKER_TRIGGER_PREFIXES.some((prefix) => p.startsWith(prefix))
+  )
+}
+
 export function classifyChangedFiles(files, { forceFull = false } = {}) {
   const normalized = files.map(normalizePath).filter(Boolean)
   if (forceFull || normalized.length === 0) {
@@ -135,6 +163,7 @@ export function classifyChangedFiles(files, { forceFull = false } = {}) {
       docs_only: false,
       run_server: true,
       run_server_docker: true,
+      run_execution_docker: true,
       run_client_contracts: true,
       run_upstream_lint: true,
       run_desktop_package: true,
@@ -150,6 +179,7 @@ export function classifyChangedFiles(files, { forceFull = false } = {}) {
     docs_only: docsOnly,
     run_server: !docsOnly,
     run_server_docker: !docsOnly && nonDocFiles.some(isServerDockerTrigger),
+    run_execution_docker: !docsOnly && nonDocFiles.some(isExecutionDockerTrigger),
     run_client_contracts: !docsOnly && !serverOnly,
     run_upstream_lint: !docsOnly && nonDocFiles.some(isUpstreamLintTrigger),
     run_desktop_package: !docsOnly && nonDocFiles.some(isDesktopPackageTrigger),

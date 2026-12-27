@@ -63,6 +63,7 @@ export interface UserControlBridgeBackend {
   getApproval?: (id: string, waitMs?: number, signal?: AbortSignal) => Promise<ApprovalRequestRecord>
   decideApproval?: (id: string, input: DecideApprovalRequestInput) => Promise<ApprovalRequestRecord>
   requestVncTicket?: (id: string) => Promise<{ ticket: string; url: string; expiresAt: string }>
+  requestArtifactDownloadTicket?: (id: string) => Promise<{ ticket: string; url: string; expiresAt: string }>
   uploadApprovalScreenshot?: (png: Buffer) => Promise<{ sha256: string; sizeBytes: number }>
   captureApprovalScreenshot?: () => Promise<{ sha256: string; sizeBytes: number } | undefined>
   getApprovalScreenshotDataUrl?: (id: string) => Promise<string | null>
@@ -418,6 +419,15 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
           return
         }
         sendJson(res, 200, await options.backend.requestVncTicket(safeDecodeParam(aprTicketMatch[1] ?? '')))
+        return
+      }
+      const artTicketMatch = /^\/artifacts\/([^/]+)\/download-ticket$/u.exec(path)
+      if (method === 'POST' && artTicketMatch !== null) {
+        if (options.backend.requestArtifactDownloadTicket === undefined) {
+          sendJson(res, 501, { ok: false, error: 'not_supported' })
+          return
+        }
+        sendJson(res, 200, await options.backend.requestArtifactDownloadTicket(safeDecodeParam(artTicketMatch[1] ?? '')))
         return
       }
       if (method === 'POST' && path === '/approvals') {

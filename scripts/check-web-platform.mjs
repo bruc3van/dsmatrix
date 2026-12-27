@@ -39,6 +39,7 @@ import {
 } from '@dsmatrix/protocol'
 import {
   createDockerDriver,
+  createKubernetesDriver,
   createOrchestratorClient,
   createOrchestratorServer,
 } from '@dsmatrix/orchestrator'
@@ -496,6 +497,145 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
       dockerStub.closeAllConnections?.()
       await new Promise((ok) => dockerStub.close(ok))
       rmSync(work, { recursive: true, force: true })
+    }
+  })
+
+  test('kubernetes orchestrator driver enforces PVC quotas, hardened Pod spec, gvisor runtimeClass, env allowlist, stop/remove PVC semantics, and label list filtering', async () => {
+    const k8sPods = new Map()
+    const k8sPvcs = new Map()
+    const seenAuth = []
+    let lastPodManifest = null
+    let lastPvcManifest = null
+
+    const k8sStub = createServer(async (req, res) => {
+      seenAuth.push(req.headers['authorization'] ?? '')
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const chunks = []
+      for await (const chunk of req) chunks.push(chunk)
+      const raw = Buffer.concat(chunks).toString('utf8')
+      const body = raw.trim() !== '' ? JSON.parse(raw) : {}
+      const send = (status, obj) => {
+        res.writeHead(status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(obj))
+      }
+
+      const pvcMatch = /^\/api\/v1\/namespaces\/([^/]+)\/persistentvolumeclaims(?:\/([^/]+))?$/u.exec(url.pathname)
+      if (pvcMatch) {
+        const name = pvcMatch[2]
+        if (req.method === 'GET' && name) {
+          const item = k8sPvcs.get(name)
+          return item ? send(200, item) : send(404, { kind: 'Status', code: 404 })
+        }
+        if (req.method === 'POST' && !name) {
+          lastPvcManifest = body
+          const pvcName = body.metadata.name
+          k8sPvcs.set(pvcName, body)
+          return send(201, body)
+        }
+        if (req.method === 'DELETE' && name) {
+          k8sPvcs.delete(name)
+          return send(200, { kind: 'Status', status: 'Success' })
+        }
+      }
+
+      const podMatch = /^\/api\/v1\/namespaces\/([^/]+)\/pods(?:\/([^/]+))?$/u.exec(url.pathname)
+      if (podMatch) {
+        const name = podMatch[2]
+        if (req.method === 'GET' && !name) {
+          const selector = url.searchParams.get('labelSelector') ?? ''
+          assert.ok(selector.includes('app.kubernetes.io/managed-by=dsmatrix-orchestrator'))
+          return send(200, { apiVersion: 'v1', kind: 'PodList', items: [...k8sPods.values()] })
+        }
+        if (req.method === 'GET' && name) {
+          const item = k8sPods.get(name)
+          return item ? send(200, item) : send(404, { kind: 'Status', code: 404 })
+        }
+        if (req.method === 'POST' && !name) {
+          lastPodManifest = body
+          const podName = body.metadata.name
+          const stored = {
+            ...body,
+            metadata: { ...body.metadata, uid: 'uid-' + podName },
+            status: { phase: 'Running', podIP: '10.244.1.42' },
+          }
+          k8sPods.set(podName, stored)
+          return send(201, stored)
+        }
+        if (req.method === 'DELETE' && name) {
+          k8sPods.delete(name)
+          return send(200, { kind: 'Status', status: 'Success' })
+        }
+      }
+      send(404, { kind: 'Status', code: 404 })
+    })
+
+    await new Promise((ok) => k8sStub.listen(0, '127.0.0.1', ok))
+    const k8sUrl = `http://127.0.0.1:${String(k8sStub.address().port)}`
+    try {
+      const driver = createKubernetesDriver({
+        apiBaseUrl: k8sUrl,
+        namespace: 'dsmatrix-workspaces',
+        bearerToken: 'test-sa-token',
+        storageClassName: 'fast-ssd',
+        workspaceServiceAccount: 'dsmatrix-workspace',
+        containerRuntime: 'runsc',
+        readyTimeoutMs: 5_000,
+        probeReady: async () => true,
+      })
+
+      const ensured = await driver.ensure({
+        tenantId: 't1',
+        userId: 'u1',
+        workspaceId: 'ws-k8s-alice',
+        volumeRef: 'dsm-ws-k8s-alice',
+        image: 'dsmatrix-virtual-desktop:latest',
+        cpus: 2,
+        memoryLimitBytes: 4 * 1024 * 1024 * 1024,
+        diskQuotaBytes: 5 * 1024 * 1024 * 1024,
+        pidsLimit: 256,
+        enableVnc: true,
+        vncPort: 6080,
+        publicUrl: 'https://dsmatrix.example/app/ws-k8s-alice/',
+        trustedHost: 'dsmatrix.example',
+        env: {
+          DSMATRIX_SERVER_URL: 'http://dsmatrix-server.dsmatrix.svc.cluster.local:8080',
+          DSMATRIX_VIRTUAL_DESKTOP: '1',
+          FORBIDDEN_SECRET_KEY: 'must-not-be-forwarded',
+        },
+      })
+      assert.equal(ensured.status, 'running')
+      assert.equal(ensured.internalEndpoint, 'http://10.244.1.42:3080')
+      assert.equal(ensured.vncInternalEndpoint, 'http://10.244.1.42:6080')
+      assert.ok(seenAuth.every((a) => a === 'Bearer test-sa-token'))
+      assert.equal(lastPvcManifest.spec.storageClassName, 'fast-ssd')
+      assert.equal(lastPvcManifest.spec.resources.requests.storage, '5120Mi')
+      assert.equal(lastPodManifest.spec.automountServiceAccountToken, false)
+      assert.equal(lastPodManifest.spec.runtimeClassName, 'gvisor')
+      assert.equal(lastPodManifest.spec.serviceAccountName, 'dsmatrix-workspace')
+      assert.equal(lastPodManifest.spec.securityContext.runAsNonRoot, true)
+      assert.equal(lastPodManifest.spec.securityContext.seccompProfile.type, 'RuntimeDefault')
+      assert.deepEqual(lastPodManifest.spec.containers[0].securityContext.capabilities.drop, ['ALL'])
+      const envNames = lastPodManifest.spec.containers[0].env.map((e) => e.name)
+      assert.ok(envNames.includes('DSMATRIX_SERVER_URL'))
+      assert.ok(envNames.includes('DSMATRIX_VIRTUAL_DESKTOP'))
+      assert.equal(envNames.includes('FORBIDDEN_SECRET_KEY'), false, 'kubernetes driver must filter non-allowlisted env keys')
+      assert.ok(lastPodManifest.spec.volumes.some((v) => v.name === 'dshm' && v.emptyDir?.medium === 'Memory'))
+
+      const listed = await driver.list()
+      assert.equal(listed.length, 1)
+      assert.equal(listed[0].workspaceId, 'ws-k8s-alice')
+
+      const stopped = await driver.stop('ws-k8s-alice')
+      assert.equal(stopped.status, 'sleeping')
+      assert.equal(k8sPods.size, 0, 'stop must delete Pod')
+      assert.equal(k8sPvcs.size, 1, 'stop must retain PVC for Scale-to-Zero')
+
+      await driver.remove('ws-k8s-alice', { removeVolume: true, volumeRef: 'dsm-ws-k8s-alice' })
+      assert.equal(k8sPvcs.size, 0, 'remove(removeVolume: true) must delete PVC')
+      console.log('✓ kubernetes orchestrator driver verified')
+    } finally {
+      k8sStub.closeAllConnections?.()
+      await new Promise((ok) => k8sStub.close(ok))
     }
   })
 

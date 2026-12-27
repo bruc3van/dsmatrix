@@ -38,7 +38,11 @@ pnpm run build:knowledge-plugin
 - `src/pro/`：独立的 Pro 主进程、Preload、企业模式、安全校验与数据迁移扩展，由 `scripts/build-pro.mjs` 使用 `esbuild` 编译至 `.build/`。`src/pro/` 禁止静态导入 `upstream/deepseek-harness` 或 `@deepseek-ai/*` 模块。
 - `src/workbench-plugin/`：统一的企业工作台与桌面设置插件，由 `scripts/build-workbench-plugin.mjs` 构建至 `.build/workbench-plugin`。
 - `packages/knowledge-plugin/`：企业知识库标准 Cordis Host + Client 双端插件，由 `scripts/build-knowledge-plugin.mjs` 构建至 `.build/knowledge-plugin`。
-- `packages/protocol/`、`apps/server/`、`apps/console/`：客户端与服务端共享的企业期望状态协议（含 `cua.disabled` 策略）、管理服务端、模型/MCP 代理网关及 Web 管理控制台。
+- `packages/runtime-reconciler/`：供 `desktop`、`headless` 与 `web` 共用的纯 Node 多 Profile 期望状态对账包。
+- `packages/enterprise-host-plugin/`：纯 Host 运行时管控 Cordis 插件（`auth`、`telemetry`、`scheduleSync`、`remoteApproval`），无 Client 代码与 `@deepseek-ai/*` 静态导入。
+- `packages/runner/`：隔离无头任务执行器、Linux `dsmatrix` Web CLI、本地控制桥与虚拟桌面鉴权 noVNC 桥接进程。
+- `packages/orchestrator/`：独立最小权限容器编排代理（支持 `docker` 与 `kubernetes` 双驱动），与 `apps/server` 物理隔离；配套清单见 `deploy/k8s/`。
+- `packages/protocol/`、`apps/server/`、`apps/console/`：客户端与服务端共享的企业期望状态协议（`PROTOCOL_VERSION = 16`，含 `cua.mode` 与 `schedule` 策略）、管理服务端、模型/MCP 代理网关、IM Webhook 网关、`/app/:workspaceId/*` 反代与 TypeScript + `esbuild` 编译的 Web 管理控制台。
 
 ## 验证命令
 
@@ -79,9 +83,15 @@ pnpm run check:console                  # Web 管理控制台构建与集成测�
 pnpm run check:knowledge-server         # 企业知识库服务端与权限集成测试
 pnpm run check:knowledge-plugin         # 企业知识库插件真实 Loader 集成测试
 pnpm run check:knowledge-console        # 企业知识库控制台交互测试
+pnpm run check:automation-server        # 阶段一自动化控制面、服务账号与调度测试
+pnpm run check:web-platform             # 阶段二 Web 平台、Docker/K8s 编排器与反代测试
+pnpm run check:phase3-autonomous        # 阶段三自主节点、远程审批、noVNC 与 IM 通知测试
+pnpm run check:runner                   # 无头执行器、控制桥与隔离目录测试
+pnpm run check:upstream-cordis-seams    # 真实上游 Loader 服务契约集成测试
 pnpm run check:ci:postgres              # 自动创建隔离数据库并并行运行全量 PostgreSQL 服务端测试
 pnpm run check:coverage                 # 输出核心协议、安全策略与控制台逻辑源码覆盖率报告
 pnpm run smoke:server-docker            # 构建生产 Dockerfile 并验证非特权容器 /healthz 与控制台探活
+pnpm run smoke:execution-docker         # 构建并冒烟 orchestrator/runner/web/virtual-desktop 执行面镜像
 ```
 
 ## 打包与冒烟验证
@@ -114,4 +124,4 @@ pnpm run check:mac-signature
 ## 版本发布
 
 - **桌面客户端（`v*`）**：推送 `v*` 标签将触发 `.github/workflows/release.yml`，自动完成源码校验、四平台（`mac-arm64`、`mac-x64`、`win-x64`、`linux-x64`）`node scripts/package-desktop.mjs <target> --release` 打包、macOS 签名校验与冒烟测试、生成 `SHA256SUMS.txt` 与 `dsmatrix-latest.json` 在线更新清单并发布 GitHub Release。
-- **管理控制台与服务端（`console-v*`）**：保持 `apps/server/package.json` 与 `apps/console/package.json` 版本号一致，推送 `console-v*` 标签将触发 `.github/workflows/release-console.yml`，在真实 PostgreSQL 环境完成服务端与网关校验后，构建发布 `ghcr.io/bruc3van/dsmatrix-server` 容器镜像与对应 GitHub Release。
+- **管理控制台与服务端（`console-v*`）**：保持 `apps/server/package.json` 与 `apps/console/package.json` 版本号一致，推送 `console-v*` 标签将触发 `.github/workflows/release-console.yml`，在真实 PostgreSQL 环境完成服务端与网关校验后，构建冒烟并发布 5 个容器镜像（`dsmatrix-server`、`dsmatrix-orchestrator`、`dsmatrix-runner`、`dsmatrix-web`、`dsmatrix-virtual-desktop`）至 GHCR 与对应 GitHub Release；Kubernetes 部署清单位于 `deploy/k8s/`。

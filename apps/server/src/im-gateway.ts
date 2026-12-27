@@ -611,6 +611,13 @@ export function createImGateway(
     )
   }
 
+  async function findActiveBindingsForJob(jobId: string): Promise<ImChannelBindingRow[]> {
+    return db.all<ImChannelBindingRow>(
+      "SELECT * FROM im_channel_bindings WHERE tenant_id = $1 AND target_kind = 'service_job' AND target_job_id = $2 AND enabled = 1 ORDER BY updated_at DESC LIMIT 20",
+      [tenantId, jobId],
+    )
+  }
+
   async function disableBindingsForUser(userId: string, now = Date.now()): Promise<number> {
     return db.run(
       'UPDATE im_channel_bindings SET enabled = 0, updated_at = $1 WHERE tenant_id = $2 AND target_user_id = $3 AND enabled = 1',
@@ -815,7 +822,7 @@ export function createImGateway(
   async function sendNotification(
     provider: ImProvider,
     externalChatId: string,
-    payload: { title: string; body: string; actionUrl?: string; kind: 'approval' | 'run_result' | 'takeover' },
+    payload: { title: string; body: string; actionUrl?: string; kind: 'approval' | 'run_result' | 'takeover'; approvalId?: string },
   ): Promise<boolean> {
     const imCfg = config.imWebhook
     if (imCfg === undefined) return false
@@ -826,6 +833,28 @@ export function createImGateway(
         const token = await getFeishuAccessToken(imCfg.feishu)
         const headers: Record<string, string> = { 'content-type': 'application/json' }
         if (token !== undefined) headers['authorization'] = `Bearer ${token}`
+        const elements: Array<Record<string, unknown>> = [
+          { tag: 'markdown', content: safeBody + (payload.actionUrl !== undefined ? `\n\n${payload.actionUrl}` : '') },
+        ]
+        if (payload.kind === 'approval' && payload.approvalId !== undefined && payload.approvalId !== '') {
+          elements.push({
+            tag: 'action',
+            actions: [
+              {
+                tag: 'button',
+                type: 'primary',
+                text: { tag: 'plain_text', content: '批准' },
+                value: { approvalId: payload.approvalId, action: 'approve' },
+              },
+              {
+                tag: 'button',
+                type: 'danger',
+                text: { tag: 'plain_text', content: '拒绝' },
+                value: { approvalId: payload.approvalId, action: 'deny' },
+              },
+            ],
+          })
+        }
         const res = await fetchImpl(`${imCfg.feishu.apiBase}/open-apis/im/v1/messages?receive_id_type=chat_id`, {
           method: 'POST',
           headers,
@@ -834,9 +863,7 @@ export function createImGateway(
             msg_type: 'interactive',
             content: JSON.stringify({
               header: { title: { tag: 'plain_text', content: safeTitle } },
-              elements: [
-                { tag: 'markdown', content: safeBody + (payload.actionUrl !== undefined ? `\n\n${payload.actionUrl}` : '') },
-              ],
+              elements,
             }),
           }),
           signal: AbortSignal.timeout(5_000),
@@ -899,6 +926,7 @@ export function createImGateway(
   return {
     listBindings,
     findActiveBindingsForUser,
+    findActiveBindingsForJob,
     disableBindingsForUser,
     recordWebhookDedup,
     getBinding,

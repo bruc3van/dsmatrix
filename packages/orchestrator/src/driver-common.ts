@@ -1,0 +1,84 @@
+/**
+ * Shared constants, validation patterns, spec hashing, and HTTP readiness probe
+ * reused by both `docker-driver.ts` and `kubernetes-driver.ts`.
+ */
+
+import { createHash } from 'node:crypto'
+import type { ContainerRuntimeName, EnsureWorkspaceRequest } from './types.ts'
+
+export const ALLOWED_RUNTIMES = new Set<ContainerRuntimeName>(['runc', 'runsc'])
+
+export const ALLOWED_ENV_KEYS = new Set([
+  'DSMATRIX_SERVER_URL',
+  'DSMATRIX_TENANT_ID',
+  'DSMATRIX_USER_ID',
+  'DSMATRIX_WORKSPACE_ID',
+  'DSMATRIX_WEB_TICKET_SECRET',
+  'DSMATRIX_DEVICE_ID',
+  'DSMATRIX_WEB_BOOTSTRAP_TOKEN',
+  'DSMATRIX_PERSONAL_SCHEDULE_ENABLED',
+  'DSMATRIX_VIRTUAL_DESKTOP',
+  'DSMATRIX_VNC_PORT',
+  'DSMATRIX_CUA_MODE',
+  'DSMATRIX_CUA_DRIVER_CMD',
+])
+
+export const VOLUME_REF_RE = /^dsm-ws-[a-z0-9][a-z0-9._-]{1,120}$/u
+export const WORKSPACE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{1,80}$/u
+
+export function computeSpecHash(
+  req: EnsureWorkspaceRequest,
+  runtime: ContainerRuntimeName,
+  isolationTarget: string,
+): string {
+  const sortedEnv = Object.entries(req.env ?? {})
+    .filter(([k]) => ALLOWED_ENV_KEYS.has(k) && k !== 'DSMATRIX_WEB_BOOTSTRAP_TOKEN')
+    .sort(([a], [b]) => a.localeCompare(b))
+  return createHash('sha256').update(JSON.stringify({
+    image: req.image,
+    runtime,
+    isolationTarget,
+    cpus: req.cpus,
+    memoryLimitBytes: req.memoryLimitBytes,
+    pidsLimit: req.pidsLimit,
+    enableVnc: req.enableVnc === true,
+    vncPort: req.enableVnc === true ? (req.vncPort ?? 6080) : null,
+    shmSizeBytes: req.enableVnc === true ? (req.shmSizeBytes ?? 512 * 1024 * 1024) : null,
+    volumeRef: req.volumeRef,
+    publicUrl: req.publicUrl,
+    trustedHost: req.trustedHost,
+    env: sortedEnv,
+  })).digest('hex').slice(0, 24)
+}
+
+export function buildAllowlistedEnvList(env: Record<string, string> | undefined): Array<[string, string]> {
+  const out: Array<[string, string]> = []
+  for (const [k, v] of Object.entries(env ?? {})) {
+    if (ALLOWED_ENV_KEYS.has(k)) {
+      out.push([k, v])
+    }
+  }
+  return out
+}
+
+export async function waitForEndpointReady(
+  internalEndpoint: string,
+  healthCheckPath: string,
+  readyTimeoutMs: number,
+  probeReady?: (endpoint: string, signal?: AbortSignal) => Promise<boolean>,
+  signal?: AbortSignal,
+): Promise<void> {
+  const deadline = Date.now() + readyTimeoutMs
+  while (Date.now() < deadline) {
+    if (signal?.aborted) throw new Error('workspace_ensure_aborted')
+    const ok = probeReady !== undefined
+      ? await probeReady(internalEndpoint, signal)
+      : await fetch(`${internalEndpoint}${healthCheckPath}`, {
+          method: 'GET',
+          signal: signal ?? AbortSignal.timeout(2_000),
+        }).then((r) => r.status >= 200 && r.status < 500).catch(() => false)
+    if (ok) return
+    await new Promise((r) => setTimeout(r, 250))
+  }
+  throw new Error(`workspace_ready_timeout:${internalEndpoint}`)
+}

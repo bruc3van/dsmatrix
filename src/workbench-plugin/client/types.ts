@@ -251,6 +251,7 @@ export interface RemoteWorkbenchApi {
   listApprovals?(status?: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; approvals?: ApprovalItem[]; error?: string }>>
   decideApproval?(id: string, payload: { action: 'approve' | 'deny' | 'answer' | 'resume' | 'cancel'; note?: string; answers?: Array<{ id: string; selected: string[]; custom?: string }> }, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; approval?: ApprovalItem; error?: string }>>
   requestVncTicket?(id: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; ticket?: string; url?: string; expiresAt?: string; error?: string }>>
+  requestArtifactDownloadTicket?(id: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; ticket?: string; url?: string; expiresAt?: string; error?: string }>>
   getApprovalScreenshot?(id: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; dataUrl?: string | null; error?: string }>>
 }
 

@@ -457,6 +457,7 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
       getApproval: (id, waitMs, signal) => options.session.getApproval(id, waitMs, signal),
       decideApproval: (id, input) => options.session.decideApproval(id, input),
       requestVncTicket: (id) => options.session.requestVncTicket(id),
+      requestArtifactDownloadTicket: (id) => options.session.requestArtifactDownloadTicket(id),
       uploadApprovalScreenshot: (png) => options.session.uploadApprovalScreenshot(png),
       getApprovalScreenshotDataUrl: (id) => options.session.fetchApprovalScreenshotDataUrl(id),
       setVncSession: async (action) => {

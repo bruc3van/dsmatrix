@@ -449,6 +449,7 @@ export interface DownloadPortalPageOptions {
   visitor: VisitorPlatform
   showJoinAddress: boolean
   joinAddress?: string
+  webWorkspaceUrl?: string
 }
 
 function formatPortalMb(bytes: number): string {
@@ -634,7 +635,17 @@ export function downloadPortalPage(options: DownloadPortalPageOptions): string {
         + '</section>'
       : ''
 
-    panelBody = recSection + allSection + joinSection
+    const webSection = options.webWorkspaceUrl
+      ? '<section class="portal-section">'
+        + '<div class="portal-section-title">' + escapeHtml(t('浏览器 Web 工作台', 'Browser Web Workspace')) + '</div>'
+        + '<p class="portal-rec-note">' + escapeHtml(t('无需安装桌面客户端，直接使用公司账号登录隔离的托管 Web 工作台', 'Launch your isolated managed Web workspace directly in the browser using your company account')) + '</p>'
+        + '<a class="button secondary" href="' + escapeHtml(options.webWorkspaceUrl) + '">'
+        + '<span class="button-label">' + escapeHtml(t('打开浏览器 Web 工作台', 'Open Web Workspace')) + '</span>'
+        + '</a>'
+        + '</section>'
+      : ''
+
+    panelBody = recSection + webSection + allSection + joinSection
   }
 
   const subline = release && assets.length > 0

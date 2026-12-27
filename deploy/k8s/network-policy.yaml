@@ -1,0 +1,119 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: workspaces-default-deny
+  namespace: dsmatrix-workspaces
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: workspaces-allow-server-proxy
+  namespace: dsmatrix-workspaces
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/managed-by: dsmatrix-orchestrator
+      app.kubernetes.io/component: workspace
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: dsmatrix
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: dsmatrix-server
+      ports:
+        - protocol: TCP
+          port: 3080
+        - protocol: TCP
+          port: 6080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: workspaces-allow-egress
+  namespace: dsmatrix-workspaces
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/managed-by: dsmatrix-orchestrator
+      app.kubernetes.io/component: workspace
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: dsmatrix
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: dsmatrix-server
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: control-backend-isolate
+  namespace: dsmatrix
+spec:
+  podSelector:
+    matchLabels:
+      dsmatrix.app/tier: backend
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: dsmatrix-server
+      ports:
+        - protocol: TCP
+          port: 5432
+        - protocol: TCP
+          port: 4000
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: orchestrator-only-server
+  namespace: dsmatrix
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: dsmatrix-orchestrator
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: dsmatrix-server
+      ports:
+        - protocol: TCP
+          port: 8091

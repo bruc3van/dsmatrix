@@ -1,7 +1,7 @@
 import { api, errorMessage, workspaceStatusMeta } from './api.ts'
 import { t, tf } from './i18n.ts'
 import {
-  badge, busy, button, callout, confirmAction, empty, field, h, openDialog, pageHead, panel, pill, readOnlyBanner, safeHttpUrl, segmentedControl, select, setFieldError, table, timestamp, toast,
+  badge, busy, button, callout, confirmAction, copyButton, empty, field, h, openDialog, pageHead, panel, pill, readOnlyBanner, segmentedControl, select, setFieldError, table, timestamp, toast,
 } from './ui.ts'
 import type { ConsoleContext, ConsoleUserRecord, WebWorkspaceConsoleRecord, WebWorkspaceListResponse, WebWorkspaceStatus } from './types.ts'
 
@@ -217,14 +217,13 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       {
         label: t('访问地址'),
         cell: (row) => {
-          const href = safeHttpUrl(row.appUrl)
-          if (href === undefined) return h('span', { class: 'mono faint' }, `/app/${row.id}/`)
-          return h('a', {
-            href,
-            target: '_blank',
-            rel: 'noopener noreferrer',
-            class: 'mono',
-          }, `/app/${row.id}/`)
+          const pathLabel = `/app/${row.id}/`
+          const fullUrl = `${location.origin}${pathLabel}`
+          return h('div', {},
+            h('div', { class: 'portal-inline-status' },
+              h('code', { class: 'mono' }, pathLabel),
+              copyButton(fullUrl)),
+            h('div', { class: 'cell-sub' }, t('仅成员本人可访问')))
         },
       },
       {

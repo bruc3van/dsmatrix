@@ -31,6 +31,7 @@
     "package:desktop:dir": "node scripts/package-desktop.mjs --dir",
     "smoke:upstream-desktop": "node scripts/smoke-upstream-desktop.mjs",
     "smoke:server-docker": "node scripts/smoke-server-docker.mjs",
+    "smoke:execution-docker": "node scripts/smoke-execution-docker.mjs",
     "icons:tray": "electron scripts/make-tray-icons.cjs",
     "server": "pnpm run build:console && node apps/server/src/main.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.workbench-plugin.json --noEmit && tsc -p tsconfig.knowledge-plugin.json --noEmit && tsc -p tsconfig.console.json --noEmit",

@@ -284,17 +284,47 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       },
       {
         label: t('原因与脱敏参数'),
-        cell: (row) => h('div', {},
-          h('div', { class: 'cell-title' }, row.reason),
-          Object.keys(row.payload ?? {}).length > 0
-            ? h('pre', { class: 'code approval-payload' }, JSON.stringify(row.payload, null, 0))
-            : null,
-          row.screenshotSha256 !== null && !isSecadmin
-            ? button(t('查看截图'), {
-              kind: 'small ghost',
-              onclick: (ev) => { void openScreenshotModal(row, ev.currentTarget as HTMLButtonElement) },
-            })
-            : null),
+        cell: (row) => {
+          const payload = row.payload ?? {}
+          const payloadKeys = Object.keys(payload)
+          const questions = row.kind === 'user_question' ? parseQuestions(payload) : []
+          let summaryNode: HTMLElement | null = null
+          if (questions.length > 0) {
+            summaryNode = h('div', { class: 'approval-summary' },
+              questions.map((q) => h('div', { class: 'approval-summary-item' },
+                h('div', { class: 'cell-sub' }, q.question),
+                q.options.length > 0
+                  ? h('div', { class: 'title-line' }, q.options.map((opt) => badge(opt, 'plain')))
+                  : null)))
+          } else if (payloadKeys.length > 0) {
+            summaryNode = h('dl', { class: 'approval-kv' },
+              payloadKeys.slice(0, 6).flatMap((k) => {
+                const rawVal = payload[k]
+                const text = typeof rawVal === 'string' ? rawVal : JSON.stringify(rawVal)
+                return [
+                  h('dt', { class: 'mono' }, k),
+                  h('dd', { class: 'mono' }, text.length > 120 ? text.slice(0, 117) + '…' : text),
+                ]
+              }))
+          }
+          return h('div', {},
+            h('div', { class: 'cell-title' },
+              row.reason,
+              row.status === 'pending' && row.approverUserId === null ? ' ' : null,
+              row.status === 'pending' && row.approverUserId === null ? badge(t('公共待审池'), 'warn') : null),
+            summaryNode,
+            payloadKeys.length > 0
+              ? h('details', { class: 'approval-raw' },
+                h('summary', {}, t('原始脱敏参数')),
+                h('pre', { class: 'code approval-payload' }, JSON.stringify(payload, null, 2)))
+              : null,
+            row.screenshotSha256 !== null && !isSecadmin
+              ? button(t('查看截图'), {
+                kind: 'small ghost',
+                onclick: (ev) => { void openScreenshotModal(row, ev.currentTarget as HTMLButtonElement) },
+              })
+              : null)
+        },
       },
       {
         label: t('状态'),

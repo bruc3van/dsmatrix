@@ -101,6 +101,7 @@ const METHOD_DEFS: Readonly<Record<string, MethodDef>> = {
   listApprovals: { parameters: [pStr('status', true)], hasSignal: true, resultSymbol: 'wb:Approvals' },
   decideApproval: { parameters: [pStr('id'), pUnknown('payload')], hasSignal: true, resultSymbol: 'wb:Approval' },
   requestVncTicket: { parameters: [pStr('id')], hasSignal: true, resultSymbol: 'wb:VncTicket' },
+  requestArtifactDownloadTicket: { parameters: [pStr('id')], hasSignal: true, resultSymbol: 'wb:ArtifactTicket' },
   getApprovalScreenshot: { parameters: [pStr('id')], hasSignal: true, resultSymbol: 'wb:ApprovalScreenshot' },
 }
 

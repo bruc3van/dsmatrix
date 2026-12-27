@@ -16,16 +16,16 @@
 
 ## 二、近期推进（P1）
 
-### 1. 统一执行节点、Web 工作台与自主任务调度（阶段零至阶段三）
+### 1. 统一执行节点、Web 工作台与自主任务调度（阶段零至阶段三已完成主体与工程收尾）
 
-详见已定稿设计 [unified-execution-and-automation-design.md](unified-execution-and-automation-design.md)（按阶段零前置基建 + 阶段一至三依次推进，协议演进 `PROTOCOL_VERSION = 14–16`，数据库演进 `Migration 36–38`）：
+对应设计见 [unified-execution-and-automation-design.md](unified-execution-and-automation-design.md)（协议演进 `PROTOCOL_VERSION = 14–16`，数据库演进 `Migration 36–38`）：
 
-- **阶段零（前置基建，两个独立重构 PR，无协议与数据库变更）**：
-  - **0.1 抽离 `packages/runtime-reconciler`**：从 [src/pro/enterprise/reconcile.ts](../src/pro/enterprise/reconcile.ts) 抽离供 `desktop` / `headless` / `web` 共用的纯 Node 对账包并切回桌面端调用。
-  - **0.2 管理控制台 TypeScript + `esbuild` 工程化**：将 `apps/console/` 现有 41 个 `.js` 文件迁移为 `.ts` 编译链路，直接复用 `@dsmatrix/protocol` 与 `@dsmatrix/security-policy/catalog` 共享类型。
-- **阶段一（无头调度与共享执行池，`PROTOCOL_VERSION = 14`、`Migration 36`）**：交付 `@dsmatrix/runner`（含父进程本地 Socket 控制桥）、纯 Host 管控插件 `@dsmatrix/plugin-enterprise-host`（`telemetry` 子模块）与 `deploy/Dockerfile.runner`，支持服务账号隔离、部门私有 Runner 池、Cron 定时批处理、事件流采集与交付物归档。
-- **阶段二（Web 工作台与跨端协同，`PROTOCOL_VERSION = 15`、`Migration 37`）**：2.1 交付无桌面服务器 Web CLI、桌面主进程接入共享本地控制桥与 `user_preferences`/`session_catalog` 同步；2.2 交付独立容器编排代理（`packages/orchestrator`）、`/app/:workspaceId/*` 反代与休眠唤醒以及 `scheduleSync` 个人定时任务同步。
-- **阶段三（自主电脑节点与人工接管，`PROTOCOL_VERSION = 16`、`Migration 38`）**：交付云端持久化 Linux 虚拟桌面与授权物理机自主执行、高危工具主动前置审批、以及登录与验证码场景的 `request_human_takeover` 限时鉴权 noVNC 人工接管与企业 IM 回调绑定。
+- **已完成**：
+  - **阶段零（0.1 / 0.2）**：抽离纯 Node 对账包 `packages/runtime-reconciler`；`apps/console` 迁移至 TypeScript + `esbuild` 编译链路。
+  - **阶段一（`PROTOCOL_VERSION = 14`、`Migration 36`）**：服务账号全路径隔离、部门私有 Runner 池、定时任务与运行级双分支鉴权、独立产物 CAS、`@dsmatrix/runner`、`@dsmatrix/plugin-enterprise-host`（`telemetry`）与 `deploy/Dockerfile.runner`。
+  - **阶段二（`PROTOCOL_VERSION = 15`、`Migration 37`）**：设备码登录与无桌面服务器 Web CLI、`packages/orchestrator`（Docker + Kubernetes 双驱动）、`deploy/k8s/` 部署清单、`/app/:workspaceId/*` 反向代理与唤醒过渡页、`scheduleSync` 与跨端 `user_preferences`/`session_catalog` 同步。
+  - **阶段三（`PROTOCOL_VERSION = 16`、`Migration 38`）**：`deploy/Dockerfile.virtual-desktop`、限时鉴权 HTML5 RFB 3.8 noVNC 接管、桌面客户端专职执行节点模式与紧急停止热键、`remoteApproval` + `request_human_takeover`、工作台「执行与审批」页、企业 IM Webhook 路由与按 `notify_policy` 的终态异步回推，以及 4 份执行面镜像的 CI/Release 流水线与冒烟脚本。
+- **待随发版推进**：打标发布前在 `v*` / `console-v*` 正式流程汇总 `[Unreleased]` 变更日志，并评估同步官网（`dsmatrix-web`）部署与特性说明。
 
 ### 2. 企业安全护栏（阶段二）
 

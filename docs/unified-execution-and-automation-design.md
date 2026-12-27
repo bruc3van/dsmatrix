@@ -1,7 +1,7 @@
 # 统一执行节点、Web 工作台与自主任务调度技术设计
 
 - 日期：2026-12-24（最近修订：2026-12-27）
-- 状态：修订定稿（已对齐 `v2.2.0` 协议 v13 / Migration 35 代码基线、安全护栏方案、上游 `dsh` 源码级精确契约、双层容器隔离网络与阶段零全量工程门禁清单）
+- 状态：已落地（阶段零至阶段三、任务终态 IM 通知回推、Kubernetes 编排驱动与部署清单、离线清单及多镜像 CI/Release 流水线均已实现；代码演进至 `PROTOCOL_VERSION = 16` / `Migration 38`）
 - 基线版本：代码库 `v2.2.0` 基线 `PROTOCOL_VERSION = 13`、`Migration 35`（含安全护栏 `Migration 32`、知识库空间类型与显式目录 `Migration 33`、多实例设备证明防重放 `Migration 34`、知识库增量修订与全文索引 `Migration 35`），本设计按「阶段零（前置基建）→ 阶段一至三」依次演进 `PROTOCOL_VERSION = 14–16` 与 `Migration 36–38`
 - 关联文档：[ADR-0002](adr/0002-desired-state-reconciliation.md)、[ADR-0003](adr/0003-signatures-and-device-proof.md)、[ADR-0004](adr/0004-hard-and-soft-controls.md)、[ADR-0005](adr/0005-portable-storage-tenant-id.md)、[ADR-0010](adr/0010-agent-runtime-pack.md)、[enterprise-knowledge-base-design.md](enterprise-knowledge-base-design.md)、[security-guardrails-design.md](security-guardrails-design.md)、[user-requirements-2026-12-18.md](user-requirements-2026-12-18.md)、[roadmap.md](roadmap.md)
 

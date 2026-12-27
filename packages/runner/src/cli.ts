@@ -67,6 +67,21 @@ function resolveBuiltinPluginsStrict(): BuiltinPluginEntries {
 
 async function main(): Promise<void> {
   const { command, flags } = parseArgs(process.argv.slice(2))
+  if (command === '--help' || command === '-h' || command === 'help' || flags.has('help') || flags.has('h')) {
+    console.log(
+      [
+        'DSMatrix Runner & Web CLI',
+        'Usage: dsmatrix <register|run|login|web> [options]',
+        '',
+        'Commands:',
+        '  register  Register a shared headless runner node',
+        '  run       Start the headless task execution daemon',
+        '  login     Authenticate via device code flow',
+        '  web       Start a managed dsh web workspace host',
+      ].join('\n'),
+    )
+    return
+  }
   const defaultStateDir = process.env['DSMATRIX_RUNNER_DATA_DIR'] ?? join(process.cwd(), '.dsmatrix-runner')
   const stateFile = getStringFlag(flags, 'state') ?? join(defaultStateDir, 'runner-state.enc.json')
 

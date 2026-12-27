@@ -34,12 +34,21 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   const canEdit = ctx.canManageSystem()
   const canDisablePersonal = ctx.canManageSystem() || ctx.canManageSecurity()
 
-  const [jobs, accounts, kbSpaces] = await Promise.all([
+  const [jobs, accounts, kbSpaces, devices, mcps, skills] = await Promise.all([
     api<ScheduledJobRecord[]>('GET', '/admin/api/schedules', undefined, reqOpts),
     api<ServiceAccountRecord[]>('GET', '/admin/api/service-accounts', undefined, reqOpts).catch(() => [] as ServiceAccountRecord[]),
     api<KbSpaceLite[]>('GET', '/admin/api/kb/spaces?includeArchived=0', undefined, reqOpts).catch(() => [] as KbSpaceLite[]),
+    api<Array<{ id: string; hostname?: string; status?: string; device_kind?: string }>>('GET', '/admin/api/devices', undefined, reqOpts).catch(() => []),
+    api<Array<{ id: string; title?: string }>>('GET', '/admin/api/mcps', undefined, reqOpts).catch(() => []),
+    api<Array<{ id: string; title?: string }>>('GET', '/admin/api/skills', undefined, reqOpts).catch(() => []),
   ])
   if (ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) return
+
+  const activeDevices = devices.filter((d) => d.status === 'active')
+  const deviceOptions: Array<[string, string]> = [
+    ['', t('不指定（按节点标签调度）')],
+    ...activeDevices.map((d): [string, string] => [d.id, `${d.hostname ?? d.id}${d.device_kind === 'computer_node' ? ' · 电脑节点' : ''}`]),
+  ]
 
   const activeAccounts = accounts.filter((a) => a.status === 'active')
   const activeAccountIds = new Set(activeAccounts.map((a) => a.id))
@@ -89,12 +98,15 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     const initialArchiveSpace = existing?.archive_kb_space_id ?? ''
     const initialArchivePrefix = existing?.archive_kb_prefix ?? ''
     const initialTargetDeviceId = existing?.target_device_id ?? ''
+    const initialNotifyPolicy: 'on_failure' | 'always' = existing?.notify_policy === 'always' ? 'always' : 'on_failure'
 
     let ownerUserId = initialOwnerUserId
     let scheduleKind: ScheduledJobRecord['schedule_kind'] = initialScheduleKind
     let permissionMode = initialPermMode
     let securityProfile: 'strict' | 'standard' | 'relaxed' = initialSecProfile
     let overlapPolicy = initialOverlap
+    let notifyPolicy: 'on_failure' | 'always' = initialNotifyPolicy
+    let targetDeviceId = initialTargetDeviceId
     let archiveSpaceId = initialArchiveSpace
     let kbPreloadFiles = initialPreload
 
@@ -119,7 +131,68 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     const maxAttemptsInput = h('input', { type: 'number', min: '1', max: '5', value: initialMaxAttempts })
     const timeoutInput = h('input', { type: 'number', min: '30', max: '86400', value: initialTimeout })
     const archivePrefixInput = h('input', { type: 'text', value: initialArchivePrefix, placeholder: 'reports/daily' })
-    const targetDeviceInput = h('input', { type: 'text', value: initialTargetDeviceId, placeholder: t('留空按节点标签调度，填写则定向派发至指定电脑节点') })
+    const localDeviceOptions: Array<[string, string]> = [...deviceOptions]
+    if (initialTargetDeviceId !== '' && !activeDevices.some((d) => d.id === initialTargetDeviceId)) {
+      localDeviceOptions.push([initialTargetDeviceId, initialTargetDeviceId])
+    }
+    const notifyHost = h('div')
+    const renderNotifyControl = (restoreFocus = false): void => {
+      notifyHost.replaceChildren(segmentedControl(
+        [
+          { id: 'on_failure', label: t('仅失败告警') },
+          { id: 'always', label: t('每次完成通知') },
+        ],
+        notifyPolicy,
+        {
+          ariaLabel: t('IM 通知策略'),
+          onchange: (val) => {
+            notifyPolicy = val === 'always' ? 'always' : 'on_failure'
+            renderNotifyControl(true)
+          },
+        },
+      ))
+      if (restoreFocus) {
+        notifyHost.querySelector<HTMLButtonElement>('[aria-pressed="true"], [aria-checked="true"]')?.focus()
+      }
+    }
+    renderNotifyControl(false)
+
+    const mcpSelected = new Set(existing?.allowedMcpIds ?? [])
+    const mcpHint = mcps.length > 0
+      ? h('div', { class: 'checks' }, mcps.slice(0, 12).map((m) => checkboxCard({
+        checked: mcpSelected.has(m.id),
+        title: m.title ? `${m.title} (${m.id})` : m.id,
+        onchange: (checked) => {
+          if (checked) mcpSelected.add(m.id)
+          else mcpSelected.delete(m.id)
+          mcpsInput.value = [...mcpSelected].join(', ')
+        },
+      })))
+      : null
+    const skillSelected = new Set(existing?.allowedSkillIds ?? [])
+    const skillHint = skills.length > 0
+      ? h('div', { class: 'checks' }, skills.slice(0, 12).map((s) => checkboxCard({
+        checked: skillSelected.has(s.id),
+        title: s.title ? `${s.title} (${s.id})` : s.id,
+        onchange: (checked) => {
+          if (checked) skillSelected.add(s.id)
+          else skillSelected.delete(s.id)
+          skillsInput.value = [...skillSelected].join(', ')
+        },
+      })))
+      : null
+    const kbSelected = new Set(existing?.allowedKbSpaceIds ?? [])
+    const kbHint = kbSpaces.length > 0
+      ? h('div', { class: 'checks' }, kbSpaces.slice(0, 12).map((s) => checkboxCard({
+        checked: kbSelected.has(s.id),
+        title: `${s.name} (${s.id})`,
+        onchange: (checked) => {
+          if (checked) kbSelected.add(s.id)
+          else kbSelected.delete(s.id)
+          kbSpacesInput.value = [...kbSelected].join(', ')
+        },
+      })))
+      : null
     const nameErr = h('div', { class: 'error', role: 'alert' })
     const promptErr = h('div', { class: 'error', role: 'alert' })
     const ownerErr = h('div', { class: 'error', role: 'alert' })
@@ -198,7 +271,8 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         || timeoutInput.value !== initialTimeout
         || archiveSpaceId !== initialArchiveSpace
         || archivePrefixInput.value !== initialArchivePrefix
-        || targetDeviceInput.value !== initialTargetDeviceId,
+        || targetDeviceId !== initialTargetDeviceId
+        || notifyPolicy !== initialNotifyPolicy,
       build: (close) => ({
         body: [
           noActiveAccounts ? callout('warn', t('暂无启用中的服务账号，请先前往「服务账号」创建后再配置定时任务')) : null,
@@ -214,7 +288,8 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           field(t('调度表达式'), exprInput, exprHintEl, exprErr),
           field(t('时区 (IANA)'), tzInput),
           field(t('目标节点标签'), labelsInput, t('逗号分隔，留空匹配任意可用节点')),
-          field(t('定向电脑节点 ID（可选）'), targetDeviceInput, t('指定后任务仅派发到该自主电脑节点或虚拟桌面执行')),
+          field(t('定向电脑节点（可选）'), select(localDeviceOptions, targetDeviceId, (v) => { targetDeviceId = v }, t('定向电脑节点（可选）')), t('指定后任务仅派发到该自主电脑节点或虚拟桌面执行')),
+          field(t('IM 通知策略'), notifyHost, t('终态结果或失败告警将推送至任务绑定的企业 IM 会话')),
           field(t('安全防护等级'), secHost),
           field(t('权限模式'), select(permOptions, permissionMode, (v) => {
             permissionMode = v as ScheduledJobRecord['permission_mode']
@@ -229,9 +304,9 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           field(t('最大尝试次数'), maxAttemptsInput, t('范围 1–5；含写操作任务请保持为 1'), maxAttemptsErr),
           field(t('超时时间（秒）'), timeoutInput, t('范围 30–86400 秒'), timeoutErr),
           field(t('允许模型 ID'), modelsInput),
-          field(t('允许 MCP ID'), mcpsInput),
-          field(t('允许 Skill ID'), skillsInput),
-          field(t('允许知识空间 ID'), kbSpacesInput),
+          field(t('允许 MCP ID'), h('div', {}, mcpHint, mcpsInput)),
+          field(t('允许 Skill ID'), h('div', {}, skillHint, skillsInput)),
+          field(t('允许知识空间 ID'), h('div', {}, kbHint, kbSpacesInput)),
           preloadCard,
           field(t('产物归档知识空间'), select(spaceOptions, archiveSpaceId, (v) => { archiveSpaceId = v }, t('产物归档知识空间'))),
           field(t('归档路径前缀'), archivePrefixInput),
@@ -280,7 +355,8 @@ export async function render(ctx: ConsoleContext): Promise<void> {
                 kbPreloadFiles,
                 archiveKbSpaceId: archiveSpaceId || null,
                 archiveKbPrefix: archivePrefixInput.value.trim() || null,
-                targetDeviceId: targetDeviceInput.value.trim() || null,
+                targetDeviceId: targetDeviceId || null,
+                notifyPolicy,
               }
               const btn = ev.currentTarget as HTMLButtonElement
               void busy(btn, async () => {
@@ -384,7 +460,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         label: t('调度规则'),
         cell: (row) => h('div', {},
           h('div', { class: 'mono' }, `${row.schedule_kind} ${row.schedule_expr}`),
-          h('div', { class: 'cell-sub' }, row.time_zone)),
+          h('div', { class: 'cell-sub' }, `${row.time_zone}${row.source_kind !== 'personal_synced' ? ` · ${row.notify_policy === 'always' ? t('每次完成通知') : t('仅失败告警')}` : ''}`)),
       },
       { label: t('下次运行'), cell: (row) => row.next_run_at ? timestamp(row.next_run_at, row.time_zone) : '—' },
       {

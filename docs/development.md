@@ -38,7 +38,11 @@ If upstream desktop packages in the submodule need rebuilding after patch change
 - `src/pro/`: standalone Pro main/preload/enterprise/security/migration extensions compiled with `esbuild` via `scripts/build-pro.mjs` into `.build/`. `src/pro/` never statically imports `upstream/deepseek-harness` or `@deepseek-ai/*` internals.
 - `src/workbench-plugin/`: unified Enterprise Workbench & Desktop Settings UI plugin built via `scripts/build-workbench-plugin.mjs` into `.build/workbench-plugin`.
 - `packages/knowledge-plugin/`: standard Cordis Host + Client knowledge base plugin built via `scripts/build-knowledge-plugin.mjs` into `.build/knowledge-plugin`.
-- `packages/protocol/`, `apps/server/`, `apps/console/`: shared enterprise desire-state protocol (including optional `cua.disabled` policy), management server, LLM/MCP proxy, and Web Admin Console.
+- `packages/runtime-reconciler/`: pure Node multi-profile desired-state reconciler shared by `desktop`, `headless`, and `web`.
+- `packages/enterprise-host-plugin/`: host-only Cordis runtime governance plugin (`auth`, `telemetry`, `scheduleSync`, `remoteApproval`) with zero client bundle and zero static `@deepseek-ai/*` imports.
+- `packages/runner/`: isolated headless task runner, Linux `dsmatrix` Web CLI, local control bridge, and authenticated virtual-desktop noVNC bridge.
+- `packages/orchestrator/`: least-privilege container orchestrator proxy supporting both `docker` and `kubernetes` drivers (isolated from `apps/server`); Kubernetes manifests live in `deploy/k8s/`.
+- `packages/protocol/`, `apps/server/`, `apps/console/`: shared enterprise desire-state protocol (`PROTOCOL_VERSION = 16`, including `cua.mode` and `schedule`), management server, LLM/MCP proxy, IM webhook gateway, `/app/:workspaceId/*` reverse proxy, and TypeScript + `esbuild` Web Admin Console.
 
 ## Verification
 
@@ -79,9 +83,15 @@ pnpm run check:console                  # admin console build & integration test
 pnpm run check:knowledge-server         # enterprise knowledge base server & permissions suite
 pnpm run check:knowledge-plugin         # enterprise knowledge base real Loader plugin suite
 pnpm run check:knowledge-console        # enterprise knowledge base console UI checks
+pnpm run check:automation-server        # Phase 1 automation control-plane & runner pool checks
+pnpm run check:web-platform             # Phase 2 web platform, Docker/K8s orchestrator & proxy checks
+pnpm run check:phase3-autonomous        # Phase 3 computer nodes, approvals, noVNC & IM checks
+pnpm run check:runner                   # headless runner, control bridge & isolation checks
+pnpm run check:upstream-cordis-seams    # real upstream Loader service seam integration checks
 pnpm run check:ci:postgres              # auto-provision isolated databases and run PostgreSQL server suites
 pnpm run check:coverage                 # emit source coverage report across core node:test suites
 pnpm run smoke:server-docker            # build production Dockerfile and verify container /healthz & console
+pnpm run smoke:execution-docker         # build and smoke-test orchestrator/runner/web/virtual-desktop images
 ```
 
 ## Packaging and smoke verification
@@ -114,4 +124,4 @@ pnpm run check:mac-signature
 ## Releasing a version
 
 - **Desktop client (`v*`)**: Push a `v*` tag to trigger `.github/workflows/release.yml`, which validates the tag, builds and tests all four targets (`mac-arm64`, `mac-x64`, `win-x64`, `linux-x64`) using `node scripts/package-desktop.mjs <target> --release`, generates `SHA256SUMS.txt` and `dsmatrix-latest.json`, and publishes the GitHub Release.
-- **Management console and server (`console-v*`)**: Keep `apps/server/package.json` and `apps/console/package.json` at the same version and push a `console-v*` tag to trigger `.github/workflows/release-console.yml`, which runs server and gateway checks against PostgreSQL before publishing the `ghcr.io/bruc3van/dsmatrix-server` container image and GitHub Release.
+- **Management console and server (`console-v*`)**: Keep `apps/server/package.json` and `apps/console/package.json` at the same version and push a `console-v*` tag to trigger `.github/workflows/release-console.yml`, which runs server and gateway checks against PostgreSQL before building, smoke-testing, and publishing all 5 container images (`dsmatrix-server`, `dsmatrix-orchestrator`, `dsmatrix-runner`, `dsmatrix-web`, `dsmatrix-virtual-desktop`) to GHCR and the GitHub Release. Kubernetes manifests are provided in `deploy/k8s/`.

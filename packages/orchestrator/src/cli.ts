@@ -5,8 +5,9 @@
  */
 
 import { createDockerDriver } from './docker-driver.ts'
+import { createKubernetesDriver } from './kubernetes-driver.ts'
 import { createOrchestratorServer } from './server.ts'
-import type { ContainerRuntimeName, OrchestratorServerConfig } from './types.ts'
+import type { ContainerRuntimeDriver, ContainerRuntimeName, OrchestratorDriverName, OrchestratorServerConfig } from './types.ts'
 
 function envInt(name: string, fallback: number, min: number, max: number): number {
   const raw = process.env[name]?.trim()
@@ -49,17 +50,34 @@ async function main(): Promise<void> {
     readyTimeoutMs: envInt('DSMATRIX_ORCHESTRATOR_READY_TIMEOUT_MS', 30000, 1000, 120000),
   }
 
-  const driver = createDockerDriver({
-    socketPath: process.env['DOCKER_SOCKET_PATH']?.trim() || '/var/run/docker.sock',
-    containerRuntime: config.containerRuntime,
-    execNetwork: config.execNetwork,
-    bindHost: config.bindHost,
-    returnHost: config.returnHost,
-    readyTimeoutMs: config.readyTimeoutMs,
-  })
+  const driverNameRaw = (process.env['DSMATRIX_ORCHESTRATOR_DRIVER']?.trim().toLowerCase() || 'docker') as OrchestratorDriverName
+  if (driverNameRaw !== 'docker' && driverNameRaw !== 'kubernetes') {
+    throw new Error('DSMATRIX_ORCHESTRATOR_DRIVER must be docker or kubernetes')
+  }
+
+  const driver: ContainerRuntimeDriver = driverNameRaw === 'kubernetes'
+    ? createKubernetesDriver({
+        ...(process.env['DSMATRIX_K8S_API_URL']?.trim() ? { apiBaseUrl: process.env['DSMATRIX_K8S_API_URL'].trim() } : {}),
+        ...(process.env['DSMATRIX_K8S_NAMESPACE']?.trim() ? { namespace: process.env['DSMATRIX_K8S_NAMESPACE'].trim() } : {}),
+        ...(process.env['DSMATRIX_K8S_STORAGE_CLASS']?.trim() ? { storageClassName: process.env['DSMATRIX_K8S_STORAGE_CLASS'].trim() } : {}),
+        ...(process.env['DSMATRIX_K8S_RUNTIME_CLASS']?.trim() ? { runtimeClassName: process.env['DSMATRIX_K8S_RUNTIME_CLASS'].trim() } : {}),
+        ...(process.env['DSMATRIX_K8S_TOKEN_FILE']?.trim() ? { tokenFile: process.env['DSMATRIX_K8S_TOKEN_FILE'].trim() } : {}),
+        ...(process.env['DSMATRIX_K8S_CA_FILE']?.trim() ? { caFile: process.env['DSMATRIX_K8S_CA_FILE'].trim() } : {}),
+        ...(process.env['DSMATRIX_K8S_WORKSPACE_SA']?.trim() ? { workspaceServiceAccount: process.env['DSMATRIX_K8S_WORKSPACE_SA'].trim() } : {}),
+        containerRuntime: config.containerRuntime,
+        readyTimeoutMs: config.readyTimeoutMs,
+      })
+    : createDockerDriver({
+        socketPath: process.env['DOCKER_SOCKET_PATH']?.trim() || '/var/run/docker.sock',
+        containerRuntime: config.containerRuntime,
+        execNetwork: config.execNetwork,
+        bindHost: config.bindHost,
+        returnHost: config.returnHost,
+        readyTimeoutMs: config.readyTimeoutMs,
+      })
   const handle = createOrchestratorServer(config, driver)
   const addr = await handle.listen()
-  console.log(`[orchestrator] listening on ${addr} (runtime=${config.containerRuntime}, network=${config.execNetwork}, images=${config.allowedImages.join(',')})`)
+  console.log(`[orchestrator] listening on ${addr} (driver=${driverNameRaw}, runtime=${config.containerRuntime}, network=${config.execNetwork}, images=${config.allowedImages.join(',')})`)
 
   let closing = false
   for (const sig of ['SIGINT', 'SIGTERM'] as const) {

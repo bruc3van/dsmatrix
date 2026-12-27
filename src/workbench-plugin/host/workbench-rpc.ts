@@ -361,6 +361,14 @@ export function createWorkbenchRemoteService(config: WorkbenchRpcConfig) {
       }
       return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
     },
+    async requestArtifactDownloadTicket(id: string, signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('POST', `/artifacts/${encodeURIComponent(id)}/download-ticket`, {}, signal)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        const rec = res.data as Record<string, unknown>
+        return { ok: true, ticket: rec['ticket'], url: rec['url'], expiresAt: rec['expiresAt'] }
+      }
+      return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
+    },
     async getApprovalScreenshot(id: string, signal?: AbortSignal): Promise<unknown> {
       const res = await callLocalControlBridge('GET', `/approvals/${encodeURIComponent(id)}/screenshot`, undefined, signal)
       if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {

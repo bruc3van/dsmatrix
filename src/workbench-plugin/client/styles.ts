@@ -2863,6 +2863,30 @@ ${releaseNotesCss('.dsh_wb_updateNotes', {
   opacity: 0.5;
   cursor: not-allowed;
 }
+.dsh_wb_execSwitchList {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.dsh_wb_execDetailBox {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  margin-top: 4px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-base);
+}
+.dsh_wb_execEventRow {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-secondary);
+}
 .dsh_wb_execApprovalCard {
   width: 100%;
   padding: 14px 16px;

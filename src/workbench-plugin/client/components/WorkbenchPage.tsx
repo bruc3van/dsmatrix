@@ -119,6 +119,7 @@ export function WorkbenchPage({
   const [busyAction, setBusyAction] = useState<'sync' | 'use-personal' | 'sign-out' | 'sign-out-confirmed' | null>(null)
   const [banner, setBanner] = useState<{ text: string; isError: boolean } | null>(null)
   const [execSyncEpoch, setExecSyncEpoch] = useState<number>(0)
+  const [pendingApprovalsCount, setPendingApprovalsCount] = useState<number>(0)
   const mountedRef = useRef(true)
   const syncTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(() => {
@@ -144,6 +145,31 @@ export function WorkbenchPage({
       void onLoadQuotasRef.current?.()
     }
   }, [entMode, entUser])
+
+  useEffect(() => {
+    if (entMode !== 'server' || entUser === undefined || typeof bridge.connection.enterpriseApprovals !== 'function') return
+    let active = true
+    const pollPending = async () => {
+      let res: Awaited<ReturnType<NonNullable<typeof bridge.connection.enterpriseApprovals>>> | null = null
+      try {
+        res = await bridge.connection.enterpriseApprovals?.('pending') ?? null
+      } catch (_ignorePollErr) {
+        // Keep previous badge count when transient poll fails.
+      }
+      if (active && res && Array.isArray(res.approvals)) {
+        setPendingApprovalsCount(res.approvals.length)
+      }
+    }
+    void pollPending()
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      void pollPending()
+    }, 15_000)
+    return () => {
+      active = false
+      clearInterval(timer)
+    }
+  }, [bridge.connection, entMode, entUser])
 
   const handleRefreshEnterprise = useCallback(async () => {
     const res = await onEnterpriseAction('sync')
@@ -354,7 +380,12 @@ export function WorkbenchPage({
     ...(ent.mode === 'server'
       ? [
           { id: 'knowledge' as const, label: t('wb.tab.knowledge'), count: knowledgeAvailable ? knowledgeSpaces.length : undefined },
-          { id: 'execution' as const, label: t('wb.tab.execution') },
+          {
+            id: 'execution' as const,
+            label: t('wb.tab.execution'),
+            count: pendingApprovalsCount > 0 ? pendingApprovalsCount : undefined,
+            attention: pendingApprovalsCount > 0,
+          },
         ]
       : []),
     { id: 'client', label: t('wb.tab.client'), attention: runtimeAttention },
@@ -509,6 +540,7 @@ export function WorkbenchPage({
                 t={t}
                 bridge={bridge}
                 onRefreshStatus={onRefreshStatus}
+                onPendingApprovalsChange={setPendingApprovalsCount}
               />
             )}
             {activeEnterpriseTab === 'client' && (

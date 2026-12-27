@@ -2,6 +2,28 @@
 
 本文件记录 **DSMatrix（DS矩阵）桌面客户端**（tag 前缀为 `v*`）各版本的主要特性变化。历史版本（`0.14.0-rc.9` 及更早，原产品名 DSH Desktop Pro）中的常规修复不再赘述，仅保留安全相关的加固记录。企业管理控制台与服务端的独立更新记录请见 [控制台与管理服务端更新日志](apps/console/CHANGELOG.md)（tag 前缀为 `console-v*`）。
 
+## [Unreleased]
+
+### 新功能
+
+- **企业工作台新增「执行与审批」视图**：支持在桌面客户端与浏览器 Web 工作台查看名下在线执行节点（物理电脑节点与云端虚拟桌面）、向指定节点派发远程任务并关联轻量会话目录、处理带脱敏参数与现场截图的工具审批/交互询问/人工接管卡片、浏览个人定时任务及下载本人运行交付产物。
+- **专职执行节点模式与日常办公机保护**：桌面客户端新增「以自主电脑节点身份登记本机」与「允许从其他端向本机远程派单」开关，日常办公机接受远程指令时锁定 `cua.mode = 'approval-required'` 并启用 `cua-animations` 受控窗口高亮边框；新增全局紧急停止快捷键（默认 `CommandOrControl+Alt+Shift+Escape`）与本机设备任务轮询器。
+- **跨端偏好与轻量会话目录同步**：接入 `user_preferences` 与 `session_catalog` 同步，支持在同一成员的桌面客户端与 Web 工作台间共享偏好与会话元数据；在托管 Web 工作区（`web_managed`）下自动隐藏并禁用切换个人模式与离开组织入口。
+- **Linux 无桌面服务器 Web CLI 与本地控制桥**：支持通过 `dsmatrix login`（设备码授权）与 `dsmatrix web` 启动托管 `dsh --profile web` 工作台；桌面主进程与 `@dsmatrix/runner` 共用本地控制桥（`DSH_PRO_CONTROL_BRIDGE_*`），集中代理设备证明签名与串行 OAuth 令牌刷新。
+
+### 改进
+
+- **多 Profile 期望状态对账收敛**：桌面客户端切至调用 `@dsmatrix/runtime-reconciler`（`targetProfile: 'desktop'`），按 Profile 分桶记录受管台账并支持非 Electron 环境下的 HMAC 插件策略锁定与 PTC `disableNodeApi: true` 联动。
+- **工作台纯浏览器挂载适配**：`dsmatrix-workbench` 客户端补齐 `@deepseek-ai/dsh-api-gateway` 与 `@deepseek-ai/dsh-api-remotes` 注入，在无 Electron 环境下通过 `ctx.remote.workbench` 渲染一致的企业工作台，并按运行环境裁剪桌面专属操作。
+
+### 安全加固
+
+- **桌面操控三态策略与物理桌面接管边界**：消费协议 `PROTOCOL_VERSION = 16` 下发的 `cua.mode`（`disabled` / `approval-required` / `enabled`）与 `schedule.personalEnabled` 策略，多场景包叠加按最严值合并；真实物理电脑节点遇到登录或验证码时仅回传只读截图通知机主本地处理，客户端不提供反向键鼠远控通道。
+
+### 升级兼容性说明
+
+本版本对应协议版本由 `PROTOCOL_VERSION = 13` 演进至 `16`（分别引入遥测策略、跨端偏好同步与桌面操控 `cua.mode` 三态/个人定时任务开关），无破坏性本地历史会话变更。企业部署请先将管理服务端升级至配套版本，再升级桌面客户端；桌面客户端连接旧版管理服务端时按服务端能力字段自动运行，无需提前开启自主执行节点功能。
+
 ## [2.2.0] - 2026-12-27
 
 ### 新功能

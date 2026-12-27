@@ -17,6 +17,8 @@ services:
       DSMATRIX_ORCHESTRATOR_URL: ${DSMATRIX_ORCHESTRATOR_URL:-}
       DSMATRIX_ORCHESTRATOR_TOKEN: ${DSMATRIX_ORCHESTRATOR_TOKEN:-}
       DSMATRIX_WEB_IMAGE: ${DSMATRIX_WEB_IMAGE:-dsmatrix-offline/web:__VERSION__-amd64}
+      DSMATRIX_VIRTUAL_DESKTOP_IMAGE: ${DSMATRIX_VIRTUAL_DESKTOP_IMAGE:-dsmatrix-offline/virtual-desktop:__VERSION__-amd64}
+      DSMATRIX_VNC_TAKEOVER_TIMEOUT_SECONDS: ${DSMATRIX_VNC_TAKEOVER_TIMEOUT_SECONDS:-300}
       DSMATRIX_WEB_IDLE_MINUTES: ${DSMATRIX_WEB_IDLE_MINUTES:-30}
       DSMATRIX_WEB_MAX_ACTIVE: ${DSMATRIX_WEB_MAX_ACTIVE:-20}
       DATABASE_URL: postgres://dsmatrix:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/dsmatrix
@@ -65,7 +67,7 @@ services:
       DSMATRIX_ORCHESTRATOR_HOST: 0.0.0.0
       DSMATRIX_ORCHESTRATOR_PORT: '8091'
       DSMATRIX_ORCHESTRATOR_TOKEN: ${DSMATRIX_ORCHESTRATOR_TOKEN:-}
-      DSMATRIX_ORCHESTRATOR_ALLOWED_IMAGES: ${DSMATRIX_ORCHESTRATOR_ALLOWED_IMAGES:-dsmatrix-offline/web:__VERSION__-amd64}
+      DSMATRIX_ORCHESTRATOR_ALLOWED_IMAGES: ${DSMATRIX_ORCHESTRATOR_ALLOWED_IMAGES:-dsmatrix-offline/web:__VERSION__-amd64,dsmatrix-offline/virtual-desktop:__VERSION__-amd64}
       DSMATRIX_CONTAINER_RUNTIME: ${DSMATRIX_CONTAINER_RUNTIME:-runc}
       DSMATRIX_EXEC_NETWORK: ${DSMATRIX_EXEC_NETWORK:-dsmatrix-exec-net}
       DSMATRIX_ORCHESTRATOR_MAX_ACTIVE: ${DSMATRIX_ORCHESTRATOR_MAX_ACTIVE:-20}
@@ -75,6 +77,28 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
     networks:
       - dsmatrix-app-net
+  runner:
+    profiles: ['runner']
+    image: dsmatrix-offline/runner:__VERSION__-amd64
+    platform: linux/amd64
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DSMATRIX_SERVER_URL: ${DSMATRIX_INTERNAL_SERVER_URL:-http://host.docker.internal:8080}
+      DSMATRIX_RUNNER_DATA_DIR: /data/runner
+      DSMATRIX_RUNNER_CONCURRENCY: ${DSMATRIX_RUNNER_CONCURRENCY:-1}
+      DSMATRIX_RUNNER_MASTER_KEY: ${DSMATRIX_RUNNER_MASTER_KEY:-}
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
+    volumes:
+      - runner-data:/data/runner
+    networks:
+      - dsmatrix-exec-net
 networks:
   dsmatrix-backend-net:
     internal: true
@@ -88,3 +112,4 @@ networks:
 volumes:
   postgres-data:
   server-data:
+  runner-data:

@@ -22,4 +22,9 @@ curl --fail http://127.0.0.1:8080/healthz
 
 - DSMatrix 镜像：`ghcr.io/__OWNER__/dsmatrix-server@sha256:__SERVER_DIGEST__`
 - PostgreSQL 镜像：`postgres@sha256:__POSTGRES_DIGEST__`（Linux AMD64）
+- 可选执行面镜像（需按需另行导入并配合 `--profile web` / `--profile runner` 启动）：
+  - `ghcr.io/__OWNER__/dsmatrix-orchestrator:__VERSION__`（隔离容器编排代理，默认允许 `dsmatrix-offline/web:__VERSION__-amd64` 与 `dsmatrix-offline/virtual-desktop:__VERSION__-amd64`）
+  - `ghcr.io/__OWNER__/dsmatrix-runner:__VERSION__`（无头定时任务执行节点，`--profile runner`）
+  - `ghcr.io/__OWNER__/dsmatrix-web:__VERSION__`（单用户托管 Web 工作区镜像）
+  - `ghcr.io/__OWNER__/dsmatrix-virtual-desktop:__VERSION__`（云端 Linux 虚拟桌面与 noVNC 镜像，对应变量 `DSMATRIX_VIRTUAL_DESKTOP_IMAGE`）
 - [DSMatrix 发布说明](https://github.com/__OWNER__/dsmatrix/releases/tag/console-v__VERSION__)

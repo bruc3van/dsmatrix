@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: dsmatrix
+  labels:
+    app.kubernetes.io/part-of: dsmatrix
+    dsmatrix.app/plane: control
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: dsmatrix-workspaces
+  labels:
+    app.kubernetes.io/part-of: dsmatrix
+    dsmatrix.app/plane: execution

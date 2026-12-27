@@ -5,8 +5,14 @@
  * named volume prefix boundaries.
  */
 
-import { createHash } from 'node:crypto'
 import http from 'node:http'
+import {
+  ALLOWED_ENV_KEYS,
+  ALLOWED_RUNTIMES,
+  VOLUME_REF_RE,
+  WORKSPACE_ID_RE,
+  computeSpecHash as computeSharedSpecHash,
+} from './driver-common.ts'
 import type { ContainerRuntimeDriver, ContainerRuntimeName, EnsureWorkspaceRequest, WorkspaceRuntimeStatus } from './types.ts'
 
 export interface DockerDriverOptions {
@@ -30,23 +36,6 @@ interface DockerResponse {
 }
 
 const FORBIDDEN_NETWORKS = new Set(['host', 'bridge', 'default', 'dsmatrix-backend-net', 'dsmatrix-app-net'])
-const ALLOWED_RUNTIMES = new Set<ContainerRuntimeName>(['runc', 'runsc'])
-const ALLOWED_ENV_KEYS = new Set([
-  'DSMATRIX_SERVER_URL',
-  'DSMATRIX_TENANT_ID',
-  'DSMATRIX_USER_ID',
-  'DSMATRIX_WORKSPACE_ID',
-  'DSMATRIX_WEB_TICKET_SECRET',
-  'DSMATRIX_DEVICE_ID',
-  'DSMATRIX_WEB_BOOTSTRAP_TOKEN',
-  'DSMATRIX_PERSONAL_SCHEDULE_ENABLED',
-  'DSMATRIX_VIRTUAL_DESKTOP',
-  'DSMATRIX_VNC_PORT',
-  'DSMATRIX_CUA_MODE',
-  'DSMATRIX_CUA_DRIVER_CMD',
-])
-const VOLUME_REF_RE = /^dsm-ws-[a-z0-9][a-z0-9._-]{1,120}$/u
-const WORKSPACE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{1,80}$/u
 
 function isForbiddenNetwork(name: string): boolean {
   const lower = name.trim().toLowerCase()
@@ -57,24 +46,7 @@ function isForbiddenNetwork(name: string): boolean {
 }
 
 function computeSpecHash(req: EnsureWorkspaceRequest, runtime: ContainerRuntimeName, execNetwork: string): string {
-  const sortedEnv = Object.entries(req.env ?? {})
-    .filter(([k]) => ALLOWED_ENV_KEYS.has(k) && k !== 'DSMATRIX_WEB_BOOTSTRAP_TOKEN')
-    .sort(([a], [b]) => a.localeCompare(b))
-  return createHash('sha256').update(JSON.stringify({
-    image: req.image,
-    runtime,
-    execNetwork,
-    cpus: req.cpus,
-    memoryLimitBytes: req.memoryLimitBytes,
-    pidsLimit: req.pidsLimit,
-    enableVnc: req.enableVnc === true,
-    vncPort: req.enableVnc === true ? (req.vncPort ?? 6080) : null,
-    shmSizeBytes: req.enableVnc === true ? (req.shmSizeBytes ?? 512 * 1024 * 1024) : null,
-    volumeRef: req.volumeRef,
-    publicUrl: req.publicUrl,
-    trustedHost: req.trustedHost,
-    env: sortedEnv,
-  })).digest('hex').slice(0, 24)
+  return computeSharedSpecHash(req, runtime, execNetwork)
 }
 
 function containerNameFor(workspaceId: string): string {

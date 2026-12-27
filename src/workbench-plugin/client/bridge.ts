@@ -157,6 +157,14 @@ function unwrapRemoteResult<T>(res: RemoteWorkbenchResult<T>): T {
 }
 
 export function createRemoteWorkbenchBridge(remote: RemoteWorkbenchApi): DesktopBridge {
+  let lastKnownServerOrigin: string | undefined
+  const isAllowedServerUrl = (resolved: URL, requiredPathPrefix: string): boolean => {
+    if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') return false
+    if (!resolved.pathname.startsWith(requiredPathPrefix)) return false
+    const allowedOrigins = new Set<string>([window.location.origin])
+    if (lastKnownServerOrigin !== undefined) allowedOrigins.add(lastKnownServerOrigin)
+    return allowedOrigins.has(resolved.origin)
+  }
   const unsupportedUpdate: UpdateState = {
     phase: 'unsupportedPlatform',
     currentVersion: '',
@@ -172,6 +180,13 @@ export function createRemoteWorkbenchBridge(remote: RemoteWorkbenchApi): Desktop
       restart: async () => ({ started: false, error: 'unsupported_in_web' }),
       getStatus: async () => {
         const status = unwrapRemoteResult(await remote.getStatus())
+        if (typeof status.targetUrl === 'string' && status.targetUrl.trim() !== '') {
+          try {
+            lastKnownServerOrigin = new URL(status.targetUrl).origin
+          } catch (_badTargetUrl) {
+            // Keep existing origin fallback when targetUrl is non-URL.
+          }
+        }
         return {
           ...status,
           runtimeEnvironment: status.runtimeEnvironment ?? (status.enterprise?.webManaged === true ? 'web_managed' : 'web_cli'),
@@ -207,15 +222,34 @@ export function createRemoteWorkbenchBridge(remote: RemoteWorkbenchApi): Desktop
         }
         let resolved: URL
         try {
-          resolved = new URL(ticket.url, window.location.origin)
+          resolved = new URL(ticket.url, lastKnownServerOrigin ?? window.location.origin)
         } catch (_badUrl) {
           // Reject malformed VNC launch URLs.
           return { ok: false, error: 'invalid_vnc_url' }
         }
-        if (resolved.origin !== window.location.origin || !resolved.pathname.startsWith('/v1/computer-nodes/')) {
+        if (!isAllowedServerUrl(resolved, '/v1/computer-nodes/')) {
           return { ok: false, error: 'invalid_vnc_url' }
         }
-        window.open(resolved.pathname + resolved.search, '_blank', 'noopener,noreferrer')
+        window.open(resolved.href, '_blank', 'noopener,noreferrer')
+        return { ok: true }
+      },
+      downloadEnterpriseRunArtifact: async (artifactId) => {
+        if (!remote.requestArtifactDownloadTicket) return { ok: false, error: 'unsupported' }
+        const ticket = unwrapRemoteResult(await remote.requestArtifactDownloadTicket(artifactId))
+        if (!ticket.ok || typeof ticket.url !== 'string') {
+          return { ok: false, error: ticket.error ?? 'unavailable' }
+        }
+        let resolved: URL
+        try {
+          resolved = new URL(ticket.url, lastKnownServerOrigin ?? window.location.origin)
+        } catch (_badUrl) {
+          // Reject malformed artifact download URLs.
+          return { ok: false, error: 'invalid_artifact_url' }
+        }
+        if (!isAllowedServerUrl(resolved, '/v1/artifacts/')) {
+          return { ok: false, error: 'invalid_artifact_url' }
+        }
+        window.open(resolved.href, '_blank', 'noopener,noreferrer')
         return { ok: true }
       },
       setBundledMarketEnabled: async () => ({ enabled: false }),

@@ -754,6 +754,7 @@ export interface AutomationStoreDeps {
   sealer: Sealer
   approvalStore?: ApprovalStore
   leaseTtlMs?: number
+  onRunTerminal?: (run: TaskRunRow) => Promise<void> | void
 }
 
 export type LeaseHolder = string | { readonly kind: 'runner' | 'device'; readonly id: string }
@@ -763,8 +764,15 @@ function normalizeLeaseHolder(holder: LeaseHolder): { kind: 'runner' | 'device';
 }
 
 export function createAutomationStore(deps: AutomationStoreDeps) {
-  const { db, tenantId, artifactsDir, store, composer, metering, knowledgeStore, gateway, sealer, approvalStore } = deps
+  const { db, tenantId, artifactsDir, store, composer, metering, knowledgeStore, gateway, sealer, approvalStore, onRunTerminal } = deps
   const leaseTtlMs = deps.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS
+
+  const emitRunTerminal = (run: TaskRunRow | undefined): void => {
+    if (onRunTerminal === undefined || run === undefined) return
+    void Promise.resolve(onRunTerminal(run)).catch((err: unknown) => {
+      console.warn('[automation] onRunTerminal callback failed:', run.id, err instanceof Error ? err.message : String(err))
+    })
+  }
 
   async function isUserInDepartmentSubtree(userDeptId: string | null, runnerDeptId: string | null): Promise<boolean> {
     if (runnerDeptId === null || runnerDeptId === '') return true
@@ -1044,10 +1052,11 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
       )
       for (const run of activeRuns) {
         await revokeRunCredentials(run.id, run.gateway_key_sealed)
-        await db.run(
-          "UPDATE task_runs SET status = 'cancelled', cancelled = 1, error_summary = 'runner_revoked', finished_at = $1 WHERE tenant_id = $2 AND id = $3",
+        const updated = await db.run(
+          "UPDATE task_runs SET status = 'cancelled', cancelled = 1, error_summary = 'runner_revoked', finished_at = $1 WHERE tenant_id = $2 AND id = $3 AND status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')",
           [now, tenantId, run.id],
         )
+        if (updated === 1) emitRunTerminal(await getRun(run.id))
       }
     }
     await store.audit({
@@ -1545,7 +1554,7 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
       } catch (composeErr) {
         await cleanupIssuedCredentials()
         const errMessage = composeErr instanceof Error ? composeErr.message : String(composeErr)
-        await db.run(
+        const failedUpdated = await db.run(
           "UPDATE task_runs SET status = 'failed', error_summary = $1, finished_at = $2, lease_token = NULL, lease_expires_at = NULL WHERE tenant_id = $3 AND id = $4 AND lease_token = $5",
           ['compose_error: ' + errMessage.slice(0, 500), Date.now(), tenantId, run.id, leaseToken],
         )
@@ -1555,6 +1564,7 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
             [Date.now(), tenantId, run.job_id],
           )
         }
+        if (failedUpdated === 1) emitRunTerminal(await getRun(run.id))
         await store.audit({
           actorType: 'system',
           action: 'run.compose_failed',
@@ -1566,7 +1576,7 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
 
       if (!composed.ok) {
         await cleanupIssuedCredentials()
-        await db.run(
+        const failedUpdated = await db.run(
           "UPDATE task_runs SET status = 'failed', error_summary = $1, finished_at = $2, lease_token = NULL, lease_expires_at = NULL WHERE tenant_id = $3 AND id = $4 AND lease_token = $5",
           [composed.reason + ': ' + composed.message, Date.now(), tenantId, run.id, leaseToken],
         )
@@ -1576,6 +1586,7 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
             [Date.now(), tenantId, run.job_id],
           )
         }
+        if (failedUpdated === 1) emitRunTerminal(await getRun(run.id))
         await store.audit({
           actorType: 'system',
           action: 'run.compose_failed',
@@ -1864,7 +1875,7 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     } catch (composeErr) {
       await cleanupIssuedCredentials()
       const errMessage = composeErr instanceof Error ? composeErr.message : String(composeErr)
-      await db.run(
+      const failedUpdated = await db.run(
         "UPDATE task_runs SET status = 'failed', error_summary = $1, finished_at = $2, lease_token = NULL, lease_expires_at = NULL WHERE tenant_id = $3 AND id = $4 AND lease_token = $5",
         ['compose_error: ' + errMessage.slice(0, 500), Date.now(), tenantId, run.id, leaseToken],
       )
@@ -1874,11 +1885,12 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
           [Date.now(), tenantId, run.job_id],
         )
       }
+      if (failedUpdated === 1) emitRunTerminal(await getRun(run.id))
       return null
     }
     if (!composed.ok) {
       await cleanupIssuedCredentials()
-      await db.run(
+      const failedUpdated = await db.run(
         "UPDATE task_runs SET status = 'failed', error_summary = $1, finished_at = $2, lease_token = NULL, lease_expires_at = NULL WHERE tenant_id = $3 AND id = $4 AND lease_token = $5",
         [composed.reason + ': ' + composed.message, Date.now(), tenantId, run.id, leaseToken],
       )
@@ -1888,6 +1900,7 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
           [Date.now(), tenantId, run.job_id],
         )
       }
+      if (failedUpdated === 1) emitRunTerminal(await getRun(run.id))
       return null
     }
     const stillValid = await db.get<{ id: string }>(
@@ -2303,6 +2316,7 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
         ...(holder.kind === 'runner' ? { runnerId: holder.id } : { deviceId: holder.id }),
       },
     })
+    emitRunTerminal(await getRun(runId))
 
     return { ok: true, status, archivedCount, ...(archiveWarning !== undefined ? { archiveWarning } : {}) }
   }
@@ -2347,7 +2361,9 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
       await approvalStore.cancelPendingApprovalsForRun(runId, reason, now)
     }
     await store.audit({ actorType, actorId, action: 'run.cancelled', target: runId, detail: { reason } })
-    return (await getRun(runId)) as TaskRunRow
+    const latestRun = (await getRun(runId)) as TaskRunRow
+    if (cancelledDirectly) emitRunTerminal(latestRun)
+    return latestRun
   }
 
   async function pauseAndRevokeForOffboard(ownerUserId: string): Promise<{ pausedServiceAccounts: string[]; pausedJobs: number; revokedRuns: number; reassignedApprovals: number }> {
@@ -2365,13 +2381,14 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     )
     for (const run of activeRuns) {
       await revokeRunCredentials(run.id, run.gateway_key_sealed)
-      await db.run(
-        "UPDATE task_runs SET status = 'cancelled', cancelled = 1, error_summary = 'owner_offboarded', finished_at = $1, lease_token = NULL, lease_expires_at = NULL WHERE tenant_id = $2 AND id = $3",
+      const offboardUpdated = await db.run(
+        "UPDATE task_runs SET status = 'cancelled', cancelled = 1, error_summary = 'owner_offboarded', finished_at = $1, lease_token = NULL, lease_expires_at = NULL WHERE tenant_id = $2 AND id = $3 AND status IN ('queued', 'leased', 'running', 'awaiting_approval', 'awaiting_takeover')",
         [now, tenantId, run.id],
       )
       if (approvalStore !== undefined) {
         await approvalStore.cancelPendingApprovalsForRun(run.id, 'owner_offboarded', now)
       }
+      if (offboardUpdated === 1) emitRunTerminal(await getRun(run.id))
     }
     const reassignedIds = approvalStore !== undefined
       ? await approvalStore.reassignApprovalsForOffboard(ownerUserId)
@@ -2543,6 +2560,7 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
             target: zombie.id,
             detail: { attempt: zombie.attempt, maxAttempts: zombie.max_attempts, status: finalStatus },
           })
+          emitRunTerminal(await getRun(zombie.id))
         }
       } catch (zombieErr) {
         console.warn('[automation] schedulerTick zombie cleanup failed for run', zombie.id, zombieErr)

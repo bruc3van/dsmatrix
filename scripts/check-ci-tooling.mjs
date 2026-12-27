@@ -212,6 +212,7 @@ assert.deepEqual(
     docs_only: true,
     run_server: false,
     run_server_docker: false,
+    run_execution_docker: false,
     run_client_contracts: false,
     run_upstream_lint: false,
     run_desktop_package: false,
@@ -225,6 +226,7 @@ assert.deepEqual(
     docs_only: false,
     run_server: true,
     run_server_docker: false,
+    run_execution_docker: false,
     run_client_contracts: true,
     run_upstream_lint: false,
     run_desktop_package: true,
@@ -238,6 +240,7 @@ assert.deepEqual(
     docs_only: false,
     run_server: true,
     run_server_docker: true,
+    run_execution_docker: false,
     run_client_contracts: false,
     run_upstream_lint: false,
     run_desktop_package: false,
@@ -251,6 +254,7 @@ assert.deepEqual(
     docs_only: false,
     run_server: true,
     run_server_docker: true,
+    run_execution_docker: false,
     run_client_contracts: false,
     run_upstream_lint: false,
     run_desktop_package: false,
@@ -264,6 +268,7 @@ assert.deepEqual(
     docs_only: false,
     run_server: true,
     run_server_docker: false,
+    run_execution_docker: false,
     run_client_contracts: false,
     run_upstream_lint: false,
     run_desktop_package: false,
@@ -277,6 +282,7 @@ assert.deepEqual(
     docs_only: false,
     run_server: true,
     run_server_docker: true,
+    run_execution_docker: false,
     run_client_contracts: false,
     run_upstream_lint: false,
     run_desktop_package: false,
@@ -290,6 +296,7 @@ assert.deepEqual(
     docs_only: false,
     run_server: true,
     run_server_docker: false,
+    run_execution_docker: true,
     run_client_contracts: true,
     run_upstream_lint: false,
     run_desktop_package: false,
@@ -303,6 +310,7 @@ assert.deepEqual(
     docs_only: false,
     run_server: true,
     run_server_docker: false,
+    run_execution_docker: false,
     run_client_contracts: false,
     run_upstream_lint: false,
     run_desktop_package: false,
@@ -316,6 +324,7 @@ assert.deepEqual(
     docs_only: false,
     run_server: true,
     run_server_docker: false,
+    run_execution_docker: false,
     run_client_contracts: true,
     run_upstream_lint: false,
     run_desktop_package: false,
@@ -329,6 +338,7 @@ assert.deepEqual(
     docs_only: false,
     run_server: true,
     run_server_docker: false,
+    run_execution_docker: false,
     run_client_contracts: true,
     run_upstream_lint: false,
     run_desktop_package: true,
@@ -342,12 +352,16 @@ assert.deepEqual(
     docs_only: false,
     run_server: true,
     run_server_docker: false,
+    run_execution_docker: true,
     run_client_contracts: true,
     run_upstream_lint: true,
     run_desktop_package: true,
     changed_count: 1,
   },
 )
+
+assert.equal(classifyChangedFiles(['deploy/Dockerfile.runner']).run_execution_docker, true, 'deploy/Dockerfile.runner must trigger run_execution_docker')
+assert.equal(classifyChangedFiles(['packages/orchestrator/src/kubernetes-driver.ts']).run_execution_docker, true, 'packages/orchestrator must trigger run_execution_docker')
 
 for (const pkgScript of [
   'package.json',
@@ -790,6 +804,29 @@ assert backfill_del == ['desktop/v2.0.7/aaaaaaaaaaaaaaaa/v207.dmg'], backfill_de
   assert.ok(vdDockerfile.includes('tini'), 'Dockerfile.virtual-desktop must install tini entrypoint')
   assert.ok(vdDockerfile.includes('cua-driver --version'), 'Dockerfile.virtual-desktop must verify cua-driver --version during build')
   assert.ok(existsSync(join(ROOT_DIR, 'deploy', 'Dockerfile.virtual-desktop.dockerignore')), 'Dockerfile.virtual-desktop.dockerignore must exist')
+}
+
+// Verify offline compose manifest, release-console workflow, and Kubernetes manifests stay aligned.
+{
+  const offlineCompose = readFileSync(join(ROOT_DIR, 'deploy', 'offline', 'compose.yaml'), 'utf8')
+  assert.ok(offlineCompose.includes('DSMATRIX_VIRTUAL_DESKTOP_IMAGE'), 'deploy/offline/compose.yaml must expose DSMATRIX_VIRTUAL_DESKTOP_IMAGE')
+  assert.ok(offlineCompose.includes('dsmatrix-offline/virtual-desktop:__VERSION__-amd64'), 'deploy/offline/compose.yaml must allow virtual-desktop image')
+  assert.ok(offlineCompose.includes("profiles: ['runner']"), 'deploy/offline/compose.yaml must provide optional runner profile')
+
+  const relConsole = readFileSync(join(ROOT_DIR, '.github', 'workflows', 'release-console.yml'), 'utf8')
+  for (const img of ['dsmatrix-server', 'dsmatrix-orchestrator', 'runner', 'web', 'virtual-desktop']) {
+    assert.ok(relConsole.includes(img), `release-console.yml must build/publish ${img}`)
+  }
+
+  for (const rel of ['kustomization.yaml', 'namespace.yaml', 'rbac.yaml', 'network-policy.yaml', 'resource-quota.yaml', 'workloads.yaml', 'README.zh.md']) {
+    assert.ok(existsSync(join(ROOT_DIR, 'deploy', 'k8s', rel)), `deploy/k8s/${rel} must exist`)
+  }
+  const k8sNet = readFileSync(join(ROOT_DIR, 'deploy', 'k8s', 'network-policy.yaml'), 'utf8')
+  assert.ok(k8sNet.includes('169.254.0.0/16'), 'deploy/k8s/network-policy.yaml must block cloud metadata CIDR')
+  assert.ok(k8sNet.includes('workspaces-default-deny'), 'deploy/k8s/network-policy.yaml must enforce default deny')
+  const k8sWorkloads = readFileSync(join(ROOT_DIR, 'deploy', 'k8s', 'workloads.yaml'), 'utf8')
+  assert.ok(k8sWorkloads.includes('DSMATRIX_ORCHESTRATOR_DRIVER'), 'deploy/k8s/workloads.yaml must set DSMATRIX_ORCHESTRATOR_DRIVER')
+  assert.ok(k8sWorkloads.includes('automountServiceAccountToken: false'), 'deploy/k8s/workloads.yaml must disable SA token automount for non-orchestrator pods')
 }
 
 console.log('✓ check-ci-tooling passed')

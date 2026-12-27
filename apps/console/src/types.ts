@@ -87,6 +87,7 @@ export interface ConsoleNavCounts {
   profiles: number
   kbPendingSubmissions: number
   skillPendingSubmissions: number
+  pendingApprovals: number
   [key: string]: number
 }
 
@@ -393,6 +394,7 @@ export interface ScheduledJobRecord {
   archiveKbSpaceName?: string | null
   archive_kb_prefix: string | null
   target_device_id?: string | null
+  notify_policy?: 'on_failure' | 'always'
   enabled: boolean
   next_run_at: number | null
   last_run_at: number | null

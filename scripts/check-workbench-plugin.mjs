@@ -2213,7 +2213,7 @@ try {
       await new Promise((r) => setTimeout(r, 40))
 
       const contrib = createWorkbenchRemoteContribution()
-      for (const phase3Method of ['listComputerNodes', 'listRuns', 'getRunDetail', 'createRun', 'cancelRun', 'listApprovals', 'decideApproval', 'getApprovalScreenshot']) {
+      for (const phase3Method of ['listComputerNodes', 'listRuns', 'getRunDetail', 'createRun', 'cancelRun', 'listApprovals', 'decideApproval', 'getApprovalScreenshot', 'requestVncTicket', 'requestArtifactDownloadTicket']) {
         assert.ok(contrib.descriptors.some((d) => d.method === phase3Method), `remote-contract must declare ${phase3Method}`)
       }
       const descByEndpoint = new Map(contrib.descriptors.map((d) => [`${d.namespace}/${d.method}`, d]))
@@ -2270,17 +2270,76 @@ try {
       await clientCtx.stop?.()
       await hostCtx.stop?.()
 
-      // Verify Phase 3 ExecutionApprovalsTab uses dsh_wb_toggle (never dsh_wb_switch), safe root-relative VNC/artifact paths, schedules section, and zh/en parity.
+      // Verify Phase 3 ExecutionApprovalsTab uses dsh_wb_toggle (never dsh_wb_switch), delegates VNC/artifact actions to bridge.connection, schedules section, and zh/en parity.
       const execTabSrc = readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'ExecutionApprovalsTab.tsx'), 'utf8')
+      const bridgeSrc = readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'bridge.ts'), 'utf8')
       assert.equal(execTabSrc.includes('dsh_wb_switch'), false, 'ExecutionApprovalsTab must not reference nonexistent dsh_wb_switch class')
       assert.ok(execTabSrc.includes('dsh_wb_toggle'), 'ExecutionApprovalsTab must use dsh_wb_toggle switch class')
-      assert.ok(execTabSrc.includes('/v1/computer-nodes/'), 'ExecutionApprovalsTab must use root-relative /v1/computer-nodes/ VNC URL for web')
+      assert.ok(execTabSrc.includes('openEnterpriseTakeoverVnc'), 'ExecutionApprovalsTab must delegate takeover VNC open to bridge.connection')
+      assert.ok(execTabSrc.includes('downloadEnterpriseRunArtifact'), 'ExecutionApprovalsTab must delegate artifact download to bridge.connection')
+      assert.ok(bridgeSrc.includes('/v1/computer-nodes/'), 'bridge.ts must allow /v1/computer-nodes/ VNC URLs')
+      assert.ok(bridgeSrc.includes('/v1/artifacts/'), 'bridge.ts must allow /v1/artifacts/ download URLs')
       assert.ok(execTabSrc.includes('enterpriseSchedules'), 'ExecutionApprovalsTab must render personal schedules section')
       assert.ok(clientBundle.includes('dsh_wb_toggle') && clientBundle.includes('wb.exec.schedulesTitle'), 'built client bundle must include toggle class and schedules section')
       const zhExecKeys = Object.keys(localeDictionaries.zh).filter((k) => k === 'wb.tab.execution' || k.startsWith('wb.exec.')).sort()
       const enExecKeys = Object.keys(localeDictionaries.en).filter((k) => k === 'wb.tab.execution' || k.startsWith('wb.exec.')).sort()
       assert.ok(zhExecKeys.length >= 40, 'wb.exec.* translations must be populated')
       assert.deepEqual(zhExecKeys, enExecKeys, 'wb.exec.* zh and en dictionary keys must match 100%')
+
+      // Verify createRemoteWorkbenchBridge origin allowlist in web_cli mode (different local UI origin vs enterprise targetUrl origin).
+      const bridgeOut = join(tempDir, 'remote-bridge.mjs')
+      await build({
+        entryPoints: [join(APP_DIR, 'src', 'workbench-plugin', 'client', 'bridge.ts')],
+        bundle: true,
+        format: 'esm',
+        platform: 'neutral',
+        outfile: bridgeOut,
+      })
+      const { createRemoteWorkbenchBridge } = await import(pathToFileURL(bridgeOut).href)
+      const prevWindow = globalThis.window
+      const openedUrls = []
+      globalThis.window = {
+        location: { origin: 'http://127.0.0.1:4100' },
+        open: (url, target, features) => { openedUrls.push({ url, target, features }); return null },
+      }
+      try {
+        let vncResp = { ok: true, value: { ok: true, url: '/v1/computer-nodes/dev-1/vnc?ticket=abc' } }
+        let artResp = { ok: true, value: { ok: true, url: '/v1/artifacts/art-1?ticket=xyz' } }
+        const remoteBridge = createRemoteWorkbenchBridge({
+          getStatus: async () => ({ ok: true, value: { mode: 'enterprise', targetUrl: 'https://enterprise.example.com/dsh', enterprise: { webManaged: false } } }),
+          enterpriseAction: async () => ({ ok: true, value: { ok: true } }),
+          getSkills: async () => ({ ok: true, value: { ok: true, skills: [] } }),
+          setSkillSubscription: async () => ({ ok: true, value: { ok: true } }),
+          getMcps: async () => ({ ok: true, value: { ok: true, mcps: [] } }),
+          setMcpSubscription: async () => ({ ok: true, value: { ok: true } }),
+          getPlugins: async () => ({ ok: true, value: { ok: true, plugins: [] } }),
+          getQuotas: async () => ({ ok: true, value: { ok: true, quotas: [] } }),
+          getAccount: async () => ({ ok: true, value: { ok: true, account: null } }),
+          listSessions: async () => ({ ok: true, value: { ok: true, sessions: [] } }),
+          getPreferences: async () => ({ ok: true, value: { ok: true, preferences: null } }),
+          revokeDevice: async () => ({ ok: true, value: { ok: true } }),
+          changePassword: async () => ({ ok: true, value: { ok: true } }),
+          getSecurityState: async () => ({ ok: true, value: {} }),
+          requestVncTicket: async () => vncResp,
+          requestArtifactDownloadTicket: async () => artResp,
+        })
+        const st = await remoteBridge.connection.getStatus()
+        assert.equal(st.runtimeEnvironment, 'web_cli')
+        assert.deepEqual(await remoteBridge.connection.openEnterpriseTakeoverVnc('apr-1'), { ok: true })
+        assert.deepEqual(await remoteBridge.connection.downloadEnterpriseRunArtifact('art-1'), { ok: true })
+        assert.deepEqual(openedUrls.map((item) => item.url), [
+          'https://enterprise.example.com/v1/computer-nodes/dev-1/vnc?ticket=abc',
+          'https://enterprise.example.com/v1/artifacts/art-1?ticket=xyz',
+        ])
+        vncResp = { ok: true, value: { ok: true, url: 'https://evil.example.org/v1/computer-nodes/dev-1/vnc?ticket=abc' } }
+        artResp = { ok: true, value: { ok: true, url: 'https://evil.example.org/v1/artifacts/art-1?ticket=xyz' } }
+        assert.deepEqual(await remoteBridge.connection.openEnterpriseTakeoverVnc('apr-1'), { ok: false, error: 'invalid_vnc_url' })
+        assert.deepEqual(await remoteBridge.connection.downloadEnterpriseRunArtifact('art-1'), { ok: false, error: 'invalid_artifact_url' })
+        assert.equal(openedUrls.length, 2, 'untrusted origins must not call window.open')
+      } finally {
+        if (prevWindow === undefined) delete globalThis.window
+        else globalThis.window = prevWindow
+      }
 
       console.log('✓ Phase 2+3 workbench TypertRegistry + GatewayClient descriptor validation, execution tab, and live RPC round-trip verified')
     } finally {

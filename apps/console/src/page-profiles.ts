@@ -455,14 +455,40 @@ export function effectiveProfilesForUser<P extends ResolvableProfile>(
 
 // ---------- list ----------
 
+interface ServiceAccountSummary {
+  id: string
+  name: string
+  status: string
+  department_id?: string | null
+}
+
+function mergeServiceAccountUsers(
+  humanUsers: readonly ConsoleUserRecord[],
+  serviceAccounts: readonly ServiceAccountSummary[],
+): ConsoleUserRecord[] {
+  return [
+    ...humanUsers,
+    ...serviceAccounts.map((sa): ConsoleUserRecord => ({
+      id: sa.id,
+      name: `${sa.name}（${t('服务账号')}）`,
+      email: null,
+      role: 'member',
+      status: sa.status,
+      department_id: sa.department_id ?? null,
+    })),
+  ]
+}
+
 export async function renderList(ctx: ProfilePageContext): Promise<void> {
   const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
-  const [allProfiles, bindings, departments, users] = await Promise.all([
+  const [allProfiles, bindings, departments, humanUsers, serviceAccounts] = await Promise.all([
     api<ProfileListItem[]>('GET', '/admin/api/profiles?includeArchived=1', undefined, reqOpts),
     api<BindingRecord[]>('GET', '/admin/api/bindings', undefined, reqOpts),
     api<DepartmentRecord[]>('GET', '/admin/api/departments', undefined, reqOpts),
     api<ConsoleUserRecord[]>('GET', '/admin/api/users', undefined, reqOpts),
+    api<ServiceAccountSummary[]>('GET', '/admin/api/service-accounts', undefined, reqOpts).catch(() => []),
   ])
+  const users = mergeServiceAccountUsers(humanUsers, serviceAccounts)
   if (ctx.signal?.aborted) return
   const profiles = allProfiles.filter(profile => !profile.archived_at)
   const archived = allProfiles.filter(profile => Boolean(profile.archived_at))
@@ -529,10 +555,12 @@ export async function renderList(ctx: ProfilePageContext): Promise<void> {
 }
 
 export async function createProfileDialog(ctx: ProfilePageContext, options: CreateProfileDialogOptions = {}): Promise<ProfileRecord | undefined> {
-  const [departments, users] = await Promise.all([
+  const [departments, humanUsers, serviceAccounts] = await Promise.all([
     api<DepartmentRecord[]>('GET', '/admin/api/departments').catch(() => [] as DepartmentRecord[]),
     api<ConsoleUserRecord[]>('GET', '/admin/api/users').catch(() => [] as ConsoleUserRecord[]),
+    api<ServiceAccountSummary[]>('GET', '/admin/api/service-accounts').catch(() => []),
   ])
+  const users = mergeServiceAccountUsers(humanUsers, serviceAccounts)
   const activeUsers = users.filter(user => user.status === 'active')
   const nameError = h('div', { class: 'error', role: 'alert' })
   const name = h('input', { value: options.initialName ?? '', autocomplete: 'off', placeholder: t('例如：通用办公、财务部'), oninput: () => { setFieldError(name, nameError, '') } })
@@ -833,13 +861,16 @@ function clearStoredDraft(id: string): void {
 
 export async function renderDetail(ctx: ProfilePageContext, id: string, tab = 'config'): Promise<void> {
   const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
-  const [profile, bindings, departments, users, devices] = await Promise.all([
+  const [profile, bindings, departments, humanUsers, devices, serviceAccounts] = await Promise.all([
     api<ProfileDetailRecord>('GET', '/admin/api/profiles/' + id, undefined, reqOpts),
     api<BindingRecord[]>('GET', '/admin/api/bindings', undefined, reqOpts),
     api<DepartmentRecord[]>('GET', '/admin/api/departments', undefined, reqOpts),
     api<ConsoleUserRecord[]>('GET', '/admin/api/users', undefined, reqOpts),
     api<ConsoleDeviceRecord[]>('GET', '/admin/api/devices', undefined, reqOpts),
+    api<ServiceAccountSummary[]>('GET', '/admin/api/service-accounts', undefined, reqOpts).catch(() => []),
   ])
+  const serviceAccountIds = new Set(serviceAccounts.map((sa) => sa.id))
+  const users = mergeServiceAccountUsers(humanUsers, serviceAccounts)
   const saved: ProfileSpec = profile.versions[0]?.spec ?? {}
   const writable = ctx.canWrite()
   const archived = Boolean(profile.archived_at)
@@ -977,7 +1008,7 @@ export async function renderDetail(ctx: ProfilePageContext, id: string, tab = 'c
   }, new Set<string>())
 
   let body: Child
-  if (normalizedTab === 'assign') body = assignTab(ctx, profile, mine, departments, users, devices, reach)
+  if (normalizedTab === 'assign') body = assignTab(ctx, profile, mine, departments, users, serviceAccountIds, devices, reach)
   else if (normalizedTab === 'tools') body = toolsTab(draft, changed, editable)
   else if (normalizedTab === 'extensions') {
     const [librarySkills, libraryMcps, marketData, libraryKbSpaces] = await Promise.all([
@@ -2551,6 +2582,7 @@ function assignTab(
   mine: readonly BindingRecord[],
   departments: readonly DepartmentRecord[],
   users: readonly ConsoleUserRecord[],
+  serviceAccountIds: ReadonlySet<string>,
   devices: readonly ConsoleDeviceRecord[],
   reach: Set<string>,
 ): HTMLDivElement {
@@ -2560,7 +2592,11 @@ function assignTab(
   const renderTarget = (binding: BindingRecord): Child => {
     const label = targetLabel(binding, departments, users)
     if (binding.target_type === 'department') return h('a', { href: '#/members?department=' + encodeURIComponent(binding.target_id ?? '') }, label)
-    if (binding.target_type === 'user') return h('a', { href: '#/members/' + encodeURIComponent(binding.target_id ?? '') }, label)
+    if (binding.target_type === 'user') {
+      const targetId = binding.target_id ?? ''
+      if (serviceAccountIds.has(targetId)) return h('a', { href: '#/service-accounts' }, label)
+      return h('a', { href: '#/members/' + encodeURIComponent(targetId) }, label)
+    }
     return label
   }
   const rawRevision = ctx.me.organization?.revision

@@ -5,9 +5,10 @@ FROM node:24-bookworm-slim AS builder
 WORKDIR /repo
 ENV CI=true COREPACK_ENABLE_DOWNLOAD_PROMPT=0 DSH_TYPESCRIPT_COMPILER=typescript6
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates git python3 python3-pip python3-venv make g++ musl-tools pkg-config \
+      ca-certificates curl git make g++ musl-tools pkg-config \
     && rm -rf /var/lib/apt/lists/*
 RUN corepack enable
+COPY --from=ghcr.io/astral-sh/uv:0.7.12 /uv /usr/local/bin/uv
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY packages/protocol/package.json packages/protocol/package.json
 COPY packages/security-policy/package.json packages/security-policy/package.json
@@ -30,8 +31,9 @@ RUN node scripts/upstream-apply.mjs \
         && corepack pnpm run build:web \
         && corepack pnpm --dir native/system run build:native) \
     && node scripts/build-pro.mjs \
-    && python3 -m venv /opt/dsmatrix-venv \
-    && /opt/dsmatrix-venv/bin/pip install --no-cache-dir --require-hashes -r runtime-packs/agent/requirements.lock \
+    && UV_PYTHON_INSTALL_DIR=/opt/dsmatrix-python uv python install 3.12 \
+    && UV_PYTHON_INSTALL_DIR=/opt/dsmatrix-python uv venv --python 3.12 /opt/dsmatrix-venv \
+    && uv pip install --python /opt/dsmatrix-venv/bin/python --no-cache --require-hashes -r runtime-packs/agent/requirements.lock \
     && mkdir -p /opt/dsmatrix-node-libs \
     && cp runtime-packs/agent/package.json runtime-packs/agent/pnpm-lock.yaml runtime-packs/agent/pnpm-workspace.yaml /opt/dsmatrix-node-libs/ \
     && (cd /opt/dsmatrix-node-libs && pnpm install --frozen-lockfile --prod)
@@ -42,7 +44,7 @@ LABEL org.opencontainers.image.title="DSMatrix Managed Web Workspace" \
   org.opencontainers.image.source="https://github.com/bruc3van/dsmatrix" \
   org.opencontainers.image.licenses="LicenseRef-DSMatrix-Open-Source-License"
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates bubblewrap libreoffice poppler-utils fonts-noto-cjk python3 python3-venv \
+      ca-certificates bubblewrap libreoffice poppler-utils fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system dsmatrix && useradd --system --gid dsmatrix --create-home --home-dir /home/dsmatrix dsmatrix \
     && mkdir -p /data/workspace && chown -R dsmatrix:dsmatrix /data/workspace
@@ -52,6 +54,7 @@ COPY --from=builder /repo/package.json /repo/pnpm-workspace.yaml /repo/LICENSE /
 COPY --from=builder /repo/packages /repo/packages
 COPY --from=builder /repo/.build /repo/.build
 COPY --from=builder /repo/upstream/deepseek-harness /repo/upstream/deepseek-harness
+COPY --from=builder /opt/dsmatrix-python /opt/dsmatrix-python
 COPY --from=builder /opt/dsmatrix-venv /opt/dsmatrix-venv
 COPY --from=builder /opt/dsmatrix-node-libs /opt/dsmatrix-node-libs
 ENV NODE_ENV=production \

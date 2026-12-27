@@ -1,0 +1,570 @@
+/**
+ * Zero-dependency Kubernetes Core v1 REST API driver for `@dsmatrix/orchestrator`.
+ *
+ * Manages per-user workspace Pods and PersistentVolumeClaims in a dedicated
+ * execution namespace (paired with `deploy/k8s/network-policy.yaml` and
+ * `deploy/k8s/resource-quota.yaml`):
+ * - `ensure`: idempotently ensures PVC (with `diskQuotaBytes`), creates a hardened
+ *   Pod (`automountServiceAccountToken: false`, `runAsNonRoot`, `drop ALL`,
+ *   `RuntimeDefault` seccomp, optional `gvisor` `runtimeClassName`, memory `/dev/shm`
+ *   for virtual desktops), waits for `podIP`, and probes readiness.
+ * - `stop`: deletes the Pod while retaining the PVC (Scale-to-Zero sleep).
+ * - `remove`: deletes the Pod and optionally deletes the PVC.
+ */
+
+import { createHash } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
+import http from 'node:http'
+import https from 'node:https'
+import {
+  ALLOWED_RUNTIMES,
+  VOLUME_REF_RE,
+  WORKSPACE_ID_RE,
+  buildAllowlistedEnvList,
+  computeSpecHash,
+  waitForEndpointReady,
+} from './driver-common.ts'
+import type {
+  ContainerRuntimeDriver,
+  ContainerRuntimeName,
+  EnsureWorkspaceRequest,
+  WorkspaceRuntimeStatus,
+} from './types.ts'
+
+export interface KubernetesDriverOptions {
+  apiBaseUrl?: string
+  namespace?: string
+  bearerToken?: string
+  tokenFile?: string
+  caFile?: string
+  storageClassName?: string
+  runtimeClassName?: string
+  workspaceServiceAccount?: string
+  containerRuntime?: ContainerRuntimeName
+  containerPort?: number
+  readyTimeoutMs?: number
+  healthCheckPath?: string
+  probeReady?: (internalEndpoint: string, signal?: AbortSignal) => Promise<boolean>
+}
+
+interface K8sResponse {
+  status: number
+  body: string
+}
+
+const DEFAULT_TOKEN_FILE = '/var/run/secrets/kubernetes.io/serviceaccount/token'
+const DEFAULT_CA_FILE = '/var/run/secrets/kubernetes.io/serviceaccount/ca.crt'
+const DEFAULT_NAMESPACE = 'dsmatrix-workspaces'
+const MANAGED_LABEL = 'app.kubernetes.io/managed-by'
+const MANAGED_VALUE = 'dsmatrix-orchestrator'
+const COMPONENT_LABEL = 'app.kubernetes.io/component'
+const COMPONENT_VALUE = 'workspace'
+const WS_ID_LABEL = 'dsmatrix.app/workspace-id'
+const VOL_REF_LABEL = 'dsmatrix.app/volume-ref'
+const SPEC_HASH_LABEL = 'dsmatrix.app/spec-hash'
+const VNC_PORT_ANNOTATION = 'dsmatrix.app/vnc-port'
+
+function toDns1123Name(prefix: string, raw: string): string {
+  const cleaned = raw.toLowerCase().replace(/[^a-z0-9-]+/gu, '-').replace(/^-+|-+$/gu, '')
+  const base = `${prefix}${cleaned || 'ws'}`
+  if (base.length <= 63 && /^[a-z0-9][a-z0-9-]*[a-z0-9]$|^[a-z0-9]$/u.test(base)) {
+    return base
+  }
+  const hash = createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, 8)
+  const head = base.slice(0, 63 - 9).replace(/-+$/u, '')
+  return `${head}-${hash}`
+}
+
+export function k8sPodNameFor(workspaceId: string): string {
+  return toDns1123Name('dsm-ws-', workspaceId)
+}
+
+export function k8sPvcNameFor(volumeRef: string): string {
+  return toDns1123Name('dsm-pvc-', volumeRef)
+}
+
+function parseJsonObject(raw: string): Record<string, unknown> {
+  if (raw.trim() === '') return {}
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>
+    }
+    return {}
+  } catch (_malformedK8sJson) {
+    // Non-JSON API server responses fall back to empty object for status handling.
+    return {}
+  }
+}
+
+function formatEndpoint(host: string, port: number): string {
+  const needsBrackets = host.includes(':') && !host.startsWith('[')
+  return `http://${needsBrackets ? `[${host}]` : host}:${String(port)}`
+}
+
+function extractPodEndpoints(
+  pod: Record<string, unknown>,
+  containerPort: number,
+): { status: WorkspaceRuntimeStatus['status']; internalEndpoint?: string; vncInternalEndpoint?: string; error?: string } {
+  const statusObj = pod['status'] !== null && typeof pod['status'] === 'object'
+    ? pod['status'] as Record<string, unknown>
+    : {}
+  const metadata = pod['metadata'] !== null && typeof pod['metadata'] === 'object'
+    ? pod['metadata'] as Record<string, unknown>
+    : {}
+  const annotations = metadata['annotations'] !== null && typeof metadata['annotations'] === 'object'
+    ? metadata['annotations'] as Record<string, unknown>
+    : {}
+  const phase = typeof statusObj['phase'] === 'string' ? statusObj['phase'] : ''
+  const podIp = typeof statusObj['podIP'] === 'string' ? statusObj['podIP'].trim() : ''
+  const rawVncPort = typeof annotations[VNC_PORT_ANNOTATION] === 'string' ? annotations[VNC_PORT_ANNOTATION].trim() : ''
+  const vncPort = /^\d+$/u.test(rawVncPort) ? Number(rawVncPort) : undefined
+
+  if (phase === 'Running' && podIp !== '') {
+    return {
+      status: 'running',
+      internalEndpoint: formatEndpoint(podIp, containerPort),
+      ...(vncPort !== undefined ? { vncInternalEndpoint: formatEndpoint(podIp, vncPort) } : {}),
+    }
+  }
+  if (phase === 'Pending' || phase === 'Running') {
+    return { status: 'starting' }
+  }
+  if (phase === 'Failed') {
+    const message = typeof statusObj['message'] === 'string' ? statusObj['message'] : 'pod_failed'
+    return { status: 'error', error: message }
+  }
+  return { status: 'sleeping' }
+}
+
+function resolveInClusterBaseUrl(): string {
+  const host = process.env['KUBERNETES_SERVICE_HOST']?.trim() ?? ''
+  const port = process.env['KUBERNETES_SERVICE_PORT']?.trim() || '443'
+  if (host === '') {
+    throw new Error('DSMATRIX_K8S_API_URL or KUBERNETES_SERVICE_HOST is required for kubernetes driver')
+  }
+  const formattedHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
+  return `https://${formattedHost}:${port}`
+}
+
+export function createKubernetesDriver(options: KubernetesDriverOptions = {}): ContainerRuntimeDriver {
+  const containerRuntime: ContainerRuntimeName = options.containerRuntime ?? 'runc'
+  if (!ALLOWED_RUNTIMES.has(containerRuntime)) {
+    throw new Error(`Unsupported DSMATRIX_CONTAINER_RUNTIME: ${String(containerRuntime)}`)
+  }
+  const namespace = (options.namespace ?? DEFAULT_NAMESPACE).trim()
+  if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(namespace)) {
+    throw new Error(`Invalid Kubernetes namespace: ${namespace}`)
+  }
+  const baseUrl = new URL(options.apiBaseUrl?.trim() || resolveInClusterBaseUrl())
+  if (baseUrl.protocol !== 'https:' && baseUrl.protocol !== 'http:') {
+    throw new Error(`Unsupported Kubernetes API protocol: ${baseUrl.protocol}`)
+  }
+  const tokenFile = options.tokenFile ?? DEFAULT_TOKEN_FILE
+  const caFile = options.caFile ?? DEFAULT_CA_FILE
+  const caCert = options.caFile !== undefined || baseUrl.protocol === 'https:'
+    ? (existsSync(caFile) ? readFileSync(caFile) : undefined)
+    : undefined
+  const storageClassName = options.storageClassName?.trim() || undefined
+  const runtimeClassName = options.runtimeClassName?.trim() || (containerRuntime === 'runsc' ? 'gvisor' : undefined)
+  const workspaceServiceAccount = options.workspaceServiceAccount?.trim() || undefined
+  const containerPort = options.containerPort ?? 3080
+  const readyTimeoutMs = options.readyTimeoutMs ?? 60_000
+  const healthCheckPath = options.healthCheckPath ?? '/'
+
+  const readToken = (): string | undefined => {
+    if (options.bearerToken !== undefined) return options.bearerToken
+    if (existsSync(tokenFile)) return readFileSync(tokenFile, 'utf8').trim()
+    return undefined
+  }
+
+  const k8sRequest = (method: string, path: string, payload?: unknown): Promise<K8sResponse> => {
+    const target = new URL(path, baseUrl)
+    const body = payload === undefined ? undefined : JSON.stringify(payload)
+    const token = readToken()
+    const headers: Record<string, string> = { accept: 'application/json' }
+    if (token !== undefined && token !== '') {
+      headers['authorization'] = `Bearer ${token}`
+    }
+    if (body !== undefined) {
+      headers['content-type'] = 'application/json'
+      headers['content-length'] = String(Buffer.byteLength(body, 'utf8'))
+    }
+    const transport = target.protocol === 'https:' ? https : http
+    return new Promise((resolveReq, rejectReq) => {
+      const req = transport.request(
+        {
+          protocol: target.protocol,
+          hostname: target.hostname,
+          port: target.port,
+          path: target.pathname + target.search,
+          method,
+          headers,
+          ...(target.protocol === 'https:' && caCert !== undefined ? { ca: caCert } : {}),
+        },
+        (res) => {
+          const chunks: Buffer[] = []
+          res.on('data', (chunk: Buffer) => { chunks.push(chunk) })
+          res.on('end', () => {
+            resolveReq({ status: res.statusCode ?? 500, body: Buffer.concat(chunks).toString('utf8') })
+          })
+        },
+      )
+      req.setTimeout(20_000, () => {
+        req.destroy(new Error(`Kubernetes API request timed out: ${method} ${path}`))
+      })
+      req.on('error', rejectReq)
+      if (body !== undefined) req.write(body)
+      req.end()
+    })
+  }
+
+  const nsBase = `/api/v1/namespaces/${encodeURIComponent(namespace)}`
+
+  const ensurePvc = async (req: EnsureWorkspaceRequest): Promise<string> => {
+    const pvcName = k8sPvcNameFor(req.volumeRef)
+    const existing = await k8sRequest('GET', `${nsBase}/persistentvolumeclaims/${encodeURIComponent(pvcName)}`)
+    if (existing.status === 200) return pvcName
+    if (existing.status !== 404) {
+      throw new Error(`Kubernetes PVC inspect failed (${String(existing.status)}): ${existing.body}`)
+    }
+    const sizeMi = Math.max(64, Math.ceil(req.diskQuotaBytes / (1024 * 1024)))
+    const pvcManifest = {
+      apiVersion: 'v1',
+      kind: 'PersistentVolumeClaim',
+      metadata: {
+        name: pvcName,
+        namespace,
+        labels: {
+          [MANAGED_LABEL]: MANAGED_VALUE,
+          [COMPONENT_LABEL]: COMPONENT_VALUE,
+          [WS_ID_LABEL]: req.workspaceId,
+          [VOL_REF_LABEL]: req.volumeRef,
+        },
+      },
+      spec: {
+        accessModes: ['ReadWriteOnce'],
+        ...(storageClassName !== undefined ? { storageClassName } : {}),
+        resources: {
+          requests: {
+            storage: `${String(sizeMi)}Mi`,
+          },
+        },
+      },
+    }
+    const created = await k8sRequest('POST', `${nsBase}/persistentvolumeclaims`, pvcManifest)
+    if (created.status !== 200 && created.status !== 201 && created.status !== 409) {
+      throw new Error(`Kubernetes PVC create failed (${String(created.status)}): ${created.body}`)
+    }
+    return pvcName
+  }
+
+  const deletePodAndWait = async (podName: string, signal?: AbortSignal): Promise<void> => {
+    const del = await k8sRequest('DELETE', `${nsBase}/pods/${encodeURIComponent(podName)}`, {
+      apiVersion: 'v1',
+      kind: 'DeleteOptions',
+      gracePeriodSeconds: 10,
+    })
+    if (del.status === 404) return
+    if (del.status < 200 || del.status >= 300) {
+      throw new Error(`Kubernetes Pod delete failed (${String(del.status)}): ${del.body}`)
+    }
+    const deadline = Date.now() + Math.min(readyTimeoutMs, 30_000)
+    while (Date.now() < deadline) {
+      if (signal?.aborted) throw new Error('workspace_delete_aborted')
+      const check = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(podName)}`)
+      if (check.status === 404) return
+      await new Promise((r) => setTimeout(r, 250))
+    }
+  }
+
+  const waitForPodRunning = async (podName: string, signal?: AbortSignal): Promise<Record<string, unknown>> => {
+    const deadline = Date.now() + readyTimeoutMs
+    while (Date.now() < deadline) {
+      if (signal?.aborted) throw new Error('workspace_ensure_aborted')
+      const res = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(podName)}`)
+      if (res.status !== 200) {
+        throw new Error(`Kubernetes Pod inspect failed (${String(res.status)}): ${res.body}`)
+      }
+      const pod = parseJsonObject(res.body)
+      const info = extractPodEndpoints(pod, containerPort)
+      if (info.status === 'running' && info.internalEndpoint !== undefined) {
+        return pod
+      }
+      if (info.status === 'error') {
+        throw new Error(`workspace_pod_failed:${info.error ?? 'unknown'}`)
+      }
+      await new Promise((r) => setTimeout(r, 250))
+    }
+    throw new Error(`workspace_pod_start_timeout:${podName}`)
+  }
+
+  const buildPodManifest = (req: EnsureWorkspaceRequest, podName: string, pvcName: string, specHash: string) => {
+    const enableVnc = req.enableVnc === true
+    const vncPort = req.vncPort ?? 6080
+    const shmBytes = req.shmSizeBytes ?? 512 * 1024 * 1024
+    const shmMi = Math.max(64, Math.ceil(shmBytes / (1024 * 1024)))
+    const cpuMillis = Math.max(100, Math.round(req.cpus * 1000))
+    const memMi = Math.max(128, Math.ceil(req.memoryLimitBytes / (1024 * 1024)))
+
+    const envVars: Array<{ name: string; value: string }> = [
+      { name: 'DSMATRIX_MANAGED_WEB', value: '1' },
+      { name: 'DSMATRIX_WEB_PORT', value: String(containerPort) },
+      { name: 'DSMATRIX_WEB_PUBLIC_URL', value: req.publicUrl },
+      { name: 'DSMATRIX_WEB_TRUSTED_HOST', value: req.trustedHost },
+      { name: 'DSMATRIX_WEB_DATA_DIR', value: '/data/workspace' },
+    ]
+    for (const [name, value] of buildAllowlistedEnvList(req.env)) {
+      envVars.push({ name, value })
+    }
+
+    const ports: Array<{ name: string; containerPort: number; protocol: 'TCP' }> = [
+      { name: 'web', containerPort, protocol: 'TCP' },
+    ]
+    const volumeMounts: Array<{ name: string; mountPath: string }> = [
+      { name: 'workspace-data', mountPath: '/data/workspace' },
+    ]
+    const volumes: Array<Record<string, unknown>> = [
+      {
+        name: 'workspace-data',
+        persistentVolumeClaim: { claimName: pvcName },
+      },
+    ]
+    if (enableVnc) {
+      ports.push({ name: 'vnc', containerPort: vncPort, protocol: 'TCP' })
+      volumeMounts.push({ name: 'dshm', mountPath: '/dev/shm' })
+      volumes.push({
+        name: 'dshm',
+        emptyDir: { medium: 'Memory', sizeLimit: `${String(shmMi)}Mi` },
+      })
+    }
+
+    return {
+      apiVersion: 'v1',
+      kind: 'Pod',
+      metadata: {
+        name: podName,
+        namespace,
+        labels: {
+          [MANAGED_LABEL]: MANAGED_VALUE,
+          [COMPONENT_LABEL]: COMPONENT_VALUE,
+          [WS_ID_LABEL]: req.workspaceId,
+          [VOL_REF_LABEL]: req.volumeRef,
+          [SPEC_HASH_LABEL]: specHash,
+        },
+        ...(enableVnc ? { annotations: { [VNC_PORT_ANNOTATION]: String(vncPort) } } : {}),
+      },
+      spec: {
+        automountServiceAccountToken: false,
+        restartPolicy: 'Never',
+        ...(workspaceServiceAccount !== undefined ? { serviceAccountName: workspaceServiceAccount } : {}),
+        ...(runtimeClassName !== undefined ? { runtimeClassName } : {}),
+        securityContext: {
+          runAsNonRoot: true,
+          fsGroup: 1000,
+          seccompProfile: { type: 'RuntimeDefault' },
+        },
+        containers: [
+          {
+            name: 'workspace',
+            image: req.image,
+            imagePullPolicy: 'IfNotPresent',
+            env: envVars,
+            ports,
+            resources: {
+              requests: {
+                cpu: `${String(Math.min(cpuMillis, 500))}m`,
+                memory: `${String(Math.min(memMi, 512))}Mi`,
+              },
+              limits: {
+                cpu: `${String(cpuMillis)}m`,
+                memory: `${String(memMi)}Mi`,
+              },
+            },
+            securityContext: {
+              allowPrivilegeEscalation: false,
+              capabilities: { drop: ['ALL'] },
+            },
+            volumeMounts,
+          },
+        ],
+        volumes,
+      },
+    }
+  }
+
+  return {
+    async ensure(req: EnsureWorkspaceRequest, signal?: AbortSignal): Promise<WorkspaceRuntimeStatus> {
+      if (!WORKSPACE_ID_RE.test(req.workspaceId)) {
+        throw new Error(`Invalid workspaceId: ${req.workspaceId}`)
+      }
+      if (!VOLUME_REF_RE.test(req.volumeRef)) {
+        throw new Error(`Invalid volumeRef: ${req.volumeRef}`)
+      }
+      const podName = k8sPodNameFor(req.workspaceId)
+      const specHash = computeSpecHash(req, containerRuntime, `k8s:${namespace}:${runtimeClassName ?? 'default'}`)
+      const pvcName = await ensurePvc(req)
+
+      let shouldCreate = false
+      const inspectRes = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(podName)}`)
+      if (inspectRes.status === 404) {
+        shouldCreate = true
+      } else if (inspectRes.status === 200) {
+        const existingPod = parseJsonObject(inspectRes.body)
+        const meta = existingPod['metadata'] !== null && typeof existingPod['metadata'] === 'object'
+          ? existingPod['metadata'] as Record<string, unknown>
+          : {}
+        const labels = meta['labels'] !== null && typeof meta['labels'] === 'object'
+          ? meta['labels'] as Record<string, unknown>
+          : {}
+        const existingHash = typeof labels[SPEC_HASH_LABEL] === 'string' ? labels[SPEC_HASH_LABEL] : ''
+        const endpoints = extractPodEndpoints(existingPod, containerPort)
+        if (existingHash !== specHash || endpoints.status === 'error' || endpoints.status === 'sleeping') {
+          await deletePodAndWait(podName, signal)
+          shouldCreate = true
+        }
+      } else {
+        throw new Error(`Kubernetes Pod inspect failed (${String(inspectRes.status)}): ${inspectRes.body}`)
+      }
+
+      if (shouldCreate) {
+        const manifest = buildPodManifest(req, podName, pvcName, specHash)
+        const createRes = await k8sRequest('POST', `${nsBase}/pods`, manifest)
+        if (createRes.status !== 200 && createRes.status !== 201) {
+          throw new Error(`Kubernetes Pod create failed (${String(createRes.status)}): ${createRes.body}`)
+        }
+      }
+
+      const runningPod = await waitForPodRunning(podName, signal)
+      const endpoints = extractPodEndpoints(runningPod, containerPort)
+      if (endpoints.internalEndpoint === undefined) {
+        throw new Error(`workspace_endpoint_missing:${podName}`)
+      }
+      await waitForEndpointReady(endpoints.internalEndpoint, healthCheckPath, readyTimeoutMs, options.probeReady, signal)
+      const meta = runningPod['metadata'] !== null && typeof runningPod['metadata'] === 'object'
+        ? runningPod['metadata'] as Record<string, unknown>
+        : {}
+      return {
+        workspaceId: req.workspaceId,
+        status: 'running',
+        containerId: typeof meta['uid'] === 'string' ? meta['uid'] : podName,
+        internalEndpoint: endpoints.internalEndpoint,
+        ...(endpoints.vncInternalEndpoint !== undefined ? { vncInternalEndpoint: endpoints.vncInternalEndpoint } : {}),
+        volumeRef: req.volumeRef,
+        startedAt: Date.now(),
+      }
+    },
+
+    async stop(workspaceId: string): Promise<WorkspaceRuntimeStatus> {
+      const podName = k8sPodNameFor(workspaceId)
+      const inspectRes = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(podName)}`)
+      let volumeRef = `dsm-ws-${workspaceId}`
+      if (inspectRes.status === 200) {
+        const pod = parseJsonObject(inspectRes.body)
+        const meta = pod['metadata'] !== null && typeof pod['metadata'] === 'object'
+          ? pod['metadata'] as Record<string, unknown>
+          : {}
+        const labels = meta['labels'] !== null && typeof meta['labels'] === 'object'
+          ? meta['labels'] as Record<string, unknown>
+          : {}
+        if (typeof labels[VOL_REF_LABEL] === 'string' && labels[VOL_REF_LABEL] !== '') {
+          volumeRef = labels[VOL_REF_LABEL]
+        }
+        await deletePodAndWait(podName)
+      } else if (inspectRes.status !== 404) {
+        throw new Error(`Kubernetes Pod stop inspect failed (${String(inspectRes.status)}): ${inspectRes.body}`)
+      }
+      return { workspaceId, status: 'sleeping', volumeRef }
+    },
+
+    async remove(workspaceId: string, opts?: { removeVolume?: boolean; volumeRef?: string }): Promise<void> {
+      const podName = k8sPodNameFor(workspaceId)
+      let volumeRef = opts?.volumeRef
+      const inspectRes = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(podName)}`)
+      if (inspectRes.status === 200) {
+        const pod = parseJsonObject(inspectRes.body)
+        const meta = pod['metadata'] !== null && typeof pod['metadata'] === 'object'
+          ? pod['metadata'] as Record<string, unknown>
+          : {}
+        const labels = meta['labels'] !== null && typeof meta['labels'] === 'object'
+          ? meta['labels'] as Record<string, unknown>
+          : {}
+        if (volumeRef === undefined && typeof labels[VOL_REF_LABEL] === 'string') {
+          volumeRef = labels[VOL_REF_LABEL]
+        }
+        await deletePodAndWait(podName)
+      } else if (inspectRes.status !== 404) {
+        throw new Error(`Kubernetes Pod remove inspect failed (${String(inspectRes.status)}): ${inspectRes.body}`)
+      }
+      if (opts?.removeVolume === true && volumeRef !== undefined && VOLUME_REF_RE.test(volumeRef)) {
+        const pvcName = k8sPvcNameFor(volumeRef)
+        const delPvc = await k8sRequest('DELETE', `${nsBase}/persistentvolumeclaims/${encodeURIComponent(pvcName)}`)
+        if (delPvc.status !== 404 && (delPvc.status < 200 || delPvc.status >= 300)) {
+          throw new Error(`Kubernetes PVC delete failed (${String(delPvc.status)}): ${delPvc.body}`)
+        }
+      }
+    },
+
+    async status(workspaceId: string): Promise<WorkspaceRuntimeStatus | null> {
+      const podName = k8sPodNameFor(workspaceId)
+      const res = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(podName)}`)
+      if (res.status === 404) return null
+      if (res.status !== 200) {
+        throw new Error(`Kubernetes Pod status failed (${String(res.status)}): ${res.body}`)
+      }
+      const pod = parseJsonObject(res.body)
+      const meta = pod['metadata'] !== null && typeof pod['metadata'] === 'object'
+        ? pod['metadata'] as Record<string, unknown>
+        : {}
+      const labels = meta['labels'] !== null && typeof meta['labels'] === 'object'
+        ? meta['labels'] as Record<string, unknown>
+        : {}
+      const volRef = typeof labels[VOL_REF_LABEL] === 'string' ? labels[VOL_REF_LABEL] : `dsm-ws-${workspaceId}`
+      const endpoints = extractPodEndpoints(pod, containerPort)
+      return {
+        workspaceId,
+        status: endpoints.status,
+        ...(typeof meta['uid'] === 'string' ? { containerId: meta['uid'] } : {}),
+        ...(endpoints.internalEndpoint !== undefined ? { internalEndpoint: endpoints.internalEndpoint } : {}),
+        ...(endpoints.vncInternalEndpoint !== undefined ? { vncInternalEndpoint: endpoints.vncInternalEndpoint } : {}),
+        ...(endpoints.error !== undefined ? { error: endpoints.error } : {}),
+        volumeRef: volRef,
+      }
+    },
+
+    async list(): Promise<WorkspaceRuntimeStatus[]> {
+      const selector = encodeURIComponent(`${MANAGED_LABEL}=${MANAGED_VALUE},${COMPONENT_LABEL}=${COMPONENT_VALUE}`)
+      const res = await k8sRequest('GET', `${nsBase}/pods?labelSelector=${selector}`)
+      if (res.status !== 200) {
+        throw new Error(`Kubernetes Pod list failed (${String(res.status)}): ${res.body}`)
+      }
+      const data = parseJsonObject(res.body)
+      const items = Array.isArray(data['items']) ? data['items'] : []
+      const out: WorkspaceRuntimeStatus[] = []
+      for (const raw of items) {
+        if (raw === null || typeof raw !== 'object') continue
+        const pod = raw as Record<string, unknown>
+        const meta = pod['metadata'] !== null && typeof pod['metadata'] === 'object'
+          ? pod['metadata'] as Record<string, unknown>
+          : {}
+        const labels = meta['labels'] !== null && typeof meta['labels'] === 'object'
+          ? meta['labels'] as Record<string, unknown>
+          : {}
+        const wsId = typeof labels[WS_ID_LABEL] === 'string' ? labels[WS_ID_LABEL] : undefined
+        if (wsId === undefined) continue
+        const volRef = typeof labels[VOL_REF_LABEL] === 'string' ? labels[VOL_REF_LABEL] : `dsm-ws-${wsId}`
+        const endpoints = extractPodEndpoints(pod, containerPort)
+        out.push({
+          workspaceId: wsId,
+          status: endpoints.status,
+          ...(typeof meta['uid'] === 'string' ? { containerId: meta['uid'] } : {}),
+          ...(endpoints.internalEndpoint !== undefined ? { internalEndpoint: endpoints.internalEndpoint } : {}),
+          ...(endpoints.vncInternalEndpoint !== undefined ? { vncInternalEndpoint: endpoints.vncInternalEndpoint } : {}),
+          ...(endpoints.error !== undefined ? { error: endpoints.error } : {}),
+          volumeRef: volRef,
+        })
+      }
+      return out
+    },
+  }
+}

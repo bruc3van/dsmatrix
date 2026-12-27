@@ -1,6 +1,7 @@
 import type { WebWorkspaceStatus } from '@dsmatrix/protocol'
 
 export type ContainerRuntimeName = 'runc' | 'runsc'
+export type OrchestratorDriverName = 'docker' | 'kubernetes'
 
 export interface EnsureWorkspaceRequest {
   tenantId: string

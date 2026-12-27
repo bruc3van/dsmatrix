@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: dsmatrix-orchestrator
+  namespace: dsmatrix
+automountServiceAccountToken: true
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: dsmatrix-workspace
+  namespace: dsmatrix-workspaces
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: dsmatrix-orchestrator-workspaces
+  namespace: dsmatrix-workspaces
+rules:
+  - apiGroups: ['']
+    resources: ['pods', 'persistentvolumeclaims']
+    verbs: ['get', 'list', 'watch', 'create', 'delete']
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: dsmatrix-orchestrator-workspaces
+  namespace: dsmatrix-workspaces
+subjects:
+  - kind: ServiceAccount
+    name: dsmatrix-orchestrator
+    namespace: dsmatrix
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: dsmatrix-orchestrator-workspaces

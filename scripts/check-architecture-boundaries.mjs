@@ -376,7 +376,7 @@ export async function checkArchitectureBoundaries({ skipUnboundMethods = false }
   // Management server must never directly reference or mount Docker's daemon socket
   // or import container orchestrator driver/server internals.
   const serverSourceFiles = collectSourceFiles(join(ROOT_DIR, 'apps', 'server', 'src'))
-  const serverOrchestratorImportRe = /(?:createDockerDriver|createOrchestratorServer|docker-driver)/u
+  const serverOrchestratorImportRe = /(?:createDockerDriver|createKubernetesDriver|createOrchestratorServer|docker-driver|kubernetes-driver)/u
   for (const serverFile of serverSourceFiles) {
     const content = readNormalized(serverFile)
     assert.equal(

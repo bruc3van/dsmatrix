@@ -144,13 +144,95 @@ jobs:
           set -euo pipefail
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
 
-      - name: 构建并推送 Docker 镜像 / Build and push Docker image
+      - name: 构建并推送服务端与编排器 Docker 镜像 / Build and push server & orchestrator Docker images
         shell: bash
         run: |
           set -euo pipefail
           OWNER_LOWER="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          push_with_retry() {
+            local ref="$1"
+            local attempt delay=3
+            for attempt in 1 2 3 4 5; do
+              if docker push "$ref"; then
+                return 0
+              fi
+              if [[ "$attempt" -eq 5 ]]; then
+                return 1
+              fi
+              echo "docker push $ref failed (attempt $attempt/5), retrying in ${delay}s..." >&2
+              sleep "$delay"
+              delay=$((delay * 2))
+            done
+          }
+
           IMAGE="ghcr.io/$OWNER_LOWER/dsmatrix-server"
           ARGS=(-f apps/server/Dockerfile -t "$IMAGE:$RELEASE_VERSION")
+          if [[ "$IS_PRERELEASE" != "true" ]]; then
+            ARGS+=(-t "$IMAGE:latest")
+          fi
+          docker build "${ARGS[@]}" .
+          node scripts/smoke-server-docker.mjs --image "$IMAGE:$RELEASE_VERSION"
+          push_with_retry "$IMAGE:$RELEASE_VERSION"
+          if [[ "$IS_PRERELEASE" != "true" ]]; then
+            push_with_retry "$IMAGE:latest"
+          fi
+
+          ORCH_IMAGE="ghcr.io/$OWNER_LOWER/dsmatrix-orchestrator"
+          ORCH_ARGS=(-f deploy/Dockerfile.orchestrator -t "$ORCH_IMAGE:$RELEASE_VERSION")
+          if [[ "$IS_PRERELEASE" != "true" ]]; then
+            ORCH_ARGS+=(-t "$ORCH_IMAGE:latest")
+          fi
+          docker build "${ORCH_ARGS[@]}" .
+          node scripts/smoke-execution-docker.mjs --target orchestrator --image "$ORCH_IMAGE:$RELEASE_VERSION"
+          push_with_retry "$ORCH_IMAGE:$RELEASE_VERSION"
+          if [[ "$IS_PRERELEASE" != "true" ]]; then
+            push_with_retry "$ORCH_IMAGE:latest"
+          fi
+
+  docker-execution:
+    name: 构建并推送执行面镜像 ${{ matrix.target }} / Build & push ${{ matrix.target }}
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - runner
+          - web
+          - virtual-desktop
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+      RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+      IS_PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+    steps:
+      - name: 检出 tag（含子模块） / Checkout tag with submodules
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          fetch-depth: 1
+          submodules: true
+      - name: 安装 Node.js / Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+      - name: 登录 GHCR / Login to GHCR
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: 构建、冒烟并推送镜像 / Build, smoke-test, and push image
+        shell: bash
+        run: |
+          set -euo pipefail
+          OWNER_LOWER="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          TARGET="${{ matrix.target }}"
+          IMAGE="ghcr.io/$OWNER_LOWER/dsmatrix-$TARGET"
+          ARGS=(-f "deploy/Dockerfile.$TARGET" -t "$IMAGE:$RELEASE_VERSION")
           if [[ "$IS_PRERELEASE" != "true" ]]; then
             ARGS+=(-t "$IMAGE:latest")
           fi
@@ -170,7 +252,7 @@ jobs:
             done
           }
           docker build "${ARGS[@]}" .
-          node scripts/smoke-server-docker.mjs --image "$IMAGE:$RELEASE_VERSION"
+          node scripts/smoke-execution-docker.mjs --target "$TARGET" --image "$IMAGE:$RELEASE_VERSION"
           push_with_retry "$IMAGE:$RELEASE_VERSION"
           if [[ "$IS_PRERELEASE" != "true" ]]; then
             push_with_retry "$IMAGE:latest"
@@ -181,6 +263,7 @@ jobs:
     needs:
       - validate
       - docker
+      - docker-execution
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
