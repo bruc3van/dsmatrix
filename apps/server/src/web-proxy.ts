@@ -231,7 +231,6 @@ export interface WebProxyDeps {
   workspaceStore: WebWorkspaceStore
   approvalStore?: ApprovalStore
   orchestrator?: OrchestratorClient
-  ensureWorkspaceDevice?: (userId: string, workspaceId: string) => Promise<string>
   issueWorkspaceBootstrapToken?: (userId: string, workspaceId: string) => Promise<string>
   onBroadcastRevocation?: (info: { sessionId?: string; userId?: string; workspaceId?: string; approvalId?: string }) => void
   resolveAdminActor?: (req: IncomingMessage) => Promise<{ actor: ApprovalActor; sessionId: string } | undefined>
@@ -303,6 +302,7 @@ export function createWebProxy(deps: WebProxyDeps) {
     if (orchestrator === undefined) return workspace
     if (
       options?.forceVerify !== true
+      && workspace.device_id !== null
       && workspace.status === 'running'
       && workspace.internal_endpoint !== null
       && workspace.internal_endpoint !== ''

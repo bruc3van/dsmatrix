@@ -38,6 +38,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   const workspaces = Array.isArray(resp.workspaces) ? resp.workspaces : []
   const orchestratorConfigured = resp.orchestratorConfigured === true
   const virtualDesktopConfigured = resp.virtualDesktopConfigured === true
+  const diskQuotaAdvisory = orchestratorConfigured && resp.diskQuotaEnforced === false
   const deletingIds = new Set<string>()
   const activeHumanUsers = users.filter((u) => u.status === 'active')
 
@@ -48,13 +49,19 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   }
 
   const openProvisionDialog = (): void => {
-    let selectedUserId = activeHumanUsers[0]?.id ?? ''
+    const initialUserId = activeHumanUsers[0]?.id ?? ''
+    let selectedUserId = initialUserId
     let workspaceKind: 'web' | 'virtual_desktop' = 'web'
     const userErr = h('div', { class: 'error', role: 'alert' })
     const kindHost = h('div')
     const userOptions: Array<[string, string]> = activeHumanUsers.map((u) => [u.id, u.email ? `${u.name} (${u.email})` : u.name])
+    const memberSelect = select(userOptions, selectedUserId, (val) => {
+      selectedUserId = val
+      setFieldError(memberSelect, userErr, '')
+    }, t('目标成员'))
+    memberSelect.setAttribute('data-modal-autofocus', '')
 
-    const drawKind = (): void => {
+    const drawKind = (restoreFocus = false): void => {
       kindHost.replaceChildren(segmentedControl(
         [
           { id: 'web', label: t('Web 工作区') },
@@ -65,21 +72,22 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           ariaLabel: t('工作区类型'),
           onchange: (val) => {
             workspaceKind = val === 'virtual_desktop' ? 'virtual_desktop' : 'web'
-            drawKind()
+            drawKind(true)
           },
         },
       ))
+      if (restoreFocus) {
+        kindHost.querySelector<HTMLButtonElement>('[aria-pressed="true"], [aria-checked="true"]')?.focus()
+      }
     }
-    drawKind()
+    drawKind(false)
 
     void openDialog({
       title: t('创建托管工作区'),
+      isDirty: () => selectedUserId !== initialUserId || workspaceKind !== 'web',
       build: (close) => ({
         body: [
-          field(t('目标成员'), select(userOptions, selectedUserId, (val) => {
-            selectedUserId = val
-            setFieldError(null, userErr, '')
-          }, t('目标成员')), null, userErr),
+          field(t('目标成员'), memberSelect, null, userErr),
           field(
             t('工作区类型'),
             kindHost,
@@ -93,7 +101,10 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           button(t('创建'), {
             kind: 'primary',
             onclick: (ev) => {
-              if (setFieldError(null, userErr, selectedUserId === '' ? t('请选择目标成员') : '')) return
+              if (setFieldError(memberSelect, userErr, selectedUserId === '' ? t('请选择目标成员') : '')) {
+                memberSelect.focus()
+                return
+              }
               const btn = ev.currentTarget as HTMLButtonElement
               void busy(btn, async () => {
                 try {
@@ -212,7 +223,9 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         label: t('资源配额'),
         cell: (row) => h('div', {},
           h('div', { class: 'mono' }, `${formatBytesGiB(row.memoryLimitBytes)} RAM`),
-          h('div', { class: 'cell-sub mono' }, `${formatBytesGiB(row.diskQuotaBytes)} Disk`)),
+          h('div', { class: 'cell-sub mono' }, diskQuotaAdvisory
+            ? tf('{size} Disk（规划值）', { size: formatBytesGiB(row.diskQuotaBytes) })
+            : `${formatBytesGiB(row.diskQuotaBytes)} Disk`)),
       },
       {
         label: t('访问地址'),
@@ -220,14 +233,15 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           const pathLabel = `/app/${row.id}/`
           const fullUrl = `${location.origin}${pathLabel}`
           return h('div', {},
-            h('div', { class: 'portal-inline-status' },
-              h('code', { class: 'mono' }, pathLabel),
-              copyButton(fullUrl)),
+            h('div', { class: 'workspace-url-cell' },
+              h('code', { class: 'mono workspace-url-code', 'data-tooltip': fullUrl }, pathLabel),
+              copyButton(fullUrl, { iconOnly: true })),
             h('div', { class: 'cell-sub' }, t('仅成员本人可访问')))
         },
       },
       {
         label: t('最近活跃'),
+        className: 'num',
         cell: (row) => row.lastActiveAt ? timestamp(row.lastActiveAt) : '—',
       },
       {
@@ -270,7 +284,12 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       emptyState: empty({
         iconName: 'gateway',
         title: t('暂无托管工作区'),
-        text: t('成员访问企业 Web 工作区入口后，系统将自动为其创建并托管隔离容器工作区'),
+        text: activeFilter !== 'all'
+          ? t('当前筛选条件下没有匹配的记录')
+          : t('成员访问企业 Web 工作区入口后，系统将自动为其创建并托管隔离容器工作区'),
+        action: activeFilter !== 'all'
+          ? button(t('清空筛选'), { kind: 'small', onclick: () => setFilter('all') })
+          : null,
       }),
     },
   )
@@ -284,17 +303,17 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   ctx.render([{ label: t('托管工作区') }], [
     pageHead({
       title: t('托管工作区'),
-      actions: [
-        filterBar,
-        ...(canSystem && activeHumanUsers.length > 0
-          ? [button(t('创建工作区'), { kind: 'primary', iconName: 'plus', onclick: openProvisionDialog })]
-          : []),
-      ],
+      actions: canSystem && activeHumanUsers.length > 0
+        ? [button(t('创建工作区'), { kind: 'primary', iconName: 'plus', onclick: openProvisionDialog })]
+        : [],
     }),
     !orchestratorConfigured
       ? callout('warn', t('尚未连接独立容器编排服务（DSMATRIX_ORCHESTRATOR_URL），工作区自动唤醒与休眠编排暂不可用'))
       : null,
+    diskQuotaAdvisory
+      ? callout('info', t('当前 Docker 默认 local 存储卷不强制限制磁盘上限，列表中的磁盘配额仅作容量规划参考；如需硬配额限制，请改用 Kubernetes PVC 或配置支持容量参数的 Docker 存储驱动（DSMATRIX_DOCKER_VOLUME_DRIVER / DSMATRIX_DOCKER_VOLUME_SIZE_OPT）'))
+      : null,
     readOnlyNote,
-    panel({ title: t('工作区列表'), body: wsTable, flush: true }),
+    panel({ title: t('工作区列表'), body: [h('div', { class: 'toolbar' }, filterBar), wsTable], flush: true }),
   ].filter(Boolean))
 }

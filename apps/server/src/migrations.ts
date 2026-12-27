@@ -1012,6 +1012,13 @@ const MIGRATIONS: readonly Migration[] = [
       `CREATE INDEX IF NOT EXISTS im_webhook_dedup_expires ON im_webhook_dedup (tenant_id, expires_at)`,
     ],
   },
+  {
+    id: 39,
+    statements: [
+      `ALTER TABLE task_runs ADD COLUMN target_workspace_id TEXT`,
+      `CREATE INDEX IF NOT EXISTS task_runs_target_workspace ON task_runs (tenant_id, target_workspace_id, status)`,
+    ],
+  },
 ]
 
 async function applyMigrations(db: Db): Promise<void> {

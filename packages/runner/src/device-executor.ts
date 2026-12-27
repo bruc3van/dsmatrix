@@ -1,0 +1,1101 @@
+/**
+ * Unified device-targeted run executor shared by Desktop (`src/pro/extension.ts`)
+ * and Web/Virtual-Desktop (`packages/runner/src/web-cli.ts`).
+ *
+ * - Always verifies per-run `signedDesiredState` against trusted organisation keys
+ *   before creating any files or spawning any process.
+ * - Always runs `createLeaseMonitor` to enforce immediate termination on terminal
+ *   lease/auth errors (401/403/404/409) or server lease expiry.
+ * - Routes independent runs and headless-compatible (`sessionPreset === null`)
+ *   session continuations to an isolated `dsh --profile headless` process with
+ *   per-run `gatewayKey`/`kbRunToken`/HMAC plugin policy and shared persistent
+ *   `<deviceDshHome>/sessions` storage.
+ * - Routes preset-backed interactive session continuations (`sessionPreset !== null`)
+ *   to the running Host's `hostSessionRunner` over the authenticated `UserControlBridge`.
+ */
+
+import { spawn } from 'node:child_process'
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import {
+  chmodSync,
+  closeSync,
+  createWriteStream,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
+import http, { type IncomingMessage, type ServerResponse } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import {
+  canonicalJson,
+  CONTROL_BRIDGE_SOCKET_ENV,
+  CONTROL_BRIDGE_TOKEN_ENV,
+  validateDesiredState,
+  verifyDocument,
+  type ApprovalRequestRecord,
+  type CreateApprovalRequestInput,
+  type DecideApprovalRequestInput,
+  type DesiredState,
+  type PublicKeyRecord,
+  type RunnerCompleteRequest,
+  type RunnerEventsBatchRequest,
+  type RunnerHeartbeatRequest,
+  type RunnerLeasedRun,
+} from '@dsmatrix/protocol'
+import {
+  applyDesiredState,
+  LOCKED_OVERLAY_FILENAME,
+  LOCKED_PATCH_IDS,
+  PLUGIN_MARKET_BUNDLE,
+  type BuiltinPluginEntries,
+  type VirtualDesktopCuaOptions,
+} from '@dsmatrix/runtime-reconciler'
+import { buildEffectiveDlpRules, compileDlpEngine } from '@dsmatrix/security-policy/dlp'
+import { cleanupRunDirectory, type SpawnSpec } from './executor.ts'
+import { createLeaseMonitor, isTerminalLeaseError } from './lease-guard.ts'
+import type { HostRunCompletePayload, HostRunDispatchRequest } from './user-control-bridge.ts'
+
+const RUN_ID_SAFE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u
+const MAX_STDOUT_LINE_CHARS = 256 * 1024
+const MAX_BRIDGE_EVENTS_BYTES = 4 * 1024 * 1024
+const MAX_BRIDGE_ARTIFACT_BYTES = 100 * 1024 * 1024
+const ERROR_REDACTION_ENGINE = compileDlpEngine(buildEffectiveDlpRules({ enabled: true, action: 'redact' }))
+const ERROR_REDACTION_HMAC_KEY = randomBytes(32)
+const URL_SECRET_QUERY_RE = /([?&](?:token|access_token|refresh_token|api_key|apikey|key|secret|password|sig|signature)=)[^&\s"'<>]+/gi
+
+const CHILD_ENV_PASSTHROUGH = [
+  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
+  'http_proxy', 'https_proxy', 'no_proxy',
+  'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE',
+  'NODE_PATH', 'LANG', 'LC_ALL', 'VIRTUAL_ENV', 'DISPLAY', 'XDG_RUNTIME_DIR',
+  ...(process.platform === 'win32' ? ['SystemRoot', 'COMSPEC', 'PATHEXT', 'USERPROFILE'] : []),
+] as const
+
+export interface DeviceRunCallbacks {
+  heartbeat(runId: string, leaseToken: string, body: RunnerHeartbeatRequest, signal?: AbortSignal): Promise<{ ok: true; leaseExpiresAt: number; leaseTtlMs?: number; cancel: boolean }>
+  postEvents(runId: string, leaseToken: string, body: RunnerEventsBatchRequest): Promise<{ accepted: number; duplicates: number }>
+  complete(runId: string, leaseToken: string, body: RunnerCompleteRequest): Promise<unknown>
+  uploadArtifact?: (runId: string, leaseToken: string, relPath: string, data: Buffer, contentType: string) => Promise<unknown>
+  fetchSkillBundle?: (sha256: string) => Promise<Record<string, string>>
+  createApproval?: (input: CreateApprovalRequestInput) => Promise<ApprovalRequestRecord>
+  getApproval?: (id: string, waitMs?: number, signal?: AbortSignal) => Promise<ApprovalRequestRecord>
+  decideApproval?: (id: string, input: DecideApprovalRequestInput) => Promise<ApprovalRequestRecord>
+  uploadApprovalScreenshot?: (png: Buffer) => Promise<{ sha256: string; sizeBytes: number }>
+  captureApprovalScreenshot?: () => Promise<{ sha256: string; sizeBytes: number } | undefined>
+  setVncSession?: (action: 'start' | 'stop') => Promise<{ ok: boolean; active?: boolean }>
+  hasHostSessionRunner?: () => boolean
+  dispatchHostRun?: (
+    req: HostRunDispatchRequest,
+    hooks?: {
+      onEvents?: (events: RunnerEventsBatchRequest['events']) => Promise<void> | void
+      signal?: AbortSignal
+      killGraceMs?: number
+    },
+  ) => Promise<HostRunCompletePayload>
+}
+
+export interface ExecuteDeviceRunOptions {
+  run: RunnerLeasedRun
+  deviceId: string
+  serverUrl: string
+  trustedKeys: readonly PublicKeyRecord[]
+  deviceDshHome: string
+  runRoot: string
+  workDir: string
+  skillCacheDir: string
+  builtinPlugins?: BuiltinPluginEntries
+  pluginManagerGuardPath?: string
+  virtualDesktopCua?: VirtualDesktopCuaOptions
+  dshBin?: string
+  spawnSpec?: SpawnSpec
+  allowWithoutPolicyPlugin?: boolean
+  extraEnv?: NodeJS.ProcessEnv
+  heartbeatIntervalMs?: number
+  killGraceMs?: number
+  signal?: AbortSignal
+  callbacks: DeviceRunCallbacks
+}
+
+export interface ExecuteDeviceRunResult {
+  runId: string
+  dshSessionId?: string
+  exitCode: number | null
+  exitSignal: string | null
+  timedOut: boolean
+  cancelled: boolean
+  finalReason?: string
+  errorSummary?: string
+  mode: 'headless' | 'host_session' | 'rejected'
+}
+
+function redactErrorSummary(raw: string): string {
+  const trimmed = raw.trim().slice(0, 2000).replace(URL_SECRET_QUERY_RE, '$1[REDACTED]')
+  if (trimmed === '') return ''
+  const res = ERROR_REDACTION_ENGINE.scanText(trimmed, { hmacKey: ERROR_REDACTION_HMAC_KEY, actionOverride: 'redact' })
+  return res.redactedText.slice(0, 1000)
+}
+
+function resolveGatewayCredentialName(state: DesiredState): string {
+  const providers = Object.values(state.models?.providers ?? {})
+  for (const route of providers) {
+    if (typeof route.credential === 'string' && route.credential === 'DSMATRIX_ORG_GATEWAY_KEY') {
+      return route.credential
+    }
+  }
+  for (const route of providers) {
+    if (typeof route.credential === 'string' && route.credential.trim() !== '') {
+      return route.credential.trim()
+    }
+  }
+  return 'DSMATRIX_ORG_GATEWAY_KEY'
+}
+
+function writeSignedPluginPolicyFile(filePath: string, state: DesiredState, hmacKeyHex: string): void {
+  const lockedIds = [...LOCKED_PATCH_IDS]
+  if ((state.mcp?.length ?? 0) > 0 && !lockedIds.includes('mcp-manager')) {
+    lockedIds.push('mcp-manager')
+  }
+  const required = (state.plugins?.required ?? [])
+    .filter((plugin) => plugin.policy === undefined || plugin.policy === 'exact' || plugin.policy === 'min')
+    .map((plugin) => plugin.name)
+  if ((state.plugins?.indexes?.length ?? 0) > 0 && !required.includes(PLUGIN_MARKET_BUNDLE)) {
+    required.push(PLUGIN_MARKET_BUNDLE)
+  }
+  const blocked = [...(state.plugins?.blocked ?? [])]
+  const canonical = JSON.stringify({ available: true, blocked, required, lockedIds })
+  const hmac = createHmac('sha256', Buffer.from(hmacKeyHex, 'hex')).update(canonical).digest('hex')
+  writeFileSync(
+    filePath,
+    JSON.stringify({ available: true, blocked, required, lockedIds, hmac }, null, 2) + '\n',
+    { mode: 0o600 },
+  )
+}
+
+function killProcessTree(pid: number | undefined, signal: NodeJS.Signals): void {
+  if (pid === undefined || pid <= 0) return
+  const tryKill = (): void => {
+    if (process.platform !== 'win32') {
+      process.kill(-pid, signal)
+    } else if (signal === 'SIGKILL') {
+      spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).unref()
+    } else {
+      process.kill(pid, signal)
+    }
+  }
+  try {
+    tryKill()
+  } catch (_alreadyExited) {
+    // Process group already exited before signal delivery.
+  }
+}
+
+function readFirstLineUtf8(filePath: string, maxBytes = 64 * 1024): string | undefined {
+  let fd: number | undefined
+  try {
+    fd = openSync(filePath, 'r')
+    const buf = Buffer.alloc(maxBytes)
+    const read = readSync(fd, buf, 0, maxBytes, 0)
+    if (read <= 0) return undefined
+    const text = buf.subarray(0, read).toString('utf8')
+    const nl = text.indexOf('\n')
+    return (nl >= 0 ? text.slice(0, nl) : text).trim()
+  } catch (_readErr) {
+    // Missing or unreadable session file falls back to default workDir.
+    return undefined
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch (_closeErr) { /* ignore close error */ }
+    }
+  }
+}
+
+function resolveRecordedSessionCwd(sessionsRoot: string, sessionId: string | undefined): string | undefined {
+  if (sessionId === undefined || sessionId === '' || !existsSync(sessionsRoot)) return undefined
+  const stack = [sessionsRoot]
+  let visited = 0
+  while (stack.length > 0 && visited < 500) {
+    const dir = stack.pop() as string
+    visited += 1
+    let entries: string[]
+    try {
+      entries = readdirSync(dir)
+    } catch (_dirErr) {
+      continue
+    }
+    for (const name of entries) {
+      const full = join(dir, name)
+      let st
+      try {
+        st = lstatSync(full)
+      } catch (_statErr) {
+        continue
+      }
+      if (st.isSymbolicLink()) continue
+      if (st.isDirectory()) {
+        if (name === sessionId || visited < 64) stack.push(full)
+        continue
+      }
+      if (name === `${sessionId}.jsonl` || (name.endsWith('.jsonl') && full.includes(sessionId))) {
+        const line = readFirstLineUtf8(full)
+        if (line === undefined || line === '') continue
+        let parsed: { id?: unknown; cwd?: unknown; header?: { id?: unknown; cwd?: unknown } }
+        try {
+          parsed = JSON.parse(line) as { id?: unknown; cwd?: unknown; header?: { id?: unknown; cwd?: unknown } }
+        } catch (_parseErr) {
+          // Malformed JSONL header line; continue scanning.
+          continue
+        }
+        const recId = typeof parsed.header?.id === 'string' ? parsed.header.id : (typeof parsed.id === 'string' ? parsed.id : undefined)
+        const recCwd = typeof parsed.header?.cwd === 'string' ? parsed.header.cwd : (typeof parsed.cwd === 'string' ? parsed.cwd : undefined)
+        if (recId === sessionId && recCwd !== undefined && recCwd !== '' && existsSync(recCwd) && statSync(recCwd).isDirectory()) {
+          return resolve(recCwd)
+        }
+      }
+    }
+  }
+  return undefined
+}
+
+function constantTimeBearer(header: string | undefined, expected: string): boolean {
+  if (typeof header !== 'string' || !header.startsWith('Bearer ')) return false
+  const provided = Buffer.from(header.slice(7), 'utf8')
+  const want = Buffer.from(expected, 'utf8')
+  if (provided.byteLength !== want.byteLength) return false
+  return timingSafeEqual(provided, want)
+}
+
+function readRawBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  return new Promise((resolveBody, rejectBody) => {
+    const chunks: Buffer[] = []
+    let total = 0
+    let oversized = false
+    req.on('data', (chunk: Buffer) => {
+      if (oversized) return
+      total += chunk.byteLength
+      if (total > maxBytes) {
+        oversized = true
+        req.pause()
+        rejectBody(Object.assign(new Error('payload_too_large'), { status: 413 }))
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      if (!oversized) resolveBody(Buffer.concat(chunks))
+    })
+    req.on('error', rejectBody)
+  })
+}
+
+function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  const body = Buffer.from(JSON.stringify(payload), 'utf8')
+  res.writeHead(status, {
+    'content-type': 'application/json',
+    'content-length': String(body.byteLength),
+    'cache-control': 'no-store',
+  })
+  res.end(body)
+}
+
+function safeDecode(raw: string): string {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    throw Object.assign(new Error('invalid_path_param'), { status: 400 })
+  }
+}
+
+function isCachedSkillBundleValid(targetPath: string, expectedDigest: string): boolean {
+  try {
+    const st = lstatSync(targetPath)
+    if (st.isSymbolicLink() || !st.isFile()) return false
+    const cached = JSON.parse(readFileSync(targetPath, 'utf8')) as Record<string, string>
+    const cachedDigest = createHash('sha256').update(canonicalJson(cached)).digest('hex')
+    return cachedDigest === expectedDigest
+  } catch (_corruptCache) {
+    // Corrupt cached bundle is removed and fetched again by caller.
+    return false
+  }
+}
+
+async function ensureDeviceSkillBundlesCached(
+  desiredState: DesiredState,
+  skillCacheDir: string,
+  fetchSkillBundle?: (sha256: string) => Promise<Record<string, string>>,
+): Promise<string> {
+  mkdirSync(skillCacheDir, { recursive: true, mode: 0o700 })
+  const skills = desiredState.skills ?? []
+  if (fetchSkillBundle === undefined) return skillCacheDir
+  for (const skill of skills) {
+    const digest = skill.bundle?.sha256
+    if (digest === undefined || !/^[0-9a-f]{64}$/u.test(digest)) continue
+    const targetPath = join(skillCacheDir, `${digest}.json`)
+    let cacheValid = false
+    if (existsSync(targetPath)) {
+      cacheValid = isCachedSkillBundleValid(targetPath, digest)
+      if (!cacheValid) {
+        rmSync(targetPath, { force: true })
+      }
+    }
+    if (cacheValid) continue
+    const files = await fetchSkillBundle(digest)
+    const computed = createHash('sha256').update(canonicalJson(files)).digest('hex')
+    if (computed !== digest) {
+      throw new Error(`Skill bundle digest mismatch for ${skill.name}: expected ${digest}, got ${computed}`)
+    }
+    const tmpPath = join(skillCacheDir, `.${digest}.${randomBytes(6).toString('hex')}.tmp`)
+    writeFileSync(tmpPath, JSON.stringify(files), { mode: 0o600 })
+    renameSync(tmpPath, targetPath)
+  }
+  return skillCacheDir
+}
+
+async function startDeviceRunBridge(params: {
+  runDir: string
+  runId: string
+  leaseToken: string
+  callbacks: DeviceRunCallbacks
+}): Promise<{ socketEndpoint: string; token: string; close(): Promise<void> }> {
+  const token = randomBytes(32).toString('base64url')
+  const useUnixSocket = process.platform !== 'win32'
+  let tempSocketDir: string | undefined
+  let socketPath: string | undefined
+  if (useUnixSocket) {
+    const candidate = join(params.runDir, 'bridge.sock')
+    if (Buffer.byteLength(candidate, 'utf8') < 100) {
+      socketPath = candidate
+    } else {
+      const shortBase = process.platform === 'darwin' ? '/tmp' : tmpdir()
+      tempSocketDir = mkdtempSync(join(shortBase, 'dsm-d-'))
+      chmodSync(tempSocketDir, 0o700)
+      socketPath = join(tempSocketDir, 'b.sock')
+    }
+    rmSync(socketPath, { force: true })
+  }
+
+  const server = http.createServer((req, res) => {
+    void (async () => {
+      if (!constantTimeBearer(req.headers.authorization, token)) {
+        req.resume()
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      const method = (req.method ?? 'GET').toUpperCase()
+      const url = new URL(req.url ?? '/', 'http://localhost')
+      const path = url.pathname
+
+      if (method === 'POST' && path === '/events') {
+        const raw = await readRawBody(req, MAX_BRIDGE_EVENTS_BYTES)
+        const parsed = JSON.parse(raw.toString('utf8')) as RunnerEventsBatchRequest
+        const out = await params.callbacks.postEvents(params.runId, params.leaseToken, parsed)
+        sendJson(res, 200, out)
+        return
+      }
+      if (method === 'POST' && path === '/artifacts') {
+        if (params.callbacks.uploadArtifact === undefined) {
+          req.resume()
+          sendJson(res, 501, { error: 'artifact_upload_unavailable' })
+          return
+        }
+        const queryRel = url.searchParams.get('relPath')
+        const rawHeaderRel = typeof req.headers['x-artifact-rel-path'] === 'string'
+          ? safeDecode(req.headers['x-artifact-rel-path'].trim())
+          : undefined
+        if (queryRel !== null && rawHeaderRel !== undefined && queryRel.trim() !== '' && rawHeaderRel.trim() !== '' && queryRel.trim() !== rawHeaderRel.trim()) {
+          req.resume()
+          sendJson(res, 400, { error: 'artifact_path_mismatch' })
+          return
+        }
+        const relPath = (queryRel ?? rawHeaderRel ?? '').trim()
+        if (relPath === '') {
+          req.resume()
+          sendJson(res, 400, { error: 'invalid_artifact_path' })
+          return
+        }
+        const tmpFile = join(params.runDir, `.art-${randomBytes(8).toString('hex')}.tmp`)
+        const hasher = createHash('sha256')
+        let totalBytes = 0
+        let oversized = false
+        try {
+          await new Promise<void>((resolveWrite, rejectWrite) => {
+            const outStream = createWriteStream(tmpFile, { mode: 0o600 })
+            req.on('data', (chunk: Buffer) => {
+              if (oversized) return
+              totalBytes += chunk.byteLength
+              if (totalBytes > MAX_BRIDGE_ARTIFACT_BYTES) {
+                oversized = true
+                outStream.destroy()
+                rejectWrite(Object.assign(new Error('payload_too_large'), { status: 413 }))
+                return
+              }
+              hasher.update(chunk)
+              if (!outStream.write(chunk)) {
+                req.pause()
+                outStream.once('drain', () => req.resume())
+              }
+            })
+            req.once('end', () => {
+              if (!oversized) outStream.end()
+            })
+            req.once('error', rejectWrite)
+            outStream.once('error', rejectWrite)
+            outStream.once('finish', () => resolveWrite())
+          })
+          const computedSha = hasher.digest('hex')
+          const providedSha = typeof req.headers['x-dsmatrix-content-sha256'] === 'string'
+            ? req.headers['x-dsmatrix-content-sha256'].trim().toLowerCase()
+            : computedSha
+          if (providedSha !== computedSha) {
+            sendJson(res, 400, { error: 'sha256_mismatch' })
+            return
+          }
+          const data = readFileSync(tmpFile)
+          const contentType = typeof req.headers['content-type'] === 'string'
+            ? req.headers['content-type']
+            : 'application/octet-stream'
+          const out = await params.callbacks.uploadArtifact(params.runId, params.leaseToken, relPath, data, contentType)
+          sendJson(res, 201, out)
+        } finally {
+          rmSync(tmpFile, { force: true })
+        }
+        return
+      }
+      if (method === 'POST' && path === '/approvals/capture-screenshot') {
+        if (params.callbacks.captureApprovalScreenshot === undefined) {
+          req.resume()
+          sendJson(res, 501, { error: 'not_supported' })
+          return
+        }
+        req.resume()
+        const captured = await params.callbacks.captureApprovalScreenshot()
+        if (captured === undefined) {
+          sendJson(res, 204, {})
+          return
+        }
+        sendJson(res, 201, captured)
+        return
+      }
+      if (method === 'POST' && path === '/approvals/screenshot') {
+        if (params.callbacks.uploadApprovalScreenshot === undefined) {
+          req.resume()
+          sendJson(res, 501, { error: 'not_supported' })
+          return
+        }
+        const raw = await readRawBody(req, 10 * 1024 * 1024)
+        sendJson(res, 201, await params.callbacks.uploadApprovalScreenshot(raw))
+        return
+      }
+      if (method === 'POST' && path === '/approvals') {
+        if (params.callbacks.createApproval === undefined) {
+          req.resume()
+          sendJson(res, 501, { error: 'not_supported' })
+          return
+        }
+        const body = JSON.parse((await readRawBody(req, 256 * 1024)).toString('utf8')) as CreateApprovalRequestInput
+        sendJson(res, 201, await params.callbacks.createApproval({ ...body, runId: params.runId }))
+        return
+      }
+      const aprDecide = /^\/approvals\/([^/]+)\/decision$/u.exec(path)
+      if (method === 'POST' && aprDecide !== null) {
+        if (params.callbacks.decideApproval === undefined) {
+          req.resume()
+          sendJson(res, 501, { error: 'not_supported' })
+          return
+        }
+        const body = JSON.parse((await readRawBody(req, 64 * 1024)).toString('utf8')) as DecideApprovalRequestInput
+        sendJson(res, 200, await params.callbacks.decideApproval(safeDecode(aprDecide[1] ?? ''), body))
+        return
+      }
+      const aprGet = /^\/approvals\/([^/]+)$/u.exec(path)
+      if (method === 'GET' && aprGet !== null) {
+        if (params.callbacks.getApproval === undefined) {
+          sendJson(res, 501, { error: 'not_supported' })
+          return
+        }
+        const waitMs = Number(url.searchParams.get('waitMs') ?? '0')
+        const ac = new AbortController()
+        req.once('close', () => ac.abort())
+        sendJson(res, 200, await params.callbacks.getApproval(
+          safeDecode(aprGet[1] ?? ''),
+          Number.isFinite(waitMs) ? waitMs : 0,
+          ac.signal,
+        ))
+        return
+      }
+      if (method === 'POST' && path === '/vnc/session') {
+        const body = JSON.parse((await readRawBody(req, 16 * 1024)).toString('utf8')) as { action?: unknown }
+        const action = body.action === 'start' ? 'start' : 'stop'
+        if (params.callbacks.setVncSession === undefined) {
+          sendJson(res, 200, { ok: true, active: false })
+          return
+        }
+        sendJson(res, 200, await params.callbacks.setVncSession(action))
+        return
+      }
+      req.resume()
+      sendJson(res, 404, { error: 'not_found' })
+    })().catch((err: unknown) => {
+      const status = typeof (err as { status?: unknown })?.status === 'number'
+        ? (err as { status: number }).status
+        : typeof (err as { httpStatus?: unknown })?.httpStatus === 'number'
+          ? (err as { httpStatus: number }).httpStatus
+          : 502
+      const message = err instanceof Error ? err.message : String(err)
+      if (!res.headersSent) sendJson(res, status, { error: message })
+      else res.end()
+    })
+  })
+
+  const socketEndpoint = await new Promise<string>((resolveListen, rejectListen) => {
+    server.once('error', rejectListen)
+    if (socketPath !== undefined) {
+      server.listen(socketPath, () => {
+        try {
+          chmodSync(socketPath, 0o600)
+          resolveListen(socketPath)
+        } catch (err) {
+          rejectListen(err)
+        }
+      })
+    } else {
+      server.listen(0, '127.0.0.1', () => {
+        const addr = server.address()
+        if (addr === null || typeof addr === 'string') {
+          rejectListen(new Error('unexpected device bridge listener address'))
+          return
+        }
+        resolveListen(`http://127.0.0.1:${String(addr.port)}`)
+      })
+    }
+  })
+
+  return {
+    socketEndpoint,
+    token,
+    close: async () => {
+      await new Promise<void>((resolveClose) => {
+        server.close(() => resolveClose())
+        server.closeIdleConnections?.()
+      })
+      if (socketPath !== undefined) rmSync(socketPath, { force: true })
+      if (tempSocketDir !== undefined) rmSync(tempSocketDir, { recursive: true, force: true })
+    },
+  }
+}
+
+export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): Promise<ExecuteDeviceRunResult> {
+  const { run, callbacks } = options
+  const heartbeatIntervalMs = Math.max(250, options.heartbeatIntervalMs ?? 15_000)
+  const killGraceMs = Math.max(200, options.killGraceMs ?? 3_000)
+  const baseUrl = options.serverUrl.replace(/\/+$/u, '')
+
+  const failEarly = async (finalReason: string, rawMessage: string): Promise<ExecuteDeviceRunResult> => {
+    const redacted = redactErrorSummary(rawMessage)
+    await callbacks.complete(run.runId, run.leaseToken, {
+      ...(run.dshSessionId !== undefined ? { dshSessionId: run.dshSessionId } : {}),
+      exitCode: 1,
+      exitSignal: null,
+      timedOut: false,
+      cancelled: false,
+      finalReason,
+      errorSummary: redacted,
+    }).catch(() => undefined)
+    return {
+      runId: run.runId,
+      ...(run.dshSessionId !== undefined ? { dshSessionId: run.dshSessionId } : {}),
+      exitCode: 1,
+      exitSignal: null,
+      timedOut: false,
+      cancelled: false,
+      finalReason,
+      errorSummary: redacted,
+      mode: 'rejected',
+    }
+  }
+
+  // Always validate runId and verify per-run signedDesiredState before touching disk or spawning.
+  if (!RUN_ID_SAFE_RE.test(run.runId)) {
+    return failEarly('invalid_run_id', `unsafe runId rejected: ${run.runId}`)
+  }
+  const verified = verifyDocument(run.signedDesiredState, options.trustedKeys)
+  if (!verified.ok) {
+    return failEarly('desired_state_signature_invalid', `desired_state_signature_invalid: ${verified.reason}`)
+  }
+  const validated = validateDesiredState(verified.value)
+  if (!validated.ok) {
+    return failEarly('invalid_desired_state', `invalid verified desired state: ${validated.reason}`)
+  }
+  const desiredState = validated.value
+
+  // Prefer routing any session continuation (preset-backed OR live/headless) through the running
+  // Host's SessionController so session locks, original header.cwd, and presets are preserved.
+  const hasSessionId = run.dshSessionId !== undefined && run.dshSessionId !== ''
+  const hasPreset = run.sessionPreset !== undefined && run.sessionPreset !== null && run.sessionPreset !== ''
+  const hostRunnerReady = callbacks.dispatchHostRun !== undefined && callbacks.hasHostSessionRunner?.() === true
+  const wantsHostSession = hasSessionId && (hasPreset || hostRunnerReady)
+
+  if (wantsHostSession) {
+    if (!hostRunnerReady || callbacks.dispatchHostRun === undefined) {
+      return failEarly('host_session_runner_unavailable', `host session runner is unavailable to resume preset session ${run.dshSessionId}`)
+    }
+    if (options.signal?.aborted === true) {
+      return failEarly('cancelled', 'execution aborted before host session dispatch')
+    }
+    const runAbort = new AbortController()
+    let cancelled = false
+    let timedOut = false
+    let leaseLost = false
+    let leaseLostReason: string | undefined
+    const triggerAbort = (kind: 'timeout' | 'cancel' | 'lease_lost', detail?: string): void => {
+      if (kind === 'timeout') timedOut = true
+      if (kind === 'cancel') cancelled = true
+      if (kind === 'lease_lost') {
+        leaseLost = true
+        cancelled = true
+        leaseLostReason = detail
+      }
+      runAbort.abort()
+    }
+    const onParentAbort = (): void => triggerAbort('cancel')
+    options.signal?.addEventListener('abort', onParentAbort, { once: true })
+    const timeoutTimer = setTimeout(() => triggerAbort('timeout'), Math.max(1, run.timeoutSeconds) * 1000)
+    timeoutTimer.unref?.()
+    const leaseMonitor = createLeaseMonitor({
+      initialLeaseExpiresAt: run.leaseExpiresAt,
+      ...(run.leaseTtlMs !== undefined ? { initialLeaseTtlMs: run.leaseTtlMs } : {}),
+      heartbeatIntervalMs,
+      sendHeartbeat: (hbSignal) => callbacks.heartbeat(run.runId, run.leaseToken, { dshSessionId: run.dshSessionId }, hbSignal),
+      onCancel: () => triggerAbort('cancel'),
+      onLeaseLost: (reason) => triggerAbort('lease_lost', reason),
+    })
+
+    let outcome: HostRunCompletePayload
+    try {
+      outcome = await callbacks.dispatchHostRun({
+        runId: run.runId,
+        dshSessionId: run.dshSessionId as string,
+        prompt: run.prompt,
+        permissionMode: run.permissionMode,
+      }, {
+        signal: runAbort.signal,
+        killGraceMs,
+        onEvents: async (events) => {
+          if (events.length === 0) return
+          await callbacks.postEvents(run.runId, run.leaseToken, { events }).catch(() => undefined)
+        },
+      })
+    } catch (err) {
+      outcome = {
+        dshSessionId: run.dshSessionId,
+        exitCode: 1,
+        cancelled: cancelled || runAbort.signal.aborted,
+        finalReason: leaseLost ? 'lease_lost' : 'host_session_error',
+        errorSummary: err instanceof Error ? err.message : String(err),
+      }
+    } finally {
+      clearTimeout(timeoutTimer)
+      leaseMonitor.stop()
+      if (options.signal !== undefined) options.signal.removeEventListener('abort', onParentAbort)
+    }
+
+    const finalCancelled = cancelled || outcome.cancelled
+    const finalReason = leaseLost ? 'lease_lost' : outcome.finalReason
+    const errorSummary = leaseLost && leaseLostReason !== undefined
+      ? `lease_lost:${leaseLostReason}`
+      : (outcome.errorSummary !== undefined ? redactErrorSummary(outcome.errorSummary) : undefined)
+    if (!leaseLost) {
+      await callbacks.complete(run.runId, run.leaseToken, {
+        dshSessionId: outcome.dshSessionId ?? run.dshSessionId,
+        exitCode: outcome.exitCode,
+        exitSignal: null,
+        timedOut,
+        cancelled: finalCancelled,
+        ...(finalReason !== undefined ? { finalReason } : {}),
+        ...(errorSummary !== undefined ? { errorSummary } : {}),
+      }).catch((err: unknown) => {
+        if (!isTerminalLeaseError(err)) {
+          // Completion failure logged by caller via returned state.
+        }
+      })
+    }
+    return {
+      runId: run.runId,
+      dshSessionId: outcome.dshSessionId ?? run.dshSessionId,
+      exitCode: outcome.exitCode,
+      exitSignal: null,
+      timedOut,
+      cancelled: finalCancelled,
+      ...(finalReason !== undefined ? { finalReason } : {}),
+      ...(errorSummary !== undefined ? { errorSummary } : {}),
+      mode: 'host_session',
+    }
+  }
+
+  // Fail-closed: always require the workbench policy plugin bundle unless explicitly exempted for tests.
+  const hasWorkbenchPlugin = options.builtinPlugins?.workbench !== undefined
+    && options.builtinPlugins.workbench !== ''
+    && existsSync(options.builtinPlugins.workbench)
+  if (!hasWorkbenchPlugin && options.allowWithoutPolicyPlugin !== true) {
+    return failEarly('policy_plugin_missing', 'required DSMatrix workbench policy plugin bundle is missing')
+  }
+  if (options.signal?.aborted === true) {
+    return failEarly('cancelled', 'execution aborted before spawning headless process')
+  }
+
+  const runDir = resolve(options.runRoot, run.runId)
+  const runDshHome = join(runDir, 'dsh-home')
+  const runClientHome = join(runDir, 'client-home')
+  const runTmpDir = join(runDir, 'tmp')
+  const lockedOverlayPath = join(runDir, LOCKED_OVERLAY_FILENAME)
+  const pluginPolicyPath = join(runDir, 'plugin-policy.json')
+  const pluginPolicyKeyHex = randomBytes(32).toString('hex')
+  const persistentSessionsRoot = join(options.deviceDshHome, 'sessions')
+  const effectiveWorkDir = hasSessionId
+    ? (resolveRecordedSessionCwd(persistentSessionsRoot, run.dshSessionId) ?? options.workDir)
+    : options.workDir
+
+  mkdirSync(runDshHome, { recursive: true, mode: 0o700 })
+  mkdirSync(runClientHome, { recursive: true, mode: 0o700 })
+  mkdirSync(runTmpDir, { recursive: true, mode: 0o700 })
+  mkdirSync(options.workDir, { recursive: true, mode: 0o700 })
+  mkdirSync(persistentSessionsRoot, { recursive: true, mode: 0o700 })
+  mkdirSync(join(runDshHome, 'profiles', 'headless'), { recursive: true, mode: 0o700 })
+  mkdirSync(join(runDshHome, 'office-kit', 'outputs'), { recursive: true, mode: 0o700 })
+  writeFileSync(join(runDshHome, 'profiles', 'headless', 'cordis.patch.yml'), '[]\n', { mode: 0o600 })
+  writeFileSync(
+    join(runDshHome, 'profiles', 'headless', 'package.json'),
+    JSON.stringify({
+      name: 'dsh-profile-headless',
+      private: true,
+      dependencies: {},
+      dsh: {
+        profile: {
+          bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-headless'],
+        },
+      },
+    }, null, 2) + '\n',
+    { mode: 0o600 },
+  )
+
+  let runBridge: Awaited<ReturnType<typeof startDeviceRunBridge>> | undefined
+  let dshSessionId: string | undefined = run.dshSessionId
+  let finalReason: string | undefined
+  let errorSummary: string | undefined
+  let exitCode: number | null = null
+  let exitSignal: string | null = null
+  let timedOut = false
+  let cancelled = false
+  let leaseLost = false
+
+  try {
+    const skillBlobsDir = await ensureDeviceSkillBundlesCached(
+      desiredState,
+      options.skillCacheDir,
+      callbacks.fetchSkillBundle,
+    )
+
+    runBridge = await startDeviceRunBridge({
+      runDir,
+      runId: run.runId,
+      leaseToken: run.leaseToken,
+      callbacks,
+    })
+
+    const nextCredentials: Record<string, string> = { ...(desiredState.credentials ?? {}) }
+    if (run.gatewayKey !== '') {
+      const gwCredRef = resolveGatewayCredentialName(desiredState)
+      if (nextCredentials[gwCredRef] === undefined || nextCredentials[gwCredRef] === '' || gwCredRef === 'DSMATRIX_ORG_GATEWAY_KEY') {
+        nextCredentials[gwCredRef] = run.gatewayKey
+      }
+    }
+    if (run.kbRunToken !== undefined && run.kbRunToken !== '') {
+      nextCredentials['DSMATRIX_KB_TOKEN'] = run.kbRunToken
+    }
+    const effectiveState: DesiredState = {
+      ...desiredState,
+      ...(Object.keys(nextCredentials).length > 0 ? { credentials: nextCredentials } : {}),
+    }
+
+    const reconcileResult = applyDesiredState(effectiveState, {
+      targetProfile: 'headless',
+      dshHome: runDshHome,
+      clientHome: runClientHome,
+      lockedOverlayPath,
+      policyPluginAvailable: hasWorkbenchPlugin,
+      builtinPlugins: options.builtinPlugins,
+      serverUrl: baseUrl,
+      skillBlobsDir,
+      kbPreloadFiles: run.kbPreloadFiles,
+      sessionPersistenceRoot: persistentSessionsRoot,
+      attachmentDshHome: options.deviceDshHome,
+      ...(options.virtualDesktopCua !== undefined ? { virtualDesktopCua: options.virtualDesktopCua } : {}),
+      remoteApprovalConfig: {
+        enabled: true,
+        runId: run.runId,
+        deviceId: options.deviceId,
+      },
+      enterpriseHostConfig: {
+        telemetry: {
+          enabled: true,
+          dshHome: runDshHome,
+          workDir: effectiveWorkDir,
+          uploadArtifacts: true,
+          runId: run.runId,
+        },
+      },
+    })
+    if (reconcileResult.problems.length > 0) {
+      await runBridge.close()
+      runBridge = undefined
+      return await failEarly('reconcile_failed', `reconcile problems: ${reconcileResult.problems.join('; ')}`)
+    }
+
+    writeSignedPluginPolicyFile(pluginPolicyPath, effectiveState, pluginPolicyKeyHex)
+
+    const dshBin = options.dshBin ?? 'dsh'
+    const isJsEntry = dshBin.endsWith('.js') || dshBin.endsWith('.mjs')
+    const defaultSpawnSpec: SpawnSpec = {
+      command: isJsEntry ? process.execPath : dshBin,
+      args: (p) => [
+        ...(isJsEntry ? [dshBin] : []),
+        '--profile', 'headless',
+        '--patch', p.lockedOverlayPath,
+        '--json',
+        '--permission-mode', p.permissionMode,
+        '--approval-policy', 'ask',
+        ...(p.run.dshSessionId !== undefined && p.run.dshSessionId !== '' ? ['--session-id', p.run.dshSessionId] : []),
+        '-',
+      ],
+    }
+    const spawnSpec = options.spawnSpec ?? defaultSpawnSpec
+
+    const passthroughEnv: Record<string, string> = {}
+    for (const key of CHILD_ENV_PASSTHROUGH) {
+      const val = process.env[key]
+      if (typeof val === 'string' && val !== '') passthroughEnv[key] = val
+    }
+
+    const mergedEnvMap = new Map<string, string>(Object.entries(passthroughEnv))
+    for (const [k, v] of Object.entries(options.extraEnv ?? {})) {
+      if (v === undefined) mergedEnvMap.delete(k)
+      else mergedEnvMap.set(k, v)
+    }
+    for (const [k, v] of Object.entries(spawnSpec.env ?? {})) {
+      if (v === undefined) mergedEnvMap.delete(k)
+      else mergedEnvMap.set(k, v)
+    }
+    const mergedEnv: NodeJS.ProcessEnv = Object.fromEntries(mergedEnvMap)
+    // Core isolation variables are written last so callers cannot override them.
+    const childEnv: NodeJS.ProcessEnv = {
+      ...mergedEnv,
+      PATH: process.env['PATH'] ?? '',
+      HOME: runClientHome,
+      ...(process.platform === 'win32' ? { USERPROFILE: runClientHome } : {}),
+      TMPDIR: runTmpDir,
+      TEMP: runTmpDir,
+      TMP: runTmpDir,
+      DSH_HOME: runDshHome,
+      DSH_TELEMETRY_DISABLED: '1',
+      DSMATRIX_RUN_ID: run.runId,
+      DSMATRIX_DEVICE_ID: options.deviceId,
+      DSH_PERMISSION_MODE: run.permissionMode,
+      [CONTROL_BRIDGE_SOCKET_ENV]: runBridge.socketEndpoint,
+      [CONTROL_BRIDGE_TOKEN_ENV]: runBridge.token,
+      DSH_DESKTOP_PLUGIN_POLICY: pluginPolicyPath,
+      DSH_DESKTOP_PLUGIN_POLICY_KEY: pluginPolicyKeyHex,
+      ...(options.pluginManagerGuardPath !== undefined && existsSync(options.pluginManagerGuardPath)
+        ? { DSH_PRO_PLUGIN_MANAGER_GUARD: options.pluginManagerGuardPath }
+        : {}),
+    }
+
+    const childArgs = spawnSpec.args({
+      run,
+      dshHome: runDshHome,
+      clientHome: runClientHome,
+      workDir: effectiveWorkDir,
+      lockedOverlayPath,
+      permissionMode: run.permissionMode,
+    })
+
+    const child = spawn(spawnSpec.command, childArgs, {
+      cwd: effectiveWorkDir,
+      env: childEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
+      windowsHide: true,
+    })
+
+    let terminating = false
+    let killTimer: ReturnType<typeof setTimeout> | undefined
+    const triggerTerminate = (reason: 'timeout' | 'cancel' | 'lease_lost', detail?: string): void => {
+      if (reason === 'timeout') timedOut = true
+      if (reason === 'cancel') cancelled = true
+      if (reason === 'lease_lost') {
+        leaseLost = true
+        cancelled = true
+        finalReason = 'lease_lost'
+        if (detail !== undefined && detail !== '') errorSummary = `lease_lost:${detail}`
+      }
+      if (terminating) return
+      terminating = true
+      killProcessTree(child.pid, 'SIGTERM')
+      killTimer = setTimeout(() => {
+        killProcessTree(child.pid, 'SIGKILL')
+      }, killGraceMs)
+      killTimer.unref?.()
+    }
+
+    const timeoutTimer = setTimeout(() => triggerTerminate('timeout'), Math.max(1, run.timeoutSeconds) * 1000)
+    timeoutTimer.unref?.()
+
+    const onAbort = (): void => triggerTerminate('cancel')
+    if (options.signal !== undefined) {
+      if (options.signal.aborted) triggerTerminate('cancel')
+      else options.signal.addEventListener('abort', onAbort, { once: true })
+    }
+
+    const leaseMonitor = createLeaseMonitor({
+      initialLeaseExpiresAt: run.leaseExpiresAt,
+      ...(run.leaseTtlMs !== undefined ? { initialLeaseTtlMs: run.leaseTtlMs } : {}),
+      heartbeatIntervalMs,
+      sendHeartbeat: (hbSignal) => callbacks.heartbeat(run.runId, run.leaseToken, {
+        ...(dshSessionId !== undefined ? { dshSessionId } : {}),
+      }, hbSignal),
+      onCancel: () => triggerTerminate('cancel'),
+      onLeaseLost: (reason) => triggerTerminate('lease_lost', reason),
+    })
+
+    let stdoutBuffer = ''
+    let droppingOversizedLine = false
+    let stderrTail = ''
+    const processLine = (line: string): void => {
+      const trimmed = line.trim()
+      if (trimmed === '') return
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(trimmed)
+      } catch (_nonJsonOut) {
+        // Ignore non-JSON diagnostic lines on stdout.
+        return
+      }
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return
+      const ev = parsed as Record<string, unknown>
+      if (ev['type'] === 'session' && typeof ev['sessionId'] === 'string' && ev['sessionId'].trim() !== '') {
+        dshSessionId = ev['sessionId'].trim()
+      } else if (ev['type'] === 'final') {
+        const reasonObj = ev['reason']
+        if (reasonObj !== null && typeof reasonObj === 'object' && typeof (reasonObj as Record<string, unknown>)['kind'] === 'string') {
+          finalReason = String((reasonObj as Record<string, unknown>)['kind'])
+        } else if (typeof reasonObj === 'string') {
+          finalReason = reasonObj
+        }
+      } else if (ev['type'] === 'error' && typeof ev['message'] === 'string') {
+        errorSummary = redactErrorSummary(ev['message'])
+      }
+    }
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      const piece = chunk.toString('utf8')
+      if (droppingOversizedLine) {
+        const nlIdx = piece.indexOf('\n')
+        if (nlIdx < 0) return
+        droppingOversizedLine = false
+        stdoutBuffer = piece.slice(nlIdx + 1)
+      } else {
+        stdoutBuffer += piece
+      }
+      let nlIdx = stdoutBuffer.indexOf('\n')
+      while (nlIdx >= 0) {
+        processLine(stdoutBuffer.slice(0, nlIdx))
+        stdoutBuffer = stdoutBuffer.slice(nlIdx + 1)
+        nlIdx = stdoutBuffer.indexOf('\n')
+      }
+      if (stdoutBuffer.length > MAX_STDOUT_LINE_CHARS) {
+        stdoutBuffer = ''
+        droppingOversizedLine = true
+      }
+    })
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-4000)
+    })
+
+    if (child.stdin !== null) {
+      child.stdin.on('error', () => undefined)
+      child.stdin.write(run.prompt, 'utf8')
+      child.stdin.end()
+    }
+
+    const closeOutcome = await new Promise<{ code: number | null; signal: string | null }>((resolveClose) => {
+      child.once('error', (err) => {
+        errorSummary = redactErrorSummary(err.message)
+        resolveClose({ code: 1, signal: null })
+      })
+      child.once('close', (code, sig) => {
+        resolveClose({ code, signal: sig })
+      })
+    })
+    if (!droppingOversizedLine && stdoutBuffer.trim() !== '') processLine(stdoutBuffer)
+    exitCode = closeOutcome.code
+    exitSignal = closeOutcome.signal
+    if (errorSummary === undefined && exitCode !== 0 && stderrTail.trim() !== '') {
+      errorSummary = redactErrorSummary(stderrTail)
+    }
+
+    clearTimeout(timeoutTimer)
+    leaseMonitor.stop()
+    if (killTimer !== undefined) clearTimeout(killTimer)
+    if (options.signal !== undefined) options.signal.removeEventListener('abort', onAbort)
+
+    await runBridge.close()
+    runBridge = undefined
+
+    if (!leaseLost) {
+      await callbacks.complete(run.runId, run.leaseToken, {
+        ...(dshSessionId !== undefined ? { dshSessionId } : {}),
+        exitCode,
+        exitSignal,
+        timedOut,
+        cancelled,
+        ...(finalReason !== undefined ? { finalReason } : {}),
+        ...(errorSummary !== undefined ? { errorSummary } : {}),
+      }).catch((err: unknown) => {
+        if (isTerminalLeaseError(err)) {
+          finalReason = 'lease_lost'
+          cancelled = true
+        }
+      })
+    }
+
+    return {
+      runId: run.runId,
+      ...(dshSessionId !== undefined ? { dshSessionId } : {}),
+      exitCode,
+      exitSignal,
+      timedOut,
+      cancelled,
+      ...(finalReason !== undefined ? { finalReason } : {}),
+      ...(errorSummary !== undefined ? { errorSummary } : {}),
+      mode: 'headless',
+    }
+  } catch (prepErr) {
+    if (runBridge !== undefined) {
+      await runBridge.close().catch(() => undefined)
+      runBridge = undefined
+    }
+    const message = prepErr instanceof Error ? prepErr.message : String(prepErr)
+    return await failEarly('device_prepare_failed', message)
+  } finally {
+    if (runBridge !== undefined) await runBridge.close().catch(() => undefined)
+    cleanupRunDirectory(runDir)
+  }
+}

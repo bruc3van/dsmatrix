@@ -76,10 +76,45 @@ export interface UserControlBridgeOptions {
   webManaged?: boolean
 }
 
+export interface HostRunDispatchRequest {
+  runId: string
+  dshSessionId: string
+  prompt: string
+  permissionMode?: string
+}
+
+export interface HostRunDispatchHooks {
+  onEvents?: (events: Array<{
+    dshSessionId: string
+    channel: 'ledger' | 'ops'
+    formatVersion: number
+    seq: number
+    eventType: string
+    severity: 'info' | 'warn' | 'error'
+    payload: Record<string, unknown>
+    occurredAt: number
+  }>) => Promise<void> | void
+  signal?: AbortSignal
+  killGraceMs?: number
+}
+
+export interface HostRunCompletePayload {
+  dshSessionId?: string
+  exitCode: number | null
+  cancelled: boolean
+  finalReason?: string
+  errorSummary?: string
+}
+
 export interface UserControlBridgeHandle {
   readonly socketEndpoint: string
   readonly token: string
   broadcastRevocation(event: { sessionId?: string; all?: boolean }): void
+  hasHostSessionRunner(): boolean
+  dispatchHostRun(
+    req: HostRunDispatchRequest,
+    hooks?: HostRunDispatchHooks,
+  ): Promise<HostRunCompletePayload>
   close(): Promise<void>
 }
 
@@ -196,6 +231,69 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
   }
 
   const sseClients = new Set<ServerResponse>()
+  const hostRunnerClients = new Set<ServerResponse>()
+  const pendingHostRuns = new Map<string, {
+    client: ServerResponse
+    resolve: (result: HostRunCompletePayload) => void
+    onEvents?: HostRunDispatchHooks['onEvents']
+  }>()
+
+  const settleHostRunsForClient = (client: ServerResponse): void => {
+    hostRunnerClients.delete(client)
+    for (const [runId, pending] of [...pendingHostRuns]) {
+      if (pending.client !== client) continue
+      pendingHostRuns.delete(runId)
+      pending.resolve({
+        exitCode: 1,
+        cancelled: false,
+        finalReason: 'host_runner_disconnected',
+        errorSummary: 'host session runner disconnected',
+      })
+    }
+  }
+
+  const hostKeepAliveTimer = setInterval(() => {
+    for (const client of [...hostRunnerClients]) {
+      if (client.destroyed || client.writableEnded) {
+        settleHostRunsForClient(client)
+        continue
+      }
+      try {
+        client.write(': keepalive\n\n')
+      } catch (_keepAliveErr) {
+        settleHostRunsForClient(client)
+      }
+    }
+  }, 15_000)
+  hostKeepAliveTimer.unref?.()
+
+  const selectLatestHostRunner = (): ServerResponse | undefined => {
+    const all = [...hostRunnerClients]
+    for (let i = all.length - 1; i >= 0; i -= 1) {
+      const client = all[i]
+      if (client === undefined || client.destroyed || client.writableEnded) {
+        if (client !== undefined) settleHostRunsForClient(client)
+        continue
+      }
+      return client
+    }
+    return undefined
+  }
+
+  const writeToHostRunner = (client: ServerResponse, payload: unknown): boolean => {
+    if (client.destroyed || client.writableEnded) {
+      settleHostRunsForClient(client)
+      return false
+    }
+    const frame = `data: ${JSON.stringify(payload)}\n\n`
+    try {
+      client.write(frame)
+      return true
+    } catch (_writeErr) {
+      settleHostRunsForClient(client)
+      return false
+    }
+  }
 
   const server = http.createServer((req, res) => {
     void (async () => {
@@ -223,6 +321,60 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
         req.once('close', () => { sseClients.delete(res) })
         res.once('close', () => { sseClients.delete(res) })
         res.once('error', () => { sseClients.delete(res) })
+        return
+      }
+
+      if (method === 'GET' && path === '/host-runs/stream') {
+        if (hostRunnerClients.size >= MAX_SSE_CLIENTS) {
+          sendJson(res, 503, { error: 'too_many_sse_clients' })
+          return
+        }
+        // Replace older SSE connections so execute commands are never delivered twice during reconnects.
+        for (const existing of [...hostRunnerClients]) {
+          try { existing.end() } catch (_endErr) { /* already closed */ }
+          settleHostRunsForClient(existing)
+        }
+        res.writeHead(200, {
+          'content-type': 'text/event-stream',
+          'cache-control': 'no-cache',
+          connection: 'keep-alive',
+        })
+        res.write(': connected\n\n')
+        hostRunnerClients.add(res)
+        req.once('close', () => { settleHostRunsForClient(res) })
+        res.once('close', () => { settleHostRunsForClient(res) })
+        res.once('error', () => { settleHostRunsForClient(res) })
+        return
+      }
+
+      const hostRunEventsMatch = /^\/host-runs\/([^/]+)\/events$/u.exec(path)
+      if (method === 'POST' && hostRunEventsMatch !== null) {
+        const runId = safeDecodeParam(hostRunEventsMatch[1] ?? '')
+        const body = await readJson(req)
+        const pending = pendingHostRuns.get(runId)
+        if (pending?.onEvents !== undefined && Array.isArray(body['events'])) {
+          await pending.onEvents(body['events'] as Parameters<NonNullable<typeof pending.onEvents>>[0])
+        }
+        sendJson(res, 200, { ok: true })
+        return
+      }
+
+      const hostRunCompleteMatch = /^\/host-runs\/([^/]+)\/complete$/u.exec(path)
+      if (method === 'POST' && hostRunCompleteMatch !== null) {
+        const runId = safeDecodeParam(hostRunCompleteMatch[1] ?? '')
+        const body = await readJson(req)
+        const pending = pendingHostRuns.get(runId)
+        if (pending !== undefined) {
+          pendingHostRuns.delete(runId)
+          pending.resolve({
+            ...(typeof body['dshSessionId'] === 'string' ? { dshSessionId: body['dshSessionId'] } : {}),
+            exitCode: typeof body['exitCode'] === 'number' ? body['exitCode'] : null,
+            cancelled: body['cancelled'] === true,
+            ...(typeof body['finalReason'] === 'string' ? { finalReason: body['finalReason'] } : {}),
+            ...(typeof body['errorSummary'] === 'string' ? { errorSummary: body['errorSummary'] } : {}),
+          })
+        }
+        sendJson(res, 200, { ok: true })
         return
       }
 
@@ -564,11 +716,88 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
         }
       }
     },
+    hasHostSessionRunner() {
+      return selectLatestHostRunner() !== undefined
+    },
+    dispatchHostRun(req, hooks) {
+      return new Promise<HostRunCompletePayload>((resolveRun, rejectRun) => {
+        if (hooks?.signal?.aborted === true) {
+          resolveRun({
+            dshSessionId: req.dshSessionId,
+            exitCode: 1,
+            cancelled: true,
+            finalReason: 'cancelled',
+          })
+          return
+        }
+        const targetClient = selectLatestHostRunner()
+        if (targetClient === undefined) {
+          rejectRun(new Error('host_session_runner_unavailable'))
+          return
+        }
+        let settled = false
+        let abortGraceTimer: ReturnType<typeof setTimeout> | undefined
+        const cleanup = (): void => {
+          if (abortGraceTimer !== undefined) {
+            clearTimeout(abortGraceTimer)
+            abortGraceTimer = undefined
+          }
+          hooks?.signal?.removeEventListener('abort', onAbort)
+          pendingHostRuns.delete(req.runId)
+        }
+        const settle = (result: HostRunCompletePayload): void => {
+          if (settled) return
+          settled = true
+          cleanup()
+          resolveRun(result)
+        }
+        const onAbort = (): void => {
+          const sentCancel = writeToHostRunner(targetClient, { type: 'cancel', runId: req.runId })
+          if (!sentCancel) {
+            settle({ dshSessionId: req.dshSessionId, exitCode: 1, cancelled: true, finalReason: 'cancelled' })
+            return
+          }
+          if (abortGraceTimer === undefined) {
+            const graceMs = Math.max(200, hooks?.killGraceMs ?? 5_000)
+            abortGraceTimer = setTimeout(() => {
+              settle({ dshSessionId: req.dshSessionId, exitCode: 1, cancelled: true, finalReason: 'cancelled' })
+            }, graceMs)
+            abortGraceTimer.unref?.()
+          }
+        }
+        pendingHostRuns.set(req.runId, {
+          client: targetClient,
+          ...(hooks?.onEvents !== undefined ? { onEvents: hooks.onEvents } : {}),
+          resolve: settle,
+        })
+        hooks?.signal?.addEventListener('abort', onAbort, { once: true })
+        const delivered = writeToHostRunner(targetClient, {
+          type: 'execute',
+          runId: req.runId,
+          dshSessionId: req.dshSessionId,
+          prompt: req.prompt,
+          ...(req.permissionMode !== undefined ? { permissionMode: req.permissionMode } : {}),
+        })
+        if (!delivered) {
+          cleanup()
+          rejectRun(new Error('host_session_runner_unavailable'))
+        }
+      })
+    },
     async close() {
+      clearInterval(hostKeepAliveTimer)
       for (const client of [...sseClients]) {
         client.end()
       }
       sseClients.clear()
+      for (const client of [...hostRunnerClients]) {
+        client.end()
+      }
+      hostRunnerClients.clear()
+      for (const [runId, pending] of [...pendingHostRuns]) {
+        pendingHostRuns.delete(runId)
+        pending.resolve({ exitCode: 1, cancelled: true, finalReason: 'bridge_closed', errorSummary: `bridge closed during host run ${runId}` })
+      }
       await new Promise<void>((resolveClose) => {
         server.close(() => resolveClose())
         server.closeAllConnections?.()

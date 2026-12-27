@@ -51,18 +51,31 @@ export async function render(ctx: ConsoleContext): Promise<void> {
 
   const openBindingDialog = (existing?: ConsoleImBindingRecord): void => {
     const isCreate = existing === undefined
-    let provider: 'feishu' | 'dingtalk' | 'wecom' = existing?.provider ?? 'feishu'
-    let targetKind: 'service_job' | 'web_workspace' | 'computer_node' = existing?.targetKind ?? 'web_workspace'
-    let targetUserId = existing?.targetUserId ?? (activeUsers[0]?.id ?? '')
-    let targetJobId = existing?.targetJobId ?? (serviceJobs[0]?.id ?? '')
-    let targetDeviceId = existing?.targetDeviceId ?? ''
+    const initialProvider: 'feishu' | 'dingtalk' | 'wecom' = existing?.provider ?? 'feishu'
+    const initialTargetKind: 'service_job' | 'web_workspace' | 'computer_node' = existing?.targetKind ?? 'web_workspace'
+    const initialTargetUserId = existing?.targetUserId ?? (activeUsers[0]?.id ?? '')
+    const initialTargetJobId = existing?.targetJobId ?? (serviceJobs[0]?.id ?? '')
+    const initialTargetDeviceId = existing?.targetDeviceId ?? ''
+    let provider = initialProvider
+    let targetKind = initialTargetKind
+    let targetUserId = initialTargetUserId
+    let targetJobId = initialTargetJobId
+    let targetDeviceId = initialTargetDeviceId
 
-    const chatInput = h('input', { type: 'text', value: existing?.externalChatId ?? '', placeholder: t('例如：oc_xxx 或企业群会话 ID'), 'data-modal-autofocus': '' })
     const chatErr = h('div', { class: 'error', role: 'alert' })
     const userErr = h('div', { class: 'error', role: 'alert' })
     const targetErr = h('div', { class: 'error', role: 'alert' })
+    const chatInput = h('input', {
+      type: 'text',
+      value: existing?.externalChatId ?? '',
+      placeholder: t('例如：oc_xxx 或企业群会话 ID'),
+      'data-modal-autofocus': '',
+      oninput: () => { setFieldError(chatInput, chatErr, '') },
+    })
     const jobFieldHost = h('div')
     const deviceFieldHost = h('div')
+    let activeJobSelect: HTMLSelectElement | null = null
+    let activeDeviceSelect: HTMLSelectElement | null = null
 
     const providerOptions: Array<[string, string]> = [
       ['feishu', t('飞书')],
@@ -76,24 +89,49 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     ]
     const userOptions: Array<[string, string]> = activeUsers.map((u) => [u.id, u.email ? `${u.name} (${u.email})` : u.name])
     const jobOptions: Array<[string, string]> = serviceJobs.map((j): [string, string] => [j.id, j.name])
+    const userSelect = select(userOptions, targetUserId, (v) => {
+      targetUserId = v
+      setFieldError(userSelect, userErr, '')
+      drawDynamicFields()
+    }, t('关联成员'))
 
     const drawDynamicFields = (): void => {
+      setFieldError(null, targetErr, '')
       if (targetKind === 'service_job') {
-        jobFieldHost.replaceChildren(field(t('目标定时任务'), select(jobOptions.length > 0 ? jobOptions : [['', t('暂无企业定时任务')]], targetJobId, (v) => { targetJobId = v }, t('目标定时任务')), null, targetErr))
+        activeDeviceSelect = null
+        activeJobSelect = select(jobOptions.length > 0 ? jobOptions : [['', t('暂无企业定时任务')]], targetJobId, (v) => {
+          targetJobId = v
+          setFieldError(activeJobSelect, targetErr, '')
+        }, t('目标定时任务'))
+        jobFieldHost.replaceChildren(field(t('目标定时任务'), activeJobSelect, null, targetErr))
         deviceFieldHost.replaceChildren()
       } else if (targetKind === 'computer_node') {
+        activeJobSelect = null
         const userDevs = activeDevices.filter((d) => d.user_id === targetUserId)
-        if (targetDeviceId !== '' && !userDevs.some((d) => d.id === targetDeviceId)) {
+        const devOptions: Array<[string, string]> = userDevs.map((d): [string, string] => [
+          d.id,
+          `${d.hostname ?? d.id}${d.device_kind === 'computer_node' ? ' · ' + t('电脑节点') : ''}`,
+        ])
+        if (existing?.targetDeviceId && targetUserId === initialTargetUserId && !userDevs.some((d) => d.id === existing.targetDeviceId)) {
+          devOptions.unshift([existing.targetDeviceId, tf('{name}（已离线）', { name: existing.targetDeviceId })])
+          if (targetDeviceId === '') targetDeviceId = existing.targetDeviceId
+        } else if (targetDeviceId !== '' && !userDevs.some((d) => d.id === targetDeviceId)) {
           targetDeviceId = userDevs[0]?.id ?? ''
         } else if (targetDeviceId === '' && userDevs.length > 0) {
           targetDeviceId = userDevs[0]?.id ?? ''
         }
-        const devOptions: Array<[string, string]> = userDevs.length > 0
-          ? userDevs.map((d): [string, string] => [d.id, `${d.hostname ?? d.id}${d.device_kind === 'computer_node' ? ' · 电脑节点' : ''}`])
-          : [['', t('该成员暂无在线设备')]]
+        if (devOptions.length === 0) {
+          devOptions.push(['', t('该成员暂无在线设备')])
+        }
+        activeDeviceSelect = select(devOptions, targetDeviceId, (v) => {
+          targetDeviceId = v
+          setFieldError(activeDeviceSelect, targetErr, '')
+        }, t('目标电脑节点'))
         jobFieldHost.replaceChildren()
-        deviceFieldHost.replaceChildren(field(t('目标电脑节点'), select(devOptions, targetDeviceId, (v) => { targetDeviceId = v }, t('目标电脑节点')), null, targetErr))
+        deviceFieldHost.replaceChildren(field(t('目标电脑节点'), activeDeviceSelect, null, targetErr))
       } else {
+        activeJobSelect = null
+        activeDeviceSelect = null
         jobFieldHost.replaceChildren()
         deviceFieldHost.replaceChildren()
       }
@@ -102,7 +140,12 @@ export async function render(ctx: ConsoleContext): Promise<void> {
 
     void openDialog({
       title: isCreate ? t('新增 IM 渠道绑定') : t('编辑 IM 渠道绑定'),
-      isDirty: () => chatInput.value.trim() !== (existing?.externalChatId ?? ''),
+      isDirty: () => chatInput.value.trim() !== (existing?.externalChatId ?? '')
+        || provider !== initialProvider
+        || targetKind !== initialTargetKind
+        || targetUserId !== initialTargetUserId
+        || (targetKind === 'service_job' && targetJobId !== initialTargetJobId)
+        || (targetKind === 'computer_node' && targetDeviceId !== initialTargetDeviceId),
       build: (close) => ({
         body: [
           field(t('IM 平台'), select(providerOptions, provider, (v) => { provider = v as 'feishu' | 'dingtalk' | 'wecom' }, t('IM 平台'))),
@@ -111,10 +154,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
             targetKind = v as 'service_job' | 'web_workspace' | 'computer_node'
             drawDynamicFields()
           }, t('目标类型'))),
-          field(t('关联成员'), select(userOptions, targetUserId, (v) => {
-            targetUserId = v
-            drawDynamicFields()
-          }, t('关联成员')), null, userErr),
+          field(t('关联成员'), userSelect, null, userErr),
           jobFieldHost,
           deviceFieldHost,
         ],
@@ -124,10 +164,10 @@ export async function render(ctx: ConsoleContext): Promise<void> {
             kind: 'primary',
             onclick: (ev) => {
               const externalChatId = chatInput.value.trim()
-              if (setFieldError(chatInput, chatErr, externalChatId === '' ? t('请填写外部会话 ID') : '')) return
-              if (setFieldError(null, userErr, targetUserId === '' ? t('请选择关联成员') : '')) return
-              if (targetKind === 'service_job' && setFieldError(null, targetErr, targetJobId === '' ? t('请选择目标定时任务') : '')) return
-              if (targetKind === 'computer_node' && setFieldError(null, targetErr, targetDeviceId === '' ? t('请选择目标电脑节点') : '')) return
+              if (setFieldError(chatInput, chatErr, externalChatId === '' ? t('请填写外部会话 ID') : '')) { chatInput.focus(); return }
+              if (setFieldError(userSelect, userErr, targetUserId === '' ? t('请选择关联成员') : '')) { userSelect.focus(); return }
+              if (targetKind === 'service_job' && setFieldError(activeJobSelect, targetErr, targetJobId === '' ? t('请选择目标定时任务') : '')) { activeJobSelect?.focus(); return }
+              if (targetKind === 'computer_node' && setFieldError(activeDeviceSelect, targetErr, targetDeviceId === '' ? t('请选择目标电脑节点') : '')) { activeDeviceSelect?.focus(); return }
               const btn = ev.currentTarget as HTMLButtonElement
               void busy(btn, async () => {
                 try {
@@ -230,12 +270,12 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         cell: (row) => canEdit
           ? switchControl({
             checked: row.enabled,
-            label: t('切换启用状态'),
+            label: tf('切换 {chat} 启用状态', { chat: row.externalChatId }),
             onchange: (next, ev) => { void toggleBinding(row, next, ev.currentTarget as HTMLButtonElement) },
           })
           : badge(row.enabled ? t('已启用') : t('已暂停'), row.enabled ? 'ok' : 'plain'),
       },
-      { label: t('创建时间'), cell: (row) => timestamp(row.createdAt) },
+      { label: t('创建时间'), className: 'num', cell: (row) => timestamp(row.createdAt) },
       {
         label: t('操作'),
         className: 'right',

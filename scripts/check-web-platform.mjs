@@ -18,12 +18,13 @@
  */
 
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { describe, test } from 'node:test'
 import {
   API,
@@ -37,6 +38,7 @@ import {
   verifyDocument,
   WEB_TICKET_HEADER,
 } from '@dsmatrix/protocol'
+import { applyDesiredState } from '@dsmatrix/runtime-reconciler'
 import {
   createDockerDriver,
   createKubernetesDriver,
@@ -290,7 +292,7 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
           return
         }
         if (method === 'POST' && url.pathname === '/volumes/create') {
-          volumes.set(body.Name, { Name: body.Name, Labels: body.Labels ?? {} })
+          volumes.set(body.Name, { Name: body.Name, Driver: body.Driver, DriverOpts: body.DriverOpts, Labels: body.Labels ?? {} })
           send(201, { Name: body.Name })
           return
         }
@@ -437,6 +439,49 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
       assert.deepEqual(hc.Binds, ['dsm-ws-alpha:/data/workspace'])
       assert.deepEqual(hc.PortBindings['3080/tcp'], [{ HostIp: '127.0.0.1', HostPort: '' }])
 
+      // Issue #14: default local Docker driver reports diskQuotaEnforced=false via /healthz,
+      // while quota-capable driver options pass Driver/DriverOpts/StorageOpt and report diskQuotaEnforced=true.
+      const defaultHealth = await client.health()
+      assert.equal(defaultHealth?.ok, true)
+      assert.deepEqual(defaultHealth?.capabilities, { driver: 'docker', diskQuotaEnforced: false })
+
+      const quotaDriver = createDockerDriver({
+        socketPath: dockerSock,
+        containerRuntime: 'runsc',
+        execNetwork: 'dsmatrix-exec-net',
+        volumeDriver: 'xfs-quota',
+        volumeSizeOption: 'size',
+        storageOptSize: true,
+        probeReady: async () => true,
+      })
+      assert.deepEqual(quotaDriver.capabilities, { driver: 'docker', diskQuotaEnforced: true })
+      const quotaRes = await quotaDriver.ensure({
+        ...baseReq,
+        workspaceId: 'ws-quota-test',
+        volumeRef: 'dsm-ws-quota-test',
+        diskQuotaBytes: 3 * 1024 * 1024 * 1024,
+      })
+      assert.equal(quotaRes.status, 'running')
+      const quotaVol = volumes.get('dsm-ws-quota-test')
+      assert.equal(quotaVol?.Driver, 'xfs-quota')
+      assert.equal(quotaVol?.DriverOpts?.size, '3072M')
+      const quotaCtrPayload = createdPayloads.find((p) => p.name === 'dsmatrix-ws-ws-quota-test')
+      assert.deepEqual(quotaCtrPayload?.body?.HostConfig?.StorageOpt, { size: '3072M' })
+      assert.throws(
+        () => {
+          createDockerDriver({
+            socketPath: dockerSock,
+            containerRuntime: 'runsc',
+            execNetwork: 'dsmatrix-exec-net',
+            volumeDriver: 'local',
+            volumeSizeOption: 'size',
+            probeReady: async () => true,
+          })
+        },
+        /local volume driver does not support volumeSizeOption/u,
+      )
+      await quotaDriver.remove('ws-quota-test', { removeVolume: true, volumeRef: 'dsm-ws-quota-test' })
+
       // 5. Exceeding maxActiveContainers=1 returns 503 workspace_capacity_exceeded,
       //    and cross-workspace concurrent ensure serializes admission atomically.
       createDelayMs = 0
@@ -548,7 +593,18 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
         }
         if (req.method === 'GET' && name) {
           const item = k8sPods.get(name)
-          return item ? send(200, item) : send(404, { kind: 'Status', code: 404 })
+          if (!item) return send(404, { kind: 'Status', code: 404 })
+          // Issue #12: simulate kubelet readinessProbe transitioning Ready False -> True.
+          item._reads = (item._reads ?? 0) + 1
+          const readyStatus = item._reads >= 2 ? 'True' : 'False'
+          return send(200, {
+            ...item,
+            status: {
+              phase: 'Running',
+              podIP: '10.244.1.42',
+              conditions: [{ type: 'Ready', status: readyStatus }],
+            },
+          })
         }
         if (req.method === 'POST' && !name) {
           lastPodManifest = body
@@ -556,7 +612,7 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
           const stored = {
             ...body,
             metadata: { ...body.metadata, uid: 'uid-' + podName },
-            status: { phase: 'Running', podIP: '10.244.1.42' },
+            status: { phase: 'Pending', conditions: [{ type: 'Ready', status: 'False' }] },
           }
           k8sPods.set(podName, stored)
           return send(201, stored)
@@ -572,6 +628,8 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
     await new Promise((ok) => k8sStub.listen(0, '127.0.0.1', ok))
     const k8sUrl = `http://127.0.0.1:${String(k8sStub.address().port)}`
     try {
+      // Omit probeReady override to verify Kubernetes driver relies on Pod Ready=True condition (Issue #12)
+      // instead of cross-pod HTTP probing blocked by NetworkPolicy.
       const driver = createKubernetesDriver({
         apiBaseUrl: k8sUrl,
         namespace: 'dsmatrix-workspaces',
@@ -580,8 +638,32 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
         workspaceServiceAccount: 'dsmatrix-workspace',
         containerRuntime: 'runsc',
         readyTimeoutMs: 5_000,
-        probeReady: async () => true,
       })
+      assert.deepEqual(driver.capabilities, { driver: 'kubernetes', diskQuotaEnforced: true })
+
+      await assert.rejects(
+        () => driver.ensure({
+          tenantId: 't1',
+          userId: 'u1',
+          workspaceId: 'ws-k8s-alice',
+          volumeRef: 'dsm-ws-k8s-alice',
+          image: 'dsmatrix-virtual-desktop:latest',
+          cpus: 2,
+          memoryLimitBytes: 4 * 1024 * 1024 * 1024,
+          diskQuotaBytes: 5 * 1024 * 1024 * 1024,
+          pidsLimit: 256,
+          enableVnc: true,
+          vncPort: 6080,
+          publicUrl: 'https://dsmatrix.example/app/ws-k8s-alice/',
+          trustedHost: 'dsmatrix.example',
+          env: {
+            DSMATRIX_SERVER_URL: 'http://dsmatrix-server.dsmatrix.svc.cluster.local:8080',
+            DSMATRIX_VIRTUAL_DESKTOP: '1',
+            FORBIDDEN_SECRET_KEY: 'must-not-be-forwarded',
+          },
+        }),
+        /Disallowed environment variable.*FORBIDDEN_SECRET_KEY/u,
+      )
 
       const ensured = await driver.ensure({
         tenantId: 't1',
@@ -600,7 +682,6 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
         env: {
           DSMATRIX_SERVER_URL: 'http://dsmatrix-server.dsmatrix.svc.cluster.local:8080',
           DSMATRIX_VIRTUAL_DESKTOP: '1',
-          FORBIDDEN_SECRET_KEY: 'must-not-be-forwarded',
         },
       })
       assert.equal(ensured.status, 'running')
@@ -618,8 +699,40 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
       const envNames = lastPodManifest.spec.containers[0].env.map((e) => e.name)
       assert.ok(envNames.includes('DSMATRIX_SERVER_URL'))
       assert.ok(envNames.includes('DSMATRIX_VIRTUAL_DESKTOP'))
+      assert.ok(envNames.includes('DSMATRIX_WORKSPACE_ID'))
+      assert.ok(envNames.includes('DSMATRIX_PUBLIC_URL'), 'k8s driver must pass DSMATRIX_PUBLIC_URL matching web CLI contract')
+      assert.ok(envNames.includes('DSMATRIX_TRUSTED_HOST'), 'k8s driver must pass DSMATRIX_TRUSTED_HOST matching web CLI contract')
+      assert.ok(envNames.includes('DSMATRIX_WEB_PORT'))
+      assert.ok(envNames.includes('DSMATRIX_WEB_DATA_DIR'))
+      assert.ok(envNames.includes('DSH_TELEMETRY_DISABLED'))
+      assert.equal(envNames.includes('DSMATRIX_WEB_PUBLIC_URL'), false, 'deprecated misspelled DSMATRIX_WEB_PUBLIC_URL must not be emitted')
+      assert.equal(envNames.includes('DSMATRIX_WEB_TRUSTED_HOST'), false, 'deprecated misspelled DSMATRIX_WEB_TRUSTED_HOST must not be emitted')
       assert.equal(envNames.includes('FORBIDDEN_SECRET_KEY'), false, 'kubernetes driver must filter non-allowlisted env keys')
+      assert.deepEqual(lastPodManifest.spec.containers[0].readinessProbe?.tcpSocket, { port: 3080 }, 'k8s Pod must define kubelet tcpSocket readinessProbe on containerPort')
       assert.ok(lastPodManifest.spec.volumes.some((v) => v.name === 'dshm' && v.emptyDir?.medium === 'Memory'))
+
+      // Verify deploy/k8s/network-policy.yaml permits dsmatrix-orchestrator on TCP 3080 only (NOT 6080)
+      // within the specific workspaces-allow-server-proxy YAML document.
+      const netpolText = readFileSync(resolve(import.meta.dirname, '..', 'deploy', 'k8s', 'network-policy.yaml'), 'utf8')
+      const netpolDocs = netpolText.split(/^---$/mu)
+      const wsDoc = netpolDocs.find((d) => d.includes('name: workspaces-allow-server-proxy'))
+      assert.ok(wsDoc !== undefined, 'network-policy.yaml must define workspaces-allow-server-proxy')
+      const orchBlockIdx = wsDoc.indexOf('app.kubernetes.io/name: dsmatrix-orchestrator')
+      assert.ok(orchBlockIdx > 0, 'workspaces-allow-server-proxy must include ingress rule for dsmatrix-orchestrator')
+      const orchBlock = wsDoc.slice(orchBlockIdx)
+      assert.ok(orchBlock.includes('port: 3080'), 'orchestrator ingress rule must allow port 3080')
+      assert.equal(orchBlock.includes('port: 6080'), false, 'orchestrator ingress rule must NOT expose VNC port 6080')
+
+      // Verify remove() refuses deleting PVC when workspace label mismatches.
+      k8sPvcs.set('dsm-pvc-dsm-ws-wrong-owner', {
+        metadata: { name: 'dsm-pvc-dsm-ws-wrong-owner', labels: { 'dsmatrix.app/workspace-id': 'ws-other-user' } },
+      })
+      await assert.rejects(
+        () => driver.remove('ws-k8s-bob', { removeVolume: true, volumeRef: 'dsm-ws-wrong-owner' }),
+        /workspace label mismatch/u,
+      )
+      assert.equal(k8sPvcs.has('dsm-pvc-dsm-ws-wrong-owner'), true, 'mismatched PVC must never be deleted')
+      k8sPvcs.delete('dsm-pvc-dsm-ws-wrong-owner')
 
       const listed = await driver.list()
       assert.equal(listed.length, 1)
@@ -1352,9 +1465,11 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
         'scheduler maintenance must wake sleeping workspace for due active personal schedule',
       )
 
-      // Disable the active schedule via admin remote-disable directive, verify round-trip disableExternalIds + disableResults.
+      // Disable the active schedule via admin remote-disable directive, verify privacy redaction (#4) + round-trip disableExternalIds + disableResults.
       const reqDisable = await adminJson(base, adminCookie, 'POST', `/admin/api/schedules/${encodeURIComponent(syncedActiveJob.id)}/disable-personal`, {})
       assert.equal(reqDisable.status, 200)
+      assert.equal(reqDisable.json.prompt, '', 'disable-personal response must redact human personal prompt text (Issue #4)')
+      assert.equal(reqDisable.json.promptPrivate, true, 'disable-personal response must set promptPrivate=true (Issue #4)')
       const sync2 = await managedClient.syncPersonalSchedules({
         sourceDeviceId: managedBoot.state.deviceId,
         entries: [{
@@ -1524,6 +1639,129 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
       await orchServer.close()
       wsBackend.closeAllConnections?.()
       await new Promise((ok) => wsBackend.close(ok))
+      rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  })
+
+  test('Issue #2: fresh Web workspace initializes upstream default bundles and listens on HTTP, and damaged empty manifest self-heals', async () => {
+    const work = mkdtempSync(join(tmpdir(), 'dsmatrix-web-init-e2e-'))
+    const dshBin = resolve(import.meta.dirname, '..', 'upstream', 'deepseek-harness', 'apps', 'cli', 'lib', 'bin.js')
+    let webProc = null
+    try {
+      const minimalState = {
+        schema: 'dsmatrix.desired-state/v1',
+        version: 1,
+        revision: 1,
+        issuedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        organization: { id: 'web-init-test', name: '迪思矩阵科技有限公司' },
+      }
+
+      const workbenchPlugin = resolve(import.meta.dirname, '..', '.build', 'workbench-plugin', 'lib', 'index.js')
+      assert.equal(existsSync(workbenchPlugin), true, 'built workbench-plugin must exist for reconcile test')
+      const reconcileOpts = (dshHome) => ({
+        dshHome,
+        targetProfile: 'web',
+        builtinPlugins: { workbench: workbenchPlugin },
+      })
+
+      // (a) Brand-new dshHome with zero extra plugins: reconciler must NOT pre-create an empty profiles/web/package.json.
+      const freshHome = join(work, 'fresh-home')
+      mkdirSync(freshHome, { recursive: true })
+      const freshRes = applyDesiredState(minimalState, reconcileOpts(freshHome))
+      assert.deepEqual(freshRes.problems, [], 'reconcile on fresh web profile must report zero problems')
+      const freshPkgPath = join(freshHome, 'profiles', 'web', 'package.json')
+      assert.equal(existsSync(freshPkgPath), false, 'fresh web profile with no extra bundles must let upstream initProfile initialize defaults')
+
+      // Launch real upstream `dsh --profile web --port <port> --no-open` with retry if port collides.
+      let httpStatus = 0
+      let lastStderr = ''
+      for (let attempt = 0; attempt < 3 && httpStatus === 0; attempt += 1) {
+        const freePort = await new Promise((resolvePort, rejectPort) => {
+          const probe = net.createServer()
+          probe.listen(0, '127.0.0.1', () => {
+            const addr = probe.address()
+            const port = typeof addr === 'object' && addr !== null ? addr.port : 0
+            probe.close(() => resolvePort(port))
+          })
+          probe.once('error', rejectPort)
+        })
+        webProc = spawn(process.execPath, [dshBin, '--profile', 'web', '--host', '127.0.0.1', '--port', String(freePort), '--no-open'], {
+          env: {
+            ...process.env,
+            DSH_HOME: freshHome,
+            DSH_TELEMETRY_DISABLED: '1',
+          },
+          stdio: ['ignore', 'ignore', 'pipe'],
+        })
+        let stderrText = ''
+        webProc.stderr?.on('data', (d) => { stderrText += d.toString('utf8') })
+        const deadline = Date.now() + 25_000
+        while (Date.now() < deadline) {
+          if (webProc.exitCode !== null) {
+            lastStderr = stderrText
+            if (stderrText.includes('EADDRINUSE')) break
+            throw new Error(`upstream web CLI exited early (${String(webProc.exitCode)}): ${stderrText}`)
+          }
+          let probeRes = null
+          try {
+            probeRes = await fetch(`http://127.0.0.1:${String(freePort)}/api/health`, { signal: AbortSignal.timeout(1000) })
+          } catch (_connecting) {
+            // Wait for upstream web server to listen.
+          }
+          if (probeRes !== null) {
+            httpStatus = probeRes.status
+            break
+          }
+          await new Promise((r) => setTimeout(r, 200))
+        }
+        if (httpStatus === 0 && webProc.exitCode === null) {
+          lastStderr = stderrText
+          break
+        }
+      }
+      assert.ok(httpStatus > 0 && httpStatus < 500, `fresh web workspace must listen and serve HTTP (expected 2xx/401/404, got ${String(httpStatus)}; stderr=${lastStderr})`)
+
+      // (b) Fresh web profile with plugin market index seeds WEB_SHIPPED_BUNDLES AND pnpm-workspace.yaml.
+      const marketSeedHome = join(work, 'market-seed-home')
+      mkdirSync(marketSeedHome, { recursive: true })
+      const marketState = {
+        ...minimalState,
+        plugins: { indexes: ['https://market.example.com/index.json'] },
+      }
+      const marketSeedRes = applyDesiredState(marketState, reconcileOpts(marketSeedHome))
+      assert.deepEqual(marketSeedRes.problems, [])
+      const marketSeedPkg = JSON.parse(readFileSync(join(marketSeedHome, 'profiles', 'web', 'package.json'), 'utf8'))
+      assert.ok(marketSeedPkg.dsh.profile.bundles.includes('@deepseek-ai/dsh-base'))
+      assert.ok(marketSeedPkg.dsh.profile.bundles.includes('@deepseek-ai/dsh-web-app'))
+      assert.equal(existsSync(join(marketSeedHome, 'profiles', 'web', 'pnpm-workspace.yaml')), true, 'seeded web profile must include pnpm-workspace.yaml')
+
+      // (c) Previously damaged empty or market-only profiles/web/package.json must self-heal.
+      const damagedHome = join(work, 'damaged-home')
+      const damagedPkgPath = join(damagedHome, 'profiles', 'web', 'package.json')
+      mkdirSync(join(damagedHome, 'profiles', 'web'), { recursive: true })
+      writeFileSync(damagedPkgPath, JSON.stringify({
+        name: 'dsh-profile-web',
+        private: true,
+        dsh: { profile: { bundles: ['@deepseek-ai/dsh-plugin-market'] } },
+      }, null, 2))
+      const healedRes = applyDesiredState(minimalState, reconcileOpts(damagedHome))
+      assert.deepEqual(healedRes.problems, [])
+      const healed = JSON.parse(readFileSync(damagedPkgPath, 'utf8'))
+      const healedBundles = healed?.dsh?.profile?.bundles ?? []
+      assert.ok(healedBundles.includes('@deepseek-ai/dsh-base'), 'damaged web manifest must self-heal @deepseek-ai/dsh-base')
+      assert.ok(healedBundles.includes('@deepseek-ai/dsh-web-app'), 'damaged web manifest must self-heal @deepseek-ai/dsh-web-app')
+
+      console.log(`✓ Issue #2 verified: fresh Web workspace listens (HTTP ${String(httpStatus)}), market seed creates pnpm-workspace.yaml, and damaged web manifest self-heals`)
+    } finally {
+      if (webProc !== null && webProc.exitCode === null) {
+        const exited = new Promise((r) => {
+          const t = setTimeout(() => { webProc?.kill('SIGKILL'); r() }, 3000)
+          webProc?.once('exit', () => { clearTimeout(t); r() })
+        })
+        webProc.kill('SIGTERM')
+        await exited
+      }
       rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
   })

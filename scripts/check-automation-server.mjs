@@ -500,14 +500,149 @@ describe('automation server (phase 1)', () => {
         { authorization: 'Bearer ' + leased.gatewayKey })
       assert.equal(afterComplete.status, 401)
 
-      // Offboard owner -> service account disabled, scheduled job disabled, queued run #2 cancelled.
+      // Issue #5: `after` one-shot delayed schedule fires exactly once and clears next_run_at.
+      // Editing non-schedule fields before firing must NOT push back the original due timestamp,
+      // and local `at` expressions must honor the configured IANA timeZone.
+      const atShMs = computeNextRunAt('at', '2030-06-15T09:00:00', 'Asia/Shanghai', Date.parse('2030-01-01T00:00:00Z'))
+      assert.equal(atShMs, Date.parse('2030-06-15T01:00:00Z'), 'local `at` timestamp must apply Asia/Shanghai timeZone')
+      const afterBaseNow = Date.now()
+      const afterJobRes = await reqJson(base, 'POST', '/admin/api/schedules', {
+        name: '延迟单次巡检',
+        ownerUserId: svc.id,
+        prompt: 'once-only check',
+        scheduleKind: 'after',
+        scheduleExpr: '10m',
+        timeZone: 'UTC',
+        runnerLabels: ['linux'],
+        permissionMode: 'read-only',
+        securityProfile: 'strict',
+        maxConcurrency: 1,
+        timeoutSeconds: 60,
+        enabled: true,
+      }, adminHdr)
+      assert.equal(afterJobRes.status, 201)
+      const afterJobId = afterJobRes.json.id
+      const origDueAt = afterJobRes.json.next_run_at
+      assert.ok(typeof origDueAt === 'number' && origDueAt > afterBaseNow)
+      const nonSchedEdit = await reqJson(base, 'PUT', `/admin/api/schedules/${afterJobId}`, {
+        name: '延迟单次巡检（已改名）',
+        ownerUserId: svc.id,
+        prompt: 'once-only check updated',
+        scheduleKind: 'after',
+        scheduleExpr: '10m',
+        timeZone: 'UTC',
+        runnerLabels: ['linux'],
+        permissionMode: 'read-only',
+        securityProfile: 'strict',
+        maxConcurrency: 1,
+        timeoutSeconds: 60,
+        enabled: true,
+      }, adminHdr)
+      assert.equal(nonSchedEdit.status, 200)
+      assert.equal(nonSchedEdit.json.next_run_at, origDueAt, 'editing non-schedule fields must preserve un-fired after next_run_at')
+      assert.equal(nonSchedEdit.json.enabled, true, 'PUT /admin/api/schedules/:id must return formatted boolean enabled')
+      const tick1 = await app.automationStore.schedulerTick(afterBaseNow + 10 * 60_000 + 5_000)
+      assert.equal(tick1.enqueued >= 1, true, 'after job must enqueue on first due tick')
+      const afterJobAfter1 = await app.automationStore.getJob(afterJobId)
+      assert.equal(afterJobAfter1?.next_run_at, null, 'after one-shot job must set next_run_at = null after first trigger')
+      const runsAfter1 = await db.all('SELECT id FROM task_runs WHERE tenant_id = $1 AND job_id = $2', ['dsmatrix-test', afterJobId])
+      assert.equal(runsAfter1.length, 1, 'after job must create exactly 1 run on first trigger')
+      await app.automationStore.schedulerTick(afterBaseNow + 20 * 60_000 + 10_000)
+      const runsAfter2 = await db.all('SELECT id FROM task_runs WHERE tenant_id = $1 AND job_id = $2', ['dsmatrix-test', afterJobId])
+      assert.equal(runsAfter2.length, 1, 'after one-shot job must NEVER re-trigger after firing once')
+      // Cancel that queued run so it doesn't interfere with Issue #6 polling below.
+      await reqJson(base, 'POST', `/admin/api/runs/${runsAfter1[0].id}/cancel`, { reason: 'cleanup' }, adminHdr)
+
+      // Issue #6: deleting a schedule preserves queued permission_mode & timeout_seconds,
+      // and narrowing a live schedule applies the stricter value when polled.
+      const roJobRes = await reqJson(base, 'POST', '/admin/api/schedules', {
+        name: '只读短超时任务',
+        ownerUserId: svc.id,
+        prompt: 'read-only check',
+        scheduleKind: 'daily',
+        scheduleExpr: '23:55',
+        timeZone: 'UTC',
+        runnerLabels: ['linux'],
+        permissionMode: 'read-only',
+        securityProfile: 'strict',
+        maxConcurrency: 1,
+        timeoutSeconds: 30,
+        enabled: true,
+      }, adminHdr)
+      assert.equal(roJobRes.status, 201)
+      const roTrig = await reqJson(base, 'POST', `/admin/api/schedules/${roJobRes.json.id}/trigger`, {}, adminHdr)
+      assert.equal(roTrig.status, 201)
+      const roDel = await reqJson(base, 'DELETE', `/admin/api/schedules/${roJobRes.json.id}`, undefined, adminHdr)
+      assert.equal(roDel.status, 200)
+      // Also cancel run #2 from earlier job so finRunner leases roTrig deterministically.
+      await reqJson(base, 'POST', `/admin/api/runs/${otherRunId}/cancel`, { reason: 'cleanup_before_ro' }, adminHdr)
+      const roLeaseRes = await reqJson(base, 'POST', API.runnerPoll, JSON.parse(pollBody),
+        signedRunnerHeaders(finId, finKey.privateKey, 'POST', API.runnerPoll, pollBody))
+      assert.equal(roLeaseRes.status, 200)
+      assert.equal(roLeaseRes.json.run?.runId, roTrig.json.id, 'runner should lease queued run whose job was deleted')
+      assert.equal(roLeaseRes.json.run?.permissionMode, 'read-only', 'deleting schedule must preserve queued read-only permissionMode')
+      assert.equal(roLeaseRes.json.run?.timeoutSeconds, 30, 'deleting schedule must preserve queued 30s timeoutSeconds')
+      const roCompletePath = `${API.runnerRuns}/${roTrig.json.id}/complete`
+      const roCompleteBody = JSON.stringify({ exitCode: 0, exitSignal: null, timedOut: false, cancelled: false })
+      await reqJson(base, 'POST', roCompletePath, JSON.parse(roCompleteBody),
+        signedRunnerHeaders(finId, finKey.privateKey, 'POST', roCompletePath, roCompleteBody, roLeaseRes.json.run.leaseToken))
+
+      // Narrowing live schedule while run is queued must intersect to strictest permission & shortest timeout.
+      const narrowJobRes = await reqJson(base, 'POST', '/admin/api/schedules', {
+        name: '动态收紧权限任务',
+        ownerUserId: svc.id,
+        prompt: 'narrowing check',
+        scheduleKind: 'daily',
+        scheduleExpr: '23:55',
+        timeZone: 'UTC',
+        runnerLabels: ['linux'],
+        permissionMode: 'workspace-write',
+        securityProfile: 'strict',
+        maxConcurrency: 1,
+        timeoutSeconds: 600,
+        enabled: true,
+      }, adminHdr)
+      assert.equal(narrowJobRes.status, 201)
+      const narrowTrig = await reqJson(base, 'POST', `/admin/api/schedules/${narrowJobRes.json.id}/trigger`, {}, adminHdr)
+      assert.equal(narrowTrig.status, 201)
+      const narrowUpdate = await reqJson(base, 'PUT', `/admin/api/schedules/${narrowJobRes.json.id}`, {
+        name: '动态收紧权限任务',
+        ownerUserId: svc.id,
+        prompt: 'narrowing check',
+        scheduleKind: 'daily',
+        scheduleExpr: '23:55',
+        timeZone: 'UTC',
+        runnerLabels: ['linux'],
+        permissionMode: 'read-only',
+        securityProfile: 'strict',
+        maxConcurrency: 1,
+        timeoutSeconds: 120,
+        enabled: true,
+      }, adminHdr)
+      assert.equal(narrowUpdate.status, 200)
+      const narrowLeaseRes = await reqJson(base, 'POST', API.runnerPoll, JSON.parse(pollBody),
+        signedRunnerHeaders(finId, finKey.privateKey, 'POST', API.runnerPoll, pollBody))
+      assert.equal(narrowLeaseRes.status, 200)
+      assert.equal(narrowLeaseRes.json.run?.runId, narrowTrig.json.id)
+      assert.equal(narrowLeaseRes.json.run?.permissionMode, 'read-only', 'stricter live permissionMode must narrow queued run')
+      assert.equal(narrowLeaseRes.json.run?.timeoutSeconds, 120, 'shorter live timeoutSeconds must narrow queued run')
+      const narrowCompletePath = `${API.runnerRuns}/${narrowTrig.json.id}/complete`
+      const narrowCompleteBody = JSON.stringify({ exitCode: 0, exitSignal: null, timedOut: false, cancelled: false })
+      await reqJson(base, 'POST', narrowCompletePath, JSON.parse(narrowCompleteBody),
+        signedRunnerHeaders(finId, finKey.privateKey, 'POST', narrowCompletePath, narrowCompleteBody, narrowLeaseRes.json.run.leaseToken))
+
+      // Re-enqueue a run on `job` so owner offboard cascade verifies queued run cancellation.
+      const trigForOffboard = (await reqJson(base, 'POST', `/admin/api/schedules/${job.id}/trigger`, {}, adminHdr)).json
+      assert.ok(trigForOffboard.id)
+
+      // Offboard owner -> service account disabled, scheduled job disabled, queued run cancelled.
       const offRes = await reqJson(base, 'PATCH', `/admin/api/users/${owner.id}`, { status: 'disabled' }, adminHdr)
       assert.equal(offRes.status, 200)
       const svcAfter = await app.store.user(svc.id)
       assert.equal(svcAfter?.status, 'disabled')
       const jobAfter = await app.automationStore.getJob(job.id)
       assert.equal(jobAfter?.enabled, 0)
-      const run2After = await app.automationStore.getRun(otherRunId)
+      const run2After = await app.automationStore.getRun(trigForOffboard.id)
       assert.equal(run2After?.status, 'cancelled')
     } finally {
       await app?.close().catch(() => undefined)

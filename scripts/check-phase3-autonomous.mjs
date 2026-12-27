@@ -34,6 +34,11 @@ import {
   RUNNER_LEASE_HEADER,
   verifyDocument,
 } from '@dsmatrix/protocol'
+import {
+  bootstrapManagedWorkspaceSession,
+  deriveManagedMasterKey,
+  UserSessionClient,
+} from '@dsmatrix/runner'
 import { createApp } from '../apps/server/src/app.ts'
 import { putArtifactBlobFromBuffer, runAutomationRetention } from '../apps/server/src/artifacts.ts'
 import { verifyAudit } from '../apps/server/src/audit.ts'
@@ -189,6 +194,44 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
     await new Promise((ok) => imStub.listen(0, '127.0.0.1', ok))
     const imStubBase = `http://127.0.0.1:${String(imStub.address().port)}`
 
+    // Real loopback HTTP orchestrator stub so web_workspace IM dispatch exercises wake-up gating.
+    const orchestratorEnsures = []
+    const orchestratorStub = createServer((req, res) => {
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+        if (url.pathname === '/healthz') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: true, runtime: 'runc', execNetwork: 'dsmatrix-exec-net', capabilities: { driver: 'docker', diskQuotaEnforced: false } }))
+          return
+        }
+        const ensureMatch = /^\/v1\/workspaces\/([^/]+)\/ensure$/u.exec(url.pathname)
+        if (req.method === 'POST' && ensureMatch) {
+          const wsId = decodeURIComponent(ensureMatch[1])
+          orchestratorEnsures.push({ workspaceId: wsId, body: Buffer.concat(chunks).toString('utf8') })
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({
+            workspaceId: wsId,
+            status: 'running',
+            internalEndpoint: 'http://127.0.0.1:3080',
+          }))
+          return
+        }
+        const statusMatch = /^\/v1\/workspaces\/([^/]+)\/status$/u.exec(url.pathname)
+        if (req.method === 'GET' && statusMatch) {
+          res.writeHead(404, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: 'not_found' }))
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true }))
+      })
+    })
+    await new Promise((ok) => orchestratorStub.listen(0, '127.0.0.1', ok))
+    const orchestratorBase = `http://127.0.0.1:${String(orchestratorStub.address().port)}`
+    const orchestratorToken = 'o'.repeat(40)
+
     // Real loopback WebSocket echo server simulating websockify/noVNC inside virtual desktop container.
     const vncUpstreams = new Set()
     const vncServer = net.createServer((socket) => {
@@ -245,6 +288,8 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
         DSMATRIX_DEV_LOGIN: '1',
         DSMATRIX_ARTIFACTS_DIR: join(work, 'artifacts'),
         DSMATRIX_KNOWLEDGE_DIR: join(work, 'kb'),
+        DSMATRIX_ORCHESTRATOR_URL: orchestratorBase,
+        DSMATRIX_ORCHESTRATOR_TOKEN: orchestratorToken,
         FEISHU_ENCRYPT_KEY: feishuEncryptKey,
         FEISHU_VERIFICATION_TOKEN: feishuVerifyToken,
         FEISHU_APP_ID: 'cli_test_app',
@@ -811,10 +856,11 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
         ownerUserId: aliceId,
       }, { cookie: adminCookie })
       assert.equal(svcAccRes.status, 201)
-      const imJobRes = await reqJson(base, 'POST', '/admin/api/schedules', {
-        name: 'IM 触发定时任务',
+      // Issue #7: managed service-account schedule must reject human member's targetDeviceId.
+      const badTargetJobRes = await reqJson(base, 'POST', '/admin/api/schedules', {
+        name: '非法跨主体定向定时任务',
         ownerUserId: svcAccRes.json.id,
-        prompt: '默认任务指令',
+        prompt: '不应保存',
         scheduleKind: 'cron',
         scheduleExpr: '0 8 * * *',
         timeZone: 'Asia/Shanghai',
@@ -824,8 +870,24 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
         maxConcurrency: 2,
         timeoutSeconds: 600,
       }, { cookie: adminCookie })
+      assert.equal(badTargetJobRes.status, 400, 'managed service-account schedule must reject human member targetDeviceId')
+      assert.equal(badTargetJobRes.json.error, 'target_device_owner_mismatch')
+
+      const imJobRes = await reqJson(base, 'POST', '/admin/api/schedules', {
+        name: 'IM 触发定时任务',
+        ownerUserId: svcAccRes.json.id,
+        prompt: '默认任务指令',
+        scheduleKind: 'cron',
+        scheduleExpr: '0 8 * * *',
+        timeZone: 'Asia/Shanghai',
+        runnerLabels: ['linux'],
+        permissionMode: 'workspace-write',
+        securityProfile: 'strict',
+        maxConcurrency: 2,
+        timeoutSeconds: 600,
+      }, { cookie: adminCookie })
       assert.equal(imJobRes.status, 201)
-      assert.equal(imJobRes.json.target_device_id, aliceVd.deviceId, 'saveJob must persist targetDeviceId')
+      assert.equal(imJobRes.json.target_device_id, null)
       const bindSvcJob = await reqJson(base, 'POST', '/admin/api/im-bindings', {
         provider: 'dingtalk',
         externalChatId: 'cid_ding_svc_job',
@@ -854,7 +916,8 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
       assert.equal(dingSvcOk.status, 200)
       assert.equal(dingSvcOk.json.dispatched, true, 'service_job IM binding must dispatch run')
 
-      // web_workspace first-time IM dispatch (workspace exists with device_id=NULL -> server auto-provisions device via ensureWorkspaceDevice).
+      // Issue #11: web_workspace first-time IM dispatch (workspace exists with device_id=NULL) must NOT mint a fake device_id;
+      // it queues with target_workspace_id so container bootstrap registers real Ed25519 device and atomically binds queued runs.
       await db.run(
         `INSERT INTO web_workspaces (
            id, tenant_id, user_id, device_id, workspace_kind, vnc_internal_endpoint, status, volume_ref,
@@ -878,8 +941,46 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
       }, { timestamp: dingTs, sign: dingSig })
       assert.equal(dingWsOk.status, 200)
       assert.equal(dingWsOk.json.dispatched, true, 'web_workspace IM binding must dispatch even on first-time workspace')
-      const bobWsAfter = await db.get('SELECT device_id FROM web_workspaces WHERE tenant_id = $1 AND id = $2', ['phase3-org', 'ws-bob-first'])
-      assert.ok(typeof bobWsAfter?.device_id === 'string' && bobWsAfter.device_id.length > 0, 'first-time web_workspace IM dispatch must provision workspace device_id')
+      const bobWsBeforeBoot = await db.get('SELECT device_id FROM web_workspaces WHERE tenant_id = $1 AND id = $2', ['phase3-org', 'ws-bob-first'])
+      assert.equal(bobWsBeforeBoot?.device_id, null, 'first-time IM dispatch must keep web_workspaces.device_id=NULL until real container bootstrap')
+      const queuedWsRun = await db.get('SELECT device_id, target_workspace_id FROM task_runs WHERE tenant_id = $1 AND id = $2', ['phase3-org', dingWsOk.json.runId])
+      assert.equal(queuedWsRun?.device_id, null)
+      assert.equal(queuedWsRun?.target_workspace_id, 'ws-bob-first')
+
+      // Simulate container startup using real bootstrap token -> registers Ed25519 device and atomically binds queued run.
+      const bobBootToken = await app.auth.issueWorkspaceBootstrapToken(bobId, 'ws-bob-first')
+      const bobBoot = await bootstrapManagedWorkspaceSession({
+        serverUrl: base,
+        workspaceId: 'ws-bob-first',
+        bootstrapToken: bobBootToken,
+        stateFile: join(work, 'bob-ws-state.enc.json'),
+        masterKey: deriveManagedMasterKey('ws-bob-first', 'test-machine'),
+      })
+      const bobWsAfterBoot = await db.get('SELECT device_id FROM web_workspaces WHERE tenant_id = $1 AND id = $2', ['phase3-org', 'ws-bob-first'])
+      assert.equal(bobWsAfterBoot?.device_id, bobBoot.state.deviceId, 'bootstrap must register real workspace device_id')
+      // Double-bootstrap on already bound workspace must fail with 409 workspace_already_bootstrapped.
+      const duplicateBootTok = await app.auth.issueWorkspaceBootstrapToken(bobId, 'ws-bob-first')
+      const dupKeyPair = generateKeyPairSync('ed25519')
+      const dupBootRes = await reqJson(base, 'POST', API.webWorkspaceBootstrap, {
+        workspaceId: 'ws-bob-first',
+        bootstrapToken: duplicateBootTok,
+        publicKey: dupKeyPair.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+      })
+      assert.equal(dupBootRes.status, 409, 'duplicate bootstrap on already bound workspace must return 409')
+      assert.equal(dupBootRes.json.error, 'workspace_already_bootstrapped')
+      const bobWsClient = new UserSessionClient({
+        state: bobBoot.state,
+        accessToken: bobBoot.accessToken,
+        accessExpiresInSeconds: bobBoot.accessExpiresInSeconds,
+      })
+      const bobPoll = await bobWsClient.pollDeviceRun()
+      assert.equal(bobPoll.run?.runId, dingWsOk.json.runId, 'real bootstrapped workspace must immediately claim queued IM run')
+      await bobWsClient.completeDeviceRun(bobPoll.run.runId, bobPoll.run.leaseToken, {
+        exitCode: 0,
+        exitSignal: null,
+        timedOut: false,
+        cancelled: false,
+      })
 
       // WeCom GET echostr + POST encrypted XML including CDATA `<ChatId>` smuggling attempt.
       const wcTs = String(Math.floor(Date.now() / 1000))
@@ -978,7 +1079,7 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
           scheduleKind: 'cron',
           scheduleExpr: '0 9 * * *',
           timeZone: 'Asia/Shanghai',
-          targetDeviceId: aliceVd.deviceId,
+          runnerLabels: ['linux'],
           permissionMode: 'workspace-write',
           securityProfile: 'strict',
           notifyPolicy,
@@ -1096,6 +1197,111 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
       const adminHumanArtJson = await adminHumanArt.json()
       assert.equal(adminHumanArtJson.error, 'member_content_private')
 
+      // Issues #4, #8, #13:
+      // (#13) Validate dshSessionId ownership (404 unknown, 403 wrong device, 201 + pollDeviceRun delivery on target device).
+      const syncSessAlice = await aliceVdV16.call('PUT', API.sessionsIndex, {
+        entries: [
+          { dshSessionId: 'sess-vd-owned', title: 'VD 会话', workspaceLabel: '/work', preset: 'default', updatedAt: Date.now() },
+        ],
+      })
+      assert.equal(syncSessAlice.status, 200)
+      const badUnknownSess = await aliceVdV16.call('POST', API.runs, {
+        targetDeviceId: aliceVd.deviceId,
+        prompt: 'resume unknown session',
+        dshSessionId: 'sess-does-not-exist',
+      })
+      assert.equal(badUnknownSess.status, 404)
+      assert.equal(badUnknownSess.json.error, 'session_not_found_on_target_device')
+      const enablePhysRes = await alicePhysClient.call('PATCH', `${API.computerNodes}/${encodeURIComponent(alicePhys.deviceId)}`, {
+        remoteDispatchEnabled: true,
+      })
+      assert.equal(enablePhysRes.status, 200)
+      const badWrongDeviceSess = await aliceVdV16.call('POST', API.runs, {
+        targetDeviceId: alicePhys.deviceId,
+        prompt: 'resume session on wrong device',
+        dshSessionId: 'sess-vd-owned',
+      })
+      assert.equal(badWrongDeviceSess.status, 403)
+      assert.equal(badWrongDeviceSess.json.error, 'session_device_mismatch')
+      // Cross-user session probing must return 404 (no 403 existence oracle).
+      const crossUserProbe = await bobClient.call('PATCH', `${API.computerNodes}/${encodeURIComponent(bobDev.deviceId)}`, { remoteDispatchEnabled: true })
+      assert.equal(crossUserProbe.status, 200)
+      const probeRes = await bobClient.call('POST', API.runs, {
+        targetDeviceId: bobDev.deviceId,
+        prompt: 'probe alice session id',
+        dshSessionId: 'sess-vd-owned',
+      })
+      assert.equal(probeRes.status, 404, 'cross-user dshSessionId probe must return 404 instead of 403 oracle')
+      assert.equal(probeRes.json.error, 'session_not_found_on_target_device')
+
+      const syncSessPhys = await alicePhysClient.call('PUT', API.sessionsIndex, {
+        entries: [
+          { dshSessionId: 'sess-phys-owned', title: '桌面会话', workspaceLabel: '/work', preset: 'default', updatedAt: Date.now() },
+        ],
+      })
+      assert.equal(syncSessPhys.status, 200)
+
+      const validSessRun = await alicePhysClient.call('POST', API.runs, {
+        targetDeviceId: alicePhys.deviceId,
+        prompt: 'SENSITIVE_PERSONAL_CANCEL_PROMPT',
+        dshSessionId: 'sess-phys-owned',
+      })
+      assert.equal(validSessRun.status, 201)
+      const validSessPoll = await alicePhysClient.call('POST', API.deviceRunsPoll, {})
+      assert.equal(validSessPoll.status, 200)
+      assert.equal(validSessPoll.json.run?.runId, validSessRun.json.id)
+      assert.equal(validSessPoll.json.run?.dshSessionId, 'sess-phys-owned', 'pollDeviceRun must deliver dshSessionId (#13)')
+      assert.equal(validSessPoll.json.run?.sessionPreset, 'default', 'pollDeviceRun must deliver sessionPreset (#13)')
+
+      // (#8) Put run in awaiting_approval with pending approval, enqueue next run on same device,
+      // cancel via admin API (checking #4 redaction!), then simulate disconnected node + expired lease -> schedulerTick reclaims slot!
+      const stuckApr = await alicePhysClient.call('POST', API.approvals, {
+        runId: validSessRun.json.id,
+        deviceId: alicePhys.deviceId,
+        kind: 'tool_approval',
+        toolName: 'mcp__test__op',
+        reason: 'Await approval before disconnect',
+      })
+      assert.equal(stuckApr.status, 201)
+      const hbAwait = await alicePhysClient.call(
+        'POST',
+        `/v1/device/runs/${encodeURIComponent(validSessRun.json.id)}/heartbeat`,
+        { status: 'awaiting_approval' },
+        { [RUNNER_LEASE_HEADER]: validSessPoll.json.run.leaseToken },
+      )
+      assert.equal(hbAwait.status, 200)
+      const nextQueuedRun = await alicePhysClient.call('POST', API.runs, {
+        targetDeviceId: alicePhys.deviceId,
+        prompt: 'next queued task after stuck awaiting_approval',
+      })
+      assert.equal(nextQueuedRun.status, 201)
+
+      // (#4) Admin cancel response for human member run must redact prompt, error_summary, and gateway_key_hash.
+      const cancelHumanRes = await reqJson(base, 'POST', `/admin/api/runs/${encodeURIComponent(validSessRun.json.id)}/cancel`, { reason: 'operator_cleanup' }, { cookie: adminCookie })
+      assert.equal(cancelHumanRes.status, 200)
+      assert.equal(cancelHumanRes.json.subjectAccountKind, 'human')
+      assert.equal(cancelHumanRes.json.contentPrivate, true)
+      assert.equal(cancelHumanRes.json.prompt, null, 'POST /admin/api/runs/:id/cancel must redact human member prompt (#4)')
+      assert.equal(cancelHumanRes.json.error_summary, null, 'POST /admin/api/runs/:id/cancel must redact human member error_summary (#4)')
+      assert.equal(cancelHumanRes.json.gateway_key_hash, undefined, 'cancel response must never expose gateway_key_hash (#4)')
+
+      // Simulate disconnected device (never sends another heartbeat): lease expired 24h ago -> zombie reclaim finalizes awaiting_approval and frees device slot.
+      await db.run('UPDATE task_runs SET lease_expires_at = $1 WHERE tenant_id = $2 AND id = $3', [Date.now() - 24 * 3_600_000, 'phase3-org', validSessRun.json.id])
+      await app.automationStore.schedulerTick(Date.now())
+      const reclaimedRow = await app.automationStore.getRun(validSessRun.json.id)
+      assert.equal(reclaimedRow?.status, 'cancelled', 'cancelled awaiting_approval run with expired lease must finalize to cancelled (#8)')
+      const stuckAprAfter = await app.approvalStore.getApprovalRow(stuckApr.json.id)
+      assert.equal(stuckAprAfter?.status, 'cancelled', 'pending approval on cancelled run must be cancelled (#8)')
+      const nextClaim = await alicePhysClient.call('POST', API.deviceRunsPoll, {})
+      assert.equal(nextClaim.status, 200)
+      assert.equal(nextClaim.json.run?.runId, nextQueuedRun.json.id, 'device must immediately claim next queued run once awaiting_approval slot is reclaimed (#8)')
+      await alicePhysClient.call(
+        'POST',
+        `/v1/device/runs/${encodeURIComponent(nextQueuedRun.json.id)}/complete`,
+        { exitCode: 0, exitSignal: null, timedOut: false, cancelled: false },
+        { [RUNNER_LEASE_HEADER]: nextClaim.json.run.leaseToken },
+      )
+
       // Service-account approval, screenshot, run detail, and artifact checks.
       const svcRunId = await runJobToTerminal(onFailJobId, 0)
       const svcArtBlob = await putArtifactBlobFromBuffer(db, 'phase3-org', cfg.artifactsDir, Buffer.from('svc-report-ok', 'utf8'))
@@ -1198,6 +1404,8 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
       await new Promise((ok) => vncServer.close(ok))
       imStub.closeAllConnections?.()
       await new Promise((ok) => imStub.close(ok))
+      orchestratorStub.closeAllConnections?.()
+      await new Promise((ok) => orchestratorStub.close(ok))
       if (app !== undefined) await app.close()
       else if (db !== undefined) await db.close()
       rmSync(work, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })

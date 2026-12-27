@@ -1,7 +1,7 @@
 import { api } from './api.ts'
 import { t, tf } from './i18n.ts'
 import {
-  badge, busy, button, confirmAction, copyButton, empty, field, h, openDialog, pageHead, panel, readOnlyBanner, relative, select, setFieldError, table, toast,
+  badge, busy, button, confirmAction, copyButton, empty, field, h, openDialog, pageHead, panel, readOnlyBanner, select, setFieldError, table, timeCell, toast,
 } from './ui.ts'
 import type { ConsoleContext, DepartmentRecord, RunnerRecord, RunnerTokenRecord } from './types.ts'
 
@@ -27,15 +27,16 @@ export async function render(ctx: ConsoleContext): Promise<void> {
 
   const openCreateToken = (): void => {
     let deptId = ''
+    const nameErr = h('div', { class: 'error', role: 'alert' })
+    const maxUsesErr = h('div', { class: 'error', role: 'alert' })
     const nameInput = h('input', {
       type: 'text',
       placeholder: t('例如：研发 Linux 节点令牌'),
       'data-modal-autofocus': '',
+      oninput: () => { setFieldError(nameInput, nameErr, '') },
     })
     const labelsInput = h('input', { type: 'text', placeholder: t('例如：linux, office') })
-    const maxUsesInput = h('input', { type: 'number', min: '1', max: '1000', placeholder: t('留空不限次数') })
-    const nameErr = h('div', { class: 'error', role: 'alert' })
-    const maxUsesErr = h('div', { class: 'error', role: 'alert' })
+    const maxUsesInput = h('input', { type: 'number', min: '1', max: '1000', placeholder: t('留空不限次数'), oninput: () => { setFieldError(maxUsesInput, maxUsesErr, '') } })
 
     void openDialog({
       title: t('签发 Runner 注册令牌'),
@@ -54,13 +55,14 @@ export async function render(ctx: ConsoleContext): Promise<void> {
             kind: 'primary',
             onclick: (ev) => {
               const nameVal = nameInput.value.trim()
-              if (setFieldError(nameInput, nameErr, nameVal === '' ? t('请输入令牌名称') : '')) return
+              if (setFieldError(nameInput, nameErr, nameVal === '' ? t('请输入令牌名称') : '')) { nameInput.focus(); return }
               const rawMaxUses = maxUsesInput.value.trim()
               let maxUses: number | null = null
               if (rawMaxUses !== '') {
                 const parsed = Number(rawMaxUses)
                 if (!/^\d+$/.test(rawMaxUses) || !Number.isSafeInteger(parsed) || parsed < 1 || parsed > 1000) {
                   setFieldError(maxUsesInput, maxUsesErr, t('最大注册次数须为 1–1000 的正整数'))
+                  maxUsesInput.focus()
                   return
                 }
                 maxUses = parsed
@@ -80,7 +82,6 @@ export async function render(ctx: ConsoleContext): Promise<void> {
                 const dockerCmd = `docker run -d --name dsmatrix-runner -e DSMATRIX_RUNNER_MASTER_KEY=<64-hex-key> -v dsmatrix-runner-data:/data/runner ghcr.io/bruc3van/dsmatrix-runner:latest register --server ${serverPublicUrl} --token ${res.token} --name runner-01`
                 void openDialog({
                   title: t('注册令牌已签发'),
-                  compact: true,
                   build: (closeShow) => ({
                     body: [
                       h('p', {}, t('明文令牌仅展示一次，请立即妥善保存并在目标机器执行注册命令。')),
@@ -90,10 +91,12 @@ export async function render(ctx: ConsoleContext): Promise<void> {
                       h('div', { class: 'portal-inline-status' },
                         h('code', { class: 'mono' }, cmd),
                         copyButton(cmd)),
-                      h('div', { class: 'label' }, t('Docker 容器部署示例')),
-                      h('div', { class: 'portal-inline-status' },
-                        h('code', { class: 'mono' }, dockerCmd),
-                        copyButton(dockerCmd)),
+                      field(
+                        t('Docker 容器部署示例'),
+                        h('div', { class: 'portal-inline-status' },
+                          h('code', { class: 'mono' }, dockerCmd),
+                          copyButton(dockerCmd)),
+                      ),
                     ],
                     actions: [button(t('完成'), { kind: 'primary', autofocus: true, onclick: () => closeShow() })],
                   }),
@@ -158,7 +161,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       },
       { label: t('并发'), cell: (row) => h('span', { class: 'num' }, String(row.max_concurrency)) },
       { label: t('版本'), cell: (row) => h('span', { class: 'mono' }, row.version ?? '—') },
-      { label: t('最近心跳'), cell: (row) => row.last_seen_at ? relative(row.last_seen_at) : t('从未上线') },
+      { label: t('最近心跳'), className: 'num', cell: (row) => row.last_seen_at ? timeCell(row.last_seen_at) : t('从未上线') },
       { label: t('状态'), cell: (row) => runnerStatusBadge(row.status) },
       {
         label: t('操作'),
@@ -218,7 +221,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
             ? badge(t('已过期'), 'warn')
             : badge(t('有效'), 'ok'),
       },
-      { label: t('创建时间'), cell: (row) => relative(row.created_at) },
+      { label: t('创建时间'), className: 'num', cell: (row) => timeCell(row.created_at) },
       {
         label: t('操作'),
         className: 'right',

@@ -1181,9 +1181,14 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
   async function issueWorkspaceBootstrapToken(userId: string, workspaceId: string, ttlMs = 5 * 60 * 1000): Promise<string> {
     const token = randomToken(32)
     const now = Date.now()
+    const redirectKey = `web-bootstrap:${workspaceId}`
+    await store.db.run(
+      'DELETE FROM auth_codes WHERE tenant_id = $1 AND client_redirect = $2 AND code_challenge = $3',
+      [store.tenantId, redirectKey, 'web-bootstrap'],
+    )
     await store.db.run(
       'INSERT INTO auth_codes (code_hash, tenant_id, user_id, client_redirect, code_challenge, expires_at) VALUES ($1, $2, $3, $4, $5, $6)',
-      [sha256(token), store.tenantId, userId, `web-bootstrap:${workspaceId}`, 'web-bootstrap', now + ttlMs],
+      [sha256(token), store.tenantId, userId, redirectKey, 'web-bootstrap', now + ttlMs],
     )
     return token
   }

@@ -69,11 +69,49 @@ export interface EnterpriseHostRemoteApprovalConfig {
   captureScreenshot?: () => Promise<Buffer | undefined>
 }
 
+export interface EnterpriseHostSessionRunnerConfig {
+  enabled?: boolean
+  bridgeSocket?: string
+  bridgeToken?: string
+}
+
 export interface EnterpriseHostPluginConfig {
   auth?: EnterpriseHostAuthConfig
   telemetry?: EnterpriseHostTelemetryConfig
   scheduleSync?: EnterpriseHostScheduleSyncConfig
   remoteApproval?: EnterpriseHostRemoteApprovalConfig
+  hostSessionRunner?: EnterpriseHostSessionRunnerConfig
+}
+
+export interface SessionControllerAgentLike {
+  readonly id?: string
+  readonly status?: string
+  readonly session: SessionLike
+  whenIdle(): Promise<void>
+}
+
+export interface SessionControllerLike {
+  resolveAgent(sessionId: string): Promise<{ agent: SessionControllerAgentLike } | { error: Error }>
+  prompt(
+    request: {
+      readonly sessionId: string
+      readonly requestId?: string
+      readonly content: ReadonlyArray<{ readonly type: 'text'; readonly text: string }>
+      readonly mode: 'queue' | 'steer'
+    },
+    signal: AbortSignal,
+  ): Promise<unknown>
+  updateQueue?: (request: {
+    readonly sessionId: string
+    readonly itemId: string
+    readonly action: 'remove'
+  }) => Promise<unknown>
+  cancel(request: { readonly sessionId: string }): unknown
+}
+
+export interface PermissionPresetsLike {
+  get?(session: SessionLike): string | undefined
+  set(session: SessionLike, preset: string): void
 }
 
 export type ApprovalOutcomeLike = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'
@@ -235,6 +273,7 @@ export interface WebUpgradeListener {
 
 export interface SessionLike {
   id: string
+  readonly seq?: number
   header?: {
     version?: number
     cwd?: string

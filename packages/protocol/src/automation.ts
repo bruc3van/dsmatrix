@@ -105,6 +105,7 @@ export interface RunnerLeasedRun {
   userId: string
   leaseToken: string
   leaseExpiresAt: number
+  leaseTtlMs?: number
   attempt: number
   maxAttempts: number
   timeoutSeconds: number
@@ -112,6 +113,8 @@ export interface RunnerLeasedRun {
   securityProfile: 'relaxed' | 'standard' | 'strict'
   kbPreloadFiles: boolean
   prompt: string
+  dshSessionId?: string
+  sessionPreset?: string | null
   signedDesiredState: unknown
   gatewayKey: string
   kbRunToken?: string
@@ -130,6 +133,7 @@ export interface RunnerHeartbeatRequest {
 export interface RunnerHeartbeatResponse {
   ok: true
   leaseExpiresAt: number
+  leaseTtlMs?: number
   cancel: boolean
 }
 

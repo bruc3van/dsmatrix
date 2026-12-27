@@ -604,10 +604,12 @@ export function createEnterpriseController(options: EnterpriseOptions) {
 
   async function runAuthenticatedSessionCall<T>(notSignedInMessage: string, work: (current: ServerSession) => Promise<T>): Promise<T> {
     const current = serverSession()
-    if (!active() || current === undefined) throw new Error(notSignedInMessage)
+    if (!active() || current === undefined) {
+      throw new SessionError('sign-in-required', notSignedInMessage, { httpStatus: 401, code: 'unauthorized' })
+    }
     if (!current.isSignedIn()) {
       void triggerMissingSession()
-      throw new Error(notSignedInMessage)
+      throw new SessionError('sign-in-required', notSignedInMessage, { httpStatus: 401, code: 'unauthorized' })
     }
     try {
       return await work(current)
@@ -1135,6 +1137,9 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         scheduleSync: {
           enabled: state.schedule?.personalEnabled !== false,
           ...(devId !== undefined ? { sourceDeviceId: devId } : {}),
+        },
+        hostSessionRunner: {
+          enabled: true,
         },
       },
       ...source.kind === 'server' && { serverUrl: source.enrollment.server },
@@ -2952,10 +2957,10 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     )
   }
 
-  async function heartbeatDeviceRun(runId: string, leaseToken: string, body: import('@dsmatrix/protocol').RunnerHeartbeatRequest): Promise<{ ok: true; leaseExpiresAt: number; cancel: boolean }> {
+  async function heartbeatDeviceRun(runId: string, leaseToken: string, body: import('@dsmatrix/protocol').RunnerHeartbeatRequest, signal?: AbortSignal): Promise<{ ok: true; leaseExpiresAt: number; leaseTtlMs?: number; cancel: boolean }> {
     return runAuthenticatedSessionCall(
       zh('登录企业账号后才能续租任务', 'Sign in to your organisation to heartbeat device runs'),
-      current => current.heartbeatDeviceRun(runId, leaseToken, body),
+      current => current.heartbeatDeviceRun(runId, leaseToken, body, signal),
     )
   }
 
@@ -2970,6 +2975,26 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     return runAuthenticatedSessionCall(
       zh('登录企业账号后才能提交任务结果', 'Sign in to your organisation to complete device runs'),
       current => current.completeDeviceRun(runId, leaseToken, body),
+    )
+  }
+
+  async function uploadDeviceRunArtifact(
+    runId: string,
+    leaseToken: string,
+    relPath: string,
+    data: Buffer,
+    contentType = 'application/octet-stream',
+  ): Promise<unknown> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能上传任务产物', 'Sign in to your organisation to upload device run artifacts'),
+      current => current.uploadDeviceRunArtifact(runId, leaseToken, relPath, data, contentType),
+    )
+  }
+
+  async function fetchSkillBundle(sha256Hex: string): Promise<Record<string, string>> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能拉取 Skill 资源', 'Sign in to your organisation to fetch skill bundles'),
+      current => current.fetchSkillBundle(sha256Hex),
     )
   }
 
@@ -3033,6 +3058,14 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     return serverSession()?.deviceId()
   }
 
+  function trustedKeys(): Array<{ keyId: string; publicKey: string }> {
+    return source.kind === 'server' ? source.enrollment.keys : []
+  }
+
+  function serverUrl(): string | undefined {
+    return source.kind === 'server' ? source.enrollment.server : undefined
+  }
+
   function needsStartupSecrets(): boolean {
     return active() && source.kind === 'server' && existsSync(join(root, LOCAL_SESSION_FILE))
   }
@@ -3045,8 +3078,8 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     companyAccount, revokeOwnDevice, changeOwnPassword, companySkillSubmissions, submitCompanySkill, withdrawCompanySkillSubmission,
     getPreferences, updatePreferences, listSessionCatalog, syncSessionCatalog, syncPersonalSchedules,
     listComputerNodes, listSchedules, updateComputerNode, listRuns, getRunDetail, createRun, cancelRun,
-    pollDeviceRun, heartbeatDeviceRun, postDeviceRunEvents, completeDeviceRun, requestVncTicket, downloadRunArtifact, reapplyLocalFiles,
-    listApprovals, createApproval, getApproval, decideApproval, uploadApprovalScreenshot, fetchApprovalScreenshotDataUrl, currentDeviceId,
+    pollDeviceRun, heartbeatDeviceRun, postDeviceRunEvents, completeDeviceRun, uploadDeviceRunArtifact, fetchSkillBundle, requestVncTicket, downloadRunArtifact, reapplyLocalFiles,
+    listApprovals, createApproval, getApproval, decideApproval, uploadApprovalScreenshot, fetchApprovalScreenshotDataUrl, currentDeviceId, trustedKeys, serverUrl,
     managedUpdates, managedUpdateTrust, activeEnterpriseCa, agentRuntimePolicy, pythonMode, reportAgentRuntimeChange, personalOption, choosePersonal, beforeLaunch,
     currentDesiredState: () => readCache()?.state,
     branding: () => (personalChosen || source.kind === 'personal' ? undefined : readCache()?.state.branding),

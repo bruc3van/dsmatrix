@@ -187,9 +187,10 @@ describe('console full-route browser smoke (24 page modules)', () => {
          )`,
         [humanRunId, 'dsmatrix-demo', memberId, nowMs - 30_000],
       )
-      // Verify schedule targetDeviceId round-trip persistence via admin API.
-      const schedTargetRes = await apiJson(base, adminCookie, 'POST', '/admin/api/schedules', {
-        name: '定向桌面巡检',
+      // Verify managed service-account schedule rejects human-owned targetDeviceId (Issue #7)
+      // while accepting service-account-owned targetDeviceId.
+      const schedHumanTargetDenied = await apiJson(base, adminCookie, 'POST', '/admin/api/schedules', {
+        name: '非法跨主体定向巡检',
         ownerUserId: svcId,
         prompt: '检查桌面状态',
         scheduleKind: 'cron',
@@ -201,13 +202,28 @@ describe('console full-route browser smoke (24 page modules)', () => {
         maxConcurrency: 1,
         timeoutSeconds: 600,
       })
+      assert.equal(schedHumanTargetDenied.status, 400, 'managed service-account schedule must reject human member targetDeviceId')
+      assert.equal(schedHumanTargetDenied.json.error, 'target_device_owner_mismatch')
+      const schedTargetRes = await apiJson(base, adminCookie, 'POST', '/admin/api/schedules', {
+        name: '定向桌面巡检',
+        ownerUserId: svcId,
+        prompt: '检查桌面状态',
+        scheduleKind: 'cron',
+        scheduleExpr: '0 10 * * *',
+        timeZone: 'Asia/Shanghai',
+        targetDeviceId: 'dev-svc-vd-01',
+        permissionMode: 'workspace-write',
+        securityProfile: 'strict',
+        maxConcurrency: 1,
+        timeoutSeconds: 600,
+      })
       assert.equal(schedTargetRes.status, 201)
-      assert.equal(schedTargetRes.json.target_device_id, 'dev-vd-demo-01', 'schedule save must persist targetDeviceId')
+      assert.equal(schedTargetRes.json.target_device_id, 'dev-svc-vd-01', 'schedule save must persist service-account-owned targetDeviceId')
       const schedListRes = await apiJson(base, adminCookie, 'GET', '/admin/api/schedules')
       assert.equal(schedListRes.status, 200)
       assert.equal(
         schedListRes.json.find((j) => j.id === schedTargetRes.json.id)?.target_device_id,
-        'dev-vd-demo-01',
+        'dev-svc-vd-01',
         'schedule list must return persisted target_device_id',
       )
       await db.run(
@@ -601,10 +617,27 @@ describe('console full-route browser smoke (24 page modules)', () => {
       {
         const privateVncResp = await page.goto(`${base}/v1/computer-nodes/dev-vd-demo-01/vnc?approvalId=apr-human-private-01`, { waitUntil: 'domcontentloaded' })
         assert.equal(privateVncResp?.status(), 403, 'noVNC viewer page must return 403 to admin for human member personal desktop')
+        await page.setViewportSize({ width: 1280, height: 720 })
         const vncResp = await page.goto(`${base}/v1/computer-nodes/dev-svc-vd-01/vnc?approvalId=apr-vd-demo-01`, { waitUntil: 'domcontentloaded' })
         assert.equal(vncResp?.status(), 200, 'noVNC viewer page must return 200 OK for authorized admin on service-account virtual desktop')
         assert.match(String(vncResp?.headers()['content-type'] ?? ''), /^text\/html/u)
         await page.locator('canvas#vnc-canvas').waitFor()
+        const fitCheck = await page.evaluate(() => {
+          const main = document.querySelector('main')
+          const canvas = document.querySelector('canvas#vnc-canvas')
+          if (!main || !canvas) return { ok: false }
+          canvas.width = 1280
+          canvas.height = 800
+          const mr = main.getBoundingClientRect()
+          const cr = canvas.getBoundingClientRect()
+          return {
+            ok: cr.top >= mr.top - 1 && cr.bottom <= mr.bottom + 1 && cr.left >= mr.left - 1 && cr.right <= mr.right + 1,
+            mr: { top: mr.top, bottom: mr.bottom, left: mr.left, right: mr.right },
+            cr: { top: cr.top, bottom: cr.bottom, left: cr.left, right: cr.right },
+          }
+        })
+        assert.equal(fitCheck.ok, true, `noVNC canvas must fit inside 1280x720 main viewport without clipping: ${JSON.stringify(fitCheck)}`)
+        await page.setViewportSize({ width: 1280, height: 800 })
         assert.deepEqual(pageErrors, [], `noVNC viewer page emitted pageerror(s): ${pageErrors.map((e) => e.message).join('; ')}`)
         await page.goto(`${base}/console/#/overview`, { waitUntil: 'domcontentloaded' })
         await page.locator('.shell').waitFor()

@@ -1,4 +1,4 @@
-import type { EnsureWorkspaceRequest, WorkspaceRuntimeStatus } from './types.ts'
+import type { EnsureWorkspaceRequest, OrchestratorDriverCapabilities, WorkspaceRuntimeStatus } from './types.ts'
 
 export interface OrchestratorClientOptions {
   baseUrl: string
@@ -17,12 +17,20 @@ export class OrchestratorError extends Error {
   }
 }
 
+export interface OrchestratorHealthInfo {
+  ok: boolean
+  runtime?: string
+  execNetwork?: string
+  capabilities?: OrchestratorDriverCapabilities
+}
+
 export interface OrchestratorClient {
   ensure(req: EnsureWorkspaceRequest): Promise<WorkspaceRuntimeStatus>
   stop(workspaceId: string): Promise<WorkspaceRuntimeStatus>
   remove(workspaceId: string, options?: { removeVolume?: boolean; volumeRef?: string }): Promise<void>
   status(workspaceId: string): Promise<WorkspaceRuntimeStatus | null>
   list(): Promise<WorkspaceRuntimeStatus[]>
+  health?(): Promise<OrchestratorHealthInfo | null>
 }
 
 export function createOrchestratorClient(options: OrchestratorClientOptions): OrchestratorClient {
@@ -96,6 +104,16 @@ export function createOrchestratorClient(options: OrchestratorClientOptions): Or
     async list(): Promise<WorkspaceRuntimeStatus[]> {
       const { data } = await callJson<{ workspaces?: WorkspaceRuntimeStatus[] }>('GET', '/v1/workspaces')
       return Array.isArray(data.workspaces) ? data.workspaces : []
+    },
+    async health(): Promise<OrchestratorHealthInfo | null> {
+      try {
+        const res = await callJson<OrchestratorHealthInfo>('GET', '/healthz', undefined, Math.min(3_000, timeoutMs))
+        if (res.status !== 200 || res.data?.ok !== true) return null
+        return res.data
+      } catch (_healthErr) {
+        // Health probe is best-effort metadata for console display.
+        return null
+      }
     },
   }
 }

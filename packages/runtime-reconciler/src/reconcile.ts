@@ -10,6 +10,7 @@ import { parsePatch, PLUGIN_MARKET_BUNDLE } from './patch-yaml.ts'
 export type TargetProfile = 'desktop' | 'headless' | 'web'
 
 const ALL_TARGET_PROFILES: readonly TargetProfile[] = ['desktop', 'headless', 'web']
+export const WEB_SHIPPED_BUNDLES = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'] as const
 export const DESKTOP_PROFILE: TargetProfile = 'desktop'
 export const MANAGED_BLOCK_START = '# --- dsmatrix managed (written by DSMatrix; edits here are replaced) ---'
 export const MANAGED_BLOCK_END = '# --- end dsmatrix managed ---'
@@ -98,6 +99,10 @@ export interface ReconcileOptions {
   remoteApprovalConfig?: Record<string, unknown>
   enterpriseHostAvailable?: boolean
   enterpriseHostConfig?: Record<string, unknown>
+  /** Optional persistent sessions root for headless device runs continuing local sessions. */
+  sessionPersistenceRoot?: string
+  /** Optional persistent DSH_HOME for attachment-local in headless device runs. */
+  attachmentDshHome?: string
   chinese?(): boolean
 }
 
@@ -357,6 +362,8 @@ export function managedPatchEntries(
     remoteApprovalConfig?: Record<string, unknown>
     enterpriseHostAvailable?: boolean
     enterpriseHostConfig?: Record<string, unknown>
+    sessionPersistenceRoot?: string
+    attachmentDshHome?: string
     inheritedMcpServers?: Record<string, unknown>
   } = {},
 ): unknown[] {
@@ -483,6 +490,12 @@ export function managedPatchEntries(
         ],
       },
     )
+    if (options.sessionPersistenceRoot !== undefined && options.sessionPersistenceRoot !== '') {
+      entries.push({ id: 'session-persistence-jsonl', config: { root: options.sessionPersistenceRoot } })
+    }
+    if (options.attachmentDshHome !== undefined && options.attachmentDshHome !== '') {
+      entries.push({ id: 'attachment-local', config: { dshHome: options.attachmentDshHome } })
+    }
   }
   const denyCapabilities = state.tools?.denyCapabilities ?? []
   const rawToolDeny = state.tools?.deny ?? []
@@ -505,7 +518,7 @@ export function managedPatchEntries(
       { id: 'ui-cua', disabled: true },
       { id: 'cua-runtime', disabled: true },
     )
-  } else if (isWeb && options.virtualDesktopCua?.cuaDriverMcpEntry !== undefined && options.virtualDesktopCua.cuaDriverMcpEntry !== '') {
+  } else if ((isWeb || isHeadless) && options.virtualDesktopCua?.cuaDriverMcpEntry !== undefined && options.virtualDesktopCua.cuaDriverMcpEntry !== '') {
     const vdInsert: Array<Record<string, unknown>> = [
       { id: CUA_COMPUTER_USE_ID, name: '@deepseek-ai/dsh-computer-use' },
       {
@@ -711,7 +724,7 @@ export function managedPatchEntries(
   }
   const lockedIdSet = new Set([
     ...LOCKED_PATCH_IDS,
-    ...(isHeadless ? ['mcp-manager'] : []),
+    ...(isHeadless ? ['mcp-manager', 'session-persistence-jsonl', 'attachment-local'] : []),
     ...extraBrowserUseIds,
   ])
   const entryIds = new Set<string>()
@@ -1039,6 +1052,8 @@ function reconcilePatch(
         ...(options.remoteApprovalConfig !== undefined ? { remoteApprovalConfig: options.remoteApprovalConfig } : {}),
         ...(options.enterpriseHostAvailable !== undefined ? { enterpriseHostAvailable: options.enterpriseHostAvailable } : {}),
         ...(options.enterpriseHostConfig !== undefined ? { enterpriseHostConfig: options.enterpriseHostConfig } : {}),
+        ...(options.sessionPersistenceRoot !== undefined ? { sessionPersistenceRoot: options.sessionPersistenceRoot } : {}),
+        ...(options.attachmentDshHome !== undefined ? { attachmentDshHome: options.attachmentDshHome } : {}),
         inheritedMcpServers: personalMcps.effective,
       })
   const homePatch = join(dshHome, 'cordis.patch.yml')
@@ -1049,7 +1064,7 @@ function reconcilePatch(
   const extraBrowserUseIds = (options.virtualDesktopCua?.browserUseEntries ?? []).map((e) => e.id)
   const effectiveLockedIds: ReadonlySet<string> = new Set([
     ...LOCKED_PATCH_IDS,
-    ...(targetProfile === 'headless' ? ['mcp-manager'] : []),
+    ...(targetProfile === 'headless' ? ['mcp-manager', 'session-persistence-jsonl', 'attachment-local'] : []),
     ...extraBrowserUseIds,
   ])
   const locked = rows.filter(row => isManagedPatchEntry(row, effectiveLockedIds))
@@ -1143,11 +1158,26 @@ function reconcileBundles(
   options: ReconcileOptions,
 ): void {
   const file = join(profileDir(dshHome, targetProfile), 'package.json')
+  const wanted = new Set<string>()
+  if ((state?.plugins?.indexes?.length ?? 0) > 0) wanted.add(PLUGIN_MARKET_BUNDLE)
+
   if (!existsSync(file)) {
-    if (targetProfile === 'web' && state !== undefined) {
-      mkdirSync(profileDir(dshHome, targetProfile), { recursive: true, mode: 0o700 })
-      const seed = { name: 'dsh-profile-web', private: true, dsh: { profile: { bundles: [] } } }
+    if (targetProfile === 'web' && state !== undefined && wanted.size > 0) {
+      const webDir = profileDir(dshHome, targetProfile)
+      mkdirSync(webDir, { recursive: true, mode: 0o700 })
+      const seed = {
+        name: 'dsh-profile-web',
+        private: true,
+        dependencies: {},
+        dsh: { profile: { bundles: [...WEB_SHIPPED_BUNDLES] } },
+      }
       writeAtomic(file, JSON.stringify(seed, undefined, 2) + '\n')
+      // Match upstream initProfile() pnpm-workspace.yaml so hoisted plugin resolution stays intact.
+      const wsYaml = join(webDir, 'pnpm-workspace.yaml')
+      if (!existsSync(wsYaml)) {
+        writeAtomic(wsYaml, 'nodeLinker: hoisted\nautoInstallPeers: false\n')
+      }
+      result.changed = true
     } else {
       return
     }
@@ -1163,9 +1193,19 @@ function reconcileBundles(
   }
   const bundles = manifest.dsh?.profile?.bundles
   if (!Array.isArray(bundles)) return
-  const wanted = new Set<string>()
-  if ((state?.plugins?.indexes?.length ?? 0) > 0) wanted.add(PLUGIN_MARKET_BUNDLE)
   let edited = false
+  if (targetProfile === 'web') {
+    const managedSet = new Set([...ledger.bundles, PLUGIN_MARKET_BUNDLE])
+    const allExistingManaged = bundles.every((item) => typeof item === 'string' && managedSet.has(item))
+    const missingBothShipped = WEB_SHIPPED_BUNDLES.every((shipped) => !bundles.includes(shipped))
+    if (allExistingManaged || missingBothShipped) {
+      const missingShipped = WEB_SHIPPED_BUNDLES.filter((shipped) => !bundles.includes(shipped))
+      if (missingShipped.length > 0) {
+        bundles.unshift(...missingShipped)
+        edited = true
+      }
+    }
+  }
   for (const bundle of wanted) {
     if (bundles.includes(bundle)) continue
     bundles.push(bundle)

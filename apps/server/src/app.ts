@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs'
 import { open, readFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type Server } from 'node:http'
 import { extname, join, normalize, resolve, sep } from 'node:path'
-import { createHash, createHmac, createPublicKey, generateKeyPairSync, randomBytes, type KeyObject } from 'node:crypto'
+import { createHash, createHmac, createPublicKey, randomBytes, type KeyObject } from 'node:crypto'
 import { pipeline } from 'node:stream/promises'
 import { createOrchestratorClient, type OrchestratorClient } from '@dsmatrix/orchestrator/client'
 import {
@@ -34,7 +34,7 @@ import { openArtifactStream, putArtifactBlobFromBuffer, putArtifactBlobFromStrea
 import { createAutomationStore, type AutomationStore } from './automation-store.ts'
 import { createImGateway, verifyDingTalkWebhook, verifyFeishuWebhook, verifyWeComWebhook, type ImGateway } from './im-gateway.ts'
 import { startAutomationScheduler, type SchedulerHandle } from './scheduler.ts'
-import { changePasswordPage, detectVisitorPlatform, deviceConfirmPage, deviceVerifyPage, DOWNLOAD_PORTAL_SCRIPT, downloadPortalPage, messagePage, pageLanguage, signInPage, WORKSPACE_WAKE_CSS, WORKSPACE_WAKE_POLL_SCRIPT, type MessageAction, type PageLanguage } from './pages.ts'
+import { AUTH_PAGES_CSS, changePasswordPage, detectVisitorPlatform, deviceConfirmPage, deviceVerifyPage, DOWNLOAD_PORTAL_CSS, DOWNLOAD_PORTAL_SCRIPT, downloadPortalPage, messagePage, pageLanguage, signInPage, WORKSPACE_WAKE_CSS, WORKSPACE_WAKE_POLL_SCRIPT, type MessageAction, type PageLanguage } from './pages.ts'
 import { generateInitialPassword, hashPassword, validatePasswordStrength } from './password.ts'
 import { createComposer, GATEWAY_KEY_RENEW_BEFORE_MS, resolveComposeCapabilities, type Composer } from './compose.ts'
 import type { DirectoryConfig, OidcConfig, ServerConfig } from './config.ts'
@@ -401,7 +401,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   function sendDownloadPortalHtml(res: import('node:http').ServerResponse, status: number, html: string): void {
     res.writeHead(status, {
       'content-type': 'text/html; charset=utf-8',
-      'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; script-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+      'content-security-policy': "default-src 'none'; style-src 'self'; img-src 'self' data:; script-src 'self'; frame-ancestors 'none'; base-uri 'none'",
       'accept-ch': 'Sec-CH-UA-Platform, Sec-CH-UA-Arch',
     })
     res.end(html)
@@ -615,22 +615,6 @@ export async function createApp(options: AppOptions): Promise<App> {
       sessionId: `console:${sha256(cookie).slice(0, 24)}`,
     }
   }
-  const ensureWorkspaceDevice = async (userId: string, workspaceId: string): Promise<string> => {
-    const existing = await db.get<{ id: string }>(
-      "SELECT id FROM devices WHERE tenant_id = $1 AND user_id = $2 AND device_kind = 'web_managed' AND status = 'active' ORDER BY created_at DESC LIMIT 1",
-      [store.tenantId, userId],
-    )
-    if (existing !== undefined) return existing.id
-    const { publicKey } = generateKeyPairSync('ed25519')
-    const pubDer = publicKey.export({ type: 'spki', format: 'der' }).toString('base64')
-    const devId = newId('dev')
-    const now = Date.now()
-    await db.run(
-      "INSERT INTO devices (id, tenant_id, user_id, public_key, platform, arch, hostname, client_version, status, created_at, last_seen_at, protocol, device_kind) VALUES ($1, $2, $3, $4, 'linux', 'x64', $5, $6, 'active', $7, $7, $8, 'web_managed')",
-      [devId, store.tenantId, userId, pubDer, `workspace-${workspaceId}`, SERVER_VERSION, now, PROTOCOL_VERSION],
-    )
-    return devId
-  }
   const webProxy = createWebProxy({
     config,
     store,
@@ -650,7 +634,6 @@ export async function createApp(options: AppOptions): Promise<App> {
       const run = await automationStore.getRun(runId)
       return run?.triggered_by ?? null
     },
-    ensureWorkspaceDevice,
   })
   webProxyRef.current = webProxy
   const router = createRouter()
@@ -1127,7 +1110,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         userCode: rawCode,
         lang,
         host: host(),
-        errorMessage: zh ? '授权码无效或已过期，请在终端重新生成。' : 'Verification code is invalid or expired. Generate a new code in your terminal.',
+        errorMessage: zh ? '授权码无效或已过期，请在终端重新生成' : 'Verification code is invalid or expired. Generate a new code in your terminal.',
       }))
       return
     }
@@ -1235,20 +1218,29 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
     const now = Date.now()
     const deviceId = newId('dev')
-    await retryTransaction(db, async (tx) => {
-      await tx.run(
-        "INSERT INTO devices (id, tenant_id, user_id, public_key, platform, arch, hostname, client_version, status, created_at, last_seen_at, protocol, device_kind) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', $9, $9, $10, 'web_managed')",
-        [deviceId, store.tenantId, consumed.person.id, canonicalPublicKey, platform, arch, hostname, clientVersion, now, PROTOCOL_VERSION],
-      )
-      await tx.run(
-        'UPDATE sessions SET device_id = $1 WHERE tenant_id = $2 AND id = $3',
-        [deviceId, store.tenantId, consumed.sessionId],
-      )
-      await tx.run(
-        'UPDATE web_workspaces SET device_id = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4',
-        [deviceId, now, store.tenantId, workspaceId],
-      )
-    })
+    try {
+      await retryTransaction(db, async (tx) => {
+        await tx.run(
+          "INSERT INTO devices (id, tenant_id, user_id, public_key, platform, arch, hostname, client_version, status, created_at, last_seen_at, protocol, device_kind) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', $9, $9, $10, 'web_managed')",
+          [deviceId, store.tenantId, consumed.person.id, canonicalPublicKey, platform, arch, hostname, clientVersion, now, PROTOCOL_VERSION],
+        )
+        await tx.run(
+          'UPDATE sessions SET device_id = $1 WHERE tenant_id = $2 AND id = $3',
+          [deviceId, store.tenantId, consumed.sessionId],
+        )
+        const boundWs = await tx.run(
+          'UPDATE web_workspaces SET device_id = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4 AND device_id IS NULL',
+          [deviceId, now, store.tenantId, workspaceId],
+        )
+        if (boundWs !== 1) {
+          throw new HttpError(409, 'workspace_already_bootstrapped', 'workspace already bound to an enrolled device')
+        }
+        await automationStore.bindQueuedRunsForWorkspace(tx, workspaceId, consumed.person.id, deviceId)
+      })
+    } catch (bootErr) {
+      await auth.revokeSession(consumed.sessionId, 'bootstrap_failed').catch(() => undefined)
+      throw bootErr
+    }
     await store.audit({
       actorType: 'user',
       actorId: consumed.person.id,
@@ -3344,6 +3336,15 @@ export async function createApp(options: AppOptions): Promise<App> {
     ctx.res.end(VNC_VIEWER_JS)
   })
 
+  router.get('/v1/assets/auth-pages.css', ({ res }) => {
+    res.writeHead(200, {
+      'content-type': 'text/css; charset=utf-8',
+      'cache-control': 'no-cache',
+      'x-content-type-options': 'nosniff',
+    })
+    res.end(AUTH_PAGES_CSS)
+  })
+
   router.get('/v1/assets/vnc-viewer.css', async (ctx) => {
     ctx.res.writeHead(200, {
       'content-type': 'text/css; charset=utf-8',
@@ -3523,6 +3524,13 @@ export async function createApp(options: AppOptions): Promise<App> {
     })
   })
 
+  const formatMemberRunBase = (r: NonNullable<Awaited<ReturnType<typeof automationStore.getRun>>>) => ({
+    ...r,
+    gateway_key_sealed: undefined,
+    gateway_key_hash: undefined,
+    lease_token: undefined,
+  })
+
   router.post(API.runs, async (ctx) => {
     const { person, body } = await device(ctx, { touchActivity: true })
     const payload = (body !== null && typeof body === 'object' ? body : {}) as Record<string, unknown>
@@ -3543,12 +3551,12 @@ export async function createApp(options: AppOptions): Promise<App> {
       ...(permissionMode !== undefined ? { permissionMode } : {}),
       ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
     })
-    // Wake sleeping managed workspace automatically when dispatched to its device.
+    // Wake sleeping or errored managed workspace automatically when dispatched to its device.
     const ws = await webWorkspaceStore.getWorkspaceByDevice(targetDeviceId)
-    if (ws !== undefined && ws.status === 'sleeping' && orchestratorClient !== undefined) {
+    if (ws !== undefined && (ws.status === 'sleeping' || ws.status === 'error') && orchestratorClient !== undefined) {
       void webProxy.ensureWorkspaceRunning(ws).catch(() => undefined)
     }
-    sendJson(ctx.res, 201, { ...run, gateway_key_sealed: undefined, gateway_key_hash: undefined, lease_token: undefined })
+    sendJson(ctx.res, 201, formatMemberRunBase(run))
   })
 
   router.get(API.runs + '/:id', async (ctx) => {
@@ -3566,9 +3574,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     ])
     sendJson(ctx.res, 200, {
       run: {
-        ...run,
-        gateway_key_sealed: undefined,
-        lease_token: undefined,
+        ...formatMemberRunBase(run),
         timedOut: run.timed_out === 1,
         cancelled: run.cancelled === 1,
       },
@@ -3600,7 +3606,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       ? payload['reason'].trim().slice(0, 200)
       : 'user_cancelled'
     const cancelled = await automationStore.cancelRun(runId, person.id, reason, 'user')
-    sendJson(ctx.res, 200, { ...cancelled, gateway_key_sealed: undefined, lease_token: undefined })
+    sendJson(ctx.res, 200, formatMemberRunBase(cancelled))
   })
 
   // Device-targeted run execution endpoints (computer_node / web_managed / remote-enabled desktop).
@@ -4103,23 +4109,35 @@ export async function createApp(options: AppOptions): Promise<App> {
           memoryLimitBytes: config.orchestrator.defaultMemoryBytes,
         })
       }
-      if (ws !== undefined && ws.device_id === null) {
-        const provisionedDevId = await ensureWorkspaceDevice(binding.target_user_id, ws.id)
-        ws = (await webWorkspaceStore.updateWorkspace(ws.id, { deviceId: provisionedDevId })) ?? ws
-      }
-      if (ws !== undefined && ws.status === 'sleeping' && orchestratorClient !== undefined) {
-        void webProxy.ensureWorkspaceRunning(ws).catch(() => undefined)
-      }
       const targetDev = binding.target_device_id ?? ws?.device_id
       if (targetDev !== null && targetDev !== undefined && targetDev !== '') {
         const run = await automationStore.createMemberRun({
           userId: binding.target_user_id,
           triggeredBy: binding.target_user_id,
           targetDeviceId: targetDev,
+          ...(ws !== undefined ? { targetWorkspaceId: ws.id } : {}),
           prompt: inbound.text,
           triggerKind: 'im',
         })
         dispatchedRunId = run.id
+      } else if (ws !== undefined && orchestratorClient !== undefined) {
+        // Workspace has not completed Ed25519 bootstrap yet; enqueue first inside a serialized transaction
+        // so POST /v1/web/workspaces/bootstrap binds it atomically before waking the container.
+        const run = await automationStore.createMemberRun({
+          userId: binding.target_user_id,
+          triggeredBy: binding.target_user_id,
+          targetWorkspaceId: ws.id,
+          prompt: inbound.text,
+          triggerKind: 'im',
+        })
+        dispatchedRunId = run.id
+      }
+      if (
+        ws !== undefined
+        && orchestratorClient !== undefined
+        && (ws.status === 'sleeping' || ws.status === 'error' || ws.device_id === null)
+      ) {
+        void webProxy.ensureWorkspaceRunning(ws, ws.device_id === null ? { forceVerify: true } : undefined).catch(() => undefined)
       }
     } else if (binding.target_kind === 'computer_node' && binding.target_device_id !== null) {
       const run = await automationStore.createMemberRun({
@@ -6793,6 +6811,15 @@ export async function createApp(options: AppOptions): Promise<App> {
     redirect(res, '/download')
   })
 
+  router.get('/download/portal.css', ({ res }) => {
+    res.writeHead(200, {
+      'content-type': 'text/css; charset=utf-8',
+      'cache-control': 'no-cache',
+      'x-content-type-options': 'nosniff',
+    })
+    res.end(DOWNLOAD_PORTAL_CSS)
+  })
+
   router.get('/download/portal.js', ({ res }) => {
     res.writeHead(200, {
       'content-type': 'text/javascript; charset=utf-8',
@@ -8761,6 +8788,74 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 200, updated)
   })
 
+  const formatAdminScheduleBase = (j: Awaited<ReturnType<typeof automationStore.listJobs>>[number]) => {
+    const isPersonal = j.source_kind === 'personal_synced'
+    return {
+      ...j,
+      prompt: isPersonal ? '' : j.prompt,
+      promptPrivate: isPersonal,
+      enabled: j.enabled === 1,
+    }
+  }
+
+  const formatAdminRunBase = (
+    r: NonNullable<Awaited<ReturnType<typeof automationStore.getRun>>>,
+    subjectAccountKind: 'human' | 'service',
+  ) => {
+    const contentPrivate = subjectAccountKind !== 'service'
+    return {
+      ...r,
+      prompt: contentPrivate ? null : r.prompt,
+      error_summary: contentPrivate ? null : r.error_summary,
+      subjectAccountKind,
+      contentPrivate,
+      gateway_key_sealed: undefined,
+      gateway_key_hash: undefined,
+      lease_token: undefined,
+      timedOut: r.timed_out === 1,
+      cancelled: r.cancelled === 1,
+    }
+  }
+
+  let cachedOrchestratorHealth: {
+    expiresAt: number
+    value: { capabilities?: { driver?: 'docker' | 'kubernetes'; diskQuotaEnforced?: boolean } } | null
+  } | undefined
+
+  const getCachedOrchestratorHealth = async () => {
+    if (orchestratorClient?.health === undefined) return null
+    const now = Date.now()
+    if (cachedOrchestratorHealth !== undefined && cachedOrchestratorHealth.expiresAt > now) {
+      return cachedOrchestratorHealth.value
+    }
+    const value = await orchestratorClient.health()
+    cachedOrchestratorHealth = { expiresAt: now + 15_000, value }
+    return value
+  }
+
+  const resolveScheduleTargetDeviceOwnerMismatch = async (
+    jobs: ReadonlyArray<Awaited<ReturnType<typeof automationStore.listJobs>>[number]>,
+  ): Promise<Map<string, boolean>> => {
+    const out = new Map<string, boolean>()
+    const deviceIds = [...new Set(jobs.map((j) => j.target_device_id).filter((id): id is string => id !== null && id !== ''))]
+    if (deviceIds.length === 0) return out
+    const placeholders = deviceIds.map((_, i) => '$' + String(i + 2)).join(', ')
+    const devRows = await db.all<{ id: string; user_id: string }>(
+      `SELECT id, user_id FROM devices WHERE tenant_id = $1 AND id IN (${placeholders})`,
+      [store.tenantId, ...deviceIds],
+    )
+    const devOwnerById = new Map(devRows.map((d) => [d.id, d.user_id]))
+    for (const j of jobs) {
+      if (j.target_device_id === null || j.target_device_id === '') {
+        out.set(j.id, false)
+      } else {
+        const ownerId = devOwnerById.get(j.target_device_id)
+        out.set(j.id, ownerId === undefined || ownerId !== j.owner_user_id)
+      }
+    }
+    return out
+  }
+
   router.get('/admin/api/schedules', async (ctx) => {
     await requireFullRead(ctx)
     const [jobs, spaces] = await Promise.all([
@@ -8768,40 +8863,46 @@ export async function createApp(options: AppOptions): Promise<App> {
       knowledgeStore.listSpacesAdmin(false),
     ])
     const ownerIds = [...new Set(jobs.map(j => j.owner_user_id))]
-    const owners = ownerIds.length > 0 ? await store.usersByIds(ownerIds) : []
+    const [owners, mismatchByJob] = await Promise.all([
+      ownerIds.length > 0 ? store.usersByIds(ownerIds) : Promise.resolve([]),
+      resolveScheduleTargetDeviceOwnerMismatch(jobs),
+    ])
     const ownerById = new Map(owners.map(u => [u.id, u]))
     const spaceById = new Map(spaces.map(s => [s.id, s]))
-    sendJson(ctx.res, 200, jobs.map(j => {
-      const isPersonal = j.source_kind === 'personal_synced'
-      return {
-        ...j,
-        prompt: isPersonal ? '' : j.prompt,
-        promptPrivate: isPersonal,
-        ownerName: ownerById.get(j.owner_user_id)?.name ?? j.owner_user_id,
-        archiveKbSpaceName: j.archive_kb_space_id !== null ? spaceById.get(j.archive_kb_space_id)?.name ?? null : null,
-        runnerLabels: JSON.parse(j.runner_labels_json) as string[],
-        allowedModels: j.allowed_models_json !== null ? JSON.parse(j.allowed_models_json) as string[] : null,
-        allowedMcpIds: JSON.parse(j.allowed_mcp_ids_json) as string[],
-        allowedSkillIds: j.allowed_skill_ids_json !== null ? JSON.parse(j.allowed_skill_ids_json) as string[] : null,
-        allowedKbSpaceIds: JSON.parse(j.allowed_kb_space_ids_json) as string[],
-        kbPreloadFiles: j.kb_preload_files === 1,
-        enabled: j.enabled === 1,
-      }
-    }))
+    sendJson(ctx.res, 200, jobs.map(j => ({
+      ...formatAdminScheduleBase(j),
+      targetDeviceOwnerMismatch: mismatchByJob.get(j.id) ?? false,
+      ownerName: ownerById.get(j.owner_user_id)?.name ?? j.owner_user_id,
+      archiveKbSpaceName: j.archive_kb_space_id !== null ? spaceById.get(j.archive_kb_space_id)?.name ?? null : null,
+      runnerLabels: JSON.parse(j.runner_labels_json) as string[],
+      allowedModels: j.allowed_models_json !== null ? JSON.parse(j.allowed_models_json) as string[] : null,
+      allowedMcpIds: JSON.parse(j.allowed_mcp_ids_json) as string[],
+      allowedSkillIds: j.allowed_skill_ids_json !== null ? JSON.parse(j.allowed_skill_ids_json) as string[] : null,
+      allowedKbSpaceIds: JSON.parse(j.allowed_kb_space_ids_json) as string[],
+      kbPreloadFiles: j.kb_preload_files === 1,
+    })))
   })
 
   router.post('/admin/api/schedules', async (ctx) => {
     const me = await requireSystemWrite(ctx)
     const body = await readJsonObject(ctx.req)
     const saved = await automationStore.saveJob(undefined, body, me.id, me.person, (owner, allowedMcps) => assertServiceAccountEmailHeadersCompatible(owner, allowedMcps))
-    sendJson(ctx.res, 201, saved)
+    const mismatchByJob = await resolveScheduleTargetDeviceOwnerMismatch([saved])
+    sendJson(ctx.res, 201, {
+      ...formatAdminScheduleBase(saved),
+      targetDeviceOwnerMismatch: mismatchByJob.get(saved.id) ?? false,
+    })
   })
 
   router.put('/admin/api/schedules/:id', async (ctx) => {
     const me = await requireSystemWrite(ctx)
     const body = await readJsonObject(ctx.req)
     const saved = await automationStore.saveJob(ctx.params['id'] ?? '', body, me.id, me.person, (owner, allowedMcps) => assertServiceAccountEmailHeadersCompatible(owner, allowedMcps))
-    sendJson(ctx.res, 200, saved)
+    const mismatchByJob = await resolveScheduleTargetDeviceOwnerMismatch([saved])
+    sendJson(ctx.res, 200, {
+      ...formatAdminScheduleBase(saved),
+      targetDeviceOwnerMismatch: mismatchByJob.get(saved.id) ?? false,
+    })
   })
 
   router.delete('/admin/api/schedules/:id', async (ctx) => {
@@ -8823,7 +8924,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
     const run = await automationStore.enqueueRunForJob(job, 'manual', me.id)
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'run.triggered', target: run.id, detail: { jobId: job.id } })
-    sendJson(ctx.res, 201, run)
+    sendJson(ctx.res, 201, formatAdminRunBase(run, owner.account_kind === 'service' ? 'service' : 'human'))
   })
 
   router.post('/admin/api/schedules/:id/disable-personal', async (ctx) => {
@@ -8832,7 +8933,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       throw new HttpError(403, 'forbidden')
     }
     const updated = await automationStore.requestDisablePersonalSchedule(ctx.params['id'] ?? '', me.id)
-    sendJson(ctx.res, 200, updated)
+    sendJson(ctx.res, 200, formatAdminScheduleBase(updated))
   })
 
   router.get('/admin/api/workspaces', async (ctx) => {
@@ -8844,10 +8945,13 @@ export async function createApp(options: AppOptions): Promise<App> {
     const limit = parseBoundedInt(ctx.url.searchParams.get('limit'), 100, 1, 500)
     const offset = parseBoundedInt(ctx.url.searchParams.get('offset'), 0, 0, 100_000)
     const workspaces = await webWorkspaceStore.listWorkspaces({ ...(status !== undefined ? { status } : {}), limit, offset })
+    const orchestratorHealth = await getCachedOrchestratorHealth()
     sendJson(ctx.res, 200, {
       workspaces,
       orchestratorConfigured: orchestratorClient !== undefined,
       virtualDesktopConfigured: config.orchestrator?.virtualDesktopImage !== undefined,
+      orchestratorDriver: orchestratorHealth?.capabilities?.driver ?? null,
+      diskQuotaEnforced: orchestratorHealth?.capabilities?.diskQuotaEnforced ?? null,
     })
   })
 
@@ -8986,22 +9090,12 @@ export async function createApp(options: AppOptions): Promise<App> {
     const deviceById = new Map(deviceRows.map(d => [d.id, d.hostname ?? d.id]))
     sendJson(ctx.res, 200, runs.map(r => {
       const subjectAccountKind = accountKindById.get(r.user_id) ?? 'human'
-      const contentPrivate = subjectAccountKind !== 'service'
       return {
-        ...r,
-        prompt: contentPrivate ? null : r.prompt,
-        error_summary: contentPrivate ? null : r.error_summary,
-        subjectAccountKind,
-        contentPrivate,
-        gateway_key_sealed: undefined,
-        gateway_key_hash: undefined,
-        lease_token: undefined,
+        ...formatAdminRunBase(r, subjectAccountKind),
         jobName: r.job_id !== null ? jobById.get(r.job_id) ?? r.job_id : null,
         runnerName: r.runner_id !== null ? runnerById.get(r.runner_id) ?? r.runner_id : null,
         deviceName: r.device_id !== null ? deviceById.get(r.device_id) ?? r.device_id : null,
         userName: userById.get(r.user_id) ?? r.user_id,
-        timedOut: r.timed_out === 1,
-        cancelled: r.cancelled === 1,
         kbPreloadFiles: r.kb_preload_files === 1,
       }
     }))
@@ -9038,20 +9132,11 @@ export async function createApp(options: AppOptions): Promise<App> {
       const approvals = await approvalStore.attachActorCapabilities(rawApprovals, actor)
       sendJson(ctx.res, 200, {
         run: {
-          ...run,
-          prompt: null,
-          error_summary: null,
-          subjectAccountKind,
-          contentPrivate: true,
-          gateway_key_sealed: undefined,
-          gateway_key_hash: undefined,
-          lease_token: undefined,
+          ...formatAdminRunBase(run, subjectAccountKind),
           userName: user?.name ?? run.user_id,
           jobName: job?.name ?? null,
           runnerName: runner?.name ?? null,
           deviceName: run.device_id !== null ? (devRow?.hostname ?? run.device_id) : null,
-          timedOut: run.timed_out === 1,
-          cancelled: run.cancelled === 1,
         },
         events: [],
         artifacts: [],
@@ -9068,18 +9153,11 @@ export async function createApp(options: AppOptions): Promise<App> {
     const approvals = await approvalStore.attachActorCapabilities(rawApprovals, actor)
     sendJson(ctx.res, 200, {
       run: {
-        ...run,
-        subjectAccountKind,
-        contentPrivate: false,
-        gateway_key_sealed: undefined,
-        gateway_key_hash: undefined,
-        lease_token: undefined,
+        ...formatAdminRunBase(run, subjectAccountKind),
         userName: user?.name ?? run.user_id,
         jobName: job?.name ?? null,
         runnerName: runner?.name ?? null,
         deviceName: run.device_id !== null ? (devRow?.hostname ?? run.device_id) : null,
-        timedOut: run.timed_out === 1,
-        cancelled: run.cancelled === 1,
       },
       events: events.map(e => ({
         ...e,
@@ -9105,7 +9183,9 @@ export async function createApp(options: AppOptions): Promise<App> {
     const body = await readJsonObject(ctx.req).catch(() => ({} as Record<string, unknown>))
     const reason = typeof body['reason'] === 'string' && body['reason'].trim() !== '' ? body['reason'].trim().slice(0, 200) : 'admin_cancelled'
     const cancelled = await automationStore.cancelRun(ctx.params['id'] ?? '', me.id, reason)
-    sendJson(ctx.res, 200, { ...cancelled, gateway_key_sealed: undefined, lease_token: undefined })
+    const owner = await store.user(cancelled.user_id)
+    const subjectAccountKind: 'human' | 'service' = owner?.account_kind === 'service' ? 'service' : 'human'
+    sendJson(ctx.res, 200, formatAdminRunBase(cancelled, subjectAccountKind))
   })
 
   // Phase 3 Admin Approvals & IM Channel Bindings APIs.

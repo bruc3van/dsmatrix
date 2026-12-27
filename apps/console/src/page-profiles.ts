@@ -5,7 +5,7 @@ import { loc, type LocalizedText } from './localized.ts'
 import { mcpJsonErrorText, parseMcpJsonDetailed } from './mcp-json.ts'
 import { rolloutPanel } from './rollout.ts'
 import {
-  badge, busy, button, callout, confirmAction, empty, field, h, icon, lineDiff, openDialog, orgDisplayName, searchBox, segmentedControl, setFieldError, skeletonList, stableJson, switchControl, pageHead, panel, select, table,
+  badge, busy, button, callout, checkboxCard, confirmAction, empty, field, h, icon, lineDiff, openDialog, orgDisplayName, searchBox, segmentedControl, setFieldError, skeletonList, stableJson, pageHead, panel, select, table,
   tabs, timeCell, toast, type Child,
 } from './ui.ts'
 import { orgTreePicker, targetKey, type ExtraSelectedTarget } from './org-tree.ts'
@@ -1265,7 +1265,13 @@ function modelsTab(
 function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): HTMLDivElement {
   const spec = draft.spec
   const host = h('div')
-  const redraw = () => { changed(); host.replaceChildren(content()) }
+  const redraw = (focusSelector?: string) => {
+    changed()
+    host.replaceChildren(content())
+    if (focusSelector !== undefined) {
+      host.querySelector<HTMLElement>(focusSelector)?.focus()
+    }
+  }
   const content = () => {
     const denyCaps = spec.tools?.denyCapabilities ?? []
     const terminalDisabled = denyCaps.includes('terminal')
@@ -1358,7 +1364,7 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
             let activeCuaMode: 'disabled' | 'approval-required' | 'enabled' = 'enabled'
             if (spec.cua?.disabled === true || spec.cua?.mode === 'disabled') activeCuaMode = 'disabled'
             else if (spec.cua?.mode === 'approval-required') activeCuaMode = 'approval-required'
-            return segmentedControl(
+            const seg = segmentedControl(
               [
                 { id: 'disabled', label: t('禁用'), disabled: !writable },
                 { id: 'approval-required', label: t('需审批'), disabled: !writable },
@@ -1376,29 +1382,35 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
                   } else {
                     delete spec.cua
                   }
-                  redraw()
+                  redraw('[data-cua-segmented] [aria-checked="true"], [data-cua-segmented] [aria-pressed="true"]')
                 },
               },
             )
+            seg.setAttribute('data-cua-segmented', '')
+            return seg
           })(),
           t('多场景包合并时按严格度单调收紧：禁用 > 需审批 > 启用'),
         ),
         field(
           t('个人定时任务'),
-          switchControl({
-            checked: spec.schedule?.personalEnabled !== false,
-            disabled: !writable,
-            label: t('允许成员使用个人定时任务'),
-            onchange: (checked) => {
-              if (checked) {
-                delete spec.schedule
-              } else {
-                spec.schedule = { personalEnabled: false }
-              }
-              redraw()
-            },
-          }),
-          t('关闭后成员客户端与托管工作区将锁定禁用个人计划任务工具'),
+          (() => {
+            const card = checkboxCard({
+              checked: spec.schedule?.personalEnabled === false,
+              disabled: !writable,
+              title: t('禁用个人定时任务'),
+              description: t('勾选后成员客户端与托管工作区将锁定禁用个人计划任务工具'),
+              onchange: (checked) => {
+                if (checked) {
+                  spec.schedule = { personalEnabled: false }
+                } else {
+                  delete spec.schedule
+                }
+                redraw('[data-personal-schedule-check] input[type="checkbox"]')
+              },
+            })
+            card.setAttribute('data-personal-schedule-check', '')
+            return card
+          })(),
         ),
       ],
     })

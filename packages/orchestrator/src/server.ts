@@ -197,7 +197,12 @@ export function createOrchestratorServer(
       const url = new URL(req.url ?? '/', 'http://localhost')
 
       if (method === 'GET' && url.pathname === '/healthz') {
-        sendJson(res, 200, { ok: true, runtime: config.containerRuntime, execNetwork: config.execNetwork })
+        sendJson(res, 200, {
+          ok: true,
+          runtime: config.containerRuntime,
+          execNetwork: config.execNetwork,
+          ...(driver.capabilities !== undefined ? { capabilities: driver.capabilities } : {}),
+        })
         return
       }
 

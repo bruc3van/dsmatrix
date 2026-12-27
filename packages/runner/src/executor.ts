@@ -44,6 +44,7 @@ import {
 } from '@dsmatrix/runtime-reconciler'
 import { buildEffectiveDlpRules, compileDlpEngine } from '@dsmatrix/security-policy/dlp'
 import { startControlBridge } from './control-bridge.ts'
+import { createLeaseMonitor, isTerminalLeaseError, RunnerHttpError } from './lease-guard.ts'
 import { ensureSkillBundlesCached } from './skill-cache.ts'
 
 export interface SpawnSpec {
@@ -123,9 +124,13 @@ export function cleanupRunDirectory(runDir: string): void {
     for (const name of readdirSync(current)) {
       removeRecursive(join(current, name))
     }
-    rmSync(current, { recursive: true, force: true })
+    rmSync(current, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }
-  removeRecursive(runDir)
+  try {
+    removeRecursive(runDir)
+  } catch (_cleanupErr) {
+    // Transient Windows EBUSY/EPERM should not overwrite the primary execution result.
+  }
 }
 
 function writeSignedPluginPolicyFile(
@@ -156,8 +161,13 @@ function writeSignedPluginPolicyFile(
 function killProcessTree(pid: number | undefined, signal: NodeJS.Signals): void {
   if (pid === undefined || pid <= 0) return
   const tryGroup = (): void => {
-    if (process.platform !== 'win32') process.kill(-pid, signal)
-    else process.kill(pid, signal)
+    if (process.platform !== 'win32') {
+      process.kill(-pid, signal)
+    } else if (signal === 'SIGKILL') {
+      spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).unref()
+    } else {
+      process.kill(pid, signal)
+    }
   }
   try {
     tryGroup()
@@ -210,9 +220,13 @@ export async function postRunnerSignedJson<T>(params: {
   leaseToken: string
   body: unknown
   fetchImpl: typeof fetch
+  signal?: AbortSignal
 }): Promise<T> {
   const bodyText = JSON.stringify(params.body)
   const proof = createDeviceProof(createPrivateKey(params.privateKeyPem), 'POST', params.pathWithQuery, Date.now(), bodyText)
+  const reqSignal = params.signal !== undefined
+    ? AbortSignal.any([params.signal, AbortSignal.timeout(30_000)])
+    : AbortSignal.timeout(30_000)
   const res = await params.fetchImpl(params.serverUrl.replace(/\/+$/, '') + params.pathWithQuery, {
     method: 'POST',
     headers: {
@@ -222,11 +236,22 @@ export async function postRunnerSignedJson<T>(params: {
       [RUNNER_LEASE_HEADER]: params.leaseToken,
     },
     body: bodyText,
-    signal: AbortSignal.timeout(30_000),
+    signal: reqSignal,
   })
   if (!res.ok) {
     const errText = await res.text().catch(() => '')
-    throw new Error(`POST ${params.pathWithQuery} failed: HTTP ${String(res.status)} ${errText.slice(0, 200)}`)
+    let parsedErr: { error?: unknown } | undefined
+    try {
+      parsedErr = JSON.parse(errText) as { error?: unknown }
+    } catch (_nonJsonErr) {
+      // Non-JSON error body leaves code undefined.
+    }
+    const code = typeof parsedErr?.error === 'string' && parsedErr.error !== '' ? parsedErr.error : undefined
+    throw new RunnerHttpError(
+      `POST ${params.pathWithQuery} failed: HTTP ${String(res.status)} ${errText.slice(0, 200)}`,
+      res.status,
+      code,
+    )
   }
   return (await res.json()) as T
 }
@@ -425,8 +450,10 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
 
     const childEnv: NodeJS.ProcessEnv = {
       ...passthroughEnv,
+      ...(spawnSpec.env ?? {}),
       PATH: process.env['PATH'] ?? '',
       HOME: clientHome,
+      ...(process.platform === 'win32' ? { USERPROFILE: clientHome } : {}),
       TMPDIR: runTmpDir,
       TEMP: runTmpDir,
       TMP: runTmpDir,
@@ -440,7 +467,6 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
       ...(options.pluginManagerGuardPath !== undefined && existsSync(options.pluginManagerGuardPath)
         ? { DSH_PRO_PLUGIN_MANAGER_GUARD: options.pluginManagerGuardPath }
         : {}),
-      ...(spawnSpec.env ?? {}),
     }
 
     const childArgs = spawnSpec.args({
@@ -460,10 +486,17 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
     })
 
     let terminating = false
+    let leaseLost = false
     let killTimer: ReturnType<typeof setTimeout> | undefined
-    const triggerTerminate = (reason: 'timeout' | 'cancel'): void => {
+    const triggerTerminate = (reason: 'timeout' | 'cancel' | 'lease_lost', detail?: string): void => {
       if (reason === 'timeout') timedOut = true
       if (reason === 'cancel') cancelled = true
+      if (reason === 'lease_lost') {
+        leaseLost = true
+        cancelled = true
+        finalReason = 'lease_lost'
+        if (detail !== undefined && detail !== '') errorSummary = `lease_lost:${detail}`
+      }
       if (terminating) return
       terminating = true
       killProcessTree(child.pid, 'SIGTERM')
@@ -486,32 +519,23 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
       else options.signal.addEventListener('abort', onAbort, { once: true })
     }
 
-    let heartbeatInFlight = false
-    const sendHeartbeat = async (): Promise<void> => {
-      if (heartbeatInFlight || terminating) return
-      heartbeatInFlight = true
-      const tick = async (): Promise<void> => {
-        const hb = await postRunnerSignedJson<RunnerHeartbeatResponse>({
-          serverUrl: baseUrl,
-          pathWithQuery: `${API.runnerRuns}/${encodeURIComponent(run.runId)}/heartbeat`,
-          runnerId: options.runnerId,
-          privateKeyPem: options.privateKeyPem,
-          leaseToken: run.leaseToken,
-          body: { ...(dshSessionId !== undefined ? { dshSessionId } : {}) },
-          fetchImpl: doFetch,
-        })
-        if (hb.cancel) triggerTerminate('cancel')
-      }
-      try {
-        await tick()
-      } catch (_hbErr) {
-        // Transient heartbeat failure retries on the next tick.
-      } finally {
-        heartbeatInFlight = false
-      }
-    }
-    const heartbeatTimer = setInterval(() => { void sendHeartbeat() }, heartbeatIntervalMs)
-    heartbeatTimer.unref?.()
+    const leaseMonitor = createLeaseMonitor({
+      initialLeaseExpiresAt: run.leaseExpiresAt,
+      ...(run.leaseTtlMs !== undefined ? { initialLeaseTtlMs: run.leaseTtlMs } : {}),
+      heartbeatIntervalMs,
+      sendHeartbeat: (hbSignal) => postRunnerSignedJson<RunnerHeartbeatResponse>({
+        serverUrl: baseUrl,
+        pathWithQuery: `${API.runnerRuns}/${encodeURIComponent(run.runId)}/heartbeat`,
+        runnerId: options.runnerId,
+        privateKeyPem: options.privateKeyPem,
+        leaseToken: run.leaseToken,
+        body: { ...(dshSessionId !== undefined ? { dshSessionId } : {}) },
+        fetchImpl: doFetch,
+        signal: hbSignal,
+      }),
+      onCancel: () => { triggerTerminate('cancel') },
+      onLeaseLost: (reason) => { triggerTerminate('lease_lost', reason) },
+    })
 
     let stdoutBuffer = ''
     let droppingOversizedLine = false
@@ -590,30 +614,39 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
     }
 
     clearTimeout(timeoutTimer)
-    clearInterval(heartbeatTimer)
+    leaseMonitor.stop()
     if (killTimer !== undefined) clearTimeout(killTimer)
     if (options.signal !== undefined) options.signal.removeEventListener('abort', onAbort)
 
     await bridge.close()
     bridge = undefined
 
-    const completion = await postRunnerSignedJson<RunnerCompleteResponse>({
-      serverUrl: baseUrl,
-      pathWithQuery: `${API.runnerRuns}/${encodeURIComponent(run.runId)}/complete`,
-      runnerId: options.runnerId,
-      privateKeyPem: options.privateKeyPem,
-      leaseToken: run.leaseToken,
-      body: {
-        ...(dshSessionId !== undefined ? { dshSessionId } : {}),
-        exitCode,
-        exitSignal,
-        timedOut,
-        cancelled,
-        ...(finalReason !== undefined ? { finalReason } : {}),
-        ...(errorSummary !== undefined ? { errorSummary } : {}),
-      } satisfies RunnerCompleteRequest,
-      fetchImpl: doFetch,
-    })
+    let completion: RunnerCompleteResponse | undefined
+    if (!leaseLost) {
+      try {
+        completion = await postRunnerSignedJson<RunnerCompleteResponse>({
+          serverUrl: baseUrl,
+          pathWithQuery: `${API.runnerRuns}/${encodeURIComponent(run.runId)}/complete`,
+          runnerId: options.runnerId,
+          privateKeyPem: options.privateKeyPem,
+          leaseToken: run.leaseToken,
+          body: {
+            ...(dshSessionId !== undefined ? { dshSessionId } : {}),
+            exitCode,
+            exitSignal,
+            timedOut,
+            cancelled,
+            ...(finalReason !== undefined ? { finalReason } : {}),
+            ...(errorSummary !== undefined ? { errorSummary } : {}),
+          } satisfies RunnerCompleteRequest,
+          fetchImpl: doFetch,
+        })
+      } catch (completeErr) {
+        if (!isTerminalLeaseError(completeErr)) throw completeErr
+        finalReason = 'lease_lost'
+        cancelled = true
+      }
+    }
 
     return {
       runId: run.runId,
@@ -624,7 +657,7 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
       cancelled,
       ...(finalReason !== undefined ? { finalReason } : {}),
       ...(errorSummary !== undefined ? { errorSummary } : {}),
-      completion,
+      ...(completion !== undefined ? { completion } : {}),
       skillCacheHits,
       skillCacheFetched,
     }

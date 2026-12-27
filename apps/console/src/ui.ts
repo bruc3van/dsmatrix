@@ -866,7 +866,7 @@ export function openDialog<T = unknown>({
     document.body.append(dialog)
     dialog.showModal()
     const focusTarget = dialog.querySelector<HTMLElement>('[data-modal-autofocus]')
-      ?? dialog.querySelector<HTMLElement>('.dialog-body input:not([type=hidden]):not([type=checkbox]):not([type=radio]), .dialog-body textarea')
+      ?? dialog.querySelector<HTMLElement>('.dialog-body input:not([type=hidden]):not([type=checkbox]):not([type=radio]), .dialog-body textarea, .dialog-body select:not(:disabled)')
     focusTarget?.focus()
     raiseToasts()
     if (typeof onMount === 'function') onMount()

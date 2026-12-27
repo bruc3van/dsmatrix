@@ -7,10 +7,10 @@
 
 import http from 'node:http'
 import {
-  ALLOWED_ENV_KEYS,
   ALLOWED_RUNTIMES,
   VOLUME_REF_RE,
   WORKSPACE_ID_RE,
+  buildAllowlistedEnvList,
   computeSpecHash as computeSharedSpecHash,
 } from './driver-common.ts'
 import type { ContainerRuntimeDriver, ContainerRuntimeName, EnsureWorkspaceRequest, WorkspaceRuntimeStatus } from './types.ts'
@@ -24,6 +24,12 @@ export interface DockerDriverOptions {
   containerPort?: number
   readyTimeoutMs?: number
   healthCheckPath?: string
+  /** Optional Docker volume driver supporting hard size quotas (e.g. local-xfs/zfs/lvm). */
+  volumeDriver?: string
+  /** Optional DriverOpts key for volume size quota (e.g. 'size'), passed as `<MiB>M`. */
+  volumeSizeOption?: string
+  /** When true, also sets container `HostConfig.StorageOpt.size` (requires overlay2 + XFS pquota). */
+  storageOptSize?: boolean
   /** Optional override for integration tests against a loopback Docker API stub. */
   httpBaseUrl?: string
   /** Optional readiness probe override for tests. */
@@ -45,8 +51,13 @@ function isForbiddenNetwork(name: string): boolean {
   return false
 }
 
-function computeSpecHash(req: EnsureWorkspaceRequest, runtime: ContainerRuntimeName, execNetwork: string): string {
-  return computeSharedSpecHash(req, runtime, execNetwork)
+function computeSpecHash(
+  req: EnsureWorkspaceRequest,
+  runtime: ContainerRuntimeName,
+  execNetwork: string,
+  extra?: Record<string, unknown>,
+): string {
+  return computeSharedSpecHash(req, runtime, execNetwork, extra)
 }
 
 function containerNameFor(workspaceId: string): string {
@@ -82,6 +93,15 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
   const containerPort = options.containerPort ?? 3080
   const readyTimeoutMs = options.readyTimeoutMs ?? 30_000
   const healthCheckPath = options.healthCheckPath ?? '/'
+  const volumeDriver = options.volumeDriver?.trim() || undefined
+  const rawVolumeSizeOption = options.volumeSizeOption?.trim() || undefined
+  const storageOptSize = options.storageOptSize === true
+  const ALLOWED_LOCAL_DRIVER_OPTS = new Set(['o', 'type', 'device'])
+  if (volumeDriver === 'local' && rawVolumeSizeOption !== undefined && !ALLOWED_LOCAL_DRIVER_OPTS.has(rawVolumeSizeOption)) {
+    throw new Error(`Docker local volume driver does not support volumeSizeOption "${rawVolumeSizeOption}"`)
+  }
+  const volumeSizeOption = rawVolumeSizeOption ?? (volumeDriver !== undefined && volumeDriver !== 'local' ? 'size' : undefined)
+  const diskQuotaEnforced = volumeDriver !== undefined && volumeDriver !== 'local' && volumeSizeOption !== undefined
   let networkVerified = false
 
   const dockerRequest = (method: string, path: string, payload?: unknown): Promise<DockerResponse> => {
@@ -251,6 +271,10 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
   }
 
   return {
+    capabilities: {
+      driver: 'docker',
+      diskQuotaEnforced,
+    },
     async ensure(req: EnsureWorkspaceRequest, signal?: AbortSignal): Promise<WorkspaceRuntimeStatus> {
       if (!WORKSPACE_ID_RE.test(req.workspaceId)) {
         throw new Error(`Invalid workspaceId: ${req.workspaceId}`)
@@ -259,7 +283,14 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
         throw new Error(`Invalid volumeRef (must match dsm-ws-*): ${req.volumeRef}`)
       }
       await verifyExecNetwork()
-      const specHash = computeSpecHash(req, containerRuntime, execNetwork)
+      const specHash = computeSpecHash(
+        req,
+        containerRuntime,
+        execNetwork,
+        storageOptSize || diskQuotaEnforced
+          ? { storageOptSize, diskQuotaBytes: req.diskQuotaBytes, volumeDriver: volumeDriver ?? null, volumeSizeOption: volumeSizeOption ?? null }
+          : undefined,
+      )
       const name = containerNameFor(req.workspaceId)
       const inspectExisting = await dockerRequest('GET', `/containers/${encodeURIComponent(name)}/json`)
       if (inspectExisting.status !== 200 && inspectExisting.status !== 404) {
@@ -290,31 +321,35 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
         await dockerRequest('DELETE', `/containers/${encodeURIComponent(name)}?force=true`)
       }
 
-      const volRes = await dockerRequest('POST', '/volumes/create', {
+      const quotaMi = Math.max(64, Math.ceil(req.diskQuotaBytes / (1024 * 1024)))
+      const volCreatePayload: Record<string, unknown> = {
         Name: req.volumeRef,
+        ...(volumeDriver !== undefined ? { Driver: volumeDriver } : {}),
+        ...(diskQuotaEnforced && volumeSizeOption !== undefined ? { DriverOpts: { [volumeSizeOption]: `${String(quotaMi)}M` } } : {}),
         Labels: {
           'dsmatrix.managed': '1',
           'dsmatrix.tenant_id': req.tenantId,
           'dsmatrix.user_id': req.userId,
           'dsmatrix.workspace_id': req.workspaceId,
           'dsmatrix.disk_quota_bytes': String(req.diskQuotaBytes),
+          'dsmatrix.disk_quota_enforced': diskQuotaEnforced ? '1' : '0',
         },
-      })
+      }
+      const volRes = await dockerRequest('POST', '/volumes/create', volCreatePayload)
       if (volRes.status !== 200 && volRes.status !== 201) {
         throw new Error(`Docker volume create failed (${String(volRes.status)}): ${volRes.body}`)
       }
 
+      const fixedEnvNames = new Set([
+        'DSMATRIX_WORKSPACE_ID',
+        'DSMATRIX_PUBLIC_URL',
+        'DSMATRIX_TRUSTED_HOST',
+        'DSMATRIX_WEB_PORT',
+        'DSH_TELEMETRY_DISABLED',
+      ])
       const envPairs: string[] = []
-      if (req.env !== undefined) {
-        for (const [k, v] of Object.entries(req.env)) {
-          if (!ALLOWED_ENV_KEYS.has(k)) {
-            throw new Error(`Disallowed environment variable for workspace container: ${k}`)
-          }
-          if (v.includes('\0')) {
-            throw new Error(`Invalid NUL byte in environment variable: ${k}`)
-          }
-          envPairs.push(`${k}=${v}`)
-        }
+      for (const [k, v] of buildAllowlistedEnvList(req.env, fixedEnvNames)) {
+        envPairs.push(`${k}=${v}`)
       }
       // Fixed driver-controlled variables appended last so callers cannot override them.
       envPairs.push(
@@ -360,6 +395,7 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
           Memory: req.memoryLimitBytes,
           MemorySwap: req.memoryLimitBytes,
           ...(enableVnc ? { ShmSize: req.shmSizeBytes ?? 512 * 1024 * 1024 } : {}),
+          ...(storageOptSize ? { StorageOpt: { size: `${String(quotaMi)}M` } } : {}),
           PidsLimit: req.pidsLimit,
           SecurityOpt: ['no-new-privileges:true'],
           CapDrop: ['ALL'],

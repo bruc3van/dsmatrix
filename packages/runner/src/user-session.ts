@@ -30,6 +30,7 @@ import {
   type DeviceRunPollResponse,
   type PersonalScheduleSyncRequest,
   type PersonalScheduleSyncResponse,
+  type PublicKeyRecord,
   type RunnerCompleteRequest,
   type RunnerEventsBatchRequest,
   type RunnerHeartbeatRequest,
@@ -386,6 +387,32 @@ export class UserSessionClient {
     return { ...this.state }
   }
 
+  async refreshEnrollmentKeys(): Promise<boolean> {
+    try {
+      const res = await this.fetchImpl(this.state.serverUrl + API.enrollment, {
+        method: 'GET',
+        signal: AbortSignal.timeout(15_000),
+      })
+      if (!res.ok) return false
+      const body = (await res.json()) as { keys?: unknown }
+      if (!Array.isArray(body.keys) || body.keys.length === 0) return false
+      const nextKeys = body.keys.filter((k): k is PublicKeyRecord =>
+        k !== null && typeof k === 'object'
+        && typeof (k as Record<string, unknown>)['keyId'] === 'string'
+        && typeof (k as Record<string, unknown>)['publicKey'] === 'string',
+      )
+      if (nextKeys.length === 0) return false
+      this.state = { ...this.state, keys: nextKeys }
+      if (this.stateFile !== undefined && this.masterKey !== undefined) {
+        writeUserSealedState(this.stateFile, this.state, this.masterKey)
+      }
+      return true
+    } catch (_refreshKeysErr) {
+      // Best-effort refresh; keep existing pinned keys on network error.
+      return false
+    }
+  }
+
   /** Single-flight serialized refresh so concurrent 401 calls share one rotation. */
   async refreshAccessToken(): Promise<string> {
     if (this.refreshInFlight !== undefined) return this.refreshInFlight
@@ -599,12 +626,28 @@ export class UserSessionClient {
     let token = await this.ensureAccessToken()
     let res = await executeOnce(token)
     if (res.status === 401) {
-      await res.body?.cancel()
-      token = await this.refreshAccessToken()
+      await res.body?.cancel().catch(() => undefined)
+      if (this.accessToken === token) {
+        this.accessToken = undefined
+        this.accessExpiresAt = 0
+      }
+      token = await this.ensureAccessToken()
       res = await executeOnce(token)
     }
-    const text = await res.text()
-    if (!res.ok) throw Object.assign(new Error(`Artifact upload failed (${String(res.status)}): ${text}`), { httpStatus: res.status })
+    const text = await res.text().catch(() => '')
+    if (!res.ok) {
+      let parsedErr: { error?: unknown } | undefined
+      try {
+        parsedErr = JSON.parse(text) as { error?: unknown }
+      } catch (_nonJsonErr) {
+        // Non-JSON error body leaves errCode undefined.
+      }
+      const errCode = typeof parsedErr?.error === 'string' && parsedErr.error !== '' ? parsedErr.error : undefined
+      throw Object.assign(
+        new Error(`Artifact upload failed (${String(res.status)}): ${text}`),
+        { httpStatus: res.status, ...(errCode !== undefined ? { code: errCode } : {}) },
+      )
+    }
     return text.trim() === '' ? {} : JSON.parse(text)
   }
 
@@ -629,8 +672,8 @@ export class UserSessionClient {
     return this.requestJson<DeviceRunPollResponse>('POST', API.deviceRunsPoll, { skillBlobs: true }, { signal })
   }
 
-  async heartbeatDeviceRun(runId: string, leaseToken: string, body: RunnerHeartbeatRequest): Promise<{ ok: true; leaseExpiresAt: number; cancel: boolean }> {
-    return this.requestJsonWithHeaders('POST', `${API.deviceRuns}/${encodeURIComponent(runId)}/heartbeat`, body, { [RUNNER_LEASE_HEADER]: leaseToken })
+  async heartbeatDeviceRun(runId: string, leaseToken: string, body: RunnerHeartbeatRequest, signal?: AbortSignal): Promise<{ ok: true; leaseExpiresAt: number; leaseTtlMs?: number; cancel: boolean }> {
+    return this.requestJsonWithHeaders('POST', `${API.deviceRuns}/${encodeURIComponent(runId)}/heartbeat`, body, { [RUNNER_LEASE_HEADER]: leaseToken }, signal)
   }
 
   async postDeviceRunEvents(runId: string, leaseToken: string, body: RunnerEventsBatchRequest): Promise<{ accepted: number; duplicates: number }> {
@@ -740,6 +783,7 @@ export class UserSessionClient {
     path: string,
     body: unknown,
     extraHeaders: Record<string, string>,
+    signal?: AbortSignal,
   ): Promise<T> {
     const rawBody = body === undefined ? '' : JSON.stringify(body)
     const pathname = new URL(path, 'http://localhost').pathname
@@ -756,7 +800,7 @@ export class UserSessionClient {
           ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
         },
         ...(body !== undefined ? { body: rawBody } : {}),
-        signal: combinedSignal(undefined, 20_000),
+        signal: combinedSignal(signal, 20_000),
       })
     }
     let token = await this.ensureAccessToken()
@@ -771,7 +815,18 @@ export class UserSessionClient {
       res = await executeOnce(token)
     }
     if (!res.ok) {
-      throw Object.assign(new Error(`${method} ${path} failed (${String(res.status)}): ${await res.text()}`), { httpStatus: res.status })
+      const errText = await res.text()
+      let parsed: { error?: unknown } | undefined
+      try {
+        parsed = JSON.parse(errText) as { error?: unknown }
+      } catch (_nonJsonErr) {
+        // Non-JSON error body leaves errCode undefined.
+      }
+      const errCode = typeof parsed?.error === 'string' && parsed.error !== '' ? parsed.error : undefined
+      throw Object.assign(
+        new Error(`${method} ${path} failed (${String(res.status)}): ${errText}`),
+        { httpStatus: res.status, ...(errCode !== undefined ? { code: errCode } : {}) },
+      )
     }
     return await res.json() as T
   }

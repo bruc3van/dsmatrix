@@ -119,7 +119,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
               h('p', { class: 'cell-sub' }, row.reason),
               h('img', { class: 'approval-shot', src: objectUrl, alt: t('现场截图预览') }),
             ],
-            actions: [button(t('关闭'), { onclick: () => close() })],
+            actions: [button(t('关闭'), { autofocus: true, onclick: () => close() })],
           }),
         })
       } finally {
@@ -139,29 +139,39 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     const questionError = h('div', { class: 'error', role: 'alert' })
     const questionNodes: HTMLElement[] = []
 
+    let firstQuestionFocusAssigned = false
     for (const q of questions) {
       const chosen = new Set<string>()
       selectedMap.set(q.id, chosen)
       const customInput = h('input', {
         type: 'text',
         placeholder: t('补充说明或自定义输入（可选）'),
+        ...(!firstQuestionFocusAssigned && q.options.length === 0 ? { 'data-modal-autofocus': '' } : {}),
         oninput: () => { setFieldError(customInput, questionError, '') },
       })
+      if (!firstQuestionFocusAssigned && q.options.length === 0) firstQuestionFocusAssigned = true
       customInputs.set(q.id, customInput)
       const optionNodes = q.options.length > 0
         ? h('div', { class: 'checks' },
-          q.options.map((opt) => checkboxCard({
-            type: q.multiSelect ? 'checkbox' : 'radio',
-            name: `approval-q-${q.id}`,
-            value: opt,
-            title: opt,
-            onchange: (checked) => {
-              if (!q.multiSelect) chosen.clear()
-              if (checked) chosen.add(opt)
-              else chosen.delete(opt)
-              setFieldError(null, questionError, '')
-            },
-          })))
+          q.options.map((opt) => {
+            const card = checkboxCard({
+              type: q.multiSelect ? 'checkbox' : 'radio',
+              name: `approval-q-${q.id}`,
+              value: opt,
+              title: opt,
+              onchange: (checked) => {
+                if (!q.multiSelect) chosen.clear()
+                if (checked) chosen.add(opt)
+                else chosen.delete(opt)
+                setFieldError(customInput, questionError, '')
+              },
+            })
+            if (!firstQuestionFocusAssigned) {
+              firstQuestionFocusAssigned = true
+              card.querySelector('input')?.setAttribute('data-modal-autofocus', '')
+            }
+            return card
+          }))
         : null
       questionNodes.push(
         h('div', { class: 'field' },
@@ -175,8 +185,13 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     const noteInput = h('input', {
       type: 'text',
       placeholder: t('填写处理说明或回复内容（可选）'),
-      'data-modal-autofocus': '',
-      oninput: () => { setFieldError(noteInput, questionError, '') },
+      ...(!firstQuestionFocusAssigned ? { 'data-modal-autofocus': '' } : {}),
+      oninput: () => {
+        for (const input of customInputs.values()) {
+          input.removeAttribute('aria-invalid')
+        }
+        setFieldError(noteInput, questionError, '')
+      },
     })
 
     const hasDraftInput = (): boolean => {
@@ -216,9 +231,11 @@ export async function render(ctx: ConsoleContext): Promise<void> {
                   const custom = customInputs.get(q.id)?.value.trim() ?? ''
                   return { id: q.id, selected, ...(custom !== '' ? { custom } : {}) }
                 })
-                const missing = answers.some((a) => a.selected.length === 0 && (a.custom === undefined || a.custom === ''))
-                if (missing && note === '') {
-                  setFieldError(noteInput, questionError, t('请为每个问题选择选项或填写回复内容'))
+                const missingIndex = answers.findIndex((a) => a.selected.length === 0 && (a.custom === undefined || a.custom === ''))
+                if (missingIndex >= 0 && note === '') {
+                  const missingInput = customInputs.get(questions[missingIndex]?.id ?? '') ?? noteInput
+                  setFieldError(missingInput, questionError, t('请为每个问题选择选项或填写回复内容'))
+                  missingInput.focus()
                   return
                 }
               }
@@ -279,11 +296,12 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         cell: (row) => h('div', {},
           h('div', { class: 'title-line' },
             badge(approvalKindLabel(row.kind), row.kind === 'desktop_takeover' ? 'warn' : 'plain'),
-            row.toolName ? h('span', { class: 'mono' }, row.toolName) : null),
+            row.toolName ? h('span', { class: 'mono approval-tool-clip', 'data-tooltip': row.toolName }, row.toolName) : null),
           h('div', { class: 'cell-sub' }, row.userName ?? row.userId)),
       },
       {
         label: t('原因与脱敏参数'),
+        className: 'wrap approval-reason-cell',
         cell: (row) => {
           const payload = row.payload ?? {}
           const payloadKeys = Object.keys(payload)
@@ -294,7 +312,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
               questions.map((q) => h('div', { class: 'approval-summary-item' },
                 h('div', { class: 'cell-sub' }, q.question),
                 q.options.length > 0
-                  ? h('div', { class: 'title-line' }, q.options.map((opt) => badge(opt, 'plain')))
+                  ? h('div', { class: 'approval-options' }, q.options.map((opt) => badge(opt, 'plain')))
                   : null)))
           } else if (payloadKeys.length > 0) {
             summaryNode = h('dl', { class: 'approval-kv' },
@@ -319,10 +337,11 @@ export async function render(ctx: ConsoleContext): Promise<void> {
                 h('pre', { class: 'code approval-payload' }, JSON.stringify(payload, null, 2)))
               : null,
             row.canViewScreenshot === true
-              ? button(t('查看截图'), {
-                kind: 'small ghost',
+              ? h('div', { class: 'approval-shot-btn' }, button(t('查看截图'), {
+                kind: 'small',
+                iconName: 'image',
                 onclick: (ev) => { void openScreenshotModal(row, ev.currentTarget as HTMLButtonElement) },
-              })
+              }))
               : null)
         },
       },
@@ -336,11 +355,12 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       {
         label: t('关联运行'),
         cell: (row) => row.runId
-          ? h('a', { class: 'mono', href: `#/runs/${encodeURIComponent(row.runId)}` }, row.runId)
+          ? h('a', { class: 'mono run-id-clip', href: `#/runs/${encodeURIComponent(row.runId)}`, 'data-tooltip': row.runId }, row.runId)
           : '—',
       },
       {
         label: t('发起 / 过期'),
+        className: 'num',
         cell: (row) => h('div', {},
           h('div', {}, timestamp(row.createdAt)),
           h('div', { class: 'cell-sub' }, timestamp(row.expiresAt))),
@@ -421,7 +441,12 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       emptyState: empty({
         iconName: 'shield',
         title: t('暂无审批与接管记录'),
-        text: t('当自主电脑节点或托管工作区触发高风险工具审批、交互询问或验证码人工接管时，将显示在此处'),
+        text: activeStatus !== 'all' || activeKind !== ''
+          ? t('当前筛选条件下没有匹配的记录')
+          : t('当自主电脑节点或托管工作区触发高风险工具审批、交互询问或验证码人工接管时，将显示在此处'),
+        action: activeStatus !== 'all' || activeKind !== ''
+          ? button(t('清空筛选'), { kind: 'small', onclick: () => updateFilter('all', '') })
+          : null,
       }),
     },
   )

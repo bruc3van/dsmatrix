@@ -35,7 +35,7 @@ const MARK = '<span class="tile tile-app" aria-hidden="true"><svg viewBox="0 0 5
 const LOCK = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>'
 const ALERT = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8v5m0 3.2v.3M10.3 3.9 2.6 17.5A2 2 0 0 0 4.3 20.5h15.4a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>'
 
-const SHARED_TOKENS_CSS = ':root{color-scheme:light dark;--dsw-font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei","Helvetica Neue",Helvetica,Arial,sans-serif;'
+export const SHARED_TOKENS_CSS = ':root{color-scheme:light dark;--dsw-font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei","Helvetica Neue",Helvetica,Arial,sans-serif;'
   + '--ds-font-family-code:"SF Mono","JetBrains Mono","Fira Code",Consolas,"Liberation Mono",Menlo,Courier,"PingFang SC","Microsoft YaHei";'
   + '--ds-ease-in-out:cubic-bezier(0.4,0,0.2,1);--ds-transition-duration-fast:0.1s;'
   + '--dsw-radius-sm:8px;--dsw-radius-md:12px;--dsw-radius-lg:16px;--dsw-radius-xl:20px;--dsw-focus-ring-width:2px;'
@@ -45,7 +45,7 @@ const SHARED_TOKENS_CSS = ':root{color-scheme:light dark;--dsw-font-family:-appl
   + '--dsw-alias-border-l2:rgba(0,0,0,.1);--dsw-alias-border-l3:rgba(0,0,0,.12);--dsw-alias-border-l4:rgba(0,0,0,.16);--dsw-alias-border-control:rgb(142,145,150);'
   + '--dsw-alias-interactive-bg-hover:rgba(38,49,72,.06);--dsw-alias-interactive-bg-active:rgba(38,49,72,.1);--dsw-alias-interactive-bg-hover-danger:rgba(236,19,19,.05);'
   + '--dsw-alias-brand-primary:rgb(15,17,21);--dsw-alias-button-primary-fill:var(--dsw-alias-brand-primary);--dsw-alias-button-primary-hover:rgb(67,69,74);--dsw-alias-button-elevated-fill:#fff;'
-  + '--dsw-alias-state-business-primary:rgb(65,118,230);--dsw-alias-link:rgb(56,106,214);--dsw-alias-state-warn-primary:rgb(245,158,11);--dsw-alias-state-warn-label:rgb(221,134,41);--dsw-alias-state-warn-tertiary:rgb(254,245,231);--dsw-alias-state-error-primary:rgb(236,19,19);'
+  + '--dsw-alias-state-business-primary:rgb(65,118,230);--dsw-alias-link:rgb(56,106,214);--dsw-alias-state-success-primary:rgb(34,197,94);--dsw-alias-state-warn-primary:rgb(245,158,11);--dsw-alias-state-warn-label:rgb(221,134,41);--dsw-alias-state-warn-tertiary:rgb(254,245,231);--dsw-alias-state-error-primary:rgb(236,19,19);'
   + '--console-canvas:var(--dsw-alias-markdown-code-block);--console-surface:var(--dsw-alias-bg-layer-1);'
   + '--console-ink-secondary:color-mix(in srgb,var(--dsw-alias-label-secondary) 72%,var(--dsw-alias-label-primary));--console-ink-muted:var(--dsw-alias-label-secondary)}'
   + '@media(prefers-color-scheme:dark){:root{--dsw-alias-label-primary:rgb(249,250,251);--dsw-alias-label-secondary:rgb(207,211,214);--dsw-alias-label-tertiary:rgb(173,178,184);--dsw-alias-label-caption:rgb(129,133,140);'
@@ -54,12 +54,13 @@ const SHARED_TOKENS_CSS = ':root{color-scheme:light dark;--dsw-font-family:-appl
   + '--dsw-alias-border-l2:rgba(255,255,255,.12);--dsw-alias-border-l3:rgba(255,255,255,.16);--dsw-alias-border-l4:rgba(255,255,255,.2);--dsw-alias-border-control:rgb(132,134,138);'
   + '--dsw-alias-interactive-bg-hover:rgba(255,255,255,.08);--dsw-alias-interactive-bg-active:rgba(255,255,255,.14);--dsw-alias-interactive-bg-hover-danger:rgba(242,90,90,.15);'
   + '--dsw-alias-brand-primary:rgb(249,250,251);--dsw-alias-button-primary-hover:rgb(235,238,242);--dsw-alias-button-elevated-fill:rgb(67,69,74);'
-  + '--dsw-alias-state-business-primary:rgb(122,170,255);--dsw-alias-link:rgb(122,170,255);--dsw-alias-state-warn-tertiary:rgb(39,36,31);--dsw-alias-state-error-primary:rgb(242,90,90)}}'
+  + '--dsw-alias-state-business-primary:rgb(122,170,255);--dsw-alias-link:rgb(122,170,255);--dsw-alias-state-success-primary:rgb(74,222,128);--dsw-alias-state-warn-tertiary:rgb(39,36,31);--dsw-alias-state-error-primary:rgb(242,90,90)}}'
   + '@supports (corner-shape:superellipse(1.5)){*,*::before,*::after{corner-shape:superellipse(1.5)}}'
   + '@media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important}}'
 
 const STYLE = SHARED_TOKENS_CSS
   + '*{box-sizing:border-box;margin:0;padding:0}'
+  + '[hidden]{display:none!important}'
   + 'body{font-family:var(--dsw-font-family);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px 20px;-webkit-font-smoothing:antialiased}'
   + 'main{width:min(400px,100%);background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-xl);padding:28px 24px 24px}'
   + '.identity{display:flex;align-items:center;justify-content:center;gap:10px;margin-bottom:20px}'
@@ -88,16 +89,22 @@ const STYLE = SHARED_TOKENS_CSS
   + '.field label{font-size:13px;line-height:20px;font-weight:500;color:var(--dsw-alias-label-primary)}'
   + 'input{width:100%;height:36px;padding:0 12px;border-radius:var(--dsw-radius-md);border:.5px solid var(--dsw-alias-border-control);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:20px;outline:none;transition:border-color var(--ds-transition-duration-fast) var(--ds-ease-in-out),box-shadow var(--ds-transition-duration-fast) var(--ds-ease-in-out)}'
   + 'input:focus{border-color:var(--dsw-alias-state-business-primary);box-shadow:0 0 0 2px color-mix(in srgb,var(--dsw-alias-state-business-primary) 20%,transparent)}'
+  + 'input[aria-invalid="true"]{border:1px solid var(--dsw-alias-state-error-primary)}'
+  + 'input[aria-invalid="true"]:focus{border-color:var(--dsw-alias-state-error-primary);box-shadow:0 0 0 2px color-mix(in srgb,var(--dsw-alias-state-error-primary) 22%,transparent)}'
+  + '#device-user-code{font-family:var(--ds-font-family-code);letter-spacing:.08em;text-transform:uppercase}'
   + 'input::placeholder{color:var(--dsw-alias-label-tertiary)}'
   + '@media(pointer:coarse),(max-width:767px){input{height:44px;font-size:16px;line-height:22px}.button,button{height:44px}.back-link,.alt-methods summary{min-height:36px}}'
   + '.help{font-size:12px;line-height:18px;color:var(--console-ink-muted)}'
-  + '.alert-error{margin-top:16px;padding:10px 12px;border-radius:var(--dsw-radius-md);border:.5px solid color-mix(in srgb,var(--dsw-alias-state-error-primary) 18%,transparent);background:var(--dsw-alias-interactive-bg-hover-danger);color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 78%,var(--dsw-alias-label-primary));font-size:12px;line-height:18px}'
+  + '.alert-error{margin-top:16px;padding:10px 12px;border-radius:var(--dsw-radius-md);border:1px solid color-mix(in srgb,var(--dsw-alias-state-error-primary) 30%,transparent);background:var(--dsw-alias-interactive-bg-hover-danger);color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 70%,var(--dsw-alias-label-primary));font-size:12px;line-height:18px}'
+  + '.device-code{margin-top:20px;padding:14px 16px;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-module-platform);font-family:var(--ds-font-family-code);font-size:20px;line-height:28px;font-weight:500;letter-spacing:.08em;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-primary);text-align:center}'
   + '.empty{margin-top:20px;padding:12px 14px;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-module-platform);font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary);text-align:center}'
   + '.alt-methods{margin-top:18px;border-top:.5px solid var(--dsw-alias-border-l2);padding-top:12px}'
   + '.alt-methods summary{display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);list-style:none;text-align:center;border-radius:var(--dsw-radius-sm);padding:2px 6px}'
   + '.alt-methods summary::-webkit-details-marker{display:none}'
   + '.alt-methods[open] summary{margin-bottom:12px}'
   + 'footer{display:flex;align-items:center;justify-content:center;gap:6px;margin-top:16px;font-size:12px;line-height:18px;color:var(--console-ink-muted);text-align:center}footer svg{width:13px;height:13px;flex:none}'
+
+export const AUTH_PAGES_CSS = STYLE
 
 const PILLAR_LAYERS = '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>'
 const PILLAR_FOLDER = '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>'
@@ -115,6 +122,7 @@ function osLogoSvg(os: 'macos' | 'windows' | 'linux'): string {
 
 const PORTAL_STYLE = SHARED_TOKENS_CSS
   + '*{box-sizing:border-box}'
+  + '[hidden]{display:none!important}'
   + 'html,body{margin:0}'
   + 'body{font-family:var(--dsw-font-family);font-size:14px;line-height:22px;background:var(--console-surface);color:var(--dsw-alias-label-primary);-webkit-font-smoothing:antialiased}'
   + ':focus-visible:not(input,textarea,select){outline:var(--dsw-focus-ring-width) solid var(--dsw-alias-state-business-primary);outline-offset:2px}'
@@ -187,11 +195,13 @@ const PORTAL_STYLE = SHARED_TOKENS_CSS
   + '@media(max-width:920px){.login{grid-template-columns:minmax(0,1fr)}.login-stage{display:none}.login-mobile-brand{display:flex}.login-panel{padding-top:24px}}'
   + '@media(pointer:coarse),(max-width:767px){.button:not(.compact),button:not(.compact){height:44px}.button.compact,button.compact{height:36px;padding:0 12px}.lang-switch a{display:inline-flex;align-items:center;min-height:36px}}'
 
+export const DOWNLOAD_PORTAL_CSS = PORTAL_STYLE
+
 function page(lang: PageLanguage, title: string, body: string, host: string, options?: { mainClass?: string; scriptSrc?: string }): string {
   const mainAttr = options?.mainClass ? ' class="' + escapeHtml(options.mainClass) + '"' : ''
   const scriptTag = options?.scriptSrc ? '<script src="' + escapeHtml(options.scriptSrc) + '" defer></script>' : ''
   return '<!doctype html><html lang="' + (lang === 'zh' ? 'zh-CN' : 'en') + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-    + '<meta name="color-scheme" content="light dark"><title>' + escapeHtml(title) + '</title><style>' + STYLE + '</style></head><body>'
+    + '<meta name="color-scheme" content="light dark"><title>' + escapeHtml(title) + '</title><link rel="stylesheet" href="/v1/assets/auth-pages.css"></head><body>'
     + '<main' + mainAttr + '>' + body + '</main>'
     + '<footer>' + LOCK + '<span>' + escapeHtml(host !== '' ? host : 'DSMatrix') + '</span></footer>'
     + scriptTag
@@ -272,14 +282,14 @@ export function signInPage(options: SignInPageOptions): string {
     : options.audience === 'device'
       ? t('授权命令行登录 ' + orgName, 'Authorize CLI sign-in to ' + orgName)
       : options.audience === 'web_app'
-        ? t('登录 ' + orgName + ' Web 工作台', 'Sign in to ' + orgName + ' Web Workbench')
+        ? t('登录 ' + orgName + ' Web 工作台', 'Sign in to ' + orgName + ' web workbench')
         : t('登录 ' + orgName, 'Sign in to ' + orgName)
   const lead = forConsole
     ? orgName
     : options.audience === 'device'
       ? t('验证身份后，终端设备将获得当前企业账号的访问授权', 'After signing in, your terminal device will be authorized with your company account')
       : options.audience === 'web_app'
-        ? t('使用企业账号登录，自动接入托管工作台', 'Sign in with your company account to open your hosted workbench')
+        ? t('使用企业账号登录，自动接入托管工作台', 'Sign in with your company account to open your hosted web workbench')
         : t('使用企业账号登录，自动应用组织配置', 'Sign in with your company account to apply organisation settings')
   const back = forConsole
     ? '<div class="back-row"><a class="back-link" href="/console/">' + escapeHtml(t('← 返回控制台登录', '← Back to console sign-in')) + '</a></div>'
@@ -553,11 +563,24 @@ export function downloadPortalPage(options: DownloadPortalPageOptions): string {
       + '</div>'
     : ''
 
+  const webSection = options.webWorkspaceUrl
+    ? '<section class="portal-section">'
+      + '<div class="portal-section-title">' + escapeHtml(t('浏览器 Web 工作台', 'Browser web workbench')) + '</div>'
+      + '<div class="portal-rec">'
+      + '<p class="portal-rec-note">' + escapeHtml(t('无需安装桌面客户端，直接使用公司账号登录隔离的托管 Web 工作台', 'Launch your isolated hosted web workbench directly in the browser using your company account')) + '</p>'
+      + '<a class="button secondary" href="' + escapeHtml(options.webWorkspaceUrl) + '">'
+      + escapeHtml(t('打开浏览器 Web 工作台', 'Open web workbench'))
+      + '</a>'
+      + '</div>'
+      + '</section>'
+    : ''
+
   let panelBody: string
   if (!release || assets.length === 0) {
     panelBody = '<div class="login-note">'
       + escapeHtml(t('暂无可下载的安装包，请联系 IT 管理员', 'No installers are currently published. Contact your IT administrator.'))
       + '</div>'
+      + webSection
   } else {
     const recommended = pickRecommendedAssets(assets, options.visitor)
     let recSection = ''
@@ -635,16 +658,6 @@ export function downloadPortalPage(options: DownloadPortalPageOptions): string {
         + '</section>'
       : ''
 
-    const webSection = options.webWorkspaceUrl
-      ? '<section class="portal-section">'
-        + '<div class="portal-section-title">' + escapeHtml(t('浏览器 Web 工作台', 'Browser Web Workspace')) + '</div>'
-        + '<p class="portal-rec-note">' + escapeHtml(t('无需安装桌面客户端，直接使用公司账号登录隔离的托管 Web 工作台', 'Launch your isolated managed Web workspace directly in the browser using your company account')) + '</p>'
-        + '<a class="button secondary" href="' + escapeHtml(options.webWorkspaceUrl) + '">'
-        + '<span class="button-label">' + escapeHtml(t('打开浏览器 Web 工作台', 'Open Web Workspace')) + '</span>'
-        + '</a>'
-        + '</section>'
-      : ''
-
     panelBody = recSection + webSection + allSection + joinSection
   }
 
@@ -658,7 +671,7 @@ export function downloadPortalPage(options: DownloadPortalPageOptions): string {
     : '<link rel="icon" href="/console/logo.svg" type="image/svg+xml">'
 
   return '<!doctype html><html lang="' + (zh ? 'zh-CN' : 'en') + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-    + '<meta name="color-scheme" content="light dark"><title>' + escapeHtml(heading) + '</title>' + faviconLink + '<style>' + PORTAL_STYLE + '</style></head><body>'
+    + '<meta name="color-scheme" content="light dark"><title>' + escapeHtml(heading) + '</title>' + faviconLink + '<link rel="stylesheet" href="/download/portal.css"></head><body>'
     + '<main class="login">'
     + stage
     + '<section class="login-main">'
@@ -695,10 +708,11 @@ export function deviceVerifyPage(options: DeviceVerifyPageOptions): string {
   const orgName = zh && options.organization === 'My Organisation' ? '我的组织' : options.organization
   const heading = t('设备授权登录', 'Authorize device sign-in')
   const lead = t('输入终端显示的 8 位授权码，继续完成 ' + orgName + ' 身份验证', 'Enter the 8-character code displayed in your terminal to sign in to ' + orgName)
-  const errorBox = options.errorMessage ? '<div class="alert-error" role="alert">' + escapeHtml(options.errorMessage) + '</div>' : ''
+  const errorBox = options.errorMessage ? '<div id="device-code-error" class="alert-error" role="alert">' + escapeHtml(options.errorMessage) + '</div>' : ''
+  const invalidAttrs = options.errorMessage ? ' aria-invalid="true" aria-describedby="device-code-error"' : ''
   const form = '<form class="form-block" method="post" action="/v1/auth/device">'
     + '<div class="field"><label for="device-user-code">' + t('授权码', 'Verification code') + '</label>'
-    + '<input id="device-user-code" name="user_code" type="text" required maxlength="16" autocomplete="off" spellcheck="false" value="' + escapeHtml(options.userCode ?? '') + '" placeholder="ABCD-EFGH"></div>'
+    + '<input id="device-user-code" name="user_code" type="text" required maxlength="16" autocomplete="off" autocapitalize="characters" spellcheck="false"' + invalidAttrs + ' value="' + escapeHtml(options.userCode ?? '') + '" placeholder="ABCD-EFGH"></div>'
     + '<button type="submit">' + t('验证并继续', 'Verify and continue') + '</button>'
     + '</form>'
   return page(options.lang, heading,
@@ -724,10 +738,10 @@ export function deviceConfirmPage(options: DeviceConfirmPageOptions): string {
   const orgName = zh && options.organization === 'My Organisation' ? '我的组织' : options.organization
   const heading = t('确认授权命令行设备', 'Confirm device authorization')
   const lead = t(
-    '你正在以 ' + options.userLabel + ' 的身份授权终端登录 ' + orgName + '，请核对授权码后决定。',
+    '你正在以 ' + options.userLabel + ' 的身份授权终端登录 ' + orgName + '，请核对授权码后决定',
     'You are authorizing a terminal device to sign in to ' + orgName + ' as ' + options.userLabel + '.',
   )
-  const form = '<div class="empty">' + escapeHtml(options.userCode) + '</div>'
+  const form = '<div class="device-code">' + escapeHtml(options.userCode) + '</div>'
     + '<form class="form-block" method="post" action="/v1/auth/device/decision">'
     + '<input type="hidden" name="flow" value="' + escapeHtml(options.flowId) + '">'
     + '<button type="submit" name="decision" value="approve">' + t('批准授权', 'Approve device') + '</button>'
@@ -742,8 +756,8 @@ export function deviceConfirmPage(options: DeviceConfirmPageOptions): string {
 
 export const WORKSPACE_WAKE_CSS = STYLE
   + '.wake-progress{margin-top:20px;display:flex;align-items:center;justify-content:center;gap:10px;padding:12px 14px;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-module-platform);font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary)}'
-  + '.wake-dot{width:10px;height:10px;border-radius:50%;corner-shape:round;background:var(--dsw-alias-state-business-primary);flex:none;animation:wake-pulse 1.4s ease-in-out infinite}'
-  + '@keyframes wake-pulse{0%,100%{opacity:.35;transform:scale(.9)}50%{opacity:1;transform:scale(1.1)}}'
+  + '.wake-spinner{width:14px;height:14px;border-radius:50%;corner-shape:round;border:2px solid var(--dsw-alias-border-l3);border-top-color:var(--dsw-alias-label-primary);flex:none;animation:wake-spin .75s linear infinite}'
+  + '@keyframes wake-spin{to{transform:rotate(360deg)}}'
   + '.wake-error{margin-top:16px;display:none}'
   + '.wake-error.is-visible{display:block}'
 
@@ -751,17 +765,20 @@ export const WORKSPACE_WAKE_POLL_SCRIPT = `(function () {
   var root = document.querySelector('[data-workspace-id]');
   if (!root) return;
   var workspaceId = root.getAttribute('data-workspace-id') || '';
+  var progressEl = document.getElementById('wake-progress');
   var statusEl = document.getElementById('wake-status');
   var errorEl = document.getElementById('wake-error');
+  var actionsEl = document.getElementById('wake-actions');
   var retryBtn = document.getElementById('wake-retry');
   if (!workspaceId) return;
   var stopped = false;
   function showError(msg) {
+    if (progressEl) progressEl.hidden = true;
     if (errorEl) {
       errorEl.textContent = msg;
       errorEl.classList.add('is-visible');
     }
-    if (retryBtn) retryBtn.hidden = false;
+    if (actionsEl) actionsEl.hidden = false;
   }
   function poll() {
     if (stopped) return;
@@ -819,11 +836,11 @@ export function workspaceWakePage(options: WorkspaceWakePageOptions): string {
   const zh = options.lang === 'zh'
   const t = (chinese: string, english: string): string => zh ? chinese : english
   const orgName = zh && options.organization === 'My Organisation' ? '我的组织' : options.organization
-  const heading = t('正在唤醒托管工作台', 'Waking your workbench')
-  const lead = t('正在为你在 ' + orgName + ' 启动专属工作环境，就绪后自动进入。', 'Starting your isolated workbench in ' + orgName + '. You will be redirected automatically.')
+  const heading = t('正在唤醒托管工作台', 'Waking your web workbench')
+  const lead = t('正在为你在 ' + orgName + ' 启动专属工作环境，就绪后自动进入', 'Starting your isolated web workbench in ' + orgName + '. You will be redirected automatically.')
   const startingText = t('工作环境启动中，请稍候…', 'Starting workspace container…')
   const sleepingText = t('正在唤醒休眠工作区…', 'Waking sleeping workspace…')
-  const errorText = t('工作区启动失败，请点击重试或联系管理员。', 'Workspace failed to start. Retry or contact your administrator.')
+  const errorText = t('工作区启动失败，请点击重试或联系管理员', 'Workspace failed to start. Retry or contact your administrator.')
   const retryText = t('重新加载', 'Reload')
   return '<!doctype html><html lang="' + (zh ? 'zh-CN' : 'en') + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
     + '<meta name="color-scheme" content="light dark"><title>' + escapeHtml(heading) + '</title>'
@@ -831,9 +848,9 @@ export function workspaceWakePage(options: WorkspaceWakePageOptions): string {
     + '<main data-workspace-id="' + escapeHtml(options.workspaceId) + '" data-starting-text="' + escapeHtml(startingText) + '" data-sleeping-text="' + escapeHtml(sleepingText) + '" data-error-text="' + escapeHtml(errorText) + '">'
     + '<div class="identity">' + renderCardBrandMark(options.branding) + '</div>'
     + '<h1>' + escapeHtml(heading) + '</h1><p class="lead">' + escapeHtml(lead) + '</p>'
-    + '<div class="wake-progress" role="status" aria-live="polite"><span class="wake-dot" aria-hidden="true"></span><span id="wake-status">' + escapeHtml(startingText) + '</span></div>'
+    + '<div id="wake-progress" class="wake-progress" role="status" aria-live="polite"><span class="wake-spinner" aria-hidden="true"></span><span id="wake-status">' + escapeHtml(startingText) + '</span></div>'
     + '<div id="wake-error" class="alert-error wake-error" role="alert"></div>'
-    + '<div class="actions"><button id="wake-retry" type="button" class="secondary" hidden>' + escapeHtml(retryText) + '</button></div>'
+    + '<div id="wake-actions" class="actions" hidden><button id="wake-retry" type="button" class="secondary">' + escapeHtml(retryText) + '</button></div>'
     + '</main>'
     + '<footer>' + LOCK + '<span>' + escapeHtml(options.host !== '' ? options.host : 'DSMatrix') + '</span></footer>'
     + '<script src="/v1/web/wake-poll.js" defer></script>'

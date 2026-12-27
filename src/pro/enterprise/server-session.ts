@@ -1426,7 +1426,7 @@ export class ServerSession {
       const usedToken = await this.bearer()
       const dev = this.device()
       if (dev.record.deviceId === undefined) {
-        throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, 'device not enrolled'))
+        throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, 'device not enrolled'), { httpStatus: 401, code: 'unauthorized' })
       }
       const proof = createDeviceProof(dev.privateKey, method, path, Date.now(), rawBody)
       const res = await this.fetch(new URL(path, this.server), {
@@ -1452,12 +1452,12 @@ export class ServerSession {
       }
       return res
     }
-    throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, 'session invalid'))
+    throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, 'session invalid'), { httpStatus: 401, code: 'unauthorized' })
   }
 
-  async heartbeatDeviceRun(runId: string, leaseToken: string, body: RunnerHeartbeatRequest): Promise<{ ok: true; leaseExpiresAt: number; cancel: boolean }> {
-    const res = await this.callWithLeaseHeader('POST', `${API.deviceRuns}/${encodeURIComponent(runId)}/heartbeat`, leaseToken, body)
-    return await this.unwrapBusinessJson<{ ok: true; leaseExpiresAt: number; cancel: boolean }>(res, 64 * 1024, 'device run heartbeat')
+  async heartbeatDeviceRun(runId: string, leaseToken: string, body: RunnerHeartbeatRequest, signal?: AbortSignal): Promise<{ ok: true; leaseExpiresAt: number; leaseTtlMs?: number; cancel: boolean }> {
+    const res = await this.callWithLeaseHeader('POST', `${API.deviceRuns}/${encodeURIComponent(runId)}/heartbeat`, leaseToken, body, signal)
+    return await this.unwrapBusinessJson<{ ok: true; leaseExpiresAt: number; leaseTtlMs?: number; cancel: boolean }>(res, 64 * 1024, 'device run heartbeat')
   }
 
   async postDeviceRunEvents(runId: string, leaseToken: string, body: RunnerEventsBatchRequest): Promise<{ accepted: number; duplicates: number }> {
@@ -1468,6 +1468,57 @@ export class ServerSession {
   async completeDeviceRun(runId: string, leaseToken: string, body: RunnerCompleteRequest): Promise<unknown> {
     const res = await this.callWithLeaseHeader('POST', `${API.deviceRuns}/${encodeURIComponent(runId)}/complete`, leaseToken, body)
     return await this.unwrapBusinessJson<unknown>(res, 128 * 1024, 'device run complete')
+  }
+
+  async uploadDeviceRunArtifact(
+    runId: string,
+    leaseToken: string,
+    relPath: string,
+    data: Buffer,
+    contentType = 'application/octet-stream',
+  ): Promise<unknown> {
+    const digest = createHash('sha256').update(data).digest('hex')
+    const pathWithQuery = `${API.deviceRuns}/${encodeURIComponent(runId)}/artifacts?relPath=${encodeURIComponent(relPath)}`
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const usedToken = await this.bearer()
+      const dev = this.device()
+      if (dev.record.deviceId === undefined) {
+        throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, 'device not enrolled'), { httpStatus: 401, code: 'unauthorized' })
+      }
+      const proof = createDeviceProof(dev.privateKey, 'POST', pathWithQuery, Date.now(), digest)
+      const res = await this.fetch(new URL(pathWithQuery, this.server), {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer ' + usedToken,
+          [DEVICE_ID_HEADER]: dev.record.deviceId,
+          [DEVICE_PROOF_HEADER]: proof,
+          [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
+          [RUNNER_LEASE_HEADER]: leaseToken,
+          'content-type': contentType,
+          'x-dsmatrix-content-sha256': digest,
+        },
+        body: new Uint8Array(data),
+        signal: AbortSignal.timeout(60_000),
+      })
+      if (res.status === 401 && attempt === 0) {
+        const errBody = await readJsonCapped<{ error?: string }>(res, 16 * 1024, 'device run artifact error').catch(() => ({} as { error?: string }))
+        if (errBody.error === 'replayed_device_proof') continue
+        if (this.accessToken === usedToken) {
+          this.accessToken = undefined
+          this.accessExpiresAt = 0
+        }
+        continue
+      }
+      if (res.status === 403) {
+        const errBody = await readJsonCapped<{ error?: string }>(res, 16 * 1024, 'device run artifact error').catch(() => ({} as { error?: string }))
+        if (errBody.error === 'device_revoked' || errBody.error === 'user_disabled') {
+          throw new SessionError('device-revoked', retiredMessage(this.options.chinese, errBody.error), { httpStatus: 403, code: errBody.error })
+        }
+        throw new Error(errBody.error ?? 'forbidden')
+      }
+      return await this.unwrapBusinessJson<unknown>(res, 128 * 1024, 'device run artifact')
+    }
+    throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, 'session invalid'), { httpStatus: 401, code: 'unauthorized' })
   }
 
   /** List pending or recent remote approval / takeover requests for this member (protocol >= 16). */
@@ -1549,7 +1600,7 @@ export class ServerSession {
         dev = this.device()
       }
       if (dev.record.deviceId === undefined) {
-        throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, 'device not enrolled'))
+        throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, 'device not enrolled'), { httpStatus: 401, code: 'unauthorized' })
       }
       const proof = createDeviceProof(dev.privateKey, 'POST', path, Date.now(), digest)
       const res = await this.fetch(new URL(path, this.server), {

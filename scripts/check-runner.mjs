@@ -6,24 +6,33 @@
  */
 
 import assert from 'node:assert/strict'
-import { randomBytes } from 'node:crypto'
+import { spawn } from 'node:child_process'
+import { generateKeyPairSync, randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { describe, test } from 'node:test'
 import { pathToFileURL } from 'node:url'
+import { API, DESIRED_STATE_SCHEMA, DESIRED_STATE_VERSION } from '@dsmatrix/protocol'
 import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
 import {
+  createLeaseMonitor,
+  executeDeviceLeasedRun,
+  executeLeasedRun,
   readSealedState,
   registerRunnerNode,
   resolveMasterKey,
   runRunnerDaemon,
   sealJson,
+  startUserControlBridge,
   unsealJson,
+  UserSessionClient,
+  writeSealedState,
 } from '../packages/runner/src/index.ts'
+import { attachHostSessionRunnerModule } from '../packages/enterprise-host-plugin/src/host-session-runner.ts'
 
 const ROOT_DIR = resolve(import.meta.dirname, '..')
 
@@ -416,6 +425,679 @@ if (prompt.includes('__TIMEOUT_EXIT_ZERO__')) {
       else if (db !== undefined) await db.close()
       await upstream.close()
       rmSync(work, { recursive: true, force: true })
+    }
+  })
+
+  test('Issue #1: standalone idle runner daemon keeps event loop alive, polls repeatedly, and exits cleanly', async () => {
+    const work = mkdtempSync(join(tmpdir(), 'dsmatrix-runner-idle-'))
+    let pollCount = 0
+    const pollServer = createServer((req, res) => {
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        if (req.url === API.runnerPoll) {
+          pollCount += 1
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ run: null }))
+          return
+        }
+        res.writeHead(404).end()
+      })
+    })
+    await new Promise((ok) => pollServer.listen(0, '127.0.0.1', ok))
+    const serverUrl = `http://127.0.0.1:${String(pollServer.address().port)}`
+    let child = null
+
+    try {
+      const masterKey = randomBytes(32)
+      const stateFile = join(work, 'runner-state.enc.json')
+      const kp = generateKeyPairSync('ed25519')
+      writeSealedState(stateFile, {
+        serverUrl,
+        runnerId: 'rnr-idle-test',
+        organizationId: 'idle-org',
+        keys: [],
+        privateKeyPem: kp.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+        publicKeyDerBase64: kp.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+        labels: ['linux'],
+        maxConcurrency: 1,
+      }, masterKey)
+
+      const runnerEntryUrl = pathToFileURL(join(ROOT_DIR, 'packages', 'runner', 'src', 'index.ts')).href
+      const runnerDriverScript = join(work, 'idle-daemon.mjs')
+      writeFileSync(runnerDriverScript, `
+import { runRunnerDaemon } from ${JSON.stringify(runnerEntryUrl)}
+const ac = new AbortController()
+if (process.platform !== 'win32') process.on('SIGTERM', () => ac.abort())
+process.stdin.resume()
+process.stdin.once('data', () => ac.abort())
+await runRunnerDaemon({
+  stateFile: ${JSON.stringify(stateFile)},
+  masterKey: Buffer.from(${JSON.stringify(masterKey.toString('hex'))}, 'hex'),
+  runRoot: ${JSON.stringify(join(work, 'runs'))},
+  cacheDir: ${JSON.stringify(join(work, 'cache'))},
+  pollIntervalMs: 100,
+  once: false,
+  signal: ac.signal,
+})
+process.exit(0)
+`, 'utf8')
+
+      child = spawn(process.execPath, [runnerDriverScript], {
+        stdio: ['pipe', 'ignore', 'pipe'],
+      })
+      let stderr = ''
+      child.stderr?.on('data', (d) => { stderr += d.toString('utf8') })
+
+      const pollDeadline = Date.now() + 8_000
+      while (pollCount < 3 && Date.now() < pollDeadline) {
+        if (child.exitCode !== null) {
+          throw new Error(`idle runner daemon exited early (${String(child.exitCode)}): ${stderr}`)
+        }
+        await new Promise((r) => setTimeout(r, 40))
+      }
+      assert.equal(child.exitCode, null, `idle runner daemon must stay alive instead of exiting early (stderr=${stderr})`)
+      assert.ok(pollCount >= 3, `expected >= 3 idle polls, got ${String(pollCount)}`)
+
+      const exitPromise = new Promise((resolveExit) => {
+        if (child.exitCode !== null) resolveExit(child.exitCode)
+        else child.once('exit', (code) => resolveExit(code))
+      })
+      if (process.platform === 'win32') {
+        child.stdin.write('stop\n')
+        child.stdin.end()
+      } else {
+        child.kill('SIGTERM')
+      }
+      const exitCode = await exitPromise
+      assert.equal(exitCode, 0, `idle runner daemon must exit 0 cleanly (stderr=${stderr})`)
+      console.log(`✓ Issue #1 verified: idle runner stayed alive across ${String(pollCount)} polls and exited 0 cleanly`)
+    } finally {
+      if (child !== null && child.exitCode === null) {
+        const done = new Promise((r) => child.once('exit', r))
+        child.kill('SIGKILL')
+        await done
+      }
+      pollServer.closeAllConnections?.()
+      await new Promise((ok) => pollServer.close(ok))
+      rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  })
+
+  test('Issue #10: executor terminates running child promptly on 409 lease loss and on lease deadline expiry during 503', async () => {
+    const work = mkdtempSync(join(tmpdir(), 'dsmatrix-runner-lease-loss-'))
+    const { generateOrganizationKey, signDocument } = await import('@dsmatrix/protocol')
+    const orgKey = generateOrganizationKey()
+    const runnerKp = generateKeyPairSync('ed25519')
+    let heartbeatMode = '409'
+    let completeCalled = 0
+
+    const leaseStub = createServer((req, res) => {
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        if (req.url?.endsWith('/heartbeat')) {
+          if (heartbeatMode === '409') {
+            res.writeHead(409, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ error: 'lease_expired_or_mismatch' }))
+            return
+          }
+          res.writeHead(503, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: 'service_unavailable' }))
+          return
+        }
+        if (req.url?.endsWith('/complete')) {
+          completeCalled += 1
+          res.writeHead(409, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: 'lease_expired_or_mismatch' }))
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true }))
+      })
+    })
+    await new Promise((ok) => leaseStub.listen(0, '127.0.0.1', ok))
+    const serverUrl = `http://127.0.0.1:${String(leaseStub.address().port)}`
+
+    try {
+      const state = {
+        serverUrl,
+        runnerId: 'rnr-lease-test',
+        organizationId: 'lease-org',
+        keys: [orgKey.record],
+        privateKeyPem: runnerKp.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+        publicKeyDerBase64: runnerKp.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+        labels: ['linux'],
+        maxConcurrency: 1,
+      }
+      const signedDesiredState = signDocument({
+        schema: DESIRED_STATE_SCHEMA,
+        version: DESIRED_STATE_VERSION,
+        revision: 1,
+        issuedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        organization: { id: 'lease-org', name: 'Lease Org' },
+      }, orgKey.privateKeyPem, orgKey.record.keyId)
+
+      const sleepChild = join(work, 'sleep-child.mjs')
+      writeFileSync(sleepChild, `
+process.on('SIGTERM', () => process.exit(143))
+setInterval(() => {}, 1000)
+`, 'utf8')
+      const spawnSpec = { command: process.execPath, args: () => [sleepChild] }
+
+      // (a) Definite 409 lease_expired_or_mismatch terminates immediately (< 3s, well before 30s timeout).
+      heartbeatMode = '409'
+      const t0 = Date.now()
+      const res409 = await executeLeasedRun({
+        serverUrl: state.serverUrl,
+        runnerId: state.runnerId,
+        privateKeyPem: state.privateKeyPem,
+        trustedKeys: state.keys,
+        run: {
+          runId: 'run-lease-409',
+          jobId: null,
+          leaseToken: 'lease-tok-409',
+          leaseExpiresAt: Date.now() + 60_000,
+          prompt: 'long task',
+          permissionMode: 'read-only',
+          securityProfile: 'strict',
+          timeoutSeconds: 30,
+          gatewayKey: 'sk-dsmatrix-dummy',
+          kbRunToken: null,
+          signedDesiredState,
+        },
+        runRoot: join(work, 'runs'),
+        cacheDir: join(work, 'cache'),
+        spawnSpec,
+        heartbeatIntervalMs: 120,
+        killGraceMs: 300,
+      })
+      const elapsed409 = Date.now() - t0
+      assert.equal(res409.finalReason, 'lease_lost')
+      assert.equal(res409.cancelled, true)
+      assert.ok(elapsed409 < 4_000, `409 lease loss must kill child promptly, took ${String(elapsed409)}ms`)
+
+      // (b) Transient 503 past leaseExpiresAt kills child once lease deadline expires.
+      heartbeatMode = '503'
+      const t1 = Date.now()
+      const res503 = await executeLeasedRun({
+        serverUrl: state.serverUrl,
+        runnerId: state.runnerId,
+        privateKeyPem: state.privateKeyPem,
+        trustedKeys: state.keys,
+        run: {
+          runId: 'run-lease-503',
+          jobId: null,
+          leaseToken: 'lease-tok-503',
+          leaseExpiresAt: Date.now() + 350,
+          prompt: 'long task',
+          permissionMode: 'read-only',
+          securityProfile: 'strict',
+          timeoutSeconds: 30,
+          gatewayKey: 'sk-dsmatrix-dummy',
+          kbRunToken: null,
+          signedDesiredState,
+        },
+        runRoot: join(work, 'runs'),
+        cacheDir: join(work, 'cache'),
+        spawnSpec,
+        heartbeatIntervalMs: 120,
+        killGraceMs: 300,
+      })
+      const elapsed503 = Date.now() - t1
+      assert.equal(res503.finalReason, 'lease_lost')
+      assert.equal(res503.cancelled, true)
+      assert.ok(elapsed503 < 4_000, `expired lease during 503 must kill child promptly, took ${String(elapsed503)}ms`)
+      assert.equal(completeCalled, 0, 'definite lease loss should not wait on futile /complete calls')
+      console.log(`✓ Issue #10 verified: 409 killed in ${String(elapsed409)}ms, 503+expiry killed in ${String(elapsed503)}ms`)
+    } finally {
+      leaseStub.closeAllConnections?.()
+      await new Promise((ok) => leaseStub.close(ok))
+      rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  })
+
+  test('hostSessionRunner + UserControlBridge: mode=queue, DLP redaction, event drain, turn failure, preset restore, SSE disconnect & clock-skew lease monitor', async () => {
+    const work = mkdtempSync(join(tmpdir(), 'dsmatrix-host-session-e2e-'))
+    const bridge = await startUserControlBridge({
+      socketDir: join(work, 'bridge'),
+      backend: {
+        getStatus: async () => ({ ok: true }),
+        getSkills: async () => ({ ok: true, skills: [] }),
+        setSkillSubscription: async () => ({ saved: true }),
+        getMcps: async () => ({ ok: true, mcps: [] }),
+        setMcpSubscription: async () => ({ saved: true }),
+        getPlugins: async () => ({ ok: true, plugins: [] }),
+        getQuotas: async () => ({ ok: true, quotas: [] }),
+        getAccount: async () => ({ ok: true, account: null }),
+        revokeDevice: async () => ({ ok: true }),
+        changePassword: async () => ({ ok: true }),
+        getPreferences: async () => ({ manualPlugins: [], defaultModel: null, uiPrefs: {}, updatedAt: null }),
+        updatePreferences: async () => ({ manualPlugins: [], defaultModel: null, uiPrefs: {}, updatedAt: null }),
+        listSessions: async () => ({ sessions: [] }),
+        syncSessions: async () => ({ ok: true, synced: 0 }),
+        syncPersonalSchedules: async () => ({ ok: true, synced: 0, disableExternalIds: [] }),
+        syncNow: async () => ({ ok: true }),
+        enterpriseAction: async () => ({ ok: true }),
+      },
+    })
+
+    const listeners = new Map()
+    const emit = (event, ...args) => {
+      for (const fn of [...(listeners.get(event) ?? [])]) fn(...args)
+    }
+    let currentPreset = 'workspace-write'
+    const promptCalls = []
+    let nextTurnKind = 'completed'
+    const session = { id: 'sess-host-1', seq: 10, header: { version: 2 } }
+    const agent = {
+      id: 'sess-host-1',
+      status: 'idle',
+      session,
+      whenIdle: async () => {
+        await new Promise((r) => setTimeout(r, 40))
+        emit('session/event', session, {
+          type: 'assistant/message',
+          seq: 11,
+          time: Date.now(),
+          data: { text: 'token=sk-1234567890abcdefghijklmnop done' },
+        })
+        emit('session/event', session, {
+          type: 'turn/end',
+          seq: 12,
+          time: Date.now(),
+          data: { reason: nextTurnKind === 'completed' ? { kind: 'completed' } : { kind: 'error', error: { code: 'llm_fail', message: 'boom' } } },
+        })
+      },
+    }
+    const controller = {
+      resolveAgent: async (sid) => (sid === 'sess-host-1' ? { agent } : { error: new Error('not_found') }),
+      prompt: async (req) => {
+        promptCalls.push(req)
+        return { accepted: true }
+      },
+      cancel: () => undefined,
+    }
+    const ctx = {
+      get: (k) => {
+        if (k === 'sessionController') return controller
+        if (k === 'permissionPresets') {
+          return {
+            get: () => currentPreset,
+            set: (_s, p) => { currentPreset = p },
+          }
+        }
+        return undefined
+      },
+      on: (event, fn) => {
+        const list = listeners.get(event) ?? []
+        list.push(fn)
+        listeners.set(event, list)
+        return () => {
+          const cur = listeners.get(event)
+          if (cur) listeners.set(event, cur.filter((x) => x !== fn))
+        }
+      },
+    }
+
+    const runner = attachHostSessionRunnerModule(ctx, {
+      enabled: true,
+      bridgeSocket: bridge.socketEndpoint,
+      bridgeToken: bridge.token,
+    })
+
+    try {
+      const waitDeadline = Date.now() + 3_000
+      while (!bridge.hasHostSessionRunner() && Date.now() < waitDeadline) {
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      assert.equal(bridge.hasHostSessionRunner(), true, 'hostSessionRunner must connect to bridge SSE')
+
+      // (a) Normal completion: mode='queue', DLP redacts secrets, events drained before complete, preset restored.
+      const seenEvents = []
+      const okRes = await bridge.dispatchHostRun(
+        { runId: 'run-host-ok', dshSessionId: 'sess-host-1', prompt: '你好，检查一下代码', permissionMode: 'read-only' },
+        { onEvents: (evs) => { seenEvents.push(...evs) } },
+      )
+      assert.equal(okRes.exitCode, 0)
+      assert.equal(okRes.finalReason, 'completed')
+      assert.equal(promptCalls[0]?.mode, 'queue', 'controller.prompt must use mode=queue')
+      assert.equal(currentPreset, 'workspace-write', 'previous session preset must be restored after run')
+      assert.ok(seenEvents.length >= 2, 'events must be drained before complete resolves')
+      assert.equal(JSON.stringify(seenEvents).includes('sk-1234567890abcdefghijklmnop'), false, 'DLP must redact secret in host session events')
+
+      // (b) turn/end error must report exitCode=1 rather than fake success.
+      nextTurnKind = 'error'
+      const errRes = await bridge.dispatchHostRun({
+        runId: 'run-host-err',
+        dshSessionId: 'sess-host-1',
+        prompt: 'trigger failure',
+      })
+      assert.equal(errRes.exitCode, 1)
+      assert.equal(errRes.finalReason, 'host_session_error')
+
+      // (c) Pre-aborted signal must resolve immediately without sending execute.
+      const preAc = new AbortController()
+      preAc.abort()
+      const preAborted = await bridge.dispatchHostRun(
+        { runId: 'run-host-pre-abort', dshSessionId: 'sess-host-1', prompt: 'never sent' },
+        { signal: preAc.signal },
+      )
+      assert.equal(preAborted.cancelled, true)
+      assert.equal(promptCalls.some((c) => c.requestId === 'dsm-run-run-host-pre-abort'), false)
+
+      // (d) Clock-skew immunity: local clock 4 min ahead of server with leaseTtlMs=120s must NOT falsely expire.
+      let skewedLeaseLost = false
+      const skewedMonitor = createLeaseMonitor({
+        initialLeaseExpiresAt: Date.now() - 120_000,
+        initialLeaseTtlMs: 120_000,
+        heartbeatIntervalMs: 500,
+        sendHeartbeat: async () => ({ leaseExpiresAt: Date.now() - 120_000, leaseTtlMs: 120_000, cancel: false }),
+        onCancel: () => undefined,
+        onLeaseLost: () => { skewedLeaseLost = true },
+      })
+      await new Promise((r) => setTimeout(r, 250))
+      skewedMonitor.stop()
+      assert.equal(skewedLeaseLost, false, 'monotonic leaseTtlMs monitor must survive +/-4m wall-clock skew')
+
+      // (e) SSE disconnect while run pending settles cleanly as host_runner_disconnected.
+      agent.whenIdle = () => new Promise(() => undefined)
+      const disconnectPromise = bridge.dispatchHostRun(
+        { runId: 'run-host-disc', dshSessionId: 'sess-host-1', prompt: 'hang until disconnect' },
+        { killGraceMs: 250 },
+      )
+      await new Promise((r) => setTimeout(r, 80))
+      await runner.cleanup()
+      const discRes = await Promise.race([
+        disconnectPromise,
+        new Promise((_, rej) => setTimeout(() => rej(new Error('dispatchHostRun hung after SSE disconnect')), 2_000)),
+      ])
+      assert.equal(discRes.finalReason, 'host_runner_disconnected')
+      console.log('✓ hostSessionRunner + UserControlBridge verified (mode=queue, DLP, drain, turn/end error, preset restore, pre-abort, clock-skew, SSE disconnect)')
+    } finally {
+      await runner.cleanup().catch(() => undefined)
+      await bridge.close().catch(() => undefined)
+      rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  })
+
+  test('Issues #3/#9/#13: unified device executor verifies signedDesiredState, runs real upstream headless CLI with per-run gatewayKey, and resumes multi-turn dshSessionId', async () => {
+    const work = mkdtempSync(join(tmpdir(), 'dsmatrix-device-exec-e2e-'))
+    const dshBin = join(ROOT_DIR, 'upstream', 'deepseek-harness', 'apps', 'cli', 'lib', 'bin.js')
+    const capturedRequests = []
+
+    // Real OpenAI-compatible HTTP stub supporting both streaming SSE and non-streaming JSON.
+    const llmStub = createServer((req, res) => {
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+        capturedRequests.push(parsed)
+        const replyText = capturedRequests.length === 1 ? 'TURN1_MARKER_ALPHA' : 'TURN2_MARKER_BETA'
+        if (parsed.stream === true) {
+          res.writeHead(200, {
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-cache',
+          })
+          const c1 = {
+            id: `chatcmpl-${String(capturedRequests.length)}`,
+            object: 'chat.completion.chunk',
+            created: Math.floor(Date.now() / 1000),
+            model: parsed.model ?? 'deepseek-chat',
+            choices: [{ index: 0, delta: { role: 'assistant', content: replyText }, finish_reason: null }],
+          }
+          const c2 = {
+            id: `chatcmpl-${String(capturedRequests.length)}`,
+            object: 'chat.completion.chunk',
+            created: Math.floor(Date.now() / 1000),
+            model: parsed.model ?? 'deepseek-chat',
+            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 },
+          }
+          res.write(`data: ${JSON.stringify(c1)}\n\n`)
+          res.write(`data: ${JSON.stringify(c2)}\n\n`)
+          res.write('data: [DONE]\n\n')
+          res.end()
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          id: `chatcmpl-${String(capturedRequests.length)}`,
+          object: 'chat.completion',
+          model: parsed.model ?? 'deepseek-chat',
+          choices: [{ index: 0, message: { role: 'assistant', content: replyText }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 },
+        }))
+      })
+    })
+    await new Promise((ok) => llmStub.listen(0, '127.0.0.1', ok))
+    const llmUrl = `http://127.0.0.1:${String(llmStub.address().port)}/v1`
+
+    let db
+    let app
+    try {
+      const cfg = loadConfig({
+        DSMATRIX_PUBLIC_URL: 'http://127.0.0.1',
+        DSMATRIX_SERVER_SECRET: 'd'.repeat(48),
+        PORT: '0',
+        HOST: '127.0.0.1',
+        DSMATRIX_TENANT_ID: 'dev-exec-org',
+        DSMATRIX_TENANT_NAME: '迪思矩阵科技有限公司',
+        DSMATRIX_GATEWAY: 'direct',
+        DSMATRIX_UPSTREAM_URL: llmUrl,
+        DSMATRIX_UPSTREAM_KEY: 'sk-upstream-dev-exec',
+        DSMATRIX_BOOTSTRAP_TOKEN: 'boot-dev-exec',
+        DSMATRIX_DEV_LOGIN: '1',
+        DSMATRIX_ARTIFACTS_DIR: join(work, 'artifacts'),
+      })
+      db = await openDb('sqlite:' + join(work, 'server.sqlite'))
+      app = await createApp({ config: cfg, db })
+      const base = await app.listen()
+      cfg.publicUrl = base
+
+      const boot = await reqJson(base, 'POST', '/admin/api/session', { token: 'boot-dev-exec' })
+      assert.equal(boot.status, 200)
+      const adminCookie = boot.setCookie.map((c) => c.split(';')[0]).join('; ')
+
+      const aliceRes = await reqJson(base, 'POST', '/admin/api/users', {
+        name: 'Alice',
+        email: 'alice@dsmatrix.example',
+        role: 'member',
+      }, { cookie: adminCookie })
+      assert.ok(aliceRes.status === 200 || aliceRes.status === 201)
+      const aliceId = aliceRes.json.id
+
+      // Add model & profile bound to tenant so run-scoped DesiredState routes to `/llm/v1`.
+      const modelRes = await reqJson(base, 'PUT', '/admin/api/catalog/models/deepseek-chat', {
+        name: 'DeepSeek Chat',
+        upstreamId: 'default',
+        upstreamModel: 'deepseek-chat',
+      }, { cookie: adminCookie })
+      assert.ok(modelRes.status === 200 || modelRes.status === 201, `model catalog put failed: ${modelRes.text}`)
+      const profRes = await reqJson(base, 'POST', '/admin/api/profiles', {
+        name: 'Device Exec Profile',
+        spec: {
+          models: {
+            providers: {
+              corp: {
+                api: 'openai-completions',
+                baseURL: `${base}/llm/v1`,
+                credential: 'DSMATRIX_ORG_GATEWAY_KEY',
+                models: [{ id: 'deepseek-chat' }],
+              },
+            },
+            default: { provider: 'corp', model: 'deepseek-chat' },
+          },
+        },
+      }, { cookie: adminCookie })
+      assert.ok(profRes.status === 200 || profRes.status === 201)
+      await reqJson(base, 'POST', '/admin/api/bindings', {
+        profileId: profRes.json.id,
+        targetType: 'tenant',
+      }, { cookie: adminCookie })
+
+      // Enroll a real device for Alice and enable autonomous execution.
+      const kp = generateKeyPairSync('ed25519')
+      const pubB64 = kp.publicKey.export({ type: 'spki', format: 'der' }).toString('base64')
+      const bootTok = await app.auth.issueWorkspaceBootstrapToken(aliceId, 'ws-dev-exec')
+      const consumed = await app.auth.consumeWorkspaceBootstrapToken(bootTok, 'ws-dev-exec')
+      const enrolled = await reqJson(base, 'POST', API.devices, {
+        publicKey: pubB64,
+        platform: process.platform,
+        arch: process.arch,
+        clientVersion: '2.5.0',
+        hostname: 'alice-dev-exec',
+        deviceKind: 'desktop',
+      }, { authorization: `Bearer ${consumed.accessToken}` })
+      assert.ok(enrolled.status === 200 || enrolled.status === 201, `device enroll failed: ${enrolled.text}`)
+      const deviceId = enrolled.json.deviceId
+      await db.run('UPDATE devices SET remote_dispatch_enabled = 1 WHERE tenant_id = $1 AND id = $2', ['dev-exec-org', deviceId])
+
+      const orgKeys = await app.store.publicKeys()
+      const aliceClient = new UserSessionClient({
+        state: {
+          serverUrl: base,
+          organizationId: 'dev-exec-org',
+          organizationName: '迪思矩阵科技有限公司',
+          deviceId,
+          deviceKind: 'desktop',
+          keys: orgKeys,
+          user: { id: aliceId, name: 'Alice', email: 'alice@dsmatrix.example' },
+          refreshToken: consumed.refreshToken,
+          privateKeyPem: kp.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+          publicKeyDerBase64: pubB64,
+        },
+        accessToken: consumed.accessToken,
+        accessExpiresInSeconds: 3600,
+      })
+
+      const deviceDshHome = join(work, 'device-dsh-home')
+      const deviceWorkDir = join(work, 'device-workspace')
+      const deviceRunRoot = join(work, 'device-runs')
+      const deviceCacheDir = join(work, 'device-cache')
+      mkdirSync(deviceDshHome, { recursive: true })
+      mkdirSync(deviceWorkDir, { recursive: true })
+
+      const builtinPlugins = {
+        workbench: join(ROOT_DIR, '.build', 'workbench-plugin', 'lib', 'index.js'),
+        enterpriseHost: join(ROOT_DIR, '.build', 'enterprise-host-plugin', 'lib', 'index.js'),
+      }
+      const callbacks = {
+        heartbeat: (runId, leaseToken, body) => aliceClient.heartbeatDeviceRun(runId, leaseToken, body),
+        postEvents: (runId, leaseToken, body) => aliceClient.postDeviceRunEvents(runId, leaseToken, body),
+        uploadArtifact: (runId, leaseToken, relPath, buf, mimeType) => aliceClient.uploadDeviceRunArtifact(runId, leaseToken, relPath, buf, mimeType),
+        complete: (runId, leaseToken, body) => aliceClient.completeDeviceRun(runId, leaseToken, body),
+        fetchSkillBundle: (sha256) => aliceClient.fetchSkillBundle(sha256),
+      }
+
+      // (a) Tampered signedDesiredState must fail closed BEFORE spawning upstream CLI (#9).
+      const runTamperCreate = await aliceClient.createRun({
+        targetDeviceId: deviceId,
+        prompt: 'should never run',
+        permissionMode: 'read-only',
+      })
+      const { run: leasedTamper } = await aliceClient.pollDeviceRun()
+      assert.equal(leasedTamper?.runId, runTamperCreate.id)
+      const tamperedRun = {
+        ...leasedTamper,
+        signedDesiredState: {
+          ...leasedTamper.signedDesiredState,
+          payload: {
+            ...leasedTamper.signedDesiredState.payload,
+            revision: leasedTamper.signedDesiredState.payload.revision + 999,
+          },
+        },
+      }
+      const tamperResult = await executeDeviceLeasedRun({
+        run: tamperedRun,
+        deviceId,
+        serverUrl: base,
+        trustedKeys: orgKeys,
+        deviceDshHome,
+        workDir: deviceWorkDir,
+        runRoot: deviceRunRoot,
+        skillCacheDir: deviceCacheDir,
+        dshBin,
+        builtinPlugins,
+        callbacks,
+      })
+      assert.equal(tamperResult.mode, 'rejected')
+      assert.equal(tamperResult.finalReason, 'desired_state_signature_invalid')
+      assert.equal(capturedRequests.length, 0, 'tampered signedDesiredState must never invoke model')
+
+      // (b) Turn 1: real upstream `dsh --profile headless` executes with per-run gatewayKey, attributes usage to run_id,
+      //     persists session JSONL in `<deviceDshHome>/sessions`, and auto-registers session_catalog (#3, #9, #13).
+      const run1Create = await aliceClient.createRun({
+        targetDeviceId: deviceId,
+        prompt: 'REMEMBER_CODEWORD_COBALT_42',
+        permissionMode: 'read-only',
+      })
+      const { run: leased1 } = await aliceClient.pollDeviceRun()
+      assert.equal(leased1?.runId, run1Create.id)
+      const res1 = await executeDeviceLeasedRun({
+        run: leased1,
+        deviceId,
+        serverUrl: base,
+        trustedKeys: orgKeys,
+        deviceDshHome,
+        workDir: deviceWorkDir,
+        runRoot: deviceRunRoot,
+        skillCacheDir: deviceCacheDir,
+        dshBin,
+        builtinPlugins,
+        callbacks,
+      })
+      assert.equal(res1.exitCode, 0, `Turn 1 real headless CLI failed: ${JSON.stringify(res1)}`)
+      assert.ok(typeof res1.dshSessionId === 'string' && res1.dshSessionId.length > 0, 'Turn 1 must capture real dshSessionId')
+      const reqCountAfterTurn1 = capturedRequests.length
+      assert.ok(reqCountAfterTurn1 >= 1, 'Turn 1 must call local model stub via per-run gatewayKey')
+      await app.metering.flush()
+      const gwRow = await db.get('SELECT run_id FROM gateway_requests WHERE tenant_id = $1 AND run_id = $2', ['dev-exec-org', run1Create.id])
+      assert.equal(gwRow?.run_id, run1Create.id, 'gateway usage must be attributed to per-run run_id (#9)')
+      const sessRow = await db.get('SELECT dsh_session_id, preset FROM session_catalog WHERE tenant_id = $1 AND device_id = $2 AND dsh_session_id = $3', ['dev-exec-org', deviceId, res1.dshSessionId])
+      assert.equal(sessRow?.dsh_session_id, res1.dshSessionId, 'completed device run must register dshSessionId in session_catalog (#13)')
+      assert.equal(sessRow?.preset, null)
+
+      // (c) Turn 2: pass Turn 1's dshSessionId -> real upstream headless CLI resumes Turn 1 session via --session-id (#13).
+      const run2Create = await aliceClient.createRun({
+        targetDeviceId: deviceId,
+        prompt: 'Repeat the codeword from turn 1',
+        dshSessionId: res1.dshSessionId,
+        permissionMode: 'read-only',
+      })
+      const { run: leased2 } = await aliceClient.pollDeviceRun()
+      assert.equal(leased2?.runId, run2Create.id)
+      assert.equal(leased2?.dshSessionId, res1.dshSessionId)
+      assert.equal(leased2?.sessionPreset, null)
+      const res2 = await executeDeviceLeasedRun({
+        run: leased2,
+        deviceId,
+        serverUrl: base,
+        trustedKeys: orgKeys,
+        deviceDshHome,
+        workDir: deviceWorkDir,
+        runRoot: deviceRunRoot,
+        skillCacheDir: deviceCacheDir,
+        dshBin,
+        builtinPlugins,
+        callbacks,
+      })
+      assert.equal(res2.exitCode, 0, `Turn 2 real headless CLI resume failed: ${JSON.stringify(res2)}`)
+      const turn2Requests = capturedRequests.slice(reqCountAfterTurn1)
+      assert.ok(turn2Requests.length >= 1, 'Turn 2 must call local model stub')
+      const turn2ChatReq = turn2Requests.find((r) => JSON.stringify(r.messages ?? []).includes('Repeat the codeword from turn 1'))
+      assert.ok(turn2ChatReq !== undefined, 'Turn 2 must send Turn 2 user prompt to model')
+      const turn2PayloadText = JSON.stringify(turn2ChatReq.messages ?? [])
+      assert.ok(turn2PayloadText.includes('REMEMBER_CODEWORD_COBALT_42'), `Turn 2 model request must include Turn 1 user context: ${turn2PayloadText}`)
+      assert.ok(turn2PayloadText.includes('TURN1_MARKER_ALPHA'), `Turn 2 model request must include Turn 1 assistant context: ${turn2PayloadText}`)
+      console.log(`✓ Issues #3/#9/#13 verified: fail-closed desiredState, real headless CLI per-run gatewayKey attribution, and multi-turn --session-id (${res1.dshSessionId}) resume`)
+    } finally {
+      if (app !== undefined) await app.close()
+      else if (db !== undefined) await db.close()
+      llmStub.closeAllConnections?.()
+      await new Promise((ok) => llmStub.close(ok))
+      rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
   })
 })

@@ -86,6 +86,7 @@ export async function pollOnceForRun(params: {
   state: RunnerPersistedState
   availableSlots: number
   fetchImpl?: typeof fetch
+  signal?: AbortSignal
 }): Promise<RunnerPollResponse> {
   const doFetch = params.fetchImpl ?? fetch
   const pathWithQuery = API.runnerPoll
@@ -95,6 +96,9 @@ export async function pollOnceForRun(params: {
     skillBlobs: true,
   })
   const proof = createDeviceProof(createPrivateKey(params.state.privateKeyPem), 'POST', pathWithQuery, Date.now(), bodyText)
+  const reqSignal = params.signal !== undefined
+    ? AbortSignal.any([params.signal, AbortSignal.timeout(30_000)])
+    : AbortSignal.timeout(30_000)
   const res = await doFetch(params.state.serverUrl.replace(/\/+$/, '') + pathWithQuery, {
     method: 'POST',
     headers: {
@@ -103,7 +107,7 @@ export async function pollOnceForRun(params: {
       [RUNNER_PROOF_HEADER]: proof,
     },
     body: bodyText,
-    signal: AbortSignal.timeout(30_000),
+    signal: reqSignal,
   })
   if (!res.ok) {
     const errText = await res.text().catch(() => '')
@@ -124,12 +128,16 @@ async function refreshTrustedKeys(params: {
   stateFile: string
   masterKey: Buffer
   fetchImpl: typeof fetch
+  signal?: AbortSignal
 }): Promise<boolean> {
   const baseUrl = params.state.serverUrl.replace(/\/+$/, '')
   const runRefresh = async (): Promise<boolean> => {
+    const reqSignal = params.signal !== undefined
+      ? AbortSignal.any([params.signal, AbortSignal.timeout(15_000)])
+      : AbortSignal.timeout(15_000)
     const res = await params.fetchImpl(baseUrl + API.enrollment, {
       method: 'GET',
-      signal: AbortSignal.timeout(15_000),
+      signal: reqSignal,
     })
     if (!res.ok) return false
     const body = (await res.json()) as { keys?: unknown }
@@ -200,12 +208,15 @@ export async function runRunnerDaemon(options: DaemonOptions): Promise<ExecuteRu
       resolveSleep()
       return
     }
-    const timer = setTimeout(resolveSleep, ms)
-    timer.unref?.()
-    abortController.signal.addEventListener('abort', () => {
+    const onAbort = (): void => {
       clearTimeout(timer)
       resolveSleep()
-    }, { once: true })
+    }
+    const timer = setTimeout(() => {
+      abortController.signal.removeEventListener('abort', onAbort)
+      resolveSleep()
+    }, ms)
+    abortController.signal.addEventListener('abort', onAbort, { once: true })
   })
 
   try {
@@ -221,6 +232,7 @@ export async function runRunnerDaemon(options: DaemonOptions): Promise<ExecuteRu
           state,
           availableSlots,
           fetchImpl: doFetch,
+          signal: abortController.signal,
         })
         pollBackoffMs = 1000
       } catch (pollErr) {
@@ -234,6 +246,7 @@ export async function runRunnerDaemon(options: DaemonOptions): Promise<ExecuteRu
         await sleep(waitMs)
         continue
       }
+      if (stopping) break
       if (polled.run !== null) {
         const leased = polled.run
         const task = executeLeasedRun({
@@ -254,7 +267,7 @@ export async function runRunnerDaemon(options: DaemonOptions): Promise<ExecuteRu
           signal: abortController.signal,
         }).then(async (result) => {
           if (result.finalReason === 'desired_state_signature_invalid') {
-            await refreshTrustedKeys({ state, stateFile: options.stateFile, masterKey: options.masterKey, fetchImpl: doFetch })
+            await refreshTrustedKeys({ state, stateFile: options.stateFile, masterKey: options.masterKey, fetchImpl: doFetch, signal: abortController.signal })
           }
           if (options.once === true) results.push(result)
           options.onRunComplete?.(result)

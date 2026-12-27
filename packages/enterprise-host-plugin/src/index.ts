@@ -4,12 +4,14 @@
  */
 
 import { attachAuthModule } from './auth.ts'
+import { attachHostSessionRunnerModule } from './host-session-runner.ts'
 import { attachRemoteApprovalModule } from './remote-approval.ts'
 import { attachScheduleSyncModule } from './schedule-sync.ts'
 import { attachTelemetryModule } from './telemetry.ts'
 import type { EnterpriseHostPluginConfig, HostContextLike } from './types.ts'
 
 export { attachAuthModule, signEnterpriseSessionCookie, verifyEnterpriseSessionCookie, verifyWorkspaceTicket } from './auth.ts'
+export { attachHostSessionRunnerModule } from './host-session-runner.ts'
 export { attachRemoteApprovalModule } from './remote-approval.ts'
 export { attachScheduleSyncModule, extractRRuleTimeZone, mapScheduleCatalogEntry } from './schedule-sync.ts'
 export { attachTelemetryModule } from './telemetry.ts'
@@ -35,6 +37,10 @@ export function apply(ctx: HostContextLike | undefined, config: EnterpriseHostPl
     if (config?.remoteApproval !== undefined) {
       const approvalHandle = attachRemoteApprovalModule(ctx, config.remoteApproval)
       cleanups.push(() => approvalHandle.cleanup())
+    }
+    if (config?.hostSessionRunner !== undefined) {
+      const hostRunnerHandle = attachHostSessionRunnerModule(ctx, config.hostSessionRunner)
+      cleanups.push(() => hostRunnerHandle.cleanup())
     }
     return async () => {
       for (const cleanup of cleanups.reverse()) {

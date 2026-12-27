@@ -67,14 +67,24 @@ async function main(): Promise<void> {
         containerRuntime: config.containerRuntime,
         readyTimeoutMs: config.readyTimeoutMs,
       })
-    : createDockerDriver({
-        socketPath: process.env['DOCKER_SOCKET_PATH']?.trim() || '/var/run/docker.sock',
-        containerRuntime: config.containerRuntime,
-        execNetwork: config.execNetwork,
-        bindHost: config.bindHost,
-        returnHost: config.returnHost,
-        readyTimeoutMs: config.readyTimeoutMs,
-      })
+    : ((): ContainerRuntimeDriver => {
+        const volumeDriver = process.env['DSMATRIX_DOCKER_VOLUME_DRIVER']?.trim() || undefined
+        const explicitSizeOpt = process.env['DSMATRIX_DOCKER_VOLUME_SIZE_OPT']?.trim() || undefined
+        const volumeSizeOption = explicitSizeOpt ?? (volumeDriver !== undefined && volumeDriver !== 'local' ? 'size' : undefined)
+        const storageOptRaw = process.env['DSMATRIX_DOCKER_STORAGE_OPT_SIZE']?.trim().toLowerCase()
+        const storageOptSize = storageOptRaw === '1' || storageOptRaw === 'true'
+        return createDockerDriver({
+          socketPath: process.env['DOCKER_SOCKET_PATH']?.trim() || '/var/run/docker.sock',
+          containerRuntime: config.containerRuntime,
+          execNetwork: config.execNetwork,
+          bindHost: config.bindHost,
+          returnHost: config.returnHost,
+          readyTimeoutMs: config.readyTimeoutMs,
+          ...(volumeDriver !== undefined ? { volumeDriver } : {}),
+          ...(volumeSizeOption !== undefined ? { volumeSizeOption } : {}),
+          ...(storageOptSize ? { storageOptSize: true } : {}),
+        })
+      })()
   const handle = createOrchestratorServer(config, driver)
   const addr = await handle.listen()
   console.log(`[orchestrator] listening on ${addr} (driver=${driverNameRaw}, runtime=${config.containerRuntime}, network=${config.execNetwork}, images=${config.allowedImages.join(',')})`)

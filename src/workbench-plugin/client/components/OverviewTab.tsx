@@ -94,6 +94,7 @@ export function OverviewTab({
 }: OverviewTabProps) {
   const [quotaFilter, setQuotaFilter] = useState<'all' | 'llm' | 'mcp'>('all')
   const [quotasExpanded, setQuotasExpanded] = useState(false)
+  const [sessionsExpanded, setSessionsExpanded] = useState(false)
   const [quotaHighlighted, setQuotaHighlighted] = useState(false)
   const [secState, setSecState] = useState<SecurityGuardStateView | null>(null)
   const quotaCardRef = useRef<HTMLElement | null>(null)
@@ -491,7 +492,7 @@ export function OverviewTab({
             </div>
           ) : (
             <div className="dsh_wb_subList dsh_wb_fullWidth">
-              {sessionsCatalog.slice(0, 8).map((item) => {
+              {(sessionsExpanded ? sessionsCatalog : sessionsCatalog.slice(0, 8)).map((item) => {
                 const sid = item.dshSessionId ?? item.sessionId ?? ''
                 const host = item.deviceHostname ?? item.deviceName ?? item.deviceId
                 const kind = item.deviceKind ?? 'desktop'
@@ -515,6 +516,19 @@ export function OverviewTab({
                   </div>
                 )
               })}
+              {sessionsCatalog.length > 8 && (
+                <div className="dsh_wb_actionRow">
+                  <button
+                    type="button"
+                    className="dsh_wb_btn"
+                    onClick={() => { setSessionsExpanded((prev) => !prev) }}
+                  >
+                    {sessionsExpanded
+                      ? t('wb.overview.sessionsCollapse')
+                      : t('wb.overview.sessionsExpand', { count: sessionsCatalog.length })}
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </section>

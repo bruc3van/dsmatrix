@@ -374,7 +374,7 @@ export function WorkbenchPage({
   const capabilitiesLoaded = skillsLoaded || mcpsLoaded || pluginsLoaded
   const capabilitiesCount = (skillsLoaded ? skills.length : 0) + (mcpsLoaded ? mcps.length : 0) + (pluginsLoaded ? pluginsList.length : 0)
 
-  const tabs: Array<{ id: 'overview' | 'capabilities' | 'knowledge' | 'execution' | 'client'; label: string; count?: number; attention?: boolean }> = [
+  const tabs: Array<{ id: 'overview' | 'capabilities' | 'knowledge' | 'execution' | 'client'; label: string; count?: number; countTone?: 'warn'; attention?: boolean }> = [
     { id: 'overview', label: t('wb.tab.overview') },
     { id: 'capabilities', label: t('wb.tab.capabilities'), count: capabilitiesLoaded ? capabilitiesCount : undefined, attention: capabilitiesAttention },
     ...(ent.mode === 'server'
@@ -384,7 +384,7 @@ export function WorkbenchPage({
             id: 'execution' as const,
             label: t('wb.tab.execution'),
             count: pendingApprovalsCount > 0 ? pendingApprovalsCount : undefined,
-            attention: pendingApprovalsCount > 0,
+            countTone: pendingApprovalsCount > 0 ? 'warn' as const : undefined,
           },
         ]
       : []),
@@ -453,7 +453,9 @@ export function WorkbenchPage({
                   onClick={() => { onSelectTab(tab.id) }}
                 >
                   <span>{tab.label}</span>
-                  {tab.count !== undefined && <span className="dsh_wb_tabCount">{tab.count}</span>}
+                  {tab.count !== undefined && (
+                    <span className={`dsh_wb_tabCount ${tab.countTone === 'warn' ? 'is-warn' : ''}`}>{tab.count}</span>
+                  )}
                   {tab.attention === true && <span className="dsh_wb_tabDot" aria-hidden="true" />}
                 </button>
               ))}

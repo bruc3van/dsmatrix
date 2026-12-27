@@ -92,7 +92,7 @@ function isSensitivePayloadKey(key: string): boolean {
   return SENSITIVE_FIELD_KEY_RE.test(key)
 }
 
-function redactPayloadStrings(
+export function redactPayloadStrings(
   value: unknown,
   engine: ReturnType<typeof compileDlpEngine>,
   hmacKey: Buffer,

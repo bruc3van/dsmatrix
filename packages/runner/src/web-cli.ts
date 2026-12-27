@@ -32,6 +32,7 @@ import {
   profileDir,
   type BuiltinPluginEntries,
 } from '@dsmatrix/runtime-reconciler'
+import { executeDeviceLeasedRun } from './device-executor.ts'
 import { startUserControlBridge, type UserControlBridgeHandle } from './user-control-bridge.ts'
 import type { UserSessionClient } from './user-session.ts'
 import { startAuthenticatedVncBridge, type VncBridgeHandle } from './vnc-bridge.ts'
@@ -374,6 +375,9 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
             enabled: options.personalScheduleEnabled !== false && fetched.state.schedule?.personalEnabled !== false,
             sourceDeviceId: persisted.deviceId,
           },
+          hostSessionRunner: {
+            enabled: true,
+          },
         },
       })
       buildPluginPolicySnapshot(fetched.state, dshHome, policyHmacKey)
@@ -554,103 +558,59 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
   const spawnCmd = isJsEntry ? process.execPath : dshBin
   const spawnArgs = isJsEntry ? [dshBin, ...args] : args
 
-  // Single-slot serial device-run poller for web_managed / virtual_desktop nodes.
-  let activeRunChild: ChildProcess | undefined
+  // Single-slot serial device-run poller for web_managed / virtual_desktop nodes,
+  // delegating to the unified device run executor (signedDesiredState verification,
+  // per-run isolated headless execution, lease monitoring, and Host session continuation).
+  const deviceRunRoot = join(options.dataDir, 'device-runs')
+  const deviceWorkDir = join(options.dataDir, 'remote-work')
   const executeLeasedDeviceRun = async (leased: RunnerLeasedRun): Promise<void> => {
-    const runEnv: NodeJS.ProcessEnv = {
-      ...childEnv,
-      DSMATRIX_RUN_ID: leased.runId,
-      DSH_PERMISSION_MODE: leased.permissionMode,
+    const stateSnapshot = options.session.currentState()
+    const runResult = await executeDeviceLeasedRun({
+      run: leased,
+      deviceId: stateSnapshot.deviceId,
+      serverUrl: stateSnapshot.serverUrl,
+      trustedKeys: stateSnapshot.keys,
+      deviceDshHome: dshHome,
+      runRoot: deviceRunRoot,
+      workDir: deviceWorkDir,
+      skillCacheDir: skillBlobsDir,
+      builtinPlugins: options.builtinPlugins,
+      ...(options.pluginManagerGuardPath !== undefined ? { pluginManagerGuardPath: options.pluginManagerGuardPath } : {}),
+      ...(virtualDesktop && cuaDriverMcpEntry !== undefined && cuaDriverMcpEntry !== ''
+        ? {
+            virtualDesktopCua: {
+              driverCommand: cuaDriverCommand,
+              cuaDriverMcpEntry,
+            },
+          }
+        : {}),
+      dshBin,
+      ...(virtualDesktop ? { extraEnv: { DISPLAY: displayName } } : {}),
+      signal: watchAbort.signal,
+      callbacks: {
+        heartbeat: (runId, leaseToken, body, hbSignal) => options.session.heartbeatDeviceRun(runId, leaseToken, body, hbSignal),
+        postEvents: (runId, leaseToken, body) => options.session.postDeviceRunEvents(runId, leaseToken, body),
+        complete: (runId, leaseToken, body) => options.session.completeDeviceRun(runId, leaseToken, body),
+        uploadArtifact: (runId, leaseToken, relPath, data, contentType) =>
+          options.session.uploadDeviceRunArtifact(runId, leaseToken, relPath, data, contentType),
+        fetchSkillBundle: (sha256) => options.session.fetchSkillBundle(sha256),
+        createApproval: (input) => options.session.createApproval(input),
+        getApproval: (id, waitMs, sig) => options.session.getApproval(id, waitMs, sig),
+        decideApproval: (id, input) => options.session.decideApproval(id, input),
+        uploadApprovalScreenshot: (png) => options.session.uploadApprovalScreenshot(png),
+        setVncSession: async (action) => {
+          if (action === 'start') return { ok: true, active: await startVncServices() }
+          await stopVncServices(false)
+          return { ok: true, active: vncRefCount > 0 }
+        },
+        hasHostSessionRunner: () => bridge.hasHostSessionRunner(),
+        dispatchHostRun: (req, hooks) => bridge.dispatchHostRun(req, hooks),
+      },
+    })
+    if (runResult.finalReason === 'desired_state_signature_invalid') {
+      await options.session.refreshEnrollmentKeys?.().catch(() => undefined)
+      await syncAndReconcile().catch(() => undefined)
     }
-    const runArgs = [
-      ...(isJsEntry ? [dshBin] : []),
-      '--profile', 'web',
-      '--patch', lockedOverlayPath,
-      '--json',
-      '--permission-mode', leased.permissionMode,
-      '--approval-policy', 'ask',
-      '-',
-    ]
-    const runChild = spawn(spawnCmd, runArgs, {
-      cwd: options.dataDir,
-      env: runEnv,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    })
-    activeRunChild = runChild
-    let cancelled = false
-    let timedOut = false
-    let dshSessionId: string | undefined
-    let stderrTail = ''
-    let nextSeq = 1
-    const hbTimer = setInterval(() => {
-      void options.session.heartbeatDeviceRun(leased.runId, leased.leaseToken, {
-        ...(dshSessionId !== undefined ? { dshSessionId } : {}),
-      }).then((hb) => {
-        if (hb.cancel && !cancelled) {
-          cancelled = true
-          void stopChildGracefully(runChild, 3_000)
-        }
-      }).catch(() => undefined)
-    }, 15_000)
-    hbTimer.unref()
-    const timeoutTimer = setTimeout(() => {
-      timedOut = true
-      void stopChildGracefully(runChild, 3_000)
-    }, Math.max(30, leased.timeoutSeconds) * 1000)
-    timeoutTimer.unref()
-    runChild.stdin?.end(leased.prompt, 'utf8')
-    let stdoutBuf = ''
-    runChild.stdout?.on('data', (chunk: Buffer) => {
-      stdoutBuf += chunk.toString('utf8')
-      const lines = stdoutBuf.split('\n')
-      stdoutBuf = lines.pop() ?? ''
-      for (const line of lines) {
-        const trimmed = line.trim()
-        if (trimmed === '') continue
-        let parsed: Record<string, unknown> | undefined
-        try {
-          parsed = JSON.parse(trimmed) as Record<string, unknown>
-        } catch (_nonJsonOut) {
-          // Ignore non-JSON diagnostic lines on stdout.
-        }
-        if (parsed === undefined || parsed === null || typeof parsed !== 'object') continue
-        if (typeof parsed['sessionId'] === 'string' && dshSessionId === undefined) {
-          dshSessionId = parsed['sessionId']
-        }
-        const seq = nextSeq
-        nextSeq += 1
-        void options.session.postDeviceRunEvents(leased.runId, leased.leaseToken, {
-          events: [{
-            dshSessionId: dshSessionId ?? leased.runId,
-            channel: 'ledger',
-            formatVersion: 0,
-            seq,
-            eventType: typeof parsed['type'] === 'string' ? parsed['type'] : 'stdout',
-            severity: 'info',
-            payload: parsed,
-            occurredAt: Date.now(),
-          }],
-        }).catch(() => undefined)
-      }
-    })
-    runChild.stderr?.on('data', (chunk: Buffer) => {
-      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-4000)
-    })
-    const { code, sig } = await new Promise<{ code: number | null; sig: string | null }>((resolveRun) => {
-      runChild.once('error', () => resolveRun({ code: 1, sig: null }))
-      runChild.once('exit', (exitCodeVal, signalVal) => resolveRun({ code: exitCodeVal, sig: signalVal }))
-    })
-    clearInterval(hbTimer)
-    clearTimeout(timeoutTimer)
-    if (activeRunChild === runChild) activeRunChild = undefined
-    await options.session.completeDeviceRun(leased.runId, leased.leaseToken, {
-      ...(dshSessionId !== undefined ? { dshSessionId } : {}),
-      exitCode: code,
-      exitSignal: sig,
-      timedOut,
-      cancelled,
-      ...(code !== 0 && stderrTail.trim() !== '' ? { errorSummary: stderrTail.trim() } : {}),
-    }).catch(() => undefined)
   }
 
   const deviceRunPollLoop = (async (): Promise<void> => {
@@ -722,7 +682,6 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
     })
   }).finally(async () => {
     watchAbort.abort()
-    await stopChildGracefully(activeRunChild, 3_000)
     await deviceRunPollLoop.catch(() => undefined)
     await stopVncServices(true)
     await stopChildGracefully(fluxboxChild, 2_000)

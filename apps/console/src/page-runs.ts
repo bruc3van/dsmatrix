@@ -1,9 +1,10 @@
 import {
   api, approvalKindLabel, approvalStatusMeta, errorMessage, eventChannelLabel, eventSeverityMeta, guardDownload, isApiError, runStatusMeta, triggerKindLabel, verifiedDownload,
 } from './api.ts'
+import { full } from './format.ts'
 import { t, tf } from './i18n.ts'
 import {
-  absolute, badge, busy, button, callout, confirmAction, empty, h, pageHead, panel, readOnlyBanner, relative, segmentedControl, select, table, timestamp, toast,
+  badge, busy, button, callout, confirmAction, empty, h, pageHead, panel, readOnlyBanner, segmentedControl, select, table, timeCell, timestamp, toast,
 } from './ui.ts'
 import type {
   ConsoleApprovalRecord,
@@ -37,6 +38,19 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${String(bytes)} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+function finalReasonLabel(reason: string | null): string {
+  if (reason === null || reason === '') return '—'
+  switch (reason) {
+    case 'completed': return t('正常完成')
+    case 'timed_out': return t('执行超时')
+    case 'cancelled': return t('已取消')
+    case 'admin_cancelled': return t('管理员取消')
+    case 'failed': return t('执行失败')
+    case 'device_offline': return t('设备离线')
+    default: return reason
+  }
 }
 
 export async function renderList(ctx: ConsoleContext): Promise<void> {
@@ -120,7 +134,7 @@ export async function renderList(ctx: ConsoleContext): Promise<void> {
       },
       { label: t('执行节点'), cell: (row) => row.deviceName ?? row.runnerName ?? row.device_id ?? row.target_device_id ?? '—' },
       { label: t('状态'), cell: (row) => formatRunStatusBadge(row) },
-      { label: t('开始时间'), cell: (row) => row.started_at ? relative(row.started_at) : relative(row.queued_at) },
+      { label: t('开始时间'), className: 'num', cell: (row) => timeCell(row.started_at ?? row.queued_at) },
       { label: t('耗时'), cell: (row) => h('span', { class: 'num' }, formatDuration(row.started_at, row.finished_at)) },
       {
         label: t('拦截'),
@@ -143,7 +157,12 @@ export async function renderList(ctx: ConsoleContext): Promise<void> {
       emptyState: empty({
         iconName: 'play',
         title: t('暂无运行记录'),
-        text: t('在定时任务页触发任务或等待调度器到期后，运行记录将显示在此处'),
+        text: statusFilter || jobFilter || runnerFilter
+          ? t('当前筛选条件下没有匹配的记录')
+          : t('在定时任务页触发任务或等待调度器到期后，运行记录将显示在此处'),
+        action: statusFilter || jobFilter || runnerFilter
+          ? button(t('清空筛选'), { kind: 'small', onclick: () => { location.hash = '#/runs' } })
+          : null,
       }),
     },
   )
@@ -187,7 +206,7 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
             return badge(meta.label, meta.tone)
           },
         },
-        { label: t('发生时间'), cell: (e) => absolute(e.occurred_at) },
+        { label: t('发生时间'), className: 'num', cell: (e) => timestamp(e.occurred_at) },
         { label: t('载荷'), cell: (e) => h('pre', { class: 'code run-event-payload' }, JSON.stringify(e.payload ?? {}, null, 0)) },
       ],
       currentEvents,
@@ -275,15 +294,15 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
       h('dt', {}, t('会话 ID')), h('dd', { class: 'mono' }, run.dsh_session_id ?? '—'),
       h('dt', {}, t('退出码 / 信号')), h('dd', { class: 'mono' }, `${run.exit_code ?? '—'} / ${run.exit_signal ?? '—'}`),
       h('dt', {}, t('超时 / 取消')), h('dd', {}, `${run.timedOut ? t('是') : t('否')} / ${run.cancelled ? t('是') : t('否')}`),
-      h('dt', {}, t('结束原因')), h('dd', { class: 'mono' }, run.final_reason ?? '—'),
+      h('dt', {}, t('结束原因')), h('dd', {}, finalReasonLabel(run.final_reason)),
       h('dt', {}, t('错误摘要')), h('dd', {}, isPrivateMemberRun ? t('按隐私策略隐藏') : (run.error_summary ?? '—'))),
   })
 
   const kpis = h('div', { class: 'kpis' },
-    h('div', { class: 'kpi' }, h('div', { class: 'kpi-label' }, t('输入 Token')), h('div', { class: 'kpi-value num' }, String(run.input_tokens))),
-    h('div', { class: 'kpi' }, h('div', { class: 'kpi-label' }, t('缓存读取 Token')), h('div', { class: 'kpi-value num' }, String(run.cache_read_tokens))),
-    h('div', { class: 'kpi' }, h('div', { class: 'kpi-label' }, t('输出 Token')), h('div', { class: 'kpi-value num' }, String(run.output_tokens))),
-    h('div', { class: 'kpi' }, h('div', { class: 'kpi-label' }, t('策略拦截')), h('div', { class: 'kpi-value num' }, String(run.denial_count))))
+    h('div', { class: 'kpi' }, h('div', { class: 'kpi-label' }, t('输入 Token')), h('div', { class: 'kpi-value num' }, full(run.input_tokens))),
+    h('div', { class: 'kpi' }, h('div', { class: 'kpi-label' }, t('缓存读取 Token')), h('div', { class: 'kpi-value num' }, full(run.cache_read_tokens))),
+    h('div', { class: 'kpi' }, h('div', { class: 'kpi-label' }, t('输出 Token')), h('div', { class: 'kpi-value num' }, full(run.output_tokens))),
+    h('div', { class: 'kpi' }, h('div', { class: 'kpi-label' }, t('策略拦截')), h('div', { class: 'kpi-value num' }, full(run.denial_count))))
 
   const artifactsTable = table<TaskRunArtifactRecord>(
     [

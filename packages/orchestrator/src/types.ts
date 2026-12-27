@@ -32,7 +32,13 @@ export interface WorkspaceRuntimeStatus {
   error?: string
 }
 
+export interface OrchestratorDriverCapabilities {
+  readonly driver: OrchestratorDriverName
+  readonly diskQuotaEnforced: boolean
+}
+
 export interface ContainerRuntimeDriver {
+  readonly capabilities?: OrchestratorDriverCapabilities
   ensure(req: EnsureWorkspaceRequest, signal?: AbortSignal): Promise<WorkspaceRuntimeStatus>
   stop(workspaceId: string): Promise<WorkspaceRuntimeStatus>
   remove(workspaceId: string, options?: { removeVolume?: boolean; volumeRef?: string }): Promise<void>

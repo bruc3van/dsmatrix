@@ -13,6 +13,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./user-control-bridge": "./src/user-control-bridge.ts",
+    "./device-executor": "./src/device-executor.ts",
+    "./lease-guard": "./src/lease-guard.ts",
     "./package.json": "./package.json"
   },
   "dependencies": {

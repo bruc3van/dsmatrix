@@ -2,7 +2,7 @@ import { api, errorMessage } from './api.ts'
 import { t, tf } from './i18n.ts'
 import { assignTargetProfilesDialog } from './page-profiles.ts'
 import {
-  badge, busy, button, callout, confirmAction, empty, field, h, openDialog, pageHead, panel, readOnlyBanner, relative, select, setFieldError, table, toast,
+  badge, busy, button, callout, confirmAction, empty, field, h, openDialog, pageHead, panel, readOnlyBanner, select, setFieldError, table, timeCell, toast,
 } from './ui.ts'
 import type { ConsoleContext, ConsoleUserRecord, DepartmentRecord, ServiceAccountRecord } from './types.ts'
 
@@ -71,20 +71,26 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     const ownerOptions = buildOwnerOptions(existing?.owner_user_id ?? null, existing?.ownerName ?? null)
     const noActiveHumans = activeHumans.length === 0
 
+    const nameErr = h('div', { class: 'error', role: 'alert' })
+    const ownerErr = h('div', { class: 'error', role: 'alert' })
+    const attrsErr = h('div', { class: 'error', role: 'alert' })
     const nameInput = h('input', {
       type: 'text',
       value: initialName,
       placeholder: t('例如：财务报表机器人'),
       'data-modal-autofocus': '',
+      oninput: () => { setFieldError(nameInput, nameErr, '') },
     })
     const attrsInput = h('textarea', {
       rows: '3',
       value: initialAttrsText,
       placeholder: t('每行一条 key=value，例如 cost_center=FIN-01'),
+      oninput: () => { setFieldError(attrsInput, attrsErr, '') },
     })
-    const nameErr = h('div', { class: 'error', role: 'alert' })
-    const ownerErr = h('div', { class: 'error', role: 'alert' })
-    const attrsErr = h('div', { class: 'error', role: 'alert' })
+    const ownerSelect = select(ownerOptions, ownerId, (val) => {
+      ownerId = val
+      setFieldError(ownerSelect, ownerErr, '')
+    }, t('自然人责任人'))
 
     void openDialog({
       title: isCreate ? t('新建服务账号') : t('编辑服务账号'),
@@ -99,7 +105,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           field(t('账号名称'), nameInput, t('服务账号仅用于自动化任务执行，无法登录客户端或控制台'), nameErr),
           field(
             t('自然人责任人'),
-            select(ownerOptions, ownerId, (val) => { ownerId = val }, t('自然人责任人')),
+            ownerSelect,
             t('责任人离职或停用后，该服务账号及关联定时任务将自动暂停'),
             ownerErr,
           ),
@@ -113,11 +119,12 @@ export async function render(ctx: ConsoleContext): Promise<void> {
             disabled: noActiveHumans,
             onclick: (ev) => {
               const nameVal = nameInput.value.trim()
-              if (setFieldError(nameInput, nameErr, nameVal === '' ? t('请输入服务账号名称') : '')) return
-              if (setFieldError(null, ownerErr, (!ownerId || !activeHumanIds.has(ownerId)) ? t('请选择在职自然人责任人') : '')) return
+              if (setFieldError(nameInput, nameErr, nameVal === '' ? t('请输入服务账号名称') : '')) { nameInput.focus(); return }
+              if (setFieldError(ownerSelect, ownerErr, (!ownerId || !activeHumanIds.has(ownerId)) ? t('请选择在职自然人责任人') : '')) { ownerSelect.focus(); return }
               const parsedAttrs = parseAttributesLines(attrsInput.value)
               if (!parsedAttrs.ok) {
                 setFieldError(attrsInput, attrsErr, parsedAttrs.message)
+                attrsInput.focus()
                 return
               }
               setFieldError(attrsInput, attrsErr, '')
@@ -156,6 +163,11 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     const noActiveHumans = activeHumans.length === 0
     const ownerOptions = buildOwnerOptions(account.owner_user_id, account.ownerName ?? null)
     const ownerErr = h('div', { class: 'error', role: 'alert' })
+    const transferSelect = select(ownerOptions, nextOwnerId, (val) => {
+      nextOwnerId = val
+      setFieldError(transferSelect, ownerErr, '')
+    }, t('新责任人'))
+    transferSelect.setAttribute('data-modal-autofocus', '')
 
     void openDialog({
       title: t('移交服务账号责任人'),
@@ -165,7 +177,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         body: [
           noActiveHumans ? callout('warn', t('暂无在职自然人成员，请先在成员管理创建或启用成员')) : null,
           h('p', {}, tf('将「{name}」移交给新的在职自然人责任人。', { name: account.name })),
-          field(t('新责任人'), select(ownerOptions, nextOwnerId, (val) => { nextOwnerId = val }, t('新责任人')), null, ownerErr),
+          field(t('新责任人'), transferSelect, null, ownerErr),
         ].filter(Boolean),
         actions: [
           button(t('取消'), { onclick: () => close() }),
@@ -173,7 +185,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
             kind: 'primary',
             disabled: noActiveHumans,
             onclick: (ev) => {
-              if (setFieldError(null, ownerErr, (!nextOwnerId || !activeHumanIds.has(nextOwnerId)) ? t('请选择在职自然人责任人') : '')) return
+              if (setFieldError(transferSelect, ownerErr, (!nextOwnerId || !activeHumanIds.has(nextOwnerId)) ? t('请选择在职自然人责任人') : '')) { transferSelect.focus(); return }
               const btn = ev.currentTarget as HTMLButtonElement
               void busy(btn, async () => {
                 await api('POST', `/admin/api/service-accounts/${encodeURIComponent(account.id)}/transfer`, { ownerUserId: nextOwnerId })
@@ -225,7 +237,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         label: t('状态'),
         cell: (row) => row.status === 'active' ? badge(t('启用中'), 'ok') : badge(t('已停用'), 'plain'),
       },
-      { label: t('创建时间'), cell: (row) => relative(row.created_at) },
+      { label: t('创建时间'), className: 'num', cell: (row) => timeCell(row.created_at) },
       {
         label: t('操作'),
         className: 'right',

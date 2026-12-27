@@ -394,6 +394,7 @@ export interface ScheduledJobRecord {
   archiveKbSpaceName?: string | null
   archive_kb_prefix: string | null
   target_device_id?: string | null
+  targetDeviceOwnerMismatch?: boolean
   notify_policy?: 'on_failure' | 'always'
   promptPrivate?: boolean
   enabled: boolean
@@ -428,6 +429,8 @@ export interface WebWorkspaceListResponse {
   workspaces: WebWorkspaceConsoleRecord[]
   orchestratorConfigured: boolean
   virtualDesktopConfigured?: boolean
+  orchestratorDriver?: 'docker' | 'kubernetes' | null
+  diskQuotaEnforced?: boolean | null
 }
 
 export interface TaskRunRecord {

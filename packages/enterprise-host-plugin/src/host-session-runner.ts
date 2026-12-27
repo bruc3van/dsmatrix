@@ -1,0 +1,614 @@
+/**
+ * `hostSessionRunner` sub-module for `@dsmatrix/plugin-enterprise-host`.
+ * Connects to the parent process's authenticated `UserControlBridge` over SSE
+ * (`GET /host-runs/stream`) and drives existing interactive Host sessions
+ * (preset-backed or live) in-place via duck-typed `ctx.sessionController`,
+ * preserving the session's preset, workspace, open UI tab, and native CUA.
+ * Zero static imports of `@deepseek-ai/*`, `zod`, or `electron`.
+ */
+
+import { randomBytes } from 'node:crypto'
+import http from 'node:http'
+import https from 'node:https'
+import { buildEffectiveDlpRules, compileDlpEngine } from '@dsmatrix/security-policy/dlp'
+import { redactPayloadStrings } from './telemetry.ts'
+import type {
+  EnterpriseHostSessionRunnerConfig,
+  HostContextLike,
+  PermissionPresetsLike,
+  SessionControllerLike,
+  SessionEventLike,
+  SessionLike,
+  SessionTelemetryRecordLike,
+} from './types.ts'
+
+export interface HostSessionRunnerHandle {
+  cleanup(): Promise<void>
+}
+
+interface HostRunExecuteMessage {
+  type: 'execute'
+  runId: string
+  dshSessionId: string
+  prompt: string
+  permissionMode?: string
+}
+
+interface HostRunCancelMessage {
+  type: 'cancel'
+  runId: string
+}
+
+type HostRunStreamMessage = HostRunExecuteMessage | HostRunCancelMessage
+
+const MAX_SSE_BUFFER_BYTES = 1024 * 1024
+const MAX_EVENT_PAYLOAD_BYTES = 60 * 1024
+const RECONNECT_MIN_MS = 1_000
+const RECONNECT_MAX_MS = 15_000
+
+const DEFAULT_DLP_ENGINE = compileDlpEngine(buildEffectiveDlpRules({ enabled: true, action: 'redact' }))
+const DEFAULT_DLP_HMAC_KEY = randomBytes(32)
+
+function safeGet<T>(ctx: HostContextLike, key: string): T | undefined {
+  if (typeof ctx.get === 'function') {
+    const val = ctx.get(key)
+    if (val !== undefined) return val as T
+  }
+  return Reflect.get(ctx, key) as T | undefined
+}
+
+function clampEventPayload(payload: unknown): Record<string, unknown> {
+  const obj = payload !== null && typeof payload === 'object' && !Array.isArray(payload)
+    ? payload as Record<string, unknown>
+    : { value: payload ?? null }
+  const serialized = JSON.stringify(obj)
+  if (Buffer.byteLength(serialized, 'utf8') <= MAX_EVENT_PAYLOAD_BYTES) {
+    return obj
+  }
+  return {
+    truncated: true,
+    originalBytes: Buffer.byteLength(serialized, 'utf8'),
+    preview: serialized.slice(0, 8_192),
+  }
+}
+
+function postToBridge(
+  endpoint: string,
+  token: string,
+  path: string,
+  body: unknown,
+): Promise<void> {
+  const payload = Buffer.from(JSON.stringify(body), 'utf8')
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${token}`,
+    'content-type': 'application/json',
+    'content-length': String(payload.byteLength),
+  }
+  const isHttp = endpoint.startsWith('http://') || endpoint.startsWith('https://')
+  const isHttps = endpoint.startsWith('https://')
+  return new Promise((resolvePost, rejectPost) => {
+    const reqOpts: http.RequestOptions = isHttp
+      ? (() => {
+          const target = new URL(path, endpoint)
+          return {
+            protocol: target.protocol,
+            hostname: target.hostname,
+            port: target.port,
+            path: target.pathname + target.search,
+            method: 'POST',
+            headers,
+            timeout: 15_000,
+          }
+        })()
+      : {
+          socketPath: endpoint,
+          path,
+          method: 'POST',
+          headers,
+          timeout: 15_000,
+        }
+    const requester = isHttps ? https.request : http.request
+    const req = requester(reqOpts, (res) => {
+      const status = res.statusCode ?? 0
+      const chunks: Buffer[] = []
+      let bytes = 0
+      res.on('data', (chunk: Buffer) => {
+        if (bytes < 1024) {
+          chunks.push(chunk)
+          bytes += chunk.byteLength
+        }
+      })
+      res.once('error', rejectPost)
+      res.once('end', () => {
+        if (status >= 200 && status < 300) {
+          resolvePost()
+        } else {
+          const detail = Buffer.concat(chunks).toString('utf8').slice(0, 200)
+          rejectPost(new Error(`bridge_post_failed:${String(status)}:${detail}`))
+        }
+      })
+    })
+    req.once('timeout', () => req.destroy(new Error('bridge_post_timeout')))
+    req.once('error', rejectPost)
+    req.end(payload)
+  })
+}
+
+export function attachHostSessionRunnerModule(
+  ctx: HostContextLike,
+  config: EnterpriseHostSessionRunnerConfig,
+): HostSessionRunnerHandle {
+  if (config.enabled === false) {
+    return { cleanup: async () => undefined }
+  }
+  const bridgeSocket = config.bridgeSocket?.trim() || process.env['DSH_PRO_CONTROL_BRIDGE_SOCKET']?.trim() || ''
+  const bridgeToken = config.bridgeToken?.trim() || process.env['DSH_PRO_CONTROL_BRIDGE_TOKEN']?.trim() || ''
+  if (bridgeSocket === '' || bridgeToken === '') {
+    return { cleanup: async () => undefined }
+  }
+
+  let closed = false
+  let authFailed = false
+  let activeSseReq: http.ClientRequest | undefined
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+  let reconnectDelayMs = RECONNECT_MIN_MS
+  const activeRunControllers = new Map<string, { abort: AbortController; sessionId: string; requestId: string; queued: boolean }>()
+  const sessionQueues = new Map<string, Promise<void>>()
+  const seenRunIds = new Set<string>()
+  let disposeInject: (() => void) | undefined
+
+  const recordAndSanitizeEvent = (
+    dshSessionId: string,
+    eventType: string,
+    seq: number,
+    formatVersion: number,
+    occurredAt: number,
+    rawData: unknown,
+  ): {
+    dshSessionId: string
+    channel: 'ledger' | 'ops'
+    formatVersion: number
+    seq: number
+    eventType: string
+    severity: 'info' | 'warn' | 'error'
+    payload: Record<string, unknown>
+    occurredAt: number
+  } | null => {
+    const wireRecord: SessionTelemetryRecordLike = {
+      sourceEvent: {
+        sessionId: dshSessionId,
+        envelope: {
+          type: eventType,
+          seq,
+          time: occurredAt,
+          data: rawData,
+        },
+      },
+      channel: 'ledger',
+      time: occurredAt,
+      severity: eventType === 'error' || eventType === 'agent/error' ? 'error' : 'info',
+      attributes: {
+        'session.id': dshSessionId,
+        'session.format_version': formatVersion,
+        'event.type': eventType,
+        'event.seq': seq,
+      },
+      body: (rawData !== null && typeof rawData === 'object' && !Array.isArray(rawData))
+        ? rawData as Record<string, unknown>
+        : { value: rawData ?? null },
+    }
+    let transformed: unknown = wireRecord
+    if (typeof ctx.waterfall === 'function') {
+      try {
+        transformed = ctx.waterfall('session-telemetry/record', wireRecord, () => wireRecord)
+      } catch (_waterfallErr) {
+        // Fail-closed: drop event if any telemetry redaction hook throws.
+        return null
+      }
+    }
+    if (transformed === null || typeof transformed !== 'object') return null
+    const candidate = transformed as Partial<SessionTelemetryRecordLike>
+    const sanitized = redactPayloadStrings(candidate.body ?? wireRecord.body, DEFAULT_DLP_ENGINE, DEFAULT_DLP_HMAC_KEY, true, [])
+    const channel: 'ledger' | 'ops' = candidate.channel === 'ops' ? 'ops' : 'ledger'
+    const severity: 'info' | 'warn' | 'error' = candidate.severity === 'warn' || candidate.severity === 'error'
+      ? candidate.severity
+      : wireRecord.severity
+    const time = typeof candidate.time === 'number' && Number.isFinite(candidate.time) ? Math.floor(candidate.time) : occurredAt
+    return {
+      dshSessionId,
+      channel,
+      formatVersion: channel === 'ops' ? 0 : formatVersion,
+      seq: Math.max(channel === 'ops' ? 1 : 0, seq),
+      eventType,
+      severity,
+      payload: clampEventPayload(sanitized),
+      occurredAt: time,
+    }
+  }
+
+  const executeRun = async (msg: HostRunExecuteMessage): Promise<void> => {
+    const requestId = `dsm-run-${msg.runId}`
+    const runAc = new AbortController()
+    const runEntry = { abort: runAc, sessionId: msg.dshSessionId, requestId, queued: true }
+    activeRunControllers.set(msg.runId, runEntry)
+    let cancelled = false
+    let finalReason: string | undefined
+    let errorSummary: string | undefined
+    let exitCode = 1
+    let fallbackSeq = 1
+    let disposeEvents: (() => void) | undefined
+    let disposeErrors: (() => void) | undefined
+    let prevPreset: string | undefined
+    let presetsService: PermissionPresetsLike | undefined
+    let presetSession: SessionLike | undefined
+    let presetChanged = false
+    let eventChain: Promise<void> = Promise.resolve()
+    let turnEndReason: { kind?: string; error?: { code?: string; message?: string } } | undefined
+    let unrecoveredError: unknown
+
+    const markAbortedOutcome = (): void => {
+      if (closed) {
+        cancelled = false
+        finalReason = 'host_runner_disconnected'
+        errorSummary = 'host session runner disconnected'
+        exitCode = 1
+      } else {
+        cancelled = true
+        finalReason = 'cancelled'
+        exitCode = 1
+      }
+    }
+
+    try {
+      const controller = safeGet<SessionControllerLike>(ctx, 'sessionController')
+      if (controller === undefined || typeof controller.resolveAgent !== 'function' || typeof controller.prompt !== 'function') {
+        throw new Error('sessionController service is unavailable in host')
+      }
+      const resolved = await controller.resolveAgent(msg.dshSessionId)
+      if ('error' in resolved) {
+        throw resolved.error
+      }
+      const agent = resolved.agent
+      if (msg.permissionMode !== undefined && msg.permissionMode !== '') {
+        const presets = safeGet<PermissionPresetsLike>(ctx, 'permissionPresets')
+        if (presets === undefined || typeof presets.set !== 'function') {
+          throw new Error('permissionPresets service is unavailable in host')
+        }
+        presetsService = presets
+        presetSession = agent.session
+        prevPreset = typeof presets.get === 'function' ? presets.get(agent.session) : undefined
+        presets.set(agent.session, msg.permissionMode)
+        presetChanged = true
+      }
+
+      const firstSeq = typeof agent.session.seq === 'number' && Number.isSafeInteger(agent.session.seq)
+        ? agent.session.seq
+        : 0
+
+      if (typeof ctx.on === 'function') {
+        disposeErrors = ctx.on('agent/error', (payloadArg: unknown) => {
+          const payload = payloadArg as { agent?: unknown; error?: unknown } | undefined
+          if (payload?.agent === agent) {
+            unrecoveredError = payload.error
+          }
+        })
+        disposeEvents = ctx.on('session/event', (sessionArg: unknown, eventArg: unknown) => {
+          const session = sessionArg as SessionLike | undefined
+          const ev = eventArg as SessionEventLike | undefined
+          if (session?.id !== msg.dshSessionId || ev === undefined) return
+          const hasSeq = typeof ev.seq === 'number' && Number.isSafeInteger(ev.seq)
+          if (hasSeq && (ev.seq as number) < firstSeq) return
+          const eventType = typeof ev.type === 'string' ? ev.type : 'event'
+          const currentSeq = hasSeq ? ev.seq as number : fallbackSeq++
+          if (eventType === 'user/message' || eventType === 'turn/start') {
+            runEntry.queued = false
+          }
+          if (eventType === 'turn/end') {
+            unrecoveredError = undefined
+            const dataObj = ev.data !== null && typeof ev.data === 'object' ? ev.data as { reason?: { kind?: string; error?: { code?: string; message?: string } } } : undefined
+            if (dataObj?.reason !== undefined) {
+              turnEndReason = dataObj.reason
+            }
+          }
+          const formatVersion = typeof session.header?.version === 'number' ? session.header.version : 0
+          const sanitizedEvent = recordAndSanitizeEvent(
+            msg.dshSessionId,
+            eventType,
+            currentSeq,
+            formatVersion,
+            typeof ev.time === 'number' ? ev.time : Date.now(),
+            ev.data,
+          )
+          if (sanitizedEvent === null) return
+          eventChain = eventChain
+            .then(() => postToBridge(bridgeSocket, bridgeToken, `/host-runs/${encodeURIComponent(msg.runId)}/events`, {
+              events: [sanitizedEvent],
+            }))
+            .catch(() => undefined)
+        })
+      }
+
+      if (runAc.signal.aborted) {
+        markAbortedOutcome()
+      } else {
+        await controller.prompt({
+          sessionId: msg.dshSessionId,
+          requestId,
+          content: [{ type: 'text', text: msg.prompt }],
+          mode: 'queue',
+        }, runAc.signal)
+
+        const waitIdleWithAbort = (): Promise<void> => new Promise<void>((resolveWait) => {
+          if (runAc.signal.aborted) {
+            resolveWait()
+            return
+          }
+          const onAbort = (): void => { resolveWait() }
+          runAc.signal.addEventListener('abort', onAbort, { once: true })
+          void agent.whenIdle().then(
+            () => {
+              runAc.signal.removeEventListener('abort', onAbort)
+              resolveWait()
+            },
+            () => {
+              runAc.signal.removeEventListener('abort', onAbort)
+              resolveWait()
+            },
+          )
+        })
+
+        const subagents = safeGet<{ waitForTreeWork?: (target: unknown) => Promise<boolean> }>(ctx, 'subagents')
+        while (true) {
+          await waitIdleWithAbort()
+          if (runAc.signal.aborted) break
+          const idleSeq = agent.session.seq
+          const hasChildWork = typeof subagents?.waitForTreeWork === 'function'
+            ? await subagents.waitForTreeWork(agent)
+            : false
+          if (runAc.signal.aborted) break
+          if (!hasChildWork && (agent.status === undefined || agent.status === 'idle') && agent.session.seq === idleSeq) {
+            break
+          }
+        }
+
+        if (runAc.signal.aborted) {
+          markAbortedOutcome()
+        } else if (unrecoveredError !== undefined) {
+          exitCode = 1
+          finalReason = 'host_session_error'
+          errorSummary = unrecoveredError instanceof Error ? unrecoveredError.message : String(unrecoveredError)
+        } else if (turnEndReason?.kind === 'error') {
+          exitCode = 1
+          finalReason = 'host_session_error'
+          errorSummary = [turnEndReason.error?.code, turnEndReason.error?.message].filter(Boolean).join(': ') || 'turn_error'
+        } else if (turnEndReason?.kind === 'cancelled') {
+          cancelled = true
+          finalReason = 'cancelled'
+          exitCode = 1
+        } else if (turnEndReason === undefined || turnEndReason.kind === 'completed') {
+          exitCode = 0
+          finalReason = 'completed'
+        } else {
+          exitCode = 1
+          finalReason = turnEndReason.kind
+        }
+      }
+    } catch (err) {
+      if (runAc.signal.aborted) {
+        markAbortedOutcome()
+      } else {
+        exitCode = 1
+        finalReason = 'host_session_error'
+        errorSummary = err instanceof Error ? err.message : String(err)
+      }
+    } finally {
+      disposeErrors?.()
+      disposeEvents?.()
+      if (presetChanged && presetsService !== undefined && presetSession !== undefined && prevPreset !== undefined) {
+        try {
+          presetsService.set(presetSession, prevPreset)
+        } catch (_restoreErr) {
+          // Best-effort restore of previous interactive session preset.
+        }
+      }
+      activeRunControllers.delete(msg.runId)
+      await eventChain
+      await postToBridge(bridgeSocket, bridgeToken, `/host-runs/${encodeURIComponent(msg.runId)}/complete`, {
+        dshSessionId: msg.dshSessionId,
+        exitCode,
+        cancelled,
+        ...(finalReason !== undefined ? { finalReason } : {}),
+        ...(errorSummary !== undefined ? { errorSummary } : {}),
+      }).catch(() => undefined)
+    }
+  }
+
+  const enqueueRun = (msg: HostRunExecuteMessage): void => {
+    if (seenRunIds.has(msg.runId)) return
+    seenRunIds.add(msg.runId)
+    if (seenRunIds.size > 1_000) {
+      const oldest = seenRunIds.values().next().value
+      if (typeof oldest === 'string') seenRunIds.delete(oldest)
+    }
+    const prev = sessionQueues.get(msg.dshSessionId) ?? Promise.resolve()
+    const next = prev.then(() => executeRun(msg)).catch(() => undefined)
+    sessionQueues.set(msg.dshSessionId, next)
+    void next.finally(() => {
+      if (sessionQueues.get(msg.dshSessionId) === next) {
+        sessionQueues.delete(msg.dshSessionId)
+      }
+    })
+  }
+
+  const handleMessage = (rawLine: string): void => {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(rawLine)
+    } catch (_malformedSse) {
+      // Ignore malformed SSE payload frames.
+      return
+    }
+    if (parsed === null || typeof parsed !== 'object') return
+    const msg = parsed as Partial<HostRunStreamMessage>
+    if (msg.type === 'execute' && typeof msg.runId === 'string' && typeof msg.dshSessionId === 'string' && typeof msg.prompt === 'string') {
+      enqueueRun({
+        type: 'execute',
+        runId: msg.runId,
+        dshSessionId: msg.dshSessionId,
+        prompt: msg.prompt,
+        ...(typeof msg.permissionMode === 'string' ? { permissionMode: msg.permissionMode } : {}),
+      })
+    } else if (msg.type === 'cancel' && typeof msg.runId === 'string') {
+      const running = activeRunControllers.get(msg.runId)
+      if (running !== undefined) {
+        running.abort.abort()
+        const controller = safeGet<SessionControllerLike>(ctx, 'sessionController')
+        if (running.queued && typeof controller?.updateQueue === 'function') {
+          void controller.updateQueue({
+            sessionId: running.sessionId,
+            itemId: running.requestId,
+            action: 'remove',
+          }).catch(() => undefined)
+        }
+        if (controller !== undefined && typeof controller.cancel === 'function') {
+          try {
+            controller.cancel({ sessionId: running.sessionId })
+          } catch (_cancelErr) {
+            // Best-effort cancellation when session is already idle.
+          }
+        }
+      }
+    }
+  }
+
+  const scheduleReconnect = (): void => {
+    if (closed || authFailed || reconnectTimer !== undefined) return
+    const delay = reconnectDelayMs
+    reconnectDelayMs = Math.min(RECONNECT_MAX_MS, reconnectDelayMs * 2)
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = undefined
+      if (!closed && !authFailed) connectSse()
+    }, delay)
+    reconnectTimer.unref?.()
+  }
+
+  const connectSse = (): void => {
+    if (closed || authFailed) return
+    if (activeSseReq !== undefined) {
+      activeSseReq.destroy()
+      activeSseReq = undefined
+    }
+    const isHttp = bridgeSocket.startsWith('http://') || bridgeSocket.startsWith('https://')
+    const isHttps = bridgeSocket.startsWith('https://')
+    const headers: Record<string, string> = {
+      authorization: `Bearer ${bridgeToken}`,
+      accept: 'text/event-stream',
+    }
+    const reqOpts: http.RequestOptions = isHttp
+      ? (() => {
+          const target = new URL('/host-runs/stream', bridgeSocket)
+          return {
+            protocol: target.protocol,
+            hostname: target.hostname,
+            port: target.port,
+            path: target.pathname + target.search,
+            method: 'GET',
+            headers,
+          }
+        })()
+      : {
+          socketPath: bridgeSocket,
+          path: '/host-runs/stream',
+          method: 'GET',
+          headers,
+        }
+    const requester = isHttps ? https.request : http.request
+    const req = requester(reqOpts, (res) => {
+      if (res.statusCode === 401 || res.statusCode === 403) {
+        authFailed = true
+        res.resume()
+        return
+      }
+      if (res.statusCode !== 200) {
+        res.resume()
+        scheduleReconnect()
+        return
+      }
+      reconnectDelayMs = RECONNECT_MIN_MS
+      res.setEncoding('utf8')
+      let buf = ''
+      res.on('data', (chunk: string) => {
+        buf += chunk
+        if (buf.length > MAX_SSE_BUFFER_BYTES) {
+          buf = ''
+          req.destroy()
+          scheduleReconnect()
+          return
+        }
+        let idx = buf.indexOf('\n')
+        while (idx >= 0) {
+          const line = buf.slice(0, idx).trim()
+          buf = buf.slice(idx + 1)
+          if (line.startsWith('data:')) {
+            const data = line.slice(5).trim()
+            if (data !== '') handleMessage(data)
+          }
+          idx = buf.indexOf('\n')
+        }
+      })
+      res.once('end', () => scheduleReconnect())
+      res.once('close', () => scheduleReconnect())
+      res.once('error', () => scheduleReconnect())
+    })
+    req.once('error', () => scheduleReconnect())
+    activeSseReq = req
+    req.end()
+  }
+
+  const injectFn = (ctx as { inject?: (deps: string[], cb: () => void) => (() => void) | void }).inject
+  if (typeof injectFn === 'function') {
+    const maybeDispose = injectFn.call(ctx, ['sessionController'], () => {
+      if (!closed) connectSse()
+    })
+    if (typeof maybeDispose === 'function') disposeInject = maybeDispose
+  } else {
+    connectSse()
+  }
+
+  return {
+    cleanup: async () => {
+      closed = true
+      disposeInject?.()
+      disposeInject = undefined
+      if (reconnectTimer !== undefined) {
+        clearTimeout(reconnectTimer)
+        reconnectTimer = undefined
+      }
+      activeSseReq?.destroy()
+      activeSseReq = undefined
+      const controller = safeGet<SessionControllerLike>(ctx, 'sessionController')
+      for (const entry of activeRunControllers.values()) {
+        entry.abort.abort()
+        if (controller !== undefined && typeof controller.cancel === 'function') {
+          try {
+            controller.cancel({ sessionId: entry.sessionId })
+          } catch (_cancelErr) {
+            // Ignore cancel failure during teardown.
+          }
+        }
+      }
+      activeRunControllers.clear()
+      if (sessionQueues.size > 0) {
+        let drainTimer: ReturnType<typeof setTimeout> | undefined
+        await Promise.race([
+          Promise.allSettled([...sessionQueues.values()]),
+          new Promise<void>((resolveDrain) => {
+            drainTimer = setTimeout(resolveDrain, 2_000)
+            drainTimer.unref?.()
+          }),
+        ])
+        if (drainTimer !== undefined) clearTimeout(drainTimer)
+      }
+    },
+  }
+}

@@ -102,6 +102,20 @@ function formatEndpoint(host: string, port: number): string {
   return `http://${needsBrackets ? `[${host}]` : host}:${String(port)}`
 }
 
+function extractPodReadiness(pod: Record<string, unknown>): 'ready' | 'not_ready' | 'unknown' {
+  const statusObj = pod['status'] !== null && typeof pod['status'] === 'object'
+    ? pod['status'] as Record<string, unknown>
+    : {}
+  const conditions = statusObj['conditions']
+  if (!Array.isArray(conditions)) return 'unknown'
+  for (const cond of conditions) {
+    if (cond !== null && typeof cond === 'object' && (cond as Record<string, unknown>)['type'] === 'Ready') {
+      return (cond as Record<string, unknown>)['status'] === 'True' ? 'ready' : 'not_ready'
+    }
+  }
+  return 'unknown'
+}
+
 function extractPodEndpoints(
   pod: Record<string, unknown>,
   containerPort: number,
@@ -120,7 +134,11 @@ function extractPodEndpoints(
   const rawVncPort = typeof annotations[VNC_PORT_ANNOTATION] === 'string' ? annotations[VNC_PORT_ANNOTATION].trim() : ''
   const vncPort = /^\d+$/u.test(rawVncPort) ? Number(rawVncPort) : undefined
 
+  const readiness = extractPodReadiness(pod)
   if (phase === 'Running' && podIp !== '') {
+    if (readiness === 'not_ready') {
+      return { status: 'starting' }
+    }
     return {
       status: 'running',
       internalEndpoint: formatEndpoint(podIp, containerPort),
@@ -278,7 +296,16 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
     }
   }
 
-  const waitForPodRunning = async (podName: string, signal?: AbortSignal): Promise<Record<string, unknown>> => {
+  const hasReadinessProbe = (pod: Record<string, unknown>): boolean => {
+    const spec = pod['spec'] !== null && typeof pod['spec'] === 'object'
+      ? pod['spec'] as Record<string, unknown>
+      : {}
+    const containers = spec['containers']
+    if (!Array.isArray(containers)) return false
+    return containers.some((c) => c !== null && typeof c === 'object' && (c as Record<string, unknown>)['readinessProbe'] !== undefined)
+  }
+
+  const waitForPodRunning = async (podName: string, signal?: AbortSignal): Promise<{ pod: Record<string, unknown>; kubeletReady: boolean }> => {
     const deadline = Date.now() + readyTimeoutMs
     while (Date.now() < deadline) {
       if (signal?.aborted) throw new Error('workspace_ensure_aborted')
@@ -287,12 +314,19 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
         throw new Error(`Kubernetes Pod inspect failed (${String(res.status)}): ${res.body}`)
       }
       const pod = parseJsonObject(res.body)
-      const info = extractPodEndpoints(pod, containerPort)
-      if (info.status === 'running' && info.internalEndpoint !== undefined) {
-        return pod
+      const statusObj = pod['status'] !== null && typeof pod['status'] === 'object'
+        ? pod['status'] as Record<string, unknown>
+        : {}
+      const phase = typeof statusObj['phase'] === 'string' ? statusObj['phase'] : ''
+      const podIp = typeof statusObj['podIP'] === 'string' ? statusObj['podIP'].trim() : ''
+      if (phase === 'Running' && podIp !== '') {
+        const readiness = extractPodReadiness(pod)
+        if (readiness === 'ready') return { pod, kubeletReady: true }
+        if (readiness === 'unknown' && !hasReadinessProbe(pod)) return { pod, kubeletReady: false }
       }
-      if (info.status === 'error') {
-        throw new Error(`workspace_pod_failed:${info.error ?? 'unknown'}`)
+      if (phase === 'Failed') {
+        const message = typeof statusObj['message'] === 'string' ? statusObj['message'] : 'pod_failed'
+        throw new Error(`workspace_pod_failed:${message}`)
       }
       await new Promise((r) => setTimeout(r, 250))
     }
@@ -307,16 +341,28 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
     const cpuMillis = Math.max(100, Math.round(req.cpus * 1000))
     const memMi = Math.max(128, Math.ceil(req.memoryLimitBytes / (1024 * 1024)))
 
-    const envVars: Array<{ name: string; value: string }> = [
-      { name: 'DSMATRIX_MANAGED_WEB', value: '1' },
-      { name: 'DSMATRIX_WEB_PORT', value: String(containerPort) },
-      { name: 'DSMATRIX_WEB_PUBLIC_URL', value: req.publicUrl },
-      { name: 'DSMATRIX_WEB_TRUSTED_HOST', value: req.trustedHost },
-      { name: 'DSMATRIX_WEB_DATA_DIR', value: '/data/workspace' },
-    ]
-    for (const [name, value] of buildAllowlistedEnvList(req.env)) {
+    const fixedEnvNames = new Set([
+      'DSMATRIX_WORKSPACE_ID',
+      'DSMATRIX_PUBLIC_URL',
+      'DSMATRIX_TRUSTED_HOST',
+      'DSMATRIX_WEB_PORT',
+      'DSMATRIX_WEB_DATA_DIR',
+      'DSH_TELEMETRY_DISABLED',
+    ])
+    const envVars: Array<{ name: string; value: string }> = []
+    for (const [name, value] of buildAllowlistedEnvList(req.env, fixedEnvNames)) {
       envVars.push({ name, value })
     }
+    // Fixed driver-controlled variables appended last so callers cannot override them
+    // and env names match packages/runner/src/cli.ts + docker-driver.ts verbatim.
+    envVars.push(
+      { name: 'DSMATRIX_WORKSPACE_ID', value: req.workspaceId },
+      { name: 'DSMATRIX_PUBLIC_URL', value: req.publicUrl },
+      { name: 'DSMATRIX_TRUSTED_HOST', value: req.trustedHost },
+      { name: 'DSMATRIX_WEB_PORT', value: String(containerPort) },
+      { name: 'DSMATRIX_WEB_DATA_DIR', value: '/data/workspace' },
+      { name: 'DSH_TELEMETRY_DISABLED', value: '1' },
+    )
 
     const ports: Array<{ name: string; containerPort: number; protocol: 'TCP' }> = [
       { name: 'web', containerPort, protocol: 'TCP' },
@@ -371,6 +417,13 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
             imagePullPolicy: 'IfNotPresent',
             env: envVars,
             ports,
+            readinessProbe: {
+              tcpSocket: { port: containerPort },
+              initialDelaySeconds: 1,
+              periodSeconds: 2,
+              timeoutSeconds: 2,
+              failureThreshold: 30,
+            },
             resources: {
               requests: {
                 cpu: `${String(Math.min(cpuMillis, 500))}m`,
@@ -394,6 +447,10 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
   }
 
   return {
+    capabilities: {
+      driver: 'kubernetes',
+      diskQuotaEnforced: true,
+    },
     async ensure(req: EnsureWorkspaceRequest, signal?: AbortSignal): Promise<WorkspaceRuntimeStatus> {
       if (!WORKSPACE_ID_RE.test(req.workspaceId)) {
         throw new Error(`Invalid workspaceId: ${req.workspaceId}`)
@@ -435,12 +492,26 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
         }
       }
 
-      const runningPod = await waitForPodRunning(podName, signal)
-      const endpoints = extractPodEndpoints(runningPod, containerPort)
-      if (endpoints.internalEndpoint === undefined) {
-        throw new Error(`workspace_endpoint_missing:${podName}`)
+      let runningPod: Record<string, unknown>
+      let kubeletReady: boolean
+      try {
+        const waited = await waitForPodRunning(podName, signal)
+        runningPod = waited.pod
+        kubeletReady = waited.kubeletReady
+        const endpoints = extractPodEndpoints(runningPod, containerPort)
+        if (endpoints.internalEndpoint === undefined) {
+          throw new Error(`workspace_endpoint_missing:${podName}`)
+        }
+        if (!kubeletReady || options.probeReady !== undefined) {
+          await waitForEndpointReady(endpoints.internalEndpoint, healthCheckPath, readyTimeoutMs, options.probeReady, signal)
+        }
+      } catch (startErr) {
+        if (shouldCreate) {
+          await deletePodAndWait(podName).catch(() => undefined)
+        }
+        throw startErr
       }
-      await waitForEndpointReady(endpoints.internalEndpoint, healthCheckPath, readyTimeoutMs, options.probeReady, signal)
+      const endpoints = extractPodEndpoints(runningPod, containerPort)
       const meta = runningPod['metadata'] !== null && typeof runningPod['metadata'] === 'object'
         ? runningPod['metadata'] as Record<string, unknown>
         : {}
@@ -498,6 +569,21 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
       }
       if (opts?.removeVolume === true && volumeRef !== undefined && VOLUME_REF_RE.test(volumeRef)) {
         const pvcName = k8sPvcNameFor(volumeRef)
+        const pvcInspect = await k8sRequest('GET', `${nsBase}/persistentvolumeclaims/${encodeURIComponent(pvcName)}`)
+        if (pvcInspect.status === 404) return
+        if (pvcInspect.status !== 200) {
+          throw new Error(`Kubernetes PVC inspect failed (${String(pvcInspect.status)}): ${pvcInspect.body}`)
+        }
+        const pvc = parseJsonObject(pvcInspect.body)
+        const pvcMeta = pvc['metadata'] !== null && typeof pvc['metadata'] === 'object'
+          ? pvc['metadata'] as Record<string, unknown>
+          : {}
+        const pvcLabels = pvcMeta['labels'] !== null && typeof pvcMeta['labels'] === 'object'
+          ? pvcMeta['labels'] as Record<string, unknown>
+          : {}
+        if (pvcLabels[WS_ID_LABEL] !== workspaceId) {
+          throw new Error(`Refusing to delete PVC ${pvcName}: workspace label mismatch`)
+        }
         const delPvc = await k8sRequest('DELETE', `${nsBase}/persistentvolumeclaims/${encodeURIComponent(pvcName)}`)
         if (delPvc.status !== 404 && (delPvc.status < 200 || delPvc.status >= 300)) {
           throw new Error(`Kubernetes PVC delete failed (${String(delPvc.status)}): ${delPvc.body}`)

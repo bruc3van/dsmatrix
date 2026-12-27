@@ -1,4 +1,4 @@
-import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { randomBytes, type X509Certificate } from 'node:crypto'
 import { existsSync, renameSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -23,6 +23,7 @@ import {
   type MenuItemConstructorOptions,
 } from 'electron'
 import { API, CONTROL_BRIDGE_SOCKET_ENV, CONTROL_BRIDGE_TOKEN_ENV, isValidPluginPackageName, type RunnerLeasedRun } from '@dsmatrix/protocol'
+import { executeDeviceLeasedRun } from '@dsmatrix/runner/device-executor'
 import { startUserControlBridge, type UserControlBridgeHandle } from '@dsmatrix/runner/user-control-bridge'
 import { rewriteBrandTitle } from '../workbench-plugin/client/shared/brand-title.ts'
 import {
@@ -312,36 +313,16 @@ export function createProExtension(): ProExtensionHooks {
   const DEFAULT_EMERGENCY_STOP_SHORTCUT = 'CommandOrControl+Alt+Shift+Escape'
   let registeredEmergencyShortcut: string | undefined
   let deviceRunPollerAc: AbortController | undefined
+  let activeDeviceRunAbort: AbortController | undefined
+  let activeDeviceRunTask: Promise<void> | undefined
   let deviceRunPollerTask: Promise<void> | undefined
-  let activeDeviceRunChild: ChildProcess | undefined
-  const stopChildProcess = (child: ChildProcess | undefined, graceMs = 3_000): Promise<void> => {
-    if (child === undefined || child.exitCode !== null || child.signalCode !== null) {
-      return Promise.resolve()
-    }
-    return new Promise((resolveStop) => {
-      let done = false
-      const finish = (): void => {
-        if (done) return
-        done = true
-        clearTimeout(killTimer)
-        resolveStop()
-      }
-      child.once('exit', finish)
-      const killTimer = setTimeout(() => {
-        if (child.exitCode === null && child.signalCode === null) {
-          try { child.kill('SIGKILL') } catch (_alreadyExited) { /* Process exited before SIGKILL. */ }
-        }
-        finish()
-      }, graceMs)
-      killTimer.unref()
-      try { child.kill('SIGTERM') } catch (_sigtermErr) { finish() }
-    })
-  }
+  let deviceRunPollerGeneration = 0
+  let emergencyStopActive = false
   const stopDeviceRunPoller = async (): Promise<void> => {
+    deviceRunPollerGeneration += 1
     const ac = deviceRunPollerAc
     deviceRunPollerAc = undefined
     ac?.abort()
-    await stopChildProcess(activeDeviceRunChild, 3_000)
     const task = deviceRunPollerTask
     deviceRunPollerTask = undefined
     if (task !== undefined) {
@@ -350,6 +331,19 @@ export function createProExtension(): ProExtensionHooks {
   }
   const executeLeasedDesktopRun = async (leased: RunnerLeasedRun, pollSignal: AbortSignal): Promise<void> => {
     const targetHome = activeDshHome ?? enterprise.dshHome()
+    const devId = enterprise.currentDeviceId()
+    const srvUrl = enterprise.serverUrl()
+    if (devId === undefined || srvUrl === undefined) {
+      await enterprise.completeDeviceRun(leased.runId, leased.leaseToken, {
+        exitCode: 1,
+        exitSignal: null,
+        timedOut: false,
+        cancelled: false,
+        finalReason: 'device_not_enrolled',
+        errorSummary: 'enterprise device session is not enrolled',
+      }).catch(() => undefined)
+      return
+    }
     const desktopCliEntry = activeRuntimeAnchor
       ? join(dirname(dirname(activeRuntimeAnchor)), 'dsh-desktop-host', 'lib', 'cli.js')
       : ''
@@ -361,137 +355,120 @@ export function createProExtension(): ProExtensionHooks {
         exitSignal: null,
         timedOut: false,
         cancelled: false,
+        finalReason: 'cli_entry_missing',
         errorSummary: 'bundled dsh CLI entry is unavailable',
       }).catch(() => undefined)
       return
     }
     const settings = settingsStore.loadSettings()
     const baseEnv: NodeJS.ProcessEnv = {
-      ...process.env,
       ELECTRON_RUN_AS_NODE: '1',
-      DSH_HOME: targetHome,
-      DSH_TELEMETRY_DISABLED: '1',
-      DSMATRIX_RUN_ID: leased.runId,
-      DSH_PERMISSION_MODE: leased.permissionMode,
-    }
-    const devId = enterprise.currentDeviceId()
-    if (devId !== undefined) baseEnv['DSMATRIX_DEVICE_ID'] = devId
-    if (activeControlBridge !== undefined) {
-      baseEnv[CONTROL_BRIDGE_SOCKET_ENV] = activeControlBridge.socketEndpoint
-      baseEnv[CONTROL_BRIDGE_TOKEN_ENV] = activeControlBridge.token
     }
     const netEnv = runtimeNetworkEnv({
       proxyMode: settings.networkProxyMode ?? 'system',
       proxyUrl: settings.networkProxyUrl,
       systemProxy: resolvedSystemProxy,
-      baseEnv,
+      baseEnv: { ...process.env, ...baseEnv },
     })
-    const env: NodeJS.ProcessEnv = { ...baseEnv }
+    const extraEnv: NodeJS.ProcessEnv = { ...baseEnv }
+    if ((settings.networkProxyMode ?? 'system') === 'direct') {
+      extraEnv['HTTP_PROXY'] = undefined
+      extraEnv['HTTPS_PROXY'] = undefined
+      extraEnv['NO_PROXY'] = undefined
+      extraEnv['http_proxy'] = undefined
+      extraEnv['https_proxy'] = undefined
+      extraEnv['no_proxy'] = undefined
+    }
     for (const [key, value] of Object.entries(netEnv)) {
-      if (value === undefined) Reflect.deleteProperty(env, key)
-      else env[key] = value
+      extraEnv[key] = value
     }
-    applyCaEnvToTarget(env)
-    const runChild = spawn(process.execPath, [
-      '--expose-internals',
-      cliEntry,
-      '--profile', DESKTOP_PROFILE,
-      '--patch', enterprise.lockedOverlayPath(),
-      '--json',
-      '--permission-mode', leased.permissionMode,
-      '--approval-policy', 'ask',
-      '-',
-    ], {
-      cwd: targetHome,
-      env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    })
-    activeDeviceRunChild = runChild
-    let cancelled = false
-    let timedOut = false
-    let dshSessionId: string | undefined
-    let stderrTail = ''
-    let nextSeq = 1
-    const onPollAbort = (): void => {
-      cancelled = true
-      void stopChildProcess(runChild, 3_000)
+    applyCaEnvToTarget(extraEnv)
+    const { workbenchPluginEntry, knowledgePluginEntry, enterpriseHostPluginEntry } = resolveResourceDirs()
+    const pluginGuardPath = resolvePluginManagerGuardPath(import.meta.url, process.resourcesPath, app.isPackaged)
+    const enterpriseRoot = join(clientHome, 'enterprise')
+    const runAbort = new AbortController()
+    const onPollAbort = (): void => runAbort.abort()
+    if (pollSignal.aborted) {
+      runAbort.abort()
+    } else {
+      pollSignal.addEventListener('abort', onPollAbort, { once: true })
     }
-    pollSignal.addEventListener('abort', onPollAbort, { once: true })
-    const hbTimer = setInterval(() => {
-      void enterprise.heartbeatDeviceRun(leased.runId, leased.leaseToken, {
-        ...(dshSessionId !== undefined ? { dshSessionId } : {}),
-      }).then((hb) => {
-        if (hb.cancel && !cancelled) {
-          cancelled = true
-          void stopChildProcess(runChild, 3_000)
+    activeDeviceRunAbort = runAbort
+    let runTask: Promise<void> | undefined
+    try {
+      runTask = (async () => {
+        const result = await executeDeviceLeasedRun({
+          run: leased,
+          deviceId: devId,
+          serverUrl: srvUrl,
+          trustedKeys: enterprise.trustedKeys(),
+          deviceDshHome: targetHome,
+          runRoot: join(enterpriseRoot, 'device-runs'),
+          workDir: join(enterpriseRoot, 'remote-work'),
+          skillCacheDir: enterprise.skillBlobsDir(),
+          builtinPlugins: {
+            ...(workbenchPluginEntry !== undefined ? { workbench: workbenchPluginEntry } : {}),
+            ...(knowledgePluginEntry !== undefined ? { knowledge: knowledgePluginEntry } : {}),
+            ...(enterpriseHostPluginEntry !== undefined ? { enterpriseHost: enterpriseHostPluginEntry } : {}),
+          },
+          ...(pluginGuardPath !== undefined ? { pluginManagerGuardPath: pluginGuardPath } : {}),
+          spawnSpec: {
+            command: process.execPath,
+            args: (p) => [
+              '--expose-internals',
+              cliEntry,
+              '--profile', 'headless',
+              '--patch', p.lockedOverlayPath,
+              '--json',
+              '--permission-mode', p.permissionMode,
+              '--approval-policy', 'ask',
+              ...(p.run.dshSessionId !== undefined && p.run.dshSessionId !== '' ? ['--session-id', p.run.dshSessionId] : []),
+              '-',
+            ],
+            env: { ELECTRON_RUN_AS_NODE: '1' },
+          },
+          extraEnv,
+          signal: runAbort.signal,
+          callbacks: {
+            heartbeat: (runId, leaseToken, body, hbSignal) => enterprise.heartbeatDeviceRun(runId, leaseToken, body, hbSignal),
+            postEvents: (runId, leaseToken, body) => enterprise.postDeviceRunEvents(runId, leaseToken, body),
+            complete: (runId, leaseToken, body) => enterprise.completeDeviceRun(runId, leaseToken, body),
+            uploadArtifact: (runId, leaseToken, relPath, data, contentType) =>
+              enterprise.uploadDeviceRunArtifact(runId, leaseToken, relPath, data, contentType),
+            fetchSkillBundle: (sha256) => enterprise.fetchSkillBundle(sha256),
+            createApproval: (input) => enterprise.createApproval(input),
+            getApproval: (id, waitMs, sig) => enterprise.getApproval(id, waitMs, sig),
+            decideApproval: (id, input) => enterprise.decideApproval(id, input),
+            uploadApprovalScreenshot: (png) => enterprise.uploadApprovalScreenshot(png),
+            hasHostSessionRunner: () => activeControlBridge?.hasHostSessionRunner() ?? false,
+            dispatchHostRun: (req, hooks) => {
+              if (activeControlBridge === undefined) {
+                return Promise.reject(new Error('host_session_runner_unavailable'))
+              }
+              return activeControlBridge.dispatchHostRun(req, hooks)
+            },
+          },
+        })
+        if (result.finalReason === 'desired_state_signature_invalid') {
+          await enterprise.checkNow().catch(() => undefined)
         }
-      }).catch(() => undefined)
-    }, 15_000)
-    hbTimer.unref()
-    const timeoutTimer = setTimeout(() => {
-      timedOut = true
-      void stopChildProcess(runChild, 3_000)
-    }, Math.max(30, leased.timeoutSeconds) * 1000)
-    timeoutTimer.unref()
-    runChild.stdin?.end(leased.prompt, 'utf8')
-    let stdoutBuf = ''
-    runChild.stdout?.on('data', (chunk: Buffer) => {
-      stdoutBuf += chunk.toString('utf8')
-      const lines = stdoutBuf.split('\n')
-      stdoutBuf = lines.pop() ?? ''
-      for (const line of lines) {
-        const trimmed = line.trim()
-        if (trimmed === '') continue
-        let parsed: Record<string, unknown> | undefined
-        try {
-          parsed = JSON.parse(trimmed) as Record<string, unknown>
-        } catch (_nonJsonLine) {
-          // Ignore non-JSON diagnostic lines from stdout.
-        }
-        if (parsed === undefined || parsed === null || typeof parsed !== 'object') continue
-        if (typeof parsed['sessionId'] === 'string' && dshSessionId === undefined) {
-          dshSessionId = parsed['sessionId']
-        }
-        const seq = nextSeq
-        nextSeq += 1
-        void enterprise.postDeviceRunEvents(leased.runId, leased.leaseToken, {
-          events: [{
-            dshSessionId: dshSessionId ?? leased.runId,
-            channel: 'ledger',
-            formatVersion: 0,
-            seq,
-            eventType: typeof parsed['type'] === 'string' ? parsed['type'] : 'stdout',
-            severity: 'info',
-            payload: parsed,
-            occurredAt: Date.now(),
-          }],
-        }).catch(() => undefined)
+      })()
+      activeDeviceRunTask = runTask
+      await runTask
+    } finally {
+      pollSignal.removeEventListener('abort', onPollAbort)
+      if (activeDeviceRunAbort === runAbort) {
+        activeDeviceRunAbort = undefined
       }
-    })
-    runChild.stderr?.on('data', (chunk: Buffer) => {
-      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-4000)
-    })
-    const { code, sig } = await new Promise<{ code: number | null; sig: string | null }>((resolveRun) => {
-      runChild.once('error', () => resolveRun({ code: 1, sig: null }))
-      runChild.once('exit', (exitCodeVal, signalVal) => resolveRun({ code: exitCodeVal, sig: signalVal }))
-    })
-    pollSignal.removeEventListener('abort', onPollAbort)
-    clearInterval(hbTimer)
-    clearTimeout(timeoutTimer)
-    if (activeDeviceRunChild === runChild) activeDeviceRunChild = undefined
-    await enterprise.completeDeviceRun(leased.runId, leased.leaseToken, {
-      ...(dshSessionId !== undefined ? { dshSessionId } : {}),
-      exitCode: code,
-      exitSignal: sig,
-      timedOut,
-      cancelled,
-      ...(code !== 0 && stderrTail.trim() !== '' ? { errorSummary: stderrTail.trim() } : {}),
-    }).catch(() => undefined)
+      if (activeDeviceRunTask === runTask) {
+        activeDeviceRunTask = undefined
+      }
+    }
   }
   const syncDeviceRunPoller = (): void => {
     const settings = settingsStore.loadSettings()
-    const shouldPoll = enterprise.active()
+    const shouldPoll = !emergencyStopActive
+      && enterprise.active()
       && enterprise.source.kind === 'server'
       && (settings.allowRemoteDispatch === true || settings.computerNodeMode === true)
     if (!shouldPoll) {
@@ -501,15 +478,20 @@ export function createProExtension(): ProExtensionHooks {
       return
     }
     if (deviceRunPollerAc !== undefined) return
+    const generation = ++deviceRunPollerGeneration
+    const prevTask = deviceRunPollerTask
     const ac = new AbortController()
     deviceRunPollerAc = ac
     deviceRunPollerTask = (async (): Promise<void> => {
-      while (!ac.signal.aborted) {
+      if (prevTask !== undefined) {
+        await prevTask.catch(() => undefined)
+      }
+      while (!ac.signal.aborted && generation === deviceRunPollerGeneration) {
         let pollDelayMs = 3_000
         try {
           const polled = await enterprise.pollDeviceRun(ac.signal)
           pollDelayMs = Math.max(500, Math.min(15_000, polled.pollIntervalMs || 3_000))
-          if (polled.run !== null && !ac.signal.aborted) {
+          if (polled.run !== null && !ac.signal.aborted && generation === deviceRunPollerGeneration) {
             await executeLeasedDesktopRun(polled.run, ac.signal)
             continue
           }
@@ -2515,8 +2497,21 @@ export function createProExtension(): ProExtensionHooks {
 
   const triggerEmergencyStop = async (): Promise<{ readonly ok: boolean; readonly cancelled: number; readonly error?: string }> => {
     let cancelled = 0
+    emergencyStopActive = true
     try {
-      await stopChildProcess(activeDeviceRunChild, 3_000)
+      const stopPollerPromise = stopDeviceRunPoller()
+      activeDeviceRunAbort?.abort()
+      const runningTask = activeDeviceRunTask
+      if (runningTask !== undefined) {
+        await Promise.race([
+          runningTask.catch(() => undefined),
+          new Promise<void>((resolveWait) => setTimeout(resolveWait, 3_500)),
+        ])
+      }
+      await Promise.race([
+        stopPollerPromise,
+        new Promise<void>((resolveWait) => setTimeout(resolveWait, 1_000)),
+      ])
       if (enterprise.active()) {
         const currentDevId = enterprise.currentDeviceId()
         const { runs } = await enterprise.listRuns()
@@ -2548,6 +2543,9 @@ export function createProExtension(): ProExtensionHooks {
       return { ok: true, cancelled }
     } catch (error) {
       return { ok: false, cancelled, error: error instanceof Error ? error.message : String(error) }
+    } finally {
+      emergencyStopActive = false
+      syncDeviceRunPoller()
     }
   }
 

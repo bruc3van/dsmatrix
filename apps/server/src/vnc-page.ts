@@ -6,7 +6,7 @@
  */
 
 import { escapeHtml } from './http.ts'
-import type { PageLanguage } from './pages.ts'
+import { SHARED_TOKENS_CSS, type PageLanguage } from './pages.ts'
 
 export interface VncTakeoverPageParams {
   readonly lang: PageLanguage
@@ -22,30 +22,39 @@ export interface VncTakeoverPageParams {
 
 export const VNC_VIEWER_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'"
 
-export const VNC_VIEWER_CSS = `:root{color-scheme:light dark;--dsw-font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei","Helvetica Neue",Helvetica,Arial,sans-serif;--dsw-radius-sm:8px;--dsw-radius-md:12px;--dsw-radius-lg:16px;--dsw-alias-label-primary:rgb(15,17,21);--dsw-alias-label-secondary:rgb(97,102,107);--dsw-alias-label-primary-foreground:#fff;--dsw-alias-bg-base:rgb(245,246,247);--dsw-alias-bg-layer-1:#fff;--dsw-alias-bg-layer-2:#fff;--dsw-alias-border-l2:rgba(0,0,0,.1);--dsw-alias-border-control:rgb(142,145,150);--dsw-alias-button-primary-fill:rgb(15,17,21);--dsw-alias-button-primary-hover:rgb(67,69,74);--dsw-alias-interactive-bg-hover:rgba(38,49,72,.06);--dsw-alias-state-error-primary:rgb(236,19,19);--dsw-alias-interactive-bg-hover-danger:rgba(236,19,19,.08);--dsw-alias-state-warn-label:rgb(221,134,41);--dsw-alias-state-success-primary:rgb(22,163,74)}
-@media(prefers-color-scheme:dark){:root{--dsw-alias-label-primary:rgb(249,250,251);--dsw-alias-label-secondary:rgb(207,211,214);--dsw-alias-label-primary-foreground:rgb(15,17,21);--dsw-alias-bg-base:rgb(21,21,23);--dsw-alias-bg-layer-1:rgb(35,35,36);--dsw-alias-bg-layer-2:rgb(44,44,46);--dsw-alias-border-l2:rgba(255,255,255,.12);--dsw-alias-border-control:rgb(132,134,138);--dsw-alias-button-primary-fill:rgb(249,250,251);--dsw-alias-button-primary-hover:rgb(235,238,242);--dsw-alias-interactive-bg-hover:rgba(255,255,255,.08);--dsw-alias-state-error-primary:rgb(242,90,90);--dsw-alias-interactive-bg-hover-danger:rgba(242,90,90,.16);--dsw-alias-state-success-primary:rgb(74,222,128)}}
+export const VNC_VIEWER_CSS = SHARED_TOKENS_CSS + `
 *{box-sizing:border-box;margin:0;padding:0}
-body{font-family:var(--dsw-font-family);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);height:100vh;display:flex;flex-direction:column;overflow:hidden}
-header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 16px;background:var(--dsw-alias-bg-layer-1);border-bottom:.5px solid var(--dsw-alias-border-l2);flex-wrap:wrap}
+body{font-family:var(--dsw-font-family);background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-primary);height:100vh;height:100dvh;display:flex;flex-direction:column;overflow:hidden;-webkit-font-smoothing:antialiased}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 16px;background:var(--dsw-alias-bg-layer-1);border-bottom:.5px solid var(--dsw-alias-border-l2);flex-wrap:wrap;flex:none}
 .meta{display:flex;align-items:center;gap:10px;min-width:0;flex-wrap:wrap}
-h1{font-size:14px;line-height:20px;font-weight:500}
+h1{font-size:14px;line-height:22px;font-weight:500}
 .reason{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);max-width:480px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pill{display:inline-flex;align-items:center;height:24px;padding:0 10px;border-radius:999px;corner-shape:round;font-size:12px;line-height:18px;border:.5px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-secondary)}
-.pill.ok{color:var(--dsw-alias-state-success-primary)}
-.pill.warn{color:var(--dsw-alias-state-warn-label)}
-.pill.err{color:var(--dsw-alias-state-error-primary)}
+.pill{display:inline-flex;align-items:center;gap:6px;min-height:24px;padding:2px 10px;border-radius:999px;corner-shape:round;font-size:12px;line-height:18px;white-space:nowrap;font-variant-numeric:tabular-nums;border:.5px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-secondary)}
+.pill.ok::before,.pill.warn::before,.pill.err::before{content:"";width:7px;height:7px;border-radius:50%;corner-shape:round;flex:none}
+.pill.ok{color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 50%,var(--dsw-alias-label-primary))}
+.pill.ok::before{background:var(--dsw-alias-state-success-primary)}
+.pill.warn{color:color-mix(in srgb,var(--dsw-alias-state-warn-label) 60%,var(--dsw-alias-label-primary))}
+.pill.warn::before{background:var(--dsw-alias-state-warn-primary)}
+.pill.err{color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 70%,var(--dsw-alias-label-primary))}
+.pill.err::before{background:var(--dsw-alias-state-error-primary)}
 .actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-button{height:32px;padding:0 12px;border-radius:var(--dsw-radius-md);border:0;font:inherit;font-size:13px;line-height:18px;font-weight:500;cursor:pointer;background:transparent;color:var(--dsw-alias-label-primary);box-shadow:inset 0 0 0 .5px var(--dsw-alias-border-control)}
+button{height:32px;padding:0 12px;border-radius:var(--dsw-radius-md);border:0;font:inherit;font-size:13px;line-height:20px;font-weight:500;cursor:pointer;background:transparent;color:var(--dsw-alias-label-primary);box-shadow:inset 0 0 0 .5px var(--dsw-alias-border-control);transition:background var(--ds-transition-duration-fast) var(--ds-ease-in-out),opacity var(--ds-transition-duration-fast) var(--ds-ease-in-out)}
 button.primary{background:var(--dsw-alias-button-primary-fill);color:var(--dsw-alias-label-primary-foreground);box-shadow:none}
-button.danger{color:var(--dsw-alias-state-error-primary);box-shadow:inset 0 0 0 1px var(--dsw-alias-state-error-primary)}
+button.danger{color:var(--dsw-alias-state-error-primary);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--dsw-alias-state-error-primary) 45%,transparent)}
+button.danger.confirming{background:var(--dsw-alias-interactive-bg-hover-danger);box-shadow:inset 0 0 0 1px var(--dsw-alias-state-error-primary)}
 button:disabled{opacity:.4;cursor:not-allowed}
+button:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-alias-state-business-primary);outline-offset:2px}
+button:active:not(:disabled){background:var(--dsw-alias-interactive-bg-active)}
+button.primary:active:not(:disabled){background:var(--dsw-alias-button-primary-hover);opacity:.9}
 @media(hover:hover){button:not(:disabled):hover{background:var(--dsw-alias-interactive-bg-hover)}button.primary:not(:disabled):hover{background:var(--dsw-alias-button-primary-hover)}button.danger:not(:disabled):hover{background:var(--dsw-alias-interactive-bg-hover-danger)}}
-main{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;padding:12px;overflow:auto}
-.stage{position:relative;display:inline-flex;align-items:center;justify-content:center;border-radius:var(--dsw-radius-lg);border:.5px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2);overflow:hidden;max-width:100%;max-height:100%}
-canvas{display:block;max-width:100%;max-height:calc(100vh - 96px);outline:none;cursor:crosshair}
+main{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;padding:12px;overflow:hidden;container-type:size}
+.stage{position:relative;display:flex;align-items:center;justify-content:center;border-radius:var(--dsw-radius-lg);border:.5px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2);overflow:hidden;max-width:100%;max-height:100%}
+canvas{display:block;max-width:100%;max-width:100cqi;max-height:calc(100dvh - 96px);max-height:100cqb;width:auto;height:auto;cursor:crosshair}
+canvas:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-alias-state-business-primary);outline-offset:-2px}
 .banner{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:20px;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-2)}
 .banner.hidden{display:none}
-@media(max-width:767px){header{padding:10px 12px}.reason{max-width:100%}}
+@media(max-width:767px){header{padding:10px 12px}.reason{max-width:100%;white-space:normal}}
+@media(pointer:coarse),(max-width:767px){button{height:44px;padding:0 14px}}
 `
 
 export const VNC_VIEWER_JS = `(() => {
@@ -64,9 +73,13 @@ export const VNC_VIEWER_JS = `(() => {
         connected: 'Connected',
         disconnected: 'Disconnected',
         expired: 'Takeover window expired',
-        resuming: 'Submitting resume…',
+        resuming: 'Submitting…',
         resumed: 'Resumed — session closed',
+        resumedPill: 'Resumed',
         cancelled: 'Task terminated — session closed',
+        cancelledPill: 'Terminated',
+        cancelLabel: 'Terminate task',
+        cancelConfirm: 'Click again to terminate',
         failed: 'Action failed',
         remaining: 'Remaining',
       }
@@ -77,7 +90,11 @@ export const VNC_VIEWER_JS = `(() => {
         expired: '接管窗口已到期',
         resuming: '正在提交…',
         resumed: '已恢复执行，远程桌面连接已关闭',
+        resumedPill: '已恢复',
         cancelled: '已终止任务，远程桌面连接已关闭',
+        cancelledPill: '已终止',
+        cancelLabel: '终止任务',
+        cancelConfirm: '再次点击确认终止',
         failed: '操作失败',
         remaining: '剩余',
       }
@@ -95,8 +112,9 @@ export const VNC_VIEWER_JS = `(() => {
     statusEl.textContent = text
     statusEl.className = 'pill' + (cls ? ' ' + cls : '')
   }
-  const showBanner = (text) => {
+  const showBanner = (text, isAlert) => {
     if (!bannerEl) return
+    bannerEl.setAttribute('role', isAlert ? 'alert' : 'status')
     bannerEl.textContent = text
     bannerEl.classList.remove('hidden')
   }
@@ -106,6 +124,20 @@ export const VNC_VIEWER_JS = `(() => {
 
   let ws = null
   let closed = false
+  let cancelArmed = false
+  let cancelArmTimer = null
+
+  const resetCancelArm = () => {
+    cancelArmed = false
+    if (cancelArmTimer !== null) {
+      clearTimeout(cancelArmTimer)
+      cancelArmTimer = null
+    }
+    if (cancelBtn) {
+      cancelBtn.textContent = T.cancelLabel
+      cancelBtn.classList.remove('confirming')
+    }
+  }
 
   const updateCountdown = () => {
     if (!timerEl) return
@@ -115,16 +147,21 @@ export const VNC_VIEWER_JS = `(() => {
     timerEl.textContent = T.remaining + ' ' + mm + ':' + ss
     if (remSec <= 0 && !closed) {
       closed = true
+      clearInterval(countdownHandle)
+      resetCancelArm()
+      if (resumeBtn) resumeBtn.disabled = true
+      if (cancelBtn) cancelBtn.disabled = true
       setStatus(T.expired, 'err')
-      showBanner(T.expired)
+      showBanner(T.expired, true)
       if (ws && ws.readyState <= 1) ws.close()
     }
   }
-  updateCountdown()
   const countdownHandle = setInterval(updateCountdown, 1000)
+  updateCountdown()
 
   const submitDecision = async (action) => {
     if (!decisionUrl) return
+    resetCancelArm()
     if (resumeBtn) resumeBtn.disabled = true
     if (cancelBtn) cancelBtn.disabled = true
     setStatus(T.resuming, 'warn')
@@ -141,8 +178,9 @@ export const VNC_VIEWER_JS = `(() => {
       if (ws && ws.readyState <= 1) ws.close()
       clearInterval(countdownHandle)
       const doneText = action === 'resume' ? T.resumed : T.cancelled
-      setStatus(doneText, action === 'resume' ? 'ok' : 'err')
-      showBanner(doneText)
+      const pillText = action === 'resume' ? T.resumedPill : T.cancelledPill
+      setStatus(pillText, action === 'resume' ? 'ok' : 'err')
+      showBanner(doneText, action !== 'resume')
     } catch (_err) {
       setStatus(T.failed, 'err')
       if (resumeBtn) resumeBtn.disabled = false
@@ -150,7 +188,18 @@ export const VNC_VIEWER_JS = `(() => {
     }
   }
   if (resumeBtn) resumeBtn.addEventListener('click', () => { void submitDecision('resume') })
-  if (cancelBtn) cancelBtn.addEventListener('click', () => { void submitDecision('cancel') })
+  if (cancelBtn) {
+    cancelBtn.addEventListener('click', () => {
+      if (!cancelArmed) {
+        cancelArmed = true
+        cancelBtn.textContent = T.cancelConfirm
+        cancelBtn.classList.add('confirming')
+        cancelArmTimer = setTimeout(resetCancelArm, 4000)
+        return
+      }
+      void submitDecision('cancel')
+    })
+  }
 
   if (!canvas || !ctx2d || !deviceId || !approvalId) return
 
@@ -377,7 +426,7 @@ export const VNC_VIEWER_JS = `(() => {
   canvas.addEventListener('keyup', (ev) => sendKey(ev, false))
 
   setStatus(T.connecting, 'warn')
-  showBanner(T.connecting)
+  showBanner(T.connecting, false)
   ws = new WebSocket(wsUrl)
   ws.binaryType = 'arraybuffer'
   ws.addEventListener('message', (ev) => {
@@ -390,13 +439,13 @@ export const VNC_VIEWER_JS = `(() => {
     if (!closed) {
       closed = true
       setStatus(T.disconnected, 'err')
-      showBanner(T.disconnected)
+      showBanner(T.disconnected, true)
     }
   })
   ws.addEventListener('error', () => {
     if (!closed) {
       setStatus(T.disconnected, 'err')
-      showBanner(T.disconnected)
+      showBanner(T.disconnected, true)
     }
   })
 })()
@@ -404,10 +453,13 @@ export const VNC_VIEWER_JS = `(() => {
 
 export function renderVncTakeoverPage(params: VncTakeoverPageParams): string {
   const isEn = params.lang === 'en'
-  const title = isEn ? 'DSMatrix Timed Virtual Desktop Takeover' : 'DSMatrix 限时虚拟桌面接管'
+  const title = isEn ? 'DSMatrix timed virtual desktop takeover' : 'DSMatrix 限时虚拟桌面接管'
   const resumeLabel = isEn ? 'Done, resume task' : '已完成，继续执行'
   const cancelLabel = isEn ? 'Terminate task' : '终止任务'
   const connectingLabel = isEn ? 'Connecting to virtual desktop…' : '正在连接云端虚拟桌面…'
+  const canvasLabel = isEn ? 'Virtual desktop screen' : '虚拟桌面画面'
+  const remSec = Math.max(0, Math.ceil((params.expiresAtMs - Date.now()) / 1000))
+  const initialTimer = `${isEn ? 'Remaining' : '剩余'} ${String(Math.floor(remSec / 60)).padStart(2, '0')}:${String(remSec % 60).padStart(2, '0')}`
   const actionsHtml = params.canDecide
     ? `<button id="btn-resume" class="primary" type="button">${escapeHtml(resumeLabel)}</button>`
       + `<button id="btn-cancel" class="danger" type="button">${escapeHtml(cancelLabel)}</button>`
@@ -417,6 +469,7 @@ export function renderVncTakeoverPage(params: VncTakeoverPageParams): string {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>${escapeHtml(title)}</title>
 <link rel="stylesheet" href="/v1/assets/vnc-viewer.css">
 </head>
@@ -425,16 +478,16 @@ export function renderVncTakeoverPage(params: VncTakeoverPageParams): string {
 <header>
   <div class="meta">
     <h1>${escapeHtml(params.deviceLabel)}</h1>
-    <span class="reason" title="${escapeHtml(params.reason)}">${escapeHtml(params.reason)}</span>
-    <span id="vnc-status" class="pill warn">${escapeHtml(connectingLabel)}</span>
-    <span id="vnc-timer" class="pill"></span>
+    <span class="reason">${escapeHtml(params.reason)}</span>
+    <span id="vnc-status" class="pill warn" role="status" aria-live="polite" aria-atomic="true">${escapeHtml(connectingLabel)}</span>
+    <span id="vnc-timer" class="pill">${escapeHtml(initialTimer)}</span>
   </div>
   <div class="actions">${actionsHtml}</div>
 </header>
 <main>
   <div class="stage">
-    <canvas id="vnc-canvas" tabindex="0" width="1280" height="800"></canvas>
-    <div id="vnc-banner" class="banner">${escapeHtml(connectingLabel)}</div>
+    <canvas id="vnc-canvas" tabindex="0" width="1280" height="800" role="application" aria-label="${escapeHtml(canvasLabel)}"></canvas>
+    <div id="vnc-banner" class="banner" role="status">${escapeHtml(connectingLabel)}</div>
   </div>
 </main>
 <script src="/v1/assets/vnc-viewer.js"></script>

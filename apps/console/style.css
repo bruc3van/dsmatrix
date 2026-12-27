@@ -46,12 +46,12 @@ svg.icon { width: 16px; height: 16px; flex: none; stroke: currentColor; fill: no
 .brand-mark { width: 28px; height: 28px; border-radius: var(--dsw-radius-sm); display: block; flex: none; border: 0.5px solid var(--dsw-alias-border-l2); }
 .workspace-meta { min-width: 0; flex: 1; }
 .workspace-name { font-weight: 500; font-size: 14px; line-height: 22px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.nav { padding: 12px 10px 24px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; }
-.nav-group { margin-top: 16px; padding-top: 14px; border-top: 0.5px solid var(--dsw-alias-border-l1); }
+.nav { padding: 8px 10px 16px; overflow-y: auto; scrollbar-gutter: stable; flex: 1; display: flex; flex-direction: column; }
+.nav-group { margin-top: 10px; padding-top: 10px; border-top: 0.5px solid var(--dsw-alias-border-l1); }
 .nav-group:first-child { margin-top: 2px; padding-top: 0; border-top: 0; }
-.nav-group-system { margin-top: auto; padding-top: 14px; border-top: 0.5px solid var(--dsw-alias-border-l1); }
-.nav-group-label { padding: 0 10px 6px; font-size: 13px; line-height: 20px; font-weight: 500; color: var(--console-ink-muted); }
-.nav a { display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 10px; border-radius: var(--dsw-radius-sm); color: var(--console-ink-secondary); font-size: 14px; line-height: 22px; transition: background-color var(--ds-transition-duration-fast) var(--ds-ease-in-out), color var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
+.nav-group-system { margin-top: auto; padding-top: 10px; border-top: 0.5px solid var(--dsw-alias-border-l1); }
+.nav-group-label { padding: 0 10px 4px; font-size: 12px; line-height: 18px; font-weight: 500; color: var(--console-ink-muted); }
+.nav a { display: flex; align-items: center; gap: 10px; height: 32px; padding: 0 10px; border-radius: var(--dsw-radius-sm); color: var(--console-ink-secondary); font-size: 14px; line-height: 22px; transition: background-color var(--ds-transition-duration-fast) var(--ds-ease-in-out), color var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
 .nav a svg.icon { opacity: 0.8; transition: opacity var(--ds-transition-duration-fast) var(--ds-ease-in-out); }
 .nav a.active { background: var(--dsw-specific-sidebar-nav-item-active); color: var(--dsw-alias-label-primary); font-weight: 500; }
 .nav a.active svg.icon { opacity: 1; }
@@ -102,7 +102,7 @@ svg.icon { width: 16px; height: 16px; flex: none; stroke: currentColor; fill: no
 }
 
 .content { padding: 28px clamp(20px, 2.5vw, 32px) 96px; max-width: 1280px; width: 100%; margin-inline: auto; }
-.content:focus:not(:focus-visible) { outline: none; }
+.content:focus { outline: none; }
 
 /* ---------- page header ---------- */
 .page-head { display: flex; align-items: center; gap: 16px; margin-bottom: 20px; }
@@ -234,7 +234,7 @@ table.data td.cell-member .title-line > div { min-width: 0; flex: 1; }
 table.data td.cell-member .cell-title, table.data td.cell-member .cell-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 table.data td.right, table.data th.right { text-align: right; }
 /* Row actions stay in view when a wide table scrolls sideways. */
-table.data td.right:last-child, table.data th.right:last-child { position: sticky; right: 0; z-index: 1; }
+table.data td.right:last-child, table.data th.right:last-child { position: sticky; right: 0; z-index: 1; border-left: 0.5px solid var(--dsw-alias-border-l1); box-shadow: -8px 0 12px -10px var(--dsw-alias-border-l3); }
 table.data td.right:last-child { background: var(--console-surface); }
 dialog table.data td.right:last-child { background: var(--dsw-alias-bg-layer-2); }
 @media (hover: hover) {
@@ -1398,14 +1398,26 @@ pre.notice-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: no
 .filter-pills { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .run-event-payload { max-width: 420px; max-height: 96px; overflow: auto; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .approval-payload { max-width: 340px; max-height: 120px; overflow: auto; margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.approval-reason-cell { max-width: 440px; }
+.approval-tool-clip { display: inline-block; max-width: 210px; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+.run-id-clip { display: inline-block; max-width: 112px; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+.approval-options { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .approval-summary { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
 .approval-summary-item { display: flex; flex-direction: column; gap: 4px; }
 .approval-kv { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 10px; margin: 6px 0 0; font-size: 12px; line-height: 18px; }
-.approval-kv dt { color: var(--dsw-alias-label-tertiary); }
+.approval-kv dt { color: var(--console-ink-muted); }
 .approval-kv dd { margin: 0; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
-.approval-raw { margin-top: 6px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }
-.approval-raw summary { cursor: pointer; }
+.approval-raw { margin-top: 6px; font-size: 12px; line-height: 18px; color: var(--console-ink-muted); }
+.approval-raw summary { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; cursor: pointer; }
+.approval-raw summary::after { margin-inline-start: 0; }
+@media (hover: hover) {
+  .approval-raw summary:hover { color: var(--dsw-alias-label-primary); }
+}
+.approval-shot-btn { margin-top: 6px; }
 .approval-shot { display: block; max-width: 100%; max-height: 60vh; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-lg); object-fit: contain; }
+.field > .segmented { justify-self: start; }
+.workspace-url-cell { display: inline-flex; align-items: center; gap: 6px; max-width: 240px; }
+.workspace-url-code { font-size: 12px; line-height: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 960px) {
   .kb-browser { grid-template-columns: minmax(0, 1fr); }
   .kb-tree-sidebar { border-right: 0; border-bottom: 0.5px solid var(--dsw-alias-border-l2); max-height: 280px; }

@@ -30,6 +30,7 @@ export function computeSpecHash(
   req: EnsureWorkspaceRequest,
   runtime: ContainerRuntimeName,
   isolationTarget: string,
+  extra?: Record<string, unknown>,
 ): string {
   const sortedEnv = Object.entries(req.env ?? {})
     .filter(([k]) => ALLOWED_ENV_KEYS.has(k) && k !== 'DSMATRIX_WEB_BOOTSTRAP_TOKEN')
@@ -48,15 +49,24 @@ export function computeSpecHash(
     publicUrl: req.publicUrl,
     trustedHost: req.trustedHost,
     env: sortedEnv,
+    ...(extra !== undefined ? { extra } : {}),
   })).digest('hex').slice(0, 24)
 }
 
-export function buildAllowlistedEnvList(env: Record<string, string> | undefined): Array<[string, string]> {
+export function buildAllowlistedEnvList(
+  env: Record<string, string> | undefined,
+  excludeKeys?: ReadonlySet<string>,
+): Array<[string, string]> {
   const out: Array<[string, string]> = []
   for (const [k, v] of Object.entries(env ?? {})) {
-    if (ALLOWED_ENV_KEYS.has(k)) {
-      out.push([k, v])
+    if (!ALLOWED_ENV_KEYS.has(k)) {
+      throw new Error(`Disallowed environment variable for workspace container: ${k}`)
     }
+    if (v.includes('\0')) {
+      throw new Error(`Invalid NUL byte in environment variable: ${k}`)
+    }
+    if (excludeKeys?.has(k) === true) continue
+    out.push([k, v])
   }
   return out
 }
@@ -71,11 +81,14 @@ export async function waitForEndpointReady(
   const deadline = Date.now() + readyTimeoutMs
   while (Date.now() < deadline) {
     if (signal?.aborted) throw new Error('workspace_ensure_aborted')
+    const reqSignal = signal !== undefined
+      ? AbortSignal.any([signal, AbortSignal.timeout(2_000)])
+      : AbortSignal.timeout(2_000)
     const ok = probeReady !== undefined
-      ? await probeReady(internalEndpoint, signal)
+      ? await probeReady(internalEndpoint, reqSignal)
       : await fetch(`${internalEndpoint}${healthCheckPath}`, {
           method: 'GET',
-          signal: signal ?? AbortSignal.timeout(2_000),
+          signal: reqSignal,
         }).then((r) => r.status >= 200 && r.status < 500).catch(() => false)
     if (ok) return
     await new Promise((r) => setTimeout(r, 250))

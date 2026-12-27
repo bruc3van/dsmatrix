@@ -34,21 +34,14 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   const canEdit = ctx.canManageSystem()
   const canDisablePersonal = ctx.canManageSystem() || ctx.canManageSecurity()
 
-  const [jobs, accounts, kbSpaces, devices, mcps, skills] = await Promise.all([
+  const [jobs, accounts, kbSpaces, mcps, skills] = await Promise.all([
     api<ScheduledJobRecord[]>('GET', '/admin/api/schedules', undefined, reqOpts),
     api<ServiceAccountRecord[]>('GET', '/admin/api/service-accounts', undefined, reqOpts).catch(() => [] as ServiceAccountRecord[]),
     api<KbSpaceLite[]>('GET', '/admin/api/kb/spaces?includeArchived=0', undefined, reqOpts).catch(() => [] as KbSpaceLite[]),
-    api<Array<{ id: string; hostname?: string; status?: string; device_kind?: string }>>('GET', '/admin/api/devices', undefined, reqOpts).catch(() => []),
     api<Array<{ id: string; title?: string }>>('GET', '/admin/api/mcps', undefined, reqOpts).catch(() => []),
     api<Array<{ id: string; title?: string }>>('GET', '/admin/api/skills', undefined, reqOpts).catch(() => []),
   ])
   if (ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) return
-
-  const activeDevices = devices.filter((d) => d.status === 'active')
-  const deviceOptions: Array<[string, string]> = [
-    ['', t('不指定（按节点标签调度）')],
-    ...activeDevices.map((d): [string, string] => [d.id, `${d.hostname ?? d.id}${d.device_kind === 'computer_node' ? ' · 电脑节点' : ''}`]),
-  ]
 
   const activeAccounts = accounts.filter((a) => a.status === 'active')
   const activeAccountIds = new Set(activeAccounts.map((a) => a.id))
@@ -97,7 +90,11 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     const initialTimeout = String(existing?.timeout_seconds ?? 1800)
     const initialArchiveSpace = existing?.archive_kb_space_id ?? ''
     const initialArchivePrefix = existing?.archive_kb_prefix ?? ''
-    const initialTargetDeviceId = existing?.target_device_id ?? ''
+    const hadLegacyTargetDevice = existing?.target_device_id !== null
+      && existing?.target_device_id !== undefined
+      && existing.target_device_id !== ''
+      && existing.targetDeviceOwnerMismatch === true
+    const preservedTargetDeviceId = hadLegacyTargetDevice ? null : (existing?.target_device_id ?? null)
     const initialNotifyPolicy: 'on_failure' | 'always' = existing?.notify_policy === 'always' ? 'always' : 'on_failure'
 
     let ownerUserId = initialOwnerUserId
@@ -106,7 +103,6 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     let securityProfile: 'strict' | 'standard' | 'relaxed' = initialSecProfile
     let overlapPolicy = initialOverlap
     let notifyPolicy: 'on_failure' | 'always' = initialNotifyPolicy
-    let targetDeviceId = initialTargetDeviceId
     let archiveSpaceId = initialArchiveSpace
     let kbPreloadFiles = initialPreload
 
@@ -116,10 +112,10 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     }
     const noActiveAccounts = activeAccounts.length === 0
 
-    const nameInput = h('input', { type: 'text', value: initialName, placeholder: t('例如：每日研发巡检'), 'data-modal-autofocus': '' })
-    const promptInput = h('textarea', { rows: '4', value: initialPrompt, placeholder: t('输入定时执行任务指令') })
+    const nameInput = h('input', { type: 'text', value: initialName, placeholder: t('例如：每日研发巡检'), 'data-modal-autofocus': '', oninput: () => { setFieldError(nameInput, nameErr, '') } })
+    const promptInput = h('textarea', { rows: '4', value: initialPrompt, placeholder: t('输入定时执行任务指令'), oninput: () => { setFieldError(promptInput, promptErr, '') } })
     const initialHint = scheduleExprHint(scheduleKind)
-    const exprInput = h('input', { type: 'text', value: initialScheduleExpr, placeholder: initialHint.placeholder })
+    const exprInput = h('input', { type: 'text', value: initialScheduleExpr, placeholder: initialHint.placeholder, oninput: () => { setFieldError(exprInput, exprErr, '') } })
     const exprHintEl = h('div', { class: 'hint' }, initialHint.hint)
     const tzInput = h('input', { type: 'text', value: initialTz, placeholder: 'Asia/Shanghai' })
     const labelsInput = h('input', { type: 'text', value: initialLabels, placeholder: 'linux, office' })
@@ -127,14 +123,10 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     const mcpsInput = h('input', { type: 'text', value: initialMcps, placeholder: t('留空表示不挂载 MCP') })
     const skillsInput = h('input', { type: 'text', value: initialSkills, placeholder: t('留空继承服务账号可用 Skill') })
     const kbSpacesInput = h('input', { type: 'text', value: initialKbSpaces, placeholder: t('输入知识空间 ID，逗号分隔') })
-    const maxConcInput = h('input', { type: 'number', min: '1', max: '20', value: initialMaxConc })
-    const maxAttemptsInput = h('input', { type: 'number', min: '1', max: '5', value: initialMaxAttempts })
-    const timeoutInput = h('input', { type: 'number', min: '30', max: '86400', value: initialTimeout })
+    const maxConcInput = h('input', { type: 'number', min: '1', max: '20', value: initialMaxConc, oninput: () => { setFieldError(maxConcInput, maxConcErr, '') } })
+    const maxAttemptsInput = h('input', { type: 'number', min: '1', max: '5', value: initialMaxAttempts, oninput: () => { setFieldError(maxAttemptsInput, maxAttemptsErr, '') } })
+    const timeoutInput = h('input', { type: 'number', min: '30', max: '86400', value: initialTimeout, oninput: () => { setFieldError(timeoutInput, timeoutErr, '') } })
     const archivePrefixInput = h('input', { type: 'text', value: initialArchivePrefix, placeholder: 'reports/daily' })
-    const localDeviceOptions: Array<[string, string]> = [...deviceOptions]
-    if (initialTargetDeviceId !== '' && !activeDevices.some((d) => d.id === initialTargetDeviceId)) {
-      localDeviceOptions.push([initialTargetDeviceId, initialTargetDeviceId])
-    }
     const notifyHost = h('div')
     const renderNotifyControl = (restoreFocus = false): void => {
       notifyHost.replaceChildren(segmentedControl(
@@ -202,6 +194,19 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     const maxAttemptsErr = h('div', { class: 'error', role: 'alert' })
     const timeoutErr = h('div', { class: 'error', role: 'alert' })
 
+    const ownerSelect = select(accountOptions, ownerUserId, (v) => {
+      ownerUserId = v
+      setFieldError(ownerSelect, ownerErr, '')
+    }, t('执行身份'))
+    const permSelect = select(permOptions, permissionMode, (v) => {
+      permissionMode = v as ScheduledJobRecord['permission_mode']
+      if (securityProfile === 'strict' && permissionMode === 'danger-full-access') {
+        setFieldError(permSelect, permErr, t('严格安全等级禁止选择完全访问权限模式'))
+      } else {
+        setFieldError(permSelect, permErr, '')
+      }
+    }, t('权限模式'))
+
     const secHost = h('div')
     const renderSecControl = (restoreFocus = false): void => {
       secHost.replaceChildren(segmentedControl(
@@ -216,9 +221,9 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           onchange: (val) => {
             securityProfile = val === 'relaxed' || val === 'standard' ? val : 'strict'
             if (securityProfile === 'strict' && permissionMode === 'danger-full-access') {
-              setFieldError(null, permErr, t('严格安全等级禁止选择完全访问权限模式'))
+              setFieldError(permSelect, permErr, t('严格安全等级禁止选择完全访问权限模式'))
             } else {
-              setFieldError(null, permErr, '')
+              setFieldError(permSelect, permErr, '')
             }
             renderSecControl(true)
           },
@@ -271,13 +276,13 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         || timeoutInput.value !== initialTimeout
         || archiveSpaceId !== initialArchiveSpace
         || archivePrefixInput.value !== initialArchivePrefix
-        || targetDeviceId !== initialTargetDeviceId
         || notifyPolicy !== initialNotifyPolicy,
       build: (close) => ({
         body: [
           noActiveAccounts ? callout('warn', t('暂无启用中的服务账号，请先前往「服务账号」创建后再配置定时任务')) : null,
+          hadLegacyTargetDevice ? callout('warn', t('该组织任务曾绑定成员个人设备，保存后将自动清除定向绑定并改由 Runner 节点标签调度')) : null,
           field(t('任务名称'), nameInput, null, nameErr),
-          field(t('执行身份（服务账号）'), select(accountOptions, ownerUserId, (v) => { ownerUserId = v }, t('执行身份')), null, ownerErr),
+          field(t('执行身份（服务账号）'), ownerSelect, null, ownerErr),
           field(t('任务指令 (Prompt)'), promptInput, null, promptErr),
           field(t('调度类型'), select(kindOptions, scheduleKind, (v) => {
             scheduleKind = v as ScheduledJobRecord['schedule_kind']
@@ -288,17 +293,9 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           field(t('调度表达式'), exprInput, exprHintEl, exprErr),
           field(t('时区 (IANA)'), tzInput),
           field(t('目标节点标签'), labelsInput, t('逗号分隔，留空匹配任意可用节点')),
-          field(t('定向电脑节点（可选）'), select(localDeviceOptions, targetDeviceId, (v) => { targetDeviceId = v }, t('定向电脑节点（可选）')), t('指定后任务仅派发到该自主电脑节点或虚拟桌面执行')),
           field(t('IM 通知策略'), notifyHost, t('终态结果或失败告警将推送至任务绑定的企业 IM 会话')),
           field(t('安全防护等级'), secHost),
-          field(t('权限模式'), select(permOptions, permissionMode, (v) => {
-            permissionMode = v as ScheduledJobRecord['permission_mode']
-            if (securityProfile === 'strict' && permissionMode === 'danger-full-access') {
-              setFieldError(null, permErr, t('严格安全等级禁止选择完全访问权限模式'))
-            } else {
-              setFieldError(null, permErr, '')
-            }
-          }, t('权限模式')), null, permErr),
+          field(t('权限模式'), permSelect, null, permErr),
           field(t('重叠策略'), select(overlapOptions, overlapPolicy, (v) => { overlapPolicy = v as ScheduledJobRecord['overlap_policy'] }, t('重叠策略'))),
           field(t('最大并发数'), maxConcInput, t('范围 1–20'), maxConcErr),
           field(t('最大尝试次数'), maxAttemptsInput, t('范围 1–5；含写操作任务请保持为 1'), maxAttemptsErr),
@@ -307,7 +304,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           field(t('允许 MCP ID'), h('div', {}, mcpHint, mcpsInput)),
           field(t('允许 Skill ID'), h('div', {}, skillHint, skillsInput)),
           field(t('允许知识空间 ID'), h('div', {}, kbHint, kbSpacesInput)),
-          preloadCard,
+          field(t('知识库预载'), preloadCard),
           field(t('产物归档知识空间'), select(spaceOptions, archiveSpaceId, (v) => { archiveSpaceId = v }, t('产物归档知识空间'))),
           field(t('归档路径前缀'), archivePrefixInput),
         ].filter(Boolean),
@@ -320,17 +317,17 @@ export async function render(ctx: ConsoleContext): Promise<void> {
               const nameVal = nameInput.value.trim()
               const promptVal = promptInput.value.trim()
               const exprVal = exprInput.value.trim()
-              if (setFieldError(nameInput, nameErr, nameVal === '' ? t('请输入任务名称') : '')) return
-              if (setFieldError(null, ownerErr, (!ownerUserId || !activeAccountIds.has(ownerUserId)) ? t('请先创建并选择启用中的服务账号') : '')) return
-              if (setFieldError(promptInput, promptErr, promptVal === '' ? t('请输入任务指令') : '')) return
-              if (setFieldError(exprInput, exprErr, exprVal === '' ? t('请输入调度表达式') : '')) return
-              if (setFieldError(null, permErr, securityProfile === 'strict' && permissionMode === 'danger-full-access' ? t('严格安全等级禁止选择完全访问权限模式') : '')) return
+              if (setFieldError(nameInput, nameErr, nameVal === '' ? t('请输入任务名称') : '')) { nameInput.focus(); return }
+              if (setFieldError(ownerSelect, ownerErr, (!ownerUserId || !activeAccountIds.has(ownerUserId)) ? t('请先创建并选择启用中的服务账号') : '')) { ownerSelect.focus(); return }
+              if (setFieldError(promptInput, promptErr, promptVal === '' ? t('请输入任务指令') : '')) { promptInput.focus(); return }
+              if (setFieldError(exprInput, exprErr, exprVal === '' ? t('请输入调度表达式') : '')) { exprInput.focus(); return }
+              if (setFieldError(permSelect, permErr, securityProfile === 'strict' && permissionMode === 'danger-full-access' ? t('严格安全等级禁止选择完全访问权限模式') : '')) { permSelect.focus(); return }
               const maxConcurrency = parseIntInRange(maxConcInput, maxConcErr, 1, 20, t('最大并发数须为 1–20 的整数'))
-              if (maxConcurrency === null) return
+              if (maxConcurrency === null) { maxConcInput.focus(); return }
               const maxAttempts = parseIntInRange(maxAttemptsInput, maxAttemptsErr, 1, 5, t('最大尝试次数须为 1–5 的整数'))
-              if (maxAttempts === null) return
+              if (maxAttempts === null) { maxAttemptsInput.focus(); return }
               const timeoutSeconds = parseIntInRange(timeoutInput, timeoutErr, 30, 86400, t('超时时间须为 30–86400 秒的整数'))
-              if (timeoutSeconds === null) return
+              if (timeoutSeconds === null) { timeoutInput.focus(); return }
 
               const allowedModels = parseCsvList(modelsInput.value)
               const allowedSkills = parseCsvList(skillsInput.value)
@@ -355,7 +352,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
                 kbPreloadFiles,
                 archiveKbSpaceId: archiveSpaceId || null,
                 archiveKbPrefix: archivePrefixInput.value.trim() || null,
-                targetDeviceId: targetDeviceId || null,
+                targetDeviceId: preservedTargetDeviceId,
                 notifyPolicy,
               }
               const btn = ev.currentTarget as HTMLButtonElement
@@ -442,6 +439,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     [
       {
         label: t('任务名称'),
+        className: 'wrap',
         cell: (row) => {
           const isPersonal = row.source_kind === 'personal_synced'
           const disablePending = row.last_run_status === 'admin_disable_requested'
@@ -458,11 +456,12 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       { label: t('执行身份 / 所属成员'), cell: (row) => row.ownerName ?? row.owner_user_id },
       {
         label: t('调度规则'),
+        className: 'wrap',
         cell: (row) => h('div', {},
           h('div', { class: 'mono' }, `${row.schedule_kind} ${row.schedule_expr}`),
           h('div', { class: 'cell-sub' }, `${row.time_zone}${row.source_kind !== 'personal_synced' ? ` · ${row.notify_policy === 'always' ? t('每次完成通知') : t('仅失败告警')}` : ''}`)),
       },
-      { label: t('下次运行'), cell: (row) => row.next_run_at ? timestamp(row.next_run_at, row.time_zone) : '—' },
+      { label: t('下次运行'), className: 'num', cell: (row) => row.next_run_at ? timestamp(row.next_run_at, row.time_zone) : '—' },
       {
         label: t('最近结果'),
         cell: (row) => {
