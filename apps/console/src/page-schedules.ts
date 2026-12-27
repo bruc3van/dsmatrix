@@ -32,6 +32,7 @@ function scheduleExprHint(kind: ScheduledJobRecord['schedule_kind']): { placehol
 export async function render(ctx: ConsoleContext): Promise<void> {
   const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const canEdit = ctx.canManageSystem()
+  const canDisablePersonal = ctx.canManageSystem() || ctx.canManageSecurity()
 
   const [jobs, accounts, kbSpaces] = await Promise.all([
     api<ScheduledJobRecord[]>('GET', '/admin/api/schedules', undefined, reqOpts),
@@ -341,15 +342,39 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     })
   }
 
+  const disablePersonalJob = async (job: ScheduledJobRecord, btn: HTMLButtonElement): Promise<void> => {
+    const ok = await confirmAction({
+      title: t('远端停用个人日程'),
+      text: tf('确定向端侧下发停用指令，暂停个人日程「{name}」？端侧将在下次同步时执行停用并回执结果。', { name: job.name }),
+      confirmLabel: t('确认停用'),
+      danger: true,
+    })
+    if (!ok) return
+    await busy(btn, async () => {
+      await api('POST', `/admin/api/schedules/${encodeURIComponent(job.id)}/disable-personal`, {})
+      toast(t('已下发远端停用指令'))
+      await ctx.refresh()
+    })
+  }
+
   const jobsTable = table<ScheduledJobRecord>(
     [
       {
         label: t('任务名称'),
-        cell: (row) => h('div', {},
-          h('div', { class: 'cell-title' }, row.name),
-          h('div', { class: 'cell-sub mono' }, row.id)),
+        cell: (row) => {
+          const isPersonal = row.source_kind === 'personal_synced'
+          const disablePending = row.last_run_status === 'admin_disable_requested'
+          return h('div', {},
+            h('div', { class: 'cell-title' },
+              row.name,
+              isPersonal ? ' ' : null,
+              isPersonal ? badge(t('个人同步'), 'plain') : null,
+              isPersonal && disablePending ? ' ' : null,
+              isPersonal && disablePending ? badge(t('待端侧停用'), 'warn') : null),
+            h('div', { class: 'cell-sub mono' }, row.id))
+        },
       },
-      { label: t('服务账号'), cell: (row) => row.ownerName ?? row.owner_user_id },
+      { label: t('执行身份 / 所属成员'), cell: (row) => row.ownerName ?? row.owner_user_id },
       {
         label: t('调度规则'),
         cell: (row) => h('div', {},
@@ -367,31 +392,46 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       },
       {
         label: t('启用'),
-        cell: (row) => canEdit
-          ? switchControl({
-            checked: row.enabled,
-            label: tf('启用定时任务 {name}', { name: row.name }),
-            onchange: (next, ev, setVisual) => {
-              void toggleJobEnabled(row, next, ev.currentTarget as HTMLButtonElement, setVisual)
-            },
-          })
-          : badge(row.enabled ? t('已启用') : t('已暂停'), row.enabled ? 'ok' : 'plain'),
+        cell: (row) => {
+          if (row.source_kind === 'personal_synced') {
+            return badge(row.enabled ? t('已启用') : t('已暂停'), row.enabled ? 'ok' : 'plain')
+          }
+          return canEdit
+            ? switchControl({
+              checked: row.enabled,
+              label: tf('启用定时任务 {name}', { name: row.name }),
+              onchange: (next, ev, setVisual) => {
+                void toggleJobEnabled(row, next, ev.currentTarget as HTMLButtonElement, setVisual)
+              },
+            })
+            : badge(row.enabled ? t('已启用') : t('已暂停'), row.enabled ? 'ok' : 'plain')
+        },
       },
       {
         label: t('操作'),
         className: 'right',
-        cell: (row) => canEdit
-          ? h('div', { class: 'row-actions' },
-            button(t('立即运行'), {
-              kind: 'small',
-              onclick: (ev) => { void triggerJob(row, ev.currentTarget as HTMLButtonElement) },
-            }),
-            button(t('编辑'), { kind: 'small', onclick: () => openEditor(row) }),
-            button(t('删除'), {
-              kind: 'small danger-outline',
-              onclick: (ev) => { void deleteJob(row, ev.currentTarget as HTMLButtonElement) },
-            }))
-          : '—',
+        cell: (row) => {
+          if (row.source_kind === 'personal_synced') {
+            if (!canDisablePersonal || !row.enabled || row.last_run_status === 'admin_disable_requested') return '—'
+            return h('div', { class: 'row-actions' },
+              button(t('远端停用'), {
+                kind: 'small danger-outline',
+                onclick: (ev) => { void disablePersonalJob(row, ev.currentTarget as HTMLButtonElement) },
+              }))
+          }
+          return canEdit
+            ? h('div', { class: 'row-actions' },
+              button(t('立即运行'), {
+                kind: 'small',
+                onclick: (ev) => { void triggerJob(row, ev.currentTarget as HTMLButtonElement) },
+              }),
+              button(t('编辑'), { kind: 'small', onclick: () => openEditor(row) }),
+              button(t('删除'), {
+                kind: 'small danger-outline',
+                onclick: (ev) => { void deleteJob(row, ev.currentTarget as HTMLButtonElement) },
+              }))
+            : '—'
+        },
       },
     ],
     jobs,
@@ -412,7 +452,11 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         ? [button(t('新建定时任务'), { kind: 'primary', iconName: 'plus', onclick: () => openEditor() })]
         : [],
     }),
-    !canEdit ? readOnlyBanner(t('当前角色仅可只读查看定时任务；创建、触发或编辑需由系统管理员操作')) : null,
+    !canEdit
+      ? readOnlyBanner(canDisablePersonal
+          ? t('安全保密管理员可查看定时任务并向个人同步日程下发远端停用指令；创建、触发或编辑企业定时任务需由系统管理员操作')
+          : t('当前角色仅可只读查看定时任务；创建、触发或编辑需由系统管理员操作'))
+      : null,
     panel({ title: t('定时任务列表'), body: jobsTable, flush: true }),
   ].filter(Boolean))
 }

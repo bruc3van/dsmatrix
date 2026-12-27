@@ -71,6 +71,7 @@ const SERVER_DOCKER_TRIGGER_PREFIXES = [
   'apps/console/',
   'packages/protocol/',
   'packages/security-policy/',
+  'packages/orchestrator/',
 ]
 
 const SERVER_DOCKER_TRIGGER_FILES = new Set([

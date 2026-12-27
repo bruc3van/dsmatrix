@@ -661,6 +661,34 @@ if (existsSync(join(ROOT_DIR, 'node_modules', 'js-yaml', 'package.json'))) {
 
   const lintUpstreamSrc = readFileSync(join(ROOT_DIR, 'scripts', 'lint-upstream-patched.mjs'), 'utf8')
   assert.equal(/shell:\s*(?:true|process\.platform)/u.test(lintUpstreamSrc), false, 'scripts/lint-upstream-patched.mjs must not trigger Node DEP0190 via shell: true with args')
+
+  // Verify orchestrator env var names stay aligned across compose manifests, .env.example, Dockerfile.orchestrator, and CLI.
+  const requiredOrchEnvs = [
+    'DSMATRIX_ORCHESTRATOR_HOST',
+    'DSMATRIX_ORCHESTRATOR_PORT',
+    'DSMATRIX_ORCHESTRATOR_TOKEN',
+    'DSMATRIX_ORCHESTRATOR_ALLOWED_IMAGES',
+    'DSMATRIX_CONTAINER_RUNTIME',
+    'DSMATRIX_EXEC_NETWORK',
+    'DSMATRIX_ORCHESTRATOR_MAX_ACTIVE',
+  ]
+  const orchCliSrc = readFileSync(join(ROOT_DIR, 'packages', 'orchestrator', 'src', 'cli.ts'), 'utf8')
+  const orchDockerfileSrc = readFileSync(join(ROOT_DIR, 'deploy', 'Dockerfile.orchestrator'), 'utf8')
+  const envExampleSrc = readFileSync(join(ROOT_DIR, 'deploy', '.env.example'), 'utf8')
+  for (const composeRel of ['deploy/docker-compose.yml', 'deploy/offline/compose.yaml']) {
+    const composeSrc = readFileSync(join(ROOT_DIR, composeRel), 'utf8')
+    for (const envName of requiredOrchEnvs) {
+      assert.ok(composeSrc.includes(envName), `${composeRel} must declare ${envName}`)
+      assert.ok(orchCliSrc.includes(envName), `packages/orchestrator/src/cli.ts must read ${envName}`)
+    }
+    assert.equal(composeSrc.includes('DSMATRIX_DOCKER_NETWORK'), false, `${composeRel} must use DSMATRIX_EXEC_NETWORK instead of stale DSMATRIX_DOCKER_NETWORK`)
+  }
+  for (const envName of ['DSMATRIX_ORCHESTRATOR_HOST', 'DSMATRIX_ORCHESTRATOR_PORT']) {
+    assert.ok(orchDockerfileSrc.includes(envName), `deploy/Dockerfile.orchestrator must declare ${envName}`)
+  }
+  for (const envName of requiredOrchEnvs.filter((k) => k !== 'DSMATRIX_ORCHESTRATOR_HOST' && k !== 'DSMATRIX_ORCHESTRATOR_PORT')) {
+    assert.ok(envExampleSrc.includes(envName), `deploy/.env.example must document ${envName}`)
+  }
 }
 
 function resolvePython3() {

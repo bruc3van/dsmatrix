@@ -10,6 +10,7 @@
     "start": "node src/main.ts"
   },
   "dependencies": {
+    "@dsmatrix/orchestrator": "workspace:*",
     "@dsmatrix/protocol": "workspace:*",
     "@dsmatrix/security-policy": "workspace:*",
     "jose": "6.2.17",

@@ -7,7 +7,9 @@
 
 import { applyEnterprisePolicy, type PolicyConfig, type PolicyContext } from '../pro/enterprise/policy-plugin.ts'
 import { applySecurityGuard, type SecurityGuardContext } from './host/security/guard-plugin.ts'
+import { attachSessionCatalogSync } from './host/session-catalog-sync.ts'
 import { registerCompanySkillAssistant, type SkillSubmitConfig } from './host/skill-assistant.ts'
+import { registerWorkbenchRemoteService, type WorkbenchRpcConfig } from './host/workbench-rpc.ts'
 
 export const name = 'dsmatrix-workbench'
 
@@ -24,13 +26,16 @@ function parseSkillSubmitConfig(raw: unknown): SkillSubmitConfig | undefined {
 }
 
 type WorkbenchHostContext = PolicyContext & SecurityGuardContext
+type WorkbenchHostConfig = PolicyConfig & WorkbenchRpcConfig
 
-export function apply(ctx?: WorkbenchHostContext, config?: PolicyConfig): void {
+export function apply(ctx?: WorkbenchHostContext, config?: WorkbenchHostConfig): void {
   if (ctx === undefined) return
   const securityGuardOwnsTools = typeof config?.clientHome === 'string' && config.clientHome.trim() !== ''
   applyEnterprisePolicy(ctx, config, { skipToolsPolicy: securityGuardOwnsTools })
   applySecurityGuard(ctx, config)
   if (config?.enterprise === true) {
+    registerWorkbenchRemoteService(ctx as Parameters<typeof registerWorkbenchRemoteService>[0], config)
+    attachSessionCatalogSync(ctx as Parameters<typeof attachSessionCatalogSync>[0])
     const skillSubmit = parseSkillSubmitConfig(config.skillSubmit)
     if (skillSubmit !== undefined) {
       registerCompanySkillAssistant(ctx as Parameters<typeof registerCompanySkillAssistant>[0], skillSubmit)

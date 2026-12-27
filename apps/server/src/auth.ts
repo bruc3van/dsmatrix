@@ -23,7 +23,8 @@
  * @module @dsmatrix/server/auth
  */
 
-import { OAUTH_CLIENT_ID, pkceChallenge } from '@dsmatrix/protocol'
+import { DEVICE_CODE_GRANT_TYPE, OAUTH_CLIENT_ID, pkceChallenge, type DeviceCodeStartResponse } from '@dsmatrix/protocol'
+import { randomBytes } from 'node:crypto'
 import type { ServerConfig } from './config.ts'
 import { newId, randomToken, safeEqual, sha256 } from './crypto.ts'
 import { retryTransaction } from './db.ts'
@@ -34,10 +35,13 @@ import { isFullOrSplitAdminRole, passwordLoginModeOf, type PasswordLoginMode, ty
 
 const FLOW_TTL_MS = 10 * 60 * 1000
 const CODE_TTL_MS = 2 * 60 * 1000
+const DEVICE_CODE_TTL_MS = 10 * 60 * 1000
+const DEVICE_CODE_INTERVAL_SECONDS = 5
+const USER_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
 const BOOTSTRAP_TTL_MS = 8 * 60 * 60 * 1000
 const IDLE_TOUCH_THROTTLE_MS = 30_000
 
-export type FlowKind = 'client' | 'console'
+export type FlowKind = 'client' | 'console' | 'device' | 'web_app'
 
 export interface Flow {
   id: string
@@ -99,6 +103,8 @@ export interface AuthHooks {
   canOpenConsole?(person: User): Promise<boolean>
   /** Called when a rotated refresh token is replayed so device keys and tokens can be revoked immediately. */
   onRefreshReused?(info: { userId: string; deviceId: string | null; sessionId: string }): Promise<void>
+  /** Called immediately when a session or user is revoked/expired so active web tunnels and peers can disconnect. */
+  onSessionRevoked?(info: { sessionId?: string; userId?: string; reason?: string }): void
 }
 
 export function createAuth(store: Store, config: ServerConfig, initialConnectors: readonly SignInConnector[], hooks: AuthHooks = {}) {
@@ -173,6 +179,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     )
     await store.db.run('DELETE FROM access_tokens WHERE session_id = $1', [sessionId])
     if (changed === 1) {
+      hooks.onSessionRevoked?.({ sessionId, userId, reason: 'idle_timeout' })
       await store.audit({ actorType: 'system', actorId: userId, action: 'session.idle_expired', target: sessionId, detail: { kind } })
     }
   }
@@ -487,7 +494,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     const mode = passwordLoginModeOf(tenant)
     if (mode === 'off') throw new HttpError(403, 'password_login_disabled', 'Password sign-in is disabled for this organisation.')
     const current = await flow(flowId)
-    if (current.kind === 'client' && mode !== 'all') throw new HttpError(403, 'password_login_disabled', 'Password sign-in is disabled for this organisation.')
+    if (current.kind !== 'console' && mode !== 'all') throw new HttpError(403, 'password_login_disabled', 'Password sign-in is disabled for this organisation.')
     await store.db.run(
       'UPDATE login_flows SET idp = NULL, idp_nonce = NULL, idp_verifier = NULL, pending_user_id = NULL WHERE tenant_id = $1 AND id = $2',
       [store.tenantId, current.id],
@@ -553,13 +560,13 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     })
   }
 
-  async function completePasswordChange(flowId: string, newPassword: string, confirmPassword: string, expectedKind?: 'client' | 'console'): Promise<PasswordChangeFlowResult> {
+  async function completePasswordChange(flowId: string, newPassword: string, confirmPassword: string, expectedKind?: FlowKind): Promise<PasswordChangeFlowResult> {
     const tenant = await store.tenant()
     const mode = passwordLoginModeOf(tenant)
     if (mode === 'off') throw new HttpError(403, 'password_login_disabled', 'Password sign-in is disabled for this organisation.')
     const current = await flow(flowId)
     if (expectedKind !== undefined && current.kind !== expectedKind) throw new HttpError(400, 'login_state')
-    if (current.kind === 'client' && mode !== 'all') throw new HttpError(403, 'password_login_disabled', 'Password sign-in is disabled for this organisation.')
+    if (current.kind !== 'console' && mode !== 'all') throw new HttpError(403, 'password_login_disabled', 'Password sign-in is disabled for this organisation.')
     if (current.pending_user_id === null) throw new HttpError(400, 'login_state')
     const record = await store.userAuthRecord(current.pending_user_id)
     if (record === undefined) throw new HttpError(400, 'login_state')
@@ -666,7 +673,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     return redirect.href
   }
 
-  async function createSession(person: User, kind: 'client' | 'console'): Promise<{ sessionId: string; refreshToken: string; accessToken: string; expiresIn: number }> {
+  async function createSession(person: User, kind: 'client' | 'console' | 'web'): Promise<{ sessionId: string; refreshToken: string; accessToken: string; expiresIn: number }> {
     const sessionId = newId('ses')
     const refreshToken = randomToken(32)
     const now = Date.now()
@@ -764,6 +771,59 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
         throw new HttpError(400, 'invalid_grant')
       }
       issued = { refreshToken, accessToken: await issueAccess(session.id, session.user_id), expiresIn: config.accessTokenSeconds }
+    } else if (grant === DEVICE_CODE_GRANT_TYPE) {
+      const deviceCode = form.get('device_code') ?? ''
+      if (deviceCode === '') throw new HttpError(400, 'invalid_grant')
+      const hash = sha256(deviceCode)
+      const now = Date.now()
+      const row = await store.db.get<{
+        status: string
+        user_id: string | null
+        interval_seconds: number
+        last_polled_at: number | null
+        expires_at: number
+      }>(
+        'SELECT status, user_id, interval_seconds, last_polled_at, expires_at FROM device_auth_codes WHERE tenant_id = $1 AND device_code_hash = $2',
+        [store.tenantId, hash],
+      )
+      if (row === undefined || Number(row.expires_at) < now) {
+        if (row !== undefined) {
+          await store.db.run('DELETE FROM device_auth_codes WHERE tenant_id = $1 AND device_code_hash = $2', [store.tenantId, hash])
+        }
+        throw new HttpError(400, 'expired_token')
+      }
+      if (row.status === 'consumed') throw new HttpError(400, 'invalid_grant')
+      if (row.status === 'denied') throw new HttpError(400, 'access_denied')
+      if (row.status === 'pending') {
+        const minGapMs = Math.max(1, Number(row.interval_seconds)) * 1000
+        if (row.last_polled_at !== null && now - Number(row.last_polled_at) < minGapMs) {
+          const nextInterval = Math.min(30, Number(row.interval_seconds) + 5)
+          await store.db.run(
+            'UPDATE device_auth_codes SET last_polled_at = $1, interval_seconds = $2 WHERE tenant_id = $3 AND device_code_hash = $4',
+            [now, nextInterval, store.tenantId, hash],
+          )
+          throw new HttpError(400, 'slow_down')
+        }
+        await store.db.run(
+          'UPDATE device_auth_codes SET last_polled_at = $1 WHERE tenant_id = $2 AND device_code_hash = $3',
+          [now, store.tenantId, hash],
+        )
+        throw new HttpError(400, 'authorization_pending')
+      }
+      if (row.status !== 'approved' || row.user_id === null) {
+        throw new HttpError(400, 'invalid_grant')
+      }
+      const consumed = await store.db.run(
+        "UPDATE device_auth_codes SET status = 'consumed' WHERE tenant_id = $1 AND device_code_hash = $2 AND status = 'approved' AND expires_at >= $3",
+        [store.tenantId, hash, now],
+      )
+      if (consumed !== 1) throw new HttpError(400, 'invalid_grant')
+      person = await store.user(row.user_id)
+      if (person?.status !== 'active' || person.account_kind !== 'human') {
+        throw new HttpError(403, 'user_disabled')
+      }
+      issued = await createSession(person, 'client')
+      await store.audit({ actorType: 'user', actorId: person.id, action: 'login.succeeded', detail: { client: OAUTH_CLIENT_ID, grant: 'device_code' } })
     } else {
       throw new HttpError(400, 'unsupported_grant_type')
     }
@@ -791,6 +851,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
       await store.db.run('UPDATE sessions SET revoked = 1 WHERE id = $1 AND revoked = 0', [sessionId])
     }
     await store.db.run('DELETE FROM access_tokens WHERE session_id = $1', [sessionId])
+    hooks.onSessionRevoked?.({ sessionId, ...(reason !== undefined ? { reason } : {}) })
   }
 
   async function ensureSessionDevice(sessionId: string, deviceId: string): Promise<void> {
@@ -798,8 +859,8 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
   }
 
   async function revokeDeviceSessions(deviceId: string, reason: 'device_evicted' | 'device_revoked'): Promise<void> {
-    const rows = await store.db.all<{ id: string }>(
-      'SELECT id FROM sessions WHERE tenant_id = $1 AND device_id = $2 AND revoked = 0',
+    const rows = await store.db.all<{ id: string; user_id: string }>(
+      'SELECT id, user_id FROM sessions WHERE tenant_id = $1 AND device_id = $2 AND revoked = 0',
       [store.tenantId, deviceId],
     )
     await store.db.run(
@@ -808,6 +869,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     )
     for (const row of rows) {
       await store.db.run('DELETE FROM access_tokens WHERE session_id = $1', [row.id])
+      hooks.onSessionRevoked?.({ sessionId: row.id, userId: row.user_id, reason })
     }
   }
 
@@ -823,6 +885,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     const deviceIds = new Set<string>()
     for (const row of rows) {
       await store.db.run('DELETE FROM access_tokens WHERE session_id = $1', [row.id])
+      hooks.onSessionRevoked?.({ sessionId: row.id, userId, reason })
       if (row.device_id !== null && row.device_id !== '') deviceIds.add(row.device_id)
     }
     return [...deviceIds]
@@ -835,6 +898,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
       await store.db.run('UPDATE sessions SET revoked = 1 WHERE tenant_id = $1 AND user_id = $2 AND revoked = 0', [store.tenantId, userId])
     }
     await store.db.run('DELETE FROM access_tokens WHERE tenant_id = $1 AND user_id = $2', [store.tenantId, userId])
+    hooks.onSessionRevoked?.({ userId, ...(reason !== undefined ? { reason } : {}) })
   }
 
   /** The person behind a bearer access token, or a specific invalid reason. */
@@ -969,9 +1033,203 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     await store.db.run("UPDATE sessions SET revoked = 1 WHERE refresh_hash = $1 AND tenant_id = $2 AND kind IN ('console', 'bootstrap')", [sha256(cookie), store.tenantId])
   }
 
+  function normalizeUserCode(raw: string): string {
+    const clean = raw.toUpperCase().replace(/[^A-Z0-9]/gu, '')
+    if (clean.length !== 8) return ''
+    return clean.slice(0, 4) + '-' + clean.slice(4)
+  }
+
+  function generateUserCode(): string {
+    const bytes = randomBytes(8)
+    let chars = ''
+    for (let i = 0; i < 8; i += 1) {
+      chars += USER_CODE_ALPHABET[(bytes[i] ?? 0) % USER_CODE_ALPHABET.length]
+    }
+    return chars.slice(0, 4) + '-' + chars.slice(4)
+  }
+
+  async function startDeviceCode(clientId: string): Promise<DeviceCodeStartResponse> {
+    if (clientId !== OAUTH_CLIENT_ID) throw new HttpError(400, 'invalid_client')
+    const now = Date.now()
+    await store.db.run('DELETE FROM device_auth_codes WHERE tenant_id = $1 AND expires_at < $2', [store.tenantId, now])
+    const pendingCount = await store.db.get<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM device_auth_codes WHERE tenant_id = $1 AND status = 'pending' AND expires_at >= $2",
+      [store.tenantId, now],
+    )
+    if (Number(pendingCount?.n ?? 0) >= 200) {
+      throw new HttpError(429, 'too_many_pending_device_codes', 'Too many pending device authorization requests.')
+    }
+    const deviceCode = randomToken(32)
+    const hash = sha256(deviceCode)
+    let userCode = generateUserCode()
+    let inserted = 0
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      inserted = await store.db.run(
+        `INSERT INTO device_auth_codes (device_code_hash, tenant_id, user_code, client_id, status, user_id, interval_seconds, last_polled_at, created_at, expires_at)
+         VALUES ($1, $2, $3, $4, 'pending', NULL, $5, NULL, $6, $7)
+         ON CONFLICT (tenant_id, user_code) DO NOTHING`,
+        [hash, store.tenantId, userCode, clientId, DEVICE_CODE_INTERVAL_SECONDS, now, now + DEVICE_CODE_TTL_MS],
+      )
+      if (inserted === 1) break
+      userCode = generateUserCode()
+    }
+    if (inserted !== 1) {
+      throw new HttpError(503, 'device_code_unavailable', 'Unable to allocate a unique verification code; retry shortly.')
+    }
+    const verificationUri = config.publicUrl.replace(/\/+$/u, '') + '/v1/auth/device'
+    return {
+      device_code: deviceCode,
+      user_code: userCode,
+      verification_uri: verificationUri,
+      verification_uri_complete: `${verificationUri}?user_code=${encodeURIComponent(userCode)}`,
+      expires_in: Math.floor(DEVICE_CODE_TTL_MS / 1000),
+      interval: DEVICE_CODE_INTERVAL_SECONDS,
+    }
+  }
+
+  async function lookupPendingDeviceCode(rawUserCode: string): Promise<{ userCode: string; expiresAt: number } | undefined> {
+    const code = normalizeUserCode(rawUserCode)
+    if (code === '') return undefined
+    const now = Date.now()
+    const row = await store.db.get<{ user_code: string; status: string; expires_at: number }>(
+      'SELECT user_code, status, expires_at FROM device_auth_codes WHERE tenant_id = $1 AND user_code = $2',
+      [store.tenantId, code],
+    )
+    if (row === undefined || row.status !== 'pending' || Number(row.expires_at) < now) return undefined
+    return { userCode: row.user_code, expiresAt: Number(row.expires_at) }
+  }
+
+  async function completeDeviceCode(rawUserCode: string, person: User, approve: boolean, flowId?: string): Promise<void> {
+    if (person.account_kind !== 'human') {
+      throw new HttpError(403, 'service_account_operation_forbidden', 'Service accounts cannot authorize devices.')
+    }
+    if (person.status !== 'active') {
+      throw new HttpError(403, 'user_disabled', 'Your DSMatrix access is disabled.')
+    }
+    const code = normalizeUserCode(rawUserCode)
+    if (code === '') throw new HttpError(400, 'invalid_user_code')
+    if (flowId !== undefined) {
+      const consumed = await store.db.run('DELETE FROM login_flows WHERE tenant_id = $1 AND id = $2', [store.tenantId, flowId])
+      if (consumed !== 1) throw new HttpError(400, 'login_expired')
+    }
+    const now = Date.now()
+    const nextStatus = approve ? 'approved' : 'denied'
+    const updated = await store.db.run(
+      "UPDATE device_auth_codes SET status = $1, user_id = $2 WHERE tenant_id = $3 AND user_code = $4 AND status = 'pending' AND expires_at >= $5",
+      [nextStatus, person.id, store.tenantId, code, now],
+    )
+    if (updated !== 1) throw new HttpError(400, 'expired_token', 'This verification code has expired or was already used.')
+    await store.audit({
+      actorType: 'user',
+      actorId: person.id,
+      action: approve ? 'device_code.approved' : 'device_code.denied',
+      target: code,
+    })
+  }
+
+  async function webSession(person: User, flowId?: string): Promise<{ cookie: string; sessionId: string }> {
+    if (person.account_kind !== 'human') {
+      throw new HttpError(403, 'service_account_operation_forbidden', 'Service accounts cannot sign in to the web workbench.')
+    }
+    if (person.status !== 'active') {
+      throw new HttpError(403, 'user_disabled', 'Your DSMatrix access is disabled.')
+    }
+    if (flowId !== undefined) {
+      const consumed = await store.db.run('DELETE FROM login_flows WHERE tenant_id = $1 AND id = $2', [store.tenantId, flowId])
+      if (consumed !== 1) throw new HttpError(400, 'login_expired', 'This sign-in link expired. Please try signing in again.')
+    }
+    const created = await createSession(person, 'web')
+    await store.audit({ actorType: 'user', actorId: person.id, action: 'web.login', target: created.sessionId })
+    return { cookie: created.refreshToken, sessionId: created.sessionId }
+  }
+
+  async function authenticateWeb(cookie: string | undefined, options: { touch?: boolean } = {}): Promise<ConsoleAuthResult> {
+    if (cookie === undefined || cookie === '') return { status: 'invalid', code: 'unauthorized' }
+    const now = Date.now()
+    const session = await store.db.get<{ id: string; user_id: string; expires_at: number; revoked: number; revoked_reason: string | null; created_at: number; last_active_at: number | null }>(
+      "SELECT id, user_id, expires_at, revoked, revoked_reason, created_at, last_active_at FROM sessions WHERE refresh_hash = $1 AND tenant_id = $2 AND kind = 'web'",
+      [sha256(cookie), store.tenantId],
+    )
+    if (session === undefined) return { status: 'invalid', code: 'unauthorized' }
+    if (Number(session.revoked) !== 0) {
+      return { status: 'invalid', code: session.revoked_reason === 'idle_timeout' ? 'session_idle_expired' : 'unauthorized' }
+    }
+    if (Number(session.expires_at) < now) return { status: 'invalid', code: 'unauthorized' }
+    if (isSessionIdleExpired(session.last_active_at, session.created_at, now, await readIdlePolicy())) {
+      await expireIdleSession(session.id, session.user_id, 'web')
+      return { status: 'invalid', code: 'session_idle_expired' }
+    }
+    const person = await store.user(session.user_id)
+    if (person === undefined || person.status !== 'active' || person.account_kind !== 'human') {
+      return { status: 'invalid', code: 'unauthorized' }
+    }
+    if (options.touch !== false) await touchSession(session.id, session.last_active_at, now)
+    return { status: 'ok', person, sessionId: session.id }
+  }
+
+  async function webLogout(cookie: string): Promise<{ sessionId: string; userId: string } | undefined> {
+    const row = await store.db.get<{ id: string; user_id: string }>(
+      "SELECT id, user_id FROM sessions WHERE refresh_hash = $1 AND tenant_id = $2 AND kind = 'web' AND revoked = 0",
+      [sha256(cookie), store.tenantId],
+    )
+    if (row === undefined) return undefined
+    await revokeSession(row.id, 'web_logout')
+    await store.audit({ actorType: 'user', actorId: row.user_id, action: 'web.logout', target: row.id })
+    return { sessionId: row.id, userId: row.user_id }
+  }
+
+  async function issueWorkspaceBootstrapToken(userId: string, workspaceId: string, ttlMs = 5 * 60 * 1000): Promise<string> {
+    const token = randomToken(32)
+    const now = Date.now()
+    await store.db.run(
+      'INSERT INTO auth_codes (code_hash, tenant_id, user_id, client_redirect, code_challenge, expires_at) VALUES ($1, $2, $3, $4, $5, $6)',
+      [sha256(token), store.tenantId, userId, `web-bootstrap:${workspaceId}`, 'web-bootstrap', now + ttlMs],
+    )
+    return token
+  }
+
+  async function consumeWorkspaceBootstrapToken(token: string, workspaceId: string): Promise<{
+    person: User
+    sessionId: string
+    accessToken: string
+    refreshToken: string
+    expiresIn: number
+  }> {
+    if (token === '' || workspaceId === '') throw new HttpError(401, 'invalid_bootstrap_token')
+    const hash = sha256(token)
+    const expectedRedirect = `web-bootstrap:${workspaceId}`
+    const now = Date.now()
+    const row = await store.db.get<{ user_id: string; client_redirect: string; code_challenge: string; expires_at: number }>(
+      'SELECT user_id, client_redirect, code_challenge, expires_at FROM auth_codes WHERE code_hash = $1 AND tenant_id = $2',
+      [hash, store.tenantId],
+    )
+    const spent = await store.db.run(
+      'DELETE FROM auth_codes WHERE code_hash = $1 AND tenant_id = $2 AND client_redirect = $3 AND code_challenge = $4 AND expires_at >= $5',
+      [hash, store.tenantId, expectedRedirect, 'web-bootstrap', now],
+    )
+    if (row === undefined || spent !== 1 || row.client_redirect !== expectedRedirect || row.code_challenge !== 'web-bootstrap' || Number(row.expires_at) < now) {
+      throw new HttpError(401, 'invalid_bootstrap_token')
+    }
+    const person = await store.user(row.user_id)
+    if (person === undefined || person.status !== 'active' || person.account_kind !== 'human') {
+      throw new HttpError(403, 'user_disabled')
+    }
+    const created = await createSession(person, 'client')
+    return {
+      person,
+      sessionId: created.sessionId,
+      accessToken: created.accessToken,
+      refreshToken: created.refreshToken,
+      expiresIn: created.expiresIn,
+    }
+  }
+
   return {
     setConnectors, signInMethods, callbackUrl, startFlow, flow, redirectTo, callback, devLogin,
     passwordLogin, completePasswordChange, changeOwnPassword,
+    startDeviceCode, lookupPendingDeviceCode, completeDeviceCode,
+    issueWorkspaceBootstrapToken, consumeWorkspaceBootstrapToken,
+    webSession, authenticateWeb, webLogout,
     issueCode, clientErrorRedirect, token, logout, revokeSession, ensureSessionDevice, revokeDeviceSessions, revokeUserSessions,
     touchSession, touchDeviceSession, verifyAndTouchDeviceSession, checkClientSessionIdle, isDeviceSessionActive,
     authenticate, authenticateConsole, authenticateBootstrap, consoleSession, consolePerson, consoleLogout, bootstrapSession, bootstrapValid, bootstrapOpen,

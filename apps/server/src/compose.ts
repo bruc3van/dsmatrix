@@ -34,6 +34,7 @@ import { MCP_PROXY_PREFIX } from './mcp-proxy.ts'
 import type { CatalogModel } from './metering.ts'
 import type { SecurityStore } from './security-store.ts'
 import { tenantBranding, tenantClientUpdatePolicy, tenantPluginRegistry, type Store, type User } from './store.ts'
+import type { WebWorkspaceStore } from './web-workspace-store.ts'
 
 /** Reissue a gateway key this long before it expires. */
 export const GATEWAY_KEY_RENEW_BEFORE_MS = 3 * 24 * 60 * 60 * 1000
@@ -110,6 +111,7 @@ export interface ComposeCapabilities {
   skillBlobs?: boolean
   securityPolicy?: boolean
   telemetry?: boolean
+  preferences?: boolean
 }
 
 export interface ResolvedComposeCapabilities {
@@ -126,6 +128,7 @@ export interface ResolvedComposeCapabilities {
   readonly skillBlobs: boolean
   readonly securityPolicy: boolean
   readonly telemetry: boolean
+  readonly preferences: boolean
 }
 
 export function resolveComposeCapabilities(protocol: number): ResolvedComposeCapabilities {
@@ -143,6 +146,7 @@ export function resolveComposeCapabilities(protocol: number): ResolvedComposeCap
     skillBlobs: protocol >= 10,
     securityPolicy: protocol >= 11,
     telemetry: protocol >= 14,
+    preferences: protocol >= 15,
   }
 }
 
@@ -161,6 +165,7 @@ function normalizeComposeCapabilities(capabilities: ComposeCapabilities = {}): R
     skillBlobs: capabilities.skillBlobs === true,
     securityPolicy: capabilities.securityPolicy === true,
     telemetry: capabilities.telemetry === true,
+    preferences: capabilities.preferences === true,
   }
 }
 
@@ -176,6 +181,7 @@ function capabilitiesCacheTag(caps: ResolvedComposeCapabilities): string {
     + (caps.knowledge ? 'k' : '-')
     + (caps.knowledgeWorkspace ? 'w' : '-')
     + (caps.securityPolicy ? 's' : '-')
+    + (caps.preferences ? 'f' : '-')
 }
 
 export interface CatalogSnapshot {
@@ -283,6 +289,7 @@ export function createComposer(
   publishedClientVersion?: () => Promise<string | undefined>,
   knowledgeStore?: KnowledgeStore,
   securityStore?: SecurityStore,
+  webWorkspaceStore?: WebWorkspaceStore,
 ): Composer {
   /** One entry per person, valid for one tenant revision, market-token rotation bucket, and (for v9+) kb_revision. */
   const MAX_COMPOSE_CACHE = 5_000
@@ -321,6 +328,7 @@ export function createComposer(
       knowledge: includeKnowledge,
       knowledgeWorkspace: includeKnowledgeWorkspace,
       securityPolicy: includeSecurityPolicy,
+      preferences: includePreferences,
     } = caps
     const cacheVer = store.cacheVersion()
     const tenant = await store.tenant()
@@ -612,6 +620,18 @@ export function createComposer(
       }
     }
     const branding = includeBranding ? tenantBranding(tenant) : undefined
+    let desiredPreferences: DesiredState['preferences']
+    if (includePreferences && webWorkspaceStore !== undefined && person.account_kind === 'human') {
+      const prefs = await webWorkspaceStore.getPreferences(person.id)
+      if (prefs.updatedAt !== null || prefs.manualPlugins.length > 0 || prefs.defaultModel !== null || Object.keys(prefs.uiPrefs).length > 0) {
+        desiredPreferences = {
+          manualPlugins: prefs.manualPlugins,
+          defaultModel: prefs.defaultModel,
+          uiPrefs: prefs.uiPrefs,
+          ...(prefs.updatedAt !== null ? { updatedAt: prefs.updatedAt } : {}),
+        }
+      }
+    }
     const state: DesiredState = {
       schema: DESIRED_STATE_SCHEMA,
       version: DESIRED_STATE_VERSION,
@@ -623,6 +643,7 @@ export function createComposer(
       source: { profiles: layers.map(layer => ({ id: layer.id, version: layer.version })) },
       ...mergedStateFields,
       ...desiredSecurity !== undefined && { security: desiredSecurity },
+      ...desiredPreferences !== undefined && { preferences: desiredPreferences },
     }
     credentialiseMcpSecrets(state)
     let needsKnowledgeToken = false
@@ -1061,7 +1082,8 @@ export function createComposer(
       const needsGatewayKey = gateway !== undefined && (gatewayModels.length > 0 || hasProxiedMcp)
       const needsKnowledgeToken = allowedKbSpaceIds.length > 0 && knowledgeStore !== undefined
 
-      // 7. Telemetry block (protocol >= 14).
+      // 7. Telemetry block (protocol >= 14). Strip v15 preferences for v14 Runner compatibility.
+      Reflect.deleteProperty(cloned, 'preferences')
       cloned.telemetry = {
         enabled: true,
         endpoint: publicBase + '/v1/runner/runs/' + encodeURIComponent(options.runId) + '/events',

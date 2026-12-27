@@ -51,6 +51,7 @@ export interface EnterpriseAccountOverview {
     platform: string
     arch: string
     clientVersion: string
+    deviceKind?: 'desktop' | 'web_cli' | 'web_managed' | 'computer_node'
     createdAt: string
     lastSeenAt: string
     current: boolean
@@ -112,8 +113,51 @@ export interface MarketInstallation {
   disabledInProfile?: boolean
 }
 
+export interface CrossDeviceSessionItem {
+  deviceId: string
+  deviceKind?: 'desktop' | 'web_cli' | 'web_managed' | 'headless_runner'
+  deviceName?: string
+  deviceHostname?: string
+  sessionId?: string
+  dshSessionId?: string
+  title: string
+  workspaceLabel?: string | null
+  updatedAt: number | string
+}
+
+export interface RemoteWorkbenchCallResult<T = unknown> {
+  ok: true
+  value: T
+}
+
+export interface RemoteWorkbenchCallError {
+  ok: false
+  error: { message?: string; code?: string }
+}
+
+export type RemoteWorkbenchResult<T = unknown> = RemoteWorkbenchCallResult<T> | RemoteWorkbenchCallError | T
+
+export interface RemoteWorkbenchApi {
+  getStatus(signal?: AbortSignal): Promise<RemoteWorkbenchResult<ConnectionStatus>>
+  getSkills(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; skills?: CompanySkillItem[]; error?: string }>>
+  setSkillSubscription(skillId: string, installed: boolean, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ saved: boolean; skills?: CompanySkillItem[]; synced?: boolean; error?: string }>>
+  getMcps(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; mcps?: CompanyMcpItem[]; error?: string }>>
+  setMcpSubscription(mcpId: string, installed: boolean, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ saved: boolean; mcps?: CompanyMcpItem[]; synced?: boolean; error?: string }>>
+  getPlugins(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; plugins?: CompanyPluginItemView[]; error?: string }>>
+  getQuotas(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; timeZone?: string; quotas?: CompanyQuotaItem[]; error?: string }>>
+  getAccount(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; account?: EnterpriseAccountOverview; error?: string }>>
+  revokeDevice(deviceId: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; account?: EnterpriseAccountOverview; error?: string }>>
+  changePassword(payload: { currentPassword: string; newPassword: string }, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; error?: string }>>
+  getPreferences(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; preferences?: unknown; error?: string }>>
+  updatePreferences(patch: unknown, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; preferences?: unknown; error?: string }>>
+  listSessions(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; sessions?: CrossDeviceSessionItem[]; error?: string }>>
+  enterpriseAction(action: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; cancelled?: boolean; error?: string }>>
+  getSecurityState(signal?: AbortSignal): Promise<RemoteWorkbenchResult<SecurityGuardStateView>>
+}
+
 export interface ConnectionStatus {
   mode: 'local' | 'enterprise'
+  runtimeEnvironment?: 'desktop' | 'web_cli' | 'web_managed'
   targetUrl: string
   desktopVersion: string
   dshVersion: string | null
@@ -157,6 +201,7 @@ export interface ConnectionStatus {
     personalAllowed?: boolean
     joinable?: boolean
     joined?: boolean
+    webManaged?: boolean
     policy?: { models: string[]; defaultModel?: string; deniedTools: string[] }
     branding?: EnterpriseBranding
     problems?: string[]
@@ -426,6 +471,8 @@ export interface DesktopBridge {
     installAllEnterprisePlugins?(): Promise<{ ok?: boolean; plugins?: CompanyPluginItemView[]; attempted: number; succeeded: number; failed: number; errors: string[] }>
     enterpriseQuotas(): Promise<{ ok: boolean; timeZone?: string; quotas?: CompanyQuotaItem[]; error?: string }>
     enterpriseAccount?(): Promise<{ ok: boolean; account?: EnterpriseAccountOverview; error?: string }>
+    enterpriseSessions?(): Promise<{ ok: boolean; sessions?: CrossDeviceSessionItem[]; error?: string }>
+    enterprisePreferences?(): Promise<{ ok: boolean; preferences?: unknown; error?: string }>
     revokeEnterpriseDevice?(id: string): Promise<{ ok: boolean; account?: EnterpriseAccountOverview; error?: string }>
     changeEnterprisePassword?(payload: { currentPassword: string; newPassword: string }): Promise<{ ok: boolean; error?: string }>
     enterpriseSkillSubmissions?(): Promise<{ ok: boolean; submissions?: CompanySkillSubmissionItem[]; error?: string }>
@@ -525,6 +572,8 @@ export interface CordisClientContext {
     register(options: Record<string, unknown>, component: unknown): () => void
   }
   remote?: {
+    $mount?(contribution: unknown): Promise<(() => Promise<void> | void)> | (() => Promise<void> | void)
+    workbench?: RemoteWorkbenchApi
     $stream?<T>(options: {
       name: string
       open: (signal: AbortSignal) => AsyncIterable<T>

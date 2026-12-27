@@ -1,4 +1,10 @@
-.git
+.git/*
+!.git/modules
+.git/modules/*
+!.git/modules/upstream
+.git/modules/upstream/*
+!.git/modules/upstream/deepseek-harness
+!.git/modules/upstream/deepseek-harness/**
 node_modules
 upstream/deepseek-harness/node_modules
 .build

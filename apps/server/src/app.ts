@@ -7,13 +7,14 @@ import { readFileSync } from 'node:fs'
 import { open, readFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import { extname, join, normalize, resolve, sep } from 'node:path'
-import { createHash, createPublicKey, randomBytes, type KeyObject } from 'node:crypto'
+import { createHash, createPublicKey, generateKeyPairSync, randomBytes, type KeyObject } from 'node:crypto'
 import { pipeline } from 'node:stream/promises'
+import { createOrchestratorClient, type OrchestratorClient } from '@dsmatrix/orchestrator/client'
 import {
-  API, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, DEVICE_PROOF_WINDOW_MS, ENROLLMENT_SCHEMA, isLoopbackHost, isScriptPath, KB_RUN_TOKEN_PREFIX, keyFingerprint, mergeProfiles, OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION,
+  API, DEVICE_ID_HEADER, DEVICE_KINDS, DEVICE_PROOF_HEADER, DEVICE_PROOF_WINDOW_MS, ENROLLMENT_SCHEMA, isLoopbackHost, isScriptPath, KB_RUN_TOKEN_PREFIX, keyFingerprint, mergeProfiles, OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION,
   RUNNER_ID_HEADER, RUNNER_LEASE_HEADER, RUNNER_PROOF_HEADER,
   signClientUpdateFeed, signDocument, TLS_CA_SCHEMA, verifyDeviceProof,
-  validateProfileSpec, type AuditBatch, type ClientAccountOverview, type ClientSkillSubmission, type CompanyPluginItem, type DeviceAgentRuntimeReport, type DiscoveryResponse, type EnterpriseTlsCaDocument, type ManagedMcpServer, type McpListResponse, type PluginInstallPolicy, type PluginListResponse, type ProfileSpec, type QuotaListResponse, type RunnerCompleteRequest, type RunnerEventInput, type SkillListResponse, type SkillSubmissionListResponse, type Enrollment, type EnrollRequest, type StatusReport, type WatchResponse,
+  validateProfileSpec, type AuditBatch, type ClientAccountOverview, type ClientSkillSubmission, type CompanyPluginItem, type DeviceAgentRuntimeReport, type DeviceKind, type DiscoveryResponse, type EnterpriseTlsCaDocument, type ManagedMcpServer, type McpListResponse, type PersonalScheduleSyncRequest, type PluginInstallPolicy, type PluginListResponse, type ProfileSpec, type QuotaListResponse, type RunnerCompleteRequest, type RunnerEventInput, type SessionCatalogSyncRequest, type SkillListResponse, type SkillSubmissionListResponse, type Enrollment, type EnrollRequest, type StatusReport, type WatchResponse, type WebWorkspaceStatus,
 } from '@dsmatrix/protocol'
 import {
   BUILTIN_DLP_RULES,
@@ -31,7 +32,7 @@ import { createAuth, isLoopbackRedirect, type Auth } from './auth.ts'
 import { openArtifactStream, putArtifactBlobFromStream, runAutomationRetention } from './artifacts.ts'
 import { createAutomationStore, type AutomationStore } from './automation-store.ts'
 import { startAutomationScheduler, type SchedulerHandle } from './scheduler.ts'
-import { changePasswordPage, detectVisitorPlatform, DOWNLOAD_PORTAL_SCRIPT, downloadPortalPage, messagePage, pageLanguage, signInPage, type MessageAction, type PageLanguage } from './pages.ts'
+import { changePasswordPage, detectVisitorPlatform, deviceConfirmPage, deviceVerifyPage, DOWNLOAD_PORTAL_SCRIPT, downloadPortalPage, messagePage, pageLanguage, signInPage, WORKSPACE_WAKE_CSS, WORKSPACE_WAKE_POLL_SCRIPT, type MessageAction, type PageLanguage } from './pages.ts'
 import { generateInitialPassword, hashPassword, validatePasswordStrength } from './password.ts'
 import { createComposer, GATEWAY_KEY_RENEW_BEFORE_MS, resolveComposeCapabilities, type Composer } from './compose.ts'
 import type { DirectoryConfig, OidcConfig, ServerConfig } from './config.ts'
@@ -67,6 +68,8 @@ import { installMcpProxy, MCP_PROXY_PREFIX } from './mcp-proxy.ts'
 import { createSharedGatewayBudget, installProxy, PROXY_PREFIX } from './proxy.ts'
 import { createSecurityStore, validateSecurityPolicyUpdate, type SecurityStore } from './security-store.ts'
 import { createStore, isFullOrSplitAdminRole, PASSWORD_LOGIN_MODES, passwordLoginModeOf, ROLES, tenantBranding, tenantClientDownloadPortal, tenantClientUpdatePolicy, tenantPluginRegistry, type BindingTarget, type PasswordLoginMode, type Role, type Store, type TenantRecord, type User } from './store.ts'
+import { createWebProxy, WEB_COOKIE, type WebProxy } from './web-proxy.ts'
+import { createWebWorkspaceStore, validateUserPreferencesInput, type WebWorkspaceStore } from './web-workspace-store.ts'
 
 function redactMcp<T extends { config: ManagedMcpServer }>(item: T): T {
   return { ...item, config: redactMcpConfig(item.config) } as T
@@ -102,6 +105,7 @@ export interface AppOptions {
   config: ServerConfig
   db: Db
   fetchImpl?: typeof fetch
+  orchestratorClient?: OrchestratorClient
 }
 
 export interface StartupSignInSummary {
@@ -122,6 +126,8 @@ export interface App {
   composer: Composer
   securityStore: SecurityStore
   automationStore: AutomationStore
+  webWorkspaceStore: WebWorkspaceStore
+  webProxy: WebProxy
   scheduler: SchedulerHandle
   /** The upstream directory sync, when DSMATRIX_DIRECTORY is set. */
   directory: DirectorySync | undefined
@@ -342,6 +348,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   }
 
   const initialIdentity = createIdentitySources(effectiveIdentityConfig(), fetchImpl)
+  const webProxyRef: { current?: WebProxy } = {}
   const auth = createAuth(store, config, initialIdentity.signIn, {
     identityVerified: recordIdentityVerification,
     canOpenConsole: async (person) => {
@@ -356,6 +363,10 @@ export async function createApp(options: AppOptions): Promise<App> {
         await market.revokeSkillDeviceToken(deviceId)
       }
       revisionNotifier.notify('refresh_reused')
+    },
+    onSessionRevoked: ({ sessionId, userId }) => {
+      if (sessionId !== undefined) webProxyRef.current?.revokeSession(sessionId)
+      else if (userId !== undefined) webProxyRef.current?.revokeUser(userId)
     },
   })
   const initialTenant = await store.tenant()
@@ -403,6 +414,11 @@ export async function createApp(options: AppOptions): Promise<App> {
   await market.sealMcpConfigsAtRest()
   const metering = createMetering(db, store.tenantId, sealer, config, () => store.departments(), () => store.cacheVersion())
   const gatewayAdapter = createGateway(config.gateway, fetchImpl, db, store.tenantId)
+  const webWorkspaceStore = createWebWorkspaceStore(db, store.tenantId, config.publicUrl)
+  const orchestratorClient: OrchestratorClient | undefined = options.orchestratorClient
+    ?? (config.orchestrator !== undefined
+      ? createOrchestratorClient({ baseUrl: config.orchestrator.url, token: config.orchestrator.token, fetchImpl })
+      : undefined)
   const composer = createComposer(
     store,
     config,
@@ -415,6 +431,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     () => clientReleases.publishedVersion(),
     knowledgeStore,
     securityStore,
+    webWorkspaceStore,
   )
   const automationStore = createAutomationStore({
     db,
@@ -428,6 +445,36 @@ export async function createApp(options: AppOptions): Promise<App> {
     gateway: gatewayAdapter,
     sealer,
   })
+  const webProxy = createWebProxy({
+    config,
+    store,
+    auth,
+    workspaceStore: webWorkspaceStore,
+    ...(orchestratorClient !== undefined ? { orchestrator: orchestratorClient } : {}),
+    issueWorkspaceBootstrapToken: (userId: string, workspaceId: string) => auth.issueWorkspaceBootstrapToken(userId, workspaceId),
+    onBroadcastRevocation: (info) => {
+      if (info.sessionId !== undefined) void revisionNotifier.notify(`ws_rev_s:${info.sessionId}`)
+      else if (info.userId !== undefined) void revisionNotifier.notify(`ws_rev_u:${info.userId}`)
+      else if (info.workspaceId !== undefined) void revisionNotifier.notify(`ws_rev_w:${info.workspaceId}`)
+    },
+    ensureWorkspaceDevice: async (userId: string, workspaceId: string): Promise<string> => {
+      const existing = await db.get<{ id: string }>(
+        "SELECT id FROM devices WHERE tenant_id = $1 AND user_id = $2 AND device_kind = 'web_managed' AND status = 'active' ORDER BY created_at DESC LIMIT 1",
+        [store.tenantId, userId],
+      )
+      if (existing !== undefined) return existing.id
+      const { publicKey } = generateKeyPairSync('ed25519')
+      const pubDer = publicKey.export({ type: 'spki', format: 'der' }).toString('base64')
+      const devId = newId('dev')
+      const now = Date.now()
+      await db.run(
+        "INSERT INTO devices (id, tenant_id, user_id, public_key, platform, arch, hostname, client_version, status, created_at, last_seen_at, protocol, device_kind) VALUES ($1, $2, $3, $4, 'linux', 'x64', $5, $6, 'active', $7, $7, $8, 'web_managed')",
+        [devId, store.tenantId, userId, pubDer, `workspace-${workspaceId}`, SERVER_VERSION, now, PROTOCOL_VERSION],
+      )
+      return devId
+    },
+  })
+  webProxyRef.current = webProxy
   const router = createRouter()
   /** The server's own address, named on browser pages so people can see who serves them. */
   const host = (): string => { try { return new URL(config.publicUrl).host } catch { return '' } }
@@ -452,7 +499,55 @@ export async function createApp(options: AppOptions): Promise<App> {
     backfillKnowledgeSearch: () => knowledgeStore.backfillSearchIndexBatch(50).then(() => undefined),
     runAutomationRetention: (now) => runAutomationRetention(db, store.tenantId, config.artifactsDir, config.retention.runDays, now).then(() => undefined),
   })
-  const scheduler = startAutomationScheduler(db, store.tenantId, automationStore)
+  const scheduler = startAutomationScheduler(db, store.tenantId, automationStore, {
+    onWorkspaceMaintenance: orchestratorClient === undefined
+      ? undefined
+      : async (now: number) => {
+          let woken = 0
+          let slept = 0
+          const wokenIds = new Set<string>()
+          const dueSpaces = await webWorkspaceStore.listSleepingWorkspacesDueForSchedule(now, 60_000)
+          for (const ws of dueSpaces) {
+            try {
+              await webProxy.ensureWorkspaceRunning(ws)
+              wokenIds.add(ws.id)
+              woken += 1
+              await store.audit({
+                actorType: 'system',
+                actorId: ws.user_id,
+                action: 'workspace.woken_for_schedule',
+                target: ws.id,
+              })
+            } catch (err) {
+              console.warn('[scheduler] failed to wake workspace for personal schedule:', ws.id, err)
+            }
+          }
+          const idleMinutes = config.orchestrator?.idleTimeoutMinutes ?? 30
+          const idleBeforeMs = now - idleMinutes * 60_000
+          const idleSpaces = await webWorkspaceStore.listIdleRunningWorkspaces(idleBeforeMs)
+          for (const ws of idleSpaces) {
+            if (wokenIds.has(ws.id)) continue
+            if (webProxy.activeTunnelCountForWorkspace(ws.id) > 0) continue
+            const fresh = await webWorkspaceStore.getWorkspace(ws.id)
+            if (fresh === undefined || fresh.status !== 'running') continue
+            const lastActive = Number(fresh.last_active_at ?? fresh.started_at ?? fresh.updated_at)
+            if (lastActive > idleBeforeMs) continue
+            try {
+              await webProxy.sleepWorkspace(fresh)
+              slept += 1
+              await store.audit({
+                actorType: 'system',
+                actorId: fresh.user_id,
+                action: 'workspace.slept_idle',
+                target: fresh.id,
+              })
+            } catch (err) {
+              console.warn('[scheduler] failed to sleep idle workspace:', ws.id, err)
+            }
+          }
+          return { woken, slept }
+        },
+  })
   let directory: DirectorySync | undefined = initialIdentity.directory === undefined ? undefined
     : createDirectorySync({
       db, store, connector: initialIdentity.directory, config: config.directorySync,
@@ -518,6 +613,18 @@ export async function createApp(options: AppOptions): Promise<App> {
   const unsubscribeCacheInvalidation = db.engine === 'postgres'
     ? revisionNotifier.subscribe((reason, meta) => {
       if (!meta.remote) return
+      if (reason.startsWith('ws_rev_s:')) {
+        webProxyRef.current?.revokeSession(reason.slice('ws_rev_s:'.length))
+        return
+      }
+      if (reason.startsWith('ws_rev_u:')) {
+        webProxyRef.current?.revokeUser(reason.slice('ws_rev_u:'.length))
+        return
+      }
+      if (reason.startsWith('ws_rev_w:')) {
+        webProxyRef.current?.revokeWorkspace(reason.slice('ws_rev_w:'.length))
+        return
+      }
       store.invalidateCache()
       if (reason === 'identity' || reason === 'reconnect' || reason === 'connect') {
         void mutateIdentity(async () => {
@@ -537,7 +644,27 @@ export async function createApp(options: AppOptions): Promise<App> {
    * Sec-Fetch-Site); a write that another site's page sent is refused even
    * when SameSite let the cookie through. Scripts send neither header.
    */
-  const AUTH_POST_PATHS = new Set(['/v1/auth/password', '/v1/auth/password/change', '/v1/auth/dev'])
+  const AUTH_POST_PATHS = new Set(['/v1/auth/password', '/v1/auth/password/change', '/v1/auth/dev', '/v1/auth/device', '/v1/auth/device/decision', '/v1/auth/web-logout'])
+  const deviceCodeIpHits = new Map<string, { count: number; resetAt: number }>()
+  function checkDeviceCodeRateLimit(req: { socket?: { remoteAddress?: string } }): void {
+    const ip = req.socket?.remoteAddress ?? 'unknown'
+    const now = Date.now()
+    const windowMs = 60_000
+    const entry = deviceCodeIpHits.get(ip)
+    if (entry === undefined || entry.resetAt <= now) {
+      if (deviceCodeIpHits.size > 10_000) {
+        for (const [k, v] of deviceCodeIpHits) {
+          if (v.resetAt <= now) deviceCodeIpHits.delete(k)
+        }
+      }
+      deviceCodeIpHits.set(ip, { count: 1, resetAt: now + windowMs })
+      return
+    }
+    entry.count += 1
+    if (entry.count > 30) {
+      throw new HttpError(429, 'rate_limited', 'Too many device authorization requests from this IP.')
+    }
+  }
   function crossSiteWrite(req: { method?: string; headers: Record<string, string | string[] | undefined> }, pathname: string): boolean {
     const method = (req.method ?? 'GET').toUpperCase()
     if (method === 'GET' || method === 'HEAD') return false
@@ -638,6 +765,15 @@ export async function createApp(options: AppOptions): Promise<App> {
     redirect(ctx.res, await auth.redirectTo(ctx.params['idp'] ?? '', await auth.flow(flowId)))
   })
 
+  function safeAppReturnTo(raw: string | null): string {
+    if (raw === null || raw.trim() === '') return '/app/'
+    const trimmed = raw.trim()
+    if ((trimmed !== '/app' && !trimmed.startsWith('/app/')) || trimmed.startsWith('//') || trimmed.includes('\\') || /[\r\n]/u.test(trimmed)) {
+      return '/app/'
+    }
+    return trimmed
+  }
+
   async function finishLogin(ctx: Context, done: Awaited<ReturnType<Auth['callback']>>, options?: { closeBootstrap?: boolean }): Promise<void> {
     setCookie(ctx.res, AUTH_AUDIENCE_COOKIE, '', { secure: secureCookies, maxAge: 0 })
     setCookie(ctx.res, AUTH_FLOW_COOKIE, '', { secure: secureCookies, maxAge: 0 })
@@ -651,8 +787,273 @@ export async function createApp(options: AppOptions): Promise<App> {
       redirect(ctx.res, '/console/')
       return
     }
+    if (done.flow.kind === 'device') {
+      const userCode = done.flow.client_state ?? ''
+      const consumed = await db.run(
+        'DELETE FROM login_flows WHERE tenant_id = $1 AND id = $2',
+        [store.tenantId, done.flow.id],
+      )
+      if (consumed !== 1) {
+        throw new HttpError(400, 'login_expired', 'This sign-in link expired. Please try signing in again.')
+      }
+      const confirmFlow = await auth.startFlow('device', { redirect: done.person.id, state: userCode, challenge: 'confirm' })
+      setCookie(ctx.res, AUTH_FLOW_COOKIE, sha256(confirmFlow.id), { secure: secureCookies, maxAge: 600 })
+      const tenant = await store.tenant()
+      const branding = tenantBranding(tenant)
+      const lang = requestLang(ctx.req, ctx.url)
+      sendHtml(ctx.res, 200, deviceConfirmPage({
+        organization: tenant.name,
+        ...(branding !== undefined ? { branding } : {}),
+        userCode,
+        userLabel: done.person.email ?? done.person.name,
+        flowId: confirmFlow.id,
+        lang,
+        host: host(),
+      }))
+      return
+    }
+    if (done.flow.kind === 'web_app') {
+      const { cookie } = await auth.webSession(done.person, done.flow.id)
+      setCookie(ctx.res, WEB_COOKIE, cookie, { secure: secureCookies, maxAge: config.refreshTokenDays * 86_400, path: '/' })
+      redirect(ctx.res, safeAppReturnTo(done.flow.client_redirect))
+      return
+    }
     redirect(ctx.res, await auth.issueCode(done.flow, done.person))
   }
+
+  router.post('/v1/auth/device/decision', async (ctx) => {
+    const form = await readForm(ctx.req)
+    const flowId = form.get('flow') ?? ''
+    assertFlowCookie(ctx, flowId)
+    const current = await auth.flow(flowId)
+    if (current.kind !== 'device' || current.code_challenge !== 'confirm' || current.client_redirect === null || current.client_state === null) {
+      throw new HttpError(400, 'login_state')
+    }
+    const person = await store.user(current.client_redirect)
+    if (person === undefined || person.status !== 'active' || person.account_kind !== 'human') {
+      throw new HttpError(403, 'user_disabled')
+    }
+    const approve = form.get('decision') === 'approve'
+    await auth.completeDeviceCode(current.client_state, person, approve, current.id)
+    setCookie(ctx.res, AUTH_FLOW_COOKIE, '', { secure: secureCookies, maxAge: 0 })
+    const lang = requestLang(ctx.req, ctx.url)
+    const zh = lang === 'zh'
+    sendHtml(ctx.res, 200, messagePage(
+      lang,
+      approve ? (zh ? '设备授权成功' : 'Device authorized') : (zh ? '已拒绝设备授权' : 'Device authorization denied'),
+      approve
+        ? (zh ? '终端已获授权，你可以关闭此页面并返回命令行继续操作。' : 'Your terminal device is now authorized. You may close this tab and return to the CLI.')
+        : (zh ? '已拒绝该终端的登录请求。' : 'You denied the terminal sign-in request.'),
+      host(),
+    ))
+  })
+
+  router.post(API.deviceCode, async ({ req, res }) => {
+    checkDeviceCodeRateLimit(req)
+    const contentType = String(req.headers['content-type'] ?? '').toLowerCase()
+    let clientId = ''
+    if (contentType.includes('application/json')) {
+      const body = await readJsonObject(req)
+      clientId = typeof body['client_id'] === 'string' ? body['client_id'] : ''
+    } else {
+      const form = await readForm(req)
+      clientId = form.get('client_id') ?? ''
+    }
+    sendJson(res, 200, await auth.startDeviceCode(clientId))
+  })
+
+  router.get(API.deviceVerify, async (ctx) => {
+    const lang = requestLang(ctx.req, ctx.url)
+    const tenant = await store.tenant()
+    const branding = tenantBranding(tenant)
+    const userCode = ctx.url.searchParams.get('user_code') ?? ''
+    sendHtml(ctx.res, 200, deviceVerifyPage({
+      organization: tenant.name,
+      ...branding !== undefined && { branding },
+      ...(userCode !== '' ? { userCode } : {}),
+      lang,
+      host: host(),
+    }))
+  })
+
+  router.post(API.deviceVerify, async (ctx) => {
+    checkDeviceCodeRateLimit(ctx.req)
+    const lang = requestLang(ctx.req, ctx.url)
+    const zh = lang === 'zh'
+    const tenant = await store.tenant()
+    const branding = tenantBranding(tenant)
+    const form = await readForm(ctx.req)
+    const rawCode = form.get('user_code') ?? ''
+    const pending = await auth.lookupPendingDeviceCode(rawCode)
+    if (pending === undefined) {
+      sendHtml(ctx.res, 400, deviceVerifyPage({
+        organization: tenant.name,
+        ...branding !== undefined && { branding },
+        userCode: rawCode,
+        lang,
+        host: host(),
+        errorMessage: zh ? '授权码无效或已过期，请在终端重新生成。' : 'Verification code is invalid or expired. Generate a new code in your terminal.',
+      }))
+      return
+    }
+    setCookie(ctx.res, AUTH_AUDIENCE_COOKIE, 'client', { secure: secureCookies, maxAge: 600 })
+    const flow = await auth.startFlow('device', { redirect: '', state: pending.userCode, challenge: '' })
+    setCookie(ctx.res, AUTH_FLOW_COOKIE, sha256(flow.id), { secure: secureCookies, maxAge: 600 })
+    const passwordMode = passwordLoginModeOf(tenant)
+    const passwordLogin = passwordMode === 'all'
+    const methods = auth.signInMethods(passwordMode, 'client')
+    if (methods.length === 1 && methods[0] !== undefined && methods[0].id !== 'dev' && methods[0].id !== 'password') {
+      redirect(ctx.res, await auth.redirectTo(methods[0].id, flow))
+      return
+    }
+    sendHtml(ctx.res, 200, signInPage({
+      organization: tenant.name,
+      ...branding !== undefined && { branding },
+      flowId: flow.id,
+      methods,
+      devLogin: config.devLogin,
+      passwordLogin,
+      audience: 'device',
+      lang,
+      host: host(),
+    }))
+  })
+
+  router.get('/v1/auth/web-login', async (ctx) => {
+    const lang = requestLang(ctx.req, ctx.url)
+    const returnTo = safeAppReturnTo(ctx.url.searchParams.get('returnTo'))
+    const existing = await auth.authenticateWeb(cookies(ctx.req)[WEB_COOKIE], { touch: false })
+    if (existing.status === 'ok') {
+      redirect(ctx.res, returnTo)
+      return
+    }
+    setCookie(ctx.res, AUTH_AUDIENCE_COOKIE, 'client', { secure: secureCookies, maxAge: 600 })
+    const flow = await auth.startFlow('web_app', { redirect: returnTo, state: '', challenge: '' })
+    setCookie(ctx.res, AUTH_FLOW_COOKIE, sha256(flow.id), { secure: secureCookies, maxAge: 600 })
+    const tenant = await store.tenant()
+    const branding = tenantBranding(tenant)
+    const passwordMode = passwordLoginModeOf(tenant)
+    const passwordLogin = passwordMode === 'all'
+    const methods = auth.signInMethods(passwordMode, 'client')
+    if (methods.length === 1 && methods[0] !== undefined && methods[0].id !== 'dev' && methods[0].id !== 'password') {
+      redirect(ctx.res, await auth.redirectTo(methods[0].id, flow))
+      return
+    }
+    sendHtml(ctx.res, 200, signInPage({
+      organization: tenant.name,
+      ...branding !== undefined && { branding },
+      flowId: flow.id,
+      methods,
+      devLogin: config.devLogin,
+      passwordLogin,
+      audience: 'web_app',
+      lang,
+      host: host(),
+    }))
+  })
+
+  router.post(API.webLogout, async (ctx) => {
+    const cookie = cookies(ctx.req)[WEB_COOKIE]
+    if (cookie !== undefined && cookie !== '') {
+      const done = await auth.webLogout(cookie)
+      if (done !== undefined) webProxy.revokeSession(done.sessionId)
+    }
+    setCookie(ctx.res, WEB_COOKIE, '', { secure: secureCookies, maxAge: 0, path: '/' })
+    sendJson(ctx.res, 200, { ok: true })
+  })
+
+  router.get('/v1/web/wake.css', ({ res }) => {
+    res.writeHead(200, { 'content-type': 'text/css; charset=utf-8', 'cache-control': 'no-cache' })
+    res.end(WORKSPACE_WAKE_CSS)
+  })
+
+  router.get('/v1/web/wake-poll.js', ({ res }) => {
+    res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' })
+    res.end(WORKSPACE_WAKE_POLL_SCRIPT)
+  })
+
+  router.post(API.webWorkspaceBootstrap, async (ctx) => {
+    const body = await readJsonObject(ctx.req)
+    const workspaceId = typeof body['workspaceId'] === 'string' ? body['workspaceId'].trim() : ''
+    const bootstrapToken = typeof body['bootstrapToken'] === 'string' ? body['bootstrapToken'].trim() : ''
+    const rawPublicKey = typeof body['publicKey'] === 'string' ? body['publicKey'].trim() : ''
+    let parsedKey: KeyObject
+    try {
+      parsedKey = createPublicKey({ key: Buffer.from(rawPublicKey, 'base64'), format: 'der', type: 'spki' })
+    } catch {
+      throw new HttpError(400, 'invalid_key', 'Expected an Ed25519 SPKI DER public key encoded as base64.')
+    }
+    if (parsedKey.asymmetricKeyType !== 'ed25519') {
+      throw new HttpError(400, 'invalid_key', 'Only Ed25519 device keys are accepted.')
+    }
+    const canonicalPublicKey = parsedKey.export({ type: 'spki', format: 'der' }).toString('base64')
+    const platform = String(body['platform'] ?? 'linux').slice(0, 40)
+    const arch = String(body['arch'] ?? 'x64').slice(0, 40)
+    const clientVersion = String(body['clientVersion'] ?? SERVER_VERSION).slice(0, 40)
+    const hostname = `workspace-${workspaceId}`.slice(0, 200)
+    const ws = await webWorkspaceStore.getWorkspace(workspaceId)
+    if (ws === undefined) throw new HttpError(404, 'workspace_not_found')
+    const consumed = await auth.consumeWorkspaceBootstrapToken(bootstrapToken, workspaceId)
+    if (consumed.person.id !== ws.user_id) {
+      await auth.revokeSession(consumed.sessionId, 'workspace_forbidden')
+      throw new HttpError(403, 'workspace_forbidden')
+    }
+    const now = Date.now()
+    const deviceId = newId('dev')
+    await retryTransaction(db, async (tx) => {
+      await tx.run(
+        "INSERT INTO devices (id, tenant_id, user_id, public_key, platform, arch, hostname, client_version, status, created_at, last_seen_at, protocol, device_kind) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', $9, $9, $10, 'web_managed')",
+        [deviceId, store.tenantId, consumed.person.id, canonicalPublicKey, platform, arch, hostname, clientVersion, now, PROTOCOL_VERSION],
+      )
+      await tx.run(
+        'UPDATE sessions SET device_id = $1 WHERE tenant_id = $2 AND id = $3',
+        [deviceId, store.tenantId, consumed.sessionId],
+      )
+      await tx.run(
+        'UPDATE web_workspaces SET device_id = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4',
+        [deviceId, now, store.tenantId, workspaceId],
+      )
+    })
+    await store.audit({
+      actorType: 'user',
+      actorId: consumed.person.id,
+      action: 'device.enrolled',
+      target: deviceId,
+      detail: { platform, hostname, deviceKind: 'web_managed', workspaceId },
+    })
+    sendJson(ctx.res, 200, {
+      access_token: consumed.accessToken,
+      token_type: 'Bearer',
+      expires_in: consumed.expiresIn,
+      refresh_token: consumed.refreshToken,
+      deviceId,
+      user: {
+        id: consumed.person.id,
+        name: consumed.person.name,
+        ...(consumed.person.email !== null ? { email: consumed.person.email } : {}),
+      },
+      organization: {
+        id: store.tenantId,
+        name: (await store.tenant()).name,
+      },
+      keys: await store.publicKeys(),
+    })
+  })
+
+  router.get('/v1/web/workspaces/:id/status', async (ctx) => {
+    const sessionCheck = await auth.authenticateWeb(cookies(ctx.req)[WEB_COOKIE], { touch: true })
+    if (sessionCheck.status !== 'ok') throw new HttpError(401, sessionCheck.code)
+    const ws = await webWorkspaceStore.getWorkspace(ctx.params['id'] ?? '')
+    if (ws === undefined) throw new HttpError(404, 'workspace_not_found')
+    if (ws.user_id !== sessionCheck.person.id) throw new HttpError(403, 'workspace_forbidden')
+    sendJson(ctx.res, 200, {
+      id: ws.id,
+      status: ws.status,
+      ready: ws.status === 'running' && ws.internal_endpoint !== null && ws.internal_endpoint !== '',
+      appUrl: `${new URL(config.publicUrl).origin}/app/${encodeURIComponent(ws.id)}/`,
+      updatedAt: new Date(Number(ws.updated_at)).toISOString(),
+    })
+  })
 
   // Each identity source returns here: `/v1/auth/<idp>/callback` is the address to register with it.
   router.get('/v1/auth/:idp/callback', async (ctx) => {
@@ -681,7 +1082,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         organization: tenant.name,
         ...branding !== undefined && { branding },
         flowId: result.flow.id,
-        methods: auth.signInMethods(passwordMode, result.flow.kind),
+        methods: auth.signInMethods(passwordMode, result.flow.kind === 'console' ? 'console' : 'client'),
         devLogin: config.devLogin,
         passwordLogin,
         audience: result.flow.kind,
@@ -887,6 +1288,18 @@ export async function createApp(options: AppOptions): Promise<App> {
       throw new HttpError(400, 'invalid_public_key')
     }
     const requestedDeviceId = typeof body.deviceId === 'string' && body.deviceId.trim() !== '' ? body.deviceId.trim() : undefined
+    const rawDeviceKind = body.deviceKind
+    let deviceKind: DeviceKind = 'desktop'
+    if (rawDeviceKind !== undefined) {
+      if (
+        typeof rawDeviceKind !== 'string'
+        || !(DEVICE_KINDS as readonly string[]).includes(rawDeviceKind)
+        || rawDeviceKind === 'web_managed'
+      ) {
+        throw new HttpError(400, 'invalid_device_kind', 'deviceKind must be desktop, web_cli, or computer_node')
+      }
+      deviceKind = rawDeviceKind as DeviceKind
+    }
     const platform = String(body.platform ?? '').slice(0, 40)
     const arch = String(body.arch ?? '').slice(0, 40)
     const hostname = String(body.hostname ?? '').slice(0, 200)
@@ -909,17 +1322,19 @@ export async function createApp(options: AppOptions): Promise<App> {
       const maxDevices = Math.max(0, Number(tenantRow?.max_devices_per_user ?? 1))
       const limitPolicy = tenantRow?.device_limit_policy === 'reject' ? 'reject' : 'kick_oldest'
 
-      const activeDevices = await tx.all<{ id: string; public_key: string; last_seen_at: number; created_at: number }>(
-        "SELECT id, public_key, last_seen_at, created_at FROM devices WHERE tenant_id = $1 AND user_id = $2 AND status = 'active' AND device_kind = 'desktop' ORDER BY last_seen_at ASC, created_at ASC, id ASC",
+      const allActiveUserDevices = await tx.all<{ id: string; public_key: string; device_kind: string; last_seen_at: number; created_at: number }>(
+        "SELECT id, public_key, device_kind, last_seen_at, created_at FROM devices WHERE tenant_id = $1 AND user_id = $2 AND status = 'active' ORDER BY last_seen_at ASC, created_at ASC, id ASC",
         [store.tenantId, person.id],
       )
+      const activeDesktopDevices = allActiveUserDevices.filter(item => item.device_kind === 'desktop')
+      const sameKindDevices = allActiveUserDevices.filter(item => item.device_kind === deviceKind)
       const existing = (requestedDeviceId !== undefined
-        ? activeDevices.find(item => item.id === requestedDeviceId && item.public_key === canonicalPublicKey)
-        : undefined) ?? activeDevices.find(item => item.public_key === canonicalPublicKey)
+        ? sameKindDevices.find(item => item.id === requestedDeviceId && item.public_key === canonicalPublicKey)
+        : undefined) ?? sameKindDevices.find(item => item.public_key === canonicalPublicKey)
 
       if (existing !== undefined) {
         if (sessionRow.device_id !== null && sessionRow.device_id !== existing.id) {
-          if (activeDevices.some(item => item.id === sessionRow.device_id)) {
+          if (allActiveUserDevices.some(item => item.id === sessionRow.device_id)) {
             throw new HttpError(409, 'session_already_bound')
           }
         }
@@ -942,17 +1357,17 @@ export async function createApp(options: AppOptions): Promise<App> {
         return { kind: 'reused' as const, deviceId: existing.id }
       }
 
-      if (sessionRow.device_id !== null && activeDevices.some(item => item.id === sessionRow.device_id)) {
+      if (sessionRow.device_id !== null && allActiveUserDevices.some(item => item.id === sessionRow.device_id)) {
         throw new HttpError(409, 'session_already_bound')
       }
 
       const evictedIds: string[] = []
-      if (maxDevices > 0 && activeDevices.length >= maxDevices) {
+      if (deviceKind === 'desktop' && maxDevices > 0 && activeDesktopDevices.length >= maxDevices) {
         if (limitPolicy === 'reject') {
-          return { kind: 'rejected' as const, maxDevices, activeCount: activeDevices.length }
+          return { kind: 'rejected' as const, maxDevices, activeCount: activeDesktopDevices.length }
         }
-        const evictCount = activeDevices.length - maxDevices + 1
-        for (const victim of activeDevices.slice(0, evictCount)) {
+        const evictCount = activeDesktopDevices.length - maxDevices + 1
+        for (const victim of activeDesktopDevices.slice(0, evictCount)) {
           await tx.run("UPDATE devices SET status = 'evicted' WHERE tenant_id = $1 AND id = $2 AND status = 'active'", [store.tenantId, victim.id])
           const victimSessions = await tx.all<{ id: string }>(
             'SELECT id FROM sessions WHERE tenant_id = $1 AND device_id = $2 AND revoked = 0',
@@ -982,8 +1397,8 @@ export async function createApp(options: AppOptions): Promise<App> {
 
       const id = newId('dev')
       await tx.run(
-        'INSERT INTO devices (id, tenant_id, user_id, public_key, platform, arch, hostname, client_version, status, created_at, last_seen_at, protocol) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11)',
-        [id, store.tenantId, person.id, canonicalPublicKey, platform, arch, hostname, clientVersion, 'active', now, protocol],
+        'INSERT INTO devices (id, tenant_id, user_id, public_key, platform, arch, hostname, client_version, status, created_at, last_seen_at, protocol, device_kind) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12)',
+        [id, store.tenantId, person.id, canonicalPublicKey, platform, arch, hostname, clientVersion, 'active', now, protocol, deviceKind],
       )
       await tx.run('UPDATE sessions SET device_id = $1 WHERE tenant_id = $2 AND id = $3', [id, store.tenantId, sessionId])
       return { kind: 'enrolled' as const, deviceId: id, evictedIds, maxDevices }
@@ -1025,6 +1440,10 @@ export async function createApp(options: AppOptions): Promise<App> {
 
   router.post(API.leaveDevice, async (ctx) => {
     const { person, deviceId } = await device(ctx)
+    const devRow = await db.get<{ device_kind: string }>('SELECT device_kind FROM devices WHERE tenant_id = $1 AND id = $2', [store.tenantId, deviceId])
+    if (devRow?.device_kind === 'web_managed') {
+      throw new HttpError(403, 'web_managed_locked', 'Managed web workspaces cannot leave the organisation.')
+    }
     await db.run("UPDATE devices SET status = 'left', last_seen_at = $1 WHERE tenant_id = $2 AND id = $3 AND status = 'active'",
       [Date.now(), store.tenantId, deviceId])
     await composer.revokeDeviceKey(deviceId)
@@ -1041,8 +1460,8 @@ export async function createApp(options: AppOptions): Promise<App> {
       store.tenant(),
       store.profilesFor(person),
       store.profiles({ includeArchived: true }),
-      db.all<{ id: string; hostname: string; platform: string; arch: string; client_version: string; created_at: number; last_seen_at: number }>(
-        "SELECT id, hostname, platform, arch, client_version, created_at, last_seen_at FROM devices WHERE tenant_id = $1 AND user_id = $2 AND status = 'active' ORDER BY last_seen_at DESC, created_at DESC",
+      db.all<{ id: string; hostname: string; platform: string; arch: string; client_version: string; device_kind: string | null; created_at: number; last_seen_at: number }>(
+        "SELECT id, hostname, platform, arch, client_version, device_kind, created_at, last_seen_at FROM devices WHERE tenant_id = $1 AND user_id = $2 AND status = 'active' ORDER BY last_seen_at DESC, created_at DESC",
         [store.tenantId, person.id],
       ),
     ])
@@ -1071,6 +1490,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         platform: row.platform ?? '',
         arch: row.arch ?? '',
         clientVersion: row.client_version ?? '',
+        ...(row.device_kind !== null ? { deviceKind: row.device_kind as DeviceKind } : {}),
         createdAt: new Date(Number(row.created_at)).toISOString(),
         lastSeenAt: new Date(Number(row.last_seen_at)).toISOString(),
         current: row.id === deviceId,
@@ -1084,6 +1504,14 @@ export async function createApp(options: AppOptions): Promise<App> {
     const targetId = ctx.params['id'] ?? ''
     if (targetId === '' || targetId === deviceId) {
       throw new HttpError(400, 'cannot_revoke_current_device')
+    }
+    const targetRow = await db.get<{ device_kind: string | null }>(
+      "SELECT device_kind FROM devices WHERE tenant_id = $1 AND id = $2 AND user_id = $3 AND status = 'active'",
+      [store.tenantId, targetId, person.id],
+    )
+    if (targetRow === undefined) throw new HttpError(404, 'device_not_found')
+    if (targetRow.device_kind === 'web_managed') {
+      throw new HttpError(403, 'web_managed_locked', 'Managed web workspaces cannot be revoked from self-service settings.')
     }
     const updated = await db.run(
       "UPDATE devices SET status = 'revoked' WHERE tenant_id = $1 AND id = $2 AND user_id = $3 AND status = 'active'",
@@ -2441,8 +2869,72 @@ export async function createApp(options: AppOptions): Promise<App> {
    * end now, every gateway key of the person stops working now, and devices are
    * told to remove the organisation's configuration.
    */
+  router.get(API.preferences, async (ctx) => {
+    const { person } = await device(ctx)
+    sendJson(ctx.res, 200, await webWorkspaceStore.getPreferences(person.id))
+  })
+
+  router.put(API.preferences, async (ctx) => {
+    const { person, deviceId, body } = await device(ctx, { touchActivity: true })
+    const patch = validateUserPreferencesInput(body)
+    const saved = await webWorkspaceStore.upsertPreferences(person.id, patch)
+    await store.bumpRevision()
+    await store.audit({
+      actorType: 'device',
+      actorId: person.id,
+      action: 'preferences.updated',
+      target: deviceId,
+      detail: {
+        hasManualPlugins: patch.manualPlugins !== undefined,
+        hasDefaultModel: patch.defaultModel !== undefined,
+        hasUiPrefs: patch.uiPrefs !== undefined,
+      },
+    })
+    sendJson(ctx.res, 200, saved)
+  })
+
+  router.get(API.sessionsIndex, async (ctx) => {
+    const { person } = await device(ctx)
+    const limit = parseBoundedInt(ctx.url.searchParams.get('limit'), 50, 1, 200)
+    const includeDeleted = ctx.url.searchParams.get('includeDeleted') === '1'
+    const sessions = await webWorkspaceStore.listSessionCatalog(person.id, { limit, includeDeleted })
+    sendJson(ctx.res, 200, { sessions })
+  })
+
+  router.put(API.sessionsIndex, async (ctx) => {
+    const { person, deviceId, body } = await device(ctx, { touchActivity: true })
+    const payload = body as Partial<SessionCatalogSyncRequest>
+    if (!Array.isArray(payload.entries)) throw new HttpError(400, 'invalid_session_catalog')
+    const synced = await webWorkspaceStore.upsertSessionCatalog(person.id, deviceId, payload.entries)
+    sendJson(ctx.res, 200, { ok: true, synced })
+  })
+
+  router.put(API.schedulesSync, async (ctx) => {
+    const { person, deviceId, body } = await device(ctx, { touchActivity: true })
+    const payload = body as Partial<PersonalScheduleSyncRequest>
+    const sourceDeviceId = typeof payload.sourceDeviceId === 'string' && payload.sourceDeviceId.trim() !== ''
+      ? payload.sourceDeviceId.trim()
+      : deviceId
+    if (sourceDeviceId !== deviceId) {
+      throw new HttpError(403, 'device_forbidden', 'sourceDeviceId must match the authenticated device')
+    }
+    if (!Array.isArray(payload.entries)) throw new HttpError(400, 'invalid_personal_schedules')
+    const result = await automationStore.syncPersonalSchedules(
+      person.id,
+      deviceId,
+      payload.entries,
+      Array.isArray(payload.disableResults) ? payload.disableResults : undefined,
+    )
+    sendJson(ctx.res, 200, { ok: true, ...result })
+  })
+
   async function offboard(userId: string): Promise<void> {
     await auth.revokeUserSessions(userId, 'user_disabled')
+    webProxy.revokeUser(userId)
+    const ws = await webWorkspaceStore.getWorkspaceByUser(userId)
+    if (ws !== undefined && (ws.status === 'running' || ws.status === 'starting')) {
+      await webProxy.sleepWorkspace(ws).catch(() => undefined)
+    }
     await composer.revokeGatewayKey(userId)
     await knowledgeStore.revokeUserTokens(userId)
     await market.revokeUserSkillTokens(userId)
@@ -3320,8 +3812,19 @@ export async function createApp(options: AppOptions): Promise<App> {
   router.post('/admin/api/devices/:id/revoke', async (ctx) => {
     const me = await requireSecurityWrite(ctx)
     const id = ctx.params['id'] ?? ''
+    const devRow = await db.get<{ device_kind: string | null; user_id: string }>(
+      'SELECT device_kind, user_id FROM devices WHERE tenant_id = $1 AND id = $2',
+      [store.tenantId, id],
+    )
     if ((await db.run("UPDATE devices SET status = 'revoked' WHERE tenant_id = $1 AND id = $2", [store.tenantId, id])) === 0) throw new HttpError(404, 'device_not_found')
     await auth.revokeDeviceSessions(id, 'device_revoked')
+    if (devRow?.device_kind === 'web_managed') {
+      const ws = await webWorkspaceStore.getWorkspaceByUser(devRow.user_id)
+      if (ws !== undefined && ws.device_id === id) {
+        await webProxy.sleepWorkspace(ws).catch(() => undefined)
+        await webWorkspaceStore.updateWorkspace(ws.id, { deviceId: null })
+      }
+    }
     // The device's gateway key stops working now, wherever a copy of it went.
     await composer.revokeDeviceKey(id)
     await knowledgeStore.revokeDeviceToken(id)
@@ -6832,16 +7335,17 @@ export async function createApp(options: AppOptions): Promise<App> {
 
   router.get('/admin/api/schedules', async (ctx) => {
     await requireFullRead(ctx)
-    const [jobs, accounts, spaces] = await Promise.all([
+    const [jobs, spaces] = await Promise.all([
       automationStore.listJobs(),
-      store.listServiceAccounts(),
       knowledgeStore.listSpacesAdmin(false),
     ])
-    const accountById = new Map(accounts.map(a => [a.id, a]))
+    const ownerIds = [...new Set(jobs.map(j => j.owner_user_id))]
+    const owners = ownerIds.length > 0 ? await store.usersByIds(ownerIds) : []
+    const ownerById = new Map(owners.map(u => [u.id, u]))
     const spaceById = new Map(spaces.map(s => [s.id, s]))
     sendJson(ctx.res, 200, jobs.map(j => ({
       ...j,
-      ownerName: accountById.get(j.owner_user_id)?.name ?? j.owner_user_id,
+      ownerName: ownerById.get(j.owner_user_id)?.name ?? j.owner_user_id,
       archiveKbSpaceName: j.archive_kb_space_id !== null ? spaceById.get(j.archive_kb_space_id)?.name ?? null : null,
       runnerLabels: JSON.parse(j.runner_labels_json) as string[],
       allowedModels: j.allowed_models_json !== null ? JSON.parse(j.allowed_models_json) as string[] : null,
@@ -6877,6 +7381,9 @@ export async function createApp(options: AppOptions): Promise<App> {
     const me = await requireSystemWrite(ctx)
     const job = await automationStore.getJob(ctx.params['id'] ?? '')
     if (job === undefined) throw new HttpError(404, 'schedule_not_found')
+    if (job.source_kind === 'personal_synced') {
+      throw new HttpError(400, 'personal_schedule_not_triggerable', 'personal_synced schedules run on the member device and cannot be manually triggered from the console')
+    }
     const owner = await store.user(job.owner_user_id)
     if (owner === undefined || owner.status !== 'active') {
       throw new HttpError(400, 'service_account_disabled', 'owner account is disabled or missing')
@@ -6884,6 +7391,72 @@ export async function createApp(options: AppOptions): Promise<App> {
     const run = await automationStore.enqueueRunForJob(job, 'manual', me.id)
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'run.triggered', target: run.id, detail: { jobId: job.id } })
     sendJson(ctx.res, 201, run)
+  })
+
+  router.post('/admin/api/schedules/:id/disable-personal', async (ctx) => {
+    const { me, caps } = await requireConsoleSession(ctx)
+    if (!caps.canManageSystem && !caps.canManageSecurity) {
+      throw new HttpError(403, 'forbidden')
+    }
+    const updated = await automationStore.requestDisablePersonalSchedule(ctx.params['id'] ?? '', me.id)
+    sendJson(ctx.res, 200, updated)
+  })
+
+  router.get('/admin/api/workspaces', async (ctx) => {
+    await requireFullRead(ctx)
+    const rawStatus = ctx.url.searchParams.get('status') ?? undefined
+    const status = rawStatus === 'starting' || rawStatus === 'running' || rawStatus === 'sleeping' || rawStatus === 'error'
+      ? rawStatus as WebWorkspaceStatus
+      : undefined
+    const limit = parseBoundedInt(ctx.url.searchParams.get('limit'), 100, 1, 500)
+    const offset = parseBoundedInt(ctx.url.searchParams.get('offset'), 0, 0, 100_000)
+    const workspaces = await webWorkspaceStore.listWorkspaces({ ...(status !== undefined ? { status } : {}), limit, offset })
+    sendJson(ctx.res, 200, {
+      workspaces,
+      orchestratorConfigured: orchestratorClient !== undefined,
+    })
+  })
+
+  router.post('/admin/api/workspaces/:id/wake', async (ctx) => {
+    const me = await requireSystemWrite(ctx)
+    if (orchestratorClient === undefined) throw new HttpError(503, 'orchestrator_not_configured')
+    const ws = await webWorkspaceStore.getWorkspace(ctx.params['id'] ?? '')
+    if (ws === undefined) throw new HttpError(404, 'workspace_not_found')
+    const owner = await store.user(ws.user_id)
+    if (owner === undefined || owner.status !== 'active' || owner.account_kind !== 'human') {
+      throw new HttpError(400, 'workspace_owner_inactive')
+    }
+    const updated = await webProxy.ensureWorkspaceRunning(ws, { forceVerify: true })
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'workspace.woken', target: ws.id, detail: { userId: ws.user_id } })
+    sendJson(ctx.res, 200, updated !== undefined ? webWorkspaceStore.formatWorkspace(updated) : webWorkspaceStore.formatWorkspace(ws))
+  })
+
+  router.post('/admin/api/workspaces/:id/sleep', async (ctx) => {
+    const { me, caps } = await requireConsoleSession(ctx)
+    if (!caps.canManageSystem && !caps.canManageSecurity) {
+      throw new HttpError(403, 'forbidden')
+    }
+    const ws = await webWorkspaceStore.getWorkspace(ctx.params['id'] ?? '')
+    if (ws === undefined) throw new HttpError(404, 'workspace_not_found')
+    const updated = await webProxy.sleepWorkspace(ws)
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'workspace.slept', target: ws.id, detail: { userId: ws.user_id } })
+    sendJson(ctx.res, 200, updated !== undefined ? webWorkspaceStore.formatWorkspace(updated) : webWorkspaceStore.formatWorkspace(ws))
+  })
+
+  router.delete('/admin/api/workspaces/:id', async (ctx) => {
+    const me = await requireSystemWrite(ctx)
+    const ws = await webWorkspaceStore.getWorkspace(ctx.params['id'] ?? '')
+    if (ws === undefined) throw new HttpError(404, 'workspace_not_found')
+    const removeVolume = ctx.url.searchParams.get('removeVolume') === '1'
+    await webProxy.removeWorkspace(ws, removeVolume)
+    await store.audit({
+      actorType: 'admin',
+      actorId: me.id,
+      action: 'workspace.removed',
+      target: ws.id,
+      detail: { userId: ws.user_id, removeVolume },
+    })
+    sendJson(ctx.res, 200, { ok: true })
   })
 
   router.get('/admin/api/runs', async (ctx) => {
@@ -7612,6 +8185,14 @@ export async function createApp(options: AppOptions): Promise<App> {
       return
     }
     const method = (req.method ?? 'GET').toUpperCase()
+    if (url.pathname === '/app' || url.pathname.startsWith('/app/')) {
+      void webProxy.handleAppHttpRequest(req, res, url).catch((error: unknown) => {
+        console.error('[web-proxy]', error)
+        if (!res.headersSent) sendJson(res, 502, { error: 'workspace_proxy_error' })
+        else if (!res.writableEnded && !res.destroyed) res.destroy()
+      })
+      return
+    }
     const found = router.match(method, url.pathname)
     if (found === 'bad_request') { sendJson(res, 400, { error: 'bad_request' }); return }
     if (found === undefined) { sendJson(res, 404, { error: 'not_found' }); return }
@@ -7629,7 +8210,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       if (error instanceof HttpError) {
         // Browser-facing sign-in steps answer with a page; APIs answer with JSON.
         const browserStep = (method === 'GET' && (url.pathname.startsWith('/v1/auth/') || url.pathname === '/admin/login'))
-          || (method === 'POST' && (url.pathname === '/v1/auth/dev' || url.pathname === '/v1/auth/password' || url.pathname === '/v1/auth/password/change'))
+          || (method === 'POST' && (url.pathname === '/v1/auth/dev' || url.pathname === '/v1/auth/password' || url.pathname === '/v1/auth/password/change' || url.pathname === '/v1/auth/device' || url.pathname === '/v1/auth/device/decision'))
         if (browserStep) {
           const lang = requestLang(req, url)
           const zh = lang === 'zh'
@@ -7718,6 +8299,12 @@ export async function createApp(options: AppOptions): Promise<App> {
       else if (!res.writableEnded && !res.destroyed) res.destroy()
     })
   })
+  server.on('upgrade', (req, socket, head) => {
+    void webProxy.handleAppUpgrade(req, socket, head).catch((error: unknown) => {
+      console.error('[web-proxy:upgrade]', error)
+      if (!socket.destroyed) socket.destroy()
+    })
+  })
   // Keep idle HTTP/1.1 sockets open longer than client/proxy reuse windows
   // (e.g. Docker Desktop port forwarding), avoiding 5s FIN races.
   server.keepAliveTimeout = 65_000
@@ -7725,7 +8312,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   server.requestTimeout = 300_000
 
   return {
-    server, store, metering, market, runtimePacks, clientReleases, auth, composer, securityStore, automationStore, scheduler,
+    server, store, metering, market, runtimePacks, clientReleases, auth, composer, securityStore, automationStore, webWorkspaceStore, webProxy, scheduler,
     get directory() { return directory },
     signInSummary: async () => {
       const [tenant, bootstrapOpen] = await Promise.all([store.tenant(), auth.bootstrapOpen()])
@@ -7752,6 +8339,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     }),
     close: async () => {
       shuttingDown = true
+      webProxy.closeAll()
       for (const wake of [...activeWatchWakers]) wake()
       clearInterval(usedProofsTimer)
       unsubscribeCacheInvalidation?.()

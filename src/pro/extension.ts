@@ -21,7 +21,8 @@ import {
   type IpcMainInvokeEvent,
   type MenuItemConstructorOptions,
 } from 'electron'
-import { API, isValidPluginPackageName } from '@dsmatrix/protocol'
+import { API, CONTROL_BRIDGE_SOCKET_ENV, CONTROL_BRIDGE_TOKEN_ENV, isValidPluginPackageName } from '@dsmatrix/protocol'
+import { startUserControlBridge, type UserControlBridgeHandle } from '@dsmatrix/runner/user-control-bridge'
 import { rewriteBrandTitle } from '../workbench-plugin/client/shared/brand-title.ts'
 import {
   buildAgentRuntimeDiagnosticsView,
@@ -241,7 +242,63 @@ export function createProExtension(): ProExtensionHooks {
   let lastDesktopPluginsOverlayInput: DesktopPluginsOverlayInput | undefined
   let launchedLocalSecurityDisableNodeApi: boolean | undefined
   let openUrlListener: ((event: Electron.Event, url: string) => void) | undefined
+  let activeControlBridge: UserControlBridgeHandle | undefined
+  const closeControlBridge = async (): Promise<void> => {
+    const handle = activeControlBridge
+    activeControlBridge = undefined
+    if (handle !== undefined) {
+      await handle.close().catch(() => undefined)
+    }
+  }
+  const ensureControlBridge = async (): Promise<void> => {
+    if (!enterprise.active() || enterprise.source.kind !== 'server' || activeControlBridge !== undefined) return
+    activeControlBridge = await startUserControlBridge({
+      socketDir: join(clientHome, 'enterprise'),
+      webManaged: false,
+      backend: {
+        webManaged: false,
+        getStatus: async () => buildStatusSnapshot(),
+        getSkills: async () => ({ ok: true, skills: await enterprise.companySkills() }),
+        setSkillSubscription: async (skillId, installed) => {
+          const result = await enterprise.setCompanySkill(skillId, installed)
+          return { saved: true, skills: result.skills, synced: result.synced }
+        },
+        getMcps: async () => ({ ok: true, mcps: await enterprise.companyMcps() }),
+        setMcpSubscription: async (mcpId, installed) => {
+          const result = await enterprise.setCompanyMcp(mcpId, installed)
+          return { saved: true, mcps: result.mcps, synced: result.synced }
+        },
+        getPlugins: async () => ({ ok: true, plugins: await enterprise.companyPlugins() }),
+        getQuotas: async () => ({ ok: true, ...(await enterprise.companyQuotas()) }),
+        getAccount: async () => ({ ok: true, account: await enterprise.companyAccount() }),
+        revokeDevice: async (deviceId) => ({ ok: true, account: await enterprise.revokeOwnDevice(deviceId) }),
+        changePassword: async ({ currentPassword, newPassword }) => {
+          await enterprise.changeOwnPassword(currentPassword, newPassword)
+          return { ok: true }
+        },
+        getPreferences: async () => enterprise.getPreferences(),
+        updatePreferences: async (patch) => enterprise.updatePreferences(patch),
+        listSessions: async () => enterprise.listSessionCatalog(),
+        syncSessions: async (payload) => enterprise.syncSessionCatalog(payload.entries),
+        syncPersonalSchedules: async (payload) => enterprise.syncPersonalSchedules(payload),
+        syncNow: async () => {
+          await enterprise.checkNow()
+          return { ok: true }
+        },
+        enterpriseAction: async (action) => {
+          if (action === 'sync') {
+            await enterprise.checkNow()
+            return { ok: true }
+          }
+          return { ok: false, error: 'unsupported_bridge_action' }
+        },
+      },
+    })
+  }
   const stopHostAndRecord = async (reason: string): Promise<void> => {
+    if (reason !== 'update') {
+      await closeControlBridge()
+    }
     if (bridgeContext === undefined) return
     try {
       await bridgeContext.stopHost()
@@ -2617,6 +2674,9 @@ export function createProExtension(): ProExtensionHooks {
 
       if (managed) {
         syncPolicySnapshot()
+        await ensureControlBridge().catch((err: unknown) => {
+          console.warn('[pro] failed to start local user control bridge:', err)
+        })
         enterprise.startPolling((readiness) => {
           void handleEnterpriseRetired(readiness)
         })
@@ -2687,6 +2747,13 @@ export function createProExtension(): ProExtensionHooks {
       } else {
         Reflect.deleteProperty(env, DESKTOP_PLUGIN_POLICY_ENV)
         Reflect.deleteProperty(env, DESKTOP_PLUGIN_POLICY_KEY_ENV)
+      }
+      if (enterprise.active() && activeControlBridge !== undefined) {
+        env[CONTROL_BRIDGE_SOCKET_ENV] = activeControlBridge.socketEndpoint
+        env[CONTROL_BRIDGE_TOKEN_ENV] = activeControlBridge.token
+      } else {
+        Reflect.deleteProperty(env, CONTROL_BRIDGE_SOCKET_ENV)
+        Reflect.deleteProperty(env, CONTROL_BRIDGE_TOKEN_ENV)
       }
       let launchEnv = env
       let runtimePatchFile: string | undefined
@@ -2982,6 +3049,7 @@ export function createProExtension(): ProExtensionHooks {
       process.off('unhandledRejection', onUnhandledRejection)
       flushRendererErrorSuppressed()
       diagnosticsRecorder.dispose()
+      void closeControlBridge()
       enterprise.stop()
       macFolderAccess.dispose()
       trayController.dispose()

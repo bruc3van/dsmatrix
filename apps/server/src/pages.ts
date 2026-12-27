@@ -205,8 +205,8 @@ export interface SignInPageOptions {
   methods: Array<{ id: string; label: string; labels?: { zh: string; en: string } }>
   devLogin: boolean
   passwordLogin: boolean
-  /** `client` for DSMatrix, `console` for the management console. */
-  audience: 'client' | 'console'
+  /** `client` for DSMatrix, `console` for the management console, `device` for CLI device-code, `web_app` for hosted web workbench. */
+  audience: 'client' | 'console' | 'device' | 'web_app'
   lang: PageLanguage
   host: string
   errorMessage?: string
@@ -269,10 +269,18 @@ export function signInPage(options: SignInPageOptions): string {
   const orgName = zh && options.organization === 'My Organisation' ? '我的组织' : options.organization
   const heading = forConsole
     ? t('登录管理控制台', 'Sign in to console')
-    : t('登录 ' + orgName, 'Sign in to ' + orgName)
+    : options.audience === 'device'
+      ? t('授权命令行登录 ' + orgName, 'Authorize CLI sign-in to ' + orgName)
+      : options.audience === 'web_app'
+        ? t('登录 ' + orgName + ' Web 工作台', 'Sign in to ' + orgName + ' Web Workbench')
+        : t('登录 ' + orgName, 'Sign in to ' + orgName)
   const lead = forConsole
     ? orgName
-    : t('使用企业账号登录，自动应用组织配置', 'Sign in with your company account to apply organisation settings')
+    : options.audience === 'device'
+      ? t('验证身份后，终端设备将获得当前企业账号的访问授权', 'After signing in, your terminal device will be authorized with your company account')
+      : options.audience === 'web_app'
+        ? t('使用企业账号登录，自动接入托管工作台', 'Sign in with your company account to open your hosted workbench')
+        : t('使用企业账号登录，自动应用组织配置', 'Sign in with your company account to apply organisation settings')
   const back = forConsole
     ? '<div class="back-row"><a class="back-link" href="/console/">' + escapeHtml(t('← 返回控制台登录', '← Back to console sign-in')) + '</a></div>'
     : ''
@@ -658,5 +666,165 @@ export function downloadPortalPage(options: DownloadPortalPageOptions): string {
     + '</section>'
     + '</main>'
     + '<script src="/download/portal.js" defer></script>'
+    + '</body></html>'
+}
+
+export interface DeviceVerifyPageOptions {
+  organization: string
+  branding?: EnterpriseBranding
+  userCode?: string
+  lang: PageLanguage
+  host: string
+  errorMessage?: string
+}
+
+export function deviceVerifyPage(options: DeviceVerifyPageOptions): string {
+  const zh = options.lang === 'zh'
+  const t = (chinese: string, english: string): string => zh ? chinese : english
+  const orgName = zh && options.organization === 'My Organisation' ? '我的组织' : options.organization
+  const heading = t('设备授权登录', 'Authorize device sign-in')
+  const lead = t('输入终端显示的 8 位授权码，继续完成 ' + orgName + ' 身份验证', 'Enter the 8-character code displayed in your terminal to sign in to ' + orgName)
+  const errorBox = options.errorMessage ? '<div class="alert-error" role="alert">' + escapeHtml(options.errorMessage) + '</div>' : ''
+  const form = '<form class="form-block" method="post" action="/v1/auth/device">'
+    + '<div class="field"><label for="device-user-code">' + t('授权码', 'Verification code') + '</label>'
+    + '<input id="device-user-code" name="user_code" type="text" required maxlength="16" autocomplete="off" spellcheck="false" value="' + escapeHtml(options.userCode ?? '') + '" placeholder="ABCD-EFGH"></div>'
+    + '<button type="submit">' + t('验证并继续', 'Verify and continue') + '</button>'
+    + '</form>'
+  return page(options.lang, heading,
+    '<div class="identity">' + renderCardBrandMark(options.branding) + '</div>'
+    + '<h1>' + escapeHtml(heading) + '</h1><p class="lead">' + escapeHtml(lead) + '</p>'
+    + errorBox + form,
+    options.host)
+}
+
+export interface DeviceConfirmPageOptions {
+  organization: string
+  branding?: EnterpriseBranding
+  userCode: string
+  userLabel: string
+  flowId: string
+  lang: PageLanguage
+  host: string
+}
+
+export function deviceConfirmPage(options: DeviceConfirmPageOptions): string {
+  const zh = options.lang === 'zh'
+  const t = (chinese: string, english: string): string => zh ? chinese : english
+  const orgName = zh && options.organization === 'My Organisation' ? '我的组织' : options.organization
+  const heading = t('确认授权命令行设备', 'Confirm device authorization')
+  const lead = t(
+    '你正在以 ' + options.userLabel + ' 的身份授权终端登录 ' + orgName + '，请核对授权码后决定。',
+    'You are authorizing a terminal device to sign in to ' + orgName + ' as ' + options.userLabel + '.',
+  )
+  const form = '<div class="empty">' + escapeHtml(options.userCode) + '</div>'
+    + '<form class="form-block" method="post" action="/v1/auth/device/decision">'
+    + '<input type="hidden" name="flow" value="' + escapeHtml(options.flowId) + '">'
+    + '<button type="submit" name="decision" value="approve">' + t('批准授权', 'Approve device') + '</button>'
+    + '<button type="submit" name="decision" value="deny" class="secondary">' + t('拒绝', 'Deny') + '</button>'
+    + '</form>'
+  return page(options.lang, heading,
+    '<div class="identity">' + renderCardBrandMark(options.branding) + '</div>'
+    + '<h1>' + escapeHtml(heading) + '</h1><p class="lead">' + escapeHtml(lead) + '</p>'
+    + form,
+    options.host)
+}
+
+export const WORKSPACE_WAKE_CSS = STYLE
+  + '.wake-progress{margin-top:20px;display:flex;align-items:center;justify-content:center;gap:10px;padding:12px 14px;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-module-platform);font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary)}'
+  + '.wake-dot{width:10px;height:10px;border-radius:50%;corner-shape:round;background:var(--dsw-alias-state-business-primary);flex:none;animation:wake-pulse 1.4s ease-in-out infinite}'
+  + '@keyframes wake-pulse{0%,100%{opacity:.35;transform:scale(.9)}50%{opacity:1;transform:scale(1.1)}}'
+  + '.wake-error{margin-top:16px;display:none}'
+  + '.wake-error.is-visible{display:block}'
+
+export const WORKSPACE_WAKE_POLL_SCRIPT = `(function () {
+  var root = document.querySelector('[data-workspace-id]');
+  if (!root) return;
+  var workspaceId = root.getAttribute('data-workspace-id') || '';
+  var statusEl = document.getElementById('wake-status');
+  var errorEl = document.getElementById('wake-error');
+  var retryBtn = document.getElementById('wake-retry');
+  if (!workspaceId) return;
+  var stopped = false;
+  function showError(msg) {
+    if (errorEl) {
+      errorEl.textContent = msg;
+      errorEl.classList.add('is-visible');
+    }
+    if (retryBtn) retryBtn.hidden = false;
+  }
+  function poll() {
+    if (stopped) return;
+    fetch('/v1/web/workspaces/' + encodeURIComponent(workspaceId) + '/status', { credentials: 'same-origin', cache: 'no-store' })
+      .then(function (res) {
+        if (res.status === 401) {
+          stopped = true;
+          window.location.href = '/v1/auth/web-login?returnTo=' + encodeURIComponent(window.location.pathname + window.location.search);
+          return null;
+        }
+        return res.json();
+      })
+      .then(function (data) {
+        if (!data || stopped) return;
+        if (data.ready === true && data.status === 'running') {
+          stopped = true;
+          window.location.reload();
+          return;
+        }
+        if (data.status === 'error') {
+          stopped = true;
+          showError(root.getAttribute('data-error-text') || 'Workspace startup failed');
+          return;
+        }
+        if (statusEl && data.status) {
+          var label = data.status === 'starting'
+            ? (root.getAttribute('data-starting-text') || 'Starting...')
+            : (root.getAttribute('data-sleeping-text') || 'Waking...');
+          statusEl.textContent = label;
+        }
+        window.setTimeout(poll, 1500);
+      })
+      .catch(function () {
+        if (!stopped) window.setTimeout(poll, 2500);
+      });
+  }
+  if (retryBtn) {
+    retryBtn.addEventListener('click', function () {
+      window.location.reload();
+    });
+  }
+  window.setTimeout(poll, 1000);
+})();
+`
+
+export interface WorkspaceWakePageOptions {
+  workspaceId: string
+  organization: string
+  branding?: EnterpriseBranding
+  lang: PageLanguage
+  host: string
+}
+
+export function workspaceWakePage(options: WorkspaceWakePageOptions): string {
+  const zh = options.lang === 'zh'
+  const t = (chinese: string, english: string): string => zh ? chinese : english
+  const orgName = zh && options.organization === 'My Organisation' ? '我的组织' : options.organization
+  const heading = t('正在唤醒托管工作台', 'Waking your workbench')
+  const lead = t('正在为你在 ' + orgName + ' 启动专属工作环境，就绪后自动进入。', 'Starting your isolated workbench in ' + orgName + '. You will be redirected automatically.')
+  const startingText = t('工作环境启动中，请稍候…', 'Starting workspace container…')
+  const sleepingText = t('正在唤醒休眠工作区…', 'Waking sleeping workspace…')
+  const errorText = t('工作区启动失败，请点击重试或联系管理员。', 'Workspace failed to start. Retry or contact your administrator.')
+  const retryText = t('重新加载', 'Reload')
+  return '<!doctype html><html lang="' + (zh ? 'zh-CN' : 'en') + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+    + '<meta name="color-scheme" content="light dark"><title>' + escapeHtml(heading) + '</title>'
+    + '<link rel="stylesheet" href="/v1/web/wake.css"></head><body>'
+    + '<main data-workspace-id="' + escapeHtml(options.workspaceId) + '" data-starting-text="' + escapeHtml(startingText) + '" data-sleeping-text="' + escapeHtml(sleepingText) + '" data-error-text="' + escapeHtml(errorText) + '">'
+    + '<div class="identity">' + renderCardBrandMark(options.branding) + '</div>'
+    + '<h1>' + escapeHtml(heading) + '</h1><p class="lead">' + escapeHtml(lead) + '</p>'
+    + '<div class="wake-progress" role="status" aria-live="polite"><span class="wake-dot" aria-hidden="true"></span><span id="wake-status">' + escapeHtml(startingText) + '</span></div>'
+    + '<div id="wake-error" class="alert-error wake-error" role="alert"></div>'
+    + '<div class="actions"><button id="wake-retry" type="button" class="secondary" hidden>' + escapeHtml(retryText) + '</button></div>'
+    + '</main>'
+    + '<footer>' + LOCK + '<span>' + escapeHtml(options.host !== '' ? options.host : 'DSMatrix') + '</span></footer>'
+    + '<script src="/v1/web/wake-poll.js" defer></script>'
     + '</body></html>'
 }

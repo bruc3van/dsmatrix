@@ -25,7 +25,7 @@ import { readJsonCapped, readTextCapped, ResponseTooLargeError } from './bounded
 import {
   API, canonicalJson, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, isValidPluginPackageName, isValidPluginRegistryUrl, isValidPluginSpec, MAX_SKILL_BUNDLE_BYTES, OAUTH_CLIENT_ID, pkceChallenge, PLUGIN_INSTALL_POLICIES, PROTOCOL_HEADER, PROTOCOL_VERSION,
   validateDesiredState, validateEnrollment, validateSkillFiles, verifyDocument,
-  type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanyPluginItem, type CompanySkill, type DesiredState, type DiscoveryResponse, type Enrollment, type EnrollResponse, type PluginInstallPolicy, type QuotaListResponse, type SkillSubmissionListResponse, type StatusReport, type TokenResponse, type WatchResponse,
+  type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanyPluginItem, type CompanySkill, type DesiredState, type DiscoveryResponse, type Enrollment, type EnrollResponse, type PersonalScheduleSyncRequest, type PersonalScheduleSyncResponse, type PluginInstallPolicy, type QuotaListResponse, type SessionCatalogEntry, type SessionCatalogEntryInput, type SkillSubmissionListResponse, type StatusReport, type TokenResponse, type UserPreferencesPayload, type UserPreferencesResponse, type WatchResponse,
 } from '@dsmatrix/protocol'
 
 export interface SecretCodec {
@@ -1264,6 +1264,75 @@ export class ServerSession {
       throw new Error(err.message ?? err.error ?? zh(this.options.chinese, '撤回 Skill 投稿失败。', 'Could not withdraw skill submission.'))
     }
     await drainResponse(response)
+  }
+
+  private normalizePreferencesResponse(body: Partial<UserPreferencesResponse> | undefined): UserPreferencesResponse {
+    if (body === undefined || typeof body !== 'object') {
+      throw new SessionError('invalid-response', malformedServerMessage(this.options.chinese, 'the preferences response is malformed'))
+    }
+    const rawDefault = body.defaultModel
+    const defaultModel = rawDefault !== null && rawDefault !== undefined && typeof rawDefault === 'object'
+      && typeof rawDefault.provider === 'string' && typeof rawDefault.model === 'string'
+      ? { provider: rawDefault.provider, model: rawDefault.model }
+      : null
+    const uiPrefs: Record<string, string | number | boolean> = {}
+    if (body.uiPrefs !== null && body.uiPrefs !== undefined && typeof body.uiPrefs === 'object' && !Array.isArray(body.uiPrefs)) {
+      for (const [key, val] of Object.entries(body.uiPrefs)) {
+        if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
+          uiPrefs[key] = val
+        }
+      }
+    }
+    return {
+      manualPlugins: Array.isArray(body.manualPlugins) ? body.manualPlugins.filter((v): v is string => typeof v === 'string') : [],
+      defaultModel,
+      uiPrefs,
+      updatedAt: typeof body.updatedAt === 'string' ? body.updatedAt : null,
+    }
+  }
+
+  /** Cross-surface user preferences (protocol >= 15). */
+  async getPreferences(): Promise<UserPreferencesResponse> {
+    const response = await this.call('GET', API.preferences)
+    const body = await readJsonCapped<Partial<UserPreferencesResponse>>(response, 256 * 1024, 'preferences').catch(() => undefined)
+    return this.normalizePreferencesResponse(body)
+  }
+
+  /** Update cross-surface user preferences (protocol >= 15). */
+  async updatePreferences(patch: UserPreferencesPayload): Promise<UserPreferencesResponse> {
+    const response = await this.call('PUT', API.preferences, patch)
+    const body = await readJsonCapped<Partial<UserPreferencesResponse>>(response, 256 * 1024, 'preferences').catch(() => undefined)
+    return this.normalizePreferencesResponse(body)
+  }
+
+  /** Cross-device session metadata catalog (protocol >= 15). */
+  async listSessionCatalog(): Promise<{ sessions: SessionCatalogEntry[] }> {
+    const response = await this.call('GET', API.sessionsIndex)
+    const body = await readJsonCapped<{ sessions?: unknown }>(response, 1024 * 1024, 'session catalog').catch(() => undefined)
+    if (!Array.isArray(body?.sessions)) {
+      throw new SessionError('invalid-response', malformedServerMessage(this.options.chinese, 'the session catalog is malformed'))
+    }
+    return { sessions: body.sessions as SessionCatalogEntry[] }
+  }
+
+  /** Upload this device's lightweight session catalog entries (protocol >= 15). */
+  async syncSessionCatalog(entries: SessionCatalogEntryInput[]): Promise<{ ok: true; synced: number }> {
+    const response = await this.call('PUT', API.sessionsIndex, { entries })
+    const body = await readJsonCapped<{ synced?: unknown }>(response, 64 * 1024, 'session sync').catch(() => undefined)
+    return { ok: true, synced: typeof body?.synced === 'number' ? body.synced : entries.length }
+  }
+
+  /** Sync this device's personal dsh schedules and receive admin remote-disable directives (protocol >= 15). */
+  async syncPersonalSchedules(payload: PersonalScheduleSyncRequest): Promise<PersonalScheduleSyncResponse> {
+    const response = await this.call('PUT', API.schedulesSync, payload)
+    const body = await readJsonCapped<Partial<PersonalScheduleSyncResponse>>(response, 512 * 1024, 'schedule sync').catch(() => undefined)
+    return {
+      ok: true,
+      synced: typeof body?.synced === 'number' ? body.synced : 0,
+      disableExternalIds: Array.isArray(body?.disableExternalIds)
+        ? body.disableExternalIds.filter((v): v is string => typeof v === 'string')
+        : [],
+    }
   }
 
   /** Revoke the refresh token on the server (best effort) and forget it locally. */

@@ -3985,7 +3985,65 @@ describe('enterprise reconcile and controller', () => {
     assert.equal(preloadEntries.find(e => e && e.id === KNOWLEDGE_PLUGIN_ID)?.config?.onDemandOnly, false)
     assert.equal(ledgerFileName('headless'), '.dsmatrix-managed.headless.json')
     assert.equal(ledgerFileName('desktop'), '.dsmatrix-managed.desktop.json')
+    assert.equal(ledgerFileName('web'), '.dsmatrix-managed.web.json')
     console.log('✓ Phase 1 headless managedPatchEntries verified')
+  })
+
+  test('Phase 2 web profile overlay locks auth/schedule/ptc-runtime and reconciles preferences', () => {
+    const wDir = join(work, 'web-profile-dsh')
+    mkdirSync(join(wDir, 'profiles', 'web'), { recursive: true })
+    const webState = {
+      ...base,
+      revision: 15,
+      preferences: {
+        manualPlugins: ['@acme/plugin-helper'],
+        defaultModel: { provider: 'corp', model: 'deepseek-chat' },
+        uiPrefs: { theme: 'dark', sidebarCompact: true },
+        updatedAt: new Date().toISOString(),
+      },
+    }
+    const lockedPath = join(wDir, 'enterprise-locked.patch.yml')
+    const res = applyDesiredState(webState, {
+      targetProfile: 'web',
+      dshHome: wDir,
+      lockedOverlayPath: lockedPath,
+      policyPluginAvailable: true,
+      webManaged: true,
+      personalScheduleEnabled: false,
+      builtinPlugins: {
+        workbench: join(work, 'fake-workbench'),
+        enterpriseHost: join(work, 'fake-enterprise-host'),
+      },
+      serverUrl: 'http://127.0.0.1:9999',
+      enterpriseHostConfig: {
+        auth: { enabled: true, mode: 'proxy-ticket', expectedWorkspaceId: 'ws-test' },
+      },
+    })
+    assert.deepEqual(res.problems, [])
+    const lockedText = readFileSync(lockedPath, 'utf8')
+    assert.ok(lockedText.includes('authentication-token'), 'web locked overlay must disable authentication-token')
+    assert.ok(lockedText.includes('schedule'), 'web locked overlay must disable schedule when personalScheduleEnabled=false')
+    assert.ok(lockedText.includes('disableNodeApi: true'), 'webManaged must set ptc-runtime disableNodeApi=true')
+    const entries = managedPatchEntries(webState, {
+      targetProfile: 'web',
+      dshHome: wDir,
+      webManaged: true,
+      personalScheduleEnabled: false,
+      builtinPlugins: {
+        workbench: join(work, 'fake-workbench'),
+        enterpriseHost: join(work, 'fake-enterprise-host'),
+      },
+      serverUrl: 'http://127.0.0.1:9999',
+    })
+    const denied = entries.find(e => e && e.id === WORKBENCH_PLUGIN_ID)?.config?.deny ?? []
+    assert.ok(denied.includes('plugin_manager') && denied.includes('plugin_market') && denied.includes('schedule_create') && denied.includes('schedule_edit'))
+    assert.equal(entries.find(e => e && e.id === WORKBENCH_PLUGIN_ID)?.config?.webManaged, true)
+    const prefsFile = join(wDir, '.dsmatrix-preferences.web.json')
+    assert.ok(existsSync(prefsFile), 'reconcile must persist DesiredState.preferences to .dsmatrix-preferences.web.json')
+    const persisted = JSON.parse(readFileSync(prefsFile, 'utf8'))
+    assert.deepEqual(persisted.manualPlugins, ['@acme/plugin-helper'])
+    assert.equal(persisted.uiPrefs.theme, 'dark')
+    console.log('✓ Phase 2 web profile overlay and preferences reconciliation verified')
   })
 
 })

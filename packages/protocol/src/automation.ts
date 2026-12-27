@@ -169,3 +169,129 @@ export interface RunnerCompleteResponse {
   archivedCount: number
   archiveWarning?: string
 }
+
+export const WEB_WORKSPACE_STATUSES = ['starting', 'running', 'sleeping', 'error'] as const
+export type WebWorkspaceStatus = typeof WEB_WORKSPACE_STATUSES[number]
+
+export const WEB_TICKET_HEADER = 'x-dsmatrix-ticket'
+export const CONTROL_BRIDGE_SOCKET_ENV = 'DSH_PRO_CONTROL_BRIDGE_SOCKET'
+export const CONTROL_BRIDGE_TOKEN_ENV = 'DSH_PRO_CONTROL_BRIDGE_TOKEN'
+export const DEVICE_CODE_GRANT_TYPE = 'urn:ietf:params:oauth:grant-type:device_code'
+
+export interface DeviceCodeStartRequest {
+  client_id: string
+}
+
+export interface DeviceCodeStartResponse {
+  device_code: string
+  user_code: string
+  verification_uri: string
+  verification_uri_complete: string
+  expires_in: number
+  interval: number
+}
+
+export interface UserPreferencesPayload {
+  manualPlugins?: string[]
+  defaultModel?: { provider: string; model: string } | null
+  uiPrefs?: Record<string, string | number | boolean>
+}
+
+export interface UserPreferencesResponse {
+  manualPlugins: string[]
+  defaultModel: { provider: string; model: string } | null
+  uiPrefs: Record<string, string | number | boolean>
+  updatedAt: string | null
+}
+
+export interface SessionCatalogEntryInput {
+  dshSessionId: string
+  title: string
+  workspaceLabel?: string | null
+  preset?: string | null
+  turnCount?: number
+  updatedAt?: number
+  deletedAt?: number | null
+}
+
+export interface SessionCatalogEntry {
+  dshSessionId: string
+  deviceId: string
+  deviceHostname?: string
+  deviceKind?: DeviceKind
+  title: string
+  workspaceLabel: string | null
+  preset: string | null
+  turnCount: number
+  updatedAt: string
+  deletedAt: string | null
+}
+
+export interface SessionCatalogSyncRequest {
+  entries: SessionCatalogEntryInput[]
+}
+
+export interface SessionCatalogListResponse {
+  sessions: SessionCatalogEntry[]
+}
+
+export interface PersonalScheduleSyncEntry {
+  externalScheduleId: string
+  name: string
+  prompt: string
+  scheduleKind: ScheduleKind
+  scheduleExpr: string
+  timeZone: string
+  status: 'active' | 'paused' | 'ended'
+  scheduledAt?: string | null
+  lastDeliveryAt?: string | null
+}
+
+export interface PersonalScheduleDisableResult {
+  externalScheduleId: string
+  ok: boolean
+  code?: string
+  error?: string
+}
+
+export interface PersonalScheduleSyncRequest {
+  sourceDeviceId: string
+  entries: PersonalScheduleSyncEntry[]
+  disableResults?: PersonalScheduleDisableResult[]
+}
+
+export interface PersonalScheduleSyncResponse {
+  ok: true
+  synced: number
+  disableExternalIds: string[]
+}
+
+export interface WebWorkspaceRecord {
+  id: string
+  userId: string
+  userName?: string
+  userEmail?: string | null
+  deviceId: string | null
+  status: WebWorkspaceStatus
+  volumeRef: string
+  diskQuotaBytes: number
+  memoryLimitBytes: number
+  lastActiveAt: string | null
+  startedAt: string | null
+  stoppedAt: string | null
+  updatedAt: string
+  appUrl: string
+}
+
+export interface WebWorkspaceListResponse {
+  workspaces: WebWorkspaceRecord[]
+  orchestratorConfigured: boolean
+}
+
+export interface WebWorkspaceStatusResponse {
+  id: string
+  status: WebWorkspaceStatus
+  ready: boolean
+  appUrl: string
+  updatedAt: string
+}

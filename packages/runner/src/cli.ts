@@ -10,6 +10,15 @@ import { join, resolve } from 'node:path'
 import type { BuiltinPluginEntries } from '@dsmatrix/runtime-reconciler'
 import { registerRunnerNode, runRunnerDaemon } from './daemon.ts'
 import { resolveMasterKey } from './seal.ts'
+import {
+  bootstrapManagedWorkspaceSession,
+  deriveManagedMasterKey,
+  loginWithDeviceCode,
+  readUserSealedState,
+  resolveUserMasterKey,
+  UserSessionClient,
+} from './user-session.ts'
+import { runWebHost } from './web-cli.ts'
 
 function parseArgs(argv: readonly string[]): { command: string; flags: Map<string, string | true> } {
   const command = argv[0] ?? ''
@@ -136,7 +145,137 @@ async function main(): Promise<void> {
     return
   }
 
-  throw new Error('Usage: dsmatrix-runner <register|run> [options]')
+  if (command === 'login') {
+    const serverUrl = getStringFlag(flags, 'server') ?? process.env['DSMATRIX_SERVER_URL']
+    if (serverUrl === undefined) {
+      throw new Error('Usage: dsmatrix login --server <url> [--data-dir <dir>]')
+    }
+    const dataDir = getStringFlag(flags, 'data-dir') ?? defaultStateDir
+    const userStateFile = getStringFlag(flags, 'state') ?? join(dataDir, 'user-state.enc.json')
+    const masterKey = resolveUserMasterKey()
+    delete process.env['DSMATRIX_RUNNER_MASTER_KEY']
+    const ac = new AbortController()
+    const onSig = (): void => ac.abort()
+    process.once('SIGINT', onSig)
+    process.once('SIGTERM', onSig)
+    const saved = await loginWithDeviceCode({
+      serverUrl,
+      stateFile: userStateFile,
+      masterKey,
+      signal: ac.signal,
+      onVerificationPrompt: (info) => {
+        console.log(`Open ${info.verification_uri_complete}`)
+        console.log(`Or visit ${info.verification_uri} and enter code: ${info.user_code}`)
+      },
+    })
+    console.log(JSON.stringify({ ok: true, organization: saved.organization.name, user: saved.user.name, deviceId: saved.deviceId }))
+    return
+  }
+
+  if (command === 'web') {
+    const webManaged = flags.get('managed') === true
+    const dataDir = getStringFlag(flags, 'data-dir')
+      ?? process.env['DSMATRIX_WEB_DATA_DIR']?.trim()
+      ?? defaultStateDir
+    const userStateFile = getStringFlag(flags, 'state') ?? join(dataDir, 'user-state.enc.json')
+    const workspaceId = getStringFlag(flags, 'workspace-id') ?? process.env['DSMATRIX_WORKSPACE_ID']?.trim()
+    const ticketSecret = process.env['DSMATRIX_WEB_TICKET_SECRET']?.trim()
+    const bootstrapToken = process.env['DSMATRIX_WEB_BOOTSTRAP_TOKEN']?.trim()
+    delete process.env['DSMATRIX_WEB_BOOTSTRAP_TOKEN']
+    const masterKey = webManaged
+      ? (process.env['DSMATRIX_RUNNER_MASTER_KEY']?.trim() || process.env['DSMATRIX_RUNNER_MASTER_KEY_FILE']?.trim()
+          ? resolveUserMasterKey()
+          : (ticketSecret !== undefined && ticketSecret !== '' && workspaceId !== undefined && workspaceId !== ''
+              ? deriveManagedMasterKey(ticketSecret, workspaceId)
+              : resolveUserMasterKey()))
+      : resolveUserMasterKey()
+    delete process.env['DSMATRIX_RUNNER_MASTER_KEY']
+
+    let session: UserSessionClient
+    if (existsSync(userStateFile)) {
+      const saved = readUserSealedState(userStateFile, masterKey)
+      session = new UserSessionClient({
+        state: saved,
+        stateFile: userStateFile,
+        masterKey,
+      })
+    } else if (webManaged && bootstrapToken !== undefined && bootstrapToken !== '' && workspaceId !== undefined && workspaceId !== '') {
+      const serverUrl = process.env['DSMATRIX_SERVER_URL']?.trim() ?? ''
+      if (serverUrl === '') {
+        throw new Error('DSMATRIX_SERVER_URL is required for --managed bootstrap')
+      }
+      const bootstrapped = await bootstrapManagedWorkspaceSession({
+        serverUrl,
+        workspaceId,
+        bootstrapToken,
+        stateFile: userStateFile,
+        masterKey,
+      })
+      session = new UserSessionClient({
+        state: bootstrapped.state,
+        accessToken: bootstrapped.accessToken,
+        accessExpiresInSeconds: bootstrapped.accessExpiresInSeconds,
+        stateFile: userStateFile,
+        masterKey,
+      })
+    } else {
+      throw new Error(`user state file not found: ${userStateFile}`)
+    }
+
+    const builtinPlugins = resolveBuiltinPluginsStrict()
+    const host = getStringFlag(flags, 'host') ?? process.env['DSMATRIX_WEB_HOST']
+    const portRaw = getStringFlag(flags, 'port') ?? process.env['DSMATRIX_WEB_PORT']
+    const port = portRaw !== undefined ? Number(portRaw) : 3080
+    if (!Number.isSafeInteger(port) || port < 0 || port > 65535) {
+      throw new Error(`--port must be an integer between 0 and 65535, got: ${String(portRaw)}`)
+    }
+    const publicUrl = getStringFlag(flags, 'public-url') ?? process.env['DSMATRIX_PUBLIC_URL']
+    const trustedRaw = getStringFlag(flags, 'trusted-host') ?? process.env['DSMATRIX_TRUSTED_HOST']
+    const trustedHosts = trustedRaw !== undefined ? trustedRaw.split(',').map((s) => s.trim()).filter(Boolean) : []
+    const personalScheduleFlag = flags.get('personal-schedule')
+    const personalScheduleEnv = process.env['DSMATRIX_PERSONAL_SCHEDULE_ENABLED']?.trim().toLowerCase()
+    const personalScheduleEnabled = personalScheduleFlag === true
+      ? true
+      : personalScheduleFlag === 'false' || personalScheduleFlag === '0'
+        ? false
+        : personalScheduleEnv === '0' || personalScheduleEnv === 'false'
+          ? false
+          : personalScheduleEnv === '1' || personalScheduleEnv === 'true'
+            ? true
+            : undefined
+    const ac = new AbortController()
+    const onSig = (): void => ac.abort()
+    process.once('SIGINT', onSig)
+    process.once('SIGTERM', onSig)
+    const res = await runWebHost({
+      session,
+      dataDir,
+      builtinPlugins,
+      host,
+      port,
+      publicUrl,
+      trustedHosts,
+      webManaged,
+      workspaceId,
+      ticketSecret,
+      ...(personalScheduleEnabled !== undefined ? { personalScheduleEnabled } : {}),
+      dshBin: process.env['DSH_BIN'] ?? 'dsh',
+      pluginManagerGuardPath: process.env['DSH_PRO_PLUGIN_MANAGER_GUARD'],
+      signal: ac.signal,
+      onEntryUrl: (entryUrl) => {
+        console.log(`[dsmatrix web] Authenticated entry URL: ${entryUrl}`)
+      },
+      onLog: (line) => {
+        process.stdout.write(line)
+      },
+    })
+    if (res.exitCode !== null && res.exitCode !== 0) {
+      process.exit(res.exitCode)
+    }
+    return
+  }
+
+  throw new Error('Usage: dsmatrix <register|run|login|web> [options]')
 }
 
 main().catch((err: unknown) => {

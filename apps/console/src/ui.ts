@@ -678,9 +678,20 @@ export function absolute(ms: number | null | undefined): string {
   return ms ? getDateTimeFormatter(dateLocale()).format(new Date(ms)) : '—'
 }
 
+function toEpochMs(value: number | string | null | undefined): number | null {
+  if (value === null || value === undefined || value === '') return null
+  if (typeof value === 'string' && !/^\d+$/u.test(value.trim())) {
+    const parsed = Date.parse(value)
+    return Number.isFinite(parsed) ? parsed : null
+  }
+  const num = Number(value)
+  return Number.isFinite(num) && num > 0 ? num : null
+}
+
 export function timestamp(ms: number | string | null | undefined, timeZone?: string): string {
-  if (!ms || !Number.isFinite(Number(ms))) return '—'
-  const date = new Date(Number(ms))
+  const num = toEpochMs(ms)
+  if (num === null) return '—'
+  const date = new Date(num)
   if (Number.isNaN(date.getTime())) return '—'
   const parts = getTimestampFormatter(timeZone).formatToParts(date)
   const byType = Object.fromEntries(parts.map(part => [part.type, part.value]))
@@ -692,8 +703,8 @@ export function timeCell(ms: number | null | undefined): HTMLSpanElement {
 }
 
 export function timestampCell(ms: number | string | null | undefined, timeZone?: string): HTMLElement {
-  if (!ms || !Number.isFinite(Number(ms))) return h('span', { class: 'faint' }, '—')
-  const num = Number(ms)
+  const num = toEpochMs(ms)
+  if (num === null) return h('span', { class: 'faint' }, '—')
   const date = new Date(num)
   if (Number.isNaN(date.getTime())) return h('span', { class: 'faint' }, '—')
   const exact = timestamp(num, timeZone)

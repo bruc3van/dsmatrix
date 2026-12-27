@@ -552,19 +552,23 @@ export function WorkbenchFooter({
   version: string
   chinese: boolean
   t: TranslateFn
-  onOpenAbout: () => void
+  onOpenAbout?: () => void
 }) {
   const licenseUrl = licenseUrlForLocale(chinese)
   return (
     <footer className="dsh_wb_pageFooter">
-      <button
-        type="button"
-        className="dsh_wb_footerLink"
-        aria-label={t('set.about.footerAboutTitle')}
-        onClick={onOpenAbout}
-      >
-        DSMatrix v{version}
-      </button>
+      {onOpenAbout !== undefined ? (
+        <button
+          type="button"
+          className="dsh_wb_footerLink"
+          aria-label={t('set.about.footerAboutTitle')}
+          onClick={onOpenAbout}
+        >
+          DSMatrix v{version}
+        </button>
+      ) : (
+        <span className="dsh_wb_footerText">DSMatrix v{version}</span>
+      )}
       <div className="dsh_wb_footerRight">
         <span>{t('set.about.copyrightText')}</span>
         <span className="dsh_wb_metaSep" aria-hidden="true">·</span>
@@ -960,37 +964,53 @@ export function EnterpriseClientSettingsTab({
   }
 
   const ent = status.enterprise
-  const runtimeAttention = status.agentRuntime !== undefined
+  const isDesktop = status.runtimeEnvironment === undefined || status.runtimeEnvironment === 'desktop'
+  const runtimeAttention = isDesktop && status.agentRuntime !== undefined
     && describeAgentRuntime(status.agentRuntime, chinese).attention
-  const navItems: SettingsNavItem[] = [
-    {
-      id: 'general',
-      label: t('set.nav.general'),
-      ...(hasGeneralAttention(status) ? { attention: 'info' as const } : {}),
-    },
-    {
-      id: 'security',
-      label: t('set.nav.security'),
-    },
-    {
-      id: 'runtime',
-      label: t('set.nav.runtime'),
-      ...(runtimeAttention ? { attention: 'warn' as const } : {}),
-    },
-    {
-      id: 'account',
-      label: t('set.nav.account'),
-    },
-    {
-      id: 'diagnostics',
-      label: t('set.nav.diagnostics'),
-    },
-    {
-      id: 'updates',
-      label: t('set.nav.updates'),
-      ...(hasUpdateAttention(update) ? { attention: 'info' as const } : {}),
-    },
-  ]
+  const navItems: SettingsNavItem[] = isDesktop
+    ? [
+        {
+          id: 'general',
+          label: t('set.nav.general'),
+          ...(hasGeneralAttention(status) ? { attention: 'info' as const } : {}),
+        },
+        {
+          id: 'security',
+          label: t('set.nav.security'),
+        },
+        {
+          id: 'runtime',
+          label: t('set.nav.runtime'),
+          ...(runtimeAttention ? { attention: 'warn' as const } : {}),
+        },
+        {
+          id: 'account',
+          label: t('set.nav.account'),
+        },
+        {
+          id: 'diagnostics',
+          label: t('set.nav.diagnostics'),
+        },
+        {
+          id: 'updates',
+          label: t('set.nav.updates'),
+          ...(hasUpdateAttention(update) ? { attention: 'info' as const } : {}),
+        },
+      ]
+    : [
+        {
+          id: 'account',
+          label: t('set.nav.account'),
+        },
+        {
+          id: 'security',
+          label: t('set.nav.security'),
+        },
+      ]
+
+  const effectiveSection: SettingsSectionId = navItems.some(item => item.id === currentSection)
+    ? currentSection
+    : (navItems[0]?.id ?? 'account')
 
   return (
     <div className="dsh_wb_inner">
@@ -998,10 +1018,10 @@ export function EnterpriseClientSettingsTab({
         variant="pills"
         navLabel={t('set.client.sectionNav')}
         items={navItems}
-        activeSection={currentSection}
+        activeSection={effectiveSection}
         onSelectSection={handleSelectSection}
       >
-      {currentSection === 'general' && (
+      {isDesktop && effectiveSection === 'general' && (
         <div className="dsh_wb_settingsInner">
           <TrayIconSection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
           <NetworkProxySection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
@@ -1011,13 +1031,13 @@ export function EnterpriseClientSettingsTab({
         </div>
       )}
 
-      {currentSection === 'security' && (
+      {effectiveSection === 'security' && (
         <div className="dsh_wb_settingsInner">
           <SecurityGuardrailsSection mode="enterprise" chinese={chinese} t={t} bridge={bridge} />
         </div>
       )}
 
-      {currentSection === 'runtime' && (
+      {isDesktop && effectiveSection === 'runtime' && (
         <div className="dsh_wb_settingsInner">
           <AgentRuntimeSection
             agentRuntime={status.agentRuntime}
@@ -1032,7 +1052,7 @@ export function EnterpriseClientSettingsTab({
         </div>
       )}
 
-      {currentSection === 'account' && (
+      {effectiveSection === 'account' && (
         <div className="dsh_wb_settingsInner">
           <EnterpriseAccountOrgSection
             status={status}
@@ -1049,14 +1069,14 @@ export function EnterpriseClientSettingsTab({
         </div>
       )}
 
-      {currentSection === 'diagnostics' && (
+      {isDesktop && effectiveSection === 'diagnostics' && (
         <div className="dsh_wb_settingsInner">
           <RuntimeStatusFactsCard status={status} chinese={chinese} t={t} />
           <DiagnosticsSection mode={status.mode} t={t} bridge={bridge} />
         </div>
       )}
 
-      {currentSection === 'updates' && (
+      {isDesktop && effectiveSection === 'updates' && (
         <div className="dsh_wb_settingsInner">
           <SoftwareUpdateSection status={status} update={update} enterprise t={t} bridge={bridge} />
           <AboutProSection chinese={chinese} t={t} />

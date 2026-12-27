@@ -300,6 +300,13 @@ export interface DesiredTelemetryConfig {
   uploadArtifacts?: boolean
 }
 
+export interface DesiredPreferencesConfig {
+  manualPlugins?: string[]
+  defaultModel?: { provider: string; model: string } | null
+  uiPrefs?: Record<string, string | number | boolean>
+  updatedAt?: string
+}
+
 export interface DesiredState {
   schema: typeof DESIRED_STATE_SCHEMA
   version: typeof DESIRED_STATE_VERSION
@@ -372,6 +379,8 @@ export interface DesiredState {
   knowledge?: DesiredKnowledgeConfig
   /** Managed run telemetry and artifact upload policy (protocol >= 14). */
   telemetry?: DesiredTelemetryConfig
+  /** Cross-surface member preferences synchronized across desktop and web (protocol >= 15). */
+  preferences?: DesiredPreferencesConfig
 }
 
 const PROVIDER_KEY = /^[a-z][a-z0-9-]{0,62}$/
@@ -920,10 +929,69 @@ function parseTelemetry(value: unknown, path: string): DesiredTelemetryConfig {
   return out
 }
 
+const UI_PREF_KEY = /^[A-Za-z0-9_.-]{1,64}$/
+const FORBIDDEN_UI_PREF_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function parsePreferences(value: unknown, path: string): DesiredPreferencesConfig {
+  const raw = record(value, path)
+  onlyKeys(raw, path, ['manualPlugins', 'defaultModel', 'uiPrefs', 'updatedAt'])
+  const out: DesiredPreferencesConfig = {}
+  if (raw['manualPlugins'] !== undefined) {
+    const items = array(raw['manualPlugins'], path + '.manualPlugins', 100)
+    const plugins: string[] = []
+    const seen = new Set<string>()
+    for (let i = 0; i < items.length; i += 1) {
+      const name = string(items[i], `${path}.manualPlugins[${String(i)}]`, { pattern: PACKAGE_NAME, max: 214 })
+      if (!seen.has(name)) {
+        seen.add(name)
+        plugins.push(name)
+      }
+    }
+    out.manualPlugins = plugins
+  }
+  if (raw['defaultModel'] !== undefined) {
+    if (raw['defaultModel'] === null) {
+      out.defaultModel = null
+    } else {
+      const sel = record(raw['defaultModel'], path + '.defaultModel')
+      onlyKeys(sel, path + '.defaultModel', ['provider', 'model'])
+      const provider = string(sel['provider'], path + '.defaultModel.provider', { pattern: PROVIDER_KEY })
+      const model = string(sel['model'], path + '.defaultModel.model', { pattern: MODEL_ID })
+      out.defaultModel = { provider, model }
+    }
+  }
+  if (raw['uiPrefs'] !== undefined) {
+    const prefs = record(raw['uiPrefs'], path + '.uiPrefs')
+    const entries = Object.entries(prefs)
+    if (entries.length > 64) fail(path + '.uiPrefs', 'too many keys (max 64)')
+    const clean: Record<string, string | number | boolean> = {}
+    for (const [key, val] of entries) {
+      const at = `${path}.uiPrefs.${key}`
+      if (!UI_PREF_KEY.test(key) || FORBIDDEN_UI_PREF_KEYS.has(key)) fail(at, 'must be 1..64 characters of [A-Za-z0-9_.-]')
+      if (typeof val === 'boolean') {
+        clean[key] = val
+      } else if (typeof val === 'number') {
+        if (!Number.isFinite(val)) fail(at, 'must be a finite number')
+        clean[key] = val
+      } else if (typeof val === 'string') {
+        if (val.length > 256) fail(at, 'must be at most 256 characters')
+        clean[key] = val
+      } else {
+        fail(at, 'must be a string, number, or boolean')
+      }
+    }
+    out.uiPrefs = clean
+  }
+  if (raw['updatedAt'] !== undefined) {
+    out.updatedAt = isoTimestamp(raw['updatedAt'], path + '.updatedAt')
+  }
+  return out
+}
+
 function parse(value: unknown): DesiredState {
   const doc = record(value, '$')
   onlyKeys(doc, '$', ['schema', 'version', 'revision', 'issuedAt', 'expiresAt', 'organization', 'source', 'models',
-    'credentials', 'plugins', 'skills', 'mcp', 'mcpPolicy', 'tools', 'security', 'updates', 'offline', 'wipe', 'allowPersonal', 'branding', 'agentRuntime', 'cua', 'knowledge', 'telemetry'])
+    'credentials', 'plugins', 'skills', 'mcp', 'mcpPolicy', 'tools', 'security', 'updates', 'offline', 'wipe', 'allowPersonal', 'branding', 'agentRuntime', 'cua', 'knowledge', 'telemetry', 'preferences'])
   if (doc['schema'] !== DESIRED_STATE_SCHEMA) fail('$.schema', 'must be ' + DESIRED_STATE_SCHEMA)
   if (doc['version'] !== DESIRED_STATE_VERSION) fail('$.version', 'unsupported version; update DSMatrix')
   const organization = record(doc['organization'], '$.organization')
@@ -1136,6 +1204,9 @@ function parse(value: unknown): DesiredState {
   }
   if (doc['telemetry'] !== undefined) {
     state.telemetry = parseTelemetry(doc['telemetry'], '$.telemetry')
+  }
+  if (doc['preferences'] !== undefined) {
+    state.preferences = parsePreferences(doc['preferences'], '$.preferences')
   }
   return state
 }

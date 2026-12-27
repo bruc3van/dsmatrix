@@ -18,6 +18,8 @@ import {
   verifyDeviceProof,
   type NotifyPolicy,
   type OverlapPolicy,
+  type PersonalScheduleDisableResult,
+  type PersonalScheduleSyncEntry,
   type RunnerCompleteRequest,
   type RunnerEventInput,
   type RunnerLeasedRun,
@@ -1084,6 +1086,9 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     if (id !== undefined && existing === undefined) throw new HttpError(404, 'schedule_not_found')
 
     const sourceKind: ScheduleSourceKind = existing?.source_kind ?? 'managed'
+    if (existing !== undefined && sourceKind === 'personal_synced') {
+      throw new HttpError(400, 'personal_schedule_read_only', 'personal_synced schedules cannot be edited from the console; use disable-personal instead')
+    }
     const sourceDeviceId = sourceKind === 'personal_synced'
       ? (existing?.source_device_id ?? null)
       : null
@@ -2170,6 +2175,219 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     return files !== undefined
   }
 
+  async function syncPersonalSchedules(
+    userId: string,
+    sourceDeviceId: string,
+    entries: readonly PersonalScheduleSyncEntry[],
+    disableResults?: readonly PersonalScheduleDisableResult[],
+    now = Date.now(),
+  ): Promise<{ synced: number; disableExternalIds: string[] }> {
+    const trimmedDeviceId = sourceDeviceId.trim()
+    if (trimmedDeviceId === '') throw new HttpError(400, 'invalid_source_device_id')
+    if (!Array.isArray(entries) || entries.length > 500) {
+      throw new HttpError(400, 'invalid_personal_schedules')
+    }
+
+    const dev = await db.get<{ user_id: string; status: string }>(
+      'SELECT user_id, status FROM devices WHERE tenant_id = $1 AND id = $2',
+      [tenantId, trimmedDeviceId],
+    )
+    if (dev === undefined || dev.user_id !== userId || dev.status !== 'active') {
+      throw new HttpError(403, 'device_forbidden')
+    }
+
+    const normalizedEntries: Array<{
+      externalScheduleId: string
+      name: string
+      prompt: string
+      scheduleKind: ScheduleKind
+      scheduleExpr: string
+      timeZone: string
+      enabled: number
+      nextRunAt: number | null
+      lastRunAt: number | null
+    }> = []
+
+    const seenExt = new Set<string>()
+    for (const entry of entries) {
+      if (entry === null || typeof entry !== 'object') throw new HttpError(400, 'invalid_personal_schedules')
+      const extId = typeof entry.externalScheduleId === 'string' ? entry.externalScheduleId.trim() : ''
+      const name = typeof entry.name === 'string' ? entry.name.trim().slice(0, 120) : ''
+      const prompt = typeof entry.prompt === 'string' ? entry.prompt.trim().slice(0, 16_000) : ''
+      if (extId === '' || extId.length > 128 || seenExt.has(extId) || name === '' || prompt === '') {
+        throw new HttpError(400, 'invalid_personal_schedules')
+      }
+      if (!(SCHEDULE_KINDS as readonly string[]).includes(entry.scheduleKind)) {
+        throw new HttpError(400, 'invalid_schedule_kind')
+      }
+      const scheduleExpr = typeof entry.scheduleExpr === 'string' && entry.scheduleExpr.trim() !== ''
+        ? entry.scheduleExpr.trim().slice(0, 4096)
+        : '{}'
+      const timeZone = typeof entry.timeZone === 'string' && entry.timeZone.trim() !== ''
+        ? entry.timeZone.trim().slice(0, 100)
+        : 'UTC'
+      const isActive = entry.status === 'active'
+      const parsedNext = isActive && typeof entry.scheduledAt === 'string' ? Date.parse(entry.scheduledAt) : Number.NaN
+      const nextRunAt = isActive && Number.isFinite(parsedNext) ? parsedNext : null
+      const parsedLast = typeof entry.lastDeliveryAt === 'string' ? Date.parse(entry.lastDeliveryAt) : Number.NaN
+      const lastRunAt = Number.isFinite(parsedLast) ? parsedLast : null
+      seenExt.add(extId)
+      normalizedEntries.push({
+        externalScheduleId: extId,
+        name,
+        prompt,
+        scheduleKind: entry.scheduleKind,
+        scheduleExpr,
+        timeZone,
+        enabled: isActive ? 1 : 0,
+        nextRunAt,
+        lastRunAt,
+      })
+    }
+
+    if (Array.isArray(disableResults) && disableResults.length > 0) {
+      for (const result of disableResults) {
+        if (result === null || typeof result !== 'object' || typeof result.externalScheduleId !== 'string') continue
+        const extId = result.externalScheduleId.trim()
+        if (extId === '') continue
+        await db.run(
+          `UPDATE scheduled_jobs
+           SET last_run_status = $1, updated_at = $2
+           WHERE tenant_id = $3 AND owner_user_id = $4 AND source_kind = 'personal_synced'
+             AND source_device_id = $5 AND external_schedule_id = $6`,
+          [result.ok ? 'admin_disabled' : `admin_disable_failed:${result.code ?? 'error'}`, now, tenantId, userId, trimmedDeviceId, extId],
+        )
+        await store.audit({
+          actorType: 'device',
+          actorId: userId,
+          action: result.ok ? 'schedule.personal_disabled_confirmed' : 'schedule.personal_disable_failed',
+          target: extId,
+          detail: {
+            sourceDeviceId: trimmedDeviceId,
+            ok: result.ok,
+            ...(result.code !== undefined ? { code: result.code } : {}),
+            ...(result.error !== undefined ? { error: result.error.slice(0, 300) } : {}),
+          },
+        })
+      }
+    }
+
+    const disableExternalIds: string[] = []
+    await db.transaction(async (tx) => {
+      const existingRows = await tx.all<{
+        id: string
+        external_schedule_id: string | null
+        last_run_status: string | null
+      }>(
+        `SELECT id, external_schedule_id, last_run_status
+         FROM scheduled_jobs
+         WHERE tenant_id = $1 AND owner_user_id = $2 AND source_kind = 'personal_synced' AND source_device_id = $3`,
+        [tenantId, userId, trimmedDeviceId],
+      )
+      const byExt = new Map<string, { id: string; last_run_status: string | null }>()
+      for (const row of existingRows) {
+        if (row.external_schedule_id !== null) {
+          byExt.set(row.external_schedule_id, { id: row.id, last_run_status: row.last_run_status })
+        }
+      }
+
+      for (const item of normalizedEntries) {
+        const existing = byExt.get(item.externalScheduleId)
+        if (existing !== undefined) {
+          const pendingAdminDisable = existing.last_run_status === 'admin_disable_requested'
+          if (pendingAdminDisable && item.enabled === 1) {
+            disableExternalIds.push(item.externalScheduleId)
+          }
+          await tx.run(
+            `UPDATE scheduled_jobs
+             SET name = $1, prompt = $2, schedule_kind = $3, schedule_expr = $4, time_zone = $5,
+                 enabled = $6, next_run_at = $7, last_run_at = COALESCE($8, last_run_at),
+                 last_run_status = CASE WHEN $9 = 1 AND $10 = 0 THEN 'admin_disabled' ELSE last_run_status END,
+                 updated_at = $11
+             WHERE tenant_id = $12 AND id = $13`,
+            [
+              item.name,
+              item.prompt,
+              item.scheduleKind,
+              item.scheduleExpr,
+              item.timeZone,
+              pendingAdminDisable ? 0 : item.enabled,
+              pendingAdminDisable ? null : item.nextRunAt,
+              item.lastRunAt,
+              pendingAdminDisable ? 1 : 0,
+              item.enabled,
+              now,
+              tenantId,
+              existing.id,
+            ],
+          )
+        } else {
+          const id = newId('job')
+          await tx.run(
+            `INSERT INTO scheduled_jobs (
+               id, tenant_id, name, source_kind, owner_user_id, source_device_id, external_schedule_id,
+               prompt, schedule_kind, schedule_expr, time_zone, target_device_id, runner_labels_json,
+               allowed_models_json, default_model, allowed_mcp_ids_json, allowed_skill_ids_json,
+               allowed_kb_space_ids_json, kb_preload_files, security_profile, permission_mode,
+               max_concurrency, overlap_policy, max_attempts, timeout_seconds, archive_kb_space_id,
+               archive_kb_prefix, notify_policy, enabled, next_run_at, last_run_at, last_run_status,
+               created_by, created_at, updated_at
+             ) VALUES (
+               $1, $2, $3, 'personal_synced', $4, $5, $6,
+               $7, $8, $9, $10, $5, '[]',
+               NULL, NULL, '[]', NULL,
+               '[]', 0, 'standard', 'workspace-write',
+               1, 'skip', 1, 1800, NULL,
+               NULL, 'on_failure', $11, $12, $13, NULL,
+               $4, $14, $14
+             )`,
+            [
+              id, tenantId, item.name, userId, trimmedDeviceId, item.externalScheduleId,
+              item.prompt, item.scheduleKind, item.scheduleExpr, item.timeZone,
+              item.enabled, item.nextRunAt, item.lastRunAt, now,
+            ],
+          )
+        }
+      }
+
+      for (const [extId, row] of byExt.entries()) {
+        if (!seenExt.has(extId)) {
+          await tx.run('DELETE FROM scheduled_jobs WHERE tenant_id = $1 AND id = $2', [tenantId, row.id])
+        }
+      }
+    })
+
+    return { synced: normalizedEntries.length, disableExternalIds }
+  }
+
+  async function requestDisablePersonalSchedule(jobId: string, actorId: string, now = Date.now()): Promise<ScheduledJobRow> {
+    const job = await getJob(jobId)
+    if (job === undefined) throw new HttpError(404, 'schedule_not_found')
+    if (job.source_kind !== 'personal_synced') {
+      throw new HttpError(400, 'not_a_personal_schedule')
+    }
+    await db.run(
+      `UPDATE scheduled_jobs
+       SET enabled = 0, next_run_at = NULL, last_run_status = 'admin_disable_requested', updated_at = $1
+       WHERE tenant_id = $2 AND id = $3 AND source_kind = 'personal_synced'`,
+      [now, tenantId, jobId],
+    )
+    await store.audit({
+      actorType: 'admin',
+      actorId,
+      action: 'schedule.personal_disable_requested',
+      target: jobId,
+      detail: {
+        ownerUserId: job.owner_user_id,
+        sourceDeviceId: job.source_device_id ?? '',
+        externalScheduleId: job.external_schedule_id ?? '',
+      },
+    })
+    const updated = await getJob(jobId)
+    if (updated === undefined) throw new HttpError(404, 'schedule_not_found')
+    return updated
+  }
+
   return {
     isUserInDepartmentSubtree,
     revokeRunCredentials,
@@ -2200,6 +2418,8 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     pauseAndRevokeForOffboard,
     schedulerTick,
     isSkillDigestAllowedForRun,
+    syncPersonalSchedules,
+    requestDisablePersonalSchedule,
   }
 }
 

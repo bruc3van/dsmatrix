@@ -19,7 +19,7 @@
 import { createHash, randomBytes, type X509Certificate } from 'node:crypto'
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
-import { API, canonicalJson, ENROLLMENT_SCHEMA, isLoopbackHost, keyFingerprint, MAX_SKILL_BUNDLE_BYTES, normalizeKeyFingerprint, parseAndValidateCaPem, validateDesiredState, verifyEnterpriseTlsCaBundle, type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanyPluginItem, type CompanySkill, type DesiredState, type DeviceAgentRuntimeReport, type EnterpriseBranding, type PublicKeyRecord, type QuotaListResponse, type StatusReport } from '@dsmatrix/protocol'
+import { API, canonicalJson, ENROLLMENT_SCHEMA, isLoopbackHost, keyFingerprint, MAX_SKILL_BUNDLE_BYTES, normalizeKeyFingerprint, parseAndValidateCaPem, validateDesiredState, verifyEnterpriseTlsCaBundle, type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanyPluginItem, type CompanySkill, type DesiredState, type DeviceAgentRuntimeReport, type EnterpriseBranding, type PersonalScheduleSyncRequest, type PersonalScheduleSyncResponse, type PublicKeyRecord, type QuotaListResponse, type SessionCatalogEntry, type SessionCatalogEntryInput, type StatusReport, type UserPreferencesPayload, type UserPreferencesResponse } from '@dsmatrix/protocol'
 import { writeAtomicFile } from '../atomic-file.ts'
 import { PLUGIN_MARKET_BUNDLE } from '../bundled-market/index.ts'
 import type { ClientSettings } from '../client-settings.ts'
@@ -2834,6 +2834,41 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     )
   }
 
+  async function getPreferences(): Promise<UserPreferencesResponse> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能读取偏好设置', 'Sign in to your organisation to read preferences'),
+      current => current.getPreferences(),
+    )
+  }
+
+  async function updatePreferences(patch: UserPreferencesPayload): Promise<UserPreferencesResponse> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能更新偏好设置', 'Sign in to your organisation to update preferences'),
+      current => current.updatePreferences(patch),
+    )
+  }
+
+  async function listSessionCatalog(): Promise<{ sessions: SessionCatalogEntry[] }> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能读取跨端会话目录', 'Sign in to your organisation to view cross-device sessions'),
+      current => current.listSessionCatalog(),
+    )
+  }
+
+  async function syncSessionCatalog(entries: SessionCatalogEntryInput[]): Promise<{ ok: true; synced: number }> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能同步会话目录', 'Sign in to your organisation to sync session catalog'),
+      current => current.syncSessionCatalog(entries),
+    )
+  }
+
+  async function syncPersonalSchedules(payload: PersonalScheduleSyncRequest): Promise<PersonalScheduleSyncResponse> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能同步个人日程', 'Sign in to your organisation to sync personal schedules'),
+      current => current.syncPersonalSchedules(payload),
+    )
+  }
+
   function needsStartupSecrets(): boolean {
     return active() && source.kind === 'server' && existsSync(join(root, LOCAL_SESSION_FILE))
   }
@@ -2844,6 +2879,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     noteUserActivity, setScreenLocked, setSuspended,
     overlaySettings, status, diagnostics, signOut, previewJoinOrganisation, joinOrganisation, companySkills, setCompanySkill, companyMcps, setCompanyMcp, companyPlugins, installCompanyPlugin, removeCompanyPlugin, installAllPendingPlugins, companyQuotas,
     companyAccount, revokeOwnDevice, changeOwnPassword, companySkillSubmissions, submitCompanySkill, withdrawCompanySkillSubmission,
+    getPreferences, updatePreferences, listSessionCatalog, syncSessionCatalog, syncPersonalSchedules,
     managedUpdates, managedUpdateTrust, activeEnterpriseCa, agentRuntimePolicy, pythonMode, reportAgentRuntimeChange, personalOption, choosePersonal, beforeLaunch,
     currentDesiredState: () => readCache()?.state,
     branding: () => (personalChosen || source.kind === 'personal' ? undefined : readCache()?.state.branding),

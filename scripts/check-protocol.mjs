@@ -86,7 +86,34 @@ describe('protocol contract', () => {
     assert.equal(PROTOCOL_HEADER, 'x-dsmatrix-protocol')
     assert.equal(validateDesiredState({ ...base, schema: 'dsh-desktop-pro/desired-state' }).ok, false, 'legacy desired-state schema must be rejected')
     assert.equal(validateEnrollment({ ...enrollment, schema: 'dsh-desktop-pro/enrollment' }).ok, false, 'legacy enrollment schema must be rejected')
-    assert.equal(PROTOCOL_VERSION, 14)
+    assert.equal(PROTOCOL_VERSION, 15)
+    const v15PrefsDoc = validateDesiredState({
+      ...base,
+      preferences: {
+        manualPlugins: ['@acme/helper-plugin', 'plain-tool'],
+        defaultModel: { provider: 'corp-gw', model: 'deepseek-chat' },
+        uiPrefs: { theme: 'dark', compact: true, fontSize: 14 },
+        updatedAt: '2026-12-27T10:00:00.000Z',
+      },
+    })
+    assert.equal(v15PrefsDoc.ok, true, JSON.stringify(v15PrefsDoc))
+    assert.deepEqual(v15PrefsDoc.value.preferences?.manualPlugins, ['@acme/helper-plugin', 'plain-tool'])
+    assert.equal(validateDesiredState({
+      ...base,
+      preferences: { defaultModel: null },
+    }).ok, true)
+    assert.equal(validateDesiredState({
+      ...base,
+      preferences: { extra: true },
+    }).ok, false)
+    assert.equal(validateDesiredState({
+      ...base,
+      preferences: { uiPrefs: { bad: { nested: 1 } } },
+    }).ok, false)
+    assert.equal(validateDesiredState({
+      ...base,
+      preferences: { manualPlugins: ['../bad-pkg'] },
+    }).ok, false)
     assert.equal(validateDesiredState({
       ...base,
       telemetry: { enabled: true, endpoint: 'https://srv.acme.example/v1/runner/runs/r1/events', batchSize: 50, flushIntervalMs: 5000, maxSpoolBytes: 1024 * 1024, uploadArtifacts: true },
@@ -251,7 +278,34 @@ describe('protocol contract', () => {
     assert.equal(arMerged.agentRuntime.packages['mac-arm64'].sha256, '2'.repeat(64))
     assert.equal(validateProfileSpec(arMerged).ok, true)
 
-    assert.equal(PROTOCOL_VERSION, 14)
+    assert.equal(PROTOCOL_VERSION, 15)
+    const v15PrefsDoc = validateDesiredState({
+      ...base,
+      preferences: {
+        manualPlugins: ['@acme/helper-plugin', 'plain-tool'],
+        defaultModel: { provider: 'corp-gw', model: 'deepseek-chat' },
+        uiPrefs: { theme: 'dark', compact: true, fontSize: 14 },
+        updatedAt: '2026-12-27T10:00:00.000Z',
+      },
+    })
+    assert.equal(v15PrefsDoc.ok, true, JSON.stringify(v15PrefsDoc))
+    assert.deepEqual(v15PrefsDoc.value.preferences?.manualPlugins, ['@acme/helper-plugin', 'plain-tool'])
+    assert.equal(validateDesiredState({
+      ...base,
+      preferences: { defaultModel: null },
+    }).ok, true)
+    assert.equal(validateDesiredState({
+      ...base,
+      preferences: { extra: true },
+    }).ok, false)
+    assert.equal(validateDesiredState({
+      ...base,
+      preferences: { uiPrefs: { bad: { nested: 1 } } },
+    }).ok, false)
+    assert.equal(validateDesiredState({
+      ...base,
+      preferences: { manualPlugins: ['../bad-pkg'] },
+    }).ok, false)
     const v11Doc = validateDesiredState({
       ...base,
       mcpPolicy: { allowUserDefined: false },

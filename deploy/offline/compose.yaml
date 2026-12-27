@@ -14,7 +14,14 @@ services:
       DSMATRIX_AUTO_PROVISION: ${DSMATRIX_AUTO_PROVISION:-0}
       DSMATRIX_ARTIFACTS_DIR: /data/artifact-blobs
       DSMATRIX_RUN_RETENTION_DAYS: ${DSMATRIX_RUN_RETENTION_DAYS:-90}
+      DSMATRIX_ORCHESTRATOR_URL: ${DSMATRIX_ORCHESTRATOR_URL:-}
+      DSMATRIX_ORCHESTRATOR_TOKEN: ${DSMATRIX_ORCHESTRATOR_TOKEN:-}
+      DSMATRIX_WEB_IMAGE: ${DSMATRIX_WEB_IMAGE:-dsmatrix-offline/web:__VERSION__-amd64}
+      DSMATRIX_WEB_IDLE_MINUTES: ${DSMATRIX_WEB_IDLE_MINUTES:-30}
+      DSMATRIX_WEB_MAX_ACTIVE: ${DSMATRIX_WEB_MAX_ACTIVE:-20}
       DATABASE_URL: postgres://dsmatrix:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/dsmatrix
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
     ports:
       - '127.0.0.1:${DSMATRIX_LOCAL_PORT:-8080}:8080'
     volumes:
@@ -24,6 +31,7 @@ services:
         condition: service_healthy
     networks:
       - dsmatrix-backend-net
+      - dsmatrix-app-net
   postgres:
     image: dsmatrix-offline/postgres:16-amd64
     platform: linux/amd64
@@ -42,10 +50,38 @@ services:
       retries: 20
     networks:
       - dsmatrix-backend-net
+  orchestrator:
+    profiles: ['web']
+    image: dsmatrix-offline/orchestrator:__VERSION__-amd64
+    platform: linux/amd64
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DSMATRIX_ORCHESTRATOR_HOST: 0.0.0.0
+      DSMATRIX_ORCHESTRATOR_PORT: '8091'
+      DSMATRIX_ORCHESTRATOR_TOKEN: ${DSMATRIX_ORCHESTRATOR_TOKEN:-}
+      DSMATRIX_ORCHESTRATOR_ALLOWED_IMAGES: ${DSMATRIX_ORCHESTRATOR_ALLOWED_IMAGES:-dsmatrix-offline/web:__VERSION__-amd64}
+      DSMATRIX_CONTAINER_RUNTIME: ${DSMATRIX_CONTAINER_RUNTIME:-runc}
+      DSMATRIX_EXEC_NETWORK: ${DSMATRIX_EXEC_NETWORK:-dsmatrix-exec-net}
+      DSMATRIX_ORCHESTRATOR_MAX_ACTIVE: ${DSMATRIX_ORCHESTRATOR_MAX_ACTIVE:-20}
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - dsmatrix-app-net
 networks:
   dsmatrix-backend-net:
     internal: true
+  dsmatrix-app-net:
+    driver: bridge
   dsmatrix-exec-net:
+    name: ${DSMATRIX_EXEC_NETWORK:-dsmatrix-exec-net}
     driver: bridge
     driver_opts:
       com.docker.network.bridge.enable_icc: "false"

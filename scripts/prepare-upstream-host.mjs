@@ -36,6 +36,11 @@ export const REQUIRED_UPSTREAM_OUTPUTS = [
   'packages/document/office-kit/lib/index.js',
   'packages/document/tool-document/lib/index.js',
   'packages/skill/skill-office/lib/index.js',
+  'packages/client/connection/lib/index.js',
+  'packages/host/webserver/lib/index.js',
+  'packages/host/device-hub/lib/index.js',
+  'packages/schedule/schedule/lib/index.js',
+  'packages/bundle/web-app/lib/startup.js',
   'apps/desktop/lib/types/preload-app.js',
 ]
 

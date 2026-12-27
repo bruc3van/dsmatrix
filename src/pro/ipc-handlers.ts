@@ -796,6 +796,24 @@ export function registerProIpcHandlers(deps: ProIpcHandlerDeps): void {
       return { ok: false, error: error instanceof Error ? error.message : String(error) }
     }
   })
+  ipcMain.handle(PRO_IPC.enterpriseSessions, async (event) => {
+    deps.assertProductSender(event)
+    try {
+      const res = await deps.enterprise.listSessionCatalog()
+      return { ok: true, sessions: res.sessions }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  })
+  ipcMain.handle(PRO_IPC.enterprisePreferences, async (event) => {
+    deps.assertProductSender(event)
+    try {
+      const preferences = await deps.enterprise.getPreferences()
+      return { ok: true, preferences }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  })
   ipcMain.handle(PRO_IPC.enterpriseRevokeDevice, async (event, id: unknown) => {
     deps.assertProductSender(event)
     if (typeof id !== 'string') return { ok: false, error: 'Invalid device ID' }

@@ -1,11 +1,12 @@
-import { createWorkbenchController, getDesktopBridge, type CapabilitiesSubTab, type SettingsSectionId, type WorkbenchTabId } from './bridge.ts'
+import { createWorkbenchRemoteContribution } from '../shared/remote-contract.ts'
+import { createRemoteWorkbenchBridge, createWorkbenchController, getDesktopBridge, type CapabilitiesSubTab, type SettingsSectionId, type WorkbenchTabId } from './bridge.ts'
 import { EnterpriseStatusFooter } from './components/EnterpriseChrome.tsx'
 import { WorkbenchPage } from './components/WorkbenchPage.tsx'
 import { createTrackedNavIcon, EnterpriseBrandMark, EnterpriseBrandName } from './icons.tsx'
 import { en, zh } from './locales.ts'
 import { stageCompanySkillPrompt, type ChatHandoffServices } from './shared/chat-handoff.ts'
 import { adoptStyles } from './styles.ts'
-import type { ConnectionStatus, CordisClientContext, WorkbenchKnowledgeActions, WorkbenchKnowledgeSnapshot } from './types.ts'
+import type { ConnectionStatus, CordisClientContext, DesktopBridge, WorkbenchKnowledgeActions, WorkbenchKnowledgeSnapshot } from './types.ts'
 
 const NS = 'dsmatrixWorkbench'
 export const WORKBENCH_PANEL_ID = 'dsmatrix-workbench'
@@ -44,11 +45,56 @@ function isChineseLocale(ctx: CordisClientContext): boolean {
 }
 
 export function apply(ctx: CordisClientContext): void {
-  const bridge = getDesktopBridge()
-  // External web browsers visiting the same local dsh server do not carry
-  // Electron's preload bridge; stay completely silent outside Electron.
-  if (bridge === undefined) return
+  const desktopBridge = getDesktopBridge()
+  if (desktopBridge !== undefined) {
+    mountWorkbenchApp(ctx, desktopBridge)
+    return
+  }
 
+  // Non-Electron Web runtime (Linux Web CLI / Centralized Managed Web):
+  // mount the Typert client contribution and drive the same workbench UI over
+  // `ctx.remote.workbench` (zero direct Electron IPC dependency).
+  ctx.inject(['remote'], (remoteCtx) => {
+    const remote = remoteCtx.remote
+    if (remote === undefined) return
+    let disposed = false
+    let unmountContribution: (() => Promise<void> | void) | undefined
+
+    const attachWorkbenchService = (): void => {
+      if (disposed) return
+      remoteCtx.inject(['remote', 'remote.workbench'], (wbCtx) => {
+        const remoteWorkbench = wbCtx.remote?.workbench
+        if (remoteWorkbench === undefined) return
+        mountWorkbenchApp(wbCtx, createRemoteWorkbenchBridge(remoteWorkbench))
+      })
+    }
+
+    if (typeof remote.$mount === 'function') {
+      void Promise.resolve(remote.$mount(createWorkbenchRemoteContribution())).then((cleanup) => {
+        if (disposed) {
+          void cleanup?.()
+          return
+        }
+        unmountContribution = cleanup
+        attachWorkbenchService()
+      }).catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (!/not found|no host|unavailable|unsupported/iu.test(msg)) {
+          console.warn('[dsmatrix-workbench] failed to mount remote workbench contribution:', err)
+        }
+      })
+    } else if (remote.workbench !== undefined) {
+      attachWorkbenchService()
+    }
+
+    return () => {
+      disposed = true
+      void unmountContribution?.()
+    }
+  })
+}
+
+function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): void {
   ctx.effect(() => adoptStyles(), 'dsmatrix-workbench: styles')
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsmatrix-workbench: dictionaries')
   const t = ctx.locale.bind(NS)
@@ -511,11 +557,14 @@ export function apply(ctx: CordisClientContext): void {
     onLoadPlugins: () => controller.loadPlugins(),
     onLoadQuotas: () => controller.loadQuotas(),
     onLoadAccount: () => controller.loadAccount(),
+    onLoadSessions: () => controller.loadSessionsCatalog(),
     onRevokeDevice: async (id: string) => {
       if (typeof bridge.connection.revokeEnterpriseDevice !== 'function') return { ok: false, error: 'Unsupported' }
       const res = await bridge.connection.revokeEnterpriseDevice(id)
       if (res.ok && res.account !== undefined) {
         controller.store.patch({ account: res.account })
+      } else if (res.ok) {
+        await controller.loadAccount()
       }
       return res
     },

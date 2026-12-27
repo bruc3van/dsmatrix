@@ -85,10 +85,13 @@
     "check:knowledge-console": "node scripts/build-console.mjs && node scripts/check-knowledge-console.mjs",
     "check:upstream-cordis-seams": "node scripts/check-upstream-cordis-seams.mjs",
     "check:automation-server": "node scripts/check-automation-server.mjs",
+    "check:web-platform": "node scripts/check-web-platform.mjs",
     "check:runner": "node scripts/check-runner.mjs"
   },
   "devDependencies": {
+    "@dsmatrix/orchestrator": "workspace:*",
     "@dsmatrix/protocol": "workspace:*",
+    "@dsmatrix/runner": "workspace:*",
     "@dsmatrix/runtime-reconciler": "workspace:*",
     "@dsmatrix/security-policy": "workspace:*",
     "@types/js-yaml": "^4.0.9",

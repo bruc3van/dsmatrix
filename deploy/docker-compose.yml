@@ -23,8 +23,15 @@ services:
       DSMATRIX_KNOWLEDGE_DIR: /data/knowledge-blobs
       DSMATRIX_ARTIFACTS_DIR: /data/artifact-blobs
       DSMATRIX_RUN_RETENTION_DAYS: ${DSMATRIX_RUN_RETENTION_DAYS:-90}
+      DSMATRIX_ORCHESTRATOR_URL: ${DSMATRIX_ORCHESTRATOR_URL:-}
+      DSMATRIX_ORCHESTRATOR_TOKEN: ${DSMATRIX_ORCHESTRATOR_TOKEN:-}
+      DSMATRIX_WEB_IMAGE: ${DSMATRIX_WEB_IMAGE:-dsmatrix-web:latest}
+      DSMATRIX_WEB_IDLE_MINUTES: ${DSMATRIX_WEB_IDLE_MINUTES:-30}
+      DSMATRIX_WEB_MAX_ACTIVE: ${DSMATRIX_WEB_MAX_ACTIVE:-20}
       # Optional internal root CA for self-signed HTTPS reverse proxies (mount the PEM read-only below):
       # DSMATRIX_TLS_CA_FILE: /etc/dsmatrix/ca.pem
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - server-data:/data
       # - ./ca.pem:/etc/dsmatrix/ca.pem:ro
@@ -35,6 +42,7 @@ services:
         condition: service_healthy
     networks:
       - dsmatrix-backend-net
+      - dsmatrix-app-net
 
   postgres:
     image: postgres:16-alpine
@@ -75,6 +83,7 @@ services:
         condition: service_healthy
     networks:
       - dsmatrix-backend-net
+      - dsmatrix-app-net
 
   # Optional isolated headless execution runner. Cannot reach postgres or litellm directly.
   runner:
@@ -94,10 +103,41 @@ services:
     networks:
       - dsmatrix-exec-net
 
+  # Optional isolated container orchestrator for centralized managed Web workspaces.
+  # Keeps /var/run/docker.sock strictly isolated from apps/server.
+  orchestrator:
+    profiles: ["web"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.orchestrator
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DSMATRIX_ORCHESTRATOR_HOST: 0.0.0.0
+      DSMATRIX_ORCHESTRATOR_PORT: "8091"
+      DSMATRIX_ORCHESTRATOR_TOKEN: ${DSMATRIX_ORCHESTRATOR_TOKEN:-}
+      DSMATRIX_ORCHESTRATOR_ALLOWED_IMAGES: ${DSMATRIX_ORCHESTRATOR_ALLOWED_IMAGES:-dsmatrix-web:latest}
+      DSMATRIX_CONTAINER_RUNTIME: ${DSMATRIX_CONTAINER_RUNTIME:-runc}
+      DSMATRIX_EXEC_NETWORK: ${DSMATRIX_EXEC_NETWORK:-dsmatrix-exec-net}
+      DSMATRIX_ORCHESTRATOR_MAX_ACTIVE: ${DSMATRIX_ORCHESTRATOR_MAX_ACTIVE:-20}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - dsmatrix-app-net
+
 networks:
   dsmatrix-backend-net:
     internal: true
+  dsmatrix-app-net:
+    driver: bridge
   dsmatrix-exec-net:
+    name: ${DSMATRIX_EXEC_NETWORK:-dsmatrix-exec-net}
     driver: bridge
     driver_opts:
       com.docker.network.bridge.enable_icc: "false"

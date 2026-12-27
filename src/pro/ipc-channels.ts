@@ -22,6 +22,8 @@ export const PRO_IPC = {
   enterpriseInstallAllPlugins: 'pro:enterprise:install-all-plugins',
   enterpriseQuotas: 'pro:enterprise:quotas',
   enterpriseAccount: 'pro:enterprise:account',
+  enterpriseSessions: 'pro:enterprise:sessions',
+  enterprisePreferences: 'pro:enterprise:preferences',
   enterpriseRevokeDevice: 'pro:enterprise:revoke-device',
   enterpriseChangePassword: 'pro:enterprise:change-password',
   enterpriseSkillSubmissions: 'pro:enterprise:skill-submissions',

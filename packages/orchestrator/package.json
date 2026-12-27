@@ -1,0 +1,21 @@
+{
+  "name": "@dsmatrix/orchestrator",
+  "version": "2.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Least-privilege container orchestrator proxy for DSMatrix hosted web workspaces",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./client": "./src/client.ts"
+  },
+  "bin": {
+    "dsmatrix-orchestrator": "./src/cli.ts"
+  },
+  "dependencies": {
+    "@dsmatrix/protocol": "workspace:*"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

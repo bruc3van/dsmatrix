@@ -358,6 +358,11 @@ export interface ScheduledJobRecord {
   name: string
   owner_user_id: string
   ownerName?: string
+  source_kind?: 'managed' | 'personal_synced'
+  source_device_id?: string | null
+  external_schedule_id?: string | null
+  remote_disable_requested_at?: number | null
+  remote_disable_result?: string | null
   prompt: string
   schedule_kind: ScheduleKind
   schedule_expr: string
@@ -381,8 +386,32 @@ export interface ScheduledJobRecord {
   enabled: boolean
   next_run_at: number | null
   last_run_at: number | null
-  last_run_status: TaskRunStatus | null
+  last_run_status: TaskRunStatus | 'admin_disable_requested' | 'admin_disabled' | `admin_disable_failed:${string}` | null
   created_at: number
+}
+
+export type WebWorkspaceStatus = 'sleeping' | 'starting' | 'running' | 'error'
+
+export interface WebWorkspaceConsoleRecord {
+  id: string
+  userId: string
+  userName?: string
+  userEmail?: string | null
+  deviceId: string | null
+  status: WebWorkspaceStatus
+  volumeRef: string
+  diskQuotaBytes: number
+  memoryLimitBytes: number
+  lastActiveAt: string | null
+  startedAt: string | null
+  stoppedAt: string | null
+  updatedAt: string
+  appUrl: string
+}
+
+export interface WebWorkspaceListResponse {
+  workspaces: WebWorkspaceConsoleRecord[]
+  orchestratorConfigured: boolean
 }
 
 export interface TaskRunRecord {

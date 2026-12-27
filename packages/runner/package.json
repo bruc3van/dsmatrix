@@ -7,10 +7,12 @@
   "license": "SEE LICENSE IN LICENSE",
   "main": "./src/index.ts",
   "bin": {
+    "dsmatrix": "./src/cli.ts",
     "dsmatrix-runner": "./src/cli.ts"
   },
   "exports": {
     ".": "./src/index.ts",
+    "./user-control-bridge": "./src/user-control-bridge.ts",
     "./package.json": "./package.json"
   },
   "dependencies": {

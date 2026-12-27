@@ -95,6 +95,7 @@ export const SERVER_TASKS = [
   nodeTask('check:office-catalog', 'scripts/check-office-catalog.mjs'),
   nodeTask('check:console-select', 'scripts/check-console-select.mjs'),
   nodeTask('check:automation-server', 'scripts/check-automation-server.mjs'),
+  nodeTask('check:web-platform', 'scripts/check-web-platform.mjs'),
   nodeTask('check:runner', 'scripts/check-runner.mjs'),
 ]
 
@@ -210,6 +211,14 @@ export const POSTGRES_TASK_SPECS = [
     databases: ['check_automation'],
     buildEnv: (urlForDb) => ({
       DSMATRIX_CHECK_DATABASE_URL: urlForDb('check_automation'),
+    }),
+  },
+  {
+    name: 'pg:web-platform',
+    relScript: 'scripts/check-web-platform.mjs',
+    databases: ['check_web_platform'],
+    buildEnv: (urlForDb) => ({
+      DSMATRIX_CHECK_DATABASE_URL: urlForDb('check_web_platform'),
     }),
   },
   {

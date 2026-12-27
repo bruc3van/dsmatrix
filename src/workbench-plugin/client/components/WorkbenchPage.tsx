@@ -35,6 +35,7 @@ export interface WorkbenchPageProps {
   onLoadPlugins?: () => Promise<void>
   onLoadQuotas: () => Promise<void>
   onLoadAccount?: () => Promise<void>
+  onLoadSessions?: () => Promise<void>
   onRevokeDevice?: (id: string) => Promise<{ ok: boolean; error?: string }>
   onChangePassword?: (payload: { currentPassword: string; newPassword: string }) => Promise<{ ok: boolean; error?: string }>
   onSubmitSkill?: (payload: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }) => Promise<{ ok: boolean; error?: string }>
@@ -65,6 +66,7 @@ export function WorkbenchPage({
   onLoadPlugins,
   onLoadQuotas,
   onLoadAccount,
+  onLoadSessions,
   onRevokeDevice,
   onChangePassword,
   onSubmitSkill,
@@ -106,6 +108,7 @@ export function WorkbenchPage({
   const account = useWorkbench(s => s.account)
   const accountLoading = useWorkbench(s => s.accountLoading)
   const accountError = useWorkbench(s => s.accountError)
+  const sessionsCatalog = useWorkbench(s => s.sessionsCatalog)
   const knowledgeAvailable = useWorkbench(s => s.knowledgeAvailable)
   const knowledgeSyncing = useWorkbench(s => s.knowledgeSyncing)
   const knowledgeAuthError = useWorkbench(s => s.knowledgeAuthError)
@@ -164,12 +167,13 @@ export function WorkbenchPage({
                 error: err instanceof Error ? err.message : String(err),
               }))
             : Promise.resolve(undefined)
-          const [, , , , , kbRes] = await Promise.all([
+          const [, , , , , , kbRes] = await Promise.all([
             onLoadSkills(),
             onLoadMcps(),
             onLoadPlugins?.(),
             onLoadQuotas(),
             onLoadAccount?.(),
+            onLoadSessions?.(),
             kbSyncPromise,
           ])
           return {
@@ -235,6 +239,7 @@ export function WorkbenchPage({
     onLoadMcps,
     onLoadPlugins,
     onLoadQuotas,
+    onLoadSessions,
     onLoadSkills,
     onRefreshStatus,
     t,
@@ -434,11 +439,13 @@ export function WorkbenchPage({
                 account={account}
                 accountLoading={accountLoading}
                 accountError={accountError}
+                sessionsCatalog={sessionsCatalog}
                 chinese={chinese}
                 t={t}
                 onSelectTab={onSelectTab}
                 onSelectSettingsSection={handleSelectSettingsSection}
                 onRefreshQuotas={onLoadQuotas}
+                onRefreshSessions={onLoadSessions}
                 onClearQuotaHighlight={onClearQuotaHighlight}
                 bridge={bridge}
               />
@@ -507,7 +514,9 @@ export function WorkbenchPage({
             version={status.desktopVersion}
             chinese={chinese}
             t={t}
-            onOpenAbout={handleOpenAbout}
+            {...(status.runtimeEnvironment !== 'web_cli' && status.runtimeEnvironment !== 'web_managed'
+              ? { onOpenAbout: handleOpenAbout }
+              : {})}
           />
         </div>
       </div>

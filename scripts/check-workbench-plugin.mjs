@@ -1999,6 +1999,266 @@ try {
   const entAboutJson = JSON.stringify(renderDeep(mainReg.component({ ...mainProps, useWorkbench: useEnterpriseWorkbench, t: (k) => k })))
   assert.ok(entAboutJson.includes('set.about.copyrightTitle') && entAboutJson.includes('set.about.copyrightText') && entAboutJson.includes('set.about.licenseLink'), 'Enterprise AboutProSection renders copyright row and license button')
 
+  // Phase 2: Non-Electron browser runtime mounts workbench via ctx.remote.$mount + ctx.remote.workbench,
+  // hides desktop-only settings and webManaged sign-out/personal switch, and renders cross-device sessions.
+  {
+    let webLoadedModule
+    const webWindow = {
+      __ModuleLoader__: { load: (entry) => { webLoadedModule = entry } },
+      document: fakeDocument,
+    }
+    vm.runInNewContext(clientBundle, {
+      window: webWindow,
+      globalThis: webWindow,
+      document: fakeDocument,
+    })
+    const webExported = webLoadedModule.factory((id) => {
+      if (id === 'react') {
+        return {
+          useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
+          useEffect: () => {},
+          useMemo: (factory) => factory(),
+          useCallback: (fn) => fn,
+          useRef: (v) => ({ current: v }),
+        }
+      }
+      if (id === 'react-dom') return { createPortal: (node) => node }
+      if (id === 'react/jsx-runtime') return { jsx: jsxStub, jsxs: jsxStub, Fragment: Symbol('Fragment') }
+      return {}
+    })
+    const webRegs = []
+    let mountedContribution = null
+    const remoteWorkbench = {
+      getStatus: async () => ({
+        ok: true,
+        value: {
+          mode: 'enterprise',
+          runtimeEnvironment: 'web_managed',
+          targetUrl: 'https://dsmatrix.example/app/ws-1/',
+          desktopVersion: '2.2.0',
+          dshVersion: '0.3.0',
+          canSwitch: false,
+          enterprise: {
+            mode: 'server',
+            organization: '迪思矩阵科技有限公司',
+            user: 'alice@dsmatrix.example',
+            revision: 7,
+            webManaged: true,
+            personalAllowed: true,
+            problems: [],
+          },
+        },
+      }),
+      getSkills: async () => ({ ok: true, value: { ok: true, skills: [] } }),
+      setSkillSubscription: async () => ({ ok: true, value: { saved: true, skills: [] } }),
+      getMcps: async () => ({ ok: true, value: { ok: true, mcps: [] } }),
+      setMcpSubscription: async () => ({ ok: true, value: { saved: true, mcps: [] } }),
+      getPlugins: async () => ({ ok: true, value: { ok: true, plugins: [] } }),
+      getQuotas: async () => ({ ok: true, value: { ok: true, timeZone: 'Asia/Shanghai', quotas: [] } }),
+      getAccount: async () => ({ ok: true, value: { ok: true, account: null } }),
+      revokeDevice: async () => ({ ok: true, value: { ok: true } }),
+      changePassword: async () => ({ ok: true, value: { ok: true } }),
+      getPreferences: async () => ({ ok: true, value: { ok: true, preferences: {} } }),
+      updatePreferences: async () => ({ ok: true, value: { ok: true, preferences: {} } }),
+      listSessions: async () => ({
+        ok: true,
+        value: {
+          ok: true,
+          sessions: [{
+            dshSessionId: 'sess-desktop-99',
+            deviceId: 'dev-mac-1',
+            deviceHostname: 'MacBook-Pro',
+            deviceKind: 'desktop',
+            title: '季度财务复盘',
+            workspaceLabel: '/work/finance',
+            updatedAt: new Date().toISOString(),
+          }],
+        },
+      }),
+      enterpriseAction: async () => ({ ok: true, value: { ok: false, error: 'web_managed_locked' } }),
+      getSecurityState: async () => ({
+        ok: true,
+        value: {
+          enterprise: true,
+          locked: true,
+          localGuardrails: {
+            protectSensitiveRead: true,
+            blockDangerousCommands: true,
+            preventSecretLeakage: true,
+            promptRemotePlaintextHttp: true,
+          },
+          effectivePolicy: { locked: true, profile: 'strict' },
+          gatewayDlpSummary: null,
+          recentEvents: [],
+        },
+      }),
+    }
+    const webCtx = {
+      effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {} },
+      inject: (deps, cb) => {
+        if (deps.includes('remote.knowledge')) return () => {}
+        if (deps.includes('remote')) {
+          return cb({
+            ...webCtx,
+            remote: {
+              $mount: async (contrib) => {
+                mountedContribution = contrib
+                return () => {}
+              },
+              workbench: remoteWorkbench,
+            },
+          })
+        }
+        return cb(webCtx)
+      },
+      locale: {
+        register: () => () => {},
+        bind: () => (key) => key,
+        getSnapshot: () => ({ active: 'zh', revision: 1 }),
+        subscribe: () => () => {},
+      },
+      layout: {
+        selectPanel: () => {},
+        panelInfo: { getSnapshot: () => ({ activePanel: 'dsmatrix-workbench' }), subscribe: () => () => {} },
+      },
+      slots: {
+        inject: (_key, cb) => cb(),
+        register: (options, component) => {
+          const entry = { options, component }
+          webRegs.push(entry)
+          return () => {}
+        },
+      },
+    }
+    webExported.apply(webCtx)
+    await new Promise((r) => setTimeout(r, 30))
+    assert.ok(mountedContribution !== null && mountedContribution.package === '@dsmatrix/workbench-plugin', 'non-Electron web client must call ctx.remote.$mount with workbench contribution')
+    const webMain = webRegs.find((r) => r.options.name === 'main')
+    assert.ok(webMain !== undefined, 'non-Electron web client must mount workbench main panel')
+    const webProps = webMain.options.inject()
+    const useWebWorkbench = (selector) => selector(webProps.hooks.workbench.getSnapshot())
+    const webOverviewJson = JSON.stringify(renderDeep(webMain.component({ ...webProps, useWorkbench: useWebWorkbench, t: (k) => k })))
+    assert.ok(webOverviewJson.includes('wb.overview.sessionsCard') && webOverviewJson.includes('季度财务复盘'), 'OverviewTab must render cross-device session catalog card')
+    webProps.hooks.workbench.patch({ activeTab: 'client', settingsSection: 'general' })
+    const webClientJson = JSON.stringify(renderDeep(webMain.component({ ...webProps, useWorkbench: useWebWorkbench, t: (k) => k })))
+    assert.equal(webClientJson.includes('set.nav.runtime'), false, 'non-desktop web runtime must hide Agent Runtime settings section')
+    assert.equal(webClientJson.includes('set.nav.updates'), false, 'non-desktop web runtime must hide Desktop Updates section')
+    assert.equal(webClientJson.includes('wb.overview.usePersonal'), false, 'webManaged workspace must hide switch-to-personal button')
+    assert.equal(webClientJson.includes('wb.overview.signOut'), false, 'webManaged workspace must hide sign-out danger card')
+    assert.ok(webClientJson.includes('wb.account.webManagedNote'), 'webManaged workspace must display managed notice')
+    console.log('✓ Phase 2 non-Electron Web workbench remote mount, webManaged lockouts, and cross-device session catalog verified')
+  }
+
+  // Phase 2: Validate workbench Typert descriptors & RPC invocation against real compiled upstream TypertRegistry + GatewayClient + local HTTP control bridge (zero mocks).
+  {
+    const { createServer } = await import('node:http')
+    const { Context: CordisContext } = await import(pathToFileURL(join(APP_DIR, 'upstream', 'deepseek-harness', 'vendor', 'cordis', 'lib', 'index.js')).href)
+    const { TypertRegistry } = await import(pathToFileURL(join(APP_DIR, 'upstream', 'deepseek-harness', 'packages', 'typert', 'registry', 'lib', 'index.js')).href)
+    const TypertRegistryClient = await import(pathToFileURL(join(APP_DIR, 'upstream', 'deepseek-harness', 'packages', 'typert', 'registry', 'lib', 'client.node.js')).href)
+    const GatewayClient = await import(pathToFileURL(join(APP_DIR, 'upstream', 'deepseek-harness', 'packages', 'api', 'gateway', 'lib', 'client.node.js')).href)
+    const { createWorkbenchRemoteContribution } = await import(pathToFileURL(join(APP_DIR, 'src', 'workbench-plugin', 'shared', 'remote-contract.ts')).href)
+    const { createWorkbenchRemoteService, registerWorkbenchRemoteService } = await import(pathToFileURL(join(APP_DIR, 'src', 'workbench-plugin', 'host', 'workbench-rpc.ts')).href)
+
+    const bridgeToken = 'wb-rpc-real-bridge-token-0123456789'
+    const bridgeHits = []
+    const bridgeServer = createServer((req, res) => {
+      if (req.headers.authorization !== `Bearer ${bridgeToken}`) {
+        res.writeHead(401, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: false, error: 'unauthorized' }))
+        return
+      }
+      bridgeHits.push(`${req.method} ${req.url}`)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      if (req.url === '/status') {
+        res.end(JSON.stringify({ mode: 'enterprise', runtimeEnvironment: 'web_managed', enterprise: { mode: 'server', webManaged: true, organization: '迪思矩阵科技有限公司' } }))
+        return
+      }
+      if (req.url === '/sessions/index') {
+        res.end(JSON.stringify({ sessions: [{ dshSessionId: 'sess-real-1', title: 'Typert 联调会话' }] }))
+        return
+      }
+      if (req.url === '/preferences') {
+        res.end(JSON.stringify({ manualPlugins: ['@acme/a'], defaultModel: null, uiPrefs: {} }))
+        return
+      }
+      res.end(JSON.stringify({ ok: true }))
+    })
+    await new Promise((ok) => bridgeServer.listen(0, '127.0.0.1', ok))
+    const bridgeUrl = `http://127.0.0.1:${String(bridgeServer.address().port)}`
+
+    const prevSock = process.env.DSH_PRO_CONTROL_BRIDGE_SOCKET
+    const prevTok = process.env.DSH_PRO_CONTROL_BRIDGE_TOKEN
+    process.env.DSH_PRO_CONTROL_BRIDGE_SOCKET = bridgeUrl
+    process.env.DSH_PRO_CONTROL_BRIDGE_TOKEN = bridgeToken
+    try {
+      const rpcConfig = { enterprise: true, webManaged: true, clientHome: tempDir }
+      const hostService = createWorkbenchRemoteService(rpcConfig)
+      assert.equal(hostService.typertRemote?.serviceKey, 'dsmatrixWorkbench')
+      assert.equal(hostService.typertRemote?.namespace, 'workbench')
+
+      const hostCtx = new CordisContext()
+      hostCtx.plugin(TypertRegistry)
+      registerWorkbenchRemoteService(hostCtx, rpcConfig)
+      await new Promise((r) => setTimeout(r, 40))
+
+      const contrib = createWorkbenchRemoteContribution()
+      const descByEndpoint = new Map(contrib.descriptors.map((d) => [`${d.namespace}/${d.method}`, d]))
+      const clientCtx = new CordisContext()
+      clientCtx.plugin(TypertRegistryClient)
+      clientCtx.provide('connection', {
+        interactions: 'answer',
+        isLoopback: true,
+        generation: { getSnapshot: () => ({ host: { home: tempDir } }), subscribe: () => () => {} },
+        registerGenerationSource: () => () => {},
+        start: () => ({ stop() {} }),
+        openWebSocket: () => { throw new Error('unused') },
+        rpc: {
+          call: async (_base, endpoint, payload, signal) => {
+            const desc = descByEndpoint.get(endpoint)
+            assert.ok(desc !== undefined, `missing descriptor for ${endpoint}`)
+            const args = (desc.parameters ?? []).map((p) => payload?.args?.[p.name])
+            if (desc.cancellation !== undefined) args.push(signal)
+            const method = endpoint.split('/')[1]
+            return { ok: true, value: await hostService[method](...args) }
+          },
+          open: () => { throw new Error('unused') },
+        },
+      })
+      clientCtx.plugin(GatewayClient)
+      await new Promise((r) => setTimeout(r, 40))
+
+      const remote = clientCtx.get('remote')
+      assert.ok(remote !== undefined && typeof remote.$mount === 'function', 'real GatewayClient must provide remote.$mount')
+      const unmount = await remote.$mount(contrib)
+      try {
+        const statusRes = await remote.workbench.getStatus()
+        assert.equal(statusRes.ok, true)
+        assert.equal(statusRes.value.runtimeEnvironment, 'web_managed')
+        const sessionsRes = await remote.workbench.listSessions()
+        assert.equal(sessionsRes.ok, true)
+        assert.equal(sessionsRes.value.sessions[0]?.title, 'Typert 联调会话')
+        const prefsRes = await remote.workbench.getPreferences()
+        assert.equal(prefsRes.ok, true)
+        assert.deepEqual(prefsRes.value.preferences?.manualPlugins, ['@acme/a'])
+        const lockedRes = await remote.workbench.enterpriseAction('sign-out')
+        assert.equal(lockedRes.ok, true)
+        assert.equal(lockedRes.value.error, 'web_managed_locked')
+        assert.deepEqual(bridgeHits, ['GET /status', 'GET /sessions/index', 'GET /preferences'])
+      } finally {
+        unmount()
+      }
+      await clientCtx.stop?.()
+      await hostCtx.stop?.()
+      console.log('✓ Phase 2 workbench TypertRegistry + GatewayClient descriptor validation and live RPC round-trip verified')
+    } finally {
+      if (prevSock === undefined) delete process.env.DSH_PRO_CONTROL_BRIDGE_SOCKET
+      else process.env.DSH_PRO_CONTROL_BRIDGE_SOCKET = prevSock
+      if (prevTok === undefined) delete process.env.DSH_PRO_CONTROL_BRIDGE_TOKEN
+      else process.env.DSH_PRO_CONTROL_BRIDGE_TOKEN = prevTok
+      bridgeServer.closeAllConnections?.()
+      await new Promise((ok) => bridgeServer.close(ok))
+    }
+  }
+
   console.log('✓ client bundle runtime smoke check passed for unified enterprise and personal panels (including Agent runtime onboarding, KnowledgeTab, DiagnosticsSection, SecurityGuardrailsSection & ConfirmModal)')
 } finally {
   rmSync(tempDir, { recursive: true, force: true })

@@ -10,15 +10,19 @@
  */
 
 import { createHash, randomBytes, sign, verify, type KeyObject } from 'node:crypto'
+import type { DeviceKind } from './automation.ts'
 import type { EnterpriseBranding, KbSpaceType, PluginInstallPolicy } from './desired-state.ts'
 
-/** 2: device proofs cover the request body. 3: the client understands managed MCP entries. 4: enterprise branding. 5: model input modalities and reasoning efforts. 6: agent runtime policy. 7: mandatory client updates (updates.force and updates.minVersion). 8: plugin install policies (min/seed/manual) and /v1/plugins. 9: enterprise knowledge base sync config and /v1/knowledge/*. 10: content-addressed skill bundles via /v1/skills/bundles/:sha256. 11: enterprise security guardrails, tool capability policy, and mcpPolicy. 12: knowledge space types (department/project) and client space manager capability. 13: extended four-platform agentRuntime.packages (mac-x64, linux-x64). 14: headless runner telemetry, run-scoped credentials, and /v1/runner/* + /v1/artifacts/*. */
-export const PROTOCOL_VERSION = 14
+/** 2: device proofs cover the request body. 3: the client understands managed MCP entries. 4: enterprise branding. 5: model input modalities and reasoning efforts. 6: agent runtime policy. 7: mandatory client updates (updates.force and updates.minVersion). 8: plugin install policies (min/seed/manual) and /v1/plugins. 9: enterprise knowledge base sync config and /v1/knowledge/*. 10: content-addressed skill bundles via /v1/skills/bundles/:sha256. 11: enterprise security guardrails, tool capability policy, and mcpPolicy. 12: knowledge space types (department/project) and client space manager capability. 13: extended four-platform agentRuntime.packages (mac-x64, linux-x64). 14: headless runner telemetry, run-scoped credentials, and /v1/runner/* + /v1/artifacts/*. 15: device-code login, cross-surface user preferences (DesiredState.preferences + /v1/preferences), lightweight session catalog (/v1/sessions/index), personal schedule sync, and hosted web workspaces. */
+export const PROTOCOL_VERSION = 15
 
 export const API = {
   authorize: '/v1/auth/authorize',
   token: '/v1/auth/token',
   logout: '/v1/auth/logout',
+  deviceCode: '/v1/auth/device-code',
+  deviceVerify: '/v1/auth/device',
+  webLogout: '/v1/auth/web-logout',
   devices: '/v1/devices',
   leaveDevice: '/v1/devices/current/leave',
   desiredState: '/v1/desired-state',
@@ -66,6 +70,16 @@ export const API = {
   runnerRuns: '/v1/runner/runs',
   /** Run artifact CAS download endpoint (protocol >= 14). */
   artifacts: '/v1/artifacts',
+  /** Cross-surface user preferences (protocol >= 15). */
+  preferences: '/v1/preferences',
+  /** Cross-surface lightweight session catalog (protocol >= 15). */
+  sessionsIndex: '/v1/sessions/index',
+  /** Personal schedule catalog synchronization (protocol >= 15). */
+  schedulesSync: '/v1/schedules/sync',
+  /** Hosted web workspaces status and control (protocol >= 15). */
+  webWorkspaces: '/v1/web/workspaces',
+  /** One-time bootstrap exchange for managed web workspace containers (protocol >= 15). */
+  webWorkspaceBootstrap: '/v1/web/workspaces/bootstrap',
 } as const
 
 export const DEVICE_ID_HEADER = 'x-dsmatrix-device-id'
@@ -99,6 +113,7 @@ export interface EnrollRequest {
   /** Base64 SPKI DER of the device's Ed25519 public key. */
   publicKey: string
   deviceId?: string
+  deviceKind?: DeviceKind
   platform: string
   arch: string
   clientVersion: string
@@ -164,6 +179,7 @@ export interface ClientOwnDevice {
   platform: string
   arch: string
   clientVersion: string
+  deviceKind?: DeviceKind
   createdAt: string
   lastSeenAt: string
   current: boolean

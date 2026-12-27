@@ -308,6 +308,9 @@ const KNOWN_ERRORS: Record<string, string> = {
   invalid_device_limit_policy: t('设备超限策略无效'),
   invalid_idle_timeout_enabled: t('静默超时开关无效'),
   invalid_idle_timeout_minutes: t('静默超时时长须为 15–1440 分钟的整数'),
+  orchestrator_not_configured: t('服务端尚未配置托管工作区编排服务（DSMATRIX_ORCHESTRATOR_URL）'),
+  workspace_not_found: t('未找到指定的托管工作区'),
+  workspace_capacity_exceeded: t('当前活跃托管工作区数量已达上限，请稍后重试或先休眠闲置工作区'),
   invalid_password_login_enabled: t('账号密码登录开关无效'),
   invalid_password_login_mode: t('账号密码登录策略无效'),
   password_login_mode_required: t('当前处于「仅管理员应急」模式，请使用三态密码登录策略明确变更，避免旧字段误降级'),
@@ -698,6 +701,19 @@ const ACTIONS: Record<string, string> = {
   'schedule.updated': t('更新了定时任务'),
   'schedule.deleted': t('删除了定时任务'),
   'schedule.overlap_skipped': t('因并发重叠跳过了定时任务调度'),
+  'schedule.personal_disable_requested': t('下发了个人日程远端停用指令'),
+  'schedule.personal_disabled_confirmed': t('端侧已确认停用个人日程'),
+  'schedule.personal_disable_failed': t('端侧停用个人日程失败'),
+  'device_code.approved': t('批准了命令行设备授权'),
+  'device_code.denied': t('拒绝了命令行设备授权'),
+  'web.login': t('登录了托管 Web 工作台'),
+  'web.logout': t('退出了托管 Web 工作台'),
+  'preferences.updated': t('更新了跨端个人偏好'),
+  'workspace.woken': t('唤醒了托管工作区'),
+  'workspace.woken_for_schedule': t('因定时任务唤醒了托管工作区'),
+  'workspace.slept': t('休眠了托管工作区'),
+  'workspace.slept_idle': t('因闲置休眠了托管工作区'),
+  'workspace.removed': t('删除了托管工作区'),
   'run.triggered': t('手动触发了定时任务运行'),
   'run.scheduled': t('调度器触发了定时任务运行'),
   'run.cancelled': t('取消了自动执行运行'),
@@ -718,6 +734,9 @@ const ACTIONS: Record<string, string> = {
 }
 
 export function runStatusMeta(status: string): { label: string; tone: string } {
+  if (status.startsWith('admin_disable_failed:')) {
+    return { label: t('远端停用失败'), tone: 'bad' }
+  }
   switch (status) {
     case 'queued': return { label: t('排队中'), tone: 'plain' }
     case 'leased': return { label: t('已领取'), tone: 'warn' }
@@ -728,6 +747,8 @@ export function runStatusMeta(status: string): { label: string; tone: string } {
     case 'failed': return { label: t('失败'), tone: 'bad' }
     case 'timed_out': return { label: t('超时'), tone: 'bad' }
     case 'cancelled': return { label: t('已取消'), tone: 'plain' }
+    case 'admin_disable_requested': return { label: t('待端侧停用'), tone: 'warn' }
+    case 'admin_disabled': return { label: t('已远端停用'), tone: 'plain' }
     default: return { label: status, tone: 'plain' }
   }
 }
@@ -749,6 +770,16 @@ export function eventSeverityMeta(severity: string): { label: string; tone: stri
     case 'warn': return { label: t('警告'), tone: 'warn' }
     case 'info': return { label: t('信息'), tone: 'plain' }
     default: return { label: severity, tone: 'plain' }
+  }
+}
+
+export function workspaceStatusMeta(status: string): { label: string; tone: string } {
+  switch (status) {
+    case 'running': return { label: t('运行中'), tone: 'ok' }
+    case 'starting': return { label: t('启动中'), tone: 'warn' }
+    case 'sleeping': return { label: t('已休眠'), tone: 'plain' }
+    case 'error': return { label: t('异常'), tone: 'bad' }
+    default: return { label: status, tone: 'plain' }
   }
 }
 
@@ -786,6 +817,7 @@ export const ACTION_GROUPS: Array<[string, string]> = [
   ['directory', t('通讯录同步')],
   ['gateway', t('网关与访问密钥')],
   ['gateway.dlp', t('云端防泄漏')],
+  ['workspace', t('托管工作区')],
   ['security', t('安全防护规则')],
   ['client.security', t('客户端安全事件')],
   ['catalog', t('模型与服务商')],

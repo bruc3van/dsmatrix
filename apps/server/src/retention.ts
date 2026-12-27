@@ -120,6 +120,7 @@ export async function runRetention(db: Db, tenantId: string, config: RetentionCo
   let signIn = 0
   signIn += await db.run('DELETE FROM login_flows WHERE tenant_id = $1 AND expires_at < $2', [tenantId, now])
   signIn += await db.run('DELETE FROM auth_codes WHERE tenant_id = $1 AND expires_at < $2', [tenantId, now])
+  signIn += await db.run('DELETE FROM device_auth_codes WHERE tenant_id = $1 AND expires_at < $2', [tenantId, now])
   signIn += await db.run('DELETE FROM access_tokens WHERE tenant_id = $1 AND expires_at < $2', [tenantId, now])
   // Ended sessions stay a while so a reused refresh token is still recognised.
   signIn += await db.run('DELETE FROM sessions WHERE tenant_id = $1 AND (expires_at < $2 OR revoked = 1) AND created_at < $3', [tenantId, now, now - 30 * DAY_MS])

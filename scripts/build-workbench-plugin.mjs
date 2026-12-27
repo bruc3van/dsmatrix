@@ -84,6 +84,8 @@ export async function buildWorkbenchPlugin() {
       client: {
         platform: 'web',
         inject: [
+          '@deepseek-ai/dsh-api-gateway',
+          '@deepseek-ai/dsh-api-remotes',
           '@deepseek-ai/dsh-client-locale',
           '@deepseek-ai/dsh-client-ui-layout',
           '@deepseek-ai/dsh-client-ui-renderer',

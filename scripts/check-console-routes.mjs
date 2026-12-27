@@ -150,6 +150,28 @@ describe('console full-route browser smoke (22 page modules)', () => {
       assert.equal(trigRes.status, 201)
       const seededRunId = trigRes.json.id
 
+      // Seed a managed workspace and two personal_synced schedules to verify ISO timestamp, owner name, and remote-disable badge/RBAC.
+      const nowMs = Date.now()
+      await db.run(
+        `INSERT INTO web_workspaces (
+           id, tenant_id, user_id, device_id, status, volume_ref,
+           disk_quota_bytes, memory_limit_bytes, internal_endpoint,
+           last_active_at, started_at, stopped_at, updated_at
+         ) VALUES ($1, $2, $3, NULL, 'sleeping', $4, 5368709120, 2147483648, NULL, $5, $5, $5, $5)`,
+        ['ws-demo-01', 'dsmatrix-demo', memberId, 'dsm-ws-demo-01', nowMs - 60_000],
+      )
+      await db.run(
+        `INSERT INTO scheduled_jobs (
+           id, tenant_id, name, owner_user_id, prompt, schedule_kind, schedule_expr, time_zone,
+           runner_labels_json, allowed_models_json, allowed_mcp_ids_json, allowed_skill_ids_json, allowed_kb_space_ids_json,
+           kb_preload_files, permission_mode, security_profile, overlap_policy, max_concurrency, max_attempts, timeout_seconds,
+           enabled, next_run_at, last_run_status, source_kind, source_device_id, external_schedule_id, created_at, updated_at
+         ) VALUES
+           ($1, $2, $3, $4, 'p', 'daily', '09:00', 'Asia/Shanghai', '[]', '[]', '[]', '[]', '[]', 0, 'workspace-write', 'strict', 'skip', 1, 1, 600, 1, $5, NULL, 'personal_synced', 'dev-demo-1', 'ext-active-1', $6, $6),
+           ($7, $2, $8, $4, 'p', 'daily', '10:00', 'Asia/Shanghai', '[]', '[]', '[]', '[]', '[]', 0, 'workspace-write', 'strict', 'skip', 1, 1, 600, 1, $5, 'admin_disable_requested', 'personal_synced', 'dev-demo-1', 'ext-pending-1', $6, $6)`,
+        ['sch-pers-active', 'dsmatrix-demo', '个人活跃日程', memberId, nowMs + 3_600_000, nowMs, 'sch-pers-pending', '个人待停用日程'],
+      )
+
       const launched = await launchConsoleWindow({
         work,
         consoleUrl: base + '/console/',
@@ -361,12 +383,23 @@ describe('console full-route browser smoke (22 page modules)', () => {
         const rowText = await schedRow.innerText()
         assert.match(rowText, /\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/u, 'next_run_at must display exact timestamp rather than relative "刚刚"')
         assert.equal(rowText.includes('刚刚'), false, 'future next_run_at must never render as 刚刚')
+        const pendingRow = page.locator('tbody tr', { hasText: '个人待停用日程' })
+        await pendingRow.waitFor()
+        const pendingText = await pendingRow.innerText()
+        assert.ok(pendingText.includes('李明'), 'personal_synced schedule must display human owner name')
+        assert.ok(pendingText.includes('待端侧停用'), 'admin_disable_requested must display 待端侧停用 badge')
       })
       await navigateAndVerify('#/runs', '运行记录', async () => {
         await page.getByText(seededRunId, { exact: true }).waitFor()
       })
       await navigateAndVerify(`#/runs/${seededRunId}`, seededRunId, async () => {
         await page.getByText('运行摘要', { exact: true }).waitFor()
+      })
+      await navigateAndVerify('#/workspaces', '托管工作区', async () => {
+        const wsRow = page.locator('tbody tr', { hasText: '李明' })
+        await wsRow.waitFor()
+        const wsText = await wsRow.innerText()
+        assert.match(wsText, /\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/u, 'workspace ISO timestamp must render formatted YYYY-MM-DD HH:MM rather than —')
       })
 
       // Mobile nav drawer must close automatically on programmatic route navigation
@@ -418,6 +451,7 @@ describe('console full-route browser smoke (22 page modules)', () => {
         ['#/runners', 'Runners'],
         ['#/schedules', 'Schedules'],
         ['#/runs', 'Task runs'],
+        ['#/workspaces', 'Managed workspaces'],
         ['#/branding', 'Branding & Customization'],
       ]) {
         await navigateAndVerify(enRoute, enHeading)
@@ -494,17 +528,28 @@ describe('console full-route browser smoke (22 page modules)', () => {
         assert.equal(await page.locator('tbody tr', { hasText: 'runner-demo-01' }).getByRole('button', { name: '吊销', exact: true }).count(), 1)
       })
       await navigateAndVerify('#/schedules', '定时任务', async () => {
-        await page.getByText('当前角色仅可只读查看定时任务；创建、触发或编辑需由系统管理员操作', { exact: true }).waitFor()
+        await page.getByText('安全保密管理员可查看定时任务并向个人同步日程下发远端停用指令；创建、触发或编辑企业定时任务需由系统管理员操作', { exact: true }).waitFor()
+        assert.equal(await page.locator('tbody tr', { hasText: '个人活跃日程' }).getByRole('button', { name: '远端停用', exact: true }).count(), 1)
+      })
+      await navigateAndVerify('#/workspaces', '托管工作区', async () => {
+        await page.getByText('安全保密管理员可查看工作区并在应急处置时强制休眠；唤醒与删除需由系统管理员操作', { exact: true }).waitFor()
       })
 
       // auditor: strictly read-only across all automation views.
       await signInRole('auditor@dsmatrix.example')
+      await navigateAndVerify('#/schedules', '定时任务', async () => {
+        await page.getByText('当前角色仅可只读查看定时任务；创建、触发或编辑需由系统管理员操作', { exact: true }).waitFor()
+        assert.equal(await page.getByRole('button', { name: '远端停用', exact: true }).count(), 0)
+      })
       await navigateAndVerify('#/runners', '执行节点', async () => {
         await page.getByText('当前角色仅可只读查看执行节点与注册令牌', { exact: true }).waitFor()
         assert.equal(await page.getByRole('button', { name: '吊销', exact: true }).count(), 0)
       })
       await navigateAndVerify('#/runs', '运行记录', async () => {
         await page.getByText('当前角色仅可只读查看运行记录、事件与产物', { exact: true }).waitFor()
+      })
+      await navigateAndVerify('#/workspaces', '托管工作区', async () => {
+        await page.getByText('当前角色仅可只读查看托管工作区；唤醒或删除需由系统管理员操作，应急休眠可由安全保密管理员操作', { exact: true }).waitFor()
       })
 
       // sysadmin: full system write permissions on automation pages.

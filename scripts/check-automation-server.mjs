@@ -122,11 +122,11 @@ describe('automation server (phase 1)', () => {
       const adminCookie = boot.setCookie.map(c => c.split(';')[0]).join('; ')
       const adminHdr = { cookie: adminCookie }
 
-      // Verify protocol version 14.
+      // Verify protocol version >= 14 (exact version guarded by check-protocol.mjs).
       const me = await reqJson(base, 'GET', '/admin/api/me', undefined, adminHdr)
       assert.equal(me.status, 200)
       assert.equal(me.json.protocolVersion, PROTOCOL_VERSION)
-      assert.equal(PROTOCOL_VERSION, 14)
+      assert.ok(PROTOCOL_VERSION >= 14)
 
       // Seed departments (Finance & Engineering), human owner, models.
       const depFin = (await reqJson(base, 'POST', '/admin/api/departments', { name: '财务部' }, adminHdr)).json

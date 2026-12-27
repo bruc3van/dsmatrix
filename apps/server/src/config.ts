@@ -144,6 +144,20 @@ export interface ServerConfig {
   knowledgeMaxVersions: number
   /** Directory storing content-addressed task run artifacts (`artifact_blobs`). */
   artifactsDir: string
+  /** Optional isolated container orchestrator proxy for hosted web workspaces. */
+  orchestrator?: {
+    url: string
+    token: string
+    internalServerUrl?: string
+    webImage: string
+    defaultMemoryBytes: number
+    defaultDiskQuotaBytes: number
+    defaultCpus: number
+    idleTimeoutMinutes: number
+    maxActivePerTenant: number
+  }
+  /** Lifetime (seconds) of short-lived HMAC `X-DSMatrix-Ticket` headers injected by `/app/:workspaceId/*`. */
+  webTicketTtlSeconds: number
 }
 
 function directoryFrom(env: NodeJS.ProcessEnv): DirectoryConfig | undefined {
@@ -356,6 +370,29 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     knowledgeTrashRetentionDays: days(env['DSMATRIX_KNOWLEDGE_TRASH_RETENTION_DAYS'], 30),
     knowledgeMaxVersions: boundedInt(env['DSMATRIX_KNOWLEDGE_MAX_VERSIONS'], 50, 1, 500, 'DSMATRIX_KNOWLEDGE_MAX_VERSIONS'),
     artifactsDir: env['DSMATRIX_ARTIFACTS_DIR']?.trim() || defaultArtifactsDir,
+    webTicketTtlSeconds: boundedInt(env['DSMATRIX_WEB_TICKET_TTL_SECONDS'], 60, 10, 300, 'DSMATRIX_WEB_TICKET_TTL_SECONDS'),
+  }
+  const orchestratorUrl = env['DSMATRIX_ORCHESTRATOR_URL']?.trim()
+  if (orchestratorUrl !== undefined && orchestratorUrl !== '') {
+    const orchestratorToken = required(env, 'DSMATRIX_ORCHESTRATOR_TOKEN')
+    if (Buffer.byteLength(orchestratorToken, 'utf8') < 32) {
+      throw new Error('DSMATRIX_ORCHESTRATOR_TOKEN must be at least 32 bytes')
+    }
+    const internalServerUrlRaw = env['DSMATRIX_INTERNAL_SERVER_URL']?.trim()
+    const internalServerUrl = internalServerUrlRaw !== undefined && internalServerUrlRaw !== ''
+      ? new URL(internalServerUrlRaw).origin
+      : undefined
+    config.orchestrator = {
+      url: new URL(orchestratorUrl).href.replace(/\/+$/u, ''),
+      token: orchestratorToken,
+      ...(internalServerUrl !== undefined ? { internalServerUrl } : {}),
+      webImage: env['DSMATRIX_WEB_IMAGE']?.trim() || 'dsmatrix-web:latest',
+      defaultMemoryBytes: boundedInt(env['DSMATRIX_WEB_MEMORY_MB'], 2048, 256, 65536, 'DSMATRIX_WEB_MEMORY_MB') * 1024 * 1024,
+      defaultDiskQuotaBytes: boundedInt(env['DSMATRIX_WEB_DISK_QUOTA_MB'], 2048, 256, 512000, 'DSMATRIX_WEB_DISK_QUOTA_MB') * 1024 * 1024,
+      defaultCpus: boundedInt(env['DSMATRIX_WEB_CPUS'], 2, 1, 32, 'DSMATRIX_WEB_CPUS'),
+      idleTimeoutMinutes: boundedInt(env['DSMATRIX_WEB_IDLE_MINUTES'], 30, 1, 1440, 'DSMATRIX_WEB_IDLE_MINUTES'),
+      maxActivePerTenant: boundedInt(env['DSMATRIX_WEB_MAX_ACTIVE'], 50, 1, 1000, 'DSMATRIX_WEB_MAX_ACTIVE'),
+    }
   }
   const directory = directoryFrom(env)
   if (directory !== undefined) config.directory = directory

@@ -35,6 +35,8 @@ export function installProPreload(): void {
       installAllEnterprisePlugins: () => ipcRenderer.invoke(PRO_IPC.enterpriseInstallAllPlugins),
       enterpriseQuotas: () => ipcRenderer.invoke(PRO_IPC.enterpriseQuotas),
       enterpriseAccount: () => ipcRenderer.invoke(PRO_IPC.enterpriseAccount),
+      enterpriseSessions: () => ipcRenderer.invoke(PRO_IPC.enterpriseSessions),
+      enterprisePreferences: () => ipcRenderer.invoke(PRO_IPC.enterprisePreferences),
       revokeEnterpriseDevice: (id: string) => ipcRenderer.invoke(PRO_IPC.enterpriseRevokeDevice, id),
       changeEnterprisePassword: (payload: unknown) => ipcRenderer.invoke(PRO_IPC.enterpriseChangePassword, payload),
       enterpriseSkillSubmissions: () => ipcRenderer.invoke(PRO_IPC.enterpriseSkillSubmissions),

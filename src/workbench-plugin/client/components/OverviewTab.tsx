@@ -14,6 +14,7 @@ import type {
   CompanyPluginItemView,
   CompanyQuotaItem,
   ConnectionStatus,
+  CrossDeviceSessionItem,
   DesktopBridge,
   EnterpriseAccountOverview,
   SecurityGuardStateView,
@@ -33,11 +34,13 @@ export interface OverviewTabProps {
   account: EnterpriseAccountOverview | null
   accountLoading: boolean
   accountError?: string | null
+  sessionsCatalog?: CrossDeviceSessionItem[]
   chinese: boolean
   t: TranslateFn
   onSelectTab: (tab: WorkbenchTabId) => void
   onSelectSettingsSection?: (section: SettingsSectionId) => void
   onRefreshQuotas?: () => Promise<void>
+  onRefreshSessions?: () => Promise<void>
   onClearQuotaHighlight?: (epoch?: number) => void
   bridge?: DesktopBridge
 }
@@ -79,11 +82,13 @@ export function OverviewTab({
   account,
   accountLoading,
   accountError = null,
+  sessionsCatalog = [],
   chinese,
   t,
   onSelectTab,
   onSelectSettingsSection,
   onRefreshQuotas,
+  onRefreshSessions,
   onClearQuotaHighlight,
   bridge,
 }: OverviewTabProps) {
@@ -182,9 +187,12 @@ export function OverviewTab({
       : t('wb.overview.secNoEvents')
 
   const currentDevice = account?.devices.find(d => d.current)
+  const desktopDeviceCount = account !== null
+    ? account.devices.filter(d => d.deviceKind === undefined || d.deviceKind === 'desktop').length
+    : 0
   const deviceSummaryLine = account !== null
     ? (account.deviceLimit.max > 0
-        ? t('wb.overview.devicesLimit', { count: account.devices.length, max: account.deviceLimit.max })
+        ? t('wb.overview.devicesLimit', { count: desktopDeviceCount, max: account.deviceLimit.max })
         : t('wb.overview.devicesUnlimited', { count: account.devices.length }))
     : accountLoading
       ? t('wb.kpi.loading')
@@ -456,6 +464,61 @@ export function OverviewTab({
           <div className="dsh_wb_groupHint">{deviceMetaLine}</div>
         </button>
       </div>
+
+      {ent.mode === 'server' && (
+        <section className="dsh_wb_card">
+          <div className="dsh_wb_cardHead">
+            <h2 className="dsh_wb_cardTitle">{t('wb.overview.sessionsCard')}</h2>
+            <div className="dsh_wb_groupControl">
+              <span className="dsh_wb_badge">{sessionsCatalog.length}</span>
+              {onRefreshSessions !== undefined && (
+                <Tooltip label={t('wb.refresh')}>
+                  <button
+                    type="button"
+                    className="dsh_wb_iconBtn"
+                    aria-label={t('wb.refresh')}
+                    onClick={() => { void onRefreshSessions() }}
+                  >
+                    <RefreshIcon size={15} />
+                  </button>
+                </Tooltip>
+              )}
+            </div>
+          </div>
+          {sessionsCatalog.length === 0 ? (
+            <div className="dsh_wb_quotaEmptyInline">
+              <p className="dsh_wb_cardDesc">{t('wb.overview.sessionsEmpty')}</p>
+            </div>
+          ) : (
+            <div className="dsh_wb_subList dsh_wb_fullWidth">
+              {sessionsCatalog.slice(0, 8).map((item) => {
+                const sid = item.dshSessionId ?? item.sessionId ?? ''
+                const host = item.deviceHostname ?? item.deviceName ?? item.deviceId
+                const kind = item.deviceKind ?? 'desktop'
+                const wsLabel = item.workspaceLabel ?? ''
+                return (
+                  <div key={`${item.deviceId}:${sid}`} className="dsh_wb_subRow">
+                    <div className="dsh_wb_subRowMain">
+                      <div className="dsh_wb_subRowTitle">
+                        <span>{item.title || sid}</span>
+                        <span className="dsh_wb_badge">
+                          {t(`wb.overview.deviceKind.${kind}`)}
+                        </span>
+                      </div>
+                      <div className="dsh_wb_groupHint">
+                        {host}
+                        {wsLabel !== '' ? ` · ${wsLabel}` : ''}
+                        {' · '}
+                        {formatTime(item.updatedAt, chinese)}
+                      </div>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </section>
+      )}
     </div>
   )
 }

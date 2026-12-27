@@ -8,6 +8,7 @@
 !LICENSE.zh.md
 !packages/protocol
 !packages/security-policy
+!packages/orchestrator
 !packages/runtime-reconciler/package.json
 !packages/knowledge-plugin/package.json
 !packages/enterprise-host-plugin/package.json

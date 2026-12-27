@@ -300,6 +300,7 @@ export function EnterpriseAccountOrgSection({
 
   if (ent === undefined || ent.mode === 'personal') return null
 
+  const isWebManaged = ent.webManaged === true || status.runtimeEnvironment === 'web_managed'
   const canChangePassword = ent.mode === 'server' && account !== null && account.user?.hasPassword === true && onChangePassword !== undefined
 
   const handleRevoke = async (id: string): Promise<void> => {
@@ -380,7 +381,7 @@ export function EnterpriseAccountOrgSection({
               )}
             </dl>
           </div>
-          {ent.personalAllowed === true && (
+          {!isWebManaged && ent.personalAllowed === true && (
             <div className="dsh_wb_groupRow dsh_wb_rowTopBorder">
               <div className="dsh_wb_groupMain">
                 <div className="dsh_wb_groupLabel">{t('wb.account.personalTitle')}</div>
@@ -395,6 +396,13 @@ export function EnterpriseAccountOrgSection({
                 >
                   {t('wb.overview.usePersonal')}
                 </button>
+              </div>
+            </div>
+          )}
+          {isWebManaged && (
+            <div className="dsh_wb_groupRow dsh_wb_rowTopBorder">
+              <div className="dsh_wb_groupMain">
+                <div className="dsh_wb_groupHint">{t('wb.account.webManagedNote')}</div>
               </div>
             </div>
           )}
@@ -414,7 +422,10 @@ export function EnterpriseAccountOrgSection({
               <h2 className="dsh_wb_groupTitle">{t('wb.overview.devicesCard')}</h2>
               <span className="dsh_wb_badge">
                 {account.deviceLimit.max > 0
-                  ? t('wb.overview.devicesLimit', { count: account.devices.length, max: account.deviceLimit.max })
+                  ? t('wb.overview.devicesLimit', {
+                      count: account.devices.filter(d => d.deviceKind === undefined || d.deviceKind === 'desktop').length,
+                      max: account.deviceLimit.max,
+                    })
                   : t('wb.overview.devicesUnlimited', { count: account.devices.length })}
               </span>
             </div>
@@ -440,7 +451,7 @@ export function EnterpriseAccountOrgSection({
                           {t('wb.overview.deviceLastSeen', { time: formatTime(dev.lastSeenAt, chinese) })}
                         </div>
                       </div>
-                      {!dev.current && onRevokeDevice !== undefined && (
+                      {!dev.current && dev.deviceKind !== 'web_managed' && onRevokeDevice !== undefined && (
                         <button
                           type="button"
                           className="dsh_wb_btn is-danger"
@@ -537,7 +548,7 @@ export function EnterpriseAccountOrgSection({
         </>
       )}
 
-      {ent.mode === 'server' && (
+      {!isWebManaged && ent.mode === 'server' && (
         <div className="dsh_wb_group">
           <h2 className="dsh_wb_groupTitle">{t('wb.overview.dangerCard')}</h2>
           <div className="dsh_wb_groupCard">
@@ -565,7 +576,7 @@ export function EnterpriseAccountOrgSection({
         </div>
       )}
 
-      {ent.mode === 'server' && (
+      {!isWebManaged && ent.mode === 'server' && (
         <ConfirmModal
           open={signOutModalOpen}
           tone="danger"

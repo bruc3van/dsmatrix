@@ -1,0 +1,31 @@
+# DSMatrix standalone container orchestrator (isolated from apps/server; holds Docker socket privilege).
+# Build from the repository root:
+#   docker build -f deploy/Dockerfile.orchestrator -t dsmatrix-orchestrator:latest .
+FROM node:24-alpine
+LABEL org.opencontainers.image.title="DSMatrix Workspace Orchestrator" \
+  org.opencontainers.image.description="Isolated container lifecycle orchestrator for DSMatrix managed Web workspaces." \
+  org.opencontainers.image.source="https://github.com/bruc3van/dsmatrix" \
+  org.opencontainers.image.licenses="LicenseRef-DSMatrix-Open-Source-License"
+WORKDIR /repo
+RUN corepack enable && addgroup -S dsmatrix && adduser -S -G dsmatrix dsmatrix
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY packages/protocol/package.json packages/protocol/package.json
+COPY packages/security-policy/package.json packages/security-policy/package.json
+COPY packages/runtime-reconciler/package.json packages/runtime-reconciler/package.json
+COPY packages/knowledge-plugin/package.json packages/knowledge-plugin/package.json
+COPY packages/enterprise-host-plugin/package.json packages/enterprise-host-plugin/package.json
+COPY packages/orchestrator/package.json packages/orchestrator/package.json
+COPY packages/runner/package.json packages/runner/package.json
+COPY apps/server/package.json apps/server/package.json
+COPY apps/console/package.json apps/console/package.json
+RUN pnpm install --frozen-lockfile --prod --filter "@dsmatrix/orchestrator..."
+COPY LICENSE NOTICE LICENSE.zh.md ./
+COPY packages/protocol packages/protocol
+COPY packages/orchestrator packages/orchestrator
+ENV NODE_ENV=production \
+  DSMATRIX_ORCHESTRATOR_HOST=0.0.0.0 \
+  DSMATRIX_ORCHESTRATOR_PORT=8091
+USER dsmatrix
+EXPOSE 8091
+HEALTHCHECK --interval=30s --timeout=5s CMD wget -qO- "http://127.0.0.1:${DSMATRIX_ORCHESTRATOR_PORT:-8091}/healthz" >/dev/null || exit 1
+CMD ["node", "/repo/packages/orchestrator/src/cli.ts"]

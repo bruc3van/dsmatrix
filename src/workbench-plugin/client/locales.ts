@@ -607,6 +607,13 @@ export const zh: Record<string, string> = {
   'set.diag.serviceAddr': '本地服务',
   'set.diag.lastError': '最近错误',
   'sec.saved': '安全防护设置已更新并立即生效。',
+  'wb.overview.sessionsCard': '跨端会话目录',
+  'wb.overview.sessionsEmpty': '暂无其他终端同步的会话记录',
+  'wb.overview.deviceKind.desktop': '桌面端',
+  'wb.overview.deviceKind.web_cli': 'Web CLI',
+  'wb.overview.deviceKind.web_managed': '托管 Web',
+  'wb.overview.deviceKind.headless_runner': '无人值守 Runner',
+  'wb.account.webManagedNote': '当前为企业集中托管的 Web 工作区，仅支持企业模式，不可切换至个人模式或在本机解绑。',
 }
 
 export const en: Record<string, string> = {
@@ -1218,4 +1225,11 @@ export const en: Record<string, string> = {
   'set.diag.serviceAddr': 'Local service',
   'set.diag.lastError': 'Last error',
   'sec.saved': 'Security settings saved and applied.',
+  'wb.overview.sessionsCard': 'Cross-Device Sessions',
+  'wb.overview.sessionsEmpty': 'No synced sessions from other devices yet',
+  'wb.overview.deviceKind.desktop': 'Desktop',
+  'wb.overview.deviceKind.web_cli': 'Web CLI',
+  'wb.overview.deviceKind.web_managed': 'Managed Web',
+  'wb.overview.deviceKind.headless_runner': 'Headless Runner',
+  'wb.account.webManagedNote': 'This workspace is centrally managed by your organisation. Switching to personal mode or unbinding is disabled here.',
 }

@@ -30,6 +30,16 @@ export interface RunnerPersistedState {
   publicKeyPem: string
 }
 
+const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u
+
+function decodeStrictBase64(value: string, label: string): Buffer {
+  const cleaned = value.replace(/\s+/gu, '')
+  if (cleaned === '' || !BASE64_RE.test(cleaned)) {
+    throw new Error(`${label} is not valid base64`)
+  }
+  return Buffer.from(cleaned, 'base64')
+}
+
 export function resolveMasterKey(env: NodeJS.ProcessEnv = process.env): Buffer {
   const inline = env['DSMATRIX_RUNNER_MASTER_KEY']?.trim()
   const filePath = env['DSMATRIX_RUNNER_MASTER_KEY_FILE']?.trim()
@@ -46,9 +56,11 @@ export function resolveMasterKey(env: NodeJS.ProcessEnv = process.env): Buffer {
   if (/^[0-9a-f]{64}$/iu.test(raw)) {
     return Buffer.from(raw, 'hex')
   }
-  const decoded = Buffer.from(raw, 'base64')
-  if (decoded.byteLength === 32) {
-    return decoded
+  if (BASE64_RE.test(raw)) {
+    const decoded = Buffer.from(raw, 'base64')
+    if (decoded.byteLength === 32) {
+      return decoded
+    }
   }
   throw new Error('runner master key must decode to exactly 32 bytes (64 hex chars or 32-byte base64)')
 }
@@ -78,9 +90,9 @@ export function unsealJson<T>(envelope: SealedEnvelope, masterKey: Buffer): T {
   if (envelope.v !== 1 || envelope.alg !== 'aes-256-gcm') {
     throw new Error('unsupported sealed state envelope format')
   }
-  const iv = Buffer.from(envelope.iv, 'base64')
-  const tag = Buffer.from(envelope.tag, 'base64')
-  const ciphertext = Buffer.from(envelope.data, 'base64')
+  const iv = decodeStrictBase64(envelope.iv, 'envelope.iv')
+  const tag = decodeStrictBase64(envelope.tag, 'envelope.tag')
+  const ciphertext = decodeStrictBase64(envelope.data, 'envelope.data')
   if (iv.byteLength !== 12 || tag.byteLength !== 16) {
     throw new Error('invalid sealed state envelope parameters')
   }

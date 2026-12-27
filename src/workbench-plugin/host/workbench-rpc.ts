@@ -1,0 +1,329 @@
+/**
+ * Host-side Typert Remote service (`dsmatrixWorkbench`) for `src/workbench-plugin`.
+ * Proxies all enterprise control-plane queries and mutations through the parent
+ * local control bridge (`DSH_PRO_CONTROL_BRIDGE_SOCKET` + `DSH_PRO_CONTROL_BRIDGE_TOKEN`)
+ * so no long-term credentials enter the `dsh` host process.
+ * Zero static imports of `@deepseek-ai/*`, `zod`, or `electron`.
+ */
+
+import { readFileSync } from 'node:fs'
+import http from 'node:http'
+import https from 'node:https'
+import { mergeEnterpriseAndLocalSecurity, type DesiredSecurityPolicy } from '@dsmatrix/security-policy'
+import {
+  createWorkbenchRemoteContribution,
+  WORKBENCH_NAMESPACE,
+  WORKBENCH_SERVICE_KEY,
+} from '../shared/remote-contract.ts'
+import { readRecentLocalSecurityEvents } from './security/audit-log.ts'
+import { readLocalSecurityGuardrails } from './security/policy-store.ts'
+
+const PLUGIN_VERSION: string = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')) as { version?: unknown }
+    return typeof pkg.version === 'string' && pkg.version !== '' ? pkg.version : '0.0.0'
+  } catch {
+    return '0.0.0'
+  }
+})()
+
+interface TypertHostContextLike {
+  get?(name: string): unknown
+  reflect?: { provide(name: string, value: unknown): () => void }
+  typert?: {
+    register(contribution: ReturnType<typeof createWorkbenchRemoteContribution>): () => void
+  }
+  inject?(services: readonly string[], callback: (child: TypertHostContextLike) => void | (() => void)): unknown
+  effect?(fn: () => void | (() => void | Promise<void>), label?: string): () => void
+}
+
+export interface WorkbenchRpcConfig {
+  enterprise?: boolean
+  webManaged?: boolean
+  clientHome?: string
+  security?: Record<string, unknown>
+}
+
+export function callLocalControlBridge(
+  method: string,
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<{ status: number; data: unknown }> {
+  if (signal?.aborted === true) {
+    return Promise.resolve({ status: 499, data: { ok: false, error: 'request_aborted' } })
+  }
+  const socketEndpoint = process.env['DSH_PRO_CONTROL_BRIDGE_SOCKET']?.trim()
+  const bridgeToken = process.env['DSH_PRO_CONTROL_BRIDGE_TOKEN']?.trim()
+  if (socketEndpoint === undefined || socketEndpoint === '' || bridgeToken === undefined || bridgeToken === '') {
+    return Promise.resolve({ status: 503, data: { ok: false, error: 'control_bridge_unavailable' } })
+  }
+  const bodyText = body === undefined ? undefined : JSON.stringify(body)
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${bridgeToken}`,
+  }
+  if (bodyText !== undefined) {
+    headers['content-type'] = 'application/json'
+    headers['content-length'] = String(Buffer.byteLength(bodyText, 'utf8'))
+  }
+  const isHttp = socketEndpoint.startsWith('http://') || socketEndpoint.startsWith('https://')
+  const isHttps = socketEndpoint.startsWith('https://')
+  return new Promise((resolveReq) => {
+    let settled = false
+    const finish = (out: { status: number; data: unknown }): void => {
+      if (settled) return
+      settled = true
+      signal?.removeEventListener('abort', onAbort)
+      resolveReq(out)
+    }
+    const reqOpts: http.RequestOptions = isHttp
+      ? (() => {
+          const target = new URL(path, socketEndpoint)
+          return {
+            protocol: target.protocol,
+            hostname: target.hostname,
+            port: target.port,
+            path: target.pathname + target.search,
+            method,
+            headers,
+          }
+        })()
+      : {
+          socketPath: socketEndpoint,
+          path,
+          method,
+          headers,
+        }
+    const requester = isHttps ? https.request : http.request
+    const req = requester(reqOpts, (res) => {
+      const chunks: Buffer[] = []
+      res.on('data', (chunk: Buffer) => { chunks.push(chunk) })
+      res.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8').trim()
+        let parsed: unknown = {}
+        if (raw !== '') {
+          try {
+            parsed = JSON.parse(raw)
+          } catch (_nonJson) {
+            // Non-JSON bridge response falls back to raw string.
+            parsed = { ok: false, error: raw }
+          }
+        }
+        finish({ status: res.statusCode ?? 502, data: parsed })
+      })
+    })
+    const onAbort = (): void => {
+      req.destroy()
+      finish({ status: 499, data: { ok: false, error: 'request_aborted' } })
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    req.setTimeout(25_000, () => {
+      req.destroy()
+      finish({ status: 504, data: { ok: false, error: 'control_bridge_timeout' } })
+    })
+    req.on('error', (err) => {
+      finish({ status: 502, data: { ok: false, error: err.message } })
+    })
+    if (bodyText !== undefined) req.write(bodyText)
+    req.end()
+  })
+}
+
+function safeGet<T>(ctx: TypertHostContextLike, key: string): T | undefined {
+  if (typeof ctx.get === 'function') return ctx.get(key) as T | undefined
+  return (ctx as Record<string, unknown>)[key] as T | undefined
+}
+
+function disposeResource(resource: unknown): void {
+  if (typeof resource === 'function') {
+    ;(resource as () => void)()
+    return
+  }
+  if (resource !== null && typeof resource === 'object' && 'dispose' in resource) {
+    const fn = (resource as { dispose?: unknown }).dispose
+    if (typeof fn === 'function') fn.call(resource)
+  }
+}
+
+export function createWorkbenchRemoteService(config: WorkbenchRpcConfig) {
+  const service: Record<string, unknown> = {
+    async getStatus(signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('GET', '/status', undefined, signal)
+      if (res.status >= 200 && res.status < 300) return res.data
+      return {
+        mode: config.enterprise === true ? 'enterprise' : 'local',
+        runtimeEnvironment: config.webManaged === true ? 'web_managed' : 'web_cli',
+        targetUrl: '',
+        desktopVersion: PLUGIN_VERSION,
+        dshVersion: null,
+        canSwitch: false,
+        enterprise: {
+          mode: config.enterprise === true ? 'server' : 'personal',
+          webManaged: config.webManaged === true,
+          personalAllowed: false,
+        },
+      }
+    },
+    async getSkills(signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('GET', '/skills', undefined, signal)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        const rec = res.data as Record<string, unknown>
+        return 'ok' in rec ? rec : { ok: true, skills: rec['skills'] ?? [] }
+      }
+      return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
+    },
+    async setSkillSubscription(skillId: string, installed: boolean, signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('PUT', `/skills/${encodeURIComponent(skillId)}/subscription`, { installed }, signal)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        const rec = res.data as Record<string, unknown>
+        return 'saved' in rec ? rec : { saved: true, skills: rec['skills'], synced: true }
+      }
+      return { saved: false, error: String((res.data as { error?: unknown })?.error ?? 'failed') }
+    },
+    async getMcps(signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('GET', '/mcps', undefined, signal)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        const rec = res.data as Record<string, unknown>
+        return 'ok' in rec ? rec : { ok: true, mcps: rec['mcps'] ?? [] }
+      }
+      return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
+    },
+    async setMcpSubscription(mcpId: string, installed: boolean, signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('PUT', `/mcps/${encodeURIComponent(mcpId)}/subscription`, { installed }, signal)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        const rec = res.data as Record<string, unknown>
+        return 'saved' in rec ? rec : { saved: true, mcps: rec['mcps'], synced: true }
+      }
+      return { saved: false, error: String((res.data as { error?: unknown })?.error ?? 'failed') }
+    },
+    async getPlugins(signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('GET', '/plugins', undefined, signal)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        const rec = res.data as Record<string, unknown>
+        return 'ok' in rec ? rec : { ok: true, plugins: rec['plugins'] ?? [] }
+      }
+      return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
+    },
+    async getQuotas(signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('GET', '/quotas', undefined, signal)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        const rec = res.data as Record<string, unknown>
+        return 'ok' in rec ? rec : { ok: true, ...rec }
+      }
+      return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
+    },
+    async getAccount(signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('GET', '/account', undefined, signal)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        const rec = res.data as Record<string, unknown>
+        return 'ok' in rec ? rec : { ok: true, account: rec }
+      }
+      return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
+    },
+    async revokeDevice(deviceId: string, signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('POST', `/devices/${encodeURIComponent(deviceId)}/revoke`, {}, signal)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        const rec = res.data as Record<string, unknown>
+        return 'ok' in rec ? rec : { ok: true, account: rec }
+      }
+      return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'failed') }
+    },
+    async changePassword(payload: unknown, signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('POST', '/account/password', payload, signal)
+      if (res.status >= 200 && res.status < 300) return { ok: true }
+      return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'failed') }
+    },
+    async getPreferences(signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('GET', '/preferences', undefined, signal)
+      if (res.status >= 200 && res.status < 300) return { ok: true, preferences: res.data }
+      return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
+    },
+    async updatePreferences(patch: unknown, signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('PUT', '/preferences', patch, signal)
+      if (res.status >= 200 && res.status < 300) return { ok: true, preferences: res.data }
+      return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'failed') }
+    },
+    async listSessions(signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('GET', '/sessions/index', undefined, signal)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        const rec = res.data as Record<string, unknown>
+        return { ok: true, sessions: rec['sessions'] ?? [] }
+      }
+      return { ok: false, sessions: [], error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
+    },
+    async enterpriseAction(action: string, signal?: AbortSignal): Promise<unknown> {
+      if (config.webManaged === true && (action === 'use-personal' || action === 'sign-out' || action === 'sign-out-confirmed' || action === 'leave-organisation')) {
+        return { ok: false, error: 'web_managed_locked' }
+      }
+      const res = await callLocalControlBridge('POST', '/enterprise-action', { action }, signal)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        return res.data
+      }
+      return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'failed') }
+    },
+    async getSecurityState(): Promise<unknown> {
+      const clientHome = config.clientHome
+      const local = clientHome !== undefined && clientHome !== ''
+        ? readLocalSecurityGuardrails(clientHome).guardrails
+        : {
+            protectSensitiveRead: true,
+            blockDangerousCommands: true,
+            preventSecretLeakage: true,
+            promptRemotePlaintextHttp: true,
+          }
+      const recentEvents = clientHome !== undefined && clientHome !== ''
+        ? readRecentLocalSecurityEvents(clientHome, 50)
+        : []
+      const rawPolicy = config.security as DesiredSecurityPolicy | undefined
+      const effectivePolicy = config.enterprise === true
+        ? mergeEnterpriseAndLocalSecurity(rawPolicy, local)
+        : mergeEnterpriseAndLocalSecurity(undefined, local)
+      const gwDlp = rawPolicy?.gatewayDlpSummary ?? null
+      return {
+        enterprise: config.enterprise === true,
+        locked: rawPolicy?.locked === true,
+        localGuardrails: local,
+        effectivePolicy,
+        gatewayDlpSummary: gwDlp,
+        recentEvents,
+      }
+    },
+  }
+  service['typertRemote'] = {
+    service,
+    serviceKey: WORKBENCH_SERVICE_KEY,
+    namespace: WORKBENCH_NAMESPACE,
+  }
+  return service
+}
+
+export function registerWorkbenchRemoteService(ctx: TypertHostContextLike, config: WorkbenchRpcConfig): void {
+  const service = createWorkbenchRemoteService(config)
+  const register = (targetCtx: TypertHostContextLike): (() => void) => {
+    const disposers: Array<() => void> = []
+    if (targetCtx.reflect?.provide !== undefined) {
+      disposers.push(targetCtx.reflect.provide(WORKBENCH_SERVICE_KEY, service))
+    }
+    const typert = safeGet<TypertHostContextLike['typert']>(targetCtx, 'typert')
+    if (typert?.register !== undefined) {
+      disposers.push(typert.register(createWorkbenchRemoteContribution()))
+    }
+    return () => {
+      for (const dispose of disposers.reverse()) dispose()
+    }
+  }
+
+  const mount = (): (() => void) => {
+    if (typeof ctx.inject === 'function') {
+      const fork = ctx.inject(['typert'], (child) => register(child))
+      return () => disposeResource(fork)
+    }
+    return register(ctx)
+  }
+
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(mount, 'dsmatrix-workbench: remote rpc')
+  } else {
+    mount()
+  }
+}

@@ -5,8 +5,12 @@ import type {
   CompanySkillItem,
   CompanySkillSubmissionItem,
   ConnectionStatus,
+  CrossDeviceSessionItem,
   DesktopBridge,
   EnterpriseAccountOverview,
+  RemoteWorkbenchApi,
+  RemoteWorkbenchResult,
+  SecurityGuardStateView,
   SnapshotSource,
   UpdateState,
   WorkbenchKnowledgeSpace,
@@ -97,6 +101,9 @@ export interface WorkbenchStoreState {
   account: EnterpriseAccountOverview | null
   accountLoading: boolean
   accountError: string | null
+  sessionsCatalog: CrossDeviceSessionItem[]
+  sessionsCatalogLoading: boolean
+  sessionsCatalogLoaded: boolean
   knowledgeAvailable: boolean
   knowledgeSyncing: boolean
   knowledgeAuthError: string | null
@@ -135,6 +142,69 @@ export function getDesktopBridge(): DesktopBridge | undefined {
   return bridge as DesktopBridge
 }
 
+function unwrapRemoteResult<T>(res: RemoteWorkbenchResult<T>): T {
+  if (res !== null && typeof res === 'object' && 'ok' in res) {
+    const rec = res as { ok?: unknown; value?: unknown; error?: { message?: string; code?: string } }
+    if (rec.ok === true && 'value' in rec) {
+      return rec.value as T
+    }
+    if (rec.ok === false && rec.error !== undefined && typeof rec.error === 'object') {
+      throw new Error(rec.error.message ?? rec.error.code ?? 'Remote request failed')
+    }
+  }
+  return res as T
+}
+
+export function createRemoteWorkbenchBridge(remote: RemoteWorkbenchApi): DesktopBridge {
+  const unsupportedUpdate: UpdateState = {
+    phase: 'unsupportedPlatform',
+    currentVersion: '',
+    info: null,
+    progress: null,
+    error: null,
+    dismissed: true,
+  }
+  return {
+    platform: 'web',
+    versions: { electron: '', chrome: '', node: '' },
+    connection: {
+      restart: async () => ({ started: false, error: 'unsupported_in_web' }),
+      getStatus: async () => {
+        const status = unwrapRemoteResult(await remote.getStatus())
+        return {
+          ...status,
+          runtimeEnvironment: status.runtimeEnvironment ?? (status.enterprise?.webManaged === true ? 'web_managed' : 'web_cli'),
+        }
+      },
+      enterpriseAction: async (action) => unwrapRemoteResult(await remote.enterpriseAction(action)),
+      joinOrganisation: async () => ({ saved: false, error: 'unsupported_in_web' }),
+      enterpriseSkills: async () => unwrapRemoteResult(await remote.getSkills()),
+      setEnterpriseSkill: async ({ id, installed }) => unwrapRemoteResult(await remote.setSkillSubscription(id, installed)),
+      enterpriseMcps: async () => unwrapRemoteResult(await remote.getMcps()),
+      setEnterpriseMcp: async ({ id, installed }) => unwrapRemoteResult(await remote.setMcpSubscription(id, installed)),
+      enterprisePlugins: async () => unwrapRemoteResult(await remote.getPlugins()),
+      enterpriseQuotas: async () => unwrapRemoteResult(await remote.getQuotas()),
+      enterpriseAccount: async () => unwrapRemoteResult(await remote.getAccount()),
+      enterpriseSessions: async () => unwrapRemoteResult(await remote.listSessions()),
+      enterprisePreferences: async () => unwrapRemoteResult(await remote.getPreferences()),
+      revokeEnterpriseDevice: async (id) => unwrapRemoteResult(await remote.revokeDevice(id)),
+      changeEnterprisePassword: async (payload) => unwrapRemoteResult(await remote.changePassword(payload)),
+      setBundledMarketEnabled: async () => ({ enabled: false }),
+    },
+    security: {
+      getState: async (): Promise<SecurityGuardStateView> => unwrapRemoteResult(await remote.getSecurityState()),
+      updateLocal: async () => ({ ok: false, error: 'managed_by_organisation' }),
+      clearLocalAudit: async () => ({ ok: false, error: 'unsupported_in_web' }),
+    },
+    update: {
+      getStatus: async () => unsupportedUpdate,
+      check: async () => ({ hasUpdate: false }),
+      install: async () => ({ started: false, error: 'unsupported_in_web' }),
+      dismiss: async () => {},
+    },
+  }
+}
+
 export function createWorkbenchController(bridge: DesktopBridge) {
   const store = createStore<WorkbenchStoreState>({
     status: null,
@@ -167,6 +237,9 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     account: null,
     accountLoading: false,
     accountError: null,
+    sessionsCatalog: [],
+    sessionsCatalogLoading: false,
+    sessionsCatalogLoaded: false,
     knowledgeAvailable: false,
     knowledgeSyncing: false,
     knowledgeAuthError: null,
@@ -208,6 +281,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
   const pluginsLoader = createResourceLoader<void>()
   const quotasLoader = createResourceLoader<void>()
   const accountLoader = createResourceLoader<void>()
+  const sessionsLoader = createResourceLoader<void>()
 
   const resetEnterpriseResourceCache = (): void => {
     skillsLoader.invalidate()
@@ -216,12 +290,14 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     pluginsLoader.invalidate()
     quotasLoader.invalidate()
     accountLoader.invalidate()
+    sessionsLoader.invalidate()
     store.patch({
       skills: [], skillsLoading: false, skillsLoaded: false, skillsError: null,
       mcps: [], mcpsLoading: false, mcpsLoaded: false, mcpsError: null,
       plugins: [], pluginsLoading: false, pluginsLoaded: false, pluginsError: null,
       quotas: [], quotasLoading: false, quotasLoaded: false, quotasError: null,
       account: null, accountLoading: false, accountError: null,
+      sessionsCatalog: [], sessionsCatalogLoading: false, sessionsCatalogLoaded: false,
       skillSubmissions: [], skillSubmissionsLoaded: false,
       knowledgeSyncing: false, knowledgeAuthError: null, knowledgeSpaces: [],
     })
@@ -375,6 +451,31 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     })
   }
 
+  const loadSessionsCatalog = async (): Promise<void> => {
+    if (typeof bridge.connection.enterpriseSessions !== 'function') return
+    return sessionsLoader.run(async (isCurrent) => {
+      store.patch({ sessionsCatalogLoading: true })
+      let res: { ok: boolean; sessions?: CrossDeviceSessionItem[]; error?: string } | undefined
+      try {
+        res = await bridge.connection.enterpriseSessions?.()
+      } catch (_sessionsUnavailable) {
+        // Cross-device session catalog stays optional on older servers or local-only hosts.
+        if (isCurrent()) store.patch({ sessionsCatalogLoading: false })
+        return
+      }
+      if (res === undefined || !isCurrent()) return
+      if (res.ok) {
+        store.patch({
+          sessionsCatalog: Array.isArray(res.sessions) ? res.sessions : [],
+          sessionsCatalogLoading: false,
+          sessionsCatalogLoaded: true,
+        })
+      } else {
+        store.patch({ sessionsCatalogLoading: false })
+      }
+    })
+  }
+
   const loadEnterpriseResources = async (): Promise<void> => {
     const snap = store.getSnapshot().status
     const ent = snap?.enterprise
@@ -384,7 +485,15 @@ export function createWorkbenchController(bridge: DesktopBridge) {
       return
     }
     if (ent.mode === 'server' && ent.user !== undefined) {
-      await Promise.all([loadSkills(), loadMcps(), loadPlugins(), loadQuotas(), loadAccount(), loadSkillSubmissions()])
+      await Promise.all([
+        loadSkills(),
+        loadMcps(),
+        loadPlugins(),
+        loadQuotas(),
+        loadAccount(),
+        loadSkillSubmissions(),
+        loadSessionsCatalog(),
+      ])
     }
   }
 
@@ -527,6 +636,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     applyPluginsSnapshot,
     loadQuotas,
     loadAccount,
+    loadSessionsCatalog,
     loadEnterpriseResources,
     setActiveTab,
     setSettingsSection,
@@ -542,6 +652,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
       pluginsLoader.invalidate()
       quotasLoader.invalidate()
       accountLoader.invalidate()
+      sessionsLoader.invalidate()
       unsubStatus?.()
       unsubUpdate?.()
     },

@@ -356,20 +356,49 @@ export async function checkArchitectureBoundaries({ skipUnboundMethods = false }
   const securityPolicyFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'security-policy', 'src'))
   const runtimeReconcilerFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'runtime-reconciler', 'src'))
   const runnerFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'runner', 'src'))
+  const orchestratorFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'orchestrator', 'src'))
   const knowledgeHostForbiddenRe = /(?:from|import|require)\s*(?:\(\s*|\s+)['"](?:@deepseek-ai\/|zod['"/])/u
-  for (const file of [...knowledgeHostFiles, ...enterpriseHostFiles, ...securityPolicyFiles, ...runtimeReconcilerFiles, ...runnerFiles]) {
+  for (const file of [...knowledgeHostFiles, ...enterpriseHostFiles, ...securityPolicyFiles, ...runtimeReconcilerFiles, ...runnerFiles, ...orchestratorFiles]) {
     const content = readNormalized(file)
     if (knowledgeHostForbiddenRe.test(content)) {
-      throw new Error(`Shared package / host / runner must not statically import @deepseek-ai/* or zod: ${file}`)
+      throw new Error(`Shared package / host / runner / orchestrator must not statically import @deepseek-ai/* or zod: ${file}`)
     }
   }
   const srcProImportRe = /(?:from|import|require)\s*(?:\(\s*|\s+)['"][^'"]*(?:\/src\/pro\/|\/pro\/)/u
-  for (const file of [...runtimeReconcilerFiles, ...runnerFiles]) {
+  for (const file of [...runtimeReconcilerFiles, ...runnerFiles, ...orchestratorFiles]) {
     const content = readNormalized(file)
     assert.equal(
       srcProImportRe.test(content),
       false,
-      `packages/runtime-reconciler and packages/runner must not back-import src/pro/: ${file}`,
+      `packages/runtime-reconciler, packages/runner, and packages/orchestrator must not back-import src/pro/: ${file}`,
+    )
+  }
+  // Management server must never directly reference or mount Docker's daemon socket
+  // or import container orchestrator driver/server internals.
+  const serverSourceFiles = collectSourceFiles(join(ROOT_DIR, 'apps', 'server', 'src'))
+  const serverOrchestratorImportRe = /(?:createDockerDriver|createOrchestratorServer|docker-driver)/u
+  for (const serverFile of serverSourceFiles) {
+    const content = readNormalized(serverFile)
+    assert.equal(
+      content.includes('/var/run/docker.sock'),
+      false,
+      `apps/server/src must never touch /var/run/docker.sock directly (${serverFile}); delegate to packages/orchestrator`,
+    )
+    assert.equal(
+      serverOrchestratorImportRe.test(content),
+      false,
+      `apps/server/src must not import orchestrator driver/server internals (${serverFile}); use @dsmatrix/orchestrator/client`,
+    )
+  }
+  const { load: loadYaml } = await import('js-yaml')
+  for (const composeRel of ['deploy/docker-compose.yml', 'deploy/offline/compose.yaml']) {
+    const composePath = join(ROOT_DIR, composeRel)
+    const composeDoc = loadYaml(readNormalized(composePath))
+    const serverVolumes = composeDoc?.services?.server?.volumes ?? []
+    assert.equal(
+      Array.isArray(serverVolumes) && serverVolumes.some((v) => String(v).includes('/var/run/docker.sock')),
+      false,
+      `${composeRel} services.server must never mount /var/run/docker.sock`,
     )
   }
   for (const hostFile of hostPluginFiles) {

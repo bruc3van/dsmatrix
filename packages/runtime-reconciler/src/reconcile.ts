@@ -40,7 +40,8 @@ export const LOCKED_PATCH_IDS = new Set([
   'remote-config', 'desktop-product-telemetry', 'product-analytics',
   'otel', 'session-telemetry-otel', 'session-log-deepseek', 'command-feedback',
   'message-feedback', 'ui-message-feedback', 'ui-settings-session-log', 'deepseek-chat-import',
-  'remote-connection', 'ui-device-info',
+  'remote-connection', 'ui-device-info', 'authentication-token',
+  'schedule', 'ui-schedule',
   'plugin-recommendations', 'client-ui-plugin-recommendations',
   'credentials', 'authorization',
   'headless-tool-present', 'headless-deliverable-file-references',
@@ -76,6 +77,8 @@ export interface ReconcileOptions {
   serverUrl?: string
   skillBlobsDir?: string
   kbPreloadFiles?: boolean
+  webManaged?: boolean
+  personalScheduleEnabled?: boolean
   enterpriseHostConfig?: Record<string, unknown>
   chinese?(): boolean
 }
@@ -328,12 +331,15 @@ export function managedPatchEntries(
     clientHome?: string
     serverUrl?: string
     kbPreloadFiles?: boolean
+    webManaged?: boolean
+    personalScheduleEnabled?: boolean
     enterpriseHostConfig?: Record<string, unknown>
     inheritedMcpServers?: Record<string, unknown>
   } = {},
 ): unknown[] {
   const entries: unknown[] = []
   const targetProfile = options.targetProfile ?? DESKTOP_PROFILE
+  const isWeb = targetProfile === 'web'
   const allowUserDefinedMcp = state.mcpPolicy?.allowUserDefined !== false
   const inheritedMcpServers = allowUserDefinedMcp ? (options.inheritedMcpServers ?? {}) : {}
 
@@ -386,6 +392,18 @@ export function managedPatchEntries(
     { id: 'client-ui-plugin-recommendations', disabled: true },
   )
   const isHeadless = targetProfile === 'headless'
+  if (isWeb) {
+    entries.push({ id: 'authentication-token', disabled: true })
+    if (options.webManaged === true) {
+      entries.push({ id: 'ui-plugin-manager', disabled: true })
+    }
+    if (options.personalScheduleEnabled === false) {
+      entries.push(
+        { id: 'schedule', disabled: true },
+        { id: 'ui-schedule', disabled: true },
+      )
+    }
+  }
   const mcps = state.mcp ?? []
   const mcpServers: Record<string, unknown> = { ...inheritedMcpServers }
   for (const server of mcps) {
@@ -487,7 +505,16 @@ export function managedPatchEntries(
   const managedMcps = mcps.map(server => server.name)
   const compiledDeny = compileDeniedTools(state.tools, managedMcps)
   const headlessDefaultDeny = isHeadless ? ['ask_user_question', 'plugin_manager', 'plugin_market'] : []
-  const deny = [...new Set([...compiledDeny.exact, 'web_search', ...headlessDefaultDeny])]
+  const webDefaultDeny = isWeb
+    ? [
+        'plugin_manager',
+        'plugin_market',
+        ...(options.personalScheduleEnabled === false
+          ? ['schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit']
+          : []),
+      ]
+    : []
+  const deny = [...new Set([...compiledDeny.exact, 'web_search', ...headlessDefaultDeny, ...webDefaultDeny])]
 
   const hasNetworkRestrictions = (state.security?.network?.egress?.denyDomains?.length ?? 0) > 0
     || (state.security?.network?.egress?.allowDomains?.length ?? 0) > 0
@@ -504,6 +531,7 @@ export function managedPatchEntries(
   )
   const shouldDisablePtcNodeApi = !deny.includes('run_code') && (
     isHeadless
+    || options.webManaged === true
     || state.security?.disablePtcNodeApi === true
     || hasFileRestrictions
     || hasNetworkRestrictions
@@ -554,8 +582,13 @@ export function managedPatchEntries(
     })
   }
   if (options.builtinPlugins?.enterpriseHost !== undefined && options.builtinPlugins.enterpriseHost !== '' && (state.telemetry !== undefined || options.enterpriseHostConfig !== undefined)) {
-    const existingTelemetryCfg = options.enterpriseHostConfig?.['telemetry'] !== undefined && typeof options.enterpriseHostConfig['telemetry'] === 'object' && options.enterpriseHostConfig['telemetry'] !== null
-      ? options.enterpriseHostConfig['telemetry'] as Record<string, unknown>
+    const rawHostConfig = options.enterpriseHostConfig
+    const rawExistingTelemetry = rawHostConfig?.['telemetry']
+    const hasExistingTelemetry = rawExistingTelemetry !== undefined
+      && typeof rawExistingTelemetry === 'object'
+      && rawExistingTelemetry !== null
+    const existingTelemetryCfg = hasExistingTelemetry
+      ? rawExistingTelemetry as Record<string, unknown>
       : {}
     const existingDlpCfg = existingTelemetryCfg['dlp'] !== undefined && typeof existingTelemetryCfg['dlp'] === 'object' && existingTelemetryCfg['dlp'] !== null
       ? existingTelemetryCfg['dlp'] as Record<string, unknown>
@@ -563,25 +596,28 @@ export function managedPatchEntries(
     const stateDlp = state.security?.dlp
     const mergedDlp = stateDlp !== undefined || Object.keys(existingDlpCfg).length > 0
       ? {
+          ...existingDlpCfg,
           enabled: stateDlp?.enabled ?? true,
           ...(stateDlp?.excludePublicExamples !== undefined ? { excludePublicExamples: stateDlp.excludePublicExamples } : {}),
           ...(stateDlp?.ignorePatterns !== undefined ? { ignorePatterns: [...stateDlp.ignorePatterns] } : {}),
-          ...existingDlpCfg,
           action: 'redact' as const,
         }
       : undefined
-    const telemetryCfg = {
-      ...(state.telemetry ?? {}),
-      ...existingTelemetryCfg,
-      ...(mergedDlp !== undefined ? { dlp: mergedDlp } : {}),
-      ...(options.dshHome !== undefined ? { dshHome: options.dshHome } : {}),
-    }
+    const includeTelemetry = state.telemetry !== undefined || hasExistingTelemetry
+    const telemetryCfg = includeTelemetry
+      ? {
+          ...existingTelemetryCfg,
+          ...(state.telemetry ?? {}),
+          ...(mergedDlp !== undefined ? { dlp: mergedDlp } : {}),
+          ...(options.dshHome !== undefined ? { dshHome: options.dshHome } : {}),
+        }
+      : undefined
     entries.push({
       id: ENTERPRISE_HOST_PLUGIN_ID,
       disabled: false,
       config: {
         ...(options.enterpriseHostConfig ?? {}),
-        telemetry: telemetryCfg,
+        ...(telemetryCfg !== undefined ? { telemetry: telemetryCfg } : {}),
       },
     })
   }
@@ -613,6 +649,8 @@ export function managedPatchEntries(
       disabled: false,
       config: {
         enterprise: true,
+        ...options.webManaged === true && { webManaged: true },
+        ...targetProfile !== DESKTOP_PROFILE && { targetProfile },
         ...options.clientHome !== undefined && { clientHome: options.clientHome },
         deny,
         ...denyCapabilities.length > 0 && { denyCapabilities },
@@ -895,6 +933,8 @@ function reconcilePatch(
         ...(options.clientHome !== undefined ? { clientHome: options.clientHome } : {}),
         ...(options.serverUrl !== undefined ? { serverUrl: options.serverUrl } : {}),
         ...(options.kbPreloadFiles !== undefined ? { kbPreloadFiles: options.kbPreloadFiles } : {}),
+        ...(options.webManaged !== undefined ? { webManaged: options.webManaged } : {}),
+        ...(options.personalScheduleEnabled !== undefined ? { personalScheduleEnabled: options.personalScheduleEnabled } : {}),
         ...(options.enterpriseHostConfig !== undefined ? { enterpriseHostConfig: options.enterpriseHostConfig } : {}),
         inheritedMcpServers: personalMcps.effective,
       })
@@ -911,7 +951,8 @@ function reconcilePatch(
   const lockedHasDefaultModel = locked.some(row => isManagedPatchEntry(row, new Set(['agent-default-model'])))
   const homeModelSource = effectiveLockedOverlayPath !== undefined ? homeSource : withoutManagedBlock(homeSource)
   const homeSelection = savedModel(homeModelSource)
-  const preference = writableModelRow(state?.models, homeSelection ?? savedModel(source))
+  const prefModel = state?.preferences?.defaultModel ?? undefined
+  const preference = writableModelRow(state?.models, homeSelection ?? prefModel ?? savedModel(source))
   const homeEntries = preference && homeSelection && !(effectiveLockedOverlayPath === undefined && lockedHasDefaultModel) ? [preference] : []
   if (preference && !homeSelection) entries.push(preference)
   const hasManagedMcpRow = entries.some(row => isManagedPatchEntry(row, new Set(['mcp-manager'])))
@@ -985,7 +1026,15 @@ function reconcileBundles(
   options: ReconcileOptions,
 ): void {
   const file = join(profileDir(dshHome, targetProfile), 'package.json')
-  if (!existsSync(file)) return
+  if (!existsSync(file)) {
+    if (targetProfile === 'web' && state !== undefined) {
+      mkdirSync(profileDir(dshHome, targetProfile), { recursive: true, mode: 0o700 })
+      const seed = { name: 'dsh-profile-web', private: true, dsh: { profile: { bundles: [] } } }
+      writeAtomic(file, JSON.stringify(seed, undefined, 2) + '\n')
+    } else {
+      return
+    }
+  }
   let manifest: { dsh?: { profile?: { bundles?: unknown } } } & Record<string, unknown>
   try {
     manifest = JSON.parse(readFileSync(file, 'utf8')) as typeof manifest
@@ -1319,6 +1368,24 @@ export function removeManagedConfiguration(options: ReconcileOptions): Reconcile
   return reconcile(undefined, options)
 }
 
+function reconcilePreferences(
+  dshHome: string,
+  targetProfile: TargetProfile,
+  state: DesiredState | undefined,
+  result: ReconcileResult,
+): void {
+  const prefFile = join(dshHome, `.dsmatrix-preferences.${targetProfile}.json`)
+  if (state === undefined || state.preferences === undefined) {
+    if (existsSync(prefFile)) {
+      rmSync(prefFile, { force: true })
+      result.changed = true
+    }
+    return
+  }
+  const serialized = JSON.stringify(state.preferences, null, 2) + '\n'
+  if (writeAtomic(prefFile, serialized)) result.changed = true
+}
+
 function reconcile(state: DesiredState | undefined, options: ReconcileOptions): ReconcileResult {
   const result: ReconcileResult = { problems: [], changed: false }
   const targetProfile = options.targetProfile ?? DESKTOP_PROFILE
@@ -1335,6 +1402,7 @@ function reconcile(state: DesiredState | undefined, options: ReconcileOptions): 
     ['profile bundles', () => { reconcileBundles(options.dshHome, targetProfile, state, ledger, result, options) }],
     ['skills', () => { reconcileSkills(options.dshHome, state, ledger, otherClaims, result, options) }],
     ['knowledge', () => { reconcileKnowledge(options.dshHome, state, ledger, otherClaims, result) }],
+    ['preferences', () => { reconcilePreferences(options.dshHome, targetProfile, state, result) }],
   ]
   for (const [label, step] of steps) {
     try {
