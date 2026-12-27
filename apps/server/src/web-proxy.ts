@@ -1042,8 +1042,9 @@ export function createWebProxy(deps: WebProxyDeps) {
     const runTriggeredBy = approval.run_id !== null && deps.getRunTriggeredBy !== undefined
       ? await deps.getRunTriggeredBy(approval.run_id)
       : null
+    const subjectAccountKind = await approvalStore.getSubjectAccountKind(approval.user_id)
     if (clientSocket.destroyed) return
-    if (!approvalStore.canAccessTakeoverVnc(approval, runTriggeredBy, actor)) {
+    if (!approvalStore.canAccessTakeoverVnc(approval, subjectAccountKind, runTriggeredBy, actor)) {
       rejectUpgrade(403, 'Forbidden')
       return
     }

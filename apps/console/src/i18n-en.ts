@@ -5050,4 +5050,13 @@ export const EN: Record<string, string> = {
   '每次完成通知': 'Always notify',
   '终态结果或失败告警将推送至任务绑定的企业 IM 会话': 'Terminal results or failure alerts are pushed to bound enterprise IM chats',
   'Docker 容器部署示例': 'Docker deployment example',
+  '该内容属于员工个人任务，按隐私隔离策略仅对所属成员本人开放': 'This content belongs to a member personal task and is visible only to the owning member under privacy isolation',
+  '个人任务': 'Personal task',
+  '该记录为员工个人任务：按隐私隔离策略，管理台仅展示状态、资源消耗与合规拦截元数据，任务指令、执行事件与交付产物仅对所属成员本人在个人工作台开放。': 'This is a member personal task: under privacy isolation, the console shows only status, resource usage, and policy-denial metadata. Prompts, execution events, and artifacts are accessible only to the owning member in their workbench.',
+  '按隐私策略隐藏': 'Hidden by privacy policy',
+  '内容已按隐私策略隐藏': 'Content hidden by privacy policy',
+  '该个人任务共生成 {n} 个产物，仅所属成员本人可在工作台下载': 'This personal task produced {n} artifact(s), downloadable only by the owning member in the workbench',
+  '员工个人任务的交付产物仅对所属成员本人开放': 'Artifacts from member personal tasks are accessible only to the owning member',
+  '员工个人任务的执行日志与事件仅对所属成员本人开放': 'Execution logs and events from member personal tasks are accessible only to the owning member',
+  '仅展示企业服务账号自动化审批、本人作为审批人的请求，以及成员离职后转入的公共待审池；在职员工的个人任务审批由本人在工作台处理。': 'Shows enterprise service-account automation approvals, requests assigned to you, and orphaned approvals from offboarded members. Active members handle their own personal task approvals in the workbench.',
 }

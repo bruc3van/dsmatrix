@@ -215,14 +215,18 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
       if (row.device_id !== null) deviceIds.add(row.device_id)
     }
     const userNames = new Map<string, string>()
+    const userKinds = new Map<string, 'human' | 'service'>()
     if (userIds.size > 0) {
       const idList = [...userIds]
       const placeholders = idList.map((_, idx) => '$' + String(idx + 2)).join(', ')
-      const uRows = await db.all<{ id: string; name: string }>(
-        `SELECT id, name FROM users WHERE tenant_id = $1 AND id IN (${placeholders})`,
+      const uRows = await db.all<{ id: string; name: string; account_kind: string | null }>(
+        `SELECT id, name, account_kind FROM users WHERE tenant_id = $1 AND id IN (${placeholders})`,
         [tenantId, ...idList],
       )
-      for (const u of uRows) userNames.set(u.id, u.name)
+      for (const u of uRows) {
+        userNames.set(u.id, u.name)
+        userKinds.set(u.id, u.account_kind === 'service' ? 'service' : 'human')
+      }
     }
     const deviceKinds = new Map<string, DeviceKind>()
     const vncByDevice = new Map<string, { workspaceId: string; vncAvailable: boolean }>()
@@ -275,6 +279,7 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
         runId: row.run_id,
         userId: row.user_id,
         ...(userName !== undefined ? { userName } : {}),
+        subjectAccountKind: userKinds.get(row.user_id) ?? 'human',
         approverUserId: row.approver_user_id,
         approverName,
         deviceId: row.device_id,
@@ -440,68 +445,117 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
     return created
   }
 
+  async function getSubjectAccountKind(userId: string): Promise<'human' | 'service'> {
+    const row = await db.get<{ account_kind: string | null }>(
+      'SELECT account_kind FROM users WHERE tenant_id = $1 AND id = $2',
+      [tenantId, userId],
+    )
+    return row?.account_kind === 'service' ? 'service' : 'human'
+  }
+
   async function listApprovals(filter: {
     status?: ApprovalRequestStatus
     userId?: string
     approverUserId?: string
     includeUnassignedForAdmin?: boolean
+    adminScopeForUserId?: string
     runId?: string
     kind?: ApprovalRequestKind
     limit?: number
   } = {}): Promise<ApprovalRequestRecord[]> {
     const limit = Math.max(1, Math.min(200, filter.limit ?? 100))
     const params: Param[] = [tenantId]
-    const clauses: string[] = ['tenant_id = $1']
+    const clauses: string[] = ['ar.tenant_id = $1']
+    let joinSql = ''
     if (filter.status !== undefined) {
       if (!(APPROVAL_REQUEST_STATUSES as readonly string[]).includes(filter.status)) {
         throw new HttpError(400, 'invalid_status')
       }
       params.push(filter.status)
-      clauses.push(`status = $${String(params.length)}`)
+      clauses.push(`ar.status = $${String(params.length)}`)
     }
     if (filter.runId !== undefined && filter.runId !== '') {
       params.push(filter.runId)
-      clauses.push(`run_id = $${String(params.length)}`)
+      clauses.push(`ar.run_id = $${String(params.length)}`)
     }
     if (filter.kind !== undefined) {
       params.push(filter.kind)
-      clauses.push(`kind = $${String(params.length)}`)
+      clauses.push(`ar.kind = $${String(params.length)}`)
     }
-    if (filter.userId !== undefined && filter.approverUserId !== undefined) {
+    if (filter.adminScopeForUserId !== undefined) {
+      joinSql = 'INNER JOIN users u_subj ON u_subj.tenant_id = ar.tenant_id AND u_subj.id = ar.user_id'
+      params.push(filter.adminScopeForUserId)
+      const pIdx = String(params.length)
+      clauses.push(`(u_subj.account_kind = 'service' OR ar.approver_user_id IS NULL OR ar.user_id = $${pIdx} OR ar.approver_user_id = $${pIdx})`)
+    } else if (filter.userId !== undefined && filter.approverUserId !== undefined) {
       params.push(filter.userId, filter.approverUserId)
-      clauses.push(`(user_id = $${String(params.length - 1)} OR approver_user_id = $${String(params.length)})`)
+      clauses.push(`(ar.user_id = $${String(params.length - 1)} OR ar.approver_user_id = $${String(params.length)})`)
     } else if (filter.userId !== undefined) {
       params.push(filter.userId)
-      clauses.push(`user_id = $${String(params.length)}`)
+      clauses.push(`ar.user_id = $${String(params.length)}`)
     } else if (filter.approverUserId !== undefined) {
       if (filter.includeUnassignedForAdmin === true) {
         params.push(filter.approverUserId)
-        clauses.push(`(approver_user_id = $${String(params.length)} OR approver_user_id IS NULL)`)
+        clauses.push(`(ar.approver_user_id = $${String(params.length)} OR ar.approver_user_id IS NULL)`)
       } else {
         params.push(filter.approverUserId)
-        clauses.push(`approver_user_id = $${String(params.length)}`)
+        clauses.push(`ar.approver_user_id = $${String(params.length)}`)
       }
     }
     params.push(limit)
     const rows = await db.all<ApprovalRequestRow>(
-      `SELECT * FROM approval_requests
+      `SELECT ar.* FROM approval_requests ar
+       ${joinSql}
        WHERE ${clauses.join(' AND ')}
-       ORDER BY created_at DESC
+       ORDER BY ar.created_at DESC
        LIMIT $${String(params.length)}`,
       params,
     )
     return hydrateRows(rows)
   }
 
+  async function countVisiblePendingApprovalsForAdmin(adminUserId: string, now = Date.now()): Promise<number> {
+    const row = await db.get<{ n: number }>(
+      `SELECT COUNT(*) AS n
+       FROM approval_requests ar
+       INNER JOIN users u_subj ON u_subj.tenant_id = ar.tenant_id AND u_subj.id = ar.user_id
+       WHERE ar.tenant_id = $1 AND ar.status = 'pending' AND ar.expires_at > $2
+         AND (u_subj.account_kind = 'service' OR ar.approver_user_id IS NULL OR ar.user_id = $3 OR ar.approver_user_id = $3)`,
+      [tenantId, now, adminUserId],
+    )
+    return Number(row?.n ?? 0)
+  }
+
+  function isApprovalVisibleToAdmin(
+    row: Pick<ApprovalRequestRow, 'user_id' | 'approver_user_id'>,
+    subjectAccountKind: 'human' | 'service',
+    actor: ApprovalActor,
+  ): boolean {
+    if (actor.userId === row.user_id) return true
+    if (row.approver_user_id !== null && actor.userId === row.approver_user_id) return true
+    return subjectAccountKind === 'service' || row.approver_user_id === null
+  }
+
+  function canViewApprovalScreenshot(
+    row: Pick<ApprovalRequestRow, 'user_id' | 'approver_user_id'>,
+    subjectAccountKind: 'human' | 'service',
+    actor: ApprovalActor,
+  ): boolean {
+    if (actor.userId === row.user_id) return true
+    if (row.approver_user_id !== null && actor.userId === row.approver_user_id) return true
+    if (actor.isAdmin === true && actor.canManageSecurity === true && actor.canManageSystem !== true) return false
+    if (subjectAccountKind === 'human') return false
+    return actor.isAdmin === true
+  }
+
   function canDecideApproval(
     row: Pick<ApprovalRequestRow, 'user_id' | 'approver_user_id' | 'kind'>,
+    subjectAccountKind: 'human' | 'service',
     actor: ApprovalActor,
     action?: DecideApprovalRequestInput['action'],
   ): boolean {
     if (actor.isAuditor === true) return false
     if (row.approver_user_id !== null && actor.userId === row.approver_user_id) return true
-    if (actor.canManageSystem === true) return true
-    if (actor.canManageSecurity === true && row.kind === 'tool_approval') return true
     if (actor.userId === row.user_id) {
       // Prevent subject from self-approving a tool_approval explicitly delegated to another approver.
       if (row.kind === 'tool_approval' && row.approver_user_id !== null && row.approver_user_id !== row.user_id) {
@@ -509,11 +563,19 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
       }
       return true
     }
+    if (subjectAccountKind === 'human') {
+      // Active human member approvals are private; admins can only cancel/deny orphaned offboarded pool entries.
+      if (row.approver_user_id !== null) return false
+      return actor.canManageSystem === true && (action === undefined || action === 'cancel' || action === 'deny')
+    }
+    if (actor.canManageSystem === true) return true
+    if (actor.canManageSecurity === true && row.kind === 'tool_approval') return true
     return false
   }
 
   function canAccessTakeoverVnc(
     row: Pick<ApprovalRequestRow, 'kind' | 'status' | 'expires_at' | 'user_id' | 'approver_user_id'>,
+    subjectAccountKind: 'human' | 'service',
     runTriggeredBy: string | null | undefined,
     actor: ApprovalActor,
     now = Date.now(),
@@ -524,8 +586,16 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
     if (actor.userId === row.user_id) return true
     if (runTriggeredBy !== undefined && runTriggeredBy !== null && actor.userId === runTriggeredBy) return true
     if (row.approver_user_id !== null && actor.userId === row.approver_user_id) return true
-    if (row.approver_user_id === null && actor.canManageSystem === true) return true
+    if (subjectAccountKind === 'service' && row.approver_user_id === null && actor.canManageSystem === true) return true
     return false
+  }
+
+  function actionsForKind(kind: ApprovalRequestKind): Array<DecideApprovalRequestInput['action']> {
+    switch (kind) {
+      case 'tool_approval': return ['approve', 'deny', 'cancel']
+      case 'user_question': return ['answer', 'deny', 'cancel']
+      case 'desktop_takeover': return ['resume', 'cancel']
+    }
   }
 
   async function attachActorCapabilities(
@@ -544,6 +614,7 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
       for (const r of rows) runTriggerBy.set(r.id, r.triggered_by)
     }
     return items.map((item) => {
+      const subjectAccountKind = item.subjectAccountKind ?? 'human'
       const pseudoRow = {
         kind: item.kind,
         status: item.status,
@@ -551,13 +622,19 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
         user_id: item.userId,
         approver_user_id: item.approverUserId,
       }
-      const canDecide = item.status === 'pending' && canDecideApproval(pseudoRow, actor)
+      const allowedActions = item.status === 'pending'
+        ? actionsForKind(item.kind).filter((a) => canDecideApproval(pseudoRow, subjectAccountKind, actor, a))
+        : []
       const triggeredBy = item.runId !== null ? (runTriggerBy.get(item.runId) ?? null) : null
-      const canOpenVnc = item.vncAvailable === true && canAccessTakeoverVnc(pseudoRow, triggeredBy, actor, now)
+      const canOpenVnc = item.vncAvailable === true && canAccessTakeoverVnc(pseudoRow, subjectAccountKind, triggeredBy, actor, now)
+      const canViewScreenshot = item.screenshotSha256 !== null && canViewApprovalScreenshot(pseudoRow, subjectAccountKind, actor)
       return {
         ...item,
-        canDecide,
+        subjectAccountKind,
+        canDecide: allowedActions.length > 0,
+        allowedActions,
         canOpenVnc,
+        canViewScreenshot,
       }
     })
   }
@@ -576,7 +653,8 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
     if (!isActionAllowedForKind(existing.kind, input.action)) {
       throw new HttpError(400, 'invalid_decision_action', `action ${String(input.action)} is not valid for ${existing.kind}`)
     }
-    if (!canDecideApproval(existing, actor, input.action)) {
+    const subjectAccountKind = await getSubjectAccountKind(existing.user_id)
+    if (!canDecideApproval(existing, subjectAccountKind, actor, input.action)) {
       throw new HttpError(403, 'forbidden', 'not authorized to decide this approval request')
     }
     if (existing.status !== 'pending') {
@@ -772,10 +850,14 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
     notifyLocalWake,
     redactText,
     recordScreenshotUpload,
+    getSubjectAccountKind,
     getApprovalRow,
     getApproval,
     createApproval,
     listApprovals,
+    countVisiblePendingApprovalsForAdmin,
+    isApprovalVisibleToAdmin,
+    canViewApprovalScreenshot,
     canDecideApproval,
     canAccessTakeoverVnc,
     attachActorCapabilities,

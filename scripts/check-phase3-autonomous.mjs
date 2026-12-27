@@ -35,7 +35,7 @@ import {
   verifyDocument,
 } from '@dsmatrix/protocol'
 import { createApp } from '../apps/server/src/app.ts'
-import { runAutomationRetention } from '../apps/server/src/artifacts.ts'
+import { putArtifactBlobFromBuffer, runAutomationRetention } from '../apps/server/src/artifacts.ts'
 import { verifyAudit } from '../apps/server/src/audit.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
@@ -557,6 +557,20 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
       const shotFetch = await aliceVdV16.call('GET', `${API.approvals}/${encodeURIComponent(aprId)}/screenshot`)
       assert.equal(shotFetch.status, 200, 'preserved screenshot must remain downloadable after GC')
 
+      // Privacy boundary check for active human member approval (aprId): hidden from admins and excluded from pendingApprovals badge.
+      const adminListActive = await reqJson(base, 'GET', '/admin/api/approvals?status=pending', undefined, { cookie: adminCookie })
+      assert.equal(adminListActive.status, 200)
+      assert.equal(adminListActive.json.approvals.some((a) => a.id === aprId), false, 'active human member approval must be hidden from admin list')
+      const adminDetailActive = await reqJson(base, 'GET', `/admin/api/approvals/${encodeURIComponent(aprId)}`, undefined, { cookie: adminCookie })
+      assert.equal(adminDetailActive.status, 403, 'active human member approval detail must return 403 to admin')
+      const adminShotActive = await fetch(`${base}/admin/api/approvals/${encodeURIComponent(aprId)}/screenshot`, { headers: { cookie: adminCookie } })
+      assert.equal(adminShotActive.status, 403, 'active human member screenshot must return 403 to admin')
+      const adminDecideActive = await reqJson(base, 'POST', `/admin/api/approvals/${encodeURIComponent(aprId)}/decision`, { action: 'approve' }, { cookie: adminCookie })
+      assert.equal(adminDecideActive.status, 403, 'admin must not decide active human member approval')
+      const adminNavBefore = await reqJson(base, 'GET', '/admin/api/navigation', undefined, { cookie: adminCookie })
+      assert.equal(adminNavBefore.status, 200)
+      assert.equal(adminNavBefore.json.counts.pendingApprovals, 0, 'active human member approval must not inflate admin pendingApprovals badge')
+
       // Long-poll wakeup test + auditor 403 check.
       const auditorLogin = await reqJson(base, 'POST', '/admin/api/login/dev', { email: 'auditor@dsmatrix.example' })
       assert.equal(auditorLogin.status, 200)
@@ -1052,7 +1066,8 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
         'IM-triggered run completion must push result card back to bound IM chat',
       )
 
-      // 6. Three-admin boundaries (secadmin isolation) + Member offboard reassigns pending approval to NULL (admin pool), disables IM bindings, and allows sysadmin to decide!
+      // 6. Privacy isolation across roles (admin / sysadmin / secadmin / auditor) for human vs service tasks,
+      // plus member offboard reassigning pending approval to admin pool (cancel/deny only, no resume/screenshot).
       const sysRes = await reqJson(base, 'POST', '/admin/api/users', { name: 'SysAdmin', email: 'sysadmin@dsmatrix.example', role: 'sysadmin' }, { cookie: adminCookie })
       const secRes = await reqJson(base, 'POST', '/admin/api/users', { name: 'SecAdmin', email: 'secadmin@dsmatrix.example', role: 'secadmin' }, { cookie: adminCookie })
       assert.ok(sysRes.status === 200 || sysRes.status === 201)
@@ -1066,8 +1081,63 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
       const secCookie = secLogin.setCookie.map((c) => c.split(';')[0]).join('; ')
       const sysCookie = sysLogin.setCookie.map((c) => c.split(';')[0]).join('; ')
 
+      // Human personal TaskRun & artifact privacy for all admin roles.
+      const humanRunAdmin = await reqJson(base, 'GET', `/admin/api/runs/${encodeURIComponent(run1Id)}`, undefined, { cookie: adminCookie })
+      assert.equal(humanRunAdmin.status, 200)
+      assert.equal(humanRunAdmin.json.run.subjectAccountKind, 'human')
+      assert.equal(humanRunAdmin.json.run.contentPrivate, true)
+      assert.equal(humanRunAdmin.json.run.prompt, null, 'admin run detail must hide human member prompt')
+      assert.equal(humanRunAdmin.json.run.error_summary, null, 'admin run detail must hide human member error_summary')
+      assert.deepEqual(humanRunAdmin.json.events, [], 'admin run detail must hide human member events')
+      assert.deepEqual(humanRunAdmin.json.artifacts, [], 'admin run detail must hide human member artifact list')
+      assert.ok(humanRunAdmin.json.artifactCount >= 1, 'admin run detail should still report artifactCount metadata')
+      const adminHumanArt = await fetch(`${base}${API.artifacts}/${encodeURIComponent(artId)}`, { headers: { cookie: adminCookie } })
+      assert.equal(adminHumanArt.status, 403, 'admin must be blocked from downloading human member task artifact')
+      const adminHumanArtJson = await adminHumanArt.json()
+      assert.equal(adminHumanArtJson.error, 'member_content_private')
+
+      // Service-account approval, screenshot, run detail, and artifact checks.
+      const svcRunId = await runJobToTerminal(onFailJobId, 0)
+      const svcArtBlob = await putArtifactBlobFromBuffer(db, 'phase3-org', cfg.artifactsDir, Buffer.from('svc-report-ok', 'utf8'))
+      const svcArtId = 'art-svc-' + randomBytes(4).toString('hex')
+      await db.run(
+        `INSERT INTO task_run_artifacts (id, tenant_id, run_id, rel_path, sha256, size_bytes, mime_type, created_at)
+         VALUES ($1, 'phase3-org', $2, 'out/svc-report.txt', $3, $4, 'text/plain', $5)`,
+        [svcArtId, svcRunId, svcArtBlob.sha256, svcArtBlob.sizeBytes, Date.now()],
+      )
+      const svcRunAdmin = await reqJson(base, 'GET', `/admin/api/runs/${encodeURIComponent(svcRunId)}`, undefined, { cookie: adminCookie })
+      assert.equal(svcRunAdmin.status, 200)
+      assert.equal(svcRunAdmin.json.run.subjectAccountKind, 'service')
+      assert.equal(svcRunAdmin.json.run.contentPrivate, false)
+      assert.equal(svcRunAdmin.json.run.prompt, 'notify policy check')
+      assert.ok(svcRunAdmin.json.artifacts.some((a) => a.id === svcArtId))
+      const adminSvcArt = await fetch(`${base}${API.artifacts}/${encodeURIComponent(svcArtId)}`, { headers: { cookie: adminCookie } })
+      assert.equal(adminSvcArt.status, 200, 'admin must be able to download service-account task artifact')
+      const secSvcArt = await fetch(`${base}${API.artifacts}/${encodeURIComponent(svcArtId)}`, { headers: { cookie: secCookie } })
+      assert.equal(secSvcArt.status, 403, 'secadmin must remain blocked from downloading service-account task artifact')
+
+      const svcAprId = 'apr-svc-' + randomBytes(4).toString('hex')
+      await db.run(
+        `INSERT INTO approval_requests (
+           id, tenant_id, run_id, user_id, approver_user_id, device_id, runner_id, kind, tool_name,
+           reason, payload_json, screenshot_sha256, status, decision_json, decided_by, created_at, expires_at, decided_at
+         ) VALUES ($1, 'phase3-org', $2, $3, NULL, NULL, NULL, 'tool_approval', 'mcp__corp__deploy', 'Service account tool approval', '{}', $4, 'pending', NULL, NULL, $5, $6, NULL)`,
+        [svcAprId, svcRunId, svcAccRes.json.id, shotSha, Date.now(), Date.now() + 300_000],
+      )
+      const navWithSvcApr = await reqJson(base, 'GET', '/admin/api/navigation', undefined, { cookie: sysCookie })
+      assert.equal(navWithSvcApr.status, 200)
+      assert.ok(navWithSvcApr.json.counts.pendingApprovals >= 1, 'service-account pool approval must be counted in pendingApprovals')
+      const sysSvcShot = await fetch(`${base}/admin/api/approvals/${encodeURIComponent(svcAprId)}/screenshot`, { headers: { cookie: sysCookie } })
+      assert.equal(sysSvcShot.status, 200, 'sysadmin must be able to view service-account approval screenshot')
+      const secSvcShot = await fetch(`${base}/admin/api/approvals/${encodeURIComponent(svcAprId)}/screenshot`, { headers: { cookie: secCookie } })
+      assert.equal(secSvcShot.status, 403, 'secadmin must be blocked from viewing service-account approval screenshot')
+      const secDecideSvcTool = await reqJson(base, 'POST', `/admin/api/approvals/${encodeURIComponent(svcAprId)}/decision`, { action: 'approve', note: 'sec ok' }, { cookie: secCookie })
+      assert.equal(secDecideSvcTool.status, 200, 'secadmin must be able to decide service-account tool_approval')
+
       const secShot = await fetch(`${base}/admin/api/approvals/${encodeURIComponent(aprId)}/screenshot`, { headers: { cookie: secCookie } })
       assert.equal(secShot.status, 403, 'secadmin must be blocked from viewing member approval screenshot')
+      const sysShotHuman = await fetch(`${base}/admin/api/approvals/${encodeURIComponent(aprId)}/screenshot`, { headers: { cookie: sysCookie } })
+      assert.equal(sysShotHuman.status, 403, 'sysadmin must also be blocked from viewing human member approval screenshot')
       const freshTakeover = await aliceVdV16.call('POST', API.approvals, {
         deviceId: aliceVd.deviceId,
         kind: 'desktop_takeover',
@@ -1091,8 +1161,16 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
       assert.equal(afterOffboard?.approver_user_id, null, 'offboarding user must reassign pending approvals to admin pool (NULL)')
       const aliceImBindings = await db.all('SELECT enabled FROM im_channel_bindings WHERE tenant_id = $1 AND target_user_id = $2', ['phase3-org', aliceId])
       assert.ok(aliceImBindings.length > 0 && aliceImBindings.every((r) => Number(r.enabled) === 0), 'offboarding user must disable all their IM channel bindings')
+      const sysResumeOffboarded = await reqJson(base, 'POST', `/admin/api/approvals/${encodeURIComponent(physTakeover.json.id)}/decision`, { action: 'resume', note: 'should fail' }, { cookie: sysCookie })
+      assert.equal(sysResumeOffboarded.status, 403, 'sysadmin must not resume an offboarded human member takeover approval')
+      const sysVncOffboarded = await openRawWebSocket(
+        `${base}/v1/computer-nodes/${encodeURIComponent(aliceVd.deviceId)}/vnc?approvalId=${encodeURIComponent(freshTakeover.json.id)}`,
+        { Cookie: sysCookie },
+      )
+      assert.equal(sysVncOffboarded.status, 403, 'sysadmin must not open noVNC on an offboarded human member virtual desktop')
+      sysVncOffboarded.socket.destroy()
       const sysDecidePool = await reqJson(base, 'POST', `/admin/api/approvals/${encodeURIComponent(physTakeover.json.id)}/decision`, { action: 'cancel', note: 'offboard cleanup' }, { cookie: sysCookie })
-      assert.equal(sysDecidePool.status, 200, 'sysadmin must be able to decide admin-pool approval after user offboard')
+      assert.equal(sysDecidePool.status, 200, 'sysadmin must be able to cancel admin-pool approval after user offboard')
 
       // Verify full hash-chain audit integrity & Phase 3 audit actions.
       const chain = await verifyAudit(db, 'phase3-org')

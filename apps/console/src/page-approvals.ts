@@ -318,7 +318,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
                 h('summary', {}, t('原始脱敏参数')),
                 h('pre', { class: 'code approval-payload' }, JSON.stringify(payload, null, 2)))
               : null,
-            row.screenshotSha256 !== null && !isSecadmin
+            row.canViewScreenshot === true
               ? button(t('查看截图'), {
                 kind: 'small ghost',
                 onclick: (ev) => { void openScreenshotModal(row, ev.currentTarget as HTMLButtonElement) },
@@ -350,6 +350,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         className: 'right',
         cell: (row) => {
           if (row.status !== 'pending' || row.canDecide !== true) return '—'
+          const allowedSet = new Set(row.allowedActions ?? [])
           const controls: Array<HTMLElement> = []
           if (row.kind === 'desktop_takeover') {
             if (row.canOpenVnc === true && row.vncAvailable === true && row.deviceId !== null) {
@@ -360,34 +361,58 @@ export async function render(ctx: ConsoleContext): Promise<void> {
                 rel: 'noopener noreferrer',
               }, t('限时 noVNC 接管')))
             }
-            controls.push(button(t('恢复执行'), {
-              kind: 'small',
-              onclick: (ev) => { void submitDecision(row, 'resume', ev.currentTarget as HTMLButtonElement) },
-            }))
-            controls.push(button(t('终止'), {
-              kind: 'small danger-outline',
-              onclick: (ev) => { void submitDecision(row, 'cancel', ev.currentTarget as HTMLButtonElement) },
-            }))
+            if (allowedSet.has('resume')) {
+              controls.push(button(t('恢复执行'), {
+                kind: 'small',
+                onclick: (ev) => { void submitDecision(row, 'resume', ev.currentTarget as HTMLButtonElement) },
+              }))
+            }
+            if (allowedSet.has('cancel')) {
+              controls.push(button(t('终止'), {
+                kind: 'small danger-outline',
+                onclick: (ev) => { void submitDecision(row, 'cancel', ev.currentTarget as HTMLButtonElement) },
+              }))
+            }
           } else if (row.kind === 'user_question') {
-            controls.push(button(t('回复'), {
-              kind: 'small',
-              onclick: (ev) => { void submitDecision(row, 'answer', ev.currentTarget as HTMLButtonElement) },
-            }))
-            controls.push(button(t('拒绝'), {
-              kind: 'small danger-outline',
-              onclick: (ev) => { void submitDecision(row, 'deny', ev.currentTarget as HTMLButtonElement) },
-            }))
+            if (allowedSet.has('answer')) {
+              controls.push(button(t('回复'), {
+                kind: 'small',
+                onclick: (ev) => { void submitDecision(row, 'answer', ev.currentTarget as HTMLButtonElement) },
+              }))
+            }
+            if (allowedSet.has('deny')) {
+              controls.push(button(t('拒绝'), {
+                kind: 'small danger-outline',
+                onclick: (ev) => { void submitDecision(row, 'deny', ev.currentTarget as HTMLButtonElement) },
+              }))
+            }
+            if (allowedSet.has('cancel') && !allowedSet.has('deny')) {
+              controls.push(button(t('终止'), {
+                kind: 'small danger-outline',
+                onclick: (ev) => { void submitDecision(row, 'cancel', ev.currentTarget as HTMLButtonElement) },
+              }))
+            }
           } else {
-            controls.push(button(t('批准'), {
-              kind: 'small',
-              onclick: (ev) => { void submitDecision(row, 'approve', ev.currentTarget as HTMLButtonElement) },
-            }))
-            controls.push(button(t('拒绝'), {
-              kind: 'small danger-outline',
-              onclick: (ev) => { void submitDecision(row, 'deny', ev.currentTarget as HTMLButtonElement) },
-            }))
+            if (allowedSet.has('approve')) {
+              controls.push(button(t('批准'), {
+                kind: 'small',
+                onclick: (ev) => { void submitDecision(row, 'approve', ev.currentTarget as HTMLButtonElement) },
+              }))
+            }
+            if (allowedSet.has('deny')) {
+              controls.push(button(t('拒绝'), {
+                kind: 'small danger-outline',
+                onclick: (ev) => { void submitDecision(row, 'deny', ev.currentTarget as HTMLButtonElement) },
+              }))
+            }
+            if (allowedSet.has('cancel') && !allowedSet.has('deny')) {
+              controls.push(button(t('终止'), {
+                kind: 'small danger-outline',
+                onclick: (ev) => { void submitDecision(row, 'cancel', ev.currentTarget as HTMLButtonElement) },
+              }))
+            }
           }
-          return h('div', { class: 'row-actions' }, controls)
+          return controls.length > 0 ? h('div', { class: 'row-actions' }, controls) : '—'
         },
       },
     ],
@@ -413,6 +438,11 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       actions: [button(t('刷新'), { iconName: 'refresh', onclick: () => { void ctx.refresh() } })],
     }),
     roleBanner,
-    panel({ title: t('审批列表'), body: [toolbar, approvalsTable], flush: true }),
+    panel({
+      title: t('审批列表'),
+      description: t('仅展示企业服务账号自动化审批、本人作为审批人的请求，以及成员离职后转入的公共待审池；在职员工的个人任务审批由本人在工作台处理。'),
+      body: [toolbar, approvalsTable],
+      flush: true,
+    }),
   ].filter(Boolean))
 }

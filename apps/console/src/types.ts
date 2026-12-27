@@ -395,6 +395,7 @@ export interface ScheduledJobRecord {
   archive_kb_prefix: string | null
   target_device_id?: string | null
   notify_policy?: 'on_failure' | 'always'
+  promptPrivate?: boolean
   enabled: boolean
   next_run_at: number | null
   last_run_at: number | null
@@ -437,6 +438,8 @@ export interface TaskRunRecord {
   triggered_by: string | null
   user_id: string
   userName?: string
+  subjectAccountKind?: 'human' | 'service'
+  contentPrivate?: boolean
   runner_id: string | null
   runnerName?: string | null
   device_id?: string | null
@@ -495,6 +498,7 @@ export interface ConsoleApprovalRecord {
   runId: string | null
   userId: string
   userName?: string | null
+  subjectAccountKind?: 'human' | 'service'
   approverUserId: string | null
   approverName?: string | null
   deviceId: string | null
@@ -513,6 +517,8 @@ export interface ConsoleApprovalRecord {
   vncAvailable?: boolean
   canDecide?: boolean
   canOpenVnc?: boolean
+  canViewScreenshot?: boolean
+  allowedActions?: Array<'approve' | 'deny' | 'answer' | 'resume' | 'cancel'>
 }
 
 export interface ConsoleImBindingRecord {
@@ -537,5 +543,6 @@ export interface TaskRunDetailResponse {
   run: TaskRunRecord
   events: TaskRunEventRecord[]
   artifacts: TaskRunArtifactRecord[]
+  artifactCount?: number
   approvals?: ConsoleApprovalRecord[]
 }

@@ -158,16 +158,34 @@ describe('console full-route browser smoke (24 page modules)', () => {
            status, created_at, last_seen_at, device_kind, remote_dispatch_enabled
          ) VALUES
            ($1, $2, $3, 'pk-vd', 'linux', 'x64', '2.4.0', 'cloud-vd-01', 'active', $4, $4, 'web_managed', 1),
-           ($5, $2, $3, 'pk-phys', 'darwin', 'arm64', '2.4.0', 'macbook-pro-01', 'active', $4, $4, 'desktop', 1)`,
-        ['dev-vd-demo-01', 'dsmatrix-demo', memberId, nowMs, 'dev-phys-demo-01'],
+           ($5, $2, $3, 'pk-phys', 'darwin', 'arm64', '2.4.0', 'macbook-pro-01', 'active', $4, $4, 'desktop', 1),
+           ($6, $2, $7, 'pk-svc-vd', 'linux', 'x64', '2.4.0', 'svc-cloud-vd-01', 'active', $4, $4, 'web_managed', 1)`,
+        ['dev-vd-demo-01', 'dsmatrix-demo', memberId, nowMs, 'dev-phys-demo-01', 'dev-svc-vd-01', svcId],
       )
       await db.run(
         `INSERT INTO web_workspaces (
            id, tenant_id, user_id, device_id, workspace_kind, vnc_internal_endpoint, status, volume_ref,
            disk_quota_bytes, memory_limit_bytes, internal_endpoint,
            last_active_at, started_at, stopped_at, updated_at
-         ) VALUES ($1, $2, $3, $4, 'virtual_desktop', 'http://127.0.0.1:6080', 'running', $5, 5368709120, 2147483648, 'http://127.0.0.1:18080', $6, $6, NULL, $6)`,
-        ['ws-demo-01', 'dsmatrix-demo', memberId, 'dev-vd-demo-01', 'dsm-ws-demo-01', nowMs - 60_000],
+         ) VALUES
+           ($1, $2, $3, $4, 'virtual_desktop', 'http://127.0.0.1:6080', 'running', $5, 5368709120, 2147483648, 'http://127.0.0.1:18080', $6, $6, NULL, $6),
+           ($7, $2, $8, $9, 'virtual_desktop', 'http://127.0.0.1:6081', 'running', $10, 5368709120, 2147483648, 'http://127.0.0.1:18081', $6, $6, NULL, $6)`,
+        ['ws-demo-01', 'dsmatrix-demo', memberId, 'dev-vd-demo-01', 'dsm-ws-demo-01', nowMs - 60_000, 'ws-svc-vd-01', svcId, 'dev-svc-vd-01', 'dsm-ws-svc-vd-01'],
+      )
+      const humanRunId = 'run-human-demo-01'
+      await db.run(
+        `INSERT INTO task_runs (
+           id, tenant_id, job_id, trigger_kind, triggered_by, user_id, runner_id, device_id,
+           required_labels_json, allowed_models_json, allowed_mcp_ids_json, allowed_skill_ids_json, allowed_kb_space_ids_json,
+           kb_preload_files, security_profile, prompt, status, attempt, max_attempts, timed_out, cancelled, queued_at,
+           input_tokens, cache_read_tokens, output_tokens, cost_micros, mcp_calls, denial_count
+         ) VALUES (
+           $1, $2, NULL, 'manual', $3, $3, NULL, 'dev-vd-demo-01',
+           '[]', '[]', '[]', '[]', '[]',
+           0, 'strict', '机密个人任务提示词', 'running', 1, 1, 0, 0, $4,
+           120, 0, 40, 0, 0, 0
+         )`,
+        [humanRunId, 'dsmatrix-demo', memberId, nowMs - 30_000],
       )
       // Verify schedule targetDeviceId round-trip persistence via admin API.
       const schedTargetRes = await apiJson(base, adminCookie, 'POST', '/admin/api/schedules', {
@@ -197,9 +215,10 @@ describe('console full-route browser smoke (24 page modules)', () => {
            id, tenant_id, run_id, user_id, approver_user_id, device_id, runner_id, kind, tool_name,
            reason, payload_json, screenshot_sha256, status, created_at, expires_at
          ) VALUES
-           ($1, $2, $3, $4, $4, $5, NULL, 'desktop_takeover', 'request_human_takeover', '云端虚拟桌面验证码接管', '{}', NULL, 'pending', $6, $7),
-           ($8, $2, $3, $4, $4, $9, NULL, 'desktop_takeover', 'request_human_takeover', '物理桌面本地验证接管', '{}', NULL, 'pending', $6, $7)`,
-        ['apr-vd-demo-01', 'dsmatrix-demo', seededRunId, memberId, 'dev-vd-demo-01', nowMs, nowMs + 300_000, 'apr-phys-demo-01', 'dev-phys-demo-01'],
+           ($1, $2, $3, $4, NULL, $5, NULL, 'desktop_takeover', 'request_human_takeover', '云端虚拟桌面验证码接管', '{}', NULL, 'pending', $6, $7),
+           ($8, $2, $3, $4, NULL, $9, NULL, 'desktop_takeover', 'request_human_takeover', '物理桌面本地验证接管', '{}', NULL, 'pending', $6, $7),
+           ($10, $2, $11, $12, $12, 'dev-vd-demo-01', NULL, 'tool_approval', 'mcp__personal__mail', '员工个人隐私审批测试', '{}', NULL, 'pending', $6, $7)`,
+        ['apr-vd-demo-01', 'dsmatrix-demo', seededRunId, svcId, 'dev-svc-vd-01', nowMs, nowMs + 300_000, 'apr-phys-demo-01', 'dev-phys-demo-01', 'apr-human-private-01', humanRunId, memberId],
       )
       await db.run(
         `INSERT INTO im_channel_bindings (
@@ -436,12 +455,22 @@ describe('console full-route browser smoke (24 page modules)', () => {
         const pendingText = await pendingRow.innerText()
         assert.ok(pendingText.includes('李明'), 'personal_synced schedule must display human owner name')
         assert.ok(pendingText.includes('待端侧停用'), 'admin_disable_requested must display 待端侧停用 badge')
+        const schedApi = await apiJson(base, adminCookie, 'GET', '/admin/api/schedules')
+        assert.equal(schedApi.status, 200)
+        const syncedItem = schedApi.json.find((j) => j.id === 'sch-pers-active')
+        assert.equal(syncedItem?.prompt, '', 'personal_synced schedule prompt must be redacted from admin API')
+        assert.equal(syncedItem?.promptPrivate, true, 'personal_synced schedule must set promptPrivate=true')
       })
       await navigateAndVerify('#/runs', '运行记录', async () => {
         await page.getByText(seededRunId, { exact: true }).waitFor()
       })
       await navigateAndVerify(`#/runs/${seededRunId}`, seededRunId, async () => {
         await page.getByText('运行摘要', { exact: true }).waitFor()
+      })
+      await navigateAndVerify(`#/runs/${humanRunId}`, humanRunId, async () => {
+        const detailText = await page.locator('main').innerText()
+        assert.ok(detailText.includes('内容已按隐私策略隐藏'), 'human personal run detail must render privacy placeholder')
+        assert.equal(detailText.includes('机密个人任务提示词'), false, 'human personal run prompt must never appear in console')
       })
       await navigateAndVerify('#/workspaces', '托管工作区', async () => {
         const wsRow = page.locator('tbody tr', { hasText: '李明' })
@@ -459,13 +488,14 @@ describe('console full-route browser smoke (24 page modules)', () => {
       })
       await navigateAndVerify('#/approvals', '审批与接管', async () => {
         const navBadge = await page.locator('aside.sidebar nav.nav a[href="#/approvals"]').innerText()
-        assert.ok(navBadge.includes('2'), `sidebar approvals link must show pendingApprovals count badge (2), got: ${navBadge}`)
+        assert.ok(navBadge.includes('2'), `sidebar approvals link must show pendingApprovals count badge (2), excluding human private approval, got: ${navBadge}`)
         const vdRow = page.locator('tbody tr', { hasText: '云端虚拟桌面验证码接管' })
         await vdRow.waitFor()
-        assert.equal(await vdRow.locator('a[href*="/v1/computer-nodes/dev-vd-demo-01/vnc"]').count(), 1, 'virtual desktop takeover must show noVNC link for admin')
+        assert.equal(await vdRow.locator('a[href*="/v1/computer-nodes/dev-svc-vd-01/vnc"]').count(), 1, 'service virtual desktop takeover must show noVNC link for admin')
         const physRow = page.locator('tbody tr', { hasText: '物理桌面本地验证接管' })
         await physRow.waitFor()
         assert.equal(await physRow.locator('a[href*="/vnc"]').count(), 0, 'physical desktop takeover must never show noVNC link')
+        assert.equal(await page.locator('tbody').innerText().then((txt) => txt.includes('员工个人隐私审批测试')), false, 'active human member private approval must not appear in admin table')
         // Verify clicking approval status filter pill updates hash and re-renders list.
         await page.locator('.filter-pills').getByRole('button', { name: '已批准', exact: true }).click()
         await page.getByText('暂无审批与接管记录', { exact: true }).waitFor()
@@ -567,10 +597,12 @@ describe('console full-route browser smoke (24 page modules)', () => {
         `console emitted unexpected console.error(s): ${consoleErrors.join('; ')}`,
       )
 
-      // Verify authenticated HTML5 noVNC takeover viewer page renders 200 text/html with zero CSP/page errors.
+      // Verify authenticated HTML5 noVNC takeover viewer page returns 200 for service-account pool approval and 403 for human member private approval.
       {
-        const vncResp = await page.goto(`${base}/v1/computer-nodes/dev-vd-demo-01/vnc?approvalId=apr-vd-demo-01`, { waitUntil: 'domcontentloaded' })
-        assert.equal(vncResp?.status(), 200, 'noVNC viewer page must return 200 OK for authorized admin')
+        const privateVncResp = await page.goto(`${base}/v1/computer-nodes/dev-vd-demo-01/vnc?approvalId=apr-human-private-01`, { waitUntil: 'domcontentloaded' })
+        assert.equal(privateVncResp?.status(), 403, 'noVNC viewer page must return 403 to admin for human member personal desktop')
+        const vncResp = await page.goto(`${base}/v1/computer-nodes/dev-svc-vd-01/vnc?approvalId=apr-vd-demo-01`, { waitUntil: 'domcontentloaded' })
+        assert.equal(vncResp?.status(), 200, 'noVNC viewer page must return 200 OK for authorized admin on service-account virtual desktop')
         assert.match(String(vncResp?.headers()['content-type'] ?? ''), /^text\/html/u)
         await page.locator('canvas#vnc-canvas').waitFor()
         assert.deepEqual(pageErrors, [], `noVNC viewer page emitted pageerror(s): ${pageErrors.map((e) => e.message).join('; ')}`)

@@ -3,7 +3,7 @@ import {
 } from './api.ts'
 import { t, tf } from './i18n.ts'
 import {
-  absolute, badge, busy, button, confirmAction, empty, h, pageHead, panel, readOnlyBanner, relative, segmentedControl, select, table, timestamp, toast,
+  absolute, badge, busy, button, callout, confirmAction, empty, h, pageHead, panel, readOnlyBanner, relative, segmentedControl, select, table, timestamp, toast,
 } from './ui.ts'
 import type {
   ConsoleApprovalRecord,
@@ -112,7 +112,12 @@ export async function renderList(ctx: ConsoleContext): Promise<void> {
           h('div', { class: 'cell-title' }, row.jobName ?? t('手动运行')),
           h('div', { class: 'cell-sub' }, triggerKindLabel(row.trigger_kind))),
       },
-      { label: t('执行身份'), cell: (row) => row.userName ?? row.user_id },
+      {
+        label: t('执行身份'),
+        cell: (row) => row.subjectAccountKind === 'human'
+          ? h('div', { class: 'title-line' }, row.userName ?? row.user_id, badge(t('个人任务'), 'plain'))
+          : (row.userName ?? row.user_id),
+      },
       { label: t('执行节点'), cell: (row) => row.deviceName ?? row.runnerName ?? row.device_id ?? row.target_device_id ?? '—' },
       { label: t('状态'), cell: (row) => formatRunStatusBadge(row) },
       { label: t('开始时间'), cell: (row) => row.started_at ? relative(row.started_at) : relative(row.queued_at) },
@@ -161,6 +166,7 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
   if (ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) return
 
   const { run, artifacts } = detail
+  const isPrivateMemberRun = run.contentPrivate === true
   const runApprovals = Array.isArray(detail.approvals) ? detail.approvals : []
   let currentEvents: TaskRunEventRecord[] = detail.events
   let channelFilter = 'all'
@@ -227,8 +233,10 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
       activeBtn?.focus()
     }
   }
-  drawFilter(false)
-  drawEvents()
+  if (!isPrivateMemberRun) {
+    drawFilter(false)
+    drawEvents()
+  }
 
   const downloadArtifact = async (art: TaskRunArtifactRecord, btn: HTMLButtonElement): Promise<void> => {
     const fileName = art.rel_path.split('/').at(-1) || art.id
@@ -268,7 +276,7 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
       h('dt', {}, t('退出码 / 信号')), h('dd', { class: 'mono' }, `${run.exit_code ?? '—'} / ${run.exit_signal ?? '—'}`),
       h('dt', {}, t('超时 / 取消')), h('dd', {}, `${run.timedOut ? t('是') : t('否')} / ${run.cancelled ? t('是') : t('否')}`),
       h('dt', {}, t('结束原因')), h('dd', { class: 'mono' }, run.final_reason ?? '—'),
-      h('dt', {}, t('错误摘要')), h('dd', {}, run.error_summary ?? '—')),
+      h('dt', {}, t('错误摘要')), h('dd', {}, isPrivateMemberRun ? t('按隐私策略隐藏') : (run.error_summary ?? '—'))),
   })
 
   const kpis = h('div', { class: 'kpis' },
@@ -321,10 +329,35 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
           : [],
       }),
       kpis,
+      isPrivateMemberRun
+        ? callout('info', t('该记录为员工个人任务：按隐私隔离策略，管理台仅展示状态、资源消耗与合规拦截元数据，任务指令、执行事件与交付产物仅对所属成员本人在个人工作台开放。'))
+        : null,
       summaryPanel,
       ...(runApprovals.length > 0 ? [panel({ title: t('关联审批与接管'), body: approvalsTable, flush: true })] : []),
-      panel({ title: t('交付产物'), body: artifactsTable, flush: true }),
-      panel({ title: t('运行事件'), actions: [filterHost], body: eventsHost, flush: true }),
-    ],
+      isPrivateMemberRun
+        ? panel({
+          title: t('交付产物'),
+          body: empty({
+            iconName: 'shield',
+            title: t('内容已按隐私策略隐藏'),
+            text: typeof detail.artifactCount === 'number' && detail.artifactCount > 0
+              ? tf('该个人任务共生成 {n} 个产物，仅所属成员本人可在工作台下载', { n: detail.artifactCount })
+              : t('员工个人任务的交付产物仅对所属成员本人开放'),
+          }),
+          flush: true,
+        })
+        : panel({ title: t('交付产物'), body: artifactsTable, flush: true }),
+      isPrivateMemberRun
+        ? panel({
+          title: t('运行事件'),
+          body: empty({
+            iconName: 'shield',
+            title: t('内容已按隐私策略隐藏'),
+            text: t('员工个人任务的执行日志与事件仅对所属成员本人开放'),
+          }),
+          flush: true,
+        })
+        : panel({ title: t('运行事件'), actions: [filterHost], body: eventsHost, flush: true }),
+    ].filter(Boolean),
   )
 }

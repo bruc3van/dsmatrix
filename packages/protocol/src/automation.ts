@@ -326,6 +326,7 @@ export interface ApprovalRequestRecord {
   runId: string | null
   userId: string
   userName?: string
+  subjectAccountKind?: 'human' | 'service'
   approverUserId: string | null
   approverName?: string | null
   deviceId: string | null
@@ -344,6 +345,8 @@ export interface ApprovalRequestRecord {
   vncPath?: string | null
   canDecide?: boolean
   canOpenVnc?: boolean
+  canViewScreenshot?: boolean
+  allowedActions?: Array<DecideApprovalRequestInput['action']>
   createdAt: string
   expiresAt: string
   decidedAt: string | null

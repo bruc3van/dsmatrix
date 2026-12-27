@@ -198,7 +198,8 @@ flowchart TB
    - 对齐 `apps/server/src/app.ts` 的 `AdminCapabilities`：
      - **系统管理员（`canManageSystem`）**：管理服务账号创建/移交、Runner 节点与注册令牌、组织级 `scheduled_jobs` 配置、托管 Web 工作区运维与常规运行触发；
      - **安全管理员（`canManageSecurity`）**：配置任务安全档位基线、高危工具审批策略、紧急吊销异常 Runner 节点、强制中止违规 `TaskRun`，并在安全中心（校验 `canManageSecurity || canViewAudit`）查阅高危运行、越界拦截与接管安全告警；
-     - **运行与审批只读视图 vs 审计专用权限**：`/admin/api/runs/*` 与 `/admin/api/approvals` 的列表及详情只读 GET 接口采用 `requireFullRead`（同时放行 `sysadmin` 排障、`secadmin` 研判、`auditor` 监督与常规 `admin`）；全量哈希链审计查询与审计包导出限定于 `canViewAudit`，且 `auditor` 角色禁止创建/触发任务、提交审批决策或接入实时 noVNC 控制台。
+     - **成员个人任务与企业服务账号任务隐私边界**：管理台 `/admin/api/approvals` 列表、详情及 `counts.pendingApprovals` 仅展示所属主体为 `account_kind = 'service'` 的自动化审批单、本人作为审批人的请求，以及成员离职后 `approver_user_id IS NULL` 的公共待审池；在职员工个人任务（`account_kind = 'human'`）审批单对其他管理员隐藏且不可代审，员工离职后转入公共待审池的审批单仅允许 `canManageSystem` 管理员执行 `cancel`/`deny`（禁止代签 `approve`/`resume`/`answer`），个人桌面截屏与个人虚拟桌面 noVNC 对其他管理员始终拒绝。管理台 `/admin/api/runs` 与 `/admin/api/runs/:id` 对员工个人任务仅返回治理元数据（状态、耗时、Token、拦截数与强停控制），隐藏 `prompt`、`error_summary`、`events` 与 `artifacts` 明细；`GET /v1/artifacts/:id` 仅放行个人任务所属成员本人或服务账号任务管理员（`secadmin` 仍受隔离）；`/admin/api/schedules` 对 `source_kind = 'personal_synced'` 隐藏 `prompt` 正文并返回 `promptPrivate: true`。
+     - **审计专用权限边界**：全量哈希链审计查询与审计包导出限定于 `canViewAudit`，`auditor` 角色禁止创建/触发任务、提交审批决策或接入实时 noVNC 控制台。
    - 自然人责任人停用（在共用 `offboard(userId)` 中统一覆盖管理台手动停用与通讯录同步 `onDisabled` 两条入口）前若未预先移交名下服务账号，服务端自动暂停关联服务账号与本人名下的全部 `scheduled_jobs`（`enabled = 0`），立即吊销其在途 `TaskRun` 的运行级密钥，将待决 `approval_requests.approver_user_id` 置为 `NULL` 转入 `canManageSystem` 管理员公共待审池，并记录高危安全告警事件。
 
 ### 3.2 部门隔离 Runner 池、双层交集权限收窄与网关双分支鉴权

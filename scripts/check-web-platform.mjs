@@ -1336,7 +1336,10 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
       const syncedActiveJob = jobsList.json.find((j) => j.external_schedule_id === 'pers-active-1')
       const syncedPausedJob = jobsList.json.find((j) => j.external_schedule_id === 'pers-paused-1')
       assert.ok(syncedActiveJob !== undefined && syncedActiveJob.source_kind === 'personal_synced' && syncedActiveJob.enabled === true)
+      assert.equal(syncedActiveJob.prompt, '', 'admin schedules API must redact personal_synced prompt text')
+      assert.equal(syncedActiveJob.promptPrivate, true, 'admin schedules API must flag personal_synced promptPrivate=true')
       assert.ok(syncedPausedJob !== undefined && syncedPausedJob.source_kind === 'personal_synced' && syncedPausedJob.enabled === false)
+      assert.equal(syncedPausedJob.prompt, '', 'admin schedules API must redact paused personal_synced prompt text')
 
       // Put Alice's workspace to sleep, verify scheduler maintenance wakes it for due active schedule.
       const sleepAdmin = await adminJson(base, adminCookie, 'POST', `/admin/api/workspaces/${encodeURIComponent(aliceWsId)}/sleep`, {})

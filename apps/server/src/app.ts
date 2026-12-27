@@ -2752,7 +2752,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         ? count("SELECT COUNT(*) AS n FROM skill_submissions WHERE tenant_id = $1 AND status = 'pending'")
         : Promise.resolve(0),
       isFull
-        ? db.get<{ n: number }>("SELECT COUNT(*) AS n FROM approval_requests WHERE tenant_id = $1 AND status = 'pending' AND expires_at > $2", [store.tenantId, Date.now()]).then((r) => Number(r?.n ?? 0))
+        ? approvalStore.countVisiblePendingApprovalsForAdmin(current.id)
         : Promise.resolve(0),
     ])
     sendJson(ctx.res, 200, { me: payload, counts: { members, devices, profiles, kbPendingSubmissions, skillPendingSubmissions, pendingApprovals } })
@@ -3413,7 +3413,8 @@ export async function createApp(options: AppOptions): Promise<App> {
       throw new HttpError(403, 'forbidden', 'no active takeover approval for this virtual desktop')
     }
     const runTriggeredBy = approval.run_id !== null ? (await automationStore.getRun(approval.run_id))?.triggered_by ?? null : null
-    if (!approvalStore.canAccessTakeoverVnc(approval, runTriggeredBy, actor)) {
+    const subjectAccountKind = await approvalStore.getSubjectAccountKind(approval.user_id)
+    if (!approvalStore.canAccessTakeoverVnc(approval, subjectAccountKind, runTriggeredBy, actor)) {
       throw new HttpError(403, 'forbidden', 'not authorized to open takeover VNC')
     }
     const devRow = await db.get<{ hostname: string | null }>(
@@ -3421,7 +3422,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       [store.tenantId, workspace.device_id],
     )
     const lang = pageLanguage(ctx.req.headers['accept-language'], ctx.url.searchParams.get('lang') ?? cookies(ctx.req)[LANG_COOKIE])
-    const canDecide = approvalStore.canDecideApproval(approval, actor, 'resume')
+    const canDecide = approvalStore.canDecideApproval(approval, subjectAccountKind, actor, 'resume')
     const decisionEndpoint = isConsoleAuth
       ? `/admin/api/approvals/${encodeURIComponent(approval.id)}/decision`
       : `/v1/approvals/${encodeURIComponent(approval.id)}/decision`
@@ -3876,7 +3877,8 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
     const actor = await resolvePersonApprovalActor(person)
     const runTriggeredBy = row.run_id !== null ? (await automationStore.getRun(row.run_id))?.triggered_by ?? null : null
-    if (!approvalStore.canAccessTakeoverVnc(row, runTriggeredBy, actor)) {
+    const subjectAccountKind = await approvalStore.getSubjectAccountKind(row.user_id)
+    if (!approvalStore.canAccessTakeoverVnc(row, subjectAccountKind, runTriggeredBy, actor)) {
       throw new HttpError(403, 'forbidden')
     }
     const now = Date.now()
@@ -8656,10 +8658,15 @@ export async function createApp(options: AppOptions): Promise<App> {
       [store.tenantId, id],
     )
     if (art === undefined) throw new HttpError(404, 'artifact_not_found')
+    const run = await automationStore.getRun(art.run_id)
     if (checkMemberOwnerId !== undefined) {
-      const run = await automationStore.getRun(art.run_id)
       if (run === undefined || (run.user_id !== checkMemberOwnerId && run.triggered_by !== checkMemberOwnerId)) {
         throw new HttpError(403, 'forbidden')
+      }
+    } else if (actorType === 'admin') {
+      const runOwner = run !== undefined ? await store.user(run.user_id) : undefined
+      if (run === undefined || (runOwner?.account_kind !== 'service' && run.user_id !== actorId && run.triggered_by !== actorId)) {
+        throw new HttpError(403, 'member_content_private', 'member task artifacts are private to the owning member')
       }
     }
     const opened = await openArtifactStream(db, store.tenantId, config.artifactsDir, art.sha256)
@@ -8764,18 +8771,23 @@ export async function createApp(options: AppOptions): Promise<App> {
     const owners = ownerIds.length > 0 ? await store.usersByIds(ownerIds) : []
     const ownerById = new Map(owners.map(u => [u.id, u]))
     const spaceById = new Map(spaces.map(s => [s.id, s]))
-    sendJson(ctx.res, 200, jobs.map(j => ({
-      ...j,
-      ownerName: ownerById.get(j.owner_user_id)?.name ?? j.owner_user_id,
-      archiveKbSpaceName: j.archive_kb_space_id !== null ? spaceById.get(j.archive_kb_space_id)?.name ?? null : null,
-      runnerLabels: JSON.parse(j.runner_labels_json) as string[],
-      allowedModels: j.allowed_models_json !== null ? JSON.parse(j.allowed_models_json) as string[] : null,
-      allowedMcpIds: JSON.parse(j.allowed_mcp_ids_json) as string[],
-      allowedSkillIds: j.allowed_skill_ids_json !== null ? JSON.parse(j.allowed_skill_ids_json) as string[] : null,
-      allowedKbSpaceIds: JSON.parse(j.allowed_kb_space_ids_json) as string[],
-      kbPreloadFiles: j.kb_preload_files === 1,
-      enabled: j.enabled === 1,
-    })))
+    sendJson(ctx.res, 200, jobs.map(j => {
+      const isPersonal = j.source_kind === 'personal_synced'
+      return {
+        ...j,
+        prompt: isPersonal ? '' : j.prompt,
+        promptPrivate: isPersonal,
+        ownerName: ownerById.get(j.owner_user_id)?.name ?? j.owner_user_id,
+        archiveKbSpaceName: j.archive_kb_space_id !== null ? spaceById.get(j.archive_kb_space_id)?.name ?? null : null,
+        runnerLabels: JSON.parse(j.runner_labels_json) as string[],
+        allowedModels: j.allowed_models_json !== null ? JSON.parse(j.allowed_models_json) as string[] : null,
+        allowedMcpIds: JSON.parse(j.allowed_mcp_ids_json) as string[],
+        allowedSkillIds: j.allowed_skill_ids_json !== null ? JSON.parse(j.allowed_skill_ids_json) as string[] : null,
+        allowedKbSpaceIds: JSON.parse(j.allowed_kb_space_ids_json) as string[],
+        kbPreloadFiles: j.kb_preload_files === 1,
+        enabled: j.enabled === 1,
+      }
+    }))
   })
 
   router.post('/admin/api/schedules', async (ctx) => {
@@ -8970,41 +8982,95 @@ export async function createApp(options: AppOptions): Promise<App> {
     const jobById = new Map(jobs.map(j => [j.id, j.name]))
     const runnerById = new Map(runners.map(r => [r.id, r.name]))
     const userById = new Map(accounts.map(u => [u.id, u.name]))
+    const accountKindById = new Map(accounts.map(u => [u.id, u.account_kind === 'service' ? 'service' as const : 'human' as const]))
     const deviceById = new Map(deviceRows.map(d => [d.id, d.hostname ?? d.id]))
-    sendJson(ctx.res, 200, runs.map(r => ({
-      ...r,
-      gateway_key_sealed: undefined,
-      gateway_key_hash: undefined,
-      lease_token: undefined,
-      jobName: r.job_id !== null ? jobById.get(r.job_id) ?? r.job_id : null,
-      runnerName: r.runner_id !== null ? runnerById.get(r.runner_id) ?? r.runner_id : null,
-      deviceName: r.device_id !== null ? deviceById.get(r.device_id) ?? r.device_id : null,
-      userName: userById.get(r.user_id) ?? r.user_id,
-      timedOut: r.timed_out === 1,
-      cancelled: r.cancelled === 1,
-      kbPreloadFiles: r.kb_preload_files === 1,
-    })))
+    sendJson(ctx.res, 200, runs.map(r => {
+      const subjectAccountKind = accountKindById.get(r.user_id) ?? 'human'
+      const contentPrivate = subjectAccountKind !== 'service'
+      return {
+        ...r,
+        prompt: contentPrivate ? null : r.prompt,
+        error_summary: contentPrivate ? null : r.error_summary,
+        subjectAccountKind,
+        contentPrivate,
+        gateway_key_sealed: undefined,
+        gateway_key_hash: undefined,
+        lease_token: undefined,
+        jobName: r.job_id !== null ? jobById.get(r.job_id) ?? r.job_id : null,
+        runnerName: r.runner_id !== null ? runnerById.get(r.runner_id) ?? r.runner_id : null,
+        deviceName: r.device_id !== null ? deviceById.get(r.device_id) ?? r.device_id : null,
+        userName: userById.get(r.user_id) ?? r.user_id,
+        timedOut: r.timed_out === 1,
+        cancelled: r.cancelled === 1,
+        kbPreloadFiles: r.kb_preload_files === 1,
+      }
+    }))
   })
 
   router.get('/admin/api/runs/:id', async (ctx) => {
-    await requireFullRead(ctx)
+    const { me, caps } = await requireConsoleSession(ctx)
+    if (caps.consoleScope !== 'full') throw new HttpError(403, 'kb_manager_scope_only')
     const id = ctx.params['id'] ?? ''
     const run = await automationStore.getRun(id)
     if (run === undefined) throw new HttpError(404, 'run_not_found')
-    const [events, artifacts, user, job, runner, devRow, approvals] = await Promise.all([
-      automationStore.listRunEvents(id, { channel: ctx.url.searchParams.get('channel') ?? undefined }),
-      automationStore.listRunArtifacts(id),
+    const actor: ApprovalActor = {
+      userId: me.id,
+      isAdmin: true,
+      isAuditor: me.role === 'auditor',
+      canManageSystem: caps.canManageSystem,
+      canManageSecurity: caps.canManageSecurity,
+    }
+    const [user, job, runner, devRow] = await Promise.all([
       store.user(run.user_id),
       run.job_id !== null ? automationStore.getJob(run.job_id) : Promise.resolve(undefined),
       run.runner_id !== null ? automationStore.getRunner(run.runner_id) : Promise.resolve(undefined),
       run.device_id !== null
         ? db.get<{ hostname: string | null }>('SELECT hostname FROM devices WHERE tenant_id = $1 AND id = $2', [store.tenantId, run.device_id])
         : Promise.resolve(undefined),
-      approvalStore.listApprovals({ runId: id, limit: 50 }),
     ])
+    const subjectAccountKind: 'human' | 'service' = user?.account_kind === 'service' ? 'service' : 'human'
+    const isPrivateMemberRun = subjectAccountKind !== 'service'
+    if (isPrivateMemberRun) {
+      const [artifactCountRow, rawApprovals] = await Promise.all([
+        db.get<{ n: number }>('SELECT COUNT(*) AS n FROM task_run_artifacts WHERE tenant_id = $1 AND run_id = $2', [store.tenantId, id]),
+        approvalStore.listApprovals({ runId: id, adminScopeForUserId: me.id, limit: 50 }),
+      ])
+      const approvals = await approvalStore.attachActorCapabilities(rawApprovals, actor)
+      sendJson(ctx.res, 200, {
+        run: {
+          ...run,
+          prompt: null,
+          error_summary: null,
+          subjectAccountKind,
+          contentPrivate: true,
+          gateway_key_sealed: undefined,
+          gateway_key_hash: undefined,
+          lease_token: undefined,
+          userName: user?.name ?? run.user_id,
+          jobName: job?.name ?? null,
+          runnerName: runner?.name ?? null,
+          deviceName: run.device_id !== null ? (devRow?.hostname ?? run.device_id) : null,
+          timedOut: run.timed_out === 1,
+          cancelled: run.cancelled === 1,
+        },
+        events: [],
+        artifacts: [],
+        artifactCount: Number(artifactCountRow?.n ?? 0),
+        approvals,
+      })
+      return
+    }
+    const [events, artifacts, rawApprovals] = await Promise.all([
+      automationStore.listRunEvents(id, { channel: ctx.url.searchParams.get('channel') ?? undefined }),
+      automationStore.listRunArtifacts(id),
+      approvalStore.listApprovals({ runId: id, adminScopeForUserId: me.id, limit: 50 }),
+    ])
+    const approvals = await approvalStore.attachActorCapabilities(rawApprovals, actor)
     sendJson(ctx.res, 200, {
       run: {
         ...run,
+        subjectAccountKind,
+        contentPrivate: false,
         gateway_key_sealed: undefined,
         gateway_key_hash: undefined,
         lease_token: undefined,
@@ -9026,6 +9092,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         sizeBytes: Number(a.size_bytes),
         downloadUrl: API.artifacts + '/' + encodeURIComponent(a.id),
       })),
+      artifactCount: artifacts.length,
       approvals,
     })
   })
@@ -9054,6 +9121,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       ? rawKind as ApprovalRequestKind
       : undefined
     const rawApprovals = await approvalStore.listApprovals({
+      adminScopeForUserId: me.id,
       ...(status !== undefined ? { status } : {}),
       ...(kind !== undefined ? { kind } : {}),
       limit: parseBoundedInt(ctx.url.searchParams.get('limit'), 100, 1, 200),
@@ -9070,18 +9138,46 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.get('/admin/api/approvals/:id', async (ctx) => {
-    await requireFullRead(ctx)
-    const item = await approvalStore.getApproval(ctx.params['id'] ?? '')
+    const { me, caps } = await requireConsoleSession(ctx)
+    if (caps.consoleScope !== 'full') throw new HttpError(403, 'kb_manager_scope_only')
+    const id = ctx.params['id'] ?? ''
+    const row = await approvalStore.getApprovalRow(id)
+    if (row === undefined) throw new HttpError(404, 'approval_not_found')
+    const actor: ApprovalActor = {
+      userId: me.id,
+      isAdmin: true,
+      isAuditor: me.role === 'auditor',
+      canManageSystem: caps.canManageSystem,
+      canManageSecurity: caps.canManageSecurity,
+    }
+    const subjectAccountKind = await approvalStore.getSubjectAccountKind(row.user_id)
+    if (!approvalStore.isApprovalVisibleToAdmin(row, subjectAccountKind, actor)) {
+      throw new HttpError(403, 'member_content_private', 'member task approvals are private to the owning member')
+    }
+    const item = await approvalStore.getApproval(id)
     if (item === undefined) throw new HttpError(404, 'approval_not_found')
-    sendJson(ctx.res, 200, item)
+    const [enriched] = await approvalStore.attachActorCapabilities([item], actor)
+    sendJson(ctx.res, 200, enriched)
   })
 
   router.get('/admin/api/approvals/:id/screenshot', async (ctx) => {
-    const me = await requireFullRead(ctx)
+    const { me, caps } = await requireConsoleSession(ctx)
+    if (caps.consoleScope !== 'full') throw new HttpError(403, 'kb_manager_scope_only')
     const row = await approvalStore.getApprovalRow(ctx.params['id'] ?? '')
     if (row === undefined) throw new HttpError(404, 'approval_not_found')
-    if (me.role === 'secadmin' && row.user_id !== me.id && row.approver_user_id !== me.id) {
-      throw new HttpError(403, 'kb_forbidden', 'security administrators cannot view member desktop screenshots')
+    const actor: ApprovalActor = {
+      userId: me.id,
+      isAdmin: true,
+      isAuditor: me.role === 'auditor',
+      canManageSystem: caps.canManageSystem,
+      canManageSecurity: caps.canManageSecurity,
+    }
+    const subjectAccountKind = await approvalStore.getSubjectAccountKind(row.user_id)
+    if (!approvalStore.canViewApprovalScreenshot(row, subjectAccountKind, actor)) {
+      if (subjectAccountKind === 'human') {
+        throw new HttpError(403, 'member_content_private', 'member desktop screenshots are private to the owning member')
+      }
+      throw new HttpError(403, 'kb_forbidden', 'security administrators cannot view desktop screenshots')
     }
     if (row.screenshot_sha256 === null) throw new HttpError(404, 'screenshot_not_found')
     const opened = await openArtifactStream(db, store.tenantId, config.artifactsDir, row.screenshot_sha256)

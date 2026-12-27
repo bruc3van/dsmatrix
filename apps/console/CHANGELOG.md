@@ -32,6 +32,7 @@
 ### 安全加固
 
 - **运行级双分支鉴权与产物 CAS 隔离**：模型与 MCP 网关按 `proxy_keys.run_id` 执行运行级模型/MCP 白名单硬拦截（含配额 `fallback` 越界阻断与 LiteLLM 虚拟密钥主动吊销）；`/v1/knowledge/*` 对 `kb-dsmatrix-run-` 子前缀令牌执行空间交集围栏；运行产物与审批截图独立存储于 `DSMATRIX_ARTIFACTS_DIR` 并受 1 小时 `last_referenced_at` 宽限期保护；`auditor` 角色禁止发起审批决策、取消任务或接入 noVNC。
+- **成员个人任务与企业服务账号任务隐私隔离**：按 `users.account_kind` 严格区分审批与数据可见范围。在职员工个人任务（`human`）的审批单、载荷与截图不再暴露给管理员或计入待审徽标（离职转入公共待审池后仅允许系统管理员执行终止或拒绝，禁止代签批准/恢复/回复）；管理台运行记录对员工个人任务仅展示状态、资源消耗与合规拦截元数据，隐藏 `prompt`、`error_summary`、运行事件与交付产物，产物下载接口 `/v1/artifacts/:id` 仅对所属成员本人开放；`/admin/api/schedules` 对 `personal_synced` 个人同步日程隐藏 `prompt` 正文。
 
 ### 升级兼容性说明
 
