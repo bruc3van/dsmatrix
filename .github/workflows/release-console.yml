@@ -137,18 +137,26 @@ jobs:
         run: pnpm run check:ci:postgres
 
   docker:
-    name: 构建并推送服务端镜像 / Build & push server Docker image
+    name: 构建并推送服务端镜像 (${{ matrix.arch }}) / Build & push server (${{ matrix.arch }})
     needs: validate
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-24.04
+          - arch: arm64
+            os: ubuntu-24.04-arm
     env:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ needs.validate.outputs.tag }}
       RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-      IS_PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+      TARGET_ARCH: ${{ matrix.arch }}
 
     steps:
       - name: 检出 tag / Checkout tag
@@ -163,17 +171,19 @@ jobs:
         with:
           node-version: 24
 
-      - name: 登录 GHCR / Login to GHCR
+      - name: 初始化 Buildx 并登录 GHCR / Setup Buildx and login to GHCR
         shell: bash
         run: |
           set -euo pipefail
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx create --name dsmatrix-builder --driver docker-container --use --bootstrap
 
-      - name: 构建并推送服务端与编排器 Docker 镜像 / Build and push server & orchestrator Docker images
+      - name: 构建、冒烟并推送服务端与编排器镜像 / Build, smoke-test, and push server & orchestrator images
         shell: bash
         run: |
           set -euo pipefail
           OWNER_LOWER="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          CACHE_REPO="ghcr.io/$OWNER_LOWER/dsmatrix-buildcache"
           push_with_retry() {
             local ref="$1"
             local attempt delay=3
@@ -191,34 +201,38 @@ jobs:
           }
 
           IMAGE="ghcr.io/$OWNER_LOWER/dsmatrix-server"
-          ARGS=(-f apps/server/Dockerfile -t "$IMAGE:$RELEASE_VERSION")
-          if [[ "$IS_PRERELEASE" != "true" ]]; then
-            ARGS+=(-t "$IMAGE:latest")
-          fi
-          docker build "${ARGS[@]}" .
-          node scripts/smoke-server-docker.mjs --image "$IMAGE:$RELEASE_VERSION"
-          push_with_retry "$IMAGE:$RELEASE_VERSION"
-          if [[ "$IS_PRERELEASE" != "true" ]]; then
-            push_with_retry "$IMAGE:latest"
-          fi
+          ARCH_REF="$IMAGE:$RELEASE_VERSION-$TARGET_ARCH"
+          docker buildx build \
+            --platform "linux/$TARGET_ARCH" \
+            --provenance=false \
+            --cache-from "type=registry,ref=$CACHE_REPO:server-$TARGET_ARCH" \
+            --cache-to "type=registry,ref=$CACHE_REPO:server-$TARGET_ARCH,mode=max,ignore-error=true" \
+            -f apps/server/Dockerfile \
+            -t "$ARCH_REF" \
+            --load \
+            .
+          node scripts/smoke-server-docker.mjs --image "$ARCH_REF"
+          push_with_retry "$ARCH_REF"
 
           ORCH_IMAGE="ghcr.io/$OWNER_LOWER/dsmatrix-orchestrator"
-          ORCH_ARGS=(-f deploy/Dockerfile.orchestrator -t "$ORCH_IMAGE:$RELEASE_VERSION")
-          if [[ "$IS_PRERELEASE" != "true" ]]; then
-            ORCH_ARGS+=(-t "$ORCH_IMAGE:latest")
-          fi
-          docker build "${ORCH_ARGS[@]}" .
-          node scripts/smoke-execution-docker.mjs --target orchestrator --image "$ORCH_IMAGE:$RELEASE_VERSION"
-          push_with_retry "$ORCH_IMAGE:$RELEASE_VERSION"
-          if [[ "$IS_PRERELEASE" != "true" ]]; then
-            push_with_retry "$ORCH_IMAGE:latest"
-          fi
+          ORCH_ARCH_REF="$ORCH_IMAGE:$RELEASE_VERSION-$TARGET_ARCH"
+          docker buildx build \
+            --platform "linux/$TARGET_ARCH" \
+            --provenance=false \
+            --cache-from "type=registry,ref=$CACHE_REPO:orchestrator-$TARGET_ARCH" \
+            --cache-to "type=registry,ref=$CACHE_REPO:orchestrator-$TARGET_ARCH,mode=max,ignore-error=true" \
+            -f deploy/Dockerfile.orchestrator \
+            -t "$ORCH_ARCH_REF" \
+            --load \
+            .
+          node scripts/smoke-execution-docker.mjs --target orchestrator --image "$ORCH_ARCH_REF"
+          push_with_retry "$ORCH_ARCH_REF"
 
   docker-execution:
-    name: 构建并推送执行面镜像 ${{ matrix.target }} / Build & push ${{ matrix.target }}
+    name: 构建并推送执行面镜像 ${{ matrix.target }} (${{ matrix.platform.arch }}) / Build & push ${{ matrix.target }} (${{ matrix.platform.arch }})
     needs: validate
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    runs-on: ${{ matrix.platform.os }}
+    timeout-minutes: 50
     permissions:
       contents: read
       packages: write
@@ -230,11 +244,17 @@ jobs:
           - web
           - virtual-desktop
           - browser-pool
+        platform:
+          - arch: amd64
+            os: ubuntu-24.04
+          - arch: arm64
+            os: ubuntu-24.04-arm
     env:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ needs.validate.outputs.tag }}
       RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-      IS_PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+      TARGET_NAME: ${{ matrix.target }}
+      TARGET_ARCH: ${{ matrix.platform.arch }}
     steps:
       - name: 检出 tag（含子模块） / Checkout tag with submodules
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -246,22 +266,34 @@ jobs:
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version: 24
-      - name: 登录 GHCR / Login to GHCR
+      - name: 释放 Runner 磁盘空间 / Reclaim runner disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+      - name: 初始化 Buildx 并登录 GHCR / Setup Buildx and login to GHCR
         shell: bash
         run: |
           set -euo pipefail
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx create --name dsmatrix-builder --driver docker-container --use --bootstrap
       - name: 构建、冒烟并推送镜像 / Build, smoke-test, and push image
         shell: bash
         run: |
           set -euo pipefail
           OWNER_LOWER="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
-          TARGET="${{ matrix.target }}"
-          IMAGE="ghcr.io/$OWNER_LOWER/dsmatrix-$TARGET"
-          ARGS=(-f "deploy/Dockerfile.$TARGET" -t "$IMAGE:$RELEASE_VERSION")
-          if [[ "$IS_PRERELEASE" != "true" ]]; then
-            ARGS+=(-t "$IMAGE:latest")
+          CACHE_REPO="ghcr.io/$OWNER_LOWER/dsmatrix-buildcache"
+          IMAGE="ghcr.io/$OWNER_LOWER/dsmatrix-$TARGET_NAME"
+          ARCH_REF="$IMAGE:$RELEASE_VERSION-$TARGET_ARCH"
+          CACHE_ARGS=(
+            --cache-from "type=registry,ref=$CACHE_REPO:$TARGET_NAME-$TARGET_ARCH"
+          )
+          if [[ "$TARGET_NAME" == "virtual-desktop" || "$TARGET_NAME" == "runner" ]]; then
+            CACHE_ARGS+=(--cache-from "type=registry,ref=$CACHE_REPO:web-$TARGET_ARCH")
           fi
+          CACHE_ARGS+=(--cache-to "type=registry,ref=$CACHE_REPO:$TARGET_NAME-$TARGET_ARCH,mode=max,ignore-error=true")
+
           push_with_retry() {
             local ref="$1"
             local attempt delay=3
@@ -277,19 +309,80 @@ jobs:
               delay=$((delay * 2))
             done
           }
-          docker build "${ARGS[@]}" .
-          node scripts/smoke-execution-docker.mjs --target "$TARGET" --image "$IMAGE:$RELEASE_VERSION"
-          push_with_retry "$IMAGE:$RELEASE_VERSION"
-          if [[ "$IS_PRERELEASE" != "true" ]]; then
-            push_with_retry "$IMAGE:latest"
-          fi
+
+          docker buildx build \
+            --platform "linux/$TARGET_ARCH" \
+            --provenance=false \
+            "${CACHE_ARGS[@]}" \
+            -f "deploy/Dockerfile.$TARGET_NAME" \
+            -t "$ARCH_REF" \
+            --load \
+            .
+          node scripts/smoke-execution-docker.mjs --target "$TARGET_NAME" --image "$ARCH_REF"
+          push_with_retry "$ARCH_REF"
+
+  merge-images:
+    name: 合并双架构镜像清单 / Merge multi-arch image manifests
+    needs:
+      - validate
+      - docker
+      - docker-execution
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+      IS_PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+    steps:
+      - name: 登录 GHCR / Login to GHCR
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: 合并 amd64 + arm64 多架构清单并校验 / Create and verify multi-arch manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          OWNER_LOWER="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          retry_cmd() {
+            local attempt delay=3
+            for attempt in 1 2 3 4 5; do
+              if "$@"; then
+                return 0
+              fi
+              if [[ "$attempt" -eq 5 ]]; then
+                return 1
+              fi
+              echo "command failed (attempt $attempt/5), retrying in ${delay}s: $*" >&2
+              sleep "$delay"
+              delay=$((delay * 2))
+            done
+          }
+
+          for name in server orchestrator runner web virtual-desktop browser-pool; do
+            IMAGE="ghcr.io/$OWNER_LOWER/dsmatrix-$name"
+            TAGS=(-t "$IMAGE:$RELEASE_VERSION")
+            if [[ "$IS_PRERELEASE" != "true" ]]; then
+              TAGS+=(-t "$IMAGE:latest")
+            fi
+            retry_cmd docker buildx imagetools create "${TAGS[@]}" \
+              "$IMAGE:$RELEASE_VERSION-amd64" \
+              "$IMAGE:$RELEASE_VERSION-arm64"
+            INSPECT="$(retry_cmd docker buildx imagetools inspect "$IMAGE:$RELEASE_VERSION")"
+            echo "$INSPECT"
+            grep -q "linux/amd64" <<< "$INSPECT"
+            grep -q "linux/arm64" <<< "$INSPECT"
+          done
 
   publish:
     name: 发布控制台 GitHub Release / Publish Console Release
     needs:
       - validate
-      - docker
-      - docker-execution
+      - merge-images
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

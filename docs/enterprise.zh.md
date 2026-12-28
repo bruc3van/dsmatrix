@@ -139,7 +139,7 @@ node scripts/org-key.mjs sign managed.json ./org-keys/organization-key.pem
 ```bash
 cd deploy
 cp .env.example .env
-docker compose up -d
+docker compose up -d --build
 ```
 
 `.env` 里至少要填：`DSMATRIX_PUBLIC_URL`（员工电脑访问服务端的地址）、`DSMATRIX_SERVER_SECRET`（32 位以上随机字符，用来加密存储的 Key，**务必备份**）、`POSTGRES_PASSWORD`，以及首次初始化用的 `DSMATRIX_BOOTSTRAP_TOKEN`（或预先配置一种登录方式）。
@@ -412,7 +412,7 @@ DSMatrix 不向后兼容旧版服务端环境变量、加密 salt、旧版客户
 5. **执行离线数据迁移并启动**：
    ```bash
    docker compose -f deploy/docker-compose.yml run --rm server node src/migrate-legacy.ts
-   docker compose -f deploy/docker-compose.yml up -d
+   docker compose -f deploy/docker-compose.yml up -d --build
    ```
    迁移脚本将在单个数据库事务内以新密钥重加密既有凭据与签名私钥、将预置索引与 `DSH_ORG_GATEWAY_KEY` 引用改写为新值、清除旧设备会话/设备网关 Key（若使用 `litellm`，输出待吊销的旧 Key 列表）、清理旧版安装包与旧运行时包，并在 SQLite 模式下将同目录 `dsh-server.sqlite` 自动重命名为 `dsmatrix-server.sqlite`。未执行迁移直接启动新版服务端时，若检测到旧库密文无法解密，服务端将报错退出并拒绝启动。
 6. **控制台重上传与分发**：管理员登录控制台，重新上传新版 DSMatrix 客户端安装包与运行时包，下载新的 `enrollment.json` 或获取新的加入地址与校验码分发给员工。

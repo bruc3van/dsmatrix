@@ -1,8 +1,15 @@
 # DSMatrix management server with PostgreSQL.
 #   cp .env.example .env               # then edit it
 #   cp litellm.env.example litellm.env # only with the litellm profile
-#   docker compose up -d                       # server + database
+#   docker compose up -d --build               # build from source (server + database)
 #   docker compose --profile litellm up -d     # also a LiteLLM gateway
+# Prebuilt multi-arch images (linux/amd64 + linux/arm64) from GHCR without building locally:
+#   Set DSMATRIX_IMAGE_PREFIX=ghcr.io/bruc3van/ and DSMATRIX_IMAGE_TAG=<version> in .env, then:
+#   docker compose --profile web --profile browser pull
+#   docker compose --profile web --profile browser up -d --no-build
+#   # Also pull on-demand workspace runtime images if using the web profile:
+#   docker pull ghcr.io/bruc3van/dsmatrix-web:<version>
+#   docker pull ghcr.io/bruc3van/dsmatrix-virtual-desktop:<version>
 # Put a TLS-terminating reverse proxy in front for anything beyond a trial.
 # Upgrading an existing legacy deployment: see docs/enterprise.zh.md for
 # COMPOSE_PROJECT_NAME, POSTGRES_USER, and POSTGRES_DB settings to reuse volumes.
@@ -11,6 +18,8 @@ name: dsmatrix
 services:
   server:
     container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-server
+    image: ${DSMATRIX_SERVER_IMAGE:-${DSMATRIX_IMAGE_PREFIX:-}dsmatrix-server:${DSMATRIX_IMAGE_TAG:-latest}}
+    pull_policy: ${DSMATRIX_PULL_POLICY:-missing}
     build:
       context: ..
       dockerfile: apps/server/Dockerfile
@@ -26,8 +35,8 @@ services:
       DSMATRIX_RUN_RETENTION_DAYS: ${DSMATRIX_RUN_RETENTION_DAYS:-90}
       DSMATRIX_ORCHESTRATOR_URL: ${DSMATRIX_ORCHESTRATOR_URL:-}
       DSMATRIX_ORCHESTRATOR_TOKEN: ${DSMATRIX_ORCHESTRATOR_TOKEN:-}
-      DSMATRIX_WEB_IMAGE: ${DSMATRIX_WEB_IMAGE:-dsmatrix-web:latest}
-      DSMATRIX_VIRTUAL_DESKTOP_IMAGE: ${DSMATRIX_VIRTUAL_DESKTOP_IMAGE:-dsmatrix-virtual-desktop:latest}
+      DSMATRIX_WEB_IMAGE: ${DSMATRIX_WEB_IMAGE:-${DSMATRIX_IMAGE_PREFIX:-}dsmatrix-web:${DSMATRIX_IMAGE_TAG:-latest}}
+      DSMATRIX_VIRTUAL_DESKTOP_IMAGE: ${DSMATRIX_VIRTUAL_DESKTOP_IMAGE:-${DSMATRIX_IMAGE_PREFIX:-}dsmatrix-virtual-desktop:${DSMATRIX_IMAGE_TAG:-latest}}
       DSMATRIX_WEB_IDLE_MINUTES: ${DSMATRIX_WEB_IDLE_MINUTES:-30}
       DSMATRIX_WEB_MAX_ACTIVE: ${DSMATRIX_WEB_MAX_ACTIVE:-20}
       DSMATRIX_VIRTUAL_DESKTOP_MAX_ACTIVE: ${DSMATRIX_VIRTUAL_DESKTOP_MAX_ACTIVE:-5}
@@ -100,6 +109,8 @@ services:
   runner:
     container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-runner
     profiles: ["runner"]
+    image: ${DSMATRIX_RUNNER_IMAGE:-${DSMATRIX_IMAGE_PREFIX:-}dsmatrix-runner:${DSMATRIX_IMAGE_TAG:-latest}}
+    pull_policy: ${DSMATRIX_PULL_POLICY:-missing}
     build:
       context: ..
       dockerfile: deploy/Dockerfile.runner
@@ -120,11 +131,15 @@ services:
   orchestrator:
     container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-orchestrator
     profiles: ["web"]
+    image: ${DSMATRIX_ORCHESTRATOR_IMAGE:-${DSMATRIX_IMAGE_PREFIX:-}dsmatrix-orchestrator:${DSMATRIX_IMAGE_TAG:-latest}}
+    pull_policy: ${DSMATRIX_PULL_POLICY:-missing}
     build:
       context: ..
       dockerfile: deploy/Dockerfile.orchestrator
     restart: unless-stopped
     read_only: true
+    group_add:
+      - "${DSMATRIX_DOCKER_GID:-0}"
     cap_drop:
       - ALL
     security_opt:
@@ -133,7 +148,7 @@ services:
       DSMATRIX_ORCHESTRATOR_HOST: 0.0.0.0
       DSMATRIX_ORCHESTRATOR_PORT: "8091"
       DSMATRIX_ORCHESTRATOR_TOKEN: ${DSMATRIX_ORCHESTRATOR_TOKEN:-}
-      DSMATRIX_ORCHESTRATOR_ALLOWED_IMAGES: ${DSMATRIX_ORCHESTRATOR_ALLOWED_IMAGES:-dsmatrix-web:latest,dsmatrix-virtual-desktop:latest}
+      DSMATRIX_ORCHESTRATOR_ALLOWED_IMAGES: ${DSMATRIX_ORCHESTRATOR_ALLOWED_IMAGES:-${DSMATRIX_IMAGE_PREFIX:-}dsmatrix-web:${DSMATRIX_IMAGE_TAG:-latest},${DSMATRIX_IMAGE_PREFIX:-}dsmatrix-virtual-desktop:${DSMATRIX_IMAGE_TAG:-latest}}
       DSMATRIX_ORCHESTRATOR_ALLOWED_RUNTIME_CLASSES: ${DSMATRIX_ORCHESTRATOR_ALLOWED_RUNTIME_CLASSES:-}
       DSMATRIX_CONTAINER_RUNTIME: ${DSMATRIX_CONTAINER_RUNTIME:-runc}
       DSMATRIX_ORCHESTRATOR_DRIVER: ${DSMATRIX_ORCHESTRATOR_DRIVER:-docker}
@@ -154,6 +169,8 @@ services:
   browser-pool:
     container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-browser-pool
     profiles: ["browser"]
+    image: ${DSMATRIX_BROWSER_POOL_IMAGE:-${DSMATRIX_IMAGE_PREFIX:-}dsmatrix-browser-pool:${DSMATRIX_IMAGE_TAG:-latest}}
+    pull_policy: ${DSMATRIX_PULL_POLICY:-missing}
     build:
       context: ..
       dockerfile: deploy/Dockerfile.browser-pool

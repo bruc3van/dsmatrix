@@ -102,7 +102,7 @@ To build the server from the repository, use `deploy/docker-compose.yml` and fil
 ```bash
 cd deploy
 cp .env.example .env
-docker compose up -d
+docker compose up -d --build
 ```
 
 Set at least `DSMATRIX_PUBLIC_URL`, `DSMATRIX_SERVER_SECRET` (32+ random characters; it encrypts stored keys — back it up), `POSTGRES_PASSWORD`, and `DSMATRIX_BOOTSTRAP_TOKEN` for first-time setup (or pre-configure a sign-in method: OpenID Connect via `OIDC_ISSUER` / `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET`, Feishu/DingTalk/WeCom via `DSMATRIX_DIRECTORY`, `DSMATRIX_PASSWORD_LOGIN=1`, or `DSMATRIX_DEV_LOGIN=1` for an internal trial only). With `DSMATRIX_BOOTSTRAP_TOKEN`, you can start with zero `.env` SSO settings, test and save company SSO or configure the three-state password policy (**off / admins_only break-glass / all**; `admins_only` permits local password sign-in only for `admin`, `sysadmin`, and `secadmin`, excluding `auditor` and delegated space managers) in the console wizard, and once a formal administrator signs in successfully, the bootstrap token is permanently closed. The OIDC *Test connection* button verifies only Discovery/JWKS connectivity (directory tests verify app credentials and contact permissions), so always complete one real administrator sign-in before treating SSO as usable. When `DSMATRIX_DEV_LOGIN=1` is enabled, a persistent warning banner is shown across the console; passwordless login is not a formal sign-in method and does not bypass lockout protection. Set `DSMATRIX_DEV_LOGIN=0` and restart before production use. Put an HTTPS reverse proxy in front for real use.
@@ -229,7 +229,7 @@ DSMatrix does not interoperate with legacy server environment variables, encrypt
 5. **Run the offline migration script, then start**:
    ```bash
    docker compose -f deploy/docker-compose.yml run --rm server node src/migrate-legacy.ts
-   docker compose -f deploy/docker-compose.yml up -d
+   docker compose -f deploy/docker-compose.yml up -d --build
    ```
    The migration runs in a single transaction to re-encrypt stored secrets under the new salt, rewrite `DSH_ORG_GATEWAY_KEY` and preset index references, revoke legacy device sessions and device keys (printing LiteLLM key hints when applicable), remove legacy installers and runtime packs, and rename `dsh-server.sqlite` to `dsmatrix-server.sqlite` when using SQLite. Starting the new server against an unmigrated database fails closed on key decryption.
 6. **Re-upload assets & redistribute enrollment**: sign in to the console, re-upload DSMatrix installers and runtime packs, and share fresh `enrollment.json` / join addresses with employees.

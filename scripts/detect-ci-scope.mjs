@@ -25,6 +25,7 @@ export const SERVER_CONSOLE_ONLY_FILES = new Set([
   'scripts/write-console-release-notes.mjs',
   'scripts/sync-preset-skills.mjs',
   'scripts/smoke-server-docker.mjs',
+  'scripts/ci-smoke-server-docker.sh',
   'scripts/lib/console-e2e-harness.mjs',
   ...SERVER_ONLY_CHECK_SCRIPTS,
 ])
@@ -83,6 +84,7 @@ const SERVER_DOCKER_TRIGGER_FILES = new Set([
   'pnpm-workspace.yaml',
   'scripts/build-console.mjs',
   'scripts/smoke-server-docker.mjs',
+  'scripts/ci-smoke-server-docker.sh',
 ])
 
 const EXECUTION_DOCKER_TRIGGER_PREFIXES = [

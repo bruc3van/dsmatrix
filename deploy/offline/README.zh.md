@@ -22,7 +22,7 @@ curl --fail http://127.0.0.1:8080/healthz
 
 - DSMatrix 镜像：`ghcr.io/__OWNER__/dsmatrix-server@sha256:__SERVER_DIGEST__`
 - PostgreSQL 镜像：`postgres@sha256:__POSTGRES_DIGEST__`（Linux AMD64）
-- 可选执行面镜像（需按需另行导入并配合 `--profile web` / `--profile runner` 启动）：
+- 可选执行面镜像（需按需另行导入并配合 `--profile web` / `--profile runner` / `--profile browser` 启动；启用 `--profile web` 时须在 `.env` 中设置 `DSMATRIX_DOCKER_GID="$(stat -c '%g' /var/run/docker.sock)"` 以便非 root 编排服务访问 Docker socket）：
   - `ghcr.io/__OWNER__/dsmatrix-orchestrator:__VERSION__`（隔离容器编排代理，默认允许 `dsmatrix-offline/web:__VERSION__-amd64` 与 `dsmatrix-offline/virtual-desktop:__VERSION__-amd64`）
   - `ghcr.io/__OWNER__/dsmatrix-runner:__VERSION__`（后台定时任务执行节点，`--profile runner`）
   - `ghcr.io/__OWNER__/dsmatrix-web:__VERSION__`（单用户云端 Web 工作区镜像）

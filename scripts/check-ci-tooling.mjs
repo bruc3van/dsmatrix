@@ -817,6 +817,44 @@ assert backfill_del == ['desktop/v2.0.7/aaaaaaaaaaaaaaaa/v207.dmg'], backfill_de
   assert.ok(vdDockerfile.includes('cua-driver --version'), 'Dockerfile.virtual-desktop must verify cua-driver --version during build')
   assert.ok(existsSync(join(ROOT_DIR, 'deploy', 'Dockerfile.virtual-desktop.dockerignore')), 'Dockerfile.virtual-desktop.dockerignore must exist')
 
+  for (const rel of ['Dockerfile.web.dockerignore', 'Dockerfile.virtual-desktop.dockerignore', 'Dockerfile.runner.dockerignore']) {
+    const ignore = readFileSync(join(ROOT_DIR, 'deploy', rel), 'utf8')
+    const lines = ignore.split(/\r?\n/u)
+    for (const pattern of [
+      '**/node_modules',
+      '**/.build',
+      '**/.desktop-build',
+      '**/target',
+      'upstream/deepseek-harness/native/**/bin',
+      'upstream/deepseek-harness/native/**/lib',
+      'upstream/deepseek-harness/native/**/.release',
+      '**/.env',
+      '**/.env.*',
+      '!**/*.env.example',
+      'deploy/litellm.env',
+    ]) {
+      assert.ok(
+        lines.includes(pattern),
+        `deploy/${rel} must include ${pattern} to avoid copying host artifacts or secrets into Docker context`,
+      )
+    }
+  }
+
+  for (const rel of ['docker-compose.yml', 'offline/compose.yaml']) {
+    const composeText = readFileSync(join(ROOT_DIR, 'deploy', rel), 'utf8')
+    assert.ok(
+      composeText.includes('DSMATRIX_DOCKER_GID:-0'),
+      `deploy/${rel} orchestrator must declare group_add with DSMATRIX_DOCKER_GID:-0 so non-root dsmatrix can access /var/run/docker.sock`,
+    )
+  }
+  for (const rel of ['offline/.env.example', 'offline/README.zh.md']) {
+    const text = readFileSync(join(ROOT_DIR, 'deploy', rel), 'utf8')
+    assert.ok(
+      text.includes('DSMATRIX_DOCKER_GID'),
+      `deploy/${rel} must document DSMATRIX_DOCKER_GID for Linux hosts using --profile web`,
+    )
+  }
+
   // Verify both managed Web and Virtual Desktop images persist user HOME inside /data/workspace/home
   // while keeping WORKDIR at the /data/workspace mount point so OCI runc does not pre-create root-owned home/.
   for (const rel of ['Dockerfile.web', 'Dockerfile.virtual-desktop']) {
@@ -845,6 +883,43 @@ assert backfill_del == ['desktop/v2.0.7/aaaaaaaaaaaaaaaa/v207.dmg'], backfill_de
   for (const img of ['dsmatrix-server', 'dsmatrix-orchestrator', 'runner', 'web', 'virtual-desktop', 'browser-pool']) {
     assert.ok(relConsole.includes(img), `release-console.yml must build/publish ${img}`)
   }
+  assert.ok(relConsole.includes('ubuntu-24.04-arm'), 'release-console.yml must build native linux/arm64 images on ubuntu-24.04-arm')
+  assert.ok(relConsole.includes('docker buildx imagetools create'), 'release-console.yml must merge amd64 and arm64 manifests via imagetools create')
+  assert.ok(relConsole.includes('retry_cmd docker buildx imagetools inspect'), 'release-console.yml must retry imagetools inspect against transient GHCR errors')
+  assert.ok(relConsole.includes('dsmatrix-buildcache'), 'release-console.yml must configure BuildKit registry cache')
+  assert.ok(relConsole.includes('merge-images'), 'release-console.yml must include merge-images job before publish')
+
+  const ciWorkflow = readFileSync(join(ROOT_DIR, '.github', 'workflows', 'ci.yml'), 'utf8')
+  const serverSmokeScript = readFileSync(join(ROOT_DIR, 'scripts', 'ci-smoke-server-docker.sh'), 'utf8')
+  assert.ok(ciWorkflow.includes('dsmatrix-buildcache'), 'ci.yml must configure BuildKit registry cache for Docker smoke jobs')
+  assert.ok(ciWorkflow.includes('WRITE_CACHE'), 'ci.yml must gate BuildKit registry cache writes to main branch builds')
+  assert.equal(
+    (ciWorkflow.match(/bash scripts\/ci-smoke-server-docker\.sh/gu) ?? []).length,
+    2,
+    'ci.yml must run scripts/ci-smoke-server-docker.sh in both server-console and contracts jobs',
+  )
+  for (const [label, content] of [
+    ['release-console.yml', relConsole],
+    ['ci.yml', ciWorkflow],
+    ['scripts/ci-smoke-server-docker.sh', serverSmokeScript],
+  ]) {
+    const cacheToMatches = content.match(/--cache-to\s+"[^"]+"/gu) ?? []
+    assert.ok(cacheToMatches.length > 0, `${label} must configure at least one --cache-to directive`)
+    for (const directive of cacheToMatches) {
+      assert.ok(
+        directive.includes('ignore-error=true'),
+        `${label} --cache-to directive must include ignore-error=true: ${directive}`,
+      )
+    }
+  }
+
+  const mainCompose = readFileSync(join(ROOT_DIR, 'deploy', 'docker-compose.yml'), 'utf8')
+  assert.ok(mainCompose.includes('DSMATRIX_IMAGE_PREFIX'), 'deploy/docker-compose.yml must support DSMATRIX_IMAGE_PREFIX for prebuilt registry pulls')
+  assert.ok(mainCompose.includes('DSMATRIX_IMAGE_TAG'), 'deploy/docker-compose.yml must support DSMATRIX_IMAGE_TAG for version-pinned pulls')
+  assert.ok(
+    mainCompose.includes('DSMATRIX_ORCHESTRATOR_ALLOWED_IMAGES: ${DSMATRIX_ORCHESTRATOR_ALLOWED_IMAGES:-${DSMATRIX_IMAGE_PREFIX:-}dsmatrix-web:${DSMATRIX_IMAGE_TAG:-latest},${DSMATRIX_IMAGE_PREFIX:-}dsmatrix-virtual-desktop:${DSMATRIX_IMAGE_TAG:-latest}}'),
+    'deploy/docker-compose.yml must derive DSMATRIX_ORCHESTRATOR_ALLOWED_IMAGES from DSMATRIX_IMAGE_PREFIX and DSMATRIX_IMAGE_TAG',
+  )
   const bpScope = classifyChangedFiles(['packages/browser-pool/src/pool.ts'])
   assert.equal(bpScope.run_server_docker, true, 'packages/browser-pool/ changes must trigger server docker smoke')
   assert.equal(bpScope.run_execution_docker, true, 'packages/browser-pool/ changes must trigger execution docker smoke')

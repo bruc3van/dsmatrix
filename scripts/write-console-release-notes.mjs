@@ -23,6 +23,10 @@ const image = (args.image ?? 'ghcr.io/bruc3van/dsmatrix-server').replace(/\/+$/,
 if (version === '' || out === undefined) {
   throw new Error('usage: write-console-release-notes.mjs --version <version> --out <file> [--changelog apps/console/CHANGELOG.md] [--image <repo>]')
 }
+if (!/\/dsmatrix-server$/u.test(image)) {
+  throw new Error(`--image must end with "/dsmatrix-server", got: ${image}`)
+}
+const imagePrefix = image.replace(/\/dsmatrix-server$/u, '/')
 
 const changes = extractVersionSection(readFileSync(changelogPath, 'utf8'), version)
 const body = `> **管理控制台与服务端独立发布 / Independent Console & Server release：** 控制台与服务端采用独立版本号（\`console-v*\`）与更新日志维护，与桌面客户端（\`v*\`）解耦并通过协议版本向后兼容。
@@ -41,16 +45,26 @@ git checkout console-v${version}
 docker compose -f deploy/docker-compose.yml up -d --build server
 \`\`\`
 
-### 方式二：拉取预构建镜像
+### 方式二：拉取预构建多架构镜像（支持 \`linux/amd64\` 与 \`linux/arm64\`）
+
+在 \`deploy/.env\` 中配置预构建镜像前缀与版本标签后直接拉取启动（免本地编译）：
 
 \`\`\`bash
-docker pull ${image}:${version}
-# 可选执行面配套镜像（按需部署）
-docker pull ${image.replace(/\/dsmatrix-server$/u, '/dsmatrix-orchestrator')}:${version}
-docker pull ${image.replace(/\/dsmatrix-server$/u, '/dsmatrix-runner')}:${version}
-docker pull ${image.replace(/\/dsmatrix-server$/u, '/dsmatrix-web')}:${version}
-docker pull ${image.replace(/\/dsmatrix-server$/u, '/dsmatrix-virtual-desktop')}:${version}
-docker pull ${image.replace(/\/dsmatrix-server$/u, '/dsmatrix-browser-pool')}:${version}
+# deploy/.env
+DSMATRIX_IMAGE_PREFIX=${imagePrefix}
+DSMATRIX_IMAGE_TAG=${version}
+\`\`\`
+
+\`\`\`bash
+# 核心服务（管理服务端 + PostgreSQL）
+docker compose -f deploy/docker-compose.yml pull
+docker compose -f deploy/docker-compose.yml up -d --no-build
+
+# 可选：同时启用云端工作区、隔离浏览器与无头执行节点时额外拉取对应镜像并启动
+docker compose -f deploy/docker-compose.yml --profile web --profile browser --profile runner pull
+docker pull ${imagePrefix}dsmatrix-web:${version}
+docker pull ${imagePrefix}dsmatrix-virtual-desktop:${version}
+docker compose -f deploy/docker-compose.yml --profile web --profile browser --profile runner up -d --no-build
 \`\`\`
 
 > 升级服务端不会改动 PostgreSQL 数据卷，启动时会自动执行增量数据库迁移；如未改动桌面端协议，员工无需强制重装客户端。

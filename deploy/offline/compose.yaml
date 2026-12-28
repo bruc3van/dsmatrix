@@ -69,6 +69,8 @@ services:
     pull_policy: never
     restart: unless-stopped
     read_only: true
+    group_add:
+      - '${DSMATRIX_DOCKER_GID:-0}'
     cap_drop:
       - ALL
     security_opt:
