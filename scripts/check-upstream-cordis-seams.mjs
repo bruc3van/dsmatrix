@@ -1168,9 +1168,11 @@ describe('upstream Cordis seams contract probe', () => {
           const traversalAgent = await makeAgent('sess-wd-legacy-traversal', '/home/dsmatrix/../escape')
           await assert.rejects(
             () => wdSvc.ensure(traversalAgent),
-            (err) => err instanceof Error && err.code === 'WORKING_DIRECTORY_UNAVAILABLE',
+            (err) => err instanceof Error && (err.code === 'WORKING_DIRECTORY_UNAVAILABLE' || err.code === 'FS_NOT_FOUND'),
             'traversal path under legacy home must be rejected',
           )
+          assert.equal(wdSvc.get(traversalAgent.session), '/home/dsmatrix/../escape', 'traversal path must not be remapped')
+          assert.equal(existsSync(join(migratedUserHome, 'escape')), false, 'traversal path must not create directories under migrated home')
 
           // Symlink escape inside migratedUserHome must be blocked without creating directories outside.
           const outsideDir = join(work, 'wd-outside-secret')

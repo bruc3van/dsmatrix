@@ -1407,6 +1407,12 @@ setInterval(() => {}, 1000)
             path: '/host-runs/stream',
             headers: { authorization: `Bearer ${bridgeHandle.token}` },
           })
+          req.on('error', () => undefined)
+          req.on('response', (res) => {
+            res.resume()
+            res.on('error', () => undefined)
+            sseAbort.signal.addEventListener('abort', () => res.destroy(), { once: true })
+          })
           sseAbort.signal.addEventListener('abort', () => req.destroy(), { once: true })
           req.end()
         }
