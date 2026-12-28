@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { CloudForwardIcon, type UseWorkbenchHook } from '../icons.tsx'
+import { formatWorkbenchError } from '../shared/exec-format.ts'
 import type { DesktopBridge, TranslateFn } from '../types.ts'
 import { ConfirmModal } from './ConfirmModal.tsx'
 import { Tooltip } from './Tooltip.tsx'
@@ -100,7 +101,7 @@ export function CloudHandoffButton({
       })
       if (!mountedRef.current) return
       if (!res.ok) {
-        const msg = t('wb.handoff.failed', { error: res.error ?? 'failed' })
+        const msg = t('wb.handoff.failed', { error: formatWorkbenchError(res.error, t, 'wb.err.failed') })
         setErrorText(msg)
         if (!viaConfirm) setErrorModalOpen(true)
         return
@@ -133,7 +134,8 @@ export function CloudHandoffButton({
       }
     } catch (err) {
       if (!mountedRef.current) return
-      const msg = t('wb.handoff.failed', { error: err instanceof Error ? err.message : String(err) })
+      const raw = err instanceof Error ? err.message : String(err)
+      const msg = t('wb.handoff.failed', { error: formatWorkbenchError(raw, t, 'wb.err.failed') })
       setErrorText(msg)
       if (!viaConfirm) setErrorModalOpen(true)
     } finally {

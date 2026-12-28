@@ -7,10 +7,13 @@
 ### 新功能
 
 - **客户端项目知识空间自助管理服务端接口（协议 `PROTOCOL_VERSION = 17`）**：新增 `GET /v1/knowledge/org-picker`、`POST /v1/knowledge/spaces`、`PATCH /v1/knowledge/spaces/:spaceId`、`POST /v1/knowledge/spaces/:spaceId/archive` 及 `GET/PUT /v1/knowledge/spaces/:spaceId/members` 接口；`DesiredState.knowledge` 新增受 `ComposeCapabilities.knowledgeSelfService` 门控的 `creationPolicy` 与 `spaces[].description` 字段，仅面向 `PROTOCOL_VERSION >= 17` 客户端下发，运行级令牌保持只读并裁剪相关字段。
+- **云端工作区动态升级、类型锁定与云端隔离浏览器（协议 `PROTOCOL_VERSION = 18`，`Migration 40`）**：新增独立云端隔离浏览器服务镜像（`dsmatrix-browser-pool`）与出站防 SSRF/防泄漏代理网关，新增 `DesiredState.workspace` 与 `DesiredState.browserPool` 策略配置；支持管理员在场景包配置默认工作区类型、自动升级至云端虚拟桌面、闲置自动切回时长及云端隔离浏览器开关，并在「云端工作区」页面锁定工作区类型；支持任务执行期间按需原地升级至云端虚拟桌面并自动续跑。
 
 ### 改进
 
-- **统一容器、数据卷与 Kubernetes 工作区资源命名规范**：`deploy/docker-compose.yml` 与 `deploy/offline/compose.yaml` 各服务统一配置以 `dsmatrix-` 开头的显式容器名（`dsmatrix-server`、`dsmatrix-postgres`、`dsmatrix-orchestrator`、`dsmatrix-runner`、`dsmatrix-litellm`，支持通过 `DSMATRIX_CONTAINER_PREFIX` 覆写前缀）；Docker 与 Kubernetes 编排器将新工作区容器、数据卷、Pod 与 PVC 命名统一调整为 `dsmatrix-workspace-<id>`、`dsmatrix-workspace-<tenant>-<id>` 与 `dsmatrix-workspace-pvc-<tenant>-<id>`，消除 `dsm-` 缩写与 `ws-ws_` 双重前缀。
+- **统一容器、数据卷与 Kubernetes 工作区资源命名规范**：`deploy/docker-compose.yml` 与 `deploy/offline/compose.yaml` 各服务统一配置以 `dsmatrix-` 开头的显式容器名（`dsmatrix-server`、`dsmatrix-postgres`、`dsmatrix-orchestrator`、`dsmatrix-runner`、`dsmatrix-browser-pool`、`dsmatrix-litellm`，支持通过 `DSMATRIX_CONTAINER_PREFIX` 覆写前缀）；Docker 与 Kubernetes 编排器将新工作区容器、数据卷、Pod 与 PVC 命名统一调整为 `dsmatrix-workspace-<id>`、`dsmatrix-workspace-<tenant>-<id>` 与 `dsmatrix-workspace-pvc-<tenant>-<id>`，消除 `dsm-` 缩写与 `ws-ws_` 双重前缀。
+- **云端工作区镜像持久化主目录调整**：`dsmatrix-web` 与 `dsmatrix-virtual-desktop` 镜像将非 root 用户 `HOME` 调整至持久卷下的 `/data/workspace/home`，重启或升级工作区类型后保留用户会话与配置。
+- **统一控制台、服务端直出页与 IM 通知文案**：管理控制台与服务端直出登录/下载/唤醒/接管页统一采用「云端工作区」「输出文件」「云端隔离浏览器」「限时远程接管」等规范术语，清理底层字段与英文孤立键，为工作区代理与远程接管 HTML 导航错误补充双语提示页，并精简企业 IM 推送通知模板。
 - **Docker 编排器工作区启动失败诊断优化**：工作区容器启动异常退出时快速失败并汇总退出码与脱敏日志尾部，辅助定位引导异常。
 
 ### 错误修复
@@ -20,7 +23,7 @@
 
 ### 升级兼容性说明
 
-本次未发布变更将协议版本由 `PROTOCOL_VERSION = 16` 升级至 `17`，无新增数据库迁移，无需重建既有数据库或持久数据卷。连接 `PROTOCOL_VERSION < 17` 存量客户端时，`ComposeCapabilities` 会自动裁剪 `creationPolicy` 与 `spaces[].description` 字段以保持向下兼容。容器与资源命名规范向下兼容存量环境：编排器继续接受数据库中既有 `dsm-ws-*` 卷名并保留原 Kubernetes `dsm-pvc-*` 绑定，同时在唤醒、停止或清理时自动接管并迁移旧名容器与 Pod（`dsmatrix-ws-*`、`dsm-ws-*`），不影响已有工作区数据；`deploy/docker-compose.yml` 重建容器后会切换为 `dsmatrix-*` 固定容器名并继续复用原有 Compose 数据卷，新增可选环境变量 `DSMATRIX_CONTAINER_PREFIX`（默认 `dsmatrix`）用于同机多实例隔离。企业部署请先升级管理服务端与编排器，再升级桌面客户端。
+本版本为预发布候选版本（`console-v2.3.0-rc.4`），配套桌面客户端版本为 `v2.3.0-rc.4`。协议版本由 `PROTOCOL_VERSION = 16` 升级至 `18`，新增增量数据库迁移 **Migration 40**（云端工作区类型锁定、升级续跑关联字段与闲置切回时间戳，兼容 PostgreSQL 与 SQLite 可移植子集），无需重建既有数据库或持久数据卷。连接 `PROTOCOL_VERSION < 17` 存量客户端时，`ComposeCapabilities` 会自动裁剪 `creationPolicy` 与 `spaces[].description`；连接 `PROTOCOL_VERSION < 18` 存量客户端时，自动裁剪 `workspace` 与 `browserPool` 策略字段以保持向下兼容。容器与资源命名规范向下兼容存量环境：编排器继续接受数据库中既有 `dsm-ws-*` 卷名并保留原 Kubernetes `dsm-pvc-*` 绑定，同时在唤醒、停止或清理时自动接管并迁移旧名容器与 Pod（`dsmatrix-ws-*`、`dsm-ws-*`），不影响已有工作区数据；`deploy/docker-compose.yml` 重建容器后会切换为 `dsmatrix-*` 固定容器名并继续复用原有 Compose 数据卷，新增可选镜像 `dsmatrix-browser-pool` 与可选环境变量 `DSMATRIX_BROWSER_POOL_URL`、`DSMATRIX_CONTAINER_PREFIX`（默认 `dsmatrix`）。企业部署请先升级管理服务端、编排器与可选 `dsmatrix-browser-pool` 镜像，再升级桌面客户端至 `v2.3.0-rc.4`。
 
 ## [2.3.0-rc.3] - 2026-12-28
 
@@ -33,7 +36,7 @@
 
 #### 控制台界面
 
-- **新增 6 个自动化与自主执行管理页**：管理控制台迁移至 TypeScript + `esbuild` 编译链路（`tsconfig.console.json`、`apps/console/dist/`），新增「服务账号」「执行节点」「定时任务」「运行记录/详情」「审批与接管」「IM 渠道绑定」与「托管工作区」视图，复用 `@dsmatrix/protocol` 与 `@dsmatrix/security-policy/catalog` 类型。
+- **新增 7 个自动化与自主执行管理页**：管理控制台迁移至 TypeScript + `esbuild` 编译链路（`tsconfig.console.json`、`apps/console/dist/`），新增「服务账号」「执行节点」「定时任务」「运行记录/详情」「审批与接管」「IM 渠道绑定」与「云端工作区」视图，复用 `@dsmatrix/protocol` 与 `@dsmatrix/security-policy/catalog` 类型。
 
 #### 身份与安全
 

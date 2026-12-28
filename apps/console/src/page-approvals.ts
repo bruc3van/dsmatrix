@@ -300,7 +300,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           h('div', { class: 'cell-sub' }, row.userName ?? row.userId)),
       },
       {
-        label: t('原因与脱敏参数'),
+        label: t('申请原因与参数详情'),
         className: 'wrap approval-reason-cell',
         cell: (row) => {
           const payload = row.payload ?? {}
@@ -333,7 +333,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
             summaryNode,
             payloadKeys.length > 0
               ? h('details', { class: 'approval-raw' },
-                h('summary', {}, t('原始脱敏参数')),
+                h('summary', {}, t('完整参数（已脱敏）')),
                 h('pre', { class: 'code approval-payload' }, JSON.stringify(payload, null, 2)))
               : null,
             row.canViewScreenshot === true
@@ -379,7 +379,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
                 href: `/v1/computer-nodes/${encodeURIComponent(row.deviceId)}/vnc?approvalId=${encodeURIComponent(row.id)}`,
                 target: '_blank',
                 rel: 'noopener noreferrer',
-              }, t('限时 noVNC 接管')))
+              }, t('限时远程接管')))
             }
             if (allowedSet.has('resume')) {
               controls.push(button(t('恢复执行'), {
@@ -443,7 +443,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         title: t('暂无审批与接管记录'),
         text: activeStatus !== 'all' || activeKind !== ''
           ? t('当前筛选条件下没有匹配的记录')
-          : t('当自主电脑节点或托管工作区触发高风险工具审批、交互询问或验证码人工接管时，将显示在此处'),
+          : t('当电脑节点或云端工作区触发高风险操作审批、交互询问或人工接管时，将显示在此处'),
         action: activeStatus !== 'all' || activeKind !== ''
           ? button(t('清空筛选'), { kind: 'small', onclick: () => updateFilter('all', '') })
           : null,
@@ -452,9 +452,9 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   )
 
   const roleBanner = isAuditor
-    ? readOnlyBanner(t('审计员仅可只读查看审批与人工接管记录，不能执行审批决定或打开 noVNC 接管会话'))
+    ? readOnlyBanner(t('安全审计员仅可只读查看审批与人工接管记录，不能执行审批决定或打开远程接管会话'))
     : isSecadmin
-      ? readOnlyBanner(t('安全保密管理员可查看审批记录与脱敏参数；成员业务截屏、人工接管与 noVNC 会话按三员隔离不开放'))
+      ? readOnlyBanner(t('安全保密管理员可查看审批记录与脱敏参数；成员业务截屏与远程接管会话按三员隔离不开放'))
       : null
 
   ctx.render([{ label: t('审批与接管') }], [
@@ -465,7 +465,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     roleBanner,
     panel({
       title: t('审批列表'),
-      description: t('仅展示企业服务账号自动化审批、本人作为审批人的请求，以及成员离职后转入的公共待审池；在职员工的个人任务审批由本人在工作台处理。'),
+      description: t('仅展示企业服务账号自动化审批、本人作为审批人的请求，以及成员离职后转入的公共待审池；在职员工的个人任务审批由本人在工作台处理'),
       body: [toolbar, approvalsTable],
       flush: true,
     }),

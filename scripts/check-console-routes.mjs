@@ -488,7 +488,7 @@ describe('console full-route browser smoke (24 page modules)', () => {
         assert.ok(detailText.includes('内容已按隐私策略隐藏'), 'human personal run detail must render privacy placeholder')
         assert.equal(detailText.includes('机密个人任务提示词'), false, 'human personal run prompt must never appear in console')
       })
-      await navigateAndVerify('#/workspaces', '托管工作区', async () => {
+      await navigateAndVerify('#/workspaces', '云端工作区', async () => {
         const wsRow = page.locator('tbody tr', { hasText: '李明' })
         await wsRow.waitFor()
         const wsText = await wsRow.innerText()
@@ -497,7 +497,7 @@ describe('console full-route browser smoke (24 page modules)', () => {
         assert.ok(wsText.includes('仅成员本人可访问'), 'workspace URL cell must note owning member access and avoid direct admin 403 link')
         // Verify clicking workspace status filter pill updates hash and re-renders list.
         await page.locator('.filter-pills').getByRole('button', { name: '已休眠', exact: true }).click()
-        await page.getByText('暂无托管工作区', { exact: true }).waitFor()
+        await page.getByText('暂无云端工作区', { exact: true }).waitFor()
         assert.equal(await page.evaluate(() => location.hash), '#/workspaces?status=sleeping')
         await page.locator('.filter-pills').getByRole('button', { name: '全部', exact: true }).click()
         await page.locator('tbody tr', { hasText: '李明' }).waitFor()
@@ -522,7 +522,7 @@ describe('console full-route browser smoke (24 page modules)', () => {
       await navigateAndVerify('#/im-bindings', 'IM 渠道绑定', async () => {
         await page.getByText('oc_demo_chat_01', { exact: true }).waitFor()
         const imText = await page.locator('.panel').first().innerText()
-        assert.ok(imText.includes('未配置环境变量') || imText.includes('已配置密钥'), 'IM ingress panel must display platform configuration status badges')
+        assert.ok(imText.includes('未配置密钥') || imText.includes('已配置密钥'), 'IM ingress panel must display platform configuration status badges')
       })
 
       // Mobile nav drawer must close automatically on programmatic route navigation
@@ -576,7 +576,7 @@ describe('console full-route browser smoke (24 page modules)', () => {
         ['#/runs', 'Task runs'],
         ['#/approvals', 'Approvals & takeover'],
         ['#/im-bindings', 'IM channel bindings'],
-        ['#/workspaces', 'Managed workspaces'],
+        ['#/workspaces', 'Cloud workspaces'],
         ['#/branding', 'Branding & Customization'],
       ]) {
         await navigateAndVerify(enRoute, enHeading)
@@ -678,19 +678,19 @@ describe('console full-route browser smoke (24 page modules)', () => {
         assert.equal(await page.getByRole('button', { name: '新建服务账号', exact: true }).count(), 0)
       })
       await navigateAndVerify('#/runners', '执行节点', async () => {
-        await page.getByText('安全保密员可查看节点并在紧急情况下吊销节点；签发令牌与启停节点需由系统管理员操作', { exact: true }).waitFor()
+        await page.getByText('安全保密管理员可查看节点并在紧急情况下吊销节点；签发令牌与启停节点需由系统管理员操作', { exact: true }).waitFor()
         assert.equal(await page.getByRole('button', { name: '签发注册令牌', exact: true }).count(), 0)
         assert.equal(await page.locator('tbody tr', { hasText: 'runner-demo-01' }).getByRole('button', { name: '吊销', exact: true }).count(), 1)
       })
       await navigateAndVerify('#/schedules', '定时任务', async () => {
-        await page.getByText('安全保密管理员可查看定时任务并向个人同步日程下发远端停用指令；创建、触发或编辑企业定时任务需由系统管理员操作', { exact: true }).waitFor()
+        await page.getByText('安全保密管理员可查看定时任务并向个人定时任务下发远端停用指令；创建、触发或编辑企业定时任务需由系统管理员操作', { exact: true }).waitFor()
         assert.equal(await page.locator('tbody tr', { hasText: '个人活跃日程' }).getByRole('button', { name: '远端停用', exact: true }).count(), 1)
       })
-      await navigateAndVerify('#/workspaces', '托管工作区', async () => {
-        await page.getByText('安全保密管理员可查看工作区并在应急处置时强制休眠；唤醒与删除需由系统管理员操作', { exact: true }).waitFor()
+      await navigateAndVerify('#/workspaces', '云端工作区', async () => {
+        await page.getByText('安全保密管理员可查看云端工作区并在应急处置时强制休眠；唤醒与删除需由系统管理员操作', { exact: true }).waitFor()
       })
       await navigateAndVerify('#/approvals', '审批与接管', async () => {
-        await page.getByText('安全保密管理员可查看审批记录与脱敏参数；成员业务截屏、人工接管与 noVNC 会话按三员隔离不开放', { exact: true }).waitFor()
+        await page.getByText('安全保密管理员可查看审批记录与脱敏参数；成员业务截屏与远程接管会话按三员隔离不开放', { exact: true }).waitFor()
         assert.equal(await page.locator('tbody a[href*="/vnc"]').count(), 0, 'secadmin must see 0 noVNC takeover links on #/approvals')
         assert.equal(await page.locator('tbody button', { hasText: /恢复执行|批准|拒绝|终止/u }).count(), 0, 'secadmin must see 0 member takeover/decision buttons on #/approvals')
       })
@@ -710,13 +710,13 @@ describe('console full-route browser smoke (24 page modules)', () => {
         assert.equal(await page.getByRole('button', { name: '吊销', exact: true }).count(), 0)
       })
       await navigateAndVerify('#/runs', '运行记录', async () => {
-        await page.getByText('当前角色仅可只读查看运行记录、事件与产物', { exact: true }).waitFor()
+        await page.getByText('当前角色仅可只读查看运行记录、事件与输出文件', { exact: true }).waitFor()
       })
-      await navigateAndVerify('#/workspaces', '托管工作区', async () => {
-        await page.getByText('当前角色仅可只读查看托管工作区；唤醒或删除需由系统管理员操作，应急休眠可由安全保密管理员操作', { exact: true }).waitFor()
+      await navigateAndVerify('#/workspaces', '云端工作区', async () => {
+        await page.getByText('当前角色仅可只读查看云端工作区；唤醒或删除需由系统管理员操作，应急休眠可由安全保密管理员操作', { exact: true }).waitFor()
       })
       await navigateAndVerify('#/approvals', '审批与接管', async () => {
-        await page.getByText('审计员仅可只读查看审批与人工接管记录，不能执行审批决定或打开 noVNC 接管会话', { exact: true }).waitFor()
+        await page.getByText('安全审计员仅可只读查看审批与人工接管记录，不能执行审批决定或打开远程接管会话', { exact: true }).waitFor()
         assert.equal(await page.locator('tbody button', { hasText: /恢复执行|批准|拒绝|终止/u }).count(), 0, 'auditor must see 0 decision buttons on #/approvals')
         assert.equal(await page.locator('tbody a[href*="/vnc"]').count(), 0, 'auditor must see 0 noVNC takeover links on #/approvals')
       })

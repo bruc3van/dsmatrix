@@ -4442,7 +4442,7 @@ describe('enterprise reconcile and controller', () => {
         const blocked = await ctrlA.prepare(false)
         assert.equal(blocked.kind, 'blocked')
         assert.equal(blocked.recoverableDeviceKey, true)
-        assert.equal(blocked.title, '本地设备凭据无法解密')
+        assert.equal(blocked.title, '本地设备凭据已失效')
 
         ctrlA.resetLocalCredentials()
         assert.equal(existsSync(join(entA, 'device.json')), false, 'resetLocalCredentials must remove device.json')

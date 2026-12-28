@@ -47,6 +47,13 @@ const KNOWN_KB_ERROR_KEYS: Readonly<Record<string, string>> = {
   user_not_found: 'err.userNotFound',
   read_only: 'err.readOnly',
   kb_run_read_only: 'err.runReadOnly',
+  'create space failed': 'err.createSpaceFailed',
+  'update space failed': 'err.updateSpaceFailed',
+  'archive space failed': 'err.archiveSpaceFailed',
+  'update space members failed': 'err.updateMembersFailed',
+  'load organization targets failed': 'err.loadTargetsFailed',
+  'refresh spaces failed': 'err.refreshSpacesFailed',
+  'invalid knowledge spaces payload': 'err.refreshSpacesFailed',
 }
 
 export function formatRemoteError(

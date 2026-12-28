@@ -2251,7 +2251,7 @@ export function createProExtension(): ProExtensionHooks {
     const canPersonal = readiness.personalAllowed === true
     const canResetDeviceKey = readiness.recoverableDeviceKey === true
     const actions: Array<'quit' | 'personal' | 'reset-sign-in'> = ['quit']
-    const buttons: ShellConfirmButton[] = [{ label: zh ? '退出' : 'Quit', variant: 'secondary' }]
+    const buttons: ShellConfirmButton[] = [{ label: zh ? '退出应用' : 'Quit', variant: 'secondary' }]
     if (canPersonal) {
       actions.push('personal')
       buttons.push({ label: zh ? '切换到个人模式' : 'Switch to personal mode', variant: canResetDeviceKey ? 'secondary' : 'primary' })
@@ -2260,7 +2260,7 @@ export function createProExtension(): ProExtensionHooks {
       actions.push('reset-sign-in')
       buttons.push({ label: zh ? '重置设备凭据并重新登录' : 'Reset device credentials and sign in', variant: 'primary' })
     } else if (!canPersonal) {
-      buttons[0] = { label: zh ? '退出' : 'Quit', variant: 'primary' }
+      buttons[0] = { label: zh ? '退出应用' : 'Quit', variant: 'primary' }
     }
     const answer = await openShellConfirmModal({
       tone: 'error',

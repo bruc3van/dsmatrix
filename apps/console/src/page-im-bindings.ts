@@ -22,8 +22,8 @@ function providerLabel(provider: string): string {
 function targetKindLabel(kind: string): string {
   switch (kind) {
     case 'service_job': return t('企业定时任务')
-    case 'web_workspace': return t('托管 Web 工作区')
-    case 'computer_node': return t('自主电脑节点')
+    case 'web_workspace': return t('云端工作区')
+    case 'computer_node': return t('电脑节点')
     default: return kind
   }
 }
@@ -68,7 +68,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     const chatInput = h('input', {
       type: 'text',
       value: existing?.externalChatId ?? '',
-      placeholder: t('例如：oc_xxx 或企业群会话 ID'),
+      placeholder: t('例如群聊会话 ID'),
       'data-modal-autofocus': '',
       oninput: () => { setFieldError(chatInput, chatErr, '') },
     })
@@ -83,8 +83,8 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       ['wecom', t('企业微信')],
     ]
     const targetKindOptions: Array<[string, string]> = [
-      ['web_workspace', t('托管 Web 工作区')],
-      ['computer_node', t('自主电脑节点')],
+      ['web_workspace', t('云端工作区')],
+      ['computer_node', t('电脑节点')],
       ['service_job', t('企业定时任务')],
     ]
     const userOptions: Array<[string, string]> = activeUsers.map((u) => [u.id, u.email ? `${u.name} (${u.email})` : u.name])
@@ -149,7 +149,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       build: (close) => ({
         body: [
           field(t('IM 平台'), select(providerOptions, provider, (v) => { provider = v as 'feishu' | 'dingtalk' | 'wecom' }, t('IM 平台'))),
-          field(t('外部会话 ID'), chatInput, t('来自飞书 chat_id、钉钉 conversationId 或企微会话标识'), chatErr),
+          field(t('外部会话 ID'), chatInput, t('填写飞书 chat_id、钉钉 conversationId 或企业微信会话 ID'), chatErr),
           field(t('目标类型'), select(targetKindOptions, targetKind, (v) => {
             targetKind = v as 'service_job' | 'web_workspace' | 'computer_node'
             drawDynamicFields()
@@ -217,7 +217,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         targetDeviceId: row.targetDeviceId,
         enabled: next,
       })
-      toast(next ? t('IM 绑定已启用') : t('IM 绑定已暂停'))
+      toast(next ? t('IM 渠道绑定已启用') : t('IM 渠道绑定已暂停'))
       await ctx.refresh()
     } catch (err) {
       toast(errorMessage(err), 'bad')
@@ -244,7 +244,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
 
   const origin = location.origin
   const statusBadgeFor = (ok: boolean | undefined): HTMLSpanElement =>
-    badge(ok === true ? t('已配置密钥') : t('未配置环境变量'), ok === true ? 'ok' : 'plain')
+    badge(ok === true ? t('已配置密钥') : t('未配置密钥'), ok === true ? 'ok' : 'plain')
   const ingressPanel = panel({
     title: t('回调入口地址'),
     body: h('dl', { class: 'props' },

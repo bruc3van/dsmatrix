@@ -903,7 +903,7 @@ export async function render(ctx: SecurityContext, rawTab = 'overview'): Promise
       ? callout(
           totalDenials > 0 ? 'bad' : 'warn',
           h('span', {},
-            tf('近期运行中累计出现 {d} 次策略拦截、{f} 次异常终态。', { d: totalDenials, f: failedRunsCount }),
+            tf('近期自动任务累计出现 {d} 次策略拦截、{f} 次执行异常。', { d: totalDenials, f: failedRunsCount }),
             ' ',
             h('a', { href: '#/runs' }, t('查看运行记录'))),
         )

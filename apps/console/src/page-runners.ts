@@ -39,7 +39,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     const maxUsesInput = h('input', { type: 'number', min: '1', max: '1000', placeholder: t('留空不限次数'), oninput: () => { setFieldError(maxUsesInput, maxUsesErr, '') } })
 
     void openDialog({
-      title: t('签发 Runner 注册令牌'),
+      title: t('签发节点注册令牌'),
       compact: true,
       isDirty: () => nameInput.value !== '' || labelsInput.value !== '' || maxUsesInput.value !== '' || deptId !== '',
       build: (close) => ({
@@ -154,13 +154,13 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       },
       { label: t('作用域'), cell: (row) => row.departmentName ?? t('全组织共享') },
       {
-        label: t('标签'),
+        label: t('节点标签'),
         cell: (row) => row.labels.length > 0
           ? h('div', { class: 'title-line' }, row.labels.map((lb) => badge(lb, 'plain')))
           : '—',
       },
       { label: t('并发'), cell: (row) => h('span', { class: 'num' }, String(row.max_concurrency)) },
-      { label: t('版本'), cell: (row) => h('span', { class: 'mono' }, row.version ?? '—') },
+      { label: t('节点版本'), cell: (row) => h('span', { class: 'mono' }, row.version ?? '—') },
       { label: t('最近心跳'), className: 'num', cell: (row) => row.last_seen_at ? timeCell(row.last_seen_at) : t('从未上线') },
       { label: t('状态'), cell: (row) => runnerStatusBadge(row.status) },
       {
@@ -170,7 +170,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           if (row.status === 'revoked') return '—'
           const btns = []
           if (canSys) {
-            btns.push(button(row.status === 'active' ? t('停用') : t('启用'), {
+            btns.push(button(row.status === 'active' ? t('停用') : t('恢复启用'), {
               kind: 'small',
               onclick: (ev) => {
                 void busy(ev.currentTarget as HTMLButtonElement, () => changeRunnerStatus(row, row.status === 'active' ? 'disabled' : 'active'))
@@ -204,7 +204,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       { label: t('令牌名称'), cell: (row) => row.name },
       { label: t('作用域'), cell: (row) => row.departmentName ?? t('全组织共享') },
       {
-        label: t('标签'),
+        label: t('节点标签'),
         cell: (row) => row.labels.length > 0
           ? h('div', { class: 'title-line' }, row.labels.map((lb) => badge(lb, 'plain')))
           : '—',
@@ -238,7 +238,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       emptyState: empty({
         iconName: 'key',
         title: t('暂无注册令牌'),
-        text: t('签发注册令牌后可用于接入新的无头执行节点'),
+        text: t('签发注册令牌后可用于接入新的后台执行节点'),
         action: canSys ? button(t('签发注册令牌'), { iconName: 'plus', onclick: openCreateToken }) : null,
       }),
     },
@@ -247,7 +247,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   const roleBanner = !canRevoke
     ? readOnlyBanner(t('当前角色仅可只读查看执行节点与注册令牌'))
     : !canSys
-      ? readOnlyBanner(t('安全保密员可查看节点并在紧急情况下吊销节点；签发令牌与启停节点需由系统管理员操作'))
+      ? readOnlyBanner(t('安全保密管理员可查看节点并在紧急情况下吊销节点；签发令牌与启停节点需由系统管理员操作'))
       : null
 
   ctx.render([{ label: t('执行节点') }], [

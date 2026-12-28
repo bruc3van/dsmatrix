@@ -1296,7 +1296,7 @@ function manualDialog(ctx: MarketContext, plugin?: MarketPlugin): Promise<boolea
       const draw = (): void => {
         const rows: Node[] = [
           h('div', { class: 'field-row' },
-            field(t('包名'), input('name', { class: 'mono', placeholder: '@acme/dsh-crm', disabled: plugin !== undefined }, nameError), null, nameError),
+            field(t('包名'), input('name', { class: 'mono', placeholder: '@dsmatrix/dsh-crm', disabled: plugin !== undefined }, nameError), null, nameError),
             field(t('版本'), input('version', { class: 'mono', placeholder: '1.0.0' }, versionError), t('仅支持精确版本号，不能填写范围'), versionError)),
           h('div', { class: 'field-row' },
             field(t('安装来源'), select([['npm', t('npm 仓库')], ['git', t('Git 仓库')]], draft.type, (value) => { draft.type = value === 'git' ? 'git' : 'npm'; draw() }, t('安装来源'))),

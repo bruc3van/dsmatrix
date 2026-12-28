@@ -1120,19 +1120,19 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
       // on_failure + succeeded -> must NOT push to that chat
       const onFailJobId = await makeJobForNotify('仅失败告警任务', 'on_failure', 'cid_ding_notify_on_fail')
       const hitsBeforeOnFailOk = imOutboundHits.length
-      const onFailOkRunId = await runJobToTerminal(onFailJobId, 0)
+      await runJobToTerminal(onFailJobId, 0)
       await new Promise((r) => setTimeout(r, 150))
       assert.equal(
-        imOutboundHits.slice(hitsBeforeOnFailOk).some((h) => String(h.body).includes(onFailOkRunId)),
+        imOutboundHits.slice(hitsBeforeOnFailOk).some((h) => String(h.body).includes('cid_ding_notify_on_fail')),
         false,
         'notifyPolicy=on_failure must not push card when run succeeds',
       )
 
       // on_failure + failed -> MUST push failure alert card
       const hitsBeforeOnFailErr = imOutboundHits.length
-      const onFailErrRunId = await runJobToTerminal(onFailJobId, 1, 'simulated_exit_error')
+      await runJobToTerminal(onFailJobId, 1, 'simulated_exit_error')
       assert.equal(
-        await waitOutboundMatch(hitsBeforeOnFailErr, onFailErrRunId),
+        await waitOutboundMatch(hitsBeforeOnFailErr, 'simulated_exit_error'),
         true,
         'notifyPolicy=on_failure must push alert card when run fails',
       )
@@ -1140,9 +1140,9 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
       // always + succeeded -> MUST push completion card
       const alwaysJobId = await makeJobForNotify('总是通知任务', 'always', 'cid_ding_notify_always')
       const hitsBeforeAlwaysOk = imOutboundHits.length
-      const alwaysOkRunId = await runJobToTerminal(alwaysJobId, 0)
+      await runJobToTerminal(alwaysJobId, 0)
       assert.equal(
-        await waitOutboundMatch(hitsBeforeAlwaysOk, alwaysOkRunId),
+        await waitOutboundMatch(hitsBeforeAlwaysOk, 'cid_ding_notify_always'),
         true,
         'notifyPolicy=always must push completion card when run succeeds',
       )
@@ -1162,7 +1162,7 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
       )
       assert.equal(imRunDone.status, 200)
       assert.equal(
-        await waitOutboundMatch(hitsBeforeImRunDone, feishuJson.runId),
+        await waitOutboundMatch(hitsBeforeImRunDone, 'DSMatrix 任务已完成'),
         true,
         'IM-triggered run completion must push result card back to bound IM chat',
       )

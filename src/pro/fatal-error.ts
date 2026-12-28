@@ -92,12 +92,15 @@ function sanitizeUpstreamText(text: string): string {
     .trim()
 }
 
-function capFatalDetail(text: string, maxChars = MAX_FATAL_DETAIL_CHARS): string {
+function capFatalDetail(text: string, chinese: boolean, maxChars = MAX_FATAL_DETAIL_CHARS): string {
   if (text.length <= maxChars) return text
   const head = text.slice(0, FATAL_DETAIL_HEAD_CHARS)
   const tail = text.slice(-FATAL_DETAIL_TAIL_CHARS)
-  const omitted = text.length - head.length - tail.length
-  return `${head}\n... [truncated ${String(Math.max(1, omitted))} chars] ...\n${tail}`
+  const omitted = Math.max(1, text.length - head.length - tail.length)
+  const marker = chinese
+    ? `… [已省略 ${String(omitted)} 个字符] …`
+    : `... [truncated ${String(omitted)} chars] ...`
+  return `${head}\n${marker}\n${tail}`
 }
 
 function extractErrorCode(value: unknown): string | undefined {
@@ -190,12 +193,12 @@ export function formatFatalErrorForDisplay(
 
   if (isAddressInUse) {
     message = chinese
-      ? '本地服务监听端口被占用，请关闭冲突进程后重试（EADDRINUSE）'
-      : 'The local service port is already in use. Close the conflicting process and try again (EADDRINUSE).'
+      ? '本地服务监听端口被占用，请关闭冲突进程后重试'
+      : 'The local service port is already in use. Close the conflicting process and try again.'
   } else if (isLocalConnectionFailure) {
     message = chinese
-      ? `无法连接本地运行服务，请检查本机代理或安全软件设置后重试${rootCode !== undefined ? `（${rootCode}）` : ''}`
-      : `Unable to connect to the local runtime service. Check your local proxy or security software settings and try again${rootCode !== undefined ? ` (${rootCode})` : ''}.`
+      ? '无法连接本地运行服务，请检查本机代理或安全软件设置后重试'
+      : 'Unable to connect to the local runtime service. Check your local proxy or security software settings and try again.'
   } else if (isHostExited) {
     message = chinese
       ? '本地运行服务异常退出，可尝试禁用第三方插件后重启'
@@ -214,7 +217,7 @@ export function formatFatalErrorForDisplay(
   }
 
   const rawDetail = chain.detailBlocks.join('\n\n')
-  const detail = capFatalDetail(sanitizeUpstreamText(rawDetail !== '' ? rawDetail : rawPrimary))
+  const detail = capFatalDetail(sanitizeUpstreamText(rawDetail !== '' ? rawDetail : rawPrimary), chinese)
   const cleanedSummary = sanitizeUpstreamText(coreMessage) || message
   const logSummary = rootCode !== undefined && !cleanedSummary.includes(rootCode)
     ? `${cleanedSummary} (${rootCode})`

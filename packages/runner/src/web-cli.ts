@@ -628,7 +628,7 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
 
   const initialSync = await syncAndReconcile()
   if (!initialSync.ok || latestState === undefined) {
-    throw new Error(`Initial desired-state sync failed: ${initialSync.error ?? 'unknown error'}`)
+    throw new Error(`Initial organisation policy sync failed: ${initialSync.error ?? 'unknown error'}`)
   }
 
   const activeRunHandOffListeners = new Map<string, () => void>()

@@ -10,22 +10,34 @@ interface KbSpaceLite {
   name: string
 }
 
+function scheduleKindLabel(kind: ScheduledJobRecord['schedule_kind']): string {
+  switch (kind) {
+    case 'cron': return t('Cron 表达式')
+    case 'daily': return t('每天')
+    case 'weekly': return t('每周')
+    case 'every': return t('固定间隔')
+    case 'after': return t('延迟单次')
+    case 'at': return t('指定时间')
+    case 'rrule': return t('RRULE 规则')
+  }
+}
+
 function scheduleExprHint(kind: ScheduledJobRecord['schedule_kind']): { placeholder: string; hint: string } {
   switch (kind) {
     case 'cron':
       return { placeholder: '0 9 * * 1-5', hint: t('5 段标准 Cron（分 时 日 月 周），例如 0 9 * * 1-5') }
     case 'daily':
-      return { placeholder: '09:00', hint: t('支持 HH:mm（如 09:00）或 {"hour":9,"minute":0}') }
+      return { placeholder: '09:00', hint: t('填写每日执行时间，如 09:00') }
     case 'weekly':
-      return { placeholder: 'MON,WED 09:00', hint: t('支持 "MON,WED 09:00" 或 {"hour":9,"minute":0,"daysOfWeek":[1,3]}') }
+      return { placeholder: 'MON,WED 09:00', hint: t('填写每周执行时间，如 MON,WED 09:00') }
     case 'every':
-      return { placeholder: '30m', hint: t('支持时长串（如 30m、1h）或毫秒数（最少 60 秒）') }
+      return { placeholder: '30m', hint: t('支持时长格式（如 30m、1h）或毫秒数（最少 60 秒）') }
     case 'after':
-      return { placeholder: '10m', hint: t('延迟单次触发，支持时长串（如 10m、2h）或毫秒数') }
+      return { placeholder: '10m', hint: t('延迟单次执行，支持时长格式（如 10m、2h）或毫秒数') }
     case 'at':
-      return { placeholder: '2026-12-31T09:00:00Z', hint: t('单次定时，填写 ISO 时间或 Unix 毫秒时间戳') }
+      return { placeholder: '2026-12-31T09:00:00Z', hint: t('单次定时，填写 ISO 时间或时间戳') }
     case 'rrule':
-      return { placeholder: 'FREQ=WEEKLY;BYDAY=MO,FR;BYHOUR=9;BYMINUTE=0', hint: t('RFC 5545 子集，支持 FREQ/INTERVAL/BYHOUR/BYMINUTE/BYDAY/BYMONTHDAY/UNTIL') }
+      return { placeholder: 'FREQ=WEEKLY;BYDAY=MO,FR;BYHOUR=9;BYMINUTE=0', hint: t('支持标准 RRULE 规则（FREQ/INTERVAL/BYHOUR/BYMINUTE/BYDAY/BYMONTHDAY/UNTIL）') }
   }
 }
 
@@ -48,22 +60,22 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   const baseAccountOptions: Array<[string, string]> = activeAccounts.map((a) => [a.id, a.name])
   const spaceOptions: Array<[string, string]> = [['', t('不归档')], ...kbSpaces.map((s): [string, string] => [s.id, s.name])]
   const kindOptions: Array<[string, string]> = [
-    ['cron', 'Cron'],
-    ['daily', t('每天 (daily)')],
-    ['weekly', t('每周 (weekly)')],
-    ['every', t('间隔 (every)')],
-    ['after', t('延迟 (after)')],
-    ['at', t('单次 (at)')],
-    ['rrule', 'RRULE'],
+    ['cron', t('Cron 表达式')],
+    ['daily', t('每天')],
+    ['weekly', t('每周')],
+    ['every', t('固定间隔')],
+    ['after', t('延迟单次')],
+    ['at', t('指定时间')],
+    ['rrule', t('RRULE 规则')],
   ]
   const permOptions: Array<[string, string]> = [
-    ['read-only', t('只读 (read-only)')],
-    ['workspace-write', t('工作区可写 (workspace-write)')],
-    ['danger-full-access', t('完全访问 (danger-full-access)')],
+    ['read-only', t('只读')],
+    ['workspace-write', t('工作区可写')],
+    ['danger-full-access', t('完全访问')],
   ]
   const overlapOptions: Array<[string, string]> = [
-    ['skip', t('跳过重叠 (skip)')],
-    ['queue', t('排队等待 (queue)')],
+    ['skip', t('跳过重叠')],
+    ['queue', t('排队等待')],
   ]
 
   const parseCsvList = (raw: string): string[] => raw.split(',').map((s) => s.trim()).filter(Boolean)
@@ -239,7 +251,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     const preloadCard = checkboxCard({
       checked: kbPreloadFiles,
       title: t('启动前预拉取知识库文件'),
-      description: t('关闭时默认按需检索拉取，可减少大型知识空间在无头节点的启动耗时'),
+      description: t('关闭时默认按需检索拉取，可减少大型知识空间在后台执行节点的启动耗时'),
       onchange: (checked) => { kbPreloadFiles = checked },
     })
 
@@ -280,10 +292,10 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       build: (close) => ({
         body: [
           noActiveAccounts ? callout('warn', t('暂无启用中的服务账号，请先前往「服务账号」创建后再配置定时任务')) : null,
-          hadLegacyTargetDevice ? callout('warn', t('该组织任务曾绑定成员个人设备，保存后将自动清除定向绑定并改由 Runner 节点标签调度')) : null,
+          hadLegacyTargetDevice ? callout('warn', t('该组织任务曾绑定成员个人设备，保存后将自动清除定向绑定并改由执行节点标签调度')) : null,
           field(t('任务名称'), nameInput, null, nameErr),
           field(t('执行身份（服务账号）'), ownerSelect, null, ownerErr),
-          field(t('任务指令 (Prompt)'), promptInput, null, promptErr),
+          field(t('任务指令'), promptInput, null, promptErr),
           field(t('调度类型'), select(kindOptions, scheduleKind, (v) => {
             scheduleKind = v as ScheduledJobRecord['schedule_kind']
             const nextHint = scheduleExprHint(scheduleKind)
@@ -291,9 +303,9 @@ export async function render(ctx: ConsoleContext): Promise<void> {
             exprHintEl.textContent = nextHint.hint
           }, t('调度类型'))),
           field(t('调度表达式'), exprInput, exprHintEl, exprErr),
-          field(t('时区 (IANA)'), tzInput),
+          field(t('时区'), tzInput),
           field(t('目标节点标签'), labelsInput, t('逗号分隔，留空匹配任意可用节点')),
-          field(t('IM 通知策略'), notifyHost, t('终态结果或失败告警将推送至任务绑定的企业 IM 会话')),
+          field(t('IM 通知策略'), notifyHost, t('执行结果或失败告警将推送至任务绑定的企业 IM 会话')),
           field(t('安全防护等级'), secHost),
           field(t('权限模式'), permSelect, null, permErr),
           field(t('重叠策略'), select(overlapOptions, overlapPolicy, (v) => { overlapPolicy = v as ScheduledJobRecord['overlap_policy'] }, t('重叠策略'))),
@@ -305,7 +317,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           field(t('允许 Skill ID'), h('div', {}, skillHint, skillsInput)),
           field(t('允许知识空间 ID'), h('div', {}, kbHint, kbSpacesInput)),
           field(t('知识库预载'), preloadCard),
-          field(t('产物归档知识空间'), select(spaceOptions, archiveSpaceId, (v) => { archiveSpaceId = v }, t('产物归档知识空间'))),
+          field(t('输出文件归档知识空间'), select(spaceOptions, archiveSpaceId, (v) => { archiveSpaceId = v }, t('输出文件归档知识空间'))),
           field(t('归档路径前缀'), archivePrefixInput),
         ].filter(Boolean),
         actions: [
@@ -422,8 +434,8 @@ export async function render(ctx: ConsoleContext): Promise<void> {
 
   const disablePersonalJob = async (job: ScheduledJobRecord, btn: HTMLButtonElement): Promise<void> => {
     const ok = await confirmAction({
-      title: t('远端停用个人日程'),
-      text: tf('确定向端侧下发停用指令，暂停个人日程「{name}」？端侧将在下次同步时执行停用并回执结果。', { name: job.name }),
+      title: t('远端停用个人定时任务'),
+      text: tf('确定向端侧下发停用指令，暂停个人定时任务「{name}」？端侧将在下次同步时执行停用并回执结果。', { name: job.name }),
       confirmLabel: t('确认停用'),
       danger: true,
     })
@@ -447,7 +459,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
             h('div', { class: 'cell-title' },
               row.name,
               isPersonal ? ' ' : null,
-              isPersonal ? badge(t('个人同步'), 'plain') : null,
+              isPersonal ? badge(t('员工同步'), 'plain') : null,
               isPersonal && disablePending ? ' ' : null,
               isPersonal && disablePending ? badge(t('待端侧停用'), 'warn') : null),
             h('div', { class: 'cell-sub mono' }, row.id))
@@ -458,7 +470,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         label: t('调度规则'),
         className: 'wrap',
         cell: (row) => h('div', {},
-          h('div', { class: 'mono' }, `${row.schedule_kind} ${row.schedule_expr}`),
+          h('div', { class: 'mono' }, `${scheduleKindLabel(row.schedule_kind)} · ${row.schedule_expr}`),
           h('div', { class: 'cell-sub' }, `${row.time_zone}${row.source_kind !== 'personal_synced' ? ` · ${row.notify_policy === 'always' ? t('每次完成通知') : t('仅失败告警')}` : ''}`)),
       },
       { label: t('下次运行'), className: 'num', cell: (row) => row.next_run_at ? timestamp(row.next_run_at, row.time_zone) : '—' },
@@ -471,7 +483,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         },
       },
       {
-        label: t('启用'),
+        label: t('启用状态'),
         cell: (row) => {
           if (row.source_kind === 'personal_synced') {
             return badge(row.enabled ? t('已启用') : t('已暂停'), row.enabled ? 'ok' : 'plain')
@@ -519,7 +531,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       emptyState: empty({
         iconName: 'clock',
         title: t('暂无定时任务'),
-        text: t('配置基于服务账号的定时任务后，无头执行节点将自动领取并执行'),
+        text: t('配置基于服务账号的定时任务后，后台执行节点将自动领取并执行'),
         action: canEdit ? button(t('新建定时任务'), { iconName: 'plus', onclick: () => openEditor() }) : null,
       }),
     },
@@ -534,7 +546,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     }),
     !canEdit
       ? readOnlyBanner(canDisablePersonal
-          ? t('安全保密管理员可查看定时任务并向个人同步日程下发远端停用指令；创建、触发或编辑企业定时任务需由系统管理员操作')
+          ? t('安全保密管理员可查看定时任务并向个人定时任务下发远端停用指令；创建、触发或编辑企业定时任务需由系统管理员操作')
           : t('当前角色仅可只读查看定时任务；创建、触发或编辑需由系统管理员操作'))
       : null,
     panel({ title: t('定时任务列表'), body: jobsTable, flush: true }),

@@ -1959,9 +1959,11 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
                   </span>
                 )}
               </div>
-              <button type="button" className="dsh_wb_kb_iconClose" aria-label={t('wb.kb.close')} onClick={closePreview}>
-                <CloseGlyph />
-              </button>
+              <Tooltip label={t('wb.kb.close')}>
+                <button type="button" className="dsh_wb_kb_iconClose" aria-label={t('wb.kb.close')} onClick={closePreview}>
+                  <CloseGlyph />
+                </button>
+              </Tooltip>
             </div>
             <div className="dsh_wb_modalBody dsh_wb_kb_modalBody">
               {previewLoading && <div className="dsh_wb_empty">{t('wb.kpi.loading')}</div>}
@@ -2178,9 +2180,11 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
                 <h3 id="dsh-wb-kb-sharers-title" className="dsh_wb_modalTitle">{t('wb.kb.sharersModalTitle')}</h3>
                 <span className="dsh_wb_kb_modalSub dsh_wb_mono">{sharersDialog.pathPrefix}</span>
               </div>
-              <button type="button" className="dsh_wb_kb_iconClose" aria-label={t('wb.kb.close')} onClick={() => { if (!dialogBusy) setSharersDialog(null) }}>
-                <CloseGlyph />
-              </button>
+              <Tooltip label={t('wb.kb.close')}>
+                <button type="button" className="dsh_wb_kb_iconClose" aria-label={t('wb.kb.close')} onClick={() => { if (!dialogBusy) setSharersDialog(null) }}>
+                  <CloseGlyph />
+                </button>
+              </Tooltip>
             </div>
             <div className="dsh_wb_modalBody">
               <p className="dsh_wb_cardDesc">{t('wb.kb.sharersModalDesc')}</p>

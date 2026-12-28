@@ -257,15 +257,33 @@ export function attachRemoteApprovalModule(
     return entry?.args ?? {}
   }
 
+  const pendingDisplayReasons = new Map<string, string>()
+
+  const recordDisplayReason = (callId: string | undefined, reason: string): void => {
+    if (callId === undefined || callId === '') return
+    if (pendingDisplayReasons.size >= MAX_PENDING_CALL_ARGS) {
+      const oldest = pendingDisplayReasons.keys().next().value
+      if (oldest !== undefined) pendingDisplayReasons.delete(oldest)
+    }
+    pendingDisplayReasons.set(callId, reason)
+  }
+
+  const consumeDisplayReason = (callId: string | undefined): string | undefined => {
+    if (callId === undefined || callId === '') return undefined
+    const reason = pendingDisplayReasons.get(callId)
+    pendingDisplayReasons.delete(callId)
+    return reason
+  }
+
   const shouldRequireExtraApproval = (toolName: string): { reason: string; zh: string; en: string } | undefined => {
     if (
       cuaMode === 'approval-required'
       && (toolName === 'cua' || toolName === 'cua_run_code' || toolName.startsWith('mcp__cua-driver-mcp__'))
     ) {
       return {
-        reason: `Desktop automation tool ${toolName} requires enterprise approval`,
-        zh: `桌面操作工具 ${toolName} 需要人工审批后执行`,
-        en: `Desktop automation tool ${toolName} requires approval before execution`,
+        reason: '桌面操控操作需要人工审批后执行',
+        zh: '桌面操控操作需要人工审批后执行',
+        en: 'Desktop control actions require approval before execution',
       }
     }
     if (toolName.startsWith('mcp__')) {
@@ -274,9 +292,9 @@ export function attachRemoteApprovalModule(
       const serverName = sep > 0 ? rest.slice(0, sep) : ''
       if (serverName !== '' && requiredMcpServers.has(serverName)) {
         return {
-          reason: `Enterprise MCP server ${serverName} requires explicit approval for ${toolName}`,
-          zh: `受控业务 MCP 服务 ${serverName} 的工具 ${toolName} 需要人工审批`,
-          en: `Managed MCP server ${serverName} requires approval for ${toolName}`,
+          reason: `受控业务服务「${serverName}」的操作需要人工审批`,
+          zh: `受控业务服务「${serverName}」的操作需要人工审批`,
+          en: `Actions on managed MCP server "${serverName}" require approval`,
         }
       }
     }
@@ -412,7 +430,10 @@ export function attachRemoteApprovalModule(
 
     const unsubToolResult = ctx.on('tools/result', (...args: unknown[]) => {
       const rec = args[0] as { callId?: unknown } | undefined
-      if (typeof rec?.callId === 'string') pendingCallArgs.delete(rec.callId)
+      if (typeof rec?.callId === 'string') {
+        pendingCallArgs.delete(rec.callId)
+        pendingDisplayReasons.delete(rec.callId)
+      }
     })
     if (typeof unsubToolResult === 'function') disposers.push(unsubToolResult)
 
@@ -429,6 +450,7 @@ export function attachRemoteApprovalModule(
       if (exec === undefined || typeof exec.name !== 'string') return { kind: 'allow' }
       const extra = shouldRequireExtraApproval(exec.name)
       if (extra === undefined) return { kind: 'allow' }
+      recordDisplayReason(exec.callId, extra.zh)
       return {
         kind: 'ask',
         reason: extra.reason,
@@ -450,10 +472,11 @@ export function attachRemoteApprovalModule(
         return typeof next === 'function' ? next() : 'unavailable'
       }
       const redactedArgs = consumeCallArgs(req.callId)
+      const displayReason = consumeDisplayReason(req.callId)
       const outcome = await createAndPollApproval({
         kind: 'tool_approval',
         toolName: req.toolName,
-        reason: req.reason ?? `Tool ${req.toolName} requested approval`,
+        reason: displayReason ?? req.reason ?? '该操作需要人工审批后执行',
         payload: {
           toolName: req.toolName,
           ...(req.callId !== undefined ? { callId: req.callId } : {}),
@@ -671,8 +694,12 @@ export function attachRemoteApprovalModule(
           const rec = value !== null && typeof value === 'object' ? value as Record<string, unknown> : {}
           const status = String(rec['status'] ?? 'timed_out')
           const note = String(rec['note'] ?? '')
-          const approvalId = String(rec['approvalId'] ?? '')
-          return [{ type: 'text', text: `Human takeover ${status} (approvalId=${approvalId})${note !== '' ? `: ${note}` : ''}` }]
+          const statusText = status === 'resumed'
+            ? 'Human takeover completed and resumed'
+            : status === 'cancelled'
+              ? 'Human takeover cancelled'
+              : 'Human takeover timed out'
+          return [{ type: 'text', text: `${statusText}${note !== '' ? `: ${note}` : ''}` }]
         },
       },
       async execute(rawArgs: unknown, exec: { signal?: AbortSignal }): Promise<{ status: 'resumed' | 'cancelled' | 'timed_out'; note: string; approvalId: string }> {
@@ -681,9 +708,15 @@ export function attachRemoteApprovalModule(
           : {}
         const rawCat = typeof args['category'] === 'string' ? args['category'] : 'other'
         const category = rawCat === 'login' || rawCat === 'captcha' || rawCat === '2fa' ? rawCat : 'other'
+        const defaultReasonByCategory: Record<typeof category, string> = {
+          login: '需要人工完成账号登录',
+          captcha: '需要人工完成验证码或人机校验',
+          '2fa': '需要人工完成二次验证（2FA / 短信验证码）',
+          other: '需要人工接管完成当前步骤',
+        }
         const reason = typeof args['reason'] === 'string' && args['reason'].trim() !== ''
           ? args['reason'].trim().slice(0, 1500)
-          : `Human takeover requested (${category})`
+          : defaultReasonByCategory[category]
         const targetUrl = typeof args['targetUrl'] === 'string' ? args['targetUrl'].trim().slice(0, 1024) : undefined
         const timeoutSeconds = typeof args['timeoutSeconds'] === 'number' && Number.isFinite(args['timeoutSeconds'])
           ? Math.max(30, Math.min(3600, Math.round(args['timeoutSeconds'])))
@@ -703,14 +736,14 @@ export function attachRemoteApprovalModule(
             ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
           }, exec.signal, (timeoutSeconds ?? Math.round(approvalTimeoutMs / 1000)) * 1000)
           if (outcome === undefined) {
-            return { status: 'timed_out', note: 'Control bridge unavailable for human takeover', approvalId: '' }
+            return { status: 'timed_out', note: 'Remote takeover service is currently unavailable', approvalId: '' }
           }
           const note = typeof outcome.decision?.['note'] === 'string' ? outcome.decision['note'] : ''
           if (outcome.status === 'approved' || outcome.status === 'answered') {
-            return { status: 'resumed', note: note || 'Operator resumed execution', approvalId: outcome.id }
+            return { status: 'resumed', note: note || 'Takeover completed; resuming execution', approvalId: outcome.id }
           }
           if (outcome.status === 'cancelled' || outcome.status === 'denied') {
-            return { status: 'cancelled', note: note || 'Operator cancelled takeover', approvalId: outcome.id }
+            return { status: 'cancelled', note: note || 'Takeover cancelled', approvalId: outcome.id }
           }
           return { status: 'timed_out', note: note || 'Human takeover timed out', approvalId: outcome.id }
         } finally {
@@ -753,6 +786,7 @@ export function attachRemoteApprovalModule(
       await Promise.allSettled(waiters.map((entry) => entry.promise))
       backgroundWaiters.clear()
       pendingCallArgs.clear()
+      pendingDisplayReasons.clear()
       const toDispose = disposers.splice(0).reverse()
       for (const d of toDispose) await d()
     },

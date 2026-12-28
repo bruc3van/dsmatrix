@@ -42,7 +42,7 @@ If upstream desktop packages in the submodule need rebuilding after patch change
 - `packages/enterprise-host-plugin/`: host-only Cordis runtime governance plugin (`auth`, `telemetry`, `scheduleSync`, `remoteApproval`) with zero client bundle and zero static `@deepseek-ai/*` imports.
 - `packages/runner/`: isolated headless task runner, Linux `dsmatrix` Web CLI, local control bridge, and authenticated virtual-desktop noVNC bridge.
 - `packages/orchestrator/`: least-privilege container orchestrator proxy supporting both `docker` and `kubernetes` drivers (isolated from `apps/server`); Kubernetes manifests live in `deploy/k8s/`.
-- `packages/protocol/`, `apps/server/`, `apps/console/`: shared enterprise desire-state protocol (`PROTOCOL_VERSION = 16`, including `cua.mode` and `schedule`), management server, LLM/MCP proxy, IM webhook gateway, `/app/:workspaceId/*` reverse proxy, and TypeScript + `esbuild` Web Admin Console.
+- `packages/protocol/`, `apps/server/`, `apps/console/`: shared enterprise desired-state protocol (`PROTOCOL_VERSION = 18`, including `cua.mode`, `schedule`, knowledge self-service, cloud workspace, and cloud isolated browser policies), management server, LLM/MCP proxy, IM webhook gateway, `/app/:workspaceId/*` reverse proxy, and TypeScript + `esbuild` Web Admin Console.
 
 ## Verification
 
@@ -124,4 +124,4 @@ pnpm run check:mac-signature
 ## Releasing a version
 
 - **Desktop client (`v*`)**: Push a `v*` tag to trigger `.github/workflows/release.yml`, which validates the tag, builds and tests all four targets (`mac-arm64`, `mac-x64`, `win-x64`, `linux-x64`) using `node scripts/package-desktop.mjs <target> --release`, generates `SHA256SUMS.txt` and `dsmatrix-latest.json`, and publishes the GitHub Release.
-- **Management console and server (`console-v*`)**: Keep `apps/server/package.json` and `apps/console/package.json` at the same version and push a `console-v*` tag to trigger `.github/workflows/release-console.yml`, which runs server and gateway checks against PostgreSQL before building, smoke-testing, and publishing all 5 container images (`dsmatrix-server`, `dsmatrix-orchestrator`, `dsmatrix-runner`, `dsmatrix-web`, `dsmatrix-virtual-desktop`) to GHCR and the GitHub Release. Kubernetes manifests are provided in `deploy/k8s/`.
+- **Management console and server (`console-v*`)**: Keep `apps/server/package.json` and `apps/console/package.json` at the same version and push a `console-v*` tag to trigger `.github/workflows/release-console.yml`, which runs server and gateway checks against PostgreSQL before building, smoke-testing, and publishing all 6 container images (`dsmatrix-server`, `dsmatrix-orchestrator`, `dsmatrix-runner`, `dsmatrix-web`, `dsmatrix-virtual-desktop`, `dsmatrix-browser-pool`) to GHCR and the GitHub Release. Kubernetes manifests are provided in `deploy/k8s/`.

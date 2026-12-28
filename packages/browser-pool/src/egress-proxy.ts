@@ -278,7 +278,7 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
           port,
           protocol,
           ruleId: 'network.dns-non-public-ip',
-          reason: `Resolved non-public IP address (${entry.address})`,
+          reason: 'Target host resolves to a restricted internal network address',
           resolvedIps: allIps,
           at: Date.now(),
         })
@@ -286,7 +286,7 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
           ok: false,
           status: 403,
           ruleId: 'network.dns-non-public-ip',
-          reason: `Resolved non-public IP address (${entry.address})`,
+          reason: 'Target host resolves to a restricted internal network address',
         }
       }
     }

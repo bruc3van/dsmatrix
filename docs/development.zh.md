@@ -42,7 +42,7 @@ pnpm run build:knowledge-plugin
 - `packages/enterprise-host-plugin/`：纯 Host 运行时管控 Cordis 插件（`auth`、`telemetry`、`scheduleSync`、`remoteApproval`），无 Client 代码与 `@deepseek-ai/*` 静态导入。
 - `packages/runner/`：隔离无头任务执行器、Linux `dsmatrix` Web CLI、本地控制桥与虚拟桌面鉴权 noVNC 桥接进程。
 - `packages/orchestrator/`：独立最小权限容器编排代理（支持 `docker` 与 `kubernetes` 双驱动），与 `apps/server` 物理隔离；配套清单见 `deploy/k8s/`。
-- `packages/protocol/`、`apps/server/`、`apps/console/`：客户端与服务端共享的企业期望状态协议（`PROTOCOL_VERSION = 16`，含 `cua.mode` 与 `schedule` 策略）、管理服务端、模型/MCP 代理网关、IM Webhook 网关、`/app/:workspaceId/*` 反代与 TypeScript + `esbuild` 编译的 Web 管理控制台。
+- `packages/protocol/`、`apps/server/`、`apps/console/`：客户端与服务端共享的企业期望状态协议（`PROTOCOL_VERSION = 18`，含 `cua.mode`、`schedule`、知识空间自助管理、云端工作区与云端隔离浏览器策略）、管理服务端、模型/MCP 代理网关、IM Webhook 网关、`/app/:workspaceId/*` 反代与 TypeScript + `esbuild` 编译的 Web 管理控制台。
 
 ## 验证命令
 
@@ -124,4 +124,4 @@ pnpm run check:mac-signature
 ## 版本发布
 
 - **桌面客户端（`v*`）**：推送 `v*` 标签将触发 `.github/workflows/release.yml`，自动完成源码校验、四平台（`mac-arm64`、`mac-x64`、`win-x64`、`linux-x64`）`node scripts/package-desktop.mjs <target> --release` 打包、macOS 签名校验与冒烟测试、生成 `SHA256SUMS.txt` 与 `dsmatrix-latest.json` 在线更新清单并发布 GitHub Release。
-- **管理控制台与服务端（`console-v*`）**：保持 `apps/server/package.json` 与 `apps/console/package.json` 版本号一致，推送 `console-v*` 标签将触发 `.github/workflows/release-console.yml`，在真实 PostgreSQL 环境完成服务端与网关校验后，构建冒烟并发布 5 个容器镜像（`dsmatrix-server`、`dsmatrix-orchestrator`、`dsmatrix-runner`、`dsmatrix-web`、`dsmatrix-virtual-desktop`）至 GHCR 与对应 GitHub Release；Kubernetes 部署清单位于 `deploy/k8s/`。
+- **管理控制台与服务端（`console-v*`）**：保持 `apps/server/package.json` 与 `apps/console/package.json` 版本号一致，推送 `console-v*` 标签将触发 `.github/workflows/release-console.yml`，在真实 PostgreSQL 环境完成服务端与网关校验后，构建冒烟并发布 6 个容器镜像（`dsmatrix-server`、`dsmatrix-orchestrator`、`dsmatrix-runner`、`dsmatrix-web`、`dsmatrix-virtual-desktop`、`dsmatrix-browser-pool`）至 GHCR 与对应 GitHub Release；Kubernetes 部署清单位于 `deploy/k8s/`。

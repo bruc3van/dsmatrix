@@ -168,6 +168,10 @@ const SIGN_IN_ERRORS_ZH: Record<string, string> = {
   identity_conflict: '匹配到的组织成员已关联其他登录账号，请联系公司 IT 管理员核对。',
   password_login_disabled: '当前组织未启用账号密码登录，请使用企业 SSO 登录或联系公司 IT 管理员。',
   cross_site_request: '登录页面状态已失效，请回到登录入口重新开始。',
+  rate_limited: '操作过于频繁，请稍后再试。',
+  expired_token: '授权码已过期，请回到终端重新发起登录。',
+  invalid_user_code: '授权码无效或已使用，请核对后重试。',
+  service_account_operation_forbidden: '服务账号不支持直接登录，请改用个人企业账号。',
 }
 
 const SIGN_IN_ERRORS_CONSOLE_ZH: Record<string, string> = {
@@ -208,6 +212,21 @@ function passwordFormErrorText(lang: PageLanguage, code: string, lockedMinutes?:
   if (code === 'password_too_weak') return zh ? '密码须为 8–128 位，且同时包含英文字母与数字。' : 'Password must be 8–128 characters and include both letters and numbers.'
   if (code === 'password_unchanged') return zh ? '新密码不能与当前密码相同。' : 'New password must differ from current password.'
   return zh ? '邮箱或密码错误。' : 'Invalid email or password.'
+}
+
+function formatImErrorSummary(summary: string): string {
+  const trimmed = summary.trim()
+  if (trimmed === '') return ''
+  if (trimmed === 'workspace_wake_failed' || trimmed.startsWith('Cloud workspace failed to start')) {
+    return '云端工作区启动失败，请稍后重试或联系管理员。'
+  }
+  if (trimmed === 'workspace_escalation_failed') {
+    return '升级至云端虚拟桌面失败，请稍后重试或联系管理员。'
+  }
+  if (trimmed === 'device_offline') return '目标执行设备离线，未能完成执行。'
+  if (trimmed === 'timeout' || trimmed === 'timed_out') return '任务执行超时已自动中止。'
+  if (trimmed === 'cancelled_by_admin' || trimmed === 'cancelled') return '任务已被取消。'
+  return trimmed
 }
 
 function requestLang(req: { headers: Record<string, string | string[] | undefined> }, url: URL): PageLanguage {
@@ -584,32 +603,34 @@ export async function createApp(options: AppOptions): Promise<App> {
 
       const artifacts = await automationStore.listRunArtifacts(run.id)
       const statusLabel = run.status === 'succeeded'
-        ? '成功'
+        ? '已完成'
         : run.status === 'timed_out'
-          ? '超时'
+          ? '已超时'
           : run.status === 'cancelled'
             ? '已取消'
-            : '失败'
+            : '执行失败'
       const durationSec = run.started_at !== null && run.finished_at !== null
         ? Math.max(0, Math.round((Number(run.finished_at) - Number(run.started_at)) / 1000))
         : undefined
       const title = isFailure
-        ? `DSMatrix 任务${statusLabel}告警${jobName !== undefined ? ` · ${jobName}` : ''}`
-        : `DSMatrix 任务完成 · ${jobName ?? run.id}`
-      const lines = [
-        `状态：${statusLabel}（${run.status}）`,
-        `运行 ID：${run.id}`,
-      ]
-      if (durationSec !== undefined) lines.push(`耗时：${String(durationSec)}s`)
-      lines.push(`Token：输入 ${String(run.input_tokens)} / 输出 ${String(run.output_tokens)}`)
-      if (artifacts.length > 0) lines.push(`交付产物：${String(artifacts.length)} 个`)
-      if (run.error_summary !== null && run.error_summary !== '') lines.push(`摘要：${run.error_summary}`)
-      const body = lines.join('\n')
+        ? `DSMatrix 任务${statusLabel}${jobName !== undefined ? ` · ${jobName}` : ''}`
+        : `DSMatrix 任务已完成${jobName !== undefined ? ` · ${jobName}` : ''}`
       const publicBase = config.publicUrl.replace(/\/+$/u, '')
+      const readableError = run.error_summary !== null && run.error_summary !== ''
+        ? formatImErrorSummary(run.error_summary)
+        : ''
 
       for (const target of targets.values()) {
         const recipient = await store.user(target.targetUserId)
         const isAdminTarget = recipient !== undefined && isFullOrSplitAdminRole(recipient.role)
+        const lines = [`状态：${statusLabel}`]
+        if (durationSec !== undefined) lines.push(`耗时：${String(durationSec)} 秒`)
+        if (isAdminTarget && run.job_id !== null) {
+          lines.push(`Token：输入 ${String(run.input_tokens)} / 输出 ${String(run.output_tokens)}`)
+        }
+        if (artifacts.length > 0) lines.push(`输出文件：${String(artifacts.length)} 个`)
+        if (readableError !== '') lines.push(`说明：${readableError}`)
+        const body = lines.join('\n')
         const actionUrl = isAdminTarget
           ? `${publicBase}/console/#/runs/${encodeURIComponent(run.id)}`
           : `${publicBase}/app/`
@@ -3650,7 +3671,26 @@ export async function createApp(options: AppOptions): Promise<App> {
       }
       throw new HttpError(401, 'unauthorized')
     }
-    if (actor.isAuditor === true) throw new HttpError(403, 'auditor_readonly', 'auditor cannot access takeover VNC')
+    const lang = pageLanguage(ctx.req.headers['accept-language'], ctx.url.searchParams.get('lang') ?? cookies(ctx.req)[LANG_COOKIE])
+    const zh = lang === 'zh'
+    const denyVnc = (code: string, apiMsg: string, zhTitle: string, enTitle: string, zhMsg: string, enMsg: string): boolean => {
+      if (acceptsHtml(ctx.req)) {
+        sendHtml(ctx.res, 403, messagePage(lang, zh ? zhTitle : enTitle, zh ? zhMsg : enMsg, host()))
+        return true
+      }
+      throw new HttpError(403, code, apiMsg)
+    }
+    if (actor.isAuditor === true) {
+      denyVnc(
+        'auditor_readonly',
+        'auditor cannot access takeover VNC',
+        '无权打开远程接管会话',
+        'Remote takeover access denied',
+        '安全审计员仅可只读查看记录，不能打开远程接管会话。',
+        'Security auditors have read-only access and cannot open remote takeover sessions.',
+      )
+      return
+    }
     const workspace = await webWorkspaceStore.getWorkspaceByDevice(nodeId) ?? await webWorkspaceStore.getWorkspace(nodeId)
     if (
       workspace === undefined
@@ -3660,22 +3700,49 @@ export async function createApp(options: AppOptions): Promise<App> {
       || workspace.vnc_internal_endpoint === null
       || workspace.vnc_internal_endpoint === ''
     ) {
-      throw new HttpError(403, 'vnc_unavailable', 'virtual desktop VNC is not active')
+      denyVnc(
+        'vnc_unavailable',
+        'virtual desktop VNC is not active',
+        '远程接管暂不可用',
+        'Remote takeover unavailable',
+        '当前云端虚拟桌面未处于运行状态，暂时无法连接远程接管画面。',
+        'This cloud virtual desktop is not running, so remote takeover is currently unavailable.',
+      )
+      return
     }
     const approval = await approvalStore.findActiveTakeoverForDevice(workspace.device_id, requestedApprovalId)
     if (approval === undefined || approval.user_id !== workspace.user_id || approval.device_id !== workspace.device_id) {
-      throw new HttpError(403, 'forbidden', 'no active takeover approval for this virtual desktop')
+      denyVnc(
+        'forbidden',
+        'no active takeover approval for this virtual desktop',
+        '接管请求已结束或不存在',
+        'Takeover request unavailable',
+        '该远程接管请求已结束、超时或不存在，请返回工作台或控制台刷新查看。',
+        'This remote takeover request has ended, expired, or does not exist. Return to your workbench or console to refresh.',
+      )
+      return
     }
     const runTriggeredBy = approval.run_id !== null ? (await automationStore.getRun(approval.run_id))?.triggered_by ?? null : null
     const subjectAccountKind = await approvalStore.getSubjectAccountKind(approval.user_id)
     if (!approvalStore.canAccessTakeoverVnc(approval, subjectAccountKind, runTriggeredBy, actor)) {
-      throw new HttpError(403, 'forbidden', 'not authorized to open takeover VNC')
+      denyVnc(
+        'forbidden',
+        'not authorized to open takeover VNC',
+        '无权访问该远程接管会话',
+        'Remote takeover access denied',
+        '当前账号无权打开该远程接管会话。',
+        'Your account is not permitted to open this remote takeover session.',
+      )
+      return
     }
     const devRow = await db.get<{ hostname: string | null }>(
       'SELECT hostname FROM devices WHERE tenant_id = $1 AND id = $2',
       [store.tenantId, workspace.device_id],
     )
-    const lang = pageLanguage(ctx.req.headers['accept-language'], ctx.url.searchParams.get('lang') ?? cookies(ctx.req)[LANG_COOKIE])
+    const rawHost = devRow?.hostname ?? ''
+    const deviceLabel = rawHost === '' || rawHost.startsWith('workspace-')
+      ? (zh ? '云端虚拟桌面' : 'Cloud virtual desktop')
+      : rawHost
     const canDecide = approvalStore.canDecideApproval(approval, subjectAccountKind, actor, 'resume')
     const decisionEndpoint = isConsoleAuth
       ? `/admin/api/approvals/${encodeURIComponent(approval.id)}/decision`
@@ -3683,7 +3750,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const html = renderVncTakeoverPage({
       lang,
       deviceId: workspace.device_id,
-      deviceLabel: devRow?.hostname ?? workspace.device_id,
+      deviceLabel,
       approvalId: approval.id,
       reason: approval.reason,
       expiresAtMs: Number(approval.expires_at),
@@ -3999,7 +4066,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       throw new HttpError(503, 'orchestrator_not_configured', 'Hosted workspace orchestrator is not configured')
     }
     if (config.orchestrator?.virtualDesktopImage === undefined) {
-      throw new HttpError(503, 'virtual_desktop_image_not_configured', 'DSMATRIX_VIRTUAL_DESKTOP_IMAGE is not configured')
+      throw new HttpError(503, 'virtual_desktop_image_not_configured', 'Virtual desktop is not enabled on this server')
     }
     const payload = (body !== null && typeof body === 'object' ? body : {}) as Record<string, unknown>
     const targetKind = payload['targetKind'] === 'virtual_desktop' ? 'virtual_desktop' : undefined
@@ -4243,8 +4310,8 @@ export async function createApp(options: AppOptions): Promise<App> {
       if (enabledBinding !== undefined && enabledBinding.enabled === 1) {
         void imGateway.sendNotification(outcome.imProvider as ImProvider, outcome.imChatId, {
           kind: 'run_result',
-          title: 'DSMatrix 工作区正在升档至虚拟桌面',
-          body: `任务已申请切换至完整虚拟桌面环境并将在就绪后自动续跑（续跑 ID: ${outcome.resumeRunId}）。`,
+          title: 'DSMatrix 正在升级至云端虚拟桌面',
+          body: '当前任务需要图形桌面环境，正在自动切换至云端虚拟桌面，就绪后将继续执行。',
           actionUrl: `${config.publicUrl.replace(/\/+$/u, '')}/app/`,
         }).catch(() => undefined)
       }
@@ -4541,12 +4608,18 @@ export async function createApp(options: AppOptions): Promise<App> {
     )
       ? await imGateway.resolveBinding(linkedRun.im_provider as ImProvider, linkedRun.im_chat_id)
       : undefined
+    const approvalTitle = created.kind === 'desktop_takeover'
+      ? 'DSMatrix 人工接管请求'
+      : created.kind === 'user_question'
+        ? 'DSMatrix 任务需要确认'
+        : 'DSMatrix 操作审批请求'
+    const approvalBody = created.reason
     if (pinnedApprovalBinding !== undefined && pinnedApprovalBinding.enabled === 1) {
       void imGateway.sendNotification(pinnedApprovalBinding.provider, pinnedApprovalBinding.external_chat_id, {
         kind: created.kind === 'desktop_takeover' ? 'takeover' : 'approval',
         approvalId: created.id,
-        title: created.kind === 'desktop_takeover' ? 'DSMatrix 人工接管请求' : 'DSMatrix 工具执行审批',
-        body: `${created.toolName ? `[${created.toolName}] ` : ''}${created.reason}`,
+        title: approvalTitle,
+        body: approvalBody,
         actionUrl,
       }).catch(() => undefined)
     } else if (linkedRun?.im_provider === null || linkedRun?.im_provider === undefined) {
@@ -4564,8 +4637,8 @@ export async function createApp(options: AppOptions): Promise<App> {
           void imGateway.sendNotification(binding.provider, binding.external_chat_id, {
             kind: created.kind === 'desktop_takeover' ? 'takeover' : 'approval',
             approvalId: created.id,
-            title: created.kind === 'desktop_takeover' ? 'DSMatrix 人工接管请求' : 'DSMatrix 工具执行审批',
-            body: `${created.toolName ? `[${created.toolName}] ` : ''}${created.reason}`,
+            title: approvalTitle,
+            body: approvalBody,
             actionUrl,
           }).catch(() => undefined)
         }
@@ -4827,8 +4900,8 @@ export async function createApp(options: AppOptions): Promise<App> {
         })
         void imGateway.sendNotification(provider, inbound.externalChatId, {
           kind: 'run_result',
-          title: 'DSMatrix 云端托管工作区未启用',
-          body: '当前组织策略已停用您的云端托管工作区执行，请联系管理员调整场景包策略。',
+          title: 'DSMatrix 云端工作区未开通',
+          body: '当前账号暂未开通云端工作区权限，请使用桌面客户端或联系管理员开通。',
           actionUrl: `${config.publicUrl.replace(/\/+$/u, '')}/app/`,
         }).catch(() => undefined)
         sendJson(ctx.res, 200, { ok: true, dispatched: false, reason: 'cloud_execution_disabled' })
@@ -4921,8 +4994,8 @@ export async function createApp(options: AppOptions): Promise<App> {
       const isAdminTarget = isFullOrSplitAdminRole(targetPerson.role)
       void imGateway.sendNotification(provider, inbound.externalChatId, {
         kind: 'run_result',
-        title: 'DSMatrix 任务已受理',
-        body: `任务已入队（ID: ${dispatchedRunId}）`,
+        title: 'DSMatrix 已收到你的任务',
+        body: '任务已开始准备执行，完成后将在此发送结果通知。',
         actionUrl: isAdminTarget
           ? `${config.publicUrl.replace(/\/+$/u, '')}/console/#/runs/${encodeURIComponent(dispatchedRunId)}`
           : `${config.publicUrl.replace(/\/+$/u, '')}/app/`,
@@ -11281,7 +11354,20 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (url.pathname === '/app' || url.pathname.startsWith('/app/')) {
       void webProxy.handleAppHttpRequest(req, res, url).catch((error: unknown) => {
         console.error('[web-proxy]', error)
-        if (!res.headersSent) sendJson(res, 502, { error: 'workspace_proxy_error' })
+        if (!res.headersSent) {
+          if (acceptsHtml(req)) {
+            const lang = requestLang(req, url)
+            const zh = lang === 'zh'
+            sendHtml(res, 502, messagePage(
+              lang,
+              zh ? '云端工作区连接异常' : 'Cloud workspace connection error',
+              zh ? '连接云端工作区时发生异常，请稍候刷新重试；如持续出现请联系管理员。' : 'An error occurred while connecting to your cloud workspace. Refresh shortly or contact your administrator.',
+              host(),
+            ))
+          } else {
+            sendJson(res, 502, { error: 'workspace_proxy_error' })
+          }
+        }
         else if (!res.writableEnded && !res.destroyed) res.destroy()
       })
       return

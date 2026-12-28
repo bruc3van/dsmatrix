@@ -308,15 +308,15 @@ const KNOWN_ERRORS: Record<string, string> = {
   invalid_device_limit_policy: t('设备超限策略无效'),
   invalid_idle_timeout_enabled: t('静默超时开关无效'),
   invalid_idle_timeout_minutes: t('静默超时时长须为 15–1440 分钟的整数'),
-  orchestrator_not_configured: t('服务端尚未配置托管工作区编排服务（DSMATRIX_ORCHESTRATOR_URL）'),
-  workspace_not_found: t('未找到指定的托管工作区'),
-  workspace_capacity_exceeded: t('当前活跃托管工作区数量已达上限，请稍后重试或先休眠闲置工作区'),
+  orchestrator_not_configured: t('服务端尚未配置云端工作区编排服务（DSMATRIX_ORCHESTRATOR_URL）'),
+  workspace_not_found: t('未找到指定的云端工作区'),
+  workspace_capacity_exceeded: t('当前活跃云端工作区数量已达上限，请稍后重试或先休眠闲置工作区'),
   invalid_password_login_enabled: t('账号密码登录开关无效'),
   invalid_password_login_mode: t('账号密码登录策略无效'),
   password_login_mode_required: t('当前处于「仅管理员应急」模式，请使用三态密码登录策略明确变更，避免旧字段误降级'),
   last_sign_in_method: t('至少需保留一种正式登录方式，无法关闭当前唯一的登录方式'),
   kb_space_in_use: t('该知识空间仍被活跃场景包引用，请先从相关场景包移除后再归档'),
-  kb_slug_exists: t('空间标识（slug）已被使用，请换一个标识'),
+  kb_slug_exists: t('空间标识已被使用，请换一个标识'),
   kb_path_conflict: t('目标路径与已有文件或目录前缀冲突'),
   kb_quota_exceeded: t('已超出企业知识库存储配额，请清理历史文件或调高配额'),
   kb_space_quota_exceeded: t('已超出该知识空间的容量上限，请清理文件或调高空间配额'),
@@ -340,7 +340,7 @@ const KNOWN_ERRORS: Record<string, string> = {
   kb_contributions_disabled: t('该空间已关闭员工共享投稿'),
   kb_preview_unsupported: t('该文件类型或体积暂不支持在线预览，请下载查看'),
   kb_submission_already_reviewed: t('该投稿已审核完成，无法重复操作'),
-  invalid_kb_slug: t('空间标识（slug）格式不合法或使用了保留名称'),
+  invalid_kb_slug: t('空间标识格式不合法或使用了保留名称'),
   invalid_kb_path: t('目标路径不合法（禁止绝对路径、..、Windows 非法字符或保留名）'),
   invalid_kb_name: t('空间名称须为 1–120 个字符'),
   invalid_kb_quota: t('存储配额超出允许范围'),
@@ -377,13 +377,13 @@ const KNOWN_ERRORS: Record<string, string> = {
   service_account_not_found: t('未找到该服务账号'),
   service_account_operation_forbidden: t('服务账号不支持该个人成员操作'),
   service_account_disabled: t('该服务账号已停用，无法触发运行'),
-  service_account_owner_required: t('请为服务账号指定一名在职自然人责任人'),
-  owner_must_be_active_human: t('服务账号责任人必须是在职自然人成员'),
+  service_account_owner_required: t('请为服务账号指定一名在职成员作为责任人'),
+  owner_must_be_active_human: t('服务账号责任人必须是在职成员'),
   invalid_owner_user: t('执行身份账号不存在、已停用或不是有效的服务账号'),
   service_account_email_header_incompatible: t('服务账号无邮箱，无法关联必填 user.email 身份头的代理 MCP'),
-  runner_token_invalid: t('Runner 注册令牌无效或已撤销'),
-  runner_token_expired: t('Runner 注册令牌已过期'),
-  runner_token_exhausted: t('Runner 注册令牌已达到使用次数上限'),
+  runner_token_invalid: t('节点注册令牌无效或已撤销'),
+  runner_token_expired: t('节点注册令牌已过期'),
+  runner_token_exhausted: t('节点注册令牌已达到使用次数上限'),
   runner_token_not_found: t('未找到该注册令牌'),
   runner_not_found: t('未找到该执行节点'),
   runner_revoked: t('该执行节点已被吊销'),
@@ -405,51 +405,51 @@ const KNOWN_ERRORS: Record<string, string> = {
   invalid_notify_policy: t('通知策略无效'),
   kb_archive_forbidden: t('当前操作者对所选归档知识空间或目录缺少维护权限'),
   run_not_found: t('未找到该运行记录'),
-  lease_expired_or_mismatch: t('运行租约已过期或已被其他节点接管'),
-  artifact_not_found: t('未找到该交付产物'),
-  artifact_blob_not_found: t('未找到交付产物文件内容对象'),
-  artifact_too_large: t('交付产物超过 100 MB 单文件上限'),
-  artifact_limit_exceeded: t('单次运行交付产物数量已达上限'),
-  invalid_artifact_path: t('交付产物路径格式无效'),
-  invalid_content_sha256: t('交付产物 SHA-256 校验头格式无效'),
-  sha256_mismatch: t('交付产物内容哈希与校验头不匹配'),
+  lease_expired_or_mismatch: t('任务执行权已过期或已被其他节点接管'),
+  artifact_not_found: t('未找到该输出文件'),
+  artifact_blob_not_found: t('未找到输出文件数据'),
+  artifact_too_large: t('输出文件超过 100 MB 单文件上限'),
+  artifact_limit_exceeded: t('单次运行输出文件数量已达上限'),
+  invalid_artifact_path: t('输出文件路径格式无效'),
+  invalid_content_sha256: t('输出文件 SHA-256 校验头格式无效'),
+  sha256_mismatch: t('输出文件内容哈希与校验头不匹配'),
   kb_run_read_only: t('运行级知识库令牌仅限只读检索与读取'),
   approval_not_found: t('未找到该审批或接管请求'),
   approval_already_decided: t('该审批请求已处理完成，无法重复操作'),
   approval_expired: t('该审批请求已过期失效'),
   approval_forbidden: t('当前角色无权处理审批或接管请求'),
-  auditor_readonly: t('审计员仅支持只读查看，无权执行写操作'),
+  auditor_readonly: t('安全审计员仅支持只读查看，无权执行写操作'),
   invalid_decision_action: t('审批决定操作类型无效'),
   invalid_im_binding: t('IM 渠道绑定参数无效，请检查渠道类型与会话 ID'),
   invalid_im_provider: t('不支持的 IM 渠道平台'),
   invalid_target_kind: t('不支持的 IM 绑定目标类型'),
   invalid_external_chat_id: t('外部会话 ID 格式无效'),
   invalid_target_user: t('关联成员不存在或已停用'),
-  target_device_required: t('目标类型为自主电脑节点时必须填写目标设备 ID'),
+  target_device_required: t('目标类型为电脑节点时必须填写目标设备 ID'),
   target_device_not_found: t('未找到指定的目标电脑节点设备'),
   target_job_required: t('目标类型为企业定时任务时必须选择定时任务'),
   im_binding_not_found: t('未找到指定的 IM 渠道绑定'),
   im_binding_conflict: t('该 IM 渠道会话已存在绑定记录'),
   target_device_unavailable: t('目标电脑节点离线或未开启远程派单'),
   remote_dispatch_disabled: t('目标电脑节点未开启远程派单'),
-  web_managed_locked: t('托管工作区受组织锁定，无法执行该操作'),
+  web_managed_locked: t('云端工作区受组织锁定，无法执行该操作'),
   forbidden: t('当前角色无权执行该操作'),
   virtual_desktop_image_not_configured: t('服务端尚未配置虚拟桌面镜像（DSMATRIX_VIRTUAL_DESKTOP_IMAGE）'),
   workspace_kind_invalid: t('工作区类型无效'),
   invalid_workspace_kind: t('工作区类型无效'),
   invalid_workspace_patch: t('请提供需要更新的工作区类型或锁定状态'),
   invalid_workspace_lock: t('工作区锁定参数无效'),
-  cloud_execution_disabled: t('当前场景包策略已停用托管云端工作区执行'),
-  workspace_escalation_forbidden: t('当前策略禁止自动升档至虚拟桌面'),
-  workspace_kind_locked: t('该工作区档位已被管理员锁定，无法自动升档'),
-  workspace_already_escalating: t('工作区正在升档切换中，请稍候'),
-  workspace_already_virtual_desktop: t('该工作区当前已是虚拟桌面'),
-  workspace_escalation_limit_reached: t('单条任务链仅允许自动升档一次'),
-  workspace_busy: t('工作区存在运行中的任务、待审批请求或活跃接管会话，暂无法切换档位'),
-  workspace_tier_quota_exceeded: t('当前活跃虚拟桌面数量已达上限，请稍后重试'),
-  browser_pool_not_configured: t('服务端尚未配置独立池化浏览器服务'),
-  browser_pool_forbidden: t('当前策略禁止使用池化浏览器服务'),
-  browser_pool_quota_exceeded: t('池化浏览器并发会话数已达上限，请稍后重试'),
+  cloud_execution_disabled: t('当前场景包策略已停用云端工作区执行'),
+  workspace_escalation_forbidden: t('当前策略禁止自动升级至云端虚拟桌面'),
+  workspace_kind_locked: t('该工作区类型已被管理员锁定，无法自动升级'),
+  workspace_already_escalating: t('工作区正在升级切换中，请稍候'),
+  workspace_already_virtual_desktop: t('该工作区当前已是云端虚拟桌面'),
+  workspace_escalation_limit_reached: t('单条任务链仅允许自动升级一次'),
+  workspace_busy: t('工作区存在运行中的任务、待审批请求或活跃接管会话，暂无法切换类型'),
+  workspace_tier_quota_exceeded: t('当前活跃云端虚拟桌面数量已达上限，请稍后重试'),
+  browser_pool_not_configured: t('服务端尚未配置云端隔离浏览器服务'),
+  browser_pool_forbidden: t('当前策略禁止使用云端隔离浏览器'),
+  browser_pool_quota_exceeded: t('云端隔离浏览器并发会话数已达上限，请稍后重试'),
   browser_session_forbidden: t('无权访问该浏览器会话或会话已过期'),
   session_requires_enrolled_device: t('云端工作区尚未完成首次初始化，暂不支持挂载已有会话'),
 }
@@ -740,40 +740,40 @@ const ACTIONS: Record<string, string> = {
   'schedule.updated': t('更新了定时任务'),
   'schedule.deleted': t('删除了定时任务'),
   'schedule.overlap_skipped': t('因并发重叠跳过了定时任务调度'),
-  'schedule.personal_disable_requested': t('下发了个人日程远端停用指令'),
-  'schedule.personal_disabled_confirmed': t('端侧已确认停用个人日程'),
-  'schedule.personal_disable_failed': t('端侧停用个人日程失败'),
+  'schedule.personal_disable_requested': t('下发了个人定时任务远端停用指令'),
+  'schedule.personal_disabled_confirmed': t('端侧已确认停用个人定时任务'),
+  'schedule.personal_disable_failed': t('端侧停用个人定时任务失败'),
   'device_code.approved': t('批准了命令行设备授权'),
   'device_code.denied': t('拒绝了命令行设备授权'),
-  'web.login': t('登录了托管 Web 工作台'),
-  'web.logout': t('退出了托管 Web 工作台'),
+  'web.login': t('登录了云端工作区'),
+  'web.logout': t('退出了云端工作区'),
   'preferences.updated': t('更新了跨端个人偏好'),
-  'workspace.woken': t('唤醒了托管工作区'),
-  'workspace.woken_for_schedule': t('因定时任务唤醒了托管工作区'),
-  'workspace.slept': t('休眠了托管工作区'),
-  'workspace.slept_idle': t('因闲置休眠了托管工作区'),
-  'workspace.removed': t('删除了托管工作区'),
-  'workspace.configured': t('调整了托管工作区档位'),
-  'workspace.lock_updated': t('更新了托管工作区档位锁定状态'),
-  'workspace.agent_escalated': t('Agent 申请升档至虚拟桌面'),
-  'workspace.escalated': t('托管工作区已完成原地升档'),
-  'workspace.escalation_failed': t('托管工作区原地升档失败'),
-  'workspace.demoted_idle': t('因 GUI 闲置自动降档回 Web 工作区'),
-  'browser_pool.navigate': t('通过池化浏览器访问网页'),
-  'browser_pool.blocked': t('池化浏览器拦截了受限出站目标'),
-  'browser_pool.dlp_blocked': t('池化浏览器触发云端防泄漏拦截'),
+  'workspace.woken': t('唤醒了云端工作区'),
+  'workspace.woken_for_schedule': t('因定时任务唤醒了云端工作区'),
+  'workspace.slept': t('休眠了云端工作区'),
+  'workspace.slept_idle': t('因闲置休眠了云端工作区'),
+  'workspace.removed': t('删除了云端工作区'),
+  'workspace.configured': t('调整了云端工作区类型'),
+  'workspace.lock_updated': t('更新了云端工作区类型锁定状态'),
+  'workspace.agent_escalated': t('申请升级至云端虚拟桌面'),
+  'workspace.escalated': t('云端工作区已升级至虚拟桌面'),
+  'workspace.escalation_failed': t('云端工作区升级至虚拟桌面失败'),
+  'workspace.demoted_idle': t('因闲置自动切回 Web 工作区'),
+  'browser_pool.navigate': t('通过云端隔离浏览器访问网页'),
+  'browser_pool.blocked': t('云端隔离浏览器拦截了受限目标'),
+  'browser_pool.dlp_blocked': t('云端隔离浏览器触发云端防泄漏拦截'),
   'run.triggered': t('手动触发了定时任务运行'),
-  'run.scheduled': t('调度器触发了定时任务运行'),
+  'run.scheduled': t('定时触发了定时任务运行'),
   'run.cancelled': t('取消了自动执行运行'),
-  'run.compose_failed': t('运行配置下发合成失败'),
+  'run.compose_failed': t('任务运行配置生成失败'),
   'run.completed': t('自动执行运行已结束'),
   'run.succeeded': t('自动执行运行成功'),
   'run.finished': t('自动执行运行结束'),
-  'run.lease_reclaimed': t('回收了超期运行租约并重新入队'),
-  'run.lease_timed_out': t('运行租约超时终止'),
-  'run.archive_skipped': t('跳过了自动执行产物归档'),
+  'run.lease_reclaimed': t('回收了超时任务执行权并重新排队'),
+  'run.lease_timed_out': t('任务执行权超时终止'),
+  'run.archive_skipped': t('跳过了输出文件归档'),
   'automation.owner_offboarded': t('因责任人离职暂停了关联自动化任务'),
-  'artifact.downloaded': t('下载了自动执行交付产物'),
+  'artifact.downloaded': t('下载了自动执行输出文件'),
   'gateway.model.denied': t('拒绝了越界模型调用'),
   'gateway.key.revoke_failed': t('网关访问密钥吊销失败'),
   'mcp.access.denied': t('拒绝了越界 MCP 访问'),
@@ -783,10 +783,10 @@ const ACTIONS: Record<string, string> = {
   'approval.decided': t('处理了工具执行审批请求'),
   'approval.expired': t('审批请求已超时失效'),
   'approval.reassigned': t('因责任人离职重新分配了待审批请求'),
-  'approval.approver_offboarded': t('因审批人离职将待审批请求转交管理员池'),
+  'approval.approver_offboarded': t('因审批人离职将待审批请求转入公共待审池'),
   'takeover.requested': t('发起了人工接管请求'),
-  'takeover.vnc_connected': t('建立了限时 noVNC 接管会话'),
-  'takeover.vnc_disconnected': t('断开了限时 noVNC 接管会话'),
+  'takeover.vnc_connected': t('建立了限时远程接管会话'),
+  'takeover.vnc_disconnected': t('断开了限时远程接管会话'),
   'takeover.resumed': t('完成了人工接管并恢复执行'),
   'im_binding.created': t('新增了 IM 渠道绑定'),
   'im_binding.updated': t('更新了 IM 渠道绑定'),
@@ -800,15 +800,15 @@ export function runStatusMeta(status: string): { label: string; tone: string } {
   }
   switch (status) {
     case 'queued': return { label: t('排队中'), tone: 'plain' }
-    case 'leased': return { label: t('已领取'), tone: 'warn' }
+    case 'leased': return { label: t('已分配'), tone: 'warn' }
     case 'running': return { label: t('执行中'), tone: 'warn' }
     case 'awaiting_approval': return { label: t('待审批'), tone: 'warn' }
-    case 'awaiting_takeover': return { label: t('待接管'), tone: 'warn' }
-    case 'succeeded': return { label: t('成功'), tone: 'ok' }
+    case 'awaiting_takeover': return { label: t('待人工接管'), tone: 'warn' }
+    case 'succeeded': return { label: t('已完成'), tone: 'ok' }
     case 'failed': return { label: t('失败'), tone: 'bad' }
     case 'timed_out': return { label: t('超时'), tone: 'bad' }
     case 'cancelled': return { label: t('已取消'), tone: 'plain' }
-    case 'handed_off': return { label: t('已移交升档'), tone: 'plain' }
+    case 'handed_off': return { label: t('已转交虚拟桌面'), tone: 'plain' }
     case 'admin_disable_requested': return { label: t('待端侧停用'), tone: 'warn' }
     case 'admin_disabled': return { label: t('已远端停用'), tone: 'plain' }
     default: return { label: status, tone: 'plain' }
@@ -823,7 +823,7 @@ export function triggerKindLabel(kind: string): string {
     case 'im': return t('IM 触发')
     case 'webhook': return t('Webhook 触发')
     case 'retry': return t('重试触发')
-    case 'escalation_resume': return t('升档续跑')
+    case 'escalation_resume': return t('升级续跑')
     default: return kind
   }
 }
@@ -863,15 +863,15 @@ export function workspaceStatusMeta(status: string): { label: string; tone: stri
     case 'running': return { label: t('运行中'), tone: 'ok' }
     case 'starting': return { label: t('启动中'), tone: 'warn' }
     case 'sleeping': return { label: t('已休眠'), tone: 'plain' }
-    case 'error': return { label: t('异常'), tone: 'bad' }
+    case 'error': return { label: t('运行异常'), tone: 'bad' }
     default: return { label: status, tone: 'plain' }
   }
 }
 
 export function eventChannelLabel(channel: string): string {
   switch (channel) {
-    case 'ledger': return t('执行记录')
-    case 'ops': return t('运维事件')
+    case 'ledger': return t('任务日志')
+    case 'ops': return t('系统事件')
     default: return channel
   }
 }
@@ -902,7 +902,8 @@ export const ACTION_GROUPS: Array<[string, string]> = [
   ['directory', t('通讯录同步')],
   ['gateway', t('网关与访问密钥')],
   ['gateway.dlp', t('云端防泄漏')],
-  ['workspace', t('托管工作区')],
+  ['workspace', t('云端工作区')],
+  ['browser_pool', t('云端隔离浏览器')],
   ['security', t('安全防护规则')],
   ['client.security', t('客户端安全事件')],
   ['catalog', t('模型与服务商')],
@@ -921,7 +922,7 @@ export const ACTION_GROUPS: Array<[string, string]> = [
   ['im_binding', t('IM 渠道绑定')],
   ['im_webhook', t('IM 渠道回调')],
   ['automation', t('自动化联动')],
-  ['artifact', t('交付产物')],
+  ['artifact', t('输出文件')],
   ['agent-runtime', t('Agent 运行时')],
   ['runtime-pack', t('运行时包')],
   ['client', t('客户端事件')],

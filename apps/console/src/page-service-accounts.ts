@@ -90,7 +90,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     const ownerSelect = select(ownerOptions, ownerId, (val) => {
       ownerId = val
       setFieldError(ownerSelect, ownerErr, '')
-    }, t('自然人责任人'))
+    }, t('责任人'))
 
     void openDialog({
       title: isCreate ? t('新建服务账号') : t('编辑服务账号'),
@@ -101,10 +101,10 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         || attrsInput.value !== initialAttrsText,
       build: (close) => ({
         body: [
-          noActiveHumans ? callout('warn', t('暂无在职自然人成员，请先在成员管理创建或启用成员')) : null,
+          noActiveHumans ? callout('warn', t('暂无在职成员，请先在「成员与身份」创建或启用成员')) : null,
           field(t('账号名称'), nameInput, t('服务账号仅用于自动化任务执行，无法登录客户端或控制台'), nameErr),
           field(
-            t('自然人责任人'),
+            t('责任人'),
             ownerSelect,
             t('责任人离职或停用后，该服务账号及关联定时任务将自动暂停'),
             ownerErr,
@@ -120,7 +120,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
             onclick: (ev) => {
               const nameVal = nameInput.value.trim()
               if (setFieldError(nameInput, nameErr, nameVal === '' ? t('请输入服务账号名称') : '')) { nameInput.focus(); return }
-              if (setFieldError(ownerSelect, ownerErr, (!ownerId || !activeHumanIds.has(ownerId)) ? t('请选择在职自然人责任人') : '')) { ownerSelect.focus(); return }
+              if (setFieldError(ownerSelect, ownerErr, (!ownerId || !activeHumanIds.has(ownerId)) ? t('请选择在职成员作为责任人') : '')) { ownerSelect.focus(); return }
               const parsedAttrs = parseAttributesLines(attrsInput.value)
               if (!parsedAttrs.ok) {
                 setFieldError(attrsInput, attrsErr, parsedAttrs.message)
@@ -175,8 +175,8 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       isDirty: () => nextOwnerId !== initialOwnerId,
       build: (close) => ({
         body: [
-          noActiveHumans ? callout('warn', t('暂无在职自然人成员，请先在成员管理创建或启用成员')) : null,
-          h('p', {}, tf('将「{name}」移交给新的在职自然人责任人。', { name: account.name })),
+          noActiveHumans ? callout('warn', t('暂无在职成员，请先在「成员与身份」创建或启用成员')) : null,
+          h('p', {}, tf('将「{name}」移交给新的在职成员作为责任人。', { name: account.name })),
           field(t('新责任人'), transferSelect, null, ownerErr),
         ].filter(Boolean),
         actions: [
@@ -185,7 +185,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
             kind: 'primary',
             disabled: noActiveHumans,
             onclick: (ev) => {
-              if (setFieldError(transferSelect, ownerErr, (!nextOwnerId || !activeHumanIds.has(nextOwnerId)) ? t('请选择在职自然人责任人') : '')) { transferSelect.focus(); return }
+              if (setFieldError(transferSelect, ownerErr, (!nextOwnerId || !activeHumanIds.has(nextOwnerId)) ? t('请选择在职成员作为责任人') : '')) { transferSelect.focus(); return }
               const btn = ev.currentTarget as HTMLButtonElement
               void busy(btn, async () => {
                 await api('POST', `/admin/api/service-accounts/${encodeURIComponent(account.id)}/transfer`, { ownerUserId: nextOwnerId })
@@ -205,7 +205,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     if (nextStatus === 'disabled') {
       const ok = await confirmAction({
         title: t('停用服务账号'),
-        text: tf('停用「{name}」后将自动暂停该账号名下的定时任务并终止在途运行。是否继续？', { name: account.name }),
+        text: tf('停用「{name}」后将自动暂停该账号名下的定时任务并终止正在执行的任务。是否继续？', { name: account.name }),
         confirmLabel: t('确认停用'),
         danger: true,
       })
@@ -243,7 +243,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         className: 'right',
         cell: (row) => canEdit
           ? h('div', { class: 'row-actions' },
-            button(row.status === 'active' ? t('停用') : t('启用'), {
+            button(row.status === 'active' ? t('停用') : t('恢复启用'), {
               kind: 'small',
               onclick: (ev) => { void toggleStatus(row, ev.currentTarget as HTMLButtonElement) },
             }),
@@ -267,7 +267,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       emptyState: empty({
         iconName: 'bot',
         title: t('暂无服务账号'),
-        text: t('服务账号用于承载无人值守的定时任务执行身份，不占用自然人成员席位'),
+        text: t('服务账号用于执行无人值守的定时任务，不占用成员席位'),
         action: canEdit ? button(t('新建服务账号'), { iconName: 'plus', onclick: () => openEditor() }) : null,
       }),
     },

@@ -236,7 +236,7 @@ async function main(): Promise<void> {
         masterKey,
       })
     } else {
-      throw new Error(`user state file not found: ${userStateFile}`)
+      throw new Error(`User sign-in state not found (${userStateFile}). Run "dsmatrix login --server <url>" first.`)
     }
 
     const builtinPlugins = resolveBuiltinPluginsStrict()
@@ -282,7 +282,7 @@ async function main(): Promise<void> {
       pluginManagerGuardPath: process.env['DSH_PRO_PLUGIN_MANAGER_GUARD'],
       signal: ac.signal,
       onEntryUrl: (entryUrl) => {
-        console.log(`[dsmatrix web] Authenticated entry URL: ${entryUrl}`)
+        console.log(`[dsmatrix] Authenticated entry URL: ${entryUrl}`)
       },
       onLog: (line) => {
         process.stdout.write(line)
@@ -299,6 +299,8 @@ async function main(): Promise<void> {
 
 main().catch((err: unknown) => {
   const message = err instanceof Error ? err.message : String(err)
-  console.error(`[dsmatrix-runner] ${message}`)
+  const cmd = process.argv[2]
+  const prefix = cmd === 'login' || cmd === 'web' ? '[dsmatrix]' : '[dsmatrix-runner]'
+  console.error(`${prefix} ${message}`)
   process.exit(1)
 })

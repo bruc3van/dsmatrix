@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom'
 export interface TooltipProps {
   label: string
   side?: 'top' | 'bottom'
+  className?: string
   children: React.ReactNode
 }
 
@@ -31,7 +32,7 @@ function isFocusVisible(target: EventTarget | null): boolean {
   }
 }
 
-export function Tooltip({ label, side = 'top', children }: TooltipProps) {
+export function Tooltip({ label, side = 'top', className, children }: TooltipProps) {
   const [open, setOpen] = useState(false)
   const [coords, setCoords] = useState<TooltipCoords | null>(null)
   const triggerRef = useRef<HTMLSpanElement | null>(null)
@@ -92,7 +93,7 @@ export function Tooltip({ label, side = 'top', children }: TooltipProps) {
   return (
     <span
       ref={triggerRef}
-      className="dsh_kb_tooltipAnchor"
+      className={className !== undefined && className !== '' ? `dsh_kb_tooltipAnchor ${className}` : 'dsh_kb_tooltipAnchor'}
       onMouseEnter={() => {
         if (label !== '' && canHover()) setOpen(true)
       }}

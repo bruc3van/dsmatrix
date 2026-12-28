@@ -453,7 +453,7 @@ export const VNC_VIEWER_JS = `(() => {
 
 export function renderVncTakeoverPage(params: VncTakeoverPageParams): string {
   const isEn = params.lang === 'en'
-  const title = isEn ? 'DSMatrix timed virtual desktop takeover' : 'DSMatrix 限时虚拟桌面接管'
+  const title = isEn ? 'DSMatrix timed remote takeover' : 'DSMatrix 限时远程接管'
   const resumeLabel = isEn ? 'Done, resume task' : '已完成，继续执行'
   const cancelLabel = isEn ? 'Terminate task' : '终止任务'
   const connectingLabel = isEn ? 'Connecting to virtual desktop…' : '正在连接云端虚拟桌面…'

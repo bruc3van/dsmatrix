@@ -49,8 +49,8 @@ function finalReasonLabel(reason: string | null): string {
     case 'admin_cancelled': return t('管理员取消')
     case 'failed': return t('执行失败')
     case 'device_offline': return t('设备离线')
-    case 'handed_off_to_virtual_desktop': return t('已移交虚拟桌面续跑')
-    case 'workspace_escalation_failed': return t('虚拟桌面升档失败')
+    case 'handed_off_to_virtual_desktop': return t('已转交虚拟桌面继续执行')
+    case 'workspace_escalation_failed': return t('升级至虚拟桌面失败')
     case 'workspace_wake_failed': return t('云端工作区唤醒失败')
     default: return reason
   }
@@ -100,15 +100,15 @@ export async function renderList(ctx: ConsoleContext): Promise<void> {
   const statusOptions: Array<[string, string]> = [
     ['', t('全部状态')],
     ['queued', t('排队中')],
-    ['leased', t('已领取')],
+    ['leased', t('已分配')],
     ['running', t('执行中')],
     ['awaiting_approval', t('待审批')],
-    ['awaiting_takeover', t('待接管')],
-    ['succeeded', t('成功')],
+    ['awaiting_takeover', t('待人工接管')],
+    ['succeeded', t('已完成')],
     ['failed', t('失败')],
     ['timed_out', t('超时')],
     ['cancelled', t('已取消')],
-    ['handed_off', t('已移交升档')],
+    ['handed_off', t('已转交虚拟桌面')],
   ]
   const jobOptions: Array<[string, string]> = [['', t('全部任务')], ...jobs.map((j): [string, string] => [j.id, j.name])]
   const runnerOptions: Array<[string, string]> = [['', t('全部节点')], ...runnerResp.runners.map((r): [string, string] => [r.id, r.name])]
@@ -136,12 +136,12 @@ export async function renderList(ctx: ConsoleContext): Promise<void> {
           ? h('div', { class: 'title-line' }, row.userName ?? row.user_id, badge(t('个人任务'), 'plain'))
           : (row.userName ?? row.user_id),
       },
-      { label: t('执行节点'), cell: (row) => row.deviceName ?? row.runnerName ?? row.device_id ?? row.target_device_id ?? '—' },
+      { label: t('运行节点'), cell: (row) => row.deviceName ?? row.runnerName ?? row.device_id ?? row.target_device_id ?? '—' },
       { label: t('状态'), cell: (row) => formatRunStatusBadge(row) },
       { label: t('开始时间'), className: 'num', cell: (row) => timeCell(row.started_at ?? row.queued_at) },
       { label: t('耗时'), cell: (row) => h('span', { class: 'num' }, formatDuration(row.started_at, row.finished_at)) },
       {
-        label: t('拦截'),
+        label: t('策略拦截'),
         cell: (row) => row.denial_count > 0 ? badge(String(row.denial_count), 'bad') : h('span', { class: 'num' }, '0'),
       },
       {
@@ -163,7 +163,7 @@ export async function renderList(ctx: ConsoleContext): Promise<void> {
         title: t('暂无运行记录'),
         text: statusFilter || jobFilter || runnerFilter
           ? t('当前筛选条件下没有匹配的记录')
-          : t('在定时任务页触发任务或等待调度器到期后，运行记录将显示在此处'),
+          : t('在定时任务页触发任务或到达预定执行时间后，运行记录将显示在此处'),
         action: statusFilter || jobFilter || runnerFilter
           ? button(t('清空筛选'), { kind: 'small', onclick: () => { location.hash = '#/runs' } })
           : null,
@@ -176,7 +176,7 @@ export async function renderList(ctx: ConsoleContext): Promise<void> {
       title: t('运行记录'),
       actions: [button(t('刷新'), { iconName: 'refresh', onclick: () => { void ctx.refresh() } })],
     }),
-    !canCancel ? readOnlyBanner(t('当前角色仅可只读查看运行记录、事件与产物')) : null,
+    !canCancel ? readOnlyBanner(t('当前角色仅可只读查看运行记录、事件与输出文件')) : null,
     panel({ title: t('执行历史'), body: [toolbar, runsTable], flush: true }),
   ].filter(Boolean))
 }
@@ -211,7 +211,7 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
           },
         },
         { label: t('发生时间'), className: 'num', cell: (e) => timestamp(e.occurred_at) },
-        { label: t('载荷'), cell: (e) => h('pre', { class: 'code run-event-payload' }, JSON.stringify(e.payload ?? {}, null, 0)) },
+        { label: t('事件详情'), cell: (e) => h('pre', { class: 'code run-event-payload' }, JSON.stringify(e.payload ?? {}, null, 0)) },
       ],
       currentEvents,
       { emptyState: empty({ iconName: 'history', title: t('暂无事件记录') }) },
@@ -237,8 +237,8 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
     filterHost.replaceChildren(segmentedControl(
       [
         { id: 'all', label: t('全部') },
-        { id: 'ledger', label: t('执行记录') },
-        { id: 'ops', label: t('运维事件') },
+        { id: 'ledger', label: t('任务日志') },
+        { id: 'ops', label: t('系统事件') },
       ],
       channelFilter,
       {
@@ -297,13 +297,13 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
       h('dt', {}, t('所属任务')), h('dd', {}, run.jobName ?? t('手动运行')),
       h('dt', {}, t('触发方式')), h('dd', {}, triggerKindLabel(run.trigger_kind)),
       h('dt', {}, t('执行身份')), h('dd', {}, run.userName ?? run.user_id),
-      h('dt', {}, t('执行节点')), h('dd', {}, run.deviceName ?? run.runnerName ?? run.device_id ?? run.target_device_id ?? '—'),
+      h('dt', {}, t('运行节点')), h('dd', {}, run.deviceName ?? run.runnerName ?? run.device_id ?? run.target_device_id ?? '—'),
       h('dt', {}, t('会话 ID')), h('dd', { class: 'mono' }, run.dsh_session_id ?? '—'),
       ...(parentRunId !== null
-        ? [h('dt', {}, t('来源运行')), h('dd', {}, h('a', { class: 'mono', href: `#/runs/${encodeURIComponent(parentRunId)}` }, parentRunId))]
+        ? [h('dt', {}, t('原任务')), h('dd', {}, h('a', { class: 'mono', href: `#/runs/${encodeURIComponent(parentRunId)}` }, parentRunId))]
         : []),
       ...(handedOffToRunId !== null
-        ? [h('dt', {}, t('续跑运行')), h('dd', {}, h('a', { class: 'mono', href: `#/runs/${encodeURIComponent(handedOffToRunId)}` }, handedOffToRunId))]
+        ? [h('dt', {}, t('续跑任务')), h('dd', {}, h('a', { class: 'mono', href: `#/runs/${encodeURIComponent(handedOffToRunId)}` }, handedOffToRunId))]
         : []),
       h('dt', {}, t('退出码 / 信号')), h('dd', { class: 'mono' }, `${run.exit_code ?? '—'} / ${run.exit_signal ?? '—'}`),
       h('dt', {}, t('超时 / 取消')), h('dd', {}, `${run.timedOut ? t('是') : t('否')} / ${run.cancelled ? t('是') : t('否')}`),
@@ -336,7 +336,7 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
       },
     ],
     artifacts,
-    { emptyState: empty({ iconName: 'file', title: t('暂无交付产物') }) },
+    { emptyState: empty({ iconName: 'file', title: t('暂无输出文件') }) },
   )
 
   const approvalsTable = table<ConsoleApprovalRecord>(
@@ -362,23 +362,23 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
       }),
       kpis,
       isPrivateMemberRun
-        ? callout('info', t('该记录为员工个人任务：按隐私隔离策略，管理台仅展示状态、资源消耗与合规拦截元数据，任务指令、执行事件与交付产物仅对所属成员本人在个人工作台开放。'))
+        ? callout('info', t('该记录为员工个人任务：按隐私隔离策略，控制台仅展示状态、资源消耗与合规拦截元数据，任务指令、执行事件与输出文件仅对所属成员本人在工作台开放。'))
         : null,
       summaryPanel,
       ...(runApprovals.length > 0 ? [panel({ title: t('关联审批与接管'), body: approvalsTable, flush: true })] : []),
       isPrivateMemberRun
         ? panel({
-          title: t('交付产物'),
+          title: t('输出文件'),
           body: empty({
             iconName: 'shield',
             title: t('内容已按隐私策略隐藏'),
             text: typeof detail.artifactCount === 'number' && detail.artifactCount > 0
-              ? tf('该个人任务共生成 {n} 个产物，仅所属成员本人可在工作台下载', { n: detail.artifactCount })
-              : t('员工个人任务的交付产物仅对所属成员本人开放'),
+              ? tf('该个人任务共生成 {n} 个输出文件，仅所属成员本人可在工作台下载', { n: detail.artifactCount })
+              : t('员工个人任务的输出文件仅对所属成员本人开放'),
           }),
           flush: true,
         })
-        : panel({ title: t('交付产物'), body: artifactsTable, flush: true }),
+        : panel({ title: t('输出文件'), body: artifactsTable, flush: true }),
       isPrivateMemberRun
         ? panel({
           title: t('运行事件'),

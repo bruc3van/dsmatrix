@@ -822,7 +822,7 @@ export function createImGateway(
   async function sendNotification(
     provider: ImProvider,
     externalChatId: string,
-    payload: { title: string; body: string; actionUrl?: string; kind: 'approval' | 'run_result' | 'takeover'; approvalId?: string },
+    payload: { title: string; body: string; actionUrl?: string; kind: 'approval' | 'run_result' | 'takeover'; approvalId?: string; lang?: 'zh' | 'en' },
   ): Promise<boolean> {
     const imCfg = config.imWebhook
     if (imCfg === undefined) return false
@@ -837,19 +837,20 @@ export function createImGateway(
           { tag: 'markdown', content: safeBody + (payload.actionUrl !== undefined ? `\n\n${payload.actionUrl}` : '') },
         ]
         if (payload.kind === 'approval' && payload.approvalId !== undefined && payload.approvalId !== '') {
+          const isEn = payload.lang === 'en'
           elements.push({
             tag: 'action',
             actions: [
               {
                 tag: 'button',
                 type: 'primary',
-                text: { tag: 'plain_text', content: '批准' },
+                text: { tag: 'plain_text', content: isEn ? 'Approve' : '批准' },
                 value: { approvalId: payload.approvalId, action: 'approve' },
               },
               {
                 tag: 'button',
                 type: 'danger',
-                text: { tag: 'plain_text', content: '拒绝' },
+                text: { tag: 'plain_text', content: isEn ? 'Deny' : '拒绝' },
                 value: { approvalId: payload.approvalId, action: 'deny' },
               },
             ],

@@ -15,8 +15,8 @@ import { WEB_TICKET_HEADER } from '@dsmatrix/protocol'
 import type { ApprovalActor, ApprovalStore } from './approval-store.ts'
 import type { Auth } from './auth.ts'
 import type { ServerConfig } from './config.ts'
-import { cookies, redirect, sendJson } from './http.ts'
-import { pageLanguage, workspaceForbiddenPage, workspaceWakePage, type PageLanguage } from './pages.ts'
+import { cookies, redirect, sendHtml, sendJson } from './http.ts'
+import { messagePage, pageLanguage, workspaceForbiddenPage, workspaceWakePage, type PageLanguage } from './pages.ts'
 import { tenantBranding, type Store, type User } from './store.ts'
 import { resolveWorkspaceTierSpec, type WebWorkspaceRow, type WebWorkspaceStore } from './web-workspace-store.ts'
 
@@ -598,6 +598,29 @@ export function createWebProxy(deps: WebProxyDeps) {
     })
   }
 
+  function sendProxyError(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    pubUrl: URL,
+    status: number,
+    code: string,
+    copy: { zhTitle: string; enTitle: string; zhMessage: string; enMessage: string },
+  ): void {
+    if (acceptsHtml(req)) {
+      const lang = requestLang(req, url)
+      const zh = lang === 'zh'
+      sendHtml(res, status, messagePage(
+        lang,
+        zh ? copy.zhTitle : copy.enTitle,
+        zh ? copy.zhMessage : copy.enMessage,
+        pubUrl.host,
+      ))
+      return
+    }
+    sendJson(res, status, { error: code })
+  }
+
   async function handleAppHttpRequest(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
     const parsed = parseAppRoute(url.pathname)
     if (parsed === null) {
@@ -683,11 +706,21 @@ export function createWebProxy(deps: WebProxyDeps) {
 
     const workspace = await workspaceStore.getWorkspace(parsed.workspaceId)
     if (workspace === undefined) {
-      sendJson(res, 404, { error: 'workspace_not_found' })
+      sendProxyError(req, res, url, pubUrl, 404, 'workspace_not_found', {
+        zhTitle: '未找到云端工作区',
+        enTitle: 'Cloud workspace not found',
+        zhMessage: '该云端工作区不存在或已被删除，请重新打开云端工作区入口或联系管理员。',
+        enMessage: 'This cloud workspace does not exist or has been removed. Reopen the cloud workspace portal or contact your administrator.',
+      })
       return true
     }
     if (workspace.user_id !== person.id) {
-      sendJson(res, 403, { error: 'workspace_forbidden' })
+      sendProxyError(req, res, url, pubUrl, 403, 'workspace_forbidden', {
+        zhTitle: '无权访问该云端工作区',
+        enTitle: 'Access to cloud workspace denied',
+        zhMessage: '该云端工作区属于其他成员。请返回个人云端工作区入口。',
+        enMessage: 'This cloud workspace belongs to another member. Return to your own cloud workspace portal.',
+      })
       return true
     }
 
@@ -721,7 +754,12 @@ export function createWebProxy(deps: WebProxyDeps) {
 
     if (workspace.status !== 'running' || workspace.internal_endpoint === null || workspace.internal_endpoint === '') {
       if (orchestrator === undefined) {
-        sendJson(res, 503, { error: 'orchestrator_not_configured' })
+        sendProxyError(req, res, url, pubUrl, 503, 'orchestrator_not_configured', {
+          zhTitle: '云端工作区服务暂不可用',
+          enTitle: 'Cloud workspace service unavailable',
+          zhMessage: '服务端尚未启用云端工作区编排服务，请联系管理员检查配置。',
+          enMessage: 'Cloud workspace orchestration is not configured on this server. Contact your administrator.',
+        })
         return true
       }
       // Trigger asynchronous wake-up without blocking HTML wake page.
@@ -760,11 +798,21 @@ export function createWebProxy(deps: WebProxyDeps) {
       endpointUrl = new URL(workspace.internal_endpoint)
       upstreamTarget = new URL(parsed.strippedPath + url.search, endpointUrl)
     } catch {
-      sendJson(res, 502, { error: 'invalid_workspace_endpoint' })
+      sendProxyError(req, res, url, pubUrl, 502, 'invalid_workspace_endpoint', {
+        zhTitle: '云端工作区连接异常',
+        enTitle: 'Cloud workspace connection error',
+        zhMessage: '云端工作区地址配置异常，请稍后重试或联系管理员。',
+        enMessage: 'The cloud workspace endpoint is invalid. Try again later or contact your administrator.',
+      })
       return true
     }
     if (upstreamTarget.origin !== endpointUrl.origin) {
-      sendJson(res, 400, { error: 'invalid_workspace_path' })
+      sendProxyError(req, res, url, pubUrl, 400, 'invalid_workspace_path', {
+        zhTitle: '请求路径无效',
+        enTitle: 'Invalid request path',
+        zhMessage: '当前访问路径无效，请返回云端工作区首页重试。',
+        enMessage: 'The requested path is invalid. Return to your cloud workspace home page and try again.',
+      })
       return true
     }
 
@@ -846,7 +894,12 @@ export function createWebProxy(deps: WebProxyDeps) {
           }).catch(() => undefined)
         }
         if (!res.headersSent) {
-          sendJson(res, 502, { error: 'workspace_unreachable' })
+          sendProxyError(req, res, url, pubUrl, 502, 'workspace_unreachable', {
+            zhTitle: '暂时无法连接云端工作区',
+            enTitle: 'Cloud workspace unreachable',
+            zhMessage: '云端工作区正在重启或暂时不可达，请稍候刷新重试；如持续出现请联系管理员。',
+            enMessage: 'Your cloud workspace is restarting or temporarily unreachable. Refresh shortly or contact your administrator if the issue persists.',
+          })
         } else if (!res.destroyed) {
           res.destroy()
         }

@@ -50,6 +50,7 @@ docker pull ${image.replace(/\/dsmatrix-server$/u, '/dsmatrix-orchestrator')}:${
 docker pull ${image.replace(/\/dsmatrix-server$/u, '/dsmatrix-runner')}:${version}
 docker pull ${image.replace(/\/dsmatrix-server$/u, '/dsmatrix-web')}:${version}
 docker pull ${image.replace(/\/dsmatrix-server$/u, '/dsmatrix-virtual-desktop')}:${version}
+docker pull ${image.replace(/\/dsmatrix-server$/u, '/dsmatrix-browser-pool')}:${version}
 \`\`\`
 
 > 升级服务端不会改动 PostgreSQL 数据卷，启动时会自动执行增量数据库迁移；如未改动桌面端协议，员工无需强制重装客户端。

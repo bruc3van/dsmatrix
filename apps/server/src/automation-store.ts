@@ -2597,7 +2597,7 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
                   staged,
                   actorId: execUser.id,
                   tags: ['auto-run', runId],
-                  summary: `Automated task run artifact (${runId})`,
+                  summary: `自动任务输出文件（${runId}）`,
                   bumpRevision: true,
                 })
                 await db.run(

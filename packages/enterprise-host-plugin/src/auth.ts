@@ -532,13 +532,13 @@ export function attachAuthModule(ctx: HostContextLike, config: EnterpriseHostAut
           if (originHeader !== undefined && hostHeader !== undefined) {
             try {
               if (new URL(originHeader).host.toLowerCase() !== hostHeader.trim().toLowerCase()) {
-                res.writeHead(403, { 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' })
-                res.end('forbidden')
+                res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' })
+                res.end('访问来源校验未通过，请重新运行 dsmatrix web 获取最新入口链接。\nRequest origin check failed. Re-run `dsmatrix web` to get a fresh entry URL.')
                 return
               }
             } catch {
-              res.writeHead(403, { 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' })
-              res.end('forbidden')
+              res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' })
+              res.end('访问来源校验未通过，请重新运行 dsmatrix web 获取最新入口链接。\nRequest origin check failed. Re-run `dsmatrix web` to get a fresh entry URL.')
               return
             }
           }
@@ -561,8 +561,8 @@ export function attachAuthModule(ctx: HostContextLike, config: EnterpriseHostAut
             res.end()
             return
           }
-          res.writeHead(401, { 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' })
-          res.end('unauthorized')
+          res.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' })
+          res.end('登录链接无效或已过期，请重新运行 dsmatrix web 获取新的入口链接或重新登录。\nThis sign-in link is invalid or has expired. Re-run `dsmatrix web` or sign in again.')
           return
         }
 

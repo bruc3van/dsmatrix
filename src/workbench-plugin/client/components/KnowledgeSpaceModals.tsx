@@ -708,7 +708,7 @@ export function KnowledgeSpaceModals({
               disabled={busy || quotaReached || name.trim() === '' || slug.trim() === ''}
               onClick={() => { void handleCreateSubmit() }}
             >
-              {busy ? t('wb.kb.creating') : t('wb.kb.createSpace')}
+              {busy ? t('wb.kb.creating') : t('wb.kb.createSpaceSubmit')}
             </button>
           </div>
         </div>

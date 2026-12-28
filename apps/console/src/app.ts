@@ -190,7 +190,7 @@ const NAV: readonly NavGroup[] = [
       { href: '#/runs', match: ['#/runs'], label: t('运行记录'), icon: 'play' },
       { href: '#/approvals', label: t('审批与接管'), icon: 'checkCircle', warnCount: () => counts.pendingApprovals },
       { href: '#/im-bindings', label: t('IM 渠道绑定'), icon: 'message' },
-      { href: '#/workspaces', label: t('托管工作区'), icon: 'gateway' },
+      { href: '#/workspaces', label: t('云端工作区'), icon: 'gateway' },
     ],
   },
   {
@@ -498,6 +498,7 @@ function mountPersistentShell(): void {
     type: 'button',
     class: 'btn ghost icon-only nav-toggle',
     'aria-label': t('打开导航菜单'),
+    'data-tooltip': t('打开导航菜单'),
     'aria-expanded': 'false',
     onclick: () => setNavOpen(!shellNode?.classList.contains('nav-open')),
   }, icon('menu'))
@@ -542,7 +543,7 @@ function mountPersistentShell(): void {
   h('aside', { class: 'sidebar' },
     h('div', { class: 'sidebar-head-row' },
       workspaceLink,
-      h('button', { type: 'button', class: 'btn ghost icon-only sidebar-close', 'aria-label': t('关闭导航菜单'), onclick: () => setNavOpen(false) }, icon('x'))),
+      h('button', { type: 'button', class: 'btn ghost icon-only sidebar-close', 'aria-label': t('关闭导航菜单'), 'data-tooltip': t('关闭导航菜单'), onclick: () => setNavOpen(false) }, icon('x'))),
     navNode,
     h('footer', { class: 'sidebar-foot' },
       h('button', {

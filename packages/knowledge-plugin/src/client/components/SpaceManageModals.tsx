@@ -573,7 +573,7 @@ export function SpaceManageModals({
             <div className="dsh_kb_field">
               <span className="dsh_kb_fieldLabel">
                 <span>{t('space.initialMembersLabel')}</span>
-                <span>{formatText(t, 'attach.selectedCount', { count: selectedInitialMembers.size })}</span>
+                <span>{formatText(t, 'space.selectedMembersCount', { count: selectedInitialMembers.size })}</span>
               </span>
               {orgPicker !== null && !orgPicker.crossDeptAllowed && (
                 <span className="dsh_kb_fieldHint">{t('space.crossDeptLimitedHint')}</span>
@@ -658,7 +658,7 @@ export function SpaceManageModals({
           </div>
           <div className="dsh_kb_modalFooter">
             <span className="dsh_kb_footerSummary">
-              {formatText(t, 'attach.selectedCount', { count: selectedInitialMembers.size })}
+              {formatText(t, 'space.selectedMembersCount', { count: selectedInitialMembers.size })}
             </span>
             <div className="dsh_kb_modalActions">
               <button type="button" className="dsh_kb_actionBtn is-outline" disabled={busy} onClick={handleClose}>
@@ -794,7 +794,7 @@ export function SpaceManageModals({
                 <div className="dsh_kb_field">
                   <span className="dsh_kb_fieldLabel">
                     <span>{t('space.membersEditableGroup')}</span>
-                    <span>{formatText(t, 'attach.selectedCount', { count: editableRoles.size })}</span>
+                    <span>{formatText(t, 'space.selectedMembersCount', { count: editableRoles.size })}</span>
                   </span>
                   <div className="dsh_kb_searchWrap">
                     <span className="dsh_kb_searchIcon" aria-hidden="true"><SearchIcon size={14} /></span>
@@ -877,7 +877,7 @@ export function SpaceManageModals({
           </div>
           <div className="dsh_kb_modalFooter">
             <span className="dsh_kb_footerSummary">
-              {membersLoaded ? formatText(t, 'attach.selectedCount', { count: editableRoles.size + managers.length + protectedMembers.length }) : ''}
+              {membersLoaded ? formatText(t, 'space.selectedMembersCount', { count: editableRoles.size + managers.length + protectedMembers.length }) : ''}
             </span>
             <div className="dsh_kb_modalActions">
               <button type="button" className="dsh_kb_actionBtn is-outline" disabled={busy} onClick={handleClose}>

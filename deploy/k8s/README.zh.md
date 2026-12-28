@@ -8,7 +8,7 @@
 - `rbac.yaml`：为 `dsmatrix-orchestrator` 配置仅限 `dsmatrix-workspaces` 内 `pods` 与 `persistentvolumeclaims` 的 `Role`；为工作区 Pod 创建禁用令牌挂载的 `dsmatrix-workspace` `ServiceAccount`。
 - `network-policy.yaml`：默认拒绝执行面命名空间东西向互访，仅放行 `dsmatrix-server` 入站 TCP `3080` / `6080` 与出站 DNS、`dsmatrix-server:8080` 及外网（排除 `169.254.0.0/16` 与私网段）；同时限定 `postgres:5432`、`litellm:4000` 与 `dsmatrix-orchestrator:8091` 仅允许 `dsmatrix-server` 访问。
 - `resource-quota.yaml`：通过 `ResourceQuota` 与 `LimitRange` 管控 Pod 数量、PVC 数量、总存储配额及单容器 CPU/内存上限。
-- `workloads.yaml`：`dsmatrix-server`、`dsmatrix-orchestrator`（启用 `DSMATRIX_ORCHESTRATOR_DRIVER=kubernetes`）与 `dsmatrix-runner` 部署模板。
+- `workloads.yaml`：`dsmatrix-server`、`dsmatrix-orchestrator`（启用 `DSMATRIX_ORCHESTRATOR_DRIVER=kubernetes`）、`dsmatrix-runner` 与可选 `dsmatrix-browser-pool`（云端隔离浏览器服务）部署模板。
 
 ## 使用前提
 

@@ -772,7 +772,7 @@ function openCreateSpaceDialog(onCreated: (created: KbSpaceSummary) => void, exi
         body: [
           field(t('空间类型'), spaceTypeControl, t('创建后不可更改空间类型')),
           field(t('空间名称'), nameInput, null, nameErr),
-          field(t('空间标识（slug）'), slugInput, t('根据空间名称自动生成，可手动修改；仅支持小写字母、数字和连字符，创建后不可修改'), slugErr),
+          field(t('空间标识'), slugInput, t('根据空间名称自动生成，可手动修改；仅支持小写字母、数字和连字符，创建后不可修改'), slugErr),
           field(t('简介'), descInput),
           field(t('默认同步策略'), syncSel),
           field(t('空间容量上限（MB，选填）'), quotaMbInput, t('限制本空间活跃文档逻辑总大小，留空不限')),
@@ -790,7 +790,7 @@ function openCreateSpaceDialog(onCreated: (created: KbSpaceSummary) => void, exi
                 const slug = slugInput.value.trim().toLowerCase()
                 const slugValid = SLUG_RE.test(slug) && !RESERVED_SLUGS.has(slug)
                 setFieldError(nameInput, nameErr, name === '' ? t('请填写空间名称') : '')
-                setFieldError(slugInput, slugErr, !slugValid ? t('空间标识（slug）格式不合法或使用了保留名称') : '')
+                setFieldError(slugInput, slugErr, !slugValid ? t('空间标识格式不合法或使用了保留名称') : '')
                 if (name === '' || !slugValid) return
                 const quotaMbRaw = quotaMbInput.value.trim()
                 const quotaBytes = quotaMbRaw === '' ? null : Math.round(Number(quotaMbRaw)) * 1024 * 1024
@@ -2505,7 +2505,7 @@ export async function renderDetail(ctx: KnowledgeRouteContext, spaceId: string, 
             t('创建后不可更改空间类型'),
           ),
           field(t('空间名称'), nameInput),
-          field(t('空间标识（slug）'), h('div', { class: 'mono muted' }, space.slug)),
+          field(t('空间标识'), h('div', { class: 'mono muted' }, space.slug)),
           field(t('简介'), descInput),
           field(t('默认同步策略'), syncSel, t('切换为自动同步将清理该空间的员工自选订阅记录')),
           field(t('空间容量上限（MB，选填）'), quotaMbInput, tf('当前活跃文档逻辑大小：{used}', { used: bytes(space.logicalBytes ?? 0) }), quotaError),

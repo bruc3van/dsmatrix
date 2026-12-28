@@ -1,4 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  formatEventSeverity,
+  formatScheduleKind,
+  formatSessionDisplayTitle,
+  formatShortcutForDisplay,
+  formatTriggerKind,
+  formatWorkbenchError,
+} from '../shared/exec-format.ts'
 import { ConfirmModal } from './ConfirmModal.tsx'
 import type {
   ApprovalItem,
@@ -235,7 +243,7 @@ export function ExecutionApprovalsTab({
     if (!mountedRef.current || epoch !== requestEpochRef.current) return
 
     if (nodesRes !== undefined && !nodesRes.ok) {
-      setNodesError(nodesRes.error ?? t('wb.exec.loadFail'))
+      setNodesError(formatWorkbenchError(nodesRes.error, t, 'wb.exec.loadFail'))
     } else {
       setNodesError(null)
       const nextNodes = Array.isArray(nodesRes?.nodes) ? nodesRes.nodes : []
@@ -251,14 +259,14 @@ export function ExecutionApprovalsTab({
     }
 
     if (schedRes !== undefined && !schedRes.ok) {
-      setSchedulesError(schedRes.error ?? t('wb.exec.loadFail'))
+      setSchedulesError(formatWorkbenchError(schedRes.error, t, 'wb.exec.loadFail'))
     } else {
       setSchedulesError(null)
       setSchedules(Array.isArray(schedRes?.schedules) ? schedRes.schedules : [])
     }
 
     if (appRes !== undefined && !appRes.ok) {
-      setApprovalsError(appRes.error ?? t('wb.exec.loadFail'))
+      setApprovalsError(formatWorkbenchError(appRes.error, t, 'wb.exec.loadFail'))
     } else {
       setApprovalsError(null)
       const nextApprovals = Array.isArray(appRes?.approvals) ? appRes.approvals : []
@@ -267,7 +275,7 @@ export function ExecutionApprovalsTab({
     }
 
     if (runsRes !== undefined && !runsRes.ok) {
-      setRunsError(runsRes.error ?? t('wb.exec.loadFail'))
+      setRunsError(formatWorkbenchError(runsRes.error, t, 'wb.exec.loadFail'))
     } else {
       setRunsError(null)
       const nextRuns = Array.isArray(runsRes?.runs) ? runsRes.runs : []
@@ -337,7 +345,7 @@ export function ExecutionApprovalsTab({
       const res = await bridge.connection.enterpriseRunDetail(runId)
       if (!mountedRef.current || detailRequestSeqRef.current?.get(runId) !== seq) return
       if (!res.ok || res.detail === null || typeof res.detail !== 'object') {
-        setRunDetails((prev) => ({ ...prev, [runId]: { loading: false, error: res.error ?? t('wb.exec.opFail'), events: [] } }))
+        setRunDetails((prev) => ({ ...prev, [runId]: { loading: false, error: formatWorkbenchError(res.error, t, 'wb.exec.opFail'), events: [] } }))
         return
       }
       const detail = res.detail as Record<string, unknown>
@@ -441,14 +449,14 @@ export function ExecutionApprovalsTab({
       const res = await bridge.connection.setEnterpriseNodeMode(patch)
       if (!mountedRef.current) return
       if (!res.ok) {
-        setNotice({ text: res.error ?? t('wb.exec.opFail'), isError: true })
+        setNotice({ text: formatWorkbenchError(res.error, t, 'wb.exec.opFail'), isError: true })
       } else {
         if (res.restartRequired === true) setRestartRequired(true)
         await onRefreshStatus()
         await refreshAll()
       }
     } catch (error) {
-      if (mountedRef.current) setNotice({ text: error instanceof Error ? error.message : String(error), isError: true })
+      if (mountedRef.current) setNotice({ text: formatWorkbenchError(error instanceof Error ? error.message : String(error), t, 'wb.exec.opFail'), isError: true })
     } finally {
       if (mountedRef.current) setBusy(false)
     }
@@ -460,10 +468,10 @@ export function ExecutionApprovalsTab({
       const res = await bridge.connection.restart()
       if (!mountedRef.current) return
       if (!res.started && res.error) {
-        setNotice({ text: res.error, isError: true })
+        setNotice({ text: formatWorkbenchError(res.error, t, 'wb.exec.opFail'), isError: true })
       }
     } catch (error) {
-      if (mountedRef.current) setNotice({ text: error instanceof Error ? error.message : String(error), isError: true })
+      if (mountedRef.current) setNotice({ text: formatWorkbenchError(error instanceof Error ? error.message : String(error), t, 'wb.exec.opFail'), isError: true })
     } finally {
       if (mountedRef.current) setBusy(false)
     }
@@ -476,13 +484,13 @@ export function ExecutionApprovalsTab({
       const res = await bridge.connection.triggerEnterpriseEmergencyStop()
       if (!mountedRef.current) return
       if (!res.ok) {
-        setNotice({ text: res.error ?? t('wb.exec.opFail'), isError: true })
+        setNotice({ text: formatWorkbenchError(res.error, t, 'wb.exec.opFail'), isError: true })
       } else {
         setNotice({ text: t('wb.exec.emergencyStopDone', { count: res.cancelled }), isError: false })
         await refreshAll()
       }
     } catch (error) {
-      if (mountedRef.current) setNotice({ text: error instanceof Error ? error.message : String(error), isError: true })
+      if (mountedRef.current) setNotice({ text: formatWorkbenchError(error instanceof Error ? error.message : String(error), t, 'wb.exec.opFail'), isError: true })
     } finally {
       if (mountedRef.current) setBusy(false)
     }
@@ -511,7 +519,7 @@ export function ExecutionApprovalsTab({
       )
       if (!mountedRef.current) return
       if (!res.ok) {
-        setNotice({ text: res.error ?? t('wb.exec.opFail'), isError: true })
+        setNotice({ text: formatWorkbenchError(res.error, t, 'wb.exec.opFail'), isError: true })
       } else {
         setPromptText('')
         setNotice({ text: t('wb.exec.dispatchOk'), isError: false })
@@ -524,7 +532,7 @@ export function ExecutionApprovalsTab({
         await refreshAll()
       }
     } catch (error) {
-      if (mountedRef.current) setNotice({ text: error instanceof Error ? error.message : String(error), isError: true })
+      if (mountedRef.current) setNotice({ text: formatWorkbenchError(error instanceof Error ? error.message : String(error), t, 'wb.exec.opFail'), isError: true })
     } finally {
       if (mountedRef.current) setBusy(false)
     }
@@ -601,13 +609,13 @@ export function ExecutionApprovalsTab({
       })
       if (!mountedRef.current) return
       if (!res.ok) {
-        setCardError(item.id, res.error ?? t('wb.exec.opFail'))
+        setCardError(item.id, formatWorkbenchError(res.error, t, 'wb.exec.opFail'))
       } else {
         setNotice({ text: t('wb.exec.decidedOk'), isError: false })
         await refreshAll()
       }
     } catch (error) {
-      if (mountedRef.current) setCardError(item.id, error instanceof Error ? error.message : String(error))
+      if (mountedRef.current) setCardError(item.id, formatWorkbenchError(error instanceof Error ? error.message : String(error), t, 'wb.exec.opFail'))
     } finally {
       if (mountedRef.current) setBusy(false)
     }
@@ -622,10 +630,10 @@ export function ExecutionApprovalsTab({
       if (res.ok && typeof res.dataUrl === 'string') {
         setScreenshots((prev) => ({ ...prev, [approvalId]: res.dataUrl as string }))
       } else {
-        setCardError(approvalId, res.error ?? t('wb.exec.screenshotFail'))
+        setCardError(approvalId, formatWorkbenchError(res.error, t, 'wb.exec.screenshotFail'))
       }
     } catch (error) {
-      if (mountedRef.current) setCardError(approvalId, error instanceof Error ? error.message : String(error))
+      if (mountedRef.current) setCardError(approvalId, formatWorkbenchError(error instanceof Error ? error.message : String(error), t, 'wb.exec.screenshotFail'))
     }
   }
 
@@ -637,10 +645,10 @@ export function ExecutionApprovalsTab({
       const res = await bridge.connection.openEnterpriseTakeoverVnc(approvalId)
       if (!mountedRef.current) return
       if (!res.ok) {
-        setCardError(approvalId, res.error ?? t('wb.exec.opFail'))
+        setCardError(approvalId, formatWorkbenchError(res.error, t, 'wb.exec.opFail'))
       }
     } catch (error) {
-      if (mountedRef.current) setCardError(approvalId, error instanceof Error ? error.message : String(error))
+      if (mountedRef.current) setCardError(approvalId, formatWorkbenchError(error instanceof Error ? error.message : String(error), t, 'wb.exec.opFail'))
     } finally {
       if (mountedRef.current) setBusy(false)
     }
@@ -655,12 +663,12 @@ export function ExecutionApprovalsTab({
       if (!mountedRef.current) return
       if (res.cancelled === true) return
       if (!res.ok) {
-        setCardError(runId, res.error ?? t('wb.exec.opFail'))
+        setCardError(runId, formatWorkbenchError(res.error, t, 'wb.exec.opFail'))
       } else {
         setNotice({ text: t('wb.exec.artifactSaved', { name: art.relPath }), isError: false })
       }
     } catch (error) {
-      if (mountedRef.current) setCardError(runId, error instanceof Error ? error.message : String(error))
+      if (mountedRef.current) setCardError(runId, formatWorkbenchError(error instanceof Error ? error.message : String(error), t, 'wb.exec.opFail'))
     } finally {
       if (mountedRef.current) setBusy(false)
     }
@@ -674,13 +682,13 @@ export function ExecutionApprovalsTab({
       const res = await bridge.connection.cancelEnterpriseRun(runId)
       if (!mountedRef.current) return
       if (!res.ok) {
-        setCardError(runId, res.error ?? t('wb.exec.opFail'))
+        setCardError(runId, formatWorkbenchError(res.error, t, 'wb.exec.opFail'))
       } else {
         setNotice({ text: t('wb.exec.runCancelled'), isError: false })
         await refreshAll()
       }
     } catch (error) {
-      if (mountedRef.current) setCardError(runId, error instanceof Error ? error.message : String(error))
+      if (mountedRef.current) setCardError(runId, formatWorkbenchError(error instanceof Error ? error.message : String(error), t, 'wb.exec.opFail'))
     } finally {
       if (mountedRef.current) setBusy(false)
     }
@@ -1013,7 +1021,7 @@ export function ExecutionApprovalsTab({
 
       {shortcutRegistrationFailed && (
         <div className="dsh_wb_notice is-warn" role="status">
-          {t('wb.exec.shortcutRegisterWarn', { shortcut: status.emergencyStopShortcut ?? DEFAULT_SHORTCUT })}
+          {t('wb.exec.shortcutRegisterWarn', { shortcut: formatShortcutForDisplay(status.emergencyStopShortcut ?? DEFAULT_SHORTCUT) })}
         </div>
       )}
 
@@ -1104,7 +1112,7 @@ export function ExecutionApprovalsTab({
                 {t('wb.exec.emergencyStopBtn')}
               </button>
               <span className="dsh_wb_caption dsh_wb_captionFlat">
-                {t('wb.exec.emergencyStopHint', { shortcut: status.emergencyStopShortcut ?? DEFAULT_SHORTCUT })}
+                {t('wb.exec.emergencyStopHint', { shortcut: formatShortcutForDisplay(status.emergencyStopShortcut ?? DEFAULT_SHORTCUT) })}
               </span>
             </div>
           </>
@@ -1155,7 +1163,7 @@ export function ExecutionApprovalsTab({
                 if (sid === '') return null
                 return (
                   <option key={`${item.deviceId}:${sid}`} value={sid}>
-                    {item.title}
+                    {formatSessionDisplayTitle(item.title, sid, t)}
                   </option>
                 )
               })}
@@ -1216,7 +1224,7 @@ export function ExecutionApprovalsTab({
                     </span>
                   </div>
                   <div className="dsh_wb_execMetaRow">
-                    {kind !== '' && <span>{kind}</span>}
+                    {kind !== '' && <span>{formatScheduleKind(kind, t)}</span>}
                     {expr !== '' && <span className="dsh_wb_mono">{expr}</span>}
                     {tz !== '' && <span>· {tz}</span>}
                     {targetName !== null && <span>· {targetName}</span>}
@@ -1275,14 +1283,13 @@ export function ExecutionApprovalsTab({
                 || run.status === 'running'
                 || run.status === 'awaiting_approval'
                 || run.status === 'awaiting_takeover'
+              const rawTrigger = run.triggerKind ?? run.trigger_kind ?? ''
               const runTarget = run.deviceName
                 ?? run.targetDeviceId
                 ?? run.target_device_id
                 ?? run.deviceId
                 ?? run.device_id
-                ?? run.triggerKind
-                ?? run.trigger_kind
-                ?? ''
+                ?? (rawTrigger !== '' ? formatTriggerKind(rawTrigger, t) : '')
               const runError = run.errorSummary ?? run.error_summary ?? null
               const parentRunId = run.parentRunId ?? run.parent_run_id ?? null
               const handedOffToRunId = run.handedOffToRunId ?? run.handed_off_to_run_id ?? null
@@ -1358,7 +1365,7 @@ export function ExecutionApprovalsTab({
                           disabled={busy}
                           onClick={() => { void handleDownloadArtifact(run.id, art) }}
                         >
-                          {t('wb.exec.runArtifacts')}: {art.relPath}
+                          {t('wb.exec.runArtifactItem', { name: art.relPath })}
                         </button>
                       ) : (
                         <a
@@ -1368,7 +1375,7 @@ export function ExecutionApprovalsTab({
                           target="_blank"
                           rel="noopener noreferrer"
                         >
-                          {t('wb.exec.runArtifacts')}: {art.relPath}
+                          {t('wb.exec.runArtifactItem', { name: art.relPath })}
                         </a>
                       )
                     ))}
@@ -1405,7 +1412,7 @@ export function ExecutionApprovalsTab({
                             runDetails[run.id]?.events.slice(-20).map((ev, idx) => (
                               <div key={ev.id ?? `${run.id}-ev-${String(idx)}`} className="dsh_wb_execEventRow">
                                 <span className="dsh_wb_mono">{ev.eventType}</span>
-                                <span>{ev.severity}</span>
+                                <span>{formatEventSeverity(ev.severity, t)}</span>
                               </div>
                             ))
                           )}

@@ -154,15 +154,20 @@ try {
   const connRefusedCause = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:41234'), { code: 'ECONNREFUSED' })
   const loopbackMainErr = new Error('local host request failed (/api/settings/describe): ECONNREFUSED', { cause: connRefusedCause })
   const formattedMain = fatalErrorMod.formatFatalErrorForDisplay(loopbackMainErr, 'main', true)
-  assert.match(formattedMain.message, /无法连接本地运行服务.*ECONNREFUSED/u)
+  assert.match(formattedMain.message, /无法连接本地运行服务/u)
+  assert.equal(formattedMain.message.includes('ECONNREFUSED'), false, 'user-facing message must omit raw OS error code')
   assert.match(formattedMain.detail, /Caused by:[\s\S]*ECONNREFUSED/u)
+  assert.match(formattedMain.logSummary, /ECONNREFUSED/u)
 
   const hostExitFormatted = fatalErrorMod.formatFatalErrorForDisplay(new Error('dsh desktop host exited with 1'), 'host', true)
   assert.match(hostExitFormatted.message, /本地运行服务异常退出/u)
   assert.equal(hostExitFormatted.message.includes('dsh desktop host'), false)
 
   const addrInUseFormatted = fatalErrorMod.formatFatalErrorForDisplay(new Error('dsh desktop host exited with 1: listen EADDRINUSE 127.0.0.1:8080'), 'host', true)
-  assert.match(addrInUseFormatted.message, /端口被占用.*EADDRINUSE/u)
+  assert.match(addrInUseFormatted.message, /端口被占用/u)
+  assert.equal(addrInUseFormatted.message.includes('EADDRINUSE'), false, 'user-facing message must omit raw EADDRINUSE code')
+  assert.match(addrInUseFormatted.detail, /EADDRINUSE/u)
+  assert.match(addrInUseFormatted.logSummary, /EADDRINUSE/u)
 
   const remoteMainErr = new Error('connect ETIMEDOUT https://remote.example/api?token=secret12345')
   const remoteMainFormatted = fatalErrorMod.formatFatalErrorForDisplay(remoteMainErr, 'main', true)
@@ -2684,10 +2689,10 @@ try {
   const nonInteractiveReadiness = await kcController.prepare(false)
   assert.equal(nonInteractiveReadiness.kind, 'blocked')
   assert.equal(nonInteractiveReadiness.title, '需要钥匙串访问权限')
-  assert.equal(nonInteractiveReadiness.reason, 'keychain denied')
+  assert.match(nonInteractiveReadiness.reason, /钥匙串/u)
   const interactiveReadiness = await kcController.prepare(true)
   assert.equal(interactiveReadiness.kind, 'sign-in')
-  assert.equal(interactiveReadiness.reason, 'keychain denied')
+  assert.match(interactiveReadiness.reason, /钥匙串/u)
   await kcController.signOut()
   assert.equal(existsSync(join(kcEnterpriseDir, 'session.json')), false, 'signOut clears session.json even when keychain is denied')
   kcController.stop()
@@ -2722,7 +2727,11 @@ try {
     const genericReadiness = await genericController.prepare(false)
     assert.equal(genericReadiness.kind, 'blocked')
     assert.equal(genericReadiness.title, expectedTitle)
-    assert.equal(genericReadiness.reason, 'dpapi unavailable')
+    if (isChinese) {
+      assert.match(genericReadiness.reason, /凭据加密服务/u)
+    } else {
+      assert.equal(genericReadiness.reason, 'dpapi unavailable')
+    }
     genericController.stop()
   }
 

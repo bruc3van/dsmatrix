@@ -96,6 +96,16 @@ const CSS = `
   display: inline-flex;
   align-items: center;
 }
+.dsh_kb_tooltipAnchor.is-flex {
+  flex: 1;
+  min-width: 0;
+  max-width: 100%;
+}
+.dsh_kb_tooltipAnchor.is-block {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+}
 .dsh_kb_tooltip {
   position: fixed;
   z-index: 1100;

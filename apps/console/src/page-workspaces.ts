@@ -85,7 +85,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     drawKind(false)
 
     void openDialog({
-      title: t('创建托管工作区'),
+      title: t('创建云端工作区'),
       isDirty: () => selectedUserId !== initialUserId || workspaceKind !== 'web',
       build: (close) => ({
         body: [
@@ -94,8 +94,8 @@ export async function render(ctx: ConsoleContext): Promise<void> {
             t('工作区类型'),
             kindHost,
             virtualDesktopConfigured
-              ? t('虚拟桌面内置 Xvfb、CUA 驱动与限时 noVNC 接管能力')
-              : t('服务端未配置 DSMATRIX_VIRTUAL_DESKTOP_IMAGE，暂仅支持创建 Web 工作区'),
+              ? t('云端虚拟桌面内置图形桌面环境、桌面操控与限时远程接管能力')
+              : t('服务端未配置虚拟桌面镜像（DSMATRIX_VIRTUAL_DESKTOP_IMAGE），当前仅支持创建 Web 工作区'),
           ),
         ],
         actions: [
@@ -111,7 +111,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
               void busy(btn, async () => {
                 try {
                   await api('POST', '/admin/api/workspaces', { userId: selectedUserId, workspaceKind })
-                  toast(t('托管工作区已创建'))
+                  toast(t('云端工作区已创建'))
                   close(true)
                   await ctx.refresh()
                 } catch (err) {
@@ -137,7 +137,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     try {
       await api('PATCH', `/admin/api/workspaces/${encodeURIComponent(row.id)}`, { kindLockedByAdmin: nextLocked })
       setVisual(nextLocked)
-      toast(nextLocked ? t('已锁定该工作区档位') : t('已解除该工作区档位锁定'))
+      toast(nextLocked ? t('已锁定工作区类型') : t('已解除工作区类型锁定'))
       void ctx.refresh().catch(() => undefined)
     } catch (err) {
       toast(errorMessage(err), 'bad')
@@ -152,7 +152,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     await busy(btn, async () => {
       try {
         await api('PATCH', `/admin/api/workspaces/${encodeURIComponent(row.id)}`, { workspaceKind: nextKind })
-        toast(nextKind === 'virtual_desktop' ? t('已切换为虚拟桌面工作区') : t('已切换为 Web 工作区'))
+        toast(nextKind === 'virtual_desktop' ? t('已切换为云端虚拟桌面') : t('已切换为 Web 工作区'))
         await ctx.refresh()
       } catch (err) {
         toast(errorMessage(err), 'bad')
@@ -164,7 +164,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     await busy(btn, async () => {
       try {
         await api('POST', `/admin/api/workspaces/${encodeURIComponent(row.id)}/wake`, {})
-        toast(t('已唤醒托管工作区'))
+        toast(t('已唤醒云端工作区'))
         await ctx.refresh()
       } catch (err) {
         toast(errorMessage(err), 'bad')
@@ -176,7 +176,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     await busy(btn, async () => {
       try {
         await api('POST', `/admin/api/workspaces/${encodeURIComponent(row.id)}/sleep`, {})
-        toast(t('已休眠托管工作区'))
+        toast(t('已休眠云端工作区'))
         await ctx.refresh()
       } catch (err) {
         toast(errorMessage(err), 'bad')
@@ -190,8 +190,8 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     try {
       const memberLabel = row.userName || row.userEmail || row.userId
       const ok = await confirmAction({
-        title: t('删除托管工作区'),
-        text: tf('确定删除「{name}」的托管工作区及其持久化数据卷？该操作不可撤销', { name: memberLabel }),
+        title: t('删除云端工作区'),
+        text: tf('确定删除「{name}」的云端工作区及其数据？删除后不可恢复。', { name: memberLabel }),
         confirmLabel: t('确认删除'),
         danger: true,
       })
@@ -199,7 +199,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       await busy(btn, async () => {
         try {
           await api('DELETE', `/admin/api/workspaces/${encodeURIComponent(row.id)}?removeVolume=1`)
-          toast(t('托管工作区已删除'))
+          toast(t('云端工作区已删除'))
           await ctx.refresh()
         } catch (err) {
           toast(errorMessage(err), 'bad')
@@ -215,7 +215,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     ['running', t('运行中')],
     ['starting', t('启动中')],
     ['sleeping', t('已休眠')],
-    ['error', t('异常')],
+    ['error', t('运行异常')],
   ]
   const filterBar = h('div', { class: 'filter-pills', role: 'group', 'aria-label': t('工作区状态筛选') },
     filterItems.map(([id, label]) => pill(label, {
@@ -228,7 +228,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   const wsTable = table<WebWorkspaceConsoleRecord>(
     [
       {
-        label: t('成员'),
+        label: t('所属成员'),
         cell: (row) => h('div', {},
           h('div', { class: 'cell-title' }, row.userName || row.userId),
           row.userEmail ? h('div', { class: 'cell-sub' }, row.userEmail) : h('div', { class: 'cell-sub mono' }, row.id)),
@@ -239,22 +239,22 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           const meta = workspaceStatusMeta(row.status)
           return h('div', { class: 'title-line' },
             badge(meta.label, meta.tone),
-            badge(row.workspaceKind === 'virtual_desktop' ? t('虚拟桌面') : t('Web 工作区'), 'plain'),
-            row.pendingWorkspaceKind === 'virtual_desktop' ? badge(t('升档中'), 'warn') : null,
-            row.kindLockedByAdmin === true ? badge(t('档位已锁定'), 'warn') : null,
-            row.vncAvailable === true ? badge('noVNC', 'ok') : null)
+            badge(row.workspaceKind === 'virtual_desktop' ? t('云端虚拟桌面') : t('Web 工作区'), 'plain'),
+            row.pendingWorkspaceKind === 'virtual_desktop' ? badge(t('升级中'), 'warn') : null,
+            row.kindLockedByAdmin === true ? badge(t('类型已锁定'), 'warn') : null,
+            row.vncAvailable === true ? badge(t('支持远程接管'), 'ok') : null)
         },
       },
       {
         label: t('资源配额'),
         cell: (row) => h('div', {},
-          h('div', { class: 'mono' }, `${formatBytesGiB(row.memoryLimitBytes)} RAM`),
+          h('div', { class: 'mono' }, tf('内存 {size}', { size: formatBytesGiB(row.memoryLimitBytes) })),
           h('div', { class: 'cell-sub mono' }, diskQuotaAdvisory
-            ? tf('{size} Disk（规划值）', { size: formatBytesGiB(row.diskQuotaBytes) })
-            : `${formatBytesGiB(row.diskQuotaBytes)} Disk`)),
+            ? tf('磁盘 {size}（规划值）', { size: formatBytesGiB(row.diskQuotaBytes) })
+            : tf('磁盘 {size}', { size: formatBytesGiB(row.diskQuotaBytes) }))),
       },
       {
-        label: t('访问地址'),
+        label: t('工作区地址'),
         cell: (row) => {
           const pathLabel = `/app/${row.id}/`
           const fullUrl = `${location.origin}${pathLabel}`
@@ -278,10 +278,10 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           if (canSystem) {
             const memberLabel = row.userName || row.userEmail || row.userId
             actions.push(h('div', { class: 'title-line' },
-              h('span', { class: 'cell-sub' }, t('锁定档位')),
+              h('span', { class: 'cell-sub' }, t('锁定类型')),
               switchControl({
                 checked: row.kindLockedByAdmin === true,
-                label: tf('锁定 {name} 档位', { name: memberLabel }),
+                label: tf('锁定 {name} 的工作区类型', { name: memberLabel }),
                 onchange: (checked, ev, setVisual) => {
                   void toggleWorkspaceLock(row, checked, ev.currentTarget as HTMLButtonElement, setVisual)
                 },
@@ -321,10 +321,10 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     {
       emptyState: empty({
         iconName: 'gateway',
-        title: t('暂无托管工作区'),
+        title: t('暂无云端工作区'),
         text: activeFilter !== 'all'
           ? t('当前筛选条件下没有匹配的记录')
-          : t('成员访问企业 Web 工作区入口后，系统将自动为其创建并托管隔离容器工作区'),
+          : t('成员访问企业云端工作区入口后，系统将自动为其创建并托管隔离工作区'),
         action: activeFilter !== 'all'
           ? button(t('清空筛选'), { kind: 'small', onclick: () => setFilter('all') })
           : null,
@@ -333,9 +333,9 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   )
 
   const readOnlyNote = !canSystem && !canSecurity
-    ? readOnlyBanner(t('当前角色仅可只读查看托管工作区；唤醒或删除需由系统管理员操作，应急休眠可由安全保密管理员操作'))
+    ? readOnlyBanner(t('当前角色仅可只读查看云端工作区；唤醒或删除需由系统管理员操作，应急休眠可由安全保密管理员操作'))
     : (!canSystem && canSecurity
-      ? readOnlyBanner(t('安全保密管理员可查看工作区并在应急处置时强制休眠；唤醒与删除需由系统管理员操作'))
+      ? readOnlyBanner(t('安全保密管理员可查看云端工作区并在应急处置时强制休眠；唤醒与删除需由系统管理员操作'))
       : null)
 
   const tierKpis = tierSummary !== undefined
@@ -344,26 +344,26 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         h('div', { class: 'kpi-label' }, t('Web 工作区活跃')),
         h('div', { class: 'kpi-value num' }, String(tierSummary.webActive))),
       h('div', { class: 'kpi' },
-        h('div', { class: 'kpi-label' }, t('虚拟桌面活跃 / 上限')),
+        h('div', { class: 'kpi-label' }, t('云端虚拟桌面活跃 / 上限')),
         h('div', { class: 'kpi-value num' }, `${String(tierSummary.virtualDesktopActive)} / ${String(tierSummary.virtualDesktopMaxActive)}`)),
       h('div', { class: 'kpi' },
         h('div', { class: 'kpi-label' }, t('总活跃 / 上限')),
         h('div', { class: 'kpi-value num' }, `${String(tierSummary.totalActive)} / ${String(tierSummary.totalMaxActive)}`)),
       h('div', { class: 'kpi' },
-        h('div', { class: 'kpi-label' }, t('GUI 闲置降档阈值')),
+        h('div', { class: 'kpi-label' }, t('虚拟桌面闲置切回时长')),
         h('div', { class: 'kpi-value num' }, tf('{n} 分钟', { n: resp.vdIdleDemoteMinutes ?? 15 }))))
     : null
 
-  ctx.render([{ label: t('托管工作区') }], [
+  ctx.render([{ label: t('云端工作区') }], [
     pageHead({
-      title: t('托管工作区'),
+      title: t('云端工作区'),
       actions: canSystem && activeHumanUsers.length > 0
         ? [button(t('创建工作区'), { kind: 'primary', iconName: 'plus', onclick: openProvisionDialog })]
         : [],
     }),
     tierKpis,
     !orchestratorConfigured
-      ? callout('warn', t('尚未连接独立容器编排服务（DSMATRIX_ORCHESTRATOR_URL），工作区自动唤醒与休眠编排暂不可用'))
+      ? callout('warn', t('尚未连接独立容器编排服务（DSMATRIX_ORCHESTRATOR_URL），云端工作区自动唤醒与休眠编排暂不可用'))
       : null,
     diskQuotaAdvisory
       ? callout('info', t('当前 Docker 默认 local 存储卷不强制限制磁盘上限，列表中的磁盘配额仅作容量规划参考；如需硬配额限制，请改用 Kubernetes PVC 或配置支持容量参数的 Docker 存储驱动（DSMATRIX_DOCKER_VOLUME_DRIVER / DSMATRIX_DOCKER_VOLUME_SIZE_OPT）'))

@@ -360,9 +360,9 @@ function contentSummary(spec: ProfileSpec): HTMLElement {
   const kbCount = spec.knowledgeLibrary?.length ?? 0
   if (kbCount) parts.push(badge(tf('知识库 {n}', { n: kbCount }), 'plain'))
   if (spec.agentRuntime) parts.push(badge(t('运行环境'), 'plain'))
-  if (spec.cua?.mode === 'disabled' || spec.cua?.disabled === true) parts.push(badge(t('桌面操控：禁用'), 'warn plain'))
+  if (spec.cua?.mode === 'disabled' || spec.cua?.disabled === true) parts.push(badge(t('桌面操控：禁止'), 'warn plain'))
   else if (spec.cua?.mode === 'approval-required') parts.push(badge(t('桌面操控：需审批'), 'plain'))
-  if (spec.schedule?.personalEnabled === false) parts.push(badge(t('个人日程：禁用'), 'warn plain'))
+  if (spec.schedule?.personalEnabled === false) parts.push(badge(t('个人定时任务：禁止'), 'warn plain'))
   if (spec.tools?.deny?.length) parts.push(badge(tf('禁用 {n} 个工具', { n: spec.tools.deny.length }), 'warn plain'))
   return parts.length === 0 ? h('span', { class: 'faint' }, t('空')) : h('div', { class: 'title-line' }, parts)
 }
@@ -470,7 +470,7 @@ function mergeServiceAccountUsers(
     ...humanUsers,
     ...serviceAccounts.map((sa): ConsoleUserRecord => ({
       id: sa.id,
-      name: `${sa.name}（${t('服务账号')}）`,
+      name: tf('{name}（服务账号）', { name: sa.name }),
       email: null,
       role: 'member',
       status: sa.status,
@@ -1371,20 +1371,20 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
           changed()
         } }), t('工具被拦截时返回给模型的提示，模型会据此向员工说明原因')),
         field(
-          t('桌面屏幕操控策略 (CUA)'),
+          t('桌面操控策略'),
           (() => {
             let activeCuaMode: 'disabled' | 'approval-required' | 'enabled' = 'enabled'
             if (spec.cua?.disabled === true || spec.cua?.mode === 'disabled') activeCuaMode = 'disabled'
             else if (spec.cua?.mode === 'approval-required') activeCuaMode = 'approval-required'
             const seg = segmentedControl(
               [
-                { id: 'disabled', label: t('禁用'), disabled: !writable },
+                { id: 'disabled', label: t('禁止'), disabled: !writable },
                 { id: 'approval-required', label: t('需审批'), disabled: !writable },
-                { id: 'enabled', label: t('启用'), disabled: !writable },
+                { id: 'enabled', label: t('允许'), disabled: !writable },
               ],
               activeCuaMode,
               {
-                ariaLabel: t('桌面屏幕操控策略 (CUA)'),
+                ariaLabel: t('桌面操控策略'),
                 onchange: (val) => {
                   if (!writable) return
                   if (val === 'disabled') {
@@ -1401,7 +1401,7 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
             seg.setAttribute('data-cua-segmented', '')
             return seg
           })(),
-          t('多场景包合并时按严格度单调收紧：禁用 > 需审批 > 启用'),
+          t('多场景包合并时以更严格的配置为准：禁止 > 需审批 > 允许'),
         ),
         field(
           t('个人定时任务'),
@@ -1410,7 +1410,7 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
               checked: spec.schedule?.personalEnabled === false,
               disabled: !writable,
               title: t('禁用个人定时任务'),
-              description: t('勾选后成员客户端与托管工作区将锁定禁用个人计划任务工具'),
+              description: t('勾选后成员客户端与云端工作区将锁定禁用个人定时任务工具'),
               onchange: (checked) => {
                 if (checked) {
                   spec.schedule = { personalEnabled: false }
@@ -1453,8 +1453,8 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
           const cloudCard = checkboxCard({
             checked: cloudDisabled,
             disabled: !writable,
-            title: t('禁用托管工作区与云端执行'),
-            description: t('勾选后禁止该成员访问托管工作区、桌面转交云端执行及 IM 云端派单'),
+            title: t('禁用云端工作区与云端执行'),
+            description: t('勾选后禁止该成员访问云端工作区、桌面转交云端执行及 IM 云端派单'),
             onchange: (checked) => {
               spec.workspace ??= {}
               if (checked) spec.workspace.cloudExecutionEnabled = false
@@ -1468,8 +1468,8 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
           const vdCard = checkboxCard({
             checked: vdDisabled,
             disabled: !writable,
-            title: t('禁用虚拟桌面档位'),
-            description: t('勾选后仅允许使用轻量 Web 工作区，且自动禁选虚拟桌面默认档位与自主升档'),
+            title: t('禁用云端虚拟桌面'),
+            description: t('勾选后仅允许使用 Web 工作区，且无法设为默认虚拟桌面或自动升级'),
             onchange: (checked) => {
               spec.workspace ??= {}
               if (checked) {
@@ -1489,11 +1489,11 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
             [
               { id: 'unset', label: t('继承默认'), disabled: !writable },
               { id: 'web', label: t('Web 工作区'), disabled: !writable },
-              { id: 'virtual_desktop', label: t('虚拟桌面'), disabled: !writable || !vdAllowed },
+              { id: 'virtual_desktop', label: t('云端虚拟桌面'), disabled: !writable || !vdAllowed },
             ],
             activeDefaultKind,
             {
-              ariaLabel: t('默认工作区档位'),
+              ariaLabel: t('默认工作区类型'),
               onchange: (val) => {
                 if (!writable) return
                 spec.workspace ??= {}
@@ -1511,11 +1511,11 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
             [
               { id: 'unset', label: t('继承默认'), disabled: !writable },
               { id: 'enabled', label: t('允许'), disabled: !writable || !vdAllowed },
-              { id: 'disabled', label: t('禁用'), disabled: !writable },
+              { id: 'disabled', label: t('禁止'), disabled: !writable },
             ],
             activeAutoEscalate,
             {
-              ariaLabel: t('Agent 自主升档至虚拟桌面'),
+              ariaLabel: t('自动升级至云端虚拟桌面'),
               onchange: (val) => {
                 if (!writable) return
                 spec.workspace ??= {}
@@ -1533,11 +1533,11 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
             [
               { id: 'unset', label: t('继承默认'), disabled: !writable },
               { id: 'enabled', label: t('允许'), disabled: !writable },
-              { id: 'disabled', label: t('禁用'), disabled: !writable },
+              { id: 'disabled', label: t('禁止'), disabled: !writable },
             ],
             activeBrowserPool,
             {
-              ariaLabel: t('托管池化隔离浏览器'),
+              ariaLabel: t('云端隔离浏览器'),
               onchange: (val) => {
                 if (!writable) return
                 spec.workspace ??= {}
@@ -1585,12 +1585,12 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
           })
 
           return h('div', {},
-            h('div', { class: 'section-title' }, t('托管工作区与浏览器')),
+            h('div', { class: 'section-title' }, t('云端工作区与浏览器')),
             field(t('云端工作区访问'), h('div', { class: 'checks two' }, cloudCard, vdCard)),
-            field(t('默认工作区档位'), defaultKindSeg, t('首次自动创建托管工作区时采用的初始容器档位')),
-            field(t('Agent 自主升档至虚拟桌面'), autoEscalateSeg, t('多场景包合并时，任一场景包设为禁用即严格覆盖允许')),
-            field(t('托管池化隔离浏览器'), browserPoolSeg, t('为 Web 工作区与无头 Runner 提供无持久化隔离浏览器工具')),
-            field(t('虚拟桌面 GUI 闲置自动降档（分钟）'), h('div', {}, demoteInput, demoteError), t('范围 5–1440 分钟；多场景包合并取最小值，管理员锁定档位时不受影响')))
+            field(t('默认工作区类型'), defaultKindSeg, t('首次自动创建云端工作区时使用的初始类型')),
+            field(t('自动升级至云端虚拟桌面'), autoEscalateSeg, t('多场景包合并时，任一场景包设为禁止即以禁止为准')),
+            field(t('云端隔离浏览器'), browserPoolSeg, t('为 Web 工作区与后台执行节点提供不保留登录态的隔离浏览器')),
+            field(t('虚拟桌面闲置自动切回时长（分钟）'), h('div', {}, demoteInput, demoteError), t('范围 5–1440 分钟；多场景包合并取最小值，管理员锁定工作区类型时不受影响')))
         })(),
       ],
     })

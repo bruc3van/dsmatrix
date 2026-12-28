@@ -1138,7 +1138,9 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
                 <span className="dsh_kb_treeIcon">
                   <FolderIcon size={16} open={isExpanded} />
                 </span>
-                <span className="dsh_kb_treeName" title={entry.relPath}>{entry.name}</span>
+                <Tooltip label={entry.relPath} side="top" className="is-flex">
+                  <span className="dsh_kb_treeName">{entry.name}</span>
+                </Tooltip>
               </button>
               {sharerCount > 0 && (
                 <span className="dsh_kb_panelRowMeta">
@@ -1209,18 +1211,19 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
           style={depthStyle(depth)}
           data-kb-panel-node={`file:${space.id}:${entry.relPath}`}
         >
-          <button
-            type="button"
-            className="dsh_kb_panelRowMain"
-            title={entry.relPath}
-            onClick={() => void openPreview(entry)}
-          >
-            <span className="dsh_kb_panelFileSpacer" aria-hidden="true" />
-            <span className="dsh_kb_treeIcon">
-              <FileIcon size={16} />
-            </span>
-            <span className="dsh_kb_treeName">{entry.name}</span>
-          </button>
+          <Tooltip label={entry.relPath} side="top" className="is-flex">
+            <button
+              type="button"
+              className="dsh_kb_panelRowMain"
+              onClick={() => void openPreview(entry)}
+            >
+              <span className="dsh_kb_panelFileSpacer" aria-hidden="true" />
+              <span className="dsh_kb_treeIcon">
+                <FileIcon size={16} />
+              </span>
+              <span className="dsh_kb_treeName">{entry.name}</span>
+            </button>
+          </Tooltip>
           {confirmingDelete ? (
             <div className="dsh_kb_inlineConfirm">
               <button
@@ -1247,7 +1250,11 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
           ) : (
             <>
               <span className="dsh_kb_panelRowMeta">
-                {isAttached && <span className="dsh_kb_attachDot" title={t('panel.attached')} />}
+                {isAttached && (
+                  <Tooltip label={t('panel.attached')} side="top">
+                    <span className="dsh_kb_attachDot" />
+                  </Tooltip>
+                )}
                 {entry.sizeBytes > 0 ? formatSize(entry.sizeBytes) : ''}
               </span>
               <div className="dsh_kb_panelRowActions">
@@ -1369,12 +1376,16 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
                 return (
                   <div key={sub.id} className="dsh_kb_subCard">
                     <div className="dsh_kb_subHead">
-                      <span className="dsh_kb_subTitle" title={sub.title}>{sub.title}</span>
+                      <Tooltip label={sub.title} side="top" className="is-flex">
+                        <span className="dsh_kb_subTitle">{sub.title}</span>
+                      </Tooltip>
                       <span className={`dsh_kb_badge ${sub.status === 'approved' ? 'is-ok' : sub.status === 'rejected' ? 'is-err' : ''}`}>
                         {statusLabel(sub.status)}
                       </span>
                     </div>
-                    <div className="dsh_kb_muted dsh_kb_mono" title={sub.relPath}>{sub.relPath}</div>
+                    <Tooltip label={sub.relPath} side="top" className="is-block">
+                      <div className="dsh_kb_muted dsh_kb_mono">{sub.relPath}</div>
+                    </Tooltip>
                     <div className="dsh_kb_muted">
                       {[sub.userName, sub.sizeBytes > 0 ? formatSize(sub.sizeBytes) : ''].filter(Boolean).join(' · ')}
                     </div>
@@ -1495,24 +1506,25 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
                 className={`dsh_kb_panelRow is-file ${isAttached ? 'is-attached' : ''}`}
                 data-kb-search-node={`${entry.spaceId}:${entry.relPath}`}
               >
-                <button
-                  type="button"
-                  className="dsh_kb_panelRowMain"
-                  title={entry.relPath}
-                  onClick={() => void openPreview(entry)}
-                >
-                  <span className="dsh_kb_treeIcon"><FileIcon size={16} /></span>
-                  <span className="dsh_kb_searchText">
-                    <span className="dsh_kb_treeName">{entry.name}</span>
-                    {crumb !== '' && <span className="dsh_kb_treeSub">{crumb}</span>}
-                    {entry.snippet !== undefined && entry.snippet !== '' && (
-                      <span className="dsh_kb_searchSnippet">{entry.snippet}</span>
+                <Tooltip label={entry.relPath} side="top" className="is-flex">
+                  <button
+                    type="button"
+                    className="dsh_kb_panelRowMain"
+                    onClick={() => void openPreview(entry)}
+                  >
+                    <span className="dsh_kb_treeIcon"><FileIcon size={16} /></span>
+                    <span className="dsh_kb_searchText">
+                      <span className="dsh_kb_treeName">{entry.name}</span>
+                      {crumb !== '' && <span className="dsh_kb_treeSub">{crumb}</span>}
+                      {entry.snippet !== undefined && entry.snippet !== '' && (
+                        <span className="dsh_kb_searchSnippet">{entry.snippet}</span>
+                      )}
+                    </span>
+                    {isUnsynced && (
+                      <span className="dsh_kb_unsyncedBadge">{t('status.idle')}</span>
                     )}
-                  </span>
-                  {isUnsynced && (
-                    <span className="dsh_kb_unsyncedBadge">{t('status.idle')}</span>
-                  )}
-                </button>
+                  </button>
+                </Tooltip>
                 {confirmingDelete ? (
                   <div className="dsh_kb_inlineConfirm">
                     <button
@@ -1539,7 +1551,11 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
                 ) : (
                   <>
                     <span className="dsh_kb_panelRowMeta">
-                      {isAttached && <span className="dsh_kb_attachDot" title={t('panel.attached')} />}
+                      {isAttached && (
+                        <Tooltip label={t('panel.attached')} side="top">
+                          <span className="dsh_kb_attachDot" />
+                        </Tooltip>
+                      )}
                     </span>
                     {(canPin || canDelete) && (
                       <div className="dsh_kb_panelRowActions">
@@ -1627,9 +1643,13 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
       <div className="dsh_kb_panelHeader">
         <div className="dsh_kb_panelTitleWrap">
           <span className="dsh_kb_treeIcon"><BookIcon size={16} /></span>
-          <span className="dsh_kb_panelTitle" title={headerTitle}>{headerTitle}</span>
+          <Tooltip label={headerTitle} side="bottom" className="is-flex">
+            <span className="dsh_kb_panelTitle">{headerTitle}</span>
+          </Tooltip>
           {activeSpace !== undefined && (
-            <span className={`dsh_kb_statusDot ${statusKind}`} title={t(`status.${activeSpace.status}`)} />
+            <Tooltip label={t(`status.${activeSpace.status}`)} side="bottom">
+              <span className={`dsh_kb_statusDot ${statusKind}`} />
+            </Tooltip>
           )}
         </div>
         <div className="dsh_kb_panelTools">
@@ -1759,7 +1779,9 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
               >
                 <span className="dsh_kb_spacePillName">{space.name}</span>
                 {space.syncPolicy === 'optional' && !space.subscribed && (
-                  <span className="dsh_kb_spacePillDot" title={t('status.idle')} />
+                  <Tooltip label={t('status.idle')} side="bottom">
+                    <span className="dsh_kb_spacePillDot" />
+                  </Tooltip>
                 )}
               </button>
             )
@@ -1941,7 +1963,9 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
       {fallbackEntry && (
         <div className="dsh_kb_fallbackCard">
           <div className="dsh_kb_fallbackTitle">{fallbackEntry.name} ({formatSize(fallbackEntry.sizeBytes)})</div>
-          <div className="dsh_kb_muted dsh_kb_mono" title={fallbackEntry.absPath}>{fallbackEntry.absPath}</div>
+          <Tooltip label={fallbackEntry.absPath} side="top" className="is-block">
+            <div className="dsh_kb_muted dsh_kb_mono">{fallbackEntry.absPath}</div>
+          </Tooltip>
           <div className="dsh_kb_subActions">
             <button type="button" className="dsh_kb_btn" onClick={() => void openExternal(fallbackEntry)}>
               {t('browse.openSystem')}

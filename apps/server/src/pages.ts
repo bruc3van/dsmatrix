@@ -282,14 +282,14 @@ export function signInPage(options: SignInPageOptions): string {
     : options.audience === 'device'
       ? t('授权命令行登录 ' + orgName, 'Authorize CLI sign-in to ' + orgName)
       : options.audience === 'web_app'
-        ? t('登录 ' + orgName + ' Web 工作台', 'Sign in to ' + orgName + ' web workbench')
+        ? t('登录 ' + orgName + ' 云端工作区', 'Sign in to ' + orgName + ' cloud workspace')
         : t('登录 ' + orgName, 'Sign in to ' + orgName)
   const lead = forConsole
     ? orgName
     : options.audience === 'device'
       ? t('验证身份后，终端设备将获得当前企业账号的访问授权', 'After signing in, your terminal device will be authorized with your company account')
       : options.audience === 'web_app'
-        ? t('使用企业账号登录，自动接入托管工作台', 'Sign in with your company account to open your hosted web workbench')
+        ? t('使用企业账号登录，进入专属云端工作区', 'Sign in with your company account to open your cloud workspace')
         : t('使用企业账号登录，自动应用组织配置', 'Sign in with your company account to apply organisation settings')
   const back = forConsole
     ? '<div class="back-row"><a class="back-link" href="/console/">' + escapeHtml(t('← 返回控制台登录', '← Back to console sign-in')) + '</a></div>'
@@ -565,11 +565,11 @@ export function downloadPortalPage(options: DownloadPortalPageOptions): string {
 
   const webSection = options.webWorkspaceUrl
     ? '<section class="portal-section">'
-      + '<div class="portal-section-title">' + escapeHtml(t('浏览器 Web 工作台', 'Browser web workbench')) + '</div>'
+      + '<div class="portal-section-title">' + escapeHtml(t('云端工作区', 'Cloud workspace')) + '</div>'
       + '<div class="portal-rec">'
-      + '<p class="portal-rec-note">' + escapeHtml(t('无需安装桌面客户端，直接使用公司账号登录隔离的托管 Web 工作台', 'Launch your isolated hosted web workbench directly in the browser using your company account')) + '</p>'
+      + '<p class="portal-rec-note">' + escapeHtml(t('无需安装客户端，在浏览器中使用企业账号直接打开个人专属云端工作区', 'Open your personal cloud workspace directly in the browser using your company account — no desktop installation required')) + '</p>'
       + '<a class="button secondary" href="' + escapeHtml(options.webWorkspaceUrl) + '">'
-      + escapeHtml(t('打开浏览器 Web 工作台', 'Open web workbench'))
+      + escapeHtml(t('打开云端工作区', 'Open cloud workspace'))
       + '</a>'
       + '</div>'
       + '</section>'
@@ -841,15 +841,15 @@ export function workspaceWakePage(options: WorkspaceWakePageOptions): string {
   const orgName = zh && options.organization === 'My Organisation' ? '我的组织' : options.organization
   const isEscalating = options.escalatingTo === 'virtual_desktop'
   const heading = isEscalating
-    ? t('正在自动升级至虚拟桌面环境', 'Upgrading to virtual desktop')
-    : t('正在唤醒托管工作台', 'Waking your web workbench')
+    ? t('正在升级至云端虚拟桌面', 'Upgrading to cloud virtual desktop')
+    : t('正在打开云端工作区', 'Opening your cloud workspace')
   const lead = isEscalating
-    ? t('正在自动升级至虚拟桌面环境，就绪后自动继续当前会话', 'Automatically upgrading your workspace to virtual desktop. Your session will resume once ready.')
-    : t('正在为你在 ' + orgName + ' 启动专属工作环境，就绪后自动进入', 'Starting your isolated web workbench in ' + orgName + '. You will be redirected automatically.')
-  const escalatingText = t('正在自动升级至虚拟桌面环境，就绪后自动继续当前会话…', 'Upgrading to virtual desktop; your session will resume automatically…')
-  const startingText = isEscalating ? escalatingText : t('工作环境启动中，请稍候…', 'Starting workspace container…')
-  const sleepingText = t('正在唤醒休眠工作区…', 'Waking sleeping workspace…')
-  const errorText = t('工作区启动失败，请点击重试或联系管理员', 'Workspace failed to start. Retry or contact your administrator.')
+    ? t('环境升级完成后将自动恢复当前会话', 'Your session will resume automatically once the upgrade is ready')
+    : t('正在为你在 ' + orgName + ' 启动专属工作环境，就绪后自动进入', 'Starting your isolated workspace in ' + orgName + '. You will be redirected automatically.')
+  const escalatingText = t('环境升级中，请稍候…', 'Upgrading environment, please wait…')
+  const startingText = isEscalating ? escalatingText : t('正在启动工作环境，请稍候…', 'Starting your workspace, please wait…')
+  const sleepingText = t('正在唤醒云端工作区…', 'Waking your cloud workspace…')
+  const errorText = t('云端工作区启动失败，请点击重试或联系管理员', 'Could not start your cloud workspace. Try again or contact your administrator.')
   const retryText = t('重新加载', 'Reload')
   return '<!doctype html><html lang="' + (zh ? 'zh-CN' : 'en') + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
     + '<meta name="color-scheme" content="light dark"><title>' + escapeHtml(heading) + '</title>'
@@ -875,10 +875,10 @@ export function workspaceForbiddenPage(options: {
   const zh = options.lang === 'zh'
   const t = (chinese: string, english: string): string => zh ? chinese : english
   const orgName = zh && options.organization === 'My Organisation' ? '我的组织' : options.organization
-  const heading = t('未授权使用云端托管工作区', 'Cloud workspace access is restricted')
+  const heading = t('暂未开通云端工作区', 'Cloud workspace is not available')
   const lead = t(
-    orgName + ' 当前策略未向你的账号开放云端托管工作区，请使用桌面客户端本地执行或联系管理员调整场景包权限。',
-    'Your current policy in ' + orgName + ' does not allow hosted cloud workspaces. Use the desktop client locally or contact your administrator.',
+    orgName + ' 当前未向你的账号开放云端工作区。请使用桌面客户端继续工作，或联系管理员开通权限。',
+    'Cloud workspaces are not enabled for your account in ' + orgName + '. Use the desktop client or contact your administrator to request access.',
   )
   return '<!doctype html><html lang="' + (zh ? 'zh-CN' : 'en') + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
     + '<meta name="color-scheme" content="light dark"><title>' + escapeHtml(heading) + '</title>'

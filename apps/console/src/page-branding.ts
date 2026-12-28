@@ -189,7 +189,7 @@ export async function render(ctx: BrandingPageContext): Promise<void> {
     maxLength: 120,
     autocomplete: 'off',
     disabled: !writable,
-    placeholder: t('例如：星辰科技'),
+    placeholder: t('例如：迪思矩阵科技有限公司'),
     oninput: () => {
       setFieldError(nameInput, nameError, '')
       updateState()

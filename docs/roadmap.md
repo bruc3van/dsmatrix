@@ -24,7 +24,7 @@
   - **阶段零（0.1 / 0.2）**：抽离纯 Node 对账包 `packages/runtime-reconciler`；`apps/console` 迁移至 TypeScript + `esbuild` 编译链路。
   - **阶段一（`PROTOCOL_VERSION = 14`、`Migration 36`）**：服务账号全路径隔离、部门私有 Runner 池、定时任务与运行级双分支鉴权、独立产物 CAS、`@dsmatrix/runner`、`@dsmatrix/plugin-enterprise-host`（`telemetry`）与 `deploy/Dockerfile.runner`。
   - **阶段二（`PROTOCOL_VERSION = 15`、`Migration 37`）**：设备码登录与无桌面服务器 Web CLI、`packages/orchestrator`（Docker + Kubernetes 双驱动）、`deploy/k8s/` 部署清单、`/app/:workspaceId/*` 反向代理与唤醒过渡页、`scheduleSync` 与跨端 `user_preferences`/`session_catalog` 同步。
-  - **阶段三（`PROTOCOL_VERSION = 16`、`Migration 38`）**：`deploy/Dockerfile.virtual-desktop`、限时鉴权 HTML5 RFB 3.8 noVNC 接管、桌面客户端专职执行节点模式与紧急停止热键、`remoteApproval` + `request_human_takeover`、工作台「执行与审批」页、企业 IM Webhook 路由与按 `notify_policy` 的终态异步回推，以及 4 份执行面镜像的 CI/Release 流水线与冒烟脚本。
+  - **阶段三（`PROTOCOL_VERSION = 16–18`、`Migration 38–40`）**：`deploy/Dockerfile.virtual-desktop`、限时鉴权远程接管、桌面客户端专职执行节点模式与紧急停止热键、`remoteApproval` + `request_human_takeover`、工作台「执行与审批」页、企业 IM Webhook 路由与按 `notify_policy` 的终态异步回推、项目知识空间自助管理、云端工作区原地升级与 `dsmatrix-browser-pool` 云端隔离浏览器服务，以及 6 份容器镜像的 CI/Release 流水线与冒烟脚本。
 - **待随发版推进**：打标发布前在 `v*` / `console-v*` 正式流程汇总 `[Unreleased]` 变更日志，并评估同步官网（`dsmatrix-web`）部署与特性说明。
 
 ### 2. 企业安全护栏（阶段二）

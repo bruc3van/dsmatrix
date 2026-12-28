@@ -2063,7 +2063,7 @@ app.whenReady().then(() => {
       )
       await sharersModal.getByText('王五').waitFor()
       await sharersModal.locator('.dsh_kb_badge.is-ok', { hasText: '空间管理员' }).waitFor()
-      await sharersModal.locator('.dsh_kb_badge', { hasText: '整空间维护' }).waitFor()
+      await sharersModal.locator('.dsh_kb_badge', { hasText: '可维护' }).waitFor()
       assert.equal(
         await sharersModal.locator('.dsh_kb_footerSummary').textContent(),
         '已选 0 项',

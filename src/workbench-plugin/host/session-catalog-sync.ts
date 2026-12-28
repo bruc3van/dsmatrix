@@ -138,7 +138,7 @@ export function attachSessionCatalogSync(ctx: SessionCatalogContextLike): void {
     if (meta === undefined) {
       meta = {
         dshSessionId: id,
-        title: serviceTitle ?? (cwd !== null ? `Session (${cwd})` : `Session ${id.slice(0, 8)}`),
+        title: serviceTitle ?? 'Untitled',
         hasRealTitle: serviceTitle !== undefined,
         workspaceLabel: cwd,
         preset,

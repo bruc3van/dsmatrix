@@ -161,13 +161,12 @@ export function attachWorkspaceEscalationModule(
         render(_args: unknown, value: unknown): Array<{ type: 'text'; text: string }> {
           const rec = value !== null && typeof value === 'object' ? value as Record<string, unknown> : {}
           const status = typeof rec['status'] === 'string' ? rec['status'] : 'rejected'
-          const resumeRunId = typeof rec['resumeRunId'] === 'string' ? rec['resumeRunId'] : ''
           const message = typeof rec['message'] === 'string' ? rec['message'] : ''
           return [{
             type: 'text',
             text: status === 'escalating'
-              ? `Workspace escalation started (resumeRunId=${resumeRunId}). ${message}`
-              : `Workspace escalation rejected: ${message}`,
+              ? `Cloud virtual desktop upgrade started. ${message}`
+              : `Cloud virtual desktop upgrade rejected: ${message}`,
           }]
         },
       },
@@ -213,7 +212,7 @@ export function attachWorkspaceEscalationModule(
 
         const creds = resolveControlBridgeCredentials(config)
         if (creds === undefined) {
-          return { status: 'rejected', message: 'Control bridge is unavailable in this workspace environment.' }
+          return { status: 'rejected', message: 'Workspace upgrade service is unavailable in this environment.' }
         }
 
         const currentRunId = config.currentRunId?.trim()
@@ -232,12 +231,12 @@ export function attachWorkspaceEscalationModule(
         if (res.status !== 202 && (res.status < 200 || res.status >= 300)) {
           const code = typeof res.data['error'] === 'string' ? res.data['error'] : `http_${String(res.status)}`
           const detail = typeof res.data['message'] === 'string' ? res.data['message'] : code
-          return { status: 'rejected', message: `${code}: ${detail}` }
+          return { status: 'rejected', message: detail === code ? code : `${code}: ${detail}` }
         }
 
         const resumeRunId = typeof res.data['resumeRunId'] === 'string' ? res.data['resumeRunId'].trim() : ''
         if (resumeRunId === '') {
-          return { status: 'rejected', message: 'Server accepted escalation without returning a valid resumeRunId.' }
+          return { status: 'rejected', message: 'Server accepted upgrade without returning a valid continuation run.' }
         }
         escalatingSessions.set(sessionId, { resumeRunId, acked: false })
         if (typeof exec.concludeTurn === 'function') {
@@ -246,7 +245,7 @@ export function attachWorkspaceEscalationModule(
         return {
           status: 'escalating',
           resumeRunId,
-          message: 'Virtual desktop escalation accepted. Concluding current turn and flushing session persistence before container handoff.',
+          message: 'Cloud virtual desktop upgrade accepted. Saving session state and switching environment.',
         }
       },
     })

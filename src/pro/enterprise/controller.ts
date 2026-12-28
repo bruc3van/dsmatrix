@@ -2914,35 +2914,35 @@ export function createEnterpriseController(options: EnterpriseOptions) {
 
   async function syncPersonalSchedules(payload: PersonalScheduleSyncRequest): Promise<PersonalScheduleSyncResponse> {
     return runAuthenticatedSessionCall(
-      zh('登录企业账号后才能同步个人日程', 'Sign in to your organisation to sync personal schedules'),
+      zh('登录企业账号后才能同步个人定时任务', 'Sign in to your organisation to sync personal schedules'),
       current => current.syncPersonalSchedules(payload),
     )
   }
 
   async function listComputerNodes(): Promise<{ nodes: ComputerNodeRecord[] }> {
     return runAuthenticatedSessionCall(
-      zh('登录企业账号后才能查看在线电脑节点', 'Sign in to your organisation to view computer nodes'),
+      zh('登录企业账号后才能查看可用电脑节点', 'Sign in to your organisation to view computer nodes'),
       current => current.listComputerNodes(),
     )
   }
 
   async function listSchedules(): Promise<{ schedules: unknown[] }> {
     return runAuthenticatedSessionCall(
-      zh('登录企业账号后才能查看个人日程', 'Sign in to your organisation to view personal schedules'),
+      zh('登录企业账号后才能查看个人定时任务', 'Sign in to your organisation to view personal schedules'),
       current => current.listSchedules(),
     )
   }
 
   async function updateComputerNode(deviceId: string, patch: { remoteDispatchEnabled?: boolean; deviceKind?: 'desktop' | 'computer_node' }): Promise<{ ok: boolean }> {
     return runAuthenticatedSessionCall(
-      zh('登录企业账号后才能修改电脑节点配置', 'Sign in to your organisation to update computer node settings'),
+      zh('登录企业账号后才能修改电脑节点设置', 'Sign in to your organisation to update computer node settings'),
       current => current.updateComputerNode(deviceId, patch),
     )
   }
 
   async function getWorkspace(): Promise<Record<string, unknown>> {
     return runAuthenticatedSessionCall(
-      zh('登录企业账号后才能查看云端工作区状态', 'Sign in to your organisation to view workspace status'),
+      zh('登录企业账号后才能查看云端工作区状态', 'Sign in to your organisation to view cloud workspace status'),
       current => current.getWorkspace(),
     )
   }
@@ -2956,49 +2956,49 @@ export function createEnterpriseController(options: EnterpriseOptions) {
 
   async function getRunDetail(runId: string): Promise<unknown> {
     return runAuthenticatedSessionCall(
-      zh('登录企业账号后才能查看任务详情', 'Sign in to your organisation to view run detail'),
+      zh('登录企业账号后才能查看任务详情', 'Sign in to your organisation to view run details'),
       current => current.getRunDetail(runId),
     )
   }
 
   async function createRun(input: CreateMemberRunRequest): Promise<unknown> {
     return runAuthenticatedSessionCall(
-      zh('登录企业账号后才能远程派发任务', 'Sign in to your organisation to dispatch remote runs'),
+      zh('登录企业账号后才能派发远程任务', 'Sign in to your organisation to dispatch remote tasks'),
       current => current.createRun(input),
     )
   }
 
   async function cancelRun(runId: string, reason?: string): Promise<unknown> {
     return runAuthenticatedSessionCall(
-      zh('登录企业账号后才能取消任务', 'Sign in to your organisation to cancel runs'),
+      zh('登录企业账号后才能取消任务', 'Sign in to your organisation to cancel tasks'),
       current => current.cancelRun(runId, reason),
     )
   }
 
   async function pollDeviceRun(signal?: AbortSignal): Promise<import('@dsmatrix/protocol').DeviceRunPollResponse> {
     return runAuthenticatedSessionCall(
-      zh('登录企业账号后才能接收远程任务', 'Sign in to your organisation to poll device runs'),
+      zh('登录企业账号后才能接收远程任务', 'Sign in to your organisation to receive remote tasks'),
       current => current.pollDeviceRun(signal),
     )
   }
 
   async function heartbeatDeviceRun(runId: string, leaseToken: string, body: import('@dsmatrix/protocol').RunnerHeartbeatRequest, signal?: AbortSignal): Promise<{ ok: true; leaseExpiresAt: number; leaseTtlMs?: number; cancel: boolean }> {
     return runAuthenticatedSessionCall(
-      zh('登录企业账号后才能续租任务', 'Sign in to your organisation to heartbeat device runs'),
+      zh('登录企业账号后才能更新任务心跳', 'Sign in to your organisation to update task heartbeats'),
       current => current.heartbeatDeviceRun(runId, leaseToken, body, signal),
     )
   }
 
   async function postDeviceRunEvents(runId: string, leaseToken: string, body: import('@dsmatrix/protocol').RunnerEventsBatchRequest): Promise<{ accepted: number; duplicates: number }> {
     return runAuthenticatedSessionCall(
-      zh('登录企业账号后才能上报任务事件', 'Sign in to your organisation to upload device run events'),
+      zh('登录企业账号后才能上报任务日志', 'Sign in to your organisation to upload task events'),
       current => current.postDeviceRunEvents(runId, leaseToken, body),
     )
   }
 
   async function completeDeviceRun(runId: string, leaseToken: string, body: import('@dsmatrix/protocol').RunnerCompleteRequest): Promise<unknown> {
     return runAuthenticatedSessionCall(
-      zh('登录企业账号后才能提交任务结果', 'Sign in to your organisation to complete device runs'),
+      zh('登录企业账号后才能提交任务结果', 'Sign in to your organisation to submit task results'),
       current => current.completeDeviceRun(runId, leaseToken, body),
     )
   }
@@ -3011,7 +3011,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     contentType = 'application/octet-stream',
   ): Promise<unknown> {
     return runAuthenticatedSessionCall(
-      zh('登录企业账号后才能上传任务产物', 'Sign in to your organisation to upload device run artifacts'),
+      zh('登录企业账号后才能上传输出文件', 'Sign in to your organisation to upload output files'),
       current => current.uploadDeviceRunArtifact(runId, leaseToken, relPath, data, contentType),
     )
   }
@@ -3025,14 +3025,14 @@ export function createEnterpriseController(options: EnterpriseOptions) {
 
   async function requestVncTicket(approvalId: string): Promise<{ ticket: string; url: string; expiresAt: string }> {
     return runAuthenticatedSessionCall(
-      zh('登录企业账号后才能打开远程桌面接管', 'Sign in to your organisation to open takeover VNC'),
+      zh('登录企业账号后才能打开限时远程接管', 'Sign in to your organisation to open timed remote takeover'),
       current => current.requestVncTicket(approvalId),
     )
   }
 
   async function downloadRunArtifact(artifactId: string, destPath: string, signal?: AbortSignal): Promise<{ sizeBytes: number }> {
     return runAuthenticatedSessionCall(
-      zh('登录企业账号后才能下载交付物', 'Sign in to your organisation to download run artifacts'),
+      zh('登录企业账号后才能下载输出文件', 'Sign in to your organisation to download output files'),
       current => current.downloadRunArtifact(artifactId, destPath, signal),
     )
   }
@@ -3108,31 +3108,40 @@ export function createEnterpriseController(options: EnterpriseOptions) {
           kind: 'sign-in',
           ...gate,
           reason: zh(
-            `当前系统凭据上下文已变更，原有设备私钥无法解密，请重新登录以重新登记设备。（${error.message}）`,
-            `The local device private key could not be decrypted under the current OS credential context. Sign in again to re-enrol this device. (${error.message})`,
+            '由于系统环境发生变化，本机原有的登录凭据已失效，请重新登录以验证当前设备。',
+            'Your saved device credentials are no longer valid after a system environment change. Sign in again to re-enrol this device.',
           ),
         }
       }
       return {
         kind: 'blocked',
-        title: zh('本地设备凭据无法解密', 'Device credentials cannot be decrypted'),
+        title: zh('本地设备凭据已失效', 'Device credentials need to be reset'),
         reason: zh(
-          `当前系统凭据上下文已变更（常见于云桌面重建、虚拟机迁移或系统用户配置重置），原有设备私钥无法解密。点击「重置设备凭据并重新登录」可重新登记当前设备，本地会话与工作区数据不受影响。（${error.message}）`,
-          `The local device private key could not be decrypted under the current OS credential context (common after cloud desktop / VDI rebuilds or profile resets). Resetting local device credentials and signing in again will re-enrol this device without removing your local workspace data. (${error.message})`,
+          '由于系统环境发生变化（常见于云桌面重建、系统迁移或重置），本机原有的登录凭据已失效。点击「重置设备凭据并重新登录」可重新验证当前设备，本地会话与工作区文件不受影响。',
+          'Your saved device credentials are no longer valid after a system environment change (for example, after a cloud desktop rebuild or system reset). Click "Reset device credentials and sign in" to re-enrol this device. Your local conversations and files will not be removed.',
         ),
         personalAllowed,
         recoverableDeviceKey: true,
       }
     }
+    const genericReason = error instanceof MacKeychainAccessError
+      ? zh(
+          '无法访问 macOS 系统钥匙串，请允许 DSMatrix 访问钥匙串后重试。',
+          error.message,
+        )
+      : zh(
+          '系统凭据加密服务当前不可用，请检查系统账户锁屏或凭据存储服务状态后重试。',
+          error.message,
+        )
     if (interactive) {
-      return { kind: 'sign-in', ...gate, reason: error.message }
+      return { kind: 'sign-in', ...gate, reason: genericReason }
     }
     return {
       kind: 'blocked',
       title: error instanceof MacKeychainAccessError
         ? zh('需要钥匙串访问权限', 'Keychain access required')
         : zh('凭据加密服务不可用', 'Credential encryption unavailable'),
-      reason: error.message,
+      reason: genericReason,
       personalAllowed,
     }
   }

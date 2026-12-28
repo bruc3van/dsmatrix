@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { describeAgentRuntime } from '../shared/agent-runtime-copy.ts'
+import { formatSessionDisplayTitle } from '../shared/exec-format.ts'
 import { formatQuotaRuleLine } from '../shared/quota-format.ts'
 import { formatDeniedTools } from '../shared/tool-labels.ts'
 import type { SettingsSectionId, WorkbenchTabId } from '../bridge.ts'
@@ -530,7 +531,7 @@ export function OverviewTab({
                   <div key={`${item.deviceId}:${sid}`} className="dsh_wb_subRow">
                     <div className="dsh_wb_subRowMain">
                       <div className="dsh_wb_subRowTitle">
-                        <span>{item.title || sid}</span>
+                        <span>{formatSessionDisplayTitle(item.title, sid, t)}</span>
                         <span className="dsh_wb_badge">
                           {t(`wb.overview.deviceKind.${kind}`)}
                         </span>
