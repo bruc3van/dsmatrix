@@ -1,8 +1,8 @@
 diff --git a/apps/desktop-host/src/index.ts b/apps/desktop-host/src/index.ts
-index 5e6fea219f..308f4b3538 100644
+index e38d10c84a..8acd4f4ca2 100644
 --- a/apps/desktop-host/src/index.ts
 +++ b/apps/desktop-host/src/index.ts
-@@ -45,10 +45,17 @@ async function main(): Promise<void> {
+@@ -46,10 +46,17 @@ async function main(): Promise<void> {
    const { values, positionals: [pnpm, nodeBin] } = parseArgs({
      args: process.argv.slice(5),
      allowPositionals: true,
@@ -21,7 +21,7 @@ index 5e6fea219f..308f4b3538 100644
    // Set before the launch-environment snapshot and profile evaluation; empty means the payload sits beside the runtime directory.
    process.env.DSH_PRIMARY_RUNTIME = process.argv[4] || join(runtimeDir, '..', 'runtime', 'primary-runtime')
    const installAnchor = join(runtimeDir, 'node_modules', '@deepseek-ai', 'dsh', 'package.json')
-@@ -58,7 +65,7 @@ async function main(): Promise<void> {
+@@ -59,7 +66,7 @@ async function main(): Promise<void> {
      environment: loadLayeredEnv('dsh'),
      profile: 'desktop',
      resolvedProfile: { profile, installAnchor },
@@ -31,7 +31,7 @@ index 5e6fea219f..308f4b3538 100644
      ...(pnpm === undefined ? {} : {
        packageManager: {
 diff --git a/apps/desktop/src/host-process.ts b/apps/desktop/src/host-process.ts
-index 3eac24036c..91fdbd48e5 100644
+index 784c255660..441fc6f1e1 100644
 --- a/apps/desktop/src/host-process.ts
 +++ b/apps/desktop/src/host-process.ts
 @@ -1,6 +1,7 @@
@@ -42,7 +42,7 @@ index 3eac24036c..91fdbd48e5 100644
  import { DesktopParentAuthentication } from './parent-authentication.ts'
  import { join } from 'node:path'
  import { z } from 'zod'
-@@ -210,6 +211,10 @@ export interface DesktopHostProcessOptions {
+@@ -213,6 +214,10 @@ export interface DesktopHostProcessOptions {
    readonly onPluginOperation?: (record: PluginOperationRecord) => void
    /** Feature exchanges attached before the spawned Host sends its first message. */
    readonly channels?: readonly DesktopHostChannel[]
@@ -53,7 +53,7 @@ index 3eac24036c..91fdbd48e5 100644
  }
  
  /** One Web backend running under the Electron executable in Node mode. */
-@@ -217,6 +222,8 @@ export class DesktopHostProcess {
+@@ -220,6 +225,8 @@ export class DesktopHostProcess {
    readonly #authentication = new DesktopParentAuthentication()
    private runId: PluginOperationRunId | undefined
    private child: ChildProcess | undefined
@@ -62,7 +62,7 @@ index 3eac24036c..91fdbd48e5 100644
    private readyResolve!: (ready: DesktopHostReady) => void
    private readyReject!: (error: Error) => void
    private readonly readyPromise = new Promise<DesktopHostReady>((resolve, reject) => {
-@@ -255,6 +262,12 @@ export class DesktopHostProcess {
+@@ -258,6 +265,12 @@ export class DesktopHostProcess {
      if (this.child !== undefined) return this.readyPromise
      const entry = join(this.runtimeDir, 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'index.js')
      const { inspectPort, primaryRuntime, packageManager, frameReceiverPath, environment = process.env, channels = [] } = this.options
@@ -75,7 +75,7 @@ index 3eac24036c..91fdbd48e5 100644
      const child = spawn(this.node, [
        '--expose-internals',
        ...(inspectPort === undefined ? [] : [`--inspect=127.0.0.1:${String(inspectPort)}`]),
-@@ -265,15 +278,22 @@ export class DesktopHostProcess {
+@@ -268,15 +281,22 @@ export class DesktopHostProcess {
        primaryRuntime ?? '',
        ...packageManager === undefined ? [] : [packageManager.pnpm, packageManager.nodeBin],
        ...(frameReceiverPath === undefined ? [] : ['--frame-receiver-path', frameReceiverPath]),

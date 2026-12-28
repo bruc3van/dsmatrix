@@ -273,6 +273,7 @@ export async function checkArchitectureBoundaries({ skipUnboundMethods = false }
     ...collectSourceFiles(join(ROOT_DIR, 'packages')),
     join(ROOT_DIR, 'src', 'pro', 'host-overlays.ts'),
     join(ROOT_DIR, 'src', 'pro', 'host-output-redactor.ts'),
+    join(ROOT_DIR, 'src', 'pro', 'fatal-error.ts'),
     join(ROOT_DIR, 'src', 'pro', 'ipc-validation.ts'),
     join(ROOT_DIR, 'src', 'pro', 'atomic-file.ts'),
   ]

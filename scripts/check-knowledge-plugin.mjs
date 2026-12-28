@@ -44,7 +44,10 @@ assert.ok(existsSync(join(pluginDir, 'lib', 'client.js')), 'missing .build/knowl
 const manifest = JSON.parse(readFileSync(join(pluginDir, 'package.json'), 'utf8'))
 assert.equal(manifest.name, '@dsmatrix/plugin-knowledge')
 assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-api-gateway'))
+assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-commands'))
+assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-input-trigger'))
 assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-commands'))
+assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-input-trigger'))
 assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-layout'))
 assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-session-panel'))
 assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-sidebar-right'))
@@ -807,14 +810,16 @@ try {
   assert.ok(picked.insert.ref.includes('readme.md'))
   assert.ok(picked.insert.clipboardText.startsWith('@'))
 
-  // Verify context menu excludes knowledgeDir and invokes 6-arg submitDocumentFromSession cleanly through real Gateway
+  // Verify context menu excludes knowledgeDir and remote SSH files, and invokes 6-arg submitDocumentFromSession cleanly through real Gateway
   assert.equal(registered.menu.resolve({ sessionId: 'sess-1', path: join(dshHome, KNOWLEDGE_DIRNAME, 'specs', 'a.md') }).length, 0, 'context menu excludes knowledgeDir itself')
+  assert.equal(registered.menu.resolve({ sessionId: 'sess-1', path: wsFile, hostId: 'ssh:remote-1' }).length, 0, 'context menu excludes remote host files')
+  assert.ok(registered.menu.resolve({ sessionId: 'sess-1', path: wsFile, hostId: '' }).length >= 1, 'context menu keeps local files when hostId is empty')
   const menuItems = registered.menu.resolve({ sessionId: 'sess-1', path: wsFile })
   assert.ok(menuItems.length >= 1)
   await menuItems[0].run()
 
   // Verify real Gateway argument count rejection if an optional arg is omitted
-  const remoteKb = clientCtx.get('remote.knowledge')
+  const remoteKb = clientCtx.get('remote:knowledge')
   assert.ok(remoteKb && typeof remoteKb.abortUpload === 'function')
   await assert.rejects(() => remoteKb.reviewSubmission('x', 'approve'), /expected 3 business argument/)
   await assert.rejects(() => remoteKb.searchFiles('readme'), /expected 3 business argument/)
@@ -1263,7 +1268,7 @@ try {
   await new Promise(r => setTimeout(r, 40))
   const clientFiber2 = clientCtx.plugin(clientMod)
   await new Promise(r => setTimeout(r, 80))
-  assert.ok(clientCtx.get('remote.knowledge'), 'hot remount succeeded without duplicate mount error')
+  assert.ok(clientCtx.get('remote:knowledge'), 'hot remount succeeded without duplicate mount error')
   await clientFiber2.dispose()
 
   await hostFiber.dispose()
@@ -1867,7 +1872,7 @@ try {
           }
           class KnowledgeRemoteSvc extends CordisService {
             constructor(c) {
-              super(c, 'remote.knowledge')
+              super(c, 'remote:knowledge')
               Object.assign(this, remote)
             }
           }

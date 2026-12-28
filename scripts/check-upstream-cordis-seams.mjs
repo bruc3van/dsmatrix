@@ -375,7 +375,7 @@ describe('upstream Cordis seams contract probe', () => {
           const disposers = []
           const authCtx = {
             get(name) {
-              if (name === 'connection.authentication') return this.connection.authentication
+              if (name === 'connection:authentication' || name === 'connection.authentication') return this.connection.authentication
               return this[name]
             },
             effect(fn) { const d = fn(); if (typeof d === 'function') disposers.push(d); return () => {} },

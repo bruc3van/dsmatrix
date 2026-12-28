@@ -49,27 +49,55 @@ export function protectedFolderOf(path: string, home: string): ProtectedFolder |
   return /^\/Volumes\/[^/]+(?:\/|$)/.test(path) ? 'volumes' : undefined
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function addAbsolutePath(paths: Set<string>, candidate: unknown): void {
+  if (typeof candidate === 'string' && candidate.startsWith('/')) paths.add(candidate)
+}
+
 function tryReadWorkspacePaths(dshHome: string): string[] | undefined {
   try {
     const parsed = JSON.parse(readFileSync(join(dshHome, 'storages', 'workspace.json'), 'utf8')) as {
       unit?: { name?: unknown; version?: unknown }
-      tables?: { workspaces?: unknown }
+      tables?: { workspaces?: unknown; environments?: unknown }
     } | null
-    if (parsed?.unit?.name !== 'workspace' || parsed.unit.version !== 2) return undefined
-    const table = parsed.tables?.workspaces
-    if (table === undefined || table === null || typeof table !== 'object') return undefined
-    return Object.values(table as Record<string, { path?: unknown } | null>)
-      .map(record => record?.path)
-      .filter((path): path is string => typeof path === 'string' && path.startsWith('/'))
+    const version = parsed?.unit?.version
+    if (parsed?.unit?.name !== 'workspace' || (version !== 2 && version !== 3)) return undefined
+    const workspaces = parsed.tables?.workspaces
+    if (!isPlainRecord(workspaces)) return undefined
+    const paths = new Set<string>()
+    if (version === 2) {
+      for (const record of Object.values(workspaces)) {
+        if (isPlainRecord(record)) addAbsolutePath(paths, record['path'])
+      }
+      return [...paths]
+    }
+    const environments = isPlainRecord(parsed.tables?.environments) ? parsed.tables.environments : undefined
+    for (const record of Object.values(workspaces)) {
+      if (!isPlainRecord(record)) continue
+      addAbsolutePath(paths, record['path'])
+      const envId = record['defaultEnvironmentId']
+      if (typeof envId !== 'string' || environments === undefined || !Object.hasOwn(environments, envId)) continue
+      const env = environments[envId]
+      if (!isPlainRecord(env) || !Array.isArray(env['resources'])) continue
+      for (const resource of env['resources']) {
+        if (isPlainRecord(resource) && resource['kind'] === 'dir') {
+          addAbsolutePath(paths, resource['path'])
+        }
+      }
+    }
+    return [...paths]
   } catch {
     return undefined
   }
 }
 
 /**
- * Workspace paths from `<DSH_HOME>/storages/workspace.json`. The file carries
- * its own domain header; anything but the version this was written against
- * yields nothing, so a format change silences the hint instead of misreading.
+ * Workspace paths from `<DSH_HOME>/storages/workspace.json` (v2/v3 domain store).
+ * The file carries its own domain header; anything outside v2/v3 yields nothing,
+ * so a future format change silences the hint instead of misreading.
  */
 export function readWorkspacePaths(dshHome: string): string[] {
   return tryReadWorkspacePaths(dshHome) ?? []

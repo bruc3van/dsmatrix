@@ -404,7 +404,8 @@ export function attachAuthModule(ctx: HostContextLike, config: EnterpriseHostAut
 
   const mountConnectionAuth = (targetCtx: HostContextLike): (() => Promise<void> | void) => {
     const conn = safeGet<ConnectionServiceLike>(targetCtx, 'connection')
-    const authReg = safeGet<ConnectionAuthRegistryLike>(targetCtx, 'connection.authentication')
+    const authReg = safeGet<ConnectionAuthRegistryLike>(targetCtx, 'connection:authentication')
+      ?? safeGet<ConnectionAuthRegistryLike>(targetCtx, 'connection.authentication')
     if (conn === undefined || authReg === undefined || typeof authReg.register !== 'function') {
       return () => undefined
     }
@@ -601,7 +602,7 @@ export function attachAuthModule(ctx: HostContextLike, config: EnterpriseHostAut
   }
 
   if (typeof ctx.inject === 'function') {
-    const connFork = ctx.inject(['connection', 'connection.authentication'], (c) => mountConnectionAuth(c))
+    const connFork = ctx.inject(['connection', 'connection:authentication'], (c) => mountConnectionAuth(c))
     disposers.push(() => disposeResource(connFork))
     const webFork = ctx.inject(['webServer'], (w) => mountWebHooks(w))
     disposers.push(() => disposeResource(webFork))

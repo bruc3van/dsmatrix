@@ -154,7 +154,7 @@ export async function apply(ctx: KnowledgeClientContext): Promise<() => Promise<
     }
   }
 
-  childFibers.push(ctx.inject(['remote.knowledge', 'slots', 'locale'], mountUi))
+  childFibers.push(ctx.inject(['remote:knowledge', 'slots', 'locale'], mountUi))
 
   return async () => {
     try {

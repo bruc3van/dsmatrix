@@ -88,10 +88,52 @@ const writeStore = (workspaces, unit = { name: 'workspace', version: 2 }) => {
   // FSEvents, which is how CI lost the "new workspace" hint.
   renameSync(tmp, dest)
 }
+const writeStoreV3 = (workspaces, environments, unit = { name: 'workspace', version: 3 }) => {
+  const dest = join(dshHome, 'storages', 'workspace.json')
+  const tmp = dest + '.tmp'
+  writeFileSync(tmp, JSON.stringify({
+    unit,
+    global: { initialized: true, workspaceIds: Object.keys(workspaces) },
+    tables: { workspaces, environments },
+  }))
+  renameSync(tmp, dest)
+}
 equal('a missing store yields nothing', readWorkspacePaths(join(outDir, 'nowhere')), [])
 writeStore({ a: HOME + '/Documents/app', b: 'relative/path' })
-equal('paths are read and relative ones dropped', readWorkspacePaths(dshHome), [HOME + '/Documents/app'])
-writeStore({ a: HOME + '/Documents/app' }, { name: 'workspace', version: 3 })
+equal('v2 paths are read and relative ones dropped', readWorkspacePaths(dshHome), [HOME + '/Documents/app'])
+writeStoreV3(
+  {
+    ws1: { title: 'App', defaultEnvironmentId: 'env1', sessionIds: [], createdAt: 1, updatedAt: 1 },
+    ws2: { title: 'Multi', defaultEnvironmentId: 'env2', sessionIds: [], createdAt: 2, updatedAt: 2 },
+  },
+  {
+    env1: { resources: [{ kind: 'dir', path: HOME + '/Documents/app' }], createdAt: 1, updatedAt: 1 },
+    env2: {
+      resources: [
+        { kind: 'dir', path: HOME + '/Documents/app' },
+        { kind: 'dir', path: HOME + '/Desktop/extra' },
+        { kind: 'dir', path: 'relative/ignored' },
+        { kind: 'ssh', path: HOME + '/Downloads/non-dir' },
+      ],
+      createdAt: 2,
+      updatedAt: 2,
+    },
+    orphan: { resources: [{ kind: 'dir', path: HOME + '/Downloads/orphan' }], createdAt: 3, updatedAt: 3 },
+  },
+)
+equal(
+  'v3 workspace environments extract deduplicated dir paths and ignore non-dir, relative, and orphan environments',
+  readWorkspacePaths(dshHome),
+  [HOME + '/Documents/app', HOME + '/Desktop/extra'],
+)
+writeStoreV3(
+  {
+    migrating: { path: HOME + '/Downloads/legacy', title: 'Legacy', sessionIds: [] },
+  },
+  {},
+)
+equal('v3 store also reads transitional v2 workspace records', readWorkspacePaths(dshHome), [HOME + '/Downloads/legacy'])
+writeStore({ a: HOME + '/Documents/app' }, { name: 'workspace', version: 4 })
 equal('an unknown store version yields nothing', readWorkspacePaths(dshHome), [])
 writeFileSync(join(dshHome, 'storages', 'workspace.json'), '{not json')
 equal('a torn store yields nothing', readWorkspacePaths(dshHome), [])
@@ -328,6 +370,34 @@ writeStore({ a: HOME + '/Documents/app' })
   }
   equal('registering a workspace in a refused folder raises the hint', h.asked.length, 1)
   check('the hint names the new workspace', h.asked[0]?.detail.includes('「site」') === true, h.asked[0]?.detail)
+  h.controller.dispose()
+}
+
+{
+  const h = harness({ probe: denyDocumentsAndDownloads })
+  writeStoreV3(
+    { a: { title: 'App', defaultEnvironmentId: 'env-a', sessionIds: [], createdAt: 1, updatedAt: 1 } },
+    { 'env-a': { resources: [{ kind: 'dir', path: HOME + '/code/app' }], createdAt: 1, updatedAt: 1 } },
+  )
+  await h.controller.onWebUiLoaded()
+  equal('v3 watcher: no protected workspace, no hint', h.asked.length, 0)
+  for (let i = 0; i < 100 && h.asked.length === 0; i++) {
+    if (i % 10 === 0) {
+      writeStoreV3(
+        {
+          a: { title: 'App', defaultEnvironmentId: 'env-a', sessionIds: [], createdAt: 1, updatedAt: 1 },
+          b: { title: 'Docs', defaultEnvironmentId: 'env-b', sessionIds: [], createdAt: 2, updatedAt: 2 },
+        },
+        {
+          'env-a': { resources: [{ kind: 'dir', path: HOME + '/code/app' }], createdAt: 1, updatedAt: 1 },
+          'env-b': { resources: [{ kind: 'dir', path: HOME + '/Documents/v3-site' }], createdAt: 2, updatedAt: 2 },
+        },
+      )
+    }
+    await settle(50)
+  }
+  equal('v3 watcher: registering a workspace in a refused folder raises the hint', h.asked.length, 1)
+  check('v3 watcher: the hint names the new workspace', h.asked[0]?.detail.includes('「v3-site」') === true, h.asked[0]?.detail)
   h.controller.dispose()
 }
 

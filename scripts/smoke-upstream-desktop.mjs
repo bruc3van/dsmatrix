@@ -261,7 +261,7 @@ async function verifyDesktopHostOverlayAndSubprocess({ electronBin, dshRoot, pri
             DSH_HOME: dshHome,
             HOME: scratch,
             USERPROFILE: scratch,
-            DSH_CLIENT_VERSION: '0.3.0-rc.5',
+            DSH_CLIENT_VERSION: '0.4.0-rc.1',
           },
           stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
           detached: process.platform !== 'win32',
@@ -619,7 +619,16 @@ export async function runSmoke(argv = process.argv.slice(2)) {
 
     execFileSync('/usr/bin/codesign', ['--verify', '--strict', appPath], { stdio: 'pipe' })
     const helperBundles = findCuaHelperBundles(dshUnpackedRoot)
-    assert(helperBundles.length === 2, `expected 2 DSH Computer Use.app helper bundles, found ${helperBundles.length}`)
+    const expectedArchDir = `darwin-${targetArch}`
+    assert(
+      helperBundles.length === 1 && helperBundles[0].includes(expectedArchDir),
+      `expected 1 ${expectedArchDir} DSH Computer Use.app helper bundle, found ${JSON.stringify(helperBundles)}`,
+    )
+    const cuaBinDirs = readdirSync(join(dshUnpackedRoot, 'node_modules', '@deepseek-ai', 'dsh-cua-macos', 'native', 'bin'))
+    assert(
+      cuaBinDirs.length === 1 && cuaBinDirs[0] === expectedArchDir,
+      `expected only ${expectedArchDir} under dsh-cua-macos/native/bin, found ${JSON.stringify(cuaBinDirs)}`,
+    )
     for (const helper of helperBundles) {
       execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', helper], { stdio: 'pipe' })
       execFileSync('/usr/bin/xcrun', ['stapler', 'validate', helper], { stdio: 'pipe' })

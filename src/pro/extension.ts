@@ -87,6 +87,7 @@ import {
   type ActiveEnterpriseCa,
 } from './enterprise/tls-ca.ts'
 import { createHostOutputRedactor } from './host-output-redactor.ts'
+import { isCredentialsDocumentInvalidError } from './fatal-error.ts'
 import {
   assembleHostOverlays,
   HostOverlayTracker,
@@ -1645,8 +1646,9 @@ export function createProExtension(): ProExtensionHooks {
     syncTray()
   }
 
-  const focusAndRaisePrimaryWindow = (): void => {
-    bridgeContext?.focusPrimaryWindow()
+  const focusAndRaisePrimaryWindow = (focusFn?: () => void): void => {
+    if (focusFn !== undefined) focusFn()
+    else bridgeContext?.focusPrimaryWindow()
     const main = bridgeContext?.getMainWindow()
     const target = (main && !main.isDestroyed() && (mainWindowRaised || main.isVisible()))
       ? main
@@ -2708,13 +2710,13 @@ export function createProExtension(): ProExtensionHooks {
           void drainPendingDeepLinks()
         }
       },
-      onSecondInstance(argv) {
+      onSecondInstance(argv, _workingDirectory, focusPrimaryWindow) {
         const deepLink = argv?.find((arg) => arg.startsWith('dsmatrix://'))
         if (deepLink) {
           pendingDeepLinks.push(deepLink)
           void drainPendingDeepLinks()
         }
-        focusAndRaisePrimaryWindow()
+        focusAndRaisePrimaryWindow(focusPrimaryWindow)
       },
     },
     async beforeBoot(options) {
@@ -3264,6 +3266,7 @@ export function createProExtension(): ProExtensionHooks {
           })
         },
         syncWindowBranding,
+        hasActiveTray: () => trayController.hasActiveTray(),
       }
     },
     aboutInfo() {
@@ -3297,6 +3300,19 @@ export function createProExtension(): ProExtensionHooks {
     },
     onFatalError(error, source) {
       if (source !== 'host' && source !== 'web-boot' && source !== 'backend') return false
+      if (isCredentialsDocumentInvalidError(error)) {
+        closeBootSplash()
+        if (!initialWindowRaised) releaseBootKeepAlive()
+        const message = error instanceof Error ? error.message : String(error)
+        diagnosticsRecorder.record({
+          category: 'error',
+          level: 'error',
+          code: 'fatal_credentials_document',
+          message,
+        })
+        diagnosticsRecorder.flushSync()
+        return false
+      }
       if (fatalErrorShowing) return true
       fatalErrorShowing = true
       closeBootSplash()

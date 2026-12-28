@@ -1,5 +1,5 @@
 diff --git a/apps/desktop/electron-builder.config.mjs b/apps/desktop/electron-builder.config.mjs
-index 4b2a131627..82c1df8934 100644
+index 4b2a131627..4f46cbe2d5 100644
 --- a/apps/desktop/electron-builder.config.mjs
 +++ b/apps/desktop/electron-builder.config.mjs
 @@ -1,5 +1,20 @@
@@ -25,24 +25,28 @@ index 4b2a131627..82c1df8934 100644
 -export default createElectronBuilderConfig()
 +export default finalConfig
 diff --git a/apps/desktop/scripts/desktop-build-paths.mjs b/apps/desktop/scripts/desktop-build-paths.mjs
-index ee631a782b..f4d4d764ea 100644
+index e5651e18f1..3df7e864e1 100644
 --- a/apps/desktop/scripts/desktop-build-paths.mjs
 +++ b/apps/desktop/scripts/desktop-build-paths.mjs
-@@ -106,13 +106,15 @@ export function preparedElectronExecutable(directory, platform) {
+@@ -102,6 +102,8 @@ export function preparedElectronExecutable(directory, platform) {
   */
  export function unpackedDesktopPaths(artifacts, target) {
    assertSupportedTarget(target)
 +  const productName = process.env.DSH_PRO_PRODUCT_NAME?.trim() || 'DeepSeek Harness'
 +  const linuxExecutable = process.env.DSH_PRO_LINUX_EXECUTABLE?.trim() || 'deepseek-harness'
-   if (target === 'win-x64' || target === 'linux-x64') {
-     const windows = target === 'win-x64'
-     const root = join(artifacts, windows ? 'win-unpacked' : 'linux-unpacked')
--    return { executable: join(root, windows ? 'DeepSeek Harness.exe' : 'deepseek-harness'), resources: join(root, 'resources') }
-+    return { executable: join(root, windows ? `${productName}.exe` : linuxExecutable), resources: join(root, 'resources') }
+   const directories = {
+     'win-x64': 'win-unpacked', 'win-arm64': 'win-arm64-unpacked', 'linux-x64': 'linux-unpacked',
+     'mac-x64': 'mac', 'mac-arm64': 'mac-arm64',
+@@ -109,10 +111,10 @@ export function unpackedDesktopPaths(artifacts, target) {
+   const directory = join(artifacts, directories[target])
+   if (!target.startsWith('mac-')) {
+     const windows = target.startsWith('win-')
+-    return { executable: join(directory, windows ? 'DeepSeek Harness.exe' : 'deepseek-harness'), resources: join(directory, 'resources') }
++    return { executable: join(directory, windows ? `${productName}.exe` : linuxExecutable), resources: join(directory, 'resources') }
    }
--  const root = join(artifacts, target === 'mac-arm64' ? 'mac-arm64' : 'mac', 'DeepSeek Harness.app', 'Contents')
+-  const root = join(directory, 'DeepSeek Harness.app', 'Contents')
 -  return { executable: join(root, 'MacOS', 'DeepSeek Harness'), resources: join(root, 'Resources') }
-+  const root = join(artifacts, target === 'mac-arm64' ? 'mac-arm64' : 'mac', `${productName}.app`, 'Contents')
++  const root = join(directory, `${productName}.app`, 'Contents')
 +  return { executable: join(root, 'MacOS', productName), resources: join(root, 'Resources') }
  }
  
@@ -61,12 +65,12 @@ index 48a66b457a..0e2852f288 100644
    else resolveWindowsPackageSettings(environment)
    if (options.unsigned) return
 diff --git a/apps/desktop/scripts/electron-builder-config.mjs b/apps/desktop/scripts/electron-builder-config.mjs
-index 8061e5493e..bd20da1705 100644
+index 660248fc7c..691f10642d 100644
 --- a/apps/desktop/scripts/electron-builder-config.mjs
 +++ b/apps/desktop/scripts/electron-builder-config.mjs
-@@ -68,7 +68,7 @@ export function createElectronBuilderConfig(
+@@ -67,7 +67,7 @@ export function createElectronBuilderConfig(
    if (skipNotarization && (unsigned || resolvedPlatform !== 'darwin')) throw new Error('Skipping notarization requires a signed macOS build')
-   const packagesMacOS = targetPlatform === 'darwin' || (targetPlatform === undefined && hostPlatform === 'darwin')
+   const packagesMacOS = resolvedPlatform === 'darwin'
    const packagesWindows = resolvedPlatform === 'win32'
 -  const policy = !packagesWindows && unsigned ? undefined : resolveDesktopPolicyEnvironment(env)
 +  const policy = unsigned ? undefined : resolveDesktopPolicyEnvironment(env)
@@ -74,7 +78,7 @@ index 8061e5493e..bd20da1705 100644
    const macOSSigning = packagesMacOS && !unsigned ? resolveMacOSSigningEnvironment(env) : undefined
    if (packagesMacOS && !unsigned && !skipNotarization) resolveMacOSNotarizationEnvironment(env)
 diff --git a/apps/desktop/scripts/package-target.ts b/apps/desktop/scripts/package-target.ts
-index 0142f9d745..4bf2fb646f 100644
+index ca8893abd8..6044de8436 100644
 --- a/apps/desktop/scripts/package-target.ts
 +++ b/apps/desktop/scripts/package-target.ts
 @@ -1,7 +1,7 @@
@@ -86,7 +90,7 @@ index 0142f9d745..4bf2fb646f 100644
  import { parseArgs } from 'node:util'
  import { join, resolve } from 'node:path'
  import {
-@@ -350,7 +350,7 @@ async function main(): Promise<void> {
+@@ -357,7 +357,7 @@ async function main(): Promise<void> {
    if (invocation.skipNotarization) {
      process.stdout.write('desktop package: skipping notarization and stapling; internal debugging only, not qualified for distribution or update publishing\n')
    }
@@ -95,7 +99,7 @@ index 0142f9d745..4bf2fb646f 100644
      ? localUnsignedPackageEnvironment()
      : loadDesktopPackageEnvironment(target.platform, process.env, APP_ROOT, {
        unsigned: invocation.unsigned, prepareOnly: invocation.prepareOnly,
-@@ -408,7 +408,15 @@ async function main(): Promise<void> {
+@@ -416,7 +416,15 @@ async function main(): Promise<void> {
    if (success && target.platform === 'darwin' && !invocation.directory && !invocation.prepareOnly) {
      const paths = desktopTargetBuildPaths(target.name, environment)
      const output = desktopArtifactOutput(paths, invocation)
@@ -112,7 +116,7 @@ index 0142f9d745..4bf2fb646f 100644
      console.log(`DMG: ${join(output.directory, filename)}`)
    }
  }
-@@ -441,11 +449,19 @@ export async function packageTarget(
+@@ -449,11 +457,19 @@ export async function packageTarget(
    const artifactsRoot = desktopArtifactOutput(buildPaths, invocation).directory
    const buildEnv = withoutWindowsSigningEnvironment(withoutDesktopUploadCredentials(
      desktopElectronBuilderEnvironment(environment, invocation.unsigned)))
@@ -132,7 +136,7 @@ index 0142f9d745..4bf2fb646f 100644
    }
    const downloadEnv = macOSDownloadEnvironment(targetEnv, mac?.downloadProxy)
    const electronBuilderEnv = desktopElectronBuilderEnvironment(downloadEnv, invocation.unsigned)
-@@ -549,6 +565,23 @@ export async function packageTarget(
+@@ -560,6 +576,23 @@ export async function packageTarget(
      await pack()
      await prepareRuntime()
    }
@@ -156,7 +160,7 @@ index 0142f9d745..4bf2fb646f 100644
    if (signPrimaryRuntime) await execute(['run', 'sign:primary-runtime'], electronBuilderEnv)
    await execute(['run', 'prepare:packages'], targetEnv)
    await execute(['run', 'prepare:dsh', ...(signPrimaryRuntime ? ['--defer-runtime-smoke'] : [])], downloadEnv)
-@@ -574,13 +607,15 @@ export async function packageTarget(
+@@ -585,13 +618,15 @@ export async function packageTarget(
    } else if (target.platform === 'darwin' && !invocation.unsigned && !invocation.skipNotarization) {
      await execute([...desktopElectronBuilderArguments(target, true), '--config.mac.notarize=false'], electronBuilderEnv)
      await execute(['exec', 'tsx', 'scripts/smoke-packaged-runtime.ts'], targetEnv)

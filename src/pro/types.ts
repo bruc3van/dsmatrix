@@ -66,6 +66,7 @@ export interface ProExtensionHooks {
   brandingAndBridge(context: ProBrandingBridgeContext): {
     handleShellRequest(request: Request): Response | undefined
     syncWindowBranding(): void
+    hasActiveTray(): boolean
   }
   aboutInfo(): { readonly productName: string; readonly detail: string }
   brandName?(localeId: string): string

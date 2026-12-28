@@ -33,7 +33,7 @@ async function bundleAndImport(relPath, outName, extraOptions = {}) {
 describe('pro extensions integration', () => {
 test('pro desktop hooks, data home, network, runtime, updater, shell pages, and Electron 302 updater probe', async () => {
 try {
-  const [dataHomeMod, settingsMod, networkMod, runtimeMod, marketMod, shellMod, reconcileMod, policyCacheMod, enterpriseIndexMod, secretCodecMod, ipcChannelsMod, ipcValidationMod, updaterMod, runtimeCopyMod, appMenuMod, brandMarkMod] = await Promise.all([
+  const [dataHomeMod, settingsMod, networkMod, runtimeMod, marketMod, shellMod, reconcileMod, policyCacheMod, enterpriseIndexMod, secretCodecMod, ipcChannelsMod, ipcValidationMod, updaterMod, runtimeCopyMod, appMenuMod, brandMarkMod, fatalErrorMod] = await Promise.all([
     bundleAndImport('src/pro/data-home.ts', 'data-home'),
     bundleAndImport('src/pro/client-settings.ts', 'client-settings'),
     bundleAndImport('src/pro/network/index.ts', 'network'),
@@ -50,6 +50,7 @@ try {
     bundleAndImport('src/workbench-plugin/client/shared/agent-runtime-copy.ts', 'agent-runtime-copy'),
     bundleAndImport('src/pro/application-menu.ts', 'application-menu'),
     bundleAndImport('src/pro/brand-mark.ts', 'brand-mark'),
+    bundleAndImport('src/pro/fatal-error.ts', 'fatal-error'),
   ])
   const { applyProBuilderOverlay } = await import('./pro-builder-overlay.mjs')
 
@@ -118,6 +119,24 @@ try {
   assert.match(extFixSource, /filterApplicationMenu\s*\(/, 'enterprise mode must expose application menu filter hook')
   assert.match(extFixSource, /createEnterpriseDevToolsGuard\s*\(/, 'enterprise mode must wire web-contents-created DevTools guard')
   assert.match(extFixSource, /syncEnterprisePreBootControls\s*\(\)/, 'enterprise mode must apply pre-boot menu and DevTools guard before shell modals')
+  assert.match(extFixSource, /onSecondInstance\s*\(\s*argv,\s*_workingDirectory,\s*focusPrimaryWindow\s*\)\s*\{[\s\S]*?focusAndRaisePrimaryWindow\(\s*focusPrimaryWindow\s*\)/, 'onSecondInstance must forward focusPrimaryWindow for Wayland restore')
+  assert.match(extFixSource, /hasActiveTray:\s*\(\)\s*=>\s*trayController\.hasActiveTray\(\)/, 'brandingAndBridge must expose hasActiveTray for Linux close dismissal')
+  assert.match(extFixSource, /onFatalError\s*\(\s*error,\s*source\s*\)\s*\{[\s\S]*?isCredentialsDocumentInvalidError\(\s*error\s*\)/, 'onFatalError must hand off invalid credentials document failures to upstream recovery')
+
+  const docRecoveryMod = await import(pathToFileURL(join(ROOT_DIR, 'upstream/deepseek-harness/packages/credentials/credentials-local/lib/types/document-recovery.js')).href)
+  const credSyntaxErr = docRecoveryMod.invalidCredentialsDocument('/tmp/credentials.yaml', { kind: 'syntax', line: 3, column: 2 }, 'invalid yaml')
+  const credEntryErr = docRecoveryMod.invalidCredentialsDocument('/tmp/credentials.yaml', { kind: 'entry', section: 'refs', key: 'API_KEY' }, 'invalid entry')
+  const credResetErr = new docRecoveryMod.CredentialsDocumentError('reset failed', 'CREDENTIALS_DOCUMENT_RESET_FAILED', { path: '/tmp/credentials.yaml' })
+  assert.equal(fatalErrorMod.isCredentialsDocumentInvalidError(credSyntaxErr), true, 'matches direct upstream CredentialsDocumentError')
+  assert.equal(fatalErrorMod.isCredentialsDocumentInvalidError(new Error('boot failed', { cause: credEntryErr })), true, 'matches wrapped cause CredentialsDocumentError')
+  assert.equal(fatalErrorMod.isCredentialsDocumentInvalidError(new AggregateError([new Error('other'), credSyntaxErr], 'multi')), true, 'matches AggregateError CredentialsDocumentError')
+  assert.equal(fatalErrorMod.isCredentialsDocumentInvalidError(new Error('ordinary')), false, 'ignores plain Error')
+  assert.equal(fatalErrorMod.isCredentialsDocumentInvalidError(credResetErr), false, 'ignores CREDENTIALS_DOCUMENT_RESET_FAILED')
+  assert.equal(fatalErrorMod.isCredentialsDocumentInvalidError(Object.assign(new Error('missing path'), { name: 'CredentialsDocumentError', code: 'CREDENTIALS_DOCUMENT_INVALID', issue: { kind: 'version' } })), false, 'rejects missing path')
+  assert.equal(fatalErrorMod.isCredentialsDocumentInvalidError(Object.assign(new Error('bad section'), { name: 'CredentialsDocumentError', code: 'CREDENTIALS_DOCUMENT_INVALID', path: '/tmp/credentials.yaml', issue: { kind: 'entry', section: 'other' } })), false, 'rejects invalid entry section')
+  const cyclicErr = new Error('cycle')
+  cyclicErr.cause = cyclicErr
+  assert.equal(fatalErrorMod.isCredentialsDocumentInvalidError(cyclicErr), false, 'handles cyclic error cause safely')
   assert.equal((extFixSource.match(/devTools:\s*!app\.isPackaged \|\| !(?:deps\.)?enterprise\.active\(\)/g) ?? []).length, 3, 'all three internal shell BrowserWindows must disable webPreferences.devTools in packaged enterprise mode')
 
   const winPackagedMenu = [
@@ -1889,13 +1908,16 @@ try {
   const runtimeDshDir = join(runtimeDir, 'node_modules', '@deepseek-ai', 'dsh')
   mkdirSync(runtimeDshDir, { recursive: true })
   const runtimeAnchor = join(runtimeDshDir, 'package.json')
-  writeFileSync(runtimeAnchor, JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.0-rc.5' }), 'utf8')
+  writeFileSync(runtimeAnchor, JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.4.0-rc.1' }), 'utf8')
+  assert.equal(marketMod.compatibleMarketPeer('0.3.0-rc.5', '>=0.2.2-rc.1 <0.3.0'), true)
+  assert.equal(marketMod.compatibleMarketPeer('0.4.0-rc.1', '>=0.2.2-rc.1 <0.5.0'), true)
+  assert.equal(marketMod.compatibleMarketPeer('0.4.0-rc.1', '>=0.2.2-rc.1 <0.4.0'), true)
 
   const pluginFixtureDir = join(scratch, 'dsh-market-pro-src')
   mkdirSync(pluginFixtureDir, { recursive: true })
   writeFileSync(
     join(pluginFixtureDir, 'package.json'),
-    JSON.stringify({ name: 'dsh-market-pro', version: '0.4.3', type: 'module', main: 'index.js', peerDependencies: { '@deepseek-ai/dsh': '>=0.2.2-rc.1 <0.3.0' } }),
+    JSON.stringify({ name: 'dsh-market-pro', version: '0.4.3', type: 'module', main: 'index.js', peerDependencies: { '@deepseek-ai/dsh': '>=0.2.2-rc.1 <0.4.0' } }),
     'utf8',
   )
   writeFileSync(join(pluginFixtureDir, 'index.js'), 'export const name = "dsh-market-pro";\n', 'utf8')
@@ -2602,7 +2624,7 @@ try {
     secrets: () => Promise.reject(new kcCombined.MacKeychainAccessError('keychain denied', { restartRequired: true })),
     openBrowser: async () => undefined,
     runPluginCommand: async () => ({ ok: true, output: '' }),
-    dshVersion: () => '0.3.0-rc.5',
+    dshVersion: () => '0.4.0-rc.1',
     log: () => undefined,
   })
   assert.equal(kcController.needsStartupSecrets(), false, 'needsStartupSecrets is false without session.json')
@@ -2643,7 +2665,7 @@ try {
       secrets: () => Promise.reject(new kcCombined.CredentialEncryptionError('dpapi unavailable')),
       openBrowser: async () => undefined,
       runPluginCommand: async () => ({ ok: true, output: '' }),
-      dshVersion: () => '0.3.0-rc.5',
+      dshVersion: () => '0.4.0-rc.1',
       log: () => undefined,
     })
     const genericReadiness = await genericController.prepare(false)

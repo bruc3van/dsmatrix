@@ -193,6 +193,10 @@ export class ProTrayAndDockController {
     this.watchedWindow = undefined
   }
 
+  hasActiveTray(): boolean {
+    return !this.disposed && this.tray !== undefined
+  }
+
   watchTaskbarTheme(window: BrowserWindow): void {
     if (this.disposed || process.platform !== 'win32' || window.isDestroyed() || this.watchedWindow === window) return
     this.unwatchTaskbarTheme()

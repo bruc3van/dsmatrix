@@ -32,9 +32,17 @@ export const LOCKED_OVERLAY_FILENAME = 'enterprise-locked.patch.yml'
 export const CUA_COMPUTER_USE_ID = 'cua-computer-use'
 export const CUA_DRIVER_MCP_ID = 'cua-driver-mcp'
 export const CUA_ANIMATIONS_ID = 'cua-animations'
+export const AUXILIARY_MODEL_PATCH_IDS = [
+  'auxiliary-model',
+  'auxiliary-model-session-title',
+  'auxiliary-model-timeline-report',
+  'auxiliary-model-translation',
+  'auxiliary-model-auto-review',
+] as const
 export const LOCKED_PATCH_IDS = new Set([
   'ui-settings-account', 'ui-account-notifications', 'deepseek-account',
   'ui-settings-models', 'llm-pi-ai', 'llm-deepseek', 'llm-deepseek-account', 'agent-default-model',
+  ...AUXILIARY_MODEL_PATCH_IDS,
   'ui-settings-web-search', 'web-search-deepseek', 'web-deepseek-api', 'web',
   'ui-cua', 'cua-runtime', CUA_COMPUTER_USE_ID, CUA_DRIVER_MCP_ID, CUA_ANIMATIONS_ID,
   'ptc-runtime', 'permission', 'approval', 'sandbox-policy',
@@ -401,6 +409,11 @@ export function managedPatchEntries(
     { id: 'ui-settings-models', disabled: true },
     { id: 'llm-deepseek', disabled: true },
     { id: 'llm-deepseek-account', disabled: true },
+    { id: 'auxiliary-model', config: { model: 'automatic', candidates: [] } },
+    { id: 'auxiliary-model-session-title', config: { model: 'primary' } },
+    { id: 'auxiliary-model-timeline-report', config: { model: 'primary' } },
+    { id: 'auxiliary-model-translation', config: { model: 'primary' } },
+    { id: 'auxiliary-model-auto-review', config: { model: 'primary' } },
     { id: 'ui-settings-web-search', disabled: true },
     { id: 'web-search-deepseek', disabled: true },
     { id: 'web-deepseek-api', disabled: true },
@@ -538,11 +551,15 @@ export function managedPatchEntries(
       })
     }
     entries.push({ insert: vdInsert })
-  } else if (targetProfile === DESKTOP_PROFILE && options.enableCuaAnimations === true) {
-    entries.push(
-      { id: CUA_ANIMATIONS_ID, disabled: false },
-      { id: 'ui-cua', config: { blockAnimations: false } },
-    )
+  } else if (targetProfile === DESKTOP_PROFILE) {
+    if (options.enableCuaAnimations === true) {
+      entries.push(
+        { id: CUA_ANIMATIONS_ID, disabled: false },
+        { id: 'ui-cua', config: { blockAnimations: false, blockSystemInput: true } },
+      )
+    } else {
+      entries.push({ id: 'ui-cua', config: { blockSystemInput: true } })
+    }
   }
   if (state.models !== undefined && Object.keys(state.models.providers).length > 0) {
     const providers: Record<string, unknown> = {}

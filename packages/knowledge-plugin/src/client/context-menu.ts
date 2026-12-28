@@ -60,7 +60,8 @@ export function registerShareContextMenu(
     id: 'dsmatrix-knowledge.share',
     target: 'file',
     order: 250,
-    resolve(target: { sessionId: string; path: string }) {
+    resolve(target: { sessionId: string; path: string; hostId?: string }) {
+      if (typeof target.hostId === 'string' && target.hostId.trim() !== '') return []
       const snap = store.getSnapshot()
       const rawPath = normalizePosixPath(target.path)
       const isAbs = rawPath.startsWith('/') || /^[A-Za-z]:\//.test(rawPath)

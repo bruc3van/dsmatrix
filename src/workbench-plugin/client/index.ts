@@ -62,7 +62,7 @@ export function apply(ctx: CordisClientContext): void {
 
     const attachWorkbenchService = (): void => {
       if (disposed) return
-      remoteCtx.inject(['remote', 'remote.workbench'], (wbCtx) => {
+      remoteCtx.inject(['remote', 'remote:workbench'], (wbCtx) => {
         const remoteWorkbench = wbCtx.remote?.workbench
         if (remoteWorkbench === undefined) return
         mountWorkbenchApp(wbCtx, createRemoteWorkbenchBridge(remoteWorkbench))
@@ -316,7 +316,7 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
     },
   }
 
-  ctx.inject(['remote', 'remote.knowledge'], (kbCtx) => {
+  ctx.inject(['remote', 'remote:knowledge'], (kbCtx) => {
     const remoteKnowledge = kbCtx.remote?.knowledge
     if (remoteKnowledge === undefined) return
     let stopped = false

@@ -336,7 +336,7 @@ try {
   const fakeCtx = {
     effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {} },
     inject: (deps, cb) => {
-      if (deps.includes('remote.knowledge')) {
+      if (deps.includes('remote:knowledge')) {
         deferredKbMount = () => cb({ ...fakeCtx, remote: { knowledge: fakeRemoteKnowledge } })
         return () => {}
       }
@@ -2338,7 +2338,7 @@ try {
     const webCtx = {
       effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {} },
       inject: (deps, cb) => {
-        if (deps.includes('remote.knowledge')) return () => {}
+        if (deps.includes('remote:knowledge')) return () => {}
         if (deps.includes('remote')) {
           return cb({
             ...webCtx,

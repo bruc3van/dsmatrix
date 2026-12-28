@@ -155,19 +155,19 @@ async function main() {
     console.log('✓ reconcile runtime lockouts (ptc-runtime disableNodeApi, permission/approval/sandbox, CUA, allowUserDefined=false) verified')
 
     // 2. Real upstream PTC evaluator with disableNodeApi: true blocks import('node:fs') and strips fetch/process
-    const evalModuleUrl = pathToFileURL(resolve('upstream/deepseek-harness/packages/ptc-runtime/ptc-runtime-node/src/evaluators/index.ts')).href
+    const evalModuleUrl = pathToFileURL(resolve('upstream/deepseek-harness/packages/ptc-runtime/ptc-runtime-node/src/evaluator/scoped-repl-evaluator.ts')).href
     const ptcProbeOut = execFileSync(
       process.execPath,
       [
         '--experimental-vm-modules',
         '--input-type=module',
         '-e',
-        `import { createProgramEvaluator } from ${JSON.stringify(evalModuleUrl)};
-         const ev = createProgramEvaluator('scoped-repl', () => {}, undefined, true);
+        `import { createScopedReplEvaluator } from ${JSON.stringify(evalModuleUrl)};
+         const ev = createScopedReplEvaluator({ reportError: () => {}, disableNodeApi: true });
          const run = (code) => new Promise((resolve) => ev.evaluate(code, resolve));
          const importRes = await run("await import('node:fs')");
          const globalsRes = await run("({ fetch: typeof fetch, process: typeof process })");
-         await ev.dispose?.();
+         await ev.close?.();
          console.log(JSON.stringify({ importErr: String(importRes?.error?.message ?? importRes?.error ?? ''), globals: globalsRes?.value }));`,
       ],
       { encoding: 'utf8' },

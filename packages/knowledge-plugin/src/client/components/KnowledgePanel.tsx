@@ -542,7 +542,8 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
 
   const handleOpenSubmission = async (submissionId: string) => {
     const remote = ctx.remote.knowledge
-    const desktopFiles = safeGetClientService<DesktopFilesClient>(ctx, 'remote.desktopFiles')
+    const desktopFiles = safeGetClientService<DesktopFilesClient>(ctx, 'remote:desktopFiles')
+      ?? safeGetClientService<DesktopFilesClient>(ctx, 'remote.desktopFiles')
     if (remote === undefined || desktopFiles === undefined) {
       setErrorMsg(t('browse.openFail'))
       return
@@ -621,7 +622,8 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
   }
 
   const openExternal = async (entry: KnowledgeEntryItem) => {
-    const desktopFiles = safeGetClientService<DesktopFilesClient>(ctx, 'remote.desktopFiles')
+    const desktopFiles = safeGetClientService<DesktopFilesClient>(ctx, 'remote:desktopFiles')
+      ?? safeGetClientService<DesktopFilesClient>(ctx, 'remote.desktopFiles')
     if (desktopFiles === undefined) {
       setErrorMsg(t('browse.openFail'))
       return

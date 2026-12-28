@@ -2343,7 +2343,7 @@ test('self-signed HTTPS + DSMATRIX_TLS_CA_FILE end-to-end join, download, and MD
         await fetch(loc)
       },
       runPluginCommand: async () => ({ ok: true, output: '' }),
-      dshVersion: () => '0.3.0-rc.5',
+      dshVersion: () => '0.4.0-rc.1',
       log: () => undefined,
     })
 
@@ -2436,7 +2436,7 @@ test('self-signed HTTPS + DSMATRIX_TLS_CA_FILE end-to-end join, download, and MD
       secrets: () => ({ encrypted: true, seal: (s) => s, open: (s) => s }),
       openBrowser: async () => undefined,
       runPluginCommand: async () => ({ ok: true, output: '' }),
-      dshVersion: () => '0.3.0-rc.5',
+      dshVersion: () => '0.4.0-rc.1',
       onTlsCaChanged: (state) => mdmCaChanges.push(state),
       log: () => undefined,
     })

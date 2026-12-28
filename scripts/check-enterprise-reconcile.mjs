@@ -17,6 +17,7 @@ import { load as parseYaml } from 'js-yaml'
 import { API, generateOrganizationKey, keyFingerprint, PROTOCOL_VERSION, signDocument } from '@dsmatrix/protocol'
 import {
   applyDesiredState,
+  AUXILIARY_MODEL_PATCH_IDS,
   CUA_ANIMATIONS_ID,
   CUA_COMPUTER_USE_ID,
   CUA_DRIVER_MCP_ID,
@@ -4049,7 +4050,7 @@ describe('enterprise reconcile and controller', () => {
     console.log('✓ Phase 2 web profile overlay and preferences reconciliation verified')
   })
 
-  test('Phase 3 reconciler: effectiveCuaMode, virtual desktop cua-driver-mcp insert, desktop cua-animations, schedule lock-off, and remoteApproval config', () => {
+  test('Phase 3 reconciler: effectiveCuaMode, virtual desktop cua-driver-mcp insert, desktop cua-animations, schedule lock-off, and remoteApproval config', async () => {
     const vdDir = join(work, 'phase3-vd-dsh')
     mkdirSync(join(vdDir, 'profiles', 'web'), { recursive: true })
     mkdirSync(join(vdDir, 'profiles', 'desktop'), { recursive: true })
@@ -4106,11 +4107,40 @@ describe('enterprise reconcile and controller', () => {
     assert.deepEqual(deskRes.problems, [])
     const deskLockedRows = parseYaml(readFileSync(deskLocked, 'utf8'))
     assert.deepEqual(deskLockedRows.find((r) => r?.id === CUA_ANIMATIONS_ID), { id: CUA_ANIMATIONS_ID, disabled: false })
-    assert.deepEqual(deskLockedRows.find((r) => r?.id === 'ui-cua'), { id: 'ui-cua', config: { blockAnimations: false } })
+    assert.deepEqual(deskLockedRows.find((r) => r?.id === 'ui-cua'), { id: 'ui-cua', config: { blockAnimations: false, blockSystemInput: true } })
     const deskEh = deskLockedRows.find((r) => r?.id === ENTERPRISE_HOST_PLUGIN_ID)
     assert.equal(deskEh?.config?.remoteApproval?.cuaMode, 'approval-required')
     assert.deepEqual(deskLockedRows.find((r) => r?.id === 'schedule'), { id: 'schedule', disabled: true })
     assert.ok(LOCKED_PATCH_IDS.has(CUA_COMPUTER_USE_ID) && LOCKED_PATCH_IDS.has(CUA_DRIVER_MCP_ID) && LOCKED_PATCH_IDS.has(CUA_ANIMATIONS_ID))
+
+    // 3b. Desktop CUA enabled without enableCuaAnimations still locks ui-cua blockSystemInput to true.
+    const deskDefaultCuaEntries = managedPatchEntries({ ...base, cua: { mode: 'enabled' } }, {
+      targetProfile: 'desktop',
+      dshHome: vdDir,
+      policyPluginAvailable: true,
+    })
+    assert.deepEqual(deskDefaultCuaEntries.find((r) => r?.id === 'ui-cua'), { id: 'ui-cua', config: { blockSystemInput: true } })
+    assert.equal(deskDefaultCuaEntries.find((r) => r?.id === CUA_ANIMATIONS_ID), undefined)
+
+    // 3c. Auxiliary model rows are locked, follow primary / clear default deepseek candidates, and match upstream schemas.
+    for (const auxId of AUXILIARY_MODEL_PATCH_IDS) {
+      assert.ok(LOCKED_PATCH_IDS.has(auxId), `LOCKED_PATCH_IDS must contain ${auxId}`)
+    }
+    const auxRootRow = deskDefaultCuaEntries.find((r) => r?.id === 'auxiliary-model')
+    assert.deepEqual(auxRootRow, { id: 'auxiliary-model', config: { model: 'automatic', candidates: [] } })
+    for (const slotId of AUXILIARY_MODEL_PATCH_IDS.slice(1)) {
+      assert.deepEqual(deskDefaultCuaEntries.find((r) => r?.id === slotId), { id: slotId, config: { model: 'primary' } })
+    }
+    const auxMod = await import(pathToFileURL(join(process.cwd(), 'upstream/deepseek-harness/packages/llm/auxiliary-model/lib/index.js')).href)
+    const auxSlotMod = await import(pathToFileURL(join(process.cwd(), 'upstream/deepseek-harness/packages/llm/auxiliary-model/lib/slot.js')).href)
+    const validatedAuxRoot = auxMod.AuxiliaryModel.Config(auxRootRow.config)
+    assert.equal(validatedAuxRoot.model.get(), 'automatic')
+    assert.deepEqual(validatedAuxRoot.candidates, [])
+    for (const slotId of AUXILIARY_MODEL_PATCH_IDS.slice(1)) {
+      const slotRow = deskDefaultCuaEntries.find((r) => r?.id === slotId)
+      const validatedSlot = auxSlotMod.Config(slotRow.config)
+      assert.equal(validatedSlot.model.get(), 'primary')
+    }
 
     // 4. Fail-closed downgrade: approval-required without enterpriseHostPlugin must disable CUA and report problem.
     const noHostLocked = join(vdDir, 'no-host-locked.patch.yml')
