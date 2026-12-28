@@ -2,7 +2,7 @@
 
 本文件记录 **DSMatrix（DS矩阵）企业管理控制台与服务端**（`apps/console`、`apps/server`，发布 tag 前缀为 `console-v*`；`1.9.1` 及更早版本原名为 DSH Desktop Pro）的独立版本变更。桌面客户端的更新记录请查看 [客户端更新日志](../../CHANGELOG.md)（`v*`）。
 
-## [2.3.0-rc.4] - 2026-12-28
+## [2.3.0-rc.5] - 2026-12-28
 
 ### 新功能
 
@@ -23,7 +23,7 @@
 
 ### 升级兼容性说明
 
-本版本为预发布候选版本（`console-v2.3.0-rc.4`），配套桌面客户端版本为 `v2.3.0-rc.4`。协议版本由 `PROTOCOL_VERSION = 16` 升级至 `18`，新增增量数据库迁移 **Migration 40**（云端工作区类型锁定、升级续跑关联字段与闲置切回时间戳，兼容 PostgreSQL 与 SQLite 可移植子集），无需重建既有数据库或持久数据卷。连接 `PROTOCOL_VERSION < 17` 存量客户端时，`ComposeCapabilities` 会自动裁剪 `creationPolicy` 与 `spaces[].description`；连接 `PROTOCOL_VERSION < 18` 存量客户端时，自动裁剪 `workspace` 与 `browserPool` 策略字段以保持向下兼容。容器与资源命名规范向下兼容存量环境：编排器继续接受数据库中既有 `dsm-ws-*` 卷名并保留原 Kubernetes `dsm-pvc-*` 绑定，同时在唤醒、停止或清理时自动接管并迁移旧名容器与 Pod（`dsmatrix-ws-*`、`dsm-ws-*`），不影响已有工作区数据；`deploy/docker-compose.yml` 重建容器后会切换为 `dsmatrix-*` 固定容器名并继续复用原有 Compose 数据卷，新增可选镜像 `dsmatrix-browser-pool` 与可选环境变量 `DSMATRIX_BROWSER_POOL_URL`、`DSMATRIX_CONTAINER_PREFIX`（默认 `dsmatrix`）。企业部署请先升级管理服务端、编排器与可选 `dsmatrix-browser-pool` 镜像，再升级桌面客户端至 `v2.3.0-rc.4`。
+本版本为预发布候选版本（`console-v2.3.0-rc.5`），配套桌面客户端版本为 `v2.3.0-rc.5`。协议版本由 `PROTOCOL_VERSION = 16` 升级至 `18`，新增增量数据库迁移 **Migration 40**（云端工作区类型锁定、升级续跑关联字段与闲置切回时间戳，兼容 PostgreSQL 与 SQLite 可移植子集），无需重建既有数据库或持久数据卷。连接 `PROTOCOL_VERSION < 17` 存量客户端时，`ComposeCapabilities` 会自动裁剪 `creationPolicy` 与 `spaces[].description`；连接 `PROTOCOL_VERSION < 18` 存量客户端时，自动裁剪 `workspace` 与 `browserPool` 策略字段以保持向下兼容。容器与资源命名规范向下兼容存量环境：编排器继续接受数据库中既有 `dsm-ws-*` 卷名并保留原 Kubernetes `dsm-pvc-*` 绑定，同时在唤醒、停止或清理时自动接管并迁移旧名容器与 Pod（`dsmatrix-ws-*`、`dsm-ws-*`），不影响已有工作区数据；`deploy/docker-compose.yml` 重建容器后会切换为 `dsmatrix-*` 固定容器名并继续复用原有 Compose 数据卷，新增可选镜像 `dsmatrix-browser-pool` 与可选环境变量 `DSMATRIX_BROWSER_POOL_URL`、`DSMATRIX_CONTAINER_PREFIX`（默认 `dsmatrix`）。企业部署请先升级管理服务端、编排器与可选 `dsmatrix-browser-pool` 镜像，再升级桌面客户端至 `v2.3.0-rc.5`。
 
 ## [2.3.0-rc.3] - 2026-12-28
 
