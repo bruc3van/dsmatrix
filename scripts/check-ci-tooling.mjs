@@ -835,12 +835,19 @@ assert backfill_del == ['desktop/v2.0.7/aaaaaaaaaaaaaaaa/v207.dmg'], backfill_de
   const offlineCompose = readFileSync(join(ROOT_DIR, 'deploy', 'offline', 'compose.yaml'), 'utf8')
   assert.ok(offlineCompose.includes('DSMATRIX_VIRTUAL_DESKTOP_IMAGE'), 'deploy/offline/compose.yaml must expose DSMATRIX_VIRTUAL_DESKTOP_IMAGE')
   assert.ok(offlineCompose.includes('dsmatrix-offline/virtual-desktop:__VERSION__-amd64'), 'deploy/offline/compose.yaml must allow virtual-desktop image')
+  assert.ok(offlineCompose.includes('DSMATRIX_BROWSER_POOL_URL'), 'deploy/offline/compose.yaml must expose DSMATRIX_BROWSER_POOL_URL')
+  assert.ok(offlineCompose.includes('dsmatrix-offline/browser-pool:__VERSION__-amd64'), 'deploy/offline/compose.yaml must allow browser-pool image')
   assert.ok(offlineCompose.includes("profiles: ['runner']"), 'deploy/offline/compose.yaml must provide optional runner profile')
+  assert.ok(existsSync(join(ROOT_DIR, 'deploy', 'Dockerfile.browser-pool')), 'Dockerfile.browser-pool must exist')
+  assert.ok(existsSync(join(ROOT_DIR, 'deploy', 'Dockerfile.browser-pool.dockerignore')), 'Dockerfile.browser-pool.dockerignore must exist')
 
   const relConsole = readFileSync(join(ROOT_DIR, '.github', 'workflows', 'release-console.yml'), 'utf8')
-  for (const img of ['dsmatrix-server', 'dsmatrix-orchestrator', 'runner', 'web', 'virtual-desktop']) {
+  for (const img of ['dsmatrix-server', 'dsmatrix-orchestrator', 'runner', 'web', 'virtual-desktop', 'browser-pool']) {
     assert.ok(relConsole.includes(img), `release-console.yml must build/publish ${img}`)
   }
+  const bpScope = classifyChangedFiles(['packages/browser-pool/src/pool.ts'])
+  assert.equal(bpScope.run_server_docker, true, 'packages/browser-pool/ changes must trigger server docker smoke')
+  assert.equal(bpScope.run_execution_docker, true, 'packages/browser-pool/ changes must trigger execution docker smoke')
 
   for (const rel of ['kustomization.yaml', 'namespace.yaml', 'rbac.yaml', 'network-policy.yaml', 'resource-quota.yaml', 'workloads.yaml', 'README.zh.md']) {
     assert.ok(existsSync(join(ROOT_DIR, 'deploy', 'k8s', rel)), `deploy/k8s/${rel} must exist`)

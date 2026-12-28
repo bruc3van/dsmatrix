@@ -7,6 +7,8 @@ import { join } from 'node:path'
 import {
   API,
   createDeviceProof,
+  PROTOCOL_HEADER,
+  PROTOCOL_VERSION,
   RUNNER_ID_HEADER,
   RUNNER_PROOF_HEADER,
   type PublicKeyRecord,
@@ -56,7 +58,10 @@ export async function registerRunnerNode(params: {
   }
   const res = await doFetch(baseUrl + API.runnerRegister, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: {
+      'content-type': 'application/json',
+      [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
+    },
     body: JSON.stringify(reqBody),
     signal: AbortSignal.timeout(30_000),
   })
@@ -103,6 +108,7 @@ export async function pollOnceForRun(params: {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
+      [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
       [RUNNER_ID_HEADER]: params.state.runnerId,
       [RUNNER_PROOF_HEADER]: proof,
     },

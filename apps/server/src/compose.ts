@@ -21,7 +21,7 @@
 
 import {
   canonicalJson, DESIRED_STATE_SCHEMA, DESIRED_STATE_VERSION, LEGACY_TOOL_NAME, mergeProfiles, PROTOCOL_VERSION, signDocument, validateDesiredState,
-  type DesiredKnowledgeCreationPolicy, type DesiredState, type ManagedMcpServer, type ManagedSkill, type ModelEntry, type ProfileSpec, type SignedDocument,
+  type DesiredKnowledgeCreationPolicy, type DesiredState, type DesiredWorkspacePolicy, type ManagedMcpServer, type ManagedSkill, type ModelEntry, type ProfileSpec, type ProfileWorkspacePolicySpec, type SignedDocument, type WebWorkspaceKind,
 } from '@dsmatrix/protocol'
 import { expandCapabilities, looksLikeSecretMcpEntry } from '@dsmatrix/security-policy'
 import type { ServerConfig } from './config.ts'
@@ -145,6 +145,7 @@ export interface ComposeCapabilities {
   telemetry?: boolean
   preferences?: boolean
   schedulePolicy?: boolean
+  workspacePolicy?: boolean
 }
 
 export interface ResolvedComposeCapabilities {
@@ -165,6 +166,7 @@ export interface ResolvedComposeCapabilities {
   readonly telemetry: boolean
   readonly preferences: boolean
   readonly schedulePolicy: boolean
+  readonly workspacePolicy: boolean
 }
 
 export function resolveComposeCapabilities(protocol: number): ResolvedComposeCapabilities {
@@ -186,6 +188,7 @@ export function resolveComposeCapabilities(protocol: number): ResolvedComposeCap
     telemetry: protocol >= 14,
     preferences: protocol >= 15,
     schedulePolicy: protocol >= 16,
+    workspacePolicy: protocol >= 18,
   }
 }
 
@@ -208,6 +211,7 @@ function normalizeComposeCapabilities(capabilities: ComposeCapabilities = {}): R
     telemetry: capabilities.telemetry === true,
     preferences: capabilities.preferences === true,
     schedulePolicy: capabilities.schedulePolicy === true,
+    workspacePolicy: capabilities.workspacePolicy === true,
   }
 }
 
@@ -228,6 +232,42 @@ function capabilitiesCacheTag(caps: ResolvedComposeCapabilities): string {
     + (caps.telemetry ? 't' : '-')
     + (caps.preferences ? 'f' : '-')
     + (caps.schedulePolicy ? 'S' : '-')
+    + (caps.workspacePolicy ? 'W' : '-')
+}
+
+export function resolveDesiredWorkspacePolicy(
+  mergedWorkspace: ProfileWorkspacePolicySpec | undefined,
+  config: ServerConfig,
+): DesiredWorkspacePolicy {
+  const orchestratorEnabled = config.orchestrator !== undefined
+  const cloudExecutionEnabled = orchestratorEnabled && mergedWorkspace?.cloudExecutionEnabled !== false
+  const vdImageConfigured = Boolean(config.orchestrator?.virtualDesktopImage)
+  const allowVdByPolicy = mergedWorkspace?.allowedKinds === undefined
+    || mergedWorkspace.allowedKinds.includes('virtual_desktop')
+  const allowedKinds: WebWorkspaceKind[] = cloudExecutionEnabled && vdImageConfigured && allowVdByPolicy
+    ? ['web', 'virtual_desktop']
+    : ['web']
+  const defaultKind: WebWorkspaceKind = allowedKinds.includes('virtual_desktop') && mergedWorkspace?.defaultKind === 'virtual_desktop'
+    ? 'virtual_desktop'
+    : 'web'
+  const autoEscalate = cloudExecutionEnabled
+    && allowedKinds.includes('virtual_desktop')
+    && mergedWorkspace?.autoEscalateMode === 'enabled'
+  const browserPoolEnabled = config.browserPool !== undefined
+    && mergedWorkspace?.browserPoolMode === 'enabled'
+  const globalVdIdle = config.orchestrator?.vdIdleDemoteMinutes ?? 15
+  const vdIdleDemoteMinutes = Math.max(
+    5,
+    Math.min(1440, Math.min(mergedWorkspace?.vdIdleDemoteMinutes ?? globalVdIdle, globalVdIdle)),
+  )
+  return {
+    cloudExecutionEnabled,
+    defaultKind,
+    allowedKinds,
+    autoEscalate,
+    browserPoolEnabled,
+    vdIdleDemoteMinutes,
+  }
 }
 
 export interface CatalogSnapshot {
@@ -303,6 +343,8 @@ export interface Composer {
   signedFor(person: User, deviceId: string, capabilities?: ComposeCapabilities): Promise<{ signed: SignedDocument<DesiredState>; fingerprint: string }>
   /** Side-effect-free composition narrowed strictly to one TaskRun scope. */
   composeForRun(person: User, options: ComposeForRunOptions): Promise<ComposeForRunResult>
+  /** Cached effective hosted workspace & browser pool policy for a person (protocol >= 18). */
+  effectiveWorkspacePolicy(person: User): Promise<DesiredWorkspacePolicy>
   /** The fingerprint each device should currently hold. Read-only: issues nothing. */
   expected(devices: ReadonlyArray<ExpectedDeviceInput>): Promise<Map<string, string>>
   /** Resolve a skill bundle by SHA-256 only if it belongs to this person's active desired state. */
@@ -380,6 +422,7 @@ export function createComposer(
       securityPolicy: includeSecurityPolicy,
       preferences: includePreferences,
       schedulePolicy: includeSchedulePolicy,
+      workspacePolicy: includeWorkspacePolicy,
     } = caps
     const cacheVer = store.cacheVersion()
     const tenant = await store.tenant()
@@ -627,7 +670,7 @@ export function createComposer(
         }
       }
     }
-    const { securityProfile: mergedSecurityProfile, ...mergedStateFields } = merged
+    const { securityProfile: mergedSecurityProfile, workspace: mergedWorkspacePolicy, ...mergedStateFields } = merged
     let desiredSecurity: DesiredState['security']
     let resolvedMcpPolicy = mergedStateFields.mcpPolicy
     if (securityStore !== undefined) {
@@ -698,6 +741,16 @@ export function createComposer(
         }
       }
     }
+    let desiredWorkspace = includeWorkspacePolicy
+      ? resolveDesiredWorkspacePolicy(mergedWorkspacePolicy, config)
+      : undefined
+    if (desiredWorkspace !== undefined && desiredWorkspace.browserPoolEnabled) {
+      const deniedCaps = mergedStateFields.tools?.denyCapabilities ?? []
+      const deniedTools = mergedStateFields.tools?.deny ?? []
+      if (deniedCaps.includes('network') || deniedTools.includes('dsmatrix_browser_navigate')) {
+        desiredWorkspace = { ...desiredWorkspace, browserPoolEnabled: false }
+      }
+    }
     const state: DesiredState = {
       schema: DESIRED_STATE_SCHEMA,
       version: DESIRED_STATE_VERSION,
@@ -710,6 +763,7 @@ export function createComposer(
       ...mergedStateFields,
       ...desiredSecurity !== undefined && { security: desiredSecurity },
       ...desiredPreferences !== undefined && { preferences: desiredPreferences },
+      ...desiredWorkspace !== undefined && { workspace: desiredWorkspace },
     }
     credentialiseMcpSecrets(state)
     let needsKnowledgeToken = false
@@ -1196,6 +1250,27 @@ export function createComposer(
           if (cloned.cua === undefined) Reflect.deleteProperty(cloned, 'cua')
         }
       }
+      if (effectiveProto < 18) {
+        Reflect.deleteProperty(cloned, 'workspace')
+      } else {
+        const networkDenied = (cloned.tools?.denyCapabilities ?? []).includes('network')
+        const baseWs = cloned.workspace ?? resolveDesiredWorkspacePolicy(undefined, config)
+        if (!isDeviceRun) {
+          cloned.workspace = {
+            cloudExecutionEnabled: false,
+            defaultKind: 'web',
+            allowedKinds: ['web'],
+            autoEscalate: false,
+            browserPoolEnabled: baseWs.browserPoolEnabled && !networkDenied,
+            vdIdleDemoteMinutes: baseWs.vdIdleDemoteMinutes,
+          }
+        } else {
+          cloned.workspace = {
+            ...baseWs,
+            browserPoolEnabled: baseWs.browserPoolEnabled && !networkDenied,
+          }
+        }
+      }
       const eventsPath = isDeviceRun
         ? '/v1/device/runs/' + encodeURIComponent(options.runId) + '/events'
         : '/v1/runner/runs/' + encodeURIComponent(options.runId) + '/events'
@@ -1289,6 +1364,10 @@ export function createComposer(
         needsGatewayKey,
         needsKnowledgeToken,
       }
+    },
+    async effectiveWorkspacePolicy(person) {
+      const resolved = await content(person, resolveComposeCapabilities(PROTOCOL_VERSION))
+      return resolved.state.workspace ?? resolveDesiredWorkspacePolicy(undefined, config)
     },
     async expected(devices) {
       const out = new Map<string, string>()

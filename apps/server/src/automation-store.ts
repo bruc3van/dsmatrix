@@ -10,7 +10,6 @@
 import { createPublicKey, type KeyObject } from 'node:crypto'
 import {
   ACTIVE_TASK_RUN_STATUSES,
-  PROTOCOL_VERSION,
   RUNNER_TOKEN_PREFIX,
   SCHEDULE_KINDS,
   TASK_RUN_EVENT_CHANNELS,
@@ -137,6 +136,10 @@ export interface TaskRunRow {
   runner_id: string | null
   device_id: string | null
   target_workspace_id?: string | null
+  parent_run_id?: string | null
+  handed_off_to_run_id?: string | null
+  im_provider?: string | null
+  im_chat_id?: string | null
   required_labels_json: string
   allowed_models_json: string | null
   default_model: string | null
@@ -1396,11 +1399,18 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     await store.audit({ actorType: 'admin', actorId, action: 'schedule.deleted', target: id })
   }
 
-  async function enqueueRunForJob(job: ScheduledJobRow, triggerKind: TaskRunTriggerKind, triggeredBy: string | null, now = Date.now()): Promise<TaskRunRow> {
+  async function enqueueRunForJob(
+    job: ScheduledJobRow,
+    triggerKind: TaskRunTriggerKind,
+    triggeredBy: string | null,
+    now = Date.now(),
+    extra?: { imProvider?: string | null; imChatId?: string | null },
+  ): Promise<TaskRunRow> {
     const runId = newId('run')
     await db.run(
       `INSERT INTO task_runs (
         id, tenant_id, job_id, trigger_kind, triggered_by, user_id, runner_id, device_id,
+        im_provider, im_chat_id,
         required_labels_json, allowed_models_json, default_model, allowed_mcp_ids_json,
         allowed_skill_ids_json, allowed_kb_space_ids_json, kb_preload_files, security_profile,
         permission_mode, timeout_seconds,
@@ -1410,16 +1420,18 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
         input_tokens, cache_read_tokens, output_tokens, cost_micros, mcp_calls, denial_count
       ) VALUES (
         $1, $2, $3, $4, $5, $6, NULL, $7,
-        $8, $9, $10, $11,
-        $12, $13, $14, $15,
-        $16, $17,
-        NULL, NULL, $18, 'queued', 0, $19,
+        $8, $9,
+        $10, $11, $12, $13,
+        $14, $15, $16, $17,
+        $18, $19,
+        NULL, NULL, $20, 'queued', 0, $21,
         NULL, NULL, NULL, NULL, NULL,
-        0, 0, NULL, NULL, $20, NULL, NULL,
+        0, 0, NULL, NULL, $22, NULL, NULL,
         0, 0, 0, 0, 0, 0
       )`,
       [
         runId, tenantId, job.id, triggerKind, triggeredBy, job.owner_user_id, job.target_device_id,
+        extra?.imProvider ?? null, extra?.imChatId ?? null,
         job.runner_labels_json, job.allowed_models_json, job.default_model, job.allowed_mcp_ids_json,
         job.allowed_skill_ids_json, job.allowed_kb_space_ids_json, job.kb_preload_files, job.security_profile,
         job.permission_mode, job.timeout_seconds,
@@ -1500,7 +1512,7 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     )
   }
 
-  async function pollNextRun(runner: RunnerRow, options?: { skillBlobs?: boolean }): Promise<RunnerLeasedRun | null> {
+  async function pollNextRun(runner: RunnerRow, options?: { skillBlobs?: boolean; protocol?: number }): Promise<RunnerLeasedRun | null> {
     const runnerLabels = new Set(parseJsonStringArray(runner.labels_json) ?? [])
     const now = Date.now()
 
@@ -1615,6 +1627,7 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
       try {
         composed = await composer.composeForRun(person, {
           runId: run.id,
+          ...(options?.protocol !== undefined ? { protocol: options.protocol } : {}),
           allowedModels: parseJsonStringArray(run.allowed_models_json),
           defaultModel: run.default_model,
           allowedMcpIds: parseJsonStringArray(run.allowed_mcp_ids_json) ?? [],
@@ -1744,11 +1757,14 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     targetDeviceId?: string
     targetWorkspaceId?: string
     prompt: string
-    triggerKind?: 'remote' | 'im'
+    triggerKind?: 'remote' | 'im' | 'escalation_resume'
     dshSessionId?: string
     permissionMode?: TaskRunPermissionMode
     securityProfile?: 'relaxed' | 'standard' | 'strict'
     timeoutSeconds?: number
+    parentRunId?: string | null
+    imProvider?: string | null
+    imChatId?: string | null
     now?: number
   }): Promise<TaskRunRow> {
     const prompt = input.prompt.trim()
@@ -1858,11 +1874,12 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
         await tx.run(
           `INSERT INTO task_runs (
              id, tenant_id, job_id, trigger_kind, triggered_by, user_id, runner_id, device_id, target_workspace_id,
+             parent_run_id, handed_off_to_run_id, im_provider, im_chat_id,
              required_labels_json, allowed_models_json, default_model, allowed_mcp_ids_json,
              allowed_skill_ids_json, allowed_kb_space_ids_json, kb_preload_files,
              security_profile, permission_mode, timeout_seconds, gateway_key_sealed, gateway_key_hash, dsh_session_id,
              prompt, status, attempt, max_attempts, queued_at
-           ) VALUES ($1, $2, NULL, $3, $4, $5, NULL, $6, $7, '[]', NULL, NULL, NULL, NULL, NULL, 0, $8, $9, $10, NULL, NULL, $11, $12, 'queued', 0, 1, $13)`,
+           ) VALUES ($1, $2, NULL, $3, $4, $5, NULL, $6, $7, $8, NULL, $9, $10, '[]', NULL, NULL, NULL, NULL, NULL, 0, $11, $12, $13, NULL, NULL, $14, $15, 'queued', 0, 1, $16)`,
           [
             id,
             tenantId,
@@ -1871,6 +1888,9 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
             input.userId,
             resolvedDeviceId,
             resolvedWorkspaceId,
+            input.parentRunId ?? null,
+            input.imProvider ?? null,
+            input.imChatId ?? null,
             secProfile,
             permMode,
             timeoutSeconds,
@@ -1885,11 +1905,12 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
       await db.run(
         `INSERT INTO task_runs (
            id, tenant_id, job_id, trigger_kind, triggered_by, user_id, runner_id, device_id, target_workspace_id,
+           parent_run_id, handed_off_to_run_id, im_provider, im_chat_id,
            required_labels_json, allowed_models_json, default_model, allowed_mcp_ids_json,
            allowed_skill_ids_json, allowed_kb_space_ids_json, kb_preload_files,
            security_profile, permission_mode, timeout_seconds, gateway_key_sealed, gateway_key_hash, dsh_session_id,
            prompt, status, attempt, max_attempts, queued_at
-         ) VALUES ($1, $2, NULL, $3, $4, $5, NULL, $6, $7, '[]', NULL, NULL, NULL, NULL, NULL, 0, $8, $9, $10, NULL, NULL, $11, $12, 'queued', 0, 1, $13)`,
+         ) VALUES ($1, $2, NULL, $3, $4, $5, NULL, $6, $7, $8, NULL, $9, $10, '[]', NULL, NULL, NULL, NULL, NULL, 0, $11, $12, $13, NULL, NULL, $14, $15, 'queued', 0, 1, $16)`,
         [
           id,
           tenantId,
@@ -1898,6 +1919,9 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
           input.userId,
           resolvedDeviceId,
           resolvedWorkspaceId,
+          input.parentRunId ?? null,
+          input.imProvider ?? null,
+          input.imChatId ?? null,
           secProfile,
           permMode,
           timeoutSeconds,
@@ -1926,6 +1950,27 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     return created
   }
 
+  async function markQueuedRunFailed(
+    runId: string,
+    finalReason: string,
+    errorSummary: string,
+    now = Date.now(),
+  ): Promise<TaskRunRow | undefined> {
+    const updated = await db.run(
+      `UPDATE task_runs
+       SET status = 'failed',
+           final_reason = $1,
+           error_summary = $2,
+           finished_at = $3
+       WHERE tenant_id = $4 AND id = $5 AND status = 'queued'`,
+      [finalReason.slice(0, 128), errorSummary.slice(0, 4000), now, tenantId, runId],
+    )
+    if (updated !== 1) return undefined
+    const failedRun = await getRun(runId)
+    emitRunTerminal(failedRun)
+    return failedRun
+  }
+
   async function bindQueuedRunsForWorkspace(
     tx: Pick<Db, 'run'>,
     workspaceId: string,
@@ -1940,10 +1985,21 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     )
   }
 
+  async function finalizeHandedOffParentRun(runId: string, gatewayKeySealed: string | null): Promise<void> {
+    await revokeRunCredentials(runId, gatewayKeySealed)
+    const usage = await summarizeRunUsage(runId)
+    await db.run(
+      `UPDATE task_runs
+       SET input_tokens = $1, cache_read_tokens = $2, output_tokens = $3, cost_micros = $4, mcp_calls = $5
+       WHERE tenant_id = $6 AND id = $7`,
+      [usage.inputTokens, usage.cacheReadTokens, usage.outputTokens, usage.costMicros, usage.mcpCalls, tenantId, runId],
+    )
+  }
+
   async function pollNextDeviceRun(
     deviceId: string,
     userId: string,
-    options: { skillBlobs?: boolean } = {},
+    options: { skillBlobs?: boolean; protocol?: number } = {},
   ): Promise<RunnerLeasedRun | null> {
     const now = Date.now()
     const leaseToken = randomToken()
@@ -1957,6 +2013,16 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
         [tenantId, deviceId],
       )
       if (locked !== 1) return null
+
+      // Block polling during workspace tier escalation or non-running state so the old web container
+      // can never claim an escalation_resume child run while draining before container swap.
+      const wsRow = await tx.get<{ status: string; pending_workspace_kind: string | null }>(
+        'SELECT status, pending_workspace_kind FROM web_workspaces WHERE tenant_id = $1 AND device_id = $2',
+        [tenantId, deviceId],
+      )
+      if (wsRow !== undefined && (wsRow.pending_workspace_kind !== null || wsRow.status !== 'running')) {
+        return null
+      }
 
       const busy = await tx.get<{ n: number }>(
         "SELECT COUNT(*) AS n FROM task_runs WHERE tenant_id = $1 AND device_id = $2 AND status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')",
@@ -2056,7 +2122,7 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
       composed = await composer.composeForRun(person, {
         runId: run.id,
         targetKind: 'device',
-        protocol: PROTOCOL_VERSION,
+        protocol: options.protocol ?? 16,
         allowedModels: parseJsonStringArray(run.allowed_models_json),
         defaultModel: run.default_model,
         allowedMcpIds: parsedMcpIds,
@@ -2389,6 +2455,10 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     body: RunnerCompleteRequest,
   ): Promise<{ ok: true; status: TaskRunStatus; archivedCount: number; archiveWarning?: string }> {
     const holder = normalizeLeaseHolder(holderInput)
+    const preCheck = await getRun(runId)
+    if (preCheck !== undefined && preCheck.status === 'handed_off') {
+      return { ok: true, status: 'handed_off', archivedCount: 0 }
+    }
     const run = await requireActiveLease(runId, holder, leaseToken)
     const now = Date.now()
     const cancelled = body.cancelled === true || run.cancelled === 1
@@ -2583,6 +2653,24 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
   ): Promise<TaskRunRow> {
     let run = await getRun(runId)
     if (run === undefined) throw new HttpError(404, 'run_not_found')
+    if (run.status === 'handed_off') {
+      // Cascade cancellation to the active descendant run created by workspace escalation.
+      let cursor: TaskRunRow | undefined = run
+      const visited = new Set<string>([run.id])
+      for (let depth = 0; depth < 5 && cursor?.status === 'handed_off' && cursor.handed_off_to_run_id !== null && cursor.handed_off_to_run_id !== undefined; depth += 1) {
+        const nextId = cursor.handed_off_to_run_id
+        if (visited.has(nextId)) break
+        visited.add(nextId)
+        const child = await getRun(nextId)
+        if (child === undefined) break
+        if (child.status !== 'handed_off') {
+          await cancelRun(child.id, actorId, reason, actorType)
+          break
+        }
+        cursor = child
+      }
+      return run
+    }
     if (run.status === 'succeeded' || run.status === 'failed' || run.status === 'timed_out' || run.status === 'cancelled') {
       return run
     }
@@ -2598,7 +2686,7 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
       } else {
         const latest = await getRun(runId)
         if (latest === undefined) throw new HttpError(404, 'run_not_found')
-        if (latest.status === 'succeeded' || latest.status === 'failed' || latest.status === 'timed_out' || latest.status === 'cancelled') {
+        if (latest.status === 'succeeded' || latest.status === 'failed' || latest.status === 'timed_out' || latest.status === 'cancelled' || latest.status === 'handed_off') {
           return latest
         }
         run = latest
@@ -3162,6 +3250,8 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     deleteJob,
     enqueueRunForJob,
     createMemberRun,
+    markQueuedRunFailed,
+    finalizeHandedOffParentRun,
     bindQueuedRunsForWorkspace,
     getRun,
     listRuns,

@@ -87,7 +87,7 @@ import {
   type ActiveEnterpriseCa,
 } from './enterprise/tls-ca.ts'
 import { createHostOutputRedactor } from './host-output-redactor.ts'
-import { isCredentialsDocumentInvalidError } from './fatal-error.ts'
+import { formatFatalErrorForDisplay, isCredentialsDocumentInvalidError } from './fatal-error.ts'
 import {
   assembleHostOverlays,
   HostOverlayTracker,
@@ -115,6 +115,8 @@ import { migrateWebProfileToDesktop } from './migration/web-to-desktop.ts'
 import {
   applySessionProxy,
   buildPluginManagerOverlayConfig,
+  createDirectLoopbackFetch,
+  ensureLoopbackNoProxyEnv,
   networkProxySignature,
   normalizeDesktopProxyMode,
   normalizePluginRegistryMode,
@@ -194,6 +196,7 @@ export function createProExtension(): ProExtensionHooks {
   const settingsStore = createClientSettingsStore(clientHome)
   const trayController = new ProTrayAndDockController()
   const desktopVersion = readPackageVersion()
+  const welcomeFetch = createDirectLoopbackFetch()
   const diagnosticsRecorder = new DiagnosticsRecorder({
     logFilePath: join(clientHome, 'logs', 'diagnostics.jsonl'),
   })
@@ -296,6 +299,7 @@ export function createProExtension(): ProExtensionHooks {
           return { ok: false, error: 'unsupported_bridge_action' }
         },
         listComputerNodes: () => enterprise.listComputerNodes(),
+        getWorkspace: () => enterprise.getWorkspace(),
         listSchedules: () => enterprise.listSchedules(),
         listRuns: (status) => enterprise.listRuns(status),
         getRunDetail: (runId) => enterprise.getRunDetail(runId),
@@ -1377,10 +1381,17 @@ export function createProExtension(): ProExtensionHooks {
     app.on('window-all-closed', keepAliveDuringBoot)
   }
 
-  const releaseBootKeepAlive = (): void => {
-    if (!bootKeepAliveActive) return
+  const releaseBootKeepAlive = (immediate = false): void => {
+    if (!bootKeepAliveActive && bootKeepAliveReleaseTimer === undefined) return
     bootKeepAliveActive = false
-    if (bootKeepAliveReleaseTimer !== undefined) clearTimeout(bootKeepAliveReleaseTimer)
+    if (bootKeepAliveReleaseTimer !== undefined) {
+      clearTimeout(bootKeepAliveReleaseTimer)
+      bootKeepAliveReleaseTimer = undefined
+    }
+    if (immediate) {
+      app.off('window-all-closed', keepAliveDuringBoot)
+      return
+    }
     bootKeepAliveReleaseTimer = setTimeout(() => {
       bootKeepAliveReleaseTimer = undefined
       if (!bootKeepAliveActive) app.off('window-all-closed', keepAliveDuringBoot)
@@ -2233,6 +2244,36 @@ export function createProExtension(): ProExtensionHooks {
     }
   }
 
+  const promptEnterpriseBlockedRecovery = async (
+    readiness: Extract<Readiness, { kind: 'blocked' }>,
+  ): Promise<'reset-sign-in' | 'personal' | 'quit'> => {
+    const zh = isChineseLocale()
+    const canPersonal = readiness.personalAllowed === true
+    const canResetDeviceKey = readiness.recoverableDeviceKey === true
+    const actions: Array<'quit' | 'personal' | 'reset-sign-in'> = ['quit']
+    const buttons: ShellConfirmButton[] = [{ label: zh ? '退出' : 'Quit', variant: 'secondary' }]
+    if (canPersonal) {
+      actions.push('personal')
+      buttons.push({ label: zh ? '切换到个人模式' : 'Switch to personal mode', variant: canResetDeviceKey ? 'secondary' : 'primary' })
+    }
+    if (canResetDeviceKey) {
+      actions.push('reset-sign-in')
+      buttons.push({ label: zh ? '重置设备凭据并重新登录' : 'Reset device credentials and sign in', variant: 'primary' })
+    } else if (!canPersonal) {
+      buttons[0] = { label: zh ? '退出' : 'Quit', variant: 'primary' }
+    }
+    const answer = await openShellConfirmModal({
+      tone: 'error',
+      title: readiness.title,
+      message: readiness.title,
+      detail: readiness.reason,
+      buttons,
+      defaultId: buttons.length - 1,
+      cancelId: 0,
+    })
+    return actions[answer] ?? 'quit'
+  }
+
   const handleEnterpriseRetired = async (readiness: Readiness): Promise<void> => {
     syncPolicySnapshot()
     syncTray()
@@ -2244,13 +2285,33 @@ export function createProExtension(): ProExtensionHooks {
       await stopDeviceRunPoller()
       await stopHostAndRecord('retired').catch(() => undefined)
       if (signingOut) return
-      if (readiness.kind === 'sign-in') {
+      let currentReadiness: Readiness = readiness
+      if (currentReadiness.kind === 'blocked') {
+        const decision = await promptEnterpriseBlockedRecovery(currentReadiness)
+        if (decision === 'personal') {
+          await enterprise.choosePersonal(true)
+          relaunchClient()
+          return
+        }
+        if (decision === 'reset-sign-in') {
+          enterprise.resetLocalCredentials()
+          currentReadiness = await enterprise.prepare(false)
+          if (currentReadiness.kind === 'ready') {
+            relaunchClient()
+            return
+          }
+        } else {
+          quitClient()
+          return
+        }
+      }
+      if (currentReadiness.kind === 'sign-in') {
         activeShellEnterprise = {
-          serverUrl: readiness.server,
-          orgName: readiness.organization,
-          error: readiness.reason,
-          reasonCode: readiness.reasonCode,
-          personalAllowed: readiness.personalAllowed,
+          serverUrl: currentReadiness.server,
+          orgName: currentReadiness.organization,
+          error: currentReadiness.reason,
+          reasonCode: currentReadiness.reasonCode,
+          personalAllowed: currentReadiness.personalAllowed,
           lockedServer: true,
         }
         const choice = await openShellModal('enterprise', { replace: true })
@@ -2263,28 +2324,7 @@ export function createProExtension(): ProExtensionHooks {
         }
         return
       }
-      if (readiness.kind === 'blocked') {
-        const zh = isChineseLocale()
-        const buttons: ShellConfirmButton[] = readiness.personalAllowed === true
-          ? [
-              { label: zh ? '退出' : 'Quit', variant: 'secondary' },
-              { label: zh ? '切换到个人模式' : 'Switch to personal mode', variant: 'primary' },
-            ]
-          : [{ label: zh ? '退出' : 'Quit', variant: 'primary' }]
-        const answer = await openShellConfirmModal({
-          tone: 'error',
-          title: readiness.title,
-          message: readiness.title,
-          detail: readiness.reason,
-          buttons,
-          defaultId: buttons.length - 1,
-          cancelId: 0,
-        })
-        if (readiness.personalAllowed === true && answer === 1) {
-          await enterprise.choosePersonal(true)
-          relaunchClient()
-          return
-        }
+      if (currentReadiness.kind === 'blocked') {
         quitClient()
       }
     } finally {
@@ -2720,6 +2760,7 @@ export function createProExtension(): ProExtensionHooks {
       },
     },
     async beforeBoot(options) {
+      ensureLoopbackNoProxyEnv(process.env)
       diagnosticsRecorder.markMilestone('before_boot_start')
       activeBundledDshVersion = options.bundledDshVersion
       activePrimaryRuntimeDir = options.defaultPrimaryRuntime
@@ -2841,54 +2882,56 @@ export function createProExtension(): ProExtensionHooks {
 
       if (enterprise.active()) {
         let readiness = await enterprise.prepare(false)
-        if (readiness.kind === 'sign-in') {
-          activeShellEnterprise = {
-            serverUrl: readiness.server,
-            orgName: readiness.organization,
-            error: readiness.reason,
-            reasonCode: readiness.reasonCode,
-            personalAllowed: readiness.personalAllowed,
-            lockedServer: true,
-          }
-          const choice = await openShellModal('enterprise')
-          enterprise.reloadManagedSource()
-          syncEnterprisePreBootControls()
-          activeEnterpriseCa = enterprise.activeEnterpriseCa()
-          applyEnterpriseTlsToAllSessions()
-          if (enterprise.active()) {
-            readiness = choice === 'enterprise' && enterprise.currentDesiredState() !== undefined
-              ? { kind: 'ready' }
-              : await enterprise.prepare(false)
-          }
-        }
-        if (enterprise.active() && readiness.kind === 'blocked') {
-          const zh = isChineseLocale()
-          const buttons: ShellConfirmButton[] = readiness.personalAllowed === true
-            ? [
-                { label: zh ? '退出' : 'Quit', variant: 'secondary' },
-                { label: zh ? '切换到个人模式' : 'Switch to personal mode', variant: 'primary' },
-              ]
-            : [{ label: zh ? '退出' : 'Quit', variant: 'primary' }]
-          const answer = await openShellConfirmModal({
-            tone: 'error',
-            title: readiness.title,
-            message: readiness.title,
-            detail: readiness.reason,
-            buttons,
-            defaultId: buttons.length - 1,
-            cancelId: 0,
-          })
-          if (readiness.personalAllowed === true && answer === 1) {
-            await enterprise.choosePersonal(true)
+        for (let round = 0; round < 2 && enterprise.active(); round += 1) {
+          if (readiness.kind === 'sign-in') {
+            activeShellEnterprise = {
+              serverUrl: readiness.server,
+              orgName: readiness.organization,
+              error: readiness.reason,
+              reasonCode: readiness.reasonCode,
+              personalAllowed: readiness.personalAllowed,
+              lockedServer: true,
+            }
+            const choice = await openShellModal('enterprise')
             enterprise.reloadManagedSource()
-          } else {
+            syncEnterprisePreBootControls()
+            activeEnterpriseCa = enterprise.activeEnterpriseCa()
+            applyEnterpriseTlsToAllSessions()
+            if (enterprise.active()) {
+              readiness = choice === 'enterprise' && enterprise.currentDesiredState() !== undefined
+                ? { kind: 'ready' }
+                : await enterprise.prepare(false)
+            }
+          }
+          if (!enterprise.active() || readiness.kind === 'ready') break
+          if (readiness.kind === 'blocked') {
+            const decision = await promptEnterpriseBlockedRecovery({
+              ...readiness,
+              recoverableDeviceKey: round === 0 && readiness.recoverableDeviceKey === true,
+            })
+            if (decision === 'personal') {
+              await enterprise.choosePersonal(true)
+              enterprise.reloadManagedSource()
+              break
+            }
+            if (decision === 'reset-sign-in' && round === 0) {
+              enterprise.resetLocalCredentials()
+              readiness = await enterprise.prepare(false)
+              continue
+            }
+            closeBootSplash()
+            releaseBootKeepAlive()
+            quitClient()
+            return await new Promise<never>(() => {})
+          }
+          if (readiness.kind === 'sign-in') {
             closeBootSplash()
             releaseBootKeepAlive()
             quitClient()
             return await new Promise<never>(() => {})
           }
         }
-        if (enterprise.active() && readiness.kind === 'sign-in') {
+        if (enterprise.active() && readiness.kind !== 'ready') {
           closeBootSplash()
           releaseBootKeepAlive()
           quitClient()
@@ -3052,6 +3095,9 @@ export function createProExtension(): ProExtensionHooks {
       for (const [key, value] of Object.entries(networkOverlay)) {
         if (value === undefined) Reflect.deleteProperty(env, key)
         else env[key] = value
+      }
+      if ((settings.networkProxyMode ?? 'system') !== 'direct') {
+        ensureLoopbackNoProxyEnv(env)
       }
       applyCaEnvToTarget(env)
       if (policySnapshotPath !== undefined) {
@@ -3298,8 +3344,9 @@ export function createProExtension(): ProExtensionHooks {
         },
       ]
     },
+    welcomeFetch,
     onFatalError(error, source) {
-      if (source !== 'host' && source !== 'web-boot' && source !== 'backend') return false
+      if (source !== 'host' && source !== 'web-boot' && source !== 'backend' && source !== 'main') return false
       if (isCredentialsDocumentInvalidError(error)) {
         closeBootSplash()
         if (!initialWindowRaised) releaseBootKeepAlive()
@@ -3316,8 +3363,7 @@ export function createProExtension(): ProExtensionHooks {
       if (fatalErrorShowing) return true
       fatalErrorShowing = true
       closeBootSplash()
-      const detail = error instanceof Error ? (error.stack ?? error.message) : String(error)
-      const message = error instanceof Error ? error.message : String(error)
+      const formatted = formatFatalErrorForDisplay(error, source, isChineseLocale())
       if (source === 'host') {
         const errObj = (error !== null && typeof error === 'object' ? error : {}) as { code?: unknown; signal?: unknown }
         diagnosticsRecorder.noteHostExit({
@@ -3330,10 +3376,19 @@ export function createProExtension(): ProExtensionHooks {
         category: 'error',
         level: 'error',
         code: `fatal_${source}`,
-        message,
+        message: formatted.logSummary,
       })
-      activeShellError = { message, detail }
-      void openShellModal('error', { replace: true }).finally(() => {
+      activeShellError = { message: formatted.message, detail: formatted.detail }
+      void openShellModal('error', { replace: true }).then(async (choice) => {
+        if (choice === 'reset-proxy' || choice === 'disable-plugins' || choice === 'personal' || choice === 'replaced') {
+          return
+        }
+        if (choice === 'quit' || !mainWindowRaised) {
+          await stopHostAndRecord(choice === 'quit' ? 'fatal_quit' : 'fatal_dismissed').catch(() => undefined)
+          releaseBootKeepAlive(true)
+          quitClient()
+        }
+      }).finally(() => {
         fatalErrorShowing = false
         if (!initialWindowRaised) releaseBootKeepAlive()
       })

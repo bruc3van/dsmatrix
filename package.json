@@ -91,6 +91,7 @@
     "check:runner": "node scripts/check-runner.mjs"
   },
   "devDependencies": {
+    "@dsmatrix/browser-pool": "workspace:*",
     "@dsmatrix/orchestrator": "workspace:*",
     "@dsmatrix/protocol": "workspace:*",
     "@dsmatrix/runner": "workspace:*",

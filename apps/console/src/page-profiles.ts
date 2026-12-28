@@ -887,7 +887,19 @@ export async function renderDetail(ctx: ProfilePageContext, id: string, tab = 'c
   const scope = '#/profiles/' + id
   const isDirty = () => !archived && (stableJson(draft.spec) !== stableJson(saved) || draft.name !== profile.name || draft.description !== (profile.description ?? ''))
   const modelsDirty = () => stableJson(draft.spec.models ?? null) !== stableJson(saved.models ?? null)
-  const toolsDirty = () => stableJson({ t: draft.spec.tools ?? null, sp: draft.spec.securityProfile ?? null }) !== stableJson({ t: saved.tools ?? null, sp: saved.securityProfile ?? null })
+  const toolsDirty = () => stableJson({
+    t: draft.spec.tools ?? null,
+    sp: draft.spec.securityProfile ?? null,
+    cua: draft.spec.cua ?? null,
+    sch: draft.spec.schedule ?? null,
+    ws: draft.spec.workspace ?? null,
+  }) !== stableJson({
+    t: saved.tools ?? null,
+    sp: saved.securityProfile ?? null,
+    cua: saved.cua ?? null,
+    sch: saved.schedule ?? null,
+    ws: saved.workspace ?? null,
+  })
   const extensionsDirty = () => stableJson({ p: draft.spec.plugins ?? null, s: draft.spec.skills ?? null, sl: draft.spec.skillLibrary ?? null, m: draft.spec.mcp ?? null, ml: draft.spec.mcpLibrary ?? null, kl: draft.spec.knowledgeLibrary ?? null })
     !== stableJson({ p: saved.plugins ?? null, s: saved.skills ?? null, sl: saved.skillLibrary ?? null, m: saved.mcp ?? null, ml: saved.mcpLibrary ?? null, kl: saved.knowledgeLibrary ?? null })
   const advancedDirty = () => stableJson({ u: draft.spec.updates ?? null, o: draft.spec.offline ?? null, ar: draft.spec.agentRuntime ?? null })
@@ -1412,6 +1424,174 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
             return card
           })(),
         ),
+        (() => {
+          const cleanupWorkspace = (): void => {
+            if (spec.workspace !== undefined && Object.keys(spec.workspace).length === 0) {
+              delete spec.workspace
+            }
+          }
+          const ws = spec.workspace
+          const cloudDisabled = ws?.cloudExecutionEnabled === false
+          const vdDisabled = ws?.allowedKinds !== undefined && !ws.allowedKinds.includes('virtual_desktop')
+          const vdAllowed = !vdDisabled
+          const activeDefaultKind: 'unset' | 'web' | 'virtual_desktop' = ws?.defaultKind === 'virtual_desktop' && vdAllowed
+            ? 'virtual_desktop'
+            : ws?.defaultKind === 'web'
+              ? 'web'
+              : 'unset'
+          const activeAutoEscalate: 'unset' | 'enabled' | 'disabled' = ws?.autoEscalateMode === 'enabled'
+            ? 'enabled'
+            : ws?.autoEscalateMode === 'disabled'
+              ? 'disabled'
+              : 'unset'
+          const activeBrowserPool: 'unset' | 'enabled' | 'disabled' = ws?.browserPoolMode === 'enabled'
+            ? 'enabled'
+            : ws?.browserPoolMode === 'disabled'
+              ? 'disabled'
+              : 'unset'
+
+          const cloudCard = checkboxCard({
+            checked: cloudDisabled,
+            disabled: !writable,
+            title: t('禁用托管工作区与云端执行'),
+            description: t('勾选后禁止该成员访问托管工作区、桌面转交云端执行及 IM 云端派单'),
+            onchange: (checked) => {
+              spec.workspace ??= {}
+              if (checked) spec.workspace.cloudExecutionEnabled = false
+              else delete spec.workspace.cloudExecutionEnabled
+              cleanupWorkspace()
+              redraw('[data-ws-cloud-disabled] input[type="checkbox"]')
+            },
+          })
+          cloudCard.setAttribute('data-ws-cloud-disabled', '')
+
+          const vdCard = checkboxCard({
+            checked: vdDisabled,
+            disabled: !writable,
+            title: t('禁用虚拟桌面档位'),
+            description: t('勾选后仅允许使用轻量 Web 工作区，且自动禁选虚拟桌面默认档位与自主升档'),
+            onchange: (checked) => {
+              spec.workspace ??= {}
+              if (checked) {
+                spec.workspace.allowedKinds = ['web']
+                if (spec.workspace.defaultKind === 'virtual_desktop') delete spec.workspace.defaultKind
+                if (spec.workspace.autoEscalateMode === 'enabled') delete spec.workspace.autoEscalateMode
+              } else {
+                delete spec.workspace.allowedKinds
+              }
+              cleanupWorkspace()
+              redraw('[data-ws-disable-vd] input[type="checkbox"]')
+            },
+          })
+          vdCard.setAttribute('data-ws-disable-vd', '')
+
+          const defaultKindSeg = segmentedControl(
+            [
+              { id: 'unset', label: t('继承默认'), disabled: !writable },
+              { id: 'web', label: t('Web 工作区'), disabled: !writable },
+              { id: 'virtual_desktop', label: t('虚拟桌面'), disabled: !writable || !vdAllowed },
+            ],
+            activeDefaultKind,
+            {
+              ariaLabel: t('默认工作区档位'),
+              onchange: (val) => {
+                if (!writable) return
+                spec.workspace ??= {}
+                if (val === 'virtual_desktop' && vdAllowed) spec.workspace.defaultKind = 'virtual_desktop'
+                else if (val === 'web') spec.workspace.defaultKind = 'web'
+                else delete spec.workspace.defaultKind
+                cleanupWorkspace()
+                redraw('[data-ws-default-kind] [aria-checked="true"], [data-ws-default-kind] [aria-pressed="true"]')
+              },
+            },
+          )
+          defaultKindSeg.setAttribute('data-ws-default-kind', '')
+
+          const autoEscalateSeg = segmentedControl(
+            [
+              { id: 'unset', label: t('继承默认'), disabled: !writable },
+              { id: 'enabled', label: t('允许'), disabled: !writable || !vdAllowed },
+              { id: 'disabled', label: t('禁用'), disabled: !writable },
+            ],
+            activeAutoEscalate,
+            {
+              ariaLabel: t('Agent 自主升档至虚拟桌面'),
+              onchange: (val) => {
+                if (!writable) return
+                spec.workspace ??= {}
+                if (val === 'enabled' && vdAllowed) spec.workspace.autoEscalateMode = 'enabled'
+                else if (val === 'disabled') spec.workspace.autoEscalateMode = 'disabled'
+                else delete spec.workspace.autoEscalateMode
+                cleanupWorkspace()
+                redraw('[data-ws-auto-escalate] [aria-checked="true"], [data-ws-auto-escalate] [aria-pressed="true"]')
+              },
+            },
+          )
+          autoEscalateSeg.setAttribute('data-ws-auto-escalate', '')
+
+          const browserPoolSeg = segmentedControl(
+            [
+              { id: 'unset', label: t('继承默认'), disabled: !writable },
+              { id: 'enabled', label: t('允许'), disabled: !writable },
+              { id: 'disabled', label: t('禁用'), disabled: !writable },
+            ],
+            activeBrowserPool,
+            {
+              ariaLabel: t('托管池化隔离浏览器'),
+              onchange: (val) => {
+                if (!writable) return
+                spec.workspace ??= {}
+                if (val === 'enabled') spec.workspace.browserPoolMode = 'enabled'
+                else if (val === 'disabled') spec.workspace.browserPoolMode = 'disabled'
+                else delete spec.workspace.browserPoolMode
+                cleanupWorkspace()
+                redraw('[data-ws-browser-pool] [aria-checked="true"], [data-ws-browser-pool] [aria-pressed="true"]')
+              },
+            },
+          )
+          browserPoolSeg.setAttribute('data-ws-browser-pool', '')
+
+          const demoteError = h('div', { class: 'error', role: 'alert' })
+          const demoteInput = h('input', {
+            type: 'number',
+            min: '5',
+            max: '1440',
+            step: '1',
+            value: ws?.vdIdleDemoteMinutes !== undefined ? String(ws.vdIdleDemoteMinutes) : '',
+            placeholder: t('留空跟随服务端默认（15 分钟）'),
+            disabled: !writable,
+            oninput: (event: Event) => {
+              const raw = (event.target as HTMLInputElement).value.trim()
+              spec.workspace ??= {}
+              if (raw === '') {
+                delete spec.workspace.vdIdleDemoteMinutes
+                setFieldError(demoteInput, demoteError, '')
+                cleanupWorkspace()
+                changed()
+                return
+              }
+              const parsed = Number(raw)
+              if (!Number.isInteger(parsed) || parsed < 5 || parsed > 1440) {
+                setFieldError(demoteInput, demoteError, t('请输入 5–1440 之间的整数'))
+                spec.workspace.vdIdleDemoteMinutes = Number.isFinite(parsed) ? parsed : -1
+                changed()
+                return
+              }
+              setFieldError(demoteInput, demoteError, '')
+              spec.workspace.vdIdleDemoteMinutes = parsed
+              cleanupWorkspace()
+              changed()
+            },
+          })
+
+          return h('div', {},
+            h('div', { class: 'section-title' }, t('托管工作区与浏览器')),
+            field(t('云端工作区访问'), h('div', { class: 'checks two' }, cloudCard, vdCard)),
+            field(t('默认工作区档位'), defaultKindSeg, t('首次自动创建托管工作区时采用的初始容器档位')),
+            field(t('Agent 自主升档至虚拟桌面'), autoEscalateSeg, t('多场景包合并时，任一场景包设为禁用即严格覆盖允许')),
+            field(t('托管池化隔离浏览器'), browserPoolSeg, t('为 Web 工作区与无头 Runner 提供无持久化隔离浏览器工具')),
+            field(t('虚拟桌面 GUI 闲置自动降档（分钟）'), h('div', {}, demoteInput, demoteError), t('范围 5–1440 分钟；多场景包合并取最小值，管理员锁定档位时不受影响')))
+        })(),
       ],
     })
   }

@@ -804,9 +804,11 @@ export const WORKSPACE_WAKE_POLL_SCRIPT = `(function () {
           return;
         }
         if (statusEl && data.status) {
-          var label = data.status === 'starting'
-            ? (root.getAttribute('data-starting-text') || 'Starting...')
-            : (root.getAttribute('data-sleeping-text') || 'Waking...');
+          var label = data.pendingWorkspaceKind === 'virtual_desktop'
+            ? (root.getAttribute('data-escalating-text') || root.getAttribute('data-starting-text') || 'Upgrading to virtual desktop...')
+            : data.status === 'starting'
+              ? (root.getAttribute('data-starting-text') || 'Starting...')
+              : (root.getAttribute('data-sleeping-text') || 'Waking...');
           statusEl.textContent = label;
         }
         window.setTimeout(poll, 1500);
@@ -830,22 +832,29 @@ export interface WorkspaceWakePageOptions {
   branding?: EnterpriseBranding
   lang: PageLanguage
   host: string
+  escalatingTo?: 'web' | 'virtual_desktop' | null
 }
 
 export function workspaceWakePage(options: WorkspaceWakePageOptions): string {
   const zh = options.lang === 'zh'
   const t = (chinese: string, english: string): string => zh ? chinese : english
   const orgName = zh && options.organization === 'My Organisation' ? '我的组织' : options.organization
-  const heading = t('正在唤醒托管工作台', 'Waking your web workbench')
-  const lead = t('正在为你在 ' + orgName + ' 启动专属工作环境，就绪后自动进入', 'Starting your isolated web workbench in ' + orgName + '. You will be redirected automatically.')
-  const startingText = t('工作环境启动中，请稍候…', 'Starting workspace container…')
+  const isEscalating = options.escalatingTo === 'virtual_desktop'
+  const heading = isEscalating
+    ? t('正在自动升级至虚拟桌面环境', 'Upgrading to virtual desktop')
+    : t('正在唤醒托管工作台', 'Waking your web workbench')
+  const lead = isEscalating
+    ? t('正在自动升级至虚拟桌面环境，就绪后自动继续当前会话', 'Automatically upgrading your workspace to virtual desktop. Your session will resume once ready.')
+    : t('正在为你在 ' + orgName + ' 启动专属工作环境，就绪后自动进入', 'Starting your isolated web workbench in ' + orgName + '. You will be redirected automatically.')
+  const escalatingText = t('正在自动升级至虚拟桌面环境，就绪后自动继续当前会话…', 'Upgrading to virtual desktop; your session will resume automatically…')
+  const startingText = isEscalating ? escalatingText : t('工作环境启动中，请稍候…', 'Starting workspace container…')
   const sleepingText = t('正在唤醒休眠工作区…', 'Waking sleeping workspace…')
   const errorText = t('工作区启动失败，请点击重试或联系管理员', 'Workspace failed to start. Retry or contact your administrator.')
   const retryText = t('重新加载', 'Reload')
   return '<!doctype html><html lang="' + (zh ? 'zh-CN' : 'en') + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
     + '<meta name="color-scheme" content="light dark"><title>' + escapeHtml(heading) + '</title>'
     + '<link rel="stylesheet" href="/v1/web/wake.css"></head><body>'
-    + '<main data-workspace-id="' + escapeHtml(options.workspaceId) + '" data-starting-text="' + escapeHtml(startingText) + '" data-sleeping-text="' + escapeHtml(sleepingText) + '" data-error-text="' + escapeHtml(errorText) + '">'
+    + '<main data-workspace-id="' + escapeHtml(options.workspaceId) + '" data-starting-text="' + escapeHtml(startingText) + '" data-escalating-text="' + escapeHtml(escalatingText) + '" data-sleeping-text="' + escapeHtml(sleepingText) + '" data-error-text="' + escapeHtml(errorText) + '">'
     + '<div class="identity">' + renderCardBrandMark(options.branding) + '</div>'
     + '<h1>' + escapeHtml(heading) + '</h1><p class="lead">' + escapeHtml(lead) + '</p>'
     + '<div id="wake-progress" class="wake-progress" role="status" aria-live="polite"><span class="wake-spinner" aria-hidden="true"></span><span id="wake-status">' + escapeHtml(startingText) + '</span></div>'
@@ -854,5 +863,30 @@ export function workspaceWakePage(options: WorkspaceWakePageOptions): string {
     + '</main>'
     + '<footer>' + LOCK + '<span>' + escapeHtml(options.host !== '' ? options.host : 'DSMatrix') + '</span></footer>'
     + '<script src="/v1/web/wake-poll.js" defer></script>'
+    + '</body></html>'
+}
+
+export function workspaceForbiddenPage(options: {
+  organization: string
+  branding?: EnterpriseBranding
+  lang: PageLanguage
+  host: string
+}): string {
+  const zh = options.lang === 'zh'
+  const t = (chinese: string, english: string): string => zh ? chinese : english
+  const orgName = zh && options.organization === 'My Organisation' ? '我的组织' : options.organization
+  const heading = t('未授权使用云端托管工作区', 'Cloud workspace access is restricted')
+  const lead = t(
+    orgName + ' 当前策略未向你的账号开放云端托管工作区，请使用桌面客户端本地执行或联系管理员调整场景包权限。',
+    'Your current policy in ' + orgName + ' does not allow hosted cloud workspaces. Use the desktop client locally or contact your administrator.',
+  )
+  return '<!doctype html><html lang="' + (zh ? 'zh-CN' : 'en') + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+    + '<meta name="color-scheme" content="light dark"><title>' + escapeHtml(heading) + '</title>'
+    + '<link rel="stylesheet" href="/v1/web/wake.css"></head><body>'
+    + '<main>'
+    + '<div class="identity">' + renderCardBrandMark(options.branding) + '</div>'
+    + '<h1>' + escapeHtml(heading) + '</h1><p class="lead">' + escapeHtml(lead) + '</p>'
+    + '</main>'
+    + '<footer>' + LOCK + '<span>' + escapeHtml(options.host !== '' ? options.host : 'DSMatrix') + '</span></footer>'
     + '</body></html>'
 }

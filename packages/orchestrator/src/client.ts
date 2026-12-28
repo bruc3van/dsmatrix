@@ -1,4 +1,6 @@
-import type { EnsureWorkspaceRequest, OrchestratorDriverCapabilities, WorkspaceRuntimeStatus } from './types.ts'
+import type { EnsureWorkspaceRequest, OrchestratorDriverCapabilities, WorkspaceRuntimeStatus, WorkspaceTierSpec } from './types.ts'
+
+export type { EnsureWorkspaceRequest, OrchestratorDriverCapabilities, WorkspaceRuntimeStatus, WorkspaceTierSpec }
 
 export interface OrchestratorClientOptions {
   baseUrl: string
@@ -37,7 +39,7 @@ export function createOrchestratorClient(options: OrchestratorClientOptions): Or
   const baseUrl = options.baseUrl.replace(/\/+$/u, '')
   const doFetch = options.fetchImpl ?? fetch
   const timeoutMs = options.timeoutMs ?? 30_000
-  const ensureTimeoutMs = options.timeoutMs ?? 45_000
+  const ensureTimeoutMs = options.timeoutMs ?? 90_000
 
   const callJson = async <T>(method: string, path: string, body?: unknown, reqTimeoutMs = timeoutMs): Promise<{ status: number; data: T }> => {
     const res = await doFetch(baseUrl + path, {

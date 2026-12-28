@@ -9,6 +9,8 @@
  * - `virtual-desktop` (`deploy/Dockerfile.virtual-desktop`): non-root UID, `tini`,
  *   `cua-driver --version`, `cua-driver-mcp` entry, `chromium`, `fluxbox`, and live
  *   `Xvfb :99` + `x11vnc -display :99 -localhost -rfbport 5900` returning `RFB 003.008\n`.
+ * - `browser-pool` (`deploy/Dockerfile.browser-pool`): non-root UID, `tini`, `chromium --version`,
+ *   `CapDrop: ALL` + `no-new-privileges`, `GET /healthz` 200, and unauthenticated `POST /v1/sessions` 401.
  */
 
 import assert from 'node:assert/strict'
@@ -22,6 +24,7 @@ const TARGET_SPECS = {
   runner: { dockerfile: 'deploy/Dockerfile.runner' },
   web: { dockerfile: 'deploy/Dockerfile.web' },
   'virtual-desktop': { dockerfile: 'deploy/Dockerfile.virtual-desktop' },
+  'browser-pool': { dockerfile: 'deploy/Dockerfile.browser-pool' },
 }
 
 export function parseExecutionSmokeArgs(argv = process.argv.slice(2)) {
@@ -225,6 +228,71 @@ function smokeVirtualDesktop(image) {
   console.log(`✓ smoke-execution-docker: virtual-desktop ok\n${out}`)
 }
 
+async function smokeBrowserPool(image) {
+  const precheck = runInContainer(
+    image,
+    [
+      'test "$(id -u)" != "0"',
+      'test -x /usr/bin/tini',
+      'chromium --version',
+      'echo BROWSER_POOL_PRECHECK_OK',
+    ].join('\n'),
+  )
+  assert.ok(precheck.includes('BROWSER_POOL_PRECHECK_OK'), `browser-pool precheck failed:\n${precheck}`)
+  const containerName = `dsmatrix-browser-pool-smoke-${String(process.pid)}-${String(Date.now())}`
+  try {
+    execFileSync(
+      'docker',
+      [
+        'run', '-d', '--name', containerName,
+        '--cap-drop', 'ALL',
+        '--security-opt', 'no-new-privileges:true',
+        '-p', '127.0.0.1::8092',
+        '-e', 'DSMATRIX_BROWSER_POOL_TOKEN=' + 'b'.repeat(40),
+        image,
+      ],
+      { cwd: ROOT_DIR, stdio: 'pipe' },
+    )
+    const uidOut = execFileSync('docker', ['exec', containerName, 'id', '-u'], { encoding: 'utf8' }).trim()
+    assert.notEqual(uidOut, '0', 'browser-pool container must run as non-root')
+    const portOut = execFileSync('docker', ['port', containerName, '8092/tcp'], { encoding: 'utf8' })
+    const hostPort = parseMappedPort(portOut)
+    const base = `http://127.0.0.1:${String(hostPort)}`
+
+    let healthy = false
+    const deadline = Date.now() + 25_000
+    while (Date.now() < deadline) {
+      let res = null
+      try {
+        res = await fetch(`${base}/healthz`, { signal: AbortSignal.timeout(2_000) })
+      } catch (_starting) {
+        // Container still booting.
+      }
+      if (res !== null && res.status === 200) { healthy = true; break }
+      await new Promise((r) => setTimeout(r, 250))
+    }
+    assert.equal(healthy, true, 'browser-pool /healthz must return 200')
+    const unauth = await fetch(`${base}/v1/sessions/navigate`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: 'http://127.0.0.1/' }),
+    })
+    assert.equal(unauth.status, 401, 'browser-pool /v1/sessions/navigate must reject unauthenticated requests')
+    const blockedIntranet = await fetch(`${base}/v1/sessions/navigate`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer ' + 'b'.repeat(40),
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ url: 'http://127.0.0.1/' }),
+    })
+    assert.equal(blockedIntranet.status, 403, 'browser-pool must launch Chromium under CapDrop ALL and block loopback via egress proxy')
+    console.log(`✓ smoke-execution-docker: browser-pool ok (uid=${uidOut}, port=${String(hostPort)})`)
+  } finally {
+    spawnSync('docker', ['rm', '-f', containerName], { stdio: 'ignore' })
+  }
+}
+
 export async function runExecutionDockerSmoke(argv = process.argv.slice(2)) {
   const options = parseExecutionSmokeArgs(argv)
   const targets = options.target === 'all' ? Object.keys(TARGET_SPECS) : [options.target]
@@ -243,7 +311,8 @@ export async function runExecutionDockerSmoke(argv = process.argv.slice(2)) {
       if (target === 'orchestrator') await smokeOrchestrator(imageTag)
       else if (target === 'runner') smokeRunner(imageTag)
       else if (target === 'web') smokeWeb(imageTag)
-      else smokeVirtualDesktop(imageTag)
+      else if (target === 'virtual-desktop') smokeVirtualDesktop(imageTag)
+      else if (target === 'browser-pool') await smokeBrowserPool(imageTag)
     } finally {
       if (builtLocally && !options.keepImage) {
         spawnSync('docker', ['rmi', '-f', imageTag], { stdio: 'ignore' })

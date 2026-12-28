@@ -43,6 +43,7 @@ export function installProPreload(): void {
       submitEnterpriseSkill: (payload: unknown) => ipcRenderer.invoke(PRO_IPC.enterpriseSubmitSkill, payload),
       withdrawEnterpriseSkillSubmission: (id: string) => ipcRenderer.invoke(PRO_IPC.enterpriseWithdrawSkillSubmission, id),
       enterpriseComputerNodes: () => ipcRenderer.invoke(PRO_IPC.enterpriseComputerNodes),
+      enterpriseWorkspace: () => ipcRenderer.invoke(PRO_IPC.enterpriseWorkspaceGet),
       enterpriseSchedules: () => ipcRenderer.invoke(PRO_IPC.enterpriseSchedules),
       setEnterpriseNodeMode: (payload: unknown) => ipcRenderer.invoke(PRO_IPC.enterpriseSetNodeMode, payload),
       enterpriseRuns: (status?: string) => ipcRenderer.invoke(PRO_IPC.enterpriseRuns, status),

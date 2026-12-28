@@ -17,6 +17,7 @@ import type {
   CrossDeviceSessionItem,
   DesktopBridge,
   EnterpriseAccountOverview,
+  MemberWorkspaceSummaryView,
   SecurityGuardStateView,
   TranslateFn,
 } from '../types.ts'
@@ -34,6 +35,7 @@ export interface OverviewTabProps {
   account: EnterpriseAccountOverview | null
   accountLoading: boolean
   accountError?: string | null
+  workspaceSummary?: MemberWorkspaceSummaryView | null
   sessionsCatalog?: CrossDeviceSessionItem[]
   chinese: boolean
   t: TranslateFn
@@ -82,6 +84,7 @@ export function OverviewTab({
   account,
   accountLoading,
   accountError = null,
+  workspaceSummary = null,
   sessionsCatalog = [],
   chinese,
   t,
@@ -246,6 +249,32 @@ export function OverviewTab({
                     : accountError !== null
                       ? <span className="is-err">{t('wb.overview.accountLoadFailed', { error: accountError })}</span>
                       : t('wb.overview.noProfiles')}
+                </dd>
+              </>
+            )}
+            {status.runtimeEnvironment === 'web_managed' && workspaceSummary !== null && (
+              <>
+                <dt>{t('wb.overview.workspaceTier')}</dt>
+                <dd>
+                  <div className="dsh_wb_chips">
+                    <span className="dsh_wb_tag">
+                      {workspaceSummary.workspaceKind === 'virtual_desktop'
+                        ? t('wb.overview.workspaceKind.virtual_desktop')
+                        : t('wb.overview.workspaceKind.web')}
+                    </span>
+                    {workspaceSummary.pendingWorkspaceKind === 'virtual_desktop' && (
+                      <span className="dsh_wb_tag is-warn">{t('wb.overview.workspaceEscalating')}</span>
+                    )}
+                    {workspaceSummary.browserPoolEnabled && (
+                      <span className="dsh_wb_tag is-ok">{t('wb.overview.workspaceBrowserPoolOn')}</span>
+                    )}
+                    {workspaceSummary.autoEscalate && !workspaceSummary.lockedByAdmin && (
+                      <span className="dsh_wb_tag">{t('wb.overview.workspaceAutoEscalateOn')}</span>
+                    )}
+                    {workspaceSummary.lockedByAdmin && (
+                      <span className="dsh_wb_tag is-warn">{t('wb.overview.workspaceLockedByAdmin')}</span>
+                    )}
+                  </div>
                 </dd>
               </>
             )}

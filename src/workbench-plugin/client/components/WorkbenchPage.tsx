@@ -26,6 +26,8 @@ export interface WorkbenchPageProps {
   onSelectSettingsSection?: (section: SettingsSectionId) => void
   onSelectCapabilitiesSubTab?: (subTab: CapabilitiesSubTab) => void
   onClearQuotaHighlight?: (epoch?: number) => void
+  onFocusRun?: (runId: string) => void
+  onClearFocusedRun?: (runId?: string) => void
   onRefreshStatus: () => Promise<void>
   onRepinToSidebar: () => void
   onLoadSkills: () => Promise<void>
@@ -57,6 +59,8 @@ export function WorkbenchPage({
   onSelectSettingsSection,
   onSelectCapabilitiesSubTab,
   onClearQuotaHighlight,
+  onFocusRun,
+  onClearFocusedRun,
   onRefreshStatus,
   onRepinToSidebar,
   onLoadSkills,
@@ -82,6 +86,7 @@ export function WorkbenchPage({
   const activeTab = useWorkbench(s => s.activeTab)
   const settingsSection = useWorkbench(s => s.settingsSection)
   const capabilitiesSubTab = useWorkbench(s => s.capabilitiesSubTab)
+  const focusedRunId = useWorkbench(s => s.focusedRunId)
   const quotaHighlightEpoch = useWorkbench(s => s.quotaHighlightEpoch)
   const status = useWorkbench(s => s.status)
   const statusError = useWorkbench(s => s.statusError)
@@ -106,6 +111,7 @@ export function WorkbenchPage({
   const account = useWorkbench(s => s.account)
   const accountLoading = useWorkbench(s => s.accountLoading)
   const accountError = useWorkbench(s => s.accountError)
+  const workspaceSummary = useWorkbench(s => s.workspaceSummary)
   const sessionsCatalog = useWorkbench(s => s.sessionsCatalog)
   const knowledgeAvailable = useWorkbench(s => s.knowledgeAvailable)
   const knowledgeSyncing = useWorkbench(s => s.knowledgeSyncing)
@@ -478,6 +484,7 @@ export function WorkbenchPage({
                 account={account}
                 accountLoading={accountLoading}
                 accountError={accountError}
+                workspaceSummary={workspaceSummary}
                 sessionsCatalog={sessionsCatalog}
                 chinese={chinese}
                 t={t}
@@ -538,6 +545,9 @@ export function WorkbenchPage({
                 status={status}
                 sessionsCatalog={sessionsCatalog}
                 syncEpoch={execSyncEpoch}
+                focusedRunId={focusedRunId}
+                onFocusRun={onFocusRun}
+                onClearFocusedRun={onClearFocusedRun}
                 t={t}
                 bridge={bridge}
                 onRefreshStatus={onRefreshStatus}

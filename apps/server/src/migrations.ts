@@ -1019,6 +1019,20 @@ const MIGRATIONS: readonly Migration[] = [
       `CREATE INDEX IF NOT EXISTS task_runs_target_workspace ON task_runs (tenant_id, target_workspace_id, status)`,
     ],
   },
+  {
+    id: 40,
+    statements: [
+      `ALTER TABLE web_workspaces ADD COLUMN kind_locked_by_admin INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE web_workspaces ADD COLUMN last_gui_active_at BIGINT`,
+      `ALTER TABLE web_workspaces ADD COLUMN pending_workspace_kind TEXT`,
+      `CREATE INDEX IF NOT EXISTS web_workspaces_tenant_kind_status ON web_workspaces (tenant_id, workspace_kind, status)`,
+      `ALTER TABLE task_runs ADD COLUMN parent_run_id TEXT`,
+      `ALTER TABLE task_runs ADD COLUMN handed_off_to_run_id TEXT`,
+      `ALTER TABLE task_runs ADD COLUMN im_provider TEXT`,
+      `ALTER TABLE task_runs ADD COLUMN im_chat_id TEXT`,
+      `CREATE INDEX IF NOT EXISTS task_runs_parent ON task_runs (tenant_id, parent_run_id)`,
+    ],
+  },
 ]
 
 async function applyMigrations(db: Db): Promise<void> {

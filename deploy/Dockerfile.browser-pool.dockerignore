@@ -1,0 +1,16 @@
+# Only what the stateless browser-pool image needs (see deploy/Dockerfile.browser-pool).
+*
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!packages/protocol
+!packages/security-policy
+!packages/browser-pool
+!packages/runtime-reconciler/package.json
+!packages/knowledge-plugin/package.json
+!packages/enterprise-host-plugin/package.json
+!packages/orchestrator/package.json
+!packages/runner/package.json
+!apps/server/package.json
+!apps/console/package.json
+**/node_modules

@@ -137,6 +137,7 @@ function postToBridge(
 export function attachHostSessionRunnerModule(
   ctx: HostContextLike,
   config: EnterpriseHostSessionRunnerConfig,
+  activeRunsBySession?: Map<string, string>,
 ): HostSessionRunnerHandle {
   if (config.enabled === false) {
     return { cleanup: async () => undefined }
@@ -231,6 +232,7 @@ export function attachHostSessionRunnerModule(
     const runAc = new AbortController()
     const runEntry = { abort: runAc, sessionId: msg.dshSessionId, requestId, queued: true }
     activeRunControllers.set(msg.runId, runEntry)
+    activeRunsBySession?.set(msg.dshSessionId, msg.runId)
     let cancelled = false
     let finalReason: string | undefined
     let errorSummary: string | undefined
@@ -381,7 +383,7 @@ export function attachHostSessionRunnerModule(
           exitCode = 1
           finalReason = 'host_session_error'
           errorSummary = [turnEndReason.error?.code, turnEndReason.error?.message].filter(Boolean).join(': ') || 'turn_error'
-        } else if (turnEndReason?.kind === 'cancelled') {
+        } else if (turnEndReason?.kind === 'aborted' || turnEndReason?.kind === 'cancelled') {
           cancelled = true
           finalReason = 'cancelled'
           exitCode = 1
@@ -412,6 +414,9 @@ export function attachHostSessionRunnerModule(
         }
       }
       activeRunControllers.delete(msg.runId)
+      if (activeRunsBySession?.get(msg.dshSessionId) === msg.runId) {
+        activeRunsBySession.delete(msg.dshSessionId)
+      }
       await eventChain
       await postToBridge(bridgeSocket, bridgeToken, `/host-runs/${encodeURIComponent(msg.runId)}/complete`, {
         dshSessionId: msg.dshSessionId,
@@ -565,12 +570,16 @@ export function attachHostSessionRunnerModule(
     req.end()
   }
 
-  const injectFn = (ctx as { inject?: (deps: string[], cb: () => void) => (() => void) | void }).inject
+  const injectFn = (ctx as { inject?: (deps: string[], cb: () => void) => unknown }).inject
   if (typeof injectFn === 'function') {
     const maybeDispose = injectFn.call(ctx, ['sessionController'], () => {
       if (!closed) connectSse()
     })
-    if (typeof maybeDispose === 'function') disposeInject = maybeDispose
+    if (typeof maybeDispose === 'function') {
+      disposeInject = maybeDispose as () => void
+    } else if (maybeDispose !== null && typeof maybeDispose === 'object' && typeof (maybeDispose as { dispose?: unknown }).dispose === 'function') {
+      disposeInject = () => { void (maybeDispose as { dispose: () => unknown }).dispose() }
+    }
   } else {
     connectSse()
   }

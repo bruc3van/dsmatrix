@@ -570,6 +570,7 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
         builtinPlugins: options.builtinPlugins,
         serverUrl: persisted.serverUrl,
         webManaged,
+        browserPoolBridgeAvailable: webManaged,
         ...(hostDirs.userHomeDir !== undefined ? { webUserHomeDir: hostDirs.userHomeDir } : {}),
         ...(virtualDesktop && cuaDriverMcpEntry !== undefined && cuaDriverMcpEntry !== ''
           ? {
@@ -579,6 +580,7 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
               },
             }
           : {}),
+        workspaceKind: virtualDesktop ? 'virtual_desktop' : 'web',
         ...(virtualDesktop ? { remoteApprovalConfig: { enabled: true, deviceId: persisted.deviceId } } : {}),
         ...(options.personalScheduleEnabled !== undefined ? { personalScheduleEnabled: options.personalScheduleEnabled } : {}),
         enterpriseHostConfig: {
@@ -629,6 +631,7 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
     throw new Error(`Initial desired-state sync failed: ${initialSync.error ?? 'unknown error'}`)
   }
 
+  const activeRunHandOffListeners = new Map<string, () => void>()
   const bridge = await startUserControlBridge({
     socketDir: clientHome,
     webManaged,
@@ -653,6 +656,7 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
             personalAllowed: false,
             webManaged,
             ...(policy !== undefined ? { policy } : {}),
+            ...(latestState?.workspace !== undefined ? { workspace: latestState.workspace } : {}),
             branding: latestState?.branding,
             problems: [...latestProblems],
           },
@@ -720,9 +724,18 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
       uploadApprovalScreenshot: (png) => options.session.uploadApprovalScreenshot(png),
       getApprovalScreenshotDataUrl: (id) => options.session.fetchApprovalScreenshotDataUrl(id),
       setVncSession: async (action) => {
+        void options.session.reportWorkspaceGuiActivity()
         if (action === 'start') return { ok: true, active: await startVncServices() }
         await stopVncServices(false)
         return { ok: true, active: vncRefCount > 0 }
+      },
+      getWorkspace: () => options.session.getWorkspace(),
+      escalateWorkspace: (payload, sig) => options.session.escalateWorkspace(payload, sig),
+      ackWorkspaceEscalation: (payload, sig) => options.session.ackWorkspaceEscalation(payload, sig),
+      reportWorkspaceGuiActivity: (sig) => options.session.reportWorkspaceGuiActivity(sig),
+      browserProxy: (action, payload, sig) => options.session.browserProxy(action, payload, sig),
+      onRunHandedOff: (runId) => {
+        activeRunHandOffListeners.get(runId)?.()
       },
     },
   })
@@ -831,6 +844,9 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
       skillCacheDir: skillBlobsDir,
       builtinPlugins: options.builtinPlugins,
       ...(options.pluginManagerGuardPath !== undefined ? { pluginManagerGuardPath: options.pluginManagerGuardPath } : {}),
+      webManaged,
+      workspaceKind: virtualDesktop ? 'virtual_desktop' : 'web',
+      requireHostSessionForContinuations: webManaged,
       ...(virtualDesktop && cuaDriverMcpEntry !== undefined && cuaDriverMcpEntry !== ''
         ? {
             virtualDesktopCua: {
@@ -862,11 +878,25 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
         decideApproval: (id, input) => options.session.decideApproval(id, input),
         uploadApprovalScreenshot: (png) => options.session.uploadApprovalScreenshot(png),
         setVncSession: async (action) => {
+          void options.session.reportWorkspaceGuiActivity()
           if (action === 'start') return { ok: true, active: await startVncServices() }
           await stopVncServices(false)
           return { ok: true, active: vncRefCount > 0 }
         },
+        escalateWorkspace: (payload, sig) => options.session.escalateWorkspace(payload, sig),
+        ackWorkspaceEscalation: (payload, sig) => options.session.ackWorkspaceEscalation(payload, sig),
+        reportWorkspaceGuiActivity: (sig) => options.session.reportWorkspaceGuiActivity(sig),
+        browserProxy: (action, payload, sig) => options.session.browserProxy(action, payload, sig),
+        registerHandOffListener: (runId, onHandedOff) => {
+          activeRunHandOffListeners.set(runId, onHandedOff)
+          return () => {
+            if (activeRunHandOffListeners.get(runId) === onHandedOff) {
+              activeRunHandOffListeners.delete(runId)
+            }
+          }
+        },
         hasHostSessionRunner: () => bridge.hasHostSessionRunner(),
+        waitForHostSessionRunner: (readyTimeoutMs, sig) => bridge.waitForHostSessionRunner(readyTimeoutMs, sig),
         dispatchHostRun: (req, hooks) => bridge.dispatchHostRun(req, hooks),
       },
     })

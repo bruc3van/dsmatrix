@@ -17,6 +17,7 @@ COPY packages/knowledge-plugin/package.json packages/knowledge-plugin/package.js
 COPY packages/enterprise-host-plugin/package.json packages/enterprise-host-plugin/package.json
 COPY packages/orchestrator/package.json packages/orchestrator/package.json
 COPY packages/runner/package.json packages/runner/package.json
+COPY packages/browser-pool/package.json packages/browser-pool/package.json
 COPY apps/server/package.json apps/server/package.json
 COPY apps/console/package.json apps/console/package.json
 RUN pnpm install --frozen-lockfile

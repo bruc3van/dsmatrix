@@ -7,7 +7,7 @@
 
 import { timingSafeEqual } from 'node:crypto'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
-import { VOLUME_REF_RE, WORKSPACE_ID_RE } from './driver-common.ts'
+import { RUNTIME_CLASS_RE, VOLUME_REF_RE, WORKSPACE_ID_RE } from './driver-common.ts'
 import type {
   ContainerRuntimeDriver,
   EnsureWorkspaceRequest,
@@ -33,12 +33,13 @@ export interface OrchestratorServerHandle {
   close(): Promise<void>
 }
 
-function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+function sendJson(res: ServerResponse, status: number, payload: unknown, closeConnection = false): void {
   const body = Buffer.from(JSON.stringify(payload), 'utf8')
   res.writeHead(status, {
     'content-type': 'application/json',
     'content-length': String(body.byteLength),
     'cache-control': 'no-store',
+    ...(closeConnection ? { connection: 'close' } : {}),
   })
   res.end(body)
 }
@@ -55,16 +56,25 @@ function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   return new Promise((resolveBody, rejectBody) => {
     const chunks: Buffer[] = []
     let total = 0
+    let settled = false
+    const finishReject = (err: Error): void => {
+      if (settled) return
+      settled = true
+      rejectBody(err)
+    }
     req.on('data', (chunk: Buffer) => {
+      if (settled) return
       total += chunk.byteLength
       if (total > MAX_JSON_BODY_BYTES) {
-        req.destroy()
-        rejectBody(new Error('payload_too_large'))
+        req.pause()
+        finishReject(new Error('payload_too_large'))
         return
       }
       chunks.push(chunk)
     })
     req.on('end', () => {
+      if (settled) return
+      settled = true
       const raw = Buffer.concat(chunks).toString('utf8').trim()
       if (raw === '') {
         resolveBody({})
@@ -81,7 +91,12 @@ function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
         rejectBody(new Error('invalid_json'))
       }
     })
-    req.on('error', rejectBody)
+    req.once('close', () => {
+      if (!settled && !req.complete) {
+        finishReject(new Error('client_closed'))
+      }
+    })
+    req.on('error', (err) => finishReject(err))
   })
 }
 
@@ -96,8 +111,32 @@ export function createOrchestratorServer(
     throw new Error('allowedImages must contain at least one permitted workspace image')
   }
   const allowedImageSet = new Set(config.allowedImages)
-  const inFlightEnsure = new Map<string, Promise<WorkspaceRuntimeStatus>>()
+  const allowedRuntimeClassSet = config.allowedRuntimeClasses !== undefined
+    ? new Set(config.allowedRuntimeClasses.map((s) => s.trim()).filter(Boolean))
+    : undefined
+  interface InFlightEnsureEntry {
+    readonly specKey: string
+    readonly promise: Promise<WorkspaceRuntimeStatus>
+    readonly abortController: AbortController
+    waiters: number
+  }
+  const inFlightEnsure = new Map<string, InFlightEnsureEntry>()
   const reservedWorkspaces = new Set<string>()
+  const buildEnsureSpecKey = (req: EnsureWorkspaceRequest): string => JSON.stringify({
+    image: req.image,
+    cpus: req.cpus,
+    memoryLimitBytes: req.memoryLimitBytes,
+    diskQuotaBytes: req.diskQuotaBytes,
+    pidsLimit: req.pidsLimit,
+    enableVnc: req.enableVnc === true,
+    vncPort: req.enableVnc === true ? (req.vncPort ?? 6080) : null,
+    shmSizeBytes: req.shmSizeBytes ?? null,
+    runtimeClass: req.runtimeClass ?? config.containerRuntime,
+    volumeRef: req.volumeRef,
+    publicUrl: req.publicUrl,
+    trustedHost: req.trustedHost,
+    env: Object.entries(req.env ?? {}).sort(([a], [b]) => a.localeCompare(b)),
+  })
   let admissionChain: Promise<unknown> = Promise.resolve()
   const serializeAdmission = <T>(work: () => Promise<T>): Promise<T> => {
     const next = admissionChain.catch(() => undefined).then(work)
@@ -172,6 +211,20 @@ export function createOrchestratorServer(
     const shmSizeBytes = typeof body['shmSizeBytes'] === 'number' && Number.isSafeInteger(body['shmSizeBytes'])
       ? Math.max(64 * 1024 * 1024, Math.min(2 * 1024 * 1024 * 1024, body['shmSizeBytes']))
       : undefined
+    let runtimeClass: string | undefined
+    if (body['runtimeClass'] !== undefined) {
+      if (typeof body['runtimeClass'] !== 'string') {
+        throw Object.assign(new Error('runtime_class_not_allowed'), { status: 403 })
+      }
+      const trimmedRuntimeClass = body['runtimeClass'].trim()
+      if (!RUNTIME_CLASS_RE.test(trimmedRuntimeClass)) {
+        throw Object.assign(new Error('runtime_class_not_allowed'), { status: 403 })
+      }
+      if (allowedRuntimeClassSet !== undefined && !allowedRuntimeClassSet.has(trimmedRuntimeClass)) {
+        throw Object.assign(new Error('runtime_class_not_allowed'), { status: 403 })
+      }
+      runtimeClass = trimmedRuntimeClass
+    }
     return {
       tenantId,
       userId,
@@ -184,6 +237,7 @@ export function createOrchestratorServer(
       pidsLimit,
       ...(enableVnc ? { enableVnc: true, vncPort } : {}),
       ...(shmSizeBytes !== undefined ? { shmSizeBytes } : {}),
+      ...(runtimeClass !== undefined ? { runtimeClass } : {}),
       publicUrl,
       trustedHost,
       ...(env !== undefined ? { env } : {}),
@@ -222,40 +276,80 @@ export function createOrchestratorServer(
         const workspaceId = safeDecodeSegment(ensureMatch[1] ?? '')
         const body = await readJsonBody(req)
         const validated = validateEnsurePayload(workspaceId, body)
-        const abortController = new AbortController()
-        res.once('close', () => {
-          if (!res.writableEnded) abortController.abort()
-        })
+        const specKey = buildEnsureSpecKey(validated)
 
-        let task = inFlightEnsure.get(workspaceId)
-        if (task === undefined) {
-          task = (async () => {
-            await serializeAdmission(async () => {
-              const current = await driver.status(workspaceId)
-              if (current === null || current.status !== 'running') {
-                const all = await driver.list()
-                const activeSet = new Set<string>()
-                for (const item of all) {
-                  if (item.status === 'running' && item.workspaceId !== workspaceId) activeSet.add(item.workspaceId)
-                }
-                for (const reservedId of reservedWorkspaces) {
-                  if (reservedId !== workspaceId) activeSet.add(reservedId)
-                }
-                if (activeSet.size >= config.maxActiveContainers) {
-                  throw Object.assign(new Error('workspace_capacity_exceeded'), { status: 503 })
-                }
-                reservedWorkspaces.add(workspaceId)
-              }
-            })
-            return driver.ensure(validated, abortController.signal)
-          })().finally(() => {
-            reservedWorkspaces.delete(workspaceId)
-            if (inFlightEnsure.get(workspaceId) === task) inFlightEnsure.delete(workspaceId)
-          })
-          inFlightEnsure.set(workspaceId, task)
+        // Wait if an in-flight ensure for a DIFFERENT spec is currently running so spec changes apply in order.
+        while (true) {
+          const existing = inFlightEnsure.get(workspaceId)
+          if (existing === undefined || existing.specKey === specKey) break
+          if (res.destroyed) return
+          await existing.promise.catch(() => undefined)
         }
-        const result = await task
-        sendJson(res, 200, result)
+
+        let entry = inFlightEnsure.get(workspaceId)
+        if (entry === undefined || entry.specKey !== specKey) {
+          const abortController = new AbortController()
+          const createdEntry: InFlightEnsureEntry = {
+            specKey,
+            abortController,
+            waiters: 0,
+            promise: (async () => {
+              await serializeAdmission(async () => {
+                const current = await driver.status(workspaceId)
+                if (current === null || current.status !== 'running') {
+                  const all = await driver.list()
+                  const activeSet = new Set<string>()
+                  for (const item of all) {
+                    if (item.status === 'running' && item.workspaceId !== workspaceId) activeSet.add(item.workspaceId)
+                  }
+                  for (const reservedId of reservedWorkspaces) {
+                    if (reservedId !== workspaceId) activeSet.add(reservedId)
+                  }
+                  if (activeSet.size >= config.maxActiveContainers) {
+                    throw Object.assign(new Error('workspace_capacity_exceeded'), { status: 503 })
+                  }
+                }
+                // Always reserve the workspace slot even for in-place replacement of a running container,
+                // preventing another wake from stealing the slot during stop-old / start-new gap.
+                reservedWorkspaces.add(workspaceId)
+              })
+              return driver.ensure(validated, abortController.signal)
+            })().finally(() => {
+              reservedWorkspaces.delete(workspaceId)
+              if (inFlightEnsure.get(workspaceId) === createdEntry) inFlightEnsure.delete(workspaceId)
+            }),
+          }
+          inFlightEnsure.set(workspaceId, createdEntry)
+          entry = createdEntry
+        }
+
+        const activeEntry = entry
+        activeEntry.waiters += 1
+        let waiterReleased = false
+        const releaseWaiter = (clientClosedEarly: boolean): void => {
+          if (waiterReleased) return
+          waiterReleased = true
+          activeEntry.waiters = Math.max(0, activeEntry.waiters - 1)
+          if (clientClosedEarly && activeEntry.waiters === 0) {
+            activeEntry.abortController.abort()
+          }
+        }
+        const onResClose = (): void => {
+          if (!res.writableEnded) releaseWaiter(true)
+        }
+        res.once('close', onResClose)
+        try {
+          const result = await activeEntry.promise
+          res.removeListener('close', onResClose)
+          releaseWaiter(false)
+          if (!res.destroyed && !res.writableEnded) {
+            sendJson(res, 200, result)
+          }
+        } catch (err) {
+          res.removeListener('close', onResClose)
+          releaseWaiter(false)
+          throw err
+        }
         return
       }
 
@@ -309,7 +403,7 @@ export function createOrchestratorServer(
         : (err instanceof Error && err.message === 'payload_too_large' ? 413 : err instanceof Error && err.message === 'invalid_json' ? 400 : 500)
       const message = err instanceof Error ? err.message : String(err)
       if (!res.headersSent) {
-        sendJson(res, status, { error: message })
+        sendJson(res, status, { error: message }, status === 413)
       } else {
         res.end()
       }

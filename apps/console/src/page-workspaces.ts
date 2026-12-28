@@ -1,7 +1,7 @@
 import { api, errorMessage, workspaceStatusMeta } from './api.ts'
 import { t, tf } from './i18n.ts'
 import {
-  badge, busy, button, callout, confirmAction, copyButton, empty, field, h, openDialog, pageHead, panel, pill, readOnlyBanner, segmentedControl, select, setFieldError, table, timestamp, toast,
+  badge, busy, button, callout, confirmAction, copyButton, empty, field, h, openDialog, pageHead, panel, pill, readOnlyBanner, segmentedControl, select, setFieldError, switchControl, table, timestamp, toast,
 } from './ui.ts'
 import type { ConsoleContext, ConsoleUserRecord, WebWorkspaceConsoleRecord, WebWorkspaceListResponse, WebWorkspaceStatus } from './types.ts'
 
@@ -39,7 +39,9 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   const orchestratorConfigured = resp.orchestratorConfigured === true
   const virtualDesktopConfigured = resp.virtualDesktopConfigured === true
   const diskQuotaAdvisory = orchestratorConfigured && resp.diskQuotaEnforced === false
+  const tierSummary = resp.tierSummary
   const deletingIds = new Set<string>()
+  const togglingLockIds = new Set<string>()
   const activeHumanUsers = users.filter((u) => u.status === 'active')
 
   const setFilter = (next: 'all' | WebWorkspaceStatus): void => {
@@ -121,6 +123,28 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         ],
       }),
     })
+  }
+
+  const toggleWorkspaceLock = async (
+    row: WebWorkspaceConsoleRecord,
+    nextLocked: boolean,
+    swEl: HTMLButtonElement,
+    setVisual: (val: boolean) => void,
+  ): Promise<void> => {
+    if (togglingLockIds.has(row.id)) return
+    togglingLockIds.add(row.id)
+    swEl.disabled = true
+    try {
+      await api('PATCH', `/admin/api/workspaces/${encodeURIComponent(row.id)}`, { kindLockedByAdmin: nextLocked })
+      setVisual(nextLocked)
+      toast(nextLocked ? t('已锁定该工作区档位') : t('已解除该工作区档位锁定'))
+      void ctx.refresh().catch(() => undefined)
+    } catch (err) {
+      toast(errorMessage(err), 'bad')
+    } finally {
+      swEl.disabled = false
+      togglingLockIds.delete(row.id)
+    }
   }
 
   const switchWorkspaceKind = async (row: WebWorkspaceConsoleRecord, btn: HTMLButtonElement): Promise<void> => {
@@ -216,6 +240,8 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           return h('div', { class: 'title-line' },
             badge(meta.label, meta.tone),
             badge(row.workspaceKind === 'virtual_desktop' ? t('虚拟桌面') : t('Web 工作区'), 'plain'),
+            row.pendingWorkspaceKind === 'virtual_desktop' ? badge(t('升档中'), 'warn') : null,
+            row.kindLockedByAdmin === true ? badge(t('档位已锁定'), 'warn') : null,
             row.vncAvailable === true ? badge('noVNC', 'ok') : null)
         },
       },
@@ -248,7 +274,19 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         label: t('操作'),
         className: 'right',
         cell: (row) => {
-          const actions: Array<HTMLButtonElement> = []
+          const actions: Array<HTMLElement> = []
+          if (canSystem) {
+            const memberLabel = row.userName || row.userEmail || row.userId
+            actions.push(h('div', { class: 'title-line' },
+              h('span', { class: 'cell-sub' }, t('锁定档位')),
+              switchControl({
+                checked: row.kindLockedByAdmin === true,
+                label: tf('锁定 {name} 档位', { name: memberLabel }),
+                onchange: (checked, ev, setVisual) => {
+                  void toggleWorkspaceLock(row, checked, ev.currentTarget as HTMLButtonElement, setVisual)
+                },
+              })))
+          }
           if (canSystem && row.status !== 'running' && row.status !== 'starting') {
             actions.push(button(t('唤醒'), {
               kind: 'small',
@@ -300,6 +338,22 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       ? readOnlyBanner(t('安全保密管理员可查看工作区并在应急处置时强制休眠；唤醒与删除需由系统管理员操作'))
       : null)
 
+  const tierKpis = tierSummary !== undefined
+    ? h('div', { class: 'kpis' },
+      h('div', { class: 'kpi' },
+        h('div', { class: 'kpi-label' }, t('Web 工作区活跃')),
+        h('div', { class: 'kpi-value num' }, String(tierSummary.webActive))),
+      h('div', { class: 'kpi' },
+        h('div', { class: 'kpi-label' }, t('虚拟桌面活跃 / 上限')),
+        h('div', { class: 'kpi-value num' }, `${String(tierSummary.virtualDesktopActive)} / ${String(tierSummary.virtualDesktopMaxActive)}`)),
+      h('div', { class: 'kpi' },
+        h('div', { class: 'kpi-label' }, t('总活跃 / 上限')),
+        h('div', { class: 'kpi-value num' }, `${String(tierSummary.totalActive)} / ${String(tierSummary.totalMaxActive)}`)),
+      h('div', { class: 'kpi' },
+        h('div', { class: 'kpi-label' }, t('GUI 闲置降档阈值')),
+        h('div', { class: 'kpi-value num' }, tf('{n} 分钟', { n: resp.vdIdleDemoteMinutes ?? 15 }))))
+    : null
+
   ctx.render([{ label: t('托管工作区') }], [
     pageHead({
       title: t('托管工作区'),
@@ -307,6 +361,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         ? [button(t('创建工作区'), { kind: 'primary', iconName: 'plus', onclick: openProvisionDialog })]
         : [],
     }),
+    tierKpis,
     !orchestratorConfigured
       ? callout('warn', t('尚未连接独立容器编排服务（DSMATRIX_ORCHESTRATOR_URL），工作区自动唤醒与休眠编排暂不可用'))
       : null,

@@ -194,7 +194,10 @@ export async function bootstrapManagedWorkspaceSession(options: ManagedBootstrap
 
   const bootRes = await doFetch(baseUrl + API.webWorkspaceBootstrap, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: {
+      'content-type': 'application/json',
+      [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
+    },
     body: JSON.stringify({
       workspaceId: options.workspaceId,
       bootstrapToken: options.bootstrapToken,
@@ -242,7 +245,10 @@ export async function loginWithDeviceCode(options: DeviceCodeLoginOptions): Prom
 
   const startRes = await doFetch(baseUrl + API.deviceCode, {
     method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
+    },
     body: new URLSearchParams({ client_id: OAUTH_CLIENT_ID }).toString(),
     signal: combinedSignal(options.signal),
   })
@@ -267,7 +273,10 @@ export async function loginWithDeviceCode(options: DeviceCodeLoginOptions): Prom
     await abortableDelay(intervalMs, options.signal)
     const pollRes = await doFetch(baseUrl + API.token, {
       method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
+      },
       body: new URLSearchParams({
         grant_type: DEVICE_CODE_GRANT_TYPE,
         client_id: OAUTH_CLIENT_ID,
@@ -395,6 +404,7 @@ export class UserSessionClient {
     try {
       const res = await this.fetchImpl(this.state.serverUrl + API.enrollment, {
         method: 'GET',
+        headers: { [PROTOCOL_HEADER]: String(PROTOCOL_VERSION) },
         signal: AbortSignal.timeout(15_000),
       })
       if (!res.ok) return false
@@ -423,7 +433,10 @@ export class UserSessionClient {
     const task = (async (): Promise<string> => {
       const res = await this.fetchImpl(this.state.serverUrl + API.token, {
         method: 'POST',
-        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
+        },
         body: new URLSearchParams({
           grant_type: 'refresh_token',
           client_id: OAUTH_CLIENT_ID,
@@ -814,6 +827,87 @@ export class UserSessionClient {
 
   requestArtifactDownloadTicket(artifactId: string): Promise<{ ticket: string; url: string; expiresAt: string }> {
     return this.requestJson('POST', `${API.artifacts}/${encodeURIComponent(artifactId)}/download-ticket`, {})
+  }
+
+  getWorkspace(): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>('GET', API.workspace)
+  }
+
+  async escalateWorkspace(payload: Record<string, unknown>, signal?: AbortSignal): Promise<{ status: number; data: Record<string, unknown> }> {
+    return this.requestRawJson('POST', API.workspaceEscalate, payload, signal, 25_000)
+  }
+
+  async ackWorkspaceEscalation(payload: Record<string, unknown>, signal?: AbortSignal): Promise<{ status: number; data: Record<string, unknown> }> {
+    return this.requestRawJson('POST', API.workspaceEscalateAck, payload, signal, 10_000)
+  }
+
+  async reportWorkspaceGuiActivity(signal?: AbortSignal): Promise<void> {
+    await this.requestRawJson('POST', API.workspaceGuiActivity, {}, signal, 5_000).catch(() => undefined)
+  }
+
+  async browserProxy(
+    action: 'navigate' | 'interact' | 'screenshot' | 'close',
+    payload: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<{ status: number; data: Record<string, unknown> }> {
+    const pathMap = {
+      navigate: API.browserNavigate,
+      interact: API.browserInteract,
+      screenshot: API.browserScreenshot,
+      close: API.browserClose,
+    } as const
+    return this.requestRawJson('POST', pathMap[action], payload, signal, 45_000)
+  }
+
+  private async requestRawJson(
+    method: string,
+    path: string,
+    body: unknown,
+    signal?: AbortSignal,
+    timeoutMs = 20_000,
+  ): Promise<{ status: number; data: Record<string, unknown> }> {
+    const rawBody = body === undefined ? '' : JSON.stringify(body)
+    const pathname = new URL(path, 'http://localhost').pathname
+    const executeOnce = (token: string): Promise<Response> => {
+      const proof = createDeviceProof(this.privateKey, method, pathname, Date.now(), rawBody)
+      return this.fetchImpl(this.state.serverUrl + path, {
+        method,
+        headers: {
+          authorization: `Bearer ${token}`,
+          [DEVICE_ID_HEADER]: this.state.deviceId,
+          [DEVICE_PROOF_HEADER]: proof,
+          [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
+          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+        },
+        ...(body !== undefined ? { body: rawBody } : {}),
+        signal: combinedSignal(signal, timeoutMs),
+      })
+    }
+    let token = await this.ensureAccessToken()
+    let res = await executeOnce(token)
+    if (res.status === 401) {
+      await res.body?.cancel().catch(() => undefined)
+      if (this.accessToken === token) {
+        this.accessToken = undefined
+        this.accessExpiresAt = 0
+      }
+      token = await this.ensureAccessToken()
+      res = await executeOnce(token)
+    }
+    const text = await res.text()
+    let parsed: Record<string, unknown> = {}
+    if (text.trim() !== '') {
+      let raw: unknown
+      try {
+        raw = JSON.parse(text)
+      } catch (_nonJsonErr) {
+        // Non-JSON response returns empty object with status code.
+      }
+      if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+        parsed = raw as Record<string, unknown>
+      }
+    }
+    return { status: res.status, data: parsed }
   }
 
   private async requestJsonWithHeaders<T>(

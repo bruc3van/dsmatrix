@@ -4,6 +4,7 @@
  * Pure Node module: must never import `electron`.
  */
 
+import { DeviceKeyDecryptionError } from '../security/secret-codec.ts'
 import { SessionError, type ServerSession } from './server-session.ts'
 import { DEFAULT_OFFLINE_RETRY_BASE_MS, DEFAULT_OFFLINE_RETRY_MAX_MS } from './offline-policy.ts'
 
@@ -22,6 +23,7 @@ export function createWatchLoopRunner(deps: {
   readonly isOffline: () => boolean
   readonly hasUsableServerCache: (now?: number) => boolean
   readonly triggerMissingSession: () => Promise<void>
+  readonly onDeviceKeyDecryptionError?: (error: DeviceKeyDecryptionError) => Promise<void>
   readonly onBackOnline: () => void
   readonly onWentOffline: (error: unknown) => void
   readonly onChecked: (at: number) => void
@@ -114,6 +116,10 @@ export function createWatchLoopRunner(deps: {
           }
         } catch (error) {
           if (isDone() || (error instanceof SessionError && error.kind === 'cancelled')) return
+          if (error instanceof DeviceKeyDecryptionError && deps.onDeviceKeyDecryptionError !== undefined) {
+            await deps.onDeviceKeyDecryptionError(error)
+            return
+          }
           failures += 1
           fastReturns = 0
           const clockSkewNow = error instanceof SessionError && error.code === 'clock_skew' && error.serverTime !== undefined

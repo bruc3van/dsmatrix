@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, rmSync } from 'node:fs'
+import { request as httpRequest } from 'node:http'
 import { join } from 'node:path'
 import type { Session } from 'electron'
 import { dump, load } from 'js-yaml'
@@ -15,9 +16,21 @@ export const DEFAULT_PNPM_FETCH_TIMEOUT_MS = '30000'
 export const DEFAULT_PNPM_FETCH_RETRIES = '1'
 
 const LOOPBACK_NO_PROXY = ['localhost', '127.0.0.1', '::1', '[::1]'] as const
+const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1', '[::1]'])
 const PROXY_ENV_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'] as const
 const PROXY_ENV_LOWER = new Set(['http_proxy', 'https_proxy', 'all_proxy'])
 const NO_PROXY_LOWER = new Set(['no_proxy'])
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308])
+const NULL_BODY_STATUS_CODES = new Set([204, 205, 304])
+const DEFAULT_LOOPBACK_TIMEOUT_MS = 15_000
+const DEFAULT_LOOPBACK_RETRY_DELAYS_MS = [150, 350] as const
+const RETRYABLE_LOOPBACK_PATHS: ReadonlySet<string> = new Set([
+  '/api/settings/describe',
+  '/api/llm/listConfigurableProviders',
+  '/api/credentials/describe',
+  '/api/account/getState',
+  '/api/productAnalytics/enabled',
+])
 
 export function normalizeDesktopProxyMode(value: unknown): DesktopProxyMode {
   if (value === 'direct' || value === 'custom') return value
@@ -363,4 +376,270 @@ export function writeRuntimeNetworkOverlayPatch(clientHome: string, config: Reco
 
 export function removeRuntimeNetworkOverlayPatch(clientHome: string): void {
   rmSync(join(clientHome, 'desktop-runtime-network.patch.yml'), { force: true })
+}
+
+export function ensureLoopbackNoProxyEnv(env: NodeJS.ProcessEnv): void {
+  const nodeUseEnvProxy = readEnvCaseInsensitive(env, 'node_use_env_proxy')
+  const envProxyEnabled = nodeUseEnvProxy !== undefined
+    && nodeUseEnvProxy !== '0'
+    && nodeUseEnvProxy.toLowerCase() !== 'false'
+  const nodeOptions = readEnvCaseInsensitive(env, 'node_options') ?? ''
+  const hasProxyContext = hasExplicitEnvProxy(env)
+    || envProxyEnabled
+    || /(?:^|\s)--use-env-proxy(?:\s|=|$)/u.test(nodeOptions)
+  if (!hasProxyContext) return
+  const existingParts: string[] = []
+  for (const [key, value] of Object.entries(env)) {
+    if (NO_PROXY_LOWER.has(key.toLowerCase()) && value !== undefined && value.trim() !== '') {
+      existingParts.push(value.trim())
+    }
+  }
+  const nextNoProxy = mergeNoProxy(existingParts.join(','))
+  for (const key of Object.keys(env)) {
+    if (NO_PROXY_LOWER.has(key.toLowerCase()) && key !== 'NO_PROXY' && key !== 'no_proxy') {
+      Reflect.deleteProperty(env, key)
+    }
+  }
+  env['NO_PROXY'] = nextNoProxy
+  env['no_proxy'] = nextNoProxy
+}
+
+function normalizeLoopbackRequestHeaders(raw: RequestInit['headers']): Record<string, string | string[]> {
+  const out: Record<string, string | string[]> = {}
+  if (raw === undefined) return out
+  const appendHeader = (name: string, value: string): void => {
+    const key = name.toLowerCase()
+    const existing = out[key]
+    if (existing === undefined) {
+      out[key] = value
+    } else if (Array.isArray(existing)) {
+      existing.push(value)
+    } else {
+      out[key] = [existing, value]
+    }
+  }
+  if (raw instanceof Headers) {
+    raw.forEach((value, name) => { appendHeader(name, value) })
+    return out
+  }
+  if (Array.isArray(raw)) {
+    for (const [name, value] of raw) {
+      appendHeader(name, value)
+    }
+    return out
+  }
+  for (const [name, value] of Object.entries(raw)) {
+    if (value !== undefined) appendHeader(name, value)
+  }
+  return out
+}
+
+function encodeLoopbackBody(body: RequestInit['body']): Buffer | undefined {
+  if (body === undefined || body === null) return undefined
+  if (typeof body === 'string') return Buffer.from(body, 'utf8')
+  if (Buffer.isBuffer(body)) return body
+  if (body instanceof ArrayBuffer) return Buffer.from(body)
+  if (ArrayBuffer.isView(body)) return Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+  if (body instanceof URLSearchParams) return Buffer.from(body.toString(), 'utf8')
+  return undefined
+}
+
+function abortReasonOf(signal: AbortSignal): Error {
+  const reason: unknown = signal.reason
+  if (reason instanceof Error) return reason
+  const err = new Error(typeof reason === 'string' && reason !== '' ? reason : 'The operation was aborted')
+  err.name = 'AbortError'
+  return err
+}
+
+function isAbortError(error: unknown, signal?: AbortSignal | null): boolean {
+  if (signal?.aborted === true) return true
+  if (!(error instanceof Error)) return false
+  return error.name === 'AbortError' || (error as NodeJS.ErrnoException).code === 'ABORT_ERR'
+}
+
+class LoopbackRedirectError extends TypeError {
+  constructor() {
+    super('unexpected redirect')
+  }
+}
+
+function formatLoopbackTransportDetail(error: unknown): string {
+  if (!(error instanceof Error)) return String(error)
+  const code = (error as NodeJS.ErrnoException).code
+  const msg = error.message || error.name
+  if (typeof code === 'string' && code !== '' && !msg.includes(code)) {
+    return `${code}: ${msg}`
+  }
+  return msg
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal | null): Promise<void> {
+  if (ms <= 0) {
+    if (signal?.aborted === true) return Promise.reject(abortReasonOf(signal))
+    return Promise.resolve()
+  }
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted === true) {
+      reject(abortReasonOf(signal))
+      return
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(abortReasonOf(signal as AbortSignal))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    timer.unref?.()
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function performDirectLoopbackRequest(parsed: URL, timeoutMs: number, init?: RequestInit): Promise<Response> {
+  const signal = init?.signal
+  if (signal?.aborted === true) {
+    return Promise.reject(abortReasonOf(signal))
+  }
+  const method = (init?.method ?? 'GET').toUpperCase()
+  const headers = normalizeLoopbackRequestHeaders(init?.headers)
+  const body = encodeLoopbackBody(init?.body)
+  if (body !== undefined && headers['content-length'] === undefined && headers['transfer-encoding'] === undefined) {
+    headers['content-length'] = String(body.byteLength)
+  }
+  const hostname = parsed.hostname.replace(/^\[|\]$/gu, '')
+  const port = parsed.port === '' ? 80 : Number(parsed.port)
+
+  return new Promise<Response>((resolve, reject) => {
+    let settled = false
+    const settleResolve = (value: Response): void => {
+      if (settled) return
+      settled = true
+      resolve(value)
+    }
+    const settleReject = (error: unknown): void => {
+      if (settled) return
+      settled = true
+      reject(error)
+    }
+
+    const req = httpRequest({
+      protocol: 'http:',
+      hostname,
+      port,
+      path: parsed.pathname + parsed.search,
+      method,
+      headers,
+      agent: false,
+      timeout: timeoutMs,
+      ...(signal !== undefined && signal !== null ? { signal } : {}),
+    }, (res) => {
+      const status = res.statusCode ?? 500
+      if (init?.redirect === 'error' && REDIRECT_STATUS_CODES.has(status)) {
+        req.destroy()
+        settleReject(new LoopbackRedirectError())
+        return
+      }
+      const chunks: Buffer[] = []
+      res.on('data', (chunk: Buffer | string) => {
+        chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk)
+      })
+      res.on('error', (error) => {
+        settleReject(signal?.aborted === true ? abortReasonOf(signal) : error)
+      })
+      res.on('close', () => {
+        if (!settled) {
+          settleReject(
+            signal?.aborted === true
+              ? abortReasonOf(signal)
+              : Object.assign(new Error('response stream closed prematurely'), { code: 'ECONNRESET' }),
+          )
+        }
+      })
+      res.on('end', () => {
+        try {
+          const responseHeaders = new Headers()
+          for (const [key, value] of Object.entries(res.headers)) {
+            if (value === undefined) continue
+            if (Array.isArray(value)) {
+              for (const item of value) responseHeaders.append(key, item)
+            } else {
+              responseHeaders.append(key, value)
+            }
+          }
+          const payload = NULL_BODY_STATUS_CODES.has(status) ? null : Buffer.concat(chunks)
+          settleResolve(new Response(payload, {
+            status,
+            statusText: res.statusMessage ?? '',
+            headers: responseHeaders,
+          }))
+        } catch (error) {
+          settleReject(error)
+        }
+      })
+    })
+
+    req.on('timeout', () => {
+      req.destroy(Object.assign(new Error(`local host request timed out after ${String(timeoutMs)}ms`), { code: 'ETIMEDOUT' }))
+    })
+
+    req.on('error', (error) => {
+      settleReject(signal?.aborted === true ? abortReasonOf(signal) : error)
+    })
+
+    if (body !== undefined) {
+      req.end(body)
+    } else {
+      req.end()
+    }
+  })
+}
+
+export function createDirectLoopbackFetch(options?: {
+  readonly retryDelaysMs?: readonly number[]
+  readonly timeoutMs?: number
+  readonly fallbackFetch?: typeof fetch
+}): (input: string, init?: RequestInit) => Promise<Response> {
+  const retryDelays = options?.retryDelaysMs ?? DEFAULT_LOOPBACK_RETRY_DELAYS_MS
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_LOOPBACK_TIMEOUT_MS
+  const fallbackFetch = options?.fallbackFetch ?? fetch
+
+  return async (input: string, init?: RequestInit): Promise<Response> => {
+    let parsed: URL
+    try {
+      parsed = new URL(input)
+    } catch {
+      return await fallbackFetch(input, init)
+    }
+    if (parsed.protocol !== 'http:' || !LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase())) {
+      return await fallbackFetch(input, init)
+    }
+    if (init?.body !== undefined && init.body !== null && encodeLoopbackBody(init.body) === undefined) {
+      return await fallbackFetch(input, init)
+    }
+
+    const canRetry = RETRYABLE_LOOPBACK_PATHS.has(parsed.pathname)
+    const maxAttempts = canRetry ? 1 + retryDelays.length : 1
+    let lastError: unknown
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        return await performDirectLoopbackRequest(parsed, timeoutMs, init)
+      } catch (error) {
+        if (error instanceof LoopbackRedirectError || isAbortError(error, init?.signal)) {
+          throw error
+        }
+        lastError = error
+        const delayMs = retryDelays[attempt]
+        if (attempt + 1 < maxAttempts && delayMs !== undefined) {
+          await sleepWithAbort(delayMs, init?.signal)
+          continue
+        }
+      }
+    }
+
+    const detail = formatLoopbackTransportDetail(lastError)
+    throw new Error(`local host request failed (${parsed.pathname}): ${detail}`, { cause: lastError })
+  }
 }

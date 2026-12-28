@@ -10,6 +10,7 @@
     "start": "node src/main.ts"
   },
   "dependencies": {
+    "@dsmatrix/browser-pool": "workspace:*",
     "@dsmatrix/orchestrator": "workspace:*",
     "@dsmatrix/protocol": "workspace:*",
     "@dsmatrix/security-policy": "workspace:*",

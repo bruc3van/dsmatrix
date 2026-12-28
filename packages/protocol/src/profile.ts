@@ -13,10 +13,14 @@
  */
 
 import {
+  WEB_WORKSPACE_KINDS, WORKSPACE_CAPABILITY_POLICY_MODES,
+  type ProfileWorkspacePolicySpec, type WebWorkspaceKind, type WorkspaceCapabilityPolicyMode,
+} from './automation.ts'
+import {
   DESIRED_STATE_SCHEMA, DESIRED_STATE_VERSION, KB_SPACE_ID, MCP_NAME, PROTOCOL_SECURITY_PROFILES, SKILL_NAME,
   validateDesiredState, type DesiredState, type ProtocolMcpToolRef, type ProtocolSecurityProfileTier,
 } from './desired-state.ts'
-import { array, asResult, fail, string, type Result } from './validation.ts'
+import { array, asResult, fail, integer, onlyKeys, optionalBoolean, record, string, stringArray, type Result } from './validation.ts'
 
 export interface KnowledgeLibraryRef {
   spaceId: string
@@ -76,6 +80,8 @@ export type ProfileSpec = Pick<DesiredState, 'models' | 'plugins' | 'skills' | '
   knowledgeLibrary?: KnowledgeLibraryEntry[]
   /** Optional reference to a tenant security profile preset (strictest wins on merge). */
   securityProfile?: ProtocolSecurityProfileTier
+  /** Hosted workspace tier governance and browser pool policy (three-state authored layer). */
+  workspace?: ProfileWorkspacePolicySpec
 }
 
 const PROFILE_KEYS = ['models', 'plugins', 'skills', 'mcp', 'mcpPolicy', 'tools', 'updates', 'offline', 'agentRuntime', 'cua', 'schedule'] as const
@@ -86,10 +92,72 @@ const SECURITY_PROFILE_RANK: Record<ProtocolSecurityProfileTier, number> = {
   strict: 3,
 }
 
+const WORKSPACE_CAPABILITY_RANK: Record<WorkspaceCapabilityPolicyMode, number> = {
+  enabled: 1,
+  disabled: 2,
+}
+
+function parseProfileWorkspacePolicy(value: unknown, path: string): ProfileWorkspacePolicySpec {
+  const raw = record(value, path)
+  onlyKeys(raw, path, ['cloudExecutionEnabled', 'defaultKind', 'allowedKinds', 'autoEscalateMode', 'browserPoolMode', 'vdIdleDemoteMinutes'])
+  const out: ProfileWorkspacePolicySpec = {}
+  const cloudExecutionEnabled = optionalBoolean(raw['cloudExecutionEnabled'], path + '.cloudExecutionEnabled')
+  if (cloudExecutionEnabled !== undefined) out.cloudExecutionEnabled = cloudExecutionEnabled
+  if (raw['defaultKind'] !== undefined) {
+    const dk = string(raw['defaultKind'], path + '.defaultKind')
+    if (!(WEB_WORKSPACE_KINDS as readonly string[]).includes(dk)) {
+      fail(path + '.defaultKind', 'must be one of ' + WEB_WORKSPACE_KINDS.join(', '))
+    }
+    out.defaultKind = dk as WebWorkspaceKind
+  }
+  if (raw['allowedKinds'] !== undefined) {
+    const rawKinds = stringArray(raw['allowedKinds'], path + '.allowedKinds', { max: 32 })
+    if (rawKinds.length === 0) fail(path + '.allowedKinds', 'must not be empty')
+    const kinds: WebWorkspaceKind[] = []
+    for (let i = 0; i < rawKinds.length; i += 1) {
+      const k = rawKinds[i]
+      if (k === undefined || !(WEB_WORKSPACE_KINDS as readonly string[]).includes(k)) {
+        fail(path + '.allowedKinds[' + String(i) + ']', 'must be one of ' + WEB_WORKSPACE_KINDS.join(', '))
+      }
+      kinds.push(k as WebWorkspaceKind)
+    }
+    out.allowedKinds = kinds
+  }
+  if (raw['autoEscalateMode'] !== undefined) {
+    const mode = string(raw['autoEscalateMode'], path + '.autoEscalateMode')
+    if (!(WORKSPACE_CAPABILITY_POLICY_MODES as readonly string[]).includes(mode)) {
+      fail(path + '.autoEscalateMode', 'must be one of ' + WORKSPACE_CAPABILITY_POLICY_MODES.join(', '))
+    }
+    out.autoEscalateMode = mode as WorkspaceCapabilityPolicyMode
+  }
+  if (raw['browserPoolMode'] !== undefined) {
+    const mode = string(raw['browserPoolMode'], path + '.browserPoolMode')
+    if (!(WORKSPACE_CAPABILITY_POLICY_MODES as readonly string[]).includes(mode)) {
+      fail(path + '.browserPoolMode', 'must be one of ' + WORKSPACE_CAPABILITY_POLICY_MODES.join(', '))
+    }
+    out.browserPoolMode = mode as WorkspaceCapabilityPolicyMode
+  }
+  if (raw['vdIdleDemoteMinutes'] !== undefined) {
+    out.vdIdleDemoteMinutes = integer(raw['vdIdleDemoteMinutes'], path + '.vdIdleDemoteMinutes', 5, 1440)
+  }
+  if (out.allowedKinds !== undefined) {
+    if (!out.allowedKinds.includes('web')) {
+      fail(path + '.allowedKinds', 'must include baseline kind "web"')
+    }
+    if (out.defaultKind !== undefined && !out.allowedKinds.includes(out.defaultKind)) {
+      fail(path + '.defaultKind', `conflicts with allowedKinds excluding ${out.defaultKind}`)
+    }
+    if (!out.allowedKinds.includes('virtual_desktop') && out.autoEscalateMode === 'enabled') {
+      fail(path + '.autoEscalateMode', 'conflicts with allowedKinds excluding virtual_desktop')
+    }
+  }
+  return out
+}
+
 /** Validate an authored profile with the desired-state rules for the same fields. */
 export function validateProfileSpec(value: unknown): Result<ProfileSpec> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return { ok: false, path: '$', reason: 'must be an object' }
-  const { mcpLibrary, skillLibrary, knowledgeLibrary, securityProfile, ...settings } = value as Record<string, unknown>
+  const { mcpLibrary, skillLibrary, knowledgeLibrary, securityProfile, workspace, ...settings } = value as Record<string, unknown>
   for (const key of Object.keys(settings)) {
     if (!(PROFILE_KEYS as readonly string[]).includes(key)) return { ok: false, path: '$.' + key, reason: 'is not a profile field' }
   }
@@ -150,6 +218,13 @@ export function validateProfileSpec(value: unknown): Result<ProfileSpec> {
       return { ok: false, path: '$.securityProfile', reason: 'must be one of ' + PROTOCOL_SECURITY_PROFILES.join(', ') }
     }
     spec.securityProfile = securityProfile as ProtocolSecurityProfileTier
+  }
+  if (workspace !== undefined) {
+    const parsedWorkspace = asResult(() => parseProfileWorkspacePolicy(workspace, '$.workspace'))
+    if (!parsedWorkspace.ok) return parsedWorkspace
+    if (Object.keys(parsedWorkspace.value).length > 0) {
+      spec.workspace = parsedWorkspace.value
+    }
   }
   return { ok: true, value: spec }
 }
@@ -309,6 +384,49 @@ export function mergeProfiles(layers: readonly ProfileSpec[]): ProfileSpec {
         merged.schedule = { personalEnabled: false }
       } else if (merged.schedule === undefined && layer.schedule.personalEnabled !== undefined) {
         merged.schedule = { personalEnabled: layer.schedule.personalEnabled }
+      }
+    }
+    if (layer.workspace !== undefined) {
+      const prev = merged.workspace
+      const next: ProfileWorkspacePolicySpec = { ...prev }
+      if (layer.workspace.cloudExecutionEnabled === false || prev?.cloudExecutionEnabled === false) {
+        next.cloudExecutionEnabled = false
+      } else if (layer.workspace.cloudExecutionEnabled === true) {
+        next.cloudExecutionEnabled = true
+      }
+      if (layer.workspace.autoEscalateMode !== undefined) {
+        const prevRank = prev?.autoEscalateMode !== undefined ? WORKSPACE_CAPABILITY_RANK[prev.autoEscalateMode] : 0
+        const nextRank = WORKSPACE_CAPABILITY_RANK[layer.workspace.autoEscalateMode]
+        if (nextRank >= prevRank) next.autoEscalateMode = layer.workspace.autoEscalateMode
+      }
+      if (layer.workspace.browserPoolMode !== undefined) {
+        const prevRank = prev?.browserPoolMode !== undefined ? WORKSPACE_CAPABILITY_RANK[prev.browserPoolMode] : 0
+        const nextRank = WORKSPACE_CAPABILITY_RANK[layer.workspace.browserPoolMode]
+        if (nextRank >= prevRank) next.browserPoolMode = layer.workspace.browserPoolMode
+      }
+      if (layer.workspace.vdIdleDemoteMinutes !== undefined) {
+        next.vdIdleDemoteMinutes = prev?.vdIdleDemoteMinutes === undefined
+          ? layer.workspace.vdIdleDemoteMinutes
+          : Math.min(prev.vdIdleDemoteMinutes, layer.workspace.vdIdleDemoteMinutes)
+      }
+      if (layer.workspace.allowedKinds !== undefined) {
+        const base = prev?.allowedKinds ?? [...WEB_WORKSPACE_KINDS]
+        const layerSet = new Set(layer.workspace.allowedKinds)
+        const intersected = base.filter((k) => layerSet.has(k))
+        if (!intersected.includes('web')) intersected.unshift('web')
+        next.allowedKinds = intersected
+      }
+      if (layer.workspace.defaultKind !== undefined) {
+        next.defaultKind = layer.workspace.defaultKind
+      }
+      if (next.allowedKinds !== undefined && !next.allowedKinds.includes('virtual_desktop')) {
+        if (next.defaultKind === 'virtual_desktop') delete next.defaultKind
+        if (next.autoEscalateMode !== 'disabled') delete next.autoEscalateMode
+      }
+      if (Object.keys(next).length > 0) {
+        merged.workspace = next
+      } else {
+        delete merged.workspace
       }
     }
   }

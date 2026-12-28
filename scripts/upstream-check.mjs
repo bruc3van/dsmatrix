@@ -20,6 +20,7 @@ const REQUIRED_MAIN_HOOKS = [
   'aboutInfo',
   'filterApplicationMenu',
   'recoveryArgs',
+  'welcomeFetch',
   'onFatalError',
   'dispose',
   'currentDshHome',

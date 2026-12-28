@@ -436,6 +436,22 @@ const KNOWN_ERRORS: Record<string, string> = {
   forbidden: t('当前角色无权执行该操作'),
   virtual_desktop_image_not_configured: t('服务端尚未配置虚拟桌面镜像（DSMATRIX_VIRTUAL_DESKTOP_IMAGE）'),
   workspace_kind_invalid: t('工作区类型无效'),
+  invalid_workspace_kind: t('工作区类型无效'),
+  invalid_workspace_patch: t('请提供需要更新的工作区类型或锁定状态'),
+  invalid_workspace_lock: t('工作区锁定参数无效'),
+  cloud_execution_disabled: t('当前场景包策略已停用托管云端工作区执行'),
+  workspace_escalation_forbidden: t('当前策略禁止自动升档至虚拟桌面'),
+  workspace_kind_locked: t('该工作区档位已被管理员锁定，无法自动升档'),
+  workspace_already_escalating: t('工作区正在升档切换中，请稍候'),
+  workspace_already_virtual_desktop: t('该工作区当前已是虚拟桌面'),
+  workspace_escalation_limit_reached: t('单条任务链仅允许自动升档一次'),
+  workspace_busy: t('工作区存在运行中的任务、待审批请求或活跃接管会话，暂无法切换档位'),
+  workspace_tier_quota_exceeded: t('当前活跃虚拟桌面数量已达上限，请稍后重试'),
+  browser_pool_not_configured: t('服务端尚未配置独立池化浏览器服务'),
+  browser_pool_forbidden: t('当前策略禁止使用池化浏览器服务'),
+  browser_pool_quota_exceeded: t('池化浏览器并发会话数已达上限，请稍后重试'),
+  browser_session_forbidden: t('无权访问该浏览器会话或会话已过期'),
+  session_requires_enrolled_device: t('云端工作区尚未完成首次初始化，暂不支持挂载已有会话'),
 }
 
 const ALL_ERROR_DESCRIPTIONS: Record<string, string> = {
@@ -737,6 +753,15 @@ const ACTIONS: Record<string, string> = {
   'workspace.slept': t('休眠了托管工作区'),
   'workspace.slept_idle': t('因闲置休眠了托管工作区'),
   'workspace.removed': t('删除了托管工作区'),
+  'workspace.configured': t('调整了托管工作区档位'),
+  'workspace.lock_updated': t('更新了托管工作区档位锁定状态'),
+  'workspace.agent_escalated': t('Agent 申请升档至虚拟桌面'),
+  'workspace.escalated': t('托管工作区已完成原地升档'),
+  'workspace.escalation_failed': t('托管工作区原地升档失败'),
+  'workspace.demoted_idle': t('因 GUI 闲置自动降档回 Web 工作区'),
+  'browser_pool.navigate': t('通过池化浏览器访问网页'),
+  'browser_pool.blocked': t('池化浏览器拦截了受限出站目标'),
+  'browser_pool.dlp_blocked': t('池化浏览器触发云端防泄漏拦截'),
   'run.triggered': t('手动触发了定时任务运行'),
   'run.scheduled': t('调度器触发了定时任务运行'),
   'run.cancelled': t('取消了自动执行运行'),
@@ -783,6 +808,7 @@ export function runStatusMeta(status: string): { label: string; tone: string } {
     case 'failed': return { label: t('失败'), tone: 'bad' }
     case 'timed_out': return { label: t('超时'), tone: 'bad' }
     case 'cancelled': return { label: t('已取消'), tone: 'plain' }
+    case 'handed_off': return { label: t('已移交升档'), tone: 'plain' }
     case 'admin_disable_requested': return { label: t('待端侧停用'), tone: 'warn' }
     case 'admin_disabled': return { label: t('已远端停用'), tone: 'plain' }
     default: return { label: status, tone: 'plain' }
@@ -797,6 +823,7 @@ export function triggerKindLabel(kind: string): string {
     case 'im': return t('IM 触发')
     case 'webhook': return t('Webhook 触发')
     case 'retry': return t('重试触发')
+    case 'escalation_resume': return t('升档续跑')
     default: return kind
   }
 }

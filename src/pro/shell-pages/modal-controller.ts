@@ -215,6 +215,11 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
         deps.relaunchClient()
         return true
       }
+      if (action === 'quit') {
+        session.settle('quit')
+        if (!session.win.isDestroyed()) session.win.close()
+        return true
+      }
       if (action === 'diagnostics-or-switch') {
         const zh = deps.isChineseLocale()
         if (deps.enterprise.active() && deps.enterprise.personalOption()) {
@@ -418,7 +423,10 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
     try {
       if (disposed) return null
       const mainWindow = deps.getMainWindow()
-      const hasMainWindow = mainWindow !== undefined && !mainWindow.isDestroyed()
+      const hasVisibleMainWindow = mainWindow !== undefined
+        && !mainWindow.isDestroyed()
+        && mainWindow.isVisible()
+        && !mainWindow.isMinimized()
       if (activeSession && !activeSession.win.isDestroyed()) {
         if (options.replace === true) {
           const previous = activeSession
@@ -439,7 +447,7 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
           return 'busy'
         }
       }
-      if (!hasMainWindow) {
+      if (!hasVisibleMainWindow) {
         deps.acquireBootKeepAlive()
       }
       const useCustomProtocol = deps.hasBridgeContext()
@@ -481,7 +489,7 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
         }
         if (route === 'error') {
           const hasDetail = Boolean(deps.getActiveShellError().detail?.trim())
-          return { width: 520, height: hasDetail ? 460 : 340 }
+          return { width: 520, height: hasDetail ? 492 : 372 }
         }
         const hasEnterpriseError = Boolean(deps.getActiveShellEnterprise().error?.trim())
         return { width: 480, height: hasEnterpriseError ? 360 : 290 }
@@ -494,7 +502,7 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
           const { width, height } = computeContentSize()
           const windowPolicy = resolveShellModalWindowPolicy({
             route,
-            hasMainWindow,
+            hasMainWindow: hasVisibleMainWindow,
             mandatoryUpdate: route === 'update' && deps.updater.getState().mandatory === true,
           })
           win = new BrowserWindow({
@@ -510,7 +518,7 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
             title: deps.resolveBrandName(),
             backgroundColor: nativeTheme.shouldUseDarkColors ? '#151517' : '#ffffff',
             modal: windowPolicy.modal,
-            ...(windowPolicy.attachParent && mainWindow !== undefined ? { parent: mainWindow } : {}),
+            ...(windowPolicy.attachParent && hasVisibleMainWindow ? { parent: mainWindow } : {}),
             webPreferences: {
               preload: shellPreloadPath(deps.preloadImportMetaUrl),
               sandbox: true,

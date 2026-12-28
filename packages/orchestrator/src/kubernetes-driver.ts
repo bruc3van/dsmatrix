@@ -24,6 +24,7 @@ import {
   computeSpecHash,
   defaultWorkspaceVolumeRef,
   stripWorkspaceIdPrefix,
+  validateRuntimeClass,
   waitForEndpointReady,
 } from './driver-common.ts'
 import type {
@@ -41,6 +42,7 @@ export interface KubernetesDriverOptions {
   caFile?: string
   storageClassName?: string
   runtimeClassName?: string
+  allowedRuntimeClasses?: readonly string[]
   workspaceServiceAccount?: string
   containerRuntime?: ContainerRuntimeName
   containerPort?: number
@@ -195,6 +197,11 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
     : undefined
   const storageClassName = options.storageClassName?.trim() || undefined
   const runtimeClassName = options.runtimeClassName?.trim() || (containerRuntime === 'runsc' ? 'gvisor' : undefined)
+  const allowedRuntimeClassSet = new Set<string>(
+    options.allowedRuntimeClasses !== undefined
+      ? options.allowedRuntimeClasses.map((s) => s.trim()).filter(Boolean)
+      : (runtimeClassName !== undefined ? [runtimeClassName] : []),
+  )
   const workspaceServiceAccount = options.workspaceServiceAccount?.trim() || undefined
   const containerPort = options.containerPort ?? 3080
   const readyTimeoutMs = options.readyTimeoutMs ?? 60_000
@@ -206,7 +213,10 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
     return undefined
   }
 
-  const k8sRequest = (method: string, path: string, payload?: unknown): Promise<K8sResponse> => {
+  const k8sRequest = (method: string, path: string, payload?: unknown, signal?: AbortSignal): Promise<K8sResponse> => {
+    if (signal?.aborted === true) {
+      return Promise.reject(new Error(`Kubernetes API request aborted: ${method} ${path}`))
+    }
     const target = new URL(path, baseUrl)
     const body = payload === undefined ? undefined : JSON.stringify(payload)
     const token = readToken()
@@ -220,6 +230,19 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
     }
     const transport = target.protocol === 'https:' ? https : http
     return new Promise((resolveReq, rejectReq) => {
+      let settled = false
+      const finishResolve = (res: K8sResponse): void => {
+        if (settled) return
+        settled = true
+        signal?.removeEventListener('abort', onAbort)
+        resolveReq(res)
+      }
+      const finishReject = (err: unknown): void => {
+        if (settled) return
+        settled = true
+        signal?.removeEventListener('abort', onAbort)
+        rejectReq(err instanceof Error ? err : new Error(String(err)))
+      }
       const req = transport.request(
         {
           protocol: target.protocol,
@@ -233,15 +256,20 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
         (res) => {
           const chunks: Buffer[] = []
           res.on('data', (chunk: Buffer) => { chunks.push(chunk) })
+          res.on('error', finishReject)
           res.on('end', () => {
-            resolveReq({ status: res.statusCode ?? 500, body: Buffer.concat(chunks).toString('utf8') })
+            finishResolve({ status: res.statusCode ?? 500, body: Buffer.concat(chunks).toString('utf8') })
           })
         },
       )
+      const onAbort = (): void => {
+        req.destroy(new Error(`Kubernetes API request aborted: ${method} ${path}`))
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
       req.setTimeout(20_000, () => {
         req.destroy(new Error(`Kubernetes API request timed out: ${method} ${path}`))
       })
-      req.on('error', rejectReq)
+      req.on('error', finishReject)
       if (body !== undefined) req.write(body)
       req.end()
     })
@@ -300,10 +328,11 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
     const deadline = Date.now() + Math.min(readyTimeoutMs, 30_000)
     while (Date.now() < deadline) {
       if (signal?.aborted) throw new Error('workspace_delete_aborted')
-      const check = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(podName)}`)
+      const check = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(podName)}`, undefined, signal)
       if (check.status === 404) return
       await new Promise((r) => setTimeout(r, 250))
     }
+    throw new Error(`workspace_pod_delete_timeout:${podName}`)
   }
 
   const hasReadinessProbe = (pod: Record<string, unknown>): boolean => {
@@ -343,7 +372,13 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
     throw new Error(`workspace_pod_start_timeout:${podName}`)
   }
 
-  const buildPodManifest = (req: EnsureWorkspaceRequest, podName: string, pvcName: string, specHash: string) => {
+  const buildPodManifest = (
+    req: EnsureWorkspaceRequest,
+    podName: string,
+    pvcName: string,
+    specHash: string,
+    effectiveRuntimeClass: string | undefined,
+  ) => {
     const enableVnc = req.enableVnc === true
     const vncPort = req.vncPort ?? 6080
     const shmBytes = req.shmSizeBytes ?? 512 * 1024 * 1024
@@ -414,7 +449,7 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
         automountServiceAccountToken: false,
         restartPolicy: 'Never',
         ...(workspaceServiceAccount !== undefined ? { serviceAccountName: workspaceServiceAccount } : {}),
-        ...(runtimeClassName !== undefined ? { runtimeClassName } : {}),
+        ...(effectiveRuntimeClass !== undefined ? { runtimeClassName: effectiveRuntimeClass } : {}),
         securityContext: {
           runAsNonRoot: true,
           fsGroup: 1000,
@@ -468,9 +503,17 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
       if (!VOLUME_REF_RE.test(req.volumeRef)) {
         throw new Error(`Invalid volumeRef: ${req.volumeRef}`)
       }
+      const requestedRuntimeClass = validateRuntimeClass(req.runtimeClass, allowedRuntimeClassSet)
+      const effectiveRuntimeClass = requestedRuntimeClass ?? runtimeClassName
       const podName = k8sPodNameFor(req.workspaceId)
       const legacyPodName = legacyK8sPodNameFor(req.workspaceId)
-      const specHash = computeSpecHash(req, containerRuntime, `k8s:${namespace}:${runtimeClassName ?? 'default'}`)
+      const specHash = computeSpecHash(
+        req,
+        containerRuntime,
+        `k8s:${namespace}:${effectiveRuntimeClass ?? 'default'}`,
+        undefined,
+        effectiveRuntimeClass ?? 'default',
+      )
       const pvcName = await ensurePvc(req)
 
       let shouldCreate = false
@@ -502,7 +545,7 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
       }
 
       if (shouldCreate) {
-        const manifest = buildPodManifest(req, podName, pvcName, specHash)
+        const manifest = buildPodManifest(req, podName, pvcName, specHash, effectiveRuntimeClass)
         const createRes = await k8sRequest('POST', `${nsBase}/pods`, manifest)
         if (createRes.status !== 200 && createRes.status !== 201) {
           throw new Error(`Kubernetes Pod create failed (${String(createRes.status)}): ${createRes.body}`)

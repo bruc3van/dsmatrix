@@ -7,6 +7,19 @@ import { createHash } from 'node:crypto'
 import type { ContainerRuntimeName, EnsureWorkspaceRequest } from './types.ts'
 
 export const ALLOWED_RUNTIMES = new Set<ContainerRuntimeName>(['runc', 'runsc'])
+export const RUNTIME_CLASS_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/u
+
+export function validateRuntimeClass(
+  runtimeClass: string | undefined,
+  allowed: ReadonlySet<string>,
+): string | undefined {
+  if (runtimeClass === undefined) return undefined
+  const trimmed = runtimeClass.trim()
+  if (trimmed === '' || !RUNTIME_CLASS_RE.test(trimmed) || !allowed.has(trimmed)) {
+    throw Object.assign(new Error('runtime_class_not_allowed'), { status: 403 })
+  }
+  return trimmed
+}
 
 export const ALLOWED_ENV_KEYS = new Set([
   'DSMATRIX_SERVER_URL',
@@ -46,13 +59,18 @@ export function computeSpecHash(
   runtime: ContainerRuntimeName,
   isolationTarget: string,
   extra?: Record<string, unknown>,
+  effectiveRuntimeClass?: string,
 ): string {
   const sortedEnv = Object.entries(req.env ?? {})
     .filter(([k]) => ALLOWED_ENV_KEYS.has(k) && k !== 'DSMATRIX_WEB_BOOTSTRAP_TOKEN')
     .sort(([a], [b]) => a.localeCompare(b))
+  const normalizedRuntimeClass = effectiveRuntimeClass !== undefined
+    ? effectiveRuntimeClass
+    : (req.runtimeClass?.trim() || runtime)
   return createHash('sha256').update(JSON.stringify({
     image: req.image,
     runtime,
+    runtimeClass: normalizedRuntimeClass,
     isolationTarget,
     cpus: req.cpus,
     memoryLimitBytes: req.memoryLimitBytes,

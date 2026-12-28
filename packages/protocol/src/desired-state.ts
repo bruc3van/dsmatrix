@@ -14,6 +14,7 @@
  * @module @dsmatrix/protocol/desired-state
  */
 
+import { WEB_WORKSPACE_KINDS, type DesiredWorkspacePolicy, type WebWorkspaceKind } from './automation.ts'
 import { MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, MAX_SKILL_TOTAL_CHARS } from './skill-package.ts'
 import { logoToSafeImageUrl, validateSafeLogoSvg } from './svg-sanitize.ts'
 import {
@@ -401,6 +402,8 @@ export interface DesiredState {
   preferences?: DesiredPreferencesConfig
   /** Personal schedule enablement policy (protocol >= 16). */
   schedule?: DesiredSchedulePolicy
+  /** Hosted workspace tier governance and managed browser pool policy (protocol >= 18). */
+  workspace?: DesiredWorkspacePolicy
 }
 
 const PROVIDER_KEY = /^[a-z][a-z0-9-]{0,62}$/
@@ -1056,10 +1059,50 @@ function parsePreferences(value: unknown, path: string): DesiredPreferencesConfi
   return out
 }
 
+function parseWorkspacePolicy(value: unknown, path: string): DesiredWorkspacePolicy {
+  const raw = record(value, path)
+  onlyKeys(raw, path, ['cloudExecutionEnabled', 'defaultKind', 'allowedKinds', 'autoEscalate', 'browserPoolEnabled', 'vdIdleDemoteMinutes'])
+  const cloudExecutionEnabled = boolean(raw['cloudExecutionEnabled'], path + '.cloudExecutionEnabled')
+  const rawDefaultKind = string(raw['defaultKind'], path + '.defaultKind')
+  if (!(WEB_WORKSPACE_KINDS as readonly string[]).includes(rawDefaultKind)) {
+    fail(path + '.defaultKind', 'must be one of ' + WEB_WORKSPACE_KINDS.join(', '))
+  }
+  const defaultKind = rawDefaultKind as WebWorkspaceKind
+  const rawAllowedKinds = stringArray(raw['allowedKinds'], path + '.allowedKinds', { max: 32 })
+  if (rawAllowedKinds.length === 0) {
+    fail(path + '.allowedKinds', 'must not be empty')
+  }
+  const allowedKinds: WebWorkspaceKind[] = []
+  for (let i = 0; i < rawAllowedKinds.length; i += 1) {
+    const kind = rawAllowedKinds[i]
+    if (kind === undefined || !(WEB_WORKSPACE_KINDS as readonly string[]).includes(kind)) {
+      fail(path + '.allowedKinds[' + String(i) + ']', 'must be one of ' + WEB_WORKSPACE_KINDS.join(', '))
+    }
+    allowedKinds.push(kind as WebWorkspaceKind)
+  }
+  const autoEscalate = boolean(raw['autoEscalate'], path + '.autoEscalate')
+  const browserPoolEnabled = boolean(raw['browserPoolEnabled'], path + '.browserPoolEnabled')
+  const vdIdleDemoteMinutes = integer(raw['vdIdleDemoteMinutes'], path + '.vdIdleDemoteMinutes', 5, 1440)
+  if (!allowedKinds.includes(defaultKind)) {
+    fail(path + '.defaultKind', 'must be included in allowedKinds')
+  }
+  if (autoEscalate && (!cloudExecutionEnabled || !allowedKinds.includes('virtual_desktop'))) {
+    fail(path + '.autoEscalate', 'requires cloudExecutionEnabled and virtual_desktop in allowedKinds')
+  }
+  return {
+    cloudExecutionEnabled,
+    defaultKind,
+    allowedKinds,
+    autoEscalate,
+    browserPoolEnabled,
+    vdIdleDemoteMinutes,
+  }
+}
+
 function parse(value: unknown): DesiredState {
   const doc = record(value, '$')
   onlyKeys(doc, '$', ['schema', 'version', 'revision', 'issuedAt', 'expiresAt', 'organization', 'source', 'models',
-    'credentials', 'plugins', 'skills', 'mcp', 'mcpPolicy', 'tools', 'security', 'updates', 'offline', 'wipe', 'allowPersonal', 'branding', 'agentRuntime', 'cua', 'knowledge', 'telemetry', 'preferences', 'schedule'])
+    'credentials', 'plugins', 'skills', 'mcp', 'mcpPolicy', 'tools', 'security', 'updates', 'offline', 'wipe', 'allowPersonal', 'branding', 'agentRuntime', 'cua', 'knowledge', 'telemetry', 'preferences', 'schedule', 'workspace'])
   if (doc['schema'] !== DESIRED_STATE_SCHEMA) fail('$.schema', 'must be ' + DESIRED_STATE_SCHEMA)
   if (doc['version'] !== DESIRED_STATE_VERSION) fail('$.version', 'unsupported version; update DSMatrix')
   const organization = record(doc['organization'], '$.organization')
@@ -1278,6 +1321,9 @@ function parse(value: unknown): DesiredState {
   }
   if (doc['schedule'] !== undefined) {
     state.schedule = parseSchedulePolicy(doc['schedule'], '$.schedule')
+  }
+  if (doc['workspace'] !== undefined) {
+    state.workspace = parseWorkspacePolicy(doc['workspace'], '$.workspace')
   }
   return state
 }

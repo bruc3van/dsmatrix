@@ -125,6 +125,36 @@ export interface CrossDeviceSessionItem {
   updatedAt: number | string
 }
 
+export interface DesiredWorkspacePolicyView {
+  readonly cloudExecutionEnabled: boolean
+  readonly defaultKind: 'web' | 'virtual_desktop'
+  readonly allowedKinds: readonly ('web' | 'virtual_desktop')[]
+  readonly autoEscalate: boolean
+  readonly browserPoolEnabled: boolean
+  readonly vdIdleDemoteMinutes: number
+}
+
+export interface MemberWorkspaceSummaryView {
+  workspaceId: string | null
+  workspaceKind: 'web' | 'virtual_desktop'
+  pendingWorkspaceKind: 'web' | 'virtual_desktop' | null
+  status: 'sleeping' | 'starting' | 'running' | 'error' | null
+  provisioned: boolean
+  cloudExecutionEnabled: boolean
+  allowedKinds: Array<'web' | 'virtual_desktop'>
+  autoEscalate: boolean
+  browserPoolEnabled: boolean
+  lockedByAdmin: boolean
+  virtualDesktopAvailable: boolean
+  quota: {
+    webActive: number
+    virtualDesktopActive: number
+    virtualDesktopMaxActive: number
+    totalActive: number
+    totalMaxActive: number
+  }
+}
+
 export interface ComputerNodeItem {
   deviceId: string
   hostname: string
@@ -133,6 +163,8 @@ export interface ComputerNodeItem {
   deviceKind: 'desktop' | 'web_cli' | 'web_managed' | 'computer_node'
   workspaceId: string | null
   workspaceKind: 'web' | 'virtual_desktop' | null
+  workspaceStatus?: 'sleeping' | 'starting' | 'running' | 'error' | null
+  workspaceProvisioning?: 'provisioned' | 'on_demand'
   vncAvailable: boolean
   remoteDispatchEnabled: boolean
   online: boolean
@@ -178,6 +210,10 @@ export interface MemberRunItem {
   deviceId?: string | null
   device_id?: string | null
   deviceName?: string | null
+  parentRunId?: string | null
+  handedOffToRunId?: string | null
+  parent_run_id?: string | null
+  handed_off_to_run_id?: string | null
   dshSessionId?: string | null
   dsh_session_id?: string | null
   createdAt?: number | string
@@ -249,13 +285,14 @@ export interface RemoteWorkbenchApi {
   listSchedules?(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; schedules?: PersonalScheduleItem[]; error?: string }>>
   listRuns?(status?: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; runs?: MemberRunItem[]; error?: string }>>
   getRunDetail?(runId: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; detail?: unknown; error?: string }>>
-  createRun?(payload: { targetDeviceId: string; prompt: string; dshSessionId?: string; timeoutSeconds?: number }, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; run?: MemberRunItem; error?: string }>>
+  createRun?(payload: { targetDeviceId?: string; targetCloudWorkspace?: boolean; prompt: string; dshSessionId?: string; timeoutSeconds?: number }, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; run?: MemberRunItem; error?: string }>>
   cancelRun?(runId: string, reason?: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; result?: unknown; error?: string }>>
   listApprovals?(status?: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; approvals?: ApprovalItem[]; error?: string }>>
   decideApproval?(id: string, payload: { action: 'approve' | 'deny' | 'answer' | 'resume' | 'cancel'; note?: string; answers?: Array<{ id: string; selected: string[]; custom?: string }> }, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; approval?: ApprovalItem; error?: string }>>
   requestVncTicket?(id: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; ticket?: string; url?: string; expiresAt?: string; error?: string }>>
   requestArtifactDownloadTicket?(id: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; ticket?: string; url?: string; expiresAt?: string; error?: string }>>
   getApprovalScreenshot?(id: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; dataUrl?: string | null; error?: string }>>
+  getWorkspace?(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; workspace?: MemberWorkspaceSummaryView | null; error?: string }>>
 }
 
 export interface ConnectionStatus {
@@ -309,6 +346,7 @@ export interface ConnectionStatus {
     joinable?: boolean
     joined?: boolean
     webManaged?: boolean
+    workspace?: DesiredWorkspacePolicyView | null
     policy?: { models: string[]; defaultModel?: string; deniedTools: string[] }
     branding?: EnterpriseBranding
     problems?: string[]
@@ -645,9 +683,10 @@ export interface DesktopBridge {
     enterpriseComputerNodes?(): Promise<{ ok: boolean; nodes?: ComputerNodeItem[]; error?: string }>
     enterpriseSchedules?(): Promise<{ ok: boolean; schedules?: PersonalScheduleItem[]; error?: string }>
     setEnterpriseNodeMode?(payload: { computerNodeMode?: boolean; allowRemoteDispatch?: boolean; emergencyStopShortcut?: string }): Promise<{ ok: boolean; computerNodeMode?: boolean; allowRemoteDispatch?: boolean; emergencyStopShortcut?: string; restartRequired?: boolean; error?: string }>
+    enterpriseWorkspace?(): Promise<{ ok: boolean; workspace?: MemberWorkspaceSummaryView | null; error?: string }>
     enterpriseRuns?(status?: string): Promise<{ ok: boolean; runs?: MemberRunItem[]; error?: string }>
     enterpriseRunDetail?(runId: string): Promise<{ ok: boolean; detail?: unknown; error?: string }>
-    createEnterpriseRun?(payload: { targetDeviceId: string; prompt: string; dshSessionId?: string; timeoutSeconds?: number }): Promise<{ ok: boolean; run?: MemberRunItem; error?: string }>
+    createEnterpriseRun?(payload: { targetDeviceId?: string; targetCloudWorkspace?: boolean; prompt: string; dshSessionId?: string; timeoutSeconds?: number }): Promise<{ ok: boolean; run?: MemberRunItem; error?: string }>
     cancelEnterpriseRun?(runId: string, reason?: string): Promise<{ ok: boolean; result?: unknown; error?: string }>
     enterpriseApprovals?(status?: string): Promise<{ ok: boolean; approvals?: ApprovalItem[]; error?: string }>
     decideEnterpriseApproval?(id: string, payload: { action: 'approve' | 'deny' | 'answer' | 'resume' | 'cancel'; note?: string; answers?: Array<{ id: string; selected: string[]; custom?: string }> }): Promise<{ ok: boolean; approval?: ApprovalItem; error?: string }>
@@ -805,8 +844,9 @@ export interface CordisClientContext {
     readonly input?: {
       requestDraftInitialization?(binding: unknown, options: { prompt: string; whenDraftExists: 'keep' }): string
       for?(scope: unknown): {
-        readonly state?: { getSnapshot(): { readonly draft?: string; readonly attachmentIds?: readonly unknown[]; readonly phase?: string } }
+        readonly state?: SnapshotSource<{ readonly draft?: string; readonly attachmentIds?: readonly unknown[]; readonly phase?: string; readonly occurrences?: readonly unknown[] }>
         setDraft(prompt: string): void
+        removeAttachment?(id: unknown): void | boolean
       }
     }
   }

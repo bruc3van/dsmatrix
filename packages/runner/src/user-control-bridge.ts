@@ -71,6 +71,12 @@ export interface UserControlBridgeBackend {
   captureApprovalScreenshot?: () => Promise<{ sha256: string; sizeBytes: number } | undefined>
   getApprovalScreenshotDataUrl?: (id: string) => Promise<string | null>
   setVncSession?: (action: 'start' | 'stop') => Promise<{ ok: boolean; active?: boolean }>
+  getWorkspace?: () => Promise<unknown>
+  escalateWorkspace?: (payload: Record<string, unknown>, signal?: AbortSignal) => Promise<{ status: number; data: Record<string, unknown> }>
+  ackWorkspaceEscalation?: (payload: Record<string, unknown>, signal?: AbortSignal) => Promise<{ status: number; data: Record<string, unknown> }>
+  reportWorkspaceGuiActivity?: (signal?: AbortSignal) => Promise<void>
+  browserProxy?: (action: 'navigate' | 'interact' | 'screenshot' | 'close', payload: Record<string, unknown>, signal?: AbortSignal) => Promise<{ status: number; data: Record<string, unknown> }>
+  onRunHandedOff?: (runId: string) => void
 }
 
 export interface UserControlBridgeOptions {
@@ -114,6 +120,7 @@ export interface UserControlBridgeHandle {
   readonly token: string
   broadcastRevocation(event: { sessionId?: string; all?: boolean }): void
   hasHostSessionRunner(): boolean
+  waitForHostSessionRunner(readyTimeoutMs: number, signal?: AbortSignal): Promise<boolean>
   dispatchHostRun(
     req: HostRunDispatchRequest,
     hooks?: HostRunDispatchHooks,
@@ -235,11 +242,19 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
 
   const sseClients = new Set<ServerResponse>()
   const hostRunnerClients = new Set<ServerResponse>()
+  const hostRunnerWaiters = new Set<(ready: boolean) => void>()
   const pendingHostRuns = new Map<string, {
     client: ServerResponse
     resolve: (result: HostRunCompletePayload) => void
     onEvents?: HostRunDispatchHooks['onEvents']
   }>()
+
+  const notifyHostRunnerWaiters = (ready: boolean): void => {
+    for (const waiter of [...hostRunnerWaiters]) {
+      hostRunnerWaiters.delete(waiter)
+      waiter(ready)
+    }
+  }
 
   const settleHostRunsForClient = (client: ServerResponse): void => {
     hostRunnerClients.delete(client)
@@ -344,6 +359,7 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
         })
         res.write(': connected\n\n')
         hostRunnerClients.add(res)
+        notifyHostRunnerWaiters(true)
         req.once('close', () => { settleHostRunsForClient(res) })
         res.once('close', () => { settleHostRunsForClient(res) })
         res.once('error', () => { settleHostRunsForClient(res) })
@@ -548,7 +564,8 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
         }
         const body = await readJson(req)
         sendJson(res, 201, await options.backend.createRun({
-          targetDeviceId: String(body['targetDeviceId'] ?? ''),
+          ...(typeof body['targetDeviceId'] === 'string' && body['targetDeviceId'].trim() !== '' ? { targetDeviceId: body['targetDeviceId'].trim() } : {}),
+          ...(body['targetCloudWorkspace'] === true ? { targetCloudWorkspace: true } : {}),
           prompt: String(body['prompt'] ?? ''),
           ...(typeof body['dshSessionId'] === 'string' ? { dshSessionId: body['dshSessionId'] } : {}),
           ...(typeof body['permissionMode'] === 'string' ? { permissionMode: body['permissionMode'] as CreateMemberRunRequest['permissionMode'] } : {}),
@@ -698,6 +715,80 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
         sendJson(res, 200, await options.backend.setVncSession(action))
         return
       }
+      if (method === 'GET' && path === '/workspace') {
+        if (options.backend.getWorkspace === undefined) {
+          sendJson(res, 501, { ok: false, error: 'not_supported' })
+          return
+        }
+        sendJson(res, 200, await options.backend.getWorkspace())
+        return
+      }
+      if (method === 'POST' && path === '/workspace/escalate') {
+        if (options.backend.escalateWorkspace === undefined) {
+          req.resume()
+          sendJson(res, 501, { ok: false, error: 'not_supported' })
+          return
+        }
+        const body = await readJson(req)
+        const ac = new AbortController()
+        const onResClose = (): void => {
+          if (!res.writableEnded) ac.abort()
+        }
+        res.once('close', onResClose)
+        let out: { status: number; data: Record<string, unknown> }
+        try {
+          out = await options.backend.escalateWorkspace(body, ac.signal)
+        } finally {
+          res.removeListener('close', onResClose)
+        }
+        if (out.status === 202 && typeof body['currentRunId'] === 'string' && body['currentRunId'].trim() !== '') {
+          options.backend.onRunHandedOff?.(body['currentRunId'].trim())
+        }
+        sendJson(res, out.status, out.data)
+        return
+      }
+      if (method === 'POST' && path === '/workspace/escalate-ack') {
+        if (options.backend.ackWorkspaceEscalation === undefined) {
+          req.resume()
+          sendJson(res, 200, { ok: true })
+          return
+        }
+        const body = await readJson(req)
+        const out = await options.backend.ackWorkspaceEscalation(body)
+        sendJson(res, out.status, out.data)
+        return
+      }
+      if (method === 'POST' && path === '/workspace/gui-activity') {
+        await readJson(req)
+        if (options.backend.reportWorkspaceGuiActivity !== undefined) {
+          await options.backend.reportWorkspaceGuiActivity()
+        }
+        sendJson(res, 200, { ok: true })
+        return
+      }
+      const browserMatch = /^\/browser\/(navigate|interact|screenshot|close)$/u.exec(path)
+      if (method === 'POST' && browserMatch !== null) {
+        if (options.backend.browserProxy === undefined) {
+          req.resume()
+          sendJson(res, 501, { ok: false, error: 'not_supported' })
+          return
+        }
+        const action = browserMatch[1] as 'navigate' | 'interact' | 'screenshot' | 'close'
+        const body = await readJson(req)
+        const ac = new AbortController()
+        const onResClose = (): void => {
+          if (!res.writableEnded) ac.abort()
+        }
+        res.once('close', onResClose)
+        let out: { status: number; data: Record<string, unknown> }
+        try {
+          out = await options.backend.browserProxy(action, body, ac.signal)
+        } finally {
+          res.removeListener('close', onResClose)
+        }
+        sendJson(res, out.status, out.data)
+        return
+      }
 
       req.resume()
       sendJson(res, 404, { error: 'not_found' })
@@ -760,6 +851,29 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
     },
     hasHostSessionRunner() {
       return selectLatestHostRunner() !== undefined
+    },
+    waitForHostSessionRunner(readyTimeoutMs, signal) {
+      if (selectLatestHostRunner() !== undefined) return Promise.resolve(true)
+      if (signal?.aborted === true) return Promise.resolve(false)
+      const timeoutMs = Math.max(0, readyTimeoutMs)
+      if (timeoutMs === 0) return Promise.resolve(false)
+      return new Promise<boolean>((resolveWait) => {
+        let settled = false
+        const finish = (ready: boolean): void => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          signal?.removeEventListener('abort', onAbort)
+          hostRunnerWaiters.delete(onReady)
+          resolveWait(ready)
+        }
+        const onReady = (ready: boolean): void => finish(ready)
+        const onAbort = (): void => finish(false)
+        const timer = setTimeout(() => finish(false), timeoutMs)
+        timer.unref?.()
+        hostRunnerWaiters.add(onReady)
+        signal?.addEventListener('abort', onAbort, { once: true })
+      })
     },
     dispatchHostRun(req, hooks) {
       return new Promise<HostRunCompletePayload>((resolveRun, rejectRun) => {
@@ -828,6 +942,7 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
     },
     async close() {
       clearInterval(hostKeepAliveTimer)
+      notifyHostRunnerWaiters(false)
       for (const client of [...sseClients]) {
         client.end()
       }

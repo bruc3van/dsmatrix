@@ -24,7 +24,7 @@ import { writeAtomicFile } from '../atomic-file.ts'
 import { PLUGIN_MARKET_BUNDLE } from '../bundled-market/index.ts'
 import type { ClientSettings } from '../client-settings.ts'
 import type { DiagnosticsSyncRecord } from '../diagnostics/types.ts'
-import { CredentialEncryptionError, MacKeychainAccessError } from '../security/secret-codec.ts'
+import { CredentialEncryptionError, DeviceKeyDecryptionError, MacKeychainAccessError } from '../security/secret-codec.ts'
 import { readJsonCapped } from './bounded-fetch.ts'
 import { MANAGED_STATE_VARIABLE, type ManagedBootRequest } from './managed-boot.ts'
 import { ENROLLMENT_FILE, loadManagedSource, type ManagedSource } from './managed-source.ts'
@@ -86,7 +86,7 @@ export const MAX_AUTO_PLUGIN_RETRIES = 3
 export type Readiness =
   | { kind: 'ready' }
   | { kind: 'sign-in'; organization: string; server: string; personalAllowed: boolean; reason?: string; reasonKind?: 'retired' | 'sign-in-required'; reasonCode?: string }
-  | { kind: 'blocked'; title: string; reason: string; personalAllowed?: boolean }
+  | { kind: 'blocked'; title: string; reason: string; personalAllowed?: boolean; recoverableDeviceKey?: boolean }
 
 interface CachedState { receivedAt: number; source: 'file' | 'server'; state: DesiredState; contentHash?: string }
 
@@ -169,6 +169,8 @@ export interface EnterpriseStatus {
   joined?: boolean
   /** Summary of cached company policy (models and denied tools). */
   policy?: { models: string[]; defaultModel?: string; deniedTools: string[]; agentRuntimePython?: 'bundled' | 'local-first'; agentRuntimePinnedPlatforms?: string[] }
+  /** Hosted workspace tier governance & browser pool effective policy (protocol >= 18). */
+  workspace?: DesiredState['workspace']
   /** Optional organisation branding (app name, workbench title, sanitized SVG logo). */
   branding?: EnterpriseBranding
 }
@@ -444,6 +446,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     isOffline: () => offlineBackoff.isOffline(),
     hasUsableServerCache: (now) => hasUsableServerCache(now),
     triggerMissingSession: () => triggerMissingSession(),
+    onDeviceKeyDecryptionError: (error) => triggerDeviceKeyDecryptionError(error),
     onBackOnline: () => { backOnline() },
     onWentOffline: (error) => { wentOffline(error) },
     onChecked: (at) => { lastCheckedAt = at },
@@ -602,6 +605,15 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     })
   }
 
+  const triggerDeviceKeyDecryptionError = (error: DeviceKeyDecryptionError): Promise<void> => {
+    const callback = onRetiredCallback
+    if (callback === undefined || source.kind !== 'server' || !active() || stopped) return Promise.resolve()
+    return retireOnce(async () => {
+      watchRunner.abort()
+      callback(buildCredentialEncryptionReadiness(error, false))
+    })
+  }
+
   async function runAuthenticatedSessionCall<T>(notSignedInMessage: string, work: (current: ServerSession) => Promise<T>): Promise<T> {
     const current = serverSession()
     if (!active() || current === undefined) {
@@ -614,7 +626,9 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     try {
       return await work(current)
     } catch (error) {
-      if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required')) {
+      if (error instanceof DeviceKeyDecryptionError) {
+        void triggerDeviceKeyDecryptionError(error)
+      } else if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required')) {
         void triggerTerminalSessionError(error)
       }
       throw error
@@ -919,18 +933,8 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         ...signInReasonCode !== undefined && { reasonCode: signInReasonCode },
       }
     }
-    const credentialEncryptionReadiness = (error: CredentialEncryptionError): Readiness => (
-      interactive
-        ? { kind: 'sign-in', ...gate, reason: error.message }
-        : {
-            kind: 'blocked',
-            title: error instanceof MacKeychainAccessError
-              ? zh('需要钥匙串访问权限', 'Keychain access required')
-              : zh('凭据加密服务不可用', 'Credential encryption unavailable'),
-            reason: error.message,
-            personalAllowed,
-          }
-    )
+    const credentialEncryptionReadiness = (error: CredentialEncryptionError): Readiness =>
+      buildCredentialEncryptionReadiness(error, interactive, gate)
     let current: ServerSession | undefined
     try {
       current = await openServerSession()
@@ -982,6 +986,15 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         await syncEnterpriseTlsCa(source.enrollment.server, source.enrollment.keys)
         return { kind: 'ready' }
       } catch (error) {
+        if (error instanceof DeviceKeyDecryptionError && interactive) {
+          current.resetLocalCredentials()
+          const next = buildCredentialEncryptionReadiness(error, true, gate)
+          if (prepareOptions?.retryOnly === true || signedInThisCall) {
+            return next
+          }
+          signInReason = next.kind === 'sign-in' ? next.reason : error.message
+          continue
+        }
         if (error instanceof CredentialEncryptionError) return credentialEncryptionReadiness(error)
         if (!(error instanceof SessionError)) throw error
         if (error.kind === 'cancelled') {
@@ -1767,7 +1780,9 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         const clockSkewNow = error instanceof SessionError && error.code === 'clock_skew' && error.serverTime !== undefined
           ? Math.max(Date.now(), error.serverTime)
           : Date.now()
-        if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required' || (error.code === 'clock_skew' && !hasUsableServerCache(clockSkewNow)))) {
+        if (error instanceof DeviceKeyDecryptionError) {
+          await triggerDeviceKeyDecryptionError(error)
+        } else if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required' || (error.code === 'clock_skew' && !hasUsableServerCache(clockSkewNow)))) {
           await handleTerminalSessionError(error)
         } else {
           wentOffline(error)
@@ -1840,7 +1855,9 @@ export function createEnterpriseController(options: EnterpriseOptions) {
           await current.reportActivity()
           lastActivityReportedAt = Date.now()
         } catch (error) {
-          if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required')) {
+          if (error instanceof DeviceKeyDecryptionError) {
+            await triggerDeviceKeyDecryptionError(error)
+          } else if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required')) {
             await handleTerminalSessionError(error)
           }
         } finally {
@@ -1989,6 +2006,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       ...isPersonalAllowed(cached) && { personalAllowed: true },
       ...joined && { joined: true },
       ...policy !== undefined && { policy },
+      ...cached?.state.workspace !== undefined && { workspace: cached.state.workspace },
       ...cached?.state.branding !== undefined && { branding: cached.state.branding },
       ...cached?.state.updates !== undefined && { updates: {
         feedManaged: cached.state.updates.feedUrl !== undefined,
@@ -2922,6 +2940,13 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     )
   }
 
+  async function getWorkspace(): Promise<Record<string, unknown>> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能查看云端工作区状态', 'Sign in to your organisation to view workspace status'),
+      current => current.getWorkspace(),
+    )
+  }
+
   async function listRuns(status?: string): Promise<{ runs: unknown[] }> {
     return runAuthenticatedSessionCall(
       zh('登录企业账号后才能查看任务记录', 'Sign in to your organisation to view task runs'),
@@ -3066,18 +3091,75 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     return source.kind === 'server' ? source.enrollment.server : undefined
   }
 
+  function buildCredentialEncryptionReadiness(
+    error: CredentialEncryptionError,
+    interactive: boolean,
+    gateOverride?: { organization: string; server: string; personalAllowed: boolean },
+  ): Readiness {
+    const personalAllowed = gateOverride?.personalAllowed ?? isPersonalAllowed()
+    const gate = gateOverride ?? {
+      organization: organizationName() ?? (source.kind === 'server' ? source.enrollment.organization.name : ''),
+      server: source.kind === 'server' ? source.enrollment.server : '',
+      personalAllowed,
+    }
+    if (error instanceof DeviceKeyDecryptionError) {
+      if (interactive) {
+        return {
+          kind: 'sign-in',
+          ...gate,
+          reason: zh(
+            `当前系统凭据上下文已变更，原有设备私钥无法解密，请重新登录以重新登记设备。（${error.message}）`,
+            `The local device private key could not be decrypted under the current OS credential context. Sign in again to re-enrol this device. (${error.message})`,
+          ),
+        }
+      }
+      return {
+        kind: 'blocked',
+        title: zh('本地设备凭据无法解密', 'Device credentials cannot be decrypted'),
+        reason: zh(
+          `当前系统凭据上下文已变更（常见于云桌面重建、虚拟机迁移或系统用户配置重置），原有设备私钥无法解密。点击「重置设备凭据并重新登录」可重新登记当前设备，本地会话与工作区数据不受影响。（${error.message}）`,
+          `The local device private key could not be decrypted under the current OS credential context (common after cloud desktop / VDI rebuilds or profile resets). Resetting local device credentials and signing in again will re-enrol this device without removing your local workspace data. (${error.message})`,
+        ),
+        personalAllowed,
+        recoverableDeviceKey: true,
+      }
+    }
+    if (interactive) {
+      return { kind: 'sign-in', ...gate, reason: error.message }
+    }
+    return {
+      kind: 'blocked',
+      title: error instanceof MacKeychainAccessError
+        ? zh('需要钥匙串访问权限', 'Keychain access required')
+        : zh('凭据加密服务不可用', 'Credential encryption unavailable'),
+      reason: error.message,
+      personalAllowed,
+    }
+  }
+
+  function resetLocalCredentials(): void {
+    session?.resetLocalCredentials()
+    session = undefined
+    rmSync(join(root, LOCAL_SESSION_FILE), { force: true })
+    rmSync(join(root, 'device.json'), { force: true })
+    clearRetiredNotice()
+    localProblems = []
+    syncProblems()
+    options.onStatusChanged?.()
+  }
+
   function needsStartupSecrets(): boolean {
     return active() && source.kind === 'server' && existsSync(join(root, LOCAL_SESSION_FILE))
   }
 
   return {
     get source() { return source },
-    reloadManagedSource, active, dshHome, needsStartupSecrets, lockedOverlayPath: () => lockedOverlayFile, skillBlobsDir: () => skillBlobsDir, prepare, launchRequest, afterRuntimeReady, startPolling, checkNow,
+    reloadManagedSource, active, dshHome, needsStartupSecrets, resetLocalCredentials, lockedOverlayPath: () => lockedOverlayFile, skillBlobsDir: () => skillBlobsDir, prepare, launchRequest, afterRuntimeReady, startPolling, checkNow,
     noteUserActivity, setScreenLocked, setSuspended,
     overlaySettings, status, diagnostics, signOut, previewJoinOrganisation, joinOrganisation, companySkills, setCompanySkill, companyMcps, setCompanyMcp, companyPlugins, installCompanyPlugin, removeCompanyPlugin, installAllPendingPlugins, companyQuotas,
     companyAccount, revokeOwnDevice, changeOwnPassword, companySkillSubmissions, submitCompanySkill, withdrawCompanySkillSubmission,
     getPreferences, updatePreferences, listSessionCatalog, syncSessionCatalog, syncPersonalSchedules,
-    listComputerNodes, listSchedules, updateComputerNode, listRuns, getRunDetail, createRun, cancelRun,
+    listComputerNodes, listSchedules, updateComputerNode, getWorkspace, listRuns, getRunDetail, createRun, cancelRun,
     pollDeviceRun, heartbeatDeviceRun, postDeviceRunEvents, completeDeviceRun, uploadDeviceRunArtifact, fetchSkillBundle, requestVncTicket, downloadRunArtifact, reapplyLocalFiles,
     listApprovals, createApproval, getApproval, decideApproval, uploadApprovalScreenshot, fetchApprovalScreenshotDataUrl, currentDeviceId, trustedKeys, serverUrl,
     managedUpdates, managedUpdateTrust, activeEnterpriseCa, agentRuntimePolicy, pythonMode, reportAgentRuntimeChange, personalOption, choosePersonal, beforeLaunch,

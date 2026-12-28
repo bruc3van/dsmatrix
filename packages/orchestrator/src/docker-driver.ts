@@ -20,6 +20,8 @@ import type { ContainerRuntimeDriver, ContainerRuntimeName, EnsureWorkspaceReque
 export interface DockerDriverOptions {
   socketPath?: string
   containerRuntime?: ContainerRuntimeName
+  /** Explicit allowlist of Docker runtimes callers may select via runtimeClass (defaults to [containerRuntime]). */
+  allowedRuntimeClasses?: readonly string[]
   execNetwork?: string
   bindHost?: string
   returnHost?: string
@@ -118,8 +120,9 @@ function computeSpecHash(
   runtime: ContainerRuntimeName,
   execNetwork: string,
   extra?: Record<string, unknown>,
+  effectiveRuntimeClass?: string,
 ): string {
-  return computeSharedSpecHash(req, runtime, execNetwork, extra)
+  return computeSharedSpecHash(req, runtime, execNetwork, extra, effectiveRuntimeClass)
 }
 
 export function dockerContainerNameFor(workspaceId: string): string {
@@ -498,13 +501,23 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
         throw new Error(`Invalid volumeRef (must match dsmatrix-workspace-* or dsm-ws-*): ${req.volumeRef}`)
       }
       await verifyExecNetwork()
+      const allowedDockerRuntimeSet = new Set<string>(
+        options.allowedRuntimeClasses !== undefined
+          ? options.allowedRuntimeClasses.map((s) => s.trim()).filter(Boolean)
+          : [containerRuntime],
+      )
+      const effectiveRuntime = (req.runtimeClass !== undefined ? req.runtimeClass.trim() : containerRuntime) as ContainerRuntimeName
+      if (!ALLOWED_RUNTIMES.has(effectiveRuntime) || !allowedDockerRuntimeSet.has(effectiveRuntime)) {
+        throw Object.assign(new Error('runtime_class_not_allowed'), { status: 403 })
+      }
       const specHash = computeSpecHash(
         req,
-        containerRuntime,
+        effectiveRuntime,
         execNetwork,
         storageOptSize || diskQuotaEnforced
           ? { storageOptSize, diskQuotaBytes: req.diskQuotaBytes, volumeDriver: volumeDriver ?? null, volumeSizeOption: volumeSizeOption ?? null }
           : undefined,
+        effectiveRuntime,
       )
       const name = dockerContainerNameFor(req.workspaceId)
       const legacyName = legacyContainerNameFor(req.workspaceId)
@@ -540,8 +553,17 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
           await waitUntilReady(name, started.internalEndpoint, signal)
           return { ...started, startedAt: Date.now() }
         }
-        // Container spec drifted; remove container while keeping the persistent named volume.
-        await dockerRequest('DELETE', `/containers/${encodeURIComponent(name)}?force=true`)
+        // Container spec drifted; send SIGTERM with grace period before removal so dsh flushes cleanly.
+        const stateObj = parsed['State'] !== null && typeof parsed['State'] === 'object'
+          ? parsed['State'] as Record<string, unknown>
+          : undefined
+        if (stateObj?.['Running'] === true) {
+          await dockerRequest('POST', `/containers/${encodeURIComponent(name)}/stop?t=10`)
+        }
+        const delRes = await dockerRequest('DELETE', `/containers/${encodeURIComponent(name)}?force=true`)
+        if (delRes.status !== 204 && delRes.status !== 404) {
+          throw new Error(`Docker remove drifted container failed (${String(delRes.status)}): ${delRes.body}`)
+        }
       }
 
       const quotaMi = Math.max(64, Math.ceil(req.diskQuotaBytes / (1024 * 1024)))
@@ -610,7 +632,7 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
         },
         HostConfig: {
           Init: true,
-          Runtime: containerRuntime,
+          Runtime: effectiveRuntime,
           NetworkMode: execNetwork,
           ExtraHosts: ['host.docker.internal:host-gateway'],
           Binds: [`${req.volumeRef}:/data/workspace`],

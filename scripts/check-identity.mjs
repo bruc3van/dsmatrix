@@ -1,6 +1,6 @@
 /**
  * Client identity fingerprint: the handful of fields that say this checkout is
- * still dsh-desktop and not something a stray write replaced. This
+ * still dsmatrix and not something a stray write replaced. This
  * repository's package.json was once overwritten with Electron's default_app
  * manifest (name=electron, productName=Electron, main=main.js) — a packaging
  * tool pointed at the wrong directory is enough — which silently hands the

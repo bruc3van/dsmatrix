@@ -13,8 +13,8 @@ import { createHash, randomBytes, sign, verify, type KeyObject } from 'node:cryp
 import type { DeviceKind } from './automation.ts'
 import type { DesiredKnowledgeCreationPolicy, EnterpriseBranding, KbPermission, KbSpaceType, KbSyncPolicy, PluginInstallPolicy } from './desired-state.ts'
 
-/** 2: device proofs cover the request body. 3: the client understands managed MCP entries. 4: enterprise branding. 5: model input modalities and reasoning efforts. 6: agent runtime policy. 7: mandatory client updates (updates.force and updates.minVersion). 8: plugin install policies (min/seed/manual) and /v1/plugins. 9: enterprise knowledge base sync config and /v1/knowledge/*. 10: content-addressed skill bundles via /v1/skills/bundles/:sha256. 11: enterprise security guardrails, tool capability policy, and mcpPolicy. 12: knowledge space types (department/project) and client space manager capability. 13: extended four-platform agentRuntime.packages (mac-x64, linux-x64). 14: headless runner telemetry, run-scoped credentials, and /v1/runner/* + /v1/artifacts/*. 15: device-code login, cross-surface user preferences (DesiredState.preferences + /v1/preferences), lightweight session catalog (/v1/sessions/index), personal schedule sync, and hosted web workspaces. 16: autonomous computer nodes, CUA approval mode (DesiredState.cua.mode), personal schedule policy (DesiredState.schedule), member remote runs, remote approvals, timed noVNC takeover, and enterprise IM webhooks. 17: client project knowledge space self-service (DesiredState.knowledge.creationPolicy, spaces[].description, /v1/knowledge/org-picker, space creation/members/settings/archive endpoints). */
-export const PROTOCOL_VERSION = 17
+/** 2: device proofs cover the request body. 3: the client understands managed MCP entries. 4: enterprise branding. 5: model input modalities and reasoning efforts. 6: agent runtime policy. 7: mandatory client updates (updates.force and updates.minVersion). 8: plugin install policies (min/seed/manual) and /v1/plugins. 9: enterprise knowledge base sync config and /v1/knowledge/*. 10: content-addressed skill bundles via /v1/skills/bundles/:sha256. 11: enterprise security guardrails, tool capability policy, and mcpPolicy. 12: knowledge space types (department/project) and client space manager capability. 13: extended four-platform agentRuntime.packages (mac-x64, linux-x64). 14: headless runner telemetry, run-scoped credentials, and /v1/runner/* + /v1/artifacts/*. 15: device-code login, cross-surface user preferences (DesiredState.preferences + /v1/preferences), lightweight session catalog (/v1/sessions/index), personal schedule sync, and hosted web workspaces. 16: autonomous computer nodes, CUA approval mode (DesiredState.cua.mode), personal schedule policy (DesiredState.schedule), member remote runs, remote approvals, timed noVNC takeover, and enterprise IM webhooks. 17: client project knowledge space self-service (DesiredState.knowledge.creationPolicy, spaces[].description, /v1/knowledge/org-picker, space creation/members/settings/archive endpoints). 18: hosted workspace tier governance (DesiredState.workspace, ProfileSpec.workspace), two-phase agent escalation (/v1/workspace*, handed_off/escalation_resume), desktop cloud handoff, and managed isolated browser pool (/v1/browser/*). */
+export const PROTOCOL_VERSION = 18
 
 export const API = {
   authorize: '/v1/auth/authorize',
@@ -96,6 +96,19 @@ export const API = {
   deviceRunsPoll: '/v1/device/runs/poll',
   /** Device-targeted run lifecycle base path (heartbeat/events/artifacts/complete) (protocol >= 16). */
   deviceRuns: '/v1/device/runs',
+  /** Member hosted workspace tier & capability summary (protocol >= 18). */
+  workspace: '/v1/workspace',
+  /** Two-phase agent escalation request for hosted workspaces (protocol >= 18). */
+  workspaceEscalate: '/v1/workspace/escalate',
+  /** Two-phase agent escalation flush acknowledgement (protocol >= 18). */
+  workspaceEscalateAck: '/v1/workspace/escalate-ack',
+  /** Throttled GUI activity heartbeat for virtual desktop workspaces (protocol >= 18). */
+  workspaceGuiActivity: '/v1/workspace/gui-activity',
+  /** Managed isolated browser pool gateway endpoints (protocol >= 18). */
+  browserNavigate: '/v1/browser/navigate',
+  browserInteract: '/v1/browser/interact',
+  browserScreenshot: '/v1/browser/screenshot',
+  browserClose: '/v1/browser/close',
 } as const
 
 export const DEVICE_ID_HEADER = 'x-dsmatrix-device-id'

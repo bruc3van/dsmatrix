@@ -1,0 +1,48 @@
+FROM node:24-bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive CI=true COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    chromium \
+    fonts-noto-cjk \
+    tini \
+  && rm -rf /var/lib/apt/lists/* \
+  && corepack enable
+
+WORKDIR /repo
+
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY packages/protocol/package.json packages/protocol/package.json
+COPY packages/security-policy/package.json packages/security-policy/package.json
+COPY packages/runtime-reconciler/package.json packages/runtime-reconciler/package.json
+COPY packages/knowledge-plugin/package.json packages/knowledge-plugin/package.json
+COPY packages/enterprise-host-plugin/package.json packages/enterprise-host-plugin/package.json
+COPY packages/orchestrator/package.json packages/orchestrator/package.json
+COPY packages/runner/package.json packages/runner/package.json
+COPY packages/browser-pool/package.json packages/browser-pool/package.json
+COPY apps/server/package.json apps/server/package.json
+COPY apps/console/package.json apps/console/package.json
+
+RUN pnpm install --frozen-lockfile --prod --filter "@dsmatrix/browser-pool..."
+
+COPY packages/protocol/src packages/protocol/src
+COPY packages/security-policy/src packages/security-policy/src
+COPY packages/browser-pool/src packages/browser-pool/src
+
+RUN groupadd --system --gid 10001 dsmatrix \
+  && useradd --system --uid 10001 --gid 10001 --home-dir /tmp --no-create-home dsmatrix \
+  && chown -R 10001:10001 /repo
+
+USER 10001:10001
+
+ENV DSMATRIX_BROWSER_POOL_HOST=0.0.0.0 \
+  DSMATRIX_BROWSER_POOL_PORT=8092 \
+  DSMATRIX_BROWSER_POOL_CHROMIUM_PATH=/usr/bin/chromium
+
+EXPOSE 8092
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.DSMATRIX_BROWSER_POOL_PORT || '8092') + '/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+ENTRYPOINT ["/usr/bin/tini", "--", "node", "/repo/packages/browser-pool/src/cli.ts"]

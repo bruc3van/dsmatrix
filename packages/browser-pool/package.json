@@ -1,0 +1,23 @@
+{
+  "name": "@dsmatrix/browser-pool",
+  "version": "2.3.0-rc.3",
+  "private": true,
+  "type": "module",
+  "description": "Stateless isolated Chromium browser pool with mandatory controlled egress proxy for DSMatrix",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./client": "./src/client.ts"
+  },
+  "bin": {
+    "dsmatrix-browser-pool": "./src/cli.ts"
+  },
+  "dependencies": {
+    "@dsmatrix/protocol": "workspace:*",
+    "@dsmatrix/security-policy": "workspace:*",
+    "playwright-core": "^1.49.0"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

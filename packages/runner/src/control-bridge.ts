@@ -15,6 +15,8 @@ import { pipeline } from 'node:stream/promises'
 import {
   API,
   createDeviceProof,
+  PROTOCOL_HEADER,
+  PROTOCOL_VERSION,
   RUNNER_ID_HEADER,
   RUNNER_LEASE_HEADER,
   RUNNER_PROOF_HEADER,
@@ -48,17 +50,33 @@ function readBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
   return new Promise((resolveReq, rejectReq) => {
     const chunks: Buffer[] = []
     let total = 0
+    let settled = false
+    const finishReject = (err: Error): void => {
+      if (settled) return
+      settled = true
+      rejectReq(err)
+    }
     req.on('data', (chunk: Buffer) => {
+      if (settled) return
       total += chunk.byteLength
       if (total > maxBytes) {
-        req.destroy()
-        rejectReq(new Error('payload_too_large'))
+        req.pause()
+        finishReject(new Error('payload_too_large'))
         return
       }
       chunks.push(chunk)
     })
-    req.on('end', () => resolveReq(Buffer.concat(chunks)))
-    req.on('error', rejectReq)
+    req.on('end', () => {
+      if (settled) return
+      settled = true
+      resolveReq(Buffer.concat(chunks))
+    })
+    req.once('close', () => {
+      if (!settled && !req.complete) {
+        finishReject(new Error('client_closed'))
+      }
+    })
+    req.on('error', (err) => finishReject(err))
   })
 }
 
@@ -157,6 +175,7 @@ export async function startControlBridge(options: ControlBridgeOptions): Promise
           method: 'POST',
           headers: {
             'content-type': 'application/json',
+            [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
             [RUNNER_ID_HEADER]: options.runnerId,
             [RUNNER_PROOF_HEADER]: proof,
             [RUNNER_LEASE_HEADER]: options.leaseToken,
@@ -209,6 +228,7 @@ export async function startControlBridge(options: ControlBridgeOptions): Promise
               'content-length': String(byteLength),
               'x-artifact-rel-path': encodeURIComponent(relPath),
               'x-dsmatrix-content-sha256': computedSha,
+              [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
               [RUNNER_ID_HEADER]: options.runnerId,
               [RUNNER_PROOF_HEADER]: proof,
               [RUNNER_LEASE_HEADER]: options.leaseToken,
@@ -238,6 +258,7 @@ export async function startControlBridge(options: ControlBridgeOptions): Promise
           headers: {
             'content-type': 'image/png',
             'x-dsmatrix-content-sha256': digest,
+            [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
             [RUNNER_ID_HEADER]: options.runnerId,
             [RUNNER_PROOF_HEADER]: proof,
             [RUNNER_LEASE_HEADER]: options.leaseToken,
@@ -259,6 +280,7 @@ export async function startControlBridge(options: ControlBridgeOptions): Promise
           method: 'POST',
           headers: {
             'content-type': 'application/json',
+            [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
             [RUNNER_ID_HEADER]: options.runnerId,
             [RUNNER_PROOF_HEADER]: proof,
             [RUNNER_LEASE_HEADER]: options.leaseToken,
@@ -282,6 +304,7 @@ export async function startControlBridge(options: ControlBridgeOptions): Promise
           method: 'POST',
           headers: {
             'content-type': 'application/json',
+            [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
             [RUNNER_ID_HEADER]: options.runnerId,
             [RUNNER_PROOF_HEADER]: proof,
             [RUNNER_LEASE_HEADER]: options.leaseToken,
@@ -303,6 +326,7 @@ export async function startControlBridge(options: ControlBridgeOptions): Promise
         const upstream = await doFetch(baseUrl + pathWithQuery, {
           method: 'GET',
           headers: {
+            [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
             [RUNNER_ID_HEADER]: options.runnerId,
             [RUNNER_PROOF_HEADER]: proof,
             [RUNNER_LEASE_HEADER]: options.leaseToken,
@@ -314,11 +338,56 @@ export async function startControlBridge(options: ControlBridgeOptions): Promise
         res.end(respText)
         return
       }
+      const browserMatch = /^\/browser\/(navigate|interact|screenshot|close)$/u.exec(reqUrl.pathname)
+      if (req.method === 'POST' && browserMatch !== null) {
+        const raw = await readBody(req, 256 * 1024)
+        const text = raw.toString('utf8')
+        const action = browserMatch[1] as 'navigate' | 'interact' | 'screenshot' | 'close'
+        const pathMap = {
+          navigate: API.browserNavigate,
+          interact: API.browserInteract,
+          screenshot: API.browserScreenshot,
+          close: API.browserClose,
+        } as const
+        const pathWithQuery = pathMap[action]
+        const proof = createDeviceProof(privateKey, 'POST', pathWithQuery, Date.now(), text)
+        const ac = new AbortController()
+        const onResClose = (): void => {
+          if (!res.writableEnded) ac.abort()
+        }
+        res.once('close', onResClose)
+        let respText: string
+        let status: number
+        let contentType: string
+        try {
+          const upstream = await doFetch(baseUrl + pathWithQuery, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
+              [RUNNER_ID_HEADER]: options.runnerId,
+              [RUNNER_PROOF_HEADER]: proof,
+              [RUNNER_LEASE_HEADER]: options.leaseToken,
+            },
+            body: text,
+            signal: AbortSignal.any([bridgeAbort.signal, ac.signal, AbortSignal.timeout(45_000)]),
+          })
+          status = upstream.status
+          contentType = upstream.headers.get('content-type') ?? 'application/json'
+          respText = await upstream.text()
+        } finally {
+          res.removeListener('close', onResClose)
+        }
+        res.writeHead(status, { 'content-type': contentType })
+        res.end(respText)
+        return
+      }
       req.resume()
       sendJson(res, 404, { error: 'not_found' })
     })().catch((err: unknown) => {
       const message = err instanceof Error ? err.message : String(err)
       if (!res.headersSent) {
+        if (message === 'payload_too_large') res.setHeader('connection', 'close')
         sendJson(res, message === 'payload_too_large' ? 413 : 502, { error: message })
       } else {
         res.end()

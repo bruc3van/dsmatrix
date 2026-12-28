@@ -229,6 +229,7 @@ jobs:
           - runner
           - web
           - virtual-desktop
+          - browser-pool
     env:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ needs.validate.outputs.tag }}

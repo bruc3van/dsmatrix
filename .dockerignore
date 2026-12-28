@@ -9,6 +9,7 @@
 !packages/protocol
 !packages/security-policy
 !packages/orchestrator
+!packages/browser-pool
 !packages/runtime-reconciler/package.json
 !packages/knowledge-plugin/package.json
 !packages/enterprise-host-plugin/package.json

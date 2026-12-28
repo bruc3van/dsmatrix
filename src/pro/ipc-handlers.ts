@@ -225,7 +225,7 @@ export interface ProIpcHandlerDeps {
 const DEFAULT_EMERGENCY_STOP_SHORTCUT = 'CommandOrControl+Alt+Shift+Escape'
 const VALID_RUN_STATUSES = new Set([
   'queued', 'leased', 'running', 'awaiting_approval', 'awaiting_takeover',
-  'succeeded', 'failed', 'cancelled', 'timed_out',
+  'succeeded', 'failed', 'cancelled', 'timed_out', 'handed_off',
 ])
 const VALID_APPROVAL_STATUSES = new Set([
   'pending', 'approved', 'denied', 'answered', 'expired', 'cancelled',
@@ -955,6 +955,15 @@ export function registerProIpcHandlers(deps: ProIpcHandlerDeps): void {
       restartRequired,
     }
   })
+  ipcMain.handle(PRO_IPC.enterpriseWorkspaceGet, async (event) => {
+    deps.assertProductSender(event)
+    try {
+      const workspace = await deps.enterprise.getWorkspace()
+      return { ok: true, workspace }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  })
   ipcMain.handle(PRO_IPC.enterpriseRuns, async (event, status?: unknown) => {
     deps.assertProductSender(event)
     let validStatus: string | undefined
@@ -984,14 +993,16 @@ export function registerProIpcHandlers(deps: ProIpcHandlerDeps): void {
     deps.assertProductSender(event)
     const raw = (payload !== null && typeof payload === 'object' ? payload : {}) as {
       targetDeviceId?: unknown
+      targetCloudWorkspace?: unknown
       prompt?: unknown
       dshSessionId?: unknown
       permissionMode?: unknown
       timeoutSeconds?: unknown
     }
+    const targetCloudWorkspace = raw.targetCloudWorkspace === true
     const targetDeviceId = typeof raw.targetDeviceId === 'string' ? raw.targetDeviceId.trim() : ''
     const prompt = typeof raw.prompt === 'string' ? raw.prompt.trim() : ''
-    if (targetDeviceId === '' || prompt === '' || prompt.length > 32_000) {
+    if ((!targetCloudWorkspace && targetDeviceId === '') || prompt === '' || prompt.length > 32_000) {
       return { ok: false, error: 'invalid_run_payload' }
     }
     let permissionMode: 'workspace-write' | 'read-only' | 'danger-full-access' | undefined
@@ -1010,7 +1021,7 @@ export function registerProIpcHandlers(deps: ProIpcHandlerDeps): void {
     }
     try {
       const run = await deps.enterprise.createRun({
-        targetDeviceId,
+        ...(targetCloudWorkspace ? { targetCloudWorkspace: true } : { targetDeviceId }),
         prompt,
         ...(typeof raw.dshSessionId === 'string' && raw.dshSessionId.trim() !== '' ? { dshSessionId: raw.dshSessionId.trim() } : {}),
         ...(permissionMode !== undefined ? { permissionMode } : {}),

@@ -10,11 +10,12 @@ import { extname, join, normalize, resolve, sep } from 'node:path'
 import { createHash, createHmac, createPublicKey, randomBytes, type KeyObject } from 'node:crypto'
 import { pipeline } from 'node:stream/promises'
 import { createOrchestratorClient, type OrchestratorClient } from '@dsmatrix/orchestrator/client'
+import type { BrowserPoolClient } from '@dsmatrix/browser-pool/client'
 import {
-  API, APPROVAL_REQUEST_KINDS, APPROVAL_REQUEST_STATUSES, DEVICE_ID_HEADER, DEVICE_KINDS, DEVICE_PROOF_HEADER, DEVICE_PROOF_WINDOW_MS, ENROLLMENT_SCHEMA, IM_PROVIDERS, isLoopbackHost, isScriptPath, KB_RUN_TOKEN_PREFIX, keyFingerprint, mergeProfiles, OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION,
+  API, APPROVAL_REQUEST_KINDS, APPROVAL_REQUEST_STATUSES, DEVICE_ID_HEADER, DEVICE_KINDS, DEVICE_PROOF_HEADER, DEVICE_PROOF_WINDOW_MS, ENROLLMENT_SCHEMA, IM_PROVIDERS, isLoopbackHost, isScriptPath, KB_RUN_TOKEN_PREFIX, keyFingerprint, mergeProfiles, OAUTH_CLIENT_ID, ON_DEMAND_CLOUD_WORKSPACE_NODE_ID, PROTOCOL_HEADER, PROTOCOL_VERSION,
   RUNNER_ID_HEADER, RUNNER_LEASE_HEADER, RUNNER_PROOF_HEADER,
   signClientUpdateFeed, signDocument, TLS_CA_SCHEMA, verifyDeviceProof,
-  validateProfileSpec, type ApprovalRequestKind, type ApprovalRequestStatus, type AuditBatch, type ClientAccountOverview, type ClientSkillSubmission, type CompanyPluginItem, type ComputerNodeRecord, type CreateApprovalRequestInput, type DecideApprovalRequestInput, type DeviceAgentRuntimeReport, type DeviceKind, type DiscoveryResponse, type EnterpriseTlsCaDocument, type ImBindingTargetKind, type ImProvider, type ManagedMcpServer, type McpListResponse, type PersonalScheduleSyncRequest, type PluginInstallPolicy, type PluginListResponse, type ProfileSpec, type QuotaListResponse, type RunnerCompleteRequest, type RunnerEventInput, type SessionCatalogSyncRequest, type SkillListResponse, type SkillSubmissionListResponse, type Enrollment, type EnrollRequest, type StatusReport, type TaskRunPermissionMode, type WatchResponse, type WebWorkspaceStatus,
+  validateProfileSpec, type ApprovalRequestKind, type ApprovalRequestStatus, type AuditBatch, type ClientAccountOverview, type ClientSkillSubmission, type CompanyPluginItem, type ComputerNodeRecord, type CreateApprovalRequestInput, type DecideApprovalRequestInput, type DeviceAgentRuntimeReport, type DeviceKind, type DiscoveryResponse, type EnterpriseTlsCaDocument, type ImBindingTargetKind, type ImProvider, type ManagedMcpServer, type McpListResponse, type MemberWorkspaceSummary, type PersonalScheduleSyncRequest, type PluginInstallPolicy, type PluginListResponse, type ProfileSpec, type QuotaListResponse, type RunnerCompleteRequest, type RunnerEventInput, type SessionCatalogSyncRequest, type SkillListResponse, type SkillSubmissionListResponse, type Enrollment, type EnrollRequest, type StatusReport, type TaskRunPermissionMode, type WatchResponse, type WebWorkspaceKind, type WebWorkspaceStatus,
 } from '@dsmatrix/protocol'
 import {
   BUILTIN_DLP_RULES,
@@ -37,10 +38,11 @@ import { startAutomationScheduler, type SchedulerHandle } from './scheduler.ts'
 import { AUTH_PAGES_CSS, changePasswordPage, detectVisitorPlatform, deviceConfirmPage, deviceVerifyPage, DOWNLOAD_PORTAL_CSS, DOWNLOAD_PORTAL_SCRIPT, downloadPortalPage, messagePage, pageLanguage, signInPage, WORKSPACE_WAKE_CSS, WORKSPACE_WAKE_POLL_SCRIPT, type MessageAction, type PageLanguage } from './pages.ts'
 import { generateInitialPassword, hashPassword, validatePasswordStrength } from './password.ts'
 import { createComposer, GATEWAY_KEY_RENEW_BEFORE_MS, resolveComposeCapabilities, resolveKnowledgeCreationPolicy, type Composer } from './compose.ts'
-import type { DirectoryConfig, OidcConfig, ServerConfig } from './config.ts'
+import { DEFAULT_VD_IDLE_DEMOTE_MINUTES, DEFAULT_WEB_MAX_ACTIVE_PER_TENANT, type DirectoryConfig, type OidcConfig, type ServerConfig } from './config.ts'
 import { createSealer, newId, safeEqual, sha256 } from './crypto.ts'
 import { csvCell, parseCsv, sendCsv } from './csv.ts'
-import { createRevisionNotifier, isSerializationFailure, retryTransaction, type Db } from './db.ts'
+import { createRevisionNotifier, isSerializationFailure, leaderLockId, retryTransaction, type Db } from './db.ts'
+import { createBrowserGateway, type BrowserGatewayCaller } from './browser-gateway.ts'
 import { createGateway } from './gateway.ts'
 import { isEmergencyDlpBypassEnabled } from './gateway-dlp.ts'
 import { identityConfigFingerprint } from './identity/fingerprint.ts'
@@ -71,7 +73,7 @@ import { createSharedGatewayBudget, installProxy, PROXY_PREFIX } from './proxy.t
 import { createSecurityStore, validateSecurityPolicyUpdate, type SecurityStore } from './security-store.ts'
 import { createStore, isFullOrSplitAdminRole, PASSWORD_LOGIN_MODES, passwordLoginModeOf, ROLES, tenantBranding, tenantClientDownloadPortal, tenantClientUpdatePolicy, tenantPluginRegistry, type BindingTarget, type PasswordLoginMode, type Role, type Store, type TenantRecord, type User } from './store.ts'
 import { createWebProxy, signVncLaunchTicket, verifyVncLaunchTicket, WEB_COOKIE, type WebProxy } from './web-proxy.ts'
-import { createWebWorkspaceStore, validateUserPreferencesInput, type WebWorkspaceStore } from './web-workspace-store.ts'
+import { createWebWorkspaceStore, resolveWorkspaceTierSpec, validateUserPreferencesInput, type WebWorkspaceStore } from './web-workspace-store.ts'
 import { renderVncTakeoverPage, VNC_VIEWER_CSP, VNC_VIEWER_CSS, VNC_VIEWER_JS } from './vnc-page.ts'
 
 function redactMcp<T extends { config: ManagedMcpServer }>(item: T): T {
@@ -109,6 +111,7 @@ export interface AppOptions {
   db: Db
   fetchImpl?: typeof fetch
   orchestratorClient?: OrchestratorClient
+  browserPoolClient?: BrowserPoolClient
 }
 
 export interface StartupSignInSummary {
@@ -419,7 +422,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   await market.sealMcpConfigsAtRest()
   const metering = createMetering(db, store.tenantId, sealer, config, () => store.departments(), () => store.cacheVersion())
   const gatewayAdapter = createGateway(config.gateway, fetchImpl, db, store.tenantId)
-  const webWorkspaceStore = createWebWorkspaceStore(db, store.tenantId, config.publicUrl)
+  const webWorkspaceStore = createWebWorkspaceStore(db, store.tenantId, config.publicUrl, config)
   const orchestratorClient: OrchestratorClient | undefined = options.orchestratorClient
     ?? (config.orchestrator !== undefined
       ? createOrchestratorClient({ baseUrl: config.orchestrator.url, token: config.orchestrator.token, fetchImpl })
@@ -438,6 +441,15 @@ export async function createApp(options: AppOptions): Promise<App> {
     securityStore,
     webWorkspaceStore,
   )
+  const browserGateway = createBrowserGateway({
+    config,
+    store,
+    securityStore,
+    composer,
+    ...(options.browserPoolClient !== undefined ? { client: options.browserPoolClient } : {}),
+  })
+  const escalationFallbackTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  const inFlightEscalations = new Map<string, Promise<void>>()
   const resolvePersonApprovalActor = async (person: User): Promise<ApprovalActor> => {
     const tenant = await store.tenant()
     const caps = computeCapabilities({ id: person.id, name: person.name, role: person.role, hasPassword: person.has_password, person }, tenant, [])
@@ -488,15 +500,32 @@ export async function createApp(options: AppOptions): Promise<App> {
     sealer,
     approvalStore,
     onRunTerminal: async (run) => {
+      if (run.status === 'handed_off') return
       const isFailure = run.status === 'failed' || run.status === 'timed_out' || run.status === 'cancelled'
       const targets = new Map<string, { provider: 'feishu' | 'dingtalk' | 'wecom'; externalChatId: string; targetUserId: string }>()
       let jobName: string | undefined
+
+      const resolvePinnedEnabledBinding = async (providerRaw: string | null | undefined, chatIdRaw: string | null | undefined) => {
+        if (typeof providerRaw !== 'string' || typeof chatIdRaw !== 'string') return undefined
+        if (!(IM_PROVIDERS as readonly string[]).includes(providerRaw)) return undefined
+        const binding = await imGateway.resolveBinding(providerRaw as ImProvider, chatIdRaw)
+        if (binding === undefined || binding.enabled !== 1) return undefined
+        return binding
+      }
 
       if (run.job_id !== null) {
         const job = await automationStore.getJob(run.job_id)
         if (job === undefined) return
         if (job.notify_policy === 'on_failure' && !isFailure) return
         jobName = job.name
+        const pinnedJobBinding = await resolvePinnedEnabledBinding(run.im_provider, run.im_chat_id)
+        if (pinnedJobBinding !== undefined) {
+          targets.set(`${pinnedJobBinding.provider}:${pinnedJobBinding.external_chat_id}`, {
+            provider: pinnedJobBinding.provider,
+            externalChatId: pinnedJobBinding.external_chat_id,
+            targetUserId: run.triggered_by ?? run.user_id,
+          })
+        }
         const jobBindings = await imGateway.findActiveBindingsForJob(job.id)
         for (const b of jobBindings) {
           targets.set(`${b.provider}:${b.external_chat_id}`, {
@@ -523,6 +552,15 @@ export async function createApp(options: AppOptions): Promise<App> {
               targetUserId: b.target_user_id,
             })
           }
+        }
+      } else if (typeof run.im_provider === 'string' && typeof run.im_chat_id === 'string') {
+        const pinnedRunBinding = await resolvePinnedEnabledBinding(run.im_provider, run.im_chat_id)
+        if (pinnedRunBinding !== undefined) {
+          targets.set(`${pinnedRunBinding.provider}:${pinnedRunBinding.external_chat_id}`, {
+            provider: pinnedRunBinding.provider,
+            externalChatId: pinnedRunBinding.external_chat_id,
+            targetUserId: run.triggered_by ?? run.user_id,
+          })
         }
       } else if (run.trigger_kind === 'im') {
         const notifyUserId = run.triggered_by ?? run.user_id
@@ -615,6 +653,16 @@ export async function createApp(options: AppOptions): Promise<App> {
       sessionId: `console:${sha256(cookie).slice(0, 24)}`,
     }
   }
+  const runWithWorkspaceQuotaLock = async <T>(work: () => Promise<T>): Promise<T> => {
+    if (db.withBlockingLock !== undefined) {
+      let out!: T
+      await db.withBlockingLock(leaderLockId(store.tenantId, 'workspace-tier-quota'), async () => {
+        out = await work()
+      })
+      return out
+    }
+    return work()
+  }
   const webProxy = createWebProxy({
     config,
     store,
@@ -630,12 +678,109 @@ export async function createApp(options: AppOptions): Promise<App> {
     },
     resolveAdminActor: resolveAdminSessionActor,
     resolvePersonActor: resolvePersonApprovalActor,
+    resolveWorkspacePolicy: (person) => composer.effectiveWorkspacePolicy(person),
+    runWithWorkspaceQuotaLock,
     getRunTriggeredBy: async (runId: string): Promise<string | null> => {
       const run = await automationStore.getRun(runId)
       return run?.triggered_by ?? null
     },
   })
   webProxyRef.current = webProxy
+
+  const clearEscalationTimer = (workspaceId: string): void => {
+    const existing = escalationFallbackTimers.get(workspaceId)
+    if (existing !== undefined) {
+      clearTimeout(existing)
+      escalationFallbackTimers.delete(workspaceId)
+    }
+  }
+
+  const cancelPendingEscalationForWorkspace = async (workspaceId: string, reason: string, now = Date.now()): Promise<void> => {
+    clearEscalationTimer(workspaceId)
+    await webWorkspaceStore.updateWorkspace(workspaceId, { pendingWorkspaceKind: null }, now).catch(() => undefined)
+    const queuedEscalations = await db.all<{ id: string }>(
+      `SELECT id FROM task_runs
+       WHERE tenant_id = $1 AND target_workspace_id = $2 AND trigger_kind = 'escalation_resume' AND status = 'queued'`,
+      [store.tenantId, workspaceId],
+    )
+    for (const row of queuedEscalations) {
+      await automationStore.markQueuedRunFailed(row.id, 'workspace_escalation_cancelled', reason, now).catch(() => undefined)
+    }
+  }
+
+  const executeEscalationSwap = (workspaceId: string, resumeRunId: string): Promise<void> => {
+    clearEscalationTimer(workspaceId)
+    const existing = inFlightEscalations.get(workspaceId)
+    if (existing !== undefined) return existing
+    const task = (async () => {
+      const runSwap = async (): Promise<void> => {
+        const ws = await webWorkspaceStore.getWorkspace(workspaceId)
+        if (
+          ws === undefined
+          || ws.pending_workspace_kind !== 'virtual_desktop'
+          || Number(ws.kind_locked_by_admin ?? 0) === 1
+        ) {
+          return
+        }
+        const resumeRun = await automationStore.getRun(resumeRunId)
+        if (
+          resumeRun === undefined
+          || resumeRun.trigger_kind !== 'escalation_resume'
+          || resumeRun.status !== 'queued'
+          || resumeRun.cancelled === 1
+        ) {
+          await webWorkspaceStore.updateWorkspace(workspaceId, { pendingWorkspaceKind: null }).catch(() => undefined)
+          return
+        }
+        const previousKind: WebWorkspaceKind = ws.workspace_kind === 'virtual_desktop' ? 'virtual_desktop' : 'web'
+        const previousTierSpec = resolveWorkspaceTierSpec(config, previousKind)
+        try {
+          await webProxy.escalateWorkspaceInPlace(workspaceId, 'virtual_desktop')
+          await store.audit({
+            actorType: 'system',
+            actorId: ws.user_id,
+            action: 'workspace.escalated',
+            target: workspaceId,
+            detail: { targetKind: 'virtual_desktop', resumeRunId },
+          }).catch(() => undefined)
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err)
+          await webWorkspaceStore.updateWorkspace(workspaceId, {
+            status: 'error',
+            workspaceKind: previousKind,
+            memoryLimitBytes: previousTierSpec.memoryLimitBytes,
+            pendingWorkspaceKind: null,
+            lastGuiActiveAt: null,
+            internalEndpoint: null,
+            vncInternalEndpoint: null,
+          }).catch(() => undefined)
+          await automationStore.markQueuedRunFailed(
+            resumeRunId,
+            'workspace_escalation_failed',
+            `Virtual desktop escalation failed: ${message}`,
+          ).catch(() => undefined)
+          await store.audit({
+            actorType: 'system',
+            actorId: ws.user_id,
+            action: 'workspace.escalation_failed',
+            target: workspaceId,
+            detail: { resumeRunId, reason: message.slice(0, 500) },
+          }).catch(() => undefined)
+        }
+      }
+      if (db.withBlockingLock !== undefined) {
+        await db.withBlockingLock(leaderLockId(store.tenantId, `workspace-escalate:${workspaceId}`), runSwap)
+      } else {
+        await runSwap()
+      }
+    })().finally(() => {
+      if (inFlightEscalations.get(workspaceId) === task) {
+        inFlightEscalations.delete(workspaceId)
+      }
+    })
+    inFlightEscalations.set(workspaceId, task)
+    return task
+  }
   const router = createRouter()
   /** The server's own address, named on browser pages so people can see who serves them. */
   const host = (): string => { try { return new URL(config.publicUrl).host } catch { return '' } }
@@ -683,16 +828,92 @@ export async function createApp(options: AppOptions): Promise<App> {
               console.warn('[scheduler] failed to wake workspace for personal schedule:', ws.id, err)
             }
           }
+          // Recover stale pending escalations left behind after multi-replica / server restart.
+          const stalePending = await webWorkspaceStore.listStalePendingEscalations(now - 90_000)
+          for (const staleWs of stalePending) {
+            if (inFlightEscalations.has(staleWs.id)) continue
+            await cancelPendingEscalationForWorkspace(
+              staleWs.id,
+              'Virtual desktop escalation timed out during server handoff',
+              now,
+            )
+            await store.audit({
+              actorType: 'system',
+              actorId: staleWs.user_id,
+              action: 'workspace.escalation_stale_recovered',
+              target: staleWs.id,
+            }).catch(() => undefined)
+          }
+          // Tier 1: Demote idle virtual_desktop workspaces back to lightweight web tier.
+          const defaultDemoteMinutes = config.orchestrator?.vdIdleDemoteMinutes ?? DEFAULT_VD_IDLE_DEMOTE_MINUTES
+          const scanMinMinutes = Math.min(5, defaultDemoteMinutes)
+          const demoteCandidates = await webWorkspaceStore.listRunningVirtualDesktopsForDemotion(
+            now - scanMinMinutes * 60_000,
+            now,
+          )
+          for (const ws of demoteCandidates) {
+            if (wokenIds.has(ws.id)) continue
+            if (webProxy.hasActiveVncTunnel(ws.id)) continue
+            const owner = await store.user(ws.user_id)
+            if (owner === undefined) continue
+            const policy = await composer.effectiveWorkspacePolicy(owner)
+            if (!policy.allowedKinds.includes('web')) continue
+            const effectiveMinutes = Math.max(5, policy.vdIdleDemoteMinutes)
+            const checkNow = Date.now()
+            const guiBeforeMs = checkNow - effectiveMinutes * 60_000
+            const lastGui = Number(ws.last_gui_active_at ?? ws.started_at ?? ws.updated_at)
+            if (lastGui > guiBeforeMs) continue
+            if (webProxy.hasActiveAppTunnel(ws.id)) {
+              const lastBiz = webProxy.lastAppBusinessActivityAt(ws.id) ?? Number(ws.last_active_at ?? ws.started_at ?? ws.updated_at)
+              const appQuietThresholdMs = Math.max(effectiveMinutes, 15) * 60_000
+              if (checkNow - lastBiz < appQuietThresholdMs) continue
+            }
+            // Fresh per-workspace SQL + tunnel check immediately before stopping to prevent TOCTOU.
+            const fresh = await webWorkspaceStore.isWorkspaceStillIdle(ws.id, {
+              now: checkNow,
+              guiIdleBeforeMs: guiBeforeMs,
+              requireVirtualDesktopUnlocked: true,
+            })
+            if (fresh === undefined || webProxy.hasActiveVncTunnel(fresh.id)) continue
+            try {
+              await webProxy.sleepWorkspace(fresh)
+              const webTier = resolveWorkspaceTierSpec(config, 'web')
+              const demoted = await webWorkspaceStore.updateWorkspace(fresh.id, {
+                workspaceKind: 'web',
+                memoryLimitBytes: webTier.memoryLimitBytes,
+                lastGuiActiveAt: null,
+                vncInternalEndpoint: null,
+                expectedStatus: 'sleeping',
+                requireNoPendingEscalation: true,
+              }, Date.now())
+              if (demoted !== undefined) {
+                slept += 1
+                await store.audit({
+                  actorType: 'system',
+                  actorId: fresh.user_id,
+                  action: 'workspace.demoted_idle',
+                  target: fresh.id,
+                  detail: { fromKind: 'virtual_desktop', toKind: 'web', effectiveMinutes },
+                })
+              }
+            } catch (err) {
+              console.warn('[scheduler] failed to demote idle virtual_desktop workspace:', ws.id, err)
+            }
+          }
+
+          // Tier 2: Sleep all idle running workspaces.
           const idleMinutes = config.orchestrator?.idleTimeoutMinutes ?? 30
           const idleBeforeMs = now - idleMinutes * 60_000
-          const idleSpaces = await webWorkspaceStore.listIdleRunningWorkspaces(idleBeforeMs)
+          const idleSpaces = await webWorkspaceStore.listIdleRunningWorkspaces(idleBeforeMs, now)
           for (const ws of idleSpaces) {
             if (wokenIds.has(ws.id)) continue
             if (webProxy.activeTunnelCountForWorkspace(ws.id) > 0) continue
-            const fresh = await webWorkspaceStore.getWorkspace(ws.id)
-            if (fresh === undefined || fresh.status !== 'running') continue
-            const lastActive = Number(fresh.last_active_at ?? fresh.started_at ?? fresh.updated_at)
-            if (lastActive > idleBeforeMs) continue
+            const checkNow = Date.now()
+            const fresh = await webWorkspaceStore.isWorkspaceStillIdle(ws.id, {
+              now: checkNow,
+              activeIdleBeforeMs: checkNow - idleMinutes * 60_000,
+            })
+            if (fresh === undefined || webProxy.activeTunnelCountForWorkspace(fresh.id) > 0) continue
             try {
               await webProxy.sleepWorkspace(fresh)
               slept += 1
@@ -1273,10 +1494,16 @@ export async function createApp(options: AppOptions): Promise<App> {
     const ws = await webWorkspaceStore.getWorkspace(ctx.params['id'] ?? '')
     if (ws === undefined) throw new HttpError(404, 'workspace_not_found')
     if (ws.user_id !== sessionCheck.person.id) throw new HttpError(403, 'workspace_forbidden')
+    const wsKind: WebWorkspaceKind = ws.workspace_kind === 'virtual_desktop' ? 'virtual_desktop' : 'web'
+    const pendingKind: WebWorkspaceKind | null = ws.pending_workspace_kind === 'virtual_desktop' || ws.pending_workspace_kind === 'web'
+      ? ws.pending_workspace_kind
+      : null
     sendJson(ctx.res, 200, {
       id: ws.id,
       status: ws.status,
-      ready: ws.status === 'running' && ws.internal_endpoint !== null && ws.internal_endpoint !== '',
+      workspaceKind: wsKind,
+      pendingWorkspaceKind: pendingKind,
+      ready: ws.status === 'running' && pendingKind === null && ws.internal_endpoint !== null && ws.internal_endpoint !== '',
       appUrl: `${new URL(config.publicUrl).origin}/app/${encodeURIComponent(ws.id)}/`,
       updatedAt: new Date(Number(ws.updated_at)).toISOString(),
     })
@@ -3229,7 +3456,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   router.get(API.computerNodes, async (ctx) => {
     const { person } = await device(ctx)
     const now = Date.now()
-    const [devRows, ws] = await Promise.all([
+    const [devRows, ws, wsPolicy] = await Promise.all([
       db.all<{
         id: string
         hostname: string | null
@@ -3243,6 +3470,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         [store.tenantId, person.id],
       ),
       webWorkspaceStore.getWorkspaceByUser(person.id),
+      composer.effectiveWorkspacePolicy(person),
     ])
     const nodes: ComputerNodeRecord[] = devRows.map((d) => {
       const kind = (d.device_kind ?? 'desktop') as DeviceKind
@@ -3252,6 +3480,9 @@ export async function createApp(options: AppOptions): Promise<App> {
       const online = isWsDevice
         ? ws.status === 'running'
         : (now - Number(d.last_seen_at) <= 5 * 60_000)
+      const remoteDispatchEnabled = kind === 'web_managed'
+        ? wsPolicy.cloudExecutionEnabled
+        : (kind === 'computer_node' || Number(d.remote_dispatch_enabled ?? 0) === 1)
       return {
         deviceId: d.id,
         hostname: d.hostname ?? d.id,
@@ -3261,12 +3492,34 @@ export async function createApp(options: AppOptions): Promise<App> {
         workspaceId: isWsDevice ? ws.id : null,
         workspaceKind: wsKind,
         workspaceStatus: isWsDevice ? ws.status : null,
+        ...(isWsDevice ? { workspaceProvisioning: 'provisioned' as const } : {}),
         vncAvailable,
-        remoteDispatchEnabled: kind === 'computer_node' || kind === 'web_managed' || Number(d.remote_dispatch_enabled ?? 0) === 1,
+        remoteDispatchEnabled,
         online,
         lastSeenAt: new Date(Number(d.last_seen_at)).toISOString(),
       }
     })
+    const hasEnrolledWorkspace = ws !== undefined && ws.device_id !== null && nodes.some((n) => n.deviceId === ws.device_id)
+    if (wsPolicy.cloudExecutionEnabled && orchestratorClient !== undefined && !hasEnrolledWorkspace) {
+      const kind: WebWorkspaceKind = ws !== undefined
+        ? (ws.workspace_kind === 'virtual_desktop' ? 'virtual_desktop' : 'web')
+        : wsPolicy.defaultKind
+      nodes.unshift({
+        deviceId: ON_DEMAND_CLOUD_WORKSPACE_NODE_ID,
+        hostname: 'cloud-workspace',
+        platform: 'linux',
+        arch: 'x64',
+        deviceKind: 'web_managed',
+        workspaceId: ws?.id ?? null,
+        workspaceKind: kind,
+        workspaceStatus: ws?.status ?? 'sleeping',
+        workspaceProvisioning: 'on_demand',
+        vncAvailable: false,
+        remoteDispatchEnabled: true,
+        online: true,
+        lastSeenAt: new Date(ws !== undefined ? Number(ws.updated_at) : now).toISOString(),
+      })
+    }
     sendJson(ctx.res, 200, { nodes })
   })
 
@@ -3467,8 +3720,31 @@ export async function createApp(options: AppOptions): Promise<App> {
     })
   })
 
+  const formatMemberRunBase = (
+    r: NonNullable<Awaited<ReturnType<typeof automationStore.getRun>>>,
+    protocol = PROTOCOL_VERSION,
+  ) => {
+    const legacy = protocol < 18
+    const mappedStatus = legacy && r.status === 'handed_off' ? 'cancelled' : r.status
+    const mappedTrigger = legacy && r.trigger_kind === 'escalation_resume' ? 'remote' : r.trigger_kind
+    const mappedError = legacy && r.status === 'handed_off' && (r.error_summary === null || r.error_summary === '')
+      ? 'handed_off_to_virtual_desktop'
+      : r.error_summary
+    return {
+      ...r,
+      status: mappedStatus,
+      trigger_kind: mappedTrigger,
+      error_summary: mappedError,
+      parentRunId: r.parent_run_id ?? null,
+      handedOffToRunId: r.handed_off_to_run_id ?? null,
+      gateway_key_sealed: undefined,
+      gateway_key_hash: undefined,
+      lease_token: undefined,
+    }
+  }
+
   router.get(API.runs, async (ctx) => {
-    const { person } = await device(ctx)
+    const { person, protocol } = await device(ctx)
     const limit = parseBoundedInt(ctx.url.searchParams.get('limit'), 50, 1, 200)
     const runs = await automationStore.listRuns({
       userId: person.id,
@@ -3504,63 +3780,123 @@ export async function createApp(options: AppOptions): Promise<App> {
       artsByRun.set(a.run_id, list)
     }
     sendJson(ctx.res, 200, {
-      runs: runs.map((r) => ({
-        ...r,
-        gateway_key_sealed: undefined,
-        gateway_key_hash: undefined,
-        lease_token: undefined,
-        deviceId: r.device_id,
-        targetDeviceId: r.device_id,
-        deviceName: r.device_id !== null ? (deviceById.get(r.device_id) ?? r.device_id) : null,
-        triggerKind: r.trigger_kind,
-        errorSummary: r.error_summary,
-        queuedAt: new Date(Number(r.queued_at)).toISOString(),
-        startedAt: r.started_at !== null ? new Date(Number(r.started_at)).toISOString() : null,
-        finishedAt: r.finished_at !== null ? new Date(Number(r.finished_at)).toISOString() : null,
-        artifacts: artsByRun.get(r.id) ?? [],
-        timedOut: r.timed_out === 1,
-        cancelled: r.cancelled === 1,
-      })),
+      runs: runs.map((r) => {
+        const base = formatMemberRunBase(r, protocol)
+        return {
+          ...base,
+          deviceId: r.device_id,
+          targetDeviceId: r.device_id,
+          deviceName: r.device_id !== null ? (deviceById.get(r.device_id) ?? r.device_id) : null,
+          triggerKind: base.trigger_kind,
+          errorSummary: base.error_summary,
+          queuedAt: new Date(Number(r.queued_at)).toISOString(),
+          startedAt: r.started_at !== null ? new Date(Number(r.started_at)).toISOString() : null,
+          finishedAt: r.finished_at !== null ? new Date(Number(r.finished_at)).toISOString() : null,
+          artifacts: artsByRun.get(r.id) ?? [],
+          timedOut: r.timed_out === 1,
+          cancelled: r.cancelled === 1,
+        }
+      }),
     })
   })
 
-  const formatMemberRunBase = (r: NonNullable<Awaited<ReturnType<typeof automationStore.getRun>>>) => ({
-    ...r,
-    gateway_key_sealed: undefined,
-    gateway_key_hash: undefined,
-    lease_token: undefined,
-  })
-
   router.post(API.runs, async (ctx) => {
-    const { person, body } = await device(ctx, { touchActivity: true })
+    const { person, body, protocol } = await device(ctx, { touchActivity: true })
     const payload = (body !== null && typeof body === 'object' ? body : {}) as Record<string, unknown>
-    const targetDeviceId = typeof payload['targetDeviceId'] === 'string' ? payload['targetDeviceId'].trim() : ''
+    const targetCloudWorkspace = payload['targetCloudWorkspace'] === true
+    const rawTargetDeviceId = typeof payload['targetDeviceId'] === 'string' ? payload['targetDeviceId'].trim() : ''
+    const isOnDemandCloud = targetCloudWorkspace || rawTargetDeviceId === ON_DEMAND_CLOUD_WORKSPACE_NODE_ID
     const prompt = typeof payload['prompt'] === 'string' ? payload['prompt'] : ''
     const dshSessionId = typeof payload['dshSessionId'] === 'string' ? payload['dshSessionId'].trim() : undefined
     const permissionMode = typeof payload['permissionMode'] === 'string' ? payload['permissionMode'] as TaskRunPermissionMode : undefined
     const timeoutSeconds = typeof payload['timeoutSeconds'] === 'number' && Number.isFinite(payload['timeoutSeconds'])
       ? payload['timeoutSeconds']
       : undefined
+
+    const wakeWorkspaceWithCompensation = (
+      ws: NonNullable<Awaited<ReturnType<typeof webWorkspaceStore.getWorkspace>>>,
+      runId: string,
+    ): void => {
+      if (orchestratorClient === undefined) return
+      const needsWake = ws.status === 'sleeping'
+        || ws.status === 'error'
+        || ws.status === 'starting'
+        || ws.device_id === null
+        || (ws.status === 'running' && (ws.internal_endpoint === null || ws.internal_endpoint === ''))
+      if (!needsWake) return
+      void webProxy.ensureWorkspaceRunning(ws, ws.device_id === null ? { forceVerify: true } : undefined)
+        .catch(async (err: unknown) => {
+          const message = err instanceof Error ? err.message : String(err)
+          await automationStore.markQueuedRunFailed(
+            runId,
+            'workspace_wake_failed',
+            `Cloud workspace failed to start: ${message}`,
+          ).catch(() => undefined)
+        })
+    }
+
+    if (isOnDemandCloud) {
+      const wsPolicy = await composer.effectiveWorkspacePolicy(person)
+      if (!wsPolicy.cloudExecutionEnabled) {
+        throw new HttpError(403, 'cloud_execution_disabled', 'Hosted cloud workspace execution is disabled by your organisation policy')
+      }
+      if (orchestratorClient === undefined) {
+        throw new HttpError(503, 'orchestrator_not_configured', 'Hosted workspace orchestrator is not configured')
+      }
+      let ws = await webWorkspaceStore.getWorkspaceByUser(person.id)
+      if (ws === undefined) {
+        const tierSpec = resolveWorkspaceTierSpec(config, wsPolicy.defaultKind)
+        ws = await webWorkspaceStore.getOrCreateWorkspace(person.id, {
+          diskQuotaBytes: tierSpec.diskQuotaBytes,
+          memoryLimitBytes: tierSpec.memoryLimitBytes,
+          workspaceKind: wsPolicy.defaultKind,
+        })
+      }
+      if (ws.device_id === null && dshSessionId !== undefined && dshSessionId !== '') {
+        throw new HttpError(400, 'session_requires_enrolled_device', 'cannot attach session before cloud workspace completes initial bootstrap')
+      }
+      const run = await automationStore.createMemberRun({
+        userId: person.id,
+        triggeredBy: person.id,
+        ...(ws.device_id !== null ? { targetDeviceId: ws.device_id } : {}),
+        targetWorkspaceId: ws.id,
+        prompt,
+        triggerKind: 'remote',
+        ...(dshSessionId !== undefined && dshSessionId !== '' ? { dshSessionId } : {}),
+        ...(permissionMode !== undefined ? { permissionMode } : {}),
+        ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+      })
+      wakeWorkspaceWithCompensation(ws, run.id)
+      sendJson(ctx.res, 201, formatMemberRunBase(run, protocol))
+      return
+    }
+
+    const wsByDevice = rawTargetDeviceId !== '' ? await webWorkspaceStore.getWorkspaceByDevice(rawTargetDeviceId) : undefined
+    if (wsByDevice !== undefined) {
+      const wsPolicy = await composer.effectiveWorkspacePolicy(person)
+      if (!wsPolicy.cloudExecutionEnabled) {
+        throw new HttpError(403, 'cloud_execution_disabled', 'Hosted cloud workspace execution is disabled by your organisation policy')
+      }
+    }
     const run = await automationStore.createMemberRun({
       userId: person.id,
       triggeredBy: person.id,
-      targetDeviceId,
+      targetDeviceId: rawTargetDeviceId,
+      ...(wsByDevice !== undefined ? { targetWorkspaceId: wsByDevice.id } : {}),
       prompt,
       triggerKind: 'remote',
       ...(dshSessionId !== undefined && dshSessionId !== '' ? { dshSessionId } : {}),
       ...(permissionMode !== undefined ? { permissionMode } : {}),
       ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
     })
-    // Wake sleeping or errored managed workspace automatically when dispatched to its device.
-    const ws = await webWorkspaceStore.getWorkspaceByDevice(targetDeviceId)
-    if (ws !== undefined && (ws.status === 'sleeping' || ws.status === 'error') && orchestratorClient !== undefined) {
-      void webProxy.ensureWorkspaceRunning(ws).catch(() => undefined)
+    if (wsByDevice !== undefined) {
+      wakeWorkspaceWithCompensation(wsByDevice, run.id)
     }
-    sendJson(ctx.res, 201, formatMemberRunBase(run))
+    sendJson(ctx.res, 201, formatMemberRunBase(run, protocol))
   })
 
   router.get(API.runs + '/:id', async (ctx) => {
-    const { person } = await device(ctx)
+    const { person, protocol } = await device(ctx)
     const runId = ctx.params['id'] ?? ''
     const run = await automationStore.getRun(runId)
     if (run === undefined) throw new HttpError(404, 'run_not_found')
@@ -3574,7 +3910,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     ])
     sendJson(ctx.res, 200, {
       run: {
-        ...formatMemberRunBase(run),
+        ...formatMemberRunBase(run, protocol),
         timedOut: run.timed_out === 1,
         cancelled: run.cancelled === 1,
       },
@@ -3594,7 +3930,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.post(API.runs + '/:id/cancel', async (ctx) => {
-    const { person, body } = await device(ctx, { touchActivity: true })
+    const { person, body, protocol } = await device(ctx, { touchActivity: true })
     const runId = ctx.params['id'] ?? ''
     const run = await automationStore.getRun(runId)
     if (run === undefined) throw new HttpError(404, 'run_not_found')
@@ -3606,15 +3942,373 @@ export async function createApp(options: AppOptions): Promise<App> {
       ? payload['reason'].trim().slice(0, 200)
       : 'user_cancelled'
     const cancelled = await automationStore.cancelRun(runId, person.id, reason, 'user')
-    sendJson(ctx.res, 200, formatMemberRunBase(cancelled))
+    sendJson(ctx.res, 200, formatMemberRunBase(cancelled, protocol))
+  })
+
+  // Hosted workspace tier inspection, autonomous two-phase escalation & GUI activity.
+  router.get(API.workspace, async (ctx) => {
+    let person: User | undefined
+    const hasDeviceHeaders = bearer(ctx.req) !== undefined && typeof ctx.req.headers[DEVICE_ID_HEADER] === 'string'
+    if (hasDeviceHeaders) {
+      person = (await device(ctx)).person
+    } else {
+      const webToken = cookies(ctx.req)[WEB_COOKIE]
+      if (webToken !== undefined && webToken !== '') {
+        const check = await auth.authenticateWeb(webToken, { touch: true })
+        if (check.status === 'ok') person = check.person
+      }
+    }
+    if (person === undefined) throw new HttpError(401, 'unauthorized')
+    const [ws, policy, counts] = await Promise.all([
+      webWorkspaceStore.getWorkspaceByUser(person.id),
+      composer.effectiveWorkspacePolicy(person),
+      webWorkspaceStore.countActiveWorkspacesByKind(),
+    ])
+    const wsKind: WebWorkspaceKind = ws !== undefined
+      ? (ws.workspace_kind === 'virtual_desktop' ? 'virtual_desktop' : 'web')
+      : policy.defaultKind
+    const pendingKind: WebWorkspaceKind | null = ws?.pending_workspace_kind === 'virtual_desktop' || ws?.pending_workspace_kind === 'web'
+      ? ws.pending_workspace_kind
+      : null
+    const summary: MemberWorkspaceSummary = {
+      workspaceId: ws?.id ?? null,
+      workspaceKind: wsKind,
+      pendingWorkspaceKind: pendingKind,
+      status: ws?.status ?? null,
+      provisioned: ws !== undefined && ws.device_id !== null,
+      cloudExecutionEnabled: policy.cloudExecutionEnabled,
+      allowedKinds: [...policy.allowedKinds],
+      autoEscalate: policy.autoEscalate,
+      browserPoolEnabled: policy.browserPoolEnabled && browserGateway.isConfigured(),
+      lockedByAdmin: Number(ws?.kind_locked_by_admin ?? 0) === 1,
+      virtualDesktopAvailable: config.orchestrator?.virtualDesktopImage !== undefined && policy.allowedKinds.includes('virtual_desktop'),
+      quota: {
+        webActive: counts.webActive,
+        virtualDesktopActive: counts.virtualDesktopActive,
+        virtualDesktopMaxActive: config.orchestrator?.virtualDesktopMaxActive ?? 5,
+        totalActive: counts.totalActive,
+        totalMaxActive: config.orchestrator?.maxActivePerTenant ?? DEFAULT_WEB_MAX_ACTIVE_PER_TENANT,
+      },
+    }
+    sendJson(ctx.res, 200, summary)
+  })
+
+  router.post(API.workspaceEscalate, async (ctx) => {
+    const { person, deviceId, body } = await device(ctx, { touchActivity: true })
+    if (orchestratorClient === undefined) {
+      throw new HttpError(503, 'orchestrator_not_configured', 'Hosted workspace orchestrator is not configured')
+    }
+    if (config.orchestrator?.virtualDesktopImage === undefined) {
+      throw new HttpError(503, 'virtual_desktop_image_not_configured', 'DSMATRIX_VIRTUAL_DESKTOP_IMAGE is not configured')
+    }
+    const payload = (body !== null && typeof body === 'object' ? body : {}) as Record<string, unknown>
+    const targetKind = payload['targetKind'] === 'virtual_desktop' ? 'virtual_desktop' : undefined
+    if (targetKind === undefined) {
+      throw new HttpError(400, 'invalid_target_kind', 'targetKind must be virtual_desktop')
+    }
+    const sessionId = typeof payload['sessionId'] === 'string' ? payload['sessionId'].trim() : ''
+    if (sessionId === '' || !/^[A-Za-z0-9._:-]{1,128}$/u.test(sessionId)) {
+      throw new HttpError(400, 'invalid_session_id', 'valid sessionId is required for escalation')
+    }
+    const reason = typeof payload['reason'] === 'string' ? payload['reason'].trim().slice(0, 1000) : ''
+    if (reason === '') {
+      throw new HttpError(400, 'invalid_reason', 'reason is required')
+    }
+    const currentRunId = typeof payload['currentRunId'] === 'string' && payload['currentRunId'].trim() !== ''
+      ? payload['currentRunId'].trim()
+      : null
+    const resumePrompt = typeof payload['resumePrompt'] === 'string' && payload['resumePrompt'].trim() !== ''
+      ? payload['resumePrompt'].trim().slice(0, 4000)
+      : `The workspace has been escalated to a full virtual desktop (reason: ${reason}). Continue the previous task from this session.`
+
+    const policy = await composer.effectiveWorkspacePolicy(person)
+    if (!policy.autoEscalate || !policy.allowedKinds.includes('virtual_desktop')) {
+      throw new HttpError(403, 'workspace_escalation_forbidden', 'Autonomous escalation to virtual desktop is disabled by policy')
+    }
+
+    const vdMaxActive = config.orchestrator.virtualDesktopMaxActive
+    const now = Date.now()
+    const outcome = await runWithWorkspaceQuotaLock(() =>
+      retryTransaction(db, async (tx) => {
+        const ws = await tx.get<{
+          id: string
+          user_id: string
+          device_id: string | null
+          workspace_kind: string
+          kind_locked_by_admin: number
+          pending_workspace_kind: string | null
+          status: string
+        }>(
+          'SELECT id, user_id, device_id, workspace_kind, kind_locked_by_admin, pending_workspace_kind, status FROM web_workspaces WHERE tenant_id = $1 AND device_id = $2',
+          [store.tenantId, deviceId],
+        )
+        if (ws === undefined || ws.user_id !== person.id) {
+          throw new HttpError(403, 'workspace_forbidden', 'escalation must originate from your enrolled managed workspace')
+        }
+        if (ws.status !== 'running') {
+          throw new HttpError(409, 'workspace_not_running', 'Workspace must be running to escalate')
+        }
+        if (Number(ws.kind_locked_by_admin ?? 0) === 1) {
+          throw new HttpError(403, 'workspace_kind_locked', 'Workspace tier is locked by administrator')
+        }
+        if (ws.pending_workspace_kind !== null) {
+          throw new HttpError(409, 'workspace_already_escalating', 'Workspace escalation is already in progress')
+        }
+        if (ws.workspace_kind === 'virtual_desktop') {
+          throw new HttpError(409, 'workspace_already_virtual_desktop', 'Workspace is already running as virtual_desktop')
+        }
+        if (webProxy.hasActiveVncTunnel(ws.id)) {
+          throw new HttpError(409, 'workspace_busy', 'Workspace has an active VNC tunnel')
+        }
+
+        let parentRun: {
+          id: string
+          job_id: string | null
+          triggered_by: string | null
+          user_id: string
+          device_id: string | null
+          parent_run_id: string | null
+          status: string
+          cancelled: number
+          gateway_key_sealed: string | null
+          im_provider: string | null
+          im_chat_id: string | null
+          required_labels_json: string
+          allowed_models_json: string | null
+          default_model: string | null
+          allowed_mcp_ids_json: string | null
+          allowed_skill_ids_json: string | null
+          allowed_kb_space_ids_json: string | null
+          kb_preload_files: number
+          security_profile: string
+          permission_mode: string
+          timeout_seconds: number
+        } | undefined
+        if (currentRunId !== null) {
+          parentRun = await tx.get(
+            `SELECT id, job_id, triggered_by, user_id, device_id, parent_run_id, status, cancelled, gateway_key_sealed, im_provider, im_chat_id,
+                    required_labels_json, allowed_models_json, default_model, allowed_mcp_ids_json,
+                    allowed_skill_ids_json, allowed_kb_space_ids_json, kb_preload_files,
+                    security_profile, permission_mode, timeout_seconds
+             FROM task_runs WHERE tenant_id = $1 AND id = $2`,
+            [store.tenantId, currentRunId],
+          )
+          if (parentRun === undefined || parentRun.user_id !== person.id || parentRun.device_id !== deviceId) {
+            throw new HttpError(403, 'forbidden', 'currentRunId does not belong to this workspace')
+          }
+          if (Number(parentRun.cancelled) === 1) {
+            throw new HttpError(409, 'run_cancelled', 'currentRunId has already been cancelled')
+          }
+          if (parentRun.parent_run_id !== null) {
+            throw new HttpError(409, 'workspace_escalation_limit_reached', 'A single task chain may escalate at most once')
+          }
+          if (parentRun.status !== 'leased' && parentRun.status !== 'running') {
+            throw new HttpError(409, 'run_not_active', 'currentRunId is not actively running')
+          }
+        }
+
+        const otherRuns = currentRunId !== null
+          ? await tx.get<{ n: number }>(
+              `SELECT COUNT(*) AS n FROM task_runs
+               WHERE tenant_id = $1
+                 AND (device_id = $2 OR target_workspace_id = $3)
+                 AND id <> $4
+                 AND status IN ('queued', 'leased', 'running', 'awaiting_approval', 'awaiting_takeover')`,
+              [store.tenantId, deviceId, ws.id, currentRunId],
+            )
+          : await tx.get<{ n: number }>(
+              `SELECT COUNT(*) AS n FROM task_runs
+               WHERE tenant_id = $1
+                 AND (device_id = $2 OR target_workspace_id = $3)
+                 AND status IN ('queued', 'leased', 'running', 'awaiting_approval', 'awaiting_takeover')`,
+              [store.tenantId, deviceId, ws.id],
+            )
+        if (Number(otherRuns?.n ?? 0) > 0) {
+          throw new HttpError(409, 'workspace_busy', 'Workspace has other queued or active runs')
+        }
+
+        const pendingApprovals = await tx.get<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM approval_requests WHERE tenant_id = $1 AND device_id = $2 AND status = 'pending' AND expires_at > $3",
+          [store.tenantId, deviceId, now],
+        )
+        if (Number(pendingApprovals?.n ?? 0) > 0) {
+          throw new HttpError(409, 'workspace_busy', 'Workspace has pending approval requests')
+        }
+
+        const counts = await webWorkspaceStore.countActiveWorkspacesByKind(tx)
+        if (counts.virtualDesktopActive >= vdMaxActive) {
+          throw new HttpError(429, 'workspace_tier_quota_exceeded', 'Virtual desktop active concurrency quota reached')
+        }
+
+        await tx.run(
+          'UPDATE web_workspaces SET pending_workspace_kind = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4',
+          ['virtual_desktop', now, store.tenantId, ws.id],
+        )
+        await tx.run(
+          `INSERT INTO session_catalog (tenant_id, user_id, device_id, dsh_session_id, title, workspace_label, preset, turn_count, updated_at, deleted_at)
+           VALUES ($1, $2, $3, $4, $5, NULL, NULL, 1, $6, NULL)
+           ON CONFLICT (tenant_id, user_id, device_id, dsh_session_id) DO NOTHING`,
+          [store.tenantId, person.id, deviceId, sessionId, 'Escalated session', now],
+        )
+
+        const resumeRunId = newId('run')
+        await tx.run(
+          `INSERT INTO task_runs (
+             id, tenant_id, job_id, trigger_kind, triggered_by, user_id, runner_id, device_id, target_workspace_id,
+             parent_run_id, handed_off_to_run_id, im_provider, im_chat_id,
+             required_labels_json, allowed_models_json, default_model, allowed_mcp_ids_json,
+             allowed_skill_ids_json, allowed_kb_space_ids_json, kb_preload_files,
+             security_profile, permission_mode, timeout_seconds, gateway_key_sealed, gateway_key_hash, dsh_session_id,
+             prompt, status, attempt, max_attempts, queued_at
+           ) VALUES ($1, $2, $3, 'escalation_resume', $4, $5, NULL, $6, $7, $8, NULL, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, NULL, NULL, $21, $22, 'queued', 0, 1, $23)`,
+          [
+            resumeRunId,
+            store.tenantId,
+            parentRun?.job_id ?? null,
+            parentRun?.triggered_by ?? person.id,
+            person.id,
+            deviceId,
+            ws.id,
+            parentRun?.id ?? null,
+            parentRun?.im_provider ?? null,
+            parentRun?.im_chat_id ?? null,
+            parentRun?.required_labels_json ?? '[]',
+            parentRun?.allowed_models_json ?? null,
+            parentRun?.default_model ?? null,
+            parentRun?.allowed_mcp_ids_json ?? null,
+            parentRun?.allowed_skill_ids_json ?? null,
+            parentRun?.allowed_kb_space_ids_json ?? null,
+            parentRun?.kb_preload_files ?? 0,
+            parentRun?.security_profile ?? 'strict',
+            parentRun?.permission_mode ?? 'workspace-write',
+            parentRun?.timeout_seconds ?? 1800,
+            sessionId,
+            resumePrompt,
+            now,
+          ],
+        )
+
+        if (parentRun !== undefined) {
+          const updatedParent = await tx.run(
+            `UPDATE task_runs
+             SET status = 'handed_off',
+                 handed_off_to_run_id = $1,
+                 final_reason = 'handed_off_to_virtual_desktop',
+                 finished_at = $2,
+                 lease_token = NULL,
+                 lease_expires_at = NULL
+             WHERE tenant_id = $3 AND id = $4 AND status IN ('leased', 'running') AND cancelled = 0`,
+            [resumeRunId, now, store.tenantId, parentRun.id],
+          )
+          if (updatedParent !== 1) {
+            throw new HttpError(409, 'run_not_active', 'currentRunId is no longer active for handoff')
+          }
+        }
+
+        return {
+          workspaceId: ws.id,
+          resumeRunId,
+          parentRunId: parentRun?.id ?? null,
+          parentGatewayKeySealed: parentRun?.gateway_key_sealed ?? null,
+          imProvider: parentRun?.im_provider ?? null,
+          imChatId: parentRun?.im_chat_id ?? null,
+        }
+      }),
+    )
+
+    if (outcome.parentRunId !== null) {
+      await automationStore.finalizeHandedOffParentRun(outcome.parentRunId, outcome.parentGatewayKeySealed).catch(() => undefined)
+    }
+
+    await store.audit({
+      actorType: 'device',
+      actorId: person.id,
+      action: 'workspace.agent_escalated',
+      target: outcome.workspaceId,
+      detail: {
+        deviceId,
+        sessionId,
+        currentRunId: currentRunId ?? '',
+        resumeRunId: outcome.resumeRunId,
+        reason: reason.slice(0, 240),
+      },
+    })
+
+    if (
+      outcome.imProvider !== null
+      && outcome.imChatId !== null
+      && (IM_PROVIDERS as readonly string[]).includes(outcome.imProvider)
+    ) {
+      const enabledBinding = await imGateway.resolveBinding(outcome.imProvider as ImProvider, outcome.imChatId)
+      if (enabledBinding !== undefined && enabledBinding.enabled === 1) {
+        void imGateway.sendNotification(outcome.imProvider as ImProvider, outcome.imChatId, {
+          kind: 'run_result',
+          title: 'DSMatrix 工作区正在升档至虚拟桌面',
+          body: `任务已申请切换至完整虚拟桌面环境并将在就绪后自动续跑（续跑 ID: ${outcome.resumeRunId}）。`,
+          actionUrl: `${config.publicUrl.replace(/\/+$/u, '')}/app/`,
+        }).catch(() => undefined)
+      }
+    }
+
+    clearEscalationTimer(outcome.workspaceId)
+    const fallbackTimer = setTimeout(() => {
+      escalationFallbackTimers.delete(outcome.workspaceId)
+      void executeEscalationSwap(outcome.workspaceId, outcome.resumeRunId)
+    }, 5_000)
+    fallbackTimer.unref()
+    escalationFallbackTimers.set(outcome.workspaceId, fallbackTimer)
+
+    sendJson(ctx.res, 202, {
+      status: 'escalating',
+      resumeRunId: outcome.resumeRunId,
+    })
+  })
+
+  router.post(API.workspaceEscalateAck, async (ctx) => {
+    const { person, deviceId, body } = await device(ctx, { touchActivity: true })
+    const payload = (body !== null && typeof body === 'object' ? body : {}) as Record<string, unknown>
+    const resumeRunId = typeof payload['resumeRunId'] === 'string' ? payload['resumeRunId'].trim() : ''
+    if (resumeRunId === '') throw new HttpError(400, 'invalid_resume_run_id', 'resumeRunId is required')
+    const ws = await webWorkspaceStore.getWorkspaceByDevice(deviceId)
+    if (ws === undefined || ws.user_id !== person.id) {
+      throw new HttpError(403, 'workspace_forbidden')
+    }
+    if (ws.pending_workspace_kind !== 'virtual_desktop') {
+      sendJson(ctx.res, 200, { ok: true, alreadyHandled: true })
+      return
+    }
+    const resumeRun = await automationStore.getRun(resumeRunId)
+    if (
+      resumeRun === undefined
+      || resumeRun.user_id !== person.id
+      || resumeRun.target_workspace_id !== ws.id
+      || resumeRun.trigger_kind !== 'escalation_resume'
+      || resumeRun.status !== 'queued'
+    ) {
+      throw new HttpError(403, 'forbidden', 'resumeRunId is not a pending escalation_resume run for this workspace')
+    }
+    clearEscalationTimer(ws.id)
+    void executeEscalationSwap(ws.id, resumeRunId)
+    sendJson(ctx.res, 200, { ok: true })
+  })
+
+  router.post(API.workspaceGuiActivity, async (ctx) => {
+    const { person, deviceId } = await device(ctx)
+    const ws = await webWorkspaceStore.getWorkspaceByDevice(deviceId)
+    if (ws === undefined || ws.user_id !== person.id) {
+      throw new HttpError(403, 'workspace_forbidden')
+    }
+    await webWorkspaceStore.touchGuiActivity(ws.id)
+    sendJson(ctx.res, 200, { ok: true })
   })
 
   // Device-targeted run execution endpoints (computer_node / web_managed / remote-enabled desktop).
   router.post(API.deviceRunsPoll, async (ctx) => {
-    const { person, deviceId, body } = await device(ctx, { touchActivity: true })
+    const { person, deviceId, body, protocol } = await device(ctx, { touchActivity: true })
     const payload = (body !== null && typeof body === 'object' ? body : {}) as Record<string, unknown>
     const run = await automationStore.pollNextDeviceRun(deviceId, person.id, {
       skillBlobs: payload['skillBlobs'] !== false,
+      protocol,
     })
     sendJson(ctx.res, 200, { run, pollIntervalMs: 3000 })
   })
@@ -3829,34 +4523,52 @@ export async function createApp(options: AppOptions): Promise<App> {
         deviceId: created.deviceId ?? '',
       },
     })
-    // Push async IM card to active bindings of the target approver (or initiator).
+    // Push async IM card: prefer pinned run (im_provider, im_chat_id) when present.
     const notifyUserId = created.approverUserId ?? person.id
-    const matchingBindings = await imGateway.findActiveBindingsForUser(notifyUserId)
-    const preferredBindings = matchingBindings.filter(
-      (b) => b.target_kind !== 'service_job' && (created.deviceId === null || b.target_device_id === null || b.target_device_id === created.deviceId),
+    const linkedRun = created.runId !== null ? await automationStore.getRun(created.runId) : undefined
+    const publicBase = config.publicUrl.replace(/\/+$/u, '')
+    const targetUser = await store.user(notifyUserId)
+    const isAdminTarget = targetUser !== undefined && isFullOrSplitAdminRole(targetUser.role)
+    const actionUrl = created.vncPath !== null
+      ? `${publicBase}${created.vncPath}`
+      : isAdminTarget
+        ? `${publicBase}/console/#/approvals`
+        : `${publicBase}/app/`
+    const pinnedApprovalBinding = (
+      typeof linkedRun?.im_provider === 'string'
+      && typeof linkedRun.im_chat_id === 'string'
+      && (IM_PROVIDERS as readonly string[]).includes(linkedRun.im_provider)
     )
-    const candidateBindings = preferredBindings.length > 0 ? preferredBindings : matchingBindings
-    if (candidateBindings.length > 0) {
-      const seenTargets = new Set<string>()
-      const publicBase = config.publicUrl.replace(/\/+$/u, '')
-      const targetUser = await store.user(notifyUserId)
-      const isAdminTarget = targetUser !== undefined && isFullOrSplitAdminRole(targetUser.role)
-      const actionUrl = created.vncPath !== null
-        ? `${publicBase}${created.vncPath}`
-        : isAdminTarget
-          ? `${publicBase}/console/#/approvals`
-          : `${publicBase}/app/`
-      for (const binding of candidateBindings) {
-        const key = `${binding.provider}:${binding.external_chat_id}`
-        if (seenTargets.has(key)) continue
-        seenTargets.add(key)
-        void imGateway.sendNotification(binding.provider, binding.external_chat_id, {
-          kind: created.kind === 'desktop_takeover' ? 'takeover' : 'approval',
-          approvalId: created.id,
-          title: created.kind === 'desktop_takeover' ? 'DSMatrix 人工接管请求' : 'DSMatrix 工具执行审批',
-          body: `${created.toolName ? `[${created.toolName}] ` : ''}${created.reason}`,
-          actionUrl,
-        }).catch(() => undefined)
+      ? await imGateway.resolveBinding(linkedRun.im_provider as ImProvider, linkedRun.im_chat_id)
+      : undefined
+    if (pinnedApprovalBinding !== undefined && pinnedApprovalBinding.enabled === 1) {
+      void imGateway.sendNotification(pinnedApprovalBinding.provider, pinnedApprovalBinding.external_chat_id, {
+        kind: created.kind === 'desktop_takeover' ? 'takeover' : 'approval',
+        approvalId: created.id,
+        title: created.kind === 'desktop_takeover' ? 'DSMatrix 人工接管请求' : 'DSMatrix 工具执行审批',
+        body: `${created.toolName ? `[${created.toolName}] ` : ''}${created.reason}`,
+        actionUrl,
+      }).catch(() => undefined)
+    } else if (linkedRun?.im_provider === null || linkedRun?.im_provider === undefined) {
+      const matchingBindings = await imGateway.findActiveBindingsForUser(notifyUserId)
+      const preferredBindings = matchingBindings.filter(
+        (b) => b.target_kind !== 'service_job' && (created.deviceId === null || b.target_device_id === null || b.target_device_id === created.deviceId),
+      )
+      const candidateBindings = preferredBindings.length > 0 ? preferredBindings : matchingBindings
+      if (candidateBindings.length > 0) {
+        const seenTargets = new Set<string>()
+        for (const binding of candidateBindings) {
+          const key = `${binding.provider}:${binding.external_chat_id}`
+          if (seenTargets.has(key)) continue
+          seenTargets.add(key)
+          void imGateway.sendNotification(binding.provider, binding.external_chat_id, {
+            kind: created.kind === 'desktop_takeover' ? 'takeover' : 'approval',
+            approvalId: created.id,
+            title: created.kind === 'desktop_takeover' ? 'DSMatrix 人工接管请求' : 'DSMatrix 工具执行审批',
+            body: `${created.toolName ? `[${created.toolName}] ` : ''}${created.reason}`,
+            actionUrl,
+          }).catch(() => undefined)
+        }
       }
     }
     sendJson(ctx.res, 201, created)
@@ -4099,14 +4811,36 @@ export async function createApp(options: AppOptions): Promise<App> {
         sendJson(ctx.res, 200, { ok: true, dispatched: false, reason: 'job_owner_inactive' })
         return
       }
-      const run = await automationStore.enqueueRunForJob(job, 'im', binding.target_user_id)
+      const run = await automationStore.enqueueRunForJob(job, 'im', binding.target_user_id, Date.now(), {
+        imProvider: provider,
+        imChatId: inbound.externalChatId,
+      })
       dispatchedRunId = run.id
     } else if (binding.target_kind === 'web_workspace') {
+      const wsPolicy = await composer.effectiveWorkspacePolicy(targetPerson)
+      if (!wsPolicy.cloudExecutionEnabled) {
+        await store.audit({
+          actorType: 'system',
+          action: 'im_webhook.rejected',
+          target: binding.id,
+          detail: { provider, reason: 'cloud_execution_disabled' },
+        })
+        void imGateway.sendNotification(provider, inbound.externalChatId, {
+          kind: 'run_result',
+          title: 'DSMatrix 云端托管工作区未启用',
+          body: '当前组织策略已停用您的云端托管工作区执行，请联系管理员调整场景包策略。',
+          actionUrl: `${config.publicUrl.replace(/\/+$/u, '')}/app/`,
+        }).catch(() => undefined)
+        sendJson(ctx.res, 200, { ok: true, dispatched: false, reason: 'cloud_execution_disabled' })
+        return
+      }
       let ws = await webWorkspaceStore.getWorkspaceByUser(binding.target_user_id)
       if (ws === undefined && config.orchestrator !== undefined) {
+        const tierSpec = resolveWorkspaceTierSpec(config, wsPolicy.defaultKind)
         ws = await webWorkspaceStore.getOrCreateWorkspace(binding.target_user_id, {
-          diskQuotaBytes: config.orchestrator.defaultDiskQuotaBytes,
-          memoryLimitBytes: config.orchestrator.defaultMemoryBytes,
+          diskQuotaBytes: tierSpec.diskQuotaBytes,
+          memoryLimitBytes: tierSpec.memoryLimitBytes,
+          workspaceKind: wsPolicy.defaultKind,
         })
       }
       const targetDev = binding.target_device_id ?? ws?.device_id
@@ -4118,6 +4852,8 @@ export async function createApp(options: AppOptions): Promise<App> {
           ...(ws !== undefined ? { targetWorkspaceId: ws.id } : {}),
           prompt: inbound.text,
           triggerKind: 'im',
+          imProvider: provider,
+          imChatId: inbound.externalChatId,
         })
         dispatchedRunId = run.id
       } else if (ws !== undefined && orchestratorClient !== undefined) {
@@ -4129,15 +4865,34 @@ export async function createApp(options: AppOptions): Promise<App> {
           targetWorkspaceId: ws.id,
           prompt: inbound.text,
           triggerKind: 'im',
+          imProvider: provider,
+          imChatId: inbound.externalChatId,
         })
         dispatchedRunId = run.id
       }
       if (
         ws !== undefined
         && orchestratorClient !== undefined
-        && (ws.status === 'sleeping' || ws.status === 'error' || ws.device_id === null)
+        && (
+          ws.status === 'sleeping'
+          || ws.status === 'error'
+          || ws.status === 'starting'
+          || ws.device_id === null
+          || (ws.status === 'running' && (ws.internal_endpoint === null || ws.internal_endpoint === ''))
+        )
       ) {
-        void webProxy.ensureWorkspaceRunning(ws, ws.device_id === null ? { forceVerify: true } : undefined).catch(() => undefined)
+        const runIdForWake = dispatchedRunId
+        void webProxy.ensureWorkspaceRunning(ws, ws.device_id === null ? { forceVerify: true } : undefined)
+          .catch(async (err: unknown) => {
+            if (runIdForWake !== null) {
+              const message = err instanceof Error ? err.message : String(err)
+              await automationStore.markQueuedRunFailed(
+                runIdForWake,
+                'workspace_wake_failed',
+                `Cloud workspace failed to start: ${message}`,
+              ).catch(() => undefined)
+            }
+          })
       }
     } else if (binding.target_kind === 'computer_node' && binding.target_device_id !== null) {
       const run = await automationStore.createMemberRun({
@@ -4146,6 +4901,8 @@ export async function createApp(options: AppOptions): Promise<App> {
         targetDeviceId: binding.target_device_id,
         prompt: inbound.text,
         triggerKind: 'im',
+        imProvider: provider,
+        imChatId: inbound.externalChatId,
       })
       dispatchedRunId = run.id
     }
@@ -8666,8 +9423,152 @@ export async function createApp(options: AppOptions): Promise<App> {
       sendJson(ctx.res, 200, { run: null, pollIntervalMs: 3000 })
       return
     }
-    const run = await automationStore.pollNextRun(runner, { skillBlobs: body['skillBlobs'] !== false })
+    const protocol = requestedProtocol(ctx.req.headers[PROTOCOL_HEADER], 17)
+    const run = await automationStore.pollNextRun(runner, { skillBlobs: body['skillBlobs'] !== false, protocol })
     sendJson(ctx.res, 200, { run, pollIntervalMs: run === null ? 3000 : 100 })
+  })
+
+  // Managed isolated browser pool gateway (/v1/browser/*) — dual auth (device or leased runner).
+  async function authenticateBrowserCaller(ctx: Context): Promise<{ caller: BrowserGatewayCaller; body: Record<string, unknown> }> {
+    const runnerIdHeader = ctx.req.headers[RUNNER_ID_HEADER]
+    const runnerProofHeader = ctx.req.headers[RUNNER_PROOF_HEADER]
+    const isRunner = typeof runnerIdHeader === 'string' && runnerIdHeader.trim() !== ''
+      && typeof runnerProofHeader === 'string' && runnerProofHeader.trim() !== ''
+
+    const rankSecurityProfile = (tier: 'relaxed' | 'standard' | 'strict' | undefined): number => {
+      if (tier === 'strict') return 3
+      if (tier === 'standard') return 2
+      if (tier === 'relaxed') return 1
+      return 0
+    }
+    const strictestSecurityProfile = (
+      a: 'relaxed' | 'standard' | 'strict' | undefined,
+      b: 'relaxed' | 'standard' | 'strict' | undefined,
+    ): 'relaxed' | 'standard' | 'strict' | undefined => (rankSecurityProfile(a) >= rankSecurityProfile(b) ? a : b)
+
+    const computePolicyForPerson = async (
+      person: User,
+      securityProfileOverride?: 'relaxed' | 'standard' | 'strict',
+    ) => {
+      const [profiles, wsPolicy] = await Promise.all([
+        store.profilesFor(person),
+        composer.effectiveWorkspacePolicy(person),
+      ])
+      const merged = mergeProfiles(profiles.map((p) => p.spec))
+      const secTier = strictestSecurityProfile(merged.securityProfile, securityProfileOverride)
+      const effectiveSec = await securityStore.effectiveClientSecurity(person, secTier)
+      const networkDenied = merged.tools?.denyCapabilities?.includes('network') === true
+        || merged.tools?.deny?.includes('dsmatrix_browser_navigate') === true
+      return {
+        browserPoolEnabled: wsPolicy.browserPoolEnabled,
+        networkDenied,
+        networkEgressPolicy: effectiveSec.security.network?.egress,
+      }
+    }
+
+    if (isRunner) {
+      const bodyText = await readText(ctx.req, 2 * 1024 * 1024)
+      const runner = await authenticateRunnerRequest(ctx, bodyText)
+      const leaseToken = typeof ctx.req.headers[RUNNER_LEASE_HEADER] === 'string' ? ctx.req.headers[RUNNER_LEASE_HEADER].trim() : ''
+      if (leaseToken === '') throw new HttpError(401, 'missing_lease_token', 'active runner lease token is required')
+      const runRow = await db.get<{
+        id: string
+        user_id: string
+        runner_id: string | null
+        lease_token: string | null
+        lease_expires_at: number | null
+        status: string
+        cancelled: number
+        security_profile: string
+      }>(
+        `SELECT id, user_id, runner_id, lease_token, lease_expires_at, status, cancelled, security_profile
+         FROM task_runs
+         WHERE tenant_id = $1 AND runner_id = $2 AND lease_token = $3
+           AND status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')
+         LIMIT 1`,
+        [store.tenantId, runner.id, leaseToken],
+      )
+      if (
+        runRow === undefined
+        || Number(runRow.cancelled) === 1
+        || runRow.lease_expires_at === null
+        || Number(runRow.lease_expires_at) <= Date.now()
+      ) {
+        throw new HttpError(403, 'invalid_run_lease', 'active run lease is required for browser pool access')
+      }
+      const person = await store.user(runRow.user_id)
+      if (person === undefined || person.status !== 'active') throw new HttpError(403, 'user_disabled')
+      let body: Record<string, unknown> = {}
+      if (bodyText.trim() !== '') {
+        try {
+          const parsed: unknown = JSON.parse(bodyText)
+          if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            body = parsed as Record<string, unknown>
+          }
+        } catch {
+          throw new HttpError(400, 'invalid_json')
+        }
+      }
+      const secProfile = runRow.security_profile === 'relaxed' || runRow.security_profile === 'standard' || runRow.security_profile === 'strict'
+        ? runRow.security_profile
+        : undefined
+      const effective = await computePolicyForPerson(person, secProfile)
+      return {
+        caller: {
+          kind: 'runner',
+          person,
+          deviceId: null,
+          runnerId: runner.id,
+          runId: runRow.id,
+          ownerKey: person.id,
+          actorType: 'system',
+          actorId: runner.id,
+          browserPoolEnabled: effective.browserPoolEnabled,
+          networkDenied: effective.networkDenied,
+          ...(effective.networkEgressPolicy !== undefined ? { networkEgressPolicy: effective.networkEgressPolicy } : {}),
+        },
+        body,
+      }
+    }
+
+    const { person, deviceId, body } = await device(ctx, { touchActivity: true, maxBodyBytes: 2 * 1024 * 1024 })
+    const bodyObj = body !== null && typeof body === 'object' && !Array.isArray(body)
+      ? body as Record<string, unknown>
+      : {}
+    const effective = await computePolicyForPerson(person)
+    return {
+      caller: {
+        kind: 'device',
+        person,
+        deviceId,
+        runnerId: null,
+        runId: null,
+        ownerKey: person.id,
+        actorType: 'device',
+        actorId: person.id,
+        browserPoolEnabled: effective.browserPoolEnabled,
+        networkDenied: effective.networkDenied,
+        ...(effective.networkEgressPolicy !== undefined ? { networkEgressPolicy: effective.networkEgressPolicy } : {}),
+      },
+      body: bodyObj,
+    }
+  }
+
+  router.post(API.browserNavigate, async (ctx) => {
+    const { caller, body } = await authenticateBrowserCaller(ctx)
+    sendJson(ctx.res, 200, await browserGateway.navigate(caller, body))
+  })
+  router.post(API.browserInteract, async (ctx) => {
+    const { caller, body } = await authenticateBrowserCaller(ctx)
+    sendJson(ctx.res, 200, await browserGateway.interact(caller, body))
+  })
+  router.post(API.browserScreenshot, async (ctx) => {
+    const { caller, body } = await authenticateBrowserCaller(ctx)
+    sendJson(ctx.res, 200, await browserGateway.screenshot(caller, body))
+  })
+  router.post(API.browserClose, async (ctx) => {
+    const { caller, body } = await authenticateBrowserCaller(ctx)
+    sendJson(ctx.res, 200, await browserGateway.close(caller, body))
   })
 
   router.post(API.runnerRuns + '/:id/heartbeat', async (ctx) => {
@@ -9093,6 +9994,8 @@ export async function createApp(options: AppOptions): Promise<App> {
       ...r,
       prompt: contentPrivate ? null : r.prompt,
       error_summary: contentPrivate ? null : r.error_summary,
+      parentRunId: r.parent_run_id ?? null,
+      handedOffToRunId: r.handed_off_to_run_id ?? null,
       subjectAccountKind,
       contentPrivate,
       gateway_key_sealed: undefined,
@@ -9230,14 +10133,26 @@ export async function createApp(options: AppOptions): Promise<App> {
       : undefined
     const limit = parseBoundedInt(ctx.url.searchParams.get('limit'), 100, 1, 500)
     const offset = parseBoundedInt(ctx.url.searchParams.get('offset'), 0, 0, 100_000)
-    const workspaces = await webWorkspaceStore.listWorkspaces({ ...(status !== undefined ? { status } : {}), limit, offset })
-    const orchestratorHealth = await getCachedOrchestratorHealth()
+    const [workspaces, orchestratorHealth, counts] = await Promise.all([
+      webWorkspaceStore.listWorkspaces({ ...(status !== undefined ? { status } : {}), limit, offset }),
+      getCachedOrchestratorHealth(),
+      webWorkspaceStore.countActiveWorkspacesByKind(),
+    ])
     sendJson(ctx.res, 200, {
       workspaces,
       orchestratorConfigured: orchestratorClient !== undefined,
       virtualDesktopConfigured: config.orchestrator?.virtualDesktopImage !== undefined,
+      browserPoolConfigured: browserGateway.isConfigured(),
       orchestratorDriver: orchestratorHealth?.capabilities?.driver ?? null,
       diskQuotaEnforced: orchestratorHealth?.capabilities?.diskQuotaEnforced ?? null,
+      vdIdleDemoteMinutes: config.orchestrator?.vdIdleDemoteMinutes ?? DEFAULT_VD_IDLE_DEMOTE_MINUTES,
+      tierSummary: {
+        webActive: counts.webActive,
+        virtualDesktopActive: counts.virtualDesktopActive,
+        virtualDesktopMaxActive: config.orchestrator?.virtualDesktopMaxActive ?? 5,
+        totalActive: counts.totalActive,
+        totalMaxActive: config.orchestrator?.maxActivePerTenant ?? DEFAULT_WEB_MAX_ACTIVE_PER_TENANT,
+      },
     })
   })
 
@@ -9245,7 +10160,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const me = await requireSystemWrite(ctx)
     const body = await readJsonObject(ctx.req)
     const userId = typeof body['userId'] === 'string' ? body['userId'].trim() : ''
-    const kindRaw = body['workspaceKind'] === 'virtual_desktop' ? 'virtual_desktop' : 'web'
+    const kindRaw: WebWorkspaceKind = body['workspaceKind'] === 'virtual_desktop' ? 'virtual_desktop' : 'web'
     if (userId === '') throw new HttpError(400, 'invalid_user_id')
     const targetUser = await store.user(userId)
     if (targetUser === undefined || targetUser.status !== 'active' || targetUser.account_kind !== 'human') {
@@ -9254,21 +10169,25 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (kindRaw === 'virtual_desktop' && config.orchestrator !== undefined && config.orchestrator.virtualDesktopImage === undefined) {
       throw new HttpError(400, 'virtual_desktop_image_not_configured', 'DSMATRIX_VIRTUAL_DESKTOP_IMAGE is not configured')
     }
+    const tierSpec = resolveWorkspaceTierSpec(config, kindRaw)
     const existing = await webWorkspaceStore.getWorkspaceByUser(userId)
     let ws = existing
     if (ws === undefined) {
       ws = await webWorkspaceStore.getOrCreateWorkspace(userId, {
-        diskQuotaBytes: config.orchestrator?.defaultDiskQuotaBytes ?? 2 * 1024 * 1024 * 1024,
-        memoryLimitBytes: kindRaw === 'virtual_desktop'
-          ? (config.orchestrator?.virtualDesktopMemoryBytes ?? 4 * 1024 * 1024 * 1024)
-          : (config.orchestrator?.defaultMemoryBytes ?? 2 * 1024 * 1024 * 1024),
+        diskQuotaBytes: tierSpec.diskQuotaBytes,
+        memoryLimitBytes: tierSpec.memoryLimitBytes,
         workspaceKind: kindRaw,
       })
     } else if (ws.workspace_kind !== kindRaw) {
       if (ws.status === 'running' || ws.status === 'starting') {
         await webProxy.sleepWorkspace(ws)
       }
-      ws = (await webWorkspaceStore.updateWorkspace(ws.id, { workspaceKind: kindRaw, vncInternalEndpoint: null })) ?? ws
+      ws = (await webWorkspaceStore.updateWorkspace(ws.id, {
+        workspaceKind: kindRaw,
+        memoryLimitBytes: tierSpec.memoryLimitBytes,
+        lastGuiActiveAt: null,
+        vncInternalEndpoint: null,
+      })) ?? ws
     }
     await store.audit({
       actorType: 'admin',
@@ -9285,24 +10204,65 @@ export async function createApp(options: AppOptions): Promise<App> {
     const ws = await webWorkspaceStore.getWorkspace(ctx.params['id'] ?? '')
     if (ws === undefined) throw new HttpError(404, 'workspace_not_found')
     const body = await readJsonObject(ctx.req)
-    const kindRaw = body['workspaceKind']
-    if (kindRaw !== 'web' && kindRaw !== 'virtual_desktop') {
-      throw new HttpError(400, 'invalid_workspace_kind', 'workspaceKind must be web or virtual_desktop')
+    const hasKind = body['workspaceKind'] !== undefined
+    const hasLock = body['kindLockedByAdmin'] !== undefined
+    if (!hasKind && !hasLock) {
+      throw new HttpError(400, 'invalid_workspace_patch', 'workspaceKind or kindLockedByAdmin is required')
     }
-    if (kindRaw === 'virtual_desktop' && config.orchestrator !== undefined && config.orchestrator.virtualDesktopImage === undefined) {
-      throw new HttpError(400, 'virtual_desktop_image_not_configured', 'DSMATRIX_VIRTUAL_DESKTOP_IMAGE is not configured')
+    let nextKind: WebWorkspaceKind | undefined
+    if (hasKind) {
+      if (body['workspaceKind'] !== 'web' && body['workspaceKind'] !== 'virtual_desktop') {
+        throw new HttpError(400, 'invalid_workspace_kind', 'workspaceKind must be web or virtual_desktop')
+      }
+      nextKind = body['workspaceKind']
+      if (nextKind === 'virtual_desktop' && config.orchestrator !== undefined && config.orchestrator.virtualDesktopImage === undefined) {
+        throw new HttpError(400, 'virtual_desktop_image_not_configured', 'DSMATRIX_VIRTUAL_DESKTOP_IMAGE is not configured')
+      }
     }
-    if (ws.workspace_kind !== kindRaw && (ws.status === 'running' || ws.status === 'starting')) {
+    let nextLock: boolean | undefined
+    if (hasLock) {
+      if (typeof body['kindLockedByAdmin'] !== 'boolean') {
+        throw new HttpError(400, 'invalid_workspace_lock', 'kindLockedByAdmin must be a boolean')
+      }
+      nextLock = body['kindLockedByAdmin']
+    }
+    if (ws.pending_workspace_kind !== null && (nextLock === true || nextKind !== undefined)) {
+      await cancelPendingEscalationForWorkspace(ws.id, 'Cancelled by administrator workspace tier update')
+    }
+    if (nextKind !== undefined && ws.workspace_kind !== nextKind && (ws.status === 'running' || ws.status === 'starting')) {
       await webProxy.sleepWorkspace(ws)
     }
-    const updated = await webWorkspaceStore.updateWorkspace(ws.id, { workspaceKind: kindRaw, vncInternalEndpoint: null })
-    await store.audit({
-      actorType: 'admin',
-      actorId: me.id,
-      action: 'workspace.configured',
-      target: ws.id,
-      detail: { userId: ws.user_id, workspaceKind: kindRaw },
-    })
+    const patch: Parameters<WebWorkspaceStore['updateWorkspace']>[1] = {
+      ...(nextKind !== undefined
+        ? {
+            workspaceKind: nextKind,
+            memoryLimitBytes: resolveWorkspaceTierSpec(config, nextKind).memoryLimitBytes,
+            lastGuiActiveAt: null,
+            vncInternalEndpoint: null,
+          }
+        : {}),
+      ...(nextLock !== undefined ? { kindLockedByAdmin: nextLock } : {}),
+    }
+    const updated = await webWorkspaceStore.updateWorkspace(ws.id, patch)
+    if (nextKind !== undefined) {
+      await store.audit({
+        actorType: 'admin',
+        actorId: me.id,
+        action: 'workspace.configured',
+        target: ws.id,
+        detail: { userId: ws.user_id, workspaceKind: nextKind },
+      })
+    }
+    if (nextLock !== undefined) {
+      await store.audit({
+        actorType: 'admin',
+        actorId: me.id,
+        action: 'workspace.lock_updated',
+        target: ws.id,
+        detail: { userId: ws.user_id, kindLockedByAdmin: nextLock },
+      })
+      void revisionNotifier.notify('workspace_lock_updated')
+    }
     sendJson(ctx.res, 200, webWorkspaceStore.formatWorkspace(updated ?? ws))
   })
 
@@ -9327,6 +10287,9 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
     const ws = await webWorkspaceStore.getWorkspace(ctx.params['id'] ?? '')
     if (ws === undefined) throw new HttpError(404, 'workspace_not_found')
+    if (ws.pending_workspace_kind !== null) {
+      await cancelPendingEscalationForWorkspace(ws.id, 'Cancelled by administrator workspace sleep')
+    }
     const updated = await webProxy.sleepWorkspace(ws)
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'workspace.slept', target: ws.id, detail: { userId: ws.user_id } })
     sendJson(ctx.res, 200, updated !== undefined ? webWorkspaceStore.formatWorkspace(updated) : webWorkspaceStore.formatWorkspace(ws))
@@ -10474,6 +11437,8 @@ export async function createApp(options: AppOptions): Promise<App> {
     }),
     close: async () => {
       shuttingDown = true
+      for (const timer of escalationFallbackTimers.values()) clearTimeout(timer)
+      escalationFallbackTimers.clear()
       webProxy.closeAll()
       for (const wake of [...activeWatchWakers]) wake()
       clearInterval(usedProofsTimer)

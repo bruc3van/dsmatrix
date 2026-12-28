@@ -27,6 +27,7 @@ import type {
   ImBindingTargetKind,
   ImProvider,
   OverlapPolicy,
+  ProfileWorkspacePolicySpec,
   RunnerStatus,
   ScheduleKind,
   TaskRunEventChannel,
@@ -35,6 +36,7 @@ import type {
   TaskRunStatus,
   TaskRunTriggerKind,
   WebWorkspaceKind,
+  WebWorkspaceTierQuotaSummary,
 } from '@dsmatrix/protocol/automation'
 import type { ToolCapability, ToolCapabilityDefinition } from '@dsmatrix/security-policy/catalog'
 import type { Child } from './ui.ts'
@@ -57,6 +59,7 @@ export type {
   ModelRoute,
   PluginInstallPolicy,
   ProfileSpec,
+  ProfileWorkspacePolicySpec,
   ProtocolSecurityProfileTier,
   RequiredPlugin,
   ToolCapability,
@@ -413,6 +416,9 @@ export interface WebWorkspaceConsoleRecord {
   userEmail?: string | null
   deviceId: string | null
   workspaceKind?: WebWorkspaceKind
+  pendingWorkspaceKind?: WebWorkspaceKind | null
+  kindLockedByAdmin?: boolean
+  lastGuiActiveAt?: string | null
   vncAvailable?: boolean
   status: WebWorkspaceStatus
   volumeRef: string
@@ -429,8 +435,11 @@ export interface WebWorkspaceListResponse {
   workspaces: WebWorkspaceConsoleRecord[]
   orchestratorConfigured: boolean
   virtualDesktopConfigured?: boolean
+  browserPoolConfigured?: boolean
   orchestratorDriver?: 'docker' | 'kubernetes' | null
   diskQuotaEnforced?: boolean | null
+  vdIdleDemoteMinutes?: number
+  tierSummary?: WebWorkspaceTierQuotaSummary
 }
 
 export interface TaskRunRecord {
@@ -448,6 +457,10 @@ export interface TaskRunRecord {
   device_id?: string | null
   target_device_id?: string | null
   deviceName?: string | null
+  parentRunId?: string | null
+  handedOffToRunId?: string | null
+  parent_run_id?: string | null
+  handed_off_to_run_id?: string | null
   status: TaskRunStatus
   attempt: number
   max_attempts: number

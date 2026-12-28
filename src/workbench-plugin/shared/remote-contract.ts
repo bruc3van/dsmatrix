@@ -106,6 +106,7 @@ const METHOD_DEFS: Readonly<Record<string, MethodDef>> = {
   requestVncTicket: { parameters: [pStr('id')], hasSignal: true, resultSymbol: 'wb:VncTicket' },
   requestArtifactDownloadTicket: { parameters: [pStr('id')], hasSignal: true, resultSymbol: 'wb:ArtifactTicket' },
   getApprovalScreenshot: { parameters: [pStr('id')], hasSignal: true, resultSymbol: 'wb:ApprovalScreenshot' },
+  getWorkspace: { parameters: [], hasSignal: true, resultSymbol: 'wb:Workspace' },
 }
 
 export function createWorkbenchRemoteDescriptors() {

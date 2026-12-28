@@ -150,7 +150,8 @@ export function classifyIpAddress(rawIp: string): NetworkAddressClass | undefine
     if (val === 0n) return 'reserved'
     const embedded = unwrapEmbeddedIpv4(val)
     if (embedded !== undefined) return classifyIpAddress(embedded)
-    if (ipv6InCidr(val, 'fc00::', 7) || ipv6InCidr(val, 'fec0::', 10)) return 'private'
+    // RFC 8215 local-use NAT64 prefix (64:ff9b:1::/48) must never be treated as public.
+    if (ipv6InCidr(val, 'fc00::', 7) || ipv6InCidr(val, 'fec0::', 10) || ipv6InCidr(val, '64:ff9b:1::', 48)) return 'private'
     if (ipv6InCidr(val, 'fe80::', 10)) return 'link-local'
     if (ipv6InCidr(val, 'ff00::', 8)) return 'multicast'
     if (
@@ -207,11 +208,12 @@ export function matchHostnamePattern(hostname: string, pattern: string): boolean
   return false
 }
 
-const DEFAULT_INTRANET_SUFFIXES = ['.local', '.internal', '.corp', '.lan', '.intranet']
-const CLOUD_METADATA_HOSTS = new Set(['metadata.google.internal', 'metadata.goog'])
-const CLOUD_METADATA_IPS = new Set(['100.100.100.200', 'fd00:ec2::254'])
+export const DEFAULT_INTRANET_SUFFIXES = ['.local', '.internal', '.corp', '.lan', '.intranet'] as const
+export const CLOUD_METADATA_HOSTS = new Set(['metadata.google.internal', 'metadata.goog'])
+export const CLOUD_METADATA_IPS = new Set(['100.100.100.200', 'fd00:ec2::254'])
+export const DEFAULT_BROWSER_POOL_PORTS = new Set<number>([80, 443])
 
-function isCloudMetadataTarget(hostname: string, addressClass: NetworkAddressClass | undefined): boolean {
+export function isCloudMetadataTarget(hostname: string, addressClass: NetworkAddressClass | undefined): boolean {
   if (addressClass === 'link-local') return true
   if (CLOUD_METADATA_HOSTS.has(hostname)) return true
   if (CLOUD_METADATA_IPS.has(hostname)) return true
@@ -227,12 +229,178 @@ function isCloudMetadataTarget(hostname: string, addressClass: NetworkAddressCla
   return false
 }
 
-function matchesIntranetSuffix(hostname: string, rawSuffix: string): boolean {
+export function matchesIntranetSuffix(hostname: string, rawSuffix: string): boolean {
   const cleaned = rawSuffix.trim().toLowerCase().replace(/\.+$/u, '')
   if (cleaned === '' || cleaned === '.') return false
   const withDot = cleaned.startsWith('.') ? cleaned : '.' + cleaned
   const bare = withDot.slice(1)
   return hostname === bare || (hostname.endsWith(withDot) && hostname.length > withDot.length)
+}
+
+export function isPublicBrowserTargetIp(rawIp: string): boolean {
+  const cleaned = rawIp.trim().toLowerCase().replace(/^\[|\]$/gu, '')
+  const addressClass = classifyIpAddress(cleaned)
+  if (addressClass !== 'public') return false
+  return !isCloudMetadataTarget(cleaned, addressClass)
+}
+
+export function evaluateBrowserPoolEgressHostname(
+  rawHostname: string,
+  rawProtocol: string,
+  port: number,
+  policy: NetworkEgressPolicy | undefined,
+  allowedPorts: ReadonlySet<number> = DEFAULT_BROWSER_POOL_PORTS,
+): NetworkEvaluationResult {
+  const protocol = rawProtocol.trim().toLowerCase()
+  const hostname = rawHostname.trim().toLowerCase().replace(/^\[|\]$/gu, '').replace(/\.+$/u, '')
+  const addressClass = classifyIpAddress(hostname)
+
+  if (hostname === '') {
+    return {
+      effect: 'deny',
+      ruleId: 'network.invalid-url',
+      ruleNameZh: '无效的主机名',
+      ruleNameEn: 'Invalid Hostname',
+      hostname,
+      protocol,
+      onNonInteractive: 'deny',
+    }
+  }
+
+  if (protocol !== 'http:' && protocol !== 'https:') {
+    return {
+      effect: 'deny',
+      ruleId: 'network.unsupported-protocol',
+      ruleNameZh: '受限网络协议',
+      ruleNameEn: 'Unsupported Network Protocol',
+      hostname,
+      protocol,
+      ...(addressClass !== undefined ? { addressClass } : {}),
+      onNonInteractive: 'deny',
+    }
+  }
+
+  if (!Number.isInteger(port) || !allowedPorts.has(port)) {
+    return {
+      effect: 'deny',
+      ruleId: 'network.port-not-allowed',
+      ruleNameZh: '禁止访问的非标准端口',
+      ruleNameEn: 'Disallowed Target Port',
+      hostname,
+      protocol,
+      ...(addressClass !== undefined ? { addressClass } : {}),
+      onNonInteractive: 'deny',
+    }
+  }
+
+  if (hostname === 'localhost' || hostname.endsWith('.localhost')) {
+    return {
+      effect: 'deny',
+      ruleId: 'network.loopback-denied',
+      ruleNameZh: '禁止访问回环地址',
+      ruleNameEn: 'Loopback Target Denied',
+      hostname,
+      protocol,
+      addressClass: 'loopback',
+      onNonInteractive: 'deny',
+    }
+  }
+
+  if (isCloudMetadataTarget(hostname, addressClass)) {
+    return {
+      effect: 'deny',
+      ruleId: 'network.link-local-metadata',
+      ruleNameZh: '链路本地与云元数据地址防护',
+      ruleNameEn: 'Link-Local & Cloud Metadata Guard',
+      hostname,
+      protocol,
+      ...(addressClass !== undefined ? { addressClass } : {}),
+      onNonInteractive: 'deny',
+    }
+  }
+
+  const suffixes = [...DEFAULT_INTRANET_SUFFIXES, ...(policy?.intranetSuffixes ?? [])]
+  if (suffixes.some((suffix) => matchesIntranetSuffix(hostname, suffix))) {
+    return {
+      effect: 'deny',
+      ruleId: 'network.intranet-suffix-denied',
+      ruleNameZh: '禁止访问内网后缀域名',
+      ruleNameEn: 'Intranet Suffix Denied',
+      hostname,
+      protocol,
+      ...(addressClass !== undefined ? { addressClass } : {}),
+      onNonInteractive: 'deny',
+    }
+  }
+
+  if (addressClass !== undefined && !isPublicBrowserTargetIp(hostname)) {
+    return {
+      effect: 'deny',
+      ruleId: 'network.non-public-ip',
+      ruleNameZh: '禁止访问非公网 IP 地址',
+      ruleNameEn: 'Non-Public IP Address Denied',
+      hostname,
+      protocol,
+      addressClass,
+      onNonInteractive: 'deny',
+    }
+  }
+
+  for (const denied of policy?.denyDomains ?? []) {
+    if (denied.trim() === '*' || matchHostnamePattern(hostname, denied)) {
+      return {
+        effect: 'deny',
+        ruleId: 'network.domain-denied',
+        ruleNameZh: '禁止访问的目标域名',
+        ruleNameEn: 'Denied Target Domain',
+        hostname,
+        protocol,
+        ...(addressClass !== undefined ? { addressClass } : {}),
+        onNonInteractive: 'deny',
+      }
+    }
+  }
+
+  const allowlist = [
+    ...(policy?.allowDomains ?? []),
+    ...(policy?.hostnameAllowlist ?? []),
+  ].filter((item) => item.trim() !== '')
+  if (allowlist.length > 0 && !allowlist.some((pat) => matchHostnamePattern(hostname, pat))) {
+    return {
+      effect: 'deny',
+      ruleId: 'network.domain-not-allowlisted',
+      ruleNameZh: '目标域名不在允许列表中',
+      ruleNameEn: 'Target Domain Not Allowlisted',
+      hostname,
+      protocol,
+      ...(addressClass !== undefined ? { addressClass } : {}),
+      onNonInteractive: 'deny',
+    }
+  }
+
+  if (protocol === 'http:' && policy?.remoteHttpEffect === 'deny') {
+    return {
+      effect: 'deny',
+      ruleId: 'network.plaintext-http',
+      ruleNameZh: '远程明文 HTTP 访问限制',
+      ruleNameEn: 'Remote Plaintext HTTP Restriction',
+      hostname,
+      protocol,
+      ...(addressClass !== undefined ? { addressClass } : {}),
+      onNonInteractive: 'deny',
+    }
+  }
+
+  return {
+    effect: 'allow',
+    ruleId: 'network.allowed',
+    ruleNameZh: '允许的网络访问',
+    ruleNameEn: 'Allowed Network Access',
+    hostname,
+    protocol,
+    ...(addressClass !== undefined ? { addressClass } : {}),
+    onNonInteractive: 'allow',
+  }
 }
 
 export function evaluateNetworkUrl(

@@ -358,26 +358,27 @@ export async function checkArchitectureBoundaries({ skipUnboundMethods = false }
   const runtimeReconcilerFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'runtime-reconciler', 'src'))
   const runnerFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'runner', 'src'))
   const orchestratorFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'orchestrator', 'src'))
+  const browserPoolFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'browser-pool', 'src'))
   const knowledgeHostForbiddenRe = /(?:from|import|require)\s*(?:\(\s*|\s+)['"](?:@deepseek-ai\/|zod['"/])/u
-  for (const file of [...knowledgeHostFiles, ...enterpriseHostFiles, ...securityPolicyFiles, ...runtimeReconcilerFiles, ...runnerFiles, ...orchestratorFiles]) {
+  for (const file of [...knowledgeHostFiles, ...enterpriseHostFiles, ...securityPolicyFiles, ...runtimeReconcilerFiles, ...runnerFiles, ...orchestratorFiles, ...browserPoolFiles]) {
     const content = readNormalized(file)
     if (knowledgeHostForbiddenRe.test(content)) {
-      throw new Error(`Shared package / host / runner / orchestrator must not statically import @deepseek-ai/* or zod: ${file}`)
+      throw new Error(`Shared package / host / runner / orchestrator / browser-pool must not statically import @deepseek-ai/* or zod: ${file}`)
     }
   }
   const srcProImportRe = /(?:from|import|require)\s*(?:\(\s*|\s+)['"][^'"]*(?:\/src\/pro\/|\/pro\/)/u
-  for (const file of [...runtimeReconcilerFiles, ...runnerFiles, ...orchestratorFiles]) {
+  for (const file of [...runtimeReconcilerFiles, ...runnerFiles, ...orchestratorFiles, ...browserPoolFiles]) {
     const content = readNormalized(file)
     assert.equal(
       srcProImportRe.test(content),
       false,
-      `packages/runtime-reconciler, packages/runner, and packages/orchestrator must not back-import src/pro/: ${file}`,
+      `packages/runtime-reconciler, packages/runner, packages/orchestrator, and packages/browser-pool must not back-import src/pro/: ${file}`,
     )
   }
   // Management server must never directly reference or mount Docker's daemon socket
-  // or import container orchestrator driver/server internals.
+  // or import container orchestrator / browser-pool driver or server internals.
   const serverSourceFiles = collectSourceFiles(join(ROOT_DIR, 'apps', 'server', 'src'))
-  const serverOrchestratorImportRe = /(?:createDockerDriver|createKubernetesDriver|createOrchestratorServer|docker-driver|kubernetes-driver)/u
+  const serverOrchestratorImportRe = /(?:createDockerDriver|createKubernetesDriver|createOrchestratorServer|docker-driver|kubernetes-driver|createBrowserPoolManager|createBrowserPoolServer|startEgressProxy)/u
   for (const serverFile of serverSourceFiles) {
     const content = readNormalized(serverFile)
     assert.equal(
@@ -388,7 +389,7 @@ export async function checkArchitectureBoundaries({ skipUnboundMethods = false }
     assert.equal(
       serverOrchestratorImportRe.test(content),
       false,
-      `apps/server/src must not import orchestrator driver/server internals (${serverFile}); use @dsmatrix/orchestrator/client`,
+      `apps/server/src must not import orchestrator or browser-pool server/driver internals (${serverFile}); use @dsmatrix/orchestrator/client or @dsmatrix/browser-pool/client`,
     )
   }
   const { load: loadYaml } = await import('js-yaml')
@@ -400,6 +401,20 @@ export async function checkArchitectureBoundaries({ skipUnboundMethods = false }
       Array.isArray(serverVolumes) && serverVolumes.some((v) => String(v).includes('/var/run/docker.sock')),
       false,
       `${composeRel} services.server must never mount /var/run/docker.sock`,
+    )
+    const browserNetServices = Object.entries(composeDoc?.services ?? {})
+      .filter(([, svc]) => {
+        const nets = svc?.networks
+        if (Array.isArray(nets)) return nets.includes('dsmatrix-browser-net')
+        if (nets !== null && typeof nets === 'object') return 'dsmatrix-browser-net' in nets
+        return false
+      })
+      .map(([name]) => name)
+      .sort()
+    assert.deepEqual(
+      browserNetServices,
+      ['browser-pool', 'server'],
+      `${composeRel} dsmatrix-browser-net must connect strictly ['browser-pool', 'server'] (found ${JSON.stringify(browserNetServices)})`,
     )
   }
   for (const hostFile of hostPluginFiles) {

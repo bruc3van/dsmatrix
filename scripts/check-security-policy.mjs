@@ -14,6 +14,8 @@ import {
   evaluateCommand,
   evaluateFileAccess,
   evaluateNetworkUrl,
+  evaluateBrowserPoolEgressHostname,
+  isPublicBrowserTargetIp,
   expandCapabilities,
   extractFileOperationsFromToolCall,
   isBinaryAttachmentMime,
@@ -709,5 +711,54 @@ describe('security-policy engine', () => {
     // S-08: glob/grep patterns ending with `/..` must generate traversal probe operations.
     const dotDotOps = extractFileOperationsFromToolCall('glob', { pattern: 'foo/..' }, testWs)
     assert.ok(dotDotOps.some(op => op.isSearchPattern === true && op.rawPath === join(testWs, 'foo/..')))
+  })
+
+  test('browser-pool unrelaxable public egress baseline and tenant narrowing', () => {
+    assert.equal(isPublicBrowserTargetIp('93.184.216.34'), true)
+    assert.equal(isPublicBrowserTargetIp('127.0.0.1'), false)
+    assert.equal(isPublicBrowserTargetIp('10.0.0.1'), false)
+    assert.equal(isPublicBrowserTargetIp('172.16.0.1'), false)
+    assert.equal(isPublicBrowserTargetIp('192.168.1.1'), false)
+    assert.equal(isPublicBrowserTargetIp('169.254.169.254'), false)
+    assert.equal(isPublicBrowserTargetIp('100.100.100.200'), false)
+    assert.equal(isPublicBrowserTargetIp('fd00:ec2::254'), false)
+    assert.equal(isPublicBrowserTargetIp('::ffff:127.0.0.1'), false)
+    assert.equal(isPublicBrowserTargetIp('::ffff:169.254.169.254'), false)
+    assert.equal(isPublicBrowserTargetIp('64:ff9b::10.0.0.1'), false)
+    assert.equal(isPublicBrowserTargetIp('64:ff9b::6464:64c8'), false)
+    assert.equal(isPublicBrowserTargetIp('64:ff9b:1::169.254.169.254'), false)
+    assert.equal(isPublicBrowserTargetIp('64:ff9b:1::10.0.0.1'), false)
+
+    // Public hostname on 80/443 allowed by default
+    assert.equal(evaluateBrowserPoolEgressHostname('example.com', 'https:', 443, undefined).effect, 'allow')
+    assert.equal(evaluateBrowserPoolEgressHostname('example.com', 'http:', 80, undefined).effect, 'allow')
+
+    // Non-80/443 ports denied
+    assert.equal(evaluateBrowserPoolEgressHostname('example.com', 'https:', 8443, undefined).ruleId, 'network.port-not-allowed')
+    assert.equal(evaluateBrowserPoolEgressHostname('example.com', 'http:', 22, undefined).ruleId, 'network.port-not-allowed')
+
+    // Non-http(s) protocols denied
+    assert.equal(evaluateBrowserPoolEgressHostname('example.com', 'file:', 80, undefined).ruleId, 'network.unsupported-protocol')
+
+    // Intranet/loopback/metadata cannot be bypassed even if tenant configures allowIntranetHttp or allowedCidrs
+    const permissiveTenant = {
+      allowIntranetHttp: true,
+      allowedCidrs: ['127.0.0.0/8', '10.0.0.0/8', '169.254.0.0/16'],
+      hostnameAllowlist: ['localhost', 'internal.corp', 'metadata.google.internal', 'example.com'],
+    }
+    assert.equal(evaluateBrowserPoolEgressHostname('localhost', 'http:', 80, permissiveTenant).effect, 'deny')
+    assert.equal(evaluateBrowserPoolEgressHostname('app.localhost', 'http:', 80, permissiveTenant).effect, 'deny')
+    assert.equal(evaluateBrowserPoolEgressHostname('127.0.0.1', 'http:', 80, permissiveTenant).effect, 'deny')
+    assert.equal(evaluateBrowserPoolEgressHostname('10.1.2.3', 'http:', 80, permissiveTenant).effect, 'deny')
+    assert.equal(evaluateBrowserPoolEgressHostname('169.254.169.254', 'http:', 80, permissiveTenant).effect, 'deny')
+    assert.equal(evaluateBrowserPoolEgressHostname('metadata.google.internal', 'http:', 80, permissiveTenant).effect, 'deny')
+    assert.equal(evaluateBrowserPoolEgressHostname('internal.corp', 'http:', 80, permissiveTenant).effect, 'deny')
+    assert.equal(evaluateBrowserPoolEgressHostname('service.local', 'https:', 443, permissiveTenant).effect, 'deny')
+    assert.equal(evaluateBrowserPoolEgressHostname('example.com', 'https:', 443, permissiveTenant).effect, 'allow')
+
+    // Tenant narrowing rules still apply
+    assert.equal(evaluateBrowserPoolEgressHostname('blocked.example.com', 'https:', 443, { denyDomains: ['*.example.com'] }).ruleId, 'network.domain-denied')
+    assert.equal(evaluateBrowserPoolEgressHostname('other.org', 'https:', 443, { allowDomains: ['example.com'] }).ruleId, 'network.domain-not-allowlisted')
+    assert.equal(evaluateBrowserPoolEgressHostname('example.com', 'http:', 80, { remoteHttpEffect: 'deny' }).ruleId, 'network.plaintext-http')
   })
 })

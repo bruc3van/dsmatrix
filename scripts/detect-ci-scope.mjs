@@ -72,6 +72,7 @@ const SERVER_DOCKER_TRIGGER_PREFIXES = [
   'packages/protocol/',
   'packages/security-policy/',
   'packages/orchestrator/',
+  'packages/browser-pool/',
 ]
 
 const SERVER_DOCKER_TRIGGER_FILES = new Set([
@@ -89,6 +90,7 @@ const EXECUTION_DOCKER_TRIGGER_PREFIXES = [
   'packages/enterprise-host-plugin/',
   'packages/runtime-reconciler/',
   'packages/orchestrator/',
+  'packages/browser-pool/',
   'runtime-packs/agent/',
   'upstream-patches/',
 ]
@@ -100,6 +102,8 @@ const EXECUTION_DOCKER_TRIGGER_FILES = new Set([
   'deploy/Dockerfile.web.dockerignore',
   'deploy/Dockerfile.virtual-desktop',
   'deploy/Dockerfile.virtual-desktop.dockerignore',
+  'deploy/Dockerfile.browser-pool',
+  'deploy/Dockerfile.browser-pool.dockerignore',
   'deploy/Dockerfile.orchestrator',
   'scripts/smoke-execution-docker.mjs',
   'upstream/deepseek-harness',
@@ -275,6 +279,7 @@ if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
       `docs_only=${scope.docs_only}`,
       `run_server=${scope.run_server}`,
       `run_server_docker=${scope.run_server_docker}`,
+      `run_execution_docker=${scope.run_execution_docker}`,
       `run_client_contracts=${scope.run_client_contracts}`,
       `run_upstream_lint=${scope.run_upstream_lint}`,
       `run_desktop_package=${scope.run_desktop_package}`,

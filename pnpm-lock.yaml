@@ -13,6 +13,9 @@ importers:
 
   .:
     devDependencies:
+      '@dsmatrix/browser-pool':
+        specifier: workspace:*
+        version: link:packages/browser-pool
       '@dsmatrix/orchestrator':
         specifier: workspace:*
         version: link:packages/orchestrator
@@ -76,6 +79,9 @@ importers:
 
   apps/server:
     dependencies:
+      '@dsmatrix/browser-pool':
+        specifier: workspace:*
+        version: link:../../packages/browser-pool
       '@dsmatrix/orchestrator':
         specifier: workspace:*
         version: link:../../packages/orchestrator
@@ -95,6 +101,18 @@ importers:
       '@types/pg':
         specifier: ^8.15.0
         version: 8.23.1
+
+  packages/browser-pool:
+    dependencies:
+      '@dsmatrix/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+      '@dsmatrix/security-policy':
+        specifier: workspace:*
+        version: link:../security-policy
+      playwright-core:
+        specifier: ^1.49.0
+        version: 1.62.1
 
   packages/enterprise-host-plugin:
     dependencies:

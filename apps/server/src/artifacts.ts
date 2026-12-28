@@ -359,7 +359,7 @@ export async function runAutomationRetention(
       const rows = await db.all<{ id: string }>(
         `SELECT id FROM task_runs
          WHERE tenant_id = $1
-           AND status IN ('succeeded', 'failed', 'timed_out', 'cancelled')
+           AND status IN ('succeeded', 'failed', 'timed_out', 'cancelled', 'handed_off')
            AND finished_at IS NOT NULL
            AND finished_at < $2
          LIMIT ${String(DELETE_BATCH_SIZE)}`,

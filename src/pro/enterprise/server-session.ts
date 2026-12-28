@@ -21,7 +21,7 @@ import { hostname as osHostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
-import { CredentialEncryptionError, MacKeychainAccessError } from '../security/secret-codec.ts'
+import { CredentialEncryptionError, DeviceKeyDecryptionError, MacKeychainAccessError } from '../security/secret-codec.ts'
 import { hostTokensCss } from '../shell-pages/tokens.ts'
 import { readJsonCapped, readTextCapped, ResponseTooLargeError } from './bounded-fetch.ts'
 import {
@@ -33,6 +33,8 @@ import {
 export interface SecretCodec {
   /** Whether values are encrypted by the OS; false means file-permission protection only. */
   readonly encrypted: boolean
+  /** Optional live probe reporting whether the OS credential encryption service itself is currently available. */
+  isAvailable?(): boolean
   seal(plain: string): string
   open(sealed: string): string
 }
@@ -515,9 +517,32 @@ export class ServerSession {
     }
   }
 
+  private sealSecret(plain: string): string {
+    try {
+      return this.options.secrets.seal(plain)
+    } catch (error) {
+      if (error instanceof CredentialEncryptionError) throw error
+      throw new CredentialEncryptionError('Failed to encrypt enterprise credentials: ' + errorDetail(error), { cause: error })
+    }
+  }
+
+  private isCodecHealthyForDeviceKeyRecovery(): boolean {
+    if (!this.options.secrets.encrypted || typeof this.options.secrets.isAvailable !== 'function') {
+      return false
+    }
+    try {
+      if (!this.options.secrets.isAvailable()) return false
+      const probe = 'dsmatrix-credential-probe'
+      const sealed = this.options.secrets.seal(probe)
+      return this.options.secrets.open(sealed) === probe
+    } catch {
+      return false
+    }
+  }
+
   private writeSession(session: SessionFile): void {
     writePrivate(this.sessionFile, JSON.stringify({
-      server: session.server, user: session.user, sealed: this.options.secrets.seal(session.refreshToken),
+      server: session.server, user: session.user, sealed: this.sealSecret(session.refreshToken),
       encrypted: this.options.secrets.encrypted,
     }, undefined, 2) + '\n')
     const stamp = fileStamp(this.sessionFile)
@@ -551,7 +576,11 @@ export class ServerSession {
       try {
         parsed = JSON.parse(raw)
       } catch (error) {
-        throw new CredentialEncryptionError('Enterprise device key file is corrupted: ' + errorDetail(error))
+        const message = 'Enterprise device key file is corrupted: ' + errorDetail(error)
+        if (this.isCodecHealthyForDeviceKeyRecovery()) {
+          throw new DeviceKeyDecryptionError(message)
+        }
+        throw new CredentialEncryptionError(message)
       }
       if (
         parsed === null
@@ -560,7 +589,11 @@ export class ServerSession {
         || typeof (parsed as DeviceFile).server !== 'string'
         || typeof (parsed as DeviceFile).privateKey !== 'string'
       ) {
-        throw new CredentialEncryptionError('Enterprise device key file has an invalid structure')
+        const message = 'Enterprise device key file has an invalid structure'
+        if (this.isCodecHealthyForDeviceKeyRecovery()) {
+          throw new DeviceKeyDecryptionError(message)
+        }
+        throw new CredentialEncryptionError(message)
       }
       stored = parsed as DeviceFile
     }
@@ -571,14 +604,18 @@ export class ServerSession {
         return value
       } catch (error) {
         if (error instanceof CredentialEncryptionError || error instanceof MacKeychainAccessError) throw error
-        throw new CredentialEncryptionError('Failed to decrypt enterprise device private key: ' + errorDetail(error))
+        const message = 'Failed to decrypt enterprise device private key: ' + errorDetail(error)
+        if (this.isCodecHealthyForDeviceKeyRecovery()) {
+          throw new DeviceKeyDecryptionError(message)
+        }
+        throw new CredentialEncryptionError(message)
       }
     }
     const { privateKey, publicKey } = generateKeyPairSync('ed25519')
     const record: DeviceFile = {
       server: this.server,
       publicKey: publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
-      privateKey: this.options.secrets.seal(privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()),
+      privateKey: this.sealSecret(privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()),
     }
     writePrivate(this.deviceFile, JSON.stringify(record, undefined, 2) + '\n')
     const nextStamp = fileStamp(this.deviceFile)
@@ -738,15 +775,31 @@ export class ServerSession {
       const token = await this.tokenRequest({
         grant_type: 'authorization_code', code: code.code, code_verifier: verifier, redirect_uri: code.redirectUri, client_id: OAUTH_CLIENT_ID,
       }, signal)
+      try {
+        this.device()
+      } catch (error) {
+        if (error instanceof DeviceKeyDecryptionError) {
+          this.forgetDevice()
+        } else {
+          throw error
+        }
+      }
       // Invalidate any pre-sign-in in-flight refresh so it cannot overwrite or wipe the fresh session.
       this.sessionEpoch += 1
       this.acceptToken(token)
-      await this.ensureEnrolled(signal)
+      try {
+        await this.ensureEnrolled(signal)
+      } catch (error) {
+        if (error instanceof CredentialEncryptionError) {
+          this.forgetSession()
+        }
+        throw error
+      }
       finishCallback(true)
     } catch (error) {
       // A timeout or cancellation after the browser already received the
       // progress page must not leave it spinning: settle it as failed.
-      finishCallback(false, error instanceof SessionError ? error.message : undefined)
+      finishCallback(false, error instanceof SessionError || error instanceof CredentialEncryptionError ? error.message : undefined)
       throw error
     } finally {
       server?.close()
@@ -1382,6 +1435,12 @@ export class ServerSession {
     return { ok: body?.ok !== false }
   }
 
+  /** Fetch member hosted workspace tier & capability summary (protocol >= 18). */
+  async getWorkspace(): Promise<Record<string, unknown>> {
+    const response = await this.call('GET', API.workspace, undefined, { returnClientError: true })
+    return await this.unwrapBusinessJson<Record<string, unknown>>(response, 128 * 1024, 'workspace summary')
+  }
+
   /** List personal runs initiated by or owned by the current member (protocol >= 16). */
   async listRuns(status?: string): Promise<{ runs: unknown[] }> {
     const query = status !== undefined && status !== '' ? `?status=${encodeURIComponent(status)}` : undefined
@@ -1686,7 +1745,7 @@ export class ServerSession {
     const session = this.readSession()
     if (session !== undefined) {
       const response = await this.fetch(new URL(API.logout, this.server), {
-        method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', [PROTOCOL_HEADER]: String(PROTOCOL_VERSION) },
         body: new URLSearchParams({ refresh_token: session.refreshToken }).toString(), signal: AbortSignal.timeout(10_000),
       }).catch(() => undefined)
       if (response !== undefined) await drainResponse(response)
@@ -1700,5 +1759,10 @@ export class ServerSession {
     rmSync(this.deviceFile, { force: true })
     this.deviceDecryptedCache = undefined
     this.deviceIdCache = undefined
+  }
+
+  /** Clear local session and device private key without touching enrollment or workspace data. */
+  resetLocalCredentials(): void {
+    this.forgetDevice()
   }
 }

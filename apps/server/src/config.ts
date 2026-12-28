@@ -83,6 +83,9 @@ export type DirectoryConfig =
   | { kind: 'dingtalk'; dingtalk: DingTalkConfig }
   | { kind: 'wecom'; wecom: WeComConfig }
 
+export const DEFAULT_WEB_MAX_ACTIVE_PER_TENANT = 50
+export const DEFAULT_VD_IDLE_DEMOTE_MINUTES = 15
+
 export interface ServerConfig {
   port: number
   host: string
@@ -159,6 +162,17 @@ export interface ServerConfig {
     defaultCpus: number
     idleTimeoutMinutes: number
     maxActivePerTenant: number
+    virtualDesktopMaxActive: number
+    vdIdleDemoteMinutes: number
+    webRuntimeClass?: string
+    virtualDesktopRuntimeClass?: string
+  }
+  /** Optional stateless isolated browser pool service configuration. */
+  browserPool?: {
+    url: string
+    token: string
+    maxSessions: number
+    maxPerUser: number
   }
   /** Optional enterprise IM webhook verification & outbound notification configuration (Phase 3). */
   imWebhook?: {
@@ -425,6 +439,26 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       defaultCpus: boundedInt(env['DSMATRIX_WEB_CPUS'], 2, 1, 32, 'DSMATRIX_WEB_CPUS'),
       idleTimeoutMinutes: boundedInt(env['DSMATRIX_WEB_IDLE_MINUTES'], 30, 1, 1440, 'DSMATRIX_WEB_IDLE_MINUTES'),
       maxActivePerTenant: boundedInt(env['DSMATRIX_WEB_MAX_ACTIVE'], 50, 1, 1000, 'DSMATRIX_WEB_MAX_ACTIVE'),
+      virtualDesktopMaxActive: Math.min(
+        boundedInt(env['DSMATRIX_WEB_MAX_ACTIVE'], 50, 1, 1000, 'DSMATRIX_WEB_MAX_ACTIVE'),
+        boundedInt(env['DSMATRIX_VIRTUAL_DESKTOP_MAX_ACTIVE'], 5, 1, 1000, 'DSMATRIX_VIRTUAL_DESKTOP_MAX_ACTIVE'),
+      ),
+      vdIdleDemoteMinutes: boundedInt(env['DSMATRIX_VD_IDLE_DEMOTE_MINUTES'], 15, 5, 1440, 'DSMATRIX_VD_IDLE_DEMOTE_MINUTES'),
+      ...(env['DSMATRIX_WEB_RUNTIME_CLASS']?.trim() ? { webRuntimeClass: env['DSMATRIX_WEB_RUNTIME_CLASS'].trim() } : {}),
+      ...(env['DSMATRIX_VIRTUAL_DESKTOP_RUNTIME_CLASS']?.trim() ? { virtualDesktopRuntimeClass: env['DSMATRIX_VIRTUAL_DESKTOP_RUNTIME_CLASS'].trim() } : {}),
+    }
+  }
+  const browserPoolUrl = env['DSMATRIX_BROWSER_POOL_URL']?.trim()
+  if (browserPoolUrl !== undefined && browserPoolUrl !== '') {
+    const browserPoolToken = required(env, 'DSMATRIX_BROWSER_POOL_TOKEN')
+    if (Buffer.byteLength(browserPoolToken, 'utf8') < 32) {
+      throw new Error('DSMATRIX_BROWSER_POOL_TOKEN must be at least 32 bytes')
+    }
+    config.browserPool = {
+      url: new URL(browserPoolUrl).href.replace(/\/+$/u, ''),
+      token: browserPoolToken,
+      maxSessions: boundedInt(env['DSMATRIX_BROWSER_POOL_MAX_SESSIONS'], 10, 1, 500, 'DSMATRIX_BROWSER_POOL_MAX_SESSIONS'),
+      maxPerUser: boundedInt(env['DSMATRIX_BROWSER_POOL_MAX_PER_USER'], 2, 1, 50, 'DSMATRIX_BROWSER_POOL_MAX_PER_USER'),
     }
   }
   const imWebhook: NonNullable<ServerConfig['imWebhook']> = {}

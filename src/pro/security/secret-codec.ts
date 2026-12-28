@@ -3,6 +3,8 @@ import { openMacKeychain } from './mac-keychain.ts'
 
 export class CredentialEncryptionError extends Error {}
 
+export class DeviceKeyDecryptionError extends CredentialEncryptionError {}
+
 export class MacKeychainAccessError extends CredentialEncryptionError {
   readonly restartRequired: boolean
   readonly cancelled: boolean
@@ -41,7 +43,28 @@ export interface SecretCodecDependencies {
 export function createPlatformSecretCodecManager(deps: SecretCodecDependencies): () => Promise<SecretCodec> | SecretCodec {
   const encryptedCodec: SecretCodec = {
     encrypted: true,
-    seal: (plain) => deps.encryptString(plain).toString('base64'),
+    isAvailable: () => {
+      try {
+        if (deps.platform === 'darwin') {
+          if (!deps.openKeychain) return false
+          return deps.openKeychain().silently(() => deps.isEncryptionAvailable())
+        }
+        return deps.isEncryptionAvailable()
+      } catch {
+        return false
+      }
+    },
+    seal: (plain) => {
+      try {
+        return deps.encryptString(plain).toString('base64')
+      } catch (error) {
+        if (error instanceof CredentialEncryptionError) throw error
+        throw new CredentialEncryptionError(
+          'Failed to encrypt enterprise credentials: ' + (error instanceof Error ? error.message : String(error)),
+          { cause: error },
+        )
+      }
+    },
     open: (sealed) => deps.decryptString(Buffer.from(sealed, 'base64')),
   }
   const plainCodec: SecretCodec = {

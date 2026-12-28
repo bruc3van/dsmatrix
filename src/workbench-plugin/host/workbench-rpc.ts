@@ -408,6 +408,13 @@ export function createWorkbenchRemoteService(config: WorkbenchRpcConfig) {
       }
       return { ok: false, dataUrl: null, error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
     },
+    async getWorkspace(signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('GET', '/workspace', undefined, signal)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        return { ok: true, workspace: res.data }
+      }
+      return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
+    },
   }
   service['typertRemote'] = {
     service,

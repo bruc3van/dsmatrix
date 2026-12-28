@@ -51,6 +51,7 @@ import {
   type RunnerEventsBatchRequest,
   type RunnerHeartbeatRequest,
   type RunnerLeasedRun,
+  type WebWorkspaceKind,
 } from '@dsmatrix/protocol'
 import {
   applyDesiredState,
@@ -95,7 +96,13 @@ export interface DeviceRunCallbacks {
   uploadApprovalScreenshot?: (png: Buffer) => Promise<{ sha256: string; sizeBytes: number }>
   captureApprovalScreenshot?: () => Promise<{ sha256: string; sizeBytes: number } | undefined>
   setVncSession?: (action: 'start' | 'stop') => Promise<{ ok: boolean; active?: boolean }>
+  escalateWorkspace?: (payload: Record<string, unknown>, signal?: AbortSignal) => Promise<{ status: number; data: Record<string, unknown> }>
+  ackWorkspaceEscalation?: (payload: Record<string, unknown>, signal?: AbortSignal) => Promise<{ status: number; data: Record<string, unknown> }>
+  reportWorkspaceGuiActivity?: (signal?: AbortSignal) => Promise<void>
+  browserProxy?: (action: 'navigate' | 'interact' | 'screenshot' | 'close', payload: Record<string, unknown>, signal?: AbortSignal) => Promise<{ status: number; data: Record<string, unknown> }>
+  registerHandOffListener?: (runId: string, onHandedOff: () => void) => () => void
   hasHostSessionRunner?: () => boolean
+  waitForHostSessionRunner?: (readyTimeoutMs: number, signal?: AbortSignal) => Promise<boolean>
   dispatchHostRun?: (
     req: HostRunDispatchRequest,
     hooks?: {
@@ -118,6 +125,10 @@ export interface ExecuteDeviceRunOptions {
   builtinPlugins?: BuiltinPluginEntries
   pluginManagerGuardPath?: string
   virtualDesktopCua?: VirtualDesktopCuaOptions
+  webManaged?: boolean
+  workspaceKind?: WebWorkspaceKind
+  requireHostSessionForContinuations?: boolean
+  hostSessionReadyTimeoutMs?: number
   workingDirectoryMigration?: {
     readonly legacyHomeDir: string
     readonly userHomeDir: string
@@ -390,7 +401,23 @@ async function startDeviceRunBridge(params: {
   runId: string
   leaseToken: string
   callbacks: DeviceRunCallbacks
+  getCapturedSessionId?: () => string | undefined
+  onHandedOff?: () => void
 }): Promise<{ socketEndpoint: string; token: string; close(): Promise<void> }> {
+  const readJsonObjectBody = async (req: http.IncomingMessage, maxBytes: number): Promise<Record<string, unknown>> => {
+    const raw = (await readRawBody(req, maxBytes)).toString('utf8').trim()
+    if (raw === '') return {}
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      throw Object.assign(new Error('invalid_json'), { status: 400 })
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw Object.assign(new Error('invalid_json'), { status: 400 })
+    }
+    return parsed as Record<string, unknown>
+  }
   const token = randomBytes(32).toString('base64url')
   const useUnixSocket = process.platform !== 'win32'
   let tempSocketDir: string | undefined
@@ -567,6 +594,80 @@ async function startDeviceRunBridge(params: {
         sendJson(res, 200, await params.callbacks.setVncSession(action))
         return
       }
+      if (method === 'POST' && path === '/workspace/escalate') {
+        if (params.callbacks.escalateWorkspace === undefined) {
+          req.resume()
+          sendJson(res, 501, { error: 'not_supported' })
+          return
+        }
+        const rawBody = await readJsonObjectBody(req, 64 * 1024)
+        const capturedSid = params.getCapturedSessionId?.()
+        const payload: Record<string, unknown> = {
+          ...rawBody,
+          currentRunId: params.runId,
+          ...((typeof rawBody['sessionId'] !== 'string' || rawBody['sessionId'].trim() === '') && capturedSid !== undefined
+            ? { sessionId: capturedSid }
+            : {}),
+        }
+        const ac = new AbortController()
+        const onResClose = (): void => {
+          if (!res.writableEnded) ac.abort()
+        }
+        res.once('close', onResClose)
+        let out: { status: number; data: Record<string, unknown> }
+        try {
+          out = await params.callbacks.escalateWorkspace(payload, ac.signal)
+        } finally {
+          res.removeListener('close', onResClose)
+        }
+        if (out.status === 202) {
+          params.onHandedOff?.()
+        }
+        sendJson(res, out.status, out.data)
+        return
+      }
+      if (method === 'POST' && path === '/workspace/escalate-ack') {
+        if (params.callbacks.ackWorkspaceEscalation === undefined) {
+          req.resume()
+          sendJson(res, 200, { ok: true })
+          return
+        }
+        const rawBody = await readJsonObjectBody(req, 32 * 1024)
+        const out = await params.callbacks.ackWorkspaceEscalation(rawBody)
+        sendJson(res, out.status, out.data)
+        return
+      }
+      if (method === 'POST' && path === '/workspace/gui-activity') {
+        await readRawBody(req, 16 * 1024)
+        if (params.callbacks.reportWorkspaceGuiActivity !== undefined) {
+          await params.callbacks.reportWorkspaceGuiActivity()
+        }
+        sendJson(res, 200, { ok: true })
+        return
+      }
+      const browserMatch = /^\/browser\/(navigate|interact|screenshot|close)$/u.exec(path)
+      if (method === 'POST' && browserMatch !== null) {
+        if (params.callbacks.browserProxy === undefined) {
+          req.resume()
+          sendJson(res, 501, { error: 'not_supported' })
+          return
+        }
+        const action = browserMatch[1] as 'navigate' | 'interact' | 'screenshot' | 'close'
+        const rawBody = await readJsonObjectBody(req, 256 * 1024)
+        const ac = new AbortController()
+        const onResClose = (): void => {
+          if (!res.writableEnded) ac.abort()
+        }
+        res.once('close', onResClose)
+        let out: { status: number; data: Record<string, unknown> }
+        try {
+          out = await params.callbacks.browserProxy(action, rawBody, ac.signal)
+        } finally {
+          res.removeListener('close', onResClose)
+        }
+        sendJson(res, out.status, out.data)
+        return
+      }
       req.resume()
       sendJson(res, 404, { error: 'not_found' })
     })().catch((err: unknown) => {
@@ -666,12 +767,52 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
   // Host's SessionController so session locks, original header.cwd, and presets are preserved.
   const hasSessionId = run.dshSessionId !== undefined && run.dshSessionId !== ''
   const hasPreset = run.sessionPreset !== undefined && run.sessionPreset !== null && run.sessionPreset !== ''
-  const hostRunnerReady = callbacks.dispatchHostRun !== undefined && callbacks.hasHostSessionRunner?.() === true
-  const wantsHostSession = hasSessionId && (hasPreset || hostRunnerReady)
+  const requireHost = options.requireHostSessionForContinuations === true
+  const mustUseHostSession = hasSessionId && (hasPreset || requireHost)
+  let hostRunnerReady = callbacks.dispatchHostRun !== undefined && callbacks.hasHostSessionRunner?.() === true
+  if (mustUseHostSession && !hostRunnerReady && callbacks.waitForHostSessionRunner !== undefined && options.signal?.aborted !== true) {
+    const waitAbort = new AbortController()
+    let waitCancelled = false
+    let waitLeaseLost = false
+    const onParentWaitAbort = (): void => { waitCancelled = true; waitAbort.abort() }
+    options.signal?.addEventListener('abort', onParentWaitAbort, { once: true })
+    const waitLeaseMonitor = createLeaseMonitor({
+      initialLeaseExpiresAt: run.leaseExpiresAt,
+      ...(run.leaseTtlMs !== undefined ? { initialLeaseTtlMs: run.leaseTtlMs } : {}),
+      heartbeatIntervalMs,
+      sendHeartbeat: (hbSignal) => callbacks.heartbeat(run.runId, run.leaseToken, { dshSessionId: run.dshSessionId }, hbSignal),
+      onCancel: () => { waitCancelled = true; waitAbort.abort() },
+      onLeaseLost: () => { waitLeaseLost = true; waitAbort.abort() },
+    })
+    let ready = false
+    try {
+      ready = await callbacks.waitForHostSessionRunner(options.hostSessionReadyTimeoutMs ?? 30_000, waitAbort.signal)
+    } finally {
+      waitLeaseMonitor.stop()
+      options.signal?.removeEventListener('abort', onParentWaitAbort)
+    }
+    if (waitLeaseLost) {
+      return {
+        runId: run.runId,
+        ...(run.dshSessionId !== undefined ? { dshSessionId: run.dshSessionId } : {}),
+        exitCode: 1,
+        exitSignal: null,
+        timedOut: false,
+        cancelled: true,
+        finalReason: 'lease_lost',
+        mode: 'rejected',
+      }
+    }
+    if (waitCancelled) {
+      return failEarly('cancelled', 'execution cancelled while waiting for host session runner')
+    }
+    hostRunnerReady = ready && callbacks.dispatchHostRun !== undefined && callbacks.hasHostSessionRunner?.() === true
+  }
+  const wantsHostSession = hasSessionId && (hasPreset || requireHost || hostRunnerReady)
 
   if (wantsHostSession) {
     if (!hostRunnerReady || callbacks.dispatchHostRun === undefined) {
-      return failEarly('host_session_runner_unavailable', `host session runner is unavailable to resume preset session ${run.dshSessionId}`)
+      return failEarly('host_session_runner_unavailable', `host session runner is unavailable to resume session ${run.dshSessionId}`)
     }
     if (options.signal?.aborted === true) {
       return failEarly('cancelled', 'execution aborted before host session dispatch')
@@ -680,8 +821,10 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
     let cancelled = false
     let timedOut = false
     let leaseLost = false
+    let handedOff = false
     let leaseLostReason: string | undefined
     const triggerAbort = (kind: 'timeout' | 'cancel' | 'lease_lost', detail?: string): void => {
+      if (handedOff && kind === 'lease_lost') return
       if (kind === 'timeout') timedOut = true
       if (kind === 'cancel') cancelled = true
       if (kind === 'lease_lost') {
@@ -702,6 +845,10 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
       sendHeartbeat: (hbSignal) => callbacks.heartbeat(run.runId, run.leaseToken, { dshSessionId: run.dshSessionId }, hbSignal),
       onCancel: () => triggerAbort('cancel'),
       onLeaseLost: (reason) => triggerAbort('lease_lost', reason),
+    })
+    const unregisterHandOff = callbacks.registerHandOffListener?.(run.runId, () => {
+      handedOff = true
+      leaseMonitor.stop()
     })
 
     let outcome: HostRunCompletePayload
@@ -730,15 +877,16 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
     } finally {
       clearTimeout(timeoutTimer)
       leaseMonitor.stop()
+      unregisterHandOff?.()
       if (options.signal !== undefined) options.signal.removeEventListener('abort', onParentAbort)
     }
 
     const finalCancelled = cancelled || outcome.cancelled
-    const finalReason = leaseLost ? 'lease_lost' : outcome.finalReason
+    const finalReason = handedOff ? 'handed_off_to_virtual_desktop' : (leaseLost ? 'lease_lost' : outcome.finalReason)
     const errorSummary = leaseLost && leaseLostReason !== undefined
       ? `lease_lost:${leaseLostReason}`
       : (outcome.errorSummary !== undefined ? redactErrorSummary(outcome.errorSummary) : undefined)
-    if (!leaseLost) {
+    if (!leaseLost && !handedOff) {
       await callbacks.complete(run.runId, run.leaseToken, {
         dshSessionId: outcome.dshSessionId ?? run.dshSessionId,
         exitCode: outcome.exitCode,
@@ -821,6 +969,8 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
   let timedOut = false
   let cancelled = false
   let leaseLost = false
+  let handedOff = false
+  let stopHeadlessLeaseMonitor: (() => void) | undefined
 
   try {
     const skillBlobsDir = await ensureDeviceSkillBundlesCached(
@@ -834,6 +984,11 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
       runId: run.runId,
       leaseToken: run.leaseToken,
       callbacks,
+      getCapturedSessionId: () => dshSessionId,
+      onHandedOff: () => {
+        handedOff = true
+        stopHeadlessLeaseMonitor?.()
+      },
     })
 
     const nextCredentials: Record<string, string> = { ...(desiredState.credentials ?? {}) }
@@ -863,6 +1018,9 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
       kbPreloadFiles: run.kbPreloadFiles,
       sessionPersistenceRoot: persistentSessionsRoot,
       attachmentDshHome: options.deviceDshHome,
+      ...(options.webManaged === true ? { webManaged: true } : {}),
+      ...(options.workspaceKind !== undefined ? { workspaceKind: options.workspaceKind } : {}),
+      browserPoolBridgeAvailable: callbacks.browserProxy !== undefined,
       ...(options.virtualDesktopCua !== undefined ? { virtualDesktopCua: options.virtualDesktopCua } : {}),
       remoteApprovalConfig: {
         enabled: true,
@@ -876,6 +1034,9 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
           workDir: effectiveWorkDir,
           uploadArtifacts: true,
           runId: run.runId,
+        },
+        workspaceEscalation: {
+          currentRunId: run.runId,
         },
         ...(options.workingDirectoryMigration !== undefined
           ? { workingDirectoryMigration: options.workingDirectoryMigration }
@@ -966,6 +1127,7 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
     let terminating = false
     let killTimer: ReturnType<typeof setTimeout> | undefined
     const triggerTerminate = (reason: 'timeout' | 'cancel' | 'lease_lost', detail?: string): void => {
+      if (handedOff && reason === 'lease_lost') return
       if (reason === 'timeout') timedOut = true
       if (reason === 'cancel') cancelled = true
       if (reason === 'lease_lost') {
@@ -1002,6 +1164,8 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
       onCancel: () => triggerTerminate('cancel'),
       onLeaseLost: (reason) => triggerTerminate('lease_lost', reason),
     })
+    stopHeadlessLeaseMonitor = () => leaseMonitor.stop()
+    if (handedOff) leaseMonitor.stop()
 
     let stdoutBuffer = ''
     let droppingOversizedLine = false
@@ -1087,7 +1251,7 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
     await runBridge.close()
     runBridge = undefined
 
-    if (!leaseLost) {
+    if (!leaseLost && !handedOff) {
       await callbacks.complete(run.runId, run.leaseToken, {
         ...(dshSessionId !== undefined ? { dshSessionId } : {}),
         exitCode,

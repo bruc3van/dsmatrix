@@ -30,6 +30,7 @@ export const PRO_IPC = {
   enterpriseSubmitSkill: 'pro:enterprise:submit-skill',
   enterpriseWithdrawSkillSubmission: 'pro:enterprise:withdraw-skill-submission',
   enterpriseComputerNodes: 'pro:enterprise:computer-nodes',
+  enterpriseWorkspaceGet: 'pro:enterprise:workspace-get',
   enterpriseSchedules: 'pro:enterprise:schedules',
   enterpriseSetNodeMode: 'pro:enterprise:set-node-mode',
   enterpriseRuns: 'pro:enterprise:runs',

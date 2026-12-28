@@ -692,6 +692,7 @@ export function attachRemoteApprovalModule(
         const bridge = resolveBridge()
         if (bridge !== undefined) {
           await callControlBridge(bridge.endpoint, bridge.token, 'POST', '/vnc/session', { action: 'start' }, exec.signal, 10_000).catch(() => undefined)
+          await callControlBridge(bridge.endpoint, bridge.token, 'POST', '/workspace/gui-activity', {}, exec.signal, 5_000).catch(() => undefined)
         }
         try {
           const outcome = await createAndPollApproval({
@@ -715,6 +716,7 @@ export function attachRemoteApprovalModule(
         } finally {
           if (bridge !== undefined) {
             await callControlBridge(bridge.endpoint, bridge.token, 'POST', '/vnc/session', { action: 'stop' }, undefined, 10_000).catch(() => undefined)
+            await callControlBridge(bridge.endpoint, bridge.token, 'POST', '/workspace/gui-activity', {}, undefined, 5_000).catch(() => undefined)
           }
         }
       },

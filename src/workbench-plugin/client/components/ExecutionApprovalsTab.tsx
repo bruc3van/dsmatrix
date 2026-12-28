@@ -16,10 +16,40 @@ export interface ExecutionApprovalsTabProps {
   status: ConnectionStatus
   sessionsCatalog: CrossDeviceSessionItem[]
   syncEpoch?: number
+  focusedRunId?: string | null
+  onFocusRun?: (runId: string) => void
+  onClearFocusedRun?: (runId?: string) => void
   t: TranslateFn
   bridge: DesktopBridge
   onRefreshStatus: () => Promise<void>
   onPendingApprovalsChange?: (count: number) => void
+}
+
+const ON_DEMAND_CLOUD_NODE_ID = 'cloud-workspace:on-demand'
+
+function isOnDemandCloudNode(node: ComputerNodeItem): boolean {
+  return node.workspaceProvisioning === 'on_demand' || node.deviceId === ON_DEMAND_CLOUD_NODE_ID
+}
+
+function formatNodeDisplayName(node: ComputerNodeItem, t: TranslateFn): string {
+  return isOnDemandCloudNode(node) ? t('wb.exec.nodeOnDemandTitle') : node.hostname
+}
+
+function formatNodeKindLabel(node: ComputerNodeItem, t: TranslateFn): string {
+  if (isOnDemandCloudNode(node)) {
+    return t('wb.exec.nodeOnDemand')
+  }
+  if (node.workspaceKind === 'virtual_desktop') return t('wb.exec.nodeVirtualDesktop')
+  if (node.workspaceKind === 'web' || node.deviceKind === 'web_managed') return t('wb.exec.nodeWeb')
+  return t('wb.exec.nodePhysical')
+}
+
+function isActiveRunStatus(status: string | undefined): boolean {
+  return status === 'queued'
+    || status === 'leased'
+    || status === 'running'
+    || status === 'awaiting_approval'
+    || status === 'awaiting_takeover'
 }
 
 interface ParsedQuestionOption {
@@ -136,6 +166,9 @@ export function ExecutionApprovalsTab({
   status,
   sessionsCatalog,
   syncEpoch = 0,
+  focusedRunId = null,
+  onFocusRun,
+  onClearFocusedRun,
   t,
   bridge,
   onRefreshStatus,
@@ -152,7 +185,7 @@ export function ExecutionApprovalsTab({
   const [runsError, setRunsError] = useState<string | null>(null)
   const [cardErrors, setCardErrors] = useState<Record<string, string>>({})
   const [expandedRunIds, setExpandedRunIds] = useState<Record<string, boolean>>({})
-  const [runDetails, setRunDetails] = useState<Record<string, { loading: boolean; error?: string; inputTokens?: number; outputTokens?: number; events: Array<{ id?: string; eventType: string; severity: string; occurredAt?: string | number }> }>>({})
+  const [runDetails, setRunDetails] = useState<Record<string, { loading: boolean; status?: string; error?: string; inputTokens?: number; outputTokens?: number; events: Array<{ id?: string; eventType: string; severity: string; occurredAt?: string | number }> }>>({})
   const [loading, setLoading] = useState<boolean>(true)
   const [runFilter, setRunFilter] = useState<string>('')
   const [selectedNodeId, setSelectedNodeId] = useState<string>('')
@@ -168,6 +201,12 @@ export function ExecutionApprovalsTab({
 
   const mountedRef = useRef<boolean>(true)
   const requestEpochRef = useRef<number>(0)
+  const focusedRunIdRef = useRef<string | null>(focusedRunId)
+  focusedRunIdRef.current = focusedRunId
+  const activeObservedRunsRef = useRef<Set<string>>(new Set())
+  const detailRequestSeqRef = useRef<Map<string, number>>(new Map())
+  const followedHandoffsRef = useRef<Map<string, string>>(new Map())
+  const loadRunDetailRef = useRef<((runId: string, opts?: { background?: boolean }) => Promise<void>) | null>(null)
 
   useEffect(() => {
     mountedRef.current = true
@@ -231,17 +270,39 @@ export function ExecutionApprovalsTab({
       setRunsError(runsRes.error ?? t('wb.exec.loadFail'))
     } else {
       setRunsError(null)
-      setRuns(Array.isArray(runsRes?.runs) ? runsRes.runs : [])
+      const nextRuns = Array.isArray(runsRes?.runs) ? runsRes.runs : []
+      setRuns(nextRuns)
+      // Automatically follow escalated child run only when the currently focused active run transitions to handed_off.
+      for (const run of nextRuns) {
+        if (isActiveRunStatus(run.status)) {
+          activeObservedRunsRef.current?.add(run.id)
+        }
+        const nextId = run.handedOffToRunId ?? run.handed_off_to_run_id ?? null
+        if (
+          run.status === 'handed_off'
+          && nextId !== null
+          && nextId !== ''
+          && nextId !== run.id
+          && focusedRunIdRef.current === run.id
+          && activeObservedRunsRef.current?.has(run.id) === true
+          && followedHandoffsRef.current?.get(run.id) !== nextId
+        ) {
+          followedHandoffsRef.current?.set(run.id, nextId)
+          setExpandedRunIds((prev) => ({ ...prev, [nextId]: true }))
+          setNotice({ text: t('wb.exec.handoffNotice', { id: nextId }), isError: false })
+          onFocusRun?.(nextId)
+          void loadRunDetailRef.current?.(nextId)
+        }
+      }
     }
     setLoading(false)
-  }, [bridge.connection, onPendingApprovalsChange, runFilter, t])
+  }, [bridge.connection, onFocusRun, onPendingApprovalsChange, runFilter, t])
 
   useEffect(() => {
     void refreshAll()
   }, [refreshAll, syncEpoch])
 
-  const hasActiveItems = approvals.length > 0 || runs.some((r) =>
-    r.status === 'queued' || r.status === 'leased' || r.status === 'running' || r.status === 'awaiting_approval' || r.status === 'awaiting_takeover')
+  const hasActiveItems = approvals.length > 0 || runs.some((r) => isActiveRunStatus(r.status))
 
   useEffect(() => {
     const intervalMs = hasActiveItems ? 8_000 : 15_000
@@ -253,12 +314,28 @@ export function ExecutionApprovalsTab({
     return () => { clearInterval(timer) }
   }, [busy, hasActiveItems, refreshAll])
 
-  const loadRunDetail = async (runId: string) => {
+  const loadRunDetail = useCallback(async (runId: string, opts?: { background?: boolean }) => {
     if (typeof bridge.connection.enterpriseRunDetail !== 'function') return
-    setRunDetails((prev) => ({ ...prev, [runId]: { loading: true, events: [] } }))
+    const seqMap = detailRequestSeqRef.current
+    const seq = (seqMap?.get(runId) ?? 0) + 1
+    seqMap?.set(runId, seq)
+    if (opts?.background !== true) {
+      setRunDetails((prev) => {
+        const existing = prev[runId]
+        if (existing !== undefined && existing.error === undefined && !existing.loading) return prev
+        return {
+          ...prev,
+          [runId]: {
+            loading: true,
+            ...(existing?.status !== undefined ? { status: existing.status } : {}),
+            events: existing?.events ?? [],
+          },
+        }
+      })
+    }
     try {
       const res = await bridge.connection.enterpriseRunDetail(runId)
-      if (!mountedRef.current) return
+      if (!mountedRef.current || detailRequestSeqRef.current?.get(runId) !== seq) return
       if (!res.ok || res.detail === null || typeof res.detail !== 'object') {
         setRunDetails((prev) => ({ ...prev, [runId]: { loading: false, error: res.error ?? t('wb.exec.opFail'), events: [] } }))
         return
@@ -277,23 +354,82 @@ export function ExecutionApprovalsTab({
       })
       const inputTokens = Number(runObj['input_tokens'] ?? runObj['inputTokens'] ?? 0)
       const outputTokens = Number(runObj['output_tokens'] ?? runObj['outputTokens'] ?? 0)
+      const statusVal = typeof runObj['status'] === 'string' ? runObj['status'] : ''
+      if (isActiveRunStatus(statusVal)) {
+        activeObservedRunsRef.current?.add(runId)
+      }
       setRunDetails((prev) => ({
         ...prev,
-        [runId]: { loading: false, inputTokens, outputTokens, events: parsedEvents },
+        [runId]: {
+          loading: false,
+          ...(statusVal !== '' ? { status: statusVal } : {}),
+          inputTokens,
+          outputTokens,
+          events: parsedEvents,
+        },
       }))
+      const handedOffTo = typeof runObj['handedOffToRunId'] === 'string'
+        ? runObj['handedOffToRunId']
+        : typeof runObj['handed_off_to_run_id'] === 'string'
+          ? runObj['handed_off_to_run_id']
+          : null
+      if (
+        statusVal === 'handed_off'
+        && handedOffTo !== null
+        && handedOffTo !== ''
+        && handedOffTo !== runId
+        && focusedRunIdRef.current === runId
+        && activeObservedRunsRef.current?.has(runId) === true
+        && followedHandoffsRef.current?.get(runId) !== handedOffTo
+      ) {
+        followedHandoffsRef.current?.set(runId, handedOffTo)
+        setExpandedRunIds((prev) => ({ ...prev, [handedOffTo]: true }))
+        setNotice({ text: t('wb.exec.handoffNotice', { id: handedOffTo }), isError: false })
+        onFocusRun?.(handedOffTo)
+        void loadRunDetailRef.current?.(handedOffTo)
+      }
     } catch (error) {
-      if (!mountedRef.current) return
+      if (!mountedRef.current || detailRequestSeqRef.current?.get(runId) !== seq) return
       setRunDetails((prev) => ({
         ...prev,
         [runId]: { loading: false, error: error instanceof Error ? error.message : String(error), events: [] },
       }))
     }
-  }
+  }, [bridge.connection, onFocusRun, t])
+  loadRunDetailRef.current = loadRunDetail
+
+  useEffect(() => {
+    if (focusedRunId === null || focusedRunId === '') return
+    setExpandedRunIds((prev) => ({ ...prev, [focusedRunId]: true }))
+    void loadRunDetail(focusedRunId)
+  }, [focusedRunId, loadRunDetail])
+
+  const focusedDetail = focusedRunId !== null && focusedRunId !== '' ? runDetails[focusedRunId] : undefined
+  const focusedListStatus = focusedRunId !== null && focusedRunId !== ''
+    ? runs.find((r) => r.id === focusedRunId)?.status
+    : undefined
+  const effectiveFocusedStatus = focusedListStatus ?? focusedDetail?.status
+  const focusedHasDetailError = focusedDetail?.error !== undefined
+
+  useEffect(() => {
+    if (focusedRunId === null || focusedRunId === '') return
+    if (focusedHasDetailError) return
+    const isActive = effectiveFocusedStatus === undefined || isActiveRunStatus(effectiveFocusedStatus)
+    if (!isActive) return
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      void loadRunDetail(focusedRunId, { background: true })
+    }, 5_000)
+    return () => { clearInterval(timer) }
+  }, [effectiveFocusedStatus, focusedHasDetailError, focusedRunId, loadRunDetail])
 
   const handleToggleRunDetail = async (runId: string) => {
     const nextOpen = expandedRunIds[runId] !== true
     setExpandedRunIds((prev) => ({ ...prev, [runId]: nextOpen }))
-    if (!nextOpen) return
+    if (!nextOpen) {
+      if (focusedRunId === runId) onClearFocusedRun?.(runId)
+      return
+    }
     if (runDetails[runId] && !runDetails[runId].error) return
     await loadRunDetail(runId)
   }
@@ -359,20 +495,32 @@ export function ExecutionApprovalsTab({
       setNotice({ text: t('wb.exec.dispatchNoTarget'), isError: true })
       return
     }
+    const selectedNode = nodeById.get(targetDeviceId)
+    const isOnDemandCloud = targetDeviceId === ON_DEMAND_CLOUD_NODE_ID || selectedNode?.workspaceProvisioning === 'on_demand'
     setBusy(true)
     setNotice(null)
     try {
-      const res = await bridge.connection.createEnterpriseRun({
-        targetDeviceId,
-        prompt,
-        ...(effectiveSessionId !== '' ? { dshSessionId: effectiveSessionId } : {}),
-      })
+      const res = await bridge.connection.createEnterpriseRun(
+        isOnDemandCloud
+          ? { targetCloudWorkspace: true, prompt }
+          : {
+              targetDeviceId,
+              prompt,
+              ...(effectiveSessionId !== '' ? { dshSessionId: effectiveSessionId } : {}),
+            },
+      )
       if (!mountedRef.current) return
       if (!res.ok) {
         setNotice({ text: res.error ?? t('wb.exec.opFail'), isError: true })
       } else {
         setPromptText('')
         setNotice({ text: t('wb.exec.dispatchOk'), isError: false })
+        const createdId = res.run?.id
+        if (typeof createdId === 'string' && createdId !== '') {
+          activeObservedRunsRef.current?.add(createdId)
+          setExpandedRunIds((prev) => ({ ...prev, [createdId]: true }))
+          onFocusRun?.(createdId)
+        }
         await refreshAll()
       }
     } catch (error) {
@@ -582,7 +730,11 @@ export function ExecutionApprovalsTab({
 
   const nodeById = new Map(nodes.map((n) => [n.deviceId, n]))
   const dispatchableNodes = nodes.filter((n) => n.online && n.remoteDispatchEnabled)
-  const sessionsForSelectedNode = sessionsCatalog.filter((item) => selectedNodeId !== '' && item.deviceId === selectedNodeId)
+  const selectedNodeObj = nodeById.get(selectedNodeId)
+  const selectedIsOnDemand = selectedNodeId === ON_DEMAND_CLOUD_NODE_ID || selectedNodeObj?.workspaceProvisioning === 'on_demand'
+  const sessionsForSelectedNode = selectedIsOnDemand
+    ? []
+    : sessionsCatalog.filter((item) => selectedNodeId !== '' && item.deviceId === selectedNodeId)
   const effectiveSessionId = sessionsForSelectedNode.some((item) => (item.dshSessionId ?? item.sessionId ?? '') === selectedSessionId)
     ? selectedSessionId
     : ''
@@ -888,13 +1040,13 @@ export function ExecutionApprovalsTab({
             {nodes.map((node) => (
               <div key={node.deviceId} className="dsh_wb_execNodeCard">
                 <div className="dsh_wb_execNodeHead">
-                  <span className="dsh_wb_execNodeName">{node.hostname}</span>
+                  <span className="dsh_wb_execNodeName">{formatNodeDisplayName(node, t)}</span>
                   <span className={`dsh_wb_tag ${node.online ? 'is-ok' : ''}`}>
                     {node.online ? t('wb.exec.nodeOnline') : t('wb.exec.nodeOffline')}
                   </span>
                 </div>
                 <div className="dsh_wb_execMetaRow">
-                  <span>{node.workspaceKind === 'virtual_desktop' ? t('wb.exec.nodeVirtualDesktop') : t('wb.exec.nodePhysical')}</span>
+                  <span>{formatNodeKindLabel(node, t)}</span>
                   <span>·</span>
                   <span>{node.remoteDispatchEnabled ? t('wb.exec.nodeRemoteOn') : t('wb.exec.nodeRemoteOff')}</span>
                 </div>
@@ -980,7 +1132,9 @@ export function ExecutionApprovalsTab({
               ) : (
                 dispatchableNodes.map((node) => (
                   <option key={node.deviceId} value={node.deviceId}>
-                    {node.hostname} ({node.workspaceKind === 'virtual_desktop' ? t('wb.exec.nodeVirtualDesktop') : t('wb.exec.nodePhysical')})
+                    {isOnDemandCloudNode(node)
+                      ? formatNodeDisplayName(node, t)
+                      : `${node.hostname} (${formatNodeKindLabel(node, t)})`}
                   </option>
                 ))
               )}
@@ -992,7 +1146,7 @@ export function ExecutionApprovalsTab({
               id="dsh-wb-dispatch-session"
               className="dsh_wb_execSelect"
               value={effectiveSessionId}
-              disabled={busy}
+              disabled={busy || selectedIsOnDemand}
               onChange={(e) => { setSelectedSessionId(e.target.value) }}
             >
               <option value="">{t('wb.exec.dispatchSessionNone')}</option>
@@ -1094,6 +1248,7 @@ export function ExecutionApprovalsTab({
             <option value="failed">{t('wb.exec.status.failed')}</option>
             <option value="cancelled">{t('wb.exec.status.cancelled')}</option>
             <option value="timed_out">{t('wb.exec.status.timed_out')}</option>
+            <option value="handed_off">{t('wb.exec.status.handed_off')}</option>
           </select>
         </div>
         {!loading && runsError !== null && runs.length > 0 && renderErrorBar(runsError)}
@@ -1129,6 +1284,8 @@ export function ExecutionApprovalsTab({
                 ?? run.trigger_kind
                 ?? ''
               const runError = run.errorSummary ?? run.error_summary ?? null
+              const parentRunId = run.parentRunId ?? run.parent_run_id ?? null
+              const handedOffToRunId = run.handedOffToRunId ?? run.handed_off_to_run_id ?? null
               const safeArtifacts = (run.artifacts ?? []).filter(isSafeArtifact)
               const runCardError = cardErrors[run.id]
               return (
@@ -1140,6 +1297,38 @@ export function ExecutionApprovalsTab({
                   <div className="dsh_wb_execMetaRow">
                     {runTarget !== '' && <span>{runTarget}</span>}
                     {runError !== null && runError !== '' && <span>· {runError}</span>}
+                    {parentRunId !== null && parentRunId !== '' && (
+                      <>
+                        <span>· {t('wb.exec.parentRunLabel', { id: parentRunId })}</span>
+                        <button
+                          type="button"
+                          className="dsh_wb_btn is-ghost"
+                          onClick={() => {
+                            setExpandedRunIds((prev) => ({ ...prev, [parentRunId]: true }))
+                            onFocusRun?.(parentRunId)
+                            void loadRunDetail(parentRunId)
+                          }}
+                        >
+                          {t('wb.exec.viewRun')}
+                        </button>
+                      </>
+                    )}
+                    {handedOffToRunId !== null && handedOffToRunId !== '' && (
+                      <>
+                        <span>· {t('wb.exec.handedOffToLabel', { id: handedOffToRunId })}</span>
+                        <button
+                          type="button"
+                          className="dsh_wb_btn is-ghost"
+                          onClick={() => {
+                            setExpandedRunIds((prev) => ({ ...prev, [handedOffToRunId]: true }))
+                            onFocusRun?.(handedOffToRunId)
+                            void loadRunDetail(handedOffToRunId)
+                          }}
+                        >
+                          {t('wb.exec.viewRun')}
+                        </button>
+                      </>
+                    )}
                   </div>
                   {runCardError !== undefined && (
                     <p className="dsh_wb_caption dsh_wb_captionFlat is-err" role="alert">{runCardError}</p>

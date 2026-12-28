@@ -1314,4 +1314,297 @@ setInterval(() => {}, 1000)
       rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
   })
+
+  test('host-session-runner readiness gate, aborted TurnEndReason, two-phase escalation, browser-pool tools, and gui-activity modules', async () => {
+    const { attachWorkspaceEscalationModule } = await import('../packages/enterprise-host-plugin/src/workspace-escalation.ts')
+    const { attachBrowserPoolToolsModule } = await import('../packages/enterprise-host-plugin/src/browser-pool-tools.ts')
+    const { attachGuiActivityModule } = await import('../packages/enterprise-host-plugin/src/gui-activity.ts')
+
+    const bridgeHits = []
+    const bridgeToken = 'test-bridge-token-phase9'
+    const pngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+      0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    ])
+    const stubBridge = createServer((req, res) => {
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8')
+        const body = raw ? JSON.parse(raw) : {}
+        bridgeHits.push({ method: req.method, path: req.url, body })
+        if (req.url === '/workspace/escalate') {
+          res.writeHead(202, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ status: 'escalating', resumeRunId: 'run_resume_42' }))
+          return
+        }
+        if (req.url === '/workspace/escalate-ack' || req.url === '/workspace/gui-activity') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: true }))
+          return
+        }
+        if (req.url === '/browser/navigate') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ browserSessionId: 'bs_1', finalUrl: body.url, title: 'Example', textSummary: 'Hello', interactiveElements: [] }))
+          return
+        }
+        if (req.url === '/browser/screenshot') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ browserSessionId: 'bs_1', pngBase64: pngBytes.toString('base64'), width: 1, height: 1, bytes: pngBytes.byteLength, finalUrl: 'https://example.com', title: 'Example' }))
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true }))
+      })
+    })
+    await new Promise((ok) => stubBridge.listen(0, '127.0.0.1', ok))
+    const bridgeUrl = `http://127.0.0.1:${String(stubBridge.address().port)}`
+
+    try {
+      // 1. UserControlBridge waitForHostSessionRunner times out fail-closed when not registered, and resolves immediately once registered via /host-runs/stream SSE.
+      const bridgeDir = mkdtempSync(join(tmpdir(), 'dsmatrix-ucb-gate-'))
+      const bridgeHandle = await startUserControlBridge({
+        socketDir: bridgeDir,
+        webManaged: true,
+        backend: {
+          webManaged: true,
+          getStatus: async () => ({ mode: 'enterprise', runtimeEnvironment: 'web_managed', targetUrl: '', desktopVersion: '1.0.0', dshVersion: '0.4.0', canSwitch: false }),
+          listSkills: async () => ({ skills: [] }),
+          setSkillSubscription: async () => ({ skills: [] }),
+          listMcps: async () => ({ mcps: [] }),
+          setMcpSubscription: async () => ({ mcps: [] }),
+          listPlugins: async () => ({ plugins: [] }),
+          listQuotas: async () => ({ quotas: [] }),
+          getAccount: async () => ({}),
+          revokeDevice: async () => ({}),
+          changePassword: async () => {},
+          getPreferences: async () => ({ manualPlugins: [], defaultModel: null, uiPrefs: {}, updatedAt: null }),
+          updatePreferences: async () => ({ manualPlugins: [], defaultModel: null, uiPrefs: {}, updatedAt: null }),
+          listSessions: async () => [],
+          triggerSync: async () => ({ ok: true }),
+          getWorkspace: async () => ({ workspaceId: 'ws_1', workspaceKind: 'web' }),
+        },
+      })
+      const sseAbort = new AbortController()
+      try {
+        const timedOut = await bridgeHandle.waitForHostSessionRunner(80)
+        assert.equal(timedOut, false, 'waitForHostSessionRunner must return false on timeout')
+        const waitPromise = bridgeHandle.waitForHostSessionRunner(2000)
+        // Connect real SSE client to /host-runs/stream so hostSessionRunner registers.
+        const sseUrl = bridgeHandle.socketEndpoint.startsWith('http')
+          ? `${bridgeHandle.socketEndpoint}/host-runs/stream`
+          : undefined
+        if (sseUrl !== undefined) {
+          void fetch(sseUrl, {
+            headers: { authorization: `Bearer ${bridgeHandle.token}` },
+            signal: sseAbort.signal,
+          }).catch(() => undefined)
+        } else {
+          const httpMod = await import('node:http')
+          const req = httpMod.request({
+            socketPath: bridgeHandle.socketEndpoint,
+            path: '/host-runs/stream',
+            headers: { authorization: `Bearer ${bridgeHandle.token}` },
+          })
+          sseAbort.signal.addEventListener('abort', () => req.destroy(), { once: true })
+          req.end()
+        }
+        const ready = await waitPromise
+        assert.equal(ready, true, 'waitForHostSessionRunner must resolve true as soon as host-session-runner connects')
+      } finally {
+        sseAbort.abort()
+        await bridgeHandle.close()
+        rmSync(bridgeDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+      }
+
+      // 2. Two-phase workspace escalation module: rejects subagent, concludes main turn, rejects pre-step, flushes persistence, sends escalate-ack.
+      const registeredTools = new Map()
+      const listeners = new Map()
+      const promptContexts = []
+      const orderLog = []
+      let flushedSessionEvent = 0
+      let flushedPersistence = 0
+      const savedImages = []
+      let browserUseRegistered = false
+      const fakeCtx = {
+        // Mimic real Cordis ReflectService: accessing un-injected ctx.sessions directly throws synchronously.
+        get sessions() {
+          throw new Error('cannot get property "sessions" without inject')
+        },
+        on(event, cb) {
+          const list = listeners.get(event) ?? []
+          list.push(cb)
+          listeners.set(event, list)
+          return () => {}
+        },
+        async parallel(event) {
+          if (event === 'session/flush') {
+            orderLog.push('session/flush')
+            flushedSessionEvent += 1
+          }
+        },
+        get(name) {
+          if (name === 'tools') {
+            return {
+              register(tool) {
+                registeredTools.set(tool.name, tool)
+                return () => { registeredTools.delete(tool.name) }
+              },
+              get(toolName, scope) {
+                if (scope === 'chat-preset') return undefined
+                return registeredTools.get(toolName)
+              },
+            }
+          }
+          if (name === 'systemPrompt') {
+            return {
+              context(entry) {
+                promptContexts.push(entry)
+                return () => {}
+              },
+            }
+          }
+          if (name === 'sessionPersistence') {
+            return {
+              flush: async () => {
+                orderLog.push('persistence.flush')
+                flushedPersistence += 1
+              },
+            }
+          }
+          if (name === 'attachments') {
+            return {
+              saveImage: async (input) => {
+                savedImages.push({ size: input.data.byteLength, mediaType: input.mediaType, name: input.name })
+                return { id: 'att_img_1', mediaType: input.mediaType, bytes: input.data.byteLength }
+              },
+            }
+          }
+          if (name === 'browserUse') {
+            return {
+              register: () => {
+                browserUseRegistered = true
+                return () => {}
+              },
+            }
+          }
+          return undefined
+        },
+      }
+      const activeRuns = new Map([['sess_main_1', 'run_parent_1']])
+      const escHandle = attachWorkspaceEscalationModule(fakeCtx, {
+        enabled: true,
+        bridgeSocket: bridgeUrl,
+        bridgeToken,
+      }, activeRuns)
+      const bpHandle = attachBrowserPoolToolsModule(fakeCtx, {
+        enabled: true,
+        bridgeSocket: bridgeUrl,
+        bridgeToken,
+      })
+      const guiHandle = attachGuiActivityModule(fakeCtx, {
+        enabled: true,
+        bridgeSocket: bridgeUrl,
+        bridgeToken,
+      })
+
+      try {
+        // Dynamic system prompt contexts must stay empty in chat preset and subagent sessions (P1-5).
+        assert.equal(promptContexts.length, 2, 'escalation + browser-pool prompt contexts must register')
+        for (const pc of promptContexts) {
+          assert.equal(pc.required, undefined, 'prompt context must not force required: true across chat preset')
+          assert.equal(typeof pc.text, 'function')
+          assert.equal(pc.text({ scope: 'chat-preset' }), '', 'chat preset without tools must not receive tool guidance')
+          assert.ok(pc.text({ scope: 'default', session: { id: 's1', header: { origin: 'user' } } }).length > 0)
+        }
+        const escPrompt = promptContexts.find((p) => p.name === 'dsmatrix-workspace-escalation-policy')
+        assert.equal(escPrompt.text({ scope: 'default', session: { id: 's2', header: { origin: 'subagent' } } }), '', 'subagent must not receive escalation guidance')
+
+        const escTool = registeredTools.get('dsmatrix_escalate_virtual_desktop')
+        assert.ok(escTool !== undefined, 'escalation tool must be registered')
+        // Subagent session is rejected without calling control bridge.
+        const subRes = await escTool.execute(
+          { reason: 'need gui' },
+          { agent: { session: { id: 'sess_sub_1', header: { id: 'sess_sub_1', origin: 'subagent' } } } },
+        )
+        assert.equal(subRes.status, 'rejected')
+        assert.equal(bridgeHits.length, 0)
+
+        // Main session triggers escalation + concludeTurn + agent/pre-step reject + turn/end deferred flush -> escalate-ack.
+        let turnConcluded = false
+        const mainRes = await escTool.execute(
+          { reason: 'need login captcha' },
+          {
+            agent: { session: { id: 'sess_main_1', header: { id: 'sess_main_1', origin: 'user' } } },
+            concludeTurn: () => { turnConcluded = true },
+          },
+        )
+        assert.equal(mainRes.status, 'escalating')
+        assert.equal(mainRes.resumeRunId, 'run_resume_42')
+        assert.equal(turnConcluded, true, 'must call exec.concludeTurn()')
+
+        // Duplicate escalation call in same turn returns immediately without calling bridge again.
+        const dupRes = await escTool.execute(
+          { reason: 'duplicate' },
+          { agent: { session: { id: 'sess_main_1', header: { id: 'sess_main_1', origin: 'user' } } } },
+        )
+        assert.equal(dupRes.status, 'escalating')
+        assert.equal(bridgeHits.filter((h) => h.path === '/workspace/escalate').length, 1)
+
+        const preStepHook = (listeners.get('agent/pre-step') ?? [])[0]
+        const preStepDecision = await preStepHook({ agent: { session: { id: 'sess_main_1' } } }, async () => ({ kind: 'enter', messages: [] }))
+        assert.deepEqual(preStepDecision, { kind: 'reject' }, 'subsequent agent steps must be rejected after escalation accepted')
+
+        // Simulate sibling session-persistence-jsonl listener registered AFTER escalation listener:
+        // flush must happen in microtask AFTER synchronous sibling enqueue completes (P0-1).
+        const sessionEventHook = (listeners.get('session/event') ?? [])[0]
+        sessionEventHook({ id: 'sess_main_1' }, { type: 'turn/end', reason: { kind: 'completed' } })
+        orderLog.push('sibling-jsonl-enqueue')
+        await new Promise((r) => setTimeout(r, 80))
+        assert.equal(orderLog[0], 'sibling-jsonl-enqueue', 'flush must run after synchronous sibling session/event listeners')
+        assert.equal(flushedSessionEvent, 1, 'session/flush must run without throwing on un-injected ctx.sessions')
+        assert.equal(flushedPersistence, 1, 'sessionPersistence.flush must run before escalate-ack')
+        assert.ok(bridgeHits.some((h) => h.path === '/workspace/escalate-ack' && h.body.resumeRunId === 'run_resume_42'), 'must send escalate-ack after flush')
+
+        // Browser pool tools & ctx.browserUse placeholder + multimodal ImageAttachmentRef.
+        assert.equal(browserUseRegistered, true, 'must register placeholder on ctx.browserUse to prevent legacy browser-use conflict')
+        for (const name of ['dsmatrix_browser_navigate', 'dsmatrix_browser_interact', 'dsmatrix_browser_screenshot', 'dsmatrix_browser_close']) {
+          assert.ok(registeredTools.has(name), `missing browser pool tool: ${name}`)
+        }
+        const shotTool = registeredTools.get('dsmatrix_browser_screenshot')
+        const shotVal = await shotTool.execute({ browserSessionId: 'bs_1' }, {})
+        assert.equal(savedImages.length, 1, 'screenshot must persist PNG via ctx.attachments.saveImage')
+        assert.equal(savedImages[0].mediaType, 'image/png', 'saveImage must receive object payload with mediaType image/png')
+        assert.ok(savedImages[0].size > 0, 'saveImage must receive non-empty PNG bytes')
+        const rendered = shotTool.output.render({}, shotVal)
+        assert.ok(rendered.some((blk) => blk.type === 'image' && blk.attachment?.id === 'att_img_1'), 'screenshot render must emit ImageBlock with ImageAttachmentRef')
+
+        // GUI activity module reports CUA tool calls to /workspace/gui-activity via tools/pre-execute and throttles back-to-back calls.
+        const preExecHook = (listeners.get('tools/pre-execute') ?? [])[0]
+        assert.equal(typeof preExecHook, 'function', 'gui-activity module must register tools/pre-execute listener')
+        await preExecHook({ name: 'cua_run_code' }, async () => 'ok')
+        await preExecHook({ name: 'cua_run_code' }, async () => 'ok')
+        await new Promise((r) => setTimeout(r, 50))
+        assert.equal(bridgeHits.filter((h) => h.path === '/workspace/gui-activity').length, 1, 'gui-activity must throttle back-to-back calls')
+      } finally {
+        await guiHandle.cleanup()
+        await bpHandle.cleanup()
+        await escHandle.cleanup()
+      }
+
+      // 3. Verify attachHostSessionRunnerModule accepts Cordis Fiber-style { dispose() } handle from ctx.inject.
+      let fiberDisposed = false
+      const runnerHandle = attachHostSessionRunnerModule({
+        inject: () => ({ dispose: () => { fiberDisposed = true } }),
+        get: () => undefined,
+      }, { enabled: true, bridgeSocket: bridgeUrl, bridgeToken })
+      await runnerHandle.cleanup()
+      assert.equal(fiberDisposed, true, 'host-session-runner cleanup must call dispose() on Cordis Fiber handle')
+      console.log('✓ host-session-runner readiness gate, escalation two-phase protocol, browser-pool tools, and gui-activity verified')
+    } finally {
+      stubBridge.closeAllConnections?.()
+      await new Promise((ok) => stubBridge.close(ok))
+    }
+  })
 })

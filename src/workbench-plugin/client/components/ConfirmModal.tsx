@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react'
+import { createPortal } from 'react-dom'
 
 export interface ConfirmModalProps {
   open: boolean
@@ -24,6 +25,7 @@ interface KeyboardEventLike {
   key?: string
   shiftKey?: boolean
   preventDefault?: () => void
+  stopPropagation?: () => void
 }
 
 interface FocusableElementLike {
@@ -106,8 +108,10 @@ export function ConfirmModal({
     const target = window as unknown as EventTargetWindow
     if (typeof target.addEventListener !== 'function' || typeof target.removeEventListener !== 'function') return
     const handleKeyDown = (event: KeyboardEventLike): void => {
-      if (event.key === 'Escape' && !busy) {
-        onCancel()
+      if (event.key === 'Escape') {
+        event.preventDefault?.()
+        event.stopPropagation?.()
+        if (!busy) onCancel()
         return
       }
       if (event.key !== 'Tab' || typeof document === 'undefined') return
@@ -144,7 +148,7 @@ export function ConfirmModal({
 
   const confirmClass = tone === 'danger' ? 'dsh_wb_btn is-dangerSolid' : 'dsh_wb_btn is-primary'
 
-  return (
+  const modalNode = (
     <div
       className="dsh_wb_modalBackdrop"
       role="presentation"
@@ -167,7 +171,27 @@ export function ConfirmModal({
           {eyebrow !== undefined && eyebrow !== '' && (
             <div className="dsh_wb_modalEyebrow">{eyebrow}</div>
           )}
-          <h2 id="dsh-wb-modal-title" className="dsh_wb_modalTitle">{title}</h2>
+          <h2 id="dsh-wb-modal-title" className="dsh_wb_modalTitle">
+            {(tone === 'warning' || tone === 'danger') && (
+              <svg
+                className={`dsh_wb_modalTitleIcon is-${tone}`}
+                width="18"
+                height="18"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+                <path d="M12 9v4" />
+                <path d="M12 17h.01" />
+              </svg>
+            )}
+            <span>{title}</span>
+          </h2>
         </div>
         <div className="dsh_wb_modalBody">
           {badge !== undefined && badge !== '' && (
@@ -181,6 +205,7 @@ export function ConfirmModal({
             ref={cancelButtonRef}
             type="button"
             className="dsh_wb_btn"
+            data-modal-autofocus=""
             disabled={busy}
             onClick={onCancel}
           >
@@ -198,4 +223,9 @@ export function ConfirmModal({
       </div>
     </div>
   )
+
+  if (typeof document !== 'undefined' && document.body !== null && document.body !== undefined) {
+    return <>{createPortal(modalNode, document.body)}</>
+  }
+  return modalNode
 }

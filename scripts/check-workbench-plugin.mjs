@@ -909,15 +909,17 @@ try {
     platform: 'node',
     format: 'esm',
     jsx: 'automatic',
-    external: ['react', 'react/jsx-runtime'],
+    external: ['react', 'react/jsx-runtime', 'react-dom'],
     plugins: [{
       name: 'stub-react',
       setup(pluginBuild) {
-        pluginBuild.onResolve({ filter: /^react(\/jsx-runtime)?$/ }, args => ({ path: args.path, namespace: 'stub-react' }))
+        pluginBuild.onResolve({ filter: /^react(\/jsx-runtime|-dom)?$/ }, args => ({ path: args.path, namespace: 'stub-react' }))
         pluginBuild.onLoad({ filter: /.*/, namespace: 'stub-react' }, args => ({
           contents: args.path === 'react/jsx-runtime'
             ? 'export const jsx = (type, props) => ({ type, props }); export const jsxs = (type, props) => ({ type, props }); export const Fragment = Symbol("Fragment");'
-            : 'export const useEffect = (fn) => { const c = fn(); if (typeof c === "function") (globalThis.__modalCleanups ??= []).push(c); }; export const useRef = (v) => ({ current: v });',
+            : args.path === 'react-dom'
+              ? 'export const createPortal = (node, container) => ({ __portal: true, node, container });'
+              : 'export const useEffect = (fn) => { const c = fn(); if (typeof c === "function") (globalThis.__modalCleanups ??= []).push(c); }; export const useRef = (v) => ({ current: v });',
           loader: 'js',
         }))
       },
@@ -2490,6 +2492,23 @@ try {
         res.end(JSON.stringify({ approvals: [{ id: 'apr-1', runId: 'run-1', userId: 'u-1', approverUserId: 'u-1', deviceId: 'dev-vd-1', runnerId: null, kind: 'desktop_takeover', toolName: 'request_human_takeover', reason: 'CAPTCHA verification', payload: {}, screenshotSha256: null, status: 'pending', decision: null, decidedBy: null, createdAt: Date.now(), expiresAt: Date.now() + 60_000, decidedAt: null, vncAvailable: true }] }))
         return
       }
+      if (req.url === '/workspace') {
+        res.end(JSON.stringify({
+          workspaceId: 'ws-1',
+          workspaceKind: 'web',
+          pendingWorkspaceKind: null,
+          status: 'running',
+          provisioned: true,
+          cloudExecutionEnabled: true,
+          allowedKinds: ['web', 'virtual_desktop'],
+          autoEscalate: true,
+          browserPoolEnabled: true,
+          lockedByAdmin: false,
+          virtualDesktopAvailable: true,
+          quota: { webActive: 1, virtualDesktopActive: 0, virtualDesktopMaxActive: 5, totalActive: 1, totalMaxActive: 20 },
+        }))
+        return
+      }
       if (req.url?.startsWith('/runs')) {
         res.end(JSON.stringify({ runs: [] }))
         return
@@ -2584,7 +2603,12 @@ try {
         const approvalsRes = await remote.workbench.listApprovals('pending')
         assert.equal(approvalsRes.ok, true)
         assert.equal(approvalsRes.value.approvals[0]?.kind, 'desktop_takeover')
-        assert.deepEqual(bridgeHits, ['GET /status', 'GET /sessions/index', 'GET /preferences', 'GET /computer-nodes', 'GET /approvals?status=pending'])
+        const wsRes = await remote.workbench.getWorkspace()
+        assert.equal(wsRes.ok, true)
+        assert.equal(wsRes.value.ok, true)
+        assert.equal(wsRes.value.workspace?.workspaceKind, 'web')
+        assert.equal(wsRes.value.workspace?.cloudExecutionEnabled, true)
+        assert.deepEqual(bridgeHits, ['GET /status', 'GET /sessions/index', 'GET /preferences', 'GET /computer-nodes', 'GET /approvals?status=pending', 'GET /workspace'])
         const runsRes = await remote.workbench.listRuns(undefined)
         assert.equal(runsRes.ok, true)
         assert.deepEqual(runsRes.value.runs, [])
@@ -2626,9 +2650,15 @@ try {
       const execTabSrc = readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'ExecutionApprovalsTab.tsx'), 'utf8')
       const bridgeSrc = readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'bridge.ts'), 'utf8')
       assert.equal(execTabSrc.includes('dsh_wb_switch'), false, 'ExecutionApprovalsTab must not reference nonexistent dsh_wb_switch class')
+      assert.equal(execTabSrc.includes('__on_demand_cloud_workspace__'), false, 'ExecutionApprovalsTab must not use legacy __on_demand_cloud_workspace__ sentinel')
+      assert.ok(execTabSrc.includes('cloud-workspace:on-demand'), 'ExecutionApprovalsTab must use canonical cloud-workspace:on-demand sentinel')
+      assert.ok(execTabSrc.includes('wb.exec.nodeOnDemandTitle'), 'ExecutionApprovalsTab must localize on-demand cloud workspace node title')
       assert.ok(execTabSrc.includes('dsh_wb_toggle'), 'ExecutionApprovalsTab must use dsh_wb_toggle switch class')
       assert.ok(execTabSrc.includes('openEnterpriseTakeoverVnc'), 'ExecutionApprovalsTab must delegate takeover VNC open to bridge.connection')
       assert.ok(execTabSrc.includes('downloadEnterpriseRunArtifact'), 'ExecutionApprovalsTab must delegate artifact download to bridge.connection')
+      const confirmModalSrc = readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'ConfirmModal.tsx'), 'utf8')
+      assert.ok(confirmModalSrc.includes('data-modal-autofocus'), 'ConfirmModal must set data-modal-autofocus on initial focus target')
+      assert.ok(confirmModalSrc.includes('dsh_wb_modalTitleIcon'), 'ConfirmModal must render warning icon for danger/warning tones')
       assert.ok(bridgeSrc.includes('/v1/computer-nodes/'), 'bridge.ts must allow /v1/computer-nodes/ VNC URLs')
       assert.ok(bridgeSrc.includes('/v1/artifacts/'), 'bridge.ts must allow /v1/artifacts/ download URLs')
       assert.ok(execTabSrc.includes('enterpriseSchedules'), 'ExecutionApprovalsTab must render personal schedules section')
@@ -2647,7 +2677,7 @@ try {
         platform: 'neutral',
         outfile: bridgeOut,
       })
-      const { createRemoteWorkbenchBridge } = await import(pathToFileURL(bridgeOut).href)
+      const { createRemoteWorkbenchBridge, createWorkbenchController } = await import(pathToFileURL(bridgeOut).href)
       const prevWindow = globalThis.window
       const openedUrls = []
       globalThis.window = {
@@ -2688,10 +2718,106 @@ try {
         assert.deepEqual(await remoteBridge.connection.openEnterpriseTakeoverVnc('apr-1'), { ok: false, error: 'invalid_vnc_url' })
         assert.deepEqual(await remoteBridge.connection.downloadEnterpriseRunArtifact('art-1'), { ok: false, error: 'invalid_artifact_url' })
         assert.equal(openedUrls.length, 2, 'untrusted origins must not call window.open')
+
+        // Verify controller loads workspaceSummary only in web_managed mode and clears it outside web_managed.
+        let wsSummaryCalls = 0
+        const webManagedBridge = createRemoteWorkbenchBridge({
+          getStatus: async () => ({
+            ok: true,
+            value: {
+              mode: 'enterprise',
+              targetUrl: 'https://enterprise.example.com/dsh',
+              runtimeEnvironment: 'web_managed',
+              enterprise: { mode: 'server', user: 'ada@acme.example', webManaged: true, problems: [] },
+            },
+          }),
+          enterpriseAction: async () => ({ ok: true, value: { ok: true } }),
+          getSkills: async () => ({ ok: true, value: { ok: true, skills: [] } }),
+          setSkillSubscription: async () => ({ ok: true, value: { ok: true } }),
+          getMcps: async () => ({ ok: true, value: { ok: true, mcps: [] } }),
+          setMcpSubscription: async () => ({ ok: true, value: { ok: true } }),
+          getPlugins: async () => ({ ok: true, value: { ok: true, plugins: [] } }),
+          getQuotas: async () => ({ ok: true, value: { ok: true, quotas: [] } }),
+          getAccount: async () => ({ ok: true, value: { ok: true, account: null } }),
+          listSessions: async () => ({ ok: true, value: { ok: true, sessions: [] } }),
+          getPreferences: async () => ({ ok: true, value: { ok: true, preferences: null } }),
+          revokeDevice: async () => ({ ok: true, value: { ok: true } }),
+          changePassword: async () => ({ ok: true, value: { ok: true } }),
+          getSecurityState: async () => ({ ok: true, value: {} }),
+          getWorkspace: async () => {
+            wsSummaryCalls += 1
+            return {
+              ok: true,
+              value: {
+                ok: true,
+                workspace: {
+                  workspaceKind: 'virtual_desktop',
+                  pendingWorkspaceKind: null,
+                  workspaceKindLocked: true,
+                  status: 'running',
+                  browserPoolEnabled: true,
+                  cloudExecutionEnabled: true,
+                  virtualDesktopIdleDemoteMinutes: 15,
+                },
+              },
+            }
+          },
+        })
+        const wsCtrl = createWorkbenchController(webManagedBridge)
+        await wsCtrl.init()
+        assert.equal(wsSummaryCalls, 1, 'web_managed controller init must fetch enterpriseWorkspace once')
+        assert.equal(wsCtrl.store.getSnapshot().workspaceSummary?.workspaceKind, 'virtual_desktop')
+        assert.equal(wsCtrl.store.getSnapshot().workspaceSummary?.workspaceKindLocked, true)
+        wsCtrl.dispose()
       } finally {
         if (prevWindow === undefined) delete globalThis.window
         else globalThis.window = prevWindow
       }
+
+      // Verify CloudHandoffButton gating helpers and zh/en dictionary parity for handoff & workspace tier keys.
+      const handoffOut = join(tempDir, 'cloud-handoff.mjs')
+      await build({
+        entryPoints: [join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'CloudHandoffButton.tsx')],
+        bundle: true,
+        format: 'esm',
+        platform: 'node',
+        jsx: 'automatic',
+        external: ['react', 'react/jsx-runtime', 'react-dom'],
+        plugins: [{
+          name: 'stub-react-handoff',
+          setup(pluginBuild) {
+            pluginBuild.onResolve({ filter: /^react(\/jsx-runtime|-dom)?$/ }, args => ({ path: args.path, namespace: 'stub-react-handoff' }))
+            pluginBuild.onLoad({ filter: /.*/, namespace: 'stub-react-handoff' }, args => ({
+              contents: args.path === 'react/jsx-runtime'
+                ? 'export const jsx = (type, props) => ({ type, props }); export const jsxs = (type, props) => ({ type, props }); export const Fragment = Symbol("Fragment");'
+                : args.path === 'react-dom'
+                  ? 'export const createPortal = (node, container) => ({ __portal: true, node, container });'
+                  : 'export const useCallback = (fn) => fn; export const useEffect = () => {}; export const useRef = (v) => ({ current: v }); export const useState = (v) => [typeof v === "function" ? v() : v, () => {}];',
+              loader: 'js',
+            }))
+          },
+        }],
+        outfile: handoffOut,
+        logLevel: 'silent',
+      })
+      const handoffMod = await import(pathToFileURL(handoffOut).href)
+      assert.equal(handoffMod.isCloudHandoffButtonEnabled({ phase: 'plain', draft: 'Analyze report' }, false), true)
+      assert.equal(handoffMod.isCloudHandoffButtonEnabled({ phase: 'plain', draft: '   ' }, false), false)
+      assert.equal(handoffMod.isCloudHandoffButtonEnabled({ phase: 'claimed', draft: '/help' }, false), false)
+      assert.equal(handoffMod.isCloudHandoffButtonEnabled({ phase: 'sending', draft: 'Analyze report' }, false), false)
+      assert.equal(handoffMod.isCloudHandoffButtonEnabled({ phase: 'plain', draft: 'Analyze report' }, true), false)
+      assert.equal(handoffMod.hasLocalHandoffRisk({ draft: 'Pure cloud query', occurrences: [], attachmentIds: [] }), false)
+      assert.equal(handoffMod.hasLocalHandoffRisk({ draft: '帮我整理本周业务汇总', occurrences: [], attachmentIds: [] }), false)
+      assert.equal(handoffMod.hasLocalHandoffRisk({ draft: 'Read @src/index.ts', occurrences: [], attachmentIds: [] }), true)
+      assert.equal(handoffMod.hasLocalHandoffRisk({ draft: '读取 @文档/季度报告.docx 并总结', occurrences: [], attachmentIds: [] }), true)
+      assert.equal(handoffMod.hasLocalHandoffRisk({ draft: 'Read @"C:\\My Docs\\report.pdf"', occurrences: [], attachmentIds: [] }), true)
+      assert.equal(handoffMod.hasLocalHandoffRisk({ draft: 'Analyze', occurrences: [{ kind: 'file' }], attachmentIds: [] }), true)
+      assert.equal(handoffMod.hasLocalHandoffRisk({ draft: 'Analyze', occurrences: [], attachmentIds: ['att-1'] }), true)
+      const zhHandoffKeys = Object.keys(localeDictionaries.zh).filter((k) => k.startsWith('wb.handoff.') || k.startsWith('wb.overview.workspace')).sort()
+      const enHandoffKeys = Object.keys(localeDictionaries.en).filter((k) => k.startsWith('wb.handoff.') || k.startsWith('wb.overview.workspace')).sort()
+      assert.ok(zhHandoffKeys.length >= 15, 'workspace tier & handoff translations populated')
+      assert.ok(zhHandoffKeys.includes('wb.handoff.errorTitle') && zhHandoffKeys.includes('wb.handoff.close'), 'handoff error modal translations populated')
+      assert.deepEqual(zhHandoffKeys, enHandoffKeys, 'workspace tier & handoff zh/en keys must match 100%')
 
       console.log('✓ Phase 2+3 workbench TypertRegistry + GatewayClient descriptor validation, execution tab, and live RPC round-trip verified')
     } finally {

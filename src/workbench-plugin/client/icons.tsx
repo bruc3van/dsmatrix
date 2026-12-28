@@ -261,6 +261,27 @@ export function EnterpriseBrandMark({
   return <ProBrandMarkIcon size={size} />
 }
 
+export function CloudForwardIcon({ size = 16 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path
+        d="M4.5 11.5H11.5C13 11.5 14 10.5 14 9.1C14 7.8 13.1 6.8 11.8 6.6C11.4 4.8 9.8 3.5 7.9 3.5C5.9 3.5 4.2 5 4 7C2.8 7.2 2 8.2 2 9.4C2 10.6 3 11.5 4.5 11.5Z"
+        stroke="currentColor"
+        strokeWidth="1.25"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M8 9.75V6.25M8 6.25L6.5 7.75M8 6.25L9.5 7.75"
+        stroke="currentColor"
+        strokeWidth="1.25"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
+
 export function EnterpriseBrandName({
   useWorkbench,
 }: {

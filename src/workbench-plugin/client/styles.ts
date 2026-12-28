@@ -1513,10 +1513,22 @@ ${releaseNotesCss('.dsh_wb_updateNotes', {
 }
 .dsh_wb_modalTitle {
   margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
   font-size: 16px;
   line-height: 24px;
   font-weight: 500;
   color: var(--dsw-alias-label-primary);
+}
+.dsh_wb_modalTitleIcon {
+  flex: none;
+}
+.dsh_wb_modalTitleIcon.is-warning {
+  color: var(--dsw-alias-state-warn-label);
+}
+.dsh_wb_modalTitleIcon.is-danger {
+  color: var(--dsw-alias-state-error-label);
 }
 .dsh_wb_modalBadge {
   align-self: flex-start;

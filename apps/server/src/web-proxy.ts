@@ -16,9 +16,9 @@ import type { ApprovalActor, ApprovalStore } from './approval-store.ts'
 import type { Auth } from './auth.ts'
 import type { ServerConfig } from './config.ts'
 import { cookies, redirect, sendJson } from './http.ts'
-import { pageLanguage, workspaceWakePage, type PageLanguage } from './pages.ts'
+import { pageLanguage, workspaceForbiddenPage, workspaceWakePage, type PageLanguage } from './pages.ts'
 import { tenantBranding, type Store, type User } from './store.ts'
-import type { WebWorkspaceRow, WebWorkspaceStore } from './web-workspace-store.ts'
+import { resolveWorkspaceTierSpec, type WebWorkspaceRow, type WebWorkspaceStore } from './web-workspace-store.ts'
 
 export const WEB_COOKIE = 'dsmatrix_web'
 const LANG_COOKIE = 'dsmatrix_lang'
@@ -231,6 +231,8 @@ export interface WebProxyDeps {
   workspaceStore: WebWorkspaceStore
   approvalStore?: ApprovalStore
   orchestrator?: OrchestratorClient
+  resolveWorkspacePolicy?: (person: User) => Promise<import('@dsmatrix/protocol').DesiredWorkspacePolicy>
+  runWithWorkspaceQuotaLock?: <T>(work: () => Promise<T>) => Promise<T>
   issueWorkspaceBootstrapToken?: (userId: string, workspaceId: string) => Promise<string>
   onBroadcastRevocation?: (info: { sessionId?: string; userId?: string; workspaceId?: string; approvalId?: string }) => void
   resolveAdminActor?: (req: IncomingMessage) => Promise<{ actor: ApprovalActor; sessionId: string } | undefined>
@@ -245,6 +247,7 @@ export function createWebProxy(deps: WebProxyDeps) {
 
   const inFlightWake = new Map<string, Promise<WebWorkspaceRow | undefined>>()
   const activeTunnels = new Set<ActiveTunnel>()
+  const appBusinessActivity = new Map<string, number>()
 
   function parseAppRoute(pathname: string):
     | { kind: 'root' }
@@ -316,31 +319,35 @@ export function createWebProxy(deps: WebProxyDeps) {
       if (owner === undefined || owner.status !== 'active' || owner.account_kind !== 'human') {
         throw new Error('workspace_owner_inactive')
       }
+      const kind = workspace.workspace_kind === 'virtual_desktop' ? 'virtual_desktop' : 'web'
       const maxActive = config.orchestrator?.maxActivePerTenant ?? 50
-      if (workspace.status !== 'running' && workspace.status !== 'starting') {
-        const activeCount = await workspaceStore.countActiveWorkspaces()
-        if (activeCount >= maxActive) {
-          throw new Error('workspace_capacity_exceeded')
+      const vdMaxActive = config.orchestrator?.virtualDesktopMaxActive ?? 5
+      const runQuotaCritical = deps.runWithWorkspaceQuotaLock ?? (async <T>(work: () => Promise<T>) => work())
+      await runQuotaCritical(async () => {
+        const latest = await workspaceStore.getWorkspace(workspace.id)
+        if (latest === undefined) throw new Error('workspace_not_found')
+        if (latest.status !== 'running' && latest.status !== 'starting') {
+          const counts = await workspaceStore.countActiveWorkspacesByKind()
+          if (counts.totalActive >= maxActive) {
+            throw new Error('workspace_capacity_exceeded')
+          }
+          if (kind === 'virtual_desktop' && counts.virtualDesktopActive >= vdMaxActive) {
+            throw new Error('workspace_tier_quota_exceeded')
+          }
         }
-      }
+        await workspaceStore.updateWorkspace(workspace.id, {
+          status: 'starting',
+          ...(workspace.device_id !== null ? { deviceId: workspace.device_id } : {}),
+        })
+      })
       const deviceId = workspace.device_id
       const bootstrapToken = deviceId === null && deps.issueWorkspaceBootstrapToken !== undefined
         ? await deps.issueWorkspaceBootstrapToken(workspace.user_id, workspace.id)
         : undefined
-      await workspaceStore.updateWorkspace(workspace.id, {
-        status: 'starting',
-        ...(deviceId !== null ? { deviceId } : {}),
-      })
       const ticketSecret = deriveWorkspaceTicketSecret(config.secret, workspace.id)
       const orchCfg = config.orchestrator
-      const isVirtualDesktop = workspace.workspace_kind === 'virtual_desktop'
-      const image = isVirtualDesktop
-        ? (orchCfg?.virtualDesktopImage ?? orchCfg?.webImage ?? 'dsmatrix-virtual-desktop:latest')
-        : (orchCfg?.webImage ?? 'dsmatrix-web:latest')
-      const cpus = isVirtualDesktop ? (orchCfg?.virtualDesktopCpus ?? 2) : (orchCfg?.defaultCpus ?? 2)
-      const memBytes = isVirtualDesktop
-        ? Math.max(Number(workspace.memory_limit_bytes), orchCfg?.virtualDesktopMemoryBytes ?? 4 * 1024 * 1024 * 1024)
-        : Number(workspace.memory_limit_bytes)
+      const tierSpec = resolveWorkspaceTierSpec(config, kind)
+      const isVirtualDesktop = tierSpec.enableVnc
       const pubUrl = getPublicUrl()
       const internalServerUrl = orchCfg?.internalServerUrl ?? pubUrl.origin
       try {
@@ -349,12 +356,13 @@ export function createWebProxy(deps: WebProxyDeps) {
           userId: workspace.user_id,
           workspaceId: workspace.id,
           volumeRef: workspace.volume_ref,
-          image,
-          cpus,
-          memoryLimitBytes: memBytes,
+          image: tierSpec.image,
+          cpus: tierSpec.cpus,
+          memoryLimitBytes: tierSpec.memoryLimitBytes,
           diskQuotaBytes: Number(workspace.disk_quota_bytes),
-          pidsLimit: 256,
-          ...(isVirtualDesktop ? { enableVnc: true, vncPort: 6080, shmSizeBytes: 512 * 1024 * 1024 } : {}),
+          pidsLimit: tierSpec.pidsLimit,
+          ...(isVirtualDesktop ? { enableVnc: true, vncPort: tierSpec.vncPort ?? 6080, shmSizeBytes: tierSpec.shmSizeBytes ?? 512 * 1024 * 1024 } : {}),
+          ...(tierSpec.runtimeClass !== undefined ? { runtimeClass: tierSpec.runtimeClass } : {}),
           publicUrl: `${pubUrl.origin}/app/${encodeURIComponent(workspace.id)}/`,
           trustedHost: pubUrl.host.toLowerCase(),
           env: {
@@ -363,7 +371,7 @@ export function createWebProxy(deps: WebProxyDeps) {
             DSMATRIX_USER_ID: workspace.user_id,
             DSMATRIX_WORKSPACE_ID: workspace.id,
             DSMATRIX_WEB_TICKET_SECRET: ticketSecret,
-            ...(isVirtualDesktop ? { DSMATRIX_VIRTUAL_DESKTOP: '1', DSMATRIX_VNC_PORT: '6080' } : {}),
+            ...(isVirtualDesktop ? { DSMATRIX_VIRTUAL_DESKTOP: '1', DSMATRIX_VNC_PORT: String(tierSpec.vncPort ?? 6080) } : {}),
             ...(deviceId !== null ? { DSMATRIX_DEVICE_ID: deviceId } : {}),
             ...(bootstrapToken !== undefined ? { DSMATRIX_WEB_BOOTSTRAP_TOKEN: bootstrapToken } : {}),
           },
@@ -371,10 +379,12 @@ export function createWebProxy(deps: WebProxyDeps) {
         const now = Date.now()
         return await workspaceStore.updateWorkspace(workspace.id, {
           status: runtime.status,
+          memoryLimitBytes: tierSpec.memoryLimitBytes,
           internalEndpoint: runtime.internalEndpoint ?? null,
-          ...(runtime.vncInternalEndpoint !== undefined ? { vncInternalEndpoint: runtime.vncInternalEndpoint } : {}),
+          vncInternalEndpoint: isVirtualDesktop ? (runtime.vncInternalEndpoint ?? null) : null,
           startedAt: runtime.startedAt ?? now,
           lastActiveAt: now,
+          ...(isVirtualDesktop ? { lastGuiActiveAt: now } : {}),
           expectedStatus: 'starting',
         }, now)
       } catch (err) {
@@ -388,8 +398,112 @@ export function createWebProxy(deps: WebProxyDeps) {
     return task
   }
 
+  async function escalateWorkspaceInPlace(
+    workspaceId: string,
+    targetKind: 'web' | 'virtual_desktop',
+  ): Promise<WebWorkspaceRow | undefined> {
+    if (orchestrator === undefined) {
+      await workspaceStore.updateWorkspace(workspaceId, { pendingWorkspaceKind: null })
+      throw new Error('orchestrator_not_configured')
+    }
+    const existingFlight = inFlightWake.get(workspaceId)
+    if (existingFlight !== undefined) {
+      await existingFlight.catch(() => undefined)
+    }
+    const task = (async (): Promise<WebWorkspaceRow | undefined> => {
+      const workspace = await workspaceStore.getWorkspace(workspaceId)
+      if (workspace === undefined) throw new Error('workspace_not_found')
+      if (Number(workspace.kind_locked_by_admin ?? 0) === 1 || workspace.pending_workspace_kind !== targetKind) {
+        return workspace
+      }
+      const owner = await store.user(workspace.user_id)
+      if (owner === undefined || owner.status !== 'active' || owner.account_kind !== 'human') {
+        await workspaceStore.updateWorkspace(workspaceId, { pendingWorkspaceKind: null })
+        throw new Error('workspace_owner_inactive')
+      }
+      const previousKind: 'web' | 'virtual_desktop' = workspace.workspace_kind === 'virtual_desktop' ? 'virtual_desktop' : 'web'
+      const previousTierSpec = resolveWorkspaceTierSpec(config, previousKind)
+      revokeWorkspace(workspace.id)
+      deps.onBroadcastRevocation?.({ workspaceId: workspace.id })
+      const tierSpec = resolveWorkspaceTierSpec(config, targetKind)
+      const isVirtualDesktop = tierSpec.enableVnc
+      const nowStart = Date.now()
+      await workspaceStore.updateWorkspace(workspace.id, {
+        status: 'starting',
+        workspaceKind: targetKind,
+        memoryLimitBytes: tierSpec.memoryLimitBytes,
+        internalEndpoint: null,
+        vncInternalEndpoint: null,
+        ...(isVirtualDesktop ? { lastGuiActiveAt: nowStart } : { lastGuiActiveAt: null }),
+      }, nowStart)
+
+      const deviceId = workspace.device_id
+      const bootstrapToken = deviceId === null && deps.issueWorkspaceBootstrapToken !== undefined
+        ? await deps.issueWorkspaceBootstrapToken(workspace.user_id, workspace.id)
+        : undefined
+      const ticketSecret = deriveWorkspaceTicketSecret(config.secret, workspace.id)
+      const pubUrl = getPublicUrl()
+      const internalServerUrl = config.orchestrator?.internalServerUrl ?? pubUrl.origin
+      try {
+        const runtime = await orchestrator.ensure({
+          tenantId: store.tenantId,
+          userId: workspace.user_id,
+          workspaceId: workspace.id,
+          volumeRef: workspace.volume_ref,
+          image: tierSpec.image,
+          cpus: tierSpec.cpus,
+          memoryLimitBytes: tierSpec.memoryLimitBytes,
+          diskQuotaBytes: Number(workspace.disk_quota_bytes),
+          pidsLimit: tierSpec.pidsLimit,
+          ...(isVirtualDesktop ? { enableVnc: true, vncPort: tierSpec.vncPort ?? 6080, shmSizeBytes: tierSpec.shmSizeBytes ?? 512 * 1024 * 1024 } : {}),
+          ...(tierSpec.runtimeClass !== undefined ? { runtimeClass: tierSpec.runtimeClass } : {}),
+          publicUrl: `${pubUrl.origin}/app/${encodeURIComponent(workspace.id)}/`,
+          trustedHost: pubUrl.host.toLowerCase(),
+          env: {
+            DSMATRIX_SERVER_URL: internalServerUrl,
+            DSMATRIX_TENANT_ID: store.tenantId,
+            DSMATRIX_USER_ID: workspace.user_id,
+            DSMATRIX_WORKSPACE_ID: workspace.id,
+            DSMATRIX_WEB_TICKET_SECRET: ticketSecret,
+            ...(isVirtualDesktop ? { DSMATRIX_VIRTUAL_DESKTOP: '1', DSMATRIX_VNC_PORT: String(tierSpec.vncPort ?? 6080) } : {}),
+            ...(deviceId !== null ? { DSMATRIX_DEVICE_ID: deviceId } : {}),
+            ...(bootstrapToken !== undefined ? { DSMATRIX_WEB_BOOTSTRAP_TOKEN: bootstrapToken } : {}),
+          },
+        })
+        const nowDone = Date.now()
+        return await workspaceStore.updateWorkspace(workspace.id, {
+          status: runtime.status,
+          workspaceKind: targetKind,
+          pendingWorkspaceKind: null,
+          memoryLimitBytes: tierSpec.memoryLimitBytes,
+          internalEndpoint: runtime.internalEndpoint ?? null,
+          vncInternalEndpoint: isVirtualDesktop ? (runtime.vncInternalEndpoint ?? null) : null,
+          startedAt: runtime.startedAt ?? nowDone,
+          lastActiveAt: nowDone,
+          ...(isVirtualDesktop ? { lastGuiActiveAt: nowDone } : { lastGuiActiveAt: null }),
+        }, nowDone)
+      } catch (err) {
+        await workspaceStore.updateWorkspace(workspace.id, {
+          status: 'error',
+          workspaceKind: previousKind,
+          memoryLimitBytes: previousTierSpec.memoryLimitBytes,
+          pendingWorkspaceKind: null,
+          lastGuiActiveAt: null,
+          internalEndpoint: null,
+          vncInternalEndpoint: null,
+        })
+        throw err
+      }
+    })().finally(() => {
+      if (inFlightWake.get(workspaceId) === task) inFlightWake.delete(workspaceId)
+    })
+    inFlightWake.set(workspaceId, task)
+    return task
+  }
+
   async function sleepWorkspace(workspace: WebWorkspaceRow): Promise<WebWorkspaceRow | undefined> {
     revokeWorkspace(workspace.id)
+    appBusinessActivity.delete(workspace.id)
     deps.onBroadcastRevocation?.({ workspaceId: workspace.id })
     const flight = inFlightWake.get(workspace.id)
     if (flight !== undefined) {
@@ -408,6 +522,7 @@ export function createWebProxy(deps: WebProxyDeps) {
 
   async function removeWorkspace(workspace: WebWorkspaceRow, removeVolume = false): Promise<void> {
     revokeWorkspace(workspace.id)
+    appBusinessActivity.delete(workspace.id)
     deps.onBroadcastRevocation?.({ workspaceId: workspace.id })
     const flight = inFlightWake.get(workspace.id)
     if (flight !== undefined) {
@@ -526,14 +641,41 @@ export function createWebProxy(deps: WebProxyDeps) {
     }
 
     const { person, sessionId } = sessionCheck
-    const orchCfg = config.orchestrator
-    const defaultMem = orchCfg?.defaultMemoryBytes ?? 2 * 1024 * 1024 * 1024
-    const defaultDisk = orchCfg?.defaultDiskQuotaBytes ?? 2 * 1024 * 1024 * 1024
+    const wsPolicy = deps.resolveWorkspacePolicy !== undefined
+      ? await deps.resolveWorkspacePolicy(person)
+      : undefined
+    if (wsPolicy !== undefined && !wsPolicy.cloudExecutionEnabled) {
+      if (acceptsHtml(req)) {
+        const lang = requestLang(req, url)
+        const tenant = await store.tenant()
+        const branding = tenantBranding(tenant)
+        const html = workspaceForbiddenPage({
+          organization: tenant.name,
+          ...(branding !== undefined ? { branding } : {}),
+          lang,
+          host: pubUrl.host,
+        })
+        const body = Buffer.from(html, 'utf8')
+        res.writeHead(403, {
+          'content-type': 'text/html; charset=utf-8',
+          'content-length': String(body.byteLength),
+          'content-security-policy': "default-src 'none'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'",
+          'cache-control': 'no-store',
+        })
+        res.end(body)
+      } else {
+        sendJson(res, 403, { error: 'cloud_execution_disabled' })
+      }
+      return true
+    }
+    const defaultKind = wsPolicy?.defaultKind ?? 'web'
+    const defaultTierSpec = resolveWorkspaceTierSpec(config, defaultKind)
 
     if (parsed.kind === 'root') {
       const ws = await workspaceStore.getOrCreateWorkspace(person.id, {
-        memoryLimitBytes: defaultMem,
-        diskQuotaBytes: defaultDisk,
+        memoryLimitBytes: defaultTierSpec.memoryLimitBytes,
+        diskQuotaBytes: defaultTierSpec.diskQuotaBytes,
+        workspaceKind: defaultKind,
       })
       redirect(res, `/app/${encodeURIComponent(ws.id)}/`)
       return true
@@ -546,6 +688,34 @@ export function createWebProxy(deps: WebProxyDeps) {
     }
     if (workspace.user_id !== person.id) {
       sendJson(res, 403, { error: 'workspace_forbidden' })
+      return true
+    }
+
+    if (workspace.pending_workspace_kind !== null && workspace.pending_workspace_kind !== undefined) {
+      if (acceptsHtml(req)) {
+        const lang = requestLang(req, url)
+        const tenant = await store.tenant()
+        const branding = tenantBranding(tenant)
+        const html = workspaceWakePage({
+          workspaceId: workspace.id,
+          organization: tenant.name,
+          ...(branding !== undefined ? { branding } : {}),
+          lang,
+          host: pubUrl.host,
+          escalatingTo: workspace.pending_workspace_kind,
+        })
+        const body = Buffer.from(html, 'utf8')
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'content-length': String(body.byteLength),
+          'content-security-policy': "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'",
+          'cache-control': 'no-store',
+        })
+        res.end(body)
+      } else {
+        res.setHeader('retry-after', '2')
+        sendJson(res, 503, { error: 'workspace_escalating', pendingWorkspaceKind: workspace.pending_workspace_kind })
+      }
       return true
     }
 
@@ -598,6 +768,7 @@ export function createWebProxy(deps: WebProxyDeps) {
       return true
     }
 
+    appBusinessActivity.set(workspace.id, Date.now())
     void workspaceStore.touchWorkspaceActivity(workspace.id).catch(() => undefined)
 
     // Rule 1, 3, 6: strip `/app/:workspaceId`, forward Host, strip spoofed ticket & server auth cookies, inject signed ticket, rewrite Set-Cookie.
@@ -671,6 +842,7 @@ export function createWebProxy(deps: WebProxyDeps) {
             status: 'sleeping',
             internalEndpoint: null,
             expectedStatus: 'running',
+            requireNoPendingEscalation: true,
           }).catch(() => undefined)
         }
         if (!res.headersSent) {
@@ -762,6 +934,14 @@ export function createWebProxy(deps: WebProxyDeps) {
       return
     }
     const { person, sessionId } = sessionCheck
+    if (deps.resolveWorkspacePolicy !== undefined) {
+      const wsPolicy = await deps.resolveWorkspacePolicy(person)
+      if (clientSocket.destroyed) return
+      if (!wsPolicy.cloudExecutionEnabled) {
+        writeRawHttpReject(clientSocket, 403, 'Forbidden')
+        return
+      }
+    }
     const workspace = await workspaceStore.getWorkspace(parsed.workspaceId)
     if (clientSocket.destroyed) return
     if (workspace === undefined) {
@@ -770,6 +950,10 @@ export function createWebProxy(deps: WebProxyDeps) {
     }
     if (workspace.user_id !== person.id) {
       writeRawHttpReject(clientSocket, 403, 'Forbidden')
+      return
+    }
+    if (workspace.pending_workspace_kind !== null && workspace.pending_workspace_kind !== undefined) {
+      writeRawHttpReject(clientSocket, 503, 'Service Unavailable')
       return
     }
     if (workspace.status !== 'running' || workspace.internal_endpoint === null || workspace.internal_endpoint === '') {
@@ -899,9 +1083,49 @@ export function createWebProxy(deps: WebProxyDeps) {
         const touch = (): void => {
           void workspaceStore.touchWorkspaceActivity(workspace.id).catch(() => undefined)
         }
+        const isLikelyWsHeartbeatPayload = (chunk: Buffer): boolean => {
+          if (chunk.byteLength <= 6) return true
+          const opcode = (chunk[0] ?? 0) & 0x0f
+          if (opcode === 0x9 || opcode === 0xa) return true
+          if (opcode !== 0x1 || chunk.byteLength > 128) return false
+          const masked = ((chunk[1] ?? 0) & 0x80) !== 0
+          const payloadLen = (chunk[1] ?? 0) & 0x7f
+          if (payloadLen >= 126) return false
+          const offset = masked ? 6 : 2
+          if (chunk.byteLength < offset + payloadLen) return false
+          const decoded = Buffer.allocUnsafe(payloadLen)
+          if (masked) {
+            const mask0 = chunk[2] ?? 0
+            const mask1 = chunk[3] ?? 0
+            const mask2 = chunk[4] ?? 0
+            const mask3 = chunk[5] ?? 0
+            const masks = [mask0, mask1, mask2, mask3]
+            for (let i = 0; i < payloadLen; i += 1) {
+              decoded[i] = (chunk[offset + i] ?? 0) ^ (masks[i & 3] ?? 0)
+            }
+          } else {
+            chunk.copy(decoded, 0, offset, offset + payloadLen)
+          }
+          const text = decoded.toString('utf8').trim()
+          return /^(?:ping|pong|\{\s*"(?:type|event|method|op)"\s*:\s*"(?:ping|pong|heartbeat|keepalive)"\s*(?:,\s*"(?:ts|t|time|id)"\s*:\s*[^}]+)?\s*\})$/iu.test(text)
+        }
+        const touchClientFrame = (chunk: Buffer): void => {
+          const opcode = (chunk[0] ?? 0) & 0x0f
+          if ((opcode === 0x1 || opcode === 0x2 || opcode === 0x0) && !isLikelyWsHeartbeatPayload(chunk)) {
+            appBusinessActivity.set(workspace.id, Date.now())
+            touch()
+          }
+        }
+        const touchUpstreamFrame = (chunk: Buffer): void => {
+          const opcode = (chunk[0] ?? 0) & 0x0f
+          if ((opcode === 0x1 || opcode === 0x2 || opcode === 0x0) && chunk.byteLength > 64 && !isLikelyWsHeartbeatPayload(chunk)) {
+            appBusinessActivity.set(workspace.id, Date.now())
+            touch()
+          }
+        }
         touch()
-        upstreamSocket.on('data', touch)
-        clientSocket.on('data', touch)
+        upstreamSocket.on('data', touchUpstreamFrame)
+        clientSocket.on('data', touchClientFrame)
         upstreamSocket.pipe(clientSocket)
         clientSocket.pipe(upstreamSocket)
         clientSocket.resume()
@@ -1077,7 +1301,10 @@ export function createWebProxy(deps: WebProxyDeps) {
       kind: 'vnc',
       clientSocket,
       upstreamSocket: null,
-      onDestroyed: () => recordDisconnect('closed_or_revoked'),
+      onDestroyed: () => {
+        void workspaceStore.touchGuiActivity(workspace.id, Date.now(), true).catch(() => undefined)
+        recordDisconnect('closed_or_revoked')
+      },
     }
     activeTunnels.add(tunnel)
 
@@ -1192,6 +1419,12 @@ export function createWebProxy(deps: WebProxyDeps) {
           }).catch(() => undefined)
           clientSocket.write(rawHead + '\r\n\r\n')
           if (remainder.byteLength > 0) clientSocket.write(remainder)
+          const touchGui = (): void => {
+            void workspaceStore.touchGuiActivity(workspace.id).catch(() => undefined)
+          }
+          void workspaceStore.touchGuiActivity(workspace.id, Date.now(), true).catch(() => undefined)
+          upstreamSocket.on('data', touchGui)
+          clientSocket.on('data', touchGui)
           upstreamSocket.pipe(clientSocket)
           clientSocket.pipe(upstreamSocket)
           upstreamSocket.resume()
@@ -1207,9 +1440,25 @@ export function createWebProxy(deps: WebProxyDeps) {
   return {
     parseAppRoute,
     ensureWorkspaceRunning,
+    escalateWorkspaceInPlace,
     sleepWorkspace,
     removeWorkspace,
     activeTunnelCountForWorkspace,
+    hasActiveVncTunnel(workspaceId: string): boolean {
+      for (const tunnel of activeTunnels) {
+        if (tunnel.workspaceId === workspaceId && tunnel.kind === 'vnc') return true
+      }
+      return false
+    },
+    hasActiveAppTunnel(workspaceId: string): boolean {
+      for (const tunnel of activeTunnels) {
+        if (tunnel.workspaceId === workspaceId && tunnel.kind !== 'vnc') return true
+      }
+      return false
+    },
+    lastAppBusinessActivityAt(workspaceId: string): number | undefined {
+      return appBusinessActivity.get(workspaceId)
+    },
     revokeSession,
     revokeUser,
     revokeWorkspace,

@@ -30,6 +30,12 @@ services:
       DSMATRIX_VIRTUAL_DESKTOP_IMAGE: ${DSMATRIX_VIRTUAL_DESKTOP_IMAGE:-dsmatrix-virtual-desktop:latest}
       DSMATRIX_WEB_IDLE_MINUTES: ${DSMATRIX_WEB_IDLE_MINUTES:-30}
       DSMATRIX_WEB_MAX_ACTIVE: ${DSMATRIX_WEB_MAX_ACTIVE:-20}
+      DSMATRIX_VIRTUAL_DESKTOP_MAX_ACTIVE: ${DSMATRIX_VIRTUAL_DESKTOP_MAX_ACTIVE:-5}
+      DSMATRIX_VD_IDLE_DEMOTE_MINUTES: ${DSMATRIX_VD_IDLE_DEMOTE_MINUTES:-15}
+      DSMATRIX_BROWSER_POOL_URL: ${DSMATRIX_BROWSER_POOL_URL:-}
+      DSMATRIX_BROWSER_POOL_TOKEN: ${DSMATRIX_BROWSER_POOL_TOKEN:-}
+      DSMATRIX_BROWSER_POOL_MAX_SESSIONS: ${DSMATRIX_BROWSER_POOL_MAX_SESSIONS:-10}
+      DSMATRIX_BROWSER_POOL_MAX_PER_USER: ${DSMATRIX_BROWSER_POOL_MAX_PER_USER:-2}
       # Optional internal root CA for self-signed HTTPS reverse proxies (mount the PEM read-only below):
       # DSMATRIX_TLS_CA_FILE: /etc/dsmatrix/ca.pem
     extra_hosts:
@@ -45,6 +51,7 @@ services:
     networks:
       - dsmatrix-backend-net
       - dsmatrix-app-net
+      - dsmatrix-browser-net
 
   postgres:
     container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-postgres
@@ -127,6 +134,7 @@ services:
       DSMATRIX_ORCHESTRATOR_PORT: "8091"
       DSMATRIX_ORCHESTRATOR_TOKEN: ${DSMATRIX_ORCHESTRATOR_TOKEN:-}
       DSMATRIX_ORCHESTRATOR_ALLOWED_IMAGES: ${DSMATRIX_ORCHESTRATOR_ALLOWED_IMAGES:-dsmatrix-web:latest,dsmatrix-virtual-desktop:latest}
+      DSMATRIX_ORCHESTRATOR_ALLOWED_RUNTIME_CLASSES: ${DSMATRIX_ORCHESTRATOR_ALLOWED_RUNTIME_CLASSES:-}
       DSMATRIX_CONTAINER_RUNTIME: ${DSMATRIX_CONTAINER_RUNTIME:-runc}
       DSMATRIX_ORCHESTRATOR_DRIVER: ${DSMATRIX_ORCHESTRATOR_DRIVER:-docker}
       DSMATRIX_DOCKER_VOLUME_DRIVER: ${DSMATRIX_DOCKER_VOLUME_DRIVER:-}
@@ -141,10 +149,35 @@ services:
     networks:
       - dsmatrix-app-net
 
+  # Optional stateless isolated browser pool with mandatory controlled egress proxy.
+  # Connected exclusively to dsmatrix-browser-net with server; never maps host ports or reaches backend/exec nets.
+  browser-pool:
+    container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-browser-pool
+    profiles: ["browser"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.browser-pool
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    shm_size: "1g"
+    pids_limit: 512
+    environment:
+      DSMATRIX_BROWSER_POOL_HOST: 0.0.0.0
+      DSMATRIX_BROWSER_POOL_PORT: "8092"
+      DSMATRIX_BROWSER_POOL_TOKEN: ${DSMATRIX_BROWSER_POOL_TOKEN:-}
+      DSMATRIX_BROWSER_POOL_MAX_SESSIONS: ${DSMATRIX_BROWSER_POOL_MAX_SESSIONS:-10}
+    networks:
+      - dsmatrix-browser-net
+
 networks:
   dsmatrix-backend-net:
     internal: true
   dsmatrix-app-net:
+    driver: bridge
+  dsmatrix-browser-net:
     driver: bridge
   dsmatrix-exec-net:
     name: ${DSMATRIX_EXEC_NETWORK:-dsmatrix-exec-net}

@@ -323,6 +323,7 @@ export function renderErrorHtml(opts: ShellErrorPayload): string {
       document.getElementById('reset-proxy').addEventListener('click', () => window.dsmatrixShell.invoke('pro-shell:error-action', 'reset-proxy'));
       document.getElementById('disable-plugins').addEventListener('click', () => window.dsmatrixShell.invoke('pro-shell:error-action', 'disable-plugins'));
       document.getElementById('diag-or-switch').addEventListener('click', () => window.dsmatrixShell.invoke('pro-shell:error-action', 'diagnostics-or-switch'));
+      document.getElementById('quit-app').addEventListener('click', () => window.dsmatrixShell.invoke('pro-shell:error-action', 'quit'));
     `
   const csp = buildShellCsp(scriptContent)
   return `<!DOCTYPE html><html lang="${zh ? 'zh-CN' : 'en'}" data-theme="${opts.dark ? 'dark' : 'light'}"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><meta name="color-scheme" content="light dark"><title>${escapeHtml(title)}</title><style>
@@ -331,6 +332,7 @@ export function renderErrorHtml(opts: ShellErrorPayload): string {
     .detail-scroll { flex: 1; min-height: 0; overflow: auto; padding: 12px 24px; border-top: .5px solid var(--dsw-alias-border-l2); border-bottom: .5px solid var(--dsw-alias-border-l2); scrollbar-gutter: stable; --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2); --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2); }
     .detail { margin: 0; font-family: var(--ds-font-family-code); font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); white-space: pre-wrap; overflow-wrap: anywhere; }
     .stack button { width: 100%; }
+    .quit-row { margin-top: 8px; text-align: center; }
   </style></head><body>
     <main>
       <header class="header">
@@ -345,6 +347,7 @@ export function renderErrorHtml(opts: ShellErrorPayload): string {
           <button type="button" id="reset-proxy">${zh ? '重置代理为系统默认' : 'Reset proxy to system default'}</button>
           <button type="button" id="diag-or-switch">${zh ? '导出诊断包 / 切换个人或企业模式' : 'Export diagnostics / switch mode'}</button>
         </div>
+        <div class="quit-row"><button type="button" class="link" id="quit-app">${zh ? '退出应用' : 'Quit'}</button></div>
       </footer>
     </main>
     <script>${scriptContent}</script>

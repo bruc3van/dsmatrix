@@ -72,6 +72,7 @@ export interface ProExtensionHooks {
   brandName?(localeId: string): string
   filterApplicationMenu?<T extends ApplicationMenuItemLike>(items: readonly T[], cliCommandLabel: string): T[]
   recoveryArgs(): readonly [managedBundles?: readonly string[], afterSanitize?: (profileDir: string) => void | Promise<void>]
+  readonly welcomeFetch?: (input: string, init?: RequestInit) => Promise<Response>
   onFatalError?(error: unknown, source: string): boolean
   dispose(): void
 }

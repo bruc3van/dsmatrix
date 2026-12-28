@@ -15,6 +15,7 @@ COPY packages/knowledge-plugin/package.json packages/knowledge-plugin/package.js
 COPY packages/enterprise-host-plugin/package.json packages/enterprise-host-plugin/package.json
 COPY packages/orchestrator/package.json packages/orchestrator/package.json
 COPY packages/runner/package.json packages/runner/package.json
+COPY packages/browser-pool/package.json packages/browser-pool/package.json
 COPY apps/server/package.json apps/server/package.json
 COPY apps/console/package.json apps/console/package.json
 RUN pnpm install --frozen-lockfile --filter "@dsmatrix/console..."
@@ -39,6 +40,7 @@ COPY packages/knowledge-plugin/package.json packages/knowledge-plugin/package.js
 COPY packages/enterprise-host-plugin/package.json packages/enterprise-host-plugin/package.json
 COPY packages/orchestrator/package.json packages/orchestrator/package.json
 COPY packages/runner/package.json packages/runner/package.json
+COPY packages/browser-pool/package.json packages/browser-pool/package.json
 COPY apps/server/package.json apps/server/package.json
 COPY apps/console/package.json apps/console/package.json
 RUN pnpm install --frozen-lockfile --prod --filter "@dsmatrix/server..." \
@@ -47,6 +49,7 @@ COPY LICENSE NOTICE LICENSE.zh.md ./
 COPY packages/protocol packages/protocol
 COPY packages/security-policy packages/security-policy
 COPY packages/orchestrator packages/orchestrator
+COPY packages/browser-pool packages/browser-pool
 COPY apps/server apps/server
 COPY --from=builder /repo/apps/console/dist /repo/apps/console/dist
 ENV NODE_ENV=production PORT=8080 DATABASE_URL=sqlite:/data/dsmatrix-server.sqlite \

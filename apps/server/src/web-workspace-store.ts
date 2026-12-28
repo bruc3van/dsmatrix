@@ -6,6 +6,7 @@
  * @module @dsmatrix/server/web-workspace-store
  */
 
+import type { WorkspaceTierSpec } from '@dsmatrix/orchestrator/client'
 import type {
   DeviceKind,
   SessionCatalogEntry,
@@ -16,6 +17,7 @@ import type {
   WebWorkspaceRecord,
   WebWorkspaceStatus,
 } from '@dsmatrix/protocol'
+import type { ServerConfig } from './config.ts'
 import { newId } from './crypto.ts'
 import { retryTransaction, type Db, type Param } from './db.ts'
 import { HttpError } from './http.ts'
@@ -30,12 +32,44 @@ const PLACEHOLDER_TITLES = new Set(['new chat', 'untitled', '新对话', '未命
 const MAX_SESSION_BATCH = 200
 const ACTIVITY_TOUCH_THROTTLE_MS = 30_000
 
+export function resolveWorkspaceTierSpec(config: ServerConfig, kind: WebWorkspaceKind): WorkspaceTierSpec {
+  const orchCfg = config.orchestrator
+  const diskQuotaBytes = orchCfg?.defaultDiskQuotaBytes ?? 2 * 1024 * 1024 * 1024
+  if (kind === 'virtual_desktop') {
+    return {
+      id: 'virtual_desktop',
+      image: orchCfg?.virtualDesktopImage ?? orchCfg?.webImage ?? 'dsmatrix-virtual-desktop:latest',
+      cpus: orchCfg?.virtualDesktopCpus ?? 2,
+      memoryLimitBytes: orchCfg?.virtualDesktopMemoryBytes ?? 4 * 1024 * 1024 * 1024,
+      diskQuotaBytes,
+      pidsLimit: 512,
+      enableVnc: true,
+      vncPort: 6080,
+      shmSizeBytes: 512 * 1024 * 1024,
+      ...(orchCfg?.virtualDesktopRuntimeClass !== undefined ? { runtimeClass: orchCfg.virtualDesktopRuntimeClass } : {}),
+    }
+  }
+  return {
+    id: 'web',
+    image: orchCfg?.webImage ?? 'dsmatrix-web:latest',
+    cpus: orchCfg?.defaultCpus ?? 2,
+    memoryLimitBytes: orchCfg?.defaultMemoryBytes ?? 2 * 1024 * 1024 * 1024,
+    diskQuotaBytes,
+    pidsLimit: 256,
+    enableVnc: false,
+    ...(orchCfg?.webRuntimeClass !== undefined ? { runtimeClass: orchCfg.webRuntimeClass } : {}),
+  }
+}
+
 export interface WebWorkspaceRow {
   id: string
   tenant_id: string
   user_id: string
   device_id: string | null
   workspace_kind?: WebWorkspaceKind
+  kind_locked_by_admin?: number
+  last_gui_active_at?: number | null
+  pending_workspace_kind?: WebWorkspaceKind | null
   vnc_internal_endpoint?: string | null
   status: WebWorkspaceStatus
   volume_ref: string
@@ -136,15 +170,22 @@ export function validateUserPreferencesInput(raw: unknown): UserPreferencesPaylo
   return out
 }
 
-export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: string) {
+export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: string, serverConfig?: ServerConfig) {
   const originBase = new URL(publicUrl).origin
   const lastActivityWrite = new Map<string, number>()
+  const lastGuiActivityWrite = new Map<string, number>()
 
   function formatWorkspace(
     row: WebWorkspaceRow,
     user?: { name?: string; email?: string | null },
   ): WebWorkspaceRecord {
     const kind: WebWorkspaceKind = row.workspace_kind === 'virtual_desktop' ? 'virtual_desktop' : 'web'
+    const pendingKind: WebWorkspaceKind | null = row.pending_workspace_kind === 'virtual_desktop' || row.pending_workspace_kind === 'web'
+      ? row.pending_workspace_kind
+      : null
+    const authoritativeMemBytes = serverConfig !== undefined
+      ? resolveWorkspaceTierSpec(serverConfig, kind).memoryLimitBytes
+      : Number(row.memory_limit_bytes)
     return {
       id: row.id,
       userId: row.user_id,
@@ -152,11 +193,16 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
       ...(user !== undefined ? { userEmail: user.email ?? null } : {}),
       deviceId: row.device_id,
       workspaceKind: kind,
+      pendingWorkspaceKind: pendingKind,
+      kindLockedByAdmin: Number(row.kind_locked_by_admin ?? 0) === 1,
+      lastGuiActiveAt: row.last_gui_active_at !== null && row.last_gui_active_at !== undefined
+        ? new Date(Number(row.last_gui_active_at)).toISOString()
+        : null,
       vncAvailable: kind === 'virtual_desktop' && row.status === 'running' && typeof row.vnc_internal_endpoint === 'string' && row.vnc_internal_endpoint !== '',
       status: row.status,
       volumeRef: row.volume_ref,
       diskQuotaBytes: Number(row.disk_quota_bytes),
-      memoryLimitBytes: Number(row.memory_limit_bytes),
+      memoryLimitBytes: authoritativeMemBytes,
       lastActiveAt: row.last_active_at !== null ? new Date(Number(row.last_active_at)).toISOString() : null,
       startedAt: row.started_at !== null ? new Date(Number(row.started_at)).toISOString() : null,
       stoppedAt: row.stopped_at !== null ? new Date(Number(row.stopped_at)).toISOString() : null,
@@ -383,53 +429,95 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
       status?: WebWorkspaceStatus
       deviceId?: string | null
       workspaceKind?: WebWorkspaceKind
+      kindLockedByAdmin?: boolean
+      lastGuiActiveAt?: number | null
+      pendingWorkspaceKind?: WebWorkspaceKind | null
+      memoryLimitBytes?: number
       internalEndpoint?: string | null
       vncInternalEndpoint?: string | null
       lastActiveAt?: number | null
       startedAt?: number | null
       stoppedAt?: number | null
       expectedStatus?: WebWorkspaceStatus
+      requireNoPendingEscalation?: boolean
     },
     now = Date.now(),
   ): Promise<WebWorkspaceRow | undefined> {
-    const existing = await getWorkspace(id)
-    if (existing === undefined) return undefined
-    if (patch.expectedStatus !== undefined && existing.status !== patch.expectedStatus) return undefined
-    const status = patch.status ?? existing.status
-    const deviceId = patch.deviceId !== undefined ? patch.deviceId : existing.device_id
-    const workspaceKind: WebWorkspaceKind = patch.workspaceKind ?? (existing.workspace_kind === 'virtual_desktop' ? 'virtual_desktop' : 'web')
-    const internalEndpoint = patch.internalEndpoint !== undefined ? patch.internalEndpoint : existing.internal_endpoint
-    const vncInternalEndpoint = patch.vncInternalEndpoint !== undefined ? patch.vncInternalEndpoint : (existing.vnc_internal_endpoint ?? null)
-    const lastActiveAt = patch.lastActiveAt !== undefined ? patch.lastActiveAt : existing.last_active_at
-    const startedAt = patch.startedAt !== undefined ? patch.startedAt : existing.started_at
-    const stoppedAt = patch.stoppedAt !== undefined ? patch.stoppedAt : existing.stopped_at
-    const params: Param[] = [status, deviceId, workspaceKind, internalEndpoint, vncInternalEndpoint, lastActiveAt, startedAt, stoppedAt, now, tenantId, id]
+    const sets: string[] = []
+    const params: Param[] = []
+    const addCol = (col: string, val: Param): void => {
+      params.push(val)
+      sets.push(`${col} = $${String(params.length)}`)
+    }
+    if (patch.status !== undefined) addCol('status', patch.status)
+    if (patch.deviceId !== undefined) addCol('device_id', patch.deviceId)
+    if (patch.workspaceKind !== undefined) addCol('workspace_kind', patch.workspaceKind)
+    if (patch.kindLockedByAdmin !== undefined) addCol('kind_locked_by_admin', patch.kindLockedByAdmin ? 1 : 0)
+    if (patch.lastGuiActiveAt !== undefined) addCol('last_gui_active_at', patch.lastGuiActiveAt)
+    if (patch.pendingWorkspaceKind !== undefined) addCol('pending_workspace_kind', patch.pendingWorkspaceKind)
+    if (patch.memoryLimitBytes !== undefined) addCol('memory_limit_bytes', patch.memoryLimitBytes)
+    if (patch.internalEndpoint !== undefined) addCol('internal_endpoint', patch.internalEndpoint)
+    if (patch.vncInternalEndpoint !== undefined) addCol('vnc_internal_endpoint', patch.vncInternalEndpoint)
+    if (patch.lastActiveAt !== undefined) addCol('last_active_at', patch.lastActiveAt)
+    if (patch.startedAt !== undefined) addCol('started_at', patch.startedAt)
+    if (patch.stoppedAt !== undefined) addCol('stopped_at', patch.stoppedAt)
+    addCol('updated_at', now)
+
+    params.push(tenantId)
+    const tenantIdx = params.length
+    params.push(id)
+    const idIdx = params.length
     let whereExtra = ''
     if (patch.expectedStatus !== undefined) {
       params.push(patch.expectedStatus)
-      whereExtra = ` AND status = $${String(params.length)}`
+      whereExtra += ` AND status = $${String(params.length)}`
+    }
+    if (patch.requireNoPendingEscalation === true) {
+      whereExtra += ' AND pending_workspace_kind IS NULL'
     }
     const updated = await db.run(
       `UPDATE web_workspaces
-       SET status = $1, device_id = $2, workspace_kind = $3, internal_endpoint = $4, vnc_internal_endpoint = $5, last_active_at = $6, started_at = $7, stopped_at = $8, updated_at = $9
-       WHERE tenant_id = $10 AND id = $11${whereExtra}`,
+       SET ${sets.join(', ')}
+       WHERE tenant_id = $${String(tenantIdx)} AND id = $${String(idIdx)}${whereExtra}`,
       params,
     )
-    if (patch.expectedStatus !== undefined && updated === 0) return undefined
+    if (updated === 0) return undefined
     return getWorkspace(id)
   }
 
-  async function countActiveWorkspaces(): Promise<number> {
-    const row = await db.get<{ n: number }>(
+  async function countActiveWorkspaces(tx: Db = db): Promise<number> {
+    const row = await tx.get<{ n: number }>(
       "SELECT COUNT(*) AS n FROM web_workspaces WHERE tenant_id = $1 AND status IN ('starting', 'running')",
       [tenantId],
     )
     return Number(row?.n ?? 0)
   }
 
+  async function countActiveWorkspacesByKind(tx: Db = db): Promise<{
+    webActive: number
+    virtualDesktopActive: number
+    totalActive: number
+  }> {
+    const row = await tx.get<{ web_n: number; vd_n: number; total_n: number }>(
+      `SELECT
+         SUM(CASE WHEN status IN ('starting', 'running') AND workspace_kind = 'web' AND COALESCE(pending_workspace_kind, '') <> 'virtual_desktop' THEN 1 ELSE 0 END) AS web_n,
+         SUM(CASE WHEN (status IN ('starting', 'running') AND workspace_kind = 'virtual_desktop') OR pending_workspace_kind = 'virtual_desktop' THEN 1 ELSE 0 END) AS vd_n,
+         SUM(CASE WHEN status IN ('starting', 'running') OR pending_workspace_kind IS NOT NULL THEN 1 ELSE 0 END) AS total_n
+       FROM web_workspaces
+       WHERE tenant_id = $1 AND (status IN ('starting', 'running') OR pending_workspace_kind IS NOT NULL)`,
+      [tenantId],
+    )
+    return {
+      webActive: Number(row?.web_n ?? 0),
+      virtualDesktopActive: Number(row?.vd_n ?? 0),
+      totalActive: Number(row?.total_n ?? 0),
+    }
+  }
+
   async function deleteWorkspaceRow(id: string): Promise<boolean> {
     const deleted = await db.run('DELETE FROM web_workspaces WHERE tenant_id = $1 AND id = $2', [tenantId, id])
     lastActivityWrite.delete(id)
+    lastGuiActivityWrite.delete(id)
     return deleted === 1
   }
 
@@ -439,6 +527,16 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
     lastActivityWrite.set(id, now)
     await db.run(
       'UPDATE web_workspaces SET last_active_at = $1, updated_at = $1 WHERE tenant_id = $2 AND id = $3',
+      [now, tenantId, id],
+    )
+  }
+
+  async function touchGuiActivity(id: string, now = Date.now(), force = false): Promise<void> {
+    const prev = lastGuiActivityWrite.get(id) ?? 0
+    if (!force && now - prev < ACTIVITY_TOUCH_THROTTLE_MS) return
+    lastGuiActivityWrite.set(id, now)
+    await db.run(
+      'UPDATE web_workspaces SET last_gui_active_at = $1, updated_at = $1 WHERE tenant_id = $2 AND id = $3',
       [now, tenantId, id],
     )
   }
@@ -468,22 +566,117 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
     }))
   }
 
-  async function listIdleRunningWorkspaces(idleBeforeMs: number): Promise<WebWorkspaceRow[]> {
+  async function listRunningVirtualDesktopsForDemotion(guiIdleBeforeMs: number, now = Date.now()): Promise<WebWorkspaceRow[]> {
     return db.all<WebWorkspaceRow>(
       `SELECT w.* FROM web_workspaces w
        WHERE w.tenant_id = $1
          AND w.status = 'running'
+         AND w.workspace_kind = 'virtual_desktop'
+         AND w.kind_locked_by_admin = 0
+         AND w.pending_workspace_kind IS NULL
+         AND COALESCE(w.last_gui_active_at, w.started_at, w.updated_at) <= $2
+         AND NOT EXISTS (
+           SELECT 1 FROM task_runs r
+           WHERE r.tenant_id = w.tenant_id
+             AND ((w.device_id IS NOT NULL AND r.device_id = w.device_id) OR r.target_workspace_id = w.id)
+             AND r.status IN ('queued', 'leased', 'running', 'awaiting_approval', 'awaiting_takeover')
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM approval_requests a
+           WHERE a.tenant_id = w.tenant_id
+             AND w.device_id IS NOT NULL
+             AND a.device_id = w.device_id
+             AND a.status = 'pending'
+             AND a.expires_at > $3
+         )
+       ORDER BY COALESCE(w.last_gui_active_at, w.started_at, w.updated_at) ASC
+       LIMIT 500`,
+      [tenantId, guiIdleBeforeMs, now],
+    )
+  }
+
+  async function isWorkspaceStillIdle(
+    id: string,
+    options: {
+      now?: number
+      guiIdleBeforeMs?: number
+      activeIdleBeforeMs?: number
+      requireVirtualDesktopUnlocked?: boolean
+    } = {},
+  ): Promise<WebWorkspaceRow | undefined> {
+    const now = options.now ?? Date.now()
+    const params: Param[] = [tenantId, id, now]
+    let extra = ''
+    if (options.requireVirtualDesktopUnlocked === true) {
+      extra += " AND w.workspace_kind = 'virtual_desktop' AND w.kind_locked_by_admin = 0"
+    }
+    if (options.guiIdleBeforeMs !== undefined) {
+      params.push(options.guiIdleBeforeMs)
+      extra += ` AND COALESCE(w.last_gui_active_at, w.started_at, w.updated_at) <= $${String(params.length)}`
+    }
+    if (options.activeIdleBeforeMs !== undefined) {
+      params.push(options.activeIdleBeforeMs)
+      extra += ` AND COALESCE(w.last_active_at, w.started_at, w.updated_at) <= $${String(params.length)}`
+    }
+    return db.get<WebWorkspaceRow>(
+      `SELECT w.* FROM web_workspaces w
+       WHERE w.tenant_id = $1
+         AND w.id = $2
+         AND w.status = 'running'
+         AND w.pending_workspace_kind IS NULL${extra}
+         AND NOT EXISTS (
+           SELECT 1 FROM task_runs r
+           WHERE r.tenant_id = w.tenant_id
+             AND ((w.device_id IS NOT NULL AND r.device_id = w.device_id) OR r.target_workspace_id = w.id)
+             AND r.status IN ('queued', 'leased', 'running', 'awaiting_approval', 'awaiting_takeover')
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM approval_requests a
+           WHERE a.tenant_id = w.tenant_id
+             AND w.device_id IS NOT NULL
+             AND a.device_id = w.device_id
+             AND a.status = 'pending'
+             AND a.expires_at > $3
+         )`,
+      params,
+    )
+  }
+
+  async function listStalePendingEscalations(cutoffMs: number): Promise<WebWorkspaceRow[]> {
+    return db.all<WebWorkspaceRow>(
+      `SELECT * FROM web_workspaces
+       WHERE tenant_id = $1
+         AND pending_workspace_kind IS NOT NULL
+         AND updated_at <= $2
+       LIMIT 100`,
+      [tenantId, cutoffMs],
+    )
+  }
+
+  async function listIdleRunningWorkspaces(idleBeforeMs: number, now = Date.now()): Promise<WebWorkspaceRow[]> {
+    return db.all<WebWorkspaceRow>(
+      `SELECT w.* FROM web_workspaces w
+       WHERE w.tenant_id = $1
+         AND w.status = 'running'
+         AND w.pending_workspace_kind IS NULL
          AND COALESCE(w.last_active_at, w.started_at, w.updated_at) <= $2
          AND NOT EXISTS (
            SELECT 1 FROM task_runs r
            WHERE r.tenant_id = w.tenant_id
-             AND r.user_id = w.user_id
-             AND r.device_id = w.device_id
-             AND r.status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')
+             AND ((w.device_id IS NOT NULL AND r.device_id = w.device_id) OR r.target_workspace_id = w.id)
+             AND r.status IN ('queued', 'leased', 'running', 'awaiting_approval', 'awaiting_takeover')
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM approval_requests a
+           WHERE a.tenant_id = w.tenant_id
+             AND w.device_id IS NOT NULL
+             AND a.device_id = w.device_id
+             AND a.status = 'pending'
+             AND a.expires_at > $3
          )
        ORDER BY COALESCE(w.last_active_at, w.updated_at) ASC
        LIMIT 50`,
-      [tenantId, idleBeforeMs],
+      [tenantId, idleBeforeMs, now],
     )
   }
 
@@ -525,9 +718,14 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
     getOrCreateWorkspace,
     updateWorkspace,
     countActiveWorkspaces,
+    countActiveWorkspacesByKind,
     deleteWorkspaceRow,
     touchWorkspaceActivity,
+    touchGuiActivity,
     listWorkspaces,
+    listRunningVirtualDesktopsForDemotion,
+    isWorkspaceStillIdle,
+    listStalePendingEscalations,
     listIdleRunningWorkspaces,
     listSleepingWorkspacesDueForSchedule,
   }

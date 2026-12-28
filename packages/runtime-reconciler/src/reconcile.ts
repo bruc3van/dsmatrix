@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
-import { canonicalJson, isScriptPath, MAX_SKILL_BUNDLE_BYTES, MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, validateSkillFiles, type DesiredState, type ManagedSkill } from '@dsmatrix/protocol'
+import { canonicalJson, isScriptPath, MAX_SKILL_BUNDLE_BYTES, MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, validateSkillFiles, type DesiredState, type ManagedSkill, type WebWorkspaceKind } from '@dsmatrix/protocol'
 import { compileDeniedTools } from '@dsmatrix/security-policy/catalog'
 import { dump, load } from 'js-yaml'
 import { writeAtomic } from './atomic-file.ts'
@@ -58,6 +59,7 @@ export const LOCKED_PATCH_IDS = new Set([
   'credentials', 'authorization',
   'headless-tool-present', 'headless-deliverable-file-references',
   'headless-office-kit', 'headless-tool-document', 'headless-skill-office',
+  'session-search-sqlite',
   WORKBENCH_PLUGIN_ID,
   POLICY_PLUGIN_ID,
   KNOWLEDGE_PLUGIN_ID,
@@ -101,6 +103,9 @@ export interface ReconcileOptions {
   kbPreloadFiles?: boolean
   webManaged?: boolean
   webUserHomeDir?: string
+  workspaceKind?: WebWorkspaceKind
+  /** Explicit signal that the runtime bridge exposes `/browser/*` proxy routes. */
+  browserPoolBridgeAvailable?: boolean
   personalScheduleEnabled?: boolean
   virtualDesktopCua?: VirtualDesktopCuaOptions
   forceCuaApprovalRequired?: boolean
@@ -364,6 +369,7 @@ export function managedPatchEntries(
     serverUrl?: string
     kbPreloadFiles?: boolean
     webManaged?: boolean
+    workspaceKind?: WebWorkspaceKind
     webUserHomeDir?: string
     personalScheduleEnabled?: boolean
     virtualDesktopCua?: VirtualDesktopCuaOptions
@@ -372,6 +378,7 @@ export function managedPatchEntries(
     remoteApprovalConfig?: Record<string, unknown>
     enterpriseHostAvailable?: boolean
     enterpriseHostConfig?: Record<string, unknown>
+    browserPoolBridgeAvailable?: boolean
     sessionPersistenceRoot?: string
     attachmentDshHome?: string
     inheritedMcpServers?: Record<string, unknown>
@@ -454,6 +461,9 @@ export function managedPatchEntries(
     entries.push({ id: 'authentication-token', disabled: true })
     if (options.webManaged === true) {
       entries.push({ id: 'ui-plugin-manager', disabled: true })
+      const dshHomeHash = createHash('sha256').update(options.dshHome ?? options.webUserHomeDir ?? 'default').digest('hex').slice(0, 16)
+      const localSearchIndexPath = join(tmpdir(), `dsmatrix-session-search-${dshHomeHash}`, 'index.sqlite')
+      entries.push({ id: 'session-search-sqlite', config: { indexPath: localSearchIndexPath } })
     }
     if (webUserHomeDir !== undefined) {
       if (!webUserHomeDir.startsWith('/') && !isAbsolute(webUserHomeDir)) {
@@ -545,7 +555,18 @@ export function managedPatchEntries(
     : requestedApprovalCua
       ? 'approval-required'
       : 'enabled'
-  const extraBrowserUseIds = (options.virtualDesktopCua?.browserUseEntries ?? []).map((e) => e.id)
+  const currentWorkspaceKind: WebWorkspaceKind = options.workspaceKind
+    ?? (options.virtualDesktopCua !== undefined ? 'virtual_desktop' : 'web')
+  const browserPoolEnabled = (options.webManaged === true || options.browserPoolBridgeAvailable === true)
+    && state.workspace?.browserPoolEnabled === true
+  const workspaceEscalationEnabled = options.webManaged === true
+    && currentWorkspaceKind === 'web'
+    && state.workspace?.autoEscalate === true
+  const guiActivityEnabled = options.webManaged === true
+    && currentWorkspaceKind === 'virtual_desktop'
+  const extraBrowserUseIds = browserPoolEnabled
+    ? []
+    : (options.virtualDesktopCua?.browserUseEntries ?? []).map((e) => e.id)
   if (effectiveCuaMode === 'disabled') {
     entries.push(
       { id: 'ui-cua', disabled: true },
@@ -563,12 +584,14 @@ export function managedPatchEntries(
         },
       },
     ]
-    for (const extra of options.virtualDesktopCua.browserUseEntries ?? []) {
-      vdInsert.push({
-        id: extra.id,
-        name: extra.entry,
-        ...(extra.config !== undefined ? { config: extra.config } : {}),
-      })
+    if (!browserPoolEnabled) {
+      for (const extra of options.virtualDesktopCua.browserUseEntries ?? []) {
+        vdInsert.push({
+          id: extra.id,
+          name: extra.entry,
+          ...(extra.config !== undefined ? { config: extra.config } : {}),
+        })
+      }
     }
     entries.push({ insert: vdInsert })
   } else if (targetProfile === DESKTOP_PROFILE) {
@@ -706,7 +729,17 @@ export function managedPatchEntries(
   }
   const hasRemoteApproval = options.remoteApprovalConfig !== undefined
     || effectiveCuaMode === 'approval-required'
-  if (hasEnterpriseHostPlugin && (state.telemetry !== undefined || options.enterpriseHostConfig !== undefined || hasRemoteApproval)) {
+  if (
+    hasEnterpriseHostPlugin
+    && (
+      state.telemetry !== undefined
+      || options.enterpriseHostConfig !== undefined
+      || hasRemoteApproval
+      || browserPoolEnabled
+      || workspaceEscalationEnabled
+      || guiActivityEnabled
+    )
+  ) {
     const rawHostConfig = options.enterpriseHostConfig
     const rawExistingTelemetry = rawHostConfig?.['telemetry']
     const hasExistingTelemetry = rawExistingTelemetry !== undefined
@@ -749,13 +782,29 @@ export function managedPatchEntries(
           cuaMode: effectiveCuaMode,
         }
       : undefined
+    const existingBrowserPoolCfg = rawHostConfig?.['browserPool'] !== undefined && typeof rawHostConfig['browserPool'] === 'object' && rawHostConfig['browserPool'] !== null
+      ? rawHostConfig['browserPool'] as Record<string, unknown>
+      : {}
+    const existingEscalationCfg = rawHostConfig?.['workspaceEscalation'] !== undefined && typeof rawHostConfig['workspaceEscalation'] === 'object' && rawHostConfig['workspaceEscalation'] !== null
+      ? rawHostConfig['workspaceEscalation'] as Record<string, unknown>
+      : {}
+    const existingGuiCfg = rawHostConfig?.['guiActivity'] !== undefined && typeof rawHostConfig['guiActivity'] === 'object' && rawHostConfig['guiActivity'] !== null
+      ? rawHostConfig['guiActivity'] as Record<string, unknown>
+      : {}
+    const baseHostCfg: Record<string, unknown> = { ...(options.enterpriseHostConfig ?? {}) }
+    if (!workspaceEscalationEnabled) delete baseHostCfg['workspaceEscalation']
+    if (!browserPoolEnabled) delete baseHostCfg['browserPool']
+    if (!guiActivityEnabled) delete baseHostCfg['guiActivity']
     entries.push({
       id: ENTERPRISE_HOST_PLUGIN_ID,
       disabled: false,
       config: {
-        ...(options.enterpriseHostConfig ?? {}),
+        ...baseHostCfg,
         ...(telemetryCfg !== undefined ? { telemetry: telemetryCfg } : {}),
         ...(remoteApprovalCfg !== undefined ? { remoteApproval: remoteApprovalCfg } : {}),
+        ...(browserPoolEnabled ? { browserPool: { ...existingBrowserPoolCfg, enabled: true } } : {}),
+        ...(workspaceEscalationEnabled ? { workspaceEscalation: { ...existingEscalationCfg, enabled: true } } : {}),
+        ...(guiActivityEnabled ? { guiActivity: { ...existingGuiCfg, enabled: true } } : {}),
       },
     })
   }
@@ -1084,6 +1133,8 @@ function reconcilePatch(
         ...(options.kbPreloadFiles !== undefined ? { kbPreloadFiles: options.kbPreloadFiles } : {}),
         ...(options.webManaged !== undefined ? { webManaged: options.webManaged } : {}),
         ...(options.webUserHomeDir !== undefined ? { webUserHomeDir: options.webUserHomeDir } : {}),
+        ...(options.workspaceKind !== undefined ? { workspaceKind: options.workspaceKind } : {}),
+        ...(options.browserPoolBridgeAvailable !== undefined ? { browserPoolBridgeAvailable: options.browserPoolBridgeAvailable } : {}),
         ...(options.personalScheduleEnabled !== undefined ? { personalScheduleEnabled: options.personalScheduleEnabled } : {}),
         ...(options.virtualDesktopCua !== undefined ? { virtualDesktopCua: options.virtualDesktopCua } : {}),
         ...(options.forceCuaApprovalRequired !== undefined ? { forceCuaApprovalRequired: options.forceCuaApprovalRequired } : {}),

@@ -36,6 +36,7 @@ export const TASK_RUN_STATUSES = [
   'failed',
   'timed_out',
   'cancelled',
+  'handed_off',
 ] as const
 export type TaskRunStatus = typeof TASK_RUN_STATUSES[number]
 
@@ -51,9 +52,10 @@ export const TERMINAL_TASK_RUN_STATUSES = [
   'failed',
   'timed_out',
   'cancelled',
+  'handed_off',
 ] as const
 
-export const TASK_RUN_TRIGGER_KINDS = ['schedule', 'manual', 'remote', 'im'] as const
+export const TASK_RUN_TRIGGER_KINDS = ['schedule', 'manual', 'remote', 'im', 'escalation_resume'] as const
 export type TaskRunTriggerKind = typeof TASK_RUN_TRIGGER_KINDS[number]
 
 export const TASK_RUN_EVENT_CHANNELS = ['ledger', 'ops'] as const
@@ -273,6 +275,137 @@ export interface PersonalScheduleSyncResponse {
 export const WEB_WORKSPACE_KINDS = ['web', 'virtual_desktop'] as const
 export type WebWorkspaceKind = typeof WEB_WORKSPACE_KINDS[number]
 
+export const WORKSPACE_CAPABILITY_POLICY_MODES = ['enabled', 'disabled'] as const
+export type WorkspaceCapabilityPolicyMode = typeof WORKSPACE_CAPABILITY_POLICY_MODES[number]
+
+export const ON_DEMAND_CLOUD_WORKSPACE_NODE_ID = 'cloud-workspace:on-demand'
+
+export interface ProfileWorkspacePolicySpec {
+  cloudExecutionEnabled?: boolean
+  defaultKind?: WebWorkspaceKind
+  allowedKinds?: WebWorkspaceKind[]
+  autoEscalateMode?: WorkspaceCapabilityPolicyMode
+  browserPoolMode?: WorkspaceCapabilityPolicyMode
+  vdIdleDemoteMinutes?: number
+}
+
+export interface DesiredWorkspacePolicy {
+  cloudExecutionEnabled: boolean
+  defaultKind: WebWorkspaceKind
+  allowedKinds: WebWorkspaceKind[]
+  autoEscalate: boolean
+  browserPoolEnabled: boolean
+  vdIdleDemoteMinutes: number
+}
+
+export interface WebWorkspaceTierQuotaSummary {
+  webActive: number
+  virtualDesktopActive: number
+  virtualDesktopMaxActive: number
+  totalActive: number
+  totalMaxActive: number
+}
+
+export interface MemberWorkspaceSummary {
+  workspaceId: string | null
+  workspaceKind: WebWorkspaceKind
+  pendingWorkspaceKind: WebWorkspaceKind | null
+  status: WebWorkspaceStatus | null
+  provisioned: boolean
+  cloudExecutionEnabled: boolean
+  allowedKinds: WebWorkspaceKind[]
+  autoEscalate: boolean
+  browserPoolEnabled: boolean
+  lockedByAdmin: boolean
+  virtualDesktopAvailable: boolean
+  quota: WebWorkspaceTierQuotaSummary
+}
+
+export interface WorkspaceEscalateRequest {
+  targetKind: 'virtual_desktop'
+  sessionId: string
+  reason: string
+  currentRunId?: string
+  resumePrompt?: string
+}
+
+export interface WorkspaceEscalateResponse {
+  status: 'escalating'
+  resumeRunId: string
+}
+
+export interface WorkspaceEscalateAckRequest {
+  sessionId: string
+  resumeRunId?: string
+}
+
+export interface BrowserPoolInteractiveElement {
+  tag: string
+  role?: string
+  text: string
+  selector: string
+  type?: string
+  href?: string
+}
+
+export interface BrowserPoolNavigateRequest {
+  browserSessionId?: string
+  url: string
+  waitUntil?: 'load' | 'domcontentloaded' | 'networkidle'
+  timeoutMs?: number
+}
+
+export interface BrowserPoolNavigateResponse {
+  browserSessionId: string
+  finalUrl: string
+  title: string
+  textSummary: string
+  interactiveElements: BrowserPoolInteractiveElement[]
+}
+
+export type BrowserPoolInteractAction = 'click' | 'fill' | 'type' | 'press' | 'scroll' | 'wait_for_selector'
+
+export interface BrowserPoolInteractRequest {
+  browserSessionId: string
+  action: BrowserPoolInteractAction
+  selector?: string
+  text?: string
+  key?: string
+  deltaY?: number
+  timeoutMs?: number
+}
+
+export interface BrowserPoolInteractResponse {
+  browserSessionId: string
+  finalUrl: string
+  title: string
+  textSummary: string
+}
+
+export interface BrowserPoolScreenshotRequest {
+  browserSessionId: string
+  fullPage?: boolean
+}
+
+export interface BrowserPoolScreenshotResponse {
+  browserSessionId: string
+  pngBase64: string
+  width: number
+  height: number
+  bytes: number
+  finalUrl: string
+  title: string
+}
+
+export interface BrowserPoolCloseRequest {
+  browserSessionId: string
+}
+
+export interface BrowserPoolCloseResponse {
+  closed: boolean
+  browserSessionId: string
+}
+
 export interface WebWorkspaceRecord {
   id: string
   userId: string
@@ -280,6 +413,9 @@ export interface WebWorkspaceRecord {
   userEmail?: string | null
   deviceId: string | null
   workspaceKind?: WebWorkspaceKind
+  pendingWorkspaceKind?: WebWorkspaceKind | null
+  kindLockedByAdmin?: boolean
+  lastGuiActiveAt?: string | null
   vncAvailable?: boolean
   status: WebWorkspaceStatus
   volumeRef: string
@@ -296,11 +432,15 @@ export interface WebWorkspaceListResponse {
   workspaces: WebWorkspaceRecord[]
   orchestratorConfigured: boolean
   virtualDesktopConfigured?: boolean
+  tierSummary?: WebWorkspaceTierQuotaSummary
+  vdIdleDemoteMinutes?: number
 }
 
 export interface WebWorkspaceStatusResponse {
   id: string
   status: WebWorkspaceStatus
+  workspaceKind?: WebWorkspaceKind
+  pendingWorkspaceKind?: WebWorkspaceKind | null
   ready: boolean
   appUrl: string
   updatedAt: string
@@ -402,6 +542,7 @@ export interface ComputerNodeRecord {
   workspaceId: string | null
   workspaceKind: WebWorkspaceKind | null
   workspaceStatus: WebWorkspaceStatus | null
+  workspaceProvisioning?: 'provisioned' | 'on_demand'
   vncAvailable: boolean
   remoteDispatchEnabled: boolean
   online: boolean
@@ -409,7 +550,8 @@ export interface ComputerNodeRecord {
 }
 
 export interface CreateMemberRunRequest {
-  targetDeviceId: string
+  targetDeviceId?: string
+  targetCloudWorkspace?: boolean
   prompt: string
   dshSessionId?: string
   timeoutSeconds?: number

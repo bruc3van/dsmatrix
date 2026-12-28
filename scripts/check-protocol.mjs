@@ -86,7 +86,7 @@ describe('protocol contract', () => {
     assert.equal(PROTOCOL_HEADER, 'x-dsmatrix-protocol')
     assert.equal(validateDesiredState({ ...base, schema: 'dsh-desktop-pro/desired-state' }).ok, false, 'legacy desired-state schema must be rejected')
     assert.equal(validateEnrollment({ ...enrollment, schema: 'dsh-desktop-pro/enrollment' }).ok, false, 'legacy enrollment schema must be rejected')
-    assert.equal(PROTOCOL_VERSION, 17)
+    assert.equal(PROTOCOL_VERSION, 18)
     const v15PrefsDoc = validateDesiredState({
       ...base,
       preferences: {
@@ -278,7 +278,7 @@ describe('protocol contract', () => {
     assert.equal(arMerged.agentRuntime.packages['mac-arm64'].sha256, '2'.repeat(64))
     assert.equal(validateProfileSpec(arMerged).ok, true)
 
-    assert.equal(PROTOCOL_VERSION, 17)
+    assert.equal(PROTOCOL_VERSION, 18)
     const v15PrefsDoc = validateDesiredState({
       ...base,
       preferences: {
@@ -635,7 +635,7 @@ describe('protocol contract', () => {
   })
 
   test('Phase 3 Protocol v16: CuaPolicy.mode, schedule policy, monotonic mergeProfiles, and Phase 3 API paths', () => {
-    assert.equal(PROTOCOL_VERSION, 17)
+    assert.equal(PROTOCOL_VERSION, 18)
     assert.equal(API.knowledgeOrgPicker, '/v1/knowledge/org-picker')
     assert.equal(API.computerNodes, '/v1/computer-nodes')
     assert.equal(API.runs, '/v1/runs')
@@ -794,5 +794,141 @@ describe('protocol contract', () => {
         }],
       },
     }).ok, false, 'description > 500 chars must be rejected')
+  })
+
+  test('Protocol v18: ProfileSpec.workspace three-state merge, static conflicts, DesiredState.workspace, and v18 API paths', () => {
+    assert.equal(PROTOCOL_VERSION, 18)
+    assert.equal(API.workspace, '/v1/workspace')
+    assert.equal(API.workspaceEscalate, '/v1/workspace/escalate')
+    assert.equal(API.workspaceEscalateAck, '/v1/workspace/escalate-ack')
+    assert.equal(API.workspaceGuiActivity, '/v1/workspace/gui-activity')
+    assert.equal(API.browserNavigate, '/v1/browser/navigate')
+    assert.equal(API.browserInteract, '/v1/browser/interact')
+    assert.equal(API.browserScreenshot, '/v1/browser/screenshot')
+    assert.equal(API.browserClose, '/v1/browser/close')
+
+    // Valid DesiredState.workspace
+    const validDesiredWs = validateDesiredState({
+      ...base,
+      workspace: {
+        cloudExecutionEnabled: true,
+        defaultKind: 'web',
+        allowedKinds: ['web', 'virtual_desktop'],
+        autoEscalate: true,
+        browserPoolEnabled: true,
+        vdIdleDemoteMinutes: 15,
+      },
+    })
+    assert.equal(validDesiredWs.ok, true, JSON.stringify(validDesiredWs))
+    assert.equal(validDesiredWs.value.workspace?.autoEscalate, true)
+
+    // Invalid DesiredState.workspace combinations
+    assert.equal(validateDesiredState({
+      ...base,
+      workspace: {
+        cloudExecutionEnabled: true,
+        defaultKind: 'virtual_desktop',
+        allowedKinds: ['web'],
+        autoEscalate: false,
+        browserPoolEnabled: false,
+        vdIdleDemoteMinutes: 15,
+      },
+    }).ok, false, 'defaultKind not in allowedKinds must fail')
+    assert.equal(validateDesiredState({
+      ...base,
+      workspace: {
+        cloudExecutionEnabled: false,
+        defaultKind: 'web',
+        allowedKinds: ['web', 'virtual_desktop'],
+        autoEscalate: true,
+        browserPoolEnabled: false,
+        vdIdleDemoteMinutes: 15,
+      },
+    }).ok, false, 'autoEscalate requires cloudExecutionEnabled')
+    assert.equal(validateDesiredState({
+      ...base,
+      workspace: {
+        cloudExecutionEnabled: true,
+        defaultKind: 'web',
+        allowedKinds: ['web'],
+        autoEscalate: false,
+        browserPoolEnabled: false,
+        vdIdleDemoteMinutes: 4,
+      },
+    }).ok, false, 'vdIdleDemoteMinutes < 5 must fail')
+
+    // ProfileSpec.workspace validation (detached from PROFILE_KEYS)
+    const validProfileWs = validateProfileSpec({
+      workspace: {
+        defaultKind: 'web',
+        allowedKinds: ['web', 'virtual_desktop'],
+        autoEscalateMode: 'enabled',
+        browserPoolMode: 'enabled',
+        vdIdleDemoteMinutes: 20,
+      },
+    })
+    assert.equal(validProfileWs.ok, true, JSON.stringify(validProfileWs))
+
+    // Reject DesireState boolean shape on ProfileSpec.workspace
+    assert.equal(validateProfileSpec({
+      workspace: { autoEscalate: true },
+    }).ok, false, 'ProfileSpec.workspace must reject DesiredState boolean keys')
+
+    // Reject allowedKinds omitting baseline 'web'
+    const missingWeb = validateProfileSpec({
+      workspace: {
+        allowedKinds: ['virtual_desktop'],
+      },
+    })
+    assert.equal(missingWeb.ok, false)
+    assert.equal(missingWeb.path, '$.workspace.allowedKinds')
+
+    // Static conflict rejection when allowedKinds excludes virtual_desktop
+    const conflictDefault = validateProfileSpec({
+      workspace: {
+        allowedKinds: ['web'],
+        defaultKind: 'virtual_desktop',
+      },
+    })
+    assert.equal(conflictDefault.ok, false)
+    assert.equal(conflictDefault.path, '$.workspace.defaultKind')
+
+    const conflictEscalate = validateProfileSpec({
+      workspace: {
+        allowedKinds: ['web'],
+        autoEscalateMode: 'enabled',
+      },
+    })
+    assert.equal(conflictEscalate.ok, false)
+    assert.equal(conflictEscalate.path, '$.workspace.autoEscalateMode')
+
+    // Three-layer three-state merge: org baseline omitted + role enabled + risk disabled
+    const mergedOrgAndRole = mergeProfiles([
+      { workspace: { vdIdleDemoteMinutes: 30 } },
+      { workspace: { autoEscalateMode: 'enabled', browserPoolMode: 'enabled', vdIdleDemoteMinutes: 15 } },
+    ])
+    assert.equal(mergedOrgAndRole.workspace?.autoEscalateMode, 'enabled')
+    assert.equal(mergedOrgAndRole.workspace?.browserPoolMode, 'enabled')
+    assert.equal(mergedOrgAndRole.workspace?.vdIdleDemoteMinutes, 15)
+
+    const mergedWithRisk = mergeProfiles([
+      { workspace: { vdIdleDemoteMinutes: 30 } },
+      { workspace: { autoEscalateMode: 'enabled', browserPoolMode: 'enabled', defaultKind: 'virtual_desktop' } },
+      { workspace: { autoEscalateMode: 'disabled', browserPoolMode: 'disabled', allowedKinds: ['web'], cloudExecutionEnabled: false } },
+    ])
+    assert.equal(mergedWithRisk.workspace?.cloudExecutionEnabled, false)
+    assert.equal(mergedWithRisk.workspace?.autoEscalateMode, 'disabled')
+    assert.equal(mergedWithRisk.workspace?.browserPoolMode, 'disabled')
+    assert.deepEqual(mergedWithRisk.workspace?.allowedKinds, ['web'])
+    assert.equal(mergedWithRisk.workspace?.defaultKind, undefined)
+
+    // Intersecting allowedKinds without explicit disabled narrows enabled autoEscalateMode to undefined
+    const narrowed = mergeProfiles([
+      { workspace: { autoEscalateMode: 'enabled', defaultKind: 'virtual_desktop' } },
+      { workspace: { allowedKinds: ['web'] } },
+    ])
+    assert.deepEqual(narrowed.workspace?.allowedKinds, ['web'])
+    assert.equal(narrowed.workspace?.defaultKind, undefined)
+    assert.equal(narrowed.workspace?.autoEscalateMode, undefined)
   })
 })

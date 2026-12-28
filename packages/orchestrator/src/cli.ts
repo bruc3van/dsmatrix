@@ -32,12 +32,17 @@ async function main(): Promise<void> {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean)
+  const allowedRuntimeClassesRaw = process.env['DSMATRIX_ORCHESTRATOR_ALLOWED_RUNTIME_CLASSES']?.trim()
+  const allowedRuntimeClasses = allowedRuntimeClassesRaw !== undefined && allowedRuntimeClassesRaw !== ''
+    ? allowedRuntimeClassesRaw.split(',').map((s) => s.trim()).filter(Boolean)
+    : undefined
 
   const config: OrchestratorServerConfig = {
     host: process.env['DSMATRIX_ORCHESTRATOR_HOST']?.trim() || '0.0.0.0',
     port: envInt('DSMATRIX_ORCHESTRATOR_PORT', 8091, 1, 65535),
     token,
     allowedImages,
+    ...(allowedRuntimeClasses !== undefined ? { allowedRuntimeClasses } : {}),
     containerRuntime: runtimeRaw,
     execNetwork: process.env['DSMATRIX_EXEC_NETWORK']?.trim() || 'dsmatrix-exec-net',
     bindHost: process.env['DSMATRIX_ORCHESTRATOR_BIND_HOST']?.trim() || '127.0.0.1',
@@ -55,12 +60,18 @@ async function main(): Promise<void> {
     throw new Error('DSMATRIX_ORCHESTRATOR_DRIVER must be docker or kubernetes')
   }
 
+  const k8sAllowedRuntimeClassesRaw = process.env['DSMATRIX_K8S_ALLOWED_RUNTIME_CLASSES']?.trim()
+  const k8sAllowedRuntimeClasses = k8sAllowedRuntimeClassesRaw !== undefined && k8sAllowedRuntimeClassesRaw !== ''
+    ? k8sAllowedRuntimeClassesRaw.split(',').map((s) => s.trim()).filter(Boolean)
+    : allowedRuntimeClasses
+
   const driver: ContainerRuntimeDriver = driverNameRaw === 'kubernetes'
     ? createKubernetesDriver({
         ...(process.env['DSMATRIX_K8S_API_URL']?.trim() ? { apiBaseUrl: process.env['DSMATRIX_K8S_API_URL'].trim() } : {}),
         ...(process.env['DSMATRIX_K8S_NAMESPACE']?.trim() ? { namespace: process.env['DSMATRIX_K8S_NAMESPACE'].trim() } : {}),
         ...(process.env['DSMATRIX_K8S_STORAGE_CLASS']?.trim() ? { storageClassName: process.env['DSMATRIX_K8S_STORAGE_CLASS'].trim() } : {}),
         ...(process.env['DSMATRIX_K8S_RUNTIME_CLASS']?.trim() ? { runtimeClassName: process.env['DSMATRIX_K8S_RUNTIME_CLASS'].trim() } : {}),
+        ...(k8sAllowedRuntimeClasses !== undefined ? { allowedRuntimeClasses: k8sAllowedRuntimeClasses } : {}),
         ...(process.env['DSMATRIX_K8S_TOKEN_FILE']?.trim() ? { tokenFile: process.env['DSMATRIX_K8S_TOKEN_FILE'].trim() } : {}),
         ...(process.env['DSMATRIX_K8S_CA_FILE']?.trim() ? { caFile: process.env['DSMATRIX_K8S_CA_FILE'].trim() } : {}),
         ...(process.env['DSMATRIX_K8S_WORKSPACE_SA']?.trim() ? { workspaceServiceAccount: process.env['DSMATRIX_K8S_WORKSPACE_SA'].trim() } : {}),
@@ -76,6 +87,7 @@ async function main(): Promise<void> {
         return createDockerDriver({
           socketPath: process.env['DOCKER_SOCKET_PATH']?.trim() || '/var/run/docker.sock',
           containerRuntime: config.containerRuntime,
+          ...(allowedRuntimeClasses !== undefined ? { allowedRuntimeClasses } : {}),
           execNetwork: config.execNetwork,
           bindHost: config.bindHost,
           returnHost: config.returnHost,

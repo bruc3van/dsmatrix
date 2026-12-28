@@ -23,6 +23,8 @@ import { join, resolve } from 'node:path'
 import {
   API,
   createDeviceProof,
+  PROTOCOL_HEADER,
+  PROTOCOL_VERSION,
   RUNNER_ID_HEADER,
   RUNNER_LEASE_HEADER,
   RUNNER_PROOF_HEADER,
@@ -232,6 +234,7 @@ export async function postRunnerSignedJson<T>(params: {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
+      [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
       [RUNNER_ID_HEADER]: params.runnerId,
       [RUNNER_PROOF_HEADER]: proof,
       [RUNNER_LEASE_HEADER]: params.leaseToken,
@@ -410,6 +413,7 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
       serverUrl: baseUrl,
       skillBlobsDir: cacheStats.dir,
       kbPreloadFiles: run.kbPreloadFiles,
+      browserPoolBridgeAvailable: true,
       ...(needsRemoteApproval ? { remoteApprovalConfig: { enabled: true, runId: run.runId, cuaMode: 'approval-required' } } : {}),
       enterpriseHostConfig: {
         telemetry: {

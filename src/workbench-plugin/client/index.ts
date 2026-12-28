@@ -1,5 +1,6 @@
 import { createWorkbenchRemoteContribution } from '../shared/remote-contract.ts'
 import { createRemoteWorkbenchBridge, createWorkbenchController, getDesktopBridge, type CapabilitiesSubTab, type SettingsSectionId, type WorkbenchTabId } from './bridge.ts'
+import { CloudHandoffButton } from './components/CloudHandoffButton.tsx'
 import { EnterpriseStatusFooter } from './components/EnterpriseChrome.tsx'
 import { WorkbenchPage } from './components/WorkbenchPage.tsx'
 import { createTrackedNavIcon, EnterpriseBrandMark, EnterpriseBrandName } from './icons.tsx'
@@ -597,7 +598,44 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
       uiWorkspace: chatCtx.uiWorkspace,
       conversation: chatCtx.conversation,
     }
+    const disposeHandoff = ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
+      name: 'conversation.input.left',
+      id: 'dsmatrix.cloud-handoff',
+      order: 60,
+      locale: NS,
+      inject: (sessionId?: string) => {
+        // Upstream conversation.input.left provides standard `useInput` and `inputActions` props directly.
+        // Fall back to `conversation.input.for(scope)` defensively only when available and retained.
+        let inputShell: ReturnType<NonNullable<NonNullable<NonNullable<typeof chatCtx.conversation>['input']>['for']>> | undefined
+        const scope = sessionId !== undefined ? chatCtx.sessions?.scope?.(sessionId) : undefined
+        if (scope !== undefined) {
+          try {
+            inputShell = chatCtx.conversation?.input?.for?.(scope)
+          } catch (_unretainedScope) {
+            // Unretained session scopes throw in InputHub.for; standard slot props still supply useInput/inputActions.
+          }
+        }
+        return {
+          hooks: {
+            workbench: controller.store,
+            ...(inputShell?.state !== undefined ? { input: inputShell.state } : {}),
+          },
+          ...(inputShell !== undefined
+            ? {
+                setDraft: (value: string) => { inputShell?.setDraft(value) },
+                removeAttachment: (id: unknown) => { inputShell?.removeAttachment?.(id) },
+              }
+            : {}),
+          bridge,
+          onOpenRun: (runId: string) => {
+            controller.focusExecutionRun(runId)
+            ctx.layout.selectPanel(currentPanelId)
+          },
+        }
+      },
+    }, CloudHandoffButton))
     return () => {
+      disposeHandoff()
       liveChatServices = undefined
     }
   })
@@ -631,6 +669,8 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
     onSelectSettingsSection: (section: SettingsSectionId) => { controller.setSettingsSection(section) },
     onSelectCapabilitiesSubTab: (subTab: CapabilitiesSubTab) => { controller.setCapabilitiesSubTab(subTab) },
     onClearQuotaHighlight: (epoch?: number) => { controller.clearQuotaHighlight(epoch) },
+    onFocusRun: (runId: string) => { controller.focusExecutionRun(runId) },
+    onClearFocusedRun: (runId?: string) => { controller.clearFocusedRun(runId) },
     onRefreshStatus: async () => { await controller.refreshStatus() },
     onRepinToSidebar,
     onLoadSkills: async () => { await Promise.all([controller.loadSkills(), controller.loadSkillSubmissions()]) },

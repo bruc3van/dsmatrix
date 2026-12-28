@@ -8,6 +8,7 @@ import type {
   CrossDeviceSessionItem,
   DesktopBridge,
   EnterpriseAccountOverview,
+  MemberWorkspaceSummaryView,
   RemoteWorkbenchApi,
   RemoteWorkbenchResult,
   SecurityGuardStateView,
@@ -79,6 +80,7 @@ export interface WorkbenchStoreState {
   activeTab: WorkbenchTabId
   settingsSection: SettingsSectionId
   capabilitiesSubTab: CapabilitiesSubTab
+  focusedRunId: string | null
   quotaHighlightEpoch: number
   sidebarPinned: boolean
   skills: CompanySkillItem[]
@@ -103,6 +105,7 @@ export interface WorkbenchStoreState {
   account: EnterpriseAccountOverview | null
   accountLoading: boolean
   accountError: string | null
+  workspaceSummary: MemberWorkspaceSummaryView | null
   sessionsCatalog: CrossDeviceSessionItem[]
   sessionsCatalogLoading: boolean
   sessionsCatalogLoaded: boolean
@@ -235,6 +238,7 @@ export function createRemoteWorkbenchBridge(remote: RemoteWorkbenchApi): Desktop
       revokeEnterpriseDevice: async (id) => unwrapRemoteResult(await remote.revokeDevice(id)),
       changeEnterprisePassword: async (payload) => unwrapRemoteResult(await remote.changePassword(payload)),
       enterpriseComputerNodes: async () => remote.listComputerNodes ? unwrapRemoteResult(await remote.listComputerNodes()) : { ok: true, nodes: [] },
+      enterpriseWorkspace: async () => remote.getWorkspace ? unwrapRemoteResult(await remote.getWorkspace()) : { ok: false, error: 'unsupported' },
       enterpriseSchedules: async () => remote.listSchedules ? unwrapRemoteResult(await remote.listSchedules()) : { ok: true, schedules: [] },
       enterpriseRuns: async (status) => remote.listRuns ? unwrapRemoteResult(await remote.listRuns(status)) : { ok: true, runs: [] },
       enterpriseRunDetail: async (runId) => remote.getRunDetail ? unwrapRemoteResult(await remote.getRunDetail(runId)) : { ok: false, error: 'unsupported' },
@@ -304,6 +308,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     activeTab: 'overview',
     settingsSection: 'general',
     capabilitiesSubTab: 'all',
+    focusedRunId: null,
     quotaHighlightEpoch: 0,
     sidebarPinned: true,
     skills: [],
@@ -328,6 +333,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     account: null,
     accountLoading: false,
     accountError: null,
+    workspaceSummary: null,
     sessionsCatalog: [],
     sessionsCatalogLoading: false,
     sessionsCatalogLoaded: false,
@@ -373,6 +379,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
   const pluginsLoader = createResourceLoader<void>()
   const quotasLoader = createResourceLoader<void>()
   const accountLoader = createResourceLoader<void>()
+  const workspaceLoader = createResourceLoader<void>()
   const sessionsLoader = createResourceLoader<void>()
 
   const resetEnterpriseResourceCache = (): void => {
@@ -382,6 +389,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     pluginsLoader.invalidate()
     quotasLoader.invalidate()
     accountLoader.invalidate()
+    workspaceLoader.invalidate()
     sessionsLoader.invalidate()
     store.patch({
       skills: [], skillsLoading: false, skillsLoaded: false, skillsError: null,
@@ -389,6 +397,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
       plugins: [], pluginsLoading: false, pluginsLoaded: false, pluginsError: null,
       quotas: [], quotasLoading: false, quotasLoaded: false, quotasError: null,
       account: null, accountLoading: false, accountError: null,
+      workspaceSummary: null,
       sessionsCatalog: [], sessionsCatalogLoading: false, sessionsCatalogLoaded: false,
       skillSubmissions: [], skillSubmissionsLoaded: false,
       knowledgeSyncing: false, knowledgeAuthError: null, knowledgeSpaces: [], knowledgeCreationPolicy: null,
@@ -568,6 +577,35 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     })
   }
 
+  const loadWorkspaceSummary = async (): Promise<void> => {
+    const snap = store.getSnapshot().status
+    const ent = snap?.enterprise
+    if (
+      ent?.mode !== 'server'
+      || ent.user === undefined
+      || snap?.runtimeEnvironment !== 'web_managed'
+      || typeof bridge.connection.enterpriseWorkspace !== 'function'
+    ) {
+      if (store.getSnapshot().workspaceSummary !== null) {
+        store.patch({ workspaceSummary: null })
+      }
+      return
+    }
+    return workspaceLoader.run(async (isCurrent) => {
+      let res: { ok: boolean; workspace?: MemberWorkspaceSummaryView | null; error?: string } | undefined
+      try {
+        res = await bridge.connection.enterpriseWorkspace?.()
+      } catch (_workspaceUnavailable) {
+        // Workspace summary stays optional on older servers or non-web_managed hosts.
+        return
+      }
+      if (res === undefined || !isCurrent()) return
+      if (res.ok) {
+        store.patch({ workspaceSummary: res.workspace ?? null })
+      }
+    })
+  }
+
   const loadEnterpriseResources = async (): Promise<void> => {
     const snap = store.getSnapshot().status
     const ent = snap?.enterprise
@@ -583,6 +621,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
         loadPlugins(),
         loadQuotas(),
         loadAccount(),
+        loadWorkspaceSummary(),
         loadSkillSubmissions(),
         loadSessionsCatalog(),
       ])
@@ -621,6 +660,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     store.patch({ activeTab: tab, quotaHighlightEpoch: 0 })
     if (tab === 'overview') {
       void loadQuotas()
+      void loadWorkspaceSummary()
     }
   }
 
@@ -652,6 +692,21 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     if (store.getSnapshot().sidebarPinned !== pinned) {
       store.patch({ sidebarPinned: pinned })
     }
+  }
+
+  const focusExecutionRun = (runId: string): void => {
+    store.patch({
+      activeTab: 'execution',
+      focusedRunId: runId,
+      quotaHighlightEpoch: 0,
+    })
+  }
+
+  const clearFocusedRun = (expectedRunId?: string): void => {
+    const cur = store.getSnapshot().focusedRunId
+    if (cur === null) return
+    if (expectedRunId !== undefined && cur !== expectedRunId) return
+    store.patch({ focusedRunId: null })
   }
 
   const unsubStatus = bridge.connection.subscribe?.((next) => {
@@ -728,12 +783,15 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     applyPluginsSnapshot,
     loadQuotas,
     loadAccount,
+    loadWorkspaceSummary,
     loadSessionsCatalog,
     loadEnterpriseResources,
     setActiveTab,
     setSettingsSection,
     setCapabilitiesSubTab,
     clearQuotaHighlight,
+    focusExecutionRun,
+    clearFocusedRun,
     setSidebarPinned,
     dispose: (): void => {
       disposed = true
@@ -744,6 +802,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
       pluginsLoader.invalidate()
       quotasLoader.invalidate()
       accountLoader.invalidate()
+      workspaceLoader.invalidate()
       sessionsLoader.invalidate()
       unsubStatus?.()
       unsubUpdate?.()

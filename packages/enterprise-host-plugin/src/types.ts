@@ -80,6 +80,25 @@ export interface EnterpriseHostWorkingDirectoryMigrationConfig {
   readonly userHomeDir: string
 }
 
+export interface EnterpriseHostBrowserPoolConfig {
+  enabled?: boolean
+  bridgeSocket?: string
+  bridgeToken?: string
+}
+
+export interface EnterpriseHostWorkspaceEscalationConfig {
+  enabled?: boolean
+  currentRunId?: string
+  bridgeSocket?: string
+  bridgeToken?: string
+}
+
+export interface EnterpriseHostGuiActivityConfig {
+  enabled?: boolean
+  bridgeSocket?: string
+  bridgeToken?: string
+}
+
 export interface EnterpriseHostPluginConfig {
   auth?: EnterpriseHostAuthConfig
   telemetry?: EnterpriseHostTelemetryConfig
@@ -87,6 +106,9 @@ export interface EnterpriseHostPluginConfig {
   remoteApproval?: EnterpriseHostRemoteApprovalConfig
   hostSessionRunner?: EnterpriseHostSessionRunnerConfig
   workingDirectoryMigration?: EnterpriseHostWorkingDirectoryMigrationConfig
+  browserPool?: EnterpriseHostBrowserPoolConfig
+  workspaceEscalation?: EnterpriseHostWorkspaceEscalationConfig
+  guiActivity?: EnterpriseHostGuiActivityConfig
 }
 
 export interface SessionControllerAgentLike {
@@ -179,6 +201,7 @@ export interface UserQuestionsServiceLike {
 
 export interface ToolsServiceLike {
   register(definition: Record<string, unknown>): () => void
+  get?(name: string, scope?: unknown): unknown
 }
 
 export interface SystemPromptServiceLike {
@@ -189,6 +212,26 @@ export interface SystemPromptServiceLike {
     readonly interpolate?: boolean
     readonly required?: boolean
   }): () => void
+}
+
+export interface AttachmentsServiceLike {
+  saveImage(input: {
+    data: Uint8Array
+    mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
+    name?: string
+  }): Promise<Record<string, unknown>>
+}
+
+export interface BrowserUseServiceLike {
+  register(name: string): () => Promise<void> | void
+}
+
+export interface SessionPersistenceServiceLike {
+  flush(): Promise<void>
+}
+
+export interface SessionsServiceLike {
+  flush?(session: SessionLike): Promise<boolean>
 }
 
 export interface PeerScopeLike {
@@ -263,6 +306,8 @@ export interface HostContextLike {
   effect?(fn: () => void | (() => void | Promise<void>), label?: string): () => void
   inject?(services: readonly string[], callback: (child: HostContextLike) => void | (() => void | Promise<void>)): unknown
   waterfall?(event: string, value: unknown, next?: () => unknown): unknown
+  parallel?(event: string, ...args: unknown[]): Promise<unknown>
+  readonly sessions?: SessionsServiceLike
   readonly webServer?: WebServerLike
   readonly connection?: ConnectionServiceLike
   readonly deviceHub?: DeviceHubLike
@@ -281,8 +326,10 @@ export interface SessionLike {
   id: string
   readonly seq?: number
   header?: {
+    id?: string
     version?: number
     cwd?: string
+    origin?: 'subagent' | 'side' | 'rewind' | string
   }
   append?(type: string, data: unknown): unknown
 }

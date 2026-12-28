@@ -1,7 +1,20 @@
-import type { WebWorkspaceStatus } from '@dsmatrix/protocol'
+import type { WebWorkspaceKind, WebWorkspaceStatus } from '@dsmatrix/protocol'
 
 export type ContainerRuntimeName = 'runc' | 'runsc'
 export type OrchestratorDriverName = 'docker' | 'kubernetes'
+
+export interface WorkspaceTierSpec {
+  readonly id: WebWorkspaceKind
+  readonly image: string
+  readonly cpus: number
+  readonly memoryLimitBytes: number
+  readonly diskQuotaBytes: number
+  readonly pidsLimit: number
+  readonly enableVnc: boolean
+  readonly vncPort?: number
+  readonly shmSizeBytes?: number
+  readonly runtimeClass?: string
+}
 
 export interface EnsureWorkspaceRequest {
   tenantId: string
@@ -16,6 +29,7 @@ export interface EnsureWorkspaceRequest {
   enableVnc?: boolean
   vncPort?: number
   shmSizeBytes?: number
+  runtimeClass?: string
   publicUrl: string
   trustedHost: string
   env?: Record<string, string>
@@ -51,6 +65,7 @@ export interface OrchestratorServerConfig {
   port: number
   token: string
   allowedImages: readonly string[]
+  allowedRuntimeClasses?: readonly string[]
   containerRuntime: ContainerRuntimeName
   execNetwork: string
   returnHost: string

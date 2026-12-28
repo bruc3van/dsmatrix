@@ -49,6 +49,9 @@ function finalReasonLabel(reason: string | null): string {
     case 'admin_cancelled': return t('管理员取消')
     case 'failed': return t('执行失败')
     case 'device_offline': return t('设备离线')
+    case 'handed_off_to_virtual_desktop': return t('已移交虚拟桌面续跑')
+    case 'workspace_escalation_failed': return t('虚拟桌面升档失败')
+    case 'workspace_wake_failed': return t('云端工作区唤醒失败')
     default: return reason
   }
 }
@@ -105,6 +108,7 @@ export async function renderList(ctx: ConsoleContext): Promise<void> {
     ['failed', t('失败')],
     ['timed_out', t('超时')],
     ['cancelled', t('已取消')],
+    ['handed_off', t('已移交升档')],
   ]
   const jobOptions: Array<[string, string]> = [['', t('全部任务')], ...jobs.map((j): [string, string] => [j.id, j.name])]
   const runnerOptions: Array<[string, string]> = [['', t('全部节点')], ...runnerResp.runners.map((r): [string, string] => [r.id, r.name])]
@@ -283,6 +287,9 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
     await ctx.refresh()
   }
 
+  const parentRunId = run.parentRunId ?? run.parent_run_id ?? null
+  const handedOffToRunId = run.handedOffToRunId ?? run.handed_off_to_run_id ?? null
+
   const summaryPanel = panel({
     title: t('运行摘要'),
     body: h('dl', { class: 'props' },
@@ -292,6 +299,12 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
       h('dt', {}, t('执行身份')), h('dd', {}, run.userName ?? run.user_id),
       h('dt', {}, t('执行节点')), h('dd', {}, run.deviceName ?? run.runnerName ?? run.device_id ?? run.target_device_id ?? '—'),
       h('dt', {}, t('会话 ID')), h('dd', { class: 'mono' }, run.dsh_session_id ?? '—'),
+      ...(parentRunId !== null
+        ? [h('dt', {}, t('来源运行')), h('dd', {}, h('a', { class: 'mono', href: `#/runs/${encodeURIComponent(parentRunId)}` }, parentRunId))]
+        : []),
+      ...(handedOffToRunId !== null
+        ? [h('dt', {}, t('续跑运行')), h('dd', {}, h('a', { class: 'mono', href: `#/runs/${encodeURIComponent(handedOffToRunId)}` }, handedOffToRunId))]
+        : []),
       h('dt', {}, t('退出码 / 信号')), h('dd', { class: 'mono' }, `${run.exit_code ?? '—'} / ${run.exit_signal ?? '—'}`),
       h('dt', {}, t('超时 / 取消')), h('dd', {}, `${run.timedOut ? t('是') : t('否')} / ${run.cancelled ? t('是') : t('否')}`),
       h('dt', {}, t('结束原因')), h('dd', {}, finalReasonLabel(run.final_reason)),

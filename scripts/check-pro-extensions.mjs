@@ -121,7 +121,12 @@ try {
   assert.match(extFixSource, /syncEnterprisePreBootControls\s*\(\)/, 'enterprise mode must apply pre-boot menu and DevTools guard before shell modals')
   assert.match(extFixSource, /onSecondInstance\s*\(\s*argv,\s*_workingDirectory,\s*focusPrimaryWindow\s*\)\s*\{[\s\S]*?focusAndRaisePrimaryWindow\(\s*focusPrimaryWindow\s*\)/, 'onSecondInstance must forward focusPrimaryWindow for Wayland restore')
   assert.match(extFixSource, /hasActiveTray:\s*\(\)\s*=>\s*trayController\.hasActiveTray\(\)/, 'brandingAndBridge must expose hasActiveTray for Linux close dismissal')
-  assert.match(extFixSource, /onFatalError\s*\(\s*error,\s*source\s*\)\s*\{[\s\S]*?isCredentialsDocumentInvalidError\(\s*error\s*\)/, 'onFatalError must hand off invalid credentials document failures to upstream recovery')
+  assert.match(extFixSource, /onFatalError\s*\(\s*error,\s*source\s*\)\s*\{[\s\S]*?source !== 'main'[\s\S]*?isCredentialsDocumentInvalidError\(\s*error\s*\)/, 'onFatalError must intercept main and hand off invalid credentials document failures to upstream recovery')
+  assert.match(extFixSource, /hasVisibleMainWindow\s*=\s*mainWindow !== undefined[\s\S]*?mainWindow\.isVisible\(\)[\s\S]*?!mainWindow\.isMinimized\(\)/, 'shell modal controller must only attach modal/parent when mainWindow is visible and not minimized')
+  assert.match(extFixSource, /openShellModal\('error',\s*\{\s*replace:\s*true\s*\}\)\.then\(async \(choice\)[\s\S]*?choice === 'quit' \|\| !mainWindowRaised[\s\S]*?releaseBootKeepAlive\(true\)[\s\S]*?quitClient\(\)/, 'dismissing startup fatal error modal must stop host, release keepAlive, and quit')
+  assert.match(extFixSource, /recoverableDeviceKey:\s*round === 0 && readiness\.recoverableDeviceKey === true/, 'beforeBoot second round must not display non-functional reset button')
+  assert.match(extFixSource, /promptEnterpriseBlockedRecovery[\s\S]*?recoverableDeviceKey[\s\S]*?resetLocalCredentials\(\)/, 'blocked enterprise recovery must offer resetLocalCredentials when recoverableDeviceKey is set')
+  assert.match(extFixSource, /networkProxyMode \?\? 'system'\) !== 'direct'\)[\s\S]*?ensureLoopbackNoProxyEnv\(env\)/, 'hostLaunchOptions must preserve loopback NO_PROXY for child host processes')
 
   const docRecoveryMod = await import(pathToFileURL(join(ROOT_DIR, 'upstream/deepseek-harness/packages/credentials/credentials-local/lib/types/document-recovery.js')).href)
   const credSyntaxErr = docRecoveryMod.invalidCredentialsDocument('/tmp/credentials.yaml', { kind: 'syntax', line: 3, column: 2 }, 'invalid yaml')
@@ -137,6 +142,51 @@ try {
   const cyclicErr = new Error('cycle')
   cyclicErr.cause = cyclicErr
   assert.equal(fatalErrorMod.isCredentialsDocumentInvalidError(cyclicErr), false, 'handles cyclic error cause safely')
+
+  const ipcBootFetchErr = new Error("Error invoking remote method 'dsh-desktop:boot': TypeError: fetch failed")
+  const formattedZh = fatalErrorMod.formatFatalErrorForDisplay(ipcBootFetchErr, 'web-boot', true)
+  assert.match(formattedZh.message, /无法连接本地运行服务/u)
+  assert.equal(formattedZh.message.includes('dsh-desktop'), false, 'user-facing subtitle must strip dsh-desktop IPC channel')
+  assert.equal(formattedZh.detail.includes('dsh-desktop:boot'), false, 'detail must sanitize dsh-desktop IPC wrapper')
+  const formattedEn = fatalErrorMod.formatFatalErrorForDisplay(ipcBootFetchErr, 'web-boot', false)
+  assert.match(formattedEn.message, /Unable to connect to the local runtime service/u)
+
+  const connRefusedCause = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:41234'), { code: 'ECONNREFUSED' })
+  const loopbackMainErr = new Error('local host request failed (/api/settings/describe): ECONNREFUSED', { cause: connRefusedCause })
+  const formattedMain = fatalErrorMod.formatFatalErrorForDisplay(loopbackMainErr, 'main', true)
+  assert.match(formattedMain.message, /无法连接本地运行服务.*ECONNREFUSED/u)
+  assert.match(formattedMain.detail, /Caused by:[\s\S]*ECONNREFUSED/u)
+
+  const hostExitFormatted = fatalErrorMod.formatFatalErrorForDisplay(new Error('dsh desktop host exited with 1'), 'host', true)
+  assert.match(hostExitFormatted.message, /本地运行服务异常退出/u)
+  assert.equal(hostExitFormatted.message.includes('dsh desktop host'), false)
+
+  const addrInUseFormatted = fatalErrorMod.formatFatalErrorForDisplay(new Error('dsh desktop host exited with 1: listen EADDRINUSE 127.0.0.1:8080'), 'host', true)
+  assert.match(addrInUseFormatted.message, /端口被占用.*EADDRINUSE/u)
+
+  const remoteMainErr = new Error('connect ETIMEDOUT https://remote.example/api?token=secret12345')
+  const remoteMainFormatted = fatalErrorMod.formatFatalErrorForDisplay(remoteMainErr, 'main', true)
+  assert.equal(/无法连接本地运行服务/u.test(remoteMainFormatted.message), false, 'remote non-loopback error in main must not be misclassified as local service failure')
+  assert.equal(remoteMainFormatted.detail.includes('secret12345'), false, 'sensitive query token must be redacted')
+
+  const secretLeakErr = new Error(
+    "Error invoking remote method 'dsh-welcome:start': DeepSeek Harness failed http://alice:s3cr3t@proxy.local:8080 Bearer tok_abc12345 sk-dsmatrix-abcdef123456 cookie: dsh-desktop-session=topsecretval",
+  )
+  const redactedFormatted = fatalErrorMod.formatFatalErrorForDisplay(secretLeakErr, 'main', false)
+  for (const leaked of ['s3cr3t', 'tok_abc12345', 'sk-dsmatrix-abcdef123456', 'topsecretval', 'dsh-welcome', 'DeepSeek Harness']) {
+    assert.equal(redactedFormatted.message.includes(leaked), false, `message must redact/sanitize ${leaked}`)
+    assert.equal(redactedFormatted.detail.includes(leaked), false, `detail must redact/sanitize ${leaked}`)
+    assert.equal(redactedFormatted.logSummary.includes(leaked), false, `logSummary must redact/sanitize ${leaked}`)
+  }
+
+  const hugeDetailErr = new Error(`HEAD_MARKER ${'x'.repeat(20_000)} TAIL_MARKER`)
+  const cappedFormatted = fatalErrorMod.formatFatalErrorForDisplay(hugeDetailErr, 'host', false)
+  assert.ok(cappedFormatted.detail.length < 13_000, 'detail must be capped near 12 KiB')
+  assert.ok(cappedFormatted.detail.includes('HEAD_MARKER') && cappedFormatted.detail.includes('TAIL_MARKER') && cappedFormatted.detail.includes('truncated'))
+
+  const cyclicFormatted = fatalErrorMod.formatFatalErrorForDisplay(cyclicErr, 'main', true)
+  assert.equal(cyclicFormatted.message, 'cycle')
+  assert.ok(cyclicFormatted.detail.includes('cycle'))
   assert.equal((extFixSource.match(/devTools:\s*!app\.isPackaged \|\| !(?:deps\.)?enterprise\.active\(\)/g) ?? []).length, 3, 'all three internal shell BrowserWindows must disable webPreferences.devTools in packaged enterprise mode')
 
   const winPackagedMenu = [
@@ -2427,6 +2477,7 @@ try {
   assert.equal(errorHtml.includes('<div class="card">'), false, 'error modal must not wrap content in a nested card')
   const detailedErrorHtml = shellMod.renderErrorHtml({ chinese: true, dark: false, message: 'boom', detail: 'Error: ECONNREFUSED' })
   assert.ok(detailedErrorHtml.includes('class="detail-scroll"'), 'error modal with detail must render .detail-scroll region')
+  assert.ok(errorHtml.includes('id="quit-app"') && errorHtml.includes("'quit'"), 'error modal must provide an explicit Quit button')
   assert.ok(errorHtml.includes(ipcChannelsMod.PRO_IPC.shellErrorAction))
   assert.equal(enterpriseHtml.includes('<div class="card">'), false, 'enterprise login modal must not wrap content in a nested card')
   assert.ok(enterpriseHtml.includes('class="actions"'), 'enterprise login modal must use right-aligned .actions bar')
