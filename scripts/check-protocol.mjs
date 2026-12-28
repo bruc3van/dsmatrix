@@ -86,7 +86,7 @@ describe('protocol contract', () => {
     assert.equal(PROTOCOL_HEADER, 'x-dsmatrix-protocol')
     assert.equal(validateDesiredState({ ...base, schema: 'dsh-desktop-pro/desired-state' }).ok, false, 'legacy desired-state schema must be rejected')
     assert.equal(validateEnrollment({ ...enrollment, schema: 'dsh-desktop-pro/enrollment' }).ok, false, 'legacy enrollment schema must be rejected')
-    assert.equal(PROTOCOL_VERSION, 16)
+    assert.equal(PROTOCOL_VERSION, 17)
     const v15PrefsDoc = validateDesiredState({
       ...base,
       preferences: {
@@ -278,7 +278,7 @@ describe('protocol contract', () => {
     assert.equal(arMerged.agentRuntime.packages['mac-arm64'].sha256, '2'.repeat(64))
     assert.equal(validateProfileSpec(arMerged).ok, true)
 
-    assert.equal(PROTOCOL_VERSION, 16)
+    assert.equal(PROTOCOL_VERSION, 17)
     const v15PrefsDoc = validateDesiredState({
       ...base,
       preferences: {
@@ -635,7 +635,8 @@ describe('protocol contract', () => {
   })
 
   test('Phase 3 Protocol v16: CuaPolicy.mode, schedule policy, monotonic mergeProfiles, and Phase 3 API paths', () => {
-    assert.equal(PROTOCOL_VERSION, 16)
+    assert.equal(PROTOCOL_VERSION, 17)
+    assert.equal(API.knowledgeOrgPicker, '/v1/knowledge/org-picker')
     assert.equal(API.computerNodes, '/v1/computer-nodes')
     assert.equal(API.runs, '/v1/runs')
     assert.equal(API.schedules, '/v1/schedules')
@@ -674,5 +675,124 @@ describe('protocol contract', () => {
       { schedule: { personalEnabled: true } },
     ])
     assert.equal(mergedSched.schedule?.personalEnabled, false)
+  })
+
+  test('Protocol v17: DesiredState.knowledge.creationPolicy and spaces[].description validation', () => {
+    const validKb = validateDesiredState({
+      ...base,
+      credentials: { DSMATRIX_KB_TOKEN: 'kb-dsmatrix-demo' },
+      knowledge: {
+        serverUrl: 'https://dsh.acme.example',
+        credential: 'DSMATRIX_KB_TOKEN',
+        spaces: [{
+          id: 'kbs_proj01',
+          slug: 'alpha-project',
+          name: 'Alpha Project',
+          description: 'Customer delivery materials',
+          spaceType: 'project',
+          isManager: true,
+          permission: 'maintain',
+          syncPolicy: 'auto',
+          subscribed: true,
+          allowContributions: true,
+        }],
+        creationPolicy: {
+          enabled: true,
+          allowedSpaceTypes: ['project'],
+          crossDeptAllowed: false,
+          maxSpacesPerCreator: 10,
+          createdCount: 1,
+        },
+      },
+    })
+    assert.equal(validKb.ok, true, JSON.stringify(validKb))
+    assert.equal(validKb.value.knowledge?.spaces[0]?.description, 'Customer delivery materials')
+    assert.equal(validKb.value.knowledge?.creationPolicy?.enabled, true)
+
+    // Zero-space cold start with creationPolicy enabled must be accepted.
+    const zeroSpaceValid = validateDesiredState({
+      ...base,
+      credentials: { DSMATRIX_KB_TOKEN: 'kb-dsmatrix-demo' },
+      knowledge: {
+        serverUrl: 'https://dsh.acme.example',
+        credential: 'DSMATRIX_KB_TOKEN',
+        spaces: [],
+        creationPolicy: {
+          enabled: true,
+          allowedSpaceTypes: ['project'],
+          crossDeptAllowed: true,
+          maxSpacesPerCreator: 0,
+          createdCount: 0,
+        },
+      },
+    })
+    assert.equal(zeroSpaceValid.ok, true, JSON.stringify(zeroSpaceValid))
+
+    // Reject invalid creationPolicy bounds, unknown keys, invalid spaceType, and oversized description.
+    assert.equal(validateDesiredState({
+      ...base,
+      knowledge: {
+        serverUrl: 'https://dsh.acme.example',
+        credential: 'DSMATRIX_KB_TOKEN',
+        spaces: [],
+        creationPolicy: {
+          enabled: true,
+          allowedSpaceTypes: ['project'],
+          crossDeptAllowed: false,
+          maxSpacesPerCreator: 201,
+          createdCount: 0,
+        },
+      },
+    }).ok, false, 'maxSpacesPerCreator > 200 must be rejected')
+
+    assert.equal(validateDesiredState({
+      ...base,
+      knowledge: {
+        serverUrl: 'https://dsh.acme.example',
+        credential: 'DSMATRIX_KB_TOKEN',
+        spaces: [],
+        creationPolicy: {
+          enabled: true,
+          allowedSpaceTypes: ['invalid'],
+          crossDeptAllowed: false,
+          maxSpacesPerCreator: 10,
+          createdCount: 0,
+        },
+      },
+    }).ok, false, 'unknown allowedSpaceTypes must be rejected')
+
+    assert.equal(validateDesiredState({
+      ...base,
+      knowledge: {
+        serverUrl: 'https://dsh.acme.example',
+        credential: 'DSMATRIX_KB_TOKEN',
+        spaces: [],
+        creationPolicy: {
+          enabled: true,
+          allowedSpaceTypes: ['project'],
+          crossDeptAllowed: false,
+          maxSpacesPerCreator: 10,
+          createdCount: 0,
+          extra: 1,
+        },
+      },
+    }).ok, false, 'unknown creationPolicy key must be rejected')
+
+    assert.equal(validateDesiredState({
+      ...base,
+      knowledge: {
+        serverUrl: 'https://dsh.acme.example',
+        credential: 'DSMATRIX_KB_TOKEN',
+        spaces: [{
+          id: 'kbs_proj01',
+          slug: 'alpha-project',
+          name: 'Alpha Project',
+          description: 'x'.repeat(501),
+          permission: 'maintain',
+          syncPolicy: 'auto',
+          subscribed: true,
+        }],
+      },
+    }).ok, false, 'description > 500 chars must be rejected')
   })
 })

@@ -18,7 +18,7 @@ mkdir -p "$output" "$bundle_dir" "$work/verify"
 
 cleanup() {
   if [[ -f "$verify_dir/.env" && -f "$verify_dir/compose.yaml" ]]; then
-    docker compose --project-name dsmatrix-release-check --env-file "$verify_dir/.env" -f "$verify_dir/compose.yaml" down -v >/dev/null 2>&1 || true
+    DSMATRIX_CONTAINER_PREFIX=dsmatrix-release-check docker compose --project-name dsmatrix-release-check --env-file "$verify_dir/.env" -f "$verify_dir/compose.yaml" down -v >/dev/null 2>&1 || true
   fi
   docker rmi -f "$server_tag" "$postgres_tag" >/dev/null 2>&1 || true
   rm -rf "$work"
@@ -76,7 +76,7 @@ for raw in Path('.env').read_text().splitlines():
         raise SystemExit(f'Duplicate key in .env: {key}')
     seen.add(key)
 PY
-compose=(docker compose --project-name dsmatrix-release-check --env-file "$verify_dir/.env" -f "$verify_dir/compose.yaml")
+compose=(env DSMATRIX_CONTAINER_PREFIX=dsmatrix-release-check docker compose --project-name dsmatrix-release-check --env-file "$verify_dir/.env" -f "$verify_dir/compose.yaml")
 "${compose[@]}" up -d --no-build --pull never --wait --wait-timeout 120
 curl -fsS "http://127.0.0.1:${check_port}/healthz" \
   | python3 -c 'import json, sys; assert json.load(sys.stdin) == {"ok": True, "version": sys.argv[1]}' "$version"

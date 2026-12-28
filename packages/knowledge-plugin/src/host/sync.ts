@@ -13,19 +13,24 @@ import { Readable } from 'node:stream'
 import {
   isSafeDirectOpenExtension,
   normalizePosixPath,
+  type CreateKnowledgeSpaceInput,
   type KnowledgeAttachmentRef,
+  type KnowledgeCreationPolicy,
   type KnowledgeDocumentDownload,
   type KnowledgeDocumentItem,
   type KnowledgeDocumentPreview,
   type KnowledgeEntryItem,
   type KnowledgeFolderPermissionItem,
+  type KnowledgeOrgPickerData,
   type KnowledgePluginConfig,
   type KnowledgeSnapshot,
   type KnowledgeSpaceMemberItem,
+  type KnowledgeSpaceMemberWriteItem,
   type KnowledgeSpaceState,
   type KnowledgeSpaceType,
   type KnowledgeStagedSubmissionFile,
   type KnowledgeSubmissionView,
+  type UpdateKnowledgeSpaceInput,
 } from '../shared/types.ts'
 import type { KnowledgeAttachmentsStore } from './attachments.ts'
 
@@ -288,6 +293,7 @@ export interface DesiredSpaceSummary {
   id: string
   slug: string
   name: string
+  description?: string
   spaceType?: KnowledgeSpaceType
   isManager?: boolean
   permission: 'read' | 'maintain'
@@ -302,6 +308,24 @@ export interface DesiredSpaceSummary {
 interface DesiredSpacesFile {
   version?: number
   spaces: DesiredSpaceSummary[]
+  creationPolicy?: KnowledgeCreationPolicy
+}
+
+interface ServerSpaceSummaryResponse {
+  id: string
+  slug: string
+  name: string
+  description?: string
+  spaceType?: KnowledgeSpaceType
+  isManager?: boolean
+  permission: 'read' | 'maintain'
+  syncPolicy: 'auto' | 'optional'
+  effectiveSyncMode?: 'auto' | 'optional'
+  subscribed: boolean
+  allowContributions?: boolean
+  manifestRevision?: number
+  manifestHash?: string
+  maintainPrefixes?: string[]
 }
 
 interface LedgerFileEntry {
@@ -716,6 +740,11 @@ export class KnowledgeSyncEngine {
   private credentialWaiters = new Set<() => void>()
   private listeners = new Set<(snapshot: KnowledgeSnapshot) => void>()
   private subscriptionOverrides = new Map<string, boolean>()
+  private serverCatalogOverlay: {
+    baseDesiredHash: string
+    spaces: DesiredSpaceSummary[]
+    creationPolicy?: KnowledgeCreationPolicy
+  } | undefined
   private snapshot: KnowledgeSnapshot
   private started = false
   private disposed = false
@@ -1031,23 +1060,141 @@ export class KnowledgeSyncEngine {
     this.debounceTimer.unref?.()
   }
 
-  private readDesiredSpaces(): DesiredSpaceSummary[] {
+  private applySubscriptionOverrides(list: readonly DesiredSpaceSummary[]): DesiredSpaceSummary[] {
+    return list.map((space) => {
+      const override = this.subscriptionOverrides.get(space.id)
+      if (override === undefined) return space
+      if (space.subscribed === override) {
+        this.subscriptionOverrides.delete(space.id)
+        return space
+      }
+      return { ...space, subscribed: override }
+    })
+  }
+
+  private readDesiredCatalogFromDisk(): { hash: string; spaces: DesiredSpaceSummary[]; creationPolicy?: KnowledgeCreationPolicy } {
+    let raw: string
     try {
-      const parsed = JSON.parse(readFileSync(this.desiredFile, 'utf8')) as DesiredSpacesFile | DesiredSpaceSummary[]
-      const list = Array.isArray(parsed) ? parsed : parsed.spaces
-      if (!Array.isArray(list)) return []
-      return list.map((space) => {
-        const override = this.subscriptionOverrides.get(space.id)
-        if (override === undefined) return space
-        if (space.subscribed === override) {
-          this.subscriptionOverrides.delete(space.id)
-          return space
-        }
-        return { ...space, subscribed: override }
-      })
+      raw = readFileSync(this.desiredFile, 'utf8')
     } catch {
-      return []
+      return { hash: 'missing', spaces: [] }
     }
+    const hash = createHash('sha256').update(raw, 'utf8').digest('hex')
+    try {
+      const parsed = JSON.parse(raw) as DesiredSpacesFile | DesiredSpaceSummary[]
+      const list = Array.isArray(parsed) ? parsed : parsed.spaces
+      const creationPolicy = !Array.isArray(parsed) && parsed !== null && typeof parsed === 'object'
+        ? parsed.creationPolicy
+        : undefined
+      if (!Array.isArray(list)) return { hash, spaces: [], ...(creationPolicy !== undefined ? { creationPolicy } : {}) }
+      return {
+        hash,
+        spaces: list,
+        ...(creationPolicy !== undefined ? { creationPolicy } : {}),
+      }
+    } catch {
+      return { hash, spaces: [] }
+    }
+  }
+
+  private readDesiredCatalog(): { spaces: DesiredSpaceSummary[]; creationPolicy?: KnowledgeCreationPolicy } {
+    const disk = this.readDesiredCatalogFromDisk()
+    if (this.serverCatalogOverlay !== undefined) {
+      if (this.serverCatalogOverlay.baseDesiredHash === disk.hash) {
+        return {
+          spaces: this.applySubscriptionOverrides(this.serverCatalogOverlay.spaces),
+          ...(this.serverCatalogOverlay.creationPolicy !== undefined ? { creationPolicy: this.serverCatalogOverlay.creationPolicy } : {}),
+        }
+      }
+      this.serverCatalogOverlay = undefined
+    }
+    return {
+      spaces: this.applySubscriptionOverrides(disk.spaces),
+      ...(disk.creationPolicy !== undefined ? { creationPolicy: disk.creationPolicy } : {}),
+    }
+  }
+
+  private readDesiredSpaces(): DesiredSpaceSummary[] {
+    return this.readDesiredCatalog().spaces
+  }
+
+  private toDesiredSpaceSummary(space: ServerSpaceSummaryResponse): DesiredSpaceSummary {
+    return {
+      id: space.id,
+      slug: space.slug,
+      name: space.name,
+      ...(space.description !== undefined && space.description !== '' ? { description: space.description } : {}),
+      ...(space.spaceType !== undefined ? { spaceType: space.spaceType } : {}),
+      ...(space.isManager === true ? { isManager: true } : {}),
+      permission: space.permission,
+      syncPolicy: space.effectiveSyncMode ?? space.syncPolicy,
+      subscribed: space.subscribed,
+      ...(space.allowContributions !== undefined ? { allowContributions: space.allowContributions } : {}),
+      ...(space.manifestRevision !== undefined ? { manifestRevision: space.manifestRevision } : {}),
+      ...(space.manifestHash !== undefined ? { manifestHash: space.manifestHash } : {}),
+      ...(space.maintainPrefixes !== undefined && space.maintainPrefixes.some(p => p !== '')
+        ? { maintainPrefixes: space.maintainPrefixes.filter(p => p !== '') }
+        : {}),
+    }
+  }
+
+  private async refreshCatalogFromServer(signal?: AbortSignal, options?: { soft?: boolean }): Promise<{ ok: boolean; authError?: number }> {
+    let res: Response
+    try {
+      res = await this.fetchWithAuth('/v1/knowledge/spaces', { method: 'GET' }, signal)
+    } catch (error) {
+      if (options?.soft === true) {
+        const status = (error as { status?: number }).status
+        if (status === 401 || status === 403) return { ok: false, authError: status }
+        return { ok: false }
+      }
+      throw error
+    }
+    if (!res.ok) {
+      await this.cancelBody(res)
+      if (res.status === 401 || res.status === 403) {
+        if (options?.soft === true) return { ok: false, authError: res.status }
+        const err = new Error(`refresh spaces failed (${res.status})`) as Error & { status?: number }
+        err.status = res.status
+        throw err
+      }
+      if (options?.soft === true) return { ok: false }
+      throw new Error(`refresh spaces failed (${res.status})`)
+    }
+    let data: { spaces?: ServerSpaceSummaryResponse[]; creationPolicy?: KnowledgeCreationPolicy }
+    try {
+      data = await readJsonCapped<{ spaces?: ServerSpaceSummaryResponse[]; creationPolicy?: KnowledgeCreationPolicy }>(
+        res,
+        MANIFEST_MAX_BYTES,
+        'knowledge spaces',
+      )
+    } catch (error) {
+      if (options?.soft === true) return { ok: false }
+      throw error
+    }
+    if (data === null || typeof data !== 'object' || !Array.isArray(data.spaces)) {
+      if (options?.soft === true) return { ok: false }
+      throw new Error('invalid knowledge spaces payload')
+    }
+    if (this.disposed || signal?.aborted === true) return { ok: false }
+    const disk = this.readDesiredCatalogFromDisk()
+    const mapped = data.spaces.map(space => this.toDesiredSpaceSummary(space))
+    for (const space of mapped) {
+      if (this.subscriptionOverrides.get(space.id) === space.subscribed) {
+        this.subscriptionOverrides.delete(space.id)
+      }
+    }
+    this.serverCatalogOverlay = {
+      baseDesiredHash: disk.hash,
+      spaces: mapped,
+      ...(data.creationPolicy !== undefined
+        ? { creationPolicy: data.creationPolicy }
+        : disk.creationPolicy !== undefined
+          ? { creationPolicy: disk.creationPolicy }
+          : {}),
+    }
+    this.refreshSpacesFromDesired()
+    return { ok: true }
   }
 
   private spaceLedgerPath(spaceId: string): string {
@@ -1237,7 +1384,7 @@ export class KnowledgeSyncEngine {
   }
 
   private refreshSpacesFromDesired(): DesiredSpaceSummary[] {
-    const desired = this.readDesiredSpaces()
+    const { spaces: desired, creationPolicy } = this.readDesiredCatalog()
     const ledger = this.readLedgerSync()
     const prevById = new Map(this.snapshot.spaces.map(s => [s.id, s]))
     const nextSpaces: KnowledgeSpaceState[] = desired.map((space) => {
@@ -1248,6 +1395,7 @@ export class KnowledgeSyncEngine {
         id: space.id,
         slug: space.slug,
         name: space.name,
+        ...(space.description !== undefined && space.description !== '' ? { description: space.description } : {}),
         ...(space.spaceType !== undefined ? { spaceType: space.spaceType } : {}),
         ...(space.isManager !== undefined ? { isManager: space.isManager } : {}),
         permission: space.permission,
@@ -1267,7 +1415,13 @@ export class KnowledgeSyncEngine {
         ...(prev?.lockedFilesCount !== undefined ? { lockedFilesCount: prev.lockedFilesCount } : {}),
       }
     })
-    this.snapshot = { ...this.snapshot, spaces: nextSpaces }
+    const nextSnapshot: KnowledgeSnapshot = { ...this.snapshot, spaces: nextSpaces }
+    if (creationPolicy !== undefined) {
+      nextSnapshot.creationPolicy = creationPolicy
+    } else {
+      Reflect.deleteProperty(nextSnapshot, 'creationPolicy')
+    }
+    this.snapshot = nextSnapshot
     this.emit()
     return desired
   }
@@ -1800,12 +1954,13 @@ export class KnowledgeSyncEngine {
     return true
   }
 
-  async syncNow(options?: { forceManifest?: boolean }): Promise<KnowledgeSnapshot> {
+  async syncNow(options?: { forceManifest?: boolean; skipCatalogRefresh?: boolean }): Promise<KnowledgeSnapshot> {
     if (this.config.onDemandOnly === true) {
       this.refreshSpacesFromDesired()
       return this.snapshot
     }
     const forceManifest = options?.forceManifest === true
+    const skipCatalogRefresh = options?.skipCatalogRefresh === true
     if (forceManifest) this.resetLockedRetry()
     if (this.syncRunning) {
       this.pendingForceManifest = this.pendingForceManifest || forceManifest
@@ -1822,7 +1977,7 @@ export class KnowledgeSyncEngine {
       await this.pendingSyncPromise
       return this.snapshot
     }
-    const run = this.syncChain.then(() => this.performSync({ forceManifest }))
+    const run = this.syncChain.then(() => this.performSync({ forceManifest, skipCatalogRefresh }))
     this.syncChain = run.catch(() => undefined)
     await run
     return this.snapshot
@@ -2033,23 +2188,38 @@ export class KnowledgeSyncEngine {
     }
   }
 
-  private async performSync(options?: { forceManifest?: boolean }): Promise<void> {
+  private async performSync(options?: { forceManifest?: boolean; skipCatalogRefresh?: boolean }): Promise<void> {
     if (this.disposed) return
     const forceManifest = options?.forceManifest === true
+    const skipCatalogRefresh = options?.skipCatalogRefresh === true
     const abort = new AbortController()
     this.activeAbort = abort
     this.syncRunning = true
     this.snapshot = { ...this.snapshot, syncing: true }
-    const desired = this.refreshSpacesFromDesired()
-    const ledger = this.readLedgerSync(true)
-    const authorizedIds = new Set(desired.filter(s => SAFE_SPACE_ID_RE.test(s.id) && isValidSlug(s.slug)).map(s => s.id))
-    const activeIds = new Set(desired.filter(s => SAFE_SPACE_ID_RE.test(s.id) && isValidSlug(s.slug) && (s.syncPolicy === 'auto' || s.subscribed)).map(s => s.id))
     let sawAuthError = false
     let sawLockedSpace = false
     const lockedTargetShas = new Set<string>()
     const reprotectShas = new Set<string>()
 
     try {
+      const overlayStaleVsDisk = this.serverCatalogOverlay !== undefined
+        && this.readDesiredCatalogFromDisk().hash !== this.serverCatalogOverlay.baseDesiredHash
+      const shouldRefreshCatalog = this.config.onDemandOnly !== true
+        && !skipCatalogRefresh
+        && (forceManifest || overlayStaleVsDisk)
+      if (shouldRefreshCatalog) {
+        const catalogRefresh = await this.refreshCatalogFromServer(abort.signal, { soft: true })
+        if (this.disposed || abort.signal.aborted) return
+        if (catalogRefresh.authError !== undefined) {
+          sawAuthError = true
+          this.snapshot = { ...this.snapshot, authError: `HTTP ${catalogRefresh.authError}` }
+        }
+      }
+      const desired = this.refreshSpacesFromDesired()
+      const ledger = this.readLedgerSync(true)
+      const authorizedIds = new Set(desired.filter(s => SAFE_SPACE_ID_RE.test(s.id) && isValidSlug(s.slug)).map(s => s.id))
+      const activeIds = new Set(desired.filter(s => SAFE_SPACE_ID_RE.test(s.id) && isValidSlug(s.slug) && (s.syncPolicy === 'auto' || s.subscribed)).map(s => s.id))
+
       // 1. Remove revoked or unsubscribed spaces first; keep ledger entry if directory removal failed.
       for (const [spaceId, entry] of Object.entries(ledger.spaces)) {
         if (activeIds.has(spaceId)) continue
@@ -3873,5 +4043,170 @@ export class KnowledgeSyncEngine {
     await this.cancelBody(res)
     await this.syncNow({ forceManifest: true })
     return { ok: true }
+  }
+
+  async getOrgPicker(signal?: AbortSignal): Promise<KnowledgeOrgPickerData> {
+    const res = await this.fetchWithAuth('/v1/knowledge/org-picker', { method: 'GET' }, signal)
+    if (!res.ok) throw new Error(await extractErrorMessage(res, 'load organization targets failed'))
+    const data = await readJsonCapped<Partial<KnowledgeOrgPickerData>>(res, JSON_META_MAX_BYTES, 'org picker')
+    return {
+      departments: Array.isArray(data.departments) ? data.departments : [],
+      users: Array.isArray(data.users) ? data.users : [],
+      crossDeptAllowed: data.crossDeptAllowed === true,
+      ...(typeof data.selfUserId === 'string' && data.selfUserId !== '' ? { selfUserId: data.selfUserId } : {}),
+    }
+  }
+
+  async createSpace(
+    payload: CreateKnowledgeSpaceInput,
+    signal?: AbortSignal,
+  ): Promise<{ space: KnowledgeSpaceState; snapshot: KnowledgeSnapshot }> {
+    const res = await this.fetchWithAuth(
+      '/v1/knowledge/spaces',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          name: payload.name,
+          slug: payload.slug,
+          spaceType: 'project',
+          ...(payload.description !== undefined ? { description: payload.description } : {}),
+          ...(payload.syncPolicy !== undefined ? { syncPolicy: payload.syncPolicy } : {}),
+          ...(payload.allowContributions !== undefined ? { allowContributions: payload.allowContributions } : {}),
+          ...(payload.initialMembers !== undefined ? { initialMembers: payload.initialMembers } : {}),
+        }),
+      },
+      signal,
+    )
+    if (!res.ok) throw new Error(await extractErrorMessage(res, 'create space failed'))
+    const data = await readJsonCapped<{ space: ServerSpaceSummaryResponse; creationPolicy?: KnowledgeCreationPolicy }>(
+      res,
+      JSON_META_MAX_BYTES,
+      'create space',
+    )
+    const refreshed = await this.refreshCatalogFromServer(signal, { soft: true })
+    if (!refreshed.ok) {
+      const disk = this.readDesiredCatalogFromDisk()
+      const current = this.readDesiredCatalog()
+      const nextSpace = this.toDesiredSpaceSummary(data.space)
+      const nextList = [...current.spaces.filter(s => s.id !== nextSpace.id), nextSpace]
+      this.serverCatalogOverlay = {
+        baseDesiredHash: disk.hash,
+        spaces: nextList,
+        ...(data.creationPolicy !== undefined
+          ? { creationPolicy: data.creationPolicy }
+          : current.creationPolicy !== undefined
+            ? { creationPolicy: current.creationPolicy }
+            : {}),
+      }
+      this.refreshSpacesFromDesired()
+    }
+    const snapshot = await this.syncNow({ forceManifest: true, skipCatalogRefresh: true })
+    const resolvedSpace = snapshot.spaces.find(s => s.id === data.space.id) ?? {
+      id: data.space.id,
+      slug: data.space.slug,
+      name: data.space.name,
+      ...(data.space.description !== undefined ? { description: data.space.description } : {}),
+      spaceType: data.space.spaceType ?? 'project',
+      isManager: true,
+      permission: data.space.permission,
+      syncPolicy: data.space.effectiveSyncMode ?? data.space.syncPolicy,
+      subscribed: data.space.subscribed,
+      ...(data.space.allowContributions !== undefined ? { allowContributions: data.space.allowContributions } : {}),
+      status: 'idle' as const,
+      fileCount: 0,
+      totalBytes: 0,
+      syncedFiles: 0,
+    }
+    return { space: resolvedSpace, snapshot }
+  }
+
+  async updateSpace(
+    spaceId: string,
+    patch: UpdateKnowledgeSpaceInput,
+    signal?: AbortSignal,
+  ): Promise<{ space: KnowledgeSpaceState; snapshot: KnowledgeSnapshot }> {
+    const res = await this.fetchWithAuth(
+      `/v1/knowledge/spaces/${encodeURIComponent(spaceId)}`,
+      {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(patch),
+      },
+      signal,
+    )
+    if (!res.ok) throw new Error(await extractErrorMessage(res, 'update space failed'))
+    const data = await readJsonCapped<{ space?: ServerSpaceSummaryResponse }>(res, JSON_META_MAX_BYTES, 'update space')
+    const refreshed = await this.refreshCatalogFromServer(signal, { soft: true })
+    if (!refreshed.ok && data.space !== undefined) {
+      const disk = this.readDesiredCatalogFromDisk()
+      const current = this.readDesiredCatalog()
+      const nextSpace = this.toDesiredSpaceSummary(data.space)
+      this.serverCatalogOverlay = {
+        baseDesiredHash: disk.hash,
+        spaces: current.spaces.map(s => (s.id === spaceId ? nextSpace : s)),
+        ...(current.creationPolicy !== undefined ? { creationPolicy: current.creationPolicy } : {}),
+      }
+      this.refreshSpacesFromDesired()
+    }
+    const snapshot = await this.syncNow({ forceManifest: true, skipCatalogRefresh: refreshed.ok || data.space !== undefined })
+    const resolvedSpace = snapshot.spaces.find(s => s.id === spaceId)
+    if (resolvedSpace === undefined) throw new Error('knowledge space not found after update')
+    return { space: resolvedSpace, snapshot }
+  }
+
+  async archiveSpace(spaceId: string, signal?: AbortSignal): Promise<{ ok: boolean; snapshot: KnowledgeSnapshot }> {
+    const res = await this.fetchWithAuth(
+      `/v1/knowledge/spaces/${encodeURIComponent(spaceId)}/archive`,
+      { method: 'POST' },
+      signal,
+    )
+    if (!res.ok) throw new Error(await extractErrorMessage(res, 'archive space failed'))
+    const data = await readJsonCapped<{ ok?: boolean; creationPolicy?: KnowledgeCreationPolicy }>(
+      res,
+      JSON_META_MAX_BYTES,
+      'archive space',
+    )
+    const refreshed = await this.refreshCatalogFromServer(signal, { soft: true })
+    if (!refreshed.ok) {
+      const disk = this.readDesiredCatalogFromDisk()
+      const current = this.readDesiredCatalog()
+      this.serverCatalogOverlay = {
+        baseDesiredHash: disk.hash,
+        spaces: current.spaces.filter(s => s.id !== spaceId),
+        ...(data.creationPolicy !== undefined
+          ? { creationPolicy: data.creationPolicy }
+          : current.creationPolicy !== undefined
+            ? { creationPolicy: current.creationPolicy }
+            : {}),
+      }
+      this.refreshSpacesFromDesired()
+    }
+    const snapshot = await this.syncNow({ forceManifest: true, skipCatalogRefresh: true })
+    return { ok: true, snapshot }
+  }
+
+  async updateSpaceMembers(
+    spaceId: string,
+    members: KnowledgeSpaceMemberWriteItem[],
+    signal?: AbortSignal,
+  ): Promise<KnowledgeSpaceMemberItem[]> {
+    const res = await this.fetchWithAuth(
+      `/v1/knowledge/spaces/${encodeURIComponent(spaceId)}/members`,
+      {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ members }),
+      },
+      signal,
+    )
+    if (!res.ok) throw new Error(await extractErrorMessage(res, 'update space members failed'))
+    const data = await readJsonCapped<{ members?: KnowledgeSpaceMemberItem[] }>(
+      res,
+      JSON_META_MAX_BYTES,
+      'update space members',
+    )
+    await this.syncNow({ forceManifest: true })
+    return data.members ?? []
   }
 }

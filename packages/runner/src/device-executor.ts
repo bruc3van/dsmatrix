@@ -62,6 +62,7 @@ import {
 } from '@dsmatrix/runtime-reconciler'
 import { buildEffectiveDlpRules, compileDlpEngine } from '@dsmatrix/security-policy/dlp'
 import { cleanupRunDirectory, type SpawnSpec } from './executor.ts'
+import { rebaseDesiredStateServerOrigin } from './server-origin-rebase.ts'
 import { createLeaseMonitor, isTerminalLeaseError } from './lease-guard.ts'
 import type { HostRunCompletePayload, HostRunDispatchRequest } from './user-control-bridge.ts'
 
@@ -635,7 +636,7 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
   if (!validated.ok) {
     return failEarly('invalid_desired_state', `invalid verified desired state: ${validated.reason}`)
   }
-  const desiredState = validated.value
+  const desiredState = rebaseDesiredStateServerOrigin(validated.value, baseUrl)
 
   // Prefer routing any session continuation (preset-backed OR live/headless) through the running
   // Host's SessionController so session locks, original header.cwd, and presets are preserved.

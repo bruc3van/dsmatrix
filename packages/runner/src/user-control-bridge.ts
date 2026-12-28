@@ -38,6 +38,9 @@ export interface UserControlBridgeBackend {
   getStatus(): Promise<unknown>
   getSkills(): Promise<unknown>
   setSkillSubscription(skillId: string, installed: boolean): Promise<unknown>
+  listSkillSubmissions?: () => Promise<unknown>
+  submitSkill?: (payload: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }) => Promise<unknown>
+  withdrawSkillSubmission?: (id: string) => Promise<unknown>
   getMcps(): Promise<unknown>
   setMcpSubscription(mcpId: string, installed: boolean): Promise<unknown>
   getPlugins(): Promise<unknown>
@@ -177,7 +180,7 @@ function readRawBody(req: IncomingMessage, maxBytes = 8 * 1024 * 1024): Promise<
   })
 }
 
-function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+function readJson(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Record<string, unknown>> {
   return new Promise((resolveBody, rejectBody) => {
     const chunks: Buffer[] = []
     let total = 0
@@ -185,7 +188,7 @@ function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
     req.on('data', (chunk: Buffer) => {
       if (tooLarge) return
       total += chunk.byteLength
-      if (total > MAX_BODY_BYTES) {
+      if (total > maxBytes) {
         tooLarge = true
         req.pause()
         rejectBody(Object.assign(new Error('payload_too_large'), { status: 413 }))
@@ -391,6 +394,45 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
         const body = await readJson(req)
         const installed = body['installed'] === true
         sendJson(res, 200, await options.backend.setSkillSubscription(safeDecodeParam(skillMatch[1] ?? ''), installed))
+        return
+      }
+      if (method === 'GET' && path === '/skills/submissions') {
+        if (options.backend.listSkillSubmissions === undefined) {
+          sendJson(res, 200, { submissions: [] })
+          return
+        }
+        sendJson(res, 200, await options.backend.listSkillSubmissions())
+        return
+      }
+      if (method === 'POST' && path === '/skills/submissions') {
+        if (options.backend.submitSkill === undefined) {
+          sendJson(res, 501, { ok: false, error: 'not_supported' })
+          return
+        }
+        const body = await readJson(req, 3_000_000)
+        const rawFiles = body['files']
+        const files: Record<string, string> = {}
+        if (rawFiles !== null && typeof rawFiles === 'object' && !Array.isArray(rawFiles)) {
+          for (const [k, v] of Object.entries(rawFiles as Record<string, unknown>)) {
+            if (typeof v === 'string') files[k] = v
+          }
+        }
+        sendJson(res, 201, await options.backend.submitSkill({
+          skillId: String(body['skillId'] ?? ''),
+          title: String(body['title'] ?? ''),
+          ...(typeof body['description'] === 'string' ? { description: body['description'] } : {}),
+          files,
+          ...(typeof body['note'] === 'string' ? { note: body['note'] } : {}),
+        }))
+        return
+      }
+      const skillSubDeleteMatch = /^\/skills\/submissions\/([^/]+)$/u.exec(path)
+      if (method === 'DELETE' && skillSubDeleteMatch !== null) {
+        if (options.backend.withdrawSkillSubmission === undefined) {
+          sendJson(res, 501, { ok: false, error: 'not_supported' })
+          return
+        }
+        sendJson(res, 200, await options.backend.withdrawSkillSubmission(safeDecodeParam(skillSubDeleteMatch[1] ?? '')))
         return
       }
       if (method === 'GET' && path === '/mcps') {

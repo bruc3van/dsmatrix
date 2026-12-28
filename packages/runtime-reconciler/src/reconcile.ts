@@ -1500,7 +1500,11 @@ function reconcileKnowledge(
   if (state.knowledge !== undefined) {
     ledger.knowledge = true
     if (existsSync(marker)) rmSync(marker, { force: true })
-    const payload = JSON.stringify({ version: 1, spaces: state.knowledge.spaces }, null, 2) + '\n'
+    const payload = JSON.stringify({
+      version: 1,
+      spaces: state.knowledge.spaces,
+      ...(state.knowledge.creationPolicy !== undefined ? { creationPolicy: state.knowledge.creationPolicy } : {}),
+    }, null, 2) + '\n'
     if (writeAtomic(desiredPath, payload)) result.changed = true
   } else {
     Reflect.deleteProperty(ledger, 'knowledge')

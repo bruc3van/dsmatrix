@@ -230,6 +230,9 @@ export interface RemoteWorkbenchApi {
   getStatus(signal?: AbortSignal): Promise<RemoteWorkbenchResult<ConnectionStatus>>
   getSkills(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; skills?: CompanySkillItem[]; error?: string }>>
   setSkillSubscription(skillId: string, installed: boolean, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ saved: boolean; skills?: CompanySkillItem[]; synced?: boolean; error?: string }>>
+  listSkillSubmissions?(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; submissions?: CompanySkillSubmissionItem[]; error?: string }>>
+  submitSkill?(payload: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; submissions?: CompanySkillSubmissionItem[]; error?: string }>>
+  withdrawSkillSubmission?(id: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; submissions?: CompanySkillSubmissionItem[]; error?: string }>>
   getMcps(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; mcps?: CompanyMcpItem[]; error?: string }>>
   setMcpSubscription(mcpId: string, installed: boolean, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ saved: boolean; mcps?: CompanyMcpItem[]; synced?: boolean; error?: string }>>
   getPlugins(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; plugins?: CompanyPluginItemView[]; error?: string }>>
@@ -335,10 +338,60 @@ export interface UpdateState {
 
 export type WorkbenchKnowledgeSpaceType = 'department' | 'project'
 
+export interface WorkbenchKnowledgeCreationPolicy {
+  enabled: boolean
+  allowedSpaceTypes: WorkbenchKnowledgeSpaceType[]
+  crossDeptAllowed: boolean
+  maxSpacesPerCreator: number
+  createdCount: number
+}
+
+export interface WorkbenchKnowledgeOrgPickerDepartment {
+  id: string
+  name: string
+  parentId: string | null
+}
+
+export interface WorkbenchKnowledgeOrgPickerUser {
+  id: string
+  name: string
+  email?: string
+  departmentId: string | null
+}
+
+export interface WorkbenchKnowledgeOrgPickerData {
+  departments: WorkbenchKnowledgeOrgPickerDepartment[]
+  users: WorkbenchKnowledgeOrgPickerUser[]
+  crossDeptAllowed: boolean
+  selfUserId?: string
+}
+
+export interface WorkbenchKnowledgeSpaceMemberWrite {
+  userId: string
+  permission: 'read' | 'maintain'
+}
+
+export interface WorkbenchCreateKnowledgeSpaceInput {
+  name: string
+  slug: string
+  description?: string
+  syncPolicy?: 'auto' | 'optional'
+  allowContributions?: boolean
+  initialMembers?: WorkbenchKnowledgeSpaceMemberWrite[]
+}
+
+export interface WorkbenchUpdateKnowledgeSpaceInput {
+  name?: string
+  description?: string | null
+  syncPolicy?: 'auto' | 'optional'
+  allowContributions?: boolean
+}
+
 export interface WorkbenchKnowledgeSpace {
   id: string
   slug: string
   name: string
+  description?: string
   spaceType?: WorkbenchKnowledgeSpaceType
   isManager?: boolean
   permission: 'read' | 'maintain'
@@ -381,6 +434,7 @@ export interface WorkbenchKnowledgeSpaceMember {
   departmentId: string | null
   departmentName?: string
   spacePermission: 'read' | 'maintain' | 'manage'
+  protectedOutOfScope?: boolean
 }
 
 export interface WorkbenchKnowledgeFolderPermission {
@@ -435,6 +489,7 @@ export interface WorkbenchKnowledgeSnapshot {
   syncing: boolean
   authError?: string
   spaces: WorkbenchKnowledgeSpace[]
+  creationPolicy?: WorkbenchKnowledgeCreationPolicy
   updatedAt: number
 }
 
@@ -458,6 +513,11 @@ export interface WorkbenchKnowledgeActions {
   previewSubmission?(submissionId: string): Promise<{ ok: boolean; preview?: WorkbenchKnowledgePreview; error?: string }>
   downloadSubmission?(submissionId: string): Promise<{ ok: boolean; file?: WorkbenchKnowledgeDownload; error?: string }>
   withdrawSubmission?(submissionId: string): Promise<{ ok: boolean; error?: string }>
+  getOrgPicker?(): Promise<{ ok: boolean; data?: WorkbenchKnowledgeOrgPickerData; error?: string }>
+  createSpace?(payload: WorkbenchCreateKnowledgeSpaceInput): Promise<{ ok: boolean; space?: WorkbenchKnowledgeSpace; error?: string }>
+  updateSpace?(spaceId: string, patch: WorkbenchUpdateKnowledgeSpaceInput): Promise<{ ok: boolean; space?: WorkbenchKnowledgeSpace; error?: string }>
+  archiveSpace?(spaceId: string): Promise<{ ok: boolean; error?: string }>
+  updateSpaceMembers?(spaceId: string, members: WorkbenchKnowledgeSpaceMemberWrite[]): Promise<{ ok: boolean; members?: WorkbenchKnowledgeSpaceMember[]; error?: string }>
 }
 
 export interface WorkbenchNavigatePayload {
@@ -650,7 +710,7 @@ export interface DesktopBridge {
     updateLocal(patch: Partial<LocalSecurityGuardrailsView>): Promise<
       ({ ok: true } & SecurityGuardStateView) | { ok: false; error?: string }
     >
-    clearLocalAudit(): Promise<{ ok: boolean; removed?: number; error?: string }>
+    clearLocalAudit?(): Promise<{ ok: boolean; removed?: number; error?: string }>
   }
   update: {
     getStatus(): Promise<UpdateState>
@@ -722,6 +782,11 @@ export interface CordisClientContext {
       previewSubmission?(submissionId: string, signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgePreview } | { ok: false; error: { message?: string; code?: string } }>
       downloadSubmission?(submissionId: string, signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgeDownload } | { ok: false; error: { message?: string; code?: string } }>
       withdrawSubmission?(submissionId: string, signal?: AbortSignal): Promise<{ ok: true; value: { ok: boolean } } | { ok: false; error: { message?: string; code?: string } }>
+      getOrgPicker?(signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgeOrgPickerData } | { ok: false; error: { message?: string; code?: string } }>
+      createSpace?(payload: WorkbenchCreateKnowledgeSpaceInput, signal?: AbortSignal): Promise<{ ok: true; value: { space: WorkbenchKnowledgeSpace; snapshot: WorkbenchKnowledgeSnapshot } } | { ok: false; error: { message?: string; code?: string } }>
+      updateSpace?(spaceId: string, patch: WorkbenchUpdateKnowledgeSpaceInput, signal?: AbortSignal): Promise<{ ok: true; value: { space: WorkbenchKnowledgeSpace; snapshot: WorkbenchKnowledgeSnapshot } } | { ok: false; error: { message?: string; code?: string } }>
+      archiveSpace?(spaceId: string, signal?: AbortSignal): Promise<{ ok: true; value: { ok: boolean; snapshot: WorkbenchKnowledgeSnapshot } } | { ok: false; error: { message?: string; code?: string } }>
+      updateSpaceMembers?(spaceId: string, members: WorkbenchKnowledgeSpaceMemberWrite[], signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgeSpaceMember[] } | { ok: false; error: { message?: string; code?: string } }>
     }
   }
   sessions?: {

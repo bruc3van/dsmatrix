@@ -88,6 +88,7 @@ declare namespace React {
     'aria-haspopup'?: boolean | 'true' | 'false' | 'menu' | 'listbox' | 'tree' | 'grid' | 'dialog'
     'aria-modal'?: boolean | 'true' | 'false'
     'aria-busy'?: boolean | 'true' | 'false'
+    'aria-disabled'?: boolean | 'true' | 'false'
     [dataAttr: `data-${string}`]: string | number | boolean | undefined
   }
   interface ButtonHTMLAttributes<T> extends HTMLAttributes<T> {
@@ -98,6 +99,7 @@ declare namespace React {
     type?: string
     value?: string
     placeholder?: string
+    maxLength?: number
     disabled?: boolean
     checked?: boolean
     multiple?: boolean
@@ -106,6 +108,8 @@ declare namespace React {
   interface TextareaHTMLAttributes<T> extends HTMLAttributes<T> {
     value?: string
     placeholder?: string
+    maxLength?: number
+    disabled?: boolean
     rows?: number
     onChange?: (event: ChangeEvent<T>) => void
   }

@@ -10,6 +10,7 @@ import { hostname as osHostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
   API,
+  canonicalJson,
   createDeviceProof,
   DEVICE_CODE_GRANT_TYPE,
   DEVICE_ID_HEADER,
@@ -18,8 +19,10 @@ import {
   PROTOCOL_HEADER,
   PROTOCOL_VERSION,
   validateDesiredState,
+  validateSkillFiles,
   verifyDocument,
   type ApprovalRequestRecord,
+  type ClientSkillSubmission,
   type ComputerNodeRecord,
   type CreateApprovalRequestInput,
   type CreateMemberRunRequest,
@@ -37,6 +40,7 @@ import {
   type SessionCatalogEntry,
   type SessionCatalogSyncRequest,
   type SignedDocument,
+  type SkillSubmissionListResponse,
   type TokenResponse,
   type UserPreferencesPayload,
   type UserPreferencesResponse,
@@ -518,7 +522,26 @@ export class UserSessionClient {
   }
 
   async fetchSkillBundle(sha256Hex: string): Promise<Record<string, string>> {
-    return this.requestJson<Record<string, string>>('GET', `${API.skillBundles}/${encodeURIComponent(sha256Hex)}`)
+    const digest = sha256Hex.trim().toLowerCase()
+    if (!/^[0-9a-f]{64}$/u.test(digest)) {
+      throw new Error(`Invalid skill bundle digest: ${sha256Hex}`)
+    }
+    const payload = await this.requestJson<unknown>('GET', `${API.skillBundles}/${encodeURIComponent(digest)}`)
+    const candidateFiles = payload !== null && typeof payload === 'object' && !Array.isArray(payload) && 'files' in payload
+      ? (payload as { files?: unknown }).files
+      : undefined
+    const filesField = candidateFiles !== null && typeof candidateFiles === 'object' && !Array.isArray(candidateFiles)
+      ? candidateFiles
+      : payload
+    const checked = validateSkillFiles(filesField, '$.files')
+    if (!checked.ok) {
+      throw new Error(`Invalid skill bundle ${digest}: ${checked.path} ${checked.reason}`)
+    }
+    const actual = createHash('sha256').update(canonicalJson(checked.value)).digest('hex')
+    if (actual !== digest) {
+      throw new Error(`Skill bundle digest mismatch for ${digest}: expected ${digest}, got ${actual}`)
+    }
+    return checked.value
   }
 
   getSkills(): Promise<unknown> {
@@ -527,6 +550,21 @@ export class UserSessionClient {
 
   setSkillSubscription(skillId: string, installed: boolean): Promise<unknown> {
     return this.requestJson('PUT', `${API.skills}/${encodeURIComponent(skillId)}/subscription`, { installed })
+  }
+
+  listSkillSubmissions(): Promise<SkillSubmissionListResponse> {
+    return this.requestJson<SkillSubmissionListResponse>('GET', API.skillSubmissions)
+  }
+
+  submitSkill(input: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }): Promise<{ submission: ClientSkillSubmission }> {
+    return this.requestJson<{ submission: ClientSkillSubmission }>('POST', API.skillSubmissions, input)
+  }
+
+  withdrawSkillSubmission(id: string): Promise<{ ok: boolean }> {
+    if (!/^[A-Za-z0-9_-]{1,64}$/u.test(id)) {
+      throw Object.assign(new Error('invalid_submission_id'), { status: 400 })
+    }
+    return this.requestJson<{ ok: boolean }>('DELETE', `${API.skillSubmissions}/${encodeURIComponent(id)}`)
   }
 
   getMcps(): Promise<unknown> {

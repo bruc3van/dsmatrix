@@ -11,10 +11,10 @@
 
 import { createHash, randomBytes, sign, verify, type KeyObject } from 'node:crypto'
 import type { DeviceKind } from './automation.ts'
-import type { EnterpriseBranding, KbSpaceType, PluginInstallPolicy } from './desired-state.ts'
+import type { DesiredKnowledgeCreationPolicy, EnterpriseBranding, KbPermission, KbSpaceType, KbSyncPolicy, PluginInstallPolicy } from './desired-state.ts'
 
-/** 2: device proofs cover the request body. 3: the client understands managed MCP entries. 4: enterprise branding. 5: model input modalities and reasoning efforts. 6: agent runtime policy. 7: mandatory client updates (updates.force and updates.minVersion). 8: plugin install policies (min/seed/manual) and /v1/plugins. 9: enterprise knowledge base sync config and /v1/knowledge/*. 10: content-addressed skill bundles via /v1/skills/bundles/:sha256. 11: enterprise security guardrails, tool capability policy, and mcpPolicy. 12: knowledge space types (department/project) and client space manager capability. 13: extended four-platform agentRuntime.packages (mac-x64, linux-x64). 14: headless runner telemetry, run-scoped credentials, and /v1/runner/* + /v1/artifacts/*. 15: device-code login, cross-surface user preferences (DesiredState.preferences + /v1/preferences), lightweight session catalog (/v1/sessions/index), personal schedule sync, and hosted web workspaces. 16: autonomous computer nodes, CUA approval mode (DesiredState.cua.mode), personal schedule policy (DesiredState.schedule), member remote runs, remote approvals, timed noVNC takeover, and enterprise IM webhooks. */
-export const PROTOCOL_VERSION = 16
+/** 2: device proofs cover the request body. 3: the client understands managed MCP entries. 4: enterprise branding. 5: model input modalities and reasoning efforts. 6: agent runtime policy. 7: mandatory client updates (updates.force and updates.minVersion). 8: plugin install policies (min/seed/manual) and /v1/plugins. 9: enterprise knowledge base sync config and /v1/knowledge/*. 10: content-addressed skill bundles via /v1/skills/bundles/:sha256. 11: enterprise security guardrails, tool capability policy, and mcpPolicy. 12: knowledge space types (department/project) and client space manager capability. 13: extended four-platform agentRuntime.packages (mac-x64, linux-x64). 14: headless runner telemetry, run-scoped credentials, and /v1/runner/* + /v1/artifacts/*. 15: device-code login, cross-surface user preferences (DesiredState.preferences + /v1/preferences), lightweight session catalog (/v1/sessions/index), personal schedule sync, and hosted web workspaces. 16: autonomous computer nodes, CUA approval mode (DesiredState.cua.mode), personal schedule policy (DesiredState.schedule), member remote runs, remote approvals, timed noVNC takeover, and enterprise IM webhooks. 17: client project knowledge space self-service (DesiredState.knowledge.creationPolicy, spaces[].description, /v1/knowledge/org-picker, space creation/members/settings/archive endpoints). */
+export const PROTOCOL_VERSION = 17
 
 export const API = {
   authorize: '/v1/auth/authorize',
@@ -56,6 +56,8 @@ export const API = {
   quotas: '/v1/quotas',
   /** Enterprise knowledge base spaces, manifests, and subscriptions. */
   knowledgeSpaces: '/v1/knowledge/spaces',
+  /** Enterprise knowledge base organization picker for authorized creators and space managers (protocol >= 17). */
+  knowledgeOrgPicker: '/v1/knowledge/org-picker',
   /** Enterprise knowledge base cross-space full-text search. */
   knowledgeSearch: '/v1/knowledge/search',
   /** Enterprise knowledge base content-addressed blob downloads. */
@@ -320,6 +322,53 @@ export interface KnowledgeSpaceSummary {
 
 export interface KnowledgeSpaceListResponse {
   spaces: KnowledgeSpaceSummary[]
+  creationPolicy?: DesiredKnowledgeCreationPolicy
+}
+
+export interface KnowledgeOrgPickerDepartment {
+  id: string
+  name: string
+  parentId: string | null
+}
+
+export interface KnowledgeOrgPickerUser {
+  id: string
+  name: string
+  email?: string
+  departmentId: string | null
+}
+
+export interface KnowledgeOrgPickerResponse {
+  departments: KnowledgeOrgPickerDepartment[]
+  users: KnowledgeOrgPickerUser[]
+  crossDeptAllowed: boolean
+  selfUserId?: string
+}
+
+export interface KnowledgeSpaceMemberWriteEntry {
+  userId: string
+  permission: KbPermission
+}
+
+export interface CreateKnowledgeSpaceRequest {
+  name: string
+  slug: string
+  description?: string
+  spaceType?: KbSpaceType
+  syncPolicy?: KbSyncPolicy
+  allowContributions?: boolean
+  initialMembers?: KnowledgeSpaceMemberWriteEntry[]
+}
+
+export interface UpdateKnowledgeSpaceRequest {
+  name?: string
+  description?: string | null
+  syncPolicy?: KbSyncPolicy
+  allowContributions?: boolean
+}
+
+export interface UpdateKnowledgeSpaceMembersRequest {
+  members: KnowledgeSpaceMemberWriteEntry[]
 }
 
 export interface KnowledgeManifestEntry {

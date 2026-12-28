@@ -17,9 +17,6 @@ import { OverviewTab } from './OverviewTab.tsx'
 import { isPluginActionRequired } from './PluginsTab.tsx'
 
 const NOOP_REFRESH_PLUGINS = async (): Promise<void> => {}
-const UNSUPPORTED_INSTALL_PLUGIN = async () => ({ installed: false, error: 'Unsupported' })
-const UNSUPPORTED_REMOVE_PLUGIN = async () => ({ removed: false, error: 'Unsupported' })
-const UNSUPPORTED_INSTALL_ALL_PLUGINS = async () => ({ attempted: 0, succeeded: 0, failed: 0, errors: [] as string[] })
 
 export interface WorkbenchPageProps {
   useWorkbench: UseWorkbenchHook
@@ -114,6 +111,7 @@ export function WorkbenchPage({
   const knowledgeSyncing = useWorkbench(s => s.knowledgeSyncing)
   const knowledgeAuthError = useWorkbench(s => s.knowledgeAuthError)
   const knowledgeSpaces = useWorkbench(s => s.knowledgeSpaces)
+  const knowledgeCreationPolicy = useWorkbench(s => s.knowledgeCreationPolicy)
 
   const chinese = isChinese()
   const [busyAction, setBusyAction] = useState<'sync' | 'use-personal' | 'sign-out' | 'sign-out-confirmed' | null>(null)
@@ -515,9 +513,9 @@ export function WorkbenchPage({
                 onRefreshPlugins={onLoadPlugins ?? NOOP_REFRESH_PLUGINS}
                 onToggleSkill={onToggleSkill}
                 onToggleMcp={onToggleMcp}
-                onInstallPlugin={onInstallPlugin ?? UNSUPPORTED_INSTALL_PLUGIN}
-                onRemovePlugin={onRemovePlugin ?? UNSUPPORTED_REMOVE_PLUGIN}
-                onInstallAllPlugins={onInstallAllPlugins ?? UNSUPPORTED_INSTALL_ALL_PLUGINS}
+                onInstallPlugin={onInstallPlugin}
+                onRemovePlugin={onRemovePlugin}
+                onInstallAllPlugins={onInstallAllPlugins}
                 onSubmitSkill={onSubmitSkill}
                 onWithdrawSkillSubmission={onWithdrawSkillSubmission}
                 onOpenSkillChat={onOpenSkillChat}
@@ -529,6 +527,7 @@ export function WorkbenchPage({
                 syncing={knowledgeSyncing}
                 authError={knowledgeAuthError}
                 spaces={knowledgeSpaces}
+                creationPolicy={knowledgeCreationPolicy}
                 actions={knowledgeActions}
                 onRefreshEnterprise={handleRefreshEnterprise}
                 t={t}

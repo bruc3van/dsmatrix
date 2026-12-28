@@ -696,6 +696,18 @@ if (existsSync(join(ROOT_DIR, 'node_modules', 'js-yaml', 'package.json'))) {
       assert.ok(orchCliSrc.includes(envName), `packages/orchestrator/src/cli.ts must read ${envName}`)
     }
     assert.equal(composeSrc.includes('DSMATRIX_DOCKER_NETWORK'), false, `${composeRel} must use DSMATRIX_EXEC_NETWORK instead of stale DSMATRIX_DOCKER_NETWORK`)
+    for (const role of ['server', 'postgres', 'orchestrator', 'runner']) {
+      assert.ok(
+        composeSrc.includes(`container_name: \${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-${role}`),
+        `${composeRel} must set standardized container_name for ${role}`,
+      )
+    }
+    if (composeRel === 'deploy/docker-compose.yml') {
+      assert.ok(
+        composeSrc.includes('container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-litellm'),
+        `${composeRel} must set standardized container_name for litellm`,
+      )
+    }
   }
   for (const envName of ['DSMATRIX_ORCHESTRATOR_HOST', 'DSMATRIX_ORCHESTRATOR_PORT']) {
     assert.ok(orchDockerfileSrc.includes(envName), `deploy/Dockerfile.orchestrator must declare ${envName}`)

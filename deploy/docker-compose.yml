@@ -10,6 +10,7 @@ name: dsmatrix
 
 services:
   server:
+    container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-server
     build:
       context: ..
       dockerfile: apps/server/Dockerfile
@@ -46,6 +47,7 @@ services:
       - dsmatrix-app-net
 
   postgres:
+    container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-postgres
     image: postgres:16-alpine
     restart: unless-stopped
     environment:
@@ -66,6 +68,7 @@ services:
   # Optional model gateway. Configure real provider keys in litellm.yaml;
   # the management server only ever sees the master key.
   litellm:
+    container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-litellm
     profiles: ["litellm"]
     image: ghcr.io/berriai/litellm:main-stable
     restart: unless-stopped
@@ -88,6 +91,7 @@ services:
 
   # Optional isolated headless execution runner. Cannot reach postgres or litellm directly.
   runner:
+    container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-runner
     profiles: ["runner"]
     build:
       context: ..
@@ -107,6 +111,7 @@ services:
   # Optional isolated container orchestrator for centralized managed Web workspaces.
   # Keeps /var/run/docker.sock strictly isolated from apps/server.
   orchestrator:
+    container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-orchestrator
     profiles: ["web"]
     build:
       context: ..

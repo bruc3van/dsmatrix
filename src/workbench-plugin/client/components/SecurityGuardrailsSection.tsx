@@ -160,8 +160,10 @@ export function SecurityGuardrailsSection({
     }
   }
 
+  const canClearAudit = typeof securityBridge.clearLocalAudit === 'function'
+
   const handleClearAudit = async (): Promise<void> => {
-    if (busyKey !== null) return
+    if (busyKey !== null || typeof securityBridge.clearLocalAudit !== 'function') return
     setBusyKey('clear-audit')
     setEventsNotice(null)
     try {
@@ -217,19 +219,21 @@ export function SecurityGuardrailsSection({
           >
             {t('wb.refresh')}
           </button>
-          <button
-            type="button"
-            className="dsh_wb_btn"
-            disabled={busyKey !== null}
-            onClick={() => { void handleClearAudit() }}
-          >
-            {busyKey === 'clear-audit' ? t('sec.clearingLocalAudit') : t('sec.clearLocalAudit')}
-          </button>
+          {canClearAudit && (
+            <button
+              type="button"
+              className="dsh_wb_btn"
+              disabled={busyKey !== null}
+              onClick={() => { void handleClearAudit() }}
+            >
+              {busyKey === 'clear-audit' ? t('sec.clearingLocalAudit') : t('sec.clearLocalAudit')}
+            </button>
+          )}
         </div>
       </div>
       <div className="dsh_wb_groupCard">
         <div className="dsh_wb_groupRow is-col">
-          {mode === 'enterprise' && (
+          {mode === 'enterprise' && canClearAudit && (
             <p className="dsh_wb_caption dsh_wb_captionFlat">{t('sec.clearLocalAuditEnterpriseNote')}</p>
           )}
           {eventsNotice !== null && (

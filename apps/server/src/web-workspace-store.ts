@@ -358,8 +358,13 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
     const existing = await getWorkspaceByUser(userId)
     if (existing !== undefined) return existing
     const id = newId('ws')
-    const safeTenant = tenantId.toLowerCase().replace(/[^a-z0-9._-]/gu, '-').slice(0, 32) || 'default'
-    const volumeRef = `dsm-ws-${safeTenant}-${id.toLowerCase().replace(/[^a-z0-9._-]/gu, '-')}`
+    const safeTenant = tenantId
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]/gu, '-')
+      .replace(/^[^a-z0-9]+/u, '')
+      .slice(0, 32) || 'default'
+    const shortId = id.replace(/^ws[_-]/iu, '').toLowerCase().replace(/[^a-z0-9._-]/gu, '-') || id.toLowerCase()
+    const volumeRef = `dsmatrix-workspace-${safeTenant}-${shortId}`
     const kind: WebWorkspaceKind = defaults.workspaceKind === 'virtual_desktop' ? 'virtual_desktop' : 'web'
     await db.run(
       `INSERT INTO web_workspaces (id, tenant_id, user_id, device_id, workspace_kind, vnc_internal_endpoint, status, volume_ref, disk_quota_bytes, memory_limit_bytes, internal_endpoint, last_active_at, started_at, stopped_at, updated_at)

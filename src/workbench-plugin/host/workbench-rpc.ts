@@ -11,8 +11,9 @@ import http from 'node:http'
 import https from 'node:https'
 import { mergeEnterpriseAndLocalSecurity, type DesiredSecurityPolicy } from '@dsmatrix/security-policy'
 import {
-  createWorkbenchRemoteContribution,
+  createWorkbenchRemoteDescriptors,
   WORKBENCH_NAMESPACE,
+  WORKBENCH_PACKAGE_NAME,
   WORKBENCH_SERVICE_KEY,
 } from '../shared/remote-contract.ts'
 import { readRecentLocalSecurityEvents } from './security/audit-log.ts'
@@ -31,7 +32,13 @@ interface TypertHostContextLike {
   get?(name: string): unknown
   reflect?: { provide(name: string, value: unknown): () => void }
   typert?: {
-    register(contribution: ReturnType<typeof createWorkbenchRemoteContribution>): () => void
+    register(contribution: {
+      package: string
+      face: 'host'
+      schemas: unknown[]
+      model: { services: unknown[]; events: unknown[]; objects: unknown[] }
+      invocations: ReturnType<typeof createWorkbenchRemoteDescriptors>
+    }): () => void
   }
   inject?(services: readonly string[], callback: (child: TypertHostContextLike) => void | (() => void)): unknown
   effect?(fn: () => void | (() => void | Promise<void>), label?: string): () => void
@@ -190,6 +197,30 @@ export function createWorkbenchRemoteService(config: WorkbenchRpcConfig) {
         return 'saved' in rec ? rec : { saved: true, skills: rec['skills'], synced: true }
       }
       return { saved: false, error: String((res.data as { error?: unknown })?.error ?? 'failed') }
+    },
+    async listSkillSubmissions(signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('GET', '/skills/submissions', undefined, signal)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        const rec = res.data as Record<string, unknown>
+        return 'ok' in rec ? rec : { ok: true, submissions: Array.isArray(rec['submissions']) ? rec['submissions'] : [] }
+      }
+      return { ok: false, submissions: [], error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
+    },
+    async submitSkill(payload: unknown, signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('POST', '/skills/submissions', payload, signal)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        const rec = res.data as Record<string, unknown>
+        return 'ok' in rec ? rec : { ok: true, submissions: Array.isArray(rec['submissions']) ? rec['submissions'] : [] }
+      }
+      return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'failed') }
+    },
+    async withdrawSkillSubmission(id: string, signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('DELETE', `/skills/submissions/${encodeURIComponent(id)}`, undefined, signal)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        const rec = res.data as Record<string, unknown>
+        return 'ok' in rec ? rec : { ok: true, submissions: Array.isArray(rec['submissions']) ? rec['submissions'] : [] }
+      }
+      return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'failed') }
     },
     async getMcps(signal?: AbortSignal): Promise<unknown> {
       const res = await callLocalControlBridge('GET', '/mcps', undefined, signal)
@@ -395,7 +426,13 @@ export function registerWorkbenchRemoteService(ctx: TypertHostContextLike, confi
     }
     const typert = safeGet<TypertHostContextLike['typert']>(targetCtx, 'typert')
     if (typert?.register !== undefined) {
-      disposers.push(typert.register(createWorkbenchRemoteContribution()))
+      disposers.push(typert.register({
+        package: WORKBENCH_PACKAGE_NAME,
+        face: 'host',
+        schemas: [],
+        model: { services: [], events: [], objects: [] },
+        invocations: createWorkbenchRemoteDescriptors(),
+      }))
     }
     return () => {
       for (const dispose of disposers.reverse()) dispose()

@@ -12,17 +12,21 @@ import {
   KNOWLEDGE_NAMESPACE, KNOWLEDGE_SERVICE_KEY,
   canMaintainKnowledgePath,
   normalizePosixPath,
+  type CreateKnowledgeSpaceInput,
   type KnowledgeAttachmentRef,
   type KnowledgeDocumentDownload,
   type KnowledgeDocumentItem,
   type KnowledgeDocumentPreview,
   type KnowledgeEntryItem,
   type KnowledgeFolderPermissionItem,
+  type KnowledgeOrgPickerData,
   type KnowledgeSnapshot,
   type KnowledgeSpaceMemberItem,
+  type KnowledgeSpaceMemberWriteItem,
   type KnowledgeSpaceState,
   type KnowledgeStagedSubmissionFile,
   type KnowledgeSubmissionView,
+  type UpdateKnowledgeSpaceInput,
 } from '../shared/types.ts'
 import type { KnowledgeAttachmentsStore } from './attachments.ts'
 import type { KnowledgeSyncEngine } from './sync.ts'
@@ -450,6 +454,26 @@ export function createKnowledgeRemoteService(
 
     async setFolderSharers(spaceId: string, pathPrefix: string, userIds: string[], signal?: AbortSignal): Promise<{ ok: boolean }> {
       return sync.setFolderSharers(spaceId, pathPrefix, userIds, signal)
+    },
+
+    async getOrgPicker(signal?: AbortSignal): Promise<KnowledgeOrgPickerData> {
+      return sync.getOrgPicker(signal)
+    },
+
+    async createSpace(payload: CreateKnowledgeSpaceInput, signal?: AbortSignal): Promise<{ space: KnowledgeSpaceState; snapshot: KnowledgeSnapshot }> {
+      return sync.createSpace(payload, signal)
+    },
+
+    async updateSpace(spaceId: string, patch: UpdateKnowledgeSpaceInput, signal?: AbortSignal): Promise<{ space: KnowledgeSpaceState; snapshot: KnowledgeSnapshot }> {
+      return sync.updateSpace(spaceId, patch, signal)
+    },
+
+    async archiveSpace(spaceId: string, signal?: AbortSignal): Promise<{ ok: boolean; snapshot: KnowledgeSnapshot }> {
+      return sync.archiveSpace(spaceId, signal)
+    },
+
+    async updateSpaceMembers(spaceId: string, members: KnowledgeSpaceMemberWriteItem[], signal?: AbortSignal): Promise<KnowledgeSpaceMemberItem[]> {
+      return sync.updateSpaceMembers(spaceId, members, signal)
     },
 
     dispose(): void {

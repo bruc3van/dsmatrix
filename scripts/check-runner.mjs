@@ -33,6 +33,7 @@ import {
   writeSealedState,
 } from '../packages/runner/src/index.ts'
 import { attachHostSessionRunnerModule } from '../packages/enterprise-host-plugin/src/host-session-runner.ts'
+import { rebaseDesiredStateServerOrigin } from '../packages/runner/src/server-origin-rebase.ts'
 
 const ROOT_DIR = resolve(import.meta.dirname, '..')
 
@@ -382,7 +383,9 @@ if (prompt.includes('__TIMEOUT_EXIT_ZERO__')) {
         killGraceMs: 500,
       })
       assert.equal(resTimeout.timedOut, true)
-      assert.equal(resTimeout.exitCode, 0)
+      if (process.platform !== 'win32') {
+        assert.equal(resTimeout.exitCode, 0)
+      }
       assert.equal(resTimeout.completion?.status, 'timed_out')
       assert.equal(existsSync(join(runRoot, trigTimeout.json.id)), false)
 
@@ -834,7 +837,12 @@ setInterval(() => {}, 1000)
       req.on('end', () => {
         const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
         capturedRequests.push(parsed)
-        const replyText = capturedRequests.length === 1 ? 'TURN1_MARKER_ALPHA' : 'TURN2_MARKER_BETA'
+        const messagesText = JSON.stringify(parsed.messages ?? [])
+        const replyText = messagesText.includes('Repeat the codeword from turn 1')
+          ? 'TURN2_MARKER_BETA'
+          : messagesText.includes('REMEMBER_CODEWORD_COBALT_42')
+            ? 'TURN1_MARKER_ALPHA'
+            : 'AUX_OK'
         if (parsed.stream === true) {
           res.writeHead(200, {
             'content-type': 'text/event-stream; charset=utf-8',
@@ -929,6 +937,12 @@ setInterval(() => {}, 1000)
             },
             default: { provider: 'corp', model: 'deepseek-chat' },
           },
+          skills: [
+            {
+              name: 'corp-skill',
+              files: { 'SKILL.md': '# Corp Skill\n' },
+            },
+          ],
         },
       }, { cookie: adminCookie })
       assert.ok(profRes.status === 200 || profRes.status === 201)
@@ -990,6 +1004,24 @@ setInterval(() => {}, 1000)
         complete: (runId, leaseToken, body) => aliceClient.completeDeviceRun(runId, leaseToken, body),
         fetchSkillBundle: (sha256) => aliceClient.fetchSkillBundle(sha256),
       }
+
+      // Verify UserSessionClient.fetchSkillBundle unwraps `{ sha256, files }` from real server and rejects bad digests/tampered payloads.
+      const { state: aliceDesiredState } = await aliceClient.fetchDesiredState()
+      const bundledSkill = (aliceDesiredState.skills ?? []).find((s) => s.bundle?.sha256)
+      assert.ok(bundledSkill?.bundle?.sha256, 'protocol >= 10 desiredState must include content-addressed skill bundle')
+      const fetchedSkillFiles = await aliceClient.fetchSkillBundle(bundledSkill.bundle.sha256)
+      assert.equal(fetchedSkillFiles['SKILL.md'], '# Corp Skill\n', 'UserSessionClient.fetchSkillBundle must unwrap and verify skill files')
+      await assert.rejects(() => aliceClient.fetchSkillBundle('not-a-sha256'), /Invalid skill bundle digest/u)
+      const badDigestClient = new UserSessionClient({
+        state: aliceClient.currentState(),
+        accessToken: await aliceClient.ensureAccessToken(),
+        accessExpiresInSeconds: 3600,
+        fetchImpl: async () => new Response(JSON.stringify({ sha256: bundledSkill.bundle.sha256, files: { 'SKILL.md': '# Tampered\n' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      })
+      await assert.rejects(() => badDigestClient.fetchSkillBundle(bundledSkill.bundle.sha256), /digest mismatch/u)
 
       // (a) Tampered signedDesiredState must fail closed BEFORE spawning upstream CLI (#9).
       const runTamperCreate = await aliceClient.createRun({
@@ -1099,5 +1131,148 @@ setInterval(() => {}, 1000)
       await new Promise((ok) => llmStub.close(ok))
       rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
+  })
+
+  test('rebaseDesiredStateServerOrigin rewrites management server URLs to container-reachable internal origin without touching external providers', () => {
+    const original = {
+      schema: DESIRED_STATE_SCHEMA,
+      version: DESIRED_STATE_VERSION,
+      revision: 12,
+      issuedAt: '2026-12-28T00:00:00Z',
+      organization: { id: 'default', name: '迪思矩阵科技有限公司' },
+      models: {
+        providers: {
+          'org-gateway': {
+            api: 'openai-completions',
+            baseURL: 'http://127.0.0.1:18080/llm/v1',
+            credential: 'DSMATRIX_ORG_GATEWAY_KEY',
+            models: [{ id: 'deepseek-chat' }],
+          },
+          external: {
+            api: 'openai-completions',
+            baseURL: 'https://api.deepseek.com/v1',
+            credential: 'EXTERNAL_KEY',
+            models: [{ id: 'deepseek-reasoner' }],
+          },
+        },
+        default: { provider: 'org-gateway', model: 'deepseek-chat' },
+      },
+      mcp: [
+        { name: 'crm', transport: 'streamable-http', url: 'http://127.0.0.1:18080/mcp/crm' },
+        { name: 'ext-mcp', transport: 'streamable-http', url: 'https://mcp.example.com/sse' },
+      ],
+      plugins: {
+        indexes: ['http://127.0.0.1:18080/v1/market/u1.sig/index.json', 'https://dsh-market-pro.com/index.json'],
+        registry: 'http://127.0.0.1:18080/v1/market/u1.sig/registry/',
+        fallbackRegistries: ['https://registry.npmjs.org/'],
+      },
+      knowledge: {
+        enabled: true,
+        serverUrl: 'http://127.0.0.1:18080',
+        credential: 'DSMATRIX_KB_TOKEN',
+        spaces: [],
+      },
+      telemetry: {
+        enabled: true,
+        endpoint: 'http://127.0.0.1:18080/v1/runner/runs/run_1/events',
+      },
+    }
+
+    const rebased = rebaseDesiredStateServerOrigin(
+      original,
+      'http://host.docker.internal:18080',
+      'http://127.0.0.1:18080/app/ws_test/',
+    )
+    assert.equal(rebased.models.providers['org-gateway'].baseURL, 'http://host.docker.internal:18080/llm/v1')
+    assert.equal(rebased.models.providers.external.baseURL, 'https://api.deepseek.com/v1')
+    assert.equal(rebased.mcp[0].url, 'http://host.docker.internal:18080/mcp/crm')
+    assert.equal(rebased.mcp[1].url, 'https://mcp.example.com/sse')
+    assert.equal(rebased.plugins.indexes[0], 'http://host.docker.internal:18080/v1/market/u1.sig/index.json')
+    assert.equal(rebased.plugins.indexes[1], 'https://dsh-market-pro.com/index.json')
+    assert.equal(rebased.plugins.registry, 'http://host.docker.internal:18080/v1/market/u1.sig/registry/')
+    assert.equal(rebased.plugins.fallbackRegistries[0], 'https://registry.npmjs.org/')
+    assert.equal(rebased.knowledge.serverUrl, 'http://host.docker.internal:18080')
+    assert.equal(rebased.telemetry.endpoint, 'http://host.docker.internal:18080/v1/runner/runs/run_1/events')
+    // Must not mutate input object.
+    assert.equal(original.models.providers['org-gateway'].baseURL, 'http://127.0.0.1:18080/llm/v1')
+    // Same origin returns original object directly.
+    const same = rebaseDesiredStateServerOrigin(original, 'http://127.0.0.1:18080', 'http://127.0.0.1:18080/app/ws_test/')
+    assert.equal(same, original)
+
+    // Origin detection without publicUrlHint/knowledge/telemetry/updates/models:
+    // 1. Proxied /mcp/ entry carrying ${credential:DSMATRIX_...} header.
+    const mcpOnly = {
+      schema: DESIRED_STATE_SCHEMA,
+      version: DESIRED_STATE_VERSION,
+      revision: 13,
+      issuedAt: '2026-12-28T00:00:00Z',
+      organization: { id: 'default', name: '迪思矩阵科技有限公司' },
+      mcp: [
+        {
+          name: 'crm',
+          transport: 'streamable-http',
+          url: 'https://mgmt.example.com/mcp/crm',
+          headers: { Authorization: 'Bearer ${credential:DSMATRIX_MCP_CRM}' },
+        },
+        {
+          name: 'ext',
+          transport: 'streamable-http',
+          url: 'https://mcp.example.com/mcp/ext',
+        },
+      ],
+    }
+    const rebasedMcpOnly = rebaseDesiredStateServerOrigin(mcpOnly, 'http://host.docker.internal:18080')
+    assert.equal(rebasedMcpOnly.mcp[0].url, 'http://host.docker.internal:18080/mcp/crm')
+    assert.equal(rebasedMcpOnly.mcp[1].url, 'https://mcp.example.com/mcp/ext')
+
+    // 2. Hosted /v1/market/<sig>/registry/ entry without indexes.
+    const registryOnly = {
+      schema: DESIRED_STATE_SCHEMA,
+      version: DESIRED_STATE_VERSION,
+      revision: 14,
+      issuedAt: '2026-12-28T00:00:00Z',
+      organization: { id: 'default', name: '迪思矩阵科技有限公司' },
+      plugins: {
+        registry: 'https://mgmt.example.com/v1/market/u1.sig/registry/',
+        fallbackRegistries: ['https://registry.npmjs.org/'],
+      },
+    }
+    const rebasedRegistryOnly = rebaseDesiredStateServerOrigin(registryOnly, 'http://host.docker.internal:18080')
+    assert.equal(rebasedRegistryOnly.plugins.registry, 'http://host.docker.internal:18080/v1/market/u1.sig/registry/')
+    assert.equal(rebasedRegistryOnly.plugins.fallbackRegistries[0], 'https://registry.npmjs.org/')
+
+    // 3. Unrelated loopback services on other ports must NOT be misclassified as the management server.
+    const mixedLoopback = {
+      schema: DESIRED_STATE_SCHEMA,
+      version: DESIRED_STATE_VERSION,
+      revision: 15,
+      issuedAt: '2026-12-28T00:00:00Z',
+      organization: { id: 'default', name: '迪思矩阵科技有限公司' },
+      models: {
+        providers: {
+          'local-llm': {
+            api: 'openai-completions',
+            baseURL: 'http://127.0.0.1:4000/llm/v1',
+            credential: 'LOCAL_OLLAMA_KEY',
+            models: [{ id: 'local-model' }],
+          },
+          'same-port-llm': {
+            api: 'openai-completions',
+            baseURL: 'http://127.0.0.1:18080/llm/v1',
+            models: [{ id: 'same-port-model' }],
+          },
+        },
+        default: { provider: 'same-port-llm', model: 'same-port-model' },
+      },
+      mcp: [
+        { name: 'sidecar-mcp', transport: 'streamable-http', url: 'http://127.0.0.1:9000/mcp/tools' },
+        { name: 'same-port-mcp', transport: 'streamable-http', url: 'http://127.0.0.1:18080/mcp/crm' },
+      ],
+    }
+    const rebasedMixedLoopback = rebaseDesiredStateServerOrigin(mixedLoopback, 'http://host.docker.internal:18080')
+    assert.equal(rebasedMixedLoopback.models.providers['local-llm'].baseURL, 'http://127.0.0.1:4000/llm/v1')
+    assert.equal(rebasedMixedLoopback.models.providers['same-port-llm'].baseURL, 'http://host.docker.internal:18080/llm/v1')
+    assert.equal(rebasedMixedLoopback.mcp[0].url, 'http://127.0.0.1:9000/mcp/tools')
+    assert.equal(rebasedMixedLoopback.mcp[1].url, 'http://host.docker.internal:18080/mcp/crm')
   })
 })

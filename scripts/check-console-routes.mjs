@@ -170,7 +170,7 @@ describe('console full-route browser smoke (24 page modules)', () => {
          ) VALUES
            ($1, $2, $3, $4, 'virtual_desktop', 'http://127.0.0.1:6080', 'running', $5, 5368709120, 2147483648, 'http://127.0.0.1:18080', $6, $6, NULL, $6),
            ($7, $2, $8, $9, 'virtual_desktop', 'http://127.0.0.1:6081', 'running', $10, 5368709120, 2147483648, 'http://127.0.0.1:18081', $6, $6, NULL, $6)`,
-        ['ws-demo-01', 'dsmatrix-demo', memberId, 'dev-vd-demo-01', 'dsm-ws-demo-01', nowMs - 60_000, 'ws-svc-vd-01', svcId, 'dev-svc-vd-01', 'dsm-ws-svc-vd-01'],
+        ['ws-demo-01', 'dsmatrix-demo', memberId, 'dev-vd-demo-01', 'dsmatrix-workspace-demo-01', nowMs - 60_000, 'ws-svc-vd-01', svcId, 'dev-svc-vd-01', 'dsmatrix-workspace-svc-vd-01'],
       )
       const humanRunId = 'run-human-demo-01'
       await db.run(

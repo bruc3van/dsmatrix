@@ -273,6 +273,7 @@ export interface ManagedKnowledgeSpace {
   id: string
   slug: string
   name: string
+  description?: string
   permission: KbPermission
   syncPolicy: KbSyncPolicy
   subscribed: boolean
@@ -284,12 +285,21 @@ export interface ManagedKnowledgeSpace {
   maintainPrefixes?: string[]
 }
 
+export interface DesiredKnowledgeCreationPolicy {
+  enabled: boolean
+  allowedSpaceTypes: KbSpaceType[]
+  crossDeptAllowed: boolean
+  maxSpacesPerCreator: number
+  createdCount: number
+}
+
 export interface DesiredKnowledgeConfig {
   serverUrl: string
   credential: string
   spaces: ManagedKnowledgeSpace[]
   maxFileBytes?: number
   maxLocalBytes?: number
+  creationPolicy?: DesiredKnowledgeCreationPolicy
 }
 
 export interface AgentRuntimePolicy {
@@ -877,9 +887,30 @@ function parseSecurity(value: unknown, path: string): DesiredSecurityPolicy {
   return out
 }
 
+function parseKnowledgeCreationPolicy(value: unknown, path: string): DesiredKnowledgeCreationPolicy {
+  const raw = record(value, path)
+  onlyKeys(raw, path, ['enabled', 'allowedSpaceTypes', 'crossDeptAllowed', 'maxSpacesPerCreator', 'createdCount'])
+  const enabled = boolean(raw['enabled'], path + '.enabled')
+  const rawTypes = array(raw['allowedSpaceTypes'], path + '.allowedSpaceTypes', 10)
+  const allowedSpaceTypes: KbSpaceType[] = []
+  for (let i = 0; i < rawTypes.length; i += 1) {
+    const item = string(rawTypes[i], `${path}.allowedSpaceTypes[${String(i)}]`)
+    if (!(KB_SPACE_TYPES as readonly string[]).includes(item)) {
+      fail(`${path}.allowedSpaceTypes[${String(i)}]`, 'must be one of ' + KB_SPACE_TYPES.join(', '))
+    }
+    if (!allowedSpaceTypes.includes(item as KbSpaceType)) {
+      allowedSpaceTypes.push(item as KbSpaceType)
+    }
+  }
+  const crossDeptAllowed = boolean(raw['crossDeptAllowed'], path + '.crossDeptAllowed')
+  const maxSpacesPerCreator = integer(raw['maxSpacesPerCreator'], path + '.maxSpacesPerCreator', 0, 200)
+  const createdCount = integer(raw['createdCount'], path + '.createdCount', 0, Number.MAX_SAFE_INTEGER)
+  return { enabled, allowedSpaceTypes, crossDeptAllowed, maxSpacesPerCreator, createdCount }
+}
+
 function parseKnowledge(value: unknown, path: string): DesiredKnowledgeConfig {
   const raw = record(value, path)
-  onlyKeys(raw, path, ['serverUrl', 'credential', 'spaces', 'maxFileBytes', 'maxLocalBytes'])
+  onlyKeys(raw, path, ['serverUrl', 'credential', 'spaces', 'maxFileBytes', 'maxLocalBytes', 'creationPolicy'])
   const serverUrl = httpUrl(raw['serverUrl'], path + '.serverUrl')
   const credential = string(raw['credential'], path + '.credential', { pattern: CREDENTIAL_NAME })
   const ids = new Set<string>()
@@ -887,7 +918,7 @@ function parseKnowledge(value: unknown, path: string): DesiredKnowledgeConfig {
   const spaces = array(raw['spaces'], path + '.spaces', 200).map((item, index) => {
     const at = path + '.spaces[' + String(index) + ']'
     const space = record(item, at)
-    onlyKeys(space, at, ['id', 'slug', 'name', 'permission', 'syncPolicy', 'subscribed', 'spaceType', 'isManager', 'allowContributions', 'manifestRevision', 'manifestHash', 'maintainPrefixes'])
+    onlyKeys(space, at, ['id', 'slug', 'name', 'description', 'permission', 'syncPolicy', 'subscribed', 'spaceType', 'isManager', 'allowContributions', 'manifestRevision', 'manifestHash', 'maintainPrefixes'])
     const id = string(space['id'], at + '.id', { pattern: KB_SPACE_ID })
     if (ids.has(id)) fail(at + '.id', 'is a duplicate')
     ids.add(id)
@@ -895,6 +926,7 @@ function parseKnowledge(value: unknown, path: string): DesiredKnowledgeConfig {
     if (slugs.has(slug)) fail(at + '.slug', 'is a duplicate')
     slugs.add(slug)
     const name = string(space['name'], at + '.name', { max: 120 })
+    const description = optionalString(space['description'], at + '.description', { max: 500 })
     const permission = string(space['permission'], at + '.permission')
     if (!(KB_PERMISSIONS as readonly string[]).includes(permission)) {
       fail(at + '.permission', 'must be one of ' + KB_PERMISSIONS.join(', '))
@@ -908,6 +940,7 @@ function parseKnowledge(value: unknown, path: string): DesiredKnowledgeConfig {
       id,
       slug,
       name,
+      ...(description !== undefined ? { description } : {}),
       permission: permission as KbPermission,
       syncPolicy: syncPolicy as KbSyncPolicy,
       subscribed,
@@ -942,6 +975,9 @@ function parseKnowledge(value: unknown, path: string): DesiredKnowledgeConfig {
   }
   if (raw['maxLocalBytes'] !== undefined) {
     out.maxLocalBytes = integer(raw['maxLocalBytes'], path + '.maxLocalBytes', 1, 107_374_182_400)
+  }
+  if (raw['creationPolicy'] !== undefined) {
+    out.creationPolicy = parseKnowledgeCreationPolicy(raw['creationPolicy'], path + '.creationPolicy')
   }
   return out
 }

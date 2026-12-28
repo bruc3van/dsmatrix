@@ -1523,6 +1523,248 @@ try {
   assert.ok(managerKbJson.includes('dsh_wb_tooltipAnchor') && managerKbJson.includes('dsh_wb_kb_treeAction has-count'), 'workbench directory tree renders folder sharers shortcut wrapped in Tooltip with count')
   assert.ok(managerKbJson.includes('"wb.kb.sharersCount:1"'), 'workbench current-folder toolbar renders folder sharers button with count')
 
+  // Verify Protocol v17 self-service entry visibility: empty state create button, project manager shows Members + Settings, department manager shows Settings only.
+  const slugMod = await import(pathToFileURL(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'shared', 'kb-slug.ts')).href)
+  assert.equal(slugMod.suggestKnowledgeSpaceSlug('客户交付方案'), 'customer-jf-solution')
+  assert.equal(slugMod.suggestKnowledgeSpaceSlug('objects'), 'objects-space')
+  assert.equal(slugMod.suggestKnowledgeSpaceSlug('Demo', ['demo']), 'demo-2')
+
+  const selfServiceActions = {
+    ...mainProps.knowledgeActions,
+    getOrgPicker: async () => ({ ok: true, data: { departments: [], users: [], crossDeptAllowed: false } }),
+    createSpace: async () => ({ ok: true }),
+    updateSpace: async () => ({ ok: true }),
+    archiveSpace: async () => ({ ok: true }),
+    updateSpaceMembers: async () => ({ ok: true, members: [] }),
+  }
+  const emptyCanCreateJson = JSON.stringify(renderDeep(kbTabMod.KnowledgeTab({
+    available: true,
+    syncing: false,
+    authError: null,
+    spaces: [],
+    creationPolicy: { enabled: true, allowedSpaceTypes: ['project'], crossDeptAllowed: false, maxSpacesPerCreator: 5, createdCount: 0 },
+    actions: selfServiceActions,
+    t: (k) => k,
+  })))
+  assert.ok(emptyCanCreateJson.includes('"wb.kb.createSpace"'), 'empty KnowledgeTab shows create project space button when creationPolicy.enabled is true')
+  const emptyCannotCreateJson = JSON.stringify(renderDeep(kbTabMod.KnowledgeTab({
+    available: true,
+    syncing: false,
+    authError: null,
+    spaces: [],
+    creationPolicy: { enabled: false, allowedSpaceTypes: ['project'], crossDeptAllowed: false, maxSpacesPerCreator: 5, createdCount: 0 },
+    actions: selfServiceActions,
+    t: (k) => k,
+  })))
+  assert.equal(emptyCannotCreateJson.includes('"wb.kb.createSpace"'), false, 'empty KnowledgeTab hides create button when creationPolicy.enabled is false')
+
+  const projMgrToolbarJson = JSON.stringify(renderDeep(kbTabMod.KnowledgeTab({
+    available: true,
+    syncing: false,
+    authError: null,
+    spaces: [{
+      id: 'kbs_proj', slug: 'proj-x', name: 'Project X', spaceType: 'project', isManager: true,
+      permission: 'maintain', syncPolicy: 'auto', subscribed: true, status: 'synced',
+      fileCount: 0, totalBytes: 0, syncedFiles: 0,
+    }],
+    creationPolicy: { enabled: true, allowedSpaceTypes: ['project'], crossDeptAllowed: false, maxSpacesPerCreator: 5, createdCount: 1 },
+    actions: selfServiceActions,
+    t: (k) => k,
+  })))
+  assert.ok(projMgrToolbarJson.includes('"wb.kb.spaceMembers"') && projMgrToolbarJson.includes('"wb.kb.spaceSettings"'), 'project space manager sees Members and Settings buttons')
+
+  const deptMgrToolbarJson = JSON.stringify(renderDeep(kbTabMod.KnowledgeTab({
+    available: true,
+    syncing: false,
+    authError: null,
+    spaces: [{
+      id: 'kbs_dept', slug: 'dept-x', name: 'Dept X', spaceType: 'department', isManager: true,
+      permission: 'maintain', syncPolicy: 'auto', subscribed: true, status: 'synced',
+      fileCount: 0, totalBytes: 0, syncedFiles: 0,
+    }],
+    creationPolicy: { enabled: false, allowedSpaceTypes: ['project'], crossDeptAllowed: false, maxSpacesPerCreator: 5, createdCount: 0 },
+    actions: selfServiceActions,
+    t: (k) => k,
+  })))
+  assert.equal(deptMgrToolbarJson.includes('"wb.kb.spaceMembers"'), false, 'department space manager must not see client Members button')
+  assert.ok(deptMgrToolbarJson.includes('"wb.kb.spaceSettings"'), 'department space manager still sees Space Settings button')
+
+  // Verify Hook invocation order stays identical when KnowledgeTab switches from available=false to available=true (Issue 1 regression).
+  globalThis.__kbStateIdx = 0
+  let hooksCountUnavailable = 0
+  try {
+    kbTabMod.KnowledgeTab({
+      available: false,
+      syncing: false,
+      authError: null,
+      spaces: [],
+      creationPolicy: { enabled: true, allowedSpaceTypes: ['project'], crossDeptAllowed: false, maxSpacesPerCreator: 5, createdCount: 0 },
+      actions: selfServiceActions,
+      t: (k) => k,
+    })
+    hooksCountUnavailable = globalThis.__kbStateIdx
+  } finally {
+    delete globalThis.__kbStateIdx
+  }
+  globalThis.__kbStateIdx = 0
+  let hooksCountAvailable = 0
+  try {
+    kbTabMod.KnowledgeTab({
+      available: true,
+      syncing: false,
+      authError: null,
+      spaces: [],
+      creationPolicy: { enabled: true, allowedSpaceTypes: ['project'], crossDeptAllowed: false, maxSpacesPerCreator: 5, createdCount: 0 },
+      actions: selfServiceActions,
+      t: (k) => k,
+    })
+    hooksCountAvailable = globalThis.__kbStateIdx
+  } finally {
+    delete globalThis.__kbStateIdx
+  }
+  assert.equal(hooksCountUnavailable, hooksCountAvailable, 'KnowledgeTab useState count must stay identical across available=false -> true')
+
+  // Also test real KnowledgeTab + KnowledgeSpaceModals with deterministic Hook call-sequence tracker (catches useCallback/useMemo/useEffect ordering drift across available=false -> true).
+  const kbHooksSeqOut = join(tempDir, 'kb-tab-hooks-seq.mjs')
+  await build({
+    entryPoints: [join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'KnowledgeTab.tsx')],
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    jsx: 'automatic',
+    plugins: [{
+      name: 'seq-track-react-kb',
+      setup(pluginBuild) {
+        pluginBuild.onResolve({ filter: /^(?:react(?:-dom|\/jsx-runtime)?)$/ }, args => ({ path: args.path, namespace: 'seq-react-kb' }))
+        pluginBuild.onLoad({ filter: /.*/, namespace: 'seq-react-kb' }, args => ({
+          contents: args.path === 'react/jsx-runtime'
+            ? 'export const jsx = (type, props) => ({ type, props }); export const jsxs = (type, props) => ({ type, props }); export const Fragment = Symbol("Fragment");'
+            : args.path === 'react-dom'
+              ? 'export const createPortal = (node) => node;'
+              : `
+              const rec = (k) => { if (globalThis.__kbHookLog) globalThis.__kbHookLog.push(k); };
+              export const useEffect = () => { rec('useEffect'); };
+              export const useRef = (v) => { rec('useRef'); return { current: v }; };
+              export const useMemo = (fn) => { rec('useMemo'); return fn(); };
+              export const useCallback = (fn) => { rec('useCallback'); return fn; };
+              export const useState = (v) => {
+                rec('useState');
+                const idx = globalThis.__kbStateIdx++;
+                const preset = globalThis.__kbStatePresets;
+                const val = preset && idx in preset ? preset[idx] : (typeof v === 'function' ? v() : v);
+                return [val, () => {}];
+              };
+            `,
+          loader: 'js',
+        }))
+      },
+    }],
+    outfile: kbHooksSeqOut,
+    logLevel: 'silent',
+  })
+  const kbHooksSeqMod = await import(pathToFileURL(kbHooksSeqOut).href)
+  const captureHookSequence = (available) => {
+    globalThis.__kbHookLog = []
+    globalThis.__kbStateIdx = 0
+    try {
+      kbHooksSeqMod.KnowledgeTab({
+        available,
+        syncing: false,
+        authError: null,
+        spaces: [],
+        creationPolicy: { enabled: true, allowedSpaceTypes: ['project'], crossDeptAllowed: false, maxSpacesPerCreator: 5, createdCount: 0 },
+        actions: selfServiceActions,
+        t: (k) => k,
+      })
+      return [...globalThis.__kbHookLog]
+    } finally {
+      delete globalThis.__kbHookLog
+      delete globalThis.__kbStateIdx
+    }
+  }
+  assert.deepEqual(
+    captureHookSequence(false),
+    captureHookSequence(true),
+    'KnowledgeTab full Hook sequence (useState/useRef/useMemo/useCallback/useEffect) must match across available=false and available=true',
+  )
+
+  // Verify KnowledgeSpaceModals keeps Save disabled when members are not loaded (Issue 2) and guards backdrop click via onPointerDown (Issue 7).
+  const kbModalsOut = join(tempDir, 'kb-space-modals.mjs')
+  await build({
+    entryPoints: [join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'KnowledgeSpaceModals.tsx')],
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    jsx: 'automatic',
+    plugins: [{
+      name: 'stub-react-kb-modals',
+      setup(pluginBuild) {
+        pluginBuild.onResolve({ filter: /^(?:react(?:-dom|\/jsx-runtime)?)$/ }, args => ({ path: args.path, namespace: 'stub-react-kb-modals' }))
+        pluginBuild.onLoad({ filter: /.*/, namespace: 'stub-react-kb-modals' }, args => ({
+          contents: args.path === 'react/jsx-runtime'
+            ? 'export const jsx = (type, props) => ({ type, props }); export const jsxs = (type, props) => ({ type, props }); export const Fragment = Symbol("Fragment");'
+            : args.path === 'react-dom'
+              ? 'export const createPortal = (node) => node;'
+              : `
+              export const useEffect = () => {};
+              export const useRef = (v) => ({ current: v });
+              export const useMemo = (fn) => fn();
+              export const useCallback = (fn) => fn;
+              export const useState = (v) => {
+                const idx = globalThis.__kbStateIdx++;
+                const preset = globalThis.__kbStatePresets;
+                const val = preset && idx in preset ? preset[idx] : (typeof v === 'function' ? v() : v);
+                return [val, () => {}];
+              };
+            `,
+          loader: 'js',
+        }))
+      },
+    }],
+    outfile: kbModalsOut,
+    logLevel: 'silent',
+  })
+  const kbModalsMod = await import(pathToFileURL(kbModalsOut).href)
+  const findButtons = (node, out = []) => {
+    if (node === null || node === undefined || typeof node !== 'object') return out
+    if (Array.isArray(node)) {
+      for (const item of node) findButtons(item, out)
+      return out
+    }
+    if (node.type === 'button') out.push(node)
+    if (node.props?.children !== undefined) findButtons(node.props.children, out)
+    return out
+  }
+  globalThis.__kbStateIdx = 0
+  let membersModalTree
+  try {
+    membersModalTree = kbModalsMod.KnowledgeSpaceModals({
+      modal: {
+        kind: 'members',
+        space: {
+          id: 'kbs_proj', slug: 'proj-x', name: 'Project X', spaceType: 'project', isManager: true,
+          permission: 'maintain', syncPolicy: 'auto', subscribed: true, status: 'synced',
+          fileCount: 0, totalBytes: 0, syncedFiles: 0,
+        },
+      },
+      spaces: [],
+      actions: selfServiceActions,
+      t: (k) => k,
+      onClose: () => {},
+      onOpenArchive: () => {},
+      onCreated: () => {},
+      onUpdated: () => {},
+      onArchived: () => {},
+      onMembersSaved: () => {},
+    })
+  } finally {
+    delete globalThis.__kbStateIdx
+  }
+  assert.equal(typeof membersModalTree?.props?.onPointerDown, 'function', 'KnowledgeSpaceModals backdrop must attach onPointerDown drag-out guard')
+  const saveButtons = findButtons(membersModalTree).filter(btn => btn.props?.children === 'wb.kb.save')
+  assert.equal(saveButtons.length, 1)
+  assert.equal(saveButtons[0].props.disabled, true, 'KnowledgeSpaceModals Save button must be disabled before members are successfully loaded')
+
   // Verify authError renders localized wb.kb.authError copy and docsError includes retry button
   globalThis.__kbStateIdx = 0
   globalThis.__kbStatePresets = { 3: 'wb.kb.connectionError' }
@@ -2146,18 +2388,66 @@ try {
     assert.equal(webClientJson.includes('wb.overview.usePersonal'), false, 'webManaged workspace must hide switch-to-personal button')
     assert.equal(webClientJson.includes('wb.overview.signOut'), false, 'webManaged workspace must hide sign-out danger card')
     assert.ok(webClientJson.includes('wb.account.webManagedNote'), 'webManaged workspace must display managed notice')
-    console.log('✓ Phase 2 non-Electron Web workbench remote mount, webManaged lockouts, and cross-device session catalog verified')
+
+    // Verify web_cli hides sign-out danger card without showing webManagedNote, and SecurityGuardrails hides clearLocalAudit on Web.
+    const webManagedStatus = webProps.hooks.workbench.getSnapshot().status
+    webProps.hooks.workbench.patch({
+      status: {
+        ...webManagedStatus,
+        runtimeEnvironment: 'web_cli',
+        enterprise: { ...webManagedStatus.enterprise, webManaged: false },
+      },
+      activeTab: 'client',
+      settingsSection: 'account',
+    })
+    const webCliAccountJson = JSON.stringify(renderDeep(webMain.component({ ...webProps, useWorkbench: useWebWorkbench, t: (k) => k })))
+    assert.equal(webCliAccountJson.includes('wb.overview.signOut'), false, 'web_cli runtime must hide desktop sign-out danger card')
+    assert.equal(webCliAccountJson.includes('wb.account.webManagedNote'), false, 'web_cli runtime must not display webManagedNote')
+
+    webProps.hooks.workbench.patch({ activeTab: 'client', settingsSection: 'security' })
+    const webSecurityJson = JSON.stringify(renderDeep(webMain.component({ ...webProps, useWorkbench: useWebWorkbench, t: (k) => k })))
+    assert.equal(webSecurityJson.includes('sec.clearLocalAudit'), false, 'web runtime must hide unsupported clearLocalAudit button and desktop note')
+
+    // Verify web runtime hides non-functional plugin install/batch-install buttons even when a policy plugin is unsatisfied.
+    webProps.hooks.workbench.patch({
+      activeTab: 'capabilities',
+      capabilitiesSubTab: 'all',
+      pluginsLoaded: true,
+      plugins: [{
+        name: '@acme/required-web',
+        title: 'Acme Required',
+        version: '1.0.0',
+        spec: '@acme/required-web@1.0.0',
+        distribution: 'exact',
+        sourceType: 'npm',
+        installed: false,
+        active: false,
+        satisfied: false,
+        actionRequired: true,
+        canUninstall: false,
+      }],
+    })
+    const webCapAllJson = JSON.stringify(renderDeep(webMain.component({ ...webProps, useWorkbench: useWebWorkbench, t: (k) => k })))
+    assert.equal(webCapAllJson.includes('wb.plugins.installAllBtn'), false, 'web CapabilitiesTab must hide unsupported batch install button')
+    assert.equal(webCapAllJson.includes('wb.plugins.installBtn'), false, 'web CapabilitiesTab must hide unsupported plugin install button')
+    webProps.hooks.workbench.patch({ activeTab: 'plugins' })
+    const webPluginsJson = JSON.stringify(renderDeep(webMain.component({ ...webProps, useWorkbench: useWebWorkbench, t: (k) => k })))
+    assert.equal(webPluginsJson.includes('wb.plugins.installAllBtn'), false, 'web PluginsTab must hide unsupported batch install button')
+    assert.equal(webPluginsJson.includes('wb.plugins.installBtn'), false, 'web PluginsTab must hide unsupported plugin install button')
+    console.log('✓ Phase 2 non-Electron Web workbench remote mount, webManaged/web_cli lockouts, read-only plugins/security, and cross-device session catalog verified')
   }
 
-  // Phase 2: Validate workbench Typert descriptors & RPC invocation against real compiled upstream TypertRegistry + GatewayClient + local HTTP control bridge (zero mocks).
+  // Phase 2: Validate workbench Typert descriptors & RPC invocation against real compiled upstream TypertRegistry + TypertGatewayService + GatewayClient + local HTTP control bridge (zero mocks).
   {
     const { createServer } = await import('node:http')
     const { Context: CordisContext } = await import(pathToFileURL(join(APP_DIR, 'upstream', 'deepseek-harness', 'vendor', 'cordis', 'lib', 'index.js')).href)
     const { TypertRegistry } = await import(pathToFileURL(join(APP_DIR, 'upstream', 'deepseek-harness', 'packages', 'typert', 'registry', 'lib', 'index.js')).href)
+    const TypertGatewayMod = await import(pathToFileURL(join(APP_DIR, 'upstream', 'deepseek-harness', 'packages', 'api', 'gateway', 'lib', 'index.js')).href)
+    const TypertGatewayService = TypertGatewayMod.default ?? TypertGatewayMod.TypertGatewayService
     const TypertRegistryClient = await import(pathToFileURL(join(APP_DIR, 'upstream', 'deepseek-harness', 'packages', 'typert', 'registry', 'lib', 'client.node.js')).href)
     const GatewayClient = await import(pathToFileURL(join(APP_DIR, 'upstream', 'deepseek-harness', 'packages', 'api', 'gateway', 'lib', 'client.node.js')).href)
     const { createWorkbenchRemoteContribution } = await import(pathToFileURL(join(APP_DIR, 'src', 'workbench-plugin', 'shared', 'remote-contract.ts')).href)
-    const { createWorkbenchRemoteService, registerWorkbenchRemoteService } = await import(pathToFileURL(join(APP_DIR, 'src', 'workbench-plugin', 'host', 'workbench-rpc.ts')).href)
+    const { createWorkbenchRemoteService } = await import(pathToFileURL(join(APP_DIR, 'src', 'workbench-plugin', 'host', 'workbench-rpc.ts')).href)
 
     const bridgeToken = 'wb-rpc-real-bridge-token-0123456789'
     const bridgeHits = []
@@ -2170,6 +2460,18 @@ try {
       res.writeHead(200, { 'content-type': 'application/json' })
       if (req.url === '/status') {
         res.end(JSON.stringify({ mode: 'enterprise', runtimeEnvironment: 'web_managed', enterprise: { mode: 'server', webManaged: true, organization: '迪思矩阵科技有限公司' } }))
+        return
+      }
+      if (req.url === '/skills/submissions' && req.method === 'GET') {
+        res.end(JSON.stringify({ submissions: [{ id: 'sub-1', skillId: 'demo-skill', title: 'Demo Skill', status: 'pending', createdAt: new Date().toISOString() }] }))
+        return
+      }
+      if (req.url === '/skills/submissions' && req.method === 'POST') {
+        res.end(JSON.stringify({ submissions: [{ id: 'sub-1', skillId: 'demo-skill', title: 'Demo Skill', status: 'pending', createdAt: new Date().toISOString() }, { id: 'sub-2', skillId: 'new-skill', title: 'New Skill', status: 'pending', createdAt: new Date().toISOString() }] }))
+        return
+      }
+      if (req.url === '/skills/submissions/sub-2' && req.method === 'DELETE') {
+        res.end(JSON.stringify({ submissions: [{ id: 'sub-1', skillId: 'demo-skill', title: 'Demo Skill', status: 'pending', createdAt: new Date().toISOString() }] }))
         return
       }
       if (req.url === '/sessions/index') {
@@ -2207,16 +2509,39 @@ try {
       assert.equal(hostService.typertRemote?.serviceKey, 'dsmatrixWorkbench')
       assert.equal(hostService.typertRemote?.namespace, 'workbench')
 
+      let intercepted
       const hostCtx = new CordisContext()
+      hostCtx.provide('remoteAccess', { decide: () => ({ kind: 'allow' }) })
+      hostCtx.provide('connection', {
+        rpc: {
+          intercept: (_base, claims, handler) => {
+            intercepted = { claims, handler }
+            return () => {}
+          },
+        },
+      })
+      // Mount the built host bundle BEFORE TypertRegistry to verify deferred ctx.inject(['typert']) registration.
+      let wbHostFiber = hostCtx.plugin(hostModule, rpcConfig)
       hostCtx.plugin(TypertRegistry)
-      registerWorkbenchRemoteService(hostCtx, rpcConfig)
-      await new Promise((r) => setTimeout(r, 40))
+      hostCtx.plugin(TypertGatewayService)
+      await new Promise((r) => setTimeout(r, 60))
 
       const contrib = createWorkbenchRemoteContribution()
       for (const phase3Method of ['listComputerNodes', 'listRuns', 'getRunDetail', 'createRun', 'cancelRun', 'listApprovals', 'decideApproval', 'getApprovalScreenshot', 'requestVncTicket', 'requestArtifactDownloadTicket']) {
         assert.ok(contrib.descriptors.some((d) => d.method === phase3Method), `remote-contract must declare ${phase3Method}`)
       }
-      const descByEndpoint = new Map(contrib.descriptors.map((d) => [`${d.namespace}/${d.method}`, d]))
+      const hostTypert = hostCtx.get('typert')
+      assert.ok(hostTypert?.getPackage('@dsmatrix/workbench-plugin', 'host') !== undefined, 'host TypertRegistry must register @dsmatrix/workbench-plugin#host')
+      assert.ok(hostCtx.get('dsmatrixWorkbench') !== undefined, 'host Cordis context must provide dsmatrixWorkbench service')
+      assert.equal(hostTypert.local.list().length, contrib.descriptors.length, 'all workbench descriptors must be registered in host TypertRegistry.local')
+      assert.ok(intercepted !== undefined, 'host TypertGatewayService must intercept connection.rpc')
+      for (const desc of contrib.descriptors) {
+        const endpoint = `${desc.namespace}/${desc.method}`
+        assert.ok(hostTypert.local.get(endpoint) !== undefined, `host TypertRegistry.local missing ${endpoint}`)
+        assert.equal(intercepted.claims(endpoint), true, `host TypertGatewayService must claim ${endpoint}`)
+      }
+
+      const ownerPeer = { principal: { kind: 'owner' }, interactions: 'answer', signal: new AbortController().signal }
       const clientCtx = new CordisContext()
       clientCtx.plugin(TypertRegistryClient)
       clientCtx.provide('connection', {
@@ -2228,18 +2553,14 @@ try {
         openWebSocket: () => { throw new Error('unused') },
         rpc: {
           call: async (_base, endpoint, payload, signal) => {
-            const desc = descByEndpoint.get(endpoint)
-            assert.ok(desc !== undefined, `missing descriptor for ${endpoint}`)
-            const args = (desc.parameters ?? []).map((p) => payload?.args?.[p.name])
-            if (desc.cancellation !== undefined) args.push(signal)
-            const method = endpoint.split('/')[1]
-            return { ok: true, value: await hostService[method](...args) }
+            assert.equal(intercepted.claims(endpoint), true, `host gateway must claim ${endpoint}`)
+            return intercepted.handler(endpoint, payload, signal, ownerPeer)
           },
           open: () => { throw new Error('unused') },
         },
       })
       clientCtx.plugin(GatewayClient)
-      await new Promise((r) => setTimeout(r, 40))
+      await new Promise((r) => setTimeout(r, 60))
 
       const remote = clientCtx.get('remote')
       assert.ok(remote !== undefined && typeof remote.$mount === 'function', 'real GatewayClient must provide remote.$mount')
@@ -2264,8 +2585,39 @@ try {
         assert.equal(approvalsRes.ok, true)
         assert.equal(approvalsRes.value.approvals[0]?.kind, 'desktop_takeover')
         assert.deepEqual(bridgeHits, ['GET /status', 'GET /sessions/index', 'GET /preferences', 'GET /computer-nodes', 'GET /approvals?status=pending'])
+        const runsRes = await remote.workbench.listRuns(undefined)
+        assert.equal(runsRes.ok, true)
+        assert.deepEqual(runsRes.value.runs, [])
+        const securityRes = await remote.workbench.getSecurityState()
+        assert.equal(securityRes.ok, true)
+        assert.equal(securityRes.value.enterprise, true)
+        const listSubRes = await remote.workbench.listSkillSubmissions()
+        assert.equal(listSubRes.ok, true)
+        assert.equal(listSubRes.value.submissions[0]?.id, 'sub-1')
+        const submitSubRes = await remote.workbench.submitSkill({ skillId: 'new-skill', title: 'New Skill', files: { 'SKILL.md': '# New Skill' } })
+        assert.equal(submitSubRes.ok, true)
+        assert.equal(submitSubRes.value.submissions.length, 2)
+        const withdrawSubRes = await remote.workbench.withdrawSkillSubmission('sub-2')
+        assert.equal(withdrawSubRes.ok, true)
+        assert.equal(withdrawSubRes.value.submissions.length, 1)
+
+        // Verify clean host disposal withdraws descriptors & service, and remount re-registers cleanly.
+        await wbHostFiber.dispose()
+        wbHostFiber = undefined
+        await new Promise((r) => setTimeout(r, 40))
+        assert.equal(hostTypert.local.list().length, 0, 'host disposal must withdraw workbench endpoints')
+        assert.equal(hostTypert.getPackage('@dsmatrix/workbench-plugin', 'host'), undefined, 'host disposal must withdraw @dsmatrix/workbench-plugin#host package record')
+        assert.equal(hostCtx.get('dsmatrixWorkbench'), undefined, 'host disposal must withdraw dsmatrixWorkbench service')
+
+        wbHostFiber = hostCtx.plugin(hostModule, rpcConfig)
+        await new Promise((r) => setTimeout(r, 60))
+        assert.equal(hostTypert.local.list().length, contrib.descriptors.length, 'host remount must re-register all workbench endpoints')
+        const statusAfterRemount = await remote.workbench.getStatus()
+        assert.equal(statusAfterRemount.ok, true)
+        assert.equal(statusAfterRemount.value.runtimeEnvironment, 'web_managed')
       } finally {
-        unmount()
+        await unmount()
+        await wbHostFiber?.dispose()
       }
       await clientCtx.stop?.()
       await hostCtx.stop?.()

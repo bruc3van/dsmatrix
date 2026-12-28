@@ -22,6 +22,8 @@ import {
   WORKSPACE_ID_RE,
   buildAllowlistedEnvList,
   computeSpecHash,
+  defaultWorkspaceVolumeRef,
+  stripWorkspaceIdPrefix,
   waitForEndpointReady,
 } from './driver-common.ts'
 import type {
@@ -76,10 +78,18 @@ function toDns1123Name(prefix: string, raw: string): string {
 }
 
 export function k8sPodNameFor(workspaceId: string): string {
+  return toDns1123Name('dsmatrix-workspace-', stripWorkspaceIdPrefix(workspaceId))
+}
+
+function legacyK8sPodNameFor(workspaceId: string): string {
   return toDns1123Name('dsm-ws-', workspaceId)
 }
 
 export function k8sPvcNameFor(volumeRef: string): string {
+  if (volumeRef.startsWith('dsmatrix-workspace-')) {
+    return toDns1123Name('dsmatrix-workspace-pvc-', volumeRef.slice('dsmatrix-workspace-'.length))
+  }
+  // Keep legacy PVC name mapping intact for existing `dsm-ws-*` volume references.
   return toDns1123Name('dsm-pvc-', volumeRef)
 }
 
@@ -459,12 +469,19 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
         throw new Error(`Invalid volumeRef: ${req.volumeRef}`)
       }
       const podName = k8sPodNameFor(req.workspaceId)
+      const legacyPodName = legacyK8sPodNameFor(req.workspaceId)
       const specHash = computeSpecHash(req, containerRuntime, `k8s:${namespace}:${runtimeClassName ?? 'default'}`)
       const pvcName = await ensurePvc(req)
 
       let shouldCreate = false
       const inspectRes = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(podName)}`)
       if (inspectRes.status === 404) {
+        if (legacyPodName !== podName) {
+          const legacyInspect = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(legacyPodName)}`)
+          if (legacyInspect.status === 200) {
+            await deletePodAndWait(legacyPodName, signal)
+          }
+        }
         shouldCreate = true
       } else if (inspectRes.status === 200) {
         const existingPod = parseJsonObject(inspectRes.body)
@@ -527,9 +544,19 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
     },
 
     async stop(workspaceId: string): Promise<WorkspaceRuntimeStatus> {
-      const podName = k8sPodNameFor(workspaceId)
-      const inspectRes = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(podName)}`)
-      let volumeRef = `dsm-ws-${workspaceId}`
+      let targetPodName = k8sPodNameFor(workspaceId)
+      let inspectRes = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(targetPodName)}`)
+      if (inspectRes.status === 404) {
+        const legacyPodName = legacyK8sPodNameFor(workspaceId)
+        if (legacyPodName !== targetPodName) {
+          const legacyRes = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(legacyPodName)}`)
+          if (legacyRes.status !== 404) {
+            targetPodName = legacyPodName
+            inspectRes = legacyRes
+          }
+        }
+      }
+      let volumeRef = defaultWorkspaceVolumeRef(workspaceId)
       if (inspectRes.status === 200) {
         const pod = parseJsonObject(inspectRes.body)
         const meta = pod['metadata'] !== null && typeof pod['metadata'] === 'object'
@@ -541,7 +568,7 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
         if (typeof labels[VOL_REF_LABEL] === 'string' && labels[VOL_REF_LABEL] !== '') {
           volumeRef = labels[VOL_REF_LABEL]
         }
-        await deletePodAndWait(podName)
+        await deletePodAndWait(targetPodName)
       } else if (inspectRes.status !== 404) {
         throw new Error(`Kubernetes Pod stop inspect failed (${String(inspectRes.status)}): ${inspectRes.body}`)
       }
@@ -549,9 +576,19 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
     },
 
     async remove(workspaceId: string, opts?: { removeVolume?: boolean; volumeRef?: string }): Promise<void> {
-      const podName = k8sPodNameFor(workspaceId)
+      let targetPodName = k8sPodNameFor(workspaceId)
       let volumeRef = opts?.volumeRef
-      const inspectRes = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(podName)}`)
+      let inspectRes = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(targetPodName)}`)
+      if (inspectRes.status === 404) {
+        const legacyPodName = legacyK8sPodNameFor(workspaceId)
+        if (legacyPodName !== targetPodName) {
+          const legacyRes = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(legacyPodName)}`)
+          if (legacyRes.status !== 404) {
+            targetPodName = legacyPodName
+            inspectRes = legacyRes
+          }
+        }
+      }
       if (inspectRes.status === 200) {
         const pod = parseJsonObject(inspectRes.body)
         const meta = pod['metadata'] !== null && typeof pod['metadata'] === 'object'
@@ -563,7 +600,7 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
         if (volumeRef === undefined && typeof labels[VOL_REF_LABEL] === 'string') {
           volumeRef = labels[VOL_REF_LABEL]
         }
-        await deletePodAndWait(podName)
+        await deletePodAndWait(targetPodName)
       } else if (inspectRes.status !== 404) {
         throw new Error(`Kubernetes Pod remove inspect failed (${String(inspectRes.status)}): ${inspectRes.body}`)
       }
@@ -593,7 +630,13 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
 
     async status(workspaceId: string): Promise<WorkspaceRuntimeStatus | null> {
       const podName = k8sPodNameFor(workspaceId)
-      const res = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(podName)}`)
+      let res = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(podName)}`)
+      if (res.status === 404) {
+        const legacyPodName = legacyK8sPodNameFor(workspaceId)
+        if (legacyPodName !== podName) {
+          res = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(legacyPodName)}`)
+        }
+      }
       if (res.status === 404) return null
       if (res.status !== 200) {
         throw new Error(`Kubernetes Pod status failed (${String(res.status)}): ${res.body}`)
@@ -605,7 +648,9 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
       const labels = meta['labels'] !== null && typeof meta['labels'] === 'object'
         ? meta['labels'] as Record<string, unknown>
         : {}
-      const volRef = typeof labels[VOL_REF_LABEL] === 'string' ? labels[VOL_REF_LABEL] : `dsm-ws-${workspaceId}`
+      const volRef = typeof labels[VOL_REF_LABEL] === 'string'
+        ? labels[VOL_REF_LABEL]
+        : defaultWorkspaceVolumeRef(workspaceId)
       const endpoints = extractPodEndpoints(pod, containerPort)
       return {
         workspaceId,
@@ -638,7 +683,9 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
           : {}
         const wsId = typeof labels[WS_ID_LABEL] === 'string' ? labels[WS_ID_LABEL] : undefined
         if (wsId === undefined) continue
-        const volRef = typeof labels[VOL_REF_LABEL] === 'string' ? labels[VOL_REF_LABEL] : `dsm-ws-${wsId}`
+        const volRef = typeof labels[VOL_REF_LABEL] === 'string'
+          ? labels[VOL_REF_LABEL]
+          : defaultWorkspaceVolumeRef(wsId)
         const endpoints = extractPodEndpoints(pod, containerPort)
         out.push({
           workspaceId: wsId,

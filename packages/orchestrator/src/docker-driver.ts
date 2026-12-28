@@ -12,6 +12,8 @@ import {
   WORKSPACE_ID_RE,
   buildAllowlistedEnvList,
   computeSpecHash as computeSharedSpecHash,
+  defaultWorkspaceVolumeRef,
+  stripWorkspaceIdPrefix,
 } from './driver-common.ts'
 import type { ContainerRuntimeDriver, ContainerRuntimeName, EnsureWorkspaceRequest, WorkspaceRuntimeStatus } from './types.ts'
 
@@ -41,6 +43,66 @@ interface DockerResponse {
   body: string
 }
 
+interface DockerRawResponse {
+  status: number
+  body: Buffer
+}
+
+const MAX_FAILURE_LOG_CHARS = 1_200
+
+function redactSensitiveLogText(text: string): string {
+  return text
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/giu, '$1 [REDACTED]')
+    .replace(/\b(?:sk|kb)-dsmatrix-[A-Za-z0-9._-]{6,}/giu, '[REDACTED]')
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/gu, '[REDACTED]')
+    .replace(
+      /(\b[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|AUTHORIZATION|COOKIE|CREDENTIAL|PRIVATE_KEY)[A-Z0-9_]*\s*[=:]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/giu,
+      '$1[REDACTED]',
+    )
+    .replace(
+      /("(?:[^"]*(?:token|secret|password|passwd|api_?key|authorization|cookie|credential|private_key)[^"]*)"\s*:\s*)"[^"\r\n]*"/giu,
+      '$1"[REDACTED]"',
+    )
+}
+
+function stripControlChars(text: string): string {
+  let out = ''
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (code === 9 || code === 10 || code === 13 || (code >= 0x20 && code !== 0x7f)) {
+      out += text[i]
+    }
+  }
+  return out
+}
+
+function decodeDockerLogs(buf: Buffer): string {
+  if (buf.byteLength === 0) return ''
+  let offset = 0
+  const parts: string[] = []
+  let framed = true
+  while (offset + 8 <= buf.byteLength) {
+    const streamType = buf[offset]
+    if ((streamType !== 1 && streamType !== 2 && streamType !== 0) || buf[offset + 1] !== 0 || buf[offset + 2] !== 0 || buf[offset + 3] !== 0) {
+      framed = false
+      break
+    }
+    const frameLen = buf.readUInt32BE(offset + 4)
+    offset += 8
+    if (offset + frameLen > buf.byteLength) {
+      parts.push(buf.subarray(offset).toString('utf8'))
+      offset = buf.byteLength
+      break
+    }
+    parts.push(buf.subarray(offset, offset + frameLen).toString('utf8'))
+    offset += frameLen
+  }
+  if (framed && parts.length > 0 && (offset === buf.byteLength || buf.byteLength - offset < 8)) {
+    return parts.join('')
+  }
+  return buf.toString('utf8')
+}
+
 const FORBIDDEN_NETWORKS = new Set(['host', 'bridge', 'default', 'dsmatrix-backend-net', 'dsmatrix-app-net'])
 
 function isForbiddenNetwork(name: string): boolean {
@@ -60,7 +122,11 @@ function computeSpecHash(
   return computeSharedSpecHash(req, runtime, execNetwork, extra)
 }
 
-function containerNameFor(workspaceId: string): string {
+export function dockerContainerNameFor(workspaceId: string): string {
+  return `dsmatrix-workspace-${stripWorkspaceIdPrefix(workspaceId)}`
+}
+
+function legacyContainerNameFor(workspaceId: string): string {
   return `dsmatrix-ws-${workspaceId}`
 }
 
@@ -104,7 +170,19 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
   const diskQuotaEnforced = volumeDriver !== undefined && volumeDriver !== 'local' && volumeSizeOption !== undefined
   let networkVerified = false
 
-  const dockerRequest = (method: string, path: string, payload?: unknown): Promise<DockerResponse> => {
+  const MAX_DOCKER_LOG_BYTES = 64 * 1024
+
+  const dockerRequestRaw = (
+    method: string,
+    path: string,
+    payload?: unknown,
+    reqOpts?: { maxBytes?: number; signal?: AbortSignal },
+  ): Promise<DockerRawResponse> => {
+    const signal = reqOpts?.signal
+    if (signal?.aborted === true) {
+      return Promise.reject(new Error(`Docker API request aborted: ${method} ${path}`))
+    }
+    const maxBytes = reqOpts?.maxBytes
     const body = payload === undefined ? undefined : JSON.stringify(payload)
     const headers: Record<string, string> = {}
     if (body !== undefined) {
@@ -112,6 +190,26 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
       headers['content-length'] = String(Buffer.byteLength(body, 'utf8'))
     }
     return new Promise((resolveReq, rejectReq) => {
+      let settled = false
+      let onAbort: (() => void) | undefined
+      const cleanup = (): void => {
+        if (onAbort !== undefined) {
+          signal?.removeEventListener('abort', onAbort)
+          onAbort = undefined
+        }
+      }
+      const finishResolve = (val: DockerRawResponse): void => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolveReq(val)
+      }
+      const finishReject = (err: Error): void => {
+        if (settled) return
+        settled = true
+        cleanup()
+        rejectReq(err)
+      }
       const reqOptions: http.RequestOptions = options.httpBaseUrl !== undefined
         ? (() => {
             const target = new URL(path, options.httpBaseUrl)
@@ -132,18 +230,58 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
           }
       const req = http.request(reqOptions, (res) => {
         const chunks: Buffer[] = []
-        res.on('data', (chunk: Buffer) => { chunks.push(chunk) })
+        let totalBytes = 0
+        let truncated = false
+        res.on('data', (chunk: Buffer) => {
+          if (truncated) return
+          if (maxBytes !== undefined && totalBytes + chunk.byteLength > maxBytes) {
+            const remain = maxBytes - totalBytes
+            if (remain > 0) chunks.push(chunk.subarray(0, remain))
+            truncated = true
+            res.destroy()
+            finishResolve({ status: res.statusCode ?? 500, body: Buffer.concat(chunks) })
+            return
+          }
+          totalBytes += chunk.byteLength
+          chunks.push(chunk)
+        })
         res.on('end', () => {
-          resolveReq({ status: res.statusCode ?? 500, body: Buffer.concat(chunks).toString('utf8') })
+          finishResolve({ status: res.statusCode ?? 500, body: Buffer.concat(chunks) })
+        })
+        res.on('error', (err) => {
+          if (truncated) finishResolve({ status: res.statusCode ?? 500, body: Buffer.concat(chunks) })
+          else finishReject(err)
         })
       })
+      if (signal !== undefined) {
+        onAbort = (): void => {
+          const err = new Error(`Docker API request aborted: ${method} ${path}`)
+          req.destroy(err)
+          finishReject(err)
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
       req.setTimeout(20_000, () => {
-        req.destroy(new Error(`Docker API request timed out: ${method} ${path}`))
+        const err = new Error(`Docker API request timed out: ${method} ${path}`)
+        req.destroy(err)
+        finishReject(err)
       })
-      req.on('error', rejectReq)
+      req.on('error', (err) => {
+        finishReject(err)
+      })
       if (body !== undefined) req.write(body)
       req.end()
     })
+  }
+
+  const dockerRequest = async (
+    method: string,
+    path: string,
+    payload?: unknown,
+    signal?: AbortSignal,
+  ): Promise<DockerResponse> => {
+    const raw = await dockerRequestRaw(method, path, payload, signal !== undefined ? { signal } : undefined)
+    return { status: raw.status, body: raw.body.toString('utf8') }
   }
 
   const verifyExecNetwork = async (): Promise<void> => {
@@ -250,8 +388,72 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
     signal?.addEventListener('abort', onAbort, { once: true })
   })
 
-  const waitUntilReady = async (internalEndpoint: string, signal?: AbortSignal): Promise<void> => {
+  const inspectContainerState = async (
+    name: string,
+    signal?: AbortSignal,
+  ): Promise<{ running: boolean; status: string; exitCode?: number; oomKilled: boolean; error: string } | undefined> => {
+    if (signal?.aborted === true) return undefined
+    let res: DockerResponse
+    try {
+      res = await dockerRequest('GET', `/containers/${encodeURIComponent(name)}/json`, undefined, signal)
+    } catch (_inspectErr) {
+      // Ignore transient Docker inspect failure during readiness polling.
+      return undefined
+    }
+    if (res.status !== 200) return undefined
+    const parsed = parseJsonObject(res.body)
+    const stateVal = parsed['State']
+    if (stateVal === null || typeof stateVal !== 'object' || Array.isArray(stateVal)) return undefined
+    const stateObj = stateVal as Record<string, unknown>
+    return {
+      running: stateObj['Running'] === true,
+      status: typeof stateObj['Status'] === 'string' ? stateObj['Status'] : 'unknown',
+      ...(typeof stateObj['ExitCode'] === 'number' ? { exitCode: stateObj['ExitCode'] } : {}),
+      oomKilled: stateObj['OOMKilled'] === true,
+      error: typeof stateObj['Error'] === 'string' ? stateObj['Error'] : '',
+    }
+  }
+
+  const readContainerFailureDetail = async (
+    name: string,
+    existingState?: { running: boolean; status: string; exitCode?: number; oomKilled: boolean; error: string },
+    signal?: AbortSignal,
+  ): Promise<string> => {
+    if (signal?.aborted === true) return ''
+    const parts: string[] = []
+    const state = existingState ?? await inspectContainerState(name, signal)
+    if (state !== undefined) {
+      parts.push(`status=${state.status}`)
+      if (state.exitCode !== undefined) parts.push(`exitCode=${String(state.exitCode)}`)
+      if (state.oomKilled) parts.push('oomKilled=true')
+      if (state.error !== '') parts.push(`error=${state.error}`)
+    }
+    let logRes: DockerRawResponse | undefined
+    try {
+      logRes = await dockerRequestRaw(
+        'GET',
+        `/containers/${encodeURIComponent(name)}/logs?stdout=1&stderr=1&tail=30`,
+        undefined,
+        { maxBytes: MAX_DOCKER_LOG_BYTES, ...(signal !== undefined ? { signal } : {}) },
+      )
+    } catch (_logErr) {
+      // Ignore log read errors when Docker daemon does not expose container logs.
+    }
+    if (logRes !== undefined && logRes.status === 200) {
+      const normalized = stripControlChars(redactSensitiveLogText(decodeDockerLogs(logRes.body)))
+        .replace(/\s+/gu, ' ')
+        .trim()
+      const logTail = normalized.length <= MAX_FAILURE_LOG_CHARS
+        ? normalized
+        : `...${normalized.slice(-MAX_FAILURE_LOG_CHARS)}`
+      if (logTail !== '') parts.push(`logs=${logTail}`)
+    }
+    return parts.join(', ')
+  }
+
+  const waitUntilReady = async (name: string, internalEndpoint: string, signal?: AbortSignal): Promise<void> => {
     const deadline = Date.now() + readyTimeoutMs
+    let attempt = 0
     while (Date.now() < deadline) {
       if (signal?.aborted === true) throw new Error('workspace readiness wait aborted')
       if (options.probeReady !== undefined) {
@@ -265,9 +467,22 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
         }
         if (ready) return
       }
+      attempt += 1
+      if (attempt % 4 === 0) {
+        const state = await inspectContainerState(name, signal)
+        if (state !== undefined && !state.running) {
+          const detail = await readContainerFailureDetail(name, state, signal)
+          console.error(`[orchestrator:docker] workspace container ${name} exited before ready (${detail})`)
+          throw new Error(`workspace container exited before becoming ready (${detail})`)
+        }
+      }
       await abortableSleep(250, signal)
     }
-    throw new Error(`workspace container did not become ready within ${String(readyTimeoutMs)}ms`)
+    if (signal?.aborted === true) throw new Error('workspace readiness wait aborted')
+    const detail = await readContainerFailureDetail(name, undefined, signal)
+    const suffix = detail !== '' ? ` (${detail})` : ''
+    console.error(`[orchestrator:docker] workspace container ${name} timed out after ${String(readyTimeoutMs)}ms${suffix}`)
+    throw new Error(`workspace container did not become ready within ${String(readyTimeoutMs)}ms${suffix}`)
   }
 
   return {
@@ -280,7 +495,7 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
         throw new Error(`Invalid workspaceId: ${req.workspaceId}`)
       }
       if (!VOLUME_REF_RE.test(req.volumeRef)) {
-        throw new Error(`Invalid volumeRef (must match dsm-ws-*): ${req.volumeRef}`)
+        throw new Error(`Invalid volumeRef (must match dsmatrix-workspace-* or dsm-ws-*): ${req.volumeRef}`)
       }
       await verifyExecNetwork()
       const specHash = computeSpecHash(
@@ -291,10 +506,18 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
           ? { storageOptSize, diskQuotaBytes: req.diskQuotaBytes, volumeDriver: volumeDriver ?? null, volumeSizeOption: volumeSizeOption ?? null }
           : undefined,
       )
-      const name = containerNameFor(req.workspaceId)
+      const name = dockerContainerNameFor(req.workspaceId)
+      const legacyName = legacyContainerNameFor(req.workspaceId)
       const inspectExisting = await dockerRequest('GET', `/containers/${encodeURIComponent(name)}/json`)
       if (inspectExisting.status !== 200 && inspectExisting.status !== 404) {
         throw new Error(`Docker inspect failed (${String(inspectExisting.status)}): ${inspectExisting.body}`)
+      }
+      if (inspectExisting.status === 404 && legacyName !== name) {
+        const inspectLegacy = await dockerRequest('GET', `/containers/${encodeURIComponent(legacyName)}/json`)
+        if (inspectLegacy.status === 200) {
+          // Migrate legacy `dsmatrix-ws-*` container name while preserving the persistent named volume.
+          await dockerRequest('DELETE', `/containers/${encodeURIComponent(legacyName)}?force=true`)
+        }
       }
       if (inspectExisting.status === 200) {
         const parsed = parseJsonObject(inspectExisting.body)
@@ -314,7 +537,7 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
           if (started.internalEndpoint === undefined) {
             throw new Error('Docker container started without mapped port')
           }
-          await waitUntilReady(started.internalEndpoint, signal)
+          await waitUntilReady(name, started.internalEndpoint, signal)
           return { ...started, startedAt: Date.now() }
         }
         // Container spec drifted; remove container while keeping the persistent named volume.
@@ -415,7 +638,7 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
         if (status.internalEndpoint === undefined) {
           throw new Error('Docker container started without mapped port')
         }
-        await waitUntilReady(status.internalEndpoint, signal)
+        await waitUntilReady(name, status.internalEndpoint, signal)
         return { ...status, startedAt: Date.now() }
       } catch (err) {
         await dockerRequest('DELETE', `/containers/${encodeURIComponent(name)}?force=true`).catch(() => undefined)
@@ -427,20 +650,32 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
       if (!WORKSPACE_ID_RE.test(workspaceId)) {
         throw new Error(`Invalid workspaceId: ${workspaceId}`)
       }
-      const name = containerNameFor(workspaceId)
-      const res = await dockerRequest('POST', `/containers/${encodeURIComponent(name)}/stop?t=10`)
+      const name = dockerContainerNameFor(workspaceId)
+      let res = await dockerRequest('POST', `/containers/${encodeURIComponent(name)}/stop?t=10`)
+      if (res.status === 404) {
+        const legacyName = legacyContainerNameFor(workspaceId)
+        if (legacyName !== name) {
+          res = await dockerRequest('POST', `/containers/${encodeURIComponent(legacyName)}/stop?t=10`)
+        }
+      }
       if (res.status !== 204 && res.status !== 304 && res.status !== 404) {
         throw new Error(`Docker stop failed (${String(res.status)}): ${res.body}`)
       }
-      return { workspaceId, status: 'sleeping', volumeRef: `dsm-ws-${workspaceId}` }
+      return { workspaceId, status: 'sleeping', volumeRef: defaultWorkspaceVolumeRef(workspaceId) }
     },
 
     async remove(workspaceId: string, opts?: { removeVolume?: boolean; volumeRef?: string }): Promise<void> {
       if (!WORKSPACE_ID_RE.test(workspaceId)) {
         throw new Error(`Invalid workspaceId: ${workspaceId}`)
       }
-      const name = containerNameFor(workspaceId)
-      const res = await dockerRequest('DELETE', `/containers/${encodeURIComponent(name)}?force=true`)
+      const name = dockerContainerNameFor(workspaceId)
+      let res = await dockerRequest('DELETE', `/containers/${encodeURIComponent(name)}?force=true`)
+      if (res.status === 404) {
+        const legacyName = legacyContainerNameFor(workspaceId)
+        if (legacyName !== name) {
+          res = await dockerRequest('DELETE', `/containers/${encodeURIComponent(legacyName)}?force=true`)
+        }
+      }
       if (res.status !== 204 && res.status !== 404) {
         throw new Error(`Docker remove failed (${String(res.status)}): ${res.body}`)
       }
@@ -468,13 +703,19 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
       if (!WORKSPACE_ID_RE.test(workspaceId)) {
         throw new Error(`Invalid workspaceId: ${workspaceId}`)
       }
-      const name = containerNameFor(workspaceId)
-      const res = await dockerRequest('GET', `/containers/${encodeURIComponent(name)}/json`)
+      const name = dockerContainerNameFor(workspaceId)
+      let res = await dockerRequest('GET', `/containers/${encodeURIComponent(name)}/json`)
+      if (res.status === 404) {
+        const legacyName = legacyContainerNameFor(workspaceId)
+        if (legacyName !== name) {
+          res = await dockerRequest('GET', `/containers/${encodeURIComponent(legacyName)}/json`)
+        }
+      }
       if (res.status === 404) return null
       if (res.status !== 200) {
         throw new Error(`Docker inspect failed (${String(res.status)}): ${res.body}`)
       }
-      return extractContainerStatus(workspaceId, parseJsonObject(res.body), `dsm-ws-${workspaceId}`)
+      return extractContainerStatus(workspaceId, parseJsonObject(res.body), defaultWorkspaceVolumeRef(workspaceId))
     },
 
     async list(): Promise<WorkspaceRuntimeStatus[]> {
@@ -500,7 +741,9 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
           : {}
         const wsId = typeof labels['dsmatrix.workspace_id'] === 'string' ? labels['dsmatrix.workspace_id'] : undefined
         if (wsId === undefined) continue
-        const volRef = typeof labels['dsmatrix.volume_ref'] === 'string' ? labels['dsmatrix.volume_ref'] : `dsm-ws-${wsId}`
+        const volRef = typeof labels['dsmatrix.volume_ref'] === 'string'
+          ? labels['dsmatrix.volume_ref']
+          : defaultWorkspaceVolumeRef(wsId)
         const running = rec['State'] === 'running'
         const ports = Array.isArray(rec['Ports']) ? rec['Ports'] as Array<Record<string, unknown>> : []
         const vncLabelPort = typeof labels['dsmatrix.vnc_port'] === 'string' && /^\d+$/u.test(labels['dsmatrix.vnc_port'])

@@ -13,9 +13,9 @@ export interface PluginsTabProps {
   embedded?: boolean
   externalQuery?: string
   onRefresh: () => Promise<void>
-  onInstallPlugin: (plugin: CompanyPluginItemView) => Promise<{ installed: boolean; error?: string }>
-  onRemovePlugin: (plugin: CompanyPluginItemView) => Promise<{ removed: boolean; error?: string }>
-  onInstallAllPending: () => Promise<{ ok?: boolean; attempted: number; succeeded: number; failed: number; errors: string[] }>
+  onInstallPlugin?: (plugin: CompanyPluginItemView) => Promise<{ installed: boolean; error?: string }>
+  onRemovePlugin?: (plugin: CompanyPluginItemView) => Promise<{ removed: boolean; error?: string }>
+  onInstallAllPending?: () => Promise<{ ok?: boolean; attempted: number; succeeded: number; failed: number; errors: string[] }>
 }
 
 export function isPluginActionRequired(
@@ -89,6 +89,7 @@ export function PluginsTab({
   }, [plugins, query, effectiveFilter])
 
   const handleInstall = async (plugin: CompanyPluginItemView): Promise<void> => {
+    if (onInstallPlugin === undefined) return
     setBusyName(plugin.name)
     setFeedback({ text: t('wb.plugins.installing', { name: plugin.title }), isError: false })
     try {
@@ -103,6 +104,7 @@ export function PluginsTab({
   }
 
   const handleRemove = async (plugin: CompanyPluginItemView): Promise<void> => {
+    if (onRemovePlugin === undefined) return
     setBusyName(plugin.name)
     setFeedback({ text: t('wb.plugins.removing', { name: plugin.title }), isError: false })
     try {
@@ -117,6 +119,7 @@ export function PluginsTab({
   }
 
   const handleInstallAll = async (): Promise<void> => {
+    if (onInstallAllPending === undefined) return
     setBatchBusy(true)
     setFeedback({ text: t('wb.plugins.installingAll'), isError: false })
     try {
@@ -186,7 +189,7 @@ export function PluginsTab({
           </div>
         </div>
         <div className="dsh_wb_toolbarActions">
-          {pendingPolicyPlugins.length > 0 && (
+          {pendingPolicyPlugins.length > 0 && onInstallAllPending !== undefined && (
             <button
               type="button"
               className="dsh_wb_btn is-primary"
@@ -282,7 +285,7 @@ export function PluginsTab({
                 <div className="dsh_wb_cardFoot">
                   <span className={`dsh_wb_badge ${statusTone}`}>{statusLabel}</span>
                   <div className="dsh_wb_row">
-                    {!plugin.satisfied && (
+                    {!plugin.satisfied && onInstallPlugin !== undefined && (
                       <button
                         type="button"
                         className="dsh_wb_btn"
@@ -298,7 +301,7 @@ export function PluginsTab({
                               : t('wb.plugins.installBtn')}
                       </button>
                     )}
-                    {plugin.installed && plugin.canUninstall && (
+                    {plugin.installed && plugin.canUninstall && onRemovePlugin !== undefined && (
                       <button
                         type="button"
                         className="dsh_wb_btn is-danger"

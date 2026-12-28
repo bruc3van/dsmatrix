@@ -2,6 +2,26 @@
 
 本文件记录 **DSMatrix（DS矩阵）企业管理控制台与服务端**（`apps/console`、`apps/server`，发布 tag 前缀为 `console-v*`；`1.9.1` 及更早版本原名为 DSH Desktop Pro）的独立版本变更。桌面客户端的更新记录请查看 [客户端更新日志](../../CHANGELOG.md)（`v*`）。
 
+## [Unreleased]
+
+### 新功能
+
+- **客户端项目知识空间自助管理服务端接口（协议 `PROTOCOL_VERSION = 17`）**：新增 `GET /v1/knowledge/org-picker`、`POST /v1/knowledge/spaces`、`PATCH /v1/knowledge/spaces/:spaceId`、`POST /v1/knowledge/spaces/:spaceId/archive` 及 `GET/PUT /v1/knowledge/spaces/:spaceId/members` 接口；`DesiredState.knowledge` 新增受 `ComposeCapabilities.knowledgeSelfService` 门控的 `creationPolicy` 与 `spaces[].description` 字段，仅面向 `PROTOCOL_VERSION >= 17` 客户端下发，运行级令牌保持只读并裁剪相关字段。
+
+### 改进
+
+- **统一容器、数据卷与 Kubernetes 工作区资源命名规范**：`deploy/docker-compose.yml` 与 `deploy/offline/compose.yaml` 各服务统一配置以 `dsmatrix-` 开头的显式容器名（`dsmatrix-server`、`dsmatrix-postgres`、`dsmatrix-orchestrator`、`dsmatrix-runner`、`dsmatrix-litellm`，支持通过 `DSMATRIX_CONTAINER_PREFIX` 覆写前缀）；Docker 与 Kubernetes 编排器将新工作区容器、数据卷、Pod 与 PVC 命名统一调整为 `dsmatrix-workspace-<id>`、`dsmatrix-workspace-<tenant>-<id>` 与 `dsmatrix-workspace-pvc-<tenant>-<id>`，消除 `dsm-` 缩写与 `ws-ws_` 双重前缀。
+- **Docker 编排器工作区启动失败诊断优化**：工作区容器启动异常退出时快速失败并汇总退出码与脱敏日志尾部，辅助定位引导异常。
+
+### 错误修复
+
+- **修复知识空间成员保存误删停用成员权限及 `org-picker` 越权访问问题**：`GET /v1/knowledge/org-picker` 收紧为仅允许具备创建权限或管理活跃项目空间的人员访问，排除仅管理已归档项目空间或部门空间的用户；客户端保存项目空间成员时保留域内已停用用户的既有权限；将空间描述 NUL 字符校验前移至 500 字符截断之前，并对 `allowContributions` 执行严格布尔类型校验。
+- **修复 Docker 失败日志截断顺序导致的凭据漏脱敏与半帧二进制泄漏**：改为全量解码多帧日志并保留 64 KiB 上限截断的半帧正文，按“解码、脱敏、剔除控制字符、截取末尾 1200 字符”顺序处理，消除跨边界密钥漏脱敏与原始 8 字节帧头泄漏。
+
+### 升级兼容性说明
+
+本次未发布变更将协议版本由 `PROTOCOL_VERSION = 16` 升级至 `17`，无新增数据库迁移，无需重建既有数据库或持久数据卷。连接 `PROTOCOL_VERSION < 17` 存量客户端时，`ComposeCapabilities` 会自动裁剪 `creationPolicy` 与 `spaces[].description` 字段以保持向下兼容。容器与资源命名规范向下兼容存量环境：编排器继续接受数据库中既有 `dsm-ws-*` 卷名并保留原 Kubernetes `dsm-pvc-*` 绑定，同时在唤醒、停止或清理时自动接管并迁移旧名容器与 Pod（`dsmatrix-ws-*`、`dsm-ws-*`），不影响已有工作区数据；`deploy/docker-compose.yml` 重建容器后会切换为 `dsmatrix-*` 固定容器名并继续复用原有 Compose 数据卷，新增可选环境变量 `DSMATRIX_CONTAINER_PREFIX`（默认 `dsmatrix`）用于同机多实例隔离。企业部署请先升级管理服务端与编排器，再升级桌面客户端。
+
 ## [2.3.0-rc.3] - 2026-12-28
 
 ### 新功能

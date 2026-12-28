@@ -13,6 +13,7 @@ import type {
   SecurityGuardStateView,
   SnapshotSource,
   UpdateState,
+  WorkbenchKnowledgeCreationPolicy,
   WorkbenchKnowledgeSpace,
 } from './types.ts'
 
@@ -109,6 +110,7 @@ export interface WorkbenchStoreState {
   knowledgeSyncing: boolean
   knowledgeAuthError: string | null
   knowledgeSpaces: WorkbenchKnowledgeSpace[]
+  knowledgeCreationPolicy: WorkbenchKnowledgeCreationPolicy | null
 }
 
 function createStore<T>(initial: T): SnapshotSource<T> & { set(next: T): void; patch(partial: Partial<T>): void } {
@@ -196,6 +198,33 @@ export function createRemoteWorkbenchBridge(remote: RemoteWorkbenchApi): Desktop
       joinOrganisation: async () => ({ saved: false, error: 'unsupported_in_web' }),
       enterpriseSkills: async () => unwrapRemoteResult(await remote.getSkills()),
       setEnterpriseSkill: async ({ id, installed }) => unwrapRemoteResult(await remote.setSkillSubscription(id, installed)),
+      ...(typeof remote.listSkillSubmissions === 'function'
+        ? {
+            enterpriseSkillSubmissions: async () => (
+              typeof remote.listSkillSubmissions === 'function'
+                ? unwrapRemoteResult(await remote.listSkillSubmissions())
+                : { ok: true, submissions: [] }
+            ),
+          }
+        : {}),
+      ...(typeof remote.submitSkill === 'function'
+        ? {
+            submitEnterpriseSkill: async (payload) => (
+              typeof remote.submitSkill === 'function'
+                ? unwrapRemoteResult(await remote.submitSkill(payload))
+                : { ok: false, error: 'unsupported' }
+            ),
+          }
+        : {}),
+      ...(typeof remote.withdrawSkillSubmission === 'function'
+        ? {
+            withdrawEnterpriseSkillSubmission: async (id) => (
+              typeof remote.withdrawSkillSubmission === 'function'
+                ? unwrapRemoteResult(await remote.withdrawSkillSubmission(id))
+                : { ok: false, error: 'unsupported' }
+            ),
+          }
+        : {}),
       enterpriseMcps: async () => unwrapRemoteResult(await remote.getMcps()),
       setEnterpriseMcp: async ({ id, installed }) => unwrapRemoteResult(await remote.setMcpSubscription(id, installed)),
       enterprisePlugins: async () => unwrapRemoteResult(await remote.getPlugins()),
@@ -257,7 +286,6 @@ export function createRemoteWorkbenchBridge(remote: RemoteWorkbenchApi): Desktop
     security: {
       getState: async (): Promise<SecurityGuardStateView> => unwrapRemoteResult(await remote.getSecurityState()),
       updateLocal: async () => ({ ok: false, error: 'managed_by_organisation' }),
-      clearLocalAudit: async () => ({ ok: false, error: 'unsupported_in_web' }),
     },
     update: {
       getStatus: async () => unsupportedUpdate,
@@ -307,6 +335,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     knowledgeSyncing: false,
     knowledgeAuthError: null,
     knowledgeSpaces: [],
+    knowledgeCreationPolicy: null,
   })
 
   let disposed = false
@@ -362,7 +391,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
       account: null, accountLoading: false, accountError: null,
       sessionsCatalog: [], sessionsCatalogLoading: false, sessionsCatalogLoaded: false,
       skillSubmissions: [], skillSubmissionsLoaded: false,
-      knowledgeSyncing: false, knowledgeAuthError: null, knowledgeSpaces: [],
+      knowledgeSyncing: false, knowledgeAuthError: null, knowledgeSpaces: [], knowledgeCreationPolicy: null,
     })
   }
 

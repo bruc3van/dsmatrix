@@ -23,8 +23,23 @@ export const ALLOWED_ENV_KEYS = new Set([
   'DSMATRIX_CUA_DRIVER_CMD',
 ])
 
-export const VOLUME_REF_RE = /^dsm-ws-[a-z0-9][a-z0-9._-]{1,120}$/u
+export const VOLUME_REF_RE = /^(?:dsmatrix-workspace|dsm-ws)-[a-z0-9][a-z0-9._-]{1,120}$/u
 export const WORKSPACE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{1,80}$/u
+const VOLUME_REF_SUFFIX_RE = /^[a-z0-9][a-z0-9._-]{1,120}$/u
+
+export function stripWorkspaceIdPrefix(workspaceId: string): string {
+  const stripped = workspaceId.replace(/^ws[_-]/iu, '')
+  return stripped !== '' ? stripped : workspaceId
+}
+
+export function defaultWorkspaceVolumeRef(workspaceId: string): string {
+  const shortId = stripWorkspaceIdPrefix(workspaceId).toLowerCase().replace(/[^a-z0-9._-]/gu, '-')
+  if (VOLUME_REF_SUFFIX_RE.test(shortId)) {
+    return `dsmatrix-workspace-${shortId}`
+  }
+  const fallback = workspaceId.toLowerCase().replace(/[^a-z0-9._-]/gu, '-')
+  return `dsmatrix-workspace-${fallback}`
+}
 
 export function computeSpecHash(
   req: EnsureWorkspaceRequest,

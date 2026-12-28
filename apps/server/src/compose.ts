@@ -21,7 +21,7 @@
 
 import {
   canonicalJson, DESIRED_STATE_SCHEMA, DESIRED_STATE_VERSION, LEGACY_TOOL_NAME, mergeProfiles, PROTOCOL_VERSION, signDocument, validateDesiredState,
-  type DesiredState, type ManagedMcpServer, type ManagedSkill, type ModelEntry, type ProfileSpec, type SignedDocument,
+  type DesiredKnowledgeCreationPolicy, type DesiredState, type ManagedMcpServer, type ManagedSkill, type ModelEntry, type ProfileSpec, type SignedDocument,
 } from '@dsmatrix/protocol'
 import { expandCapabilities, looksLikeSecretMcpEntry } from '@dsmatrix/security-policy'
 import type { ServerConfig } from './config.ts'
@@ -33,7 +33,7 @@ import { hasMaskedMcpSecrets } from './mcp-credentials.ts'
 import { MCP_PROXY_PREFIX } from './mcp-proxy.ts'
 import type { CatalogModel } from './metering.ts'
 import type { SecurityStore } from './security-store.ts'
-import { tenantBranding, tenantClientUpdatePolicy, tenantPluginRegistry, type Store, type User } from './store.ts'
+import { tenantBranding, tenantClientUpdatePolicy, tenantPluginRegistry, type Store, type TenantRecord, type User } from './store.ts'
 import type { WebWorkspaceStore } from './web-workspace-store.ts'
 
 /** Reissue a gateway key this long before it expires. */
@@ -96,6 +96,36 @@ function credentialiseMcpSecrets(state: DesiredState): void {
   if (Object.keys(credentials).length > 0) state.credentials = credentials
 }
 
+export function resolveKnowledgeCreationPolicy(
+  person: User,
+  tenant: Pick<TenantRecord, 'three_admin_mode' | 'kb_space_manager_cross_dept' | 'kb_max_spaces_per_creator'>,
+  createdCount: number,
+): DesiredKnowledgeCreationPolicy {
+  if (person.account_kind !== 'human' || person.status !== 'active' || person.role === 'secadmin' || person.role === 'auditor') {
+    return { enabled: false, allowedSpaceTypes: ['project'], crossDeptAllowed: false, maxSpacesPerCreator: 0, createdCount: 0 }
+  }
+  const threeAdminMode = tenant.three_admin_mode !== 0
+  if (person.role === 'admin' && !threeAdminMode) {
+    return {
+      enabled: true,
+      allowedSpaceTypes: ['project'],
+      crossDeptAllowed: true,
+      maxSpacesPerCreator: 0,
+      createdCount: Math.max(0, createdCount),
+    }
+  }
+  if (person.role === 'admin') {
+    return { enabled: false, allowedSpaceTypes: ['project'], crossDeptAllowed: false, maxSpacesPerCreator: 0, createdCount: 0 }
+  }
+  return {
+    enabled: person.can_create_kb_space === true,
+    allowedSpaceTypes: ['project'],
+    crossDeptAllowed: tenant.kb_space_manager_cross_dept !== 0,
+    maxSpacesPerCreator: tenant.kb_max_spaces_per_creator,
+    createdCount: Math.max(0, createdCount),
+  }
+}
+
 /** Optional sections a client can parse. Older clients reject unknown keys wholesale, so newer sections are capability-gated. */
 export interface ComposeCapabilities {
   mcp?: boolean
@@ -109,6 +139,7 @@ export interface ComposeCapabilities {
   cuaMode?: boolean
   knowledge?: boolean
   knowledgeWorkspace?: boolean
+  knowledgeSelfService?: boolean
   skillBlobs?: boolean
   securityPolicy?: boolean
   telemetry?: boolean
@@ -128,6 +159,7 @@ export interface ResolvedComposeCapabilities {
   readonly cuaMode: boolean
   readonly knowledge: boolean
   readonly knowledgeWorkspace: boolean
+  readonly knowledgeSelfService: boolean
   readonly skillBlobs: boolean
   readonly securityPolicy: boolean
   readonly telemetry: boolean
@@ -148,6 +180,7 @@ export function resolveComposeCapabilities(protocol: number): ResolvedComposeCap
     cuaMode: protocol >= 16,
     knowledge: protocol >= 9,
     knowledgeWorkspace: protocol >= 12,
+    knowledgeSelfService: protocol >= 17,
     skillBlobs: protocol >= 10,
     securityPolicy: protocol >= 11,
     telemetry: protocol >= 14,
@@ -169,6 +202,7 @@ function normalizeComposeCapabilities(capabilities: ComposeCapabilities = {}): R
     cuaMode: capabilities.cuaMode === true,
     knowledge: capabilities.knowledge === true,
     knowledgeWorkspace: capabilities.knowledgeWorkspace === true,
+    knowledgeSelfService: capabilities.knowledgeSelfService === true,
     skillBlobs: capabilities.skillBlobs === true,
     securityPolicy: capabilities.securityPolicy === true,
     telemetry: capabilities.telemetry === true,
@@ -189,6 +223,7 @@ function capabilitiesCacheTag(caps: ResolvedComposeCapabilities): string {
     + (caps.cuaMode ? 'M' : '-')
     + (caps.knowledge ? 'k' : '-')
     + (caps.knowledgeWorkspace ? 'w' : '-')
+    + (caps.knowledgeSelfService ? 'P' : '-')
     + (caps.securityPolicy ? 's' : '-')
     + (caps.telemetry ? 't' : '-')
     + (caps.preferences ? 'f' : '-')
@@ -341,6 +376,7 @@ export function createComposer(
       cuaMode: includeCuaMode,
       knowledge: includeKnowledge,
       knowledgeWorkspace: includeKnowledgeWorkspace,
+      knowledgeSelfService: includeKnowledgeSelfService,
       securityPolicy: includeSecurityPolicy,
       preferences: includePreferences,
       schedulePolicy: includeSchedulePolicy,
@@ -692,13 +728,25 @@ export function createComposer(
         person.account_kind === 'service' ? undefined : profileSpaceIds,
         { includeDocuments: true, includeStats: false },
       )
-      if (userSpaces.length > 0) {
+      let creationPolicy: DesiredKnowledgeCreationPolicy | undefined
+      if (includeKnowledgeSelfService && person.account_kind === 'human' && person.status === 'active' && person.role !== 'auditor') {
+        const createdCount = await knowledgeStore.countActiveSpacesCreatedBy(person.id)
+        creationPolicy = resolveKnowledgeCreationPolicy(person, tenant, createdCount)
+      }
+      if (userSpaces.length > 0 || (includeKnowledgeSelfService && creationPolicy?.enabled === true)) {
         const maxFileBytes = tenant.kb_max_file_bytes ?? config.knowledgeMaxFileBytes
         const maxLocalBytes = Math.min(107_374_182_400, Math.max(maxFileBytes, tenant.kb_storage_quota_bytes ?? config.knowledgeDefaultQuotaBytes))
         const managedSpaces = knowledgeStore.toManagedSpaces(userSpaces).map((space) => {
-          if (includeKnowledgeWorkspace) return space
-          const { spaceType: _spaceType, isManager: _isManager, ...legacy } = space
-          return legacy
+          if (includeKnowledgeWorkspace && includeKnowledgeSelfService) return space
+          const next = { ...space }
+          if (!includeKnowledgeWorkspace) {
+            Reflect.deleteProperty(next, 'spaceType')
+            Reflect.deleteProperty(next, 'isManager')
+          }
+          if (!includeKnowledgeSelfService) {
+            Reflect.deleteProperty(next, 'description')
+          }
+          return next
         })
         state.knowledge = {
           serverUrl: publicBase,
@@ -706,6 +754,7 @@ export function createComposer(
           spaces: managedSpaces,
           maxFileBytes,
           maxLocalBytes,
+          ...(includeKnowledgeSelfService && creationPolicy !== undefined ? { creationPolicy } : {}),
         }
         needsKnowledgeToken = true
       }
@@ -1053,11 +1102,16 @@ export function createComposer(
       // 4. Knowledge space intersection (`null` inherits personal subscriptions; omitted defaults to empty set).
       let allowedKbSpaceIds: string[] = []
       if (cloned.knowledge !== undefined) {
-        const keptSpaces = options.allowedKbSpaceIds === null
+        const keptSpaces = (options.allowedKbSpaceIds === null
           ? cloned.knowledge.spaces
           : cloned.knowledge.spaces.filter(space => new Set(options.allowedKbSpaceIds ?? []).has(space.id))
+        ).map((space) => {
+          const { description: _droppedDesc, ...rest } = space
+          return rest
+        })
         if (keptSpaces.length > 0) {
-          cloned.knowledge = { ...cloned.knowledge, spaces: keptSpaces }
+          const { creationPolicy: _droppedPolicy, ...restKnowledge } = cloned.knowledge
+          cloned.knowledge = { ...restKnowledge, spaces: keptSpaces }
           allowedKbSpaceIds = keptSpaces.map(space => space.id)
         } else {
           Reflect.deleteProperty(cloned, 'knowledge')

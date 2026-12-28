@@ -36,9 +36,9 @@ export interface CapabilitiesTabProps {
   onRefreshPlugins: () => Promise<void>
   onToggleSkill: (skill: CompanySkillItem, installed: boolean) => Promise<{ saved: boolean; synced?: boolean; error?: string }>
   onToggleMcp: (mcp: CompanyMcpItem, installed: boolean) => Promise<{ saved: boolean; synced?: boolean; error?: string }>
-  onInstallPlugin: (plugin: CompanyPluginItemView) => Promise<{ installed: boolean; error?: string }>
-  onRemovePlugin: (plugin: CompanyPluginItemView) => Promise<{ removed: boolean; error?: string }>
-  onInstallAllPlugins: () => Promise<{ ok?: boolean; attempted: number; succeeded: number; failed: number; errors: string[] }>
+  onInstallPlugin?: (plugin: CompanyPluginItemView) => Promise<{ installed: boolean; error?: string }>
+  onRemovePlugin?: (plugin: CompanyPluginItemView) => Promise<{ removed: boolean; error?: string }>
+  onInstallAllPlugins?: () => Promise<{ ok?: boolean; attempted: number; succeeded: number; failed: number; errors: string[] }>
   onSubmitSkill?: (payload: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }) => Promise<{ ok: boolean; error?: string }>
   onWithdrawSkillSubmission?: (id: string) => Promise<{ ok: boolean; error?: string }>
   onOpenSkillChat?: () => Promise<{ ok: boolean; reason?: 'unavailable' | 'draft-exists' | 'cancelled' | 'failed'; message?: string }>
@@ -169,6 +169,7 @@ export function CapabilitiesTab({
   }
 
   const handleInstallPluginQuick = async (plugin: CompanyPluginItemView): Promise<void> => {
+    if (onInstallPlugin === undefined) return
     setBusyKey(`plugin:${plugin.name}`)
     setFeedback({ text: t('wb.plugins.installing', { name: plugin.title }), isError: false })
     try {
@@ -183,6 +184,7 @@ export function CapabilitiesTab({
   }
 
   const handleInstallAllQuick = async (): Promise<void> => {
+    if (onInstallAllPlugins === undefined) return
     setBatchBusy(true)
     setFeedback({ text: t('wb.plugins.installingAll'), isError: false })
     try {
@@ -312,14 +314,16 @@ export function CapabilitiesTab({
                 >
                   {t('wb.cap.viewPlugins')}
                 </button>
-                <button
-                  type="button"
-                  className="dsh_wb_btn is-primary"
-                  disabled={batchBusy || busyKey !== null}
-                  onClick={() => { void handleInstallAllQuick() }}
-                >
-                  {batchBusy ? t('wb.plugins.installingAll') : t('wb.plugins.installAllBtn', { count: pendingPlugins.length })}
-                </button>
+                {onInstallAllPlugins !== undefined && (
+                  <button
+                    type="button"
+                    className="dsh_wb_btn is-primary"
+                    disabled={batchBusy || busyKey !== null}
+                    onClick={() => { void handleInstallAllQuick() }}
+                  >
+                    {batchBusy ? t('wb.plugins.installingAll') : t('wb.plugins.installAllBtn', { count: pendingPlugins.length })}
+                  </button>
+                )}
               </div>
             </div>
           )}
@@ -491,7 +495,7 @@ export function CapabilitiesTab({
                           )}
                           <div className="dsh_wb_cardFoot">
                             <span className={`dsh_wb_badge ${statusTone}`}>{statusLabel}</span>
-                            {!plugin.satisfied && (
+                            {!plugin.satisfied && onInstallPlugin !== undefined && (
                               <button
                                 type="button"
                                 className="dsh_wb_btn"

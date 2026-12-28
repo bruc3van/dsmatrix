@@ -22,17 +22,22 @@ import {
   canonicalJson,
   CONTROL_BRIDGE_SOCKET_ENV,
   CONTROL_BRIDGE_TOKEN_ENV,
+  type CompanyPluginItem,
   type DesiredState,
   type RunnerLeasedRun,
 } from '@dsmatrix/protocol'
 import {
   applyDesiredState,
+  isPluginPolicySatisfied,
   LOCKED_OVERLAY_FILENAME,
   LOCKED_PATCH_IDS,
   profileDir,
+  readLocalInstalledPlugins,
+  readManagedSeededPlugins,
   type BuiltinPluginEntries,
 } from '@dsmatrix/runtime-reconciler'
 import { executeDeviceLeasedRun } from './device-executor.ts'
+import { rebaseDesiredStateServerOrigin } from './server-origin-rebase.ts'
 import { startUserControlBridge, type UserControlBridgeHandle } from './user-control-bridge.ts'
 import type { UserSessionClient } from './user-session.ts'
 import { startAuthenticatedVncBridge, type VncBridgeHandle } from './vnc-bridge.ts'
@@ -223,6 +228,75 @@ function signCliOneShotTicket(secret: string, tenantId: string, userId: string, 
   return `${encoded}.${sig}`
 }
 
+export interface WebCompanyPluginView extends Omit<CompanyPluginItem, 'registry'> {
+  installed: boolean
+  active: boolean
+  installedVersion?: string
+  satisfied: boolean
+  actionRequired: boolean
+  canUninstall: boolean
+}
+
+export function summarizeEnterprisePolicy(
+  state: DesiredState | undefined,
+): { models: string[]; defaultModel?: string; deniedTools: string[] } | undefined {
+  if (state === undefined) return undefined
+  const models: string[] = []
+  let defaultModel: string | undefined
+  if (state.models !== undefined) {
+    for (const [providerKey, route] of Object.entries(state.models.providers)) {
+      for (const model of route.models) {
+        const label = typeof model.name === 'string' && model.name !== '' ? model.name : model.id
+        if (!models.includes(label)) models.push(label)
+        if (
+          state.models.default !== undefined
+          && state.models.default.provider === providerKey
+          && state.models.default.model === model.id
+        ) {
+          defaultModel = label
+        }
+      }
+    }
+    if (state.models.default !== undefined && defaultModel === undefined) {
+      defaultModel = state.models.default.model
+    }
+  }
+  return {
+    models,
+    ...(defaultModel !== undefined ? { defaultModel } : {}),
+    deniedTools: [...(state.tools?.deny ?? [])],
+  }
+}
+
+export function decorateWebCompanyPlugins(
+  items: readonly CompanyPluginItem[],
+  dshHome: string,
+): WebCompanyPluginView[] {
+  const installedMap = readLocalInstalledPlugins(dshHome, 'web')
+  const seededSet = new Set(readManagedSeededPlugins(dshHome, 'web'))
+  return items.map((item) => {
+    const local = installedMap.get(item.name)
+    const installed = local?.version !== undefined
+    const satisfied = item.distribution === 'optional'
+      ? (installed && local.active)
+      : isPluginPolicySatisfied({ name: item.name, spec: item.spec, policy: item.distribution }, local)
+    const enforced = item.distribution === 'exact'
+      || item.distribution === 'min'
+      || (item.distribution === 'seed' && !seededSet.has(item.name))
+    const actionRequired = enforced && !satisfied
+    const { registry: _omittedRegistry, ...publicItem } = item
+    return {
+      ...publicItem,
+      installed,
+      active: local?.active === true,
+      ...(local?.version !== undefined ? { installedVersion: local.version } : {}),
+      satisfied,
+      actionRequired,
+      canUninstall: false,
+    }
+  })
+}
+
 export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode: number | null; bridge: UserControlBridgeHandle }> {
   const webManaged = options.webManaged === true
   const bindHost = resolveConcreteBindHost(options.host, webManaged)
@@ -243,6 +317,8 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
   const runnerVersion = readRunnerVersion()
 
   let latestState: DesiredState | undefined
+  let lastCheckedAt: number | undefined
+  let latestProblems: string[] = []
 
   const virtualDesktop = options.virtualDesktop === true || process.env['DSMATRIX_VIRTUAL_DESKTOP'] === '1'
   const vncPort = options.vncPort ?? (Number(process.env['DSMATRIX_VNC_PORT'] ?? '6080') || 6080)
@@ -340,10 +416,12 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
   const syncAndReconcile = async (): Promise<{ ok: boolean; error?: string }> => {
     try {
       const fetched = await options.session.fetchDesiredState()
-      latestState = fetched.state
-      await ensureSkillBlobs(options.session, fetched.state, skillBlobsDir)
+      const effectiveState = rebaseDesiredStateServerOrigin(fetched.state, persisted.serverUrl, options.publicUrl)
+      latestState = effectiveState
+      lastCheckedAt = Date.now()
+      await ensureSkillBlobs(options.session, effectiveState, skillBlobsDir)
       const lockedOverlayPath = join(profileDir(dshHome, 'web'), LOCKED_OVERLAY_FILENAME)
-      const reconciled = applyDesiredState(fetched.state, {
+      const reconciled = applyDesiredState(effectiveState, {
         dshHome,
         targetProfile: 'web',
         clientHome,
@@ -372,7 +450,7 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
             expectedWorkspaceId: workspaceId,
           },
           scheduleSync: {
-            enabled: options.personalScheduleEnabled !== false && fetched.state.schedule?.personalEnabled !== false,
+            enabled: options.personalScheduleEnabled !== false && effectiveState.schedule?.personalEnabled !== false,
             sourceDeviceId: persisted.deviceId,
           },
           hostSessionRunner: {
@@ -380,12 +458,15 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
           },
         },
       })
-      buildPluginPolicySnapshot(fetched.state, dshHome, policyHmacKey)
+      buildPluginPolicySnapshot(effectiveState, dshHome, policyHmacKey)
+      latestProblems = [...reconciled.problems]
       return reconciled.problems.length > 0
         ? { ok: true, error: reconciled.problems.join('; ') }
         : { ok: true }
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      const message = err instanceof Error ? err.message : String(err)
+      latestProblems = [message]
+      return { ok: false, error: message }
     }
   }
 
@@ -399,28 +480,44 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
     webManaged,
     backend: {
       webManaged,
-      getStatus: async () => ({
-        mode: 'enterprise',
-        runtimeEnvironment: webManaged ? 'web_managed' : 'web_cli',
-        targetUrl: persisted.serverUrl,
-        desktopVersion: runnerVersion,
-        dshVersion: null,
-        canSwitch: false,
-        enterprise: {
-          mode: 'server',
-          organization: persisted.organization.name,
-          user: persisted.user.name,
-          revision: latestState?.revision,
-          personalAllowed: false,
-          webManaged,
-          branding: latestState?.branding,
-        },
-      }),
+      getStatus: async () => {
+        const policy = summarizeEnterprisePolicy(latestState)
+        return {
+          mode: 'enterprise',
+          runtimeEnvironment: webManaged ? 'web_managed' : 'web_cli',
+          targetUrl: persisted.serverUrl,
+          desktopVersion: runnerVersion,
+          dshVersion: null,
+          canSwitch: false,
+          enterprise: {
+            mode: 'server',
+            organization: latestState?.organization.name ?? persisted.organization.name,
+            user: persisted.user.name,
+            revision: latestState?.revision,
+            signed: latestState !== undefined,
+            ...(lastCheckedAt !== undefined ? { lastCheckedAt } : {}),
+            personalAllowed: false,
+            webManaged,
+            ...(policy !== undefined ? { policy } : {}),
+            branding: latestState?.branding,
+            problems: [...latestProblems],
+          },
+        }
+      },
       getSkills: () => options.session.getSkills(),
       setSkillSubscription: async (id, installed) => {
         const res = await options.session.setSkillSubscription(id, installed)
         await syncAndReconcile()
         return res
+      },
+      listSkillSubmissions: () => options.session.listSkillSubmissions(),
+      submitSkill: async (payload) => {
+        await options.session.submitSkill(payload)
+        return options.session.listSkillSubmissions()
+      },
+      withdrawSkillSubmission: async (id) => {
+        await options.session.withdrawSkillSubmission(id)
+        return options.session.listSkillSubmissions()
       },
       getMcps: () => options.session.getMcps(),
       setMcpSubscription: async (id, installed) => {
@@ -428,7 +525,11 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
         await syncAndReconcile()
         return res
       },
-      getPlugins: () => options.session.getPlugins(),
+      getPlugins: async () => {
+        const raw = await options.session.getPlugins() as { plugins?: unknown } | null | undefined
+        const items = Array.isArray(raw?.plugins) ? raw.plugins as CompanyPluginItem[] : []
+        return { plugins: decorateWebCompanyPlugins(items, dshHome) }
+      },
       getQuotas: () => options.session.getQuotas(),
       getAccount: () => options.session.getAccount(),
       revokeDevice: async (deviceId) => {

@@ -349,3 +349,84 @@ export function UsersIcon({ size = 14, className }: IconProps) {
     </svg>
   )
 }
+
+export function PlusIcon({ size = 15, className }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.5}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <path vectorEffect="non-scaling-stroke" d="M8 3.25v9.5" />
+      <path vectorEffect="non-scaling-stroke" d="M3.25 8h9.5" />
+    </svg>
+  )
+}
+
+export function SettingsIcon({ size = 14, className }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.35}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <circle vectorEffect="non-scaling-stroke" cx="8" cy="8" r="2.25" />
+      <path vectorEffect="non-scaling-stroke" d="M13.25 8a5.25 5.25 0 0 0-.08-.9l1.18-.92-1.15-2-1.42.5a5.3 5.3 0 0 0-1.56-.9L9.95 2.3H7.65l-.27 1.48a5.3 5.3 0 0 0-1.56.9l-1.42-.5-1.15 2 1.18.92a5.25 5.25 0 0 0 0 1.8l-1.18.92 1.15 2 1.42-.5c.47.38 1 .69 1.56.9l.27 1.48h2.3l.27-1.48c.56-.21 1.09-.52 1.56-.9l1.42.5 1.15-2-1.18-.92c.05-.3.08-.6.08-.9Z" />
+    </svg>
+  )
+}
+
+export function AlertTriangleIcon({ size = 16, className }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.4}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <path vectorEffect="non-scaling-stroke" d="M6.86 2.86 1.82 11.6A1.32 1.32 0 0 0 2.96 13.6h10.08a1.32 1.32 0 0 0 1.14-2L9.14 2.86a1.32 1.32 0 0 0-2.28 0Z" />
+      <path vectorEffect="non-scaling-stroke" d="M8 6v3.25" />
+      <circle cx="8" cy="11.25" r="0.65" fill="currentColor" stroke="none" />
+    </svg>
+  )
+}
+
+export function LockIcon({ size = 12, className }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.35}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <rect vectorEffect="non-scaling-stroke" x="3.25" y="7.25" width="9.5" height="6.5" rx="1.5" />
+      <path vectorEffect="non-scaling-stroke" d="M5.5 7.25V5.25a2.5 2.5 0 0 1 5 0v2" />
+    </svg>
+  )
+}

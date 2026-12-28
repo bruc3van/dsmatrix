@@ -45,11 +45,14 @@ import {
   createOrchestratorClient,
   createOrchestratorServer,
 } from '@dsmatrix/orchestrator'
+import { defaultWorkspaceVolumeRef, VOLUME_REF_RE } from '../packages/orchestrator/src/driver-common.ts'
 import {
   bootstrapManagedWorkspaceSession,
   buildPluginPolicySnapshot,
+  decorateWebCompanyPlugins,
   deriveManagedMasterKey,
   startUserControlBridge,
+  summarizeEnterprisePolicy,
   UserSessionClient,
 } from '@dsmatrix/runner'
 import { verifyDesktopPluginPolicyHmac } from '../src/pro/enterprise/plugin-policy-cache.ts'
@@ -241,7 +244,9 @@ async function openRawWsTunnel(baseUrl, path, cookieHeader) {
 describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface sync', () => {
   test('standalone orchestrator enforces auth, allowlist, quotas, Docker Engine security options, single-flight ensure, and maxActiveContainers', async () => {
     const work = mkdtempSync(join(tmpdir(), 'dsmatrix-orch-e2e-'))
-    const dockerSock = join(work, 'docker.sock')
+    const dockerSock = process.platform === 'win32'
+      ? `\\\\.\\pipe\\dsmatrix-orch-e2e-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2)}`
+      : join(work, 'docker.sock')
     const createdPayloads = []
     const containerStates = new Map()
     const volumes = new Map()
@@ -276,6 +281,23 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
           send(200, all)
           return
         }
+        const logsMatch = /^\/containers\/([^/]+)\/logs$/u.exec(url.pathname)
+        if (method === 'GET' && logsMatch !== null) {
+          const name = decodeURIComponent(logsMatch[1])
+          const entry = containerStates.get(name)
+          if (entry === undefined) {
+            send(404, { message: 'no such container' })
+            return
+          }
+          const logBuf = Buffer.from(entry.logs ?? '', 'utf8')
+          const header = Buffer.alloc(8)
+          header[0] = 2
+          header.writeUInt32BE(logBuf.byteLength, 4)
+          const framed = Buffer.concat([header, logBuf])
+          res.writeHead(200, { 'content-type': 'application/vnd.docker.raw-stream', 'content-length': String(framed.byteLength) })
+          res.end(framed)
+          return
+        }
         const inspectMatch = /^\/containers\/([^/]+)\/json$/u.exec(url.pathname)
         if (method === 'GET' && inspectMatch !== null) {
           const name = decodeURIComponent(inspectMatch[1])
@@ -286,7 +308,12 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
           }
           send(200, {
             Id: entry.id,
-            State: { Running: entry.running },
+            Config: { Labels: entry.labels },
+            State: {
+              Running: entry.running,
+              Status: entry.running ? 'running' : 'exited',
+              ExitCode: entry.exitCode ?? 0,
+            },
             NetworkSettings: { Ports: { '3080/tcp': [{ HostIp: '127.0.0.1', HostPort: String(entry.hostPort) }] } },
           })
           return
@@ -386,7 +413,7 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
         tenantId: 'org-demo',
         userId: 'usr-1',
         workspaceId: 'ws-alpha',
-        volumeRef: 'dsm-ws-alpha',
+        volumeRef: 'dsmatrix-workspace-alpha',
         image: 'dsmatrix-web:latest',
         cpus: 2,
         memoryLimitBytes: 2 * 1024 * 1024 * 1024,
@@ -424,7 +451,8 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
         'orchestrator docker driver must never pass non-allowlisted env keys',
       )
 
-      // 4. Verify Docker Engine security hardening payload invariants.
+      // 4. Verify Docker Engine security hardening payload invariants and standardized dsmatrix-workspace-* naming.
+      assert.equal(createdPayloads[0].name, 'dsmatrix-workspace-alpha', 'workspace container must strip ws- prefix and use dsmatrix-workspace-*')
       const hc = createdPayloads[0].body.HostConfig
       assert.equal(hc.Runtime, 'runsc')
       assert.equal(hc.NetworkMode, 'dsmatrix-exec-net')
@@ -436,7 +464,7 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
       assert.equal(hc.Memory, 2 * 1024 * 1024 * 1024)
       assert.equal(hc.MemorySwap, 2 * 1024 * 1024 * 1024)
       assert.equal(hc.PidsLimit, 256)
-      assert.deepEqual(hc.Binds, ['dsm-ws-alpha:/data/workspace'])
+      assert.deepEqual(hc.Binds, ['dsmatrix-workspace-alpha:/data/workspace'])
       assert.deepEqual(hc.PortBindings['3080/tcp'], [{ HostIp: '127.0.0.1', HostPort: '' }])
 
       // Issue #14: default local Docker driver reports diskQuotaEnforced=false via /healthz,
@@ -458,14 +486,14 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
       const quotaRes = await quotaDriver.ensure({
         ...baseReq,
         workspaceId: 'ws-quota-test',
-        volumeRef: 'dsm-ws-quota-test',
+        volumeRef: 'dsmatrix-workspace-quota-test',
         diskQuotaBytes: 3 * 1024 * 1024 * 1024,
       })
       assert.equal(quotaRes.status, 'running')
-      const quotaVol = volumes.get('dsm-ws-quota-test')
+      const quotaVol = volumes.get('dsmatrix-workspace-quota-test')
       assert.equal(quotaVol?.Driver, 'xfs-quota')
       assert.equal(quotaVol?.DriverOpts?.size, '3072M')
-      const quotaCtrPayload = createdPayloads.find((p) => p.name === 'dsmatrix-ws-ws-quota-test')
+      const quotaCtrPayload = createdPayloads.find((p) => p.name === 'dsmatrix-workspace-quota-test')
       assert.deepEqual(quotaCtrPayload?.body?.HostConfig?.StorageOpt, { size: '3072M' })
       assert.throws(
         () => {
@@ -480,13 +508,82 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
         },
         /local volume driver does not support volumeSizeOption/u,
       )
-      await quotaDriver.remove('ws-quota-test', { removeVolume: true, volumeRef: 'dsm-ws-quota-test' })
+      await quotaDriver.remove('ws-quota-test', { removeVolume: true, volumeRef: 'dsmatrix-workspace-quota-test' })
+
+      // 4b. Fail fast with container exit code and decoded Docker logs when a workspace container crashes during boot.
+      let crashProbeCount = 0
+      const crashDriver = createDockerDriver({
+        socketPath: dockerSock,
+        containerRuntime: 'runsc',
+        execNetwork: 'dsmatrix-exec-net',
+        readyTimeoutMs: 5_000,
+        probeReady: async () => {
+          crashProbeCount += 1
+          const entry = containerStates.get('dsmatrix-workspace-crash-test')
+          if (entry !== undefined && crashProbeCount >= 2) {
+            entry.running = false
+            entry.exitCode = 1
+            entry.logs = '[dsmatrix-runner] Initial desired-state sync failed: test crash reason\n'
+          }
+          return false
+        },
+      })
+      const crashStart = Date.now()
+      await assert.rejects(
+        () => crashDriver.ensure({
+          ...baseReq,
+          workspaceId: 'ws-crash-test',
+          volumeRef: 'dsmatrix-workspace-crash-test',
+        }),
+        (err) => err instanceof Error
+          && /exited before becoming ready/u.test(err.message)
+          && /exitCode=1/u.test(err.message)
+          && /test crash reason/u.test(err.message),
+      )
+      assert.ok(Date.now() - crashStart < 4_000, 'crashed workspace container must fail fast instead of waiting full readyTimeoutMs')
+
+      // 4c. Backward compatibility: legacy `dsmatrix-ws-<id>` container and `dsm-ws-*` volume migrate smoothly on ensure().
+      containerStates.set('dsmatrix-ws-ws_legacy01', {
+        id: 'ctr_legacy01',
+        name: 'dsmatrix-ws-ws_legacy01',
+        hostPort: 41999,
+        labels: {
+          'dsmatrix.managed': '1',
+          'dsmatrix.workspace_id': 'ws_legacy01',
+          'dsmatrix.volume_ref': 'dsm-ws-default-ws_legacy01',
+        },
+        running: true,
+      })
+      volumes.set('dsm-ws-default-ws_legacy01', {
+        Name: 'dsm-ws-default-ws_legacy01',
+        Labels: { 'dsmatrix.workspace_id': 'ws_legacy01' },
+      })
+      const legacyStatus = await driver.status('ws_legacy01')
+      assert.equal(legacyStatus?.status, 'running', 'status() must fall back to legacy dsmatrix-ws-* container')
+      assert.equal(legacyStatus?.volumeRef, 'dsm-ws-default-ws_legacy01')
+      const migrated = await driver.ensure({
+        ...baseReq,
+        workspaceId: 'ws_legacy01',
+        volumeRef: 'dsm-ws-default-ws_legacy01',
+      })
+      assert.equal(migrated.status, 'running')
+      assert.equal(containerStates.has('dsmatrix-ws-ws_legacy01'), false, 'ensure() must replace legacy dsmatrix-ws-* container')
+      assert.equal(containerStates.has('dsmatrix-workspace-legacy01'), true, 'ensure() must create standardized dsmatrix-workspace-* container')
+      const migratedPayload = createdPayloads.find((p) => p.name === 'dsmatrix-workspace-legacy01')
+      assert.deepEqual(migratedPayload?.body?.HostConfig?.Binds, ['dsm-ws-default-ws_legacy01:/data/workspace'], 'legacy volumeRef must stay mounted across rename')
+      await driver.remove('ws_legacy01', { removeVolume: true, volumeRef: 'dsm-ws-default-ws_legacy01' })
+
+      // 4d. Fallback volumeRef stays valid under VOLUME_REF_RE even for base64url leading `-`/`_` or 1-char suffix workspace IDs.
+      for (const edgeWorkspaceId of ['ws_-AbCd1234', 'ws__AbCd1234', 'ws-a', 'ws_normal01']) {
+        const ref = defaultWorkspaceVolumeRef(edgeWorkspaceId)
+        assert.match(ref, VOLUME_REF_RE, `defaultWorkspaceVolumeRef(${edgeWorkspaceId}) must satisfy VOLUME_REF_RE, got ${ref}`)
+      }
 
       // 5. Exceeding maxActiveContainers=1 returns 503 workspace_capacity_exceeded,
       //    and cross-workspace concurrent ensure serializes admission atomically.
       createDelayMs = 0
       await assert.rejects(
-        () => client.ensure({ ...baseReq, workspaceId: 'ws-beta', volumeRef: 'dsm-ws-beta' }),
+        () => client.ensure({ ...baseReq, workspaceId: 'ws-beta', volumeRef: 'dsmatrix-workspace-beta' }),
         (err) => err.status === 503 && err.code === 'workspace_capacity_exceeded',
       )
 
@@ -495,8 +592,8 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
       assert.equal(slept.status, 'sleeping')
       createDelayMs = 30
       const raceResults = await Promise.allSettled([
-        client.ensure({ ...baseReq, workspaceId: 'ws-beta', volumeRef: 'dsm-ws-beta' }),
-        client.ensure({ ...baseReq, workspaceId: 'ws-gamma', volumeRef: 'dsm-ws-gamma' }),
+        client.ensure({ ...baseReq, workspaceId: 'ws-beta', volumeRef: 'dsmatrix-workspace-beta' }),
+        client.ensure({ ...baseReq, workspaceId: 'ws-gamma', volumeRef: 'dsmatrix-workspace-gamma' }),
       ])
       const fulfilled = raceResults.filter((r) => r.status === 'fulfilled')
       const rejected = raceResults.filter((r) => r.status === 'rejected')
@@ -505,7 +602,7 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
       assert.equal(rejected[0].reason.status, 503)
       assert.equal(rejected[0].reason.code, 'workspace_capacity_exceeded')
       const winnerId = fulfilled[0].value.workspaceId
-      await client.remove(winnerId, { removeVolume: true, volumeRef: winnerId === 'ws-beta' ? 'dsm-ws-beta' : 'dsm-ws-gamma' })
+      await client.remove(winnerId, { removeVolume: true, volumeRef: winnerId === 'ws-beta' ? 'dsmatrix-workspace-beta' : 'dsmatrix-workspace-gamma' })
 
       // Verify real orchestrator CLI subprocess honors DSMATRIX_ORCHESTRATOR_HOST / PORT / TOKEN.
       const { spawn } = await import('node:child_process')
@@ -645,8 +742,8 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
         () => driver.ensure({
           tenantId: 't1',
           userId: 'u1',
-          workspaceId: 'ws-k8s-alice',
-          volumeRef: 'dsm-ws-k8s-alice',
+          workspaceId: 'ws_k8s_alice',
+          volumeRef: 'dsmatrix-workspace-t1-k8s-alice',
           image: 'dsmatrix-virtual-desktop:latest',
           cpus: 2,
           memoryLimitBytes: 4 * 1024 * 1024 * 1024,
@@ -654,7 +751,7 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
           pidsLimit: 256,
           enableVnc: true,
           vncPort: 6080,
-          publicUrl: 'https://dsmatrix.example/app/ws-k8s-alice/',
+          publicUrl: 'https://dsmatrix.example/app/ws_k8s_alice/',
           trustedHost: 'dsmatrix.example',
           env: {
             DSMATRIX_SERVER_URL: 'http://dsmatrix-server.dsmatrix.svc.cluster.local:8080',
@@ -668,8 +765,8 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
       const ensured = await driver.ensure({
         tenantId: 't1',
         userId: 'u1',
-        workspaceId: 'ws-k8s-alice',
-        volumeRef: 'dsm-ws-k8s-alice',
+        workspaceId: 'ws_k8s_alice',
+        volumeRef: 'dsmatrix-workspace-t1-k8s-alice',
         image: 'dsmatrix-virtual-desktop:latest',
         cpus: 2,
         memoryLimitBytes: 4 * 1024 * 1024 * 1024,
@@ -677,7 +774,7 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
         pidsLimit: 256,
         enableVnc: true,
         vncPort: 6080,
-        publicUrl: 'https://dsmatrix.example/app/ws-k8s-alice/',
+        publicUrl: 'https://dsmatrix.example/app/ws_k8s_alice/',
         trustedHost: 'dsmatrix.example',
         env: {
           DSMATRIX_SERVER_URL: 'http://dsmatrix-server.dsmatrix.svc.cluster.local:8080',
@@ -688,6 +785,8 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
       assert.equal(ensured.internalEndpoint, 'http://10.244.1.42:3080')
       assert.equal(ensured.vncInternalEndpoint, 'http://10.244.1.42:6080')
       assert.ok(seenAuth.every((a) => a === 'Bearer test-sa-token'))
+      assert.equal(lastPodManifest.metadata.name, 'dsmatrix-workspace-k8s-alice', 'k8s Pod must use dsmatrix-workspace-* without ws prefix duplication')
+      assert.equal(lastPvcManifest.metadata.name, 'dsmatrix-workspace-pvc-t1-k8s-alice', 'k8s PVC must use dsmatrix-workspace-pvc-* for standardized volumeRef')
       assert.equal(lastPvcManifest.spec.storageClassName, 'fast-ssd')
       assert.equal(lastPvcManifest.spec.resources.requests.storage, '5120Mi')
       assert.equal(lastPodManifest.spec.automountServiceAccountToken, false)
@@ -736,14 +835,14 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
 
       const listed = await driver.list()
       assert.equal(listed.length, 1)
-      assert.equal(listed[0].workspaceId, 'ws-k8s-alice')
+      assert.equal(listed[0].workspaceId, 'ws_k8s_alice')
 
-      const stopped = await driver.stop('ws-k8s-alice')
+      const stopped = await driver.stop('ws_k8s_alice')
       assert.equal(stopped.status, 'sleeping')
       assert.equal(k8sPods.size, 0, 'stop must delete Pod')
       assert.equal(k8sPvcs.size, 1, 'stop must retain PVC for Scale-to-Zero')
 
-      await driver.remove('ws-k8s-alice', { removeVolume: true, volumeRef: 'dsm-ws-k8s-alice' })
+      await driver.remove('ws_k8s_alice', { removeVolume: true, volumeRef: 'dsmatrix-workspace-t1-k8s-alice' })
       assert.equal(k8sPvcs.size, 0, 'remove(removeVolume: true) must delete PVC')
       console.log('✓ kubernetes orchestrator driver verified')
     } finally {
@@ -1300,6 +1399,9 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
       assert.equal(proxyRes.status, 200)
       const proxyBody = await proxyRes.json()
       assert.equal(proxyBody.path, '/api/echo?x=1', 'proxy must strip /app/:workspaceId prefix')
+      const provisionedVolRef = liveWorkspaces.get(aliceWsId)?.volumeRef ?? ''
+      assert.match(provisionedVolRef, /^dsmatrix-workspace-[a-z0-9._-]+$/u, `new web workspace must use dsmatrix-workspace-* volumeRef, got: ${provisionedVolRef}`)
+      assert.equal(/ws[-_]ws/iu.test(provisionedVolRef), false, `volumeRef must not duplicate ws prefix, got: ${provisionedVolRef}`)
       const lastBackendReq = receivedBackendRequests.at(-1)
       assert.ok(lastBackendReq !== undefined && lastBackendReq.ticket !== 'forged-client-ticket.invalid')
       assert.equal(lastBackendReq.cookie.includes('dsmatrix_web='), false, 'proxy must strip dsmatrix_* cookies from upstream request')
@@ -1540,34 +1642,121 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
           syncPersonalSchedules: async () => ({ ok: true, synced: 0, disableExternalIds: [] }),
           syncNow: async () => ({ ok: true }),
           enterpriseAction: async () => ({ ok: true }),
+          listSkillSubmissions: async () => ({ submissions: [{ id: 'sub_a', skillId: 'skill-a', title: 'Skill A', status: 'pending', createdAt: new Date().toISOString() }] }),
+          submitSkill: async (payload) => ({ submissions: [{ id: 'sub_a', skillId: payload.skillId, title: payload.title, status: 'pending', createdAt: new Date().toISOString() }] }),
+          withdrawSkillSubmission: async () => ({ submissions: [] }),
         },
       })
       try {
-        const callBridgeAction = async (action) => {
+        const callBridgeJson = async (method, path, body) => {
           const isHttp = bridge.socketEndpoint.startsWith('http://')
-          const payload = JSON.stringify({ action })
+          const payload = body !== undefined ? JSON.stringify(body) : undefined
           const httpMod = await import('node:http')
+          const headers = {
+            authorization: `Bearer ${bridge.token}`,
+            ...(payload !== undefined ? { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(payload)) } : {}),
+          }
           return await new Promise((resolveReq, rejectReq) => {
             const opts = isHttp
-              ? { ...(() => { const u = new URL('/enterprise-action', bridge.socketEndpoint); return { hostname: u.hostname, port: u.port, path: u.pathname } })(), method: 'POST', headers: { authorization: `Bearer ${bridge.token}`, 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(payload)) } }
-              : { socketPath: bridge.socketEndpoint, path: '/enterprise-action', method: 'POST', headers: { authorization: `Bearer ${bridge.token}`, 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(payload)) } }
+              ? { ...(() => { const u = new URL(path, bridge.socketEndpoint); return { hostname: u.hostname, port: u.port, path: u.pathname } })(), method, headers }
+              : { socketPath: bridge.socketEndpoint, path, method, headers }
             const req = httpMod.request(opts, (res) => {
               const chunks = []
               res.on('data', (c) => chunks.push(c))
               res.on('end', () => resolveReq({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }))
             })
             req.on('error', rejectReq)
-            req.write(payload)
+            if (payload !== undefined) req.write(payload)
             req.end()
           })
         }
         for (const forbidden of ['use-personal', 'sign-out', 'sign-out-confirmed', 'leave-organisation']) {
-          const r = await callBridgeAction(forbidden)
+          const r = await callBridgeJson('POST', '/enterprise-action', { action: forbidden })
           assert.equal(r.status, 403, `webManaged bridge must reject ${forbidden} with 403`)
           assert.equal(r.body.error, 'web_managed_locked')
         }
+        const subListRes = await callBridgeJson('GET', '/skills/submissions')
+        assert.equal(subListRes.status, 200)
+        assert.equal(subListRes.body.submissions[0]?.id, 'sub_a')
+        const subPostRes = await callBridgeJson('POST', '/skills/submissions', { skillId: 'web-skill', title: 'Web Skill', files: { 'SKILL.md': '# Web' } })
+        assert.equal(subPostRes.status, 201)
+        assert.equal(subPostRes.body.submissions[0]?.skillId, 'web-skill')
+        const subDelRes = await callBridgeJson('DELETE', '/skills/submissions/sub_a')
+        assert.equal(subDelRes.status, 200)
+        assert.deepEqual(subDelRes.body.submissions, [])
       } finally {
         await bridge.close()
+      }
+
+      // Verify summarizeEnterprisePolicy and decorateWebCompanyPlugins (strips secret hosted registry URL and computes web profile install state).
+      {
+        const pol = summarizeEnterprisePolicy({
+          schema: 'dsmatrix/desired-state',
+          version: 1,
+          revision: 3,
+          issuedAt: new Date().toISOString(),
+          organization: { id: 'org-1', name: '迪思矩阵科技有限公司' },
+          models: {
+            default: { provider: 'corp', model: 'deepseek-chat' },
+            providers: {
+              corp: {
+                api: 'openai-completions',
+                baseURL: 'https://gw.example/v1',
+                models: [{ id: 'deepseek-chat', name: 'DeepSeek V3' }, { id: 'deepseek-reasoner' }],
+              },
+            },
+          },
+          tools: { deny: ['web_search', 'bash'] },
+        })
+        assert.deepEqual(pol, {
+          models: ['DeepSeek V3', 'deepseek-reasoner'],
+          defaultModel: 'DeepSeek V3',
+          deniedTools: ['web_search', 'bash'],
+        })
+        const fakeWebDshHome = join(work, 'web-plugins-dsh-home')
+        mkdirSync(join(fakeWebDshHome, 'profiles', 'web', 'node_modules', '@acme', 'installed-pkg'), { recursive: true })
+        writeFileSync(
+          join(fakeWebDshHome, 'profiles', 'web', 'package.json'),
+          JSON.stringify({
+            name: 'dsh-profile-web',
+            dependencies: { '@acme/installed-pkg': '1.2.0' },
+            dsh: { profile: { bundles: ['@acme/installed-pkg'] } },
+          }),
+        )
+        writeFileSync(
+          join(fakeWebDshHome, 'profiles', 'web', 'node_modules', '@acme', 'installed-pkg', 'package.json'),
+          JSON.stringify({ name: '@acme/installed-pkg', version: '1.2.0' }),
+        )
+        const decorated = decorateWebCompanyPlugins([
+          {
+            name: '@acme/installed-pkg',
+            title: 'Installed Pkg',
+            version: '1.2.0',
+            spec: '@acme/installed-pkg@1.2.0',
+            distribution: 'exact',
+            sourceType: 'hosted',
+            registry: 'https://server.example/npm/secret-user-token-xyz/',
+          },
+          {
+            name: '@acme/missing-pkg',
+            title: 'Missing Pkg',
+            version: '2.0.0',
+            spec: '@acme/missing-pkg@2.0.0',
+            distribution: 'min',
+            sourceType: 'npm',
+            registry: 'https://registry.npmjs.org',
+          },
+        ], fakeWebDshHome)
+        assert.equal(decorated.length, 2)
+        assert.equal('registry' in decorated[0], false, 'decorateWebCompanyPlugins must strip registry URL')
+        assert.equal(decorated[0].installed, true)
+        assert.equal(decorated[0].satisfied, true)
+        assert.equal(decorated[0].actionRequired, false)
+        assert.equal(decorated[0].canUninstall, false)
+        assert.equal('registry' in decorated[1], false, 'decorateWebCompanyPlugins must strip registry URL for all items')
+        assert.equal(decorated[1].installed, false)
+        assert.equal(decorated[1].satisfied, false)
+        assert.equal(decorated[1].actionRequired, true)
       }
 
       // Single-flight refresh test: 5 concurrent calls with expired accessToken must issue only 1 POST /v1/auth/token.
@@ -1763,6 +1952,138 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
         await exited
       }
       rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  })
+
+  test('docker driver caps container failure log reads and redacts sensitive secrets over loopback HTTP', async () => {
+    const http = await import('node:http')
+    const rawJwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTEyMyJ9.signaturepart99'
+    const rawSk = 'sk-dsmatrix-live123456'
+    const rawSecret = 'supersecret999'
+    const rawJsonSecret = 'jsonsecret123'
+    const boundarySecret = 'boundarysecret7890123456'
+    const tailSecrets = `Bearer ${rawJwt} ${rawSk} DSMATRIX_SERVER_SECRET=${rawSecret} {"api_key":"${rawJsonSecret}"}`
+    const afterBearer = `${boundarySecret} ${tailSecrets} `
+    const padLen = 1196 - Buffer.byteLength(afterBearer)
+    assert.ok(padLen > 0, 'test fixture padding length must be positive')
+    const boundaryTail = ` Bearer ${afterBearer}${'c'.repeat(padLen)}`
+    // Frame 1: 8-byte stdout header + 32760 bytes = 32768 bytes.
+    const frame1Payload = Buffer.alloc(32_760, 'a')
+    const frame1Header = Buffer.alloc(8)
+    frame1Header[0] = 1
+    frame1Header.writeUInt32BE(frame1Payload.byteLength, 4)
+    // Frame 2: 8-byte stderr header + 32760 bytes up to the 64 KiB cap (ending in boundaryTail)
+    // + 8192 overflow bytes so dockerRequestRaw truncates Frame 2 mid-frame.
+    const frame2PrefixLen = 32_760 - Buffer.byteLength(boundaryTail)
+    assert.ok(frame2PrefixLen > 0, 'frame 2 prefix length must be positive')
+    const frame2Payload = Buffer.concat([
+      Buffer.alloc(frame2PrefixLen, 'b'),
+      Buffer.from(boundaryTail),
+      Buffer.alloc(8_192, 'z'),
+    ])
+    const frame2Header = Buffer.alloc(8)
+    frame2Header[0] = 2
+    frame2Header.writeUInt32BE(frame2Payload.byteLength, 4)
+    const framed = Buffer.concat([frame1Header, frame1Payload, frame2Header, frame2Payload])
+    assert.ok(framed.byteLength > 64 * 1024, 'fixture stream must exceed 64 KiB log cap')
+    let logRequestSeen = false
+    const containerStates = new Map()
+    let startedOnce = false
+    const stub = http.createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const method = req.method ?? 'GET'
+      const sendJson = (status, body) => {
+        const text = JSON.stringify(body)
+        res.writeHead(status, { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(text)) })
+        res.end(text)
+      }
+      if (method === 'GET' && url.pathname.startsWith('/networks/')) {
+        sendJson(200, { Internal: false, Options: { 'com.docker.network.bridge.enable_icc': 'false' } })
+        return
+      }
+      const logsMatch = /^\/containers\/([^/]+)\/logs$/u.exec(url.pathname)
+      if (method === 'GET' && logsMatch !== null) {
+        logRequestSeen = true
+        res.writeHead(200, { 'content-type': 'application/vnd.docker.raw-stream', 'content-length': String(framed.byteLength) })
+        res.end(framed)
+        return
+      }
+      const inspectMatch = /^\/containers\/([^/]+)\/json$/u.exec(url.pathname)
+      if (method === 'GET' && inspectMatch !== null) {
+        const entry = containerStates.get(decodeURIComponent(inspectMatch[1]))
+        if (entry === undefined) {
+          sendJson(404, { message: 'no such container' })
+          return
+        }
+        sendJson(200, {
+          Id: entry.id,
+          State: { Running: !startedOnce, Status: startedOnce ? 'exited' : 'running', ExitCode: startedOnce ? 1 : 0 },
+          NetworkSettings: { Ports: { '3080/tcp': [{ HostIp: '127.0.0.1', HostPort: '33080' }] } },
+        })
+        startedOnce = true
+        return
+      }
+      if (method === 'POST' && url.pathname === '/volumes/create') {
+        sendJson(201, { Name: 'dsmatrix-workspace-redact-test' })
+        return
+      }
+      if (method === 'POST' && url.pathname === '/containers/create') {
+        const name = url.searchParams.get('name') ?? 'unknown'
+        containerStates.set(name, { id: 'cid-redact' })
+        sendJson(201, { Id: 'cid-redact' })
+        return
+      }
+      if (method === 'POST' && url.pathname.endsWith('/start')) {
+        res.writeHead(204).end()
+        return
+      }
+      sendJson(404, { message: 'unhandled route' })
+    })
+    await new Promise((ok) => stub.listen(0, '127.0.0.1', ok))
+    try {
+      const port = stub.address().port
+      const driver = createDockerDriver({
+        httpBaseUrl: `http://127.0.0.1:${String(port)}`,
+        containerRuntime: 'runc',
+        execNetwork: 'dsmatrix-exec-net',
+        readyTimeoutMs: 5_000,
+        probeReady: async () => false,
+      })
+      let errMsg = ''
+      await assert.rejects(
+        () => driver.ensure({
+          workspaceId: 'ws-redact-test',
+          userId: 'u-1',
+          tenantId: 't-1',
+          image: 'dsmatrix-web:latest',
+          volumeRef: 'dsmatrix-workspace-redact-test',
+          cpus: 1,
+          memoryLimitBytes: 512 * 1024 * 1024,
+          diskQuotaBytes: 1024 * 1024 * 1024,
+          pidsLimit: 128,
+          publicUrl: 'https://example.test/app/ws-redact-test/',
+          trustedHost: 'example.test',
+          env: { DSMATRIX_SERVER_URL: 'https://example.test' },
+        }),
+        (err) => {
+          errMsg = err instanceof Error ? err.message : String(err)
+          return /exited before becoming ready/u.test(errMsg)
+        },
+      )
+      assert.equal(logRequestSeen, true)
+      assert.equal(errMsg.includes(boundarySecret), false, 'secret straddling 1200-char boundary must be redacted')
+      assert.equal(errMsg.includes(rawJwt), false, 'raw JWT must be redacted from failure error')
+      assert.equal(errMsg.includes(rawSk), false, 'raw sk-dsmatrix token must be redacted from failure error')
+      assert.equal(errMsg.includes(rawSecret), false, 'raw env secret must be redacted from failure error')
+      assert.equal(errMsg.includes(rawJsonSecret), false, 'raw JSON api_key must be redacted from failure error')
+      assert.ok(errMsg.includes('[REDACTED]'), 'failure error should include [REDACTED] marker')
+      for (let i = 0; i < errMsg.length; i++) {
+        const code = errMsg.charCodeAt(i)
+        assert.equal(code < 0x20 || code === 0x7f, false, `failure error must not contain raw control byte 0x${code.toString(16)}`)
+      }
+      console.log('✓ docker driver loopback log cap and secret redaction verified')
+    } finally {
+      await new Promise((ok) => stub.close(ok))
     }
   })
 })

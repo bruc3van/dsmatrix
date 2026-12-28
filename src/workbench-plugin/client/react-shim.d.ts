@@ -23,6 +23,7 @@ declare namespace React {
     currentTarget: T
   }
   interface MouseEvent<T = Element> {
+    target: EventTarget | null
     preventDefault(): void
     stopPropagation(): void
     currentTarget: T
@@ -78,6 +79,7 @@ declare namespace React {
     'aria-labelledby'?: string
     'aria-controls'?: string
     'aria-modal'?: boolean | 'true' | 'false'
+    'aria-disabled'?: boolean | 'true' | 'false'
   }
   interface ButtonHTMLAttributes<T> extends HTMLAttributes<T> {
     type?: 'button' | 'submit' | 'reset'
@@ -127,6 +129,7 @@ declare namespace React {
     strokeWidth?: number | string
     strokeLinecap?: 'butt' | 'round' | 'square' | 'inherit'
     strokeLinejoin?: 'miter' | 'round' | 'bevel' | 'inherit'
+    vectorEffect?: 'none' | 'non-scaling-stroke'
   }
 }
 

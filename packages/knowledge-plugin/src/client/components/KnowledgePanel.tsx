@@ -27,8 +27,10 @@ import {
   FolderPlusIcon,
   InboxIcon,
   PinIcon,
+  PlusIcon,
   RefreshIcon,
   SearchIcon,
+  SettingsIcon,
   SlidersIcon,
   TrashIcon,
   UploadIcon,
@@ -47,6 +49,7 @@ import {
   type KnowledgeClientStore,
 } from '../store.ts'
 import type { DesktopFilesClient, KnowledgeClientContext, TranslateFn } from '../types.ts'
+import { SpaceManageModals, type SpaceManageModalState } from './SpaceManageModals.tsx'
 import { Tooltip } from './Tooltip.tsx'
 
 export function KnowledgeTabTitle({ t }: { t: TranslateFn }) {
@@ -132,6 +135,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
     error: string | null
   } | null>(null)
   const [sharersSaving, setSharersSaving] = useState(false)
+  const [spaceModal, setSpaceModal] = useState<SpaceManageModalState | null>(null)
 
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
@@ -163,6 +167,10 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
   const activeSpace: KnowledgeSpaceState | undefined = snap.spaces.find(s => s.id === selectedSpaceId) ?? snap.spaces[0]
   const activeSpaceSynced = activeSpace !== undefined && (activeSpace.syncPolicy === 'auto' || activeSpace.subscribed)
   const activeIsManager = activeSpace?.isManager === true
+  const canCreateSpace = snap.creationPolicy?.enabled === true && typeof ctx.remote.knowledge?.createSpace === 'function'
+  const createMaxSpaces = snap.creationPolicy?.maxSpacesPerCreator ?? 0
+  const createUsedSpaces = snap.creationPolicy?.createdCount ?? 0
+  const createQuotaReached = createMaxSpaces > 0 && createUsedSpaces >= createMaxSpaces
   const syncedSpacesKey = useMemo(
     () => snap.spaces.filter(s => s.syncPolicy === 'auto' || s.subscribed).map(s => s.id).sort().join('\0'),
     [snap.spaces],
@@ -269,6 +277,44 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
     sharerBackdropPointerDownRef.current = false
     setSharersDialog(null)
   }, [])
+
+  const handleCloseSpaceModal = useCallback(() => {
+    setSpaceModal(null)
+  }, [])
+  const handleOpenArchiveModal = useCallback((space: KnowledgeSpaceState) => {
+    setSpaceModal({ kind: 'archive', space })
+  }, [])
+  const handleSpaceCreated = useCallback((created: KnowledgeSpaceState) => {
+    setSpaceModal(null)
+    setSelectedSpaceId(created.id)
+    setShowReviews(false)
+    setNotice(formatText(t, 'space.createdOk', { name: created.name }))
+  }, [t])
+  const handleSpaceUpdated = useCallback((updated: KnowledgeSpaceState) => {
+    setSpaceModal(null)
+    setNotice(t('space.settingsSavedOk'))
+    setSelectedSpaceId(prev => (prev === updated.id ? updated.id : prev))
+  }, [t])
+  const handleSpaceArchived = useCallback((archived: KnowledgeSpaceState) => {
+    setSpaceModal(null)
+    setSelectedSpaceId(prev => (prev === archived.id ? null : prev))
+    setShowReviews(false)
+    setNotice(formatText(t, 'space.archivedOk', { name: archived.name }))
+  }, [t])
+  const handleSpaceMembersSaved = useCallback((spaceId: string) => {
+    setSpaceModal(null)
+    setNotice(t('space.membersSavedOk'))
+    const remote = ctx.remote.knowledge
+    if (typeof remote?.listFolderPermissions === 'function' && activeSpaceIdRef.current === spaceId) {
+      void remote.listFolderPermissions(spaceId).then((res) => {
+        if (mountedRef.current && activeSpaceIdRef.current === spaceId && res.ok) {
+          setFolderPerms(res.value)
+        }
+      }).catch((_err: unknown) => {
+        // Best-effort refresh of folder sharer counts after member list update.
+      })
+    }
+  }, [ctx, t])
 
   const sharersDialogKey = sharersDialog === null ? null : `${sharersDialog.spaceId}\0${sharersDialog.pathPrefix}`
   useEffect(() => {
@@ -1244,7 +1290,29 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
 
   const renderContent = () => {
     if (snap.spaces.length === 0) {
-      return <div className="dsh_kb_emptyState">{t('space.empty')}</div>
+      return (
+        <div className="dsh_kb_emptyState">
+          <span>{t('space.empty')}</span>
+          {canCreateSpace && (
+            <div className="dsh_kb_emptyActions">
+              <button
+                type="button"
+                className="dsh_kb_btn is-primary"
+                disabled={createQuotaReached}
+                onClick={() => setSpaceModal({ kind: 'create' })}
+              >
+                <PlusIcon size={13} />
+                <span>{t('space.createBtn')}</span>
+              </button>
+              {createQuotaReached && (
+                <span className="dsh_kb_fieldHint">
+                  {formatText(t, 'space.quotaReached', { used: createUsedSpaces, max: createMaxSpaces })}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      )
     }
     if (activeSpace === undefined) return null
 
@@ -1563,6 +1631,22 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
           )}
         </div>
         <div className="dsh_kb_panelTools">
+          {canCreateSpace && (
+            <Tooltip
+              label={createQuotaReached ? formatText(t, 'space.quotaReached', { used: createUsedSpaces, max: createMaxSpaces }) : t('space.createBtn')}
+              side="bottom"
+            >
+              <button
+                type="button"
+                className="dsh_kb_iconTool"
+                aria-label={t('space.createBtn')}
+                aria-disabled={createQuotaReached ? 'true' : undefined}
+                onClick={() => { if (!createQuotaReached) setSpaceModal({ kind: 'create' }) }}
+              >
+                <PlusIcon size={15} />
+              </button>
+            </Tooltip>
+          )}
           {activeSpace !== undefined && (
             <Tooltip label={t('panel.searchToggle')} side="bottom">
               <button
@@ -1699,6 +1783,30 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
             </span>
           </div>
           <div className="dsh_kb_spaceMetaActions">
+            {activeIsManager && activeSpace.spaceType === 'project' && typeof ctx.remote.knowledge?.updateSpaceMembers === 'function' && (
+              <Tooltip label={t('space.membersBtn')} side="top">
+                <button
+                  type="button"
+                  className="dsh_kb_iconTool"
+                  aria-label={t('space.membersBtn')}
+                  onClick={() => setSpaceModal({ kind: 'members', space: activeSpace })}
+                >
+                  <UsersIcon size={14} />
+                </button>
+              </Tooltip>
+            )}
+            {activeIsManager && typeof ctx.remote.knowledge?.updateSpace === 'function' && (
+              <Tooltip label={t('space.settingsBtn')} side="top">
+                <button
+                  type="button"
+                  className="dsh_kb_iconTool"
+                  aria-label={t('space.settingsBtn')}
+                  onClick={() => setSpaceModal({ kind: 'settings', space: activeSpace })}
+                >
+                  <SettingsIcon size={14} />
+                </button>
+              </Tooltip>
+            )}
             {activeSpaceSynced && activeSessionId !== undefined && (
               <button
                 type="button"
@@ -2050,6 +2158,20 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
         )
         return typeof document !== 'undefined' ? createPortal(modalNode, document.body) : modalNode
       })()}
+
+      <SpaceManageModals
+        ctx={ctx}
+        t={t}
+        spaces={snap.spaces}
+        creationPolicy={snap.creationPolicy}
+        modal={spaceModal}
+        onClose={handleCloseSpaceModal}
+        onOpenArchive={handleOpenArchiveModal}
+        onCreated={handleSpaceCreated}
+        onUpdated={handleSpaceUpdated}
+        onArchived={handleSpaceArchived}
+        onMembersSaved={handleSpaceMembersSaved}
+      />
     </div>
   )
 }

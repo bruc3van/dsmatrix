@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { SearchIcon } from '../icons.tsx'
 import type {
   TranslateFn,
   WorkbenchKnowledgeActions,
+  WorkbenchKnowledgeCreationPolicy,
   WorkbenchKnowledgeDocument,
   WorkbenchKnowledgeFolderPermission,
   WorkbenchKnowledgePreview,
@@ -11,6 +12,7 @@ import type {
   WorkbenchKnowledgeSubmission,
 } from '../types.ts'
 import { filterTabbableElements } from './ConfirmModal.tsx'
+import { KnowledgeSpaceModals, type WorkbenchKbSpaceModal } from './KnowledgeSpaceModals.tsx'
 import { Tooltip } from './Tooltip.tsx'
 
 export interface WorkbenchKbTreeNode {
@@ -395,6 +397,7 @@ export interface KnowledgeTabProps {
   syncing: boolean
   authError: string | null
   spaces: WorkbenchKnowledgeSpace[]
+  creationPolicy?: WorkbenchKnowledgeCreationPolicy | null
   actions?: WorkbenchKnowledgeActions
   onRefreshEnterprise?: () => Promise<{ ok: boolean; error?: string }>
   t: TranslateFn
@@ -410,7 +413,7 @@ interface ContainerLike {
   querySelectorAll?: (selector: string) => ArrayLike<FocusTargetLike>
 }
 
-export function KnowledgeTab({ available, syncing, authError, spaces, actions, onRefreshEnterprise, t }: KnowledgeTabProps) {
+export function KnowledgeTab({ available, syncing, authError, spaces, creationPolicy, actions, onRefreshEnterprise, t }: KnowledgeTabProps) {
   const [selectedSpaceId, setSelectedSpaceId] = useState<string | null>(null)
   const [docs, setDocs] = useState<WorkbenchKnowledgeDocument[]>([])
   const [docsLoading, setDocsLoading] = useState(false)
@@ -447,6 +450,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
   const [renameDialog, setRenameDialog] = useState<{ kind: 'folder'; fromPath: string; value: string } | { kind: 'doc'; docId: string; fromPath: string; value: string } | null>(null)
   const [deleteDialog, setDeleteDialog] = useState<{ kind: 'doc'; docId: string; name: string } | { kind: 'folder'; path: string; recursive: boolean } | null>(null)
   const [sharersDialog, setSharersDialog] = useState<{ pathPrefix: string; members: WorkbenchKnowledgeSpaceMember[]; selectedIds: Set<string>; query: string; loading: boolean } | null>(null)
+  const [spaceModal, setSpaceModal] = useState<WorkbenchKbSpaceModal | null>(null)
   const [dialogBusy, setDialogBusy] = useState(false)
 
   const mountedRef = useRef(true)
@@ -1339,6 +1343,48 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
     return rows
   }
 
+  const canCreateSpace = creationPolicy?.enabled === true && actions?.createSpace !== undefined
+  const createMaxSpaces = creationPolicy?.maxSpacesPerCreator ?? 0
+  const createUsedSpaces = creationPolicy?.createdCount ?? 0
+  const createQuotaReached = createMaxSpaces > 0 && createUsedSpaces >= createMaxSpaces
+
+  const handleCloseSpaceModal = useCallback(() => {
+    setSpaceModal(null)
+  }, [])
+  const handleOpenArchiveModal = useCallback((space: WorkbenchKnowledgeSpace) => {
+    setSpaceModal({ kind: 'archive', space })
+  }, [])
+  const handleSpaceCreated = useCallback((created: WorkbenchKnowledgeSpace) => {
+    setSpaceModal(null)
+    setSelectedSpaceId(created.id)
+    setSelectedFolder('')
+    setSearch('')
+    setViewMode('files')
+    loadedSpaceKeyRef.current = ''
+    setSyncEpoch(n => n + 1)
+    setFeedback({ text: t('wb.kb.createdOk', { name: created.name }), isError: false })
+  }, [t])
+  const handleSpaceUpdated = useCallback(() => {
+    setSpaceModal(null)
+    loadedSpaceKeyRef.current = ''
+    setSyncEpoch(n => n + 1)
+    setFeedback({ text: t('wb.kb.spaceSettingsSaved'), isError: false })
+  }, [t])
+  const handleSpaceArchived = useCallback((archived: WorkbenchKnowledgeSpace) => {
+    setSpaceModal(null)
+    setSelectedSpaceId(prev => (prev === archived.id ? null : prev))
+    setSelectedFolder('')
+    setSearch('')
+    loadedSpaceKeyRef.current = ''
+    setSyncEpoch(n => n + 1)
+    setFeedback({ text: t('wb.kb.archivedOk', { name: archived.name }), isError: false })
+  }, [t])
+  const handleSpaceMembersSaved = useCallback(() => {
+    setSpaceModal(null)
+    setSyncEpoch(n => n + 1)
+    setFeedback({ text: t('wb.kb.spaceMembersSaved'), isError: false })
+  }, [t])
+
   if (!available) {
     return (
       <div className="dsh_wb_empty">
@@ -1370,16 +1416,48 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
     </>
   )
 
+  const spaceManageModals = (
+    <KnowledgeSpaceModals
+      modal={spaceModal}
+      spaces={spaces}
+      creationPolicy={creationPolicy}
+      actions={actions}
+      t={t}
+      onClose={handleCloseSpaceModal}
+      onOpenArchive={handleOpenArchiveModal}
+      onCreated={handleSpaceCreated}
+      onUpdated={handleSpaceUpdated}
+      onArchived={handleSpaceArchived}
+      onMembersSaved={handleSpaceMembersSaved}
+    />
+  )
+
   if (spaces.length === 0) {
     return (
       <div className="dsh_wb_kb_wrap">
         {statusNotices}
         <div className="dsh_wb_empty">
           <p>{t('wb.kb.emptySpaces')}</p>
-          <button type="button" className="dsh_wb_btn" disabled={syncing || syncBusy} onClick={() => { void handleSync() }}>
-            {syncing || syncBusy ? t('wb.syncing') : t('wb.kb.syncNow')}
-          </button>
+          <div className="dsh_wb_kb_emptyActions">
+            {canCreateSpace && (
+              <button
+                type="button"
+                className="dsh_wb_btn is-primary"
+                disabled={createQuotaReached}
+                onClick={() => setSpaceModal({ kind: 'create' })}
+              >
+                {t('wb.kb.createSpace')}
+              </button>
+            )}
+            <button type="button" className="dsh_wb_btn" disabled={syncing || syncBusy} onClick={() => { void handleSync() }}>
+              {syncing || syncBusy ? t('wb.syncing') : t('wb.kb.syncNow')}
+            </button>
+          </div>
+          {canCreateSpace && createQuotaReached && (
+            <p className="dsh_wb_kb_fieldHint">{t('wb.kb.quotaReached', { used: createUsedSpaces, max: createMaxSpaces })}</p>
+          )}
         </div>
+        {spaceManageModals}
       </div>
     )
   }
@@ -1392,9 +1470,27 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
         <aside className="dsh_wb_kb_sidebar">
           <div className="dsh_wb_kb_sideHead">
             <span className="dsh_wb_kb_sideTitle">{t('wb.kb.spaces')}</span>
-            <button type="button" className="dsh_wb_btn" disabled={syncing || syncBusy} onClick={() => { void handleSync() }}>
-              {syncing || syncBusy ? t('wb.syncing') : t('wb.kb.syncNow')}
-            </button>
+            <div className="dsh_wb_kb_sideHeadBtns">
+              {canCreateSpace && (
+                <Tooltip
+                  label={createQuotaReached ? t('wb.kb.quotaReached', { used: createUsedSpaces, max: createMaxSpaces }) : t('wb.kb.createSpace')}
+                  side="top"
+                >
+                  <button
+                    type="button"
+                    className="dsh_wb_btn"
+                    aria-label={t('wb.kb.createSpace')}
+                    aria-disabled={createQuotaReached ? 'true' : undefined}
+                    onClick={() => { if (!createQuotaReached) setSpaceModal({ kind: 'create' }) }}
+                  >
+                    {t('wb.kb.createSpaceShort')}
+                  </button>
+                </Tooltip>
+              )}
+              <button type="button" className="dsh_wb_btn" disabled={syncing || syncBusy} onClick={() => { void handleSync() }}>
+                {syncing || syncBusy ? t('wb.syncing') : t('wb.kb.syncNow')}
+              </button>
+            </div>
           </div>
 
           <div className="dsh_wb_kb_spaceList">
@@ -1476,7 +1572,9 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
           {(() => {
             const hasViewTabs = actions?.listSubmissions !== undefined
             const hasSharersBtn = selectedFolder !== '' && activeIsManager && actions?.setFolderSharers !== undefined
-            const hasToolbarBtns = viewMode === 'files' && (hasSharersBtn || canCreateInCurrentFolder || canUploadInCurrentFolder)
+            const hasMembersBtn = activeSpace !== null && activeIsManager && activeSpace.spaceType === 'project' && actions?.updateSpaceMembers !== undefined
+            const hasSettingsBtn = activeSpace !== null && activeIsManager && actions?.updateSpace !== undefined
+            const hasToolbarBtns = viewMode === 'files' && (hasMembersBtn || hasSettingsBtn || hasSharersBtn || canCreateInCurrentFolder || canUploadInCurrentFolder)
             if (!hasViewTabs && !hasToolbarBtns) return null
             return (
               <div className="dsh_wb_kb_viewBar">
@@ -1515,6 +1613,24 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
                 ) : <div />}
                 {hasToolbarBtns && (
                   <div className="dsh_wb_kb_toolbarBtns">
+                    {hasMembersBtn && activeSpace !== null && (
+                      <button
+                        type="button"
+                        className="dsh_wb_btn"
+                        onClick={() => { setSpaceModal({ kind: 'members', space: activeSpace }) }}
+                      >
+                        {t('wb.kb.spaceMembers')}
+                      </button>
+                    )}
+                    {hasSettingsBtn && activeSpace !== null && (
+                      <button
+                        type="button"
+                        className="dsh_wb_btn"
+                        onClick={() => { setSpaceModal({ kind: 'settings', space: activeSpace }) }}
+                      >
+                        {t('wb.kb.spaceSettings')}
+                      </button>
+                    )}
                     {hasSharersBtn && (() => {
                       const currentSharerCount = sharersCountByFolder.get(normalizeKbPrefix(selectedFolder)) ?? 0
                       return (
@@ -2141,6 +2257,8 @@ export function KnowledgeTab({ available, syncing, authError, spaces, actions, o
           </div>
         </div>
       )}
+
+      {spaceManageModals}
     </div>
   )
 }

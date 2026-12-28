@@ -1,0 +1,427 @@
+# 托管工作区弹性档位治理、Agent 自主升档与池化隔离浏览器技术方案
+
+- 日期：2026-12-28
+- 状态：待实施（经代码基线审查修订）
+- 基线版本：`v2.3.0-rc.3` / `console-v2.3.0-rc.3`（当前工作树基线 `PROTOCOL_VERSION = 17`、`Migration 39`；本方案演进至 `PROTOCOL_VERSION = 18`、`Migration 40`）
+- 关联文档：[统一执行节点、Web 工作台与自主任务调度技术设计](unified-execution-and-automation-design.md)、[企业安全护栏与网关防泄漏技术设计](security-guardrails-design.md)、[统一前端与 UI 设计规范](ui-design-guide.md)、[ADR-0003](adr/0003-signatures-and-device-proof.md)、[ADR-0004](adr/0004-hard-and-soft-controls.md)、[ADR-0005](adr/0005-portable-storage-tenant-id.md)
+
+---
+
+## 一、目标与边界
+
+### 1.1 交付目标
+
+本方案覆盖**桌面客户端、网页工作台、企业 IM**三端统一执行链路，将策略化工作区档位治理、桌面端「本地默认执行 + 显式转交云端」、云端任务由 Agent 两阶段自主升档与原位续跑、强制代理出站的池化隔离浏览器、声明式编排档位与两级闲置成本回收整合为一次完整交付，解决以下工程问题：
+
+1. **三端职责清晰与零手动容器切换**：
+   - **桌面客户端**保持本地执行默认行为，并在服务端启用编排器且场景包允许时，在对话输入栏工具区提供「转交云端工作区执行」快捷动作并在企业工作台「执行与审批」页提供按需建区派单面板，满足合盖续跑、释放本机键鼠与隔离执行需求；
+   - **网页工作台、企业 IM 与桌面转交的云端任务**均在个人云端持久卷内运行，管理员通过场景包授予升档权限与配额边界，成员无需感知底层容器档位；当任务需要完整桌面 GUI 或人工登录接管时，由 Agent 经两阶段优雅移交协议自主触发升档并在新容器主 Host 内恢复原会话（含 IM 渠道进度通知、上下文继承与父子运行链路追踪）。
+2. **解耦轻量网页能力与重型桌面算力**：通过独立部署且内置受控出口代理的池化隔离浏览器服务，使轻量 `web` 工作区与无头执行节点直接具备安全的网页访问、DOM 交互与整页截图能力，将完整 Linux 桌面 GUI、多桌面应用协同与人工登录/验证码接管收敛至 `virtual_desktop` 持久容器。
+3. **建立可扩展的声明式档位抽象**：在编排层以 `WorkspaceTierSpec` 统一声明各档位镜像、CPU/内存/SHM/PIDs 上限与经白名单校验的 `runtimeClass`，消除历史数据库列值对轻量档位内存上限的污染，兼容后续扩展微虚拟机（gVisor / Kata）或高算力档位。
+4. **构建无竞态的自动化成本回收闭环**：建立租户级分档并发互斥配额与“默认轻量 `web` → 任务按需由 Agent 自主升档 → 闲置自动回落 `web` / 休眠”的全自动成本控制闭环。
+
+### 1.2 范围边界
+
+1. 网页端企业工作台挂载与容器首次引导链路已独立收敛，不列入本方案范围。
+2. 严格遵守 `upstream/deepseek-harness` 只读子模块策略（`upstream-patches/` 新增补丁数为 `0`），全部能力通过 `packages/protocol`、`packages/orchestrator`、`packages/browser-pool`、`packages/runtime-reconciler`、`packages/enterprise-host-plugin`、`packages/runner`、`apps/server`、`apps/console` 与 `src/workbench-plugin` 交付。
+
+---
+
+## 二、总体架构（双层执行边界 + 单一持久卷 + 受控出口池化浏览器）
+
+### 2.1 双层执行边界设计
+
+| 边界层级 | 文件系统与事件流关系 | 触发方式 | 设计动因 |
+|---|---|---|---|
+| **桌面端：本地会话 vs 云端运行** | 本机磁盘与云端持久卷相互隔离；本地对话读取本机 `SessionController`，云端运行事件经 `task_run_events` 流式回传至工作台 | **默认本地执行**；通过输入栏「转交云端执行」动作按钮或工作台「执行与审批」显式派发至云端（自动跳转云端运行实时视图） | 遵循零上游补丁约束，避免跨文件系统隐式切换导致本机 `@path` 引用与未上传附件静默失效 |
+| **云端内部：`web` → `virtual_desktop`** | 共享同一份个人持久化数据卷（`/data/workspace`）与会话持久化目录 | **由 Agent 两阶段自主升档** + 闲置自动回落 | 同卷内工作区文件、会话 JSONL 与托管凭据保持连续，成员无需手动切换容器档位 |
+
+### 2.2 总体架构图
+
+```mermaid
+flowchart TB
+  subgraph Entry["访问入口"]
+    DESKTOP["桌面客户端 (本地默认 / 显式转交云端)"]
+    WEB_UI["浏览器访问 /app/:workspaceId/"]
+    IM["企业 IM (飞书 / 钉钉 / 企业微信)"]
+    CONSOLE["管理控制台 /console/"]
+  end
+
+  subgraph Control["控制平面 (apps/server)"]
+    POLICY["场景包策略合成 (workspace + cua + security)"]
+    WS_API["工作区路由与两阶段升档 API (/v1/workspace, /v1/workspace/escalate, /v1/runs)"]
+    APPROVAL["高危操作审批与人工接管总线 (approval_requests)"]
+    B_PROXY["浏览器网关 (/v1/browser/*: 设备/Runner 证明鉴权 + 会话绑定 + 硬 DLP + 审计)"]
+    REAPER["两级闲置回收巡检器"]
+    DB["PostgreSQL / SQLite (Migration 40)"]
+  end
+
+  subgraph Compute["编排与执行平面"]
+    ORCH["容器编排器 (packages/orchestrator + WorkspaceTierSpec)"]
+    BP["池化隔离浏览器 (packages/browser-pool + 内置受控出口代理)"]
+    W1["轻量标准工作区 (web: 2 vCPU / 2 GiB)"]
+    W2["完整虚拟桌面 (virtual_desktop: 2 vCPU / 4 GiB + Xvfb + CUA + noVNC)"]
+    RUNNER["无头任务节点池 (dsmatrix-runner)"]
+    VOL["个人持久数据卷 (dsmatrix-workspace-* / PVC)"]
+  end
+
+  DESKTOP -->|"转交云端执行 (按需建区 + 工作台实时流)"| WS_API
+  WEB_UI --> WS_API
+  IM --> WS_API
+  CONSOLE --> POLICY
+  POLICY --> DB
+  WS_API --> DB
+  WS_API --> ORCH
+  REAPER --> ORCH
+  ORCH --> W1
+  ORCH --> W2
+  W1 --- VOL
+  W2 --- VOL
+  W1 -->|"ControlBridge + Ed25519 设备证明"| B_PROXY
+  RUNNER -->|"Runner 证明 + LeaseToken"| B_PROXY
+  B_PROXY -->|"dsmatrix-browser-net 单向调用"| BP
+  W1 -->|"阶段 1: 请求升档并收敛当前 Turn / 阶段 2: Turn 落盘 ACK 后切容器"| WS_API
+  W2 <-->|"高危桌面操控审批与限时 noVNC 接管"| APPROVAL
+```
+
+### 2.3 各运行层职责划分
+
+| 运行层 | 默认规格 | 职责与能力 | 状态与网络边界 |
+|---|---|---|---|
+| **轻量标准工作区（`web`）** | 2 vCPU / 2 GiB | 日常对话、代码与办公文档处理、知识库检索、受控 MCP 调用；经本地控制桥与服务端网关调用池化浏览器 | 挂载个人持久卷 `/data/workspace`；驻留 `dsmatrix-exec-net`（`enable_icc=false`） |
+| **完整虚拟桌面（`virtual_desktop`）** | 2 vCPU / 4 GiB + 512 MiB SHM | Xvfb + Fluxbox + Chromium + `cua-driver` + 限时 HTML5 noVNC；承载完整 Linux 桌面 GUI、多窗口协同与人工登录/验证码接管 | 复用同一份个人持久卷 `/data/workspace`；驻留 `dsmatrix-exec-net` |
+| **池化隔离浏览器（`dsmatrix-browser-pool`）** | 独立服务，全局与单用户双级限流 | 无持久状态 Chromium 隔离上下文池；强制所有主文档与页内子请求经内置受控出口代理完成唯一 DNS 解析与公网 IP 校验 | 无状态（销毁上下文即清理临时目录）；驻留独立 `dsmatrix-browser-net` |
+| **声明式档位注册表（`WorkspaceTierSpec`）** | 编排层配置 | 按档位权威定义镜像、CPU/内存/SHM/PIDs 上限与白名单内的 `runtimeClass`（`runc` / `runsc` / K8s `RuntimeClass`） | 无状态服务端与编排器配置 |
+
+---
+
+## 三、协议、三态策略与数据模型（`PROTOCOL_VERSION = 18`、`Migration 40`）
+
+### 3.1 协议扩展与场景包三态策略（`packages/protocol`）
+
+将 `PROTOCOL_VERSION` 由 `17` 升级至 `18`。为解决多场景包叠加时“全员基础场景包未开启即否决岗位场景包授权，或缺少显式封禁能力”的二态布尔矛盾，对默认关闭的授权项采用 `'enabled' | 'disabled'`（省略表示继承）三态模型：
+
+1. **`ProfileSpec.workspace`（管理员在场景包中编辑的策略层）**：
+   ```ts
+   export type WebWorkspaceKind = 'web' | 'virtual_desktop'
+   export type WorkspaceCapabilityPolicyMode = 'enabled' | 'disabled'
+
+   export interface ProfileWorkspacePolicySpec {
+     /** 是否允许成员使用云端托管工作区（显式设为 false 时禁止建区与转交；省略表示不限制）。 */
+     cloudExecutionEnabled?: boolean
+     /** 首次创建个人托管工作区时的默认档位。 */
+     defaultKind?: WebWorkspaceKind
+     /** 允许使用的工作区档位集合（如仅限制轻量档位可设为 ['web']）。 */
+     allowedKinds?: WebWorkspaceKind[]
+     /** Agent 自主升档至虚拟桌面的三态策略：'disabled' 强制禁止 > 'enabled' 授予允许 > undefined 继承（均未配置时最终为 false）。 */
+     autoEscalateMode?: WorkspaceCapabilityPolicyMode
+     /** 调用托管池化浏览器的三态策略：'disabled' 强制禁止 > 'enabled' 授予允许 > undefined 继承（均未配置时最终为 false）。 */
+     browserPoolMode?: WorkspaceCapabilityPolicyMode
+     /** 虚拟桌面无 GUI / VNC 活动后触发自动降档或休眠的空闲分钟数（范围 5–1440）。 */
+     vdIdleDemoteMinutes?: number
+   }
+   ```
+   - `validateProfileSpec` 静态一致性校验：同一场景包内若 `allowedKinds` 显式排除了 `'virtual_desktop'`，则同时配置 `defaultKind === 'virtual_desktop'` 或 `autoEscalateMode === 'enabled'` 直接判定校验失败并指出冲突路径。
+
+2. **`DesiredState.workspace`（服务端结合部署环境裁剪后下发给端侧的最终有效策略）**：
+   ```ts
+   export interface DesiredWorkspacePolicy {
+     cloudExecutionEnabled: boolean
+     defaultKind: WebWorkspaceKind
+     allowedKinds: WebWorkspaceKind[]
+     autoEscalate: boolean
+     browserPoolEnabled: boolean
+     vdIdleDemoteMinutes: number
+   }
+   ```
+   - 在 `apps/server/src/compose.ts` 的 `ComposeCapabilities`、`resolveComposeCapabilities`（`protocol >= 18`）、`normalizeComposeCapabilities` 与 `capabilitiesCacheTag` 中同步注册 `workspacePolicy` 能力位；连接 `PROTOCOL_VERSION < 18` 的客户端时自动裁剪 `DesiredState.workspace`，并通过独立缓存标识防止新旧协议客户端串用内存合成缓存。
+
+### 3.2 多场景包代数合并与服务端环境裁剪规则
+
+策略合成严格拆分为两层，保持 `packages/protocol` 纯函数零环境依赖：
+
+1. **第一层：`mergeProfiles` 纯代数单调合并（`packages/protocol/src/profile.ts`）**：
+   - `cloudExecutionEnabled`：任一命中场景包显式设为 `false` 则合并结果为 `false`；否则保留已声明的 `true` 或 `undefined`；
+   - `autoEscalateMode`、`browserPoolMode`：按严格度等级 `'disabled' (2) > 'enabled' (1) > undefined (0)` 取最大值；
+   - `vdIdleDemoteMinutes`：在所有显式声明的数值中取最小值；
+   - `allowedKinds`：存在显式声明时求交集，且始终保留 `'web'` 作为基础档位；若合并后的 `allowedKinds` 不含 `'virtual_desktop'`，自动清除合并结果中的 `defaultKind: 'virtual_desktop'`，并将非 `'disabled'` 的 `autoEscalateMode` 收窄为 `undefined`；
+   - `defaultKind`：在 `allowedKinds` 允许的前提下，按场景包优先级（个人 > 群组 > 部门 > 全组织）取最具体层的显式值。
+2. **第二层：`compose.ts` 结合服务端运行环境生成 `DesiredWorkspacePolicy`**：
+   - `cloudExecutionEnabled`：编排器未启用时强制为 `false`；编排器已启用时，`merged.cloudExecutionEnabled !== false` 即为 `true`；
+   - `allowedKinds`：若未配置 `DSMATRIX_VIRTUAL_DESKTOP_IMAGE` 或 `!cloudExecutionEnabled`，强制收敛为 `['web']`；
+   - `defaultKind`：`allowedKinds.includes('virtual_desktop') && merged.defaultKind === 'virtual_desktop'` 时为 `'virtual_desktop'`，其余情况统一为 `'web'`；
+   - `autoEscalate`：仅当 `cloudExecutionEnabled && allowedKinds.includes('virtual_desktop') && merged.autoEscalateMode === 'enabled'` 时为 `true`，其余情况均为 `false`（fail-closed）；
+   - `browserPoolEnabled`：仅当服务端已配置 `DSMATRIX_BROWSER_POOL_URL` 且 `merged.browserPoolMode === 'enabled'` 时为 `true`，否则强制裁剪为 `false`（确保服务端未部署浏览器池时不会向模型注册不可用的工具）；对于无头 `service_job`，由服务账号关联场景包的 `browserPoolMode` 与任务级安全配置（未禁用 `network` 能力域）共同决定；
+   - `vdIdleDemoteMinutes`：取 `min(merged.vdIdleDemoteMinutes ?? +∞, DSMATRIX_VD_IDLE_DEMOTE_MINUTES)`。
+3. **与安全基线及管理员锁定的优先级关系**：
+   - 当最终生效策略中 `cua.mode === 'disabled'` 或安全护栏禁用 `desktop-automation` 能力域时，即使容器处于 `virtual_desktop` 档位，仍强制在 `reconcile.ts` 中禁用 `cua-driver-mcp` 与桌面操控工具；
+   - 管理员在控制台开启单工作区 `kind_locked_by_admin = 1` 后，服务端拒绝一切 Agent 自主升档请求与闲置自动降档。
+
+### 3.3 数据库增量迁移（`apps/server/src/migrations.ts` — Migration 40）
+
+遵循 [ADR-0005](adr/0005-portable-storage-tenant-id.md)，仅使用 PostgreSQL 与 SQLite 可移植子集：
+
+```sql
+ALTER TABLE web_workspaces ADD COLUMN kind_locked_by_admin INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE web_workspaces ADD COLUMN last_gui_active_at BIGINT;
+CREATE INDEX IF NOT EXISTS web_workspaces_tenant_kind_status
+  ON web_workspaces (tenant_id, workspace_kind, status);
+ALTER TABLE task_runs ADD COLUMN parent_run_id TEXT;
+ALTER TABLE task_runs ADD COLUMN handed_off_to_run_id TEXT;
+ALTER TABLE task_runs ADD COLUMN im_provider TEXT;
+ALTER TABLE task_runs ADD COLUMN im_chat_id TEXT;
+CREATE INDEX IF NOT EXISTS task_runs_parent
+  ON task_runs (tenant_id, parent_run_id);
+```
+
+- `TaskRunStatus`（`packages/protocol/src/automation.ts`）新增终态 `'handed_off'`，仅用于因自主升档将执行权移交至子续跑任务的父运行记录（`handed_off_to_run_id` 指向新创建的子运行 ID），不触发失败或取消告警。
+- `TaskRunTriggerKind` 新增 `'escalation_resume'`，复用 `task_runs` 既有租约与事件流基础设施。
+- 全仓所有针对 `TaskRunStatus` 与 `TaskRunTriggerKind` 的 `switch` 分支同步补齐处理逻辑，确保通过 `assertNever` 编译与静态门禁。
+
+### 3.4 新增服务端与浏览器池环境变量
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `DSMATRIX_VIRTUAL_DESKTOP_MAX_ACTIVE` | `5` | 租户级处于 `starting` / `running` 的 `virtual_desktop` 并发子配额上限（受总活跃工作区上限约束） |
+| `DSMATRIX_VD_IDLE_DEMOTE_MINUTES` | `15` | 服务端全局虚拟桌面无 GUI 活动降档/休眠默认阈值（分钟） |
+| `DSMATRIX_BROWSER_POOL_URL` | 空（未启用） | 托管池化浏览器服务内部地址（如 `http://browser-pool:8092`） |
+| `DSMATRIX_BROWSER_POOL_TOKEN` | 空（启用时必填，≥ 32 字节） | 服务端与池化浏览器之间的内部 Bearer 鉴权密钥 |
+| `DSMATRIX_BROWSER_POOL_MAX_SESSIONS` | `10` | 池化浏览器全局最大并发隔离上下文数 |
+| `DSMATRIX_BROWSER_POOL_MAX_PER_USER` | `2` | 单成员（或单服务账号运行）同时持有的最大池化浏览器上下文数 |
+
+---
+
+## 四、全入口执行路由、两阶段自主升档与主 Host 就地续跑
+
+### 4.1 三入口路由与桌面端「本地默认 + 显式转交云端」
+
+1. **桌面客户端（零上游补丁可达动线）**：
+   - 本地新建与常规对话保持在本地桌面 Host 执行，直接访问本机目录与本地工具。
+   - 当服务端已启用编排器且当前成员 `DesiredState.workspace.cloudExecutionEnabled === true` 时：
+     - **输入栏快捷转交按钮**：在 `conversation.input.left` 槽位挂载 28×28 R8 纯图标按钮「转交云端工作区执行」（配 `Tooltip` 与 `aria-label`）。点击时读取当前草稿文本；若草稿包含本机 `@path` 引用或未上传附件，弹出 R28 确认框提示云端持久卷与本机磁盘相互独立；确认后调用 `POST /v1/runs`（`{ targetCloudWorkspace: true, prompt }`），清空本地草稿并通过 `ctx.layout.selectPanel` 自动跳转至企业工作台「执行与审批」对应云端运行的实时详情页；
+     - **工作台按需建区与派单**：`GET /v1/computer-nodes` 对尚未初始化 `web_workspaces` 行的授权成员返回虚拟占位节点（`workspaceProvisioning: 'on_demand'`、`workspaceKind: policy.defaultKind`），支持在工作台「执行与审批」直接选定该节点发起任务；
+     - **`POST /v1/runs` 自动建区**：收到 `{ targetCloudWorkspace: true, prompt, dshSessionId?, permissionMode?, timeoutSeconds? }` 时，服务端校验 `policy.cloudExecutionEnabled === true`，在事务内调用 `getOrCreateWorkspace(person.id, { workspaceKind: policy.defaultKind })` 并写入 `task_runs`（`target_workspace_id = ws.id`、`trigger_kind = 'remote'`），随后异步调用 `ensureWorkspaceRunning` 唤醒容器执行。
+2. **网页工作台（`/app/`）**：
+   - 访问 `/app/` 时校验 `policy.cloudExecutionEnabled === true`（未授权返回双语受限提示页），按 `policy.defaultKind` 创建或唤醒个人托管工作区；常规网页读取与截图走池化浏览器，遇桌面 GUI 或人工登录接管需求时由 Agent 自主触发升档。
+3. **企业 IM（飞书 / 钉钉 / 企业微信）**：
+   - **IM → `web_workspace`**：在 Webhook 入站处新增目标成员合成策略校验（`policy.cloudExecutionEnabled === false` 时拒绝建区并向 IM 回复策略受限提示）；首次自动建区时传入 `workspaceKind: policy.defaultKind`，调用 `createMemberRun` 时将 `im_provider` 与 `im_chat_id` 持久化入 `task_runs`；
+   - **IM → `service_job`**（无头 Runner 池）：按服务账号策略与出站安全规则调用池化隔离浏览器，不触发个人虚拟桌面升档；
+   - **IM → `computer_node`**（物理电脑）：直接在本机物理桌面执行，不触发云端容器升档。
+
+### 4.2 两阶段优雅移交与新容器主 Host 就绪门控
+
+为消除“升档请求期间杀停容器导致会话 JSONL 悬空未闭合”以及“新容器启动瞬间 `deviceRunPollLoop` 早于 `dsh web` 插件就绪导致续跑报错或写锁冲突”两项竞态，采用**两阶段优雅移交协议**与**主 Host 就绪等待门控**：
+
+```mermaid
+sequenceDiagram
+  participant Agent as 旧 web 容器 (Agent / Host)
+  participant Bridge as 本地 ControlBridge
+  participant Server as apps/server
+  participant Orch as packages/orchestrator
+  participant NewHost as 新 virtual_desktop 容器
+
+  Agent->>Bridge: 1. 调用 dsmatrix_escalate_virtual_desktop(reason, resumePrompt?)
+  Bridge->>Server: 2. POST /v1/workspace/escalate (Ed25519 设备证明 + rootSessionId + currentRunId?)
+  Note over Server: 租户配额锁 + 单飞校验 + UPSERT session_catalog<br/>父运行置为 handed_off + 创建 escalation_resume 子运行
+  Server-->>Bridge: 3. 202 Accepted { status: 'escalating', resumeRunId }
+  Bridge-->>Agent: 4. 返回确定性工具结果并立即 abort/cancel 根会话当前 Turn
+  Note over Agent: 闭合 tool/result 与 turn/end，JSONL 完整落盘
+  Agent->>Bridge: 5. Turn 结束后发送 POST /workspace/escalate-ack
+  Bridge->>Server: 6. POST /v1/workspace/escalate-ack (或服务端 5s 兜底超时触发)
+  Note over Server: 工作区保持 starting 原地占槽，推送三渠道过渡状态
+  Server->>Orch: 7. stop(web) -> 更新 workspace_kind='virtual_desktop' -> ensure(virtual_desktop)
+  Orch-->>NewHost: 8. 挂载同一 /data/workspace 卷启动
+  Note over NewHost: deviceRunPollLoop 领取 escalation_resume<br/>等待 waitForHostSessionRunner 就绪后经 dispatchHostRun 原位恢复
+```
+
+1. **阶段 1：状态查询与移交登记接口（`apps/server/src/app.ts`）**：
+   - **`GET /v1/workspace`**（支持网页会话 Cookie 与设备证明鉴权）：返回 `workspaceId`、`workspaceKind`、`status`、`provisioned`、`cloudExecutionEnabled`、`allowedKinds`、`autoEscalate`、`browserPoolEnabled`、`lockedByAdmin`、`virtualDesktopAvailable` 与分档配额摘要。
+   - **`POST /v1/workspace/escalate`**（仅限当前工作区本人设备经本地控制桥携带 Ed25519 设备证明发起）：
+     - 请求体：`{ targetKind: 'virtual_desktop', sessionId: string, reason: string, currentRunId?: string, resumePrompt?: string }`
+     - **前置校验与租户级配额互斥**：
+       1. 校验成员有效策略 `autoEscalate === true` 且 `allowedKinds` 包含 `'virtual_desktop'`（否则返回 `403 workspace_escalation_forbidden`）；
+       2. 校验 `kind_locked_by_admin === 0`（否则返回 `403 workspace_kind_locked`）；
+       3. 若传入 `currentRunId`，校验其归属当前 `userId` 与当前工作区、处于活跃状态且 `parent_run_id IS NULL`（限制单条任务链最多升档 `1` 次，防止异常循环升档；已升档过返回 `409 workspace_escalation_limit_reached`）；
+       4. 校验工作区不存在**除 `currentRunId` 以外**的活跃/排队 `task_runs`、待决 `approval_requests` 或活跃 noVNC 隧道（冲突返回 `409 workspace_busy`）；
+       5. 获取租户级阻塞互斥锁（PostgreSQL `db.withBlockingLock` / SQLite 写事务），校验当前处于 `starting` / `running` 的 `virtual_desktop` 总数严格小于 `DSMATRIX_VIRTUAL_DESKTOP_MAX_ACTIVE`（超限返回 `429 workspace_tier_quota_exceeded`，工具向模型返回可读原因以便降级处理）。
+     - **原子移交登记**：
+       1. 在同一事务内对 `session_catalog` 执行 `(tenant_id, user_id, device_id, sessionId)` 占位 `UPSERT`（确保首轮新建尚未同步目录的会话不会命中会话不存在错误）；
+       2. 创建 `escalation_resume` 子运行（`target_workspace_id = ws.id`、`device_id = ws.device_id`、`dsh_session_id = sessionId`、`prompt` 采用 `resumePrompt?.trim()` 或默认系统续跑指令 `"虚拟桌面环境已就绪，请基于上文进度继续完成任务。"`）；若存在 `currentRunId`，将其原子更新为 `status = 'handed_off'`、`handed_off_to_run_id = resumeRunId`（抑制父运行的终态完成/失败通知），并将父运行的 `im_provider`、`im_chat_id`、`notify_policy`、`permission_mode`、`security_profile` 完整复制至子运行；
+       3. 写入哈希链审计事件 `workspace.agent_escalated`，向网页端、桌面端及原 IM 会话（存在 `im_provider` 与 `im_chat_id` 时）发送升档过渡提示，返回 `202 Accepted`（`{ status: 'escalating', resumeRunId }`）。
+
+2. **阶段 2：当前 Turn 闭合落盘、原地占槽切换与失败补偿**：
+   - **端侧主动终止后续推理步**：`dsmatrix_escalate_virtual_desktop` 工具处理器在 `exec.agent` 上沿父链追溯根会话 `rootSessionId`（防止子智能体调用时传入子会话 ID）；收到 `202` 后向当前工具调用返回确定性文本，同时立即触发根会话 `sessionController.cancel({ sessionId: rootSessionId })`（若在首发无头设备子进程内执行则中止该子进程当前轮次），阻止模型在旧容器内继续发起下一轮网关请求；待观察到 `turn/end` 落盘后调用本地控制桥 `POST /workspace/escalate-ack`。
+   - **服务端原地占槽切换**：服务端在收到 `POST /v1/workspace/escalate-ack` 或达到 `5` 秒兜底排空超时后，保持 `web_workspaces.status = 'starting'`（不释放总活跃容器配额槽位，防止总容量满载时槽位被其他唤醒请求抢占），依次停止旧 `web` 容器、更新 `workspace_kind = 'virtual_desktop'`、`vnc_internal_endpoint = NULL`、`last_gui_active_at = now` 并调用 `orchestrator.ensure` 拉起 `virtual_desktop` 容器。
+   - **旧容器退出幂等与拉起失败补偿**：`automationStore.completeRun` 遇到状态已为 `'handed_off'` 的父运行时直接幂等返回，忽略旧容器收到 `SIGTERM` 退出时上报的断开事件；若 `orchestrator.ensure` 拉起新容器失败，服务端立即将 `web_workspaces.status` 置为 `'error'`，并将待消费的 `escalation_resume` 子运行置为 `'failed'`（记录错误摘要并向原 IM 会话与工作台发送失败通知），杜绝永久 `queued` 孤儿任务。
+
+3. **新容器主 Host 就绪门控与双桥接覆盖（`packages/runner`）**：
+   - **双桥接路由**：在 `UserControlBridge`（服务于交互式 `dsh web` 与 `hostSessionRunner`）和 `startDeviceRunBridge`（服务于 `dshSessionId` 初始为空的 IM/远程首发无头子进程，运行期内自动捕获根 `dshSessionId`）中同步暴露 `/workspace/escalate` 与 `/workspace/escalate-ack` 本地转发端点。
+   - **消除启动抢跑**：在 `packages/runner/src/web-cli.ts` 与 `device-executor.ts` 中，当 `web_managed` 容器领取到携带 `dshSessionId`（含 `trigger_kind === 'escalation_resume'`）的运行时，先调用 `await bridge.waitForHostSessionRunner(readyTimeoutMs)` 等待主 `dsh web` 进程完成插件挂载与 `/host-runs/stream` 连接，随后强制通过 `dispatchHostRun` 在主 Host `SessionController` 内原位恢复该会话，确保网页端重连 `/app/:workspaceId/` 时直接看到实时流式输出且不发生会话写锁冲突。
+
+### 4.3 运行链路追踪与跨版本 REST 兼容
+
+1. **父子运行链路关联**：`GET /v1/runs` 与 `GET /v1/runs/:id` 响应新增 `parentRunId` 与 `handedOffToRunId` 字段；工作台与管理控制台查看或轮询运行状态时，若遇到 `status === 'handed_off'` 且 `handedOffToRunId` 非空，自动无缝跳转/跟随子运行的实时事件流、审批项与交付产物；`POST /v1/runs/:id/cancel` 命中 `'handed_off'` 父运行时自动向后代活跃运行级联执行取消。
+2. **存量旧客户端向下兼容**：当协议版本 `< 18` 的旧桌面客户端请求 `GET /v1/runs` 或 `GET /v1/runs/:id` 时，服务端在序列化层将 `'handed_off'` 兼容映射为 `'cancelled'`（保留 `errorSummary: 'handed_off_to_virtual_desktop'`），将 `'escalation_resume'` 映射为 `'remote'`，保障存量客户端在滚动升级窗口期内无未知枚举解析异常。
+
+### 4.4 Agent 工具挂载边界（`packages/runtime-reconciler` & `packages/enterprise-host-plugin`）
+
+- `packages/runtime-reconciler/src/reconcile.ts` 仅在托管容器环境（`web_managed`）且当前档位为 `'web'`、`DesiredState.workspace?.autoEscalate === true` 时向 `dsmatrix-enterprise-host` 注入 `workspaceEscalation: { enabled: true }`；桌面客户端本地环境不注入该配置，避免本地会话误暴露云端升档工具。
+- 系统提示词明确工具路由顺序：常规网页读取、表单交互与页面截图优先调用 `dsmatrix_browser_*` 池化浏览器工具；仅当任务依赖完整 Linux 桌面 GUI 应用、多窗口协同、持久浏览器登录态或遇到登录/验证码需人工接管时，调用 `dsmatrix_escalate_virtual_desktop` 升档。升档至 `virtual_desktop` 后，实际桌面操控仍受 `cua.mode`（`approval-required` / `enabled`）与限时 HTML5 noVNC 接管机制约束。
+
+---
+
+## 五、池化隔离浏览器服务（`packages/browser-pool`）
+
+### 5.1 强制本地出口代理、零直连架构与网络平面隔离
+
+新增独立包 `packages/browser-pool` 与镜像 `deploy/Dockerfile.browser-pool`（以可选 Compose profile `browser` 部署）：
+
+1. **内置受控出口代理根除 DNS Rebinding 与子请求绕过**：
+   - `browser-pool` 进程内部启动受控本地 HTTP / `CONNECT` 出口代理（绑定 `127.0.0.1:<ephemeralPort>`），每个 `BrowserContext` 通过独立内部代理凭据关联对应调用方的租户 `NetworkEgressPolicy`。
+   - Chromium 进程启动强制附加以下锁死参数：
+     - `--proxy-server=http://127.0.0.1:<ephemeralPort>`
+     - `--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1`（彻底阻断 Chromium 自身发起任何 DNS 解析或绕过代理直连 IP）
+     - `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`（阻断 WebRTC STUN/UDP 旁路探测与内网地址泄露）
+     - 拦截并禁止 `file://`、`chrome://`、`view-source:` 等非 `http(s):` 顶层导航及文件落盘下载。
+   - **唯一连接时校验（Single-Resolution Connect）**：主文档、30x 重定向及页内所有子资源请求（`fetch`、`XHR`、`WebSocket`、`<iframe>`、`<img>`、`<script>`、ServiceWorker）统一经由该本地出口代理处理。代理先对目标 URL 执行 `@dsmatrix/security-policy` 的 `evaluateNetworkUrl`（拦截黑名单、明文 HTTP、内网后缀与非标协议），再调用 `dns.lookup(..., { all: true })` 执行唯一一次 DNS 解析，强校验返回的**全部** IPv4/IPv6 地址均满足 `classifyIpAddress(ip) === 'public'` 且不属于云元数据地址（`169.254.169.254`、`100.100.100.200`、`fd00:ec2::254` 等），最后直接将上游 Socket 连接至该已校验 IP（固定 `servername` 用于 TLS SNI），在传输层彻底消除 TOCTOU DNS Rebinding。
+2. **容器最小权限与专用网络平面（`dsmatrix-browser-net`）**：
+   - 容器基于 `node:24-bookworm-slim` + 固定版本 `chromium` + `tini` + `fonts-noto-cjk`；以非 root 用户运行，`CapDrop: ALL`、`no-new-privileges:true`、固定 `ShmSize`（`1 GiB`）与 `PidsLimit`（`512`），不挂载 `/var/run/docker.sock` 与任何持久卷。
+   - **专用网络隔离**：在 `deploy/docker-compose.yml` 与 `deploy/offline/compose.yaml` 中划分独立的 `dsmatrix-browser-net`（启用 `com.docker.network.bridge.enable_icc=false`）。`browser-pool` 仅接入 `dsmatrix-browser-net`，**不接入** `dsmatrix-app-net`、`dsmatrix-backend-net` 与 `dsmatrix-exec-net`，仅接受 `apps/server` 携带 `DSMATRIX_BROWSER_POOL_TOKEN` 的单向请求；Kubernetes 部署同步提供配套 `NetworkPolicy`，仅允许 `server` Pod 入站访问 `8092` 端口及公网 `53/80/443` 出站，封锁集群 Pod/Service 网段。
+3. **会话零残留生命周期**：每个会话创建独立临时 `BrowserContext` 与内存/临时目录，单会话最长存活时间默认 `120` 秒（闲置 `60` 秒自动回收），关闭或超时立即销毁上下文与临时目录。
+
+### 5.2 服务端网关鉴权、会话强绑定与硬 DLP（`apps/server`）
+
+`web` 工作区与无头 `runner` 统一经 `apps/server` 的 `/v1/browser/*` 网关访问浏览器池，采用与 [ADR-0003](adr/0003-signatures-and-device-proof.md) 一致的硬件/进程证明鉴权，消除对组织网关模型密钥（`sk-dsmatrix-*`）是否签发的耦合：
+
+1. **双通道强身份鉴权**：
+   - **托管工作区与设备运行**：由容器内 `enterprise-host-plugin` 经本地 `ControlBridge`（`UserControlBridge` / `DeviceRunBridge`）携带 Ed25519 设备证明请求服务端 `/v1/browser/*`；
+   - **无头 Runner 节点（`service_job`）**：经 Runner 本地桥接携带 Ed25519 Runner 证明与活跃运行 `leaseToken`（`RUNNER_ID_HEADER` + `RUNNER_PROOF_HEADER` + `RUNNER_LEASE_HEADER`）请求服务端 `/v1/browser/*`。
+2. **权限、归属绑定与两级并发配额**：
+   - 校验调用方合成策略 `browserPoolEnabled === true` 且未禁用 `network` 能力域；
+   - 校验单用户/单运行当前活跃会话数小于 `DSMATRIX_BROWSER_POOL_MAX_PER_USER`（默认 `2`）且全局活跃数小于 `DSMATRIX_BROWSER_POOL_MAX_SESSIONS`（默认 `10`），超限返回 `429 browser_pool_quota_exceeded`；
+   - 服务端维护 `browserSessionId -> { tenantId, userId, deviceId, runnerId, runId, expiresAt }` 绑定记录，后续 `interact`、`screenshot`、`close` 强校验调用方身份完全匹配，阻断跨用户或跨运行会话访问。
+3. **响应硬 DLP 与哈希链审计**：
+   - 页面提取标题、DOM 文本摘要与交互返回文本统一经过服务端硬 DLP 引擎扫描（按租户策略脱敏或阻断）；
+   - 截图产物限制单张最大尺寸与字节数（PNG 格式校验）；导航与拦截事件记入哈希链审计（`browser_pool.navigate`、`browser_pool.blocked`）。
+
+### 5.3 面向 Agent 的标准工具集
+
+`packages/runtime-reconciler` 仅在 `web_managed` 或 `headless` 运行环境且 `DesiredState.workspace?.browserPoolEnabled === true` 时启用以下工具（桌面客户端本地环境不挂载）：
+
+- `dsmatrix_browser_navigate`：在指定或新建隔离会话中打开 URL，返回 `browserSessionId`、页面标题、最终 URL 与经过 DLP 处理的可交互元素/正文摘要；
+- `dsmatrix_browser_interact`：在已绑定的 `browserSessionId` 内执行点击、输入、按键、滚动或选择器等待；
+- `dsmatrix_browser_screenshot`：截取当前视口或整页 PNG 图像并返回多模态图像块；
+- `dsmatrix_browser_close`：显式提前销毁 `browserSessionId` 释放并发槽位。
+
+---
+
+## 六、编排器档位抽象与两级闲置自动回收
+
+### 6.1 声明式 `WorkspaceTierSpec` 与运行时白名单（`packages/orchestrator`）
+
+在 `packages/orchestrator/src/types.ts` 中新增 `WorkspaceTierSpec`，收敛 `docker-driver.ts` 与 `kubernetes-driver.ts` 的资源规格映射：
+
+```ts
+export interface WorkspaceTierSpec {
+  readonly id: WebWorkspaceKind
+  readonly image: string
+  readonly cpus: number
+  readonly memoryLimitBytes: number
+  readonly diskQuotaBytes: number
+  readonly pidsLimit: number
+  readonly enableVnc: boolean
+  readonly vncPort?: number
+  readonly shmSizeBytes?: number
+  readonly runtimeClass?: string
+}
+```
+
+- **按当前档位权威计算内存与资源上限**：`ensureWorkspaceRunning` 直接采用 `WorkspaceTierSpec[workspace.workspace_kind]` 的 `cpus`、`memoryLimitBytes`、`shmSizeBytes` 与 `pidsLimit`（`web` 默认 2 GiB，`virtual_desktop` 默认 4 GiB + 512 MiB SHM），解决初始创建为 `virtual_desktop` 后降档回 `web` 仍沿用 4 GiB 历史列值的问题。
+- **运行时白名单硬校验**：`packages/orchestrator` 在服务端配置中维护允许的运行时集合（Docker 驱动校验 `ALLOWED_RUNTIMES = {'runc', 'runsc'}`，Kubernetes 驱动校验配置的允许 `runtimeClassName` 白名单），拒绝任何未列入白名单的 `runtimeClass` 参数。
+
+### 6.2 `last_gui_active_at` 采集源与两级闲置回收（`apps/server`）
+
+1. **`last_gui_active_at` 三源准确采集**：
+   - `virtual_desktop` 容器启动或升档就绪时，将 `last_gui_active_at` 初始化为当前毫秒时间戳；
+   - `apps/server/src/web-proxy.ts` 在 `kind === 'vnc'` 的限时接管 WebSocket 隧道建连、数据帧收发与断开时按 30 秒节流更新 `last_gui_active_at`；
+   - 容器内 `enterprise-host-plugin` 在观测到 `cua-driver-mcp` 工具调用或 `/vnc/session` 启停时，经本地控制桥向服务端上报节流更新 `last_gui_active_at`。
+2. **安全回收前置排除条件（零误杀保障）**：
+   - 定时巡检器在 SQL 与内存双重校验以下**全部**空闲条件满足时才允许回收工作区：
+     1. 不存在关联该工作区的未结束运行：`NOT EXISTS (SELECT 1 FROM task_runs r WHERE r.tenant_id = w.tenant_id AND (r.device_id = w.device_id OR r.target_workspace_id = w.id) AND r.status IN ('queued', 'leased', 'running', 'awaiting_approval', 'awaiting_takeover'))`（完整覆盖刚入队尚未被容器轮询领取的 `queued` 任务）；
+     2. 不存在关联该工作区设备的待决审批或接管：`NOT EXISTS (SELECT 1 FROM approval_requests a WHERE a.tenant_id = w.tenant_id AND a.device_id = w.device_id AND a.status = 'pending' AND a.expires_at > $now)`（完整覆盖 `run_id IS NULL` 的网页交互式审批与人工接管）；
+     3. `webProxy` 中该工作区无活跃 `kind === 'vnc'` 隧道，且不在本轮定时任务预唤醒集合（`wokenIds`）中。
+3. **两级回收执行规则**：
+   - **第一级（虚拟桌面闲置降档休眠）**：`workspace_kind === 'virtual_desktop'`、满足上述全部安全排除条件，且 `now - COALESCE(last_gui_active_at, started_at, updated_at)` 超过有效 `vdIdleDemoteMinutes` 时：若已无活跃 `/app/` 访问隧道（或虽挂有空闲网页连接但距离 `last_active_at` 已静默超时），服务端主动关闭残留应用隧道、停止容器，并对 `kind_locked_by_admin === 0` 的工作区将 `workspace_kind` 回落为 `'web'`（下次访问 `/app/` 或派发云端任务自动以轻量 `web` 启动），写入 `workspace.demoted_idle` 审计事件；
+   - **第二级（总闲置休眠归零）**：任意档位满足上述安全排除条件、无活跃应用隧道且距离 `last_active_at` 超过 `DSMATRIX_WEB_IDLE_MINUTES` 时停止容器释放算力，保留持久数据卷，写入 `workspace.slept_idle` 审计事件。
+
+---
+
+## 七、控制台、网页工作台与桌面客户端界面变更
+
+全部界面严格遵循 [docs/ui-design-guide.md](ui-design-guide.md) 的 `--dsw-*` 语义令牌、控件选型红线（表单待保存项使用 `Checkbox` / `SegmentedControl`，立即生效二态项使用 `Switch`）与 `zh`/`en` 双语规范：
+
+### 7.1 管理控制台（`apps/console`）
+
+- **场景包「工具与安全」页**（`apps/console/src/page-profiles.ts`，点击「保存」提交生效）：新增「托管工作区与浏览器」配置区块：
+  - 云端托管工作区限制：`checkboxCard`（`Checkbox`，「禁用云端托管工作区」，勾选写入 `cloudExecutionEnabled: false`，未勾选删除字段保持继承）；
+  - 虚拟桌面档位限制：`checkboxCard`（`Checkbox`，「禁用虚拟桌面档位」，勾选写入 `allowedKinds: ['web']`，勾选时联动禁用下方默认档位与自主升档控件）；
+  - 默认工作区档位：2 项 `SegmentedControl`（`轻量 Web` / `虚拟桌面`）；
+  - Agent 自主升档至虚拟桌面：3 项 `SegmentedControl`（`默认不开启` / `允许` / `禁止`，映射 `undefined` / `'enabled'` / `'disabled'`）；
+  - 托管池化浏览器策略：3 项 `SegmentedControl`（`默认不开启` / `允许` / `禁止`，映射 `undefined` / `'enabled'` / `'disabled'`）；
+  - 虚拟桌面闲置回收时长（分钟）：数字输入框（范围 5–1440，占位提示服务端默认值）。
+- **「托管工作区」页**（`apps/console/src/page-workspaces.ts`）：
+  - 顶部展示分档并发占用摘要（轻量 Web 活跃数、虚拟桌面活跃数 / `DSMATRIX_VIRTUAL_DESKTOP_MAX_ACTIVE` 及总活跃上限）；
+  - 保留管理员手动切换档位入口；列表操作区新增立即生效的「锁定档位」`Switch`（36×20），锁定态展示只读 `Tag` 徽标，切换时写入审计并触发 `revisionNotifier.notify`。
+
+### 7.2 网页工作台（`src/workbench-plugin/client`）
+
+- **只读档位与授权能力展示**：不提供成员手动切换容器档位控件；在「概览」页以只读 `Tag` 展示当前运行档位（`轻量 Web` / `虚拟桌面`）与已生效能力（池化浏览器 / 自动升档 / 管理员已锁定）。
+- **两阶段自动升档过渡页**：当 Agent 触发升档进入切换阶段时，前端展示平滑唤醒过渡态（“正在自动升级至虚拟桌面环境，就绪后自动继续当前会话”），新容器主 Host 就绪后自动重连至原会话呈现流式输出。
+
+### 7.3 桌面客户端（`src/workbench-plugin/client`）
+
+- **输入栏「转交云端工作区执行」动作按钮**：在服务端已启用编排器且 `cloudExecutionEnabled === true` 时，于 `conversation.input.left` 注册 28×28 R8 纯图标按钮（配 `Tooltip` 与 `aria-label`），一键将当前输入草稿提交至 `POST /v1/runs`（`{ targetCloudWorkspace: true }`）并自动切至工作台「执行与审批」实时运行详情视图（对含本机 `@path` 或本地附件的草稿先弹出 R28 确认提示）。
+- **「执行与审批」按需建区与父子运行追踪**：对尚未访问过 `/app/` 的授权成员直接展示「我的云端工作区（按需创建）」目标节点；运行详情遇到 `handed_off` 状态时自动平滑跟随 `handedOffToRunId` 子运行展示完整续跑轨迹、审批卡片、限时 noVNC 接管入口与交付产物。
+
+---
+
+## 八、涉及模块清单、升级兼容性与端到端集成验收标准
+
+### 8.1 涉及模块与文件
+
+| 模块 | 变更内容 |
+|---|---|
+| `packages/protocol` | `PROTOCOL_VERSION = 18`、`ProfileWorkspacePolicySpec`（含三态 `autoEscalateMode` / `browserPoolMode`）、`DesiredWorkspacePolicy`、`'handed_off'` 状态与 `'escalation_resume'` 触发类型、`parentRunId` / `handedOffToRunId` / `targetCloudWorkspace` 接口契约、`mergeProfiles` 代数合并与静态冲突校验 |
+| `packages/orchestrator` | `WorkspaceTierSpec` 声明式档位结构、运行时白名单硬校验、Docker 与 Kubernetes 双驱动统一资源映射 |
+| `packages/browser-pool` & `deploy/Dockerfile.browser-pool` | 内置单次 DNS 解析受控出口代理的无头 Chromium 隔离上下文池服务与镜像；`deploy/docker-compose.yml`、`deploy/offline/compose.yaml` 与 K8s 清单新增独立隔离网络 `dsmatrix-browser-net` |
+| `packages/runtime-reconciler` | 按目标环境（`web_managed` vs `headless` vs `desktop`）向 `dsmatrix-enterprise-host` 条件注入 `browserPool` 与 `workspaceEscalation` 配置，桌面端本地环境严格隔离不注入 |
+| `packages/enterprise-host-plugin` | 池化浏览器工具集（`dsmatrix_browser_*`）、两阶段自主升档工具（`dsmatrix_escalate_virtual_desktop`，含根会话溯源、当前 Turn 主动中止与 `turn/end` 后发送 `escalate-ack`）、CUA 调用活动上报 |
+| `packages/runner` | `UserControlBridge` 与 `startDeviceRunBridge` 新增 `/workspace/escalate`、`/workspace/escalate-ack`、`/browser/*` 与 GUI 活动上报桥接；`web-cli.ts` 与 `device-executor.ts` 增加 `waitForHostSessionRunner` 启动同步门控 |
+| `apps/server` | Migration 40、`ComposeCapabilities.workspacePolicy`（含 `capabilitiesCacheTag` 与环境裁剪）、`GET /v1/workspace`、两阶段 `POST /v1/workspace/escalate` 与 `escalate-ack`（含租户配额锁、`session_catalog` 占位补齐、原地占槽与失败补偿）、`POST /v1/runs` 按需建区、IM `web_workspace` 策略门控、`/v1/browser/*` 双证明鉴权与会话绑定网关、`last_gui_active_at` 采集与无误杀两级闲置回收、`< 18` 旧客户端 REST 状态兼容映射 |
+| `apps/console` | 场景包三态 `SegmentedControl` 与 `checkboxCard` 配置区、「托管工作区」分档并发统计与立即生效的管理员锁定 `Switch`（通过 `pnpm run check:console` 与双语校验） |
+| `src/workbench-plugin` | 网页端只读档位 `Tag` 与升档重连；桌面端 `conversation.input.left` 转交云端动作按钮、「执行与审批」按需建区派单与 `handedOffToRunId` 自动追踪 |
+
+### 8.2 跨版本升级兼容性与发布顺序
+
+1. **升级顺序**：桌面客户端（`v*`）与管理控制台/服务端（`console-v*`）保持独立解耦发布；部署本特性时**先升级服务端与控制台（并按需启用 `browser` Compose profile），再升级桌面客户端**。
+2. **双向兼容行为**：
+   - 新版服务端连接存量 `PROTOCOL_VERSION < 18` 桌面客户端时，`compose.ts` 自动裁剪 `DesiredState.workspace`，`GET /v1/runs` 自动将 `'handed_off'` 与 `'escalation_resume'` 映射为存量客户端可识别枚举；
+   - 新版桌面客户端连接未升级的 `PROTOCOL_VERSION = 17` 服务端或未启用编排器/浏览器池的服务端时，`DesiredState.workspace` 缺省不出现，桌面端自动隐藏「转交云端工作区执行」按钮，本地对话与既有工作台功能不受影响。
+3. **数据库迁移**：Migration 40 仅包含可空列或带默认值的非空列新增与索引创建，在 SQLite 与 PostgreSQL 上均支持在线平滑升级，不触发既有知识库缓存或会话索引重建。
+
+### 8.3 端到端集成验收标准（真实进程、真实数据库、真实 Loader、真实 Docker，禁用 Mock）
+
+1. **协议、三态合并与缓存隔离测试**（`scripts/check-protocol.mjs`、`scripts/check-web-platform.mjs`、`scripts/check-console.mjs`）：
+   - 验证「全员基础场景包未配置 + 岗位场景包 `'enabled'` + 风控场景包 `'disabled'`」三层叠加下的精确优先级、静态冲突拒绝、服务端未配置 `DSMATRIX_VIRTUAL_DESKTOP_IMAGE` 或 `DSMATRIX_BROWSER_POOL_URL` 时的自动裁剪、`v17` 与 `v18` 客户端并发拉取 `DesiredState` 的缓存隔离，以及控制台控件规范门禁 `pnpm run check:console` 全绿；Migration 40 在 SQLite 与 PostgreSQL 双引擎验证通过。
+2. **两阶段升档、配额互斥、失败补偿与闲置回收集成测试**（`scripts/check-web-platform.mjs`、SQLite 与 PostgreSQL）：
+   - 验证未授权（`403`）、管理员锁定（`403`）、其他并发活跃任务（`409`）、同一任务链二次升档（`409`）、并发请求触达 `DSMATRIX_VIRTUAL_DESKTOP_MAX_ACTIVE` 互斥上限（`429`）；
+   - 验证新建会话首轮（`session_catalog` 尚未同步）触发升档不报 `404`；父运行转 `handed_off` 后旧容器退出补发的 `complete` 被幂等忽略且不误发失败通知；模拟编排器拉起新容器失败时子运行自动补偿置为 `failed` 无永久 `queued` 孤儿；取消父运行时级联取消活跃子运行；
+   - 验证降档回 `web` 后容器内存上限精确复位为 2 GiB；闲置巡检器对处于 `queued` 状态的待领取任务、`target_workspace_id` 待绑定任务及 `run_id IS NULL` 的交互式 `pending` 审批均零误杀，超时后准确触发降档与休眠。
+3. **池化隔离浏览器抗 DNS Rebinding 与安全冒烟测试**（`scripts/smoke-execution-docker.mjs` + 真实本地 HTTP/DNS 桩服务）：
+   - 容器以非 root、`CapDrop: ALL`、`no-new-privileges` 在独立 `dsmatrix-browser-net` 启动；
+   - 验证顶层导航、302 重定向、页内 `fetch`/`<iframe>` 子请求以及模拟首次返回公网 IP、二次切换至 `127.0.0.1` / `169.254.169.254` / RFC1918 内网 IP 的 DNS Rebinding 场景均被内置出口代理按 fail-closed 阻断并写入哈希链审计；
+   - 验证跨用户盗用 `browserSessionId` 返回 `403`、单用户超 `DSMATRIX_BROWSER_POOL_MAX_PER_USER` 返回 `429`、两次独立会话零 Cookie/Storage 残留、响应文本触发硬 DLP 脱敏及正常页面导航/交互/PNG 截图完整闭环。
+4. **全链路三渠道真实容器 E2E 验证**：
+   - **网页渠道**：轻量 `web` 容器通过池化浏览器完成网页读取与截图；触发桌面 GUI 需求时经两阶段移交升档至 `virtual_desktop`，新容器等待 `hostSessionRunner` 就绪后在主 Host 内无损续跑原会话（无 `host_session_runner_unavailable` 与 `session/writer-held` 冲突），跑通限时 HTML5 noVNC 接管与闲置自动回落 `web`；
+   - **IM 渠道**：验证 `cloudExecutionEnabled = false` 时入站拦截；授权成员从 IM 发起需桌面 GUI 的无 `dshSessionId` 首发任务，验证 `startDeviceRunBridge` 触发两阶段升档、发送一次升档进度提示、抑制父运行终态通知，并在新容器续跑后将审批卡片、限时 noVNC 链接与最终结果准确回推原 IM 会话；
+   - **桌面客户端渠道**：验证本地会话不暴露云端专属工具；点击输入栏「转交云端工作区执行」或在工作台选择按需建区节点派单后，自动初始化云端工作区、跳转实时事件流并完整跟随 `handedOffToRunId` 续跑链路。

@@ -1,14 +1,19 @@
 import type {
+  CreateKnowledgeSpaceInput,
   KnowledgeAttachmentRef,
   KnowledgeDocumentDownload,
   KnowledgeDocumentItem,
   KnowledgeDocumentPreview,
   KnowledgeEntryItem,
   KnowledgeFolderPermissionItem,
+  KnowledgeOrgPickerData,
   KnowledgeSnapshot,
   KnowledgeSpaceMemberItem,
+  KnowledgeSpaceMemberWriteItem,
+  KnowledgeSpaceState,
   KnowledgeStagedSubmissionFile,
   KnowledgeSubmissionView,
+  UpdateKnowledgeSpaceInput,
 } from '../shared/types.ts'
 
 export interface RemoteResult<T> {
@@ -54,6 +59,11 @@ export interface KnowledgeRemoteClient {
   listSpaceMembers(spaceId: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeSpaceMemberItem[]>>
   listFolderPermissions(spaceId: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeFolderPermissionItem[]>>
   setFolderSharers(spaceId: string, pathPrefix: string, userIds: string[], signal?: AbortSignal): Promise<RemoteOutcome<{ ok: boolean }>>
+  getOrgPicker?(signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeOrgPickerData>>
+  createSpace?(payload: CreateKnowledgeSpaceInput, signal?: AbortSignal): Promise<RemoteOutcome<{ space: KnowledgeSpaceState; snapshot: KnowledgeSnapshot }>>
+  updateSpace?(spaceId: string, patch: UpdateKnowledgeSpaceInput, signal?: AbortSignal): Promise<RemoteOutcome<{ space: KnowledgeSpaceState; snapshot: KnowledgeSnapshot }>>
+  archiveSpace?(spaceId: string, signal?: AbortSignal): Promise<RemoteOutcome<{ ok: boolean; snapshot: KnowledgeSnapshot }>>
+  updateSpaceMembers?(spaceId: string, members: KnowledgeSpaceMemberWriteItem[], signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeSpaceMemberItem[]>>
 }
 
 export interface DesktopFilesClient {

@@ -146,6 +146,7 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
       knowledgeSyncing: snap.syncing,
       knowledgeAuthError: snap.authError ?? null,
       knowledgeSpaces: Array.isArray(snap.spaces) ? snap.spaces : [],
+      knowledgeCreationPolicy: snap.creationPolicy ?? null,
     })
   }
 
@@ -155,9 +156,35 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
   let lastKnowledgeMode: string | undefined
   let lastKnowledgeRevision: number | undefined
 
+  const knownKbErrorMap: Readonly<Record<string, string>> = {
+    kb_slug_exists: 'wb.kb.err.slugExists',
+    kb_creator_space_limit: 'wb.kb.err.creatorSpaceLimit',
+    kb_space_limit_reached: 'wb.kb.err.spaceLimitReached',
+    kb_cross_dept_forbidden: 'wb.kb.err.crossDeptForbidden',
+    kb_manage_delegation_forbidden: 'wb.kb.err.manageDelegationForbidden',
+    kb_project_space_only: 'wb.kb.err.projectSpaceOnly',
+    kb_project_space_user_only: 'wb.kb.err.projectSpaceUserOnly',
+    kb_client_project_space_only: 'wb.kb.err.clientProjectSpaceOnly',
+    kb_space_in_use: 'wb.kb.err.spaceInUse',
+    kb_space_archived: 'wb.kb.err.spaceArchived',
+    kb_space_not_found: 'wb.kb.err.spaceNotFound',
+    kb_forbidden: 'wb.kb.err.forbidden',
+    invalid_kb_slug: 'wb.kb.err.invalidSlug',
+    invalid_kb_name: 'wb.kb.err.invalidName',
+    invalid_kb_description: 'wb.kb.err.invalidDescription',
+    invalid_kb_permission: 'wb.kb.err.invalidPermission',
+    invalid_kb_update: 'wb.kb.err.invalidUpdate',
+    invalid_kb_member: 'wb.kb.err.invalidMember',
+    user_not_found: 'wb.kb.err.userNotFound',
+    read_only: 'wb.kb.err.readOnly',
+    kb_run_read_only: 'wb.kb.err.runReadOnly',
+  }
+
   const formatRemoteError = (error: { message?: string; code?: string } | undefined): string => {
     const code = error?.code ?? ''
     const message = error?.message ?? ''
+    const mappedKey = knownKbErrorMap[code] ?? knownKbErrorMap[message.trim()]
+    if (mappedKey !== undefined) return t(mappedKey)
     if (
       code === 'gateway/carrier-lost'
       || (code === 'gateway/internal' && /failed to fetch|no longer mounted|client api:/i.test(message))
@@ -266,6 +293,26 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
     async withdrawSubmission(submissionId) {
       if (liveKnowledgeActions?.withdrawSubmission === undefined) return { ok: false, error: 'Knowledge service unavailable' }
       try { return await liveKnowledgeActions.withdrawSubmission(submissionId) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+    },
+    async getOrgPicker() {
+      if (liveKnowledgeActions?.getOrgPicker === undefined) return { ok: false, error: 'Knowledge service unavailable' }
+      try { return await liveKnowledgeActions.getOrgPicker() } catch (error) { return { ok: false, error: knowledgeError(error) } }
+    },
+    async createSpace(payload) {
+      if (liveKnowledgeActions?.createSpace === undefined) return { ok: false, error: 'Knowledge service unavailable' }
+      try { return await liveKnowledgeActions.createSpace(payload) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+    },
+    async updateSpace(spaceId, patch) {
+      if (liveKnowledgeActions?.updateSpace === undefined) return { ok: false, error: 'Knowledge service unavailable' }
+      try { return await liveKnowledgeActions.updateSpace(spaceId, patch) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+    },
+    async archiveSpace(spaceId) {
+      if (liveKnowledgeActions?.archiveSpace === undefined) return { ok: false, error: 'Knowledge service unavailable' }
+      try { return await liveKnowledgeActions.archiveSpace(spaceId) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+    },
+    async updateSpaceMembers(spaceId, members) {
+      if (liveKnowledgeActions?.updateSpaceMembers === undefined) return { ok: false, error: 'Knowledge service unavailable' }
+      try { return await liveKnowledgeActions.updateSpaceMembers(spaceId, members) } catch (error) { return { ok: false, error: knowledgeError(error) } }
     },
   }
 
@@ -413,6 +460,39 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
         if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
         return { ok: true }
       },
+      async getOrgPicker() {
+        if (typeof remoteKnowledge.getOrgPicker !== 'function') return { ok: false, error: 'Unsupported' }
+        const res = await remoteKnowledge.getOrgPicker()
+        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+        return { ok: true, data: res.value }
+      },
+      async createSpace(payload) {
+        if (typeof remoteKnowledge.createSpace !== 'function') return { ok: false, error: 'Unsupported' }
+        const res = await remoteKnowledge.createSpace(payload)
+        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+        applyKnowledgeSnapshot(res.value.snapshot)
+        return { ok: true, space: res.value.space }
+      },
+      async updateSpace(spaceId, patch) {
+        if (typeof remoteKnowledge.updateSpace !== 'function') return { ok: false, error: 'Unsupported' }
+        const res = await remoteKnowledge.updateSpace(spaceId, patch)
+        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+        applyKnowledgeSnapshot(res.value.snapshot)
+        return { ok: true, space: res.value.space }
+      },
+      async archiveSpace(spaceId) {
+        if (typeof remoteKnowledge.archiveSpace !== 'function') return { ok: false, error: 'Unsupported' }
+        const res = await remoteKnowledge.archiveSpace(spaceId)
+        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+        applyKnowledgeSnapshot(res.value.snapshot)
+        return { ok: true }
+      },
+      async updateSpaceMembers(spaceId, members) {
+        if (typeof remoteKnowledge.updateSpaceMembers !== 'function') return { ok: false, error: 'Unsupported' }
+        const res = await remoteKnowledge.updateSpaceMembers(spaceId, members)
+        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+        return { ok: true, members: res.value }
+      },
     }
 
     controller.store.patch({ knowledgeAvailable: true })
@@ -505,6 +585,7 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
         knowledgeSyncing: false,
         knowledgeAuthError: null,
         knowledgeSpaces: [],
+        knowledgeCreationPolicy: null,
       })
     }
   })
@@ -574,22 +655,30 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
       if (res.ok) await controller.loadAccount()
       return res
     },
-    onSubmitSkill: async (payload: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }) => {
-      if (typeof bridge.connection.submitEnterpriseSkill !== 'function') return { ok: false, error: 'Unsupported' }
-      const res = await bridge.connection.submitEnterpriseSkill(payload)
-      if (res.ok && res.submissions !== undefined) {
-        controller.store.patch({ skillSubmissions: res.submissions, skillSubmissionsLoaded: true })
-      }
-      return res
-    },
-    onWithdrawSkillSubmission: async (id: string) => {
-      if (typeof bridge.connection.withdrawEnterpriseSkillSubmission !== 'function') return { ok: false, error: 'Unsupported' }
-      const res = await bridge.connection.withdrawEnterpriseSkillSubmission(id)
-      if (res.ok && res.submissions !== undefined) {
-        controller.store.patch({ skillSubmissions: res.submissions, skillSubmissionsLoaded: true })
-      }
-      return res
-    },
+    ...(bridge.platform !== 'web' || typeof bridge.connection.submitEnterpriseSkill === 'function'
+      ? {
+          onSubmitSkill: async (payload: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }) => {
+            if (typeof bridge.connection.submitEnterpriseSkill !== 'function') return { ok: false, error: 'Unsupported' }
+            const res = await bridge.connection.submitEnterpriseSkill(payload)
+            if (res.ok && res.submissions !== undefined) {
+              controller.store.patch({ skillSubmissions: res.submissions, skillSubmissionsLoaded: true })
+            }
+            return res
+          },
+        }
+      : {}),
+    ...(bridge.platform !== 'web' || typeof bridge.connection.withdrawEnterpriseSkillSubmission === 'function'
+      ? {
+          onWithdrawSkillSubmission: async (id: string) => {
+            if (typeof bridge.connection.withdrawEnterpriseSkillSubmission !== 'function') return { ok: false, error: 'Unsupported' }
+            const res = await bridge.connection.withdrawEnterpriseSkillSubmission(id)
+            if (res.ok && res.submissions !== undefined) {
+              controller.store.patch({ skillSubmissions: res.submissions, skillSubmissionsLoaded: true })
+            }
+            return res
+          },
+        }
+      : {}),
     onOpenSkillChat: () => stageCompanySkillPrompt(liveChatServices, t('wb.skills.chatPrompt')),
     onToggleSkill: async (skill: { id: string }, installed: boolean) => {
       const res = await bridge.connection.setEnterpriseSkill({ id: skill.id, installed })
@@ -605,29 +694,33 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
       }
       return res
     },
-    onInstallPlugin: async (plugin: { name: string }) => {
-      if (typeof bridge.connection.installEnterprisePlugin !== 'function') return { installed: false, error: 'Unsupported' }
-      const res = await bridge.connection.installEnterprisePlugin({ name: plugin.name })
-      if (res.plugins !== undefined) controller.applyPluginsSnapshot(res.plugins)
-      await controller.refreshStatus()
-      return res
-    },
-    onRemovePlugin: async (plugin: { name: string }) => {
-      if (typeof bridge.connection.removeEnterprisePlugin !== 'function') return { removed: false, error: 'Unsupported' }
-      const res = await bridge.connection.removeEnterprisePlugin({ name: plugin.name })
-      if (res.plugins !== undefined) controller.applyPluginsSnapshot(res.plugins)
-      await controller.refreshStatus()
-      return res
-    },
-    onInstallAllPlugins: async () => {
-      if (typeof bridge.connection.installAllEnterprisePlugins !== 'function') {
-        return { ok: false, attempted: 0, succeeded: 0, failed: 0, errors: ['Unsupported'] }
-      }
-      const res = await bridge.connection.installAllEnterprisePlugins()
-      if (res.plugins !== undefined) controller.applyPluginsSnapshot(res.plugins)
-      await controller.refreshStatus()
-      return res
-    },
+    ...(bridge.platform !== 'web' || typeof bridge.connection.installEnterprisePlugin === 'function'
+      ? {
+          onInstallPlugin: async (plugin: { name: string }) => {
+            if (typeof bridge.connection.installEnterprisePlugin !== 'function') return { installed: false, error: 'Unsupported' }
+            const res = await bridge.connection.installEnterprisePlugin({ name: plugin.name })
+            if (res.plugins !== undefined) controller.applyPluginsSnapshot(res.plugins)
+            await controller.refreshStatus()
+            return res
+          },
+          onRemovePlugin: async (plugin: { name: string }) => {
+            if (typeof bridge.connection.removeEnterprisePlugin !== 'function') return { removed: false, error: 'Unsupported' }
+            const res = await bridge.connection.removeEnterprisePlugin({ name: plugin.name })
+            if (res.plugins !== undefined) controller.applyPluginsSnapshot(res.plugins)
+            await controller.refreshStatus()
+            return res
+          },
+          onInstallAllPlugins: async () => {
+            if (typeof bridge.connection.installAllEnterprisePlugins !== 'function') {
+              return { ok: false, attempted: 0, succeeded: 0, failed: 0, errors: ['Unsupported'] }
+            }
+            const res = await bridge.connection.installAllEnterprisePlugins()
+            if (res.plugins !== undefined) controller.applyPluginsSnapshot(res.plugins)
+            await controller.refreshStatus()
+            return res
+          },
+        }
+      : {}),
     onEnterpriseAction: (action: 'sync' | 'diagnostics' | 'use-personal' | 'sign-out') => bridge.connection.enterpriseAction(action),
     knowledgeActions: knowledgeActionsFacade,
     bridge,

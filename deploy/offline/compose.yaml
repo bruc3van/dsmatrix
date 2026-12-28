@@ -1,6 +1,7 @@
 name: dsmatrix-offline
 services:
   server:
+    container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-server
     image: dsmatrix-offline/server:__VERSION__-amd64
     platform: linux/amd64
     pull_policy: never
@@ -35,6 +36,7 @@ services:
       - dsmatrix-backend-net
       - dsmatrix-app-net
   postgres:
+    container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-postgres
     image: dsmatrix-offline/postgres:16-amd64
     platform: linux/amd64
     pull_policy: never
@@ -53,6 +55,7 @@ services:
     networks:
       - dsmatrix-backend-net
   orchestrator:
+    container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-orchestrator
     profiles: ['web']
     image: dsmatrix-offline/orchestrator:__VERSION__-amd64
     platform: linux/amd64
@@ -78,6 +81,7 @@ services:
     networks:
       - dsmatrix-app-net
   runner:
+    container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-runner
     profiles: ['runner']
     image: dsmatrix-offline/runner:__VERSION__-amd64
     platform: linux/amd64

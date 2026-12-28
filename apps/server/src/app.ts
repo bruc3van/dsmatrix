@@ -36,7 +36,7 @@ import { createImGateway, verifyDingTalkWebhook, verifyFeishuWebhook, verifyWeCo
 import { startAutomationScheduler, type SchedulerHandle } from './scheduler.ts'
 import { AUTH_PAGES_CSS, changePasswordPage, detectVisitorPlatform, deviceConfirmPage, deviceVerifyPage, DOWNLOAD_PORTAL_CSS, DOWNLOAD_PORTAL_SCRIPT, downloadPortalPage, messagePage, pageLanguage, signInPage, WORKSPACE_WAKE_CSS, WORKSPACE_WAKE_POLL_SCRIPT, type MessageAction, type PageLanguage } from './pages.ts'
 import { generateInitialPassword, hashPassword, validatePasswordStrength } from './password.ts'
-import { createComposer, GATEWAY_KEY_RENEW_BEFORE_MS, resolveComposeCapabilities, type Composer } from './compose.ts'
+import { createComposer, GATEWAY_KEY_RENEW_BEFORE_MS, resolveComposeCapabilities, resolveKnowledgeCreationPolicy, type Composer } from './compose.ts'
 import type { DirectoryConfig, OidcConfig, ServerConfig } from './config.ts'
 import { createSealer, newId, safeEqual, sha256 } from './crypto.ts'
 import { csvCell, parseCsv, sendCsv } from './csv.ts'
@@ -7759,12 +7759,192 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
   }
 
+  function isClientGlobalKbAdmin(person: User, tenant: TenantRecord): boolean {
+    return person.account_kind === 'human'
+      && person.status === 'active'
+      && person.role === 'admin'
+      && tenant.three_admin_mode === 0
+  }
+
+  async function buildClientOrgPicker(person: User, tenant: TenantRecord) {
+    const [allDepts, allUsers] = await Promise.all([store.departments(), store.users()])
+    const eligibleUsers = allUsers.filter(u => u.status === 'active' && u.account_kind === 'human' && u.role !== 'secadmin')
+    const crossDeptAllowed = isClientGlobalKbAdmin(person, tenant) || tenant.kb_space_manager_cross_dept !== 0
+    if (crossDeptAllowed) {
+      return {
+        departments: allDepts.map(d => ({ id: d.id, name: d.name, parentId: d.parent_id })),
+        users: eligibleUsers.map(u => ({
+          id: u.id,
+          name: u.name,
+          ...(u.email !== null && u.email !== '' ? { email: u.email } : {}),
+          departmentId: u.department_id,
+        })),
+        crossDeptAllowed: true,
+        selfUserId: person.id,
+      }
+    }
+    const actorDeptId = person.department_id ?? null
+    if (actorDeptId === null) {
+      return { departments: [], users: [], crossDeptAllowed: false, selfUserId: person.id }
+    }
+    const allowedDeptIds = new Set<string>([actorDeptId])
+    const stack = [actorDeptId]
+    while (stack.length > 0) {
+      const cur = stack.pop()
+      for (const dep of allDepts) {
+        if (dep.parent_id === cur && !allowedDeptIds.has(dep.id)) {
+          allowedDeptIds.add(dep.id)
+          stack.push(dep.id)
+        }
+      }
+    }
+    return {
+      departments: allDepts
+        .filter(d => allowedDeptIds.has(d.id))
+        .map(d => ({ id: d.id, name: d.name, parentId: d.parent_id !== null && allowedDeptIds.has(d.parent_id) ? d.parent_id : null })),
+      users: eligibleUsers
+        .filter(u => u.department_id !== null && allowedDeptIds.has(u.department_id))
+        .map(u => ({
+          id: u.id,
+          name: u.name,
+          ...(u.email !== null && u.email !== '' ? { email: u.email } : {}),
+          departmentId: u.department_id,
+        })),
+      crossDeptAllowed: false,
+      selfUserId: person.id,
+    }
+  }
+
   // Client plugin API (/v1/knowledge/*)
   router.get(API.knowledgeSpaces, async (ctx) => {
-    const { person, allowedSpaceIds } = await authenticateKnowledgeToken(ctx, false)
+    const { person, allowedSpaceIds, runId } = await authenticateKnowledgeToken(ctx, false)
     const allSpaces = await knowledgeStore.resolveUserSpaces(person)
     const spaces = allowedSpaceIds === undefined ? allSpaces : allSpaces.filter(s => allowedSpaceIds.has(s.id))
-    sendJson(ctx.res, 200, { spaces })
+    let creationPolicy: ReturnType<typeof resolveKnowledgeCreationPolicy> | undefined
+    if (runId === undefined && person.account_kind === 'human' && person.status === 'active' && person.role !== 'auditor') {
+      const [tenant, createdCount] = await Promise.all([
+        store.tenant(),
+        knowledgeStore.countActiveSpacesCreatedBy(person.id),
+      ])
+      creationPolicy = resolveKnowledgeCreationPolicy(person, tenant, createdCount)
+    }
+    sendJson(ctx.res, 200, { spaces, ...(creationPolicy !== undefined ? { creationPolicy } : {}) })
+  })
+
+  router.get(API.knowledgeOrgPicker, async (ctx) => {
+    const { person, runId } = await authenticateKnowledgeToken(ctx, true)
+    assertNotRunKnowledgeToken(runId)
+    if (person.account_kind !== 'human' || person.status !== 'active' || person.role === 'auditor') {
+      await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: API.knowledgeOrgPicker, detail: { reason: 'org_picker_forbidden' } })
+      throw new HttpError(403, 'kb_forbidden', 'not allowed to list organization targets')
+    }
+    const [tenant, createdCount, managed] = await Promise.all([
+      store.tenant(),
+      knowledgeStore.countActiveSpacesCreatedBy(person.id),
+      knowledgeStore.managedActiveProjectSpaceIds(person),
+    ])
+    const creationPolicy = resolveKnowledgeCreationPolicy(person, tenant, createdCount)
+    if (!creationPolicy.enabled && managed.size === 0) {
+      await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: API.knowledgeOrgPicker, detail: { reason: 'org_picker_forbidden' } })
+      throw new HttpError(403, 'kb_forbidden', 'not allowed to list organization targets')
+    }
+    sendJson(ctx.res, 200, await buildClientOrgPicker(person, tenant))
+  })
+
+  router.post(API.knowledgeSpaces, async (ctx) => {
+    const { person, runId } = await authenticateKnowledgeToken(ctx, true, { write: true })
+    assertNotRunKnowledgeToken(runId)
+    if (person.account_kind !== 'human' || person.status !== 'active') {
+      await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: API.knowledgeSpaces, detail: { reason: 'create_space_forbidden' } })
+      throw new HttpError(403, 'kb_forbidden', 'permission to create knowledge spaces is required')
+    }
+    const [tenant, createdCount] = await Promise.all([
+      store.tenant(),
+      knowledgeStore.countActiveSpacesCreatedBy(person.id),
+    ])
+    const creationPolicy = resolveKnowledgeCreationPolicy(person, tenant, createdCount)
+    if (!creationPolicy.enabled) {
+      await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: API.knowledgeSpaces, detail: { reason: 'create_space_forbidden' } })
+      throw new HttpError(403, 'kb_forbidden', 'permission to create knowledge spaces is required')
+    }
+    const body = await readJsonObject(ctx.req)
+    const rawSpaceType = body['spaceType']
+    if (rawSpaceType !== undefined && rawSpaceType !== null && rawSpaceType !== '' && rawSpaceType !== 'project') {
+      throw new HttpError(400, 'kb_client_project_space_only', 'only project knowledge spaces can be created from the client')
+    }
+    let initialMembers: Array<{ userId: unknown; permission: unknown }> | undefined
+    if (body['initialMembers'] !== undefined) {
+      if (!Array.isArray(body['initialMembers'])) {
+        throw new HttpError(400, 'invalid_kb_permission', 'initialMembers must be an array')
+      }
+      initialMembers = body['initialMembers'].map((item) => {
+        if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+          throw new HttpError(400, 'invalid_kb_permission', 'each initialMembers entry must be an object')
+        }
+        const rec = item as Record<string, unknown>
+        return { userId: rec['userId'], permission: rec['permission'] }
+      })
+    }
+    const isGlobalAdmin = isClientGlobalKbAdmin(person, tenant)
+    const created = await knowledgeStore.createSpace(
+      {
+        slug: body['slug'],
+        name: body['name'],
+        description: body['description'],
+        spaceType: 'project',
+        syncPolicy: body['syncPolicy'],
+        allowContributions: body['allowContributions'],
+      },
+      person.id,
+      {
+        autoGrantManagerUserId: person.id,
+        maxSpacesForCreator: isGlobalAdmin ? 0 : tenant.kb_max_spaces_per_creator,
+        ...(initialMembers !== undefined ? { initialMembers } : {}),
+        actor: person,
+        allowCrossDept: creationPolicy.crossDeptAllowed,
+      },
+    )
+    await store.audit({
+      actorType: 'user',
+      actorId: person.id,
+      action: 'kb.space.created',
+      target: created.id,
+      detail: {
+        slug: created.slug,
+        name: created.name,
+        spaceType: 'project',
+        selfCreated: true,
+        source: 'client',
+        initialMemberCount: initialMembers?.length ?? 0,
+      },
+    })
+    const [spaces, nextCreatedCount] = await Promise.all([
+      knowledgeStore.resolveUserSpaces(person),
+      knowledgeStore.countActiveSpacesCreatedBy(person.id),
+    ])
+    const summary = spaces.find(s => s.id === created.id)
+    const nextCreationPolicy = resolveKnowledgeCreationPolicy(person, tenant, nextCreatedCount)
+    sendJson(ctx.res, 201, {
+      space: summary ?? {
+        id: created.id,
+        slug: created.slug,
+        name: created.name,
+        ...(created.description !== null && created.description !== '' ? { description: created.description } : {}),
+        spaceType: 'project',
+        isManager: true,
+        permission: 'maintain',
+        syncPolicy: created.sync_policy,
+        effectiveSyncMode: created.sync_policy,
+        subscribed: created.sync_policy === 'auto',
+        allowContributions: Number(created.allow_contributions) !== 0,
+        manifestRevision: Number(created.manifest_revision),
+        manifestHash: created.manifest_hash,
+        fileCount: 0,
+        totalBytes: 0,
+        updatedAt: new Date(Number(created.updated_at)).toISOString().replace(/\.\d{3}Z$/, 'Z'),
+      },
+      creationPolicy: nextCreationPolicy,
+    })
   })
 
   router.put(API.knowledgeSpaces + '/:spaceId/subscription', async (ctx) => {
@@ -8258,12 +8438,118 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 200, result)
   })
 
+  router.patch(API.knowledgeSpaces + '/:spaceId', async (ctx) => {
+    const { person, runId } = await authenticateKnowledgeToken(ctx, true, { write: true })
+    assertNotRunKnowledgeToken(runId)
+    const spaceId = ctx.params['spaceId'] ?? ''
+    await requireClientSpaceManager(person, spaceId)
+    const body = await readJsonObject(ctx.req)
+    const hasUpdate = body['name'] !== undefined
+      || body['description'] !== undefined
+      || body['syncPolicy'] !== undefined
+      || body['allowContributions'] !== undefined
+    if (!hasUpdate) {
+      throw new HttpError(400, 'invalid_kb_update', 'at least one editable field is required')
+    }
+    const updated = await knowledgeStore.updateSpace(
+      spaceId,
+      {
+        ...(body['name'] !== undefined ? { name: body['name'] } : {}),
+        ...(body['description'] !== undefined ? { description: body['description'] } : {}),
+        ...(body['syncPolicy'] !== undefined ? { syncPolicy: body['syncPolicy'] } : {}),
+        ...(body['allowContributions'] !== undefined ? { allowContributions: body['allowContributions'] } : {}),
+      },
+      { requireActive: true },
+    )
+    await store.audit({
+      actorType: 'user',
+      actorId: person.id,
+      action: 'kb.space.updated',
+      target: truncateAuditTarget(spaceId),
+      detail: {
+        name: updated.name,
+        syncPolicy: updated.sync_policy,
+        allowContributions: Number(updated.allow_contributions) !== 0,
+        source: 'client',
+      },
+    })
+    const spaces = await knowledgeStore.resolveUserSpaces(person)
+    const summary = spaces.find(s => s.id === spaceId)
+    sendJson(ctx.res, 200, { space: summary })
+  })
+
+  router.post(API.knowledgeSpaces + '/:spaceId/archive', async (ctx) => {
+    const { person, runId } = await authenticateKnowledgeToken(ctx, true, { write: true })
+    assertNotRunKnowledgeToken(runId)
+    const spaceId = ctx.params['spaceId'] ?? ''
+    await requireClientSpaceManager(person, spaceId)
+    const archived = await knowledgeStore.archiveSpace(spaceId, { requireActive: true })
+    await store.audit({
+      actorType: 'user',
+      actorId: person.id,
+      action: 'kb.space.archived',
+      target: truncateAuditTarget(spaceId),
+      detail: { name: archived.name, source: 'client' },
+    })
+    const [tenant, createdCount] = await Promise.all([
+      store.tenant(),
+      knowledgeStore.countActiveSpacesCreatedBy(person.id),
+    ])
+    const creationPolicy = resolveKnowledgeCreationPolicy(person, tenant, createdCount)
+    sendJson(ctx.res, 200, { ok: true, creationPolicy })
+  })
+
   router.get(API.knowledgeSpaces + '/:spaceId/members', async (ctx) => {
     const { person, runId } = await authenticateKnowledgeToken(ctx, true)
     assertNotRunKnowledgeToken(runId)
     const spaceId = ctx.params['spaceId'] ?? ''
     await requireClientSpaceManager(person, spaceId)
-    const members = await knowledgeStore.listSpaceMembers(spaceId)
+    const tenant = await store.tenant()
+    const crossDeptAllowed = isClientGlobalKbAdmin(person, tenant) || tenant.kb_space_manager_cross_dept !== 0
+    const members = await knowledgeStore.listSpaceMembers(spaceId, { actor: person, crossDeptAllowed })
+    sendJson(ctx.res, 200, { members })
+  })
+
+  router.put(API.knowledgeSpaces + '/:spaceId/members', async (ctx) => {
+    const { person, runId } = await authenticateKnowledgeToken(ctx, true, { write: true })
+    assertNotRunKnowledgeToken(runId)
+    const spaceId = ctx.params['spaceId'] ?? ''
+    await requireClientSpaceManager(person, spaceId)
+    const body = await readJsonObject(ctx.req)
+    if (!Array.isArray(body['members'])) {
+      throw new HttpError(400, 'invalid_kb_permission', 'members must be an array')
+    }
+    if (body['members'].length > 500) {
+      throw new HttpError(400, 'invalid_kb_permission', 'members cannot exceed 500 entries')
+    }
+    const rules: KbPermissionInput[] = body['members'].map((item) => {
+      if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+        throw new HttpError(400, 'invalid_kb_permission', 'each members entry must be an object')
+      }
+      const entry = item as Record<string, unknown>
+      return {
+        targetType: 'user',
+        targetId: typeof entry['userId'] === 'string' ? entry['userId'] : '',
+        permission: entry['permission'] as KbPermissionInput['permission'],
+        pathPrefix: '',
+      }
+    })
+    const tenant = await store.tenant()
+    const crossDeptAllowed = isClientGlobalKbAdmin(person, tenant) || tenant.kb_space_manager_cross_dept !== 0
+    const saved = await knowledgeStore.replacePermissions(spaceId, rules, person.id, undefined, {
+      actor: person,
+      isGlobalSecurityAdmin: false,
+      allowCrossDept: crossDeptAllowed,
+      source: 'client_space_members',
+    })
+    await store.audit({
+      actorType: 'user',
+      actorId: person.id,
+      action: 'kb.permissions.updated',
+      target: truncateAuditTarget(spaceId),
+      detail: { source: 'client_members', memberCount: rules.length, rules: saved.length },
+    })
+    const members = await knowledgeStore.listSpaceMembers(spaceId, { actor: person, crossDeptAllowed })
     sendJson(ctx.res, 200, { members })
   })
 

@@ -78,7 +78,7 @@ function runInContainer(image, script) {
 }
 
 async function smokeOrchestrator(image) {
-  const containerName = `dsmatrix-orch-smoke-${String(process.pid)}-${String(Date.now())}`
+  const containerName = `dsmatrix-orchestrator-smoke-${String(process.pid)}-${String(Date.now())}`
   try {
     execFileSync(
       'docker',

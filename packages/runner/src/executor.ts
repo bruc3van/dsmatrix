@@ -45,6 +45,7 @@ import {
 import { buildEffectiveDlpRules, compileDlpEngine } from '@dsmatrix/security-policy/dlp'
 import { startControlBridge } from './control-bridge.ts'
 import { createLeaseMonitor, isTerminalLeaseError, RunnerHttpError } from './lease-guard.ts'
+import { rebaseDesiredStateServerOrigin } from './server-origin-rebase.ts'
 import { ensureSkillBundlesCached } from './skill-cache.ts'
 
 export interface SpawnSpec {
@@ -307,7 +308,7 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
   if (!validated.ok) {
     return failEarly('invalid_desired_state', `invalid verified desired state: ${validated.reason}`)
   }
-  const desiredState = validated.value
+  const desiredState = rebaseDesiredStateServerOrigin(validated.value, baseUrl)
 
   const hasWorkbenchPlugin = options.builtinPlugins?.workbench !== undefined
     && options.builtinPlugins.workbench !== ''

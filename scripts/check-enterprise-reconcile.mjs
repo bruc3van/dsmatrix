@@ -4147,4 +4147,60 @@ describe('enterprise reconcile and controller', () => {
     console.log('✓ Phase 3 reconciler CUA modes, fail-closed downgrade, virtual desktop insert, schedule lock-off, and remoteApproval config verified')
   })
 
+  test('Protocol v17 reconciler: zero-space knowledge cold start with creationPolicy enables plugin and cleans up when revoked', () => {
+    const kbZeroHome = join(work, 'kb-v17-zero-space')
+    mkdirSync(join(kbZeroHome, 'profiles', 'desktop'), { recursive: true })
+    const lockedPath = join(kbZeroHome, 'enterprise-locked.patch.yml')
+    const res1 = applyDesiredState({
+      ...base,
+      revision: 1,
+      credentials: { DSMATRIX_KB_TOKEN: 'kb-dsmatrix-zero' },
+      knowledge: {
+        serverUrl: 'https://dsh.acme.example',
+        credential: 'DSMATRIX_KB_TOKEN',
+        spaces: [],
+        creationPolicy: {
+          enabled: true,
+          allowedSpaceTypes: ['project'],
+          crossDeptAllowed: false,
+          maxSpacesPerCreator: 5,
+          createdCount: 0,
+        },
+      },
+    }, {
+      targetProfile: 'desktop',
+      dshHome: kbZeroHome,
+      lockedOverlayPath: lockedPath,
+      policyPluginAvailable: true,
+      builtinPlugins: { workbench: '/opt/wb', knowledge: '/opt/kb' },
+    })
+    assert.deepEqual(res1.problems, [])
+    const lockedRows1 = parseYaml(readFileSync(lockedPath, 'utf8'))
+    const kbRow1 = lockedRows1.find(r => r?.id === 'dsmatrix-knowledge')
+    assert.equal(kbRow1?.disabled, false, 'knowledge plugin must be enabled when creationPolicy.enabled is true even with zero spaces')
+    const desiredJson = JSON.parse(readFileSync(join(kbZeroHome, 'knowledge', '.desired-spaces.json'), 'utf8'))
+    assert.deepEqual(desiredJson.spaces, [])
+    assert.deepEqual(desiredJson.creationPolicy, {
+      enabled: true,
+      allowedSpaceTypes: ['project'],
+      crossDeptAllowed: false,
+      maxSpacesPerCreator: 5,
+      createdCount: 0,
+    })
+
+    // Revoking knowledge removes directory and disables plugin.
+    const res2 = applyDesiredState({ ...base, revision: 2 }, {
+      targetProfile: 'desktop',
+      dshHome: kbZeroHome,
+      lockedOverlayPath: lockedPath,
+      policyPluginAvailable: true,
+      builtinPlugins: { workbench: '/opt/wb', knowledge: '/opt/kb' },
+    })
+    assert.deepEqual(res2.problems, [])
+    const lockedRows2 = parseYaml(readFileSync(lockedPath, 'utf8'))
+    const kbRow2 = lockedRows2.find(r => r?.id === 'dsmatrix-knowledge')
+    assert.equal(kbRow2?.disabled, true, 'knowledge plugin must be disabled when knowledge section is removed')
+    assert.equal(existsSync(join(kbZeroHome, 'knowledge')), false, 'knowledge directory must be removed when revoked')
+  })
+
 })

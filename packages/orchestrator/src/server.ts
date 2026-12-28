@@ -7,6 +7,7 @@
 
 import { timingSafeEqual } from 'node:crypto'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
+import { VOLUME_REF_RE, WORKSPACE_ID_RE } from './driver-common.ts'
 import type {
   ContainerRuntimeDriver,
   EnsureWorkspaceRequest,
@@ -15,8 +16,6 @@ import type {
 } from './types.ts'
 
 const MAX_JSON_BODY_BYTES = 256 * 1024
-const WORKSPACE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{1,80}$/u
-const VOLUME_REF_RE = /^dsm-ws-[a-z0-9][a-z0-9._-]{1,120}$/u
 const ENV_KEY_RE = /^[A-Z_][A-Z0-9_]{0,63}$/u
 const TRUSTED_HOST_RE = /^[A-Za-z0-9.-]+(?::\d{1,5})?$|^\[[0-9A-Fa-f:]+\](?::\d{1,5})?$/u
 

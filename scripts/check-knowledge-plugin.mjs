@@ -30,6 +30,7 @@ import {
 import { PLAIN_CODEC } from '../src/pro/enterprise/server-session.ts'
 import { Context as CordisContext } from '../upstream/deepseek-harness/vendor/cordis/lib/index.js'
 import { TypertRegistry } from '../upstream/deepseek-harness/packages/typert/registry/lib/index.js'
+import TypertGatewayService from '../upstream/deepseek-harness/packages/api/gateway/lib/index.js'
 import * as TypertRegistryClient from '../upstream/deepseek-harness/packages/typert/registry/lib/client.node.js'
 import * as GatewayClient from '../upstream/deepseek-harness/packages/api/gateway/lib/client.node.js'
 import { assertObjectJsonSchema, assertSupportedJsonSchema } from '../upstream/deepseek-harness/packages/core/tools/lib/index.js'
@@ -243,8 +244,18 @@ try {
 
   let promptEntry
   let activeToken = kbToken
+  let kbIntercepted
   const registeredTools = new Map()
   const hostCtx = new CordisContext()
+  hostCtx.provide('remoteAccess', { decide: () => ({ kind: 'allow' }) })
+  hostCtx.provide('connection', {
+    rpc: {
+      intercept: (_base, claims, handler) => {
+        kbIntercepted = { claims, handler }
+        return () => {}
+      },
+    },
+  })
   hostCtx.provide('credentials', { resolve: async () => activeToken })
   hostCtx.provide('sessions', { get: (id) => (id === 'sess-1' ? { id: 'sess-1' } : undefined) })
   hostCtx.provide('workingDirectory', { get: () => workspaceDir })
@@ -269,14 +280,18 @@ try {
     dshHome,
     maxFileBytes: 10 * 1024 * 1024,
   })
-  // Mount TypertRegistry after the knowledge plugin to verify deferred ctx.inject(['typert'])
+  // Mount TypertRegistry + TypertGatewayService after the knowledge plugin to verify deferred ctx.inject(['typert'])
   const typertFiber = hostCtx.plugin(TypertRegistry)
+  const gatewayFiber = hostCtx.plugin(TypertGatewayService)
   await new Promise(r => setTimeout(r, 80))
 
   const providedService = hostCtx.get('dsmatrixKnowledge')
   const typertSvc = hostCtx.get('typert')
+  const hostGateway = hostCtx.get('typertGateway')
   assert.ok(providedService, 'real Cordis provided dsmatrixKnowledge service')
   assert.ok(typertSvc, 'real TypertRegistry active')
+  assert.ok(hostGateway && kbIntercepted, 'real TypertGatewayService active and intercepting connection.rpc')
+  assert.ok(typertSvc.getPackage('@dsmatrix/plugin-knowledge', 'host') !== undefined, 'knowledge host package must register in TypertRegistry')
   assert.equal(promptEntry?.interpolate, false)
 
   const snap = await providedService.syncNow()
@@ -660,6 +675,22 @@ try {
       formatRemoteError({ code: 'unauthorized', message: 'HTTP 401' }, 'fallback', k => k),
       'sync.authError',
     )
+    assert.equal(
+      formatRemoteError(new Error('kb_slug_exists'), 'fallback', k => k),
+      'err.slugExists',
+    )
+    assert.equal(
+      formatRemoteError(new Error('kb_space_in_use'), 'fallback', k => k),
+      'err.spaceInUse',
+    )
+    assert.equal(
+      formatRemoteError(new Error('kb_forbidden'), 'fallback', k => k),
+      'browse.rangeForbidden',
+    )
+    assert.equal(
+      formatRemoteError(new Error('kb_forbidden'), 'fallback', k => k, { forbiddenKey: 'err.spaceForbidden' }),
+      'err.spaceForbidden',
+    )
   }
 
   // Verify chunked upload + abortUpload flow
@@ -697,15 +728,15 @@ try {
   assert.equal(canMaintainKnowledgePath({ permission: 'maintain', maintainPrefixes: ['eng/backend'] }, 'eng/backend/api.md'), true)
   assert.equal(canMaintainKnowledgePath({ permission: 'maintain', maintainPrefixes: ['eng/backend'] }, 'eng/frontend/ui.md'), false)
   assert.equal(canMaintainKnowledgePath({ permission: 'maintain' }, 'eng/frontend/ui.md'), true)
-  const descriptorByEndpoint = new Map(createKnowledgeRemoteDescriptors().map(d => [`${d.namespace}/${d.method}`, d]))
-  const invokeHost = async (endpoint, argsObj, signal) => {
-    const desc = descriptorByEndpoint.get(endpoint)
-    const vals = (desc?.parameters ?? []).map(p => argsObj[p.name])
-    if (desc?.cancellation !== undefined) vals.push(signal)
-    const method = endpoint.split('/')[1]
-    return providedService[method](...vals)
+  const kbDescriptors = createKnowledgeRemoteDescriptors()
+  assert.equal(typertSvc.local.list().length, kbDescriptors.length, 'all knowledge descriptors must be registered in host TypertRegistry.local')
+  for (const desc of kbDescriptors) {
+    const ep = `${desc.namespace}/${desc.method}`
+    assert.ok(typertSvc.local.get(ep) !== undefined, `host TypertRegistry.local missing ${ep}`)
+    assert.equal(kbIntercepted.claims(ep), true, `host TypertGatewayService must claim ${ep}`)
   }
 
+  const kbOwnerPeer = { principal: { kind: 'owner' }, interactions: 'answer', signal: new AbortController().signal }
   const clientCtx = new CordisContext()
   clientCtx.plugin(TypertRegistryClient)
   clientCtx.provide('connection', {
@@ -717,15 +748,19 @@ try {
     openWebSocket: () => { throw new Error('unused') },
     rpc: {
       call: async (_base, endpoint, payload, signal) => {
-        try {
-          return { ok: true, value: await invokeHost(endpoint, payload?.args ?? {}, signal) }
-        } catch (error) {
-          return { ok: false, error: { code: 'internal', message: error instanceof Error ? error.message : String(error), details: {} } }
-        }
+        assert.equal(kbIntercepted.claims(endpoint), true, `host gateway must claim ${endpoint}`)
+        return kbIntercepted.handler(endpoint, payload, signal, kbOwnerPeer)
       },
-      open: (_base, endpoint, payload, signal) => {
-        const method = endpoint.split('/')[1]
-        return providedService[method](signal)
+      open: async function* (_base, endpoint, payload, signal, uplink) {
+        assert.equal(kbIntercepted.claims(endpoint), true, `host gateway must claim stream ${endpoint}`)
+        const stream = await hostGateway.wireStream.open(
+          endpoint,
+          payload,
+          uplink ?? { async *[Symbol.asyncIterator]() {} },
+          kbOwnerPeer,
+          signal,
+        )
+        yield* stream
       },
     },
   })
@@ -1232,6 +1267,7 @@ try {
   await clientFiber2.dispose()
 
   await hostFiber.dispose()
+  await gatewayFiber.dispose()
   await typertFiber.dispose()
   console.log('✓ real Cordis + Typert + Gateway host/client integration, strict inject, arg counts, and hot remount verified')
 
@@ -1576,23 +1612,88 @@ try {
             }
             return text
           }
-          const snapshot = { enabled: true, knowledgeDir: '/kb', syncing: false, spaces, updatedAt: 1 }
-          const rpcCounts = { listEntries: 0, listSpaceDocuments: 0, searchFiles: 0, abortUpload: 0, setFolderSharers: 0 }
+          const snapshot = {
+            enabled: true,
+            knowledgeDir: '/kb',
+            syncing: false,
+            spaces,
+            creationPolicy: {
+              enabled: true,
+              allowedSpaceTypes: ['project'],
+              crossDeptAllowed: false,
+              maxSpacesPerCreator: 10,
+              createdCount: 1,
+            },
+            updatedAt: 1,
+          }
+          const rpcCounts = {
+            listEntries: 0,
+            listSpaceDocuments: 0,
+            searchFiles: 0,
+            abortUpload: 0,
+            setFolderSharers: 0,
+            getOrgPicker: 0,
+            createSpace: 0,
+            updateSpace: 0,
+            archiveSpace: 0,
+            updateSpaceMembers: 0,
+          }
           window.__kbRpcCounts = rpcCounts
           window.__kbLastSharersPayload = null
+          window.__kbLastCreateSpacePayload = null
+          window.__kbLastUpdateMembersPayload = null
+          window.__kbLastUpdateSpacePayload = null
           let failNextSetSharers = true
+          let failNextListMembers = false
+          const snapshotListeners = new Set()
+          const pushSnapshot = (nextSnap) => {
+            Object.assign(snapshot, nextSnap, { updatedAt: snapshot.updatedAt + 1 })
+            for (const notify of snapshotListeners) notify({ ...snapshot })
+          }
+          window.__kbFailNextListMembers = () => { failNextListMembers = true }
+          window.__kbSetMaxSpaces = (max) => {
+            pushSnapshot({ creationPolicy: { ...snapshot.creationPolicy, maxSpacesPerCreator: max } })
+          }
           let folderPermsState = [
             { id: 'fp-stale', pathPrefix: '国标', targetType: 'user', targetId: 'u-removed', permission: 'maintain' },
             { id: 'fp-promoted', pathPrefix: '国标', targetType: 'user', targetId: 'u-mnt', permission: 'maintain' },
           ]
-          const spaceMembersFixture = [
+          let spaceMembersFixture = [
             { id: 'u-mgr', name: '王五', email: 'wang@test.local', departmentId: 'd-1', departmentName: '产品部', spacePermission: 'manage' },
             { id: 'u-mnt', name: '李四', email: 'li@test.local', departmentId: 'd-1', departmentName: '产品部', spacePermission: 'maintain' },
             { id: 'u-mem', name: '张三', email: 'zhang@test.local', departmentId: 'd-2', departmentName: '研发部', spacePermission: 'read' },
           ]
+          const orgPickerFixture = {
+            departments: [
+              { id: 'd-1', name: '产品部', parentId: null },
+              { id: 'd-2', name: '研发部', parentId: null },
+            ],
+            users: [
+              { id: 'u-mnt', name: '李四', email: 'li@test.local', departmentId: 'd-1' },
+              { id: 'u-mem', name: '张三', email: 'zhang@test.local', departmentId: 'd-2' },
+              { id: 'u-new', name: '赵六', email: 'zhao@test.local', departmentId: 'd-1' },
+            ],
+            crossDeptAllowed: false,
+          }
           const remote = {
-            getSnapshot: async () => ({ ok: true, value: snapshot }),
-            watch: async function* () { yield snapshot },
+            getSnapshot: async () => ({ ok: true, value: { ...snapshot } }),
+            watch: async function* (signal) {
+              yield { ...snapshot }
+              while (!signal?.aborted) {
+                const next = await new Promise((resolveFn) => {
+                  const onUpdate = (val) => {
+                    snapshotListeners.delete(onUpdate)
+                    resolveFn(val)
+                  }
+                  snapshotListeners.add(onUpdate)
+                  signal?.addEventListener('abort', () => {
+                    snapshotListeners.delete(onUpdate)
+                    resolveFn(null)
+                  }, { once: true })
+                })
+                if (next !== null) yield next
+              }
+            },
             listEntries: async (spaceId, prefix = '') => {
               rpcCounts.listEntries += 1
               return { ok: true, value: tree[spaceId + ':' + prefix] ?? [] }
@@ -1607,7 +1708,13 @@ try {
               }
             },
             listSubmissions: async () => ({ ok: true, value: [] }),
-            listSpaceMembers: async () => ({ ok: true, value: spaceMembersFixture }),
+            listSpaceMembers: async () => {
+              if (failNextListMembers) {
+                failNextListMembers = false
+                return { ok: false, error: { code: 'kb_load_fail', message: '成员加载失败' } }
+              }
+              return { ok: true, value: spaceMembersFixture }
+            },
             listFolderPermissions: async () => ({ ok: true, value: folderPermsState }),
             setFolderSharers: async (spaceId, pathPrefix, userIds) => {
               rpcCounts.setFolderSharers += 1
@@ -1627,6 +1734,76 @@ try {
                 })),
               ]
               return { ok: true, value: { ok: true } }
+            },
+            getOrgPicker: async () => {
+              rpcCounts.getOrgPicker += 1
+              return { ok: true, value: orgPickerFixture }
+            },
+            createSpace: async (payload) => {
+              rpcCounts.createSpace += 1
+              window.__kbLastCreateSpacePayload = payload
+              const created = {
+                id: 'sp-created',
+                slug: payload.slug,
+                name: payload.name,
+                description: payload.description,
+                spaceType: 'project',
+                isManager: true,
+                permission: 'maintain',
+                syncPolicy: payload.syncPolicy ?? 'auto',
+                subscribed: true,
+                allowContributions: payload.allowContributions !== false,
+                status: 'synced',
+                fileCount: 0,
+                totalBytes: 0,
+                syncedFiles: 0,
+              }
+              tree['sp-created:'] = []
+              pushSnapshot({
+                spaces: [...snapshot.spaces, created],
+                creationPolicy: { ...snapshot.creationPolicy, createdCount: snapshot.creationPolicy.createdCount + 1 },
+              })
+              return { ok: true, value: { space: created, snapshot: { ...snapshot } } }
+            },
+            updateSpace: async (spaceId, patch) => {
+              rpcCounts.updateSpace += 1
+              window.__kbLastUpdateSpacePayload = { spaceId, patch }
+              const nextSpaces = snapshot.spaces.map(s => (s.id === spaceId ? {
+                ...s,
+                ...(patch.name !== undefined ? { name: patch.name } : {}),
+                ...(patch.description !== undefined ? { description: patch.description ?? undefined } : {}),
+                ...(patch.syncPolicy !== undefined ? { syncPolicy: patch.syncPolicy } : {}),
+                ...(patch.allowContributions !== undefined ? { allowContributions: patch.allowContributions } : {}),
+              } : s))
+              pushSnapshot({ spaces: nextSpaces })
+              const updated = nextSpaces.find(s => s.id === spaceId)
+              return { ok: true, value: { space: updated, snapshot: { ...snapshot } } }
+            },
+            archiveSpace: async (spaceId) => {
+              rpcCounts.archiveSpace += 1
+              pushSnapshot({
+                spaces: snapshot.spaces.filter(s => s.id !== spaceId),
+                creationPolicy: { ...snapshot.creationPolicy, createdCount: Math.max(0, snapshot.creationPolicy.createdCount - 1) },
+              })
+              return { ok: true, value: { ok: true, snapshot: { ...snapshot } } }
+            },
+            updateSpaceMembers: async (spaceId, members) => {
+              rpcCounts.updateSpaceMembers += 1
+              window.__kbLastUpdateMembersPayload = { spaceId, members }
+              spaceMembersFixture = [
+                spaceMembersFixture[0],
+                ...members.map((m) => {
+                  const u = orgPickerFixture.users.find(item => item.id === m.userId)
+                  return {
+                    id: m.userId,
+                    name: u?.name ?? m.userId,
+                    email: u?.email,
+                    departmentId: u?.departmentId ?? null,
+                    spacePermission: m.permission,
+                  }
+                }),
+              ]
+              return { ok: true, value: spaceMembersFixture }
             },
             abortUpload: async () => {
               rpcCounts.abortUpload += 1
@@ -1671,7 +1848,21 @@ try {
           class RemoteSvc extends CordisService {
             constructor(c) {
               super(c, 'remote')
-              this.$stream = () => ({ dispose() {}, async *[Symbol.asyncIterator]() {} })
+              this.$stream = (opts) => {
+                const controller = new AbortController()
+                return {
+                  dispose() {
+                    controller.abort()
+                  },
+                  async *[Symbol.asyncIterator]() {
+                    const source = opts.open(controller.signal)
+                    for await (const value of source) {
+                      if (controller.signal.aborted) break
+                      yield { value, accept() {} }
+                    }
+                  },
+                }
+              }
             }
           }
           class KnowledgeRemoteSvc extends CordisService {
@@ -1968,6 +2159,76 @@ app.whenReady().then(() => {
       await page.keyboard.press('Escape')
       await dialog.waitFor({ state: 'hidden' })
 
+      // Self-service project space UI flow: dirty close guard -> create -> members load failure guard -> members save -> settings -> archive confirm -> quota tooltip reachability
+      await rightbar.getByRole('button', { name: '新建项目空间' }).click()
+      const createDialog = page.getByRole('dialog', { name: '新建项目空间' })
+      await createDialog.waitFor()
+      await createDialog.getByPlaceholder('例如：Q4 客户交付项目').fill('待放弃草稿')
+      await page.keyboard.press('Escape')
+      await createDialog.getByRole('button', { name: '放弃更改' }).waitFor()
+      assert.equal(await createDialog.isVisible(), true, 'Escape on dirty create form must show discard bar instead of closing immediately')
+      await createDialog.getByRole('button', { name: '放弃更改' }).click()
+      await createDialog.waitFor({ state: 'hidden' })
+
+      await rightbar.getByRole('button', { name: '新建项目空间' }).click()
+      await createDialog.waitFor()
+      await createDialog.getByPlaceholder('例如：Q4 客户交付项目').fill('客户交付方案')
+      const autoSlugVal = await createDialog.getByPlaceholder('小写字母、数字和连字符').inputValue()
+      assert.ok(autoSlugVal.length > 0 && /^[a-z0-9-]+$/.test(autoSlugVal), `expected valid auto slug, got "${autoSlugVal}"`)
+      await createDialog.getByRole('button', { name: '创建项目空间' }).click()
+      await createDialog.waitFor({ state: 'hidden' })
+      assert.equal(await page.evaluate(() => window.__kbRpcCounts.createSpace), 1)
+      await rightbar.getByRole('tab', { name: '客户交付方案' }).waitFor()
+
+      await page.evaluate(() => window.__kbFailNextListMembers())
+      await rightbar.getByRole('button', { name: '空间成员' }).click()
+      const membersDialog = page.getByRole('dialog', { name: '管理项目空间成员' })
+      await membersDialog.waitFor()
+      await membersDialog.getByRole('alert').waitFor()
+      assert.equal(await membersDialog.getByRole('button', { name: '保存' }).isDisabled(), true, 'members Save button must stay disabled when loading members fails')
+      assert.equal(await page.evaluate(() => window.__kbRpcCounts.updateSpaceMembers), 0)
+      await membersDialog.getByRole('button', { name: '取消' }).click()
+      await membersDialog.waitFor({ state: 'hidden' })
+
+      await rightbar.getByRole('button', { name: '空间成员' }).click()
+      await membersDialog.waitFor()
+      await membersDialog.getByRole('checkbox', { name: '赵六' }).check()
+      await membersDialog.getByRole('button', { name: '保存' }).click()
+      await membersDialog.waitFor({ state: 'hidden' })
+      assert.equal(await page.evaluate(() => window.__kbRpcCounts.updateSpaceMembers), 1)
+      assert.ok((await page.evaluate(() => window.__kbLastUpdateMembersPayload.members)).some(m => m.userId === 'u-new'))
+
+      await page.evaluate(() => window.__kbSetMaxSpaces(2))
+      const createQuotaBtn = rightbar.getByRole('button', { name: '新建项目空间' })
+      assert.equal(await createQuotaBtn.getAttribute('aria-disabled'), 'true')
+      assert.equal(await createQuotaBtn.getAttribute('disabled'), null, 'quota-disabled create button must remain hoverable for Tooltip')
+      await createQuotaBtn.hover()
+      await page.getByRole('tooltip').filter({ hasText: '上限' }).waitFor()
+      await page.mouse.move(10, 10)
+      await page.evaluate(() => window.__kbSetMaxSpaces(10))
+
+      await rightbar.getByRole('button', { name: '空间设置' }).click()
+      const settingsDialog = page.getByRole('dialog', { name: '空间设置' })
+      await settingsDialog.waitFor()
+      await settingsDialog.getByLabel('空间名称').fill('客户交付方案 v2')
+      await settingsDialog.getByPlaceholder('简要说明项目目标或资料范围（最多 500 字）').fill('更新后的说明')
+      await settingsDialog.getByRole('button', { name: '保存' }).click()
+      await settingsDialog.waitFor({ state: 'hidden' })
+      assert.equal(await page.evaluate(() => window.__kbRpcCounts.updateSpace), 1)
+      assert.equal(await page.evaluate(() => window.__kbLastUpdateSpacePayload.patch.name), '客户交付方案 v2')
+      assert.equal(await page.evaluate(() => window.__kbLastUpdateSpacePayload.patch.description), '更新后的说明')
+      await rightbar.getByRole('tab', { name: '客户交付方案 v2' }).waitFor()
+
+      await rightbar.getByRole('button', { name: '空间设置' }).click()
+      await settingsDialog.waitFor()
+      await settingsDialog.getByRole('button', { name: '归档此空间' }).click()
+      const archiveDialog = page.getByRole('dialog', { name: '确认归档知识空间？' })
+      await archiveDialog.waitFor()
+      await archiveDialog.getByRole('button', { name: '确认归档' }).click()
+      await archiveDialog.waitFor({ state: 'hidden' })
+      assert.equal(await page.evaluate(() => window.__kbRpcCounts.archiveSpace), 1)
+      assert.equal(await rightbar.getByRole('tab', { name: '客户交付方案 v2' }).count(), 0)
+
       assert.equal(await page.evaluate(() => window.__kbCordisProxyVerified), true, 'E2E harness must exercise real Cordis non-identical Service proxies')
       const countsBeforeIdle = await page.evaluate(() => ({ ...window.__kbRpcCounts }))
       await page.waitForTimeout(300)
@@ -2026,6 +2287,283 @@ app.whenReady().then(() => {
     assert.ok(hits.length > 0, 'onDemandOnly must still serve on-demand fused search queries')
     odEngine.dispose()
     console.log('✓ knowledge-plugin onDemandOnly skips eager sync and serves on-demand search')
+  }
+
+  // Protocol v17 Host self-service: zero-space cold start -> createSpace immediate overlay refresh -> no rollback on unchanged desired file -> converge on updated desired file -> updateSpace -> updateSpaceMembers -> archiveSpace cleanup.
+  {
+    const { KnowledgeSyncEngine, KnowledgeAttachmentsStore } = await import(pathToFileURL(patrolBundleOut).href)
+    const creatorUser = (await (await fetch(base + '/admin/api/users', {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'PluginCreator', email: 'plugin-creator@kb.test', role: 'member', canCreateKbSpace: true }),
+    })).json())
+    assert.ok(creatorUser.id)
+    const teammateUser = (await (await fetch(base + '/admin/api/users', {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'PluginTeammate', email: 'plugin-teammate@kb.test', role: 'member' }),
+    })).json())
+    assert.equal((await fetch(base + '/admin/api/organization', {
+      method: 'PATCH',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ kbSpaceManagerCrossDept: true, kbMaxSpacesPerCreator: 5 }),
+    })).status, 200)
+    const creatorVerifier = 'v'.repeat(48)
+    const creatorStart = await fetch(base + `${API.authorize}?response_type=code&client_id=dsmatrix&redirect_uri=${encodeURIComponent('http://127.0.0.1:43211/callback')}&state=st-v17&code_challenge=${pkceChallenge(creatorVerifier)}&code_challenge_method=S256`, { redirect: 'manual' })
+    const creatorFlowCookie = creatorStart.headers.get('set-cookie')?.split(';')[0] ?? ''
+    const creatorFlowId = /name="flow" value="([^"]+)"/.exec(await creatorStart.text())?.[1] ?? ''
+    assert.ok(creatorFlowId !== '', 'expected flow id for v17 creator login')
+    const creatorLoginRes = await fetch(base + '/v1/auth/dev', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: creatorFlowCookie },
+      body: new URLSearchParams({ flow: creatorFlowId, email: 'plugin-creator@kb.test' }),
+      redirect: 'manual',
+    })
+    const creatorLoc = creatorLoginRes.headers.get('location')
+    assert.ok(creatorLoc, `v17 creator dev login failed: ${creatorLoginRes.status}`)
+    const creatorCode = new URL(creatorLoc).searchParams.get('code')
+    const creatorTokens = await (await fetch(base + API.token, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'authorization_code', code: creatorCode, code_verifier: creatorVerifier, redirect_uri: 'http://127.0.0.1:43211/callback', client_id: 'dsmatrix' }),
+    })).json()
+    const creatorKp = generateKeyPairSync('ed25519')
+    const creatorEnrolled = await (await fetch(base + API.devices, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + creatorTokens.access_token, [PROTOCOL_HEADER]: '17' },
+      body: JSON.stringify({ publicKey: creatorKp.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'), platform: 'darwin', arch: 'arm64', clientVersion: '2.5.0' }),
+    })).json()
+    const creatorProof = createDeviceProof(creatorKp.privateKey, 'GET', API.desiredState, Date.now(), '')
+    const creatorDs = await (await fetch(base + API.desiredState, {
+      headers: { authorization: 'Bearer ' + creatorTokens.access_token, [DEVICE_ID_HEADER]: creatorEnrolled.deviceId, [DEVICE_PROOF_HEADER]: creatorProof, [PROTOCOL_HEADER]: '17' },
+    })).json()
+    assert.equal(creatorDs.payload.knowledge?.creationPolicy?.enabled, true)
+    assert.deepEqual(creatorDs.payload.knowledge?.spaces, [])
+    const creatorKbToken = creatorDs.payload.credentials.DSMATRIX_KB_TOKEN
+
+    const ssHome = join(work, 'kb-self-service-home')
+    const ssKbDir = join(ssHome, KNOWLEDGE_DIRNAME)
+    const ssDesiredPath = join(ssKbDir, KNOWLEDGE_DESIRED_FILE)
+    mkdirSync(ssKbDir, { recursive: true })
+    writeFileSync(ssDesiredPath, JSON.stringify({
+      version: 1,
+      spaces: [],
+      creationPolicy: creatorDs.payload.knowledge.creationPolicy,
+    }, null, 2) + '\n')
+
+    const ssAttach = new KnowledgeAttachmentsStore(ssKbDir)
+    const ssEngine = new KnowledgeSyncEngine(
+      {
+        enabled: true,
+        serverUrl: base,
+        credential: 'DSMATRIX_KB_TOKEN',
+        knowledgeDir: ssKbDir,
+        desiredFile: ssDesiredPath,
+        dshHome: ssHome,
+        maxFileBytes: 10 * 1024 * 1024,
+      },
+      async () => creatorKbToken,
+      ssAttach,
+    )
+    ssEngine.start()
+    const snap0 = ssEngine.getSnapshot()
+    assert.equal(snap0.spaces.length, 0)
+    assert.equal(snap0.creationPolicy?.enabled, true)
+
+    const picker = await ssEngine.getOrgPicker()
+    assert.equal(picker.crossDeptAllowed, true)
+    assert.equal(picker.selfUserId, creatorUser.id, 'org picker must return selfUserId for current user')
+    assert.ok(picker.users.some(u => u.id === teammateUser.id))
+
+    const created = await ssEngine.createSpace({
+      name: 'Host Self Project',
+      slug: 'host-self-project',
+      description: 'Created from KnowledgeSyncEngine',
+      syncPolicy: 'auto',
+      allowContributions: true,
+      initialMembers: [{ userId: teammateUser.id, permission: 'read' }],
+    })
+    assert.equal(created.space.slug, 'host-self-project')
+    assert.equal(created.space.description, 'Created from KnowledgeSyncEngine')
+    assert.equal(created.snapshot.spaces.some(s => s.id === created.space.id), true)
+    assert.equal(created.snapshot.creationPolicy?.createdCount, 1)
+
+    // Without updating .desired-spaces.json yet, another syncNow must preserve the newly created space via serverCatalogOverlay.
+    const snapStillPresent = await ssEngine.syncNow()
+    assert.equal(snapStillPresent.spaces.some(s => s.id === created.space.id), true, 'unchanged desired file must not roll back newly created space')
+
+    // Regression: unsubscribe on an optional space while serverCatalogOverlay is active and disk .desired-spaces.json still has subscribed=false must not roll back to true.
+    const optSpace = await ssEngine.createSpace({
+      name: 'Host Optional Overlay Space',
+      slug: 'host-opt-overlay',
+      syncPolicy: 'optional',
+    })
+    writeFileSync(ssDesiredPath, JSON.stringify({
+      version: 1,
+      spaces: [
+        {
+          id: created.space.id,
+          slug: created.space.slug,
+          name: created.space.name,
+          spaceType: 'project',
+          isManager: true,
+          permission: 'maintain',
+          syncPolicy: 'auto',
+          subscribed: true,
+        },
+        {
+          id: optSpace.space.id,
+          slug: optSpace.space.slug,
+          name: optSpace.space.name,
+          spaceType: 'project',
+          isManager: true,
+          permission: 'maintain',
+          syncPolicy: 'optional',
+          subscribed: false,
+        },
+      ],
+      creationPolicy: optSpace.snapshot.creationPolicy,
+    }, null, 2) + '\n')
+    const subOnSnap = await ssEngine.setSubscription(optSpace.space.id, true)
+    assert.equal(subOnSnap.spaces.find(s => s.id === optSpace.space.id)?.subscribed, true)
+    const overlaySnap = await ssEngine.syncNow({ forceManifest: true })
+    assert.equal(overlaySnap.spaces.find(s => s.id === optSpace.space.id)?.subscribed, true)
+    mkdirSync(join(ssKbDir, optSpace.space.slug), { recursive: true })
+    const subOffSnap = await ssEngine.setSubscription(optSpace.space.id, false)
+    assert.equal(
+      subOffSnap.spaces.find(s => s.id === optSpace.space.id)?.subscribed,
+      false,
+      'unsubscribe must not be rolled back by stale disk subscribed=false while serverCatalogOverlay is active',
+    )
+    assert.equal(existsSync(join(ssKbDir, optSpace.space.slug)), false, 'unsubscribed optional space directory must be removed')
+    await ssEngine.archiveSpace(optSpace.space.id)
+
+    // Update space settings and members.
+    const updated = await ssEngine.updateSpace(created.space.id, {
+      name: 'Host Self Project Updated',
+      description: 'Updated via sync engine',
+    })
+    assert.equal(updated.space.name, 'Host Self Project Updated')
+    assert.equal(updated.space.description, 'Updated via sync engine')
+    const updatedMembers = await ssEngine.updateSpaceMembers(created.space.id, [
+      { userId: teammateUser.id, permission: 'maintain' },
+    ])
+    assert.equal(updatedMembers.some(m => m.id === teammateUser.id && m.spacePermission === 'maintain'), true)
+
+    // Attach the space to a session, then archive it and verify space + attachments are cleaned up.
+    mkdirSync(join(ssKbDir, created.space.slug), { recursive: true })
+    await ssAttach.setForScope('session', 'sess-archive-check', [{
+      spaceId: created.space.id,
+      slug: created.space.slug,
+      relPath: '',
+      kind: 'space',
+    }])
+    assert.equal(ssAttach.getForScope('sess-archive-check').session.length, 1, 'session attachment must exist before archive')
+    const archived = await ssEngine.archiveSpace(created.space.id)
+    assert.equal(archived.ok, true)
+    assert.equal(archived.snapshot.spaces.some(s => s.id === created.space.id), false)
+    assert.equal(archived.snapshot.creationPolicy?.createdCount, 0)
+    assert.equal(ssAttach.getForScope('sess-archive-check').session.length, 0, 'archived space must be pruned from session attachments')
+
+    // Writing updated .desired-spaces.json clears overlay and converges cleanly.
+    writeFileSync(ssDesiredPath, JSON.stringify({
+      version: 1,
+      spaces: [],
+      creationPolicy: { ...creatorDs.payload.knowledge.creationPolicy, createdCount: 0 },
+    }, null, 2) + '\n')
+    const converged = await ssEngine.syncNow()
+    assert.equal(converged.spaces.length, 0)
+    ssEngine.dispose()
+    console.log('✓ Protocol v17 knowledge-plugin Host self-service overlay refresh, update, members, archive cleanup verified')
+  }
+
+  // Protocol v17 Issue 4 regression: malformed non-JSON or missing-spaces HTTP 200 on /v1/knowledge/spaces must not deadlock syncing or wipe local spaces/attachments.
+  {
+    const { KnowledgeSyncEngine, KnowledgeAttachmentsStore } = await import(pathToFileURL(patrolBundleOut).href)
+    let mode = 'invalid-json'
+    const faultServer = createServer((req, res) => {
+      if (req.url === '/v1/knowledge/spaces') {
+        if (mode === 'invalid-json') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end('{not-valid-json')
+          return
+        }
+        if (mode === 'missing-spaces') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: true }))
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          spaces: [{
+            id: space.id,
+            slug: 'specs',
+            name: 'Specs',
+            permission: 'read',
+            syncPolicy: 'auto',
+            subscribed: true,
+          }],
+        }))
+        return
+      }
+      res.writeHead(404, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: 'not_found' }))
+    })
+    await new Promise(resolveFn => faultServer.listen(0, '127.0.0.1', resolveFn))
+    try {
+      const faultBase = `http://127.0.0.1:${faultServer.address().port}`
+      const faultHome = join(work, 'kb-fault-catalog-home')
+      const faultKbDir = join(faultHome, KNOWLEDGE_DIRNAME)
+      const faultDesiredPath = join(faultKbDir, KNOWLEDGE_DESIRED_FILE)
+      const faultSpaceDir = join(faultKbDir, 'specs')
+      mkdirSync(faultSpaceDir, { recursive: true })
+      writeFileSync(join(faultSpaceDir, 'keep.md'), '# keep\n')
+      writeFileSync(faultDesiredPath, JSON.stringify({
+        spaces: [{ id: space.id, slug: 'specs', name: 'Specs', role: 'read', spaceType: 'department', syncPolicy: 'auto', subscribed: true }],
+      }))
+      const faultAttach = new KnowledgeAttachmentsStore(faultKbDir)
+      await faultAttach.setForScope('session', 'sess-fault-keep', [{
+        spaceId: space.id,
+        slug: 'specs',
+        relPath: '',
+        kind: 'space',
+      }])
+      const faultEngine = new KnowledgeSyncEngine(
+        {
+          enabled: true,
+          serverUrl: faultBase,
+          credential: 'DSMATRIX_KB_TOKEN',
+          knowledgeDir: faultKbDir,
+          desiredFile: faultDesiredPath,
+          dshHome: faultHome,
+          maxFileBytes: 10 * 1024 * 1024,
+        },
+        async () => 'kb-dsmatrix-fault-test',
+        faultAttach,
+      )
+      faultEngine.start()
+      const snap1 = await faultEngine.syncNow({ forceManifest: true })
+      assert.equal(snap1.syncing, false, 'malformed JSON response must not leave syncing=true deadlocked')
+      assert.equal(snap1.spaces.some(s => s.id === space.id), true)
+      assert.equal(existsSync(join(faultSpaceDir, 'keep.md')), true)
+      assert.equal(faultAttach.getForScope('sess-fault-keep').session.length, 1)
+
+      mode = 'missing-spaces'
+      const snap2 = await faultEngine.syncNow({ forceManifest: true })
+      assert.equal(snap2.syncing, false, 'missing spaces array must not leave syncing=true deadlocked')
+      assert.equal(snap2.spaces.some(s => s.id === space.id), true, 'missing spaces array must not wipe existing spaces')
+      assert.equal(existsSync(join(faultSpaceDir, 'keep.md')), true, 'missing spaces array must not delete local space directory')
+      assert.equal(faultAttach.getForScope('sess-fault-keep').session.length, 1, 'missing spaces array must not prune session attachments')
+
+      mode = 'ok'
+      const snap3 = await faultEngine.syncNow({ forceManifest: true })
+      assert.equal(snap3.syncing, false)
+      assert.equal(snap3.spaces.some(s => s.id === space.id), true)
+      faultEngine.dispose()
+      console.log('✓ knowledge-plugin refreshCatalogFromServer handles malformed JSON and missing spaces without deadlock or wipe')
+    } finally {
+      await new Promise(resolveFn => faultServer.close(resolveFn))
+    }
   }
 } finally {
   if (app !== undefined) await app.close()

@@ -301,6 +301,7 @@ export function EnterpriseAccountOrgSection({
   if (ent === undefined || ent.mode === 'personal') return null
 
   const isWebManaged = ent.webManaged === true || status.runtimeEnvironment === 'web_managed'
+  const isWebRuntime = isWebManaged || status.runtimeEnvironment === 'web_cli'
   const canChangePassword = ent.mode === 'server' && account !== null && account.user?.hasPassword === true && onChangePassword !== undefined
 
   const handleRevoke = async (id: string): Promise<void> => {
@@ -548,7 +549,7 @@ export function EnterpriseAccountOrgSection({
         </>
       )}
 
-      {!isWebManaged && ent.mode === 'server' && (
+      {!isWebRuntime && ent.mode === 'server' && (
         <div className="dsh_wb_group">
           <h2 className="dsh_wb_groupTitle">{t('wb.overview.dangerCard')}</h2>
           <div className="dsh_wb_groupCard">
@@ -576,7 +577,7 @@ export function EnterpriseAccountOrgSection({
         </div>
       )}
 
-      {!isWebManaged && ent.mode === 'server' && (
+      {!isWebRuntime && ent.mode === 'server' && (
         <ConfirmModal
           open={signOutModalOpen}
           tone="danger"
