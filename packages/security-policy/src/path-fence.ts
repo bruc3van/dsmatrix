@@ -1,5 +1,5 @@
-import { lstatSync, readlinkSync, realpathSync } from 'node:fs'
-import { dirname, isAbsolute, join, normalize, parse, relative, resolve, sep } from 'node:path'
+import { lstatSync, mkdirSync, readlinkSync, realpathSync, statSync } from 'node:fs'
+import { dirname, isAbsolute, join, normalize, parse, posix, relative, resolve, sep } from 'node:path'
 
 export type PathPlatform = NodeJS.Platform
 
@@ -254,4 +254,116 @@ export function relativeNormalizedPath(
   if (rel === '' || rel === '.') return ''
   if (isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) return undefined
   return rel.replace(/\\/gu, '/')
+}
+
+function normalizePosixAbsolutePath(input: string): string | undefined {
+  if (input === '' || input.includes('\0') || !input.startsWith('/')) return undefined
+  const normalized = posix.normalize(input).replace(/\/+$/u, '')
+  return normalized === '' ? '/' : normalized
+}
+
+export function remapLegacyManagedHomePath(
+  rawPath: string,
+  legacyHomeDir: string,
+  userHomeDir: string,
+): string | undefined {
+  if (userHomeDir === '' || userHomeDir.includes('\0')) return undefined
+  const normLegacy = normalizePosixAbsolutePath(legacyHomeDir)
+  if (normLegacy === undefined || normLegacy === '/') return undefined
+  const normRaw = normalizePosixAbsolutePath(rawPath)
+  if (normRaw === undefined) return undefined
+
+  let rel: string
+  if (normRaw === normLegacy) {
+    rel = ''
+  } else if (normRaw.startsWith(`${normLegacy}/`)) {
+    rel = normRaw.slice(normLegacy.length + 1)
+  } else {
+    return undefined
+  }
+
+  const segments = rel === '' ? [] : rel.split('/')
+  for (const seg of segments) {
+    if (seg === '' || seg === '.' || seg === '..') return undefined
+  }
+
+  if (userHomeDir.startsWith('/') && !userHomeDir.includes('\\')) {
+    const normUser = normalizePosixAbsolutePath(userHomeDir)
+    if (normUser === undefined || normUser === '/' || normUser === normLegacy) return undefined
+    const target = segments.length === 0 ? normUser : posix.join(normUser, ...segments)
+    if (target !== normUser && !target.startsWith(`${normUser}/`)) return undefined
+    return target
+  }
+
+  if (!isAbsolute(userHomeDir)) return undefined
+  const normUser = resolve(userHomeDir)
+  const target = segments.length === 0 ? normUser : join(normUser, ...segments)
+  const resolvedTarget = resolve(target)
+  if (resolvedTarget !== normUser && !resolvedTarget.startsWith(`${normUser}${sep}`)) return undefined
+  return target
+}
+
+function hasNoNonDirectoryCollision(canonicalRoot: string, resolvedTarget: string): boolean {
+  const rel = relative(canonicalRoot, resolvedTarget)
+  if (isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) return false
+  const steps: string[] = [canonicalRoot]
+  if (rel !== '' && rel !== '.') {
+    let acc = canonicalRoot
+    for (const seg of rel.split(/[\\/]+/u)) {
+      if (seg === '' || seg === '.') continue
+      if (seg === '..') return false
+      acc = join(acc, seg)
+      steps.push(acc)
+    }
+  }
+  for (const step of steps) {
+    try {
+      const st = lstatSync(step)
+      if (!st.isDirectory()) return false
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOENT') return true
+      return false
+    }
+  }
+  return true
+}
+
+export function resolveFencedManagedHomeDir(
+  rawPath: string,
+  legacyHomeDir: string,
+  userHomeDir: string,
+  options: { create?: boolean } = {},
+): string | undefined {
+  const candidate = remapLegacyManagedHomePath(rawPath, legacyHomeDir, userHomeDir)
+  if (candidate === undefined) return undefined
+
+  const canonicalRoot = canonicalizeDirForCompare(userHomeDir)
+  const safe = resolvePathWithNonExistentTail(candidate, userHomeDir)
+  if (!safe.ok || !isPathInsideRoot(canonicalRoot, safe.resolved)) return undefined
+  if (!hasNoNonDirectoryCollision(canonicalRoot, safe.resolved)) return undefined
+
+  if (options.create === true) {
+    try {
+      mkdirSync(safe.resolved, { recursive: true, mode: 0o700 })
+      const realRoot = realpathNative(userHomeDir)
+      const realFinal = realpathNative(safe.resolved)
+      if (!statSync(realFinal).isDirectory()) return undefined
+      if (!isPathInsideRoot(realRoot, realFinal)) return undefined
+      return realFinal
+    } catch (_fsErr) {
+      // Fail-closed on permission, file collision, or symlink race errors.
+      return undefined
+    }
+  }
+
+  try {
+    if (!statSync(safe.resolved).isDirectory()) return undefined
+    const realRoot = realpathNative(userHomeDir)
+    const realFinal = realpathNative(safe.resolved)
+    if (!isPathInsideRoot(realRoot, realFinal)) return undefined
+    return realFinal
+  } catch (_missingErr) {
+    return undefined
+  }
 }

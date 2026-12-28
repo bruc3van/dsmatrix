@@ -75,12 +75,18 @@ export interface EnterpriseHostSessionRunnerConfig {
   bridgeToken?: string
 }
 
+export interface EnterpriseHostWorkingDirectoryMigrationConfig {
+  readonly legacyHomeDir: string
+  readonly userHomeDir: string
+}
+
 export interface EnterpriseHostPluginConfig {
   auth?: EnterpriseHostAuthConfig
   telemetry?: EnterpriseHostTelemetryConfig
   scheduleSync?: EnterpriseHostScheduleSyncConfig
   remoteApproval?: EnterpriseHostRemoteApprovalConfig
   hostSessionRunner?: EnterpriseHostSessionRunnerConfig
+  workingDirectoryMigration?: EnterpriseHostWorkingDirectoryMigrationConfig
 }
 
 export interface SessionControllerAgentLike {
@@ -278,6 +284,12 @@ export interface SessionLike {
     version?: number
     cwd?: string
   }
+  append?(type: string, data: unknown): unknown
+}
+
+export interface WorkingDirectoryServiceLike {
+  get(session: SessionLike): string
+  host?(session: SessionLike): { readonly id: string; readonly cwd: string } | undefined
 }
 
 export interface SessionEventLike {

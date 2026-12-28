@@ -189,9 +189,11 @@ async function main(): Promise<void> {
 
   if (command === 'web') {
     const webManaged = flags.get('managed') === true
-    const dataDir = getStringFlag(flags, 'data-dir')
-      ?? process.env['DSMATRIX_WEB_DATA_DIR']?.trim()
-      ?? defaultStateDir
+    const dataDir = resolve(
+      getStringFlag(flags, 'data-dir')
+        ?? process.env['DSMATRIX_WEB_DATA_DIR']?.trim()
+        ?? defaultStateDir,
+    )
     const userStateFile = getStringFlag(flags, 'state') ?? join(dataDir, 'user-state.enc.json')
     const workspaceId = getStringFlag(flags, 'workspace-id') ?? process.env['DSMATRIX_WORKSPACE_ID']?.trim()
     const ticketSecret = process.env['DSMATRIX_WEB_TICKET_SECRET']?.trim()

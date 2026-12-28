@@ -1,3 +1,4 @@
+export { writeAtomic } from './atomic-file.ts'
 export * from './patch-yaml.ts'
 export * from './bundled-seat.ts'
 export * from './reconcile.ts'

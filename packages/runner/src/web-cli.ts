@@ -17,7 +17,7 @@ import { createHash, createHmac, randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import net, { isIP } from 'node:net'
 import { networkInterfaces } from 'node:os'
-import { join } from 'node:path'
+import { join, posix, resolve } from 'node:path'
 import {
   canonicalJson,
   CONTROL_BRIDGE_SOCKET_ENV,
@@ -34,9 +34,13 @@ import {
   profileDir,
   readLocalInstalledPlugins,
   readManagedSeededPlugins,
+  writeAtomic,
   type BuiltinPluginEntries,
 } from '@dsmatrix/runtime-reconciler'
+import { remapLegacyManagedHomePath, resolveFencedManagedHomeDir } from '@dsmatrix/security-policy'
 import { executeDeviceLeasedRun } from './device-executor.ts'
+
+export { remapLegacyManagedHomePath }
 import { rebaseDesiredStateServerOrigin } from './server-origin-rebase.ts'
 import { startUserControlBridge, type UserControlBridgeHandle } from './user-control-bridge.ts'
 import type { UserSessionClient } from './user-session.ts'
@@ -162,13 +166,23 @@ export function resolveConcreteBindHost(requested?: string, preferNonLoopback = 
   return '127.0.0.1'
 }
 
-export function buildPluginPolicySnapshot(state: DesiredState, dshHome: string, hmacKeyHex: string): string {
+export function buildPluginPolicySnapshot(
+  state: DesiredState,
+  dshHome: string,
+  hmacKeyHex: string,
+  extraLockedIds: readonly string[] = [],
+): string {
   if (!/^[0-9a-f]{64}$/iu.test(hmacKeyHex)) {
     throw new Error('plugin policy HMAC key must be a 64-character hex string')
   }
   const lockedIds = [...LOCKED_PATCH_IDS]
   if ((state.mcp?.length ?? 0) > 0 && !lockedIds.includes('mcp-manager')) {
     lockedIds.push('mcp-manager')
+  }
+  for (const extraId of extraLockedIds) {
+    if (extraId !== '' && !lockedIds.includes(extraId)) {
+      lockedIds.push(extraId)
+    }
   }
   const required = (state.plugins?.required ?? [])
     .filter((p) => p.policy === undefined || p.policy === 'exact' || p.policy === 'min')
@@ -297,6 +311,127 @@ export function decorateWebCompanyPlugins(
   })
 }
 
+export const MANAGED_WEB_LEGACY_HOME = '/home/dsmatrix'
+
+export interface WebHostDirectories {
+  readonly userHomeDir: string | undefined
+  readonly documentsDir: string | undefined
+  readonly childHome: string
+  readonly childCwd: string
+}
+
+export function resolveWebHostDirectories(
+  dataDir: string,
+  webManaged: boolean,
+  hostEnv: NodeJS.ProcessEnv = process.env,
+): WebHostDirectories {
+  const isPosixAbs = dataDir.startsWith('/') && !dataDir.includes('\\')
+  const absDataDir = isPosixAbs
+    ? (posix.normalize(dataDir).replace(/\/+$/u, '') || '/')
+    : resolve(dataDir)
+  if (webManaged) {
+    const userHomeDir = isPosixAbs ? posix.join(absDataDir, 'home') : join(absDataDir, 'home')
+    const documentsDir = isPosixAbs ? posix.join(userHomeDir, 'Documents') : join(userHomeDir, 'Documents')
+    return {
+      userHomeDir,
+      documentsDir,
+      childHome: userHomeDir,
+      childCwd: userHomeDir,
+    }
+  }
+  const envHome = hostEnv['HOME']?.trim()
+  return {
+    userHomeDir: undefined,
+    documentsDir: undefined,
+    childHome: envHome !== undefined && envHome !== '' ? envHome : absDataDir,
+    childCwd: absDataDir,
+  }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+export function migrateLegacyManagedHomeWorkspaces(
+  dshHome: string,
+  userHomeDir: string,
+  legacyHomeDir: string = MANAGED_WEB_LEGACY_HOME,
+): { changed: boolean; migratedDirs: string[] } {
+  const storePath = join(dshHome, 'storages', 'workspace.json')
+  if (!existsSync(storePath)) return { changed: false, migratedDirs: [] }
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(readFileSync(storePath, 'utf8'))
+  } catch {
+    return { changed: false, migratedDirs: [] }
+  }
+  if (!isPlainRecord(parsed)) return { changed: false, migratedDirs: [] }
+  const unit = parsed['unit']
+  if (!isPlainRecord(unit) || unit['name'] !== 'workspace') return { changed: false, migratedDirs: [] }
+  const version = unit['version']
+  if (version !== 2 && version !== 3) return { changed: false, migratedDirs: [] }
+
+  const tables = parsed['tables']
+  if (!isPlainRecord(tables)) return { changed: false, migratedDirs: [] }
+
+  let changed = false
+  const migratedSet = new Set<string>()
+
+  const workspaces = tables['workspaces']
+  if (isPlainRecord(workspaces)) {
+    for (const record of Object.values(workspaces)) {
+      if (!isPlainRecord(record) || typeof record['path'] !== 'string') continue
+      const remapped = resolveFencedManagedHomeDir(record['path'], legacyHomeDir, userHomeDir, { create: true })
+      if (remapped === undefined) continue
+      record['path'] = remapped
+      migratedSet.add(remapped)
+      changed = true
+    }
+  }
+
+  if (version === 3) {
+    const environments = tables['environments']
+    if (isPlainRecord(environments)) {
+      for (const env of Object.values(environments)) {
+        if (!isPlainRecord(env) || !Array.isArray(env['resources'])) continue
+        const deduped: unknown[] = []
+        const seenKeys = new Set<string>()
+        let envChanged = false
+        for (const resource of env['resources']) {
+          if (!isPlainRecord(resource) || resource['kind'] !== 'dir' || typeof resource['path'] !== 'string') {
+            deduped.push(resource)
+            continue
+          }
+          const remapped = resolveFencedManagedHomeDir(resource['path'], legacyHomeDir, userHomeDir, { create: true })
+          const effectivePath = remapped ?? resource['path']
+          if (remapped !== undefined) {
+            resource['path'] = remapped
+            migratedSet.add(remapped)
+            envChanged = true
+          }
+          const key = `dir:${effectivePath}`
+          if (seenKeys.has(key)) {
+            envChanged = true
+            continue
+          }
+          seenKeys.add(key)
+          deduped.push(resource)
+        }
+        if (envChanged) {
+          env['resources'] = deduped
+          changed = true
+        }
+      }
+    }
+  }
+
+  if (!changed) return { changed: false, migratedDirs: [] }
+
+  writeAtomic(storePath, JSON.stringify(parsed, null, 2) + '\n')
+  return { changed: true, migratedDirs: [...migratedSet] }
+}
+
 export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode: number | null; bridge: UserControlBridgeHandle }> {
   const webManaged = options.webManaged === true
   const bindHost = resolveConcreteBindHost(options.host, webManaged)
@@ -307,8 +442,13 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
   const dshHome = join(options.dataDir, 'dsh-home')
   const clientHome = join(options.dataDir, 'client-home')
   const skillBlobsDir = join(options.dataDir, 'skill-blobs')
+  const hostDirs = resolveWebHostDirectories(options.dataDir, webManaged)
   mkdirSync(dshHome, { recursive: true, mode: 0o700 })
   mkdirSync(clientHome, { recursive: true, mode: 0o700 })
+  if (hostDirs.userHomeDir !== undefined) {
+    mkdirSync(hostDirs.userHomeDir, { recursive: true, mode: 0o700 })
+    migrateLegacyManagedHomeWorkspaces(dshHome, hostDirs.userHomeDir)
+  }
 
   const persisted = options.session.currentState()
   const workspaceId = options.workspaceId ?? (webManaged ? persisted.deviceId : 'cli-local')
@@ -343,7 +483,7 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
       }
     }
     fluxboxChild = spawn('fluxbox', [], {
-      env: { ...process.env, DISPLAY: displayName },
+      env: { ...process.env, HOME: hostDirs.childHome, DISPLAY: displayName },
       stdio: 'ignore',
     })
     fluxboxChild.on('error', () => { fluxboxChild = undefined })
@@ -430,6 +570,7 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
         builtinPlugins: options.builtinPlugins,
         serverUrl: persisted.serverUrl,
         webManaged,
+        ...(hostDirs.userHomeDir !== undefined ? { webUserHomeDir: hostDirs.userHomeDir } : {}),
         ...(virtualDesktop && cuaDriverMcpEntry !== undefined && cuaDriverMcpEntry !== ''
           ? {
               virtualDesktopCua: {
@@ -456,9 +597,22 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
           hostSessionRunner: {
             enabled: true,
           },
+          ...(hostDirs.userHomeDir !== undefined
+            ? {
+                workingDirectoryMigration: {
+                  legacyHomeDir: MANAGED_WEB_LEGACY_HOME,
+                  userHomeDir: hostDirs.userHomeDir,
+                },
+              }
+            : {}),
         },
       })
-      buildPluginPolicySnapshot(effectiveState, dshHome, policyHmacKey)
+      buildPluginPolicySnapshot(
+        effectiveState,
+        dshHome,
+        policyHmacKey,
+        hostDirs.userHomeDir !== undefined ? ['working-directory', 'workspace-controller'] : [],
+      )
       latestProblems = [...reconciled.problems]
       return reconciled.problems.length > 0
         ? { ok: true, error: reconciled.problems.join('; ') }
@@ -593,7 +747,7 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
 
   const childEnv: NodeJS.ProcessEnv = {
     PATH: process.env['PATH'] ?? '',
-    HOME: process.env['HOME'] ?? options.dataDir,
+    HOME: hostDirs.childHome,
     LANG: process.env['LANG'] ?? 'C.UTF-8',
     DSH_HOME: dshHome,
     DSH_TELEMETRY_DISABLED: '1',
@@ -685,6 +839,14 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
             },
           }
         : {}),
+      ...(hostDirs.userHomeDir !== undefined
+        ? {
+            workingDirectoryMigration: {
+              legacyHomeDir: MANAGED_WEB_LEGACY_HOME,
+              userHomeDir: hostDirs.userHomeDir,
+            },
+          }
+        : {}),
       dshBin,
       ...(virtualDesktop ? { extraEnv: { DISPLAY: displayName } } : {}),
       signal: watchAbort.signal,
@@ -744,7 +906,7 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
 
   const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
     const child = spawn(spawnCmd, spawnArgs, {
-      cwd: options.dataDir,
+      cwd: hostDirs.childCwd,
       env: childEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
     })

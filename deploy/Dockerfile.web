@@ -46,8 +46,8 @@ LABEL org.opencontainers.image.title="DSMatrix Managed Web Workspace" \
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates bubblewrap libreoffice poppler-utils fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd --system dsmatrix && useradd --system --gid dsmatrix --create-home --home-dir /home/dsmatrix dsmatrix \
-    && mkdir -p /data/workspace && chown -R dsmatrix:dsmatrix /data/workspace
+    && groupadd --system dsmatrix && useradd --system --gid dsmatrix --home-dir /data/workspace/home --no-create-home dsmatrix \
+    && mkdir -p /data/workspace /data/workspace/home && chown -R dsmatrix:dsmatrix /data/workspace
 WORKDIR /repo
 COPY --from=builder /repo/node_modules /repo/node_modules
 COPY --from=builder /repo/package.json /repo/pnpm-workspace.yaml /repo/LICENSE /repo/NOTICE ./
@@ -58,6 +58,7 @@ COPY --from=builder /opt/dsmatrix-python /opt/dsmatrix-python
 COPY --from=builder /opt/dsmatrix-venv /opt/dsmatrix-venv
 COPY --from=builder /opt/dsmatrix-node-libs /opt/dsmatrix-node-libs
 ENV NODE_ENV=production \
+  HOME=/data/workspace/home \
   PATH="/opt/dsmatrix-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
   VIRTUAL_ENV=/opt/dsmatrix-venv \
   NODE_PATH=/opt/dsmatrix-node-libs/node_modules \

@@ -144,6 +144,9 @@ function smokeWeb(image) {
     image,
     [
       'test "$(id -u)" != "0"',
+      'test "$HOME" = "/data/workspace/home"',
+      'test "$(pwd)" = "/data/workspace"',
+      'test -d /data/workspace/home',
       'node /repo/packages/runner/src/cli.ts web --help >/dev/null',
       'node "$DSH_BIN" --version',
       'python3 --version',
@@ -158,6 +161,36 @@ function smokeWeb(image) {
     ].join('\n'),
   )
   assert.ok(out.includes('WEB_SMOKE_OK'), `web smoke failed:\n${out}`)
+
+  // Verify pre-existing persistent volume without `home/` allows non-root dsmatrix to create & write `/data/workspace/home`.
+  const volName = `dsmatrix-web-vol-smoke-${String(process.pid)}-${String(Date.now())}`
+  try {
+    execFileSync('docker', ['volume', 'create', volName], { cwd: ROOT_DIR, stdio: 'pipe' })
+    execFileSync(
+      'docker',
+      [
+        'run', '--rm', '--user', '0:0', '--entrypoint', 'sh',
+        '-v', `${volName}:/data/workspace`,
+        image, '-ec',
+        'rm -rf /data/workspace/home && mkdir -p /data/workspace/dsh-home && chown -R dsmatrix:dsmatrix /data/workspace',
+      ],
+      { cwd: ROOT_DIR, stdio: 'pipe' },
+    )
+    const volOut = execFileSync(
+      'docker',
+      [
+        'run', '--rm', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
+        '--entrypoint', 'sh',
+        '-v', `${volName}:/data/workspace`,
+        image, '-ec',
+        'test "$(id -u)" != "0" && test ! -e /data/workspace/home && mkdir -p /data/workspace/home/sub && touch /data/workspace/home/sub/ok && echo VOL_HOME_WRITABLE_OK',
+      ],
+      { cwd: ROOT_DIR, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    ).trim()
+    assert.ok(volOut.includes('VOL_HOME_WRITABLE_OK'), `mounted-volume home write smoke failed:\n${volOut}`)
+  } finally {
+    spawnSync('docker', ['volume', 'rm', '-f', volName], { stdio: 'ignore' })
+  }
   console.log(`✓ smoke-execution-docker: web ok\n${out}`)
 }
 
@@ -166,6 +199,9 @@ function smokeVirtualDesktop(image) {
     image,
     [
       'test "$(id -u)" != "0"',
+      'test "$HOME" = "/data/workspace/home"',
+      'test "$(pwd)" = "/data/workspace"',
+      'test -d /data/workspace/home',
       'test -x /usr/bin/tini',
       '/usr/local/bin/cua-driver --version',
       'test -f "$DSMATRIX_CUA_DRIVER_MCP_ENTRY"',

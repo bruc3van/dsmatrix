@@ -4233,4 +4233,89 @@ describe('enterprise reconcile and controller', () => {
     assert.equal(existsSync(join(kbZeroHome, 'knowledge')), false, 'knowledge directory must be removed when revoked')
   })
 
+  test('Managed web user home locks working-directory and workspace-controller against real upstream schemas', async () => {
+    const webHomeDir = join(work, 'web-managed-home-lock')
+    const userHomeDir = join(webHomeDir, 'home')
+    mkdirSync(join(webHomeDir, 'profiles', 'web'), { recursive: true })
+    mkdirSync(userHomeDir, { recursive: true })
+    const lockedPath = join(webHomeDir, 'enterprise-locked.patch.yml')
+    const res = applyDesiredState(base, {
+      targetProfile: 'web',
+      webManaged: true,
+      webUserHomeDir: userHomeDir,
+      dshHome: webHomeDir,
+      lockedOverlayPath: lockedPath,
+      policyPluginAvailable: true,
+      builtinPlugins: { workbench: '/opt/wb' },
+    })
+    assert.deepEqual(res.problems, [])
+    const lockedRows = parseYaml(readFileSync(lockedPath, 'utf8'))
+    const wdRow = lockedRows.find((r) => r?.id === 'working-directory')
+    const wcRow = lockedRows.find((r) => r?.id === 'workspace-controller')
+    assert.deepEqual(wdRow, { id: 'working-directory', disabled: false, config: { defaultDirectory: userHomeDir } })
+    assert.deepEqual(wcRow, { id: 'workspace-controller', disabled: false, config: { documentsDirectory: join(userHomeDir, 'Documents') } })
+    const wbLockedIds = lockedRows.find((r) => r?.id === WORKBENCH_PLUGIN_ID)?.config?.lockedIds ?? []
+    assert.ok(wbLockedIds.includes('working-directory'), 'workbench lockedIds must lock working-directory in webManaged mode')
+    assert.ok(wbLockedIds.includes('workspace-controller'), 'workbench lockedIds must lock workspace-controller in webManaged mode')
+
+    // POSIX container paths preserve forward slashes regardless of host OS.
+    const posixEntries = managedPatchEntries(base, {
+      targetProfile: 'web',
+      webManaged: true,
+      webUserHomeDir: '/data/workspace/home',
+      dshHome: webHomeDir,
+      policyPluginAvailable: true,
+    })
+    assert.deepEqual(posixEntries.find((r) => r?.id === 'working-directory'), {
+      id: 'working-directory',
+      disabled: false,
+      config: { defaultDirectory: '/data/workspace/home' },
+    })
+    assert.deepEqual(posixEntries.find((r) => r?.id === 'workspace-controller'), {
+      id: 'workspace-controller',
+      disabled: false,
+      config: { documentsDirectory: '/data/workspace/home/Documents' },
+    })
+
+    // Relative webUserHomeDir must be rejected explicitly.
+    assert.throws(
+      () => managedPatchEntries(base, {
+        targetProfile: 'web',
+        webManaged: true,
+        webUserHomeDir: './relative-home',
+        dshHome: webHomeDir,
+        policyPluginAvailable: true,
+      }),
+      /webUserHomeDir must be an absolute path/u,
+    )
+
+    // Validate emitted configs against real compiled upstream Schemastery schemas.
+    const wdMod = await import(pathToFileURL(join(process.cwd(), 'upstream/deepseek-harness/packages/session/working-directory/lib/index.js')).href)
+    const wcMod = await import(pathToFileURL(join(process.cwd(), 'upstream/deepseek-harness/packages/api/workspace-controller/lib/index.js')).href)
+    assert.equal(wdMod.WorkingDirectoryService.Config(wdRow.config).defaultDirectory, userHomeDir)
+    assert.equal(wcMod.WorkspaceController.Config(wcRow.config).documentsDirectory, join(userHomeDir, 'Documents'))
+
+    // Non-webManaged and desktop profiles must not emit or lock working-directory / workspace-controller.
+    const cliEntries = managedPatchEntries(base, {
+      targetProfile: 'web',
+      webManaged: false,
+      webUserHomeDir: userHomeDir,
+      dshHome: webHomeDir,
+      policyPluginAvailable: true,
+    })
+    assert.equal(cliEntries.find((r) => r?.id === 'working-directory'), undefined)
+    assert.equal(cliEntries.find((r) => r?.id === 'workspace-controller'), undefined)
+    const deskEntries = managedPatchEntries(base, {
+      targetProfile: 'desktop',
+      webManaged: true,
+      webUserHomeDir: userHomeDir,
+      dshHome: webHomeDir,
+      policyPluginAvailable: true,
+    })
+    assert.equal(deskEntries.find((r) => r?.id === 'working-directory'), undefined)
+    assert.equal(deskEntries.find((r) => r?.id === 'workspace-controller'), undefined)
+    assert.equal(LOCKED_PATCH_IDS.has('working-directory'), false)
+    assert.equal(LOCKED_PATCH_IDS.has('workspace-controller'), false)
+  })
+
 })

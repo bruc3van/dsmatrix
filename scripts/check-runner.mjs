@@ -8,7 +8,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { generateKeyPairSync, randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -25,6 +25,7 @@ import {
   readSealedState,
   registerRunnerNode,
   resolveMasterKey,
+  resolveRecordedSessionCwd,
   runRunnerDaemon,
   sealJson,
   startUserControlBridge,
@@ -1274,5 +1275,43 @@ setInterval(() => {}, 1000)
     assert.equal(rebasedMixedLoopback.models.providers['same-port-llm'].baseURL, 'http://host.docker.internal:18080/llm/v1')
     assert.equal(rebasedMixedLoopback.mcp[0].url, 'http://127.0.0.1:9000/mcp/tools')
     assert.equal(rebasedMixedLoopback.mcp[1].url, 'http://host.docker.internal:18080/mcp/crm')
+  })
+
+  test('resolveRecordedSessionCwd migrates legacy /home/dsmatrix session headers with symlink fence protection', () => {
+    const work = mkdtempSync(join(tmpdir(), 'dsmatrix-recorded-cwd-'))
+    try {
+      const sessionsRoot = join(work, 'sessions')
+      const userHome = join(work, 'home')
+      const outside = join(work, 'outside')
+      mkdirSync(sessionsRoot, { recursive: true })
+      mkdirSync(userHome, { recursive: true })
+      mkdirSync(outside, { recursive: true })
+      symlinkSync(outside, join(userHome, 'bad-link'), process.platform === 'win32' ? 'junction' : 'dir')
+
+      writeFileSync(
+        join(sessionsRoot, 'sess-legacy-1.jsonl'),
+        JSON.stringify({ type: 'session', id: 'sess-legacy-1', cwd: '/home/dsmatrix/测试' }) + '\n',
+      )
+      writeFileSync(
+        join(sessionsRoot, 'sess-escape-1.jsonl'),
+        JSON.stringify({ type: 'session', id: 'sess-escape-1', cwd: '/home/dsmatrix/bad-link/sub' }) + '\n',
+      )
+
+      // Without migration config, missing legacy path returns undefined.
+      assert.equal(resolveRecordedSessionCwd(sessionsRoot, 'sess-legacy-1'), undefined)
+
+      // With migration config, legacy path remaps and creates persistent directory.
+      const migration = { legacyHomeDir: '/home/dsmatrix', userHomeDir: userHome }
+      const resolved = resolveRecordedSessionCwd(sessionsRoot, 'sess-legacy-1', migration)
+      const realUserHome = realpathSync(userHome)
+      assert.equal(resolved, join(realUserHome, '测试'))
+      assert.equal(existsSync(join(realUserHome, '测试')), true)
+
+      // Symlink escape returns undefined and does not create directories outside userHome.
+      assert.equal(resolveRecordedSessionCwd(sessionsRoot, 'sess-escape-1', migration), undefined)
+      assert.equal(existsSync(join(outside, 'sub')), false)
+    } finally {
+      rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
   })
 })

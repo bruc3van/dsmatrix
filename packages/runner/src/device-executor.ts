@@ -60,6 +60,7 @@ import {
   type BuiltinPluginEntries,
   type VirtualDesktopCuaOptions,
 } from '@dsmatrix/runtime-reconciler'
+import { resolveFencedManagedHomeDir } from '@dsmatrix/security-policy'
 import { buildEffectiveDlpRules, compileDlpEngine } from '@dsmatrix/security-policy/dlp'
 import { cleanupRunDirectory, type SpawnSpec } from './executor.ts'
 import { rebaseDesiredStateServerOrigin } from './server-origin-rebase.ts'
@@ -117,6 +118,10 @@ export interface ExecuteDeviceRunOptions {
   builtinPlugins?: BuiltinPluginEntries
   pluginManagerGuardPath?: string
   virtualDesktopCua?: VirtualDesktopCuaOptions
+  workingDirectoryMigration?: {
+    readonly legacyHomeDir: string
+    readonly userHomeDir: string
+  }
   dshBin?: string
   spawnSpec?: SpawnSpec
   allowWithoutPolicyPlugin?: boolean
@@ -220,7 +225,11 @@ function readFirstLineUtf8(filePath: string, maxBytes = 64 * 1024): string | und
   }
 }
 
-function resolveRecordedSessionCwd(sessionsRoot: string, sessionId: string | undefined): string | undefined {
+export function resolveRecordedSessionCwd(
+  sessionsRoot: string,
+  sessionId: string | undefined,
+  workingDirectoryMigration?: { readonly legacyHomeDir: string; readonly userHomeDir: string },
+): string | undefined {
   if (sessionId === undefined || sessionId === '' || !existsSync(sessionsRoot)) return undefined
   const stack = [sessionsRoot]
   let visited = 0
@@ -258,8 +267,23 @@ function resolveRecordedSessionCwd(sessionsRoot: string, sessionId: string | und
         }
         const recId = typeof parsed.header?.id === 'string' ? parsed.header.id : (typeof parsed.id === 'string' ? parsed.id : undefined)
         const recCwd = typeof parsed.header?.cwd === 'string' ? parsed.header.cwd : (typeof parsed.cwd === 'string' ? parsed.cwd : undefined)
-        if (recId === sessionId && recCwd !== undefined && recCwd !== '' && existsSync(recCwd) && statSync(recCwd).isDirectory()) {
-          return resolve(recCwd)
+        if (recId === sessionId && recCwd !== undefined && recCwd !== '') {
+          let existingDir = false
+          try {
+            existingDir = statSync(recCwd).isDirectory()
+          } catch (_missingDir) {
+            existingDir = false
+          }
+          if (existingDir) return resolve(recCwd)
+          if (workingDirectoryMigration !== undefined) {
+            const migrated = resolveFencedManagedHomeDir(
+              recCwd,
+              workingDirectoryMigration.legacyHomeDir,
+              workingDirectoryMigration.userHomeDir,
+              { create: true },
+            )
+            if (migrated !== undefined) return migrated
+          }
         }
       }
     }
@@ -762,7 +786,7 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
   const pluginPolicyKeyHex = randomBytes(32).toString('hex')
   const persistentSessionsRoot = join(options.deviceDshHome, 'sessions')
   const effectiveWorkDir = hasSessionId
-    ? (resolveRecordedSessionCwd(persistentSessionsRoot, run.dshSessionId) ?? options.workDir)
+    ? (resolveRecordedSessionCwd(persistentSessionsRoot, run.dshSessionId, options.workingDirectoryMigration) ?? options.workDir)
     : options.workDir
 
   mkdirSync(runDshHome, { recursive: true, mode: 0o700 })
@@ -853,6 +877,9 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
           uploadArtifacts: true,
           runId: run.runId,
         },
+        ...(options.workingDirectoryMigration !== undefined
+          ? { workingDirectoryMigration: options.workingDirectoryMigration }
+          : {}),
       },
     })
     if (reconcileResult.problems.length > 0) {

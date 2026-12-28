@@ -21,7 +21,7 @@
 
 import assert from 'node:assert/strict'
 import { createHash, createHmac } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { Duplex } from 'node:stream'
 import { tmpdir } from 'node:os'
@@ -1105,6 +1105,129 @@ describe('upstream Cordis seams contract probe', () => {
       }
 
       console.log('✓ Phase 2+3 upstream Cordis seams verified (enterprise-host auth/scheduleSync/remoteApproval + web/VD overlays)')
+
+      // 10. Real upstream WorkingDirectoryService + enterprise-host-plugin workingDirectoryMigration seam (zero mocks).
+      {
+        const { Context: CordisContext } = await importFile(join(UPSTREAM_DIR, 'vendor', 'cordis', 'lib', 'index.js'))
+        const { default: LocalFileSystem } = await importFile(join(UPSTREAM_DIR, 'packages', 'fs', 'fs-local', 'lib', 'index.js'))
+        const { default: SessionStore } = await importFile(join(UPSTREAM_DIR, 'packages', 'core', 'session-store', 'lib', 'index.js'))
+        const { buildSessionHeader } = await importFile(join(UPSTREAM_DIR, 'packages', 'core', 'session', 'lib', 'index.js'))
+        const { default: PersistedSessionDataService } = await importFile(join(UPSTREAM_DIR, 'packages', 'session', 'session-data-persisted', 'lib', 'index.js'))
+        const { default: SessionProjectionRegistry } = await importFile(join(UPSTREAM_DIR, 'packages', 'session', 'session-projection', 'lib', 'index.js'))
+        const { WorkingDirectoryService } = await importFile(join(UPSTREAM_DIR, 'packages', 'session', 'working-directory', 'lib', 'index.js'))
+
+        const migratedUserHome = join(work, 'migrated-user-home')
+        const existingDir = join(work, 'existing-dir')
+        mkdirSync(migratedUserHome, { recursive: true })
+        mkdirSync(existingDir, { recursive: true })
+
+        const wdCtx = new CordisContext()
+        try {
+          await wdCtx.plugin(LocalFileSystem)
+          await wdCtx.plugin(SessionStore)
+          await wdCtx.plugin(PersistedSessionDataService)
+          await wdCtx.plugin(SessionProjectionRegistry)
+          await wdCtx.plugin(WorkingDirectoryService, { defaultDirectory: migratedUserHome })
+
+          const sessionDataSvc = wdCtx.get('sessionData')
+          const sessionStore = wdCtx.get('sessions')
+          const wdSvc = wdCtx.get('workingDirectory')
+          const makeAgent = async (id, cwd) => {
+            const data = await sessionDataSvc.create(buildSessionHeader(id, { cwd }))
+            const session = sessionStore.prepare(data, { mode: 'create' })
+            sessionStore.enter(session)
+            sessionStore.announce(session)
+            return { id: session.id, session, ctx: wdCtx, inject: () => {} }
+          }
+
+          // Without migration module, legacy ephemeral path fails with WORKING_DIRECTORY_UNAVAILABLE.
+          const unmigratedAgent = await makeAgent('sess-wd-legacy-unmigrated', '/home/dsmatrix/测试')
+          await assert.rejects(
+            () => wdSvc.ensure(unmigratedAgent),
+            (err) => err instanceof Error && err.code === 'WORKING_DIRECTORY_UNAVAILABLE',
+            'unmigrated legacy ephemeral cwd must fail with WORKING_DIRECTORY_UNAVAILABLE',
+          )
+
+          // Mount built enterprise-host-plugin with workingDirectoryMigration.
+          await wdCtx.plugin(hostPlugin, {
+            workingDirectoryMigration: {
+              legacyHomeDir: '/home/dsmatrix',
+              userHomeDir: migratedUserHome,
+            },
+          })
+
+          // Legacy session transparently remaps, creates persistent directory, appends workspace-root/change, and succeeds.
+          const resolvedLegacy = await wdSvc.ensure(unmigratedAgent)
+          const realMigratedHome = realpathSync(migratedUserHome)
+          const expectedLegacyTarget = join(realMigratedHome, '测试')
+          assert.equal(resolvedLegacy, expectedLegacyTarget)
+          assert.equal(wdSvc.get(unmigratedAgent.session), expectedLegacyTarget)
+          assert.equal(existsSync(expectedLegacyTarget), true)
+
+          // Traversal path must not be remapped and still rejects cleanly.
+          const traversalAgent = await makeAgent('sess-wd-legacy-traversal', '/home/dsmatrix/../escape')
+          await assert.rejects(
+            () => wdSvc.ensure(traversalAgent),
+            (err) => err instanceof Error && err.code === 'WORKING_DIRECTORY_UNAVAILABLE',
+            'traversal path under legacy home must be rejected',
+          )
+
+          // Symlink escape inside migratedUserHome must be blocked without creating directories outside.
+          const outsideDir = join(work, 'wd-outside-secret')
+          mkdirSync(outsideDir, { recursive: true })
+          symlinkSync(outsideDir, join(migratedUserHome, 'escape-link'), process.platform === 'win32' ? 'junction' : 'dir')
+          const symlinkEscapeAgent = await makeAgent('sess-wd-symlink-escape', '/home/dsmatrix/escape-link/nested')
+          await assert.rejects(
+            () => wdSvc.ensure(symlinkEscapeAgent),
+            (err) => err instanceof Error && err.code === 'WORKING_DIRECTORY_UNAVAILABLE',
+            'symlink escape must be rejected fail-closed with WORKING_DIRECTORY_UNAVAILABLE',
+          )
+          assert.equal(existsSync(join(outsideDir, 'nested')), false)
+
+          // Regular file collision at target must fail closed with WORKING_DIRECTORY_UNAVAILABLE (no raw errno leak).
+          const fileCollisionPath = join(migratedUserHome, 'regular-file')
+          writeFileSync(fileCollisionPath, 'plain file')
+          const fileCollisionAgent = await makeAgent('sess-wd-file-collision', '/home/dsmatrix/regular-file/child')
+          await assert.rejects(
+            () => wdSvc.ensure(fileCollisionAgent),
+            (err) => err instanceof Error && err.code === 'WORKING_DIRECTORY_UNAVAILABLE',
+            'file collision at migrated target must fail closed with WORKING_DIRECTORY_UNAVAILABLE',
+          )
+
+          // Current directory pointing to an existing regular file must NOT be treated as a valid directory.
+          const fileCurrentAgent = await makeAgent('sess-wd-current-file', '/home/dsmatrix/测试')
+          fileCurrentAgent.session.append('workspace-root/change', { cwd: fileCollisionPath })
+          const recoveredFromFile = await wdSvc.ensure(fileCurrentAgent)
+          assert.equal(recoveredFromFile, expectedLegacyTarget, 'regular file current cwd must fall back to existing migrated original directory')
+
+          // Moved session whose non-legacy current dir was deleted must NOT fabricate an absent legacy original dir.
+          const deletedNonLegacy = join(work, 'deleted-non-legacy')
+          const movedAbsentAgent = await makeAgent('sess-wd-moved-absent', '/home/dsmatrix/abandoned-old')
+          movedAbsentAgent.session.append('workspace-root/change', { cwd: deletedNonLegacy })
+          await assert.rejects(
+            () => wdSvc.ensure(movedAbsentAgent),
+            (err) => err instanceof Error && err.code === 'WORKING_DIRECTORY_UNAVAILABLE',
+            'moved session with deleted current dir must not fabricate absent legacy original directory',
+          )
+          assert.equal(existsSync(join(migratedUserHome, 'abandoned-old')), false)
+
+          // Moved session whose non-legacy current dir was deleted DOES recover when migrated original already exists on disk.
+          const existingMigratedOld = join(realMigratedHome, 'existing-old')
+          mkdirSync(existingMigratedOld, { recursive: true })
+          const movedRecoverableAgent = await makeAgent('sess-wd-moved-recoverable', '/home/dsmatrix/existing-old')
+          movedRecoverableAgent.session.append('workspace-root/change', { cwd: deletedNonLegacy })
+          assert.equal(await wdSvc.ensure(movedRecoverableAgent), existingMigratedOld)
+
+          // Existing directories and setHost() calls remain untouched.
+          const okAgent = await makeAgent('sess-wd-existing', existingDir)
+          assert.equal(await wdSvc.ensure(okAgent), existingDir)
+          await wdSvc.setHost(okAgent, { id: 'ssh:remote-1', cwd: '/srv/app' })
+          assert.deepEqual(wdSvc.host(okAgent.session), { id: 'ssh:remote-1', cwd: '/srv/app' })
+        } finally {
+          await wdCtx.stop?.()
+        }
+        console.log('✓ workingDirectoryMigration seam verified against real upstream WorkingDirectoryService')
+      }
     } finally {
       await sink.close()
       rmSync(work, { recursive: true, force: true })

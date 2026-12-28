@@ -20,7 +20,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
@@ -51,6 +51,10 @@ import {
   buildPluginPolicySnapshot,
   decorateWebCompanyPlugins,
   deriveManagedMasterKey,
+  MANAGED_WEB_LEGACY_HOME,
+  migrateLegacyManagedHomeWorkspaces,
+  remapLegacyManagedHomePath,
+  resolveWebHostDirectories,
   startUserControlBridge,
   summarizeEnterprisePolicy,
   UserSessionClient,
@@ -2084,6 +2088,138 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
       console.log('✓ docker driver loopback log cap and secret redaction verified')
     } finally {
       await new Promise((ok) => stub.close(ok))
+    }
+  })
+
+  test('managed web host directories and legacy /home/dsmatrix workspace.json migration are persistent, safe, and idempotent', () => {
+    const work = mkdtempSync(join(tmpdir(), 'dsmatrix-web-home-mig-'))
+    try {
+      const dataDir = join(work, 'workspace')
+      const managedDirs = resolveWebHostDirectories(dataDir, true, { HOME: '/home/dsmatrix' })
+      assert.equal(managedDirs.userHomeDir, join(dataDir, 'home'))
+      assert.equal(managedDirs.documentsDir, join(dataDir, 'home', 'Documents'))
+      assert.equal(managedDirs.childHome, join(dataDir, 'home'))
+      assert.equal(managedDirs.childCwd, join(dataDir, 'home'))
+
+      const cliDirs = resolveWebHostDirectories(dataDir, false, { HOME: '/home/alice' })
+      assert.equal(cliDirs.userHomeDir, undefined)
+      assert.equal(cliDirs.childHome, '/home/alice')
+      assert.equal(cliDirs.childCwd, dataDir)
+
+      const relDirs = resolveWebHostDirectories('./rel-web-workspace', true)
+      assert.equal(relDirs.userHomeDir, join(resolve('./rel-web-workspace'), 'home'))
+      assert.equal(relDirs.documentsDir, join(resolve('./rel-web-workspace'), 'home', 'Documents'))
+      assert.equal(relDirs.childCwd, join(resolve('./rel-web-workspace'), 'home'))
+
+      const posixDirs = resolveWebHostDirectories('/data/workspace/', true)
+      assert.equal(posixDirs.userHomeDir, '/data/workspace/home')
+      assert.equal(posixDirs.documentsDir, '/data/workspace/home/Documents')
+
+      // buildPluginPolicySnapshot includes webManaged extraLockedIds and passes HMAC verification.
+      const hmacKey = randomBytes(32).toString('hex')
+      const policySnapPath = buildPluginPolicySnapshot({
+        schema: 'dsmatrix.desired-state/v1',
+        version: 1,
+        revision: 1,
+        issuedAt: new Date().toISOString(),
+        organization: { id: 'org-policy', name: '迪思矩阵科技有限公司' },
+      }, work, hmacKey, ['working-directory', 'workspace-controller'])
+      const snapDoc = JSON.parse(readFileSync(policySnapPath, 'utf8'))
+      assert.equal(verifyDesktopPluginPolicyHmac(snapDoc, hmacKey), true)
+      assert.ok(snapDoc.lockedIds.includes('working-directory'))
+      assert.ok(snapDoc.lockedIds.includes('workspace-controller'))
+
+      assert.equal(remapLegacyManagedHomePath('/home/dsmatrix', MANAGED_WEB_LEGACY_HOME, '/data/workspace/home'), '/data/workspace/home')
+      assert.equal(remapLegacyManagedHomePath('/home/dsmatrix/测试', MANAGED_WEB_LEGACY_HOME, '/data/workspace/home'), '/data/workspace/home/测试')
+      assert.equal(remapLegacyManagedHomePath('/home/dsmatrix/a/b/', MANAGED_WEB_LEGACY_HOME, '/data/workspace/home'), '/data/workspace/home/a/b')
+      assert.equal(remapLegacyManagedHomePath('/home/dsmatrix2/foo', MANAGED_WEB_LEGACY_HOME, '/data/workspace/home'), undefined)
+      assert.equal(remapLegacyManagedHomePath('/home/dsmatrix/../etc', MANAGED_WEB_LEGACY_HOME, '/data/workspace/home'), undefined)
+      assert.equal(remapLegacyManagedHomePath('/data/workspace/home/测试', MANAGED_WEB_LEGACY_HOME, '/data/workspace/home'), undefined)
+
+      // v3 workspace.json migration: remaps root + nested CJK path, deduplicates colliding resources, ignores traversal, symlink escapes, & file collisions without crashing.
+      const dshHomeV3 = join(work, 'dsh-v3')
+      const userHomeV3 = join(work, 'user-home-v3')
+      const outsideTarget = join(work, 'outside-secret')
+      mkdirSync(join(dshHomeV3, 'storages'), { recursive: true })
+      mkdirSync(userHomeV3, { recursive: true })
+      mkdirSync(outsideTarget, { recursive: true })
+      symlinkSync(outsideTarget, join(userHomeV3, 'escaped-link'), process.platform === 'win32' ? 'junction' : 'dir')
+      writeFileSync(join(userHomeV3, 'file-collision'), 'not a directory')
+      const realUserHomeV3 = realpathSync(userHomeV3)
+      const storeV3Path = join(dshHomeV3, 'storages', 'workspace.json')
+      writeFileSync(storeV3Path, JSON.stringify({
+        unit: { name: 'workspace', version: 3 },
+        global: { initialized: true, workspaceIds: ['ws1', 'ws2'] },
+        tables: {
+          workspaces: {
+            ws1: { title: 'Root', defaultEnvironmentId: 'env1', sessionIds: [], createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' },
+            ws2: { title: 'Test', defaultEnvironmentId: 'env2', sessionIds: [], createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' },
+          },
+          environments: {
+            env1: {
+              resources: [
+                { kind: 'dir', path: '/home/dsmatrix' },
+                { kind: 'dir', path: realUserHomeV3 },
+              ],
+              createdAt: '2026-01-01T00:00:00Z',
+              updatedAt: '2026-01-01T00:00:00Z',
+            },
+            env2: {
+              resources: [
+                { kind: 'dir', path: '/home/dsmatrix/测试' },
+                { kind: 'dir', path: '/home/dsmatrix/escaped-link/sub' },
+                { kind: 'dir', path: '/home/dsmatrix/file-collision/sub' },
+                { kind: 'dir', path: '/home/dsmatrix/../etc' },
+                { kind: 'dir', path: '/opt/external' },
+              ],
+              createdAt: '2026-01-01T00:00:00Z',
+              updatedAt: '2026-01-01T00:00:00Z',
+            },
+          },
+        },
+      }, null, 2))
+      const migV3 = migrateLegacyManagedHomeWorkspaces(dshHomeV3, userHomeV3)
+      assert.equal(migV3.changed, true)
+      assert.deepEqual(migV3.migratedDirs, [realUserHomeV3, join(realUserHomeV3, '测试')])
+      assert.equal(existsSync(join(realUserHomeV3, '测试')), true)
+      assert.equal(existsSync(join(outsideTarget, 'sub')), false, 'symlink escape must not create directories outside userHomeDir')
+      const rewrittenV3 = JSON.parse(readFileSync(storeV3Path, 'utf8'))
+      assert.deepEqual(rewrittenV3.tables.environments.env1.resources, [{ kind: 'dir', path: realUserHomeV3 }])
+      assert.deepEqual(rewrittenV3.tables.environments.env2.resources, [
+        { kind: 'dir', path: join(realUserHomeV3, '测试') },
+        { kind: 'dir', path: '/home/dsmatrix/escaped-link/sub' },
+        { kind: 'dir', path: '/home/dsmatrix/file-collision/sub' },
+        { kind: 'dir', path: '/home/dsmatrix/../etc' },
+        { kind: 'dir', path: '/opt/external' },
+      ])
+      assert.deepEqual(migrateLegacyManagedHomeWorkspaces(dshHomeV3, userHomeV3), { changed: false, migratedDirs: [] })
+
+      // v2 workspace.json migration + missing / corrupt store fault tolerance.
+      const dshHomeV2 = join(work, 'dsh-v2')
+      const userHomeV2 = join(work, 'user-home-v2')
+      mkdirSync(join(dshHomeV2, 'storages'), { recursive: true })
+      const storeV2Path = join(dshHomeV2, 'storages', 'workspace.json')
+      writeFileSync(storeV2Path, JSON.stringify({
+        unit: { name: 'workspace', version: 2 },
+        global: { initialized: true, workspaceIds: ['ws-old'] },
+        tables: {
+          workspaces: {
+            'ws-old': { path: '/home/dsmatrix/项目A', title: '项目A', sessionIds: [] },
+          },
+        },
+      }, null, 2))
+      const migV2 = migrateLegacyManagedHomeWorkspaces(dshHomeV2, userHomeV2)
+      assert.equal(migV2.changed, true)
+      const realUserHomeV2 = realpathSync(userHomeV2)
+      assert.equal(existsSync(join(realUserHomeV2, '项目A')), true)
+      assert.equal(JSON.parse(readFileSync(storeV2Path, 'utf8')).tables.workspaces['ws-old'].path, join(realUserHomeV2, '项目A'))
+      assert.deepEqual(migrateLegacyManagedHomeWorkspaces(dshHomeV2, userHomeV2), { changed: false, migratedDirs: [] })
+      assert.deepEqual(migrateLegacyManagedHomeWorkspaces(join(work, 'missing-home'), userHomeV2), { changed: false, migratedDirs: [] })
+      writeFileSync(storeV2Path, '{not-json')
+      assert.deepEqual(migrateLegacyManagedHomeWorkspaces(dshHomeV2, userHomeV2), { changed: false, migratedDirs: [] })
+      console.log('✓ managed web home directory resolution and legacy /home/dsmatrix workspace.json migration verified')
+    } finally {
+      rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
   })
 })

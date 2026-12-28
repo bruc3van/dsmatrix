@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
 import { canonicalJson, isScriptPath, MAX_SKILL_BUNDLE_BYTES, MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, validateSkillFiles, type DesiredState, type ManagedSkill } from '@dsmatrix/protocol'
 import { compileDeniedTools } from '@dsmatrix/security-policy/catalog'
 import { dump, load } from 'js-yaml'
@@ -100,6 +100,7 @@ export interface ReconcileOptions {
   skillBlobsDir?: string
   kbPreloadFiles?: boolean
   webManaged?: boolean
+  webUserHomeDir?: string
   personalScheduleEnabled?: boolean
   virtualDesktopCua?: VirtualDesktopCuaOptions
   forceCuaApprovalRequired?: boolean
@@ -363,6 +364,7 @@ export function managedPatchEntries(
     serverUrl?: string
     kbPreloadFiles?: boolean
     webManaged?: boolean
+    webUserHomeDir?: string
     personalScheduleEnabled?: boolean
     virtualDesktopCua?: VirtualDesktopCuaOptions
     forceCuaApprovalRequired?: boolean
@@ -442,10 +444,28 @@ export function managedPatchEntries(
       : isWeb
         ? state.schedule?.personalEnabled === true
         : true
+  const webUserHomeDir = isWeb
+    && options.webManaged === true
+    && options.webUserHomeDir !== undefined
+    && options.webUserHomeDir !== ''
+    ? options.webUserHomeDir
+    : undefined
   if (isWeb) {
     entries.push({ id: 'authentication-token', disabled: true })
     if (options.webManaged === true) {
       entries.push({ id: 'ui-plugin-manager', disabled: true })
+    }
+    if (webUserHomeDir !== undefined) {
+      if (!webUserHomeDir.startsWith('/') && !isAbsolute(webUserHomeDir)) {
+        throw new Error(`webUserHomeDir must be an absolute path, got: ${webUserHomeDir}`)
+      }
+      const documentsDirectory = webUserHomeDir.startsWith('/') && !webUserHomeDir.includes('\\')
+        ? posix.join(webUserHomeDir, 'Documents')
+        : join(webUserHomeDir, 'Documents')
+      entries.push(
+        { id: 'working-directory', disabled: false, config: { defaultDirectory: webUserHomeDir } },
+        { id: 'workspace-controller', disabled: false, config: { documentsDirectory } },
+      )
     }
     if (!effectivePersonalScheduleEnabled) {
       entries.push(
@@ -742,6 +762,7 @@ export function managedPatchEntries(
   const lockedIdSet = new Set([
     ...LOCKED_PATCH_IDS,
     ...(isHeadless ? ['mcp-manager', 'session-persistence-jsonl', 'attachment-local'] : []),
+    ...(webUserHomeDir !== undefined ? ['working-directory', 'workspace-controller'] : []),
     ...extraBrowserUseIds,
   ])
   const entryIds = new Set<string>()
@@ -1062,6 +1083,7 @@ function reconcilePatch(
         ...(options.serverUrl !== undefined ? { serverUrl: options.serverUrl } : {}),
         ...(options.kbPreloadFiles !== undefined ? { kbPreloadFiles: options.kbPreloadFiles } : {}),
         ...(options.webManaged !== undefined ? { webManaged: options.webManaged } : {}),
+        ...(options.webUserHomeDir !== undefined ? { webUserHomeDir: options.webUserHomeDir } : {}),
         ...(options.personalScheduleEnabled !== undefined ? { personalScheduleEnabled: options.personalScheduleEnabled } : {}),
         ...(options.virtualDesktopCua !== undefined ? { virtualDesktopCua: options.virtualDesktopCua } : {}),
         ...(options.forceCuaApprovalRequired !== undefined ? { forceCuaApprovalRequired: options.forceCuaApprovalRequired } : {}),
@@ -1079,9 +1101,16 @@ function reconcilePatch(
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
   }
   const extraBrowserUseIds = (options.virtualDesktopCua?.browserUseEntries ?? []).map((e) => e.id)
+  const webManagedHomeIds = targetProfile === 'web'
+    && options.webManaged === true
+    && options.webUserHomeDir !== undefined
+    && options.webUserHomeDir !== ''
+    ? ['working-directory', 'workspace-controller']
+    : []
   const effectiveLockedIds: ReadonlySet<string> = new Set([
     ...LOCKED_PATCH_IDS,
     ...(targetProfile === 'headless' ? ['mcp-manager', 'session-persistence-jsonl', 'attachment-local'] : []),
+    ...webManagedHomeIds,
     ...extraBrowserUseIds,
   ])
   const locked = rows.filter(row => isManagedPatchEntry(row, effectiveLockedIds))

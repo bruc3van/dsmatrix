@@ -816,6 +816,18 @@ assert backfill_del == ['desktop/v2.0.7/aaaaaaaaaaaaaaaa/v207.dmg'], backfill_de
   assert.ok(vdDockerfile.includes('tini'), 'Dockerfile.virtual-desktop must install tini entrypoint')
   assert.ok(vdDockerfile.includes('cua-driver --version'), 'Dockerfile.virtual-desktop must verify cua-driver --version during build')
   assert.ok(existsSync(join(ROOT_DIR, 'deploy', 'Dockerfile.virtual-desktop.dockerignore')), 'Dockerfile.virtual-desktop.dockerignore must exist')
+
+  // Verify both managed Web and Virtual Desktop images persist user HOME inside /data/workspace/home
+  // while keeping WORKDIR at the /data/workspace mount point so OCI runc does not pre-create root-owned home/.
+  for (const rel of ['Dockerfile.web', 'Dockerfile.virtual-desktop']) {
+    const content = readFileSync(join(ROOT_DIR, 'deploy', rel), 'utf8')
+    assert.ok(content.includes('--home-dir /data/workspace/home'), `${rel} must set dsmatrix user home to /data/workspace/home`)
+    assert.ok(content.includes('HOME=/data/workspace/home'), `${rel} must export HOME=/data/workspace/home`)
+    assert.match(content, /^WORKDIR \/data\/workspace$/mu, `${rel} must keep WORKDIR /data/workspace`)
+    assert.equal(content.includes('WORKDIR /data/workspace/home'), false, `${rel} must not set WORKDIR /data/workspace/home`)
+    assert.ok(content.includes('mkdir -p /data/workspace /data/workspace/home'), `${rel} must create /data/workspace/home`)
+    assert.equal(content.includes('/home/dsmatrix'), false, `${rel} must not use ephemeral /home/dsmatrix`)
+  }
 }
 
 // Verify offline compose manifest, release-console workflow, and Kubernetes manifests stay aligned.

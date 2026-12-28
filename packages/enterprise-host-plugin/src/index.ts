@@ -8,6 +8,7 @@ import { attachHostSessionRunnerModule } from './host-session-runner.ts'
 import { attachRemoteApprovalModule } from './remote-approval.ts'
 import { attachScheduleSyncModule } from './schedule-sync.ts'
 import { attachTelemetryModule } from './telemetry.ts'
+import { attachWorkingDirectoryMigrationModule } from './working-directory-migration.ts'
 import type { EnterpriseHostPluginConfig, HostContextLike } from './types.ts'
 
 export { attachAuthModule, signEnterpriseSessionCookie, verifyEnterpriseSessionCookie, verifyWorkspaceTicket } from './auth.ts'
@@ -15,6 +16,7 @@ export { attachHostSessionRunnerModule } from './host-session-runner.ts'
 export { attachRemoteApprovalModule } from './remote-approval.ts'
 export { attachScheduleSyncModule, extractRRuleTimeZone, mapScheduleCatalogEntry } from './schedule-sync.ts'
 export { attachTelemetryModule } from './telemetry.ts'
+export { attachWorkingDirectoryMigrationModule, remapLegacyManagedHomePath } from './working-directory-migration.ts'
 export type * from './types.ts'
 
 export const name = 'dsmatrix-enterprise-host'
@@ -41,6 +43,10 @@ export function apply(ctx: HostContextLike | undefined, config: EnterpriseHostPl
     if (config?.hostSessionRunner !== undefined) {
       const hostRunnerHandle = attachHostSessionRunnerModule(ctx, config.hostSessionRunner)
       cleanups.push(() => hostRunnerHandle.cleanup())
+    }
+    if (config?.workingDirectoryMigration !== undefined) {
+      const wdMigrationHandle = attachWorkingDirectoryMigrationModule(ctx, config.workingDirectoryMigration)
+      cleanups.push(() => wdMigrationHandle.cleanup())
     }
     return async () => {
       for (const cleanup of cleanups.reverse()) {
