@@ -18,6 +18,9 @@ spec:
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -26,6 +29,13 @@ spec:
           ports:
             - containerPort: 8080
               name: http
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: '2'
+              memory: 2Gi
           env:
             - name: DSMATRIX_PUBLIC_URL
               value: https://dsmatrix.example.com
@@ -73,6 +83,12 @@ spec:
               port: http
             initialDelaySeconds: 5
             periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
           volumeMounts:
             - name: server-data
               mountPath: /data
@@ -114,6 +130,8 @@ spec:
       serviceAccountName: dsmatrix-orchestrator
       securityContext:
         runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -122,6 +140,13 @@ spec:
           ports:
             - containerPort: 8091
               name: http
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: '1'
+              memory: 512Mi
           env:
             - name: DSMATRIX_ORCHESTRATOR_DRIVER
               value: kubernetes
@@ -159,6 +184,12 @@ spec:
               port: http
             initialDelaySeconds: 3
             periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
 ---
 apiVersion: v1
 kind: Service
@@ -173,14 +204,28 @@ spec:
       port: 8091
       targetPort: http
 ---
-apiVersion: apps/v1
-kind: Deployment
+apiVersion: v1
+kind: Service
 metadata:
   name: dsmatrix-runner
   namespace: dsmatrix-workspaces
   labels:
     app.kubernetes.io/name: dsmatrix-runner
 spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: dsmatrix-runner
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: dsmatrix-runner
+  namespace: dsmatrix-workspaces
+  labels:
+    app.kubernetes.io/name: dsmatrix-runner
+spec:
+  serviceName: dsmatrix-runner
+  podManagementPolicy: OrderedReady
   replicas: 1
   selector:
     matchLabels:
@@ -196,11 +241,21 @@ spec:
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
       containers:
         - name: runner
           image: ghcr.io/bruc3van/dsmatrix-runner:2.3.0
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: '2'
+              memory: 2Gi
           env:
             - name: DSMATRIX_SERVER_URL
               value: http://dsmatrix-server.dsmatrix.svc.cluster.local:8080
@@ -218,9 +273,14 @@ spec:
           volumeMounts:
             - name: runner-data
               mountPath: /data/runner
-      volumes:
-        - name: runner-data
-          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: runner-data
+      spec:
+        accessModes: ['ReadWriteOnce']
+        resources:
+          requests:
+            storage: 1Gi
 ---
 apiVersion: apps/v1
 kind: Deployment

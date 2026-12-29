@@ -1,5 +1,5 @@
 import { createWorkbenchRemoteContribution } from '../shared/remote-contract.ts'
-import { createRemoteWorkbenchBridge, createWorkbenchController, getDesktopBridge, type CapabilitiesSubTab, type SettingsSectionId, type WorkbenchTabId } from './bridge.ts'
+import { createRemoteWorkbenchBridge, createWorkbenchController, getDesktopBridge, type CapabilitiesSubTab, type ExecutionDispatchDraft, type ExecutionSubTab, type SettingsSectionId, type WorkbenchTabId } from './bridge.ts'
 import { CloudHandoffButton } from './components/CloudHandoffButton.tsx'
 import { EnterpriseStatusFooter } from './components/EnterpriseChrome.tsx'
 import { WorkbenchPage } from './components/WorkbenchPage.tsx'
@@ -69,35 +69,270 @@ function isSameOriginAppFetch(input: RequestInfo | URL): boolean {
     && resolved.pathname.startsWith('/app/')
 }
 
+const WORKSPACE_TRANSITION_COOLDOWN_MS = 2_000
+const RESTORE_SESSION_TTL_MS = 5 * 60_000
+const RESTORE_SESSION_TIMEOUT_MS = 15_000
+
 function isFetchFn(value: unknown): value is typeof window.fetch {
   return typeof value === 'function'
 }
 
-function installWebManagedAuthRedirect(ctx: CordisClientContext): void {
+function readSessionStorage(key: string): string | null {
+  try {
+    return typeof window !== 'undefined' ? window.sessionStorage?.getItem(key) ?? null : null
+  } catch (_storageReadErr) {
+    // Restricted browser contexts may block sessionStorage access.
+    return null
+  }
+}
+
+function writeSessionStorage(key: string, value: string): void {
+  try {
+    window.sessionStorage?.setItem(key, value)
+  } catch (_storageWriteErr) {
+    // Restricted browser contexts may block sessionStorage writes.
+  }
+}
+
+function removeSessionStorage(key: string): void {
+  try {
+    window.sessionStorage?.removeItem(key)
+  } catch (_storageRemoveErr) {
+    // Restricted browser contexts may block sessionStorage deletes.
+  }
+}
+
+function extractManagedWorkspaceId(pathname: string): string | undefined {
+  const match = /^\/app\/([^/]+)(?:\/|$)/u.exec(pathname)
+  if (match === null || match[1] === undefined) return undefined
+  let decoded = ''
+  try {
+    decoded = decodeURIComponent(match[1])
+  } catch (_badWorkspaceId) {
+    // Ignore malformed percent-encoding in pathname.
+  }
+  return decoded !== '' ? decoded : undefined
+}
+
+function parseRestoreSessionPayload(raw: string | null): string | undefined {
+  if (raw === null || raw === '') return undefined
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch (_badJson) {
+    // Ignore corrupted sessionStorage restore entries.
+  }
+  if (parsed === null || typeof parsed !== 'object') return undefined
+  const rec = parsed as { sessionId?: unknown; ts?: unknown }
+  if (typeof rec.sessionId !== 'string' || rec.sessionId === '') return undefined
+  if (typeof rec.ts !== 'number' || !Number.isFinite(rec.ts)) return undefined
+  if (Date.now() - rec.ts > RESTORE_SESSION_TTL_MS) return undefined
+  return rec.sessionId
+}
+
+function installWebManagedProxyGuards(ctx: CordisClientContext): void {
   if (typeof window === 'undefined' || typeof window.fetch !== 'function') return
-  if (typeof window.location?.pathname !== 'string' || !window.location.pathname.startsWith('/app/')) return
+  if (typeof window.location?.pathname !== 'string') return
+  const workspaceId = extractManagedWorkspaceId(window.location.pathname)
+  if (workspaceId === undefined) return
+
+  const transitionCooldownKey = `dsmatrix:ws-transition-ts:${workspaceId}`
+  const restoreSessionKey = `dsmatrix:restore-session:${workspaceId}`
+  let navigating = false
+  let rawFetchRef: typeof window.fetch | undefined
+  let getActiveMainSessionId: () => string | undefined = () => undefined
+
+  const redirectToWebLogin = (): void => {
+    if (navigating) return
+    navigating = true
+    const returnTo = window.location.pathname + window.location.search
+    window.location.assign(`/v1/auth/web-login?returnTo=${encodeURIComponent(returnTo)}`)
+  }
+
+  const transitionToWorkspaceWakePage = (): void => {
+    if (navigating) return
+    const prevRaw = readSessionStorage(transitionCooldownKey)
+    const prevTs = prevRaw !== null ? Number(prevRaw) : Number.NaN
+    if (Number.isFinite(prevTs) && Date.now() - prevTs < WORKSPACE_TRANSITION_COOLDOWN_MS) {
+      return
+    }
+    navigating = true
+    writeSessionStorage(transitionCooldownKey, String(Date.now()))
+    const activeSessionId = getActiveMainSessionId()
+    if (activeSessionId !== undefined && activeSessionId !== '') {
+      writeSessionStorage(restoreSessionKey, JSON.stringify({ sessionId: activeSessionId, ts: Date.now() }))
+    }
+    if (typeof window.location.reload === 'function') {
+      window.location.reload()
+    } else {
+      window.location.assign(window.location.pathname + window.location.search)
+    }
+  }
+
   ctx.effect(() => {
     const rawFetch: unknown = Reflect.get(window, 'fetch')
     if (!isFetchFn(rawFetch)) return () => {}
+    rawFetchRef = rawFetch
     let active = true
-    let redirecting = false
     const wrappedFetch: typeof window.fetch = async (input, init) => {
       const response = await rawFetch.call(window, input, init)
-      if (active && !redirecting && response.status === 401 && response.headers.get('x-dsmatrix-auth-required') === '1' && isSameOriginAppFetch(input)) {
-        redirecting = true
-        const returnTo = window.location.pathname + window.location.search
-        window.location.assign(`/v1/auth/web-login?returnTo=${encodeURIComponent(returnTo)}`)
+      if (!active || navigating || !isSameOriginAppFetch(input)) return response
+      if (response.status === 401 && response.headers.get('x-dsmatrix-auth-required') === '1') {
+        redirectToWebLogin()
+        return response
+      }
+      if (response.status === 503) {
+        const wsStatus = response.headers.get('x-dsmatrix-workspace-status')
+        if (wsStatus === 'escalating' || wsStatus === 'starting') {
+          transitionToWorkspaceWakePage()
+        }
       }
       return response
     }
     window.fetch = wrappedFetch
     return () => {
       active = false
+      if (rawFetchRef === rawFetch) rawFetchRef = undefined
       if (Reflect.get(window, 'fetch') === wrappedFetch) {
         window.fetch = rawFetch
       }
     }
-  }, 'dsmatrix-workbench: web-auth-redirect')
+  }, 'dsmatrix-workbench: web-proxy-guards')
+
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['sessions'], (sessionsCtx) => {
+      getActiveMainSessionId = () => {
+        const byId = sessionsCtx.sessions?.list?.getSnapshot()?.byId
+        if (byId === undefined) return undefined
+        for (const row of Object.values(byId)) {
+          if ((row.retainedBy?.mainView ?? 0) > 0) return row.id
+        }
+        return undefined
+      }
+      return () => {
+        getActiveMainSessionId = () => undefined
+      }
+    })
+
+    ctx.inject(['connection'], (connCtx) => {
+      const stateSource = connCtx.connection?.state
+      if (stateSource === undefined) return
+      let disposed = false
+      let seenConnected = stateSource.getSnapshot() === 'connected'
+      let statusCheckInFlight = false
+      const abort = typeof AbortController === 'function' ? new AbortController() : undefined
+      const statusUrl = `/v1/web/workspaces/${encodeURIComponent(workspaceId)}/status`
+
+      const checkWorkspaceStatus = async (): Promise<void> => {
+        if (disposed || navigating || statusCheckInFlight) return
+        const fallbackFetch: unknown = Reflect.get(window, 'fetch')
+        const fetchFn = rawFetchRef ?? (isFetchFn(fallbackFetch) ? fallbackFetch : undefined)
+        if (fetchFn === undefined) return
+        statusCheckInFlight = true
+        try {
+          let res: Response | undefined
+          try {
+            res = await fetchFn.call(window, statusUrl, {
+              credentials: 'same-origin',
+              cache: 'no-store',
+              ...(abort !== undefined ? { signal: abort.signal } : {}),
+            })
+          } catch (_statusFetchErr) {
+            // Ignore transient status probe failures and let connection retry normally.
+          }
+          if (res === undefined || disposed || navigating) return
+          if (res.status === 401) {
+            redirectToWebLogin()
+            return
+          }
+          if (!res.ok) return
+          let rawData: unknown
+          try {
+            rawData = await res.json()
+          } catch (_statusJsonErr) {
+            // Ignore malformed JSON responses from transient proxy failures.
+          }
+          if (rawData === null || typeof rawData !== 'object' || disposed || navigating) return
+          const data = rawData as {
+            ready?: unknown
+            status?: unknown
+            pendingWorkspaceKind?: unknown
+          }
+          const isTransitioning = data.ready !== true && (
+            data.pendingWorkspaceKind === 'virtual_desktop'
+            || data.pendingWorkspaceKind === 'web'
+            || data.status === 'starting'
+            || data.status === 'sleeping'
+          )
+          if (isTransitioning) {
+            transitionToWorkspaceWakePage()
+          }
+        } finally {
+          statusCheckInFlight = false
+        }
+      }
+
+      const unsubscribe = stateSource.subscribe(() => {
+        if (disposed) return
+        const nextState = stateSource.getSnapshot()
+        if (nextState === 'connected') {
+          seenConnected = true
+          return
+        }
+        if (seenConnected && (nextState === 'connecting' || nextState === 'disconnected')) {
+          void checkWorkspaceStatus()
+        }
+      })
+
+      return () => {
+        disposed = true
+        abort?.abort()
+        unsubscribe()
+      }
+    })
+
+    const savedSessionId = parseRestoreSessionPayload(readSessionStorage(restoreSessionKey))
+    if (savedSessionId !== undefined) {
+      removeSessionStorage(restoreSessionKey)
+      ctx.inject(['sessions', 'uiWorkspace'], (restoreCtx) => {
+        const list = restoreCtx.sessions?.list
+        const uiWorkspace = restoreCtx.uiWorkspace
+        if (list === undefined || typeof uiWorkspace?.openSession !== 'function') return
+        let done = false
+        let unsubscribe: (() => void) | undefined
+        let timeoutId: ReturnType<typeof setTimeout> | undefined
+
+        const cleanup = (): void => {
+          if (done) return
+          done = true
+          if (timeoutId !== undefined) {
+            clearTimeout(timeoutId)
+            timeoutId = undefined
+          }
+          unsubscribe?.()
+          unsubscribe = undefined
+        }
+
+        const tryRestore = (): void => {
+          if (done) return
+          const byId = list.getSnapshot()?.byId
+          const row = byId?.[savedSessionId]
+          if (row === undefined) return
+          cleanup()
+          if ((row.retainedBy?.mainView ?? 0) === 0) {
+            uiWorkspace.openSession?.(savedSessionId)
+          }
+        }
+
+        tryRestore()
+        if (!done && typeof list.subscribe === 'function') {
+          unsubscribe = list.subscribe(tryRestore)
+          timeoutId = setTimeout(cleanup, RESTORE_SESSION_TIMEOUT_MS)
+        }
+        return cleanup
+      })
+    }
+  }
 }
 
 export function apply(ctx: CordisClientContext): void {
@@ -107,7 +342,7 @@ export function apply(ctx: CordisClientContext): void {
     return
   }
 
-  installWebManagedAuthRedirect(ctx)
+  installWebManagedProxyGuards(ctx)
 
   // Non-Electron Web runtime (Linux Web CLI / Centralized Managed Web):
   // mount the Typert client contribution and drive the same workbench UI over
@@ -288,6 +523,18 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
       if (liveKnowledgeActions === undefined) return { ok: false, error: 'Knowledge service unavailable' }
       try { return await liveKnowledgeActions.listSpaceDocuments(spaceId) } catch (error) { return { ok: false, error: knowledgeError(error) } }
     },
+    async listSpaceTree(spaceId) {
+      if (liveKnowledgeActions?.listSpaceTree === undefined) {
+        if (liveKnowledgeActions === undefined) return { ok: false, error: 'Knowledge service unavailable' }
+        try {
+          const docsRes = await liveKnowledgeActions.listSpaceDocuments(spaceId)
+          if (!docsRes.ok) return docsRes
+          const space = controller.store.getSnapshot().knowledgeSpaces.find(s => s.id === spaceId)
+          return { ok: true, documents: docsRes.documents ?? [], folders: space?.folders ?? [] }
+        } catch (error) { return { ok: false, error: knowledgeError(error) } }
+      }
+      try { return await liveKnowledgeActions.listSpaceTree(spaceId) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+    },
     async previewDocument(spaceId, relPath) {
       if (liveKnowledgeActions === undefined) return { ok: false, error: 'Knowledge service unavailable' }
       try { return await liveKnowledgeActions.previewDocument(spaceId, relPath) } catch (error) { return { ok: false, error: knowledgeError(error) } }
@@ -304,17 +551,17 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
       if (liveKnowledgeActions?.deleteDocument === undefined) return { ok: false, error: 'Knowledge service unavailable' }
       try { return await liveKnowledgeActions.deleteDocument(spaceId, docId) } catch (error) { return { ok: false, error: knowledgeError(error) } }
     },
-    async moveDocument(spaceId, docId, nextRelPath) {
+    async moveDocument(spaceId, docId, nextRelPath, targetSpaceId) {
       if (liveKnowledgeActions?.moveDocument === undefined) return { ok: false, error: 'Knowledge service unavailable' }
-      try { return await liveKnowledgeActions.moveDocument(spaceId, docId, nextRelPath) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+      try { return await liveKnowledgeActions.moveDocument(spaceId, docId, nextRelPath, targetSpaceId) } catch (error) { return { ok: false, error: knowledgeError(error) } }
     },
     async createFolder(spaceId, path) {
       if (liveKnowledgeActions?.createFolder === undefined) return { ok: false, error: 'Knowledge service unavailable' }
       try { return await liveKnowledgeActions.createFolder(spaceId, path) } catch (error) { return { ok: false, error: knowledgeError(error) } }
     },
-    async renameFolder(spaceId, fromPrefix, toPrefix) {
+    async renameFolder(spaceId, fromPrefix, toPrefix, targetSpaceId) {
       if (liveKnowledgeActions?.renameFolder === undefined) return { ok: false, error: 'Knowledge service unavailable' }
-      try { return await liveKnowledgeActions.renameFolder(spaceId, fromPrefix, toPrefix) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+      try { return await liveKnowledgeActions.renameFolder(spaceId, fromPrefix, toPrefix, targetSpaceId) } catch (error) { return { ok: false, error: knowledgeError(error) } }
     },
     async deleteFolder(spaceId, path, recursive) {
       if (liveKnowledgeActions?.deleteFolder === undefined) return { ok: false, error: 'Knowledge service unavailable' }
@@ -401,6 +648,17 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
         if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
         return { ok: true, documents: res.value }
       },
+      async listSpaceTree(spaceId) {
+        if (typeof remoteKnowledge.listSpaceTree === 'function') {
+          const res = await remoteKnowledge.listSpaceTree(spaceId)
+          if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+          return { ok: true, documents: res.value.documents, folders: res.value.folders }
+        }
+        const docsRes = await remoteKnowledge.listSpaceDocuments(spaceId)
+        if (!docsRes.ok) return { ok: false, error: formatRemoteError(docsRes.error) }
+        const space = controller.store.getSnapshot().knowledgeSpaces.find(s => s.id === spaceId)
+        return { ok: true, documents: docsRes.value, folders: space?.folders ?? [] }
+      },
       async previewDocument(spaceId, relPath) {
         const res = await remoteKnowledge.previewDocument(spaceId, relPath)
         if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
@@ -446,9 +704,9 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
         if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
         return { ok: true }
       },
-      async moveDocument(spaceId, docId, nextRelPath) {
+      async moveDocument(spaceId, docId, nextRelPath, targetSpaceId) {
         if (typeof remoteKnowledge.moveDocument !== 'function') return { ok: false, error: 'Unsupported' }
-        const res = await remoteKnowledge.moveDocument(spaceId, docId, nextRelPath)
+        const res = await remoteKnowledge.moveDocument(spaceId, docId, nextRelPath, targetSpaceId)
         if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
         return { ok: true }
       },
@@ -458,9 +716,9 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
         if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
         return { ok: true, path: res.value.path }
       },
-      async renameFolder(spaceId, fromPrefix, toPrefix) {
+      async renameFolder(spaceId, fromPrefix, toPrefix, targetSpaceId) {
         if (typeof remoteKnowledge.renameFolder !== 'function') return { ok: false, error: 'Unsupported' }
-        const res = await remoteKnowledge.renameFolder(spaceId, fromPrefix, toPrefix)
+        const res = await remoteKnowledge.renameFolder(spaceId, fromPrefix, toPrefix, targetSpaceId)
         if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
         return { ok: true }
       },
@@ -527,7 +785,13 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
       async createSpace(payload) {
         if (typeof remoteKnowledge.createSpace !== 'function') return { ok: false, error: 'Unsupported' }
         const res = await remoteKnowledge.createSpace(payload)
-        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+        if (!res.ok) {
+          return {
+            ok: false,
+            error: formatRemoteError(res.error),
+            ...(typeof res.error?.code === 'string' ? { errorCode: res.error.code } : {}),
+          }
+        }
         applyKnowledgeSnapshot(res.value.snapshot)
         return { ok: true, space: res.value.space }
       },
@@ -725,6 +989,9 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
     onSelectTab: (tab: WorkbenchTabId) => { controller.setActiveTab(tab) },
     onSelectSettingsSection: (section: SettingsSectionId) => { controller.setSettingsSection(section) },
     onSelectCapabilitiesSubTab: (subTab: CapabilitiesSubTab) => { controller.setCapabilitiesSubTab(subTab) },
+    onSelectExecutionSubTab: (subTab: ExecutionSubTab) => { controller.setExecutionSubTab(subTab) },
+    onOpenExecutionDispatch: (draft: ExecutionDispatchDraft) => { controller.openExecutionDispatch(draft) },
+    onClearExecutionDispatchDraft: () => { controller.clearExecutionDispatchDraft() },
     onClearQuotaHighlight: (epoch?: number) => { controller.clearQuotaHighlight(epoch) },
     onFocusRun: (runId: string) => { controller.focusExecutionRun(runId) },
     onClearFocusedRun: (runId?: string) => { controller.clearFocusedRun(runId) },

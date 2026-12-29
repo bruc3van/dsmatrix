@@ -2,7 +2,7 @@ import { t, tf } from './i18n.ts'
 import { api, DEVICE_STATE, deviceState, isAbortError, isApiError } from './api.ts'
 import { rolloutPanel } from './rollout.ts'
 import type { RolloutCounts } from './rollout.ts'
-import { absolute, badge, busy, button, callout, confirmAction, empty, h, icon, openDialog, pageHead, panel, searchBox, select, table, tabs, timeCell, toast } from './ui.ts'
+import { absolute, badge, busy, button, callout, confirmAction, deviceNavTabs, empty, h, icon, openDialog, pageHead, panel, searchBox, select, table, timeCell, toast } from './ui.ts'
 import type { Child } from './ui.ts'
 
 export interface DeviceProfileRef {
@@ -301,11 +301,7 @@ export async function render(ctx: DevicesPageContext): Promise<void> {
     pageHead({
       title: t('设备与分发'),
     }),
-    tabs([
-      { id: 'devices', label: t('已接入设备'), href: '#/devices' },
-      { id: 'distribution', label: t('员工接入'), href: '#/distribution' },
-      { id: 'updates', label: t('客户端与运行时'), href: '#/updates' },
-    ], 'devices'),
+    deviceNavTabs('devices'),
     rolloutHost,
     panel({
       flush: true,

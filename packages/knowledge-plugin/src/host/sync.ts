@@ -27,6 +27,7 @@ import {
   type KnowledgeSpaceMemberItem,
   type KnowledgeSpaceMemberWriteItem,
   type KnowledgeSpaceState,
+  type KnowledgeSpaceTree,
   type KnowledgeSpaceType,
   type KnowledgeStagedSubmissionFile,
   type KnowledgeSubmissionView,
@@ -1138,7 +1139,57 @@ export class KnowledgeSyncEngine {
     }
   }
 
-  private async refreshCatalogFromServer(signal?: AbortSignal, options?: { soft?: boolean }): Promise<{ ok: boolean; authError?: number }> {
+  private validateServerSpaceList(rawSpaces: unknown[]): { ok: true; spaces: ServerSpaceSummaryResponse[] } | { ok: false; reason: string } {
+    const validated: ServerSpaceSummaryResponse[] = []
+    const seenIds = new Set<string>()
+    const seenSlugs = new Set<string>()
+    for (let i = 0; i < rawSpaces.length; i += 1) {
+      const item = rawSpaces[i]
+      if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+        return { ok: false, reason: `invalid space entry at index ${String(i)}` }
+      }
+      const rec = item as Record<string, unknown>
+      const id = rec['id']
+      const slug = rec['slug']
+      const name = rec['name']
+      const permission = rec['permission']
+      const effectiveSync = rec['effectiveSyncMode'] ?? rec['syncPolicy']
+      const subscribed = rec['subscribed']
+      if (typeof id !== 'string' || !SAFE_SPACE_ID_RE.test(id)) {
+        return { ok: false, reason: `invalid space id at index ${String(i)}` }
+      }
+      if (typeof slug !== 'string' || !isValidSlug(slug)) {
+        return { ok: false, reason: `invalid space slug for ${id}` }
+      }
+      if (typeof name !== 'string' || name.trim() === '') {
+        return { ok: false, reason: `invalid space name for ${id}` }
+      }
+      if (permission !== 'read' && permission !== 'maintain') {
+        return { ok: false, reason: `invalid space permission for ${id}` }
+      }
+      if (effectiveSync !== 'auto' && effectiveSync !== 'optional') {
+        return { ok: false, reason: `invalid syncPolicy for ${id}` }
+      }
+      if (typeof subscribed !== 'boolean') {
+        return { ok: false, reason: `invalid subscribed flag for ${id}` }
+      }
+      if (seenIds.has(id)) {
+        return { ok: false, reason: `duplicate space id ${id}` }
+      }
+      if (seenSlugs.has(slug)) {
+        return { ok: false, reason: `duplicate space slug ${slug}` }
+      }
+      seenIds.add(id)
+      seenSlugs.add(slug)
+      validated.push(item as ServerSpaceSummaryResponse)
+    }
+    return { ok: true, spaces: validated }
+  }
+
+  private async refreshCatalogFromServer(
+    signal?: AbortSignal,
+    options?: { soft?: boolean },
+  ): Promise<{ ok: boolean; authError?: number; invalidCatalog?: boolean; error?: string }> {
     let res: Response
     try {
       res = await this.fetchWithAuth('/v1/knowledge/spaces', { method: 'GET' }, signal)
@@ -1161,24 +1212,31 @@ export class KnowledgeSyncEngine {
       if (options?.soft === true) return { ok: false }
       throw new Error(`refresh spaces failed (${res.status})`)
     }
-    let data: { spaces?: ServerSpaceSummaryResponse[]; creationPolicy?: KnowledgeCreationPolicy }
+    let data: { spaces?: unknown; creationPolicy?: KnowledgeCreationPolicy }
     try {
-      data = await readJsonCapped<{ spaces?: ServerSpaceSummaryResponse[]; creationPolicy?: KnowledgeCreationPolicy }>(
+      data = await readJsonCapped<{ spaces?: unknown; creationPolicy?: KnowledgeCreationPolicy }>(
         res,
         MANIFEST_MAX_BYTES,
         'knowledge spaces',
       )
     } catch (error) {
-      if (options?.soft === true) return { ok: false }
+      if (options?.soft === true) return { ok: false, invalidCatalog: true, error: error instanceof Error ? error.message : String(error) }
       throw error
     }
     if (data === null || typeof data !== 'object' || !Array.isArray(data.spaces)) {
-      if (options?.soft === true) return { ok: false }
+      if (options?.soft === true) return { ok: false, invalidCatalog: true, error: 'invalid knowledge spaces payload' }
       throw new Error('invalid knowledge spaces payload')
+    }
+    const checkedSpaces = this.validateServerSpaceList(data.spaces)
+    if (!checkedSpaces.ok) {
+      if (options?.soft === true) {
+        return { ok: false, invalidCatalog: true, error: checkedSpaces.reason }
+      }
+      throw new Error(`invalid knowledge spaces payload: ${checkedSpaces.reason}`)
     }
     if (this.disposed || signal?.aborted === true) return { ok: false }
     const disk = this.readDesiredCatalogFromDisk()
-    const mapped = data.spaces.map(space => this.toDesiredSpaceSummary(space))
+    const mapped = checkedSpaces.spaces.map(space => this.toDesiredSpaceSummary(space))
     for (const space of mapped) {
       if (this.subscriptionOverrides.get(space.id) === space.subscribed) {
         this.subscriptionOverrides.delete(space.id)
@@ -1453,19 +1511,37 @@ export class KnowledgeSyncEngine {
     return target
   }
 
-  private ensureExplicitFolders(slug: string, folders: readonly string[]): void {
-    if (folders.length === 0 || !isValidSlug(slug)) return
+  private ensureExplicitFolders(
+    slug: string,
+    folders: readonly string[],
+  ): { failed: string[]; locked: string[]; firstError?: string } {
+    const failed: string[] = []
+    const locked: string[] = []
+    let firstError: string | undefined
+    if (folders.length === 0 || !isValidSlug(slug)) return { failed, locked }
     const spaceRoot = resolve(this.knowledgeDir, slug)
     for (const folder of folders) {
-      let target: string
+      let cleanFolder: string
       try {
-        target = this.safeSpaceFilePath(slug, folder)
-      } catch (_err) {
-        // Ignore malformed folder entries from server manifest.
+        cleanFolder = this.normalizeSafeRelPath(folder)
+      } catch (_malformedFolder) {
+        // Ignore syntactically malformed folder entries from server manifest.
         continue
       }
-      ensureSafeParentDirectories(spaceRoot, join(target, '.keep'), true)
+      const target = resolve(spaceRoot, cleanFolder)
+      if (!isInsideDir(spaceRoot, target)) continue
+      try {
+        ensureSafeParentDirectories(spaceRoot, join(target, '.keep'), true)
+      } catch (error) {
+        if (isLockError(error)) {
+          locked.push(folder)
+        } else {
+          failed.push(folder)
+          firstError ??= error instanceof Error ? error.message : String(error)
+        }
+      }
     }
+    return { failed, locked, ...(firstError !== undefined ? { firstError } : {}) }
   }
 
   private async pruneUntrackedSpaceFiles(
@@ -2121,6 +2197,7 @@ export class KnowledgeSyncEngine {
   private async removeOnDemandSpaceCache(spaceId: string): Promise<void> {
     this.onDemandManifestCache.delete(spaceId)
     this.inFlightOptionalManifests.delete(spaceId)
+    this.optionalSpaceManifestHashes.delete(spaceId)
     const safeDirName = spaceId.replace(/[^a-zA-Z0-9_-]/g, '_')
     const safeSpaceDir = join(this.onDemandCacheDir, safeDirName)
     if (!isInsideDir(this.onDemandCacheDir, safeSpaceDir)) return
@@ -2207,6 +2284,7 @@ export class KnowledgeSyncEngine {
       const shouldRefreshCatalog = this.config.onDemandOnly !== true
         && !skipCatalogRefresh
         && (forceManifest || overlayStaleVsDisk)
+      let invalidCatalogError: string | undefined
       if (shouldRefreshCatalog) {
         const catalogRefresh = await this.refreshCatalogFromServer(abort.signal, { soft: true })
         if (this.disposed || abort.signal.aborted) return
@@ -2214,8 +2292,25 @@ export class KnowledgeSyncEngine {
           sawAuthError = true
           this.snapshot = { ...this.snapshot, authError: `HTTP ${catalogRefresh.authError}` }
         }
+        if (catalogRefresh.invalidCatalog === true) {
+          invalidCatalogError = catalogRefresh.error ?? 'invalid knowledge spaces payload'
+        }
       }
       const desired = this.refreshSpacesFromDesired()
+      if (invalidCatalogError !== undefined) {
+        this.snapshot = { ...this.snapshot, catalogError: invalidCatalogError }
+        if (desired.length === 0) {
+          console.warn(`[knowledge-plugin] catalog refresh failed with empty space list: ${invalidCatalogError}`)
+        } else {
+          for (const space of desired) {
+            this.updateSpaceState(space.id, { status: 'error', lastError: invalidCatalogError })
+          }
+        }
+        return
+      }
+      if (this.snapshot.catalogError !== undefined) {
+        this.snapshot = { ...this.snapshot, catalogError: undefined }
+      }
       const ledger = this.readLedgerSync(true)
       const authorizedIds = new Set(desired.filter(s => SAFE_SPACE_ID_RE.test(s.id) && isValidSlug(s.slug)).map(s => s.id))
       const activeIds = new Set(desired.filter(s => SAFE_SPACE_ID_RE.test(s.id) && isValidSlug(s.slug) && (s.syncPolicy === 'auto' || s.subscribed)).map(s => s.id))
@@ -2261,6 +2356,7 @@ export class KnowledgeSyncEngine {
       }
       for (const space of desired) {
         if (abort.signal.aborted || this.disposed) break
+        try {
         if (!SAFE_SPACE_ID_RE.test(space.id) || !isValidSlug(space.slug)) {
           this.updateSpaceState(space.id, { status: 'error', lastError: 'invalid space identifier or slug' })
           continue
@@ -2399,13 +2495,15 @@ export class KnowledgeSyncEngine {
           if (abort.signal.aborted || this.disposed) break
           if (led.manifestHash !== '') {
             const ledFolders = led.folders ?? []
-            this.ensureExplicitFolders(space.slug, ledFolders)
+            const ensured = this.ensureExplicitFolders(space.slug, ledFolders)
             const pruned = await this.pruneUntrackedSpaceFiles(space.slug, new Set(Object.keys(led.files)), ledFolders, abort.signal)
             if (abort.signal.aborted || this.disposed) break
             if (process.platform === 'win32' && pruned.removedFiles > 0) {
               for (const file of Object.values(led.files)) reprotectShas.add(file.sha256)
             }
-            const mergedLocked = [...new Set([...lockedFiles, ...pruned.locked])]
+            const mergedLocked = [...new Set([...lockedFiles, ...ensured.locked, ...pruned.locked])]
+            const mergedFailed = [...new Set([...ensured.failed, ...pruned.failed])]
+            const auditFirstError = ensured.firstError ?? pruned.firstError
             const files = Object.values(led.files)
             const spaceBytes = files.reduce((s, f) => s + f.sizeBytes, 0)
             if (mergedLocked.length > 0) sawLockedSpace = true
@@ -2418,7 +2516,7 @@ export class KnowledgeSyncEngine {
             }
             accountedSpaces.set(space.id, led)
             const prevState = this.snapshot.spaces.find(s => s.id === space.id)
-            const nextStatus: KnowledgeSpaceState['status'] = pruned.failed.length > 0 ? 'error' : (mergedLocked.length > 0 ? 'locked' : 'synced')
+            const nextStatus: KnowledgeSpaceState['status'] = mergedFailed.length > 0 ? 'error' : (mergedLocked.length > 0 ? 'locked' : 'synced')
             const nextLocked = mergedLocked.length > 0 ? mergedLocked.slice(0, MAX_REPORTED_LOCKED_FILES) : undefined
             const nextLockedCount = mergedLocked.length > 0 ? mergedLocked.length : undefined
             const stateChanged = this.updateSpaceState(space.id, {
@@ -2429,7 +2527,7 @@ export class KnowledgeSyncEngine {
               folders: ledFolders.length > 0 ? ledFolders : undefined,
               lockedFiles: nextLocked,
               lockedFilesCount: nextLockedCount,
-              lastError: pruned.firstError,
+              lastError: auditFirstError,
             })
             if (nextStatus === 'synced') {
               this.watchSpaceDirectory(space.id, space.slug)
@@ -2440,7 +2538,7 @@ export class KnowledgeSyncEngine {
                 this.spaceCleanGen.delete(space.id)
               }
             }
-            if (ledgerDirty || stateChanged || prevState === undefined || pruned.locked.length > 0 || pruned.failed.length > 0 || lockedFiles.length > 0) {
+            if (ledgerDirty || stateChanged || prevState === undefined || mergedLocked.length > 0 || mergedFailed.length > 0 || lockedFiles.length > 0) {
               await this.writeSpaceLedgerAtomic(space.id, led)
             }
             continue
@@ -2570,17 +2668,37 @@ export class KnowledgeSyncEngine {
 
         // Remove empty deleted folders (and parents emptied by toDelete) before runPool so same-path files can replace them in one sync pass.
         const candidateEmptyDirs = new Set<string>()
+        const addDirAndAncestors = (rawDir: string): void => {
+          let cur = normalizePosixPath(rawDir).replace(/^\/+|\/+$/g, '')
+          while (cur !== '.' && cur !== '' && cur !== '/') {
+            candidateEmptyDirs.add(cur)
+            const next = dirname(cur)
+            cur = next === '.' || next === cur ? '' : normalizePosixPath(next)
+          }
+        }
         if (fetched.kind === 'incremental') {
           for (const removedFolder of normalizeFolderList(fetched.deletedFolders)) {
-            candidateEmptyDirs.add(removedFolder)
+            addDirAndAncestors(removedFolder)
+          }
+        } else if (led !== undefined && led.slug === space.slug) {
+          const activeFolderLower = new Set<string>()
+          for (const folder of manifestFolders) {
+            const parts = folder.split('/')
+            for (let i = 0; i < parts.length; i += 1) {
+              activeFolderLower.add(parts.slice(0, i + 1).join('/').toLowerCase())
+            }
+          }
+          for (const prevFolder of normalizeFolderList(led.folders)) {
+            if (!activeFolderLower.has(prevFolder.toLowerCase())) {
+              addDirAndAncestors(prevFolder)
+            }
           }
         }
         for (const oldPath of toDelete) {
           if (desiredPaths.has(oldPath)) continue
-          let parent = dirname(oldPath)
-          while (parent !== '.' && parent !== '' && parent !== '/') {
-            candidateEmptyDirs.add(normalizePosixPath(parent))
-            parent = dirname(parent)
+          const parent = dirname(oldPath)
+          if (parent !== '.' && parent !== '' && parent !== '/') {
+            addDirAndAncestors(parent)
           }
         }
         const sortedEmptyDirCandidates = [...candidateEmptyDirs].sort((a, b) => b.length - a.length)
@@ -2703,17 +2821,18 @@ export class KnowledgeSyncEngine {
         })
         if (authFailed || abort.signal.aborted || this.disposed) break
 
-        this.ensureExplicitFolders(space.slug, manifestFolders)
+        const ensured = this.ensureExplicitFolders(space.slug, manifestFolders)
         const pruned = await this.pruneUntrackedSpaceFiles(space.slug, new Set([...Object.keys(nextFiles), ...nextPendingDeletes]), manifestFolders, abort.signal)
         if (abort.signal.aborted || this.disposed) break
         if (process.platform === 'win32' && pruned.removedFiles > 0) {
           for (const file of Object.values(nextFiles)) reprotectShas.add(file.sha256)
         }
-        const mergedLocked = [...new Set([...lockedFiles, ...pruned.locked])]
-        const mergedFailed = [...new Set([...failedFiles, ...pruned.failed])]
+        const mergedLocked = [...new Set([...lockedFiles, ...ensured.locked, ...pruned.locked])]
+        const mergedFailed = [...new Set([...failedFiles, ...ensured.failed, ...pruned.failed])]
+        if (ensured.firstError !== undefined) firstError ??= ensured.firstError
         if (pruned.firstError !== undefined) firstError ??= pruned.firstError
 
-        const docsClean = lockedFiles.length === 0 && failedFiles.length === 0 && quotaSkippedFiles.length === 0 && nextPendingDeletes.length === 0
+        const docsClean = lockedFiles.length === 0 && failedFiles.length === 0 && ensured.failed.length === 0 && ensured.locked.length === 0 && quotaSkippedFiles.length === 0 && nextPendingDeletes.length === 0
         if (mergedLocked.length > 0 || nextPendingDeletes.length > 0) sawLockedSpace = true
         const postRoot = await lstat(spaceRoot).catch(() => undefined)
         const nextEntry: LedgerSpaceEntry = {
@@ -2755,6 +2874,14 @@ export class KnowledgeSyncEngine {
           lockedFilesCount: mergedLocked.length > 0 ? mergedLocked.length : undefined,
           lastError: firstError,
         })
+        } catch (spaceError) {
+          if (abort.signal.aborted || this.disposed) break
+          this.updateSpaceState(space.id, {
+            status: 'error',
+            lastError: spaceError instanceof Error ? spaceError.message : String(spaceError),
+          })
+          continue
+        }
       }
 
       if (!sawAuthError && this.snapshot.authError !== undefined) {
@@ -3423,12 +3550,14 @@ export class KnowledgeSyncEngine {
     }
   }
 
-  async listSpaceDocuments(spaceId: string, signal?: AbortSignal): Promise<KnowledgeDocumentItem[]> {
+  async listSpaceTree(spaceId: string, signal?: AbortSignal): Promise<KnowledgeSpaceTree> {
     const space = this.snapshot.spaces.find(s => s.id === spaceId)
     if (space === undefined) throw new Error('kb_forbidden')
     try {
       const manifest = await this.fetchManifest(spaceId, signal)
-      return (manifest.documents ?? [])
+      const folders = normalizeFolderList(manifest.folders)
+      this.updateSpaceState(space.id, { folders: folders.length > 0 ? folders : undefined })
+      const documents = (manifest.documents ?? [])
         .map((doc): KnowledgeDocumentItem => ({
           id: doc.id,
           spaceId: space.id,
@@ -3444,14 +3573,15 @@ export class KnowledgeSyncEngine {
           tags: Array.isArray(doc.tags) ? doc.tags : [],
         }))
         .sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0))
+      return { documents, folders }
     } catch (error) {
       if (signal?.aborted) throw error
       if (error instanceof Error && error.name === 'AbortError') throw error
       const status = (error as { status?: number }).status
       if (status === 401 || status === 403) throw error
       const ledSpace = this.readLedgerSync().spaces[spaceId]
-      if (ledSpace !== undefined && Object.keys(ledSpace.files).length > 0) {
-        return Object.values(ledSpace.files)
+      if (ledSpace !== undefined && (Object.keys(ledSpace.files).length > 0 || (ledSpace.folders?.length ?? 0) > 0)) {
+        const documents = Object.values(ledSpace.files)
           .map((file): KnowledgeDocumentItem => ({
             id: file.id,
             spaceId: space.id,
@@ -3467,9 +3597,15 @@ export class KnowledgeSyncEngine {
             tags: [],
           }))
           .sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0))
+        return { documents, folders: normalizeFolderList(ledSpace.folders) }
       }
       throw error
     }
+  }
+
+  async listSpaceDocuments(spaceId: string, signal?: AbortSignal): Promise<KnowledgeDocumentItem[]> {
+    const tree = await this.listSpaceTree(spaceId, signal)
+    return tree.documents
   }
 
   private async resolveDocumentSource(
@@ -3716,7 +3852,10 @@ export class KnowledgeSyncEngine {
         throw new Error(`upload failed (${res.status}): ${text}`)
       }
       const json = await readJsonCapped<{ id: string }>(res, JSON_META_MAX_BYTES, 'upload response')
-      if (!params.asSubmission) void this.syncNow({ forceManifest: true })
+      if (!params.asSubmission) {
+        await this.removeOnDemandSpaceCache(params.spaceId)
+        void this.syncNow({ forceManifest: true })
+      }
       return { ok: true, id: json.id }
     } finally {
       await fh.close().catch(() => undefined)
@@ -3731,6 +3870,7 @@ export class KnowledgeSyncEngine {
     )
     await this.cancelBody(res)
     if (!res.ok) throw new Error(`delete failed (${res.status})`)
+    await this.removeOnDemandSpaceCache(spaceId)
     void this.syncNow({ forceManifest: true })
     return { ok: true }
   }
@@ -3954,23 +4094,50 @@ export class KnowledgeSyncEngine {
     )
     if (!res.ok) throw new Error(await extractErrorMessage(res, 'create folder failed'))
     const data = await readJsonCapped<{ path: string; created: boolean }>(res, JSON_META_MAX_BYTES, 'create folder')
+    await this.removeOnDemandSpaceCache(spaceId)
     await this.syncNow({ forceManifest: true })
     return data
   }
 
-  async renameFolder(spaceId: string, fromPrefix: string, toPrefix: string, signal?: AbortSignal): Promise<{ fromPrefix: string; toPrefix: string; movedDocuments: number }> {
+  private assertAccessibleSpaceId(spaceId: string): void {
+    if (!SAFE_SPACE_ID_RE.test(spaceId) || !this.snapshot.spaces.some(s => s.id === spaceId)) {
+      throw new Error('kb_forbidden')
+    }
+  }
+
+  async renameFolder(
+    spaceId: string,
+    fromPrefix: string,
+    toPrefix: string,
+    targetSpaceId?: string,
+    signal?: AbortSignal,
+  ): Promise<{ fromPrefix: string; toPrefix: string; targetSpaceId?: string; movedDocuments: number }> {
+    this.assertAccessibleSpaceId(spaceId)
+    const cleanFromPrefix = this.normalizeSafeRelPath(fromPrefix)
+    const cleanToPrefix = this.normalizeSafeRelPath(toPrefix)
+    const trimmedTarget = typeof targetSpaceId === 'string' ? targetSpaceId.trim() : ''
+    const cleanTarget = trimmedTarget !== '' && trimmedTarget !== spaceId ? trimmedTarget : undefined
+    if (cleanTarget !== undefined) {
+      this.assertAccessibleSpaceId(cleanTarget)
+    }
     const res = await this.fetchWithAuth(
       `/v1/knowledge/spaces/${encodeURIComponent(spaceId)}/folders/rename`,
       {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ fromPrefix, toPrefix }),
+        body: JSON.stringify({
+          fromPrefix: cleanFromPrefix,
+          toPrefix: cleanToPrefix,
+          ...(cleanTarget !== undefined ? { targetSpaceId: cleanTarget } : {}),
+        }),
       },
       signal,
     )
     if (!res.ok) throw new Error(await extractErrorMessage(res, 'rename folder failed'))
-    const data = await readJsonCapped<{ fromPrefix: string; toPrefix: string; movedDocuments: number }>(res, JSON_META_MAX_BYTES, 'rename folder')
-    await this.syncNow({ forceManifest: true })
+    const data = await readJsonCapped<{ fromPrefix: string; toPrefix: string; targetSpaceId?: string; movedDocuments: number }>(res, JSON_META_MAX_BYTES, 'rename folder')
+    await this.removeOnDemandSpaceCache(spaceId)
+    if (cleanTarget !== undefined) await this.removeOnDemandSpaceCache(cleanTarget)
+    await this.syncNow({ forceManifest: true }).catch(() => undefined)
     return data
   }
 
@@ -3985,24 +4152,39 @@ export class KnowledgeSyncEngine {
     )
     if (!res.ok) throw new Error(await extractErrorMessage(res, 'delete folder failed'))
     const data = await readJsonCapped<{ path: string; deletedDocuments: number; deletedFolders: number }>(res, JSON_META_MAX_BYTES, 'delete folder')
-    await this.syncNow({ forceManifest: true })
+    await this.removeOnDemandSpaceCache(spaceId)
+    await this.syncNow({ forceManifest: true }).catch(() => undefined)
     return data
   }
 
-  async moveDocument(spaceId: string, docId: string, nextRelPath: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
+  async moveDocument(
+    spaceId: string,
+    docId: string,
+    nextRelPath: string,
+    targetSpaceId?: string,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean }> {
+    this.assertAccessibleSpaceId(spaceId)
     const cleanRelPath = this.normalizeSafeRelPath(nextRelPath)
+    const trimmedTarget = typeof targetSpaceId === 'string' ? targetSpaceId.trim() : ''
+    const cleanTarget = trimmedTarget !== '' && trimmedTarget !== spaceId ? trimmedTarget : undefined
+    if (cleanTarget !== undefined) {
+      this.assertAccessibleSpaceId(cleanTarget)
+    }
     const res = await this.fetchWithAuth(
       `/v1/knowledge/spaces/${encodeURIComponent(spaceId)}/documents/${encodeURIComponent(docId)}`,
       {
         method: 'PATCH',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ relPath: cleanRelPath }),
+        body: JSON.stringify({ relPath: cleanRelPath, ...(cleanTarget !== undefined ? { targetSpaceId: cleanTarget } : {}) }),
       },
       signal,
     )
     if (!res.ok) throw new Error(await extractErrorMessage(res, 'move document failed'))
     await this.cancelBody(res)
-    await this.syncNow({ forceManifest: true })
+    await this.removeOnDemandSpaceCache(spaceId)
+    if (cleanTarget !== undefined) await this.removeOnDemandSpaceCache(cleanTarget)
+    await this.syncNow({ forceManifest: true }).catch(() => undefined)
     return { ok: true }
   }
 

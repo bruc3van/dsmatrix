@@ -86,7 +86,7 @@ describe('protocol contract', () => {
     assert.equal(PROTOCOL_HEADER, 'x-dsmatrix-protocol')
     assert.equal(validateDesiredState({ ...base, schema: 'dsh-desktop-pro/desired-state' }).ok, false, 'legacy desired-state schema must be rejected')
     assert.equal(validateEnrollment({ ...enrollment, schema: 'dsh-desktop-pro/enrollment' }).ok, false, 'legacy enrollment schema must be rejected')
-    assert.equal(PROTOCOL_VERSION, 18)
+    assert.equal(PROTOCOL_VERSION, 19)
     const v15PrefsDoc = validateDesiredState({
       ...base,
       preferences: {
@@ -278,7 +278,7 @@ describe('protocol contract', () => {
     assert.equal(arMerged.agentRuntime.packages['mac-arm64'].sha256, '2'.repeat(64))
     assert.equal(validateProfileSpec(arMerged).ok, true)
 
-    assert.equal(PROTOCOL_VERSION, 18)
+    assert.equal(PROTOCOL_VERSION, 19)
     const v15PrefsDoc = validateDesiredState({
       ...base,
       preferences: {
@@ -635,7 +635,7 @@ describe('protocol contract', () => {
   })
 
   test('Phase 3 Protocol v16: CuaPolicy.mode, schedule policy, monotonic mergeProfiles, and Phase 3 API paths', () => {
-    assert.equal(PROTOCOL_VERSION, 18)
+    assert.equal(PROTOCOL_VERSION, 19)
     assert.equal(API.knowledgeOrgPicker, '/v1/knowledge/org-picker')
     assert.equal(API.computerNodes, '/v1/computer-nodes')
     assert.equal(API.runs, '/v1/runs')
@@ -797,7 +797,7 @@ describe('protocol contract', () => {
   })
 
   test('Protocol v18: ProfileSpec.workspace three-state merge, static conflicts, DesiredState.workspace, and v18 API paths', () => {
-    assert.equal(PROTOCOL_VERSION, 18)
+    assert.equal(PROTOCOL_VERSION, 19)
     assert.equal(API.workspace, '/v1/workspace')
     assert.equal(API.workspaceEscalate, '/v1/workspace/escalate')
     assert.equal(API.workspaceEscalateAck, '/v1/workspace/escalate-ack')

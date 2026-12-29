@@ -363,6 +363,9 @@ function contentSummary(spec: ProfileSpec): HTMLElement {
   if (spec.cua?.mode === 'disabled' || spec.cua?.disabled === true) parts.push(badge(t('桌面操控：禁止'), 'warn plain'))
   else if (spec.cua?.mode === 'approval-required') parts.push(badge(t('桌面操控：需审批'), 'plain'))
   if (spec.schedule?.personalEnabled === false) parts.push(badge(t('个人定时任务：禁止'), 'warn plain'))
+  if (spec.workspace?.cloudExecutionEnabled === false) parts.push(badge(t('云端执行：禁止'), 'warn plain'))
+  else if (spec.workspace?.browserPoolMode === 'enabled') parts.push(badge(t('云端隔离浏览器'), 'plain'))
+  if (spec.im?.personalDmMode === 'enabled' || spec.im?.personalWeixinMode === 'enabled') parts.push(badge(t('IM 个人调度'), 'plain'))
   if (spec.tools?.deny?.length) parts.push(badge(tf('禁用 {n} 个工具', { n: spec.tools.deny.length }), 'warn plain'))
   return parts.length === 0 ? h('span', { class: 'faint' }, t('空')) : h('div', { class: 'title-line' }, parts)
 }
@@ -893,12 +896,14 @@ export async function renderDetail(ctx: ProfilePageContext, id: string, tab = 'c
     cua: draft.spec.cua ?? null,
     sch: draft.spec.schedule ?? null,
     ws: draft.spec.workspace ?? null,
+    im: draft.spec.im ?? null,
   }) !== stableJson({
     t: saved.tools ?? null,
     sp: saved.securityProfile ?? null,
     cua: saved.cua ?? null,
     sch: saved.schedule ?? null,
     ws: saved.workspace ?? null,
+    im: saved.im ?? null,
   })
   const extensionsDirty = () => stableJson({ p: draft.spec.plugins ?? null, s: draft.spec.skills ?? null, sl: draft.spec.skillLibrary ?? null, m: draft.spec.mcp ?? null, ml: draft.spec.mcpLibrary ?? null, kl: draft.spec.knowledgeLibrary ?? null })
     !== stableJson({ p: saved.plugins ?? null, s: saved.skills ?? null, sl: saved.skillLibrary ?? null, m: saved.mcp ?? null, ml: saved.mcpLibrary ?? null, kl: saved.knowledgeLibrary ?? null })
@@ -1021,7 +1026,7 @@ export async function renderDetail(ctx: ProfilePageContext, id: string, tab = 'c
 
   let body: Child
   if (normalizedTab === 'assign') body = assignTab(ctx, profile, mine, departments, users, serviceAccountIds, devices, reach)
-  else if (normalizedTab === 'tools') body = toolsTab(draft, changed, editable)
+  else if (normalizedTab === 'tools') body = toolsTab(draft, changed, editable, ctx.me.features)
   else if (normalizedTab === 'extensions') {
     const [librarySkills, libraryMcps, marketData, libraryKbSpaces] = await Promise.all([
       api<LibrarySkillSummary[]>('GET', '/admin/api/skills', undefined, reqOpts).catch(() => [] as LibrarySkillSummary[]),
@@ -1274,9 +1279,18 @@ function modelsTab(
   return host
 }
 
-function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): HTMLDivElement {
+function toolsTab(
+  draft: ProfileDraft,
+  changed: () => void,
+  writable: boolean,
+  features?: ConsoleMe['features'],
+): HTMLDivElement {
   const spec = draft.spec
   const host = h('div')
+  let fineToolsOpen = Boolean(spec.tools?.message)
+  let wsAdvancedOpen = Boolean(
+    spec.workspace?.defaultKind !== undefined || spec.workspace?.vdIdleDemoteMinutes !== undefined,
+  )
   const redraw = (focusSelector?: string) => {
     changed()
     host.replaceChildren(content())
@@ -1288,9 +1302,65 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
     const denyCaps = spec.tools?.denyCapabilities ?? []
     const terminalDisabled = denyCaps.includes('terminal')
       || Boolean(spec.tools?.deny?.includes('bash') && spec.tools.deny.includes('pwsh'))
+    const individualDenyCount = spec.tools?.deny?.length ?? 0
+    const fineToolsSummary = individualDenyCount > 0 || Boolean(spec.tools?.message)
+      ? tf('精细工具控制与拦截提示（已单独禁用 {n} 项）', { n: individualDenyCount })
+      : t('精细工具控制与拦截提示（高级）')
+    const fineToolsDetails = h('details', {
+      class: 'schedule-advanced',
+      ...(fineToolsOpen ? { open: '' } : {}),
+      ontoggle: (ev: Event) => {
+        fineToolsOpen = (ev.currentTarget as HTMLDetailsElement).open
+      },
+    },
+    h('summary', { class: 'schedule-advanced-summary' }, fineToolsSummary),
+    h('div', { class: 'schedule-advanced-body' },
+      ...TOOL_GROUPS.map(group => h('div', {}, h('div', { class: 'section-title' }, group.title), h('div', { class: 'checks' }, group.tools.map(tool => {
+        const on = tool.id.every(name => Boolean(spec.tools?.deny?.includes(name)))
+        return h('label', { class: 'check' + (on ? ' on' : '') },
+          h('input', { type: 'checkbox', checked: on, disabled: !writable, onchange: (event: Event) => {
+            const target = event.target as HTMLInputElement
+            spec.tools ??= {}
+            const deny = new Set<string>(spec.tools.deny ?? [])
+            for (const name of tool.id) {
+              if (target.checked) deny.add(name)
+              else deny.delete(name)
+            }
+            spec.tools.deny = [...deny]
+            if (spec.tools.deny.length === 0) delete spec.tools.deny
+            if (!spec.tools.deny && !spec.tools.denyCapabilities && !spec.tools.denyMcp && !spec.tools.message) delete spec.tools
+            redraw()
+          } }),
+          h('div', {}, h('div', { class: 'check-title' }, tf('禁用{space}{label}', { space: /^[A-Za-z]/.test(tool.label) ? ' ' : '', label: tool.label })), h('div', { class: 'check-desc' }, tool.desc)))
+      })))),
+      h('div', { class: 'field' }, h('div', { class: 'label' }, t('其他禁用的工具')),
+        chips((spec.tools?.deny ?? []).filter(name => !KNOWN_TOOLS.has(name)), (name) => {
+          if (!spec.tools?.deny) return
+          spec.tools.deny = spec.tools.deny.filter(item => item !== name)
+          if (spec.tools.deny.length === 0) delete spec.tools.deny
+          if (!spec.tools.deny && !spec.tools.denyCapabilities && !spec.tools.denyMcp && !spec.tools.message) delete spec.tools
+          redraw()
+        }, writable),
+        addRow(t('输入工具名，例如 job_kill 或 mcp__srv__tool'), (name) => { spec.tools ??= {}; spec.tools.deny = [...new Set([...(spec.tools.deny ?? []), name])]; redraw() }, writable,
+          value => (/^[A-Za-z0-9_-]{1,128}$/.test(value) ? undefined : t('工具名仅支持字母、数字、下划线和连字符')))),
+      field(t('拦截提示'), h('input', { value: spec.tools?.message ?? '', disabled: !writable, placeholder: t('该工具已被管理员禁用。'), oninput: (event: Event) => {
+        const target = event.target as HTMLInputElement
+        spec.tools ??= {}
+        if (target.value === '') delete spec.tools.message; else spec.tools.message = target.value
+        if (!spec.tools.deny && !spec.tools.denyCapabilities && !spec.tools.denyMcp && !spec.tools.message) delete spec.tools
+        changed()
+      } }), t('工具被拦截时返回给模型的提示，模型会据此向员工说明原因'))))
+
+    const cuaDisabledByCap = denyCaps.includes('desktop-automation')
+    let activeCuaMode: 'disabled' | 'approval-required' | 'enabled' = 'enabled'
+    if (cuaDisabledByCap || spec.cua?.disabled === true || spec.cua?.mode === 'disabled') activeCuaMode = 'disabled'
+    else if (spec.cua?.mode === 'approval-required') activeCuaMode = 'approval-required'
+
+    const cloudDisabled = spec.workspace?.cloudExecutionEnabled === false
+
     return panel({
       title: t('工具权限与安全档位'),
-      description: t('按能力域或单工具配置禁用规则，多场景包叠加时取纯并集与最严安全档位'),
+      description: t('按能力域或安全档位快速配置，多场景包叠加时取更严格的规则'),
       body: [
         writable && h('div', { class: 'field' },
           h('div', { class: 'label' }, t('快捷模板填充')),
@@ -1302,6 +1372,11 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
               else delete spec.tools.denyCapabilities
               if (preset.deny.length > 0) spec.tools.deny = [...preset.deny]
               else delete spec.tools.deny
+              if (preset.denyCapabilities.includes('desktop-automation')) {
+                spec.cua = { disabled: true, mode: 'disabled' }
+              } else if (spec.cua?.disabled === true || spec.cua?.mode === 'disabled') {
+                delete spec.cua
+              }
               if (!spec.tools.deny && !spec.tools.denyCapabilities && !spec.tools.denyMcp && !spec.tools.message) delete spec.tools
               redraw()
             },
@@ -1332,6 +1407,10 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
               const set = new Set<ProtocolToolCapability>(spec.tools.denyCapabilities ?? [])
               if (target.checked) set.add(cap.id)
               else set.delete(cap.id)
+              if (cap.id === 'desktop-automation') {
+                if (target.checked) spec.cua = { disabled: true, mode: 'disabled' }
+                else if (spec.cua?.disabled === true || spec.cua?.mode === 'disabled') delete spec.cua
+              }
               if (set.size > 0) spec.tools.denyCapabilities = [...set]
               else delete spec.tools.denyCapabilities
               if (!spec.tools.deny && !spec.tools.denyCapabilities && !spec.tools.denyMcp && !spec.tools.message) delete spec.tools
@@ -1339,43 +1418,10 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
             } }),
             h('div', {}, h('div', { class: 'check-title' }, tf('禁用 {label}', { label: cap.label })), h('div', { class: 'check-desc' }, cap.desc)))
         })),
-        ...TOOL_GROUPS.map(group => h('div', {}, h('div', { class: 'section-title' }, group.title), h('div', { class: 'checks' }, group.tools.map(tool => {
-          const on = tool.id.every(name => Boolean(spec.tools?.deny?.includes(name)))
-          return h('label', { class: 'check' + (on ? ' on' : '') },
-            h('input', { type: 'checkbox', checked: on, disabled: !writable, onchange: (event: Event) => {
-              const target = event.target as HTMLInputElement
-              spec.tools ??= {}
-              const deny = new Set<string>(spec.tools.deny ?? [])
-              for (const name of tool.id) {
-                if (target.checked) deny.add(name)
-                else deny.delete(name)
-              }
-              spec.tools.deny = [...deny]
-              if (spec.tools.deny.length === 0) delete spec.tools.deny
-              redraw()
-            } }),
-            h('div', {}, h('div', { class: 'check-title' }, tf('禁用{space}{label}', { space: /^[A-Za-z]/.test(tool.label) ? ' ' : '', label: tool.label })), h('div', { class: 'check-desc' }, tool.desc)))
-        })))),
-        h('div', { class: 'field' }, h('div', { class: 'label' }, t('其他禁用的工具')),
-          chips((spec.tools?.deny ?? []).filter(name => !KNOWN_TOOLS.has(name)), (name) => {
-            if (!spec.tools?.deny) return
-            spec.tools.deny = spec.tools.deny.filter(item => item !== name)
-            redraw()
-          }, writable),
-          addRow(t('输入工具名，例如 job_kill 或 mcp__srv__tool'), (name) => { spec.tools ??= {}; spec.tools.deny = [...new Set([...(spec.tools.deny ?? []), name])]; redraw() }, writable,
-            value => (/^[A-Za-z0-9_-]{1,128}$/.test(value) ? undefined : t('工具名仅支持字母、数字、下划线和连字符')))),
-        field(t('拦截提示'), h('input', { value: spec.tools?.message ?? '', disabled: !writable, placeholder: t('该工具已被管理员禁用。'), oninput: (event: Event) => {
-          const target = event.target as HTMLInputElement
-          spec.tools ??= {}
-          if (target.value === '') delete spec.tools.message; else spec.tools.message = target.value
-          changed()
-        } }), t('工具被拦截时返回给模型的提示，模型会据此向员工说明原因')),
+        fineToolsDetails,
         field(
           t('桌面操控策略'),
           (() => {
-            let activeCuaMode: 'disabled' | 'approval-required' | 'enabled' = 'enabled'
-            if (spec.cua?.disabled === true || spec.cua?.mode === 'disabled') activeCuaMode = 'disabled'
-            else if (spec.cua?.mode === 'approval-required') activeCuaMode = 'approval-required'
             const seg = segmentedControl(
               [
                 { id: 'disabled', label: t('禁止'), disabled: !writable },
@@ -1389,10 +1435,19 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
                   if (!writable) return
                   if (val === 'disabled') {
                     spec.cua = { disabled: true, mode: 'disabled' }
-                  } else if (val === 'approval-required') {
-                    spec.cua = { mode: 'approval-required' }
+                    spec.tools ??= {}
+                    const nextCaps = new Set<ProtocolToolCapability>(spec.tools.denyCapabilities ?? [])
+                    nextCaps.add('desktop-automation')
+                    spec.tools.denyCapabilities = [...nextCaps]
                   } else {
-                    delete spec.cua
+                    if (spec.tools?.denyCapabilities?.includes('desktop-automation')) {
+                      const nextCaps = spec.tools.denyCapabilities.filter(c => c !== 'desktop-automation')
+                      if (nextCaps.length > 0) spec.tools.denyCapabilities = nextCaps
+                      else delete spec.tools.denyCapabilities
+                      if (!spec.tools.deny && !spec.tools.denyCapabilities && !spec.tools.denyMcp && !spec.tools.message) delete spec.tools
+                    }
+                    if (val === 'approval-required') spec.cua = { mode: 'approval-required' }
+                    else delete spec.cua
                   }
                   redraw('[data-cua-segmented] [aria-checked="true"], [data-cua-segmented] [aria-pressed="true"]')
                 },
@@ -1401,7 +1456,7 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
             seg.setAttribute('data-cua-segmented', '')
             return seg
           })(),
-          t('多场景包合并时以更严格的配置为准：禁止 > 需审批 > 允许'),
+          t('与上方「操控电脑屏幕」能力域自动同步；多场景包合并时以更严格为准（禁止 > 需审批 > 允许）'),
         ),
         field(
           t('个人定时任务'),
@@ -1431,9 +1486,13 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
             }
           }
           const ws = spec.workspace
-          const cloudDisabled = ws?.cloudExecutionEnabled === false
           const vdDisabled = ws?.allowedKinds !== undefined && !ws.allowedKinds.includes('virtual_desktop')
-          const vdAllowed = !vdDisabled
+          const vdAllowed = !cloudDisabled && !vdDisabled
+          const activeAccessMode: 'allowed' | 'web_only' | 'disabled' = cloudDisabled
+            ? 'disabled'
+            : vdDisabled
+              ? 'web_only'
+              : 'allowed'
           const activeDefaultKind: 'unset' | 'web' | 'virtual_desktop' = ws?.defaultKind === 'virtual_desktop' && vdAllowed
             ? 'virtual_desktop'
             : ws?.defaultKind === 'web'
@@ -1450,44 +1509,41 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
               ? 'disabled'
               : 'unset'
 
-          const cloudCard = checkboxCard({
-            checked: cloudDisabled,
-            disabled: !writable,
-            title: t('禁用云端工作区与云端执行'),
-            description: t('勾选后禁止该成员访问云端工作区、桌面转交云端执行及 IM 云端派单'),
-            onchange: (checked) => {
-              spec.workspace ??= {}
-              if (checked) spec.workspace.cloudExecutionEnabled = false
-              else delete spec.workspace.cloudExecutionEnabled
-              cleanupWorkspace()
-              redraw('[data-ws-cloud-disabled] input[type="checkbox"]')
+          const accessSeg = segmentedControl(
+            [
+              { id: 'allowed', label: t('允许使用（默认）'), disabled: !writable },
+              { id: 'web_only', label: t('仅限 Web（禁用虚拟桌面）'), disabled: !writable },
+              { id: 'disabled', label: t('禁止云端执行'), disabled: !writable },
+            ],
+            activeAccessMode,
+            {
+              ariaLabel: t('云端工作区访问'),
+              onchange: (val) => {
+                if (!writable) return
+                if (val === 'disabled') {
+                  spec.workspace = { cloudExecutionEnabled: false }
+                } else if (val === 'web_only') {
+                  spec.workspace ??= {}
+                  delete spec.workspace.cloudExecutionEnabled
+                  spec.workspace.allowedKinds = ['web']
+                  if (spec.workspace.defaultKind === 'virtual_desktop') delete spec.workspace.defaultKind
+                  if (spec.workspace.autoEscalateMode === 'enabled') delete spec.workspace.autoEscalateMode
+                  delete spec.workspace.vdIdleDemoteMinutes
+                } else {
+                  spec.workspace ??= {}
+                  delete spec.workspace.cloudExecutionEnabled
+                  delete spec.workspace.allowedKinds
+                }
+                cleanupWorkspace()
+                redraw('[data-ws-access-mode] [aria-checked="true"], [data-ws-access-mode] [aria-pressed="true"]')
+              },
             },
-          })
-          cloudCard.setAttribute('data-ws-cloud-disabled', '')
-
-          const vdCard = checkboxCard({
-            checked: vdDisabled,
-            disabled: !writable,
-            title: t('禁用云端虚拟桌面'),
-            description: t('勾选后仅允许使用 Web 工作区，且无法设为默认虚拟桌面或自动升级'),
-            onchange: (checked) => {
-              spec.workspace ??= {}
-              if (checked) {
-                spec.workspace.allowedKinds = ['web']
-                if (spec.workspace.defaultKind === 'virtual_desktop') delete spec.workspace.defaultKind
-                if (spec.workspace.autoEscalateMode === 'enabled') delete spec.workspace.autoEscalateMode
-              } else {
-                delete spec.workspace.allowedKinds
-              }
-              cleanupWorkspace()
-              redraw('[data-ws-disable-vd] input[type="checkbox"]')
-            },
-          })
-          vdCard.setAttribute('data-ws-disable-vd', '')
+          )
+          accessSeg.setAttribute('data-ws-access-mode', '')
 
           const defaultKindSeg = segmentedControl(
             [
-              { id: 'unset', label: t('继承默认'), disabled: !writable },
+              { id: 'unset', label: t('默认（Web 工作区）'), disabled: !writable },
               { id: 'web', label: t('Web 工作区'), disabled: !writable },
               { id: 'virtual_desktop', label: t('云端虚拟桌面'), disabled: !writable || !vdAllowed },
             ],
@@ -1509,7 +1565,7 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
 
           const autoEscalateSeg = segmentedControl(
             [
-              { id: 'unset', label: t('继承默认'), disabled: !writable },
+              { id: 'unset', label: t('默认（关闭）'), disabled: !writable },
               { id: 'enabled', label: t('允许'), disabled: !writable || !vdAllowed },
               { id: 'disabled', label: t('禁止'), disabled: !writable },
             ],
@@ -1531,7 +1587,7 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
 
           const browserPoolSeg = segmentedControl(
             [
-              { id: 'unset', label: t('继承默认'), disabled: !writable },
+              { id: 'unset', label: t('默认（关闭）'), disabled: !writable },
               { id: 'enabled', label: t('允许'), disabled: !writable },
               { id: 'disabled', label: t('禁止'), disabled: !writable },
             ],
@@ -1583,14 +1639,52 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
               changed()
             },
           })
+          if (
+            ws?.vdIdleDemoteMinutes !== undefined
+            && (!Number.isInteger(ws.vdIdleDemoteMinutes) || ws.vdIdleDemoteMinutes < 5 || ws.vdIdleDemoteMinutes > 1440)
+          ) {
+            setFieldError(demoteInput, demoteError, t('请输入 5–1440 之间的整数'))
+          }
+
+          const wsAdvSummary = ws?.defaultKind === 'virtual_desktop' || ws?.vdIdleDemoteMinutes !== undefined
+            ? tf('云端工作区高级参数（默认：{kind} · {min} 分钟切回）', {
+                kind: ws?.defaultKind === 'virtual_desktop' ? t('云端虚拟桌面') : t('Web 工作区'),
+                min: ws?.vdIdleDemoteMinutes ?? 15,
+              })
+            : t('云端工作区高级参数（默认：Web 工作区 · 15 分钟自动切回）')
+
+          const wsAdvancedDetails = h('details', {
+            class: 'schedule-advanced',
+            ...(wsAdvancedOpen ? { open: '' } : {}),
+            ontoggle: (ev: Event) => {
+              wsAdvancedOpen = (ev.currentTarget as HTMLDetailsElement).open
+            },
+          },
+          h('summary', { class: 'schedule-advanced-summary' }, wsAdvSummary),
+          h('div', { class: 'schedule-advanced-body' },
+            field(t('默认工作区类型'), defaultKindSeg, t('首次自动创建云端工作区时使用的初始类型')),
+            vdAllowed
+              ? field(t('虚拟桌面闲置自动切回时长（分钟）'), h('div', {}, demoteInput, demoteError), t('范围 5–1440 分钟；多场景包合并取最小值，管理员锁定工作区类型时不受影响'))
+              : null))
+
+          const unconfiguredModules: string[] = []
+          if (features?.orchestrator === false) unconfiguredModules.push(t('云端工作区编排服务'))
+          else if (features?.virtualDesktop === false) unconfiguredModules.push(t('云端虚拟桌面镜像'))
+          if (features?.browserPool === false) unconfiguredModules.push(t('云端隔离浏览器服务'))
 
           return h('div', {},
             h('div', { class: 'section-title' }, t('云端工作区与浏览器')),
-            field(t('云端工作区访问'), h('div', { class: 'checks two' }, cloudCard, vdCard)),
-            field(t('默认工作区类型'), defaultKindSeg, t('首次自动创建云端工作区时使用的初始类型')),
-            field(t('自动升级至云端虚拟桌面'), autoEscalateSeg, t('多场景包合并时，任一场景包设为禁止即以禁止为准')),
-            field(t('云端隔离浏览器'), browserPoolSeg, t('为 Web 工作区与后台执行节点提供不保留登录态的隔离浏览器')),
-            field(t('虚拟桌面闲置自动切回时长（分钟）'), h('div', {}, demoteInput, demoteError), t('范围 5–1440 分钟；多场景包合并取最小值，管理员锁定工作区类型时不受影响')))
+            unconfiguredModules.length > 0
+              ? callout('info', tf('服务端尚未启用以下扩展模块：{list}。当前保存的策略将在对应模块启用后自动生效。', { list: unconfiguredModules.join('、') }))
+              : null,
+            field(t('云端工作区访问'), accessSeg, t('禁止云端执行将同时关闭云端工作区访问、桌面转交云端执行及 IM 个人云端派单')),
+            !cloudDisabled && vdAllowed
+              ? field(t('自动升级至云端虚拟桌面'), autoEscalateSeg, t('任务需要图形界面时自动从 Web 工作区升档；多场景包合并时禁止优先'))
+              : null,
+            !cloudDisabled
+              ? field(t('云端隔离浏览器'), browserPoolSeg, t('为 Web 工作区与后台执行节点提供无状态的隔离浏览器'))
+              : null,
+            !cloudDisabled ? wsAdvancedDetails : null)
         })(),
         (() => {
           const cleanupIm = (): void => {
@@ -1617,7 +1711,7 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
 
           const dmSeg = segmentedControl(
             [
-              { id: 'unset', label: t('继承默认'), disabled: !writable },
+              { id: 'unset', label: t('默认（关闭）'), disabled: !writable },
               { id: 'enabled', label: t('允许'), disabled: !writable },
               { id: 'disabled', label: t('禁止'), disabled: !writable },
             ],
@@ -1638,7 +1732,7 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
 
           const weixinSeg = segmentedControl(
             [
-              { id: 'unset', label: t('继承默认'), disabled: !writable },
+              { id: 'unset', label: t('默认（关闭）'), disabled: !writable },
               { id: 'enabled', label: t('允许'), disabled: !writable },
               { id: 'disabled', label: t('禁止'), disabled: !writable },
             ],
@@ -1659,7 +1753,7 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
 
           const replySeg = segmentedControl(
             [
-              { id: 'unset', label: t('继承默认'), disabled: !writable },
+              { id: 'unset', label: t('默认（脱敏摘要）'), disabled: !writable },
               { id: 'summary', label: t('脱敏正文摘要'), disabled: !writable },
               { id: 'status_only', label: t('仅状态与链接'), disabled: !writable },
             ],
@@ -1680,8 +1774,14 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
 
           return h('div', {},
             h('div', { class: 'section-title' }, t('IM 会话调度')),
+            cloudDisabled
+              ? callout('warn', t('当前场景包已禁止云端执行；个人 IM 私聊调度与个人微信扫码接入须先允许云端工作区方可生效。'))
+              : null,
+            features?.imGateway === false
+              ? callout('info', t('服务端尚未启用独立 IM 长连接网关服务，个人微信扫码接入暂未激活。'))
+              : null,
             field(t('个人 IM 私聊调度'), dmSeg, t('允许成员通过企业机器人私聊发起云端任务并接收审批通知；多场景包合并时禁止优先')),
-            field(t('个人微信扫码接入'), weixinSeg, t('允许成员在工作台扫码绑定个人微信；需服务端启用 IM 网关与云端执行权限，多场景包合并时禁止优先')),
+            field(t('个人微信扫码接入'), weixinSeg, t('允许成员在工作台扫码绑定个人微信；多场景包合并时禁止优先')),
             field(t('IM 回传内容模式'), replySeg, t('控制任务结果回传 IM 时是否附带脱敏后的正文摘要；多场景包合并时「仅状态与链接」优先')))
         })(),
       ],
@@ -2503,33 +2603,36 @@ function advancedTab(
     }
     void refreshHosted()
 
+    const pythonRuntimeSelect = select(
+      [
+        ['', t('跟随默认（自动：本机优先，缺少时使用内置运行时）')],
+        ['local-first', t('自动（优先使用本机 Python 3.10+，缺少时自动使用内置运行时）')],
+        ['bundled', t('强制使用内置运行时（环境一致，不回退本机 Python）')],
+      ],
+      ar.python ?? '',
+      (value) => {
+        if (value === '') {
+          if (draft.spec.agentRuntime) {
+            delete draft.spec.agentRuntime.python
+            if (Object.keys(draft.spec.agentRuntime).length === 0) delete draft.spec.agentRuntime
+          }
+        } else if (isAgentRuntimePythonMode(value)) {
+          draft.spec.agentRuntime ??= {}
+          draft.spec.agentRuntime.python = value
+        }
+        changed()
+      },
+      t('Python 运行时策略'),
+    )
+    pythonRuntimeSelect.disabled = !writable
+
     return panel({
       title: t('运行环境'),
       description: t('控制员工电脑运行 Python 脚本和处理 Word、Excel、PPT、PDF 办公文档时的环境来源；默认优先使用本机 Python 3.10+，未安装时自动使用内置环境'),
       body: [
         field(
           t('Python 运行时策略'),
-          select(
-            [
-              ['', t('跟随默认（自动：本机优先，缺少时使用内置运行时）')],
-              ['local-first', t('自动（优先使用本机 Python 3.10+，缺少时自动使用内置运行时）')],
-              ['bundled', t('强制使用内置运行时（环境一致，不回退本机 Python）')],
-            ],
-            ar.python ?? '',
-            (value) => {
-              if (value === '') {
-                if (draft.spec.agentRuntime) {
-                  delete draft.spec.agentRuntime.python
-                  if (Object.keys(draft.spec.agentRuntime).length === 0) delete draft.spec.agentRuntime
-                }
-              } else if (isAgentRuntimePythonMode(value)) {
-                draft.spec.agentRuntime ??= {}
-                draft.spec.agentRuntime.python = value
-              }
-              changed()
-            },
-            t('Python 运行时策略'),
-          ),
+          pythonRuntimeSelect,
           t('若场景包同时禁用了 bash / pwsh 等命令行工具，Python 脚本将无法执行'),
         ),
         pkgField('win-x64', 'Windows x64'),

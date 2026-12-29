@@ -875,30 +875,118 @@ function openQuotaDialog(quota: KbQuotaInfo, onSaved: () => void): void {
   })
 }
 
+const CONSOLE_SINGLE_SEGMENT_INVALID_RE = /[<>:"|?*\\/]/
+
+function hasConsoleControlChar(input: string): boolean {
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
+}
+
+const CONSOLE_WINDOWS_RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\s*(?:\..*)?)?$/i
+
+function validateConsoleSingleSegmentName(raw: string): 'empty' | 'invalid' | null {
+  const trimmed = raw.trim()
+  if (trimmed === '') return 'empty'
+  if (
+    trimmed === '.'
+    || trimmed === '..'
+    || trimmed.endsWith('.')
+    || CONSOLE_SINGLE_SEGMENT_INVALID_RE.test(trimmed)
+    || CONSOLE_WINDOWS_RESERVED_RE.test(trimmed)
+    || hasConsoleControlChar(trimmed)
+    || new TextEncoder().encode(trimmed).length > 255
+  ) {
+    return 'invalid'
+  }
+  return null
+}
+
+function validateConsoleMultiSegmentFolderPath(raw: string, basePrefix: string): { ok: true; fullPath: string } | { ok: false; reason: 'empty' | 'invalid' } {
+  const trimmed = raw.trim()
+  if (trimmed === '') return { ok: false, reason: 'empty' }
+  if (trimmed.includes('\\')) return { ok: false, reason: 'invalid' }
+  const stripped = trimmed.replace(/^\/+|\/+$/g, '')
+  if (stripped === '') return { ok: false, reason: 'empty' }
+  const segments = stripped.split('/')
+  for (const seg of segments) {
+    if (seg.trim() !== seg || validateConsoleSingleSegmentName(seg) !== null) {
+      return { ok: false, reason: 'invalid' }
+    }
+  }
+  const cleanRelative = segments.join('/')
+  const fullPath = basePrefix === '' ? cleanRelative : basePrefix + '/' + cleanRelative
+  if (fullPath.length > 240) return { ok: false, reason: 'invalid' }
+  return { ok: true, fullPath }
+}
+
+function singleSegmentNameErrorText(err: 'empty' | 'invalid'): string {
+  return err === 'empty'
+    ? t('名称不能为空')
+    : t('名称不能包含 /、\\、特殊控制字符、系统保留名或以句点结尾')
+}
+
+function parentDirOfPath(relPath: string): string {
+  const clean = normalizeFolderPath(relPath)
+  const idx = clean.lastIndexOf('/')
+  return idx >= 0 ? clean.slice(0, idx) : ''
+}
+
 function openFolderRenameDialog(space: KbSpaceDetail, prefix: string, onDone: () => void): void {
+  const cleanPrefix = normalizeFolderPath(prefix)
+  const parentPath = parentDirOfPath(cleanPrefix)
+  const currentName = cleanPrefix.split('/').at(-1) ?? cleanPrefix
+  const input = h('input', { value: currentName, 'data-modal-autofocus': true })
   void openDialog<boolean>({
     title: t('重命名文件夹'),
     compact: true,
+    isDirty: () => input.value.trim() !== currentName,
     build: (close) => {
-      const input = h('input', { class: 'mono', value: prefix })
+      const nameErr = h('div', { class: 'error', role: 'alert' })
+      const saveBtn = button(t('保存'), {
+        kind: 'primary',
+        disabled: true,
+        onclick: (event: MouseEvent) => {
+          const btn = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null
+          void busy(btn, async () => {
+            const err = validateConsoleSingleSegmentName(input.value)
+            if (err !== null) {
+              setFieldError(input, nameErr, singleSegmentNameErrorText(err))
+              return
+            }
+            const nextName = input.value.trim()
+            if (nextName === currentName) return
+            const toPrefix = parentPath === '' ? nextName : parentPath + '/' + nextName
+            await api('POST', '/admin/api/kb/spaces/' + encodeURIComponent(space.id) + '/folders/rename', { fromPrefix: cleanPrefix, toPrefix }, { timeoutMs: 120_000 })
+            toast(t('已重命名文件夹'))
+            close(true)
+            onDone()
+          })
+        },
+      })
+      const syncState = () => {
+        const trimmed = input.value.trim()
+        const err = validateConsoleSingleSegmentName(input.value)
+        if (err === 'invalid') {
+          setFieldError(input, nameErr, singleSegmentNameErrorText('invalid'))
+        } else {
+          setFieldError(input, nameErr, '')
+        }
+        saveBtn.disabled = err !== null || trimmed === currentName
+      }
+      input.addEventListener('input', syncState)
       return {
-        body: [field(t('目标目录前缀'), input, t('目录下的文档、目录授权和场景包引用会一起更新'))],
+        body: [
+          h('div', { class: 'kb-move-readonly' },
+            h('span', { class: 'kb-move-label' }, t('所在目录')),
+            h('span', { class: 'mono' }, parentPath === '' ? t('根目录') : parentPath)),
+          field(t('文件夹名称'), input, t('目录下的文档、目录授权和场景包引用会一起更新'), nameErr),
+        ],
         actions: [
           button(t('取消'), { onclick: () => { close() } }),
-          button(t('保存'), {
-            kind: 'primary',
-            onclick: (event: MouseEvent) => {
-              const btn = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null
-              void busy(btn, async () => {
-                const toPrefix = input.value.trim()
-                if (toPrefix === '' || toPrefix === prefix) return
-                await api('POST', '/admin/api/kb/spaces/' + encodeURIComponent(space.id) + '/folders/rename', { fromPrefix: prefix, toPrefix }, { timeoutMs: 120_000 })
-                toast(t('已重命名文件夹'))
-                close(true)
-                onDone()
-              })
-            },
-          }),
+          saveBtn,
         ],
       }
     },
@@ -1350,40 +1438,576 @@ async function uploadBatchFiles(
 }
 
 function openDocumentMetaDialog(doc: KbDocumentSummary, onDone: () => void): void {
+  const parentPath = parentDirOfPath(doc.relPath)
+  const currentFileName = fileNameOf(doc.relPath)
+  const initialTags = (doc.tags ?? []).join(', ')
+  const fileNameInput = h('input', { value: currentFileName, class: 'mono', 'data-modal-autofocus': true })
+  const titleInput = h('input', { value: doc.title })
+  const tagsInput = h('input', { value: initialTags, placeholder: t('多个标签以逗号分隔') })
   void openDialog<boolean>({
-    title: t('重命名 / 移动文档'),
+    title: t('重命名 / 编辑信息'),
+    isDirty: () => fileNameInput.value.trim() !== currentFileName
+      || titleInput.value.trim() !== doc.title
+      || tagsInput.value.trim() !== initialTags,
     build: (close) => {
-      const pathInput = h('input', { value: doc.relPath, class: 'mono' })
-      const titleInput = h('input', { value: doc.title })
-      const tagsInput = h('input', { value: (doc.tags ?? []).join(', '), placeholder: t('多个标签以逗号分隔') })
+      const fileErr = h('div', { class: 'error', role: 'alert' })
+      const saveBtn = button(t('保存'), {
+        kind: 'primary',
+        onclick: (event: MouseEvent) => {
+          const btn = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null
+          void busy(btn, async () => {
+            const err = validateConsoleSingleSegmentName(fileNameInput.value)
+            if (err !== null) {
+              setFieldError(fileNameInput, fileErr, singleSegmentNameErrorText(err))
+              return
+            }
+            const nextFileName = fileNameInput.value.trim()
+            const nextRelPath = parentPath === '' ? nextFileName : parentPath + '/' + nextFileName
+            await api('PATCH', '/admin/api/kb/documents/' + encodeURIComponent(doc.id), {
+              relPath: nextRelPath,
+              title: titleInput.value.trim(),
+              tags: tagsInput.value.split(',').map(s => s.trim()).filter(Boolean),
+              expectedVersion: doc.currentVersion,
+            })
+            toast(t('已更新文档信息'))
+            close(true)
+            onDone()
+          })
+        },
+      })
+      fileNameInput.addEventListener('input', () => {
+        const err = validateConsoleSingleSegmentName(fileNameInput.value)
+        if (err === 'invalid') {
+          setFieldError(fileNameInput, fileErr, singleSegmentNameErrorText('invalid'))
+        } else {
+          setFieldError(fileNameInput, fileErr, '')
+        }
+        saveBtn.disabled = err !== null
+      })
       return {
         body: [
-          field(t('相对路径'), pathInput, t('支持调整目录前缀以实现移动')),
+          h('div', { class: 'kb-move-readonly' },
+            h('span', { class: 'kb-move-label' }, t('所在目录')),
+            h('span', { class: 'mono' }, parentPath === '' ? t('根目录') : parentPath)),
+          field(t('文件名'), fileNameInput, null, fileErr),
           field(t('显示标题'), titleInput),
           field(t('标签'), tagsInput),
         ],
         actions: [
           button(t('取消'), { onclick: () => { close() } }),
-          button(t('保存'), {
-            kind: 'primary',
-            onclick: (event: MouseEvent) => {
-              const btn = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null
-              void busy(btn, async () => {
-                await api('PATCH', '/admin/api/kb/documents/' + encodeURIComponent(doc.id), {
-                  relPath: pathInput.value.trim(),
-                  title: titleInput.value.trim(),
-                  tags: tagsInput.value.split(',').map(s => s.trim()).filter(Boolean),
-                  expectedVersion: doc.currentVersion,
-                })
-                toast(t('已更新文档信息'))
-                close(true)
-                onDone()
-              })
-            },
-          }),
+          saveBtn,
         ],
       }
     },
+  })
+}
+
+type ConsoleMoveTarget =
+  | { kind: 'doc'; doc: KbDocumentSummary; fromPath: string; name: string }
+  | { kind: 'folder'; prefix: string; fromPath: string; name: string }
+
+function openMoveTargetDialog(options: {
+  target: ConsoleMoveTarget
+  sourceSpace: KbSpaceDetail
+  sourceDocs: readonly KbDocumentSummary[]
+  sourceFolders: readonly string[]
+  writableSpaces: readonly KbSpaceSummary[]
+  onDone: () => void
+}): void {
+  const { target, sourceSpace, sourceDocs, sourceFolders, writableSpaces, onDone } = options
+  const sourceSpaceId = sourceSpace.id
+  const spacesPool: KbSpaceSummary[] = writableSpaces.some(s => s.id === sourceSpaceId)
+    ? [...writableSpaces]
+    : [sourceSpace, ...writableSpaces]
+  const initialParent = parentDirOfPath(target.fromPath)
+  let targetSpaceId = sourceSpaceId
+  let selectedFolder = initialParent
+  let creatingFolder = false
+  let dialogClosed = false
+  let moved = false
+  let loadAbort: AbortController | null = null
+  let createdInSourceSpace = false
+  const newFolderInput = h('input', { placeholder: t('在当前选中目录下新建子文件夹名') })
+
+  void openDialog<boolean>({
+    title: target.kind === 'folder' ? t('移动文件夹') : t('移动文档'),
+    isDirty: () => (creatingFolder && newFolderInput.value.trim() !== '')
+      || targetSpaceId !== sourceSpaceId
+      || selectedFolder !== initialParent,
+    build: (close) => {
+      let filterQuery = ''
+      let loading = false
+      let loadErr: string | null = null
+      let loadSeq = 0
+      const expanded = new Set<string>([''])
+      if (initialParent !== '') {
+        const parts = initialParent.split('/')
+        for (let i = 0; i < parts.length; i += 1) expanded.add(parts.slice(0, i + 1).join('/'))
+      }
+      const cache = new Map<string, { docs: KbDocumentSummary[]; folders: string[] }>([
+        [sourceSpace.id, { docs: [...sourceDocs], folders: [...sourceFolders] }],
+      ])
+
+      const treeHost = h('div', {
+        class: 'kb-tree kb-move-tree',
+        role: 'tree',
+        'aria-label': t('目标文件夹'),
+        onkeydown: (event: KeyboardEvent) => {
+          if (!['ArrowDown', 'ArrowUp', 'ArrowRight', 'ArrowLeft'].includes(event.key)) return
+          const items = [...treeHost.querySelectorAll<HTMLElement>('[role="treeitem"]:not([aria-disabled="true"])')]
+          const current = document.activeElement instanceof Element ? document.activeElement.closest<HTMLElement>('[role="treeitem"]') : null
+          if (current === null) return
+          const index = items.indexOf(current)
+          if (index < 0) return
+          event.preventDefault()
+          if (event.key === 'ArrowDown' && index < items.length - 1) items[index + 1]?.focus()
+          else if (event.key === 'ArrowUp' && index > 0) items[index - 1]?.focus()
+          else if (event.key === 'ArrowRight') {
+            if (current.getAttribute('aria-expanded') === 'false') current.querySelector<HTMLElement>('.kb-tree-toggle')?.click()
+            else if (index < items.length - 1) items[index + 1]?.focus()
+          } else if (event.key === 'ArrowLeft') {
+            if (current.getAttribute('aria-expanded') === 'true') current.querySelector<HTMLElement>('.kb-tree-toggle')?.click()
+          }
+        },
+      })
+      const previewPathEl = h('span', { class: 'mono' })
+      const crossSpaceHint = h('div', { class: 'muted kb-move-note hidden' }, t('跨空间移动后将继承目标空间及目标目录的访问与维护权限'))
+      const statusHint = h('div', { class: 'kb-move-status hidden' })
+      const createRow = h('div', { class: 'kb-move-create-row hidden' })
+      const newFolderErr = h('div', { class: 'error', role: 'alert' })
+
+      const isSameOrChild = (candidateLower: string, folderLower: string): boolean => (
+        folderLower === '' || candidateLower === folderLower || candidateLower.startsWith(folderLower + '/')
+      )
+
+      const currentSpaceName = (): string => (
+        spacesPool.find(s => s.id === targetSpaceId)?.name ?? sourceSpace.name
+      )
+
+      const currentTreeState = () => cache.get(targetSpaceId) ?? { docs: [], folders: [] }
+
+      const evaluate = (): { destinationPath: string; crossSpace: boolean; canSubmit: boolean; blockText: string | null } => {
+        const cleanFolder = normalizeFolderPath(selectedFolder)
+        const destinationPath = cleanFolder === '' ? target.name : cleanFolder + '/' + target.name
+        const crossSpace = targetSpaceId !== sourceSpace.id
+        const destLower = destinationPath.toLowerCase()
+        const fromLower = target.fromPath.toLowerCase()
+        if (!crossSpace && target.kind === 'folder' && isSameOrChild(cleanFolder.toLowerCase(), fromLower)) {
+          return { destinationPath, crossSpace, canSubmit: false, blockText: t('不能将文件夹移动到自身或其子目录下') }
+        }
+        if (!crossSpace && destLower === fromLower) {
+          return { destinationPath, crossSpace, canSubmit: false, blockText: t('已在当前位置，请选择其他目标目录或空间') }
+        }
+        const state = currentTreeState()
+        const folderLowers = new Set<string>()
+        for (const folder of state.folders) {
+          const clean = normalizeFolderPath(folder).toLowerCase()
+          if (clean === '') continue
+          const parts = clean.split('/')
+          for (let i = 0; i < parts.length; i += 1) folderLowers.add(parts.slice(0, i + 1).join('/'))
+        }
+        for (const doc of state.docs) {
+          const clean = normalizeFolderPath(doc.relPath).toLowerCase()
+          const parts = clean.split('/')
+          for (let i = 0; i < parts.length - 1; i += 1) folderLowers.add(parts.slice(0, i + 1).join('/'))
+        }
+        for (const doc of state.docs) {
+          if (!crossSpace && target.kind === 'doc' && doc.id === target.doc.id) continue
+          const docLower = normalizeFolderPath(doc.relPath).toLowerCase()
+          if (!crossSpace && target.kind === 'folder' && isSameOrChild(docLower, fromLower)) continue
+          if (docLower === destLower || docLower.startsWith(destLower + '/') || destLower.startsWith(docLower + '/')) {
+            return { destinationPath, crossSpace, canSubmit: false, blockText: t('目标目录中已存在同名文件或文件夹') }
+          }
+        }
+        for (const folderLower of folderLowers) {
+          if (!crossSpace && target.kind === 'folder' && isSameOrChild(folderLower, fromLower)) continue
+          if (folderLower === destLower || folderLower.startsWith(destLower + '/')) {
+            return { destinationPath, crossSpace, canSubmit: false, blockText: t('目标目录中已存在同名文件或文件夹') }
+          }
+        }
+        return { destinationPath, crossSpace, canSubmit: true, blockText: null }
+      }
+
+      const submitBtn = button(t('移动到此处'), {
+        kind: 'primary',
+        disabled: true,
+        onclick: (event: MouseEvent) => {
+          const btn = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null
+          void busy(btn, async () => {
+            if (loading || loadErr !== null) return
+            const evalRes = evaluate()
+            if (!evalRes.canSubmit) return
+            const nextTargetSpaceId = evalRes.crossSpace ? targetSpaceId : undefined
+            if (target.kind === 'doc') {
+              await api('PATCH', '/admin/api/kb/documents/' + encodeURIComponent(target.doc.id), {
+                relPath: evalRes.destinationPath,
+                expectedVersion: target.doc.currentVersion,
+                ...(nextTargetSpaceId !== undefined ? { targetSpaceId: nextTargetSpaceId } : {}),
+              })
+              toast(evalRes.crossSpace
+                ? tf('已移动到「{space}」：{path}', { space: currentSpaceName(), path: evalRes.destinationPath })
+                : t('已移动文档'))
+            } else {
+              await api('POST', '/admin/api/kb/spaces/' + encodeURIComponent(sourceSpaceId) + '/folders/rename', {
+                fromPrefix: target.prefix,
+                toPrefix: evalRes.destinationPath,
+                ...(nextTargetSpaceId !== undefined ? { targetSpaceId: nextTargetSpaceId } : {}),
+              }, { timeoutMs: 120_000 })
+              toast(evalRes.crossSpace
+                ? tf('已移动到「{space}」：{path}', { space: currentSpaceName(), path: evalRes.destinationPath })
+                : t('已移动文件夹'))
+            }
+            moved = true
+            if (!dialogClosed) close(true)
+            onDone()
+          }).finally(() => {
+            if (!dialogClosed) updateFooterState()
+          })
+        },
+      })
+
+      let syncCreateFolderButtons = () => {}
+
+      const updateFooterState = () => {
+        const evalRes = evaluate()
+        previewPathEl.textContent = currentSpaceName() + ' / ' + evalRes.destinationPath
+        crossSpaceHint.classList.toggle('hidden', !evalRes.crossSpace)
+        if (evalRes.blockText !== null) {
+          statusHint.textContent = evalRes.blockText
+          statusHint.classList.remove('hidden')
+        } else {
+          statusHint.textContent = ''
+          statusHint.classList.add('hidden')
+        }
+        submitBtn.disabled = loading || loadErr !== null || !evalRes.canSubmit
+        syncCreateFolderButtons()
+      }
+
+      const makeGuides = (depth: number) => {
+        if (depth <= 0) return null
+        return h('span', { class: 'kb-tree-guides', 'aria-hidden': 'true' },
+          Array.from({ length: depth }, () => h('span', { class: 'kb-tree-guide' })))
+      }
+
+      const drawTree = () => {
+        let savedFocus: { folderPath: string; isToggle: boolean } | null = null
+        const activeEl = document.activeElement
+        if (activeEl instanceof HTMLElement && treeHost.contains(activeEl)) {
+          const activeRow = activeEl.closest('[role="treeitem"]')
+          const fp = activeRow?.getAttribute('data-folder-path')
+          if (fp !== null && fp !== undefined) {
+            savedFocus = { folderPath: fp, isToggle: activeEl.classList.contains('kb-tree-toggle') }
+          }
+        }
+        if (loading) {
+          treeHost.replaceChildren(skeletonList(4))
+          updateFooterState()
+          return
+        }
+        if (loadErr !== null) {
+          treeHost.replaceChildren(h('div', { class: 'kb-move-error' },
+            h('span', {}, loadErr),
+            button(t('重试'), { kind: 'small', onclick: () => { void loadSpace(targetSpaceId, true) } })))
+          updateFooterState()
+          return
+        }
+        const state = currentTreeState()
+        const treeData = buildDirectoryTree(state.docs, state.folders, [])
+        const q = filterQuery.trim().toLowerCase()
+        const visibleDirs = new Set<string>([''])
+        if (q !== '') {
+          const visit = (node: DirectoryTreeNode<KbDocumentSummary>): boolean => {
+            const selfHit = node.path !== '' && (node.name.toLowerCase().includes(q) || node.path.toLowerCase().includes(q))
+            let childHit = false
+            for (const child of node.children) {
+              if (visit(child)) childHit = true
+            }
+            if (selfHit || childHit) {
+              visibleDirs.add(node.path)
+              return true
+            }
+            return false
+          }
+          visit(treeData.root)
+        }
+        const crossSpace = targetSpaceId !== sourceSpace.id
+        const fromLower = target.fromPath.toLowerCase()
+        const rows: HTMLElement[] = []
+        const renderNode = (node: DirectoryTreeNode<KbDocumentSummary>) => {
+          if (q !== '' && !visibleDirs.has(node.path)) return
+          const childDirs = q === '' ? node.children : node.children.filter(c => visibleDirs.has(c.path))
+          const hasChildren = childDirs.length > 0
+          const isExpanded = node.path === '' || q !== '' || expanded.has(node.path)
+          const isSelected = selectedFolder === node.path
+          const disabledSelf = !crossSpace && target.kind === 'folder' && isSameOrChild(node.path.toLowerCase(), fromLower)
+          const label = node.path === '' ? t('根目录') : node.name
+          const toggle = hasChildren
+            ? h('button', {
+              type: 'button',
+              class: 'kb-tree-toggle' + (isExpanded ? ' expanded' : ''),
+              'aria-label': isExpanded ? t('收起') : t('展开'),
+              onclick: (event: MouseEvent) => {
+                event.stopPropagation()
+                if (expanded.has(node.path)) expanded.delete(node.path)
+                else expanded.add(node.path)
+                drawTree()
+              },
+            }, icon('chevron'))
+            : h('span', { class: 'kb-tree-toggle-gap' })
+          rows.push(h('div', {
+            class: 'kb-tree-row' + (isSelected ? ' active' : '') + (disabledSelf ? ' disabled' : ''),
+            role: 'treeitem',
+            'data-folder-path': node.path,
+            'aria-selected': isSelected ? 'true' : 'false',
+            'aria-expanded': hasChildren ? (isExpanded ? 'true' : 'false') : undefined,
+            'aria-disabled': disabledSelf ? 'true' : undefined,
+            tabindex: disabledSelf ? '-1' : '0',
+            onclick: () => {
+              if (disabledSelf) return
+              selectedFolder = node.path
+              if (hasChildren && !expanded.has(node.path)) expanded.add(node.path)
+              drawTree()
+            },
+            onkeydown: (event: KeyboardEvent) => {
+              if (event.target !== event.currentTarget) return
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault()
+                if (!disabledSelf) {
+                  selectedFolder = node.path
+                  drawTree()
+                }
+              }
+            },
+          },
+          makeGuides(node.depth),
+          toggle,
+          icon(node.path === '' ? 'folderOpen' : 'folder'),
+          h('span', { class: 'kb-tree-label' }, label),
+          disabledSelf && h('span', { class: 'muted kb-move-tag' }, t('当前项'))))
+          if (hasChildren && isExpanded) {
+            for (const child of childDirs) renderNode(child)
+          }
+        }
+        renderNode(treeData.root)
+        treeHost.replaceChildren(...rows)
+        if (savedFocus !== null) {
+          const matchedRow = [...treeHost.querySelectorAll<HTMLElement>('[role="treeitem"]')]
+            .find(el => el.getAttribute('data-folder-path') === savedFocus.folderPath)
+          if (matchedRow) {
+            const targetEl = savedFocus.isToggle ? matchedRow.querySelector<HTMLElement>('.kb-tree-toggle') : null
+            ;(targetEl ?? matchedRow).focus()
+          }
+        }
+        updateFooterState()
+      }
+
+      const loadSpace = async (spaceId: string, force = false) => {
+        loadAbort?.abort()
+        loadAbort = null
+        if (!force && cache.has(spaceId)) {
+          loadSeq += 1
+          loading = false
+          loadErr = null
+          drawTree()
+          return
+        }
+        const seq = ++loadSeq
+        const controller = new AbortController()
+        loadAbort = controller
+        loading = true
+        loadErr = null
+        drawTree()
+        try {
+          const [detail, spaceDocs] = await Promise.all([
+            api<KbSpaceDetail>('GET', '/admin/api/kb/spaces/' + encodeURIComponent(spaceId), undefined, { signal: controller.signal }),
+            api<KbDocumentSummary[]>('GET', '/admin/api/kb/spaces/' + encodeURIComponent(spaceId) + '/documents', undefined, { signal: controller.signal }),
+          ])
+          if (dialogClosed || seq !== loadSeq || targetSpaceId !== spaceId) return
+          cache.set(spaceId, {
+            docs: Array.isArray(spaceDocs) ? spaceDocs : [],
+            folders: Array.isArray(detail.folders) ? detail.folders : [],
+          })
+          loading = false
+          drawTree()
+        } catch (error) {
+          if (dialogClosed || seq !== loadSeq || targetSpaceId !== spaceId || isAbortError(error)) return
+          loading = false
+          loadErr = errorMessage(error) || t('加载目标空间目录失败')
+          drawTree()
+        } finally {
+          if (loadAbort === controller) loadAbort = null
+        }
+      }
+
+      const createFolderConfirmBtn = button(t('新建'), {
+        kind: 'small',
+        disabled: true,
+        onclick: (event: MouseEvent) => {
+          const btn = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null
+          void busy(btn, async () => {
+            if (loading || loadErr !== null) return
+            const err = validateConsoleSingleSegmentName(newFolderInput.value)
+            if (err !== null) {
+              setFieldError(newFolderInput, newFolderErr, singleSegmentNameErrorText(err))
+              return
+            }
+            const seg = newFolderInput.value.trim()
+            const fullPath = selectedFolder === '' ? seg : selectedFolder + '/' + seg
+            if (fullPath.length > 240) {
+              setFieldError(newFolderInput, newFolderErr, t('文件夹完整路径不能超过 240 个字符'))
+              return
+            }
+            const spaceIdAtSubmit = targetSpaceId
+            const created = await api<{ path: string; created?: boolean }>('POST', '/admin/api/kb/spaces/' + encodeURIComponent(spaceIdAtSubmit) + '/folders', { path: fullPath })
+            const createdPath = created.path || fullPath
+            if (spaceIdAtSubmit === sourceSpaceId) createdInSourceSpace = true
+            if (dialogClosed) return
+            if (spaceIdAtSubmit === targetSpaceId) {
+              const cur = currentTreeState()
+              if (!cur.folders.some(f => f.toLowerCase() === createdPath.toLowerCase())) cur.folders.push(createdPath)
+              cache.set(spaceIdAtSubmit, cur)
+              const parts = createdPath.split('/')
+              for (let i = 0; i < parts.length; i += 1) expanded.add(parts.slice(0, i + 1).join('/'))
+              selectedFolder = createdPath
+              creatingFolder = false
+              newFolderInput.value = ''
+              setFieldError(newFolderInput, newFolderErr, '')
+              createRow.classList.add('hidden')
+              toast(tf('已创建文件夹：{path}', { path: createdPath }))
+              drawTree()
+            } else {
+              const cached = cache.get(spaceIdAtSubmit)
+              if (cached !== undefined && !cached.folders.some(f => f.toLowerCase() === createdPath.toLowerCase())) {
+                cached.folders.push(createdPath)
+              }
+              toast(tf('已创建文件夹：{path}', { path: createdPath }))
+            }
+          }).finally(() => {
+            if (!dialogClosed) updateFooterState()
+          })
+        },
+      })
+      const resetInlineCreate = () => {
+        creatingFolder = false
+        newFolderInput.value = ''
+        setFieldError(newFolderInput, newFolderErr, '')
+        createRow.classList.add('hidden')
+        syncCreateFolderButtons()
+      }
+
+      newFolderInput.addEventListener('input', () => {
+        const err = validateConsoleSingleSegmentName(newFolderInput.value)
+        if (err === 'invalid') {
+          setFieldError(newFolderInput, newFolderErr, singleSegmentNameErrorText('invalid'))
+        } else {
+          setFieldError(newFolderInput, newFolderErr, '')
+        }
+        syncCreateFolderButtons()
+      })
+      newFolderInput.addEventListener('keydown', (event: KeyboardEvent) => {
+        if (event.key === 'Enter') {
+          if (!createFolderConfirmBtn.disabled) {
+            event.preventDefault()
+            createFolderConfirmBtn.click()
+          }
+        } else if (event.key === 'Escape') {
+          event.preventDefault()
+          event.stopPropagation()
+          resetInlineCreate()
+        }
+      })
+      createRow.replaceChildren(
+        newFolderInput,
+        createFolderConfirmBtn,
+        button(t('取消'), {
+          kind: 'small',
+          onclick: () => {
+            resetInlineCreate()
+          },
+        }),
+      )
+
+      const filterBox = searchBox(t('筛选目标文件夹…'), (value) => {
+        filterQuery = value
+        drawTree()
+      })
+
+      const spaceControl = spacesPool.length > 1
+        ? field(t('目标知识空间'), select(
+          spacesPool.map(sp => [sp.id, `${sp.name} (${sp.spaceType === 'project' ? t('项目空间') : t('部门空间')})`]),
+          targetSpaceId,
+          (nextId) => {
+            if (nextId === targetSpaceId) return
+            targetSpaceId = nextId
+            selectedFolder = ''
+            expanded.clear()
+            expanded.add('')
+            filterQuery = ''
+            const filterInput = filterBox.querySelector<HTMLInputElement>('input')
+            if (filterInput !== null && filterInput.value !== '') {
+              filterInput.value = ''
+              filterInput.dispatchEvent(new Event('input', { bubbles: true }))
+            }
+            resetInlineCreate()
+            void loadSpace(nextId, false)
+          },
+          t('目标知识空间'),
+        ))
+        : h('div', { class: 'kb-move-readonly' },
+          h('span', { class: 'kb-move-label' }, t('目标知识空间')),
+          h('span', { class: 'kb-move-space-name' }, sourceSpace.name))
+
+      const newFolderToggle = button(t('新建文件夹'), {
+        kind: 'small',
+        iconName: 'plus',
+        onclick: () => {
+          if (loading || loadErr !== null) return
+          if (creatingFolder) {
+            resetInlineCreate()
+          } else {
+            creatingFolder = true
+            createRow.classList.remove('hidden')
+            syncCreateFolderButtons()
+            newFolderInput.focus()
+          }
+        },
+      })
+
+      syncCreateFolderButtons = () => {
+        const unavailable = loading || loadErr !== null
+        newFolderToggle.disabled = unavailable
+        createFolderConfirmBtn.disabled = unavailable || validateConsoleSingleSegmentName(newFolderInput.value) !== null
+      }
+
+      drawTree()
+
+      return {
+        body: [
+          h('div', { class: 'kb-move-readonly' },
+            h('span', { class: 'kb-move-label' }, t('当前目录')),
+            h('span', { class: 'mono' }, sourceSpace.name + ' / ' + target.fromPath)),
+          spaceControl,
+          h('div', { class: 'kb-move-tools' }, filterBox, newFolderToggle),
+          createRow,
+          newFolderErr,
+          h('div', { class: 'kb-move-tree-box' }, treeHost),
+          h('div', { class: 'kb-move-preview' },
+            h('span', { class: 'kb-move-label' }, t('目标位置')),
+            previewPathEl),
+          crossSpaceHint,
+          statusHint,
+        ],
+        actions: [
+          button(t('取消'), { onclick: () => { close() } }),
+          submitBtn,
+        ],
+      }
+    },
+  }).finally(() => {
+    dialogClosed = true
+    loadAbort?.abort()
+    loadAbort = null
+    if (!moved && createdInSourceSpace) onDone()
   })
 }
 
@@ -1532,34 +2156,75 @@ export async function renderDetail(ctx: KnowledgeRouteContext, spaceId: string, 
 
     const openCreateFolderDialog = (basePrefix = selectedFolder) => {
       const cleanBase = normalizeFolderPath(basePrefix)
+      const folderErr = h('div', { class: 'error', role: 'alert' })
+      let createBtnRef: HTMLButtonElement | null = null
+      const input = h('input', {
+        type: 'text',
+        placeholder: t('输入新文件夹名称'),
+        'data-modal-autofocus': '',
+        oninput: () => { setFieldError(input, folderErr, '') },
+        onkeydown: (ev: KeyboardEvent) => {
+          if (ev.key === 'Enter' && !ev.isComposing) {
+            ev.preventDefault()
+            createBtnRef?.click()
+          }
+        },
+      })
       void openDialog<boolean>({
-        title: t('设置新目录前缀'),
+        title: t('新建文件夹'),
         compact: true,
+        isDirty: () => input.value.trim() !== '',
         build: (close) => {
-          const input = h('input', {
-            class: 'mono',
-            value: cleanBase ? cleanBase + '/' : '',
-            placeholder: 'policy/2026',
+          const createBtn = button(t('创建'), {
+            kind: 'primary',
+            onclick: (event: MouseEvent) => {
+              const validated = validateConsoleMultiSegmentFolderPath(input.value, cleanBase)
+              if (!validated.ok) {
+                setFieldError(
+                  input,
+                  folderErr,
+                  validated.reason === 'empty'
+                    ? t('名称不能为空')
+                    : t('路径不能包含反斜杠、空段、特殊控制字符、系统保留名或以句点结尾，且总长不超过 240 字符'),
+                )
+                input.focus()
+                return
+              }
+              const fullPath = validated.fullPath
+              const btn = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null
+              void busy(btn, async () => {
+                const created = await api<{ path: string; created?: boolean }>('POST', '/admin/api/kb/spaces/' + encodeURIComponent(space.id) + '/folders', { path: fullPath })
+                const createdPath = normalizeFolderPath(created.path || fullPath)
+                if (createdPath !== '' && !extraFolders.some(f => f.toLowerCase() === createdPath.toLowerCase())) {
+                  extraFolders.push(createdPath)
+                }
+                rebuildTree()
+                selectedFolder = createdPath
+                expandAncestors(createdPath)
+                if (createdPath !== '') expanded.add(createdPath)
+                listScope = 'current'
+                docsPage = 0
+                drawAll()
+                toast(
+                  created.created === false
+                    ? tf('文件夹已存在，已定位：{path}', { path: createdPath })
+                    : tf('已创建文件夹：{path}', { path: createdPath }),
+                )
+                close(true)
+              })
+            },
           })
+          createBtnRef = createBtn
           return {
-            body: [field(t('目录前缀'), input, t('空目录不单独落库，设置后上传文件时将自动归入该路径'))],
+            body: [
+              h('div', { class: 'kb-move-readonly' },
+                h('span', { class: 'kb-move-label' }, t('所在目录')),
+                h('span', { class: 'kb-move-space-name mono' }, cleanBase || t('根目录'))),
+              field(t('文件夹名称'), input, t('将在当前目录下创建文件夹，支持用 / 创建多级目录'), folderErr),
+            ],
             actions: [
               button(t('取消'), { onclick: () => { close() } }),
-              button(t('应用'), {
-                kind: 'primary',
-                onclick: () => {
-                  const clean = normalizeFolderPath(input.value)
-                  if (clean !== '' && !extraFolders.includes(clean)) extraFolders.push(clean)
-                  rebuildTree()
-                  selectedFolder = clean
-                  expandAncestors(clean)
-                  if (clean !== '') expanded.add(clean)
-                  listScope = 'current'
-                  docsPage = 0
-                  drawAll()
-                  close(true)
-                },
-              }),
+              createBtn,
             ],
           }
         },
@@ -1592,6 +2257,9 @@ export async function renderDetail(ctx: KnowledgeRouteContext, spaceId: string, 
         .filter(Boolean),
     )
 
+    const managedSpaceSet = new Set(ctx.me.capabilities?.managedSpaceIds ?? [])
+    const writableTargetSpaces = allSpaces.filter(s => s.archivedAt === null && (ctx.canManageKbGlobal() || managedSpaceSet.has(s.id)))
+
     const openDocMenu = (anchor: HTMLElement, doc: KbDocumentSummary) => {
       const downloadUrl = '/admin/api/kb/documents/' + encodeURIComponent(doc.id) + '/download'
       const items: FloatingMenuItem[] = [
@@ -1615,7 +2283,19 @@ export async function renderDetail(ctx: KnowledgeRouteContext, spaceId: string, 
       if (writable) {
         items.push(
           {
-            label: t('重命名 / 移动'),
+            label: t('移动到…'),
+            iconName: 'folder',
+            onclick: () => openMoveTargetDialog({
+              target: { kind: 'doc', doc, fromPath: doc.relPath, name: fileNameOf(doc.relPath) },
+              sourceSpace: space,
+              sourceDocs: docs,
+              sourceFolders: extraFolders,
+              writableSpaces: writableTargetSpaces,
+              onDone: () => { void ctx.refresh() },
+            }),
+          },
+          {
+            label: t('重命名 / 编辑信息'),
             iconName: 'edit',
             onclick: () => openDocumentMetaDialog(doc, () => { void ctx.refresh() }),
           },
@@ -1672,12 +2352,26 @@ export async function renderDetail(ctx: KnowledgeRouteContext, spaceId: string, 
         )
       }
       if (writable) {
-        items.push('divider', {
-          label: t('重命名目录'),
-          iconName: 'edit',
-          onclick: () => openFolderRenameDialog(space, node.path, () => { void ctx.refresh() }),
-        })
+        items.push('divider',
+          {
+            label: t('移动到…'),
+            iconName: 'folder',
+            onclick: () => openMoveTargetDialog({
+              target: { kind: 'folder', prefix: node.path, fromPath: node.path, name: node.name },
+              sourceSpace: space,
+              sourceDocs: docs,
+              sourceFolders: extraFolders,
+              writableSpaces: writableTargetSpaces,
+              onDone: () => { void ctx.refresh() },
+            }),
+          },
+          {
+            label: t('重命名目录'),
+            iconName: 'edit',
+            onclick: () => openFolderRenameDialog(space, node.path, () => { void ctx.refresh() }),
+          })
       }
+      if (items.length === 0) return
       openFloatingMenu(anchor, items)
     }
 
@@ -1915,6 +2609,18 @@ export async function renderDetail(ctx: KnowledgeRouteContext, spaceId: string, 
           node.hasCustomPermission && badge(t('已配置文件夹分享人'), 'accent plain'),
           node.isVirtual && badge(t('空目录 · 待上传'), 'plain')),
         writable && selectedFolder !== '' && h('div', { class: 'kb-context-actions' },
+          button(t('移动到…'), {
+            kind: 'small',
+            iconName: 'folder',
+            onclick: () => openMoveTargetDialog({
+              target: { kind: 'folder', prefix: selectedFolder, fromPath: selectedFolder, name: node.name },
+              sourceSpace: space,
+              sourceDocs: docs,
+              sourceFolders: extraFolders,
+              writableSpaces: writableTargetSpaces,
+              onDone: () => { void ctx.refresh() },
+            }),
+          }),
           button(t('重命名'), { kind: 'small', iconName: 'edit', onclick: () => openFolderRenameDialog(space, selectedFolder, () => { void ctx.refresh() }) }),
           button(t('新建子目录'), { kind: 'small', iconName: 'plus', onclick: () => openCreateFolderDialog(selectedFolder) }))))
     }
@@ -2005,7 +2711,7 @@ export async function renderDetail(ctx: KnowledgeRouteContext, spaceId: string, 
           if (entry.kind === 'folder') {
             const folderNode = entry.node
             return h('div', { class: 'kb-row-actions' },
-              (writable || canEditPerms) && button('', {
+              writable && button('', {
                 kind: 'small ghost icon-only',
                 iconName: 'more',
                 title: tf('「{name}」操作', { name: folderNode.name }),

@@ -1148,7 +1148,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
                 </span>
               )}
               {(canManageSharers || canUploadDir || activeSessionId !== undefined) && (
-                <div className="dsh_kb_panelRowActions">
+                <div className={`dsh_kb_panelRowActions ${sharerCount > 0 || isAttached ? 'has-active' : ''}`}>
                   {canManageSharers && (
                     <Tooltip label={sharerTooltip} side="top">
                       <button
@@ -1257,7 +1257,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
                 )}
                 {entry.sizeBytes > 0 ? formatSize(entry.sizeBytes) : ''}
               </span>
-              <div className="dsh_kb_panelRowActions">
+              <div className={`dsh_kb_panelRowActions ${isAttached ? 'has-active' : ''}`}>
                 {activeSessionId !== undefined && (
                   <Tooltip label={isAttached ? t('panel.detachRow') : t('panel.attachRow')} side="top">
                     <button
@@ -1558,7 +1558,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
                       )}
                     </span>
                     {(canPin || canDelete) && (
-                      <div className="dsh_kb_panelRowActions">
+                      <div className={`dsh_kb_panelRowActions ${isAttached ? 'has-active' : ''}`}>
                         {canPin && (
                           <Tooltip label={isAttached ? t('panel.detachRow') : t('panel.attachRow')} side="top">
                             <button
@@ -1643,11 +1643,16 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
       <div className="dsh_kb_panelHeader">
         <div className="dsh_kb_panelTitleWrap">
           <span className="dsh_kb_treeIcon"><BookIcon size={16} /></span>
-          <Tooltip label={headerTitle} side="bottom" className="is-flex">
+          <Tooltip label={headerTitle} side="bottom" className="is-shrink">
             <span className="dsh_kb_panelTitle">{headerTitle}</span>
           </Tooltip>
           {activeSpace !== undefined && (
-            <Tooltip label={t(`status.${activeSpace.status}`)} side="bottom">
+            <Tooltip
+              label={activeSpace.status === 'error' && activeSpace.lastError !== undefined && activeSpace.lastError !== ''
+                ? `${t(`status.${activeSpace.status}`)}: ${activeSpace.lastError}`
+                : t(`status.${activeSpace.status}`)}
+              side="bottom"
+            >
               <span className={`dsh_kb_statusDot ${statusKind}`} />
             </Tooltip>
           )}

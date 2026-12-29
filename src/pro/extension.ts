@@ -231,6 +231,7 @@ export function createProExtension(): ProExtensionHooks {
   let activeHostEffectivePython: 'bundled' | 'local' | 'missing' | undefined
   let activeHostProxySignature: string | undefined
   let activeHostRegistrySignature: string | undefined
+  let nodeModeRestartRequired = false
   let lastEnterpriseRuntimeSig = ''
   let agentRuntimeRestartPending = false
   let liveAgentRuntimeSyncChain: Promise<void> = Promise.resolve()
@@ -328,6 +329,9 @@ export function createProExtension(): ProExtensionHooks {
   let deviceRunPollerTask: Promise<void> | undefined
   let deviceRunPollerGeneration = 0
   let emergencyStopActive = false
+  let emergencyStopLatched = false
+  let emergencyStopLastError: string | undefined
+  let inFlightEmergencyStop: Promise<{ readonly ok: boolean; readonly cancelled: number; readonly error?: string }> | undefined
   const stopDeviceRunPoller = async (): Promise<void> => {
     deviceRunPollerGeneration += 1
     const ac = deviceRunPollerAc
@@ -478,6 +482,7 @@ export function createProExtension(): ProExtensionHooks {
   const syncDeviceRunPoller = (): void => {
     const settings = settingsStore.loadSettings()
     const shouldPoll = !emergencyStopActive
+      && !emergencyStopLatched
       && enterprise.active()
       && enterprise.source.kind === 'server'
       && (settings.allowRemoteDispatch === true || settings.computerNodeMode === true)
@@ -1306,6 +1311,9 @@ export function createProExtension(): ProExtensionHooks {
       allowRemoteDispatch: settings.allowRemoteDispatch === true,
       emergencyStopShortcut: settings.emergencyStopShortcut ?? DEFAULT_EMERGENCY_STOP_SHORTCUT,
       emergencyStopShortcutRegistered: registeredEmergencyShortcut !== undefined,
+      emergencyStopLatched,
+      ...(emergencyStopLastError !== undefined ? { emergencyStopLastError } : {}),
+      nodeModeRestartRequired,
       networkProxyMode: normalizeDesktopProxyMode(settings.networkProxyMode),
       ...(settings.networkProxyUrl !== undefined
         ? { networkProxyUrl: redactProxyUrlForDisplay(settings.networkProxyUrl) }
@@ -2542,58 +2550,66 @@ export function createProExtension(): ProExtensionHooks {
     }
   }
 
-  const triggerEmergencyStop = async (): Promise<{ readonly ok: boolean; readonly cancelled: number; readonly error?: string }> => {
-    let cancelled = 0
-    emergencyStopActive = true
-    try {
-      const stopPollerPromise = stopDeviceRunPoller()
-      activeDeviceRunAbort?.abort()
-      const runningTask = activeDeviceRunTask
-      if (runningTask !== undefined) {
+  const triggerEmergencyStop = (): Promise<{ readonly ok: boolean; readonly cancelled: number; readonly error?: string }> => {
+    if (inFlightEmergencyStop !== undefined) {
+      return inFlightEmergencyStop
+    }
+    const execute = async (): Promise<{ readonly ok: boolean; readonly cancelled: number; readonly error?: string }> => {
+      let cancelled = 0
+      emergencyStopActive = true
+      try {
+        const stopPollerPromise = stopDeviceRunPoller()
+        activeDeviceRunAbort?.abort()
+        const runningTask = activeDeviceRunTask
+        if (runningTask !== undefined) {
+          await Promise.race([
+            runningTask.catch(() => undefined),
+            new Promise<void>((resolveWait) => setTimeout(resolveWait, 3_500)),
+          ])
+        }
         await Promise.race([
-          runningTask.catch(() => undefined),
-          new Promise<void>((resolveWait) => setTimeout(resolveWait, 3_500)),
+          stopPollerPromise,
+          new Promise<void>((resolveWait) => setTimeout(resolveWait, 1_000)),
         ])
-      }
-      await Promise.race([
-        stopPollerPromise,
-        new Promise<void>((resolveWait) => setTimeout(resolveWait, 1_000)),
-      ])
-      if (enterprise.active()) {
-        const currentDevId = enterprise.currentDeviceId()
-        const { runs } = await enterprise.listRuns()
-        for (const item of runs) {
-          const rec = item !== null && typeof item === 'object' ? item as Record<string, unknown> : undefined
-          const runId = typeof rec?.['id'] === 'string' ? rec['id'] : ''
-          const status = typeof rec?.['status'] === 'string' ? rec['status'] : ''
-          const targetDev = typeof rec?.['deviceId'] === 'string'
-            ? rec['deviceId']
-            : typeof rec?.['device_id'] === 'string'
-              ? rec['device_id']
-              : typeof rec?.['targetDeviceId'] === 'string'
-                ? rec['targetDeviceId']
-                : typeof rec?.['target_device_id'] === 'string'
-                  ? rec['target_device_id']
-                  : ''
-          const active = status === 'queued'
-            || status === 'leased'
-            || status === 'running'
-            || status === 'awaiting_approval'
-            || status === 'awaiting_takeover'
-          const matchesThisDevice = currentDevId !== undefined && targetDev === currentDevId
-          if (runId !== '' && active && matchesThisDevice) {
-            cancelled += await enterprise.cancelRun(runId, 'emergency_stop').then(() => 1, () => 0)
+        if (enterprise.active()) {
+          const res = await enterprise.emergencyStopDeviceRuns('emergency_stop')
+          cancelled = res.cancelled
+          if (!res.ok || res.remainingActive > 0 || res.failedRunIds.length > 0) {
+            emergencyStopLatched = true
+            const detail = res.error
+              ?? `emergency_stop_incomplete:remaining=${String(res.remainingActive)},failed=${String(res.failedRunIds.length)}`
+            emergencyStopLastError = detail
+            broadcastStatus()
+            return { ok: false, cancelled, error: detail }
           }
         }
+        emergencyStopLatched = false
+        emergencyStopLastError = undefined
+        broadcastStatus()
+        return { ok: true, cancelled }
+      } catch (error) {
+        emergencyStopLatched = true
+        const detail = error instanceof Error ? error.message : String(error)
+        emergencyStopLastError = detail
+        broadcastStatus()
+        return { ok: false, cancelled, error: detail }
       }
-      broadcastStatus()
-      return { ok: true, cancelled }
-    } catch (error) {
-      return { ok: false, cancelled, error: error instanceof Error ? error.message : String(error) }
-    } finally {
-      emergencyStopActive = false
-      syncDeviceRunPoller()
     }
+    const run = execute().finally(() => {
+      if (inFlightEmergencyStop === run) {
+        inFlightEmergencyStop = undefined
+        emergencyStopActive = false
+        syncDeviceRunPoller()
+      }
+    })
+    inFlightEmergencyStop = run
+    return run
+  }
+
+  const clearEmergencyStopLatchOnReenable = async (): Promise<{ readonly ok: boolean; readonly error?: string }> => {
+    if (!emergencyStopLatched) return { ok: true }
+    const res = await triggerEmergencyStop()
+    return res.ok ? { ok: true } : { ok: false, ...(res.error !== undefined ? { error: res.error } : {}) }
   }
 
   const syncEmergencyStopShortcut = (): void => {
@@ -2604,7 +2620,11 @@ export function createProExtension(): ProExtensionHooks {
     const accel = settings.emergencyStopShortcut ?? DEFAULT_EMERGENCY_STOP_SHORTCUT
     let registered = false
     try {
-      registered = globalShortcut.register(accel, () => { void triggerEmergencyStop() })
+      registered = globalShortcut.register(accel, () => {
+        void triggerEmergencyStop().then((res) => {
+          if (!res.ok) console.warn('[pro] emergency stop shortcut failed:', res.error)
+        })
+      })
     } catch (_registerErr) {
       // Ignore invalid or OS-reserved global shortcut accelerators.
     }
@@ -2675,8 +2695,13 @@ export function createProExtension(): ProExtensionHooks {
       onWebUiLoaded: () => macFolderAccess.onWebUiLoaded(),
       sendNavigate,
       onEmergencyStop: triggerEmergencyStop,
+      onReenableRemoteDispatch: clearEmergencyStopLatchOnReenable,
       syncEmergencyStopShortcut,
-      reapplyEnterpriseOverlay: () => enterprise.reapplyLocalFiles().changed,
+      reapplyEnterpriseOverlay: () => {
+        const changed = enterprise.reapplyLocalFiles().changed
+        if (changed) nodeModeRestartRequired = true
+        return changed
+      },
       syncDeviceRunPoller,
       showSaveDialog: async (options) => {
         const mainWin = bridgeContext?.getMainWindow()
@@ -3209,6 +3234,7 @@ export function createProExtension(): ProExtensionHooks {
       activeHostProxySignature = networkProxySignature(normalizeDesktopProxyMode(settings.networkProxyMode), settings.networkProxyUrl, resolvedSystemProxy)
       activeHostRegistrySignature = pluginRegistrySignature(normalizePluginRegistryMode(settings.pluginRegistryMode), settings.pluginRegistryUrl)
       agentRuntimeRestartPending = false
+      nodeModeRestartRequired = false
       return {
         environment: launchEnv,
         primaryRuntime,

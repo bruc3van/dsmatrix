@@ -8,9 +8,17 @@
  */
 
 import { randomBytes } from 'node:crypto'
+import { realpathSync } from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
+import { isAbsolute, join, relative, resolve } from 'node:path'
 import { buildEffectiveDlpRules, compileDlpEngine } from '@dsmatrix/security-policy/dlp'
+import {
+  isPathInsideRoot,
+  isSensitiveArtifactName,
+  readBoundedFileForArtifact,
+  uploadBufferToBridgeArtifact,
+} from './artifact-upload.ts'
 import { redactPayloadStrings } from './telemetry.ts'
 import type {
   EnterpriseHostSessionRunnerConfig,
@@ -44,6 +52,7 @@ type HostRunStreamMessage = HostRunExecuteMessage | HostRunCancelMessage
 const MAX_SSE_BUFFER_BYTES = 1024 * 1024
 const MAX_EVENT_PAYLOAD_BYTES = 60 * 1024
 const MAX_ASSISTANT_REPLY_BYTES = 16 * 1024
+const MAX_PRESENTED_ARTIFACTS_PER_RUN = 100
 const RECONNECT_MIN_MS = 1_000
 const RECONNECT_MAX_MS = 15_000
 
@@ -280,9 +289,96 @@ export function attachHostSessionRunnerModule(
     let presetSession: SessionLike | undefined
     let presetChanged = false
     let eventChain: Promise<void> = Promise.resolve()
+    let artifactChain: Promise<void> = Promise.resolve()
+    const uploadedArtifactKeys = new Set<string>()
+    let presentedArtifactAttempts = 0
     let turnEndReason: { kind?: string; error?: { code?: string; message?: string } } | undefined
     let unrecoveredError: unknown
     let lastAssistantReplyText: string | undefined
+
+    const handlePresentedArtifacts = async (session: SessionLike, data: unknown): Promise<void> => {
+      if (
+        uploadedArtifactKeys.size >= MAX_PRESENTED_ARTIFACTS_PER_RUN
+        || presentedArtifactAttempts >= MAX_PRESENTED_ARTIFACTS_PER_RUN
+      ) {
+        return
+      }
+      const files = (data !== null && typeof data === 'object' && 'files' in data && Array.isArray((data as { files: unknown }).files))
+        ? (data as { files: Array<{ path?: unknown }> }).files
+        : []
+      if (files.length === 0) return
+      const liveRoots: string[] = []
+      const dshHome = (config.dshHome ?? process.env['DSH_HOME'] ?? '').trim()
+      const candidateRoots = [
+        ...(Array.isArray(config.allowedArtifactRoots) ? config.allowedArtifactRoots : []),
+        ...(config.workDir !== undefined && config.workDir.trim() !== '' ? [config.workDir.trim()] : []),
+        ...(session.header?.cwd !== undefined && session.header.cwd !== '' ? [session.header.cwd] : []),
+        ...(dshHome !== '' ? [join(dshHome, 'office-kit', 'outputs')] : []),
+      ]
+      for (const root of candidateRoots) {
+        let resolvedRoot: string | undefined
+        try {
+          resolvedRoot = realpathSync(resolve(root))
+        } catch (_missingRoot) {
+          // Skip roots that do not exist yet.
+        }
+        if (resolvedRoot !== undefined && !liveRoots.includes(resolvedRoot)) liveRoots.push(resolvedRoot)
+      }
+      // Fail-closed: never fall back to process.cwd() when no explicit session/artifact root exists.
+      if (liveRoots.length === 0) return
+      const baseDir = session.header?.cwd !== undefined && session.header.cwd !== ''
+        ? session.header.cwd
+        : (liveRoots[0] as string)
+      const artifactPath = `/host-runs/${encodeURIComponent(msg.runId)}/artifacts`
+      for (const entry of files) {
+        if (
+          runAc.signal.aborted
+          || uploadedArtifactKeys.size >= MAX_PRESENTED_ARTIFACTS_PER_RUN
+          || presentedArtifactAttempts >= MAX_PRESENTED_ARTIFACTS_PER_RUN
+        ) {
+          break
+        }
+        if (typeof entry?.path !== 'string' || entry.path.trim() === '') continue
+        const rawPath = entry.path.trim()
+        const candidatePath = isAbsolute(rawPath) ? resolve(rawPath) : resolve(baseDir, rawPath)
+        let realPath: string
+        try {
+          realPath = realpathSync(candidatePath)
+        } catch (_missingFile) {
+          // Skip presented files that disappeared before upload.
+          continue
+        }
+        if (isSensitiveArtifactName(realPath)) continue
+        const matchingRoot = liveRoots.find((root) => isPathInsideRoot(realPath, root))
+        if (matchingRoot === undefined) continue
+        const relPath = relative(matchingRoot, realPath).replaceAll('\\', '/')
+        let bounded: ReturnType<typeof readBoundedFileForArtifact>
+        try {
+          bounded = readBoundedFileForArtifact(realPath, liveRoots)
+        } catch (_readErr) {
+          // Unreadable or oversized presented file is skipped cleanly.
+          continue
+        }
+        if (bounded === undefined) continue
+        const dedupeKey = `${bounded.digest}:${relPath}`
+        if (uploadedArtifactKeys.has(dedupeKey)) continue
+        presentedArtifactAttempts += 1
+        let uploaded: { ok: boolean; status: number } | undefined
+        try {
+          uploaded = await uploadBufferToBridgeArtifact(
+            { endpoint: bridgeSocket, token: bridgeToken },
+            artifactPath,
+            relPath,
+            bounded.data,
+            bounded.contentType,
+            { signal: runAc.signal },
+          )
+        } catch (_uploadErr) {
+          // Best-effort presented artifact upload must not fail turn completion.
+        }
+        if (uploaded?.ok === true) uploadedArtifactKeys.add(dedupeKey)
+      }
+    }
 
     const markAbortedOutcome = (): void => {
       if (closed) {
@@ -353,6 +449,11 @@ export function attachHostSessionRunnerModule(
             if (dataObj?.reason !== undefined) {
               turnEndReason = dataObj.reason
             }
+          }
+          if (eventType === 'deliverables/presented') {
+            artifactChain = artifactChain
+              .then(() => handlePresentedArtifacts(session, ev.data))
+              .catch(() => undefined)
           }
           const formatVersion = typeof session.header?.version === 'number' ? session.header.version : 0
           const sanitizedEvent = recordAndSanitizeEvent(
@@ -460,6 +561,18 @@ export function attachHostSessionRunnerModule(
         activeRunsBySession.delete(msg.dshSessionId)
       }
       await eventChain
+      let artifactDrainTimer: ReturnType<typeof setTimeout> | undefined
+      await Promise.race([
+        artifactChain,
+        new Promise<void>((resolveDrain) => {
+          artifactDrainTimer = setTimeout(() => {
+            runAc.abort()
+            resolveDrain()
+          }, 15_000)
+          artifactDrainTimer.unref?.()
+        }),
+      ])
+      if (artifactDrainTimer !== undefined) clearTimeout(artifactDrainTimer)
       await postToBridge(bridgeSocket, bridgeToken, `/host-runs/${encodeURIComponent(msg.runId)}/complete`, {
         dshSessionId: msg.dshSessionId,
         exitCode,

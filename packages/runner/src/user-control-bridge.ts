@@ -14,7 +14,7 @@
  *   `@dsmatrix/plugin-enterprise-host` `auth`.
  */
 
-import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { chmodSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -108,6 +108,7 @@ export interface HostRunDispatchHooks {
     payload: Record<string, unknown>
     occurredAt: number
   }>) => Promise<void> | void
+  onArtifact?: (relPath: string, data: Buffer, contentType: string) => Promise<void> | void
   signal?: AbortSignal
   killGraceMs?: number
 }
@@ -135,6 +136,11 @@ export interface UserControlBridgeHandle {
 }
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024
+const MAX_HOST_ARTIFACT_BYTES = 20 * 1024 * 1024
+const MAX_HOST_ARTIFACT_CONCURRENCY = 4
+const MAX_HOST_ARTIFACTS_PER_RUN = 100
+const MAX_HOST_ARTIFACT_TOTAL_BYTES = 100 * 1024 * 1024
+const MAX_ARTIFACT_REL_PATH_LENGTH = 240
 const MAX_SSE_CLIENTS = 32
 const WEB_MANAGED_FORBIDDEN_ACTIONS = new Set([
   'use-personal',
@@ -142,6 +148,21 @@ const WEB_MANAGED_FORBIDDEN_ACTIONS = new Set([
   'sign-out-confirmed',
   'leave-organisation',
 ])
+
+function normalizeAndValidateArtifactRelPath(raw: string): string | undefined {
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) return undefined
+  }
+  const normalized = raw.trim().replaceAll('\\', '/')
+  if (normalized === '' || normalized.length > MAX_ARTIFACT_REL_PATH_LENGTH) return undefined
+  if (normalized.startsWith('/') || /^[A-Za-z]:/u.test(normalized)) return undefined
+  const segments = normalized.split('/')
+  for (const seg of segments) {
+    if (seg === '' || seg === '.' || seg === '..') return undefined
+  }
+  return segments.join('/')
+}
 
 function safeDecodeParam(raw: string): string {
   try {
@@ -173,23 +194,34 @@ function readRawBody(req: IncomingMessage, maxBytes = 8 * 1024 * 1024): Promise<
   return new Promise((resolveBody, rejectBody) => {
     const chunks: Buffer[] = []
     let total = 0
-    let oversized = false
+    let settled = false
+    const finishReject = (err: Error): void => {
+      if (settled) return
+      settled = true
+      chunks.length = 0
+      rejectBody(err)
+    }
     req.on('data', (chunk: Buffer) => {
+      if (settled) return
       total += chunk.byteLength
       if (total > maxBytes) {
-        if (!oversized) {
-          oversized = true
-          req.pause()
-          rejectBody(Object.assign(new Error('payload_too_large'), { status: 413 }))
-        }
+        req.pause()
+        finishReject(Object.assign(new Error('payload_too_large'), { status: 413 }))
         return
       }
       chunks.push(chunk)
     })
     req.on('end', () => {
-      if (!oversized) resolveBody(Buffer.concat(chunks))
+      if (settled) return
+      settled = true
+      resolveBody(Buffer.concat(chunks))
     })
-    req.on('error', rejectBody)
+    req.once('close', () => {
+      if (!settled && !req.complete) {
+        finishReject(new Error('client_closed'))
+      }
+    })
+    req.on('error', (err) => finishReject(err))
   })
 }
 
@@ -197,20 +229,26 @@ function readJson(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Reco
   return new Promise((resolveBody, rejectBody) => {
     const chunks: Buffer[] = []
     let total = 0
-    let tooLarge = false
+    let settled = false
+    const finishReject = (err: Error): void => {
+      if (settled) return
+      settled = true
+      chunks.length = 0
+      rejectBody(err)
+    }
     req.on('data', (chunk: Buffer) => {
-      if (tooLarge) return
+      if (settled) return
       total += chunk.byteLength
       if (total > maxBytes) {
-        tooLarge = true
         req.pause()
-        rejectBody(Object.assign(new Error('payload_too_large'), { status: 413 }))
+        finishReject(Object.assign(new Error('payload_too_large'), { status: 413 }))
         return
       }
       chunks.push(chunk)
     })
     req.on('end', () => {
-      if (tooLarge) return
+      if (settled) return
+      settled = true
       const raw = Buffer.concat(chunks).toString('utf8').trim()
       if (raw === '') {
         resolveBody({})
@@ -227,7 +265,12 @@ function readJson(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Reco
         rejectBody(Object.assign(new Error('invalid_json'), { status: 400 }))
       }
     })
-    req.on('error', rejectBody)
+    req.once('close', () => {
+      if (!settled && !req.complete) {
+        finishReject(new Error('client_closed'))
+      }
+    })
+    req.on('error', (err) => finishReject(err))
   })
 }
 
@@ -253,6 +296,11 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
     client: ServerResponse
     resolve: (result: HostRunCompletePayload) => void
     onEvents?: HostRunDispatchHooks['onEvents']
+    onArtifact?: HostRunDispatchHooks['onArtifact']
+    inFlightArtifacts: Set<Promise<void>>
+    completing: boolean
+    artifactCount: number
+    artifactBytes: number
   }>()
 
   const notifyHostRunnerWaiters = (ready: boolean): void => {
@@ -384,12 +432,127 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
         return
       }
 
+      const hostRunArtifactMatch = /^\/host-runs\/([^/]+)\/artifacts$/u.exec(path)
+      if (method === 'POST' && hostRunArtifactMatch !== null) {
+        const runId = safeDecodeParam(hostRunArtifactMatch[1] ?? '')
+        const pending = pendingHostRuns.get(runId)
+        if (pending === undefined) {
+          req.resume()
+          sendJson(res, 404, { error: 'host_run_not_found' })
+          return
+        }
+        if (pending.completing) {
+          req.resume()
+          sendJson(res, 409, { error: 'host_run_completing' })
+          return
+        }
+        if (pending.onArtifact === undefined) {
+          req.resume()
+          sendJson(res, 501, { error: 'artifact_upload_unavailable' })
+          return
+        }
+        if (pending.inFlightArtifacts.size >= MAX_HOST_ARTIFACT_CONCURRENCY) {
+          req.resume()
+          sendJson(res, 429, { error: 'too_many_concurrent_artifacts' })
+          return
+        }
+        if (pending.artifactCount + pending.inFlightArtifacts.size >= MAX_HOST_ARTIFACTS_PER_RUN) {
+          req.resume()
+          sendJson(res, 429, { error: 'artifact_count_limit_exceeded' })
+          return
+        }
+        if (pending.artifactBytes >= MAX_HOST_ARTIFACT_TOTAL_BYTES) {
+          req.resume()
+          sendJson(res, 413, { error: 'artifact_total_bytes_exceeded' })
+          return
+        }
+        const queryRel = url.searchParams.get('relPath')
+        const rawQueryRel = queryRel !== null && queryRel.trim() !== '' ? queryRel : undefined
+        const rawHeaderRel = typeof req.headers['x-artifact-rel-path'] === 'string'
+          ? safeDecodeParam(req.headers['x-artifact-rel-path'].trim())
+          : undefined
+        const nonEmptyHeaderRel = rawHeaderRel !== undefined && rawHeaderRel.trim() !== '' ? rawHeaderRel : undefined
+        if (
+          rawQueryRel !== undefined
+          && nonEmptyHeaderRel !== undefined
+          && rawQueryRel.trim() !== nonEmptyHeaderRel.trim()
+        ) {
+          req.resume()
+          sendJson(res, 400, { error: 'artifact_path_mismatch' })
+          return
+        }
+        const relPath = normalizeAndValidateArtifactRelPath(rawQueryRel ?? nonEmptyHeaderRel ?? '')
+        if (relPath === undefined) {
+          req.resume()
+          sendJson(res, 400, { error: 'invalid_artifact_path' })
+          return
+        }
+        const onArtifact = pending.onArtifact
+        let artifactOutcome: { sha256: string; sizeBytes: number } | undefined
+        const uploadTask = (async () => {
+          const remainingBudget = MAX_HOST_ARTIFACT_TOTAL_BYTES - pending.artifactBytes
+          if (remainingBudget <= 0) {
+            throw Object.assign(new Error('artifact_total_bytes_exceeded'), { status: 413 })
+          }
+          const data = await readRawBody(req, Math.min(MAX_HOST_ARTIFACT_BYTES, remainingBudget))
+          if (pending.artifactBytes + data.byteLength > MAX_HOST_ARTIFACT_TOTAL_BYTES) {
+            throw Object.assign(new Error('artifact_total_bytes_exceeded'), { status: 413 })
+          }
+          const computedSha = createHash('sha256').update(data).digest('hex')
+          const providedSha = typeof req.headers['x-dsmatrix-content-sha256'] === 'string'
+            ? req.headers['x-dsmatrix-content-sha256'].trim().toLowerCase()
+            : computedSha
+          if (providedSha !== computedSha) {
+            throw Object.assign(new Error('sha256_mismatch'), { status: 400 })
+          }
+          const contentType = typeof req.headers['content-type'] === 'string' && req.headers['content-type'].trim() !== ''
+            ? req.headers['content-type'].trim()
+            : 'application/octet-stream'
+          pending.artifactCount += 1
+          pending.artifactBytes += data.byteLength
+          try {
+            await onArtifact(relPath, data, contentType)
+          } catch (uploadErr) {
+            pending.artifactCount = Math.max(0, pending.artifactCount - 1)
+            pending.artifactBytes = Math.max(0, pending.artifactBytes - data.byteLength)
+            throw uploadErr
+          }
+          artifactOutcome = { sha256: computedSha, sizeBytes: data.byteLength }
+        })()
+        const tracked = uploadTask.then(() => undefined, () => undefined)
+        pending.inFlightArtifacts.add(tracked)
+        try {
+          await uploadTask
+        } finally {
+          pending.inFlightArtifacts.delete(tracked)
+        }
+        sendJson(res, 201, {
+          ok: true,
+          relPath,
+          sha256: artifactOutcome?.sha256 ?? '',
+          sizeBytes: artifactOutcome?.sizeBytes ?? 0,
+        })
+        return
+      }
+
       const hostRunCompleteMatch = /^\/host-runs\/([^/]+)\/complete$/u.exec(path)
       if (method === 'POST' && hostRunCompleteMatch !== null) {
         const runId = safeDecodeParam(hostRunCompleteMatch[1] ?? '')
         const body = await readJson(req)
         const pending = pendingHostRuns.get(runId)
         if (pending !== undefined) {
+          pending.completing = true
+          if (pending.inFlightArtifacts.size > 0) {
+            let drainTimer: ReturnType<typeof setTimeout> | undefined
+            await Promise.race([
+              Promise.allSettled([...pending.inFlightArtifacts]),
+              new Promise<void>((resolveDrain) => {
+                drainTimer = setTimeout(resolveDrain, 10_000)
+                drainTimer.unref?.()
+              }),
+            ])
+            if (drainTimer !== undefined) clearTimeout(drainTimer)
+          }
           pendingHostRuns.delete(runId)
           pending.resolve({
             ...(typeof body['dshSessionId'] === 'string' ? { dshSessionId: body['dshSessionId'] } : {}),
@@ -981,6 +1144,11 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
         pendingHostRuns.set(req.runId, {
           client: targetClient,
           ...(hooks?.onEvents !== undefined ? { onEvents: hooks.onEvents } : {}),
+          ...(hooks?.onArtifact !== undefined ? { onArtifact: hooks.onArtifact } : {}),
+          inFlightArtifacts: new Set(),
+          completing: false,
+          artifactCount: 0,
+          artifactBytes: 0,
           resolve: settle,
         })
         hooks?.signal?.addEventListener('abort', onAbort, { once: true })

@@ -241,6 +241,10 @@ export interface MemberRunItem {
   handed_off_to_run_id?: string | null
   dshSessionId?: string | null
   dsh_session_id?: string | null
+  imProvider?: string | null
+  im_provider?: string | null
+  imSessionId?: string | null
+  im_session_id?: string | null
   createdAt?: number | string
   queued_at?: number | string
   startedAt?: number | string | null
@@ -392,6 +396,9 @@ export interface ConnectionStatus {
   allowRemoteDispatch?: boolean
   emergencyStopShortcut?: string
   emergencyStopShortcutRegistered?: boolean
+  emergencyStopLatched?: boolean
+  emergencyStopLastError?: string
+  nodeModeRestartRequired?: boolean
   networkProxyMode?: 'system' | 'direct' | 'custom'
   networkProxyUrl?: string
   resolvedSystemProxy?: string
@@ -523,6 +530,8 @@ export interface WorkbenchKnowledgeSpace {
   fileCount: number
   totalBytes: number
   syncedFiles: number
+  lockedFiles?: string[]
+  lockedFilesCount?: number
   lastError?: string
 }
 
@@ -614,13 +623,14 @@ export interface WorkbenchKnowledgeActions {
   syncNow(): Promise<{ ok: boolean; error?: string }>
   setSubscription(spaceId: string, subscribed: boolean): Promise<{ ok: boolean; error?: string }>
   listSpaceDocuments(spaceId: string): Promise<{ ok: boolean; documents?: WorkbenchKnowledgeDocument[]; error?: string }>
+  listSpaceTree?(spaceId: string): Promise<{ ok: boolean; documents?: WorkbenchKnowledgeDocument[]; folders?: string[]; error?: string }>
   previewDocument(spaceId: string, relPath: string): Promise<{ ok: boolean; preview?: WorkbenchKnowledgePreview; error?: string }>
   downloadDocument(spaceId: string, relPath: string): Promise<{ ok: boolean; file?: WorkbenchKnowledgeDownload; error?: string }>
   uploadFile?(spaceId: string, relPath: string, file: File): Promise<{ ok: boolean; error?: string }>
   deleteDocument?(spaceId: string, docId: string): Promise<{ ok: boolean; error?: string }>
-  moveDocument?(spaceId: string, docId: string, nextRelPath: string): Promise<{ ok: boolean; error?: string }>
+  moveDocument?(spaceId: string, docId: string, nextRelPath: string, targetSpaceId?: string): Promise<{ ok: boolean; error?: string }>
   createFolder?(spaceId: string, path: string): Promise<{ ok: boolean; path?: string; error?: string }>
-  renameFolder?(spaceId: string, fromPrefix: string, toPrefix: string): Promise<{ ok: boolean; error?: string }>
+  renameFolder?(spaceId: string, fromPrefix: string, toPrefix: string, targetSpaceId?: string): Promise<{ ok: boolean; error?: string }>
   deleteFolder?(spaceId: string, path: string, recursive?: boolean): Promise<{ ok: boolean; error?: string }>
   listSpaceMembers?(spaceId: string): Promise<{ ok: boolean; members?: WorkbenchKnowledgeSpaceMember[]; error?: string }>
   listFolderPermissions?(spaceId: string): Promise<{ ok: boolean; permissions?: WorkbenchKnowledgeFolderPermission[]; error?: string }>
@@ -631,7 +641,7 @@ export interface WorkbenchKnowledgeActions {
   downloadSubmission?(submissionId: string): Promise<{ ok: boolean; file?: WorkbenchKnowledgeDownload; error?: string }>
   withdrawSubmission?(submissionId: string): Promise<{ ok: boolean; error?: string }>
   getOrgPicker?(): Promise<{ ok: boolean; data?: WorkbenchKnowledgeOrgPickerData; error?: string }>
-  createSpace?(payload: WorkbenchCreateKnowledgeSpaceInput): Promise<{ ok: boolean; space?: WorkbenchKnowledgeSpace; error?: string }>
+  createSpace?(payload: WorkbenchCreateKnowledgeSpaceInput): Promise<{ ok: boolean; space?: WorkbenchKnowledgeSpace; error?: string; errorCode?: string }>
   updateSpace?(spaceId: string, patch: WorkbenchUpdateKnowledgeSpaceInput): Promise<{ ok: boolean; space?: WorkbenchKnowledgeSpace; error?: string }>
   archiveSpace?(spaceId: string): Promise<{ ok: boolean; error?: string }>
   updateSpaceMembers?(spaceId: string, members: WorkbenchKnowledgeSpaceMemberWrite[]): Promise<{ ok: boolean; members?: WorkbenchKnowledgeSpaceMember[]; error?: string }>
@@ -886,6 +896,7 @@ export interface CordisClientContext {
       syncNow(signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgeSnapshot } | { ok: false; error: { message?: string; code?: string } }>
       setSubscription(spaceId: string, subscribed: boolean, signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgeSnapshot } | { ok: false; error: { message?: string; code?: string } }>
       listSpaceDocuments(spaceId: string, signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgeDocument[] } | { ok: false; error: { message?: string; code?: string } }>
+      listSpaceTree?(spaceId: string, signal?: AbortSignal): Promise<{ ok: true; value: { documents: WorkbenchKnowledgeDocument[]; folders: string[] } } | { ok: false; error: { message?: string; code?: string } }>
       previewDocument(spaceId: string, relPath: string, signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgePreview } | { ok: false; error: { message?: string; code?: string } }>
       downloadDocument(spaceId: string, relPath: string, signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgeDownload } | { ok: false; error: { message?: string; code?: string } }>
       beginUpload?(spaceId: string, relPath: string, title?: string, note?: string, totalBytes?: number, signal?: AbortSignal): Promise<{ ok: true; value: { uploadId: string } } | { ok: false; error: { message?: string; code?: string } }>
@@ -893,9 +904,9 @@ export interface CordisClientContext {
       finishUpload?(uploadId: string, signal?: AbortSignal): Promise<{ ok: true; value: { ok: boolean; id: string } } | { ok: false; error: { message?: string; code?: string } }>
       abortUpload?(uploadId: string, signal?: AbortSignal): Promise<{ ok: true; value: { ok: boolean } } | { ok: false; error: { message?: string; code?: string } }>
       deleteDocument?(spaceId: string, docId: string, signal?: AbortSignal): Promise<{ ok: true; value: { ok: boolean } } | { ok: false; error: { message?: string; code?: string } }>
-      moveDocument?(spaceId: string, docId: string, nextRelPath: string, signal?: AbortSignal): Promise<{ ok: true; value: { ok: boolean } } | { ok: false; error: { message?: string; code?: string } }>
+      moveDocument?(spaceId: string, docId: string, nextRelPath: string, targetSpaceId: string | undefined, signal?: AbortSignal): Promise<{ ok: true; value: { ok: boolean } } | { ok: false; error: { message?: string; code?: string } }>
       createFolder?(spaceId: string, path: string, signal?: AbortSignal): Promise<{ ok: true; value: { path: string; created: boolean } } | { ok: false; error: { message?: string; code?: string } }>
-      renameFolder?(spaceId: string, fromPrefix: string, toPrefix: string, signal?: AbortSignal): Promise<{ ok: true; value: { fromPrefix: string; toPrefix: string; movedDocuments: number } } | { ok: false; error: { message?: string; code?: string } }>
+      renameFolder?(spaceId: string, fromPrefix: string, toPrefix: string, targetSpaceId: string | undefined, signal?: AbortSignal): Promise<{ ok: true; value: { fromPrefix: string; toPrefix: string; targetSpaceId?: string; movedDocuments: number } } | { ok: false; error: { message?: string; code?: string } }>
       deleteFolder?(spaceId: string, path: string, recursive?: boolean, signal?: AbortSignal): Promise<{ ok: true; value: { path: string; deletedDocuments: number; deletedFolders: number } } | { ok: false; error: { message?: string; code?: string } }>
       listSpaceMembers?(spaceId: string, signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgeSpaceMember[] } | { ok: false; error: { message?: string; code?: string } }>
       listFolderPermissions?(spaceId: string, signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgeFolderPermission[] } | { ok: false; error: { message?: string; code?: string } }>
@@ -912,8 +923,14 @@ export interface CordisClientContext {
       updateSpaceMembers?(spaceId: string, members: WorkbenchKnowledgeSpaceMemberWrite[], signal?: AbortSignal): Promise<{ ok: true; value: WorkbenchKnowledgeSpaceMember[] } | { ok: false; error: { message?: string; code?: string } }>
     }
   }
+  connection?: {
+    readonly state?: SnapshotSource<'connected' | 'connecting' | 'disconnected' | string>
+  }
   sessions?: {
-    readonly list?: { getSnapshot(): { readonly phase?: string; readonly byId?: Readonly<Record<string, { readonly id: string; readonly updatedAt?: number; readonly retainedBy?: { readonly mainView?: number } }>> } }
+    readonly list?: {
+      getSnapshot(): { readonly phase?: string; readonly byId?: Readonly<Record<string, { readonly id: string; readonly updatedAt?: number; readonly retainedBy?: { readonly mainView?: number } }>> }
+      subscribe?(listener: () => void): () => void
+    }
     binding?(sessionId: string): unknown
     scope?(sessionId: string): unknown
   }
@@ -922,6 +939,7 @@ export interface CordisClientContext {
     initializeDefault?(signal?: AbortSignal): Promise<{ readonly workspaceId?: unknown } | undefined>
   }
   uiWorkspace?: {
+    openSession?(sessionId: string): void
     openWorkspace?(workspaceId: unknown, onSession?: (sessionId: string) => void): Promise<unknown>
   }
   conversation?: {

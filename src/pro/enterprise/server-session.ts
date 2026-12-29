@@ -1474,13 +1474,41 @@ export class ServerSession {
   }
 
   /** List personal runs and owned service-account runs for the current member (protocol >= 16). */
-  async listRuns(status?: string): Promise<{ runs: unknown[]; ownedServiceRuns: unknown[] }> {
-    const query = status !== undefined && status !== '' ? `?status=${encodeURIComponent(status)}` : undefined
+  async listRuns(
+    status?: string,
+    options?: { deviceId?: string; cursor?: string; ownedCursor?: string; limit?: number },
+  ): Promise<{
+    runs: unknown[]
+    ownedServiceRuns: unknown[]
+    hasMore?: boolean
+    nextCursor?: string | null
+    ownedServiceHasMore?: boolean
+    ownedServiceNextCursor?: string | null
+  }> {
+    const params = new URLSearchParams()
+    if (status !== undefined && status !== '') params.set('status', status)
+    if (options?.deviceId !== undefined && options.deviceId !== '') params.set('deviceId', options.deviceId)
+    if (options?.cursor !== undefined && options.cursor !== '') params.set('cursor', options.cursor)
+    if (options?.ownedCursor !== undefined && options.ownedCursor !== '') params.set('ownedCursor', options.ownedCursor)
+    if (options?.limit !== undefined && Number.isFinite(options.limit)) params.set('limit', String(Math.floor(options.limit)))
+    const qs = params.toString()
+    const query = qs !== '' ? `?${qs}` : undefined
     const response = await this.call('GET', API.runs, undefined, { ...(query !== undefined ? { query } : {}), returnClientError: true })
-    const body = await this.unwrapBusinessJson<{ runs?: unknown; ownedServiceRuns?: unknown }>(response, 1024 * 1024, 'runs list')
+    const body = await this.unwrapBusinessJson<{
+      runs?: unknown
+      ownedServiceRuns?: unknown
+      hasMore?: unknown
+      nextCursor?: unknown
+      ownedServiceHasMore?: unknown
+      ownedServiceNextCursor?: unknown
+    }>(response, 1024 * 1024, 'runs list')
     return {
       runs: Array.isArray(body?.runs) ? body.runs : [],
       ownedServiceRuns: Array.isArray(body?.ownedServiceRuns) ? body.ownedServiceRuns : [],
+      ...(typeof body?.hasMore === 'boolean' ? { hasMore: body.hasMore } : {}),
+      ...(typeof body?.nextCursor === 'string' || body?.nextCursor === null ? { nextCursor: body.nextCursor } : {}),
+      ...(typeof body?.ownedServiceHasMore === 'boolean' ? { ownedServiceHasMore: body.ownedServiceHasMore } : {}),
+      ...(typeof body?.ownedServiceNextCursor === 'string' || body?.ownedServiceNextCursor === null ? { ownedServiceNextCursor: body.ownedServiceNextCursor } : {}),
     }
   }
 
@@ -1500,6 +1528,158 @@ export class ServerSession {
   async cancelRun(runId: string, reason?: string): Promise<unknown> {
     const response = await this.call('POST', `${API.runs}/${encodeURIComponent(runId)}/cancel`, reason !== undefined ? { reason } : {}, { returnClientError: true })
     return await this.unwrapBusinessJson<unknown>(response, 128 * 1024, 'cancel run')
+  }
+
+  /** Atomically cancel all active runs targeting this device (protocol >= 18), with paginated fallback for older servers. */
+  async emergencyStopDeviceRuns(reason = 'emergency_stop'): Promise<{
+    ok: boolean
+    cancelled: number
+    remainingActive: number
+    failedRunIds: string[]
+    error?: string
+  }> {
+    const response = await this.call('POST', API.deviceRunsEmergencyStop, { reason }, { returnClientError: true })
+    if (response.status !== 404) {
+      const body = await this.unwrapBusinessJson<{
+        ok?: unknown
+        cancelled?: unknown
+        remainingActive?: unknown
+        failedRunIds?: unknown
+      }>(response, 128 * 1024, 'emergency stop device runs')
+      const cancelled = typeof body?.cancelled === 'number' ? body.cancelled : 0
+      const remainingActive = typeof body?.remainingActive === 'number' ? body.remainingActive : 0
+      const failedRunIds = Array.isArray(body?.failedRunIds)
+        ? body.failedRunIds.filter((v): v is string => typeof v === 'string')
+        : []
+      return {
+        ok: body?.ok === true && remainingActive === 0 && failedRunIds.length === 0,
+        cancelled,
+        remainingActive,
+        failedRunIds,
+      }
+    }
+    await drainResponse(response)
+    const currentDevId = this.device().record.deviceId ?? ''
+    if (currentDevId === '') {
+      return { ok: false, cancelled: 0, remainingActive: 0, failedRunIds: [], error: 'device_not_enrolled' }
+    }
+    const activeStatuses = ['queued', 'leased', 'running', 'awaiting_approval', 'awaiting_takeover'] as const
+    const seen = new Set<string>()
+    let cancelled = 0
+    const failedRunIds: string[] = []
+    let paginationTruncated = false
+    for (const status of activeStatuses) {
+      let cursor: string | undefined
+      let ownedCursor: string | undefined
+      let personalDone = false
+      let ownedDone = false
+      for (let page = 0; page < 20; page += 1) {
+        const res = await this.listRuns(status, {
+          deviceId: currentDevId,
+          limit: 200,
+          ...(cursor !== undefined ? { cursor } : {}),
+          ...(ownedCursor !== undefined ? { ownedCursor } : {}),
+        })
+        const items = [
+          ...(!personalDone ? res.runs : []),
+          ...(!ownedDone ? res.ownedServiceRuns : []),
+        ]
+        for (const item of items) {
+          const rec = item !== null && typeof item === 'object' ? item as Record<string, unknown> : undefined
+          const runId = typeof rec?.['id'] === 'string' ? rec['id'] : ''
+          const targetDev = typeof rec?.['deviceId'] === 'string'
+            ? rec['deviceId']
+            : typeof rec?.['device_id'] === 'string'
+              ? rec['device_id']
+              : ''
+          if (runId === '' || targetDev !== currentDevId || seen.has(runId)) continue
+          seen.add(runId)
+          try {
+            await this.cancelRun(runId, reason)
+            cancelled += 1
+          } catch (_cancelFailed) {
+            // Track failed run ID so caller does not report false success.
+            failedRunIds.push(runId)
+          }
+        }
+        if (!personalDone) {
+          const nextP = res.hasMore === true && typeof res.nextCursor === 'string' ? res.nextCursor : undefined
+          if (nextP === undefined) personalDone = true
+          else cursor = nextP
+        }
+        if (!ownedDone) {
+          const nextO = res.ownedServiceHasMore === true && typeof res.ownedServiceNextCursor === 'string' ? res.ownedServiceNextCursor : undefined
+          if (nextO === undefined) ownedDone = true
+          else ownedCursor = nextO
+        }
+        if (personalDone && ownedDone) break
+      }
+      if (!(personalDone && ownedDone)) {
+        paginationTruncated = true
+      }
+    }
+    let remainingActive = 0
+    const remainingSeen = new Set<string>()
+    for (const status of activeStatuses) {
+      let cursor: string | undefined
+      let ownedCursor: string | undefined
+      let personalDone = false
+      let ownedDone = false
+      for (let page = 0; page < 5; page += 1) {
+        const check = await this.listRuns(status, {
+          deviceId: currentDevId,
+          limit: 200,
+          ...(cursor !== undefined ? { cursor } : {}),
+          ...(ownedCursor !== undefined ? { ownedCursor } : {}),
+        })
+        const items = [
+          ...(!personalDone ? check.runs : []),
+          ...(!ownedDone ? check.ownedServiceRuns : []),
+        ]
+        for (const item of items) {
+          const rec = item !== null && typeof item === 'object' ? item as Record<string, unknown> : undefined
+          const runId = typeof rec?.['id'] === 'string' ? rec['id'] : ''
+          const targetDev = typeof rec?.['deviceId'] === 'string'
+            ? rec['deviceId']
+            : typeof rec?.['device_id'] === 'string'
+              ? rec['device_id']
+              : ''
+          if (targetDev === currentDevId && (runId === '' || !remainingSeen.has(runId))) {
+            if (runId !== '') remainingSeen.add(runId)
+            remainingActive += 1
+          }
+        }
+        if (!personalDone) {
+          const nextP = check.hasMore === true && typeof check.nextCursor === 'string' ? check.nextCursor : undefined
+          if (nextP === undefined) personalDone = true
+          else cursor = nextP
+        }
+        if (!ownedDone) {
+          const nextO = check.ownedServiceHasMore === true && typeof check.ownedServiceNextCursor === 'string' ? check.ownedServiceNextCursor : undefined
+          if (nextO === undefined) ownedDone = true
+          else ownedCursor = nextO
+        }
+        if (personalDone && ownedDone) break
+      }
+      if (!(personalDone && ownedDone)) {
+        paginationTruncated = true
+      }
+    }
+    if (paginationTruncated) {
+      return {
+        ok: false,
+        cancelled,
+        remainingActive,
+        failedRunIds,
+        error: 'emergency_stop_pagination_truncated',
+      }
+    }
+    return {
+      ok: failedRunIds.length === 0 && remainingActive === 0,
+      cancelled,
+      remainingActive,
+      failedRunIds,
+    }
   }
 
   /** Poll for the next queued device-targeted run on this desktop/computer_node. */

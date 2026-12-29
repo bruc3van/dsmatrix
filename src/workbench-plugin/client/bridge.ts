@@ -22,6 +22,13 @@ export type SettingsSectionId = 'general' | 'security' | 'runtime' | 'account' |
 
 export type CapabilitiesSubTab = 'all' | 'skills' | 'mcps' | 'plugins'
 
+export type ExecutionSubTab = 'tasks' | 'nodes' | 'im'
+
+export interface ExecutionDispatchDraft {
+  deviceId: string
+  sessionId: string
+}
+
 export type WorkbenchTabId =
   | 'overview'
   | 'capabilities'
@@ -80,6 +87,8 @@ export interface WorkbenchStoreState {
   activeTab: WorkbenchTabId
   settingsSection: SettingsSectionId
   capabilitiesSubTab: CapabilitiesSubTab
+  executionSubTab: ExecutionSubTab
+  dispatchDraft: ExecutionDispatchDraft | null
   focusedRunId: string | null
   quotaHighlightEpoch: number
   sidebarPinned: boolean
@@ -313,6 +322,8 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     activeTab: 'overview',
     settingsSection: 'general',
     capabilitiesSubTab: 'all',
+    executionSubTab: 'tasks',
+    dispatchDraft: null,
     focusedRunId: null,
     quotaHighlightEpoch: 0,
     sidebarPinned: true,
@@ -699,9 +710,29 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     }
   }
 
+  const setExecutionSubTab = (subTab: ExecutionSubTab): void => {
+    store.patch({ activeTab: 'execution', executionSubTab: subTab, quotaHighlightEpoch: 0 })
+  }
+
+  const openExecutionDispatch = (draft: ExecutionDispatchDraft): void => {
+    store.patch({
+      activeTab: 'execution',
+      executionSubTab: 'tasks',
+      dispatchDraft: draft,
+      quotaHighlightEpoch: 0,
+    })
+  }
+
+  const clearExecutionDispatchDraft = (): void => {
+    if (store.getSnapshot().dispatchDraft !== null) {
+      store.patch({ dispatchDraft: null })
+    }
+  }
+
   const focusExecutionRun = (runId: string): void => {
     store.patch({
       activeTab: 'execution',
+      executionSubTab: 'tasks',
       focusedRunId: runId,
       quotaHighlightEpoch: 0,
     })
@@ -794,6 +825,9 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     setActiveTab,
     setSettingsSection,
     setCapabilitiesSubTab,
+    setExecutionSubTab,
+    openExecutionDispatch,
+    clearExecutionDispatchDraft,
     clearQuotaHighlight,
     focusExecutionRun,
     clearFocusedRun,

@@ -178,19 +178,15 @@ const NAV: readonly NavGroup[] = [
     group: t('组织与终端'),
     items: [
       { href: '#/members', match: ['#/members', '#/departments', '#/identity'], label: t('成员与身份'), icon: 'people', count: () => counts.members },
-      { href: '#/devices', match: ['#/devices', '#/distribution', '#/updates'], label: t('设备与分发'), icon: 'device', count: () => counts.devices },
-      { href: '#/workspaces', label: t('云端工作区'), icon: 'gateway' },
+      { href: '#/devices', match: ['#/devices', '#/workspaces', '#/distribution', '#/updates'], label: t('设备与分发'), icon: 'device', count: () => counts.devices },
     ],
   },
   {
     group: t('自动执行'),
     items: [
-      { href: '#/schedules', label: t('定时任务'), icon: 'clock' },
-      { href: '#/runs', match: ['#/runs'], label: t('运行记录'), icon: 'play' },
-      { href: '#/approvals', label: t('审批与接管'), icon: 'checkCircle', warnCount: () => counts.pendingApprovals },
-      { href: '#/service-accounts', label: t('服务账号'), icon: 'bot' },
-      { href: '#/runners', label: t('执行节点'), icon: 'terminal' },
-      { href: '#/im-bindings', label: t('IM 渠道绑定'), icon: 'message' },
+      { href: '#/schedules', match: ['#/schedules', '#/runs', '#/approvals'], label: t('任务与审批'), icon: 'clock', warnCount: () => counts.pendingApprovals },
+      { href: '#/im-bindings', match: ['#/im-bindings'], label: t('IM 机器人'), icon: 'message' },
+      { href: '#/runners', match: ['#/runners', '#/service-accounts'], label: t('执行资源'), icon: 'terminal' },
     ],
   },
   {

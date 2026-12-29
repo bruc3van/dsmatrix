@@ -51,8 +51,9 @@ main{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;
 .stage{position:relative;display:flex;align-items:center;justify-content:center;border-radius:var(--dsw-radius-lg);border:.5px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2);overflow:hidden;max-width:100%;max-height:100%}
 canvas{display:block;max-width:100%;max-width:100cqi;max-height:calc(100dvh - 96px);max-height:100cqb;width:auto;height:auto;cursor:crosshair}
 canvas:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-alias-state-business-primary);outline-offset:-2px}
-.banner{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:20px;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-2)}
+.banner{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:20px;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-2);text-align:center}
 .banner.hidden{display:none}
+.banner button[hidden]{display:none}
 @media(max-width:767px){header{padding:10px 12px}.reason{max-width:100%;white-space:normal}}
 @media(pointer:coarse),(max-width:767px){button{height:44px;padding:0 14px}}
 `
@@ -80,6 +81,7 @@ export const VNC_VIEWER_JS = `(() => {
         cancelledPill: 'Terminated',
         cancelLabel: 'Terminate task',
         cancelConfirm: 'Click again to terminate',
+        reconnect: 'Reconnect',
         failed: 'Action failed',
         remaining: 'Remaining',
       }
@@ -95,6 +97,7 @@ export const VNC_VIEWER_JS = `(() => {
         cancelledPill: '已终止',
         cancelLabel: '终止任务',
         cancelConfirm: '再次点击确认终止',
+        reconnect: '重新连接',
         failed: '操作失败',
         remaining: '剩余',
       }
@@ -103,6 +106,8 @@ export const VNC_VIEWER_JS = `(() => {
   const statusEl = document.getElementById('vnc-status')
   const timerEl = document.getElementById('vnc-timer')
   const bannerEl = document.getElementById('vnc-banner')
+  const bannerTextEl = document.getElementById('vnc-banner-text')
+  const reconnectBtn = document.getElementById('btn-reconnect')
   const resumeBtn = document.getElementById('btn-resume')
   const cancelBtn = document.getElementById('btn-cancel')
   const ctx2d = canvas ? canvas.getContext('2d') : null
@@ -112,18 +117,21 @@ export const VNC_VIEWER_JS = `(() => {
     statusEl.textContent = text
     statusEl.className = 'pill' + (cls ? ' ' + cls : '')
   }
-  const showBanner = (text, isAlert) => {
+  const showBanner = (text, isAlert, allowReconnect) => {
     if (!bannerEl) return
     bannerEl.setAttribute('role', isAlert ? 'alert' : 'status')
-    bannerEl.textContent = text
+    if (bannerTextEl) bannerTextEl.textContent = text
+    else bannerEl.textContent = text
+    if (reconnectBtn) reconnectBtn.hidden = !(allowReconnect === true && !terminal && expiresAt > Date.now())
     bannerEl.classList.remove('hidden')
   }
   const hideBanner = () => {
+    if (reconnectBtn) reconnectBtn.hidden = true
     if (bannerEl) bannerEl.classList.add('hidden')
   }
 
   let ws = null
-  let closed = false
+  let terminal = false
   let cancelArmed = false
   let cancelArmTimer = null
 
@@ -145,14 +153,14 @@ export const VNC_VIEWER_JS = `(() => {
     const mm = String(Math.floor(remSec / 60)).padStart(2, '0')
     const ss = String(remSec % 60).padStart(2, '0')
     timerEl.textContent = T.remaining + ' ' + mm + ':' + ss
-    if (remSec <= 0 && !closed) {
-      closed = true
+    if (remSec <= 0 && !terminal) {
+      terminal = true
       clearInterval(countdownHandle)
       resetCancelArm()
       if (resumeBtn) resumeBtn.disabled = true
       if (cancelBtn) cancelBtn.disabled = true
       setStatus(T.expired, 'err')
-      showBanner(T.expired, true)
+      showBanner(T.expired, true, false)
       if (ws && ws.readyState <= 1) ws.close()
     }
   }
@@ -160,7 +168,7 @@ export const VNC_VIEWER_JS = `(() => {
   updateCountdown()
 
   const submitDecision = async (action) => {
-    if (!decisionUrl) return
+    if (terminal || !decisionUrl) return
     resetCancelArm()
     if (resumeBtn) resumeBtn.disabled = true
     if (cancelBtn) cancelBtn.disabled = true
@@ -173,16 +181,31 @@ export const VNC_VIEWER_JS = `(() => {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ action }),
       })
-      if (!res.ok) throw new Error('HTTP ' + res.status)
-      closed = true
+      if (!res.ok) {
+        let reasonText = 'HTTP ' + res.status
+        try {
+          const errBody = await res.json()
+          if (errBody && typeof errBody.message === 'string' && errBody.message.trim() !== '') {
+            reasonText = errBody.message.trim()
+          } else if (errBody && typeof errBody.error === 'string' && errBody.error.trim() !== '') {
+            reasonText = errBody.error.trim()
+          }
+        } catch (_ignoreJsonErr) {
+          // Non-JSON error response falls back to HTTP status text.
+        }
+        throw new Error(reasonText)
+      }
+      terminal = true
       if (ws && ws.readyState <= 1) ws.close()
       clearInterval(countdownHandle)
       const doneText = action === 'resume' ? T.resumed : T.cancelled
       const pillText = action === 'resume' ? T.resumedPill : T.cancelledPill
       setStatus(pillText, action === 'resume' ? 'ok' : 'err')
-      showBanner(doneText, action !== 'resume')
-    } catch (_err) {
-      setStatus(T.failed, 'err')
+      showBanner(doneText, action !== 'resume', false)
+    } catch (err) {
+      if (terminal) return
+      const detail = err && typeof err.message === 'string' && err.message ? (T.failed + ': ' + err.message) : T.failed
+      setStatus(detail, 'err')
       if (resumeBtn) resumeBtn.disabled = false
       if (cancelBtn) cancelBtn.disabled = false
     }
@@ -371,8 +394,9 @@ export const VNC_VIEWER_JS = `(() => {
     }
   }
 
+  const readOnly = root.dataset.readOnly === '1'
   const sendPointer = (ev) => {
-    if (!ws || ws.readyState !== WebSocket.OPEN || stage !== 'normal' || fbWidth <= 0 || fbHeight <= 0) return
+    if (readOnly || !ws || ws.readyState !== WebSocket.OPEN || stage !== 'normal' || fbWidth <= 0 || fbHeight <= 0) return
     const rect = canvas.getBoundingClientRect()
     if (rect.width <= 0 || rect.height <= 0) return
     const x = Math.max(0, Math.min(fbWidth - 1, Math.round((ev.clientX - rect.left) * fbWidth / rect.width)))
@@ -385,17 +409,6 @@ export const VNC_VIEWER_JS = `(() => {
   }
 
   const buttonBit = (button) => (button === 0 ? 1 : button === 1 ? 2 : button === 2 ? 4 : 0)
-  canvas.addEventListener('mousedown', (ev) => { ev.preventDefault(); canvas.focus(); pointerMask |= buttonBit(ev.button); sendPointer(ev) })
-  canvas.addEventListener('mouseup', (ev) => { ev.preventDefault(); pointerMask &= ~buttonBit(ev.button); sendPointer(ev) })
-  canvas.addEventListener('mousemove', (ev) => { sendPointer(ev) })
-  canvas.addEventListener('contextmenu', (ev) => { ev.preventDefault() })
-  canvas.addEventListener('wheel', (ev) => {
-    ev.preventDefault()
-    const bit = ev.deltaY < 0 ? 8 : 16
-    pointerMask |= bit; sendPointer(ev)
-    pointerMask &= ~bit; sendPointer(ev)
-  }, { passive: false })
-
   const keyToKeysym = (ev) => {
     const special = {
       Backspace: 0xff08, Tab: 0xff09, Enter: 0xff0d, Escape: 0xff1b,
@@ -412,7 +425,7 @@ export const VNC_VIEWER_JS = `(() => {
     return 0
   }
   const sendKey = (ev, down) => {
-    if (!ws || ws.readyState !== WebSocket.OPEN || stage !== 'normal') return
+    if (readOnly || !ws || ws.readyState !== WebSocket.OPEN || stage !== 'normal') return
     const sym = keyToKeysym(ev)
     if (sym === 0) return
     ev.preventDefault()
@@ -422,32 +435,71 @@ export const VNC_VIEWER_JS = `(() => {
     msg[6] = (sym >>> 8) & 0xff; msg[7] = sym & 0xff
     ws.send(msg)
   }
-  canvas.addEventListener('keydown', (ev) => sendKey(ev, true))
-  canvas.addEventListener('keyup', (ev) => sendKey(ev, false))
+  if (!readOnly) {
+    canvas.addEventListener('mousedown', (ev) => { ev.preventDefault(); canvas.focus(); pointerMask |= buttonBit(ev.button); sendPointer(ev) })
+    canvas.addEventListener('mouseup', (ev) => { ev.preventDefault(); pointerMask &= ~buttonBit(ev.button); sendPointer(ev) })
+    canvas.addEventListener('mousemove', (ev) => { sendPointer(ev) })
+    canvas.addEventListener('contextmenu', (ev) => { ev.preventDefault() })
+    canvas.addEventListener('wheel', (ev) => {
+      ev.preventDefault()
+      const bit = ev.deltaY < 0 ? 8 : 16
+      pointerMask |= bit; sendPointer(ev)
+      pointerMask &= ~bit; sendPointer(ev)
+    }, { passive: false })
+    canvas.addEventListener('keydown', (ev) => sendKey(ev, true))
+    canvas.addEventListener('keyup', (ev) => sendKey(ev, false))
+  }
 
-  setStatus(T.connecting, 'warn')
-  showBanner(T.connecting, false)
-  ws = new WebSocket(wsUrl)
-  ws.binaryType = 'arraybuffer'
-  ws.addEventListener('message', (ev) => {
-    if (ev.data instanceof ArrayBuffer) {
-      appendBytes(new Uint8Array(ev.data))
-      processRfb()
+  const connectWs = () => {
+    if (terminal || expiresAt <= Date.now()) return
+    if (ws && ws.readyState <= 1) {
+      try { ws.close() } catch (_ignoreCloseErr) { /* Socket may already be closing or closed before reconnect. */ }
     }
-  })
-  ws.addEventListener('close', () => {
-    if (!closed) {
-      closed = true
+    buf = new Uint8Array(0)
+    stage = 'version'
+    rectsRemaining = 0
+    waitingRectHeader = false
+    curRect = null
+    pointerMask = 0
+    setStatus(T.connecting, 'warn')
+    showBanner(T.connecting, false, false)
+    const sock = new WebSocket(wsUrl)
+    ws = sock
+    sock.binaryType = 'arraybuffer'
+    sock.addEventListener('message', (ev) => {
+      if (ws !== sock) return
+      if (ev.data instanceof ArrayBuffer) {
+        appendBytes(new Uint8Array(ev.data))
+        processRfb()
+      }
+    })
+    sock.addEventListener('close', () => {
+      if (ws !== sock || terminal) return
       setStatus(T.disconnected, 'err')
-      showBanner(T.disconnected, true)
-    }
-  })
-  ws.addEventListener('error', () => {
-    if (!closed) {
+      showBanner(T.disconnected, true, true)
+    })
+    sock.addEventListener('error', () => {
+      if (ws !== sock || terminal) return
       setStatus(T.disconnected, 'err')
-      showBanner(T.disconnected, true)
+      showBanner(T.disconnected, true, true)
+    })
+  }
+  const scrubTicketFromUrl = () => {
+    if (typeof history === 'undefined' || typeof history.replaceState !== 'function') return
+    const cleanUrl = new URL(location.href)
+    if (!cleanUrl.searchParams.has('ticket')) return
+    cleanUrl.searchParams.delete('ticket')
+    try {
+      history.replaceState(null, '', cleanUrl.pathname + cleanUrl.search + cleanUrl.hash)
+    } catch (_ignoreHistoryErr) {
+      // History API may be restricted in sandboxed contexts; cookie auth still works.
     }
-  })
+  }
+  if (reconnectBtn) {
+    reconnectBtn.addEventListener('click', () => { connectWs() })
+  }
+  connectWs()
+  scrubTicketFromUrl()
 })()
 `
 
@@ -456,6 +508,8 @@ export function renderVncTakeoverPage(params: VncTakeoverPageParams): string {
   const title = isEn ? 'DSMatrix timed remote takeover' : 'DSMatrix 限时远程接管'
   const resumeLabel = isEn ? 'Done, resume task' : '已完成，继续执行'
   const cancelLabel = isEn ? 'Terminate task' : '终止任务'
+  const reconnectLabel = isEn ? 'Reconnect' : '重新连接'
+  const viewOnlyLabel = isEn ? 'View only' : '仅观看模式'
   const connectingLabel = isEn ? 'Connecting to virtual desktop…' : '正在连接云端虚拟桌面…'
   const canvasLabel = isEn ? 'Virtual desktop screen' : '虚拟桌面画面'
   const remSec = Math.max(0, Math.ceil((params.expiresAtMs - Date.now()) / 1000))
@@ -463,7 +517,7 @@ export function renderVncTakeoverPage(params: VncTakeoverPageParams): string {
   const actionsHtml = params.canDecide
     ? `<button id="btn-resume" class="primary" type="button">${escapeHtml(resumeLabel)}</button>`
       + `<button id="btn-cancel" class="danger" type="button">${escapeHtml(cancelLabel)}</button>`
-    : ''
+    : `<span class="pill" id="vnc-view-only">${escapeHtml(viewOnlyLabel)}</span>`
   return `<!doctype html>
 <html lang="${isEn ? 'en' : 'zh-CN'}">
 <head>
@@ -474,11 +528,11 @@ export function renderVncTakeoverPage(params: VncTakeoverPageParams): string {
 <link rel="stylesheet" href="/v1/assets/vnc-viewer.css">
 </head>
 <body>
-<div id="vnc-root" data-device-id="${escapeHtml(params.deviceId)}" data-approval-id="${escapeHtml(params.approvalId)}" data-expires-at="${String(params.expiresAtMs)}" data-decision-url="${escapeHtml(params.decisionEndpoint)}" data-ticket="${escapeHtml(params.ticket ?? '')}" data-lang="${params.lang}"></div>
+<div id="vnc-root" data-device-id="${escapeHtml(params.deviceId)}" data-approval-id="${escapeHtml(params.approvalId)}" data-expires-at="${String(params.expiresAtMs)}" data-decision-url="${escapeHtml(params.decisionEndpoint)}" data-ticket="${escapeHtml(params.ticket ?? '')}" data-read-only="${params.canDecide ? '0' : '1'}" data-lang="${params.lang}"></div>
 <header>
   <div class="meta">
     <h1>${escapeHtml(params.deviceLabel)}</h1>
-    <span class="reason">${escapeHtml(params.reason)}</span>
+    <span class="reason" title="${escapeHtml(params.reason)}">${escapeHtml(params.reason)}</span>
     <span id="vnc-status" class="pill warn" role="status" aria-live="polite" aria-atomic="true">${escapeHtml(connectingLabel)}</span>
     <span id="vnc-timer" class="pill">${escapeHtml(initialTimer)}</span>
   </div>
@@ -487,7 +541,7 @@ export function renderVncTakeoverPage(params: VncTakeoverPageParams): string {
 <main>
   <div class="stage">
     <canvas id="vnc-canvas" tabindex="0" width="1280" height="800" role="application" aria-label="${escapeHtml(canvasLabel)}"></canvas>
-    <div id="vnc-banner" class="banner" role="status">${escapeHtml(connectingLabel)}</div>
+    <div id="vnc-banner" class="banner" role="status"><span id="vnc-banner-text">${escapeHtml(connectingLabel)}</span><button id="btn-reconnect" type="button" hidden>${escapeHtml(reconnectLabel)}</button></div>
   </div>
 </main>
 <script src="/v1/assets/vnc-viewer.js"></script>

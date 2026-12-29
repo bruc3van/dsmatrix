@@ -362,6 +362,14 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
           res.writeHead(204).end()
           return
         }
+        const waitMatch = /^\/containers\/([^/]+)\/wait$/u.exec(url.pathname)
+        if (method === 'POST' && waitMatch !== null) {
+          const name = decodeURIComponent(waitMatch[1])
+          const entry = containerStates.get(name)
+          if (entry !== undefined) entry.running = false
+          send(200, { StatusCode: 0 })
+          return
+        }
         const stopMatch = /^\/containers\/([^/]+)\/stop$/u.exec(url.pathname)
         if (method === 'POST' && stopMatch !== null) {
           const name = decodeURIComponent(stopMatch[1])
@@ -580,6 +588,23 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
       assert.equal(containerStates.has('dsmatrix-workspace-legacy01'), true, 'ensure() must create standardized dsmatrix-workspace-* container')
       const migratedPayload = createdPayloads.find((p) => p.name === 'dsmatrix-workspace-legacy01')
       assert.deepEqual(migratedPayload?.body?.HostConfig?.Binds, ['dsm-ws-default-ws_legacy01:/data/workspace'], 'legacy volumeRef must stay mounted across rename')
+      const volfixPayload = createdPayloads.find((p) => p.name.startsWith('dsmatrix-volfix-legacy01-'))
+      assert.ok(volfixPayload !== undefined, 'legacy volume without dsmatrix.uid=10001 must run hardened volume UID reconciliation helper')
+      assert.equal(volfixPayload.body.User, '0:0')
+      assert.equal(volfixPayload.body.HostConfig.NetworkMode, 'none')
+      assert.deepEqual(volfixPayload.body.HostConfig.Binds, ['dsm-ws-default-ws_legacy01:/data/workspace'])
+      assert.deepEqual(volfixPayload.body.HostConfig.CapDrop, ['ALL'])
+      assert.deepEqual(volfixPayload.body.HostConfig.CapAdd, ['CHOWN', 'FOWNER', 'DAC_OVERRIDE'])
+      assert.deepEqual(volfixPayload.body.HostConfig.SecurityOpt, ['no-new-privileges:true'])
+      assert.equal(volfixPayload.body.Labels['dsmatrix.managed'], undefined, 'reconcile helper must omit dsmatrix.managed=1')
+      assert.equal(volfixPayload.body.Labels['dsmatrix.helper'], 'volume-uid-reconcile')
+      assert.equal(containerStates.has(volfixPayload.name), false, 'reconcile helper container must be deleted after completion')
+      assert.equal(volumes.get('dsmatrix-workspace-alpha')?.Labels?.['dsmatrix.uid'], '10001', 'newly created workspace volume must be stamped with dsmatrix.uid=10001')
+      assert.equal(
+        createdPayloads.some((p) => p.name.startsWith('dsmatrix-volfix-alpha-')),
+        false,
+        'newly created volume stamped with dsmatrix.uid=10001 must not spawn reconcile helper',
+      )
       await driver.remove('ws_legacy01', { removeVolume: true, volumeRef: 'dsm-ws-default-ws_legacy01' })
 
       // 4d. Fallback volumeRef stays valid under VOLUME_REF_RE even for base64url leading `-`/`_` or 1-char suffix workspace IDs.
@@ -886,6 +911,7 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
         res.writeHead(401, {
           'content-type': 'application/json; charset=utf-8',
           'x-dsmatrix-auth-required': '1',
+          'x-dsmatrix-workspace-status': 'escalating',
         })
         res.end(JSON.stringify({ error: 'spoofed' }))
         return
@@ -1491,12 +1517,13 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
       const upstream401Body = await upstream401Html.text()
       assert.equal(upstream401Body.trim() === 'unauthorized', false, 'upstream 401 HTML response must not leak raw plain text unauthorized')
 
-      // Upstream spoofed x-dsmatrix-auth-required header must be stripped by reverse proxy.
+      // Upstream spoofed x-dsmatrix-auth-required and x-dsmatrix-workspace-status headers must be stripped by reverse proxy.
       const spoofedAuthRes = await fetch(base + `/app/${encodeURIComponent(aliceWsId)}/spoof-auth-required`, {
         headers: { cookie: aliceWebCookie, accept: 'application/json' },
       })
       assert.equal(spoofedAuthRes.status, 401)
       assert.equal(spoofedAuthRes.headers.get('x-dsmatrix-auth-required'), null, 'proxy must strip spoofed x-dsmatrix-auth-required header from upstream')
+      assert.equal(spoofedAuthRes.headers.get('x-dsmatrix-workspace-status'), null, 'proxy must strip spoofed x-dsmatrix-workspace-status header from upstream')
 
       // Upstream 401 on an HTML document request when dsmatrix_web was revoked in-flight must redirect 302 to /v1/auth/web-login.
       const tempAliceCookie = await webDevSignIn(base, 'alice@dsmatrix.example')
@@ -2330,10 +2357,17 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
       const orchCalls = []
       const liveStatuses = new Map()
       let failNextEnsure = false
+      let ensureGate = null
       const localOrchClient = {
         health: async () => ({ ok: true, capabilities: { driver: 'docker', diskQuotaEnforced: true } }),
         ensure: async (req) => {
           orchCalls.push({ op: 'ensure', req })
+          if (ensureGate !== null) {
+            const gate = ensureGate
+            ensureGate = null
+            gate.onEnter?.()
+            await gate.promise
+          }
           if (failNextEnsure) {
             failNextEnsure = false
             throw new Error('simulated_container_start_failure')
@@ -2639,6 +2673,17 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
       assert.equal(appTransition.status, 200)
       assert.match(await appTransition.text(), /虚拟桌面|virtual desktop/iu)
 
+      // During Phase 1 drain (pending_workspace_kind set, container still running before ACK), non-HTML API requests still proxy cleanly without premature 503.
+      const apiDuringDrain = await fetch(`${base}/app/${aliceWs.id}/api/ping`, {
+        headers: { cookie: aliceDesktop.webCookie, accept: 'application/json' },
+      })
+      assert.equal(apiDuringDrain.status, 200, 'Phase 1 draining container must continue serving API requests before container swap starts')
+
+      // Queued escalation_resume prompt must explicitly state the virtual desktop upgrade is already complete.
+      const queuedResumeRun = await app.automationStore.getRun(resumeRunId)
+      assert.match(queuedResumeRun.prompt, /COMPLETE and active/u)
+      assert.match(queuedResumeRun.prompt, /Do NOT say that switching or upgrading is still in progress/u)
+
       // Protocol < 18 compatibility mapping on GET /v1/runs & GET /v1/runs/:id.
       const runsV17 = await signedApiCall(base, aliceDesktop, 'GET', API.runs, undefined, 17)
       const parentV17 = runsV17.json.runs.find((r) => r.id === parentCreate.json.id)
@@ -2654,12 +2699,32 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
       assert.equal(resumeV18.parentRunId, parentCreate.json.id)
       assert.equal(resumeV18.triggerKind, 'escalation_resume')
 
-      // Phase 2 ACK triggers immediate in-place container swap.
+      // Phase 2 ACK triggers immediate in-place container swap; while container is starting, non-HTML API returns 503 with x-dsmatrix-workspace-status: escalating.
+      let releaseSwapGate
+      let markSwapEntered
+      const swapEntered = new Promise((ok) => { markSwapEntered = ok })
+      ensureGate = {
+        onEnter: () => markSwapEntered(),
+        promise: new Promise((ok) => { releaseSwapGate = ok }),
+      }
       const ackRes = await signedApiCall(base, aliceWsSession, 'POST', API.workspaceEscalateAck, {
         sessionId: 'sess-esc-1',
         resumeRunId,
       })
       assert.equal(ackRes.status, 200)
+      await swapEntered
+      try {
+        const apiDuringSwap = await fetch(`${base}/app/${aliceWs.id}/api/ping`, {
+          headers: { cookie: aliceDesktop.webCookie, accept: 'application/json' },
+        })
+        assert.equal(apiDuringSwap.status, 503)
+        assert.equal(apiDuringSwap.headers.get('x-dsmatrix-workspace-status'), 'escalating')
+        const apiDuringSwapJson = await apiDuringSwap.json()
+        assert.equal(apiDuringSwapJson.error, 'workspace_escalating')
+        assert.equal(apiDuringSwapJson.pendingWorkspaceKind, 'virtual_desktop')
+      } finally {
+        releaseSwapGate()
+      }
       let afterEscWs
       await waitUntil(async () => {
         afterEscWs = await app.webWorkspaceStore.getWorkspace(aliceWs.id)
@@ -2702,6 +2767,27 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
       assert.equal(demotedWs.workspace_kind, 'web', 'idle virtual_desktop must auto-demote to web after member vdIdleDemoteMinutes')
       assert.equal(Number(demotedWs.memory_limit_bytes), config.orchestrator.defaultMemoryBytes, 'demotion must reset memory_limit_bytes to web tier')
       assert.equal(demotedWs.last_gui_active_at, null)
+
+      // Non-HTML API request while sleeping/waking returns 503 with x-dsmatrix-workspace-status: starting.
+      let releaseWakeGate
+      ensureGate = {
+        promise: new Promise((ok) => { releaseWakeGate = ok }),
+      }
+      try {
+        const apiWhileSleeping = await fetch(`${base}/app/${aliceWs.id}/api/ping`, {
+          headers: { cookie: aliceDesktop.webCookie, accept: 'application/json' },
+        })
+        assert.equal(apiWhileSleeping.status, 503)
+        assert.equal(apiWhileSleeping.headers.get('x-dsmatrix-workspace-status'), 'starting')
+        const apiWhileSleepingJson = await apiWhileSleeping.json()
+        assert.equal(apiWhileSleepingJson.error, 'workspace_starting')
+      } finally {
+        releaseWakeGate()
+      }
+      await waitUntil(async () => {
+        const woken = await app.webWorkspaceStore.getWorkspace(aliceWs.id)
+        return woken?.status === 'running'
+      }, 4_000, 'workspace wake completion after starting 503 check')
 
       console.log('✓ workspace tiering, protocol v18, two-phase escalation, on-demand cloud dispatch, cascade cancel, and idle demotion verified')
     } finally {
@@ -3835,6 +3921,549 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
       else if (db !== undefined) await db.close()
       fakePoolHttp.closeAllConnections?.()
       await new Promise((ok) => fakePoolHttp.close(ok))
+      rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  })
+
+  test('2.3.0-rc.7 regression: Docker bindHost auto, Compose/Dockerfile/K8s hardening, browser-pool interact egress sync, WS session activity & revocation (Issues 15-18, 20-21, 30)', async () => {
+    const work = mkdtempSync(join(tmpdir(), 'dsmatrix-web-rc7-'))
+    const repoRoot = resolve(import.meta.dirname, '..')
+    let dockerStub
+    let k8sStub
+    let poolStub
+    let db
+    let app
+    try {
+      // --- Issue 15: docker-driver bindHost='auto' resolves Docker bridge gateway vs loopback fallback ---
+      const createdPortBindings = []
+      const createdNetworks = []
+      const containers = new Map()
+      const networkState = {
+        'dsmatrix-exec-net': { Name: 'dsmatrix-exec-net', Internal: false, Options: { 'com.docker.network.bridge.enable_icc': 'false' } },
+      }
+      let nextNetworkCreateConflict = false
+      dockerStub = createServer((req, res) => {
+        const chunks = []
+        req.on('data', (c) => chunks.push(c))
+        req.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8')
+          const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+          const send = (status, body) => {
+            res.writeHead(status, { 'content-type': 'application/json' })
+            res.end(body === undefined ? '' : JSON.stringify(body))
+          }
+          if (req.method === 'POST' && url.pathname === '/networks/create') {
+            const spec = JSON.parse(raw)
+            createdNetworks.push(spec)
+            networkState[spec.Name] = { Name: spec.Name, Internal: spec.Internal === true, Options: spec.Options ?? {} }
+            if (nextNetworkCreateConflict) {
+              nextNetworkCreateConflict = false
+              send(409, { message: `network with name ${spec.Name} already exists` })
+              return
+            }
+            send(201, { Id: `net_${spec.Name}` })
+            return
+          }
+          if (req.method === 'GET' && url.pathname === '/networks/bridge') {
+            send(200, { Name: 'bridge', IPAM: { Config: [{ Subnet: '172.17.0.0/16', Gateway: '172.17.0.1' }] } })
+            return
+          }
+          const netGetMatch = /^\/networks\/([^/]+)$/u.exec(url.pathname)
+          if (req.method === 'GET' && netGetMatch !== null) {
+            const netName = decodeURIComponent(netGetMatch[1])
+            const netEntry = networkState[netName]
+            if (netEntry === undefined) {
+              send(404, { message: `network ${netName} not found` })
+              return
+            }
+            send(200, netEntry)
+            return
+          }
+          if (req.method === 'GET' && url.pathname.startsWith('/volumes/')) {
+            send(404, { message: 'not found' })
+            return
+          }
+          if (req.method === 'POST' && url.pathname === '/volumes/create') {
+            send(201, { Name: JSON.parse(raw).Name })
+            return
+          }
+          if (req.method === 'POST' && url.pathname === '/containers/create') {
+            const name = url.searchParams.get('name')
+            const spec = JSON.parse(raw)
+            createdPortBindings.push({ name, bindings: spec.HostConfig.PortBindings })
+            containers.set(name, { Id: `cid_${name}`, Config: { Labels: spec.Labels }, State: { Running: false } })
+            send(201, { Id: `cid_${name}` })
+            return
+          }
+          const startMatch = /^\/containers\/([^/]+)\/start$/u.exec(url.pathname)
+          if (req.method === 'POST' && startMatch) {
+            const c = containers.get(decodeURIComponent(startMatch[1]))
+            if (c) c.State.Running = true
+            res.writeHead(204)
+            res.end()
+            return
+          }
+          const jsonMatch = /^\/containers\/([^/]+)\/json$/u.exec(url.pathname)
+          if (req.method === 'GET' && jsonMatch) {
+            const c = containers.get(decodeURIComponent(jsonMatch[1]))
+            if (!c) { send(404, { message: 'not found' }); return }
+            send(200, {
+              ...c,
+              NetworkSettings: { Ports: { '3080/tcp': [{ HostPort: '43080' }] } },
+            })
+            return
+          }
+          send(200, {})
+        })
+      })
+      await new Promise((ok) => dockerStub.listen(0, '127.0.0.1', ok))
+      const dockerBase = `http://127.0.0.1:${String(dockerStub.address().port)}`
+
+      const mkEnsureReq = (wsId) => ({
+        tenantId: 't1',
+        userId: 'u1',
+        workspaceId: wsId,
+        volumeRef: defaultWorkspaceVolumeRef(wsId),
+        image: 'dsmatrix-web:latest',
+        cpus: 1,
+        memoryLimitBytes: 512 * 1024 * 1024,
+        diskQuotaBytes: 1024 * 1024 * 1024,
+        pidsLimit: 128,
+        publicUrl: 'https://dsmatrix.example.com',
+        trustedHost: 'dsmatrix.example.com',
+      })
+
+      const linuxAutoDriver = createDockerDriver({
+        httpBaseUrl: dockerBase,
+        execNetwork: 'dsmatrix-exec-net',
+        bindHost: 'auto',
+        returnHost: 'host.docker.internal',
+        dnsLookup: async () => '172.17.0.1',
+        probeReady: async () => true,
+      })
+      await linuxAutoDriver.ensure(mkEnsureReq('ws_auto_linux'))
+      assert.equal(createdPortBindings[0].bindings['3080/tcp'][0].HostIp, '172.17.0.1', 'Issue 15: Linux auto bindHost must bind matching bridge gateway IP')
+
+      const desktopAutoDriver = createDockerDriver({
+        httpBaseUrl: dockerBase,
+        execNetwork: 'dsmatrix-exec-net',
+        bindHost: 'auto',
+        returnHost: 'host.docker.internal',
+        dnsLookup: async () => '192.168.65.254',
+        probeReady: async () => true,
+      })
+      await desktopAutoDriver.ensure(mkEnsureReq('ws_auto_desktop'))
+      assert.equal(createdPortBindings[1].bindings['3080/tcp'][0].HostIp, '127.0.0.1', 'Issue 15: non-bridge returnHost must fall back to 127.0.0.1')
+
+      // Blind-review Issue 6: transient DNS failure during auto bindHost lookup must NOT poison cache with 127.0.0.1.
+      let transientDnsAttempts = 0
+      const retryBindDriver = createDockerDriver({
+        httpBaseUrl: dockerBase,
+        execNetwork: 'dsmatrix-exec-net',
+        bindHost: 'auto',
+        returnHost: 'host.docker.internal',
+        dnsLookup: async () => {
+          transientDnsAttempts += 1
+          if (transientDnsAttempts === 1) throw Object.assign(new Error('EAI_AGAIN'), { code: 'EAI_AGAIN' })
+          return '172.17.0.1'
+        },
+        probeReady: async () => true,
+      })
+      await retryBindDriver.ensure(mkEnsureReq('ws_auto_transient_1'))
+      assert.equal(createdPortBindings[2].bindings['3080/tcp'][0].HostIp, '127.0.0.1', 'Issue 6: first call falls back to 127.0.0.1 on transient DNS error')
+      await retryBindDriver.ensure(mkEnsureReq('ws_auto_transient_2'))
+      assert.equal(createdPortBindings[3].bindings['3080/tcp'][0].HostIp, '172.17.0.1', 'Issue 6: subsequent call retries DNS and resolves bridge IP without cache poisoning')
+      assert.equal(transientDnsAttempts, 2)
+
+      // Missing exec network (e.g. Compose started with --profile web only) is auto-created with enable_icc=false and verified.
+      delete networkState['dsmatrix-exec-net']
+      const autoNetDriver = createDockerDriver({
+        httpBaseUrl: dockerBase,
+        execNetwork: 'dsmatrix-exec-net',
+        probeReady: async () => true,
+      })
+      await autoNetDriver.ensure(mkEnsureReq('ws_auto_net'))
+      assert.equal(createdNetworks.length, 1, 'missing exec network must be auto-created on 404')
+      assert.equal(createdNetworks[0].Name, 'dsmatrix-exec-net')
+      assert.equal(createdNetworks[0].Driver, 'bridge')
+      assert.equal(createdNetworks[0].Internal, false)
+      assert.equal(createdNetworks[0].Options?.['com.docker.network.bridge.enable_icc'], 'false')
+      assert.equal(createdNetworks[0].Labels?.['dsmatrix.managed'], '1')
+
+      // Concurrent creator 409 Conflict race still re-verifies GET /networks/:name and succeeds.
+      delete networkState['dsmatrix-exec-net']
+      nextNetworkCreateConflict = true
+      const raceNetDriver = createDockerDriver({
+        httpBaseUrl: dockerBase,
+        execNetwork: 'dsmatrix-exec-net',
+        probeReady: async () => true,
+      })
+      await raceNetDriver.ensure(mkEnsureReq('ws_race_net'))
+      assert.equal(createdNetworks.length, 2)
+
+      // Pre-existing misconfigured exec network (missing enable_icc=false or Internal=true) must still fail closed.
+      networkState['dsmatrix-exec-bad-icc'] = { Name: 'dsmatrix-exec-bad-icc', Internal: false, Options: {} }
+      const badIccDriver = createDockerDriver({
+        httpBaseUrl: dockerBase,
+        execNetwork: 'dsmatrix-exec-bad-icc',
+        probeReady: async () => true,
+      })
+      await assert.rejects(
+        () => badIccDriver.ensure(mkEnsureReq('ws_bad_icc')),
+        /enable_icc=false/u,
+        'pre-existing exec network without enable_icc=false must still fail closed',
+      )
+      networkState['dsmatrix-exec-internal'] = {
+        Name: 'dsmatrix-exec-internal',
+        Internal: true,
+        Options: { 'com.docker.network.bridge.enable_icc': 'false' },
+      }
+      const internalNetDriver = createDockerDriver({
+        httpBaseUrl: dockerBase,
+        execNetwork: 'dsmatrix-exec-internal',
+        probeReady: async () => true,
+      })
+      await assert.rejects(
+        () => internalNetDriver.ensure(mkEnsureReq('ws_internal_net')),
+        /must not be internal: true/u,
+        'pre-existing internal exec network must still fail closed',
+      )
+
+      // --- Issues 15-18: Compose, Dockerfiles, K8s driver & K8s manifests ---
+      const composeYml = readFileSync(join(repoRoot, 'deploy/docker-compose.yml'), 'utf8')
+      const offlineComposeYml = readFileSync(join(repoRoot, 'deploy/offline/compose.yaml'), 'utf8')
+      assert.match(composeYml, /dsmatrix-runner-net:/, 'Issue 15: docker-compose.yml must define dsmatrix-runner-net')
+      assert.match(composeYml, /DSMATRIX_ORCHESTRATOR_BIND_HOST:\s*\$\{DSMATRIX_ORCHESTRATOR_BIND_HOST:-auto\}/)
+      assert.match(offlineComposeYml, /dsmatrix-runner-net:/, 'Issue 15: offline compose.yaml must define dsmatrix-runner-net')
+      assert.match(offlineComposeYml, /DSMATRIX_SERVER_URL:\s*\$\{DSMATRIX_SERVER_URL:-http:\/\/server:8080\}/, 'Issue 15: offline runner must target http://server:8080')
+      for (const [label, yml] of [['docker-compose.yml', composeYml], ['offline/compose.yaml', offlineComposeYml]]) {
+        assert.match(yml, /server-data-init:[\s\S]*network_mode:\s*none[\s\S]*cap_drop:[\s\S]*-\s*ALL[\s\S]*CHOWN[\s\S]*FOWNER[\s\S]*DAC_OVERRIDE[\s\S]*no-new-privileges:true/u, `Issue 7: ${label} must define hardened server-data-init`)
+        assert.match(yml, /runner-data-init:[\s\S]*network_mode:\s*none[\s\S]*cap_drop:[\s\S]*-\s*ALL[\s\S]*CHOWN[\s\S]*FOWNER[\s\S]*DAC_OVERRIDE[\s\S]*no-new-privileges:true/u, `Issue 7: ${label} must define hardened runner-data-init`)
+        assert.match(yml, /server-data-init:\s*\r?\n\s*condition:\s*service_completed_successfully/u, `Issue 7: ${label} server must wait for server-data-init`)
+        assert.match(yml, /runner-data-init:\s*\r?\n\s*condition:\s*service_completed_successfully/u, `Issue 7: ${label} runner must wait for runner-data-init`)
+      }
+      const litellmSection = composeYml.split(/\r?\n  litellm:\r?\n/u)[1]?.split(/\r?\n  [a-z-]+:\r?\n/u)[0] ?? ''
+      assert.equal(litellmSection.includes('server-data-init'), false, 'Issue 7: litellm must not depend on server-data-init')
+
+      for (const df of [
+        'apps/server/Dockerfile',
+        'deploy/Dockerfile.orchestrator',
+        'deploy/Dockerfile.runner',
+        'deploy/Dockerfile.web',
+        'deploy/Dockerfile.virtual-desktop',
+      ]) {
+        const content = readFileSync(join(repoRoot, df), 'utf8')
+        assert.match(content, /^USER 10001:10001$/mu, `Issue 16: ${df} must run as numeric USER 10001:10001`)
+        if (df === 'deploy/Dockerfile.web' || df === 'deploy/Dockerfile.virtual-desktop' || df === 'deploy/Dockerfile.runner') {
+          assert.match(content, /TINI_SUBREAPER=1/u, `${df} must set TINI_SUBREAPER=1 for tini subreaper registration`)
+        }
+      }
+
+      const k8sWorkloads = readFileSync(join(repoRoot, 'deploy/k8s/workloads.yaml'), 'utf8')
+      const k8sRbac = readFileSync(join(repoRoot, 'deploy/k8s/rbac.yaml'), 'utf8')
+      assert.match(k8sWorkloads, /kind: StatefulSet[\s\S]*name: dsmatrix-runner/, 'Issue 17: dsmatrix-runner must be a StatefulSet')
+      assert.match(k8sWorkloads, /volumeClaimTemplates:[\s\S]*name: runner-data/, 'Issue 17: dsmatrix-runner must persist /data/runner via PVC')
+      assert.equal((k8sWorkloads.match(/runAsUser:\s*10001/gu) ?? []).length >= 5, true, 'Issue 16: all K8s workloads must specify runAsUser: 10001')
+      assert.match(k8sRbac, /resources:\s*\['persistentvolumeclaims'\][\s\S]*'patch'/, 'Issue 18: orchestrator RBAC must grant patch on persistentvolumeclaims')
+
+      let capturedPodSpec = null
+      k8sStub = createServer((req, res) => {
+        const chunks = []
+        req.on('data', (c) => chunks.push(c))
+        req.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8')
+          const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+          const send = (status, body) => {
+            res.writeHead(status, { 'content-type': 'application/json' })
+            res.end(JSON.stringify(body))
+          }
+          if (req.method === 'GET' && url.pathname.includes('/persistentvolumeclaims/')) {
+            send(404, { code: 404 })
+            return
+          }
+          if (req.method === 'POST' && url.pathname.endsWith('/persistentvolumeclaims')) {
+            send(201, JSON.parse(raw))
+            return
+          }
+          if (req.method === 'GET' && url.pathname.includes('/pods/')) {
+            if (capturedPodSpec === null) { send(404, { code: 404 }); return }
+            send(200, {
+              ...capturedPodSpec,
+              status: { phase: 'Running', podIP: '10.244.0.15', conditions: [{ type: 'Ready', status: 'True' }] },
+            })
+            return
+          }
+          if (req.method === 'POST' && url.pathname.endsWith('/pods')) {
+            capturedPodSpec = JSON.parse(raw)
+            send(201, capturedPodSpec)
+            return
+          }
+          send(200, { items: [] })
+        })
+      })
+      await new Promise((ok) => k8sStub.listen(0, '127.0.0.1', ok))
+      const k8sDriver = createKubernetesDriver({
+        apiBaseUrl: `http://127.0.0.1:${String(k8sStub.address().port)}`,
+        namespace: 'dsmatrix-workspaces',
+        bearerToken: 'test-k8s-token',
+        probeReady: async () => true,
+      })
+      await k8sDriver.ensure(mkEnsureReq('ws_k8s_uid'))
+      assert.equal(capturedPodSpec?.spec?.securityContext?.runAsUser, 10001, 'Issue 16: K8s workspace pod must set runAsUser=10001')
+      assert.equal(capturedPodSpec?.spec?.securityContext?.runAsGroup, 10001, 'Issue 16: K8s workspace pod must set runAsGroup=10001')
+      assert.equal(capturedPodSpec?.spec?.securityContext?.fsGroup, 10001, 'Issue 16: K8s workspace pod must set fsGroup=10001')
+
+      // --- Issues 20, 21 & 30: browser-pool interact egress sync, web session activity & multi-replica revocation ---
+      const poolCalls = []
+      poolStub = createServer((req, res) => {
+        const chunks = []
+        req.on('data', (c) => chunks.push(c))
+        req.on('end', () => {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+          poolCalls.push({ path: req.url, body: parsed })
+          res.writeHead(200, { 'content-type': 'application/json' })
+          const poolResp = {
+            browserSessionId: 'bps_egress_sync',
+            finalUrl: parsed.url ?? 'https://a.example/',
+            title: 'T',
+            textSummary: 'ok',
+            interactiveElements: [],
+            blockedEvents: [],
+            expiresAt: Date.now() + 30_000,
+            sessionExpiresAt: Date.now() + 60_000,
+          }
+          res.end(JSON.stringify(poolResp))
+        })
+      })
+      await new Promise((ok) => poolStub.listen(0, '127.0.0.1', ok))
+      const poolStubUrl = `http://127.0.0.1:${String(poolStub.address().port)}`
+
+      const dbUrl = process.env['DSMATRIX_CHECK_DATABASE_URL'] || `sqlite:${join(work, 'ws-rev.db')}`
+      const config = loadConfig({
+        HOST: '127.0.0.1',
+        PORT: '0',
+        DATABASE_URL: dbUrl,
+        DSMATRIX_SERVER_SECRET: 'web-rc7-secret-0123456789abcdef0123456789abcdef',
+        DSMATRIX_PUBLIC_URL: 'https://dsmatrix.web-rc7.local',
+        DSMATRIX_TENANT_ID: `t_web_rc7_${randomBytes(3).toString('hex')}`,
+        DSMATRIX_TENANT_NAME: '迪思矩阵科技有限公司',
+        DSMATRIX_BOOTSTRAP_TOKEN: 'boot-web-rc7-0123456789abcdef',
+        DSMATRIX_GATEWAY: 'none',
+        DSMATRIX_ORCHESTRATOR_URL: poolStubUrl,
+        DSMATRIX_ORCHESTRATOR_TOKEN: ORCHESTRATOR_TOKEN,
+        DSMATRIX_BROWSER_POOL_URL: poolStubUrl,
+        DSMATRIX_BROWSER_POOL_TOKEN: 'bpool-rc7-token-0123456789abcdef',
+        DSMATRIX_WEB_SESSION_IDLE_MINUTES: '10',
+        DSMATRIX_ARTIFACTS_DIR: join(work, 'artifacts'),
+      })
+      db = await openDb(config.databaseUrl)
+      app = await createApp({ db, config })
+      const revEvents = []
+      const unlisten = app.revisionNotifier.subscribe((reason) => { revEvents.push(reason) })
+      const base = await app.listen()
+      config.publicUrl = base
+
+      const boot = await fetch(`${base}/admin/api/session`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ token: 'boot-web-rc7-0123456789abcdef' }),
+      })
+      const adminCookie = (boot.headers.getSetCookie?.() ?? []).map((c) => c.split(';')[0]).join('; ')
+      const uRes = await fetch(`${base}/admin/api/users`, {
+        method: 'POST',
+        headers: { cookie: adminCookie, 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'Web用户', email: 'webu@rc7.test' }),
+      })
+      const webUser = await uRes.json()
+
+      // Issue 20: real createBrowserGateway propagates tightened and cleared (null) egressPolicy on interact
+      const { createBrowserGateway } = await import('../apps/server/src/browser-gateway.ts')
+      const testGw = createBrowserGateway({
+        config,
+        store: app.store,
+        securityStore: app.securityStore,
+        composer: app.composer,
+      })
+      const caller = {
+        kind: 'device',
+        person: { id: webUser.id, tenant_id: app.store.tenantId, name: webUser.name, email: webUser.email, role: 'member', status: 'active', account_kind: 'human', department_id: null, owner_user_id: null, has_password: false, attributes: {} },
+        deviceId: 'dev_rc7_egress',
+        runnerId: null,
+        runId: null,
+        ownerKey: `user:${webUser.id}`,
+        actorType: 'user',
+        actorId: webUser.id,
+        browserPoolEnabled: true,
+        networkDenied: false,
+      }
+      await app.securityStore.updatePolicy({ clientGuardrails: { network: { egress: { allowDomains: ['a.example'] } } } }, 'sys')
+      const navRes = await testGw.navigate(caller, { url: 'https://a.example/' })
+      await app.securityStore.updatePolicy({ clientGuardrails: { network: { egress: { allowDomains: ['b.example'] } } } }, 'sys')
+      await testGw.interact(caller, { browserSessionId: navRes.browserSessionId, action: 'click', selector: '#go' })
+      await app.securityStore.updatePolicy({ clientGuardrails: { network: { egress: { allowDomains: [], denyDomains: [], allowedCidrs: [], hostnameAllowlist: [], intranetSuffixes: [], allowIntranetHttp: false } } } }, 'sys')
+      await testGw.interact(caller, { browserSessionId: navRes.browserSessionId, action: 'click', selector: '#go2' })
+      const directPoolClient = createBrowserPoolClient({
+        baseUrl: poolStubUrl,
+        token: 'bpool-rc7-token-0123456789abcdef',
+      })
+      await directPoolClient.interact({ browserSessionId: navRes.browserSessionId, action: 'click', selector: '#clear', egressPolicy: null })
+      await testGw.shutdown()
+
+      const interactCalls = poolCalls.filter((c) => c.path?.includes('/interact'))
+      assert.equal(interactCalls.length, 3)
+      assert.deepEqual(interactCalls[0].body.egressPolicy?.allowDomains, ['b.example'], 'Issue 20: interact must push updated egressPolicy')
+      assert.deepEqual(interactCalls[1].body.egressPolicy?.allowDomains, [], 'Issue 20: interact must push cleared allowDomains')
+      assert.equal(interactCalls[2].body.egressPolicy, null, 'Issue 20: browser-pool client must forward explicit null egressPolicy')
+
+      // Issues 21 & 30: web session activity tracking + multi-replica ws_rev_s: revocation broadcast
+      const { WEB_COOKIE } = await import('../apps/server/src/web-proxy.ts')
+      const orgIdleRes = await fetch(`${base}/admin/api/organization`, {
+        method: 'PATCH',
+        headers: { cookie: adminCookie, 'content-type': 'application/json' },
+        body: JSON.stringify({ idleTimeoutEnabled: true, idleTimeoutMinutes: 15 }),
+      })
+      assert.equal(orgIdleRes.status, 200)
+      const sess = await app.auth.webSession(caller.person)
+      const sidRow = await db.get('SELECT id, last_active_at, created_at FROM sessions WHERE tenant_id = $1 AND id = $2', [app.store.tenantId, sess.sessionId])
+      assert.ok(sidRow?.id)
+      assert.equal(await app.auth.checkWebSessionActive(sidRow.id), 'ok')
+      const bumpedAt = Number(sidRow.last_active_at ?? sidRow.created_at) + 120_000
+      assert.equal(await app.auth.touchWebSessionActivity(sidRow.id, bumpedAt), 'ok')
+      const afterTouch = await db.get('SELECT last_active_at FROM sessions WHERE tenant_id = $1 AND id = $2', [app.store.tenantId, sidRow.id])
+      assert.equal(Number(afterTouch.last_active_at), bumpedAt, 'Issue 21: touchWebSessionActivity must refresh last_active_at')
+
+      const logoutRes = await fetch(`${base}/v1/auth/web-logout`, {
+        method: 'POST',
+        headers: { cookie: `${WEB_COOKIE}=${sess.cookie}` },
+      })
+      assert.equal(logoutRes.status, 200)
+      const revSessionId = `ws_rev_s:${sidRow.id}`
+      const revDeadline = Date.now() + 2_000
+      while (!revEvents.includes(revSessionId) && Date.now() < revDeadline) {
+        await new Promise((r) => setTimeout(r, 30))
+      }
+      assert.ok(revEvents.includes(revSessionId), 'Issue 30: web-logout must broadcast ws_rev_s: revocation event')
+
+      // Idle timeout expiration also reports idle_expired and broadcasts ws_rev_s:
+      const sess2 = await app.auth.webSession(caller.person)
+      assert.equal(await app.auth.checkWebSessionActive(sess2.sessionId, Date.now() + 16 * 60_000), 'idle_expired', 'Issue 21: idle web session past idle TTL must be reported idle_expired')
+      const revSessionId2 = `ws_rev_s:${sess2.sessionId}`
+      const revDeadline2 = Date.now() + 2_000
+      while (!revEvents.includes(revSessionId2) && Date.now() < revDeadline2) {
+        await new Promise((r) => setTimeout(r, 30))
+      }
+      assert.ok(revEvents.includes(revSessionId2), 'Issue 21/30: idle expiry must broadcast ws_rev_s: revocation event')
+      unlisten()
+
+      // Blind-review Issue 3: upstream WS frames (>64B) must NOT bump sessions.last_active_at, whereas client WS frames (>64B) MUST bump it.
+      const wsUpstreamSockets = new Set()
+      let wsUpstreamReceivedClientFrame = false
+      const wsUpstream = createServer((_req, res) => { res.writeHead(200); res.end('ok') })
+      wsUpstream.on('upgrade', (req, socket) => {
+        const key = String(req.headers['sec-websocket-key'] ?? '')
+        const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+        socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+        wsUpstreamSockets.add(socket)
+        socket.on('data', (buf) => {
+          if (buf.length >= 66) wsUpstreamReceivedClientFrame = true
+        })
+        socket.on('close', () => wsUpstreamSockets.delete(socket))
+      })
+      await new Promise((ok) => wsUpstream.listen(0, '127.0.0.1', ok))
+      const wsUpstreamUrl = `http://127.0.0.1:${String(wsUpstream.address().port)}`
+      let clientSock
+      try {
+        const wsRec = await app.webWorkspaceStore.getOrCreateWorkspace(caller.person.id, {
+          diskQuotaBytes: 1024 * 1024 * 1024,
+          memoryLimitBytes: 512 * 1024 * 1024,
+        })
+        await app.webWorkspaceStore.updateWorkspace(wsRec.id, {
+          status: 'running',
+          internalEndpoint: wsUpstreamUrl,
+          lastActiveAt: Date.now(),
+        })
+        const sessWs = await app.auth.webSession(caller.person)
+        const baseParsed = new URL(base)
+        const wsKey = randomBytes(16).toString('base64')
+        clientSock = net.connect({ host: baseParsed.hostname, port: Number(baseParsed.port) })
+        await new Promise((resolveConn, rejectConn) => {
+          let headBuf = ''
+          clientSock.once('error', rejectConn)
+          clientSock.on('connect', () => {
+            clientSock.write(
+              `GET /app/${wsRec.id}/ws HTTP/1.1\r\n`
+              + `Host: ${baseParsed.host}\r\n`
+              + 'Upgrade: websocket\r\n'
+              + 'Connection: Upgrade\r\n'
+              + `Sec-WebSocket-Key: ${wsKey}\r\n`
+              + 'Sec-WebSocket-Version: 13\r\n'
+              + `Origin: ${baseParsed.origin}\r\n`
+              + `Cookie: ${WEB_COOKIE}=${sessWs.cookie}\r\n\r\n`,
+            )
+          })
+          const onData = (chunk) => {
+            headBuf += chunk.toString('latin1')
+            if (headBuf.includes('\r\n\r\n')) {
+              clientSock.off('data', onData)
+              if (!headBuf.startsWith('HTTP/1.1 101 ')) {
+                rejectConn(new Error(`expected 101 upgrade, got: ${headBuf.slice(0, 200)}`))
+                return
+              }
+              resolveConn()
+            }
+          }
+          clientSock.on('data', onData)
+          clientSock.once('close', () => rejectConn(new Error(`socket closed before 101: ${headBuf.slice(0, 200)}`)))
+        })
+        const upWaitEnd = Date.now() + 2_000
+        while (wsUpstreamSockets.size === 0 && Date.now() < upWaitEnd) await new Promise((r) => setTimeout(r, 20))
+        assert.equal(wsUpstreamSockets.size, 1)
+        const backdatedActiveAt = Date.now() - 120_000
+        await db.run('UPDATE sessions SET last_active_at = $1 WHERE tenant_id = $2 AND id = $3', [backdatedActiveAt, app.store.tenantId, sessWs.sessionId])
+
+        // 1) Upstream pushes a 90-byte unmasked WS text frame -> must NOT bump last_active_at.
+        const upPayload = Buffer.from('U'.repeat(90), 'utf8')
+        const upFrame = Buffer.concat([Buffer.from([0x81, upPayload.length]), upPayload])
+        const [upSock] = [...wsUpstreamSockets]
+        upSock.write(upFrame)
+        await new Promise((r) => setTimeout(r, 150))
+        const afterUpstreamRow = await db.get('SELECT last_active_at FROM sessions WHERE tenant_id = $1 AND id = $2', [app.store.tenantId, sessWs.sessionId])
+        assert.equal(Number(afterUpstreamRow.last_active_at), backdatedActiveAt, 'Issue 3: upstream WS frame must NOT refresh web session idle timer')
+
+        // 2) Client sends a 90-byte masked WS text frame -> MUST bump last_active_at.
+        const cliPayload = Buffer.from('C'.repeat(90), 'utf8')
+        const mask = Buffer.from([0x12, 0x34, 0x56, 0x78])
+        const masked = Buffer.alloc(cliPayload.length)
+        for (let i = 0; i < cliPayload.length; i += 1) masked[i] = cliPayload[i] ^ mask[i % 4]
+        const cliFrame = Buffer.concat([Buffer.from([0x81, 0x80 | cliPayload.length]), mask, masked])
+        clientSock.write(cliFrame)
+        const bumpDeadline = Date.now() + 2_000
+        let refreshedAt = backdatedActiveAt
+        while (Date.now() < bumpDeadline) {
+          const row = await db.get('SELECT last_active_at FROM sessions WHERE tenant_id = $1 AND id = $2', [app.store.tenantId, sessWs.sessionId])
+          refreshedAt = Number(row.last_active_at)
+          if (refreshedAt > backdatedActiveAt) break
+          await new Promise((r) => setTimeout(r, 30))
+        }
+        assert.equal(wsUpstreamReceivedClientFrame, true)
+        assert.ok(refreshedAt > backdatedActiveAt, 'Issue 3: client WS frame must refresh web session idle timer')
+      } finally {
+        clientSock?.destroy()
+        for (const s of wsUpstreamSockets) s.destroy()
+        wsUpstream.closeAllConnections?.()
+        await new Promise((ok) => wsUpstream.close(ok))
+      }
+
+      console.log('✓ 2.3.0-rc.7 web-platform, orchestrator, K8s & browser-pool regressions verified (Issues 15-18, 20-21, 30 + blind-review 3, 6, 7)')
+    } finally {
+      if (app !== undefined) await app.close().catch(() => undefined)
+      else if (db !== undefined) await db.close().catch(() => undefined)
+      dockerStub?.closeAllConnections?.()
+      k8sStub?.closeAllConnections?.()
+      poolStub?.closeAllConnections?.()
+      if (dockerStub) await new Promise((ok) => dockerStub.close(ok))
+      if (k8sStub) await new Promise((ok) => k8sStub.close(ok))
+      if (poolStub) await new Promise((ok) => poolStub.close(ok))
       rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
   })

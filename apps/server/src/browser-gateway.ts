@@ -419,7 +419,7 @@ export function createBrowserGateway(deps: BrowserGatewayDeps) {
               url: targetUrl,
               ...(waitUntil !== undefined ? { waitUntil } : {}),
               ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-              ...(egressPolicy !== undefined ? { egressPolicy } : {}),
+              egressPolicy: egressPolicy ?? null,
             })
           } catch (err) {
             await handlePoolError(caller, err, requestedSessionId)
@@ -534,6 +534,7 @@ export function createBrowserGateway(deps: BrowserGatewayDeps) {
         await runHardDlp(caller, '/v1/browser/interact:request', outboundSlots)
       }
 
+      const egressPolicy = await resolveEgressPolicy(caller)
       let result: Awaited<ReturnType<BrowserPoolClient['interact']>>
       try {
         result = await poolClient.interact({
@@ -544,6 +545,7 @@ export function createBrowserGateway(deps: BrowserGatewayDeps) {
           ...(inputKey !== undefined ? { key: inputKey } : {}),
           ...(typeof body['deltaY'] === 'number' ? { deltaY: body['deltaY'] } : {}),
           ...(typeof body['timeoutMs'] === 'number' ? { timeoutMs: body['timeoutMs'] } : {}),
+          egressPolicy: egressPolicy ?? null,
         })
       } catch (err) {
         await handlePoolError(caller, err, sessionId)

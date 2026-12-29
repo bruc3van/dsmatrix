@@ -2,7 +2,7 @@ import { api, errorMessage, queueDiagnosticMeta, runStatusMeta, scheduleKindLabe
 import { t, tf } from './i18n.ts'
 import { assignTargetProfilesDialog } from './page-profiles.ts'
 import {
-  badge, busy, button, callout, confirmAction, empty, field, h, openDialog, pageHead, panel, readOnlyBanner, select, setFieldError, skeletonList, table, timeCell, timestamp, toast,
+  badge, busy, button, callout, confirmAction, empty, executionResourcesNavTabs, field, h, openDialog, pageHead, panel, readOnlyBanner, select, setFieldError, skeletonList, table, timeCell, timestamp, toast,
 } from './ui.ts'
 import type {
   ConsoleContext,
@@ -59,7 +59,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   ])
   if (ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) return
 
-  const activeHumans = humans.filter((u) => u.status === 'active')
+  const activeHumans = humans.filter((u) => u.status === 'active' && u.role !== 'secadmin' && u.role !== 'auditor')
   const activeHumanIds = new Set(activeHumans.map((u) => u.id))
   const baseHumanOptions: Array<[string, string]> = activeHumans.map((u) => [u.id, u.email ? `${u.name} (${u.email})` : u.name])
   const deptOptions: Array<[string, string]> = [['', t('不限定部门')], ...departments.map((d): [string, string] => [d.id, d.name])]
@@ -193,6 +193,12 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         return {
           body: [bodyHost],
           actions: [
+            ...(canEdit
+              ? [
+                  button(t('编辑'), { onclick: () => { closeDrawer(); openEditor(account) } }),
+                  button(t('移交责任人'), { onclick: () => { closeDrawer(); openTransfer(account) } }),
+                ]
+              : []),
             ...(ctx.canViewAudit()
               ? [h('a', { class: 'btn ghost', href: `#/audit?q=${encodeURIComponent(account.id)}&days=`, onclick: () => closeDrawer() }, t('查看审计日志'))]
               : []),
@@ -235,6 +241,11 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       setFieldError(ownerSelect, ownerErr, '')
     }, t('责任人'))
 
+    const advancedAttrs = h('details', { class: 'schedule-advanced', ...(initialAttrsText !== '' ? { open: '' } : {}) },
+      h('summary', { class: 'schedule-advanced-summary' }, t('高级选项：扩展属性（可选）')),
+      h('div', { class: 'schedule-advanced-body' },
+        field(t('扩展属性'), attrsInput, t('可供代理 MCP 身份头模板通过 {{ user.attr.<key> }} 引用'), attrsErr)))
+
     void openDialog({
       title: isCreate ? t('新建服务账号') : t('编辑服务账号'),
       compact: true,
@@ -253,7 +264,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
             ownerErr,
           ),
           field(t('所属部门'), select(deptOptions, deptId, (val) => { deptId = val }, t('所属部门'))),
-          field(t('扩展属性（可选）'), attrsInput, t('可供代理 MCP 身份头模板通过 {{ user.attr.<key> }} 引用'), attrsErr),
+          advancedAttrs,
         ].filter(Boolean),
         actions: [
           button(t('取消'), { onclick: () => close() }),
@@ -266,6 +277,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
               if (setFieldError(ownerSelect, ownerErr, (!ownerId || !activeHumanIds.has(ownerId)) ? t('请选择在职成员作为责任人') : '')) { ownerSelect.focus(); return }
               const parsedAttrs = parseAttributesLines(attrsInput.value)
               if (!parsedAttrs.ok) {
+                advancedAttrs.open = true
                 setFieldError(attrsInput, attrsErr, parsedAttrs.message)
                 attrsInput.focus()
                 return
@@ -280,7 +292,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
                     departmentId: deptId || null,
                     attributes: parsedAttrs.value,
                   })
-                  toast(t('服务账号已创建'))
+                  toast(t('服务账号已创建，建议为其分配场景包以启用模型与工具'))
                 } else {
                   await api('PATCH', `/admin/api/service-accounts/${encodeURIComponent(existing.id)}`, {
                     name: nameVal,
@@ -395,10 +407,6 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           button(t('详情'), { kind: 'small ghost', onclick: () => openDetailDrawer(row) }),
           ...(canEdit
             ? [
-                button(row.status === 'active' ? t('停用') : t('恢复启用'), {
-                  kind: 'small',
-                  onclick: (ev) => { void toggleStatus(row, ev.currentTarget as HTMLButtonElement) },
-                }),
                 button(t('场景包'), {
                   kind: 'small',
                   onclick: () => {
@@ -409,8 +417,10 @@ export async function render(ctx: ConsoleContext): Promise<void> {
                     })
                   },
                 }),
-                button(t('编辑'), { kind: 'small', onclick: () => openEditor(row) }),
-                button(t('移交'), { kind: 'small', onclick: () => openTransfer(row) }),
+                button(row.status === 'active' ? t('停用') : t('恢复启用'), {
+                  kind: 'small',
+                  onclick: (ev) => { void toggleStatus(row, ev.currentTarget as HTMLButtonElement) },
+                }),
               ]
             : [])),
       },
@@ -427,13 +437,14 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     },
   )
 
-  ctx.render([{ label: t('服务账号') }], [
+  ctx.render([{ label: t('执行资源') }], [
     pageHead({
-      title: t('服务账号'),
+      title: t('执行资源'),
       actions: canEdit
         ? [button(t('新建服务账号'), { kind: 'primary', iconName: 'plus', onclick: () => openEditor() })]
         : [],
     }),
+    executionResourcesNavTabs('service-accounts'),
     !canEdit ? readOnlyBanner(t('当前角色仅可只读查看服务账号；新建、编辑或移交需由系统管理员操作')) : null,
     panel({ title: t('服务账号列表'), body: tableNode, flush: true }),
   ].filter(Boolean))

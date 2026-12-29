@@ -48,7 +48,7 @@ COPY packages/im-gateway/package.json packages/im-gateway/package.json
 COPY apps/server/package.json apps/server/package.json
 COPY apps/console/package.json apps/console/package.json
 RUN pnpm install --frozen-lockfile --prod --filter "@dsmatrix/server..." \
-  && addgroup -S dsmatrix && adduser -S dsmatrix -G dsmatrix && mkdir -p /data && chown dsmatrix:dsmatrix /data
+  && addgroup -S -g 10001 dsmatrix && adduser -S -u 10001 -G dsmatrix dsmatrix && mkdir -p /data && chown 10001:10001 /data
 COPY LICENSE NOTICE LICENSE.zh.md ./
 COPY packages/protocol packages/protocol
 COPY packages/security-policy packages/security-policy
@@ -63,7 +63,7 @@ ENV NODE_ENV=production PORT=8080 DATABASE_URL=sqlite:/data/dsmatrix-server.sqli
   DSMATRIX_CLIENT_RELEASES_DIR=/data/client-releases \
   DSMATRIX_KNOWLEDGE_DIR=/data/knowledge-blobs \
   DSMATRIX_ARTIFACTS_DIR=/data/artifact-blobs
-USER dsmatrix
+USER 10001:10001
 WORKDIR /repo/apps/server
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s CMD wget -qO- "http://127.0.0.1:${PORT:-8080}/healthz" >/dev/null || exit 1

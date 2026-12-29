@@ -11,6 +11,7 @@ import type {
   KnowledgeSpaceMemberItem,
   KnowledgeSpaceMemberWriteItem,
   KnowledgeSpaceState,
+  KnowledgeSpaceTree,
   KnowledgeStagedSubmissionFile,
   KnowledgeSubmissionView,
   UpdateKnowledgeSpaceInput,
@@ -33,6 +34,7 @@ export interface KnowledgeRemoteClient {
   watch(signal: AbortSignal): AsyncIterable<KnowledgeSnapshot>
   listEntries(spaceId: string, prefix?: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeEntryItem[]>>
   listSpaceDocuments(spaceId: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeDocumentItem[]>>
+  listSpaceTree?(spaceId: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeSpaceTree>>
   previewDocument(spaceId: string, relPath: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeDocumentPreview>>
   downloadDocument(spaceId: string, relPath: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeDocumentDownload>>
   searchFiles(query: string, limit?: number, spaceId?: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeEntryItem[]>>
@@ -53,9 +55,9 @@ export interface KnowledgeRemoteClient {
   stageSubmissionForOpen(submissionId: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeStagedSubmissionFile>>
   withdrawSubmission(submissionId: string, signal?: AbortSignal): Promise<RemoteOutcome<{ ok: boolean }>>
   createFolder(spaceId: string, path: string, signal?: AbortSignal): Promise<RemoteOutcome<{ path: string; created: boolean }>>
-  renameFolder(spaceId: string, fromPrefix: string, toPrefix: string, signal?: AbortSignal): Promise<RemoteOutcome<{ fromPrefix: string; toPrefix: string; movedDocuments: number }>>
+  renameFolder(spaceId: string, fromPrefix: string, toPrefix: string, targetSpaceId: string | undefined, signal?: AbortSignal): Promise<RemoteOutcome<{ fromPrefix: string; toPrefix: string; targetSpaceId?: string; movedDocuments: number }>>
   deleteFolder(spaceId: string, path: string, recursive?: boolean, signal?: AbortSignal): Promise<RemoteOutcome<{ path: string; deletedDocuments: number; deletedFolders: number }>>
-  moveDocument(spaceId: string, docId: string, nextRelPath: string, signal?: AbortSignal): Promise<RemoteOutcome<{ ok: boolean }>>
+  moveDocument(spaceId: string, docId: string, nextRelPath: string, targetSpaceId: string | undefined, signal?: AbortSignal): Promise<RemoteOutcome<{ ok: boolean }>>
   listSpaceMembers(spaceId: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeSpaceMemberItem[]>>
   listFolderPermissions(spaceId: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeFolderPermissionItem[]>>
   setFolderSharers(spaceId: string, pathPrefix: string, userIds: string[], signal?: AbortSignal): Promise<RemoteOutcome<{ ok: boolean }>>

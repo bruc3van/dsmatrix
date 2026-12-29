@@ -21,7 +21,7 @@
 
 import {
   canonicalJson, DESIRED_STATE_SCHEMA, DESIRED_STATE_VERSION, LEGACY_TOOL_NAME, mergeProfiles, PROTOCOL_VERSION, signDocument, validateDesiredState,
-  type DesiredKnowledgeCreationPolicy, type DesiredState, type DesiredWorkspacePolicy, type EffectiveImPolicy, type ManagedMcpServer, type ManagedSkill, type ModelEntry, type ProfileSpec, type ProfileWorkspacePolicySpec, type SignedDocument, type WebWorkspaceKind,
+  type DesiredKnowledgeCreationPolicy, type DesiredState, type DesiredWorkspacePolicy, type EffectiveImPolicy, type ManagedMcpServer, type ManagedSkill, type ModelEntry, type ProfileSpec, type ProfileWorkspacePolicySpec, type SignedDocument, type TaskRunPermissionMode, type WebWorkspaceKind,
 } from '@dsmatrix/protocol'
 import { expandCapabilities, looksLikeSecretMcpEntry } from '@dsmatrix/security-policy'
 import type { ServerConfig } from './config.ts'
@@ -146,6 +146,7 @@ export interface ComposeCapabilities {
   preferences?: boolean
   schedulePolicy?: boolean
   workspacePolicy?: boolean
+  remoteApproval?: boolean
 }
 
 export interface ResolvedComposeCapabilities {
@@ -167,6 +168,7 @@ export interface ResolvedComposeCapabilities {
   readonly preferences: boolean
   readonly schedulePolicy: boolean
   readonly workspacePolicy: boolean
+  readonly remoteApproval: boolean
 }
 
 export function resolveComposeCapabilities(protocol: number): ResolvedComposeCapabilities {
@@ -189,6 +191,7 @@ export function resolveComposeCapabilities(protocol: number): ResolvedComposeCap
     preferences: protocol >= 15,
     schedulePolicy: protocol >= 16,
     workspacePolicy: protocol >= 18,
+    remoteApproval: protocol >= 19,
   }
 }
 
@@ -212,6 +215,7 @@ function normalizeComposeCapabilities(capabilities: ComposeCapabilities = {}): R
     preferences: capabilities.preferences === true,
     schedulePolicy: capabilities.schedulePolicy === true,
     workspacePolicy: capabilities.workspacePolicy === true,
+    remoteApproval: capabilities.remoteApproval === true,
   }
 }
 
@@ -233,6 +237,7 @@ function capabilitiesCacheTag(caps: ResolvedComposeCapabilities): string {
     + (caps.preferences ? 'f' : '-')
     + (caps.schedulePolicy ? 'S' : '-')
     + (caps.workspacePolicy ? 'W' : '-')
+    + (caps.remoteApproval ? 'R' : '-')
 }
 
 export function resolveDesiredWorkspacePolicy(
@@ -298,6 +303,7 @@ export interface ComposeForRunOptions {
   readonly allowedSkillIds?: readonly string[] | null
   readonly allowedKbSpaceIds?: readonly string[] | null
   readonly securityProfile?: 'relaxed' | 'standard' | 'strict'
+  readonly permissionMode?: TaskRunPermissionMode
   readonly skillBlobs?: boolean
   readonly gatewayKey?: string
   readonly kbRunToken?: string
@@ -1158,9 +1164,12 @@ export function createComposer(
       // 4. Knowledge space intersection (`null` inherits personal subscriptions; omitted defaults to empty set).
       let allowedKbSpaceIds: string[] = []
       if (cloned.knowledge !== undefined) {
-        const keptSpaces = (options.allowedKbSpaceIds === null
+        const allowedKbSet = options.allowedKbSpaceIds === null
+          ? null
+          : new Set(options.allowedKbSpaceIds ?? [])
+        const keptSpaces = (allowedKbSet === null
           ? cloned.knowledge.spaces
-          : cloned.knowledge.spaces.filter(space => new Set(options.allowedKbSpaceIds ?? []).has(space.id))
+          : cloned.knowledge.spaces.filter(space => allowedKbSet.has(space.id))
         ).map((space) => {
           const { description: _droppedDesc, ...rest } = space
           return rest
@@ -1242,6 +1251,7 @@ export function createComposer(
       // 7. Telemetry block & protocol-aware fields. Device nodes on v16 keep cua.mode and use /v1/device/runs/:id/events.
       const isDeviceRun = options.targetKind === 'device'
       const effectiveProto = options.protocol ?? (isDeviceRun ? PROTOCOL_VERSION : 14)
+      const originalCuaMode = cloned.cua?.mode
       Reflect.deleteProperty(cloned, 'preferences')
       if (!isDeviceRun || effectiveProto < 16) {
         Reflect.deleteProperty(cloned, 'schedule')
@@ -1252,7 +1262,8 @@ export function createComposer(
           if (cloned.cua === undefined) Reflect.deleteProperty(cloned, 'cua')
         }
       }
-      if (effectiveProto < 18) {
+      const runCaps = resolveComposeCapabilities(effectiveProto)
+      if (!runCaps.workspacePolicy) {
         Reflect.deleteProperty(cloned, 'workspace')
       } else {
         const networkDenied = (cloned.tools?.denyCapabilities ?? []).includes('network')
@@ -1271,6 +1282,25 @@ export function createComposer(
             ...baseWs,
             browserPoolEnabled: baseWs.browserPoolEnabled && !networkDenied,
           }
+        }
+      }
+      if (!runCaps.remoteApproval) {
+        Reflect.deleteProperty(cloned, 'remoteApproval')
+      } else {
+        const hasPromptGuardRule = (cloned.security?.files?.rules ?? []).some((rule) => rule.effect === 'prompt')
+          || Object.values(cloned.security?.commands?.categories ?? {}).some((cat) => cat?.effect === 'prompt')
+          || (cloned.security?.commands?.customRules ?? []).some((rule) => rule.effect === 'prompt')
+          || cloned.security?.network?.egress?.remoteHttpEffect === 'prompt'
+          || cloned.security?.profile === 'standard'
+          || cloned.security?.profile === 'strict'
+        const effectivePermMode = options.permissionMode ?? 'workspace-write'
+        const enableRemoteApproval = originalCuaMode === 'approval-required'
+          || effectivePermMode !== 'danger-full-access'
+          || hasPromptGuardRule
+        if (enableRemoteApproval) {
+          cloned.remoteApproval = { enabled: true }
+        } else {
+          Reflect.deleteProperty(cloned, 'remoteApproval')
         }
       }
       const eventsPath = isDeviceRun

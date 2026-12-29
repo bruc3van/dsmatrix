@@ -13,19 +13,20 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { assertSafeImEndpointUrl } from '../endpoint-guard.ts'
+import { assertSafeImEndpointUrl, isImEndpointHostAllowlisted } from '../endpoint-guard.ts'
 import { formatApprovalShortCodeHints, formatMarkdownForProvider, renderEnvelopeAsMarkdown } from '../markdown.ts'
-import { adapterHttpRequest, connectAdapterWebSocket, type AdapterWebSocket } from '../transport.ts'
-import type {
-  AccountConnection,
-  ApprovalActionName,
-  CanonicalInboundEvent,
-  DeliveryOutcome,
-  DoctorReport,
-  ImChannelCapabilities,
-  ImChannelDriver,
-  OutboundTarget,
-  SemanticOutboundEnvelope,
+import { adapterHttpRequest, buildMultipartFormData, connectAdapterWebSocket, type AdapterWebSocket } from '../transport.ts'
+import {
+  assertNever,
+  type AccountConnection,
+  type ApprovalActionName,
+  type CanonicalInboundEvent,
+  type DeliveryOutcome,
+  type DoctorReport,
+  type ImChannelCapabilities,
+  type ImChannelDriver,
+  type OutboundTarget,
+  type SemanticOutboundEnvelope,
 } from '../types.ts'
 
 const DEFAULT_DINGTALK_API_BASE = 'https://api.dingtalk.com'
@@ -33,11 +34,17 @@ const DEFAULT_DINGTALK_OAPI_BASE = 'https://oapi.dingtalk.com'
 const MAX_STAFF_CACHE_SIZE = 2_048
 const MAX_STREAM_CARDS = 256
 const IDLE_WATCHDOG_MS = 180_000
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+const ATTACHMENT_DEADLINE_MS = 65_000
+const DINGTALK_SUPPORTED_IMAGE_EXTS = new Set(['jpg', 'jpeg', 'png', 'gif', 'bmp'])
 
 const DINGTALK_CAPABILITIES: ImChannelCapabilities = {
   scopes: ['tenant'],
   provisionModes: ['reuse_identity', 'credentials'],
   streamingMode: 'card_patch',
+  supportsTyping: false,
+  supportsAttachments: true,
+  maxAttachmentBytes: MAX_ATTACHMENT_BYTES,
   interactiveButtons: true,
   proactivePush: true,
   listGroups: false,
@@ -73,7 +80,31 @@ function actionLabel(action: ApprovalActionName): string {
     case 'resume': return '恢复执行'
     case 'cancel': return '取消'
     case 'answer': return '回答'
+    default: return assertNever(action)
   }
+}
+
+function buildAiCardParamMap(envelope: SemanticOutboundEnvelope): Record<string, string> {
+  if (envelope.kind === 'approval' || envelope.kind === 'takeover') {
+    return {
+      title: envelope.title,
+      content: envelope.body,
+      approvalId: envelope.approvalId,
+      shortCode: envelope.shortCode,
+      actionUrl: envelope.actionUrl,
+      actionsJson: JSON.stringify(envelope.allowedActions),
+    }
+  }
+  if (envelope.kind === 'ack') {
+    return { title: 'DSMatrix', content: envelope.text }
+  }
+  if (envelope.kind === 'run_result') {
+    return { title: envelope.title, content: renderEnvelopeAsMarkdown(envelope) }
+  }
+  if (envelope.kind === 'progress') {
+    return { title: envelope.title, content: envelope.body }
+  }
+  return { title: '', content: '' }
 }
 
 function isTopApiTokenError(errcode: number): boolean {
@@ -131,7 +162,7 @@ function buildWebhookPayload(envelope: SemanticOutboundEnvelope): Record<string,
     }
   }
   const text = renderEnvelopeAsMarkdown(envelope)
-  const title = envelope.kind === 'ack' ? 'DSMatrix' : (envelope.title || 'DSMatrix')
+  const title = envelope.kind === 'ack' || envelope.kind === 'attachment' ? 'DSMatrix' : (envelope.title || 'DSMatrix')
   return {
     msgtype: 'markdown',
     markdown: { title, text },
@@ -179,6 +210,7 @@ export const dingtalkStreamDriver: ImChannelDriver = {
     let authFailed = false
     let ws: AdapterWebSocket | undefined
     let activeAbort = new AbortController()
+    let establishTask: Promise<void> | undefined
     let idleTimer: ReturnType<typeof setTimeout> | undefined
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined
     let backoffMs = 2_000
@@ -195,11 +227,11 @@ export const dingtalkStreamDriver: ImChannelDriver = {
       idleTimer.unref?.()
     }
 
-    const getToken = async (forceRefresh = false): Promise<string> => {
+    const getToken = async (forceRefresh = false, reqSignal?: AbortSignal): Promise<string> => {
       if (!forceRefresh && tokenCache !== undefined && tokenCache.expiresAt > Date.now()) {
         return tokenCache.token
       }
-      tokenCache = await fetchAppToken(apiBase, clientId, clientSecret, activeAbort.signal)
+      tokenCache = await fetchAppToken(apiBase, clientId, clientSecret, reqSignal ?? activeAbort.signal)
       return tokenCache.token
     }
 
@@ -208,9 +240,11 @@ export const dingtalkStreamDriver: ImChannelDriver = {
       path: string,
       body: Record<string, unknown>,
       timeoutMs = 12_000,
+      extraSignal?: AbortSignal,
     ) => {
+      const reqSignal = extraSignal !== undefined ? AbortSignal.any([activeAbort.signal, extraSignal]) : activeAbort.signal
       const attempt = async (forceRefresh: boolean) => {
-        const token = await getToken(forceRefresh)
+        const token = await getToken(forceRefresh, reqSignal)
         return adapterHttpRequest(`${apiBase}${path}`, {
           method,
           headers: {
@@ -219,7 +253,7 @@ export const dingtalkStreamDriver: ImChannelDriver = {
           },
           body: JSON.stringify(body),
           timeoutMs,
-          signal: activeAbort.signal,
+          signal: reqSignal,
         })
       }
       const first = await attempt(false)
@@ -431,7 +465,7 @@ export const dingtalkStreamDriver: ImChannelDriver = {
       handlers.onStatus('disconnected', detail)
       reconnectTimer = setTimeout(() => {
         reconnectTimer = undefined
-        void establish()
+        void runEstablish()
       }, delay)
       reconnectTimer.unref?.()
     }
@@ -518,40 +552,143 @@ export const dingtalkStreamDriver: ImChannelDriver = {
       }
     }
 
-    await establish()
+    const runEstablish = (): Promise<void> => {
+      const task = establish()
+      establishTask = task
+      void task.finally(() => {
+        if (establishTask === task) establishTask = undefined
+      })
+      return task
+    }
+
+    await runEstablish()
     if (ws === undefined && authFailed) {
       throw new Error('dingtalk_auth_failed')
     }
 
     return {
-      async deliver(target: OutboundTarget, envelope: SemanticOutboundEnvelope): Promise<DeliveryOutcome> {
+      async deliver(
+        target: OutboundTarget,
+        envelope: SemanticOutboundEnvelope,
+        signal?: AbortSignal,
+      ): Promise<DeliveryOutcome> {
         if (stopped) return { outcome: 'retryable', errorCode: 'connection_closed' }
         const isGroup = target.chatType !== undefined
           ? target.chatType === 'group'
           : (target.externalChatId.startsWith('cid') && target.externalChatId.includes('=='))
 
+        const uploadDingTalkMedia = async (
+          mediaType: 'image' | 'file',
+          fileName: string,
+          mimeType: string,
+          rawBuf: Buffer,
+          deadlineSignal: AbortSignal,
+        ): Promise<{ ok: true; mediaId: string } | { ok: false; retryable: boolean; errorCode: string }> => {
+          const form = buildMultipartFormData(
+            [],
+            [{ name: 'media', fileName, contentType: mimeType, data: rawBuf }],
+          )
+          const attempt = async (forceRefresh: boolean) => {
+            const token = await getToken(forceRefresh, deadlineSignal)
+            return adapterHttpRequest(
+              `${oapiBase}/media/upload?access_token=${encodeURIComponent(token)}&type=${encodeURIComponent(mediaType)}`,
+              {
+                method: 'POST',
+                headers: { 'content-type': form.contentType },
+                body: form.body,
+                timeoutMs: 30_000,
+                signal: deadlineSignal,
+              },
+            )
+          }
+          let res = await attempt(false)
+          let body = res.json()
+          if (res.status === 401 || isTopApiTokenError(Number(body['errcode'] ?? 0))) {
+            res = await attempt(true)
+            body = res.json()
+          }
+          if (res.status === 429 || res.status >= 500) {
+            return { ok: false, retryable: true, errorCode: `dingtalk_media_http_${String(res.status)}` }
+          }
+          const errCode = Number(body['errcode'] ?? -1)
+          if (!res.ok || errCode !== 0) {
+            const retryable = errCode === -1 || errCode === 88 || errCode === 45009
+            return { ok: false, retryable, errorCode: `dingtalk_media_${String(errCode)}` }
+          }
+          const mediaId = typeof body['media_id'] === 'string' ? body['media_id'].trim() : ''
+          if (mediaId === '') {
+            return { ok: false, retryable: false, errorCode: 'dingtalk_media_missing_id' }
+          }
+          return { ok: true, mediaId }
+        }
+
+        if (envelope.kind === 'attachment') {
+          if (typeof envelope.dataBase64 !== 'string' || envelope.dataBase64.trim() === '') {
+            return { outcome: 'permanent_error', errorCode: 'missing_attachment_data' }
+          }
+          const rawBuf = Buffer.from(envelope.dataBase64, 'base64')
+          if (rawBuf.byteLength === 0 || rawBuf.byteLength > MAX_ATTACHMENT_BYTES) {
+            return { outcome: 'permanent_error', errorCode: 'attachment_size_out_of_range' }
+          }
+          const safeName = (envelope.fileName.split(/[\\/]/u).at(-1) ?? 'attachment').replace(/[\r\n\0]/gu, '').trim().slice(0, 180) || 'attachment'
+          const dot = safeName.lastIndexOf('.')
+          const ext = dot > 0 && dot < safeName.length - 1 ? safeName.slice(dot + 1).toLowerCase() : 'file'
+          // DingTalk `/media/upload?type=image` only accepts jpg/jpeg/png/gif/bmp; downgrade webp/others to `file`.
+          const mediaType: 'image' | 'file' = envelope.mediaKind === 'image' && DINGTALK_SUPPORTED_IMAGE_EXTS.has(ext)
+            ? 'image'
+            : 'file'
+          const deadlineSignal = signal !== undefined
+            ? AbortSignal.any([activeAbort.signal, signal, AbortSignal.timeout(ATTACHMENT_DEADLINE_MS)])
+            : AbortSignal.any([activeAbort.signal, AbortSignal.timeout(ATTACHMENT_DEADLINE_MS)])
+          try {
+            const uploaded = await uploadDingTalkMedia(
+              mediaType,
+              safeName,
+              envelope.mimeType || 'application/octet-stream',
+              rawBuf,
+              deadlineSignal,
+            )
+            if (!uploaded.ok) {
+              return { outcome: uploaded.retryable ? 'retryable' : 'permanent_error', errorCode: uploaded.errorCode }
+            }
+            const msgKey = mediaType === 'image' ? 'sampleImageMsg' : 'sampleFile'
+            const msgParam = mediaType === 'image'
+              ? JSON.stringify({ photoURL: uploaded.mediaId })
+              : JSON.stringify({ mediaId: uploaded.mediaId, fileName: safeName, fileType: ext })
+            const path = isGroup ? '/v1.0/robot/groupMessages/send' : '/v1.0/robot/oToMessages/batchSend'
+            const body = isGroup
+              ? { robotCode, openConversationId: target.externalChatId, msgKey, msgParam }
+              : { robotCode, userIds: [target.externalChatId], msgKey, msgParam }
+            const res = await callApiWithRefresh('POST', path, body, 12_000, deadlineSignal)
+            if (!res.ok) {
+              return {
+                outcome: res.status >= 400 && res.status < 500 && res.status !== 429 && res.status !== 401
+                  ? 'permanent_error'
+                  : 'retryable',
+                errorCode: `dingtalk_http_${String(res.status)}`,
+              }
+            }
+            return { outcome: 'sent', messageId: uploaded.mediaId }
+          } catch (err) {
+            return {
+              outcome: 'retryable',
+              errorCode: err instanceof Error ? err.message.slice(0, 80) : 'dingtalk_media_deliver_failed',
+            }
+          }
+        }
+
         const tryAiCardDeliver = async (): Promise<DeliveryOutcome | undefined> => {
           if (cardTemplateId === '') return undefined
-          const streamKey = envelope.kind === 'progress' && envelope.streamKey !== undefined && envelope.streamKey !== ''
+          const streamKey = (envelope.kind === 'progress' || envelope.kind === 'ack' || envelope.kind === 'run_result')
+            && envelope.streamKey !== undefined
+            && envelope.streamKey !== ''
             ? envelope.streamKey
             : undefined
           const isStream = streamKey !== undefined
           const isActionCard = envelope.kind === 'approval' || envelope.kind === 'takeover'
           if (!isStream && !isActionCard) return undefined
 
-          const cardParamMap: Record<string, string> = isActionCard
-            ? {
-                title: envelope.title,
-                content: envelope.body,
-                approvalId: envelope.approvalId,
-                shortCode: envelope.shortCode,
-                actionUrl: envelope.actionUrl,
-                actionsJson: JSON.stringify(envelope.allowedActions),
-              }
-            : {
-                title: envelope.kind === 'progress' ? envelope.title : '',
-                content: envelope.kind === 'progress' ? envelope.body : '',
-              }
+          const cardParamMap = buildAiCardParamMap(envelope)
 
           if (streamKey !== undefined) {
             const existingOutTrackId = streamCardInstances.get(streamKey)
@@ -559,15 +696,19 @@ export const dingtalkStreamDriver: ImChannelDriver = {
               const patchRes = await callApiWithRefresh('PUT', '/v1.0/card/instances', {
                 outTrackId: existingOutTrackId,
                 cardData: { cardParamMap },
-              }, 10_000)
+              }, 10_000, signal)
               if (patchRes.ok) {
-                if (envelope.kind === 'progress' && envelope.done) streamCardInstances.delete(streamKey)
+                if (envelope.kind === 'run_result' || (envelope.kind === 'progress' && envelope.done)) {
+                  streamCardInstances.delete(streamKey)
+                }
                 return { outcome: 'sent', messageId: existingOutTrackId }
               }
               streamCardInstances.delete(streamKey)
               return undefined
             }
           }
+
+          if (envelope.kind === 'run_result') return undefined
 
           const outTrackId = `dsm_${randomBytes(8).toString('hex')}`
           const createBody = isGroup
@@ -589,9 +730,9 @@ export const dingtalkStreamDriver: ImChannelDriver = {
                 imRobotOpenSpaceModel: { supportForward: true },
                 imRobotOpenDeliverModel: { spaceType: 'IM_ROBOT', robotCode },
               }
-          const createRes = await callApiWithRefresh('POST', '/v1.0/card/instances/createAndDeliver', createBody, 10_000)
+          const createRes = await callApiWithRefresh('POST', '/v1.0/card/instances/createAndDeliver', createBody, 10_000, signal)
           if (!createRes.ok) return undefined
-          if (streamKey !== undefined && envelope.kind === 'progress' && !envelope.done) {
+          if (streamKey !== undefined && (envelope.kind === 'ack' || (envelope.kind === 'progress' && !envelope.done))) {
             while (streamCardInstances.size >= MAX_STREAM_CARDS) {
               const oldest = streamCardInstances.keys().next().value
               if (oldest === undefined) break
@@ -602,6 +743,11 @@ export const dingtalkStreamDriver: ImChannelDriver = {
           return { outcome: 'sent', messageId: outTrackId }
         }
 
+        // Without AI Card template, avoid spamming routine progress bubbles on non-editing chats.
+        if (cardTemplateId === '' && envelope.kind === 'progress' && envelope.notifyNonStreaming !== true) {
+          return { outcome: 'sent' }
+        }
+
         const trySessionWebhook = async (): Promise<DeliveryOutcome | undefined> => {
           const rh = target.replyHandle
           const webhookFresh = rh !== undefined
@@ -610,13 +756,19 @@ export const dingtalkStreamDriver: ImChannelDriver = {
             && (rh.expiresAt === undefined || rh.expiresAt > Date.now() + 2_000)
           if (!webhookFresh) return undefined
           const safeHook = assertSafeImEndpointUrl(rh.value, { allowedProtocols: ['https:'] })
+          const hookHost = safeHook.hostname.trim().toLowerCase().replace(/^\[|\]$/gu, '').replace(/\.+$/u, '')
+          const isOfficialDingTalkHost = hookHost === 'dingtalk.com' || hookHost.endsWith('.dingtalk.com')
+          if (!isOfficialDingTalkHost && !isImEndpointHostAllowlisted(safeHook)) {
+            throw new Error('untrusted_dingtalk_session_webhook')
+          }
           const payload = buildWebhookPayload(envelope)
+          const reqSignal = signal !== undefined ? AbortSignal.any([activeAbort.signal, signal]) : activeAbort.signal
           const res = await adapterHttpRequest(safeHook.href, {
             method: 'POST',
             headers: { 'content-type': 'application/json; charset=utf-8' },
             body: JSON.stringify(payload),
             timeoutMs: 10_000,
-            signal: activeAbort.signal,
+            signal: reqSignal,
           })
           const data = res.json()
           if (res.ok && Number(data['errcode'] ?? 0) === 0) {
@@ -633,6 +785,11 @@ export const dingtalkStreamDriver: ImChannelDriver = {
           // Fall through to sessionWebhook or open-platform proactive send.
         }
         if (cardOutcome !== undefined) return cardOutcome
+
+        // Suppress routine progress bubbles when AI Card is unavailable or fails, avoiding chat spam.
+        if (envelope.kind === 'progress' && envelope.notifyNonStreaming !== true) {
+          return { outcome: 'sent' }
+        }
 
         // 2. Unexpired sessionWebhook fast reply (validated against SSRF guard).
         let webhookOutcome: DeliveryOutcome | undefined
@@ -654,7 +811,7 @@ export const dingtalkStreamDriver: ImChannelDriver = {
             const body = isGroup
               ? { robotCode, openConversationId: target.externalChatId, msgKey: 'sampleMarkdown', msgParam }
               : { robotCode, userIds: [target.externalChatId], msgKey: 'sampleMarkdown', msgParam }
-            const res = await callApiWithRefresh('POST', path, body, 12_000)
+            const res = await callApiWithRefresh('POST', path, body, 12_000, signal)
             if (!res.ok) {
               return {
                 outcome: res.status >= 400 && res.status < 500 && res.status !== 429 && res.status !== 401
@@ -684,6 +841,9 @@ export const dingtalkStreamDriver: ImChannelDriver = {
         activeAbort.abort()
         ws?.close(1000, 'disconnect')
         ws = undefined
+        if (establishTask !== undefined) {
+          await establishTask.catch(() => undefined)
+        }
         handlers.onStatus('disconnected')
       },
     }

@@ -1150,6 +1150,30 @@ const MIGRATIONS: readonly Migration[] = [
       `CREATE UNIQUE INDEX IF NOT EXISTS approval_requests_pending_code ON approval_requests (tenant_id, short_code) WHERE status = 'pending' AND short_code IS NOT NULL`,
     ],
   },
+  {
+    id: 42,
+    statements: [
+      `ALTER TABLE im_webhook_dedup ADD COLUMN status TEXT NOT NULL DEFAULT 'completed'`,
+      `ALTER TABLE im_webhook_dedup ADD COLUMN result_json TEXT`,
+      `ALTER TABLE im_webhook_dedup ADD COLUMN updated_at BIGINT NOT NULL DEFAULT 0`,
+      `ALTER TABLE im_session_queue ADD COLUMN state TEXT NOT NULL DEFAULT 'queued'`,
+      `ALTER TABLE im_session_queue ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE im_session_queue ADD COLUMN claimed_at BIGINT`,
+      `ALTER TABLE im_session_queue ADD COLUMN next_retry_at BIGINT NOT NULL DEFAULT 0`,
+      `ALTER TABLE im_session_queue ADD COLUMN last_error TEXT`,
+      `ALTER TABLE im_session_queue ADD COLUMN user_id TEXT`,
+      `ALTER TABLE im_chat_sessions ADD COLUMN sender_subject TEXT`,
+      `ALTER TABLE task_runs ADD COLUMN completed_lease_hash TEXT`,
+      `CREATE INDEX IF NOT EXISTS im_session_queue_retry ON im_session_queue (tenant_id, state, next_retry_at)`,
+    ],
+  },
+  {
+    id: 43,
+    statements: [
+      `ALTER TABLE task_runs ADD COLUMN im_reply_handle_json TEXT`,
+      `ALTER TABLE im_outbound_deliveries ADD COLUMN chat_type TEXT`,
+    ],
+  },
 ]
 
 async function applyMigrations(db: Db): Promise<void> {

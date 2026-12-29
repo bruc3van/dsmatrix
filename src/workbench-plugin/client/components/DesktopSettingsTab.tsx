@@ -16,6 +16,7 @@ import { EnterpriseAccountOrgSection, PersonalOrgSection } from './AccountOrgSec
 import { AgentRuntimeSection } from './AgentRuntimeSection.tsx'
 import { ConfirmModal } from './ConfirmModal.tsx'
 import { DiagnosticsSection } from './DiagnosticsSection.tsx'
+import { LocalExecutionModeSection } from './LocalExecutionModeSection.tsx'
 import { SecurityGuardrailsSection } from './SecurityGuardrailsSection.tsx'
 import { SettingsShell, type SettingsNavItem } from './SettingsShell.tsx'
 
@@ -858,7 +859,7 @@ function LegacyDataImportSection({ status, t, bridge, onRefreshStatus }: {
                   const isChecked = selected === source.sourceDataDir
                   return (
                     <label key={source.sourceDataDir} className={`dsh_wb_legacySource ${isChecked ? 'is-selected' : ''}`}>
-                      <input type="radio" name="legacySource" value={source.sourceDataDir} checked={isChecked}
+                      <input type="radio" className="dsh_wb_radioInput" name="legacySource" value={source.sourceDataDir} checked={isChecked}
                         disabled={busy} onChange={() => setSelected(source.sourceDataDir)} />
                       <span className="dsh_wb_groupLabel">
                         {t('modal.legacy.' + source.kind)} · {formatLegacyBytes(source.estimatedBytes)}
@@ -920,6 +921,7 @@ function LegacyDataImportSection({ status, t, bridge, onRefreshStatus }: {
 function hasGeneralAttention(status: ConnectionStatus): boolean {
   return status.networkProxyRestartRequired === true
     || status.pluginRegistryRestartRequired === true
+    || status.nodeModeRestartRequired === true
     || (status.legacyImport !== undefined && status.legacyImport !== null)
     || (status.legacyImportRemovedPluginDetails?.length ?? 0) > 0
     || (status.legacyImportPendingPlugins?.length ?? 0) > 0
@@ -1024,6 +1026,9 @@ export function EnterpriseClientSettingsTab({
       {isDesktop && effectiveSection === 'general' && (
         <div className="dsh_wb_settingsInner">
           <TrayIconSection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
+          {ent?.mode === 'server' && ent.user !== undefined && (
+            <LocalExecutionModeSection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
+          )}
           <NetworkProxySection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
           {(ent?.mode === 'file' || ent?.mode === 'server') && (
             <LegacyDataImportSection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />

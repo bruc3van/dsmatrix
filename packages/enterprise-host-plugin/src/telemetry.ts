@@ -17,6 +17,7 @@ import {
   createReadStream,
   existsSync,
   fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -26,8 +27,9 @@ import {
 } from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
-import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import { buildEffectiveDlpRules, compileDlpEngine } from '@dsmatrix/security-policy/dlp'
+import { inferArtifactMimeType, isPathInsideRoot, isSensitiveArtifactName } from './artifact-upload.ts'
 import type {
   AgentErrorPayloadLike,
   EnterpriseHostTelemetryConfig,
@@ -54,38 +56,8 @@ const DEFAULT_MAX_SPOOL_BYTES = 16 * 1024 * 1024
 const MAX_MEMORY_QUEUE = 5_000
 const MAX_REDACT_DEPTH = 12
 const MAX_REDACT_ITEMS = 256
-const FORBIDDEN_ARTIFACT_BASENAMES = new Set([
-  '.credentials.yaml',
-  '.env',
-  '.env.local',
-  '.dsmatrix-managed.json',
-  'runner-state.enc.json',
-  'plugin-policy.json',
-  'cordis.patch.yml',
-  'enterprise-locked.patch.yml',
-  'id_rsa',
-  'id_ed25519',
-  '.npmrc',
-  '.netrc',
-  '.git-credentials',
-])
-
 const NON_SECRET_TOKEN_KEY_RE = /^(?:input|output|prompt|completion|total|max|cache_?read|cache_?write|reasoning)_?tokens?$|^token_?count$/i
 const SENSITIVE_FIELD_KEY_RE = /^(?:token|key|secret|password|passwd|pwd|authorization|cookie|bearer)$|(?:^|[_-])(?:api[_-]?key|access[_-]?key|secret|password|passwd|pwd|private[_-]?key|auth(?:orization)?|cookie|bearer|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|csrf[_-]?token|x-api-key)(?:$|[_-])/i
-
-function isPathInsideRoot(candidateRealPath: string, rootRealPath: string): boolean {
-  const rel = relative(rootRealPath, candidateRealPath)
-  return rel !== '' && rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel)
-}
-
-function isSensitiveArtifactName(filePath: string): boolean {
-  const base = basename(filePath).toLowerCase()
-  if (FORBIDDEN_ARTIFACT_BASENAMES.has(base)) return true
-  if (base.startsWith('.env.')) return true
-  if (base.startsWith('.dsmatrix-managed') && base.endsWith('.json')) return true
-  if (base.endsWith('.pem') || base.endsWith('.key') || base.endsWith('.p12') || base.endsWith('.pfx')) return true
-  return false
-}
 
 function isSensitivePayloadKey(key: string): boolean {
   if (NON_SECRET_TOKEN_KEY_RE.test(key)) return false
@@ -553,6 +525,14 @@ export function attachTelemetryModule(
       }
       let fd: number | undefined
       try {
+        if (typeof constants.O_NOFOLLOW !== 'number') {
+          const lst = lstatSync(realPath)
+          if (!lst.isFile() || lst.isSymbolicLink()) continue
+          const verifiedReal = realpathSync(realPath)
+          if (isSensitiveArtifactName(verifiedReal) || !liveRoots.some((root) => isPathInsideRoot(verifiedReal, root))) {
+            continue
+          }
+        }
         const openFlags = constants.O_RDONLY | (typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0)
         fd = openSync(realPath, openFlags)
         const st = fstatSync(fd)
@@ -565,7 +545,7 @@ export function attachTelemetryModule(
           ...target,
           url: `${target.url}${target.url.includes('?') ? '&' : '?'}relPath=${encodeURIComponent(relPath)}`,
         }
-        const res = await sendStreamHttpRequest(targetWithQuery, 'POST', fd, st.size, 'application/octet-stream', {
+        const res = await sendStreamHttpRequest(targetWithQuery, 'POST', fd, st.size, inferArtifactMimeType(realPath), {
           'x-artifact-rel-path': encodeURIComponent(relPath),
           'x-dsmatrix-content-sha256': digest,
         })

@@ -16,6 +16,34 @@
 name: dsmatrix
 
 services:
+  # One-shot least-privilege ownership reconciler for legacy server-data volumes created before UID 10001:10001.
+  server-data-init:
+    container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-server-data-init
+    image: ${DSMATRIX_SERVER_IMAGE:-${DSMATRIX_IMAGE_PREFIX:-}dsmatrix-server:${DSMATRIX_IMAGE_TAG:-latest}}
+    pull_policy: ${DSMATRIX_PULL_POLICY:-missing}
+    build:
+      context: ..
+      dockerfile: apps/server/Dockerfile
+    restart: "no"
+    user: "0:0"
+    network_mode: none
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - FOWNER
+      - DAC_OVERRIDE
+    security_opt:
+      - no-new-privileges:true
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        if [ -n "$$(find /data -maxdepth 2 \( ! -user 10001 -o ! -group 10001 \) -print -quit 2>/dev/null)" ]; then
+          chown -R -P -h 10001:10001 /data
+        fi
+    volumes:
+      - server-data:/data
+
   server:
     container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-server
     image: ${DSMATRIX_SERVER_IMAGE:-${DSMATRIX_IMAGE_PREFIX:-}dsmatrix-server:${DSMATRIX_IMAGE_TAG:-latest}}
@@ -60,9 +88,12 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      server-data-init:
+        condition: service_completed_successfully
     networks:
       - dsmatrix-backend-net
       - dsmatrix-app-net
+      - dsmatrix-runner-net
       - dsmatrix-browser-net
       - dsmatrix-im-net
 
@@ -109,6 +140,35 @@ services:
       - dsmatrix-backend-net
       - dsmatrix-app-net
 
+  # One-shot least-privilege ownership reconciler for legacy runner-data volumes created before UID 10001:10001.
+  runner-data-init:
+    container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-runner-data-init
+    profiles: ["runner"]
+    image: ${DSMATRIX_RUNNER_IMAGE:-${DSMATRIX_IMAGE_PREFIX:-}dsmatrix-runner:${DSMATRIX_IMAGE_TAG:-latest}}
+    pull_policy: ${DSMATRIX_PULL_POLICY:-missing}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.runner
+    restart: "no"
+    user: "0:0"
+    network_mode: none
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - FOWNER
+      - DAC_OVERRIDE
+    security_opt:
+      - no-new-privileges:true
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        if [ -n "$$(find /data/runner -maxdepth 2 \( ! -user 10001 -o ! -group 10001 \) -print -quit 2>/dev/null)" ]; then
+          chown -R -P -h 10001:10001 /data/runner
+        fi
+    volumes:
+      - runner-data:/data/runner
+
   # Optional isolated headless execution runner. Cannot reach postgres or litellm directly.
   runner:
     container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-runner
@@ -123,7 +183,7 @@ services:
     environment:
       DSMATRIX_RUNNER_MASTER_KEY: ${DSMATRIX_RUNNER_MASTER_KEY:-}
       DSMATRIX_RUNNER_DATA_DIR: /data/runner
-      DSMATRIX_SERVER_URL: ${DSMATRIX_SERVER_URL:-}
+      DSMATRIX_SERVER_URL: ${DSMATRIX_SERVER_URL:-http://server:8080}
       DSMATRIX_RUNNER_TOKEN: ${DSMATRIX_RUNNER_TOKEN:-}
       DSMATRIX_RUNNER_NAME: ${DSMATRIX_RUNNER_NAME:-}
       DSMATRIX_RUNNER_LABELS: ${DSMATRIX_RUNNER_LABELS:-}
@@ -131,10 +191,13 @@ services:
       DSH_TELEMETRY_DISABLED: "1"
     volumes:
       - runner-data:/data/runner
+    depends_on:
+      runner-data-init:
+        condition: service_completed_successfully
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:
-      - dsmatrix-exec-net
+      - dsmatrix-runner-net
 
   # Optional isolated container orchestrator for centralized managed Web workspaces.
   # Keeps /var/run/docker.sock strictly isolated from apps/server.
@@ -166,6 +229,8 @@ services:
       DSMATRIX_DOCKER_VOLUME_SIZE_OPT: ${DSMATRIX_DOCKER_VOLUME_SIZE_OPT:-}
       DSMATRIX_DOCKER_STORAGE_OPT_SIZE: ${DSMATRIX_DOCKER_STORAGE_OPT_SIZE:-0}
       DSMATRIX_EXEC_NETWORK: ${DSMATRIX_EXEC_NETWORK:-dsmatrix-exec-net}
+      DSMATRIX_ORCHESTRATOR_BIND_HOST: ${DSMATRIX_ORCHESTRATOR_BIND_HOST:-auto}
+      DSMATRIX_ORCHESTRATOR_RETURN_HOST: ${DSMATRIX_ORCHESTRATOR_RETURN_HOST:-host.docker.internal}
       DSMATRIX_ORCHESTRATOR_MAX_ACTIVE: ${DSMATRIX_ORCHESTRATOR_MAX_ACTIVE:-20}
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -224,7 +289,7 @@ services:
       DSMATRIX_IM_GATEWAY_HOST: 0.0.0.0
       DSMATRIX_IM_GATEWAY_PORT: "8093"
       DSMATRIX_IM_GATEWAY_TOKEN: ${DSMATRIX_IM_GATEWAY_TOKEN:-}
-      DSMATRIX_IM_SERVER_CALLBACK_URL: ${DSMATRIX_IM_SERVER_CALLBACK_URL:-${DSMATRIX_SERVER_INTERNAL_URL:-http://server:8080}}
+      DSMATRIX_IM_SERVER_CALLBACK_URL: ${DSMATRIX_IM_SERVER_CALLBACK_URL:-http://server:8080}
       DSMATRIX_IM_GATEWAY_INSTANCE_ID: ${DSMATRIX_IM_GATEWAY_INSTANCE_ID:-im-gw-1}
       DSMATRIX_IM_GATEWAY_POOL_TAG: ${DSMATRIX_IM_GATEWAY_POOL_TAG:-default}
       DSMATRIX_IM_MAX_PERSONAL_ACCOUNTS: ${DSMATRIX_IM_MAX_PERSONAL_ACCOUNTS:-100}
@@ -240,10 +305,13 @@ networks:
     internal: true
   dsmatrix-app-net:
     driver: bridge
+  dsmatrix-runner-net:
+    driver: bridge
   dsmatrix-browser-net:
     driver: bridge
   dsmatrix-im-net:
     driver: bridge
+  # Intentionally unattached to control-plane/runner services; orchestrator auto-creates it with enable_icc=false on demand.
   dsmatrix-exec-net:
     name: ${DSMATRIX_EXEC_NETWORK:-dsmatrix-exec-net}
     driver: bridge

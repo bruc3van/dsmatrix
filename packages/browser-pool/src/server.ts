@@ -61,8 +61,9 @@ function parseOptionalStringArray(raw: unknown, field: string): string[] | undef
   return out
 }
 
-function parseEgressPolicyInput(raw: unknown): NetworkEgressPolicy | undefined {
-  if (raw === undefined || raw === null) return undefined
+function parseEgressPolicyInput(raw: unknown): NetworkEgressPolicy | null | undefined {
+  if (raw === undefined) return undefined
+  if (raw === null) return null
   if (typeof raw !== 'object' || Array.isArray(raw)) {
     throw new BrowserPoolServiceError(400, 'invalid_egress_policy', 'egressPolicy must be an object')
   }
@@ -230,6 +231,7 @@ export function createBrowserPoolServer(
         if (!VALID_INTERACT_ACTIONS.has(actionRaw as BrowserPoolInteractAction)) {
           throw new BrowserPoolServiceError(400, 'invalid_action', `Unsupported action: ${actionRaw}`)
         }
+        const egressPolicy = parseEgressPolicyInput(body['egressPolicy'])
         const abortController = new AbortController()
         const onClose = (): void => {
           if (!res.writableEnded) abortController.abort()
@@ -244,6 +246,7 @@ export function createBrowserPoolServer(
             ...(typeof body['key'] === 'string' ? { key: body['key'] } : {}),
             ...(typeof body['deltaY'] === 'number' ? { deltaY: body['deltaY'] } : {}),
             ...(typeof body['timeoutMs'] === 'number' ? { timeoutMs: body['timeoutMs'] } : {}),
+            ...(egressPolicy !== undefined ? { egressPolicy } : {}),
             signal: abortController.signal,
           })
           if (!res.destroyed && !res.writableEnded) sendJson(res, 200, result)

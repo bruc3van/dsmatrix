@@ -4,7 +4,7 @@ import {
 import { full } from './format.ts'
 import { t, tf } from './i18n.ts'
 import {
-  badge, busy, button, callout, confirmAction, empty, h, hasOpenDialog, pageHead, panel, pill, readOnlyBanner, segmentedControl, select, table, timeCell, timestamp, toast,
+  automationNavTabs, badge, busy, button, callout, confirmAction, empty, h, hasOpenDialog, pageHead, panel, pill, readOnlyBanner, segmentedControl, select, table, timeCell, timestamp, toast,
 } from './ui.ts'
 import type {
   ConsoleApprovalRecord,
@@ -294,12 +294,13 @@ export async function renderList(ctx: ConsoleContext): Promise<void> {
     }, () => pendingActions > 0)
   }
 
-  ctx.render([{ label: t('运行记录') }], [
+  ctx.render([{ label: t('任务与审批') }], [
     pageHead({
-      title: t('运行记录'),
+      title: t('任务与审批'),
       badges: [autoRefreshBadge],
       actions: [button(t('刷新'), { iconName: 'refresh', onclick: () => { void ctx.refresh() } })],
     }),
+    automationNavTabs('runs', ctx.counts),
     !canCancel ? readOnlyBanner(t('当前角色仅可只读查看运行记录、事件与输出文件')) : null,
     panel({ title: t('执行历史'), body: [toolbar, tableHost], flush: true }),
   ].filter(Boolean))
@@ -611,7 +612,7 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
   }
 
   ctx.render(
-    [{ label: t('运行记录'), href: '#/runs' }, { label: currentRun.id }],
+    [{ label: t('任务与审批'), href: '#/schedules' }, { label: t('运行记录'), href: '#/runs' }, { label: currentRun.id }],
     [
       pageHead({
         title: currentRun.id,

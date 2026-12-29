@@ -2,8 +2,9 @@
 
 DSMatrix（DS矩阵）基于 `upstream/deepseek-harness`（`dsh`）构建；桌面扩展架构、历史架构决策与开发流程见 [docs/desktop-client-architecture.zh.md](docs/desktop-client-architecture.zh.md)、[docs/adr/](docs/adr/) 与 [docs/development.zh.md](docs/development.zh.md)；编码与审查标准见 [docs/core-guidelines.md](docs/core-guidelines.md) 与 [docs/defensive-patterns.md](docs/defensive-patterns.md)。
 
-## 1. 上游独立性与“一切皆插件”原则
+## 1. 架构演进基线、上游独立性与“一切皆插件”原则
 
+- **架构前瞻性与演进基线**：技术选型与方案设计对标业界前沿成熟实践，满足 3–5 年技术不落后、核心架构不返工：优先采用开放标准与平台现代原生能力，淘汰历史过渡方案；核心抽象、数据模型、职责边界、关键扩展点与向后兼容策略在首版一次定型，将易发生代际更替的外部依赖隔离在契约边界内；禁止临时补丁与无演进价值的冗余封装，控制在最少阶段内交付端到端完整闭环。
 - **只读子模块与最小补丁（`readonly-submodule-no-upstream-pr`）**：现有 7 份桌面外壳补丁受 `upstream-patches/patch-manifest.json` 预算管控。跨端业务与 Agent 运行时能力统一通过标准 Cordis 插件或 CLI `--profile <name> --patch <overlay.yml>` 实现；仅当能力位于 Cordis 加载前、构建打包期或纯桌面操作系统原生层（托盘、防休眠、全局热键、系统权限）且插件层不可达时，说明原因并经确认后可在 `patch-manifest.json` 预算下做最小化壳层钩子或桌面专属 `PRO_IPC` 变更。
 - **优先复用上游 `packages/` 与 Cordis 服务接口**：涉及 `ctx.typert` / `ctx.remote`、`ctx.connection.authentication`、`ctx.deviceHub`、`ctx.tools.guard`、`ctx.sessionTelemetry`、`ctx.schedule`、`ctx.approval`、`ctx.computerUse`、`ctx.browserUse`、`ctx.execHosts`、`tool-present` 等能力时，优先通过标准 Cordis 插件组合接入（双端 Typert RPC 通信参考 `packages/knowledge-plugin/`）。插件入口遵守互斥导出（服务插件 `export default class`，函数插件具名导出 `name`/`inject`/`Config`/`apply` 且禁止附加默认导出）；已声明注入的服务用 `ctx.<name>`，可选服务用 `ctx.get(name)`，禁止访问 `ctx[Context.root]`（经 `pnpm run check:architecture` 校验）；一切注册经 `ctx.effect()` / `ctx.on()` 绑定生命周期，自定义注册表 `register()` 须返回 disposer。
 - **运行时自包含与多端面隔离（`pnpm run check:architecture`、`pnpm run upstream:check`）**：插件构建产物保持自包含、运行时通过 `ctx` 服务契约交互，`src/pro/` 与插件 Host 运行时源码不静态耦合 `@deepseek-ai/*` 内部模块；允许在契约集成测试中加载上游真实 Loader 与类型做对齐，若需内联打包轻量工具库须同步更新边界检查规则。纯 Node 层（`src/pro/enterprise/`、`packages/*`）禁止引用 `electron`；浏览器层（`client/`）禁止引用 `node:*` 与 `electron`。

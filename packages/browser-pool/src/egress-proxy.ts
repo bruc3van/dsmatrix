@@ -437,6 +437,7 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
         res.end('Forbidden')
         return
       }
+      trackSocket(req.socket, auth.sessionId)
 
       const rawUrl = req.url ?? ''
       let parsedUrl: URL
@@ -478,7 +479,14 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
         res.end(check.reason)
         return
       }
-      if (cancelled || res.destroyed || !sessions.has(auth.sessionId)) return
+      if (cancelled || res.destroyed || sessions.get(auth.sessionId) !== auth.session) {
+        req.resume()
+        if (!res.headersSent && !res.destroyed) {
+          res.writeHead(403, { connection: 'close' })
+          res.end('Forbidden')
+        }
+        return
+      }
 
       const forwardHeaders: Record<string, string | string[]> = {}
       for (const [k, v] of Object.entries(req.headers)) {
@@ -496,7 +504,7 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
           port,
           check.resolvedList,
           auth.sessionId,
-          () => cancelled || res.destroyed || !sessions.has(auth.sessionId),
+          () => cancelled || res.destroyed || sessions.get(auth.sessionId) !== auth.session,
           dialAbort.signal,
         )
       } catch {
@@ -507,8 +515,13 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
         }
         return
       }
-      if (cancelled || res.destroyed || !sessions.has(auth.sessionId)) {
+      if (cancelled || res.destroyed || sessions.get(auth.sessionId) !== auth.session) {
         if (!upstreamSocket.destroyed) upstreamSocket.destroy()
+        req.resume()
+        if (!res.headersSent && !res.destroyed) {
+          res.writeHead(403, { connection: 'close' })
+          res.end('Forbidden')
+        }
         return
       }
 
@@ -677,7 +690,19 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
     updateSessionPolicy(sessionId, policy) {
       const existing = sessions.get(sessionId)
       if (existing !== undefined) {
+        const prevSerialized = JSON.stringify(existing.policy ?? null)
+        const nextSerialized = JSON.stringify(policy ?? null)
         sessions.set(sessionId, { secret: existing.secret, policy, blockedEvents: existing.blockedEvents })
+        if (prevSerialized !== nextSerialized) {
+          // Tear down existing keep-alive/CONNECT tunnels so subsequent navigations & interactions enforce the updated egress policy.
+          const socks = sessionSockets.get(sessionId)
+          if (socks !== undefined) {
+            for (const sock of [...socks]) {
+              if (!sock.destroyed) sock.destroy()
+            }
+            sessionSockets.delete(sessionId)
+          }
+        }
       }
     },
     unregisterSession(sessionId) {

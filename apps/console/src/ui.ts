@@ -384,6 +384,31 @@ export function extensionNavTabs(active: string, counts: Record<string, number> 
   ], active)
 }
 
+export function deviceNavTabs(active: 'devices' | 'workspaces' | 'distribution' | 'updates'): HTMLElement {
+  return tabs([
+    { id: 'devices', label: t('已接入设备'), href: '#/devices' },
+    { id: 'workspaces', label: t('云端工作区'), href: '#/workspaces' },
+    { id: 'distribution', label: t('员工接入'), href: '#/distribution' },
+    { id: 'updates', label: t('客户端与运行时'), href: '#/updates' },
+  ], active)
+}
+
+export function automationNavTabs(active: 'schedules' | 'runs' | 'approvals', counts: Record<string, number> = {}): HTMLElement {
+  const pendingApprovals = Number(counts.pendingApprovals ?? 0)
+  return tabs([
+    { id: 'schedules', label: t('定时任务'), href: '#/schedules' },
+    { id: 'runs', label: t('运行记录'), href: '#/runs' },
+    { id: 'approvals', label: t('审批与接管'), href: '#/approvals', warnCount: pendingApprovals },
+  ], active)
+}
+
+export function executionResourcesNavTabs(active: 'runners' | 'service-accounts'): HTMLElement {
+  return tabs([
+    { id: 'runners', label: t('执行节点'), href: '#/runners' },
+    { id: 'service-accounts', label: t('服务账号'), href: '#/service-accounts' },
+  ], active)
+}
+
 export function saveBar({
   message,
   noteInput,

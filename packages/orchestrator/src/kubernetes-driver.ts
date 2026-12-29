@@ -545,7 +545,9 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
         ...(effectiveRuntimeClass !== undefined ? { runtimeClassName: effectiveRuntimeClass } : {}),
         securityContext: {
           runAsNonRoot: true,
-          fsGroup: 1000,
+          runAsUser: 10001,
+          runAsGroup: 10001,
+          fsGroup: 10001,
           seccompProfile: { type: 'RuntimeDefault' },
         },
         containers: [

@@ -1,11 +1,12 @@
 import { api, errorMessage, isAbortError, queueDiagnosticMeta, runStatusMeta, scheduleKindLabel } from './api.ts'
 import { t, tf } from './i18n.ts'
 import {
-  badge, busy, button, callout, checkboxCard, confirmAction, empty, field, h, openDialog, pageHead, panel, pill, readOnlyBanner, searchBox, segmentedControl, select, setFieldError, switchControl, table, timestamp, toast,
+  automationNavTabs, badge, busy, button, callout, checkboxCard, confirmAction, empty, field, h, openDialog, pageHead, panel, pill, readOnlyBanner, searchBox, segmentedControl, select, setFieldError, switchControl, table, timestamp, toast,
 } from './ui.ts'
 import type {
   ConsoleContext,
   ConsoleImBindingRecord,
+  ConsoleUserRecord,
   ModelCatalogData,
   QueueDiagnostic,
   RunnerRecord,
@@ -55,11 +56,33 @@ function buildSearchableMultiPicker(opts: {
   selected: Set<string>
   input: HTMLInputElement
   searchPlaceholder: string
+  emptyPlaceholder?: string
   onChange?: () => void
-}): HTMLElement | null {
-  if (opts.items.length === 0) return null
+}): HTMLElement {
+  if (opts.items.length === 0) return opts.input
   let keyword = ''
+  const itemLabelById = new Map(opts.items.map((it) => [it.id, it.label]))
+  const chipsHost = h('div', { class: 'filter-pills' })
   const listHost = h('div', { class: 'checks multi-pick-list' })
+  const syncInput = (): void => {
+    opts.input.value = [...opts.selected].join(', ')
+    opts.onChange?.()
+  }
+  const renderChips = (): void => {
+    if (opts.selected.size === 0) {
+      chipsHost.replaceChildren(h('span', { class: 'cell-sub' }, opts.emptyPlaceholder ?? t('未限定（继承服务账号默认范围）')))
+      return
+    }
+    chipsHost.replaceChildren(...[...opts.selected].map((id) => pill(`${itemLabelById.get(id) ?? id} ×`, {
+      active: true,
+      onclick: () => {
+        opts.selected.delete(id)
+        syncInput()
+        renderChips()
+        renderList()
+      },
+    })))
+  }
   const renderList = (): void => {
     const q = keyword.trim().toLowerCase()
     const filtered = q === ''
@@ -75,23 +98,91 @@ function buildSearchableMultiPicker(opts: {
       onchange: (checked) => {
         if (checked) opts.selected.add(item.id)
         else opts.selected.delete(item.id)
-        opts.input.value = [...opts.selected].join(', ')
-        opts.onChange?.()
+        syncInput()
+        renderChips()
       },
     })))
   }
-  opts.input.addEventListener('input', () => {
-    const tokens = opts.input.value.split(',').map((s) => s.trim()).filter(Boolean)
-    opts.selected.clear()
-    for (const tok of tokens) opts.selected.add(tok)
-    renderList()
-  })
+  renderChips()
   renderList()
   return h('div', { class: 'multi-pick-box' },
+    chipsHost,
     opts.items.length > 6
       ? searchBox(opts.searchPlaceholder, (val) => { keyword = val; renderList() })
       : null,
     listHost)
+}
+
+interface ParsedSimpleSchedule {
+  preset: 'daily' | 'weekdays' | 'weekly' | 'every'
+  time: string
+  days: string[]
+  interval: string
+}
+
+const WEEKDAY_TOKENS: ReadonlyArray<{ id: string; label: () => string }> = [
+  { id: 'MON', label: () => t('周一') },
+  { id: 'TUE', label: () => t('周二') },
+  { id: 'WED', label: () => t('周三') },
+  { id: 'THU', label: () => t('周四') },
+  { id: 'FRI', label: () => t('周五') },
+  { id: 'SAT', label: () => t('周六') },
+  { id: 'SUN', label: () => t('周日') },
+]
+
+function isValidHourMinute(hh: number, mm: number): boolean {
+  return Number.isInteger(hh) && Number.isInteger(mm) && hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59
+}
+
+function tryParseSimpleSchedule(kind: ScheduledJobRecord['schedule_kind'], expr: string): ParsedSimpleSchedule | null {
+  const trimmed = expr.trim()
+  if (kind === 'daily') {
+    const dailyMatch = /^(\d{2}):(\d{2})$/u.exec(trimmed)
+    if (dailyMatch?.[1] !== undefined && dailyMatch[2] !== undefined) {
+      const hh = Number(dailyMatch[1])
+      const mm = Number(dailyMatch[2])
+      if (isValidHourMinute(hh, mm)) {
+        return { preset: 'daily', time: trimmed, days: ['MON'], interval: '1h' }
+      }
+    }
+    return null
+  }
+  if (kind === 'cron') {
+    const dailyCron = /^(\d{1,2})\s+(\d{1,2})\s+\*\s+\*\s+\*$/u.exec(trimmed)
+    if (dailyCron?.[1] !== undefined && dailyCron[2] !== undefined) {
+      const mmNum = Number(dailyCron[1])
+      const hhNum = Number(dailyCron[2])
+      if (!isValidHourMinute(hhNum, mmNum)) return null
+      const hh = String(hhNum).padStart(2, '0')
+      const mm = String(mmNum).padStart(2, '0')
+      return { preset: 'daily', time: `${hh}:${mm}`, days: ['MON'], interval: '1h' }
+    }
+    const weekdayCron = /^(\d{1,2})\s+(\d{1,2})\s+\*\s+\*\s+1-5$/u.exec(trimmed)
+    if (weekdayCron?.[1] !== undefined && weekdayCron[2] !== undefined) {
+      const mmNum = Number(weekdayCron[1])
+      const hhNum = Number(weekdayCron[2])
+      if (!isValidHourMinute(hhNum, mmNum)) return null
+      const hh = String(hhNum).padStart(2, '0')
+      const mm = String(mmNum).padStart(2, '0')
+      return { preset: 'weekdays', time: `${hh}:${mm}`, days: ['MON', 'TUE', 'WED', 'THU', 'FRI'], interval: '1h' }
+    }
+  }
+  if (kind === 'weekly') {
+    const weeklyMatch = /^([A-Z,]+)\s+(\d{2}):(\d{2})$/u.exec(trimmed)
+    if (weeklyMatch?.[1] !== undefined && weeklyMatch[2] !== undefined && weeklyMatch[3] !== undefined) {
+      const hh = Number(weeklyMatch[2])
+      const mm = Number(weeklyMatch[3])
+      if (!isValidHourMinute(hh, mm)) return null
+      const rawTokens = weeklyMatch[1].split(',')
+      if (rawTokens.length > 0 && rawTokens.every((d) => WEEKDAY_TOKENS.some((w) => w.id === d))) {
+        return { preset: 'weekly', time: `${weeklyMatch[2]}:${weeklyMatch[3]}`, days: [...new Set(rawTokens)], interval: '1h' }
+      }
+    }
+  }
+  if (kind === 'every' && trimmed !== '') {
+    return { preset: 'every', time: '09:00', days: ['MON'], interval: trimmed }
+  }
+  return null
 }
 
 export async function render(ctx: ConsoleContext): Promise<void> {
@@ -99,9 +190,10 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   const canEdit = ctx.canManageSystem()
   const canDisablePersonal = ctx.canManageSystem() || ctx.canManageSecurity()
 
-  const [jobs, accounts, kbSpaces, mcps, skills, runnerResp, imResp, catalog] = await Promise.all([
+  const [jobs, accounts, humans, kbSpaces, mcps, skills, runnerResp, imResp, catalog] = await Promise.all([
     api<ScheduledJobRecord[]>('GET', '/admin/api/schedules', undefined, reqOpts),
     api<ServiceAccountRecord[]>('GET', '/admin/api/service-accounts', undefined, reqOpts).catch(() => [] as ServiceAccountRecord[]),
+    api<ConsoleUserRecord[]>('GET', '/admin/api/users', undefined, reqOpts).catch(() => [] as ConsoleUserRecord[]),
     api<KbSpaceLite[]>('GET', '/admin/api/kb/spaces?includeArchived=0', undefined, reqOpts).catch(() => [] as KbSpaceLite[]),
     api<Array<{ id: string; title?: string }>>('GET', '/admin/api/mcps', undefined, reqOpts).catch(() => []),
     api<Array<{ id: string; title?: string }>>('GET', '/admin/api/skills', undefined, reqOpts).catch(() => []),
@@ -111,6 +203,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   ])
   if (ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) return
 
+  const activeHumans = humans.filter((u) => u.status === 'active' && u.role !== 'secadmin' && u.role !== 'auditor')
   const activeAccounts = accounts.filter((a) => a.status === 'active')
   const activeAccountIds = new Set(activeAccounts.map((a) => a.id))
   const accountById = new Map(accounts.map((a) => [a.id, a]))
@@ -156,8 +249,9 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       : (activeAccounts[0]?.id ?? '')
     const initialOwnerUserId = existing?.owner_user_id ?? defaultOwner
     const initialPrompt = existing?.prompt ?? ''
-    const initialScheduleKind = existing?.schedule_kind ?? 'cron'
-    const initialScheduleExpr = existing?.schedule_expr ?? '0 9 * * *'
+    const initialScheduleKind: ScheduledJobRecord['schedule_kind'] = existing?.schedule_kind ?? 'daily'
+    const initialScheduleExpr = existing?.schedule_expr ?? '09:00'
+    const initialParsedSimple = tryParseSimpleSchedule(initialScheduleKind, initialScheduleExpr)
     const initialTz = existing?.time_zone ?? 'Asia/Shanghai'
     const initialLabels = (existing?.runnerLabels ?? []).join(', ')
     const initialModels = (existing?.allowedModels ?? []).join(', ')
@@ -193,7 +287,18 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     if (existing?.owner_user_id && !activeAccountIds.has(existing.owner_user_id)) {
       accountOptions.unshift([existing.owner_user_id, tf('{name}（已停用，请重新选择）', { name: existing.ownerName ?? existing.owner_user_id })])
     }
-    const noActiveAccounts = activeAccounts.length === 0
+    let noActiveAccounts = activeAccounts.length === 0
+    let saveBtnRef: HTMLButtonElement | undefined
+    const noActiveWarnHost = h('div')
+    const renderNoActiveWarn = (): void => {
+      if (noActiveAccounts) {
+        noActiveWarnHost.replaceChildren(callout('warn', t('暂无启用中的服务账号，可点击下方「快速新建」直接创建并选用')))
+      } else {
+        noActiveWarnHost.replaceChildren()
+      }
+      if (saveBtnRef !== undefined) saveBtnRef.disabled = noActiveAccounts
+    }
+    renderNoActiveWarn()
 
     const nameErr = h('div', { class: 'error', role: 'alert' })
     const promptErr = h('div', { class: 'error', role: 'alert' })
@@ -302,8 +407,18 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       placeholder: initialHint.placeholder,
       oninput: () => { setFieldError(exprInput, exprErr, ''); schedulePreview() },
     })
-    const exprHintEl = h('div', { class: 'hint' }, initialHint.hint)
-    const tzInput = h('input', { type: 'text', value: initialTz, placeholder: 'Asia/Shanghai', oninput: () => { schedulePreview() } })
+    const exprHintEl = h('span', {}, initialHint.hint)
+    const formatSimpleTimeZoneHint = (): string => tf('按时区 {tz} 执行（可在高级设置中修改）', { tz: tzInput.value.trim() || 'Asia/Shanghai' })
+    const simpleTimeZoneHintEl = h('span', {}, tf('按时区 {tz} 执行（可在高级设置中修改）', { tz: initialTz.trim() || 'Asia/Shanghai' }))
+    const tzInput = h('input', {
+      type: 'text',
+      value: initialTz,
+      placeholder: 'Asia/Shanghai',
+      oninput: () => {
+        simpleTimeZoneHintEl.textContent = formatSimpleTimeZoneHint()
+        schedulePreview()
+      },
+    })
     const labelsInput = h('input', {
       type: 'text',
       value: initialLabels,
@@ -342,13 +457,6 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     }
     renderLabelChips()
 
-    const cronPresetsHost = h('div', { class: 'filter-pills' })
-    const cronPresets: ReadonlyArray<{ label: string; kind: ScheduledJobRecord['schedule_kind']; expr: string }> = [
-      { label: t('工作日 09:00'), kind: 'cron', expr: '0 9 * * 1-5' },
-      { label: t('每天 09:00'), kind: 'cron', expr: '0 9 * * *' },
-      { label: t('每小时'), kind: 'cron', expr: '0 * * * *' },
-      { label: t('每周一 09:00'), kind: 'cron', expr: '0 9 * * 1' },
-    ]
     const kindSelect = select(kindOptions, scheduleKind, (v) => {
       scheduleKind = v as ScheduledJobRecord['schedule_kind']
       const nextHint = scheduleExprHint(scheduleKind)
@@ -356,21 +464,231 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       exprHintEl.textContent = nextHint.hint
       schedulePreview()
     }, t('调度类型'))
-    cronPresetsHost.replaceChildren(
-      h('span', { class: 'cell-sub' }, t('常用预设：')),
-      ...cronPresets.map((preset) => pill(preset.label, {
-        onclick: () => {
-          scheduleKind = preset.kind
-          kindSelect.value = preset.kind
-          exprInput.value = preset.expr
-          const nextHint = scheduleExprHint(scheduleKind)
-          exprInput.placeholder = nextHint.placeholder
-          exprHintEl.textContent = nextHint.hint
-          setFieldError(exprInput, exprErr, '')
-          schedulePreview()
+
+    let scheduleMode: 'simple' | 'advanced' = initialParsedSimple !== null ? 'simple' : 'advanced'
+    let simplePreset: ParsedSimpleSchedule['preset'] = initialParsedSimple?.preset ?? 'daily'
+    let simpleTime = initialParsedSimple?.time ?? '09:00'
+    const simpleDays = new Set<string>(initialParsedSimple?.days ?? ['MON'])
+    let simpleInterval = initialParsedSimple?.interval ?? '1h'
+    let savedAdvanced: { kind: ScheduledJobRecord['schedule_kind']; expr: string } | null = null
+    let simpleTouched = false
+    let visibleScheduleInput: HTMLInputElement | null = exprInput
+    let createdServiceAccountInDialog = false
+    let savedSchedule = false
+
+    const savedAdvancedWarnHost = h('div', { class: 'hidden' })
+    const syncSavedAdvancedWarn = (): void => {
+      if (savedAdvanced !== null && !simpleTouched) {
+        savedAdvancedWarnHost.replaceChildren(callout('info', t('当前高级表达式暂无法在常用日程中无损表示，未修改前将保留原表达式；调整下方选项将覆盖原表达式。')))
+        savedAdvancedWarnHost.classList.remove('hidden')
+      } else {
+        savedAdvancedWarnHost.replaceChildren()
+        savedAdvancedWarnHost.classList.add('hidden')
+      }
+    }
+
+    const syncFromSimple = (): void => {
+      simpleTouched = true
+      savedAdvanced = null
+      savedAdvancedWarnHost.replaceChildren()
+      savedAdvancedWarnHost.classList.add('hidden')
+      const safeTime = /^\d{2}:\d{2}$/u.test(simpleTime) ? simpleTime : '09:00'
+      const [hh, mm] = safeTime.split(':')
+      if (simplePreset === 'daily') {
+        scheduleKind = 'daily'
+        exprInput.value = safeTime
+      } else if (simplePreset === 'weekdays') {
+        scheduleKind = 'cron'
+        exprInput.value = `${Number(mm)} ${Number(hh)} * * 1-5`
+      } else if (simplePreset === 'weekly') {
+        const orderedDays = WEEKDAY_TOKENS.map((w) => w.id).filter((id) => simpleDays.has(id))
+        const daysList = orderedDays.length > 0 ? orderedDays : ['MON']
+        scheduleKind = 'weekly'
+        exprInput.value = `${daysList.join(',')} ${safeTime}`
+      } else {
+        scheduleKind = 'every'
+        exprInput.value = simpleInterval.trim()
+      }
+      kindSelect.value = scheduleKind
+      const nextHint = scheduleExprHint(scheduleKind)
+      exprInput.placeholder = nextHint.placeholder
+      exprHintEl.textContent = nextHint.hint
+      setFieldError(visibleScheduleInput ?? exprInput, exprErr, '')
+      schedulePreview()
+    }
+
+    const scheduleModeHost = h('div')
+    const scheduleConfigHost = h('div', { class: 'schedule-field-stack' })
+
+    const renderScheduleConfig = (restorePresetFocus = false): void => {
+      if (scheduleMode === 'simple') {
+        const presetCtrlHost = h('div')
+        const drawPresetCtrl = (): void => {
+          presetCtrlHost.replaceChildren(segmentedControl(
+            [
+              { id: 'daily', label: t('每天') },
+              { id: 'weekdays', label: t('工作日') },
+              { id: 'weekly', label: t('每周') },
+              { id: 'every', label: t('每隔一段时间') },
+            ],
+            simplePreset,
+            {
+              ariaLabel: t('执行频率'),
+              onchange: (val) => {
+                simplePreset = val as ParsedSimpleSchedule['preset']
+                syncFromSimple()
+                renderScheduleConfig(true)
+              },
+            },
+          ))
+        }
+        drawPresetCtrl()
+
+        syncSavedAdvancedWarn()
+        const detailNodes: HTMLElement[] = [presetCtrlHost, savedAdvancedWarnHost]
+        if (simplePreset === 'weekly') {
+          const dayHost = h('div', { class: 'filter-pills', role: 'group', 'aria-label': t('选择星期') })
+          const drawDays = (): void => {
+            dayHost.replaceChildren(...WEEKDAY_TOKENS.map((w) => pill(w.label(), {
+              active: simpleDays.has(w.id),
+              onclick: () => {
+                if (simpleDays.has(w.id) && simpleDays.size > 1) simpleDays.delete(w.id)
+                else simpleDays.add(w.id)
+                drawDays()
+                syncFromSimple()
+              },
+            })))
+          }
+          drawDays()
+          detailNodes.push(dayHost)
+        }
+        if (simplePreset === 'every') {
+          const intervalPills = h('div', { class: 'filter-pills' })
+          const drawIntervals = (): void => {
+            intervalPills.replaceChildren(...['15m', '30m', '1h', '6h', '12h'].map((preset) => pill(preset, {
+              active: simpleInterval.trim() === preset,
+              onclick: () => {
+                simpleInterval = preset
+                intervalInput.value = preset
+                drawIntervals()
+                syncFromSimple()
+              },
+            })))
+          }
+          const intervalInput = h('input', {
+            type: 'text',
+            value: simpleInterval,
+            placeholder: '30m / 1h / 6h',
+            oninput: () => {
+              simpleInterval = intervalInput.value
+              drawIntervals()
+              syncFromSimple()
+            },
+          })
+          visibleScheduleInput = intervalInput
+          drawIntervals()
+          detailNodes.push(intervalPills, field(t('间隔时长'), intervalInput, t('支持如 30m、1h、6h（最短 60 秒）'), exprErr))
+        } else {
+          const timeInput = h('input', {
+            type: 'time',
+            value: simpleTime,
+            oninput: () => {
+              simpleTime = timeInput.value || '09:00'
+              syncFromSimple()
+            },
+          })
+          visibleScheduleInput = timeInput
+          simpleTimeZoneHintEl.textContent = formatSimpleTimeZoneHint()
+          detailNodes.push(field(t('执行时间'), timeInput, simpleTimeZoneHintEl, exprErr))
+        }
+        detailNodes.push(nextRunsPreviewHost)
+        scheduleConfigHost.replaceChildren(...detailNodes)
+        if (restorePresetFocus) {
+          presetCtrlHost.querySelector<HTMLButtonElement>('[aria-pressed="true"], [aria-checked="true"]')?.focus()
+        }
+      } else {
+        visibleScheduleInput = exprInput
+        const cronPresetsHost = h('div', { class: 'filter-pills' })
+        const cronPresets: ReadonlyArray<{ label: string; kind: ScheduledJobRecord['schedule_kind']; expr: string }> = [
+          { label: t('工作日 09:00'), kind: 'cron', expr: '0 9 * * 1-5' },
+          { label: t('每天 09:00'), kind: 'cron', expr: '0 9 * * *' },
+          { label: t('每小时'), kind: 'cron', expr: '0 * * * *' },
+          { label: t('每周一 09:00'), kind: 'cron', expr: '0 9 * * 1' },
+        ]
+        cronPresetsHost.replaceChildren(
+          h('span', { class: 'cell-sub' }, t('常用预设：')),
+          ...cronPresets.map((preset) => pill(preset.label, {
+            onclick: () => {
+              scheduleKind = preset.kind
+              kindSelect.value = preset.kind
+              exprInput.value = preset.expr
+              const nextHint = scheduleExprHint(scheduleKind)
+              exprInput.placeholder = nextHint.placeholder
+              exprHintEl.textContent = nextHint.hint
+              setFieldError(exprInput, exprErr, '')
+              schedulePreview()
+            },
+          })),
+        )
+        scheduleConfigHost.replaceChildren(
+          field(t('调度类型'), kindSelect),
+          field(t('调度表达式'), h('div', { class: 'schedule-field-stack' }, cronPresetsHost, exprInput, nextRunsPreviewHost), exprHintEl, exprErr),
+        )
+      }
+    }
+
+    const renderScheduleModeCtrl = (restoreFocus = false): void => {
+      scheduleModeHost.replaceChildren(segmentedControl(
+        [
+          { id: 'simple', label: t('常用日程') },
+          { id: 'advanced', label: t('高级表达式') },
+        ],
+        scheduleMode,
+        {
+          ariaLabel: t('调度配置方式'),
+          onchange: (val) => {
+            const nextMode = val === 'advanced' ? 'advanced' : 'simple'
+            let shouldSyncFromSimple = false
+            if (nextMode === 'simple') {
+              if (exprInput.value.trim() === '') {
+                savedAdvanced = null
+                shouldSyncFromSimple = true
+              } else {
+                const parsed = tryParseSimpleSchedule(scheduleKind, exprInput.value)
+                simpleTouched = false
+                if (parsed !== null) {
+                  savedAdvanced = null
+                  simplePreset = parsed.preset
+                  simpleTime = parsed.time
+                  simpleDays.clear()
+                  for (const d of parsed.days) simpleDays.add(d)
+                  simpleInterval = parsed.interval
+                } else {
+                  savedAdvanced = { kind: scheduleKind, expr: exprInput.value }
+                }
+              }
+            } else if (!simpleTouched && savedAdvanced !== null) {
+              scheduleKind = savedAdvanced.kind
+              exprInput.value = savedAdvanced.expr
+              kindSelect.value = scheduleKind
+              const nextHint = scheduleExprHint(scheduleKind)
+              exprInput.placeholder = nextHint.placeholder
+              exprHintEl.textContent = nextHint.hint
+              savedAdvanced = null
+            }
+            scheduleMode = nextMode
+            renderScheduleModeCtrl(true)
+            renderScheduleConfig()
+            if (shouldSyncFromSimple) syncFromSimple()
+          },
         },
-      })),
-    )
+      ))
+      if (restoreFocus) {
+        scheduleModeHost.querySelector<HTMLButtonElement>('[aria-pressed="true"], [aria-checked="true"]')?.focus()
+      }
+    }
+    renderScheduleModeCtrl(false)
+    renderScheduleConfig()
 
     const notifyHost = h('div')
     const renderNotifyControl = (restoreFocus = false): void => {
@@ -426,19 +744,143 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       searchPlaceholder: t('搜索知识空间'),
     })
 
-    const ownerSelect = select(accountOptions, ownerUserId, (v) => {
+    const ownerSelectHost = h('div', { class: 'schedule-owner-row' })
+    const quickCreateHost = h('div')
+    let ownerSelect = select(accountOptions, ownerUserId, (v) => {
       ownerUserId = v
       setFieldError(ownerSelect, ownerErr, '')
       schedulePreview()
     }, t('执行身份'))
-    const permSelect = select(permOptions, permissionMode, (v) => {
-      permissionMode = v as ScheduledJobRecord['permission_mode']
-      if (securityProfile === 'strict' && permissionMode === 'danger-full-access') {
-        setFieldError(permSelect, permErr, t('严格安全等级禁止选择完全访问权限模式'))
-      } else {
-        setFieldError(permSelect, permErr, '')
+
+    let quickCreateOpen = false
+    let qcNameInput: HTMLInputElement | null = null
+    const renderOwnerRow = (): void => {
+      ownerSelect = select(accountOptions, ownerUserId, (v) => {
+        ownerUserId = v
+        setFieldError(ownerSelect, ownerErr, '')
+        schedulePreview()
+      }, t('执行身份'))
+      const rowChildren: Node[] = [ownerSelect]
+      if (activeHumans.length > 0) {
+        rowChildren.push(button(quickCreateOpen ? t('收起') : t('快速新建'), {
+          kind: 'small',
+          onclick: () => {
+            quickCreateOpen = !quickCreateOpen
+            renderOwnerRow()
+            renderQuickCreate()
+          },
+        }))
       }
-    }, t('权限模式'))
+      ownerSelectHost.replaceChildren(...rowChildren)
+    }
+
+    const renderQuickCreate = (): void => {
+      if (!quickCreateOpen) {
+        qcNameInput = null
+        quickCreateHost.replaceChildren()
+        return
+      }
+      let qcOwnerId = activeHumans.find((u) => u.id === ctx.me.id)?.id ?? activeHumans[0]?.id ?? ''
+      const qcNameErr = h('div', { class: 'error', role: 'alert' })
+      const nameFieldInput = h('input', {
+        type: 'text',
+        placeholder: t('例如：每日巡检助手'),
+        oninput: () => { setFieldError(nameFieldInput, qcNameErr, '') },
+      })
+      qcNameInput = nameFieldInput
+      const humanOpts: Array<[string, string]> = activeHumans.map((u) => [u.id, u.email ? `${u.name} (${u.email})` : u.name])
+      quickCreateHost.replaceChildren(
+        h('div', { class: 'schedule-quick-create' },
+          h('div', { class: 'cell-title' }, t('快速新建服务账号')),
+          field(t('账号名称'), nameFieldInput, null, qcNameErr),
+          field(t('责任人'), select(humanOpts, qcOwnerId, (v) => { qcOwnerId = v }, t('责任人'))),
+          h('div', { class: 'row-actions' },
+            button(t('创建并选用'), {
+              kind: 'small',
+              onclick: (ev) => {
+                const nameVal = nameFieldInput.value.trim()
+                if (setFieldError(nameFieldInput, qcNameErr, nameVal === '' ? t('请输入服务账号名称') : '')) {
+                  nameFieldInput.focus()
+                  return
+                }
+                const btn = ev.currentTarget as HTMLButtonElement
+                void busy(btn, async () => {
+                  const created = await api<ServiceAccountRecord>('POST', '/admin/api/service-accounts', {
+                    name: nameVal,
+                    ownerUserId: qcOwnerId,
+                    departmentId: null,
+                    attributes: {},
+                  })
+                  if (ctx.signal?.aborted) return
+                  if (dialogClosed) {
+                    toast(t('服务账号已创建'))
+                    void ctx.refresh()
+                    return
+                  }
+                  activeAccounts.push(created)
+                  activeAccountIds.add(created.id)
+                  accountById.set(created.id, created)
+                  baseAccountOptions.push([created.id, created.name])
+                  accountOptions.push([created.id, created.name])
+                  createdServiceAccountInDialog = true
+                  ownerUserId = created.id
+                  noActiveAccounts = false
+                  quickCreateOpen = false
+                  renderNoActiveWarn()
+                  renderOwnerRow()
+                  renderQuickCreate()
+                  schedulePreview()
+                  toast(t('服务账号已创建并自动选用'))
+                })
+              },
+            }))),
+      )
+    }
+    renderOwnerRow()
+    renderQuickCreate()
+
+    const permHost = h('div')
+    const renderPermControl = (restoreFocus = false): void => {
+      permHost.replaceChildren(segmentedControl(
+        permOptions.map(([id, label]) => ({ id, label })),
+        permissionMode,
+        {
+          ariaLabel: t('权限模式'),
+          onchange: (v) => {
+            permissionMode = v as ScheduledJobRecord['permission_mode']
+            if (securityProfile === 'strict' && permissionMode === 'danger-full-access') {
+              setFieldError(permHost, permErr, t('严格安全等级禁止选择完全访问权限模式'))
+            } else {
+              setFieldError(permHost, permErr, '')
+            }
+            renderPermControl(true)
+          },
+        },
+      ))
+      if (restoreFocus) {
+        permHost.querySelector<HTMLButtonElement>('[aria-pressed="true"], [aria-checked="true"]')?.focus()
+      }
+    }
+    renderPermControl(false)
+
+    const overlapHost = h('div')
+    const renderOverlapControl = (restoreFocus = false): void => {
+      overlapHost.replaceChildren(segmentedControl(
+        overlapOptions.map(([id, label]) => ({ id, label })),
+        overlapPolicy,
+        {
+          ariaLabel: t('重叠策略'),
+          onchange: (v) => {
+            overlapPolicy = v as ScheduledJobRecord['overlap_policy']
+            renderOverlapControl(true)
+          },
+        },
+      ))
+      if (restoreFocus) {
+        overlapHost.querySelector<HTMLButtonElement>('[aria-pressed="true"], [aria-checked="true"]')?.focus()
+      }
+    }
+    renderOverlapControl(false)
 
     const secHost = h('div')
     const renderSecControl = (restoreFocus = false): void => {
@@ -454,9 +896,9 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           onchange: (val) => {
             securityProfile = val === 'relaxed' || val === 'standard' ? val : 'strict'
             if (securityProfile === 'strict' && permissionMode === 'danger-full-access') {
-              setFieldError(permSelect, permErr, t('严格安全等级禁止选择完全访问权限模式'))
+              setFieldError(permHost, permErr, t('严格安全等级禁止选择完全访问权限模式'))
             } else {
-              setFieldError(permSelect, permErr, '')
+              setFieldError(permHost, permErr, '')
             }
             renderSecControl(true)
           },
@@ -488,13 +930,32 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     }
 
     const existingImCount = existing ? (imCountByJobId.get(existing.id) ?? 0) : 0
-    const imHintNode = h('div', { class: 'hint' },
+    const imHintNode = h('span', {},
       existingImCount > 0
         ? tf('当前已绑定 {n} 个企业 IM 会话，执行结果或告警将自动推送。', { n: existingImCount })
-        : h('span', {}, t('当前尚未绑定企业 IM 会话，保存后可在 '), h('a', { href: '#/im-bindings', target: '_blank', rel: 'noopener noreferrer' }, t('IM 渠道绑定')), t(' 中关联群聊。')))
+        : h('span', {}, t('当前尚未绑定企业 IM 会话，保存后可在 '), h('a', { href: '#/im-bindings?view=bindings', target: '_blank', rel: 'noopener noreferrer' }, t('IM 机器人')), t(' 中关联群聊。')))
+
+    const hasNonDefaultArchiveOrNotify = existing !== undefined && (
+      archiveSpaceId !== ''
+      || initialArchivePrefix !== ''
+      || notifyPolicy === 'always'
+      || existingImCount > 0
+    )
+
+    const archiveAndNotifyDetails = h('details', { class: 'schedule-advanced', ...(hasNonDefaultArchiveOrNotify ? { open: '' } : {}) },
+      h('summary', { class: 'schedule-advanced-summary' }, t('输出归档与通知（可选）')),
+      h('div', { class: 'schedule-advanced-body' },
+        field(
+          t('输出文件归档知识空间'),
+          select(spaceOptions, archiveSpaceId, (v) => { archiveSpaceId = v; schedulePreview() }, t('输出文件归档知识空间')),
+          archivePermPreviewHost,
+        ),
+        field(t('归档路径前缀'), archivePrefixInput),
+        field(t('IM 通知策略'), notifyHost, imHintNode)))
 
     const hasNonDefaultAdvanced = existing !== undefined && (
-      (existing.runnerLabels?.length ?? 0) > 0
+      initialTz !== 'Asia/Shanghai'
+      || (existing.runnerLabels?.length ?? 0) > 0
       || (existing.allowedModels?.length ?? 0) > 0
       || (existing.allowedMcpIds?.length ?? 0) > 0
       || (existing.allowedSkillIds?.length ?? 0) > 0
@@ -511,17 +972,18 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     const advancedDetails = h('details', { class: 'schedule-advanced', ...(hasNonDefaultAdvanced ? { open: '' } : {}) },
       h('summary', { class: 'schedule-advanced-summary' }, t('能力收窄与高级执行设置（默认继承服务账号安全与能力策略）')),
       h('div', { class: 'schedule-advanced-body' },
+        field(t('时区'), tzInput, t('默认 Asia/Shanghai')),
         field(t('目标节点标签'), h('div', { class: 'schedule-field-stack' }, labelChipsHost, labelsInput), t('逗号分隔，留空匹配服务账号部门作用域内任意在线节点')),
         field(t('安全防护等级'), secHost),
-        field(t('权限模式'), permSelect, null, permErr),
-        field(t('重叠策略'), select(overlapOptions, overlapPolicy, (v) => { overlapPolicy = v as ScheduledJobRecord['overlap_policy'] }, t('重叠策略'))),
+        field(t('权限模式'), permHost, null, permErr),
+        field(t('重叠策略'), overlapHost),
         field(t('最大并发数'), maxConcInput, t('范围 1–20'), maxConcErr),
         field(t('最大尝试次数'), maxAttemptsInput, t('范围 1–5；含写操作任务请保持为 1'), maxAttemptsErr),
         field(t('超时时间（秒）'), timeoutInput, t('范围 30–86400 秒'), timeoutErr),
-        field(t('允许模型 ID'), h('div', { class: 'schedule-field-stack' }, modelPicker, modelsInput)),
-        field(t('允许 MCP ID'), h('div', { class: 'schedule-field-stack' }, mcpPicker, mcpsInput)),
-        field(t('允许 Skill ID'), h('div', { class: 'schedule-field-stack' }, skillPicker, skillsInput)),
-        field(t('允许知识空间 ID'), h('div', { class: 'schedule-field-stack' }, kbPicker, kbSpacesInput)),
+        field(t('允许模型'), modelPicker),
+        field(t('允许 MCP'), mcpPicker),
+        field(t('允许 Skill'), skillPicker),
+        field(t('允许知识空间'), kbPicker),
         field(t('知识库预载'), preloadCard)))
 
     void openDialog({
@@ -547,95 +1009,93 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         || timeoutInput.value !== initialTimeout
         || archiveSpaceId !== initialArchiveSpace
         || archivePrefixInput.value !== initialArchivePrefix
-        || notifyPolicy !== initialNotifyPolicy,
+        || notifyPolicy !== initialNotifyPolicy
+        || (quickCreateOpen && (qcNameInput?.value.trim() ?? '') !== ''),
       build: (close) => {
         schedulePreview()
+        const saveBtn = button(t('保存'), {
+          kind: 'primary',
+          disabled: noActiveAccounts,
+          onclick: (ev) => {
+            const nameVal = nameInput.value.trim()
+            const promptVal = promptInput.value.trim()
+            const exprVal = exprInput.value.trim()
+            if (setFieldError(nameInput, nameErr, nameVal === '' ? t('请输入任务名称') : '')) { nameInput.focus(); return }
+            if (setFieldError(ownerSelect, ownerErr, (!ownerUserId || !activeAccountIds.has(ownerUserId)) ? t('请先创建并选择启用中的服务账号') : '')) { ownerSelect.focus(); return }
+            if (setFieldError(promptInput, promptErr, promptVal === '' ? t('请输入任务指令') : '')) { promptInput.focus(); return }
+            const targetExprInput = visibleScheduleInput ?? exprInput
+            if (setFieldError(targetExprInput, exprErr, exprVal === '' ? t('请输入调度表达式') : '')) {
+              targetExprInput.focus()
+              return
+            }
+            if (securityProfile === 'strict' && permissionMode === 'danger-full-access') {
+              advancedDetails.open = true
+              setFieldError(permHost, permErr, t('严格安全等级禁止选择完全访问权限模式'))
+              permHost.querySelector<HTMLButtonElement>('[aria-pressed="true"], [aria-checked="true"]')?.focus()
+              return
+            }
+            const maxConcurrency = parseIntInRange(maxConcInput, maxConcErr, 1, 20, t('最大并发数须为 1–20 的整数'))
+            if (maxConcurrency === null) { advancedDetails.open = true; maxConcInput.focus(); return }
+            const maxAttempts = parseIntInRange(maxAttemptsInput, maxAttemptsErr, 1, 5, t('最大尝试次数须为 1–5 的整数'))
+            if (maxAttempts === null) { advancedDetails.open = true; maxAttemptsInput.focus(); return }
+            const timeoutSeconds = parseIntInRange(timeoutInput, timeoutErr, 30, 86400, t('超时时间须为 30–86400 的整数'))
+            if (timeoutSeconds === null) { advancedDetails.open = true; timeoutInput.focus(); return }
+            const allowedModels = parseCsvList(modelsInput.value)
+            const allowedSkills = parseCsvList(skillsInput.value)
+            const payload = {
+              name: nameVal,
+              ownerUserId,
+              prompt: promptVal,
+              scheduleKind,
+              scheduleExpr: exprVal,
+              timeZone: tzInput.value.trim() || 'Asia/Shanghai',
+              runnerLabels: parseCsvList(labelsInput.value).map((s) => s.toLowerCase()),
+              securityProfile,
+              permissionMode,
+              overlapPolicy,
+              maxConcurrency,
+              maxAttempts,
+              timeoutSeconds,
+              allowedModels: allowedModels.length > 0 ? allowedModels : null,
+              allowedMcpIds: parseCsvList(mcpsInput.value),
+              allowedSkillIds: allowedSkills.length > 0 ? allowedSkills : null,
+              allowedKbSpaceIds: parseCsvList(kbSpacesInput.value),
+              kbPreloadFiles,
+              archiveKbSpaceId: archiveSpaceId || null,
+              archiveKbPrefix: archivePrefixInput.value.trim() || null,
+              targetDeviceId: preservedTargetDeviceId,
+              notifyPolicy,
+            }
+            const btn = ev.currentTarget as HTMLButtonElement
+            void busy(btn, async () => {
+              if (isCreate) {
+                await api('POST', '/admin/api/schedules', payload)
+                toast(t('定时任务已创建'))
+              } else {
+                await api('PUT', `/admin/api/schedules/${encodeURIComponent(existing.id)}`, payload)
+                toast(t('定时任务已更新'))
+              }
+              savedSchedule = true
+              close(true)
+              await ctx.refresh()
+            })
+          },
+        })
+        saveBtnRef = saveBtn
         return {
           body: [
-            noActiveAccounts ? callout('warn', t('暂无启用中的服务账号，请先前往「服务账号」创建后再配置定时任务')) : null,
+            noActiveWarnHost,
             hadLegacyTargetDevice ? callout('warn', t('该组织任务曾绑定成员个人设备，保存后将自动清除定向绑定并改由执行节点标签调度')) : null,
-            h('div', { class: 'schedule-section-head' }, t('基础配置')),
             field(t('任务名称'), nameInput, null, nameErr),
-            field(t('执行身份（服务账号）'), ownerSelect, dispatchPreviewHost, ownerErr),
+            field(t('执行身份（服务账号）'), h('div', { class: 'schedule-field-stack' }, ownerSelectHost, quickCreateHost), dispatchPreviewHost, ownerErr),
             field(t('任务指令'), promptInput, null, promptErr),
-            field(t('调度类型'), kindSelect),
-            field(t('调度表达式'), h('div', { class: 'schedule-field-stack' }, cronPresetsHost, exprInput, nextRunsPreviewHost), exprHintEl, exprErr),
-            field(t('时区'), tzInput),
-            h('div', { class: 'schedule-section-head' }, t('输出归档与通知')),
-            field(
-              t('输出文件归档知识空间'),
-              select(spaceOptions, archiveSpaceId, (v) => { archiveSpaceId = v; schedulePreview() }, t('输出文件归档知识空间')),
-              archivePermPreviewHost,
-            ),
-            field(t('归档路径前缀'), archivePrefixInput),
-            field(t('IM 通知策略'), notifyHost, imHintNode),
+            field(t('调度规则'), h('div', { class: 'schedule-field-stack' }, scheduleModeHost, scheduleConfigHost)),
+            archiveAndNotifyDetails,
             advancedDetails,
           ].filter(Boolean),
           actions: [
             button(t('取消'), { onclick: () => close() }),
-            button(t('保存'), {
-              kind: 'primary',
-              disabled: noActiveAccounts,
-              onclick: (ev) => {
-                const nameVal = nameInput.value.trim()
-                const promptVal = promptInput.value.trim()
-                const exprVal = exprInput.value.trim()
-                if (setFieldError(nameInput, nameErr, nameVal === '' ? t('请输入任务名称') : '')) { nameInput.focus(); return }
-                if (setFieldError(ownerSelect, ownerErr, (!ownerUserId || !activeAccountIds.has(ownerUserId)) ? t('请先创建并选择启用中的服务账号') : '')) { ownerSelect.focus(); return }
-                if (setFieldError(promptInput, promptErr, promptVal === '' ? t('请输入任务指令') : '')) { promptInput.focus(); return }
-                if (setFieldError(exprInput, exprErr, exprVal === '' ? t('请输入调度表达式') : '')) { exprInput.focus(); return }
-                if (securityProfile === 'strict' && permissionMode === 'danger-full-access') {
-                  advancedDetails.open = true
-                  setFieldError(permSelect, permErr, t('严格安全等级禁止选择完全访问权限模式'))
-                  permSelect.focus()
-                  return
-                }
-                const maxConcurrency = parseIntInRange(maxConcInput, maxConcErr, 1, 20, t('最大并发数须为 1–20 的整数'))
-                if (maxConcurrency === null) { advancedDetails.open = true; maxConcInput.focus(); return }
-                const maxAttempts = parseIntInRange(maxAttemptsInput, maxAttemptsErr, 1, 5, t('最大尝试次数须为 1–5 的整数'))
-                if (maxAttempts === null) { advancedDetails.open = true; maxAttemptsInput.focus(); return }
-                const timeoutSeconds = parseIntInRange(timeoutInput, timeoutErr, 30, 86400, t('超时时间须为 30–86400 的整数'))
-                if (timeoutSeconds === null) { advancedDetails.open = true; timeoutInput.focus(); return }
-                const allowedModels = parseCsvList(modelsInput.value)
-                const allowedSkills = parseCsvList(skillsInput.value)
-                const payload = {
-                  name: nameVal,
-                  ownerUserId,
-                  prompt: promptVal,
-                  scheduleKind,
-                  scheduleExpr: exprVal,
-                  timeZone: tzInput.value.trim() || 'Asia/Shanghai',
-                  runnerLabels: parseCsvList(labelsInput.value).map((s) => s.toLowerCase()),
-                  securityProfile,
-                  permissionMode,
-                  overlapPolicy,
-                  maxConcurrency,
-                  maxAttempts,
-                  timeoutSeconds,
-                  allowedModels: allowedModels.length > 0 ? allowedModels : null,
-                  allowedMcpIds: parseCsvList(mcpsInput.value),
-                  allowedSkillIds: allowedSkills.length > 0 ? allowedSkills : null,
-                  allowedKbSpaceIds: parseCsvList(kbSpacesInput.value),
-                  kbPreloadFiles,
-                  archiveKbSpaceId: archiveSpaceId || null,
-                  archiveKbPrefix: archivePrefixInput.value.trim() || null,
-                  targetDeviceId: preservedTargetDeviceId,
-                  notifyPolicy,
-                }
-                const btn = ev.currentTarget as HTMLButtonElement
-                void busy(btn, async () => {
-                  if (isCreate) {
-                    await api('POST', '/admin/api/schedules', payload)
-                    toast(t('定时任务已创建'))
-                  } else {
-                    await api('PUT', `/admin/api/schedules/${encodeURIComponent(existing.id)}`, payload)
-                    toast(t('定时任务已更新'))
-                  }
-                  close(true)
-                  await ctx.refresh()
-                })
-              },
-            }),
+            saveBtn,
           ],
         }
       },
@@ -646,6 +1106,9 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       if (previewTimer !== null) {
         clearTimeout(previewTimer)
         previewTimer = null
+      }
+      if (createdServiceAccountInDialog && !savedSchedule && !ctx.signal?.aborted) {
+        void ctx.refresh()
       }
     })
   }
@@ -891,13 +1354,14 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     })
     : null
 
-  ctx.render([{ label: t('定时任务') }], [
+  ctx.render([{ label: t('任务与审批') }], [
     pageHead({
-      title: t('定时任务'),
+      title: t('任务与审批'),
       actions: canEdit
         ? [button(t('新建定时任务'), { kind: 'primary', iconName: 'plus', onclick: () => openEditor() })]
         : [],
     }),
+    automationNavTabs('schedules', ctx.counts),
     readinessBanner,
     !canEdit
       ? readOnlyBanner(canDisablePersonal

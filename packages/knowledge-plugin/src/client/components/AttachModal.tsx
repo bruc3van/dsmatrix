@@ -18,6 +18,7 @@ import {
 } from '../selection.ts'
 import { resolveSessionWorkspace, type KnowledgeClientStore } from '../store.ts'
 import type { KnowledgeClientContext, TranslateFn } from '../types.ts'
+import { Tooltip } from './Tooltip.tsx'
 
 export interface AttachModalProps {
   ctx: KnowledgeClientContext
@@ -598,7 +599,9 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
                 <span className="dsh_kb_treeIcon">
                   <FolderIcon size={16} open={isExpanded} />
                 </span>
-                <span className="dsh_kb_treeName" title={entry.relPath}>{entry.name}</span>
+                <Tooltip label={entry.relPath} side="top" className="is-flex">
+                  <span className="dsh_kb_treeName">{entry.name}</span>
+                </Tooltip>
               </button>
               <span className="dsh_kb_treeMeta">
                 {dirSummary.wholeDir ? (
@@ -631,7 +634,9 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
           <span className="dsh_kb_treeIcon">
             <FileIcon size={16} />
           </span>
-          <span className="dsh_kb_treeName" title={`${space.name}/${entry.relPath}`}>{entry.name}</span>
+          <Tooltip label={`${space.name}/${entry.relPath}`} side="top" className="is-flex">
+            <span className="dsh_kb_treeName">{entry.name}</span>
+          </Tooltip>
           <span className="dsh_kb_treeMeta">
             {entry.sizeBytes > 0 ? formatSize(entry.sizeBytes) : ''}
           </span>
@@ -731,8 +736,12 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
                 <TreeCheckbox state={checkState} ariaLabel={entry.name} nodeRef={ref} onToggle={toggleNode} />
                 <span className="dsh_kb_treeIcon"><FileIcon size={16} /></span>
                 <div className="dsh_kb_searchText">
-                  <span className="dsh_kb_treeName" title={`${spaceName}/${entry.relPath}`}>{entry.name}</span>
-                  <span className="dsh_kb_treeSub" title={crumb}>{crumb}</span>
+                  <Tooltip label={`${spaceName}/${entry.relPath}`} side="top" className="is-block">
+                    <span className="dsh_kb_treeName">{entry.name}</span>
+                  </Tooltip>
+                  <Tooltip label={crumb} side="top" className="is-block">
+                    <span className="dsh_kb_treeSub">{crumb}</span>
+                  </Tooltip>
                 </div>
                 <span className="dsh_kb_treeMeta">
                   {entry.sizeBytes > 0 ? formatSize(entry.sizeBytes) : ''}
@@ -846,18 +855,19 @@ export function AttachModal({ ctx, store, t }: AttachModalProps) {
         <div className="dsh_kb_modalControls">
           <div className="dsh_kb_scopeBar">
             <div className="dsh_kb_segmented" role="tablist" aria-label={formatText(t, 'attach.title')}>
-              <button
-                type="button"
-                role="tab"
-                className="dsh_kb_segTab"
-                aria-selected={scope === 'workspace'}
-                disabled={workspacePath === undefined}
-                title={workspacePath === undefined ? formatText(t, 'attach.workspaceUnavailable') : undefined}
-                onClick={() => handleScopeChange('workspace')}
-              >
-                <span>{formatText(t, 'attach.scope.workspace')}</span>
-                {wsCount > 0 && <span className="dsh_kb_segCount">{wsCount}</span>}
-              </button>
+              <Tooltip label={workspacePath === undefined ? formatText(t, 'attach.workspaceUnavailable') : ''} side="bottom" wrapperRole="presentation">
+                <button
+                  type="button"
+                  role="tab"
+                  className="dsh_kb_segTab"
+                  aria-selected={scope === 'workspace'}
+                  disabled={workspacePath === undefined}
+                  onClick={() => handleScopeChange('workspace')}
+                >
+                  <span>{formatText(t, 'attach.scope.workspace')}</span>
+                  {wsCount > 0 && <span className="dsh_kb_segCount">{wsCount}</span>}
+                </button>
+              </Tooltip>
               <button
                 type="button"
                 role="tab"

@@ -16,6 +16,7 @@ import { API, generateOrganizationKey, PROTOCOL_HEADER, signDocument } from '@ds
 import { build } from 'esbuild'
 import { _electron as electron } from 'playwright-core'
 import { sanitizedElectronEnv } from './lib/electron-env.mjs'
+import { hasOnePxNeutralBorder, scanJsxOpeningTags } from './lib/ui-guard-utils.mjs'
 import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
@@ -69,7 +70,45 @@ assert.doesNotMatch(rawCss, /\brgba?\s*\(/i, 'styles.ts must not contain hardcod
 assert.doesNotMatch(rawCss, /--dsw-static-/i, 'styles.ts must not reference --dsw-static-*')
 assert.doesNotMatch(rawCss, /data-ds-dark-theme|\.dark\b/i, 'styles.ts must not contain dark theme selectors')
 assert.doesNotMatch(rawCss, /::-webkit-scrollbar/i, 'styles.ts must not customize ::-webkit-scrollbar')
+assert.doesNotMatch(rawCss, /:has\(/i, 'styles.ts must use explicit state classes instead of :has()')
+for (const cssLine of rawCss.split(/\r?\n/)) {
+  assert.equal(hasOnePxNeutralBorder(cssLine), false, `styles.ts neutral borders must use 0.5px: ${cssLine.trim()}`)
+}
 assert.doesNotMatch(rawCss, /--(?:border-subtle|bg-elevated|bg-hover|bg-subtle|fg-primary)\b/, 'styles.ts must not use non-DSW legacy variables')
+for (const m of rawCss.matchAll(/border-radius:\s*([^;}]+)/gi)) {
+  const val = m[1].trim()
+  if (val === '0' || val === 'inherit') continue
+  assert.ok(val.includes('var(--dsw-radius-') || /(?:50%|100%|999px|9999px)/.test(val), `styles.ts border-radius must use --dsw-radius-* or circular/pill value, found ${val}`)
+}
+for (const block of rawCss.matchAll(/\{([^{}]*border-radius:\s*[^;}]*(?:50%|100%|999px|9999px)[^{}]*)\}/gi)) {
+  assert.match(block[1], /corner-shape:\s*round/, 'styles.ts circular/pill radii must pair with corner-shape: round')
+}
+{
+  const kbClientDir = join(root, 'packages', 'knowledge-plugin', 'src', 'client')
+  const collectKbTsx = (dir, prefix = '') => {
+    const out = []
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) out.push(...collectKbTsx(full, rel))
+      else if (entry.isFile() && entry.name.endsWith('.tsx')) out.push({ rel, full })
+    }
+    return out
+  }
+  const kbRawSelects = []
+  const kbNativeTitles = []
+  for (const { rel, full } of collectKbTsx(kbClientDir)) {
+    const src = readFileSync(full, 'utf8')
+    if (/<select\b/.test(src)) kbRawSelects.push(rel)
+    for (const tag of scanJsxOpeningTags(src)) {
+      if (tag.tagName !== 'iframe' && /(?<![.\w-])title\s*=(?!=)/.test(tag.attrsText)) {
+        kbNativeTitles.push(`${rel}:L${tag.line}: <${tag.tagName} title=...>`)
+      }
+    }
+  }
+  assert.deepEqual(kbRawSelects, [], 'knowledge-plugin TSX must not use raw <select>:\n' + kbRawSelects.join('\n'))
+  assert.deepEqual(kbNativeTitles, [], 'knowledge-plugin HTML elements must use Tooltip instead of native title:\n' + kbNativeTitles.join('\n'))
+}
 assert.match(rawCss, /\.dsh_kb_searchSnippet\s*\{[^}]*font-size:\s*11px;[^}]*line-height:\s*14px;/u, 'M6-14: .dsh_kb_searchSnippet must use paired 11px/14px typography scale')
 for (const m of rawCss.matchAll(/font-weight\s*:\s*(\d+)/gi)) {
   assert.ok(Number(m[1]) <= 500, `styles.ts font-weight must be <= 500, found ${m[1]}`)
@@ -823,6 +862,10 @@ try {
   assert.ok(remoteKb && typeof remoteKb.abortUpload === 'function')
   await assert.rejects(() => remoteKb.reviewSubmission('x', 'approve'), /expected 3 business argument/)
   await assert.rejects(() => remoteKb.searchFiles('readme'), /expected 3 business argument/)
+  await assert.rejects(() => remoteKb.moveDocument(space.id, 'doc-x', 'a.md'), /expected 4 business argument/)
+  await assert.rejects(() => remoteKb.renameFolder(space.id, 'a', 'b'), /expected 4 business argument/)
+  const gwTree = await remoteKb.listSpaceTree(space.id)
+  assert.ok(gwTree.ok && Array.isArray(gwTree.value.documents) && Array.isArray(gwTree.value.folders), 'remoteKb.listSpaceTree must return documents and folders via real Gateway')
   const filteredSearch = await remoteKb.searchFiles('readme', 50, space.id)
   assert.ok(filteredSearch.ok && filteredSearch.value.length >= 1, 'searchFiles filters matching spaceId')
   const emptySpaceSearch = await remoteKb.searchFiles('readme', 50, 'no-such-space')
@@ -2178,6 +2221,8 @@ app.whenReady().then(() => {
       await rightbar.getByRole('button', { name: '新建项目空间' }).click()
       await createDialog.waitFor()
       await createDialog.getByPlaceholder('例如：Q4 客户交付项目').fill('客户交付方案')
+      assert.equal(await createDialog.getByPlaceholder('小写字母、数字和连字符').count(), 0, 'slug input must stay collapsed under advanced options by default')
+      await createDialog.getByRole('button', { name: /高级选项：目录标识与同步策略/u }).click()
       const autoSlugVal = await createDialog.getByPlaceholder('小写字母、数字和连字符').inputValue()
       assert.ok(autoSlugVal.length > 0 && /^[a-z0-9-]+$/.test(autoSlugVal), `expected valid auto slug, got "${autoSlugVal}"`)
       await createDialog.getByRole('button', { name: '创建项目空间' }).click()
@@ -2498,6 +2543,18 @@ app.whenReady().then(() => {
           res.end(JSON.stringify({ ok: true }))
           return
         }
+        if (mode === 'malformed-entry') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({
+            spaces: [{
+              id: space.id,
+              slug: 'specs',
+              name: 'Specs',
+              permission: 'read',
+            }],
+          }))
+          return
+        }
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({
           spaces: [{
@@ -2560,6 +2617,17 @@ app.whenReady().then(() => {
       assert.equal(existsSync(join(faultSpaceDir, 'keep.md')), true, 'missing spaces array must not delete local space directory')
       assert.equal(faultAttach.getForScope('sess-fault-keep').session.length, 1, 'missing spaces array must not prune session attachments')
 
+      // Issue 22: malformed space entry missing syncPolicy/subscribed must be rejected without wiping local files.
+      mode = 'malformed-entry'
+      const snapMalformed = await faultEngine.syncNow({ forceManifest: true })
+      assert.equal(snapMalformed.syncing, false)
+      const malformedSpaceState = snapMalformed.spaces.find(s => s.id === space.id)
+      assert.ok(malformedSpaceState !== undefined, 'Issue 22: malformed entry must keep previous space list')
+      assert.equal(malformedSpaceState.status, 'error', 'Issue 22: malformed entry must mark space state as error')
+      assert.ok(typeof malformedSpaceState.lastError === 'string' && malformedSpaceState.lastError.length > 0, 'Issue 22: malformed entry must record sync lastError')
+      assert.equal(existsSync(join(faultSpaceDir, 'keep.md')), true, 'Issue 22: malformed entry must not delete local files')
+      assert.equal(faultAttach.getForScope('sess-fault-keep').session.length, 1, 'Issue 22: malformed entry must not prune attachments')
+
       mode = 'ok'
       const snap3 = await faultEngine.syncNow({ forceManifest: true })
       assert.equal(snap3.syncing, false)
@@ -2568,6 +2636,198 @@ app.whenReady().then(() => {
       console.log('✓ knowledge-plugin refreshCatalogFromServer handles malformed JSON and missing spaces without deadlock or wipe')
     } finally {
       await new Promise(resolveFn => faultServer.close(resolveFn))
+    }
+  }
+
+  // Regression: dirty manifest with same-path file + empty folder must isolate error to that space (no stuck syncing, subsequent spaces still sync),
+  // full sync must clean removed nested empty folders before materializing files, and listSpaceTree + cross-space moveDocument/renameFolder must work end-to-end.
+  {
+    const { KnowledgeSyncEngine, KnowledgeAttachmentsStore } = await import(pathToFileURL(patrolBundleOut).href)
+    const { createHash } = await import('node:crypto')
+    const blobContent = Buffer.from('{"ok":true}\n', 'utf8')
+    const blobSha = createHash('sha256').update(blobContent).digest('hex')
+    let nestedDirReplaced = false
+    const moveCalls = []
+    const dirtyServer = createServer((req, res) => {
+      const url = new URL(req.url, 'http://127.0.0.1')
+      if (url.pathname === '/v1/knowledge/spaces') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          spaces: [
+            { id: 'kbs_dirty', slug: 'dirty-space', name: 'Dirty', permission: 'maintain', syncPolicy: 'auto', subscribed: true, manifestRevision: 2, manifestHash: 'h-dirty-2' },
+            { id: 'kbs_clean', slug: 'clean-space', name: 'Clean', permission: 'maintain', syncPolicy: 'auto', subscribed: true, manifestRevision: nestedDirReplaced ? 3 : 2, manifestHash: nestedDirReplaced ? 'h-clean-3' : 'h-clean-2' },
+          ],
+        }))
+        return
+      }
+      if (url.pathname === '/v1/knowledge/spaces/kbs_dirty/changes' || url.pathname === '/v1/knowledge/spaces/kbs_dirty/manifest') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          spaceId: 'kbs_dirty',
+          slug: 'dirty-space',
+          manifestRevision: 2,
+          manifestHash: 'h-dirty-2',
+          incremental: false,
+          nextCursor: null,
+          hasMore: false,
+          deletedDocumentIds: [],
+          folders: ['collide/sub'],
+          documents: [{
+            id: 'kbd_dirty_1',
+            relPath: 'collide',
+            title: 'collide',
+            mimeType: 'application/json',
+            sha256: blobSha,
+            sizeBytes: blobContent.byteLength,
+            version: 1,
+            tags: [],
+            updatedAt: '2026-12-29T00:00:00Z',
+          }],
+        }))
+        return
+      }
+      if (url.pathname === '/v1/knowledge/spaces/kbs_clean/changes' || url.pathname === '/v1/knowledge/spaces/kbs_clean/manifest') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          spaceId: 'kbs_clean',
+          slug: 'clean-space',
+          manifestRevision: nestedDirReplaced ? 3 : 2,
+          manifestHash: nestedDirReplaced ? 'h-clean-3' : 'h-clean-2',
+          incremental: false,
+          nextCursor: null,
+          hasMore: false,
+          deletedDocumentIds: [],
+          folders: nestedDirReplaced ? ['keep-folder'] : ['old-dir/nested', 'keep-folder'],
+          documents: nestedDirReplaced
+            ? [
+                { id: 'kbd_clean_1', relPath: 'ok.md', title: 'ok.md', mimeType: 'text/markdown', sha256: blobSha, sizeBytes: blobContent.byteLength, version: 1, tags: [], updatedAt: '2026-12-29T00:00:00Z' },
+                { id: 'kbd_clean_2', relPath: 'old-dir', title: 'old-dir', mimeType: 'text/plain', sha256: blobSha, sizeBytes: blobContent.byteLength, version: 1, tags: [], updatedAt: '2026-12-29T00:00:00Z' },
+              ]
+            : [
+                { id: 'kbd_clean_1', relPath: 'ok.md', title: 'ok.md', mimeType: 'text/markdown', sha256: blobSha, sizeBytes: blobContent.byteLength, version: 1, tags: [], updatedAt: '2026-12-29T00:00:00Z' },
+              ],
+        }))
+        return
+      }
+      if (url.pathname === `/v1/knowledge/blobs/${blobSha}`) {
+        res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(blobContent.byteLength) })
+        res.end(blobContent)
+        return
+      }
+      if (req.method === 'PATCH' && url.pathname === '/v1/knowledge/spaces/kbs_clean/documents/kbd_clean_1') {
+        const chunks = []
+        req.on('data', c => chunks.push(c))
+        req.on('end', () => {
+          moveCalls.push({ kind: 'doc', body: JSON.parse(Buffer.concat(chunks).toString('utf8')) })
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: true }))
+        })
+        return
+      }
+      if (req.method === 'POST' && url.pathname === '/v1/knowledge/spaces/kbs_clean/folders/rename') {
+        const chunks = []
+        req.on('data', c => chunks.push(c))
+        req.on('end', () => {
+          moveCalls.push({ kind: 'folder', body: JSON.parse(Buffer.concat(chunks).toString('utf8')) })
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ fromPrefix: 'keep-folder', toPrefix: 'moved-folder', targetSpaceId: 'kbs_dirty', movedDocuments: 0 }))
+        })
+        return
+      }
+      res.writeHead(404, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: 'not_found' }))
+    })
+    await new Promise(resolveFn => dirtyServer.listen(0, '127.0.0.1', resolveFn))
+    let dirtyEngine
+    let odEngine
+    try {
+      const dirtyBase = `http://127.0.0.1:${dirtyServer.address().port}`
+      const dirtyHome = join(work, 'kb-dirty-isolation-home')
+      const dirtyKbDir = join(dirtyHome, KNOWLEDGE_DIRNAME)
+      const dirtyDesiredPath = join(dirtyKbDir, KNOWLEDGE_DESIRED_FILE)
+      mkdirSync(dirtyKbDir, { recursive: true })
+      writeFileSync(dirtyDesiredPath, JSON.stringify({
+        spaces: [
+          { id: 'kbs_dirty', slug: 'dirty-space', name: 'Dirty', permission: 'maintain', syncPolicy: 'auto', subscribed: true },
+          { id: 'kbs_clean', slug: 'clean-space', name: 'Clean', permission: 'maintain', syncPolicy: 'auto', subscribed: true },
+        ],
+      }))
+      const dirtyAttach = new KnowledgeAttachmentsStore(dirtyKbDir)
+      dirtyEngine = new KnowledgeSyncEngine(
+        {
+          enabled: true,
+          serverUrl: dirtyBase,
+          credential: 'DSMATRIX_KB_TOKEN',
+          knowledgeDir: dirtyKbDir,
+          desiredFile: dirtyDesiredPath,
+          dshHome: dirtyHome,
+          maxFileBytes: 10 * 1024 * 1024,
+        },
+        async () => 'kb-dsmatrix-dirty-test',
+        dirtyAttach,
+      )
+      dirtyEngine.start()
+      const snapA = await dirtyEngine.syncNow({ forceManifest: true })
+      assert.equal(snapA.syncing, false)
+      const dirtyState = snapA.spaces.find(s => s.id === 'kbs_dirty')
+      const cleanState = snapA.spaces.find(s => s.id === 'kbs_clean')
+      assert.equal(dirtyState?.status, 'error', 'conflicting file+folder manifest must mark dirty space as error instead of stuck syncing')
+      assert.ok(typeof dirtyState?.lastError === 'string' && dirtyState.lastError.includes('not a directory'), 'dirty space must surface parent-not-directory lastError')
+      assert.equal(cleanState?.status, 'synced', 'subsequent healthy space must still sync even when an earlier space has folder collision')
+      assert.equal(existsSync(join(dirtyKbDir, 'clean-space', 'ok.md')), true)
+      assert.equal(existsSync(join(dirtyKbDir, 'clean-space', 'old-dir', 'nested')), true)
+
+      // Full sync replacing nested empty folder tree `old-dir/nested` with file `old-dir` must succeed in one pass
+      nestedDirReplaced = true
+      const snapB = await dirtyEngine.syncNow({ forceManifest: true })
+      const cleanAfterReplace = snapB.spaces.find(s => s.id === 'kbs_clean')
+      assert.equal(cleanAfterReplace?.status, 'synced', 'full sync must clean removed nested empty folders before materializing file at same path')
+      assert.equal(existsSync(join(dirtyKbDir, 'clean-space', 'old-dir')), true)
+
+      // listSpaceTree returns documents + explicit folders, and moveDocument/renameFolder forward targetSpaceId
+      const tree = await dirtyEngine.listSpaceTree('kbs_clean')
+      assert.equal(tree.documents.some(d => d.relPath === 'ok.md'), true)
+      assert.deepEqual(tree.folders, ['keep-folder'])
+      await dirtyEngine.moveDocument('kbs_clean', 'kbd_clean_1', 'dest/ok.md', 'kbs_dirty')
+      await dirtyEngine.renameFolder('kbs_clean', 'keep-folder', 'moved-folder', 'kbs_dirty')
+      assert.deepEqual(moveCalls, [
+        { kind: 'doc', body: { relPath: 'dest/ok.md', targetSpaceId: 'kbs_dirty' } },
+        { kind: 'folder', body: { fromPrefix: 'keep-folder', toPrefix: 'moved-folder', targetSpaceId: 'kbs_dirty' } },
+      ])
+
+      // Verify onDemandOnly write invalidates onDemandManifestCache and .on-demand/<spaceId> immediately
+      const odHome = join(work, 'kb-ondemand-invalidate-home')
+      const odKbDir = join(odHome, KNOWLEDGE_DIRNAME)
+      const odDesiredPath = join(odKbDir, KNOWLEDGE_DESIRED_FILE)
+      mkdirSync(join(odKbDir, '.on-demand', 'kbs_clean'), { recursive: true })
+      writeFileSync(join(odKbDir, '.on-demand', 'kbs_clean', 'stale.txt'), 'stale')
+      writeFileSync(odDesiredPath, JSON.stringify({
+        spaces: [{ id: 'kbs_clean', slug: 'clean-space', name: 'Clean', permission: 'maintain', syncPolicy: 'auto', subscribed: true }],
+      }))
+      odEngine = new KnowledgeSyncEngine(
+        {
+          enabled: true,
+          onDemandOnly: true,
+          serverUrl: dirtyBase,
+          credential: 'DSMATRIX_KB_TOKEN',
+          knowledgeDir: odKbDir,
+          desiredFile: odDesiredPath,
+          dshHome: odHome,
+          maxFileBytes: 10 * 1024 * 1024,
+        },
+        async () => 'kb-dsmatrix-dirty-test',
+        new KnowledgeAttachmentsStore(odKbDir),
+      )
+      odEngine.start()
+      await odEngine.moveDocument('kbs_clean', 'kbd_clean_1', 'dest/ok2.md', undefined)
+      assert.equal(existsSync(join(odKbDir, '.on-demand', 'kbs_clean', 'stale.txt')), false, 'onDemandOnly moveDocument must immediately purge .on-demand/<spaceId> cache')
+
+      console.log('✓ knowledge-plugin sync error isolation (nested folder collision), full-sync empty-dir cleanup, listSpaceTree, cross-space move RPC, and onDemand cache invalidation verified')
+    } finally {
+      odEngine?.dispose()
+      dirtyEngine?.dispose()
+      dirtyServer.closeAllConnections?.()
+      await new Promise(resolveFn => dirtyServer.close(resolveFn))
     }
   }
 } finally {

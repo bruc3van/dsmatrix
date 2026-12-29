@@ -9,6 +9,7 @@ import {
   type KnowledgeClientStore,
 } from '../store.ts'
 import type { KnowledgeClientContext, TranslateFn } from '../types.ts'
+import { Tooltip } from './Tooltip.tsx'
 
 export interface SessionKnowledgeSectionProps {
   sessionId: string
@@ -150,28 +151,31 @@ export function SessionKnowledgeSection({
             <button
               type="button"
               data-row-part="body"
-              title={fullPath}
               onClick={(e) => openItem(item, e.currentTarget as unknown as { focus?: () => void; isConnected?: boolean })}
             >
               <span data-row-part="icon" aria-hidden="true">
                 {item.kind === 'space' ? <BookIcon size={16} /> : item.kind === 'directory' ? <FolderIcon size={16} /> : <FileIcon size={16} />}
               </span>
-              <span data-row-part="lines">
-                <span data-row-part="content">{primaryLabel}</span>
-                <span data-row-part="detail">{detailText}</span>
-              </span>
+              <Tooltip label={fullPath} side="top" className="is-flex">
+                <span data-row-part="lines">
+                  <span data-row-part="content">{primaryLabel}</span>
+                  <span data-row-part="detail">{detailText}</span>
+                </span>
+              </Tooltip>
             </button>
             <span data-row-part="menu">
-              <button
-                type="button"
-                aria-label={`${t('attach.remove')}: ${fullPath}`}
-                onClick={(e) => {
-                  e.stopPropagation()
-                  void removeItem(item)
-                }}
-              >
-                <CloseIcon size={12} />
-              </button>
+              <Tooltip label={t('attach.remove')} side="top">
+                <button
+                  type="button"
+                  aria-label={`${t('attach.remove')}: ${fullPath}`}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    void removeItem(item)
+                  }}
+                >
+                  <CloseIcon size={12} />
+                </button>
+              </Tooltip>
             </span>
           </div>
         )

@@ -3,7 +3,7 @@
  * sign in, and the short notices when a sign-in cannot go on. They share the
  * client's sign-in look so people can tell where they are signing in.
  *
- * Served under `default-src 'none'`: styles are inline, images are inline SVG.
+ * Served under strict CSP: shared CSS is served via same-origin stylesheets and icons are inline SVG.
  * @module @dsmatrix/server/pages
  */
 
@@ -93,7 +93,7 @@ const STYLE = SHARED_TOKENS_CSS
   + 'input[aria-invalid="true"]:focus{border-color:var(--dsw-alias-state-error-primary);box-shadow:0 0 0 2px color-mix(in srgb,var(--dsw-alias-state-error-primary) 22%,transparent)}'
   + '#device-user-code{font-family:var(--ds-font-family-code);letter-spacing:.08em;text-transform:uppercase}'
   + 'input::placeholder{color:var(--dsw-alias-label-tertiary)}'
-  + '@media(pointer:coarse),(max-width:767px){input{height:44px;font-size:16px;line-height:22px}.button,button{height:44px}.back-link,.alt-methods summary{min-height:36px}}'
+  + '@media(pointer:coarse),(max-width:767px){input{height:44px;font-size:16px;line-height:24px}.button,button{height:44px}.back-link,.alt-methods summary{min-height:36px}}'
   + '.help{font-size:12px;line-height:18px;color:var(--console-ink-muted)}'
   + '.alert-error{margin-top:16px;padding:10px 12px;border-radius:var(--dsw-radius-md);border:1px solid color-mix(in srgb,var(--dsw-alias-state-error-primary) 30%,transparent);background:var(--dsw-alias-interactive-bg-hover-danger);color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 70%,var(--dsw-alias-label-primary));font-size:12px;line-height:18px}'
   + '.device-code{margin-top:20px;padding:14px 16px;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-module-platform);font-family:var(--ds-font-family-code);font-size:20px;line-height:28px;font-weight:500;letter-spacing:.08em;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-primary);text-align:center}'
@@ -134,7 +134,7 @@ const PORTAL_STYLE = SHARED_TOKENS_CSS
   + '.brand-tile{width:32px;height:32px;border-radius:var(--dsw-radius-sm);border:.5px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-brand-primary);color:var(--dsw-alias-label-primary-foreground);display:grid;place-items:center;flex:none;overflow:hidden}'
   + '.brand-tile svg{width:20px;height:20px}.brand-tile img{width:100%;height:100%;object-fit:cover;display:block}'
   + '.login-brand-name{font-size:16px;line-height:24px;font-weight:500;color:var(--dsw-alias-label-primary);letter-spacing:-0.01em}'
-  + '.login-brand-pill{font-size:11px;line-height:16px;font-weight:500;padding:1px 8px;border-radius:999px;corner-shape:round;background:var(--dsw-alias-bg-module-platform);color:var(--console-ink-secondary);border:.5px solid var(--dsw-alias-border-l2)}'
+  + '.login-brand-pill{font-size:11px;line-height:17px;font-weight:500;padding:1px 8px;border-radius:999px;corner-shape:round;background:var(--dsw-alias-bg-module-platform);color:var(--console-ink-secondary);border:.5px solid var(--dsw-alias-border-l2)}'
   + '.login-stage-body{margin:auto 0;max-width:440px;padding:32px 0}'
   + '.login-stage-title{font-size:24px;line-height:32px;font-weight:500;letter-spacing:-0.02em;color:var(--dsw-alias-label-primary);margin:0 0 10px;overflow-wrap:anywhere}'
   + '.login-stage-desc{font-size:14px;line-height:22px;color:var(--console-ink-secondary);margin:0 0 32px}'
@@ -166,7 +166,6 @@ const PORTAL_STYLE = SHARED_TOKENS_CSS
   + '.button,button{display:inline-flex;align-items:center;justify-content:center;gap:8px;width:100%;height:36px;padding:0 16px;border-radius:var(--dsw-radius-md);border:0;font:inherit;font-size:14px;line-height:22px;font-weight:500;text-decoration:none;cursor:pointer;background:var(--dsw-alias-button-primary-fill);color:var(--dsw-alias-label-primary-foreground);transition:background var(--ds-transition-duration-fast) var(--ds-ease-in-out),opacity var(--ds-transition-duration-fast) var(--ds-ease-in-out)}'
   + '@media(hover:hover){.button:hover,button:hover{background:var(--dsw-alias-button-primary-hover)}}'
   + '.button:active,button:active{opacity:.9}'
-  + '.button:focus-visible,button:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}'
   + '.button.secondary,button.secondary{background:transparent;color:var(--dsw-alias-label-primary);font-weight:400;box-shadow:inset 0 0 0 .5px var(--dsw-alias-border-control)}'
   + '@media(hover:hover){.button.secondary:hover,button.secondary:hover{background:var(--dsw-alias-interactive-bg-hover)}}'
   + '.button.secondary:active,button.secondary:active{background:var(--dsw-alias-interactive-bg-active);opacity:1}'
@@ -189,7 +188,7 @@ const PORTAL_STYLE = SHARED_TOKENS_CSS
   + '.portal-details[open] summary{margin-bottom:6px;color:var(--console-ink-secondary)}'
   + '.portal-kv{display:grid;gap:4px;font-size:12px;line-height:18px;color:var(--console-ink-secondary)}'
   + '.portal-code-row{display:flex;align-items:center;gap:8px;min-width:0}'
-  + '.portal-code{flex:1;min-width:0;padding:6px 8px;border-radius:var(--dsw-radius-sm);border:.5px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-module-platform);font-family:var(--ds-font-family-code);font-size:11px;line-height:16px;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere;user-select:all}'
+  + '.portal-code{flex:1;min-width:0;padding:6px 8px;border-radius:var(--dsw-radius-sm);border:.5px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-module-platform);font-family:var(--ds-font-family-code);font-size:11px;line-height:14px;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere;user-select:all}'
   + '.portal-steps{margin:0 0 10px 18px;padding:0;display:grid;gap:4px;font-size:12px;line-height:18px;color:var(--console-ink-secondary)}'
   + '.portal-warn{margin:8px 0 0;font-size:12px;line-height:18px;color:color-mix(in srgb,var(--dsw-alias-state-warn-label) 55%,var(--dsw-alias-label-primary))}'
   + '@media(max-width:920px){.login{grid-template-columns:minmax(0,1fr)}.login-stage{display:none}.login-mobile-brand{display:flex}.login-panel{padding-top:24px}}'
@@ -764,11 +763,14 @@ export function deviceConfirmPage(options: DeviceConfirmPageOptions): string {
 }
 
 export const WORKSPACE_WAKE_CSS = STYLE
-  + '.wake-progress{margin-top:20px;display:flex;align-items:center;justify-content:center;gap:10px;padding:12px 14px;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-module-platform);font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary)}'
+  + '.wake-progress{margin-top:20px;display:flex;align-items:center;justify-content:center;gap:10px;padding:12px 14px;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-module-platform);font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary);flex-wrap:wrap}'
+  + '.wake-elapsed{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums}'
   + '.wake-spinner{width:14px;height:14px;border-radius:50%;corner-shape:round;border:2px solid var(--dsw-alias-border-l3);border-top-color:var(--dsw-alias-label-primary);flex:none;animation:wake-spin .75s linear infinite}'
   + '@keyframes wake-spin{to{transform:rotate(360deg)}}'
   + '.wake-error{margin-top:16px;display:none}'
   + '.wake-error.is-visible{display:block}'
+  + '.wake-slow-hint{margin-top:12px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary);text-align:center;display:none}'
+  + '.wake-slow-hint.is-visible{display:block}'
 
 export const WORKSPACE_WAKE_POLL_SCRIPT = `(function () {
   var root = document.querySelector('[data-workspace-id]');
@@ -776,18 +778,42 @@ export const WORKSPACE_WAKE_POLL_SCRIPT = `(function () {
   var workspaceId = root.getAttribute('data-workspace-id') || '';
   var progressEl = document.getElementById('wake-progress');
   var statusEl = document.getElementById('wake-status');
+  var elapsedEl = document.getElementById('wake-elapsed');
+  var slowHintEl = document.getElementById('wake-slow-hint');
   var errorEl = document.getElementById('wake-error');
   var actionsEl = document.getElementById('wake-actions');
   var retryBtn = document.getElementById('wake-retry');
   if (!workspaceId) return;
   var stopped = false;
+  var startedMs = Date.now();
+  var elapsedTpl = root.getAttribute('data-elapsed-tpl') || '{sec}s';
+  function updateElapsed() {
+    if (stopped) return;
+    var sec = Math.max(0, Math.floor((Date.now() - startedMs) / 1000));
+    if (elapsedEl) elapsedEl.textContent = elapsedTpl.replace('{sec}', String(sec));
+    if (sec >= 90) {
+      if (slowHintEl) slowHintEl.classList.add('is-visible');
+      if (actionsEl) actionsEl.hidden = false;
+    }
+  }
+  var elapsedTimer = window.setInterval(updateElapsed, 1000);
+  updateElapsed();
   function showError(msg) {
+    stopped = true;
+    window.clearInterval(elapsedTimer);
     if (progressEl) progressEl.hidden = true;
+    if (slowHintEl) slowHintEl.classList.remove('is-visible');
     if (errorEl) {
       errorEl.textContent = msg;
       errorEl.classList.add('is-visible');
     }
     if (actionsEl) actionsEl.hidden = false;
+  }
+  function resolveErrorText(data) {
+    var code = data && typeof data.error === 'string' ? data.error : '';
+    if (code === 'workspace_capacity_exceeded') return root.getAttribute('data-err-capacity') || root.getAttribute('data-error-text') || 'Workspace startup failed';
+    if (code === 'workspace_tier_quota_exceeded') return root.getAttribute('data-err-tier-quota') || root.getAttribute('data-error-text') || 'Workspace startup failed';
+    return root.getAttribute('data-error-text') || 'Workspace startup failed';
   }
   function poll() {
     if (stopped) return;
@@ -795,8 +821,15 @@ export const WORKSPACE_WAKE_POLL_SCRIPT = `(function () {
       .then(function (res) {
         if (res.status === 401) {
           stopped = true;
+          window.clearInterval(elapsedTimer);
           window.location.href = '/v1/auth/web-login?returnTo=' + encodeURIComponent(window.location.pathname + window.location.search);
           return null;
+        }
+        if (!res.ok) {
+          return res.json().catch(function () { return {}; }).then(function (errData) {
+            showError(resolveErrorText(errData));
+            return null;
+          });
         }
         return res.json();
       })
@@ -804,12 +837,12 @@ export const WORKSPACE_WAKE_POLL_SCRIPT = `(function () {
         if (!data || stopped) return;
         if (data.ready === true && data.status === 'running') {
           stopped = true;
+          window.clearInterval(elapsedTimer);
           window.location.reload();
           return;
         }
-        if (data.status === 'error') {
-          stopped = true;
-          showError(root.getAttribute('data-error-text') || 'Workspace startup failed');
+        if (data.status === 'error' || (typeof data.error === 'string' && data.error !== '')) {
+          showError(resolveErrorText(data));
           return;
         }
         if (statusEl && data.status) {
@@ -858,17 +891,23 @@ export function workspaceWakePage(options: WorkspaceWakePageOptions): string {
   const escalatingText = t('环境升级中，请稍候…', 'Upgrading environment, please wait…')
   const startingText = isEscalating ? escalatingText : t('正在启动工作环境，请稍候…', 'Starting your workspace, please wait…')
   const sleepingText = t('正在唤醒云端工作区…', 'Waking your cloud workspace…')
+  const elapsedTpl = t('已等待 {sec} 秒', 'Waiting {sec}s')
+  const slowHintText = t('启动耗时较长，系统仍在后台准备中；你也可以刷新重试或联系管理员确认服务状态。', 'Startup is taking longer than usual. You can keep waiting, reload to retry, or contact your administrator.')
   const errorText = t('云端工作区启动失败，请点击重试或联系管理员', 'Could not start your cloud workspace. Try again or contact your administrator.')
+  const errCapacityText = t('当前组织活跃云端工作区数量已达上限，请稍后重试或联系管理员。', 'Active cloud workspaces have reached the organisation capacity limit. Try again later or contact your administrator.')
+  const errTierQuotaText = t('当前云端虚拟桌面并发数已达上限，请稍后重试或联系管理员。', 'Cloud virtual desktop concurrency has reached the limit. Try again later or contact your administrator.')
   const retryText = t('重新加载', 'Reload')
+  const downloadText = t('前往客户端下载', 'Download desktop client')
   return '<!doctype html><html lang="' + (zh ? 'zh-CN' : 'en') + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
     + '<meta name="color-scheme" content="light dark"><title>' + escapeHtml(heading) + '</title>'
     + '<link rel="stylesheet" href="/v1/web/wake.css"></head><body>'
-    + '<main data-workspace-id="' + escapeHtml(options.workspaceId) + '" data-starting-text="' + escapeHtml(startingText) + '" data-escalating-text="' + escapeHtml(escalatingText) + '" data-sleeping-text="' + escapeHtml(sleepingText) + '" data-error-text="' + escapeHtml(errorText) + '">'
+    + '<main data-workspace-id="' + escapeHtml(options.workspaceId) + '" data-starting-text="' + escapeHtml(startingText) + '" data-escalating-text="' + escapeHtml(escalatingText) + '" data-sleeping-text="' + escapeHtml(sleepingText) + '" data-elapsed-tpl="' + escapeHtml(elapsedTpl) + '" data-error-text="' + escapeHtml(errorText) + '" data-err-capacity="' + escapeHtml(errCapacityText) + '" data-err-tier-quota="' + escapeHtml(errTierQuotaText) + '">'
     + '<div class="identity">' + renderCardBrandMark(options.branding) + '</div>'
     + '<h1>' + escapeHtml(heading) + '</h1><p class="lead">' + escapeHtml(lead) + '</p>'
-    + '<div id="wake-progress" class="wake-progress" role="status" aria-live="polite"><span class="wake-spinner" aria-hidden="true"></span><span id="wake-status">' + escapeHtml(startingText) + '</span></div>'
+    + '<div id="wake-progress" class="wake-progress" role="status" aria-live="polite"><span class="wake-spinner" aria-hidden="true"></span><span id="wake-status">' + escapeHtml(startingText) + '</span><span id="wake-elapsed" class="wake-elapsed"></span></div>'
+    + '<div id="wake-slow-hint" class="wake-slow-hint" role="status">' + escapeHtml(slowHintText) + '</div>'
     + '<div id="wake-error" class="alert-error wake-error" role="alert"></div>'
-    + '<div id="wake-actions" class="actions" hidden><button id="wake-retry" type="button" class="secondary">' + escapeHtml(retryText) + '</button></div>'
+    + '<div id="wake-actions" class="actions" hidden><button id="wake-retry" type="button">' + escapeHtml(retryText) + '</button><a class="button secondary" href="/download">' + escapeHtml(downloadText) + '</a></div>'
     + '</main>'
     + '<footer>' + LOCK + '<span>' + escapeHtml(options.host !== '' ? options.host : 'DSMatrix') + '</span></footer>'
     + '<script src="/v1/web/wake-poll.js" defer></script>'
@@ -889,12 +928,14 @@ export function workspaceForbiddenPage(options: {
     orgName + ' 当前未向你的账号开放云端工作区。请使用桌面客户端继续工作，或联系管理员开通权限。',
     'Cloud workspaces are not enabled for your account in ' + orgName + '. Use the desktop client or contact your administrator to request access.',
   )
+  const downloadLabel = t('前往下载桌面客户端', 'Download desktop client')
   return '<!doctype html><html lang="' + (zh ? 'zh-CN' : 'en') + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
     + '<meta name="color-scheme" content="light dark"><title>' + escapeHtml(heading) + '</title>'
     + '<link rel="stylesheet" href="/v1/web/wake.css"></head><body>'
     + '<main>'
     + '<div class="identity">' + renderCardBrandMark(options.branding) + '</div>'
     + '<h1>' + escapeHtml(heading) + '</h1><p class="lead">' + escapeHtml(lead) + '</p>'
+    + '<div class="actions"><a class="button secondary" href="/download">' + escapeHtml(downloadLabel) + '</a></div>'
     + '</main>'
     + '<footer>' + LOCK + '<span>' + escapeHtml(options.host !== '' ? options.host : 'DSMatrix') + '</span></footer>'
     + '</body></html>'

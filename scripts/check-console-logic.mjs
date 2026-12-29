@@ -4,6 +4,7 @@
  */
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
+import { hasOnePxNeutralBorder, hasTopLevelObjectProp, isHoverHoverMedia, scanConsoleHCalls, scanJsxOpeningTags } from './lib/ui-guard-utils.mjs'
 
 Object.defineProperty(globalThis, 'localStorage', { value: { getItem: () => 'zh', setItem: () => undefined } })
 Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' } })
@@ -1105,7 +1106,7 @@ test('console design-guide static compliance guard (tokens, borders, radii, hove
         radiusViolations.push(`L${idx + 1}: ${line.trim()}`)
       }
     }
-    if (/1px solid var\(--dsw-alias-(?:border-|settings-card-stroke)/.test(stripped) || /inset 0 0 0 1px var\(--dsw-alias-(?:border-|settings-card-stroke)/.test(stripped)) {
+    if (hasOnePxNeutralBorder(stripped)) {
       borderViolations.push(`L${idx + 1}: ${line.trim()}`)
     }
     if (/:has\(/.test(stripped)) {
@@ -1116,7 +1117,7 @@ test('console design-guide static compliance guard (tokens, borders, radii, hove
       if (ch === '{') {
         const prelude = pendingPrelude.trim()
         const isAtRule = prelude.startsWith('@')
-        const isHoverMedia = isAtRule && /@media\b/.test(prelude) && /hover\s*:\s*hover/.test(prelude)
+        const isHoverMedia = isAtRule && isHoverHoverMedia(prelude)
         if (!isAtRule && prelude.includes(':hover') && !blockStack.some(frame => frame.isHoverMedia)) {
           hoverViolations.push(`L${pendingLine}: ${prelude}`)
         }
@@ -1202,10 +1203,12 @@ test('console design-guide static compliance guard (tokens, borders, radii, hove
   for (const { rel, url } of allSrcTsFiles) {
     if (rel === 'i18n.ts' || rel === 'i18n-en.ts' || rel === 'types.ts') continue
     const src = readFileSync(url, 'utf8')
-    src.split(/\r?\n/).forEach((line, idx) => {
-      if (/\bh\(\s*['"][^'"]+['"]\s*,\s*\{[^}]*\btitle\s*:/.test(line)) {
-        nativeTitleViolations.push(`${rel}:L${idx + 1}: ${line.trim()}`)
+    for (const call of scanConsoleHCalls(src)) {
+      if (call.tagName !== 'iframe' && hasTopLevelObjectProp(call.propsText, 'title')) {
+        nativeTitleViolations.push(`${rel}:L${call.line}: h('${call.tagName}', { ... title: ... })`)
       }
+    }
+    src.split(/\r?\n/).forEach((line, idx) => {
       if (/(?<!document|draft|entry|item|preset|pack|skill|plugin|space|node|meta|row|model|rule|option)\.title\s*=(?!=)/.test(line)) {
         nativeTitleViolations.push(`${rel}:L${idx + 1}: ${line.trim()}`)
       }
@@ -1215,6 +1218,66 @@ test('console design-guide static compliance guard (tokens, borders, radii, hove
     })
   }
   assert.deepEqual(nativeTitleViolations, [], 'console DOM nodes must use data-tooltip instead of native title:\n' + nativeTitleViolations.join('\n'))
+
+  // Self-test lexical scanners against JSX arrow functions (`=>`), multi-line `h(...)`, and `not (hover: hover)`.
+  assert.equal(isHoverHoverMedia('@media (hover: hover)'), true)
+  assert.equal(isHoverHoverMedia('@media not (hover: hover)'), false)
+  assert.equal(hasOnePxNeutralBorder('border: 1px solid var(--console-border);'), true)
+  assert.equal(hasOnePxNeutralBorder('border: 1px solid var(--choice-border);'), true)
+  {
+    const jsxTitleAttrRe = /(?<![.\w-])title\s*=(?!=)/
+    const jsxTags = scanJsxOpeningTags('<button onClick={() => setX(1)} title="bad"><input onChange={(e) => ok(e)} type="checkbox" /></button>')
+    assert.equal(jsxTags.some(t => t.tagName === 'button' && jsxTitleAttrRe.test(t.attrsText)), true)
+    assert.equal(jsxTags.some(t => t.tagName === 'input' && /type=['"]checkbox['"]/.test(t.attrsText)), true)
+    const hCalls = scanConsoleHCalls("const x = h('div', {\n  class: 'card',\n  title: 'native-tip',\n}); const ok = h('button', {\n  onclick: () => confirm({ title: 'dialog-title' }),\n})")
+    assert.equal(hCalls.some(c => c.tagName === 'div' && hasTopLevelObjectProp(c.propsText, 'title')), true)
+    assert.equal(hCalls.some(c => c.tagName === 'button' && hasTopLevelObjectProp(c.propsText, 'title')), false)
+
+    // Regex literals with odd quotes/backticks and character classes must not desync scanners.
+    const regexBeforeJsx = "const q1 = /'/g; const q2 = /[`\"/]/; const ratio = (a + b) / 2 + (c + d) / 3;\nconst el = <button title=\"after-regex\" data-title=\"ok\" />;"
+    const regexJsxTags = scanJsxOpeningTags(regexBeforeJsx)
+    assert.equal(regexJsxTags.some(t => t.tagName === 'button' && jsxTitleAttrRe.test(t.attrsText)), true)
+    const regexBeforeH = "const re = /['`]/; const out = h('div', { pattern: /\"/, title: 'bad' })"
+    const regexHCalls = scanConsoleHCalls(regexBeforeH)
+    assert.equal(regexHCalls.some(c => c.tagName === 'div' && hasTopLevelObjectProp(c.propsText, 'title')), true)
+
+    // Comments before keys and ES6 shorthand properties in object literals.
+    assert.equal(hasTopLevelObjectProp("/* lead comment */ title: 'bad'", 'title'), true)
+    assert.equal(hasTopLevelObjectProp("// line comment\n  'title': 'bad'", 'title'), true)
+    assert.equal(hasTopLevelObjectProp("class: 'card', /* inline */ title", 'title'), true)
+    assert.equal(hasTopLevelObjectProp("title /* c */, class: 'card'", 'title'), true)
+    assert.equal(hasTopLevelObjectProp('...title, label: title', 'title'), false)
+
+    // TypeScript generics and non-attribute `title` forms must not trigger false positives.
+    const genericTags = scanJsxOpeningTags("const [n, setN] = useState<number | null>(null); const x = fn <string | null>(null); const okBtn = <button data-title=\"ok\" onClick={() => item.title === 'a'} />;")
+    assert.equal(genericTags.some(t => t.tagName === 'number' || t.tagName === 'string'), false)
+    assert.equal(genericTags.some(t => t.tagName === 'button' && jsxTitleAttrRe.test(t.attrsText)), false)
+  }
+
+  // Verify every static class name referenced in console TypeScript sources is defined in style.css (or a known state/modifier class).
+  const definedConsoleClasses = new Set()
+  for (const m of rawCss.matchAll(/\.([a-zA-Z_-][a-zA-Z0-9_-]*)/g)) definedConsoleClasses.add(m[1])
+  const knownConsoleStateClasses = new Set([
+    'hidden', 'active', 'on', 'open', 'busy', 'clickable', 'disabled',
+    'ok', 'warn', 'bad', 'accent', 'plain', 'info',
+    'small', 'primary', 'ghost', 'danger', 'danger-outline', 'icon-only',
+    'compact', 'wide', 'drawer', 'flush', 'num', 'mono', 'right', 'wrap', 'faint', 'muted',
+    'leaf', 'root', 'login-mode-body', 'savebar-msg',
+  ])
+  const undefinedClassViolations = []
+  for (const { rel, url } of allSrcTsFiles) {
+    if (rel === 'i18n.ts' || rel === 'i18n-en.ts' || rel === 'types.ts') continue
+    const src = readFileSync(url, 'utf8')
+    src.split(/\r?\n/).forEach((line, idx) => {
+      for (const m of line.matchAll(/\bclass\s*:\s*['"]([^'"]+)['"]/g)) {
+        for (const cls of m[1].split(/\s+/)) {
+          if (!cls || definedConsoleClasses.has(cls) || knownConsoleStateClasses.has(cls)) continue
+          undefinedClassViolations.push(`${rel}:L${idx + 1}: .${cls}`)
+        }
+      }
+    })
+  }
+  assert.deepEqual(undefinedClassViolations, [], 'console DOM nodes must not reference undefined CSS classes:\n' + undefinedClassViolations.join('\n'))
 
   // M11-7: knowledge selection map deduplicates case-insensitively while preserving original pathPrefix casing.
   const kbMap = buildKnowledgeSelectionMap([

@@ -6,7 +6,7 @@
  * @module @dsmatrix/server/web-proxy
  */
 
-import { createHmac, timingSafeEqual } from 'node:crypto'
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import net from 'node:net'
 import type { Duplex } from 'node:stream'
@@ -21,13 +21,25 @@ import { tenantBranding, type Store, type User } from './store.ts'
 import { resolveWorkspaceTierSpec, type WebWorkspaceRow, type WebWorkspaceStore } from './web-workspace-store.ts'
 
 export const WEB_COOKIE = 'dsmatrix_web'
+export const VNC_SESSION_COOKIE = 'dsmatrix_vnc'
 const AUTH_REQUIRED_HEADER = 'x-dsmatrix-auth-required'
+const WORKSPACE_STATUS_HEADER = 'x-dsmatrix-workspace-status'
 const LANG_COOKIE = 'dsmatrix_lang'
 const WORKSPACE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u
-const STRIP_REQUEST_COOKIES = new Set(['dsmatrix_console', 'dsmatrix_web', 'dsmatrix_auth_flow', 'dsmatrix_auth_aud'])
+const STRIP_REQUEST_COOKIES = new Set(['dsmatrix_console', 'dsmatrix_web', 'dsmatrix_vnc', 'dsmatrix_auth_flow', 'dsmatrix_auth_aud'])
 const UPGRADE_TIMEOUT_MS = 15_000
 const HTTP_UPSTREAM_TIMEOUT_MS = 60_000
 const MAX_UPGRADE_HEAD_BYTES = 64 * 1024
+const WAKE_ERROR_TTL_MS = 120_000
+const MAX_WS_FRAME_BYTES = 16 * 1024 * 1024
+const MAX_WS_QUEUE_BYTES = MAX_WS_FRAME_BYTES + 14
+const MAX_RFB_BUFFER_BYTES = 4 * 1024 * 1024
+const RFB_3_8_VERSION = Buffer.from('RFB 003.008\n', 'ascii')
+
+export function vncSessionCookieName(approvalId: string): string {
+  const safeApprovalId = approvalId.replace(/[^A-Za-z0-9_-]/gu, '_').slice(0, 64)
+  return safeApprovalId !== '' ? `${VNC_SESSION_COOKIE}_${safeApprovalId}` : VNC_SESSION_COOKIE
+}
 
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
@@ -156,7 +168,7 @@ export function stripWorkspaceRequestCookies(rawHeader: string | string[] | unde
     if (trimmed === '') continue
     const eq = trimmed.indexOf('=')
     const name = (eq >= 0 ? trimmed.slice(0, eq) : trimmed).trim().toLowerCase()
-    if (STRIP_REQUEST_COOKIES.has(name)) continue
+    if (STRIP_REQUEST_COOKIES.has(name) || name.startsWith(`${VNC_SESSION_COOKIE}_`)) continue
     kept.push(trimmed)
   }
   return kept.length > 0 ? kept.join('; ') : undefined
@@ -222,6 +234,7 @@ interface ActiveTunnel {
   readonly kind?: 'app' | 'vnc'
   readonly clientSocket: Duplex
   upstreamSocket: Duplex | null
+  lastSessionTouchAt?: number
   readonly onDestroyed?: () => void
 }
 
@@ -239,6 +252,280 @@ export interface WebProxyDeps {
   resolveAdminActor?: (req: IncomingMessage) => Promise<{ actor: ApprovalActor; sessionId: string } | undefined>
   resolvePersonActor?: (person: User) => Promise<ApprovalActor>
   getRunTriggeredBy?: (runId: string) => Promise<string | null>
+  sessionSweepIntervalMs?: number
+}
+
+function writeMaskedWsBinaryFrame(socket: Duplex, payload: Buffer): void {
+  if (socket.destroyed || payload.byteLength === 0) return
+  const len = payload.byteLength
+  let headerLen = 2
+  if (len >= 65_536) headerLen = 10
+  else if (len >= 126) headerLen = 4
+  const mask = randomBytes(4)
+  const frame = Buffer.allocUnsafe(headerLen + 4 + len)
+  frame[0] = 0x82
+  if (len < 126) {
+    frame[1] = 0x80 | len
+  } else if (len < 65_536) {
+    frame[1] = 0x80 | 126
+    frame.writeUInt16BE(len, 2)
+  } else {
+    frame[1] = 0x80 | 127
+    frame.writeBigUInt64BE(BigInt(len), 2)
+  }
+  mask.copy(frame, headerLen)
+  const payloadOffset = headerLen + 4
+  for (let i = 0; i < len; i += 1) {
+    frame[payloadOffset + i] = (payload[i] ?? 0) ^ (mask[i & 3] ?? 0)
+  }
+  socket.write(frame)
+}
+
+function createReadOnlyRfbClientFilter(
+  upstreamSocket: Duplex,
+  onProtocolError: () => void,
+  onForwardedFrame?: () => void,
+): (chunk: Buffer) => void {
+  let wsQueue: Buffer[] = []
+  let wsQueueBytes = 0
+  let rfbBuf: Buffer = Buffer.alloc(0)
+  let stage: 'version' | 'security' | 'client-init' | 'normal' = 'version'
+  let failed = false
+
+  const fail = (): void => {
+    if (failed) return
+    failed = true
+    wsQueue = []
+    wsQueueBytes = 0
+    rfbBuf = Buffer.alloc(0)
+    onProtocolError()
+  }
+
+  const peekWsBytes = (length: number): Buffer => {
+    const first = wsQueue[0]
+    if (first !== undefined && first.byteLength >= length) {
+      return first.subarray(0, length)
+    }
+    const out = Buffer.allocUnsafe(length)
+    let copied = 0
+    for (const part of wsQueue) {
+      const need = length - copied
+      if (need <= 0) break
+      const take = Math.min(part.byteLength, need)
+      part.copy(out, copied, 0, take)
+      copied += take
+    }
+    return out
+  }
+
+  const takeWsBytes = (length: number): Buffer => {
+    const first = wsQueue[0]
+    if (first !== undefined && first.byteLength >= length) {
+      wsQueueBytes -= length
+      if (first.byteLength === length) {
+        wsQueue.shift()
+        return first
+      }
+      const out = first.subarray(0, length)
+      wsQueue[0] = first.subarray(length)
+      return out
+    }
+    const out = Buffer.allocUnsafe(length)
+    let copied = 0
+    while (copied < length && wsQueue.length > 0) {
+      const head = wsQueue[0] as Buffer
+      const need = length - copied
+      if (head.byteLength <= need) {
+        head.copy(out, copied, 0, head.byteLength)
+        copied += head.byteLength
+        wsQueue.shift()
+      } else {
+        head.copy(out, copied, 0, need)
+        wsQueue[0] = head.subarray(need)
+        copied += need
+      }
+    }
+    wsQueueBytes -= copied
+    return out
+  }
+
+  const forwardRfb = (msg: Buffer): void => {
+    writeMaskedWsBinaryFrame(upstreamSocket, msg)
+    onForwardedFrame?.()
+  }
+
+  const processRfb = (): void => {
+    while (!failed) {
+      if (stage === 'version') {
+        if (rfbBuf.byteLength < 12) return
+        const msg = rfbBuf.subarray(0, 12)
+        if (!msg.equals(RFB_3_8_VERSION)) {
+          fail()
+          return
+        }
+        rfbBuf = rfbBuf.subarray(12)
+        forwardRfb(msg)
+        stage = 'security'
+        continue
+      }
+      if (stage === 'security') {
+        if (rfbBuf.byteLength < 1) return
+        const secType = rfbBuf[0]
+        if (secType !== 1) {
+          fail()
+          return
+        }
+        const msg = rfbBuf.subarray(0, 1)
+        rfbBuf = rfbBuf.subarray(1)
+        forwardRfb(msg)
+        stage = 'client-init'
+        continue
+      }
+      if (stage === 'client-init') {
+        if (rfbBuf.byteLength < 1) return
+        const sharedFlag = rfbBuf[0]
+        if (sharedFlag !== 0x00 && sharedFlag !== 0x01) {
+          fail()
+          return
+        }
+        const msg = rfbBuf.subarray(0, 1)
+        rfbBuf = rfbBuf.subarray(1)
+        forwardRfb(msg)
+        stage = 'normal'
+        continue
+      }
+      if (rfbBuf.byteLength < 1) return
+      const msgType = rfbBuf[0]
+      if (msgType === 0) {
+        // SetPixelFormat (20 bytes)
+        if (rfbBuf.byteLength < 20) return
+        const msg = rfbBuf.subarray(0, 20)
+        rfbBuf = rfbBuf.subarray(20)
+        forwardRfb(msg)
+      } else if (msgType === 2) {
+        // SetEncodings (4 + 4 * count bytes)
+        if (rfbBuf.byteLength < 4) return
+        const count = rfbBuf.readUInt16BE(2)
+        if (count > 1024) {
+          fail()
+          return
+        }
+        const total = 4 + count * 4
+        if (rfbBuf.byteLength < total) return
+        const msg = rfbBuf.subarray(0, total)
+        rfbBuf = rfbBuf.subarray(total)
+        forwardRfb(msg)
+      } else if (msgType === 3) {
+        // FramebufferUpdateRequest (10 bytes)
+        if (rfbBuf.byteLength < 10) return
+        const msg = rfbBuf.subarray(0, 10)
+        rfbBuf = rfbBuf.subarray(10)
+        forwardRfb(msg)
+      } else if (msgType === 4) {
+        // KeyEvent (8 bytes) — dropped in read-only mode
+        if (rfbBuf.byteLength < 8) return
+        rfbBuf = rfbBuf.subarray(8)
+      } else if (msgType === 5) {
+        // PointerEvent (6 bytes) — dropped in read-only mode
+        if (rfbBuf.byteLength < 6) return
+        rfbBuf = rfbBuf.subarray(6)
+      } else if (msgType === 6) {
+        // ClientCutText (8 + len bytes) — dropped in read-only mode
+        if (rfbBuf.byteLength < 8) return
+        const len = rfbBuf.readUInt32BE(4)
+        if (len > MAX_RFB_BUFFER_BYTES) {
+          fail()
+          return
+        }
+        const total = 8 + len
+        if (rfbBuf.byteLength < total) return
+        rfbBuf = rfbBuf.subarray(total)
+      } else {
+        fail()
+        return
+      }
+    }
+  }
+
+  return (chunk: Buffer): void => {
+    if (failed || chunk.byteLength === 0) return
+    if (wsQueueBytes + chunk.byteLength > MAX_WS_QUEUE_BYTES) {
+      fail()
+      return
+    }
+    wsQueue.push(chunk)
+    wsQueueBytes += chunk.byteLength
+    while (!failed && wsQueueBytes >= 2) {
+      const hdr2 = peekWsBytes(2)
+      const b0 = hdr2[0] ?? 0
+      const b1 = hdr2[1] ?? 0
+      if ((b0 & 0x70) !== 0) {
+        fail()
+        return
+      }
+      const fin = (b0 & 0x80) !== 0
+      const opcode = b0 & 0x0f
+      const masked = (b1 & 0x80) !== 0
+      if (!masked) {
+        fail()
+        return
+      }
+      let offset = 2
+      let payloadLen = b1 & 0x7f
+      if (payloadLen === 126) {
+        if (wsQueueBytes < 4) return
+        payloadLen = peekWsBytes(4).readUInt16BE(2)
+        offset = 4
+      } else if (payloadLen === 127) {
+        if (wsQueueBytes < 10) return
+        const bigLen = peekWsBytes(10).readBigUInt64BE(2)
+        if (bigLen > BigInt(MAX_WS_FRAME_BYTES)) {
+          fail()
+          return
+        }
+        payloadLen = Number(bigLen)
+        offset = 10
+      }
+      if (payloadLen > MAX_WS_FRAME_BYTES) {
+        fail()
+        return
+      }
+      if (opcode >= 8) {
+        if ((opcode !== 8 && opcode !== 9 && opcode !== 10) || !fin || payloadLen > 125) {
+          fail()
+          return
+        }
+      } else if (opcode !== 0 && opcode !== 2) {
+        fail()
+        return
+      }
+      const frameLen = offset + 4 + payloadLen
+      if (wsQueueBytes < frameLen) return
+      const frame = takeWsBytes(frameLen)
+
+      if (opcode >= 8) {
+        if (!upstreamSocket.destroyed) upstreamSocket.write(frame)
+        continue
+      }
+      const mask0 = frame[offset] ?? 0
+      const mask1 = frame[offset + 1] ?? 0
+      const mask2 = frame[offset + 2] ?? 0
+      const mask3 = frame[offset + 3] ?? 0
+      const masks = [mask0, mask1, mask2, mask3]
+      const payloadStart = offset + 4
+      const unmasked = Buffer.allocUnsafe(payloadLen)
+      for (let i = 0; i < payloadLen; i += 1) {
+        unmasked[i] = (frame[payloadStart + i] ?? 0) ^ (masks[i & 3] ?? 0)
+      }
+      if (rfbBuf.byteLength + unmasked.byteLength > MAX_RFB_BUFFER_BYTES) {
+        fail()
+        return
+      }
+      rfbBuf = rfbBuf.byteLength === 0 ? unmasked : Buffer.concat([rfbBuf, unmasked])
+      processRfb()
+      if (rfbBuf.byteLength === 0) rfbBuf = Buffer.alloc(0)
+    }
+  }
 }
 
 export function createWebProxy(deps: WebProxyDeps) {
@@ -247,10 +534,50 @@ export function createWebProxy(deps: WebProxyDeps) {
   const getPublicUrl = (): URL => new URL(config.publicUrl)
 
   const inFlightWake = new Map<string, Promise<WebWorkspaceRow | undefined>>()
+  const lastWakeErrors = new Map<string, { code: string; at: number }>()
   const workspaceOpChain = new Map<string, Promise<unknown>>()
   const activeOpCountByWorkspace = new Map<string, number>()
   const activeTunnels = new Set<ActiveTunnel>()
   const appBusinessActivity = new Map<string, number>()
+  const WS_SESSION_TOUCH_THROTTLE_MS = 30_000
+  const sessionSweepMs = Math.max(200, deps.sessionSweepIntervalMs ?? 30_000)
+  let sessionSweepRunning = false
+
+  function getLastWakeError(workspaceId: string): string | undefined {
+    const entry = lastWakeErrors.get(workspaceId)
+    if (entry === undefined) return undefined
+    if (Date.now() - entry.at > WAKE_ERROR_TTL_MS) {
+      lastWakeErrors.delete(workspaceId)
+      return undefined
+    }
+    return entry.code
+  }
+
+  async function sweepExpiredAppSessions(): Promise<void> {
+    if (sessionSweepRunning) return
+    const sessionIds = new Set<string>()
+    for (const tunnel of activeTunnels) {
+      if (tunnel.kind !== 'vnc' && tunnel.sessionId !== '') sessionIds.add(tunnel.sessionId)
+    }
+    if (sessionIds.size === 0) return
+    sessionSweepRunning = true
+    try {
+      for (const sid of sessionIds) {
+        const status = await auth.checkWebSessionActive(sid).catch(() => 'ok' as const)
+        if (status !== 'ok') {
+          revokeSession(sid)
+          deps.onBroadcastRevocation?.({ sessionId: sid })
+        }
+      }
+    } finally {
+      sessionSweepRunning = false
+    }
+  }
+
+  const sessionSweepTimer = setInterval(() => {
+    void sweepExpiredAppSessions()
+  }, sessionSweepMs)
+  sessionSweepTimer.unref?.()
 
   function runSerializedForWorkspace<T>(workspaceId: string, work: () => Promise<T>): Promise<T> {
     const prev = workspaceOpChain.get(workspaceId) ?? Promise.resolve()
@@ -360,100 +687,108 @@ export function createWebProxy(deps: WebProxyDeps) {
     const existingFlight = inFlightWake.get(workspace.id)
     if (existingFlight !== undefined) return existingFlight
     const task = runSerializedForWorkspace(workspace.id, async (): Promise<WebWorkspaceRow | undefined> => {
-      const initialWorkspace = await workspaceStore.getWorkspace(workspace.id)
-      if (initialWorkspace === undefined) throw new Error('workspace_not_found')
-      if (
-        options?.forceVerify !== true
-        && initialWorkspace.device_id !== null
-        && initialWorkspace.status === 'running'
-        && initialWorkspace.internal_endpoint !== null
-        && initialWorkspace.internal_endpoint !== ''
-      ) {
-        return initialWorkspace
-      }
-      let current: WebWorkspaceRow = initialWorkspace
-      const owner = await store.user(current.user_id)
-      if (owner === undefined || owner.status !== 'active' || owner.account_kind !== 'human') {
-        throw new Error('workspace_owner_inactive')
-      }
-      let kind: 'web' | 'virtual_desktop' = current.workspace_kind === 'virtual_desktop' ? 'virtual_desktop' : 'web'
-      const maxActive = config.orchestrator?.maxActivePerTenant ?? 50
-      const vdMaxActive = config.orchestrator?.virtualDesktopMaxActive ?? 5
-      const runQuotaCritical = deps.runWithWorkspaceQuotaLock ?? (async <T>(work: () => Promise<T>) => work())
-      await runQuotaCritical(async () => {
-        const latest = await workspaceStore.getWorkspace(workspace.id)
-        if (latest === undefined) throw new Error('workspace_not_found')
-        current = latest
-        kind = latest.workspace_kind === 'virtual_desktop' ? 'virtual_desktop' : 'web'
-        if (latest.status !== 'running' && latest.status !== 'starting') {
-          const counts = await workspaceStore.countActiveWorkspacesByKind()
-          if (counts.totalActive >= maxActive) {
-            throw new Error('workspace_capacity_exceeded')
-          }
-          if (kind === 'virtual_desktop' && counts.virtualDesktopActive >= vdMaxActive) {
-            throw new Error('workspace_tier_quota_exceeded')
-          }
-        }
-        await workspaceStore.updateWorkspace(latest.id, {
-          status: 'starting',
-        })
-      })
-      const deviceId = current.device_id
-      const bootstrapToken = deviceId === null && deps.issueWorkspaceBootstrapToken !== undefined
-        ? await deps.issueWorkspaceBootstrapToken(current.user_id, current.id)
-        : undefined
-      const ticketSecret = deriveWorkspaceTicketSecret(config.secret, current.id)
-      const orchCfg = config.orchestrator
-      const tierSpec = resolveWorkspaceTierSpec(config, kind)
-      const isVirtualDesktop = tierSpec.enableVnc
-      const pubUrl = getPublicUrl()
-      const internalServerUrl = orchCfg?.internalServerUrl ?? pubUrl.origin
+      lastWakeErrors.delete(workspace.id)
       try {
-        const runtime = await orchestrator.ensure({
-          tenantId: store.tenantId,
-          userId: current.user_id,
-          workspaceId: current.id,
-          volumeRef: current.volume_ref,
-          image: tierSpec.image,
-          cpus: tierSpec.cpus,
-          memoryLimitBytes: tierSpec.memoryLimitBytes,
-          diskQuotaBytes: Number(current.disk_quota_bytes),
-          pidsLimit: tierSpec.pidsLimit,
-          ...(isVirtualDesktop ? { enableVnc: true, vncPort: tierSpec.vncPort ?? 6080, shmSizeBytes: tierSpec.shmSizeBytes ?? 512 * 1024 * 1024 } : {}),
-          ...(tierSpec.runtimeClass !== undefined ? { runtimeClass: tierSpec.runtimeClass } : {}),
-          publicUrl: `${pubUrl.origin}/app/${encodeURIComponent(current.id)}/`,
-          trustedHost: pubUrl.host.toLowerCase(),
-          env: {
-            DSMATRIX_SERVER_URL: internalServerUrl,
-            DSMATRIX_TENANT_ID: store.tenantId,
-            DSMATRIX_USER_ID: current.user_id,
-            DSMATRIX_WORKSPACE_ID: current.id,
-            DSMATRIX_WEB_TICKET_SECRET: ticketSecret,
-            ...(isVirtualDesktop ? { DSMATRIX_VIRTUAL_DESKTOP: '1', DSMATRIX_VNC_PORT: String(tierSpec.vncPort ?? 6080) } : {}),
-            ...(deviceId !== null ? { DSMATRIX_DEVICE_ID: deviceId } : {}),
-            ...(bootstrapToken !== undefined ? { DSMATRIX_WEB_BOOTSTRAP_TOKEN: bootstrapToken } : {}),
-          },
-        })
-        const now = Date.now()
-        const updated = await workspaceStore.updateWorkspace(current.id, {
-          status: runtime.status,
-          memoryLimitBytes: tierSpec.memoryLimitBytes,
-          internalEndpoint: runtime.internalEndpoint ?? null,
-          vncInternalEndpoint: isVirtualDesktop ? (runtime.vncInternalEndpoint ?? null) : null,
-          startedAt: runtime.startedAt ?? now,
-          lastActiveAt: now,
-          ...(isVirtualDesktop ? { lastGuiActiveAt: now } : {}),
-          expectedStatus: 'starting',
-        }, now)
-        if (updated === undefined) {
-          // Another lifecycle transition (sleep/remove/offboard) superseded 'starting'; stop container to prevent orphan leak.
-          await orchestrator.stop(current.id).catch(() => undefined)
-          return undefined
+        const initialWorkspace = await workspaceStore.getWorkspace(workspace.id)
+        if (initialWorkspace === undefined) throw new Error('workspace_not_found')
+        if (
+          options?.forceVerify !== true
+          && initialWorkspace.device_id !== null
+          && initialWorkspace.status === 'running'
+          && initialWorkspace.internal_endpoint !== null
+          && initialWorkspace.internal_endpoint !== ''
+        ) {
+          return initialWorkspace
         }
-        return updated
-      } catch (err) {
-        await workspaceStore.updateWorkspace(current.id, { status: 'error', internalEndpoint: null, vncInternalEndpoint: null, expectedStatus: 'starting' }).catch(() => undefined)
-        throw err
+        let current: WebWorkspaceRow = initialWorkspace
+        const owner = await store.user(current.user_id)
+        if (owner === undefined || owner.status !== 'active' || owner.account_kind !== 'human') {
+          throw new Error('workspace_owner_inactive')
+        }
+        let kind: 'web' | 'virtual_desktop' = current.workspace_kind === 'virtual_desktop' ? 'virtual_desktop' : 'web'
+        const maxActive = config.orchestrator?.maxActivePerTenant ?? 50
+        const vdMaxActive = config.orchestrator?.virtualDesktopMaxActive ?? 5
+        const runQuotaCritical = deps.runWithWorkspaceQuotaLock ?? (async <T>(work: () => Promise<T>) => work())
+        await runQuotaCritical(async () => {
+          const latest = await workspaceStore.getWorkspace(workspace.id)
+          if (latest === undefined) throw new Error('workspace_not_found')
+          current = latest
+          kind = latest.workspace_kind === 'virtual_desktop' ? 'virtual_desktop' : 'web'
+          if (latest.status !== 'running' && latest.status !== 'starting') {
+            const counts = await workspaceStore.countActiveWorkspacesByKind()
+            if (counts.totalActive >= maxActive) {
+              throw new Error('workspace_capacity_exceeded')
+            }
+            if (kind === 'virtual_desktop' && counts.virtualDesktopActive >= vdMaxActive) {
+              throw new Error('workspace_tier_quota_exceeded')
+            }
+          }
+          await workspaceStore.updateWorkspace(latest.id, {
+            status: 'starting',
+          })
+        })
+        const deviceId = current.device_id
+        const bootstrapToken = deviceId === null && deps.issueWorkspaceBootstrapToken !== undefined
+          ? await deps.issueWorkspaceBootstrapToken(current.user_id, current.id)
+          : undefined
+        const ticketSecret = deriveWorkspaceTicketSecret(config.secret, current.id)
+        const orchCfg = config.orchestrator
+        const tierSpec = resolveWorkspaceTierSpec(config, kind)
+        const isVirtualDesktop = tierSpec.enableVnc
+        const pubUrl = getPublicUrl()
+        const internalServerUrl = orchCfg?.internalServerUrl ?? pubUrl.origin
+        try {
+          const runtime = await orchestrator.ensure({
+            tenantId: store.tenantId,
+            userId: current.user_id,
+            workspaceId: current.id,
+            volumeRef: current.volume_ref,
+            image: tierSpec.image,
+            cpus: tierSpec.cpus,
+            memoryLimitBytes: tierSpec.memoryLimitBytes,
+            diskQuotaBytes: Number(current.disk_quota_bytes),
+            pidsLimit: tierSpec.pidsLimit,
+            ...(isVirtualDesktop ? { enableVnc: true, vncPort: tierSpec.vncPort ?? 6080, shmSizeBytes: tierSpec.shmSizeBytes ?? 512 * 1024 * 1024 } : {}),
+            ...(tierSpec.runtimeClass !== undefined ? { runtimeClass: tierSpec.runtimeClass } : {}),
+            publicUrl: `${pubUrl.origin}/app/${encodeURIComponent(current.id)}/`,
+            trustedHost: pubUrl.host.toLowerCase(),
+            env: {
+              DSMATRIX_SERVER_URL: internalServerUrl,
+              DSMATRIX_TENANT_ID: store.tenantId,
+              DSMATRIX_USER_ID: current.user_id,
+              DSMATRIX_WORKSPACE_ID: current.id,
+              DSMATRIX_WEB_TICKET_SECRET: ticketSecret,
+              ...(isVirtualDesktop ? { DSMATRIX_VIRTUAL_DESKTOP: '1', DSMATRIX_VNC_PORT: String(tierSpec.vncPort ?? 6080) } : {}),
+              ...(deviceId !== null ? { DSMATRIX_DEVICE_ID: deviceId } : {}),
+              ...(bootstrapToken !== undefined ? { DSMATRIX_WEB_BOOTSTRAP_TOKEN: bootstrapToken } : {}),
+            },
+          })
+          const now = Date.now()
+          const updated = await workspaceStore.updateWorkspace(current.id, {
+            status: runtime.status,
+            memoryLimitBytes: tierSpec.memoryLimitBytes,
+            internalEndpoint: runtime.internalEndpoint ?? null,
+            vncInternalEndpoint: isVirtualDesktop ? (runtime.vncInternalEndpoint ?? null) : null,
+            startedAt: runtime.startedAt ?? now,
+            lastActiveAt: now,
+            ...(isVirtualDesktop ? { lastGuiActiveAt: now } : {}),
+            expectedStatus: 'starting',
+          }, now)
+          if (updated === undefined) {
+            // Another lifecycle transition (sleep/remove/offboard) superseded 'starting'; stop container to prevent orphan leak.
+            await orchestrator.stop(current.id).catch(() => undefined)
+            return undefined
+          }
+          lastWakeErrors.delete(workspace.id)
+          return updated
+        } catch (err) {
+          await workspaceStore.updateWorkspace(current.id, { status: 'error', internalEndpoint: null, vncInternalEndpoint: null, expectedStatus: 'starting' }).catch(() => undefined)
+          throw err
+        }
+      } catch (wakeErr) {
+        const code = wakeErr instanceof Error && wakeErr.message !== '' ? wakeErr.message : 'workspace_start_failed'
+        lastWakeErrors.set(workspace.id, { code, at: Date.now() })
+        throw wakeErr
       }
     }).finally(() => {
       if (inFlightWake.get(workspace.id) === task) inFlightWake.delete(workspace.id)
@@ -483,8 +818,6 @@ export function createWebProxy(deps: WebProxyDeps) {
       }
       const previousKind: 'web' | 'virtual_desktop' = workspace.workspace_kind === 'virtual_desktop' ? 'virtual_desktop' : 'web'
       const previousTierSpec = resolveWorkspaceTierSpec(config, previousKind)
-      revokeWorkspace(workspace.id)
-      deps.onBroadcastRevocation?.({ workspaceId: workspace.id })
       const tierSpec = resolveWorkspaceTierSpec(config, targetKind)
       const isVirtualDesktop = tierSpec.enableVnc
       const nowStart = Date.now()
@@ -493,6 +826,8 @@ export function createWebProxy(deps: WebProxyDeps) {
         internalEndpoint: null,
         vncInternalEndpoint: null,
       }, nowStart)
+      revokeWorkspace(workspace.id)
+      deps.onBroadcastRevocation?.({ workspaceId: workspace.id })
 
       const deviceId = workspace.device_id
       const bootstrapToken = deviceId === null && deps.issueWorkspaceBootstrapToken !== undefined
@@ -694,6 +1029,7 @@ export function createWebProxy(deps: WebProxyDeps) {
   }
 
   function closeAll(): void {
+    clearInterval(sessionSweepTimer)
     for (const tunnel of [...activeTunnels]) destroyTunnel(tunnel)
   }
 
@@ -718,16 +1054,28 @@ export function createWebProxy(deps: WebProxyDeps) {
     pubUrl: URL,
     status: number,
     code: string,
-    copy: { zhTitle: string; enTitle: string; zhMessage: string; enMessage: string },
+    copy: {
+      zhTitle: string
+      enTitle: string
+      zhMessage: string
+      enMessage: string
+      actions?: ReadonlyArray<{ zhLabel: string; enLabel: string; href: string; primary?: boolean }>
+    },
   ): void {
     if (acceptsHtml(req)) {
       const lang = requestLang(req, url)
       const zh = lang === 'zh'
+      const actions = (copy.actions ?? []).map((act) => ({
+        label: zh ? act.zhLabel : act.enLabel,
+        href: act.href,
+        ...(act.primary !== undefined ? { primary: act.primary } : {}),
+      }))
       sendHtml(res, status, messagePage(
         lang,
         zh ? copy.zhTitle : copy.enTitle,
         zh ? copy.zhMessage : copy.enMessage,
         pubUrl.host,
+        actions,
       ))
       return
     }
@@ -825,6 +1173,7 @@ export function createWebProxy(deps: WebProxyDeps) {
         enTitle: 'Cloud workspace not found',
         zhMessage: '该云端工作区不存在或已被删除，请重新打开云端工作区入口或联系管理员。',
         enMessage: 'This cloud workspace does not exist or has been removed. Reopen the cloud workspace portal or contact your administrator.',
+        actions: [{ zhLabel: '返回我的云端工作区', enLabel: 'Open my cloud workspace', href: '/app/', primary: true }],
       })
       return true
     }
@@ -834,6 +1183,7 @@ export function createWebProxy(deps: WebProxyDeps) {
         enTitle: 'Access to cloud workspace denied',
         zhMessage: '该云端工作区属于其他成员。请返回个人云端工作区入口。',
         enMessage: 'This cloud workspace belongs to another member. Return to your own cloud workspace portal.',
+        actions: [{ zhLabel: '返回我的云端工作区', enLabel: 'Open my cloud workspace', href: '/app/', primary: true }],
       })
       return true
     }
@@ -859,11 +1209,17 @@ export function createWebProxy(deps: WebProxyDeps) {
           'cache-control': 'no-store',
         })
         res.end(body)
-      } else {
-        res.setHeader('retry-after', '2')
-        sendJson(res, 503, { error: 'workspace_escalating', pendingWorkspaceKind: workspace.pending_workspace_kind })
+        return true
       }
-      return true
+      const containerStillDraining = workspace.status === 'running'
+        && workspace.internal_endpoint !== null
+        && workspace.internal_endpoint !== ''
+      if (!containerStillDraining) {
+        res.setHeader('retry-after', '2')
+        res.setHeader(WORKSPACE_STATUS_HEADER, 'escalating')
+        sendJson(res, 503, { error: 'workspace_escalating', pendingWorkspaceKind: workspace.pending_workspace_kind })
+        return true
+      }
     }
 
     if (workspace.status !== 'running' || workspace.internal_endpoint === null || workspace.internal_endpoint === '') {
@@ -873,6 +1229,10 @@ export function createWebProxy(deps: WebProxyDeps) {
           enTitle: 'Cloud workspace service unavailable',
           zhMessage: '服务端尚未启用云端工作区编排服务，请联系管理员检查配置。',
           enMessage: 'Cloud workspace orchestration is not configured on this server. Contact your administrator.',
+          actions: [
+            { zhLabel: '重试', enLabel: 'Retry', href: url.pathname + url.search, primary: true },
+            { zhLabel: '前往客户端下载', enLabel: 'Download desktop client', href: '/download' },
+          ],
         })
         return true
       }
@@ -901,6 +1261,7 @@ export function createWebProxy(deps: WebProxyDeps) {
         res.end(body)
       } else {
         res.setHeader('retry-after', '2')
+        res.setHeader(WORKSPACE_STATUS_HEADER, 'starting')
         sendJson(res, 503, { error: 'workspace_starting', status: workspace.status })
       }
       return true
@@ -917,6 +1278,10 @@ export function createWebProxy(deps: WebProxyDeps) {
         enTitle: 'Cloud workspace connection error',
         zhMessage: '云端工作区地址配置异常，请稍后重试或联系管理员。',
         enMessage: 'The cloud workspace endpoint is invalid. Try again later or contact your administrator.',
+        actions: [
+          { zhLabel: '重试', enLabel: 'Retry', href: url.pathname + url.search, primary: true },
+          { zhLabel: '前往客户端下载', enLabel: 'Download desktop client', href: '/download' },
+        ],
       })
       return true
     }
@@ -926,6 +1291,7 @@ export function createWebProxy(deps: WebProxyDeps) {
         enTitle: 'Invalid request path',
         zhMessage: '当前访问路径无效，请返回云端工作区首页重试。',
         enMessage: 'The requested path is invalid. Return to your cloud workspace home page and try again.',
+        actions: [{ zhLabel: '返回云端工作区首页', enLabel: 'Return to workspace home', href: '/app/', primary: true }],
       })
       return true
     }
@@ -992,6 +1358,9 @@ export function createWebProxy(deps: WebProxyDeps) {
                 enTitle: 'Cloud workspace authentication failed',
                 zhMessage: '当前云端工作区会话凭证未通过校验，请刷新页面或重新登录后重试；如持续出现请联系管理员。',
                 enMessage: 'Your cloud workspace session credentials could not be verified. Refresh or sign in again, or contact your administrator if this persists.',
+                actions: [
+                  { zhLabel: '重新登录', enLabel: 'Sign in again', href: `/v1/auth/web-login?returnTo=${encodeURIComponent(url.pathname + url.search)}`, primary: true },
+                ],
               })
             }
             done()
@@ -1002,6 +1371,9 @@ export function createWebProxy(deps: WebProxyDeps) {
                 enTitle: 'Cloud workspace authentication failed',
                 zhMessage: '当前云端工作区会话凭证未通过校验，请刷新页面或重新登录后重试；如持续出现请联系管理员。',
                 enMessage: 'Your cloud workspace session credentials could not be verified. Refresh or sign in again, or contact your administrator if this persists.',
+                actions: [
+                  { zhLabel: '重新登录', enLabel: 'Sign in again', href: `/v1/auth/web-login?returnTo=${encodeURIComponent(url.pathname + url.search)}`, primary: true },
+                ],
               })
             }
             done()
@@ -1012,7 +1384,7 @@ export function createWebProxy(deps: WebProxyDeps) {
         for (const [k, v] of Object.entries(upstreamRes.headers)) {
           if (v === undefined) continue
           const lower = k.toLowerCase()
-          if (HOP_BY_HOP_HEADERS.has(lower) || lower === AUTH_REQUIRED_HEADER) continue
+          if (HOP_BY_HOP_HEADERS.has(lower) || lower === AUTH_REQUIRED_HEADER || lower === WORKSPACE_STATUS_HEADER) continue
           if (lower === 'set-cookie') {
             const list = Array.isArray(v) ? v : [v]
             const rewritten = list
@@ -1053,6 +1425,10 @@ export function createWebProxy(deps: WebProxyDeps) {
             enTitle: 'Cloud workspace unreachable',
             zhMessage: '云端工作区正在重启或暂时不可达，请稍候刷新重试；如持续出现请联系管理员。',
             enMessage: 'Your cloud workspace is restarting or temporarily unreachable. Refresh shortly or contact your administrator if the issue persists.',
+            actions: [
+              { zhLabel: '重试', enLabel: 'Retry', href: url.pathname + url.search, primary: true },
+              { zhLabel: '前往客户端下载', enLabel: 'Download desktop client', href: '/download' },
+            ],
           })
         } else if (!res.destroyed) {
           res.destroy()
@@ -1157,10 +1533,6 @@ export function createWebProxy(deps: WebProxyDeps) {
     }
     if (workspace.user_id !== person.id) {
       writeRawHttpReject(clientSocket, 403, 'Forbidden')
-      return
-    }
-    if (workspace.pending_workspace_kind !== null && workspace.pending_workspace_kind !== undefined) {
-      writeRawHttpReject(clientSocket, 503, 'Service Unavailable')
       return
     }
     if (workspace.status !== 'running' || workspace.internal_endpoint === null || workspace.internal_endpoint === '') {
@@ -1290,6 +1662,19 @@ export function createWebProxy(deps: WebProxyDeps) {
         const touch = (): void => {
           void workspaceStore.touchWorkspaceActivity(workspace.id).catch(() => undefined)
         }
+        const touchWebSession = (): void => {
+          const nowTs = Date.now()
+          if (tunnel.lastSessionTouchAt !== undefined && nowTs - tunnel.lastSessionTouchAt < WS_SESSION_TOUCH_THROTTLE_MS) {
+            return
+          }
+          tunnel.lastSessionTouchAt = nowTs
+          void auth.touchWebSessionActivity(sessionId, nowTs).then((status) => {
+            if (status !== 'ok') {
+              revokeSession(sessionId)
+              deps.onBroadcastRevocation?.({ sessionId })
+            }
+          }).catch(() => undefined)
+        }
         const isLikelyWsHeartbeatPayload = (chunk: Buffer): boolean => {
           if (chunk.byteLength <= 6) return true
           const opcode = (chunk[0] ?? 0) & 0x0f
@@ -1321,6 +1706,7 @@ export function createWebProxy(deps: WebProxyDeps) {
           if ((opcode === 0x1 || opcode === 0x2 || opcode === 0x0) && !isLikelyWsHeartbeatPayload(chunk)) {
             appBusinessActivity.set(workspace.id, Date.now())
             touch()
+            touchWebSession()
           }
         }
         const touchUpstreamFrame = (chunk: Buffer): void => {
@@ -1395,29 +1781,40 @@ export function createWebProxy(deps: WebProxyDeps) {
       rejectUpgrade(503, 'Service Unavailable')
       return
     }
-    // Authenticate via web session, admin console session, or short-lived HMAC launch ticket.
+    // Authenticate via short-lived HMAC launch ticket, VNC session cookie, web session, or admin console session.
     let actor: ApprovalActor | undefined
     let sessionId = ''
+    let verifiedTicket: VncLaunchTicketPayload | undefined
     const requestedApprovalId = url.searchParams.get('approvalId') ?? undefined
-    const ticketParam = url.searchParams.get('ticket') ?? ''
-    if (ticketParam !== '') {
-      const verifiedTicket = verifyVncLaunchTicket(config.secret, ticketParam)
+    const reqCookies = cookies(req)
+    const scopedVncCookie = requestedApprovalId !== undefined && requestedApprovalId !== ''
+      ? (reqCookies[vncSessionCookieName(requestedApprovalId)] ?? '')
+      : ''
+    const ticketCandidates = [
+      url.searchParams.get('ticket') ?? '',
+      scopedVncCookie,
+      reqCookies[VNC_SESSION_COOKIE] ?? '',
+    ]
+    for (const candidate of ticketCandidates) {
+      if (candidate === '' || actor !== undefined) continue
+      const parsedTicket = verifyVncLaunchTicket(config.secret, candidate)
       if (
-        verifiedTicket !== undefined
-        && verifiedTicket.tenantId === store.tenantId
-        && (requestedApprovalId === undefined || verifiedTicket.approvalId === requestedApprovalId)
+        parsedTicket !== undefined
+        && parsedTicket.tenantId === store.tenantId
+        && (requestedApprovalId === undefined || parsedTicket.approvalId === requestedApprovalId)
       ) {
-        const ticketPerson = await store.user(verifiedTicket.userId)
+        const ticketPerson = await store.user(parsedTicket.userId)
         if (ticketPerson !== undefined && ticketPerson.status === 'active') {
           actor = deps.resolvePersonActor !== undefined
             ? await deps.resolvePersonActor(ticketPerson)
             : { userId: ticketPerson.id, isAuditor: ticketPerson.role === 'auditor' }
-          sessionId = `vnc-ticket:${verifiedTicket.approvalId}:${ticketPerson.id}`
+          sessionId = `vnc-ticket:${parsedTicket.approvalId}:${ticketPerson.id}`
+          verifiedTicket = parsedTicket
         }
       }
     }
     if (actor === undefined) {
-      const webToken = cookies(req)[WEB_COOKIE]
+      const webToken = reqCookies[WEB_COOKIE]
       if (webToken !== undefined && webToken !== '') {
         const sessionCheck = await auth.authenticateWeb(webToken, { touch: true })
         if (sessionCheck.status === 'ok') {
@@ -1460,7 +1857,12 @@ export function createWebProxy(deps: WebProxyDeps) {
       return
     }
     const targetDeviceId = workspace.device_id
-    const approval = await approvalStore.findActiveTakeoverForDevice(targetDeviceId, requestedApprovalId)
+    if (verifiedTicket !== undefined && verifiedTicket.deviceId !== targetDeviceId) {
+      rejectUpgrade(403, 'Forbidden')
+      return
+    }
+    const effectiveApprovalId = requestedApprovalId ?? verifiedTicket?.approvalId
+    const approval = await approvalStore.findActiveTakeoverForDevice(targetDeviceId, effectiveApprovalId)
     if (clientSocket.destroyed) return
     if (
       approval === undefined
@@ -1479,6 +1881,7 @@ export function createWebProxy(deps: WebProxyDeps) {
       rejectUpgrade(403, 'Forbidden')
       return
     }
+    const canDecide = approvalStore.canDecideApproval(approval, subjectAccountKind, actor, 'resume')
     let vncUrl: URL
     try {
       vncUrl = new URL(workspace.vnc_internal_endpoint)
@@ -1581,7 +1984,7 @@ export function createWebProxy(deps: WebProxyDeps) {
         return
       }
       upstreamSocket.write(headerLines.join('\r\n'))
-      if (head.byteLength > 0) upstreamSocket.write(head)
+      if (canDecide && head.byteLength > 0) upstreamSocket.write(head)
 
       let headBuf = Buffer.alloc(0)
       const onData = (chunk: Buffer): void => {
@@ -1622,7 +2025,7 @@ export function createWebProxy(deps: WebProxyDeps) {
             actorId: actor.userId,
             action: 'takeover.vnc_connected',
             target: approval.id,
-            detail: { workspaceId: workspace.id, deviceId: targetDeviceId, runId: approval.run_id ?? '' },
+            detail: { workspaceId: workspace.id, deviceId: targetDeviceId, runId: approval.run_id ?? '', readOnly: !canDecide },
           }).catch(() => undefined)
           clientSocket.write(rawHead + '\r\n\r\n')
           if (remainder.byteLength > 0) clientSocket.write(remainder)
@@ -1631,9 +2034,15 @@ export function createWebProxy(deps: WebProxyDeps) {
           }
           void workspaceStore.touchGuiActivity(workspace.id, Date.now(), true).catch(() => undefined)
           upstreamSocket.on('data', touchGui)
-          clientSocket.on('data', touchGui)
           upstreamSocket.pipe(clientSocket)
-          clientSocket.pipe(upstreamSocket)
+          if (canDecide) {
+            clientSocket.on('data', touchGui)
+            clientSocket.pipe(upstreamSocket)
+          } else {
+            const filterClientChunk = createReadOnlyRfbClientFilter(upstreamSocket, cleanup, touchGui)
+            if (head.byteLength > 0) filterClientChunk(head)
+            clientSocket.on('data', filterClientChunk)
+          }
           upstreamSocket.resume()
           clientSocket.resume()
         }, () => {
@@ -1650,6 +2059,7 @@ export function createWebProxy(deps: WebProxyDeps) {
     hasInFlightOp,
     drainInFlightOps,
     ensureWorkspaceRunning,
+    getLastWakeError,
     escalateWorkspaceInPlace,
     sleepWorkspace,
     sleepWorkspaceWithinLock,
@@ -1674,6 +2084,7 @@ export function createWebProxy(deps: WebProxyDeps) {
     revokeUser,
     revokeWorkspace,
     closeTakeoverVnc,
+    sweepExpiredAppSessions,
     closeAll,
     handleAppHttpRequest,
     handleAppUpgrade,

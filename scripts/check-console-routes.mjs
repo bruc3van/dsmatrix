@@ -461,32 +461,43 @@ describe('console full-route browser smoke (24 page modules)', () => {
       })
       const orgGroup = navSnapshot.groups.find((g) => g.label === '组织与终端')
       const autoGroup = navSnapshot.groups.find((g) => g.label === '自动执行')
-      assert.ok(orgGroup?.hrefs.includes('#/workspaces'), 'Cloud workspaces must live under 组织与终端 group')
-      assert.equal(autoGroup?.hrefs[0], '#/schedules', '自动执行 group must lead with 定时任务')
-      assert.equal(autoGroup?.hrefs.includes('#/workspaces'), false, 'Cloud workspaces must no longer live under 自动执行')
+      assert.deepEqual(orgGroup?.hrefs, ['#/members', '#/devices'], '组织与终端 group must converge to 成员与身份 + 设备与分发 (with 云端工作区 as a sub-tab)')
+      assert.deepEqual(autoGroup?.hrefs, ['#/schedules', '#/im-bindings', '#/runners'], '自动执行 group must converge to 任务与审批, IM 机器人, 执行资源')
 
-      await navigateAndVerify('#/service-accounts', '服务账号', async () => {
+      const meResp = await apiJson(base, adminCookie, 'GET', '/admin/api/me')
+      assert.equal(meResp.status, 200)
+      assert.equal(typeof meResp.json.features?.orchestrator, 'boolean', 'admin/api/me must expose features.orchestrator boolean')
+      assert.equal(typeof meResp.json.features?.virtualDesktop, 'boolean', 'admin/api/me must expose features.virtualDesktop boolean')
+      assert.equal(typeof meResp.json.features?.browserPool, 'boolean', 'admin/api/me must expose features.browserPool boolean')
+      assert.equal(typeof meResp.json.features?.imGateway, 'boolean', 'admin/api/me must expose features.imGateway boolean')
+
+      await navigateAndVerify('#/service-accounts', '执行资源', async () => {
         await page.getByText('自动化巡检账号', { exact: true }).waitFor()
-        // Open 360° service account detail drawer and verify capability snapshot + audit link.
+        // Open 360° service account detail drawer and verify capability snapshot + edit/transfer actions.
         await page.locator('tbody tr', { hasText: '自动化巡检账号' }).getByRole('button', { name: '详情', exact: true }).click()
         const svcDrawer = page.locator('dialog[open]')
         await svcDrawer.waitFor()
         await svcDrawer.getByText('生效场景包与能力快照', { exact: true }).waitFor()
         await svcDrawer.getByText('可用执行节点', { exact: true }).waitFor()
+        await svcDrawer.getByRole('button', { name: '移交责任人', exact: true }).waitFor()
         await page.keyboard.press('Escape')
         await svcDrawer.waitFor({ state: 'detached' })
       })
-      await navigateAndVerify('#/runners', '执行节点', async () => {
+      await navigateAndVerify('#/runners', '执行资源', async () => {
         await page.getByText('runner-demo-01', { exact: true }).waitFor()
-        await page.getByText('研发节点注册令牌', { exact: true }).waitFor()
         await page.getByText('在线执行节点', { exact: true }).waitFor()
-        // Create a runner token via UI and verify install-guide modal opens and switches deploy modes.
-        await page.getByRole('button', { name: '签发注册令牌', exact: true }).click()
-        const createDlg = page.getByRole('dialog', { name: '签发节点注册令牌' })
+        const tokenDetails = page.locator('details.schedule-advanced', { hasText: '注册令牌管理' })
+        await tokenDetails.waitFor()
+        await tokenDetails.locator('summary').click()
+        await page.getByText('研发节点注册令牌', { exact: true }).waitFor()
+        // Enroll a runner via simplified UI modal and verify install-guide modal opens and switches deploy modes.
+        await page.getByRole('button', { name: '接入执行节点', exact: true }).click()
+        const createDlg = page.getByRole('dialog', { name: '接入执行节点' })
         await createDlg.waitFor()
-        await createDlg.getByPlaceholder('例如：研发 Linux 节点令牌').fill('UI 联调节点令牌')
+        await createDlg.getByPlaceholder('例如：研发 Linux 节点').fill('UI 联调节点令牌')
+        await createDlg.locator('details.schedule-advanced summary').click()
         await createDlg.getByPlaceholder('例如：linux, office').fill('linux')
-        await createDlg.getByRole('button', { name: '创建令牌', exact: true }).click()
+        await createDlg.getByRole('button', { name: '生成接入命令', exact: true }).click()
         const guideDlg = page.getByRole('dialog', { name: '接入执行节点' })
         await guideDlg.waitFor()
         await guideDlg.getByRole('button', { name: '独立 Docker', exact: true }).click()
@@ -496,7 +507,7 @@ describe('console full-route browser smoke (24 page modules)', () => {
         await guideDlg.getByRole('button', { name: '稍后接入', exact: true }).click()
         await guideDlg.waitFor({ state: 'detached' })
       })
-      await navigateAndVerify('#/schedules', '定时任务', async () => {
+      await navigateAndVerify('#/schedules', '任务与审批', async () => {
         await page.getByText('每日研发巡检', { exact: true }).waitFor()
         const schedRow = page.locator('tbody tr', { hasText: '每日研发巡检' })
         await schedRow.waitFor()
@@ -521,7 +532,7 @@ describe('console full-route browser smoke (24 page modules)', () => {
         assert.equal(syncedItem?.prompt, '', 'personal_synced schedule prompt must be redacted from admin API')
         assert.equal(syncedItem?.promptPrivate, true, 'personal_synced schedule must set promptPrivate=true')
       })
-      await navigateAndVerify('#/runs', '运行记录', async () => {
+      await navigateAndVerify('#/runs', '任务与审批', async () => {
         await page.getByText(seededRunId, { exact: true }).waitFor()
         const deniedBtn = page.getByRole('button', { name: '仅看策略拦截', exact: true })
         await deniedBtn.click()
@@ -547,13 +558,20 @@ describe('console full-route browser smoke (24 page modules)', () => {
         assert.ok(detailText.includes('内容已按隐私策略隐藏'), 'human personal run detail must render privacy placeholder')
         assert.equal(detailText.includes('机密个人任务提示词'), false, 'human personal run prompt must never appear in console')
       })
-      await navigateAndVerify('#/workspaces', '云端工作区', async () => {
+      await navigateAndVerify('#/workspaces', '设备与分发', async () => {
         const wsRow = page.locator('tbody tr', { hasText: '李明' })
         await wsRow.waitFor()
         const wsText = await wsRow.innerText()
         assert.match(wsText, /\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/u, 'workspace ISO timestamp must render formatted YYYY-MM-DD HH:MM rather than —')
         assert.ok(wsText.includes('虚拟桌面'), 'virtual_desktop workspace must render 虚拟桌面 badge')
         assert.ok(wsText.includes('仅成员本人可访问'), 'workspace URL cell must note owning member access and avoid direct admin 403 link')
+        // Verify compact workspace settings dialog consolidates type + lock controls.
+        await wsRow.getByRole('button', { name: '设置', exact: true }).click()
+        const wsDlg = page.locator('dialog[open]')
+        await wsDlg.waitFor()
+        await wsDlg.getByText('锁定工作区类型', { exact: true }).waitFor()
+        await page.keyboard.press('Escape')
+        await wsDlg.waitFor({ state: 'detached' })
         // Verify clicking workspace status filter pill updates hash and re-renders list.
         await page.locator('.filter-pills').getByRole('button', { name: '已休眠', exact: true }).click()
         await page.getByText('暂无云端工作区', { exact: true }).waitFor()
@@ -561,9 +579,9 @@ describe('console full-route browser smoke (24 page modules)', () => {
         await page.locator('.filter-pills').getByRole('button', { name: '全部', exact: true }).click()
         await page.locator('tbody tr', { hasText: '李明' }).waitFor()
       })
-      await navigateAndVerify('#/approvals', '审批与接管', async () => {
-        const navBadge = await page.locator('aside.sidebar nav.nav a[href="#/approvals"]').innerText()
-        assert.ok(navBadge.includes('2'), `sidebar approvals link must show pendingApprovals count badge (2), excluding human private approval, got: ${navBadge}`)
+      await navigateAndVerify('#/approvals', '任务与审批', async () => {
+        const navBadge = await page.locator('aside.sidebar nav.nav a[href="#/schedules"]').innerText()
+        assert.ok(navBadge.includes('2'), `sidebar tasks-and-approvals link must show pendingApprovals count badge (2), excluding human private approval, got: ${navBadge}`)
         const vdRow = page.locator('tbody tr', { hasText: '云端虚拟桌面验证码接管' })
         await vdRow.waitFor()
         assert.equal(await vdRow.locator('a[href*="/v1/computer-nodes/dev-svc-vd-01/vnc"]').count(), 1, 'service virtual desktop takeover must show noVNC link for admin')
@@ -578,37 +596,37 @@ describe('console full-route browser smoke (24 page modules)', () => {
         await page.locator('.filter-pills').getByRole('button', { name: '待处理', exact: true }).click()
         await page.locator('tbody tr', { hasText: '云端虚拟桌面验证码接管' }).waitFor()
       })
-      await navigateAndVerify('#/im-bindings', 'IM 渠道绑定', async () => {
-        await page.getByText('oc_demo_chat_01', { exact: true }).waitFor()
-        const imText = await page.locator('.panel', { hasText: 'Webhook 兼容入口' }).innerText()
-        assert.ok(imText.includes('未配置密钥') || imText.includes('已配置密钥'), 'IM webhook panel must display platform configuration status badges')
-        // Verify IM channel buttons and modals use checkboxCard (not frozen switchControl).
-        const panelHead = page.locator('.panel', { hasText: '渠道接入与状态' }).locator('.panel-head')
-        await panelHead.getByRole('button', { name: '接入飞书 / Lark', exact: true }).waitFor()
-        await panelHead.getByRole('button', { name: '接入钉钉', exact: true }).waitFor()
-        await panelHead.getByRole('button', { name: '接入企业微信', exact: true }).click()
-        const dlg = page.locator('dialog[open]')
-        await dlg.waitFor()
-        assert.equal(await dlg.locator('input[type="checkbox"]').count(), 1, 'WeCom bot dialog must use checkbox for submit-time enabled flag')
-        await page.keyboard.press('Escape')
-        await dlg.waitFor({ state: 'detached' })
-        await panelHead.getByRole('button', { name: '接入飞书 / Lark', exact: true }).click()
-        const fsDlg = page.locator('dialog[open]')
-        await fsDlg.waitFor()
-        assert.equal(await fsDlg.locator('input[type="checkbox"]').count(), 1, 'Feishu bot dialog must use checkbox for submit-time enabled flag')
-        // Verify segmented control switches cleanly and hides enabled checkbox in QR mode.
-        const qrTab = fsDlg.getByRole('button', { name: '扫码创建', exact: true })
+      await navigateAndVerify('#/im-bindings', 'IM 机器人', async () => {
+        // Verify unified Connect Bot dialog supports platform switching and uses checkboxCard (not frozen switchControl).
+        await page.locator('.page-head').getByRole('button', { name: '接入机器人', exact: true }).click()
+        const botDlg = page.locator('dialog[open]')
+        await botDlg.waitFor()
+        assert.equal(await botDlg.locator('input[type="checkbox"]').count(), 1, 'Feishu bot dialog must use checkbox for submit-time enabled flag')
+        const qrTab = botDlg.getByRole('button', { name: '扫码创建', exact: true })
         if (await qrTab.count() === 1) {
           await qrTab.click()
           assert.equal(await qrTab.getAttribute('aria-pressed'), 'true', 'Feishu QR mode button must update aria-pressed')
-          assert.equal(await fsDlg.locator('input[type="checkbox"]').count(), 0, 'Feishu QR mode must hide submit-time enabled checkbox')
-          const manualTab = fsDlg.getByRole('button', { name: '手工录入', exact: true })
+          assert.equal(await botDlg.locator('input[type="checkbox"]').count(), 0, 'Feishu QR mode must hide submit-time enabled checkbox')
+          const manualTab = botDlg.getByRole('button', { name: '手工录入', exact: true })
           await manualTab.click()
           assert.equal(await manualTab.getAttribute('aria-pressed'), 'true', 'Feishu manual mode must be switchable back')
-          assert.equal(await fsDlg.locator('input[type="checkbox"]').count(), 1, 'Feishu manual mode must restore enabled checkbox')
+          assert.equal(await botDlg.locator('input[type="checkbox"]').count(), 1, 'Feishu manual mode must restore enabled checkbox')
         }
+        await botDlg.getByRole('button', { name: '企业微信', exact: true }).click()
+        assert.equal(await botDlg.locator('input[type="checkbox"]').count(), 1, 'WeCom bot mode must use checkbox for submit-time enabled flag')
         await page.keyboard.press('Escape')
-        await fsDlg.waitFor({ state: 'detached' })
+        await botDlg.waitFor({ state: 'detached' })
+
+        // Switch to 群聊绑定 view and verify binding list, orgTreePicker, and collapsed Webhook compatibility details.
+        await page.locator('.im-view-bar').getByRole('button', { name: /^群聊绑定/u }).click()
+        await page.getByText('oc_demo_chat_01', { exact: true }).waitFor()
+        const webhookDetails = page.locator('details.schedule-advanced', { hasText: 'Webhook 兼容入口' })
+        await webhookDetails.waitFor()
+        await webhookDetails.locator('summary').click()
+        const imText = await webhookDetails.innerText()
+        assert.ok(imText.includes('未配置密钥') || imText.includes('已配置密钥'), 'IM webhook panel must display platform configuration status badges')
+        assert.ok(imText.includes('FEISHU_VERIFICATION_TOKEN'), 'IM webhook hint must display canonical FEISHU_VERIFICATION_TOKEN env name')
+        assert.equal(imText.includes('DSMATRIX_IM_FEISHU_'), false, 'IM webhook hint must not display stale DSMATRIX_IM_FEISHU_ env name')
       })
 
       // Mobile nav drawer must close automatically on programmatic route navigation
@@ -656,13 +674,13 @@ describe('console full-route browser smoke (24 page modules)', () => {
         ['#/security', 'Security'],
         ['#/usage', 'Usage and limits'],
         ['#/audit', 'Audit log'],
-        ['#/service-accounts', 'Service accounts'],
-        ['#/runners', 'Runners'],
-        ['#/schedules', 'Schedules'],
-        ['#/runs', 'Task runs'],
-        ['#/approvals', 'Approvals & takeover'],
-        ['#/im-bindings', 'IM channel bindings'],
-        ['#/workspaces', 'Cloud workspaces'],
+        ['#/service-accounts', 'Execution resources'],
+        ['#/runners', 'Execution resources'],
+        ['#/schedules', 'Tasks & approvals'],
+        ['#/runs', 'Tasks & approvals'],
+        ['#/approvals', 'Tasks & approvals'],
+        ['#/im-bindings', 'IM bots'],
+        ['#/workspaces', 'Devices & distribution'],
         ['#/branding', 'Branding & Customization'],
       ]) {
         await navigateAndVerify(enRoute, enHeading)
@@ -759,68 +777,118 @@ describe('console full-route browser smoke (24 page modules)', () => {
 
       // secadmin: read-only on service-accounts/schedules, can revoke on runners with specific banner.
       await signInRole('secadmin@dsmatrix.example')
-      await navigateAndVerify('#/service-accounts', '服务账号', async () => {
+      await navigateAndVerify('#/service-accounts', '执行资源', async () => {
         await page.getByText('当前角色仅可只读查看服务账号；新建、编辑或移交需由系统管理员操作', { exact: true }).waitFor()
         assert.equal(await page.getByRole('button', { name: '新建服务账号', exact: true }).count(), 0)
       })
-      await navigateAndVerify('#/runners', '执行节点', async () => {
+      await navigateAndVerify('#/runners', '执行资源', async () => {
         await page.getByText('安全保密管理员可查看节点并在紧急情况下吊销节点；签发令牌与启停节点需由系统管理员操作', { exact: true }).waitFor()
-        assert.equal(await page.getByRole('button', { name: '签发注册令牌', exact: true }).count(), 0)
+        assert.equal(await page.getByRole('button', { name: '接入执行节点', exact: true }).count(), 0)
         assert.equal(await page.locator('tbody tr', { hasText: 'runner-demo-01' }).getByRole('button', { name: '吊销', exact: true }).count(), 1)
       })
-      await navigateAndVerify('#/schedules', '定时任务', async () => {
+      await navigateAndVerify('#/schedules', '任务与审批', async () => {
         await page.getByText('安全保密管理员可查看定时任务并向个人定时任务下发远端停用指令；创建、触发或编辑企业定时任务需由系统管理员操作', { exact: true }).waitFor()
         assert.equal(await page.locator('tbody tr', { hasText: '个人活跃日程' }).getByRole('button', { name: '远端停用', exact: true }).count(), 1)
       })
-      await navigateAndVerify('#/workspaces', '云端工作区', async () => {
+      await navigateAndVerify('#/workspaces', '设备与分发', async () => {
         await page.getByText('安全保密管理员可查看云端工作区并在应急处置时强制休眠；唤醒与删除需由系统管理员操作', { exact: true }).waitFor()
       })
-      await navigateAndVerify('#/approvals', '审批与接管', async () => {
+      await navigateAndVerify('#/approvals', '任务与审批', async () => {
         await page.getByText('安全保密管理员可查看审批记录与脱敏参数；成员业务截屏与远程接管会话按三员隔离不开放', { exact: true }).waitFor()
         assert.equal(await page.locator('tbody a[href*="/vnc"]').count(), 0, 'secadmin must see 0 noVNC takeover links on #/approvals')
         assert.equal(await page.locator('tbody button', { hasText: /恢复执行|批准|拒绝|终止/u }).count(), 0, 'secadmin must see 0 member takeover/decision buttons on #/approvals')
       })
-      await navigateAndVerify('#/im-bindings', 'IM 渠道绑定', async () => {
-        await page.getByText('仅系统管理员可维护 IM 渠道绑定；当前角色仅支持只读查看', { exact: true }).waitFor()
-        assert.equal(await page.getByRole('button', { name: '新增绑定', exact: true }).count(), 0)
+      await navigateAndVerify('#/im-bindings', 'IM 机器人', async () => {
+        await page.getByText('安全管理员可吊销成员个人微信接入，机器人通道与群聊绑定仅系统管理员可维护', { exact: true }).waitFor()
+        assert.equal(await page.getByRole('button', { name: '接入机器人', exact: true }).count(), 0)
       })
 
       // auditor: strictly read-only across all automation views.
       await signInRole('auditor@dsmatrix.example')
-      await navigateAndVerify('#/schedules', '定时任务', async () => {
+      await navigateAndVerify('#/schedules', '任务与审批', async () => {
         await page.getByText('当前角色仅可只读查看定时任务；创建、触发或编辑需由系统管理员操作', { exact: true }).waitFor()
         assert.equal(await page.getByRole('button', { name: '远端停用', exact: true }).count(), 0)
       })
-      await navigateAndVerify('#/runners', '执行节点', async () => {
+      await navigateAndVerify('#/runners', '执行资源', async () => {
         await page.getByText('当前角色仅可只读查看执行节点与注册令牌', { exact: true }).waitFor()
         assert.equal(await page.getByRole('button', { name: '吊销', exact: true }).count(), 0)
       })
-      await navigateAndVerify('#/runs', '运行记录', async () => {
+      await navigateAndVerify('#/runs', '任务与审批', async () => {
         await page.getByText('当前角色仅可只读查看运行记录、事件与输出文件', { exact: true }).waitFor()
       })
-      await navigateAndVerify('#/workspaces', '云端工作区', async () => {
+      await navigateAndVerify('#/workspaces', '设备与分发', async () => {
         await page.getByText('当前角色仅可只读查看云端工作区；唤醒或删除需由系统管理员操作，应急休眠可由安全保密管理员操作', { exact: true }).waitFor()
       })
-      await navigateAndVerify('#/approvals', '审批与接管', async () => {
+      await navigateAndVerify('#/approvals', '任务与审批', async () => {
         await page.getByText('安全审计员仅可只读查看审批与人工接管记录，不能执行审批决定或打开远程接管会话', { exact: true }).waitFor()
         assert.equal(await page.locator('tbody button', { hasText: /恢复执行|批准|拒绝|终止/u }).count(), 0, 'auditor must see 0 decision buttons on #/approvals')
         assert.equal(await page.locator('tbody a[href*="/vnc"]').count(), 0, 'auditor must see 0 noVNC takeover links on #/approvals')
       })
-      await navigateAndVerify('#/im-bindings', 'IM 渠道绑定', async () => {
-        await page.getByText('仅系统管理员可维护 IM 渠道绑定；当前角色仅支持只读查看', { exact: true }).waitFor()
-        assert.equal(await page.getByRole('button', { name: '新增绑定', exact: true }).count(), 0)
+      await navigateAndVerify('#/im-bindings', 'IM 机器人', async () => {
+        await page.getByText('仅系统管理员可维护 IM 机器人与群聊绑定；当前角色仅支持只读查看', { exact: true }).waitFor()
+        assert.equal(await page.getByRole('button', { name: '接入机器人', exact: true }).count(), 0)
       })
 
       // sysadmin: full system write permissions on automation pages.
       await signInRole('sysadmin@dsmatrix.example')
-      await navigateAndVerify('#/service-accounts', '服务账号', async () => {
+      await navigateAndVerify('#/service-accounts', '执行资源', async () => {
         assert.equal(await page.getByRole('button', { name: '新建服务账号', exact: true }).count(), 1)
       })
-      await navigateAndVerify('#/runners', '执行节点', async () => {
-        assert.equal(await page.getByRole('button', { name: '签发注册令牌', exact: true }).count(), 1)
+      await navigateAndVerify('#/runners', '执行资源', async () => {
+        assert.equal(await page.getByRole('button', { name: '接入执行节点', exact: true }).count(), 1)
       })
-      await navigateAndVerify('#/im-bindings', 'IM 渠道绑定', async () => {
+      await navigateAndVerify('#/im-bindings?view=bindings', 'IM 机器人', async () => {
         assert.equal(await page.getByRole('button', { name: '新增绑定', exact: true }).count(), 1)
+        // Issues 4 & 6: editing a legacy binding preserves externalUserId via the advanced field, and uses orgTreePicker for allowlist.
+        const createdLegacy = await page.evaluate(async () => {
+          const usersRes = await fetch('/admin/api/users', { credentials: 'same-origin' })
+          const usersData = await usersRes.json()
+          const list = Array.isArray(usersData) ? usersData : (usersData.users ?? [])
+          let targetUser = list.find((u) => u.account_kind === 'human' && u.status === 'active' && u.role !== 'secadmin' && u.role !== 'auditor')
+          if (!targetUser) {
+            const createU = await fetch('/admin/api/users', {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ name: '绑定测试成员', email: 'imbind-member@dsmatrix.example', role: 'member' }),
+            })
+            targetUser = await createU.json()
+          }
+          const res = await fetch('/admin/api/im-bindings', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              provider: 'feishu',
+              accountId: '',
+              externalChatId: 'oc_ui_keep_sender',
+              externalUserId: 'ext_ui_keep_01',
+              targetKind: 'web_workspace',
+              targetUserId: targetUser.id,
+            }),
+          })
+          return { status: res.status, json: await res.json() }
+        })
+        assert.equal(createdLegacy.status, 201, JSON.stringify(createdLegacy.json))
+        await page.reload()
+        await page.getByRole('heading', { level: 1, name: 'IM 机器人', exact: true }).waitFor()
+        const bindingRow = page.locator('tbody tr', { hasText: 'oc_ui_keep_sender' })
+        await bindingRow.waitFor()
+        await bindingRow.getByRole('button', { name: '编辑', exact: true }).click()
+        const editModal = page.getByRole('dialog')
+        await editModal.waitFor()
+        assert.equal(await editModal.locator('.org-picker').count(), 1, 'IM binding modal must use orgTreePicker for member/department allowlist')
+        const extUserInput = editModal.getByPlaceholder('留空不限发送人，填写则仅允许指定外部用户 ID 触发')
+        assert.equal(await extUserInput.inputValue(), 'ext_ui_keep_01', 'Issue 6: edit binding modal must populate existing externalUserId')
+        await editModal.getByRole('button', { name: '保存', exact: true }).click()
+        await editModal.waitFor({ state: 'detached' })
+        const afterSave = await page.evaluate(async (id) => {
+          const res = await fetch('/admin/api/im-bindings', { credentials: 'same-origin' })
+          const data = await res.json()
+          const rows = Array.isArray(data) ? data : (data.bindings ?? [])
+          return rows.find((b) => b.id === id)
+        }, createdLegacy.json.id)
+        assert.equal(afterSave?.externalUserId, 'ext_ui_keep_01', 'Issue 6: saving edited binding without changes must preserve externalUserId')
       })
 
       // Browser-level verification for 401 audit export: invalidating session and clicking Export CSV

@@ -8,11 +8,92 @@
 
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import type { DecideApprovalRequestInput, ImProvider } from '@dsmatrix/protocol'
-import { formatApprovalShortCodeHints, type CanonicalInboundEvent, type DeliveryOutcome, type SemanticOutboundEnvelope } from '@dsmatrix/im-adapters'
+import { buildMultipartFormData, formatApprovalShortCodeHints, type CanonicalInboundEvent, type DeliveryOutcome, type SemanticOutboundEnvelope } from '@dsmatrix/im-adapters'
 import type { ServerConfig } from '../config.ts'
 import { HttpError } from '../http.ts'
 
 const MAX_WEBHOOK_SKEW_SECONDS = 300
+const MAX_WEBHOOK_RESPONSE_BYTES = 2 * 1024 * 1024
+
+function combineWebhookSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs)
+  return signal !== undefined ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal
+}
+
+async function readBoundedResponseText(res: Response, maxBytes = MAX_WEBHOOK_RESPONSE_BYTES): Promise<string> {
+  const contentLengthRaw = res.headers?.get('content-length')
+  if (contentLengthRaw !== null && contentLengthRaw !== undefined) {
+    const contentLength = Number(contentLengthRaw)
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      if (typeof res.body?.cancel === 'function') void res.body.cancel().catch(() => undefined)
+      throw new Error('webhook_response_too_large')
+    }
+  }
+  if (res.body === null || res.body === undefined || typeof res.body.getReader !== 'function') {
+    const text = await res.text()
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new Error('webhook_response_too_large')
+    }
+    return text
+  }
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value === undefined) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined)
+        throw new Error('webhook_response_too_large')
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+async function readBoundedJsonObject(res: Response, maxBytes = MAX_WEBHOOK_RESPONSE_BYTES): Promise<Record<string, unknown>> {
+  let raw: string
+  if (res.body === undefined && typeof res.text !== 'function' && typeof res.json === 'function') {
+    try {
+      const parsed: unknown = await res.json()
+      return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? parsed as Record<string, unknown>
+        : {}
+    } catch (_badMockJson) {
+      // Malformed upstream JSON falls back to empty object.
+      return {}
+    }
+  }
+  try {
+    raw = await readBoundedResponseText(res, maxBytes)
+  } catch (_readErr) {
+    // Oversized or aborted webhook response falls back to empty object.
+    return {}
+  }
+  if (raw.trim() === '') return {}
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch (_badJson) {
+    // Non-JSON webhook response falls back to empty object.
+    return {}
+  }
+  return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+    ? parsed as Record<string, unknown>
+    : {}
+}
+
+function discardResponseBody(res: Response): void {
+  if (typeof res.body?.cancel === 'function') {
+    void res.body.cancel().catch(() => undefined)
+  }
+}
 
 export interface InboundApprovalCallback {
   readonly approvalId: string
@@ -523,7 +604,10 @@ export function webhookToCanonicalEvent(msg: VerifiedWebhookMessage): CanonicalI
 export function createWebhookSender(config: ServerConfig, fetchImpl: typeof fetch = fetch) {
   const tokenCache = new Map<string, { token: string; expiresAt: number }>()
 
-  async function getFeishuAccessToken(cfg: NonNullable<NonNullable<ServerConfig['imWebhook']>['feishu']>): Promise<string | undefined> {
+  async function getFeishuAccessToken(
+    cfg: NonNullable<NonNullable<ServerConfig['imWebhook']>['feishu']>,
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
     if (cfg.appId === undefined || cfg.appSecret === undefined) return undefined
     const cached = tokenCache.get('feishu')
     if (cached !== undefined && cached.expiresAt > Date.now() + 60_000) return cached.token
@@ -531,10 +615,14 @@ export function createWebhookSender(config: ServerConfig, fetchImpl: typeof fetc
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ app_id: cfg.appId, app_secret: cfg.appSecret }),
-      signal: AbortSignal.timeout(5_000),
+      redirect: 'error',
+      signal: combineWebhookSignal(5_000, signal),
     })
-    if (!res.ok) return undefined
-    const data = await res.json().catch(() => ({})) as Record<string, unknown>
+    if (!res.ok) {
+      discardResponseBody(res)
+      return undefined
+    }
+    const data = await readBoundedJsonObject(res)
     const token = typeof data['tenant_access_token'] === 'string' ? data['tenant_access_token'] : ''
     const expire = typeof data['expire'] === 'number' && Number.isFinite(data['expire']) ? data['expire'] : 3600
     if (token === '') return undefined
@@ -542,7 +630,10 @@ export function createWebhookSender(config: ServerConfig, fetchImpl: typeof fetc
     return token
   }
 
-  async function getDingTalkAccessToken(cfg: NonNullable<NonNullable<ServerConfig['imWebhook']>['dingtalk']>): Promise<string | undefined> {
+  async function getDingTalkAccessToken(
+    cfg: NonNullable<NonNullable<ServerConfig['imWebhook']>['dingtalk']>,
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
     if (cfg.clientId === undefined || cfg.clientSecret === undefined) return undefined
     const cached = tokenCache.get('dingtalk')
     if (cached !== undefined && cached.expiresAt > Date.now() + 60_000) return cached.token
@@ -550,10 +641,14 @@ export function createWebhookSender(config: ServerConfig, fetchImpl: typeof fetc
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ appKey: cfg.clientId, appSecret: cfg.clientSecret }),
-      signal: AbortSignal.timeout(5_000),
+      redirect: 'error',
+      signal: combineWebhookSignal(5_000, signal),
     })
-    if (!res.ok) return undefined
-    const data = await res.json().catch(() => ({})) as Record<string, unknown>
+    if (!res.ok) {
+      discardResponseBody(res)
+      return undefined
+    }
+    const data = await readBoundedJsonObject(res)
     const token = typeof data['accessToken'] === 'string' ? data['accessToken'] : ''
     const expire = typeof data['expireIn'] === 'number' && Number.isFinite(data['expireIn']) ? data['expireIn'] : 3600
     if (token === '') return undefined
@@ -561,14 +656,24 @@ export function createWebhookSender(config: ServerConfig, fetchImpl: typeof fetc
     return token
   }
 
-  async function getWeComAccessToken(cfg: NonNullable<NonNullable<ServerConfig['imWebhook']>['wecom']>): Promise<string | undefined> {
+  async function getWeComAccessToken(
+    cfg: NonNullable<NonNullable<ServerConfig['imWebhook']>['wecom']>,
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
     if (cfg.corpId === undefined || cfg.secret === undefined) return undefined
     const cached = tokenCache.get('wecom')
     if (cached !== undefined && cached.expiresAt > Date.now() + 60_000) return cached.token
     const url = `${cfg.apiBase}/cgi-bin/gettoken?corpid=${encodeURIComponent(cfg.corpId)}&corpsecret=${encodeURIComponent(cfg.secret)}`
-    const res = await fetchImpl(url, { method: 'GET', signal: AbortSignal.timeout(5_000) })
-    if (!res.ok) return undefined
-    const data = await res.json().catch(() => ({})) as Record<string, unknown>
+    const res = await fetchImpl(url, {
+      method: 'GET',
+      redirect: 'error',
+      signal: combineWebhookSignal(5_000, signal),
+    })
+    if (!res.ok) {
+      discardResponseBody(res)
+      return undefined
+    }
+    const data = await readBoundedJsonObject(res)
     const token = typeof data['access_token'] === 'string' ? data['access_token'] : ''
     const expire = typeof data['expires_in'] === 'number' && Number.isFinite(data['expires_in']) ? data['expires_in'] : 3600
     if (token === '') return undefined
@@ -580,9 +685,100 @@ export function createWebhookSender(config: ServerConfig, fetchImpl: typeof fetc
     provider: ImProvider,
     externalChatId: string,
     envelope: SemanticOutboundEnvelope,
+    signal?: AbortSignal,
   ): Promise<DeliveryOutcome> {
     const imCfg = config.imWebhook
     if (imCfg === undefined) return { outcome: 'permanent_error', errorCode: 'webhook_not_configured' }
+    if (envelope.kind === 'progress' && envelope.notifyNonStreaming !== true) {
+      return { outcome: 'sent' }
+    }
+    if (envelope.kind === 'attachment') {
+      if (provider === 'feishu' && imCfg.feishu !== undefined && typeof envelope.dataBase64 === 'string' && envelope.dataBase64 !== '') {
+        try {
+          const token = await getFeishuAccessToken(imCfg.feishu, signal)
+          if (token === undefined) return { outcome: 'retryable', errorCode: 'feishu_webhook_token_unavailable' }
+          const rawBuf = Buffer.from(envelope.dataBase64, 'base64')
+          const safeName = (envelope.fileName.split(/[\\/]/u).at(-1) ?? 'attachment').replace(/[\r\n\0]/gu, '').trim().slice(0, 180) || 'attachment'
+          const classifyFeishuWebhookSend = async (sendRes: Response): Promise<DeliveryOutcome> => {
+            if (sendRes.status === 429 || sendRes.status >= 500) {
+              discardResponseBody(sendRes)
+              return { outcome: 'retryable', errorCode: `feishu_${String(sendRes.status)}` }
+            }
+            const sendBody = await readBoundedJsonObject(sendRes)
+            const code = Number(sendBody['code'] ?? (sendRes.ok ? 0 : -1))
+            if (sendRes.ok && code === 0) return { outcome: 'sent' }
+            if (code === 99991400) return { outcome: 'retryable', errorCode: `feishu_${String(code)}` }
+            return { outcome: 'permanent_error', errorCode: `feishu_${String(code)}` }
+          }
+          if (envelope.mediaKind === 'image') {
+            const form = buildMultipartFormData(
+              [{ name: 'image_type', value: 'message' }],
+              [{ name: 'image', fileName: safeName, contentType: envelope.mimeType || 'image/png', data: rawBuf }],
+            )
+            const upRes = await fetchImpl(`${imCfg.feishu.apiBase}/open-apis/im/v1/images`, {
+              method: 'POST',
+              headers: { authorization: `Bearer ${token}`, 'content-type': form.contentType },
+              body: new Uint8Array(form.body),
+              redirect: 'error',
+              signal: combineWebhookSignal(20_000, signal),
+            })
+            const upData = await readBoundedJsonObject(upRes)
+            const upCode = Number(upData['code'] ?? -1)
+            const upPayload = upData['data'] !== null && typeof upData['data'] === 'object' ? upData['data'] as Record<string, unknown> : undefined
+            const imageKey = typeof upPayload?.['image_key'] === 'string' ? upPayload['image_key'].trim() : ''
+            if (!upRes.ok || upCode !== 0 || imageKey === '') {
+              const retryable = upRes.status === 429 || upRes.status >= 500 || upCode === 99991400
+              return { outcome: retryable ? 'retryable' : 'permanent_error', errorCode: `feishu_webhook_image_${String(upCode)}` }
+            }
+            const sendRes = await fetchImpl(`${imCfg.feishu.apiBase}/open-apis/im/v1/messages?receive_id_type=chat_id`, {
+              method: 'POST',
+              headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+              body: JSON.stringify({ receive_id: externalChatId, msg_type: 'image', content: JSON.stringify({ image_key: imageKey }) }),
+              redirect: 'error',
+              signal: combineWebhookSignal(10_000, signal),
+            })
+            return classifyFeishuWebhookSend(sendRes)
+          }
+          const dot = safeName.lastIndexOf('.')
+          const ext = dot > 0 && dot < safeName.length - 1 ? safeName.slice(dot + 1).toLowerCase() : ''
+          let feishuFileType = 'stream'
+          if (ext === 'opus' || ext === 'mp4' || ext === 'pdf') feishuFileType = ext
+          else if (ext === 'doc' || ext === 'docx') feishuFileType = 'doc'
+          else if (ext === 'xls' || ext === 'xlsx') feishuFileType = 'xls'
+          else if (ext === 'ppt' || ext === 'pptx') feishuFileType = 'ppt'
+          const form = buildMultipartFormData(
+            [{ name: 'file_type', value: feishuFileType }, { name: 'file_name', value: safeName }],
+            [{ name: 'file', fileName: safeName, contentType: envelope.mimeType || 'application/octet-stream', data: rawBuf }],
+          )
+          const upRes = await fetchImpl(`${imCfg.feishu.apiBase}/open-apis/im/v1/files`, {
+            method: 'POST',
+            headers: { authorization: `Bearer ${token}`, 'content-type': form.contentType },
+            body: new Uint8Array(form.body),
+            redirect: 'error',
+            signal: combineWebhookSignal(20_000, signal),
+          })
+          const upData = await readBoundedJsonObject(upRes)
+          const upCode = Number(upData['code'] ?? -1)
+          const upPayload = upData['data'] !== null && typeof upData['data'] === 'object' ? upData['data'] as Record<string, unknown> : undefined
+          const fileKey = typeof upPayload?.['file_key'] === 'string' ? upPayload['file_key'].trim() : ''
+          if (!upRes.ok || upCode !== 0 || fileKey === '') {
+            const retryable = upRes.status === 429 || upRes.status >= 500 || upCode === 99991400
+            return { outcome: retryable ? 'retryable' : 'permanent_error', errorCode: `feishu_webhook_file_${String(upCode)}` }
+          }
+          const sendRes = await fetchImpl(`${imCfg.feishu.apiBase}/open-apis/im/v1/messages?receive_id_type=chat_id`, {
+            method: 'POST',
+            headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+            body: JSON.stringify({ receive_id: externalChatId, msg_type: 'file', content: JSON.stringify({ file_key: fileKey }) }),
+            redirect: 'error',
+            signal: combineWebhookSignal(10_000, signal),
+          })
+          return classifyFeishuWebhookSend(sendRes)
+        } catch (err) {
+          return { outcome: 'retryable', errorCode: err instanceof Error ? err.message.slice(0, 80) : 'webhook_attachment_error' }
+        }
+      }
+      return { outcome: 'permanent_error', errorCode: 'webhook_attachment_unsupported' }
+    }
     const title = envelope.kind === 'ack' ? 'DSMatrix' : envelope.title
     const actionUrl = envelope.kind === 'ack' || envelope.kind === 'progress' ? undefined : envelope.actionUrl
     const rawBody = envelope.kind === 'ack'
@@ -592,7 +788,7 @@ export function createWebhookSender(config: ServerConfig, fetchImpl: typeof fetc
         : envelope.body
     try {
       if (provider === 'feishu' && imCfg.feishu !== undefined) {
-        const token = await getFeishuAccessToken(imCfg.feishu)
+        const token = await getFeishuAccessToken(imCfg.feishu, signal)
         const headers: Record<string, string> = { 'content-type': 'application/json' }
         if (token !== undefined) headers['authorization'] = `Bearer ${token}`
         const elements: Array<Record<string, unknown>> = [
@@ -623,12 +819,14 @@ export function createWebhookSender(config: ServerConfig, fetchImpl: typeof fetc
             msg_type: 'interactive',
             content: JSON.stringify({ header: { title: { tag: 'plain_text', content: title } }, elements }),
           }),
-          signal: AbortSignal.timeout(5_000),
+          redirect: 'error',
+          signal: combineWebhookSignal(5_000, signal),
         })
+        discardResponseBody(res)
         return res.ok ? { outcome: 'sent' } : { outcome: res.status === 429 || res.status >= 500 ? 'retryable' : 'permanent_error', errorCode: `feishu_${String(res.status)}` }
       }
       if (provider === 'dingtalk' && imCfg.dingtalk !== undefined) {
-        const token = await getDingTalkAccessToken(imCfg.dingtalk)
+        const token = await getDingTalkAccessToken(imCfg.dingtalk, signal)
         const headers: Record<string, string> = { 'content-type': 'application/json' }
         if (token !== undefined) headers['x-acs-dingtalk-access-token'] = token
         const res = await fetchImpl(`${imCfg.dingtalk.apiBase}/v1.0/robot/groupMessages/send`, {
@@ -643,12 +841,14 @@ export function createWebhookSender(config: ServerConfig, fetchImpl: typeof fetc
               text: rawBody + (actionUrl !== undefined && actionUrl !== '' ? `\n\n${actionUrl}` : ''),
             }),
           }),
-          signal: AbortSignal.timeout(5_000),
+          redirect: 'error',
+          signal: combineWebhookSignal(5_000, signal),
         })
+        discardResponseBody(res)
         return res.ok ? { outcome: 'sent' } : { outcome: res.status === 429 || res.status >= 500 ? 'retryable' : 'permanent_error', errorCode: `dingtalk_${String(res.status)}` }
       }
       if (provider === 'wecom' && imCfg.wecom !== undefined) {
-        const token = await getWeComAccessToken(imCfg.wecom)
+        const token = await getWeComAccessToken(imCfg.wecom, signal)
         const qs = token !== undefined ? `?access_token=${encodeURIComponent(token)}` : ''
         const isGroupChat = externalChatId.startsWith('wr') || externalChatId.startsWith('chat_')
         const endpoint = isGroupChat
@@ -670,8 +870,10 @@ export function createWebhookSender(config: ServerConfig, fetchImpl: typeof fetc
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(bodyObj),
-          signal: AbortSignal.timeout(5_000),
+          redirect: 'error',
+          signal: combineWebhookSignal(5_000, signal),
         })
+        discardResponseBody(res)
         return res.ok ? { outcome: 'sent' } : { outcome: res.status === 429 || res.status >= 500 ? 'retryable' : 'permanent_error', errorCode: `wecom_${String(res.status)}` }
       }
       return { outcome: 'permanent_error', errorCode: 'provider_not_configured' }

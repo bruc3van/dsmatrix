@@ -16,6 +16,9 @@ import {
 import { AccountReconciler } from './reconciler.ts'
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024
+const MAX_DELIVER_BODY_BYTES = 16 * 1024 * 1024
+const MAX_CONCURRENT_ATTACHMENTS_GLOBAL = 4
+const MAX_CONCURRENT_ATTACHMENTS_PER_ACCOUNT = 2
 
 export interface ImGatewayServerOptions {
   readonly host: string
@@ -46,23 +49,31 @@ function bearerMatches(header: string | undefined, expected: string): boolean {
   return timingSafeEqual(provided, want)
 }
 
-function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  payload: unknown,
+  extraHeaders?: Readonly<Record<string, string>>,
+): void {
   const buf = Buffer.from(JSON.stringify(payload), 'utf8')
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'content-length': String(buf.byteLength),
     'cache-control': 'no-store',
+    ...(extraHeaders ?? {}),
   })
   res.end(buf)
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readJsonBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = []
   let total = 0
   for await (const raw of req) {
     const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(String(raw), 'utf8')
     total += chunk.byteLength
-    if (total > MAX_BODY_BYTES) {
+    if (total > maxBytes) {
+      // Drain remaining stream before sending 413 so Windows clients read the status cleanly without ECONNRESET.
+      req.resume()
       throw Object.assign(new Error('payload_too_large'), { status: 413 })
     }
     chunks.push(chunk)
@@ -97,6 +108,8 @@ export async function createImGatewayServer(options: ImGatewayServerOptions): Pr
   const poolTag = options.poolTag?.trim() || 'default'
   const maxAccounts = Math.max(1, options.maxAccounts ?? 100)
   const provisionOwners = new Map<string, { provider: string; expiresAt: number }>()
+  let inFlightAttachmentsGlobal = 0
+  const inFlightAttachmentsByAccount = new Map<string, number>()
 
   const reconciler = new AccountReconciler({
     instanceId,
@@ -160,22 +173,61 @@ export async function createImGatewayServer(options: ImGatewayServerOptions): Pr
       }
 
       if (method === 'POST' && path === '/gateway/deliver') {
-        const body = await readJsonBody(req)
+        const body = await readJsonBody(req, MAX_DELIVER_BODY_BYTES)
         const accountId = typeof body['accountId'] === 'string' ? body['accountId'].trim() : ''
-        const target = body['target'] as OutboundTarget | undefined
-        const envelope = body['envelope'] as SemanticOutboundEnvelope | undefined
-        if (accountId === '' || target === undefined || typeof target.externalChatId !== 'string' || envelope === undefined) {
+        const rawTarget = body['target']
+        const rawEnvelope = body['envelope']
+        if (
+          accountId === ''
+          || rawTarget === null
+          || typeof rawTarget !== 'object'
+          || Array.isArray(rawTarget)
+          || rawEnvelope === null
+          || typeof rawEnvelope !== 'object'
+          || Array.isArray(rawEnvelope)
+        ) {
           sendJson(res, 400, { error: 'invalid_deliver_payload' })
           return
         }
-        const chatType = target.chatType === 'p2p' || target.chatType === 'group' ? target.chatType : undefined
-        const outcome = await reconciler.deliver(accountId, {
-          externalChatId: target.externalChatId,
-          threadId: typeof target.threadId === 'string' ? target.threadId : '',
-          ...(chatType !== undefined ? { chatType } : {}),
-          ...(target.replyHandle !== undefined ? { replyHandle: target.replyHandle } : {}),
-        }, envelope)
-        sendJson(res, 200, outcome)
+        const target = rawTarget as OutboundTarget
+        const envelope = rawEnvelope as SemanticOutboundEnvelope
+        if (typeof target.externalChatId !== 'string' || typeof envelope.kind !== 'string') {
+          sendJson(res, 400, { error: 'invalid_deliver_payload' })
+          return
+        }
+        const isAttachment = envelope.kind === 'attachment'
+        if (isAttachment) {
+          const accCount = inFlightAttachmentsByAccount.get(accountId) ?? 0
+          if (inFlightAttachmentsGlobal >= MAX_CONCURRENT_ATTACHMENTS_GLOBAL || accCount >= MAX_CONCURRENT_ATTACHMENTS_PER_ACCOUNT) {
+            sendJson(res, 200, { outcome: 'retryable', errorCode: 'gateway_attachment_busy' })
+            return
+          }
+          inFlightAttachmentsGlobal += 1
+          inFlightAttachmentsByAccount.set(accountId, accCount + 1)
+        }
+        const deliverAc = new AbortController()
+        const onResClose = (): void => {
+          if (!res.writableEnded) deliverAc.abort()
+        }
+        res.once('close', onResClose)
+        try {
+          const chatType = target.chatType === 'p2p' || target.chatType === 'group' ? target.chatType : undefined
+          const outcome = await reconciler.deliver(accountId, {
+            externalChatId: target.externalChatId,
+            threadId: typeof target.threadId === 'string' ? target.threadId : '',
+            ...(chatType !== undefined ? { chatType } : {}),
+            ...(target.replyHandle !== undefined ? { replyHandle: target.replyHandle } : {}),
+          }, envelope, deliverAc.signal)
+          if (!res.writableEnded) sendJson(res, 200, outcome)
+        } finally {
+          res.removeListener('close', onResClose)
+          if (isAttachment) {
+            inFlightAttachmentsGlobal = Math.max(0, inFlightAttachmentsGlobal - 1)
+            const cur = (inFlightAttachmentsByAccount.get(accountId) ?? 1) - 1
+            if (cur <= 0) inFlightAttachmentsByAccount.delete(accountId)
+            else inFlightAttachmentsByAccount.set(accountId, cur)
+          }
+        }
         return
       }
 
@@ -263,8 +315,11 @@ export async function createImGatewayServer(options: ImGatewayServerOptions): Pr
         ? (err as { status: number }).status
         : 500
       const message = err instanceof Error ? err.message : String(err)
-      if (!res.headersSent) sendJson(res, status, { error: message })
-      else res.end()
+      if (!res.headersSent) {
+        sendJson(res, status, { error: message }, status === 413 ? { connection: 'close' } : undefined)
+      } else {
+        res.end()
+      }
     })
   })
 

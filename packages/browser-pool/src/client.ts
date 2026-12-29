@@ -66,8 +66,8 @@ export interface BrowserPoolClientScreenshotResult extends BrowserPoolScreenshot
 }
 
 export interface BrowserPoolClient {
-  navigate(req: BrowserPoolNavigateRequest & { egressPolicy?: NetworkEgressPolicy; signal?: AbortSignal }): Promise<BrowserPoolClientNavigateResult>
-  interact(req: BrowserPoolInteractRequest & { signal?: AbortSignal }): Promise<BrowserPoolClientInteractResult>
+  navigate(req: BrowserPoolNavigateRequest & { egressPolicy?: NetworkEgressPolicy | null; signal?: AbortSignal }): Promise<BrowserPoolClientNavigateResult>
+  interact(req: BrowserPoolInteractRequest & { egressPolicy?: NetworkEgressPolicy | null; signal?: AbortSignal }): Promise<BrowserPoolClientInteractResult>
   screenshot(req: BrowserPoolScreenshotRequest & { signal?: AbortSignal }): Promise<BrowserPoolClientScreenshotResult>
   closeSession(browserSessionId: string): Promise<BrowserPoolCloseResponse>
   health(): Promise<{ ok: boolean; activeSessions: number; maxSessions: number; sessionTtlMs?: number; idleTimeoutMs?: number } | null>
@@ -142,6 +142,7 @@ export function createBrowserPoolClient(options: BrowserPoolClientOptions): Brow
           ...(req.key !== undefined ? { key: req.key } : {}),
           ...(req.deltaY !== undefined ? { deltaY: req.deltaY } : {}),
           ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+          ...(req.egressPolicy !== undefined ? { egressPolicy: req.egressPolicy } : {}),
         },
         timeoutMs,
         req.signal,

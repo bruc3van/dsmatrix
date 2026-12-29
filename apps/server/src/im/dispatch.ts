@@ -20,7 +20,7 @@ import {
 } from '@dsmatrix/protocol'
 import { parseImCommand, type CanonicalInboundEvent, type ReplyHandle } from '@dsmatrix/im-adapters'
 import type { ApprovalActor, ApprovalStore } from '../approval-store.ts'
-import type { AutomationStore, TaskRunRow } from '../automation-store.ts'
+import { MAX_IM_PROMPT_APPEND_CHARS, type AutomationStore, type TaskRunRow } from '../automation-store.ts'
 import type { ServerConfig } from '../config.ts'
 import type { Db } from '../db.ts'
 import { HttpError } from '../http.ts'
@@ -28,7 +28,13 @@ import type { Role, Store, User } from '../store.ts'
 import type { WebWorkspaceRow, WebWorkspaceStore } from '../web-workspace-store.ts'
 import { isEligibleImMember, type ImIdentityResolver } from './identity.ts'
 import type { ImOutbound } from './outbound.ts'
-import { parseReplyHandle, type ImChatSessionRow, type ImStore } from './store.ts'
+import {
+  PENDING_CLAIM_TTL_MS,
+  PENDING_SESSION_CLAIM_PREFIX,
+  parseReplyHandle,
+  type ImChatSessionRow,
+  type ImStore,
+} from './store.ts'
 
 const ACTIVE_RUN_STATUSES = new Set(['queued', 'leased', 'running', 'awaiting_approval', 'awaiting_takeover'])
 
@@ -91,6 +97,7 @@ export function createImDispatch(deps: ImDispatchDeps) {
       provider: event.provider as ImProvider,
       externalChatId: event.externalChatId,
       threadId: event.threadId,
+      chatType: event.chatType,
       ...(sessionId !== undefined ? { sessionId } : {}),
       ...(event.replyHandle !== undefined ? { replyHandle: event.replyHandle } : {}),
       envelope: {
@@ -107,22 +114,30 @@ export function createImDispatch(deps: ImDispatchDeps) {
     event: CanonicalInboundEvent,
     text: string,
     sessionId?: string | null,
+    streamKey?: string,
+    opts?: { readonly notifyNonStreaming?: boolean },
   ): Promise<void> {
     await imOutbound.enqueueAndTryDeliver({
       accountId: event.accountId,
       provider: event.provider as ImProvider,
       externalChatId: event.externalChatId,
       threadId: event.threadId,
+      chatType: event.chatType,
+      ttlMs: 60_000,
       ...(sessionId !== undefined ? { sessionId } : {}),
       ...(event.replyHandle !== undefined ? { replyHandle: event.replyHandle } : {}),
-      envelope: { kind: 'ack', text },
+      envelope: {
+        kind: 'ack',
+        text,
+        ...(streamKey !== undefined && streamKey !== '' ? { streamKey } : {}),
+        ...(opts?.notifyNonStreaming === true ? { notifyNonStreaming: true } : {}),
+      },
     }).catch(() => undefined)
   }
 
-  async function isUserAllowedInBinding(
+  async function isUserAllowedInOrgAllowlist(
     person: User,
-    binding: { allowed_user_ids_json: string | null; allowed_dept_ids_json: string | null; external_user_id: string | null },
-    senderExternalId: string,
+    binding: { allowed_user_ids_json: string | null; allowed_dept_ids_json: string | null },
   ): Promise<boolean> {
     const allowedUsers = imStore.parseJsonStringArray(binding.allowed_user_ids_json)
     const allowedDepts = imStore.parseJsonStringArray(binding.allowed_dept_ids_json)
@@ -132,10 +147,56 @@ export function createImDispatch(deps: ImDispatchDeps) {
         if (await automationStore.isUserInDepartmentSubtree(person.department_id, deptId)) return true
       }
     }
-    if (binding.external_user_id !== null && senderExternalId !== '' && safeEqual(senderExternalId, binding.external_user_id)) {
-      return true
-    }
     return false
+  }
+
+  async function authorizeBindingSender(
+    event: CanonicalInboundEvent,
+    binding: {
+      target_kind: string
+      allowed_user_ids_json: string | null
+      allowed_dept_ids_json: string | null
+      external_user_id: string | null
+    },
+    senderPerson: User | undefined,
+    mode: 'webhook' | 'gateway_group',
+  ): Promise<{ ok: true } | { ok: false; reason: 'sender_unresolved' | 'sender_not_allowed' | 'group_allowlist_required' }> {
+    if (binding.external_user_id !== null) {
+      if (event.sender.externalUserId === '' || !safeEqual(event.sender.externalUserId, binding.external_user_id)) {
+        return { ok: false, reason: 'sender_not_allowed' }
+      }
+    }
+    const allowedUsers = imStore.parseJsonStringArray(binding.allowed_user_ids_json)
+    const allowedDepts = imStore.parseJsonStringArray(binding.allowed_dept_ids_json)
+    const hasOrgAllowlist = allowedUsers.length > 0 || allowedDepts.length > 0
+
+    if (mode === 'gateway_group') {
+      if (!isEligibleImMember(senderPerson)) return { ok: false, reason: 'sender_unresolved' }
+      const hasAnyAllowlist = hasOrgAllowlist || binding.external_user_id !== null
+      if (binding.target_kind === 'computer_node' || binding.target_kind === 'web_workspace') {
+        if (!hasAnyAllowlist) return { ok: false, reason: 'sender_not_allowed' }
+        if (hasOrgAllowlist && !(await isUserAllowedInOrgAllowlist(senderPerson, binding))) {
+          return { ok: false, reason: 'sender_not_allowed' }
+        }
+        return { ok: true }
+      }
+      if (hasOrgAllowlist && !(await isUserAllowedInOrgAllowlist(senderPerson, binding))) {
+        return { ok: false, reason: 'sender_not_allowed' }
+      }
+      return { ok: true }
+    }
+
+    // Legacy webhook mode: enforce org allowlist uniformly across ALL target kinds including service_job.
+    if (hasOrgAllowlist) {
+      if (!isEligibleImMember(senderPerson) || !(await isUserAllowedInOrgAllowlist(senderPerson, binding))) {
+        return { ok: false, reason: 'sender_not_allowed' }
+      }
+      return { ok: true }
+    }
+    if (event.chatType === 'group' && (binding.target_kind === 'web_workspace' || binding.target_kind === 'computer_node') && binding.external_user_id === null) {
+      return { ok: false, reason: 'group_allowlist_required' }
+    }
+    return { ok: true }
   }
 
   async function dispatchWorkspaceRun(input: {
@@ -147,7 +208,8 @@ export function createImDispatch(deps: ImDispatchDeps) {
     externalChatId: string
     threadId: string
     replyHandle?: ReplyHandle
-  }): Promise<{ runId: string | null; resetNotice?: string }> {
+    claimToken?: string
+  }): Promise<{ runId: string | null; cancelledByStop?: boolean; resetNotice?: string; wakingWorkspace?: boolean }> {
     const wsPolicy = await deps.resolveWorkspacePolicy(input.person)
     if (!wsPolicy.cloudExecutionEnabled) {
       return { runId: null }
@@ -182,6 +244,7 @@ export function createImDispatch(deps: ImDispatchDeps) {
       }
     }
 
+    const serializedReplyHandle = input.replyHandle !== undefined ? JSON.stringify(input.replyHandle) : null
     let run: TaskRunRow | undefined
     if (targetDev !== null && targetDev !== '') {
       run = await automationStore.createMemberRun({
@@ -197,6 +260,7 @@ export function createImDispatch(deps: ImDispatchDeps) {
         imAccountId: input.accountId,
         imThreadId: input.threadId,
         imSessionId: input.session.id,
+        imReplyHandleJson: serializedReplyHandle,
       })
     } else if (ws !== undefined && deps.hasOrchestrator()) {
       run = await automationStore.createMemberRun({
@@ -210,17 +274,31 @@ export function createImDispatch(deps: ImDispatchDeps) {
         imAccountId: input.accountId,
         imThreadId: input.threadId,
         imSessionId: input.session.id,
+        imReplyHandleJson: serializedReplyHandle,
       })
     }
     if (run === undefined) return { runId: null }
 
-    await imStore.updateChatSession(input.session.id, {
-      deviceId: targetDev,
-      activeRunId: run.id,
-      lastRunId: run.id,
-      ...(input.replyHandle !== undefined ? { replyHandle: input.replyHandle } : {}),
-    })
+    if (input.claimToken !== undefined) {
+      const bound = await imStore.bindClaimedSessionRun(input.session.id, input.claimToken, run.id, {
+        deviceId: targetDev,
+        ...(input.replyHandle !== undefined ? { replyHandle: input.replyHandle } : {}),
+      })
+      if (!bound) {
+        // Concurrent /stop or identity re-bind cleared our pending reservation; cancel the just-created run immediately.
+        await automationStore.cancelRun(run.id, input.person.id, 'cancelled_via_im', 'user').catch(() => undefined)
+        return { runId: null, cancelledByStop: true }
+      }
+    } else {
+      await imStore.updateChatSession(input.session.id, {
+        deviceId: targetDev,
+        activeRunId: run.id,
+        lastRunId: run.id,
+        ...(input.replyHandle !== undefined ? { replyHandle: input.replyHandle } : {}),
+      })
+    }
 
+    let wakingWorkspace = false
     if (
       ws !== undefined
       && deps.hasOrchestrator()
@@ -232,6 +310,7 @@ export function createImDispatch(deps: ImDispatchDeps) {
         || (ws.status === 'running' && (ws.internal_endpoint === null || ws.internal_endpoint === ''))
       )
     ) {
+      wakingWorkspace = true
       const runIdForWake = run.id
       void deps.ensureWorkspaceRunning(ws, ws.device_id === null ? { forceVerify: true } : undefined)
         .catch(async (err: unknown) => {
@@ -243,7 +322,11 @@ export function createImDispatch(deps: ImDispatchDeps) {
           ).catch(() => undefined)
         })
     }
-    return { runId: run.id, ...(resetNotice !== undefined ? { resetNotice } : {}) }
+    return {
+      runId: run.id,
+      ...(resetNotice !== undefined ? { resetNotice } : {}),
+      ...(wakingWorkspace ? { wakingWorkspace: true } : {}),
+    }
   }
 
   async function handleChatIdCommand(event: CanonicalInboundEvent): Promise<ImDispatchResult> {
@@ -335,13 +418,19 @@ export function createImDispatch(deps: ImDispatchDeps) {
         return { ok: true, dispatched: false, reason: 'target_user_inactive' }
       }
       // Strictly write only to im_user_links, never external_identities.
-      await imStore.upsertUserLink(provider, subject, targetUser.id, 'bind_code')
+      const { previousUserId } = await imStore.upsertUserLink(provider, subject, targetUser.id, 'bind_code')
+      await imStore.resetChatSessionForRoute({
+        accountId,
+        externalChatId: event.externalChatId,
+        threadId: event.threadId,
+        exceptUserId: targetUser.id,
+      })
       await store.audit({
         actorType: 'user',
         actorId: targetUser.id,
         action: 'im_user_link.bound',
         target: targetUser.id,
-        detail: { provider, accountId },
+        detail: { provider, accountId, ...(previousUserId !== null ? { replacedUserId: previousUserId } : {}) },
       }).catch(() => undefined)
       await replyNotice(event, '身份绑定成功', '您的 IM 账号已与 DSMatrix 企业账号关联，现在可以直接私聊发送任务。')
       return { ok: true, dispatched: false, reason: 'identity_bound' }
@@ -391,16 +480,41 @@ export function createImDispatch(deps: ImDispatchDeps) {
       throw new HttpError(404, 'unknown_im_provider')
     }
     const provider = event.provider as ImProvider
-    const dedupKey = `${event.accountId}:${event.messageId}`
-    if (event.messageId !== '') {
-      const fresh = await imStore.recordWebhookDedup(provider, dedupKey)
-      if (!fresh) {
+    const dedupKey = event.messageId !== '' ? `${event.accountId}:${event.messageId}` : ''
+    let dedupClaimed = false
+    let dedupClaimToken: string | undefined
+    if (dedupKey !== '') {
+      const claimed = await imStore.claimInboundDedup(provider, dedupKey)
+      if (claimed.kind === 'duplicate') {
         if (event.transportMode === 'webhook') {
           throw new HttpError(409, 'im_webhook_replay', 'duplicate IM webhook event rejected')
         }
         return { ok: true, dispatched: false, ignored: true, reason: 'duplicate' }
       }
+      if (claimed.kind === 'in_progress') {
+        if (event.transportMode === 'webhook') {
+          throw new HttpError(409, 'im_webhook_replay', 'duplicate IM webhook event rejected')
+        }
+        throw new HttpError(503, 'im_inbound_in_progress', 'duplicate inbound message is currently processing')
+      }
+      dedupClaimed = true
+      dedupClaimToken = claimed.claimToken
     }
+    try {
+      const result = await handleInboundCore(event, provider)
+      if (dedupClaimed) {
+        await imStore.completeInboundDedup(provider, dedupKey, result, Date.now(), dedupClaimToken)
+      }
+      return result
+    } catch (err) {
+      if (dedupClaimed) {
+        await imStore.releaseInboundDedup(provider, dedupKey, dedupClaimToken).catch(() => undefined)
+      }
+      throw err
+    }
+  }
+
+  async function handleInboundCore(event: CanonicalInboundEvent, provider: ImProvider): Promise<ImDispatchResult> {
     if (event.externalChatId === '' || (event.text === '' && event.cardAction === undefined)) {
       return { ok: true, dispatched: false, ignored: true }
     }
@@ -411,7 +525,8 @@ export function createImDispatch(deps: ImDispatchDeps) {
     }
 
     const cmd = event.text !== '' ? parseImCommand(event.text) : undefined
-    const senderPerson = await identityResolver.resolveSender(event, account)
+    const resolvedSender = await identityResolver.resolveSenderDetailed(event, account)
+    const senderPerson = resolvedSender?.person
 
     // 1. Handle one-time /bind <code> before binding lookup.
     if (cmd?.kind === 'bind') {
@@ -481,6 +596,12 @@ export function createImDispatch(deps: ImDispatchDeps) {
       })
       if (event.transportMode === 'gateway') {
         await replyNotice(event, '审批已处理', `请求状态已更新为：${decided.status}。`)
+        if ((action === 'approve' || action === 'resume' || action === 'answer') && decided.runId !== null && decided.runId !== '') {
+          const linkedRun = await automationStore.getRun(decided.runId)
+          if (linkedRun !== undefined) {
+            void imOutbound.notifyRunResumed(linkedRun).catch(() => undefined)
+          }
+        }
       }
       return { ok: true, dispatched: false, approvalId: decided.id, status: decided.status }
     }
@@ -498,28 +619,15 @@ export function createImDispatch(deps: ImDispatchDeps) {
         }
         return { ok: true, dispatched: false, reason: 'no_binding' }
       }
-      if (binding.external_user_id !== null) {
-        if (event.sender.externalUserId === '' || !safeEqual(event.sender.externalUserId, binding.external_user_id)) {
-          await store.audit({
-            actorType: 'system',
-            action: 'im_webhook.rejected',
-            target: binding.id,
-            detail: { provider, reason: 'sender_not_allowed' },
-          })
-          return { ok: true, dispatched: false, reason: 'sender_not_allowed' }
-        }
-      }
-      if (event.chatType === 'group' && (binding.target_kind === 'web_workspace' || binding.target_kind === 'computer_node')) {
-        const allowed = senderPerson !== undefined && await isUserAllowedInBinding(senderPerson, binding, event.sender.externalUserId)
-        if (!allowed && binding.external_user_id === null) {
-          await store.audit({
-            actorType: 'system',
-            action: 'im_webhook.rejected',
-            target: binding.id,
-            detail: { provider, reason: 'group_allowlist_required' },
-          })
-          return { ok: true, dispatched: false, reason: 'sender_not_allowed' }
-        }
+      const authz = await authorizeBindingSender(event, binding, senderPerson, 'webhook')
+      if (!authz.ok) {
+        await store.audit({
+          actorType: 'system',
+          action: 'im_webhook.rejected',
+          target: binding.id,
+          detail: { provider, reason: authz.reason },
+        })
+        return { ok: true, dispatched: false, reason: 'sender_not_allowed' }
       }
       const targetPerson = await store.user(binding.target_user_id)
       if (targetPerson === undefined || targetPerson.status !== 'active') {
@@ -545,13 +653,20 @@ export function createImDispatch(deps: ImDispatchDeps) {
         if (jobOwner === undefined || jobOwner.status !== 'active') {
           return { ok: true, dispatched: false, reason: 'job_owner_inactive' }
         }
-        const promptOverride = Number(binding.allow_prompt_override ?? 0) === 1
-          ? `${job.prompt}\n\n[IM 附加说明]\n${event.text}`
-          : null
+        const trimmedAppend = event.text.trim()
+        const wantsAppend = Number(binding.allow_prompt_override ?? 0) === 1 && trimmedAppend !== ''
+        if (wantsAppend && trimmedAppend.length > MAX_IM_PROMPT_APPEND_CHARS) {
+          void replyNotice(
+            event,
+            '附加说明超过长度限制',
+            `IM 附加说明最多支持 ${String(MAX_IM_PROMPT_APPEND_CHARS)} 字符，请精简后重试。`,
+          ).catch(() => undefined)
+          return { ok: true, dispatched: false, reason: 'prompt_append_too_long' }
+        }
         const run = await automationStore.enqueueRunForJob(job, 'im', binding.target_user_id, Date.now(), {
           imProvider: provider,
           imChatId: event.externalChatId,
-          promptOverride,
+          ...(wantsAppend ? { promptAppend: trimmedAppend, promptAppendHeader: 'IM 附加说明' } : {}),
         })
         dispatchedRunId = run.id
       } else if (binding.target_kind === 'web_workspace') {
@@ -620,28 +735,22 @@ export function createImDispatch(deps: ImDispatchDeps) {
         if (cmd?.kind === 'chatid') return handleChatIdCommand(event)
         return { ok: true, dispatched: false, reason: 'no_binding' }
       }
-      if (senderPerson === undefined || !isEligibleImMember(senderPerson)) {
-        await replyNotice(event, '无权触发任务', '请先在企业身份源完成同步或在工作台通过 /bind 绑定身份。')
-        return { ok: true, dispatched: false, reason: 'sender_unresolved' }
-      }
-      const allowedUsers = imStore.parseJsonStringArray(binding.allowed_user_ids_json)
-      const allowedDepts = imStore.parseJsonStringArray(binding.allowed_dept_ids_json)
-      const hasAllowlist = allowedUsers.length > 0 || allowedDepts.length > 0 || binding.external_user_id !== null
-      if (binding.target_kind === 'computer_node' || binding.target_kind === 'web_workspace') {
-        if (!hasAllowlist || !(await isUserAllowedInBinding(senderPerson, binding, event.sender.externalUserId))) {
-          await store.audit({
-            actorType: 'system',
-            action: 'im_gateway.rejected',
-            target: binding.id,
-            detail: { provider, accountId: event.accountId, reason: 'sender_not_allowed' },
-          }).catch(() => undefined)
-          await replyNotice(event, '无权触发任务', '您不在该群聊绑定的允许触发成员白名单内。')
-          return { ok: true, dispatched: false, reason: 'sender_not_allowed' }
+      const groupAuthz = await authorizeBindingSender(event, binding, senderPerson, 'gateway_group')
+      if (!groupAuthz.ok) {
+        if (groupAuthz.reason === 'sender_unresolved') {
+          await replyNotice(event, '无权触发任务', '请先在企业身份源完成同步或在工作台通过 /bind 绑定身份。')
+          return { ok: true, dispatched: false, reason: 'sender_unresolved' }
         }
-      } else if (hasAllowlist && !(await isUserAllowedInBinding(senderPerson, binding, event.sender.externalUserId))) {
-        await replyNotice(event, '无权触发任务', '您不在该群聊任务的允许触发成员白名单内。')
+        await store.audit({
+          actorType: 'system',
+          action: 'im_gateway.rejected',
+          target: binding.id,
+          detail: { provider, accountId: event.accountId, reason: 'sender_not_allowed' },
+        }).catch(() => undefined)
+        await replyNotice(event, '无权触发任务', '您不在该群聊绑定的允许触发成员白名单内。')
         return { ok: true, dispatched: false, reason: 'sender_not_allowed' }
       }
+      const verifiedSender = senderPerson as User
 
       if (binding.target_kind === 'service_job' && binding.target_job_id !== null) {
         const job = await automationStore.getJob(binding.target_job_id)
@@ -653,24 +762,31 @@ export function createImDispatch(deps: ImDispatchDeps) {
           return { ok: true, dispatched: false, reason: 'job_owner_inactive' }
         }
         const cleanedText = event.text.replace(/^(?:@[^\s]+\s+)+/u, '').trim()
-        const promptOverride = Number(binding.allow_prompt_override ?? 0) === 1 && cleanedText !== ''
-          ? `${job.prompt}\n\n[IM 群聊附加上下文]\n${cleanedText}`
-          : null
-        const run = await automationStore.enqueueRunForJob(job, 'im', senderPerson.id, Date.now(), {
+        const wantsAppend = Number(binding.allow_prompt_override ?? 0) === 1 && cleanedText !== ''
+        if (wantsAppend && cleanedText.length > MAX_IM_PROMPT_APPEND_CHARS) {
+          await replyNotice(
+            event,
+            '附加说明超过长度限制',
+            `群聊附加说明最多支持 ${String(MAX_IM_PROMPT_APPEND_CHARS)} 字符，请精简后重试。`,
+          )
+          return { ok: true, dispatched: false, reason: 'prompt_append_too_long' }
+        }
+        const run = await automationStore.enqueueRunForJob(job, 'im', verifiedSender.id, Date.now(), {
           imProvider: provider,
           imChatId: event.externalChatId,
           imAccountId: event.accountId,
           imThreadId: event.threadId,
-          promptOverride,
+          imReplyHandleJson: event.replyHandle !== undefined ? JSON.stringify(event.replyHandle) : null,
+          ...(wantsAppend ? { promptAppend: cleanedText, promptAppendHeader: 'IM 群聊附加上下文' } : {}),
         })
         await store.audit({
           actorType: 'user',
-          actorId: senderPerson.id,
+          actorId: verifiedSender.id,
           action: 'im_gateway.dispatched',
           target: binding.id,
           detail: { provider, accountId: event.accountId, externalChatId: event.externalChatId, targetKind: 'service_job', runId: run.id },
         }).catch(() => undefined)
-        await replyAck(event, `已触发企业定时任务「${job.name}」，完成后将回推结果。`)
+        await replyAck(event, `已触发企业定时任务「${job.name}」，完成后将回推结果。`, undefined, `run:${run.id}`)
         return { ok: true, dispatched: true, runId: run.id }
       }
 
@@ -689,7 +805,7 @@ export function createImDispatch(deps: ImDispatchDeps) {
         const cleanedText = event.text.replace(/^(?:@[^\s]+\s+)+/u, '').trim()
         const run = await automationStore.createMemberRun({
           userId: binding.target_user_id,
-          triggeredBy: senderPerson.id,
+          triggeredBy: verifiedSender.id,
           targetDeviceId: binding.target_device_id,
           prompt: cleanedText || event.text,
           triggerKind: 'im',
@@ -697,17 +813,23 @@ export function createImDispatch(deps: ImDispatchDeps) {
           imChatId: event.externalChatId,
           imAccountId: event.accountId,
           imThreadId: event.threadId,
+          imReplyHandleJson: event.replyHandle !== undefined ? JSON.stringify(event.replyHandle) : null,
         })
         await store.audit({
           actorType: 'user',
-          actorId: senderPerson.id,
+          actorId: verifiedSender.id,
           action: 'im_gateway.dispatched',
           target: binding.id,
           detail: { provider, accountId: event.accountId, externalChatId: event.externalChatId, targetKind: 'computer_node', runId: run.id },
         }).catch(() => undefined)
-        await replyAck(event, '任务已派发至受控电脑节点，完成后将回推结果。')
+        await replyAck(event, '任务已派发至受控电脑节点，完成后将回推结果。', undefined, `run:${run.id}`)
         return { ok: true, dispatched: true, runId: run.id }
       }
+      await replyNotice(
+        event,
+        '群聊绑定目标不受支持',
+        '长连接群聊仅支持绑定企业定时任务或电脑节点；个人云端工作区请通过与机器人私聊使用，并请管理员在控制台更新该群绑定。',
+      )
       return { ok: true, dispatched: false, reason: 'unsupported_group_target' }
     }
 
@@ -731,26 +853,34 @@ export function createImDispatch(deps: ImDispatchDeps) {
       return { ok: true, dispatched: false, reason: 'personal_dm_disabled' }
     }
 
+    const senderSubject = (resolvedSender?.matchedSubject ?? '').trim()
     const session = await imStore.getOrCreateChatSession({
       accountId: event.accountId,
       provider,
       externalChatId: event.externalChatId,
       threadId: event.threadId,
       userId: senderPerson.id,
+      ...(senderSubject !== '' ? { senderSubject } : {}),
       ...(event.replyHandle !== undefined ? { replyHandle: event.replyHandle } : {}),
     })
 
-    // Flush any pending WeChat waiting_context deliveries once context_token is refreshed.
+    // Flush any pending WeChat waiting_context deliveries before starting this turn so replayed results never stop the new turn's typing.
     if (event.replyHandle !== undefined) {
       const woken = await imStore.wakeWaitingContextForSession(session.id, event.replyHandle)
       if (woken > 0) {
-        void imOutbound.flushOnce(10).catch(() => undefined)
+        await imOutbound.flushSessionTextOnce(session.id, 10, 3_000).catch(() => undefined)
       }
     }
 
     // Handle built-in safe commands.
     if (cmd?.kind === 'new') {
       if (session.active_run_id !== null) {
+        const isPendingClaim = session.active_run_id.startsWith(PENDING_SESSION_CLAIM_PREFIX)
+          && Date.now() - Number(session.updated_at) < PENDING_CLAIM_TTL_MS
+        if (isPendingClaim) {
+          await replyNotice(event, '当前仍有任务执行中', '请先发送 /stop 中止当前任务，再发送 /new 开启新会话。', session.id)
+          return { ok: true, dispatched: false, reason: 'session_busy' }
+        }
         const activeRun = await automationStore.getRun(session.active_run_id)
         if (activeRun !== undefined && ACTIVE_RUN_STATUSES.has(activeRun.status)) {
           await replyNotice(event, '当前仍有任务执行中', '请先发送 /stop 中止当前任务，再发送 /new 开启新会话。', session.id)
@@ -789,12 +919,13 @@ export function createImDispatch(deps: ImDispatchDeps) {
       return { ok: true, dispatched: false, reason: 'stopped' }
     }
 
-    // Atomically check active slot or enqueue message into FIFO session queue.
+    // Atomically reserve active slot or enqueue message into FIFO session queue.
     const slot = await imStore.checkOrQueueSessionMessage({
       sessionId: session.id,
       activeStatuses: ACTIVE_RUN_STATUSES,
       messageId: event.messageId,
       prompt: event.text,
+      userId: senderPerson.id,
       ...(event.replyHandle !== undefined ? { replyHandle: event.replyHandle } : {}),
     })
     if (slot.kind === 'queue_full') {
@@ -802,67 +933,237 @@ export function createImDispatch(deps: ImDispatchDeps) {
       return { ok: true, dispatched: false, reason: 'queue_full' }
     }
     if (slot.kind === 'queued') {
-      await replyAck(event, `当前任务执行中，已加入排队（第 ${String(slot.position)} 位）。`, session.id)
+      await replyNotice(event, '已加入任务队列', `当前任务执行中，已加入排队（第 ${String(slot.position)} 位）。`, session.id)
       return { ok: true, dispatched: false, queued: true, queuePosition: slot.position }
     }
 
-    // Send immediate acknowledgement and dispatch into workspace.
-    await replyAck(event, '已收到指令，正在准备执行…', session.id)
-    const result = await dispatchWorkspaceRun({
-      person: senderPerson,
-      session: slot.session,
-      prompt: event.text,
-      provider,
-      accountId: event.accountId,
-      externalChatId: event.externalChatId,
-      threadId: event.threadId,
-      ...(event.replyHandle !== undefined ? { replyHandle: event.replyHandle } : {}),
-    })
+    let result: { runId: string | null; cancelledByStop?: boolean; resetNotice?: string; wakingWorkspace?: boolean }
+    try {
+      result = await dispatchWorkspaceRun({
+        person: senderPerson,
+        session: slot.session,
+        prompt: event.text,
+        provider,
+        accountId: event.accountId,
+        externalChatId: event.externalChatId,
+        threadId: event.threadId,
+        claimToken: slot.claimToken,
+        ...(event.replyHandle !== undefined ? { replyHandle: event.replyHandle } : {}),
+      })
+    } catch (dispatchErr) {
+      await imStore.releaseSessionClaim(session.id, slot.claimToken).catch(() => undefined)
+      throw dispatchErr
+    }
+    if (result.cancelledByStop === true) {
+      return { ok: true, dispatched: false, reason: 'stopped' }
+    }
     if (result.runId === null) {
+      await imStore.releaseSessionClaim(session.id, slot.claimToken).catch(() => undefined)
       await replyNotice(event, '云端工作区不可用', '当前账号未开通云端工作区或编排服务未启用。', session.id)
       return { ok: true, dispatched: false, reason: 'cloud_execution_disabled' }
     }
+    const streamKey = `run:${result.runId}`
+    await replyAck(
+      event,
+      result.wakingWorkspace
+        ? '已收到指令，正在唤醒云端工作区，就绪后将自动执行…'
+        : '已收到指令，正在准备执行…',
+      session.id,
+      streamKey,
+      ...(result.wakingWorkspace === true ? [{ notifyNonStreaming: true }] : []),
+    )
     if (result.resetNotice !== undefined) {
       await replyNotice(event, '会话已重置', result.resetNotice, session.id)
     }
     return { ok: true, dispatched: true, runId: result.runId }
   }
 
+  const MAX_QUEUE_DISPATCH_ATTEMPTS = 5
+
+  async function verifyQueuedSessionAuthorization(
+    session: ImChatSessionRow,
+    msgUserId: string | null | undefined,
+  ): Promise<{ ok: true; person: User } | { ok: false; reason: string; clearEntireSession: boolean }> {
+    if (msgUserId !== undefined && msgUserId !== null && msgUserId !== session.user_id) {
+      return { ok: false, reason: 'queue_user_mismatch', clearEntireSession: false }
+    }
+    const person = await store.user(session.user_id)
+    if (!isEligibleImMember(person)) {
+      return { ok: false, reason: 'member_ineligible', clearEntireSession: true }
+    }
+    const account = session.account_id !== '' ? await imStore.getAccountRow(session.account_id) : undefined
+    if (session.account_id !== '') {
+      if (account === undefined || account.revoked_at !== null || Number(account.enabled) !== 1) {
+        return { ok: false, reason: 'account_disabled', clearEntireSession: true }
+      }
+      if (account.scope === 'user' && account.owner_user_id !== person.id) {
+        return { ok: false, reason: 'account_owner_mismatch', clearEntireSession: true }
+      }
+    }
+    const imPolicy = await deps.resolveImPolicy(person)
+    if (account?.scope === 'user' && !imPolicy.personalWeixinEnabled) {
+      return { ok: false, reason: 'personal_weixin_disabled', clearEntireSession: true }
+    }
+    if (account?.scope !== 'user' && !imPolicy.personalDmEnabled) {
+      return { ok: false, reason: 'personal_dm_disabled', clearEntireSession: true }
+    }
+    if (account !== undefined && account.scope === 'tenant') {
+      const subject = session.sender_subject?.trim() ?? ''
+      if (subject !== '') {
+        const subjectCheck = await identityResolver.verifyTenantSenderSubject(session.provider, subject, person.id)
+        if (!subjectCheck.ok) {
+          return { ok: false, reason: subjectCheck.reason, clearEntireSession: true }
+        }
+      } else {
+        const stillLinked = await identityResolver.hasIdentityMatch(person.id, session.provider)
+        if (!stillLinked) {
+          return { ok: false, reason: 'identity_unlinked', clearEntireSession: true }
+        }
+      }
+    }
+    const wsPolicy = await deps.resolveWorkspacePolicy(person)
+    if (!wsPolicy.cloudExecutionEnabled) {
+      return { ok: false, reason: 'cloud_execution_disabled', clearEntireSession: true }
+    }
+    return { ok: true, person }
+  }
+
+  async function processClaimedQueueMessage(
+    initialSession: ImChatSessionRow,
+    initialClaimToken: string,
+    initialMsg: import('./store.ts').ImSessionQueueRow,
+  ): Promise<void> {
+    let session = initialSession
+    let claimToken = initialClaimToken
+    let msg: import('./store.ts').ImSessionQueueRow | undefined = initialMsg
+
+    for (let step = 0; step < 12 && msg !== undefined; step += 1) {
+      const authCheck = await verifyQueuedSessionAuthorization(session, msg.user_id)
+      if (!authCheck.ok) {
+        if (authCheck.clearEntireSession) {
+          await imStore.clearSessionQueue(session.id)
+          await imStore.releaseSessionClaim(session.id, claimToken).catch(() => undefined)
+          await store.audit({
+            actorType: 'system',
+            action: 'im_session_queue.cancelled',
+            target: session.id,
+            detail: { userId: session.user_id, reason: authCheck.reason },
+          }).catch(() => undefined)
+          return
+        }
+        await imStore.ackSessionQueueMessage(msg.id)
+        await imStore.releaseSessionClaim(session.id, claimToken).catch(() => undefined)
+        const nextClaim = await imStore.claimNextDueQueueForIdleSession(session.id, ACTIVE_RUN_STATUSES)
+        if (nextClaim === undefined) return
+        session = nextClaim.session
+        claimToken = nextClaim.claimToken
+        msg = nextClaim.nextMsg
+        continue
+      }
+
+      const replyHandle = parseReplyHandle(msg.reply_handle_json) ?? parseReplyHandle(session.reply_handle_json)
+      try {
+        const dispatched = await dispatchWorkspaceRun({
+          person: authCheck.person,
+          session,
+          prompt: msg.prompt,
+          provider: session.provider,
+          accountId: session.account_id,
+          externalChatId: session.external_chat_id,
+          threadId: session.thread_id,
+          claimToken,
+          ...(replyHandle !== undefined ? { replyHandle } : {}),
+        })
+        if (dispatched.cancelledByStop === true) {
+          await imStore.ackSessionQueueMessage(msg.id)
+          return
+        }
+        if (dispatched.runId === null) {
+          await imStore.clearSessionQueue(session.id)
+          await imStore.releaseSessionClaim(session.id, claimToken).catch(() => undefined)
+          await store.audit({
+            actorType: 'system',
+            action: 'im_session_queue.cancelled',
+            target: session.id,
+            detail: { userId: session.user_id, reason: 'workspace_unavailable' },
+          }).catch(() => undefined)
+          return
+        }
+        await imStore.ackSessionQueueMessage(msg.id)
+        return
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err)
+        await imStore.releaseSessionClaim(session.id, claimToken).catch(() => undefined)
+        const attempts = Number(msg.attempts ?? 1)
+        if (attempts < MAX_QUEUE_DISPATCH_ATTEMPTS) {
+          const backoffMs = Math.min(30_000, 2_000 * (2 ** Math.max(0, attempts - 1)))
+          await imStore.requeueSessionQueueMessage(msg.id, Date.now() + backoffMs, errMsg)
+          return
+        }
+        await imStore.ackSessionQueueMessage(msg.id)
+        await imOutbound.enqueueAndTryDeliver({
+          accountId: session.account_id,
+          provider: session.provider,
+          externalChatId: session.external_chat_id,
+          threadId: session.thread_id,
+          sessionId: session.id,
+          ...(replyHandle !== undefined ? { replyHandle } : {}),
+          envelope: {
+            kind: 'notice',
+            title: '排队指令派发失败',
+            body: '一条排队消息在多次重试后仍无法启动执行，请稍后重新发送。',
+          },
+        }).catch(() => undefined)
+        const nextClaim = await imStore.claimNextDueQueueForIdleSession(session.id, ACTIVE_RUN_STATUSES)
+        if (nextClaim === undefined) return
+        session = nextClaim.session
+        claimToken = nextClaim.claimToken
+        msg = nextClaim.nextMsg
+      }
+    }
+    if (msg !== undefined) {
+      await imStore.releaseSessionClaim(session.id, claimToken).catch(() => undefined)
+      await imStore.requeueSessionQueueMessage(msg.id, Date.now() + 1_000, 'queue_drain_step_limit').catch(() => undefined)
+    }
+  }
+
   /**
    * Called from `onRunTerminal` for non-`handed_off` terminal runs.
-   * Updates `im_chat_sessions` (`dsh_session_id` & clears `active_run_id`) and
-   * dequeues the next FIFO message from `im_session_queue`.
+   * Updates `im_chat_sessions` (`dsh_session_id` & `active_run_id`) and
+   * claims the next FIFO message from `im_session_queue` without dropping it prior to dispatch.
    */
   async function onSessionRunTerminal(run: TaskRunRow): Promise<void> {
     if (run.status === 'handed_off') return
     const sessionId = run.im_session_id
     if (sessionId === undefined || sessionId === null || sessionId === '') return
-    const completed = await imStore.completeSessionRunAndDequeue({
+    const completed = await imStore.completeSessionRunAndClaimNext({
       sessionId,
       runId: run.id,
       ...(run.status === 'succeeded' && run.dsh_session_id !== null && run.dsh_session_id !== ''
         ? { dshSessionId: run.dsh_session_id, deviceId: run.device_id }
         : {}),
     })
-    if (completed === undefined || completed.nextMsg === undefined) return
-    const person = await store.user(completed.session.user_id)
-    if (!isEligibleImMember(person)) return
-    const replyHandle = parseReplyHandle(completed.nextMsg.reply_handle_json) ?? parseReplyHandle(completed.session.reply_handle_json)
-    await dispatchWorkspaceRun({
-      person,
-      session: completed.session,
-      prompt: completed.nextMsg.prompt,
-      provider: completed.session.provider,
-      accountId: completed.session.account_id,
-      externalChatId: completed.session.external_chat_id,
-      threadId: completed.session.thread_id,
-      ...(replyHandle !== undefined ? { replyHandle } : {}),
-    }).catch(() => undefined)
+    if (completed === undefined || completed.nextMsg === undefined || completed.claimToken === undefined) return
+    await processClaimedQueueMessage(completed.session, completed.claimToken, completed.nextMsg)
+  }
+
+  /** Sweeps due/stale `im_session_queue` entries on idle sessions so transient dispatch errors self-heal. */
+  async function drainIdleSessionQueues(limit = 20, now = Date.now()): Promise<number> {
+    const sessionIds = await imStore.listSessionIdsWithDueQueue(limit, now)
+    let processed = 0
+    for (const sid of sessionIds) {
+      const claimed = await imStore.claimNextDueQueueForIdleSession(sid, ACTIVE_RUN_STATUSES, now)
+      if (claimed === undefined) continue
+      processed += 1
+      await processClaimedQueueMessage(claimed.session, claimed.claimToken, claimed.nextMsg)
+    }
+    return processed
   }
 
   return {
     handleInbound,
     onSessionRunTerminal,
+    drainIdleSessionQueues,
   }
 }
 

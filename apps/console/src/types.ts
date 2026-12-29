@@ -163,6 +163,12 @@ export interface ConsoleMe {
   gatewayUrl?: string
   gatewayCredential?: string
   publicUrl?: string
+  features?: {
+    orchestrator?: boolean
+    virtualDesktop?: boolean
+    browserPool?: boolean
+    imGateway?: boolean
+  }
   serverVersion?: string
   protocolVersion?: number
   customTlsCa?: boolean

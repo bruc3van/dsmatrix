@@ -104,6 +104,13 @@ function parseJsonObject(raw: string | null | undefined): Record<string, unknown
   return {}
 }
 
+export interface RedactTextFullResult {
+  readonly ok: boolean
+  readonly text: string
+  readonly truncated: boolean
+  readonly timedOut: boolean
+}
+
 const BUILTIN_APPROVAL_DLP = compileDlpEngine(BUILTIN_HIGH_CONFIDENCE_DLP_RULES)
 
 function redactStringWithEngines(
@@ -119,6 +126,36 @@ function redactStringWithEngines(
     if (second.matches.length > 0) current = second.redactedText
   }
   return current
+}
+
+function redactFullStringWithEngines(
+  text: string,
+  hmacKey: string,
+  tenantEngine?: CompiledDlpEngine,
+  options?: { readonly maxScanBytes?: number; readonly maxScanMs?: number },
+): RedactTextFullResult {
+  const scanOpts = {
+    hmacKey,
+    actionOverride: 'redact' as const,
+    ...(options?.maxScanBytes !== undefined ? { maxScanBytes: options.maxScanBytes } : {}),
+    ...(options?.maxScanMs !== undefined ? { maxScanMs: options.maxScanMs } : {}),
+  }
+  const first = BUILTIN_APPROVAL_DLP.scanText(text, scanOpts)
+  let current = first.matches.length > 0 ? first.redactedText : text
+  let truncated = first.truncated
+  let timedOut = first.timedOut
+  if (!truncated && !timedOut && tenantEngine !== undefined) {
+    const second = tenantEngine.scanText(current, scanOpts)
+    if (second.matches.length > 0) current = second.redactedText
+    truncated = truncated || second.truncated
+    timedOut = timedOut || second.timedOut
+  }
+  return {
+    ok: !truncated && !timedOut,
+    text: current,
+    truncated,
+    timedOut,
+  }
 }
 
 function redactPayloadValue(
@@ -197,6 +234,22 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
       ? await options.getTenantDlpEngine().catch(() => undefined)
       : undefined
     return redactStringWithEngines(text, derivedHmacKey, tenantEngine)
+  }
+
+  async function redactTextFull(
+    text: string,
+    scanOptions?: { readonly maxScanBytes?: number; readonly maxScanMs?: number },
+  ): Promise<RedactTextFullResult> {
+    let tenantEngine: CompiledDlpEngine | undefined
+    if (options.getTenantDlpEngine !== undefined) {
+      try {
+        tenantEngine = await options.getTenantDlpEngine()
+      } catch (err: unknown) {
+        console.warn('[approval-store] failed to load tenant DLP engine for redactTextFull:', err)
+        return { ok: false, text: '', truncated: false, timedOut: false }
+      }
+    }
+    return redactFullStringWithEngines(text, derivedHmacKey, tenantEngine, scanOptions)
   }
 
   async function recordScreenshotUpload(sha256: string, uploadedBy: string, runId?: string | null, now = Date.now()): Promise<void> {
@@ -931,6 +984,7 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
   return {
     notifyLocalWake,
     redactText,
+    redactTextFull,
     recordScreenshotUpload,
     getSubjectAccountKind,
     getApprovalRow,

@@ -16,20 +16,21 @@ import { randomBytes } from 'node:crypto'
 import { gzipSync } from 'node:zlib'
 import { assertSafeImEndpointUrl } from '../endpoint-guard.ts'
 import { formatApprovalShortCodeHints, formatMarkdownForProvider } from '../markdown.ts'
-import { adapterHttpRequest, connectAdapterWebSocket, type AdapterWebSocket } from '../transport.ts'
-import type {
-  AccountConnection,
-  ApprovalActionName,
-  CanonicalInboundEvent,
-  DeliveryOutcome,
-  DoctorIssue,
-  DoctorReport,
-  ImChannelCapabilities,
-  ImChannelDriver,
-  OutboundTarget,
-  ProvisionPollResult,
-  ProvisionSession,
-  SemanticOutboundEnvelope,
+import { adapterHttpRequest, buildMultipartFormData, connectAdapterWebSocket, type AdapterWebSocket } from '../transport.ts'
+import {
+  assertNever,
+  type AccountConnection,
+  type ApprovalActionName,
+  type CanonicalInboundEvent,
+  type DeliveryOutcome,
+  type DoctorIssue,
+  type DoctorReport,
+  type ImChannelCapabilities,
+  type ImChannelDriver,
+  type OutboundTarget,
+  type ProvisionPollResult,
+  type ProvisionSession,
+  type SemanticOutboundEnvelope,
 } from '../types.ts'
 
 export type FeishuPlatform = 'feishu' | 'lark'
@@ -70,10 +71,16 @@ const PONG_TIMEOUT_MS = 30_000
 const DEFAULT_REGISTRATION_EXPIRY_S = 600
 const DEFAULT_REGISTRATION_SOURCE = 'dsmatrix'
 
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+const MAX_INBOUND_REACTIONS = 512
+
 const FEISHU_CAPABILITIES: ImChannelCapabilities = {
   scopes: ['tenant'],
   provisionModes: ['reuse_identity', 'qr', 'credentials'],
   streamingMode: 'card_patch',
+  supportsTyping: false,
+  supportsAttachments: true,
+  maxAttachmentBytes: MAX_ATTACHMENT_BYTES,
   interactiveButtons: true,
   proactivePush: true,
   listGroups: true,
@@ -360,6 +367,7 @@ function actionLabel(action: ApprovalActionName): string {
     case 'resume': return '恢复执行'
     case 'cancel': return '取消'
     case 'answer': return '回答'
+    default: return assertNever(action)
   }
 }
 
@@ -453,7 +461,25 @@ function buildFeishuCard(envelope: SemanticOutboundEnvelope): Record<string, unk
         elements,
       }
     }
+    case 'attachment':
+      return {
+        config: { wide_screen_mode: true },
+        elements: [{ tag: 'markdown', content: envelope.caption ? `${envelope.caption}\n📎 ${envelope.fileName}` : `📎 ${envelope.fileName}` }],
+      }
+    default:
+      return assertNever(envelope)
   }
+}
+
+function resolveFeishuFileType(fileName: string): string {
+  const dot = fileName.lastIndexOf('.')
+  if (dot <= 0 || dot === fileName.length - 1) return 'stream'
+  const ext = fileName.slice(dot + 1).trim().toLowerCase()
+  if (ext === 'opus' || ext === 'mp4' || ext === 'pdf') return ext
+  if (ext === 'doc' || ext === 'docx') return 'doc'
+  if (ext === 'xls' || ext === 'xlsx') return 'xls'
+  if (ext === 'ppt' || ext === 'pptx') return 'ppt'
+  return 'stream'
 }
 
 interface ProvisionState {
@@ -817,6 +843,7 @@ export const feishuWsDriver: ImChannelDriver = {
     let authFailed = false
     let ws: AdapterWebSocket | undefined
     let activeAbort = new AbortController()
+    let establishTask: Promise<void> | undefined
     let pingTimer: ReturnType<typeof setTimeout> | undefined
     let pongTimer: ReturnType<typeof setTimeout> | undefined
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined
@@ -826,6 +853,7 @@ export const feishuWsDriver: ImChannelDriver = {
     let botOpenId: string | undefined
     let tokenCache: { token: string; expiresAt: number } | undefined
     const streamCardMessages = new Map<string, string>()
+    const inboundReactions = new Map<string, { state: 'pending' } | { state: 'cancelled' } | { state: 'added'; reactionId: string }>()
     const fragments = new Map<string, { parts: Map<number, Buffer>; sum: number; totalBytes: number; expiresAt: number }>()
 
     const clearHeartbeats = (): void => {
@@ -835,11 +863,11 @@ export const feishuWsDriver: ImChannelDriver = {
       pongTimer = undefined
     }
 
-    const getToken = async (forceRefresh = false): Promise<string> => {
+    const getToken = async (forceRefresh = false, reqSignal?: AbortSignal): Promise<string> => {
       if (!forceRefresh && tokenCache !== undefined && tokenCache.expiresAt > Date.now()) {
         return tokenCache.token
       }
-      tokenCache = await fetchTenantAccessToken(apiBase, appId, appSecret, activeAbort.signal)
+      tokenCache = await fetchTenantAccessToken(apiBase, appId, appSecret, reqSignal ?? activeAbort.signal)
       return tokenCache.token
     }
 
@@ -847,9 +875,11 @@ export const feishuWsDriver: ImChannelDriver = {
       method: string,
       path: string,
       body?: Record<string, unknown>,
+      extraSignal?: AbortSignal,
     ): Promise<Record<string, unknown>> => {
+      const reqSignal = extraSignal !== undefined ? AbortSignal.any([activeAbort.signal, extraSignal]) : activeAbort.signal
       const attempt = async (forceRefresh: boolean): Promise<Record<string, unknown>> => {
-        const token = await getToken(forceRefresh)
+        const token = await getToken(forceRefresh, reqSignal)
         const res = await adapterHttpRequest(`${apiBase}${path}`, {
           method,
           headers: {
@@ -858,12 +888,40 @@ export const feishuWsDriver: ImChannelDriver = {
           },
           ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
           timeoutMs: 12_000,
-          signal: activeAbort.signal,
+          signal: reqSignal,
         })
         return res.json()
       }
       const first = await attempt(false)
       if (isTokenExpiredCode(Number(first['code'] ?? 0))) {
+        return attempt(true)
+      }
+      return first
+    }
+
+    const callOpenApiMultipart = async (
+      path: string,
+      contentType: string,
+      body: Buffer,
+      extraSignal?: AbortSignal,
+    ): Promise<{ status: number; body: Record<string, unknown> }> => {
+      const reqSignal = extraSignal !== undefined ? AbortSignal.any([activeAbort.signal, extraSignal]) : activeAbort.signal
+      const attempt = async (forceRefresh: boolean): Promise<{ status: number; body: Record<string, unknown> }> => {
+        const token = await getToken(forceRefresh, reqSignal)
+        const res = await adapterHttpRequest(`${apiBase}${path}`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${token}`,
+            'content-type': contentType,
+          },
+          body,
+          timeoutMs: 30_000,
+          signal: reqSignal,
+        })
+        return { status: res.status, body: res.json() }
+      }
+      const first = await attempt(false)
+      if (isTokenExpiredCode(Number(first.body['code'] ?? 0))) {
         return attempt(true)
       }
       return first
@@ -1022,10 +1080,44 @@ export const feishuWsDriver: ImChannelDriver = {
         sendFrameAck(sock, frame, { code: 200 })
         return
       }
-      // Best-effort processing reaction; failures must not block message intake.
-      void callOpenApi('POST', `/open-apis/im/v1/messages/${encodeURIComponent(inbound.messageId)}/reactions`, {
-        reaction_type: { emoji_type: 'OnIt' },
-      }).catch(() => undefined)
+      if (inbound.chatType === 'p2p' || inbound.mentionedBot) {
+        while (inboundReactions.size >= MAX_INBOUND_REACTIONS) {
+          const oldest = inboundReactions.keys().next().value
+          if (oldest === undefined) break
+          inboundReactions.delete(oldest)
+        }
+        const pendingEntry: { state: 'pending' } = { state: 'pending' }
+        inboundReactions.set(inbound.messageId, pendingEntry)
+        // Best-effort processing reaction; state machine closes add/delete race when reply completes early.
+        void callOpenApi('POST', `/open-apis/im/v1/messages/${encodeURIComponent(inbound.messageId)}/reactions`, {
+          reaction_type: { emoji_type: 'OnIt' },
+        }).then((res) => {
+          const data = res['data'] !== null && typeof res['data'] === 'object' ? res['data'] as Record<string, unknown> : {}
+          const reactionId = typeof data['reaction_id'] === 'string' ? data['reaction_id'].trim() : ''
+          const current = inboundReactions.get(inbound.messageId)
+          if (Number(res['code'] ?? -1) !== 0 || reactionId === '') {
+            if (current === pendingEntry) inboundReactions.delete(inbound.messageId)
+            return
+          }
+          if (current !== undefined && current.state === 'cancelled') {
+            inboundReactions.delete(inbound.messageId)
+            if (!stopped) {
+              void callOpenApi(
+                'DELETE',
+                `/open-apis/im/v1/messages/${encodeURIComponent(inbound.messageId)}/reactions/${encodeURIComponent(reactionId)}`,
+              ).catch(() => undefined)
+            }
+            return
+          }
+          if (!stopped && inboundReactions.get(inbound.messageId) === pendingEntry) {
+            inboundReactions.set(inbound.messageId, { state: 'added', reactionId })
+          }
+        }).catch(() => {
+          if (inboundReactions.get(inbound.messageId) === pendingEntry) {
+            inboundReactions.delete(inbound.messageId)
+          }
+        })
+      }
       let accepted = false
       try {
         accepted = await handlers.onInbound(inbound).then(() => true)
@@ -1065,7 +1157,7 @@ export const feishuWsDriver: ImChannelDriver = {
       handlers.onStatus('disconnected', detail)
       reconnectTimer = setTimeout(() => {
         reconnectTimer = undefined
-        void establish()
+        void runEstablish()
       }, delay)
       reconnectTimer.unref?.()
     }
@@ -1151,51 +1243,47 @@ export const feishuWsDriver: ImChannelDriver = {
       }
     }
 
-    await establish()
+    const runEstablish = (): Promise<void> => {
+      const task = establish()
+      establishTask = task
+      void task.finally(() => {
+        if (establishTask === task) establishTask = undefined
+      })
+      return task
+    }
+
+    await runEstablish()
     if (ws === undefined && authFailed) {
       throw new Error('feishu_auth_failed')
     }
 
     return {
-      async deliver(target: OutboundTarget, envelope: SemanticOutboundEnvelope): Promise<DeliveryOutcome> {
+      async deliver(
+        target: OutboundTarget,
+        envelope: SemanticOutboundEnvelope,
+        signal?: AbortSignal,
+      ): Promise<DeliveryOutcome> {
         if (stopped) return { outcome: 'retryable', errorCode: 'connection_closed' }
         try {
-          const card = buildFeishuCard(envelope)
-          const cardContent = JSON.stringify(card)
-
-          // Attempt in-place PATCH when streaming progress carries a `streamKey`.
-          if (envelope.kind === 'progress' && envelope.streamKey !== undefined && envelope.streamKey !== '') {
-            const existingMsgId = streamCardMessages.get(envelope.streamKey)
-            if (existingMsgId !== undefined) {
-              const patchRes = await callOpenApi('PATCH', `/open-apis/im/v1/messages/${encodeURIComponent(existingMsgId)}`, {
-                content: cardContent,
-              })
-              if (Number(patchRes['code'] ?? -1) === 0) {
-                if (envelope.done) streamCardMessages.delete(envelope.streamKey)
-                return { outcome: 'sent', messageId: existingMsgId }
-              }
-              streamCardMessages.delete(envelope.streamKey)
-            }
-          }
-
-          const sendCard = async (payloadCard: Record<string, unknown>): Promise<DeliveryOutcome> => {
+          const sendMessage = async (msgType: string, contentJson: string, extraSignal?: AbortSignal): Promise<DeliveryOutcome> => {
             const replyMsgId = target.threadId !== '' && target.replyHandle?.kind === 'message_id'
               ? target.replyHandle.value.trim()
               : ''
             const res = replyMsgId !== ''
               ? await callOpenApi('POST', `/open-apis/im/v1/messages/${encodeURIComponent(replyMsgId)}/reply`, {
-                  msg_type: 'interactive',
-                  content: JSON.stringify(payloadCard),
+                  msg_type: msgType,
+                  content: contentJson,
                   reply_in_thread: true,
-                })
+                }, extraSignal)
               : await callOpenApi(
                   'POST',
                   `/open-apis/im/v1/messages?receive_id_type=${target.externalChatId.startsWith('ou_') ? 'open_id' : 'chat_id'}`,
                   {
                     receive_id: target.externalChatId,
-                    msg_type: 'interactive',
-                    content: JSON.stringify(payloadCard),
+                    msg_type: msgType,
+                    content: contentJson,
                   },
+                  extraSignal,
                 )
             const code = Number(res['code'] ?? -1)
             if (code === 0) {
@@ -1209,7 +1297,114 @@ export const feishuWsDriver: ImChannelDriver = {
             return { outcome: 'retryable', errorCode: `feishu_${String(code)}` }
           }
 
+          if (envelope.kind === 'attachment') {
+            if (typeof envelope.dataBase64 !== 'string' || envelope.dataBase64.trim() === '') {
+              return { outcome: 'permanent_error', errorCode: 'missing_attachment_data' }
+            }
+            const rawBuf = Buffer.from(envelope.dataBase64, 'base64')
+            if (rawBuf.byteLength === 0 || rawBuf.byteLength > MAX_ATTACHMENT_BYTES) {
+              return { outcome: 'permanent_error', errorCode: 'attachment_size_out_of_range' }
+            }
+            const deadlineSignal = signal !== undefined
+              ? AbortSignal.any([signal, AbortSignal.timeout(65_000)])
+              : AbortSignal.timeout(65_000)
+            const safeName = (envelope.fileName.split(/[\\/]/u).at(-1) ?? 'attachment').replace(/[\r\n\0]/gu, '').trim().slice(0, 180) || 'attachment'
+            if (envelope.mediaKind === 'image') {
+              const form = buildMultipartFormData(
+                [{ name: 'image_type', value: 'message' }],
+                [{ name: 'image', fileName: safeName, contentType: envelope.mimeType || 'image/png', data: rawBuf }],
+              )
+              const up = await callOpenApiMultipart('/open-apis/im/v1/images', form.contentType, form.body, deadlineSignal)
+              const upCode = Number(up.body['code'] ?? -1)
+              const upData = up.body['data'] !== null && typeof up.body['data'] === 'object' ? up.body['data'] as Record<string, unknown> : {}
+              const imageKey = typeof upData['image_key'] === 'string' ? upData['image_key'].trim() : ''
+              if (upCode !== 0 || imageKey === '') {
+                const retryable = up.status === 429 || up.status >= 500 || upCode === 99991400
+                return { outcome: retryable ? 'retryable' : 'permanent_error', errorCode: `feishu_img_${String(upCode)}` }
+              }
+              return sendMessage('image', JSON.stringify({ image_key: imageKey }), deadlineSignal)
+            }
+            const form = buildMultipartFormData(
+              [
+                { name: 'file_type', value: resolveFeishuFileType(safeName) },
+                { name: 'file_name', value: safeName },
+              ],
+              [{ name: 'file', fileName: safeName, contentType: envelope.mimeType || 'application/octet-stream', data: rawBuf }],
+            )
+            const up = await callOpenApiMultipart('/open-apis/im/v1/files', form.contentType, form.body, deadlineSignal)
+            const upCode = Number(up.body['code'] ?? -1)
+            const upData = up.body['data'] !== null && typeof up.body['data'] === 'object' ? up.body['data'] as Record<string, unknown> : {}
+            const fileKey = typeof upData['file_key'] === 'string' ? upData['file_key'].trim() : ''
+            if (upCode !== 0 || fileKey === '') {
+              const retryable = up.status === 429 || up.status >= 500 || upCode === 99991400
+              return { outcome: retryable ? 'retryable' : 'permanent_error', errorCode: `feishu_file_${String(upCode)}` }
+            }
+            return sendMessage('file', JSON.stringify({ file_key: fileKey }), deadlineSignal)
+          }
+
+          const card = buildFeishuCard(envelope)
+          const cardContent = JSON.stringify(card)
+          const clearInboundReaction = (): void => {
+            if (target.replyHandle?.kind !== 'message_id') return
+            const origMsgId = target.replyHandle.value.trim()
+            const entry = inboundReactions.get(origMsgId)
+            if (entry === undefined) return
+            if (entry.state === 'pending') {
+              inboundReactions.set(origMsgId, { state: 'cancelled' })
+              return
+            }
+            inboundReactions.delete(origMsgId)
+            if (entry.state === 'added') {
+              void callOpenApi(
+                'DELETE',
+                `/open-apis/im/v1/messages/${encodeURIComponent(origMsgId)}/reactions/${encodeURIComponent(entry.reactionId)}`,
+              ).catch(() => undefined)
+            }
+          }
+          const shouldClearReaction = envelope.kind === 'run_result'
+            || envelope.kind === 'notice'
+            || envelope.kind === 'approval'
+            || envelope.kind === 'takeover'
+
+          // Attempt in-place PATCH when streaming progress carries a `streamKey`.
+          if (envelope.kind === 'progress' && envelope.streamKey !== undefined && envelope.streamKey !== '') {
+            const existingMsgId = streamCardMessages.get(envelope.streamKey)
+            if (existingMsgId !== undefined) {
+              const patchRes = await callOpenApi('PATCH', `/open-apis/im/v1/messages/${encodeURIComponent(existingMsgId)}`, {
+                content: cardContent,
+              }, signal)
+              if (Number(patchRes['code'] ?? -1) === 0) {
+                if (envelope.done) streamCardMessages.delete(envelope.streamKey)
+                return { outcome: 'sent', messageId: existingMsgId }
+              }
+              streamCardMessages.delete(envelope.streamKey)
+            }
+          }
+
+          if (
+            envelope.kind === 'run_result'
+            && envelope.streamKey !== undefined
+            && envelope.streamKey !== ''
+            && Buffer.byteLength(envelope.body, 'utf8') <= FEISHU_CAPABILITIES.maxTextBytes
+          ) {
+            const existingMsgId = streamCardMessages.get(envelope.streamKey)
+            if (existingMsgId !== undefined) {
+              streamCardMessages.delete(envelope.streamKey)
+              const patchRes = await callOpenApi('PATCH', `/open-apis/im/v1/messages/${encodeURIComponent(existingMsgId)}`, {
+                content: cardContent,
+              }, signal)
+              if (Number(patchRes['code'] ?? -1) === 0) {
+                clearInboundReaction()
+                return { outcome: 'sent', messageId: existingMsgId }
+              }
+            }
+          }
+
+          const sendCard = (payloadCard: Record<string, unknown>): Promise<DeliveryOutcome> =>
+            sendMessage('interactive', JSON.stringify(payloadCard), signal)
+
           if (envelope.kind === 'run_result' && Buffer.byteLength(envelope.body, 'utf8') > FEISHU_CAPABILITIES.maxTextBytes) {
+            if (envelope.streamKey !== undefined) streamCardMessages.delete(envelope.streamKey)
             const chunks = formatMarkdownForProvider('feishu', envelope.body, FEISHU_CAPABILITIES.maxTextBytes)
             let lastOutcome: DeliveryOutcome = { outcome: 'sent' }
             for (let i = 0; i < chunks.length; i += 1) {
@@ -1221,24 +1416,29 @@ export const feishuWsDriver: ImChannelDriver = {
               }))
               if (lastOutcome.outcome !== 'sent') return lastOutcome
             }
+            clearInboundReaction()
             return lastOutcome
           }
 
           const outcome = await sendCard(card)
+          if (outcome.outcome === 'sent' && shouldClearReaction) {
+            clearInboundReaction()
+          }
+          const trackableStreamKey = (envelope.kind === 'progress' && !envelope.done) || envelope.kind === 'ack'
+            ? envelope.streamKey
+            : undefined
           if (
             outcome.outcome === 'sent'
             && outcome.messageId !== undefined
-            && envelope.kind === 'progress'
-            && envelope.streamKey !== undefined
-            && envelope.streamKey !== ''
-            && !envelope.done
+            && trackableStreamKey !== undefined
+            && trackableStreamKey !== ''
           ) {
             while (streamCardMessages.size >= MAX_STREAM_CARDS) {
               const oldest = streamCardMessages.keys().next().value
               if (oldest === undefined) break
               streamCardMessages.delete(oldest)
             }
-            streamCardMessages.set(envelope.streamKey, outcome.messageId)
+            streamCardMessages.set(trackableStreamKey, outcome.messageId)
           }
           return outcome
         } catch (err) {
@@ -1282,9 +1482,13 @@ export const feishuWsDriver: ImChannelDriver = {
         clearHeartbeats()
         fragments.clear()
         streamCardMessages.clear()
+        inboundReactions.clear()
         activeAbort.abort()
         ws?.close(1000, 'disconnect')
         ws = undefined
+        if (establishTask !== undefined) {
+          await establishTask.catch(() => undefined)
+        }
         handlers.onStatus('disconnected')
       },
     }

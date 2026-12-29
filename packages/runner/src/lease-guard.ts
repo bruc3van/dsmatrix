@@ -62,6 +62,7 @@ export function isTerminalLeaseError(err: unknown): boolean {
 export interface LeaseMonitorOptions {
   initialLeaseExpiresAt: number
   initialLeaseTtlMs?: number
+  leaseAcquiredMono?: number
   heartbeatIntervalMs: number
   sendHeartbeat: (signal: AbortSignal) => Promise<{ leaseExpiresAt: number; leaseTtlMs?: number; cancel: boolean }>
   onCancel: () => void
@@ -72,7 +73,67 @@ export interface LeaseMonitorOptions {
 
 export interface LeaseMonitorHandle {
   stop(): void
+  verifyNow(): Promise<boolean>
+  remainingMs(): number
   readonly leaseExpiresAt: number
+  readonly isLost: boolean
+  readonly isCancelled: boolean
+  readonly lostReason: string | undefined
+}
+
+export type CompletionDeliveryOutcome<T> =
+  | { readonly status: 'delivered'; readonly response: T }
+  | { readonly status: 'lease_lost'; readonly error: unknown }
+  | { readonly status: 'pending_confirmation'; readonly error: unknown }
+
+export async function submitCompletionWithRetry<T>(options: {
+  submit: (signal?: AbortSignal) => Promise<T>
+  getRemainingLeaseMs: () => number
+  isLeaseLost: () => boolean
+  maxAttempts?: number
+  initialDelayMs?: number
+  maxDelayMs?: number
+  signal?: AbortSignal
+}): Promise<CompletionDeliveryOutcome<T>> {
+  const maxAttempts = Math.max(1, Math.floor(options.maxAttempts ?? 6))
+  let delayMs = Math.max(50, Math.floor(options.initialDelayMs ?? 250))
+  const maxDelayMs = Math.max(delayMs, Math.floor(options.maxDelayMs ?? 4_000))
+  let lastError: unknown
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    if (options.isLeaseLost()) {
+      return { status: 'lease_lost', error: lastError ?? new Error('lease_lost') }
+    }
+    try {
+      const response = await options.submit(options.signal)
+      return { status: 'delivered', response }
+    } catch (err) {
+      lastError = err
+      if (isTerminalLeaseError(err)) {
+        return { status: 'lease_lost', error: err }
+      }
+      if (attempt + 1 >= maxAttempts || options.isLeaseLost() || options.signal?.aborted === true) {
+        break
+      }
+      const remaining = options.getRemainingLeaseMs()
+      if (remaining <= 200) break
+      const waitMs = Math.min(delayMs, maxDelayMs, Math.max(50, Math.floor(remaining - 100)))
+      delayMs = Math.min(maxDelayMs, delayMs * 2)
+      await new Promise<void>((resolveWait) => {
+        const timer = setTimeout(() => {
+          options.signal?.removeEventListener('abort', onAbort)
+          resolveWait()
+        }, waitMs)
+        const onAbort = (): void => {
+          clearTimeout(timer)
+          resolveWait()
+        }
+        options.signal?.addEventListener('abort', onAbort, { once: true })
+        timer.unref?.()
+      })
+    }
+  }
+  return { status: 'pending_confirmation', error: lastError }
 }
 
 export function createLeaseMonitor(options: LeaseMonitorOptions): LeaseMonitorHandle {
@@ -82,24 +143,32 @@ export function createLeaseMonitor(options: LeaseMonitorOptions): LeaseMonitorHa
   const hbAbort = new AbortController()
   let currentLeaseExpiresAt = options.initialLeaseExpiresAt
   let stopped = false
-  let inFlight = false
+  let lost = false
+  let cancelled = false
+  let lostReason: string | undefined
+  let inFlightPromise: Promise<boolean> | undefined
+  let hbTimer: ReturnType<typeof setInterval> | undefined
   let deadlineTimer: ReturnType<typeof setTimeout> | undefined
 
   const computeInitialDeadlineMono = (): number => {
+    const acquiredMono = options.leaseAcquiredMono ?? monoNow()
     if (typeof options.initialLeaseTtlMs === 'number' && Number.isFinite(options.initialLeaseTtlMs) && options.initialLeaseTtlMs > 0) {
-      return monoNow() + options.initialLeaseTtlMs
+      return acquiredMono + options.initialLeaseTtlMs
     }
     if (Number.isFinite(currentLeaseExpiresAt) && currentLeaseExpiresAt > 0) {
       return monoNow() + Math.max(0, currentLeaseExpiresAt - nowFn())
     }
     // Fail-closed: never run without a bounded lease deadline when server metadata is missing/invalid.
-    return monoNow() + DEFAULT_FALLBACK_LEASE_TTL_MS
+    return acquiredMono + DEFAULT_FALLBACK_LEASE_TTL_MS
   }
 
   let deadlineMono = computeInitialDeadlineMono()
 
   const clearTimers = (): void => {
-    clearInterval(hbTimer)
+    if (hbTimer !== undefined) {
+      clearInterval(hbTimer)
+      hbTimer = undefined
+    }
     if (deadlineTimer !== undefined) {
       clearTimeout(deadlineTimer)
       deadlineTimer = undefined
@@ -109,6 +178,8 @@ export function createLeaseMonitor(options: LeaseMonitorOptions): LeaseMonitorHa
   const triggerLeaseLost = (reason: string): void => {
     if (stopped) return
     stopped = true
+    lost = true
+    lostReason = reason
     hbAbort.abort()
     clearTimers()
     options.onLeaseLost(reason)
@@ -116,9 +187,7 @@ export function createLeaseMonitor(options: LeaseMonitorOptions): LeaseMonitorHa
 
   const triggerCancel = (): void => {
     if (stopped) return
-    stopped = true
-    hbAbort.abort()
-    clearTimers()
+    cancelled = true
     options.onCancel()
   }
 
@@ -135,55 +204,93 @@ export function createLeaseMonitor(options: LeaseMonitorOptions): LeaseMonitorHa
     deadlineTimer.unref?.()
   }
 
-  const tick = async (): Promise<void> => {
-    if (stopped || inFlight) return
+  const tick = async (): Promise<boolean> => {
+    if (stopped) return !lost
+    if (inFlightPromise !== undefined) return inFlightPromise
     if (monoNow() >= deadlineMono) {
       triggerLeaseLost('lease_expired')
-      return
+      return false
     }
-    inFlight = true
-    try {
-      const hb = await options.sendHeartbeat(hbAbort.signal)
-      if (stopped) return
-      let nextDeadlineMono = deadlineMono
-      if (typeof hb.leaseTtlMs === 'number' && Number.isFinite(hb.leaseTtlMs) && hb.leaseTtlMs > 0) {
-        nextDeadlineMono = Math.max(deadlineMono, monoNow() + hb.leaseTtlMs)
-      } else if (typeof hb.leaseExpiresAt === 'number' && Number.isFinite(hb.leaseExpiresAt) && hb.leaseExpiresAt > currentLeaseExpiresAt) {
-        nextDeadlineMono = Math.max(deadlineMono, monoNow() + Math.max(0, hb.leaseExpiresAt - nowFn()))
+    const runTick = (async (): Promise<boolean> => {
+      try {
+        const reqStartedMono = monoNow()
+        const hb = await options.sendHeartbeat(hbAbort.signal)
+        if (stopped) return !lost
+        let nextDeadlineMono = deadlineMono
+        if (typeof hb.leaseTtlMs === 'number' && Number.isFinite(hb.leaseTtlMs) && hb.leaseTtlMs > 0) {
+          nextDeadlineMono = Math.max(deadlineMono, reqStartedMono + hb.leaseTtlMs)
+        } else if (typeof hb.leaseExpiresAt === 'number' && Number.isFinite(hb.leaseExpiresAt) && hb.leaseExpiresAt > currentLeaseExpiresAt) {
+          nextDeadlineMono = Math.max(deadlineMono, reqStartedMono + Math.max(0, hb.leaseExpiresAt - nowFn()))
+        }
+        if (typeof hb.leaseExpiresAt === 'number' && Number.isFinite(hb.leaseExpiresAt) && hb.leaseExpiresAt > currentLeaseExpiresAt) {
+          currentLeaseExpiresAt = hb.leaseExpiresAt
+        }
+        if (nextDeadlineMono > deadlineMono) {
+          deadlineMono = nextDeadlineMono
+          armDeadlineTimer()
+        }
+        if (hb.cancel && !cancelled) {
+          triggerCancel()
+        }
+        return !lost
+      } catch (err) {
+        if (stopped) return !lost
+        if (isTerminalLeaseError(err)) {
+          const code = extractErrorCode(err)
+          const status = extractHttpStatus(err)
+          triggerLeaseLost(code ?? (status !== undefined ? `http_${String(status)}` : 'lease_lost'))
+          return false
+        }
+        if (monoNow() >= deadlineMono) {
+          triggerLeaseLost('lease_expired')
+          return false
+        }
+        return false
+      } finally {
+        inFlightPromise = undefined
       }
-      if (typeof hb.leaseExpiresAt === 'number' && Number.isFinite(hb.leaseExpiresAt) && hb.leaseExpiresAt > currentLeaseExpiresAt) {
-        currentLeaseExpiresAt = hb.leaseExpiresAt
-      }
-      if (nextDeadlineMono > deadlineMono) {
-        deadlineMono = nextDeadlineMono
-        armDeadlineTimer()
-      }
-      if (hb.cancel) {
-        triggerCancel()
-      }
-    } catch (err) {
-      if (stopped) return
-      if (isTerminalLeaseError(err)) {
-        const code = extractErrorCode(err)
-        const status = extractHttpStatus(err)
-        triggerLeaseLost(code ?? (status !== undefined ? `http_${String(status)}` : 'lease_lost'))
-        return
-      }
-      if (monoNow() >= deadlineMono) {
-        triggerLeaseLost('lease_expired')
-      }
-    } finally {
-      inFlight = false
-    }
+    })()
+    inFlightPromise = runTick
+    return runTick
   }
 
-  const hbTimer = setInterval(() => { void tick() }, intervalMs)
-  hbTimer.unref?.()
-  armDeadlineTimer()
+  if (monoNow() >= deadlineMono) {
+    lost = true
+    lostReason = 'lease_expired'
+    stopped = true
+    hbAbort.abort()
+    queueMicrotask(() => {
+      options.onLeaseLost('lease_expired')
+    })
+  } else {
+    hbTimer = setInterval(() => { void tick() }, intervalMs)
+    hbTimer.unref?.()
+    armDeadlineTimer()
+  }
 
   return {
     get leaseExpiresAt(): number {
       return currentLeaseExpiresAt
+    },
+    get isLost(): boolean {
+      return lost
+    },
+    get isCancelled(): boolean {
+      return cancelled
+    },
+    get lostReason(): string | undefined {
+      return lostReason
+    },
+    remainingMs(): number {
+      if (lost) return 0
+      return Math.max(0, deadlineMono - monoNow())
+    },
+    async verifyNow(): Promise<boolean> {
+      if (lost || monoNow() >= deadlineMono) {
+        triggerLeaseLost('lease_expired')
+        return false
+      }
+      return tick()
     },
     stop(): void {
       if (stopped) return

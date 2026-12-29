@@ -4,12 +4,13 @@
  */
 
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import vm from 'node:vm'
 import { checkLegacyWorkbench } from './lib/legacy-workbench.mjs'
+import { hasOnePxNeutralBorder, isHoverHoverMedia, scanJsxOpeningTags } from './lib/ui-guard-utils.mjs'
 import { build } from 'esbuild'
 import { logoToSafeImageUrl, validateSafeLogoSvg } from '@dsmatrix/protocol'
 
@@ -969,6 +970,20 @@ try {
     const openJson = JSON.stringify(openTree)
     assert.ok(openJson.includes('"role":"dialog"') && openJson.includes('"aria-modal":"true"'))
     assert.ok(openJson.includes('Leave Acme?') && openJson.includes('https://dsh.acme.example'))
+    const dialogProps = openTree.props.children.props
+    assert.ok(typeof dialogProps['aria-labelledby'] === 'string' && dialogProps['aria-labelledby'].length > 0, 'ConfirmModal must set unique aria-labelledby')
+    assert.ok(typeof dialogProps['aria-describedby'] === 'string' && dialogProps['aria-describedby'].length > 0, 'ConfirmModal must set aria-describedby when detail is non-empty')
+    assert.ok(openJson.includes(`"id":"${dialogProps['aria-describedby']}"`), 'ConfirmModal detail element must match aria-describedby')
+    const fakeBackdrop = {}
+    const fakeInner = {}
+    // Drag-out from inside dialog onto backdrop must NOT close modal.
+    openTree.props.onPointerDown({ target: fakeInner, currentTarget: fakeBackdrop })
+    openTree.props.onClick({ target: fakeBackdrop, currentTarget: fakeBackdrop })
+    assert.equal(modalCancelled, 0, 'ConfirmModal drag-out onto backdrop must not invoke onCancel')
+    // Direct pointerdown + click on backdrop invokes onCancel.
+    openTree.props.onPointerDown({ target: fakeBackdrop, currentTarget: fakeBackdrop })
+    openTree.props.onClick({ target: fakeBackdrop, currentTarget: fakeBackdrop })
+    assert.equal(modalCancelled, 1, 'ConfirmModal direct backdrop click must invoke onCancel')
     const collectButtons = (node, out = []) => {
       if (!node || typeof node !== 'object') return out
       if (Array.isArray(node)) { for (const child of node) collectButtons(child, out); return out }
@@ -983,7 +998,7 @@ try {
     buttons[0].props.ref.current = { focus: () => { modalFocusCount += 1 } }
     buttons[0].props.onClick()
     buttons[1].props.onClick()
-    assert.equal(modalCancelled, 1)
+    assert.equal(modalCancelled, 2)
     assert.equal(modalConfirmed, 1)
 
     // Verify radio-group filtering and Tab / Shift+Tab focus trap cycling.
@@ -1016,7 +1031,7 @@ try {
 
     // Verify Escape closes when busy=false, and both Escape & backdrop are ignored when busy=true.
     keyListeners.get('keydown')?.({ key: 'Escape' })
-    assert.equal(modalCancelled, 2, 'Escape invokes onCancel when not busy')
+    assert.equal(modalCancelled, 3, 'Escape invokes onCancel when not busy')
     for (const cleanup of globalThis.__modalCleanups.splice(0)) cleanup()
     assert.equal(restoredFocusCount, 1, 'ConfirmModal restores previous focus on close')
 
@@ -1040,8 +1055,9 @@ try {
     assert.equal(busyTabPrevented, true, 'Tab while busy=true with zero focusables must preventDefault')
     assert.equal(busyContainerFocused, 1, 'Tab while busy=true keeps focus inside modal container')
     keyListeners.get('keydown')?.({ key: 'Escape' })
-    busyTree.props.onClick()
-    assert.equal(modalCancelled, 2, 'Escape and backdrop click do nothing while busy=true')
+    busyTree.props.onPointerDown({ target: fakeBackdrop, currentTarget: fakeBackdrop })
+    busyTree.props.onClick({ target: fakeBackdrop, currentTarget: fakeBackdrop })
+    assert.equal(modalCancelled, 3, 'Escape and backdrop click do nothing while busy=true')
     for (const cleanup of globalThis.__modalCleanups.splice(0)) cleanup()
     const stylesSource = readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'styles.ts'), 'utf8')
     assert.match(
@@ -1767,6 +1783,32 @@ try {
   assert.equal(saveButtons.length, 1)
   assert.equal(saveButtons[0].props.disabled, true, 'KnowledgeSpaceModals Save button must be disabled before members are successfully loaded')
 
+  // Verify create-space modal uses accessible button[aria-expanded] instead of controlled <details>
+  globalThis.__kbStateIdx = 0
+  let createModalTree
+  try {
+    createModalTree = kbModalsMod.KnowledgeSpaceModals({
+      modal: { kind: 'create' },
+      spaces: [],
+      actions: selfServiceActions,
+      t: (k) => k,
+      onClose: () => {},
+      onOpenArchive: () => {},
+      onCreated: () => {},
+      onUpdated: () => {},
+      onArchived: () => {},
+      onMembersSaved: () => {},
+    })
+  } finally {
+    delete globalThis.__kbStateIdx
+  }
+  const advToggleBtns = findButtons(createModalTree).filter(btn => btn.props?.className === 'dsh_wb_kb_advancedSummary')
+  assert.equal(advToggleBtns.length, 1, 'create-space modal must render button-based advanced section toggle')
+  assert.equal(advToggleBtns[0].props['aria-expanded'], false, 'create-space advanced section starts collapsed')
+  const kbModalsSrc = readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'KnowledgeSpaceModals.tsx'), 'utf8')
+  assert.equal(/<details\b/u.test(kbModalsSrc), false, 'KnowledgeSpaceModals must not use controlled <details> toggle loop')
+  assert.ok(kbModalsSrc.includes("res.errorCode === 'kb_slug_exists'"), 'KnowledgeSpaceModals must inspect structured errorCode for slug collision')
+
   // Verify authError renders localized wb.kb.authError copy and docsError includes retry button
   globalThis.__kbStateIdx = 0
   globalThis.__kbStatePresets = { 3: 'wb.kb.connectionError' }
@@ -1789,6 +1831,166 @@ try {
   }
   assert.ok(errJson.includes('"wb.kb.authError"') && !errJson.includes('"HTTP 401"'), 'KnowledgeTab renders localized auth error copy instead of raw HTTP 401')
   assert.ok(errJson.includes('"wb.kb.retry"'), 'KnowledgeTab renders retry button alongside docsError')
+
+  // Verify KnowledgeTab renders sync error banner (lastError) and separate rename + move buttons, plus KnowledgeMoveModal tree/conflict logic
+  globalThis.__kbStateIdx = 0
+  globalThis.__kbStatePresets = {
+    1: [{
+      id: 'kbd_err_1', spaceId: 'kbs_err', slug: 'erp', relPath: 'PMC/pmc-state.json', name: 'pmc-state.json',
+      title: 'pmc-state.json', sizeBytes: 64, version: 1, mimeType: 'application/json',
+      sha256: 'c'.repeat(64), updatedAt: '2026-12-29T00:00:00Z', tags: [],
+    }],
+    4: 'PMC',
+    5: new Set(['', 'PMC']),
+  }
+  let syncErrKbJson = ''
+  try {
+    syncErrKbJson = JSON.stringify(renderDeep(kbTabMod.KnowledgeTab({
+      available: true,
+      syncing: false,
+      authError: null,
+      spaces: [{
+        id: 'kbs_err', slug: 'erp', name: 'ERP', permission: 'maintain', isManager: true,
+        syncPolicy: 'auto', subscribed: true, status: 'error', lastError: 'knowledge space parent path is not a directory',
+        fileCount: 1, totalBytes: 64, syncedFiles: 0, folders: ['PMC'],
+      }],
+      actions: { ...mainProps.knowledgeActions, moveDocument: async () => ({ ok: true }), renameFolder: async () => ({ ok: true }) },
+      t: (k, p) => (p && 'detail' in p ? `${k}:${p.detail}` : k),
+    })))
+  } finally {
+    delete globalThis.__kbStateIdx
+    delete globalThis.__kbStatePresets
+  }
+  assert.ok(syncErrKbJson.includes('wb.kb.syncErrorBanner:knowledge space parent path is not a directory'), 'KnowledgeTab must render space lastError banner when status=error')
+  assert.ok(syncErrKbJson.includes('"wb.kb.rename"') && syncErrKbJson.includes('"wb.kb.move"'), 'KnowledgeTab must expose separate rename and move actions for maintainable documents')
+
+  const kbMoveOut = join(tempDir, 'kb-move-modal.mjs')
+  await build({
+    entryPoints: [join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'KnowledgeMoveModal.tsx')],
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    jsx: 'automatic',
+    plugins: [{
+      name: 'stub-react-kb-move',
+      setup(pluginBuild) {
+        pluginBuild.onResolve({ filter: /^(?:react(?:-dom|\/jsx-runtime)?)$/ }, args => ({ path: args.path, namespace: 'stub-react-kb-move' }))
+        pluginBuild.onLoad({ filter: /.*/, namespace: 'stub-react-kb-move' }, args => ({
+          contents: args.path === 'react/jsx-runtime'
+            ? 'export const jsx = (type, props) => ({ type, props }); export const jsxs = (type, props) => ({ type, props }); export const Fragment = Symbol("Fragment");'
+            : args.path === 'react-dom'
+              ? 'export const createPortal = (node) => node;'
+              : 'export const useState = (v) => [typeof v === "function" ? v() : v, () => {}]; export const useEffect = () => {}; export const useMemo = (fn) => fn(); export const useRef = (v) => ({ current: v }); export const useCallback = (fn) => fn;',
+          loader: 'js',
+        }))
+      },
+    }],
+    outfile: kbMoveOut,
+    logLevel: 'silent',
+  })
+  const kbMoveMod = await import(pathToFileURL(kbMoveOut).href)
+  assert.equal(kbMoveMod.validateSingleSegmentName('pmc-state.json'), null)
+  assert.equal(kbMoveMod.validateSingleSegmentName('dir/pmc-state.json'), 'invalid')
+  assert.equal(kbMoveMod.validateSingleSegmentName('..'), 'invalid')
+  assert.equal(kbMoveMod.validateSingleSegmentName('   '), 'empty')
+  const spA = { id: 'sp_a', slug: 'a', name: 'Space A', permission: 'maintain', isManager: true, syncPolicy: 'auto', subscribed: true, status: 'synced', fileCount: 1, totalBytes: 10, syncedFiles: 1, folders: ['docs', 'empty'] }
+  const spB = { id: 'sp_b', slug: 'b', name: 'Space B', permission: 'maintain', maintainPrefixes: ['allowed'], syncPolicy: 'auto', subscribed: true, status: 'synced', fileCount: 0, totalBytes: 0, syncedFiles: 0, folders: ['allowed', 'readonly'] }
+  const docInA = { id: 'd1', spaceId: 'sp_a', slug: 'a', relPath: 'docs/report.md', name: 'report.md', title: 'report.md', sizeBytes: 10, version: 1, mimeType: 'text/markdown', sha256: 'a'.repeat(64), updatedAt: '2026-12-29T00:00:00Z', tags: [] }
+  assert.equal(kbMoveMod.evaluateMoveDestination({ target: { kind: 'doc', docId: 'd1', fromPath: 'docs/report.md', name: 'report.md' }, sourceSpaceId: 'sp_a', targetSpace: spA, targetFolder: 'docs', targetDocs: [docInA], targetFolders: ['docs'] }).reason, 'same_location')
+  assert.equal(kbMoveMod.evaluateMoveDestination({ target: { kind: 'folder', fromPath: 'docs', name: 'docs' }, sourceSpaceId: 'sp_a', targetSpace: spA, targetFolder: 'docs/sub', targetDocs: [docInA], targetFolders: ['docs/sub'] }).reason, 'self_subtree')
+  assert.equal(kbMoveMod.evaluateMoveDestination({ target: { kind: 'doc', docId: 'd1', fromPath: 'docs/report.md', name: 'report.md' }, sourceSpaceId: 'sp_a', targetSpace: spB, targetFolder: 'readonly', targetDocs: [], targetFolders: ['allowed', 'readonly'] }).reason, 'not_writable')
+  assert.equal(kbMoveMod.evaluateMoveDestination({ target: { kind: 'doc', docId: 'd1', fromPath: 'docs/empty', name: 'empty' }, sourceSpaceId: 'sp_a', targetSpace: spA, targetFolder: '', targetDocs: [docInA], targetFolders: ['empty'] }).reason, 'name_conflict')
+  const validCross = kbMoveMod.evaluateMoveDestination({ target: { kind: 'doc', docId: 'd1', fromPath: 'docs/report.md', name: 'report.md' }, sourceSpaceId: 'sp_a', targetSpace: spB, targetFolder: 'allowed', targetDocs: [], targetFolders: ['allowed'] })
+  assert.equal(validCross.canSubmit, true)
+  assert.equal(validCross.crossSpace, true)
+  assert.equal(validCross.destinationPath, 'allowed/report.md')
+  const moveModalJson = JSON.stringify(renderDeep(kbMoveMod.KnowledgeMoveModal({
+    target: { kind: 'doc', docId: 'd1', fromPath: 'docs/report.md', name: 'report.md' },
+    sourceSpace: spA,
+    sourceDocs: [docInA],
+    spaces: [spA, spB],
+    actions: mainProps.knowledgeActions,
+    t: (k) => k,
+    onClose: () => {},
+    onMoved: () => {},
+  })))
+  assert.ok(
+    moveModalJson.includes('dsh-wb-kb-move-title')
+      && moveModalJson.includes('"role":"tree"')
+      && moveModalJson.includes('"role":"combobox"')
+      && moveModalJson.includes('"aria-haspopup":"listbox"')
+      && moveModalJson.includes('Space A'),
+    'KnowledgeMoveModal renders dialog title, directory tree, and SelectMenu multi-space combobox',
+  )
+  const kbMoveSrc = readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'KnowledgeMoveModal.tsx'), 'utf8')
+  assert.equal(/\btitle=/.test(kbMoveSrc), false, 'KnowledgeMoveModal must not use native title attribute')
+  assert.equal(/<select\b/.test(kbMoveSrc), false, 'KnowledgeMoveModal must use SelectMenu instead of native <select>')
+
+  // Verify SelectMenu closed combobox & open listbox portal options + onChange callback.
+  const selectMenuOut = join(tempDir, 'select-menu.mjs')
+  await build({
+    entryPoints: [join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'SelectMenu.tsx')],
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    jsx: 'automatic',
+    plugins: [{
+      name: 'stub-react-select-menu',
+      setup(pluginBuild) {
+        pluginBuild.onResolve({ filter: /^(?:react(?:-dom|\/jsx-runtime)?)$/ }, args => ({ path: args.path, namespace: 'stub-react-select-menu' }))
+        pluginBuild.onLoad({ filter: /.*/, namespace: 'stub-react-select-menu' }, args => ({
+          contents: args.path === 'react/jsx-runtime'
+            ? 'export const jsx = (type, props) => ({ type, props }); export const jsxs = (type, props) => ({ type, props }); export const Fragment = Symbol("Fragment");'
+            : args.path === 'react-dom'
+              ? 'export const createPortal = (node) => node;'
+              : 'export const useState = (v) => { const idx = (globalThis.__selStateIdx ?? 0); globalThis.__selStateIdx = idx + 1; const init = (globalThis.__selStatePresets && idx in globalThis.__selStatePresets) ? globalThis.__selStatePresets[idx] : (typeof v === "function" ? v() : v); return [init, () => {}]; }; export const useEffect = () => {}; export const useMemo = (fn) => fn(); export const useRef = (v) => ({ current: v }); export const useCallback = (fn) => fn;',
+          loader: 'js',
+        }))
+      },
+    }],
+    outfile: selectMenuOut,
+    logLevel: 'silent',
+  })
+  const selectMenuMod = await import(pathToFileURL(selectMenuOut).href)
+  const prevDoc = globalThis.document
+  let chosenValue = null
+  try {
+    globalThis.document = { body: {} }
+    globalThis.__selStateIdx = 0
+    globalThis.__selStatePresets = { 0: true, 2: 1 }
+    const openTree = renderDeep(selectMenuMod.SelectMenu({
+      id: 'test-sel',
+      value: 'sp_a',
+      options: [
+        { value: 'sp_a', label: 'Space A' },
+        { value: 'sp_b', label: 'Space B' },
+      ],
+      onChange: (v) => { chosenValue = v },
+    }))
+    const openJson = JSON.stringify(openTree)
+    assert.ok(openJson.includes('"role":"combobox"') && openJson.includes('"role":"listbox"') && openJson.includes('"role":"option"') && openJson.includes('Space B'), 'SelectMenu renders combobox trigger and listbox options when open')
+    const findOptionButton = (node, label) => {
+      if (node === null || typeof node !== 'object') return null
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const hit = findOptionButton(item, label)
+          if (hit !== null) return hit
+        }
+        return null
+      }
+      if (node.props?.role === 'option' && JSON.stringify(node.props.children).includes(label)) return node
+      return findOptionButton(node.props?.children, label)
+    }
+    const optB = findOptionButton(openTree, 'Space B')
+    assert.ok(optB !== null && typeof optB.props?.onClick === 'function', 'SelectMenu option button exposes onClick handler')
+    optB.props.onClick()
+    assert.equal(chosenValue, 'sp_b', 'SelectMenu option click commits selected value')
+  } finally {
+    delete globalThis.__selStateIdx
+    delete globalThis.__selStatePresets
+    if (prevDoc === undefined) delete globalThis.document
+    else globalThis.document = prevDoc
+  }
 
   // Verify SkillsTab in server mode renders AI chat submit button and multi-mode submission tabs.
   mainProps.hooks.workbench.patch({ activeTab: 'skills', skillsLoaded: true, skills: [] })
@@ -2256,6 +2458,9 @@ try {
       globalThis: webWindow,
       document: fakeDocument,
       URL,
+      setTimeout,
+      clearTimeout,
+      AbortController,
     })
     const webExported = webLoadedModule.factory((id) => {
       if (id === 'react') {
@@ -2538,6 +2743,183 @@ try {
       await webWindow.fetch('api/session/create')
       assert.equal(redirects.length, 0, 'disposed fetch interceptor must not redirect when invoked through an outer wrapper')
       console.log('✓ webManaged /app/ fetch 401 auth-redirect interceptor, URL guard, and safe disposal verified')
+
+      // Verify webManaged /app/ 503 workspace-transition reload, connection drop status probe, cooldown guard, and post-reload session restoration.
+      const prevSessionStorage = webWindow.sessionStorage
+      try {
+        const storageMap = new Map()
+        webWindow.sessionStorage = {
+          getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+          setItem: (k, v) => { storageMap.set(k, String(v)) },
+          removeItem: (k) => { storageMap.delete(k) },
+        }
+        let reloadCount = 0
+        redirects.length = 0
+        webWindow.location = {
+          href: 'http://127.0.0.1:8080/app/ws_demo/?tab=1',
+          origin: 'http://127.0.0.1:8080',
+          pathname: '/app/ws_demo/',
+          search: '?tab=1',
+          assign: (url) => { redirects.push(url) },
+          reload: () => { reloadCount += 1 },
+        }
+
+        let currentConnState = 'connected'
+        const connListeners = new Set()
+        let sessionsById = {
+          sess_active_1: { id: 'sess_active_1', retainedBy: { mainView: 1 } },
+        }
+        const sessionsListeners = new Set()
+        const openedSessions = []
+        const makeManagedCtx = () => {
+          const cleanups = []
+          const ctx = {
+            effect: (fn) => {
+              const c = fn()
+              if (typeof c === 'function') cleanups.push(c)
+              return () => {}
+            },
+            inject: (deps, fn) => {
+              if (deps.includes('remote')) return () => {}
+              const child = {
+                effect: ctx.effect,
+                connection: {
+                  state: {
+                    getSnapshot: () => currentConnState,
+                    subscribe: (cb) => {
+                      connListeners.add(cb)
+                      return () => { connListeners.delete(cb) }
+                    },
+                  },
+                },
+                sessions: {
+                  list: {
+                    getSnapshot: () => ({ byId: sessionsById }),
+                    subscribe: (cb) => {
+                      sessionsListeners.add(cb)
+                      return () => { sessionsListeners.delete(cb) }
+                    },
+                  },
+                },
+                uiWorkspace: {
+                  openSession: (sid) => { openedSessions.push(sid) },
+                },
+              }
+              const c = fn(child)
+              if (typeof c === 'function') cleanups.push(c)
+              return () => {}
+            },
+          }
+          return { ctx, disposeAll: () => { for (const c of cleanups.splice(0)) c() } }
+        }
+
+        let statusProbePayload = { status: 'running', pendingWorkspaceKind: null, ready: true }
+        let statusProbeHttpStatus = 200
+        let appFetchResponse = new Response('{}', { status: 200 })
+        const probeUrls = []
+        const routedRawFetch = async (input) => {
+          const urlStr = typeof input === 'string' ? input : (input instanceof URL ? input.href : input.url)
+          if (urlStr === '/v1/web/workspaces/ws_demo/status') {
+            probeUrls.push(urlStr)
+            return new Response(JSON.stringify(statusProbePayload), {
+              status: statusProbeHttpStatus,
+              headers: { 'content-type': 'application/json' },
+            })
+          }
+          return appFetchResponse
+        }
+        webWindow.fetch = routedRawFetch
+
+        let harness = makeManagedCtx()
+        webExported.apply(harness.ctx)
+
+        // 503 without x-dsmatrix-workspace-status must NOT reload.
+        appFetchResponse = new Response('unavailable', { status: 503 })
+        await webWindow.fetch('api/session/list')
+        assert.equal(reloadCount, 0, 'plain 503 without x-dsmatrix-workspace-status must not reload')
+
+        // Cross-origin or non-/app/ 503 with x-dsmatrix-workspace-status must NOT reload.
+        appFetchResponse = new Response('{}', { status: 503, headers: { 'x-dsmatrix-workspace-status': 'escalating' } })
+        await webWindow.fetch('https://evil.example/app/ws_demo/api/session/list')
+        await webWindow.fetch('/v1/status')
+        assert.equal(reloadCount, 0, 'cross-origin or non-/app/ 503 must not reload')
+
+        // Same-origin /app/ 503 with x-dsmatrix-workspace-status: escalating reloads once and persists active session.
+        await webWindow.fetch('api/session/list')
+        await webWindow.fetch('api/session/list')
+        assert.equal(reloadCount, 1, 'same-origin /app/ 503 escalating must reload once (deduplicated)')
+        const storedRestore = JSON.parse(storageMap.get('dsmatrix:restore-session:ws_demo') ?? 'null')
+        assert.equal(storedRestore?.sessionId, 'sess_active_1', 'transition must persist active mainView sessionId for post-reload restore')
+        harness.disposeAll()
+
+        // Cooldown guard in sessionStorage suppresses an immediate repeated reload within 2s.
+        reloadCount = 0
+        harness = makeManagedCtx()
+        webExported.apply(harness.ctx)
+        appFetchResponse = new Response('{}', { status: 503, headers: { 'x-dsmatrix-workspace-status': 'starting' } })
+        await webWindow.fetch('api/session/list')
+        assert.equal(reloadCount, 0, 'cooldown guard must prevent immediate reload loop')
+        harness.disposeAll()
+
+        // Clearing cooldown allows starting 503 to reload once; also verify post-reload session restore opens saved session once listed.
+        storageMap.delete('dsmatrix:ws-transition-ts:ws_demo')
+        storageMap.set('dsmatrix:restore-session:ws_demo', JSON.stringify({ sessionId: 'sess_active_1', ts: Date.now() }))
+        sessionsById = {}
+        openedSessions.length = 0
+        harness = makeManagedCtx()
+        webExported.apply(harness.ctx)
+        assert.equal(storageMap.has('dsmatrix:restore-session:ws_demo'), false, 'restore-session key must be consumed on startup')
+        sessionsById = { sess_active_1: { id: 'sess_active_1', retainedBy: { mainView: 0 } } }
+        for (const cb of [...sessionsListeners]) cb()
+        assert.deepEqual(openedSessions, ['sess_active_1'], 'post-reload startup must restore saved session via uiWorkspace.openSession')
+        await webWindow.fetch('api/session/list')
+        assert.equal(reloadCount, 1, 'same-origin /app/ 503 starting must reload once after cooldown clears')
+        harness.disposeAll()
+
+        // Connection state drop: ready=true does NOT reload; pendingWorkspaceKind=virtual_desktop reloads once; 401 redirects to web-login.
+        storageMap.delete('dsmatrix:ws-transition-ts:ws_demo')
+        storageMap.delete('dsmatrix:restore-session:ws_demo')
+        reloadCount = 0
+        redirects.length = 0
+        probeUrls.length = 0
+        currentConnState = 'connected'
+        harness = makeManagedCtx()
+        webExported.apply(harness.ctx)
+
+        statusProbeHttpStatus = 200
+        statusProbePayload = { status: 'running', pendingWorkspaceKind: null, ready: true }
+        currentConnState = 'connecting'
+        for (const cb of [...connListeners]) cb()
+        await new Promise((ok) => setTimeout(ok, 20))
+        assert.equal(probeUrls.length, 1, 'connection drop must probe /v1/web/workspaces/:id/status')
+        assert.equal(reloadCount, 0, 'connection drop while workspace is ready=true must not reload')
+
+        currentConnState = 'connected'
+        for (const cb of [...connListeners]) cb()
+        statusProbePayload = { status: 'starting', pendingWorkspaceKind: 'virtual_desktop', ready: false }
+        currentConnState = 'disconnected'
+        for (const cb of [...connListeners]) cb()
+        await new Promise((ok) => setTimeout(ok, 20))
+        assert.equal(reloadCount, 1, 'connection drop during virtual_desktop escalation must reload into workspaceWakePage')
+        harness.disposeAll()
+
+        storageMap.delete('dsmatrix:ws-transition-ts:ws_demo')
+        reloadCount = 0
+        redirects.length = 0
+        currentConnState = 'connected'
+        harness = makeManagedCtx()
+        webExported.apply(harness.ctx)
+        statusProbeHttpStatus = 401
+        statusProbePayload = { error: 'unauthorized' }
+        currentConnState = 'connecting'
+        for (const cb of [...connListeners]) cb()
+        await new Promise((ok) => setTimeout(ok, 20))
+        assert.deepEqual(redirects, ['/v1/auth/web-login?returnTo=%2Fapp%2Fws_demo%2F%3Ftab%3D1'], '401 from status probe must redirect to web-login')
+        harness.disposeAll()
+        console.log('✓ webManaged /app/ 503 workspace-transition reload, connection drop probe, cooldown guard, and session restore verified')
+      } finally {
+        webWindow.sessionStorage = prevSessionStorage
+      }
     } finally {
       webWindow.location = prevWebLocation
       webWindow.fetch = prevWebFetch
@@ -2776,14 +3158,22 @@ try {
       await clientCtx.stop?.()
       await hostCtx.stop?.()
 
-      // Verify Phase 3 ExecutionApprovalsTab uses dsh_wb_toggle (never dsh_wb_switch), delegates VNC/artifact actions to bridge.connection, schedules section, and zh/en parity.
+      // Verify Phase 3 ExecutionApprovalsTab + LocalExecutionModeSection use segmented 3-mode local execution selector, mirror it in DesktopSettingsTab, delegate VNC/artifact actions to bridge.connection, keep schedules section, and maintain zh/en parity.
       const execTabSrc = readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'ExecutionApprovalsTab.tsx'), 'utf8')
+      const localModeSrc = readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'LocalExecutionModeSection.tsx'), 'utf8')
+      const desktopSettingsSrc = readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'DesktopSettingsTab.tsx'), 'utf8')
+      const kbMoveSrc = readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'KnowledgeMoveModal.tsx'), 'utf8')
+      const kbTabSrc = readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'KnowledgeTab.tsx'), 'utf8')
       const bridgeSrc = readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'bridge.ts'), 'utf8')
       assert.equal(execTabSrc.includes('dsh_wb_switch'), false, 'ExecutionApprovalsTab must not reference nonexistent dsh_wb_switch class')
       assert.equal(execTabSrc.includes('__on_demand_cloud_workspace__'), false, 'ExecutionApprovalsTab must not use legacy __on_demand_cloud_workspace__ sentinel')
       assert.ok(execTabSrc.includes('cloud-workspace:on-demand'), 'ExecutionApprovalsTab must use canonical cloud-workspace:on-demand sentinel')
       assert.ok(execTabSrc.includes('wb.exec.nodeOnDemandTitle'), 'ExecutionApprovalsTab must localize on-demand cloud workspace node title')
-      assert.ok(execTabSrc.includes('dsh_wb_toggle'), 'ExecutionApprovalsTab must use dsh_wb_toggle switch class')
+      assert.ok(execTabSrc.includes('LocalExecutionModeSection'), 'ExecutionApprovalsTab must embed LocalExecutionModeSection')
+      assert.ok(localModeSrc.includes('dsh_wb_seg') && localModeSrc.includes('emergencyStopShortcut'), 'LocalExecutionModeSection must provide 3-mode segmented selector and shortcut editing')
+      assert.ok(desktopSettingsSrc.includes('LocalExecutionModeSection'), 'DesktopSettingsTab must mirror LocalExecutionModeSection under general settings')
+      assert.equal(kbMoveSrc.includes('wb.kb.rootFolder'), false, 'KnowledgeMoveModal must not reference missing wb.kb.rootFolder key')
+      assert.equal(kbTabSrc.includes('wb.kb.rootFolder'), false, 'KnowledgeTab must not reference missing wb.kb.rootFolder key')
       assert.ok(execTabSrc.includes('openEnterpriseTakeoverVnc'), 'ExecutionApprovalsTab must delegate takeover VNC open to bridge.connection')
       assert.ok(execTabSrc.includes('downloadEnterpriseRunArtifact'), 'ExecutionApprovalsTab must delegate artifact download to bridge.connection')
       const confirmModalSrc = readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'ConfirmModal.tsx'), 'utf8')
@@ -2938,7 +3328,16 @@ try {
       assert.equal(handoffMod.isCloudHandoffButtonEnabled({ phase: 'plain', draft: 'Analyze report' }, true), false)
       assert.equal(handoffMod.hasLocalHandoffRisk({ draft: 'Pure cloud query', occurrences: [], attachmentIds: [] }), false)
       assert.equal(handoffMod.hasLocalHandoffRisk({ draft: '帮我整理本周业务汇总', occurrences: [], attachmentIds: [] }), false)
+      assert.equal(handoffMod.hasLocalHandoffRisk({ draft: '请 @张明 复核本周方案', occurrences: [], attachmentIds: [] }), false)
+      assert.equal(handoffMod.hasLocalHandoffRisk({ draft: 'Ask @alice about Q3 roadmap', occurrences: [], attachmentIds: [] }), false)
+      assert.equal(handoffMod.hasLocalHandoffRisk({ draft: 'Email alice@example.com or bob.smith+1@corp.co.uk', occurrences: [], attachmentIds: [] }), false)
+      assert.equal(handoffMod.hasLocalHandoffRisk({ draft: 'Upgrade @deepseek-ai/dsh and @types/node', occurrences: [], attachmentIds: [] }), false)
+      assert.equal(handoffMod.hasLocalHandoffRisk({ draft: '请 @alice.wang 和 @john.doe 确认', occurrences: [], attachmentIds: [] }), false)
+      assert.equal(handoffMod.hasLocalHandoffRisk({ draft: '分析 @report.pdf 中的关键指标', occurrences: [], attachmentIds: [] }), true)
       assert.equal(handoffMod.hasLocalHandoffRisk({ draft: 'Read @src/index.ts', occurrences: [], attachmentIds: [] }), true)
+      assert.equal(handoffMod.hasLocalHandoffRisk({ draft: '请检查@src/app.ts中的权限校验', occurrences: [], attachmentIds: [] }), true)
+      assert.equal(handoffMod.hasLocalHandoffRisk({ draft: '检查（@Makefile）和 `@Dockerfile` 配置', occurrences: [], attachmentIds: [] }), true)
+      assert.equal(handoffMod.hasLocalHandoffRisk({ draft: '排查 @.env 配置差异', occurrences: [], attachmentIds: [] }), true)
       assert.equal(handoffMod.hasLocalHandoffRisk({ draft: '读取 @文档/季度报告.docx 并总结', occurrences: [], attachmentIds: [] }), true)
       assert.equal(handoffMod.hasLocalHandoffRisk({ draft: 'Read @"C:\\My Docs\\report.pdf"', occurrences: [], attachmentIds: [] }), true)
       assert.equal(handoffMod.hasLocalHandoffRisk({ draft: 'Analyze', occurrences: [{ kind: 'file' }], attachmentIds: [] }), true)
@@ -2949,7 +3348,219 @@ try {
       assert.ok(zhHandoffKeys.includes('wb.handoff.errorTitle') && zhHandoffKeys.includes('wb.handoff.close'), 'handoff error modal translations populated')
       assert.deepEqual(zhHandoffKeys, enHandoffKeys, 'workspace tier & handoff zh/en keys must match 100%')
 
-      console.log('✓ Phase 2+3 workbench TypertRegistry + GatewayClient descriptor validation, execution tab, and live RPC round-trip verified')
+      // Issue 14: ExecutionApprovalsTab coalesces in-flight polls and schedules serial setTimeout instead of overlapping setInterval.
+      const execTabPollingSrc = readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'ExecutionApprovalsTab.tsx'), 'utf8')
+      assert.equal(/setInterval\s*\(/u.test(execTabPollingSrc), false, 'Issue 14: ExecutionApprovalsTab must not use overlapping setInterval polling')
+      assert.match(execTabPollingSrc, /inFlightRefreshRef/u, 'Issue 14: ExecutionApprovalsTab must coalesce overlapping refreshAll requests')
+      assert.match(execTabPollingSrc, /inFlightDetailRef/u, 'Issue 14: ExecutionApprovalsTab must coalesce overlapping loadRunDetail requests')
+
+      // Blind-review Issue 10: emergencyStopLatched alert banner & retry copy present in zh/en and ExecutionApprovalsTab.
+      assert.ok(typeof localeDictionaries.zh['wb.exec.emergencyStopLatchedWarn'] === 'string' && localeDictionaries.zh['wb.exec.emergencyStopLatchedWarn'].length > 0)
+      assert.ok(typeof localeDictionaries.en['wb.exec.emergencyStopLatchedWarn'] === 'string' && localeDictionaries.en['wb.exec.emergencyStopLatchedWarn'].length > 0)
+      assert.ok(typeof localeDictionaries.zh['wb.exec.emergencyStopRetryBtn'] === 'string' && localeDictionaries.zh['wb.exec.emergencyStopRetryBtn'].length > 0)
+      assert.ok(typeof localeDictionaries.en['wb.exec.emergencyStopRetryBtn'] === 'string' && localeDictionaries.en['wb.exec.emergencyStopRetryBtn'].length > 0)
+      assert.ok(execTabPollingSrc.includes('emergencyStopLatched') && execTabPollingSrc.includes('wb.exec.emergencyStopLatchedWarn'), 'Issue 10: ExecutionApprovalsTab must surface latched emergency-stop state')
+
+      // Workbench UI design-guide static compliance guard (docs/ui-design-guide.md)
+      {
+        const wbClientDir = join(APP_DIR, 'src', 'workbench-plugin', 'client')
+        const wbStylesRaw = readFileSync(join(wbClientDir, 'styles.ts'), 'utf8')
+        const cssMatch = /const CSS = `([\s\S]*?)`/u.exec(wbStylesRaw)
+        assert.ok(cssMatch !== null, 'workbench styles.ts must define CSS template literal')
+        const cleanCss = cssMatch[1].replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\r\n]/g, ' '))
+        const cssLines = cleanCss.split(/\r?\n/)
+        const colorViolations = []
+        const staticTokenViolations = []
+        const themeSelectorViolations = []
+        const weightViolations = []
+        const radiusViolations = []
+        const cornerViolations = []
+        const borderViolations = []
+        const hoverViolations = []
+        const hasViolations = []
+        const stack = []
+        let pending = ''
+        let pendingLine = 1
+        for (let idx = 0; idx < cssLines.length; idx += 1) {
+          const line = cssLines[idx]
+          const stripped = line.replace(/url\([^)]*\)/g, 'url(...)')
+          if (/(#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?|oklch)\()/i.test(stripped) || /:\s*(?:white|black)\b/i.test(stripped)) {
+            colorViolations.push(`L${idx + 1}: ${line.trim()}`)
+          }
+          if (/--dsw-static-/.test(stripped)) staticTokenViolations.push(`L${idx + 1}: ${line.trim()}`)
+          if (/\[data-(?:theme|ds-dark-theme)\b|prefers-color-scheme/.test(stripped)) themeSelectorViolations.push(`L${idx + 1}: ${line.trim()}`)
+          for (const m of stripped.matchAll(/font-weight:\s*(\d+|bold|bolder)/gi)) {
+            const val = m[1].toLowerCase()
+            if (val === 'bold' || val === 'bolder' || Number(val) > 500) weightViolations.push(`L${idx + 1}: ${line.trim()}`)
+          }
+          for (const m of stripped.matchAll(/border-radius:\s*([^;}]+)/gi)) {
+            const val = m[1].trim()
+            if (val === '0' || val === 'inherit') continue
+            if (!val.includes('var(--dsw-radius-') && !/(?:50%|100%|999px|9999px)/.test(val)) radiusViolations.push(`L${idx + 1}: ${line.trim()}`)
+          }
+          if (hasOnePxNeutralBorder(stripped)) {
+            borderViolations.push(`L${idx + 1}: ${line.trim()}`)
+          }
+          if (/:has\(/.test(stripped)) hasViolations.push(`L${idx + 1}: ${line.trim()}`)
+          for (let c = 0; c < stripped.length; c += 1) {
+            const ch = stripped[c]
+            if (ch === '{') {
+              const prelude = pending.trim()
+              const isAt = prelude.startsWith('@')
+              const isHover = isAt && isHoverHoverMedia(prelude)
+              if (!isAt && prelude.includes(':hover') && !stack.some((f) => f.isHover)) {
+                hoverViolations.push(`L${pendingLine}: ${prelude}`)
+              }
+              stack.push({ isAt, isHover, startLine: pendingLine, body: '' })
+              pending = ''
+            } else if (ch === '}') {
+              const frame = stack.pop()
+              if (frame && !frame.isAt) {
+                const body = frame.body + pending
+                if (/border-radius:\s*[^;}]*(?:50%|100%|999px|9999px)/.test(body) && !/corner-shape:\s*round/.test(body)) {
+                  cornerViolations.push(`L${frame.startLine}: missing corner-shape: round`)
+                }
+              }
+              pending = ''
+            } else if (ch === ';') {
+              if (stack.length > 0 && !stack[stack.length - 1].isAt) stack[stack.length - 1].body += pending + ';'
+              pending = ''
+            } else {
+              if (pending === '' && !/\s/.test(ch)) pendingLine = idx + 1
+              pending += ch
+            }
+          }
+          if (pending !== '') pending += '\n'
+        }
+        assert.deepEqual(colorViolations, [], 'workbench styles.ts must not hardcode literal colors:\n' + colorViolations.join('\n'))
+        assert.deepEqual(staticTokenViolations, [], 'workbench styles.ts must not reference --dsw-static-*:\n' + staticTokenViolations.join('\n'))
+        assert.deepEqual(themeSelectorViolations, [], 'workbench styles.ts must not contain theme selectors:\n' + themeSelectorViolations.join('\n'))
+        assert.deepEqual(weightViolations, [], 'workbench styles.ts must keep font-weight <= 500:\n' + weightViolations.join('\n'))
+        assert.deepEqual(radiusViolations, [], 'workbench styles.ts must use --dsw-radius-* tokens:\n' + radiusViolations.join('\n'))
+        assert.deepEqual(cornerViolations, [], 'workbench styles.ts circular/pill radii must pair with corner-shape: round:\n' + cornerViolations.join('\n'))
+        assert.deepEqual(borderViolations, [], 'workbench styles.ts neutral borders must use 0.5px:\n' + borderViolations.join('\n'))
+        assert.deepEqual(hoverViolations, [], 'workbench styles.ts :hover rules must be wrapped in @media (hover: hover):\n' + hoverViolations.join('\n'))
+        assert.deepEqual(hasViolations, [], 'workbench styles.ts must not use :has():\n' + hasViolations.join('\n'))
+
+        const collectTsx = (dir, prefix = '') => {
+          const out = []
+          for (const entry of readdirSync(dir, { withFileTypes: true })) {
+            const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+            const full = join(dir, entry.name)
+            if (entry.isDirectory()) out.push(...collectTsx(full, rel))
+            else if (entry.isFile() && entry.name.endsWith('.tsx')) out.push({ rel, full })
+          }
+          return out
+        }
+        const rawSelectViolations = []
+        const rawCheckRadioViolations = []
+        const nativeTitleViolations = []
+        for (const { rel, full } of collectTsx(wbClientDir)) {
+          const src = readFileSync(full, 'utf8')
+          if (/<select\b/.test(src)) rawSelectViolations.push(rel)
+          for (const tag of scanJsxOpeningTags(src)) {
+            if (tag.tagName === 'input' && /\btype\s*=\s*['"](?:checkbox|radio)['"]/.test(tag.attrsText)) {
+              if (!/\bclassName\s*=\s*['"][^'"]*(?:dsh_wb_kb_checkboxInput|dsh_wb_radioInput)/.test(tag.attrsText)) {
+                rawCheckRadioViolations.push(`${rel}:L${tag.line}: ${tag.raw.slice(0, 100)}`)
+              }
+            }
+            if (tag.tagName !== 'iframe' && /(?<![.\w-])title\s*=(?!=)/.test(tag.attrsText)) {
+              nativeTitleViolations.push(`${rel}:L${tag.line}: <${tag.tagName} title=...>`)
+            }
+          }
+        }
+        assert.deepEqual(rawSelectViolations, [], 'workbench TSX must use SelectMenu instead of native <select>:\n' + rawSelectViolations.join('\n'))
+        assert.deepEqual(rawCheckRadioViolations, [], 'workbench checkbox/radio inputs must use monochrome styled classes:\n' + rawCheckRadioViolations.join('\n'))
+        assert.deepEqual(nativeTitleViolations, [], 'workbench HTML elements must use Tooltip instead of native title:\n' + nativeTitleViolations.join('\n'))
+      }
+
+      console.log('✓ Phase 2+3 workbench TypertRegistry + GatewayClient descriptor validation, execution tab, UI design-guide static guard, and live RPC round-trip verified')
+
+      // Verify IM session grouping, escalation headline/turn-count preservation, source filters & zh/en locale parity.
+      {
+        const { groupMemberRunsForDisplay, resolveImGroupDisplayMeta } = await import('../src/workbench-plugin/client/shared/exec-format.ts')
+        const { zh, en } = await import('../src/workbench-plugin/client/locales.ts')
+        const zhKeys = Object.keys(zh).sort()
+        const enKeys = Object.keys(en).sort()
+        assert.deepEqual(zhKeys, enKeys, 'workbench zh and en locale dictionaries must remain 100% symmetric')
+        for (const reqKey of [
+          'wb.exec.sourceFilterAria',
+          'wb.exec.imEscalatedBadge',
+          'wb.exec.escalationResumeTag',
+          'wb.exec.imTurnCount',
+        ]) {
+          assert.ok(zh[reqKey] && en[reqKey], `missing bilingual locale key: ${reqKey}`)
+        }
+
+        const mixedRuns = [
+          {
+            id: 'run_esc_child',
+            prompt: 'The cloud workspace upgrade to the full virtual desktop is now COMPLETE...',
+            status: 'succeeded',
+            triggerKind: 'escalation_resume',
+            parentRunId: 'run_esc_parent',
+            imProvider: 'weixin',
+            imSessionId: 'ims_wx_esc',
+            dshSessionId: 'dsh_wx_esc',
+            artifacts: [],
+          },
+          {
+            id: 'run_esc_parent',
+            prompt: '打开 dsmatrix.app 截图预售页面',
+            status: 'handed_off',
+            handedOffToRunId: 'run_esc_child',
+            triggerKind: 'im',
+            imProvider: 'weixin',
+            imSessionId: 'ims_wx_esc',
+            dshSessionId: 'dsh_wx_esc',
+            artifacts: [{ id: 'art_p1', relPath: 'screenshots/shot.png', downloadUrl: '/v1/member/runs/run_esc_parent/artifacts/art_p1' }],
+          },
+          {
+            id: 'run_wx_t2',
+            prompt: '第二轮追问',
+            status: 'succeeded',
+            triggerKind: 'im',
+            imProvider: 'weixin',
+            imSessionId: 'ims_wx_chat',
+            dshSessionId: 'dsh_wx_chat',
+          },
+          {
+            id: 'run_regular',
+            prompt: '常规网页任务',
+            status: 'succeeded',
+            triggerKind: 'remote',
+          },
+          {
+            id: 'run_wx_t1',
+            prompt: '第一轮提问',
+            status: 'succeeded',
+            triggerKind: 'im',
+            imProvider: 'weixin',
+            imSessionId: 'ims_wx_chat',
+            dshSessionId: 'dsh_wx_chat',
+          },
+        ]
+
+        const allGrouped = groupMemberRunsForDisplay(mixedRuns, 'all')
+        assert.equal(allGrouped.length, 3, 'mixed runs must group into 1 escalated IM + 1 multi-turn IM + 1 regular task')
+        assert.equal(groupMemberRunsForDisplay(mixedRuns, 'tasks').length, 1)
+        assert.equal(groupMemberRunsForDisplay(mixedRuns, 'im').length, 2)
+
+        const escEntry = allGrouped.find((e) => e.imSessionId === 'ims_wx_esc')
+        assert.ok(escEntry && escEntry.runs.length === 2)
+        const escMeta = resolveImGroupDisplayMeta(escEntry.runs)
+        assert.equal(escMeta.headlineRun.id, 'run_esc_parent', 'P1 #16: escalated IM group headline must preserve user prompt instead of English system resume prompt')
+        assert.equal(escMeta.naturalTurnCount, 1, 'P1 #16: single user turn + escalation_resume must report naturalTurnCount=1')
+        assert.equal(escMeta.hasEscalationResume, true)
+        assert.equal(escMeta.artifactRun.id, 'run_esc_parent', 'P1 #17: artifactRun must fall back to parent run artifacts when latest turn has none')
+
+        const chatEntry = allGrouped.find((e) => e.imSessionId === 'ims_wx_chat')
+        assert.ok(chatEntry && chatEntry.runs.length === 2)
+        const chatMeta = resolveImGroupDisplayMeta(chatEntry.runs)
+        assert.equal(chatMeta.naturalTurnCount, 2)
+        assert.equal(chatMeta.headlineRun.id, 'run_wx_t2')
+        console.log('✓ Workbench IM session grouping, escalation headline/artifact fallback, source filters & locale parity verified')
+      }
     } finally {
       if (prevSock === undefined) delete process.env.DSH_PRO_CONTROL_BRIDGE_SOCKET
       else process.env.DSH_PRO_CONTROL_BRIDGE_SOCKET = prevSock

@@ -171,6 +171,22 @@ export function ChevronRightIcon({ size = 14 }: { size?: number }) {
   )
 }
 
+export function ChevronDownIcon({ size = 14, className }: { size?: number; className?: string }) {
+  return (
+    <svg width={size} height={size} className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="m6 9 6 6 6-6" />
+    </svg>
+  )
+}
+
+export function CheckIcon({ size = 14, className }: { size?: number; className?: string }) {
+  return (
+    <svg width={size} height={size} className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M5 12.5 10 17.5 19 7.5" />
+    </svg>
+  )
+}
+
 export function SafeSvgBox({ svg, size = 24 }: { svg: string; size?: number }) {
   const safeSrc = logoToSafeImageUrl(svg)
   if (safeSrc === null) return null

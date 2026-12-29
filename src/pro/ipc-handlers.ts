@@ -216,6 +216,7 @@ export interface ProIpcHandlerDeps {
   readonly syncLocalSecurityOverlay?: () => boolean
   readonly isLocalSecurityOverlayRestartRequired?: () => boolean
   readonly onEmergencyStop?: () => Promise<{ readonly ok: boolean; readonly cancelled: number; readonly error?: string }>
+  readonly onReenableRemoteDispatch?: () => Promise<{ readonly ok: boolean; readonly error?: string }>
   readonly syncEmergencyStopShortcut?: () => void
   readonly reapplyEnterpriseOverlay?: () => boolean
   readonly syncDeviceRunPoller?: () => void
@@ -920,10 +921,36 @@ export function registerProIpcHandlers(deps: ProIpcHandlerDeps): void {
       patch.emergencyStopShortcut = raw.emergencyStopShortcut.trim()
     }
     const prev = deps.loadSettings()
+    const targetAllowRemote = patch.allowRemoteDispatch !== undefined
+      ? patch.allowRemoteDispatch === true
+      : prev.allowRemoteDispatch === true
+    const targetComputerNodeMode = patch.computerNodeMode !== undefined
+      ? patch.computerNodeMode === true
+      : prev.computerNodeMode === true
+    const nodeModeChanged = (prev.allowRemoteDispatch === true) !== targetAllowRemote
+      || (prev.computerNodeMode === true) !== targetComputerNodeMode
+    if (
+      nodeModeChanged
+      && (targetAllowRemote || targetComputerNodeMode)
+      && deps.onReenableRemoteDispatch !== undefined
+    ) {
+      const recovery = await deps.onReenableRemoteDispatch()
+      if (!recovery.ok) {
+        deps.broadcastStatus()
+        return {
+          ok: false,
+          computerNodeMode: prev.computerNodeMode === true,
+          allowRemoteDispatch: prev.allowRemoteDispatch === true,
+          emergencyStopShortcut: prev.emergencyStopShortcut ?? DEFAULT_EMERGENCY_STOP_SHORTCUT,
+          restartRequired: false,
+          error: recovery.error ?? 'emergency_stop_latch_active',
+        }
+      }
+    }
     deps.patchSettings(patch)
     const next = deps.loadSettings()
     const deviceId = deps.enterprise.currentDeviceId()
-    if (deviceId !== undefined) {
+    if (deviceId !== undefined && nodeModeChanged) {
       try {
         await deps.enterprise.updateComputerNode(deviceId, {
           remoteDispatchEnabled: next.allowRemoteDispatch === true,

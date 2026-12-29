@@ -3,9 +3,9 @@ import { api, apiBinary, errorMessage, guardDownload, isAbortError, isApiError, 
 import { full, percent, shareBar } from './format.ts'
 import { renderMarkdown } from './markdown.ts'
 import {
-  absolute, badge, busy, button, callout, checkboxCard, confirmAction, copyButton, empty, field, h, icon, openDialog,
+  absolute, badge, busy, button, callout, checkboxCard, confirmAction, copyButton, deviceNavTabs, empty, field, h, icon, openDialog,
   pageHead, panel, saveBar, segmentedControl, select, setFieldError, settingRow, skeletonList, switchControl, table,
-  tabs, timeCell, toast, type Child,
+  timeCell, toast, type Child,
 } from './ui.ts'
 import type { ConsoleContext } from './types.ts'
 
@@ -1160,11 +1160,7 @@ export async function render(ctx: UpdatesPageContext): Promise<void> {
 
   ctx.render([{ label: t('设备与分发') }], [
     pageHead({ title: t('设备与分发') }),
-    tabs([
-      { id: 'devices', label: t('已接入设备'), href: '#/devices' },
-      { id: 'distribution', label: t('员工接入'), href: '#/distribution' },
-      { id: 'updates', label: t('客户端与运行时'), href: '#/updates' },
-    ], 'updates'),
+    deviceNavTabs('updates'),
     artifactSwitchHost,
     artifactBodyHost,
     saveBarHost,

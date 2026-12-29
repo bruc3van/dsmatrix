@@ -11,9 +11,21 @@ import http from 'node:http'
 import https from 'node:https'
 import net from 'node:net'
 import tls from 'node:tls'
+import { createSafeDnsLookup } from './endpoint-guard.ts'
 
 const MAX_HTTP_BODY_BYTES = 8 * 1024 * 1024
 const MAX_WS_FRAME_BYTES = 8 * 1024 * 1024
+
+function stripIpv6Brackets(hostname: string): string {
+  return hostname.replace(/^\[|\]$/gu, '')
+}
+
+function toBodyBuffer(body: string | Buffer | Uint8Array | undefined): Buffer | undefined {
+  if (body === undefined) return undefined
+  if (typeof body === 'string') return Buffer.from(body, 'utf8')
+  if (Buffer.isBuffer(body)) return body
+  return Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+}
 
 let cachedExtraCa: { path: string; pem: string } | undefined
 
@@ -62,8 +74,42 @@ export function resolveProxyForUrl(target: URL, env: NodeJS.ProcessEnv = process
   }
 }
 
-function openConnectTunnel(proxyUrl: URL, targetHost: string, targetPort: number, timeoutMs: number): Promise<net.Socket> {
+function isSignalAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true
+}
+
+function openConnectTunnel(
+  proxyUrl: URL,
+  targetHost: string,
+  targetPort: number,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<net.Socket> {
   return new Promise((resolveSock, rejectSock) => {
+    if (signal?.aborted === true) {
+      rejectSock(new Error('request_aborted'))
+      return
+    }
+    let settled = false
+    const cleanup = (): void => {
+      signal?.removeEventListener('abort', onAbort)
+    }
+    const finishResolve = (sock: net.Socket): void => {
+      if (settled) {
+        sock.destroy()
+        return
+      }
+      settled = true
+      cleanup()
+      resolveSock(sock)
+    }
+    const finishReject = (err: Error): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      rejectSock(err)
+    }
+
     const proxyPort = Number(proxyUrl.port) || (proxyUrl.protocol === 'https:' ? 443 : 80)
     const headers: Record<string, string> = {
       host: `${targetHost}:${String(targetPort)}`,
@@ -73,29 +119,46 @@ function openConnectTunnel(proxyUrl: URL, targetHost: string, targetPort: number
       headers['proxy-authorization'] = `Basic ${Buffer.from(creds, 'utf8').toString('base64')}`
     }
     const requester = proxyUrl.protocol === 'https:' ? https.request : http.request
+    const proxyCleanHost = stripIpv6Brackets(proxyUrl.hostname)
     const req = requester({
-      hostname: proxyUrl.hostname,
+      hostname: proxyCleanHost,
       port: proxyPort,
       method: 'CONNECT',
       path: `${targetHost}:${String(targetPort)}`,
       headers,
       timeout: timeoutMs,
+      ...(proxyUrl.protocol === 'https:' && net.isIP(proxyCleanHost) === 0 ? { servername: proxyCleanHost } : {}),
       ...(proxyUrl.protocol === 'https:' && loadExtraCaPem() !== undefined
         ? { ca: [...tls.rootCertificates, loadExtraCaPem() as string] }
         : {}),
     })
+    req.once('error', (err) => finishReject(err))
+    const onAbort = (): void => {
+      req.destroy(new Error('request_aborted'))
+      finishReject(new Error('request_aborted'))
+    }
+    if (isSignalAborted(signal)) {
+      req.destroy(new Error('request_aborted'))
+      finishReject(new Error('request_aborted'))
+      return
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
     req.once('connect', (res, socket) => {
+      if (settled || signal?.aborted === true) {
+        socket.destroy()
+        finishReject(new Error('request_aborted'))
+        return
+      }
       if ((res.statusCode ?? 0) >= 200 && (res.statusCode ?? 0) < 300) {
-        resolveSock(socket)
+        finishResolve(socket)
       } else {
         socket.destroy()
-        rejectSock(new Error(`proxy_connect_failed:${String(res.statusCode ?? 0)}`))
+        finishReject(new Error(`proxy_connect_failed:${String(res.statusCode ?? 0)}`))
       }
     })
     req.once('timeout', () => {
       req.destroy(new Error('proxy_connect_timeout'))
     })
-    req.once('error', rejectSock)
     req.end()
   })
 }
@@ -113,42 +176,60 @@ export async function adapterHttpRequest(
   options: {
     method?: string
     headers?: Record<string, string>
-    body?: string
+    body?: string | Buffer | Uint8Array
     timeoutMs?: number
     signal?: AbortSignal
   } = {},
 ): Promise<AdapterHttpResponse> {
+  if (options.signal?.aborted === true) {
+    throw new Error('request_aborted')
+  }
   const target = new URL(urlStr)
   const isHttps = target.protocol === 'https:'
   const port = Number(target.port) || (isHttps ? 443 : 80)
   const timeoutMs = options.timeoutMs ?? 15_000
   const proxyUrl = resolveProxyForUrl(target)
   const extraCa = isHttps ? loadExtraCaPem() : undefined
+  const cleanHost = stripIpv6Brackets(target.hostname)
 
   let tunnelSocket: net.Socket | undefined
   if (proxyUrl !== undefined && isHttps) {
-    tunnelSocket = await openConnectTunnel(proxyUrl, target.hostname, port, timeoutMs)
+    tunnelSocket = await openConnectTunnel(proxyUrl, target.hostname, port, timeoutMs, options.signal)
+    if (isSignalAborted(options.signal)) {
+      tunnelSocket.destroy()
+      throw new Error('request_aborted')
+    }
   }
 
   return new Promise((resolveRes, rejectRes) => {
     let settled = false
+    let totalTimer: ReturnType<typeof setTimeout> | undefined
     const finish = (err?: Error, res?: AdapterHttpResponse): void => {
       if (settled) return
       settled = true
+      if (totalTimer !== undefined) {
+        clearTimeout(totalTimer)
+        totalTimer = undefined
+      }
       options.signal?.removeEventListener('abort', onAbort)
-      if (err !== undefined) rejectRes(err)
-      else resolveRes(res as AdapterHttpResponse)
+      if (err !== undefined) {
+        tunnelSocket?.destroy()
+        rejectRes(err)
+      } else {
+        resolveRes(res as AdapterHttpResponse)
+      }
     }
 
     const reqHeaders: Record<string, string> = { ...(options.headers ?? {}) }
-    if (options.body !== undefined) {
-      reqHeaders['content-length'] = String(Buffer.byteLength(options.body, 'utf8'))
+    const bodyBuf = toBodyBuffer(options.body)
+    if (bodyBuf !== undefined) {
+      reqHeaders['content-length'] = String(bodyBuf.byteLength)
     }
     const useHttpProxy = proxyUrl !== undefined && !isHttps
     const requester = isHttps ? https.request : http.request
     const reqOpts: http.RequestOptions & https.RequestOptions = useHttpProxy
       ? {
-          hostname: proxyUrl.hostname,
+          hostname: stripIpv6Brackets(proxyUrl.hostname),
           port: Number(proxyUrl.port) || 80,
           method: options.method ?? 'GET',
           path: target.href,
@@ -167,7 +248,7 @@ export async function adapterHttpRequest(
           timeout: timeoutMs,
         }
       : {
-          hostname: target.hostname,
+          hostname: cleanHost,
           port,
           method: options.method ?? 'GET',
           path: target.pathname + target.search,
@@ -178,11 +259,14 @@ export async function adapterHttpRequest(
             ? {
                 createConnection: () => tls.connect({
                   socket: tunnelSocket as net.Socket,
-                  servername: target.hostname,
+                  ...(net.isIP(cleanHost) === 0 ? { servername: cleanHost } : {}),
                   ...(extraCa !== undefined ? { ca: [...tls.rootCertificates, extraCa] } : {}),
                 }),
               }
-            : {}),
+            : {
+                lookup: createSafeDnsLookup(target),
+                ...(isHttps && net.isIP(cleanHost) === 0 ? { servername: cleanHost } : {}),
+              }),
         }
 
     const req = requester(reqOpts, (res) => {
@@ -215,22 +299,91 @@ export async function adapterHttpRequest(
         })
       })
     })
+    req.once('error', (err) => finish(err))
+    req.once('timeout', () => {
+      req.destroy(new Error('request_timeout'))
+    })
     const onAbort = (): void => {
       req.destroy(new Error('request_aborted'))
     }
     if (options.signal?.aborted === true) {
+      req.destroy(new Error('request_aborted'))
       tunnelSocket?.destroy()
       finish(new Error('request_aborted'))
       return
     }
     options.signal?.addEventListener('abort', onAbort, { once: true })
-    req.once('timeout', () => {
+    // Enforce an overall request deadline to guard against slow trickle responses.
+    totalTimer = setTimeout(() => {
       req.destroy(new Error('request_timeout'))
-    })
-    req.once('error', (err) => finish(err))
-    if (options.body !== undefined) req.write(options.body, 'utf8')
+    }, timeoutMs)
+    totalTimer.unref?.()
+    if (bodyBuf !== undefined) req.write(bodyBuf)
     req.end()
   })
+}
+
+const SAFE_MIME_TYPE_RE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/iu
+
+function sanitizeHeaderParam(raw: string): string {
+  // Strip ASCII control characters, quotes, backslashes, and semicolons to prevent parameter injection.
+  let out = ''
+  for (const ch of raw) {
+    const code = ch.charCodeAt(0)
+    if (code <= 0x1f || code === 0x7f || ch === '"' || ch === '\\' || ch === ';') {
+      out += '_'
+    } else {
+      out += ch
+    }
+  }
+  return out.trim()
+}
+
+function sanitizeMultipartContentType(raw: string): string {
+  const firstPart = raw.split(';')[0] ?? ''
+  let primary = ''
+  for (const ch of firstPart) {
+    const code = ch.charCodeAt(0)
+    if (code > 0x1f && code !== 0x7f) primary += ch
+  }
+  const trimmed = primary.trim()
+  if (SAFE_MIME_TYPE_RE.test(trimmed)) return trimmed
+  return 'application/octet-stream'
+}
+
+export function buildMultipartFormData(
+  fields: ReadonlyArray<{ readonly name: string; readonly value: string }>,
+  files: ReadonlyArray<{ readonly name: string; readonly fileName: string; readonly contentType: string; readonly data: Buffer }>,
+): { readonly contentType: string; readonly body: Buffer } {
+  const boundary = `----dsmatrixIm${randomBytes(12).toString('hex')}`
+  const chunks: Buffer[] = []
+  for (const field of fields) {
+    const safeName = sanitizeHeaderParam(field.name)
+    chunks.push(
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="${safeName}"\r\n\r\n${field.value}\r\n`,
+        'utf8',
+      ),
+    )
+  }
+  for (const file of files) {
+    const safeName = sanitizeHeaderParam(file.name)
+    const safeFileName = sanitizeHeaderParam(file.fileName) || 'attachment'
+    const safeContentType = sanitizeMultipartContentType(file.contentType)
+    chunks.push(
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="${safeName}"; filename="${safeFileName}"\r\nContent-Type: ${safeContentType}\r\n\r\n`,
+        'utf8',
+      ),
+    )
+    chunks.push(file.data)
+    chunks.push(Buffer.from('\r\n', 'utf8'))
+  }
+  chunks.push(Buffer.from(`--${boundary}--\r\n`, 'utf8'))
+  return {
+    contentType: `multipart/form-data; boundary=${boundary}`,
+    body: Buffer.concat(chunks),
+  }
 }
 
 export interface AdapterWebSocket {
@@ -284,36 +437,124 @@ export async function connectAdapterWebSocket(
   },
   options: { timeoutMs?: number; headers?: Record<string, string>; signal?: AbortSignal } = {},
 ): Promise<AdapterWebSocket> {
+  if (options.signal?.aborted === true) {
+    throw new Error('ws_aborted')
+  }
   const target = new URL(urlStr)
   const isSecure = target.protocol === 'wss:'
   const port = Number(target.port) || (isSecure ? 443 : 80)
   const timeoutMs = options.timeoutMs ?? 15_000
   const proxyUrl = resolveProxyForUrl(target)
   const extraCa = isSecure ? loadExtraCaPem() : undefined
+  const cleanHost = stripIpv6Brackets(target.hostname)
 
   const baseSocket: net.Socket = proxyUrl !== undefined
-    ? await openConnectTunnel(proxyUrl, target.hostname, port, timeoutMs)
+    ? await openConnectTunnel(proxyUrl, target.hostname, port, timeoutMs, options.signal)
     : await new Promise<net.Socket>((resolveSock, rejectSock) => {
-        const sock = net.connect({ host: target.hostname, port })
+        if (options.signal?.aborted === true) {
+          rejectSock(new Error('ws_aborted'))
+          return
+        }
+        let settled = false
+        const sock = net.connect({
+          host: cleanHost,
+          port,
+          lookup: createSafeDnsLookup(target),
+        })
+        const cleanup = (): void => {
+          clearTimeout(timer)
+          options.signal?.removeEventListener('abort', onAbortConnect)
+        }
+        const onAbortConnect = (): void => {
+          if (settled) return
+          settled = true
+          cleanup()
+          sock.destroy(new Error('ws_aborted'))
+          rejectSock(new Error('ws_aborted'))
+        }
         const timer = setTimeout(() => {
+          if (settled) return
+          settled = true
+          cleanup()
           sock.destroy(new Error('ws_connect_timeout'))
+          rejectSock(new Error('ws_connect_timeout'))
         }, timeoutMs)
-        sock.once('connect', () => { clearTimeout(timer); resolveSock(sock) })
-        sock.once('error', (err) => { clearTimeout(timer); rejectSock(err) })
+        timer.unref?.()
+        sock.once('error', (err) => {
+          if (settled) return
+          settled = true
+          cleanup()
+          rejectSock(err)
+        })
+        sock.once('connect', () => {
+          if (settled) return
+          settled = true
+          cleanup()
+          if (options.signal?.aborted === true) {
+            sock.destroy(new Error('ws_aborted'))
+            rejectSock(new Error('ws_aborted'))
+            return
+          }
+          resolveSock(sock)
+        })
+        options.signal?.addEventListener('abort', onAbortConnect, { once: true })
       })
+
+  if (isSignalAborted(options.signal)) {
+    baseSocket.destroy()
+    throw new Error('ws_aborted')
+  }
 
   const socket: net.Socket = isSecure
     ? await new Promise<tls.TLSSocket>((resolveTls, rejectTls) => {
+        if (isSignalAborted(options.signal)) {
+          baseSocket.destroy()
+          rejectTls(new Error('ws_aborted'))
+          return
+        }
+        let settled = false
         const tlsSock = tls.connect({
           socket: baseSocket,
-          servername: target.hostname,
+          ...(net.isIP(cleanHost) === 0 ? { servername: cleanHost } : {}),
           ...(extraCa !== undefined ? { ca: [...tls.rootCertificates, extraCa] } : {}),
         })
+        const cleanup = (): void => {
+          clearTimeout(timer)
+          options.signal?.removeEventListener('abort', onAbortTls)
+        }
+        const onAbortTls = (): void => {
+          if (settled) return
+          settled = true
+          cleanup()
+          tlsSock.destroy(new Error('ws_aborted'))
+          rejectTls(new Error('ws_aborted'))
+        }
         const timer = setTimeout(() => {
+          if (settled) return
+          settled = true
+          cleanup()
           tlsSock.destroy(new Error('ws_tls_timeout'))
+          rejectTls(new Error('ws_tls_timeout'))
         }, timeoutMs)
-        tlsSock.once('secureConnect', () => { clearTimeout(timer); resolveTls(tlsSock) })
-        tlsSock.once('error', (err) => { clearTimeout(timer); rejectTls(err) })
+        timer.unref?.()
+        tlsSock.once('error', (err) => {
+          if (settled) return
+          settled = true
+          cleanup()
+          rejectTls(err)
+        })
+        tlsSock.once('secureConnect', () => {
+          if (settled) return
+          settled = true
+          cleanup()
+          if (options.signal?.aborted === true) {
+            tlsSock.destroy(new Error('ws_aborted'))
+            rejectTls(new Error('ws_aborted'))
+            return
+          }
+          resolveTls(tlsSock)
+        })
+        options.signal?.addEventListener('abort', onAbortTls, { once: true })
       })
     : baseSocket
 
@@ -498,7 +739,6 @@ export async function connectAdapterWebSocket(
         cleanupHandshake()
         handshakeDone = true
         resolveHandshake()
-        if (buffer.byteLength > 0) parseFrames()
       }
 
       socket.on('data', onData)
@@ -517,6 +757,15 @@ export async function connectAdapterWebSocket(
   } catch (err) {
     options.signal?.removeEventListener('abort', onAbort)
     throw err
+  }
+
+  // Defer coalesced post-101 frames past the caller's await continuation so the returned handle is assigned first.
+  if (!closed && buffer.byteLength > 0) {
+    queueMicrotask(() => {
+      queueMicrotask(() => {
+        if (!closed) parseFrames()
+      })
+    })
   }
 
   return {

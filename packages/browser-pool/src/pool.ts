@@ -59,7 +59,7 @@ export interface PoolNavigateInput {
   url: string
   waitUntil?: 'load' | 'domcontentloaded' | 'networkidle'
   timeoutMs?: number
-  egressPolicy?: NetworkEgressPolicy
+  egressPolicy?: NetworkEgressPolicy | null
   signal?: AbortSignal
 }
 
@@ -82,6 +82,7 @@ export interface PoolInteractInput {
   key?: string
   deltaY?: number
   timeoutMs?: number
+  egressPolicy?: NetworkEgressPolicy | null
   signal?: AbortSignal
 }
 
@@ -537,7 +538,7 @@ export async function createBrowserPoolManager(options: BrowserPoolOptions = {})
       const requestedId = input.sessionId?.trim() ?? ''
       const createdNew = requestedId === ''
       const session = createdNew
-        ? await createSession(input.egressPolicy, input.signal)
+        ? await createSession(input.egressPolicy ?? undefined, input.signal)
         : requireSession(requestedId)
       const onAbort = (): void => {
         if (createdNew) void destroySession(session.id)
@@ -550,7 +551,7 @@ export async function createBrowserPoolManager(options: BrowserPoolOptions = {})
             throw new BrowserPoolServiceError(499, 'request_aborted', 'Request aborted')
           }
           if (!createdNew && input.egressPolicy !== undefined) {
-            egressProxy.updateSessionPolicy(session.id, input.egressPolicy)
+            egressProxy.updateSessionPolicy(session.id, input.egressPolicy ?? undefined)
           }
           // Clear stale blocked events before this operation.
           egressProxy.takeBlockedEvents(session.id)
@@ -612,6 +613,9 @@ export async function createBrowserPoolManager(options: BrowserPoolOptions = {})
       return runSerialized(session, async () => {
         if (input.signal?.aborted) {
           throw new BrowserPoolServiceError(499, 'request_aborted', 'Request aborted')
+        }
+        if (input.egressPolicy !== undefined) {
+          egressProxy.updateSessionPolicy(session.id, input.egressPolicy ?? undefined)
         }
         egressProxy.takeBlockedEvents(session.id)
         const timeout = Math.max(1_000, Math.min(30_000, input.timeoutMs ?? 15_000))

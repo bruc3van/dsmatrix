@@ -27,6 +27,8 @@ export interface ReconcileAccountAssignment {
 export interface ReconcileResponse {
   readonly startAccounts: readonly ReconcileAccountAssignment[]
   readonly stopAccountIds: readonly string[]
+  readonly renewedAccountIds?: readonly string[]
+  readonly leaseTtlMs?: number
 }
 
 export interface AccountStatusReport {
@@ -57,7 +59,11 @@ interface RunningEntry {
   cursor: Record<string, string> | undefined
   stopped: boolean
   evictTimer: ReturnType<typeof setTimeout> | undefined
+  leaseDeadlineMono: number
+  leaseTimer: ReturnType<typeof setTimeout> | undefined
 }
+
+const DEFAULT_LOCAL_LEASE_TTL_MS = 60_000
 
 export class AccountReconciler {
   private readonly opts: AccountReconcilerOptions
@@ -65,10 +71,12 @@ export class AccountReconciler {
   private readonly callbackBase: string
   private readonly running = new Map<string, RunningEntry>()
   private readonly pendingStatus = new Map<string, AccountStatusReport>()
+  private readonly pendingStops = new Set<Promise<void>>()
   private reconcileTimer: ReturnType<typeof setInterval> | undefined
   private statusTimer: ReturnType<typeof setInterval> | undefined
   private wakeTimer: ReturnType<typeof setTimeout> | undefined
   private reconcileChain: Promise<void> = Promise.resolve()
+  private inFlightStatusFlush: Promise<void> | undefined
   private closed = false
 
   constructor(opts: AccountReconcilerOptions) {
@@ -87,9 +95,16 @@ export class AccountReconciler {
     }, reconcileMs)
     this.reconcileTimer.unref?.()
     this.statusTimer = setInterval(() => {
-      if (!this.closed) void this.flushStatuses()
+      if (!this.closed) void this.flushStatuses().catch(() => undefined)
     }, statusMs)
     this.statusTimer.unref?.()
+  }
+
+  private trackStop(task: Promise<void>): void {
+    this.pendingStops.add(task)
+    void task.finally(() => {
+      this.pendingStops.delete(task)
+    })
   }
 
   wake(): void {
@@ -119,7 +134,36 @@ export class AccountReconciler {
 
   hasHealthyConnection(accountId: string): boolean {
     const entry = this.running.get(accountId)
-    return entry !== undefined && !entry.stopped && entry.conn !== undefined && entry.status === 'connected'
+    return entry !== undefined
+      && !entry.stopped
+      && entry.conn !== undefined
+      && entry.status === 'connected'
+      && performance.now() < entry.leaseDeadlineMono
+  }
+
+  private scheduleLeaseExpiryCheck(entry: RunningEntry): void {
+    if (entry.leaseTimer !== undefined) {
+      clearTimeout(entry.leaseTimer)
+      entry.leaseTimer = undefined
+    }
+    const delayMs = Math.max(1, Math.ceil(entry.leaseDeadlineMono - performance.now()) + 5)
+    entry.leaseTimer = setTimeout(() => {
+      entry.leaseTimer = undefined
+      if (entry.stopped || this.closed) return
+      if (this.running.get(entry.accountId) !== entry) return
+      if (performance.now() < entry.leaseDeadlineMono) {
+        this.scheduleLeaseExpiryCheck(entry)
+        return
+      }
+      this.trackStop(this.stopAccount(entry.accountId, entry))
+    }, delayMs)
+    entry.leaseTimer.unref?.()
+  }
+
+  private armLeaseTimer(entry: RunningEntry, ttlMs: number, anchorMono = performance.now()): void {
+    const effectiveTtl = Math.max(500, ttlMs)
+    entry.leaseDeadlineMono = anchorMono + effectiveTtl
+    this.scheduleLeaseExpiryCheck(entry)
   }
 
   accountStatuses(): Array<{ accountId: string; provider: string; revision: number; status: string; lastError: string | null }> {
@@ -142,7 +186,7 @@ export class AccountReconciler {
     })
   }
 
-  async flushStatuses(): Promise<void> {
+  private async flushStatusesOnce(): Promise<void> {
     if (this.pendingStatus.size === 0) return
     const reports = [...this.pendingStatus.values()]
     this.pendingStatus.clear()
@@ -169,8 +213,23 @@ export class AccountReconciler {
     }
   }
 
-  private async postInbound(event: CanonicalInboundEvent): Promise<void> {
+  async flushStatuses(): Promise<void> {
+    if (this.inFlightStatusFlush !== undefined) {
+      await this.inFlightStatusFlush
+    }
+    if (this.pendingStatus.size === 0) return
+    const run = this.flushStatusesOnce()
+    this.inFlightStatusFlush = run
+    try {
+      await run
+    } finally {
+      if (this.inFlightStatusFlush === run) this.inFlightStatusFlush = undefined
+    }
+  }
+
+  private async postInbound(event: CanonicalInboundEvent, entry: RunningEntry): Promise<void> {
     let lastError: Error | undefined
+    const body = JSON.stringify({ ...event, instanceId: this.opts.instanceId })
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
         const res = await this.fetchImpl(`${this.callbackBase}/internal/im/inbound`, {
@@ -179,10 +238,27 @@ export class AccountReconciler {
             authorization: `Bearer ${this.opts.token}`,
             'content-type': 'application/json',
           },
-          body: JSON.stringify(event),
+          body,
           signal: AbortSignal.timeout(15_000),
         })
         if (res.ok) return
+        if (res.status === 409) {
+          let errCode = ''
+          let parsed409: unknown
+          try {
+            parsed409 = await res.json()
+          } catch (_bad409Json) {
+            // Non-JSON 409 body does not indicate im_lease_lost.
+          }
+          if (parsed409 !== null && typeof parsed409 === 'object') {
+            const rawCode = (parsed409 as { error?: unknown }).error
+            if (typeof rawCode === 'string') errCode = rawCode
+          }
+          if (errCode === 'im_lease_lost' && event.accountId !== '') {
+            this.trackStop(this.stopAccount(event.accountId, entry))
+          }
+          throw new Error(errCode !== '' ? `inbound_http_409:${errCode}` : 'inbound_http_409')
+        }
         if (res.status >= 400 && res.status < 500 && res.status !== 429) {
           throw new Error(`inbound_http_${String(res.status)}`)
         }
@@ -200,13 +276,18 @@ export class AccountReconciler {
     throw lastError ?? new Error('inbound_delivery_failed')
   }
 
-  private async stopAccount(accountId: string): Promise<void> {
+  private async stopAccount(accountId: string, expectedEntry?: RunningEntry): Promise<void> {
     const existing = this.running.get(accountId)
     if (existing === undefined) return
+    if (expectedEntry !== undefined && existing !== expectedEntry) return
     existing.stopped = true
     if (existing.evictTimer !== undefined) {
       clearTimeout(existing.evictTimer)
       existing.evictTimer = undefined
+    }
+    if (existing.leaseTimer !== undefined) {
+      clearTimeout(existing.leaseTimer)
+      existing.leaseTimer = undefined
     }
     this.running.delete(accountId)
     const conn = existing.conn
@@ -216,7 +297,11 @@ export class AccountReconciler {
     }
   }
 
-  private async startAccount(spec: ReconcileAccountAssignment): Promise<void> {
+  private async startAccount(
+    spec: ReconcileAccountAssignment,
+    leaseTtlMs: number,
+    anchorMono = performance.now(),
+  ): Promise<void> {
     const driver = getImChannelDriver(spec.provider)
     if (driver === undefined) {
       this.queueStatus(spec.accountId, { status: 'error', lastError: `unsupported_provider:${spec.provider}` })
@@ -232,8 +317,11 @@ export class AccountReconciler {
       cursor: spec.cursor,
       stopped: false,
       evictTimer: undefined,
+      leaseDeadlineMono: anchorMono + Math.max(500, leaseTtlMs),
+      leaseTimer: undefined,
     }
     this.running.set(spec.accountId, entry)
+    this.armLeaseTimer(entry, leaseTtlMs, anchorMono)
     this.queueStatus(spec.accountId, { status: 'connecting', lastError: null })
     try {
       const conn = await driver.connect(
@@ -245,11 +333,17 @@ export class AccountReconciler {
         },
         {
           onInbound: async (event) => {
-            if (entry.stopped || this.closed) return
-            await this.postInbound(event)
+            const leaseExpired = performance.now() >= entry.leaseDeadlineMono
+            if (entry.stopped || this.closed || leaseExpired) {
+              if (leaseExpired && !entry.stopped) {
+                this.trackStop(this.stopAccount(spec.accountId, entry))
+              }
+              throw new Error('im_account_lease_expired_or_stopped')
+            }
+            await this.postInbound(event, entry)
           },
           onCursor: (cursor) => {
-            if (entry.stopped || this.closed) return
+            if (entry.stopped || this.closed || performance.now() >= entry.leaseDeadlineMono) return
             entry.cursor = cursor
             this.queueStatus(spec.accountId, { status: entry.status, cursor })
           },
@@ -268,7 +362,7 @@ export class AccountReconciler {
                 entry.evictTimer = undefined
                 if (entry.stopped || this.closed) return
                 if (entry.status === 'disconnected' && this.running.get(spec.accountId) === entry) {
-                  void this.stopAccount(spec.accountId)
+                  this.trackStop(this.stopAccount(spec.accountId, entry))
                 }
               }, 10_000)
               entry.evictTimer.unref?.()
@@ -285,6 +379,10 @@ export class AccountReconciler {
     } catch (err) {
       if (entry.stopped || this.closed) return
       const message = err instanceof Error ? err.message : String(err)
+      if (entry.leaseTimer !== undefined) {
+        clearTimeout(entry.leaseTimer)
+        entry.leaseTimer = undefined
+      }
       // Remove failed entry so subsequent reconciles can retry instead of pinning the lease slot.
       this.running.delete(spec.accountId)
       this.queueStatus(spec.accountId, { status: 'error', lastError: message.slice(0, 200) })
@@ -297,6 +395,7 @@ export class AccountReconciler {
     for (const [id, entry] of this.running.entries()) {
       runningRevisions[id] = entry.revision
     }
+    const reqStartedMono = performance.now()
     const res = await this.fetchImpl(`${this.callbackBase}/internal/im/reconcile`, {
       method: 'POST',
       headers: {
@@ -317,22 +416,47 @@ export class AccountReconciler {
     const payload = await res.json() as Partial<ReconcileResponse>
     const stopIds = Array.isArray(payload.stopAccountIds) ? payload.stopAccountIds : []
     const startAccounts = Array.isArray(payload.startAccounts) ? payload.startAccounts : []
+    const leaseTtlMs = typeof payload.leaseTtlMs === 'number' && Number.isFinite(payload.leaseTtlMs) && payload.leaseTtlMs > 0
+      ? payload.leaseTtlMs
+      : DEFAULT_LOCAL_LEASE_TTL_MS
+    const renewedSet = Array.isArray(payload.renewedAccountIds)
+      ? new Set(payload.renewedAccountIds.filter((id): id is string => typeof id === 'string'))
+      : undefined
+    const startingSet = new Set(
+      startAccounts
+        .filter((s): s is ReconcileAccountAssignment => s !== null && typeof s === 'object' && typeof s.accountId === 'string')
+        .map((s) => s.accountId),
+    )
 
     for (const id of stopIds) {
       if (typeof id === 'string') await this.stopAccount(id)
+    }
+    for (const [id, entry] of [...this.running.entries()]) {
+      if (renewedSet !== undefined) {
+        if (renewedSet.has(id) || startingSet.has(id)) {
+          this.armLeaseTimer(entry, leaseTtlMs, reqStartedMono)
+        } else {
+          await this.stopAccount(id)
+        }
+      } else {
+        this.armLeaseTimer(entry, leaseTtlMs, reqStartedMono)
+      }
     }
     const toStart: ReconcileAccountAssignment[] = []
     for (const spec of startAccounts) {
       if (spec === null || typeof spec !== 'object' || typeof spec.accountId !== 'string') continue
       const existing = this.running.get(spec.accountId)
-      if (existing !== undefined && existing.revision === spec.revision) continue
+      if (existing !== undefined && existing.revision === spec.revision) {
+        this.armLeaseTimer(existing, leaseTtlMs, reqStartedMono)
+        continue
+      }
       if (existing !== undefined) await this.stopAccount(spec.accountId)
       toStart.push(spec)
     }
     const START_CONCURRENCY = 4
     for (let i = 0; i < toStart.length; i += START_CONCURRENCY) {
       const batch = toStart.slice(i, i + START_CONCURRENCY)
-      await Promise.allSettled(batch.map((spec) => this.startAccount(spec)))
+      await Promise.allSettled(batch.map((spec) => this.startAccount(spec, leaseTtlMs, reqStartedMono)))
     }
     await this.flushStatuses()
   }
@@ -341,12 +465,17 @@ export class AccountReconciler {
     accountId: string,
     target: OutboundTarget,
     envelope: SemanticOutboundEnvelope,
+    signal?: AbortSignal,
   ): Promise<DeliveryOutcome> {
     const entry = this.running.get(accountId)
     if (entry === undefined || entry.conn === undefined || entry.stopped) {
       return { outcome: 'retryable', errorCode: 'account_not_connected' }
     }
-    return entry.conn.deliver(target, envelope)
+    if (performance.now() >= entry.leaseDeadlineMono) {
+      this.trackStop(this.stopAccount(accountId, entry))
+      return { outcome: 'retryable', errorCode: 'lease_expired' }
+    }
+    return entry.conn.deliver(target, envelope, signal)
   }
 
   async listGroups(accountId: string): Promise<ReadonlyArray<{ readonly chatId: string; readonly name: string }>> {
@@ -372,8 +501,15 @@ export class AccountReconciler {
       this.wakeTimer = undefined
     }
     await this.reconcileChain.catch(() => undefined)
-    const ids = [...this.running.keys()]
-    await Promise.allSettled(ids.map((id) => this.stopAccount(id)))
+    for (const [id, entry] of [...this.running.entries()]) {
+      this.trackStop(this.stopAccount(id, entry))
+    }
+    if (this.pendingStops.size > 0) {
+      await Promise.allSettled([...this.pendingStops])
+    }
+    if (this.inFlightStatusFlush !== undefined) {
+      await this.inFlightStatusFlush.catch(() => undefined)
+    }
     await this.flushStatuses().catch(() => undefined)
   }
 }

@@ -78,6 +78,8 @@ declare namespace React {
     'aria-live'?: 'off' | 'polite' | 'assertive'
     'aria-labelledby'?: string
     'aria-controls'?: string
+    'aria-haspopup'?: boolean | 'true' | 'false' | 'menu' | 'listbox' | 'tree' | 'grid' | 'dialog'
+    'aria-activedescendant'?: string
     'aria-modal'?: boolean | 'true' | 'false'
     'aria-disabled'?: boolean | 'true' | 'false'
   }

@@ -3010,6 +3010,19 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     )
   }
 
+  async function emergencyStopDeviceRuns(reason = 'emergency_stop'): Promise<{
+    ok: boolean
+    cancelled: number
+    remainingActive: number
+    failedRunIds: string[]
+    error?: string
+  }> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能执行紧急停止', 'Sign in to your organisation to trigger emergency stop'),
+      current => current.emergencyStopDeviceRuns(reason),
+    )
+  }
+
   async function pollDeviceRun(signal?: AbortSignal): Promise<import('@dsmatrix/protocol').DeviceRunPollResponse> {
     return runAuthenticatedSessionCall(
       zh('登录企业账号后才能接收远程任务', 'Sign in to your organisation to receive remote tasks'),
@@ -3205,7 +3218,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     getPreferences, updatePreferences, listSessionCatalog, syncSessionCatalog, syncPersonalSchedules,
     listComputerNodes, listSchedules, updateComputerNode, getWorkspace,
     getPersonalIm, createPersonalImBindCode, startPersonalWeixinQr, pollPersonalWeixinQr, unbindPersonalImAccount,
-    listRuns, getRunDetail, createRun, cancelRun,
+    listRuns, getRunDetail, createRun, cancelRun, emergencyStopDeviceRuns,
     pollDeviceRun, heartbeatDeviceRun, postDeviceRunEvents, completeDeviceRun, uploadDeviceRunArtifact, fetchSkillBundle, requestVncTicket, downloadRunArtifact, reapplyLocalFiles,
     listApprovals, createApproval, getApproval, decideApproval, uploadApprovalScreenshot, fetchApprovalScreenshotDataUrl, currentDeviceId, trustedKeys, serverUrl,
     managedUpdates, managedUpdateTrust, activeEnterpriseCa, agentRuntimePolicy, pythonMode, reportAgentRuntimeChange, personalOption, choosePersonal, beforeLaunch,

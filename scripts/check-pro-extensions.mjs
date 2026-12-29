@@ -4050,6 +4050,177 @@ run().catch((err) => {
     assert.equal(corruptMarketOut.error, 'invalid bundled market manifest', 'M4-11: corrupt bundled market package.json returns structured error')
     const specialYamlPatch = marketMod.patchWithMarketRow('[]\n', 'https://idx.example/path?a=1#frag:special')
     assert.ok(specialYamlPatch !== undefined && specialYamlPatch.includes('"https://idx.example/path?a=1#frag:special"'), 'M4-11: patchWithMarketRow must JSON-quote URL')
+
+    // Blind-review Issue 10: PRO_IPC.enterpriseNodeModeSet calls onReenableRemoteDispatch when re-enabling remote dispatch / computerNodeMode.
+    const registeredIpc = new Map()
+    const ipcHandlersMod = await bundleAndImport('src/pro/ipc-handlers.ts', 'ipc-handlers-issue10', {
+      external: [],
+      plugins: [{
+        name: 'electron-stub-issue10',
+        setup(buildCtx) {
+          buildCtx.onResolve({ filter: /^electron$/ }, () => ({ path: 'electron', namespace: 'electron-stub-issue10' }))
+          buildCtx.onLoad({ filter: /.*/, namespace: 'electron-stub-issue10' }, () => ({
+            contents: 'export const app = { getVersion() { return "2.3.0" }, relaunch() {}, quit() {} }; export const BrowserWindow = { fromWebContents() { return null } }; export const dialog = {}; export const ipcMain = { handle(ch, fn) { globalThis.__DSMATRIX_TEST_IPC__.set(ch, fn) }, on() {}, removeHandler() {} }; export const shell = { async openExternal() {}, async openPath() { return "" }, showItemInFolder() {} };',
+            loader: 'js',
+          }))
+        },
+      }],
+    })
+    globalThis.__DSMATRIX_TEST_IPC__ = registeredIpc
+    const issue10Events = []
+    let savedNodeMode = { allowRemoteDispatch: false, computerNodeMode: false }
+    try {
+      ipcHandlersMod.registerProIpcHandlers({
+        assertProductSender: () => {},
+        isChineseLocale: () => false,
+        loadSettings: () => savedNodeMode,
+        patchSettings: (patch) => { savedNodeMode = { ...savedNodeMode, ...patch } },
+        broadcastStatus: () => {},
+        enterprise: {
+          active: () => true,
+          currentDeviceId: () => undefined,
+        },
+        reapplyEnterpriseOverlay: () => false,
+        onReenableRemoteDispatch: async () => { issue10Events.push('clearLatch'); return { ok: true } },
+        syncDeviceRunPoller: () => { issue10Events.push('syncPoller') },
+        syncEmergencyStopShortcut: () => {},
+      })
+      const nodeModeHandler = registeredIpc.get(ipcChannelsMod.PRO_IPC.enterpriseSetNodeMode)
+      assert.equal(typeof nodeModeHandler, 'function')
+      await nodeModeHandler({}, { allowRemoteDispatch: false, computerNodeMode: false })
+      assert.deepEqual(issue10Events, ['syncPoller'], 'Issue 10: disabling must not invoke onReenableRemoteDispatch')
+      issue10Events.length = 0
+      const reenableRes = await nodeModeHandler({}, { allowRemoteDispatch: true })
+      assert.equal(reenableRes.ok, true)
+      assert.deepEqual(issue10Events, ['clearLatch', 'syncPoller'], 'Issue 10: re-enabling allowRemoteDispatch must clear latch before syncing poller')
+    } finally {
+      delete globalThis.__DSMATRIX_TEST_IPC__
+    }
+    const extIssue10Src = readFileSync(join(ROOT_DIR, 'src/pro/extension.ts'), 'utf8')
+    assert.ok(
+      extIssue10Src.includes('emergencyStopLatched') && extIssue10Src.includes('emergencyStopLastError'),
+      'Issue 10: buildStatusSnapshot must expose emergencyStopLatched & emergencyStopLastError',
+    )
+    assert.match(extIssue10Src, /console\.warn\([^\n]*emergency stop/iu, 'Issue 10: global shortcut failure must log warning')
+
+    // Blind-review Issue 13: legacy emergencyStopDeviceRuns tracks personalDone/ownedDone independently & uses limit=200 without re-fetching page 1.
+    const { ServerSession, PLAIN_CODEC } = enterpriseIndexMod
+    const legacyHome = join(scratch, 'legacy-estop-home')
+    mkdirSync(legacyHome, { recursive: true })
+    const legacyHits = []
+    const cancelledIds = []
+    const legacyServer = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        if (req.method === 'POST' && url.pathname.endsWith('/token')) {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({
+            access_token: 'legacy-acc-tok',
+            refresh_token: 'legacy-ref-tok',
+            expires_in: 3600,
+            user: { id: 'u_leg', email: 'leg@test.local', name: 'Leg', role: 'member' },
+          }))
+          return
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/device/runs/emergency-stop') {
+          res.writeHead(404, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: 'not_found' }))
+          return
+        }
+        if (req.method === 'GET' && url.pathname === '/v1/runs') {
+          const status = url.searchParams.get('status')
+          const limit = url.searchParams.get('limit')
+          const cursor = url.searchParams.get('cursor')
+          const ownedCursor = url.searchParams.get('ownedCursor')
+          legacyHits.push({ status, limit, cursor, ownedCursor })
+          res.writeHead(200, { 'content-type': 'application/json' })
+          const alive = (items) => items.filter((item) => !cancelledIds.includes(item.id))
+          if (status === 'queued') {
+            if (ownedCursor === null) {
+              const p1 = alive([{ id: 'run_p_1', status: 'queued', device_id: 'dev_leg' }])
+              const s1 = alive([{ id: 'run_s_1', status: 'queued', device_id: 'dev_leg' }])
+              const s2Alive = alive([{ id: 'run_s_2', status: 'queued', device_id: 'dev_leg' }]).length > 0
+              res.end(JSON.stringify({
+                runs: p1,
+                hasMore: false,
+                nextCursor: null,
+                ownedServiceRuns: s1,
+                ownedServiceHasMore: s2Alive,
+                ownedServiceNextCursor: s2Alive ? 'owned_cur_2' : null,
+              }))
+              return
+            }
+            if (ownedCursor === 'owned_cur_2') {
+              assert.equal(cursor, null, 'Issue 13: cursor must not be sent after personal side drained (ownedCursor page 2)')
+              res.end(JSON.stringify({
+                runs: [],
+                hasMore: false,
+                nextCursor: null,
+                ownedServiceRuns: alive([{ id: 'run_s_2', status: 'queued', device_id: 'dev_leg' }]),
+                ownedServiceHasMore: false,
+                ownedServiceNextCursor: null,
+              }))
+              return
+            }
+          }
+          res.end(JSON.stringify({
+            runs: [],
+            hasMore: false,
+            nextCursor: null,
+            ownedServiceRuns: [],
+            ownedServiceHasMore: false,
+            ownedServiceNextCursor: null,
+          }))
+          return
+        }
+        const cancelMatch = /^\/v1\/runs\/([^/]+)\/cancel$/u.exec(url.pathname)
+        if (req.method === 'POST' && cancelMatch) {
+          cancelledIds.push(decodeURIComponent(cancelMatch[1]))
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: true }))
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true }))
+      })
+    })
+    await new Promise((r) => legacyServer.listen(0, '127.0.0.1', r))
+    const legacyBase = `http://127.0.0.1:${String(legacyServer.address().port)}`
+    try {
+      writeFileSync(join(legacyHome, 'session.json'), JSON.stringify({
+        server: legacyBase,
+        user: { id: 'u_leg', email: 'leg@test.local', name: 'Leg', role: 'member' },
+        sealed: 'legacy-ref-tok',
+        encrypted: false,
+      }))
+      const { generateKeyPairSync } = await import('node:crypto')
+      const legKp = generateKeyPairSync('ed25519')
+      writeFileSync(join(legacyHome, 'device.json'), JSON.stringify({
+        server: legacyBase,
+        deviceId: 'dev_leg',
+        publicKey: legKp.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+        privateKey: legKp.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+      }))
+      const legSession = new ServerSession({
+        home: legacyHome,
+        enrollment: { server: legacyBase, organization: { id: 'org-leg', name: '迪思矩阵科技有限公司' }, keys: [] },
+        secrets: PLAIN_CODEC,
+        openBrowser: async () => {},
+      })
+      const estopRes = await legSession.emergencyStopDeviceRuns('user_emergency_stop')
+      assert.equal(estopRes.cancelled, 3, 'Issue 13: must cancel all 3 runs across personal + 2 pages of owned service runs')
+      assert.deepEqual(cancelledIds.sort(), ['run_p_1', 'run_s_1', 'run_s_2'])
+      const queuedCancelHits = legacyHits.filter((h) => h.status === 'queued')
+      assert.ok(queuedCancelHits.every((h) => h.limit === '200'), 'Issue 13: legacy fallback must request limit=200')
+      const secondQueuedHit = queuedCancelHits[1]
+      assert.equal(secondQueuedHit?.ownedCursor, 'owned_cur_2', 'Issue 13: second page must advance ownedCursor')
+      assert.equal(secondQueuedHit?.cursor, null, 'Issue 13: drained personal cursor must not trigger re-fetch of personal page 1')
+    } finally {
+      legacyServer.closeAllConnections?.()
+      await new Promise((r) => legacyServer.close(r))
+    }
   }
 
   console.log('✓ check-pro-extensions ok')

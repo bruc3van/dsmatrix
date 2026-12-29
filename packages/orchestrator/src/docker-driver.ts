@@ -5,7 +5,10 @@
  * named volume prefix boundaries.
  */
 
+import { randomBytes } from 'node:crypto'
+import dns from 'node:dns/promises'
 import http from 'node:http'
+import net from 'node:net'
 import {
   ALLOWED_RUNTIMES,
   VOLUME_REF_RE,
@@ -38,6 +41,8 @@ export interface DockerDriverOptions {
   httpBaseUrl?: string
   /** Optional readiness probe override for tests. */
   probeReady?: (internalEndpoint: string, signal?: AbortSignal) => Promise<boolean>
+  /** Optional IPv4 DNS lookup override for testing `bindHost: 'auto'` bridge resolution. */
+  dnsLookup?: (hostname: string) => Promise<string | null>
 }
 
 interface DockerResponse {
@@ -51,6 +56,17 @@ interface DockerRawResponse {
 }
 
 const MAX_FAILURE_LOG_CHARS = 1_200
+const WORKSPACE_VOLUME_UID_LABEL = 'dsmatrix.uid'
+const WORKSPACE_TARGET_UID = '10001'
+const RECONCILE_VOLUME_UID_SCRIPT = [
+  'target_uid=$(id -u dsmatrix 2>/dev/null || echo 10001)',
+  'target_gid=$(id -g dsmatrix 2>/dev/null || echo 10001)',
+  'mismatch=$(find /data/workspace -xdev \\( ! -uid "$target_uid" -o ! -gid "$target_gid" \\) -print -quit 2>/dev/null)',
+  'find_rc=$?',
+  'if [ "$find_rc" -ne 0 ] || [ -n "$mismatch" ]; then',
+  '  chown -R -P -h "${target_uid}:${target_gid}" /data/workspace',
+  'fi',
+].join('\n')
 
 function redactSensitiveLogText(text: string): string {
   return text
@@ -105,7 +121,16 @@ function decodeDockerLogs(buf: Buffer): string {
   return buf.toString('utf8')
 }
 
-const FORBIDDEN_NETWORKS = new Set(['host', 'bridge', 'default', 'dsmatrix-backend-net', 'dsmatrix-app-net'])
+const FORBIDDEN_NETWORKS = new Set([
+  'host',
+  'bridge',
+  'default',
+  'dsmatrix-backend-net',
+  'dsmatrix-app-net',
+  'dsmatrix-runner-net',
+  'dsmatrix-browser-net',
+  'dsmatrix-im-net',
+])
 
 function isForbiddenNetwork(name: string): boolean {
   const lower = name.trim().toLowerCase()
@@ -172,6 +197,14 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
   const volumeSizeOption = rawVolumeSizeOption ?? (volumeDriver !== undefined && volumeDriver !== 'local' ? 'size' : undefined)
   const diskQuotaEnforced = volumeDriver !== undefined && volumeDriver !== 'local' && volumeSizeOption !== undefined
   let networkVerified = false
+  let resolvedBindHost: string | undefined
+  const reconciledVolumeKeys = new Set<string>()
+  const clearReconciledVolumeKeys = (volumeRef: string): void => {
+    const prefix = `${volumeRef}::`
+    for (const key of reconciledVolumeKeys) {
+      if (key.startsWith(prefix)) reconciledVolumeKeys.delete(key)
+    }
+  }
 
   const MAX_DOCKER_LOG_BYTES = 64 * 1024
 
@@ -179,13 +212,14 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
     method: string,
     path: string,
     payload?: unknown,
-    reqOpts?: { maxBytes?: number; signal?: AbortSignal },
+    reqOpts?: { maxBytes?: number; signal?: AbortSignal; timeoutMs?: number },
   ): Promise<DockerRawResponse> => {
     const signal = reqOpts?.signal
     if (signal?.aborted === true) {
       return Promise.reject(new Error(`Docker API request aborted: ${method} ${path}`))
     }
     const maxBytes = reqOpts?.maxBytes
+    const timeoutMs = reqOpts?.timeoutMs ?? 20_000
     const body = payload === undefined ? undefined : JSON.stringify(payload)
     const headers: Record<string, string> = {}
     if (body !== undefined) {
@@ -264,7 +298,7 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
         }
         signal.addEventListener('abort', onAbort, { once: true })
       }
-      req.setTimeout(20_000, () => {
+      req.setTimeout(timeoutMs, () => {
         const err = new Error(`Docker API request timed out: ${method} ${path}`)
         req.destroy(err)
         finishReject(err)
@@ -282,14 +316,42 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
     path: string,
     payload?: unknown,
     signal?: AbortSignal,
+    timeoutMs?: number,
   ): Promise<DockerResponse> => {
-    const raw = await dockerRequestRaw(method, path, payload, signal !== undefined ? { signal } : undefined)
+    const raw = await dockerRequestRaw(
+      method,
+      path,
+      payload,
+      signal !== undefined || timeoutMs !== undefined
+        ? { ...(signal !== undefined ? { signal } : {}), ...(timeoutMs !== undefined ? { timeoutMs } : {}) }
+        : undefined,
+    )
     return { status: raw.status, body: raw.body.toString('utf8') }
   }
 
   const verifyExecNetwork = async (signal?: AbortSignal): Promise<void> => {
     if (networkVerified) return
-    const res = await dockerRequest('GET', `/networks/${encodeURIComponent(execNetwork)}`, undefined, signal)
+    let res = await dockerRequest('GET', `/networks/${encodeURIComponent(execNetwork)}`, undefined, signal)
+    if (res.status === 404) {
+      // Compose does not create unused top-level networks; auto-create the isolated exec bridge on demand.
+      const createRes = await dockerRequest('POST', '/networks/create', {
+        Name: execNetwork,
+        CheckDuplicate: true,
+        Driver: 'bridge',
+        Internal: false,
+        Options: {
+          'com.docker.network.bridge.enable_icc': 'false',
+        },
+        Labels: {
+          'dsmatrix.managed': '1',
+          'dsmatrix.role': 'exec-network',
+        },
+      }, signal)
+      if (createRes.status !== 201 && createRes.status !== 200 && createRes.status !== 409) {
+        throw new Error(`Execution network "${execNetwork}" could not be created (${String(createRes.status)}): ${createRes.body}`)
+      }
+      res = await dockerRequest('GET', `/networks/${encodeURIComponent(execNetwork)}`, undefined, signal)
+    }
     if (res.status !== 200) {
       throw new Error(`Execution network "${execNetwork}" could not be verified (${String(res.status)})`)
     }
@@ -304,6 +366,69 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
       throw new Error(`Execution network "${execNetwork}" must enforce com.docker.network.bridge.enable_icc=false`)
     }
     networkVerified = true
+  }
+
+  const isAborted = (sig?: AbortSignal): boolean => sig?.aborted === true
+
+  const resolveEffectiveBindHost = async (signal?: AbortSignal): Promise<string> => {
+    if (bindHost !== 'auto') return bindHost
+    if (resolvedBindHost !== undefined) return resolvedBindHost
+    if (isAborted(signal)) {
+      throw new Error('bind host resolution aborted')
+    }
+    let resolvedIp: string | null = null
+    let transientFailure = false
+    if (options.dnsLookup !== undefined) {
+      try {
+        resolvedIp = await options.dnsLookup(returnHost)
+      } catch (dnsErr) {
+        if (isAborted(signal)) throw dnsErr
+        transientFailure = true
+      }
+    } else if (net.isIPv4(returnHost)) {
+      resolvedIp = returnHost
+    } else {
+      let lookupResult: { address: string } | undefined
+      try {
+        lookupResult = await dns.lookup(returnHost, { family: 4 })
+      } catch (dnsErr) {
+        if (isAborted(signal)) throw dnsErr
+        transientFailure = true
+      }
+      if (lookupResult !== undefined) resolvedIp = lookupResult.address
+    }
+    if (resolvedIp !== null && net.isIPv4(resolvedIp) && !resolvedIp.startsWith('127.') && resolvedIp !== '0.0.0.0') {
+      let bridgeRes: DockerResponse | undefined
+      try {
+        bridgeRes = await dockerRequest('GET', '/networks/bridge', undefined, signal)
+      } catch (bridgeErr) {
+        if (isAborted(signal)) throw bridgeErr
+        transientFailure = true
+      }
+      if (bridgeRes !== undefined && bridgeRes.status === 200) {
+        const bridgeData = parseJsonObject(bridgeRes.body)
+        const ipam = bridgeData['IPAM'] !== null && typeof bridgeData['IPAM'] === 'object'
+          ? bridgeData['IPAM'] as Record<string, unknown>
+          : undefined
+        const configs = Array.isArray(ipam?.['Config']) ? ipam['Config'] : []
+        const gateways = new Set<string>()
+        for (const cfg of configs) {
+          if (cfg === null || typeof cfg !== 'object') continue
+          const gw = (cfg as Record<string, unknown>)['Gateway']
+          if (typeof gw === 'string' && net.isIPv4(gw.trim())) gateways.add(gw.trim())
+        }
+        if (gateways.has(resolvedIp)) {
+          resolvedBindHost = resolvedIp
+          return resolvedBindHost
+        }
+      } else if (bridgeRes !== undefined) {
+        transientFailure = true
+      }
+    }
+    if (!transientFailure && !isAborted(signal)) {
+      resolvedBindHost = '127.0.0.1'
+    }
+    return '127.0.0.1'
   }
 
   const deleteDockerVolumeWithRetry = async (volumeRef: string): Promise<void> => {
@@ -508,6 +633,61 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
     throw new Error(`workspace container did not become ready within ${String(readyTimeoutMs)}ms${suffix}`)
   }
 
+  const reconcileLegacyVolumeOwnership = async (
+    req: EnsureWorkspaceRequest,
+    effectiveRuntime: ContainerRuntimeName,
+    signal?: AbortSignal,
+  ): Promise<void> => {
+    const helperName = `dsmatrix-volfix-${stripWorkspaceIdPrefix(req.workspaceId)}-${randomBytes(4).toString('hex')}`
+    try {
+      const createRes = await dockerRequest('POST', `/containers/create?name=${encodeURIComponent(helperName)}`, {
+        Image: req.image,
+        User: '0:0',
+        Entrypoint: ['/bin/sh', '-c'],
+        Cmd: [RECONCILE_VOLUME_UID_SCRIPT],
+        Labels: {
+          'dsmatrix.helper': 'volume-uid-reconcile',
+          'dsmatrix.workspace_id': req.workspaceId,
+          'dsmatrix.volume_ref': req.volumeRef,
+        },
+        HostConfig: {
+          Runtime: effectiveRuntime,
+          NetworkMode: 'none',
+          Binds: [`${req.volumeRef}:/data/workspace`],
+          Memory: 256 * 1024 * 1024,
+          MemorySwap: 256 * 1024 * 1024,
+          PidsLimit: 32,
+          SecurityOpt: ['no-new-privileges:true'],
+          CapDrop: ['ALL'],
+          CapAdd: ['CHOWN', 'FOWNER', 'DAC_OVERRIDE'],
+        },
+      }, signal)
+      if (createRes.status !== 201) {
+        throw new Error(`Docker volume UID reconcile container create failed (${String(createRes.status)}): ${createRes.body}`)
+      }
+      const startRes = await dockerRequest('POST', `/containers/${encodeURIComponent(helperName)}/start`, undefined, signal)
+      if (startRes.status !== 204 && startRes.status !== 304) {
+        throw new Error(`Docker volume UID reconcile container start failed (${String(startRes.status)}): ${startRes.body}`)
+      }
+      const waitSignal = signal !== undefined
+        ? AbortSignal.any([signal, AbortSignal.timeout(60_000)])
+        : AbortSignal.timeout(60_000)
+      const waitRes = await dockerRequest('POST', `/containers/${encodeURIComponent(helperName)}/wait`, undefined, waitSignal, 65_000)
+      if (waitRes.status !== 200) {
+        throw new Error(`Docker volume UID reconcile wait failed (${String(waitRes.status)}): ${waitRes.body}`)
+      }
+      const waitData = parseJsonObject(waitRes.body)
+      const statusCode = typeof waitData['StatusCode'] === 'number' ? waitData['StatusCode'] : 1
+      if (statusCode !== 0) {
+        const detail = await readContainerFailureDetail(helperName, undefined, signal)
+        const suffix = detail !== '' ? ` (${detail})` : ''
+        throw new Error(`Docker volume UID reconcile exited with status ${String(statusCode)}${suffix}`)
+      }
+    } finally {
+      await dockerRequest('DELETE', `/containers/${encodeURIComponent(helperName)}?force=true`).catch(() => undefined)
+    }
+  }
+
   return {
     capabilities: {
       driver: 'docker',
@@ -521,6 +701,7 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
         throw new Error(`Invalid volumeRef (must match dsmatrix-workspace-* or dsm-ws-*): ${req.volumeRef}`)
       }
       await verifyExecNetwork(signal)
+      const effectiveBindHost = await resolveEffectiveBindHost(signal)
       const allowedDockerRuntimeSet = new Set<string>(
         options.allowedRuntimeClasses !== undefined
           ? options.allowedRuntimeClasses.map((s) => s.trim()).filter(Boolean)
@@ -530,13 +711,21 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
       if (!ALLOWED_RUNTIMES.has(effectiveRuntime) || !allowedDockerRuntimeSet.has(effectiveRuntime)) {
         throw Object.assign(new Error('runtime_class_not_allowed'), { status: 403 })
       }
+      const specExtra: Record<string, unknown> = {}
+      if (storageOptSize || diskQuotaEnforced) {
+        specExtra['storageOptSize'] = storageOptSize
+        specExtra['diskQuotaBytes'] = req.diskQuotaBytes
+        specExtra['volumeDriver'] = volumeDriver ?? null
+        specExtra['volumeSizeOption'] = volumeSizeOption ?? null
+      }
+      if (effectiveBindHost !== '127.0.0.1') {
+        specExtra['bindHost'] = effectiveBindHost
+      }
       const specHash = computeSpecHash(
         req,
         effectiveRuntime,
         execNetwork,
-        storageOptSize || diskQuotaEnforced
-          ? { storageOptSize, diskQuotaBytes: req.diskQuotaBytes, volumeDriver: volumeDriver ?? null, volumeSizeOption: volumeSizeOption ?? null }
-          : undefined,
+        Object.keys(specExtra).length > 0 ? specExtra : undefined,
         effectiveRuntime,
       )
       const name = dockerContainerNameFor(req.workspaceId)
@@ -637,6 +826,7 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
         throw new Error(`Docker volume inspect failed (${String(existingVolInspect.status)}): ${existingVolInspect.body}`)
       }
       const volumeExistedBefore = existingVolInspect.status === 200
+      let needsLegacyVolumeUidReconcile = false
       if (volumeExistedBefore) {
         const volData = parseJsonObject(existingVolInspect.body)
         const volLabels = volData['Labels'] !== null && typeof volData['Labels'] === 'object' && !Array.isArray(volData['Labels'])
@@ -651,6 +841,7 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
         if (!managedOk || !tenantOk || !workspaceOk) {
           throw new Error(`Refusing to mount existing Docker volume "${req.volumeRef}": ownership label mismatch`)
         }
+        needsLegacyVolumeUidReconcile = volLabels[WORKSPACE_VOLUME_UID_LABEL] !== WORKSPACE_TARGET_UID
       }
       const quotaMi = Math.max(64, Math.ceil(req.diskQuotaBytes / (1024 * 1024)))
       const portKey = `${String(containerPort)}/tcp`
@@ -659,11 +850,11 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
       const vncPortKey = `${String(vncPort)}/tcp`
       const exposedPorts: Record<string, Record<string, never>> = { [portKey]: {} }
       const portBindings: Record<string, Array<{ HostIp: string; HostPort: string }>> = {
-        [portKey]: [{ HostIp: bindHost, HostPort: '' }],
+        [portKey]: [{ HostIp: effectiveBindHost, HostPort: '' }],
       }
       if (enableVnc) {
         exposedPorts[vncPortKey] = {}
-        portBindings[vncPortKey] = [{ HostIp: bindHost, HostPort: '' }]
+        portBindings[vncPortKey] = [{ HostIp: effectiveBindHost, HostPort: '' }]
       }
       let volumeCreated = false
       try {
@@ -679,6 +870,7 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
               'dsmatrix.workspace_id': req.workspaceId,
               'dsmatrix.disk_quota_bytes': String(req.diskQuotaBytes),
               'dsmatrix.disk_quota_enforced': diskQuotaEnforced ? '1' : '0',
+              [WORKSPACE_VOLUME_UID_LABEL]: WORKSPACE_TARGET_UID,
             },
           }
           const volRes = await dockerRequest('POST', '/volumes/create', volCreatePayload, signal)
@@ -686,6 +878,12 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
             throw new Error(`Docker volume create failed (${String(volRes.status)}): ${volRes.body}`)
           }
           volumeCreated = true
+        } else if (needsLegacyVolumeUidReconcile) {
+          const reconcileKey = `${req.volumeRef}::${req.image}`
+          if (!reconciledVolumeKeys.has(reconcileKey)) {
+            await reconcileLegacyVolumeOwnership(req, effectiveRuntime, signal)
+            reconciledVolumeKeys.add(reconcileKey)
+          }
         }
         const createRes = await dockerRequest('POST', `/containers/create?name=${encodeURIComponent(name)}`, {
           Image: req.image,
@@ -804,7 +1002,10 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
       }
       if (opts?.removeVolume === true && targetVolumeRef !== undefined && VOLUME_REF_RE.test(targetVolumeRef)) {
         const volInspect = await dockerRequest('GET', `/volumes/${encodeURIComponent(targetVolumeRef)}`)
-        if (volInspect.status === 404) return
+        if (volInspect.status === 404) {
+          clearReconciledVolumeKeys(targetVolumeRef)
+          return
+        }
         if (volInspect.status !== 200) {
           throw new Error(`Docker volume inspect failed (${String(volInspect.status)}): ${volInspect.body}`)
         }
@@ -816,6 +1017,7 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
           throw new Error(`Refusing to delete volume "${targetVolumeRef}": ownership label mismatch`)
         }
         await deleteDockerVolumeWithRetry(targetVolumeRef)
+        clearReconciledVolumeKeys(targetVolumeRef)
       }
     },
 
@@ -859,6 +1061,7 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
         const labels = rec['Labels'] !== null && typeof rec['Labels'] === 'object'
           ? rec['Labels'] as Record<string, unknown>
           : {}
+        if (labels['dsmatrix.helper'] !== undefined) continue
         const wsId = typeof labels['dsmatrix.workspace_id'] === 'string' ? labels['dsmatrix.workspace_id'] : undefined
         if (wsId === undefined) continue
         const volRef = typeof labels['dsmatrix.volume_ref'] === 'string'
@@ -931,7 +1134,10 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
         throw new Error(`Invalid volumeRef: ${volumeRef}`)
       }
       const volInspect = await dockerRequest('GET', `/volumes/${encodeURIComponent(volumeRef)}`)
-      if (volInspect.status === 404) return
+      if (volInspect.status === 404) {
+        clearReconciledVolumeKeys(volumeRef)
+        return
+      }
       if (volInspect.status !== 200) {
         throw new Error(`Docker volume inspect failed (${String(volInspect.status)}): ${volInspect.body}`)
       }
@@ -949,6 +1155,7 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
         throw new Error(`Refusing to delete volume "${volumeRef}": tenant label mismatch`)
       }
       await deleteDockerVolumeWithRetry(volumeRef)
+      clearReconciledVolumeKeys(volumeRef)
     },
   }
 }

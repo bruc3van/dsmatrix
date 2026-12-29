@@ -116,6 +116,7 @@ export function KnowledgeSpaceModals({
   const [name, setName] = useState('')
   const [slug, setSlug] = useState('')
   const [slugTouched, setSlugTouched] = useState(false)
+  const [createAdvancedOpen, setCreateAdvancedOpen] = useState(false)
   const [description, setDescription] = useState('')
   const [syncPolicy, setSyncPolicy] = useState<'auto' | 'optional'>('auto')
   const [allowContributions, setAllowContributions] = useState(true)
@@ -199,6 +200,7 @@ export function KnowledgeSpaceModals({
       setName('')
       setSlug('')
       setSlugTouched(false)
+      setCreateAdvancedOpen(false)
       setDescription('')
       setSyncPolicy('auto')
       setAllowContributions(true)
@@ -353,6 +355,7 @@ export function KnowledgeSpaceModals({
       return
     }
     if (!SLUG_RE.test(cleanSlug) || RESERVED_SLUGS.has(cleanSlug)) {
+      setCreateAdvancedOpen(true)
       setError(t('wb.kb.err.invalidSlug'))
       return
     }
@@ -373,7 +376,11 @@ export function KnowledgeSpaceModals({
       })
       if (!mountedRef.current || submitSeq !== loadSeqRef.current) return
       if (!res.ok || res.space === undefined) {
-        setError(res.error ?? t('wb.kb.opFail'))
+        const errMsg = res.error ?? t('wb.kb.opFail')
+        if (res.errorCode === 'kb_slug_exists' || res.errorCode === 'invalid_kb_slug') {
+          setCreateAdvancedOpen(true)
+        }
+        setError(errMsg)
         return
       }
       onCreated(res.space)
@@ -550,23 +557,6 @@ export function KnowledgeSpaceModals({
               />
             </label>
             <label className="dsh_wb_kb_field">
-              <span className="dsh_wb_kb_fieldLabel">{t('wb.kb.spaceSlugLabel')}</span>
-              <input
-                type="text"
-                className="dsh_wb_input dsh_wb_mono"
-                maxLength={64}
-                value={slug}
-                placeholder={t('wb.kb.spaceSlugPlaceholder')}
-                disabled={busy}
-                onChange={(e) => {
-                  setSlugTouched(true)
-                  setSlug(e.target.value.toLowerCase())
-                  setError(null)
-                }}
-              />
-              <span className="dsh_wb_kb_fieldHint">{t('wb.kb.spaceSlugHint')}</span>
-            </label>
-            <label className="dsh_wb_kb_field">
               <span className="dsh_wb_kb_fieldLabel">{t('wb.kb.spaceDescLabel')}</span>
               <textarea
                 className="dsh_wb_kb_textarea"
@@ -577,44 +567,79 @@ export function KnowledgeSpaceModals({
                 onChange={(e) => setDescription(e.target.value)}
               />
             </label>
-            <div className="dsh_wb_kb_field">
-              <span className="dsh_wb_kb_fieldLabel">{t('wb.kb.syncPolicyLabel')}</span>
-              <div className="dsh_wb_kb_segmented" role="radiogroup" aria-label={t('wb.kb.syncPolicyLabel')}>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={syncPolicy === 'auto'}
-                  className={`dsh_wb_kb_segBtn ${syncPolicy === 'auto' ? 'is-active' : ''}`}
-                  disabled={busy}
-                  onClick={() => setSyncPolicy('auto')}
-                >
-                  {t('wb.kb.syncPolicyAuto')}
-                </button>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={syncPolicy === 'optional'}
-                  className={`dsh_wb_kb_segBtn ${syncPolicy === 'optional' ? 'is-active' : ''}`}
-                  disabled={busy}
-                  onClick={() => setSyncPolicy('optional')}
-                >
-                  {t('wb.kb.syncPolicyOptional')}
-                </button>
-              </div>
+            <div className="dsh_wb_kb_advanced">
+              <button
+                type="button"
+                className="dsh_wb_kb_advancedSummary"
+                aria-expanded={createAdvancedOpen}
+                onClick={() => { setCreateAdvancedOpen((prev) => !prev) }}
+              >
+                <span>{t('wb.kb.createAdvancedSummary')}</span>
+                <span className={`dsh_wb_kb_advancedChevron${createAdvancedOpen ? ' is-open' : ''}`} aria-hidden="true">▾</span>
+              </button>
+              {createAdvancedOpen && (
+                <div className="dsh_wb_kb_advancedBody">
+                  <label className="dsh_wb_kb_field">
+                    <span className="dsh_wb_kb_fieldLabel">{t('wb.kb.spaceSlugLabel')}</span>
+                    <input
+                      type="text"
+                      className="dsh_wb_input dsh_wb_mono"
+                      maxLength={64}
+                      value={slug}
+                      placeholder={t('wb.kb.spaceSlugPlaceholder')}
+                      disabled={busy}
+                      onChange={(e) => {
+                        setSlugTouched(true)
+                        setSlug(e.target.value.toLowerCase())
+                        setError(null)
+                      }}
+                    />
+                    <span className="dsh_wb_kb_fieldHint">{t('wb.kb.spaceSlugHint')}</span>
+                  </label>
+                  <div className="dsh_wb_kb_field">
+                    <span className="dsh_wb_kb_fieldLabel">{t('wb.kb.syncPolicyLabel')}</span>
+                    <div className="dsh_wb_kb_segmented" role="radiogroup" aria-label={t('wb.kb.syncPolicyLabel')}>
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={syncPolicy === 'auto'}
+                        className={`dsh_wb_kb_segBtn ${syncPolicy === 'auto' ? 'is-active' : ''}`}
+                        disabled={busy}
+                        onClick={() => setSyncPolicy('auto')}
+                      >
+                        {t('wb.kb.syncPolicyAuto')}
+                      </button>
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={syncPolicy === 'optional'}
+                        className={`dsh_wb_kb_segBtn ${syncPolicy === 'optional' ? 'is-active' : ''}`}
+                        disabled={busy}
+                        onClick={() => setSyncPolicy('optional')}
+                      >
+                        {t('wb.kb.syncPolicyOptional')}
+                      </button>
+                    </div>
+                    <span className="dsh_wb_kb_fieldHint">
+                      {syncPolicy === 'auto' ? t('wb.kb.syncPolicyAutoHint') : t('wb.kb.syncPolicyOptionalHint')}
+                    </span>
+                  </div>
+                  <label className="dsh_wb_kb_checkRow">
+                    <span className="dsh_wb_kb_checkboxWrap">
+                      <input
+                        type="checkbox"
+                        className="dsh_wb_kb_checkboxInput"
+                        checked={allowContributions}
+                        disabled={busy}
+                        onChange={(e) => setAllowContributions(e.target.checked)}
+                      />
+                      <span className="dsh_wb_kb_checkboxMark" aria-hidden="true"><CheckIcon /></span>
+                    </span>
+                    <span>{t('wb.kb.allowContribLabel')}</span>
+                  </label>
+                </div>
+              )}
             </div>
-            <label className="dsh_wb_kb_checkRow">
-              <span className="dsh_wb_kb_checkboxWrap">
-                <input
-                  type="checkbox"
-                  className="dsh_wb_kb_checkboxInput"
-                  checked={allowContributions}
-                  disabled={busy}
-                  onChange={(e) => setAllowContributions(e.target.checked)}
-                />
-                <span className="dsh_wb_kb_checkboxMark" aria-hidden="true"><CheckIcon /></span>
-              </span>
-              <span>{t('wb.kb.allowContribLabel')}</span>
-            </label>
             <div className="dsh_wb_kb_field">
               <span className="dsh_wb_kb_fieldLabel">
                 <span>{t('wb.kb.initialMembersLabel')}</span>

@@ -18,10 +18,26 @@ import {
   type RunnerRegisterResponse,
 } from '@dsmatrix/protocol'
 import type { BuiltinPluginEntries } from '@dsmatrix/runtime-reconciler'
-import { executeLeasedRun, postRunnerSignedJson, pruneStaleRunDirectories, type ExecuteRunResult, type SpawnSpec } from './executor.ts'
+import { executeLeasedRun, postRunnerSignedJson, pruneStaleRunDirectories, redactErrorSummary, type ExecuteRunResult, type SpawnSpec } from './executor.ts'
 import { readSealedState, writeSealedState, type RunnerPersistedState } from './seal.ts'
 
 export const RUNNER_VERSION = '0.1.0'
+
+const DAEMON_URL_QUERY_RE = /(https?:\/\/[^\s"'<>?#]+)\?[^\s"'<>#]+/giu
+const DAEMON_BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/giu
+const DAEMON_DSMATRIX_KEY_RE = /\b(?:sk|kb)-dsmatrix-[A-Za-z0-9._-]{6,}/giu
+const DAEMON_JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/gu
+const DAEMON_KV_SECRET_RE = /(\b[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|AUTHORIZATION|COOKIE|CREDENTIAL|PRIVATE_KEY)[A-Z0-9_]*\s*[=:]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/giu
+
+function redactDaemonErrorMessage(raw: string): string {
+  const preStripped = raw
+    .replace(DAEMON_URL_QUERY_RE, '$1?[REDACTED]')
+    .replace(DAEMON_BEARER_RE, '$1 [REDACTED]')
+    .replace(DAEMON_DSMATRIX_KEY_RE, '[REDACTED]')
+    .replace(DAEMON_JWT_RE, '[REDACTED]')
+    .replace(DAEMON_KV_SECRET_RE, '$1[REDACTED]')
+  return redactErrorSummary(preStripped)
+}
 
 class RunnerPollHttpError extends Error {
   readonly status: number
@@ -257,8 +273,10 @@ export async function runRunnerDaemon(options: DaemonOptions): Promise<ExecuteRu
       if (stopping) break
       if (polled.run !== null) {
         const leased = polled.run
+        const leasedAtMono = performance.now()
         const task = executeLeasedRun({
           run: leased,
+          leasedAtMono,
           runnerId: state.runnerId,
           privateKeyPem: state.privateKeyPem,
           serverUrl: state.serverUrl,
@@ -277,10 +295,14 @@ export async function runRunnerDaemon(options: DaemonOptions): Promise<ExecuteRu
           if (result.finalReason === 'desired_state_signature_invalid') {
             await refreshTrustedKeys({ state, stateFile: options.stateFile, masterKey: options.masterKey, fetchImpl: doFetch, signal: abortController.signal })
           }
+          if (result.completionStatus === 'pending_confirmation') {
+            console.warn('[dsmatrix-runner] run executed but completion delivery pending:', leased.runId, result.completionError ?? '')
+          }
           if (options.once === true) results.push(result)
           options.onRunComplete?.(result)
         }).catch(async (runErr: unknown) => {
-          const msg = runErr instanceof Error ? runErr.message : String(runErr)
+          const rawMsg = runErr instanceof Error ? runErr.message : String(runErr)
+          const msg = redactDaemonErrorMessage(rawMsg)
           console.error('[dsmatrix-runner] run execution threw unexpectedly:', leased.runId, msg)
           await postRunnerSignedJson({
             serverUrl: state.serverUrl,

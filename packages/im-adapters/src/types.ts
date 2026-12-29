@@ -9,6 +9,9 @@ export interface ImChannelCapabilities {
   readonly scopes: readonly ('tenant' | 'user')[]
   readonly provisionModes: readonly ('qr' | 'credentials' | 'reuse_identity')[]
   readonly streamingMode: 'none' | 'card_patch' | 'cumulative_stream'
+  readonly supportsTyping: boolean
+  readonly supportsAttachments: boolean
+  readonly maxAttachmentBytes: number
   readonly interactiveButtons: boolean
   readonly proactivePush: boolean
   readonly listGroups: boolean
@@ -57,8 +60,15 @@ export interface CanonicalInboundEvent {
 export type ApprovalActionName = 'approve' | 'deny' | 'answer' | 'resume' | 'cancel'
 
 export type SemanticOutboundEnvelope =
-  | { readonly kind: 'ack'; readonly text: string }
-  | { readonly kind: 'progress'; readonly title: string; readonly body: string; readonly streamKey?: string; readonly done: boolean }
+  | { readonly kind: 'ack'; readonly text: string; readonly streamKey?: string; readonly notifyNonStreaming?: boolean }
+  | {
+      readonly kind: 'progress'
+      readonly title: string
+      readonly body: string
+      readonly streamKey?: string
+      readonly done: boolean
+      readonly notifyNonStreaming?: boolean
+    }
   | {
       readonly kind: 'approval' | 'takeover'
       readonly approvalId: string
@@ -68,8 +78,18 @@ export type SemanticOutboundEnvelope =
       readonly actionUrl: string
       readonly allowedActions: readonly ApprovalActionName[]
     }
-  | { readonly kind: 'run_result'; readonly title: string; readonly body: string; readonly actionUrl: string; readonly status: string }
+  | { readonly kind: 'run_result'; readonly title: string; readonly body: string; readonly actionUrl: string; readonly status: string; readonly streamKey?: string }
   | { readonly kind: 'notice'; readonly title: string; readonly body: string; readonly actionUrl?: string }
+  | {
+      readonly kind: 'attachment'
+      readonly fileName: string
+      readonly mimeType: string
+      readonly mediaKind: 'image' | 'file'
+      readonly sizeBytes: number
+      readonly dataBase64?: string
+      readonly artifactId?: string
+      readonly caption?: string
+    }
 
 export interface DeliveryOutcome {
   readonly outcome: 'sent' | 'retryable' | 'context_expired' | 'permanent_error'
@@ -84,8 +104,12 @@ export interface OutboundTarget {
   readonly replyHandle?: ReplyHandle
 }
 
+export function assertNever(value: never): never {
+  throw new Error(`unexpected_variant:${String(value)}`)
+}
+
 export interface AccountConnection {
-  deliver(target: OutboundTarget, envelope: SemanticOutboundEnvelope): Promise<DeliveryOutcome>
+  deliver(target: OutboundTarget, envelope: SemanticOutboundEnvelope, signal?: AbortSignal): Promise<DeliveryOutcome>
   listGroups?(): Promise<ReadonlyArray<{ readonly chatId: string; readonly name: string }>>
   disconnect(): Promise<void>
 }

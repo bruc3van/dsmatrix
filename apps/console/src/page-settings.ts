@@ -1,6 +1,6 @@
 import { lang, t, tf } from './i18n.ts'
 import { api, apiDownload, guardDownload, isApiError } from './api.ts'
-import { badge, callout, copyButton, h, icon, pageHead, panel, segmentedControl, tabs, toast } from './ui.ts'
+import { badge, callout, copyButton, deviceNavTabs, h, icon, pageHead, panel, segmentedControl, toast } from './ui.ts'
 import type { Child } from './ui.ts'
 import type { BindingRecord, ConsoleUserRecord } from './types.ts'
 
@@ -228,11 +228,7 @@ export async function renderDistribution(ctx: SettingsPageContext): Promise<void
 
   ctx.render([{ label: t('设备与分发') }], [
     pageHead({ title: t('设备与分发') }),
-    tabs([
-      { id: 'devices', label: t('已接入设备'), href: '#/devices' },
-      { id: 'distribution', label: t('员工接入'), href: '#/distribution' },
-      { id: 'updates', label: t('客户端与运行时'), href: '#/updates' },
-    ], 'distribution'),
+    deviceNavTabs('distribution'),
     modeSwitch,
     ...(mode === 'mdm' ? mdmView : selfView),
     governanceHint,

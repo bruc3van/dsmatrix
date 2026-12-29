@@ -49,8 +49,8 @@ LABEL org.opencontainers.image.title="DSMatrix Managed Web Workspace" \
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates tini bubblewrap libreoffice poppler-utils fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd --system dsmatrix && useradd --system --gid dsmatrix --home-dir /data/workspace/home --no-create-home dsmatrix \
-    && mkdir -p /data/workspace /data/workspace/home && chown -R dsmatrix:dsmatrix /data/workspace
+    && groupadd --system --gid 10001 dsmatrix && useradd --system --uid 10001 --gid 10001 --home-dir /data/workspace/home --no-create-home dsmatrix \
+    && mkdir -p /data/workspace /data/workspace/home && chown -R 10001:10001 /data/workspace
 WORKDIR /repo
 COPY --from=builder /repo/node_modules /repo/node_modules
 COPY --from=builder /repo/package.json /repo/pnpm-workspace.yaml /repo/LICENSE /repo/NOTICE ./
@@ -70,9 +70,10 @@ ENV NODE_ENV=production \
   DSMATRIX_KNOWLEDGE_PLUGIN=/repo/.build/knowledge-plugin/lib/index.js \
   DSMATRIX_ENTERPRISE_HOST_PLUGIN=/repo/.build/enterprise-host-plugin/lib/index.js \
   DSH_TELEMETRY_DISABLED=1 \
+  TINI_SUBREAPER=1 \
   DSH_PRO_PLUGIN_MANAGER_GUARD=/repo/.build/pro-plugin-manager-guard.cjs \
   DSH_BIN=/repo/upstream/deepseek-harness/apps/cli/lib/bin.js
-USER dsmatrix
+USER 10001:10001
 WORKDIR /data/workspace
 EXPOSE 3080
 ENTRYPOINT ["/usr/bin/tini", "--", "node", "/repo/packages/runner/src/cli.ts"]

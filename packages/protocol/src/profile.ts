@@ -32,7 +32,7 @@ export interface KnowledgeLibraryRef {
 export type KnowledgeLibraryEntry = string | KnowledgeLibraryRef
 
 const WINDOWS_INVALID_CHARS = /[<>:"|?*]/
-const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i
+const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\s*(?:\..*)?)?$/i
 
 export function normalizeFolderPrefix(raw: string): string {
   if (typeof raw !== 'string') throw new Error('pathPrefix must be a string')
@@ -40,6 +40,7 @@ export function normalizeFolderPrefix(raw: string): string {
   if (unified.trim() === '') return ''
   const trimmed = unified.replace(/^\/+|\/+$/g, '')
   if (trimmed === '') return ''
+  if (trimmed.length > 240) throw new Error('pathPrefix exceeds 240 characters')
   for (const part of trimmed.split('/')) {
     if (part === '' || part === '.' || part === '..') throw new Error('pathPrefix contains an invalid segment')
     if (part.trim() !== part || part.endsWith('.')) throw new Error('pathPrefix segment has invalid whitespace or dot')
@@ -53,7 +54,7 @@ export function normalizeFolderPrefix(raw: string): string {
   return trimmed
 }
 
-function normalizeKnowledgeLibrary(entries: readonly KnowledgeLibraryEntry[]): KnowledgeLibraryEntry[] {
+export function normalizeKnowledgeLibrary(entries: readonly KnowledgeLibraryEntry[]): KnowledgeLibraryEntry[] {
   const out: KnowledgeLibraryEntry[] = []
   const seen = new Set<string>()
   for (const entry of entries) {

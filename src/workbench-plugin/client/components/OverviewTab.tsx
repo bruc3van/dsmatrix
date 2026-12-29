@@ -3,7 +3,7 @@ import { describeAgentRuntime } from '../shared/agent-runtime-copy.ts'
 import { formatSessionDisplayTitle } from '../shared/exec-format.ts'
 import { formatQuotaRuleLine } from '../shared/quota-format.ts'
 import { formatDeniedTools } from '../shared/tool-labels.ts'
-import type { SettingsSectionId, WorkbenchTabId } from '../bridge.ts'
+import type { ExecutionDispatchDraft, SettingsSectionId, WorkbenchTabId } from '../bridge.ts'
 import {
   AccountOrgIcon,
   ChevronRightIcon,
@@ -42,6 +42,7 @@ export interface OverviewTabProps {
   t: TranslateFn
   onSelectTab: (tab: WorkbenchTabId) => void
   onSelectSettingsSection?: (section: SettingsSectionId) => void
+  onDispatchSession?: (draft: ExecutionDispatchDraft) => void
   onRefreshQuotas?: () => Promise<void>
   onRefreshSessions?: () => Promise<void>
   onClearQuotaHighlight?: (epoch?: number) => void
@@ -91,6 +92,7 @@ export function OverviewTab({
   t,
   onSelectTab,
   onSelectSettingsSection,
+  onDispatchSession,
   onRefreshQuotas,
   onRefreshSessions,
   onClearQuotaHighlight,
@@ -266,12 +268,6 @@ export function OverviewTab({
                     {workspaceSummary.pendingWorkspaceKind === 'virtual_desktop' && (
                       <span className="dsh_wb_tag is-warn">{t('wb.overview.workspaceEscalating')}</span>
                     )}
-                    {workspaceSummary.browserPoolEnabled && (
-                      <span className="dsh_wb_tag is-ok">{t('wb.overview.workspaceBrowserPoolOn')}</span>
-                    )}
-                    {workspaceSummary.autoEscalate && !workspaceSummary.lockedByAdmin && (
-                      <span className="dsh_wb_tag">{t('wb.overview.workspaceAutoEscalateOn')}</span>
-                    )}
                     {workspaceSummary.lockedByAdmin && (
                       <span className="dsh_wb_tag is-warn">{t('wb.overview.workspaceLockedByAdmin')}</span>
                     )}
@@ -330,6 +326,24 @@ export function OverviewTab({
                 <>
                   <dt>{t('wb.overview.lastCheck')}</dt>
                   <dd>{formatTime(ent.lastCheckedAt, chinese)}</dd>
+                </>
+              )}
+              {status.runtimeEnvironment === 'web_managed' && workspaceSummary !== null && (
+                <>
+                  <dt>{t('wb.overview.workspaceCapabilities')}</dt>
+                  <dd>
+                    <div className="dsh_wb_chips">
+                      {workspaceSummary.browserPoolEnabled && (
+                        <span className="dsh_wb_tag is-ok">{t('wb.overview.workspaceBrowserPoolOn')}</span>
+                      )}
+                      {workspaceSummary.autoEscalate && !workspaceSummary.lockedByAdmin && (
+                        <span className="dsh_wb_tag">{t('wb.overview.workspaceAutoEscalateOn')}</span>
+                      )}
+                      {!workspaceSummary.browserPoolEnabled && (!workspaceSummary.autoEscalate || workspaceSummary.lockedByAdmin) && (
+                        <span>{t('wb.overview.none')}</span>
+                      )}
+                    </div>
+                  </dd>
                 </>
               )}
               <dt>{t('wb.overview.webSearch')}</dt>
@@ -543,6 +557,15 @@ export function OverviewTab({
                         {formatTime(item.updatedAt, chinese)}
                       </div>
                     </div>
+                    {onDispatchSession !== undefined && sid !== '' && kind !== 'headless_runner' && (
+                      <button
+                        type="button"
+                        className="dsh_wb_btn"
+                        onClick={() => { onDispatchSession({ deviceId: item.deviceId, sessionId: sid }) }}
+                      >
+                        {t('wb.overview.sessionContinueBtn')}
+                      </button>
+                    )}
                   </div>
                 )
               })}

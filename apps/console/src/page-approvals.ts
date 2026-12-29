@@ -1,7 +1,7 @@
 import { api, approvalKindLabel, approvalStatusMeta, errorMessage, handleUnauthorized, isAbortError, mapApiError } from './api.ts'
 import { t, tf } from './i18n.ts'
 import {
-  badge, busy, button, checkboxCard, empty, field, h, hasOpenDialog, openDialog, pageHead, panel, pill, readOnlyBanner, select, setFieldError, table, timestamp, toast,
+  automationNavTabs, badge, busy, button, checkboxCard, empty, field, h, hasOpenDialog, openDialog, pageHead, panel, pill, readOnlyBanner, select, setFieldError, table, timestamp, toast,
 } from './ui.ts'
 import type { ConsoleApprovalRecord, ConsoleContext } from './types.ts'
 
@@ -570,12 +570,13 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       ? readOnlyBanner(t('安全保密管理员可查看审批记录与脱敏参数；成员业务截屏与远程接管会话按三员隔离不开放'))
       : null
 
-  ctx.render([{ label: t('审批与接管') }], [
+  ctx.render([{ label: t('任务与审批') }], [
     pageHead({
-      title: t('审批与接管'),
+      title: t('任务与审批'),
       badges: [urgencyBadge],
       actions: [button(t('刷新'), { iconName: 'refresh', onclick: () => { void ctx.refresh() } })],
     }),
+    automationNavTabs('approvals', ctx.counts),
     roleBanner,
     panel({
       title: t('审批列表'),

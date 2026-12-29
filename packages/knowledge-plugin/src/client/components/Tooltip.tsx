@@ -5,6 +5,7 @@ export interface TooltipProps {
   label: string
   side?: 'top' | 'bottom'
   className?: string
+  wrapperRole?: string
   children: React.ReactNode
 }
 
@@ -32,7 +33,7 @@ function isFocusVisible(target: EventTarget | null): boolean {
   }
 }
 
-export function Tooltip({ label, side = 'top', className, children }: TooltipProps) {
+export function Tooltip({ label, side = 'top', className, wrapperRole, children }: TooltipProps) {
   const [open, setOpen] = useState(false)
   const [coords, setCoords] = useState<TooltipCoords | null>(null)
   const triggerRef = useRef<HTMLSpanElement | null>(null)
@@ -93,6 +94,7 @@ export function Tooltip({ label, side = 'top', className, children }: TooltipPro
   return (
     <span
       ref={triggerRef}
+      role={wrapperRole}
       className={className !== undefined && className !== '' ? `dsh_kb_tooltipAnchor ${className}` : 'dsh_kb_tooltipAnchor'}
       onMouseEnter={() => {
         if (label !== '' && canHover()) setOpen(true)

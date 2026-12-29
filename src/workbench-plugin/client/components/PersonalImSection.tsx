@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { encodeQrMatrix, qrMatrixToSvgPath } from '@dsmatrix/protocol/qr-matrix'
 import { ConfirmModal } from './ConfirmModal.tsx'
 import type {
@@ -61,6 +61,22 @@ export function PersonalImSection({ bridge, t }: PersonalImSectionProps) {
   const [qrError, setQrError] = useState<string | null>(null)
   const [unbindTarget, setUnbindTarget] = useState<PersonalImAccountView | null>(null)
   const mountedRef = useRef<boolean>(true)
+  const qrSessionRef = useRef<PersonalWeixinQrSessionView | null>(qrSession)
+  qrSessionRef.current = qrSession
+
+  const qrRendered = useMemo<{ path: string; size: number }>(() => {
+    const content = qrSession?.qrContent.trim() ?? ''
+    if (content === '') return { path: '', size: 0 }
+    try {
+      const matrix = encodeQrMatrix(content)
+      const rendered = qrMatrixToSvgPath(matrix, 4)
+      return { path: rendered.pathData, size: rendered.size }
+    } catch (_qrEncodeFailed) {
+      // Fall back to error state if payload exceeds supported QR version capacity.
+      return { path: '', size: 0 }
+    }
+  }, [qrSession?.qrContent])
+  const qrRenderFailed = qrSession !== null && (qrRendered.path === '' || qrRendered.size <= 0)
 
   useEffect(() => {
     mountedRef.current = true
@@ -99,8 +115,16 @@ export function PersonalImSection({ bridge, t }: PersonalImSectionProps) {
   const bindCodeExpiresMs = bindCode ? Date.parse(bindCode.info.expiresAt) : 0
   useEffect(() => {
     if (bindCode === null || !Number.isFinite(bindCodeExpiresMs)) return
-    const timer = setInterval(() => {
+    if (Date.now() >= bindCodeExpiresMs) {
       setNowMs(Date.now())
+      return
+    }
+    const timer = setInterval(() => {
+      const now = Date.now()
+      setNowMs(now)
+      if (now >= bindCodeExpiresMs) {
+        clearInterval(timer)
+      }
     }, 1000)
     return () => { clearInterval(timer) }
   }, [bindCode, bindCodeExpiresMs])
@@ -108,6 +132,7 @@ export function PersonalImSection({ bridge, t }: PersonalImSectionProps) {
   useEffect(() => {
     if (
       qrSession === null
+      || qrRenderFailed
       || qrStatus === 'confirmed'
       || qrStatus === 'expired'
       || qrStatus === 'denied'
@@ -149,7 +174,7 @@ export function PersonalImSection({ bridge, t }: PersonalImSectionProps) {
       active = false
       clearInterval(timer)
     }
-  }, [bridge.connection, loadStatus, qrSession, qrStatus, t])
+  }, [bridge.connection, loadStatus, qrRenderFailed, qrSession, qrStatus, t])
 
   const handleStartWeixinQr = useCallback(async () => {
     if (typeof bridge.connection.startEnterpriseWeixinQr !== 'function') return
@@ -160,14 +185,26 @@ export function PersonalImSection({ bridge, t }: PersonalImSectionProps) {
       const res = await bridge.connection.startEnterpriseWeixinQr()
       if (!mountedRef.current) return
       if (!res.ok || res.session === undefined) {
-        setNotice({ text: formatImError(res.error, t, 'wb.im.opFail'), isError: true })
+        const msg = formatImError(res.error, t, 'wb.im.opFail')
+        if (qrSessionRef.current !== null) {
+          setQrStatus('error')
+          setQrError(msg)
+        } else {
+          setNotice({ text: msg, isError: true })
+        }
       } else {
         setQrSession(res.session)
         setQrStatus('pending')
       }
     } catch (err) {
       if (mountedRef.current) {
-        setNotice({ text: formatImError(err instanceof Error ? err.message : String(err), t, 'wb.im.opFail'), isError: true })
+        const msg = formatImError(err instanceof Error ? err.message : String(err), t, 'wb.im.opFail')
+        if (qrSessionRef.current !== null) {
+          setQrStatus('error')
+          setQrError(msg)
+        } else {
+          setNotice({ text: msg, isError: true })
+        }
       }
     } finally {
       if (mountedRef.current) setBusy(false)
@@ -202,9 +239,10 @@ export function PersonalImSection({ bridge, t }: PersonalImSectionProps) {
   }, [handleStartWeixinQr])
 
   const handleQrCancel = useCallback(() => {
+    if (busy) return
     setQrSession(null)
     setQrError(null)
-  }, [])
+  }, [busy])
 
   const handleUnbindConfirm = useCallback(() => {
     void handleConfirmUnbind()
@@ -248,20 +286,8 @@ export function PersonalImSection({ bridge, t }: PersonalImSectionProps) {
     }
   }
 
-  let qrSvgPath = ''
-  let qrSvgSize = 0
-  if (qrSession !== null && qrSession.qrContent.trim() !== '') {
-    try {
-      const matrix = encodeQrMatrix(qrSession.qrContent)
-      const rendered = qrMatrixToSvgPath(matrix, 4)
-      qrSvgSize = rendered.size
-      qrSvgPath = rendered.pathData
-    } catch (_qrEncodeFailed) {
-      // Fall back to text status if payload exceeds supported QR version capacity.
-      qrSvgPath = ''
-      qrSvgSize = 0
-    }
-  }
+  const qrSvgPath = qrRendered.path
+  const qrSvgSize = qrRendered.size
 
   const weixinAccounts = (data?.personalAccounts ?? []).filter((a) => a.provider === 'weixin')
   const anyEnabled = data !== null && (data.personalDmEnabled || data.personalWeixinEnabled)
@@ -321,15 +347,18 @@ export function PersonalImSection({ bridge, t }: PersonalImSectionProps) {
                             {bot.identityMatched ? t('wb.im.matched') : t('wb.im.unmatched')}
                           </span>
                         </div>
+                        {bot.identityMatched && (
+                          <div className="dsh_wb_imRowMeta">{t('wb.im.matchedReadyHint')}</div>
+                        )}
                       </div>
                       <div className="dsh_wb_imRowActions">
                         <button
                           type="button"
-                          className="dsh_wb_btn"
+                          className={`dsh_wb_btn${bot.identityMatched ? ' is-ghost' : ''}`}
                           disabled={busy}
                           onClick={() => { void handleGenerateBindCode(bot.provider, bot.id) }}
                         >
-                          {t('wb.im.generateBindCode')}
+                          {bot.identityMatched ? t('wb.im.regenerateBindCode') : t('wb.im.generateBindCode')}
                         </button>
                       </div>
                     </div>
@@ -416,12 +445,13 @@ export function PersonalImSection({ bridge, t }: PersonalImSectionProps) {
           detail={t('wb.im.weixinQrDesc')}
           confirmLabel={t('wb.im.weixinQrRefresh')}
           cancelLabel={t('wb.im.weixinQrClose')}
+          hideConfirm={!qrRenderFailed && (qrStatus === 'pending' || qrStatus === 'scanned')}
           busy={busy}
           onConfirm={handleQrConfirm}
           onCancel={handleQrCancel}
         >
           <div className="dsh_wb_imQrWrap">
-            {qrSvgPath !== '' && qrSvgSize > 0 ? (
+            {!qrRenderFailed ? (
               <div className="dsh_wb_imQrCanvas">
                 <svg
                   className="dsh_wb_imQrSvg"
@@ -435,17 +465,19 @@ export function PersonalImSection({ bridge, t }: PersonalImSectionProps) {
             ) : (
               <div className="dsh_wb_caption is-err" role="alert">{t('wb.im.weixinQrRenderFail')}</div>
             )}
-            <div className="dsh_wb_imRowMeta" role="status">
-              {qrStatus === 'scanned'
-                ? t('wb.im.weixinQrScanned')
-                : qrStatus === 'expired'
-                  ? t('wb.im.weixinQrExpired')
-                  : qrStatus === 'denied'
-                    ? (qrError ?? t('wb.im.weixinQrDenied'))
-                    : qrStatus === 'error'
-                      ? (qrError ?? t('wb.im.opFail'))
-                      : t('wb.im.weixinQrPending')}
-            </div>
+            {(!qrRenderFailed || qrError !== null) && (
+              <div className="dsh_wb_imRowMeta" role="status">
+                {qrStatus === 'scanned'
+                  ? t('wb.im.weixinQrScanned')
+                  : qrStatus === 'expired'
+                    ? t('wb.im.weixinQrExpired')
+                    : qrStatus === 'denied'
+                      ? (qrError ?? t('wb.im.weixinQrDenied'))
+                      : qrStatus === 'error'
+                        ? (qrError ?? t('wb.im.opFail'))
+                        : t('wb.im.weixinQrPending')}
+              </div>
+            )}
           </div>
         </ConfirmModal>
       )}

@@ -80,7 +80,7 @@ import { startRetention } from './retention.ts'
 import { createClientReleaseStore, isClientUpdatePlatform, type ClientReleaseStore } from './client-releases.ts'
 import { createDownloadLimiter } from './download-throttle.ts'
 import {
-  classifyPreview, createKnowledgeStore, decodeKbHeader, formatRfc5987Attachment, KB_DEVICE_TOKEN_RENEW_BEFORE_MS, KB_TOKEN_PREFIX,
+  classifyPreview, collectDepartmentSubtreeIds, createKnowledgeStore, decodeKbHeader, formatRfc5987Attachment, KB_DEVICE_TOKEN_RENEW_BEFORE_MS, KB_TOKEN_PREFIX,
   matchesIfNoneMatch, normalizeFolderPrefix, normalizeRelPath, type KbPermissionInput,
 } from './knowledge-store.ts'
 import { createRuntimePackStore, type RuntimePackStore } from './runtime-packs.ts'
@@ -88,7 +88,7 @@ import { installMcpProxy, MCP_PROXY_PREFIX } from './mcp-proxy.ts'
 import { createSharedGatewayBudget, installProxy, PROXY_PREFIX } from './proxy.ts'
 import { createSecurityStore, validateSecurityPolicyUpdate, type SecurityStore } from './security-store.ts'
 import { createStore, isFullOrSplitAdminRole, PASSWORD_LOGIN_MODES, passwordLoginModeOf, ROLES, tenantBranding, tenantClientDownloadPortal, tenantClientUpdatePolicy, tenantPluginRegistry, type BindingTarget, type PasswordLoginMode, type Role, type Store, type TenantRecord, type User } from './store.ts'
-import { createWebProxy, signVncLaunchTicket, verifyVncLaunchTicket, WEB_COOKIE, type WebProxy } from './web-proxy.ts'
+import { createWebProxy, signVncLaunchTicket, verifyVncLaunchTicket, VNC_SESSION_COOKIE, vncSessionCookieName, WEB_COOKIE, type VncLaunchTicketPayload, type WebProxy } from './web-proxy.ts'
 import { createWebWorkspaceStore, resolveWorkspaceTierSpec, validateUserPreferencesInput, type WebWorkspaceRow, type WebWorkspaceStore } from './web-workspace-store.ts'
 import { renderVncTakeoverPage, VNC_VIEWER_CSP, VNC_VIEWER_CSS, VNC_VIEWER_JS } from './vnc-page.ts'
 
@@ -155,6 +155,7 @@ export interface App {
   webWorkspaceStore: WebWorkspaceStore
   webProxy: WebProxy
   scheduler: SchedulerHandle
+  revisionNotifier: ReturnType<typeof createRevisionNotifier>
   reconcileWorkspacesNow(now?: number, opts?: { graceMs?: number; staleStartingMs?: number }): Promise<{
     stoppedOrphans: number
     syncedToSleeping: number
@@ -420,8 +421,13 @@ export async function createApp(options: AppOptions): Promise<App> {
       revisionNotifier.notify('refresh_reused')
     },
     onSessionRevoked: ({ sessionId, userId }) => {
-      if (sessionId !== undefined) webProxyRef.current?.revokeSession(sessionId)
-      else if (userId !== undefined) webProxyRef.current?.revokeUser(userId)
+      if (sessionId !== undefined) {
+        webProxyRef.current?.revokeSession(sessionId)
+        void revisionNotifier.notify(`ws_rev_s:${sessionId}`)
+      } else if (userId !== undefined) {
+        webProxyRef.current?.revokeUser(userId)
+        void revisionNotifier.notify(`ws_rev_u:${userId}`)
+      }
     },
   })
   const initialTenant = await store.tenant()
@@ -601,7 +607,35 @@ export async function createApp(options: AppOptions): Promise<App> {
       await imOutboundRef.current?.notifyRunTerminal(run).catch(() => undefined)
       await imDispatchRef.current?.onSessionRunTerminal(run).catch(() => undefined)
     },
+    onRunEvents: async (run, events) => {
+      await imOutboundRef.current?.notifyRunProgress(run, events).catch(() => undefined)
+    },
   })
+  const openImArtifactBuffer = async (sha256: string, maxBytes: number): Promise<Buffer | undefined> => {
+    const opened = await openArtifactStream(db, store.tenantId, config.artifactsDir, sha256)
+    if (opened === undefined) return undefined
+    if (Number(opened.sizeBytes) > maxBytes) {
+      opened.stream.destroy()
+      return undefined
+    }
+    const chunks: Buffer[] = []
+    let total = 0
+    try {
+      for await (const raw of opened.stream) {
+        const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(String(raw), 'utf8')
+        total += chunk.byteLength
+        if (total > maxBytes) {
+          opened.stream.destroy()
+          return undefined
+        }
+        chunks.push(chunk)
+      }
+    } catch (_streamErr) {
+      // Unreadable artifact blob returns undefined so outbox marks it dead cleanly.
+      return undefined
+    }
+    return Buffer.concat(chunks)
+  }
   const imOutbound: ImOutbound = createImOutbound({
     config,
     store,
@@ -610,9 +644,15 @@ export async function createApp(options: AppOptions): Promise<App> {
     webhookSender: imWebhookSender,
     getGatewayClient: () => imGatewayClient,
     redactText: (text: string) => approvalStore.redactText(text),
+    redactTextFull: (text: string, scanOpts) => approvalStore.redactTextFull(text, scanOpts),
     resolveImPolicy: (person) => composer.effectiveImPolicy(person),
     isAdminRole: isFullOrSplitAdminRole,
     formatErrorSummary: formatImErrorSummary,
+    openArtifactBuffer: openImArtifactBuffer,
+    getArtifactById: (artifactId: string) => automationStore.getRunArtifactById(artifactId),
+    onPollTick: async () => {
+      await imDispatchRef.current?.drainIdleSessionQueues().catch(() => undefined)
+    },
   })
   imOutboundRef.current = imOutbound
   imOutbound.startWorker()
@@ -750,6 +790,7 @@ export async function createApp(options: AppOptions): Promise<App> {
           }
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err)
+          console.error('[escalation] workspace swap failed:', workspaceId, message)
           await webWorkspaceStore.updateWorkspace(workspaceId, {
             status: 'error',
             workspaceKind: previousKind,
@@ -1461,10 +1502,23 @@ export async function createApp(options: AppOptions): Promise<App> {
       throw new HttpError(429, 'rate_limited', 'Too many device authorization requests from this IP.')
     }
   }
+  const APPROVAL_DECISION_PATH_RE = /^\/v1\/approvals\/[^/]+\/decision$/u
+  function isDeviceSignedRequest(headers: Record<string, string | string[] | undefined>): boolean {
+    const authHeader = headers['authorization']
+    return typeof authHeader === 'string' && authHeader.startsWith('Bearer ') && typeof headers[DEVICE_ID_HEADER] === 'string'
+  }
+  function isJsonContentType(headers: Record<string, string | string[] | undefined>): boolean {
+    const raw = headers['content-type']
+    const value = (Array.isArray(raw) ? raw[0] : raw) ?? ''
+    const mediaType = value.split(';', 1)[0]?.trim().toLowerCase() ?? ''
+    return mediaType === 'application/json'
+  }
   function crossSiteWrite(req: { method?: string; headers: Record<string, string | string[] | undefined> }, pathname: string): boolean {
     const method = (req.method ?? 'GET').toUpperCase()
     if (method === 'GET' || method === 'HEAD') return false
-    if (!pathname.startsWith('/admin/api/') && !AUTH_POST_PATHS.has(pathname)) return false
+    const isApprovalDecision = APPROVAL_DECISION_PATH_RE.test(pathname)
+    if (!pathname.startsWith('/admin/api/') && !AUTH_POST_PATHS.has(pathname) && !isApprovalDecision) return false
+    if (isApprovalDecision && isDeviceSignedRequest(req.headers)) return false
     const origin = req.headers['origin']
     const site = req.headers['sec-fetch-site']
     // Read each time: tests (and the demo) learn their port only after start.
@@ -1803,7 +1857,10 @@ export async function createApp(options: AppOptions): Promise<App> {
     const cookie = cookies(ctx.req)[WEB_COOKIE]
     if (cookie !== undefined && cookie !== '') {
       const done = await auth.webLogout(cookie)
-      if (done !== undefined) webProxy.revokeSession(done.sessionId)
+      if (done !== undefined) {
+        webProxy.revokeSession(done.sessionId)
+        await revisionNotifier.notify(`ws_rev_s:${done.sessionId}`)
+      }
     }
     setCookie(ctx.res, WEB_COOKIE, '', { secure: secureCookies, maxAge: 0, path: '/' })
     sendJson(ctx.res, 200, { ok: true })
@@ -1906,9 +1963,11 @@ export async function createApp(options: AppOptions): Promise<App> {
     const pendingKind: WebWorkspaceKind | null = ws.pending_workspace_kind === 'virtual_desktop' || ws.pending_workspace_kind === 'web'
       ? ws.pending_workspace_kind
       : null
+    const wakeError = ws.status !== 'running' ? webProxy.getLastWakeError(ws.id) : undefined
     sendJson(ctx.res, 200, {
       id: ws.id,
-      status: ws.status,
+      status: wakeError !== undefined ? 'error' : ws.status,
+      ...(wakeError !== undefined ? { error: wakeError } : {}),
       workspaceKind: wsKind,
       pendingWorkspaceKind: pendingKind,
       ready: ws.status === 'running' && pendingKind === null && ws.internal_endpoint !== null && ws.internal_endpoint !== '',
@@ -3348,6 +3407,12 @@ export async function createApp(options: AppOptions): Promise<App> {
       gateway: config.gateway.kind,
       gatewayCredential: config.gateway.credential,
       publicUrl: config.publicUrl,
+      features: {
+        orchestrator: orchestratorClient !== undefined,
+        virtualDesktop: config.orchestrator?.virtualDesktopImage !== undefined,
+        browserPool: browserGateway.isConfigured(),
+        imGateway: imGatewayClient !== undefined,
+      },
       ...config.gateway.kind === 'direct' && {
         gatewayUrl: config.publicUrl + PROXY_PREFIX,
         mcpGatewayUrl: config.publicUrl + MCP_PROXY_PREFIX,
@@ -4020,23 +4085,37 @@ export async function createApp(options: AppOptions): Promise<App> {
     const nodeId = ctx.params['id'] ?? ''
     const requestedApprovalId = ctx.url.searchParams.get('approvalId') ?? undefined
     const ticketParam = ctx.url.searchParams.get('ticket') ?? ''
+    const reqCookies = cookies(ctx.req)
     let actor: ApprovalActor | undefined
     let isConsoleAuth = false
-    if (ticketParam !== '') {
-      const verified = verifyVncLaunchTicket(config.secret, ticketParam)
+    let verifiedTicket: VncLaunchTicketPayload | undefined
+    let authViaQueryTicket = false
+    const scopedVncCookie = requestedApprovalId !== undefined && requestedApprovalId !== ''
+      ? (reqCookies[vncSessionCookieName(requestedApprovalId)] ?? '')
+      : ''
+    const ticketCandidates: Array<{ value: string; fromQuery: boolean }> = [
+      { value: ticketParam, fromQuery: true },
+      { value: scopedVncCookie, fromQuery: false },
+      { value: reqCookies[VNC_SESSION_COOKIE] ?? '', fromQuery: false },
+    ]
+    for (const candidate of ticketCandidates) {
+      if (candidate.value === '' || actor !== undefined) continue
+      const parsedTicket = verifyVncLaunchTicket(config.secret, candidate.value)
       if (
-        verified !== undefined
-        && verified.tenantId === store.tenantId
-        && (requestedApprovalId === undefined || verified.approvalId === requestedApprovalId)
+        parsedTicket !== undefined
+        && parsedTicket.tenantId === store.tenantId
+        && (requestedApprovalId === undefined || parsedTicket.approvalId === requestedApprovalId)
       ) {
-        const person = await store.user(verified.userId)
+        const person = await store.user(parsedTicket.userId)
         if (person !== undefined && person.status === 'active') {
           actor = await resolvePersonApprovalActor(person)
+          verifiedTicket = parsedTicket
+          authViaQueryTicket = candidate.fromQuery
         }
       }
     }
     if (actor === undefined) {
-      const webToken = cookies(ctx.req)[WEB_COOKIE]
+      const webToken = reqCookies[WEB_COOKIE]
       if (webToken !== undefined && webToken !== '') {
         const sessionCheck = await auth.authenticateWeb(webToken, { touch: true })
         if (sessionCheck.status === 'ok') {
@@ -4059,7 +4138,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       }
       throw new HttpError(401, 'unauthorized')
     }
-    const lang = pageLanguage(ctx.req.headers['accept-language'], ctx.url.searchParams.get('lang') ?? cookies(ctx.req)[LANG_COOKIE])
+    const lang = pageLanguage(ctx.req.headers['accept-language'], ctx.url.searchParams.get('lang') ?? reqCookies[LANG_COOKIE])
     const zh = lang === 'zh'
     const denyVnc = (code: string, apiMsg: string, zhTitle: string, enTitle: string, zhMsg: string, enMsg: string): boolean => {
       if (acceptsHtml(ctx.req)) {
@@ -4098,7 +4177,19 @@ export async function createApp(options: AppOptions): Promise<App> {
       )
       return
     }
-    const approval = await approvalStore.findActiveTakeoverForDevice(workspace.device_id, requestedApprovalId)
+    if (verifiedTicket !== undefined && verifiedTicket.deviceId !== workspace.device_id) {
+      denyVnc(
+        'forbidden',
+        'ticket does not match target virtual desktop',
+        '无权访问该远程接管会话',
+        'Remote takeover access denied',
+        '该接管凭证与目标虚拟桌面不匹配，请从工作台重新打开。',
+        'This takeover ticket does not match the target virtual desktop. Reopen it from the workbench.',
+      )
+      return
+    }
+    const effectiveApprovalId = requestedApprovalId ?? verifiedTicket?.approvalId
+    const approval = await approvalStore.findActiveTakeoverForDevice(workspace.device_id, effectiveApprovalId)
     if (approval === undefined || approval.user_id !== workspace.user_id || approval.device_id !== workspace.device_id) {
       denyVnc(
         'forbidden',
@@ -4135,6 +4226,26 @@ export async function createApp(options: AppOptions): Promise<App> {
     const decisionEndpoint = isConsoleAuth
       ? `/admin/api/approvals/${encodeURIComponent(approval.id)}/decision`
       : `/v1/approvals/${encodeURIComponent(approval.id)}/decision`
+    if (authViaQueryTicket && verifiedTicket !== undefined) {
+      const nowMs = Date.now()
+      const expiresAtMs = Number(approval.expires_at)
+      const maxAge = Math.max(1, Math.ceil((expiresAtMs - nowMs) / 1000))
+      const sessionCookieValue = signVncLaunchTicket(config.secret, {
+        v: 1,
+        tenantId: store.tenantId,
+        userId: verifiedTicket.userId,
+        deviceId: workspace.device_id,
+        approvalId: approval.id,
+        iat: nowMs,
+        exp: expiresAtMs,
+      })
+      setCookie(ctx.res, vncSessionCookieName(approval.id), sessionCookieValue, {
+        secure: secureCookies,
+        maxAge,
+        path: '/v1/',
+        sameSite: 'Strict',
+      })
+    }
     const html = renderVncTakeoverPage({
       lang,
       deviceId: workspace.device_id,
@@ -4143,7 +4254,6 @@ export async function createApp(options: AppOptions): Promise<App> {
       reason: approval.reason,
       expiresAtMs: Number(approval.expires_at),
       decisionEndpoint,
-      ...(ticketParam !== '' ? { ticket: ticketParam } : {}),
       canDecide,
     })
     ctx.res.writeHead(200, {
@@ -4213,20 +4323,127 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
   }
 
+  const MAX_MEMBER_RUN_LIST_PROMPT_CHARS = 512
+  const MAX_MEMBER_RUN_LIST_ERROR_CHARS = 512
+  const MAX_MEMBER_RUNS_LIST_BYTES = 768 * 1024
+
+  const parseRunListCursor = (raw: string | null): { queuedAt: number; id: string } | undefined => {
+    if (raw === null || raw.trim() === '') return undefined
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(Buffer.from(raw.trim(), 'base64url').toString('utf8'))
+    } catch (_badCursor) {
+      // Malformed cursor query parameter is rejected cleanly.
+      throw new HttpError(400, 'invalid_cursor', 'invalid pagination cursor')
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new HttpError(400, 'invalid_cursor', 'invalid pagination cursor')
+    }
+    const rec = parsed as Record<string, unknown>
+    if (typeof rec['q'] !== 'number' || !Number.isSafeInteger(rec['q']) || rec['q'] < 0 || typeof rec['i'] !== 'string' || rec['i'].trim() === '') {
+      throw new HttpError(400, 'invalid_cursor', 'invalid pagination cursor')
+    }
+    return { queuedAt: rec['q'], id: rec['i'].trim() }
+  }
+
+  const encodeRunListCursor = (row: { queued_at: number; id: string }): string =>
+    Buffer.from(JSON.stringify({ q: Number(row.queued_at), i: row.id }), 'utf8').toString('base64url')
+
+  const formatMemberRunListItem = (
+    r: NonNullable<Awaited<ReturnType<typeof automationStore.getRun>>>,
+    protocol = PROTOCOL_VERSION,
+  ) => {
+    const legacy = protocol < 18
+    const mappedStatus = legacy && r.status === 'handed_off' ? 'cancelled' : r.status
+    const mappedTrigger = legacy && r.trigger_kind === 'escalation_resume' ? 'remote' : r.trigger_kind
+    const rawError = legacy && r.status === 'handed_off' && (r.error_summary === null || r.error_summary === '')
+      ? 'handed_off_to_virtual_desktop'
+      : r.error_summary
+    const promptTruncated = r.prompt.length > MAX_MEMBER_RUN_LIST_PROMPT_CHARS
+    const promptPreview = promptTruncated ? r.prompt.slice(0, MAX_MEMBER_RUN_LIST_PROMPT_CHARS) : r.prompt
+    const errorPreview = rawError !== null && rawError.length > MAX_MEMBER_RUN_LIST_ERROR_CHARS
+      ? rawError.slice(0, MAX_MEMBER_RUN_LIST_ERROR_CHARS)
+      : rawError
+    return {
+      id: r.id,
+      tenant_id: r.tenant_id,
+      job_id: r.job_id,
+      trigger_kind: mappedTrigger,
+      triggered_by: r.triggered_by,
+      user_id: r.user_id,
+      runner_id: r.runner_id,
+      device_id: r.device_id,
+      target_workspace_id: r.target_workspace_id ?? null,
+      parent_run_id: r.parent_run_id ?? null,
+      handed_off_to_run_id: r.handed_off_to_run_id ?? null,
+      parentRunId: r.parent_run_id ?? null,
+      handedOffToRunId: r.handed_off_to_run_id ?? null,
+      security_profile: r.security_profile,
+      permission_mode: r.permission_mode ?? null,
+      timeout_seconds: r.timeout_seconds ?? null,
+      dsh_session_id: r.dsh_session_id,
+      dshSessionId: r.dsh_session_id ?? null,
+      im_provider: r.im_provider ?? null,
+      imProvider: r.im_provider ?? null,
+      im_session_id: r.im_session_id ?? null,
+      imSessionId: r.im_session_id ?? null,
+      prompt: promptPreview,
+      promptTruncated,
+      final_reply_text: null,
+      hasFinalReply: typeof r.final_reply_text === 'string' && r.final_reply_text.trim() !== '',
+      status: mappedStatus,
+      attempt: r.attempt,
+      max_attempts: r.max_attempts,
+      exit_code: r.exit_code,
+      exit_signal: r.exit_signal,
+      timed_out: r.timed_out,
+      cancelled: r.cancelled,
+      final_reason: r.final_reason,
+      error_summary: errorPreview,
+      queued_at: r.queued_at,
+      started_at: r.started_at,
+      finished_at: r.finished_at,
+      input_tokens: r.input_tokens,
+      cache_read_tokens: r.cache_read_tokens,
+      output_tokens: r.output_tokens,
+      cost_micros: r.cost_micros,
+      mcp_calls: r.mcp_calls,
+      denial_count: r.denial_count,
+    }
+  }
+
   router.get(API.runs, async (ctx) => {
     const { person, protocol } = await device(ctx)
     const limit = parseBoundedInt(ctx.url.searchParams.get('limit'), 50, 1, 200)
     const statusFilter = ctx.url.searchParams.get('status') ?? undefined
-    const [runs, ownedSvcResult] = await Promise.all([
+    const deviceIdFilter = ctx.url.searchParams.get('deviceId')?.trim() || undefined
+    const cursor = parseRunListCursor(ctx.url.searchParams.get('cursor'))
+    const ownedCursor = parseRunListCursor(ctx.url.searchParams.get('ownedCursor'))
+    const ownedServiceAccounts = await automationStore.listOwnedServiceAccounts(person.id)
+    const ownedServiceIds = ownedServiceAccounts.map((s) => s.id)
+    const [rawRuns, ownedSvcResult] = await Promise.all([
       automationStore.listRuns({
         userId: person.id,
         includeTriggeredBy: true,
+        excludeUserIds: ownedServiceIds.length > 0 ? ownedServiceIds : undefined,
         status: statusFilter,
-        limit,
+        deviceId: deviceIdFilter,
+        cursor,
+        limit: limit + 1,
       }),
-      automationStore.listRunsForOwnedServiceAccounts(person.id, { status: statusFilter, limit }),
+      ownedServiceIds.length > 0
+        ? automationStore.listRunsForOwnedServiceAccounts(person.id, {
+            status: statusFilter,
+            deviceId: deviceIdFilter,
+            cursor: ownedCursor,
+            limit: limit + 1,
+          })
+        : Promise.resolve({ runs: [], serviceNameById: new Map<string, string>() }),
     ])
-    const ownedServiceRuns = ownedSvcResult.runs
+    let hasMore = rawRuns.length > limit
+    const runs = hasMore ? rawRuns.slice(0, limit) : rawRuns
+    let ownedServiceHasMore = ownedSvcResult.runs.length > limit
+    const ownedServiceRuns = ownedServiceHasMore ? ownedSvcResult.runs.slice(0, limit) : ownedSvcResult.runs
     const ownedSvcRunIds = new Set(ownedServiceRuns.map((r) => r.id))
     const personalRuns = runs.filter((r) => !ownedSvcRunIds.has(r.id))
     const allRuns = [...personalRuns, ...ownedServiceRuns]
@@ -4269,7 +4486,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       artsByRun.set(a.run_id, list)
     }
     const formatItem = (r: typeof allRuns[number], extra?: { serviceAccountId: string; serviceAccountName: string; jobName: string | null }) => {
-      const base = formatMemberRunBase(r, protocol)
+      const base = formatMemberRunListItem(r, protocol)
       return {
         ...base,
         ...(extra ?? {}),
@@ -4287,13 +4504,48 @@ export async function createApp(options: AppOptions): Promise<App> {
         cancelled: r.cancelled === 1,
       }
     }
+    const formattedPersonal = personalRuns.map((r) => formatItem(r))
+    const formattedOwned = ownedServiceRuns.map((r) => formatItem(r, {
+      serviceAccountId: r.user_id,
+      serviceAccountName: ownedSvcResult.serviceNameById.get(r.user_id) ?? r.user_id,
+      jobName: r.job_id !== null ? (jobNameById.get(r.job_id) ?? r.job_id) : null,
+    }))
+    // Enforce server-side response byte budget so list responses never exceed the desktop 1 MiB cap.
+    let usedBytes = 256
+    let personalBudgetTruncated = false
+    const keptPersonal: typeof formattedPersonal = []
+    const keptOwned: typeof formattedOwned = []
+    for (const item of formattedPersonal) {
+      const itemBytes = Buffer.byteLength(JSON.stringify(item), 'utf8') + 2
+      if (keptPersonal.length > 0 && usedBytes + itemBytes > MAX_MEMBER_RUNS_LIST_BYTES) {
+        hasMore = true
+        personalBudgetTruncated = true
+        break
+      }
+      keptPersonal.push(item)
+      usedBytes += itemBytes
+    }
+    for (const item of formattedOwned) {
+      const itemBytes = Buffer.byteLength(JSON.stringify(item), 'utf8') + 2
+      if (keptOwned.length > 0 && usedBytes + itemBytes > MAX_MEMBER_RUNS_LIST_BYTES) {
+        ownedServiceHasMore = true
+        break
+      }
+      keptOwned.push(item)
+      usedBytes += itemBytes
+    }
+    // Use the raw pre-filter tail row when no byte truncation occurred so pages filtered completely into ownedSvcRunIds still advance.
+    const personalCursorAnchor = personalBudgetTruncated && keptPersonal.length > 0
+      ? keptPersonal[keptPersonal.length - 1]
+      : (runs.length > 0 ? runs[runs.length - 1] : undefined)
+    const lastOwned = keptOwned.length > 0 ? keptOwned[keptOwned.length - 1] : undefined
     sendJson(ctx.res, 200, {
-      runs: personalRuns.map((r) => formatItem(r)),
-      ownedServiceRuns: ownedServiceRuns.map((r) => formatItem(r, {
-        serviceAccountId: r.user_id,
-        serviceAccountName: ownedSvcResult.serviceNameById.get(r.user_id) ?? r.user_id,
-        jobName: r.job_id !== null ? (jobNameById.get(r.job_id) ?? r.job_id) : null,
-      })),
+      runs: keptPersonal,
+      ownedServiceRuns: keptOwned,
+      hasMore,
+      nextCursor: hasMore && personalCursorAnchor !== undefined ? encodeRunListCursor(personalCursorAnchor) : null,
+      ownedServiceHasMore,
+      ownedServiceNextCursor: ownedServiceHasMore && lastOwned !== undefined ? encodeRunListCursor(lastOwned) : null,
     })
   })
 
@@ -4458,6 +4710,33 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 200, formatMemberRunBase(cancelled, protocol))
   })
 
+  router.post(API.deviceRunsEmergencyStop, async (ctx) => {
+    const { person, deviceId, body } = await device(ctx, { touchActivity: true })
+    const payload = (body !== null && typeof body === 'object' ? body : {}) as Record<string, unknown>
+    const reason = typeof payload['reason'] === 'string' && payload['reason'].trim() !== ''
+      ? payload['reason'].trim().slice(0, 128)
+      : 'emergency_stop'
+    const result = await automationStore.emergencyStopDeviceRuns(deviceId, person.id, reason)
+    await store.audit({
+      actorType: 'user',
+      actorId: person.id,
+      action: 'device.emergency_stop',
+      target: deviceId,
+      detail: {
+        reason,
+        cancelled: result.cancelled,
+        remainingActive: result.remainingActive,
+        failedCount: result.failedRunIds.length,
+      },
+    })
+    sendJson(ctx.res, 200, {
+      ok: result.failedRunIds.length === 0 && result.remainingActive === 0,
+      cancelled: result.cancelled,
+      remainingActive: result.remainingActive,
+      failedRunIds: result.failedRunIds,
+    })
+  })
+
   // Hosted workspace tier inspection, autonomous two-phase escalation & GUI activity.
   router.get(API.workspace, async (ctx) => {
     let person: User | undefined
@@ -4530,9 +4809,13 @@ export async function createApp(options: AppOptions): Promise<App> {
     const currentRunId = typeof payload['currentRunId'] === 'string' && payload['currentRunId'].trim() !== ''
       ? payload['currentRunId'].trim()
       : null
-    const resumePrompt = typeof payload['resumePrompt'] === 'string' && payload['resumePrompt'].trim() !== ''
-      ? payload['resumePrompt'].trim().slice(0, 4000)
-      : `The workspace has been escalated to a full virtual desktop (reason: ${reason}). Continue the previous task from this session.`
+    const customResumePrompt = typeof payload['resumePrompt'] === 'string' && payload['resumePrompt'].trim() !== ''
+      ? payload['resumePrompt'].trim().slice(0, 3500)
+      : ''
+    const completionHeader = `The cloud workspace upgrade to the full virtual desktop (Xvfb + Linux GUI + CUA + timed noVNC takeover) is now COMPLETE and active (reason: ${reason}). Do NOT say that switching or upgrading is still in progress.`
+    const resumePrompt = customResumePrompt !== ''
+      ? `${completionHeader}\n\n${customResumePrompt}`
+      : `${completionHeader} If the user requested a task requiring the virtual desktop, proceed directly with it; if the user only asked to start or open the virtual desktop, confirm that the virtual desktop is now ready and ask what they would like to do next.`
 
     const policy = await composer.effectiveWorkspacePolicy(person)
     if (!policy.autoEscalate || !policy.allowedKinds.includes('virtual_desktop')) {
@@ -4589,6 +4872,7 @@ export async function createApp(options: AppOptions): Promise<App> {
           im_account_id: string | null
           im_thread_id: string | null
           im_session_id: string | null
+          im_reply_handle_json: string | null
           required_labels_json: string
           allowed_models_json: string | null
           default_model: string | null
@@ -4603,7 +4887,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         if (currentRunId !== null) {
           parentRun = await tx.get(
             `SELECT id, job_id, triggered_by, user_id, device_id, parent_run_id, status, cancelled, gateway_key_sealed, im_provider, im_chat_id,
-                    im_account_id, im_thread_id, im_session_id,
+                    im_account_id, im_thread_id, im_session_id, im_reply_handle_json,
                     required_labels_json, allowed_models_json, default_model, allowed_mcp_ids_json,
                     allowed_skill_ids_json, allowed_kb_space_ids_json, kb_preload_files,
                     security_profile, permission_mode, timeout_seconds
@@ -4672,12 +4956,12 @@ export async function createApp(options: AppOptions): Promise<App> {
         await tx.run(
           `INSERT INTO task_runs (
              id, tenant_id, job_id, trigger_kind, triggered_by, user_id, runner_id, device_id, target_workspace_id,
-             parent_run_id, handed_off_to_run_id, im_provider, im_chat_id, im_account_id, im_thread_id, im_session_id,
+             parent_run_id, handed_off_to_run_id, im_provider, im_chat_id, im_account_id, im_thread_id, im_session_id, im_reply_handle_json,
              required_labels_json, allowed_models_json, default_model, allowed_mcp_ids_json,
              allowed_skill_ids_json, allowed_kb_space_ids_json, kb_preload_files,
              security_profile, permission_mode, timeout_seconds, gateway_key_sealed, gateway_key_hash, dsh_session_id,
              prompt, status, attempt, max_attempts, queued_at
-           ) VALUES ($1, $2, $3, 'escalation_resume', $4, $5, NULL, $6, $7, $8, NULL, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, NULL, NULL, $24, $25, 'queued', 0, 1, $26)`,
+           ) VALUES ($1, $2, $3, 'escalation_resume', $4, $5, NULL, $6, $7, $8, NULL, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, NULL, NULL, $25, $26, 'queued', 0, 1, $27)`,
           [
             resumeRunId,
             store.tenantId,
@@ -4692,6 +4976,7 @@ export async function createApp(options: AppOptions): Promise<App> {
             parentRun?.im_account_id ?? null,
             parentRun?.im_thread_id ?? null,
             parentRun?.im_session_id ?? null,
+            parentRun?.im_reply_handle_json ?? null,
             parentRun?.required_labels_json ?? '[]',
             parentRun?.allowed_models_json ?? null,
             parentRun?.default_model ?? null,
@@ -4742,6 +5027,7 @@ export async function createApp(options: AppOptions): Promise<App> {
           imAccountId: parentRun?.im_account_id ?? null,
           imThreadId: parentRun?.im_thread_id ?? null,
           imSessionId: parentRun?.im_session_id ?? null,
+          imReplyHandleJson: parentRun?.im_reply_handle_json ?? null,
         }
       }),
     )
@@ -4770,6 +5056,8 @@ export async function createApp(options: AppOptions): Promise<App> {
       imAccountId: outcome.imAccountId,
       imThreadId: outcome.imThreadId,
       imSessionId: outcome.imSessionId,
+      replyHandleJson: outcome.imReplyHandleJson,
+      streamKey: `run:${outcome.parentRunId ?? outcome.resumeRunId}`,
     }).catch(() => undefined)
 
     clearEscalationTimer(outcome.workspaceId)
@@ -5133,16 +5421,26 @@ export async function createApp(options: AppOptions): Promise<App> {
       person = devCtx.person
       bodyObj = (devCtx.body !== null && typeof devCtx.body === 'object' ? devCtx.body : {}) as Record<string, unknown>
     } else {
-      const ticketParam = ctx.url.searchParams.get('ticket') ?? ''
-      if (ticketParam !== '') {
-        const verified = verifyVncLaunchTicket(config.secret, ticketParam)
+      if (!isJsonContentType(ctx.req.headers)) {
+        throw new HttpError(415, 'unsupported_media_type', 'Content-Type must be application/json.')
+      }
+      const reqCookies = cookies(ctx.req)
+      const scopedVncCookie = id !== '' ? (reqCookies[vncSessionCookieName(id)] ?? '') : ''
+      const ticketCandidates = [
+        ctx.url.searchParams.get('ticket') ?? '',
+        scopedVncCookie,
+        reqCookies[VNC_SESSION_COOKIE] ?? '',
+      ]
+      for (const candidate of ticketCandidates) {
+        if (candidate === '' || person !== undefined) continue
+        const verified = verifyVncLaunchTicket(config.secret, candidate)
         if (verified !== undefined && verified.tenantId === store.tenantId && verified.approvalId === id) {
           const ticketUser = await store.user(verified.userId)
           if (ticketUser !== undefined && ticketUser.status === 'active') person = ticketUser
         }
       }
       if (person === undefined) {
-        const webToken = cookies(ctx.req)[WEB_COOKIE]
+        const webToken = reqCookies[WEB_COOKIE]
         if (webToken !== undefined && webToken !== '') {
           const check = await auth.authenticateWeb(webToken, { touch: true })
           if (check.status === 'ok') person = check.person
@@ -5165,6 +5463,12 @@ export async function createApp(options: AppOptions): Promise<App> {
       target: decided.id,
       detail: { action: input.action, status: decided.status, runId: decided.runId ?? '' },
     })
+    if ((input.action === 'approve' || input.action === 'resume' || input.action === 'answer') && decided.runId !== null && decided.runId !== '') {
+      const linkedRun = await automationStore.getRun(decided.runId)
+      if (linkedRun !== undefined) {
+        void imOutbound.notifyRunResumed(linkedRun).catch(() => undefined)
+      }
+    }
     sendJson(ctx.res, 200, decided)
   })
 
@@ -5228,6 +5532,16 @@ export async function createApp(options: AppOptions): Promise<App> {
     const providerRaw = String(body['provider'] ?? '')
     if (!(IM_PROVIDERS as readonly string[]).includes(providerRaw)) {
       throw new HttpError(400, 'invalid_im_provider')
+    }
+    const accountId = typeof body['accountId'] === 'string' ? body['accountId'] : ''
+    const instanceId = typeof body['instanceId'] === 'string' ? body['instanceId'].trim() : ''
+    if (accountId !== '' && instanceId !== '') {
+      const ownsLease = await imStore.verifyAccountLeaseOwner(accountId, instanceId)
+      if (!ownsLease) {
+        throw new HttpError(409, 'im_lease_lost', 'gateway instance no longer holds an active lease for this account')
+      }
+    } else if (accountId !== '') {
+      throw new HttpError(400, 'missing_instance_id', 'instanceId is required when accountId is provided.')
     }
     const senderObj = body['sender'] !== null && typeof body['sender'] === 'object' && !Array.isArray(body['sender'])
       ? body['sender'] as Record<string, unknown>
@@ -5504,6 +5818,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   async function offboard(userId: string): Promise<void> {
     await auth.revokeUserSessions(userId, 'user_disabled')
     webProxy.revokeUser(userId)
+    void revisionNotifier.notify(`ws_rev_u:${userId}`)
     await browserGateway.closeByUser(userId).catch(() => undefined)
     const ws = await webWorkspaceStore.getWorkspaceByUser(userId)
     if (ws !== undefined) {
@@ -9260,17 +9575,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (actorDeptId === null) {
       return { departments: [], users: [], crossDeptAllowed: false, selfUserId: person.id }
     }
-    const allowedDeptIds = new Set<string>([actorDeptId])
-    const stack = [actorDeptId]
-    while (stack.length > 0) {
-      const cur = stack.pop()
-      for (const dep of allDepts) {
-        if (dep.parent_id === cur && !allowedDeptIds.has(dep.id)) {
-          allowedDeptIds.add(dep.id)
-          stack.push(dep.id)
-        }
-      }
-    }
+    const allowedDeptIds = collectDepartmentSubtreeIds(allDepts, actorDeptId)
     return {
       departments: allDepts
         .filter(d => allowedDeptIds.has(d.id))
@@ -9621,11 +9926,20 @@ export async function createApp(options: AppOptions): Promise<App> {
     const body = await readJsonObject(ctx.req)
     const existing = await knowledgeStore.getDocument(docId)
     if (existing === undefined || existing.document.space_id !== spaceId) throw new HttpError(404, 'kb_document_not_found', 'document not found')
+    const rawTargetSpaceId = body['targetSpaceId']
+    if (rawTargetSpaceId !== undefined && (typeof rawTargetSpaceId !== 'string' || rawTargetSpaceId.trim() === '')) {
+      throw new HttpError(400, 'invalid_kb_space', 'targetSpaceId must be a non-empty string')
+    }
+    const targetSpaceId = typeof rawTargetSpaceId === 'string' ? rawTargetSpaceId.trim() : spaceId
+    const crossSpace = targetSpaceId !== spaceId
+    const targetRelPath = body['relPath'] !== undefined ? body['relPath'] : existing.document.rel_path
     try {
       await knowledgeStore.assertPathPermission(person, spaceId, existing.document.rel_path, 'maintain')
-      if (body['relPath'] !== undefined) await knowledgeStore.assertPathPermission(person, spaceId, body['relPath'], 'maintain')
+      if (crossSpace || body['relPath'] !== undefined) {
+        await knowledgeStore.assertPathPermission(person, targetSpaceId, targetRelPath, 'maintain')
+      }
     } catch (error) {
-      await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: truncateAuditTarget(spaceId), detail: { reason: 'maintain_required' } })
+      await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: truncateAuditTarget(crossSpace ? targetSpaceId : spaceId), detail: { reason: 'maintain_required' } })
       throw error
     }
     const expectedVersion = typeof body['expectedVersion'] === 'number' && Number.isSafeInteger(body['expectedVersion']) && body['expectedVersion'] >= 0
@@ -9634,6 +9948,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const { document, moved } = await knowledgeStore.updateDocument({
       docId,
       spaceId,
+      ...(crossSpace ? { targetSpaceId } : {}),
       ...(body['relPath'] !== undefined ? { relPath: body['relPath'] } : {}),
       ...(body['title'] !== undefined ? { title: body['title'] } : {}),
       ...(body['tags'] !== undefined ? { tags: body['tags'] } : {}),
@@ -9646,7 +9961,11 @@ export async function createApp(options: AppOptions): Promise<App> {
       actorId: person.id,
       action: moved ? 'kb.document.moved' : 'kb.document.updated',
       target: document.id,
-      detail: { spaceId, relPath: document.rel_path },
+      detail: {
+        spaceId: document.space_id,
+        ...(crossSpace ? { fromSpaceId: spaceId } : {}),
+        relPath: document.rel_path,
+      },
     })
     sendJson(ctx.res, 200, formatDocAdmin(document))
   })
@@ -9876,6 +10195,12 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (typeof body['fromPrefix'] !== 'string' || typeof body['toPrefix'] !== 'string') {
       throw new HttpError(400, 'invalid_kb_folder_rename', 'fromPrefix and toPrefix are required')
     }
+    const rawTargetSpaceId = body['targetSpaceId']
+    if (rawTargetSpaceId !== undefined && (typeof rawTargetSpaceId !== 'string' || rawTargetSpaceId.trim() === '')) {
+      throw new HttpError(400, 'invalid_kb_space', 'targetSpaceId must be a non-empty string')
+    }
+    const targetSpaceId = typeof rawTargetSpaceId === 'string' ? rawTargetSpaceId.trim() : spaceId
+    const crossSpace = targetSpaceId !== spaceId
     const fromPrefix = normalizeFolderPrefix(body['fromPrefix'])
     const toPrefix = normalizeFolderPrefix(body['toPrefix'])
     if (fromPrefix === '' || toPrefix === '') {
@@ -9883,13 +10208,28 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
     try {
       await knowledgeStore.assertPathPermission(person, spaceId, fromPrefix, 'maintain')
-      await knowledgeStore.assertPathPermission(person, spaceId, toPrefix, 'maintain')
+      await knowledgeStore.assertPathPermission(person, targetSpaceId, toPrefix, 'maintain')
     } catch (error) {
-      await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: truncateAuditTarget(spaceId), detail: { reason: 'maintain_required' } })
+      await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: truncateAuditTarget(crossSpace ? targetSpaceId : spaceId), detail: { reason: 'maintain_required' } })
       throw error
     }
-    const result = await knowledgeStore.renameFolder(spaceId, fromPrefix, toPrefix, person.id)
+    const result = await knowledgeStore.renameFolder(
+      spaceId,
+      fromPrefix,
+      toPrefix,
+      person.id,
+      { ...(crossSpace ? { targetSpaceId } : {}), allowCrossSpaceProfileRewrite: false },
+    )
     await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.folder.renamed', target: truncateAuditTarget(spaceId), detail: { spaceId, ...result } })
+    if (result.updatedProfileIds.length > 0) {
+      await store.audit({
+        actorType: 'user',
+        actorId: person.id,
+        action: 'profile.knowledge_rewritten',
+        target: truncateAuditTarget(spaceId),
+        detail: { sourceSpaceId: spaceId, targetSpaceId: result.targetSpaceId, fromPrefix: result.fromPrefix, toPrefix: result.toPrefix, profileIds: result.updatedProfileIds },
+      })
+    }
     sendJson(ctx.res, 200, result)
   })
 
@@ -10740,18 +11080,47 @@ export async function createApp(options: AppOptions): Promise<App> {
   ) => {
     const contentPrivate = subjectAccountKind !== 'service'
     return {
-      ...r,
-      prompt: contentPrivate ? null : r.prompt,
-      error_summary: contentPrivate ? null : r.error_summary,
+      id: r.id,
+      tenant_id: r.tenant_id,
+      job_id: r.job_id,
+      trigger_kind: r.trigger_kind,
+      triggered_by: r.triggered_by,
+      user_id: r.user_id,
+      runner_id: r.runner_id,
+      device_id: r.device_id,
+      target_workspace_id: r.target_workspace_id ?? null,
+      parent_run_id: r.parent_run_id ?? null,
+      handed_off_to_run_id: r.handed_off_to_run_id ?? null,
       parentRunId: r.parent_run_id ?? null,
       handedOffToRunId: r.handed_off_to_run_id ?? null,
-      subjectAccountKind,
-      contentPrivate,
-      gateway_key_sealed: undefined,
-      gateway_key_hash: undefined,
-      lease_token: undefined,
+      security_profile: r.security_profile,
+      permission_mode: r.permission_mode ?? null,
+      timeout_seconds: r.timeout_seconds ?? null,
+      kb_preload_files: r.kb_preload_files,
+      dsh_session_id: r.dsh_session_id,
+      status: r.status,
+      attempt: r.attempt,
+      max_attempts: r.max_attempts,
+      exit_code: r.exit_code,
+      exit_signal: r.exit_signal,
+      timed_out: r.timed_out,
       timedOut: r.timed_out === 1,
       cancelled: r.cancelled === 1,
+      final_reason: r.final_reason,
+      queued_at: r.queued_at,
+      started_at: r.started_at,
+      finished_at: r.finished_at,
+      input_tokens: r.input_tokens,
+      cache_read_tokens: r.cache_read_tokens,
+      output_tokens: r.output_tokens,
+      cost_micros: r.cost_micros,
+      mcp_calls: r.mcp_calls,
+      denial_count: r.denial_count,
+      prompt: contentPrivate ? null : r.prompt,
+      error_summary: contentPrivate ? null : r.error_summary,
+      final_reply_text: contentPrivate ? null : (r.final_reply_text ?? null),
+      subjectAccountKind,
+      contentPrivate,
     }
   }
 
@@ -11381,6 +11750,12 @@ export async function createApp(options: AppOptions): Promise<App> {
       target: decided.id,
       detail: { action: input.action, status: decided.status, runId: decided.runId ?? '' },
     })
+    if ((input.action === 'approve' || input.action === 'resume' || input.action === 'answer') && decided.runId !== null && decided.runId !== '') {
+      const linkedRun = await automationStore.getRun(decided.runId)
+      if (linkedRun !== undefined) {
+        void imOutbound.notifyRunResumed(linkedRun).catch(() => undefined)
+      }
+    }
     sendJson(ctx.res, 200, decided)
   })
 
@@ -11471,10 +11846,19 @@ export async function createApp(options: AppOptions): Promise<App> {
       }
     } else {
       endpoints = parseAndValidateImEndpoints(body['endpoints'])
+      const credEndpointOverrides: Record<string, string> = {}
       if (body['credentials'] !== null && typeof body['credentials'] === 'object' && !Array.isArray(body['credentials'])) {
         for (const [k, v] of Object.entries(body['credentials'] as Record<string, unknown>)) {
-          if (typeof v === 'string' && v.trim() !== '') credentials[k] = v.trim()
+          if (typeof v !== 'string' || v.trim() === '') continue
+          const trimmed = v.trim()
+          if (k === 'wsUrl' || k === 'apiBase' || k === 'oapiBase' || k === 'accountsBase' || k === 'cdnBase') {
+            credEndpointOverrides[k] = trimmed
+          }
+          credentials[k] = trimmed
         }
+      }
+      if (Object.keys(credEndpointOverrides).length > 0) {
+        parseAndValidateImEndpoints(credEndpointOverrides)
       }
       const requiredKeys: readonly string[] = providerRaw === 'wecom'
         ? ['botId', 'secret']
@@ -11523,6 +11907,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const body = await readJsonObject(ctx.req)
     let credentials: Record<string, string> | undefined
     const clearCredentialKeys: string[] = []
+    const credEndpointOverrides: Record<string, string> = {}
     if (body['credentials'] !== null && typeof body['credentials'] === 'object' && !Array.isArray(body['credentials'])) {
       credentials = {}
       for (const [k, v] of Object.entries(body['credentials'] as Record<string, unknown>)) {
@@ -11530,12 +11915,21 @@ export async function createApp(options: AppOptions): Promise<App> {
           clearCredentialKeys.push('cardTemplateId')
           continue
         }
-        if (typeof v === 'string' && v.trim() !== '') credentials[k] = v.trim()
+        if (typeof v === 'string' && v.trim() !== '') {
+          const trimmed = v.trim()
+          if (k === 'wsUrl' || k === 'apiBase' || k === 'oapiBase' || k === 'accountsBase' || k === 'cdnBase') {
+            credEndpointOverrides[k] = trimmed
+          }
+          credentials[k] = trimmed
+        }
       }
       if (Object.keys(credentials).length === 0) credentials = undefined
     }
+    const validatedCredEndpoints = Object.keys(credEndpointOverrides).length > 0
+      ? parseAndValidateImEndpoints(credEndpointOverrides)
+      : undefined
     const endpoints = parseAndValidateImEndpoints(body['endpoints'])
-    if (endpoints !== undefined) {
+    if (endpoints !== undefined || validatedCredEndpoints !== undefined) {
       if (existingCfg.reusedIdentity === true) {
         throw new HttpError(403, 'reused_identity_endpoints_locked', 'Endpoints of identity-reused channels are managed by the identity source')
       }
@@ -11823,11 +12217,12 @@ export async function createApp(options: AppOptions): Promise<App> {
     const me = await requireSystemWrite(ctx)
     const body = await readJsonObject(ctx.req)
     const id = ctx.params['id'] ?? ''
+    const hasExternalUserId = Object.prototype.hasOwnProperty.call(body, 'externalUserId') && body['externalUserId'] !== undefined
     const saved = await imStore.saveBinding({
       provider: String(body['provider'] ?? '') as ImProvider,
       accountId: typeof body['accountId'] === 'string' ? body['accountId'] : '',
       externalChatId: String(body['externalChatId'] ?? ''),
-      externalUserId: typeof body['externalUserId'] === 'string' ? body['externalUserId'] : null,
+      ...(hasExternalUserId ? { externalUserId: typeof body['externalUserId'] === 'string' ? body['externalUserId'] : null } : {}),
       targetKind: String(body['targetKind'] ?? '') as ImBindingTargetKind,
       targetUserId: String(body['targetUserId'] ?? ''),
       targetDeviceId: typeof body['targetDeviceId'] === 'string' ? body['targetDeviceId'] : null,
@@ -11885,17 +12280,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       sendJson(ctx.res, 200, { departments: [], users: [], serviceAccounts: [], allowTenant: false, crossDeptAllowed: false })
       return
     }
-    const allowedDeptIds = new Set<string>([actorDeptId])
-    const stack = [actorDeptId]
-    while (stack.length > 0) {
-      const cur = stack.pop()
-      for (const dep of allDepts) {
-        if (dep.parent_id === cur && !allowedDeptIds.has(dep.id)) {
-          allowedDeptIds.add(dep.id)
-          stack.push(dep.id)
-        }
-      }
-    }
+    const allowedDeptIds = collectDepartmentSubtreeIds(allDepts, actorDeptId)
     const scopedDepts = allDepts
       .filter(d => allowedDeptIds.has(d.id))
       .map(d => ({ id: d.id, name: d.name, parent_id: d.parent_id !== null && allowedDeptIds.has(d.parent_id) ? d.parent_id : null }))
@@ -12153,6 +12538,22 @@ export async function createApp(options: AppOptions): Promise<App> {
     })))
   })
 
+  router.post('/admin/api/kb/spaces/:id/folders', async (ctx) => {
+    const { me, caps } = await requireConsoleSession(ctx)
+    const spaceId = ctx.params['id'] ?? ''
+    if (me.role === 'auditor') throw new HttpError(403, 'read_only')
+    if (!canManageKbSpaceContent(me, caps, spaceId)) {
+      throw new HttpError(403, 'kb_forbidden', 'manage permission required')
+    }
+    const body = await readJsonObject(ctx.req)
+    const rawPath = typeof body['path'] === 'string' ? body['path'] : ''
+    const cleanPath = normalizeFolderPrefix(rawPath)
+    if (cleanPath === '') throw new HttpError(400, 'invalid_kb_folder_path', 'folder path is required')
+    const created = await knowledgeStore.createFolder(spaceId, cleanPath, me.id)
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.folder.created', target: spaceId, detail: { spaceId, path: created.path } })
+    sendJson(ctx.res, created.created ? 201 : 200, created)
+  })
+
   router.post('/admin/api/kb/spaces/:id/folders/rename', async (ctx) => {
     const { me, caps } = await requireConsoleSession(ctx)
     const spaceId = ctx.params['id'] ?? ''
@@ -12162,8 +12563,32 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
     const body = await readJsonObject(ctx.req)
     if (typeof body['fromPrefix'] !== 'string' || typeof body['toPrefix'] !== 'string') throw new HttpError(400, 'invalid_kb_folder_rename', 'fromPrefix and toPrefix are required')
-    const result = await knowledgeStore.renameFolder(spaceId, body['fromPrefix'], body['toPrefix'], me.id)
+    const rawTargetSpaceId = body['targetSpaceId']
+    if (rawTargetSpaceId !== undefined && (typeof rawTargetSpaceId !== 'string' || rawTargetSpaceId.trim() === '')) {
+      throw new HttpError(400, 'invalid_kb_space', 'targetSpaceId must be a non-empty string')
+    }
+    const targetSpaceId = typeof rawTargetSpaceId === 'string' ? rawTargetSpaceId.trim() : spaceId
+    const crossSpace = targetSpaceId !== spaceId
+    if (crossSpace && !canManageKbSpaceContent(me, caps, targetSpaceId)) {
+      throw new HttpError(403, 'kb_forbidden', 'manage permission required for target space')
+    }
+    const result = await knowledgeStore.renameFolder(
+      spaceId,
+      body['fromPrefix'],
+      body['toPrefix'],
+      me.id,
+      { ...(crossSpace ? { targetSpaceId } : {}), allowCrossSpaceProfileRewrite: caps.consoleScope === 'full' },
+    )
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'kb.folder.renamed', target: spaceId, detail: result })
+    if (result.updatedProfileIds.length > 0) {
+      await store.audit({
+        actorType: 'admin',
+        actorId: me.id,
+        action: 'profile.knowledge_rewritten',
+        target: spaceId,
+        detail: { sourceSpaceId: spaceId, targetSpaceId: result.targetSpaceId, fromPrefix: result.fromPrefix, toPrefix: result.toPrefix, profileIds: result.updatedProfileIds },
+      })
+    }
     sendJson(ctx.res, 200, result)
   })
 
@@ -12290,11 +12715,22 @@ export async function createApp(options: AppOptions): Promise<App> {
       throw new HttpError(403, 'kb_forbidden', 'manage permission required')
     }
     const body = await readJsonObject(ctx.req)
+    const rawTargetSpaceId = body['targetSpaceId']
+    if (rawTargetSpaceId !== undefined && (typeof rawTargetSpaceId !== 'string' || rawTargetSpaceId.trim() === '')) {
+      throw new HttpError(400, 'invalid_kb_space', 'targetSpaceId must be a non-empty string')
+    }
+    const targetSpaceId = typeof rawTargetSpaceId === 'string' ? rawTargetSpaceId.trim() : existing.document.space_id
+    const crossSpace = targetSpaceId !== existing.document.space_id
+    if (crossSpace && !canManageKbSpaceContent(me, caps, targetSpaceId)) {
+      throw new HttpError(403, 'kb_forbidden', 'manage permission required for target space')
+    }
     const expectedVersion = typeof body['expectedVersion'] === 'number' && Number.isInteger(body['expectedVersion'])
       ? body['expectedVersion']
       : undefined
     const { document, moved } = await knowledgeStore.updateDocument({
       docId,
+      spaceId: existing.document.space_id,
+      ...(crossSpace ? { targetSpaceId } : {}),
       ...(body['relPath'] !== undefined ? { relPath: body['relPath'] } : {}),
       ...(body['title'] !== undefined ? { title: body['title'] } : {}),
       ...(body['tags'] !== undefined ? { tags: body['tags'] } : {}),
@@ -12307,7 +12743,11 @@ export async function createApp(options: AppOptions): Promise<App> {
       actorId: me.id,
       action: moved ? 'kb.document.moved' : 'kb.document.updated',
       target: document.id,
-      detail: { spaceId: document.space_id, relPath: document.rel_path },
+      detail: {
+        spaceId: document.space_id,
+        ...(crossSpace ? { fromSpaceId: existing.document.space_id } : {}),
+        relPath: document.rel_path,
+      },
     })
     sendJson(ctx.res, 200, formatDocAdmin(document))
   })
@@ -12322,7 +12762,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       throw new HttpError(403, 'kb_forbidden', 'manage permission required')
     }
     const expectedVersion = parseExpectedVersionHeader(ctx)
-    const deleted = await knowledgeStore.deleteDocument(docId, undefined, expectedVersion)
+    const deleted = await knowledgeStore.deleteDocument(docId, existing.document.space_id, expectedVersion)
     await store.audit({
       actorType: 'admin',
       actorId: me.id,
@@ -12378,7 +12818,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const expectedVersion = typeof body['expectedVersion'] === 'number' && Number.isInteger(body['expectedVersion'])
       ? body['expectedVersion']
       : undefined
-    const updated = await knowledgeStore.rollbackDocument(docId, targetVersion, expectedVersion, me.id)
+    const updated = await knowledgeStore.rollbackDocument(docId, targetVersion, expectedVersion, me.id, existing.document.space_id)
     await store.audit({
       actorType: 'admin',
       actorId: me.id,
@@ -12668,7 +13108,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   server.requestTimeout = 300_000
 
   return {
-    server, store, metering, market, runtimePacks, clientReleases, auth, composer, securityStore, automationStore, approvalStore, imStore, imOutbound, imDispatch, webWorkspaceStore, webProxy, scheduler,
+    server, store, metering, market, runtimePacks, clientReleases, auth, composer, securityStore, automationStore, approvalStore, imStore, imOutbound, imDispatch, webWorkspaceStore, webProxy, scheduler, revisionNotifier,
     reconcileWorkspacesNow: reconcileWorkspaceRuntimes,
     runWorkspaceRetentionNow: runWorkspaceRetention,
     get directory() { return directory },

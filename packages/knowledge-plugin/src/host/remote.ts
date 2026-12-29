@@ -24,6 +24,7 @@ import {
   type KnowledgeSpaceMemberItem,
   type KnowledgeSpaceMemberWriteItem,
   type KnowledgeSpaceState,
+  type KnowledgeSpaceTree,
   type KnowledgeStagedSubmissionFile,
   type KnowledgeSubmissionView,
   type UpdateKnowledgeSpaceInput,
@@ -189,6 +190,10 @@ export function createKnowledgeRemoteService(
 
     async listSpaceDocuments(spaceId: string, signal?: AbortSignal): Promise<KnowledgeDocumentItem[]> {
       return sync.listSpaceDocuments(spaceId, signal)
+    },
+
+    async listSpaceTree(spaceId: string, signal?: AbortSignal): Promise<KnowledgeSpaceTree> {
+      return sync.listSpaceTree(spaceId, signal)
     },
 
     async previewDocument(spaceId: string, relPath: string, signal?: AbortSignal): Promise<KnowledgeDocumentPreview> {
@@ -432,16 +437,16 @@ export function createKnowledgeRemoteService(
       return sync.createFolder(spaceId, path, signal)
     },
 
-    async renameFolder(spaceId: string, fromPrefix: string, toPrefix: string, signal?: AbortSignal): Promise<{ fromPrefix: string; toPrefix: string; movedDocuments: number }> {
-      return sync.renameFolder(spaceId, fromPrefix, toPrefix, signal)
+    async renameFolder(spaceId: string, fromPrefix: string, toPrefix: string, targetSpaceId?: string, signal?: AbortSignal): Promise<{ fromPrefix: string; toPrefix: string; targetSpaceId?: string; movedDocuments: number }> {
+      return sync.renameFolder(spaceId, fromPrefix, toPrefix, targetSpaceId, signal)
     },
 
     async deleteFolder(spaceId: string, path: string, recursive?: boolean, signal?: AbortSignal): Promise<{ path: string; deletedDocuments: number; deletedFolders: number }> {
       return sync.deleteFolder(spaceId, path, recursive ?? false, signal)
     },
 
-    async moveDocument(spaceId: string, docId: string, nextRelPath: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
-      return sync.moveDocument(spaceId, docId, nextRelPath, signal)
+    async moveDocument(spaceId: string, docId: string, nextRelPath: string, targetSpaceId?: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
+      return sync.moveDocument(spaceId, docId, nextRelPath, targetSpaceId, signal)
     },
 
     async listSpaceMembers(spaceId: string, signal?: AbortSignal): Promise<KnowledgeSpaceMemberItem[]> {

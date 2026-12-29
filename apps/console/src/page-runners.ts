@@ -1,7 +1,7 @@
 import { api, dockerReachableServerUrl, shellQuote } from './api.ts'
 import { t, tf } from './i18n.ts'
 import {
-  badge, busy, button, callout, confirmAction, copyButton, empty, field, h, openDialog, pageHead, panel, readOnlyBanner, segmentedControl, select, setFieldError, spinner, table, timeCell, toast,
+  badge, busy, button, callout, confirmAction, copyButton, empty, executionResourcesNavTabs, field, h, openDialog, pageHead, panel, readOnlyBanner, segmentedControl, select, setFieldError, spinner, table, timeCell, toast,
 } from './ui.ts'
 import type { ConsoleContext, DepartmentRecord, RunnerRecord, RunnerTokenRecord } from './types.ts'
 
@@ -121,7 +121,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           ...(dockerTarget.rewritten
             ? [callout('info', tf('检测到本机回环地址，已自动改写为 {rewritten} 并附加 host.docker.internal 映射。', { rewritten: dockerTarget.url }))]
             : []),
-          h('p', { class: 'cell-sub' }, t('已为您自动生成 32 字节本地加密密钥（DSMATRIX_RUNNER_MASTER_KEY）；容器首次启动时将自动完成注册并进入常驻轮询，建议为单机容器签发最大注册次数为 1 的一次性令牌：')),
+          h('p', { class: 'cell-sub' }, t('在目标宿主机直接执行下方命令即可自动完成安全注册并进入常驻运行：')),
           field(
             t('一键注册并启动（独立 Docker）'),
             h('div', { class: 'portal-inline-status' },
@@ -133,7 +133,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         return
       }
       modeBodyHost.replaceChildren(
-        h('p', { class: 'cell-sub' }, t('在目标 Linux 服务器按顺序执行以下两步（两步须使用相同的 DSMATRIX_RUNNER_MASTER_KEY）：')),
+        h('p', { class: 'cell-sub' }, t('在目标 Linux 服务器按顺序执行以下两步完成注册并启动常驻服务：')),
         field(
           t('第 1 步：注册执行节点'),
           h('div', { class: 'portal-inline-status' },
@@ -246,36 +246,41 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     const maxUsesErr = h('div', { class: 'error', role: 'alert' })
     const nameInput = h('input', {
       type: 'text',
-      placeholder: t('例如：研发 Linux 节点令牌'),
+      placeholder: t('例如：研发 Linux 节点'),
       'data-modal-autofocus': '',
       oninput: () => { setFieldError(nameInput, nameErr, '') },
     })
     const labelsInput = h('input', { type: 'text', placeholder: t('例如：linux, office') })
-    const maxUsesInput = h('input', { type: 'number', min: '1', max: '1000', placeholder: t('建议填 1（单次注册），留空不限次数'), oninput: () => { setFieldError(maxUsesInput, maxUsesErr, '') } })
+    const maxUsesInput = h('input', { type: 'number', min: '1', max: '1000', value: '1', placeholder: t('默认 1（单次注册），留空不限次数'), oninput: () => { setFieldError(maxUsesInput, maxUsesErr, '') } })
+    const advancedDetails = h('details', { class: 'schedule-advanced' },
+      h('summary', { class: 'schedule-advanced-summary' }, t('高级选项（默认：全组织共享 · 单次有效）')),
+      h('div', { class: 'schedule-advanced-body' },
+        field(t('作用域'), select(deptOptions, deptId, (val) => { deptId = val }, t('作用域')), t('绑定部门后，使用此令牌注册的节点仅领取该部门及子部门任务')),
+        field(t('节点标签'), labelsInput, t('逗号分隔，如 linux, office；留空则允许节点自报标签')),
+        field(t('最大注册次数'), maxUsesInput, t('默认 1（单次有效）；留空不限次数，填写时须为 1–1000 的整数'), maxUsesErr)))
 
     void openDialog({
-      title: t('签发节点注册令牌'),
+      title: t('接入执行节点'),
       compact: true,
-      isDirty: () => nameInput.value !== '' || labelsInput.value !== '' || maxUsesInput.value !== '' || deptId !== '',
+      isDirty: () => nameInput.value !== '' || labelsInput.value !== '' || maxUsesInput.value !== '1' || deptId !== '',
       build: (close) => ({
         body: [
-          field(t('令牌名称'), nameInput, null, nameErr),
-          field(t('作用域'), select(deptOptions, deptId, (val) => { deptId = val }, t('作用域')), t('绑定部门后，使用此令牌注册的节点仅领取该部门及子部门任务')),
-          field(t('节点标签'), labelsInput, t('逗号分隔，如 linux, office；留空则允许节点自报标签')),
-          field(t('最大注册次数'), maxUsesInput, t('留空不限次数，填写时须为 1–1000 的整数'), maxUsesErr),
+          field(t('节点备注名'), nameInput, t('用于标识本次生成的接入命令与一次性注册令牌'), nameErr),
+          advancedDetails,
         ],
         actions: [
           button(t('取消'), { onclick: () => close() }),
-          button(t('创建令牌'), {
+          button(t('生成接入命令'), {
             kind: 'primary',
             onclick: (ev) => {
               const nameVal = nameInput.value.trim()
-              if (setFieldError(nameInput, nameErr, nameVal === '' ? t('请输入令牌名称') : '')) { nameInput.focus(); return }
+              if (setFieldError(nameInput, nameErr, nameVal === '' ? t('请输入节点备注名') : '')) { nameInput.focus(); return }
               const rawMaxUses = maxUsesInput.value.trim()
               let maxUses: number | null = null
               if (rawMaxUses !== '') {
                 const parsed = Number(rawMaxUses)
                 if (!/^\d+$/.test(rawMaxUses) || !Number.isSafeInteger(parsed) || parsed < 1 || parsed > 1000) {
+                  advancedDetails.open = true
                   setFieldError(maxUsesInput, maxUsesErr, t('最大注册次数须为 1–1000 的正整数'))
                   maxUsesInput.focus()
                   return
@@ -410,8 +415,8 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       emptyState: empty({
         iconName: 'terminal',
         title: t('暂无已注册执行节点'),
-        text: t('先签发注册令牌，再在隔离主机或容器内启动 dsmatrix-runner 完成注册上线'),
-        action: canSys ? button(t('签发注册令牌'), { iconName: 'plus', onclick: openCreateToken }) : null,
+        text: t('点击「接入执行节点」生成一键命令，在目标主机或容器内启动后自动上线'),
+        action: canSys ? button(t('接入执行节点'), { iconName: 'plus', onclick: openCreateToken }) : null,
       }),
     },
   )
@@ -457,8 +462,8 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       emptyState: empty({
         iconName: 'key',
         title: t('暂无注册令牌'),
-        text: t('签发注册令牌后可用于接入新的后台执行节点'),
-        action: canSys ? button(t('签发注册令牌'), { iconName: 'plus', onclick: openCreateToken }) : null,
+        text: t('点击「接入执行节点」后会自动生成一次性注册令牌'),
+        action: canSys ? button(t('接入执行节点'), { iconName: 'plus', onclick: openCreateToken }) : null,
       }),
     },
   )
@@ -473,18 +478,26 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     ? callout('warn', t('已签发有效注册令牌，但当前尚无在线执行节点。定时任务会一直处于排队状态，请在目标主机或 Docker 宿主机运行节点接入命令并确认心跳上线。'))
     : null
 
-  ctx.render([{ label: t('执行节点') }], [
+  const tokensDetails = h('details', {
+    class: 'schedule-advanced',
+    ...(validTokensCount > 0 && onlineCount === 0 ? { open: '' } : {}),
+  },
+  h('summary', { class: 'schedule-advanced-summary' }, tf('注册令牌管理（有效 {valid} / 共 {total}）', { valid: validTokensCount, total: data.tokens.length })),
+  h('div', { class: 'runner-tokens-body' }, tokensTable))
+
+  ctx.render([{ label: t('执行资源') }], [
     pageHead({
-      title: t('执行节点'),
+      title: t('执行资源'),
       actions: [
         button(t('刷新'), { iconName: 'refresh', onclick: () => { void ctx.refresh() } }),
-        ...(canSys ? [button(t('签发注册令牌'), { kind: 'primary', iconName: 'plus', onclick: openCreateToken })] : []),
+        ...(canSys ? [button(t('接入执行节点'), { kind: 'primary', iconName: 'plus', onclick: openCreateToken })] : []),
       ],
     }),
+    executionResourcesNavTabs('runners'),
     kpis,
     offlineGuidance,
     roleBanner,
     panel({ title: t('已注册节点'), body: runnersTable, flush: true }),
-    panel({ title: t('注册令牌'), body: tokensTable, flush: true }),
+    tokensDetails,
   ].filter(Boolean))
 }

@@ -9,12 +9,14 @@ import type {
   ToolsServiceLike,
 } from './types.ts'
 
+const DEFAULT_ACK_DRAIN_MS = 250
+
 const WORKSPACE_ESCALATION_PROMPT = [
   'Hosted workspace escalation policy:',
   '- You are currently running in a lightweight `web` workspace without a full desktop GUI.',
   '- Call `dsmatrix_escalate_virtual_desktop` only when the task genuinely requires a full Linux desktop GUI, multi-window desktop apps, persistent browser login sessions, or human login/CAPTCHA takeover via noVNC.',
   '- Never call `dsmatrix_escalate_virtual_desktop` from a subagent session; report the GUI requirement to the primary agent instead.',
-  '- Once escalation is accepted, do not invoke additional tools in this turn; the workspace will upgrade in place and automatically resume this session.',
+  '- When calling `dsmatrix_escalate_virtual_desktop`, keep any companion text brief (or omit it) and do not invoke additional tools in this turn; once the session resumes inside the virtual desktop container, the upgrade is already complete.',
 ].join('\n')
 
 function safeGet<T>(ctx: HostContextLike, name: string): T | undefined {
@@ -53,9 +55,28 @@ export function attachWorkspaceEscalationModule(
     return { cleanup: async () => undefined }
   }
 
+  const ackDrainMs = typeof config.ackDrainMs === 'number' && Number.isFinite(config.ackDrainMs)
+    ? Math.max(0, Math.floor(config.ackDrainMs))
+    : DEFAULT_ACK_DRAIN_MS
   const escalatingSessions = new Map<string, { resumeRunId: string; acked: boolean }>()
   const pendingFlushTasks = new Set<Promise<void>>()
+  const cancelDrainWaiters = new Set<() => void>()
+  let cleaningUp = false
   const disposers: Array<() => Promise<void> | void> = []
+
+  const waitDrainGrace = (): Promise<void> => {
+    if (ackDrainMs <= 0 || cleaningUp) return Promise.resolve()
+    return new Promise<void>((resolveWait) => {
+      const finish = (): void => {
+        clearTimeout(timer)
+        cancelDrainWaiters.delete(finish)
+        resolveWait()
+      }
+      const timer = setTimeout(finish, ackDrainMs)
+      timer.unref?.()
+      cancelDrainWaiters.add(finish)
+    })
+  }
 
   const flushSessionAndAck = async (session: SessionLike, resumeRunId: string): Promise<void> => {
     const sessionsSvc = safeGet<{ flush?: (s: SessionLike) => Promise<boolean> }>(ctx, 'sessions')
@@ -80,6 +101,8 @@ export function attachWorkspaceEscalationModule(
         // Persistence flush errors are non-fatal to sending ACK; server fallback timer also guards completion.
       }
     }
+    // Brief grace window lets the live WebSocket deliver the turn/end frame before the proxy revokes the socket.
+    await waitDrainGrace()
     const creds = resolveControlBridgeCredentials(config)
     if (creds !== undefined) {
       await callControlBridgeJson(creds, 'POST', '/workspace/escalate-ack', {
@@ -104,6 +127,7 @@ export function attachWorkspaceEscalationModule(
     disposers.push(disposePreStep)
 
     const disposeSessionEvents = ctx.on('session/event', (sessionArg: unknown, eventArg: unknown) => {
+      if (cleaningUp) return
       const session = sessionArg as SessionLike | undefined
       const ev = eventArg as SessionEventLike | undefined
       if (session?.id === undefined || ev?.type !== 'turn/end') return
@@ -165,7 +189,7 @@ export function attachWorkspaceEscalationModule(
           return [{
             type: 'text',
             text: status === 'escalating'
-              ? `Cloud virtual desktop upgrade started. ${message}`
+              ? `Cloud virtual desktop escalation accepted for workspace handoff. ${message}`
               : `Cloud virtual desktop upgrade rejected: ${message}`,
           }]
         },
@@ -245,7 +269,7 @@ export function attachWorkspaceEscalationModule(
         return {
           status: 'escalating',
           resumeRunId,
-          message: 'Cloud virtual desktop upgrade accepted. Saving session state and switching environment.',
+          message: 'Cloud virtual desktop handoff scheduled for this session.',
         }
       },
     })
@@ -282,9 +306,15 @@ export function attachWorkspaceEscalationModule(
 
   return {
     async cleanup(): Promise<void> {
-      await Promise.allSettled([...pendingFlushTasks])
-      for (const dispose of disposers.reverse()) {
+      cleaningUp = true
+      for (const cancelWait of [...cancelDrainWaiters]) {
+        cancelWait()
+      }
+      for (const dispose of disposers.splice(0, disposers.length).reverse()) {
         await dispose()
+      }
+      while (pendingFlushTasks.size > 0) {
+        await Promise.allSettled([...pendingFlushTasks])
       }
       escalatingSessions.clear()
     },

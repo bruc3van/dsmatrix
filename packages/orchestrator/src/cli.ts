@@ -37,6 +37,12 @@ async function main(): Promise<void> {
     ? allowedRuntimeClassesRaw.split(',').map((s) => s.trim()).filter(Boolean)
     : undefined
 
+  const returnHost = process.env['DSMATRIX_ORCHESTRATOR_RETURN_HOST']?.trim() || 'host.docker.internal'
+  const rawBindHost = process.env['DSMATRIX_ORCHESTRATOR_BIND_HOST']?.trim()
+  const bindHost = rawBindHost !== undefined && rawBindHost !== ''
+    ? rawBindHost
+    : (returnHost === 'host.docker.internal' ? 'auto' : '127.0.0.1')
+
   const config: OrchestratorServerConfig = {
     host: process.env['DSMATRIX_ORCHESTRATOR_HOST']?.trim() || '0.0.0.0',
     port: envInt('DSMATRIX_ORCHESTRATOR_PORT', 8091, 1, 65535),
@@ -45,8 +51,8 @@ async function main(): Promise<void> {
     ...(allowedRuntimeClasses !== undefined ? { allowedRuntimeClasses } : {}),
     containerRuntime: runtimeRaw,
     execNetwork: process.env['DSMATRIX_EXEC_NETWORK']?.trim() || 'dsmatrix-exec-net',
-    bindHost: process.env['DSMATRIX_ORCHESTRATOR_BIND_HOST']?.trim() || '127.0.0.1',
-    returnHost: process.env['DSMATRIX_ORCHESTRATOR_RETURN_HOST']?.trim() || 'host.docker.internal',
+    bindHost,
+    returnHost,
     maxActiveContainers: envInt('DSMATRIX_ORCHESTRATOR_MAX_ACTIVE', 50, 1, 1000),
     maxMemoryBytes: envInt('DSMATRIX_ORCHESTRATOR_MAX_MEMORY_MB', 8192, 256, 65536) * 1024 * 1024,
     maxCpus: envInt('DSMATRIX_ORCHESTRATOR_MAX_CPUS', 8, 1, 64),

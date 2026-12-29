@@ -142,11 +142,17 @@ export interface KnowledgeStagedSubmissionFile {
   safeDirectOpen: boolean
 }
 
+export interface KnowledgeSpaceTree {
+  documents: KnowledgeDocumentItem[]
+  folders: string[]
+}
+
 export interface KnowledgeSnapshot {
   enabled: boolean
   knowledgeDir: string
   syncing: boolean
   authError?: string
+  catalogError?: string
   spaces: KnowledgeSpaceState[]
   creationPolicy?: KnowledgeCreationPolicy
   updatedAt: number
@@ -610,6 +616,7 @@ const METHOD_DEFS: Readonly<Record<string, MethodDef>> = {
   watch: { mode: 'stream', parameters: [], hasSignal: true, resultSymbol: 'kb:Snapshot' },
   listEntries: { mode: 'direct', parameters: [pStr('spaceId'), pStr('prefix', true)], hasSignal: true, resultSymbol: 'kb:Entries' },
   listSpaceDocuments: { mode: 'direct', parameters: [pStr('spaceId')], hasSignal: true, resultSymbol: 'kb:Documents' },
+  listSpaceTree: { mode: 'direct', parameters: [pStr('spaceId')], hasSignal: true, resultSymbol: 'kb:SpaceTree' },
   previewDocument: { mode: 'direct', parameters: [pStr('spaceId'), pStr('relPath')], hasSignal: true, resultSymbol: 'kb:DocumentPreview' },
   downloadDocument: { mode: 'direct', parameters: [pStr('spaceId'), pStr('relPath')], hasSignal: true, resultSymbol: 'kb:DocumentDownload' },
   searchFiles: { mode: 'direct', parameters: [pStr('query'), pNum('limit', true), pStr('spaceId', true)], hasSignal: true, resultSymbol: 'kb:Entries' },
@@ -626,7 +633,7 @@ const METHOD_DEFS: Readonly<Record<string, MethodDef>> = {
   },
   beginUpload: {
     mode: 'direct',
-    parameters: [pStr('spaceId'), pStr('relPath'), pStr('title', true), pStr('note', true), pNum('totalBytes')],
+    parameters: [pStr('spaceId'), pStr('relPath'), pStr('title', true), pStr('note', true), pNum('totalBytes', true)],
     hasSignal: true,
     resultSymbol: 'kb:UploadId',
   },
@@ -692,7 +699,7 @@ const METHOD_DEFS: Readonly<Record<string, MethodDef>> = {
   },
   renameFolder: {
     mode: 'direct',
-    parameters: [pStr('spaceId'), pStr('fromPrefix'), pStr('toPrefix')],
+    parameters: [pStr('spaceId'), pStr('fromPrefix'), pStr('toPrefix'), pStr('targetSpaceId', true)],
     hasSignal: true,
     resultSymbol: 'kb:FolderRenameResult',
   },
@@ -704,7 +711,7 @@ const METHOD_DEFS: Readonly<Record<string, MethodDef>> = {
   },
   moveDocument: {
     mode: 'direct',
-    parameters: [pStr('spaceId'), pStr('docId'), pStr('nextRelPath')],
+    parameters: [pStr('spaceId'), pStr('docId'), pStr('nextRelPath'), pStr('targetSpaceId', true)],
     hasSignal: true,
     resultSymbol: 'kb:Ok',
   },

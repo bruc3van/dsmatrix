@@ -30,8 +30,70 @@ export interface CloudHandoffButtonProps {
   onOpenRun: (runId: string) => void
 }
 
-// Match ASCII, Unicode (e.g. CJK) and quoted local path mentions such as `@文档/报告.docx` or `@"C:\My Docs\a.pdf"`.
-const LOCAL_PATH_MENTION_RE = /(?:^|\s)@(?:"[^"\r\n]+"|[^\s@]+)/u
+const AT_MENTION_TOKEN_RE = /(?<![A-Za-z0-9._%+-])@(?:"([^"\r\n]+)"|([^\s@"'`<>()（）[\]【】{}，。；：！？,;!?]+))/gu
+const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:[/\\]/u
+const NPM_SCOPED_PKG_RE = /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9_-]*$/u
+const DOTFILE_RE = /^\.[A-Za-z0-9][A-Za-z0-9._-]*$/u
+const FILE_EXT_RE = /\.([A-Za-z0-9]{1,10})$/u
+
+const KNOWN_EXTENSIONLESS_FILENAMES = new Set([
+  'makefile', 'dockerfile', 'jenkinsfile', 'procfile', 'gemfile', 'rakefile',
+  'vagrantfile', 'license', 'readme', 'changelog', 'contributing', 'codeowners',
+])
+
+const KNOWN_LOCAL_FILE_EXTS = new Set([
+  'ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'json', 'jsonl', 'md', 'markdown',
+  'txt', 'log', 'csv', 'tsv', 'yml', 'yaml', 'toml', 'ini', 'cfg', 'conf',
+  'env', 'xml', 'html', 'htm', 'css', 'scss', 'less', 'svg', 'py', 'pyi',
+  'go', 'rs', 'java', 'kt', 'kts', 'c', 'cc', 'cpp', 'cxx', 'h', 'hpp', 'cs',
+  'rb', 'php', 'swift', 'scala', 'sh', 'bash', 'zsh', 'ps1', 'bat', 'cmd',
+  'sql', 'graphql', 'gql', 'proto', 'prisma', 'tf', 'hcl', 'lock', 'pdf',
+  'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'rtf', 'odt', 'ods', 'odp',
+  'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'mp3', 'mp4', 'wav',
+  'webm', 'zip', 'tar', 'gz', 'tgz', 'bz2', 'xz', '7z', 'rar', 'wasm', 'pem',
+  'crt', 'key', 'p12', 'sqlite', 'db', 'parquet', 'ipynb', 'r', 'rmd', 'tex',
+  'bib', 'vue', 'svelte', 'astro', 'dart', 'lua', 'pl', 'ex', 'exs', 'erl',
+  'hs', 'ml', 'clj', 'zig', 'nim', 'v', 'sol', 'cmake', 'mk', 'patch', 'diff',
+])
+
+function isLocalPathMentionToken(token: string): boolean {
+  const cleaned = token.replace(/[.:]+$/u, '')
+  if (cleaned === '') return false
+  if (/^https?:\/\//iu.test(cleaned)) return false
+  if (
+    cleaned.startsWith('./')
+    || cleaned.startsWith('../')
+    || cleaned.startsWith('~/')
+    || cleaned.startsWith('/')
+    || WINDOWS_DRIVE_PREFIX_RE.test(cleaned)
+  ) {
+    return true
+  }
+  if (cleaned.includes('/') || cleaned.includes('\\')) {
+    if (NPM_SCOPED_PKG_RE.test(cleaned)) return false
+    return true
+  }
+  const lower = cleaned.toLowerCase()
+  if (KNOWN_EXTENSIONLESS_FILENAMES.has(lower)) return true
+  if (DOTFILE_RE.test(cleaned)) return true
+  const extMatch = FILE_EXT_RE.exec(cleaned)
+  if (extMatch?.[1] !== undefined && KNOWN_LOCAL_FILE_EXTS.has(extMatch[1].toLowerCase())) {
+    return true
+  }
+  return false
+}
+
+function hasLocalPathMention(draft: string): boolean {
+  AT_MENTION_TOKEN_RE.lastIndex = 0
+  let match = AT_MENTION_TOKEN_RE.exec(draft)
+  while (match !== null) {
+    if (match[1] !== undefined && match[1].trim() !== '') return true
+    if (match[2] !== undefined && isLocalPathMentionToken(match[2])) return true
+    match = AT_MENTION_TOKEN_RE.exec(draft)
+  }
+  return false
+}
+
 const EMPTY_ATTACHMENTS: readonly unknown[] = []
 const EMPTY_INPUT_SNAPSHOT: ComposerInputSnapshot = {}
 
@@ -43,7 +105,7 @@ export function hasLocalHandoffRisk(snapshot: ComposerInputSnapshot): boolean {
   const occurrences = Array.isArray(snapshot.occurrences) ? snapshot.occurrences : []
   const attachments = Array.isArray(snapshot.attachmentIds) ? snapshot.attachmentIds : []
   const draft = typeof snapshot.draft === 'string' ? snapshot.draft : ''
-  return occurrences.length > 0 || attachments.length > 0 || LOCAL_PATH_MENTION_RE.test(draft)
+  return occurrences.length > 0 || attachments.length > 0 || hasLocalPathMention(draft)
 }
 
 export function isCloudHandoffButtonEnabled(snapshot: ComposerInputSnapshot, busy: boolean): boolean {
@@ -85,6 +147,7 @@ export function CloudHandoffButton({
     if (prevDraftRef.current !== draft) {
       prevDraftRef.current = draft
       if (errorText !== null) setErrorText(null)
+      setErrorModalOpen(false)
     }
   }, [draft, errorText])
 
@@ -214,6 +277,7 @@ export function CloudHandoffButton({
         tone="danger"
         confirmLabel={t('wb.handoff.close')}
         cancelLabel={t('wb.handoff.confirmCancel')}
+        hideCancel={true}
         busy={false}
         onConfirm={handleCloseError}
         onCancel={handleCloseError}

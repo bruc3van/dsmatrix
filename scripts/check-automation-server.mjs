@@ -15,7 +15,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { createHash, generateKeyPairSync } from 'node:crypto'
+import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto'
 import { createServer } from 'node:http'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -24,6 +24,9 @@ import { describe, test } from 'node:test'
 import {
   API,
   createDeviceProof,
+  DEVICE_ID_HEADER,
+  DEVICE_PROOF_HEADER,
+  PROTOCOL_HEADER,
   PROTOCOL_VERSION,
   RUNNER_ID_HEADER,
   RUNNER_LEASE_HEADER,
@@ -722,7 +725,7 @@ describe('automation server (phase 1)', () => {
       await app?.close().catch(() => undefined)
       await upstream.close().catch(() => undefined)
       if (!app && db) await db.close().catch(() => undefined)
-      rmSync(work, { recursive: true, force: true })
+      rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
   })
 
@@ -875,7 +878,241 @@ describe('automation server (phase 1)', () => {
       litellmStub.closeAllConnections?.()
       await new Promise((ok) => litellmStub.close(ok))
       if (!app && db) await db.close().catch(() => undefined)
-      rmSync(work, { recursive: true, force: true })
+      rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  })
+
+  test('2.3.0-rc.7 regression: listRuns preview & byte budget, device emergency-stop, atomic heartbeat & cancel/complete race (Issues 7, 8, 27, 28)', async () => {
+    const work = mkdtempSync(join(tmpdir(), 'dsmatrix-auto-reg-'))
+    let db
+    let app
+    try {
+      const dbUrl = process.env['DSMATRIX_CHECK_DATABASE_URL'] || `sqlite:${join(work, 'reg.db')}`
+      const config = loadConfig({
+        HOST: '127.0.0.1',
+        PORT: '0',
+        DATABASE_URL: dbUrl,
+        DSMATRIX_SERVER_SECRET: 'auto-reg-secret-0123456789abcdef0123456789abcdef',
+        DSMATRIX_PUBLIC_URL: 'https://dsmatrix.auto-reg.local',
+        DSMATRIX_TENANT_ID: `t_auto_reg_${randomBytes(3).toString('hex')}`,
+        DSMATRIX_TENANT_NAME: '迪思矩阵科技有限公司',
+        DSMATRIX_BOOTSTRAP_TOKEN: 'boot-auto-reg-token-0123456789abcdef',
+        DSMATRIX_GATEWAY: 'none',
+        DSMATRIX_ARTIFACTS_DIR: join(work, 'artifacts'),
+      })
+      db = await openDb(config.databaseUrl)
+      app = await createApp({ db, config })
+      const base = await app.listen()
+      config.publicUrl = base
+      const tenantId = app.store.tenantId
+
+      const boot = await reqJson(base, 'POST', '/admin/api/session', { token: 'boot-auto-reg-token-0123456789abcdef' })
+      assert.equal(boot.status, 200)
+      const adminHdr = { cookie: boot.setCookie.map((c) => c.split(';')[0]).join('; ') }
+
+      const member = (await reqJson(base, 'POST', '/admin/api/users', { name: '张三', email: 'zhangsan@reg.example' }, adminHdr)).json
+      const svc = (await reqJson(base, 'POST', '/admin/api/service-accounts', { name: 'SvcReg', ownerUserId: member.id }, adminHdr)).json
+      const prof = (await reqJson(base, 'POST', '/admin/api/profiles', {
+        name: 'Reg Model Prof',
+        spec: {
+          models: {
+            providers: {
+              gw: { api: 'openai-completions', baseURL: 'https://model.example/v1', credential: 'DSMATRIX_ORG_GATEWAY_KEY', models: [{ id: 'model-a' }] },
+            },
+            default: { provider: 'gw', model: 'model-a' },
+          },
+        },
+      }, adminHdr)).json
+      await reqJson(base, 'POST', '/admin/api/bindings', { profileId: prof.id, targetType: 'tenant', targetId: '' }, adminHdr)
+      await reqJson(base, 'PATCH', '/admin/api/organization', { maxDevicesPerUser: 5 }, adminHdr)
+      const enrollDevice = async (hostname) => {
+        const kp = generateKeyPairSync('ed25519')
+        const tok = await app.auth.issueWorkspaceBootstrapToken(member.id, `ws_${hostname}`)
+        const consumed = await app.auth.consumeWorkspaceBootstrapToken(tok, `ws_${hostname}`)
+        const res = await reqJson(base, 'POST', API.devices, {
+          publicKey: kp.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+          deviceKind: 'desktop',
+          platform: 'linux',
+          arch: 'x64',
+          hostname,
+          clientVersion: '2.3.0',
+          remoteDispatchEnabled: true,
+        }, { authorization: `Bearer ${consumed.accessToken}` })
+        assert.ok(res.status === 200 || res.status === 201, res.text)
+        const deviceId = res.json.deviceId
+        await db.run('UPDATE devices SET remote_dispatch_enabled = 1 WHERE tenant_id = $1 AND id = $2', [tenantId, deviceId])
+        const signed = async (method, pathWithQuery, body) => {
+          const raw = body === undefined ? '' : JSON.stringify(body)
+          const pathname = new URL(pathWithQuery, 'http://localhost').pathname
+          const proof = createDeviceProof(kp.privateKey, method, pathname, Date.now(), raw)
+          return reqJson(base, method, pathWithQuery, body, {
+            authorization: `Bearer ${consumed.accessToken}`,
+            [DEVICE_ID_HEADER]: deviceId,
+            [DEVICE_PROOF_HEADER]: proof,
+            [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
+          })
+        }
+        return { deviceId, signed }
+      }
+      const devA = await enrollDevice('dev-a')
+      const devB = await enrollDevice('dev-b')
+
+      // --- Issue 7: 12 runs x 32,000 CJK chars return compact previews (< 1 MiB); detail returns full text ---
+      const hugePrompt = '中'.repeat(32_000)
+      const hugeReply = '答'.repeat(10_000)
+      let sampleRunId = ''
+      for (let i = 0; i < 12; i += 1) {
+        const run = await app.automationStore.createMemberRun({
+          userId: member.id,
+          triggeredBy: member.id,
+          targetDeviceId: devB.deviceId,
+          prompt: hugePrompt,
+        })
+        await db.run(
+          "UPDATE task_runs SET status = 'succeeded', final_reply_text = $1, finished_at = $2 WHERE tenant_id = $3 AND id = $4",
+          [hugeReply, Date.now(), tenantId, run.id],
+        )
+        sampleRunId = run.id
+      }
+      const listRes = await devB.signed('GET', `${API.runs}?limit=20`)
+      assert.equal(listRes.status, 200, listRes.text)
+      assert.ok(Buffer.byteLength(listRes.text, 'utf8') < 1_000_000, 'Issue 7: GET /v1/runs response must stay well below 1 MiB')
+      assert.equal(listRes.json.runs.length, 12)
+      for (const item of listRes.json.runs) {
+        assert.ok(item.prompt.length <= 512, 'Issue 7: list item prompt must be truncated to 512 chars')
+        assert.equal(item.promptTruncated, true)
+        assert.equal(item.final_reply_text, null, 'Issue 7: list item must omit full final_reply_text')
+        assert.equal(item.hasFinalReply, true)
+      }
+      const detailRes = await devB.signed('GET', `${API.runs}/${encodeURIComponent(sampleRunId)}`)
+      assert.equal(detailRes.status, 200)
+      assert.equal(detailRes.json.run.prompt.length, 32_000, 'Issue 7: detail must return full prompt')
+      assert.equal(detailRes.json.run.final_reply_text.length, 10_000, 'Issue 7: detail must return full final_reply_text')
+
+      // --- Issue 8: 55 active/queued runs on devA all cancelled by POST /v1/device/runs/emergency-stop; devB untouched ---
+      for (let i = 0; i < 55; i += 1) {
+        await app.automationStore.createMemberRun({
+          userId: member.id,
+          triggeredBy: member.id,
+          targetDeviceId: devA.deviceId,
+          prompt: `stop-me-${i}`,
+        })
+      }
+      const keepB1 = await app.automationStore.createMemberRun({ userId: member.id, triggeredBy: member.id, targetDeviceId: devB.deviceId, prompt: 'keep-b-1' })
+      const keepB2 = await app.automationStore.createMemberRun({ userId: member.id, triggeredBy: member.id, targetDeviceId: devB.deviceId, prompt: 'keep-b-2' })
+
+      const stopRes = await devA.signed('POST', API.deviceRunsEmergencyStop, { reason: 'user_emergency_stop' })
+      assert.equal(stopRes.status, 200, stopRes.text)
+      assert.equal(stopRes.json.cancelled, 55, 'Issue 8: all 55 runs on devA must be cancelled')
+      assert.equal(stopRes.json.remainingActive, 0)
+      assert.equal((await app.automationStore.getRun(keepB1.id))?.status, 'queued', 'Issue 8: devB run must remain untouched')
+      assert.equal((await app.automationStore.getRun(keepB2.id))?.status, 'queued', 'Issue 8: devB run must remain untouched')
+
+      // --- Issues 27 & 28: Atomic statusless heartbeat & concurrent cancel/complete + idempotent replay ---
+      const tok = (await reqJson(base, 'POST', '/admin/api/runners/tokens', { name: 'tok-reg', labels: ['reg'] }, adminHdr)).json
+      const rKey = generateKeyPairSync('ed25519')
+      const rReg = (await reqJson(base, 'POST', API.runnerRegister, {
+        token: tok.token,
+        name: 'reg-runner',
+        publicKey: rKey.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+        labels: ['reg'],
+      })).json
+      const job = (await reqJson(base, 'POST', '/admin/api/schedules', {
+        name: 'Race Job',
+        ownerUserId: svc.id,
+        prompt: 'race test',
+        scheduleKind: 'daily',
+        scheduleExpr: '23:30',
+        timeZone: 'UTC',
+        runnerLabels: ['reg'],
+      }, adminHdr)).json
+
+      // Issue 27: leased -> running on statusless heartbeat; awaiting_approval stays awaiting_approval on statusless heartbeat
+      const trig1 = (await reqJson(base, 'POST', `/admin/api/schedules/${job.id}/trigger`, {}, adminHdr)).json
+      const pollBody = JSON.stringify({ availableSlots: 1, skillBlobs: false })
+      const leased1 = (await reqJson(base, 'POST', API.runnerPoll, JSON.parse(pollBody),
+        signedRunnerHeaders(rReg.runnerId, rKey.privateKey, 'POST', API.runnerPoll, pollBody))).json.run
+      assert.equal(leased1.runId, trig1.id)
+      const hb1 = await app.automationStore.heartbeatRun(trig1.id, rReg.runnerId, leased1.leaseToken)
+      assert.equal(hb1.cancel, false)
+      assert.equal((await app.automationStore.getRun(trig1.id))?.status, 'running', 'Issue 27: statusless heartbeat transitions leased->running')
+      await db.run("UPDATE task_runs SET status = 'awaiting_approval' WHERE tenant_id = $1 AND id = $2", [tenantId, trig1.id])
+      await app.automationStore.heartbeatRun(trig1.id, rReg.runnerId, leased1.leaseToken)
+      assert.equal((await app.automationStore.getRun(trig1.id))?.status, 'awaiting_approval', 'Issue 27: statusless heartbeat must not overwrite awaiting_approval')
+
+      // Complete run + verify idempotent replay with same leaseToken (Issues 25/26/28)
+      const comp1 = await app.automationStore.completeRun(trig1.id, rReg.runnerId, leased1.leaseToken, { exitCode: 0, exitSignal: null, timedOut: false, cancelled: false })
+      assert.equal(comp1.status, 'succeeded')
+      const compReplay = await app.automationStore.completeRun(trig1.id, rReg.runnerId, leased1.leaseToken, { exitCode: 0, exitSignal: null, timedOut: false, cancelled: false })
+      assert.equal(compReplay.status, 'succeeded', 'Issue 25/26: idempotent completion replay with same leaseToken must succeed')
+
+      // Issue 28: cancelRun before/concurrent with completeRun must keep status='cancelled' and cancelled=1
+      const trig2 = (await reqJson(base, 'POST', `/admin/api/schedules/${job.id}/trigger`, {}, adminHdr)).json
+      const leased2 = (await reqJson(base, 'POST', API.runnerPoll, JSON.parse(pollBody),
+        signedRunnerHeaders(rReg.runnerId, rKey.privateKey, 'POST', API.runnerPoll, pollBody))).json.run
+      await app.automationStore.cancelRun(trig2.id, 'sys', 'user_cancelled_race')
+      const compAfterCancel = await app.automationStore.completeRun(trig2.id, rReg.runnerId, leased2.leaseToken, { exitCode: 0, exitSignal: null, timedOut: false, cancelled: false }).catch((err) => err)
+      const finalRaceRow = await app.automationStore.getRun(trig2.id)
+      assert.equal(finalRaceRow?.status, 'cancelled', `Issue 28: cancelled run must never flip back to succeeded (got ${String(compAfterCancel)})`)
+      assert.equal(finalRaceRow?.cancelled, 1)
+
+      // --- Blind-review Issue 4: GET /v1/runs pagination must advance cursor when page is filled with owned service runs ---
+      const curUser = (await reqJson(base, 'POST', '/admin/api/users', { name: '分页成员', email: 'cur@reg.test', role: 'member' }, adminHdr)).json
+      const curSvc = (await reqJson(base, 'POST', '/admin/api/service-accounts', { name: '分页服务号', ownerUserId: curUser.id }, adminHdr)).json
+      const curKp = generateKeyPairSync('ed25519')
+      const curTok = await app.auth.issueWorkspaceBootstrapToken(curUser.id, 'ws_cur')
+      const curConsumed = await app.auth.consumeWorkspaceBootstrapToken(curTok, 'ws_cur')
+      const curEnroll = await reqJson(base, 'POST', API.devices, {
+        publicKey: curKp.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+        deviceKind: 'desktop',
+        platform: 'linux',
+        arch: 'x64',
+        hostname: 'cur-host',
+        clientVersion: '2.3.0',
+        remoteDispatchEnabled: true,
+      }, { authorization: `Bearer ${curConsumed.accessToken}` })
+      const curDevId = curEnroll.json.deviceId
+      await db.run('UPDATE devices SET remote_dispatch_enabled = 1 WHERE tenant_id = $1 AND id = $2', [tenantId, curDevId])
+      const curSigned = (method, pathWithQuery) => {
+        const pathname = new URL(pathWithQuery, 'http://localhost').pathname
+        return reqJson(base, method, pathWithQuery, undefined, {
+          authorization: `Bearer ${curConsumed.accessToken}`,
+          [DEVICE_ID_HEADER]: curDevId,
+          [DEVICE_PROOF_HEADER]: createDeviceProof(curKp.privateKey, method, pathname, Date.now(), ''),
+          [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
+        })
+      }
+      const olderPersonal = await app.automationStore.createMemberRun({ userId: curUser.id, triggeredBy: curUser.id, targetDeviceId: curDevId, prompt: 'older-personal' })
+      await db.run('UPDATE task_runs SET queued_at = $1 WHERE tenant_id = $2 AND id = $3', [Date.now() - 30_000, tenantId, olderPersonal.id])
+      const curSvcJob = (await reqJson(base, 'POST', '/admin/api/schedules', {
+        name: 'Cur Svc Job',
+        ownerUserId: curSvc.id,
+        prompt: 'cur svc prompt',
+        scheduleKind: 'daily',
+        scheduleExpr: '23:30',
+        timeZone: 'UTC',
+        runnerLabels: ['reg'],
+      }, adminHdr)).json
+      const newerSvc1 = (await reqJson(base, 'POST', `/admin/api/schedules/${curSvcJob.id}/trigger`, {}, adminHdr)).json
+      await db.run('UPDATE task_runs SET triggered_by = $1, queued_at = $2 WHERE tenant_id = $3 AND id = $4', [curUser.id, Date.now() - 20_000, tenantId, newerSvc1.id])
+      const newerSvc2 = (await reqJson(base, 'POST', `/admin/api/schedules/${curSvcJob.id}/trigger`, {}, adminHdr)).json
+      await db.run('UPDATE task_runs SET triggered_by = $1, queued_at = $2 WHERE tenant_id = $3 AND id = $4', [curUser.id, Date.now() - 10_000, tenantId, newerSvc2.id])
+
+      const curPage1 = await curSigned('GET', `${API.runs}?limit=2`)
+      assert.equal(curPage1.status, 200, curPage1.text)
+      assert.deepEqual(curPage1.json.runs.map((r) => r.id), [olderPersonal.id], 'personal runs excludes owned service accounts in SQL so page 1 returns olderPersonal directly without duplicates')
+      assert.equal(curPage1.json.ownedServiceRuns.length, 2)
+      const ownedSvcSet = new Set(curPage1.json.ownedServiceRuns.map((r) => r.id))
+      assert.ok(curPage1.json.runs.every((r) => !ownedSvcSet.has(r.id)), 'personal runs must not overlap ownedServiceRuns')
+      const badFloatCursor = Buffer.from(JSON.stringify({ q: 1710000000000.5, id: 'run-x' }), 'utf8').toString('base64url')
+      const badCursorRes = await curSigned('GET', `${API.runs}?limit=2&cursor=${encodeURIComponent(badFloatCursor)}`)
+      assert.equal(badCursorRes.status, 400, 'non-integer cursor queuedAt must be rejected with 400')
+
+      console.log('✓ 2.3.0-rc.7 automation server regressions verified (Issues 7, 8, 27, 28 + blind-review 4)')
+    } finally {
+      await app?.close().catch(() => undefined)
+      if (!app && db) await db.close().catch(() => undefined)
+      rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
   })
 })

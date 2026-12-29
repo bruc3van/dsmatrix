@@ -32,7 +32,12 @@ export interface ImGatewayHealthResponse {
 export interface ImGatewayClient {
   health(): Promise<ImGatewayHealthResponse>
   wake(): Promise<boolean>
-  deliver(accountId: string, target: OutboundTarget, envelope: SemanticOutboundEnvelope): Promise<DeliveryOutcome>
+  deliver(
+    accountId: string,
+    target: OutboundTarget,
+    envelope: SemanticOutboundEnvelope,
+    signal?: AbortSignal,
+  ): Promise<DeliveryOutcome>
   startProvision(input: {
     provider: string
     label?: string
@@ -84,13 +89,16 @@ export function createImGatewayClient(options: ImGatewayClientOptions): ImGatewa
       }
     },
 
-    async deliver(accountId, target, envelope): Promise<DeliveryOutcome> {
+    async deliver(accountId, target, envelope, signal): Promise<DeliveryOutcome> {
       try {
+        const timeoutMs = envelope.kind === 'attachment' ? 75_000 : 15_000
+        const timeoutSignal = AbortSignal.timeout(timeoutMs)
+        const reqSignal = signal !== undefined ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal
         const res = await fetchImpl(`${baseUrl}/gateway/deliver`, {
           method: 'POST',
           headers: headers(true),
           body: JSON.stringify({ accountId, target, envelope }),
-          signal: AbortSignal.timeout(15_000),
+          signal: reqSignal,
         })
         if (!res.ok) {
           return { outcome: res.status >= 500 || res.status === 429 ? 'retryable' : 'permanent_error', errorCode: `gateway_http_${String(res.status)}` }

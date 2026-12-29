@@ -18,6 +18,12 @@ export function isEligibleImMember(person: User | undefined): person is User {
     && person.role !== 'auditor'
 }
 
+export interface ResolvedImSender {
+  readonly person: User
+  readonly matchedSubject: string
+  readonly matchedSource: 'account_owner' | 'idp_union_id' | 'user_link' | 'idp_fallback'
+}
+
 export function createImIdentityResolver(store: Store, imStore: ImStore) {
   async function lookupByExternalIdentities(provider: ImProvider, subject: string): Promise<User | undefined> {
     if (subject.trim() === '') return undefined
@@ -25,15 +31,37 @@ export function createImIdentityResolver(store: Store, imStore: ImStore) {
     return isEligibleImMember(person) ? person : undefined
   }
 
-  async function resolveSender(
+  async function resolveSenderDetailed(
     event: CanonicalInboundEvent,
     account: ImChannelAccountRow | undefined,
-  ): Promise<User | undefined> {
+  ): Promise<ResolvedImSender | undefined> {
     const provider = event.provider as ImProvider
     if (account !== undefined && account.scope === 'user') {
       if (account.owner_user_id === null) return undefined
+      let boundExternalUserId = ''
+      if (account.config_sealed.trim() !== '') {
+        try {
+          const cfg = imStore.unsealAccountConfig(account)
+          boundExternalUserId = (
+            cfg.credentials['boundExternalUserId']
+            ?? cfg.credentials['ilinkUserId']
+            ?? ''
+          ).trim()
+        } catch (_unreadableConfig) {
+          // Fail closed when sealed credentials on a personal account cannot be verified.
+          return undefined
+        }
+      }
+      if (boundExternalUserId !== '') {
+        const senderExternalId = event.sender.externalUserId.trim()
+        if (senderExternalId === '' || senderExternalId !== boundExternalUserId) {
+          return undefined
+        }
+      }
       const owner = await store.user(account.owner_user_id)
-      return isEligibleImMember(owner) ? owner : undefined
+      return isEligibleImMember(owner)
+        ? { person: owner, matchedSubject: boundExternalUserId, matchedSource: 'account_owner' }
+        : undefined
     }
 
     const unionId = event.sender.unionId?.trim() ?? ''
@@ -52,7 +80,7 @@ export function createImIdentityResolver(store: Store, imStore: ImStore) {
         if (provider === 'dingtalk' && staffId !== '') {
           await imStore.upsertUserLink('dingtalk', staffId, matched.id, 'staff_map')
         }
-        return matched
+        return { person: matched, matchedSubject: unionId, matchedSource: 'idp_union_id' }
       }
     }
 
@@ -62,15 +90,64 @@ export function createImIdentityResolver(store: Store, imStore: ImStore) {
       if (link === undefined) continue
       if (link.source === 'staff_map' && unionId !== '') continue
       const user = await store.user(link.userId)
-      if (isEligibleImMember(user)) return user
+      if (isEligibleImMember(user)) {
+        return { person: user, matchedSubject: candidate, matchedSource: 'user_link' }
+      }
     }
 
     // 3. Fallback lookup against IdP external_identities for non-unionId providers or missing unionId.
     for (const candidate of candidates) {
       const matched = await lookupByExternalIdentities(provider, candidate)
-      if (matched !== undefined) return matched
+      if (matched !== undefined) {
+        return { person: matched, matchedSubject: candidate, matchedSource: 'idp_fallback' }
+      }
     }
     return undefined
+  }
+
+  async function resolveSender(
+    event: CanonicalInboundEvent,
+    account: ImChannelAccountRow | undefined,
+  ): Promise<User | undefined> {
+    const resolved = await resolveSenderDetailed(event, account)
+    return resolved?.person
+  }
+
+  async function verifyTenantSenderSubject(
+    provider: ImProvider,
+    subject: string,
+    expectedUserId: string,
+  ): Promise<{ ok: true } | { ok: false; reason: 'identity_rebound' | 'identity_unlinked' }> {
+    const trimmed = subject.trim()
+    if (trimmed === '') return { ok: false, reason: 'identity_unlinked' }
+
+    // Keep priority identical to resolveSenderDetailed: authoritative IdP wins first for Feishu/DingTalk.
+    if (provider === 'feishu' || provider === 'dingtalk') {
+      const idpMatch = await store.userByIdentity(provider, trimmed)
+      if (idpMatch !== undefined) {
+        return idpMatch.id === expectedUserId
+          ? { ok: true }
+          : { ok: false, reason: 'identity_rebound' }
+      }
+    }
+
+    const link = await imStore.findUserLinkEntry(provider, trimmed)
+    if (link !== undefined) {
+      return link.userId === expectedUserId
+        ? { ok: true }
+        : { ok: false, reason: 'identity_rebound' }
+    }
+
+    if (provider !== 'feishu' && provider !== 'dingtalk') {
+      const idpMatch = await store.userByIdentity(provider, trimmed)
+      if (idpMatch !== undefined) {
+        return idpMatch.id === expectedUserId
+          ? { ok: true }
+          : { ok: false, reason: 'identity_rebound' }
+      }
+    }
+
+    return { ok: false, reason: 'identity_unlinked' }
   }
 
   async function hasIdentityMatch(userId: string, provider: ImProvider): Promise<boolean> {
@@ -84,6 +161,8 @@ export function createImIdentityResolver(store: Store, imStore: ImStore) {
 
   return {
     resolveSender,
+    resolveSenderDetailed,
+    verifyTenantSenderSubject,
     hasIdentityMatch,
     isEligibleImMember,
   }

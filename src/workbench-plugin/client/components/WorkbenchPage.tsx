@@ -4,6 +4,8 @@ import {
   isSettingsSectionTab,
   resolveSettingsSectionFromTab,
   type CapabilitiesSubTab,
+  type ExecutionDispatchDraft,
+  type ExecutionSubTab,
   type SettingsSectionId,
   type WorkbenchTabId,
 } from '../bridge.ts'
@@ -25,6 +27,9 @@ export interface WorkbenchPageProps {
   onSelectTab: (tab: WorkbenchTabId) => void
   onSelectSettingsSection?: (section: SettingsSectionId) => void
   onSelectCapabilitiesSubTab?: (subTab: CapabilitiesSubTab) => void
+  onSelectExecutionSubTab?: (subTab: ExecutionSubTab) => void
+  onOpenExecutionDispatch?: (draft: ExecutionDispatchDraft) => void
+  onClearExecutionDispatchDraft?: () => void
   onClearQuotaHighlight?: (epoch?: number) => void
   onFocusRun?: (runId: string) => void
   onClearFocusedRun?: (runId?: string) => void
@@ -58,6 +63,9 @@ export function WorkbenchPage({
   onSelectTab,
   onSelectSettingsSection,
   onSelectCapabilitiesSubTab,
+  onSelectExecutionSubTab,
+  onOpenExecutionDispatch,
+  onClearExecutionDispatchDraft,
   onClearQuotaHighlight,
   onFocusRun,
   onClearFocusedRun,
@@ -86,6 +94,8 @@ export function WorkbenchPage({
   const activeTab = useWorkbench(s => s.activeTab)
   const settingsSection = useWorkbench(s => s.settingsSection)
   const capabilitiesSubTab = useWorkbench(s => s.capabilitiesSubTab)
+  const executionSubTab = useWorkbench(s => s.executionSubTab)
+  const dispatchDraft = useWorkbench(s => s.dispatchDraft)
   const focusedRunId = useWorkbench(s => s.focusedRunId)
   const quotaHighlightEpoch = useWorkbench(s => s.quotaHighlightEpoch)
   const status = useWorkbench(s => s.status)
@@ -124,6 +134,11 @@ export function WorkbenchPage({
   const [banner, setBanner] = useState<{ text: string; isError: boolean } | null>(null)
   const [execSyncEpoch, setExecSyncEpoch] = useState<number>(0)
   const [pendingApprovalsCount, setPendingApprovalsCount] = useState<number>(0)
+  const approvalsSeqRef = useRef<number>(0)
+  const handlePendingApprovalsChange = useCallback((count: number) => {
+    approvalsSeqRef.current = (approvalsSeqRef.current ?? 0) + 1
+    setPendingApprovalsCount(count)
+  }, [])
   const mountedRef = useRef(true)
   const syncTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(() => {
@@ -151,16 +166,18 @@ export function WorkbenchPage({
   }, [entMode, entUser])
 
   useEffect(() => {
-    if (entMode !== 'server' || entUser === undefined || typeof bridge.connection.enterpriseApprovals !== 'function') return
+    if (entMode !== 'server' || entUser === undefined || activeTab === 'execution' || typeof bridge.connection.enterpriseApprovals !== 'function') return
     let active = true
     const pollPending = async () => {
+      const seq = (approvalsSeqRef.current ?? 0) + 1
+      approvalsSeqRef.current = seq
       let res: Awaited<ReturnType<NonNullable<typeof bridge.connection.enterpriseApprovals>>> | null = null
       try {
         res = await bridge.connection.enterpriseApprovals?.('pending') ?? null
       } catch (_ignorePollErr) {
         // Keep previous badge count when transient poll fails.
       }
-      if (active && res && Array.isArray(res.approvals)) {
+      if (active && seq === approvalsSeqRef.current && res && Array.isArray(res.approvals)) {
         setPendingApprovalsCount(res.approvals.length)
       }
     }
@@ -173,7 +190,7 @@ export function WorkbenchPage({
       active = false
       clearInterval(timer)
     }
-  }, [bridge.connection, entMode, entUser])
+  }, [activeTab, bridge.connection, entMode, entUser])
 
   const handleRefreshEnterprise = useCallback(async () => {
     const res = await onEnterpriseAction('sync')
@@ -490,6 +507,7 @@ export function WorkbenchPage({
                 t={t}
                 onSelectTab={onSelectTab}
                 onSelectSettingsSection={handleSelectSettingsSection}
+                onDispatchSession={onOpenExecutionDispatch}
                 onRefreshQuotas={onLoadQuotas}
                 onRefreshSessions={onLoadSessions}
                 onClearQuotaHighlight={onClearQuotaHighlight}
@@ -545,13 +563,17 @@ export function WorkbenchPage({
                 status={status}
                 sessionsCatalog={sessionsCatalog}
                 syncEpoch={execSyncEpoch}
+                subTab={executionSubTab}
+                onSelectSubTab={onSelectExecutionSubTab}
+                dispatchDraft={dispatchDraft}
+                onClearDispatchDraft={onClearExecutionDispatchDraft}
                 focusedRunId={focusedRunId}
                 onFocusRun={onFocusRun}
                 onClearFocusedRun={onClearFocusedRun}
                 t={t}
                 bridge={bridge}
                 onRefreshStatus={onRefreshStatus}
-                onPendingApprovalsChange={setPendingApprovalsCount}
+                onPendingApprovalsChange={handlePendingApprovalsChange}
               />
             )}
             {activeEnterpriseTab === 'client' && (

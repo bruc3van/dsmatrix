@@ -1,6 +1,8 @@
 import { useEffect, useRef } from 'react'
 import { createPortal } from 'react-dom'
 
+let nextConfirmModalId = 0
+
 export interface ConfirmModalProps {
   open: boolean
   eyebrow?: string
@@ -11,6 +13,8 @@ export interface ConfirmModalProps {
   tone?: 'default' | 'warning' | 'danger'
   confirmLabel: string
   cancelLabel: string
+  hideCancel?: boolean
+  hideConfirm?: boolean
   busy?: boolean
   onConfirm: () => void
   onCancel: () => void
@@ -30,6 +34,7 @@ interface KeyboardEventLike {
 
 interface FocusableElementLike {
   focus?: () => void
+  isConnected?: boolean
   tagName?: string
   type?: string
   name?: string
@@ -38,6 +43,7 @@ interface FocusableElementLike {
 
 interface ModalContainerLike {
   focus?: () => void
+  contains?: (other: Node | null) => boolean
   querySelectorAll?: (selector: string) => ArrayLike<FocusableElementLike>
 }
 
@@ -77,31 +83,60 @@ export function ConfirmModal({
   tone = 'default',
   confirmLabel,
   cancelLabel,
+  hideCancel = false,
+  hideConfirm = false,
   busy = false,
   onConfirm,
   onCancel,
 }: ConfirmModalProps) {
+  const idPrefixRef = useRef<string>('')
+  if (idPrefixRef.current === null || idPrefixRef.current === '') {
+    nextConfirmModalId += 1
+    idPrefixRef.current = `dsh-wb-modal-${String(nextConfirmModalId)}`
+  }
+  const titleId = `${idPrefixRef.current}-title`
+  const detailId = `${idPrefixRef.current}-detail`
   const modalRef = useRef<HTMLDivElement | null>(null)
   const cancelButtonRef = useRef<HTMLButtonElement | null>(null)
+  const confirmButtonRef = useRef<HTMLButtonElement | null>(null)
+  const backdropPointerDownRef = useRef(false)
   const busyRef = useRef(busy)
   busyRef.current = busy
+  const hideCancelRef = useRef(hideCancel)
+  hideCancelRef.current = hideCancel
 
   useEffect(() => {
     if (!open || typeof document === 'undefined') return
     const previousFocus = document.activeElement as unknown as FocusableElementLike | null
-    const cancelBtn = cancelButtonRef.current as unknown as FocusableElementLike | null
+    const cancelBtn: FocusableElementLike | null = cancelButtonRef.current
+    const confirmBtn: FocusableElementLike | null = confirmButtonRef.current
     const container = modalRef.current as unknown as ModalContainerLike | null
-    if (!busyRef.current && cancelBtn !== null && typeof cancelBtn.focus === 'function') {
-      cancelBtn.focus()
+    const primaryFocus = !hideCancelRef.current ? cancelBtn : confirmBtn
+    if (!busyRef.current && primaryFocus !== null && typeof primaryFocus.focus === 'function') {
+      primaryFocus.focus()
     } else if (container !== null && typeof container.focus === 'function') {
       container.focus()
     }
     return () => {
-      if (previousFocus !== null && typeof previousFocus.focus === 'function') {
+      if (previousFocus !== null && previousFocus.isConnected !== false && typeof previousFocus.focus === 'function') {
         previousFocus.focus()
       }
     }
   }, [open])
+
+  useEffect(() => {
+    if (!open || busy || typeof document === 'undefined') return
+    const container = modalRef.current
+    if (container === null) return
+    const active = document.activeElement
+    if (typeof container.contains === 'function' && active !== null && container.contains(active)) return
+    const primaryFocus = !hideCancel ? cancelButtonRef.current : confirmButtonRef.current
+    if (primaryFocus !== null && typeof primaryFocus.focus === 'function') {
+      primaryFocus.focus()
+    } else if (typeof container.focus === 'function') {
+      container.focus()
+    }
+  }, [open, busy, hideCancel])
 
   useEffect(() => {
     if (!open || typeof window === 'undefined') return
@@ -152,8 +187,13 @@ export function ConfirmModal({
     <div
       className="dsh_wb_modalBackdrop"
       role="presentation"
-      onClick={() => {
-        if (!busy) {
+      onPointerDown={(event) => {
+        backdropPointerDownRef.current = event !== undefined && event.target === event.currentTarget
+      }}
+      onClick={(event) => {
+        const shouldCancel = backdropPointerDownRef.current && event !== undefined && event.target === event.currentTarget && !busy
+        backdropPointerDownRef.current = false
+        if (shouldCancel) {
           onCancel()
         }
       }}
@@ -164,14 +204,15 @@ export function ConfirmModal({
         className={`dsh_wb_modalCard ${tone !== 'default' ? `is-${tone}` : ''}`}
         role="dialog"
         aria-modal="true"
-        aria-labelledby="dsh-wb-modal-title"
+        aria-labelledby={titleId}
+        aria-describedby={detail !== '' ? detailId : undefined}
         onClick={(event) => { event.stopPropagation() }}
       >
         <div className="dsh_wb_modalHeader">
           {eyebrow !== undefined && eyebrow !== '' && (
             <div className="dsh_wb_modalEyebrow">{eyebrow}</div>
           )}
-          <h2 id="dsh-wb-modal-title" className="dsh_wb_modalTitle">
+          <h2 id={titleId} className="dsh_wb_modalTitle">
             {(tone === 'warning' || tone === 'danger') && (
               <svg
                 className={`dsh_wb_modalTitleIcon is-${tone}`}
@@ -197,28 +238,34 @@ export function ConfirmModal({
           {badge !== undefined && badge !== '' && (
             <div className="dsh_wb_modalBadge">{badge}</div>
           )}
-          <p className="dsh_wb_modalDetail">{detail}</p>
+          <p id={detailId} className="dsh_wb_modalDetail">{detail}</p>
           {children}
         </div>
         <div className="dsh_wb_modalActions">
-          <button
-            ref={cancelButtonRef}
-            type="button"
-            className="dsh_wb_btn"
-            data-modal-autofocus=""
-            disabled={busy}
-            onClick={onCancel}
-          >
-            {cancelLabel}
-          </button>
-          <button
-            type="button"
-            className={confirmClass}
-            disabled={busy}
-            onClick={onConfirm}
-          >
-            {confirmLabel}
-          </button>
+          {!hideCancel && (
+            <button
+              ref={cancelButtonRef}
+              type="button"
+              className="dsh_wb_btn"
+              data-modal-autofocus=""
+              disabled={busy}
+              onClick={onCancel}
+            >
+              {cancelLabel}
+            </button>
+          )}
+          {!hideConfirm && (
+            <button
+              ref={confirmButtonRef}
+              type="button"
+              className={confirmClass}
+              {...(hideCancel ? { 'data-modal-autofocus': '' } : {})}
+              disabled={busy}
+              onClick={onConfirm}
+            >
+              {confirmLabel}
+            </button>
+          )}
         </div>
       </div>
     </div>

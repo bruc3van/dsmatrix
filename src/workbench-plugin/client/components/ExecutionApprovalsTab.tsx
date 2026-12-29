@@ -1,14 +1,23 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { ExecutionDispatchDraft, ExecutionSubTab } from '../bridge.ts'
 import {
   formatEventSeverity,
+  formatImSessionBadge,
+  formatRunEventType,
   formatScheduleKind,
   formatSessionDisplayTitle,
   formatShortcutForDisplay,
   formatTriggerKind,
   formatWorkbenchError,
+  groupMemberRunsForDisplay,
+  isEscalationResumeRun,
+  resolveImGroupDisplayMeta,
+  type RunSourceFilter,
 } from '../shared/exec-format.ts'
 import { ConfirmModal } from './ConfirmModal.tsx'
+import { DEFAULT_EMERGENCY_STOP_SHORTCUT, LocalExecutionModeSection } from './LocalExecutionModeSection.tsx'
 import { PersonalImSection } from './PersonalImSection.tsx'
+import { SelectMenu, type SelectMenuOption } from './SelectMenu.tsx'
 import type {
   ApprovalItem,
   ComputerNodeItem,
@@ -26,6 +35,10 @@ export interface ExecutionApprovalsTabProps {
   status: ConnectionStatus
   sessionsCatalog: CrossDeviceSessionItem[]
   syncEpoch?: number
+  subTab?: ExecutionSubTab
+  onSelectSubTab?: (subTab: ExecutionSubTab) => void
+  dispatchDraft?: ExecutionDispatchDraft | null
+  onClearDispatchDraft?: () => void
   focusedRunId?: string | null
   onFocusRun?: (runId: string) => void
   onClearFocusedRun?: (runId?: string) => void
@@ -39,6 +52,13 @@ const ON_DEMAND_CLOUD_NODE_ID = 'cloud-workspace:on-demand'
 
 function isOnDemandCloudNode(node: ComputerNodeItem): boolean {
   return node.workspaceProvisioning === 'on_demand' || node.deviceId === ON_DEMAND_CLOUD_NODE_ID
+}
+
+function isDispatchableNode(node: ComputerNodeItem): boolean {
+  return node.remoteDispatchEnabled && (
+    node.online
+    || (node.deviceKind === 'web_managed' && node.workspaceStatus === 'sleeping')
+  )
 }
 
 function formatNodeDisplayName(node: ComputerNodeItem, t: TranslateFn): string {
@@ -82,13 +102,20 @@ interface QuestionDraft {
 }
 
 type PendingConfirm =
-  | { kind: 'emergency_stop' }
   | { kind: 'cancel_run'; runId: string }
   | { kind: 'cancel_takeover'; item: ApprovalItem }
 
+type RunSemanticFilter = 'all' | 'active' | 'succeeded' | 'abnormal'
+
+function matchesRunSemanticFilter(status: string | undefined, filter: RunSemanticFilter): boolean {
+  if (filter === 'all') return true
+  if (filter === 'active') return isActiveRunStatus(status)
+  if (filter === 'succeeded') return status === 'succeeded' || status === 'handed_off'
+  return status === 'failed' || status === 'cancelled' || status === 'timed_out'
+}
+
 const SAFE_ARTIFACT_ID_RE = /^[A-Za-z0-9_-]+$/u
 const SAFE_ARTIFACT_URL_RE = /^\/v1\/artifacts\/[A-Za-z0-9_-]+$/u
-const DEFAULT_SHORTCUT = 'CommandOrControl+Alt+Shift+Escape'
 
 function parseApprovalQuestions(payload: Record<string, unknown>): ParsedQuestion[] {
   const raw = payload['questions']
@@ -191,6 +218,10 @@ export function ExecutionApprovalsTab({
   status,
   sessionsCatalog,
   syncEpoch = 0,
+  subTab,
+  onSelectSubTab,
+  dispatchDraft = null,
+  onClearDispatchDraft,
   focusedRunId = null,
   onFocusRun,
   onClearFocusedRun,
@@ -200,6 +231,12 @@ export function ExecutionApprovalsTab({
   onPendingApprovalsChange,
 }: ExecutionApprovalsTabProps) {
   const isDesktop = status.runtimeEnvironment !== 'web_cli' && status.runtimeEnvironment !== 'web_managed'
+  const [localSubTab, setLocalSubTab] = useState<ExecutionSubTab>(subTab ?? 'tasks')
+  const activeSubTab: ExecutionSubTab = subTab ?? localSubTab
+  const handleSelectSubTab = useCallback((next: ExecutionSubTab) => {
+    setLocalSubTab(next)
+    onSelectSubTab?.(next)
+  }, [onSelectSubTab])
   const [nodes, setNodes] = useState<ComputerNodeItem[]>([])
   const [schedules, setSchedules] = useState<PersonalScheduleItem[]>([])
   const [ownedServiceJobs, setOwnedServiceJobs] = useState<OwnedServiceJobItem[]>([])
@@ -213,28 +250,73 @@ export function ExecutionApprovalsTab({
   const [runsError, setRunsError] = useState<string | null>(null)
   const [cardErrors, setCardErrors] = useState<Record<string, string>>({})
   const [expandedRunIds, setExpandedRunIds] = useState<Record<string, boolean>>({})
+  const [expandedImGroupKeys, setExpandedImGroupKeys] = useState<Record<string, boolean>>({})
   const [runDetails, setRunDetails] = useState<Record<string, { loading: boolean; status?: string; error?: string; inputTokens?: number; outputTokens?: number; events: Array<{ id?: string; eventType: string; severity: string; occurredAt?: string | number }> }>>({})
   const [loading, setLoading] = useState<boolean>(true)
-  const [runFilter, setRunFilter] = useState<string>('')
+  const [runFilter, setRunFilter] = useState<RunSemanticFilter>('all')
+  const [runSourceFilter, setRunSourceFilter] = useState<RunSourceFilter>('all')
   const [selectedNodeId, setSelectedNodeId] = useState<string>('')
   const [selectedSessionId, setSelectedSessionId] = useState<string>('')
+  const [sessionLinkOpen, setSessionLinkOpen] = useState<boolean>(false)
   const [promptText, setPromptText] = useState<string>('')
   const [notesByApproval, setNotesByApproval] = useState<Record<string, string>>({})
   const [answersByApproval, setAnswersByApproval] = useState<Record<string, Record<string, QuestionDraft>>>({})
   const [screenshots, setScreenshots] = useState<Record<string, string>>({})
   const [busy, setBusy] = useState<boolean>(false)
-  const [restartRequired, setRestartRequired] = useState<boolean>(false)
   const [notice, setNotice] = useState<{ text: string; isError: boolean } | null>(null)
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null)
 
   const mountedRef = useRef<boolean>(true)
   const requestEpochRef = useRef<number>(0)
+  const inFlightRefreshRef = useRef<{
+    filter: RunSemanticFilter
+    token: object
+    promise: Promise<void>
+    donePromise: Promise<void>
+  } | null>(null)
+  const pendingManualRefreshRef = useRef<boolean>(false)
+  const nodesRef = useRef<ComputerNodeItem[]>(nodes)
+  nodesRef.current = nodes
+  const nodesLoadedRef = useRef<boolean>(false)
+  const pendingDraftRef = useRef<ExecutionDispatchDraft | null>(null)
+  const selectedNodeIdRef = useRef<string>(selectedNodeId)
+  selectedNodeIdRef.current = selectedNodeId
   const focusedRunIdRef = useRef<string | null>(focusedRunId)
   focusedRunIdRef.current = focusedRunId
   const activeObservedRunsRef = useRef<Set<string>>(new Set())
   const detailRequestSeqRef = useRef<Map<string, number>>(new Map())
+  const inFlightDetailRef = useRef<Set<string>>(new Set())
   const followedHandoffsRef = useRef<Map<string, string>>(new Map())
   const loadRunDetailRef = useRef<((runId: string, opts?: { background?: boolean }) => Promise<void>) | null>(null)
+
+  const applyPendingDraft = useCallback((availableNodes: readonly ComputerNodeItem[]): boolean => {
+    const draft = pendingDraftRef.current
+    if (draft === null) return false
+    pendingDraftRef.current = null
+    const dispatchable = availableNodes.filter(isDispatchableNode)
+    if (dispatchable.some((n) => n.deviceId === draft.deviceId)) {
+      selectedNodeIdRef.current = draft.deviceId
+      setSelectedNodeId(draft.deviceId)
+      setSelectedSessionId(draft.sessionId)
+      setSessionLinkOpen(true)
+      return true
+    }
+    setNotice({ text: t('wb.exec.dispatchDraftUnavailable'), isError: true })
+    return false
+  }, [t])
+
+  useEffect(() => {
+    if (dispatchDraft === null) return
+    pendingDraftRef.current = dispatchDraft
+    if (activeSubTab !== 'tasks') {
+      setLocalSubTab('tasks')
+      onSelectSubTab?.('tasks')
+    }
+    onClearDispatchDraft?.()
+    if (nodesLoadedRef.current) {
+      applyPendingDraft(nodesRef.current ?? [])
+    }
+  }, [activeSubTab, applyPendingDraft, dispatchDraft, onClearDispatchDraft, onSelectSubTab])
 
   useEffect(() => {
     mountedRef.current = true
@@ -251,99 +333,141 @@ export function ExecutionApprovalsTab({
     })
   }
 
-  const refreshAll = useCallback(async () => {
+  const refreshAll = useCallback(async (opts?: { background?: boolean }) => {
+    const existing = inFlightRefreshRef.current
+    if (existing !== null && existing.filter === runFilter) {
+      if (opts?.background === true) {
+        await existing.promise
+        return
+      }
+      pendingManualRefreshRef.current = true
+      await existing.donePromise
+      return
+    }
     const epoch = (requestEpochRef.current ?? 0) + 1
     requestEpochRef.current = epoch
-    const [nodesRes, schedRes, appRes, runsRes] = await Promise.all([
-      bridge.connection.enterpriseComputerNodes?.().catch((err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err), nodes: [] })),
-      bridge.connection.enterpriseSchedules?.().catch((err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err), schedules: [], ownedServiceJobs: [] })),
-      bridge.connection.enterpriseApprovals?.('pending').catch((err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err), approvals: [] })),
-      bridge.connection.enterpriseRuns?.(runFilter || undefined).catch((err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err), runs: [], ownedServiceRuns: [] })),
-    ])
-    if (!mountedRef.current || epoch !== requestEpochRef.current) return
+    pendingManualRefreshRef.current = false
+    const workToken = {}
+    const serverRunStatus = runFilter === 'all' ? undefined : (runFilter === 'succeeded' ? 'completed' : runFilter)
+    const runWork = async (): Promise<void> => {
+      try {
+        const [nodesRes, schedRes, appRes, runsRes] = await Promise.all([
+          bridge.connection.enterpriseComputerNodes?.().catch((err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err), nodes: [] })),
+          bridge.connection.enterpriseSchedules?.().catch((err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err), schedules: [], ownedServiceJobs: [] })),
+          bridge.connection.enterpriseApprovals?.('pending').catch((err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err), approvals: [] })),
+          bridge.connection.enterpriseRuns?.(serverRunStatus).catch((err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err), runs: [], ownedServiceRuns: [] })),
+        ])
+        if (!mountedRef.current || epoch !== requestEpochRef.current) return
 
-    if (nodesRes !== undefined && !nodesRes.ok) {
-      setNodesError(formatWorkbenchError(nodesRes.error, t, 'wb.exec.loadFail'))
-    } else {
-      setNodesError(null)
-      const nextNodes = Array.isArray(nodesRes?.nodes) ? nodesRes.nodes : []
-      const nextDispatchable = nextNodes.filter((n) => n.online && n.remoteDispatchEnabled)
-      setNodes(nextNodes)
-      setSelectedNodeId((prev) => {
-        const nextId = prev !== '' && nextDispatchable.some((n) => n.deviceId === prev)
-          ? prev
-          : (nextDispatchable[0]?.deviceId ?? '')
-        if (nextId !== prev) setSelectedSessionId('')
-        return nextId
-      })
-    }
-
-    let schedOk = false
-    let nextOwnedJobsCount = 0
-    if (schedRes !== undefined && !schedRes.ok) {
-      setSchedulesError(formatWorkbenchError(schedRes.error, t, 'wb.exec.loadFail'))
-    } else {
-      schedOk = schedRes !== undefined
-      setSchedulesError(null)
-      setSchedules(Array.isArray(schedRes?.schedules) ? schedRes.schedules : [])
-      const nextOwnedJobs = Array.isArray(schedRes?.ownedServiceJobs) ? schedRes.ownedServiceJobs : []
-      nextOwnedJobsCount = nextOwnedJobs.length
-      setOwnedServiceJobs(nextOwnedJobs)
-      if (nextOwnedJobs.length > 0) setHasAnyOwnedService(true)
-    }
-
-    if (appRes !== undefined && !appRes.ok) {
-      setApprovalsError(formatWorkbenchError(appRes.error, t, 'wb.exec.loadFail'))
-    } else {
-      setApprovalsError(null)
-      const nextApprovals = Array.isArray(appRes?.approvals) ? appRes.approvals : []
-      setApprovals(nextApprovals)
-      onPendingApprovalsChange?.(nextApprovals.length)
-    }
-
-    let runsOk = false
-    let nextOwnedServiceRunsCount = 0
-    if (runsRes !== undefined && !runsRes.ok) {
-      setRunsError(formatWorkbenchError(runsRes.error, t, 'wb.exec.loadFail'))
-    } else {
-      runsOk = runsRes !== undefined
-      setRunsError(null)
-      const rawNextRuns = Array.isArray(runsRes?.runs) ? runsRes.runs : []
-      const nextOwnedServiceRuns = Array.isArray(runsRes?.ownedServiceRuns) ? runsRes.ownedServiceRuns : []
-      nextOwnedServiceRunsCount = nextOwnedServiceRuns.length
-      const ownedSvcRunIds = new Set(nextOwnedServiceRuns.map((r) => r.id))
-      const nextRuns = rawNextRuns.filter((r) => !ownedSvcRunIds.has(r.id))
-      setRuns(nextRuns)
-      setOwnedServiceRuns(nextOwnedServiceRuns)
-      if (nextOwnedServiceRuns.length > 0) setHasAnyOwnedService(true)
-      // Automatically follow escalated child run only when the currently focused active run transitions to handed_off.
-      for (const run of nextRuns) {
-        if (isActiveRunStatus(run.status)) {
-          activeObservedRunsRef.current?.add(run.id)
+        if (nodesRes !== undefined && !nodesRes.ok) {
+          const msg = formatWorkbenchError(nodesRes.error, t, 'wb.exec.loadFail')
+          setNodesError(msg)
+          if (pendingDraftRef.current !== null) {
+            pendingDraftRef.current = null
+            setNotice({ text: msg, isError: true })
+          }
+        } else {
+          setNodesError(null)
+          const nextNodes = Array.isArray(nodesRes?.nodes) ? nodesRes.nodes : []
+          const nextDispatchable = nextNodes.filter(isDispatchableNode)
+          nodesLoadedRef.current = true
+          nodesRef.current = nextNodes
+          setNodes(nextNodes)
+          const draftApplied = applyPendingDraft(nextNodes)
+          if (!draftApplied) {
+            const prevId = selectedNodeIdRef.current ?? ''
+            const nextId = prevId !== '' && nextDispatchable.some((n) => n.deviceId === prevId)
+              ? prevId
+              : (nextDispatchable[0]?.deviceId ?? '')
+            if (nextId !== prevId) {
+              selectedNodeIdRef.current = nextId
+              setSelectedNodeId(nextId)
+              setSelectedSessionId('')
+            }
+          }
         }
-        const nextId = run.handedOffToRunId ?? run.handed_off_to_run_id ?? null
-        if (
-          run.status === 'handed_off'
-          && nextId !== null
-          && nextId !== ''
-          && nextId !== run.id
-          && focusedRunIdRef.current === run.id
-          && activeObservedRunsRef.current?.has(run.id) === true
-          && followedHandoffsRef.current?.get(run.id) !== nextId
-        ) {
-          followedHandoffsRef.current?.set(run.id, nextId)
-          setExpandedRunIds((prev) => ({ ...prev, [nextId]: true }))
-          setNotice({ text: t('wb.exec.handoffNotice', { id: nextId }), isError: false })
-          onFocusRun?.(nextId)
-          void loadRunDetailRef.current?.(nextId)
+
+        let schedOk = false
+        let nextOwnedJobsCount = 0
+        if (schedRes !== undefined && !schedRes.ok) {
+          setSchedulesError(formatWorkbenchError(schedRes.error, t, 'wb.exec.loadFail'))
+        } else {
+          schedOk = schedRes !== undefined
+          setSchedulesError(null)
+          setSchedules(Array.isArray(schedRes?.schedules) ? schedRes.schedules : [])
+          const nextOwnedJobs = Array.isArray(schedRes?.ownedServiceJobs) ? schedRes.ownedServiceJobs : []
+          nextOwnedJobsCount = nextOwnedJobs.length
+          setOwnedServiceJobs(nextOwnedJobs)
+          if (nextOwnedJobs.length > 0) setHasAnyOwnedService(true)
+        }
+
+        if (appRes !== undefined && !appRes.ok) {
+          setApprovalsError(formatWorkbenchError(appRes.error, t, 'wb.exec.loadFail'))
+        } else {
+          setApprovalsError(null)
+          const nextApprovals = Array.isArray(appRes?.approvals) ? appRes.approvals : []
+          setApprovals(nextApprovals)
+          onPendingApprovalsChange?.(nextApprovals.length)
+        }
+
+        let runsOk = false
+        let nextOwnedServiceRunsCount = 0
+        if (runsRes !== undefined && !runsRes.ok) {
+          setRunsError(formatWorkbenchError(runsRes.error, t, 'wb.exec.loadFail'))
+        } else {
+          runsOk = runsRes !== undefined
+          setRunsError(null)
+          const rawNextRuns = Array.isArray(runsRes?.runs) ? runsRes.runs : []
+          const nextOwnedServiceRuns = Array.isArray(runsRes?.ownedServiceRuns) ? runsRes.ownedServiceRuns : []
+          nextOwnedServiceRunsCount = nextOwnedServiceRuns.length
+          const ownedSvcRunIds = new Set(nextOwnedServiceRuns.map((r) => r.id))
+          const nextRuns = rawNextRuns.filter((r) => !ownedSvcRunIds.has(r.id))
+          setRuns(nextRuns)
+          setOwnedServiceRuns(nextOwnedServiceRuns)
+          if (nextOwnedServiceRuns.length > 0) setHasAnyOwnedService(true)
+          // Automatically follow escalated child run once when the currently focused run is handed_off.
+          for (const run of nextRuns) {
+            if (isActiveRunStatus(run.status)) {
+              activeObservedRunsRef.current?.add(run.id)
+            }
+            const nextId = run.handedOffToRunId ?? run.handed_off_to_run_id ?? null
+            if (
+              run.status === 'handed_off'
+              && nextId !== null
+              && nextId !== ''
+              && nextId !== run.id
+              && focusedRunIdRef.current === run.id
+              && followedHandoffsRef.current?.get(run.id) !== nextId
+            ) {
+              followedHandoffsRef.current?.set(run.id, nextId)
+              setExpandedRunIds((prev) => ({ ...prev, [nextId]: true }))
+              setNotice({ text: t('wb.exec.handoffNotice', { id: nextId }), isError: false })
+              onFocusRun?.(nextId)
+              void loadRunDetailRef.current?.(nextId)
+            }
+          }
+        }
+        if (runFilter === 'all' && schedOk && runsOk && nextOwnedJobsCount === 0 && nextOwnedServiceRunsCount === 0) {
+          setHasAnyOwnedService(false)
+        }
+        setLoading(false)
+      } finally {
+        if (inFlightRefreshRef.current?.token === workToken) {
+          inFlightRefreshRef.current = null
         }
       }
     }
-    if (runFilter === '' && schedOk && runsOk && nextOwnedJobsCount === 0 && nextOwnedServiceRunsCount === 0) {
-      setHasAnyOwnedService(false)
-    }
-    setLoading(false)
-  }, [bridge.connection, onFocusRun, onPendingApprovalsChange, runFilter, t])
+    const work = runWork()
+    const donePromise = (async (): Promise<void> => {
+      await work
+      if (mountedRef.current && pendingManualRefreshRef.current && epoch === requestEpochRef.current) {
+        pendingManualRefreshRef.current = false
+        await refreshAll()
+      }
+    })()
+    inFlightRefreshRef.current = { filter: runFilter, token: workToken, promise: work, donePromise }
+    await donePromise
+  }, [applyPendingDraft, bridge.connection, onFocusRun, onPendingApprovalsChange, runFilter, t])
 
   useEffect(() => {
     void refreshAll()
@@ -355,19 +479,36 @@ export function ExecutionApprovalsTab({
 
   useEffect(() => {
     const intervalMs = hasActiveItems ? 8_000 : 15_000
-    const timer = setInterval(() => {
-      if (busy) return
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-      void refreshAll()
-    }, intervalMs)
-    return () => { clearInterval(timer) }
+    let stopped = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const schedule = (): void => {
+      if (stopped) return
+      timer = setTimeout(() => {
+        timer = undefined
+        if (stopped) return
+        if (busy || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
+          schedule()
+          return
+        }
+        void refreshAll({ background: true }).finally(() => {
+          schedule()
+        })
+      }, intervalMs)
+    }
+    schedule()
+    return () => {
+      stopped = true
+      if (timer !== undefined) clearTimeout(timer)
+    }
   }, [busy, hasActiveItems, refreshAll])
 
   const loadRunDetail = useCallback(async (runId: string, opts?: { background?: boolean }) => {
     if (typeof bridge.connection.enterpriseRunDetail !== 'function') return
+    if (opts?.background === true && inFlightDetailRef.current?.has(runId) === true) return
     const seqMap = detailRequestSeqRef.current
     const seq = (seqMap?.get(runId) ?? 0) + 1
     seqMap?.set(runId, seq)
+    inFlightDetailRef.current?.add(runId)
     if (opts?.background !== true) {
       setRunDetails((prev) => {
         const existing = prev[runId]
@@ -428,7 +569,6 @@ export function ExecutionApprovalsTab({
         && handedOffTo !== ''
         && handedOffTo !== runId
         && focusedRunIdRef.current === runId
-        && activeObservedRunsRef.current?.has(runId) === true
         && followedHandoffsRef.current?.get(runId) !== handedOffTo
       ) {
         followedHandoffsRef.current?.set(runId, handedOffTo)
@@ -443,6 +583,10 @@ export function ExecutionApprovalsTab({
         ...prev,
         [runId]: { loading: false, error: error instanceof Error ? error.message : String(error), events: [] },
       }))
+    } finally {
+      if (detailRequestSeqRef.current?.get(runId) === seq) {
+        inFlightDetailRef.current?.delete(runId)
+      }
     }
   }, [bridge.connection, onFocusRun, t])
   loadRunDetailRef.current = loadRunDetail
@@ -465,11 +609,27 @@ export function ExecutionApprovalsTab({
     if (focusedHasDetailError) return
     const isActive = effectiveFocusedStatus === undefined || isActiveRunStatus(effectiveFocusedStatus)
     if (!isActive) return
-    const timer = setInterval(() => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-      void loadRunDetail(focusedRunId, { background: true })
-    }, 5_000)
-    return () => { clearInterval(timer) }
+    let stopped = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const schedule = (): void => {
+      if (stopped) return
+      timer = setTimeout(() => {
+        timer = undefined
+        if (stopped) return
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          schedule()
+          return
+        }
+        void loadRunDetail(focusedRunId, { background: true }).finally(() => {
+          schedule()
+        })
+      }, 5_000)
+    }
+    schedule()
+    return () => {
+      stopped = true
+      if (timer !== undefined) clearTimeout(timer)
+    }
   }, [effectiveFocusedStatus, focusedHasDetailError, focusedRunId, loadRunDetail])
 
   const handleToggleRunDetail = async (runId: string) => {
@@ -483,41 +643,6 @@ export function ExecutionApprovalsTab({
     await loadRunDetail(runId)
   }
 
-  const handleToggleNodeSetting = async (patch: { allowRemoteDispatch?: boolean; computerNodeMode?: boolean }) => {
-    if (typeof bridge.connection.setEnterpriseNodeMode !== 'function') return
-    setBusy(true)
-    try {
-      const res = await bridge.connection.setEnterpriseNodeMode(patch)
-      if (!mountedRef.current) return
-      if (!res.ok) {
-        setNotice({ text: formatWorkbenchError(res.error, t, 'wb.exec.opFail'), isError: true })
-      } else {
-        if (res.restartRequired === true) setRestartRequired(true)
-        await onRefreshStatus()
-        await refreshAll()
-      }
-    } catch (error) {
-      if (mountedRef.current) setNotice({ text: formatWorkbenchError(error instanceof Error ? error.message : String(error), t, 'wb.exec.opFail'), isError: true })
-    } finally {
-      if (mountedRef.current) setBusy(false)
-    }
-  }
-
-  const handleRestartNow = async () => {
-    setBusy(true)
-    try {
-      const res = await bridge.connection.restart()
-      if (!mountedRef.current) return
-      if (!res.started && res.error) {
-        setNotice({ text: formatWorkbenchError(res.error, t, 'wb.exec.opFail'), isError: true })
-      }
-    } catch (error) {
-      if (mountedRef.current) setNotice({ text: formatWorkbenchError(error instanceof Error ? error.message : String(error), t, 'wb.exec.opFail'), isError: true })
-    } finally {
-      if (mountedRef.current) setBusy(false)
-    }
-  }
-
   const handleEmergencyStop = async () => {
     if (typeof bridge.connection.triggerEnterpriseEmergencyStop !== 'function') return
     setBusy(true)
@@ -526,12 +651,17 @@ export function ExecutionApprovalsTab({
       if (!mountedRef.current) return
       if (!res.ok) {
         setNotice({ text: formatWorkbenchError(res.error, t, 'wb.exec.opFail'), isError: true })
+        await onRefreshStatus()
       } else {
         setNotice({ text: t('wb.exec.emergencyStopDone', { count: res.cancelled }), isError: false })
+        await onRefreshStatus()
         await refreshAll()
       }
     } catch (error) {
-      if (mountedRef.current) setNotice({ text: formatWorkbenchError(error instanceof Error ? error.message : String(error), t, 'wb.exec.opFail'), isError: true })
+      if (mountedRef.current) {
+        setNotice({ text: formatWorkbenchError(error instanceof Error ? error.message : String(error), t, 'wb.exec.opFail'), isError: true })
+        await onRefreshStatus().catch(() => undefined)
+      }
     } finally {
       if (mountedRef.current) setBusy(false)
     }
@@ -736,18 +866,15 @@ export function ExecutionApprovalsTab({
   }
 
   const confirmHandlersRef = useRef<{
-    emergencyStop: () => Promise<void>
     cancelRun: (runId: string) => Promise<void>
     decide: (item: ApprovalItem, action: 'approve' | 'deny' | 'answer' | 'resume' | 'cancel') => Promise<void>
     busy: boolean
   }>({
-    emergencyStop: handleEmergencyStop,
     cancelRun: handleCancelRun,
     decide: handleDecide,
     busy,
   })
   confirmHandlersRef.current = {
-    emergencyStop: handleEmergencyStop,
     cancelRun: handleCancelRun,
     decide: handleDecide,
     busy,
@@ -759,9 +886,7 @@ export function ExecutionApprovalsTab({
     if (current === null || handlers === null || handlers.busy) return
     void (async () => {
       try {
-        if (current.kind === 'emergency_stop') {
-          await handlers.emergencyStop()
-        } else if (current.kind === 'cancel_run') {
+        if (current.kind === 'cancel_run') {
           await handlers.cancelRun(current.runId)
         } else if (current.kind === 'cancel_takeover') {
           await handlers.decide(current.item, 'cancel')
@@ -777,13 +902,43 @@ export function ExecutionApprovalsTab({
     setPendingConfirm(null)
   }, [])
 
+  const handleSelectNode = useCallback((nextNodeId: string) => {
+    setSelectedNodeId(nextNodeId)
+    setSelectedSessionId('')
+  }, [])
+
   const nodeById = new Map(nodes.map((n) => [n.deviceId, n]))
-  const dispatchableNodes = nodes.filter((n) => n.online && n.remoteDispatchEnabled)
+  const dispatchableNodes = useMemo(() => nodes.filter(isDispatchableNode), [nodes])
   const selectedNodeObj = nodeById.get(selectedNodeId)
   const selectedIsOnDemand = selectedNodeId === ON_DEMAND_CLOUD_NODE_ID || selectedNodeObj?.workspaceProvisioning === 'on_demand'
-  const sessionsForSelectedNode = selectedIsOnDemand
-    ? []
-    : sessionsCatalog.filter((item) => selectedNodeId !== '' && item.deviceId === selectedNodeId)
+  const sessionsForSelectedNode = useMemo(
+    () => (selectedIsOnDemand
+      ? []
+      : sessionsCatalog.filter((item) => selectedNodeId !== '' && item.deviceId === selectedNodeId)),
+    [selectedIsOnDemand, selectedNodeId, sessionsCatalog],
+  )
+  const nodeOptions = useMemo<SelectMenuOption[]>(
+    () => (dispatchableNodes.length === 0
+      ? [{ value: '', label: t('wb.exec.nodesEmpty') }]
+      : dispatchableNodes.map((node): SelectMenuOption => ({
+          value: node.deviceId,
+          label: isOnDemandCloudNode(node)
+            ? formatNodeDisplayName(node, t)
+            : `${node.hostname} (${formatNodeKindLabel(node, t)})`,
+        }))),
+    [dispatchableNodes, t],
+  )
+  const sessionOptions = useMemo<SelectMenuOption[]>(
+    () => [
+      { value: '', label: t('wb.exec.dispatchSessionNone') },
+      ...sessionsForSelectedNode.flatMap((item): SelectMenuOption[] => {
+        const sid = item.dshSessionId ?? item.sessionId ?? ''
+        if (sid === '') return []
+        return [{ value: sid, label: formatSessionDisplayTitle(item.title, sid, t) }]
+      }),
+    ],
+    [sessionsForSelectedNode, t],
+  )
   const effectiveSessionId = sessionsForSelectedNode.some((item) => (item.dshSessionId ?? item.sessionId ?? '') === selectedSessionId)
     ? selectedSessionId
     : ''
@@ -1035,610 +1190,791 @@ export function ExecutionApprovalsTab({
 
   const confirmModalTitle = pendingConfirm === null
     ? ''
-    : pendingConfirm.kind === 'emergency_stop'
-      ? t('wb.exec.confirmEmergencyTitle')
-      : pendingConfirm.kind === 'cancel_run'
-        ? t('wb.exec.confirmCancelRunTitle')
-        : t('wb.exec.confirmTakeoverCancelTitle')
+    : pendingConfirm.kind === 'cancel_run'
+      ? t('wb.exec.confirmCancelRunTitle')
+      : t('wb.exec.confirmTakeoverCancelTitle')
   const confirmModalDetail = pendingConfirm === null
     ? ''
-    : pendingConfirm.kind === 'emergency_stop'
-      ? t('wb.exec.confirmEmergencyDetail')
-      : pendingConfirm.kind === 'cancel_run'
-        ? t('wb.exec.confirmCancelRunDetail')
-        : t('wb.exec.confirmTakeoverCancelDetail')
+    : pendingConfirm.kind === 'cancel_run'
+      ? t('wb.exec.confirmCancelRunDetail')
+      : t('wb.exec.confirmTakeoverCancelDetail')
+
+  const showImSubTab = status.enterprise?.mode === 'server' && status.enterprise.user !== undefined
+  const filteredRuns = runs.filter((r) => matchesRunSemanticFilter(r.status, runFilter))
+  const filteredOwnedServiceRuns = ownedServiceRuns.filter((r) => matchesRunSemanticFilter(r.status, runFilter))
+
+  const subTabs: Array<{ id: ExecutionSubTab; label: string; count?: number }> = [
+    { id: 'tasks', label: t('wb.exec.subTab.tasks'), ...(approvals.length > 0 ? { count: approvals.length } : {}) },
+    { id: 'nodes', label: t('wb.exec.subTab.nodes') },
+    ...(showImSubTab ? [{ id: 'im' as const, label: t('wb.exec.subTab.im') }] : []),
+  ]
+  const effectiveSubTab: ExecutionSubTab = subTabs.some((st) => st.id === activeSubTab) ? activeSubTab : 'tasks'
 
   return (
     <div className="dsh_wb_execStack">
+      <div className="dsh_wb_flatRow">
+        <div className="dsh_wb_seg" role="tablist" aria-label={t('wb.tab.execution')}>
+          {subTabs.map((st, idx, list) => (
+            <button
+              key={st.id}
+              type="button"
+              role="tab"
+              tabIndex={effectiveSubTab === st.id ? 0 : -1}
+              aria-selected={effectiveSubTab === st.id}
+              className={`dsh_wb_segBtn${effectiveSubTab === st.id ? ' is-selected' : ''}`}
+              onClick={() => { handleSelectSubTab(st.id) }}
+              onKeyDown={(e) => {
+                let nextIdx = -1
+                if (e.key === 'ArrowRight') nextIdx = (idx + 1) % list.length
+                else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + list.length) % list.length
+                else if (e.key === 'Home') nextIdx = 0
+                else if (e.key === 'End') nextIdx = list.length - 1
+                if (nextIdx < 0) return
+                e.preventDefault()
+                const nextTab = list[nextIdx]
+                if (nextTab !== undefined) handleSelectSubTab(nextTab.id)
+                const tabs = e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]')
+                tabs?.[nextIdx]?.focus()
+              }}
+            >
+              <span>{st.label}</span>
+              {st.count !== undefined && (
+                <span className="dsh_wb_segCount is-warn">{st.count}</span>
+              )}
+            </button>
+          ))}
+        </div>
+        <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { void refreshAll() }}>
+          {t('wb.refresh')}
+        </button>
+      </div>
+
       {notice !== null && (
         <div className={`dsh_wb_notice ${notice.isError ? 'is-err' : 'is-ok'}`} role={notice.isError ? 'alert' : 'status'}>
           {notice.text}
         </div>
       )}
 
-      {restartRequired && isDesktop && (
+      {shortcutRegistrationFailed && effectiveSubTab !== 'nodes' && (
         <div className="dsh_wb_notice is-warn dsh_wb_restartNotice" role="status">
-          <span>{t('wb.exec.restartRequired')}</span>
-          <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { void handleRestartNow() }}>
-            {t('set.restartNow')}
-          </button>
-        </div>
-      )}
-
-      {shortcutRegistrationFailed && (
-        <div className="dsh_wb_notice is-warn" role="status">
-          {t('wb.exec.shortcutRegisterWarn', { shortcut: formatShortcutForDisplay(status.emergencyStopShortcut ?? DEFAULT_SHORTCUT) })}
-        </div>
-      )}
-
-      {/* Pending approvals & human takeover take top priority when non-empty */}
-      {approvals.length > 0 && approvalsSection}
-
-      {/* 1. Online computer nodes strip & local desktop settings */}
-      <section className="dsh_wb_card">
-        <div className="dsh_wb_flatRow">
-          <h2 className="dsh_wb_subhead">{t('wb.exec.nodesTitle')}</h2>
-          <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { void refreshAll() }}>
-            {t('wb.refresh')}
-          </button>
-        </div>
-        {!loading && nodesError !== null && nodes.length > 0 && renderErrorBar(nodesError)}
-        {loading ? (
-          renderSkeletonRows(2)
-        ) : nodesError !== null && nodes.length === 0 ? (
-          renderErrorBar(nodesError)
-        ) : nodes.length === 0 ? (
-          <p className="dsh_wb_caption">{t('wb.exec.nodesEmpty')}</p>
-        ) : (
-          <div className="dsh_wb_execNodeGrid">
-            {nodes.map((node) => (
-              <div key={node.deviceId} className="dsh_wb_execNodeCard">
-                <div className="dsh_wb_execNodeHead">
-                  <span className="dsh_wb_execNodeName">{formatNodeDisplayName(node, t)}</span>
-                  <span className={`dsh_wb_tag ${node.online ? 'is-ok' : ''}`}>
-                    {node.online ? t('wb.exec.nodeOnline') : t('wb.exec.nodeOffline')}
-                  </span>
-                </div>
-                <div className="dsh_wb_execMetaRow">
-                  <span>{formatNodeKindLabel(node, t)}</span>
-                  <span>·</span>
-                  <span>{node.remoteDispatchEnabled ? t('wb.exec.nodeRemoteOn') : t('wb.exec.nodeRemoteOff')}</span>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-
-        {isDesktop && typeof bridge.connection.setEnterpriseNodeMode === 'function' && (
-          <>
-            <div className="dsh_wb_sectionDivider" />
-            <h3 className="dsh_wb_subhead">{t('wb.exec.desktopToggleTitle')}</h3>
-            <div className="dsh_wb_execSwitchList">
-              <div className="dsh_wb_execSwitchRow">
-                <div className="dsh_wb_execSwitchMain">
-                  <label className="dsh_wb_execSwitchTitle" htmlFor="dsh-wb-remote-dispatch">
-                    {t('wb.exec.allowRemoteDispatchLabel')}
-                  </label>
-                </div>
-                <button
-                  id="dsh-wb-remote-dispatch"
-                  type="button"
-                  role="switch"
-                  aria-checked={status.allowRemoteDispatch === true ? 'true' : 'false'}
-                  className="dsh_wb_toggle"
-                  disabled={busy}
-                  onClick={() => { void handleToggleNodeSetting({ allowRemoteDispatch: status.allowRemoteDispatch !== true }) }}
-                />
-              </div>
-              <div className="dsh_wb_execSwitchRow">
-                <div className="dsh_wb_execSwitchMain">
-                  <label className="dsh_wb_execSwitchTitle" htmlFor="dsh-wb-node-mode">
-                    {t('wb.exec.computerNodeModeLabel')}
-                  </label>
-                  <div className="dsh_wb_execSwitchDesc">{t('wb.exec.nodeModeHint')}</div>
-                </div>
-                <button
-                  id="dsh-wb-node-mode"
-                  type="button"
-                  role="switch"
-                  aria-checked={status.computerNodeMode === true ? 'true' : 'false'}
-                  className="dsh_wb_toggle"
-                  disabled={busy}
-                  onClick={() => { void handleToggleNodeSetting({ computerNodeMode: status.computerNodeMode !== true }) }}
-                />
-              </div>
-            </div>
-            <div className="dsh_wb_actionRow">
-              <button
-                type="button"
-                className="dsh_wb_btn is-danger"
-                disabled={busy}
-                onClick={() => { setPendingConfirm({ kind: 'emergency_stop' }) }}
-              >
-                {t('wb.exec.emergencyStopBtn')}
-              </button>
-              <span className="dsh_wb_caption dsh_wb_captionFlat">
-                {t('wb.exec.emergencyStopHint', { shortcut: formatShortcutForDisplay(status.emergencyStopShortcut ?? DEFAULT_SHORTCUT) })}
-              </span>
-            </div>
-          </>
-        )}
-      </section>
-
-      {/* 2. Remote dispatch form */}
-      <section className="dsh_wb_card">
-        <h2 className="dsh_wb_subhead">{t('wb.exec.dispatchTitle')}</h2>
-        <div className="dsh_wb_execFormGrid">
-          <div className="dsh_wb_fieldCol">
-            <label htmlFor="dsh-wb-dispatch-node">{t('wb.exec.dispatchNodeLabel')}</label>
-            <select
-              id="dsh-wb-dispatch-node"
-              className="dsh_wb_execSelect"
-              value={selectedNodeId}
-              disabled={busy || dispatchableNodes.length === 0}
-              onChange={(e) => {
-                setSelectedNodeId(e.target.value)
-                setSelectedSessionId('')
-              }}
-            >
-              {dispatchableNodes.length === 0 ? (
-                <option value="">{t('wb.exec.nodesEmpty')}</option>
-              ) : (
-                dispatchableNodes.map((node) => (
-                  <option key={node.deviceId} value={node.deviceId}>
-                    {isOnDemandCloudNode(node)
-                      ? formatNodeDisplayName(node, t)
-                      : `${node.hostname} (${formatNodeKindLabel(node, t)})`}
-                  </option>
-                ))
-              )}
-            </select>
-          </div>
-          <div className="dsh_wb_fieldCol">
-            <label htmlFor="dsh-wb-dispatch-session">{t('wb.exec.dispatchSessionLabel')}</label>
-            <select
-              id="dsh-wb-dispatch-session"
-              className="dsh_wb_execSelect"
-              value={effectiveSessionId}
-              disabled={busy || selectedIsOnDemand}
-              onChange={(e) => { setSelectedSessionId(e.target.value) }}
-            >
-              <option value="">{t('wb.exec.dispatchSessionNone')}</option>
-              {sessionsForSelectedNode.map((item) => {
-                const sid = item.dshSessionId ?? item.sessionId ?? ''
-                if (sid === '') return null
-                return (
-                  <option key={`${item.deviceId}:${sid}`} value={sid}>
-                    {formatSessionDisplayTitle(item.title, sid, t)}
-                  </option>
-                )
-              })}
-            </select>
-          </div>
-        </div>
-        <div className="dsh_wb_fieldCol">
-          <label htmlFor="dsh-wb-dispatch-prompt">{t('wb.exec.dispatchPromptLabel')}</label>
-          <textarea
-            id="dsh-wb-dispatch-prompt"
-            className="dsh_wb_execTextarea"
-            placeholder={t('wb.exec.dispatchPromptPlaceholder')}
-            value={promptText}
-            disabled={busy}
-            onChange={(e) => { setPromptText(e.target.value) }}
-          />
-        </div>
-        <div className="dsh_wb_actionRow">
+          <span>
+            {t('wb.exec.shortcutRegisterWarn', { shortcut: formatShortcutForDisplay(status.emergencyStopShortcut ?? DEFAULT_EMERGENCY_STOP_SHORTCUT) })}
+          </span>
           <button
             type="button"
-            className="dsh_wb_btn is-primary"
-            disabled={busy || dispatchableNodes.length === 0 || promptText.trim() === ''}
-            onClick={() => { void handleDispatch() }}
+            className="dsh_wb_btn"
+            onClick={() => { handleSelectSubTab('nodes') }}
           >
-            {busy ? t('wb.exec.dispatchSending') : t('wb.exec.dispatchSubmit')}
+            {t('wb.exec.goToNodesBtn')}
           </button>
         </div>
-      </section>
+      )}
 
-      {/* 3. Pending approvals section (when empty, keep in normal order) */}
-      {approvals.length === 0 && approvalsSection}
+      {isDesktop && status?.emergencyStopLatched === true && effectiveSubTab !== 'nodes' && (
+        <div className="dsh_wb_notice is-err dsh_wb_restartNotice" role="alert">
+          <span>
+            {t('wb.exec.emergencyStopLatchedWarn')}
+            {status.emergencyStopLastError ? ` (${status.emergencyStopLastError})` : ''}
+          </span>
+          <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { void handleEmergencyStop() }}>
+            {t('wb.exec.emergencyStopRetryBtn')}
+          </button>
+        </div>
+      )}
 
-      {/* 4. Personal schedules */}
-      <section className="dsh_wb_card">
-        <h2 className="dsh_wb_subhead">{t('wb.exec.schedulesTitle')}</h2>
-        {!loading && schedulesError !== null && schedules.length > 0 && renderErrorBar(schedulesError)}
-        {loading ? (
-          renderSkeletonRows(1)
-        ) : schedulesError !== null && schedules.length === 0 ? (
-          renderErrorBar(schedulesError)
-        ) : schedules.length === 0 ? (
-          <p className="dsh_wb_caption">{t('wb.exec.schedulesEmpty')}</p>
-        ) : (
-          <div className="dsh_wb_execRunList">
-            {schedules.map((job) => {
-              const expr = job.scheduleExpr ?? job.schedule_expr ?? ''
-              const kind = job.scheduleKind ?? job.schedule_kind ?? ''
-              const tz = job.timeZone ?? job.time_zone ?? ''
-              const enabled = job.enabled === true || job.enabled === 1 || job.status === 'active'
-              const targetDev = job.targetDeviceId ?? job.target_device_id ?? null
-              const targetName = targetDev !== null ? (nodeById.get(targetDev)?.hostname ?? targetDev) : null
-              return (
-                <div key={job.id} className="dsh_wb_execRunRow">
-                  <div className="dsh_wb_flatRow">
-                    <span className="dsh_wb_execItemTitle">{job.name}</span>
-                    <span className={`dsh_wb_tag ${enabled ? 'is-ok' : ''}`}>
-                      {enabled ? t('wb.exec.scheduleEnabled') : t('wb.exec.schedulePaused')}
+      {effectiveSubTab === 'nodes' && (
+        <section className="dsh_wb_card">
+          <div className="dsh_wb_flatRow">
+            <h2 className="dsh_wb_subhead">{t('wb.exec.nodesTitle')}</h2>
+          </div>
+          {!loading && nodesError !== null && nodes.length > 0 && renderErrorBar(nodesError)}
+          {loading ? (
+            renderSkeletonRows(2)
+          ) : nodesError !== null && nodes.length === 0 ? (
+            renderErrorBar(nodesError)
+          ) : nodes.length === 0 ? (
+            <p className="dsh_wb_caption">{t('wb.exec.nodesEmpty')}</p>
+          ) : (
+            <div className="dsh_wb_execNodeGrid">
+              {nodes.map((node) => (
+                <div key={node.deviceId} className="dsh_wb_execNodeCard">
+                  <div className="dsh_wb_execNodeHead">
+                    <span className="dsh_wb_execNodeName">{formatNodeDisplayName(node, t)}</span>
+                    <span className={`dsh_wb_tag ${node.online ? 'is-ok' : ''}`}>
+                      {node.online
+                        ? t('wb.exec.nodeOnline')
+                        : (node.deviceKind === 'web_managed' && node.workspaceStatus === 'sleeping'
+                            ? t('wb.exec.nodeSleeping')
+                            : t('wb.exec.nodeOffline'))}
                     </span>
                   </div>
                   <div className="dsh_wb_execMetaRow">
-                    {kind !== '' && <span>{formatScheduleKind(kind, t)}</span>}
-                    {expr !== '' && <span className="dsh_wb_mono">{expr}</span>}
-                    {tz !== '' && <span>· {tz}</span>}
-                    {targetName !== null && <span>· {targetName}</span>}
+                    <span>{formatNodeKindLabel(node, t)}</span>
+                    <span>·</span>
+                    <span>{node.remoteDispatchEnabled ? t('wb.exec.nodeRemoteOn') : t('wb.exec.nodeRemoteOff')}</span>
                   </div>
                 </div>
-              )
-            })}
-          </div>
-        )}
-      </section>
-
-      {/* 5. Personal runs list */}
-      <section className="dsh_wb_card">
-        <div className="dsh_wb_flatRow">
-          <h2 className="dsh_wb_subhead">{t('wb.exec.runsTitle')}</h2>
-          <select
-            className="dsh_wb_execSelect dsh_wb_execSelectCompact"
-            aria-label={t('wb.exec.runsTitle')}
-            value={runFilter}
-            onChange={(e) => { setRunFilter(e.target.value) }}
-          >
-            <option value="">{t('wb.filter.all')}</option>
-            <option value="queued">{t('wb.exec.status.queued')}</option>
-            <option value="leased">{t('wb.exec.status.leased')}</option>
-            <option value="running">{t('wb.exec.status.running')}</option>
-            <option value="awaiting_approval">{t('wb.exec.status.awaiting_approval')}</option>
-            <option value="awaiting_takeover">{t('wb.exec.status.awaiting_takeover')}</option>
-            <option value="succeeded">{t('wb.exec.status.succeeded')}</option>
-            <option value="failed">{t('wb.exec.status.failed')}</option>
-            <option value="cancelled">{t('wb.exec.status.cancelled')}</option>
-            <option value="timed_out">{t('wb.exec.status.timed_out')}</option>
-            <option value="handed_off">{t('wb.exec.status.handed_off')}</option>
-          </select>
-        </div>
-        {!loading && runsError !== null && runs.length > 0 && renderErrorBar(runsError)}
-        {loading ? (
-          renderSkeletonRows(2)
-        ) : runsError !== null && runs.length === 0 ? (
-          renderErrorBar(runsError)
-        ) : runs.length === 0 ? (
-          runFilter !== '' ? (
-            <div className="dsh_wb_execEmptyRow">
-              <p className="dsh_wb_caption dsh_wb_captionFlat">{t('wb.exec.runsFilterEmpty')}</p>
-              <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { setRunFilter('') }}>
-                {t('wb.exec.resetFilter')}
-              </button>
-            </div>
-          ) : (
-            <p className="dsh_wb_caption">{t('wb.exec.runsEmpty')}</p>
-          )
-        ) : (
-          <div className="dsh_wb_execRunList">
-            {runs.map((run) => {
-              const canCancel = run.status === 'queued'
-                || run.status === 'leased'
-                || run.status === 'running'
-                || run.status === 'awaiting_approval'
-                || run.status === 'awaiting_takeover'
-              const rawTrigger = run.triggerKind ?? run.trigger_kind ?? ''
-              const runTarget = run.deviceName
-                ?? run.targetDeviceId
-                ?? run.target_device_id
-                ?? run.deviceId
-                ?? run.device_id
-                ?? (rawTrigger !== '' ? formatTriggerKind(rawTrigger, t) : '')
-              const runError = run.errorSummary ?? run.error_summary ?? null
-              const parentRunId = run.parentRunId ?? run.parent_run_id ?? null
-              const handedOffToRunId = run.handedOffToRunId ?? run.handed_off_to_run_id ?? null
-              const diagLabel = run.status === 'queued' ? formatQueueDiag(run.queueDiagnostic, t) : null
-              const safeArtifacts = (run.artifacts ?? []).filter(isSafeArtifact)
-              const runCardError = cardErrors[run.id]
-              return (
-                <div key={run.id} className="dsh_wb_execRunRow">
-                  <div className="dsh_wb_flatRow">
-                    <span className="dsh_wb_execItemTitle">{run.prompt}</span>
-                    <span className={`dsh_wb_tag ${runStatusTone(run.status)}`}>{formatRunStatus(run.status, t)}</span>
-                    {diagLabel !== null && <span className="dsh_wb_tag is-warn">{diagLabel}</span>}
-                  </div>
-                  <div className="dsh_wb_execMetaRow">
-                    {runTarget !== '' && <span>{runTarget}</span>}
-                    {runError !== null && runError !== '' && <span>· {runError}</span>}
-                    {parentRunId !== null && parentRunId !== '' && (
-                      <>
-                        <span>· {t('wb.exec.parentRunLabel', { id: parentRunId })}</span>
-                        <button
-                          type="button"
-                          className="dsh_wb_btn is-ghost"
-                          onClick={() => {
-                            setExpandedRunIds((prev) => ({ ...prev, [parentRunId]: true }))
-                            onFocusRun?.(parentRunId)
-                            void loadRunDetail(parentRunId)
-                          }}
-                        >
-                          {t('wb.exec.viewRun')}
-                        </button>
-                      </>
-                    )}
-                    {handedOffToRunId !== null && handedOffToRunId !== '' && (
-                      <>
-                        <span>· {t('wb.exec.handedOffToLabel', { id: handedOffToRunId })}</span>
-                        <button
-                          type="button"
-                          className="dsh_wb_btn is-ghost"
-                          onClick={() => {
-                            setExpandedRunIds((prev) => ({ ...prev, [handedOffToRunId]: true }))
-                            onFocusRun?.(handedOffToRunId)
-                            void loadRunDetail(handedOffToRunId)
-                          }}
-                        >
-                          {t('wb.exec.viewRun')}
-                        </button>
-                      </>
-                    )}
-                  </div>
-                  {runCardError !== undefined && (
-                    <p className="dsh_wb_caption dsh_wb_captionFlat is-err" role="alert">{runCardError}</p>
-                  )}
-                  <div className="dsh_wb_actionRow">
-                    {typeof bridge.connection.enterpriseRunDetail === 'function' && (
-                      <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { void handleToggleRunDetail(run.id) }}>
-                        {expandedRunIds[run.id] ? t('wb.exec.runDetailHide') : t('wb.exec.runDetailShow')}
-                      </button>
-                    )}
-                    {canCancel && (
-                      <button
-                        type="button"
-                        className="dsh_wb_btn is-danger"
-                        disabled={busy}
-                        onClick={() => { setPendingConfirm({ kind: 'cancel_run', runId: run.id }) }}
-                      >
-                        {t('wb.exec.runCancel')}
-                      </button>
-                    )}
-                    {safeArtifacts.map((art) => (
-                      typeof bridge.connection.downloadEnterpriseRunArtifact === 'function' ? (
-                        <button
-                          key={art.id}
-                          type="button"
-                          className="dsh_wb_btn"
-                          disabled={busy}
-                          onClick={() => { void handleDownloadArtifact(run.id, art) }}
-                        >
-                          {t('wb.exec.runArtifactItem', { name: art.relPath })}
-                        </button>
-                      ) : (
-                        <a
-                          key={art.id}
-                          className="dsh_wb_execLink"
-                          href={art.downloadUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                        >
-                          {t('wb.exec.runArtifactItem', { name: art.relPath })}
-                        </a>
-                      )
-                    ))}
-                  </div>
-                  {expandedRunIds[run.id] && (
-                    <div className="dsh_wb_execDetailBox">
-                      {runDetails[run.id]?.loading ? (
-                        <div
-                          className="dsh_wb_execSkeletonGroup"
-                          aria-busy="true"
-                          aria-label={t('wb.exec.runDetailLoading')}
-                        >
-                          <div className="dsh_wb_execSkeletonLine" />
-                          <div className="dsh_wb_execSkeletonLine is-short" />
-                        </div>
-                      ) : runDetails[run.id]?.error ? (
-                        <div className="dsh_wb_execErrorRow">
-                          <span className="dsh_wb_caption is-err" role="alert">{runDetails[run.id]?.error}</span>
-                          <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { void loadRunDetail(run.id) }}>
-                            {t('wb.exec.retryBtn')}
-                          </button>
-                        </div>
-                      ) : (
-                        <>
-                          <div className="dsh_wb_execMetaRow">
-                            <span>{t('wb.exec.runDetailTokens', {
-                              input: runDetails[run.id]?.inputTokens ?? 0,
-                              output: runDetails[run.id]?.outputTokens ?? 0,
-                            })}</span>
-                          </div>
-                          {(runDetails[run.id]?.events.length ?? 0) === 0 ? (
-                            <span className="dsh_wb_caption">{t('wb.exec.runDetailEmpty')}</span>
-                          ) : (
-                            runDetails[run.id]?.events.slice(-20).map((ev, idx) => (
-                              <div key={ev.id ?? `${run.id}-ev-${String(idx)}`} className="dsh_wb_execEventRow">
-                                <span className="dsh_wb_mono">{ev.eventType}</span>
-                                <span>{formatEventSeverity(ev.severity, t)}</span>
-                              </div>
-                            ))
-                          )}
-                        </>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )
-            })}
-          </div>
-        )}
-      </section>
-
-      {/* 6. Owned service-account schedules & runs (visible only to assigned service-account owners) */}
-      {ownedServiceJobs.length > 0 && (
-        <section className="dsh_wb_card">
-          <h2 className="dsh_wb_subhead">{t('wb.exec.ownedServiceJobsTitle')}</h2>
-          <div className="dsh_wb_execRunList">
-            {ownedServiceJobs.map((job) => (
-              <div key={job.id} className="dsh_wb_execRunRow">
-                <div className="dsh_wb_flatRow">
-                  <span className="dsh_wb_execItemTitle">{job.name}</span>
-                  <span className="dsh_wb_tag">
-                    {t('wb.exec.serviceAccountBadge', { name: job.serviceAccountName })}
-                  </span>
-                  <span className={`dsh_wb_tag ${job.enabled ? 'is-ok' : ''}`}>
-                    {job.enabled ? t('wb.exec.scheduleEnabled') : t('wb.exec.schedulePaused')}
-                  </span>
-                </div>
-                <div className="dsh_wb_execMetaRow">
-                  <span>{formatScheduleKind(job.scheduleKind, t)}</span>
-                  <span className="dsh_wb_mono">{job.scheduleExpr}</span>
-                  <span>· {job.timeZone}</span>
-                  {typeof job.lastRunStatus === 'string' && job.lastRunStatus !== '' && (
-                    <span>· {formatRunStatus(job.lastRunStatus, t)}</span>
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
-
-      {(hasAnyOwnedService || ownedServiceJobs.length > 0 || ownedServiceRuns.length > 0) && (
-        <section className="dsh_wb_card">
-          <h2 className="dsh_wb_subhead">{t('wb.exec.ownedServiceRunsTitle')}</h2>
-          {!loading && runsError !== null && ownedServiceRuns.length > 0 && renderErrorBar(runsError)}
-          {loading ? (
-            renderSkeletonRows(2)
-          ) : runsError !== null && ownedServiceRuns.length === 0 ? (
-            renderErrorBar(runsError)
-          ) : ownedServiceRuns.length === 0 ? (
-            runFilter !== '' ? (
-              <div className="dsh_wb_execEmptyRow">
-                <p className="dsh_wb_caption dsh_wb_captionFlat">{t('wb.exec.runsFilterEmpty')}</p>
-                <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { setRunFilter('') }}>
-                  {t('wb.exec.resetFilter')}
-                </button>
-              </div>
-            ) : (
-              <p className="dsh_wb_caption">{t('wb.exec.runsEmpty')}</p>
-            )
-          ) : (
-            <div className="dsh_wb_execRunList">
-              {ownedServiceRuns.map((run) => {
-                const canCancel = isActiveRunStatus(run.status) && typeof bridge.connection.cancelEnterpriseRun === 'function'
-                const runError = run.errorSummary ?? run.error_summary ?? null
-                const diagLabel = run.status === 'queued' ? formatQueueDiag(run.queueDiagnostic, t) : null
-                const safeArtifacts = (run.artifacts ?? []).filter(isSafeArtifact)
-                const runCardError = cardErrors[run.id]
-                const runTitle = typeof run.jobName === 'string' && run.jobName.trim() !== '' ? run.jobName : run.prompt
-                return (
-                  <div key={run.id} className="dsh_wb_execRunRow">
-                    <div className="dsh_wb_flatRow">
-                      <span className="dsh_wb_execItemTitle">{runTitle}</span>
-                      {run.serviceAccountName !== undefined && (
-                        <span className="dsh_wb_tag">
-                          {t('wb.exec.serviceAccountBadge', { name: run.serviceAccountName })}
-                        </span>
-                      )}
-                      <span className={`dsh_wb_tag ${runStatusTone(run.status)}`}>{formatRunStatus(run.status, t)}</span>
-                      {diagLabel !== null && <span className="dsh_wb_tag is-warn">{diagLabel}</span>}
-                    </div>
-                    {runError !== null && runError !== '' && (
-                      <div className="dsh_wb_execMetaRow">
-                        <span>{runError}</span>
-                      </div>
-                    )}
-                    {runCardError !== undefined && (
-                      <p className="dsh_wb_caption dsh_wb_captionFlat is-err" role="alert">{runCardError}</p>
-                    )}
-                    <div className="dsh_wb_actionRow">
-                      {typeof bridge.connection.enterpriseRunDetail === 'function' && (
-                        <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { void handleToggleRunDetail(run.id) }}>
-                          {expandedRunIds[run.id] ? t('wb.exec.runDetailHide') : t('wb.exec.runDetailShow')}
-                        </button>
-                      )}
-                      {canCancel && (
-                        <button
-                          type="button"
-                          className="dsh_wb_btn is-danger"
-                          disabled={busy}
-                          onClick={() => { setPendingConfirm({ kind: 'cancel_run', runId: run.id }) }}
-                        >
-                          {t('wb.exec.runCancel')}
-                        </button>
-                      )}
-                      {safeArtifacts.map((art) => (
-                        typeof bridge.connection.downloadEnterpriseRunArtifact === 'function' ? (
-                          <button
-                            key={art.id}
-                            type="button"
-                            className="dsh_wb_btn"
-                            disabled={busy}
-                            onClick={() => { void handleDownloadArtifact(run.id, art) }}
-                          >
-                            {t('wb.exec.runArtifactItem', { name: art.relPath })}
-                          </button>
-                        ) : (
-                          <a
-                            key={art.id}
-                            className="dsh_wb_execLink"
-                            href={art.downloadUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                          >
-                            {t('wb.exec.runArtifactItem', { name: art.relPath })}
-                          </a>
-                        )
-                      ))}
-                    </div>
-                    {expandedRunIds[run.id] && (
-                      <div className="dsh_wb_execDetailBox">
-                        {runDetails[run.id]?.loading ? (
-                          <div className="dsh_wb_execSkeletonGroup" aria-busy="true" aria-label={t('wb.exec.runDetailLoading')}>
-                            <div className="dsh_wb_execSkeletonLine" />
-                            <div className="dsh_wb_execSkeletonLine is-short" />
-                          </div>
-                        ) : runDetails[run.id]?.error ? (
-                          <div className="dsh_wb_execErrorRow">
-                            <span className="dsh_wb_caption is-err" role="alert">{runDetails[run.id]?.error}</span>
-                            <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { void loadRunDetail(run.id) }}>
-                              {t('wb.exec.retryBtn')}
-                            </button>
-                          </div>
-                        ) : (
-                          <>
-                            <div className="dsh_wb_execMetaRow">
-                              <span>{t('wb.exec.runDetailTokens', {
-                                input: runDetails[run.id]?.inputTokens ?? 0,
-                                output: runDetails[run.id]?.outputTokens ?? 0,
-                              })}</span>
-                            </div>
-                            {(runDetails[run.id]?.events.length ?? 0) === 0 ? (
-                              <span className="dsh_wb_caption">{t('wb.exec.runDetailEmpty')}</span>
-                            ) : (
-                              runDetails[run.id]?.events.slice(-20).map((ev, idx) => (
-                                <div key={ev.id ?? `${run.id}-ev-${String(idx)}`} className="dsh_wb_execEventRow">
-                                  <span className="dsh_wb_mono">{ev.eventType}</span>
-                                  <span>{formatEventSeverity(ev.severity, t)}</span>
-                                </div>
-                              ))
-                            )}
-                          </>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )
-              })}
+              ))}
             </div>
           )}
+
+          <LocalExecutionModeSection
+            embedded
+            status={status}
+            t={t}
+            bridge={bridge}
+            onRefreshStatus={onRefreshStatus}
+            onAfterModeChange={refreshAll}
+          />
         </section>
       )}
 
-      {status.enterprise?.mode === 'server' && status.enterprise.user !== undefined && (
+      {effectiveSubTab === 'im' && showImSubTab && (
         <PersonalImSection bridge={bridge} t={t} />
+      )}
+
+      {effectiveSubTab === 'tasks' && (
+        <>
+          {/* Pending approvals & human takeover take top priority when non-empty */}
+          {approvals.length > 0 && approvalsSection}
+
+          {/* Remote dispatch form */}
+          <section className="dsh_wb_card">
+            <h2 className="dsh_wb_subhead">{t('wb.exec.dispatchTitle')}</h2>
+            <div className="dsh_wb_fieldCol">
+              <label id="dsh-wb-dispatch-node-label" htmlFor="dsh-wb-dispatch-node">{t('wb.exec.dispatchNodeLabel')}</label>
+              <SelectMenu
+                id="dsh-wb-dispatch-node"
+                ariaLabelledBy="dsh-wb-dispatch-node-label"
+                value={selectedNodeId}
+                disabled={busy || dispatchableNodes.length === 0}
+                options={nodeOptions}
+                onChange={handleSelectNode}
+              />
+            </div>
+            <div className="dsh_wb_fieldCol">
+              <label htmlFor="dsh-wb-dispatch-prompt">{t('wb.exec.dispatchPromptLabel')}</label>
+              <textarea
+                id="dsh-wb-dispatch-prompt"
+                className="dsh_wb_execTextarea"
+                placeholder={t('wb.exec.dispatchPromptPlaceholder')}
+                value={promptText}
+                disabled={busy}
+                onChange={(e) => { setPromptText(e.target.value) }}
+              />
+            </div>
+            {!selectedIsOnDemand && sessionsForSelectedNode.length > 0 && (
+              <details
+                className="dsh_wb_details"
+                open={sessionLinkOpen}
+                onToggle={(e) => { setSessionLinkOpen((e.currentTarget as HTMLDetailsElement).open) }}
+              >
+                <summary className="dsh_wb_detailsSummary">
+                  {effectiveSessionId !== ''
+                    ? t('wb.exec.dispatchSessionLinkedSummary', { id: effectiveSessionId.slice(0, 10) })
+                    : t('wb.exec.dispatchSessionFoldSummary')}
+                </summary>
+                <div className="dsh_wb_fieldCol">
+                  <label id="dsh-wb-dispatch-session-label" htmlFor="dsh-wb-dispatch-session">{t('wb.exec.dispatchSessionLabel')}</label>
+                  <SelectMenu
+                    id="dsh-wb-dispatch-session"
+                    ariaLabelledBy="dsh-wb-dispatch-session-label"
+                    value={effectiveSessionId}
+                    disabled={busy}
+                    options={sessionOptions}
+                    onChange={setSelectedSessionId}
+                  />
+                </div>
+              </details>
+            )}
+            <div className="dsh_wb_actionRow">
+              <button
+                type="button"
+                className="dsh_wb_btn is-primary"
+                disabled={busy || dispatchableNodes.length === 0 || promptText.trim() === ''}
+                onClick={() => { void handleDispatch() }}
+              >
+                {busy ? t('wb.exec.dispatchSending') : t('wb.exec.dispatchSubmit')}
+              </button>
+            </div>
+          </section>
+
+          {/* Pending approvals section (when empty, keep in normal order) */}
+          {approvals.length === 0 && approvalsSection}
+
+          {/* Personal runs list */}
+          <section className="dsh_wb_card">
+            <div className="dsh_wb_flatRow">
+              <h2 className="dsh_wb_subhead">{t('wb.exec.runsTitle')}</h2>
+              <div className="dsh_wb_execRunFilters">
+                <div className="dsh_wb_seg" role="tablist" aria-label={t('wb.exec.sourceFilterAria')}>
+                  {(['all', 'tasks', 'im'] as const).map((src, idx, list) => (
+                    <button
+                      key={src}
+                      type="button"
+                      role="tab"
+                      tabIndex={runSourceFilter === src ? 0 : -1}
+                      aria-selected={runSourceFilter === src}
+                      className={`dsh_wb_segBtn${runSourceFilter === src ? ' is-selected' : ''}`}
+                      onClick={() => { setRunSourceFilter(src) }}
+                      onKeyDown={(e) => {
+                        let nextIdx = -1
+                        if (e.key === 'ArrowRight') nextIdx = (idx + 1) % list.length
+                        else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + list.length) % list.length
+                        else if (e.key === 'Home') nextIdx = 0
+                        else if (e.key === 'End') nextIdx = list.length - 1
+                        if (nextIdx < 0) return
+                        e.preventDefault()
+                        const nextVal = list[nextIdx]
+                        if (nextVal !== undefined) setRunSourceFilter(nextVal)
+                        const tabs = e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]')
+                        tabs?.[nextIdx]?.focus()
+                      }}
+                    >
+                      {t(`wb.exec.sourceFilter.${src}`)}
+                    </button>
+                  ))}
+                </div>
+                <div className="dsh_wb_filters" role="group" aria-label={t('wb.exec.statusFilterLabel')}>
+                  {(['all', 'active', 'succeeded', 'abnormal'] as const).map((flt) => (
+                    <button
+                      key={flt}
+                      type="button"
+                      aria-pressed={runFilter === flt ? 'true' : 'false'}
+                      className={`dsh_wb_filterPill${runFilter === flt ? ' is-active' : ''}`}
+                      onClick={() => { setRunFilter(flt) }}
+                    >
+                      {t(`wb.exec.statusFilter.${flt}`)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+            {!loading && runsError !== null && runs.length > 0 && renderErrorBar(runsError)}
+            {(() => {
+              if (loading) return renderSkeletonRows(2)
+              if (runsError !== null && runs.length === 0) return renderErrorBar(runsError)
+              const displayEntries = groupMemberRunsForDisplay(filteredRuns, runSourceFilter)
+              if (displayEntries.length === 0) {
+                if (runFilter !== 'all' || runSourceFilter !== 'all') {
+                  return (
+                    <div className="dsh_wb_execEmptyRow">
+                      <p className="dsh_wb_caption dsh_wb_captionFlat">{t('wb.exec.runsFilterEmpty')}</p>
+                      <button
+                        type="button"
+                        className="dsh_wb_btn"
+                        disabled={busy}
+                        onClick={() => { setRunFilter('all'); setRunSourceFilter('all') }}
+                      >
+                        {t('wb.exec.resetFilter')}
+                      </button>
+                    </div>
+                  )
+                }
+                return <p className="dsh_wb_caption">{t('wb.exec.runsEmpty')}</p>
+              }
+
+              const renderRunDetailBox = (run: MemberRunItem) => (
+                <div className="dsh_wb_execDetailBox">
+                  {runDetails[run.id]?.loading ? (
+                    <div
+                      className="dsh_wb_execSkeletonGroup"
+                      aria-busy="true"
+                      aria-label={t('wb.exec.runDetailLoading')}
+                    >
+                      <div className="dsh_wb_execSkeletonLine" />
+                      <div className="dsh_wb_execSkeletonLine is-short" />
+                    </div>
+                  ) : runDetails[run.id]?.error ? (
+                    <div className="dsh_wb_execErrorRow">
+                      <span className="dsh_wb_caption is-err" role="alert">{runDetails[run.id]?.error}</span>
+                      <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { void loadRunDetail(run.id) }}>
+                        {t('wb.exec.retryBtn')}
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="dsh_wb_execMetaRow">
+                        <span>{t('wb.exec.runDetailTokens', {
+                          input: runDetails[run.id]?.inputTokens ?? 0,
+                          output: runDetails[run.id]?.outputTokens ?? 0,
+                        })}</span>
+                        {(run.dshSessionId ?? run.dsh_session_id) && (
+                          <span className="dsh_wb_mono">· {t('wb.exec.sessionIdLabel', { id: String(run.dshSessionId ?? run.dsh_session_id).slice(0, 12) })}</span>
+                        )}
+                      </div>
+                      {(runDetails[run.id]?.events.length ?? 0) === 0 ? (
+                        <span className="dsh_wb_caption">{t('wb.exec.runDetailEmpty')}</span>
+                      ) : (
+                        runDetails[run.id]?.events.slice(-20).map((ev, idx) => (
+                          <div key={ev.id ?? `${run.id}-ev-${String(idx)}`} className="dsh_wb_execEventRow">
+                            <span>{formatRunEventType(ev.eventType, t)}</span>
+                            <span>{formatEventSeverity(ev.severity, t)}</span>
+                          </div>
+                        ))
+                      )}
+                    </>
+                  )}
+                </div>
+              )
+
+              const renderArtifactsButtons = (runId: string, safeArtifacts: readonly MemberRunArtifactItem[]) => (
+                safeArtifacts.map((art) => (
+                  typeof bridge.connection.downloadEnterpriseRunArtifact === 'function' ? (
+                    <button
+                      key={art.id}
+                      type="button"
+                      className="dsh_wb_btn"
+                      disabled={busy}
+                      onClick={() => { void handleDownloadArtifact(runId, art) }}
+                    >
+                      {t('wb.exec.runArtifactItem', { name: art.relPath })}
+                    </button>
+                  ) : (
+                    <a
+                      key={art.id}
+                      className="dsh_wb_execLink"
+                      href={art.downloadUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      {t('wb.exec.runArtifactItem', { name: art.relPath })}
+                    </a>
+                  )
+                ))
+              )
+
+              return (
+                <div className="dsh_wb_execRunList">
+                  {displayEntries.map((entry) => {
+                    const latestRun = entry.runs[0] as MemberRunItem
+                    const displayMeta = resolveImGroupDisplayMeta(entry.runs)
+                    const headlineRun = displayMeta.headlineRun
+                    const artifactRun = displayMeta.artifactRun
+                    const activeTurn = entry.runs.find((r) => isActiveRunStatus(r.status))
+                    const primaryRun = activeTurn ?? latestRun
+                    const isMultiTurnGroup = entry.kind === 'im_session_group' && entry.runs.length > 1
+                    const groupFocused = focusedRunId !== null && entry.runs.some((r) => r.id === focusedRunId)
+                    const groupExpanded = expandedImGroupKeys[entry.key] === true || groupFocused
+                    const canCancelBridge = typeof bridge.connection.cancelEnterpriseRun === 'function'
+                    const canCancelPrimary = isActiveRunStatus(primaryRun.status) && canCancelBridge
+                    const rawTrigger = primaryRun.triggerKind ?? primaryRun.trigger_kind ?? ''
+                    const runTarget = primaryRun.deviceName
+                      ?? primaryRun.targetDeviceId
+                      ?? primaryRun.target_device_id
+                      ?? primaryRun.deviceId
+                      ?? primaryRun.device_id
+                      ?? (rawTrigger !== '' ? formatTriggerKind(rawTrigger, t) : '')
+                    const runError = primaryRun.errorSummary ?? primaryRun.error_summary ?? null
+                    const parentRunId = primaryRun.parentRunId ?? primaryRun.parent_run_id ?? null
+                    const handedOffToRunId = primaryRun.handedOffToRunId ?? primaryRun.handed_off_to_run_id ?? null
+                    const diagLabel = primaryRun.status === 'queued' ? formatQueueDiag(primaryRun.queueDiagnostic, t) : null
+                    const safeArtifacts = (artifactRun.artifacts ?? []).filter(isSafeArtifact)
+                    const runCardError = cardErrors[primaryRun.id] ?? cardErrors[artifactRun.id] ?? cardErrors[latestRun.id]
+
+                    return (
+                      <div key={entry.key} className="dsh_wb_execRunRow">
+                        <div className="dsh_wb_flatRow">
+                          <span className="dsh_wb_execItemTitle">{headlineRun.prompt}</span>
+                          {entry.kind === 'im_session_group' && (
+                            <span className="dsh_wb_tag">{formatImSessionBadge(entry.imProvider, t)}</span>
+                          )}
+                          {isMultiTurnGroup && displayMeta.naturalTurnCount > 1 && (
+                            <span className="dsh_wb_tag">{t('wb.exec.imTurnCount', { count: displayMeta.naturalTurnCount })}</span>
+                          )}
+                          {isMultiTurnGroup && displayMeta.naturalTurnCount === 1 && displayMeta.hasEscalationResume && (
+                            <span className="dsh_wb_tag">{t('wb.exec.imEscalatedBadge')}</span>
+                          )}
+                          <span className={`dsh_wb_tag ${runStatusTone(primaryRun.status)}`}>{formatRunStatus(primaryRun.status, t)}</span>
+                          {diagLabel !== null && <span className="dsh_wb_tag is-warn">{diagLabel}</span>}
+                        </div>
+                        <div className="dsh_wb_execMetaRow">
+                          {runTarget !== '' && <span>{runTarget}</span>}
+                          {entry.dshSessionId !== null && (
+                            <span className="dsh_wb_mono">· {t('wb.exec.sessionIdLabel', { id: entry.dshSessionId.slice(0, 12) })}</span>
+                          )}
+                          {runError !== null && runError !== '' && <span>· {runError}</span>}
+                          {parentRunId !== null && parentRunId !== '' && (
+                            <>
+                              <span>· {t('wb.exec.parentRunLabel', { id: parentRunId })}</span>
+                              <button
+                                type="button"
+                                className="dsh_wb_btn is-ghost"
+                                onClick={() => {
+                                  followedHandoffsRef.current?.set(parentRunId, primaryRun.id)
+                                  setExpandedRunIds((prev) => ({ ...prev, [parentRunId]: true }))
+                                  onFocusRun?.(parentRunId)
+                                  void loadRunDetail(parentRunId)
+                                }}
+                              >
+                                {t('wb.exec.viewRun')}
+                              </button>
+                            </>
+                          )}
+                          {handedOffToRunId !== null && handedOffToRunId !== '' && (
+                            <>
+                              <span>· {t('wb.exec.handedOffToLabel', { id: handedOffToRunId })}</span>
+                              <button
+                                type="button"
+                                className="dsh_wb_btn is-ghost"
+                                onClick={() => {
+                                  setExpandedRunIds((prev) => ({ ...prev, [handedOffToRunId]: true }))
+                                  onFocusRun?.(handedOffToRunId)
+                                  void loadRunDetail(handedOffToRunId)
+                                }}
+                              >
+                                {t('wb.exec.viewRun')}
+                              </button>
+                            </>
+                          )}
+                        </div>
+                        {runCardError !== undefined && (
+                          <p className="dsh_wb_caption dsh_wb_captionFlat is-err" role="alert">{runCardError}</p>
+                        )}
+                        <div className="dsh_wb_actionRow">
+                          {isMultiTurnGroup ? (
+                            <button
+                              type="button"
+                              className="dsh_wb_btn"
+                              disabled={busy}
+                              onClick={() => {
+                                if (groupExpanded && groupFocused && focusedRunId !== null) {
+                                  onClearFocusedRun?.(focusedRunId)
+                                }
+                                setExpandedImGroupKeys((prev) => ({ ...prev, [entry.key]: !groupExpanded }))
+                              }}
+                            >
+                              {groupExpanded
+                                ? t('wb.exec.imTurnsCollapse')
+                                : t('wb.exec.imTurnsExpand', { count: entry.runs.length })}
+                            </button>
+                          ) : (
+                            typeof bridge.connection.enterpriseRunDetail === 'function' && (
+                              <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { void handleToggleRunDetail(latestRun.id) }}>
+                                {expandedRunIds[latestRun.id] ? t('wb.exec.runDetailHide') : t('wb.exec.runDetailShow')}
+                              </button>
+                            )
+                          )}
+                          {canCancelPrimary && (
+                            <button
+                              type="button"
+                              className="dsh_wb_btn is-danger"
+                              disabled={busy}
+                              onClick={() => { setPendingConfirm({ kind: 'cancel_run', runId: primaryRun.id }) }}
+                            >
+                              {t('wb.exec.runCancel')}
+                            </button>
+                          )}
+                          {renderArtifactsButtons(artifactRun.id, safeArtifacts)}
+                        </div>
+                        {!isMultiTurnGroup && expandedRunIds[latestRun.id] && renderRunDetailBox(latestRun)}
+                        {isMultiTurnGroup && groupExpanded && (
+                          <div className="dsh_wb_execSessionTurns">
+                            {entry.runs.map((turnRun) => {
+                              const turnCanCancel = isActiveRunStatus(turnRun.status) && canCancelBridge
+                              const turnError = turnRun.errorSummary ?? turnRun.error_summary ?? null
+                              const turnArtifacts = (turnRun.artifacts ?? []).filter(isSafeArtifact)
+                              const turnCardError = cardErrors[turnRun.id]
+                              const turnIsEscalation = isEscalationResumeRun(turnRun)
+                              const turnParentId = turnRun.parentRunId ?? turnRun.parent_run_id ?? null
+                              const turnHandedOffId = turnRun.handedOffToRunId ?? turnRun.handed_off_to_run_id ?? null
+                              const turnDiagLabel = turnRun.status === 'queued' ? formatQueueDiag(turnRun.queueDiagnostic, t) : null
+                              const turnTarget = turnRun.deviceName
+                                ?? turnRun.targetDeviceId
+                                ?? turnRun.target_device_id
+                                ?? turnRun.deviceId
+                                ?? turnRun.device_id
+                                ?? ''
+                              const hasTurnMeta = turnTarget !== ''
+                                || (turnError !== null && turnError !== '')
+                                || (turnParentId !== null && turnParentId !== '')
+                                || (turnHandedOffId !== null && turnHandedOffId !== '')
+                              return (
+                                <div key={turnRun.id} className="dsh_wb_execTurnRow">
+                                  <div className="dsh_wb_flatRow">
+                                    <span className="dsh_wb_execTurnPrompt">{turnRun.prompt}</span>
+                                    {turnIsEscalation && (
+                                      <span className="dsh_wb_tag">{t('wb.exec.escalationResumeTag')}</span>
+                                    )}
+                                    <span className={`dsh_wb_tag ${runStatusTone(turnRun.status)}`}>{formatRunStatus(turnRun.status, t)}</span>
+                                    {turnDiagLabel !== null && <span className="dsh_wb_tag is-warn">{turnDiagLabel}</span>}
+                                  </div>
+                                  {hasTurnMeta && (
+                                    <div className="dsh_wb_execMetaRow">
+                                      {turnTarget !== '' && <span>{turnTarget}</span>}
+                                      {turnError !== null && turnError !== '' && <span>{turnTarget !== '' ? `· ${turnError}` : turnError}</span>}
+                                      {turnParentId !== null && turnParentId !== '' && (
+                                        <>
+                                          <span>· {t('wb.exec.parentRunLabel', { id: turnParentId })}</span>
+                                          <button
+                                            type="button"
+                                            className="dsh_wb_btn is-ghost"
+                                            onClick={() => {
+                                              followedHandoffsRef.current?.set(turnParentId, turnRun.id)
+                                              setExpandedRunIds((prev) => ({ ...prev, [turnParentId]: true }))
+                                              onFocusRun?.(turnParentId)
+                                              void loadRunDetail(turnParentId)
+                                            }}
+                                          >
+                                            {t('wb.exec.viewRun')}
+                                          </button>
+                                        </>
+                                      )}
+                                      {turnHandedOffId !== null && turnHandedOffId !== '' && (
+                                        <>
+                                          <span>· {t('wb.exec.handedOffToLabel', { id: turnHandedOffId })}</span>
+                                          <button
+                                            type="button"
+                                            className="dsh_wb_btn is-ghost"
+                                            onClick={() => {
+                                              setExpandedRunIds((prev) => ({ ...prev, [turnHandedOffId]: true }))
+                                              onFocusRun?.(turnHandedOffId)
+                                              void loadRunDetail(turnHandedOffId)
+                                            }}
+                                          >
+                                            {t('wb.exec.viewRun')}
+                                          </button>
+                                        </>
+                                      )}
+                                    </div>
+                                  )}
+                                  {turnCardError !== undefined && (
+                                    <p className="dsh_wb_caption dsh_wb_captionFlat is-err" role="alert">{turnCardError}</p>
+                                  )}
+                                  <div className="dsh_wb_actionRow">
+                                    {typeof bridge.connection.enterpriseRunDetail === 'function' && (
+                                      <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { void handleToggleRunDetail(turnRun.id) }}>
+                                        {expandedRunIds[turnRun.id] ? t('wb.exec.runDetailHide') : t('wb.exec.runDetailShow')}
+                                      </button>
+                                    )}
+                                    {turnCanCancel && (
+                                      <button
+                                        type="button"
+                                        className="dsh_wb_btn is-danger"
+                                        disabled={busy}
+                                        onClick={() => { setPendingConfirm({ kind: 'cancel_run', runId: turnRun.id }) }}
+                                      >
+                                        {t('wb.exec.runCancel')}
+                                      </button>
+                                    )}
+                                    {renderArtifactsButtons(turnRun.id, turnArtifacts)}
+                                  </div>
+                                  {expandedRunIds[turnRun.id] && renderRunDetailBox(turnRun)}
+                                </div>
+                              )
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              )
+            })()}
+          </section>
+
+          {/* Personal schedules */}
+          <section className="dsh_wb_card">
+            <h2 className="dsh_wb_subhead">{t('wb.exec.schedulesTitle')}</h2>
+            {!loading && schedulesError !== null && schedules.length > 0 && renderErrorBar(schedulesError)}
+            {loading ? (
+              renderSkeletonRows(1)
+            ) : schedulesError !== null && schedules.length === 0 ? (
+              renderErrorBar(schedulesError)
+            ) : schedules.length === 0 ? (
+              <p className="dsh_wb_caption">{t('wb.exec.schedulesEmpty')}</p>
+            ) : (
+              <div className="dsh_wb_execRunList">
+                {schedules.map((job) => {
+                  const expr = job.scheduleExpr ?? job.schedule_expr ?? ''
+                  const kind = job.scheduleKind ?? job.schedule_kind ?? ''
+                  const tz = job.timeZone ?? job.time_zone ?? ''
+                  const enabled = job.enabled === true || job.enabled === 1 || job.status === 'active'
+                  const targetDev = job.targetDeviceId ?? job.target_device_id ?? null
+                  const targetName = targetDev !== null ? (nodeById.get(targetDev)?.hostname ?? targetDev) : null
+                  return (
+                    <div key={job.id} className="dsh_wb_execRunRow">
+                      <div className="dsh_wb_flatRow">
+                        <span className="dsh_wb_execItemTitle">{job.name}</span>
+                        <span className={`dsh_wb_tag ${enabled ? 'is-ok' : ''}`}>
+                          {enabled ? t('wb.exec.scheduleEnabled') : t('wb.exec.schedulePaused')}
+                        </span>
+                      </div>
+                      <div className="dsh_wb_execMetaRow">
+                        {kind !== '' && <span>{formatScheduleKind(kind, t)}</span>}
+                        {expr !== '' && <span className="dsh_wb_mono">{expr}</span>}
+                        {tz !== '' && <span>· {tz}</span>}
+                        {targetName !== null && <span>· {targetName}</span>}
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Owned service-account schedules & runs (visible only to assigned service-account owners) */}
+          {ownedServiceJobs.length > 0 && (
+            <section className="dsh_wb_card">
+              <h2 className="dsh_wb_subhead">{t('wb.exec.ownedServiceJobsTitle')}</h2>
+              <div className="dsh_wb_execRunList">
+                {ownedServiceJobs.map((job) => (
+                  <div key={job.id} className="dsh_wb_execRunRow">
+                    <div className="dsh_wb_flatRow">
+                      <span className="dsh_wb_execItemTitle">{job.name}</span>
+                      <span className="dsh_wb_tag">
+                        {t('wb.exec.serviceAccountBadge', { name: job.serviceAccountName })}
+                      </span>
+                      <span className={`dsh_wb_tag ${job.enabled ? 'is-ok' : ''}`}>
+                        {job.enabled ? t('wb.exec.scheduleEnabled') : t('wb.exec.schedulePaused')}
+                      </span>
+                    </div>
+                    <div className="dsh_wb_execMetaRow">
+                      <span>{formatScheduleKind(job.scheduleKind, t)}</span>
+                      <span className="dsh_wb_mono">{job.scheduleExpr}</span>
+                      <span>· {job.timeZone}</span>
+                      {typeof job.lastRunStatus === 'string' && job.lastRunStatus !== '' && (
+                        <span>· {formatRunStatus(job.lastRunStatus, t)}</span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {(hasAnyOwnedService || ownedServiceJobs.length > 0 || ownedServiceRuns.length > 0) && (
+            <section className="dsh_wb_card">
+              <h2 className="dsh_wb_subhead">{t('wb.exec.ownedServiceRunsTitle')}</h2>
+              {!loading && runsError !== null && ownedServiceRuns.length > 0 && renderErrorBar(runsError)}
+              {loading ? (
+                renderSkeletonRows(2)
+              ) : runsError !== null && ownedServiceRuns.length === 0 ? (
+                renderErrorBar(runsError)
+              ) : filteredOwnedServiceRuns.length === 0 ? (
+                runFilter !== 'all' ? (
+                  <div className="dsh_wb_execEmptyRow">
+                    <p className="dsh_wb_caption dsh_wb_captionFlat">{t('wb.exec.runsFilterEmpty')}</p>
+                    <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { setRunFilter('all') }}>
+                      {t('wb.exec.resetFilter')}
+                    </button>
+                  </div>
+                ) : (
+                  <p className="dsh_wb_caption">{t('wb.exec.runsEmpty')}</p>
+                )
+              ) : (
+                <div className="dsh_wb_execRunList">
+                  {filteredOwnedServiceRuns.map((run) => {
+                    const canCancel = isActiveRunStatus(run.status) && typeof bridge.connection.cancelEnterpriseRun === 'function'
+                    const runError = run.errorSummary ?? run.error_summary ?? null
+                    const diagLabel = run.status === 'queued' ? formatQueueDiag(run.queueDiagnostic, t) : null
+                    const safeArtifacts = (run.artifacts ?? []).filter(isSafeArtifact)
+                    const runCardError = cardErrors[run.id]
+                    const runTitle = typeof run.jobName === 'string' && run.jobName.trim() !== '' ? run.jobName : run.prompt
+                    return (
+                      <div key={run.id} className="dsh_wb_execRunRow">
+                        <div className="dsh_wb_flatRow">
+                          <span className="dsh_wb_execItemTitle">{runTitle}</span>
+                          {run.serviceAccountName !== undefined && (
+                            <span className="dsh_wb_tag">
+                              {t('wb.exec.serviceAccountBadge', { name: run.serviceAccountName })}
+                            </span>
+                          )}
+                          <span className={`dsh_wb_tag ${runStatusTone(run.status)}`}>{formatRunStatus(run.status, t)}</span>
+                          {diagLabel !== null && <span className="dsh_wb_tag is-warn">{diagLabel}</span>}
+                        </div>
+                        {runError !== null && runError !== '' && (
+                          <div className="dsh_wb_execMetaRow">
+                            <span>{runError}</span>
+                          </div>
+                        )}
+                        {runCardError !== undefined && (
+                          <p className="dsh_wb_caption dsh_wb_captionFlat is-err" role="alert">{runCardError}</p>
+                        )}
+                        <div className="dsh_wb_actionRow">
+                          {typeof bridge.connection.enterpriseRunDetail === 'function' && (
+                            <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { void handleToggleRunDetail(run.id) }}>
+                              {expandedRunIds[run.id] ? t('wb.exec.runDetailHide') : t('wb.exec.runDetailShow')}
+                            </button>
+                          )}
+                          {canCancel && (
+                            <button
+                              type="button"
+                              className="dsh_wb_btn is-danger"
+                              disabled={busy}
+                              onClick={() => { setPendingConfirm({ kind: 'cancel_run', runId: run.id }) }}
+                            >
+                              {t('wb.exec.runCancel')}
+                            </button>
+                          )}
+                          {safeArtifacts.map((art) => (
+                            typeof bridge.connection.downloadEnterpriseRunArtifact === 'function' ? (
+                              <button
+                                key={art.id}
+                                type="button"
+                                className="dsh_wb_btn"
+                                disabled={busy}
+                                onClick={() => { void handleDownloadArtifact(run.id, art) }}
+                              >
+                                {t('wb.exec.runArtifactItem', { name: art.relPath })}
+                              </button>
+                            ) : (
+                              <a
+                                key={art.id}
+                                className="dsh_wb_execLink"
+                                href={art.downloadUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                {t('wb.exec.runArtifactItem', { name: art.relPath })}
+                              </a>
+                            )
+                          ))}
+                        </div>
+                        {expandedRunIds[run.id] && (
+                          <div className="dsh_wb_execDetailBox">
+                            {runDetails[run.id]?.loading ? (
+                              <div className="dsh_wb_execSkeletonGroup" aria-busy="true" aria-label={t('wb.exec.runDetailLoading')}>
+                                <div className="dsh_wb_execSkeletonLine" />
+                                <div className="dsh_wb_execSkeletonLine is-short" />
+                              </div>
+                            ) : runDetails[run.id]?.error ? (
+                              <div className="dsh_wb_execErrorRow">
+                                <span className="dsh_wb_caption is-err" role="alert">{runDetails[run.id]?.error}</span>
+                                <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { void loadRunDetail(run.id) }}>
+                                  {t('wb.exec.retryBtn')}
+                                </button>
+                              </div>
+                            ) : (
+                              <>
+                                <div className="dsh_wb_execMetaRow">
+                                  <span>{t('wb.exec.runDetailTokens', {
+                                    input: runDetails[run.id]?.inputTokens ?? 0,
+                                    output: runDetails[run.id]?.outputTokens ?? 0,
+                                  })}</span>
+                                </div>
+                                {(runDetails[run.id]?.events.length ?? 0) === 0 ? (
+                                  <span className="dsh_wb_caption">{t('wb.exec.runDetailEmpty')}</span>
+                                ) : (
+                                  runDetails[run.id]?.events.slice(-20).map((ev, idx) => (
+                                    <div key={ev.id ?? `${run.id}-ev-${String(idx)}`} className="dsh_wb_execEventRow">
+                                      <span>{formatRunEventType(ev.eventType, t)}</span>
+                                      <span>{formatEventSeverity(ev.severity, t)}</span>
+                                    </div>
+                                  ))
+                                )}
+                              </>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </section>
+          )}
+        </>
       )}
 
       <ConfirmModal

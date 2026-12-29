@@ -336,8 +336,13 @@ export function cookies(req: IncomingMessage): Record<string, string> {
   return out
 }
 
-export function setCookie(res: ServerResponse, name: string, value: string, options: { maxAge?: number; secure: boolean; path?: string }): void {
-  const parts = [name + '=' + encodeURIComponent(value), 'Path=' + (options.path ?? '/'), 'HttpOnly', 'SameSite=Lax']
+export function setCookie(
+  res: ServerResponse,
+  name: string,
+  value: string,
+  options: { maxAge?: number; secure: boolean; path?: string; sameSite?: 'Lax' | 'Strict' },
+): void {
+  const parts = [name + '=' + encodeURIComponent(value), 'Path=' + (options.path ?? '/'), 'HttpOnly', 'SameSite=' + (options.sameSite ?? 'Lax')]
   if (options.secure) parts.push('Secure')
   if (options.maxAge !== undefined) parts.push('Max-Age=' + String(options.maxAge))
   res.appendHeader('set-cookie', parts.join('; '))

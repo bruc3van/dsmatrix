@@ -76,6 +76,9 @@ function renameWithWinRetry(tmpFile: string, targetFile: string): void {
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code
       if (process.platform === 'win32' && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && attempt < 4) {
+        if (code === 'EPERM' || code === 'EACCES') {
+          makeWritableBeforeOverwrite(targetFile)
+        }
         const end = Date.now() + 20 * (attempt + 1)
         while (Date.now() < end) { /* short Windows handle-release backoff */ }
         continue
@@ -237,15 +240,20 @@ export function writeSkillBundleAtomic(
 export async function ensureSkillBundlesInDir(params: {
   dir: string
   desiredState: DesiredState
-  fetchBundle: (digest: string) => Promise<unknown>
+  fetchBundle: (digest: string, signal?: AbortSignal) => Promise<unknown>
   fileMode?: number
+  signal?: AbortSignal
 }): Promise<SkillCacheStats> {
   mkdirSync(params.dir, { recursive: true, mode: 0o700 })
   const seen = new Set<string>()
   let hits = 0
   let fetched = 0
 
+  const isAborted = (sig?: AbortSignal): boolean => sig?.aborted === true
   for (const skill of params.desiredState.skills ?? []) {
+    if (isAborted(params.signal)) {
+      throw new Error('skill_prefetch_aborted')
+    }
     const bundle = skill.bundle
     const digest = typeof bundle?.sha256 === 'string' ? bundle.sha256.toLowerCase() : ''
     if (bundle === undefined || !SHA256_RE.test(digest) || seen.has(digest)) continue
@@ -263,7 +271,10 @@ export async function ensureSkillBundlesInDir(params: {
       // Remove tampered, truncated, or symlinked entry before writing verified bundle.
       tryRemoveCachedFile(targetPath)
     }
-    const fetchedFiles = await params.fetchBundle(digest)
+    const fetchedFiles = await params.fetchBundle(digest, params.signal)
+    if (isAborted(params.signal)) {
+      throw new Error('skill_prefetch_aborted')
+    }
     writeSkillBundleAtomic(
       targetPath,
       digest,
@@ -289,6 +300,7 @@ export async function ensureSkillBundlesCached(params: {
     leaseToken: string
   }
   fetchImpl?: typeof fetch
+  signal?: AbortSignal
 }): Promise<SkillCacheStats> {
   const dir = join(params.cacheDir, 'skill-bundles')
   const baseUrl = params.serverUrl.replace(/\/+$/, '')
@@ -297,7 +309,8 @@ export async function ensureSkillBundlesCached(params: {
     dir,
     desiredState: params.desiredState,
     fileMode: 0o400,
-    fetchBundle: async (digest) => {
+    ...(params.signal !== undefined ? { signal: params.signal } : {}),
+    fetchBundle: async (digest, signal) => {
       const pathWithQuery = `${API.skillBundles}/${digest}`
       const headers: Record<string, string> = {}
       if (params.gatewayKey !== '') {
@@ -310,10 +323,13 @@ export async function ensureSkillBundlesCached(params: {
       } else {
         throw new Error(`no credentials available to fetch skill bundle ${digest}`)
       }
+      const reqSignal = signal !== undefined
+        ? AbortSignal.any([signal, AbortSignal.timeout(30_000)])
+        : AbortSignal.timeout(30_000)
       const res = await doFetch(`${baseUrl}${pathWithQuery}`, {
         method: 'GET',
         headers,
-        signal: AbortSignal.timeout(30_000),
+        signal: reqSignal,
       })
       if (!res.ok) {
         throw new Error(`failed to fetch skill bundle ${digest}: HTTP ${String(res.status)}`)

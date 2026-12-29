@@ -155,6 +155,10 @@ export interface DesiredSchedulePolicy {
   personalEnabled?: boolean
 }
 
+export interface DesiredRemoteApprovalPolicy {
+  enabled: boolean
+}
+
 export const PROTOCOL_TOOL_CAPABILITIES = [
   'filesystem',
   'terminal',
@@ -404,6 +408,8 @@ export interface DesiredState {
   schedule?: DesiredSchedulePolicy
   /** Hosted workspace tier governance and managed browser pool policy (protocol >= 18). */
   workspace?: DesiredWorkspacePolicy
+  /** Remote approval workflow toggle independent of desktop CUA (protocol >= 18). */
+  remoteApproval?: DesiredRemoteApprovalPolicy
 }
 
 const PROVIDER_KEY = /^[a-z][a-z0-9-]{0,62}$/
@@ -1099,10 +1105,16 @@ function parseWorkspacePolicy(value: unknown, path: string): DesiredWorkspacePol
   }
 }
 
+function parseRemoteApprovalPolicy(value: unknown, path: string): DesiredRemoteApprovalPolicy {
+  const raw = record(value, path)
+  onlyKeys(raw, path, ['enabled'])
+  return { enabled: boolean(raw['enabled'], path + '.enabled') }
+}
+
 function parse(value: unknown): DesiredState {
   const doc = record(value, '$')
   onlyKeys(doc, '$', ['schema', 'version', 'revision', 'issuedAt', 'expiresAt', 'organization', 'source', 'models',
-    'credentials', 'plugins', 'skills', 'mcp', 'mcpPolicy', 'tools', 'security', 'updates', 'offline', 'wipe', 'allowPersonal', 'branding', 'agentRuntime', 'cua', 'knowledge', 'telemetry', 'preferences', 'schedule', 'workspace'])
+    'credentials', 'plugins', 'skills', 'mcp', 'mcpPolicy', 'tools', 'security', 'updates', 'offline', 'wipe', 'allowPersonal', 'branding', 'agentRuntime', 'cua', 'knowledge', 'telemetry', 'preferences', 'schedule', 'workspace', 'remoteApproval'])
   if (doc['schema'] !== DESIRED_STATE_SCHEMA) fail('$.schema', 'must be ' + DESIRED_STATE_SCHEMA)
   if (doc['version'] !== DESIRED_STATE_VERSION) fail('$.version', 'unsupported version; update DSMatrix')
   const organization = record(doc['organization'], '$.organization')
@@ -1324,6 +1336,9 @@ function parse(value: unknown): DesiredState {
   }
   if (doc['workspace'] !== undefined) {
     state.workspace = parseWorkspacePolicy(doc['workspace'], '$.workspace')
+  }
+  if (doc['remoteApproval'] !== undefined) {
+    state.remoteApproval = parseRemoteApprovalPolicy(doc['remoteApproval'], '$.remoteApproval')
   }
   return state
 }

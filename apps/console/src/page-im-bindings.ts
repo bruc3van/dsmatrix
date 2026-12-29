@@ -1,6 +1,7 @@
 import { encodeQrMatrix, qrMatrixToSvgPath } from '@dsmatrix/protocol/qr-matrix'
 import { api, errorMessage, isLoopbackOriginUrl } from './api.ts'
 import { t, tf } from './i18n.ts'
+import { orgTreePicker, type ExtraSelectedTarget } from './org-tree.ts'
 import {
   badge, busy, button, callout, checkboxCard, confirmAction, copyButton, empty, field, h, openDialog, pageHead, panel, readOnlyBanner, segmentedControl, select, setFieldError, switchControl, table, timestamp, toast,
 } from './ui.ts'
@@ -11,6 +12,7 @@ import type {
   DepartmentRecord,
   ImChannelAccountRecord,
   ScheduledJobRecord,
+  TargetRef,
 } from './types.ts'
 
 interface ImCapabilitySummary {
@@ -97,10 +99,6 @@ function accountStatusBadge(status: string): HTMLSpanElement {
   }
 }
 
-function parseIdList(raw: string): string[] {
-  return [...new Set(raw.split(/[\s,，;；]+/u).map((v) => v.trim()).filter(Boolean))]
-}
-
 function renderLocalQrSvg(content: string): SVGSVGElement {
   const matrix = encodeQrMatrix(content)
   const { size, pathData } = qrMatrixToSvgPath(matrix)
@@ -156,7 +154,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   const tenantAccounts = accounts.filter((a) => a.scope === 'tenant')
   const personalAccounts = accounts.filter((a) => a.scope === 'user')
   const configured = bindingsResp.configured ?? {}
-  const activeUsers = users.filter((u) => u.status === 'active')
+  const activeUsers = users.filter((u) => u.status === 'active' && u.role !== 'secadmin' && u.role !== 'auditor')
   const activeDevices = devices.filter((d) => d.status === 'active')
   const serviceJobs = jobs.filter((j) => j.source_kind !== 'personal_synced')
   const userNameById = new Map(users.map((u) => [u.id, u.name]))
@@ -165,28 +163,81 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   const accountById = new Map(accounts.map((a) => [a.id, a]))
   const togglingIds = new Set<string>()
 
+  const createAllowlistPicker = (initialUserIds: readonly string[], initialDeptIds: readonly string[], onChange?: () => void) => {
+    const selected: TargetRef[] = [
+      ...initialDeptIds.map((id): TargetRef => ({ type: 'department', id })),
+      ...initialUserIds.map((id): TargetRef => ({ type: 'user', id })),
+    ]
+    const activeUserIdSet = new Set(activeUsers.map((u) => u.id))
+    const deptIdSet = new Set(depts.map((d) => d.id))
+    const extraSelected: ExtraSelectedTarget[] = [
+      ...initialDeptIds
+        .filter((id) => !deptIdSet.has(id))
+        .map((id): ExtraSelectedTarget => ({ type: 'department', id, label: deptNameById.get(id) ?? id, badge: t('历史部门') })),
+      ...initialUserIds
+        .filter((id) => !activeUserIdSet.has(id))
+        .map((id): ExtraSelectedTarget => ({ type: 'user', id, label: userNameById.get(id) ?? id, badge: t('历史成员') })),
+    ]
+    const picker = orgTreePicker({
+      orgName: ctx.me.organization?.name ?? '',
+      departments: depts,
+      users: activeUsers,
+      mode: 'multi',
+      allowTenant: false,
+      allowDepartment: true,
+      allowUser: true,
+      selected,
+      extraSelected,
+      compact: true,
+      showSelectedPane: true,
+      searchPlaceholder: t('搜索成员或部门'),
+      onChange,
+    })
+    const getIds = (): { allowedUserIds: string[]; allowedDeptIds: string[] } => {
+      const items = picker.getSelected()
+      return {
+        allowedUserIds: items.filter((it) => it.type === 'user' && it.id).map((it) => it.id),
+        allowedDeptIds: items.filter((it) => it.type === 'department' && it.id).map((it) => it.id),
+      }
+    }
+    const signature = (userIds: readonly string[], deptIds: readonly string[]): string =>
+      `${[...deptIds].sort().join(',')}|${[...userIds].sort().join(',')}`
+    const initialSig = signature(initialUserIds, initialDeptIds)
+    return {
+      element: picker.element,
+      getIds,
+      isDirty: () => {
+        const cur = getIds()
+        return signature(cur.allowedUserIds, cur.allowedDeptIds) !== initialSig
+      },
+    }
+  }
+
   const openWecomAccountDialog = (existing?: ImChannelAccountRecord): void => {
     const isCreate = existing === undefined
+    const labelErr = h('div', { class: 'error', role: 'alert' })
+    const botIdErr = h('div', { class: 'error', role: 'alert' })
+    const secretErr = h('div', { class: 'error', role: 'alert' })
     const labelInput = h('input', {
       type: 'text',
       value: existing?.label ?? t('企业微信机器人'),
       placeholder: t('例如：研发中心企微机器人'),
       'data-modal-autofocus': '',
+      oninput: () => { setFieldError(labelInput, labelErr, '') },
     })
     const botIdInput = h('input', {
       type: 'text',
       value: existing?.externalBotId ?? '',
       placeholder: t('填写企业微信 AI Bot ID'),
+      oninput: () => { setFieldError(botIdInput, botIdErr, '') },
     })
     const secretInput = h('input', {
       type: 'password',
       value: '',
       autocomplete: 'new-password',
       placeholder: isCreate ? t('填写 AI Bot Secret') : t('留空保持原有密钥不变'),
+      oninput: () => { setFieldError(secretInput, secretErr, '') },
     })
-    const labelErr = h('div', { class: 'error', role: 'alert' })
-    const botIdErr = h('div', { class: 'error', role: 'alert' })
-    const secretErr = h('div', { class: 'error', role: 'alert' })
     let enabled = existing?.enabled ?? true
 
     void openDialog({
@@ -307,7 +358,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         }
         qrChildren.push(statusLine)
         if (isSafeExternalUrl(started.qrContent)) {
-          qrChildren.push(h('a', { class: 'link', href: started.qrContent, target: '_blank', rel: 'noopener noreferrer' }, t('在浏览器打开授权页')))
+          qrChildren.push(h('a', { href: started.qrContent, target: '_blank', rel: 'noopener noreferrer' }, t('在浏览器打开授权页')))
         }
         stageHost.replaceChildren(...qrChildren)
 
@@ -390,26 +441,29 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     let platform: 'feishu' | 'lark' = initialPlatform
     let enabled = existing?.enabled ?? true
 
+    const labelErr = h('div', { class: 'error', role: 'alert' })
+    const appIdErr = h('div', { class: 'error', role: 'alert' })
+    const secretErr = h('div', { class: 'error', role: 'alert' })
     const labelInput = h('input', {
       type: 'text',
       value: existing?.label ?? t('飞书机器人'),
       placeholder: t('例如：公司全员飞书机器人'),
       'data-modal-autofocus': '',
+      oninput: () => { setFieldError(labelInput, labelErr, '') },
     })
     const appIdInput = h('input', {
       type: 'text',
       value: existing?.externalBotId ?? '',
       placeholder: t('填写飞书 App ID（例如 cli_xxx）'),
+      oninput: () => { setFieldError(appIdInput, appIdErr, '') },
     })
     const appSecretInput = h('input', {
       type: 'password',
       value: '',
       autocomplete: 'new-password',
       placeholder: isCreate ? t('填写飞书 App Secret') : t('留空保持原有密钥不变'),
+      oninput: () => { setFieldError(appSecretInput, secretErr, '') },
     })
-    const labelErr = h('div', { class: 'error', role: 'alert' })
-    const appIdErr = h('div', { class: 'error', role: 'alert' })
-    const secretErr = h('div', { class: 'error', role: 'alert' })
     const modeHost = h('div')
     const bodyHost = h('div', { class: 'schedule-field-stack' })
     const enabledHost = h('div')
@@ -579,33 +633,41 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     let enabled = existing?.enabled ?? true
     const initialCardTemplateId = existing?.cardTemplateId ?? ''
 
+    const labelErr = h('div', { class: 'error', role: 'alert' })
+    const clientIdErr = h('div', { class: 'error', role: 'alert' })
+    const secretErr = h('div', { class: 'error', role: 'alert' })
     const labelInput = h('input', {
       type: 'text',
       value: existing?.label ?? t('钉钉机器人'),
       placeholder: t('例如：研发中心钉钉机器人'),
       'data-modal-autofocus': '',
+      oninput: () => { setFieldError(labelInput, labelErr, '') },
     })
     const clientIdInput = h('input', {
       type: 'text',
       value: existing?.externalBotId ?? '',
       placeholder: t('填写钉钉 Client ID（AppKey）'),
+      oninput: () => { setFieldError(clientIdInput, clientIdErr, '') },
     })
     const clientSecretInput = h('input', {
       type: 'password',
       value: '',
       autocomplete: 'new-password',
       placeholder: isCreate ? t('填写钉钉 Client Secret（AppSecret）') : t('留空保持原有密钥不变'),
+      oninput: () => { setFieldError(clientSecretInput, secretErr, '') },
     })
     const cardTemplateInput = h('input', {
       type: 'text',
       value: initialCardTemplateId,
       placeholder: t('可选：填写 AI Card 模板 ID 以启用流式卡片更新'),
     })
-    const labelErr = h('div', { class: 'error', role: 'alert' })
-    const clientIdErr = h('div', { class: 'error', role: 'alert' })
-    const secretErr = h('div', { class: 'error', role: 'alert' })
     const modeHost = h('div')
     const bodyHost = h('div', { class: 'schedule-field-stack' })
+
+    const cardTemplateAdvanced = h('details', { class: 'schedule-advanced', ...(initialCardTemplateId !== '' ? { open: '' } : {}) },
+      h('summary', { class: 'schedule-advanced-summary' }, t('高级选项：AI Card 流式卡片模板（可选）')),
+      h('div', { class: 'schedule-advanced-body' },
+        field(t('AI Card 模板 ID（可选）'), cardTemplateInput)))
 
     const renderModeBody = (): void => {
       if (mode === 'reuse') {
@@ -613,7 +675,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           callout('info', tf('将直接复用当前身份源应用凭据（Client ID：{clientId}）开启 Stream 长连接。', {
             clientId: reusable.dingtalk?.clientId ?? '',
           })),
-          field(t('AI Card 模板 ID（可选）'), cardTemplateInput),
+          cardTemplateAdvanced,
         )
         return
       }
@@ -624,7 +686,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       nodes.push(
         field(t('Client ID'), clientIdInput, null, clientIdErr),
         field(t('Client Secret'), clientSecretInput, t('密钥将加密存储于服务端，仅下发给独立 IM 网关进程'), secretErr),
-        field(t('AI Card 模板 ID（可选）'), cardTemplateInput),
+        cardTemplateAdvanced,
       )
       bodyHost.replaceChildren(...nodes)
     }
@@ -725,6 +787,291 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     })
   }
 
+  const openConnectBotDialog = (initialProvider: 'feishu' | 'dingtalk' | 'wecom' = 'feishu'): void => {
+    let provider: 'feishu' | 'dingtalk' | 'wecom' = initialProvider
+    const feishuReusable = reusable.feishu?.configured === true
+    const dingReusable = reusable.dingtalk?.configured === true
+    let feishuMode: 'reuse' | 'qr' | 'credentials' = feishuReusable ? 'reuse' : 'credentials'
+    let feishuPlatform: 'feishu' | 'lark' = reusable.feishu?.platform ?? 'feishu'
+    let dingMode: 'reuse' | 'credentials' = dingReusable ? 'reuse' : 'credentials'
+    let enabled = true
+
+    const defaultLabelFor = (p: 'feishu' | 'dingtalk' | 'wecom'): string =>
+      p === 'feishu' ? t('飞书机器人') : p === 'dingtalk' ? t('钉钉机器人') : t('企业微信机器人')
+    let lastAutoLabel = defaultLabelFor(provider)
+
+    const labelErr = h('div', { class: 'error', role: 'alert' })
+    const idErr = h('div', { class: 'error', role: 'alert' })
+    const secretErr = h('div', { class: 'error', role: 'alert' })
+    const labelInput = h('input', {
+      type: 'text',
+      value: lastAutoLabel,
+      placeholder: t('例如：公司全员机器人'),
+      'data-modal-autofocus': '',
+      oninput: () => { setFieldError(labelInput, labelErr, '') },
+    })
+    const appIdInput = h('input', { type: 'text', placeholder: t('填写飞书 App ID（例如 cli_xxx）'), oninput: () => { setFieldError(appIdInput, idErr, '') } })
+    const appSecretInput = h('input', { type: 'password', autocomplete: 'new-password', placeholder: t('填写飞书 App Secret'), oninput: () => { setFieldError(appSecretInput, secretErr, '') } })
+    const clientIdInput = h('input', { type: 'text', placeholder: t('填写钉钉 Client ID（AppKey）'), oninput: () => { setFieldError(clientIdInput, idErr, '') } })
+    const clientSecretInput = h('input', { type: 'password', autocomplete: 'new-password', placeholder: t('填写钉钉 Client Secret（AppSecret）'), oninput: () => { setFieldError(clientSecretInput, secretErr, '') } })
+    const cardTemplateInput = h('input', { type: 'text', placeholder: t('可选：填写 AI Card 模板 ID 以启用流式卡片更新') })
+    const botIdInput = h('input', { type: 'text', placeholder: t('填写企业微信 AI Bot ID'), oninput: () => { setFieldError(botIdInput, idErr, '') } })
+    const botSecretInput = h('input', { type: 'password', autocomplete: 'new-password', placeholder: t('填写 AI Bot Secret'), oninput: () => { setFieldError(botSecretInput, secretErr, '') } })
+    const providerHost = h('div')
+    const bodyHost = h('div', { class: 'schedule-field-stack' })
+    const enabledHost = h('div')
+    let submitBtnRef: HTMLButtonElement | undefined
+
+    const makeFeishuPlatformCtrl = (): HTMLDivElement => {
+      const host = h('div')
+      const draw = (restoreFocus = false): void => {
+        host.replaceChildren(segmentedControl([
+          { id: 'feishu', label: t('飞书国内版') },
+          { id: 'lark', label: t('Lark 国际版') },
+        ], feishuPlatform, {
+          ariaLabel: t('目标版本'),
+          onchange: (v) => { feishuPlatform = v as 'feishu' | 'lark'; draw(true) },
+        }))
+        if (restoreFocus) {
+          host.querySelector<HTMLButtonElement>('[aria-pressed="true"], [aria-checked="true"]')?.focus()
+        }
+      }
+      draw(false)
+      return host
+    }
+
+    const dingCardDetails = h('details', { class: 'schedule-advanced' },
+      h('summary', { class: 'schedule-advanced-summary' }, t('高级选项：AI Card 流式卡片模板（可选）')),
+      h('div', { class: 'schedule-advanced-body' },
+        field(t('AI Card 模板 ID（可选）'), cardTemplateInput)))
+
+    const renderBody = (restoreModeFocus = false): void => {
+      setFieldError(null, idErr, '')
+      setFieldError(null, secretErr, '')
+      for (const input of [appIdInput, appSecretInput, clientIdInput, clientSecretInput, botIdInput, botSecretInput]) {
+        input.removeAttribute('aria-invalid')
+      }
+      const isQrMode = provider === 'feishu' && feishuMode === 'qr'
+      let activeModeHost: HTMLElement | null = null
+      if (provider === 'feishu') {
+        const modeOpts: Array<{ id: string; label: string }> = []
+        if (feishuReusable) modeOpts.push({ id: 'reuse', label: t('复用身份源') })
+        if (channelsResp.gatewayConfigured) modeOpts.push({ id: 'qr', label: t('扫码创建') })
+        modeOpts.push({ id: 'credentials', label: t('手工录入') })
+        const modeHost = h('div')
+        activeModeHost = modeHost
+        const drawMode = (): void => {
+          modeHost.replaceChildren(segmentedControl(modeOpts, feishuMode, {
+            ariaLabel: t('接入方式'),
+            onchange: (v) => { feishuMode = v as 'reuse' | 'qr' | 'credentials'; renderBody(true) },
+          }))
+        }
+        drawMode()
+        const nodes: HTMLElement[] = []
+        if (modeOpts.length > 1) nodes.push(field(t('接入方式'), modeHost))
+        if (feishuMode === 'reuse') {
+          nodes.push(callout('info', tf('将直接复用当前身份源应用凭据（App ID：{appId}，版本：{platform}），确保员工 union_id 与通讯录完全一致。', {
+            appId: reusable.feishu?.appId ?? '',
+            platform: reusable.feishu?.platform === 'lark' ? 'Lark' : t('飞书'),
+          })))
+        } else if (feishuMode === 'qr') {
+          nodes.push(
+            callout('info', t('点击「开始扫码」后将生成本地 SVG 二维码，扫码确认后服务端加密保存新创建机器人应用的凭据。')),
+            field(t('目标版本'), makeFeishuPlatformCtrl()),
+          )
+        } else {
+          nodes.push(
+            field(t('目标版本'), makeFeishuPlatformCtrl()),
+            field(t('App ID'), appIdInput, null, idErr),
+            field(t('App Secret'), appSecretInput, t('密钥将加密存储于服务端，仅下发给独立 IM 网关进程'), secretErr),
+          )
+        }
+        bodyHost.replaceChildren(...nodes)
+      } else if (provider === 'dingtalk') {
+        const nodes: HTMLElement[] = []
+        if (dingReusable) {
+          const modeHost = h('div')
+          activeModeHost = modeHost
+          modeHost.replaceChildren(segmentedControl([
+            { id: 'reuse', label: t('复用身份源') },
+            { id: 'credentials', label: t('手工录入') },
+          ], dingMode, {
+            ariaLabel: t('接入方式'),
+            onchange: (v) => { dingMode = v as 'reuse' | 'credentials'; renderBody(true) },
+          }))
+          nodes.push(field(t('接入方式'), modeHost))
+        }
+        if (dingMode === 'reuse') {
+          nodes.push(callout('info', tf('将直接复用当前身份源应用凭据（Client ID：{clientId}）开启 Stream 长连接。', {
+            clientId: reusable.dingtalk?.clientId ?? '',
+          })))
+        } else {
+          nodes.push(
+            field(t('Client ID'), clientIdInput, null, idErr),
+            field(t('Client Secret'), clientSecretInput, t('密钥将加密存储于服务端，仅下发给独立 IM 网关进程'), secretErr),
+          )
+        }
+        nodes.push(dingCardDetails)
+        bodyHost.replaceChildren(...nodes)
+      } else {
+        bodyHost.replaceChildren(
+          field(t('Bot ID'), botIdInput, t('在企业微信管理后台「智能机器人」中获取'), idErr),
+          field(t('Bot Secret'), botSecretInput, t('密钥将加密存储于服务端，仅下发给独立 IM 网关进程'), secretErr),
+        )
+      }
+      if (restoreModeFocus && activeModeHost !== null) {
+        activeModeHost.querySelector<HTMLButtonElement>('[aria-pressed="true"], [aria-checked="true"]')?.focus()
+      }
+      if (!isQrMode) {
+        enabledHost.replaceChildren(field(t('启用状态'), checkboxCard({
+          checked: enabled,
+          title: t('保存后立即启用长连接'),
+          onchange: (next) => { enabled = next },
+        })))
+      } else {
+        enabledHost.replaceChildren()
+      }
+      if (submitBtnRef !== undefined) {
+        submitBtnRef.textContent = isQrMode ? t('开始扫码') : t('保存')
+      }
+    }
+
+    const renderProviderCtrl = (restoreFocus = false): void => {
+      providerHost.replaceChildren(segmentedControl([
+        { id: 'feishu', label: t('飞书 / Lark') },
+        { id: 'dingtalk', label: t('钉钉') },
+        { id: 'wecom', label: t('企业微信') },
+      ], provider, {
+        ariaLabel: t('IM 平台'),
+        onchange: (v) => {
+          const next = v as 'feishu' | 'dingtalk' | 'wecom'
+          if (labelInput.value.trim() === lastAutoLabel || labelInput.value.trim() === '') {
+            lastAutoLabel = defaultLabelFor(next)
+            labelInput.value = lastAutoLabel
+          }
+          provider = next
+          renderProviderCtrl(true)
+          renderBody()
+        },
+      }))
+      if (restoreFocus) {
+        providerHost.querySelector<HTMLButtonElement>('[aria-pressed="true"], [aria-checked="true"]')?.focus()
+      }
+    }
+
+    renderProviderCtrl()
+    renderBody()
+
+    void openDialog({
+      title: t('接入机器人'),
+      isDirty: () => labelInput.value.trim() !== lastAutoLabel
+        || appIdInput.value.trim() !== ''
+        || appSecretInput.value.trim() !== ''
+        || clientIdInput.value.trim() !== ''
+        || clientSecretInput.value.trim() !== ''
+        || cardTemplateInput.value.trim() !== ''
+        || botIdInput.value.trim() !== ''
+        || botSecretInput.value.trim() !== ''
+        || enabled !== true,
+      build: (close) => {
+        const submitBtn = button(provider === 'feishu' && feishuMode === 'qr' ? t('开始扫码') : t('保存'), {
+          kind: 'primary',
+          onclick: (ev) => {
+            const label = labelInput.value.trim()
+            if (setFieldError(labelInput, labelErr, label === '' ? t('请填写通道名称') : '')) { labelInput.focus(); return }
+            if (provider === 'feishu' && feishuMode === 'qr') {
+              close(true)
+              openFeishuQrProvisionDialog(label, feishuPlatform)
+              return
+            }
+            if (provider === 'feishu' && feishuMode === 'credentials') {
+              if (setFieldError(appIdInput, idErr, appIdInput.value.trim() === '' ? t('请填写 App ID') : '')) { appIdInput.focus(); return }
+              if (setFieldError(appSecretInput, secretErr, appSecretInput.value.trim() === '' ? t('请填写 App Secret') : '')) { appSecretInput.focus(); return }
+            }
+            if (provider === 'dingtalk' && dingMode === 'credentials') {
+              if (setFieldError(clientIdInput, idErr, clientIdInput.value.trim() === '' ? t('请填写 Client ID') : '')) { clientIdInput.focus(); return }
+              if (setFieldError(clientSecretInput, secretErr, clientSecretInput.value.trim() === '' ? t('请填写 Client Secret') : '')) { clientSecretInput.focus(); return }
+            }
+            if (provider === 'wecom') {
+              if (setFieldError(botIdInput, idErr, botIdInput.value.trim() === '' ? t('请填写 Bot ID') : '')) { botIdInput.focus(); return }
+              if (setFieldError(botSecretInput, secretErr, botSecretInput.value.trim() === '' ? t('请填写 Bot Secret') : '')) { botSecretInput.focus(); return }
+            }
+            const btn = ev.currentTarget as HTMLButtonElement
+            void busy(btn, async () => {
+              try {
+                if (provider === 'feishu') {
+                  if (feishuMode === 'reuse') {
+                    await api('POST', '/admin/api/im-channels', { provider: 'feishu', label, reuseIdentity: true, enabled })
+                  } else {
+                    const appId = appIdInput.value.trim()
+                    await api('POST', '/admin/api/im-channels', {
+                      provider: 'feishu',
+                      label,
+                      externalBotId: appId,
+                      credentials: { appId, platform: feishuPlatform, appSecret: appSecretInput.value.trim() },
+                      enabled,
+                    })
+                  }
+                  toast(t('飞书机器人通道已创建'))
+                } else if (provider === 'dingtalk') {
+                  const templateId = cardTemplateInput.value.trim()
+                  if (dingMode === 'reuse') {
+                    await api('POST', '/admin/api/im-channels', {
+                      provider: 'dingtalk',
+                      label,
+                      reuseIdentity: true,
+                      ...(templateId !== '' ? { credentials: { cardTemplateId: templateId } } : {}),
+                      enabled,
+                    })
+                  } else {
+                    const clientId = clientIdInput.value.trim()
+                    const credentials: Record<string, string> = { clientId, clientSecret: clientSecretInput.value.trim() }
+                    if (templateId !== '') credentials['cardTemplateId'] = templateId
+                    await api('POST', '/admin/api/im-channels', {
+                      provider: 'dingtalk',
+                      label,
+                      externalBotId: clientId,
+                      credentials,
+                      enabled,
+                    })
+                  }
+                  toast(t('钉钉 Stream 通道已创建'))
+                } else {
+                  const botId = botIdInput.value.trim()
+                  await api('POST', '/admin/api/im-channels', {
+                    provider: 'wecom',
+                    label,
+                    externalBotId: botId,
+                    credentials: { botId, secret: botSecretInput.value.trim() },
+                    enabled,
+                  })
+                  toast(t('企业微信 AI Bot 通道已创建'))
+                }
+                close(true)
+                await ctx.refresh()
+              } catch (err) {
+                toast(errorMessage(err), 'bad')
+              }
+            })
+          },
+        })
+        submitBtnRef = submitBtn
+        return {
+          body: [
+            field(t('IM 平台'), providerHost),
+            field(t('通道名称'), labelInput, null, labelErr),
+            bodyHost,
+            enabledHost,
+          ],
+          actions: [
+            button(t('取消'), { onclick: () => close() }),
+            submitBtn,
+          ],
+        }
+      },
+    })
+  }
+
   const openEditAccountDialog = (row: ImChannelAccountRecord): void => {
     if (row.provider === 'feishu') openFeishuAccountDialog(row)
     else if (row.provider === 'dingtalk') openDingTalkAccountDialog(row)
@@ -770,7 +1117,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
                     h('div', { class: 'im-doctor-item-head' },
                       badge(issue.code, report.status === 'error' ? 'bad' : 'warn'),
                       issue.fixUrl && isSafeExternalUrl(issue.fixUrl)
-                        ? h('a', { class: 'link', href: issue.fixUrl, target: '_blank', rel: 'noopener noreferrer' }, t('前往处理'))
+                        ? h('a', { href: issue.fixUrl, target: '_blank', rel: 'noopener noreferrer' }, t('前往处理'))
                         : null),
                     h('div', { class: 'cell-sub' }, issue.message)))
                   : [callout('warn', t('连接诊断发现异常'))])),
@@ -816,28 +1163,50 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   }
 
   const openGroupBindCodeDialog = (): void => {
-    let accountId = tenantAccounts[0]?.id ?? ''
-    let targetKind: 'service_job' | 'computer_node' = 'service_job'
-    let targetUserId = activeUsers[0]?.id ?? ''
-    let targetJobId = serviceJobs[0]?.id ?? ''
-    let targetDeviceId = ''
+    const initialAccountId = tenantAccounts[0]?.id ?? ''
+    const initialTargetKind: 'service_job' | 'computer_node' = 'service_job'
+    const initialTargetUserId = activeUsers[0]?.id ?? ''
+    const initialTargetJobId = serviceJobs[0]?.id ?? ''
+    const initialTargetDeviceId = ''
+    let accountId = initialAccountId
+    let targetKind: 'service_job' | 'computer_node' = initialTargetKind
+    let targetUserId = initialTargetUserId
+    let targetJobId = initialTargetJobId
+    let targetDeviceId = initialTargetDeviceId
     let allowPromptOverride = false
 
-    const allowedUsersInput = h('textarea', {
-      rows: '2',
-      placeholder: t('输入允许触发的成员 ID，多个用逗号或换行分隔'),
-    })
-    const allowedDeptsInput = h('textarea', {
-      rows: '2',
-      placeholder: t('输入允许触发的部门 ID，多个用逗号或换行分隔'),
-    })
     const targetErr = h('div', { class: 'error', role: 'alert' })
     const allowlistErr = h('div', { class: 'error', role: 'alert' })
+    const allowlistPicker = createAllowlistPicker([], [], () => { setFieldError(null, allowlistErr, '') })
+    const targetKindHost = h('div')
     const dynamicHost = h('div')
+    const promptOverrideHost = h('div')
 
     const accountOptions: Array<[string, string]> = tenantAccounts.length > 0
       ? tenantAccounts.map((a) => [a.id, `${a.label} (${providerLabel(a.provider)})`])
       : [['', t('暂无可用的长连接机器人通道')]]
+
+    const renderTargetKindCtrl = (restoreFocus = false): void => {
+      targetKindHost.replaceChildren(segmentedControl(
+        [
+          { id: 'service_job', label: t('企业定时任务') },
+          { id: 'computer_node', label: t('电脑节点') },
+        ],
+        targetKind,
+        {
+          ariaLabel: t('目标类型'),
+          onchange: (v) => {
+            targetKind = v === 'computer_node' ? 'computer_node' : 'service_job'
+            if (targetKind !== 'service_job') allowPromptOverride = false
+            renderTargetKindCtrl(true)
+            renderDynamic()
+          },
+        },
+      ))
+      if (restoreFocus) {
+        targetKindHost.querySelector<HTMLButtonElement>('[aria-pressed="true"], [aria-checked="true"]')?.focus()
+      }
+    }
 
     const renderDynamic = (): void => {
       setFieldError(null, targetErr, '')
@@ -848,6 +1217,12 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         dynamicHost.replaceChildren(
           field(t('目标定时任务'), select(jobOptions, targetJobId, (v) => { targetJobId = v }, t('目标定时任务')), null, targetErr),
         )
+        promptOverrideHost.replaceChildren(field(t('允许群消息覆盖提示词'), checkboxCard({
+          checked: allowPromptOverride,
+          title: t('允许群消息覆盖任务默认提示词'),
+          description: t('关闭时仅按定时任务固定提示词执行，防止群聊注入篡改'),
+          onchange: (next) => { allowPromptOverride = next },
+        })))
       } else {
         const userOptions: Array<[string, string]> = activeUsers.map((u) => [u.id, u.email ? `${u.name} (${u.email})` : u.name])
         const userDevs = activeDevices.filter((d) => d.user_id === targetUserId)
@@ -861,31 +1236,28 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           field(t('关联成员'), select(userOptions, targetUserId, (v) => { targetUserId = v; renderDynamic() }, t('关联成员'))),
           field(t('目标电脑节点'), select(devOptions, targetDeviceId, (v) => { targetDeviceId = v }, t('目标电脑节点')), null, targetErr),
         )
+        promptOverrideHost.replaceChildren()
       }
     }
+    renderTargetKindCtrl(false)
     renderDynamic()
 
     void openDialog({
       title: t('生成群绑定码'),
+      wide: true,
+      isDirty: () => allowlistPicker.isDirty()
+        || accountId !== initialAccountId
+        || (targetKind === 'service_job'
+          ? (targetJobId !== initialTargetJobId || allowPromptOverride !== false)
+          : (targetUserId !== initialTargetUserId || targetDeviceId !== initialTargetDeviceId))
+        || targetKind !== initialTargetKind,
       build: (close) => ({
         body: [
           field(t('接入通道'), select(accountOptions, accountId, (v) => { accountId = v }, t('接入通道'))),
-          field(t('目标类型'), select([
-            ['service_job', t('企业定时任务')],
-            ['computer_node', t('电脑节点')],
-          ], targetKind, (v) => {
-            targetKind = v as 'service_job' | 'computer_node'
-            renderDynamic()
-          }, t('目标类型'))),
+          field(t('目标类型'), targetKindHost),
           dynamicHost,
-          field(t('允许触发成员 ID 白名单'), allowedUsersInput, t('电脑节点绑定必须至少配置成员或部门白名单')),
-          field(t('允许触发部门 ID 白名单'), allowedDeptsInput, null, allowlistErr),
-          field(t('允许群消息覆盖提示词'), checkboxCard({
-            checked: allowPromptOverride,
-            title: t('允许群消息覆盖任务默认提示词'),
-            description: t('关闭时仅按定时任务固定提示词执行，防止群聊注入篡改'),
-            onchange: (next) => { allowPromptOverride = next },
-          })),
+          field(t('允许触发的成员与部门'), allowlistPicker.element, t('电脑节点绑定必须至少选择一名成员或一个部门'), allowlistErr),
+          promptOverrideHost,
         ],
         actions: [
           button(t('取消'), { onclick: () => close() }),
@@ -893,8 +1265,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
             kind: 'primary',
             disabled: accountId === '',
             onclick: (ev) => {
-              const allowedUserIds = parseIdList(allowedUsersInput.value)
-              const allowedDeptIds = parseIdList(allowedDeptsInput.value)
+              const { allowedUserIds, allowedDeptIds } = allowlistPicker.getIds()
               if (accountId === '') {
                 toast(t('暂无可用的长连接机器人通道'), 'bad')
                 return
@@ -908,7 +1279,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
                 return
               }
               if (targetKind === 'computer_node' && allowedUserIds.length === 0 && allowedDeptIds.length === 0) {
-                setFieldError(allowedDeptsInput, allowlistErr, t('请至少填写一个允许触发的成员或部门 ID'))
+                setFieldError(null, allowlistErr, t('请至少选择一名允许触发的成员或一个部门'))
                 return
               }
               const btn = ev.currentTarget as HTMLButtonElement
@@ -920,7 +1291,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
                     ...(targetKind === 'service_job' ? { targetJobId } : { targetUserId, targetDeviceId }),
                     allowedUserIds,
                     allowedDeptIds,
-                    allowPromptOverride,
+                    allowPromptOverride: targetKind === 'service_job' ? allowPromptOverride : false,
                   })
                   const cmd = `@${t('机器人')} /bind ${res.code}`
                   close(true)
@@ -951,9 +1322,17 @@ export async function render(ctx: ConsoleContext): Promise<void> {
 
   const openBindingDialog = (existing?: ConsoleImBindingRecord): void => {
     const isCreate = existing === undefined
-    const initialProvider: 'feishu' | 'dingtalk' | 'wecom' | 'weixin' = existing?.provider ?? 'feishu'
-    const initialAccountId = existing?.accountId ?? ''
-    const initialTargetKind: 'service_job' | 'web_workspace' | 'computer_node' = existing?.targetKind ?? 'web_workspace'
+    const initialAccountId = isCreate ? (tenantAccounts[0]?.id ?? '') : (existing.accountId ?? '')
+    const initialAccount = accountById.get(initialAccountId)
+    const deletedInitialAccountId = !isCreate && initialAccountId !== '' && !tenantAccounts.some((a) => a.id === initialAccountId)
+      ? initialAccountId
+      : null
+    const initialProvider: 'feishu' | 'dingtalk' | 'wecom' | 'weixin' = existing?.provider
+      ?? initialAccount?.provider
+      ?? 'feishu'
+    const initialExternalUserId = existing?.externalUserId ?? ''
+    const initialTargetKind: 'service_job' | 'web_workspace' | 'computer_node' = existing?.targetKind
+      ?? (initialAccountId !== '' ? 'service_job' : 'web_workspace')
     const initialTargetUserId = existing?.targetUserId ?? (activeUsers[0]?.id ?? '')
     const initialTargetJobId = existing?.targetJobId ?? (serviceJobs[0]?.id ?? '')
     const initialTargetDeviceId = existing?.targetDeviceId ?? ''
@@ -963,12 +1342,13 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     let targetUserId = initialTargetUserId
     let targetJobId = initialTargetJobId
     let targetDeviceId = initialTargetDeviceId
-    let allowPromptOverride = existing?.allowPromptOverride ?? false
+    let allowPromptOverride = existing?.targetKind === 'service_job' ? (existing.allowPromptOverride ?? false) : false
     let loadedGroups: Array<{ chatId: string; name: string }> = []
     let dialogClosed = false
     let groupLoadSeq = 0
     let groupLoadAbort: AbortController | undefined
 
+    const accountErr = h('div', { class: 'error', role: 'alert' })
     const chatErr = h('div', { class: 'error', role: 'alert' })
     const userErr = h('div', { class: 'error', role: 'alert' })
     const targetErr = h('div', { class: 'error', role: 'alert' })
@@ -980,20 +1360,23 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       'data-modal-autofocus': '',
       oninput: () => { setFieldError(chatInput, chatErr, '') },
     })
-    const allowedUsersInput = h('input', {
+    const externalUserIdInput = h('input', {
       type: 'text',
-      value: (existing?.allowedUserIds ?? []).join(', '),
-      placeholder: t('留空不限（仅限兼容 Webhook）或逗号分隔成员 ID'),
+      value: initialExternalUserId,
+      placeholder: t('留空不限发送人，填写则仅允许指定外部用户 ID 触发'),
     })
-    const allowedDeptsInput = h('input', {
-      type: 'text',
-      value: (existing?.allowedDeptIds ?? []).join(', '),
-      placeholder: t('逗号分隔部门 ID'),
-    })
+    const allowlistPicker = createAllowlistPicker(
+      existing?.allowedUserIds ?? [],
+      existing?.allowedDeptIds ?? [],
+      () => { setFieldError(null, allowlistErr, '') },
+    )
     const groupPickerHost = h('div')
+    const targetKindHost = h('div')
+    const legacyTargetWarnHost = h('div')
     const userFieldHost = h('div')
     const jobFieldHost = h('div')
     const deviceFieldHost = h('div')
+    const promptOverrideHost = h('div')
     let activeJobSelect: HTMLSelectElement | null = null
     let activeDeviceSelect: HTMLSelectElement | null = null
 
@@ -1053,19 +1436,51 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     }
 
     const accountOptions: Array<[string, string]> = [
-      ['', t('兼容 Webhook 直连（无网关通道）')],
+      ...(deletedInitialAccountId !== null
+        ? [[deletedInitialAccountId, tf('{id}（通道已删除，请重新选择）', { id: deletedInitialAccountId })] as [string, string]]
+        : []),
       ...tenantAccounts.map((a): [string, string] => [a.id, `${a.label} (${providerLabel(a.provider)})`]),
+      ['', t('兼容 Webhook 直连（无网关通道）')],
     ]
     const providerOptions: Array<[string, string]> = [
       ['feishu', t('飞书')],
       ['dingtalk', t('钉钉')],
       ['wecom', t('企业微信')],
     ]
-    const targetKindOptions: Array<[string, string]> = [
-      ['web_workspace', t('云端工作区')],
-      ['computer_node', t('电脑节点')],
-      ['service_job', t('企业定时任务')],
-    ]
+    const buildTargetKindOptions = (): Array<[string, string]> => (
+      accountId !== ''
+        ? [
+            ['service_job', t('企业定时任务')],
+            ['computer_node', t('电脑节点')],
+          ]
+        : [
+            ['web_workspace', t('云端工作区')],
+            ['computer_node', t('电脑节点')],
+            ['service_job', t('企业定时任务')],
+          ]
+    )
+    const renderTargetKindSelect = (): void => {
+      const isLegacyGatewayWorkspace = accountId !== '' && targetKind === 'web_workspace'
+      const opts = buildTargetKindOptions()
+      if (isLegacyGatewayWorkspace) {
+        opts.unshift(['web_workspace', t('云端工作区（长连接群聊不支持）')])
+      }
+      targetKindHost.replaceChildren(
+        field(t('目标类型'), select(opts, targetKind, (v) => {
+          targetKind = v as 'service_job' | 'web_workspace' | 'computer_node'
+          if (targetKind !== 'service_job') allowPromptOverride = false
+          renderTargetKindSelect()
+          drawDynamicFields()
+        }, t('目标类型'))),
+      )
+      if (isLegacyGatewayWorkspace) {
+        legacyTargetWarnHost.replaceChildren(
+          callout('warn', t('长连接群聊仅支持绑定企业定时任务或电脑节点；个人云端工作区请通过与机器人私聊使用，请改选目标类型或切回兼容 Webhook。')),
+        )
+      } else {
+        legacyTargetWarnHost.replaceChildren()
+      }
+    }
     const userOptions: Array<[string, string]> = activeUsers.map((u) => [u.id, u.email ? `${u.name} (${u.email})` : u.name])
     const jobOptions: Array<[string, string]> = serviceJobs.map((j): [string, string] => [j.id, j.name])
     const userSelect = select(userOptions, targetUserId, (v) => {
@@ -1085,6 +1500,11 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         userFieldHost.replaceChildren(callout('info', t('企业定时任务将自动关联对应服务账号的责任人作为默认告警与审批归属，无需手动指定成员。')))
         jobFieldHost.replaceChildren(field(t('目标定时任务'), activeJobSelect, null, targetErr))
         deviceFieldHost.replaceChildren()
+        promptOverrideHost.replaceChildren(field(t('允许群消息覆盖提示词'), checkboxCard({
+          checked: allowPromptOverride,
+          title: t('允许群消息覆盖任务默认提示词'),
+          onchange: (next) => { allowPromptOverride = next },
+        })))
       } else if (targetKind === 'computer_node') {
         activeJobSelect = null
         const userDevs = activeDevices.filter((d) => d.user_id === targetUserId)
@@ -1108,72 +1528,81 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         userFieldHost.replaceChildren(field(t('关联成员'), userSelect, null, userErr))
         jobFieldHost.replaceChildren()
         deviceFieldHost.replaceChildren(field(t('目标电脑节点'), activeDeviceSelect, null, targetErr))
+        promptOverrideHost.replaceChildren()
       } else {
         activeJobSelect = null
         activeDeviceSelect = null
         userFieldHost.replaceChildren(field(t('关联成员'), userSelect, null, userErr))
         jobFieldHost.replaceChildren()
         deviceFieldHost.replaceChildren()
+        promptOverrideHost.replaceChildren()
       }
     }
+    renderTargetKindSelect()
     drawDynamicFields()
     renderGroupPicker()
 
-    const initialAllowedUsersText = (existing?.allowedUserIds ?? []).join(', ')
-    const initialAllowedDeptsText = (existing?.allowedDeptIds ?? []).join(', ')
     const providerSelect = select(providerOptions, provider, (v) => { provider = v as 'feishu' | 'dingtalk' | 'wecom' }, t('IM 平台'))
     providerSelect.disabled = accountId !== ''
-    const advancedSection = h('details', { class: 'schedule-advanced', ...(accountId === '' ? { open: '' } : {}) },
+    const needsManualChatId = (accId: string, prov: string): boolean =>
+      accId === '' || capabilities[prov]?.listGroups !== true
+    const advancedSection = h('details', { class: 'schedule-advanced', ...(needsManualChatId(accountId, provider) || initialExternalUserId !== '' ? { open: '' } : {}) },
       h('summary', { class: 'schedule-advanced-summary' }, t('高级：外部会话 ID 与平台')),
       h('div', { class: 'schedule-advanced-body' },
         field(t('IM 平台'), providerSelect),
-        field(t('外部会话 ID'), chatInput, t('填写飞书 chat_id、钉钉 conversationId 或企业微信会话 ID；将机器人拉入未绑定群并发送 /chatid 可自助获取'), chatErr)))
+        field(t('外部会话 ID'), chatInput, t('填写飞书 chat_id、钉钉 conversationId 或企业微信会话 ID；将机器人拉入未绑定群并发送 /chatid 可自助获取'), chatErr),
+        field(t('限定发送人外部 ID（可选）'), externalUserIdInput, t('仅允许该外部发送人 ID 触发，留空表示不按单一外部发送人限制'))))
+
+    const accountSelect = select(accountOptions, accountId, (v) => {
+      accountId = v
+      setFieldError(accountSelect, accountErr, '')
+      groupLoadAbort?.abort()
+      groupLoadSeq += 1
+      loadedGroups = []
+      const chosen = accountById.get(v)
+      if (chosen !== undefined) {
+        provider = chosen.provider
+        providerSelect.value = chosen.provider
+        providerSelect.disabled = true
+        if (targetKind === 'web_workspace') {
+          targetKind = 'service_job'
+        }
+        if (capabilities[chosen.provider]?.listGroups !== true) {
+          advancedSection.open = true
+        }
+      } else {
+        providerSelect.disabled = false
+        advancedSection.open = true
+      }
+      renderTargetKindSelect()
+      drawDynamicFields()
+      renderGroupPicker()
+    }, t('接入通道'))
 
     void openDialog({
       title: isCreate ? t('新增 IM 渠道绑定') : t('编辑 IM 渠道绑定'),
+      wide: true,
       isDirty: () => chatInput.value.trim() !== (existing?.externalChatId ?? '')
+        || externalUserIdInput.value.trim() !== initialExternalUserId
         || provider !== initialProvider
         || accountId !== initialAccountId
         || targetKind !== initialTargetKind
         || (targetKind !== 'service_job' && targetUserId !== initialTargetUserId)
         || (targetKind === 'service_job' && targetJobId !== initialTargetJobId)
         || (targetKind === 'computer_node' && targetDeviceId !== initialTargetDeviceId)
-        || allowedUsersInput.value.trim() !== initialAllowedUsersText
-        || allowedDeptsInput.value.trim() !== initialAllowedDeptsText
-        || allowPromptOverride !== (existing?.allowPromptOverride ?? false),
+        || allowlistPicker.isDirty()
+        || (targetKind === 'service_job' && allowPromptOverride !== (existing?.allowPromptOverride ?? false)),
       build: (close) => ({
         body: [
-          field(t('接入通道'), select(accountOptions, accountId, (v) => {
-            accountId = v
-            groupLoadAbort?.abort()
-            groupLoadSeq += 1
-            loadedGroups = []
-            const chosen = accountById.get(v)
-            if (chosen !== undefined) {
-              provider = chosen.provider
-              providerSelect.value = chosen.provider
-              providerSelect.disabled = true
-            } else {
-              providerSelect.disabled = false
-              advancedSection.open = true
-            }
-            renderGroupPicker()
-          }, t('接入通道'))),
+          field(t('接入通道'), accountSelect, null, accountErr),
           groupPickerHost,
-          field(t('目标类型'), select(targetKindOptions, targetKind, (v) => {
-            targetKind = v as 'service_job' | 'web_workspace' | 'computer_node'
-            drawDynamicFields()
-          }, t('目标类型'))),
+          targetKindHost,
+          legacyTargetWarnHost,
           userFieldHost,
           jobFieldHost,
           deviceFieldHost,
-          field(t('允许触发成员 ID 白名单'), allowedUsersInput, t('网关群聊绑定个人工作区或电脑节点时需至少配置成员或部门白名单')),
-          field(t('允许触发部门 ID 白名单'), allowedDeptsInput, null, allowlistErr),
-          field(t('允许群消息覆盖提示词'), checkboxCard({
-            checked: allowPromptOverride,
-            title: t('允许群消息覆盖任务默认提示词'),
-            onchange: (next) => { allowPromptOverride = next },
-          })),
+          field(t('允许触发的成员与部门'), allowlistPicker.element, t('网关群聊绑定电脑节点时需至少选择一名成员或一个部门'), allowlistErr),
+          promptOverrideHost,
           advancedSection,
         ],
         actions: [
@@ -1182,19 +1611,27 @@ export async function render(ctx: ConsoleContext): Promise<void> {
             kind: 'primary',
             onclick: (ev) => {
               const externalChatId = chatInput.value.trim()
-              const allowedUserIds = parseIdList(allowedUsersInput.value)
-              const allowedDeptIds = parseIdList(allowedDeptsInput.value)
+              const externalUserId = externalUserIdInput.value.trim()
+              const { allowedUserIds, allowedDeptIds } = allowlistPicker.getIds()
+              if (deletedInitialAccountId !== null && accountId === deletedInitialAccountId) {
+                setFieldError(accountSelect, accountErr, t('原接入通道已删除，请重新选择接入通道或切换为兼容 Webhook'))
+                accountSelect.focus()
+                return
+              }
               if (setFieldError(chatInput, chatErr, externalChatId === '' ? t('请填写外部会话 ID') : '')) {
                 advancedSection.open = true
                 chatInput.focus()
                 return
               }
+              if (accountId !== '' && targetKind === 'web_workspace') {
+                toast(t('长连接群聊不支持绑定云端工作区，请改选企业定时任务或电脑节点'), 'bad')
+                return
+              }
               if (targetKind !== 'service_job' && setFieldError(userSelect, userErr, targetUserId === '' ? t('请选择关联成员') : '')) { userSelect.focus(); return }
               if (targetKind === 'service_job' && setFieldError(activeJobSelect, targetErr, targetJobId === '' ? t('请选择目标定时任务') : '')) { activeJobSelect?.focus(); return }
               if (targetKind === 'computer_node' && setFieldError(activeDeviceSelect, targetErr, targetDeviceId === '' ? t('请选择目标电脑节点') : '')) { activeDeviceSelect?.focus(); return }
-              if (accountId !== '' && (targetKind === 'computer_node' || targetKind === 'web_workspace') && allowedUserIds.length === 0 && allowedDeptIds.length === 0) {
-                setFieldError(allowedDeptsInput, allowlistErr, t('网关群聊绑定个人工作区或电脑节点时需至少配置成员或部门白名单'))
-                allowedDeptsInput.focus()
+              if (accountId !== '' && targetKind === 'computer_node' && allowedUserIds.length === 0 && allowedDeptIds.length === 0 && externalUserId === '') {
+                setFieldError(null, allowlistErr, t('网关群聊绑定电脑节点时需至少选择一名成员或一个部门'))
                 return
               }
               const btn = ev.currentTarget as HTMLButtonElement
@@ -1204,6 +1641,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
                     provider,
                     accountId,
                     externalChatId,
+                    externalUserId: externalUserId !== '' ? externalUserId : null,
                     targetKind,
                     targetUserId: targetKind === 'service_job' ? '' : targetUserId,
                     ...(targetKind === 'service_job' ? { targetJobId, targetDeviceId: null } : {}),
@@ -1211,7 +1649,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
                     ...(targetKind === 'web_workspace' ? { targetDeviceId: null, targetJobId: null } : {}),
                     allowedUserIds,
                     allowedDeptIds,
-                    allowPromptOverride,
+                    allowPromptOverride: targetKind === 'service_job' ? allowPromptOverride : false,
                     enabled: existing?.enabled ?? true,
                   }
                   if (isCreate) {
@@ -1298,7 +1736,6 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       statusBadgeFor(ok)),
     ok !== true ? h('div', { class: 'cell-sub mono' }, envHint) : null)
 
-  // Section 1: Channel ingress & status
   const tenantAccountsTable = table<ImChannelAccountRecord>(
     [
       { label: t('IM 平台'), cell: (row) => badge(providerLabel(row.provider), 'plain') },
@@ -1330,11 +1767,8 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       emptyState: empty({
         iconName: 'gateway',
         title: t('暂无长连接机器人通道'),
-        text: t('配置企业微信、飞书 / Lark 或钉钉长连接后，成员可直接在私聊或群聊中派单与审批'),
-        action: canEdit ? h('div', { class: 'im-channel-actions' },
-          button(t('接入飞书 / Lark'), { iconName: 'plus', onclick: () => openFeishuAccountDialog() }),
-          button(t('接入钉钉'), { iconName: 'plus', onclick: () => openDingTalkAccountDialog() }),
-          button(t('接入企业微信'), { iconName: 'plus', onclick: () => openWecomAccountDialog() })) : null,
+        text: t('接入企业微信、飞书 / Lark 或钉钉机器人后，成员可直接在私聊或群聊中派单与审批'),
+        action: canEdit ? button(t('接入机器人'), { iconName: 'plus', onclick: () => openConnectBotDialog() }) : null,
       }),
     },
   )
@@ -1365,17 +1799,18 @@ export async function render(ctx: ConsoleContext): Promise<void> {
 
   const hasActiveTenantFeishu = tenantAccounts.some((a) => a.provider === 'feishu' && a.enabled)
   const hasActiveTenantDingTalk = tenantAccounts.some((a) => a.provider === 'dingtalk' && a.enabled)
+  const hasAnyActiveTenantBot = tenantAccounts.some((a) => a.enabled)
   const channelsPanel = panel({
-    title: t('渠道接入与状态'),
-    description: t('管理飞书 / Lark、钉钉、企业微信 AI Bot 长连接通道及成员个人微信扫码接入状态'),
-    actions: canEdit ? [
-      button(t('接入飞书 / Lark'), { iconName: 'plus', onclick: () => openFeishuAccountDialog() }),
-      button(t('接入钉钉'), { iconName: 'plus', onclick: () => openDingTalkAccountDialog() }),
-      button(t('接入企业微信'), { iconName: 'plus', onclick: () => openWecomAccountDialog() }),
-    ] : [],
+    title: t('机器人通道与状态'),
+    description: t('管理飞书 / Lark、钉钉、企业微信长连接机器人及成员个人微信扫码接入状态'),
     body: [
       !channelsResp.gatewayConfigured
-        ? callout('info', t('当前服务端未配置 DSMATRIX_IM_GATEWAY_URL 与 DSMATRIX_IM_GATEWAY_TOKEN，长连接与个人微信扫码能力处于待启用状态。'))
+        ? callout('info', t('当前环境尚未启用 IM 长连接网关，长连接机器人与个人微信扫码能力暂不可用；请在服务端部署配置中启用 im-gateway 组件。'))
+        : null,
+      hasAnyActiveTenantBot
+        ? callout('info', h('div', { class: 'title-line' },
+          h('span', {}, t('机器人通道已就绪，请确保目标成员所在的场景包已开启「IM 渠道策略」授权。')),
+          h('a', { class: 'btn small ghost', href: '#/profiles' }, t('前往场景包策略'))))
         : null,
       h('div', { class: 'im-channel-summary-row' },
         badge(tf('个人微信额度：{used} / {max}', { used: channelsResp.activePersonalAccounts, max: channelsResp.maxPersonalAccounts }), 'plain'),
@@ -1431,12 +1866,14 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         cell: (row) => {
           const usersCount = row.allowedUserIds?.length ?? 0
           const deptsCount = row.allowedDeptIds?.length ?? 0
-          if (usersCount === 0 && deptsCount === 0) return badge(t('未限制（仅兼容）'), 'plain')
+          const pinnedSender = row.externalUserId?.trim() ?? ''
+          if (usersCount === 0 && deptsCount === 0 && pinnedSender === '') return badge(t('未限制（仅兼容）'), 'plain')
           const parts: string[] = []
           if (usersCount > 0) parts.push(tf('{n} 名成员', { n: usersCount }))
           if (deptsCount > 0) parts.push(tf('{n} 个部门', { n: deptsCount }))
+          if (pinnedSender !== '') parts.push(tf('限定发送人：{id}', { id: pinnedSender }))
           const deptTitle = (row.allowedDeptIds ?? []).map((id) => deptNameById.get(id) ?? id).join(', ')
-          return h('span', { class: 'cell-sub', ...(deptTitle ? { 'aria-label': deptTitle } : {}) }, parts.join(' · '))
+          return h('span', { class: 'cell-sub', ...(deptTitle ? { 'data-tooltip': deptTitle } : {}) }, parts.join(' · '))
         },
       },
       {
@@ -1474,32 +1911,76 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     },
   )
 
-  // Section 3: Legacy webhook compatibility panel
-  const webhookPanel = panel({
-    title: t('Webhook 兼容入口'),
-    description: t('在对应 IM 开放平台配置下方回调地址与服务端密钥后，拉机器人入群发送 /chatid 即可自助获取外部会话 ID'),
-    body: [
+  // Section 3: Legacy webhook compatibility (collapsed in bindings view)
+  const hasAnyWebhookConfigured = configured.feishu === true || configured.dingtalk === true || configured.wecom === true
+  const webhookDetails = h('details', { class: 'schedule-advanced', ...(hasAnyWebhookConfigured ? { open: '' } : {}) },
+    h('summary', { class: 'schedule-advanced-summary' }, t('高级：Webhook 兼容入口（仅无长连接网关时使用）')),
+    h('div', { class: 'schedule-advanced-body' },
+      h('p', { class: 'cell-sub' }, t('在对应 IM 开放平台配置下方回调地址与服务端密钥后，拉机器人入群发送 /chatid 即可自助获取外部会话 ID')),
       isLoopback
-        ? callout('warn', t('当前回调地址为本机回环地址（127.0.0.1 / localhost），IM 平台云端无法直接回调；请在服务端配置可访问的公网或内网域名 DSMATRIX_PUBLIC_URL。'))
+        ? callout('warn', t('当前回调地址为本机回环地址（127.0.0.1 / localhost），IM 平台云端无法直接回调；请在服务端配置可访问的公网或内网域名。'))
         : null,
       h('dl', { class: 'props' },
-        h('dt', {}, t('飞书')), h('dd', {}, webhookRow(feishuUrl, configured.feishu, 'DSMATRIX_IM_FEISHU_VERIFICATION_TOKEN / DSMATRIX_IM_FEISHU_ENCRYPT_KEY')),
-        h('dt', {}, t('钉钉')), h('dd', {}, webhookRow(dingtalkUrl, configured.dingtalk, 'DSMATRIX_IM_DINGTALK_SIGN_SECRET')),
-        h('dt', {}, t('企业微信')), h('dd', {}, webhookRow(wecomUrl, configured.wecom, 'DSMATRIX_IM_WECOM_TOKEN / DSMATRIX_IM_WECOM_AES_KEY / DSMATRIX_IM_WECOM_CORP_ID'))),
-    ].filter(Boolean),
-  })
+        h('dt', {}, t('飞书')), h('dd', {}, webhookRow(feishuUrl, configured.feishu, 'FEISHU_VERIFICATION_TOKEN / FEISHU_ENCRYPT_KEY')),
+        h('dt', {}, t('钉钉')), h('dd', {}, webhookRow(dingtalkUrl, configured.dingtalk, 'DINGTALK_WEBHOOK_SIGN_SECRET')),
+        h('dt', {}, t('企业微信')), h('dd', {}, webhookRow(wecomUrl, configured.wecom, 'WECOM_CALLBACK_TOKEN / WECOM_CALLBACK_AES_KEY / WECOM_CORP_ID')))))
 
-  ctx.render([{ label: t('IM 渠道绑定') }], [
-    pageHead({
-      title: t('IM 渠道绑定'),
-      actions: canEdit ? [
-        button(t('生成群绑定码'), { onclick: () => openGroupBindCodeDialog() }),
-        button(t('新增绑定'), { kind: 'primary', iconName: 'plus', onclick: () => openBindingDialog() }),
-      ] : [],
-    }),
-    !canEdit ? readOnlyBanner(t('仅系统管理员可维护 IM 渠道绑定；当前角色仅支持只读查看')) : null,
-    channelsPanel,
-    panel({ title: t('群聊与任务绑定'), body: bindingsTable, flush: true }),
-    webhookPanel,
+  let activeView: 'channels' | 'bindings' = ctx.query.get('view') === 'bindings' ? 'bindings' : 'channels'
+  const headHost = h('div')
+  const viewSwitchHost = h('div', { class: 'im-view-bar' })
+  const viewBodyHost = h('div', { class: 'schedule-field-stack' })
+
+  const renderView = (restoreFocus = false): void => {
+    headHost.replaceChildren(pageHead({
+      title: t('IM 机器人'),
+      actions: canEdit
+        ? (activeView === 'channels'
+            ? [button(t('接入机器人'), { kind: 'primary', iconName: 'plus', onclick: () => openConnectBotDialog() })]
+            : [
+                button(t('生成群绑定码'), { onclick: () => openGroupBindCodeDialog() }),
+                button(t('新增绑定'), { kind: 'primary', iconName: 'plus', onclick: () => openBindingDialog() }),
+              ])
+        : [],
+    }))
+    viewSwitchHost.replaceChildren(segmentedControl(
+      [
+        { id: 'channels', label: tf('机器人通道 ({n})', { n: tenantAccounts.length }) },
+        { id: 'bindings', label: tf('群聊绑定 ({n})', { n: bindings.length }) },
+      ],
+      activeView,
+      {
+        ariaLabel: t('IM 管理视图'),
+        onchange: (v) => {
+          activeView = v === 'bindings' ? 'bindings' : 'channels'
+          ctx.replaceHash(activeView === 'bindings' ? '#/im-bindings?view=bindings' : '#/im-bindings')
+          renderView(true)
+        },
+      },
+    ))
+    if (restoreFocus) {
+      viewSwitchHost.querySelector<HTMLButtonElement>('[aria-pressed="true"], [aria-checked="true"]')?.focus()
+    }
+    if (activeView === 'channels') {
+      viewBodyHost.replaceChildren(channelsPanel)
+    } else {
+      viewBodyHost.replaceChildren(
+        panel({ title: t('群聊与任务绑定'), body: bindingsTable, flush: true }),
+        webhookDetails,
+      )
+    }
+  }
+  renderView(false)
+
+  ctx.render([{ label: t('IM 机器人') }], [
+    headHost,
+    !canEdit
+      ? readOnlyBanner(
+          canRevoke
+            ? t('安全管理员可吊销成员个人微信接入，机器人通道与群聊绑定仅系统管理员可维护')
+            : t('仅系统管理员可维护 IM 机器人与群聊绑定；当前角色仅支持只读查看'),
+        )
+      : null,
+    viewSwitchHost,
+    viewBodyHost,
   ].filter(Boolean))
 }

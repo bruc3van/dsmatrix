@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { SearchIcon } from '../icons.tsx'
+import { CheckIcon, SearchIcon } from '../icons.tsx'
 import type {
   TranslateFn,
   WorkbenchKnowledgeActions,
@@ -12,6 +12,12 @@ import type {
   WorkbenchKnowledgeSubmission,
 } from '../types.ts'
 import { filterTabbableElements } from './ConfirmModal.tsx'
+import {
+  KnowledgeMoveModal,
+  validateSingleSegmentName,
+  type WorkbenchKbMoveResult,
+  type WorkbenchKbMoveTarget,
+} from './KnowledgeMoveModal.tsx'
 import { KnowledgeSpaceModals, type WorkbenchKbSpaceModal } from './KnowledgeSpaceModals.tsx'
 import { Tooltip } from './Tooltip.tsx'
 
@@ -104,11 +110,11 @@ function formatBytes(value: number): string {
   return `${(value / (1024 * 1024)).toFixed(1)} MB`
 }
 
-function normalizeKbPrefix(input: string): string {
+export function normalizeKbPrefix(input: string): string {
   return input.replaceAll('\\', '/').replace(/^\/+|\/+$/g, '').toLowerCase()
 }
 
-function canMaintainWorkbenchPath(
+export function canMaintainWorkbenchPath(
   space: WorkbenchKnowledgeSpace | null,
   relPath: string,
   knownFilePaths?: ReadonlySet<string>,
@@ -447,11 +453,17 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
 
   const [newFolderOpen, setNewFolderOpen] = useState(false)
   const [newFolderName, setNewFolderName] = useState('')
-  const [renameDialog, setRenameDialog] = useState<{ kind: 'folder'; fromPath: string; value: string } | { kind: 'doc'; docId: string; fromPath: string; value: string } | null>(null)
+  const [renameDialog, setRenameDialog] = useState<
+    | { kind: 'folder'; fromPath: string; parentPath: string; originalName: string; value: string }
+    | { kind: 'doc'; docId: string; fromPath: string; parentPath: string; originalName: string; value: string }
+    | null
+  >(null)
   const [deleteDialog, setDeleteDialog] = useState<{ kind: 'doc'; docId: string; name: string } | { kind: 'folder'; path: string; recursive: boolean } | null>(null)
   const [sharersDialog, setSharersDialog] = useState<{ pathPrefix: string; members: WorkbenchKnowledgeSpaceMember[]; selectedIds: Set<string>; query: string; loading: boolean } | null>(null)
   const [spaceModal, setSpaceModal] = useState<WorkbenchKbSpaceModal | null>(null)
   const [dialogBusy, setDialogBusy] = useState(false)
+  const [modalError, setModalError] = useState<string | null>(null)
+  const [moveDialog, setMoveDialog] = useState<WorkbenchKbMoveTarget | null>(null)
 
   const mountedRef = useRef(true)
   const previewRequestIdRef = useRef(0)
@@ -463,6 +475,20 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
   const manageModalRef = useRef<HTMLDivElement | null>(null)
   const treeRef = useRef<HTMLDivElement | null>(null)
   const uploadInputRef = useRef<HTMLInputElement | null>(null)
+
+  const activeManageModalKey = newFolderOpen
+    ? 'newFolder'
+    : renameDialog !== null
+      ? 'rename'
+      : deleteDialog !== null
+        ? 'delete'
+        : sharersDialog !== null
+          ? 'sharers'
+          : null
+
+  useEffect(() => {
+    setModalError(null)
+  }, [activeManageModalKey])
 
   const revokePdfBlob = () => {
     if (pdfBlobUrlRef.current !== null) {
@@ -523,6 +549,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
       setSubmissions([])
       setNewFolderOpen(false)
       setRenameDialog(null)
+      setMoveDialog(null)
       setDeleteDialog(null)
       setSharersDialog(null)
       shouldInitExpandRef.current = true
@@ -995,6 +1022,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
     setFeedback(null)
     let okCount = 0
     let directCount = 0
+    let failCount = 0
     let firstError: string | undefined
     try {
       for (const file of files) {
@@ -1006,6 +1034,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
           okCount += 1
           if (direct) directCount += 1
         } else {
+          failCount += 1
           firstError ??= res.error ?? t('wb.kb.uploadFail')
         }
       }
@@ -1017,6 +1046,15 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
       }
       if (firstError !== undefined && okCount === 0) {
         setFeedback({ text: firstError, isError: true })
+      } else if (okCount > 0 && failCount > 0) {
+        setFeedback({
+          text: t('wb.kb.uploadPartialFail', {
+            ok: okCount,
+            failed: failCount,
+            error: firstError ?? t('wb.kb.uploadFail'),
+          }),
+          isError: true,
+        })
       } else if (okCount > 0) {
         const key = directCount === okCount ? 'wb.kb.uploadOk' : 'wb.kb.submitOk'
         setFeedback({ text: t(key, { count: okCount }), isError: false })
@@ -1028,20 +1066,44 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
 
   const handleCreateFolderSubmit = async () => {
     if (actions?.createFolder === undefined || activeSpace === null || dialogBusy) return
-    const raw = newFolderName.trim().replaceAll('\\', '/').replace(/^\/+|\/+$/g, '')
-    if (raw === '') return
-    const fullPath = selectedFolder !== '' ? `${selectedFolder}/${raw}` : raw
+    const trimmed = newFolderName.trim()
+    if (trimmed === '') {
+      setModalError(t('wb.kb.renameEmpty'))
+      return
+    }
+    if (trimmed.includes('\\')) {
+      setModalError(t('wb.kb.folderInvalidPath'))
+      return
+    }
+    const stripped = trimmed.replace(/^\/+|\/+$/g, '')
+    if (stripped === '') {
+      setModalError(t('wb.kb.renameEmpty'))
+      return
+    }
+    const segments = stripped.split('/')
+    if (segments.some(seg => validateSingleSegmentName(seg) !== null || seg.trim() !== seg)) {
+      setModalError(t('wb.kb.folderInvalidPath'))
+      return
+    }
+    const cleanRelative = segments.join('/')
+    const fullPath = selectedFolder !== '' ? `${selectedFolder}/${cleanRelative}` : cleanRelative
+    if (fullPath.length > 240) {
+      setModalError(t('wb.kb.folderInvalidPath'))
+      return
+    }
     setDialogBusy(true)
+    setModalError(null)
     setFeedback(null)
     try {
       const res = await actions.createFolder(activeSpace.id, fullPath)
       if (!mountedRef.current) return
       if (!res.ok) {
-        setFeedback({ text: res.error ?? t('wb.kb.folderCreateFail'), isError: true })
+        setModalError(res.error ?? t('wb.kb.folderCreateFail'))
         return
       }
       setNewFolderOpen(false)
       setNewFolderName('')
+      setModalError(null)
       loadedSpaceKeyRef.current = ''
       setSyncEpoch(n => n + 1)
       setFeedback({ text: t('wb.kb.folderCreated', { path: res.path ?? fullPath }), isError: false })
@@ -1052,12 +1114,19 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
 
   const handleRenameSubmit = async () => {
     if (renameDialog === null || activeSpace === null || dialogBusy) return
-    const nextPath = renameDialog.value.trim().replaceAll('\\', '/').replace(/^\/+|\/+$/g, '')
-    if (nextPath === '' || nextPath === renameDialog.fromPath) {
+    const segErr = validateSingleSegmentName(renameDialog.value)
+    if (segErr !== null) {
+      setModalError(segErr === 'empty' ? t('wb.kb.renameEmpty') : t('wb.kb.renameInvalidChar'))
+      return
+    }
+    const trimmedName = renameDialog.value.trim()
+    if (trimmedName === renameDialog.originalName) {
       setRenameDialog(null)
       return
     }
+    const nextPath = renameDialog.parentPath === '' ? trimmedName : `${renameDialog.parentPath}/${trimmedName}`
     setDialogBusy(true)
+    setModalError(null)
     setFeedback(null)
     try {
       const res = renameDialog.kind === 'folder'
@@ -1065,7 +1134,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
         : await actions?.moveDocument?.(activeSpace.id, renameDialog.docId, nextPath)
       if (!mountedRef.current) return
       if (res === undefined || !res.ok) {
-        setFeedback({ text: res?.error ?? t('wb.kb.opFail'), isError: true })
+        setModalError(res?.error ?? t('wb.kb.opFail'))
         return
       }
       const kind = renameDialog.kind
@@ -1078,9 +1147,10 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
         })
       }
       setRenameDialog(null)
+      setModalError(null)
       loadedSpaceKeyRef.current = ''
       setSyncEpoch(n => n + 1)
-      setFeedback({ text: kind === 'folder' ? t('wb.kb.renameFolderOk') : t('wb.kb.moveDocOk'), isError: false })
+      setFeedback({ text: kind === 'folder' ? t('wb.kb.renameFolderOk') : t('wb.kb.renameDocOk'), isError: false })
     } finally {
       if (mountedRef.current) setDialogBusy(false)
     }
@@ -1089,6 +1159,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
   const handleDeleteConfirm = async () => {
     if (deleteDialog === null || activeSpace === null || dialogBusy) return
     setDialogBusy(true)
+    setModalError(null)
     setFeedback(null)
     try {
       const res = deleteDialog.kind === 'doc'
@@ -1096,7 +1167,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
         : await actions?.deleteFolder?.(activeSpace.id, deleteDialog.path, deleteDialog.recursive)
       if (!mountedRef.current) return
       if (res === undefined || !res.ok) {
-        setFeedback({ text: res?.error ?? t('wb.kb.opFail'), isError: true })
+        setModalError(res?.error ?? t('wb.kb.opFail'))
         return
       }
       const kind = deleteDialog.kind
@@ -1156,15 +1227,17 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
   const handleSaveSharers = async () => {
     if (sharersDialog === null || activeSpace === null || actions?.setFolderSharers === undefined || dialogBusy) return
     setDialogBusy(true)
+    setModalError(null)
     setFeedback(null)
     try {
       const res = await actions.setFolderSharers(activeSpace.id, sharersDialog.pathPrefix, [...sharersDialog.selectedIds])
       if (!mountedRef.current) return
       if (!res.ok) {
-        setFeedback({ text: res.error ?? t('wb.kb.opFail'), isError: true })
+        setModalError(res.error ?? t('wb.kb.opFail'))
         return
       }
       setSharersDialog(null)
+      setModalError(null)
       setSyncEpoch(n => n + 1)
       setFeedback({ text: t('wb.kb.sharersSaved'), isError: false })
     } finally {
@@ -1384,6 +1457,33 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
     setSyncEpoch(n => n + 1)
     setFeedback({ text: t('wb.kb.spaceMembersSaved'), isError: false })
   }, [t])
+  const handleCloseMoveModal = useCallback(() => {
+    setMoveDialog(null)
+  }, [])
+  const handleMovedItem = useCallback((result: WorkbenchKbMoveResult) => {
+    setMoveDialog(null)
+    if (result.kind === 'folder') {
+      const fromPath = result.fromPath
+      const parentPath = fromPath.includes('/') ? fromPath.slice(0, fromPath.lastIndexOf('/')) : ''
+      setSelectedFolder((prev) => {
+        if (prev === fromPath || prev.startsWith(`${fromPath}/`)) {
+          if (result.crossSpace) return parentPath
+          return prev === fromPath ? result.toPath : `${result.toPath}${prev.slice(fromPath.length)}`
+        }
+        return prev
+      })
+    }
+    loadedSpaceKeyRef.current = ''
+    setSyncEpoch(n => n + 1)
+    setFeedback({
+      text: result.crossSpace
+        ? t('wb.kb.movedCrossSpaceOk', { space: result.targetSpaceName, path: result.toPath })
+        : result.kind === 'folder'
+          ? t('wb.kb.moveFolderOk')
+          : t('wb.kb.moveDocOk'),
+      isError: false,
+    })
+  }, [t])
 
   if (!available) {
     return (
@@ -1516,7 +1616,9 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
                     </div>
                     <div className="dsh_wb_kb_spaceMeta">
                       <span className="dsh_wb_mono">{space.slug}</span>
-                      <span>{t(`wb.kb.status.${space.status}`)}</span>
+                      <span className={space.status === 'error' || space.status === 'auth_error' ? 'dsh_wb_kb_statusErr' : undefined}>
+                        {t(`wb.kb.status.${space.status}`)}
+                      </span>
                     </div>
                     <div className="dsh_wb_kb_spaceTags">
                       <span className="dsh_wb_badge">
@@ -1701,6 +1803,24 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
                 </div>
               </div>
 
+              {activeSpace !== null && !hasAuthError && (activeSpace.status === 'error' || activeSpace.status === 'locked') && (
+                <div className="dsh_wb_notice is-err dsh_wb_restartNotice" role="alert">
+                  <span>
+                    {activeSpace.status === 'locked'
+                      ? t('wb.kb.syncLockedBanner', { count: activeSpace.lockedFilesCount ?? activeSpace.lockedFiles?.length ?? 1 })
+                      : t('wb.kb.syncErrorBanner', { detail: activeSpace.lastError ?? t('wb.kb.status.error') })}
+                  </span>
+                  <button
+                    type="button"
+                    className="dsh_wb_btn"
+                    disabled={syncing || syncBusy}
+                    onClick={() => { void handleSync() }}
+                  >
+                    {syncing || syncBusy ? t('wb.syncing') : t('wb.kb.syncNow')}
+                  </button>
+                </div>
+              )}
+
               {docsError !== null && (
                 <div className="dsh_wb_notice is-err dsh_wb_restartNotice" role="alert">
                   <span>{docsError}</span>
@@ -1752,13 +1872,25 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
                               </button>
                             )}
                             {folderMaintained && actions?.renameFolder !== undefined && (
-                              <button
-                                type="button"
-                                className="dsh_wb_btn"
-                                onClick={() => { setRenameDialog({ kind: 'folder', fromPath: folder.path, value: folder.path }) }}
-                              >
-                                {t('wb.kb.rename')}
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  className="dsh_wb_btn"
+                                  onClick={() => {
+                                    const parentPath = folder.path.includes('/') ? folder.path.slice(0, folder.path.lastIndexOf('/')) : ''
+                                    setRenameDialog({ kind: 'folder', fromPath: folder.path, parentPath, originalName: folder.name, value: folder.name })
+                                  }}
+                                >
+                                  {t('wb.kb.rename')}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="dsh_wb_btn"
+                                  onClick={() => { setMoveDialog({ kind: 'folder', fromPath: folder.path, name: folder.name }) }}
+                                >
+                                  {t('wb.kb.move')}
+                                </button>
+                              </>
                             )}
                             {folderMaintained && actions?.deleteFolder !== undefined && (
                               <button
@@ -1808,13 +1940,29 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
                             {busyDownloadPath === doc.relPath ? t('wb.kb.downloading') : t('wb.kb.download')}
                           </button>
                           {docMaintained && actions?.moveDocument !== undefined && (
-                            <button
-                              type="button"
-                              className="dsh_wb_btn"
-                              onClick={() => { setRenameDialog({ kind: 'doc', docId: doc.id, fromPath: doc.relPath, value: doc.relPath }) }}
-                            >
-                              {t('wb.kb.move')}
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                className="dsh_wb_btn"
+                                onClick={() => {
+                                  const parentPath = doc.relPath.includes('/') ? doc.relPath.slice(0, doc.relPath.lastIndexOf('/')) : ''
+                                  const fileName = doc.relPath.split('/').at(-1) ?? doc.name
+                                  setRenameDialog({ kind: 'doc', docId: doc.id, fromPath: doc.relPath, parentPath, originalName: fileName, value: fileName })
+                                }}
+                              >
+                                {t('wb.kb.rename')}
+                              </button>
+                              <button
+                                type="button"
+                                className="dsh_wb_btn"
+                                onClick={() => {
+                                  const fileName = doc.relPath.split('/').at(-1) ?? doc.name
+                                  setMoveDialog({ kind: 'doc', docId: doc.id, fromPath: doc.relPath, name: fileName })
+                                }}
+                              >
+                                {t('wb.kb.move')}
+                              </button>
+                            </>
                           )}
                           {docMaintained && actions?.deleteDocument !== undefined && (
                             <button
@@ -2090,9 +2238,15 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
                 value={newFolderName}
                 placeholder={t('wb.kb.folderNamePlaceholder')}
                 data-modal-autofocus="true"
-                onChange={(e) => { setNewFolderName(e.target.value) }}
+                onChange={(e) => {
+                  setNewFolderName(e.target.value)
+                  setModalError(null)
+                }}
                 onKeyDown={(e) => { if (e.key === 'Enter') void handleCreateFolderSubmit() }}
               />
+              {modalError !== null && (
+                <div className="dsh_wb_notice is-err is-compact" role="alert">{modalError}</div>
+              )}
             </div>
             <div className="dsh_wb_modalActions">
               <button type="button" className="dsh_wb_btn" disabled={dialogBusy} onClick={() => { setNewFolderOpen(false) }}>
@@ -2106,36 +2260,58 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
         </div>
       )}
 
-      {renameDialog !== null && (
-        <div className="dsh_wb_modalBackdrop" role="presentation" onClick={() => { if (!dialogBusy) setRenameDialog(null) }}>
-          <div ref={manageModalRef} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="dsh-wb-kb-rename-title" className="dsh_wb_modalCard dsh_wb_kb_dialog" onClick={(e) => { e.stopPropagation() }}>
-            <div className="dsh_wb_modalHeader">
-              <h3 id="dsh-wb-kb-rename-title" className="dsh_wb_modalTitle">
-                {renameDialog.kind === 'folder' ? t('wb.kb.renameFolderTitle') : t('wb.kb.moveDocTitle')}
-              </h3>
-            </div>
-            <div className="dsh_wb_modalBody">
-              <input
-                type="text"
-                className="dsh_wb_input"
-                value={renameDialog.value}
-                placeholder={renameDialog.kind === 'folder' ? t('wb.kb.folderNamePlaceholder') : t('wb.kb.moveDocPlaceholder')}
-                data-modal-autofocus="true"
-                onChange={(e) => { setRenameDialog(prev => (prev !== null ? { ...prev, value: e.target.value } : null)) }}
-                onKeyDown={(e) => { if (e.key === 'Enter') void handleRenameSubmit() }}
-              />
-            </div>
-            <div className="dsh_wb_modalActions">
-              <button type="button" className="dsh_wb_btn" disabled={dialogBusy} onClick={() => { setRenameDialog(null) }}>
-                {t('wb.kb.cancel')}
-              </button>
-              <button type="button" className="dsh_wb_btn is-primary" disabled={dialogBusy || renameDialog.value.trim() === ''} onClick={() => { void handleRenameSubmit() }}>
-                {t('wb.kb.save')}
-              </button>
+      {renameDialog !== null && (() => {
+        const trimmedName = renameDialog.value.trim()
+        const nameErr = validateSingleSegmentName(renameDialog.value)
+        const unchanged = trimmedName === renameDialog.originalName
+        const canSaveRename = !dialogBusy && nameErr === null && !unchanged
+        return (
+          <div className="dsh_wb_modalBackdrop" role="presentation" onClick={() => { if (!dialogBusy) setRenameDialog(null) }}>
+            <div ref={manageModalRef} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="dsh-wb-kb-rename-title" className="dsh_wb_modalCard dsh_wb_kb_dialog" onClick={(e) => { e.stopPropagation() }}>
+              <div className="dsh_wb_modalHeader">
+                <h3 id="dsh-wb-kb-rename-title" className="dsh_wb_modalTitle">
+                  {renameDialog.kind === 'folder' ? t('wb.kb.renameFolderTitle') : t('wb.kb.renameDocTitle')}
+                </h3>
+              </div>
+              <div className="dsh_wb_modalBody dsh_wb_formStack">
+                <div className="dsh_wb_kb_moveSpaceReadonly">
+                  <span className="dsh_wb_kb_moveLabel">{t('wb.kb.renameParentLabel')}</span>
+                  <span className="dsh_wb_mono">{renameDialog.parentPath === '' ? t('wb.kb.root') : renameDialog.parentPath}</span>
+                </div>
+                <label className="dsh_wb_fieldCol">
+                  <span>{t('wb.kb.renameNameLabel')}</span>
+                  <input
+                    type="text"
+                    className="dsh_wb_input"
+                    value={renameDialog.value}
+                    placeholder={renameDialog.originalName}
+                    data-modal-autofocus="true"
+                    onChange={(e) => {
+                      setRenameDialog(prev => (prev !== null ? { ...prev, value: e.target.value } : null))
+                      setModalError(null)
+                    }}
+                    onKeyDown={(e) => { if (e.key === 'Enter' && canSaveRename) void handleRenameSubmit() }}
+                  />
+                </label>
+                {nameErr === 'invalid' && (
+                  <div className="dsh_wb_notice is-err is-compact" role="alert">{t('wb.kb.renameInvalidChar')}</div>
+                )}
+                {nameErr !== 'invalid' && modalError !== null && (
+                  <div className="dsh_wb_notice is-err is-compact" role="alert">{modalError}</div>
+                )}
+              </div>
+              <div className="dsh_wb_modalActions">
+                <button type="button" className="dsh_wb_btn" disabled={dialogBusy} onClick={() => { setRenameDialog(null) }}>
+                  {t('wb.kb.cancel')}
+                </button>
+                <button type="button" className="dsh_wb_btn is-primary" disabled={!canSaveRename} onClick={() => { void handleRenameSubmit() }}>
+                  {t('wb.kb.save')}
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        )
+      })()}
 
       {deleteDialog !== null && (
         <div className="dsh_wb_modalBackdrop" role="presentation" onClick={() => { if (!dialogBusy) setDeleteDialog(null) }}>
@@ -2151,13 +2327,20 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
               </p>
               {deleteDialog.kind === 'folder' && (
                 <label className="dsh_wb_kb_checkRow">
-                  <input
-                    type="checkbox"
-                    checked={deleteDialog.recursive}
-                    onChange={(e) => { setDeleteDialog(prev => (prev !== null && prev.kind === 'folder' ? { ...prev, recursive: e.target.checked } : prev)) }}
-                  />
+                  <span className="dsh_wb_kb_checkboxWrap">
+                    <input
+                      type="checkbox"
+                      className="dsh_wb_kb_checkboxInput"
+                      checked={deleteDialog.recursive}
+                      onChange={(e) => { setDeleteDialog(prev => (prev !== null && prev.kind === 'folder' ? { ...prev, recursive: e.target.checked } : prev)) }}
+                    />
+                    <span className="dsh_wb_kb_checkboxMark" aria-hidden="true"><CheckIcon size={11} /></span>
+                  </span>
                   <span>{t('wb.kb.deleteFolderRecursive')}</span>
                 </label>
+              )}
+              {modalError !== null && (
+                <div className="dsh_wb_notice is-err is-compact" role="alert">{modalError}</div>
               )}
             </div>
             <div className="dsh_wb_modalActions">
@@ -2215,21 +2398,25 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
                       const checked = isSpaceMaintainer || sharersDialog.selectedIds.has(member.id)
                       return (
                         <label key={member.id} className="dsh_wb_kb_memberRow">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            disabled={isSpaceMaintainer}
-                            onChange={(e) => {
-                              const nextChecked = e.target.checked
-                              setSharersDialog((prev) => {
-                                if (prev === null) return null
-                                const nextSet = new Set(prev.selectedIds)
-                                if (nextChecked) nextSet.add(member.id)
-                                else nextSet.delete(member.id)
-                                return { ...prev, selectedIds: nextSet }
-                              })
-                            }}
-                          />
+                          <span className="dsh_wb_kb_checkboxWrap">
+                            <input
+                              type="checkbox"
+                              className="dsh_wb_kb_checkboxInput"
+                              checked={checked}
+                              disabled={isSpaceMaintainer}
+                              onChange={(e) => {
+                                const nextChecked = e.target.checked
+                                setSharersDialog((prev) => {
+                                  if (prev === null) return null
+                                  const nextSet = new Set(prev.selectedIds)
+                                  if (nextChecked) nextSet.add(member.id)
+                                  else nextSet.delete(member.id)
+                                  return { ...prev, selectedIds: nextSet }
+                                })
+                              }}
+                            />
+                            <span className="dsh_wb_kb_checkboxMark" aria-hidden="true"><CheckIcon size={11} /></span>
+                          </span>
                           <div className="dsh_wb_kb_memberInfo">
                             <span className="dsh_wb_kb_memberName">{member.name}</span>
                             <span className="dsh_wb_kb_memberSub">
@@ -2249,6 +2436,9 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
                   })()}
                 </div>
               )}
+              {modalError !== null && (
+                <div className="dsh_wb_notice is-err is-compact" role="alert">{modalError}</div>
+              )}
             </div>
             <div className="dsh_wb_modalActions">
               <button type="button" className="dsh_wb_btn" disabled={dialogBusy} onClick={() => { setSharersDialog(null) }}>
@@ -2261,6 +2451,17 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
           </div>
         </div>
       )}
+
+      <KnowledgeMoveModal
+        target={moveDialog}
+        sourceSpace={activeSpace}
+        sourceDocs={docs}
+        spaces={spaces}
+        actions={actions}
+        t={t}
+        onClose={handleCloseMoveModal}
+        onMoved={handleMovedItem}
+      />
 
       {spaceManageModals}
     </div>

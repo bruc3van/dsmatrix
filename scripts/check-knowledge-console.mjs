@@ -146,7 +146,7 @@ try {
   const folderDlg = page.locator('dialog[open]')
   await folderDlg.waitFor()
   await folderDlg.locator('input').fill('guides/2026')
-  await folderDlg.getByRole('button', { name: /应用|Apply/ }).click()
+  await folderDlg.getByRole('button', { name: /创建|Create/ }).click()
   await folderDlg.waitFor({ state: 'detached' })
 
   const guidesNode = page.locator('.kb-tree-row[data-folder-path="guides"]')
@@ -154,6 +154,20 @@ try {
   await guidesNode.waitFor()
   await guides2026Node.waitFor()
   assert.match(await page.locator('.kb-breadcrumbs').innerText(), /^(根目录|Root)\s*\/\s*guides\s*\/\s*2026$/)
+
+  // Case-insensitive conflict on createFolder returns HTTP 200 with canonical existing path and created=false
+  const dupFolderRes = await page.evaluate(async (sid) => {
+    const res = await fetch(`/admin/api/kb/spaces/${encodeURIComponent(sid)}/folders`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: 'GUIDES/2026' }),
+    })
+    return { status: res.status, body: await res.json() }
+  }, spaceId)
+  assert.equal(dupFolderRes.status, 200, 'case-insensitive duplicate folder must return 200')
+  assert.equal(dupFolderRes.body.path, 'guides/2026', 'duplicate folder must return canonical casing')
+  assert.equal(dupFolderRes.body.created, false, 'duplicate folder must return created=false')
 
   // Collapse & expand parent folder in the tree
   await guidesNode.locator('.kb-tree-toggle').click()
@@ -403,6 +417,39 @@ try {
   await disabledProjectCard.getByText(/项目空间仅通过成员池授权，不支持绑定到场景包|Project spaces use explicit member pools only and cannot be linked to profiles/).waitFor()
   await kbPickerDialog.locator('.dialog-foot').getByRole('button', { name: /取消|Cancel/ }).click()
   await kbPickerDialog.waitFor({ state: 'hidden' })
+
+  // Verify Move-to directory tree dialog (same-space move into nested folder + cross-space move into Project X)
+  await page.goto(`${base}/console/#/knowledge/${spaceId}/documents`)
+  await page.reload()
+  await page.locator('tbody tr', { hasText: 'readme.md' }).waitFor()
+  await page.locator('tbody tr', { hasText: 'readme.md' }).getByRole('button', { name: /操作|actions/i }).click()
+  await page.getByRole('menuitem', { name: /移动到…|Move to…/ }).click()
+  const moveDlg = page.locator('dialog[open]')
+  await moveDlg.waitFor()
+  await moveDlg.locator('.kb-move-tree [role="treeitem"][data-folder-path="guides"] .kb-tree-toggle').click()
+  await moveDlg.locator('.kb-move-tree [role="treeitem"][data-folder-path="guides/2026"]').click()
+  await moveDlg.locator('.dialog-foot').getByRole('button', { name: /移动到此处|Move here/ }).click()
+  await moveDlg.waitFor({ state: 'detached' })
+  const guidesRowAfterMove = page.locator('.kb-tree-row[data-folder-path="guides"]')
+  await guidesRowAfterMove.waitFor()
+  if (await guidesRowAfterMove.getAttribute('aria-expanded') === 'false') {
+    await guidesRowAfterMove.locator('.kb-tree-toggle').click()
+  }
+  await page.locator('.kb-tree-row[data-folder-path="guides/2026"]').click()
+  await page.locator('tbody tr', { hasText: 'readme.md' }).waitFor()
+
+  await page.locator('tbody tr', { hasText: 'readme.md' }).getByRole('button', { name: /操作|actions/i }).click()
+  await page.getByRole('menuitem', { name: /移动到…|Move to…/ }).click()
+  const crossMoveDlg = page.locator('dialog[open]')
+  await crossMoveDlg.waitFor()
+  await crossMoveDlg.locator('select').selectOption(projId)
+  await crossMoveDlg.locator('.kb-move-tree [role="treeitem"][data-folder-path=""]').waitFor()
+  await crossMoveDlg.locator('.dialog-foot').getByRole('button', { name: /移动到此处|Move here/ }).click()
+  await crossMoveDlg.waitFor({ state: 'detached' })
+  await page.goto(`${base}/console/#/knowledge/${projId}/documents`)
+  await page.reload()
+  await page.locator('tbody tr', { hasText: 'readme.md' }).waitFor()
+  console.log('✓ console knowledge directory-tree move dialog (same-space and cross-space) verified')
 
   // Verify auditor sees read-only permissions view even if inheriting space manage via department
   const audStatus = await page.evaluate(async () => {

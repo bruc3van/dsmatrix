@@ -44,6 +44,56 @@ import { putArtifactBlobFromBuffer, runAutomationRetention } from '../apps/serve
 import { verifyAudit } from '../apps/server/src/audit.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
+import { signVncLaunchTicket } from '../apps/server/src/web-proxy.ts'
+
+function encodeMaskedWsBinary(payload) {
+  const mask = Buffer.from([0x37, 0xfa, 0x21, 0x3d])
+  const len = payload.byteLength
+  const hdrLen = len < 126 ? 2 : 4
+  const out = Buffer.allocUnsafe(hdrLen + 4 + len)
+  out[0] = 0x82
+  if (len < 126) {
+    out[1] = 0x80 | len
+  } else {
+    out[1] = 0x80 | 126
+    out.writeUInt16BE(len, 2)
+  }
+  mask.copy(out, hdrLen)
+  for (let i = 0; i < len; i += 1) {
+    out[hdrLen + 4 + i] = payload[i] ^ mask[i & 3]
+  }
+  return out
+}
+
+function decodeWsBinaryPayloads(raw) {
+  const chunks = []
+  let pos = 0
+  while (pos + 2 <= raw.byteLength) {
+    const b1 = raw[pos + 1]
+    const masked = (b1 & 0x80) !== 0
+    let len = b1 & 0x7f
+    let off = pos + 2
+    if (len === 126) {
+      if (pos + 4 > raw.byteLength) break
+      len = raw.readUInt16BE(pos + 2)
+      off = pos + 4
+    }
+    const maskOff = off
+    const dataOff = masked ? off + 4 : off
+    if (dataOff + len > raw.byteLength) break
+    const payload = Buffer.allocUnsafe(len)
+    if (masked) {
+      for (let i = 0; i < len; i += 1) {
+        payload[i] = raw[dataOff + i] ^ raw[maskOff + (i & 3)]
+      }
+    } else {
+      raw.copy(payload, 0, dataOff, dataOff + len)
+    }
+    chunks.push(payload)
+    pos = dataOff + len
+  }
+  return Buffer.concat(chunks)
+}
 
 async function reqJson(baseUrl, method, path, body, headers = {}) {
   const res = await fetch(baseUrl + path, {
@@ -679,6 +729,161 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
       assert.ok(typeof ticketRes.json.ticket === 'string' && typeof ticketRes.json.url === 'string')
       const ticketPageRes = await fetch(new URL(ticketRes.json.url, base))
       assert.equal(ticketPageRes.status, 200, 'short-lived vnc launch ticket must open HTML5 noVNC viewer without cookies')
+      const ticketPageHtml = await ticketPageRes.text()
+      assert.ok(!ticketPageHtml.includes(ticketRes.json.ticket), 'HTML5 viewer must rely on HttpOnly VNC session cookie instead of embedding short-lived ticket')
+      assert.ok(ticketPageHtml.includes('data-ticket=""'), 'HTML5 viewer data-ticket attribute must be empty when VNC session cookie is issued')
+      const vncSetCookies = typeof ticketPageRes.headers.getSetCookie === 'function' ? ticketPageRes.headers.getSetCookie() : []
+      const vncCookieRaw = vncSetCookies.find((c) => c.startsWith(`dsmatrix_vnc_${vdTakeoverId}=`))
+      assert.ok(vncCookieRaw !== undefined, 'opening VNC page with launch ticket must set approval-scoped dsmatrix_vnc session cookie')
+      assert.match(vncCookieRaw, /HttpOnly/iu)
+      assert.match(vncCookieRaw, /SameSite=Strict/iu)
+      assert.match(vncCookieRaw, /Path=\/v1\//iu)
+      const vncSessionCookie = vncCookieRaw.split(';')[0]
+
+      // CSRF & Content-Type enforcement on Cookie-authenticated approval decision endpoint.
+      const csrfCrossOriginRes = await fetch(`${base}${API.approvals}/${encodeURIComponent(vdTakeoverId)}/decision`, {
+        method: 'POST',
+        headers: {
+          cookie: vncSessionCookie,
+          origin: 'https://evil.example',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ action: 'resume' }),
+      })
+      assert.equal(csrfCrossOriginRes.status, 403, 'cross-origin cookie approval decision must be rejected with 403')
+      const badContentTypeRes = await fetch(`${base}${API.approvals}/${encodeURIComponent(vdTakeoverId)}/decision`, {
+        method: 'POST',
+        headers: {
+          cookie: vncSessionCookie,
+          origin: new URL(base).origin,
+          'content-type': 'text/plain',
+        },
+        body: JSON.stringify({ action: 'resume' }),
+      })
+      assert.equal(badContentTypeRes.status, 415, 'non-JSON Content-Type on cookie approval decision must be rejected with 415')
+
+      // Refreshing with an expired/invalid ?ticket= still succeeds via the full-lifetime dsmatrix_vnc cookie.
+      const cookieRefreshRes = await fetch(
+        `${base}/v1/computer-nodes/${encodeURIComponent(aliceVd.deviceId)}/vnc?approvalId=${encodeURIComponent(vdTakeoverId)}&ticket=expired.invalid`,
+        { headers: { cookie: vncSessionCookie } },
+      )
+      assert.equal(cookieRefreshRes.status, 200, 'dsmatrix_vnc cookie must keep VNC viewer working after launch ticket expires')
+
+      // Launch ticket bound to a different deviceId must be rejected 403 on both HTML and WS.
+      const wrongDeviceTicket = signVncLaunchTicket(cfg.secret, {
+        v: 1,
+        tenantId: 'phase3-org',
+        userId: aliceId,
+        deviceId: alicePhys.deviceId,
+        approvalId: vdTakeoverId,
+        iat: Date.now(),
+        exp: Date.now() + 60_000,
+      })
+      const wrongDevHtml = await fetch(
+        `${base}/v1/computer-nodes/${encodeURIComponent(aliceVd.deviceId)}/vnc?approvalId=${encodeURIComponent(vdTakeoverId)}&ticket=${encodeURIComponent(wrongDeviceTicket)}`,
+      )
+      assert.equal(wrongDevHtml.status, 403, 'VNC launch ticket for another deviceId must be rejected 403')
+      const wrongDevWs = await openRawWebSocket(
+        `${base}/v1/computer-nodes/${encodeURIComponent(aliceVd.deviceId)}/vnc?approvalId=${encodeURIComponent(vdTakeoverId)}&ticket=${encodeURIComponent(wrongDeviceTicket)}`,
+      )
+      assert.equal(wrongDevWs.status, 403, 'VNC WS launch ticket for another deviceId must be rejected 403')
+      wrongDevWs.socket.destroy()
+
+      // Read-only VNC observer (!canDecide): proxy must drop RFB KeyEvent(4), PointerEvent(5), ClientCutText(6)
+      // while forwarding RFB handshake + FramebufferUpdateRequest(3), and fail-close on unknown opcodes.
+      const roRunId = 'run-ro-vnc-observer'
+      await db.run(
+        `INSERT INTO task_runs (id, tenant_id, trigger_kind, triggered_by, user_id, device_id, required_labels_json, kb_preload_files, security_profile, permission_mode, timeout_seconds, prompt, status, attempt, max_attempts, queued_at)
+         VALUES ($1, 'phase3-org', 'im', $2, $3, $4, '[]', 0, 'strict', 'workspace-write', 600, 'ro observer check', 'awaiting_takeover', 0, 1, $5)`,
+        [roRunId, bobId, aliceId, aliceVd.deviceId, Date.now()],
+      )
+      const roTakeover = await aliceVdV16.call('POST', API.approvals, {
+        runId: roRunId,
+        deviceId: aliceVd.deviceId,
+        kind: 'desktop_takeover',
+        toolName: 'request_human_takeover',
+        reason: 'Read-only observer RFB filter check',
+        timeoutSeconds: 60,
+      })
+      assert.equal(roTakeover.status, 201)
+      const roHtmlRes = await fetch(
+        `${base}/v1/computer-nodes/${encodeURIComponent(aliceVd.deviceId)}/vnc?approvalId=${encodeURIComponent(roTakeover.json.id)}`,
+        { headers: { cookie: bobWebCookie } },
+      )
+      assert.equal(roHtmlRes.status, 200, 'triggering observer Bob can open read-only VNC viewer')
+      assert.ok((await roHtmlRes.text()).includes('data-read-only="1"'), 'read-only VNC page must mark data-read-only="1"')
+      const roWs = await openRawWebSocket(
+        `${base}/v1/computer-nodes/${encodeURIComponent(aliceVd.deviceId)}/vnc?approvalId=${encodeURIComponent(roTakeover.json.id)}`,
+        { Cookie: bobWebCookie },
+      )
+      assert.equal(roWs.status, 101, 'read-only observer VNC WS upgrade must succeed')
+      const roReceived = []
+      roWs.socket.on('data', (chunk) => { roReceived.push(chunk) })
+      const rfbVer = Buffer.from('RFB 003.008\n', 'ascii')
+      const rfbSecNone = Buffer.from([1])
+      const rfbClientInit = Buffer.from([0])
+      const rfbFbu1 = Buffer.from([3, 0, 0, 0, 0, 0, 0, 100, 0, 100])
+      const rfbKey = Buffer.from([4, 1, 0, 0, 0, 0, 0, 0x41])
+      const rfbPtr = Buffer.from([5, 1, 0, 10, 0, 20])
+      const rfbCut = Buffer.from([6, 0, 0, 0, 0, 0, 0, 4, 0x70, 0x77, 0x6e, 0x64])
+      const rfbFbu2 = Buffer.from([3, 1, 0, 0, 0, 0, 0, 100, 0, 100])
+      roWs.socket.write(encodeMaskedWsBinary(Buffer.concat([rfbVer, rfbSecNone, rfbClientInit, rfbFbu1, rfbKey, rfbPtr, rfbCut, rfbFbu2])))
+      const expectedAllowedRfb = Buffer.concat([rfbVer, rfbSecNone, rfbClientInit, rfbFbu1, rfbFbu2])
+      for (let i = 0; i < 40; i += 1) {
+        if (decodeWsBinaryPayloads(Buffer.concat(roReceived)).byteLength >= expectedAllowedRfb.byteLength) break
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      assert.deepEqual(
+        decodeWsBinaryPayloads(Buffer.concat(roReceived)),
+        expectedAllowedRfb,
+        'read-only VNC proxy must strip KeyEvent/PointerEvent/ClientCutText and forward only safe RFB frames',
+      )
+      const roClosed = new Promise((resolveClose) => { roWs.socket.once('close', () => resolveClose(true)) })
+      roWs.socket.write(encodeMaskedWsBinary(Buffer.from([0x7f, 0x00])))
+      assert.equal(
+        await Promise.race([roClosed, new Promise((r) => setTimeout(() => r(false), 3000))]),
+        true,
+        'read-only VNC proxy must fail-close on unknown RFB client opcode',
+      )
+
+      // P0 regression: RFB 3.3 version downgrade must be rejected immediately so state machine cannot desync.
+      const roDowngradeWs = await openRawWebSocket(
+        `${base}/v1/computer-nodes/${encodeURIComponent(aliceVd.deviceId)}/vnc?approvalId=${encodeURIComponent(roTakeover.json.id)}`,
+        { Cookie: bobWebCookie },
+      )
+      assert.equal(roDowngradeWs.status, 101)
+      const roDowngradeReceived = []
+      roDowngradeWs.socket.on('data', (chunk) => { roDowngradeReceived.push(chunk) })
+      const roDowngradeClosed = new Promise((resolveClose) => { roDowngradeWs.socket.once('close', () => resolveClose(true)) })
+      roDowngradeWs.socket.write(encodeMaskedWsBinary(Buffer.concat([
+        Buffer.from('RFB 003.003\n', 'ascii'),
+        Buffer.from([1, 4, 2, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 2]),
+      ])))
+      assert.equal(
+        await Promise.race([roDowngradeClosed, new Promise((r) => setTimeout(() => r(false), 3000))]),
+        true,
+        'read-only VNC proxy must reject RFB 3.3 downgrade and close immediately',
+      )
+      assert.equal(
+        decodeWsBinaryPayloads(Buffer.concat(roDowngradeReceived)).byteLength,
+        0,
+        'read-only VNC proxy must not forward any payload after rejecting RFB 3.3 downgrade',
+      )
+      await aliceVdV16.call('POST', `${API.approvals}/${encodeURIComponent(roTakeover.json.id)}/decision`, { action: 'cancel' })
+      await db.run('UPDATE task_runs SET status = $1 WHERE tenant_id = $2 AND id = $3', ['cancelled', 'phase3-org', roRunId])
+
+      // Verify semantic run status filters (?status=active|completed|abnormal).
+      const [activeRunsRes, completedRunsRes, abnormalRunsRes] = await Promise.all([
+        aliceVdV16.call('GET', `${API.runs}?status=active`),
+        aliceVdV16.call('GET', `${API.runs}?status=completed`),
+        aliceVdV16.call('GET', `${API.runs}?status=abnormal`),
+      ])
+      assert.equal(activeRunsRes.status, 200)
+      assert.equal(completedRunsRes.status, 200)
+      assert.equal(abnormalRunsRes.status, 200)
+      assert.ok(activeRunsRes.json.runs.every((r) => ['queued', 'leased', 'running', 'awaiting_approval', 'awaiting_takeover'].includes(r.status)))
+      assert.ok(completedRunsRes.json.runs.every((r) => ['succeeded', 'handed_off'].includes(r.status)))
+      assert.ok(abnormalRunsRes.json.runs.some((r) => r.id === roRunId) && abnormalRunsRes.json.runs.every((r) => ['failed', 'cancelled', 'timed_out'].includes(r.status)))
 
       // Bob (cross-member IDOR) must receive 403 on Alice VNC upgrade.
       const bobWs = await openRawWebSocket(
@@ -729,11 +934,12 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
       const closedPromise = new Promise((resolveClose) => {
         okWs.socket.once('close', () => resolveClose(true))
       })
-      const resumeRes = await aliceVdV16.call('POST', `${API.approvals}/${encodeURIComponent(vdTakeoverId)}/decision`, {
+      // Decision via dsmatrix_vnc cookie succeeds even after short-lived launch ticket would have expired.
+      const resumeRes = await reqJson(base, 'POST', `${API.approvals}/${encodeURIComponent(vdTakeoverId)}/decision`, {
         action: 'resume',
         note: 'CAPTCHA completed',
-      })
-      assert.equal(resumeRes.status, 200)
+      }, { cookie: vncSessionCookie })
+      assert.equal(resumeRes.status, 200, `decision via dsmatrix_vnc cookie failed: ${resumeRes.text}`)
       assert.equal(await Promise.race([closedPromise, new Promise((r) => setTimeout(() => r(false), 3000))]), true, 'resuming takeover must immediately close active noVNC WS tunnel')
 
       // VNC auto-disconnect when takeover approval expires.

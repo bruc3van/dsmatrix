@@ -1,7 +1,7 @@
 import { api, errorMessage, workspaceStatusMeta } from './api.ts'
 import { t, tf } from './i18n.ts'
 import {
-  badge, busy, button, callout, confirmAction, copyButton, empty, field, h, openDialog, pageHead, panel, pill, readOnlyBanner, segmentedControl, select, setFieldError, switchControl, table, timestamp, toast,
+  badge, busy, button, callout, checkboxCard, confirmAction, copyButton, deviceNavTabs, empty, field, h, openDialog, pageHead, panel, pill, readOnlyBanner, segmentedControl, select, setFieldError, table, timestamp, toast,
 } from './ui.ts'
 import type { ConsoleContext, ConsoleUserRecord, WebWorkspaceConsoleRecord, WebWorkspaceListResponse, WebWorkspaceStatus } from './types.ts'
 
@@ -42,7 +42,6 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   const diskQuotaAdvisory = orchestratorConfigured && resp.diskQuotaEnforced === false
   const tierSummary = resp.tierSummary
   const deletingIds = new Set<string>()
-  const togglingLockIds = new Set<string>()
   const activeHumanUsers = users.filter((u) => u.status === 'active')
 
   const setFilter = (next: 'all' | WebWorkspaceStatus): void => {
@@ -96,7 +95,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
             kindHost,
             virtualDesktopConfigured
               ? t('云端虚拟桌面内置图形桌面环境、桌面操控与限时远程接管能力')
-              : t('服务端未配置虚拟桌面镜像（DSMATRIX_VIRTUAL_DESKTOP_IMAGE），当前仅支持创建 Web 工作区'),
+              : t('服务端尚未启用云端虚拟桌面镜像，当前仅支持创建 Web 工作区'),
           ),
         ],
         actions: [
@@ -126,38 +125,88 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     })
   }
 
-  const toggleWorkspaceLock = async (
-    row: WebWorkspaceConsoleRecord,
-    nextLocked: boolean,
-    swEl: HTMLButtonElement,
-    setVisual: (val: boolean) => void,
-  ): Promise<void> => {
-    if (togglingLockIds.has(row.id)) return
-    togglingLockIds.add(row.id)
-    swEl.disabled = true
-    try {
-      await api('PATCH', `/admin/api/workspaces/${encodeURIComponent(row.id)}`, { kindLockedByAdmin: nextLocked })
-      setVisual(nextLocked)
-      toast(nextLocked ? t('已锁定工作区类型') : t('已解除工作区类型锁定'))
-      void ctx.refresh().catch(() => undefined)
-    } catch (err) {
-      toast(errorMessage(err), 'bad')
-    } finally {
-      swEl.disabled = false
-      togglingLockIds.delete(row.id)
-    }
-  }
+  const openWorkspaceSettingsDialog = (row: WebWorkspaceConsoleRecord): void => {
+    const initialKind: 'web' | 'virtual_desktop' = row.workspaceKind === 'virtual_desktop' ? 'virtual_desktop' : 'web'
+    const initialLocked = row.kindLockedByAdmin === true
+    let nextKind: 'web' | 'virtual_desktop' = initialKind
+    let nextLocked = initialLocked
+    const isRunning = row.status === 'running' || row.status === 'starting'
+    const kindHost = h('div')
+    const memberLabel = row.userName || row.userEmail || row.userId
 
-  const switchWorkspaceKind = async (row: WebWorkspaceConsoleRecord, btn: HTMLButtonElement): Promise<void> => {
-    const nextKind: 'web' | 'virtual_desktop' = row.workspaceKind === 'virtual_desktop' ? 'web' : 'virtual_desktop'
-    await busy(btn, async () => {
-      try {
-        await api('PATCH', `/admin/api/workspaces/${encodeURIComponent(row.id)}`, { workspaceKind: nextKind })
-        toast(nextKind === 'virtual_desktop' ? t('已切换为云端虚拟桌面') : t('已切换为 Web 工作区'))
-        await ctx.refresh()
-      } catch (err) {
-        toast(errorMessage(err), 'bad')
+    const drawKind = (restoreFocus = false): void => {
+      kindHost.replaceChildren(segmentedControl(
+        [
+          { id: 'web', label: t('Web 工作区'), disabled: isRunning },
+          { id: 'virtual_desktop', label: t('虚拟桌面'), disabled: isRunning || (!virtualDesktopConfigured && initialKind !== 'virtual_desktop') },
+        ],
+        nextKind,
+        {
+          ariaLabel: t('工作区类型'),
+          onchange: (val) => {
+            nextKind = val === 'virtual_desktop' ? 'virtual_desktop' : 'web'
+            drawKind(true)
+          },
+        },
+      ))
+      if (restoreFocus) {
+        kindHost.querySelector<HTMLButtonElement>('[aria-pressed="true"], [aria-checked="true"]')?.focus()
       }
+    }
+    drawKind(false)
+
+    void openDialog({
+      title: tf('云端工作区设置：{name}', { name: memberLabel }),
+      compact: true,
+      isDirty: () => nextKind !== initialKind || nextLocked !== initialLocked,
+      build: (close) => ({
+        body: [
+          field(
+            t('工作区类型'),
+            kindHost,
+            isRunning
+              ? t('工作区运行中，如需切换类型请先执行休眠')
+              : virtualDesktopConfigured
+                ? t('云端虚拟桌面内置图形桌面环境、桌面操控与限时远程接管能力')
+                : t('服务端尚未启用云端虚拟桌面镜像，当前仅支持 Web 工作区'),
+          ),
+          field(
+            t('类型锁定'),
+            checkboxCard({
+              checked: nextLocked,
+              title: t('锁定工作区类型'),
+              description: t('锁定后该工作区不会随场景包策略自动升档至虚拟桌面或闲置自动切回'),
+              onchange: (checked) => { nextLocked = checked },
+            }),
+          ),
+        ],
+        actions: [
+          button(t('取消'), { onclick: () => close() }),
+          button(t('保存'), {
+            kind: 'primary',
+            onclick: (ev) => {
+              const payload: { workspaceKind?: 'web' | 'virtual_desktop'; kindLockedByAdmin?: boolean } = {}
+              if (!isRunning && nextKind !== initialKind) payload.workspaceKind = nextKind
+              if (nextLocked !== initialLocked) payload.kindLockedByAdmin = nextLocked
+              if (Object.keys(payload).length === 0) {
+                close()
+                return
+              }
+              const btn = ev.currentTarget as HTMLButtonElement
+              void busy(btn, async () => {
+                try {
+                  await api('PATCH', `/admin/api/workspaces/${encodeURIComponent(row.id)}`, payload)
+                  toast(t('云端工作区设置已更新'))
+                  close(true)
+                  await ctx.refresh()
+                } catch (err) {
+                  toast(errorMessage(err), 'bad')
+                }
+              })
+            },
+          }),
+        ],
+      }),
     })
   }
 
@@ -276,30 +325,12 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         className: 'right',
         cell: (row) => {
           const actions: Array<HTMLElement> = []
-          if (canSystem) {
-            const memberLabel = row.userName || row.userEmail || row.userId
-            actions.push(h('div', { class: 'title-line' },
-              h('span', { class: 'cell-sub' }, t('锁定类型')),
-              switchControl({
-                checked: row.kindLockedByAdmin === true,
-                label: tf('锁定 {name} 的工作区类型', { name: memberLabel }),
-                onchange: (checked, ev, setVisual) => {
-                  void toggleWorkspaceLock(row, checked, ev.currentTarget as HTMLButtonElement, setVisual)
-                },
-              })))
-          }
           if (canSystem && row.status !== 'running' && row.status !== 'starting') {
             actions.push(button(t('唤醒'), {
               kind: 'small',
               disabled: !orchestratorConfigured,
               onclick: (ev) => { void wakeWorkspace(row, ev.currentTarget as HTMLButtonElement) },
             }))
-            if (row.workspaceKind === 'virtual_desktop' || virtualDesktopConfigured) {
-              actions.push(button(row.workspaceKind === 'virtual_desktop' ? t('切为 Web') : t('切为虚拟桌面'), {
-                kind: 'small',
-                onclick: (ev) => { void switchWorkspaceKind(row, ev.currentTarget as HTMLButtonElement) },
-              }))
-            }
           }
           if (canSleep && (row.status === 'running' || row.status === 'starting')) {
             actions.push(button(t('休眠'), {
@@ -309,6 +340,10 @@ export async function render(ctx: ConsoleContext): Promise<void> {
             }))
           }
           if (canSystem) {
+            actions.push(button(t('设置'), {
+              kind: 'small',
+              onclick: () => { openWorkspaceSettingsDialog(row) },
+            }))
             actions.push(button(t('删除'), {
               kind: 'small danger-outline',
               onclick: (ev) => { void deleteWorkspace(row, ev.currentTarget as HTMLButtonElement) },
@@ -357,13 +392,14 @@ export async function render(ctx: ConsoleContext): Promise<void> {
 
   const memberPortalUrl = `${basePublicUrl}/app/`
 
-  ctx.render([{ label: t('云端工作区') }], [
+  ctx.render([{ label: t('设备与分发') }], [
     pageHead({
-      title: t('云端工作区'),
+      title: t('设备与分发'),
       actions: canSystem && activeHumanUsers.length > 0
         ? [button(t('创建工作区'), { kind: 'primary', iconName: 'plus', onclick: openProvisionDialog })]
         : [],
     }),
+    deviceNavTabs('workspaces'),
     tierKpis,
     orchestratorConfigured
       ? h('div', { class: 'portal-inline-status' },
@@ -372,10 +408,10 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         copyButton(memberPortalUrl))
       : null,
     !orchestratorConfigured
-      ? callout('warn', t('尚未连接独立容器编排服务（DSMATRIX_ORCHESTRATOR_URL），云端工作区自动唤醒与休眠编排暂不可用'))
+      ? callout('warn', t('服务端尚未连接云端工作区容器编排服务，工作区自动唤醒与休眠编排暂不可用'))
       : null,
     diskQuotaAdvisory
-      ? callout('info', t('当前 Docker 默认 local 存储卷不强制限制磁盘上限，列表中的磁盘配额仅作容量规划参考；如需硬配额限制，请改用 Kubernetes PVC 或配置支持容量参数的 Docker 存储驱动（DSMATRIX_DOCKER_VOLUME_DRIVER / DSMATRIX_DOCKER_VOLUME_SIZE_OPT）'))
+      ? callout('info', t('当前默认本地存储卷不强制限制磁盘上限，列表中的磁盘配额仅作容量规划参考；如需硬配额限制，请改用 Kubernetes 持久卷或配置支持容量配额的存储驱动'))
       : null,
     readOnlyNote,
     panel({ title: t('工作区列表'), body: [h('div', { class: 'toolbar' }, filterBar), wsTable], flush: true }),

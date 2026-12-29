@@ -47,7 +47,7 @@ import {
 } from '@dsmatrix/runtime-reconciler'
 import { buildEffectiveDlpRules, compileDlpEngine } from '@dsmatrix/security-policy/dlp'
 import { startControlBridge } from './control-bridge.ts'
-import { createLeaseMonitor, isTerminalLeaseError, RunnerHttpError } from './lease-guard.ts'
+import { createLeaseMonitor, isTerminalLeaseError, RunnerHttpError, submitCompletionWithRetry, type LeaseMonitorHandle } from './lease-guard.ts'
 import { rebaseDesiredStateServerOrigin } from './server-origin-rebase.ts'
 import { ensureSkillBundlesCached } from './skill-cache.ts'
 
@@ -78,6 +78,7 @@ export interface ExecuteRunOptions {
   spawnSpec?: SpawnSpec
   heartbeatIntervalMs?: number
   killGraceMs?: number
+  leasedAtMono?: number
   fetchImpl?: typeof fetch
   signal?: AbortSignal
 }
@@ -92,6 +93,8 @@ export interface ExecuteRunResult {
   finalReason?: string
   errorSummary?: string
   completion?: RunnerCompleteResponse
+  completionStatus?: 'delivered' | 'pending_confirmation' | 'lease_lost' | 'skipped'
+  completionError?: string
   skillCacheHits: number
   skillCacheFetched: number
 }
@@ -215,7 +218,7 @@ const CHILD_ENV_PASSTHROUGH = [
   ...(process.platform === 'win32' ? ['SystemRoot', 'COMSPEC', 'PATHEXT', 'USERPROFILE'] : []),
 ] as const
 
-function redactErrorSummary(raw: string): string {
+export function redactErrorSummary(raw: string): string {
   const trimmed = raw.trim().slice(0, 2000).replace(URL_SECRET_QUERY_RE, '$1[REDACTED]')
   if (trimmed === '') return ''
   const res = ERROR_REDACTION_ENGINE.scanText(trimmed, { hmacKey: ERROR_REDACTION_HMAC_KEY, actionOverride: 'redact' })
@@ -284,38 +287,78 @@ export async function postRunnerSignedJson<T>(params: {
 
 export async function executeLeasedRun(options: ExecuteRunOptions): Promise<ExecuteRunResult> {
   const { run } = options
+  const leasedAtMono = options.leasedAtMono ?? performance.now()
   const doFetch = options.fetchImpl ?? fetch
   const heartbeatIntervalMs = Math.max(250, options.heartbeatIntervalMs ?? 10_000)
   const killGraceMs = Math.max(200, options.killGraceMs ?? 5_000)
   const baseUrl = options.serverUrl.replace(/\/+$/, '')
+  const leaseMonitorRef: { current?: LeaseMonitorHandle } = {}
 
-  const failEarly = async (finalReason: string, rawMessage: string): Promise<ExecuteRunResult> => {
+  const failEarly = async (
+    finalReason: string,
+    rawMessage: string,
+    opts?: { cancelled?: boolean },
+  ): Promise<ExecuteRunResult> => {
     const redacted = redactErrorSummary(rawMessage)
-    const completion = await postRunnerSignedJson<RunnerCompleteResponse>({
-      serverUrl: baseUrl,
-      pathWithQuery: `${API.runnerRuns}/${encodeURIComponent(run.runId)}/complete`,
-      runnerId: options.runnerId,
-      privateKeyPem: options.privateKeyPem,
-      leaseToken: run.leaseToken,
-      body: {
+    const isCancelled = opts?.cancelled === true || finalReason === 'cancelled'
+    if (leaseMonitorRef.current?.isLost === true) {
+      return {
+        runId: run.runId,
         exitCode: 1,
         exitSignal: null,
         timedOut: false,
-        cancelled: false,
-        finalReason,
+        cancelled: true,
+        finalReason: 'lease_lost',
         errorSummary: redacted,
-      } satisfies RunnerCompleteRequest,
-      fetchImpl: doFetch,
+        completionStatus: 'lease_lost',
+        skillCacheHits: 0,
+        skillCacheFetched: 0,
+      }
+    }
+    const monitor = leaseMonitorRef.current
+    monitor?.stop()
+    const remainingForComplete = monitor !== undefined
+      ? monitor.remainingMs()
+      : Math.max(0, (run.leaseTtlMs ?? 30_000) - (performance.now() - leasedAtMono))
+    const completeSignal = AbortSignal.timeout(
+      Math.min(15_000, Math.max(2_000, Math.floor(remainingForComplete))),
+    )
+    const delivery = await submitCompletionWithRetry({
+      submit: (sig) => postRunnerSignedJson<RunnerCompleteResponse>({
+        serverUrl: baseUrl,
+        pathWithQuery: `${API.runnerRuns}/${encodeURIComponent(run.runId)}/complete`,
+        runnerId: options.runnerId,
+        privateKeyPem: options.privateKeyPem,
+        leaseToken: run.leaseToken,
+        body: {
+          exitCode: 1,
+          exitSignal: null,
+          timedOut: false,
+          cancelled: isCancelled,
+          finalReason,
+          errorSummary: redacted,
+        } satisfies RunnerCompleteRequest,
+        fetchImpl: doFetch,
+        signal: sig,
+      }),
+      getRemainingLeaseMs: () => monitor !== undefined
+        ? monitor.remainingMs()
+        : Math.max(0, (run.leaseTtlMs ?? 30_000) - (performance.now() - leasedAtMono)),
+      isLeaseLost: () => false,
+      maxAttempts: 3,
+      signal: completeSignal,
     })
     return {
       runId: run.runId,
       exitCode: 1,
       exitSignal: null,
       timedOut: false,
-      cancelled: false,
-      finalReason,
+      cancelled: delivery.status === 'lease_lost' || isCancelled,
+      finalReason: delivery.status === 'lease_lost' ? 'lease_lost' : finalReason,
       errorSummary: redacted,
-      completion,
+      ...(delivery.status === 'delivered' ? { completion: delivery.response } : {}),
+      completionStatus: delivery.status,
+      ...(delivery.status !== 'delivered' && delivery.error instanceof Error ? { completionError: delivery.error.message } : {}),
       skillCacheHits: 0,
       skillCacheFetched: 0,
     }
@@ -351,27 +394,6 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
   const pluginPolicyPath = join(runDir, 'plugin-policy.json')
   const pluginPolicyKeyHex = randomBytes(32).toString('hex')
 
-  mkdirSync(dshHome, { recursive: true, mode: 0o700 })
-  mkdirSync(clientHome, { recursive: true, mode: 0o700 })
-  mkdirSync(workDir, { recursive: true, mode: 0o700 })
-  mkdirSync(runTmpDir, { recursive: true, mode: 0o700 })
-  mkdirSync(join(dshHome, 'profiles', 'headless'), { recursive: true, mode: 0o700 })
-  mkdirSync(join(dshHome, 'office-kit', 'outputs'), { recursive: true, mode: 0o700 })
-  writeFileSync(join(dshHome, 'profiles', 'headless', 'cordis.patch.yml'), '[]\n', { mode: 0o600 })
-  writeFileSync(
-    join(dshHome, 'profiles', 'headless', 'package.json'),
-    JSON.stringify({
-      name: 'dsh-profile-headless',
-      dependencies: {},
-      dsh: {
-        profile: {
-          bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-headless'],
-        },
-      },
-    }, null, 2) + '\n',
-    { mode: 0o600 },
-  )
-
   let bridge: Awaited<ReturnType<typeof startControlBridge>> | undefined
   let dshSessionId: string | undefined
   let finalReason: string | undefined
@@ -380,24 +402,151 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
   let exitSignal: string | null = null
   let timedOut = false
   let cancelled = false
+  let leaseLost = false
+  let executionFinished = false
   let skillCacheHits = 0
   let skillCacheFetched = 0
 
-  try {
-    const cacheStats = await ensureSkillBundlesCached({
+  const prepAbort = new AbortController()
+  let activeChildPid: number | undefined
+  let terminating = false
+  let killTimer: ReturnType<typeof setTimeout> | undefined
+
+  const triggerTerminate = (reason: 'timeout' | 'cancel' | 'lease_lost', detail?: string): void => {
+    if (reason === 'lease_lost') {
+      leaseLost = true
+      if (!executionFinished) {
+        cancelled = true
+        finalReason = 'lease_lost'
+        if (detail !== undefined && detail !== '') errorSummary = `lease_lost:${detail}`
+      }
+    } else if (executionFinished) {
+      return
+    } else if (reason === 'timeout') {
+      timedOut = true
+    } else if (reason === 'cancel') {
+      cancelled = true
+    }
+    prepAbort.abort()
+    if (activeChildPid === undefined || terminating) return
+    terminating = true
+    killProcessTree(activeChildPid, 'SIGTERM')
+    killTimer = setTimeout(() => {
+      killProcessTree(activeChildPid, 'SIGKILL')
+    }, killGraceMs)
+    killTimer.unref?.()
+  }
+
+  const isAborted = (sig?: AbortSignal): boolean => sig?.aborted === true
+  const onParentAbort = (): void => {
+    triggerTerminate('cancel')
+  }
+  if (options.signal !== undefined) {
+    if (isAborted(options.signal)) triggerTerminate('cancel')
+    else options.signal.addEventListener('abort', onParentAbort, { once: true })
+  }
+
+  const leaseMonitor = createLeaseMonitor({
+    initialLeaseExpiresAt: run.leaseExpiresAt,
+    ...(run.leaseTtlMs !== undefined ? { initialLeaseTtlMs: run.leaseTtlMs } : {}),
+    leaseAcquiredMono: leasedAtMono,
+    heartbeatIntervalMs,
+    sendHeartbeat: (hbSignal) => postRunnerSignedJson<RunnerHeartbeatResponse>({
       serverUrl: baseUrl,
-      gatewayKey: run.gatewayKey,
-      desiredState,
-      cacheDir: options.cacheDir,
-      runnerAuth: {
-        runnerId: options.runnerId,
-        privateKeyPem: options.privateKeyPem,
-        leaseToken: run.leaseToken,
-      },
+      pathWithQuery: `${API.runnerRuns}/${encodeURIComponent(run.runId)}/heartbeat`,
+      runnerId: options.runnerId,
+      privateKeyPem: options.privateKeyPem,
+      leaseToken: run.leaseToken,
+      body: { ...(dshSessionId !== undefined ? { dshSessionId } : {}) },
       fetchImpl: doFetch,
-    })
+      signal: hbSignal,
+    }),
+    onCancel: () => { triggerTerminate('cancel') },
+    onLeaseLost: (reason) => { triggerTerminate('lease_lost', reason) },
+  })
+  leaseMonitorRef.current = leaseMonitor
+
+  try {
+    mkdirSync(dshHome, { recursive: true, mode: 0o700 })
+    mkdirSync(clientHome, { recursive: true, mode: 0o700 })
+    mkdirSync(workDir, { recursive: true, mode: 0o700 })
+    mkdirSync(runTmpDir, { recursive: true, mode: 0o700 })
+    mkdirSync(join(dshHome, 'profiles', 'headless'), { recursive: true, mode: 0o700 })
+    mkdirSync(join(dshHome, 'office-kit', 'outputs'), { recursive: true, mode: 0o700 })
+    writeFileSync(join(dshHome, 'profiles', 'headless', 'cordis.patch.yml'), '[]\n', { mode: 0o600 })
+    writeFileSync(
+      join(dshHome, 'profiles', 'headless', 'package.json'),
+      JSON.stringify({
+        name: 'dsh-profile-headless',
+        dependencies: {},
+        dsh: {
+          profile: {
+            bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-headless'],
+          },
+        },
+      }, null, 2) + '\n',
+      { mode: 0o600 },
+    )
+
+    const prepSignal = options.signal !== undefined
+      ? AbortSignal.any([prepAbort.signal, options.signal])
+      : prepAbort.signal
+
+    let cacheStats: Awaited<ReturnType<typeof ensureSkillBundlesCached>>
+    try {
+      cacheStats = await ensureSkillBundlesCached({
+        serverUrl: baseUrl,
+        gatewayKey: run.gatewayKey,
+        desiredState,
+        cacheDir: options.cacheDir,
+        runnerAuth: {
+          runnerId: options.runnerId,
+          privateKeyPem: options.privateKeyPem,
+          leaseToken: run.leaseToken,
+        },
+        fetchImpl: doFetch,
+        signal: prepSignal,
+      })
+    } catch (prefetchErr) {
+      if (leaseLost || leaseMonitor.isLost || leaseMonitor.remainingMs() <= 0) {
+        return {
+          runId: run.runId,
+          exitCode: null,
+          exitSignal: null,
+          timedOut: false,
+          cancelled: true,
+          finalReason: 'lease_lost',
+          errorSummary: errorSummary ?? `lease_lost:${leaseMonitor.lostReason ?? 'lease_expired'}`,
+          completionStatus: 'lease_lost',
+          skillCacheHits,
+          skillCacheFetched,
+        }
+      }
+      if (cancelled || options.signal?.aborted === true) {
+        return await failEarly('cancelled', 'execution cancelled during skill prefetch')
+      }
+      throw prefetchErr
+    }
     skillCacheHits = cacheStats.hits
     skillCacheFetched = cacheStats.fetched
+
+    if (leaseLost || leaseMonitor.isLost || leaseMonitor.remainingMs() <= 0) {
+      return {
+        runId: run.runId,
+        exitCode: null,
+        exitSignal: null,
+        timedOut: false,
+        cancelled: true,
+        finalReason: 'lease_lost',
+        errorSummary: errorSummary ?? `lease_lost:${leaseMonitor.lostReason ?? 'lease_expired'}`,
+        completionStatus: 'lease_lost',
+        skillCacheHits,
+        skillCacheFetched,
+      }
+    }
+    if (cancelled || options.signal?.aborted === true) {
+      return await failEarly('cancelled', 'execution cancelled before starting control bridge')
+    }
 
     bridge = await startControlBridge({
       runDir,
@@ -424,7 +573,12 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
       ...(Object.keys(nextCredentials).length > 0 ? { credentials: nextCredentials } : {}),
     }
 
-    const needsRemoteApproval = effectiveState.cua?.mode === 'approval-required'
+    const hasEnterpriseHostPlugin = options.builtinPlugins?.enterpriseHost !== undefined
+      && options.builtinPlugins.enterpriseHost !== ''
+      && existsSync(options.builtinPlugins.enterpriseHost)
+    const needsRemoteApproval = (effectiveState.remoteApproval?.enabled === true
+      || effectiveState.cua?.mode === 'approval-required')
+      && (hasEnterpriseHostPlugin || options.spawnSpec !== undefined)
     const reconcileResult = applyDesiredState(effectiveState, {
       targetProfile: 'headless',
       dshHome,
@@ -436,7 +590,15 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
       skillBlobsDir: cacheStats.dir,
       kbPreloadFiles: run.kbPreloadFiles,
       browserPoolBridgeAvailable: true,
-      ...(needsRemoteApproval ? { remoteApprovalConfig: { enabled: true, runId: run.runId, cuaMode: 'approval-required' } } : {}),
+      ...(needsRemoteApproval
+        ? {
+            remoteApprovalConfig: {
+              enabled: true,
+              runId: run.runId,
+              cuaMode: effectiveState.cua?.mode ?? (effectiveState.cua?.disabled === true ? 'disabled' : 'approval-required'),
+            },
+          }
+        : {}),
       enterpriseHostConfig: {
         telemetry: {
           enabled: true,
@@ -454,6 +616,35 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
     }
 
     writeSignedPluginPolicyFile(pluginPolicyPath, effectiveState, pluginPolicyKeyHex)
+
+    // Verify the lease is still valid right before spawning the child process.
+    const prepElapsedMs = performance.now() - leasedAtMono
+    const shouldVerifyBeforeSpawn = prepElapsedMs >= Math.min(heartbeatIntervalMs / 2, (run.leaseTtlMs ?? 120_000) / 3)
+      || leaseMonitor.remainingMs() <= Math.max(1_500, heartbeatIntervalMs)
+    if (shouldVerifyBeforeSpawn && !leaseLost && !cancelled) {
+      await leaseMonitor.verifyNow()
+    }
+    if (leaseLost || leaseMonitor.isLost || leaseMonitor.remainingMs() <= 0) {
+      await bridge.close()
+      bridge = undefined
+      return {
+        runId: run.runId,
+        exitCode: null,
+        exitSignal: null,
+        timedOut: false,
+        cancelled: true,
+        finalReason: 'lease_lost',
+        errorSummary: errorSummary ?? `lease_lost:${leaseMonitor.lostReason ?? 'lease_expired'}`,
+        completionStatus: 'lease_lost',
+        skillCacheHits,
+        skillCacheFetched,
+      }
+    }
+    if (cancelled || isAborted(options.signal)) {
+      await bridge.close()
+      bridge = undefined
+      return await failEarly('cancelled', 'execution cancelled before spawning child process')
+    }
 
     const permissionMode = run.permissionMode
     const approvalPolicy = needsRemoteApproval ? 'ask' : 'never'
@@ -489,6 +680,7 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
       DSH_PERMISSION_MODE: permissionMode,
       DSH_PRO_CONTROL_BRIDGE_SOCKET: bridge.socketEndpoint,
       DSH_PRO_CONTROL_BRIDGE_TOKEN: bridge.token,
+      DSMATRIX_RUN_ID: run.runId,
       DSH_DESKTOP_PLUGIN_POLICY: pluginPolicyPath,
       DSH_DESKTOP_PLUGIN_POLICY_KEY: pluginPolicyKeyHex,
       ...(options.pluginManagerGuardPath !== undefined && existsSync(options.pluginManagerGuardPath)
@@ -511,58 +703,16 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
     })
-
-    let terminating = false
-    let leaseLost = false
-    let killTimer: ReturnType<typeof setTimeout> | undefined
-    const triggerTerminate = (reason: 'timeout' | 'cancel' | 'lease_lost', detail?: string): void => {
-      if (reason === 'timeout') timedOut = true
-      if (reason === 'cancel') cancelled = true
-      if (reason === 'lease_lost') {
-        leaseLost = true
-        cancelled = true
-        finalReason = 'lease_lost'
-        if (detail !== undefined && detail !== '') errorSummary = `lease_lost:${detail}`
-      }
-      if (terminating) return
-      terminating = true
-      killProcessTree(child.pid, 'SIGTERM')
-      killTimer = setTimeout(() => {
-        killProcessTree(child.pid, 'SIGKILL')
-      }, killGraceMs)
-      killTimer.unref?.()
-    }
+    activeChildPid = child.pid
 
     const timeoutTimer = setTimeout(() => {
       triggerTerminate('timeout')
     }, Math.max(1, run.timeoutSeconds) * 1000)
     timeoutTimer.unref?.()
 
-    const onAbort = (): void => {
-      triggerTerminate('cancel')
+    if (cancelled || leaseLost || isAborted(options.signal)) {
+      triggerTerminate(leaseLost ? 'lease_lost' : 'cancel')
     }
-    if (options.signal !== undefined) {
-      if (options.signal.aborted) triggerTerminate('cancel')
-      else options.signal.addEventListener('abort', onAbort, { once: true })
-    }
-
-    const leaseMonitor = createLeaseMonitor({
-      initialLeaseExpiresAt: run.leaseExpiresAt,
-      ...(run.leaseTtlMs !== undefined ? { initialLeaseTtlMs: run.leaseTtlMs } : {}),
-      heartbeatIntervalMs,
-      sendHeartbeat: (hbSignal) => postRunnerSignedJson<RunnerHeartbeatResponse>({
-        serverUrl: baseUrl,
-        pathWithQuery: `${API.runnerRuns}/${encodeURIComponent(run.runId)}/heartbeat`,
-        runnerId: options.runnerId,
-        privateKeyPem: options.privateKeyPem,
-        leaseToken: run.leaseToken,
-        body: { ...(dshSessionId !== undefined ? { dshSessionId } : {}) },
-        fetchImpl: doFetch,
-        signal: hbSignal,
-      }),
-      onCancel: () => { triggerTerminate('cancel') },
-      onLeaseLost: (reason) => { triggerTerminate('lease_lost', reason) },
-    })
 
     let stdoutBuffer = ''
     let droppingOversizedLine = false
@@ -646,40 +796,63 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
     }
 
     clearTimeout(timeoutTimer)
-    leaseMonitor.stop()
+    executionFinished = true
+    activeChildPid = undefined
     if (killTimer !== undefined) clearTimeout(killTimer)
-    if (options.signal !== undefined) options.signal.removeEventListener('abort', onAbort)
+    if (options.signal !== undefined) options.signal.removeEventListener('abort', onParentAbort)
 
     const bridgeReplyText = bridge.getFinalAssistantReplyText()
     const assistantReplyText = stdoutFinalReplyText ?? bridgeReplyText
     await bridge.close()
     bridge = undefined
 
+    const activeMonitor = leaseMonitor
+    const leaseAlreadyLost = leaseLost || (activeMonitor?.isLost ?? false)
+    // Stop background heartbeats before /complete retries so a dropped 200 response never causes a heartbeat 409 to abort idempotent replay.
+    activeMonitor?.stop()
     let completion: RunnerCompleteResponse | undefined
-    if (!leaseLost) {
-      try {
-        completion = await postRunnerSignedJson<RunnerCompleteResponse>({
+    let completionStatus: ExecuteRunResult['completionStatus'] = leaseAlreadyLost ? 'lease_lost' : 'skipped'
+    let completionError: string | undefined
+    if (!leaseAlreadyLost) {
+      const completeBody: RunnerCompleteRequest = {
+        ...(dshSessionId !== undefined ? { dshSessionId } : {}),
+        exitCode,
+        exitSignal,
+        timedOut,
+        cancelled,
+        ...(finalReason !== undefined ? { finalReason } : {}),
+        ...(errorSummary !== undefined ? { errorSummary } : {}),
+        ...(assistantReplyText !== undefined ? { assistantReplyText } : {}),
+      }
+      const completeSignal = AbortSignal.timeout(
+        Math.min(15_000, Math.max(2_000, Math.floor(activeMonitor?.remainingMs() ?? 5_000))),
+      )
+      const delivery = await submitCompletionWithRetry({
+        submit: (sig) => postRunnerSignedJson<RunnerCompleteResponse>({
           serverUrl: baseUrl,
           pathWithQuery: `${API.runnerRuns}/${encodeURIComponent(run.runId)}/complete`,
           runnerId: options.runnerId,
           privateKeyPem: options.privateKeyPem,
           leaseToken: run.leaseToken,
-          body: {
-            ...(dshSessionId !== undefined ? { dshSessionId } : {}),
-            exitCode,
-            exitSignal,
-            timedOut,
-            cancelled,
-            ...(finalReason !== undefined ? { finalReason } : {}),
-            ...(errorSummary !== undefined ? { errorSummary } : {}),
-            ...(assistantReplyText !== undefined ? { assistantReplyText } : {}),
-          } satisfies RunnerCompleteRequest,
+          body: completeBody,
           fetchImpl: doFetch,
-        })
-      } catch (completeErr) {
-        if (!isTerminalLeaseError(completeErr)) throw completeErr
-        finalReason = 'lease_lost'
-        cancelled = true
+          signal: sig,
+        }),
+        getRemainingLeaseMs: () => activeMonitor?.remainingMs() ?? 0,
+        isLeaseLost: () => false,
+        signal: completeSignal,
+      })
+      completionStatus = delivery.status
+      if (delivery.status === 'delivered') {
+        completion = delivery.response
+      } else if (delivery.status === 'lease_lost') {
+        if (isTerminalLeaseError(delivery.error)) {
+          finalReason = 'lease_lost'
+          cancelled = true
+        }
+        completionError = delivery.error instanceof Error ? delivery.error.message : String(delivery.error)
+      } else {
+        completionError = delivery.error instanceof Error ? delivery.error.message : String(delivery.error)
       }
     }
 
@@ -693,10 +866,39 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
       ...(finalReason !== undefined ? { finalReason } : {}),
       ...(errorSummary !== undefined ? { errorSummary } : {}),
       ...(completion !== undefined ? { completion } : {}),
+      completionStatus,
+      ...(completionError !== undefined ? { completionError } : {}),
       skillCacheHits,
       skillCacheFetched,
     }
+  } catch (prepErr) {
+    if (bridge !== undefined) {
+      await bridge.close().catch(() => undefined)
+      bridge = undefined
+    }
+    if (leaseLost || leaseMonitor.isLost || leaseMonitor.remainingMs() <= 0) {
+      return {
+        runId: run.runId,
+        ...(dshSessionId !== undefined ? { dshSessionId } : {}),
+        exitCode: null,
+        exitSignal: null,
+        timedOut: false,
+        cancelled: true,
+        finalReason: 'lease_lost',
+        errorSummary: errorSummary ?? `lease_lost:${leaseMonitor.lostReason ?? 'lease_expired'}`,
+        completionStatus: 'lease_lost',
+        skillCacheHits,
+        skillCacheFetched,
+      }
+    }
+    if (cancelled || isAborted(options.signal)) {
+      return await failEarly('cancelled', 'execution cancelled during run preparation', { cancelled: true })
+    }
+    const message = prepErr instanceof Error ? prepErr.message : String(prepErr)
+    return await failEarly('runner_prepare_failed', message)
   } finally {
+    leaseMonitor?.stop()
+    if (options.signal !== undefined) options.signal.removeEventListener('abort', onParentAbort)
     if (bridge !== undefined) await bridge.close().catch(() => undefined)
     cleanupRunDirectory(runDir)
   }

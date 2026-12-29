@@ -73,6 +73,9 @@ export interface EnterpriseHostSessionRunnerConfig {
   enabled?: boolean
   bridgeSocket?: string
   bridgeToken?: string
+  dshHome?: string
+  workDir?: string
+  allowedArtifactRoots?: string[]
 }
 
 export interface EnterpriseHostWorkingDirectoryMigrationConfig {
@@ -91,6 +94,7 @@ export interface EnterpriseHostWorkspaceEscalationConfig {
   currentRunId?: string
   bridgeSocket?: string
   bridgeToken?: string
+  ackDrainMs?: number
 }
 
 export interface EnterpriseHostGuiActivityConfig {
@@ -325,11 +329,14 @@ export interface WebUpgradeListener {
 export interface SessionLike {
   id: string
   readonly seq?: number
+  readonly parentSessionId?: string
   header?: {
     id?: string
     version?: number
     cwd?: string
     origin?: 'subagent' | 'side' | 'rewind' | string
+    parentSessionId?: string
+    parentId?: string
   }
   append?(type: string, data: unknown): unknown
 }

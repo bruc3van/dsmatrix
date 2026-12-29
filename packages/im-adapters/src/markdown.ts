@@ -4,7 +4,7 @@
  * @module @dsmatrix/im-adapters/markdown
  */
 
-import type { ApprovalActionName, SemanticOutboundEnvelope } from './types.ts'
+import { assertNever, type ApprovalActionName, type SemanticOutboundEnvelope } from './types.ts'
 
 export function stripRichMarkdown(markdown: string): string {
   return markdown
@@ -98,6 +98,7 @@ export function formatApprovalShortCodeHints(shortCode: string, allowedActions: 
       case 'answer': hints.push(`/answer ${shortCode} <回复>`); break
       case 'resume': hints.push(`/resume ${shortCode}`); break
       case 'cancel': hints.push(`/cancel ${shortCode}`); break
+      default: return assertNever(action)
     }
   }
   return hints.join(' | ')
@@ -127,6 +128,12 @@ export function renderEnvelopeAsMarkdown(envelope: SemanticOutboundEnvelope): st
       if (envelope.actionUrl !== undefined && envelope.actionUrl !== '') lines.push(envelope.actionUrl)
       return lines.join('\n\n')
     }
+    case 'attachment':
+      return envelope.caption !== undefined && envelope.caption !== ''
+        ? `${envelope.caption}\n📎 ${envelope.fileName}`
+        : `📎 ${envelope.fileName}`
+    default:
+      return assertNever(envelope)
   }
 }
 

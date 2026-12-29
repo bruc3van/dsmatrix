@@ -56,7 +56,7 @@ export function apply(ctx: HostContextLike | undefined, config: EnterpriseHostPl
       cleanups.push(() => wdMigrationHandle.cleanup())
     }
     if (config?.browserPool !== undefined) {
-      const browserPoolHandle = attachBrowserPoolToolsModule(ctx, config.browserPool)
+      const browserPoolHandle = attachBrowserPoolToolsModule(ctx, config.browserPool, activeRunsBySession)
       cleanups.push(() => browserPoolHandle.cleanup())
     }
     if (config?.workspaceEscalation !== undefined) {

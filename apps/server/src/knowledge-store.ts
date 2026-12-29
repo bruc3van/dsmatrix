@@ -11,7 +11,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { extname, join, resolve, sep } from 'node:path'
 import type { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
-import { KB_RUN_TOKEN_PREFIX, KB_SLUG, KB_SPACE_TYPES, normalizeFolderPrefix as normalizeProtocolFolderPrefix, type KbSpaceType, type KnowledgeLibraryEntry, type KnowledgeLibraryRef, type KnowledgeManifestEntry, type KnowledgeManifestResponse, type KnowledgeSearchHit, type KnowledgeSearchResponse, type KnowledgeSpaceChangesResponse, type KnowledgeSpaceSummary, type KnowledgeSubmissionItem, type ManagedKnowledgeSpace } from '@dsmatrix/protocol'
+import { KB_RUN_TOKEN_PREFIX, KB_SLUG, KB_SPACE_TYPES, normalizeFolderPrefix as normalizeProtocolFolderPrefix, normalizeKnowledgeLibrary, type KbSpaceType, type KnowledgeLibraryEntry, type KnowledgeLibraryRef, type KnowledgeManifestEntry, type KnowledgeManifestResponse, type KnowledgeSearchHit, type KnowledgeSearchResponse, type KnowledgeSpaceChangesResponse, type KnowledgeSpaceSummary, type KnowledgeSubmissionItem, type ManagedKnowledgeSpace } from '@dsmatrix/protocol'
 import type { ServerConfig } from './config.ts'
 import { newId, randomToken, sha256, type Sealer } from './crypto.ts'
 import { deleteKbDocumentSearch, searchKbDocuments, upsertKbDocumentSearch, type Db, type Param } from './db.ts'
@@ -61,6 +61,39 @@ export function permRank(permission: KbAccessPermission): number {
   if (permission === 'manage') return 3
   if (permission === 'maintain') return 2
   return 1
+}
+
+export function collectDepartmentSubtreeIds(
+  departments: ReadonlyArray<{ id: string; parent_id: string | null }>,
+  rootDeptId: string | null,
+): Set<string> {
+  const allowed = new Set<string>()
+  if (rootDeptId === null || rootDeptId === '') return allowed
+  const childrenByParent = new Map<string, string[]>()
+  for (const dep of departments) {
+    if (dep.parent_id === null) continue
+    let list = childrenByParent.get(dep.parent_id)
+    if (list === undefined) {
+      list = []
+      childrenByParent.set(dep.parent_id, list)
+    }
+    list.push(dep.id)
+  }
+  allowed.add(rootDeptId)
+  const stack: string[] = [rootDeptId]
+  while (stack.length > 0) {
+    const cur = stack.pop()
+    if (cur === undefined) continue
+    const children = childrenByParent.get(cur)
+    if (children === undefined) continue
+    for (const childId of children) {
+      if (!allowed.has(childId)) {
+        allowed.add(childId)
+        stack.push(childId)
+      }
+    }
+  }
+  return allowed
 }
 
 export interface KbStorageVolumeInfo {
@@ -825,31 +858,47 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     return quotaInfo()
   }
 
-  async function assertNoPathCollision(tx: Db, spaceId: string, relPathLower: string, excludeDocId?: string): Promise<void> {
+  async function assertNoPathCollision(tx: Db, spaceId: string, relPathLower: string, excludeDocIds?: string | ReadonlySet<string>): Promise<void> {
+    const excludeList = excludeDocIds === undefined
+      ? []
+      : typeof excludeDocIds === 'string'
+        ? [excludeDocIds]
+        : [...excludeDocIds]
     const parents = parentPrefixes(relPathLower)
     if (parents.length > 0) {
-      const placeholders = parents.map((_, i) => '$' + String(i + 3)).join(', ')
-      const sql = excludeDocId === undefined
-        ? `SELECT rel_path FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL AND rel_path_lower IN (${placeholders}) LIMIT 1`
-        : `SELECT rel_path FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL AND id <> $${String(parents.length + 3)} AND rel_path_lower IN (${placeholders}) LIMIT 1`
-      const params = excludeDocId === undefined ? [tenantId, spaceId, ...parents] : [tenantId, spaceId, ...parents, excludeDocId]
+      const parentPlaceholders = parents.map((_, i) => '$' + String(i + 3)).join(', ')
+      let sql = `SELECT rel_path FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL AND rel_path_lower IN (${parentPlaceholders})`
+      const params: Param[] = [tenantId, spaceId, ...parents]
+      if (excludeList.length > 0) {
+        const excludePlaceholders = excludeList.map((_, i) => '$' + String(params.length + i + 1)).join(', ')
+        sql += ` AND id NOT IN (${excludePlaceholders})`
+        params.push(...excludeList)
+      }
+      sql += ' LIMIT 1'
       const conflict = await tx.get<{ rel_path: string }>(sql, params)
       if (conflict !== undefined) {
         throw new HttpError(409, 'kb_path_conflict', `path collides with existing file "${conflict.rel_path}"`)
       }
     }
     const pattern = relPathLower.replace(/[!%_]/g, '!$&') + '/%'
-    const childConflict = excludeDocId === undefined
-      ? await tx.get<{ rel_path: string }>(
-        "SELECT rel_path FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL AND rel_path_lower LIKE $3 ESCAPE '!' LIMIT 1",
-        [tenantId, spaceId, pattern],
-      )
-      : await tx.get<{ rel_path: string }>(
-        "SELECT rel_path FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL AND id <> $4 AND rel_path_lower LIKE $3 ESCAPE '!' LIMIT 1",
-        [tenantId, spaceId, pattern, excludeDocId],
-      )
+    let childSql = "SELECT rel_path FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL AND rel_path_lower LIKE $3 ESCAPE '!'"
+    const childParams: Param[] = [tenantId, spaceId, pattern]
+    if (excludeList.length > 0) {
+      const excludePlaceholders = excludeList.map((_, i) => '$' + String(childParams.length + i + 1)).join(', ')
+      childSql += ` AND id NOT IN (${excludePlaceholders})`
+      childParams.push(...excludeList)
+    }
+    childSql += ' LIMIT 1'
+    const childConflict = await tx.get<{ rel_path: string }>(childSql, childParams)
     if (childConflict !== undefined) {
       throw new HttpError(409, 'kb_path_conflict', `path collides with existing directory prefix of "${childConflict.rel_path}"`)
+    }
+    const folderConflict = await tx.get<{ path: string }>(
+      "SELECT path FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL AND (path_lower = $3 OR path_lower LIKE $4 ESCAPE '!') LIMIT 1",
+      [tenantId, spaceId, relPathLower, pattern],
+    )
+    if (folderConflict !== undefined) {
+      throw new HttpError(409, 'kb_path_conflict', `path collides with existing folder "${folderConflict.path}"`)
     }
   }
 
@@ -1843,24 +1892,12 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
   }
 
   async function collectDeptSubtree(conn: Db, rootDeptId: string | null): Promise<Set<string>> {
-    const allowed = new Set<string>()
-    if (rootDeptId === null) return allowed
+    if (rootDeptId === null) return new Set<string>()
     const allDepts = await conn.all<{ id: string; parent_id: string | null }>(
       'SELECT id, parent_id FROM departments WHERE tenant_id = $1',
       [tenantId],
     )
-    allowed.add(rootDeptId)
-    const stack = [rootDeptId]
-    while (stack.length > 0) {
-      const cur = stack.pop()
-      for (const dep of allDepts) {
-        if (dep.parent_id === cur && !allowed.has(dep.id)) {
-          allowed.add(dep.id)
-          stack.push(dep.id)
-        }
-      }
-    }
-    return allowed
+    return collectDepartmentSubtreeIds(allDepts, rootDeptId)
   }
 
   async function createSpace(
@@ -2819,8 +2856,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       await lockSpace(tx, tenantId, spaceId)
       await assertSpaceActiveForWrite(tx, spaceId)
       await assertFolderAncestorsNoFileCollision(tx, spaceId, clean)
-      const already = await tx.get<{ id: string }>(
-        'SELECT id FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND path_lower = $3 AND deleted_at IS NULL',
+      const already = await tx.get<{ id: string; path: string }>(
+        'SELECT id, path FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND path_lower = $3 AND deleted_at IS NULL',
         [tenantId, spaceId, clean.toLowerCase()],
       )
       const nextRev = already === undefined ? await nextSpaceRevision(tx, spaceId) : undefined
@@ -2829,7 +2866,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         await recomputeSpaceManifest(tx, spaceId, now, nextRev)
         await store.bumpConfigAndKbRevision(tx)
       }
-      return { path: clean, created: already === undefined }
+      return { path: already?.path ?? clean, created: already === undefined }
     }, { isolation: 'read_committed' })
     store.invalidateCache()
     return result
@@ -2857,7 +2894,10 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
           [tenantId, spaceId],
         ),
       ])
-      const matchedDocs = docs.filter(doc => matchPathPrefix(doc.rel_path_lower, cleanLower))
+      if (docs.some(doc => doc.rel_path_lower === cleanLower)) {
+        throw new HttpError(404, 'kb_folder_not_found', 'folder not found')
+      }
+      const matchedDocs = docs.filter(doc => doc.rel_path_lower.startsWith(cleanLower + '/'))
       const matchedFolders = folders.filter(folder => matchPathPrefix(folder.path_lower, cleanLower))
       if (matchedDocs.length === 0 && matchedFolders.length === 0) {
         throw new HttpError(404, 'kb_folder_not_found', 'folder not found')
@@ -2900,17 +2940,36 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     return result
   }
 
-  async function renameFolder(spaceId: string, fromRaw: string, toRaw: string, actorId: string): Promise<{ fromPrefix: string; toPrefix: string; movedDocuments: number; updatedRules: number; updatedProfiles: number }> {
+  async function renameFolder(
+    spaceId: string,
+    fromRaw: string,
+    toRaw: string,
+    actorId: string,
+    options?: { targetSpaceId?: string; allowCrossSpaceProfileRewrite?: boolean },
+  ): Promise<{ fromPrefix: string; toPrefix: string; targetSpaceId: string; movedDocuments: number; updatedRules: number; updatedProfiles: number; updatedProfileIds: string[] }> {
     const fromPrefix = normalizeFolderPrefix(fromRaw)
     const toPrefix = normalizeFolderPrefix(toRaw)
-    if (fromPrefix === '' || toPrefix === '' || fromPrefix.toLowerCase() === toPrefix.toLowerCase()) throw new HttpError(400, 'invalid_kb_folder_rename', 'fromPrefix and toPrefix must be different non-empty prefixes')
-    if (matchPathPrefix(toPrefix.toLowerCase(), fromPrefix.toLowerCase())) {
+    const destSpaceId = options?.targetSpaceId !== undefined && options.targetSpaceId.trim() !== ''
+      ? options.targetSpaceId.trim()
+      : spaceId
+    const crossSpace = destSpaceId !== spaceId
+    if (fromPrefix === '' || toPrefix === '') {
+      throw new HttpError(400, 'invalid_kb_folder_rename', 'fromPrefix and toPrefix must be non-empty prefixes')
+    }
+    if (!crossSpace && fromPrefix.toLowerCase() === toPrefix.toLowerCase()) {
+      throw new HttpError(400, 'invalid_kb_folder_rename', 'fromPrefix and toPrefix must be different non-empty prefixes')
+    }
+    if (!crossSpace && matchPathPrefix(toPrefix.toLowerCase(), fromPrefix.toLowerCase())) {
       throw new HttpError(400, 'invalid_kb_folder_rename', 'cannot move a folder into itself')
     }
     const now = Date.now()
     const result = await db.transaction(async (tx) => {
-      await lockSpace(tx, tenantId, spaceId)
+      const lockIds = crossSpace ? [spaceId, destSpaceId].sort() : [spaceId]
+      for (const sid of lockIds) {
+        await lockSpace(tx, tenantId, sid)
+      }
       await assertSpaceActiveForWrite(tx, spaceId)
+      const destSpace = crossSpace ? await assertSpaceActiveForWrite(tx, destSpaceId) : undefined
       const [docs, folders] = await Promise.all([
         tx.all<KbDocumentRow>(
           'SELECT * FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
@@ -2921,25 +2980,72 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
           [tenantId, spaceId],
         ),
       ])
-      const sourceDocs = docs.filter(doc => matchPathPrefix(doc.rel_path_lower, fromPrefix.toLowerCase()))
-      const sourceFolders = folders.filter(folder => matchPathPrefix(folder.path_lower, fromPrefix.toLowerCase()))
+      const fromLower = fromPrefix.toLowerCase()
+      if (docs.some(doc => doc.rel_path_lower === fromLower)) {
+        throw new HttpError(404, 'kb_folder_not_found', 'source folder not found')
+      }
+      const sourceDocs = docs
+        .filter(doc => doc.rel_path_lower.startsWith(fromLower + '/'))
+        .sort((a, b) => a.rel_path_lower.length - b.rel_path_lower.length || a.rel_path_lower.localeCompare(b.rel_path_lower))
+      const sourceFolders = folders.filter(folder => matchPathPrefix(folder.path_lower, fromLower))
       if (sourceDocs.length === 0 && sourceFolders.length === 0) throw new HttpError(404, 'kb_folder_not_found', 'source folder not found')
-      const destinationLower = toPrefix.toLowerCase()
       const sourceDocIdSet = new Set(sourceDocs.map(doc => doc.id))
-      await assertFolderAncestorsNoFileCollision(tx, spaceId, toPrefix, sourceDocIdSet)
-      if (docs.some(doc => !sourceDocs.includes(doc) && (doc.rel_path_lower === destinationLower || doc.rel_path_lower.startsWith(destinationLower + '/')))) {
-        throw new HttpError(409, 'kb_path_conflict', 'destination folder conflicts with existing documents')
+      const destinationLower = toPrefix.toLowerCase()
+      if (crossSpace) {
+        const [destDocs, destFolders] = await Promise.all([
+          tx.all<KbDocumentRow>(
+            'SELECT * FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
+            [tenantId, destSpaceId],
+          ),
+          tx.all<KbFolderRow>(
+            'SELECT * FROM kb_folders WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
+            [tenantId, destSpaceId],
+          ),
+        ])
+        if (destDocs.length + sourceDocs.length > MAX_DOCUMENTS_PER_SPACE) {
+          throw new HttpError(400, 'kb_space_doc_limit', `knowledge space reached maximum document limit (${String(MAX_DOCUMENTS_PER_SPACE)})`)
+        }
+        if (destSpace !== undefined && destSpace.quota_bytes !== null && destSpace.quota_bytes !== undefined) {
+          const destUsedBytes = destDocs.reduce((sum, doc) => sum + Number(doc.size_bytes), 0)
+          const movingBytes = sourceDocs.reduce((sum, doc) => sum + Number(doc.size_bytes), 0)
+          if (destUsedBytes + movingBytes > Number(destSpace.quota_bytes)) {
+            throw new HttpError(413, 'kb_space_quota_exceeded', 'knowledge space storage quota exceeded')
+          }
+        }
+        await assertFolderAncestorsNoFileCollision(tx, destSpaceId, toPrefix)
+        if (destDocs.some(doc => doc.rel_path_lower === destinationLower || doc.rel_path_lower.startsWith(destinationLower + '/'))) {
+          throw new HttpError(409, 'kb_path_conflict', 'destination folder conflicts with existing documents')
+        }
+        if (destFolders.some(folder => folder.path_lower === destinationLower || folder.path_lower.startsWith(destinationLower + '/'))) {
+          throw new HttpError(409, 'kb_path_conflict', 'destination folder already exists')
+        }
+      } else {
+        await assertFolderAncestorsNoFileCollision(tx, spaceId, toPrefix, sourceDocIdSet)
+        if (docs.some(doc => !sourceDocs.includes(doc) && (doc.rel_path_lower === destinationLower || doc.rel_path_lower.startsWith(destinationLower + '/')))) {
+          throw new HttpError(409, 'kb_path_conflict', 'destination folder conflicts with existing documents')
+        }
+        if (folders.some(folder => !sourceFolders.includes(folder) && (folder.path_lower === destinationLower || folder.path_lower.startsWith(destinationLower + '/')))) {
+          throw new HttpError(409, 'kb_path_conflict', 'destination folder already exists')
+        }
       }
-      if (folders.some(folder => !sourceFolders.includes(folder) && (folder.path_lower === destinationLower || folder.path_lower.startsWith(destinationLower + '/')))) {
-        throw new HttpError(409, 'kb_path_conflict', 'destination folder already exists')
-      }
-      const nextRev = await nextSpaceRevision(tx, spaceId)
+      const sourceNextRev = await nextSpaceRevision(tx, spaceId)
+      const destNextRev = crossSpace ? await nextSpaceRevision(tx, destSpaceId) : sourceNextRev
       const renamePath = (path: string): string => path.slice(fromPrefix.length) === '' ? toPrefix : toPrefix + path.slice(fromPrefix.length)
+      // Soft-delete source folders before moving documents so same-space upward moves do not collide with old folder rows.
+      for (const folder of sourceFolders) {
+        await tx.run(
+          'UPDATE kb_folders SET deleted_at = $1, change_revision = $2, updated_at = $1 WHERE tenant_id = $3 AND id = $4',
+          [now, sourceNextRev, tenantId, folder.id],
+        )
+      }
       for (const doc of sourceDocs) {
         const nextPath = normalizeRelPath(renamePath(doc.rel_path)).relPath
         const nextLower = nextPath.toLowerCase()
-        await assertNoPathCollision(tx, spaceId, nextLower, doc.id)
-        await tx.run('UPDATE kb_documents SET rel_path = $1, rel_path_lower = $2, updated_at = $3, change_revision = $4 WHERE tenant_id = $5 AND id = $6', [nextPath, nextLower, now, nextRev, tenantId, doc.id])
+        await assertNoPathCollision(tx, destSpaceId, nextLower, crossSpace ? undefined : sourceDocIdSet)
+        await tx.run(
+          'UPDATE kb_documents SET space_id = $1, rel_path = $2, rel_path_lower = $3, updated_at = $4, change_revision = $5 WHERE tenant_id = $6 AND id = $7',
+          [destSpaceId, nextPath, nextLower, now, destNextRev, tenantId, doc.id],
+        )
         const prevSearch = await tx.get<{ body_text: string; indexed_sha256: string }>(
           'SELECT body_text, indexed_sha256 FROM kb_document_search WHERE tenant_id = $1 AND document_id = $2',
           [tenantId, doc.id],
@@ -2947,7 +3053,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         await upsertKbDocumentSearch(tx, {
           tenantId,
           documentId: doc.id,
-          spaceId,
+          spaceId: destSpaceId,
           relPath: nextPath,
           title: doc.title,
           tagsText: parseTags(doc.tags).join(' '),
@@ -2957,74 +3063,126 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
           updatedAt: now,
         })
       }
-      for (const folder of sourceFolders) {
-        await tx.run(
-          'UPDATE kb_folders SET deleted_at = $1, change_revision = $2, updated_at = $1 WHERE tenant_id = $3 AND id = $4',
-          [now, nextRev, tenantId, folder.id],
-        )
-      }
       if (sourceFolders.length > 0) {
         for (const folder of sourceFolders) {
-          await ensureFoldersInTx(tx, spaceId, renamePath(folder.path), actorId, now, nextRev)
+          await ensureFoldersInTx(tx, destSpaceId, renamePath(folder.path), actorId, now, destNextRev)
         }
       } else {
-        await ensureFoldersInTx(tx, spaceId, toPrefix, actorId, now, nextRev)
+        await ensureFoldersInTx(tx, destSpaceId, toPrefix, actorId, now, destNextRev)
       }
       const permissions = await tx.all<KbPermissionRow>('SELECT * FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2', [tenantId, spaceId])
-      const movedRules = permissions.filter(rule => matchPathPrefix(rule.path_prefix_lower ?? '', fromPrefix.toLowerCase()))
-      const untouchedRules = permissions.filter(rule => !movedRules.includes(rule))
-      const merged = new Map<string, { row: KbPermissionRow; pathPrefix: string }>()
-      for (const rule of [...untouchedRules, ...movedRules]) {
-        const pathPrefix = movedRules.includes(rule)
-          ? (rule.path_prefix_lower === fromPrefix.toLowerCase() ? toPrefix : toPrefix + rule.path_prefix.slice(fromPrefix.length))
-          : (rule.path_prefix ?? '')
-        const key = pathPrefix.toLowerCase() + ':' + rule.target_type + ':' + rule.target_id
-        const existing = merged.get(key)
-        if (existing === undefined || permRank(rule.permission) > permRank(existing.row.permission)) merged.set(key, { row: rule, pathPrefix })
-      }
-      const keptIds = new Set([...merged.values()].map(item => item.row.id))
-      for (const rule of permissions) {
-        if (!keptIds.has(rule.id)) {
+      const movedRules = permissions.filter(rule => matchPathPrefix(rule.path_prefix_lower ?? '', fromLower))
+      if (crossSpace) {
+        for (const rule of movedRules) {
           await tx.run('DELETE FROM kb_permissions WHERE tenant_id = $1 AND id = $2', [tenantId, rule.id])
         }
-      }
-      for (const item of merged.values()) {
-        await tx.run(
-          'UPDATE kb_permissions SET permission = $1, path_prefix = $2, path_prefix_lower = $3 WHERE tenant_id = $4 AND id = $5',
-          [item.row.permission, item.pathPrefix, item.pathPrefix.toLowerCase(), tenantId, item.row.id],
+      } else {
+        const untouchedRules = permissions.filter(rule => !movedRules.includes(rule))
+        const merged = new Map<string, { row: KbPermissionRow; pathPrefix: string }>()
+        for (const rule of [...untouchedRules, ...movedRules]) {
+          const pathPrefix = movedRules.includes(rule)
+            ? (rule.path_prefix_lower === fromLower ? toPrefix : toPrefix + rule.path_prefix.slice(fromPrefix.length))
+            : (rule.path_prefix ?? '')
+          const key = pathPrefix.toLowerCase() + ':' + rule.target_type + ':' + rule.target_id
+          const existing = merged.get(key)
+          if (existing === undefined || permRank(rule.permission) > permRank(existing.row.permission)) merged.set(key, { row: rule, pathPrefix })
+        }
+        const keptIds = new Set([...merged.values()].map(item => item.row.id))
+        for (const rule of permissions) {
+          if (!keptIds.has(rule.id)) {
+            await tx.run('DELETE FROM kb_permissions WHERE tenant_id = $1 AND id = $2', [tenantId, rule.id])
+          }
+        }
+        const orderedMerged = [...merged.values()].sort(
+          (a, b) => (a.row.path_prefix_lower ?? '').length - (b.row.path_prefix_lower ?? '').length
+            || (a.row.path_prefix_lower ?? '').localeCompare(b.row.path_prefix_lower ?? ''),
         )
+        for (const item of orderedMerged) {
+          const nextLower = item.pathPrefix.toLowerCase()
+          if (item.row.path_prefix === item.pathPrefix && item.row.path_prefix_lower === nextLower) continue
+          await tx.run(
+            'UPDATE kb_permissions SET permission = $1, path_prefix = $2, path_prefix_lower = $3 WHERE tenant_id = $4 AND id = $5',
+            [item.row.permission, item.pathPrefix, nextLower, tenantId, item.row.id],
+          )
+        }
       }
       const profiles = await tx.all<{ id: string; current_version: number; spec: string }>(
         `SELECT p.id, p.current_version, v.spec FROM profiles p
          JOIN profile_versions v ON v.tenant_id = p.tenant_id AND v.profile_id = p.id AND v.version = p.current_version
          WHERE p.tenant_id = $1 AND p.archived_at IS NULL`, [tenantId],
       )
-      let updatedProfiles = 0
+      const updatedProfileIds: string[] = []
+      const destIsProject = destSpace !== undefined && rowSpaceType(destSpace) === 'project'
+      const allowCrossSpaceProfileRewrite = options?.allowCrossSpaceProfileRewrite !== false
       for (const profile of profiles.sort((a, b) => a.id.localeCompare(b.id))) {
         let spec: Record<string, unknown>
         try { spec = JSON.parse(profile.spec) as Record<string, unknown> } catch { continue }
         const entries = spec['knowledgeLibrary']
         if (!Array.isArray(entries)) continue
         let changed = false
-        const nextEntries = entries.map((entry) => {
-          if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return entry
+        const mappedEntries: KnowledgeLibraryEntry[] = []
+        for (const entry of entries) {
+          if (typeof entry === 'string') {
+            mappedEntries.push(entry)
+            continue
+          }
+          if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
           const ref = entry as Record<string, unknown>
-          if (ref['spaceId'] !== spaceId || typeof ref['pathPrefix'] !== 'string') return entry
-          const prefix = normalizeFolderPrefix(ref['pathPrefix'])
-          if (!matchPathPrefix(prefix.toLowerCase(), fromPrefix.toLowerCase())) return entry
+          const entrySpaceId = typeof ref['spaceId'] === 'string' ? ref['spaceId'] : ''
+          const rawPrefix = typeof ref['pathPrefix'] === 'string' ? ref['pathPrefix'] : ''
+          if (entrySpaceId === '') continue
+          if (entrySpaceId !== spaceId || typeof ref['pathPrefix'] !== 'string') {
+            mappedEntries.push(rawPrefix === '' ? entrySpaceId : { spaceId: entrySpaceId, pathPrefix: rawPrefix })
+            continue
+          }
+          const prefix = normalizeFolderPrefix(rawPrefix)
+          if (!matchPathPrefix(prefix.toLowerCase(), fromLower)) {
+            mappedEntries.push(prefix === '' ? entrySpaceId : { spaceId: entrySpaceId, pathPrefix: prefix })
+            continue
+          }
+          if (crossSpace && !allowCrossSpaceProfileRewrite) {
+            throw new HttpError(
+              403,
+              'kb_folder_profile_rewrite_forbidden',
+              'folder is linked to active profiles and requires a full administrator to move across spaces',
+            )
+          }
+          if (crossSpace && destIsProject) {
+            throw new HttpError(
+              400,
+              'kb_project_space_profile_forbidden',
+              'cannot move a folder linked to active profiles into a project knowledge space',
+            )
+          }
           changed = true
-          return { spaceId, pathPrefix: toPrefix + prefix.slice(fromPrefix.length) }
-        })
+          mappedEntries.push({ spaceId: destSpaceId, pathPrefix: toPrefix + prefix.slice(fromPrefix.length) })
+        }
         if (!changed) continue
+        const normalizedEntries = normalizeKnowledgeLibrary(mappedEntries)
         const version = Number(profile.current_version) + 1
         const updated = await tx.run('UPDATE profiles SET current_version = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4 AND current_version = $5', [version, now, tenantId, profile.id, profile.current_version])
         if (updated !== 1) throw new HttpError(409, 'profile_conflict', 'profile changed while knowledge folder was being renamed')
-        await tx.run('INSERT INTO profile_versions (tenant_id, profile_id, version, spec, note, created_by, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)', [tenantId, profile.id, version, JSON.stringify({ ...spec, knowledgeLibrary: nextEntries }), 'knowledge folder renamed', actorId, now])
-        updatedProfiles += 1
+        await tx.run('INSERT INTO profile_versions (tenant_id, profile_id, version, spec, note, created_by, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)', [tenantId, profile.id, version, JSON.stringify({ ...spec, knowledgeLibrary: normalizedEntries }), crossSpace ? 'knowledge folder moved across spaces' : 'knowledge folder renamed', actorId, now])
+        updatedProfileIds.push(profile.id)
       }
-      await recomputeSpaceManifest(tx, spaceId, now, nextRev)
+      await recomputeSpaceManifest(tx, spaceId, now, sourceNextRev)
+      if (crossSpace) {
+        await tx.run(
+          'UPDATE kb_spaces SET min_incremental_revision = $1 WHERE tenant_id = $2 AND id = $3 AND min_incremental_revision < $1',
+          [sourceNextRev, tenantId, spaceId],
+        )
+        await recomputeSpaceManifest(tx, destSpaceId, now, destNextRev)
+      }
       await store.bumpConfigAndKbRevision(tx)
-      return { fromPrefix, toPrefix, movedDocuments: sourceDocs.length, updatedRules: movedRules.length, updatedProfiles }
+      return {
+        fromPrefix,
+        toPrefix,
+        targetSpaceId: destSpaceId,
+        movedDocuments: sourceDocs.length,
+        updatedRules: movedRules.length,
+        updatedProfiles: updatedProfileIds.length,
+        updatedProfileIds,
+      }
     }, { isolation: 'read_committed' })
     store.invalidateCache()
     return result
@@ -3399,6 +3557,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
   async function updateDocument(input: {
     docId: string
     spaceId?: string
+    targetSpaceId?: string
     relPath?: unknown
     title?: unknown
     tags?: unknown
@@ -3414,23 +3573,51 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       if (input.spaceId !== undefined && target.space_id !== input.spaceId) {
         throw new HttpError(404, 'kb_document_not_found', 'document does not belong to specified space')
       }
-      await lockSpace(tx, tenantId, target.space_id)
-      await assertSpaceActiveForWrite(tx, target.space_id)
+      const sourceSpaceId = target.space_id
+      const destSpaceId = typeof input.targetSpaceId === 'string' && input.targetSpaceId.trim() !== ''
+        ? input.targetSpaceId.trim()
+        : sourceSpaceId
+      const crossSpace = destSpaceId !== sourceSpaceId
+      const lockIds = crossSpace ? [sourceSpaceId, destSpaceId].sort() : [sourceSpaceId]
+      for (const sid of lockIds) {
+        await lockSpace(tx, tenantId, sid)
+      }
+      await assertSpaceActiveForWrite(tx, sourceSpaceId)
+      const destSpace = crossSpace ? await assertSpaceActiveForWrite(tx, destSpaceId) : undefined
       const existing = await tx.get<KbDocumentRow>('SELECT * FROM kb_documents WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL', [tenantId, input.docId])
-      if (existing === undefined) throw new HttpError(404, 'kb_document_not_found', 'document not found')
+      if (existing === undefined || existing.space_id !== sourceSpaceId) throw new HttpError(404, 'kb_document_not_found', 'document not found')
       if (input.expectedVersion !== undefined && Number(existing.current_version) !== input.expectedVersion) {
         throw new HttpError(409, 'kb_version_conflict', 'document version conflict', { currentVersion: Number(existing.current_version) })
       }
       const nextPath = input.relPath === undefined ? { relPath: existing.rel_path, relPathLower: existing.rel_path_lower } : normalizeRelPath(input.relPath)
-      const moved = nextPath.relPathLower !== existing.rel_path_lower
+      const pathMoved = nextPath.relPathLower !== existing.rel_path_lower
+      const moved = crossSpace || pathMoved
       const pathCaseChanged = nextPath.relPath !== existing.rel_path
+      if (crossSpace) {
+        const countRow = await tx.get<{ n: number }>(
+          'SELECT COUNT(*) AS n FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
+          [tenantId, destSpaceId],
+        )
+        if (Number(countRow?.n ?? 0) >= MAX_DOCUMENTS_PER_SPACE) {
+          throw new HttpError(400, 'kb_space_doc_limit', `knowledge space reached maximum document limit (${String(MAX_DOCUMENTS_PER_SPACE)})`)
+        }
+        if (destSpace !== undefined && destSpace.quota_bytes !== null && destSpace.quota_bytes !== undefined) {
+          const usage = await tx.get<{ total: number }>(
+            'SELECT COALESCE(SUM(size_bytes), 0) AS total FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
+            [tenantId, destSpaceId],
+          )
+          if (Number(usage?.total ?? 0) + Number(existing.size_bytes) > Number(destSpace.quota_bytes)) {
+            throw new HttpError(413, 'kb_space_quota_exceeded', 'knowledge space storage quota exceeded')
+          }
+        }
+      }
       if (moved) {
         const dup = await tx.get<{ id: string }>(
           "SELECT id FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND rel_path_lower = $3 AND deleted_flag_key = 'active' AND id <> $4",
-          [tenantId, existing.space_id, nextPath.relPathLower, existing.id],
+          [tenantId, destSpaceId, nextPath.relPathLower, existing.id],
         )
         if (dup !== undefined) throw new HttpError(409, 'kb_path_conflict', `path "${nextPath.relPath}" already exists`)
-        await assertNoPathCollision(tx, existing.space_id, nextPath.relPathLower, existing.id)
+        await assertNoPathCollision(tx, destSpaceId, nextPath.relPathLower, crossSpace ? undefined : existing.id)
       }
       const rawTitle = input.title === undefined ? existing.title : (typeof input.title === 'string' && input.title.trim() !== '' ? input.title.trim().slice(0, 200) : existing.title)
       assertNoNul(rawTitle, 'invalid_kb_title')
@@ -3440,13 +3627,14 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       const mimeType = moved || pathCaseChanged ? inferMimeType(nextPath.relPath, existing.mime_type) : existing.mime_type
       const metadataChanged = rawTitle !== existing.title || tags !== existing.tags || rawSummary !== existing.summary
       const docChanged = moved || pathCaseChanged || mimeType !== existing.mime_type || metadataChanged
-      const nextRev = docChanged ? await nextSpaceRevision(tx, existing.space_id) : undefined
-      if (nextRev !== undefined) {
+      const sourceNextRev = docChanged ? await nextSpaceRevision(tx, sourceSpaceId) : undefined
+      const destNextRev = docChanged ? (crossSpace ? await nextSpaceRevision(tx, destSpaceId) : sourceNextRev) : undefined
+      if (destNextRev !== undefined) {
         await tx.run(
           `UPDATE kb_documents
-           SET rel_path = $1, rel_path_lower = $2, title = $3, mime_type = $4, tags = $5, summary = $6, updated_by = $7, updated_at = $8, change_revision = $9
-           WHERE tenant_id = $10 AND id = $11`,
-          [nextPath.relPath, nextPath.relPathLower, rawTitle, mimeType, tags, rawSummary, input.actorId, now, nextRev, tenantId, existing.id],
+           SET space_id = $1, rel_path = $2, rel_path_lower = $3, title = $4, mime_type = $5, tags = $6, summary = $7, updated_by = $8, updated_at = $9, change_revision = $10
+           WHERE tenant_id = $11 AND id = $12`,
+          [destSpaceId, nextPath.relPath, nextPath.relPathLower, rawTitle, mimeType, tags, rawSummary, input.actorId, now, destNextRev, tenantId, existing.id],
         )
         const extChanged = extname(nextPath.relPath).toLowerCase() !== extname(existing.rel_path).toLowerCase()
         const prevSearch = extChanged
@@ -3458,7 +3646,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         await upsertKbDocumentSearch(tx, {
           tenantId,
           documentId: existing.id,
-          spaceId: existing.space_id,
+          spaceId: destSpaceId,
           relPath: nextPath.relPath,
           title: rawTitle,
           tagsText: parseTags(tags).join(' '),
@@ -3469,10 +3657,16 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         })
       }
       let permMoved = false
-      if (moved) {
+      if (crossSpace) {
+        const removed = await tx.run(
+          'DELETE FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2 AND path_prefix_lower = $3',
+          [tenantId, sourceSpaceId, existing.rel_path_lower],
+        )
+        if (removed > 0) permMoved = true
+      } else if (pathMoved) {
         const filePerms = await tx.all<KbPermissionRow>(
           'SELECT * FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2 AND path_prefix_lower IN ($3, $4)',
-          [tenantId, existing.space_id, existing.rel_path_lower, nextPath.relPathLower],
+          [tenantId, sourceSpaceId, existing.rel_path_lower, nextPath.relPathLower],
         )
         const sourceFilePerms = filePerms.filter(r => r.path_prefix_lower === existing.rel_path_lower)
         if (sourceFilePerms.length > 0) {
@@ -3499,14 +3693,24 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         }
       }
       if (docChanged || permMoved) {
-        await recomputeSpaceManifest(tx, existing.space_id, now, nextRev)
-        if (permMoved) await store.bumpConfigAndKbRevision(tx)
-        else await store.bumpKbRevision(tx)
+        if (crossSpace) {
+          const { revision: srcRev } = await recomputeSpaceManifest(tx, sourceSpaceId, now, sourceNextRev)
+          await tx.run(
+            'UPDATE kb_spaces SET min_incremental_revision = $1 WHERE tenant_id = $2 AND id = $3 AND min_incremental_revision < $1',
+            [srcRev, tenantId, sourceSpaceId],
+          )
+          await recomputeSpaceManifest(tx, destSpaceId, now, destNextRev)
+          await store.bumpConfigAndKbRevision(tx)
+        } else {
+          await recomputeSpaceManifest(tx, sourceSpaceId, now, sourceNextRev)
+          if (permMoved) await store.bumpConfigAndKbRevision(tx)
+          else await store.bumpKbRevision(tx)
+        }
         revisionBumped = true
       }
       const updated = await tx.get<KbDocumentRow>('SELECT * FROM kb_documents WHERE tenant_id = $1 AND id = $2', [tenantId, existing.id])
       if (updated === undefined) throw new Error('failed to load updated document')
-      return { document: updated, moved, permMoved }
+      return { document: updated, moved, permMoved: permMoved || crossSpace }
     }, { isolation: 'read_committed' })
     if (result.permMoved) store.invalidateCache()
     else if (revisionBumped) store.invalidateTenantCache()
@@ -3524,7 +3728,9 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       await lockSpace(tx, tenantId, target.space_id)
       await assertSpaceActiveForWrite(tx, target.space_id)
       const existing = await tx.get<KbDocumentRow>('SELECT * FROM kb_documents WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL', [tenantId, docId])
-      if (existing === undefined) throw new HttpError(404, 'kb_document_not_found', 'document not found')
+      if (existing === undefined || existing.space_id !== target.space_id) {
+        throw new HttpError(404, 'kb_document_not_found', 'document not found')
+      }
       if (expectedVersion !== undefined && Number(existing.current_version) !== expectedVersion) {
         throw new HttpError(409, 'kb_version_conflict', 'document version conflict', { currentVersion: Number(existing.current_version) })
       }
@@ -3548,7 +3754,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     return result.document
   }
 
-  async function rollbackDocument(docId: string, targetVersion: number, expectedVersion: number | undefined, actorId: string): Promise<KbDocumentRow> {
+  async function rollbackDocument(docId: string, targetVersion: number, expectedVersion: number | undefined, actorId: string, spaceId?: string): Promise<KbDocumentRow> {
     const preDoc = await db.get<KbDocumentRow>('SELECT * FROM kb_documents WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL', [tenantId, docId])
     const preSnapshot = preDoc === undefined
       ? undefined
@@ -3563,10 +3769,15 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     const updated = await db.transaction(async (tx) => {
       const target = await tx.get<KbDocumentRow>('SELECT * FROM kb_documents WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL', [tenantId, docId])
       if (target === undefined) throw new HttpError(404, 'kb_document_not_found', 'document not found')
+      if (spaceId !== undefined && target.space_id !== spaceId) {
+        throw new HttpError(404, 'kb_document_not_found', 'document does not belong to specified space')
+      }
       await lockSpace(tx, tenantId, target.space_id)
       const space = await assertSpaceActiveForWrite(tx, target.space_id)
       const existing = await tx.get<KbDocumentRow>('SELECT * FROM kb_documents WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL', [tenantId, docId])
-      if (existing === undefined) throw new HttpError(404, 'kb_document_not_found', 'document not found')
+      if (existing === undefined || existing.space_id !== target.space_id) {
+        throw new HttpError(404, 'kb_document_not_found', 'document not found')
+      }
       if (expectedVersion !== undefined && Number(existing.current_version) !== expectedVersion) {
         throw new HttpError(409, 'kb_version_conflict', 'document version conflict', { currentVersion: Number(existing.current_version) })
       }

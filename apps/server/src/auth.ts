@@ -1178,6 +1178,47 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     return { sessionId: row.id, userId: row.user_id }
   }
 
+  async function touchWebSessionActivity(sessionId: string, now = Date.now()): Promise<'ok' | 'expired'> {
+    const session = await store.db.get<{ id: string; user_id: string; expires_at: number; revoked: number; created_at: number; last_active_at: number | null }>(
+      "SELECT id, user_id, expires_at, revoked, created_at, last_active_at FROM sessions WHERE tenant_id = $1 AND id = $2 AND kind = 'web'",
+      [store.tenantId, sessionId],
+    )
+    if (session === undefined || Number(session.revoked) !== 0 || Number(session.expires_at) < now) {
+      return 'expired'
+    }
+    if (isSessionIdleExpired(session.last_active_at, session.created_at, now, await readIdlePolicy())) {
+      await expireIdleSession(session.id, session.user_id, 'web')
+      return 'expired'
+    }
+    const person = await store.user(session.user_id)
+    if (person === undefined || person.status !== 'active' || person.account_kind !== 'human') {
+      return 'expired'
+    }
+    await touchSession(session.id, session.last_active_at, now)
+    return 'ok'
+  }
+
+  async function checkWebSessionActive(sessionId: string, now = Date.now()): Promise<'ok' | 'idle_expired' | 'expired'> {
+    const session = await store.db.get<{ id: string; user_id: string; expires_at: number; revoked: number; revoked_reason: string | null; created_at: number; last_active_at: number | null }>(
+      "SELECT id, user_id, expires_at, revoked, revoked_reason, created_at, last_active_at FROM sessions WHERE tenant_id = $1 AND id = $2 AND kind = 'web'",
+      [store.tenantId, sessionId],
+    )
+    if (session === undefined) return 'expired'
+    if (Number(session.revoked) !== 0) {
+      return session.revoked_reason === 'idle_timeout' ? 'idle_expired' : 'expired'
+    }
+    if (Number(session.expires_at) < now) return 'expired'
+    if (isSessionIdleExpired(session.last_active_at, session.created_at, now, await readIdlePolicy())) {
+      await expireIdleSession(session.id, session.user_id, 'web')
+      return 'idle_expired'
+    }
+    const person = await store.user(session.user_id)
+    if (person === undefined || person.status !== 'active' || person.account_kind !== 'human') {
+      return 'expired'
+    }
+    return 'ok'
+  }
+
   async function issueWorkspaceBootstrapToken(userId: string, workspaceId: string, ttlMs = 5 * 60 * 1000): Promise<string> {
     const token = randomToken(32)
     const now = Date.now()
@@ -1234,7 +1275,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     passwordLogin, completePasswordChange, changeOwnPassword,
     startDeviceCode, lookupPendingDeviceCode, completeDeviceCode,
     issueWorkspaceBootstrapToken, consumeWorkspaceBootstrapToken,
-    webSession, authenticateWeb, webLogout,
+    webSession, authenticateWeb, webLogout, touchWebSessionActivity, checkWebSessionActive,
     issueCode, clientErrorRedirect, token, logout, revokeSession, ensureSessionDevice, revokeDeviceSessions, revokeUserSessions,
     touchSession, touchDeviceSession, verifyAndTouchDeviceSession, checkClientSessionIdle, isDeviceSessionActive,
     authenticate, authenticateConsole, authenticateBootstrap, consoleSession, consolePerson, consoleLogout, bootstrapSession, bootstrapValid, bootstrapOpen,

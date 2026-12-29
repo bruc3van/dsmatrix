@@ -37,6 +37,25 @@ const MODAL_FOCUSABLE_SELECTOR = 'button:not([disabled]), [href], input:not([typ
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/
 const RESERVED_SLUGS = new Set(['objects', 'ledger', 'attachments', 'desired-spaces'])
 
+function filterTabbableElements(elements: readonly HTMLElement[]): HTMLElement[] {
+  const checkedByGroup = new Map<string, HTMLElement>()
+  const firstByGroup = new Map<string, HTMLElement>()
+  const isNamedRadio = (el: HTMLElement): boolean =>
+    el.tagName === 'INPUT' && (el as HTMLInputElement).type === 'radio' && (el as HTMLInputElement).name !== ''
+  for (const el of elements) {
+    if (!isNamedRadio(el)) continue
+    const group = (el as HTMLInputElement).name
+    if (!firstByGroup.has(group)) firstByGroup.set(group, el)
+    if ((el as HTMLInputElement).checked) checkedByGroup.set(group, el)
+  }
+  return elements.filter((el) => {
+    if (!isNamedRadio(el)) return true
+    const group = (el as HTMLInputElement).name
+    const target = checkedByGroup.get(group) ?? firstByGroup.get(group)
+    return el === target
+  })
+}
+
 export function SpaceManageModals({
   ctx,
   t,
@@ -82,6 +101,7 @@ export function SpaceManageModals({
   const [name, setName] = useState('')
   const [slug, setSlug] = useState('')
   const [slugTouched, setSlugTouched] = useState(false)
+  const [createAdvancedOpen, setCreateAdvancedOpen] = useState(false)
   const [description, setDescription] = useState('')
   const [syncPolicy, setSyncPolicy] = useState<'auto' | 'optional'>('auto')
   const [allowContributions, setAllowContributions] = useState(true)
@@ -166,6 +186,7 @@ export function SpaceManageModals({
       setName('')
       setSlug('')
       setSlugTouched(false)
+      setCreateAdvancedOpen(false)
       setDescription('')
       setSyncPolicy('auto')
       setAllowContributions(true)
@@ -271,8 +292,10 @@ export function SpaceManageModals({
       if (event.key !== 'Tab') return
       const card = modalCardRef.current
       if (card === null) return
-      const focusables = Array.from(card.querySelectorAll(MODAL_FOCUSABLE_SELECTOR))
-        .filter((el): el is HTMLElement => el instanceof HTMLElement)
+      const focusables = filterTabbableElements(
+        Array.from(card.querySelectorAll(MODAL_FOCUSABLE_SELECTOR))
+          .filter((el): el is HTMLElement => el instanceof HTMLElement),
+      )
       if (focusables.length === 0) {
         event.preventDefault()
         card.focus()
@@ -326,6 +349,7 @@ export function SpaceManageModals({
       return
     }
     if (!SLUG_RE.test(cleanSlug) || RESERVED_SLUGS.has(cleanSlug)) {
+      setCreateAdvancedOpen(true)
       setError(t('err.invalidSlug'))
       return
     }
@@ -346,7 +370,11 @@ export function SpaceManageModals({
       })
       if (!mountedRef.current || submitSeq !== loadSeqRef.current) return
       if (!res.ok) {
-        setError(formatRemoteError(res.error, t('browse.saveFail'), t, { forbiddenKey: 'err.spaceForbidden' }))
+        const formatted = formatRemoteError(res.error, t('browse.saveFail'), t, { forbiddenKey: 'err.spaceForbidden' })
+        if (res.error?.code === 'kb_slug_exists' || res.error?.code === 'invalid_kb_slug') {
+          setCreateAdvancedOpen(true)
+        }
+        setError(formatted)
         return
       }
       onCreated(res.value.space)
@@ -447,6 +475,30 @@ export function SpaceManageModals({
     }
   }
 
+  const discardBar = confirmDiscard && modal.kind !== 'archive' ? (
+    <div className="dsh_kb_discardBar" role="alert">
+      <span className="dsh_kb_discardText">{t('space.discardPrompt')}</span>
+      <div className="dsh_kb_discardActions">
+        <button
+          type="button"
+          className="dsh_kb_actionBtn is-outline"
+          disabled={busy}
+          onClick={() => setConfirmDiscard(false)}
+        >
+          {t('space.discardKeep')}
+        </button>
+        <button
+          type="button"
+          className="dsh_kb_actionBtn is-danger"
+          disabled={busy}
+          onClick={handleForceClose}
+        >
+          {t('space.discardConfirm')}
+        </button>
+      </div>
+    </div>
+  ) : null
+
   const renderModalCard = () => {
     if (modal.kind === 'create') {
       const q = memberQuery.trim().toLowerCase()
@@ -503,23 +555,6 @@ export function SpaceManageModals({
               />
             </label>
             <label className="dsh_kb_field">
-              <span className="dsh_kb_fieldLabel">{t('space.slugLabel')}</span>
-              <input
-                type="text"
-                className="dsh_kb_input dsh_kb_mono"
-                maxLength={64}
-                value={slug}
-                placeholder={t('space.slugPlaceholder')}
-                disabled={busy}
-                onChange={(e) => {
-                  setSlugTouched(true)
-                  setSlug(e.target.value.toLowerCase())
-                  setError(null)
-                }}
-              />
-              <span className="dsh_kb_fieldHint">{t('space.slugHint')}</span>
-            </label>
-            <label className="dsh_kb_field">
               <span className="dsh_kb_fieldLabel">{t('space.descLabel')}</span>
               <textarea
                 className="dsh_kb_textarea"
@@ -530,46 +565,81 @@ export function SpaceManageModals({
                 onChange={(e) => setDescription(e.target.value)}
               />
             </label>
-            <div className="dsh_kb_field">
-              <span className="dsh_kb_fieldLabel">{t('space.syncPolicyLabel')}</span>
-              <div className="dsh_kb_segGroup" role="radiogroup" aria-label={t('space.syncPolicyLabel')}>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={syncPolicy === 'auto'}
-                  className={`dsh_kb_segBtn ${syncPolicy === 'auto' ? 'is-active' : ''}`}
-                  disabled={busy}
-                  onClick={() => setSyncPolicy('auto')}
-                >
-                  {t('space.syncAuto')}
-                </button>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={syncPolicy === 'optional'}
-                  className={`dsh_kb_segBtn ${syncPolicy === 'optional' ? 'is-active' : ''}`}
-                  disabled={busy}
-                  onClick={() => setSyncPolicy('optional')}
-                >
-                  {t('space.syncOptional')}
-                </button>
-              </div>
+            <div className="dsh_kb_advanced">
+              <button
+                type="button"
+                className="dsh_kb_advancedSummary"
+                aria-expanded={createAdvancedOpen}
+                onClick={() => setCreateAdvancedOpen(v => !v)}
+              >
+                <span>{t('space.createAdvancedSummary')}</span>
+                <span aria-hidden="true">{createAdvancedOpen ? '▾' : '▸'}</span>
+              </button>
+              {createAdvancedOpen && (
+                <div className="dsh_kb_advancedBody">
+                  <label className="dsh_kb_field">
+                    <span className="dsh_kb_fieldLabel">{t('space.slugLabel')}</span>
+                    <input
+                      type="text"
+                      className="dsh_kb_input dsh_kb_mono"
+                      maxLength={64}
+                      value={slug}
+                      placeholder={t('space.slugPlaceholder')}
+                      disabled={busy}
+                      onChange={(e) => {
+                        setSlugTouched(true)
+                        setSlug(e.target.value.toLowerCase())
+                        setError(null)
+                      }}
+                    />
+                    <span className="dsh_kb_fieldHint">{t('space.slugHint')}</span>
+                  </label>
+                  <div className="dsh_kb_field">
+                    <span className="dsh_kb_fieldLabel">{t('space.syncPolicyLabel')}</span>
+                    <div className="dsh_kb_segGroup" role="radiogroup" aria-label={t('space.syncPolicyLabel')}>
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={syncPolicy === 'auto'}
+                        className={`dsh_kb_segBtn ${syncPolicy === 'auto' ? 'is-active' : ''}`}
+                        disabled={busy}
+                        onClick={() => setSyncPolicy('auto')}
+                      >
+                        {t('space.syncAuto')}
+                      </button>
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={syncPolicy === 'optional'}
+                        className={`dsh_kb_segBtn ${syncPolicy === 'optional' ? 'is-active' : ''}`}
+                        disabled={busy}
+                        onClick={() => setSyncPolicy('optional')}
+                      >
+                        {t('space.syncOptional')}
+                      </button>
+                    </div>
+                    <span className="dsh_kb_fieldHint">
+                      {syncPolicy === 'auto' ? t('space.syncAutoHint') : t('space.syncOptionalHint')}
+                    </span>
+                  </div>
+                  <label className="dsh_kb_checkLine">
+                    <span className="dsh_kb_checkboxWrap">
+                      <input
+                        type="checkbox"
+                        className="dsh_kb_checkboxInput"
+                        checked={allowContributions}
+                        disabled={busy}
+                        onChange={(e) => setAllowContributions(e.target.checked)}
+                      />
+                      <span className="dsh_kb_checkboxMark" aria-hidden="true">
+                        <CheckIcon size={10} />
+                      </span>
+                    </span>
+                    <span>{t('space.allowContribLabel')}</span>
+                  </label>
+                </div>
+              )}
             </div>
-            <label className="dsh_kb_checkLine">
-              <span className="dsh_kb_checkboxWrap">
-                <input
-                  type="checkbox"
-                  className="dsh_kb_checkboxInput"
-                  checked={allowContributions}
-                  disabled={busy}
-                  onChange={(e) => setAllowContributions(e.target.checked)}
-                />
-                <span className="dsh_kb_checkboxMark" aria-hidden="true">
-                  <CheckIcon size={10} />
-                </span>
-              </span>
-              <span>{t('space.allowContribLabel')}</span>
-            </label>
             <div className="dsh_kb_field">
               <span className="dsh_kb_fieldLabel">
                 <span>{t('space.initialMembersLabel')}</span>
@@ -656,6 +726,7 @@ export function SpaceManageModals({
               </div>
             </div>
           </div>
+          {discardBar}
           <div className="dsh_kb_modalFooter">
             <span className="dsh_kb_footerSummary">
               {formatText(t, 'space.selectedMembersCount', { count: selectedInitialMembers.size })}
@@ -875,9 +946,10 @@ export function SpaceManageModals({
               </>
             )}
           </div>
+          {discardBar}
           <div className="dsh_kb_modalFooter">
             <span className="dsh_kb_footerSummary">
-              {membersLoaded ? formatText(t, 'space.selectedMembersCount', { count: editableRoles.size + managers.length + protectedMembers.length }) : ''}
+              {membersLoaded ? formatText(t, 'space.totalMembersCount', { count: editableRoles.size + managers.length + protectedMembers.length }) : ''}
             </span>
             <div className="dsh_kb_modalActions">
               <button type="button" className="dsh_kb_actionBtn is-outline" disabled={busy} onClick={handleClose}>
@@ -999,6 +1071,7 @@ export function SpaceManageModals({
               </div>
             )}
           </div>
+          {discardBar}
           <div className="dsh_kb_modalFooter">
             <span className="dsh_kb_footerSummary" />
             <div className="dsh_kb_modalActions">
@@ -1091,29 +1164,6 @@ export function SpaceManageModals({
         onClick={(e) => { e.stopPropagation() }}
       >
         {renderModalCard()}
-        {confirmDiscard && modal.kind !== 'archive' && (
-          <div className="dsh_kb_discardBar" role="alert">
-            <span className="dsh_kb_discardText">{t('space.discardPrompt')}</span>
-            <div className="dsh_kb_discardActions">
-              <button
-                type="button"
-                className="dsh_kb_actionBtn is-outline"
-                disabled={busy}
-                onClick={() => setConfirmDiscard(false)}
-              >
-                {t('space.discardKeep')}
-              </button>
-              <button
-                type="button"
-                className="dsh_kb_actionBtn is-danger"
-                disabled={busy}
-                onClick={handleForceClose}
-              >
-                {t('space.discardConfirm')}
-              </button>
-            </div>
-          </div>
-        )}
       </div>
     </div>
   )

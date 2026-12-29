@@ -1,9 +1,11 @@
+import { uploadBufferToBridgeArtifact } from './artifact-upload.ts'
 import { callControlBridgeJson, resolveControlBridgeCredentials } from './bridge-client.ts'
 import type {
   AttachmentsServiceLike,
   BrowserUseServiceLike,
   EnterpriseHostBrowserPoolConfig,
   HostContextLike,
+  SessionLike,
   SystemPromptServiceLike,
   ToolsServiceLike,
 } from './types.ts'
@@ -38,6 +40,43 @@ async function disposeResource(resource: unknown): Promise<void> {
   }
 }
 
+function resolveScreenshotArtifactPath(
+  agent: unknown,
+  activeRunsBySession?: ReadonlyMap<string, string>,
+): string | undefined {
+  if (activeRunsBySession !== undefined && activeRunsBySession.size > 0) {
+    let cursor: unknown = agent
+    for (let depth = 0; depth < 8 && cursor !== null && typeof cursor === 'object'; depth += 1) {
+      const rec = cursor as {
+        session?: SessionLike
+        parentSessionId?: unknown
+        parent?: unknown
+      }
+      const candidates = [
+        rec.session?.id,
+        rec.session?.header?.id,
+        rec.session?.parentSessionId,
+        rec.session?.header?.parentSessionId,
+        rec.session?.header?.parentId,
+        typeof rec.parentSessionId === 'string' ? rec.parentSessionId : undefined,
+      ]
+      for (const candidate of candidates) {
+        if (typeof candidate !== 'string' || candidate === '') continue
+        const hostRunId = activeRunsBySession.get(candidate)
+        if (hostRunId !== undefined && hostRunId !== '') {
+          return `/host-runs/${encodeURIComponent(hostRunId)}/artifacts`
+        }
+      }
+      cursor = rec.parent
+    }
+  }
+  const headlessRunId = process.env['DSMATRIX_RUN_ID']?.trim()
+  if (headlessRunId !== undefined && headlessRunId !== '') {
+    return '/artifacts'
+  }
+  return undefined
+}
+
 export interface BrowserPoolToolsHandle {
   cleanup(): Promise<void>
 }
@@ -45,11 +84,13 @@ export interface BrowserPoolToolsHandle {
 export function attachBrowserPoolToolsModule(
   ctx: HostContextLike,
   config: EnterpriseHostBrowserPoolConfig,
+  activeRunsBySession?: ReadonlyMap<string, string>,
 ): BrowserPoolToolsHandle {
   if (config.enabled === false) {
     return { cleanup: async () => undefined }
   }
   const disposers: Array<() => Promise<void> | void> = []
+  let screenshotSeq = 0
 
   const callBrowserGateway = async (
     action: 'navigate' | 'interact' | 'screenshot' | 'close',
@@ -234,7 +275,10 @@ export function attachBrowserPoolToolsModule(
           return blocks
         },
       },
-      async execute(rawArgs: unknown, exec: { signal?: AbortSignal }): Promise<Record<string, unknown>> {
+      async execute(
+        rawArgs: unknown,
+        exec: { signal?: AbortSignal; agent?: { session?: SessionLike } },
+      ): Promise<Record<string, unknown>> {
         const args = rawArgs !== null && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
           ? rawArgs as Record<string, unknown>
           : {}
@@ -245,13 +289,26 @@ export function attachBrowserPoolToolsModule(
         const pngBase64 = typeof data['pngBase64'] === 'string' ? data['pngBase64'] : ''
         let attachment: Record<string, unknown> | undefined
         const attachmentsSvc = safeGet<AttachmentsServiceLike>(targetCtx, 'attachments') ?? safeGet<AttachmentsServiceLike>(ctx, 'attachments')
-        if (pngBase64 !== '' && attachmentsSvc !== undefined && typeof attachmentsSvc.saveImage === 'function') {
+        if (pngBase64 !== '') {
           const buf = Buffer.from(pngBase64, 'base64')
-          attachment = await attachmentsSvc.saveImage({
-            data: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
-            mediaType: 'image/png',
-            name: 'browser-screenshot.png',
-          })
+          if (attachmentsSvc !== undefined && typeof attachmentsSvc.saveImage === 'function') {
+            attachment = await attachmentsSvc.saveImage({
+              data: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+              mediaType: 'image/png',
+              name: 'browser-screenshot.png',
+            })
+          }
+          const creds = resolveControlBridgeCredentials(config)
+          if (creds !== undefined && buf.byteLength > 0) {
+            const artifactPath = resolveScreenshotArtifactPath(exec.agent, activeRunsBySession)
+            if (artifactPath !== undefined) {
+              screenshotSeq += 1
+              const relPath = `screenshots/browser-${String(Date.now())}-${String(screenshotSeq)}.png`
+              await uploadBufferToBridgeArtifact(creds, artifactPath, relPath, buf, 'image/png', {
+                ...(exec.signal !== undefined ? { signal: exec.signal } : {}),
+              }).catch(() => undefined)
+            }
+          }
         }
         return {
           browserSessionId: typeof data['browserSessionId'] === 'string' ? data['browserSessionId'] : String(args['browserSessionId'] ?? ''),

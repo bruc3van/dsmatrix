@@ -101,10 +101,29 @@ const CSS = `
   min-width: 0;
   max-width: 100%;
 }
+.dsh_kb_tooltipAnchor.is-shrink {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+.dsh_kb_tooltipAnchor.is-shrink > .dsh_kb_panelTitle {
+  display: block;
+}
 .dsh_kb_tooltipAnchor.is-block {
   display: block;
   min-width: 0;
   max-width: 100%;
+}
+.dsh_kb_tooltipAnchor.is-block > .dsh_kb_treeName,
+.dsh_kb_tooltipAnchor.is-block > .dsh_kb_treeSub {
+  display: block;
+}
+.dsh_kb_segmented .dsh_kb_tooltipAnchor {
+  display: flex;
+  width: 100%;
+}
+.dsh_kb_segmented .dsh_kb_tooltipAnchor > .dsh_kb_segTab {
+  width: 100%;
 }
 .dsh_kb_tooltip {
   position: fixed;
@@ -627,7 +646,8 @@ const CSS = `
   margin: auto;
   width: 8px;
   height: 2px;
-  border-radius: 1px;
+  border-radius: 999px;
+  corner-shape: round;
   background: var(--dsw-alias-label-primary-foreground);
   pointer-events: none;
   visibility: hidden;
@@ -1307,7 +1327,7 @@ const CSS = `
   gap: 2px;
   flex: 0 0 auto;
 }
-.dsh_kb_panelRow .dsh_kb_panelRowActions:has(.is-active) {
+.dsh_kb_panelRow .dsh_kb_panelRowActions.has-active {
   opacity: 1;
 }
 .dsh_kb_rowActBtn {
@@ -1873,6 +1893,39 @@ const CSS = `
   align-items: center;
   gap: 8px;
   margin-top: 6px;
+}
+.dsh_kb_advanced {
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-module-platform);
+}
+.dsh_kb_advancedSummary {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary);
+  cursor: pointer;
+}
+.dsh_kb_advancedSummary:focus-visible {
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -2px;
+  border-radius: var(--dsw-radius-md);
+}
+.dsh_kb_advancedBody {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 0 12px 12px;
 }
 `
 
