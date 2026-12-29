@@ -1309,7 +1309,7 @@ setInterval(() => {}, 1000)
       // With migration config, legacy path remaps and creates persistent directory.
       const migration = { legacyHomeDir: '/home/dsmatrix', userHomeDir: userHome }
       const resolved = resolveRecordedSessionCwd(sessionsRoot, 'sess-legacy-1', migration)
-      const realUserHome = realpathSync(userHome)
+      const realUserHome = realpathSync.native(userHome)
       assert.equal(resolved, join(realUserHome, '测试'))
       assert.equal(existsSync(join(realUserHome, '测试')), true)
 

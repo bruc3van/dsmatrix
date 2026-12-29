@@ -336,11 +336,13 @@ function createWeComWsStub() {
 }
 
 describe('decoupled IM gateway E2E integration', () => {
+  const sharedServerSecret = randomBytes(32).toString('hex')
+
   test('Weixin QR, WeCom WS, serial P2P queue + escalation, DLP redaction, short codes, group allowlist, and offboard revocation', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dsmatrix-im-gw-'))
     const dbUrl = process.env.DSMATRIX_CHECK_DATABASE_URL || `sqlite:${join(dir, 'im.sqlite')}`
     const gatewayToken = randomBytes(32).toString('hex')
-    const serverSecret = randomBytes(32).toString('hex')
+    const serverSecret = sharedServerSecret
     const wecomWebhookToken = 'wecom-cb-tok-01'
     const wecomWebhookAesKey = randomBytes(32).toString('base64').replace(/=+$/u, '')
     const wecomWebhookCorpId = 'ww_test_corp'
@@ -1200,7 +1202,7 @@ describe('decoupled IM gateway E2E integration', () => {
         HOST: '127.0.0.1',
         PORT: '0',
         DATABASE_URL: dbUrl,
-        DSMATRIX_SERVER_SECRET: 'phase2-test-secret-0123456789abcdef0123456789abcdef',
+        DSMATRIX_SERVER_SECRET: sharedServerSecret,
         DSMATRIX_PUBLIC_URL: 'https://dsmatrix.test.local',
         DSMATRIX_TENANT_ID: 't_im2',
         DSMATRIX_TENANT_NAME: '迪思矩阵科技有限公司',

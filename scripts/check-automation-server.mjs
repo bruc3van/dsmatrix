@@ -767,7 +767,7 @@ describe('automation server (phase 1)', () => {
         PORT: '0',
         HOST: '127.0.0.1',
         DSMATRIX_PUBLIC_URL: 'http://127.0.0.1:8080',
-        DSMATRIX_SERVER_SECRET: 'r'.repeat(48),
+        DSMATRIX_SERVER_SECRET: 's'.repeat(48),
         DATABASE_URL: dbUrl,
         DSMATRIX_TENANT_ID: tenantId,
         DSMATRIX_TENANT_NAME: '迪思矩阵科技有限公司',

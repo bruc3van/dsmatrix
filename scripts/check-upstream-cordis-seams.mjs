@@ -1284,7 +1284,7 @@ describe('upstream Cordis seams contract probe', () => {
 
           // Legacy session transparently remaps, creates persistent directory, appends workspace-root/change, and succeeds.
           const resolvedLegacy = await wdSvc.ensure(unmigratedAgent)
-          const realMigratedHome = realpathSync(migratedUserHome)
+          const realMigratedHome = realpathSync.native(migratedUserHome)
           const expectedLegacyTarget = join(realMigratedHome, '测试')
           assert.equal(resolvedLegacy, expectedLegacyTarget)
           assert.equal(wdSvc.get(unmigratedAgent.session), expectedLegacyTarget)

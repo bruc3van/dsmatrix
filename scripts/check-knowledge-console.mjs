@@ -388,8 +388,8 @@ try {
   assert.ok(kbSvcId, 'service account should be created for KB picker verification')
   await page.goto(`${base}/console/#/knowledge/${spaceId}/permissions`)
   await page.reload()
-  await page.getByRole('button', { name: /维护权限|Maintain/ }).click()
-  await page.getByText(/归档专用机器人（服务账号）|归档专用机器人 \(Service account\)/).waitFor()
+  await page.getByRole('button', { name: /维护权限|Editors|Maintain/ }).click()
+  await page.getByText(/归档专用机器人（服务账号）|归档专用机器人 \(service account\)/i).waitFor()
 
   // Verify profile KB picker greys out project spaces with explicit disabled state & reason while keeping department spaces selectable
   await page.goto(`${base}/console/#/profiles/${profRes.body.id}/extensions`)

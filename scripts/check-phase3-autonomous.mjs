@@ -1114,8 +1114,18 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
       assert.equal(queuedWsRun?.device_id, null)
       assert.equal(queuedWsRun?.target_workspace_id, 'ws-bob-first')
 
-      // Simulate container startup using real bootstrap token -> registers Ed25519 device and atomically binds queued run.
-      const bobBootToken = await app.auth.issueWorkspaceBootstrapToken(bobId, 'ws-bob-first')
+      // Wait for the background wake triggered by IM dispatch to send the container bootstrap token to orchestratorStub,
+      // avoiding a race where a manually issued token is invalidated by ensureWorkspaceRunning's DELETE+INSERT.
+      let ensureCall
+      const waitDeadline = Date.now() + 5000
+      while (Date.now() < waitDeadline) {
+        ensureCall = orchestratorEnsures.find((e) => e.workspaceId === 'ws-bob-first')
+        if (ensureCall !== undefined) break
+        await new Promise((ok) => setTimeout(ok, 25))
+      }
+      assert.ok(ensureCall !== undefined, 'IM dispatch for first-time web_workspace must trigger orchestrator ensure')
+      const bobBootToken = JSON.parse(ensureCall.body).env?.DSMATRIX_WEB_BOOTSTRAP_TOKEN
+      assert.ok(typeof bobBootToken === 'string' && bobBootToken !== '', 'orchestrator ensure must include DSMATRIX_WEB_BOOTSTRAP_TOKEN')
       const bobBoot = await bootstrapManagedWorkspaceSession({
         serverUrl: base,
         workspaceId: 'ws-bob-first',
