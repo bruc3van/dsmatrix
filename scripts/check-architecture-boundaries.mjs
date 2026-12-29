@@ -265,6 +265,195 @@ export function parseArchitectureCliArgs(argv = process.argv.slice(2)) {
   return { skipUnboundMethods, unboundMethodsOnly, withTypecheck }
 }
 
+function stripYamlComment(line) {
+  let quote = ''
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]
+    if (quote !== '') {
+      if (ch === '\\' && quote === '"') {
+        i += 1
+      } else if (ch === quote) {
+        quote = ''
+      }
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      continue
+    }
+    if (ch === '#' && (i === 0 || /\s/u.test(line[i - 1]))) {
+      return line.slice(0, i)
+    }
+  }
+  return line
+}
+
+function unquoteYamlScalar(raw) {
+  const trimmed = raw.trim()
+  if (trimmed.length >= 2 && ((trimmed[0] === '"' && trimmed.at(-1) === '"') || (trimmed[0] === "'" && trimmed.at(-1) === "'"))) {
+    return trimmed.slice(1, -1)
+  }
+  return trimmed
+}
+
+function parseFlowCollection(raw) {
+  const trimmed = raw.trim()
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    const inner = trimmed.slice(1, -1).trim()
+    if (inner === '') return []
+    return inner.split(',').map((item) => unquoteYamlScalar(item)).filter((item) => item !== '')
+  }
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    const inner = trimmed.slice(1, -1).trim()
+    if (inner === '') return []
+    const keys = []
+    let depth = 0
+    let start = 0
+    for (let i = 0; i <= inner.length; i += 1) {
+      const ch = i === inner.length ? ',' : inner[i]
+      if (ch === '{' || ch === '[') depth += 1
+      else if (ch === '}' || ch === ']') depth -= 1
+      else if (ch === ',' && depth === 0) {
+        const entry = inner.slice(start, i)
+        const colon = entry.indexOf(':')
+        if (colon > 0) keys.push(unquoteYamlScalar(entry.slice(0, colon)))
+        start = i + 1
+      }
+    }
+    return keys.filter((key) => key !== '')
+  }
+  return null
+}
+
+const COMPOSE_FIELDS = new Set(['volumes', 'networks', 'ports'])
+
+export function parseComposeServices(yamlText) {
+  const services = {}
+  const lines = yamlText.replace(/\r\n/g, '\n').split('\n')
+  let inServices = false
+  let serviceIndent = -1
+  let currentService = null
+  let fieldIndent = -1
+  let currentField = null
+  let itemIndent = -1
+
+  for (const rawLine of lines) {
+    const cleaned = stripYamlComment(rawLine).trimEnd()
+    if (cleaned.trim() === '') continue
+    const indent = cleaned.length - cleaned.trimStart().length
+    const text = cleaned.trimStart()
+
+    if (indent === 0) {
+      inServices = /^services\s*:\s*$/u.test(text)
+      serviceIndent = -1
+      currentService = null
+      fieldIndent = -1
+      currentField = null
+      itemIndent = -1
+      continue
+    }
+    if (!inServices) continue
+
+    if (serviceIndent === -1) serviceIndent = indent
+    if (indent === serviceIndent) {
+      const svcMatch = /^([A-Za-z0-9_.-]+|"[^"]+"|'[^']+')\s*:\s*$/u.exec(text)
+      currentService = svcMatch ? unquoteYamlScalar(svcMatch[1]) : null
+      if (currentService !== null) {
+        services[currentService] = { volumes: [], networks: [], ports: [] }
+      }
+      fieldIndent = -1
+      currentField = null
+      itemIndent = -1
+      continue
+    }
+    if (currentService === null) continue
+
+    if (fieldIndent === -1) fieldIndent = indent
+    if (indent === fieldIndent) {
+      const fieldMatch = /^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/u.exec(text)
+      currentField = null
+      itemIndent = -1
+      if (!fieldMatch || !COMPOSE_FIELDS.has(fieldMatch[1])) continue
+      const fieldName = fieldMatch[1]
+      const inlineValue = fieldMatch[2].trim()
+      if (inlineValue === '') {
+        currentField = fieldName
+        continue
+      }
+      const flowItems = parseFlowCollection(inlineValue)
+      if (flowItems !== null) {
+        services[currentService][fieldName].push(...flowItems)
+      }
+      continue
+    }
+    if (currentField === null || indent < fieldIndent) continue
+
+    if (itemIndent === -1) itemIndent = indent
+    if (indent !== itemIndent) continue
+
+    if (text.startsWith('- ')) {
+      const value = unquoteYamlScalar(text.slice(2))
+      if (value !== '') services[currentService][currentField].push(value)
+      continue
+    }
+    const keyMatch = /^([A-Za-z0-9_.-]+|"[^"]+"|'[^']+')\s*:/u.exec(text)
+    if (keyMatch) {
+      services[currentService][currentField].push(unquoteYamlScalar(keyMatch[1]))
+    }
+  }
+  return services
+}
+
+function checkComposeIsolation() {
+  for (const composeRel of ['deploy/docker-compose.yml', 'deploy/offline/compose.yaml']) {
+    const composePath = join(ROOT_DIR, composeRel)
+    const services = parseComposeServices(readNormalized(composePath))
+    const serverVolumes = services.server?.volumes ?? []
+    assert.equal(
+      serverVolumes.some((v) => v.includes('/var/run/docker.sock')),
+      false,
+      `${composeRel} services.server must never mount /var/run/docker.sock`,
+    )
+    const browserNetServices = Object.entries(services)
+      .filter(([, svc]) => svc.networks.includes('dsmatrix-browser-net'))
+      .map(([name]) => name)
+      .sort()
+    assert.deepEqual(
+      browserNetServices,
+      ['browser-pool', 'server'],
+      `${composeRel} dsmatrix-browser-net must connect strictly ['browser-pool', 'server'] (found ${JSON.stringify(browserNetServices)})`,
+    )
+    const imNetServices = Object.entries(services)
+      .filter(([, svc]) => svc.networks.includes('dsmatrix-im-net'))
+      .map(([name]) => name)
+      .sort()
+    assert.deepEqual(
+      imNetServices,
+      ['im-gateway', 'server'],
+      `${composeRel} dsmatrix-im-net must connect strictly ['im-gateway', 'server'] (found ${JSON.stringify(imNetServices)})`,
+    )
+    const imGwSvc = services['im-gateway']
+    if (imGwSvc !== undefined) {
+      const gwNets = [...imGwSvc.networks].sort()
+      assert.deepEqual(
+        gwNets,
+        ['dsmatrix-im-net'],
+        `${composeRel} services.im-gateway must connect strictly to ['dsmatrix-im-net'] (found ${JSON.stringify(gwNets)})`,
+      )
+      assert.equal(
+        imGwSvc.ports.length > 0,
+        false,
+        `${composeRel} services.im-gateway must not expose host ports`,
+      )
+      assert.equal(
+        imGwSvc.volumes.some((v) => v.includes('/var/run/docker.sock')),
+        false,
+        `${composeRel} services.im-gateway must never mount /var/run/docker.sock`,
+      )
+    }
+  }
+}
+
 export async function checkArchitectureBoundaries({ skipUnboundMethods = false } = {}) {
   // 1. Pure-Node enterprise core and protocol packages must have zero Electron dependencies.
   const pureNodeFiles = [
@@ -404,69 +593,7 @@ export async function checkArchitectureBoundaries({ skipUnboundMethods = false }
       `apps/server/src must not import orchestrator or browser-pool server/driver internals (${serverFile}); use @dsmatrix/orchestrator/client or @dsmatrix/browser-pool/client`,
     )
   }
-  const { load: loadYaml } = await import('js-yaml')
-  for (const composeRel of ['deploy/docker-compose.yml', 'deploy/offline/compose.yaml']) {
-    const composePath = join(ROOT_DIR, composeRel)
-    const composeDoc = loadYaml(readNormalized(composePath))
-    const serverVolumes = composeDoc?.services?.server?.volumes ?? []
-    assert.equal(
-      Array.isArray(serverVolumes) && serverVolumes.some((v) => String(v).includes('/var/run/docker.sock')),
-      false,
-      `${composeRel} services.server must never mount /var/run/docker.sock`,
-    )
-    const browserNetServices = Object.entries(composeDoc?.services ?? {})
-      .filter(([, svc]) => {
-        const nets = svc?.networks
-        if (Array.isArray(nets)) return nets.includes('dsmatrix-browser-net')
-        if (nets !== null && typeof nets === 'object') return 'dsmatrix-browser-net' in nets
-        return false
-      })
-      .map(([name]) => name)
-      .sort()
-    assert.deepEqual(
-      browserNetServices,
-      ['browser-pool', 'server'],
-      `${composeRel} dsmatrix-browser-net must connect strictly ['browser-pool', 'server'] (found ${JSON.stringify(browserNetServices)})`,
-    )
-    const imNetServices = Object.entries(composeDoc?.services ?? {})
-      .filter(([, svc]) => {
-        const nets = svc?.networks
-        if (Array.isArray(nets)) return nets.includes('dsmatrix-im-net')
-        if (nets !== null && typeof nets === 'object') return 'dsmatrix-im-net' in nets
-        return false
-      })
-      .map(([name]) => name)
-      .sort()
-    assert.deepEqual(
-      imNetServices,
-      ['im-gateway', 'server'],
-      `${composeRel} dsmatrix-im-net must connect strictly ['im-gateway', 'server'] (found ${JSON.stringify(imNetServices)})`,
-    )
-    const imGwSvc = composeDoc?.services?.['im-gateway']
-    if (imGwSvc !== undefined) {
-      const gwNetsRaw = imGwSvc?.networks
-      const gwNets = Array.isArray(gwNetsRaw)
-        ? [...gwNetsRaw].sort()
-        : gwNetsRaw !== null && typeof gwNetsRaw === 'object'
-          ? Object.keys(gwNetsRaw).sort()
-          : []
-      assert.deepEqual(
-        gwNets,
-        ['dsmatrix-im-net'],
-        `${composeRel} services.im-gateway must connect strictly to ['dsmatrix-im-net'] (found ${JSON.stringify(gwNets)})`,
-      )
-      assert.equal(
-        Array.isArray(imGwSvc?.ports) && imGwSvc.ports.length > 0,
-        false,
-        `${composeRel} services.im-gateway must not expose host ports`,
-      )
-      assert.equal(
-        Array.isArray(imGwSvc?.volumes) && imGwSvc.volumes.some((v) => String(v).includes('/var/run/docker.sock')),
-        false,
-        `${composeRel} services.im-gateway must never mount /var/run/docker.sock`,
-      )
-    }
-  }
+  checkComposeIsolation()
   for (const hostFile of hostPluginFiles) {
     const content = readNormalized(hostFile)
     assert.equal(

@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { parseArchitectureCliArgs } from './check-architecture-boundaries.mjs'
+import { parseArchitectureCliArgs, parseComposeServices } from './check-architecture-boundaries.mjs'
 import { classifyChangedFiles, CROSS_BOUNDARY_SERVER_FILES, readChangedFiles, SERVER_CONSOLE_ONLY_FILES } from './detect-ci-scope.mjs'
 import { canExtendRuntimeOnHost } from './extend-primary-runtime.mjs'
 import { artifactName, RELEASE_TARGETS } from './release-artifacts.mjs'
@@ -957,6 +957,64 @@ assert backfill_del == ['desktop/v2.0.7/aaaaaaaaaaaaaaaa/v207.dmg'], backfill_de
     const runnerBlock = nextServiceMatch !== null ? rest.slice(0, 10 + nextServiceMatch.index) : rest
     assert.ok(runnerBlock.includes('init: true'), `deploy/${rel} runner service must set init: true`)
   }
+}
+
+// Verify zero-install architecture boundary script stays dependency-free and parseComposeServices handles YAML variants.
+{
+  const parsed = parseComposeServices(`
+name: sample
+services:
+  server:
+    volumes:
+      - server-data:/data # persistent
+      - '/opt/cfg:/etc/cfg:ro'
+    networks:
+      dsmatrix-im-net:
+        aliases:
+          - api
+      dsmatrix-app-net: {}
+    ports: ["8080:8080", '9090:9090'] # public
+  im-gateway:
+    networks: [dsmatrix-im-net]
+    ports: []
+    volumes:
+      - "/tmp:/tmp:rw"
+  proxy:
+    networks: { dsmatrix-app-net: {}, dsmatrix-extra-net: { aliases: [edge, gw] } }
+networks:
+  dsmatrix-im-net:
+    driver: bridge
+`)
+  assert.deepEqual(parsed.server, {
+    volumes: ['server-data:/data', '/opt/cfg:/etc/cfg:ro'],
+    networks: ['dsmatrix-im-net', 'dsmatrix-app-net'],
+    ports: ['8080:8080', '9090:9090'],
+  })
+  assert.deepEqual(parsed['im-gateway'], {
+    volumes: ['/tmp:/tmp:rw'],
+    networks: ['dsmatrix-im-net'],
+    ports: [],
+  })
+  assert.deepEqual(parsed.proxy, {
+    volumes: [],
+    networks: ['dsmatrix-app-net', 'dsmatrix-extra-net'],
+    ports: [],
+  })
+
+  const archSrc = readFileSync(join(ROOT_DIR, 'scripts', 'check-architecture-boundaries.mjs'), 'utf8')
+  const staticImports = [...archSrc.matchAll(/^\s*import\s+(?:[^'"]+\s+from\s+)?['"]([^'"]+)['"]/gmu)].map((m) => m[1])
+  for (const spec of staticImports) {
+    assert.ok(
+      spec.startsWith('node:') || spec.startsWith('.'),
+      `scripts/check-architecture-boundaries.mjs must not statically import third-party package: ${spec}`,
+    )
+  }
+  const dynamicImports = [...archSrc.matchAll(/\bawait\s+import\(\s*['"]([^'"]+)['"]\s*\)/gu)].map((m) => m[1])
+  assert.deepEqual(
+    dynamicImports,
+    ['typescript'],
+    `scripts/check-architecture-boundaries.mjs may only dynamically import 'typescript' (inside checkUnboundMethods), got ${JSON.stringify(dynamicImports)}`,
+  )
 }
 
 console.log('✓ check-ci-tooling passed')
