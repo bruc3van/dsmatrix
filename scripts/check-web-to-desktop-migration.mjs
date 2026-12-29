@@ -67,7 +67,7 @@ try {
         name: '@deepseek-ai/dsh-desktop-runtime',
         private: true,
         version: '0.0.0',
-        dependencies: { '@deepseek-ai/dsh': '0.4.0-rc.1' },
+        dependencies: { '@deepseek-ai/dsh': '0.4.0-rc.2' },
         dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@deepseek-ai/dsh-desktop-host'] } },
       }),
       'utf8',

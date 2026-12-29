@@ -17,8 +17,8 @@ const CACHE_DIR = join(ROOT_DIR, '.build', 'downloads')
 
 const CUA_MACOS_SPEC = {
   name: '@deepseek-ai/dsh-cua-macos',
-  version: '0.4.0-rc.1',
-  integrity: 'sha512-i8PU2d/uhTBHTxmydpK3z3tYd1f4q5sRrAZzEu/cf/KsSpvLuAWCN6ipNPLQGUaUiTBpj8VeycCuzA4V3WWGYA==',
+  version: '0.4.0-rc.2',
+  integrity: 'sha512-EJdV3YgZmvKeTalOs6KoW7VRVQGmSORkdu5rEE2mna3o5ViLHQEP8KGi8s88NF8JhLXehH5xnM1AqSbvlYbj4w==',
 }
 
 function registryBaseUrl() {

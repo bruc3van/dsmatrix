@@ -1963,10 +1963,10 @@ try {
   const runtimeDshDir = join(runtimeDir, 'node_modules', '@deepseek-ai', 'dsh')
   mkdirSync(runtimeDshDir, { recursive: true })
   const runtimeAnchor = join(runtimeDshDir, 'package.json')
-  writeFileSync(runtimeAnchor, JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.4.0-rc.1' }), 'utf8')
+  writeFileSync(runtimeAnchor, JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.4.0-rc.2' }), 'utf8')
   assert.equal(marketMod.compatibleMarketPeer('0.3.0-rc.5', '>=0.2.2-rc.1 <0.3.0'), true)
-  assert.equal(marketMod.compatibleMarketPeer('0.4.0-rc.1', '>=0.2.2-rc.1 <0.5.0'), true)
-  assert.equal(marketMod.compatibleMarketPeer('0.4.0-rc.1', '>=0.2.2-rc.1 <0.4.0'), true)
+  assert.equal(marketMod.compatibleMarketPeer('0.4.0-rc.2', '>=0.2.2-rc.1 <0.5.0'), true)
+  assert.equal(marketMod.compatibleMarketPeer('0.4.0-rc.2', '>=0.2.2-rc.1 <0.4.0'), true)
 
   const pluginFixtureDir = join(scratch, 'dsh-market-pro-src')
   mkdirSync(pluginFixtureDir, { recursive: true })
@@ -2680,7 +2680,7 @@ try {
     secrets: () => Promise.reject(new kcCombined.MacKeychainAccessError('keychain denied', { restartRequired: true })),
     openBrowser: async () => undefined,
     runPluginCommand: async () => ({ ok: true, output: '' }),
-    dshVersion: () => '0.4.0-rc.1',
+    dshVersion: () => '0.4.0-rc.2',
     log: () => undefined,
   })
   assert.equal(kcController.needsStartupSecrets(), false, 'needsStartupSecrets is false without session.json')
@@ -2721,7 +2721,7 @@ try {
       secrets: () => Promise.reject(new kcCombined.CredentialEncryptionError('dpapi unavailable')),
       openBrowser: async () => undefined,
       runPluginCommand: async () => ({ ok: true, output: '' }),
-      dshVersion: () => '0.4.0-rc.1',
+      dshVersion: () => '0.4.0-rc.2',
       log: () => undefined,
     })
     const genericReadiness = await genericController.prepare(false)

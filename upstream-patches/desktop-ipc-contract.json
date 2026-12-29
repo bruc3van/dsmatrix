@@ -1,6 +1,6 @@
 {
-  "tag": "dsh-v0.4.0-rc.1",
-  "commit": "a27af8b2726eccfcbdbffc1c79b5100248bb81bc",
+  "tag": "dsh-v0.4.0-rc.2",
+  "commit": "29eacede0b60be1d4943f53ab40854d55a207ffd",
   "channels": {
     "fileSave": "dsh-desktop:file-save",
     "clipboardImageRead": "dsh-desktop:clipboard-image-read",
