@@ -1,0 +1,22 @@
+{
+  "name": "@dsmatrix/im-gateway",
+  "version": "2.3.0-rc.5",
+  "private": true,
+  "type": "module",
+  "description": "Isolated long-connection IM gateway sidecar with desired-state reconciliation for DSMatrix",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./client": "./src/client.ts"
+  },
+  "bin": {
+    "dsmatrix-im-gateway": "./src/cli.ts"
+  },
+  "dependencies": {
+    "@dsmatrix/im-adapters": "workspace:*",
+    "@dsmatrix/protocol": "workspace:*"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

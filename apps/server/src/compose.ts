@@ -21,7 +21,7 @@
 
 import {
   canonicalJson, DESIRED_STATE_SCHEMA, DESIRED_STATE_VERSION, LEGACY_TOOL_NAME, mergeProfiles, PROTOCOL_VERSION, signDocument, validateDesiredState,
-  type DesiredKnowledgeCreationPolicy, type DesiredState, type DesiredWorkspacePolicy, type ManagedMcpServer, type ManagedSkill, type ModelEntry, type ProfileSpec, type ProfileWorkspacePolicySpec, type SignedDocument, type WebWorkspaceKind,
+  type DesiredKnowledgeCreationPolicy, type DesiredState, type DesiredWorkspacePolicy, type EffectiveImPolicy, type ManagedMcpServer, type ManagedSkill, type ModelEntry, type ProfileSpec, type ProfileWorkspacePolicySpec, type SignedDocument, type WebWorkspaceKind,
 } from '@dsmatrix/protocol'
 import { expandCapabilities, looksLikeSecretMcpEntry } from '@dsmatrix/security-policy'
 import type { ServerConfig } from './config.ts'
@@ -345,6 +345,8 @@ export interface Composer {
   composeForRun(person: User, options: ComposeForRunOptions): Promise<ComposeForRunResult>
   /** Cached effective hosted workspace & browser pool policy for a person (protocol >= 18). */
   effectiveWorkspacePolicy(person: User): Promise<DesiredWorkspacePolicy>
+  /** Effective IM session dispatch policy for a person, narrowed by cloud execution & gateway availability. */
+  effectiveImPolicy(person: User): Promise<EffectiveImPolicy>
   /** The fingerprint each device should currently hold. Read-only: issues nothing. */
   expected(devices: ReadonlyArray<ExpectedDeviceInput>): Promise<Map<string, string>>
   /** Resolve a skill bundle by SHA-256 only if it belongs to this person's active desired state. */
@@ -486,7 +488,7 @@ export function createComposer(
       if (fromMarket.skills.length > 0) base.skills = fromMarket.skills
       if (fromMarket.mcp.length > 0) base.mcp = fromMarket.mcp
     }
-    const merged = mergeProfiles([base, ...layers.map(({ spec: { mcp: inlineMcp, mcpLibrary, skills: inlineSkills, skillLibrary, knowledgeLibrary: _knowledgeLibrary, ...spec } }) => {
+    const merged = mergeProfiles([base, ...layers.map(({ spec: { mcp: inlineMcp, mcpLibrary, skills: inlineSkills, skillLibrary, knowledgeLibrary: _knowledgeLibrary, im: _im, ...spec } }) => {
       const mcp: ManagedMcpServer[] = []
       for (const id of mcpLibrary ?? []) {
         const config = fromMarket?.mcpById.get(id)
@@ -1368,6 +1370,26 @@ export function createComposer(
     async effectiveWorkspacePolicy(person) {
       const resolved = await content(person, resolveComposeCapabilities(PROTOCOL_VERSION))
       return resolved.state.workspace ?? resolveDesiredWorkspacePolicy(undefined, config)
+    },
+    async effectiveImPolicy(person) {
+      if (
+        person.account_kind !== 'human'
+        || person.status !== 'active'
+        || person.role === 'secadmin'
+        || person.role === 'auditor'
+      ) {
+        return { personalDmEnabled: false, personalWeixinEnabled: false, replyBodyMode: 'status_only' }
+      }
+      const [layers, wsPolicy] = await Promise.all([
+        store.profilesFor(person),
+        content(person, resolveComposeCapabilities(PROTOCOL_VERSION)).then(r => r.state.workspace ?? resolveDesiredWorkspacePolicy(undefined, config)),
+      ])
+      const mergedIm = mergeProfiles(layers.map((layer) => layer.spec)).im
+      const gatewayConfigured = config.imGateway !== undefined
+      const personalDmEnabled = wsPolicy.cloudExecutionEnabled && mergedIm?.personalDmMode === 'enabled'
+      const personalWeixinEnabled = gatewayConfigured && wsPolicy.cloudExecutionEnabled && mergedIm?.personalWeixinMode === 'enabled'
+      const replyBodyMode = mergedIm?.replyBodyMode ?? 'summary'
+      return { personalDmEnabled, personalWeixinEnabled, replyBodyMode }
     },
     async expected(devices) {
       const out = new Map<string, string>()

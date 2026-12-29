@@ -33,7 +33,23 @@ import { ATTRIBUTE_KEY_RE, CLAIM_PATH_RE, hasRequiredEmailIdentityHeader, normal
 import { createAuth, isLoopbackRedirect, type Auth } from './auth.ts'
 import { openArtifactStream, putArtifactBlobFromBuffer, putArtifactBlobFromStream, runAutomationRetention } from './artifacts.ts'
 import { createAutomationStore, isRunnerOnline, previewScheduleRuns, RUNNER_ONLINE_WINDOW_MS, type AutomationStore } from './automation-store.ts'
-import { createImGateway, verifyDingTalkWebhook, verifyFeishuWebhook, verifyWeComWebhook, type ImGateway } from './im-gateway.ts'
+import { createImGatewayClient, type ImGatewayClient } from '@dsmatrix/im-gateway/client'
+import { assertSafeImEndpointUrl, listImChannelCapabilities, type CanonicalInboundEvent, type ReplyHandle } from '@dsmatrix/im-adapters'
+import {
+  createImDispatch,
+  createImIdentityResolver,
+  createImOutbound,
+  createImStore,
+  createWebhookSender,
+  isEligibleImMember,
+  verifyDingTalkWebhook,
+  verifyFeishuWebhook,
+  verifyWeComWebhook,
+  webhookToCanonicalEvent,
+  type ImDispatch,
+  type ImOutbound,
+  type ImStore,
+} from './im/index.ts'
 import { startAutomationScheduler, type SchedulerHandle } from './scheduler.ts'
 import { AUTH_PAGES_CSS, changePasswordPage, detectVisitorPlatform, deviceConfirmPage, deviceVerifyPage, DOWNLOAD_PORTAL_CSS, DOWNLOAD_PORTAL_SCRIPT, downloadPortalPage, messagePage, pageLanguage, signInPage, WORKSPACE_WAKE_CSS, WORKSPACE_WAKE_POLL_SCRIPT, type MessageAction, type PageLanguage } from './pages.ts'
 import { generateInitialPassword, hashPassword, validatePasswordStrength } from './password.ts'
@@ -133,7 +149,9 @@ export interface App {
   securityStore: SecurityStore
   automationStore: AutomationStore
   approvalStore: ApprovalStore
-  imGateway: ImGateway
+  imStore: ImStore
+  imOutbound: ImOutbound
+  imDispatch: ImDispatch
   webWorkspaceStore: WebWorkspaceStore
   webProxy: WebProxy
   scheduler: SchedulerHandle
@@ -479,7 +497,6 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
   const escalationFallbackTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const inFlightEscalations = new Map<string, Promise<void>>()
-  const imChatIdRateMap = new Map<string, number[]>()
   const resolvePersonApprovalActor = async (person: User): Promise<ApprovalActor> => {
     const [tenant, ownedSvcRows] = await Promise.all([
       store.tenant(),
@@ -520,12 +537,49 @@ export async function createApp(options: AppOptions): Promise<App> {
       void revisionNotifier.notify(`apr_wake:${approvalId}`)
     },
   })
-  const imGateway: ImGateway = createImGateway(db, store.tenantId, config, fetchImpl, {
-    redactText: (text: string) => {
-      const scanned = compileDlpEngine(BUILTIN_DLP_RULES.filter((r) => r.confidence === 'high')).scanText(text, { hmacKey: config.secret, actionOverride: 'redact' })
-      return scanned.matches.length > 0 ? scanned.redactedText : text
-    },
-  })
+  const imStore: ImStore = createImStore(db, store.tenantId, sealer)
+  const imIdentityResolver = createImIdentityResolver(store, imStore)
+  const imWebhookSender = createWebhookSender(config, fetchImpl)
+  const imGatewayClient: ImGatewayClient | undefined = config.imGateway !== undefined
+    ? createImGatewayClient({ url: config.imGateway.url, token: config.imGateway.token, fetchImpl })
+    : undefined
+  interface ImProvisionOwner {
+    readonly scope: 'user' | 'tenant'
+    readonly ownerUserId: string
+    readonly provider: ImProvider
+    readonly label: string
+    readonly expiresAt: number
+  }
+  const MAX_IM_PROVISION_SESSIONS = 1024
+  const imProvisionSessions = new Map<string, ImProvisionOwner>()
+  const pruneImProvisionSessions = (now = Date.now()): void => {
+    for (const [sid, meta] of imProvisionSessions.entries()) {
+      if (meta.expiresAt <= now) imProvisionSessions.delete(sid)
+    }
+    while (imProvisionSessions.size >= MAX_IM_PROVISION_SESSIONS) {
+      const oldest = imProvisionSessions.keys().next().value
+      if (oldest === undefined) break
+      imProvisionSessions.delete(oldest)
+    }
+  }
+  const parseAndValidateImEndpoints = (raw: unknown): Record<string, string> | undefined => {
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+    const endpoints: Record<string, string> = {}
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (typeof v !== 'string' || v.trim() === '') continue
+      const trimmed = v.trim()
+      const allowedProtocols = k.toLowerCase().includes('ws') ? ['wss:'] : ['https:']
+      try {
+        assertSafeImEndpointUrl(trimmed, { allowedProtocols })
+      } catch (err) {
+        throw new HttpError(400, err instanceof Error ? err.message : 'invalid_im_endpoint_url', 'IM endpoint URL rejected by SSRF guard')
+      }
+      endpoints[k] = trimmed
+    }
+    return Object.keys(endpoints).length > 0 ? endpoints : undefined
+  }
+  const imOutboundRef: { current?: ImOutbound } = {}
+  const imDispatchRef: { current?: ImDispatch } = {}
   const automationStore = createAutomationStore({
     db,
     tenantId: store.tenantId,
@@ -542,140 +596,24 @@ export async function createApp(options: AppOptions): Promise<App> {
     onRunTerminal: async (run) => {
       await browserGateway.closeByRun(run.id).catch(() => undefined)
       if (run.status === 'handed_off') return
-      const isFailure = run.status === 'failed' || run.status === 'timed_out' || run.status === 'cancelled'
-      const targets = new Map<string, { provider: 'feishu' | 'dingtalk' | 'wecom'; externalChatId: string; targetUserId: string }>()
-      let jobName: string | undefined
-
-      const resolvePinnedEnabledBinding = async (providerRaw: string | null | undefined, chatIdRaw: string | null | undefined) => {
-        if (typeof providerRaw !== 'string' || typeof chatIdRaw !== 'string') return undefined
-        if (!(IM_PROVIDERS as readonly string[]).includes(providerRaw)) return undefined
-        const binding = await imGateway.resolveBinding(providerRaw as ImProvider, chatIdRaw)
-        if (binding === undefined || binding.enabled !== 1) return undefined
-        return binding
-      }
-
-      if (run.job_id !== null) {
-        const job = await automationStore.getJob(run.job_id)
-        if (job === undefined) return
-        if (job.notify_policy === 'on_failure' && !isFailure) return
-        jobName = job.name
-        const pinnedJobBinding = await resolvePinnedEnabledBinding(run.im_provider, run.im_chat_id)
-        if (pinnedJobBinding !== undefined) {
-          targets.set(`${pinnedJobBinding.provider}:${pinnedJobBinding.external_chat_id}`, {
-            provider: pinnedJobBinding.provider,
-            externalChatId: pinnedJobBinding.external_chat_id,
-            targetUserId: run.triggered_by ?? run.user_id,
-          })
-        }
-        const jobBindings = await imGateway.findActiveBindingsForJob(job.id)
-        for (const b of jobBindings) {
-          targets.set(`${b.provider}:${b.external_chat_id}`, {
-            provider: b.provider,
-            externalChatId: b.external_chat_id,
-            targetUserId: b.target_user_id,
-          })
-        }
-        const ownerBindings = await imGateway.findActiveBindingsForUser(job.owner_user_id)
-        for (const b of ownerBindings) {
-          targets.set(`${b.provider}:${b.external_chat_id}`, {
-            provider: b.provider,
-            externalChatId: b.external_chat_id,
-            targetUserId: b.target_user_id,
-          })
-        }
-        const execUser = await store.user(job.owner_user_id)
-        if (execUser?.account_kind === 'service' && execUser.owner_user_id !== null) {
-          const respBindings = await imGateway.findActiveBindingsForUser(execUser.owner_user_id)
-          for (const b of respBindings) {
-            targets.set(`${b.provider}:${b.external_chat_id}`, {
-              provider: b.provider,
-              externalChatId: b.external_chat_id,
-              targetUserId: b.target_user_id,
-            })
-          }
-        }
-      } else if (typeof run.im_provider === 'string' && typeof run.im_chat_id === 'string') {
-        const pinnedRunBinding = await resolvePinnedEnabledBinding(run.im_provider, run.im_chat_id)
-        if (pinnedRunBinding !== undefined) {
-          targets.set(`${pinnedRunBinding.provider}:${pinnedRunBinding.external_chat_id}`, {
-            provider: pinnedRunBinding.provider,
-            externalChatId: pinnedRunBinding.external_chat_id,
-            targetUserId: run.triggered_by ?? run.user_id,
-          })
-        }
-      } else if (run.trigger_kind === 'im') {
-        const notifyUserId = run.triggered_by ?? run.user_id
-        const userBindings = await imGateway.findActiveBindingsForUser(notifyUserId)
-        const matched = run.device_id !== null
-          ? userBindings.filter((b) => b.target_device_id === run.device_id)
-          : []
-        const chosen = matched.length > 0 ? matched : userBindings
-        for (const b of chosen) {
-          targets.set(`${b.provider}:${b.external_chat_id}`, {
-            provider: b.provider,
-            externalChatId: b.external_chat_id,
-            targetUserId: b.target_user_id,
-          })
-        }
-      } else {
-        return
-      }
-
-      if (targets.size === 0) return
-
-      const artifacts = await automationStore.listRunArtifacts(run.id)
-      const statusLabel = run.status === 'succeeded'
-        ? '已完成'
-        : run.status === 'timed_out'
-          ? '已超时'
-          : run.status === 'cancelled'
-            ? '已取消'
-            : '执行失败'
-      const durationSec = run.started_at !== null && run.finished_at !== null
-        ? Math.max(0, Math.round((Number(run.finished_at) - Number(run.started_at)) / 1000))
-        : undefined
-      const title = isFailure
-        ? `DSMatrix 任务${statusLabel}${jobName !== undefined ? ` · ${jobName}` : ''}`
-        : `DSMatrix 任务已完成${jobName !== undefined ? ` · ${jobName}` : ''}`
-      const publicBase = config.publicUrl.replace(/\/+$/u, '')
-      const readableError = run.error_summary !== null && run.error_summary !== ''
-        ? formatImErrorSummary(run.error_summary)
-        : ''
-
-      for (const target of targets.values()) {
-        const recipient = await store.user(target.targetUserId)
-        const isAdminTarget = recipient !== undefined && isFullOrSplitAdminRole(recipient.role)
-        const lines = [`状态：${statusLabel}`]
-        if (durationSec !== undefined) lines.push(`耗时：${String(durationSec)} 秒`)
-        if (isAdminTarget && run.job_id !== null) {
-          lines.push(`Token：输入 ${String(run.input_tokens)} / 输出 ${String(run.output_tokens)}`)
-        }
-        if (artifacts.length > 0) lines.push(`输出文件：${String(artifacts.length)} 个`)
-        if (readableError !== '') lines.push(`说明：${readableError}`)
-        const body = lines.join('\n')
-        const actionUrl = isAdminTarget
-          ? `${publicBase}/console/#/runs/${encodeURIComponent(run.id)}`
-          : `${publicBase}/app/`
-        const delivered = await imGateway.sendNotification(target.provider, target.externalChatId, {
-          kind: 'run_result',
-          title,
-          body,
-          actionUrl,
-        })
-        await store.audit({
-          actorType: 'system',
-          action: 'im_webhook.result_notified',
-          target: run.id,
-          detail: {
-            provider: target.provider,
-            externalChatId: target.externalChatId,
-            status: run.status,
-            delivered,
-          },
-        }).catch(() => undefined)
-      }
+      await imOutboundRef.current?.notifyRunTerminal(run).catch(() => undefined)
+      await imDispatchRef.current?.onSessionRunTerminal(run).catch(() => undefined)
     },
   })
+  const imOutbound: ImOutbound = createImOutbound({
+    config,
+    store,
+    imStore,
+    automationStore,
+    webhookSender: imWebhookSender,
+    getGatewayClient: () => imGatewayClient,
+    redactText: (text: string) => approvalStore.redactText(text),
+    resolveImPolicy: (person) => composer.effectiveImPolicy(person),
+    isAdminRole: isFullOrSplitAdminRole,
+    formatErrorSummary: formatImErrorSummary,
+  })
+  imOutboundRef.current = imOutbound
+  imOutbound.startWorker()
   const resolveAdminSessionActor = async (req: IncomingMessage): Promise<{ actor: ApprovalActor; sessionId: string } | undefined> => {
     const cookie = cookies(req)[CONSOLE_COOKIE] ?? bearer(req) ?? ''
     if (cookie === '') return undefined
@@ -729,6 +667,26 @@ export async function createApp(options: AppOptions): Promise<App> {
     },
   })
   webProxyRef.current = webProxy
+  const imDispatch: ImDispatch = createImDispatch({
+    db,
+    tenantId: store.tenantId,
+    config,
+    store,
+    imStore,
+    identityResolver: imIdentityResolver,
+    imOutbound,
+    approvalStore,
+    automationStore,
+    webWorkspaceStore,
+    resolvePersonApprovalActor,
+    resolveWorkspacePolicy: (person) => composer.effectiveWorkspacePolicy(person),
+    resolveImPolicy: (person) => composer.effectiveImPolicy(person),
+    resolveWorkspaceTierSpec: (kind) => resolveWorkspaceTierSpec(config, kind),
+    hasOrchestrator: () => orchestratorClient !== undefined,
+    ensureWorkspaceRunning: (ws, opts) => webProxy.ensureWorkspaceRunning(ws, opts),
+    isAdminRole: isFullOrSplitAdminRole,
+  })
+  imDispatchRef.current = imDispatch
 
   const clearEscalationTimer = (workspaceId: string): void => {
     const existing = escalationFallbackTimers.get(workspaceId)
@@ -1227,6 +1185,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     backfillKnowledgeSearch: () => knowledgeStore.backfillSearchIndexBatch(50).then(() => undefined),
     runAutomationRetention: (now) => runAutomationRetention(db, store.tenantId, config.artifactsDir, config.retention.runDays, now).then(() => undefined),
     runWorkspaceRetention: (now) => runWorkspaceRetention(now).then(() => undefined),
+    runImRetention: (now) => imStore.pruneImRetention(now),
   })
   const scheduler = startAutomationScheduler(db, store.tenantId, automationStore, {
     onWorkspaceMaintenance: orchestratorClient === undefined
@@ -4625,6 +4584,9 @@ export async function createApp(options: AppOptions): Promise<App> {
           gateway_key_sealed: string | null
           im_provider: string | null
           im_chat_id: string | null
+          im_account_id: string | null
+          im_thread_id: string | null
+          im_session_id: string | null
           required_labels_json: string
           allowed_models_json: string | null
           default_model: string | null
@@ -4639,6 +4601,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         if (currentRunId !== null) {
           parentRun = await tx.get(
             `SELECT id, job_id, triggered_by, user_id, device_id, parent_run_id, status, cancelled, gateway_key_sealed, im_provider, im_chat_id,
+                    im_account_id, im_thread_id, im_session_id,
                     required_labels_json, allowed_models_json, default_model, allowed_mcp_ids_json,
                     allowed_skill_ids_json, allowed_kb_space_ids_json, kb_preload_files,
                     security_profile, permission_mode, timeout_seconds
@@ -4707,12 +4670,12 @@ export async function createApp(options: AppOptions): Promise<App> {
         await tx.run(
           `INSERT INTO task_runs (
              id, tenant_id, job_id, trigger_kind, triggered_by, user_id, runner_id, device_id, target_workspace_id,
-             parent_run_id, handed_off_to_run_id, im_provider, im_chat_id,
+             parent_run_id, handed_off_to_run_id, im_provider, im_chat_id, im_account_id, im_thread_id, im_session_id,
              required_labels_json, allowed_models_json, default_model, allowed_mcp_ids_json,
              allowed_skill_ids_json, allowed_kb_space_ids_json, kb_preload_files,
              security_profile, permission_mode, timeout_seconds, gateway_key_sealed, gateway_key_hash, dsh_session_id,
              prompt, status, attempt, max_attempts, queued_at
-           ) VALUES ($1, $2, $3, 'escalation_resume', $4, $5, NULL, $6, $7, $8, NULL, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, NULL, NULL, $21, $22, 'queued', 0, 1, $23)`,
+           ) VALUES ($1, $2, $3, 'escalation_resume', $4, $5, NULL, $6, $7, $8, NULL, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, NULL, NULL, $24, $25, 'queued', 0, 1, $26)`,
           [
             resumeRunId,
             store.tenantId,
@@ -4724,6 +4687,9 @@ export async function createApp(options: AppOptions): Promise<App> {
             parentRun?.id ?? null,
             parentRun?.im_provider ?? null,
             parentRun?.im_chat_id ?? null,
+            parentRun?.im_account_id ?? null,
+            parentRun?.im_thread_id ?? null,
+            parentRun?.im_session_id ?? null,
             parentRun?.required_labels_json ?? '[]',
             parentRun?.allowed_models_json ?? null,
             parentRun?.default_model ?? null,
@@ -4739,6 +4705,13 @@ export async function createApp(options: AppOptions): Promise<App> {
             now,
           ],
         )
+
+        if (parentRun?.im_session_id !== undefined && parentRun.im_session_id !== null && parentRun.im_session_id !== '') {
+          await tx.run(
+            'UPDATE im_chat_sessions SET active_run_id = $1, last_run_id = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4',
+            [resumeRunId, now, store.tenantId, parentRun.im_session_id],
+          )
+        }
 
         if (parentRun !== undefined) {
           const updatedParent = await tx.run(
@@ -4764,6 +4737,9 @@ export async function createApp(options: AppOptions): Promise<App> {
           parentGatewayKeySealed: parentRun?.gateway_key_sealed ?? null,
           imProvider: parentRun?.im_provider ?? null,
           imChatId: parentRun?.im_chat_id ?? null,
+          imAccountId: parentRun?.im_account_id ?? null,
+          imThreadId: parentRun?.im_thread_id ?? null,
+          imSessionId: parentRun?.im_session_id ?? null,
         }
       }),
     )
@@ -4786,21 +4762,13 @@ export async function createApp(options: AppOptions): Promise<App> {
       },
     })
 
-    if (
-      outcome.imProvider !== null
-      && outcome.imChatId !== null
-      && (IM_PROVIDERS as readonly string[]).includes(outcome.imProvider)
-    ) {
-      const enabledBinding = await imGateway.resolveBinding(outcome.imProvider as ImProvider, outcome.imChatId)
-      if (enabledBinding !== undefined && enabledBinding.enabled === 1) {
-        void imGateway.sendNotification(outcome.imProvider as ImProvider, outcome.imChatId, {
-          kind: 'run_result',
-          title: 'DSMatrix 正在升级至云端虚拟桌面',
-          body: '当前任务需要图形桌面环境，正在自动切换至云端虚拟桌面，就绪后将继续执行。',
-          actionUrl: `${config.publicUrl.replace(/\/+$/u, '')}/app/`,
-        }).catch(() => undefined)
-      }
-    }
+    void imOutbound.notifyWorkspaceEscalating({
+      imProvider: outcome.imProvider,
+      imChatId: outcome.imChatId,
+      imAccountId: outcome.imAccountId,
+      imThreadId: outcome.imThreadId,
+      imSessionId: outcome.imSessionId,
+    }).catch(() => undefined)
 
     clearEscalationTimer(outcome.workspaceId)
     const fallbackTimer = setTimeout(() => {
@@ -4951,6 +4919,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       cancelled: rec['cancelled'] === true,
       ...(typeof rec['finalReason'] === 'string' ? { finalReason: rec['finalReason'] } : {}),
       ...(typeof rec['errorSummary'] === 'string' ? { errorSummary: rec['errorSummary'] } : {}),
+      ...(typeof rec['assistantReplyText'] === 'string' ? { assistantReplyText: rec['assistantReplyText'] } : {}),
     }
     const out = await automationStore.completeRun(ctx.params['id'] ?? '', { kind: 'device', id: deviceId }, leaseToken, payload)
     sendJson(ctx.res, 200, out)
@@ -5076,60 +5045,9 @@ export async function createApp(options: AppOptions): Promise<App> {
         deviceId: created.deviceId ?? '',
       },
     })
-    // Push async IM card: prefer pinned run (im_provider, im_chat_id) when present.
-    const notifyUserId = created.approverUserId ?? person.id
+    // Push async IM card uniformly through imOutbound (full DLP + persistent Outbox).
     const linkedRun = created.runId !== null ? await automationStore.getRun(created.runId) : undefined
-    const publicBase = config.publicUrl.replace(/\/+$/u, '')
-    const targetUser = await store.user(notifyUserId)
-    const isAdminTarget = targetUser !== undefined && isFullOrSplitAdminRole(targetUser.role)
-    const actionUrl = created.vncPath !== null
-      ? `${publicBase}${created.vncPath}`
-      : isAdminTarget
-        ? `${publicBase}/console/#/approvals`
-        : `${publicBase}/app/`
-    const pinnedApprovalBinding = (
-      typeof linkedRun?.im_provider === 'string'
-      && typeof linkedRun.im_chat_id === 'string'
-      && (IM_PROVIDERS as readonly string[]).includes(linkedRun.im_provider)
-    )
-      ? await imGateway.resolveBinding(linkedRun.im_provider as ImProvider, linkedRun.im_chat_id)
-      : undefined
-    const approvalTitle = created.kind === 'desktop_takeover'
-      ? 'DSMatrix 人工接管请求'
-      : created.kind === 'user_question'
-        ? 'DSMatrix 任务需要确认'
-        : 'DSMatrix 操作审批请求'
-    const approvalBody = created.reason
-    if (pinnedApprovalBinding !== undefined && pinnedApprovalBinding.enabled === 1) {
-      void imGateway.sendNotification(pinnedApprovalBinding.provider, pinnedApprovalBinding.external_chat_id, {
-        kind: created.kind === 'desktop_takeover' ? 'takeover' : 'approval',
-        approvalId: created.id,
-        title: approvalTitle,
-        body: approvalBody,
-        actionUrl,
-      }).catch(() => undefined)
-    } else if (linkedRun?.im_provider === null || linkedRun?.im_provider === undefined) {
-      const matchingBindings = await imGateway.findActiveBindingsForUser(notifyUserId)
-      const preferredBindings = matchingBindings.filter(
-        (b) => b.target_kind !== 'service_job' && (created.deviceId === null || b.target_device_id === null || b.target_device_id === created.deviceId),
-      )
-      const candidateBindings = preferredBindings.length > 0 ? preferredBindings : matchingBindings
-      if (candidateBindings.length > 0) {
-        const seenTargets = new Set<string>()
-        for (const binding of candidateBindings) {
-          const key = `${binding.provider}:${binding.external_chat_id}`
-          if (seenTargets.has(key)) continue
-          seenTargets.add(key)
-          void imGateway.sendNotification(binding.provider, binding.external_chat_id, {
-            kind: created.kind === 'desktop_takeover' ? 'takeover' : 'approval',
-            approvalId: created.id,
-            title: approvalTitle,
-            body: approvalBody,
-            actionUrl,
-          }).catch(() => undefined)
-        }
-      }
-    }
+    void imOutbound.notifyApprovalCreated(created, linkedRun).catch(() => undefined)
     sendJson(ctx.res, 201, created)
   })
 
@@ -5271,7 +5189,272 @@ export async function createApp(options: AppOptions): Promise<App> {
     await pipeline(opened.stream, ctx.res)
   })
 
-  // Enterprise IM unified webhook ingress (/v1/im/:provider/webhook).
+  // Enterprise IM unified webhook ingress (/v1/im/:provider/webhook), normalized into imDispatch.
+  const assertImGatewayToken = (req: IncomingMessage): void => {
+    const expected = config.imGateway?.token
+    if (expected === undefined || expected === '') {
+      throw new HttpError(404, 'im_gateway_not_configured')
+    }
+    const provided = bearer(req) ?? ''
+    if (!safeEqual(provided, expected)) {
+      throw new HttpError(401, 'unauthorized')
+    }
+  }
+
+  router.post('/internal/im/reconcile', async (ctx) => {
+    assertImGatewayToken(ctx.req)
+    const body = await readJsonObject(ctx.req)
+    const instanceId = typeof body['instanceId'] === 'string' ? body['instanceId'].trim() : ''
+    if (instanceId === '') throw new HttpError(400, 'invalid_instance_id')
+    const poolTag = typeof body['poolTag'] === 'string' ? body['poolTag'].trim() : 'default'
+    const maxAccounts = typeof body['maxAccounts'] === 'number' && Number.isFinite(body['maxAccounts'])
+      ? Math.max(1, Math.min(10_000, Math.floor(body['maxAccounts'])))
+      : (config.imGateway?.maxPersonalAccounts ?? 100)
+    const runningRevisions: Record<string, number> = {}
+    if (body['runningRevisions'] !== null && typeof body['runningRevisions'] === 'object' && !Array.isArray(body['runningRevisions'])) {
+      for (const [k, v] of Object.entries(body['runningRevisions'] as Record<string, unknown>)) {
+        if (typeof v === 'number' && Number.isFinite(v)) runningRevisions[k] = v
+      }
+    }
+    const plan = await imStore.reconcileAccounts({ instanceId, poolTag, maxAccounts, runningRevisions })
+    sendJson(ctx.res, 200, plan)
+  })
+
+  router.post('/internal/im/inbound', async (ctx) => {
+    assertImGatewayToken(ctx.req)
+    const body = await readJsonObject(ctx.req)
+    const providerRaw = String(body['provider'] ?? '')
+    if (!(IM_PROVIDERS as readonly string[]).includes(providerRaw)) {
+      throw new HttpError(400, 'invalid_im_provider')
+    }
+    const senderObj = body['sender'] !== null && typeof body['sender'] === 'object' && !Array.isArray(body['sender'])
+      ? body['sender'] as Record<string, unknown>
+      : {}
+    const replyHandleObj = body['replyHandle'] !== null && typeof body['replyHandle'] === 'object' && !Array.isArray(body['replyHandle'])
+      ? body['replyHandle'] as Record<string, unknown>
+      : undefined
+    const cardActionObj = body['cardAction'] !== null && typeof body['cardAction'] === 'object' && !Array.isArray(body['cardAction'])
+      ? body['cardAction'] as Record<string, unknown>
+      : undefined
+    const replyKind = replyHandleObj?.['kind']
+    const replyVal = replyHandleObj?.['value']
+    const validReplyHandle: ReplyHandle | undefined = (replyKind === 'req_id' || replyKind === 'context_token' || replyKind === 'session_webhook' || replyKind === 'message_id') && typeof replyVal === 'string' && replyVal !== ''
+      ? {
+          kind: replyKind,
+          value: replyVal,
+          ...(typeof replyHandleObj?.['streamId'] === 'string' ? { streamId: replyHandleObj['streamId'] } : {}),
+          ...(typeof replyHandleObj?.['expiresAt'] === 'number' ? { expiresAt: replyHandleObj['expiresAt'] } : {}),
+        }
+      : undefined
+    const cardActionName = cardActionObj?.['action']
+    const validCardAction: CanonicalInboundEvent['cardAction'] = (cardActionName === 'approve' || cardActionName === 'deny' || cardActionName === 'resume' || cardActionName === 'cancel' || cardActionName === 'answer')
+      && typeof cardActionObj?.['approvalId'] === 'string' && cardActionObj['approvalId'] !== ''
+      ? {
+          approvalId: cardActionObj['approvalId'],
+          action: cardActionName,
+          ...(typeof cardActionObj['note'] === 'string' ? { note: cardActionObj['note'] } : {}),
+        }
+      : undefined
+    const result = await imDispatch.handleInbound({
+      provider: providerRaw,
+      accountId: typeof body['accountId'] === 'string' ? body['accountId'] : '',
+      transportMode: 'gateway',
+      kind: body['kind'] === 'card_action' ? 'card_action' : 'message',
+      chatType: body['chatType'] === 'group' ? 'group' : 'p2p',
+      externalChatId: typeof body['externalChatId'] === 'string' ? body['externalChatId'] : '',
+      threadId: typeof body['threadId'] === 'string' ? body['threadId'] : '',
+      sender: {
+        externalUserId: typeof senderObj['externalUserId'] === 'string' ? senderObj['externalUserId'] : '',
+        ...(typeof senderObj['unionId'] === 'string' ? { unionId: senderObj['unionId'] } : {}),
+        ...(typeof senderObj['staffId'] === 'string' ? { staffId: senderObj['staffId'] } : {}),
+      },
+      messageId: typeof body['messageId'] === 'string' ? body['messageId'] : '',
+      text: typeof body['text'] === 'string' ? body['text'] : '',
+      mentionedBot: body['mentionedBot'] !== false,
+      ...(validReplyHandle !== undefined ? { replyHandle: validReplyHandle } : {}),
+      ...(validCardAction !== undefined ? { cardAction: validCardAction } : {}),
+      occurredAt: typeof body['occurredAt'] === 'number' ? body['occurredAt'] : Date.now(),
+    })
+    sendJson(ctx.res, 200, result)
+  })
+
+  router.post('/internal/im/status', async (ctx) => {
+    assertImGatewayToken(ctx.req)
+    const body = await readJsonObject(ctx.req)
+    const instanceId = typeof body['instanceId'] === 'string' ? body['instanceId'].trim() : ''
+    const rawReports = Array.isArray(body['reports']) ? body['reports'] : []
+    const reports = rawReports
+      .filter((r): r is Record<string, unknown> => r !== null && typeof r === 'object' && typeof (r as Record<string, unknown>)['accountId'] === 'string')
+      .map((r) => ({
+        accountId: String(r['accountId']),
+        status: (r['status'] === 'connected' || r['status'] === 'connecting' || r['status'] === 'error' ? r['status'] : 'disconnected') as 'connecting' | 'connected' | 'disconnected' | 'error',
+        ...(r['lastError'] !== undefined ? { lastError: r['lastError'] === null ? null : String(r['lastError']) } : {}),
+        ...(r['cursor'] !== null && typeof r['cursor'] === 'object' && !Array.isArray(r['cursor']) ? { cursor: r['cursor'] as Record<string, string> } : {}),
+      }))
+    await imStore.applyAccountStatusReports(instanceId, reports)
+    sendJson(ctx.res, 200, { ok: true, updated: reports.length })
+  })
+
+  // Member personal IM routes (/v1/im/personal/*).
+  router.get(API.imPersonal, async (ctx) => {
+    const { person } = await device(ctx)
+    const [policy, accounts] = await Promise.all([
+      composer.effectiveImPolicy(person),
+      imStore.listAccounts({ includeRevoked: false }),
+    ])
+    const tenantBots = await Promise.all(
+      accounts
+        .filter((a) => a.scope === 'tenant' && a.enabled)
+        .map(async (a) => ({
+          id: a.id,
+          provider: a.provider,
+          label: a.label,
+          status: a.status,
+          identityMatched: await imIdentityResolver.hasIdentityMatch(person.id, a.provider),
+        })),
+    )
+    const personalAccounts = accounts
+      .filter((a) => a.scope === 'user' && a.ownerUserId === person.id)
+      .map((a) => ({
+        id: a.id,
+        provider: a.provider,
+        label: a.label,
+        externalBotId: a.externalBotId,
+        status: a.status,
+        lastConnectedAt: a.lastConnectedAt,
+        lastError: a.lastError,
+        updatedAt: a.updatedAt,
+      }))
+    sendJson(ctx.res, 200, {
+      gatewayConfigured: imGatewayClient !== undefined,
+      personalDmEnabled: policy.personalDmEnabled,
+      personalWeixinEnabled: policy.personalWeixinEnabled,
+      replyBodyMode: policy.replyBodyMode,
+      tenantBots,
+      personalAccounts,
+    })
+  })
+
+  router.post(API.imPersonal + '/bind-code', async (ctx) => {
+    const { person, body } = await device(ctx, { touchActivity: true })
+    if (!isEligibleImMember(person)) {
+      throw new HttpError(403, 'forbidden', 'current account is not eligible for personal IM binding')
+    }
+    const rec = body !== null && typeof body === 'object' ? body as Record<string, unknown> : {}
+    const providerRaw = String(rec['provider'] ?? 'wecom')
+    if (!(IM_PROVIDERS as readonly string[]).includes(providerRaw)) {
+      throw new HttpError(400, 'invalid_im_provider')
+    }
+    const created = await imStore.createBindCode({
+      kind: 'personal_identity',
+      accountId: typeof rec['accountId'] === 'string' ? rec['accountId'] : '',
+      provider: providerRaw as ImProvider,
+      targetUserId: person.id,
+      createdBy: person.id,
+    })
+    sendJson(ctx.res, 201, created)
+  })
+
+  router.post(API.imPersonal + '/weixin/qr/start', async (ctx) => {
+    const { person } = await device(ctx, { touchActivity: true })
+    if (!isEligibleImMember(person)) {
+      throw new HttpError(403, 'forbidden', 'current account is not eligible for personal Weixin binding')
+    }
+    if (imGatewayClient === undefined) {
+      throw new HttpError(503, 'im_gateway_not_configured')
+    }
+    const policy = await composer.effectiveImPolicy(person)
+    if (!policy.personalWeixinEnabled) {
+      throw new HttpError(403, 'personal_weixin_disabled', 'personal Weixin binding is not enabled for your profile')
+    }
+    const activeCount = await imStore.countActivePersonalAccounts()
+    if (activeCount >= (config.imGateway?.maxPersonalAccounts ?? 100)) {
+      throw new HttpError(429, 'im_personal_quota_exceeded', 'personal IM account limit reached')
+    }
+    pruneImProvisionSessions()
+    const label = `${person.name} 微信`
+    const session = await imGatewayClient.startProvision({ provider: 'weixin', label })
+    imProvisionSessions.set(session.sessionId, {
+      scope: 'user',
+      ownerUserId: person.id,
+      provider: 'weixin',
+      label,
+      expiresAt: session.expiresAt,
+    })
+    sendJson(ctx.res, 201, session)
+  })
+
+  router.get(API.imPersonal + '/weixin/qr/poll/:id', async (ctx) => {
+    const { person } = await device(ctx)
+    if (!isEligibleImMember(person)) {
+      throw new HttpError(403, 'forbidden', 'current account is not eligible for personal Weixin binding')
+    }
+    if (imGatewayClient === undefined) {
+      throw new HttpError(503, 'im_gateway_not_configured')
+    }
+    const policy = await composer.effectiveImPolicy(person)
+    if (!policy.personalWeixinEnabled) {
+      throw new HttpError(403, 'personal_weixin_disabled')
+    }
+    pruneImProvisionSessions()
+    const qrId = ctx.params['id'] ?? ''
+    const meta = imProvisionSessions.get(qrId)
+    if (meta === undefined || meta.scope !== 'user' || meta.ownerUserId !== person.id || meta.provider !== 'weixin') {
+      throw new HttpError(404, 'qr_session_not_found')
+    }
+    const result = await imGatewayClient.pollProvision(qrId)
+    if (result.status !== 'confirmed') {
+      if (result.status === 'expired' || result.status === 'denied') imProvisionSessions.delete(qrId)
+      sendJson(ctx.res, 200, result)
+      return
+    }
+    imProvisionSessions.delete(qrId)
+    const existing = (await imStore.listAccounts({ scope: 'user', provider: 'weixin', ownerUserId: person.id }))[0]
+    if (existing !== undefined) {
+      await imStore.revokeAccount(existing.id)
+    }
+    const created = await imStore.createAccount({
+      provider: 'weixin',
+      scope: 'user',
+      ownerUserId: person.id,
+      label: meta.label,
+      transportMode: 'plugin_gateway',
+      externalBotId: result.externalBotId ?? null,
+      credentials: result.credentials,
+      enabled: true,
+      createdBy: person.id,
+      maxPersonalAccounts: config.imGateway?.maxPersonalAccounts ?? 100,
+    })
+    void imGatewayClient.wake()
+    await store.audit({
+      actorType: 'user',
+      actorId: person.id,
+      action: 'im_account.personal_bound',
+      target: created.id,
+      detail: { provider: 'weixin', externalBotId: created.externalBotId ?? '' },
+    })
+    sendJson(ctx.res, 200, { status: 'confirmed', account: created })
+  })
+
+  router.delete(API.imPersonal + '/accounts/:id', async (ctx) => {
+    const { person } = await device(ctx, { touchActivity: true })
+    const id = ctx.params['id'] ?? ''
+    const row = await imStore.getAccountRow(id)
+    if (row === undefined || row.scope !== 'user' || row.owner_user_id !== person.id || row.revoked_at !== null) {
+      throw new HttpError(404, 'im_account_not_found')
+    }
+    await imStore.revokeAccount(id)
+    void imGatewayClient?.wake()
+    await store.audit({
+      actorType: 'user',
+      actorId: person.id,
+      action: 'im_account.personal_unbound',
+      target: id,
+      detail: { provider: row.provider },
+    })
+    sendJson(ctx.res, 200, { ok: true })
+  })
+
   router.get(API.imWebhookBase + '/:provider/webhook', async (ctx) => {
     const provider = String(ctx.params['provider'] ?? '')
     if (provider !== 'wecom') throw new HttpError(405, 'method_not_allowed')
@@ -5290,261 +5473,30 @@ export async function createApp(options: AppOptions): Promise<App> {
     const provider = providerRaw as ImProvider
     const rawBody = await readText(ctx.req, 256_000)
     const imCfg = config.imWebhook
-    let inbound
+    let verified
     if (provider === 'feishu') {
       if (imCfg?.feishu === undefined) throw new HttpError(404, 'im_provider_not_configured')
-      inbound = verifyFeishuWebhook(rawBody, ctx.req.headers, imCfg.feishu)
-      if (inbound.challenge !== undefined) {
-        sendJson(ctx.res, 200, { challenge: inbound.challenge })
+      verified = verifyFeishuWebhook(rawBody, ctx.req.headers, imCfg.feishu)
+      if (verified.challenge !== undefined) {
+        sendJson(ctx.res, 200, { challenge: verified.challenge })
         return
       }
     } else if (provider === 'dingtalk') {
       if (imCfg?.dingtalk === undefined) throw new HttpError(404, 'im_provider_not_configured')
-      inbound = verifyDingTalkWebhook(rawBody, ctx.req.headers, imCfg.dingtalk)
-    } else {
+      verified = verifyDingTalkWebhook(rawBody, ctx.req.headers, imCfg.dingtalk)
+    } else if (provider === 'wecom') {
       if (imCfg?.wecom === undefined) throw new HttpError(404, 'im_provider_not_configured')
-      inbound = verifyWeComWebhook(rawBody, ctx.url.searchParams, imCfg.wecom)
-      if (inbound.challenge !== undefined) {
+      verified = verifyWeComWebhook(rawBody, ctx.url.searchParams, imCfg.wecom)
+      if (verified.challenge !== undefined) {
         ctx.res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff' })
-        ctx.res.end(inbound.challenge)
+        ctx.res.end(verified.challenge)
         return
       }
+    } else {
+      throw new HttpError(404, 'im_provider_not_configured')
     }
-    if (inbound.dedupKey !== null) {
-      const fresh = await imGateway.recordWebhookDedup(provider, inbound.dedupKey)
-      if (!fresh) {
-        throw new HttpError(409, 'im_webhook_replay', 'duplicate IM webhook event rejected')
-      }
-    }
-    if (inbound.externalChatId === '' || (inbound.text === '' && inbound.approvalCallback === undefined)) {
-      sendJson(ctx.res, 200, { ok: true, ignored: true })
-      return
-    }
-    const binding = await imGateway.resolveBinding(provider, inbound.externalChatId)
-    if (binding === undefined) {
-      const hasDisabledBinding = await imGateway.hasAnyBinding(provider, inbound.externalChatId)
-      if (hasDisabledBinding) {
-        sendJson(ctx.res, 200, { ok: true, dispatched: false, reason: 'binding_disabled' })
-        return
-      }
-      const normalizedCmd = inbound.text.replace(/^(?:@[^\s]+\s+)+/u, '').trim().toLowerCase()
-      if (normalizedCmd === '/chatid' || normalizedCmd === '/dsmatrix id') {
-        const rateKey = `${provider}:${inbound.externalChatId}`
-        const nowMs = Date.now()
-        const windowStart = nowMs - 60_000
-        const recent = (imChatIdRateMap.get(rateKey) ?? []).filter((ts) => ts > windowStart)
-        if (recent.length >= 3) {
-          imChatIdRateMap.delete(rateKey)
-          imChatIdRateMap.set(rateKey, recent)
-          sendJson(ctx.res, 200, { ok: true, dispatched: false, reason: 'rate_limited' })
-          return
-        }
-        recent.push(nowMs)
-        imChatIdRateMap.delete(rateKey)
-        imChatIdRateMap.set(rateKey, recent)
-        if (imChatIdRateMap.size > 1000) {
-          for (const [k, timestamps] of imChatIdRateMap.entries()) {
-            const active = timestamps.filter((ts) => ts > windowStart)
-            if (active.length === 0) imChatIdRateMap.delete(k)
-          }
-          while (imChatIdRateMap.size > 1000) {
-            const oldestKey = imChatIdRateMap.keys().next().value
-            if (oldestKey === undefined) break
-            imChatIdRateMap.delete(oldestKey)
-          }
-        }
-        const sent = await imGateway.sendNotification(provider, inbound.externalChatId, {
-          title: 'DSMatrix 会话 ID',
-          body: `当前会话 ID（externalChatId）：\`${inbound.externalChatId}\`\n请将此 ID 提供给系统管理员，在管理控制台「IM 渠道绑定」中完成配置。`,
-          kind: 'run_result',
-        })
-        sendJson(ctx.res, 200, { ok: true, dispatched: false, reason: sent ? 'chat_id_replied' : 'chat_id_reply_failed', externalChatId: inbound.externalChatId })
-        return
-      }
-      sendJson(ctx.res, 200, { ok: true, dispatched: false, reason: 'no_binding' })
-      return
-    }
-    if (binding.external_user_id !== null) {
-      if (inbound.externalUserId === null || !safeEqual(inbound.externalUserId, binding.external_user_id)) {
-        await store.audit({
-          actorType: 'system',
-          action: 'im_webhook.rejected',
-          target: binding.id,
-          detail: { provider, reason: 'sender_not_allowed' },
-        })
-        sendJson(ctx.res, 200, { ok: true, dispatched: false, reason: 'sender_not_allowed' })
-        return
-      }
-    }
-    const targetPerson = await store.user(binding.target_user_id)
-    if (targetPerson === undefined || targetPerson.status !== 'active') {
-      sendJson(ctx.res, 200, { ok: true, dispatched: false, reason: 'target_user_inactive' })
-      return
-    }
-    if (targetPerson.role === 'secadmin' || targetPerson.role === 'auditor') {
-      await store.audit({
-        actorType: 'system',
-        action: 'im_webhook.rejected',
-        target: binding.id,
-        detail: { provider, reason: 'target_user_role_forbidden', role: targetPerson.role },
-      }).catch(() => undefined)
-      sendJson(ctx.res, 200, { ok: true, dispatched: false, reason: 'target_user_role_forbidden' })
-      return
-    }
-    // Interactive approval card callback from IM platform.
-    if (inbound.approvalCallback !== undefined) {
-      if (targetPerson.account_kind !== 'human') {
-        throw new HttpError(403, 'forbidden', 'approval card callback requires a human target user')
-      }
-      if (binding.external_user_id === null || inbound.externalUserId === null || !safeEqual(inbound.externalUserId, binding.external_user_id)) {
-        throw new HttpError(403, 'forbidden', 'approval card callback requires a sender-pinned IM binding')
-      }
-      const actor = await resolvePersonApprovalActor(targetPerson)
-      const decided = await approvalStore.decideApproval(inbound.approvalCallback.approvalId, actor, {
-        action: inbound.approvalCallback.action,
-        ...(inbound.approvalCallback.note !== undefined ? { note: inbound.approvalCallback.note } : {}),
-      })
-      await store.audit({
-        actorType: 'user',
-        actorId: targetPerson.id,
-        action: 'approval.decided_via_im',
-        target: decided.id,
-        detail: { provider, action: inbound.approvalCallback.action, status: decided.status },
-      })
-      sendJson(ctx.res, 200, { ok: true, approvalId: decided.id, status: decided.status })
-      return
-    }
-
-    let dispatchedRunId: string | null = null
-    if (binding.target_kind === 'service_job' && binding.target_job_id !== null) {
-      const job = await automationStore.getJob(binding.target_job_id)
-      if (job === undefined || job.enabled !== 1 || job.source_kind !== 'managed') {
-        sendJson(ctx.res, 200, { ok: true, dispatched: false, reason: 'job_disabled_or_missing' })
-        return
-      }
-      const jobOwner = await store.user(job.owner_user_id)
-      if (jobOwner === undefined || jobOwner.status !== 'active') {
-        sendJson(ctx.res, 200, { ok: true, dispatched: false, reason: 'job_owner_inactive' })
-        return
-      }
-      const run = await automationStore.enqueueRunForJob(job, 'im', binding.target_user_id, Date.now(), {
-        imProvider: provider,
-        imChatId: inbound.externalChatId,
-      })
-      dispatchedRunId = run.id
-    } else if (binding.target_kind === 'web_workspace') {
-      const wsPolicy = await composer.effectiveWorkspacePolicy(targetPerson)
-      if (!wsPolicy.cloudExecutionEnabled) {
-        await store.audit({
-          actorType: 'system',
-          action: 'im_webhook.rejected',
-          target: binding.id,
-          detail: { provider, reason: 'cloud_execution_disabled' },
-        })
-        void imGateway.sendNotification(provider, inbound.externalChatId, {
-          kind: 'run_result',
-          title: 'DSMatrix 云端工作区未开通',
-          body: '当前账号暂未开通云端工作区权限，请使用桌面客户端或联系管理员开通。',
-          actionUrl: `${config.publicUrl.replace(/\/+$/u, '')}/app/`,
-        }).catch(() => undefined)
-        sendJson(ctx.res, 200, { ok: true, dispatched: false, reason: 'cloud_execution_disabled' })
-        return
-      }
-      let ws = await webWorkspaceStore.getWorkspaceByUser(binding.target_user_id)
-      if (ws === undefined && config.orchestrator !== undefined) {
-        const tierSpec = resolveWorkspaceTierSpec(config, wsPolicy.defaultKind)
-        ws = await webWorkspaceStore.getOrCreateWorkspace(binding.target_user_id, {
-          diskQuotaBytes: tierSpec.diskQuotaBytes,
-          memoryLimitBytes: tierSpec.memoryLimitBytes,
-          workspaceKind: wsPolicy.defaultKind,
-        })
-      }
-      const targetDev = binding.target_device_id ?? ws?.device_id
-      if (targetDev !== null && targetDev !== undefined && targetDev !== '') {
-        const run = await automationStore.createMemberRun({
-          userId: binding.target_user_id,
-          triggeredBy: binding.target_user_id,
-          targetDeviceId: targetDev,
-          ...(ws !== undefined ? { targetWorkspaceId: ws.id } : {}),
-          prompt: inbound.text,
-          triggerKind: 'im',
-          imProvider: provider,
-          imChatId: inbound.externalChatId,
-        })
-        dispatchedRunId = run.id
-      } else if (ws !== undefined && orchestratorClient !== undefined) {
-        // Workspace has not completed Ed25519 bootstrap yet; enqueue first inside a serialized transaction
-        // so POST /v1/web/workspaces/bootstrap binds it atomically before waking the container.
-        const run = await automationStore.createMemberRun({
-          userId: binding.target_user_id,
-          triggeredBy: binding.target_user_id,
-          targetWorkspaceId: ws.id,
-          prompt: inbound.text,
-          triggerKind: 'im',
-          imProvider: provider,
-          imChatId: inbound.externalChatId,
-        })
-        dispatchedRunId = run.id
-      }
-      if (
-        ws !== undefined
-        && orchestratorClient !== undefined
-        && (
-          ws.status === 'sleeping'
-          || ws.status === 'error'
-          || ws.status === 'starting'
-          || ws.device_id === null
-          || (ws.status === 'running' && (ws.internal_endpoint === null || ws.internal_endpoint === ''))
-        )
-      ) {
-        const runIdForWake = dispatchedRunId
-        void webProxy.ensureWorkspaceRunning(ws, ws.device_id === null ? { forceVerify: true } : undefined)
-          .catch(async (err: unknown) => {
-            if (runIdForWake !== null) {
-              const message = err instanceof Error ? err.message : String(err)
-              await automationStore.markQueuedRunFailed(
-                runIdForWake,
-                'workspace_wake_failed',
-                `Cloud workspace failed to start: ${message}`,
-              ).catch(() => undefined)
-            }
-          })
-      }
-    } else if (binding.target_kind === 'computer_node' && binding.target_device_id !== null) {
-      const run = await automationStore.createMemberRun({
-        userId: binding.target_user_id,
-        triggeredBy: binding.target_user_id,
-        targetDeviceId: binding.target_device_id,
-        prompt: inbound.text,
-        triggerKind: 'im',
-        imProvider: provider,
-        imChatId: inbound.externalChatId,
-      })
-      dispatchedRunId = run.id
-    }
-    await store.audit({
-      actorType: 'system',
-      action: 'im_webhook.dispatched',
-      target: binding.id,
-      detail: {
-        provider,
-        externalChatId: inbound.externalChatId,
-        targetKind: binding.target_kind,
-        runId: dispatchedRunId ?? '',
-      },
-    })
-    if (dispatchedRunId !== null) {
-      const isAdminTarget = isFullOrSplitAdminRole(targetPerson.role)
-      void imGateway.sendNotification(provider, inbound.externalChatId, {
-        kind: 'run_result',
-        title: 'DSMatrix 已收到你的任务',
-        body: '任务已开始准备执行，完成后将在此发送结果通知。',
-        actionUrl: isAdminTarget
-          ? `${config.publicUrl.replace(/\/+$/u, '')}/console/#/runs/${encodeURIComponent(dispatchedRunId)}`
-          : `${config.publicUrl.replace(/\/+$/u, '')}/app/`,
-      }).catch(() => undefined)
-    }
-    sendJson(ctx.res, 200, { ok: true, dispatched: dispatchedRunId !== null, runId: dispatchedRunId })
+    const result = await imDispatch.handleInbound(webhookToCanonicalEvent(verified))
+    sendJson(ctx.res, 200, result)
   })
 
   async function offboard(userId: string): Promise<void> {
@@ -5567,7 +5519,21 @@ export async function createApp(options: AppOptions): Promise<App> {
     await composer.revokeGatewayKey(userId)
     await knowledgeStore.revokeUserTokens(userId)
     await market.revokeUserSkillTokens(userId)
-    await imGateway.disableBindingsForUser(userId)
+    const revokedAccountIds = await imStore.revokeUserAccounts(userId)
+    if (revokedAccountIds.length > 0) {
+      void imGatewayClient?.wake()
+      await store.audit({
+        actorType: 'system',
+        actorId: userId,
+        action: 'im_account.revoked_on_offboard',
+        target: userId,
+        detail: { accountIds: revokedAccountIds.join(',') },
+      }).catch(() => undefined)
+    }
+    await imStore.deleteSessionsForUser(userId)
+    await imStore.deleteUserLinksForUser(userId)
+    await imStore.invalidateBindCodesForUser(userId)
+    await imStore.disableBindingsForUser(userId)
     await automationStore.pauseAndRevokeForOffboard(userId)
     await db.run('DELETE FROM kb_subscriptions WHERE tenant_id = $1 AND user_id = $2', [store.tenantId, userId])
     await db.run("UPDATE devices SET status = 'revoked' WHERE tenant_id = $1 AND user_id = $2 AND status = 'active'", [store.tenantId, userId])
@@ -10416,6 +10382,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       cancelled: body['cancelled'] === true,
       ...(typeof body['finalReason'] === 'string' ? { finalReason: body['finalReason'] } : {}),
       ...(typeof body['errorSummary'] === 'string' ? { errorSummary: body['errorSummary'] } : {}),
+      ...(typeof body['assistantReplyText'] === 'string' ? { assistantReplyText: body['assistantReplyText'] } : {}),
     }
     const out = await automationStore.completeRun(ctx.params['id'] ?? '', runner.id, leaseToken, payload)
     sendJson(ctx.res, 200, out)
@@ -10488,6 +10455,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       target: created.id,
       detail: { kind: created.kind, runId, runnerId: runner.id, toolName: created.toolName ?? '' },
     })
+    void imOutbound.notifyApprovalCreated(created, run).catch(() => undefined)
     sendJson(ctx.res, 201, created)
   })
 
@@ -11414,33 +11382,306 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 200, decided)
   })
 
+  router.get('/admin/api/im-channels', async (ctx) => {
+    await requireFullRead(ctx)
+    const [accounts, personalCount] = await Promise.all([
+      imStore.listAccounts({ includeRevoked: false }),
+      imStore.countActivePersonalAccounts(),
+    ])
+    sendJson(ctx.res, 200, {
+      gatewayConfigured: imGatewayClient !== undefined,
+      maxPersonalAccounts: config.imGateway?.maxPersonalAccounts ?? 100,
+      activePersonalAccounts: personalCount,
+      capabilities: listImChannelCapabilities(),
+      accounts,
+    })
+  })
+
+  router.post('/admin/api/im-channels', async (ctx) => {
+    const me = await requireSystemWrite(ctx)
+    const body = await readJsonObject(ctx.req)
+    const providerRaw = String(body['provider'] ?? '')
+    if (!(IM_PROVIDERS as readonly string[]).includes(providerRaw)) {
+      throw new HttpError(400, 'invalid_im_provider')
+    }
+    const credentials: Record<string, string> = {}
+    if (body['credentials'] !== null && typeof body['credentials'] === 'object' && !Array.isArray(body['credentials'])) {
+      for (const [k, v] of Object.entries(body['credentials'] as Record<string, unknown>)) {
+        if (typeof v === 'string' && v.trim() !== '') credentials[k] = v.trim()
+      }
+    }
+    const endpoints = parseAndValidateImEndpoints(body['endpoints'])
+    const created = await imStore.createAccount({
+      provider: providerRaw as ImProvider,
+      scope: 'tenant',
+      label: typeof body['label'] === 'string' ? body['label'] : providerRaw,
+      transportMode: 'plugin_gateway',
+      externalBotId: typeof body['externalBotId'] === 'string' ? body['externalBotId'].trim() : (credentials['botId'] ?? credentials['appId'] ?? null),
+      credentials,
+      ...(endpoints !== undefined ? { endpoints } : {}),
+      enabled: body['enabled'] !== false,
+      poolTag: typeof body['poolTag'] === 'string' ? body['poolTag'] : 'default',
+      createdBy: me.id,
+    })
+    void imGatewayClient?.wake()
+    await store.audit({
+      actorType: 'admin',
+      actorId: me.id,
+      action: 'im_account.created',
+      target: created.id,
+      detail: { provider: created.provider, scope: created.scope, label: created.label },
+    })
+    sendJson(ctx.res, 201, created)
+  })
+
+  router.put('/admin/api/im-channels/:id', async (ctx) => {
+    const me = await requireSystemWrite(ctx)
+    const id = ctx.params['id'] ?? ''
+    const existingRow = await imStore.getAccountRow(id)
+    if (existingRow === undefined || existingRow.revoked_at !== null) throw new HttpError(404, 'im_account_not_found')
+    if (existingRow.scope !== 'tenant') {
+      throw new HttpError(403, 'forbidden', 'personal IM accounts cannot be modified by administrators; use /revoke instead')
+    }
+    const body = await readJsonObject(ctx.req)
+    let credentials: Record<string, string> | undefined
+    if (body['credentials'] !== null && typeof body['credentials'] === 'object' && !Array.isArray(body['credentials'])) {
+      credentials = {}
+      for (const [k, v] of Object.entries(body['credentials'] as Record<string, unknown>)) {
+        if (typeof v === 'string' && v.trim() !== '') credentials[k] = v.trim()
+      }
+      if (Object.keys(credentials).length === 0) credentials = undefined
+    }
+    const endpoints = parseAndValidateImEndpoints(body['endpoints'])
+    const updated = await imStore.updateAccount(id, {
+      ...(typeof body['label'] === 'string' ? { label: body['label'] } : {}),
+      ...(typeof body['externalBotId'] === 'string' ? { externalBotId: body['externalBotId'].trim() } : {}),
+      ...(credentials !== undefined ? { credentials } : {}),
+      ...(endpoints !== undefined ? { endpoints } : {}),
+      ...(typeof body['enabled'] === 'boolean' ? { enabled: body['enabled'] } : {}),
+      ...(typeof body['poolTag'] === 'string' ? { poolTag: body['poolTag'] } : {}),
+    })
+    void imGatewayClient?.wake()
+    await store.audit({
+      actorType: 'admin',
+      actorId: me.id,
+      action: 'im_account.updated',
+      target: updated.id,
+      detail: { provider: updated.provider, enabled: updated.enabled, revision: updated.revision },
+    })
+    sendJson(ctx.res, 200, updated)
+  })
+
+  router.delete('/admin/api/im-channels/:id', async (ctx) => {
+    const me = await requireSystemWrite(ctx)
+    const id = ctx.params['id'] ?? ''
+    const existingRow = await imStore.getAccountRow(id)
+    if (existingRow === undefined || existingRow.revoked_at !== null) throw new HttpError(404, 'im_account_not_found')
+    if (existingRow.scope !== 'tenant') {
+      throw new HttpError(403, 'forbidden', 'personal IM accounts must be revoked via /revoke')
+    }
+    const ok = await imStore.revokeAccount(id)
+    if (!ok) throw new HttpError(404, 'im_account_not_found')
+    void imGatewayClient?.wake()
+    await store.audit({
+      actorType: 'admin',
+      actorId: me.id,
+      action: 'im_account.deleted',
+      target: id,
+    })
+    sendJson(ctx.res, 200, { ok: true })
+  })
+
+  router.post('/admin/api/im-channels/:id/revoke', async (ctx) => {
+    const { me, caps } = await requireConsoleSession(ctx)
+    if (!caps.canManageSystem && !caps.canManageSecurity) {
+      throw new HttpError(403, 'forbidden', 'only system or security administrators may revoke IM channel accounts')
+    }
+    const id = ctx.params['id'] ?? ''
+    const ok = await imStore.revokeAccount(id)
+    if (!ok) throw new HttpError(404, 'im_account_not_found')
+    void imGatewayClient?.wake()
+    await store.audit({
+      actorType: 'admin',
+      actorId: me.id,
+      action: 'im_account.revoked',
+      target: id,
+    })
+    sendJson(ctx.res, 200, { ok: true })
+  })
+
+  router.post('/admin/api/im-channels/:id/doctor', async (ctx) => {
+    await requireSystemWrite(ctx)
+    if (imGatewayClient === undefined) throw new HttpError(503, 'im_gateway_not_configured')
+    const id = ctx.params['id'] ?? ''
+    const row = await imStore.getAccountRow(id)
+    if (row === undefined || row.revoked_at !== null) throw new HttpError(404, 'im_account_not_found')
+    if (row.scope !== 'tenant') {
+      throw new HttpError(403, 'forbidden', 'cannot run diagnostics on personal IM accounts')
+    }
+    const cfg = imStore.unsealAccountConfig(row)
+    const report = await imGatewayClient.doctor({
+      accountId: row.id,
+      provider: row.provider,
+      credentials: cfg.credentials,
+      ...(cfg.endpoints !== undefined ? { endpoints: cfg.endpoints } : {}),
+    })
+    sendJson(ctx.res, 200, report)
+  })
+
+  router.get('/admin/api/im-channels/:id/chats', async (ctx) => {
+    await requireSystemWrite(ctx)
+    const id = ctx.params['id'] ?? ''
+    const row = await imStore.getAccountRow(id)
+    if (row === undefined || row.revoked_at !== null) throw new HttpError(404, 'im_account_not_found')
+    if (row.scope !== 'tenant') {
+      throw new HttpError(403, 'forbidden', 'cannot list chats for personal IM accounts')
+    }
+    if (imGatewayClient === undefined) {
+      sendJson(ctx.res, 200, { groups: [] })
+      return
+    }
+    const groups = await imGatewayClient.listGroups(id)
+    sendJson(ctx.res, 200, { groups })
+  })
+
+  router.post('/admin/api/im-channels/provision/start', async (ctx) => {
+    const me = await requireSystemWrite(ctx)
+    if (imGatewayClient === undefined) throw new HttpError(503, 'im_gateway_not_configured')
+    const body = await readJsonObject(ctx.req)
+    const providerRaw = String(body['provider'] ?? '')
+    if (!(IM_PROVIDERS as readonly string[]).includes(providerRaw)) {
+      throw new HttpError(400, 'invalid_im_provider')
+    }
+    const label = typeof body['label'] === 'string' && body['label'].trim() !== '' ? body['label'].trim() : providerRaw
+    pruneImProvisionSessions()
+    const session = await imGatewayClient.startProvision({
+      provider: providerRaw,
+      label,
+      ...(typeof body['product'] === 'string' ? { product: body['product'] } : {}),
+    })
+    imProvisionSessions.set(session.sessionId, {
+      scope: 'tenant',
+      ownerUserId: me.id,
+      provider: providerRaw as ImProvider,
+      label,
+      expiresAt: session.expiresAt,
+    })
+    sendJson(ctx.res, 201, session)
+  })
+
+  router.get('/admin/api/im-channels/provision/poll/:id', async (ctx) => {
+    const me = await requireSystemWrite(ctx)
+    if (imGatewayClient === undefined) throw new HttpError(503, 'im_gateway_not_configured')
+    pruneImProvisionSessions()
+    const qrId = ctx.params['id'] ?? ''
+    const meta = imProvisionSessions.get(qrId)
+    if (meta === undefined || meta.scope !== 'tenant') {
+      throw new HttpError(404, 'provision_session_not_found')
+    }
+    const result = await imGatewayClient.pollProvision(qrId)
+    if (result.status !== 'confirmed') {
+      if (result.status === 'expired' || result.status === 'denied') imProvisionSessions.delete(qrId)
+      sendJson(ctx.res, 200, result)
+      return
+    }
+    imProvisionSessions.delete(qrId)
+    // Seal credentials server-side; never expose plaintext tokens to the console browser.
+    const created = await imStore.createAccount({
+      provider: meta.provider,
+      scope: 'tenant',
+      label: meta.label,
+      transportMode: 'plugin_gateway',
+      externalBotId: result.externalBotId ?? null,
+      credentials: result.credentials,
+      enabled: true,
+      createdBy: me.id,
+    })
+    void imGatewayClient.wake()
+    await store.audit({
+      actorType: 'admin',
+      actorId: me.id,
+      action: 'im_account.created',
+      target: created.id,
+      detail: { provider: created.provider, scope: created.scope, label: created.label },
+    })
+    sendJson(ctx.res, 200, { status: 'confirmed', account: created })
+  })
+
+  router.post('/admin/api/im-bind-codes', async (ctx) => {
+    const me = await requireSystemWrite(ctx)
+    const body = await readJsonObject(ctx.req)
+    const accountId = typeof body['accountId'] === 'string' ? body['accountId'].trim() : ''
+    const account = accountId !== '' ? await imStore.getAccountRow(accountId) : undefined
+    if (accountId !== '' && (account === undefined || account.scope !== 'tenant' || account.revoked_at !== null)) {
+      throw new HttpError(404, 'im_account_not_found')
+    }
+    const providerRaw = account?.provider ?? String(body['provider'] ?? '')
+    if (!(IM_PROVIDERS as readonly string[]).includes(providerRaw)) {
+      throw new HttpError(400, 'invalid_im_provider')
+    }
+    const targetKind = String(body['targetKind'] ?? '') as ImBindingTargetKind
+    if (targetKind !== 'service_job' && targetKind !== 'computer_node') {
+      throw new HttpError(400, 'invalid_target_kind', 'group bind code only supports service_job or computer_node')
+    }
+    const allowedUserIds = Array.isArray(body['allowedUserIds']) ? body['allowedUserIds'].map(String).filter(Boolean) : []
+    const allowedDeptIds = Array.isArray(body['allowedDeptIds']) ? body['allowedDeptIds'].map(String).filter(Boolean) : []
+    if (targetKind === 'computer_node' && allowedUserIds.length === 0 && allowedDeptIds.length === 0) {
+      throw new HttpError(400, 'group_allowlist_required', 'computer_node group bind code requires allowedUserIds or allowedDeptIds')
+    }
+    const created = await imStore.createBindCode({
+      kind: 'group_binding',
+      accountId,
+      provider: providerRaw as ImProvider,
+      targetKind,
+      targetUserId: typeof body['targetUserId'] === 'string' ? body['targetUserId'] : null,
+      targetJobId: typeof body['targetJobId'] === 'string' ? body['targetJobId'] : null,
+      targetDeviceId: typeof body['targetDeviceId'] === 'string' ? body['targetDeviceId'] : null,
+      allowedUserIds,
+      allowedDeptIds,
+      allowPromptOverride: body['allowPromptOverride'] === true,
+      createdBy: me.id,
+    })
+    await store.audit({
+      actorType: 'admin',
+      actorId: me.id,
+      action: 'im_bind_code.created',
+      target: created.id,
+      detail: { provider: providerRaw, accountId, targetKind },
+    })
+    sendJson(ctx.res, 201, created)
+  })
+
   router.get('/admin/api/im-bindings', async (ctx) => {
     await requireFullRead(ctx)
     const rawProvider = ctx.url.searchParams.get('provider') ?? undefined
     const provider = rawProvider !== undefined && (IM_PROVIDERS as readonly string[]).includes(rawProvider)
       ? rawProvider as ImProvider
       : undefined
-    const bindings = await imGateway.listBindings(provider)
+    const bindings = await imStore.listBindings(provider)
     const imCfg = config.imWebhook
     const configured = {
       feishu: Boolean(imCfg?.feishu && (imCfg.feishu.encryptKey || imCfg.feishu.verificationToken)),
       dingtalk: Boolean(imCfg?.dingtalk?.signSecret),
       wecom: Boolean(imCfg?.wecom && imCfg.wecom.callbackToken && imCfg.wecom.callbackAesKey && imCfg.wecom.corpId),
     }
-    sendJson(ctx.res, 200, { bindings, configured, publicUrl: config.publicUrl })
+    sendJson(ctx.res, 200, { bindings, configured, gatewayConfigured: imGatewayClient !== undefined, publicUrl: config.publicUrl })
   })
 
   router.post('/admin/api/im-bindings', async (ctx) => {
     const me = await requireSystemWrite(ctx)
     const body = await readJsonObject(ctx.req)
-    const saved = await imGateway.saveBinding({
+    const saved = await imStore.saveBinding({
       provider: String(body['provider'] ?? '') as ImProvider,
+      accountId: typeof body['accountId'] === 'string' ? body['accountId'] : '',
       externalChatId: String(body['externalChatId'] ?? ''),
       externalUserId: typeof body['externalUserId'] === 'string' ? body['externalUserId'] : null,
       targetKind: String(body['targetKind'] ?? '') as ImBindingTargetKind,
       targetUserId: String(body['targetUserId'] ?? ''),
       targetDeviceId: typeof body['targetDeviceId'] === 'string' ? body['targetDeviceId'] : null,
       targetJobId: typeof body['targetJobId'] === 'string' ? body['targetJobId'] : null,
+      allowedUserIds: Array.isArray(body['allowedUserIds']) ? body['allowedUserIds'].map(String) : undefined,
+      allowedDeptIds: Array.isArray(body['allowedDeptIds']) ? body['allowedDeptIds'].map(String) : undefined,
+      allowPromptOverride: body['allowPromptOverride'] === true,
       enabled: body['enabled'] !== false,
     }, me.id)
     await store.audit({
@@ -11448,7 +11689,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       actorId: me.id,
       action: 'im_binding.created',
       target: saved.id,
-      detail: { provider: saved.provider, externalChatId: saved.externalChatId, targetKind: saved.targetKind },
+      detail: { provider: saved.provider, accountId: saved.accountId, externalChatId: saved.externalChatId, targetKind: saved.targetKind },
     })
     sendJson(ctx.res, 201, saved)
   })
@@ -11457,14 +11698,18 @@ export async function createApp(options: AppOptions): Promise<App> {
     const me = await requireSystemWrite(ctx)
     const body = await readJsonObject(ctx.req)
     const id = ctx.params['id'] ?? ''
-    const saved = await imGateway.saveBinding({
+    const saved = await imStore.saveBinding({
       provider: String(body['provider'] ?? '') as ImProvider,
+      accountId: typeof body['accountId'] === 'string' ? body['accountId'] : '',
       externalChatId: String(body['externalChatId'] ?? ''),
       externalUserId: typeof body['externalUserId'] === 'string' ? body['externalUserId'] : null,
       targetKind: String(body['targetKind'] ?? '') as ImBindingTargetKind,
       targetUserId: String(body['targetUserId'] ?? ''),
       targetDeviceId: typeof body['targetDeviceId'] === 'string' ? body['targetDeviceId'] : null,
       targetJobId: typeof body['targetJobId'] === 'string' ? body['targetJobId'] : null,
+      allowedUserIds: Array.isArray(body['allowedUserIds']) ? body['allowedUserIds'].map(String) : undefined,
+      allowedDeptIds: Array.isArray(body['allowedDeptIds']) ? body['allowedDeptIds'].map(String) : undefined,
+      allowPromptOverride: body['allowPromptOverride'] === true,
       enabled: body['enabled'] !== false,
     }, me.id, id)
     await store.audit({
@@ -11480,7 +11725,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   router.delete('/admin/api/im-bindings/:id', async (ctx) => {
     const me = await requireSystemWrite(ctx)
     const id = ctx.params['id'] ?? ''
-    const deleted = await imGateway.deleteBinding(id)
+    const deleted = await imStore.deleteBinding(id)
     if (!deleted) throw new HttpError(404, 'im_binding_not_found')
     await store.audit({
       actorType: 'admin',
@@ -12298,7 +12543,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   server.requestTimeout = 300_000
 
   return {
-    server, store, metering, market, runtimePacks, clientReleases, auth, composer, securityStore, automationStore, approvalStore, imGateway, webWorkspaceStore, webProxy, scheduler,
+    server, store, metering, market, runtimePacks, clientReleases, auth, composer, securityStore, automationStore, approvalStore, imStore, imOutbound, imDispatch, webWorkspaceStore, webProxy, scheduler,
     reconcileWorkspacesNow: reconcileWorkspaceRuntimes,
     runWorkspaceRetentionNow: runWorkspaceRetention,
     get directory() { return directory },
@@ -12339,6 +12584,8 @@ export async function createApp(options: AppOptions): Promise<App> {
       server.closeIdleConnections()
       await closing
       await scheduler.stop()
+      await imOutbound.stopWorker()
+      imProvisionSessions.clear()
       await stopRetention()
       await identityChain
       await directory?.stop()

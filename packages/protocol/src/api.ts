@@ -92,6 +92,8 @@ export const API = {
   approvals: '/v1/approvals',
   /** Enterprise IM provider webhook ingress base path (protocol >= 16). */
   imWebhookBase: '/v1/im',
+  /** Member personal IM channel status, bind code, and personal Weixin QR binding base path. */
+  imPersonal: '/v1/im/personal',
   /** Device-targeted run poll for computer_node / web_managed / remote-enabled desktop (protocol >= 16). */
   deviceRunsPoll: '/v1/device/runs/poll',
   /** Device-targeted run lifecycle base path (heartbeat/events/artifacts/complete) (protocol >= 16). */

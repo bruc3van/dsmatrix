@@ -964,6 +964,60 @@ export function registerProIpcHandlers(deps: ProIpcHandlerDeps): void {
       return { ok: false, error: error instanceof Error ? error.message : String(error) }
     }
   })
+  ipcMain.handle(PRO_IPC.enterprisePersonalImGet, async (event) => {
+    deps.assertProductSender(event)
+    try {
+      const im = await deps.enterprise.getPersonalIm()
+      return { ok: true, im }
+    } catch (error) {
+      const code = (error as { code?: unknown })?.code
+      return { ok: false, error: typeof code === 'string' && code.trim() !== '' ? code.trim() : error instanceof Error ? error.message : String(error) }
+    }
+  })
+  ipcMain.handle(PRO_IPC.enterpriseImBindCodeCreate, async (event, provider: unknown, accountId?: unknown) => {
+    deps.assertProductSender(event)
+    if (typeof provider !== 'string' || provider.trim() === '') return { ok: false, error: 'invalid_im_provider' }
+    const validAccountId = typeof accountId === 'string' && accountId.trim() !== '' ? accountId.trim() : undefined
+    try {
+      const bindCode = await deps.enterprise.createPersonalImBindCode(provider.trim(), validAccountId)
+      return { ok: true, bindCode }
+    } catch (error) {
+      const code = (error as { code?: unknown })?.code
+      return { ok: false, error: typeof code === 'string' && code.trim() !== '' ? code.trim() : error instanceof Error ? error.message : String(error) }
+    }
+  })
+  ipcMain.handle(PRO_IPC.enterpriseWeixinQrStart, async (event) => {
+    deps.assertProductSender(event)
+    try {
+      const session = await deps.enterprise.startPersonalWeixinQr()
+      return { ok: true, session }
+    } catch (error) {
+      const code = (error as { code?: unknown })?.code
+      return { ok: false, error: typeof code === 'string' && code.trim() !== '' ? code.trim() : error instanceof Error ? error.message : String(error) }
+    }
+  })
+  ipcMain.handle(PRO_IPC.enterpriseWeixinQrPoll, async (event, qrId: unknown) => {
+    deps.assertProductSender(event)
+    if (typeof qrId !== 'string' || qrId.trim() === '') return { ok: false, error: 'invalid_qr_id' }
+    try {
+      const result = await deps.enterprise.pollPersonalWeixinQr(qrId.trim())
+      return { ok: true, result }
+    } catch (error) {
+      const code = (error as { code?: unknown })?.code
+      return { ok: false, error: typeof code === 'string' && code.trim() !== '' ? code.trim() : error instanceof Error ? error.message : String(error) }
+    }
+  })
+  ipcMain.handle(PRO_IPC.enterpriseImAccountUnbind, async (event, accountId: unknown) => {
+    deps.assertProductSender(event)
+    if (typeof accountId !== 'string' || accountId.trim() === '') return { ok: false, error: 'invalid_account_id' }
+    try {
+      await deps.enterprise.unbindPersonalImAccount(accountId.trim())
+      return { ok: true }
+    } catch (error) {
+      const code = (error as { code?: unknown })?.code
+      return { ok: false, error: typeof code === 'string' && code.trim() !== '' ? code.trim() : error instanceof Error ? error.message : String(error) }
+    }
+  })
   ipcMain.handle(PRO_IPC.enterpriseRuns, async (event, status?: unknown) => {
     deps.assertProductSender(event)
     let validStatus: string | undefined

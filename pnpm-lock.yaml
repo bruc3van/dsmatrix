@@ -16,6 +16,12 @@ importers:
       '@dsmatrix/browser-pool':
         specifier: workspace:*
         version: link:packages/browser-pool
+      '@dsmatrix/im-adapters':
+        specifier: workspace:*
+        version: link:packages/im-adapters
+      '@dsmatrix/im-gateway':
+        specifier: workspace:*
+        version: link:packages/im-gateway
       '@dsmatrix/orchestrator':
         specifier: workspace:*
         version: link:packages/orchestrator
@@ -82,6 +88,12 @@ importers:
       '@dsmatrix/browser-pool':
         specifier: workspace:*
         version: link:../../packages/browser-pool
+      '@dsmatrix/im-adapters':
+        specifier: workspace:*
+        version: link:../../packages/im-adapters
+      '@dsmatrix/im-gateway':
+        specifier: workspace:*
+        version: link:../../packages/im-gateway
       '@dsmatrix/orchestrator':
         specifier: workspace:*
         version: link:../../packages/orchestrator
@@ -119,6 +131,21 @@ importers:
       '@dsmatrix/security-policy':
         specifier: workspace:*
         version: link:../security-policy
+
+  packages/im-adapters:
+    dependencies:
+      '@dsmatrix/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+
+  packages/im-gateway:
+    dependencies:
+      '@dsmatrix/im-adapters':
+        specifier: workspace:*
+        version: link:../im-adapters
+      '@dsmatrix/protocol':
+        specifier: workspace:*
+        version: link:../protocol
 
   packages/knowledge-plugin: {}
 

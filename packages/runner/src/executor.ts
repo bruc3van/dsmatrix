@@ -37,6 +37,7 @@ import {
   type RunnerHeartbeatResponse,
   type RunnerLeasedRun,
 } from '@dsmatrix/protocol'
+import { redactAndCapReplyText } from './reply-extract.ts'
 import {
   applyDesiredState,
   LOCKED_OVERLAY_FILENAME,
@@ -566,6 +567,7 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
     let stdoutBuffer = ''
     let droppingOversizedLine = false
     let stderrTail = ''
+    let stdoutFinalReplyText: string | undefined
     const processLine = (line: string): void => {
       const trimmed = line.trim()
       if (trimmed === '') return
@@ -586,6 +588,10 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
           finalReason = String((reasonObj as Record<string, unknown>)['kind'])
         } else if (typeof reasonObj === 'string') {
           finalReason = reasonObj
+        }
+        if (typeof ev['text'] === 'string' && ev['text'].trim() !== '') {
+          const capped = redactAndCapReplyText(ev['text'])
+          if (capped !== undefined) stdoutFinalReplyText = capped
         }
       } else if (ev['type'] === 'error' && typeof ev['message'] === 'string') {
         errorSummary = redactErrorSummary(ev['message'])
@@ -644,6 +650,8 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
     if (killTimer !== undefined) clearTimeout(killTimer)
     if (options.signal !== undefined) options.signal.removeEventListener('abort', onAbort)
 
+    const bridgeReplyText = bridge.getFinalAssistantReplyText()
+    const assistantReplyText = stdoutFinalReplyText ?? bridgeReplyText
     await bridge.close()
     bridge = undefined
 
@@ -664,6 +672,7 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
             cancelled,
             ...(finalReason !== undefined ? { finalReason } : {}),
             ...(errorSummary !== undefined ? { errorSummary } : {}),
+            ...(assistantReplyText !== undefined ? { assistantReplyText } : {}),
           } satisfies RunnerCompleteRequest,
           fetchImpl: doFetch,
         })

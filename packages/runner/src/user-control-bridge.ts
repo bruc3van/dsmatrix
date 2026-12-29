@@ -72,6 +72,11 @@ export interface UserControlBridgeBackend {
   getApprovalScreenshotDataUrl?: (id: string) => Promise<string | null>
   setVncSession?: (action: 'start' | 'stop') => Promise<{ ok: boolean; active?: boolean }>
   getWorkspace?: () => Promise<unknown>
+  getPersonalIm?: () => Promise<unknown>
+  createPersonalImBindCode?: (provider: string, accountId?: string) => Promise<unknown>
+  startPersonalWeixinQr?: () => Promise<unknown>
+  pollPersonalWeixinQr?: (qrId: string) => Promise<unknown>
+  unbindPersonalImAccount?: (accountId: string) => Promise<unknown>
   escalateWorkspace?: (payload: Record<string, unknown>, signal?: AbortSignal) => Promise<{ status: number; data: Record<string, unknown> }>
   ackWorkspaceEscalation?: (payload: Record<string, unknown>, signal?: AbortSignal) => Promise<{ status: number; data: Record<string, unknown> }>
   reportWorkspaceGuiActivity?: (signal?: AbortSignal) => Promise<void>
@@ -113,6 +118,7 @@ export interface HostRunCompletePayload {
   cancelled: boolean
   finalReason?: string
   errorSummary?: string
+  assistantReplyText?: string
 }
 
 export interface UserControlBridgeHandle {
@@ -391,6 +397,7 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
             cancelled: body['cancelled'] === true,
             ...(typeof body['finalReason'] === 'string' ? { finalReason: body['finalReason'] } : {}),
             ...(typeof body['errorSummary'] === 'string' ? { errorSummary: body['errorSummary'] } : {}),
+            ...(typeof body['assistantReplyText'] === 'string' && body['assistantReplyText'] !== '' ? { assistantReplyText: body['assistantReplyText'] } : {}),
           })
         }
         sendJson(res, 200, { ok: true })
@@ -747,6 +754,53 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
         sendJson(res, out.status, out.data)
         return
       }
+      if (method === 'GET' && path === '/im/personal') {
+        if (options.backend.getPersonalIm === undefined) {
+          sendJson(res, 501, { ok: false, error: 'not_supported' })
+          return
+        }
+        sendJson(res, 200, await options.backend.getPersonalIm())
+        return
+      }
+      if (method === 'POST' && path === '/im/personal/bind-code') {
+        if (options.backend.createPersonalImBindCode === undefined) {
+          req.resume()
+          sendJson(res, 501, { ok: false, error: 'not_supported' })
+          return
+        }
+        const body = await readJson(req)
+        const provider = typeof body['provider'] === 'string' ? body['provider'] : 'wecom'
+        const accountId = typeof body['accountId'] === 'string' ? body['accountId'] : undefined
+        sendJson(res, 201, await options.backend.createPersonalImBindCode(provider, accountId))
+        return
+      }
+      if (method === 'POST' && path === '/im/personal/weixin/qr/start') {
+        await readJson(req)
+        if (options.backend.startPersonalWeixinQr === undefined) {
+          sendJson(res, 501, { ok: false, error: 'not_supported' })
+          return
+        }
+        sendJson(res, 201, await options.backend.startPersonalWeixinQr())
+        return
+      }
+      const wxPollMatch = /^\/im\/personal\/weixin\/qr\/poll\/([^/]+)$/u.exec(path)
+      if (method === 'GET' && wxPollMatch !== null) {
+        if (options.backend.pollPersonalWeixinQr === undefined) {
+          sendJson(res, 501, { ok: false, error: 'not_supported' })
+          return
+        }
+        sendJson(res, 200, await options.backend.pollPersonalWeixinQr(safeDecodeParam(wxPollMatch[1] ?? '')))
+        return
+      }
+      const imUnbindMatch = /^\/im\/personal\/accounts\/([^/]+)$/u.exec(path)
+      if (method === 'DELETE' && imUnbindMatch !== null) {
+        if (options.backend.unbindPersonalImAccount === undefined) {
+          sendJson(res, 501, { ok: false, error: 'not_supported' })
+          return
+        }
+        sendJson(res, 200, await options.backend.unbindPersonalImAccount(safeDecodeParam(imUnbindMatch[1] ?? '')))
+        return
+      }
       if (method === 'POST' && path === '/workspace/escalate-ack') {
         if (options.backend.ackWorkspaceEscalation === undefined) {
           req.resume()
@@ -799,7 +853,10 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
           ? (err as { httpStatus: number }).httpStatus
           : 500
       const status = Number.isInteger(rawStatus) && rawStatus >= 100 && rawStatus <= 599 ? rawStatus : 500
-      const message = err instanceof Error ? err.message : String(err)
+      const rawCode = (err as { code?: unknown })?.code
+      const message = typeof rawCode === 'string' && rawCode.trim() !== ''
+        ? rawCode.trim()
+        : err instanceof Error ? err.message : String(err)
       if (!res.headersSent) {
         if (status === 413) res.setHeader('connection', 'close')
         sendJson(res, status, { ok: false, error: message })

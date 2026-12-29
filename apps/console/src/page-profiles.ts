@@ -1592,6 +1592,98 @@ function toolsTab(draft: ProfileDraft, changed: () => void, writable: boolean): 
             field(t('云端隔离浏览器'), browserPoolSeg, t('为 Web 工作区与后台执行节点提供不保留登录态的隔离浏览器')),
             field(t('虚拟桌面闲置自动切回时长（分钟）'), h('div', {}, demoteInput, demoteError), t('范围 5–1440 分钟；多场景包合并取最小值，管理员锁定工作区类型时不受影响')))
         })(),
+        (() => {
+          const cleanupIm = (): void => {
+            if (spec.im !== undefined && Object.keys(spec.im).length === 0) {
+              delete spec.im
+            }
+          }
+          const im = spec.im
+          const activeDmMode: 'unset' | 'enabled' | 'disabled' = im?.personalDmMode === 'enabled'
+            ? 'enabled'
+            : im?.personalDmMode === 'disabled'
+              ? 'disabled'
+              : 'unset'
+          const activeWeixinMode: 'unset' | 'enabled' | 'disabled' = im?.personalWeixinMode === 'enabled'
+            ? 'enabled'
+            : im?.personalWeixinMode === 'disabled'
+              ? 'disabled'
+              : 'unset'
+          const activeReplyMode: 'unset' | 'summary' | 'status_only' = im?.replyBodyMode === 'summary'
+            ? 'summary'
+            : im?.replyBodyMode === 'status_only'
+              ? 'status_only'
+              : 'unset'
+
+          const dmSeg = segmentedControl(
+            [
+              { id: 'unset', label: t('继承默认'), disabled: !writable },
+              { id: 'enabled', label: t('允许'), disabled: !writable },
+              { id: 'disabled', label: t('禁止'), disabled: !writable },
+            ],
+            activeDmMode,
+            {
+              ariaLabel: t('个人 IM 私聊调度'),
+              onchange: (val) => {
+                if (!writable) return
+                spec.im ??= {}
+                if (val === 'enabled' || val === 'disabled') spec.im.personalDmMode = val
+                else delete spec.im.personalDmMode
+                cleanupIm()
+                redraw('[data-im-personal-dm] [aria-checked="true"], [data-im-personal-dm] [aria-pressed="true"]')
+              },
+            },
+          )
+          dmSeg.setAttribute('data-im-personal-dm', '')
+
+          const weixinSeg = segmentedControl(
+            [
+              { id: 'unset', label: t('继承默认'), disabled: !writable },
+              { id: 'enabled', label: t('允许'), disabled: !writable },
+              { id: 'disabled', label: t('禁止'), disabled: !writable },
+            ],
+            activeWeixinMode,
+            {
+              ariaLabel: t('个人微信扫码接入'),
+              onchange: (val) => {
+                if (!writable) return
+                spec.im ??= {}
+                if (val === 'enabled' || val === 'disabled') spec.im.personalWeixinMode = val
+                else delete spec.im.personalWeixinMode
+                cleanupIm()
+                redraw('[data-im-personal-weixin] [aria-checked="true"], [data-im-personal-weixin] [aria-pressed="true"]')
+              },
+            },
+          )
+          weixinSeg.setAttribute('data-im-personal-weixin', '')
+
+          const replySeg = segmentedControl(
+            [
+              { id: 'unset', label: t('继承默认'), disabled: !writable },
+              { id: 'summary', label: t('脱敏正文摘要'), disabled: !writable },
+              { id: 'status_only', label: t('仅状态与链接'), disabled: !writable },
+            ],
+            activeReplyMode,
+            {
+              ariaLabel: t('IM 回传内容模式'),
+              onchange: (val) => {
+                if (!writable) return
+                spec.im ??= {}
+                if (val === 'summary' || val === 'status_only') spec.im.replyBodyMode = val
+                else delete spec.im.replyBodyMode
+                cleanupIm()
+                redraw('[data-im-reply-body] [aria-checked="true"], [data-im-reply-body] [aria-pressed="true"]')
+              },
+            },
+          )
+          replySeg.setAttribute('data-im-reply-body', '')
+
+          return h('div', {},
+            h('div', { class: 'section-title' }, t('IM 会话调度')),
+            field(t('个人 IM 私聊调度'), dmSeg, t('允许成员通过企业机器人私聊发起云端任务并接收审批通知；多场景包合并时禁止优先')),
+            field(t('个人微信扫码接入'), weixinSeg, t('允许成员在工作台扫码绑定个人微信；需服务端启用 IM 网关与云端执行权限，多场景包合并时禁止优先')),
+            field(t('IM 回传内容模式'), replySeg, t('控制任务结果回传 IM 时是否附带脱敏后的正文摘要；多场景包合并时「仅状态与链接」优先')))
+        })(),
       ],
     })
   }

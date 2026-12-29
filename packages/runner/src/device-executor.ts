@@ -68,6 +68,7 @@ import { cleanupRunDirectory, type SpawnSpec } from './executor.ts'
 import { pruneSkillBundleCache } from './skill-cache.ts'
 import { rebaseDesiredStateServerOrigin } from './server-origin-rebase.ts'
 import { createLeaseMonitor, isTerminalLeaseError } from './lease-guard.ts'
+import { extractAssistantTextFromPayload, redactAndCapReplyText } from './reply-extract.ts'
 import type { HostRunCompletePayload, HostRunDispatchRequest } from './user-control-bridge.ts'
 
 const RUN_ID_SAFE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u
@@ -411,6 +412,7 @@ async function startDeviceRunBridge(params: {
   leaseToken: string
   callbacks: DeviceRunCallbacks
   getCapturedSessionId?: () => string | undefined
+  onAssistantReplyText?: (text: string) => void
   onHandedOff?: () => void
 }): Promise<{ socketEndpoint: string; token: string; close(): Promise<void> }> {
   const readJsonObjectBody = async (req: http.IncomingMessage, maxBytes: number): Promise<Record<string, unknown>> => {
@@ -458,6 +460,14 @@ async function startDeviceRunBridge(params: {
       if (method === 'POST' && path === '/events') {
         const raw = await readRawBody(req, MAX_BRIDGE_EVENTS_BYTES)
         const parsed = JSON.parse(raw.toString('utf8')) as RunnerEventsBatchRequest
+        if (params.onAssistantReplyText !== undefined && Array.isArray(parsed.events)) {
+          for (const ev of parsed.events) {
+            if (ev?.eventType === 'assistant/message') {
+              const extracted = extractAssistantTextFromPayload(ev.payload)
+              if (extracted !== undefined && extracted !== '') params.onAssistantReplyText(extracted)
+            }
+          }
+        }
         const out = await params.callbacks.postEvents(params.runId, params.leaseToken, parsed)
         sendJson(res, 200, out)
         return
@@ -904,6 +914,9 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
         cancelled: finalCancelled,
         ...(finalReason !== undefined ? { finalReason } : {}),
         ...(errorSummary !== undefined ? { errorSummary } : {}),
+        ...(outcome.assistantReplyText !== undefined && outcome.assistantReplyText !== ''
+          ? { assistantReplyText: outcome.assistantReplyText }
+          : {}),
       }).catch((err: unknown) => {
         if (!isTerminalLeaseError(err)) {
           // Completion failure logged by caller via returned state.
@@ -971,6 +984,7 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
 
   let runBridge: Awaited<ReturnType<typeof startDeviceRunBridge>> | undefined
   let dshSessionId: string | undefined = run.dshSessionId
+  let finalAssistantReplyText: string | undefined
   let finalReason: string | undefined
   let errorSummary: string | undefined
   let exitCode: number | null = null
@@ -994,6 +1008,7 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
       leaseToken: run.leaseToken,
       callbacks,
       getCapturedSessionId: () => dshSessionId,
+      onAssistantReplyText: (text) => { finalAssistantReplyText = text },
       onHandedOff: () => {
         handedOff = true
         stopHeadlessLeaseMonitor?.()
@@ -1200,6 +1215,10 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
         } else if (typeof reasonObj === 'string') {
           finalReason = reasonObj
         }
+        if (typeof ev['text'] === 'string' && ev['text'].trim() !== '') {
+          const capped = redactAndCapReplyText(ev['text'])
+          if (capped !== undefined) finalAssistantReplyText = capped
+        }
       } else if (ev['type'] === 'error' && typeof ev['message'] === 'string') {
         errorSummary = redactErrorSummary(ev['message'])
       }
@@ -1269,6 +1288,9 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
         cancelled,
         ...(finalReason !== undefined ? { finalReason } : {}),
         ...(errorSummary !== undefined ? { errorSummary } : {}),
+        ...(finalAssistantReplyText !== undefined && finalAssistantReplyText !== ''
+          ? { assistantReplyText: finalAssistantReplyText }
+          : {}),
       }).catch((err: unknown) => {
         if (isTerminalLeaseError(err)) {
           finalReason = 'lease_lost'

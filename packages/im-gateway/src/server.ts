@@ -1,0 +1,294 @@
+/**
+ * Authenticated HTTP server for `@dsmatrix/im-gateway`.
+ * Exposes `/healthz` publicly and protects all `/gateway/*` routes with
+ * constant-time Bearer token verification (`DSMATRIX_IM_GATEWAY_TOKEN`).
+ * @module @dsmatrix/im-gateway/server
+ */
+
+import { randomBytes, timingSafeEqual } from 'node:crypto'
+import http, { type IncomingMessage, type ServerResponse } from 'node:http'
+import {
+  getImChannelDriver,
+  listImChannelCapabilities,
+  type OutboundTarget,
+  type SemanticOutboundEnvelope,
+} from '@dsmatrix/im-adapters'
+import { AccountReconciler } from './reconciler.ts'
+
+const MAX_BODY_BYTES = 2 * 1024 * 1024
+
+export interface ImGatewayServerOptions {
+  readonly host: string
+  readonly port: number
+  readonly token: string
+  readonly instanceId?: string
+  readonly poolTag?: string
+  readonly maxAccounts?: number
+  readonly serverCallbackUrl: string
+  readonly reconcileIntervalMs?: number
+  readonly statusFlushIntervalMs?: number
+  readonly fetchImpl?: typeof fetch
+}
+
+export interface ImGatewayServerHandle {
+  readonly server: http.Server
+  readonly url: string
+  readonly instanceId: string
+  readonly reconciler: AccountReconciler
+  close(): Promise<void>
+}
+
+function bearerMatches(header: string | undefined, expected: string): boolean {
+  if (typeof header !== 'string' || !header.startsWith('Bearer ')) return false
+  const provided = Buffer.from(header.slice(7).trim(), 'utf8')
+  const want = Buffer.from(expected, 'utf8')
+  if (provided.byteLength !== want.byteLength) return false
+  return timingSafeEqual(provided, want)
+}
+
+function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  const buf = Buffer.from(JSON.stringify(payload), 'utf8')
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': String(buf.byteLength),
+    'cache-control': 'no-store',
+  })
+  res.end(buf)
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = []
+  let total = 0
+  for await (const raw of req) {
+    const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(String(raw), 'utf8')
+    total += chunk.byteLength
+    if (total > MAX_BODY_BYTES) {
+      throw Object.assign(new Error('payload_too_large'), { status: 413 })
+    }
+    chunks.push(chunk)
+  }
+  const text = Buffer.concat(chunks).toString('utf8').trim()
+  if (text === '') return {}
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    throw Object.assign(new Error('invalid_json'), { status: 400 })
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw Object.assign(new Error('invalid_json'), { status: 400 })
+  }
+  return parsed as Record<string, unknown>
+}
+
+function safeDecode(raw: string): string {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    throw Object.assign(new Error('invalid_path_param'), { status: 400 })
+  }
+}
+
+export async function createImGatewayServer(options: ImGatewayServerOptions): Promise<ImGatewayServerHandle> {
+  if (Buffer.byteLength(options.token, 'utf8') < 32) {
+    throw new Error('DSMATRIX_IM_GATEWAY_TOKEN must be at least 32 bytes')
+  }
+  const instanceId = options.instanceId?.trim() || `imgw_${randomBytes(6).toString('hex')}`
+  const poolTag = options.poolTag?.trim() || 'default'
+  const maxAccounts = Math.max(1, options.maxAccounts ?? 100)
+  const provisionOwners = new Map<string, { provider: string; expiresAt: number }>()
+
+  const reconciler = new AccountReconciler({
+    instanceId,
+    poolTag,
+    maxAccounts,
+    serverCallbackUrl: options.serverCallbackUrl,
+    token: options.token,
+    ...(options.reconcileIntervalMs !== undefined ? { reconcileIntervalMs: options.reconcileIntervalMs } : {}),
+    ...(options.statusFlushIntervalMs !== undefined ? { statusFlushIntervalMs: options.statusFlushIntervalMs } : {}),
+    ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+  })
+
+  const MAX_PROVISION_OWNERS = 512
+  const pruneProvisionOwners = (): void => {
+    const now = Date.now()
+    for (const [id, entry] of provisionOwners.entries()) {
+      if (entry.expiresAt <= now) provisionOwners.delete(id)
+    }
+    while (provisionOwners.size >= MAX_PROVISION_OWNERS) {
+      const oldest = provisionOwners.keys().next().value
+      if (oldest === undefined) break
+      provisionOwners.delete(oldest)
+    }
+  }
+
+  const server = http.createServer((req, res) => {
+    void (async () => {
+      const method = (req.method ?? 'GET').toUpperCase()
+      const url = new URL(req.url ?? '/', 'http://localhost')
+      const path = url.pathname
+
+      if (method === 'GET' && path === '/healthz') {
+        sendJson(res, 200, { ok: true, instanceId, poolTag })
+        return
+      }
+
+      if (!bearerMatches(req.headers.authorization, options.token)) {
+        req.resume()
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+
+      if (method === 'GET' && path === '/gateway/health') {
+        sendJson(res, 200, {
+          ok: true,
+          instanceId,
+          poolTag,
+          maxAccounts,
+          activeAccounts: reconciler.activeAccountCount(),
+          accounts: reconciler.accountStatuses(),
+          capabilities: listImChannelCapabilities(),
+        })
+        return
+      }
+
+      if (method === 'POST' && path === '/gateway/wake') {
+        await readJsonBody(req)
+        reconciler.wake()
+        sendJson(res, 200, { ok: true, queued: true })
+        return
+      }
+
+      if (method === 'POST' && path === '/gateway/deliver') {
+        const body = await readJsonBody(req)
+        const accountId = typeof body['accountId'] === 'string' ? body['accountId'].trim() : ''
+        const target = body['target'] as OutboundTarget | undefined
+        const envelope = body['envelope'] as SemanticOutboundEnvelope | undefined
+        if (accountId === '' || target === undefined || typeof target.externalChatId !== 'string' || envelope === undefined) {
+          sendJson(res, 400, { error: 'invalid_deliver_payload' })
+          return
+        }
+        const outcome = await reconciler.deliver(accountId, {
+          externalChatId: target.externalChatId,
+          threadId: typeof target.threadId === 'string' ? target.threadId : '',
+          ...(target.replyHandle !== undefined ? { replyHandle: target.replyHandle } : {}),
+        }, envelope)
+        sendJson(res, 200, outcome)
+        return
+      }
+
+      if (method === 'POST' && path === '/gateway/provision/start') {
+        pruneProvisionOwners()
+        const body = await readJsonBody(req)
+        const provider = typeof body['provider'] === 'string' ? body['provider'].trim() : ''
+        const driver = getImChannelDriver(provider)
+        if (driver === undefined || driver.startProvision === undefined) {
+          sendJson(res, 400, { error: 'qr_provision_not_supported' })
+          return
+        }
+        const endpoints = body['endpoints'] !== null && typeof body['endpoints'] === 'object' && !Array.isArray(body['endpoints'])
+          ? body['endpoints'] as Record<string, string>
+          : undefined
+        const session = await driver.startProvision({
+          ...(typeof body['label'] === 'string' ? { label: body['label'] } : {}),
+          ...(typeof body['product'] === 'string' ? { product: body['product'] } : {}),
+          ...(endpoints !== undefined ? { endpoints } : {}),
+        })
+        provisionOwners.set(session.sessionId, { provider, expiresAt: session.expiresAt })
+        sendJson(res, 201, { ...session, instanceId })
+        return
+      }
+
+      const pollMatch = /^\/gateway\/provision\/poll\/([^/]+)$/u.exec(path)
+      if (method === 'GET' && pollMatch?.[1] !== undefined) {
+        pruneProvisionOwners()
+        const sessionId = safeDecode(pollMatch[1])
+        const owner = provisionOwners.get(sessionId)
+        if (owner === undefined) {
+          sendJson(res, 404, { status: 'expired', reason: 'session_not_found' })
+          return
+        }
+        const driver = getImChannelDriver(owner.provider)
+        if (driver === undefined || driver.pollProvision === undefined) {
+          sendJson(res, 400, { status: 'denied', reason: 'qr_provision_not_supported' })
+          return
+        }
+        const result = await driver.pollProvision(sessionId)
+        if (result.status === 'confirmed' || result.status === 'expired' || result.status === 'denied') {
+          provisionOwners.delete(sessionId)
+        }
+        sendJson(res, 200, result)
+        return
+      }
+
+      if (method === 'POST' && path === '/gateway/doctor') {
+        const body = await readJsonBody(req)
+        const accountId = typeof body['accountId'] === 'string' ? body['accountId'].trim() : ''
+        if (accountId !== '' && reconciler.hasHealthyConnection(accountId)) {
+          sendJson(res, 200, { status: 'ready', issues: [] })
+          return
+        }
+        const provider = typeof body['provider'] === 'string' ? body['provider'].trim() : ''
+        const driver = getImChannelDriver(provider)
+        if (driver === undefined) {
+          sendJson(res, 400, { error: 'unsupported_provider' })
+          return
+        }
+        const credentials = body['credentials'] !== null && typeof body['credentials'] === 'object' && !Array.isArray(body['credentials'])
+          ? body['credentials'] as Record<string, string>
+          : {}
+        const endpoints = body['endpoints'] !== null && typeof body['endpoints'] === 'object' && !Array.isArray(body['endpoints'])
+          ? body['endpoints'] as Record<string, string>
+          : undefined
+        const report = await driver.doctor(credentials, endpoints)
+        sendJson(res, 200, report)
+        return
+      }
+
+      const groupsMatch = /^\/gateway\/accounts\/([^/]+)\/groups$/u.exec(path)
+      if (method === 'GET' && groupsMatch?.[1] !== undefined) {
+        const accountId = safeDecode(groupsMatch[1])
+        const groups = await reconciler.listGroups(accountId)
+        sendJson(res, 200, { groups })
+        return
+      }
+
+      req.resume()
+      sendJson(res, 404, { error: 'not_found' })
+    })().catch((err: unknown) => {
+      const status = typeof (err as { status?: unknown })?.status === 'number'
+        ? (err as { status: number }).status
+        : 500
+      const message = err instanceof Error ? err.message : String(err)
+      if (!res.headersSent) sendJson(res, status, { error: message })
+      else res.end()
+    })
+  })
+
+  await new Promise<void>((resolveListen, rejectListen) => {
+    server.once('error', rejectListen)
+    server.listen(options.port, options.host, () => {
+      server.removeListener('error', rejectListen)
+      resolveListen()
+    })
+  })
+
+  const addr = server.address()
+  const actualPort = addr !== null && typeof addr === 'object' ? addr.port : options.port
+  const displayHost = options.host === '0.0.0.0' || options.host === '::' ? '127.0.0.1' : options.host
+  reconciler.start()
+
+  return {
+    server,
+    url: `http://${displayHost}:${String(actualPort)}`,
+    instanceId,
+    reconciler,
+    async close(): Promise<void> {
+      await reconciler.close()
+      await new Promise<void>((resolveClose) => {
+        server.close(() => resolveClose())
+        server.closeAllConnections?.()
+      })
+    },
+  }
+}

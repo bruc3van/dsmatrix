@@ -21,6 +21,7 @@ import {
   RUNNER_LEASE_HEADER,
   RUNNER_PROOF_HEADER,
 } from '@dsmatrix/protocol'
+import { extractAssistantReplyFromEventsJson } from './reply-extract.ts'
 
 export interface ControlBridgeOptions {
   runDir: string
@@ -35,6 +36,7 @@ export interface ControlBridgeOptions {
 export interface ControlBridgeHandle {
   readonly socketEndpoint: string
   readonly token: string
+  getFinalAssistantReplyText(): string | undefined
   close(): Promise<void>
 }
 
@@ -157,6 +159,7 @@ export async function startControlBridge(options: ControlBridgeOptions): Promise
   }
 
   const upstreamSignal = (): AbortSignal => AbortSignal.any([bridgeAbort.signal, AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)])
+  let finalAssistantReplyText: string | undefined
 
   const server = http.createServer((req, res) => {
     void (async () => {
@@ -169,6 +172,8 @@ export async function startControlBridge(options: ControlBridgeOptions): Promise
       if (req.method === 'POST' && reqUrl.pathname === '/events') {
         const raw = await readBody(req, MAX_EVENTS_BODY_BYTES)
         const text = raw.toString('utf8')
+        const extracted = extractAssistantReplyFromEventsJson(text)
+        if (extracted !== undefined) finalAssistantReplyText = extracted
         const pathWithQuery = `${API.runnerRuns}/${encodeURIComponent(options.runId)}/events`
         const proof = createDeviceProof(privateKey, 'POST', pathWithQuery, Date.now(), text)
         const upstream = await doFetch(baseUrl + pathWithQuery, {
@@ -421,6 +426,7 @@ export async function startControlBridge(options: ControlBridgeOptions): Promise
   return {
     socketEndpoint,
     token,
+    getFinalAssistantReplyText: () => finalAssistantReplyText,
     close: async () => {
       bridgeAbort.abort()
       await new Promise<void>((resolveClose) => {

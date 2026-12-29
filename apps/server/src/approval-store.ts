@@ -5,7 +5,7 @@
  * @module @dsmatrix/server/approval-store
  */
 
-import { createHmac } from 'node:crypto'
+import { randomInt, createHmac } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import {
   APPROVAL_REQUEST_KINDS,
@@ -29,9 +29,29 @@ const MAX_TIMEOUT_SECONDS = 3600
 const MAX_WAIT_MS = 25_000
 const SHA256_RE = /^[0-9a-f]{64}$/u
 const SENSITIVE_KEY_RE = /(?:password|passphrase|secret|token|api[_-]?key|authorization|cookie|private[_-]?key|credential)/iu
+const SHORT_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
+
+function generateShortCode(length = 6): string {
+  let out = ''
+  for (let i = 0; i < length; i += 1) {
+    out += SHORT_CODE_ALPHABET[randomInt(0, SHORT_CODE_ALPHABET.length)] ?? 'A'
+  }
+  return out
+}
+
+function isUniqueConstraintError(err: unknown): boolean {
+  if (err === null || typeof err !== 'object') return false
+  const rec = err as { code?: unknown; message?: unknown }
+  if (rec.code === '23505' || rec.code === 'SQLITE_CONSTRAINT_UNIQUE' || rec.code === 'SQLITE_CONSTRAINT_PRIMARYKEY') {
+    return true
+  }
+  const msg = typeof rec.message === 'string' ? rec.message : ''
+  return /UNIQUE constraint failed|duplicate key value violates unique constraint/iu.test(msg)
+}
 
 export interface ApprovalRequestRow {
   id: string
+  short_code?: string | null
   tenant_id: string
   run_id: string | null
   user_id: string
@@ -277,6 +297,7 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
       const decidedByName = row.decided_by !== null ? (userNames.get(row.decided_by) ?? null) : null
       return {
         id: row.id,
+        shortCode: row.short_code ?? null,
         runId: row.run_id,
         userId: row.user_id,
         ...(userName !== undefined ? { userName } : {}),
@@ -407,29 +428,47 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
       }
     }
 
-    await db.run(
-      `INSERT INTO approval_requests (
-         id, tenant_id, run_id, user_id, approver_user_id, device_id, runner_id,
-         kind, tool_name, reason, payload_json, screenshot_sha256,
-         status, decision_json, decided_by, created_at, expires_at, decided_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'pending', NULL, NULL, $13, $14, NULL)`,
-      [
-        id,
-        tenantId,
-        input.runId ?? null,
-        userId,
-        approverUserId,
-        input.deviceId ?? null,
-        input.runnerId ?? null,
-        input.kind,
-        toolName,
-        reason,
-        JSON.stringify(payload),
-        screenshotSha256,
-        now,
-        expiresAt,
-      ],
-    )
+    let shortCode = generateShortCode(6)
+    let inserted = false
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      try {
+        await db.run(
+          `INSERT INTO approval_requests (
+             id, tenant_id, short_code, run_id, user_id, approver_user_id, device_id, runner_id,
+             kind, tool_name, reason, payload_json, screenshot_sha256,
+             status, decision_json, decided_by, created_at, expires_at, decided_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'pending', NULL, NULL, $14, $15, NULL)`,
+          [
+            id,
+            tenantId,
+            shortCode,
+            input.runId ?? null,
+            userId,
+            approverUserId,
+            input.deviceId ?? null,
+            input.runnerId ?? null,
+            input.kind,
+            toolName,
+            reason,
+            JSON.stringify(payload),
+            screenshotSha256,
+            now,
+            expiresAt,
+          ],
+        )
+        inserted = true
+        break
+      } catch (err) {
+        if (isUniqueConstraintError(err) && attempt < 7) {
+          shortCode = generateShortCode(6)
+          continue
+        }
+        throw err
+      }
+    }
+    if (!inserted) {
+      throw new Error('failed to allocate unique approval short code')
+    }
 
     if (input.runId !== undefined && input.runId !== null && input.runId !== '') {
       const nextRunStatus = input.kind === 'desktop_takeover' ? 'awaiting_takeover' : 'awaiting_approval'
@@ -880,6 +919,15 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
     )
   }
 
+  async function findPendingApprovalByShortCode(shortCode: string): Promise<ApprovalRequestRow | undefined> {
+    const normalized = shortCode.trim().toUpperCase()
+    if (normalized === '') return undefined
+    return db.get<ApprovalRequestRow>(
+      "SELECT * FROM approval_requests WHERE tenant_id = $1 AND short_code = $2 AND status = 'pending'",
+      [tenantId, normalized],
+    )
+  }
+
   return {
     notifyLocalWake,
     redactText,
@@ -887,6 +935,7 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
     getSubjectAccountKind,
     getApprovalRow,
     getApproval,
+    findPendingApprovalByShortCode,
     createApproval,
     listApprovals,
     countVisiblePendingApprovalsForAdmin,

@@ -423,6 +423,42 @@ export function createWorkbenchRemoteService(config: WorkbenchRpcConfig) {
       }
       return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
     },
+    async getPersonalIm(signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('GET', '/im/personal', undefined, signal)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        return { ok: true, im: res.data }
+      }
+      return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
+    },
+    async createPersonalImBindCode(provider: string, accountId?: string, signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('POST', '/im/personal/bind-code', {
+        provider,
+        ...(accountId !== undefined && accountId !== '' ? { accountId } : {}),
+      }, signal)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        return { ok: true, bindCode: res.data }
+      }
+      return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'failed') }
+    },
+    async startPersonalWeixinQr(signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('POST', '/im/personal/weixin/qr/start', {}, signal)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        return { ok: true, session: res.data }
+      }
+      return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'failed') }
+    },
+    async pollPersonalWeixinQr(qrId: string, signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('GET', `/im/personal/weixin/qr/poll/${encodeURIComponent(qrId)}`, undefined, signal)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        return { ok: true, result: res.data }
+      }
+      return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'failed') }
+    },
+    async unbindPersonalImAccount(accountId: string, signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('DELETE', `/im/personal/accounts/${encodeURIComponent(accountId)}`, undefined, signal)
+      if (res.status >= 200 && res.status < 300) return { ok: true }
+      return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'failed') }
+    },
   }
   service['typertRemote'] = {
     service,

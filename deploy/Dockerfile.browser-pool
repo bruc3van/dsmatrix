@@ -21,6 +21,8 @@ COPY packages/enterprise-host-plugin/package.json packages/enterprise-host-plugi
 COPY packages/orchestrator/package.json packages/orchestrator/package.json
 COPY packages/runner/package.json packages/runner/package.json
 COPY packages/browser-pool/package.json packages/browser-pool/package.json
+COPY packages/im-adapters/package.json packages/im-adapters/package.json
+COPY packages/im-gateway/package.json packages/im-gateway/package.json
 COPY apps/server/package.json apps/server/package.json
 COPY apps/console/package.json apps/console/package.json
 

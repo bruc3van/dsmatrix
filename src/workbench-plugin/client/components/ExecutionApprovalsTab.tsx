@@ -8,6 +8,7 @@ import {
   formatWorkbenchError,
 } from '../shared/exec-format.ts'
 import { ConfirmModal } from './ConfirmModal.tsx'
+import { PersonalImSection } from './PersonalImSection.tsx'
 import type {
   ApprovalItem,
   ComputerNodeItem,
@@ -1634,6 +1635,10 @@ export function ExecutionApprovalsTab({
             </div>
           )}
         </section>
+      )}
+
+      {status.enterprise?.mode === 'server' && status.enterprise.user !== undefined && (
+        <PersonalImSection bridge={bridge} t={t} />
       )}
 
       <ConfirmModal

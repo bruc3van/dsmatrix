@@ -1453,6 +1453,11 @@ pre.notice-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: no
 .run-timeline .run-event-payload { max-width: none; max-height: 280px; }
 .approval-takeover-steps { margin-top: 6px; padding: 6px 10px; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); background: var(--console-canvas); font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
 .im-webhook-row { display: flex; flex-direction: column; gap: 4px; }
+.im-channel-summary-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
+.im-sub-section { display: flex; flex-direction: column; gap: 8px; margin-top: 16px; }
+.im-bind-result { display: flex; flex-direction: column; gap: 10px; }
+.im-bind-cmd-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md); background: var(--console-canvas); }
+.im-bind-cmd { font-size: 14px; line-height: 22px; font-weight: 500; color: var(--dsw-alias-label-primary); }
 @media (max-width: 960px) {
   .kb-browser { grid-template-columns: minmax(0, 1fr); }
   .kb-tree-sidebar { border-right: 0; border-bottom: 0.5px solid var(--dsw-alias-border-l2); max-height: 280px; }

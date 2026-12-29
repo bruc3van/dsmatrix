@@ -2947,6 +2947,41 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     )
   }
 
+  async function getPersonalIm(): Promise<Record<string, unknown>> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能查看 IM 渠道状态', 'Sign in to your organisation to view IM channel status'),
+      current => current.getPersonalIm(),
+    )
+  }
+
+  async function createPersonalImBindCode(provider: string, accountId?: string): Promise<Record<string, unknown>> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能生成 IM 绑定码', 'Sign in to your organisation to generate an IM bind code'),
+      current => current.createPersonalImBindCode(provider, accountId),
+    )
+  }
+
+  async function startPersonalWeixinQr(): Promise<Record<string, unknown>> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能扫码绑定个人微信', 'Sign in to your organisation to bind personal Weixin'),
+      current => current.startPersonalWeixinQr(),
+    )
+  }
+
+  async function pollPersonalWeixinQr(qrId: string): Promise<Record<string, unknown>> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能查询微信扫码状态', 'Sign in to your organisation to poll Weixin QR status'),
+      current => current.pollPersonalWeixinQr(qrId),
+    )
+  }
+
+  async function unbindPersonalImAccount(accountId: string): Promise<{ ok: boolean }> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能解除个人 IM 绑定', 'Sign in to your organisation to unbind a personal IM account'),
+      current => current.unbindPersonalImAccount(accountId),
+    )
+  }
+
   async function listRuns(status?: string): Promise<{ runs: unknown[]; ownedServiceRuns: unknown[] }> {
     return runAuthenticatedSessionCall(
       zh('登录企业账号后才能查看任务记录', 'Sign in to your organisation to view task runs'),
@@ -3168,7 +3203,9 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     overlaySettings, status, diagnostics, signOut, previewJoinOrganisation, joinOrganisation, companySkills, setCompanySkill, companyMcps, setCompanyMcp, companyPlugins, installCompanyPlugin, removeCompanyPlugin, installAllPendingPlugins, companyQuotas,
     companyAccount, revokeOwnDevice, changeOwnPassword, companySkillSubmissions, submitCompanySkill, withdrawCompanySkillSubmission,
     getPreferences, updatePreferences, listSessionCatalog, syncSessionCatalog, syncPersonalSchedules,
-    listComputerNodes, listSchedules, updateComputerNode, getWorkspace, listRuns, getRunDetail, createRun, cancelRun,
+    listComputerNodes, listSchedules, updateComputerNode, getWorkspace,
+    getPersonalIm, createPersonalImBindCode, startPersonalWeixinQr, pollPersonalWeixinQr, unbindPersonalImAccount,
+    listRuns, getRunDetail, createRun, cancelRun,
     pollDeviceRun, heartbeatDeviceRun, postDeviceRunEvents, completeDeviceRun, uploadDeviceRunArtifact, fetchSkillBundle, requestVncTicket, downloadRunArtifact, reapplyLocalFiles,
     listApprovals, createApproval, getApproval, decideApproval, uploadApprovalScreenshot, fetchApprovalScreenshotDataUrl, currentDeviceId, trustedKeys, serverUrl,
     managedUpdates, managedUpdateTrust, activeEnterpriseCa, agentRuntimePolicy, pythonMode, reportAgentRuntimeChange, personalOption, choosePersonal, beforeLaunch,

@@ -277,6 +277,53 @@ export interface ApprovalItem {
   canOpenVnc?: boolean
 }
 
+export interface PersonalImTenantBotView {
+  id: string
+  provider: 'feishu' | 'dingtalk' | 'wecom' | 'weixin'
+  label: string
+  status: string
+  identityMatched: boolean
+}
+
+export interface PersonalImAccountView {
+  id: string
+  provider: 'feishu' | 'dingtalk' | 'wecom' | 'weixin'
+  label: string
+  externalBotId: string | null
+  status: string
+  lastConnectedAt: string | null
+  lastError: string | null
+  updatedAt: string
+}
+
+export interface PersonalImStatusView {
+  gatewayConfigured: boolean
+  personalDmEnabled: boolean
+  personalWeixinEnabled: boolean
+  replyBodyMode: 'summary' | 'status_only'
+  tenantBots: PersonalImTenantBotView[]
+  personalAccounts: PersonalImAccountView[]
+}
+
+export interface PersonalImBindCodeView {
+  id: string
+  code: string
+  expiresAt: string
+}
+
+export interface PersonalWeixinQrSessionView {
+  sessionId: string
+  qrContent: string
+  expiresAt: number
+}
+
+export interface PersonalWeixinQrPollView {
+  status: 'pending' | 'scanned' | 'confirmed' | 'expired' | 'denied' | 'error'
+  account?: PersonalImAccountView
+  reason?: string
+  error?: string
+}
+
 export interface RemoteWorkbenchCallResult<T = unknown> {
   ok: true
   value: T
@@ -320,6 +367,11 @@ export interface RemoteWorkbenchApi {
   requestArtifactDownloadTicket?(id: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; ticket?: string; url?: string; expiresAt?: string; error?: string }>>
   getApprovalScreenshot?(id: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; dataUrl?: string | null; error?: string }>>
   getWorkspace?(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; workspace?: MemberWorkspaceSummaryView | null; error?: string }>>
+  getPersonalIm?(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; im?: PersonalImStatusView; error?: string }>>
+  createPersonalImBindCode?(provider: string, accountId?: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; bindCode?: PersonalImBindCodeView; error?: string }>>
+  startPersonalWeixinQr?(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; session?: PersonalWeixinQrSessionView; error?: string }>>
+  pollPersonalWeixinQr?(qrId: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; result?: PersonalWeixinQrPollView; error?: string }>>
+  unbindPersonalImAccount?(accountId: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; error?: string }>>
 }
 
 export interface ConnectionStatus {
@@ -711,6 +763,11 @@ export interface DesktopBridge {
     enterpriseSchedules?(): Promise<{ ok: boolean; schedules?: PersonalScheduleItem[]; ownedServiceJobs?: OwnedServiceJobItem[]; error?: string }>
     setEnterpriseNodeMode?(payload: { computerNodeMode?: boolean; allowRemoteDispatch?: boolean; emergencyStopShortcut?: string }): Promise<{ ok: boolean; computerNodeMode?: boolean; allowRemoteDispatch?: boolean; emergencyStopShortcut?: string; restartRequired?: boolean; error?: string }>
     enterpriseWorkspace?(): Promise<{ ok: boolean; workspace?: MemberWorkspaceSummaryView | null; error?: string }>
+    enterprisePersonalIm?(): Promise<{ ok: boolean; im?: PersonalImStatusView; error?: string }>
+    createEnterpriseImBindCode?(provider: string, accountId?: string): Promise<{ ok: boolean; bindCode?: PersonalImBindCodeView; error?: string }>
+    startEnterpriseWeixinQr?(): Promise<{ ok: boolean; session?: PersonalWeixinQrSessionView; error?: string }>
+    pollEnterpriseWeixinQr?(qrId: string): Promise<{ ok: boolean; result?: PersonalWeixinQrPollView; error?: string }>
+    unbindEnterpriseImAccount?(accountId: string): Promise<{ ok: boolean; error?: string }>
     enterpriseRuns?(status?: string): Promise<{ ok: boolean; runs?: MemberRunItem[]; ownedServiceRuns?: MemberRunItem[]; error?: string }>
     enterpriseRunDetail?(runId: string): Promise<{ ok: boolean; detail?: unknown; error?: string }>
     createEnterpriseRun?(payload: { targetDeviceId?: string; targetCloudWorkspace?: boolean; prompt: string; dshSessionId?: string; timeoutSeconds?: number }): Promise<{ ok: boolean; run?: MemberRunItem; error?: string }>

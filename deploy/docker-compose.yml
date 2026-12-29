@@ -45,6 +45,9 @@ services:
       DSMATRIX_BROWSER_POOL_TOKEN: ${DSMATRIX_BROWSER_POOL_TOKEN:-}
       DSMATRIX_BROWSER_POOL_MAX_SESSIONS: ${DSMATRIX_BROWSER_POOL_MAX_SESSIONS:-10}
       DSMATRIX_BROWSER_POOL_MAX_PER_USER: ${DSMATRIX_BROWSER_POOL_MAX_PER_USER:-2}
+      DSMATRIX_IM_GATEWAY_URL: ${DSMATRIX_IM_GATEWAY_URL:-}
+      DSMATRIX_IM_GATEWAY_TOKEN: ${DSMATRIX_IM_GATEWAY_TOKEN:-}
+      DSMATRIX_IM_MAX_PERSONAL_ACCOUNTS: ${DSMATRIX_IM_MAX_PERSONAL_ACCOUNTS:-100}
       # Optional internal root CA for self-signed HTTPS reverse proxies (mount the PEM read-only below):
       # DSMATRIX_TLS_CA_FILE: /etc/dsmatrix/ca.pem
     extra_hosts:
@@ -61,6 +64,7 @@ services:
       - dsmatrix-backend-net
       - dsmatrix-app-net
       - dsmatrix-browser-net
+      - dsmatrix-im-net
 
   postgres:
     container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-postgres
@@ -197,12 +201,48 @@ services:
     networks:
       - dsmatrix-browser-net
 
+  # Optional isolated IM long-connection gateway (WeCom AI Bot WSS, Weixin iLink long-poll).
+  # Connected exclusively to dsmatrix-im-net with server; never reaches backend/exec nets or docker.sock.
+  im-gateway:
+    container_name: ${DSMATRIX_CONTAINER_PREFIX:-dsmatrix}-im-gateway
+    profiles: ["im"]
+    image: ${DSMATRIX_IM_GATEWAY_IMAGE:-${DSMATRIX_IMAGE_PREFIX:-}dsmatrix-im-gateway:${DSMATRIX_IMAGE_TAG:-latest}}
+    pull_policy: ${DSMATRIX_PULL_POLICY:-missing}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.im-gateway
+    restart: unless-stopped
+    read_only: true
+    pids_limit: 256
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DSMATRIX_IM_GATEWAY_HOST: 0.0.0.0
+      DSMATRIX_IM_GATEWAY_PORT: "8093"
+      DSMATRIX_IM_GATEWAY_TOKEN: ${DSMATRIX_IM_GATEWAY_TOKEN:-}
+      DSMATRIX_IM_SERVER_CALLBACK_URL: ${DSMATRIX_IM_SERVER_CALLBACK_URL:-${DSMATRIX_SERVER_INTERNAL_URL:-http://server:8080}}
+      DSMATRIX_IM_GATEWAY_INSTANCE_ID: ${DSMATRIX_IM_GATEWAY_INSTANCE_ID:-im-gw-1}
+      DSMATRIX_IM_GATEWAY_POOL_TAG: ${DSMATRIX_IM_GATEWAY_POOL_TAG:-default}
+      DSMATRIX_IM_MAX_PERSONAL_ACCOUNTS: ${DSMATRIX_IM_MAX_PERSONAL_ACCOUNTS:-100}
+      DSMATRIX_IM_ALLOWED_ENDPOINT_HOSTS: ${DSMATRIX_IM_ALLOWED_ENDPOINT_HOSTS:-}
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-server,localhost,127.0.0.1}
+    networks:
+      - dsmatrix-im-net
+
 networks:
   dsmatrix-backend-net:
     internal: true
   dsmatrix-app-net:
     driver: bridge
   dsmatrix-browser-net:
+    driver: bridge
+  dsmatrix-im-net:
     driver: bridge
   dsmatrix-exec-net:
     name: ${DSMATRIX_EXEC_NETWORK:-dsmatrix-exec-net}

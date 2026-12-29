@@ -919,6 +919,11 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
         return { ok: true, active: vncLeases.size > 0 }
       },
       getWorkspace: () => options.session.getWorkspace(),
+      getPersonalIm: () => options.session.getPersonalIm(),
+      createPersonalImBindCode: (provider, accountId) => options.session.createPersonalImBindCode(provider, accountId),
+      startPersonalWeixinQr: () => options.session.startPersonalWeixinQr(),
+      pollPersonalWeixinQr: (qrId) => options.session.pollPersonalWeixinQr(qrId),
+      unbindPersonalImAccount: (accountId) => options.session.unbindPersonalImAccount(accountId),
       escalateWorkspace: (payload, sig) => options.session.escalateWorkspace(payload, sig),
       ackWorkspaceEscalation: (payload, sig) => options.session.ackWorkspaceEscalation(payload, sig),
       reportWorkspaceGuiActivity: (sig) => options.session.reportWorkspaceGuiActivity(sig),

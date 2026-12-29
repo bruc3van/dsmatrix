@@ -520,7 +520,24 @@ export class UserSessionClient {
     }
     const text = await res.text()
     if (!res.ok) {
-      throw Object.assign(new Error(`Server ${method} ${pathWithQuery} failed (${String(res.status)}): ${text}`), { httpStatus: res.status })
+      let errorCode: string | undefined
+      if (text.trim() !== '') {
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(text)
+        } catch (_nonJsonErr) {
+          // Non-JSON error bodies fall back to HTTP status message.
+          parsed = undefined
+        }
+        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const rawCode = (parsed as Record<string, unknown>)['error']
+          if (typeof rawCode === 'string' && rawCode.trim() !== '') errorCode = rawCode.trim()
+        }
+      }
+      throw Object.assign(
+        new Error(`Server ${method} ${pathWithQuery} failed (${String(res.status)}): ${text}`),
+        { httpStatus: res.status, ...(errorCode !== undefined ? { code: errorCode } : {}) },
+      )
     }
     return (text.trim() === '' ? {} : JSON.parse(text)) as T
   }
@@ -844,6 +861,29 @@ export class UserSessionClient {
 
   getWorkspace(): Promise<Record<string, unknown>> {
     return this.requestJson<Record<string, unknown>>('GET', API.workspace)
+  }
+
+  getPersonalIm(): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>('GET', API.imPersonal)
+  }
+
+  createPersonalImBindCode(provider: string, accountId?: string): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>('POST', `${API.imPersonal}/bind-code`, {
+      provider,
+      ...(accountId !== undefined && accountId !== '' ? { accountId } : {}),
+    })
+  }
+
+  startPersonalWeixinQr(): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>('POST', `${API.imPersonal}/weixin/qr/start`, {})
+  }
+
+  pollPersonalWeixinQr(qrId: string): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>('GET', `${API.imPersonal}/weixin/qr/poll/${encodeURIComponent(qrId)}`)
+  }
+
+  unbindPersonalImAccount(accountId: string): Promise<{ ok: boolean }> {
+    return this.requestJson<{ ok: boolean }>('DELETE', `${API.imPersonal}/accounts/${encodeURIComponent(accountId)}`)
   }
 
   async escalateWorkspace(payload: Record<string, unknown>, signal?: AbortSignal): Promise<{ status: number; data: Record<string, unknown> }> {

@@ -182,6 +182,12 @@ export interface ServerConfig {
     idleTimeoutMs: number
     sessionTtlMs: number
   }
+  /** Optional isolated long-connection IM gateway sidecar configuration. */
+  imGateway?: {
+    url: string
+    token: string
+    maxPersonalAccounts: number
+  }
   /** Optional enterprise IM webhook verification & outbound notification configuration (Phase 3). */
   imWebhook?: {
     feishu?: {
@@ -471,6 +477,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       maxPerUser: boundedInt(env['DSMATRIX_BROWSER_POOL_MAX_PER_USER'], 2, 1, 50, 'DSMATRIX_BROWSER_POOL_MAX_PER_USER'),
       idleTimeoutMs: boundedInt(env['DSMATRIX_BROWSER_POOL_IDLE_TIMEOUT_MS'], 60_000, 5_000, 600_000, 'DSMATRIX_BROWSER_POOL_IDLE_TIMEOUT_MS'),
       sessionTtlMs: boundedInt(env['DSMATRIX_BROWSER_POOL_SESSION_TTL_MS'], 120_000, 10_000, 900_000, 'DSMATRIX_BROWSER_POOL_SESSION_TTL_MS'),
+    }
+  }
+  const imGatewayUrl = env['DSMATRIX_IM_GATEWAY_URL']?.trim()
+  if (imGatewayUrl !== undefined && imGatewayUrl !== '') {
+    const imGatewayToken = required(env, 'DSMATRIX_IM_GATEWAY_TOKEN')
+    if (Buffer.byteLength(imGatewayToken, 'utf8') < 32) {
+      throw new Error('DSMATRIX_IM_GATEWAY_TOKEN must be at least 32 bytes')
+    }
+    config.imGateway = {
+      url: new URL(imGatewayUrl).href.replace(/\/+$/u, ''),
+      token: imGatewayToken,
+      maxPersonalAccounts: boundedInt(env['DSMATRIX_IM_MAX_PERSONAL_ACCOUNTS'], 100, 1, 10_000, 'DSMATRIX_IM_MAX_PERSONAL_ACCOUNTS'),
     }
   }
   const imWebhook: NonNullable<ServerConfig['imWebhook']> = {}

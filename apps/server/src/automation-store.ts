@@ -143,6 +143,10 @@ export interface TaskRunRow {
   handed_off_to_run_id?: string | null
   im_provider?: string | null
   im_chat_id?: string | null
+  im_account_id?: string | null
+  im_thread_id?: string | null
+  im_session_id?: string | null
+  final_reply_text?: string | null
   required_labels_json: string
   allowed_models_json: string | null
   default_model: string | null
@@ -1504,13 +1508,23 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     triggerKind: TaskRunTriggerKind,
     triggeredBy: string | null,
     now = Date.now(),
-    extra?: { imProvider?: string | null; imChatId?: string | null },
+    extra?: {
+      imProvider?: string | null
+      imChatId?: string | null
+      imAccountId?: string | null
+      imThreadId?: string | null
+      imSessionId?: string | null
+      promptOverride?: string | null
+    },
   ): Promise<TaskRunRow> {
     const runId = newId('run')
+    const effectivePrompt = extra?.promptOverride !== undefined && extra.promptOverride !== null && extra.promptOverride.trim() !== ''
+      ? extra.promptOverride.trim().slice(0, 32_000)
+      : job.prompt
     await db.run(
       `INSERT INTO task_runs (
         id, tenant_id, job_id, trigger_kind, triggered_by, user_id, runner_id, device_id,
-        im_provider, im_chat_id,
+        im_provider, im_chat_id, im_account_id, im_thread_id, im_session_id,
         required_labels_json, allowed_models_json, default_model, allowed_mcp_ids_json,
         allowed_skill_ids_json, allowed_kb_space_ids_json, kb_preload_files, security_profile,
         permission_mode, timeout_seconds,
@@ -1520,22 +1534,22 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
         input_tokens, cache_read_tokens, output_tokens, cost_micros, mcp_calls, denial_count
       ) VALUES (
         $1, $2, $3, $4, $5, $6, NULL, $7,
-        $8, $9,
-        $10, $11, $12, $13,
-        $14, $15, $16, $17,
-        $18, $19,
-        NULL, NULL, $20, 'queued', 0, $21,
+        $8, $9, $10, $11, $12,
+        $13, $14, $15, $16,
+        $17, $18, $19, $20,
+        $21, $22,
+        NULL, NULL, $23, 'queued', 0, $24,
         NULL, NULL, NULL, NULL, NULL,
-        0, 0, NULL, NULL, $22, NULL, NULL,
+        0, 0, NULL, NULL, $25, NULL, NULL,
         0, 0, 0, 0, 0, 0
       )`,
       [
         runId, tenantId, job.id, triggerKind, triggeredBy, job.owner_user_id, job.target_device_id,
-        extra?.imProvider ?? null, extra?.imChatId ?? null,
+        extra?.imProvider ?? null, extra?.imChatId ?? null, extra?.imAccountId ?? null, extra?.imThreadId ?? null, extra?.imSessionId ?? null,
         job.runner_labels_json, job.allowed_models_json, job.default_model, job.allowed_mcp_ids_json,
         job.allowed_skill_ids_json, job.allowed_kb_space_ids_json, job.kb_preload_files, job.security_profile,
         job.permission_mode, job.timeout_seconds,
-        job.prompt, job.max_attempts, now,
+        effectivePrompt, job.max_attempts, now,
       ],
     )
     return (await getRun(runId)) as TaskRunRow
@@ -1869,6 +1883,9 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     parentRunId?: string | null
     imProvider?: string | null
     imChatId?: string | null
+    imAccountId?: string | null
+    imThreadId?: string | null
+    imSessionId?: string | null
     now?: number
   }): Promise<TaskRunRow> {
     const prompt = input.prompt.trim()
@@ -1978,12 +1995,12 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
         await tx.run(
           `INSERT INTO task_runs (
              id, tenant_id, job_id, trigger_kind, triggered_by, user_id, runner_id, device_id, target_workspace_id,
-             parent_run_id, handed_off_to_run_id, im_provider, im_chat_id,
+             parent_run_id, handed_off_to_run_id, im_provider, im_chat_id, im_account_id, im_thread_id, im_session_id,
              required_labels_json, allowed_models_json, default_model, allowed_mcp_ids_json,
              allowed_skill_ids_json, allowed_kb_space_ids_json, kb_preload_files,
              security_profile, permission_mode, timeout_seconds, gateway_key_sealed, gateway_key_hash, dsh_session_id,
              prompt, status, attempt, max_attempts, queued_at
-           ) VALUES ($1, $2, NULL, $3, $4, $5, NULL, $6, $7, $8, NULL, $9, $10, '[]', NULL, NULL, NULL, NULL, NULL, 0, $11, $12, $13, NULL, NULL, $14, $15, 'queued', 0, 1, $16)`,
+           ) VALUES ($1, $2, NULL, $3, $4, $5, NULL, $6, $7, $8, NULL, $9, $10, $11, $12, $13, '[]', NULL, NULL, NULL, NULL, NULL, 0, $14, $15, $16, NULL, NULL, $17, $18, 'queued', 0, 1, $19)`,
           [
             id,
             tenantId,
@@ -1995,6 +2012,9 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
             input.parentRunId ?? null,
             input.imProvider ?? null,
             input.imChatId ?? null,
+            input.imAccountId ?? null,
+            input.imThreadId ?? null,
+            input.imSessionId ?? null,
             secProfile,
             permMode,
             timeoutSeconds,
@@ -2009,12 +2029,12 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
       await db.run(
         `INSERT INTO task_runs (
            id, tenant_id, job_id, trigger_kind, triggered_by, user_id, runner_id, device_id, target_workspace_id,
-           parent_run_id, handed_off_to_run_id, im_provider, im_chat_id,
+           parent_run_id, handed_off_to_run_id, im_provider, im_chat_id, im_account_id, im_thread_id, im_session_id,
            required_labels_json, allowed_models_json, default_model, allowed_mcp_ids_json,
            allowed_skill_ids_json, allowed_kb_space_ids_json, kb_preload_files,
            security_profile, permission_mode, timeout_seconds, gateway_key_sealed, gateway_key_hash, dsh_session_id,
            prompt, status, attempt, max_attempts, queued_at
-         ) VALUES ($1, $2, NULL, $3, $4, $5, NULL, $6, $7, $8, NULL, $9, $10, '[]', NULL, NULL, NULL, NULL, NULL, 0, $11, $12, $13, NULL, NULL, $14, $15, 'queued', 0, 1, $16)`,
+         ) VALUES ($1, $2, NULL, $3, $4, $5, NULL, $6, $7, $8, NULL, $9, $10, $11, $12, $13, '[]', NULL, NULL, NULL, NULL, NULL, 0, $14, $15, $16, NULL, NULL, $17, $18, 'queued', 0, 1, $19)`,
         [
           id,
           tenantId,
@@ -2026,6 +2046,9 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
           input.parentRunId ?? null,
           input.imProvider ?? null,
           input.imChatId ?? null,
+          input.imAccountId ?? null,
+          input.imThreadId ?? null,
+          input.imSessionId ?? null,
           secProfile,
           permMode,
           timeoutSeconds,
@@ -2574,7 +2597,10 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     else status = 'failed'
 
     // Atomic lease-guarded transition before revoking credentials so a stale worker cannot revoke a reclaimed lease.
-    const holderCol = holder.kind === 'runner' ? 'runner_id = $13' : 'device_id = $13 AND runner_id IS NULL'
+    const cappedReply = typeof body.assistantReplyText === 'string' && body.assistantReplyText.trim() !== ''
+      ? body.assistantReplyText.trim().slice(0, 16_384)
+      : null
+    const holderCol = holder.kind === 'runner' ? 'runner_id = $14' : 'device_id = $14 AND runner_id IS NULL'
     const updated = await db.run(
       `UPDATE task_runs
        SET status = $1,
@@ -2585,10 +2611,11 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
            cancelled = $6,
            final_reason = $7,
            error_summary = $8,
-           finished_at = $9,
+           final_reply_text = COALESCE($9, final_reply_text),
+           finished_at = $10,
            lease_token = NULL,
            lease_expires_at = NULL
-       WHERE tenant_id = $10 AND id = $11 AND lease_token = $12 AND ${holderCol}
+       WHERE tenant_id = $11 AND id = $12 AND lease_token = $13 AND ${holderCol}
          AND status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')`,
       [
         status,
@@ -2599,6 +2626,7 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
         cancelled ? 1 : 0,
         body.finalReason?.slice(0, 128) ?? null,
         body.errorSummary?.slice(0, 4000) ?? null,
+        cappedReply,
         now,
         tenantId,
         runId,

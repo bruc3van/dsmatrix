@@ -1,53 +1,18 @@
 /**
- * Enterprise IM channel bindings (`im_channel_bindings`) and unified webhook
- * ingress/egress for Feishu, DingTalk, and WeCom (Phase 3).
- * Uses Node `node:crypto` exclusively for signature verification and AES decryption.
- * @module @dsmatrix/server/im-gateway
+ * Legacy Enterprise IM webhook verification & normalization (Feishu, DingTalk, WeCom)
+ * plus fallback outbound HTTP push for deployments without `im-gateway`.
+ * Normalizes every verified callback into `CanonicalInboundEvent(transportMode: 'webhook')`
+ * so all routing, security, DLP, approval, and session logic run through `dispatch.ts`.
+ * @module @dsmatrix/server/im/webhooks
  */
 
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
-import {
-  IM_BINDING_TARGET_KINDS,
-  IM_PROVIDERS,
-  type DecideApprovalRequestInput,
-  type ImBindingTargetKind,
-  type ImChannelBindingRecord,
-  type ImProvider,
-} from '@dsmatrix/protocol'
-import type { ServerConfig } from './config.ts'
-import { newId } from './crypto.ts'
-import type { Db, Param } from './db.ts'
-import { HttpError } from './http.ts'
+import type { DecideApprovalRequestInput, ImProvider } from '@dsmatrix/protocol'
+import { formatApprovalShortCodeHints, type CanonicalInboundEvent, type DeliveryOutcome, type SemanticOutboundEnvelope } from '@dsmatrix/im-adapters'
+import type { ServerConfig } from '../config.ts'
+import { HttpError } from '../http.ts'
 
 const MAX_WEBHOOK_SKEW_SECONDS = 300
-const DEFAULT_DEDUP_TTL_MS = 10 * 60_000
-
-export interface ImChannelBindingRow {
-  id: string
-  tenant_id: string
-  provider: ImProvider
-  external_chat_id: string
-  external_user_id: string | null
-  target_kind: ImBindingTargetKind
-  target_user_id: string
-  target_device_id: string | null
-  target_job_id: string | null
-  enabled: number
-  created_by: string | null
-  created_at: number
-  updated_at: number
-}
-
-export interface ImBindingInput {
-  provider: ImProvider
-  externalChatId: string
-  externalUserId?: string | null
-  targetKind: ImBindingTargetKind
-  targetUserId: string
-  targetDeviceId?: string | null
-  targetJobId?: string | null
-  enabled?: boolean
-}
 
 export interface InboundApprovalCallback {
   readonly approvalId: string
@@ -55,10 +20,12 @@ export interface InboundApprovalCallback {
   readonly note?: string
 }
 
-export interface InboundImMessage {
+export interface VerifiedWebhookMessage {
   provider: ImProvider
   externalChatId: string
   externalUserId: string | null
+  externalUnionId?: string
+  chatType: 'p2p' | 'group'
   messageId: string | null
   dedupKey: string | null
   text: string
@@ -91,16 +58,6 @@ function parseTimestampSeconds(raw: string): number {
   const n = Number(raw.trim())
   if (!Number.isFinite(n)) return Number.NaN
   return raw.trim().length >= 12 ? n / 1000 : n
-}
-
-function isUniqueConstraintError(err: unknown): boolean {
-  if (err === null || typeof err !== 'object') return false
-  const rec = err as { code?: unknown; message?: unknown }
-  if (rec.code === '23505' || rec.code === 'SQLITE_CONSTRAINT_UNIQUE' || rec.code === 'SQLITE_CONSTRAINT_PRIMARYKEY') {
-    return true
-  }
-  const msg = typeof rec.message === 'string' ? rec.message : ''
-  return /UNIQUE constraint failed|duplicate key value violates unique constraint/iu.test(msg)
 }
 
 export function decryptFeishuPayload(encryptBase64: string, encryptKey: string): string {
@@ -156,7 +113,6 @@ export function decryptWeComPayload(encryptedBase64: string, encodingAesKey: str
   if (pad < 1 || pad > 32 || pad > decrypted.byteLength) {
     throw new HttpError(400, 'invalid_wecom_padding')
   }
-  // Verify every PKCS#7 padding byte matches `pad` to prevent padding-manipulation issues.
   let badPad = 0
   for (let i = decrypted.byteLength - pad; i < decrypted.byteLength; i += 1) {
     badPad |= (decrypted[i] ?? 0) ^ pad
@@ -192,11 +148,6 @@ export function encryptWeComPayloadForTest(plainText: string, encodingAesKey: st
   return Buffer.concat([cipher.update(padded), cipher.final()]).toString('base64')
 }
 
-/**
- * Strictly parses direct child elements of a single `<xml>...</xml>` document while
- * skipping `<![CDATA[...]]>` interiors verbatim so message text inside `<Content>`
- * cannot smuggle sibling routing tags such as `<ChatId>`.
- */
 export function parseTopLevelWeComXml(xml: string): Record<string, string> {
   const fields: Record<string, string> = {}
   const trimmed = xml.trim()
@@ -250,7 +201,6 @@ export function parseTopLevelWeComXml(xml: string): Record<string, string> {
         value += body.slice(cursor, nextLt)
         cursor = nextLt
       } else {
-        // Nested non-CDATA element inside a child element; scan to matching close of outer tag.
         const nextGt = body.indexOf('>', cursor + 1)
         if (nextGt < 0) break
         cursor = nextGt + 1
@@ -287,7 +237,7 @@ export function verifyFeishuWebhook(
   headers: Record<string, string | string[] | undefined>,
   cfg: NonNullable<NonNullable<ServerConfig['imWebhook']>['feishu']>,
   now = Date.now(),
-): InboundImMessage {
+): VerifiedWebhookMessage {
   const hasEncryptKey = cfg.encryptKey !== undefined && cfg.encryptKey !== ''
   const hasVerifyToken = cfg.verificationToken !== undefined && cfg.verificationToken !== ''
   if (!hasEncryptKey && !hasVerifyToken) {
@@ -338,6 +288,7 @@ export function verifyFeishuWebhook(
       provider: 'feishu',
       externalChatId: '',
       externalUserId: null,
+      chatType: 'p2p',
       messageId: null,
       dedupKey: null,
       text: '',
@@ -349,7 +300,6 @@ export function verifyFeishuWebhook(
     ? headerObj['event_id'].trim()
     : null
 
-  // Interactive card action callback (approval decision via IM card).
   const actionObj = payload['action'] !== null && typeof payload['action'] === 'object' && !Array.isArray(payload['action'])
     ? payload['action'] as Record<string, unknown>
     : undefined
@@ -359,11 +309,16 @@ export function verifyFeishuWebhook(
     const openId = typeof payload['open_id'] === 'string'
       ? payload['open_id'].trim()
       : (typeof payload['user_id'] === 'string' ? payload['user_id'].trim() : null)
+    const unionId = typeof payload['union_id'] === 'string' && payload['union_id'].trim() !== ''
+      ? payload['union_id'].trim()
+      : undefined
     const callbackDedup = eventId ?? (nonce !== '' ? `${ts}:${nonce}` : `card:${approvalCallback.approvalId}:${approvalCallback.action}:${ts}`)
     return {
       provider: 'feishu',
       externalChatId: openChatId,
       externalUserId: openId || null,
+      ...(unionId !== undefined ? { externalUnionId: unionId } : {}),
+      chatType: 'group',
       messageId: eventId,
       dedupKey: callbackDedup,
       text: '',
@@ -384,11 +339,15 @@ export function verifyFeishuWebhook(
     ? sender['sender_id'] as Record<string, unknown>
     : {}
   const chatId = typeof msg['chat_id'] === 'string' ? msg['chat_id'].trim() : ''
+  const unionId = typeof senderId['union_id'] === 'string' && senderId['union_id'].trim() !== ''
+    ? senderId['union_id'].trim()
+    : undefined
   const extUserId = typeof senderId['open_id'] === 'string'
     ? senderId['open_id']
     : typeof senderId['user_id'] === 'string'
       ? senderId['user_id']
       : null
+  const chatType: 'p2p' | 'group' = msg['chat_type'] === 'group' ? 'group' : 'p2p'
   const messageId = typeof msg['message_id'] === 'string' && msg['message_id'].trim() !== ''
     ? msg['message_id'].trim()
     : null
@@ -408,7 +367,16 @@ export function verifyFeishuWebhook(
     }
   }
   const dedupKey = messageId ?? eventId ?? (nonce !== '' && ts !== '' ? `${ts}:${nonce}` : null)
-  return { provider: 'feishu', externalChatId: chatId, externalUserId: extUserId, messageId, dedupKey, text }
+  return {
+    provider: 'feishu',
+    externalChatId: chatId,
+    externalUserId: extUserId,
+    ...(unionId !== undefined ? { externalUnionId: unionId } : {}),
+    chatType,
+    messageId,
+    dedupKey,
+    text,
+  }
 }
 
 export function verifyDingTalkWebhook(
@@ -416,7 +384,7 @@ export function verifyDingTalkWebhook(
   headers: Record<string, string | string[] | undefined>,
   cfg: NonNullable<NonNullable<ServerConfig['imWebhook']>['dingtalk']>,
   now = Date.now(),
-): InboundImMessage {
+): VerifiedWebhookMessage {
   const tsRaw = typeof headers['timestamp'] === 'string' ? headers['timestamp'].trim() : ''
   const signRaw = typeof headers['sign'] === 'string' ? headers['sign'].trim() : ''
   if (cfg.signSecret === undefined || cfg.signSecret === '') {
@@ -432,6 +400,9 @@ export function verifyDingTalkWebhook(
   }
   const payload = parsePlainJsonObject(rawBody)
   const chatId = typeof payload['conversationId'] === 'string' ? payload['conversationId'].trim() : ''
+  const unionId = typeof payload['senderUnionId'] === 'string' && payload['senderUnionId'].trim() !== ''
+    ? payload['senderUnionId'].trim()
+    : undefined
   const extUserId = typeof payload['senderStaffId'] === 'string'
     ? payload['senderStaffId']
     : typeof payload['senderId'] === 'string'
@@ -447,10 +418,14 @@ export function verifyDingTalkWebhook(
   const text = typeof textObj?.['content'] === 'string' ? textObj['content'].trim() : ''
   const bodyHash = createHash('sha256').update(rawBody, 'utf8').digest('hex').slice(0, 16)
   const dedupKey = messageId ?? `${tsRaw}:${bodyHash}`
+  const convType = String(payload['conversationType'] ?? '').trim().toLowerCase()
+  const chatType: 'p2p' | 'group' = convType === '2' || convType === 'group' ? 'group' : 'p2p'
   return {
     provider: 'dingtalk',
     externalChatId: chatId,
     externalUserId: extUserId,
+    ...(unionId !== undefined ? { externalUnionId: unionId } : {}),
+    chatType,
     messageId,
     dedupKey,
     text,
@@ -463,7 +438,7 @@ export function verifyWeComWebhook(
   query: URLSearchParams,
   cfg: NonNullable<NonNullable<ServerConfig['imWebhook']>['wecom']>,
   now = Date.now(),
-): InboundImMessage {
+): VerifiedWebhookMessage {
   const token = cfg.callbackToken ?? ''
   const aesKey = cfg.callbackAesKey ?? ''
   if (token === '' || aesKey === '' || cfg.corpId === undefined || cfg.corpId.trim() === '') {
@@ -481,15 +456,13 @@ export function verifyWeComWebhook(
     const expected = computeWeComSignature(token, timestamp, nonce, echostr)
     if (!safeTimingEqual(msgSig, expected)) throw new HttpError(401, 'invalid_im_signature')
     const plain = decryptWeComPayload(echostr, aesKey, cfg.corpId)
-    return { provider: 'wecom', externalChatId: '', externalUserId: null, messageId: null, dedupKey: null, text: '', challenge: plain }
+    return { provider: 'wecom', externalChatId: '', externalUserId: null, chatType: 'p2p', messageId: null, dedupKey: null, text: '', challenge: plain }
   }
   const outerXml = parseTopLevelWeComXml(rawBody)
   let encrypted = outerXml['Encrypt']
   if (encrypted === undefined && rawBody.trim().startsWith('{')) {
     const parsed = parsePlainJsonObject(rawBody, 'missing_wecom_encrypt')
-    if (typeof parsed['Encrypt'] === 'string') {
-      encrypted = parsed['Encrypt']
-    }
+    if (typeof parsed['Encrypt'] === 'string') encrypted = parsed['Encrypt']
   }
   if (encrypted === undefined || encrypted === '') {
     throw new HttpError(400, 'missing_wecom_encrypt')
@@ -501,10 +474,14 @@ export function verifyWeComWebhook(
     const obj = parsePlainJsonObject(decrypted, 'invalid_wecom_payload')
     const messageId = typeof obj['MsgId'] === 'string' && obj['MsgId'].trim() !== '' ? obj['MsgId'].trim() : null
     const approvalCallback = parseApprovalCallbackValue(obj['approvalCallback'])
+    const fromUserJson = typeof obj['FromUserName'] === 'string' ? obj['FromUserName'].trim() : ''
+    const rawChatJson = typeof obj['ChatId'] === 'string' ? obj['ChatId'].trim() : ''
+    const jsonChatType: 'p2p' | 'group' = rawChatJson !== '' && rawChatJson !== fromUserJson ? 'group' : 'p2p'
     return {
       provider: 'wecom',
-      externalChatId: String(obj['ChatId'] ?? obj['FromUserName'] ?? '').trim(),
-      externalUserId: typeof obj['FromUserName'] === 'string' ? obj['FromUserName'] : null,
+      externalChatId: rawChatJson || fromUserJson,
+      externalUserId: fromUserJson || null,
+      chatType: jsonChatType,
       messageId,
       dedupKey: messageId ?? `${timestamp}:${nonce}:${msgSig.slice(0, 16)}`,
       text: typeof obj['Content'] === 'string' ? obj['Content'].trim() : '',
@@ -513,285 +490,38 @@ export function verifyWeComWebhook(
   }
   const fields = parseTopLevelWeComXml(decrypted)
   const fromUser = (fields['FromUserName'] ?? '').trim()
-  const chatId = (fields['ChatId'] ?? fromUser).trim()
+  const rawChatXml = (fields['ChatId'] ?? '').trim()
+  const chatId = rawChatXml || fromUser
+  const xmlChatType: 'p2p' | 'group' = rawChatXml !== '' && rawChatXml !== fromUser ? 'group' : 'p2p'
   const messageId = fields['MsgId'] !== undefined && fields['MsgId'].trim() !== '' ? fields['MsgId'].trim() : null
   const text = (fields['Content'] ?? '').trim()
   const dedupKey = messageId ?? `${timestamp}:${nonce}:${msgSig.slice(0, 16)}`
-  return { provider: 'wecom', externalChatId: chatId, externalUserId: fromUser || null, messageId, dedupKey, text }
+  return { provider: 'wecom', externalChatId: chatId, externalUserId: fromUser || null, chatType: xmlChatType, messageId, dedupKey, text }
 }
 
-export interface ImGatewayOptions {
-  readonly redactText?: (text: string) => string
+export function webhookToCanonicalEvent(msg: VerifiedWebhookMessage): CanonicalInboundEvent {
+  return {
+    provider: msg.provider,
+    accountId: '',
+    transportMode: 'webhook',
+    kind: msg.approvalCallback !== undefined ? 'card_action' : 'message',
+    chatType: msg.chatType,
+    externalChatId: msg.externalChatId,
+    threadId: '',
+    sender: {
+      externalUserId: msg.externalUserId ?? '',
+      ...(msg.externalUnionId !== undefined ? { unionId: msg.externalUnionId } : {}),
+    },
+    messageId: msg.dedupKey ?? msg.messageId ?? `wh_${Date.now()}`,
+    text: msg.text,
+    mentionedBot: true,
+    ...(msg.approvalCallback !== undefined ? { cardAction: msg.approvalCallback } : {}),
+    occurredAt: Date.now(),
+  }
 }
 
-export function createImGateway(
-  db: Db,
-  tenantId: string,
-  config: ServerConfig,
-  fetchImpl: typeof fetch = fetch,
-  options: ImGatewayOptions = {},
-) {
+export function createWebhookSender(config: ServerConfig, fetchImpl: typeof fetch = fetch) {
   const tokenCache = new Map<string, { token: string; expiresAt: number }>()
-
-  async function hydrateBindings(rows: readonly ImChannelBindingRow[]): Promise<ImChannelBindingRecord[]> {
-    if (rows.length === 0) return []
-    const userIds = [...new Set(rows.map((r) => r.target_user_id))]
-    const deviceIds = [...new Set(rows.map((r) => r.target_device_id).filter((v): v is string => v !== null))]
-    const jobIds = [...new Set(rows.map((r) => r.target_job_id).filter((v): v is string => v !== null))]
-
-    const userNames = new Map<string, string>()
-    if (userIds.length > 0) {
-      const ph = userIds.map((_, i) => '$' + String(i + 2)).join(', ')
-      const uRows = await db.all<{ id: string; name: string }>(
-        `SELECT id, name FROM users WHERE tenant_id = $1 AND id IN (${ph})`,
-        [tenantId, ...userIds],
-      )
-      for (const u of uRows) userNames.set(u.id, u.name)
-    }
-    const deviceNames = new Map<string, string>()
-    if (deviceIds.length > 0) {
-      const ph = deviceIds.map((_, i) => '$' + String(i + 2)).join(', ')
-      const dRows = await db.all<{ id: string; hostname: string }>(
-        `SELECT id, hostname FROM devices WHERE tenant_id = $1 AND id IN (${ph})`,
-        [tenantId, ...deviceIds],
-      )
-      for (const d of dRows) deviceNames.set(d.id, d.hostname)
-    }
-    const jobNames = new Map<string, string>()
-    if (jobIds.length > 0) {
-      const ph = jobIds.map((_, i) => '$' + String(i + 2)).join(', ')
-      const jRows = await db.all<{ id: string; name: string }>(
-        `SELECT id, name FROM scheduled_jobs WHERE tenant_id = $1 AND id IN (${ph})`,
-        [tenantId, ...jobIds],
-      )
-      for (const j of jRows) jobNames.set(j.id, j.name)
-    }
-    return rows.map((row) => {
-      const targetUserName = userNames.get(row.target_user_id)
-      const targetDeviceName = row.target_device_id !== null ? (deviceNames.get(row.target_device_id) ?? null) : null
-      const targetJobName = row.target_job_id !== null ? (jobNames.get(row.target_job_id) ?? null) : null
-      return {
-        id: row.id,
-        provider: row.provider,
-        externalChatId: row.external_chat_id,
-        externalUserId: row.external_user_id,
-        targetKind: row.target_kind,
-        targetUserId: row.target_user_id,
-        ...(targetUserName !== undefined ? { targetUserName } : {}),
-        targetDeviceId: row.target_device_id,
-        targetDeviceName,
-        targetJobId: row.target_job_id,
-        targetJobName,
-        enabled: row.enabled !== 0,
-        createdBy: row.created_by,
-        createdAt: new Date(Number(row.created_at)).toISOString(),
-        updatedAt: new Date(Number(row.updated_at)).toISOString(),
-      }
-    })
-  }
-
-  async function listBindings(provider?: ImProvider): Promise<ImChannelBindingRecord[]> {
-    const params: Param[] = [tenantId]
-    let where = 'WHERE tenant_id = $1'
-    if (provider !== undefined) {
-      params.push(provider)
-      where += ` AND provider = $${String(params.length)}`
-    }
-    const rows = await db.all<ImChannelBindingRow>(
-      `SELECT * FROM im_channel_bindings ${where} ORDER BY updated_at DESC LIMIT 200`,
-      params,
-    )
-    return hydrateBindings(rows)
-  }
-
-  async function findActiveBindingsForUser(userId: string): Promise<ImChannelBindingRow[]> {
-    return db.all<ImChannelBindingRow>(
-      'SELECT * FROM im_channel_bindings WHERE tenant_id = $1 AND target_user_id = $2 AND enabled = 1 ORDER BY updated_at DESC LIMIT 20',
-      [tenantId, userId],
-    )
-  }
-
-  async function findActiveBindingsForJob(jobId: string): Promise<ImChannelBindingRow[]> {
-    return db.all<ImChannelBindingRow>(
-      "SELECT * FROM im_channel_bindings WHERE tenant_id = $1 AND target_kind = 'service_job' AND target_job_id = $2 AND enabled = 1 ORDER BY updated_at DESC LIMIT 20",
-      [tenantId, jobId],
-    )
-  }
-
-  async function disableBindingsForUser(userId: string, now = Date.now()): Promise<number> {
-    return db.run(
-      'UPDATE im_channel_bindings SET enabled = 0, updated_at = $1 WHERE tenant_id = $2 AND target_user_id = $3 AND enabled = 1',
-      [now, tenantId, userId],
-    )
-  }
-
-  async function recordWebhookDedup(provider: ImProvider, dedupKey: string, ttlMs = DEFAULT_DEDUP_TTL_MS, now = Date.now()): Promise<boolean> {
-    const normalized = dedupKey.trim().slice(0, 256)
-    if (normalized === '') return true
-    await db.run(
-      'DELETE FROM im_webhook_dedup WHERE tenant_id = $1 AND expires_at <= $2',
-      [tenantId, now],
-    )
-    const expiresAt = now + ttlMs
-    const inserted = await db.run(
-      `INSERT INTO im_webhook_dedup (tenant_id, provider, dedup_key, expires_at)
-       VALUES ($1, $2, $3, $4)
-       ON CONFLICT (tenant_id, provider, dedup_key) DO NOTHING`,
-      [tenantId, provider, normalized, expiresAt],
-    )
-    return inserted === 1
-  }
-
-  async function getBinding(id: string): Promise<ImChannelBindingRecord | undefined> {
-    const row = await db.get<ImChannelBindingRow>(
-      'SELECT * FROM im_channel_bindings WHERE tenant_id = $1 AND id = $2',
-      [tenantId, id],
-    )
-    if (row === undefined) return undefined
-    const [hydrated] = await hydrateBindings([row])
-    return hydrated
-  }
-
-  async function resolveBinding(provider: ImProvider, externalChatId: string): Promise<ImChannelBindingRow | undefined> {
-    return db.get<ImChannelBindingRow>(
-      'SELECT * FROM im_channel_bindings WHERE tenant_id = $1 AND provider = $2 AND external_chat_id = $3 AND enabled = 1',
-      [tenantId, provider, externalChatId],
-    )
-  }
-
-  async function hasAnyBinding(provider: ImProvider, externalChatId: string): Promise<boolean> {
-    const row = await db.get<{ id: string }>(
-      'SELECT id FROM im_channel_bindings WHERE tenant_id = $1 AND provider = $2 AND external_chat_id = $3',
-      [tenantId, provider, externalChatId],
-    )
-    return row !== undefined
-  }
-
-  async function saveBinding(input: ImBindingInput, actorId: string | null, existingId?: string, now = Date.now()): Promise<ImChannelBindingRecord> {
-    if (!(IM_PROVIDERS as readonly string[]).includes(input.provider)) {
-      throw new HttpError(400, 'invalid_im_provider')
-    }
-    if (!(IM_BINDING_TARGET_KINDS as readonly string[]).includes(input.targetKind)) {
-      throw new HttpError(400, 'invalid_target_kind')
-    }
-    const externalChatId = input.externalChatId.trim()
-    if (externalChatId === '' || externalChatId.length > 256) {
-      throw new HttpError(400, 'invalid_external_chat_id')
-    }
-    const targetDeviceId = input.targetDeviceId !== undefined && input.targetDeviceId !== null && input.targetDeviceId.trim() !== ''
-      ? input.targetDeviceId.trim()
-      : null
-    const targetJobId = input.targetJobId !== undefined && input.targetJobId !== null && input.targetJobId.trim() !== ''
-      ? input.targetJobId.trim()
-      : null
-    if (input.targetKind === 'computer_node' && targetDeviceId === null) {
-      throw new HttpError(400, 'target_device_required')
-    }
-    if (input.targetKind === 'service_job' && targetJobId === null) {
-      throw new HttpError(400, 'target_job_required')
-    }
-    let targetUserId = input.targetUserId.trim()
-    if (targetJobId !== null) {
-      const jobRow = await db.get<{ id: string; source_kind: string; owner_user_id: string }>(
-        'SELECT id, source_kind, owner_user_id FROM scheduled_jobs WHERE tenant_id = $1 AND id = $2',
-        [tenantId, targetJobId],
-      )
-      if (jobRow === undefined || jobRow.source_kind !== 'managed') {
-        throw new HttpError(400, 'invalid_im_binding', 'target job must be an existing managed scheduled job')
-      }
-      if (input.targetKind === 'service_job' && targetUserId === '') {
-        const svcRow = await db.get<{ id: string; owner_user_id: string | null }>(
-          'SELECT id, owner_user_id FROM users WHERE tenant_id = $1 AND id = $2',
-          [tenantId, jobRow.owner_user_id],
-        )
-        const ownerId = svcRow?.owner_user_id?.trim() ?? ''
-        if (ownerId === '') {
-          throw new HttpError(400, 'service_account_owner_required', 'service account has no active human owner')
-        }
-        targetUserId = ownerId
-      }
-    }
-    if (targetUserId === '') throw new HttpError(400, 'invalid_target_user')
-    const userRow = await db.get<{ id: string; account_kind: string; status: string; role: string }>(
-      'SELECT id, account_kind, status, role FROM users WHERE tenant_id = $1 AND id = $2',
-      [tenantId, targetUserId],
-    )
-    if (userRow === undefined) throw new HttpError(404, 'user_not_found')
-    if (
-      userRow.account_kind !== 'human'
-      || userRow.status !== 'active'
-      || userRow.role === 'secadmin'
-      || userRow.role === 'auditor'
-    ) {
-      throw new HttpError(400, 'invalid_target_user', 'IM binding target user must be an active non-secadmin, non-auditor human member')
-    }
-
-    if (targetDeviceId !== null) {
-      const devRow = await db.get<{ id: string; user_id: string; status: string }>(
-        'SELECT id, user_id, status FROM devices WHERE tenant_id = $1 AND id = $2',
-        [tenantId, targetDeviceId],
-      )
-      if (devRow === undefined || devRow.status !== 'active') {
-        throw new HttpError(400, 'target_device_not_found', 'target device not found or revoked')
-      }
-      if (devRow.user_id !== targetUserId) {
-        throw new HttpError(400, 'invalid_im_binding', 'target device does not belong to target user')
-      }
-    }
-
-    const externalUserId = input.externalUserId !== undefined && input.externalUserId !== null && input.externalUserId.trim() !== ''
-      ? input.externalUserId.trim().slice(0, 256)
-      : null
-    const enabled = input.enabled === false ? 0 : 1
-
-    try {
-      if (existingId !== undefined) {
-        const updated = await db.run(
-          `UPDATE im_channel_bindings
-           SET provider = $1, external_chat_id = $2, external_user_id = $3,
-               target_kind = $4, target_user_id = $5, target_device_id = $6, target_job_id = $7,
-               enabled = $8, updated_at = $9
-           WHERE tenant_id = $10 AND id = $11`,
-          [
-            input.provider, externalChatId, externalUserId,
-            input.targetKind, targetUserId, targetDeviceId, targetJobId,
-            enabled, now, tenantId, existingId,
-          ],
-        )
-        if (updated !== 1) throw new HttpError(404, 'im_binding_not_found')
-        const out = await getBinding(existingId)
-        if (out === undefined) throw new Error('failed to reload updated im binding')
-        return out
-      }
-
-      const id = newId('imb')
-      await db.run(
-        `INSERT INTO im_channel_bindings (
-           id, tenant_id, provider, external_chat_id, external_user_id,
-           target_kind, target_user_id, target_device_id, target_job_id,
-           enabled, created_by, created_at, updated_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12)`,
-        [
-          id, tenantId, input.provider, externalChatId, externalUserId,
-          input.targetKind, targetUserId, targetDeviceId, targetJobId,
-          enabled, actorId, now,
-        ],
-      )
-      const out = await getBinding(id)
-      if (out === undefined) throw new Error('failed to reload created im binding')
-      return out
-    } catch (err) {
-      if (isUniqueConstraintError(err)) {
-        throw new HttpError(409, 'im_binding_conflict', 'this provider chat is already bound')
-      }
-      throw err
-    }
-  }
-
-  async function deleteBinding(id: string): Promise<boolean> {
-    const deleted = await db.run('DELETE FROM im_channel_bindings WHERE tenant_id = $1 AND id = $2', [tenantId, id])
-    return deleted === 1
-  }
 
   async function getFeishuAccessToken(cfg: NonNullable<NonNullable<ServerConfig['imWebhook']>['feishu']>): Promise<string | undefined> {
     if (cfg.appId === undefined || cfg.appSecret === undefined) return undefined
@@ -846,42 +576,44 @@ export function createImGateway(
     return token
   }
 
-  async function sendNotification(
+  async function sendWebhookEnvelope(
     provider: ImProvider,
     externalChatId: string,
-    payload: { title: string; body: string; actionUrl?: string; kind: 'approval' | 'run_result' | 'takeover'; approvalId?: string; lang?: 'zh' | 'en' },
-  ): Promise<boolean> {
+    envelope: SemanticOutboundEnvelope,
+  ): Promise<DeliveryOutcome> {
     const imCfg = config.imWebhook
-    if (imCfg === undefined) return false
-    const safeTitle = options.redactText !== undefined ? options.redactText(payload.title) : payload.title
-    const safeBody = options.redactText !== undefined ? options.redactText(payload.body) : payload.body
+    if (imCfg === undefined) return { outcome: 'permanent_error', errorCode: 'webhook_not_configured' }
+    const title = envelope.kind === 'ack' ? 'DSMatrix' : envelope.title
+    const actionUrl = envelope.kind === 'ack' || envelope.kind === 'progress' ? undefined : envelope.actionUrl
+    const rawBody = envelope.kind === 'ack'
+      ? envelope.text
+      : envelope.kind === 'approval' || envelope.kind === 'takeover'
+        ? `${envelope.body}\n\n快捷回复：${formatApprovalShortCodeHints(envelope.shortCode, envelope.allowedActions)}`
+        : envelope.body
     try {
       if (provider === 'feishu' && imCfg.feishu !== undefined) {
         const token = await getFeishuAccessToken(imCfg.feishu)
         const headers: Record<string, string> = { 'content-type': 'application/json' }
         if (token !== undefined) headers['authorization'] = `Bearer ${token}`
         const elements: Array<Record<string, unknown>> = [
-          { tag: 'markdown', content: safeBody + (payload.actionUrl !== undefined ? `\n\n${payload.actionUrl}` : '') },
+          { tag: 'markdown', content: rawBody + (actionUrl !== undefined && actionUrl !== '' ? `\n\n${actionUrl}` : '') },
         ]
-        if (payload.kind === 'approval' && payload.approvalId !== undefined && payload.approvalId !== '') {
-          const isEn = payload.lang === 'en'
-          elements.push({
-            tag: 'action',
-            actions: [
-              {
-                tag: 'button',
-                type: 'primary',
-                text: { tag: 'plain_text', content: isEn ? 'Approve' : '批准' },
-                value: { approvalId: payload.approvalId, action: 'approve' },
-              },
-              {
-                tag: 'button',
-                type: 'danger',
-                text: { tag: 'plain_text', content: isEn ? 'Deny' : '拒绝' },
-                value: { approvalId: payload.approvalId, action: 'deny' },
-              },
-            ],
-          })
+        if ((envelope.kind === 'approval' || envelope.kind === 'takeover') && envelope.approvalId !== '') {
+          const btnDefs: Array<Record<string, unknown>> = []
+          for (const act of envelope.allowedActions) {
+            if (act === 'answer') continue
+            const isDanger = act === 'deny' || act === 'cancel'
+            const label = act === 'approve' ? '批准' : act === 'deny' ? '拒绝' : act === 'resume' ? '恢复执行' : '取消'
+            btnDefs.push({
+              tag: 'button',
+              type: isDanger ? 'danger' : 'primary',
+              text: { tag: 'plain_text', content: label },
+              value: { approvalId: envelope.approvalId, action: act },
+            })
+          }
+          if (btnDefs.length > 0) {
+            elements.push({ tag: 'action', actions: btnDefs })
+          }
         }
         const res = await fetchImpl(`${imCfg.feishu.apiBase}/open-apis/im/v1/messages?receive_id_type=chat_id`, {
           method: 'POST',
@@ -889,14 +621,11 @@ export function createImGateway(
           body: JSON.stringify({
             receive_id: externalChatId,
             msg_type: 'interactive',
-            content: JSON.stringify({
-              header: { title: { tag: 'plain_text', content: safeTitle } },
-              elements,
-            }),
+            content: JSON.stringify({ header: { title: { tag: 'plain_text', content: title } }, elements }),
           }),
           signal: AbortSignal.timeout(5_000),
         })
-        return res.ok
+        return res.ok ? { outcome: 'sent' } : { outcome: res.status === 429 || res.status >= 500 ? 'retryable' : 'permanent_error', errorCode: `feishu_${String(res.status)}` }
       }
       if (provider === 'dingtalk' && imCfg.dingtalk !== undefined) {
         const token = await getDingTalkAccessToken(imCfg.dingtalk)
@@ -910,13 +639,13 @@ export function createImGateway(
             openConversationId: externalChatId,
             msgKey: 'sampleMarkdown',
             msgParam: JSON.stringify({
-              title: safeTitle,
-              text: safeBody + (payload.actionUrl !== undefined ? `\n\n${payload.actionUrl}` : ''),
+              title,
+              text: rawBody + (actionUrl !== undefined && actionUrl !== '' ? `\n\n${actionUrl}` : ''),
             }),
           }),
           signal: AbortSignal.timeout(5_000),
         })
-        return res.ok
+        return res.ok ? { outcome: 'sent' } : { outcome: res.status === 429 || res.status >= 500 ? 'retryable' : 'permanent_error', errorCode: `dingtalk_${String(res.status)}` }
       }
       if (provider === 'wecom' && imCfg.wecom !== undefined) {
         const token = await getWeComAccessToken(imCfg.wecom)
@@ -929,13 +658,13 @@ export function createImGateway(
           ? {
               chatid: externalChatId,
               msgtype: 'markdown',
-              markdown: { content: `**${safeTitle}**\n${safeBody}` + (payload.actionUrl !== undefined ? `\n${payload.actionUrl}` : '') },
+              markdown: { content: `**${title}**\n${rawBody}` + (actionUrl !== undefined && actionUrl !== '' ? `\n${actionUrl}` : '') },
             }
           : {
               touser: externalChatId,
               agentid: imCfg.wecom.agentId ?? '1000001',
               msgtype: 'markdown',
-              markdown: { content: `**${safeTitle}**\n${safeBody}` + (payload.actionUrl !== undefined ? `\n${payload.actionUrl}` : '') },
+              markdown: { content: `**${title}**\n${rawBody}` + (actionUrl !== undefined && actionUrl !== '' ? `\n${actionUrl}` : '') },
             }
         const res = await fetchImpl(endpoint, {
           method: 'POST',
@@ -943,27 +672,15 @@ export function createImGateway(
           body: JSON.stringify(bodyObj),
           signal: AbortSignal.timeout(5_000),
         })
-        return res.ok
+        return res.ok ? { outcome: 'sent' } : { outcome: res.status === 429 || res.status >= 500 ? 'retryable' : 'permanent_error', errorCode: `wecom_${String(res.status)}` }
       }
+      return { outcome: 'permanent_error', errorCode: 'provider_not_configured' }
     } catch (err) {
-      console.warn('[im-gateway] notification delivery failed:', provider, err instanceof Error ? err.message : String(err))
+      return { outcome: 'retryable', errorCode: err instanceof Error ? err.message.slice(0, 80) : 'webhook_network_error' }
     }
-    return false
   }
 
-  return {
-    listBindings,
-    findActiveBindingsForUser,
-    findActiveBindingsForJob,
-    disableBindingsForUser,
-    recordWebhookDedup,
-    getBinding,
-    resolveBinding,
-    hasAnyBinding,
-    saveBinding,
-    deleteBinding,
-    sendNotification,
-  }
+  return { sendWebhookEnvelope }
 }
 
-export type ImGateway = ReturnType<typeof createImGateway>
+export type WebhookSender = ReturnType<typeof createWebhookSender>

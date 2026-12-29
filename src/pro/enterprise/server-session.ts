@@ -1444,6 +1444,35 @@ export class ServerSession {
     return await this.unwrapBusinessJson<Record<string, unknown>>(response, 128 * 1024, 'workspace summary')
   }
 
+  async getPersonalIm(): Promise<Record<string, unknown>> {
+    const response = await this.call('GET', API.imPersonal, undefined, { returnClientError: true })
+    return await this.unwrapBusinessJson<Record<string, unknown>>(response, 128 * 1024, 'personal IM status')
+  }
+
+  async createPersonalImBindCode(provider: string, accountId?: string): Promise<Record<string, unknown>> {
+    const response = await this.call('POST', `${API.imPersonal}/bind-code`, {
+      provider,
+      ...(accountId !== undefined && accountId !== '' ? { accountId } : {}),
+    }, { returnClientError: true })
+    return await this.unwrapBusinessJson<Record<string, unknown>>(response, 64 * 1024, 'personal IM bind code')
+  }
+
+  async startPersonalWeixinQr(): Promise<Record<string, unknown>> {
+    const response = await this.call('POST', `${API.imPersonal}/weixin/qr/start`, {}, { returnClientError: true })
+    return await this.unwrapBusinessJson<Record<string, unknown>>(response, 64 * 1024, 'personal Weixin QR start')
+  }
+
+  async pollPersonalWeixinQr(qrId: string): Promise<Record<string, unknown>> {
+    const response = await this.call('GET', `${API.imPersonal}/weixin/qr/poll/${encodeURIComponent(qrId)}`, undefined, { returnClientError: true })
+    return await this.unwrapBusinessJson<Record<string, unknown>>(response, 64 * 1024, 'personal Weixin QR poll')
+  }
+
+  async unbindPersonalImAccount(accountId: string): Promise<{ ok: boolean }> {
+    const response = await this.call('DELETE', `${API.imPersonal}/accounts/${encodeURIComponent(accountId)}`, undefined, { returnClientError: true })
+    const body = await this.unwrapBusinessJson<{ ok?: unknown }>(response, 64 * 1024, 'unbind personal IM account')
+    return { ok: body?.ok !== false }
+  }
+
   /** List personal runs and owned service-account runs for the current member (protocol >= 16). */
   async listRuns(status?: string): Promise<{ runs: unknown[]; ownedServiceRuns: unknown[] }> {
     const query = status !== undefined && status !== '' ? `?status=${encodeURIComponent(status)}` : undefined

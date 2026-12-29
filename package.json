@@ -88,10 +88,13 @@
     "check:automation-server": "node scripts/check-automation-server.mjs",
     "check:web-platform": "node scripts/check-web-platform.mjs",
     "check:phase3-autonomous": "node scripts/check-phase3-autonomous.mjs",
+    "check:im-gateway": "node scripts/check-im-gateway.mjs",
     "check:runner": "node scripts/check-runner.mjs"
   },
   "devDependencies": {
     "@dsmatrix/browser-pool": "workspace:*",
+    "@dsmatrix/im-adapters": "workspace:*",
+    "@dsmatrix/im-gateway": "workspace:*",
     "@dsmatrix/orchestrator": "workspace:*",
     "@dsmatrix/protocol": "workspace:*",
     "@dsmatrix/runner": "workspace:*",

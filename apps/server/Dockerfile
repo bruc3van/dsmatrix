@@ -16,6 +16,8 @@ COPY packages/enterprise-host-plugin/package.json packages/enterprise-host-plugi
 COPY packages/orchestrator/package.json packages/orchestrator/package.json
 COPY packages/runner/package.json packages/runner/package.json
 COPY packages/browser-pool/package.json packages/browser-pool/package.json
+COPY packages/im-adapters/package.json packages/im-adapters/package.json
+COPY packages/im-gateway/package.json packages/im-gateway/package.json
 COPY apps/server/package.json apps/server/package.json
 COPY apps/console/package.json apps/console/package.json
 RUN pnpm install --frozen-lockfile --filter "@dsmatrix/console..."
@@ -41,6 +43,8 @@ COPY packages/enterprise-host-plugin/package.json packages/enterprise-host-plugi
 COPY packages/orchestrator/package.json packages/orchestrator/package.json
 COPY packages/runner/package.json packages/runner/package.json
 COPY packages/browser-pool/package.json packages/browser-pool/package.json
+COPY packages/im-adapters/package.json packages/im-adapters/package.json
+COPY packages/im-gateway/package.json packages/im-gateway/package.json
 COPY apps/server/package.json apps/server/package.json
 COPY apps/console/package.json apps/console/package.json
 RUN pnpm install --frozen-lockfile --prod --filter "@dsmatrix/server..." \
@@ -50,6 +54,8 @@ COPY packages/protocol packages/protocol
 COPY packages/security-policy packages/security-policy
 COPY packages/orchestrator packages/orchestrator
 COPY packages/browser-pool packages/browser-pool
+COPY packages/im-adapters packages/im-adapters
+COPY packages/im-gateway packages/im-gateway
 COPY apps/server apps/server
 COPY --from=builder /repo/apps/console/dist /repo/apps/console/dist
 ENV NODE_ENV=production PORT=8080 DATABASE_URL=sqlite:/data/dsmatrix-server.sqlite \

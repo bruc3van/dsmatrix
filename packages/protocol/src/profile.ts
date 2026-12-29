@@ -13,8 +13,10 @@
  */
 
 import {
+  IM_CAPABILITY_POLICY_MODES, IM_REPLY_BODY_MODES,
   WEB_WORKSPACE_KINDS, WORKSPACE_CAPABILITY_POLICY_MODES,
-  type ProfileWorkspacePolicySpec, type WebWorkspaceKind, type WorkspaceCapabilityPolicyMode,
+  type ImCapabilityPolicyMode, type ImReplyBodyMode,
+  type ProfileImPolicySpec, type ProfileWorkspacePolicySpec, type WebWorkspaceKind, type WorkspaceCapabilityPolicyMode,
 } from './automation.ts'
 import {
   DESIRED_STATE_SCHEMA, DESIRED_STATE_VERSION, KB_SPACE_ID, MCP_NAME, PROTOCOL_SECURITY_PROFILES, SKILL_NAME,
@@ -82,6 +84,8 @@ export type ProfileSpec = Pick<DesiredState, 'models' | 'plugins' | 'skills' | '
   securityProfile?: ProtocolSecurityProfileTier
   /** Hosted workspace tier governance and browser pool policy (three-state authored layer). */
   workspace?: ProfileWorkspacePolicySpec
+  /** IM session dispatch gateway policy (three-state authored layer). */
+  im?: ProfileImPolicySpec
 }
 
 const PROFILE_KEYS = ['models', 'plugins', 'skills', 'mcp', 'mcpPolicy', 'tools', 'updates', 'offline', 'agentRuntime', 'cua', 'schedule'] as const
@@ -95,6 +99,44 @@ const SECURITY_PROFILE_RANK: Record<ProtocolSecurityProfileTier, number> = {
 const WORKSPACE_CAPABILITY_RANK: Record<WorkspaceCapabilityPolicyMode, number> = {
   enabled: 1,
   disabled: 2,
+}
+
+const IM_CAPABILITY_RANK: Record<ImCapabilityPolicyMode, number> = {
+  enabled: 1,
+  disabled: 2,
+}
+
+const IM_REPLY_BODY_RANK: Record<ImReplyBodyMode, number> = {
+  summary: 1,
+  status_only: 2,
+}
+
+function parseProfileImPolicy(value: unknown, path: string): ProfileImPolicySpec {
+  const raw = record(value, path)
+  onlyKeys(raw, path, ['personalDmMode', 'personalWeixinMode', 'replyBodyMode'])
+  const out: ProfileImPolicySpec = {}
+  if (raw['personalDmMode'] !== undefined) {
+    const mode = string(raw['personalDmMode'], path + '.personalDmMode')
+    if (!(IM_CAPABILITY_POLICY_MODES as readonly string[]).includes(mode)) {
+      fail(path + '.personalDmMode', 'must be one of ' + IM_CAPABILITY_POLICY_MODES.join(', '))
+    }
+    out.personalDmMode = mode as ImCapabilityPolicyMode
+  }
+  if (raw['personalWeixinMode'] !== undefined) {
+    const mode = string(raw['personalWeixinMode'], path + '.personalWeixinMode')
+    if (!(IM_CAPABILITY_POLICY_MODES as readonly string[]).includes(mode)) {
+      fail(path + '.personalWeixinMode', 'must be one of ' + IM_CAPABILITY_POLICY_MODES.join(', '))
+    }
+    out.personalWeixinMode = mode as ImCapabilityPolicyMode
+  }
+  if (raw['replyBodyMode'] !== undefined) {
+    const mode = string(raw['replyBodyMode'], path + '.replyBodyMode')
+    if (!(IM_REPLY_BODY_MODES as readonly string[]).includes(mode)) {
+      fail(path + '.replyBodyMode', 'must be one of ' + IM_REPLY_BODY_MODES.join(', '))
+    }
+    out.replyBodyMode = mode as ImReplyBodyMode
+  }
+  return out
 }
 
 function parseProfileWorkspacePolicy(value: unknown, path: string): ProfileWorkspacePolicySpec {
@@ -157,7 +199,7 @@ function parseProfileWorkspacePolicy(value: unknown, path: string): ProfileWorks
 /** Validate an authored profile with the desired-state rules for the same fields. */
 export function validateProfileSpec(value: unknown): Result<ProfileSpec> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return { ok: false, path: '$', reason: 'must be an object' }
-  const { mcpLibrary, skillLibrary, knowledgeLibrary, securityProfile, workspace, ...settings } = value as Record<string, unknown>
+  const { mcpLibrary, skillLibrary, knowledgeLibrary, securityProfile, workspace, im, ...settings } = value as Record<string, unknown>
   for (const key of Object.keys(settings)) {
     if (!(PROFILE_KEYS as readonly string[]).includes(key)) return { ok: false, path: '$.' + key, reason: 'is not a profile field' }
   }
@@ -224,6 +266,13 @@ export function validateProfileSpec(value: unknown): Result<ProfileSpec> {
     if (!parsedWorkspace.ok) return parsedWorkspace
     if (Object.keys(parsedWorkspace.value).length > 0) {
       spec.workspace = parsedWorkspace.value
+    }
+  }
+  if (im !== undefined) {
+    const parsedIm = asResult(() => parseProfileImPolicy(im, '$.im'))
+    if (!parsedIm.ok) return parsedIm
+    if (Object.keys(parsedIm.value).length > 0) {
+      spec.im = parsedIm.value
     }
   }
   return { ok: true, value: spec }
@@ -427,6 +476,30 @@ export function mergeProfiles(layers: readonly ProfileSpec[]): ProfileSpec {
         merged.workspace = next
       } else {
         delete merged.workspace
+      }
+    }
+    if (layer.im !== undefined) {
+      const prev = merged.im
+      const next: ProfileImPolicySpec = { ...prev }
+      if (layer.im.personalDmMode !== undefined) {
+        const prevRank = prev?.personalDmMode !== undefined ? IM_CAPABILITY_RANK[prev.personalDmMode] : 0
+        const nextRank = IM_CAPABILITY_RANK[layer.im.personalDmMode]
+        if (nextRank >= prevRank) next.personalDmMode = layer.im.personalDmMode
+      }
+      if (layer.im.personalWeixinMode !== undefined) {
+        const prevRank = prev?.personalWeixinMode !== undefined ? IM_CAPABILITY_RANK[prev.personalWeixinMode] : 0
+        const nextRank = IM_CAPABILITY_RANK[layer.im.personalWeixinMode]
+        if (nextRank >= prevRank) next.personalWeixinMode = layer.im.personalWeixinMode
+      }
+      if (layer.im.replyBodyMode !== undefined) {
+        const prevRank = prev?.replyBodyMode !== undefined ? IM_REPLY_BODY_RANK[prev.replyBodyMode] : 0
+        const nextRank = IM_REPLY_BODY_RANK[layer.im.replyBodyMode]
+        if (nextRank >= prevRank) next.replyBodyMode = layer.im.replyBodyMode
+      }
+      if (Object.keys(next).length > 0) {
+        merged.im = next
+      } else {
+        delete merged.im
       }
     }
   }

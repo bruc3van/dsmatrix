@@ -167,6 +167,8 @@ export interface RunnerCompleteRequest {
   cancelled: boolean
   finalReason?: string
   errorSummary?: string
+  /** Optional redacted plain-text summary of the final assistant message (capped at 16 KiB). */
+  assistantReplyText?: string
 }
 
 export interface RunnerCompleteResponse {
@@ -459,14 +461,85 @@ export const APPROVAL_REQUEST_STATUSES = [
 ] as const
 export type ApprovalRequestStatus = typeof APPROVAL_REQUEST_STATUSES[number]
 
-export const IM_PROVIDERS = ['feishu', 'dingtalk', 'wecom'] as const
+export const IM_PROVIDERS = ['feishu', 'dingtalk', 'wecom', 'weixin'] as const
 export type ImProvider = typeof IM_PROVIDERS[number]
+
+export const IM_ACCOUNT_SCOPES = ['tenant', 'user'] as const
+export type ImAccountScope = typeof IM_ACCOUNT_SCOPES[number]
+
+export const IM_TRANSPORT_MODES = ['plugin_gateway', 'webhook'] as const
+export type ImTransportMode = typeof IM_TRANSPORT_MODES[number]
+
+export const IM_REPLY_BODY_MODES = ['summary', 'status_only'] as const
+export type ImReplyBodyMode = typeof IM_REPLY_BODY_MODES[number]
+
+export const IM_CAPABILITY_POLICY_MODES = ['enabled', 'disabled'] as const
+export type ImCapabilityPolicyMode = typeof IM_CAPABILITY_POLICY_MODES[number]
+
+export interface ProfileImPolicySpec {
+  personalDmMode?: ImCapabilityPolicyMode
+  personalWeixinMode?: ImCapabilityPolicyMode
+  replyBodyMode?: ImReplyBodyMode
+}
+
+export interface EffectiveImPolicy {
+  personalDmEnabled: boolean
+  personalWeixinEnabled: boolean
+  replyBodyMode: ImReplyBodyMode
+}
+
+export interface ImChannelAccountRecord {
+  id: string
+  provider: ImProvider
+  scope: ImAccountScope
+  ownerUserId: string | null
+  ownerUserName?: string
+  label: string
+  transportMode: ImTransportMode
+  externalBotId: string | null
+  enabled: boolean
+  revision: number
+  poolTag: string
+  status: 'connected' | 'connecting' | 'disconnected' | 'error'
+  lastConnectedAt: string | null
+  lastError: string | null
+  revokedAt: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface ImPersonalAccountRecord {
+  id: string
+  provider: ImProvider
+  label: string
+  externalBotId: string | null
+  status: 'connected' | 'connecting' | 'disconnected' | 'error'
+  lastConnectedAt: string | null
+  lastError: string | null
+  updatedAt: string
+}
+
+export interface ImPersonalStatusResponse {
+  gatewayConfigured: boolean
+  personalDmEnabled: boolean
+  personalWeixinEnabled: boolean
+  replyBodyMode: ImReplyBodyMode
+  tenantBots: Array<{
+    id: string
+    provider: ImProvider
+    label: string
+    status: 'connected' | 'connecting' | 'disconnected' | 'error'
+    identityMatched: boolean
+  }>
+  personalAccounts: ImPersonalAccountRecord[]
+}
 
 export const IM_BINDING_TARGET_KINDS = ['web_workspace', 'computer_node', 'service_job'] as const
 export type ImBindingTargetKind = typeof IM_BINDING_TARGET_KINDS[number]
 
 export interface ApprovalRequestRecord {
   id: string
+  shortCode?: string | null
   runId: string | null
   userId: string
   userName?: string
@@ -518,6 +591,7 @@ export interface DecideApprovalRequestInput {
 export interface ImChannelBindingRecord {
   id: string
   provider: ImProvider
+  accountId: string
   externalChatId: string
   externalUserId: string | null
   targetKind: ImBindingTargetKind
@@ -527,6 +601,9 @@ export interface ImChannelBindingRecord {
   targetDeviceName?: string | null
   targetJobId: string | null
   targetJobName?: string | null
+  allowedUserIds: string[]
+  allowedDeptIds: string[]
+  allowPromptOverride: boolean
   enabled: boolean
   createdBy: string | null
   createdAt: string

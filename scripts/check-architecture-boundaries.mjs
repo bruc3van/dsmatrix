@@ -296,6 +296,7 @@ export async function checkArchitectureBoundaries({ skipUnboundMethods = false }
     join(ROOT_DIR, 'packages', 'protocol', 'src', 'automation.ts'),
     join(ROOT_DIR, 'packages', 'protocol', 'src', 'desired-state.ts'),
     join(ROOT_DIR, 'packages', 'protocol', 'src', 'profile.ts'),
+    join(ROOT_DIR, 'packages', 'protocol', 'src', 'qr-matrix.ts'),
     join(ROOT_DIR, 'packages', 'protocol', 'src', 'svg-sanitize.ts'),
     join(ROOT_DIR, 'packages', 'protocol', 'src', 'skill-package.ts'),
     join(ROOT_DIR, 'packages', 'protocol', 'src', 'validation.ts'),
@@ -359,26 +360,37 @@ export async function checkArchitectureBoundaries({ skipUnboundMethods = false }
   const runnerFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'runner', 'src'))
   const orchestratorFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'orchestrator', 'src'))
   const browserPoolFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'browser-pool', 'src'))
+  const imAdaptersFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'im-adapters', 'src'))
+  const imGatewayFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'im-gateway', 'src'))
   const knowledgeHostForbiddenRe = /(?:from|import|require)\s*(?:\(\s*|\s+)['"](?:@deepseek-ai\/|zod['"/])/u
-  for (const file of [...knowledgeHostFiles, ...enterpriseHostFiles, ...securityPolicyFiles, ...runtimeReconcilerFiles, ...runnerFiles, ...orchestratorFiles, ...browserPoolFiles]) {
+  for (const file of [...knowledgeHostFiles, ...enterpriseHostFiles, ...securityPolicyFiles, ...runtimeReconcilerFiles, ...runnerFiles, ...orchestratorFiles, ...browserPoolFiles, ...imAdaptersFiles, ...imGatewayFiles]) {
     const content = readNormalized(file)
     if (knowledgeHostForbiddenRe.test(content)) {
-      throw new Error(`Shared package / host / runner / orchestrator / browser-pool must not statically import @deepseek-ai/* or zod: ${file}`)
+      throw new Error(`Shared package / host / runner / orchestrator / browser-pool / im must not statically import @deepseek-ai/* or zod: ${file}`)
     }
   }
   const srcProImportRe = /(?:from|import|require)\s*(?:\(\s*|\s+)['"][^'"]*(?:\/src\/pro\/|\/pro\/)/u
-  for (const file of [...runtimeReconcilerFiles, ...runnerFiles, ...orchestratorFiles, ...browserPoolFiles]) {
+  for (const file of [...runtimeReconcilerFiles, ...runnerFiles, ...orchestratorFiles, ...browserPoolFiles, ...imAdaptersFiles, ...imGatewayFiles]) {
     const content = readNormalized(file)
     assert.equal(
       srcProImportRe.test(content),
       false,
-      `packages/runtime-reconciler, packages/runner, packages/orchestrator, and packages/browser-pool must not back-import src/pro/: ${file}`,
+      `packages/runtime-reconciler, packages/runner, packages/orchestrator, packages/browser-pool, and packages/im-* must not back-import src/pro/: ${file}`,
+    )
+  }
+  const imForbiddenServerOrDbRe = /(?:from|import|require)\s*(?:\(\s*|\s+)['"](?:[^'"]*apps\/server\/|pg['"/]|better-sqlite3['"/]|node:sqlite['"])/u
+  for (const file of [...imAdaptersFiles, ...imGatewayFiles]) {
+    const content = readNormalized(file)
+    assert.equal(
+      imForbiddenServerOrDbRe.test(content),
+      false,
+      `packages/im-* must remain strictly decoupled from apps/server and database drivers: ${file}`,
     )
   }
   // Management server must never directly reference or mount Docker's daemon socket
   // or import container orchestrator / browser-pool driver or server internals.
   const serverSourceFiles = collectSourceFiles(join(ROOT_DIR, 'apps', 'server', 'src'))
-  const serverOrchestratorImportRe = /(?:createDockerDriver|createKubernetesDriver|createOrchestratorServer|docker-driver|kubernetes-driver|createBrowserPoolManager|createBrowserPoolServer|startEgressProxy)/u
+  const serverOrchestratorImportRe = /(?:createDockerDriver|createKubernetesDriver|createOrchestratorServer|docker-driver|kubernetes-driver|createBrowserPoolManager|createBrowserPoolServer|startEgressProxy|AccountReconciler|createImGatewayServer|createWeixinIlinkDriver|createWecomAibotDriver)/u
   for (const serverFile of serverSourceFiles) {
     const content = readNormalized(serverFile)
     assert.equal(
@@ -416,6 +428,44 @@ export async function checkArchitectureBoundaries({ skipUnboundMethods = false }
       ['browser-pool', 'server'],
       `${composeRel} dsmatrix-browser-net must connect strictly ['browser-pool', 'server'] (found ${JSON.stringify(browserNetServices)})`,
     )
+    const imNetServices = Object.entries(composeDoc?.services ?? {})
+      .filter(([, svc]) => {
+        const nets = svc?.networks
+        if (Array.isArray(nets)) return nets.includes('dsmatrix-im-net')
+        if (nets !== null && typeof nets === 'object') return 'dsmatrix-im-net' in nets
+        return false
+      })
+      .map(([name]) => name)
+      .sort()
+    assert.deepEqual(
+      imNetServices,
+      ['im-gateway', 'server'],
+      `${composeRel} dsmatrix-im-net must connect strictly ['im-gateway', 'server'] (found ${JSON.stringify(imNetServices)})`,
+    )
+    const imGwSvc = composeDoc?.services?.['im-gateway']
+    if (imGwSvc !== undefined) {
+      const gwNetsRaw = imGwSvc?.networks
+      const gwNets = Array.isArray(gwNetsRaw)
+        ? [...gwNetsRaw].sort()
+        : gwNetsRaw !== null && typeof gwNetsRaw === 'object'
+          ? Object.keys(gwNetsRaw).sort()
+          : []
+      assert.deepEqual(
+        gwNets,
+        ['dsmatrix-im-net'],
+        `${composeRel} services.im-gateway must connect strictly to ['dsmatrix-im-net'] (found ${JSON.stringify(gwNets)})`,
+      )
+      assert.equal(
+        Array.isArray(imGwSvc?.ports) && imGwSvc.ports.length > 0,
+        false,
+        `${composeRel} services.im-gateway must not expose host ports`,
+      )
+      assert.equal(
+        Array.isArray(imGwSvc?.volumes) && imGwSvc.volumes.some((v) => String(v).includes('/var/run/docker.sock')),
+        false,
+        `${composeRel} services.im-gateway must never mount /var/run/docker.sock`,
+      )
+    }
   }
   for (const hostFile of hostPluginFiles) {
     const content = readNormalized(hostFile)

@@ -1,0 +1,18 @@
+# Only what the isolated IM long-connection gateway image needs (see deploy/Dockerfile.im-gateway).
+*
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!packages/protocol
+!packages/im-adapters
+!packages/im-gateway
+!packages/security-policy/package.json
+!packages/runtime-reconciler/package.json
+!packages/knowledge-plugin/package.json
+!packages/enterprise-host-plugin/package.json
+!packages/orchestrator/package.json
+!packages/runner/package.json
+!packages/browser-pool/package.json
+!apps/server/package.json
+!apps/console/package.json
+**/node_modules

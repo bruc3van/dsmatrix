@@ -43,11 +43,46 @@ type HostRunStreamMessage = HostRunExecuteMessage | HostRunCancelMessage
 
 const MAX_SSE_BUFFER_BYTES = 1024 * 1024
 const MAX_EVENT_PAYLOAD_BYTES = 60 * 1024
+const MAX_ASSISTANT_REPLY_BYTES = 16 * 1024
 const RECONNECT_MIN_MS = 1_000
 const RECONNECT_MAX_MS = 15_000
 
 const DEFAULT_DLP_ENGINE = compileDlpEngine(buildEffectiveDlpRules({ enabled: true, action: 'redact' }))
 const DEFAULT_DLP_HMAC_KEY = randomBytes(32)
+
+function truncateUtf8Bytes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
+  let out = ''
+  let bytes = 0
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(ch, 'utf8')
+    if (bytes + chBytes > maxBytes) break
+    out += ch
+    bytes += chBytes
+  }
+  return out
+}
+
+function extractAssistantTextFromEventData(rawData: unknown): string | undefined {
+  if (rawData === null || typeof rawData !== 'object' || Array.isArray(rawData)) return undefined
+  const data = rawData as Record<string, unknown>
+  const message = data['message']
+  if (message === null || typeof message !== 'object' || Array.isArray(message)) return undefined
+  const content = (message as Record<string, unknown>)['content']
+  if (!Array.isArray(content)) return undefined
+  const parts: string[] = []
+  for (const block of content) {
+    if (block === null || typeof block !== 'object') continue
+    const rec = block as Record<string, unknown>
+    if (rec['type'] === 'text' && typeof rec['text'] === 'string' && rec['text'] !== '') {
+      parts.push(rec['text'])
+    }
+  }
+  const joined = parts.join('\n').trim()
+  if (joined === '') return undefined
+  const scanned = DEFAULT_DLP_ENGINE.scanText(joined, { hmacKey: DEFAULT_DLP_HMAC_KEY, actionOverride: 'redact' })
+  return truncateUtf8Bytes(scanned.redactedText.trim(), MAX_ASSISTANT_REPLY_BYTES)
+}
 
 function safeGet<T>(ctx: HostContextLike, key: string): T | undefined {
   if (typeof ctx.get === 'function') {
@@ -247,6 +282,7 @@ export function attachHostSessionRunnerModule(
     let eventChain: Promise<void> = Promise.resolve()
     let turnEndReason: { kind?: string; error?: { code?: string; message?: string } } | undefined
     let unrecoveredError: unknown
+    let lastAssistantReplyText: string | undefined
 
     const markAbortedOutcome = (): void => {
       if (closed) {
@@ -304,6 +340,12 @@ export function attachHostSessionRunnerModule(
           const currentSeq = hasSeq ? ev.seq as number : fallbackSeq++
           if (eventType === 'user/message' || eventType === 'turn/start') {
             runEntry.queued = false
+          }
+          if (eventType === 'assistant/message') {
+            const extracted = extractAssistantTextFromEventData(ev.data)
+            if (extracted !== undefined && extracted !== '') {
+              lastAssistantReplyText = extracted
+            }
           }
           if (eventType === 'turn/end') {
             unrecoveredError = undefined
@@ -424,6 +466,7 @@ export function attachHostSessionRunnerModule(
         cancelled,
         ...(finalReason !== undefined ? { finalReason } : {}),
         ...(errorSummary !== undefined ? { errorSummary } : {}),
+        ...(lastAssistantReplyText !== undefined && lastAssistantReplyText !== '' ? { assistantReplyText: lastAssistantReplyText } : {}),
       }).catch(() => undefined)
     }
   }

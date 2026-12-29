@@ -97,6 +97,7 @@ export const SERVER_TASKS = [
   nodeTask('check:automation-server', 'scripts/check-automation-server.mjs'),
   nodeTask('check:web-platform', 'scripts/check-web-platform.mjs'),
   nodeTask('check:phase3-autonomous', 'scripts/check-phase3-autonomous.mjs'),
+  nodeTask('check:im-gateway', 'scripts/check-im-gateway.mjs'),
   nodeTask('check:runner', 'scripts/check-runner.mjs'),
 ]
 
@@ -228,6 +229,14 @@ export const POSTGRES_TASK_SPECS = [
     databases: ['check_phase3_autonomous'],
     buildEnv: (urlForDb) => ({
       DSMATRIX_CHECK_DATABASE_URL: urlForDb('check_phase3_autonomous'),
+    }),
+  },
+  {
+    name: 'pg:im-gateway',
+    relScript: 'scripts/check-im-gateway.mjs',
+    databases: ['check_im_gateway'],
+    buildEnv: (urlForDb) => ({
+      DSMATRIX_CHECK_DATABASE_URL: urlForDb('check_im_gateway'),
     }),
   },
   {

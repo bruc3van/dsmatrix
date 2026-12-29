@@ -108,6 +108,8 @@ export interface RetentionConfig {
   runAutomationRetention?: (now: number) => Promise<void>
   /** Optional workspace retention hook (offboarded workspace & orphan volume/PVC purge). */
   runWorkspaceRetention?: (now: number) => Promise<void>
+  /** Optional IM gateway housekeeping hook (expired dedup keys, bind codes, terminal outbox rows). */
+  runImRetention?: (now: number) => Promise<void>
 }
 
 export interface RetentionResult {
@@ -170,6 +172,9 @@ export async function runRetention(db: Db, tenantId: string, config: RetentionCo
   }
   if (config.runWorkspaceRetention !== undefined) {
     await config.runWorkspaceRetention(now)
+  }
+  if (config.runImRetention !== undefined) {
+    await config.runImRetention(now)
   }
   return { signIn, requests, audit, deviceProofs, staleTempFiles }
 }

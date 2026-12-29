@@ -24,9 +24,13 @@ import type {
 import type {
   ApprovalRequestKind,
   ApprovalRequestStatus,
+  ImAccountScope,
   ImBindingTargetKind,
+  ImChannelAccountRecord,
   ImProvider,
+  ImTransportMode,
   OverlapPolicy,
+  ProfileImPolicySpec,
   ProfileWorkspacePolicySpec,
   QueueDiagnostic,
   QueueDiagnosticCode,
@@ -48,6 +52,9 @@ export type {
   CuaMode,
   DesiredState,
   EnterpriseBranding,
+  ImAccountScope,
+  ImChannelAccountRecord,
+  ImTransportMode,
   KnowledgeLibraryEntry,
   KnowledgeLibraryRef,
   ManagedMcpServer,
@@ -60,6 +67,7 @@ export type {
   ModelReasoningLevel,
   ModelRoute,
   PluginInstallPolicy,
+  ProfileImPolicySpec,
   ProfileSpec,
   ProfileWorkspacePolicySpec,
   ProtocolSecurityProfileTier,
@@ -593,6 +601,7 @@ export interface ConsoleApprovalRecord {
 export interface ConsoleImBindingRecord {
   id: string
   provider: ImProvider
+  accountId?: string | null
   externalChatId: string
   externalThreadId?: string | null
   externalUserId?: string | null
@@ -603,6 +612,9 @@ export interface ConsoleImBindingRecord {
   targetJobName?: string | null
   targetDeviceId: string | null
   targetDeviceName?: string | null
+  allowedUserIds?: string[]
+  allowedDeptIds?: string[]
+  allowPromptOverride?: boolean
   enabled: boolean
   createdAt: string
   updatedAt?: string

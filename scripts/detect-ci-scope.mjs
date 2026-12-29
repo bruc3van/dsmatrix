@@ -74,6 +74,8 @@ const SERVER_DOCKER_TRIGGER_PREFIXES = [
   'packages/security-policy/',
   'packages/orchestrator/',
   'packages/browser-pool/',
+  'packages/im-adapters/',
+  'packages/im-gateway/',
 ]
 
 const SERVER_DOCKER_TRIGGER_FILES = new Set([
@@ -85,6 +87,8 @@ const SERVER_DOCKER_TRIGGER_FILES = new Set([
   'scripts/build-console.mjs',
   'scripts/smoke-server-docker.mjs',
   'scripts/ci-smoke-server-docker.sh',
+  'deploy/Dockerfile.im-gateway',
+  'deploy/Dockerfile.im-gateway.dockerignore',
 ])
 
 const EXECUTION_DOCKER_TRIGGER_PREFIXES = [

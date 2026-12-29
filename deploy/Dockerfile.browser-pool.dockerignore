@@ -11,6 +11,8 @@
 !packages/enterprise-host-plugin/package.json
 !packages/orchestrator/package.json
 !packages/runner/package.json
+!packages/im-adapters/package.json
+!packages/im-gateway/package.json
 !apps/server/package.json
 !apps/console/package.json
 **/node_modules

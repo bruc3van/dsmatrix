@@ -107,6 +107,11 @@ const METHOD_DEFS: Readonly<Record<string, MethodDef>> = {
   requestArtifactDownloadTicket: { parameters: [pStr('id')], hasSignal: true, resultSymbol: 'wb:ArtifactTicket' },
   getApprovalScreenshot: { parameters: [pStr('id')], hasSignal: true, resultSymbol: 'wb:ApprovalScreenshot' },
   getWorkspace: { parameters: [], hasSignal: true, resultSymbol: 'wb:Workspace' },
+  getPersonalIm: { parameters: [], hasSignal: true, resultSymbol: 'wb:PersonalIm' },
+  createPersonalImBindCode: { parameters: [pStr('provider'), pStr('accountId', true)], hasSignal: true, resultSymbol: 'wb:PersonalImBindCode' },
+  startPersonalWeixinQr: { parameters: [], hasSignal: true, resultSymbol: 'wb:PersonalWeixinQr' },
+  pollPersonalWeixinQr: { parameters: [pStr('qrId')], hasSignal: true, resultSymbol: 'wb:PersonalWeixinQrPoll' },
+  unbindPersonalImAccount: { parameters: [pStr('accountId')], hasSignal: true, resultSymbol: 'wb:Ok' },
 }
 
 export function createWorkbenchRemoteDescriptors() {

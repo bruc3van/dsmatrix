@@ -3426,6 +3426,99 @@ ${releaseNotesCss('.dsh_wb_updateNotes', {
   gap: 8px;
   flex: none;
 }
+.dsh_wb_imGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.dsh_wb_imList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.dsh_wb_imRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--dsw-radius-md);
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-1);
+}
+.dsh_wb_imRowMain {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.dsh_wb_imRowTitle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary);
+}
+.dsh_wb_imRowMeta {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh_wb_imRowActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.dsh_wb_imBindBox {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--dsw-radius-md);
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-module-platform);
+}
+.dsh_wb_imBindCodeRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.dsh_wb_imBindCodeText {
+  font-family: var(--ds-font-family-code, ui-monospace, monospace);
+  font-size: 14px;
+  line-height: 22px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary);
+}
+.dsh_wb_imQrWrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 0;
+}
+.dsh_wb_imQrCanvas {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  border-radius: var(--dsw-radius-lg);
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  background: light-dark(var(--dsw-alias-bg-layer-1), var(--dsw-alias-label-primary));
+  color: light-dark(var(--dsw-alias-label-primary), var(--dsw-alias-label-primary-foreground));
+}
+.dsh_wb_imQrSvg {
+  display: block;
+  width: 200px;
+  height: 200px;
+  color: inherit;
+}
 `
 
 export function adoptStyles(): () => void {

@@ -10,6 +10,7 @@
     "./automation": "./src/automation.ts",
     "./desired-state": "./src/desired-state.ts",
     "./profile": "./src/profile.ts",
+    "./qr-matrix": "./src/qr-matrix.ts",
     "./skill-package": "./src/skill-package.ts",
     "./svg-sanitize": "./src/svg-sanitize.ts"
   },

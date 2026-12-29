@@ -3,8 +3,8 @@ import assert from 'node:assert/strict'
 import { createPrivateKey, generateKeyPairSync } from 'node:crypto'
 import { describe, test } from 'node:test'
 import {
-  API, canonicalJson, checkDeviceProof, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, generateOrganizationKey, isLoopbackHost, isValidSkillRelativePath, keyFingerprint, logoToSafeImageUrl, mergeProfiles,
-  OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION, parseAndValidateCaPem, signClientUpdateFeed, signDocument, TLS_CA_SCHEMA, usableOffline, validateDesiredState, validateEnrollment, validateProfileSpec,
+  API, canonicalJson, checkDeviceProof, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, encodeQrMatrix, generateOrganizationKey, isLoopbackHost, isValidSkillRelativePath, keyFingerprint, logoToSafeImageUrl, mergeProfiles,
+  OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION, parseAndValidateCaPem, qrMatrixToSvgPath, signClientUpdateFeed, signDocument, TLS_CA_SCHEMA, usableOffline, validateDesiredState, validateEnrollment, validateProfileSpec,
   validateSafeLogoSvg, verifyClientUpdateFeed, verifyDeviceProof, verifyDocument, verifyEnterpriseTlsCaBundle,
 } from '@dsmatrix/protocol'
 import { generateTestCaAndLeaf } from './lib/test-x509.mjs'
@@ -930,5 +930,53 @@ describe('protocol contract', () => {
     assert.deepEqual(narrowed.workspace?.allowedKinds, ['web'])
     assert.equal(narrowed.workspace?.defaultKind, undefined)
     assert.equal(narrowed.workspace?.autoEscalateMode, undefined)
+  })
+
+  test('ProfileSpec.im validates and merges three-state IM policy monotonically', () => {
+    const valid = validateProfileSpec({
+      im: { personalDmMode: 'enabled', personalWeixinMode: 'enabled', replyBodyMode: 'summary' },
+    })
+    assert.equal(valid.ok, true, JSON.stringify(valid))
+
+    const invalid = validateProfileSpec({ im: { personalDmMode: 'always' } })
+    assert.equal(invalid.ok, false)
+
+    const mergedEnabled = mergeProfiles([
+      { im: {} },
+      { im: { personalDmMode: 'enabled', personalWeixinMode: 'enabled', replyBodyMode: 'summary' } },
+    ])
+    assert.equal(mergedEnabled.im?.personalDmMode, 'enabled')
+    assert.equal(mergedEnabled.im?.personalWeixinMode, 'enabled')
+    assert.equal(mergedEnabled.im?.replyBodyMode, 'summary')
+
+    const mergedStrict = mergeProfiles([
+      { im: { personalDmMode: 'enabled', personalWeixinMode: 'enabled', replyBodyMode: 'summary' } },
+      { im: { personalDmMode: 'disabled', personalWeixinMode: 'disabled', replyBodyMode: 'status_only' } },
+      { im: { personalDmMode: 'enabled', personalWeixinMode: 'enabled', replyBodyMode: 'summary' } },
+    ])
+    assert.equal(mergedStrict.im?.personalDmMode, 'disabled')
+    assert.equal(mergedStrict.im?.personalWeixinMode, 'disabled')
+    assert.equal(mergedStrict.im?.replyBodyMode, 'status_only')
+  })
+
+  test('QR matrix encoder produces valid square finder matrix and SVG path for Weixin URLs', () => {
+    const url = 'https://ilinkai.weixin.qq.com/qr/login?code=dsm_test_0123456789abcdef&bot_type=3'
+    const matrix = encodeQrMatrix(url)
+    const size = matrix.length
+    assert.ok(size >= 21, `expected QR size >= 21, got ${size}`)
+    assert.equal(matrix[0].length, size)
+    // Top-left, top-right, bottom-left 7x7 finder corners must be dark at outer corners.
+    const at = (x, y) => matrix[y]?.[x] === true
+    assert.equal(at(0, 0), true)
+    assert.equal(at(6, 0), true)
+    assert.equal(at(0, 6), true)
+    assert.equal(at(size - 1, 0), true)
+    assert.equal(at(size - 7, 0), true)
+    assert.equal(at(0, size - 1), true)
+    assert.equal(at(0, size - 7), true)
+
+    const rendered = qrMatrixToSvgPath(matrix, 2)
+    assert.equal(rendered.size, size + 4)
+    assert.ok(rendered.pathData.startsWith('M') && /h\d+v1h-\d+z/.test(rendered.pathData), 'expected valid SVG rect path commands')
   })
 })
