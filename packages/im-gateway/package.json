@@ -1,6 +1,6 @@
 {
   "name": "@dsmatrix/im-gateway",
-  "version": "2.3.0-rc.7",
+  "version": "2.3.0-rc.8",
   "private": true,
   "type": "module",
   "description": "Isolated long-connection IM gateway sidecar with desired-state reconciliation for DSMatrix",

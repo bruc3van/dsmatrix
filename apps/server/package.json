@@ -1,6 +1,6 @@
 {
   "name": "@dsmatrix/server",
-  "version": "2.3.0-rc.7",
+  "version": "2.3.0-rc.8",
   "description": "DSMatrix management server for DeepSeek Harness (dsh): SSO, LLM & MCP proxy gateways, unified quotas, scene-pack distribution, hosted updates, and tamper-evident audit",
   "private": true,
   "type": "module",
