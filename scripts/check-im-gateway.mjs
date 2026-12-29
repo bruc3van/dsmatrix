@@ -1702,7 +1702,6 @@ describe('decoupled IM gateway E2E integration', () => {
   test('2.3.0-rc.7 regression matrix: privacy, cross-group isolation, concurrency, webhook allowlist, dedup, queue recovery, lease enforcement, rebinding & prompt limits', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dsmatrix-im-reg-'))
     const gatewayToken = 'reg-im-gateway-secret-token-0123456789abcdef'
-    const sharedSecret = 'reg-im-server-secret-0123456789abcdef0123456789'
     const prevAllowedHosts = process.env['DSMATRIX_IM_ALLOWED_ENDPOINT_HOSTS']
 
     const deliveredLog = []
@@ -1811,7 +1810,7 @@ describe('decoupled IM gateway E2E integration', () => {
         HOST: '127.0.0.1',
         PORT: '0',
         DATABASE_URL: dbUrl,
-        DSMATRIX_SERVER_SECRET: sharedSecret,
+        DSMATRIX_SERVER_SECRET: sharedServerSecret,
         DSMATRIX_PUBLIC_URL: 'https://dsmatrix.reg.local',
         DSMATRIX_TENANT_ID: `t_im_reg_${randomUUID().slice(0, 8)}`,
         DSMATRIX_TENANT_NAME: '迪思矩阵科技有限公司',
@@ -2834,7 +2833,7 @@ describe('decoupled IM gateway E2E integration', () => {
         HOST: '127.0.0.1',
         PORT: '0',
         DATABASE_URL: dbUrl,
-        DSMATRIX_SERVER_SECRET: 'hardening-server-secret-0123456789abcdef0123456789abcdef',
+        DSMATRIX_SERVER_SECRET: sharedServerSecret,
         DSMATRIX_PUBLIC_URL: 'https://dsmatrix.hardening.local',
         DSMATRIX_TENANT_ID: tenantId,
         DSMATRIX_TENANT_NAME: '迪思矩阵科技有限公司',

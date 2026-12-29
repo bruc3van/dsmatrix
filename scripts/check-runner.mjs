@@ -2026,7 +2026,7 @@ setInterval(() => {}, 1000)
         HOST: '127.0.0.1',
         PORT: '0',
         DATABASE_URL: dbUrl,
-        DSMATRIX_SERVER_SECRET: 'runner-rc7-secret-0123456789abcdef0123456789abcdef',
+        DSMATRIX_SERVER_SECRET: 's'.repeat(40),
         DSMATRIX_PUBLIC_URL: 'https://dsmatrix.rc7.local',
         DSMATRIX_TENANT_ID: `t_rnr_rc7_${randomBytes(3).toString('hex')}`,
         DSMATRIX_TENANT_NAME: '迪思矩阵科技有限公司',

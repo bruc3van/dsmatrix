@@ -892,7 +892,7 @@ describe('automation server (phase 1)', () => {
         HOST: '127.0.0.1',
         PORT: '0',
         DATABASE_URL: dbUrl,
-        DSMATRIX_SERVER_SECRET: 'auto-reg-secret-0123456789abcdef0123456789abcdef',
+        DSMATRIX_SERVER_SECRET: 's'.repeat(48),
         DSMATRIX_PUBLIC_URL: 'https://dsmatrix.auto-reg.local',
         DSMATRIX_TENANT_ID: `t_auto_reg_${randomBytes(3).toString('hex')}`,
         DSMATRIX_TENANT_NAME: '迪思矩阵科技有限公司',

@@ -4243,7 +4243,7 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
         HOST: '127.0.0.1',
         PORT: '0',
         DATABASE_URL: dbUrl,
-        DSMATRIX_SERVER_SECRET: 'web-rc7-secret-0123456789abcdef0123456789abcdef',
+        DSMATRIX_SERVER_SECRET: SERVER_SECRET,
         DSMATRIX_PUBLIC_URL: 'https://dsmatrix.web-rc7.local',
         DSMATRIX_TENANT_ID: `t_web_rc7_${randomBytes(3).toString('hex')}`,
         DSMATRIX_TENANT_NAME: '迪思矩阵科技有限公司',
