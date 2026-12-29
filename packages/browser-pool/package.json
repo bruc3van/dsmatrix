@@ -1,6 +1,6 @@
 {
   "name": "@dsmatrix/browser-pool",
-  "version": "2.3.0-rc.6",
+  "version": "2.3.0-rc.7",
   "private": true,
   "type": "module",
   "description": "Stateless isolated Chromium browser pool with mandatory controlled egress proxy for DSMatrix",

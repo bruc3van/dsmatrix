@@ -2,7 +2,7 @@
 
 本文件记录 **DSMatrix（DS矩阵）企业管理控制台与服务端**（`apps/console`、`apps/server`，发布 tag 前缀为 `console-v*`；`1.9.1` 及更早版本原名为 DSH Desktop Pro）的独立版本变更。桌面客户端的更新记录请查看 [客户端更新日志](../../CHANGELOG.md)（`v*`）。
 
-## [2.3.0-rc.6] - 2026-12-29
+## [2.3.0-rc.7] - 2026-12-29
 
 ### 新功能
 
@@ -32,7 +32,7 @@
 
 ### 升级兼容性说明
 
-本版本为预发布候选版本（`console-v2.3.0-rc.6`），配套桌面客户端版本为 `v2.3.0-rc.6`。协议版本保持 `PROTOCOL_VERSION = 18` 不变，新增增量数据库迁移 **Migration 41**（兼容 PostgreSQL 与 SQLite 可移植子集，存量 `im_channel_bindings` 自动补 `account_id = ''` 并重建唯一索引），无需重建既有数据库。新增可选环境变量 `DSMATRIX_IM_GATEWAY_URL`、`DSMATRIX_IM_GATEWAY_TOKEN`（启用时必填，不少于 32 字节）、`DSMATRIX_IM_GATEWAY_POOL_TAG`、`DSMATRIX_IM_GATEWAY_INSTANCE_ID`、`DSMATRIX_IM_SERVER_CALLBACK_URL`、`DSMATRIX_IM_MAX_PERSONAL_ACCOUNTS`（默认 `100`）与 `DSMATRIX_IM_GATEWAY_IMAGE`。企业部署请先升级管理服务端与控制台镜像完成在线迁移，再按需通过 `--profile im`（Compose）或配套 Secret（`dsmatrix-im-gateway-secrets`、`dsmatrix-browser-pool-secrets`）启用 `dsmatrix-im-gateway` 服务；未配置 `DSMATRIX_IM_GATEWAY_URL` 时原有 `/v1/im/:provider/webhook` 入口保持可用并自动获得完整 DLP、全动作短码与群白名单保护。
+本版本为预发布候选版本（`console-v2.3.0-rc.7`），配套桌面客户端版本为 `v2.3.0-rc.7`。协议版本保持 `PROTOCOL_VERSION = 18` 不变，新增增量数据库迁移 **Migration 41**（兼容 PostgreSQL 与 SQLite 可移植子集，存量 `im_channel_bindings` 自动补 `account_id = ''` 并重建唯一索引），无需重建既有数据库。新增可选环境变量 `DSMATRIX_IM_GATEWAY_URL`、`DSMATRIX_IM_GATEWAY_TOKEN`（启用时必填，不少于 32 字节）、`DSMATRIX_IM_GATEWAY_POOL_TAG`、`DSMATRIX_IM_GATEWAY_INSTANCE_ID`、`DSMATRIX_IM_SERVER_CALLBACK_URL`、`DSMATRIX_IM_MAX_PERSONAL_ACCOUNTS`（默认 `100`）与 `DSMATRIX_IM_GATEWAY_IMAGE`。企业部署请先升级管理服务端与控制台镜像完成在线迁移，再按需通过 `--profile im`（Compose）或配套 Secret（`dsmatrix-im-gateway-secrets`、`dsmatrix-browser-pool-secrets`）启用 `dsmatrix-im-gateway` 服务；未配置 `DSMATRIX_IM_GATEWAY_URL` 时原有 `/v1/im/:provider/webhook` 入口保持可用并自动获得完整 DLP、全动作短码与群白名单保护。
 
 ## [2.3.0-rc.5] - 2026-12-28
 
