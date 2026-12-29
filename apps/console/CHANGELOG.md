@@ -2,7 +2,7 @@
 
 本文件记录 **DSMatrix（DS矩阵）企业管理控制台与服务端**（`apps/console`、`apps/server`，发布 tag 前缀为 `console-v*`；`1.9.1` 及更早版本原名为 DSH Desktop Pro）的独立版本变更。桌面客户端的更新记录请查看 [客户端更新日志](../../CHANGELOG.md)（`v*`）。
 
-## [2.3.0-rc.8] - 2026-12-29
+## [2.3.0-rc.9] - 2026-12-29
 
 ### 新功能
 
@@ -55,7 +55,7 @@
 
 ### 升级兼容性说明
 
-- 本版本为预发布候选版本（`console-v2.3.0-rc.8`），配套桌面客户端版本为 `v2.3.0-rc.8`。协议版本由 `PROTOCOL_VERSION = 18` 升级至 `19`（新增 `DesiredState.remoteApproval` 顶层字段及 `ComposeCapabilities.remoteApproval` 门控），数据库新增 `Migration 42` 与 `Migration 43`（启动自动执行，向后兼容 SQLite 与 PostgreSQL）。请先升级管理服务端、编排器与 IM 网关至 `console-v2.3.0-rc.8`，再升级桌面客户端至 `v2.3.0-rc.8`；连接 `v2.3.0-rc.7` 及更早版本客户端时服务端自动裁剪 `remoteApproval` 字段。
+- 本版本为预发布候选版本（`console-v2.3.0-rc.9`），配套桌面客户端版本为 `v2.3.0-rc.9`。协议版本由 `PROTOCOL_VERSION = 18` 升级至 `19`（新增 `DesiredState.remoteApproval` 顶层字段及 `ComposeCapabilities.remoteApproval` 门控），数据库新增 `Migration 42` 与 `Migration 43`（启动自动执行，向后兼容 SQLite 与 PostgreSQL）。请先升级管理服务端、编排器与 IM 网关至 `console-v2.3.0-rc.9`，再升级桌面客户端至 `v2.3.0-rc.9`；连接 `v2.3.0-rc.7` 及更早版本客户端时服务端自动裁剪 `remoteApproval` 字段。
 - 服务端与全部执行面容器镜像统一固定非 root 运行用户为 `10001:10001`（原动态系统 UID 在 Alpine 为 `100:101`、Debian `web`/`runner` 为 `999:999`、`virtual-desktop` 为 `997:997`），彻底消除工作区 `web` 与 `virtual_desktop` 原地升降级的 `EACCES` 权限冲突并满足 Kubernetes `runAsNonRoot` 数值 UID 约束。
 - 使用官方 `deploy/docker-compose.yml` 或离线 `deploy/offline/compose.yaml` 升级时，新增的零网络最小权限一次性初始化容器 `server-data-init`、`runner-data-init` 会自动将存量 `server-data` 与 `runner-data` 卷属主迁移至 `10001:10001`；存量云端工作区持久卷由 `@dsmatrix/orchestrator` 在首次挂载时自动迁移，无需手工干预。
 - 未使用官方 Compose 编排的独立容器部署或既有 Kubernetes PVC 从 `2.3.0-rc.7` 及更早版本原地升级前，需先停止对应旧容器并对持久卷根目录执行一次 `chown -R -P -h 10001:10001 <数据目录>`。
