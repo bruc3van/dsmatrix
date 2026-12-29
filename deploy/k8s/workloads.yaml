@@ -53,6 +53,13 @@ spec:
               value: '10'
             - name: DSMATRIX_BROWSER_POOL_MAX_PER_USER
               value: '2'
+            - name: DSMATRIX_IM_GATEWAY_URL
+              value: http://dsmatrix-im-gateway.dsmatrix.svc.cluster.local:8093
+            - name: DSMATRIX_IM_GATEWAY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: dsmatrix-im-gateway-secrets
+                  key: token
           envFrom:
             - secretRef:
                 name: dsmatrix-server-secrets
@@ -294,4 +301,97 @@ spec:
   ports:
     - name: http
       port: 8092
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dsmatrix-im-gateway
+  namespace: dsmatrix
+  labels:
+    app.kubernetes.io/name: dsmatrix-im-gateway
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: dsmatrix-im-gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: dsmatrix-im-gateway
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: im-gateway
+          image: ghcr.io/bruc3van/dsmatrix-im-gateway:2.3.0
+          ports:
+            - containerPort: 8093
+              name: http
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: '1'
+              memory: 512Mi
+          env:
+            - name: DSMATRIX_IM_GATEWAY_HOST
+              value: 0.0.0.0
+            - name: DSMATRIX_IM_GATEWAY_PORT
+              value: '8093'
+            - name: DSMATRIX_IM_GATEWAY_INSTANCE_ID
+              value: im-gateway-default
+            - name: DSMATRIX_IM_GATEWAY_POOL_TAG
+              value: default
+            - name: DSMATRIX_IM_SERVER_CALLBACK_URL
+              value: http://dsmatrix-server.dsmatrix.svc.cluster.local:8080
+            - name: DSMATRIX_IM_GATEWAY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: dsmatrix-im-gateway-secrets
+                  key: token
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ['ALL']
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dsmatrix-im-gateway
+  namespace: dsmatrix
+spec:
+  selector:
+    app.kubernetes.io/name: dsmatrix-im-gateway
+  ports:
+    - name: http
+      port: 8093
       targetPort: http

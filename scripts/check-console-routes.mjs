@@ -582,13 +582,33 @@ describe('console full-route browser smoke (24 page modules)', () => {
         await page.getByText('oc_demo_chat_01', { exact: true }).waitFor()
         const imText = await page.locator('.panel', { hasText: 'Webhook 兼容入口' }).innerText()
         assert.ok(imText.includes('未配置密钥') || imText.includes('已配置密钥'), 'IM webhook panel must display platform configuration status badges')
-        // Verify WeCom AI Bot modal uses checkboxCard (not frozen switchControl).
-        await page.locator('.panel', { hasText: '渠道接入与状态' }).locator('.panel-head').getByRole('button', { name: '新增企业微信 AI Bot', exact: true }).click()
+        // Verify IM channel buttons and modals use checkboxCard (not frozen switchControl).
+        const panelHead = page.locator('.panel', { hasText: '渠道接入与状态' }).locator('.panel-head')
+        await panelHead.getByRole('button', { name: '接入飞书 / Lark', exact: true }).waitFor()
+        await panelHead.getByRole('button', { name: '接入钉钉', exact: true }).waitFor()
+        await panelHead.getByRole('button', { name: '接入企业微信', exact: true }).click()
         const dlg = page.locator('dialog[open]')
         await dlg.waitFor()
         assert.equal(await dlg.locator('input[type="checkbox"]').count(), 1, 'WeCom bot dialog must use checkbox for submit-time enabled flag')
         await page.keyboard.press('Escape')
         await dlg.waitFor({ state: 'detached' })
+        await panelHead.getByRole('button', { name: '接入飞书 / Lark', exact: true }).click()
+        const fsDlg = page.locator('dialog[open]')
+        await fsDlg.waitFor()
+        assert.equal(await fsDlg.locator('input[type="checkbox"]').count(), 1, 'Feishu bot dialog must use checkbox for submit-time enabled flag')
+        // Verify segmented control switches cleanly and hides enabled checkbox in QR mode.
+        const qrTab = fsDlg.getByRole('button', { name: '扫码创建', exact: true })
+        if (await qrTab.count() === 1) {
+          await qrTab.click()
+          assert.equal(await qrTab.getAttribute('aria-pressed'), 'true', 'Feishu QR mode button must update aria-pressed')
+          assert.equal(await fsDlg.locator('input[type="checkbox"]').count(), 0, 'Feishu QR mode must hide submit-time enabled checkbox')
+          const manualTab = fsDlg.getByRole('button', { name: '手工录入', exact: true })
+          await manualTab.click()
+          assert.equal(await manualTab.getAttribute('aria-pressed'), 'true', 'Feishu manual mode must be switchable back')
+          assert.equal(await fsDlg.locator('input[type="checkbox"]').count(), 1, 'Feishu manual mode must restore enabled checkbox')
+        }
+        await page.keyboard.press('Escape')
+        await fsDlg.waitFor({ state: 'detached' })
       })
 
       // Mobile nav drawer must close automatically on programmatic route navigation

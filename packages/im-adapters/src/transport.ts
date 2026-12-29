@@ -32,8 +32,11 @@ function loadExtraCaPem(env: NodeJS.ProcessEnv = process.env): string | undefine
 }
 
 function shouldBypassProxy(hostname: string, noProxyRaw: string | undefined): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/gu, '')
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || (net.isIPv4(host) && host.startsWith('127.'))) {
+    return true
+  }
   if (noProxyRaw === undefined || noProxyRaw.trim() === '') return false
-  const host = hostname.toLowerCase()
   for (const raw of noProxyRaw.split(',')) {
     const entry = raw.trim().toLowerCase()
     if (entry === '') continue
@@ -232,6 +235,7 @@ export async function adapterHttpRequest(
 
 export interface AdapterWebSocket {
   sendText(text: string): void
+  sendBinary(data: Uint8Array): void
   sendPing(): void
   close(code?: number, reason?: string): void
 }
@@ -273,6 +277,7 @@ export async function connectAdapterWebSocket(
   urlStr: string,
   handlers: {
     onText(text: string): void
+    onBinary?(data: Buffer): void
     onPong?(): void
     onClose(code: number, reason: string): void
     onError(err: Error): void
@@ -332,6 +337,7 @@ export async function connectAdapterWebSocket(
   let buffer: Buffer = Buffer.alloc(0)
   let fragOpcode: number | null = null
   let fragChunks: Buffer[] = []
+  let fragTotalBytes = 0
 
   const emitClose = (code: number, reason: string): void => {
     if (closed) return
@@ -408,19 +414,29 @@ export async function connectAdapterWebSocket(
       }
       if (opcode === 0x0) {
         if (fragOpcode === null) continue
+        fragTotalBytes += payload.byteLength
+        if (fragTotalBytes > MAX_WS_FRAME_BYTES) {
+          socket.destroy(new Error('ws_frame_too_large'))
+          return
+        }
         fragChunks.push(payload)
         if (fin) {
           const full = Buffer.concat(fragChunks)
           const doneOpcode = fragOpcode
           fragOpcode = null
           fragChunks = []
+          fragTotalBytes = 0
           if (doneOpcode === 0x1) handlers.onText(full.toString('utf8'))
+          else if (doneOpcode === 0x2) handlers.onBinary?.(full)
         }
       } else if (!fin) {
         fragOpcode = opcode
         fragChunks = [payload]
+        fragTotalBytes = payload.byteLength
       } else if (opcode === 0x1) {
         handlers.onText(payload.toString('utf8'))
+      } else if (opcode === 0x2) {
+        handlers.onBinary?.(payload)
       }
     }
   }
@@ -507,6 +523,11 @@ export async function connectAdapterWebSocket(
     sendText(text: string): void {
       if (closed || socket.destroyed) return
       socket.write(encodeClientFrame(0x1, Buffer.from(text, 'utf8')))
+    },
+    sendBinary(data: Uint8Array): void {
+      if (closed || socket.destroyed) return
+      const payload = Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+      socket.write(encodeClientFrame(0x2, payload))
     },
     sendPing(): void {
       if (closed || socket.destroyed) return

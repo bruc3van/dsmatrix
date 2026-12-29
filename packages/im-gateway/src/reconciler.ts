@@ -56,6 +56,7 @@ interface RunningEntry {
   lastError: string | null
   cursor: Record<string, string> | undefined
   stopped: boolean
+  evictTimer: ReturnType<typeof setTimeout> | undefined
 }
 
 export class AccountReconciler {
@@ -203,6 +204,10 @@ export class AccountReconciler {
     const existing = this.running.get(accountId)
     if (existing === undefined) return
     existing.stopped = true
+    if (existing.evictTimer !== undefined) {
+      clearTimeout(existing.evictTimer)
+      existing.evictTimer = undefined
+    }
     this.running.delete(accountId)
     const conn = existing.conn
     existing.conn = undefined
@@ -226,6 +231,7 @@ export class AccountReconciler {
       lastError: null,
       cursor: spec.cursor,
       stopped: false,
+      evictTimer: undefined,
     }
     this.running.set(spec.accountId, entry)
     this.queueStatus(spec.accountId, { status: 'connecting', lastError: null })
@@ -251,6 +257,22 @@ export class AccountReconciler {
             if (entry.stopped || this.closed) return
             entry.status = status
             entry.lastError = detail ?? null
+            if (status === 'connected' || status === 'connecting') {
+              if (entry.evictTimer !== undefined) {
+                clearTimeout(entry.evictTimer)
+                entry.evictTimer = undefined
+              }
+            } else if (status === 'disconnected' && entry.evictTimer === undefined) {
+              // Evict persistently disconnected entries so periodic reconcile re-acquires and restarts them.
+              entry.evictTimer = setTimeout(() => {
+                entry.evictTimer = undefined
+                if (entry.stopped || this.closed) return
+                if (entry.status === 'disconnected' && this.running.get(spec.accountId) === entry) {
+                  void this.stopAccount(spec.accountId)
+                }
+              }, 10_000)
+              entry.evictTimer.unref?.()
+            }
             this.queueStatus(spec.accountId, { status, lastError: entry.lastError })
           },
         },

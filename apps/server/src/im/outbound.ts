@@ -104,6 +104,7 @@ export function createImOutbound(deps: ImOutboundDeps) {
           {
             externalChatId: row.external_chat_id,
             threadId: row.thread_id,
+            chatType: row.session_id !== null ? 'p2p' : 'group',
             ...(replyHandle !== undefined ? { replyHandle } : {}),
           },
           envelope,

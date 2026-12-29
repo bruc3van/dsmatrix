@@ -1,6 +1,6 @@
 /**
  * Zero-dependency browser-safe QR Code generator (Byte mode, ECC Level M,
- * versions 1..10) producing a boolean module matrix and single SVG `<path>`.
+ * versions 1..20) producing a boolean module matrix and single SVG `<path>`.
  * Enables pure DOM SVG rendering under strict `style-src 'self'` CSP with
  * zero external image requests and zero inline styles.
  * Zero `node:*` imports.
@@ -19,7 +19,7 @@ interface QrVersionSpec {
   readonly alignmentCenters: readonly number[]
 }
 
-// ISO/IEC 18004 Table 9 — ECC Level M, versions 1..10 (byte capacity up to 213 bytes).
+// ISO/IEC 18004 Table 9 & Table E.1 — ECC Level M, versions 1..20 (byte capacity up to 666 bytes).
 const QR_SPECS_M: readonly QrVersionSpec[] = [
   { version: 1, size: 21, totalDataBytes: 16, ecBytesPerBlock: 10, group1Blocks: 1, group1DataBytes: 16, group2Blocks: 0, group2DataBytes: 0, alignmentCenters: [] },
   { version: 2, size: 25, totalDataBytes: 28, ecBytesPerBlock: 16, group1Blocks: 1, group1DataBytes: 28, group2Blocks: 0, group2DataBytes: 0, alignmentCenters: [6, 18] },
@@ -31,6 +31,16 @@ const QR_SPECS_M: readonly QrVersionSpec[] = [
   { version: 8, size: 49, totalDataBytes: 154, ecBytesPerBlock: 22, group1Blocks: 2, group1DataBytes: 38, group2Blocks: 2, group2DataBytes: 39, alignmentCenters: [6, 24, 42] },
   { version: 9, size: 53, totalDataBytes: 182, ecBytesPerBlock: 22, group1Blocks: 3, group1DataBytes: 36, group2Blocks: 2, group2DataBytes: 37, alignmentCenters: [6, 26, 46] },
   { version: 10, size: 57, totalDataBytes: 216, ecBytesPerBlock: 26, group1Blocks: 4, group1DataBytes: 43, group2Blocks: 1, group2DataBytes: 44, alignmentCenters: [6, 28, 50] },
+  { version: 11, size: 61, totalDataBytes: 254, ecBytesPerBlock: 30, group1Blocks: 1, group1DataBytes: 50, group2Blocks: 4, group2DataBytes: 51, alignmentCenters: [6, 30, 54] },
+  { version: 12, size: 65, totalDataBytes: 290, ecBytesPerBlock: 22, group1Blocks: 6, group1DataBytes: 36, group2Blocks: 2, group2DataBytes: 37, alignmentCenters: [6, 32, 58] },
+  { version: 13, size: 69, totalDataBytes: 334, ecBytesPerBlock: 22, group1Blocks: 8, group1DataBytes: 37, group2Blocks: 1, group2DataBytes: 38, alignmentCenters: [6, 34, 62] },
+  { version: 14, size: 73, totalDataBytes: 365, ecBytesPerBlock: 24, group1Blocks: 4, group1DataBytes: 40, group2Blocks: 5, group2DataBytes: 41, alignmentCenters: [6, 26, 46, 66] },
+  { version: 15, size: 77, totalDataBytes: 415, ecBytesPerBlock: 24, group1Blocks: 5, group1DataBytes: 41, group2Blocks: 5, group2DataBytes: 42, alignmentCenters: [6, 26, 48, 70] },
+  { version: 16, size: 81, totalDataBytes: 453, ecBytesPerBlock: 28, group1Blocks: 7, group1DataBytes: 45, group2Blocks: 3, group2DataBytes: 46, alignmentCenters: [6, 26, 50, 74] },
+  { version: 17, size: 85, totalDataBytes: 507, ecBytesPerBlock: 28, group1Blocks: 10, group1DataBytes: 46, group2Blocks: 1, group2DataBytes: 47, alignmentCenters: [6, 30, 54, 78] },
+  { version: 18, size: 89, totalDataBytes: 563, ecBytesPerBlock: 26, group1Blocks: 9, group1DataBytes: 43, group2Blocks: 4, group2DataBytes: 44, alignmentCenters: [6, 30, 56, 82] },
+  { version: 19, size: 93, totalDataBytes: 627, ecBytesPerBlock: 26, group1Blocks: 3, group1DataBytes: 44, group2Blocks: 11, group2DataBytes: 45, alignmentCenters: [6, 30, 58, 86] },
+  { version: 20, size: 97, totalDataBytes: 669, ecBytesPerBlock: 26, group1Blocks: 3, group1DataBytes: 41, group2Blocks: 13, group2DataBytes: 42, alignmentCenters: [6, 34, 62, 90] },
 ]
 
 // GF(256) with primitive polynomial 0x11D.
@@ -87,7 +97,7 @@ function pickSpec(byteLength: number): QrVersionSpec {
     const maxBytes = Math.floor((spec.totalDataBytes * 8 - 4 - countBits) / 8)
     if (byteLength <= maxBytes) return spec
   }
-  throw new RangeError(`QR payload too long (${String(byteLength)} bytes; max 213 bytes)`)
+  throw new RangeError(`QR payload too long (${String(byteLength)} bytes; max 666 bytes)`)
 }
 
 function pushBits(bits: number[], value: number, width: number): void {
@@ -292,6 +302,28 @@ function scorePenalty(modules: readonly (readonly boolean[])[]): number {
     }
   }
 
+  // Penalty Rule 3: 1:1:3:1:1 finder-like pattern preceded or followed by 4 light modules.
+  const hasRule3Pattern = (line: readonly boolean[]): boolean => {
+    const n = line.length
+    for (let i = 0; i <= n - 11; i += 1) {
+      const a = line[i] === true && line[i + 1] === false && line[i + 2] === true && line[i + 3] === true && line[i + 4] === true && line[i + 5] === false && line[i + 6] === true
+        && line[i + 7] === false && line[i + 8] === false && line[i + 9] === false && line[i + 10] === false
+      const b = line[i] === false && line[i + 1] === false && line[i + 2] === false && line[i + 3] === false
+        && line[i + 4] === true && line[i + 5] === false && line[i + 6] === true && line[i + 7] === true && line[i + 8] === true && line[i + 9] === false && line[i + 10] === true
+      if (a || b) return true
+    }
+    return false
+  }
+  for (let r = 0; r < size; r += 1) {
+    const row = modules[r]
+    if (row !== undefined && hasRule3Pattern(row)) penalty += 40
+  }
+  for (let c = 0; c < size; c += 1) {
+    const col: boolean[] = []
+    for (let r = 0; r < size; r += 1) col.push(modules[r]?.[c] === true)
+    if (hasRule3Pattern(col)) penalty += 40
+  }
+
   let darkCount = 0
   for (let r = 0; r < size; r += 1) {
     for (let c = 0; c < size; c += 1) {
@@ -374,7 +406,7 @@ export function encodeQrMatrix(text: string): boolean[][] {
 
 export function qrMatrixToSvgPath(
   matrix: readonly (readonly boolean[])[],
-  quietZone = 2,
+  quietZone = 4,
 ): { size: number; pathData: string } {
   const n = matrix.length
   const parts: string[] = []

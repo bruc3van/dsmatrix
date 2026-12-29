@@ -97,6 +97,8 @@ const EXECUTION_DOCKER_TRIGGER_PREFIXES = [
   'packages/runtime-reconciler/',
   'packages/orchestrator/',
   'packages/browser-pool/',
+  'packages/im-adapters/',
+  'packages/im-gateway/',
   'runtime-packs/agent/',
   'upstream-patches/',
 ]
@@ -110,6 +112,8 @@ const EXECUTION_DOCKER_TRIGGER_FILES = new Set([
   'deploy/Dockerfile.virtual-desktop.dockerignore',
   'deploy/Dockerfile.browser-pool',
   'deploy/Dockerfile.browser-pool.dockerignore',
+  'deploy/Dockerfile.im-gateway',
+  'deploy/Dockerfile.im-gateway.dockerignore',
   'deploy/Dockerfile.orchestrator',
   'scripts/smoke-execution-docker.mjs',
   'upstream/deepseek-harness',

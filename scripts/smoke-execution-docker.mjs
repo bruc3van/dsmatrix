@@ -25,6 +25,7 @@ const TARGET_SPECS = {
   web: { dockerfile: 'deploy/Dockerfile.web' },
   'virtual-desktop': { dockerfile: 'deploy/Dockerfile.virtual-desktop' },
   'browser-pool': { dockerfile: 'deploy/Dockerfile.browser-pool' },
+  'im-gateway': { dockerfile: 'deploy/Dockerfile.im-gateway' },
 }
 
 export function parseExecutionSmokeArgs(argv = process.argv.slice(2)) {
@@ -293,6 +294,69 @@ async function smokeBrowserPool(image) {
   }
 }
 
+async function smokeImGateway(image) {
+  const precheck = runInContainer(
+    image,
+    [
+      'test "$(id -u)" != "0"',
+      'test -x /usr/bin/tini',
+      'echo IM_GATEWAY_PRECHECK_OK',
+    ].join('\n'),
+  )
+  assert.ok(precheck.includes('IM_GATEWAY_PRECHECK_OK'), `im-gateway precheck failed:\n${precheck}`)
+  const containerName = `dsmatrix-im-gateway-smoke-${String(process.pid)}-${String(Date.now())}`
+  const token = 'g'.repeat(40)
+  try {
+    execFileSync(
+      'docker',
+      [
+        'run', '-d', '--name', containerName,
+        '--cap-drop', 'ALL',
+        '--security-opt', 'no-new-privileges:true',
+        '--read-only',
+        '--tmpfs', '/tmp:size=64m',
+        '-p', '127.0.0.1::8093',
+        '-e', `DSMATRIX_IM_GATEWAY_TOKEN=${token}`,
+        '-e', 'DSMATRIX_IM_SERVER_CALLBACK_URL=http://127.0.0.1:1',
+        image,
+      ],
+      { cwd: ROOT_DIR, stdio: 'pipe' },
+    )
+    const uidOut = execFileSync('docker', ['exec', containerName, 'id', '-u'], { encoding: 'utf8' }).trim()
+    assert.notEqual(uidOut, '0', 'im-gateway container must run as non-root')
+    const portOut = execFileSync('docker', ['port', containerName, '8093/tcp'], { encoding: 'utf8' })
+    const hostPort = parseMappedPort(portOut)
+    const base = `http://127.0.0.1:${String(hostPort)}`
+
+    let healthy = false
+    const deadline = Date.now() + 20_000
+    while (Date.now() < deadline) {
+      let res = null
+      try {
+        res = await fetch(`${base}/healthz`, { signal: AbortSignal.timeout(2_000) })
+      } catch (_starting) {
+        // Container still booting.
+      }
+      if (res !== null && res.status === 200) { healthy = true; break }
+      await new Promise((r) => setTimeout(r, 250))
+    }
+    assert.equal(healthy, true, 'im-gateway /healthz must return 200')
+    const unauth = await fetch(`${base}/gateway/health`)
+    assert.equal(unauth.status, 401, 'im-gateway /gateway/health must reject unauthenticated requests')
+    const authed = await fetch(`${base}/gateway/health`, {
+      headers: { authorization: `Bearer ${token}` },
+    })
+    assert.equal(authed.status, 200, 'im-gateway /gateway/health must accept valid bearer token')
+    const body = await authed.json()
+    for (const provider of ['weixin', 'wecom', 'feishu', 'dingtalk']) {
+      assert.ok(body?.capabilities?.[provider], `im-gateway must register ${provider} driver`)
+    }
+    console.log(`✓ smoke-execution-docker: im-gateway ok (uid=${uidOut}, port=${String(hostPort)})`)
+  } finally {
+    spawnSync('docker', ['rm', '-f', containerName], { stdio: 'ignore' })
+  }
+}
+
 export async function runExecutionDockerSmoke(argv = process.argv.slice(2)) {
   const options = parseExecutionSmokeArgs(argv)
   const targets = options.target === 'all' ? Object.keys(TARGET_SPECS) : [options.target]
@@ -313,6 +377,7 @@ export async function runExecutionDockerSmoke(argv = process.argv.slice(2)) {
       else if (target === 'web') smokeWeb(imageTag)
       else if (target === 'virtual-desktop') smokeVirtualDesktop(imageTag)
       else if (target === 'browser-pool') await smokeBrowserPool(imageTag)
+      else if (target === 'im-gateway') await smokeImGateway(imageTag)
     } finally {
       if (builtLocally && !options.keepImage) {
         spawnSync('docker', ['rmi', '-f', imageTag], { stdio: 'ignore' })

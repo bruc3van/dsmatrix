@@ -36,29 +36,36 @@ export function createImIdentityResolver(store: Store, imStore: ImStore) {
       return isEligibleImMember(owner) ? owner : undefined
     }
 
+    const unionId = event.sender.unionId?.trim() ?? ''
+    const staffId = event.sender.staffId?.trim() ?? ''
     const candidates = [
-      event.sender.unionId,
+      unionId,
       event.sender.externalUserId,
-      event.sender.staffId,
+      staffId,
     ].filter((v): v is string => typeof v === 'string' && v.trim() !== '')
       .map((v) => v.trim())
 
-    // 1. Check isolated IM-side bindings first.
-    for (const candidate of candidates) {
-      const linkedUserId = await imStore.findUserLink(provider, candidate)
-      if (linkedUserId !== undefined) {
-        const user = await store.user(linkedUserId)
-        if (isEligibleImMember(user)) return user
+    // 1. Authoritative unionId lookup against IdP external_identities first (prevents stale staffId reuse hijacking).
+    if ((provider === 'feishu' || provider === 'dingtalk') && unionId !== '') {
+      const matched = await lookupByExternalIdentities(provider, unionId)
+      if (matched !== undefined) {
+        if (provider === 'dingtalk' && staffId !== '') {
+          await imStore.upsertUserLink('dingtalk', staffId, matched.id, 'staff_map')
+        }
+        return matched
       }
     }
 
-    // 2. Read-only fallback against IdP-synced external_identities.
-    if (provider === 'feishu' || provider === 'dingtalk') {
-      if (event.sender.unionId !== undefined && event.sender.unionId.trim() !== '') {
-        const matched = await lookupByExternalIdentities(provider, event.sender.unionId)
-        if (matched !== undefined) return matched
-      }
+    // 2. Explicit self-service `/bind` links (excluding cached staff_map when unionId is present).
+    for (const candidate of candidates) {
+      const link = await imStore.findUserLinkEntry(provider, candidate)
+      if (link === undefined) continue
+      if (link.source === 'staff_map' && unionId !== '') continue
+      const user = await store.user(link.userId)
+      if (isEligibleImMember(user)) return user
     }
+
+    // 3. Fallback lookup against IdP external_identities for non-unionId providers or missing unionId.
     for (const candidate of candidates) {
       const matched = await lookupByExternalIdentities(provider, candidate)
       if (matched !== undefined) return matched

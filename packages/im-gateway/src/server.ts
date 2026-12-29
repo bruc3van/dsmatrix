@@ -168,9 +168,11 @@ export async function createImGatewayServer(options: ImGatewayServerOptions): Pr
           sendJson(res, 400, { error: 'invalid_deliver_payload' })
           return
         }
+        const chatType = target.chatType === 'p2p' || target.chatType === 'group' ? target.chatType : undefined
         const outcome = await reconciler.deliver(accountId, {
           externalChatId: target.externalChatId,
           threadId: typeof target.threadId === 'string' ? target.threadId : '',
+          ...(chatType !== undefined ? { chatType } : {}),
           ...(target.replyHandle !== undefined ? { replyHandle: target.replyHandle } : {}),
         }, envelope)
         sendJson(res, 200, outcome)
@@ -224,11 +226,12 @@ export async function createImGatewayServer(options: ImGatewayServerOptions): Pr
       if (method === 'POST' && path === '/gateway/doctor') {
         const body = await readJsonBody(req)
         const accountId = typeof body['accountId'] === 'string' ? body['accountId'].trim() : ''
-        if (accountId !== '' && reconciler.hasHealthyConnection(accountId)) {
+        const provider = typeof body['provider'] === 'string' ? body['provider'].trim() : ''
+        // Only short-circuit providers where an extra live probe would kick the active connection or poll stream.
+        if (accountId !== '' && (provider === 'wecom' || provider === 'weixin') && reconciler.hasHealthyConnection(accountId)) {
           sendJson(res, 200, { status: 'ready', issues: [] })
           return
         }
-        const provider = typeof body['provider'] === 'string' ? body['provider'].trim() : ''
         const driver = getImChannelDriver(provider)
         if (driver === undefined) {
           sendJson(res, 400, { error: 'unsupported_provider' })

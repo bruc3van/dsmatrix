@@ -34,7 +34,7 @@ import { createAuth, isLoopbackRedirect, type Auth } from './auth.ts'
 import { openArtifactStream, putArtifactBlobFromBuffer, putArtifactBlobFromStream, runAutomationRetention } from './artifacts.ts'
 import { createAutomationStore, isRunnerOnline, previewScheduleRuns, RUNNER_ONLINE_WINDOW_MS, type AutomationStore } from './automation-store.ts'
 import { createImGatewayClient, type ImGatewayClient } from '@dsmatrix/im-gateway/client'
-import { assertSafeImEndpointUrl, listImChannelCapabilities, type CanonicalInboundEvent, type ReplyHandle } from '@dsmatrix/im-adapters'
+import { assertSafeImEndpointUrl, getImChannelDriver, listImChannelCapabilities, type CanonicalInboundEvent, type ReplyHandle } from '@dsmatrix/im-adapters'
 import {
   createImDispatch,
   createImIdentityResolver,
@@ -548,10 +548,12 @@ export async function createApp(options: AppOptions): Promise<App> {
     readonly ownerUserId: string
     readonly provider: ImProvider
     readonly label: string
+    readonly endpoints?: Record<string, string>
     readonly expiresAt: number
   }
   const MAX_IM_PROVISION_SESSIONS = 1024
   const imProvisionSessions = new Map<string, ImProvisionOwner>()
+  const imProvisionPolling = new Map<string, Promise<object>>()
   const pruneImProvisionSessions = (now = Date.now()): void => {
     for (const [sid, meta] of imProvisionSessions.entries()) {
       if (meta.expiresAt <= now) imProvisionSessions.delete(sid)
@@ -11388,11 +11390,31 @@ export async function createApp(options: AppOptions): Promise<App> {
       imStore.listAccounts({ includeRevoked: false }),
       imStore.countActivePersonalAccounts(),
     ])
+    const dir = activeDirectoryConfig()
+    const reusableIdentityProviders: Record<string, Record<string, unknown>> = {}
+    if (dir?.kind === 'feishu') {
+      const isLark = dir.feishu.apiUrl.toLowerCase().includes('larksuite')
+      reusableIdentityProviders['feishu'] = {
+        configured: true,
+        appId: dir.feishu.appId,
+        platform: isLark ? 'lark' : 'feishu',
+        apiUrl: dir.feishu.apiUrl,
+        accountsUrl: dir.feishu.accountsUrl,
+      }
+    } else if (dir?.kind === 'dingtalk') {
+      reusableIdentityProviders['dingtalk'] = {
+        configured: true,
+        clientId: dir.dingtalk.clientId,
+        apiUrl: dir.dingtalk.apiUrl,
+        oapiUrl: dir.dingtalk.oapiUrl,
+      }
+    }
     sendJson(ctx.res, 200, {
       gatewayConfigured: imGatewayClient !== undefined,
       maxPersonalAccounts: config.imGateway?.maxPersonalAccounts ?? 100,
       activePersonalAccounts: personalCount,
       capabilities: listImChannelCapabilities(),
+      reusableIdentityProviders,
       accounts,
     })
   })
@@ -11404,21 +11426,76 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (!(IM_PROVIDERS as readonly string[]).includes(providerRaw)) {
       throw new HttpError(400, 'invalid_im_provider')
     }
+    const driver = getImChannelDriver(providerRaw)
+    if (driver === undefined || !driver.capabilities.scopes.includes('tenant')) {
+      throw new HttpError(400, 'tenant_scope_not_supported', 'This IM provider does not support tenant-level channel accounts')
+    }
     const credentials: Record<string, string> = {}
-    if (body['credentials'] !== null && typeof body['credentials'] === 'object' && !Array.isArray(body['credentials'])) {
-      for (const [k, v] of Object.entries(body['credentials'] as Record<string, unknown>)) {
-        if (typeof v === 'string' && v.trim() !== '') credentials[k] = v.trim()
+    let endpoints: Record<string, string> | undefined
+    const reusedIdentity = body['reuseIdentity'] === true
+    if (reusedIdentity) {
+      // Never accept caller-supplied endpoints when reusing secadmin-owned identity source credentials.
+      const dir = activeDirectoryConfig()
+      if (providerRaw === 'feishu') {
+        if (dir?.kind !== 'feishu') {
+          throw new HttpError(400, 'identity_provider_not_configured', 'Feishu directory identity source is not configured')
+        }
+        const isLark = dir.feishu.apiUrl.toLowerCase().includes('larksuite')
+        credentials['appId'] = dir.feishu.appId
+        credentials['appSecret'] = dir.feishu.appSecret
+        credentials['platform'] = isLark ? 'lark' : 'feishu'
+        const rawDirEndpoints: Record<string, string> = {
+          ...(dir.feishu.apiUrl !== '' ? { apiBase: dir.feishu.apiUrl } : {}),
+          ...(dir.feishu.accountsUrl !== '' ? { accountsBase: dir.feishu.accountsUrl } : {}),
+        }
+        endpoints = parseAndValidateImEndpoints(rawDirEndpoints)
+      } else if (providerRaw === 'dingtalk') {
+        if (dir?.kind !== 'dingtalk') {
+          throw new HttpError(400, 'identity_provider_not_configured', 'DingTalk directory identity source is not configured')
+        }
+        credentials['clientId'] = dir.dingtalk.clientId
+        credentials['clientSecret'] = dir.dingtalk.clientSecret
+        const rawDirEndpoints: Record<string, string> = {
+          ...(dir.dingtalk.apiUrl !== '' ? { apiBase: dir.dingtalk.apiUrl } : {}),
+          ...(dir.dingtalk.oapiUrl !== '' ? { oapiBase: dir.dingtalk.oapiUrl } : {}),
+        }
+        endpoints = parseAndValidateImEndpoints(rawDirEndpoints)
+      } else {
+        throw new HttpError(400, 'identity_reuse_not_supported', 'Only Feishu and DingTalk support reusing identity source credentials')
+      }
+      if (body['credentials'] !== null && typeof body['credentials'] === 'object' && !Array.isArray(body['credentials'])) {
+        const extra = body['credentials'] as Record<string, unknown>
+        if (providerRaw === 'dingtalk' && typeof extra['cardTemplateId'] === 'string' && extra['cardTemplateId'].trim() !== '') {
+          credentials['cardTemplateId'] = extra['cardTemplateId'].trim()
+        }
+      }
+    } else {
+      endpoints = parseAndValidateImEndpoints(body['endpoints'])
+      if (body['credentials'] !== null && typeof body['credentials'] === 'object' && !Array.isArray(body['credentials'])) {
+        for (const [k, v] of Object.entries(body['credentials'] as Record<string, unknown>)) {
+          if (typeof v === 'string' && v.trim() !== '') credentials[k] = v.trim()
+        }
+      }
+      const requiredKeys: readonly string[] = providerRaw === 'wecom'
+        ? ['botId', 'secret']
+        : providerRaw === 'feishu'
+          ? ['appId', 'appSecret']
+          : ['clientId', 'clientSecret']
+      if (requiredKeys.some((k) => !credentials[k])) {
+        throw new HttpError(400, 'missing_im_credentials', `Missing required credentials: ${requiredKeys.join(', ')}`)
       }
     }
-    const endpoints = parseAndValidateImEndpoints(body['endpoints'])
     const created = await imStore.createAccount({
       provider: providerRaw as ImProvider,
       scope: 'tenant',
       label: typeof body['label'] === 'string' ? body['label'] : providerRaw,
       transportMode: 'plugin_gateway',
-      externalBotId: typeof body['externalBotId'] === 'string' ? body['externalBotId'].trim() : (credentials['botId'] ?? credentials['appId'] ?? null),
+      externalBotId: typeof body['externalBotId'] === 'string' && body['externalBotId'].trim() !== ''
+        ? body['externalBotId'].trim()
+        : (credentials['botId'] ?? credentials['appId'] ?? credentials['clientId'] ?? null),
       credentials,
       ...(endpoints !== undefined ? { endpoints } : {}),
+      ...(reusedIdentity ? { reusedIdentity: true } : {}),
       enabled: body['enabled'] !== false,
       poolTag: typeof body['poolTag'] === 'string' ? body['poolTag'] : 'default',
       createdBy: me.id,
@@ -11429,7 +11506,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       actorId: me.id,
       action: 'im_account.created',
       target: created.id,
-      detail: { provider: created.provider, scope: created.scope, label: created.label },
+      detail: { provider: created.provider, scope: created.scope, label: created.label, reusedIdentity },
     })
     sendJson(ctx.res, 201, created)
   })
@@ -11442,20 +11519,40 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (existingRow.scope !== 'tenant') {
       throw new HttpError(403, 'forbidden', 'personal IM accounts cannot be modified by administrators; use /revoke instead')
     }
+    const existingCfg = imStore.unsealAccountConfig(existingRow)
     const body = await readJsonObject(ctx.req)
     let credentials: Record<string, string> | undefined
+    const clearCredentialKeys: string[] = []
     if (body['credentials'] !== null && typeof body['credentials'] === 'object' && !Array.isArray(body['credentials'])) {
       credentials = {}
       for (const [k, v] of Object.entries(body['credentials'] as Record<string, unknown>)) {
+        if (existingRow.provider === 'dingtalk' && k === 'cardTemplateId' && typeof v === 'string' && v.trim() === '') {
+          clearCredentialKeys.push('cardTemplateId')
+          continue
+        }
         if (typeof v === 'string' && v.trim() !== '') credentials[k] = v.trim()
       }
       if (Object.keys(credentials).length === 0) credentials = undefined
     }
     const endpoints = parseAndValidateImEndpoints(body['endpoints'])
+    if (endpoints !== undefined) {
+      if (existingCfg.reusedIdentity === true) {
+        throw new HttpError(403, 'reused_identity_endpoints_locked', 'Endpoints of identity-reused channels are managed by the identity source')
+      }
+      const hasNewSecret = credentials !== undefined && (
+        (existingRow.provider === 'wecom' && credentials['secret'] !== undefined)
+        || (existingRow.provider === 'feishu' && credentials['appSecret'] !== undefined)
+        || (existingRow.provider === 'dingtalk' && credentials['clientSecret'] !== undefined)
+      )
+      if (!hasNewSecret) {
+        throw new HttpError(400, 'credentials_required_for_endpoint_change', 'Changing endpoints requires re-entering the channel secret')
+      }
+    }
     const updated = await imStore.updateAccount(id, {
       ...(typeof body['label'] === 'string' ? { label: body['label'] } : {}),
       ...(typeof body['externalBotId'] === 'string' ? { externalBotId: body['externalBotId'].trim() } : {}),
       ...(credentials !== undefined ? { credentials } : {}),
+      ...(clearCredentialKeys.length > 0 ? { clearCredentialKeys } : {}),
       ...(endpoints !== undefined ? { endpoints } : {}),
       ...(typeof body['enabled'] === 'boolean' ? { enabled: body['enabled'] } : {}),
       ...(typeof body['poolTag'] === 'string' ? { poolTag: body['poolTag'] } : {}),
@@ -11540,8 +11637,12 @@ export async function createApp(options: AppOptions): Promise<App> {
       sendJson(ctx.res, 200, { groups: [] })
       return
     }
-    const groups = await imGatewayClient.listGroups(id)
-    sendJson(ctx.res, 200, { groups })
+    try {
+      const groups = await imGatewayClient.listGroups(id)
+      sendJson(ctx.res, 200, { groups })
+    } catch (err) {
+      throw new HttpError(502, 'im_gateway_list_groups_failed', err instanceof Error ? err.message : String(err))
+    }
   })
 
   router.post('/admin/api/im-channels/provision/start', async (ctx) => {
@@ -11552,18 +11653,26 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (!(IM_PROVIDERS as readonly string[]).includes(providerRaw)) {
       throw new HttpError(400, 'invalid_im_provider')
     }
+    const driver = getImChannelDriver(providerRaw)
+    if (driver === undefined || !driver.capabilities.scopes.includes('tenant') || !driver.capabilities.provisionModes.includes('qr')) {
+      throw new HttpError(400, 'qr_provision_not_supported', 'This provider does not support tenant-level QR provisioning')
+    }
     const label = typeof body['label'] === 'string' && body['label'].trim() !== '' ? body['label'].trim() : providerRaw
+    const endpoints = parseAndValidateImEndpoints(body['endpoints'])
+    const product = body['product'] === 'lark' ? 'lark' : body['product'] === 'feishu' ? 'feishu' : undefined
     pruneImProvisionSessions()
     const session = await imGatewayClient.startProvision({
       provider: providerRaw,
       label,
-      ...(typeof body['product'] === 'string' ? { product: body['product'] } : {}),
+      ...(product !== undefined ? { product } : {}),
+      ...(endpoints !== undefined ? { endpoints } : {}),
     })
     imProvisionSessions.set(session.sessionId, {
       scope: 'tenant',
       ownerUserId: me.id,
       provider: providerRaw as ImProvider,
       label,
+      ...(endpoints !== undefined ? { endpoints } : {}),
       expiresAt: session.expiresAt,
     })
     sendJson(ctx.res, 201, session)
@@ -11574,37 +11683,53 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (imGatewayClient === undefined) throw new HttpError(503, 'im_gateway_not_configured')
     pruneImProvisionSessions()
     const qrId = ctx.params['id'] ?? ''
+    const existingPoll = imProvisionPolling.get(qrId)
+    if (existingPoll !== undefined) {
+      sendJson(ctx.res, 200, await existingPoll)
+      return
+    }
     const meta = imProvisionSessions.get(qrId)
     if (meta === undefined || meta.scope !== 'tenant') {
       throw new HttpError(404, 'provision_session_not_found')
     }
-    const result = await imGatewayClient.pollProvision(qrId)
-    if (result.status !== 'confirmed') {
-      if (result.status === 'expired' || result.status === 'denied') imProvisionSessions.delete(qrId)
-      sendJson(ctx.res, 200, result)
-      return
+    const pollTask = (async (): Promise<object> => {
+      const result = await imGatewayClient.pollProvision(qrId)
+      if (result.status !== 'confirmed') {
+        if (result.status === 'expired' || result.status === 'denied') imProvisionSessions.delete(qrId)
+        return result
+      }
+      imProvisionSessions.delete(qrId)
+      const resolvedEndpoints = result.endpoints !== undefined
+        ? parseAndValidateImEndpoints(result.endpoints)
+        : meta.endpoints
+      // Seal credentials server-side; never expose plaintext tokens to the console browser.
+      const created = await imStore.createAccount({
+        provider: meta.provider,
+        scope: 'tenant',
+        label: meta.label,
+        transportMode: 'plugin_gateway',
+        externalBotId: result.externalBotId ?? null,
+        credentials: result.credentials,
+        ...(resolvedEndpoints !== undefined ? { endpoints: resolvedEndpoints } : {}),
+        enabled: true,
+        createdBy: me.id,
+      })
+      void imGatewayClient.wake()
+      await store.audit({
+        actorType: 'admin',
+        actorId: me.id,
+        action: 'im_account.created',
+        target: created.id,
+        detail: { provider: created.provider, scope: created.scope, label: created.label },
+      })
+      return { status: 'confirmed', account: created }
+    })()
+    imProvisionPolling.set(qrId, pollTask)
+    try {
+      sendJson(ctx.res, 200, await pollTask)
+    } finally {
+      imProvisionPolling.delete(qrId)
     }
-    imProvisionSessions.delete(qrId)
-    // Seal credentials server-side; never expose plaintext tokens to the console browser.
-    const created = await imStore.createAccount({
-      provider: meta.provider,
-      scope: 'tenant',
-      label: meta.label,
-      transportMode: 'plugin_gateway',
-      externalBotId: result.externalBotId ?? null,
-      credentials: result.credentials,
-      enabled: true,
-      createdBy: me.id,
-    })
-    void imGatewayClient.wake()
-    await store.audit({
-      actorType: 'admin',
-      actorId: me.id,
-      action: 'im_account.created',
-      target: created.id,
-      detail: { provider: created.provider, scope: created.scope, label: created.label },
-    })
-    sendJson(ctx.res, 200, { status: 'confirmed', account: created })
   })
 
   router.post('/admin/api/im-bind-codes', async (ctx) => {

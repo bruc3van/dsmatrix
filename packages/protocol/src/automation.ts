@@ -497,6 +497,9 @@ export interface ImChannelAccountRecord {
   label: string
   transportMode: ImTransportMode
   externalBotId: string | null
+  platform?: 'feishu' | 'lark'
+  cardTemplateId?: string | null
+  reusedIdentity?: boolean
   enabled: boolean
   revision: number
   poolTag: string

@@ -975,8 +975,21 @@ describe('protocol contract', () => {
     assert.equal(at(0, size - 1), true)
     assert.equal(at(0, size - 7), true)
 
-    const rendered = qrMatrixToSvgPath(matrix, 2)
-    assert.equal(rendered.size, size + 4)
+    const rendered = qrMatrixToSvgPath(matrix)
+    assert.equal(rendered.size, size + 8)
     assert.ok(rendered.pathData.startsWith('M') && /h\d+v1h-\d+z/.test(rendered.pathData), 'expected valid SVG rect path commands')
+
+    const larkRegistrationUrl = 'https://open.feishu.cn/page/launcher?user_code=ABCD-EFGH&from=sdk&tp=sdk&source=dsmatrix&name=' + encodeURIComponent('迪思矩阵助手') + '&createOnly=true&addons=' + 'H4sIAAAAAAAAA'.repeat(28)
+    assert.ok(Buffer.byteLength(larkRegistrationUrl, 'utf8') >= 420)
+    const largeMatrix = encodeQrMatrix(larkRegistrationUrl)
+    assert.ok(largeMatrix.length >= 65 && largeMatrix.length <= 97)
+    // Verify alignment pattern dark center at (6, 6)? No, near top-left excluded; verify bottom-right alignment pattern (size - 7, size - 7).
+    assert.equal(largeMatrix[largeMatrix.length - 7]?.[largeMatrix.length - 7], true)
+    assert.equal(largeMatrix[largeMatrix.length - 8]?.[largeMatrix.length - 7], false)
+    assert.equal(largeMatrix[largeMatrix.length - 9]?.[largeMatrix.length - 7], true)
+    const largeRendered = qrMatrixToSvgPath(largeMatrix)
+    assert.equal(largeRendered.size, largeMatrix.length + 8)
+    assert.ok(largeRendered.pathData.startsWith('M'))
+    assert.throws(() => encodeQrMatrix('x'.repeat(667)), RangeError)
   })
 })

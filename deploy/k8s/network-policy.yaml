@@ -173,3 +173,73 @@ spec:
           port: 80
         - protocol: TCP
           port: 443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: im-gateway-isolation
+  namespace: dsmatrix
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: dsmatrix-im-gateway
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: dsmatrix-server
+      ports:
+        - protocol: TCP
+          port: 8093
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: dsmatrix-server
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+      ports:
+        - protocol: TCP
+          port: 443
+    # Optional: in intranet environments using an HTTPS_PROXY or private IM server,
+    # add an explicit egress rule scoped to the proxy/IM CIDR and port, e.g.:
+    # - to:
+    #     - ipBlock:
+    #         cidr: 10.20.30.40/32
+    #   ports:
+    #     - protocol: TCP
+    #       port: 3128
+    # Optional: for dual-stack IPv6 clusters, add public IPv6 TCP 443 egress:
+    # - to:
+    #     - ipBlock:
+    #         cidr: ::/0
+    #         except:
+    #           - ::1/128
+    #           - fe80::/10
+    #           - fc00::/7
+    #   ports:
+    #     - protocol: TCP
+    #       port: 443

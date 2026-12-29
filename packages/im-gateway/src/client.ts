@@ -119,10 +119,12 @@ export function createImGatewayClient(options: ImGatewayClientOptions): ImGatewa
         throw new Error('provision_start_invalid_response')
       }
       const instanceId = typeof data['instanceId'] === 'string' && data['instanceId'] !== '' ? data['instanceId'] : undefined
+      const userCode = typeof data['userCode'] === 'string' && data['userCode'] !== '' ? data['userCode'] : undefined
       return {
         sessionId,
         qrContent,
         expiresAt,
+        ...(userCode !== undefined ? { userCode } : {}),
         ...(instanceId !== undefined ? { instanceId } : {}),
       }
     },
@@ -155,8 +157,10 @@ export function createImGatewayClient(options: ImGatewayClientOptions): ImGatewa
         headers: headers(false),
         signal: AbortSignal.timeout(10_000),
       })
-      if (!res.ok) return []
-      const data = await res.json() as { groups?: Array<{ chatId: string; name: string }> }
+      const data = await res.json().catch(() => ({})) as { groups?: Array<{ chatId: string; name: string }>; error?: string }
+      if (!res.ok) {
+        throw new Error(typeof data.error === 'string' && data.error !== '' ? data.error : `gateway_list_groups_http_${String(res.status)}`)
+      }
       return Array.isArray(data.groups) ? data.groups : []
     },
   }

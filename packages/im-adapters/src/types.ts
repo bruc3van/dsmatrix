@@ -80,6 +80,7 @@ export interface DeliveryOutcome {
 export interface OutboundTarget {
   readonly externalChatId: string
   readonly threadId: string
+  readonly chatType?: 'p2p' | 'group'
   readonly replyHandle?: ReplyHandle
 }
 
@@ -102,6 +103,7 @@ export type ProvisionPollResult =
   | {
       readonly status: 'confirmed'
       readonly credentials: Record<string, string>
+      readonly endpoints?: Record<string, string>
       readonly externalBotId?: string
       readonly externalOwnerId?: string
       readonly meta?: Record<string, string>

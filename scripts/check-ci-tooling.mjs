@@ -878,9 +878,11 @@ assert backfill_del == ['desktop/v2.0.7/aaaaaaaaaaaaaaaa/v207.dmg'], backfill_de
   assert.ok(offlineCompose.includes("profiles: ['runner']"), 'deploy/offline/compose.yaml must provide optional runner profile')
   assert.ok(existsSync(join(ROOT_DIR, 'deploy', 'Dockerfile.browser-pool')), 'Dockerfile.browser-pool must exist')
   assert.ok(existsSync(join(ROOT_DIR, 'deploy', 'Dockerfile.browser-pool.dockerignore')), 'Dockerfile.browser-pool.dockerignore must exist')
+  assert.ok(existsSync(join(ROOT_DIR, 'deploy', 'Dockerfile.im-gateway')), 'Dockerfile.im-gateway must exist')
+  assert.ok(existsSync(join(ROOT_DIR, 'deploy', 'Dockerfile.im-gateway.dockerignore')), 'Dockerfile.im-gateway.dockerignore must exist')
 
   const relConsole = readFileSync(join(ROOT_DIR, '.github', 'workflows', 'release-console.yml'), 'utf8')
-  for (const img of ['dsmatrix-server', 'dsmatrix-orchestrator', 'runner', 'web', 'virtual-desktop', 'browser-pool']) {
+  for (const img of ['dsmatrix-server', 'dsmatrix-orchestrator', 'runner', 'web', 'virtual-desktop', 'browser-pool', 'im-gateway']) {
     assert.ok(relConsole.includes(img), `release-console.yml must build/publish ${img}`)
   }
   assert.ok(relConsole.includes('ubuntu-24.04-arm'), 'release-console.yml must build native linux/arm64 images on ubuntu-24.04-arm')
@@ -923,6 +925,9 @@ assert backfill_del == ['desktop/v2.0.7/aaaaaaaaaaaaaaaa/v207.dmg'], backfill_de
   const bpScope = classifyChangedFiles(['packages/browser-pool/src/pool.ts'])
   assert.equal(bpScope.run_server_docker, true, 'packages/browser-pool/ changes must trigger server docker smoke')
   assert.equal(bpScope.run_execution_docker, true, 'packages/browser-pool/ changes must trigger execution docker smoke')
+  const imGwScope = classifyChangedFiles(['packages/im-gateway/src/server.ts'])
+  assert.equal(imGwScope.run_server_docker, true, 'packages/im-gateway/ changes must trigger server docker smoke')
+  assert.equal(imGwScope.run_execution_docker, true, 'packages/im-gateway/ changes must trigger execution docker smoke')
 
   for (const rel of ['kustomization.yaml', 'namespace.yaml', 'rbac.yaml', 'network-policy.yaml', 'resource-quota.yaml', 'workloads.yaml', 'README.zh.md']) {
     assert.ok(existsSync(join(ROOT_DIR, 'deploy', 'k8s', rel)), `deploy/k8s/${rel} must exist`)

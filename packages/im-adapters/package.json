@@ -3,7 +3,7 @@
   "version": "2.3.0-rc.5",
   "private": true,
   "type": "module",
-  "description": "Pure Node stateless IM channel protocol drivers for DSMatrix (Weixin iLink, WeCom AI Bot)",
+  "description": "Pure Node stateless IM channel protocol drivers for DSMatrix (Weixin iLink, WeCom AI Bot, Feishu/Lark WS, DingTalk Stream)",
   "main": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts"

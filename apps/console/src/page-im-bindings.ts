@@ -1,7 +1,8 @@
+import { encodeQrMatrix, qrMatrixToSvgPath } from '@dsmatrix/protocol/qr-matrix'
 import { api, errorMessage, isLoopbackOriginUrl } from './api.ts'
 import { t, tf } from './i18n.ts'
 import {
-  badge, busy, button, callout, checkboxCard, confirmAction, copyButton, empty, field, h, openDialog, pageHead, panel, readOnlyBanner, select, setFieldError, switchControl, table, timestamp, toast,
+  badge, busy, button, callout, checkboxCard, confirmAction, copyButton, empty, field, h, openDialog, pageHead, panel, readOnlyBanner, segmentedControl, select, setFieldError, switchControl, table, timestamp, toast,
 } from './ui.ts'
 import type {
   ConsoleContext,
@@ -12,11 +13,59 @@ import type {
   ScheduledJobRecord,
 } from './types.ts'
 
+interface ImCapabilitySummary {
+  scopes?: string[]
+  provisionModes?: string[]
+  streamingMode?: string
+  interactiveButtons?: boolean
+  proactivePush?: boolean
+  listGroups?: boolean
+  supportsThreads?: boolean
+  maxTextBytes?: number
+}
+
+interface ReusableIdentityProviders {
+  feishu?: {
+    configured: boolean
+    appId: string
+    platform: 'feishu' | 'lark'
+    apiUrl: string
+    accountsUrl: string
+  }
+  dingtalk?: {
+    configured: boolean
+    clientId: string
+    apiUrl: string
+    oapiUrl: string
+  }
+}
+
 interface ImChannelsResponse {
   gatewayConfigured: boolean
   maxPersonalAccounts: number
   activePersonalAccounts: number
+  capabilities?: Record<string, ImCapabilitySummary>
+  reusableIdentityProviders?: ReusableIdentityProviders
   accounts: ImChannelAccountRecord[]
+}
+
+interface DoctorIssueItem {
+  code: string
+  message: string
+  fixUrl?: string
+}
+
+interface ProvisionStartResponse {
+  sessionId: string
+  qrContent: string
+  userCode?: string
+  expiresAt: number
+}
+
+interface ProvisionPollResponse {
+  status: 'pending' | 'scanned' | 'confirmed' | 'expired' | 'denied'
+  reason?: string
+  account?: ImChannelAccountRecord
 }
 
 function providerLabel(provider: string): string {
@@ -52,6 +101,32 @@ function parseIdList(raw: string): string[] {
   return [...new Set(raw.split(/[\s,，;；]+/u).map((v) => v.trim()).filter(Boolean))]
 }
 
+function renderLocalQrSvg(content: string): SVGSVGElement {
+  const matrix = encodeQrMatrix(content)
+  const { size, pathData } = qrMatrixToSvgPath(matrix)
+  const svgNs = 'http://www.w3.org/2000/svg'
+  const svg = document.createElementNS(svgNs, 'svg')
+  svg.setAttribute('viewBox', `0 0 ${String(size)} ${String(size)}`)
+  svg.setAttribute('role', 'img')
+  svg.setAttribute('aria-label', t('扫码二维码'))
+  svg.classList.add('im-qr-svg')
+  const path = document.createElementNS(svgNs, 'path')
+  path.setAttribute('d', pathData)
+  path.setAttribute('fill', 'currentColor')
+  svg.appendChild(path)
+  return svg
+}
+
+function isSafeExternalUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw)
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:'
+  } catch (_badUrl) {
+    // Reject non-HTTP(S) links inside diagnostic dialogs.
+    return false
+  }
+}
+
 export async function render(ctx: ConsoleContext): Promise<void> {
   const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const canEdit = ctx.canManageSystem()
@@ -63,6 +138,8 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       gatewayConfigured: false,
       maxPersonalAccounts: 100,
       activePersonalAccounts: 0,
+      capabilities: {} as Record<string, ImCapabilitySummary>,
+      reusableIdentityProviders: {} as ReusableIdentityProviders,
       accounts: [] as ImChannelAccountRecord[],
     })),
     api<ConsoleUserRecord[]>('GET', '/admin/api/users', undefined, reqOpts).catch(() => [] as ConsoleUserRecord[]),
@@ -74,6 +151,8 @@ export async function render(ctx: ConsoleContext): Promise<void> {
 
   const bindings = Array.isArray(bindingsResp.bindings) ? bindingsResp.bindings : []
   const accounts = Array.isArray(channelsResp.accounts) ? channelsResp.accounts : []
+  const capabilities = channelsResp.capabilities ?? {}
+  const reusable = channelsResp.reusableIdentityProviders ?? {}
   const tenantAccounts = accounts.filter((a) => a.scope === 'tenant')
   const personalAccounts = accounts.filter((a) => a.scope === 'user')
   const configured = bindingsResp.configured ?? {}
@@ -170,6 +249,488 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     })
   }
 
+  const openFeishuQrProvisionDialog = (label: string, initialProduct: 'feishu' | 'lark'): void => {
+    let product: 'feishu' | 'lark' = initialProduct
+    let pollTimer: ReturnType<typeof setTimeout> | undefined
+    let activeAbort: AbortController | undefined
+    let runSeq = 0
+    let closed = false
+    const stageHost = h('div', { class: 'im-qr-wrap' })
+    const productHost = h('div')
+
+    const stopPolling = (): void => {
+      if (pollTimer !== undefined) {
+        clearTimeout(pollTimer)
+        pollTimer = undefined
+      }
+      activeAbort?.abort()
+      activeAbort = undefined
+    }
+
+    const renderProductCtrl = (): void => {
+      productHost.replaceChildren(segmentedControl([
+        { id: 'feishu', label: t('飞书国内版') },
+        { id: 'lark', label: t('Lark 国际版') },
+      ], product, {
+        ariaLabel: t('目标版本'),
+        onchange: (v) => {
+          product = v as 'feishu' | 'lark'
+          renderProductCtrl()
+          void runProvision()
+        },
+      }))
+    }
+
+    let closeDialogRef: ((ok?: boolean) => void) | undefined
+
+    const runProvision = async (): Promise<void> => {
+      stopPolling()
+      const seq = ++runSeq
+      const controller = new AbortController()
+      activeAbort = controller
+      stageHost.replaceChildren(h('div', { class: 'cell-sub' }, t('正在生成飞书扫码创建二维码...')))
+      try {
+        const started = await api<ProvisionStartResponse>('POST', '/admin/api/im-channels/provision/start', {
+          provider: 'feishu',
+          label,
+          product,
+        }, { signal: controller.signal })
+        if (closed || seq !== runSeq) return
+        const qrNode = renderLocalQrSvg(started.qrContent)
+        const statusLine = h('div', { class: 'cell-sub' }, t('请使用飞书或 Lark 手机端扫码并确认创建机器人应用'))
+        const qrChildren: HTMLElement[] = [h('div', { class: 'im-qr-box' }, qrNode)]
+        if (started.userCode) {
+          qrChildren.push(h('div', { class: 'im-qr-code-row' },
+            h('span', { class: 'cell-sub' }, t('配对码：')),
+            h('code', { class: 'mono' }, started.userCode),
+            copyButton(started.userCode, { iconOnly: true })))
+        }
+        qrChildren.push(statusLine)
+        if (isSafeExternalUrl(started.qrContent)) {
+          qrChildren.push(h('a', { class: 'link', href: started.qrContent, target: '_blank', rel: 'noopener noreferrer' }, t('在浏览器打开授权页')))
+        }
+        stageHost.replaceChildren(...qrChildren)
+
+        const pollOnce = async (): Promise<void> => {
+          if (closed || seq !== runSeq) return
+          try {
+            const polled = await api<ProvisionPollResponse>(
+              'GET',
+              `/admin/api/im-channels/provision/poll/${encodeURIComponent(started.sessionId)}`,
+              undefined,
+              { signal: controller.signal },
+            )
+            if (closed || seq !== runSeq) return
+            if (polled.status === 'confirmed') {
+              stopPolling()
+              toast(t('飞书机器人通道已创建并开始连接'))
+              closeDialogRef?.(true)
+              await ctx.refresh()
+              return
+            }
+            if (polled.status === 'expired' || polled.status === 'denied') {
+              stopPolling()
+              statusLine.textContent = polled.status === 'expired'
+                ? t('二维码已过期，请重新生成')
+                : t('授权已取消或被拒绝，请重新发起')
+              return
+            }
+            statusLine.textContent = polled.status === 'scanned'
+              ? t('已扫码，请在手机端确认授权')
+              : t('请使用飞书或 Lark 手机端扫码并确认创建机器人应用')
+            pollTimer = setTimeout(() => { void pollOnce() }, 2500)
+          } catch (err) {
+            if (!closed && seq === runSeq) {
+              stopPolling()
+              statusLine.textContent = errorMessage(err)
+            }
+          }
+        }
+        pollTimer = setTimeout(() => { void pollOnce() }, 2500)
+      } catch (err) {
+        if (!closed && seq === runSeq) {
+          stageHost.replaceChildren(callout('bad', errorMessage(err)))
+        }
+      }
+    }
+
+    renderProductCtrl()
+    void openDialog({
+      title: t('扫码创建飞书 / Lark 机器人'),
+      build: (close) => {
+        closeDialogRef = close
+        const regenerateBtn = button(t('重新生成二维码'), {
+          onclick: () => { void runProvision() },
+        })
+        void runProvision()
+        return {
+          body: [
+            field(t('目标版本'), productHost),
+            stageHost,
+          ],
+          actions: [
+            regenerateBtn,
+            button(t('关闭'), { kind: 'primary', autofocus: true, onclick: () => close() }),
+          ],
+        }
+      },
+    }).finally(() => {
+      closed = true
+      stopPolling()
+    })
+  }
+
+  const openFeishuAccountDialog = (existing?: ImChannelAccountRecord): void => {
+    const isCreate = existing === undefined
+    const feishuReusable = reusable.feishu?.configured === true
+    let mode: 'reuse' | 'qr' | 'credentials' = isCreate
+      ? (feishuReusable ? 'reuse' : 'credentials')
+      : 'credentials'
+    const initialPlatform: 'feishu' | 'lark' = existing?.platform ?? reusable.feishu?.platform ?? 'feishu'
+    let platform: 'feishu' | 'lark' = initialPlatform
+    let enabled = existing?.enabled ?? true
+
+    const labelInput = h('input', {
+      type: 'text',
+      value: existing?.label ?? t('飞书机器人'),
+      placeholder: t('例如：公司全员飞书机器人'),
+      'data-modal-autofocus': '',
+    })
+    const appIdInput = h('input', {
+      type: 'text',
+      value: existing?.externalBotId ?? '',
+      placeholder: t('填写飞书 App ID（例如 cli_xxx）'),
+    })
+    const appSecretInput = h('input', {
+      type: 'password',
+      value: '',
+      autocomplete: 'new-password',
+      placeholder: isCreate ? t('填写飞书 App Secret') : t('留空保持原有密钥不变'),
+    })
+    const labelErr = h('div', { class: 'error', role: 'alert' })
+    const appIdErr = h('div', { class: 'error', role: 'alert' })
+    const secretErr = h('div', { class: 'error', role: 'alert' })
+    const modeHost = h('div')
+    const bodyHost = h('div', { class: 'schedule-field-stack' })
+    const enabledHost = h('div')
+    let submitBtnRef: HTMLButtonElement | undefined
+
+    const makePlatformControl = (): HTMLDivElement => {
+      const pHost = h('div')
+      const drawPlatform = (): void => {
+        pHost.replaceChildren(segmentedControl([
+          { id: 'feishu', label: t('飞书国内版') },
+          { id: 'lark', label: t('Lark 国际版') },
+        ], platform, {
+          ariaLabel: t('目标版本'),
+          onchange: (v) => {
+            platform = v as 'feishu' | 'lark'
+            drawPlatform()
+          },
+        }))
+      }
+      drawPlatform()
+      return pHost
+    }
+
+    const renderModeBody = (): void => {
+      if (mode === 'reuse') {
+        bodyHost.replaceChildren(
+          callout('info', tf('将直接复用当前身份源应用凭据（App ID：{appId}，版本：{platform}），确保员工 union_id 与通讯录完全一致。', {
+            appId: reusable.feishu?.appId ?? '',
+            platform: reusable.feishu?.platform === 'lark' ? 'Lark' : t('飞书'),
+          })),
+        )
+      } else if (mode === 'qr') {
+        bodyHost.replaceChildren(
+          callout('info', t('点击「开始扫码」后将生成本地 SVG 二维码，扫码确认后服务端加密保存新创建机器人应用的凭据。')),
+          field(t('目标版本'), makePlatformControl()),
+        )
+      } else {
+        const nodes: HTMLElement[] = []
+        if (existing?.reusedIdentity === true) {
+          nodes.push(callout('info', t('当前编辑的是复用身份源创建的通道，端点地址随身份源只读同步。')))
+        }
+        nodes.push(
+          field(t('目标版本'), makePlatformControl()),
+          field(t('App ID'), appIdInput, null, appIdErr),
+          field(t('App Secret'), appSecretInput, t('密钥将加密存储于服务端，仅下发给独立 IM 网关进程'), secretErr),
+        )
+        bodyHost.replaceChildren(...nodes)
+      }
+      if (mode !== 'qr') {
+        enabledHost.replaceChildren(field(t('启用状态'), checkboxCard({
+          checked: enabled,
+          title: t('保存后立即启用长连接'),
+          onchange: (next) => { enabled = next },
+        })))
+      } else {
+        enabledHost.replaceChildren()
+      }
+      if (submitBtnRef !== undefined) {
+        submitBtnRef.textContent = mode === 'qr' ? t('开始扫码') : t('保存')
+      }
+    }
+
+    const modeOptions: Array<{ id: string; label: string }> = []
+    if (isCreate && feishuReusable) modeOptions.push({ id: 'reuse', label: t('复用身份源') })
+    if (isCreate && channelsResp.gatewayConfigured) modeOptions.push({ id: 'qr', label: t('扫码创建') })
+    modeOptions.push({ id: 'credentials', label: t('手工录入') })
+
+    const renderModeCtrl = (): void => {
+      modeHost.replaceChildren(segmentedControl(modeOptions, mode, {
+        ariaLabel: t('接入方式'),
+        onchange: (v) => {
+          mode = v as 'reuse' | 'qr' | 'credentials'
+          renderModeCtrl()
+          renderModeBody()
+        },
+      }))
+    }
+
+    renderModeCtrl()
+    renderModeBody()
+
+    void openDialog({
+      title: isCreate ? t('新增飞书 / Lark 长连接') : t('编辑飞书 / Lark 长连接'),
+      isDirty: () => labelInput.value.trim() !== (existing?.label ?? t('飞书机器人'))
+        || platform !== initialPlatform
+        || appIdInput.value.trim() !== (existing?.externalBotId ?? '')
+        || appSecretInput.value.trim() !== ''
+        || enabled !== (existing?.enabled ?? true),
+      build: (close) => {
+        const submitBtn = button(mode === 'qr' ? t('开始扫码') : t('保存'), {
+          kind: 'primary',
+          onclick: (ev) => {
+            const label = labelInput.value.trim()
+            if (setFieldError(labelInput, labelErr, label === '' ? t('请填写通道名称') : '')) { labelInput.focus(); return }
+            if (mode === 'qr') {
+              close(true)
+              openFeishuQrProvisionDialog(label, platform)
+              return
+            }
+            if (mode === 'credentials') {
+              const appId = appIdInput.value.trim()
+              const appSecret = appSecretInput.value.trim()
+              if (setFieldError(appIdInput, appIdErr, appId === '' ? t('请填写 App ID') : '')) { appIdInput.focus(); return }
+              if (isCreate && setFieldError(appSecretInput, secretErr, appSecret === '' ? t('请填写 App Secret') : '')) { appSecretInput.focus(); return }
+            }
+            const btn = ev.currentTarget as HTMLButtonElement
+            void busy(btn, async () => {
+              try {
+                if (mode === 'reuse') {
+                  await api('POST', '/admin/api/im-channels', {
+                    provider: 'feishu',
+                    label,
+                    reuseIdentity: true,
+                    enabled,
+                  })
+                  toast(t('飞书机器人通道已创建'))
+                } else {
+                  const appId = appIdInput.value.trim()
+                  const appSecret = appSecretInput.value.trim()
+                  const credentials: Record<string, string> = { appId, platform }
+                  if (appSecret !== '') credentials['appSecret'] = appSecret
+                  const payload = {
+                    provider: 'feishu',
+                    label,
+                    externalBotId: appId,
+                    credentials,
+                    enabled,
+                  }
+                  if (isCreate) {
+                    await api('POST', '/admin/api/im-channels', payload)
+                    toast(t('飞书机器人通道已创建'))
+                  } else {
+                    await api('PUT', `/admin/api/im-channels/${encodeURIComponent(existing.id)}`, payload)
+                    toast(t('飞书机器人通道已更新'))
+                  }
+                }
+                close(true)
+                await ctx.refresh()
+              } catch (err) {
+                toast(errorMessage(err), 'bad')
+              }
+            })
+          },
+        })
+        submitBtnRef = submitBtn
+
+        return {
+          body: [
+            field(t('通道名称'), labelInput, null, labelErr),
+            modeOptions.length > 1 ? field(t('接入方式'), modeHost) : null,
+            bodyHost,
+            enabledHost,
+          ].filter(Boolean),
+          actions: [
+            button(t('取消'), { onclick: () => close() }),
+            submitBtn,
+          ],
+        }
+      },
+    })
+  }
+
+  const openDingTalkAccountDialog = (existing?: ImChannelAccountRecord): void => {
+    const isCreate = existing === undefined
+    const dingReusable = reusable.dingtalk?.configured === true
+    let mode: 'reuse' | 'credentials' = isCreate && dingReusable ? 'reuse' : 'credentials'
+    let enabled = existing?.enabled ?? true
+    const initialCardTemplateId = existing?.cardTemplateId ?? ''
+
+    const labelInput = h('input', {
+      type: 'text',
+      value: existing?.label ?? t('钉钉机器人'),
+      placeholder: t('例如：研发中心钉钉机器人'),
+      'data-modal-autofocus': '',
+    })
+    const clientIdInput = h('input', {
+      type: 'text',
+      value: existing?.externalBotId ?? '',
+      placeholder: t('填写钉钉 Client ID（AppKey）'),
+    })
+    const clientSecretInput = h('input', {
+      type: 'password',
+      value: '',
+      autocomplete: 'new-password',
+      placeholder: isCreate ? t('填写钉钉 Client Secret（AppSecret）') : t('留空保持原有密钥不变'),
+    })
+    const cardTemplateInput = h('input', {
+      type: 'text',
+      value: initialCardTemplateId,
+      placeholder: t('可选：填写 AI Card 模板 ID 以启用流式卡片更新'),
+    })
+    const labelErr = h('div', { class: 'error', role: 'alert' })
+    const clientIdErr = h('div', { class: 'error', role: 'alert' })
+    const secretErr = h('div', { class: 'error', role: 'alert' })
+    const modeHost = h('div')
+    const bodyHost = h('div', { class: 'schedule-field-stack' })
+
+    const renderModeBody = (): void => {
+      if (mode === 'reuse') {
+        bodyHost.replaceChildren(
+          callout('info', tf('将直接复用当前身份源应用凭据（Client ID：{clientId}）开启 Stream 长连接。', {
+            clientId: reusable.dingtalk?.clientId ?? '',
+          })),
+          field(t('AI Card 模板 ID（可选）'), cardTemplateInput),
+        )
+        return
+      }
+      const nodes: HTMLElement[] = []
+      if (existing?.reusedIdentity === true) {
+        nodes.push(callout('info', t('当前编辑的是复用身份源创建的通道，端点地址随身份源只读同步。')))
+      }
+      nodes.push(
+        field(t('Client ID'), clientIdInput, null, clientIdErr),
+        field(t('Client Secret'), clientSecretInput, t('密钥将加密存储于服务端，仅下发给独立 IM 网关进程'), secretErr),
+        field(t('AI Card 模板 ID（可选）'), cardTemplateInput),
+      )
+      bodyHost.replaceChildren(...nodes)
+    }
+
+    const renderModeCtrl = (): void => {
+      modeHost.replaceChildren(segmentedControl([
+        { id: 'reuse', label: t('复用身份源') },
+        { id: 'credentials', label: t('手工录入') },
+      ], mode, {
+        ariaLabel: t('接入方式'),
+        onchange: (v) => {
+          mode = v as 'reuse' | 'credentials'
+          renderModeCtrl()
+          renderModeBody()
+        },
+      }))
+    }
+
+    renderModeCtrl()
+    renderModeBody()
+
+    void openDialog({
+      title: isCreate ? t('新增钉钉 Stream 长连接') : t('编辑钉钉 Stream 长连接'),
+      isDirty: () => labelInput.value.trim() !== (existing?.label ?? t('钉钉机器人'))
+        || clientIdInput.value.trim() !== (existing?.externalBotId ?? '')
+        || clientSecretInput.value.trim() !== ''
+        || cardTemplateInput.value.trim() !== initialCardTemplateId
+        || enabled !== (existing?.enabled ?? true),
+      build: (close) => ({
+        body: [
+          field(t('通道名称'), labelInput, null, labelErr),
+          isCreate && dingReusable ? field(t('接入方式'), modeHost) : null,
+          bodyHost,
+          field(t('启用状态'), checkboxCard({
+            checked: enabled,
+            title: t('保存后立即启用长连接'),
+            onchange: (next) => { enabled = next },
+          })),
+        ].filter(Boolean),
+        actions: [
+          button(t('取消'), { onclick: () => close() }),
+          button(t('保存'), {
+            kind: 'primary',
+            onclick: (ev) => {
+              const label = labelInput.value.trim()
+              if (setFieldError(labelInput, labelErr, label === '' ? t('请填写通道名称') : '')) { labelInput.focus(); return }
+              if (mode === 'credentials') {
+                const cid = clientIdInput.value.trim()
+                const secret = clientSecretInput.value.trim()
+                if (setFieldError(clientIdInput, clientIdErr, cid === '' ? t('请填写 Client ID') : '')) { clientIdInput.focus(); return }
+                if (isCreate && setFieldError(clientSecretInput, secretErr, secret === '' ? t('请填写 Client Secret') : '')) { clientSecretInput.focus(); return }
+              }
+              const btn = ev.currentTarget as HTMLButtonElement
+              void busy(btn, async () => {
+                try {
+                  const templateId = cardTemplateInput.value.trim()
+                  if (mode === 'reuse') {
+                    await api('POST', '/admin/api/im-channels', {
+                      provider: 'dingtalk',
+                      label,
+                      reuseIdentity: true,
+                      ...(templateId !== '' ? { credentials: { cardTemplateId: templateId } } : {}),
+                      enabled,
+                    })
+                    toast(t('钉钉 Stream 通道已创建'))
+                  } else {
+                    const clientId = clientIdInput.value.trim()
+                    const clientSecret = clientSecretInput.value.trim()
+                    const credentials: Record<string, string> = { clientId }
+                    if (clientSecret !== '') credentials['clientSecret'] = clientSecret
+                    if (templateId !== '') credentials['cardTemplateId'] = templateId
+                    else if (!isCreate && initialCardTemplateId !== '') credentials['cardTemplateId'] = ''
+                    const payload = {
+                      provider: 'dingtalk',
+                      label,
+                      externalBotId: clientId,
+                      credentials,
+                      enabled,
+                    }
+                    if (isCreate) {
+                      await api('POST', '/admin/api/im-channels', payload)
+                      toast(t('钉钉 Stream 通道已创建'))
+                    } else {
+                      await api('PUT', `/admin/api/im-channels/${encodeURIComponent(existing.id)}`, payload)
+                      toast(t('钉钉 Stream 通道已更新'))
+                    }
+                  }
+                  close(true)
+                  await ctx.refresh()
+                } catch (err) {
+                  toast(errorMessage(err), 'bad')
+                }
+              })
+            },
+          }),
+        ],
+      }),
+    })
+  }
+
+  const openEditAccountDialog = (row: ImChannelAccountRecord): void => {
+    if (row.provider === 'feishu') openFeishuAccountDialog(row)
+    else if (row.provider === 'dingtalk') openDingTalkAccountDialog(row)
+    else openWecomAccountDialog(row)
+  }
+
   const toggleAccount = async (row: ImChannelAccountRecord, next: boolean, sw: HTMLButtonElement): Promise<void> => {
     if (togglingIds.has(row.id)) return
     togglingIds.add(row.id)
@@ -189,17 +750,34 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   const runAccountDoctor = async (row: ImChannelAccountRecord, btn: HTMLButtonElement): Promise<void> => {
     await busy(btn, async () => {
       try {
-        const report = await api<{ status: string; issues?: Array<{ code: string; message: string }> }>(
+        const report = await api<{ status: string; issues?: DoctorIssueItem[] }>(
           'POST',
           `/admin/api/im-channels/${encodeURIComponent(row.id)}/doctor`,
           {},
         )
-        if (report.status === 'ready') {
+        const issues = Array.isArray(report.issues) ? report.issues : []
+        if (report.status === 'ready' && issues.length === 0) {
           toast(t('连接诊断通过'))
-        } else {
-          const detail = (report.issues ?? []).map((i) => i.message || i.code).join('；')
-          toast(detail || t('连接诊断发现异常'), 'bad')
+          return
         }
+        void openDialog({
+          title: tf('连接诊断：{label}', { label: row.label }),
+          build: (close) => ({
+            body: [
+              h('div', { class: 'im-doctor-list' },
+                ...(issues.length > 0
+                  ? issues.map((issue) => h('div', { class: 'im-doctor-item' },
+                    h('div', { class: 'im-doctor-item-head' },
+                      badge(issue.code, report.status === 'error' ? 'bad' : 'warn'),
+                      issue.fixUrl && isSafeExternalUrl(issue.fixUrl)
+                        ? h('a', { class: 'link', href: issue.fixUrl, target: '_blank', rel: 'noopener noreferrer' }, t('前往处理'))
+                        : null),
+                    h('div', { class: 'cell-sub' }, issue.message)))
+                  : [callout('warn', t('连接诊断发现异常'))])),
+            ],
+            actions: [button(t('关闭'), { kind: 'primary', autofocus: true, onclick: () => close() })],
+          }),
+        })
       } catch (err) {
         toast(errorMessage(err), 'bad')
       }
@@ -357,7 +935,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
                             copyButton(cmd)),
                           h('div', { class: 'cell-sub' }, tf('过期时间：{time}', { time: timestamp(res.expiresAt) }))),
                       ],
-                      actions: [button(t('关闭'), { kind: 'primary', onclick: () => closeResult() })],
+                      actions: [button(t('关闭'), { kind: 'primary', autofocus: true, onclick: () => closeResult() })],
                     }),
                   })
                 } catch (err) {
@@ -386,6 +964,10 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     let targetJobId = initialTargetJobId
     let targetDeviceId = initialTargetDeviceId
     let allowPromptOverride = existing?.allowPromptOverride ?? false
+    let loadedGroups: Array<{ chatId: string; name: string }> = []
+    let dialogClosed = false
+    let groupLoadSeq = 0
+    let groupLoadAbort: AbortController | undefined
 
     const chatErr = h('div', { class: 'error', role: 'alert' })
     const userErr = h('div', { class: 'error', role: 'alert' })
@@ -408,11 +990,67 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       value: (existing?.allowedDeptIds ?? []).join(', '),
       placeholder: t('逗号分隔部门 ID'),
     })
+    const groupPickerHost = h('div')
     const userFieldHost = h('div')
     const jobFieldHost = h('div')
     const deviceFieldHost = h('div')
     let activeJobSelect: HTMLSelectElement | null = null
     let activeDeviceSelect: HTMLSelectElement | null = null
+
+    const loadGroupsForSelectedAccount = async (targetAccountId: string, refreshBtn?: HTMLButtonElement): Promise<void> => {
+      groupLoadAbort?.abort()
+      const controller = new AbortController()
+      groupLoadAbort = controller
+      const seq = ++groupLoadSeq
+      const work = async (): Promise<void> => {
+        try {
+          const res = await api<{ groups?: Array<{ chatId: string; name: string }> }>(
+            'GET',
+            `/admin/api/im-channels/${encodeURIComponent(targetAccountId)}/chats`,
+            undefined,
+            { signal: controller.signal },
+          )
+          if (dialogClosed || seq !== groupLoadSeq || accountId !== targetAccountId) return
+          loadedGroups = Array.isArray(res.groups) ? res.groups : []
+          renderGroupPicker()
+          if (loadedGroups.length === 0) toast(t('当前机器人暂未加入任何群聊'))
+        } catch (err) {
+          if (dialogClosed || seq !== groupLoadSeq || accountId !== targetAccountId) return
+          toast(errorMessage(err), 'bad')
+        }
+      }
+      if (refreshBtn !== undefined) await busy(refreshBtn, work)
+      else await work()
+    }
+
+    const renderGroupPicker = (): void => {
+      const chosen = accountById.get(accountId)
+      const supportsListGroups = chosen !== undefined && capabilities[chosen.provider]?.listGroups === true
+      if (!supportsListGroups) {
+        groupPickerHost.replaceChildren()
+        return
+      }
+      const currentChatId = chatInput.value.trim()
+      const options: Array<[string, string]> = loadedGroups.length > 0
+        ? [['', t('请选择机器人所在群')], ...loadedGroups.map((g): [string, string] => [g.chatId, `${g.name} (${g.chatId})`])]
+        : [['', t('点击右侧按钮拉取群列表')]]
+      if (currentChatId !== '' && !options.some(([id]) => id === currentChatId)) {
+        options.splice(1, 0, [currentChatId, currentChatId])
+      }
+      const groupSelect = select(options, currentChatId, (v) => {
+        if (v !== '') {
+          chatInput.value = v
+          setFieldError(chatInput, chatErr, '')
+        }
+      }, t('选择机器人所在群'))
+      const refreshBtn = button(t('刷新群列表'), {
+        kind: 'small',
+        onclick: (ev) => { void loadGroupsForSelectedAccount(accountId, ev.currentTarget as HTMLButtonElement) },
+      })
+      groupPickerHost.replaceChildren(
+        field(t('从机器人所在群选择'), h('div', { class: 'im-chat-picker-row' }, groupSelect, refreshBtn)),
+      )
+    }
 
     const accountOptions: Array<[string, string]> = [
       ['', t('兼容 Webhook 直连（无网关通道）')],
@@ -479,10 +1117,12 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       }
     }
     drawDynamicFields()
+    renderGroupPicker()
 
     const initialAllowedUsersText = (existing?.allowedUserIds ?? []).join(', ')
     const initialAllowedDeptsText = (existing?.allowedDeptIds ?? []).join(', ')
     const providerSelect = select(providerOptions, provider, (v) => { provider = v as 'feishu' | 'dingtalk' | 'wecom' }, t('IM 平台'))
+    providerSelect.disabled = accountId !== ''
     const advancedSection = h('details', { class: 'schedule-advanced', ...(accountId === '' ? { open: '' } : {}) },
       h('summary', { class: 'schedule-advanced-summary' }, t('高级：外部会话 ID 与平台')),
       h('div', { class: 'schedule-advanced-body' },
@@ -505,12 +1145,21 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         body: [
           field(t('接入通道'), select(accountOptions, accountId, (v) => {
             accountId = v
+            groupLoadAbort?.abort()
+            groupLoadSeq += 1
+            loadedGroups = []
             const chosen = accountById.get(v)
             if (chosen !== undefined) {
               provider = chosen.provider
               providerSelect.value = chosen.provider
+              providerSelect.disabled = true
+            } else {
+              providerSelect.disabled = false
+              advancedSection.open = true
             }
+            renderGroupPicker()
           }, t('接入通道'))),
+          groupPickerHost,
           field(t('目标类型'), select(targetKindOptions, targetKind, (v) => {
             targetKind = v as 'service_job' | 'web_workspace' | 'computer_node'
             drawDynamicFields()
@@ -535,7 +1184,11 @@ export async function render(ctx: ConsoleContext): Promise<void> {
               const externalChatId = chatInput.value.trim()
               const allowedUserIds = parseIdList(allowedUsersInput.value)
               const allowedDeptIds = parseIdList(allowedDeptsInput.value)
-              if (setFieldError(chatInput, chatErr, externalChatId === '' ? t('请填写外部会话 ID') : '')) { chatInput.focus(); return }
+              if (setFieldError(chatInput, chatErr, externalChatId === '' ? t('请填写外部会话 ID') : '')) {
+                advancedSection.open = true
+                chatInput.focus()
+                return
+              }
               if (targetKind !== 'service_job' && setFieldError(userSelect, userErr, targetUserId === '' ? t('请选择关联成员') : '')) { userSelect.focus(); return }
               if (targetKind === 'service_job' && setFieldError(activeJobSelect, targetErr, targetJobId === '' ? t('请选择目标定时任务') : '')) { activeJobSelect?.focus(); return }
               if (targetKind === 'computer_node' && setFieldError(activeDeviceSelect, targetErr, targetDeviceId === '' ? t('请选择目标电脑节点') : '')) { activeDeviceSelect?.focus(); return }
@@ -578,6 +1231,9 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           }),
         ],
       }),
+    }).finally(() => {
+      dialogClosed = true
+      groupLoadAbort?.abort()
     })
   }
 
@@ -664,7 +1320,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         cell: (row) => canEdit
           ? h('div', { class: 'row-actions' },
             button(t('连接诊断'), { kind: 'small', onclick: (ev) => { void runAccountDoctor(row, ev.currentTarget as HTMLButtonElement) } }),
-            button(t('编辑'), { kind: 'small', onclick: () => openWecomAccountDialog(row) }),
+            button(t('编辑'), { kind: 'small', onclick: () => openEditAccountDialog(row) }),
             button(t('删除'), { kind: 'small danger-outline', onclick: (ev) => { void deleteAccount(row, ev.currentTarget as HTMLButtonElement) } }))
           : '—',
       },
@@ -674,8 +1330,11 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       emptyState: empty({
         iconName: 'gateway',
         title: t('暂无长连接机器人通道'),
-        text: t('配置企业微信 AI Bot 长连接后，成员可直接在私聊或群聊中派单与审批'),
-        action: canEdit ? button(t('新增企业微信 AI Bot'), { iconName: 'plus', onclick: () => openWecomAccountDialog() }) : null,
+        text: t('配置企业微信、飞书 / Lark 或钉钉长连接后，成员可直接在私聊或群聊中派单与审批'),
+        action: canEdit ? h('div', { class: 'im-channel-actions' },
+          button(t('接入飞书 / Lark'), { iconName: 'plus', onclick: () => openFeishuAccountDialog() }),
+          button(t('接入钉钉'), { iconName: 'plus', onclick: () => openDingTalkAccountDialog() }),
+          button(t('接入企业微信'), { iconName: 'plus', onclick: () => openWecomAccountDialog() })) : null,
       }),
     },
   )
@@ -704,18 +1363,42 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     },
   )
 
+  const hasActiveTenantFeishu = tenantAccounts.some((a) => a.provider === 'feishu' && a.enabled)
+  const hasActiveTenantDingTalk = tenantAccounts.some((a) => a.provider === 'dingtalk' && a.enabled)
   const channelsPanel = panel({
     title: t('渠道接入与状态'),
-    description: t('管理企业微信 AI Bot 长连接通道及成员个人微信扫码接入状态'),
-    actions: canEdit ? [button(t('新增企业微信 AI Bot'), { iconName: 'plus', onclick: () => openWecomAccountDialog() })] : [],
+    description: t('管理飞书 / Lark、钉钉、企业微信 AI Bot 长连接通道及成员个人微信扫码接入状态'),
+    actions: canEdit ? [
+      button(t('接入飞书 / Lark'), { iconName: 'plus', onclick: () => openFeishuAccountDialog() }),
+      button(t('接入钉钉'), { iconName: 'plus', onclick: () => openDingTalkAccountDialog() }),
+      button(t('接入企业微信'), { iconName: 'plus', onclick: () => openWecomAccountDialog() }),
+    ] : [],
     body: [
       !channelsResp.gatewayConfigured
         ? callout('info', t('当前服务端未配置 DSMATRIX_IM_GATEWAY_URL 与 DSMATRIX_IM_GATEWAY_TOKEN，长连接与个人微信扫码能力处于待启用状态。'))
         : null,
       h('div', { class: 'im-channel-summary-row' },
         badge(tf('个人微信额度：{used} / {max}', { used: channelsResp.activePersonalAccounts, max: channelsResp.maxPersonalAccounts }), 'plain'),
-        badge(configured.feishu === true ? t('飞书：Webhook 已配置') : t('飞书：待配置'), configured.feishu === true ? 'ok' : 'plain'),
-        badge(configured.dingtalk === true ? t('钉钉：Webhook 已配置') : t('钉钉：待配置'), configured.dingtalk === true ? 'ok' : 'plain')),
+        badge(
+          hasActiveTenantFeishu
+            ? t('飞书：长连接已接入')
+            : reusable.feishu?.configured === true
+              ? t('飞书：可复用身份源')
+              : configured.feishu === true
+                ? t('飞书：Webhook 已配置')
+                : t('飞书：待配置'),
+          hasActiveTenantFeishu || reusable.feishu?.configured === true || configured.feishu === true ? 'ok' : 'plain',
+        ),
+        badge(
+          hasActiveTenantDingTalk
+            ? t('钉钉：长连接已接入')
+            : reusable.dingtalk?.configured === true
+              ? t('钉钉：可复用身份源')
+              : configured.dingtalk === true
+                ? t('钉钉：Webhook 已配置')
+                : t('钉钉：待配置'),
+          hasActiveTenantDingTalk || reusable.dingtalk?.configured === true || configured.dingtalk === true ? 'ok' : 'plain',
+        )),
       tenantAccountsTable,
       personalAccounts.length > 0 || channelsResp.gatewayConfigured ? h('div', { class: 'im-sub-section' },
         h('div', { class: 'schedule-section-head' }, t('个人微信已接入账号')),

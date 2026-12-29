@@ -167,6 +167,7 @@ export interface ImBindingInput {
 export interface SealedAccountConfig {
   credentials: Record<string, string>
   endpoints?: Record<string, string>
+  reusedIdentity?: boolean
 }
 
 export function hashBindCode(code: string): string {
@@ -258,7 +259,34 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
       }
       if (Object.keys(endpoints).length === 0) endpoints = undefined
     }
-    return { credentials, ...(endpoints !== undefined ? { endpoints } : {}) }
+    return {
+      credentials,
+      ...(endpoints !== undefined ? { endpoints } : {}),
+      ...(rec['reusedIdentity'] === true ? { reusedIdentity: true } : {}),
+    }
+  }
+
+  function extractNonSensitiveMeta(row: ImChannelAccountRow): Pick<ImChannelAccountRecord, 'platform' | 'cardTemplateId' | 'reusedIdentity'> {
+    if (row.revoked_at !== null || row.config_sealed.trim() === '') return {}
+    let cfg: SealedAccountConfig
+    try {
+      cfg = unsealConfig(row.config_sealed)
+    } catch (_badSeal) {
+      // Unreadable sealed config omits optional UI metadata without breaking list views.
+      return {}
+    }
+    const platformRaw = cfg.credentials['platform']?.trim().toLowerCase()
+    const platform = row.provider === 'feishu' && (platformRaw === 'feishu' || platformRaw === 'lark')
+      ? platformRaw
+      : undefined
+    const cardTemplateId = row.provider === 'dingtalk'
+      ? (cfg.credentials['cardTemplateId']?.trim() || null)
+      : undefined
+    return {
+      ...(platform !== undefined ? { platform } : {}),
+      ...(cardTemplateId !== undefined ? { cardTemplateId } : {}),
+      ...(cfg.reusedIdentity === true ? { reusedIdentity: true } : {}),
+    }
   }
 
   async function hydrateAccounts(rows: readonly ImChannelAccountRow[]): Promise<ImChannelAccountRecord[]> {
@@ -284,6 +312,7 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
       label: row.label,
       transportMode: row.transport_mode,
       externalBotId: row.external_bot_id,
+      ...extractNonSensitiveMeta(row),
       enabled: Number(row.enabled) !== 0,
       revision: Number(row.revision),
       poolTag: row.pool_tag,
@@ -350,6 +379,7 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
     externalBotId?: string | null
     credentials: Record<string, string>
     endpoints?: Record<string, string>
+    reusedIdentity?: boolean
     enabled?: boolean
     poolTag?: string
     createdBy?: string | null
@@ -367,6 +397,7 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
     const sealed = sealConfig({
       credentials: input.credentials,
       ...(input.endpoints !== undefined && Object.keys(input.endpoints).length > 0 ? { endpoints: input.endpoints } : {}),
+      ...(input.reusedIdentity === true ? { reusedIdentity: true } : {}),
     })
     try {
       await retryTransaction(db, async (tx) => {
@@ -426,6 +457,7 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
       label?: string
       externalBotId?: string | null
       credentials?: Record<string, string>
+      clearCredentialKeys?: readonly string[]
       endpoints?: Record<string, string>
       enabled?: boolean
       poolTag?: string
@@ -437,11 +469,22 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
       throw new HttpError(404, 'im_account_not_found')
     }
     let nextSealed = existing.config_sealed
-    if (patch.credentials !== undefined || patch.endpoints !== undefined) {
+    if (patch.credentials !== undefined || patch.endpoints !== undefined || (patch.clearCredentialKeys !== undefined && patch.clearCredentialKeys.length > 0)) {
       const current = unsealConfig(existing.config_sealed)
+      const clearSet = new Set(patch.clearCredentialKeys ?? [])
+      const nextCreds: Record<string, string> = {}
+      for (const [k, v] of Object.entries(current.credentials)) {
+        if (!clearSet.has(k)) nextCreds[k] = v
+      }
+      if (patch.credentials !== undefined) {
+        for (const [k, v] of Object.entries(patch.credentials)) {
+          if (!clearSet.has(k)) nextCreds[k] = v
+        }
+      }
       nextSealed = sealConfig({
-        credentials: patch.credentials !== undefined ? { ...current.credentials, ...patch.credentials } : current.credentials,
+        credentials: nextCreds,
         ...(patch.endpoints !== undefined ? { endpoints: patch.endpoints } : current.endpoints !== undefined ? { endpoints: current.endpoints } : {}),
+        ...(current.reusedIdentity === true ? { reusedIdentity: true } : {}),
       })
     }
     const nextEnabled = patch.enabled === undefined ? existing.enabled : (patch.enabled ? 1 : 0)
@@ -664,12 +707,20 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
 
   // ---------- im_user_links (strictly isolated from external_identities) ----------
 
-  async function findUserLink(provider: ImProvider, externalSubject: string): Promise<string | undefined> {
-    const row = await db.get<{ user_id: string }>(
-      'SELECT user_id FROM im_user_links WHERE tenant_id = $1 AND provider = $2 AND external_subject = $3',
+  async function findUserLinkEntry(
+    provider: ImProvider,
+    externalSubject: string,
+  ): Promise<{ userId: string; source: 'bind_code' | 'staff_map' } | undefined> {
+    const row = await db.get<{ user_id: string; source: 'bind_code' | 'staff_map' }>(
+      'SELECT user_id, source FROM im_user_links WHERE tenant_id = $1 AND provider = $2 AND external_subject = $3',
       [tenantId, provider, externalSubject],
     )
-    return row?.user_id
+    if (row === undefined) return undefined
+    return { userId: row.user_id, source: row.source }
+  }
+
+  async function findUserLink(provider: ImProvider, externalSubject: string): Promise<string | undefined> {
+    return (await findUserLinkEntry(provider, externalSubject))?.userId
   }
 
   async function upsertUserLink(
@@ -1489,6 +1540,7 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
     reconcileAccounts,
     applyAccountStatusReports,
     findUserLink,
+    findUserLinkEntry,
     upsertUserLink,
     deleteUserLinksForUser,
     getChatSessionById,
