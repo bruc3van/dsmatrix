@@ -18,6 +18,10 @@ import type { Duplex } from 'node:stream'
 
 const WS_MAGIC = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 export const VNC_TICKET_HEADER = 'x-dsmatrix-vnc-ticket'
+const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000
+const MAX_HANDSHAKE_BUF_BYTES = 64 * 1024
+const MAX_PENDING_CLIENT_BYTES = 1024 * 1024
+const MAX_WS_FRAME_BUF_BYTES = 16 * 1024 * 1024 + 64 * 1024
 
 // Standard DES tables for RFB VNCAuth (16-byte challenge encrypted in two 8-byte ECB blocks).
 const IP = [58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4, 62, 54, 46, 38, 30, 22, 14, 6, 64, 56, 48, 40, 32, 24, 16, 8, 57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19, 11, 3, 61, 53, 45, 37, 29, 21, 13, 5, 63, 55, 47, 39, 31, 23, 15, 7]
@@ -184,6 +188,7 @@ function encodeWsBinaryFrame(payload: Buffer): Buffer {
 
 export interface VncBridgeHandle {
   readonly port: number
+  activeConnectionCount(): number
   close(): Promise<void>
 }
 
@@ -195,13 +200,15 @@ export interface StartVncBridgeOptions {
   readonly expectedWorkspaceId: string
   readonly vncHost?: string
   readonly vncPort?: number
+  readonly handshakeTimeoutMs?: number
   readonly getVncPassword: () => string | undefined
 }
 
 export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions): Promise<VncBridgeHandle> {
   const vncHost = options.vncHost ?? '127.0.0.1'
   const vncPort = options.vncPort ?? 5900
-  const activeSockets = new Set<Duplex>()
+  const handshakeTimeoutMs = Math.max(200, options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS)
+  const activeConnections = new Set<{ client: Duplex; tcp: net.Socket }>()
 
   const server = http.createServer((_req, res) => {
     res.writeHead(426, { 'content-type': 'text/plain' })
@@ -230,14 +237,31 @@ export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions
       + 'Connection: Upgrade\r\n'
       + `Sec-WebSocket-Accept: ${acceptKey}\r\n\r\n`,
     )
-    activeSockets.add(clientSocket)
 
     const tcpSocket = net.connect(vncPort, vncHost)
+    const conn = { client: clientSocket, tcp: tcpSocket }
+    activeConnections.add(conn)
+
+    let closed = false
+    let handshakeTimer: ReturnType<typeof setTimeout> | undefined
     const cleanup = (): void => {
-      activeSockets.delete(clientSocket)
+      if (closed) return
+      closed = true
+      if (handshakeTimer !== undefined) {
+        clearTimeout(handshakeTimer)
+        handshakeTimer = undefined
+      }
+      activeConnections.delete(conn)
       if (!clientSocket.destroyed) clientSocket.destroy()
       if (!tcpSocket.destroyed) tcpSocket.destroy()
     }
+    handshakeTimer = setTimeout(() => {
+      if (rfbStage !== 'passthrough' || clientStage !== 'passthrough') {
+        cleanup()
+      }
+    }, handshakeTimeoutMs)
+    handshakeTimer.unref()
+
     clientSocket.once('close', cleanup)
     clientSocket.once('error', cleanup)
     tcpSocket.once('close', cleanup)
@@ -250,9 +274,51 @@ export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions
     let clientRawBuf = Buffer.alloc(0)
     let wsFrameBuf = head.byteLength > 0 ? Buffer.from(head) : Buffer.alloc(0)
     let pendingClientAfterAuth: Buffer[] = []
+    let pendingClientBytes = 0
+    let tcpPaused = false
+    let clientPaused = false
+
+    const maybeClearHandshakeTimer = (): void => {
+      if (rfbStage === 'passthrough' && clientStage === 'passthrough' && handshakeTimer !== undefined) {
+        clearTimeout(handshakeTimer)
+        handshakeTimer = undefined
+      }
+    }
 
     const sendToClient = (payload: Buffer): void => {
-      if (!clientSocket.destroyed) clientSocket.write(encodeWsBinaryFrame(payload))
+      if (clientSocket.destroyed) return
+      const ok = clientSocket.write(encodeWsBinaryFrame(payload))
+      if (!ok && !tcpPaused && !tcpSocket.destroyed) {
+        tcpPaused = true
+        tcpSocket.pause()
+        clientSocket.once('drain', () => {
+          tcpPaused = false
+          if (!tcpSocket.destroyed) tcpSocket.resume()
+        })
+      }
+    }
+
+    const writeToTcp = (payload: Buffer): void => {
+      if (tcpSocket.destroyed) return
+      const ok = tcpSocket.write(payload)
+      if (!ok && !clientPaused && !clientSocket.destroyed) {
+        clientPaused = true
+        clientSocket.pause()
+        tcpSocket.once('drain', () => {
+          clientPaused = false
+          if (!clientSocket.destroyed) clientSocket.resume()
+        })
+      }
+    }
+
+    const enqueuePendingClient = (payload: Buffer): boolean => {
+      if (pendingClientBytes + payload.byteLength > MAX_PENDING_CLIENT_BYTES) {
+        cleanup()
+        return false
+      }
+      pendingClientBytes += payload.byteLength
+      pendingClientAfterAuth.push(payload)
+      return true
     }
 
     const flushTcpRfb = (): void => {
@@ -262,7 +328,7 @@ export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions
           const ver = tcpBuf.subarray(0, 12)
           tcpBuf = tcpBuf.subarray(12)
           sendToClient(ver)
-          tcpSocket.write('RFB 003.008\n')
+          writeToTcp(Buffer.from('RFB 003.008\n', 'latin1'))
           rfbStage = 'srv-sec-types'
         } else if (rfbStage === 'srv-sec-types') {
           if (tcpBuf.byteLength < 1) return
@@ -275,10 +341,10 @@ export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions
           const types = tcpBuf.subarray(1, 1 + count)
           tcpBuf = tcpBuf.subarray(1 + count)
           if (types.includes(2)) {
-            tcpSocket.write(Buffer.from([2]))
+            writeToTcp(Buffer.from([2]))
             rfbStage = 'srv-challenge'
           } else if (types.includes(1)) {
-            tcpSocket.write(Buffer.from([1]))
+            writeToTcp(Buffer.from([1]))
             rfbStage = 'srv-sec-result'
           } else {
             cleanup()
@@ -288,7 +354,7 @@ export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions
           if (tcpBuf.byteLength < 16) return
           const challenge = tcpBuf.subarray(0, 16)
           tcpBuf = tcpBuf.subarray(16)
-          tcpSocket.write(encryptVncAuthChallenge(challenge, password))
+          writeToTcp(encryptVncAuthChallenge(challenge, password))
           rfbStage = 'srv-sec-result'
         } else if (rfbStage === 'srv-sec-result') {
           if (tcpBuf.byteLength < 4) return
@@ -299,6 +365,7 @@ export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions
             return
           }
           rfbStage = 'passthrough'
+          maybeClearHandshakeTimer()
           // Advertise SecurityType=1 (None) to authenticated browser RFB client.
           sendToClient(Buffer.from([1, 1]))
           if (tcpBuf.byteLength > 0) {
@@ -306,16 +373,22 @@ export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions
             tcpBuf = Buffer.alloc(0)
           }
           if (clientStage === 'passthrough' && pendingClientAfterAuth.length > 0) {
-            for (const item of pendingClientAfterAuth) tcpSocket.write(item)
+            for (const item of pendingClientAfterAuth) writeToTcp(item)
             pendingClientAfterAuth = []
+            pendingClientBytes = 0
           }
         }
       }
     }
 
     tcpSocket.on('data', (chunk: Buffer) => {
+      if (closed) return
       if (rfbStage === 'passthrough') {
         sendToClient(chunk)
+        return
+      }
+      if (tcpBuf.byteLength + chunk.byteLength > MAX_HANDSHAKE_BUF_BYTES) {
+        cleanup()
         return
       }
       tcpBuf = Buffer.concat([tcpBuf, chunk])
@@ -323,9 +396,14 @@ export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions
     })
 
     const handleClientRfbPayload = (payload: Buffer): void => {
+      if (closed) return
       if (clientStage === 'passthrough') {
-        if (rfbStage === 'passthrough') tcpSocket.write(payload)
-        else pendingClientAfterAuth.push(payload)
+        if (rfbStage === 'passthrough') writeToTcp(payload)
+        else enqueuePendingClient(payload)
+        return
+      }
+      if (clientRawBuf.byteLength + payload.byteLength > MAX_HANDSHAKE_BUF_BYTES) {
+        cleanup()
         return
       }
       clientRawBuf = Buffer.concat([clientRawBuf, payload])
@@ -345,9 +423,10 @@ export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions
           // Reply SecurityResult OK (0) to client; next byte is ClientInit which goes straight to x11vnc.
           sendToClient(Buffer.alloc(4, 0))
           clientStage = 'passthrough'
+          maybeClearHandshakeTimer()
           if (clientRawBuf.byteLength > 0) {
-            if (rfbStage === 'passthrough') tcpSocket.write(clientRawBuf)
-            else pendingClientAfterAuth.push(clientRawBuf)
+            if (rfbStage === 'passthrough') writeToTcp(clientRawBuf)
+            else enqueuePendingClient(clientRawBuf)
             clientRawBuf = Buffer.alloc(0)
           }
         }
@@ -355,7 +434,7 @@ export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions
     }
 
     const processWsFrames = (): void => {
-      while (wsFrameBuf.byteLength >= 2) {
+      while (!closed && wsFrameBuf.byteLength >= 2) {
         const b0 = wsFrameBuf[0] ?? 0
         const b1 = wsFrameBuf[1] ?? 0
         const opcode = b0 & 0x0f
@@ -405,9 +484,18 @@ export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions
     }
 
     clientSocket.on('data', (chunk: Buffer) => {
+      if (closed) return
+      if (wsFrameBuf.byteLength + chunk.byteLength > MAX_WS_FRAME_BUF_BYTES) {
+        cleanup()
+        return
+      }
       wsFrameBuf = Buffer.concat([wsFrameBuf, chunk])
       processWsFrames()
     })
+    if (wsFrameBuf.byteLength > MAX_WS_FRAME_BUF_BYTES) {
+      cleanup()
+      return
+    }
     if (wsFrameBuf.byteLength > 0) processWsFrames()
   })
 
@@ -425,11 +513,15 @@ export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions
 
   return {
     port: boundPort,
+    activeConnectionCount() {
+      return activeConnections.size
+    },
     async close(): Promise<void> {
-      for (const s of [...activeSockets]) {
-        if (!s.destroyed) s.destroy()
+      for (const conn of [...activeConnections]) {
+        if (!conn.client.destroyed) conn.client.destroy()
+        if (!conn.tcp.destroyed) conn.tcp.destroy()
       }
-      activeSockets.clear()
+      activeConnections.clear()
       await new Promise<void>((resolveClose) => {
         server.close(() => resolveClose())
         server.closeIdleConnections?.()

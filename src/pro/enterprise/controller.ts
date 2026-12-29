@@ -2926,7 +2926,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     )
   }
 
-  async function listSchedules(): Promise<{ schedules: unknown[] }> {
+  async function listSchedules(): Promise<{ schedules: unknown[]; ownedServiceJobs: unknown[] }> {
     return runAuthenticatedSessionCall(
       zh('登录企业账号后才能查看个人定时任务', 'Sign in to your organisation to view personal schedules'),
       current => current.listSchedules(),
@@ -2947,7 +2947,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     )
   }
 
-  async function listRuns(status?: string): Promise<{ runs: unknown[] }> {
+  async function listRuns(status?: string): Promise<{ runs: unknown[]; ownedServiceRuns: unknown[] }> {
     return runAuthenticatedSessionCall(
       zh('登录企业账号后才能查看任务记录', 'Sign in to your organisation to view task runs'),
       current => current.listRuns(status),

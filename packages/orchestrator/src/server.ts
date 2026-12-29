@@ -121,7 +121,19 @@ export function createOrchestratorServer(
     waiters: number
   }
   const inFlightEnsure = new Map<string, InFlightEnsureEntry>()
+  const workspaceOps = new Map<string, Promise<unknown>>()
   const reservedWorkspaces = new Set<string>()
+  let closing = false
+  const enqueueWorkspaceOp = <T>(workspaceId: string, work: () => Promise<T>): Promise<T> => {
+    const prev = workspaceOps.get(workspaceId) ?? Promise.resolve()
+    const next = prev.catch(() => undefined).then(work)
+    const tracked = next.then(() => undefined, () => undefined)
+    workspaceOps.set(workspaceId, tracked)
+    void tracked.finally(() => {
+      if (workspaceOps.get(workspaceId) === tracked) workspaceOps.delete(workspaceId)
+    })
+    return next
+  }
   const buildEnsureSpecKey = (req: EnsureWorkspaceRequest): string => JSON.stringify({
     image: req.image,
     cpus: req.cpus,
@@ -246,6 +258,11 @@ export function createOrchestratorServer(
 
   const server = http.createServer((req, res) => {
     void (async () => {
+      if (closing) {
+        req.resume()
+        sendJson(res, 503, { error: 'service_closing' }, true)
+        return
+      }
       const method = (req.method ?? 'GET').toUpperCase()
       const url = new URL(req.url ?? '/', 'http://localhost')
 
@@ -271,6 +288,45 @@ export function createOrchestratorServer(
         return
       }
 
+      if (method === 'GET' && url.pathname === '/v1/volumes') {
+        const volumes = driver.listVolumes !== undefined ? await driver.listVolumes() : []
+        sendJson(res, 200, { volumes })
+        return
+      }
+
+      const deleteVolumeMatch = /^\/v1\/volumes\/([^/]+)$/u.exec(url.pathname)
+      if (method === 'DELETE' && deleteVolumeMatch !== null) {
+        const volumeRef = safeDecodeSegment(deleteVolumeMatch[1] ?? '')
+        if (!VOLUME_REF_RE.test(volumeRef)) {
+          sendJson(res, 400, { error: 'invalid_volume_ref' })
+          return
+        }
+        const expectedWsId = url.searchParams.get('workspaceId') ?? undefined
+        if (expectedWsId !== undefined && !WORKSPACE_ID_RE.test(expectedWsId)) {
+          sendJson(res, 400, { error: 'invalid_workspace_id' })
+          return
+        }
+        const rawTenantId = url.searchParams.get('tenantId')
+        const expectedTenantId = rawTenantId !== null ? rawTenantId.trim() : undefined
+        if (expectedTenantId !== undefined && (expectedTenantId === '' || expectedTenantId.length > 128)) {
+          sendJson(res, 400, { error: 'invalid_tenant_id' })
+          return
+        }
+        if (driver.removeVolume === undefined) {
+          sendJson(res, 501, { error: 'not_supported' })
+          return
+        }
+        if (expectedWsId !== undefined) {
+          await enqueueWorkspaceOp(expectedWsId, async () => {
+            await driver.removeVolume?.(volumeRef, expectedWsId, expectedTenantId)
+          })
+        } else {
+          await driver.removeVolume(volumeRef, undefined, expectedTenantId)
+        }
+        sendJson(res, 200, { ok: true })
+        return
+      }
+
       const ensureMatch = /^\/v1\/workspaces\/([^/]+)\/ensure$/u.exec(url.pathname)
       if (method === 'POST' && ensureMatch !== null) {
         const workspaceId = safeDecodeSegment(ensureMatch[1] ?? '')
@@ -278,45 +334,72 @@ export function createOrchestratorServer(
         const validated = validateEnsurePayload(workspaceId, body)
         const specKey = buildEnsureSpecKey(validated)
 
-        // Wait if an in-flight ensure for a DIFFERENT spec is currently running so spec changes apply in order.
+        // Wait if an in-flight ensure for a DIFFERENT spec or an already-aborted ensure or a stop/remove op is running.
         while (true) {
+          if (closing) {
+            if (!res.headersSent && !res.destroyed) {
+              sendJson(res, 503, { error: 'service_closing' }, true)
+            }
+            return
+          }
+          if (res.destroyed || res.closed) return
           const existing = inFlightEnsure.get(workspaceId)
-          if (existing === undefined || existing.specKey === specKey) break
-          if (res.destroyed) return
-          await existing.promise.catch(() => undefined)
+          if (existing !== undefined) {
+            if (existing.specKey === specKey && !existing.abortController.signal.aborted) break
+            await existing.promise.catch(() => undefined)
+            continue
+          }
+          const pendingOp = workspaceOps.get(workspaceId)
+          if (pendingOp === undefined) break
+          await pendingOp.catch(() => undefined)
         }
 
+        if (closing) {
+          if (!res.headersSent && !res.destroyed) {
+            sendJson(res, 503, { error: 'service_closing' }, true)
+          }
+          return
+        }
+        if (res.destroyed || res.closed) return
+
         let entry = inFlightEnsure.get(workspaceId)
-        if (entry === undefined || entry.specKey !== specKey) {
+        if (entry === undefined || entry.specKey !== specKey || entry.abortController.signal.aborted) {
           const abortController = new AbortController()
           const createdEntry: InFlightEnsureEntry = {
             specKey,
             abortController,
             waiters: 0,
-            promise: (async () => {
-              await serializeAdmission(async () => {
-                const current = await driver.status(workspaceId)
-                if (current === null || current.status !== 'running') {
-                  const all = await driver.list()
-                  const activeSet = new Set<string>()
-                  for (const item of all) {
-                    if (item.status === 'running' && item.workspaceId !== workspaceId) activeSet.add(item.workspaceId)
+            promise: enqueueWorkspaceOp(workspaceId, async () => {
+              try {
+                await serializeAdmission(async () => {
+                  if (abortController.signal.aborted) {
+                    throw new Error('workspace_ensure_aborted')
                   }
-                  for (const reservedId of reservedWorkspaces) {
-                    if (reservedId !== workspaceId) activeSet.add(reservedId)
+                  const current = await driver.status(workspaceId)
+                  if (current === null || (current.status !== 'running' && current.status !== 'starting')) {
+                    const all = await driver.list()
+                    const activeSet = new Set<string>()
+                    for (const item of all) {
+                      if ((item.status === 'running' || item.status === 'starting') && item.workspaceId !== workspaceId) {
+                        activeSet.add(item.workspaceId)
+                      }
+                    }
+                    for (const reservedId of reservedWorkspaces) {
+                      if (reservedId !== workspaceId) activeSet.add(reservedId)
+                    }
+                    if (activeSet.size >= config.maxActiveContainers) {
+                      throw Object.assign(new Error('workspace_capacity_exceeded'), { status: 503 })
+                    }
                   }
-                  if (activeSet.size >= config.maxActiveContainers) {
-                    throw Object.assign(new Error('workspace_capacity_exceeded'), { status: 503 })
-                  }
-                }
-                // Always reserve the workspace slot even for in-place replacement of a running container,
-                // preventing another wake from stealing the slot during stop-old / start-new gap.
-                reservedWorkspaces.add(workspaceId)
-              })
-              return driver.ensure(validated, abortController.signal)
-            })().finally(() => {
-              reservedWorkspaces.delete(workspaceId)
-              if (inFlightEnsure.get(workspaceId) === createdEntry) inFlightEnsure.delete(workspaceId)
+                  // Always reserve the workspace slot even for in-place replacement of a running container,
+                  // preventing another wake from stealing the slot during stop-old / start-new gap.
+                  reservedWorkspaces.add(workspaceId)
+                })
+                return await driver.ensure(validated, abortController.signal)
+              } finally {
+                reservedWorkspaces.delete(workspaceId)
+                if (inFlightEnsure.get(workspaceId) === createdEntry) inFlightEnsure.delete(workspaceId)
+              }
             }),
           }
           inFlightEnsure.set(workspaceId, createdEntry)
@@ -333,6 +416,10 @@ export function createOrchestratorServer(
           if (clientClosedEarly && activeEntry.waiters === 0) {
             activeEntry.abortController.abort()
           }
+        }
+        if (res.destroyed || res.closed) {
+          releaseWaiter(true)
+          return
         }
         const onResClose = (): void => {
           if (!res.writableEnded) releaseWaiter(true)
@@ -360,7 +447,8 @@ export function createOrchestratorServer(
           sendJson(res, 400, { error: 'invalid_workspace_id' })
           return
         }
-        const stopped = await driver.stop(workspaceId)
+        inFlightEnsure.get(workspaceId)?.abortController.abort()
+        const stopped = await enqueueWorkspaceOp(workspaceId, () => driver.stop(workspaceId))
         sendJson(res, 200, stopped)
         return
       }
@@ -390,7 +478,8 @@ export function createOrchestratorServer(
         }
         const removeVolume = url.searchParams.get('removeVolume') === '1'
         const volumeRef = url.searchParams.get('volumeRef') ?? undefined
-        await driver.remove(workspaceId, { removeVolume, ...(volumeRef !== undefined ? { volumeRef } : {}) })
+        inFlightEnsure.get(workspaceId)?.abortController.abort()
+        await enqueueWorkspaceOp(workspaceId, () => driver.remove(workspaceId, { removeVolume, ...(volumeRef !== undefined ? { volumeRef } : {}) }))
         sendJson(res, 200, { ok: true })
         return
       }
@@ -425,10 +514,50 @@ export function createOrchestratorServer(
       })
     }),
     close: async () => {
-      await new Promise<void>((resolveClose) => {
-        server.close(() => resolveClose())
+      closing = true
+      const serverClosed = server.listening
+        ? new Promise<void>((resolveClose) => {
+            server.close(() => resolveClose())
+            server.closeIdleConnections?.()
+          })
+        : Promise.resolve()
+      for (const entry of inFlightEnsure.values()) {
+        entry.abortController.abort()
+      }
+      let drainTimedOut = false
+      if (workspaceOps.size > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const drained = await Promise.race([
+          Promise.allSettled([...workspaceOps.values()]).then(() => true),
+          new Promise<boolean>((resolveWait) => {
+            timer = setTimeout(() => resolveWait(false), 5_000)
+            timer.unref()
+          }),
+        ])
+        if (timer !== undefined) clearTimeout(timer)
+        drainTimedOut = !drained
+      }
+      if (drainTimedOut || workspaceOps.size > 0) {
+        server.closeAllConnections?.()
+      } else {
         server.closeIdleConnections?.()
-      })
+      }
+      let forceCloseTimer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          serverClosed,
+          new Promise<void>((resolveGrace) => {
+            forceCloseTimer = setTimeout(() => {
+              server.closeAllConnections?.()
+              resolveGrace()
+            }, 500)
+            forceCloseTimer.unref()
+          }),
+        ])
+        await serverClosed
+      } finally {
+        if (forceCloseTimer !== undefined) clearTimeout(forceCloseTimer)
+      }
     },
   }
 }

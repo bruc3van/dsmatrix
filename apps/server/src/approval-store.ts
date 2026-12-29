@@ -57,6 +57,7 @@ export interface ApprovalActor {
   readonly isAuditor?: boolean
   readonly canManageSystem?: boolean
   readonly canManageSecurity?: boolean
+  readonly ownedServiceAccountIds?: readonly string[]
 }
 
 export interface ApprovalStoreOptions {
@@ -457,6 +458,7 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
     status?: ApprovalRequestStatus
     userId?: string
     approverUserId?: string
+    ownedServiceAccountIds?: readonly string[]
     includeUnassignedForAdmin?: boolean
     adminScopeForUserId?: string
     runId?: string
@@ -488,8 +490,20 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
       const pIdx = String(params.length)
       clauses.push(`(u_subj.account_kind = 'service' OR ar.approver_user_id IS NULL OR ar.user_id = $${pIdx} OR ar.approver_user_id = $${pIdx})`)
     } else if (filter.userId !== undefined && filter.approverUserId !== undefined) {
+      const orParts: string[] = []
       params.push(filter.userId, filter.approverUserId)
-      clauses.push(`(ar.user_id = $${String(params.length - 1)} OR ar.approver_user_id = $${String(params.length)})`)
+      orParts.push(`ar.user_id = $${String(params.length - 1)}`, `ar.approver_user_id = $${String(params.length)}`)
+      const ownedSvcIds = (filter.ownedServiceAccountIds ?? []).filter((id) => id.trim() !== '')
+      if (ownedSvcIds.length > 0) {
+        const placeholders = ownedSvcIds.map((svcId) => {
+          params.push(svcId)
+          return '$' + String(params.length)
+        })
+        params.push(filter.approverUserId)
+        const approverIdx = String(params.length)
+        orParts.push(`(ar.user_id IN (${placeholders.join(', ')}) AND (ar.approver_user_id IS NULL OR ar.approver_user_id = $${approverIdx}))`)
+      }
+      clauses.push(`(${orParts.join(' OR ')})`)
     } else if (filter.userId !== undefined) {
       params.push(filter.userId)
       clauses.push(`ar.user_id = $${String(params.length)}`)
@@ -536,15 +550,27 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
     return subjectAccountKind === 'service' || row.approver_user_id === null
   }
 
+  function isOwnedServiceAccountForActor(
+    row: Pick<ApprovalRequestRow, 'user_id' | 'approver_user_id'>,
+    subjectAccountKind: 'human' | 'service',
+    actor: ApprovalActor,
+  ): boolean {
+    if (subjectAccountKind !== 'service') return false
+    if (actor.ownedServiceAccountIds === undefined || !actor.ownedServiceAccountIds.includes(row.user_id)) return false
+    return row.approver_user_id === null || row.approver_user_id === actor.userId
+  }
+
   function canViewApprovalScreenshot(
     row: Pick<ApprovalRequestRow, 'user_id' | 'approver_user_id'>,
     subjectAccountKind: 'human' | 'service',
     actor: ApprovalActor,
   ): boolean {
+    const isPureSecAdmin = actor.isAdmin === true && actor.canManageSecurity === true && actor.canManageSystem !== true
+    if (isPureSecAdmin && (subjectAccountKind === 'service' || actor.userId !== row.user_id)) return false
     if (actor.userId === row.user_id) return true
     if (row.approver_user_id !== null && actor.userId === row.approver_user_id) return true
-    if (actor.isAdmin === true && actor.canManageSecurity === true && actor.canManageSystem !== true) return false
     if (subjectAccountKind === 'human') return false
+    if (isOwnedServiceAccountForActor(row, subjectAccountKind, actor)) return true
     return actor.isAdmin === true
   }
 
@@ -555,6 +581,10 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
     action?: DecideApprovalRequestInput['action'],
   ): boolean {
     if (actor.isAuditor === true) return false
+    const isPureSecAdmin = actor.isAdmin === true && actor.canManageSecurity === true && actor.canManageSystem !== true
+    if (isPureSecAdmin && subjectAccountKind === 'service') {
+      return row.kind === 'tool_approval'
+    }
     if (row.approver_user_id !== null && actor.userId === row.approver_user_id) return true
     if (actor.userId === row.user_id) {
       // Prevent subject from self-approving a tool_approval explicitly delegated to another approver.
@@ -568,6 +598,7 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
       if (row.approver_user_id !== null) return false
       return actor.canManageSystem === true && (action === undefined || action === 'cancel' || action === 'deny')
     }
+    if (isOwnedServiceAccountForActor(row, subjectAccountKind, actor)) return true
     if (actor.canManageSystem === true) return true
     if (actor.canManageSecurity === true && row.kind === 'tool_approval') return true
     return false
@@ -583,9 +614,12 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
     if (actor.isAuditor === true) return false
     if (row.kind !== 'desktop_takeover') return false
     if (row.status !== 'pending' || Number(row.expires_at) <= now) return false
+    const isPureSecAdmin = actor.isAdmin === true && actor.canManageSecurity === true && actor.canManageSystem !== true
+    if (isPureSecAdmin) return false
     if (actor.userId === row.user_id) return true
     if (runTriggeredBy !== undefined && runTriggeredBy !== null && actor.userId === runTriggeredBy) return true
     if (row.approver_user_id !== null && actor.userId === row.approver_user_id) return true
+    if (isOwnedServiceAccountForActor(row, subjectAccountKind, actor)) return true
     if (subjectAccountKind === 'service' && row.approver_user_id === null && actor.canManageSystem === true) return true
     return false
   }

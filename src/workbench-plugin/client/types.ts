@@ -199,12 +199,37 @@ export interface PersonalScheduleItem {
   next_run_at?: number | string | null
 }
 
+export interface OwnedServiceJobItem {
+  id: string
+  name: string
+  serviceAccountId: string
+  serviceAccountName: string
+  scheduleKind: string
+  scheduleExpr: string
+  timeZone: string
+  enabled: boolean
+  nextRunAt: string | null
+  lastRunStatus: string | null
+}
+
+export interface RunQueueDiagnosticView {
+  code: string
+  matchedOnlineRunners: number
+  totalOnlineRunners: number
+  totalRegisteredRunners: number
+  missingLabels?: string[]
+}
+
 export interface MemberRunItem {
   id: string
   status: string
   triggerKind?: string
   trigger_kind?: string
   prompt: string
+  serviceAccountId?: string
+  serviceAccountName?: string
+  jobName?: string | null
+  queueDiagnostic?: RunQueueDiagnosticView | null
   targetDeviceId?: string | null
   target_device_id?: string | null
   deviceId?: string | null
@@ -231,6 +256,8 @@ export interface ApprovalItem {
   id: string
   runId: string | null
   userId: string
+  userName?: string | null
+  subjectAccountKind?: 'human' | 'service'
   approverUserId: string | null
   deviceId: string | null
   runnerId: string | null
@@ -282,8 +309,8 @@ export interface RemoteWorkbenchApi {
   enterpriseAction(action: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; cancelled?: boolean; error?: string }>>
   getSecurityState(signal?: AbortSignal): Promise<RemoteWorkbenchResult<SecurityGuardStateView>>
   listComputerNodes?(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; nodes?: ComputerNodeItem[]; error?: string }>>
-  listSchedules?(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; schedules?: PersonalScheduleItem[]; error?: string }>>
-  listRuns?(status?: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; runs?: MemberRunItem[]; error?: string }>>
+  listSchedules?(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; schedules?: PersonalScheduleItem[]; ownedServiceJobs?: OwnedServiceJobItem[]; error?: string }>>
+  listRuns?(status?: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; runs?: MemberRunItem[]; ownedServiceRuns?: MemberRunItem[]; error?: string }>>
   getRunDetail?(runId: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; detail?: unknown; error?: string }>>
   createRun?(payload: { targetDeviceId?: string; targetCloudWorkspace?: boolean; prompt: string; dshSessionId?: string; timeoutSeconds?: number }, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; run?: MemberRunItem; error?: string }>>
   cancelRun?(runId: string, reason?: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; result?: unknown; error?: string }>>
@@ -681,10 +708,10 @@ export interface DesktopBridge {
     submitEnterpriseSkill?(payload: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }): Promise<{ ok: boolean; submissions?: CompanySkillSubmissionItem[]; error?: string }>
     withdrawEnterpriseSkillSubmission?(id: string): Promise<{ ok: boolean; submissions?: CompanySkillSubmissionItem[]; error?: string }>
     enterpriseComputerNodes?(): Promise<{ ok: boolean; nodes?: ComputerNodeItem[]; error?: string }>
-    enterpriseSchedules?(): Promise<{ ok: boolean; schedules?: PersonalScheduleItem[]; error?: string }>
+    enterpriseSchedules?(): Promise<{ ok: boolean; schedules?: PersonalScheduleItem[]; ownedServiceJobs?: OwnedServiceJobItem[]; error?: string }>
     setEnterpriseNodeMode?(payload: { computerNodeMode?: boolean; allowRemoteDispatch?: boolean; emergencyStopShortcut?: string }): Promise<{ ok: boolean; computerNodeMode?: boolean; allowRemoteDispatch?: boolean; emergencyStopShortcut?: string; restartRequired?: boolean; error?: string }>
     enterpriseWorkspace?(): Promise<{ ok: boolean; workspace?: MemberWorkspaceSummaryView | null; error?: string }>
-    enterpriseRuns?(status?: string): Promise<{ ok: boolean; runs?: MemberRunItem[]; error?: string }>
+    enterpriseRuns?(status?: string): Promise<{ ok: boolean; runs?: MemberRunItem[]; ownedServiceRuns?: MemberRunItem[]; error?: string }>
     enterpriseRunDetail?(runId: string): Promise<{ ok: boolean; detail?: unknown; error?: string }>
     createEnterpriseRun?(payload: { targetDeviceId?: string; targetCloudWorkspace?: boolean; prompt: string; dshSessionId?: string; timeoutSeconds?: number }): Promise<{ ok: boolean; run?: MemberRunItem; error?: string }>
     cancelEnterpriseRun?(runId: string, reason?: string): Promise<{ ok: boolean; result?: unknown; error?: string }>

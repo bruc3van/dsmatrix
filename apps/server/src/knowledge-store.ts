@@ -165,6 +165,7 @@ export interface KbPermissionRow {
   created_at: number
   path_prefix: string
   path_prefix_lower: string
+  target_account_kind?: 'human' | 'service' | null
 }
 
 export interface KbDocumentRow {
@@ -2206,7 +2207,11 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
 
   async function listPermissions(spaceId: string): Promise<KbPermissionRow[]> {
     return db.all<KbPermissionRow>(
-      'SELECT * FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2 ORDER BY target_type ASC, target_id ASC',
+      `SELECT p.*, u.account_kind AS target_account_kind
+       FROM kb_permissions p
+       LEFT JOIN users u ON u.tenant_id = p.tenant_id AND u.id = p.target_id AND p.target_type = 'user'
+       WHERE p.tenant_id = $1 AND p.space_id = $2
+       ORDER BY p.target_type ASC, p.target_id ASC`,
       [tenantId, spaceId],
     )
   }
@@ -3089,6 +3094,47 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       permission: canManage ? 'manage' : maintainPrefixes.length > 0 ? 'maintain' : readPrefixes.length > 0 ? 'read' : undefined,
       sources,
     }
+  }
+
+  async function listEffectiveSpacePermissions(person: User): Promise<Array<{ id: string; name: string; permission: KbAccessPermission }>> {
+    const isServiceAccount = person.account_kind === 'service'
+    const [spaces, perms, profileRefs, chain] = await Promise.all([
+      db.all<KbSpaceRow>('SELECT * FROM kb_spaces WHERE tenant_id = $1 AND archived_at IS NULL ORDER BY name ASC, id ASC', [tenantId]),
+      isServiceAccount
+        ? db.all<Pick<KbPermissionRow, 'space_id' | 'target_type' | 'target_id' | 'permission'>>(
+            "SELECT space_id, target_type, target_id, permission FROM kb_permissions WHERE tenant_id = $1 AND target_type = 'user' AND target_id = $2",
+            [tenantId, person.id],
+          )
+        : db.all<Pick<KbPermissionRow, 'space_id' | 'target_type' | 'target_id' | 'permission'>>(
+            'SELECT space_id, target_type, target_id, permission FROM kb_permissions WHERE tenant_id = $1',
+            [tenantId],
+          ),
+      profileKnowledgeForUser(person),
+      isServiceAccount ? Promise.resolve([] as string[]) : store.departmentChain(person.department_id),
+    ])
+    const deptSet = new Set(chain)
+    const bestPermBySpace = new Map<string, KbAccessPermission>()
+    const upgrade = (spaceId: string, perm: KbAccessPermission): void => {
+      const cur = bestPermBySpace.get(spaceId)
+      if (cur === undefined || permRank(perm) > permRank(cur)) bestPermBySpace.set(spaceId, perm)
+    }
+    for (const rule of perms) {
+      const hit = (!isServiceAccount && rule.target_type === 'tenant' && rule.target_id === tenantId)
+        || (!isServiceAccount && rule.target_type === 'department' && deptSet.has(rule.target_id))
+        || (rule.target_type === 'user' && rule.target_id === person.id)
+      if (hit) upgrade(rule.space_id, rule.permission)
+    }
+    const out: Array<{ id: string; name: string; permission: KbAccessPermission }> = []
+    for (const space of spaces) {
+      if (rowSpaceType(space) !== 'project' && (profileRefs.get(space.id)?.length ?? 0) > 0) {
+        upgrade(space.id, 'read')
+      }
+      const perm = bestPermBySpace.get(space.id)
+      if (perm !== undefined) {
+        out.push({ id: space.id, name: space.name, permission: perm })
+      }
+    }
+    return out
   }
 
   async function setSubscription(person: User, spaceId: string, subscribed: boolean): Promise<KnowledgeSpaceSummary> {
@@ -4799,6 +4845,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     assertSpaceWritable,
     resolveUserSpaces,
     effectiveAccess,
+    listEffectiveSpacePermissions,
     managedSpaceIds,
     managedActiveProjectSpaceIds,
     countActiveSpacesCreatedBy,

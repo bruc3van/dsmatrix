@@ -106,6 +106,8 @@ export interface RetentionConfig {
   backfillKnowledgeSearch?: () => Promise<void>
   /** Optional automation run / event / orphan artifact blob retention hook. */
   runAutomationRetention?: (now: number) => Promise<void>
+  /** Optional workspace retention hook (offboarded workspace & orphan volume/PVC purge). */
+  runWorkspaceRetention?: (now: number) => Promise<void>
 }
 
 export interface RetentionResult {
@@ -165,6 +167,9 @@ export async function runRetention(db: Db, tenantId: string, config: RetentionCo
   }
   if (config.runAutomationRetention !== undefined) {
     await config.runAutomationRetention(now)
+  }
+  if (config.runWorkspaceRetention !== undefined) {
+    await config.runWorkspaceRetention(now)
   }
   return { signIn, requests, audit, deviceProofs, staleTempFiles }
 }

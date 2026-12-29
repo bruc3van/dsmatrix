@@ -13,6 +13,7 @@ import type {
   DepartmentRecord,
   ModelCatalogData,
   ProfileRecord,
+  ServiceAccountRecord,
 } from './types.ts'
 
 const PAGE = 100
@@ -74,8 +75,9 @@ interface AuditFilters {
 
 export async function render(ctx: AuditPageContext): Promise<void> {
   const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
-  const [users, departments, profiles, bindings, catalog, market, skills, mcps, kbSpaces] = await Promise.all([
+  const [users, serviceAccounts, departments, profiles, bindings, catalog, market, skills, mcps, kbSpaces] = await Promise.all([
     api<ConsoleUserRecord[]>('GET', '/admin/api/users', undefined, reqOpts),
+    api<ServiceAccountRecord[]>('GET', '/admin/api/service-accounts', undefined, reqOpts).catch((): ServiceAccountRecord[] => []),
     api<DepartmentRecord[]>('GET', '/admin/api/departments', undefined, reqOpts).catch((): DepartmentRecord[] => []),
     api<ProfileRecord[]>('GET', '/admin/api/profiles', undefined, reqOpts).catch((): ProfileRecord[] => []),
     api<BindingRecord[]>('GET', '/admin/api/bindings', undefined, reqOpts).catch((): BindingRecord[] => []),
@@ -86,8 +88,12 @@ export async function render(ctx: AuditPageContext): Promise<void> {
     api<KbSpaceSummaryRecord[]>('GET', '/admin/api/kb/spaces', undefined, reqOpts).catch((): KbSpaceSummaryRecord[] => []),
   ])
   const names = new Map(users.map((user) => [user.id, user.name]))
+  const targetUserNames = new Map(names)
+  for (const sa of serviceAccounts) {
+    if (!targetUserNames.has(sa.id)) targetUserNames.set(sa.id, tf('{name}（服务账号）', { name: sa.name }))
+  }
   const lookup: EventTargetLookup = {
-    users: names,
+    users: targetUserNames,
     departments: new Map(departments.map((dep) => [dep.id, dep.name])),
     profiles: new Map(profiles.map((profile) => [profile.id, profile.name])),
     bindingProfile: new Map(bindings.map((binding) => [binding.id, binding.profile_id])),
@@ -101,7 +107,30 @@ export async function render(ctx: AuditPageContext): Promise<void> {
       return label ? [[source.id, label]] : []
     })),
   }
-  const filters: AuditFilters = { action: '', actor: '', source: '', q: '', days: '30', from: '', to: '', preset: 'all' }
+  const queryParams = typeof ctx.query === 'string'
+    ? new URLSearchParams(ctx.query)
+    : (ctx.query ?? new URLSearchParams())
+  const initPresetRaw = queryParams.get('preset') ?? ''
+  const initPreset: AuditFilters['preset'] = initPresetRaw === 'risk' || initPresetRaw === 'denied' ? initPresetRaw : 'all'
+  const initQ = queryParams.get('q') ?? ''
+  const initDaysRaw = queryParams.get('days')
+  const defaultDays = initQ.trim() !== '' ? '' : '30'
+  const initDays = initDaysRaw !== null && ['1', '7', '30', ''].includes(initDaysRaw) ? initDaysRaw : defaultDays
+  const initSourceRaw = queryParams.get('source') ?? ''
+  const initSource = initSourceRaw === 'server' || initSourceRaw === 'client' ? initSourceRaw : ''
+  const validActionValues = new Set(ACTION_GROUPS.map(([val]) => val))
+  const initActionRaw = queryParams.get('action') ?? ''
+  const initAction = initPreset === 'all' && validActionValues.has(initActionRaw) ? initActionRaw : ''
+  const filters: AuditFilters = {
+    action: initAction,
+    actor: queryParams.get('actor') ?? '',
+    source: initSource,
+    q: initQ,
+    days: initDays,
+    from: '',
+    to: '',
+    preset: initPreset,
+  }
   let events: OverviewAuditEvent[] = []
   let filterVersion = 0
   let loadController: AbortController | undefined
@@ -333,7 +362,7 @@ export async function render(ctx: AuditPageContext): Promise<void> {
   })
   customRangeHost.append(fromInput, h('span', { class: 'muted' }, '—'), toInput)
 
-  const actionSelectNode = select(ACTION_GROUPS, '', (value) => {
+  const actionSelectNode = select(ACTION_GROUPS, filters.action, (value) => {
     filters.action = value
     if (filters.preset !== 'all') {
       filters.preset = 'all'
@@ -371,7 +400,7 @@ export async function render(ctx: AuditPageContext): Promise<void> {
     orgName: orgDisplayName(ctx.me.organization?.name ?? ''),
     departments,
     users,
-    value: { type: 'tenant', id: '' },
+    value: filters.actor ? { type: 'user', id: filters.actor } : { type: 'tenant', id: '' },
     allowTenant: true,
     allowDepartment: false,
     allowUser: true,
@@ -397,8 +426,8 @@ export async function render(ctx: AuditPageContext): Promise<void> {
             filters.q = value
             clearTimeout(searchTimer)
             searchTimer = setTimeout(() => { void load() }, 250)
-          }),
-          select([['1', t('最近 24 小时')], ['7', t('最近 7 天')], ['30', t('最近 30 天')], ['custom', t('自定义日期')], ['', t('全部时间')]], '30', (value) => {
+          }, filters.q),
+          select([['1', t('最近 24 小时')], ['7', t('最近 7 天')], ['30', t('最近 30 天')], ['custom', t('自定义日期')], ['', t('全部时间')]], filters.days, (value) => {
             filters.days = value
             customRangeHost.classList.toggle('hidden', value !== 'custom')
             void load()
@@ -409,7 +438,7 @@ export async function render(ctx: AuditPageContext): Promise<void> {
         h('div', { class: 'toolbar toolbar-secondary' },
           actionSelectNode,
           actorPicker,
-          select([['', t('全部来源')], ['server', t('服务端')], ['client', t('客户端')]], '', (value) => { filters.source = value; void load() }, t('来源'))),
+          select([['', t('全部来源')], ['server', t('服务端')], ['client', t('客户端')]], filters.source, (value) => { filters.source = value; void load() }, t('来源'))),
         tableHost,
       ],
       foot: more,

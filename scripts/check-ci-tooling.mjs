@@ -933,6 +933,25 @@ assert backfill_del == ['desktop/v2.0.7/aaaaaaaaaaaaaaaa/v207.dmg'], backfill_de
   const k8sWorkloads = readFileSync(join(ROOT_DIR, 'deploy', 'k8s', 'workloads.yaml'), 'utf8')
   assert.ok(k8sWorkloads.includes('DSMATRIX_ORCHESTRATOR_DRIVER'), 'deploy/k8s/workloads.yaml must set DSMATRIX_ORCHESTRATOR_DRIVER')
   assert.ok(k8sWorkloads.includes('automountServiceAccountToken: false'), 'deploy/k8s/workloads.yaml must disable SA token automount for non-orchestrator pods')
+  // Verify Dockerfiles that spawn child processes install tini and use it as PID 1 entrypoint,
+  // and Compose runner services enable `init: true` so zombie children are reaped under pids_limit.
+  for (const rel of ['Dockerfile.web', 'Dockerfile.runner', 'Dockerfile.virtual-desktop']) {
+    const content = readFileSync(join(ROOT_DIR, 'deploy', rel), 'utf8')
+    assert.ok(content.includes('tini'), `${rel} must install tini`)
+    assert.ok(
+      content.includes('ENTRYPOINT ["/usr/bin/tini", "--", "node", "/repo/packages/runner/src/cli.ts"]'),
+      `${rel} must use /usr/bin/tini as PID 1 entrypoint`,
+    )
+  }
+  for (const rel of ['docker-compose.yml', 'offline/compose.yaml']) {
+    const composeText = readFileSync(join(ROOT_DIR, 'deploy', rel), 'utf8')
+    const runnerStart = composeText.indexOf('\n  runner:')
+    assert.ok(runnerStart >= 0, `deploy/${rel} must define runner service`)
+    const rest = composeText.slice(runnerStart + 1)
+    const nextServiceMatch = /\n  [a-z][a-z0-9_-]*:/u.exec(rest.slice(10))
+    const runnerBlock = nextServiceMatch !== null ? rest.slice(0, 10 + nextServiceMatch.index) : rest
+    assert.ok(runnerBlock.includes('init: true'), `deploy/${rel} runner service must set init: true`)
+  }
 }
 
 console.log('✓ check-ci-tooling passed')

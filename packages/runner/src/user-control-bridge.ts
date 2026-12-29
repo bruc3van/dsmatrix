@@ -56,8 +56,8 @@ export interface UserControlBridgeBackend {
   syncNow(): Promise<{ ok: boolean; error?: string }>
   enterpriseAction(action: string): Promise<{ ok: boolean; error?: string }>
   listComputerNodes?: () => Promise<{ nodes: ComputerNodeRecord[] }>
-  listSchedules?: () => Promise<{ schedules: unknown[] }>
-  listRuns?: (status?: string) => Promise<{ runs: unknown[] }>
+  listSchedules?: () => Promise<{ schedules: unknown[]; ownedServiceJobs?: unknown[] }>
+  listRuns?: (status?: string) => Promise<{ runs: unknown[]; ownedServiceRuns?: unknown[] }>
   getRunDetail?: (runId: string) => Promise<unknown>
   createRun?: (payload: CreateMemberRunRequest) => Promise<unknown>
   cancelRun?: (runId: string, reason?: string) => Promise<unknown>
@@ -543,7 +543,7 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
       }
       if (method === 'GET' && path === '/schedules') {
         if (options.backend.listSchedules === undefined) {
-          sendJson(res, 200, { schedules: [] })
+          sendJson(res, 200, { schedules: [], ownedServiceJobs: [] })
           return
         }
         sendJson(res, 200, await options.backend.listSchedules())
@@ -551,7 +551,7 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
       }
       if (method === 'GET' && path === '/runs') {
         if (options.backend.listRuns === undefined) {
-          sendJson(res, 200, { runs: [] })
+          sendJson(res, 200, { runs: [], ownedServiceRuns: [] })
           return
         }
         sendJson(res, 200, await options.backend.listRuns(url.searchParams.get('status') ?? undefined))

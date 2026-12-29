@@ -57,6 +57,7 @@ export interface KbPermissionRule {
   permission: KbPermissionLevel
   targetName?: string | null
   targetStatus?: string | null
+  targetAccountKind?: 'human' | 'service' | null
 }
 
 export interface KbDocumentSummary {
@@ -143,9 +144,18 @@ interface KbSubmissionsResponse {
   submissions?: KbSubmissionRecord[]
 }
 
+interface KbOrgPickerServiceAccount {
+  id: string
+  name: string
+  department_id: string | null
+  owner_user_id: string | null
+  status: string
+}
+
 interface KbOrgPickerResponse {
   departments?: DepartmentRecord[]
   users?: ConsoleUserRecord[]
+  serviceAccounts?: KbOrgPickerServiceAccount[]
   allowTenant?: boolean
   crossDeptAllowed?: boolean
 }
@@ -1157,7 +1167,7 @@ export async function renderList(ctx: KnowledgeRouteContext): Promise<void> {
       ['approved', t('已通过')],
       ['rejected', t('已驳回')],
       ['all', t('全部状态')],
-    ], statusFilter, (val) => { location.hash = '#/knowledge?view=submissions&status=' + encodeURIComponent(val) }, t('状态筛选'))
+    ], statusFilter, (val) => { location.hash = '#/knowledge?view=submissions&status=' + encodeURIComponent(val) }, t('状态筛选'), 'small')
     const statusLabel: Record<string, readonly [string, string]> = {
       pending: [t('待审核'), 'warn plain'],
       approved: [t('已通过'), 'ok plain'],
@@ -1436,6 +1446,7 @@ export async function renderDetail(ctx: KnowledgeRouteContext, spaceId: string, 
   ])
   const departments = orgPicker.departments ?? []
   const users = orgPicker.users ?? []
+  const pickerServiceAccounts = orgPicker.serviceAccounts ?? []
   const isAuditor = ctx.me.role === 'auditor'
   const canEditContent = !isAuditor && (ctx.canManageKbGlobal() || space.canManage === true) && space.archivedAt === null
   const canEditPerms = !isAuditor && (ctx.canManageSecurity() || space.canManage === true || space.canManagePermissions === true) && space.archivedAt === null
@@ -2135,7 +2146,7 @@ export async function renderDetail(ctx: KnowledgeRouteContext, spaceId: string, 
         t('切换知识空间'),
       )
       : null
-    if (spaceSelect) spaceSelect.classList.add('kb-space-select')
+    if (spaceSelect) spaceSelect.classList.add('small', 'kb-space-select')
 
     const sidebar = h('aside', { class: 'kb-tree-sidebar' },
       h('div', { class: 'kb-tree-head' },
@@ -2182,7 +2193,21 @@ export async function renderDetail(ctx: KnowledgeRouteContext, spaceId: string, 
     })
   } else if (tab === 'permissions') {
     const activeUsers = users.filter(u => u.status === 'active')
-    const userById = new Map(users.map(u => [u.id, u]))
+    const serviceAccountIds = new Set(pickerServiceAccounts.map(sa => sa.id))
+    const activeServiceUsers: ConsoleUserRecord[] = pickerServiceAccounts
+      .filter(sa => sa.status === 'active')
+      .map(sa => ({
+        id: sa.id,
+        name: tf('{name}（服务账号）', { name: sa.name }),
+        department_id: sa.department_id,
+        status: sa.status,
+        account_kind: 'service' as const,
+      }))
+    const activeUsersWithServices: ConsoleUserRecord[] = [...activeUsers, ...activeServiceUsers]
+    const userById = new Map<string, ConsoleUserRecord>([
+      ...users.map((u): [string, ConsoleUserRecord] => [u.id, u]),
+      ...activeServiceUsers.map((sa): [string, ConsoleUserRecord] => [sa.id, sa]),
+    ])
     const depById = new Map(departments.map(d => [d.id, d]))
     const isProjectSpace = space.spaceType === 'project'
     const allowTenant = !isProjectSpace && orgPicker.allowTenant !== false
@@ -2231,6 +2256,11 @@ export async function renderDetail(ctx: KnowledgeRouteContext, spaceId: string, 
     const formatRuleLabel = (rule: KbPermissionRule): string => {
       if (rule.targetType === 'tenant') return t('全员')
       if (rule.targetType === 'department') return `${t('部门')}: ${depById.get(rule.targetId)?.name ?? rule.targetName ?? rule.targetId}`
+      if (rule.targetAccountKind === 'service' || serviceAccountIds.has(rule.targetId)) {
+        const sa = pickerServiceAccounts.find(item => item.id === rule.targetId)
+        const disabledSuffix = (sa ? sa.status !== 'active' : rule.targetStatus === 'disabled') ? t('（已停用）') : ''
+        return `${t('服务账号')}: ${sa?.name ?? rule.targetName ?? rule.targetId}${disabledSuffix}`
+      }
       const u = userById.get(rule.targetId)
       if (u) return `${t('成员')}: ${u.name}${u.status !== 'active' ? t('（已停用）') : ''}`
       return `${t('成员')}: ${rule.targetName ?? rule.targetId}${rule.targetStatus === 'disabled' ? t('（已停用）') : ''}`
@@ -2308,7 +2338,7 @@ export async function renderDetail(ctx: KnowledgeRouteContext, spaceId: string, 
       const maintainPicker = orgTreePicker({
         orgName: orgDisplayName(ctx.me.organization?.name),
         departments,
-        users: activeUsers,
+        users: activeUsersWithServices,
         extraSelected,
         mode: 'multi',
         allowTenant: false,
@@ -2322,7 +2352,7 @@ export async function renderDetail(ctx: KnowledgeRouteContext, spaceId: string, 
       const readPicker = orgTreePicker({
         orgName: orgDisplayName(ctx.me.organization?.name),
         departments,
-        users: activeUsers,
+        users: activeUsersWithServices,
         extraSelected,
         mode: 'multi',
         allowTenant,

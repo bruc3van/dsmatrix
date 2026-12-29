@@ -1421,11 +1421,14 @@ export class ServerSession {
     return { nodes: Array.isArray(body?.nodes) ? body.nodes as ComputerNodeRecord[] : [] }
   }
 
-  /** List synced personal schedules for the current member (protocol >= 16). */
-  async listSchedules(): Promise<{ schedules: unknown[] }> {
+  /** List synced personal schedules and owned service-account jobs for the current member (protocol >= 16). */
+  async listSchedules(): Promise<{ schedules: unknown[]; ownedServiceJobs: unknown[] }> {
     const response = await this.call('GET', API.schedules, undefined, { returnClientError: true })
-    const body = await this.unwrapBusinessJson<{ schedules?: unknown }>(response, 512 * 1024, 'personal schedules')
-    return { schedules: Array.isArray(body?.schedules) ? body.schedules : [] }
+    const body = await this.unwrapBusinessJson<{ schedules?: unknown; ownedServiceJobs?: unknown }>(response, 512 * 1024, 'personal schedules')
+    return {
+      schedules: Array.isArray(body?.schedules) ? body.schedules : [],
+      ownedServiceJobs: Array.isArray(body?.ownedServiceJobs) ? body.ownedServiceJobs : [],
+    }
   }
 
   /** Update remote-dispatch / device-kind settings for one of the member's devices (protocol >= 16). */
@@ -1441,12 +1444,15 @@ export class ServerSession {
     return await this.unwrapBusinessJson<Record<string, unknown>>(response, 128 * 1024, 'workspace summary')
   }
 
-  /** List personal runs initiated by or owned by the current member (protocol >= 16). */
-  async listRuns(status?: string): Promise<{ runs: unknown[] }> {
+  /** List personal runs and owned service-account runs for the current member (protocol >= 16). */
+  async listRuns(status?: string): Promise<{ runs: unknown[]; ownedServiceRuns: unknown[] }> {
     const query = status !== undefined && status !== '' ? `?status=${encodeURIComponent(status)}` : undefined
     const response = await this.call('GET', API.runs, undefined, { ...(query !== undefined ? { query } : {}), returnClientError: true })
-    const body = await this.unwrapBusinessJson<{ runs?: unknown }>(response, 1024 * 1024, 'runs list')
-    return { runs: Array.isArray(body?.runs) ? body.runs : [] }
+    const body = await this.unwrapBusinessJson<{ runs?: unknown; ownedServiceRuns?: unknown }>(response, 1024 * 1024, 'runs list')
+    return {
+      runs: Array.isArray(body?.runs) ? body.runs : [],
+      ownedServiceRuns: Array.isArray(body?.ownedServiceRuns) ? body.ownedServiceRuns : [],
+    }
   }
 
   /** Fetch detailed run events, artifacts, and linked approvals (protocol >= 16). */

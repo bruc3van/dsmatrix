@@ -1132,12 +1132,18 @@ export function createStore(
   }
 
   async function assertActiveHumanOwner(tx: Db, ownerUserId: string): Promise<void> {
-    const owner = await tx.get<{ id: string; status: string; account_kind: string }>(
-      'SELECT id, status, account_kind FROM users WHERE tenant_id = $1 AND id = $2',
+    const owner = await tx.get<{ id: string; status: string; account_kind: string; role: string }>(
+      'SELECT id, status, account_kind, role FROM users WHERE tenant_id = $1 AND id = $2',
       [tenantId, ownerUserId],
     )
-    if (owner === undefined || owner.account_kind !== 'human' || owner.status !== 'active') {
-      throw new HttpError(400, 'invalid_owner_user', 'Service accounts must belong to an active human owner.')
+    if (
+      owner === undefined
+      || owner.account_kind !== 'human'
+      || owner.status !== 'active'
+      || owner.role === 'secadmin'
+      || owner.role === 'auditor'
+    ) {
+      throw new HttpError(400, 'invalid_owner_user', 'Service accounts must belong to an active non-secadmin, non-auditor human owner.')
     }
   }
 
@@ -1277,6 +1283,30 @@ export function createStore(
         if (conflict !== undefined) throw new HttpError(409, 'email_taken')
         // Evaluation sign-in binds provider 'dev' using the email address as subject.
         await tx.run("DELETE FROM external_identities WHERE tenant_id = $1 AND user_id = $2 AND provider = 'dev'", [tenantId, id])
+      }
+      if (patch.role === 'secadmin' || patch.role === 'auditor') {
+        const activeSvc = await tx.get<{ id: string }>(
+          "SELECT id FROM users WHERE tenant_id = $1 AND account_kind = 'service' AND owner_user_id = $2 AND status = 'active' LIMIT 1",
+          [tenantId, id],
+        )
+        if (activeSvc !== undefined) {
+          throw new HttpError(
+            409,
+            'owner_has_active_service_accounts',
+            'Transfer ownership or disable active service accounts owned by this user before assigning the secadmin or auditor role.',
+          )
+        }
+        const activeIm = await tx.get<{ id: string }>(
+          'SELECT id FROM im_channel_bindings WHERE tenant_id = $1 AND target_user_id = $2 AND enabled = 1 LIMIT 1',
+          [tenantId, id],
+        )
+        if (activeIm !== undefined) {
+          throw new HttpError(
+            409,
+            'owner_has_active_im_bindings',
+            'Disable active IM channel bindings for this user before assigning the secadmin or auditor role.',
+          )
+        }
       }
       const nextAttributes = patch.attributes === undefined ? current.attributes : normalizeUserAttributes(patch.attributes)
       const disabledBy: User['disabled_by'] = patch.status === undefined ? current.disabled_by : patch.status === 'disabled' ? 'admin' : null

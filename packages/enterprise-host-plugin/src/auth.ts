@@ -62,6 +62,7 @@ interface ActiveSessionPeer {
   readonly peer: PeerScopeLike
   readonly sockets: Set<Duplex>
   boundHub: DeviceHubLike | undefined
+  expMs: number | undefined
   expTimer: ReturnType<typeof setTimeout> | undefined
   closing: boolean
 }
@@ -327,55 +328,10 @@ export function attachAuthModule(ctx: HostContextLike, config: EnterpriseHostAut
     }
   }
 
-  const admitSessionSync = (
-    conn: ConnectionServiceLike,
-    sessionId: string,
-    secure: boolean,
-    expMs?: number,
-    iatMs?: number,
-  ): PeerScopeLike | undefined => {
-    if (disposed || isRevoked(sessionId, Date.now(), iatMs)) return undefined
-    const existing = sessions.get(sessionId)
-    if (existing !== undefined && !existing.closing && !existing.peer.signal.aborted) {
-      bindPeerToHubOnce(existing, secure)
-      return existing.peer
-    }
-    const peer = conn.createPeer({ principal: { kind: 'owner' } })
-    const entry: ActiveSessionPeer = {
-      sessionId,
-      loginId: stableUuidFromSession(sessionId),
-      peer,
-      sockets: new Set(),
-      boundHub: undefined,
-      expTimer: undefined,
-      closing: false,
-    }
-    if (expMs !== undefined && Number.isFinite(expMs)) {
-      const ttl = Math.max(0, Math.min(expMs - Date.now(), 2_147_483_647))
-      entry.expTimer = setTimeout(() => {
-        void revokeSession(sessionId)
-      }, ttl)
-      entry.expTimer.unref()
-    }
-    sessions.set(sessionId, entry)
-    peerToSession.set(peer, entry)
-    peer.signal.addEventListener('abort', () => {
-      if (entry.expTimer !== undefined) {
-        clearTimeout(entry.expTimer)
-        entry.expTimer = undefined
-      }
-      if (sessions.get(sessionId) === entry) sessions.delete(sessionId)
-    }, { once: true })
-    bindPeerToHubOnce(entry, secure)
-    return peer
-  }
-
-  const revokeSession = async (sessionId: string): Promise<void> => {
-    const now = Date.now()
-    pruneMaps(now)
-    revokedSessions.set(sessionId, now + Math.max(cookieMaxAgeSeconds * 1000, 3_600_000))
+  const disposeSessionPeer = async (sessionId: string, expectedEntry?: ActiveSessionPeer): Promise<void> => {
     const entry = sessions.get(sessionId)
     if (entry === undefined || entry.closing) return
+    if (expectedEntry !== undefined && entry !== expectedEntry) return
     entry.closing = true
     if (entry.expTimer !== undefined) {
       clearTimeout(entry.expTimer)
@@ -402,6 +358,73 @@ export function attachAuthModule(ctx: HostContextLike, config: EnterpriseHostAut
     }
   }
 
+  const scheduleExpiry = (entry: ActiveSessionPeer, expMs: number): void => {
+    if (!Number.isFinite(expMs)) return
+    if (entry.expMs !== undefined && expMs <= entry.expMs) return
+    if (entry.expTimer !== undefined) clearTimeout(entry.expTimer)
+    entry.expMs = expMs
+    const arm = (): void => {
+      if (entry.closing || entry.peer.signal.aborted || entry.expMs === undefined) return
+      const remaining = entry.expMs - Date.now()
+      if (remaining <= 0) {
+        // Natural expiry disposes the Peer without blacklisting sessionId so renewed credentials can re-admit.
+        void disposeSessionPeer(entry.sessionId, entry)
+        return
+      }
+      entry.expTimer = setTimeout(arm, Math.min(remaining, 2_147_483_647))
+      entry.expTimer.unref()
+    }
+    arm()
+  }
+
+  const admitSessionSync = (
+    conn: ConnectionServiceLike,
+    sessionId: string,
+    secure: boolean,
+    expMs?: number,
+    iatMs?: number,
+  ): PeerScopeLike | undefined => {
+    const now = Date.now()
+    if (disposed || isRevoked(sessionId, now, iatMs)) return undefined
+    if (expMs !== undefined && Number.isFinite(expMs) && expMs <= now) return undefined
+    const existing = sessions.get(sessionId)
+    if (existing !== undefined && !existing.closing && !existing.peer.signal.aborted) {
+      if (expMs !== undefined) scheduleExpiry(existing, expMs)
+      bindPeerToHubOnce(existing, secure)
+      return existing.peer
+    }
+    const peer = conn.createPeer({ principal: { kind: 'owner' } })
+    const entry: ActiveSessionPeer = {
+      sessionId,
+      loginId: stableUuidFromSession(sessionId),
+      peer,
+      sockets: new Set(),
+      boundHub: undefined,
+      expMs: undefined,
+      expTimer: undefined,
+      closing: false,
+    }
+    sessions.set(sessionId, entry)
+    peerToSession.set(peer, entry)
+    if (expMs !== undefined) scheduleExpiry(entry, expMs)
+    peer.signal.addEventListener('abort', () => {
+      if (entry.expTimer !== undefined) {
+        clearTimeout(entry.expTimer)
+        entry.expTimer = undefined
+      }
+      if (sessions.get(sessionId) === entry) sessions.delete(sessionId)
+    }, { once: true })
+    bindPeerToHubOnce(entry, secure)
+    return peer
+  }
+
+  const revokeSession = async (sessionId: string): Promise<void> => {
+    const now = Date.now()
+    pruneMaps(now)
+    revokedSessions.set(sessionId, now + Math.max(cookieMaxAgeSeconds * 1000, 3_600_000))
+    await disposeSessionPeer(sessionId)
+  }
+
   const mountConnectionAuth = (targetCtx: HostContextLike): (() => Promise<void> | void) => {
     const conn = safeGet<ConnectionServiceLike>(targetCtx, 'connection')
     const authReg = safeGet<ConnectionAuthRegistryLike>(targetCtx, 'connection:authentication')
@@ -426,7 +449,8 @@ export function attachAuthModule(ctx: HostContextLike, config: EnterpriseHostAut
           const ticketHeader = readHeader(request.headers, TICKET_HEADER)
           const ticketClaims = verifyWorkspaceTicket(ticketHeader, secret, expected, now)
           if (ticketClaims !== undefined && !isRevoked(ticketClaims.sessionId, now, ticketClaims.iat)) {
-            return admitSessionSync(conn, ticketClaims.sessionId, secure, ticketClaims.exp, ticketClaims.iat)
+            // The ticket TTL only bounds the reverse-proxy hop; align Peer lifetime with the minted session cookie.
+            return admitSessionSync(conn, ticketClaims.sessionId, secure, now + cookieMaxAgeSeconds * 1000, ticketClaims.iat)
           }
         }
         return undefined
@@ -713,7 +737,7 @@ export function attachAuthModule(ctx: HostContextLike, config: EnterpriseHostAut
         bridgeReq = undefined
       }
       for (const sid of [...sessions.keys()]) {
-        await revokeSession(sid)
+        await disposeSessionPeer(sid)
       }
       for (const fn of disposers.reverse()) {
         await fn()

@@ -32,6 +32,7 @@ import type {
   ContainerRuntimeName,
   EnsureWorkspaceRequest,
   WorkspaceRuntimeStatus,
+  WorkspaceVolumeInfo,
 } from './types.ts'
 
 export interface KubernetesDriverOptions {
@@ -67,6 +68,8 @@ const WS_ID_LABEL = 'dsmatrix.app/workspace-id'
 const VOL_REF_LABEL = 'dsmatrix.app/volume-ref'
 const SPEC_HASH_LABEL = 'dsmatrix.app/spec-hash'
 const VNC_PORT_ANNOTATION = 'dsmatrix.app/vnc-port'
+const TENANT_ID_ANNOTATION = 'dsmatrix.app/tenant-id'
+const USER_ID_ANNOTATION = 'dsmatrix.app/user-id'
 
 function toDns1123Name(prefix: string, raw: string): string {
   const cleaned = raw.toLowerCase().replace(/[^a-z0-9-]+/gu, '-').replace(/^-+|-+$/gu, '')
@@ -131,7 +134,7 @@ function extractPodReadiness(pod: Record<string, unknown>): 'ready' | 'not_ready
 function extractPodEndpoints(
   pod: Record<string, unknown>,
   containerPort: number,
-): { status: WorkspaceRuntimeStatus['status']; internalEndpoint?: string; vncInternalEndpoint?: string; error?: string } {
+): { status: WorkspaceRuntimeStatus['status']; internalEndpoint?: string; vncInternalEndpoint?: string; error?: string; terminal?: boolean } {
   const statusObj = pod['status'] !== null && typeof pod['status'] === 'object'
     ? pod['status'] as Record<string, unknown>
     : {}
@@ -162,7 +165,10 @@ function extractPodEndpoints(
   }
   if (phase === 'Failed') {
     const message = typeof statusObj['message'] === 'string' ? statusObj['message'] : 'pod_failed'
-    return { status: 'error', error: message }
+    return { status: 'error', error: message, terminal: true }
+  }
+  if (phase === 'Succeeded') {
+    return { status: 'sleeping', terminal: true }
   }
   return { status: 'sleeping' }
 }
@@ -225,7 +231,7 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
       headers['authorization'] = `Bearer ${token}`
     }
     if (body !== undefined) {
-      headers['content-type'] = 'application/json'
+      headers['content-type'] = method === 'PATCH' ? 'application/merge-patch+json' : 'application/json'
       headers['content-length'] = String(Buffer.byteLength(body, 'utf8'))
     }
     const transport = target.protocol === 'https:' ? https : http
@@ -277,10 +283,75 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
 
   const nsBase = `/api/v1/namespaces/${encodeURIComponent(namespace)}`
 
-  const ensurePvc = async (req: EnsureWorkspaceRequest): Promise<string> => {
+  const abortableSleep = (ms: number, signal?: AbortSignal): Promise<void> => new Promise((resolveSleep, rejectSleep) => {
+    if (signal?.aborted === true) {
+      rejectSleep(new Error('workspace_ensure_aborted'))
+      return
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolveSleep()
+    }, ms)
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      rejectSleep(new Error('workspace_ensure_aborted'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+
+  const verifyAndBackfillExistingPvc = async (
+    pvcName: string,
+    existingPvc: Record<string, unknown>,
+    req: EnsureWorkspaceRequest,
+    signal?: AbortSignal,
+  ): Promise<void> => {
+    const meta = existingPvc['metadata'] !== null && typeof existingPvc['metadata'] === 'object'
+      ? existingPvc['metadata'] as Record<string, unknown>
+      : {}
+    const labels = meta['labels'] !== null && typeof meta['labels'] === 'object' && !Array.isArray(meta['labels'])
+      ? meta['labels'] as Record<string, unknown>
+      : {}
+    if (labels[MANAGED_LABEL] !== MANAGED_VALUE) {
+      throw new Error(`Kubernetes PVC ${pvcName} missing managed label`)
+    }
+    if (labels[WS_ID_LABEL] !== req.workspaceId) {
+      throw new Error(`Kubernetes PVC ${pvcName} workspace label mismatch`)
+    }
+    const annotations = meta['annotations'] !== null && typeof meta['annotations'] === 'object' && !Array.isArray(meta['annotations'])
+      ? meta['annotations'] as Record<string, unknown>
+      : {}
+    const existingTenantId = typeof annotations[TENANT_ID_ANNOTATION] === 'string' && annotations[TENANT_ID_ANNOTATION] !== ''
+      ? annotations[TENANT_ID_ANNOTATION]
+      : undefined
+    if (existingTenantId !== undefined && existingTenantId !== req.tenantId) {
+      throw new Error(`Kubernetes PVC ${pvcName} tenant annotation mismatch`)
+    }
+    const existingUserId = typeof annotations[USER_ID_ANNOTATION] === 'string' && annotations[USER_ID_ANNOTATION] !== ''
+      ? annotations[USER_ID_ANNOTATION]
+      : undefined
+    if (existingTenantId === undefined || existingUserId === undefined) {
+      const patchAnnotations: Record<string, string> = {}
+      if (existingTenantId === undefined) patchAnnotations[TENANT_ID_ANNOTATION] = req.tenantId
+      if (existingUserId === undefined) patchAnnotations[USER_ID_ANNOTATION] = req.userId
+      const patched = await k8sRequest(
+        'PATCH',
+        `${nsBase}/persistentvolumeclaims/${encodeURIComponent(pvcName)}`,
+        { metadata: { annotations: patchAnnotations } },
+        signal,
+      )
+      if (patched.status < 200 || patched.status >= 300) {
+        console.warn(`[orchestrator/k8s] failed to backfill PVC annotations for ${pvcName} (${String(patched.status)})`)
+      }
+    }
+  }
+
+  const ensurePvc = async (req: EnsureWorkspaceRequest, signal?: AbortSignal): Promise<{ pvcName: string; created: boolean }> => {
     const pvcName = k8sPvcNameFor(req.volumeRef)
-    const existing = await k8sRequest('GET', `${nsBase}/persistentvolumeclaims/${encodeURIComponent(pvcName)}`)
-    if (existing.status === 200) return pvcName
+    const existing = await k8sRequest('GET', `${nsBase}/persistentvolumeclaims/${encodeURIComponent(pvcName)}`, undefined, signal)
+    if (existing.status === 200) {
+      await verifyAndBackfillExistingPvc(pvcName, parseJsonObject(existing.body), req, signal)
+      return { pvcName, created: false }
+    }
     if (existing.status !== 404) {
       throw new Error(`Kubernetes PVC inspect failed (${String(existing.status)}): ${existing.body}`)
     }
@@ -297,6 +368,10 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
           [WS_ID_LABEL]: req.workspaceId,
           [VOL_REF_LABEL]: req.volumeRef,
         },
+        annotations: {
+          [TENANT_ID_ANNOTATION]: req.tenantId,
+          [USER_ID_ANNOTATION]: req.userId,
+        },
       },
       spec: {
         accessModes: ['ReadWriteOnce'],
@@ -308,11 +383,19 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
         },
       },
     }
-    const created = await k8sRequest('POST', `${nsBase}/persistentvolumeclaims`, pvcManifest)
-    if (created.status !== 200 && created.status !== 201 && created.status !== 409) {
+    const created = await k8sRequest('POST', `${nsBase}/persistentvolumeclaims`, pvcManifest, signal)
+    if (created.status === 409) {
+      const recheck = await k8sRequest('GET', `${nsBase}/persistentvolumeclaims/${encodeURIComponent(pvcName)}`, undefined, signal)
+      if (recheck.status !== 200) {
+        throw new Error(`Kubernetes PVC conflict recheck failed (${String(recheck.status)}): ${recheck.body}`)
+      }
+      await verifyAndBackfillExistingPvc(pvcName, parseJsonObject(recheck.body), req, signal)
+      return { pvcName, created: false }
+    }
+    if (created.status !== 200 && created.status !== 201) {
       throw new Error(`Kubernetes PVC create failed (${String(created.status)}): ${created.body}`)
     }
-    return pvcName
+    return { pvcName, created: true }
   }
 
   const deletePodAndWait = async (podName: string, signal?: AbortSignal): Promise<void> => {
@@ -320,7 +403,7 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
       apiVersion: 'v1',
       kind: 'DeleteOptions',
       gracePeriodSeconds: 10,
-    })
+    }, signal)
     if (del.status === 404) return
     if (del.status < 200 || del.status >= 300) {
       throw new Error(`Kubernetes Pod delete failed (${String(del.status)}): ${del.body}`)
@@ -330,7 +413,7 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
       if (signal?.aborted) throw new Error('workspace_delete_aborted')
       const check = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(podName)}`, undefined, signal)
       if (check.status === 404) return
-      await new Promise((r) => setTimeout(r, 250))
+      await abortableSleep(250, signal)
     }
     throw new Error(`workspace_pod_delete_timeout:${podName}`)
   }
@@ -344,11 +427,14 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
     return containers.some((c) => c !== null && typeof c === 'object' && (c as Record<string, unknown>)['readinessProbe'] !== undefined)
   }
 
-  const waitForPodRunning = async (podName: string, signal?: AbortSignal): Promise<{ pod: Record<string, unknown>; kubeletReady: boolean }> => {
-    const deadline = Date.now() + readyTimeoutMs
+  const waitForPodRunning = async (
+    podName: string,
+    deadline: number,
+    signal?: AbortSignal,
+  ): Promise<{ pod: Record<string, unknown>; kubeletReady: boolean }> => {
     while (Date.now() < deadline) {
       if (signal?.aborted) throw new Error('workspace_ensure_aborted')
-      const res = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(podName)}`)
+      const res = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(podName)}`, undefined, signal)
       if (res.status !== 200) {
         throw new Error(`Kubernetes Pod inspect failed (${String(res.status)}): ${res.body}`)
       }
@@ -367,7 +453,10 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
         const message = typeof statusObj['message'] === 'string' ? statusObj['message'] : 'pod_failed'
         throw new Error(`workspace_pod_failed:${message}`)
       }
-      await new Promise((r) => setTimeout(r, 250))
+      if (phase === 'Succeeded') {
+        throw new Error('workspace_pod_failed:pod_exited_before_ready')
+      }
+      await abortableSleep(250, signal)
     }
     throw new Error(`workspace_pod_start_timeout:${podName}`)
   }
@@ -443,7 +532,11 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
           [VOL_REF_LABEL]: req.volumeRef,
           [SPEC_HASH_LABEL]: specHash,
         },
-        ...(enableVnc ? { annotations: { [VNC_PORT_ANNOTATION]: String(vncPort) } } : {}),
+        annotations: {
+          [TENANT_ID_ANNOTATION]: req.tenantId,
+          [USER_ID_ANNOTATION]: req.userId,
+          ...(enableVnc ? { [VNC_PORT_ANNOTATION]: String(vncPort) } : {}),
+        },
       },
       spec: {
         automountServiceAccountToken: false,
@@ -514,48 +607,49 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
         undefined,
         effectiveRuntimeClass ?? 'default',
       )
-      const pvcName = await ensurePvc(req)
+      const pvc = await ensurePvc(req, signal)
+      const pvcName = pvc.pvcName
 
       let shouldCreate = false
-      const inspectRes = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(podName)}`)
-      if (inspectRes.status === 404) {
-        if (legacyPodName !== podName) {
-          const legacyInspect = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(legacyPodName)}`)
-          if (legacyInspect.status === 200) {
-            await deletePodAndWait(legacyPodName, signal)
-          }
-        }
-        shouldCreate = true
-      } else if (inspectRes.status === 200) {
-        const existingPod = parseJsonObject(inspectRes.body)
-        const meta = existingPod['metadata'] !== null && typeof existingPod['metadata'] === 'object'
-          ? existingPod['metadata'] as Record<string, unknown>
-          : {}
-        const labels = meta['labels'] !== null && typeof meta['labels'] === 'object'
-          ? meta['labels'] as Record<string, unknown>
-          : {}
-        const existingHash = typeof labels[SPEC_HASH_LABEL] === 'string' ? labels[SPEC_HASH_LABEL] : ''
-        const endpoints = extractPodEndpoints(existingPod, containerPort)
-        if (existingHash !== specHash || endpoints.status === 'error' || endpoints.status === 'sleeping') {
-          await deletePodAndWait(podName, signal)
-          shouldCreate = true
-        }
-      } else {
-        throw new Error(`Kubernetes Pod inspect failed (${String(inspectRes.status)}): ${inspectRes.body}`)
-      }
-
-      if (shouldCreate) {
-        const manifest = buildPodManifest(req, podName, pvcName, specHash, effectiveRuntimeClass)
-        const createRes = await k8sRequest('POST', `${nsBase}/pods`, manifest)
-        if (createRes.status !== 200 && createRes.status !== 201) {
-          throw new Error(`Kubernetes Pod create failed (${String(createRes.status)}): ${createRes.body}`)
-        }
-      }
-
       let runningPod: Record<string, unknown>
       let kubeletReady: boolean
       try {
-        const waited = await waitForPodRunning(podName, signal)
+        const inspectRes = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(podName)}`, undefined, signal)
+        if (inspectRes.status === 404) {
+          if (legacyPodName !== podName) {
+            const legacyInspect = await k8sRequest('GET', `${nsBase}/pods/${encodeURIComponent(legacyPodName)}`, undefined, signal)
+            if (legacyInspect.status === 200) {
+              await deletePodAndWait(legacyPodName, signal)
+            }
+          }
+          shouldCreate = true
+        } else if (inspectRes.status === 200) {
+          const existingPod = parseJsonObject(inspectRes.body)
+          const meta = existingPod['metadata'] !== null && typeof existingPod['metadata'] === 'object'
+            ? existingPod['metadata'] as Record<string, unknown>
+            : {}
+          const labels = meta['labels'] !== null && typeof meta['labels'] === 'object'
+            ? meta['labels'] as Record<string, unknown>
+            : {}
+          const existingHash = typeof labels[SPEC_HASH_LABEL] === 'string' ? labels[SPEC_HASH_LABEL] : ''
+          const endpoints = extractPodEndpoints(existingPod, containerPort)
+          if (existingHash !== specHash || endpoints.status === 'error' || endpoints.status === 'sleeping') {
+            await deletePodAndWait(podName, signal)
+            shouldCreate = true
+          }
+        } else {
+          throw new Error(`Kubernetes Pod inspect failed (${String(inspectRes.status)}): ${inspectRes.body}`)
+        }
+
+        const readyDeadline = Date.now() + readyTimeoutMs
+        if (shouldCreate) {
+          const manifest = buildPodManifest(req, podName, pvcName, specHash, effectiveRuntimeClass)
+          const createRes = await k8sRequest('POST', `${nsBase}/pods`, manifest, signal)
+          if (createRes.status !== 200 && createRes.status !== 201) {
+            throw new Error(`Kubernetes Pod create failed (${String(createRes.status)}): ${createRes.body}`)
+          }
+        }
+        const waited = await waitForPodRunning(podName, readyDeadline, signal)
         runningPod = waited.pod
         kubeletReady = waited.kubeletReady
         const endpoints = extractPodEndpoints(runningPod, containerPort)
@@ -563,11 +657,18 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
           throw new Error(`workspace_endpoint_missing:${podName}`)
         }
         if (!kubeletReady || options.probeReady !== undefined) {
-          await waitForEndpointReady(endpoints.internalEndpoint, healthCheckPath, readyTimeoutMs, options.probeReady, signal)
+          const remainingMs = Math.max(1_000, readyDeadline - Date.now())
+          await waitForEndpointReady(endpoints.internalEndpoint, healthCheckPath, remainingMs, options.probeReady, signal)
         }
       } catch (startErr) {
-        if (shouldCreate) {
+        const errMsg = startErr instanceof Error ? startErr.message : String(startErr)
+        const shouldCleanupExistingPod = !shouldCreate
+          && (errMsg.startsWith('workspace_pod_failed:') || errMsg.startsWith('workspace_pod_start_timeout:') || errMsg.startsWith('workspace_ready_timeout:'))
+        if (shouldCreate || shouldCleanupExistingPod) {
           await deletePodAndWait(podName).catch(() => undefined)
+        }
+        if (pvc.created) {
+          await k8sRequest('DELETE', `${nsBase}/persistentvolumeclaims/${encodeURIComponent(pvcName)}`).catch(() => undefined)
         }
         throw startErr
       }
@@ -691,9 +792,16 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
       const labels = meta['labels'] !== null && typeof meta['labels'] === 'object'
         ? meta['labels'] as Record<string, unknown>
         : {}
+      const annotations = meta['annotations'] !== null && typeof meta['annotations'] === 'object'
+        ? meta['annotations'] as Record<string, unknown>
+        : {}
       const volRef = typeof labels[VOL_REF_LABEL] === 'string'
         ? labels[VOL_REF_LABEL]
         : defaultWorkspaceVolumeRef(workspaceId)
+      const tenantId = typeof annotations[TENANT_ID_ANNOTATION] === 'string' && annotations[TENANT_ID_ANNOTATION] !== ''
+        ? annotations[TENANT_ID_ANNOTATION]
+        : undefined
+      const createdMs = typeof meta['creationTimestamp'] === 'string' ? Date.parse(meta['creationTimestamp']) : Number.NaN
       const endpoints = extractPodEndpoints(pod, containerPort)
       return {
         workspaceId,
@@ -702,6 +810,9 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
         ...(endpoints.internalEndpoint !== undefined ? { internalEndpoint: endpoints.internalEndpoint } : {}),
         ...(endpoints.vncInternalEndpoint !== undefined ? { vncInternalEndpoint: endpoints.vncInternalEndpoint } : {}),
         ...(endpoints.error !== undefined ? { error: endpoints.error } : {}),
+        ...(endpoints.terminal === true ? { terminal: true } : {}),
+        ...(tenantId !== undefined ? { tenantId } : {}),
+        ...(Number.isFinite(createdMs) ? { createdAt: createdMs } : {}),
         volumeRef: volRef,
       }
     },
@@ -724,11 +835,18 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
         const labels = meta['labels'] !== null && typeof meta['labels'] === 'object'
           ? meta['labels'] as Record<string, unknown>
           : {}
+        const annotations = meta['annotations'] !== null && typeof meta['annotations'] === 'object'
+          ? meta['annotations'] as Record<string, unknown>
+          : {}
         const wsId = typeof labels[WS_ID_LABEL] === 'string' ? labels[WS_ID_LABEL] : undefined
         if (wsId === undefined) continue
         const volRef = typeof labels[VOL_REF_LABEL] === 'string'
           ? labels[VOL_REF_LABEL]
           : defaultWorkspaceVolumeRef(wsId)
+        const tenantId = typeof annotations[TENANT_ID_ANNOTATION] === 'string' && annotations[TENANT_ID_ANNOTATION] !== ''
+          ? annotations[TENANT_ID_ANNOTATION]
+          : undefined
+        const createdMs = typeof meta['creationTimestamp'] === 'string' ? Date.parse(meta['creationTimestamp']) : Number.NaN
         const endpoints = extractPodEndpoints(pod, containerPort)
         out.push({
           workspaceId: wsId,
@@ -737,10 +855,83 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
           ...(endpoints.internalEndpoint !== undefined ? { internalEndpoint: endpoints.internalEndpoint } : {}),
           ...(endpoints.vncInternalEndpoint !== undefined ? { vncInternalEndpoint: endpoints.vncInternalEndpoint } : {}),
           ...(endpoints.error !== undefined ? { error: endpoints.error } : {}),
+          ...(endpoints.terminal === true ? { terminal: true } : {}),
+          ...(tenantId !== undefined ? { tenantId } : {}),
+          ...(Number.isFinite(createdMs) ? { createdAt: createdMs } : {}),
           volumeRef: volRef,
         })
       }
       return out
+    },
+
+    async listVolumes(): Promise<WorkspaceVolumeInfo[]> {
+      const selector = encodeURIComponent(`${MANAGED_LABEL}=${MANAGED_VALUE},${COMPONENT_LABEL}=${COMPONENT_VALUE}`)
+      const res = await k8sRequest('GET', `${nsBase}/persistentvolumeclaims?labelSelector=${selector}`)
+      if (res.status !== 200) {
+        throw new Error(`Kubernetes PVC list failed (${String(res.status)}): ${res.body}`)
+      }
+      const data = parseJsonObject(res.body)
+      const items = Array.isArray(data['items']) ? data['items'] : []
+      const out: WorkspaceVolumeInfo[] = []
+      for (const raw of items) {
+        if (raw === null || typeof raw !== 'object') continue
+        const pvc = raw as Record<string, unknown>
+        const meta = pvc['metadata'] !== null && typeof pvc['metadata'] === 'object'
+          ? pvc['metadata'] as Record<string, unknown>
+          : {}
+        const labels = meta['labels'] !== null && typeof meta['labels'] === 'object'
+          ? meta['labels'] as Record<string, unknown>
+          : {}
+        const annotations = meta['annotations'] !== null && typeof meta['annotations'] === 'object'
+          ? meta['annotations'] as Record<string, unknown>
+          : {}
+        const volRef = typeof labels[VOL_REF_LABEL] === 'string' ? labels[VOL_REF_LABEL] : ''
+        if (!VOLUME_REF_RE.test(volRef)) continue
+        const createdMs = typeof meta['creationTimestamp'] === 'string' ? Date.parse(meta['creationTimestamp']) : Number.NaN
+        out.push({
+          volumeRef: volRef,
+          ...(typeof labels[WS_ID_LABEL] === 'string' && labels[WS_ID_LABEL] !== '' ? { workspaceId: labels[WS_ID_LABEL] } : {}),
+          ...(typeof annotations[TENANT_ID_ANNOTATION] === 'string' && annotations[TENANT_ID_ANNOTATION] !== '' ? { tenantId: annotations[TENANT_ID_ANNOTATION] } : {}),
+          ...(typeof annotations[USER_ID_ANNOTATION] === 'string' && annotations[USER_ID_ANNOTATION] !== '' ? { userId: annotations[USER_ID_ANNOTATION] } : {}),
+          ...(Number.isFinite(createdMs) ? { createdAt: createdMs } : {}),
+        })
+      }
+      return out
+    },
+
+    async removeVolume(volumeRef: string, expectedWorkspaceId?: string, expectedTenantId?: string): Promise<void> {
+      if (!VOLUME_REF_RE.test(volumeRef)) {
+        throw new Error(`Invalid volumeRef: ${volumeRef}`)
+      }
+      const pvcName = k8sPvcNameFor(volumeRef)
+      const pvcInspect = await k8sRequest('GET', `${nsBase}/persistentvolumeclaims/${encodeURIComponent(pvcName)}`)
+      if (pvcInspect.status === 404) return
+      if (pvcInspect.status !== 200) {
+        throw new Error(`Kubernetes PVC inspect failed (${String(pvcInspect.status)}): ${pvcInspect.body}`)
+      }
+      const pvc = parseJsonObject(pvcInspect.body)
+      const pvcMeta = pvc['metadata'] !== null && typeof pvc['metadata'] === 'object'
+        ? pvc['metadata'] as Record<string, unknown>
+        : {}
+      const pvcLabels = pvcMeta['labels'] !== null && typeof pvcMeta['labels'] === 'object'
+        ? pvcMeta['labels'] as Record<string, unknown>
+        : {}
+      const pvcAnnotations = pvcMeta['annotations'] !== null && typeof pvcMeta['annotations'] === 'object'
+        ? pvcMeta['annotations'] as Record<string, unknown>
+        : {}
+      if (pvcLabels[MANAGED_LABEL] !== MANAGED_VALUE) {
+        throw new Error(`Refusing to delete PVC ${pvcName}: missing managed label`)
+      }
+      if (expectedWorkspaceId !== undefined && pvcLabels[WS_ID_LABEL] !== expectedWorkspaceId) {
+        throw new Error(`Refusing to delete PVC ${pvcName}: workspace label mismatch`)
+      }
+      if (expectedTenantId !== undefined && pvcAnnotations[TENANT_ID_ANNOTATION] !== expectedTenantId) {
+        throw new Error(`Refusing to delete PVC ${pvcName}: tenant annotation mismatch`)
+      }
+      const delPvc = await k8sRequest('DELETE', `${nsBase}/persistentvolumeclaims/${encodeURIComponent(pvcName)}`)
+      if (delPvc.status !== 404 && (delPvc.status < 200 || delPvc.status >= 300)) {
+        throw new Error(`Kubernetes PVC delete failed (${String(delPvc.status)}): ${delPvc.body}`)
+      }
     },
   }
 }

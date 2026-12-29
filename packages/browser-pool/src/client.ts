@@ -49,30 +49,45 @@ export class BrowserPoolClientError extends Error {
 
 export interface BrowserPoolClientNavigateResult extends BrowserPoolNavigateResponse {
   blockedEvents?: BrowserPoolBlockedEventPayload[]
+  expiresAt?: number
+  sessionExpiresAt?: number
 }
 
 export interface BrowserPoolClientInteractResult extends BrowserPoolInteractResponse {
   blockedEvents?: BrowserPoolBlockedEventPayload[]
+  expiresAt?: number
+  sessionExpiresAt?: number
 }
 
 export interface BrowserPoolClientScreenshotResult extends BrowserPoolScreenshotResponse {
   blockedEvents?: BrowserPoolBlockedEventPayload[]
+  expiresAt?: number
+  sessionExpiresAt?: number
 }
 
 export interface BrowserPoolClient {
-  navigate(req: BrowserPoolNavigateRequest & { egressPolicy?: NetworkEgressPolicy }): Promise<BrowserPoolClientNavigateResult>
-  interact(req: BrowserPoolInteractRequest): Promise<BrowserPoolClientInteractResult>
-  screenshot(req: BrowserPoolScreenshotRequest): Promise<BrowserPoolClientScreenshotResult>
+  navigate(req: BrowserPoolNavigateRequest & { egressPolicy?: NetworkEgressPolicy; signal?: AbortSignal }): Promise<BrowserPoolClientNavigateResult>
+  interact(req: BrowserPoolInteractRequest & { signal?: AbortSignal }): Promise<BrowserPoolClientInteractResult>
+  screenshot(req: BrowserPoolScreenshotRequest & { signal?: AbortSignal }): Promise<BrowserPoolClientScreenshotResult>
   closeSession(browserSessionId: string): Promise<BrowserPoolCloseResponse>
-  health(): Promise<{ ok: boolean; activeSessions: number; maxSessions: number } | null>
+  health(): Promise<{ ok: boolean; activeSessions: number; maxSessions: number; sessionTtlMs?: number; idleTimeoutMs?: number } | null>
 }
 
 export function createBrowserPoolClient(options: BrowserPoolClientOptions): BrowserPoolClient {
   const baseUrl = options.baseUrl.replace(/\/+$/u, '')
   const doFetch = options.fetchImpl ?? fetch
-  const timeoutMs = options.timeoutMs ?? 45_000
+  const timeoutMs = options.timeoutMs ?? 70_000
 
-  const callJson = async <T>(method: string, path: string, body?: unknown, reqTimeoutMs = timeoutMs): Promise<T> => {
+  const callJson = async <T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    reqTimeoutMs = timeoutMs,
+    signal?: AbortSignal,
+  ): Promise<T> => {
+    const combinedSignal = signal !== undefined
+      ? AbortSignal.any([AbortSignal.timeout(reqTimeoutMs), signal])
+      : AbortSignal.timeout(reqTimeoutMs)
     const res = await doFetch(baseUrl + path, {
       method,
       headers: {
@@ -80,7 +95,7 @@ export function createBrowserPoolClient(options: BrowserPoolClientOptions): Brow
         ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
       },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      signal: AbortSignal.timeout(reqTimeoutMs),
+      signal: combinedSignal,
     })
     const text = await res.text()
     let parsed: Record<string, unknown> = {}
@@ -114,7 +129,7 @@ export function createBrowserPoolClient(options: BrowserPoolClientOptions): Brow
         ...(req.waitUntil !== undefined ? { waitUntil: req.waitUntil } : {}),
         ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
         ...(req.egressPolicy !== undefined ? { egressPolicy: req.egressPolicy } : {}),
-      })
+      }, timeoutMs, req.signal)
     },
     interact(req) {
       return callJson<BrowserPoolClientInteractResult>(
@@ -128,6 +143,8 @@ export function createBrowserPoolClient(options: BrowserPoolClientOptions): Brow
           ...(req.deltaY !== undefined ? { deltaY: req.deltaY } : {}),
           ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
         },
+        timeoutMs,
+        req.signal,
       )
     },
     screenshot(req) {
@@ -135,6 +152,8 @@ export function createBrowserPoolClient(options: BrowserPoolClientOptions): Brow
         'POST',
         `/v1/sessions/${encodeURIComponent(req.browserSessionId)}/screenshot`,
         { fullPage: req.fullPage === true },
+        timeoutMs,
+        req.signal,
       )
     },
     closeSession(browserSessionId) {
@@ -147,12 +166,20 @@ export function createBrowserPoolClient(options: BrowserPoolClientOptions): Brow
       try {
         const res = await doFetch(baseUrl + '/healthz', { signal: AbortSignal.timeout(Math.min(3_000, timeoutMs)) })
         if (!res.ok) return null
-        const parsed = await res.json() as { ok?: boolean; activeSessions?: number; maxSessions?: number }
+        const parsed = await res.json() as {
+          ok?: boolean
+          activeSessions?: number
+          maxSessions?: number
+          sessionTtlMs?: number
+          idleTimeoutMs?: number
+        }
         if (parsed.ok !== true) return null
         return {
           ok: true,
           activeSessions: typeof parsed.activeSessions === 'number' ? parsed.activeSessions : 0,
           maxSessions: typeof parsed.maxSessions === 'number' ? parsed.maxSessions : 0,
+          ...(typeof parsed.sessionTtlMs === 'number' ? { sessionTtlMs: parsed.sessionTtlMs } : {}),
+          ...(typeof parsed.idleTimeoutMs === 'number' ? { idleTimeoutMs: parsed.idleTimeoutMs } : {}),
         }
       } catch (_healthErr) {
         // Health check is best-effort metadata.

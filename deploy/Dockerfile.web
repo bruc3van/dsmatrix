@@ -45,7 +45,7 @@ LABEL org.opencontainers.image.title="DSMatrix Managed Web Workspace" \
   org.opencontainers.image.source="https://github.com/bruc3van/dsmatrix" \
   org.opencontainers.image.licenses="LicenseRef-DSMatrix-Open-Source-License"
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates bubblewrap libreoffice poppler-utils fonts-noto-cjk \
+      ca-certificates tini bubblewrap libreoffice poppler-utils fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system dsmatrix && useradd --system --gid dsmatrix --home-dir /data/workspace/home --no-create-home dsmatrix \
     && mkdir -p /data/workspace /data/workspace/home && chown -R dsmatrix:dsmatrix /data/workspace
@@ -73,5 +73,5 @@ ENV NODE_ENV=production \
 USER dsmatrix
 WORKDIR /data/workspace
 EXPOSE 3080
-ENTRYPOINT ["node", "/repo/packages/runner/src/cli.ts"]
+ENTRYPOINT ["/usr/bin/tini", "--", "node", "/repo/packages/runner/src/cli.ts"]
 CMD ["web", "--managed"]

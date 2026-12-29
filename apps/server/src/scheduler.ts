@@ -8,6 +8,7 @@ import type { AutomationStore } from './automation-store.ts'
 import { leaderLockId, type Db } from './db.ts'
 
 const DEFAULT_INTERVAL_MS = 5_000
+const DEFAULT_MAINTENANCE_INTERVAL_MS = 15_000
 
 export interface SchedulerTickSummary {
   enqueued: number
@@ -29,44 +30,50 @@ export function startAutomationScheduler(
   automationStore: AutomationStore,
   options?: {
     intervalMs?: number
+    maintenanceIntervalMs?: number
     onWorkspaceMaintenance?: (now: number) => Promise<{ woken: number; slept: number }>
   },
 ): SchedulerHandle {
   const intervalMs = options?.intervalMs ?? DEFAULT_INTERVAL_MS
-  const lockId = leaderLockId(tenantId, 'automation-scheduler')
+  const maintenanceIntervalMs = options?.maintenanceIntervalMs ?? DEFAULT_MAINTENANCE_INTERVAL_MS
+  const schedulerLockId = leaderLockId(tenantId, 'automation-scheduler')
+  const maintenanceLockId = leaderLockId(tenantId, 'workspace-maintenance')
   let stopped = false
   let timer: ReturnType<typeof setTimeout> | undefined
+  let maintenanceTimer: ReturnType<typeof setTimeout> | undefined
   let inflight: Promise<unknown> = Promise.resolve()
+  let maintenanceInflight: Promise<unknown> = Promise.resolve()
 
-  const runTickBody = async (now: number): Promise<SchedulerTickSummary> => {
-    const base = await automationStore.schedulerTick(now)
-    let wokenWorkspaces = 0
-    let sleptWorkspaces = 0
-    if (options?.onWorkspaceMaintenance !== undefined) {
-      const ws = await options.onWorkspaceMaintenance(now)
-      wokenWorkspaces = ws.woken
-      sleptWorkspaces = ws.slept
+  const runSchedulerOnly = async (now: number) => {
+    let base = { enqueued: 0, skipped: 0, reclaimed: 0, timedOut: 0 }
+    if (db.withLeaderLock !== undefined) {
+      await db.withLeaderLock(schedulerLockId, async () => {
+        base = await automationStore.schedulerTick(now)
+      })
+    } else {
+      base = await automationStore.schedulerTick(now)
     }
-    return { ...base, wokenWorkspaces, sleptWorkspaces }
+    return base
+  }
+
+  const runMaintenanceOnly = async (now: number): Promise<{ woken: number; slept: number }> => {
+    const maintenance = options?.onWorkspaceMaintenance
+    if (maintenance === undefined) return { woken: 0, slept: 0 }
+    let ws = { woken: 0, slept: 0 }
+    if (db.withLeaderLock !== undefined) {
+      await db.withLeaderLock(maintenanceLockId, async () => {
+        ws = await maintenance(now)
+      })
+    } else {
+      ws = await maintenance(now)
+    }
+    return ws
   }
 
   const tickNow = async (now = Date.now()): Promise<SchedulerTickSummary> => {
-    let result: SchedulerTickSummary = {
-      enqueued: 0,
-      skipped: 0,
-      reclaimed: 0,
-      timedOut: 0,
-      wokenWorkspaces: 0,
-      sleptWorkspaces: 0,
-    }
-    if (db.withLeaderLock !== undefined) {
-      await db.withLeaderLock(lockId, async () => {
-        result = await runTickBody(now)
-      })
-    } else {
-      result = await runTickBody(now)
-    }
-    return result
+    const base = await runSchedulerOnly(now)
+    const ws = await runMaintenanceOnly(now)
+    return { ...base, wokenWorkspaces: ws.woken, sleptWorkspaces: ws.slept }
   }
 
   const schedule = (): void => {
@@ -77,12 +84,26 @@ export function startAutomationScheduler(
 
   const runOnce = (): void => {
     if (stopped) return
-    inflight = tickNow()
+    inflight = runSchedulerOnly(Date.now())
       .catch((err: unknown) => { console.error('[automation-scheduler]', err) })
       .finally(() => { schedule() })
   }
 
+  const scheduleMaintenance = (): void => {
+    if (stopped || options?.onWorkspaceMaintenance === undefined) return
+    maintenanceTimer = setTimeout(runMaintenanceOnce, maintenanceIntervalMs)
+    maintenanceTimer.unref()
+  }
+
+  const runMaintenanceOnce = (): void => {
+    if (stopped || options?.onWorkspaceMaintenance === undefined) return
+    maintenanceInflight = runMaintenanceOnly(Date.now())
+      .catch((err: unknown) => { console.error('[workspace-maintenance]', err) })
+      .finally(() => { scheduleMaintenance() })
+  }
+
   schedule()
+  scheduleMaintenance()
 
   return {
     tickNow,
@@ -92,7 +113,11 @@ export function startAutomationScheduler(
         clearTimeout(timer)
         timer = undefined
       }
-      await inflight
+      if (maintenanceTimer !== undefined) {
+        clearTimeout(maintenanceTimer)
+        maintenanceTimer = undefined
+      }
+      await Promise.all([inflight, maintenanceInflight])
     },
   }
 }

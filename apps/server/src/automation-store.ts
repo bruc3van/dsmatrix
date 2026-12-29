@@ -20,6 +20,7 @@ import {
   type OverlapPolicy,
   type PersonalScheduleDisableResult,
   type PersonalScheduleSyncEntry,
+  type QueueDiagnostic,
   type RunnerCompleteRequest,
   type RunnerEventInput,
   type RunnerLeasedRun,
@@ -43,6 +44,8 @@ import type { Metering } from './metering.ts'
 import { toUser, USER_COLUMNS, type Store, type User, type UserRow } from './store.ts'
 
 export const DEFAULT_LEASE_TTL_MS = 120_000
+export const RUNNER_ONLINE_WINDOW_MS = 120_000
+const DEVICE_ONLINE_WINDOW_MS = 180_000
 const MAX_RUNNER_CONCURRENCY = 32
 const MAX_JOB_CONCURRENCY = 20
 const MAX_JOB_ATTEMPTS = 5
@@ -414,18 +417,28 @@ function matchesCron(cron: ParsedCron, parts: ReturnType<typeof localParts>): bo
   return domMatch || dowMatch
 }
 
-function findNextCronMs(cronExpr: string, timeZone: string, afterMs: number): number | null {
+function findNextCronMs(
+  cronExpr: string,
+  timeZone: string,
+  afterMs: number,
+  budget?: { remaining: number },
+): number | null {
   const cron = parseCron(cronExpr)
   // Start at the next whole minute strictly after `afterMs`.
   let candidate = (Math.floor(afterMs / 60_000) + 1) * 60_000
   // Cover at least 4 full years + 2 days so leap-year Feb 29 schedules always resolve.
   const limitMs = afterMs + (4 * 366 + 2) * 86_400_000
-  const maxIterations = 60 * 24 * 366 * 4 + 20_000
+  const maxIterations = 25_000
   for (let i = 0; i < maxIterations && candidate <= limitMs; i += 1) {
+    if (budget !== undefined) {
+      if (budget.remaining <= 0) return null
+      budget.remaining -= 1
+    }
     const parts = localParts(candidate, timeZone)
     if (!cron.months.has(parts.month)) {
-      // Align to the start of the next hour so transitioning into a valid month never skips 00:00-00:59.
-      candidate += (60 - parts.minute) * 60_000
+      // Advance in DST-safe multi-hour jumps across non-matching dates.
+      const jumpMinutes = parts.hour < 22 ? (22 - parts.hour) * 60 - parts.minute : 60 - parts.minute
+      candidate += jumpMinutes * 60_000
       continue
     }
     const dayOk = (cron.domAny && cron.dowAny)
@@ -433,7 +446,8 @@ function findNextCronMs(cronExpr: string, timeZone: string, afterMs: number): nu
       || (cron.dowAny && cron.daysOfMonth.has(parts.day))
       || (!cron.domAny && !cron.dowAny && (cron.daysOfMonth.has(parts.day) || cron.daysOfWeek.has(parts.weekday)))
     if (!dayOk) {
-      candidate += (60 - parts.minute) * 60_000
+      const jumpMinutes = parts.hour < 22 ? (22 - parts.hour) * 60 - parts.minute : 60 - parts.minute
+      candidate += jumpMinutes * 60_000
       continue
     }
     if (!cron.hours.has(parts.hour)) {
@@ -593,7 +607,12 @@ function parseRRule(trimmed: string): ParsedRRule {
   return { freq: freqRaw, interval, byHour, byMinute, byDay, byMonthDay, untilMs }
 }
 
-function findNextRRuleMs(rruleExpr: string, timeZone: string, afterMs: number): number | null {
+function findNextRRuleMs(
+  rruleExpr: string,
+  timeZone: string,
+  afterMs: number,
+  budget?: { remaining: number },
+): number | null {
   const rule = parseRRule(rruleExpr)
   if (rule.untilMs !== null && afterMs >= rule.untilMs) return null
   const anchor = localParts(afterMs, timeZone)
@@ -603,8 +622,12 @@ function findNextRRuleMs(rruleExpr: string, timeZone: string, afterMs: number): 
 
   let candidate = (Math.floor(afterMs / 60_000) + 1) * 60_000
   const maxLimit = rule.untilMs !== null ? Math.min(rule.untilMs, afterMs + (4 * 366 + 2) * 86_400_000) : afterMs + (4 * 366 + 2) * 86_400_000
-  const maxIterations = 60 * 24 * 366 * 4 + 20_000
+  const maxIterations = 25_000
   for (let i = 0; i < maxIterations && candidate <= maxLimit; i += 1) {
+    if (budget !== undefined) {
+      if (budget.remaining <= 0) return null
+      budget.remaining -= 1
+    }
     const parts = localParts(candidate, timeZone)
     const dayOrdinal = Math.floor(Date.UTC(parts.year, parts.month - 1, parts.day) / 86_400_000)
     let freqDayOk = true
@@ -626,7 +649,8 @@ function findNextRRuleMs(rruleExpr: string, timeZone: string, afterMs: number): 
       freqDayOk = false
     }
     if (!freqDayOk) {
-      candidate += (60 - parts.minute) * 60_000
+      const jumpMinutes = parts.hour < 22 ? (22 - parts.hour) * 60 - parts.minute : 60 - parts.minute
+      candidate += jumpMinutes * 60_000
       continue
     }
     if (!rule.byHour.has(parts.hour)) {
@@ -764,9 +788,15 @@ export function computeNextRunAfterFire(kind: ScheduleKind, expr: string, timeZo
   return computeNextRunAt(kind, expr, timeZone, firedAtMs)
 }
 
-export function computeNextRunAt(kind: ScheduleKind, expr: string, timeZone: string, afterMs = Date.now()): number | null {
+export function computeNextRunAt(
+  kind: ScheduleKind,
+  expr: string,
+  timeZone: string,
+  afterMs = Date.now(),
+  budget?: { remaining: number },
+): number | null {
   const trimmed = expr.trim()
-  if (kind === 'cron') return findNextCronMs(trimmed, timeZone, afterMs)
+  if (kind === 'cron') return findNextCronMs(trimmed, timeZone, afterMs, budget)
   if (kind === 'every') {
     const obj = parseJsonObjectSafe(trimmed)
     const intervalMs = obj !== undefined && typeof obj['intervalMs'] === 'number'
@@ -787,16 +817,46 @@ export function computeNextRunAt(kind: ScheduleKind, expr: string, timeZone: str
   }
   if (kind === 'daily') {
     const parsed = parseDailyExpr(trimmed)
-    return findNextCronMs(`${parsed.minute} ${parsed.hour} * * *`, timeZone, afterMs)
+    return findNextCronMs(`${parsed.minute} ${parsed.hour} * * *`, timeZone, afterMs, budget)
   }
   if (kind === 'weekly') {
     const parsed = parseWeeklyExpr(trimmed)
-    return findNextCronMs(`${parsed.minute} ${parsed.hour} * * ${parsed.daysOfWeek.join(',')}`, timeZone, afterMs)
+    return findNextCronMs(`${parsed.minute} ${parsed.hour} * * ${parsed.daysOfWeek.join(',')}`, timeZone, afterMs, budget)
   }
   if (kind === 'rrule') {
-    return findNextRRuleMs(trimmed, timeZone, afterMs)
+    return findNextRRuleMs(trimmed, timeZone, afterMs, budget)
   }
   return null
+}
+
+export function isRunnerOnline(
+  runner: Pick<RunnerRow, 'status' | 'last_seen_at'>,
+  now = Date.now(),
+): boolean {
+  return runner.status === 'active'
+    && runner.last_seen_at !== null
+    && (now - Number(runner.last_seen_at)) <= RUNNER_ONLINE_WINDOW_MS
+}
+
+export function previewScheduleRuns(
+  kind: ScheduleKind,
+  expr: string,
+  timeZone: string,
+  count = 3,
+  now = Date.now(),
+): number[] {
+  validateScheduleExpr(kind, expr, timeZone)
+  const limit = ONE_SHOT_SCHEDULE_KINDS.has(kind) ? 1 : Math.max(1, Math.min(10, Math.floor(count)))
+  const out: number[] = []
+  const budget = { remaining: 25_000 }
+  let cursor = now
+  for (let i = 0; i < limit && budget.remaining > 0; i += 1) {
+    const next = computeNextRunAt(kind, expr, timeZone, cursor, budget)
+    if (next === null || !Number.isFinite(next) || next <= cursor) break
+    out.push(next)
+    cursor = next
+  }
+  return out
 }
 
 function parseEd25519Spki(base64Key: string): { key: KeyObject; canonicalBase64: string } {
@@ -835,6 +895,7 @@ export interface AutomationStoreDeps {
   sealer: Sealer
   approvalStore?: ApprovalStore
   leaseTtlMs?: number
+  queueTimeoutMs?: number
   onRunTerminal?: (run: TaskRunRow) => Promise<void> | void
 }
 
@@ -847,6 +908,13 @@ function normalizeLeaseHolder(holder: LeaseHolder): { kind: 'runner' | 'device';
 export function createAutomationStore(deps: AutomationStoreDeps) {
   const { db, tenantId, artifactsDir, store, composer, metering, knowledgeStore, gateway, sealer, approvalStore, onRunTerminal } = deps
   const leaseTtlMs = deps.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS
+  const queueTimeoutMs = deps.queueTimeoutMs ?? (24 * 60 * 60_000)
+  const MAX_REVOKE_RETRIES_PER_TICK = 5
+  const MAX_REVOKE_RETRY_BUDGET_MS = 15_000
+  const MAX_REVOKE_RETRY_STATE_ENTRIES = 2000
+  const REVOKE_RETRY_BASE_BACKOFF_MS = 60_000
+  const REVOKE_RETRY_MAX_BACKOFF_MS = 15 * 60_000
+  const revokeRetryState = new Map<string, { attempts: number; nextRetryAt: number }>()
 
   const emitRunTerminal = (run: TaskRunRow | undefined): void => {
     if (onRunTerminal === undefined || run === undefined) return
@@ -862,17 +930,35 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     return chain.includes(runnerDeptId)
   }
 
-  async function revokeRunCredentials(runId: string, sealedGatewayKey?: string | null): Promise<void> {
-    let keyToRevoke: string | undefined
-    if (sealedGatewayKey !== undefined && sealedGatewayKey !== null && sealedGatewayKey !== '') {
-      keyToRevoke = sealer.open(sealedGatewayKey)
-    } else {
+  async function revokeRunCredentials(
+    runId: string,
+    sealedGatewayKey?: string | null,
+    options?: { auditFailure?: boolean; attempt?: number },
+  ): Promise<boolean> {
+    let rawSealed = sealedGatewayKey !== undefined && sealedGatewayKey !== null && sealedGatewayKey !== ''
+      ? sealedGatewayKey
+      : undefined
+    if (rawSealed === undefined) {
       const row = await db.get<{ gateway_key_sealed: string | null }>(
         'SELECT gateway_key_sealed FROM task_runs WHERE tenant_id = $1 AND id = $2',
         [tenantId, runId],
       )
       if (row?.gateway_key_sealed !== undefined && row?.gateway_key_sealed !== null && row.gateway_key_sealed !== '') {
-        keyToRevoke = sealer.open(row.gateway_key_sealed)
+        rawSealed = row.gateway_key_sealed
+      }
+    }
+    let keyToRevoke: string | undefined
+    if (rawSealed !== undefined) {
+      try {
+        keyToRevoke = sealer.open(rawSealed)
+      } catch (openErr) {
+        console.warn('[automation] failed to decrypt sealed gateway key for run', runId, openErr)
+        await store.audit({
+          actorType: 'system',
+          action: 'gateway.key.decrypt_failed',
+          target: runId,
+          detail: { reason: openErr instanceof Error ? openErr.message : String(openErr) },
+        }).catch(() => undefined)
       }
     }
     await db.run('DELETE FROM proxy_keys WHERE tenant_id = $1 AND run_id = $2', [tenantId, runId])
@@ -885,17 +971,25 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
       } catch (err) {
         clearSealed = false
         console.warn('[automation] failed to revoke LiteLLM virtual key for run', runId, err)
-        await store.audit({
-          actorType: 'system',
-          action: 'gateway.key.revoke_failed',
-          target: runId,
-          detail: { gateway: gateway.kind, reason: err instanceof Error ? err.message : String(err) },
-        }).catch(() => undefined)
+        if (options?.auditFailure !== false) {
+          await store.audit({
+            actorType: 'system',
+            action: 'gateway.key.revoke_failed',
+            target: runId,
+            detail: {
+              gateway: gateway.kind,
+              ...(options?.attempt !== undefined ? { attempt: options.attempt } : {}),
+              reason: err instanceof Error ? err.message : String(err),
+            },
+          }).catch(() => undefined)
+        }
       }
     }
     if (clearSealed) {
       await db.run('UPDATE task_runs SET gateway_key_sealed = NULL WHERE tenant_id = $1 AND id = $2', [tenantId, runId])
+      revokeRetryState.delete(runId)
     }
+    return clearSealed
   }
 
   async function summarizeRunUsage(runId: string): Promise<{ inputTokens: number; cacheReadTokens: number; outputTokens: number; costMicros: number; mcpCalls: number }> {
@@ -1157,7 +1251,13 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
 
   // ---------- scheduled jobs ----------
 
-  async function listJobs(): Promise<ScheduledJobRow[]> {
+  async function listJobs(filter?: { ownerUserId?: string }): Promise<ScheduledJobRow[]> {
+    if (filter?.ownerUserId !== undefined && filter.ownerUserId !== '') {
+      return db.all<ScheduledJobRow>(
+        'SELECT * FROM scheduled_jobs WHERE tenant_id = $1 AND owner_user_id = $2 ORDER BY created_at DESC',
+        [tenantId, filter.ownerUserId],
+      )
+    }
     return db.all<ScheduledJobRow>('SELECT * FROM scheduled_jobs WHERE tenant_id = $1 ORDER BY created_at DESC', [tenantId])
   }
 
@@ -1460,6 +1560,7 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     userId?: string
     includeTriggeredBy?: boolean
     runnerId?: string
+    deniedOnly?: boolean
     limit?: number
   } = {}): Promise<TaskRunRow[]> {
     const params: Param[] = [tenantId]
@@ -1483,6 +1584,9 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     if (filter.runnerId !== undefined && filter.runnerId !== '') {
       params.push(filter.runnerId)
       where += ' AND runner_id = $' + String(params.length)
+    }
+    if (filter.deniedOnly === true) {
+      where += ' AND denial_count > 0'
     }
     const limit = Math.max(1, Math.min(200, Math.floor(filter.limit ?? 100)))
     return db.all<TaskRunRow>(
@@ -2748,6 +2852,71 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     return latestRun
   }
 
+  async function cancelRunsForWorkspaceOrDevice(input: {
+    workspaceId?: string
+    deviceId?: string
+    reason: string
+    now?: number
+  }): Promise<number> {
+    const workspaceId = input.workspaceId?.trim() ?? ''
+    const deviceId = input.deviceId?.trim() ?? ''
+    if (workspaceId === '' && deviceId === '') return 0
+    const now = input.now ?? Date.now()
+    const params: Param[] = [tenantId]
+    const matchParts: string[] = []
+    if (workspaceId !== '') {
+      params.push(workspaceId)
+      matchParts.push(`target_workspace_id = $${String(params.length)}`)
+    }
+    if (deviceId !== '') {
+      params.push(deviceId)
+      matchParts.push(`device_id = $${String(params.length)}`)
+    }
+    const runs = await db.all<TaskRunRow>(
+      `SELECT * FROM task_runs
+       WHERE tenant_id = $1
+         AND (${matchParts.join(' OR ')})
+         AND status IN ('queued', 'leased', 'running', 'awaiting_approval', 'awaiting_takeover')`,
+      params,
+    )
+    const reason = input.reason.slice(0, 128)
+    let cancelledCount = 0
+    for (const run of runs) {
+      try {
+        const updated = await db.run(
+          `UPDATE task_runs
+           SET status = 'cancelled',
+               cancelled = 1,
+               final_reason = $1,
+               error_summary = COALESCE(error_summary, $1),
+               finished_at = $2,
+               lease_token = NULL,
+               lease_expires_at = NULL
+           WHERE tenant_id = $3
+             AND id = $4
+             AND status IN ('queued', 'leased', 'running', 'awaiting_approval', 'awaiting_takeover')`,
+          [reason, now, tenantId, run.id],
+        )
+        if (updated !== 1) continue
+        cancelledCount += 1
+        await revokeRunCredentials(run.id)
+        if (approvalStore !== undefined) {
+          await approvalStore.cancelPendingApprovalsForRun(run.id, reason, now)
+        }
+        if (run.job_id !== null) {
+          await db.run(
+            "UPDATE scheduled_jobs SET last_run_at = $1, last_run_status = 'cancelled', updated_at = $1 WHERE tenant_id = $2 AND id = $3",
+            [now, tenantId, run.job_id],
+          )
+        }
+        emitRunTerminal(await getRun(run.id))
+      } catch (cancelErr) {
+        console.warn('[automation] cancelRunsForWorkspaceOrDevice failed for run', run.id, cancelErr)
+      }
+    }
+    return cancelledCount
+  }
+
   async function pauseAndRevokeForOffboard(ownerUserId: string): Promise<{ pausedServiceAccounts: string[]; pausedJobs: number; revokedRuns: number; reassignedApprovals: number }> {
     const pausedServiceAccounts = await store.pauseServiceAccountsByOwner(ownerUserId)
     const affectedUserIds = [ownerUserId, ...pausedServiceAccounts]
@@ -3008,6 +3177,148 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
       }
     }
 
+    // 3. Clean up queued runs whose target user/device/workspace is unavailable or that exceeded queue timeout.
+    const orphanedQueued = await db.all<TaskRunRow>(
+      `SELECT r.*
+       FROM task_runs r
+       LEFT JOIN users u ON u.tenant_id = r.tenant_id AND u.id = r.user_id
+       LEFT JOIN devices d ON d.tenant_id = r.tenant_id AND d.id = r.device_id
+       LEFT JOIN web_workspaces w ON w.tenant_id = r.tenant_id AND w.id = r.target_workspace_id
+       WHERE r.tenant_id = $1
+         AND r.status = 'queued'
+         AND (
+           u.id IS NULL OR u.status <> 'active'
+           OR (r.device_id IS NOT NULL AND (d.id IS NULL OR d.status <> 'active'))
+           OR (r.target_workspace_id IS NOT NULL AND w.id IS NULL)
+         )
+       LIMIT 100`,
+      [tenantId],
+    )
+    for (const run of orphanedQueued) {
+      try {
+        const updated = await db.run(
+          `UPDATE task_runs
+           SET status = 'failed',
+               final_reason = 'target_unavailable',
+               error_summary = COALESCE(error_summary, 'target_unavailable'),
+               finished_at = $1
+           WHERE tenant_id = $2 AND id = $3 AND status = 'queued'`,
+          [now, tenantId, run.id],
+        )
+        if (updated !== 1) continue
+        if (approvalStore !== undefined) {
+          await approvalStore.cancelPendingApprovalsForRun(run.id, 'target_unavailable', now)
+        }
+        if (run.job_id !== null) {
+          await db.run(
+            "UPDATE scheduled_jobs SET last_run_at = $1, last_run_status = 'failed', updated_at = $1 WHERE tenant_id = $2 AND id = $3",
+            [now, tenantId, run.job_id],
+          )
+        }
+        await store.audit({
+          actorType: 'system',
+          action: 'run.target_unavailable',
+          target: run.id,
+          detail: { userId: run.user_id, deviceId: run.device_id ?? '', workspaceId: run.target_workspace_id ?? '' },
+        }).catch(() => undefined)
+        emitRunTerminal(await getRun(run.id))
+      } catch (orphanErr) {
+        console.warn('[automation] schedulerTick orphaned queued run cleanup failed for run', run.id, orphanErr)
+      }
+    }
+
+    const queueCutoff = now - queueTimeoutMs
+    const staleQueued = await db.all<TaskRunRow>(
+      `SELECT * FROM task_runs
+       WHERE tenant_id = $1 AND status = 'queued' AND queued_at <= $2
+       LIMIT 100`,
+      [tenantId, queueCutoff],
+    )
+    for (const run of staleQueued) {
+      try {
+        const updated = await db.run(
+          `UPDATE task_runs
+           SET status = 'timed_out',
+               timed_out = 1,
+               final_reason = 'queue_timeout',
+               error_summary = COALESCE(error_summary, 'queue_timeout'),
+               finished_at = $1
+           WHERE tenant_id = $2 AND id = $3 AND status = 'queued'`,
+          [now, tenantId, run.id],
+        )
+        if (updated !== 1) continue
+        if (approvalStore !== undefined) {
+          await approvalStore.cancelPendingApprovalsForRun(run.id, 'queue_timeout', now)
+        }
+        if (run.job_id !== null) {
+          await db.run(
+            "UPDATE scheduled_jobs SET last_run_at = $1, last_run_status = 'timed_out', updated_at = $1 WHERE tenant_id = $2 AND id = $3",
+            [now, tenantId, run.job_id],
+          )
+        }
+        timedOut += 1
+        await store.audit({
+          actorType: 'system',
+          action: 'run.queue_timed_out',
+          target: run.id,
+          detail: { queuedAt: Number(run.queued_at), queueTimeoutMs },
+        }).catch(() => undefined)
+        emitRunTerminal(await getRun(run.id))
+      } catch (staleErr) {
+        console.warn('[automation] schedulerTick stale queued run cleanup failed for run', run.id, staleErr)
+      }
+    }
+
+    // 4. Retry LiteLLM virtual key revocations that previously failed on terminal runs.
+    if (gateway !== undefined && gateway.kind === 'litellm') {
+      const pendingRevokes = await db.all<{ id: string; gateway_key_sealed: string | null }>(
+        `SELECT id, gateway_key_sealed FROM task_runs
+         WHERE tenant_id = $1
+           AND gateway_key_sealed IS NOT NULL
+           AND status IN ('succeeded', 'failed', 'cancelled', 'timed_out', 'handed_off')
+         ORDER BY finished_at ASC
+         LIMIT 50`,
+        [tenantId],
+      )
+      let attempted = 0
+      const retryStartWallMs = Date.now()
+      for (const row of pendingRevokes) {
+        if (attempted >= MAX_REVOKE_RETRIES_PER_TICK) break
+        if (attempted > 0 && Date.now() - retryStartWallMs >= MAX_REVOKE_RETRY_BUDGET_MS) break
+        const prev = revokeRetryState.get(row.id)
+        if (prev !== undefined && prev.nextRetryAt > now) continue
+        attempted += 1
+        const nextAttempt = (prev?.attempts ?? 0) + 1
+        const shouldAudit = nextAttempt === 1
+          || nextAttempt === 3
+          || nextAttempt === 5
+          || (nextAttempt >= 10 && nextAttempt % 10 === 0)
+        let revoked = false
+        try {
+          revoked = await revokeRunCredentials(row.id, row.gateway_key_sealed, {
+            auditFailure: shouldAudit,
+            attempt: nextAttempt,
+          })
+        } catch (revokeErr) {
+          console.warn('[automation] schedulerTick credential revoke retry failed for run', row.id, revokeErr)
+        }
+        if (revoked) {
+          revokeRetryState.delete(row.id)
+        } else {
+          const backoffMs = Math.min(
+            REVOKE_RETRY_MAX_BACKOFF_MS,
+            REVOKE_RETRY_BASE_BACKOFF_MS * (2 ** Math.min(nextAttempt - 1, 10)),
+          )
+          revokeRetryState.delete(row.id)
+          revokeRetryState.set(row.id, { attempts: nextAttempt, nextRetryAt: now + backoffMs })
+          if (revokeRetryState.size > MAX_REVOKE_RETRY_STATE_ENTRIES) {
+            const oldestKey = revokeRetryState.keys().next().value
+            if (oldestKey !== undefined) revokeRetryState.delete(oldestKey)
+          }
+        }
+      }
+    }
+
     return { enqueued, skipped, reclaimed, timedOut }
   }
 
@@ -3232,6 +3543,318 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     return updated
   }
 
+  async function listActiveRunCountsByRunner(): Promise<Map<string, number>> {
+    const rows = await db.all<{ runner_id: string; n: number }>(
+      `SELECT runner_id, COUNT(*) AS n
+       FROM task_runs
+       WHERE tenant_id = $1 AND runner_id IS NOT NULL
+         AND status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')
+       GROUP BY runner_id`,
+      [tenantId],
+    )
+    return new Map(rows.map((r) => [r.runner_id, Number(r.n ?? 0)]))
+  }
+
+  function buildDepartmentSubtreeMatcher(deptRows: ReadonlyArray<{ id: string; parent_id: string | null }>) {
+    const parentById = new Map(deptRows.map((d) => [d.id, d.parent_id]))
+    return (userDeptId: string | null, runnerDeptId: string | null): boolean => {
+      if (runnerDeptId === null || runnerDeptId === '') return true
+      if (userDeptId === null || userDeptId === '') return false
+      const seen = new Set<string>()
+      let cur: string | null = userDeptId
+      while (cur !== null && !seen.has(cur)) {
+        if (cur === runnerDeptId) return true
+        seen.add(cur)
+        cur = parentById.get(cur) ?? null
+      }
+      return false
+    }
+  }
+
+  function evaluateRunnerDispatchSync(input: {
+    runners: readonly RunnerRow[]
+    activeByRunner: ReadonlyMap<string, number>
+    inDept: (userDeptId: string | null, runnerDeptId: string | null) => boolean
+    ownerDeptId: string | null
+    ownerStatus: string
+    requiredLabels: readonly string[]
+    jobActiveCount: number
+    jobMaxConcurrency: number
+    now: number
+  }): QueueDiagnostic {
+    const nonRevokedRunners = input.runners.filter((r) => r.status !== 'revoked')
+    const onlineRunners = nonRevokedRunners.filter((r) => isRunnerOnline(r, input.now))
+    const base = {
+      totalOnlineRunners: onlineRunners.length,
+      totalRegisteredRunners: nonRevokedRunners.length,
+    }
+    if (input.ownerStatus !== 'active') {
+      return { code: 'service_account_disabled', matchedOnlineRunners: 0, ...base }
+    }
+    if (nonRevokedRunners.length === 0) {
+      return { code: 'no_registered_runners', matchedOnlineRunners: 0, ...base }
+    }
+    if (onlineRunners.length === 0) {
+      return { code: 'no_online_runners', matchedOnlineRunners: 0, ...base }
+    }
+    const deptMatched = onlineRunners.filter((r) => input.inDept(input.ownerDeptId, r.department_id))
+    if (deptMatched.length === 0) {
+      return { code: 'no_matching_department_runner', matchedOnlineRunners: 0, ...base }
+    }
+    const required = input.requiredLabels.map((l) => l.trim().toLowerCase()).filter(Boolean)
+    const labelMatched = deptMatched.filter((r) => {
+      const labels = new Set((parseJsonStringArray(r.labels_json) ?? []).map((s) => s.toLowerCase()))
+      return required.every((req) => labels.has(req))
+    })
+    if (labelMatched.length === 0) {
+      const availableLabels = new Set<string>()
+      for (const r of deptMatched) {
+        for (const lb of parseJsonStringArray(r.labels_json) ?? []) availableLabels.add(lb.toLowerCase())
+      }
+      const missingLabels = required.filter((req) => !availableLabels.has(req))
+      return {
+        code: 'no_matching_label_runner',
+        matchedOnlineRunners: 0,
+        ...base,
+        ...(missingLabels.length > 0 ? { missingLabels } : { missingLabels: required }),
+      }
+    }
+    if (input.jobMaxConcurrency > 0 && input.jobActiveCount >= input.jobMaxConcurrency) {
+      return { code: 'job_concurrency_full', matchedOnlineRunners: labelMatched.length, ...base }
+    }
+    const hasFreeSlot = labelMatched.some((r) => (input.activeByRunner.get(r.id) ?? 0) < Number(r.max_concurrency))
+    if (!hasFreeSlot) {
+      return { code: 'runner_capacity_full', matchedOnlineRunners: labelMatched.length, ...base }
+    }
+    return { code: 'ready', matchedOnlineRunners: labelMatched.length, ...base }
+  }
+
+  async function diagnoseRunnerDispatch(input: {
+    ownerDeptId: string | null
+    ownerStatus?: string
+    requiredLabels: readonly string[]
+    jobId?: string | null
+    jobMaxConcurrency?: number
+    now?: number
+  }): Promise<QueueDiagnostic> {
+    const now = input.now ?? Date.now()
+    const [runners, activeByRunner, deptRows, jobActiveRow] = await Promise.all([
+      listRunners(),
+      listActiveRunCountsByRunner(),
+      db.all<{ id: string; parent_id: string | null }>('SELECT id, parent_id FROM departments WHERE tenant_id = $1', [tenantId]),
+      input.jobId !== undefined && input.jobId !== null && input.jobId !== ''
+        ? db.get<{ n: number }>(
+            "SELECT COUNT(*) AS n FROM task_runs WHERE tenant_id = $1 AND job_id = $2 AND status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')",
+            [tenantId, input.jobId],
+          )
+        : Promise.resolve(undefined),
+    ])
+    const inDept = buildDepartmentSubtreeMatcher(deptRows)
+    return evaluateRunnerDispatchSync({
+      runners,
+      activeByRunner,
+      inDept,
+      ownerDeptId: input.ownerDeptId,
+      ownerStatus: input.ownerStatus ?? 'active',
+      requiredLabels: input.requiredLabels,
+      jobActiveCount: Number(jobActiveRow?.n ?? 0),
+      jobMaxConcurrency: input.jobMaxConcurrency ?? 0,
+      now,
+    })
+  }
+
+  async function diagnoseQueuedRuns(runs: readonly TaskRunRow[], now = Date.now()): Promise<Map<string, QueueDiagnostic>> {
+    const queued = runs.filter((r) => r.status === 'queued' && r.cancelled === 0)
+    const out = new Map<string, QueueDiagnostic>()
+    if (queued.length === 0) return out
+
+    const workspaceIds = [...new Set(queued.map((r) => r.target_workspace_id).filter((id): id is string => id !== null && id !== ''))]
+    const wsRows = workspaceIds.length > 0
+      ? await db.all<{ id: string; status: string; device_id: string | null; pending_workspace_kind: string | null }>(
+          `SELECT id, status, device_id, pending_workspace_kind FROM web_workspaces WHERE tenant_id = $1 AND id IN (${workspaceIds.map((_, i) => '$' + String(i + 2)).join(', ')})`,
+          [tenantId, ...workspaceIds],
+        )
+      : []
+    const workspaceById = new Map(wsRows.map((w) => [w.id, w]))
+
+    const deviceIds = [
+      ...new Set([
+        ...queued.map((r) => r.device_id).filter((id): id is string => id !== null && id !== ''),
+        ...wsRows.map((w) => w.device_id).filter((id): id is string => id !== null && id !== ''),
+      ]),
+    ]
+    const headlessRuns = queued.filter((r) => r.device_id === null && r.target_workspace_id === null)
+    const userIds = [...new Set(headlessRuns.map((r) => r.user_id))]
+    const jobIds = [...new Set(headlessRuns.map((r) => r.job_id).filter((id): id is string => id !== null && id !== ''))]
+
+    const [runners, activeByRunner, deptRows, users, jobRows, jobActiveRows, deviceRows] = await Promise.all([
+      headlessRuns.length > 0 ? listRunners() : Promise.resolve([] as RunnerRow[]),
+      headlessRuns.length > 0 ? listActiveRunCountsByRunner() : Promise.resolve(new Map<string, number>()),
+      headlessRuns.length > 0
+        ? db.all<{ id: string; parent_id: string | null }>('SELECT id, parent_id FROM departments WHERE tenant_id = $1', [tenantId])
+        : Promise.resolve([] as Array<{ id: string; parent_id: string | null }>),
+      userIds.length > 0 ? store.usersByIds(userIds) : Promise.resolve([] as User[]),
+      jobIds.length > 0
+        ? db.all<{ id: string; max_concurrency: number }>(
+            `SELECT id, max_concurrency FROM scheduled_jobs WHERE tenant_id = $1 AND id IN (${jobIds.map((_, i) => '$' + String(i + 2)).join(', ')})`,
+            [tenantId, ...jobIds],
+          )
+        : Promise.resolve([] as Array<{ id: string; max_concurrency: number }>),
+      jobIds.length > 0
+        ? db.all<{ job_id: string; n: number }>(
+            `SELECT job_id, COUNT(*) AS n FROM task_runs WHERE tenant_id = $1 AND job_id IN (${jobIds.map((_, i) => '$' + String(i + 2)).join(', ')}) AND status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover') GROUP BY job_id`,
+            [tenantId, ...jobIds],
+          )
+        : Promise.resolve([] as Array<{ job_id: string; n: number }>),
+      deviceIds.length > 0
+        ? db.all<{ id: string; status: string; last_seen_at: number | null }>(
+            `SELECT id, status, last_seen_at FROM devices WHERE tenant_id = $1 AND id IN (${deviceIds.map((_, i) => '$' + String(i + 2)).join(', ')})`,
+            [tenantId, ...deviceIds],
+          )
+        : Promise.resolve([] as Array<{ id: string; status: string; last_seen_at: number | null }>),
+    ])
+
+    const inDept = buildDepartmentSubtreeMatcher(deptRows)
+    const userById = new Map(users.map((u) => [u.id, u]))
+    const jobMaxById = new Map(jobRows.map((j) => [j.id, Number(j.max_concurrency ?? 1)]))
+    const jobActiveById = new Map(jobActiveRows.map((j) => [j.job_id, Number(j.n ?? 0)]))
+    const deviceById = new Map(deviceRows.map((d) => [d.id, d]))
+
+    for (const run of queued) {
+      let effectiveDeviceId: string | null = run.device_id
+      const targetWsId = run.target_workspace_id
+      if (targetWsId !== null && targetWsId !== undefined && targetWsId !== '') {
+        const ws = workspaceById.get(targetWsId)
+        if (ws === undefined || ws.status !== 'running' || ws.device_id === null || ws.pending_workspace_kind !== null) {
+          out.set(run.id, {
+            code: 'workspace_starting',
+            matchedOnlineRunners: 0,
+            totalOnlineRunners: 0,
+            totalRegisteredRunners: 0,
+          })
+          continue
+        }
+        effectiveDeviceId = effectiveDeviceId ?? ws.device_id
+      }
+      if (effectiveDeviceId !== null && effectiveDeviceId !== '') {
+        const dev = deviceById.get(effectiveDeviceId)
+        const devOnline = dev !== undefined
+          && dev.status === 'active'
+          && dev.last_seen_at !== null
+          && (now - Number(dev.last_seen_at)) <= DEVICE_ONLINE_WINDOW_MS
+        out.set(run.id, {
+          code: devOnline ? 'waiting_device_slot' : 'target_device_offline',
+          matchedOnlineRunners: 0,
+          totalOnlineRunners: 0,
+          totalRegisteredRunners: 0,
+        })
+        continue
+      }
+      const owner = userById.get(run.user_id)
+      const requiredLabels = parseJsonStringArray(run.required_labels_json) ?? []
+      out.set(run.id, evaluateRunnerDispatchSync({
+        runners,
+        activeByRunner,
+        inDept,
+        ownerDeptId: owner?.department_id ?? null,
+        ownerStatus: owner?.status ?? 'disabled',
+        requiredLabels,
+        jobActiveCount: run.job_id !== null ? (jobActiveById.get(run.job_id) ?? 0) : 0,
+        jobMaxConcurrency: run.job_id !== null ? (jobMaxById.get(run.job_id) ?? 1) : 0,
+        now,
+      }))
+    }
+    return out
+  }
+
+  async function checkArchiveMaintainPermission(
+    ownerPerson: User,
+    spaceId: string | null,
+    prefix: string | null,
+  ): Promise<boolean> {
+    if (spaceId === null || spaceId === '') return true
+    const cleanPrefix = prefix !== null ? prefix.replace(/^\/+|\/+$/g, '') : ''
+    const probePath = cleanPrefix !== '' ? cleanPrefix + '/.archive-probe' : '.archive-probe'
+    try {
+      await knowledgeStore.assertPathPermission(ownerPerson, spaceId, probePath, 'maintain')
+      return true
+    } catch (_permErr) {
+      // Missing maintain permission on archive target space returns false for preview diagnostics.
+      return false
+    }
+  }
+
+  async function listOwnedServiceAccounts(humanOwnerUserId: string): Promise<Array<{ id: string; name: string; status: string; department_id: string | null }>> {
+    return db.all<{ id: string; name: string; status: string; department_id: string | null }>(
+      `SELECT s.id, s.name, s.status, s.department_id
+       FROM users s
+       INNER JOIN users o ON o.tenant_id = s.tenant_id AND o.id = s.owner_user_id
+       WHERE s.tenant_id = $1
+         AND s.account_kind = 'service'
+         AND s.owner_user_id = $2
+         AND o.account_kind = 'human'
+         AND o.status = 'active'
+         AND o.role NOT IN ('secadmin', 'auditor')
+       ORDER BY s.name ASC`,
+      [tenantId, humanOwnerUserId],
+    )
+  }
+
+  async function isServiceAccountOwnedBy(serviceAccountId: string, humanOwnerUserId: string): Promise<boolean> {
+    const row = await db.get<{ id: string }>(
+      `SELECT s.id
+       FROM users s
+       INNER JOIN users o ON o.tenant_id = s.tenant_id AND o.id = s.owner_user_id
+       WHERE s.tenant_id = $1
+         AND s.id = $2
+         AND s.account_kind = 'service'
+         AND s.owner_user_id = $3
+         AND o.account_kind = 'human'
+         AND o.status = 'active'
+         AND o.role NOT IN ('secadmin', 'auditor')`,
+      [tenantId, serviceAccountId, humanOwnerUserId],
+    )
+    return row !== undefined
+  }
+
+  async function listManagedJobsByServiceOwner(humanOwnerUserId: string): Promise<Array<ScheduledJobRow & { serviceAccountName: string }>> {
+    const svcs = await listOwnedServiceAccounts(humanOwnerUserId)
+    if (svcs.length === 0) return []
+    const svcNameById = new Map(svcs.map((s) => [s.id, s.name]))
+    const ph = svcs.map((_, i) => '$' + String(i + 2)).join(', ')
+    const rows = await db.all<ScheduledJobRow>(
+      `SELECT * FROM scheduled_jobs WHERE tenant_id = $1 AND source_kind = 'managed' AND owner_user_id IN (${ph}) ORDER BY created_at DESC`,
+      [tenantId, ...svcs.map((s) => s.id)],
+    )
+    return rows.map((r) => ({ ...r, serviceAccountName: svcNameById.get(r.owner_user_id) ?? r.owner_user_id }))
+  }
+
+  async function listRunsForOwnedServiceAccounts(
+    humanOwnerUserId: string,
+    filter: { status?: string; limit?: number } = {},
+  ): Promise<{ runs: TaskRunRow[]; serviceNameById: Map<string, string> }> {
+    const svcs = await listOwnedServiceAccounts(humanOwnerUserId)
+    const serviceNameById = new Map(svcs.map((s) => [s.id, s.name]))
+    if (svcs.length === 0) return { runs: [], serviceNameById }
+    const limit = Math.max(1, Math.min(200, filter.limit ?? 50))
+    const params: Param[] = [tenantId]
+    const ph = svcs.map((s) => {
+      params.push(s.id)
+      return '$' + String(params.length)
+    }).join(', ')
+    const clauses: string[] = ['tenant_id = $1', `user_id IN (${ph})`]
+    if (filter.status !== undefined && filter.status !== '') {
+      params.push(filter.status)
+      clauses.push(`status = $${String(params.length)}`)
+    }
+    params.push(limit)
+    const runs = await db.all<TaskRunRow>(
+      `SELECT * FROM task_runs WHERE ${clauses.join(' AND ')} ORDER BY queued_at DESC LIMIT $${String(params.length)}`,
+      params,
+    )
+    return { runs, serviceNameById }
+  }
+
   return {
     isUserInDepartmentSubtree,
     revokeRunCredentials,
@@ -3239,6 +3862,14 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     createRunnerToken,
     revokeRunnerToken,
     listRunners,
+    listActiveRunCountsByRunner,
+    diagnoseRunnerDispatch,
+    diagnoseQueuedRuns,
+    checkArchiveMaintainPermission,
+    listOwnedServiceAccounts,
+    isServiceAccountOwnedBy,
+    listManagedJobsByServiceOwner,
+    listRunsForOwnedServiceAccounts,
     getRunner,
     registerRunner,
     authenticateRunnerProof,
@@ -3265,6 +3896,7 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     attachRunArtifact,
     completeRun,
     cancelRun,
+    cancelRunsForWorkspaceOrDevice,
     pauseAndRevokeForOffboard,
     schedulerTick,
     isSkillDigestAllowedForRun,

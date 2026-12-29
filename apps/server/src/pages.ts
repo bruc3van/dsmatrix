@@ -197,12 +197,17 @@ const PORTAL_STYLE = SHARED_TOKENS_CSS
 
 export const DOWNLOAD_PORTAL_CSS = PORTAL_STYLE
 
+function escapeHtmlEmailSafe(value: string): string {
+  return escapeHtml(value).replaceAll('@', '&#64;')
+}
+
 function page(lang: PageLanguage, title: string, body: string, host: string, options?: { mainClass?: string; scriptSrc?: string }): string {
   const mainAttr = options?.mainClass ? ' class="' + escapeHtml(options.mainClass) + '"' : ''
   const scriptTag = options?.scriptSrc ? '<script src="' + escapeHtml(options.scriptSrc) + '" defer></script>' : ''
   return '<!doctype html><html lang="' + (lang === 'zh' ? 'zh-CN' : 'en') + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
     + '<meta name="color-scheme" content="light dark"><title>' + escapeHtml(title) + '</title><link rel="stylesheet" href="/v1/assets/auth-pages.css"></head><body>'
-    + '<main' + mainAttr + '>' + body + '</main>'
+    // Disable CDN email obfuscation (e.g. Cloudflare) because strict default-src 'none' CSP blocks injected decoder scripts.
+    + '<!--email_off--><main' + mainAttr + '>' + body + '</main><!--/email_off-->'
     + '<footer>' + LOCK + '<span>' + escapeHtml(host !== '' ? host : 'DSMatrix') + '</span></footer>'
     + scriptTag
     + '</body></html>'
@@ -315,7 +320,10 @@ export function changePasswordPage(options: ChangePasswordPageOptions): string {
   const zh = options.lang === 'zh'
   const t = (chinese: string, english: string): string => zh ? chinese : english
   const heading = t('修改初始密码', 'Change initial password')
-  const lead = t('首次使用密码登录须设置新密码（' + options.email + '）', 'Set a new password before continuing (' + options.email + ')')
+  const safeEmail = escapeHtmlEmailSafe(options.email)
+  const leadHtml = zh
+    ? '首次使用密码登录须设置新密码（' + safeEmail + '）'
+    : 'Set a new password before continuing (' + safeEmail + ')'
   const errorBox = options.errorMessage ? '<div class="alert-error" role="alert">' + escapeHtml(options.errorMessage) + '</div>' : ''
   const form = '<form class="form-block" method="post" action="/v1/auth/password/change">'
     + '<input type="hidden" name="flow" value="' + escapeHtml(options.flowId) + '">'
@@ -327,7 +335,7 @@ export function changePasswordPage(options: ChangePasswordPageOptions): string {
     + '<button type="submit">' + t('保存并继续登录', 'Save and continue') + '</button></form>'
   return page(options.lang, heading,
     '<div class="identity">' + renderCardBrandMark(options.branding) + '</div>'
-    + '<h1>' + escapeHtml(heading) + '</h1><p class="lead">' + escapeHtml(lead) + '</p>'
+    + '<h1>' + escapeHtml(heading) + '</h1><p class="lead">' + leadHtml + '</p>'
     + errorBox + form,
     options.host)
 }
@@ -737,10 +745,11 @@ export function deviceConfirmPage(options: DeviceConfirmPageOptions): string {
   const t = (chinese: string, english: string): string => zh ? chinese : english
   const orgName = zh && options.organization === 'My Organisation' ? '我的组织' : options.organization
   const heading = t('确认授权命令行设备', 'Confirm device authorization')
-  const lead = t(
-    '你正在以 ' + options.userLabel + ' 的身份授权终端登录 ' + orgName + '，请核对授权码后决定',
-    'You are authorizing a terminal device to sign in to ' + orgName + ' as ' + options.userLabel + '.',
-  )
+  const safeUserLabel = escapeHtmlEmailSafe(options.userLabel)
+  const safeOrgName = escapeHtml(orgName)
+  const leadHtml = zh
+    ? '你正在以 ' + safeUserLabel + ' 的身份授权终端登录 ' + safeOrgName + '，请核对授权码后决定'
+    : 'You are authorizing a terminal device to sign in to ' + safeOrgName + ' as ' + safeUserLabel + '.'
   const form = '<div class="device-code">' + escapeHtml(options.userCode) + '</div>'
     + '<form class="form-block" method="post" action="/v1/auth/device/decision">'
     + '<input type="hidden" name="flow" value="' + escapeHtml(options.flowId) + '">'
@@ -749,7 +758,7 @@ export function deviceConfirmPage(options: DeviceConfirmPageOptions): string {
     + '</form>'
   return page(options.lang, heading,
     '<div class="identity">' + renderCardBrandMark(options.branding) + '</div>'
-    + '<h1>' + escapeHtml(heading) + '</h1><p class="lead">' + escapeHtml(lead) + '</p>'
+    + '<h1>' + escapeHtml(heading) + '</h1><p class="lead">' + leadHtml + '</p>'
     + form,
     options.host)
 }

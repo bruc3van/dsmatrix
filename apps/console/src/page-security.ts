@@ -1045,7 +1045,7 @@ export async function render(ctx: SecurityContext, rawTab = 'overview'): Promise
                   gw.ruleOverrides ??= {}
                   gw.ruleOverrides[r.id] = { ...(gw.ruleOverrides[r.id] ?? {}), action: parseDlpAction(v) }
                   markDirty()
-                }, r.name)
+                }, r.name, 'small')
               : badge(dlpActionLabel(current), 'plain')
           } },
         ], builtinRules),
@@ -1367,7 +1367,7 @@ export async function render(ctx: SecurityContext, rawTab = 'overview'): Promise
                 ? select(opts, cur, (v) => {
                     commandCategories[c.id] = { ...(commandCategories[c.id] ?? {}), effect: parseRuleEffect(v) }
                     markDirty()
-                  }, c.label())
+                  }, c.label(), 'small')
                 : badge(commandEffectLabel(cur), cur === 'deny' ? 'bad plain' : cur === 'prompt' ? 'warn plain' : 'plain')
             } },
           ], COMMAND_CATEGORIES),

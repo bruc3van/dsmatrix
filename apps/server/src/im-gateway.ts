@@ -659,6 +659,14 @@ export function createImGateway(
     )
   }
 
+  async function hasAnyBinding(provider: ImProvider, externalChatId: string): Promise<boolean> {
+    const row = await db.get<{ id: string }>(
+      'SELECT id FROM im_channel_bindings WHERE tenant_id = $1 AND provider = $2 AND external_chat_id = $3',
+      [tenantId, provider, externalChatId],
+    )
+    return row !== undefined
+  }
+
   async function saveBinding(input: ImBindingInput, actorId: string | null, existingId?: string, now = Date.now()): Promise<ImChannelBindingRecord> {
     if (!(IM_PROVIDERS as readonly string[]).includes(input.provider)) {
       throw new HttpError(400, 'invalid_im_provider')
@@ -670,14 +678,6 @@ export function createImGateway(
     if (externalChatId === '' || externalChatId.length > 256) {
       throw new HttpError(400, 'invalid_external_chat_id')
     }
-    const targetUserId = input.targetUserId.trim()
-    if (targetUserId === '') throw new HttpError(400, 'invalid_target_user')
-    const userRow = await db.get<{ id: string; account_kind: string; status: string }>(
-      'SELECT id, account_kind, status FROM users WHERE tenant_id = $1 AND id = $2',
-      [tenantId, targetUserId],
-    )
-    if (userRow === undefined) throw new HttpError(404, 'user_not_found')
-
     const targetDeviceId = input.targetDeviceId !== undefined && input.targetDeviceId !== null && input.targetDeviceId.trim() !== ''
       ? input.targetDeviceId.trim()
       : null
@@ -690,6 +690,42 @@ export function createImGateway(
     if (input.targetKind === 'service_job' && targetJobId === null) {
       throw new HttpError(400, 'target_job_required')
     }
+    let targetUserId = input.targetUserId.trim()
+    if (targetJobId !== null) {
+      const jobRow = await db.get<{ id: string; source_kind: string; owner_user_id: string }>(
+        'SELECT id, source_kind, owner_user_id FROM scheduled_jobs WHERE tenant_id = $1 AND id = $2',
+        [tenantId, targetJobId],
+      )
+      if (jobRow === undefined || jobRow.source_kind !== 'managed') {
+        throw new HttpError(400, 'invalid_im_binding', 'target job must be an existing managed scheduled job')
+      }
+      if (input.targetKind === 'service_job' && targetUserId === '') {
+        const svcRow = await db.get<{ id: string; owner_user_id: string | null }>(
+          'SELECT id, owner_user_id FROM users WHERE tenant_id = $1 AND id = $2',
+          [tenantId, jobRow.owner_user_id],
+        )
+        const ownerId = svcRow?.owner_user_id?.trim() ?? ''
+        if (ownerId === '') {
+          throw new HttpError(400, 'service_account_owner_required', 'service account has no active human owner')
+        }
+        targetUserId = ownerId
+      }
+    }
+    if (targetUserId === '') throw new HttpError(400, 'invalid_target_user')
+    const userRow = await db.get<{ id: string; account_kind: string; status: string; role: string }>(
+      'SELECT id, account_kind, status, role FROM users WHERE tenant_id = $1 AND id = $2',
+      [tenantId, targetUserId],
+    )
+    if (userRow === undefined) throw new HttpError(404, 'user_not_found')
+    if (
+      userRow.account_kind !== 'human'
+      || userRow.status !== 'active'
+      || userRow.role === 'secadmin'
+      || userRow.role === 'auditor'
+    ) {
+      throw new HttpError(400, 'invalid_target_user', 'IM binding target user must be an active non-secadmin, non-auditor human member')
+    }
+
     if (targetDeviceId !== null) {
       const devRow = await db.get<{ id: string; user_id: string; status: string }>(
         'SELECT id, user_id, status FROM devices WHERE tenant_id = $1 AND id = $2',
@@ -700,15 +736,6 @@ export function createImGateway(
       }
       if (devRow.user_id !== targetUserId) {
         throw new HttpError(400, 'invalid_im_binding', 'target device does not belong to target user')
-      }
-    }
-    if (targetJobId !== null) {
-      const jobRow = await db.get<{ id: string; source_kind: string }>(
-        'SELECT id, source_kind FROM scheduled_jobs WHERE tenant_id = $1 AND id = $2',
-        [tenantId, targetJobId],
-      )
-      if (jobRow === undefined || jobRow.source_kind !== 'managed') {
-        throw new HttpError(400, 'invalid_im_binding', 'target job must be an existing managed scheduled job')
       }
     }
 
@@ -932,6 +959,7 @@ export function createImGateway(
     recordWebhookDedup,
     getBinding,
     resolveBinding,
+    hasAnyBinding,
     saveBinding,
     deleteBinding,
     sendNotification,

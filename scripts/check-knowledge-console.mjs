@@ -371,6 +371,26 @@ try {
   await page.getByText(/项目空间仅支持显式成员池授权|Project spaces use explicit member pools only/).waitFor()
   await page.getByText(/文件夹分享人授权（只读）|Folder sharers \(read-only\)/).waitFor()
 
+  // Verify service accounts appear in knowledge space Maintain permission picker so admins can grant archive permission directly.
+  const kbSvcId = await page.evaluate(async () => {
+    const usersRes = await fetch('/admin/api/users', { credentials: 'same-origin' })
+    const users = await usersRes.json()
+    const activeOwner = users.find((u) => u.status === 'active' && u.role !== 'auditor' && u.role !== 'secadmin')
+    if (!activeOwner) return ''
+    const created = await fetch('/admin/api/service-accounts', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: '归档专用机器人', ownerUserId: activeOwner.id }),
+    })
+    return (await created.json()).id ?? ''
+  })
+  assert.ok(kbSvcId, 'service account should be created for KB picker verification')
+  await page.goto(`${base}/console/#/knowledge/${spaceId}/permissions`)
+  await page.reload()
+  await page.getByRole('button', { name: /维护权限|Maintain/ }).click()
+  await page.getByText(/归档专用机器人（服务账号）|归档专用机器人 \(Service account\)/).waitFor()
+
   // Verify profile KB picker greys out project spaces with explicit disabled state & reason while keeping department spaces selectable
   await page.goto(`${base}/console/#/profiles/${profRes.body.id}/extensions`)
   await page.reload()

@@ -18,7 +18,7 @@ import {
   type RunnerRegisterResponse,
 } from '@dsmatrix/protocol'
 import type { BuiltinPluginEntries } from '@dsmatrix/runtime-reconciler'
-import { executeLeasedRun, postRunnerSignedJson, type ExecuteRunResult, type SpawnSpec } from './executor.ts'
+import { executeLeasedRun, postRunnerSignedJson, pruneStaleRunDirectories, type ExecuteRunResult, type SpawnSpec } from './executor.ts'
 import { readSealedState, writeSealedState, type RunnerPersistedState } from './seal.ts'
 
 export const RUNNER_VERSION = '0.1.0'
@@ -189,6 +189,8 @@ export async function runRunnerDaemon(options: DaemonOptions): Promise<ExecuteRu
   const state = readSealedState(options.stateFile, options.masterKey)
   const runRoot = options.runRoot ?? join(options.stateFile, '..', 'runs')
   const cacheDir = options.cacheDir ?? join(options.stateFile, '..', 'cache')
+  // Sweep crash-orphaned transient run directories from previous daemon incarnations.
+  pruneStaleRunDirectories(runRoot)
   const serverCap = Math.max(1, state.maxConcurrency)
   const maxConcurrency = options.maxConcurrency !== undefined
     ? Math.max(1, Math.min(serverCap, Math.floor(options.maxConcurrency)))

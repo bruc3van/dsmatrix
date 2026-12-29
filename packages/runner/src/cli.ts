@@ -6,19 +6,17 @@
  */
 
 import { existsSync } from 'node:fs'
+import { hostname } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { BuiltinPluginEntries } from '@dsmatrix/runtime-reconciler'
 import { registerRunnerNode, runRunnerDaemon } from './daemon.ts'
 import { resolveMasterKey } from './seal.ts'
 import {
-  bootstrapManagedWorkspaceSession,
   deriveManagedMasterKey,
   loginWithDeviceCode,
-  readUserSealedState,
   resolveUserMasterKey,
-  UserSessionClient,
 } from './user-session.ts'
-import { runWebHost } from './web-cli.ts'
+import { resolveWebHostSession, runWebHost } from './web-cli.ts'
 
 function parseArgs(argv: readonly string[]): { command: string; flags: Map<string, string | true> } {
   const command = argv[0] ?? ''
@@ -115,18 +113,43 @@ async function main(): Promise<void> {
   }
 
   if (command === 'run') {
+    const bootstrapServer = getStringFlag(flags, 'server') ?? process.env['DSMATRIX_SERVER_URL']?.trim()
+    const bootstrapToken = getStringFlag(flags, 'token') ?? process.env['DSMATRIX_RUNNER_TOKEN']?.trim()
+    const bootstrapName = getStringFlag(flags, 'name') ?? process.env['DSMATRIX_RUNNER_NAME']?.trim()
+    const bootstrapLabelsRaw = getStringFlag(flags, 'labels') ?? process.env['DSMATRIX_RUNNER_LABELS']?.trim()
+    const bootstrapLabels = bootstrapLabelsRaw !== undefined && bootstrapLabelsRaw !== ''
+      ? bootstrapLabelsRaw.split(',').map((s) => s.trim()).filter(Boolean)
+      : undefined
+    const concurrencyEnvRaw = getStringFlag(flags, 'max-concurrency') ?? process.env['DSMATRIX_RUNNER_CONCURRENCY']
+    const maxConcurrency = concurrencyEnvRaw !== undefined && Number.isSafeInteger(Number(concurrencyEnvRaw)) && Number(concurrencyEnvRaw) >= 1
+      ? Number(concurrencyEnvRaw)
+      : undefined
     const masterKey = resolveMasterKey()
     delete process.env['DSMATRIX_RUNNER_MASTER_KEY']
     delete process.env['DSMATRIX_RUNNER_TOKEN']
+    if (!existsSync(stateFile)) {
+      if (bootstrapToken !== undefined && bootstrapToken !== '' && bootstrapServer !== undefined && bootstrapServer !== '') {
+        const saved = await registerRunnerNode({
+          serverUrl: bootstrapServer,
+          token: bootstrapToken,
+          name: bootstrapName !== undefined && bootstrapName !== '' ? bootstrapName : hostname(),
+          labels: bootstrapLabels,
+          maxConcurrency,
+          stateFile,
+          masterKey,
+        })
+        console.log(JSON.stringify({ ok: true, autoRegistered: true, runnerId: saved.runnerId, name: saved.name, stateFile }))
+      } else {
+        throw new Error(
+          `Runner state not found (${stateFile}). Pass --token / DSMATRIX_RUNNER_TOKEN with --server / DSMATRIX_SERVER_URL to auto-register on first run, or run "dsmatrix-runner register" first.`,
+        )
+      }
+    }
     const builtinPlugins = resolveBuiltinPluginsStrict()
     const runRoot = getStringFlag(flags, 'run-root') ?? join(defaultStateDir, 'runs')
     const cacheDir = getStringFlag(flags, 'cache-dir') ?? join(defaultStateDir, 'cache')
     const pollIntervalRaw = getStringFlag(flags, 'poll-interval-ms')
     const pollIntervalMs = pollIntervalRaw !== undefined ? Number(pollIntervalRaw) : undefined
-    const concurrencyEnvRaw = getStringFlag(flags, 'max-concurrency') ?? process.env['DSMATRIX_RUNNER_CONCURRENCY']
-    const maxConcurrency = concurrencyEnvRaw !== undefined && Number.isSafeInteger(Number(concurrencyEnvRaw)) && Number(concurrencyEnvRaw) >= 1
-      ? Number(concurrencyEnvRaw)
-      : undefined
     const once = flags.get('once') === true
     const ac = new AbortController()
     const onSig = (): void => ac.abort()
@@ -208,36 +231,14 @@ async function main(): Promise<void> {
       : resolveUserMasterKey()
     delete process.env['DSMATRIX_RUNNER_MASTER_KEY']
 
-    let session: UserSessionClient
-    if (existsSync(userStateFile)) {
-      const saved = readUserSealedState(userStateFile, masterKey)
-      session = new UserSessionClient({
-        state: saved,
-        stateFile: userStateFile,
-        masterKey,
-      })
-    } else if (webManaged && bootstrapToken !== undefined && bootstrapToken !== '' && workspaceId !== undefined && workspaceId !== '') {
-      const serverUrl = process.env['DSMATRIX_SERVER_URL']?.trim() ?? ''
-      if (serverUrl === '') {
-        throw new Error('DSMATRIX_SERVER_URL is required for --managed bootstrap')
-      }
-      const bootstrapped = await bootstrapManagedWorkspaceSession({
-        serverUrl,
-        workspaceId,
-        bootstrapToken,
-        stateFile: userStateFile,
-        masterKey,
-      })
-      session = new UserSessionClient({
-        state: bootstrapped.state,
-        accessToken: bootstrapped.accessToken,
-        accessExpiresInSeconds: bootstrapped.accessExpiresInSeconds,
-        stateFile: userStateFile,
-        masterKey,
-      })
-    } else {
-      throw new Error(`User sign-in state not found (${userStateFile}). Run "dsmatrix login --server <url>" first.`)
-    }
+    const session = await resolveWebHostSession({
+      webManaged,
+      userStateFile,
+      masterKey,
+      ...(workspaceId !== undefined ? { workspaceId } : {}),
+      ...(bootstrapToken !== undefined ? { bootstrapToken } : {}),
+      serverUrl: process.env['DSMATRIX_SERVER_URL']?.trim(),
+    })
 
     const builtinPlugins = resolveBuiltinPluginsStrict()
     const host = getStringFlag(flags, 'host') ?? process.env['DSMATRIX_WEB_HOST']

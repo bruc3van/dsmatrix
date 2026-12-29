@@ -2255,6 +2255,7 @@ try {
       window: webWindow,
       globalThis: webWindow,
       document: fakeDocument,
+      URL,
     })
     const webExported = webLoadedModule.factory((id) => {
       if (id === 'react') {
@@ -2437,6 +2438,110 @@ try {
     assert.equal(webPluginsJson.includes('wb.plugins.installAllBtn'), false, 'web PluginsTab must hide unsupported batch install button')
     assert.equal(webPluginsJson.includes('wb.plugins.installBtn'), false, 'web PluginsTab must hide unsupported plugin install button')
     console.log('✓ Phase 2 non-Electron Web workbench remote mount, webManaged/web_cli lockouts, read-only plugins/security, and cross-device session catalog verified')
+
+    // Verify webManaged /app/ fetch 401 x-dsmatrix-auth-required redirect, URL filtering, dedup, exact fetch restore, and chained-wrapper disposal.
+    const prevWebLocation = webWindow.location
+    const prevWebFetch = webWindow.fetch
+    try {
+      const redirects = []
+      let nextResponse = new Response('{}', { status: 200 })
+      const rawFetch = async () => nextResponse
+      webWindow.location = {
+        href: 'http://127.0.0.1:8080/app/ws_demo/?tab=1',
+        origin: 'http://127.0.0.1:8080',
+        pathname: '/app/ws_demo/',
+        search: '?tab=1',
+        assign: (url) => { redirects.push(url) },
+      }
+      webWindow.fetch = rawFetch
+      const effectDisposers = []
+      const redirectCtx = {
+        effect: (fn) => {
+          const cleanup = fn()
+          if (typeof cleanup === 'function') effectDisposers.push(cleanup)
+          return () => {}
+        },
+        inject: () => {},
+      }
+      webExported.apply(redirectCtx)
+      assert.notEqual(webWindow.fetch, rawFetch, 'web /app/ apply must wrap window.fetch')
+
+      // 401 without x-dsmatrix-auth-required must NOT redirect.
+      nextResponse = new Response('unauthorized', { status: 401 })
+      await webWindow.fetch('api/session/create')
+      assert.equal(redirects.length, 0, '401 without x-dsmatrix-auth-required must not redirect')
+
+      // 401 with x-dsmatrix-auth-required on cross-origin, non-/app/, or invalid object input must NOT redirect.
+      nextResponse = new Response('{}', { status: 401, headers: { 'x-dsmatrix-auth-required': '1' } })
+      await webWindow.fetch('https://evil.example/app/ws_demo/api/session/create')
+      await webWindow.fetch('/v1/status')
+      await webWindow.fetch({})
+      assert.equal(redirects.length, 0, 'cross-origin, non-/app/, and malformed object inputs must not redirect')
+
+      // Same-origin /app/ 401 with x-dsmatrix-auth-required: 1 redirects once (deduplicated).
+      await webWindow.fetch('api/session/create')
+      await webWindow.fetch('api/session/create')
+      assert.deepEqual(redirects, ['/v1/auth/web-login?returnTo=%2Fapp%2Fws_demo%2F%3Ftab%3D1'])
+
+      // Disposal restores exact original rawFetch reference (not a bound clone).
+      for (const dispose of effectDisposers.splice(0)) dispose()
+      assert.equal(webWindow.fetch, rawFetch, 'disposal must restore exact original window.fetch reference')
+
+      // Edge cases: URL object, Request object, empty-string relative URL, rawFetch rejection recovery, and non-/app/ pathname no-op.
+      redirects.length = 0
+      let failOnce = true
+      const flakyRawFetch = async () => {
+        if (failOnce) {
+          failOnce = false
+          throw new Error('transient_network_error')
+        }
+        return new Response('{}', { status: 401, headers: { 'x-dsmatrix-auth-required': '1' } })
+      }
+      webWindow.fetch = flakyRawFetch
+      webExported.apply(redirectCtx)
+      await assert.rejects(() => webWindow.fetch(new URL('http://127.0.0.1:8080/app/ws_demo/api/ping')), /transient_network_error/)
+      assert.equal(redirects.length, 0, 'failed rawFetch must not redirect or lock redirecting flag')
+      await webWindow.fetch(new URL('http://127.0.0.1:8080/app/ws_demo/api/ping'))
+      assert.equal(redirects.length, 1, 'URL instance same-origin /app/ 401 must redirect after prior rejection')
+      for (const dispose of effectDisposers.splice(0)) dispose()
+
+      redirects.length = 0
+      webWindow.fetch = rawFetch
+      webExported.apply(redirectCtx)
+      await webWindow.fetch(new Request('http://127.0.0.1:8080/app/ws_demo/api/req'))
+      assert.equal(redirects.length, 1, 'Request instance same-origin /app/ 401 must redirect')
+      for (const dispose of effectDisposers.splice(0)) dispose()
+
+      redirects.length = 0
+      webWindow.fetch = rawFetch
+      webExported.apply(redirectCtx)
+      await webWindow.fetch('')
+      assert.equal(redirects.length, 1, 'empty-string fetch resolving to /app/ must redirect on 401')
+      for (const dispose of effectDisposers.splice(0)) dispose()
+
+      // Non-/app/ pathname must not wrap window.fetch at all.
+      webWindow.location = { href: 'http://127.0.0.1:8080/console/', origin: 'http://127.0.0.1:8080', pathname: '/console/', search: '', assign: (url) => { redirects.push(url) } }
+      webWindow.fetch = rawFetch
+      webExported.apply(redirectCtx)
+      assert.equal(webWindow.fetch, rawFetch, 'non-/app/ pathname must not wrap window.fetch')
+      webWindow.location = { href: 'http://127.0.0.1:8080/app/ws_demo/?tab=1', origin: 'http://127.0.0.1:8080', pathname: '/app/ws_demo/', search: '?tab=1', assign: (url) => { redirects.push(url) } }
+
+      // Chained wrapper installed after plugin: disposal must deactivate inner interceptor so later 401s do not redirect.
+      redirects.length = 0
+      webExported.apply(redirectCtx)
+      const innerWrapped = webWindow.fetch
+      const outerWrapper = async (input, init) => innerWrapped(input, init)
+      webWindow.fetch = outerWrapper
+      for (const dispose of effectDisposers.splice(0)) dispose()
+      assert.equal(webWindow.fetch, outerWrapper, 'disposal must not clobber a newer outer fetch wrapper')
+      nextResponse = new Response('{}', { status: 401, headers: { 'x-dsmatrix-auth-required': '1' } })
+      await webWindow.fetch('api/session/create')
+      assert.equal(redirects.length, 0, 'disposed fetch interceptor must not redirect when invoked through an outer wrapper')
+      console.log('✓ webManaged /app/ fetch 401 auth-redirect interceptor, URL guard, and safe disposal verified')
+    } finally {
+      webWindow.location = prevWebLocation
+      webWindow.fetch = prevWebFetch
+    }
   }
 
   // Phase 2: Validate workbench Typert descriptors & RPC invocation against real compiled upstream TypertRegistry + TypertGatewayService + GatewayClient + local HTTP control bridge (zero mocks).
@@ -2509,8 +2614,26 @@ try {
         }))
         return
       }
+      if (req.url === '/schedules') {
+        res.end(JSON.stringify({
+          schedules: [{ id: 'sch-personal-1', name: 'Personal Daily', scheduleKind: 'daily', scheduleExpr: '09:00', timeZone: 'UTC', enabled: true }],
+          ownedServiceJobs: [{ id: 'sch-svc-1', name: 'Finance Nightly', serviceAccountId: 'svc-fin', serviceAccountName: '财务报表', scheduleKind: 'cron', scheduleExpr: '0 9 * * *', timeZone: 'Asia/Shanghai', enabled: true, nextRunAt: null, lastRunStatus: 'succeeded' }],
+        }))
+        return
+      }
       if (req.url?.startsWith('/runs')) {
-        res.end(JSON.stringify({ runs: [] }))
+        res.end(JSON.stringify({
+          runs: [],
+          ownedServiceRuns: [{
+            id: 'run-svc-1',
+            prompt: 'generate report',
+            status: 'queued',
+            serviceAccountId: 'svc-fin',
+            serviceAccountName: '财务报表',
+            jobName: 'Finance Nightly',
+            queueDiagnostic: { code: 'no_matching_label_runner', matchedOnlineRunners: 0, totalOnlineRunners: 1, totalRegisteredRunners: 1, missingLabels: ['gpu'] },
+          }],
+        }))
         return
       }
       res.end(JSON.stringify({ ok: true }))
@@ -2609,9 +2732,16 @@ try {
         assert.equal(wsRes.value.workspace?.workspaceKind, 'web')
         assert.equal(wsRes.value.workspace?.cloudExecutionEnabled, true)
         assert.deepEqual(bridgeHits, ['GET /status', 'GET /sessions/index', 'GET /preferences', 'GET /computer-nodes', 'GET /approvals?status=pending', 'GET /workspace'])
+        const schedulesRes = await remote.workbench.listSchedules()
+        assert.equal(schedulesRes.ok, true)
+        assert.equal(schedulesRes.value.schedules?.length, 1)
+        assert.equal(schedulesRes.value.ownedServiceJobs?.[0]?.id, 'sch-svc-1', 'Typert listSchedules must propagate ownedServiceJobs')
         const runsRes = await remote.workbench.listRuns(undefined)
         assert.equal(runsRes.ok, true)
         assert.deepEqual(runsRes.value.runs, [])
+        assert.equal(runsRes.value.ownedServiceRuns?.[0]?.id, 'run-svc-1', 'Typert listRuns must propagate ownedServiceRuns')
+        assert.equal(runsRes.value.ownedServiceRuns?.[0]?.queueDiagnostic?.code, 'no_matching_label_runner', 'Typert listRuns must preserve queueDiagnostic')
+        assert.deepEqual(runsRes.value.ownedServiceRuns?.[0]?.queueDiagnostic?.missingLabels, ['gpu'])
         const securityRes = await remote.workbench.getSecurityState()
         assert.equal(securityRes.ok, true)
         assert.equal(securityRes.value.enterprise, true)

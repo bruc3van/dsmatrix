@@ -132,7 +132,18 @@ async function openSqlite(file: string): Promise<Db> {
   }
   // Keep outside statements out of a transaction even when its callback yields.
   let chain: Promise<unknown> = Promise.resolve()
-  const activeLeaderLocks = new Set<number>()
+  const advisoryLocks = new Map<number, { held: boolean; waiters: Array<() => void> }>()
+  const releaseAdvisoryLock = (lockId: number): void => {
+    const entry = advisoryLocks.get(lockId)
+    if (entry === undefined) return
+    const next = entry.waiters.shift()
+    if (next !== undefined) {
+      next()
+    } else {
+      entry.held = false
+      advisoryLocks.delete(lockId)
+    }
+  }
   const inner: Db = {
     engine: 'sqlite',
     all: <T extends object>(sql: string, params: Param[] = []) => Promise.resolve(prepare(sql).all(...params).map(row => normalise<T>(row as Row))),
@@ -175,13 +186,33 @@ async function openSqlite(file: string): Promise<Db> {
       return result
     }),
     async withLeaderLock(lockId: number, work: () => Promise<void>): Promise<boolean> {
-      if (activeLeaderLocks.has(lockId)) return false
-      activeLeaderLocks.add(lockId)
+      const existing = advisoryLocks.get(lockId)
+      if (existing?.held === true) return false
+      advisoryLocks.set(lockId, { held: true, waiters: [] })
       try {
         await work()
         return true
       } finally {
-        activeLeaderLocks.delete(lockId)
+        releaseAdvisoryLock(lockId)
+      }
+    },
+    async withBlockingLock(lockId: number, work: () => Promise<void>): Promise<void> {
+      let entry = advisoryLocks.get(lockId)
+      if (entry === undefined) {
+        entry = { held: true, waiters: [] }
+        advisoryLocks.set(lockId, entry)
+      } else if (entry.held) {
+        const queuedEntry = entry
+        await new Promise<void>(resolve => {
+          queuedEntry.waiters.push(resolve)
+        })
+      } else {
+        entry.held = true
+      }
+      try {
+        await work()
+      } finally {
+        releaseAdvisoryLock(lockId)
       }
     },
     close: () => enqueue(() => inner.close()),

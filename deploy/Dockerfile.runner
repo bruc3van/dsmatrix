@@ -44,7 +44,7 @@ LABEL org.opencontainers.image.title="DSMatrix Headless Runner" \
   org.opencontainers.image.source="https://github.com/bruc3van/dsmatrix" \
   org.opencontainers.image.licenses="LicenseRef-DSMatrix-Open-Source-License"
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates bubblewrap libreoffice poppler-utils fonts-noto-cjk \
+      ca-certificates tini bubblewrap libreoffice poppler-utils fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system dsmatrix && useradd --system --gid dsmatrix --create-home --home-dir /home/dsmatrix dsmatrix \
     && mkdir -p /data/runner && chown -R dsmatrix:dsmatrix /data/runner
@@ -71,5 +71,5 @@ ENV NODE_ENV=production \
   DSH_BIN=/repo/upstream/deepseek-harness/apps/cli/lib/bin.js
 USER dsmatrix
 WORKDIR /data/runner
-ENTRYPOINT ["node", "/repo/packages/runner/src/cli.ts"]
+ENTRYPOINT ["/usr/bin/tini", "--", "node", "/repo/packages/runner/src/cli.ts"]
 CMD ["run"]

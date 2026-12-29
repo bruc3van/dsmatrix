@@ -562,3 +562,26 @@ export interface DeviceRunPollResponse {
   run: RunnerLeasedRun | null
   pollIntervalMs?: number
 }
+
+export const QUEUE_DIAGNOSTIC_CODES = [
+  'ready',
+  'service_account_disabled',
+  'no_registered_runners',
+  'no_online_runners',
+  'no_matching_department_runner',
+  'no_matching_label_runner',
+  'runner_capacity_full',
+  'job_concurrency_full',
+  'workspace_starting',
+  'target_device_offline',
+  'waiting_device_slot',
+] as const
+export type QueueDiagnosticCode = typeof QUEUE_DIAGNOSTIC_CODES[number]
+
+export interface QueueDiagnostic {
+  code: QueueDiagnosticCode
+  matchedOnlineRunners: number
+  totalOnlineRunners: number
+  totalRegisteredRunners: number
+  missingLabels?: string[]
+}

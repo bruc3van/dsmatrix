@@ -1,25 +1,29 @@
-import { api, errorMessage, runStatusMeta } from './api.ts'
+import { api, errorMessage, isAbortError, queueDiagnosticMeta, runStatusMeta, scheduleKindLabel } from './api.ts'
 import { t, tf } from './i18n.ts'
 import {
-  badge, busy, button, callout, checkboxCard, confirmAction, empty, field, h, openDialog, pageHead, panel, readOnlyBanner, segmentedControl, select, setFieldError, switchControl, table, timestamp, toast,
+  badge, busy, button, callout, checkboxCard, confirmAction, empty, field, h, openDialog, pageHead, panel, pill, readOnlyBanner, searchBox, segmentedControl, select, setFieldError, switchControl, table, timestamp, toast,
 } from './ui.ts'
-import type { ConsoleContext, ScheduledJobRecord, ServiceAccountRecord } from './types.ts'
+import type {
+  ConsoleContext,
+  ConsoleImBindingRecord,
+  ModelCatalogData,
+  QueueDiagnostic,
+  RunnerRecord,
+  ScheduledJobRecord,
+  ServiceAccountRecord,
+} from './types.ts'
 
 interface KbSpaceLite {
   id: string
   name: string
 }
 
-function scheduleKindLabel(kind: ScheduledJobRecord['schedule_kind']): string {
-  switch (kind) {
-    case 'cron': return t('Cron 表达式')
-    case 'daily': return t('每天')
-    case 'weekly': return t('每周')
-    case 'every': return t('固定间隔')
-    case 'after': return t('延迟单次')
-    case 'at': return t('指定时间')
-    case 'rrule': return t('RRULE 规则')
-  }
+interface SchedulePreviewResponse {
+  valid: boolean
+  error?: string
+  nextRuns: number[]
+  dispatch?: QueueDiagnostic
+  archivePermissionOk?: boolean
 }
 
 function scheduleExprHint(kind: ScheduledJobRecord['schedule_kind']): { placeholder: string; hint: string } {
@@ -41,24 +45,88 @@ function scheduleExprHint(kind: ScheduledJobRecord['schedule_kind']): { placehol
   }
 }
 
+interface MultiPickOption {
+  id: string
+  label: string
+}
+
+function buildSearchableMultiPicker(opts: {
+  items: readonly MultiPickOption[]
+  selected: Set<string>
+  input: HTMLInputElement
+  searchPlaceholder: string
+  onChange?: () => void
+}): HTMLElement | null {
+  if (opts.items.length === 0) return null
+  let keyword = ''
+  const listHost = h('div', { class: 'checks multi-pick-list' })
+  const renderList = (): void => {
+    const q = keyword.trim().toLowerCase()
+    const filtered = q === ''
+      ? opts.items
+      : opts.items.filter((it) => it.id.toLowerCase().includes(q) || it.label.toLowerCase().includes(q))
+    if (filtered.length === 0) {
+      listHost.replaceChildren(h('p', { class: 'cell-sub' }, t('无匹配项')))
+      return
+    }
+    listHost.replaceChildren(...filtered.map((item) => checkboxCard({
+      checked: opts.selected.has(item.id),
+      title: item.label,
+      onchange: (checked) => {
+        if (checked) opts.selected.add(item.id)
+        else opts.selected.delete(item.id)
+        opts.input.value = [...opts.selected].join(', ')
+        opts.onChange?.()
+      },
+    })))
+  }
+  opts.input.addEventListener('input', () => {
+    const tokens = opts.input.value.split(',').map((s) => s.trim()).filter(Boolean)
+    opts.selected.clear()
+    for (const tok of tokens) opts.selected.add(tok)
+    renderList()
+  })
+  renderList()
+  return h('div', { class: 'multi-pick-box' },
+    opts.items.length > 6
+      ? searchBox(opts.searchPlaceholder, (val) => { keyword = val; renderList() })
+      : null,
+    listHost)
+}
+
 export async function render(ctx: ConsoleContext): Promise<void> {
   const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const canEdit = ctx.canManageSystem()
   const canDisablePersonal = ctx.canManageSystem() || ctx.canManageSecurity()
 
-  const [jobs, accounts, kbSpaces, mcps, skills] = await Promise.all([
+  const [jobs, accounts, kbSpaces, mcps, skills, runnerResp, imResp, catalog] = await Promise.all([
     api<ScheduledJobRecord[]>('GET', '/admin/api/schedules', undefined, reqOpts),
     api<ServiceAccountRecord[]>('GET', '/admin/api/service-accounts', undefined, reqOpts).catch(() => [] as ServiceAccountRecord[]),
     api<KbSpaceLite[]>('GET', '/admin/api/kb/spaces?includeArchived=0', undefined, reqOpts).catch(() => [] as KbSpaceLite[]),
     api<Array<{ id: string; title?: string }>>('GET', '/admin/api/mcps', undefined, reqOpts).catch(() => []),
     api<Array<{ id: string; title?: string }>>('GET', '/admin/api/skills', undefined, reqOpts).catch(() => []),
+    api<{ runners: RunnerRecord[]; onlineCount?: number }>('GET', '/admin/api/runners', undefined, reqOpts).catch(() => ({ runners: [] as RunnerRecord[], onlineCount: 0 })),
+    api<{ bindings: ConsoleImBindingRecord[] }>('GET', '/admin/api/im-bindings', undefined, reqOpts).catch(() => ({ bindings: [] as ConsoleImBindingRecord[] })),
+    api<ModelCatalogData>('GET', '/admin/api/catalog', undefined, reqOpts).catch((): ModelCatalogData => ({ upstreams: [], models: [] })),
   ])
   if (ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) return
 
   const activeAccounts = accounts.filter((a) => a.status === 'active')
   const activeAccountIds = new Set(activeAccounts.map((a) => a.id))
+  const accountById = new Map(accounts.map((a) => [a.id, a]))
   const baseAccountOptions: Array<[string, string]> = activeAccounts.map((a) => [a.id, a.name])
   const spaceOptions: Array<[string, string]> = [['', t('不归档')], ...kbSpaces.map((s): [string, string] => [s.id, s.name])]
+  const onlineRunners = runnerResp.runners.filter((r) => r.online === true)
+  const onlineRunnerCount = runnerResp.onlineCount ?? onlineRunners.length
+  const allRunnerLabels = [...new Set(runnerResp.runners.filter((r) => r.status !== 'revoked').flatMap((r) => r.labels))].sort()
+
+  const imCountByJobId = new Map<string, number>()
+  for (const b of imResp.bindings) {
+    if (b.enabled && b.targetKind === 'service_job' && b.targetJobId) {
+      imCountByJobId.set(b.targetJobId, (imCountByJobId.get(b.targetJobId) ?? 0) + 1)
+    }
+  }
+
   const kindOptions: Array<[string, string]> = [
     ['cron', t('Cron 表达式')],
     ['daily', t('每天')],
@@ -80,10 +148,13 @@ export async function render(ctx: ConsoleContext): Promise<void> {
 
   const parseCsvList = (raw: string): string[] => raw.split(',').map((s) => s.trim()).filter(Boolean)
 
-  const openEditor = (existing?: ScheduledJobRecord): void => {
+  const openEditor = (existing?: ScheduledJobRecord, presetOwnerId?: string): void => {
     const isCreate = existing === undefined
     const initialName = existing?.name ?? ''
-    const initialOwnerUserId = existing?.owner_user_id ?? (activeAccounts[0]?.id ?? '')
+    const defaultOwner = presetOwnerId && activeAccountIds.has(presetOwnerId)
+      ? presetOwnerId
+      : (activeAccounts[0]?.id ?? '')
+    const initialOwnerUserId = existing?.owner_user_id ?? defaultOwner
     const initialPrompt = existing?.prompt ?? ''
     const initialScheduleKind = existing?.schedule_kind ?? 'cron'
     const initialScheduleExpr = existing?.schedule_expr ?? '0 9 * * *'
@@ -124,13 +195,121 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     }
     const noActiveAccounts = activeAccounts.length === 0
 
+    const nameErr = h('div', { class: 'error', role: 'alert' })
+    const promptErr = h('div', { class: 'error', role: 'alert' })
+    const ownerErr = h('div', { class: 'error', role: 'alert' })
+    const exprErr = h('div', { class: 'error', role: 'alert' })
+    const permErr = h('div', { class: 'error', role: 'alert' })
+    const maxConcErr = h('div', { class: 'error', role: 'alert' })
+    const maxAttemptsErr = h('div', { class: 'error', role: 'alert' })
+    const timeoutErr = h('div', { class: 'error', role: 'alert' })
+
+    const dispatchPreviewHost = h('div', { class: 'schedule-preview-host' })
+    const nextRunsPreviewHost = h('div', { class: 'schedule-preview-host' })
+    const archivePermPreviewHost = h('div', { class: 'schedule-preview-host' })
+    const labelChipsHost = h('div', { class: 'filter-pills' })
+
+    let previewTimer: ReturnType<typeof setTimeout> | null = null
+    let previewAbort: AbortController | null = null
+    let previewSeq = 0
+    let dialogClosed = false
+    const canManageSec = ctx.canManageSecurity()
+
+    const clearPreviewHosts = (): void => {
+      nextRunsPreviewHost.replaceChildren()
+      dispatchPreviewHost.replaceChildren()
+      archivePermPreviewHost.replaceChildren()
+    }
+
+    const schedulePreview = (): void => {
+      if (dialogClosed) return
+      if (previewTimer !== null) clearTimeout(previewTimer)
+      previewTimer = setTimeout(() => {
+        if (dialogClosed || ctx.signal?.aborted) return
+        const seq = ++previewSeq
+        previewAbort?.abort()
+        const controller = new AbortController()
+        previewAbort = controller
+        const onPageAbort = (): void => { controller.abort() }
+        ctx.signal?.addEventListener('abort', onPageAbort, { once: true })
+        const exprVal = exprInput.value.trim()
+        const tzVal = tzInput.value.trim() || 'Asia/Shanghai'
+        const reqLabels = parseCsvList(labelsInput.value).map((s) => s.toLowerCase())
+        void api<SchedulePreviewResponse>('POST', '/admin/api/schedules/preview', {
+          scheduleKind,
+          scheduleExpr: exprVal,
+          timeZone: tzVal,
+          ...(ownerUserId ? { ownerUserId } : {}),
+          runnerLabels: reqLabels,
+          ...(archiveSpaceId ? { archiveKbSpaceId: archiveSpaceId, archiveKbPrefix: archivePrefixInput.value.trim() || null } : {}),
+        }, { signal: controller.signal }).then((res) => {
+          ctx.signal?.removeEventListener('abort', onPageAbort)
+          if (dialogClosed || seq !== previewSeq || ctx.signal?.aborted) return
+          if (exprVal === '') {
+            nextRunsPreviewHost.replaceChildren()
+          } else if (!res.valid) {
+            nextRunsPreviewHost.replaceChildren(h('div', { class: 'cell-sub' }, tf('表达式暂不可解析：{err}', { err: res.error ?? t('格式无效') })))
+          } else if (res.nextRuns.length > 0) {
+            nextRunsPreviewHost.replaceChildren(
+              h('div', { class: 'schedule-next-runs' },
+                h('span', { class: 'cell-sub' }, t('预计下次触发：')),
+                ...res.nextRuns.map((ms) => badge(timestamp(ms, tzVal), 'plain'))),
+            )
+          } else {
+            nextRunsPreviewHost.replaceChildren(h('div', { class: 'cell-sub' }, t('该规则未来无后续触发时间')))
+          }
+
+          if (res.dispatch !== undefined) {
+            const meta = queueDiagnosticMeta(res.dispatch)
+            dispatchPreviewHost.replaceChildren(
+              callout(meta.tone === 'ok' ? 'info' : meta.tone, h('div', { class: 'title-line' },
+                h('span', {}, meta.detail),
+                meta.actionHref && meta.actionLabel
+                  ? h('a', { class: 'btn small ghost', href: meta.actionHref, target: '_blank', rel: 'noopener noreferrer' }, meta.actionLabel)
+                  : null)),
+            )
+          } else {
+            dispatchPreviewHost.replaceChildren()
+          }
+
+          if (archiveSpaceId !== '' && res.archivePermissionOk === false) {
+            archivePermPreviewHost.replaceChildren(callout('warn', h('div', { class: 'title-line' },
+              h('span', {}, canManageSec
+                ? t('当前所选服务账号对该知识空间缺少「维护权限」，保存时将被拦截。')
+                : t('当前所选服务账号对该知识空间缺少「维护权限」，保存时将被拦截，请联系安全保密管理员前往知识库授权。')),
+              canManageSec
+                ? h('a', { class: 'btn small ghost', href: `#/knowledge/${encodeURIComponent(archiveSpaceId)}/permissions`, target: '_blank', rel: 'noopener noreferrer' }, t('前往授权'))
+                : null)))
+          } else if (archiveSpaceId !== '' && res.archivePermissionOk === true) {
+            archivePermPreviewHost.replaceChildren(h('div', { class: 'cell-sub' }, t('已核验：该服务账号具备此知识空间的维护权限')))
+          } else {
+            archivePermPreviewHost.replaceChildren()
+          }
+        }, (err: unknown) => {
+          ctx.signal?.removeEventListener('abort', onPageAbort)
+          if (dialogClosed || seq !== previewSeq || ctx.signal?.aborted || isAbortError(err)) return
+          clearPreviewHosts()
+        })
+      }, 280)
+    }
+
     const nameInput = h('input', { type: 'text', value: initialName, placeholder: t('例如：每日研发巡检'), 'data-modal-autofocus': '', oninput: () => { setFieldError(nameInput, nameErr, '') } })
     const promptInput = h('textarea', { rows: '4', value: initialPrompt, placeholder: t('输入定时执行任务指令'), oninput: () => { setFieldError(promptInput, promptErr, '') } })
     const initialHint = scheduleExprHint(scheduleKind)
-    const exprInput = h('input', { type: 'text', value: initialScheduleExpr, placeholder: initialHint.placeholder, oninput: () => { setFieldError(exprInput, exprErr, '') } })
+    const exprInput = h('input', {
+      type: 'text',
+      value: initialScheduleExpr,
+      placeholder: initialHint.placeholder,
+      oninput: () => { setFieldError(exprInput, exprErr, ''); schedulePreview() },
+    })
     const exprHintEl = h('div', { class: 'hint' }, initialHint.hint)
-    const tzInput = h('input', { type: 'text', value: initialTz, placeholder: 'Asia/Shanghai' })
-    const labelsInput = h('input', { type: 'text', value: initialLabels, placeholder: 'linux, office' })
+    const tzInput = h('input', { type: 'text', value: initialTz, placeholder: 'Asia/Shanghai', oninput: () => { schedulePreview() } })
+    const labelsInput = h('input', {
+      type: 'text',
+      value: initialLabels,
+      placeholder: 'linux, office',
+      oninput: () => { renderLabelChips(); schedulePreview() },
+    })
     const modelsInput = h('input', { type: 'text', value: initialModels, placeholder: t('留空继承服务账号可用模型') })
     const mcpsInput = h('input', { type: 'text', value: initialMcps, placeholder: t('留空表示不挂载 MCP') })
     const skillsInput = h('input', { type: 'text', value: initialSkills, placeholder: t('留空继承服务账号可用 Skill') })
@@ -138,7 +317,61 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     const maxConcInput = h('input', { type: 'number', min: '1', max: '20', value: initialMaxConc, oninput: () => { setFieldError(maxConcInput, maxConcErr, '') } })
     const maxAttemptsInput = h('input', { type: 'number', min: '1', max: '5', value: initialMaxAttempts, oninput: () => { setFieldError(maxAttemptsInput, maxAttemptsErr, '') } })
     const timeoutInput = h('input', { type: 'number', min: '30', max: '86400', value: initialTimeout, oninput: () => { setFieldError(timeoutInput, timeoutErr, '') } })
-    const archivePrefixInput = h('input', { type: 'text', value: initialArchivePrefix, placeholder: 'reports/daily' })
+    const archivePrefixInput = h('input', { type: 'text', value: initialArchivePrefix, placeholder: 'reports/daily', oninput: () => { schedulePreview() } })
+
+    const renderLabelChips = (): void => {
+      if (allRunnerLabels.length === 0) {
+        labelChipsHost.replaceChildren()
+        return
+      }
+      const chosen = new Set(parseCsvList(labelsInput.value).map((s) => s.toLowerCase()))
+      labelChipsHost.replaceChildren(
+        h('span', { class: 'cell-sub' }, t('已有节点标签：')),
+        ...allRunnerLabels.map((lb) => pill(lb, {
+          active: chosen.has(lb.toLowerCase()),
+          onclick: () => {
+            const next = new Set(parseCsvList(labelsInput.value).map((s) => s.toLowerCase()))
+            if (next.has(lb.toLowerCase())) next.delete(lb.toLowerCase())
+            else next.add(lb.toLowerCase())
+            labelsInput.value = [...next].join(', ')
+            renderLabelChips()
+            schedulePreview()
+          },
+        })),
+      )
+    }
+    renderLabelChips()
+
+    const cronPresetsHost = h('div', { class: 'filter-pills' })
+    const cronPresets: ReadonlyArray<{ label: string; kind: ScheduledJobRecord['schedule_kind']; expr: string }> = [
+      { label: t('工作日 09:00'), kind: 'cron', expr: '0 9 * * 1-5' },
+      { label: t('每天 09:00'), kind: 'cron', expr: '0 9 * * *' },
+      { label: t('每小时'), kind: 'cron', expr: '0 * * * *' },
+      { label: t('每周一 09:00'), kind: 'cron', expr: '0 9 * * 1' },
+    ]
+    const kindSelect = select(kindOptions, scheduleKind, (v) => {
+      scheduleKind = v as ScheduledJobRecord['schedule_kind']
+      const nextHint = scheduleExprHint(scheduleKind)
+      exprInput.placeholder = nextHint.placeholder
+      exprHintEl.textContent = nextHint.hint
+      schedulePreview()
+    }, t('调度类型'))
+    cronPresetsHost.replaceChildren(
+      h('span', { class: 'cell-sub' }, t('常用预设：')),
+      ...cronPresets.map((preset) => pill(preset.label, {
+        onclick: () => {
+          scheduleKind = preset.kind
+          kindSelect.value = preset.kind
+          exprInput.value = preset.expr
+          const nextHint = scheduleExprHint(scheduleKind)
+          exprInput.placeholder = nextHint.placeholder
+          exprHintEl.textContent = nextHint.hint
+          setFieldError(exprInput, exprErr, '')
+          schedulePreview()
+        },
+      })),
+    )
+
     const notifyHost = h('div')
     const renderNotifyControl = (restoreFocus = false): void => {
       notifyHost.replaceChildren(segmentedControl(
@@ -161,54 +394,42 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     }
     renderNotifyControl(false)
 
+    const modelSelected = new Set(existing?.allowedModels ?? [])
+    const modelPicker = buildSearchableMultiPicker({
+      items: (catalog.models ?? []).filter((m) => m.enabled !== false).map((m) => ({
+        id: m.id,
+        label: m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id,
+      })),
+      selected: modelSelected,
+      input: modelsInput,
+      searchPlaceholder: t('搜索模型 ID 或名称'),
+    })
     const mcpSelected = new Set(existing?.allowedMcpIds ?? [])
-    const mcpHint = mcps.length > 0
-      ? h('div', { class: 'checks' }, mcps.slice(0, 12).map((m) => checkboxCard({
-        checked: mcpSelected.has(m.id),
-        title: m.title ? `${m.title} (${m.id})` : m.id,
-        onchange: (checked) => {
-          if (checked) mcpSelected.add(m.id)
-          else mcpSelected.delete(m.id)
-          mcpsInput.value = [...mcpSelected].join(', ')
-        },
-      })))
-      : null
+    const mcpPicker = buildSearchableMultiPicker({
+      items: mcps.map((m) => ({ id: m.id, label: m.title ? `${m.title} (${m.id})` : m.id })),
+      selected: mcpSelected,
+      input: mcpsInput,
+      searchPlaceholder: t('搜索 MCP'),
+    })
     const skillSelected = new Set(existing?.allowedSkillIds ?? [])
-    const skillHint = skills.length > 0
-      ? h('div', { class: 'checks' }, skills.slice(0, 12).map((s) => checkboxCard({
-        checked: skillSelected.has(s.id),
-        title: s.title ? `${s.title} (${s.id})` : s.id,
-        onchange: (checked) => {
-          if (checked) skillSelected.add(s.id)
-          else skillSelected.delete(s.id)
-          skillsInput.value = [...skillSelected].join(', ')
-        },
-      })))
-      : null
+    const skillPicker = buildSearchableMultiPicker({
+      items: skills.map((s) => ({ id: s.id, label: s.title ? `${s.title} (${s.id})` : s.id })),
+      selected: skillSelected,
+      input: skillsInput,
+      searchPlaceholder: t('搜索 Skill'),
+    })
     const kbSelected = new Set(existing?.allowedKbSpaceIds ?? [])
-    const kbHint = kbSpaces.length > 0
-      ? h('div', { class: 'checks' }, kbSpaces.slice(0, 12).map((s) => checkboxCard({
-        checked: kbSelected.has(s.id),
-        title: `${s.name} (${s.id})`,
-        onchange: (checked) => {
-          if (checked) kbSelected.add(s.id)
-          else kbSelected.delete(s.id)
-          kbSpacesInput.value = [...kbSelected].join(', ')
-        },
-      })))
-      : null
-    const nameErr = h('div', { class: 'error', role: 'alert' })
-    const promptErr = h('div', { class: 'error', role: 'alert' })
-    const ownerErr = h('div', { class: 'error', role: 'alert' })
-    const exprErr = h('div', { class: 'error', role: 'alert' })
-    const permErr = h('div', { class: 'error', role: 'alert' })
-    const maxConcErr = h('div', { class: 'error', role: 'alert' })
-    const maxAttemptsErr = h('div', { class: 'error', role: 'alert' })
-    const timeoutErr = h('div', { class: 'error', role: 'alert' })
+    const kbPicker = buildSearchableMultiPicker({
+      items: kbSpaces.map((s) => ({ id: s.id, label: `${s.name} (${s.id})` })),
+      selected: kbSelected,
+      input: kbSpacesInput,
+      searchPlaceholder: t('搜索知识空间'),
+    })
 
     const ownerSelect = select(accountOptions, ownerUserId, (v) => {
       ownerUserId = v
       setFieldError(ownerSelect, ownerErr, '')
+      schedulePreview()
     }, t('执行身份'))
     const permSelect = select(permOptions, permissionMode, (v) => {
       permissionMode = v as ScheduledJobRecord['permission_mode']
@@ -266,8 +487,46 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       return num
     }
 
+    const existingImCount = existing ? (imCountByJobId.get(existing.id) ?? 0) : 0
+    const imHintNode = h('div', { class: 'hint' },
+      existingImCount > 0
+        ? tf('当前已绑定 {n} 个企业 IM 会话，执行结果或告警将自动推送。', { n: existingImCount })
+        : h('span', {}, t('当前尚未绑定企业 IM 会话，保存后可在 '), h('a', { href: '#/im-bindings', target: '_blank', rel: 'noopener noreferrer' }, t('IM 渠道绑定')), t(' 中关联群聊。')))
+
+    const hasNonDefaultAdvanced = existing !== undefined && (
+      (existing.runnerLabels?.length ?? 0) > 0
+      || (existing.allowedModels?.length ?? 0) > 0
+      || (existing.allowedMcpIds?.length ?? 0) > 0
+      || (existing.allowedSkillIds?.length ?? 0) > 0
+      || (existing.allowedKbSpaceIds?.length ?? 0) > 0
+      || existing.kbPreloadFiles === true
+      || existing.security_profile !== 'strict'
+      || existing.permission_mode !== 'workspace-write'
+      || existing.overlap_policy !== 'skip'
+      || existing.max_concurrency !== 1
+      || existing.max_attempts !== 1
+      || existing.timeout_seconds !== 1800
+    )
+
+    const advancedDetails = h('details', { class: 'schedule-advanced', ...(hasNonDefaultAdvanced ? { open: '' } : {}) },
+      h('summary', { class: 'schedule-advanced-summary' }, t('能力收窄与高级执行设置（默认继承服务账号安全与能力策略）')),
+      h('div', { class: 'schedule-advanced-body' },
+        field(t('目标节点标签'), h('div', { class: 'schedule-field-stack' }, labelChipsHost, labelsInput), t('逗号分隔，留空匹配服务账号部门作用域内任意在线节点')),
+        field(t('安全防护等级'), secHost),
+        field(t('权限模式'), permSelect, null, permErr),
+        field(t('重叠策略'), select(overlapOptions, overlapPolicy, (v) => { overlapPolicy = v as ScheduledJobRecord['overlap_policy'] }, t('重叠策略'))),
+        field(t('最大并发数'), maxConcInput, t('范围 1–20'), maxConcErr),
+        field(t('最大尝试次数'), maxAttemptsInput, t('范围 1–5；含写操作任务请保持为 1'), maxAttemptsErr),
+        field(t('超时时间（秒）'), timeoutInput, t('范围 30–86400 秒'), timeoutErr),
+        field(t('允许模型 ID'), h('div', { class: 'schedule-field-stack' }, modelPicker, modelsInput)),
+        field(t('允许 MCP ID'), h('div', { class: 'schedule-field-stack' }, mcpPicker, mcpsInput)),
+        field(t('允许 Skill ID'), h('div', { class: 'schedule-field-stack' }, skillPicker, skillsInput)),
+        field(t('允许知识空间 ID'), h('div', { class: 'schedule-field-stack' }, kbPicker, kbSpacesInput)),
+        field(t('知识库预载'), preloadCard)))
+
     void openDialog({
       title: isCreate ? t('新建定时任务') : t('编辑定时任务'),
+      wide: true,
       isDirty: () => nameInput.value !== initialName
         || ownerUserId !== initialOwnerUserId
         || promptInput.value !== initialPrompt
@@ -289,100 +548,105 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         || archiveSpaceId !== initialArchiveSpace
         || archivePrefixInput.value !== initialArchivePrefix
         || notifyPolicy !== initialNotifyPolicy,
-      build: (close) => ({
-        body: [
-          noActiveAccounts ? callout('warn', t('暂无启用中的服务账号，请先前往「服务账号」创建后再配置定时任务')) : null,
-          hadLegacyTargetDevice ? callout('warn', t('该组织任务曾绑定成员个人设备，保存后将自动清除定向绑定并改由执行节点标签调度')) : null,
-          field(t('任务名称'), nameInput, null, nameErr),
-          field(t('执行身份（服务账号）'), ownerSelect, null, ownerErr),
-          field(t('任务指令'), promptInput, null, promptErr),
-          field(t('调度类型'), select(kindOptions, scheduleKind, (v) => {
-            scheduleKind = v as ScheduledJobRecord['schedule_kind']
-            const nextHint = scheduleExprHint(scheduleKind)
-            exprInput.placeholder = nextHint.placeholder
-            exprHintEl.textContent = nextHint.hint
-          }, t('调度类型'))),
-          field(t('调度表达式'), exprInput, exprHintEl, exprErr),
-          field(t('时区'), tzInput),
-          field(t('目标节点标签'), labelsInput, t('逗号分隔，留空匹配任意可用节点')),
-          field(t('IM 通知策略'), notifyHost, t('执行结果或失败告警将推送至任务绑定的企业 IM 会话')),
-          field(t('安全防护等级'), secHost),
-          field(t('权限模式'), permSelect, null, permErr),
-          field(t('重叠策略'), select(overlapOptions, overlapPolicy, (v) => { overlapPolicy = v as ScheduledJobRecord['overlap_policy'] }, t('重叠策略'))),
-          field(t('最大并发数'), maxConcInput, t('范围 1–20'), maxConcErr),
-          field(t('最大尝试次数'), maxAttemptsInput, t('范围 1–5；含写操作任务请保持为 1'), maxAttemptsErr),
-          field(t('超时时间（秒）'), timeoutInput, t('范围 30–86400 秒'), timeoutErr),
-          field(t('允许模型 ID'), modelsInput),
-          field(t('允许 MCP ID'), h('div', {}, mcpHint, mcpsInput)),
-          field(t('允许 Skill ID'), h('div', {}, skillHint, skillsInput)),
-          field(t('允许知识空间 ID'), h('div', {}, kbHint, kbSpacesInput)),
-          field(t('知识库预载'), preloadCard),
-          field(t('输出文件归档知识空间'), select(spaceOptions, archiveSpaceId, (v) => { archiveSpaceId = v }, t('输出文件归档知识空间'))),
-          field(t('归档路径前缀'), archivePrefixInput),
-        ].filter(Boolean),
-        actions: [
-          button(t('取消'), { onclick: () => close() }),
-          button(t('保存'), {
-            kind: 'primary',
-            disabled: noActiveAccounts,
-            onclick: (ev) => {
-              const nameVal = nameInput.value.trim()
-              const promptVal = promptInput.value.trim()
-              const exprVal = exprInput.value.trim()
-              if (setFieldError(nameInput, nameErr, nameVal === '' ? t('请输入任务名称') : '')) { nameInput.focus(); return }
-              if (setFieldError(ownerSelect, ownerErr, (!ownerUserId || !activeAccountIds.has(ownerUserId)) ? t('请先创建并选择启用中的服务账号') : '')) { ownerSelect.focus(); return }
-              if (setFieldError(promptInput, promptErr, promptVal === '' ? t('请输入任务指令') : '')) { promptInput.focus(); return }
-              if (setFieldError(exprInput, exprErr, exprVal === '' ? t('请输入调度表达式') : '')) { exprInput.focus(); return }
-              if (setFieldError(permSelect, permErr, securityProfile === 'strict' && permissionMode === 'danger-full-access' ? t('严格安全等级禁止选择完全访问权限模式') : '')) { permSelect.focus(); return }
-              const maxConcurrency = parseIntInRange(maxConcInput, maxConcErr, 1, 20, t('最大并发数须为 1–20 的整数'))
-              if (maxConcurrency === null) { maxConcInput.focus(); return }
-              const maxAttempts = parseIntInRange(maxAttemptsInput, maxAttemptsErr, 1, 5, t('最大尝试次数须为 1–5 的整数'))
-              if (maxAttempts === null) { maxAttemptsInput.focus(); return }
-              const timeoutSeconds = parseIntInRange(timeoutInput, timeoutErr, 30, 86400, t('超时时间须为 30–86400 秒的整数'))
-              if (timeoutSeconds === null) { timeoutInput.focus(); return }
-
-              const allowedModels = parseCsvList(modelsInput.value)
-              const allowedSkills = parseCsvList(skillsInput.value)
-              const payload = {
-                name: nameVal,
-                ownerUserId,
-                prompt: promptVal,
-                scheduleKind,
-                scheduleExpr: exprVal,
-                timeZone: tzInput.value.trim() || 'Asia/Shanghai',
-                runnerLabels: parseCsvList(labelsInput.value).map((s) => s.toLowerCase()),
-                securityProfile,
-                permissionMode,
-                overlapPolicy,
-                maxConcurrency,
-                maxAttempts,
-                timeoutSeconds,
-                allowedModels: allowedModels.length > 0 ? allowedModels : null,
-                allowedMcpIds: parseCsvList(mcpsInput.value),
-                allowedSkillIds: allowedSkills.length > 0 ? allowedSkills : null,
-                allowedKbSpaceIds: parseCsvList(kbSpacesInput.value),
-                kbPreloadFiles,
-                archiveKbSpaceId: archiveSpaceId || null,
-                archiveKbPrefix: archivePrefixInput.value.trim() || null,
-                targetDeviceId: preservedTargetDeviceId,
-                notifyPolicy,
-              }
-              const btn = ev.currentTarget as HTMLButtonElement
-              void busy(btn, async () => {
-                if (isCreate) {
-                  await api('POST', '/admin/api/schedules', payload)
-                  toast(t('定时任务已创建'))
-                } else {
-                  await api('PUT', `/admin/api/schedules/${encodeURIComponent(existing.id)}`, payload)
-                  toast(t('定时任务已更新'))
+      build: (close) => {
+        schedulePreview()
+        return {
+          body: [
+            noActiveAccounts ? callout('warn', t('暂无启用中的服务账号，请先前往「服务账号」创建后再配置定时任务')) : null,
+            hadLegacyTargetDevice ? callout('warn', t('该组织任务曾绑定成员个人设备，保存后将自动清除定向绑定并改由执行节点标签调度')) : null,
+            h('div', { class: 'schedule-section-head' }, t('基础配置')),
+            field(t('任务名称'), nameInput, null, nameErr),
+            field(t('执行身份（服务账号）'), ownerSelect, dispatchPreviewHost, ownerErr),
+            field(t('任务指令'), promptInput, null, promptErr),
+            field(t('调度类型'), kindSelect),
+            field(t('调度表达式'), h('div', { class: 'schedule-field-stack' }, cronPresetsHost, exprInput, nextRunsPreviewHost), exprHintEl, exprErr),
+            field(t('时区'), tzInput),
+            h('div', { class: 'schedule-section-head' }, t('输出归档与通知')),
+            field(
+              t('输出文件归档知识空间'),
+              select(spaceOptions, archiveSpaceId, (v) => { archiveSpaceId = v; schedulePreview() }, t('输出文件归档知识空间')),
+              archivePermPreviewHost,
+            ),
+            field(t('归档路径前缀'), archivePrefixInput),
+            field(t('IM 通知策略'), notifyHost, imHintNode),
+            advancedDetails,
+          ].filter(Boolean),
+          actions: [
+            button(t('取消'), { onclick: () => close() }),
+            button(t('保存'), {
+              kind: 'primary',
+              disabled: noActiveAccounts,
+              onclick: (ev) => {
+                const nameVal = nameInput.value.trim()
+                const promptVal = promptInput.value.trim()
+                const exprVal = exprInput.value.trim()
+                if (setFieldError(nameInput, nameErr, nameVal === '' ? t('请输入任务名称') : '')) { nameInput.focus(); return }
+                if (setFieldError(ownerSelect, ownerErr, (!ownerUserId || !activeAccountIds.has(ownerUserId)) ? t('请先创建并选择启用中的服务账号') : '')) { ownerSelect.focus(); return }
+                if (setFieldError(promptInput, promptErr, promptVal === '' ? t('请输入任务指令') : '')) { promptInput.focus(); return }
+                if (setFieldError(exprInput, exprErr, exprVal === '' ? t('请输入调度表达式') : '')) { exprInput.focus(); return }
+                if (securityProfile === 'strict' && permissionMode === 'danger-full-access') {
+                  advancedDetails.open = true
+                  setFieldError(permSelect, permErr, t('严格安全等级禁止选择完全访问权限模式'))
+                  permSelect.focus()
+                  return
                 }
-                close(true)
-                await ctx.refresh()
-              })
-            },
-          }),
-        ],
-      }),
+                const maxConcurrency = parseIntInRange(maxConcInput, maxConcErr, 1, 20, t('最大并发数须为 1–20 的整数'))
+                if (maxConcurrency === null) { advancedDetails.open = true; maxConcInput.focus(); return }
+                const maxAttempts = parseIntInRange(maxAttemptsInput, maxAttemptsErr, 1, 5, t('最大尝试次数须为 1–5 的整数'))
+                if (maxAttempts === null) { advancedDetails.open = true; maxAttemptsInput.focus(); return }
+                const timeoutSeconds = parseIntInRange(timeoutInput, timeoutErr, 30, 86400, t('超时时间须为 30–86400 的整数'))
+                if (timeoutSeconds === null) { advancedDetails.open = true; timeoutInput.focus(); return }
+                const allowedModels = parseCsvList(modelsInput.value)
+                const allowedSkills = parseCsvList(skillsInput.value)
+                const payload = {
+                  name: nameVal,
+                  ownerUserId,
+                  prompt: promptVal,
+                  scheduleKind,
+                  scheduleExpr: exprVal,
+                  timeZone: tzInput.value.trim() || 'Asia/Shanghai',
+                  runnerLabels: parseCsvList(labelsInput.value).map((s) => s.toLowerCase()),
+                  securityProfile,
+                  permissionMode,
+                  overlapPolicy,
+                  maxConcurrency,
+                  maxAttempts,
+                  timeoutSeconds,
+                  allowedModels: allowedModels.length > 0 ? allowedModels : null,
+                  allowedMcpIds: parseCsvList(mcpsInput.value),
+                  allowedSkillIds: allowedSkills.length > 0 ? allowedSkills : null,
+                  allowedKbSpaceIds: parseCsvList(kbSpacesInput.value),
+                  kbPreloadFiles,
+                  archiveKbSpaceId: archiveSpaceId || null,
+                  archiveKbPrefix: archivePrefixInput.value.trim() || null,
+                  targetDeviceId: preservedTargetDeviceId,
+                  notifyPolicy,
+                }
+                const btn = ev.currentTarget as HTMLButtonElement
+                void busy(btn, async () => {
+                  if (isCreate) {
+                    await api('POST', '/admin/api/schedules', payload)
+                    toast(t('定时任务已创建'))
+                  } else {
+                    await api('PUT', `/admin/api/schedules/${encodeURIComponent(existing.id)}`, payload)
+                    toast(t('定时任务已更新'))
+                  }
+                  close(true)
+                  await ctx.refresh()
+                })
+              },
+            }),
+          ],
+        }
+      },
+    }).finally(() => {
+      dialogClosed = true
+      previewAbort?.abort()
+      previewAbort = null
+      if (previewTimer !== null) {
+        clearTimeout(previewTimer)
+        previewTimer = null
+      }
     })
   }
 
@@ -411,8 +675,13 @@ export async function render(ctx: ConsoleContext): Promise<void> {
 
   const triggerJob = async (job: ScheduledJobRecord, btn: HTMLButtonElement): Promise<void> => {
     await busy(btn, async () => {
-      const run = await api<{ id: string }>('POST', `/admin/api/schedules/${encodeURIComponent(job.id)}/trigger`, {})
-      toast(tf('已触发运行：{id}', { id: run.id }))
+      const run = await api<{ id: string; queueDiagnostic?: QueueDiagnostic | null }>('POST', `/admin/api/schedules/${encodeURIComponent(job.id)}/trigger`, {})
+      if (run.queueDiagnostic && run.queueDiagnostic.code !== 'ready') {
+        const meta = queueDiagnosticMeta(run.queueDiagnostic)
+        toast(tf('已触发运行 {id}（{reason}）', { id: run.id, reason: meta.shortLabel }), 'warn')
+      } else {
+        toast(tf('已触发运行：{id}', { id: run.id }))
+      }
       location.hash = `#/runs/${encodeURIComponent(run.id)}`
     })
   }
@@ -447,95 +716,180 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     })
   }
 
-  const jobsTable = table<ScheduledJobRecord>(
-    [
-      {
-        label: t('任务名称'),
-        className: 'wrap',
-        cell: (row) => {
-          const isPersonal = row.source_kind === 'personal_synced'
-          const disablePending = row.last_run_status === 'admin_disable_requested'
-          return h('div', {},
-            h('div', { class: 'cell-title' },
-              row.name,
-              isPersonal ? ' ' : null,
-              isPersonal ? badge(t('员工同步'), 'plain') : null,
-              isPersonal && disablePending ? ' ' : null,
-              isPersonal && disablePending ? badge(t('待端侧停用'), 'warn') : null),
-            h('div', { class: 'cell-sub mono' }, row.id))
+  const rawTab = ctx.query.get('tab') ?? 'all'
+  let activeTab: 'all' | 'managed' | 'personal' = rawTab === 'managed' || rawTab === 'personal' ? rawTab : 'all'
+  let ownerFilter = ctx.query.get('owner') ?? ''
+  const newForOwner = ctx.query.get('newFor') ?? ''
+
+  const allManagedJobs = jobs.filter((j) => j.source_kind !== 'personal_synced')
+  const filterBarHost = h('div')
+  const tableHost = h('div')
+
+  const renderFilteredList = (): void => {
+    const ownerScoped = ownerFilter !== '' ? jobs.filter((j) => j.owner_user_id === ownerFilter) : jobs
+    const managedCount = ownerScoped.filter((j) => j.source_kind !== 'personal_synced').length
+    const personalCount = ownerScoped.filter((j) => j.source_kind === 'personal_synced').length
+    const filteredJobs = ownerScoped.filter((j) => {
+      if (activeTab === 'managed' && j.source_kind === 'personal_synced') return false
+      if (activeTab === 'personal' && j.source_kind !== 'personal_synced') return false
+      return true
+    })
+
+    filterBarHost.replaceChildren(h('div', { class: 'toolbar' },
+      h('div', { class: 'filter-pills', role: 'group', 'aria-label': t('任务来源筛选') },
+        pill(tf('全部 ({n})', { n: ownerScoped.length }), { active: activeTab === 'all', onclick: () => { if (activeTab !== 'all') updateQuery('all', ownerFilter) } }),
+        pill(tf('企业定时任务 ({n})', { n: managedCount }), { active: activeTab === 'managed', onclick: () => { if (activeTab !== 'managed') updateQuery('managed', ownerFilter) } }),
+        pill(tf('员工同步任务 ({n})', { n: personalCount }), { active: activeTab === 'personal', onclick: () => { if (activeTab !== 'personal') updateQuery('personal', ownerFilter) } })),
+      ownerFilter !== ''
+        ? h('div', { class: 'title-line' },
+          badge(tf('执行身份：{name}', { name: accountById.get(ownerFilter)?.name ?? ownerFilter }), 'accent'),
+          button(t('清除筛选'), { kind: 'small ghost', onclick: () => updateQuery(activeTab, '') }))
+        : null))
+
+    const jobsTableNode = table<ScheduledJobRecord>(
+      [
+        {
+          label: t('任务名称'),
+          className: 'wrap',
+          cell: (row) => {
+            const isPersonal = row.source_kind === 'personal_synced'
+            const disablePending = row.last_run_status === 'admin_disable_requested'
+            const imCount = !isPersonal ? (imCountByJobId.get(row.id) ?? 0) : 0
+            return h('div', {},
+              h('div', { class: 'cell-title' },
+                row.name,
+                isPersonal ? ' ' : null,
+                isPersonal ? badge(t('员工同步'), 'plain') : null,
+                isPersonal && disablePending ? ' ' : null,
+                isPersonal && disablePending ? badge(t('待端侧停用'), 'warn') : null,
+                imCount > 0 ? ' ' : null,
+                imCount > 0 ? badge(tf('IM · {n}', { n: imCount }), 'plain') : null,
+                !isPersonal && row.enabled && onlineRunnerCount === 0 ? ' ' : null,
+                !isPersonal && row.enabled && onlineRunnerCount === 0 ? badge(t('无在线节点'), 'warn') : null),
+              h('div', { class: 'cell-sub mono' }, row.id))
+          },
         },
-      },
-      { label: t('执行身份 / 所属成员'), cell: (row) => row.ownerName ?? row.owner_user_id },
-      {
-        label: t('调度规则'),
-        className: 'wrap',
-        cell: (row) => h('div', {},
-          h('div', { class: 'mono' }, `${scheduleKindLabel(row.schedule_kind)} · ${row.schedule_expr}`),
-          h('div', { class: 'cell-sub' }, `${row.time_zone}${row.source_kind !== 'personal_synced' ? ` · ${row.notify_policy === 'always' ? t('每次完成通知') : t('仅失败告警')}` : ''}`)),
-      },
-      { label: t('下次运行'), className: 'num', cell: (row) => row.next_run_at ? timestamp(row.next_run_at, row.time_zone) : '—' },
-      {
-        label: t('最近结果'),
-        cell: (row) => {
-          if (!row.last_run_status) return '—'
-          const meta = runStatusMeta(row.last_run_status)
-          return badge(meta.label, meta.tone)
+        { label: t('执行身份 / 所属成员'), cell: (row) => row.ownerName ?? row.owner_user_id },
+        {
+          label: t('调度规则'),
+          className: 'wrap',
+          cell: (row) => h('div', {},
+            h('div', { class: 'mono' }, `${scheduleKindLabel(row.schedule_kind)} · ${row.schedule_expr}`),
+            h('div', { class: 'cell-sub' }, `${row.time_zone}${row.source_kind !== 'personal_synced' ? ` · ${row.notify_policy === 'always' ? t('每次完成通知') : t('仅失败告警')}` : ''}`)),
         },
-      },
-      {
-        label: t('启用状态'),
-        cell: (row) => {
-          if (row.source_kind === 'personal_synced') {
-            return badge(row.enabled ? t('已启用') : t('已暂停'), row.enabled ? 'ok' : 'plain')
-          }
-          return canEdit
-            ? switchControl({
-              checked: row.enabled,
-              label: tf('启用定时任务 {name}', { name: row.name }),
-              onchange: (next, ev, setVisual) => {
-                void toggleJobEnabled(row, next, ev.currentTarget as HTMLButtonElement, setVisual)
-              },
-            })
-            : badge(row.enabled ? t('已启用') : t('已暂停'), row.enabled ? 'ok' : 'plain')
+        { label: t('下次运行'), className: 'num', cell: (row) => row.next_run_at ? timestamp(row.next_run_at, row.time_zone) : '—' },
+        {
+          label: t('最近结果'),
+          cell: (row) => {
+            if (!row.last_run_status) return '—'
+            const meta = runStatusMeta(row.last_run_status)
+            return badge(meta.label, meta.tone)
+          },
         },
-      },
-      {
-        label: t('操作'),
-        className: 'right',
-        cell: (row) => {
-          if (row.source_kind === 'personal_synced') {
-            if (!canDisablePersonal || !row.enabled || row.last_run_status === 'admin_disable_requested') return '—'
-            return h('div', { class: 'row-actions' },
-              button(t('远端停用'), {
-                kind: 'small danger-outline',
-                onclick: (ev) => { void disablePersonalJob(row, ev.currentTarget as HTMLButtonElement) },
-              }))
-          }
-          return canEdit
-            ? h('div', { class: 'row-actions' },
-              button(t('立即运行'), {
-                kind: 'small',
-                onclick: (ev) => { void triggerJob(row, ev.currentTarget as HTMLButtonElement) },
-              }),
-              button(t('编辑'), { kind: 'small', onclick: () => openEditor(row) }),
-              button(t('删除'), {
-                kind: 'small danger-outline',
-                onclick: (ev) => { void deleteJob(row, ev.currentTarget as HTMLButtonElement) },
-              }))
-            : '—'
+        {
+          label: t('启用状态'),
+          cell: (row) => {
+            if (row.source_kind === 'personal_synced') {
+              return badge(row.enabled ? t('已启用') : t('已暂停'), row.enabled ? 'ok' : 'plain')
+            }
+            return canEdit
+              ? switchControl({
+                checked: row.enabled,
+                label: tf('启用定时任务 {name}', { name: row.name }),
+                onchange: (next, ev, setVisual) => {
+                  void toggleJobEnabled(row, next, ev.currentTarget as HTMLButtonElement, setVisual)
+                },
+              })
+              : badge(row.enabled ? t('已启用') : t('已暂停'), row.enabled ? 'ok' : 'plain')
+          },
         },
+        {
+          label: t('操作'),
+          className: 'right',
+          cell: (row) => {
+            if (row.source_kind === 'personal_synced') {
+              if (!canDisablePersonal || !row.enabled || row.last_run_status === 'admin_disable_requested') return '—'
+              return h('div', { class: 'row-actions' },
+                button(t('远端停用'), {
+                  kind: 'small danger-outline',
+                  onclick: (ev) => { void disablePersonalJob(row, ev.currentTarget as HTMLButtonElement) },
+                }))
+            }
+            return canEdit
+              ? h('div', { class: 'row-actions' },
+                button(t('立即运行'), {
+                  kind: 'small',
+                  onclick: (ev) => { void triggerJob(row, ev.currentTarget as HTMLButtonElement) },
+                }),
+                button(t('编辑'), { kind: 'small', onclick: () => openEditor(row) }),
+                button(t('删除'), {
+                  kind: 'small danger-outline',
+                  onclick: (ev) => { void deleteJob(row, ev.currentTarget as HTMLButtonElement) },
+                }))
+              : '—'
+          },
+        },
+      ],
+      filteredJobs,
+      {
+        emptyState: empty({
+          iconName: 'clock',
+          title: t('暂无定时任务'),
+          text: activeTab !== 'all' || ownerFilter !== ''
+            ? t('当前筛选条件下没有匹配的定时任务')
+            : t('配置基于服务账号的定时任务后，后台执行节点将自动领取并执行'),
+          action: activeTab !== 'all' || ownerFilter !== ''
+            ? button(t('清空筛选'), { kind: 'small', onclick: () => updateQuery('all', '') })
+            : (canEdit ? button(t('新建定时任务'), { iconName: 'plus', onclick: () => openEditor() }) : null),
+        }),
       },
-    ],
-    jobs,
-    {
-      emptyState: empty({
-        iconName: 'clock',
-        title: t('暂无定时任务'),
-        text: t('配置基于服务账号的定时任务后，后台执行节点将自动领取并执行'),
-        action: canEdit ? button(t('新建定时任务'), { iconName: 'plus', onclick: () => openEditor() }) : null,
-      }),
-    },
-  )
+    )
+    if (jobsTableNode instanceof Node) tableHost.replaceChildren(jobsTableNode)
+  }
+
+  const updateQuery = (nextTab: 'all' | 'managed' | 'personal', nextOwner: string): void => {
+    activeTab = nextTab
+    ownerFilter = nextOwner
+    const q = new URLSearchParams()
+    if (nextTab !== 'all') q.set('tab', nextTab)
+    if (nextOwner !== '') q.set('owner', nextOwner)
+    const qs = q.toString()
+    ctx.replaceHash(qs ? `#/schedules?${qs}` : '#/schedules')
+    renderFilteredList()
+  }
+
+  renderFilteredList()
+
+  const readinessBanner = canEdit && (activeAccounts.length === 0 || onlineRunnerCount === 0)
+    ? panel({
+      title: t('自动执行就绪检查'),
+      body: h('div', { class: 'readiness-steps' },
+        h('div', { class: 'readiness-step' },
+          h('div', { class: 'title-line' },
+            badge(activeAccounts.length > 0 ? t('已就绪') : t('待配置'), activeAccounts.length > 0 ? 'ok' : 'warn'),
+            h('span', { class: 'cell-title' }, t('1. 服务账号与场景包'))),
+          h('div', { class: 'cell-sub' }, activeAccounts.length > 0
+            ? tf('当前有 {n} 个启用中的服务账号', { n: activeAccounts.length })
+            : t('先创建服务账号并分配模型、MCP 或知识库权限')),
+          h('a', { class: 'btn small ghost', href: '#/service-accounts' }, t('前往服务账号'))),
+        h('div', { class: 'readiness-step' },
+          h('div', { class: 'title-line' },
+            badge(onlineRunnerCount > 0 ? t('已就绪') : t('待接入'), onlineRunnerCount > 0 ? 'ok' : 'warn'),
+            h('span', { class: 'cell-title' }, t('2. 在线执行节点'))),
+          h('div', { class: 'cell-sub' }, onlineRunnerCount > 0
+            ? tf('当前有 {n} 台执行节点在线', { n: onlineRunnerCount })
+            : t('至少接入并启动 1 台执行节点，任务才会被领取执行')),
+          h('a', { class: 'btn small ghost', href: '#/runners' }, t('前往执行节点'))),
+        h('div', { class: 'readiness-step' },
+          h('div', { class: 'title-line' },
+            badge(allManagedJobs.length > 0 ? t('已创建') : t('下一步'), allManagedJobs.length > 0 ? 'ok' : 'plain'),
+            h('span', { class: 'cell-title' }, t('3. 企业定时任务'))),
+          h('div', { class: 'cell-sub' }, allManagedJobs.length > 0
+            ? tf('已配置 {n} 个企业定时任务', { n: allManagedJobs.length })
+            : t('绑定服务账号与调度规则，支持立即运行与 IM 推送')),
+          button(t('新建定时任务'), { kind: 'small', disabled: activeAccounts.length === 0, onclick: () => openEditor() }))),
+    })
+    : null
 
   ctx.render([{ label: t('定时任务') }], [
     pageHead({
@@ -544,11 +898,17 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         ? [button(t('新建定时任务'), { kind: 'primary', iconName: 'plus', onclick: () => openEditor() })]
         : [],
     }),
+    readinessBanner,
     !canEdit
       ? readOnlyBanner(canDisablePersonal
           ? t('安全保密管理员可查看定时任务并向个人定时任务下发远端停用指令；创建、触发或编辑企业定时任务需由系统管理员操作')
           : t('当前角色仅可只读查看定时任务；创建、触发或编辑需由系统管理员操作'))
       : null,
-    panel({ title: t('定时任务列表'), body: jobsTable, flush: true }),
+    panel({ title: t('定时任务列表'), body: [filterBarHost, tableHost], flush: true }),
   ].filter(Boolean))
+
+  if (canEdit && newForOwner !== '' && activeAccountIds.has(newForOwner)) {
+    ctx.replaceHash('#/schedules')
+    openEditor(undefined, newForOwner)
+  }
 }

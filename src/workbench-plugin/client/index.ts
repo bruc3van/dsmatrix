@@ -45,12 +45,69 @@ function isChineseLocale(ctx: CordisClientContext): boolean {
   return true
 }
 
+function extractFetchUrl(input: RequestInfo | URL): string | undefined {
+  if (typeof input === 'string') return input
+  if (input instanceof URL) return input.href
+  if (input !== null && typeof input === 'object') {
+    if ('url' in input && typeof input.url === 'string') return input.url
+    if ('href' in input && typeof input.href === 'string') return input.href
+  }
+  return undefined
+}
+
+function isSameOriginAppFetch(input: RequestInfo | URL): boolean {
+  const rawUrl = extractFetchUrl(input)
+  if (rawUrl === undefined) return false
+  let resolved: URL | undefined
+  try {
+    resolved = new URL(rawUrl, window.location.href)
+  } catch (_badFetchUrl) {
+    // Ignore unparseable fetch URLs.
+  }
+  return resolved !== undefined
+    && resolved.origin === window.location.origin
+    && resolved.pathname.startsWith('/app/')
+}
+
+function isFetchFn(value: unknown): value is typeof window.fetch {
+  return typeof value === 'function'
+}
+
+function installWebManagedAuthRedirect(ctx: CordisClientContext): void {
+  if (typeof window === 'undefined' || typeof window.fetch !== 'function') return
+  if (typeof window.location?.pathname !== 'string' || !window.location.pathname.startsWith('/app/')) return
+  ctx.effect(() => {
+    const rawFetch: unknown = Reflect.get(window, 'fetch')
+    if (!isFetchFn(rawFetch)) return () => {}
+    let active = true
+    let redirecting = false
+    const wrappedFetch: typeof window.fetch = async (input, init) => {
+      const response = await rawFetch.call(window, input, init)
+      if (active && !redirecting && response.status === 401 && response.headers.get('x-dsmatrix-auth-required') === '1' && isSameOriginAppFetch(input)) {
+        redirecting = true
+        const returnTo = window.location.pathname + window.location.search
+        window.location.assign(`/v1/auth/web-login?returnTo=${encodeURIComponent(returnTo)}`)
+      }
+      return response
+    }
+    window.fetch = wrappedFetch
+    return () => {
+      active = false
+      if (Reflect.get(window, 'fetch') === wrappedFetch) {
+        window.fetch = rawFetch
+      }
+    }
+  }, 'dsmatrix-workbench: web-auth-redirect')
+}
+
 export function apply(ctx: CordisClientContext): void {
   const desktopBridge = getDesktopBridge()
   if (desktopBridge !== undefined) {
     mountWorkbenchApp(ctx, desktopBridge)
     return
   }
+
+  installWebManagedAuthRedirect(ctx)
 
   // Non-Electron Web runtime (Linux Web CLI / Centralized Managed Web):
   // mount the Typert client contribution and drive the same workbench UI over

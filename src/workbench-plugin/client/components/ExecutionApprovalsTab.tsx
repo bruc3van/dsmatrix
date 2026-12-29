@@ -16,6 +16,7 @@ import type {
   DesktopBridge,
   MemberRunArtifactItem,
   MemberRunItem,
+  OwnedServiceJobItem,
   PersonalScheduleItem,
   TranslateFn,
 } from '../types.ts'
@@ -157,6 +158,21 @@ function isSafeArtifact(art: MemberRunArtifactItem): boolean {
   return SAFE_ARTIFACT_ID_RE.test(art.id) && SAFE_ARTIFACT_URL_RE.test(art.downloadUrl)
 }
 
+function formatQueueDiag(
+  diag: { code?: string; missingLabels?: readonly string[] } | null | undefined,
+  t: TranslateFn,
+): string | null {
+  const code = diag?.code
+  if (!code || code === 'ready') return null
+  const key = `wb.exec.queueDiag.${code}`
+  const translated = t(key)
+  const label = translated === key ? code : translated
+  if (code === 'no_matching_label_runner' && Array.isArray(diag?.missingLabels) && diag.missingLabels.length > 0) {
+    return `${label} (${diag.missingLabels.join(', ')})`
+  }
+  return label
+}
+
 function renderSkeletonRows(count: number) {
   return (
     <div className="dsh_wb_execSkeletonList" aria-busy="true">
@@ -185,8 +201,11 @@ export function ExecutionApprovalsTab({
   const isDesktop = status.runtimeEnvironment !== 'web_cli' && status.runtimeEnvironment !== 'web_managed'
   const [nodes, setNodes] = useState<ComputerNodeItem[]>([])
   const [schedules, setSchedules] = useState<PersonalScheduleItem[]>([])
+  const [ownedServiceJobs, setOwnedServiceJobs] = useState<OwnedServiceJobItem[]>([])
   const [approvals, setApprovals] = useState<ApprovalItem[]>([])
   const [runs, setRuns] = useState<MemberRunItem[]>([])
+  const [ownedServiceRuns, setOwnedServiceRuns] = useState<MemberRunItem[]>([])
+  const [hasAnyOwnedService, setHasAnyOwnedService] = useState<boolean>(false)
   const [nodesError, setNodesError] = useState<string | null>(null)
   const [schedulesError, setSchedulesError] = useState<string | null>(null)
   const [approvalsError, setApprovalsError] = useState<string | null>(null)
@@ -236,9 +255,9 @@ export function ExecutionApprovalsTab({
     requestEpochRef.current = epoch
     const [nodesRes, schedRes, appRes, runsRes] = await Promise.all([
       bridge.connection.enterpriseComputerNodes?.().catch((err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err), nodes: [] })),
-      bridge.connection.enterpriseSchedules?.().catch((err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err), schedules: [] })),
+      bridge.connection.enterpriseSchedules?.().catch((err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err), schedules: [], ownedServiceJobs: [] })),
       bridge.connection.enterpriseApprovals?.('pending').catch((err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err), approvals: [] })),
-      bridge.connection.enterpriseRuns?.(runFilter || undefined).catch((err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err), runs: [] })),
+      bridge.connection.enterpriseRuns?.(runFilter || undefined).catch((err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err), runs: [], ownedServiceRuns: [] })),
     ])
     if (!mountedRef.current || epoch !== requestEpochRef.current) return
 
@@ -258,11 +277,18 @@ export function ExecutionApprovalsTab({
       })
     }
 
+    let schedOk = false
+    let nextOwnedJobsCount = 0
     if (schedRes !== undefined && !schedRes.ok) {
       setSchedulesError(formatWorkbenchError(schedRes.error, t, 'wb.exec.loadFail'))
     } else {
+      schedOk = schedRes !== undefined
       setSchedulesError(null)
       setSchedules(Array.isArray(schedRes?.schedules) ? schedRes.schedules : [])
+      const nextOwnedJobs = Array.isArray(schedRes?.ownedServiceJobs) ? schedRes.ownedServiceJobs : []
+      nextOwnedJobsCount = nextOwnedJobs.length
+      setOwnedServiceJobs(nextOwnedJobs)
+      if (nextOwnedJobs.length > 0) setHasAnyOwnedService(true)
     }
 
     if (appRes !== undefined && !appRes.ok) {
@@ -274,12 +300,21 @@ export function ExecutionApprovalsTab({
       onPendingApprovalsChange?.(nextApprovals.length)
     }
 
+    let runsOk = false
+    let nextOwnedServiceRunsCount = 0
     if (runsRes !== undefined && !runsRes.ok) {
       setRunsError(formatWorkbenchError(runsRes.error, t, 'wb.exec.loadFail'))
     } else {
+      runsOk = runsRes !== undefined
       setRunsError(null)
-      const nextRuns = Array.isArray(runsRes?.runs) ? runsRes.runs : []
+      const rawNextRuns = Array.isArray(runsRes?.runs) ? runsRes.runs : []
+      const nextOwnedServiceRuns = Array.isArray(runsRes?.ownedServiceRuns) ? runsRes.ownedServiceRuns : []
+      nextOwnedServiceRunsCount = nextOwnedServiceRuns.length
+      const ownedSvcRunIds = new Set(nextOwnedServiceRuns.map((r) => r.id))
+      const nextRuns = rawNextRuns.filter((r) => !ownedSvcRunIds.has(r.id))
       setRuns(nextRuns)
+      setOwnedServiceRuns(nextOwnedServiceRuns)
+      if (nextOwnedServiceRuns.length > 0) setHasAnyOwnedService(true)
       // Automatically follow escalated child run only when the currently focused active run transitions to handed_off.
       for (const run of nextRuns) {
         if (isActiveRunStatus(run.status)) {
@@ -303,6 +338,9 @@ export function ExecutionApprovalsTab({
         }
       }
     }
+    if (runFilter === '' && schedOk && runsOk && nextOwnedJobsCount === 0 && nextOwnedServiceRunsCount === 0) {
+      setHasAnyOwnedService(false)
+    }
     setLoading(false)
   }, [bridge.connection, onFocusRun, onPendingApprovalsChange, runFilter, t])
 
@@ -310,7 +348,9 @@ export function ExecutionApprovalsTab({
     void refreshAll()
   }, [refreshAll, syncEpoch])
 
-  const hasActiveItems = approvals.length > 0 || runs.some((r) => isActiveRunStatus(r.status))
+  const hasActiveItems = approvals.length > 0
+    || runs.some((r) => isActiveRunStatus(r.status))
+    || ownedServiceRuns.some((r) => isActiveRunStatus(r.status))
 
   useEffect(() => {
     const intervalMs = hasActiveItems ? 8_000 : 15_000
@@ -792,6 +832,11 @@ export function ExecutionApprovalsTab({
                   <span className={`dsh_wb_tag ${item.kind === 'desktop_takeover' ? 'is-warn' : ''}`}>
                     {t(`wb.exec.kind.${item.kind}`)}
                   </span>
+                  {item.subjectAccountKind === 'service' && (
+                    <span className="dsh_wb_tag">
+                      {t('wb.exec.serviceAccountBadge', { name: item.userName ?? item.userId })}
+                    </span>
+                  )}
                   {item.toolName !== null && (
                     <span className="dsh_wb_caption dsh_wb_captionFlat dsh_wb_mono">{item.toolName}</span>
                   )}
@@ -1293,6 +1338,7 @@ export function ExecutionApprovalsTab({
               const runError = run.errorSummary ?? run.error_summary ?? null
               const parentRunId = run.parentRunId ?? run.parent_run_id ?? null
               const handedOffToRunId = run.handedOffToRunId ?? run.handed_off_to_run_id ?? null
+              const diagLabel = run.status === 'queued' ? formatQueueDiag(run.queueDiagnostic, t) : null
               const safeArtifacts = (run.artifacts ?? []).filter(isSafeArtifact)
               const runCardError = cardErrors[run.id]
               return (
@@ -1300,6 +1346,7 @@ export function ExecutionApprovalsTab({
                   <div className="dsh_wb_flatRow">
                     <span className="dsh_wb_execItemTitle">{run.prompt}</span>
                     <span className={`dsh_wb_tag ${runStatusTone(run.status)}`}>{formatRunStatus(run.status, t)}</span>
+                    {diagLabel !== null && <span className="dsh_wb_tag is-warn">{diagLabel}</span>}
                   </div>
                   <div className="dsh_wb_execMetaRow">
                     {runTarget !== '' && <span>{runTarget}</span>}
@@ -1426,6 +1473,168 @@ export function ExecutionApprovalsTab({
           </div>
         )}
       </section>
+
+      {/* 6. Owned service-account schedules & runs (visible only to assigned service-account owners) */}
+      {ownedServiceJobs.length > 0 && (
+        <section className="dsh_wb_card">
+          <h2 className="dsh_wb_subhead">{t('wb.exec.ownedServiceJobsTitle')}</h2>
+          <div className="dsh_wb_execRunList">
+            {ownedServiceJobs.map((job) => (
+              <div key={job.id} className="dsh_wb_execRunRow">
+                <div className="dsh_wb_flatRow">
+                  <span className="dsh_wb_execItemTitle">{job.name}</span>
+                  <span className="dsh_wb_tag">
+                    {t('wb.exec.serviceAccountBadge', { name: job.serviceAccountName })}
+                  </span>
+                  <span className={`dsh_wb_tag ${job.enabled ? 'is-ok' : ''}`}>
+                    {job.enabled ? t('wb.exec.scheduleEnabled') : t('wb.exec.schedulePaused')}
+                  </span>
+                </div>
+                <div className="dsh_wb_execMetaRow">
+                  <span>{formatScheduleKind(job.scheduleKind, t)}</span>
+                  <span className="dsh_wb_mono">{job.scheduleExpr}</span>
+                  <span>· {job.timeZone}</span>
+                  {typeof job.lastRunStatus === 'string' && job.lastRunStatus !== '' && (
+                    <span>· {formatRunStatus(job.lastRunStatus, t)}</span>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {(hasAnyOwnedService || ownedServiceJobs.length > 0 || ownedServiceRuns.length > 0) && (
+        <section className="dsh_wb_card">
+          <h2 className="dsh_wb_subhead">{t('wb.exec.ownedServiceRunsTitle')}</h2>
+          {!loading && runsError !== null && ownedServiceRuns.length > 0 && renderErrorBar(runsError)}
+          {loading ? (
+            renderSkeletonRows(2)
+          ) : runsError !== null && ownedServiceRuns.length === 0 ? (
+            renderErrorBar(runsError)
+          ) : ownedServiceRuns.length === 0 ? (
+            runFilter !== '' ? (
+              <div className="dsh_wb_execEmptyRow">
+                <p className="dsh_wb_caption dsh_wb_captionFlat">{t('wb.exec.runsFilterEmpty')}</p>
+                <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { setRunFilter('') }}>
+                  {t('wb.exec.resetFilter')}
+                </button>
+              </div>
+            ) : (
+              <p className="dsh_wb_caption">{t('wb.exec.runsEmpty')}</p>
+            )
+          ) : (
+            <div className="dsh_wb_execRunList">
+              {ownedServiceRuns.map((run) => {
+                const canCancel = isActiveRunStatus(run.status) && typeof bridge.connection.cancelEnterpriseRun === 'function'
+                const runError = run.errorSummary ?? run.error_summary ?? null
+                const diagLabel = run.status === 'queued' ? formatQueueDiag(run.queueDiagnostic, t) : null
+                const safeArtifacts = (run.artifacts ?? []).filter(isSafeArtifact)
+                const runCardError = cardErrors[run.id]
+                const runTitle = typeof run.jobName === 'string' && run.jobName.trim() !== '' ? run.jobName : run.prompt
+                return (
+                  <div key={run.id} className="dsh_wb_execRunRow">
+                    <div className="dsh_wb_flatRow">
+                      <span className="dsh_wb_execItemTitle">{runTitle}</span>
+                      {run.serviceAccountName !== undefined && (
+                        <span className="dsh_wb_tag">
+                          {t('wb.exec.serviceAccountBadge', { name: run.serviceAccountName })}
+                        </span>
+                      )}
+                      <span className={`dsh_wb_tag ${runStatusTone(run.status)}`}>{formatRunStatus(run.status, t)}</span>
+                      {diagLabel !== null && <span className="dsh_wb_tag is-warn">{diagLabel}</span>}
+                    </div>
+                    {runError !== null && runError !== '' && (
+                      <div className="dsh_wb_execMetaRow">
+                        <span>{runError}</span>
+                      </div>
+                    )}
+                    {runCardError !== undefined && (
+                      <p className="dsh_wb_caption dsh_wb_captionFlat is-err" role="alert">{runCardError}</p>
+                    )}
+                    <div className="dsh_wb_actionRow">
+                      {typeof bridge.connection.enterpriseRunDetail === 'function' && (
+                        <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { void handleToggleRunDetail(run.id) }}>
+                          {expandedRunIds[run.id] ? t('wb.exec.runDetailHide') : t('wb.exec.runDetailShow')}
+                        </button>
+                      )}
+                      {canCancel && (
+                        <button
+                          type="button"
+                          className="dsh_wb_btn is-danger"
+                          disabled={busy}
+                          onClick={() => { setPendingConfirm({ kind: 'cancel_run', runId: run.id }) }}
+                        >
+                          {t('wb.exec.runCancel')}
+                        </button>
+                      )}
+                      {safeArtifacts.map((art) => (
+                        typeof bridge.connection.downloadEnterpriseRunArtifact === 'function' ? (
+                          <button
+                            key={art.id}
+                            type="button"
+                            className="dsh_wb_btn"
+                            disabled={busy}
+                            onClick={() => { void handleDownloadArtifact(run.id, art) }}
+                          >
+                            {t('wb.exec.runArtifactItem', { name: art.relPath })}
+                          </button>
+                        ) : (
+                          <a
+                            key={art.id}
+                            className="dsh_wb_execLink"
+                            href={art.downloadUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            {t('wb.exec.runArtifactItem', { name: art.relPath })}
+                          </a>
+                        )
+                      ))}
+                    </div>
+                    {expandedRunIds[run.id] && (
+                      <div className="dsh_wb_execDetailBox">
+                        {runDetails[run.id]?.loading ? (
+                          <div className="dsh_wb_execSkeletonGroup" aria-busy="true" aria-label={t('wb.exec.runDetailLoading')}>
+                            <div className="dsh_wb_execSkeletonLine" />
+                            <div className="dsh_wb_execSkeletonLine is-short" />
+                          </div>
+                        ) : runDetails[run.id]?.error ? (
+                          <div className="dsh_wb_execErrorRow">
+                            <span className="dsh_wb_caption is-err" role="alert">{runDetails[run.id]?.error}</span>
+                            <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { void loadRunDetail(run.id) }}>
+                              {t('wb.exec.retryBtn')}
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            <div className="dsh_wb_execMetaRow">
+                              <span>{t('wb.exec.runDetailTokens', {
+                                input: runDetails[run.id]?.inputTokens ?? 0,
+                                output: runDetails[run.id]?.outputTokens ?? 0,
+                              })}</span>
+                            </div>
+                            {(runDetails[run.id]?.events.length ?? 0) === 0 ? (
+                              <span className="dsh_wb_caption">{t('wb.exec.runDetailEmpty')}</span>
+                            ) : (
+                              runDetails[run.id]?.events.slice(-20).map((ev, idx) => (
+                                <div key={ev.id ?? `${run.id}-ev-${String(idx)}`} className="dsh_wb_execEventRow">
+                                  <span className="dsh_wb_mono">{ev.eventType}</span>
+                                  <span>{formatEventSeverity(ev.severity, t)}</span>
+                                </div>
+                              ))
+                            )}
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </section>
+      )}
 
       <ConfirmModal
         open={pendingConfirm !== null}

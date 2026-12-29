@@ -895,7 +895,7 @@ export function registerProIpcHandlers(deps: ProIpcHandlerDeps): void {
     deps.assertProductSender(event)
     try {
       const res = await deps.enterprise.listSchedules()
-      return { ok: true, schedules: res.schedules }
+      return { ok: true, schedules: res.schedules, ownedServiceJobs: res.ownedServiceJobs }
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) }
     }
@@ -974,7 +974,7 @@ export function registerProIpcHandlers(deps: ProIpcHandlerDeps): void {
     }
     try {
       const res = await deps.enterprise.listRuns(validStatus)
-      return { ok: true, runs: res.runs }
+      return { ok: true, runs: res.runs, ownedServiceRuns: res.ownedServiceRuns }
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) }
     }

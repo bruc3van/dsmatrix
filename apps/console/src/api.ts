@@ -1,6 +1,6 @@
 // Server access and the vocabulary shared by every page.
 import { lang, t, tf } from './i18n.ts'
-import type { ConsoleDeviceRecord, DeviceStateKey, RoleName } from './types.ts'
+import type { ConsoleDeviceRecord, DeviceStateKey, QueueDiagnostic, RoleName, ScheduleKind } from './types.ts'
 
 export type UnauthorizedHandler = (path: string, code?: string) => void
 
@@ -928,3 +928,146 @@ export const ACTION_GROUPS: Array<[string, string]> = [
   ['client', t('客户端事件')],
   ['console', t('控制台')],
 ]
+
+const LOOPBACK_IPV4_RE = /^127(?:\.\d{1,3}){3}$/u
+
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase()
+  return host === 'localhost'
+    || host.endsWith('.localhost')
+    || host === '::1'
+    || host === '[::1]'
+    || LOOPBACK_IPV4_RE.test(host)
+}
+
+export function shellQuote(val: string): string {
+  return `'${val.replace(/'/gu, "'\\''")}'`
+}
+
+export function scheduleKindLabel(kind: ScheduleKind): string {
+  switch (kind) {
+    case 'cron': return t('Cron 表达式')
+    case 'daily': return t('每天')
+    case 'weekly': return t('每周')
+    case 'every': return t('固定间隔')
+    case 'after': return t('延迟单次')
+    case 'at': return t('指定时间')
+    case 'rrule': return t('RRULE 规则')
+  }
+}
+
+export function isLoopbackOriginUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl)
+    return isLoopbackHost(parsed.hostname)
+  } catch (_invalidUrl) {
+    // Non-URL input is treated as non-loopback.
+    return false
+  }
+}
+
+export function dockerReachableServerUrl(rawUrl: string): { url: string; rewritten: boolean } {
+  try {
+    const parsed = new URL(rawUrl)
+    if (isLoopbackHost(parsed.hostname)) {
+      const port = parsed.port ? `:${parsed.port}` : ''
+      const basePath = parsed.pathname.replace(/\/+$/u, '')
+      return { url: `${parsed.protocol}//host.docker.internal${port}${basePath}`, rewritten: true }
+    }
+    return { url: rawUrl.replace(/\/+$/u, ''), rewritten: false }
+  } catch (_invalidUrl) {
+    // Unparseable URL falls back verbatim.
+    return { url: rawUrl.replace(/\/+$/u, ''), rewritten: false }
+  }
+}
+
+export function queueDiagnosticMeta(diag: QueueDiagnostic): {
+  shortLabel: string
+  detail: string
+  tone: 'ok' | 'warn' | 'bad' | 'plain'
+  actionHref?: string
+  actionLabel?: string
+} {
+  switch (diag.code) {
+    case 'ready':
+      return {
+        shortLabel: t('等待领取'),
+        detail: tf('当前有 {n} 台匹配的在线执行节点，任务将很快被领取执行', { n: diag.matchedOnlineRunners }),
+        tone: 'ok',
+      }
+    case 'service_account_disabled':
+      return {
+        shortLabel: t('服务账号已停用'),
+        detail: t('该任务所属服务账号处于停用状态，请先在「服务账号」恢复启用'),
+        tone: 'bad',
+        actionHref: '#/service-accounts',
+        actionLabel: t('前往服务账号'),
+      }
+    case 'no_registered_runners':
+      return {
+        shortLabel: t('无执行节点'),
+        detail: t('当前尚未注册任何后台执行节点，任务将持续排队。请前往「执行节点」签发令牌并启动 Runner'),
+        tone: 'warn',
+        actionHref: '#/runners',
+        actionLabel: t('前往执行节点'),
+      }
+    case 'no_online_runners':
+      return {
+        shortLabel: t('节点离线'),
+        detail: tf('已注册 {n} 台执行节点，但当前均处于离线或停用状态。请检查 Runner 容器或进程是否正常运行', { n: diag.totalRegisteredRunners }),
+        tone: 'warn',
+        actionHref: '#/runners',
+        actionLabel: t('检查执行节点'),
+      }
+    case 'no_matching_department_runner':
+      return {
+        shortLabel: t('部门无匹配节点'),
+        detail: tf('当前有 {n} 台在线执行节点，但均未覆盖该服务账号所属部门作用域。请接入该部门节点或全组织共享节点', { n: diag.totalOnlineRunners }),
+        tone: 'warn',
+        actionHref: '#/runners',
+        actionLabel: t('前往执行节点'),
+      }
+    case 'no_matching_label_runner': {
+      const missing = (diag.missingLabels ?? []).join(', ')
+      return {
+        shortLabel: t('标签不匹配'),
+        detail: missing !== ''
+          ? tf('在线执行节点缺少任务要求的目标标签：{labels}。请为节点补充标签或调整任务目标标签', { labels: missing })
+          : t('当前没有同时满足任务全部目标标签的在线执行节点'),
+        tone: 'warn',
+        actionHref: '#/runners',
+        actionLabel: t('检查节点标签'),
+      }
+    }
+    case 'runner_capacity_full':
+      return {
+        shortLabel: t('节点繁忙'),
+        detail: tf('匹配的 {n} 台在线执行节点均已达到最大并发上限，将在空闲后自动领取', { n: diag.matchedOnlineRunners }),
+        tone: 'plain',
+      }
+    case 'job_concurrency_full':
+      return {
+        shortLabel: t('任务并发已满'),
+        detail: t('该定时任务已达到自身最大并发数上限，当前运行将在前序实例结束后自动领取'),
+        tone: 'plain',
+      }
+    case 'workspace_starting':
+      return {
+        shortLabel: t('工作区唤醒中'),
+        detail: t('正在唤醒成员的托管云端工作区容器，就绪后将自动执行'),
+        tone: 'plain',
+      }
+    case 'target_device_offline':
+      return {
+        shortLabel: t('目标设备离线'),
+        detail: t('定向派发的目标电脑节点当前离线，上线后将自动领取执行'),
+        tone: 'warn',
+      }
+    case 'waiting_device_slot':
+      return {
+        shortLabel: t('等待设备空闲'),
+        detail: t('目标电脑节点正在执行其他任务，当前任务已排入该设备队列'),
+        tone: 'plain',
+      }
+  }
+}

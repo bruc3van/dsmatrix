@@ -1,14 +1,40 @@
-import { api } from './api.ts'
+import { api, dockerReachableServerUrl, shellQuote } from './api.ts'
 import { t, tf } from './i18n.ts'
 import {
-  badge, busy, button, confirmAction, copyButton, empty, field, h, openDialog, pageHead, panel, readOnlyBanner, select, setFieldError, table, timeCell, toast,
+  badge, busy, button, callout, confirmAction, copyButton, empty, field, h, openDialog, pageHead, panel, readOnlyBanner, segmentedControl, select, setFieldError, spinner, table, timeCell, toast,
 } from './ui.ts'
 import type { ConsoleContext, DepartmentRecord, RunnerRecord, RunnerTokenRecord } from './types.ts'
 
 interface RunnersResponse {
   publicUrl?: string
+  onlineCount?: number
+  onlineWindowMs?: number
   runners: RunnerRecord[]
   tokens: RunnerTokenRecord[]
+}
+
+function generateHexKey32(): string {
+  const bytes = new Uint8Array(32)
+  crypto.getRandomValues(bytes)
+  return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+function parseTokenLabels(record: RunnerTokenRecord): string[] {
+  if (Array.isArray(record.labels)) return record.labels
+  if (typeof record.labels_json === 'string' && record.labels_json.trim() !== '') {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(record.labels_json)
+    } catch (_badLabelsJson) {
+      // Malformed labels_json falls back to empty array.
+    }
+    if (Array.isArray(parsed)) return parsed.filter((item): item is string => typeof item === 'string')
+  }
+  return []
+}
+
+function isTokenExhausted(tok: Pick<RunnerTokenRecord, 'max_uses' | 'used_count'>): boolean {
+  return tok.max_uses !== null && tok.used_count >= tok.max_uses
 }
 
 export async function render(ctx: ConsoleContext): Promise<void> {
@@ -25,6 +51,195 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   const serverPublicUrl = (data.publicUrl ?? ctx.me.publicUrl ?? location.origin).replace(/\/+$/, '')
   const deptOptions: Array<[string, string]> = [['', t('全组织共享')], ...departments.map((d): [string, string] => [d.id, d.name])]
 
+  const openInstallGuideDialog = (tokenValue: string, tokenRecord: RunnerTokenRecord, initialRunnerIds: ReadonlySet<string>): void => {
+    const dockerTarget = dockerReachableServerUrl(serverPublicUrl)
+    const generatedMasterKey = generateHexKey32()
+    const tokenLabels = parseTokenLabels(tokenRecord)
+    const labelsCsv = tokenLabels.join(',')
+    const labelsFlag = labelsCsv !== '' ? ` --labels ${shellQuote(labelsCsv)}` : ''
+    const labelsEnv = labelsCsv !== '' ? ` -e DSMATRIX_RUNNER_LABELS=${shellQuote(labelsCsv)}` : ''
+    const composeLabelsEnv = labelsCsv !== '' ? ` DSMATRIX_RUNNER_LABELS=${shellQuote(labelsCsv)}` : ''
+    const dockerHostFlag = dockerTarget.rewritten ? ' --add-host host.docker.internal:host-gateway' : ''
+    const qMasterKey = shellQuote(generatedMasterKey)
+    const qDockerUrl = shellQuote(dockerTarget.url)
+    const qPublicUrl = shellQuote(serverPublicUrl)
+    const qToken = shellQuote(tokenValue)
+
+    const composeCmd = `(grep -q '^DSMATRIX_RUNNER_MASTER_KEY=' .env 2>/dev/null || printf 'DSMATRIX_RUNNER_MASTER_KEY=%s\\n' ${qMasterKey} >> .env) && DSMATRIX_SERVER_URL=${qDockerUrl} DSMATRIX_RUNNER_TOKEN=${qToken} DSMATRIX_RUNNER_NAME=runner-01${composeLabelsEnv} docker compose --profile runner up -d runner`
+    const dockerOneShotCmd = `docker run -d --restart unless-stopped --name dsmatrix-runner${dockerHostFlag} -e DSMATRIX_RUNNER_MASTER_KEY=${qMasterKey} -e DSMATRIX_SERVER_URL=${qDockerUrl} -e DSMATRIX_RUNNER_TOKEN=${qToken} -e DSMATRIX_RUNNER_NAME=runner-01${labelsEnv} -v dsmatrix-runner-data:/data/runner ghcr.io/bruc3van/dsmatrix-runner:latest run`
+    const linuxStep1 = `DSMATRIX_RUNNER_MASTER_KEY=${qMasterKey} dsmatrix-runner register --server ${qPublicUrl} --token ${qToken} --name runner-01${labelsFlag}`
+    const linuxStep2 = `DSMATRIX_RUNNER_MASTER_KEY=${qMasterKey} dsmatrix-runner run`
+
+    let deployMode: 'compose' | 'docker' | 'linux' = 'compose'
+    let detectedRunnerName: string | null = null
+    let pollTimer: ReturnType<typeof setInterval> | null = null
+    let polling = false
+    let closed = false
+
+    const modeSwitchHost = h('div')
+    const modeBodyHost = h('div', { class: 'runner-guide-body' })
+    const statusHost = h('div', { class: 'runner-guide-status' })
+    let primaryBtn: HTMLButtonElement | null = null
+
+    const stopPolling = (): void => {
+      closed = true
+      if (pollTimer !== null) {
+        clearInterval(pollTimer)
+        pollTimer = null
+      }
+      ctx.signal?.removeEventListener('abort', stopPolling)
+    }
+
+    const renderStatus = (): void => {
+      if (detectedRunnerName !== null) {
+        statusHost.replaceChildren(callout('ok', tf('执行节点「{name}」已成功注册并上线，现可立即领取定时任务。', { name: detectedRunnerName })))
+        if (primaryBtn !== null) primaryBtn.textContent = t('完成并刷新')
+        return
+      }
+      statusHost.replaceChildren(h('div', { class: 'portal-inline-status' },
+        spinner(t('等待节点上线')),
+        h('span', {}, t('正在监听节点注册与上线心跳（每 3 秒自动检测）…'))))
+    }
+
+    const renderModeContent = (): void => {
+      if (deployMode === 'compose') {
+        modeBodyHost.replaceChildren(
+          dockerTarget.rewritten
+            ? callout('info', tf('检测到服务端地址为本机回环地址（{orig}），容器命令已自动切换为 {rewritten}。请在仓库 deploy/ 目录下执行：', { orig: serverPublicUrl, rewritten: dockerTarget.url }))
+            : h('p', { class: 'cell-sub' }, t('适用于与管理服务端同机的 Docker Compose 部署（在仓库 deploy/ 目录下执行，复用 .env 中的密钥与数据卷，首次启动将自动注册并常驻运行）：')),
+          field(
+            t('一键注册并启动（Docker Compose）'),
+            h('div', { class: 'portal-inline-status' },
+              h('code', { class: 'mono' }, composeCmd),
+              copyButton(composeCmd)),
+          ),
+        )
+        return
+      }
+      if (deployMode === 'docker') {
+        const dockerNodes: Node[] = [
+          ...(dockerTarget.rewritten
+            ? [callout('info', tf('检测到本机回环地址，已自动改写为 {rewritten} 并附加 host.docker.internal 映射。', { rewritten: dockerTarget.url }))]
+            : []),
+          h('p', { class: 'cell-sub' }, t('已为您自动生成 32 字节本地加密密钥（DSMATRIX_RUNNER_MASTER_KEY）；容器首次启动时将自动完成注册并进入常驻轮询，建议为单机容器签发最大注册次数为 1 的一次性令牌：')),
+          field(
+            t('一键注册并启动（独立 Docker）'),
+            h('div', { class: 'portal-inline-status' },
+              h('code', { class: 'mono' }, dockerOneShotCmd),
+              copyButton(dockerOneShotCmd)),
+          ),
+        ]
+        modeBodyHost.replaceChildren(...dockerNodes)
+        return
+      }
+      modeBodyHost.replaceChildren(
+        h('p', { class: 'cell-sub' }, t('在目标 Linux 服务器按顺序执行以下两步（两步须使用相同的 DSMATRIX_RUNNER_MASTER_KEY）：')),
+        field(
+          t('第 1 步：注册执行节点'),
+          h('div', { class: 'portal-inline-status' },
+            h('code', { class: 'mono' }, linuxStep1),
+            copyButton(linuxStep1)),
+        ),
+        field(
+          t('第 2 步：启动常驻守护进程'),
+          h('div', { class: 'portal-inline-status' },
+            h('code', { class: 'mono' }, linuxStep2),
+            copyButton(linuxStep2)),
+        ),
+      )
+    }
+
+    const renderModeSwitch = (restoreFocus = false): void => {
+      modeSwitchHost.replaceChildren(segmentedControl(
+        [
+          { id: 'compose', label: t('Docker Compose（同机）') },
+          { id: 'docker', label: t('独立 Docker') },
+          { id: 'linux', label: t('Linux 主机') },
+        ],
+        deployMode,
+        {
+          ariaLabel: t('部署方式'),
+          onchange: (val) => {
+            deployMode = val === 'docker' || val === 'linux' ? val : 'compose'
+            renderModeSwitch(true)
+            renderModeContent()
+          },
+        },
+      ))
+      if (restoreFocus) {
+        modeSwitchHost.querySelector<HTMLButtonElement>('[aria-pressed="true"], [aria-checked="true"]')?.focus()
+      }
+    }
+
+    renderModeSwitch(false)
+    renderModeContent()
+    renderStatus()
+
+    const pollOnce = async (): Promise<void> => {
+      if (closed || polling || ctx.signal?.aborted) {
+        if (closed || ctx.signal?.aborted) stopPolling()
+        return
+      }
+      polling = true
+      let latest: RunnersResponse
+      try {
+        latest = await api<RunnersResponse>('GET', '/admin/api/runners', undefined, reqOpts)
+      } catch (_pollErr) {
+        // Transient network error while polling runner registration; next tick retries.
+        polling = false
+        return
+      }
+      polling = false
+      if (closed || ctx.signal?.aborted) return
+      const updatedTok = latest.tokens.find((tok) => tok.id === tokenRecord.id)
+      const tokenConsumed = updatedTok !== undefined && updatedTok.used_count > tokenRecord.used_count
+      if (tokenConsumed) {
+        const added = latest.runners.find((r) => !initialRunnerIds.has(r.id) && r.status === 'active')
+        const recentRunner = added ?? latest.runners.find((r) => r.status === 'active' && r.created_at >= tokenRecord.created_at - 5_000)
+        detectedRunnerName = recentRunner?.name ?? t('新执行节点')
+        stopPolling()
+        renderStatus()
+      }
+    }
+    pollTimer = setInterval(() => { void pollOnce() }, 3_000)
+    if (ctx.signal) {
+      ctx.signal.addEventListener('abort', stopPolling, { once: true })
+    }
+
+    void openDialog({
+      title: t('接入执行节点'),
+      wide: true,
+      build: (closeShow) => {
+        primaryBtn = button(t('稍后接入'), {
+          kind: 'primary',
+          autofocus: true,
+          onclick: () => {
+            stopPolling()
+            closeShow(true)
+          },
+        })
+        return {
+          body: [
+            h('p', {}, t('明文注册令牌仅展示一次，请复制并在目标主机或 Docker 宿主机执行下方命令完成节点注册与启动。')),
+            field(
+              t('一次性注册令牌'),
+              h('div', { class: 'portal-inline-status' },
+                h('code', { class: 'mono' }, tokenValue),
+                copyButton(tokenValue)),
+            ),
+            field(t('部署方式'), modeSwitchHost),
+            modeBodyHost,
+            statusHost,
+          ],
+          actions: [primaryBtn],
+        }
+      },
+    }).finally(() => {
+      stopPolling()
+      if (!ctx.signal?.aborted) void ctx.refresh()
+    })
+  }
+
   const openCreateToken = (): void => {
     let deptId = ''
     const nameErr = h('div', { class: 'error', role: 'alert' })
@@ -36,7 +251,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       oninput: () => { setFieldError(nameInput, nameErr, '') },
     })
     const labelsInput = h('input', { type: 'text', placeholder: t('例如：linux, office') })
-    const maxUsesInput = h('input', { type: 'number', min: '1', max: '1000', placeholder: t('留空不限次数'), oninput: () => { setFieldError(maxUsesInput, maxUsesErr, '') } })
+    const maxUsesInput = h('input', { type: 'number', min: '1', max: '1000', placeholder: t('建议填 1（单次注册），留空不限次数'), oninput: () => { setFieldError(maxUsesInput, maxUsesErr, '') } })
 
     void openDialog({
       title: t('签发节点注册令牌'),
@@ -71,6 +286,8 @@ export async function render(ctx: ConsoleContext): Promise<void> {
               const labels = labelsInput.value.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
               const btn = ev.currentTarget as HTMLButtonElement
               void busy(btn, async () => {
+                const latestBefore = await api<RunnersResponse>('GET', '/admin/api/runners', undefined, reqOpts).catch(() => data)
+                const beforeRunnerIds = new Set(latestBefore.runners.map((r) => r.id))
                 const res = await api<{ token: string; record: RunnerTokenRecord }>('POST', '/admin/api/runners/tokens', {
                   name: nameVal,
                   departmentId: deptId || null,
@@ -78,30 +295,8 @@ export async function render(ctx: ConsoleContext): Promise<void> {
                   maxUses,
                 })
                 close(true)
-                const cmd = `dsmatrix-runner register --server ${serverPublicUrl} --token ${res.token} --name runner-01`
-                const dockerCmd = `docker run -d --name dsmatrix-runner -e DSMATRIX_RUNNER_MASTER_KEY=<64-hex-key> -v dsmatrix-runner-data:/data/runner ghcr.io/bruc3van/dsmatrix-runner:latest register --server ${serverPublicUrl} --token ${res.token} --name runner-01`
-                void openDialog({
-                  title: t('注册令牌已签发'),
-                  build: (closeShow) => ({
-                    body: [
-                      h('p', {}, t('明文令牌仅展示一次，请立即妥善保存并在目标机器执行注册命令。')),
-                      h('div', { class: 'portal-inline-status' },
-                        h('code', { class: 'mono' }, res.token),
-                        copyButton(res.token)),
-                      h('div', { class: 'portal-inline-status' },
-                        h('code', { class: 'mono' }, cmd),
-                        copyButton(cmd)),
-                      field(
-                        t('Docker 容器部署示例'),
-                        h('div', { class: 'portal-inline-status' },
-                          h('code', { class: 'mono' }, dockerCmd),
-                          copyButton(dockerCmd)),
-                      ),
-                    ],
-                    actions: [button(t('完成'), { kind: 'primary', autofocus: true, onclick: () => closeShow() })],
-                  }),
-                })
-                await ctx.refresh()
+                if (ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) return
+                openInstallGuideDialog(res.token, res.record, beforeRunnerIds)
               })
             },
           }),
@@ -138,11 +333,29 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     await ctx.refresh()
   }
 
-  const runnerStatusBadge = (status: RunnerRecord['status']): HTMLSpanElement => {
-    if (status === 'active') return badge(t('活跃'), 'ok')
-    if (status === 'disabled') return badge(t('已停用'), 'warn')
-    return badge(t('已吊销'), 'bad')
+  const runnerStatusBadge = (row: RunnerRecord): HTMLElement => {
+    if (row.status === 'revoked') return badge(t('已吊销'), 'bad')
+    if (row.status === 'disabled') return badge(t('已停用'), 'warn')
+    if (row.online === true) return badge(t('在线'), 'ok')
+    return h('div', { class: 'title-line' },
+      badge(t('活跃'), 'ok'),
+      badge(t('离线'), 'warn'))
   }
+
+  const activeNonRevoked = data.runners.filter((r) => r.status !== 'revoked')
+  const onlineCount = data.onlineCount ?? activeNonRevoked.filter((r) => r.online === true).length
+  const totalActiveRuns = activeNonRevoked.reduce((sum, r) => sum + (r.activeRuns ?? 0), 0)
+  const validTokensCount = data.tokens.filter((tok) => (
+    tok.revoked_at === null
+    && !isTokenExhausted(tok)
+    && (tok.expires_at === null || tok.expires_at > Date.now())
+  )).length
+
+  const kpis = h('div', { class: 'kpis' },
+    h('div', { class: 'kpi' }, h('div', { class: 'kpi-label' }, t('在线执行节点')), h('div', { class: 'kpi-value num' }, String(onlineCount))),
+    h('div', { class: 'kpi' }, h('div', { class: 'kpi-label' }, t('已注册节点')), h('div', { class: 'kpi-value num' }, String(activeNonRevoked.length))),
+    h('div', { class: 'kpi' }, h('div', { class: 'kpi-label' }, t('有效注册令牌')), h('div', { class: 'kpi-value num' }, String(validTokensCount))),
+    h('div', { class: 'kpi' }, h('div', { class: 'kpi-label' }, t('执行中任务')), h('div', { class: 'kpi-value num' }, String(totalActiveRuns))))
 
   const runnersTable = table<RunnerRecord>(
     [
@@ -159,10 +372,13 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           ? h('div', { class: 'title-line' }, row.labels.map((lb) => badge(lb, 'plain')))
           : '—',
       },
-      { label: t('并发'), cell: (row) => h('span', { class: 'num' }, String(row.max_concurrency)) },
+      {
+        label: t('并发'),
+        cell: (row) => h('span', { class: 'num' }, `${String(row.activeRuns ?? 0)} / ${String(row.max_concurrency)}`),
+      },
       { label: t('节点版本'), cell: (row) => h('span', { class: 'mono' }, row.version ?? '—') },
       { label: t('最近心跳'), className: 'num', cell: (row) => row.last_seen_at ? timeCell(row.last_seen_at) : t('从未上线') },
-      { label: t('状态'), cell: (row) => runnerStatusBadge(row.status) },
+      { label: t('状态'), cell: (row) => runnerStatusBadge(row) },
       {
         label: t('操作'),
         className: 'right',
@@ -194,7 +410,8 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       emptyState: empty({
         iconName: 'terminal',
         title: t('暂无已注册执行节点'),
-        text: t('先签发注册令牌，再在隔离主机或容器内运行 dsmatrix-runner register'),
+        text: t('先签发注册令牌，再在隔离主机或容器内启动 dsmatrix-runner 完成注册上线'),
+        action: canSys ? button(t('签发注册令牌'), { iconName: 'plus', onclick: openCreateToken }) : null,
       }),
     },
   )
@@ -217,9 +434,11 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         label: t('状态'),
         cell: (row) => row.revoked_at !== null
           ? badge(t('已撤销'), 'bad')
-          : row.expires_at !== null && row.expires_at <= Date.now()
-            ? badge(t('已过期'), 'warn')
-            : badge(t('有效'), 'ok'),
+          : isTokenExhausted(row)
+            ? badge(t('已用尽'), 'plain')
+            : row.expires_at !== null && row.expires_at <= Date.now()
+              ? badge(t('已过期'), 'warn')
+              : badge(t('有效'), 'ok'),
       },
       { label: t('创建时间'), className: 'num', cell: (row) => timeCell(row.created_at) },
       {
@@ -250,13 +469,20 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       ? readOnlyBanner(t('安全保密管理员可查看节点并在紧急情况下吊销节点；签发令牌与启停节点需由系统管理员操作'))
       : null
 
+  const offlineGuidance = canSys && onlineCount === 0 && validTokensCount > 0
+    ? callout('warn', t('已签发有效注册令牌，但当前尚无在线执行节点。定时任务会一直处于排队状态，请在目标主机或 Docker 宿主机运行节点接入命令并确认心跳上线。'))
+    : null
+
   ctx.render([{ label: t('执行节点') }], [
     pageHead({
       title: t('执行节点'),
-      actions: canSys
-        ? [button(t('签发注册令牌'), { kind: 'primary', iconName: 'plus', onclick: openCreateToken })]
-        : [],
+      actions: [
+        button(t('刷新'), { iconName: 'refresh', onclick: () => { void ctx.refresh() } }),
+        ...(canSys ? [button(t('签发注册令牌'), { kind: 'primary', iconName: 'plus', onclick: openCreateToken })] : []),
+      ],
     }),
+    kpis,
+    offlineGuidance,
     roleBanner,
     panel({ title: t('已注册节点'), body: runnersTable, flush: true }),
     panel({ title: t('注册令牌'), body: tokensTable, flush: true }),

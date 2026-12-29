@@ -2,11 +2,11 @@ import { SOURCE_LABEL } from './page-identity.ts'
 import { deviceDrawer, type DeviceRecord } from './page-devices.ts'
 import { assignTargetProfilesDialog, createProfileResolver, effectiveProfilesForUser, toolLabel, type ProfileCrumb } from './page-profiles.ts'
 import { t, tf } from './i18n.ts'
-import { actionLabel, actionTone, api, DEVICE_STATE, deviceState, errorMessage, isAbortError, ROLE_LABEL } from './api.ts'
+import { actionLabel, actionTone, api, DEVICE_STATE, deviceState, errorMessage, isAbortError, ROLE_LABEL, workspaceStatusMeta } from './api.ts'
 import { renderEffectiveSecuritySummary, type EffectiveSecurityResponse } from './page-security.ts'
 import {
   absolute, auditEventDrawer, badge, busy, button, callout, confirmAction, copyButton, empty, field, h, icon, initials, openDialog, orgDisplayName, pageHead, panel, relative, searchBox, select, setFieldError,
-  skeletonList, table, tabs, timeCell, toast, type Child,
+  skeletonList, table, tabs, timeCell, timestamp, toast, type Child,
 } from './ui.ts'
 import { buildOrgTree, openFloatingMenu, orgTreePicker, type FloatingMenuItem } from './org-tree.ts'
 import { compact, full, meter, percent, PERIOD_LABEL, quotaAmount, shareBar, shiftDay, yuan } from './format.ts'
@@ -16,7 +16,7 @@ import {
 } from './page-quotas.ts'
 import type {
   AuditEventRecord, BindingRecord, ConsoleContext, ConsoleMe, ConsoleOrganization, ConsoleUserRecord,
-  DepartmentRecord, DesiredState, ModelCatalogData, ProfileRecord, RoleName,
+  DepartmentRecord, DesiredState, ModelCatalogData, ProfileRecord, RoleName, WebWorkspaceListResponse,
 } from './types.ts'
 
 export interface MembersOrganization extends ConsoleOrganization {
@@ -1343,14 +1343,16 @@ function passwordDialog(
 
 export async function renderDetail(ctx: MembersPageContext, id: string, tab = 'config'): Promise<void> {
   const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
-  const [users, departments, devices, events, profiles, bindings] = await Promise.all([
+  const [users, departments, devices, events, profiles, bindings, workspacesResp] = await Promise.all([
     api<MemberUserRecord[]>('GET', '/admin/api/users', undefined, reqOpts),
     api<DepartmentRecord[]>('GET', '/admin/api/departments', undefined, reqOpts),
     api<DeviceRecord[]>('GET', '/admin/api/devices', undefined, reqOpts),
     ctx.canViewAudit() ? api<MemberAuditEvent[]>('GET', '/admin/api/audit?limit=50&actor=' + encodeURIComponent(id), undefined, reqOpts).catch((): MemberAuditEvent[] => []) : Promise.resolve<MemberAuditEvent[]>([]),
     api<ProfileRecord[]>('GET', '/admin/api/profiles', undefined, reqOpts),
     api<BindingRecord[]>('GET', '/admin/api/bindings', undefined, reqOpts),
+    api<WebWorkspaceListResponse>('GET', '/admin/api/workspaces?userId=' + encodeURIComponent(id), undefined, reqOpts).catch((): WebWorkspaceListResponse => ({ workspaces: [], orchestratorConfigured: false })),
   ])
+  const memberWorkspaces = (workspacesResp.workspaces ?? []).filter((ws) => ws.userId === id)
   const person = users.find(user => user.id === id)
   if (!person) throw new Error(t('未找到该成员'))
   const path = departmentPaths(departments)
@@ -1636,11 +1638,50 @@ export async function renderDetail(ctx: MembersPageContext, id: string, tab = 'c
     }),
   ]
 
+  const memberWorkspacesPanel = panel({
+    title: t('云端工作区'),
+    description: t('该成员名下的托管 Web 工作区或云端虚拟桌面实例'),
+    actions: [h('a', { class: 'btn small ghost', href: '#/workspaces' }, t('管理云端工作区'))],
+    flush: true,
+    body: table([
+      {
+        label: t('工作区类型'),
+        cell: (ws) => h('div', { class: 'title-line' },
+          badge(ws.workspaceKind === 'virtual_desktop' ? t('云端虚拟桌面') : t('Web 工作区'), 'plain'),
+          ws.kindLockedByAdmin === true ? badge(t('类型已锁定'), 'warn') : null),
+      },
+      {
+        label: t('状态'),
+        cell: (ws) => {
+          const meta = workspaceStatusMeta(ws.status)
+          return badge(meta.label, meta.tone)
+        },
+      },
+      {
+        label: t('工作区地址'),
+        cell: (ws) => h('code', { class: 'mono' }, `/app/${ws.id}/`),
+      },
+      {
+        label: t('最近活跃'),
+        className: 'num',
+        cell: (ws) => ws.lastActiveAt ? timestamp(ws.lastActiveAt) : '—',
+      },
+    ], memberWorkspaces, {
+      emptyState: empty({
+        iconName: 'gateway',
+        title: t('暂无云端工作区'),
+        text: workspacesResp.orchestratorConfigured
+          ? t('可在「云端工作区」页面为该成员预创建托管工作区')
+          : t('服务端未启用云端工作区编排服务'),
+      }),
+    }),
+  })
+
   const renderTabBody = (targetTab: string): void => {
     if (targetTab === 'security') {
       tabBodyHost.replaceChildren(securityHost)
       ensureSecurityEffective()
-    } else if (targetTab === 'devices') tabBodyHost.replaceChildren(devicesPanel)
+    } else if (targetTab === 'devices') tabBodyHost.replaceChildren(devicesPanel, memberWorkspacesPanel)
     else if (targetTab === 'usage') {
       tabBodyHost.replaceChildren(usageHost)
       ensureUsageDetail()

@@ -209,7 +209,20 @@ export async function bootstrapManagedWorkspaceSession(options: ManagedBootstrap
     signal: combinedSignal(options.signal),
   })
   if (!bootRes.ok) {
-    throw new Error(`Managed workspace bootstrap failed (${String(bootRes.status)}): ${await bootRes.text()}`)
+    const bodyText = await bootRes.text()
+    let parsed: { error?: unknown } | undefined
+    try {
+      parsed = JSON.parse(bodyText) as { error?: unknown }
+    } catch (_nonJsonBootstrapErr) {
+      // Non-JSON error response leaves errorCode undefined; caller falls back to HTTP status.
+    }
+    const errorCode = typeof parsed?.error === 'string' && parsed.error !== ''
+      ? parsed.error
+      : undefined
+    throw Object.assign(
+      new Error(`Managed workspace bootstrap failed (${String(bootRes.status)}): ${bodyText}`),
+      { httpStatus: bootRes.status, ...(errorCode !== undefined ? { errorCode } : {}) },
+    )
   }
   const bootData = await bootRes.json() as TokenResponse & {
     deviceId: string
@@ -636,8 +649,8 @@ export class UserSessionClient {
     return this.requestJson('PATCH', `${API.computerNodes}/${encodeURIComponent(deviceId)}`, patch)
   }
 
-  listSchedules(): Promise<{ schedules: unknown[] }> {
-    return this.requestJson<{ schedules: unknown[] }>('GET', API.schedules)
+  listSchedules(): Promise<{ schedules: unknown[]; ownedServiceJobs?: unknown[] }> {
+    return this.requestJson<{ schedules: unknown[]; ownedServiceJobs?: unknown[] }>('GET', API.schedules)
   }
 
   requestVncTicket(approvalId: string): Promise<{ ticket: string; url: string; expiresAt: string }> {
@@ -702,9 +715,9 @@ export class UserSessionClient {
     return text.trim() === '' ? {} : JSON.parse(text)
   }
 
-  listRuns(status?: string): Promise<{ runs: unknown[] }> {
+  listRuns(status?: string): Promise<{ runs: unknown[]; ownedServiceRuns?: unknown[] }> {
     const query = status !== undefined && status !== '' ? `?status=${encodeURIComponent(status)}` : ''
-    return this.requestJson<{ runs: unknown[] }>('GET', API.runs + query)
+    return this.requestJson<{ runs: unknown[]; ownedServiceRuns?: unknown[] }>('GET', API.runs + query)
   }
 
   getRunDetail(runId: string): Promise<unknown> {

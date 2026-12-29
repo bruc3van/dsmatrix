@@ -31,6 +31,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
@@ -64,6 +65,7 @@ import {
 import { resolveFencedManagedHomeDir } from '@dsmatrix/security-policy'
 import { buildEffectiveDlpRules, compileDlpEngine } from '@dsmatrix/security-policy/dlp'
 import { cleanupRunDirectory, type SpawnSpec } from './executor.ts'
+import { pruneSkillBundleCache } from './skill-cache.ts'
 import { rebaseDesiredStateServerOrigin } from './server-origin-rebase.ts'
 import { createLeaseMonitor, isTerminalLeaseError } from './lease-guard.ts'
 import type { HostRunCompletePayload, HostRunDispatchRequest } from './user-control-bridge.ts'
@@ -372,9 +374,11 @@ async function ensureDeviceSkillBundlesCached(
   mkdirSync(skillCacheDir, { recursive: true, mode: 0o700 })
   const skills = desiredState.skills ?? []
   if (fetchSkillBundle === undefined) return skillCacheDir
+  const seen = new Set<string>()
   for (const skill of skills) {
-    const digest = skill.bundle?.sha256
+    const digest = skill.bundle?.sha256?.toLowerCase()
     if (digest === undefined || !/^[0-9a-f]{64}$/u.test(digest)) continue
+    seen.add(digest)
     const targetPath = join(skillCacheDir, `${digest}.json`)
     let cacheValid = false
     if (existsSync(targetPath)) {
@@ -383,7 +387,11 @@ async function ensureDeviceSkillBundlesCached(
         rmSync(targetPath, { force: true })
       }
     }
-    if (cacheValid) continue
+    if (cacheValid) {
+      const now = new Date()
+      try { utimesSync(targetPath, now, now) } catch (_utimeErr) { /* best-effort LRU touch */ }
+      continue
+    }
     const files = await fetchSkillBundle(digest)
     const computed = createHash('sha256').update(canonicalJson(files)).digest('hex')
     if (computed !== digest) {
@@ -393,6 +401,7 @@ async function ensureDeviceSkillBundlesCached(
     writeFileSync(tmpPath, JSON.stringify(files), { mode: 0o600 })
     renameSync(tmpPath, targetPath)
   }
+  pruneSkillBundleCache(skillCacheDir, { keepDigests: seen })
   return skillCacheDir
 }
 

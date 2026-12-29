@@ -254,12 +254,47 @@ describe('automation server (phase 1)', () => {
       assert.equal(jobRes.status, 201)
       const job = jobRes.json
 
-      // Trigger two manual runs to verify max_concurrency gating.
+      // Trigger two manual runs to verify max_concurrency gating & queue diagnostics.
       const trig1 = (await reqJson(base, 'POST', `/admin/api/schedules/${job.id}/trigger`, {}, adminHdr)).json
       const trig2 = (await reqJson(base, 'POST', `/admin/api/schedules/${job.id}/trigger`, {}, adminHdr)).json
       assert.ok(trig1.id && trig2.id)
+      assert.equal(trig1.queueDiagnostic?.code, 'no_registered_runners', 'trigger before any runner registered must diagnose no_registered_runners')
 
-      // Register Engineering runner (must NOT lease Finance task).
+      // Schedule preview endpoint returns next 3 runs, runner dispatch diagnostic, and archive maintain permission check.
+      const prevNoRunner = await reqJson(base, 'POST', '/admin/api/schedules/preview', {
+        scheduleKind: 'cron',
+        scheduleExpr: '*/5 * * * *',
+        timeZone: 'Asia/Shanghai',
+        ownerUserId: svc.id,
+        runnerLabels: ['linux'],
+        archiveKbSpaceId: spOther.id,
+      }, adminHdr)
+      assert.equal(prevNoRunner.status, 200)
+      assert.equal(prevNoRunner.json.valid, true)
+      assert.equal(prevNoRunner.json.nextRuns.length, 3, 'cron preview must compute next 3 runs')
+      assert.equal(prevNoRunner.json.dispatch?.code, 'no_registered_runners')
+      assert.equal(prevNoRunner.json.archivePermissionOk, false, 'service account without maintain permission on spOther must fail archive check')
+
+      // Invalid cron preview returns valid=false; non-service account summary returns 404.
+      const prevInvalid = await reqJson(base, 'POST', '/admin/api/schedules/preview', {
+        scheduleKind: 'cron',
+        scheduleExpr: 'invalid-cron-expr',
+        timeZone: 'Asia/Shanghai',
+      }, adminHdr)
+      assert.equal(prevInvalid.status, 200)
+      assert.equal(prevInvalid.json.valid, false, 'invalid cron preview must return valid=false')
+      const nonSvcSummary = await reqJson(base, 'GET', `/admin/api/service-accounts/${owner.id}/summary`, undefined, adminHdr)
+      assert.equal(nonSvcSummary.status, 404, 'human user must return 404 on service-account summary endpoint')
+
+      // Service account summary endpoint exposes effective profiles, capabilities, KB spaces, jobs, and runner dispatch.
+      const svcSummaryBefore = await reqJson(base, 'GET', `/admin/api/service-accounts/${svc.id}/summary`, undefined, adminHdr)
+      assert.equal(svcSummaryBefore.status, 200)
+      assert.equal(svcSummaryBefore.json.account?.id, svc.id)
+      assert.ok(Array.isArray(svcSummaryBefore.json.capabilities?.models) && svcSummaryBefore.json.capabilities.models.includes('model-a'))
+      assert.ok(svcSummaryBefore.json.jobs?.some((j) => j.id === job.id))
+      assert.equal(svcSummaryBefore.json.dispatch?.code, 'no_registered_runners')
+
+      // Register Engineering runner (must NOT lease Finance task) and verify department mismatch diagnostic.
       const engTok = (await reqJson(base, 'POST', '/admin/api/runners/tokens', {
         name: '研发私有令牌', departmentId: depEng.id, labels: ['linux'], maxUses: 1,
       }, adminHdr)).json
@@ -274,18 +309,36 @@ describe('automation server (phase 1)', () => {
         signedRunnerHeaders(engReg.json.runnerId, engKey.privateKey, 'POST', API.runnerPoll, engPollBody))
       assert.equal(engPoll.status, 200)
       assert.equal(engPoll.json.run, null, 'engineering runner cannot lease finance task')
+      const diagDeptRes = await reqJson(base, 'GET', `/admin/api/runs/${trig1.id}`, undefined, adminHdr)
+      assert.equal(diagDeptRes.status, 200)
+      assert.equal(diagDeptRes.json.run?.queueDiagnostic?.code, 'no_matching_department_runner', 'queued finance run with only online eng runner must diagnose no_matching_department_runner')
 
-      // Register Finance runner and lease run #1.
+      // Register Finance runner and verify label mismatch diagnostic + ready state + runners online count.
       const finTok = (await reqJson(base, 'POST', '/admin/api/runners/tokens', {
         name: '财务私有令牌', departmentId: depFin.id, labels: ['linux'], maxUses: 1,
       }, adminHdr)).json
       const finKey = generateKeyPairSync('ed25519')
       const finReg = await reqJson(base, 'POST', API.runnerRegister, {
-        token: finTok.token, name: 'fin-runner', labels: ['linux'],
+        token: finTok.token, name: 'fin-runner', labels: ['linux'], maxConcurrency: 2,
         publicKey: finKey.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
       })
       assert.equal(finReg.status, 201)
       const finId = finReg.json.runnerId
+      // Before leasing, verify ready diagnostic on preview once finance runner is online.
+      const finWarmupBody = JSON.stringify({ version: '1.0.0', availableSlots: 0 })
+      const finWarmup = await reqJson(base, 'POST', API.runnerPoll, JSON.parse(finWarmupBody),
+        signedRunnerHeaders(finId, finKey.privateKey, 'POST', API.runnerPoll, finWarmupBody))
+      assert.equal(finWarmup.status, 200)
+      const prevReady = await reqJson(base, 'POST', '/admin/api/schedules/preview', {
+        scheduleKind: 'cron',
+        scheduleExpr: '*/5 * * * *',
+        timeZone: 'Asia/Shanghai',
+        ownerUserId: svc.id,
+        runnerLabels: ['linux'],
+      }, adminHdr)
+      assert.equal(prevReady.status, 200)
+      assert.equal(prevReady.json.dispatch?.code, 'ready', 'online matching runner must diagnose ready')
+
       const pollBody = JSON.stringify({ version: '1.0.0', availableSlots: 1, skillBlobs: true })
       const leaseRes = await reqJson(base, 'POST', API.runnerPoll, JSON.parse(pollBody),
         signedRunnerHeaders(finId, finKey.privateKey, 'POST', API.runnerPoll, pollBody))
@@ -297,6 +350,27 @@ describe('automation server (phase 1)', () => {
       assert.ok(leased.gatewayKey.startsWith('sk-dsmatrix-'))
       assert.ok(leased.kbRunToken?.startsWith('kb-dsmatrix-run-'))
       assert.ok(svcSpaces !== undefined)
+
+      // While run #1 is active on a 2-slot runner and job max_concurrency=1, run #2 must diagnose job_concurrency_full.
+      const diagJobConc = await reqJson(base, 'GET', `/admin/api/runs/${otherRunId}`, undefined, adminHdr)
+      assert.equal(diagJobConc.status, 200)
+      assert.equal(diagJobConc.json.run?.queueDiagnostic?.code, 'job_concurrency_full', 'second queued run of max_concurrency=1 job must diagnose job_concurrency_full')
+
+      const prevLabelMiss = await reqJson(base, 'POST', '/admin/api/schedules/preview', {
+        scheduleKind: 'cron',
+        scheduleExpr: '*/5 * * * *',
+        timeZone: 'Asia/Shanghai',
+        ownerUserId: svc.id,
+        runnerLabels: ['linux', 'gpu'],
+      }, adminHdr)
+      assert.equal(prevLabelMiss.status, 200)
+      assert.equal(prevLabelMiss.json.dispatch?.code, 'no_matching_label_runner')
+      assert.deepEqual(prevLabelMiss.json.dispatch?.missingLabels, ['gpu'])
+
+      const runnersAdmin = await reqJson(base, 'GET', '/admin/api/runners', undefined, adminHdr)
+      assert.equal(runnersAdmin.status, 200)
+      assert.ok(runnersAdmin.json.onlineCount >= 2, 'runners API must report onlineCount >= 2')
+      assert.equal(runnersAdmin.json.runners.find((r) => r.id === finId)?.online, true)
 
       // max_concurrency=1 prevents leasing run #2 while run #1 is active.
       const lease2 = await reqJson(base, 'POST', API.runnerPoll, JSON.parse(pollBody),
@@ -647,6 +721,159 @@ describe('automation server (phase 1)', () => {
     } finally {
       await app?.close().catch(() => undefined)
       await upstream.close().catch(() => undefined)
+      if (!app && db) await db.close().catch(() => undefined)
+      rmSync(work, { recursive: true, force: true })
+    }
+  })
+
+  test('queued run target-unavailable/timeout cleanup and LiteLLM credential revoke retry', async () => {
+    const work = mkdtempSync(join(tmpdir(), 'dsmatrix-auto-reclaim-'))
+    const dbUrl = process.env['DSMATRIX_CHECK_DATABASE_URL'] || `sqlite:${join(work, 'test.sqlite')}`
+    let failNextDelete = true
+    let deleteAttempts = 0
+    const litellmStub = createServer((req, res) => {
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        if (req.method === 'POST' && req.url === '/key/generate') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ key: 'sk-litellm-run-' + String(Date.now()) }))
+          return
+        }
+        if (req.method === 'POST' && req.url === '/key/delete') {
+          deleteAttempts += 1
+          if (failNextDelete) {
+            res.writeHead(503, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ error: 'litellm_temporarily_unavailable' }))
+            return
+          }
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ deleted_keys: ['ok'] }))
+          return
+        }
+        res.writeHead(404)
+        res.end()
+      })
+    })
+    await new Promise((ok) => litellmStub.listen(0, '127.0.0.1', ok))
+    const litellmUrl = `http://127.0.0.1:${String(litellmStub.address().port)}`
+
+    let db
+    let app
+    try {
+      db = await openDb(dbUrl)
+      const tenantId = 'dsmatrix-reclaim-' + String(Date.now())
+      const config = loadConfig({
+        PORT: '0',
+        HOST: '127.0.0.1',
+        DSMATRIX_PUBLIC_URL: 'http://127.0.0.1:8080',
+        DSMATRIX_SERVER_SECRET: 'r'.repeat(48),
+        DATABASE_URL: dbUrl,
+        DSMATRIX_TENANT_ID: tenantId,
+        DSMATRIX_TENANT_NAME: '迪思矩阵科技有限公司',
+        DSMATRIX_BOOTSTRAP_TOKEN: 'boot-reclaim-token-0123456789abcdef',
+        DSMATRIX_GATEWAY: 'litellm',
+        LITELLM_URL: litellmUrl,
+        LITELLM_MASTER_KEY: 'sk-master-test',
+        DSMATRIX_ARTIFACTS_DIR: join(work, 'artifacts'),
+        DSMATRIX_RUN_QUEUE_TIMEOUT_MINUTES: '5',
+      })
+      app = await createApp({ db, config })
+      const base = await app.listen()
+      config.publicUrl = base
+      const boot = await reqJson(base, 'POST', '/admin/api/session', { token: 'boot-reclaim-token-0123456789abcdef' })
+      assert.equal(boot.status, 200)
+      const adminHdr = { cookie: boot.setCookie.map((c) => c.split(';')[0]).join('; ') }
+
+      const owner = (await reqJson(base, 'POST', '/admin/api/users', { name: 'Owner', email: 'owner@reclaim.example' }, adminHdr)).json
+      const svc = (await reqJson(base, 'POST', '/admin/api/service-accounts', { name: 'Svc', ownerUserId: owner.id }, adminHdr)).json
+      const prof = (await reqJson(base, 'POST', '/admin/api/profiles', {
+        name: 'LiteLLM Prof',
+        spec: {
+          models: {
+            providers: {
+              gw: { api: 'openai-completions', baseURL: `${litellmUrl}/v1`, credential: 'DSMATRIX_ORG_GATEWAY_KEY', models: [{ id: 'model-a' }] },
+            },
+            default: { provider: 'gw', model: 'model-a' },
+          },
+        },
+      }, adminHdr)).json
+      await reqJson(base, 'POST', '/admin/api/bindings', { profileId: prof.id, targetType: 'tenant', targetId: '' }, adminHdr)
+
+      const tok = (await reqJson(base, 'POST', '/admin/api/runners/tokens', { name: 'tok', labels: ['linux'] }, adminHdr)).json
+      const rKey = generateKeyPairSync('ed25519')
+      const rReg = (await reqJson(base, 'POST', API.runnerRegister, {
+        token: tok.token,
+        name: 'reclaim-runner',
+        publicKey: rKey.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+        labels: ['linux'],
+      })).json
+      const job = (await reqJson(base, 'POST', '/admin/api/schedules', {
+        name: 'LiteLLM Job',
+        ownerUserId: svc.id,
+        prompt: 'check revoke retry',
+        scheduleKind: 'daily',
+        scheduleExpr: '23:55',
+        timeZone: 'UTC',
+        runnerLabels: ['linux'],
+      }, adminHdr)).json
+
+      // 1. Trigger, lease, and complete a run while LiteLLM /key/delete returns 503 -> gateway_key_sealed stays set for retry.
+      const trig1 = (await reqJson(base, 'POST', `/admin/api/schedules/${job.id}/trigger`, {}, adminHdr)).json
+      const pollBody = JSON.stringify({ availableSlots: 1, skillBlobs: false })
+      const leased1 = (await reqJson(base, 'POST', API.runnerPoll, JSON.parse(pollBody),
+        signedRunnerHeaders(rReg.runnerId, rKey.privateKey, 'POST', API.runnerPoll, pollBody))).json.run
+      assert.equal(leased1.runId, trig1.id)
+      const compPath = `${API.runnerRuns}/${trig1.id}/complete`
+      const compBody = JSON.stringify({ exitCode: 0, exitSignal: null, timedOut: false, cancelled: false })
+      const compRes = await reqJson(base, 'POST', compPath, JSON.parse(compBody),
+        signedRunnerHeaders(rReg.runnerId, rKey.privateKey, 'POST', compPath, compBody, leased1.leaseToken))
+      assert.equal(compRes.status, 200)
+      const afterFailRevoke = await app.automationStore.getRun(trig1.id)
+      assert.ok(afterFailRevoke?.gateway_key_sealed !== null, 'failed LiteLLM revoke must retain gateway_key_sealed for retry')
+      assert.equal(deleteAttempts, 1)
+
+      // 2. Restore LiteLLM /key/delete and run schedulerTick -> retry revokes key and clears gateway_key_sealed.
+      failNextDelete = false
+      await app.automationStore.schedulerTick(Date.now())
+      const afterRetryRevoke = await app.automationStore.getRun(trig1.id)
+      assert.equal(afterRetryRevoke?.gateway_key_sealed, null, 'schedulerTick must retry and clear gateway_key_sealed')
+      assert.equal(deleteAttempts, 2)
+
+      // 3. Queued run whose target device is revoked transitions to failed(target_unavailable) on schedulerTick.
+      const now = Date.now()
+      await db.run(
+        `INSERT INTO devices (id, tenant_id, user_id, public_key, platform, arch, hostname, device_kind, remote_dispatch_enabled, status, created_at, last_seen_at)
+         VALUES ($1, $2, $3, 'pk', 'linux', 'x64', 'dev-host', 'web_managed', 1, 'active', $4, $4)`,
+        ['dev_target_gone', tenantId, owner.id, now],
+      )
+      const devRun = await app.automationStore.createMemberRun({
+        userId: owner.id,
+        triggeredBy: owner.id,
+        targetDeviceId: 'dev_target_gone',
+        prompt: 'run on soon-revoked device',
+        now,
+      })
+      await db.run("UPDATE devices SET status = 'revoked' WHERE tenant_id = $1 AND id = $2", [tenantId, 'dev_target_gone'])
+      await app.automationStore.schedulerTick(now + 1_000)
+      const devRunAfter = await app.automationStore.getRun(devRun.id)
+      assert.equal(devRunAfter?.status, 'failed')
+      assert.equal(devRunAfter?.final_reason, 'target_unavailable')
+
+      // 4. Queued run older than DSMATRIX_RUN_QUEUE_TIMEOUT_MINUTES (5m) times out with queue_timeout.
+      const trigTimeout = (await reqJson(base, 'POST', `/admin/api/schedules/${job.id}/trigger`, {}, adminHdr)).json
+      const tickRes = await app.automationStore.schedulerTick(Date.now() + 6 * 60_000)
+      assert.ok(tickRes.timedOut >= 1)
+      const timeoutRunAfter = await app.automationStore.getRun(trigTimeout.id)
+      assert.equal(timeoutRunAfter?.status, 'timed_out')
+      assert.equal(timeoutRunAfter?.timed_out, 1)
+      assert.equal(timeoutRunAfter?.final_reason, 'queue_timeout')
+
+      console.log('✓ queued run cleanup (target_unavailable + queue_timeout) and LiteLLM revoke retry verified')
+    } finally {
+      await app?.close().catch(() => undefined)
+      litellmStub.closeAllConnections?.()
+      await new Promise((ok) => litellmStub.close(ok))
       if (!app && db) await db.close().catch(() => undefined)
       rmSync(work, { recursive: true, force: true })
     }

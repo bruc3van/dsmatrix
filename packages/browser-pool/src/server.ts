@@ -172,6 +172,8 @@ export function createBrowserPoolServer(
           ok: true,
           activeSessions: manager.activeSessionCount(),
           maxSessions: manager.maxSessions,
+          sessionTtlMs: manager.sessionTtlMs,
+          idleTimeoutMs: manager.idleTimeoutMs,
         })
         return
       }
@@ -199,14 +201,24 @@ export function createBrowserPoolServer(
           ? body['timeoutMs']
           : undefined
         const egressPolicy = parseEgressPolicyInput(body['egressPolicy'])
-        const result = await manager.navigate({
-          ...(sessionId !== undefined ? { sessionId } : {}),
-          url: targetUrl,
-          ...(waitUntil !== undefined ? { waitUntil } : {}),
-          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-          ...(egressPolicy !== undefined ? { egressPolicy } : {}),
-        })
-        sendJson(res, 200, result)
+        const abortController = new AbortController()
+        const onClose = (): void => {
+          if (!res.writableEnded) abortController.abort()
+        }
+        res.once('close', onClose)
+        try {
+          const result = await manager.navigate({
+            ...(sessionId !== undefined ? { sessionId } : {}),
+            url: targetUrl,
+            ...(waitUntil !== undefined ? { waitUntil } : {}),
+            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+            ...(egressPolicy !== undefined ? { egressPolicy } : {}),
+            signal: abortController.signal,
+          })
+          if (!res.destroyed && !res.writableEnded) sendJson(res, 200, result)
+        } finally {
+          res.off('close', onClose)
+        }
         return
       }
 
@@ -218,16 +230,26 @@ export function createBrowserPoolServer(
         if (!VALID_INTERACT_ACTIONS.has(actionRaw as BrowserPoolInteractAction)) {
           throw new BrowserPoolServiceError(400, 'invalid_action', `Unsupported action: ${actionRaw}`)
         }
-        const result = await manager.interact({
-          sessionId,
-          action: actionRaw as BrowserPoolInteractAction,
-          ...(typeof body['selector'] === 'string' ? { selector: body['selector'] } : {}),
-          ...(typeof body['text'] === 'string' ? { text: body['text'] } : {}),
-          ...(typeof body['key'] === 'string' ? { key: body['key'] } : {}),
-          ...(typeof body['deltaY'] === 'number' ? { deltaY: body['deltaY'] } : {}),
-          ...(typeof body['timeoutMs'] === 'number' ? { timeoutMs: body['timeoutMs'] } : {}),
-        })
-        sendJson(res, 200, result)
+        const abortController = new AbortController()
+        const onClose = (): void => {
+          if (!res.writableEnded) abortController.abort()
+        }
+        res.once('close', onClose)
+        try {
+          const result = await manager.interact({
+            sessionId,
+            action: actionRaw as BrowserPoolInteractAction,
+            ...(typeof body['selector'] === 'string' ? { selector: body['selector'] } : {}),
+            ...(typeof body['text'] === 'string' ? { text: body['text'] } : {}),
+            ...(typeof body['key'] === 'string' ? { key: body['key'] } : {}),
+            ...(typeof body['deltaY'] === 'number' ? { deltaY: body['deltaY'] } : {}),
+            ...(typeof body['timeoutMs'] === 'number' ? { timeoutMs: body['timeoutMs'] } : {}),
+            signal: abortController.signal,
+          })
+          if (!res.destroyed && !res.writableEnded) sendJson(res, 200, result)
+        } finally {
+          res.off('close', onClose)
+        }
         return
       }
 
@@ -235,11 +257,21 @@ export function createBrowserPoolServer(
       if (method === 'POST' && screenshotMatch !== null) {
         const sessionId = decodeSessionId(screenshotMatch[1] ?? '')
         const body = await readJsonBody(req)
-        const result = await manager.screenshot({
-          sessionId,
-          fullPage: body['fullPage'] === true,
-        })
-        sendJson(res, 200, result)
+        const abortController = new AbortController()
+        const onClose = (): void => {
+          if (!res.writableEnded) abortController.abort()
+        }
+        res.once('close', onClose)
+        try {
+          const result = await manager.screenshot({
+            sessionId,
+            fullPage: body['fullPage'] === true,
+            signal: abortController.signal,
+          })
+          if (!res.destroyed && !res.writableEnded) sendJson(res, 200, result)
+        } finally {
+          res.off('close', onClose)
+        }
         return
       }
 
@@ -254,6 +286,7 @@ export function createBrowserPoolServer(
       req.resume()
       sendJson(res, 404, { error: 'not_found' })
     })().catch((err: unknown) => {
+      if (res.destroyed || res.writableEnded) return
       if (err instanceof BrowserPoolServiceError) {
         if (!res.headersSent) {
           sendJson(res, err.status, {

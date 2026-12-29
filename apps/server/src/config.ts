@@ -116,7 +116,13 @@ export interface ServerConfig {
   /** Fallback polling interval (ms) for `/v1/desired-state/watch` when no push notification arrives. */
   watchPollIntervalMs: number
   /** How long records are kept; see retention.ts. */
-  retention: { requestDays: number; auditDays: number; runDays: number }
+  retention: {
+    requestDays: number
+    auditDays: number
+    runDays: number
+    offboardedWorkspaceDays: number
+    runQueueTimeoutMinutes: number
+  }
   directory?: DirectoryConfig
   directorySync: DirectorySyncConfig
   /** Maximum uploaded `.tgz` plugin package size in bytes. */
@@ -173,6 +179,8 @@ export interface ServerConfig {
     token: string
     maxSessions: number
     maxPerUser: number
+    idleTimeoutMs: number
+    sessionTtlMs: number
   }
   /** Optional enterprise IM webhook verification & outbound notification configuration (Phase 3). */
   imWebhook?: {
@@ -393,6 +401,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       requestDays: days(env['DSMATRIX_REQUEST_RETENTION_DAYS'], 400),
       auditDays: days(env['DSMATRIX_AUDIT_RETENTION_DAYS'], 0),
       runDays: days(env['DSMATRIX_RUN_RETENTION_DAYS'], 90),
+      offboardedWorkspaceDays: days(env['DSMATRIX_OFFBOARDED_WORKSPACE_RETENTION_DAYS'], 30),
+      runQueueTimeoutMinutes: boundedInt(env['DSMATRIX_RUN_QUEUE_TIMEOUT_MINUTES'], 1440, 1, 43_200, 'DSMATRIX_RUN_QUEUE_TIMEOUT_MINUTES'),
     },
     directorySync: {
       intervalMinutes: Math.max(1, days(env['DSMATRIX_DIRECTORY_SYNC_MINUTES'], 15)),
@@ -459,6 +469,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       token: browserPoolToken,
       maxSessions: boundedInt(env['DSMATRIX_BROWSER_POOL_MAX_SESSIONS'], 10, 1, 500, 'DSMATRIX_BROWSER_POOL_MAX_SESSIONS'),
       maxPerUser: boundedInt(env['DSMATRIX_BROWSER_POOL_MAX_PER_USER'], 2, 1, 50, 'DSMATRIX_BROWSER_POOL_MAX_PER_USER'),
+      idleTimeoutMs: boundedInt(env['DSMATRIX_BROWSER_POOL_IDLE_TIMEOUT_MS'], 60_000, 5_000, 600_000, 'DSMATRIX_BROWSER_POOL_IDLE_TIMEOUT_MS'),
+      sessionTtlMs: boundedInt(env['DSMATRIX_BROWSER_POOL_SESSION_TTL_MS'], 120_000, 10_000, 900_000, 'DSMATRIX_BROWSER_POOL_SESSION_TTL_MS'),
     }
   }
   const imWebhook: NonNullable<ServerConfig['imWebhook']> = {}

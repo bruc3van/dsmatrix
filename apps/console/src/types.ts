@@ -28,6 +28,8 @@ import type {
   ImProvider,
   OverlapPolicy,
   ProfileWorkspacePolicySpec,
+  QueueDiagnostic,
+  QueueDiagnosticCode,
   RunnerStatus,
   ScheduleKind,
   TaskRunEventChannel,
@@ -61,7 +63,10 @@ export type {
   ProfileSpec,
   ProfileWorkspacePolicySpec,
   ProtocolSecurityProfileTier,
+  QueueDiagnostic,
+  QueueDiagnosticCode,
   RequiredPlugin,
+  ScheduleKind,
   ToolCapability,
   ToolCapabilityDefinition,
 }
@@ -199,6 +204,7 @@ export interface ConsoleUserRecord {
   email?: string | null
   role?: RoleName
   status?: string
+  account_kind?: 'human' | 'service'
   department_id?: string | null
   source?: string | null
   external_id?: string | null
@@ -351,6 +357,50 @@ export interface RunnerRecord {
   last_seen_at: number | null
   created_at: number
   revoked_at: number | null
+  online?: boolean
+  activeRuns?: number
+}
+
+export interface ServiceAccountSummaryResponse {
+  account: ServiceAccountRecord
+  effectiveProfiles: Array<{
+    id: string
+    name: string
+    sourceType: 'tenant' | 'department' | 'user'
+    sourceName: string | null
+  }>
+  capabilities: {
+    models: string[]
+    mcps: string[]
+    skills: string[]
+  }
+  kbSpaces: Array<{
+    id: string
+    name: string
+    permission: 'read' | 'maintain' | 'manage'
+  }>
+  jobs: Array<{
+    id: string
+    name: string
+    enabled: boolean
+    scheduleKind: ScheduleKind
+    scheduleExpr: string
+    timeZone: string
+    nextRunAt: number | null
+    lastRunStatus: string | null
+  }>
+  dispatch: QueueDiagnostic
+  runners: Array<{
+    id: string
+    name: string
+    status: RunnerStatus
+    online: boolean
+    departmentId: string | null
+    departmentName: string | null
+    labels: string[]
+    maxConcurrency: number
+    activeRuns: number
+  }>
 }
 
 export interface RunnerTokenRecord {
@@ -359,6 +409,7 @@ export interface RunnerTokenRecord {
   departmentName?: string | null
   name: string
   labels: string[]
+  labels_json?: string
   max_uses: number | null
   used_count: number
   expires_at: number | null
@@ -432,6 +483,7 @@ export interface WebWorkspaceConsoleRecord {
 }
 
 export interface WebWorkspaceListResponse {
+  publicUrl?: string
   workspaces: WebWorkspaceConsoleRecord[]
   orchestratorConfigured: boolean
   virtualDesktopConfigured?: boolean
@@ -480,6 +532,7 @@ export interface TaskRunRecord {
   cost_micros: number
   mcp_calls: number
   denial_count: number
+  queueDiagnostic?: QueueDiagnostic | null
 }
 
 export interface TaskRunEventRecord {

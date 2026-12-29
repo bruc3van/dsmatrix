@@ -179,18 +179,18 @@ const NAV: readonly NavGroup[] = [
     items: [
       { href: '#/members', match: ['#/members', '#/departments', '#/identity'], label: t('成员与身份'), icon: 'people', count: () => counts.members },
       { href: '#/devices', match: ['#/devices', '#/distribution', '#/updates'], label: t('设备与分发'), icon: 'device', count: () => counts.devices },
+      { href: '#/workspaces', label: t('云端工作区'), icon: 'gateway' },
     ],
   },
   {
     group: t('自动执行'),
     items: [
-      { href: '#/service-accounts', label: t('服务账号'), icon: 'bot' },
-      { href: '#/runners', label: t('执行节点'), icon: 'terminal' },
       { href: '#/schedules', label: t('定时任务'), icon: 'clock' },
       { href: '#/runs', match: ['#/runs'], label: t('运行记录'), icon: 'play' },
       { href: '#/approvals', label: t('审批与接管'), icon: 'checkCircle', warnCount: () => counts.pendingApprovals },
+      { href: '#/service-accounts', label: t('服务账号'), icon: 'bot' },
+      { href: '#/runners', label: t('执行节点'), icon: 'terminal' },
       { href: '#/im-bindings', label: t('IM 渠道绑定'), icon: 'message' },
-      { href: '#/workspaces', label: t('云端工作区'), icon: 'gateway' },
     ],
   },
   {

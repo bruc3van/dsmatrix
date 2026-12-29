@@ -656,7 +656,7 @@ function upstreamModelPicker(
   }
   manual.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); addManual() } })
 
-  const fetchModels = button(t('获取模型列表'), { kind: 'small', onclick: () => {
+  const fetchModels = button(t('获取模型列表'), { onclick: () => {
     void busy(fetchModels, async () => {
       status.replaceChildren(h('p', { class: 'help' }, t('正在获取服务商可用模型列表…')))
       try {

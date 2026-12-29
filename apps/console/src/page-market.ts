@@ -1103,6 +1103,7 @@ function browseDialog(
               chosen.version,
               (value) => { chosen.version = value; state.selectedVersions.set(entry.name, value) },
               t('版本'),
+              'small',
             ),
             button(entry.company?.status === 'approved' ? t('换成这个版本') : t('上架'), {
               kind: 'small primary',

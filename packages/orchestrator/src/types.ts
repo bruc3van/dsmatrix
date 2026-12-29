@@ -42,8 +42,19 @@ export interface WorkspaceRuntimeStatus {
   internalEndpoint?: string
   vncInternalEndpoint?: string
   volumeRef: string
+  tenantId?: string
   startedAt?: number
+  createdAt?: number
+  terminal?: boolean
   error?: string
+}
+
+export interface WorkspaceVolumeInfo {
+  volumeRef: string
+  workspaceId?: string
+  tenantId?: string
+  userId?: string
+  createdAt?: number
 }
 
 export interface OrchestratorDriverCapabilities {
@@ -58,6 +69,8 @@ export interface ContainerRuntimeDriver {
   remove(workspaceId: string, options?: { removeVolume?: boolean; volumeRef?: string }): Promise<void>
   status(workspaceId: string): Promise<WorkspaceRuntimeStatus | null>
   list(): Promise<WorkspaceRuntimeStatus[]>
+  listVolumes?(): Promise<WorkspaceVolumeInfo[]>
+  removeVolume?(volumeRef: string, expectedWorkspaceId?: string, expectedTenantId?: string): Promise<void>
 }
 
 export interface OrchestratorServerConfig {

@@ -164,10 +164,19 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
   const sessions = new Map<string, RegisteredSession>()
   const activeSockets = new Set<Socket | Duplex>()
   const sessionSockets = new Map<string, Set<Socket | Duplex>>()
+  const socketToSession = new Map<Socket | Duplex, string>()
 
   const trackSocket = (socket: Socket | Duplex, sessionId?: string): void => {
+    const isNew = !activeSockets.has(socket)
     activeSockets.add(socket)
     if (sessionId !== undefined) {
+      const prevSession = socketToSession.get(socket)
+      if (prevSession !== undefined && prevSession !== sessionId) {
+        const prevSet = sessionSockets.get(prevSession)
+        prevSet?.delete(socket)
+        if (prevSet !== undefined && prevSet.size === 0) sessionSockets.delete(prevSession)
+      }
+      socketToSession.set(socket, sessionId)
       let set = sessionSockets.get(sessionId)
       if (set === undefined) {
         set = new Set<Socket | Duplex>()
@@ -175,16 +184,20 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
       }
       set.add(socket)
     }
-    socket.once('close', () => {
-      activeSockets.delete(socket)
-      if (sessionId !== undefined) {
-        const set = sessionSockets.get(sessionId)
-        set?.delete(socket)
-        if (set !== undefined && set.size === 0) {
-          sessionSockets.delete(sessionId)
+    if (isNew) {
+      socket.once('close', () => {
+        activeSockets.delete(socket)
+        const mappedSession = socketToSession.get(socket)
+        if (mappedSession !== undefined) {
+          socketToSession.delete(socket)
+          const set = sessionSockets.get(mappedSession)
+          set?.delete(socket)
+          if (set !== undefined && set.size === 0) {
+            sessionSockets.delete(mappedSession)
+          }
         }
-      }
-    })
+      })
+    }
   }
 
   const recordBlocked = (session: RegisteredSession, event: EgressBlockedEvent): void => {
@@ -308,10 +321,11 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
     resolvedList: readonly ResolvedAddress[],
     sessionId: string,
     isCancelled?: () => boolean,
+    abortSignal?: AbortSignal,
   ): Promise<Socket> => new Promise((resolveSocket, rejectSocket) => {
     let idx = 0
     const tryNext = (lastErr?: Error): void => {
-      if (isCancelled?.() === true) {
+      if (!sessions.has(sessionId) || isCancelled?.() === true || abortSignal?.aborted === true) {
         rejectSocket(new Error('client_aborted'))
         return
       }
@@ -322,11 +336,27 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
       }
       idx += 1
       const sock = dialSingleAddress(hostname, port, target)
+      // Track the socket before TCP connect finishes so unregisterSession immediately aborts slow dials.
+      trackSocket(sock, sessionId)
       let settled = false
+      const cleanupListeners = (): void => {
+        clearTimeout(timer)
+        sock.removeListener('connect', onConnect)
+        sock.removeListener('error', onError)
+        sock.removeListener('close', onClose)
+        abortSignal?.removeEventListener('abort', onAbort)
+      }
+      const safeDestroySock = (): void => {
+        if (!sock.destroyed) {
+          sock.once('error', () => undefined)
+          sock.destroy()
+        }
+      }
       const timer = setTimeout(() => {
         if (settled) return
         settled = true
-        sock.destroy(new Error('upstream_connect_timeout'))
+        cleanupListeners()
+        safeDestroySock()
         rejectSocket(new Error('upstream_connect_timeout'))
       }, connectTimeoutMs)
       timer.unref()
@@ -334,22 +364,19 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
       const onConnect = (): void => {
         if (settled) return
         settled = true
-        clearTimeout(timer)
-        sock.removeListener('error', onError)
-        if (isCancelled?.() === true) {
-          sock.destroy()
+        cleanupListeners()
+        if (!sessions.has(sessionId) || isCancelled?.() === true || abortSignal?.aborted === true) {
+          safeDestroySock()
           rejectSocket(new Error('client_aborted'))
           return
         }
-        trackSocket(sock, sessionId)
         resolveSocket(sock)
       }
       const onError = (err: NodeJS.ErrnoException): void => {
         if (settled) return
         settled = true
-        clearTimeout(timer)
-        sock.removeListener('connect', onConnect)
-        if (!sock.destroyed) sock.destroy()
+        cleanupListeners()
+        safeDestroySock()
         const code = typeof err.code === 'string' ? err.code : ''
         if (idx < resolvedList.length && RETRYABLE_DIAL_CODES.has(code)) {
           tryNext(err)
@@ -357,14 +384,43 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
         }
         rejectSocket(err)
       }
+      const onClose = (): void => {
+        if (settled) return
+        settled = true
+        cleanupListeners()
+        rejectSocket(new Error('client_aborted'))
+      }
+      const onAbort = (): void => {
+        if (settled) return
+        settled = true
+        cleanupListeners()
+        safeDestroySock()
+        rejectSocket(new Error('client_aborted'))
+      }
       sock.once('connect', onConnect)
       sock.once('error', onError)
+      sock.once('close', onClose)
+      abortSignal?.addEventListener('abort', onAbort, { once: true })
     }
     tryNext()
   })
 
   const handleHttp = (req: IncomingMessage, res: ServerResponse): void => {
     req.pause()
+    let cancelled = false
+    const dialAbort = new AbortController()
+    let activeUpstreamReq: http.ClientRequest | undefined
+    const cancelHttpRequest = (): void => {
+      cancelled = true
+      dialAbort.abort()
+      activeUpstreamReq?.destroy()
+    }
+    req.once('aborted', cancelHttpRequest)
+    res.once('close', () => {
+      if (!res.writableEnded) {
+        cancelHttpRequest()
+      }
+    })
     void (async () => {
       const auth = authenticate(req)
       if (!auth.ok) {
@@ -422,7 +478,7 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
         res.end(check.reason)
         return
       }
-      if (res.destroyed) return
+      if (cancelled || res.destroyed || !sessions.has(auth.sessionId)) return
 
       const forwardHeaders: Record<string, string | string[]> = {}
       for (const [k, v] of Object.entries(req.headers)) {
@@ -433,7 +489,6 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
       forwardHeaders['host'] = parsedUrl.host
       forwardHeaders['connection'] = 'close'
 
-      let cancelled = false
       let upstreamSocket: Socket
       try {
         upstreamSocket = await connectVerifiedList(
@@ -441,17 +496,18 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
           port,
           check.resolvedList,
           auth.sessionId,
-          () => cancelled || res.destroyed,
+          () => cancelled || res.destroyed || !sessions.has(auth.sessionId),
+          dialAbort.signal,
         )
       } catch {
         req.resume()
-        if (!res.headersSent) {
+        if (!res.headersSent && !res.destroyed) {
           res.writeHead(502, { connection: 'close' })
           res.end('Bad Gateway')
         }
         return
       }
-      if (res.destroyed) {
+      if (cancelled || res.destroyed || !sessions.has(auth.sessionId)) {
         if (!upstreamSocket.destroyed) upstreamSocket.destroy()
         return
       }
@@ -480,6 +536,7 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
           if (!res.destroyed) res.destroy()
         })
       })
+      activeUpstreamReq = upstreamReq
 
       upstreamReq.once('timeout', () => {
         upstreamReq.destroy(new Error('upstream_timeout'))
@@ -490,16 +547,6 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
           res.end('Bad Gateway')
         } else if (!res.destroyed) {
           res.destroy()
-        }
-      })
-      req.once('aborted', () => {
-        cancelled = true
-        upstreamReq.destroy()
-      })
-      res.once('close', () => {
-        if (!res.writableEnded) {
-          cancelled = true
-          upstreamReq.destroy()
         }
       })
       if (req.readableEnded) {
@@ -559,20 +606,28 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
       if (clientSocket.destroyed) return
 
       let upstream: Socket
+      const dialAbort = new AbortController()
+      const onClientCloseDuringDial = (): void => {
+        dialAbort.abort()
+      }
+      clientSocket.once('close', onClientCloseDuringDial)
       try {
         upstream = await connectVerifiedList(
           authority.hostname,
           authority.port,
           check.resolvedList,
           auth.sessionId,
-          () => clientSocket.destroyed,
+          () => clientSocket.destroyed || !sessions.has(auth.sessionId),
+          dialAbort.signal,
         )
       } catch {
+        clientSocket.removeListener('close', onClientCloseDuringDial)
         if (!clientSocket.destroyed) {
           writeRawResponseAndDrain(clientSocket, 502, 'Bad Gateway')
         }
         return
       }
+      clientSocket.removeListener('close', onClientCloseDuringDial)
 
       if (clientSocket.destroyed) {
         upstream.destroy()
@@ -649,6 +704,7 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
       }
       activeSockets.clear()
       sessionSockets.clear()
+      socketToSession.clear()
       await new Promise<void>((resolveClose) => {
         server.close(() => resolveClose())
         server.closeAllConnections?.()

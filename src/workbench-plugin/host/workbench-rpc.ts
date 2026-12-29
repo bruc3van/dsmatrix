@@ -342,18 +342,26 @@ export function createWorkbenchRemoteService(config: WorkbenchRpcConfig) {
       const res = await callLocalControlBridge('GET', '/schedules', undefined, signal)
       if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
         const rec = res.data as Record<string, unknown>
-        return { ok: true, schedules: Array.isArray(rec['schedules']) ? rec['schedules'] : [] }
+        return {
+          ok: true,
+          schedules: Array.isArray(rec['schedules']) ? rec['schedules'] : [],
+          ownedServiceJobs: Array.isArray(rec['ownedServiceJobs']) ? rec['ownedServiceJobs'] : [],
+        }
       }
-      return { ok: false, schedules: [], error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
+      return { ok: false, schedules: [], ownedServiceJobs: [], error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
     },
     async listRuns(status?: string, signal?: AbortSignal): Promise<unknown> {
       const q = status !== undefined && status !== '' ? `?status=${encodeURIComponent(status)}` : ''
       const res = await callLocalControlBridge('GET', `/runs${q}`, undefined, signal)
       if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
         const rec = res.data as Record<string, unknown>
-        return { ok: true, runs: Array.isArray(rec['runs']) ? rec['runs'] : [] }
+        return {
+          ok: true,
+          runs: Array.isArray(rec['runs']) ? rec['runs'] : [],
+          ownedServiceRuns: Array.isArray(rec['ownedServiceRuns']) ? rec['ownedServiceRuns'] : [],
+        }
       }
-      return { ok: false, runs: [], error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
+      return { ok: false, runs: [], ownedServiceRuns: [], error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
     },
     async getRunDetail(runId: string, signal?: AbortSignal): Promise<unknown> {
       const res = await callLocalControlBridge('GET', `/runs/${encodeURIComponent(runId)}`, undefined, signal)

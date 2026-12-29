@@ -1,10 +1,16 @@
-import { api, errorMessage } from './api.ts'
+import { api, errorMessage, queueDiagnosticMeta, runStatusMeta, scheduleKindLabel } from './api.ts'
 import { t, tf } from './i18n.ts'
 import { assignTargetProfilesDialog } from './page-profiles.ts'
 import {
-  badge, busy, button, callout, confirmAction, empty, field, h, openDialog, pageHead, panel, readOnlyBanner, select, setFieldError, table, timeCell, toast,
+  badge, busy, button, callout, confirmAction, empty, field, h, openDialog, pageHead, panel, readOnlyBanner, select, setFieldError, skeletonList, table, timeCell, timestamp, toast,
 } from './ui.ts'
-import type { ConsoleContext, ConsoleUserRecord, DepartmentRecord, ServiceAccountRecord } from './types.ts'
+import type {
+  ConsoleContext,
+  ConsoleUserRecord,
+  DepartmentRecord,
+  ServiceAccountRecord,
+  ServiceAccountSummaryResponse,
+} from './types.ts'
 
 const ATTR_KEY_RE = /^[A-Za-z][A-Za-z0-9._-]{0,63}$/
 
@@ -36,6 +42,12 @@ function parseAttributesLines(raw: string): { ok: true; value: Record<string, st
   return { ok: true, value: out }
 }
 
+function kbPermBadge(permission: 'read' | 'maintain' | 'manage'): HTMLSpanElement {
+  if (permission === 'manage') return badge(t('空间管理员'), 'accent')
+  if (permission === 'maintain') return badge(t('维护权限'), 'ok')
+  return badge(t('访问权限'), 'plain')
+}
+
 export async function render(ctx: ConsoleContext): Promise<void> {
   const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const canEdit = ctx.canManageSystem()
@@ -58,6 +70,137 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       opts.unshift([currentOwnerId, tf('{name}（已停用，请重新选择）', { name: currentOwnerName ?? currentOwnerId })])
     }
     return opts
+  }
+
+  const openDetailDrawer = (account: ServiceAccountRecord): void => {
+    const bodyHost = h('div', { class: 'svc-drawer-body' }, skeletonList(4))
+    const renderSummary = (summary: ServiceAccountSummaryResponse, closeDrawer: (v?: unknown) => void): void => {
+      const diag = queueDiagnosticMeta(summary.dispatch)
+      const attrEntries = Object.entries(summary.account.attributes ?? {})
+      const capBlock = (label: string, items: readonly string[]) => h('div', { class: 'svc-cap-row' },
+        h('div', { class: 'svc-cap-label' }, label),
+        items.length > 0
+          ? h('div', { class: 'title-line' }, items.map((item) => badge(item, 'plain')))
+          : h('span', { class: 'cell-sub' }, t('无')))
+
+      bodyHost.replaceChildren(
+        h('dl', { class: 'props' },
+          h('dt', {}, t('账号 ID')), h('dd', { class: 'mono' }, summary.account.id),
+          h('dt', {}, t('状态')), h('dd', {}, summary.account.status === 'active' ? badge(t('启用中'), 'ok') : badge(t('已停用'), 'plain')),
+          h('dt', {}, t('所属部门')), h('dd', {}, summary.account.departmentName ?? t('全组织')),
+          h('dt', {}, t('责任人')), h('dd', {}, summary.account.owner_user_id
+            ? h('a', { href: `#/members/${encodeURIComponent(summary.account.owner_user_id)}`, onclick: () => closeDrawer() }, summary.account.ownerName ?? summary.account.owner_user_id)
+            : '—'),
+          ...(attrEntries.length > 0
+            ? [
+                h('dt', {}, t('扩展属性')),
+                h('dd', {}, h('div', { class: 'title-line' }, attrEntries.map(([k, v]) => badge(`${k}=${v}`, 'plain')))),
+              ]
+            : [])),
+        panel({
+          title: t('可用执行节点'),
+          actions: [h('a', { class: 'btn small ghost', href: '#/runners', onclick: () => closeDrawer() }, t('管理节点'))],
+          body: [
+            callout(diag.tone === 'ok' ? 'info' : diag.tone, diag.detail),
+            summary.runners.length > 0
+              ? h('div', { class: 'svc-runner-list' }, summary.runners.map((r) => h('div', { class: 'svc-runner-item' },
+                h('div', { class: 'title-line' },
+                  h('span', { class: 'cell-title' }, r.name),
+                  r.status === 'disabled'
+                    ? badge(t('已停用'), 'warn')
+                    : r.online
+                      ? badge(t('在线'), 'ok')
+                      : badge(t('离线'), 'warn'),
+                  badge(r.departmentName ?? t('全组织共享'), 'plain')),
+                h('div', { class: 'cell-sub' }, r.labels.length > 0 ? r.labels.join(', ') : t('无标签')))))
+              : null,
+          ].filter(Boolean),
+        }),
+        panel({
+          title: t('生效场景包与能力快照'),
+          actions: canEdit
+            ? [button(t('调整场景包'), {
+              kind: 'small',
+              onclick: () => {
+                closeDrawer()
+                void assignTargetProfilesDialog(ctx, {
+                  targetType: 'user',
+                  targetId: account.id,
+                  targetName: account.name,
+                })
+              },
+            })]
+            : [],
+          body: [
+            summary.effectiveProfiles.length > 0
+              ? h('div', { class: 'svc-profile-list' }, summary.effectiveProfiles.map((p) => h('div', { class: 'title-line' },
+                h('a', { href: `#/profiles/${encodeURIComponent(p.id)}`, onclick: () => closeDrawer() }, p.name),
+                badge(
+                  p.sourceType === 'tenant'
+                    ? t('全员')
+                    : p.sourceType === 'user'
+                      ? t('直接分配')
+                      : tf('部门：{name}', { name: p.sourceName ?? '' }),
+                  'plain',
+                ))))
+              : callout('warn', canEdit
+                ? t('尚未匹配任何场景包，该服务账号暂无可用模型或能力；请点击「调整场景包」为其绑定场景包。')
+                : t('尚未匹配任何场景包，该服务账号暂无可用模型或能力；请联系系统管理员为其绑定场景包。')),
+            capBlock(t('可用模型'), summary.capabilities.models),
+            capBlock(t('可用代理 MCP'), summary.capabilities.mcps),
+            capBlock(t('可用 Skill'), summary.capabilities.skills),
+          ],
+        }),
+        panel({
+          title: t('授权知识空间'),
+          actions: [h('a', { class: 'btn small ghost', href: '#/knowledge', onclick: () => closeDrawer() }, t('前往知识库'))],
+          body: summary.kbSpaces.length > 0
+            ? h('div', { class: 'svc-kb-list' }, summary.kbSpaces.map((sp) => h('div', { class: 'svc-kb-item' },
+              h('a', { href: `#/knowledge/${encodeURIComponent(sp.id)}/permissions`, onclick: () => closeDrawer() }, sp.name),
+              kbPermBadge(sp.permission))))
+            : h('p', { class: 'cell-sub' }, t('当前无可访问的知识空间；如需将定时任务产出归档至知识库，请在对应知识空间的「维护权限」中勾选该服务账号。')),
+        }),
+        panel({
+          title: t('关联定时任务'),
+          actions: canEdit && summary.account.status === 'active'
+            ? [h('a', { class: 'btn small', href: `#/schedules?newFor=${encodeURIComponent(account.id)}`, onclick: () => closeDrawer() }, t('新建定时任务'))]
+            : [],
+          body: summary.jobs.length > 0
+            ? h('div', { class: 'svc-job-list' }, summary.jobs.map((job) => {
+              const statusMeta = job.lastRunStatus ? runStatusMeta(job.lastRunStatus) : null
+              return h('div', { class: 'svc-job-item' },
+                h('div', { class: 'title-line' },
+                  h('a', { href: `#/schedules?owner=${encodeURIComponent(account.id)}`, onclick: () => closeDrawer() }, job.name),
+                  badge(job.enabled ? t('已启用') : t('已暂停'), job.enabled ? 'ok' : 'plain'),
+                  statusMeta ? badge(statusMeta.label, statusMeta.tone) : null),
+                h('div', { class: 'cell-sub mono' }, `${scheduleKindLabel(job.scheduleKind)} · ${job.scheduleExpr}${job.nextRunAt ? ' · ' + timestamp(job.nextRunAt, job.timeZone) : ''}`))
+            }))
+            : h('p', { class: 'cell-sub' }, t('该服务账号尚未绑定任何定时任务。')),
+        }),
+      )
+    }
+
+    void openDialog({
+      title: tf('服务账号详情：{name}', { name: account.name }),
+      drawer: true,
+      build: (closeDrawer) => {
+        void api<ServiceAccountSummaryResponse>('GET', `/admin/api/service-accounts/${encodeURIComponent(account.id)}/summary`, undefined, reqOpts)
+          .then((summary) => {
+            if (!ctx.signal?.aborted) renderSummary(summary, closeDrawer)
+          }, (err: unknown) => {
+            if (!ctx.signal?.aborted) bodyHost.replaceChildren(callout('bad', errorMessage(err)))
+          })
+        return {
+          body: [bodyHost],
+          actions: [
+            ...(ctx.canViewAudit()
+              ? [h('a', { class: 'btn ghost', href: `#/audit?q=${encodeURIComponent(account.id)}&days=`, onclick: () => closeDrawer() }, t('查看审计日志'))]
+              : []),
+            button(t('关闭'), { kind: 'primary', autofocus: true, onclick: () => closeDrawer() }),
+          ],
+        }
+      },
+    })
   }
 
   const openEditor = (existing?: ServiceAccountRecord): void => {
@@ -232,7 +375,14 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       },
       { label: t('所属部门'), cell: (row) => row.departmentName ?? t('全组织') },
       { label: t('责任人'), cell: (row) => row.ownerName ?? row.owner_user_id ?? '—' },
-      { label: t('关联任务'), cell: (row) => h('span', { class: 'num' }, String(row.jobCount ?? 0)) },
+      {
+        label: t('关联任务'),
+        cell: (row) => h('a', {
+          class: 'num',
+          href: `#/schedules?owner=${encodeURIComponent(row.id)}`,
+          onclick: (ev: MouseEvent) => { ev.stopPropagation() },
+        }, String(row.jobCount ?? 0)),
+      },
       {
         label: t('状态'),
         cell: (row) => row.status === 'active' ? badge(t('启用中'), 'ok') : badge(t('已停用'), 'plain'),
@@ -241,29 +391,33 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       {
         label: t('操作'),
         className: 'right',
-        cell: (row) => canEdit
-          ? h('div', { class: 'row-actions' },
-            button(row.status === 'active' ? t('停用') : t('恢复启用'), {
-              kind: 'small',
-              onclick: (ev) => { void toggleStatus(row, ev.currentTarget as HTMLButtonElement) },
-            }),
-            button(t('场景包'), {
-              kind: 'small',
-              onclick: () => {
-                void assignTargetProfilesDialog(ctx, {
-                  targetType: 'user',
-                  targetId: row.id,
-                  targetName: row.name,
-                })
-              },
-            }),
-            button(t('编辑'), { kind: 'small', onclick: () => openEditor(row) }),
-            button(t('移交'), { kind: 'small', onclick: () => openTransfer(row) }))
-          : '—',
+        cell: (row) => h('div', { class: 'row-actions', onclick: (ev: MouseEvent) => { ev.stopPropagation() } },
+          button(t('详情'), { kind: 'small ghost', onclick: () => openDetailDrawer(row) }),
+          ...(canEdit
+            ? [
+                button(row.status === 'active' ? t('停用') : t('恢复启用'), {
+                  kind: 'small',
+                  onclick: (ev) => { void toggleStatus(row, ev.currentTarget as HTMLButtonElement) },
+                }),
+                button(t('场景包'), {
+                  kind: 'small',
+                  onclick: () => {
+                    void assignTargetProfilesDialog(ctx, {
+                      targetType: 'user',
+                      targetId: row.id,
+                      targetName: row.name,
+                    })
+                  },
+                }),
+                button(t('编辑'), { kind: 'small', onclick: () => openEditor(row) }),
+                button(t('移交'), { kind: 'small', onclick: () => openTransfer(row) }),
+              ]
+            : [])),
       },
     ],
     accounts,
     {
+      onRow: (row) => openDetailDrawer(row),
       emptyState: empty({
         iconName: 'bot',
         title: t('暂无服务账号'),

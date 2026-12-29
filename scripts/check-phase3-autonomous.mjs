@@ -916,6 +916,173 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
       assert.equal(dingSvcOk.status, 200)
       assert.equal(dingSvcOk.json.dispatched, true, 'service_job IM binding must dispatch run')
 
+      // Unbound IM group sending /chatid receives a self-service chat ID reply without dispatching a run.
+      const beforeChatIdNotifs = imOutboundHits.length
+      const dingChatIdCmd = await reqJson(base, 'POST', `${API.imWebhookBase}/dingtalk/webhook`, {
+        conversationId: 'cid_unbound_group_42',
+        senderStaffId: 'ding_sender_any',
+        msgId: 'ding-msg-chatid-42',
+        text: { content: '@DSMatrix /chatid' },
+      }, { timestamp: dingTs, sign: dingSig })
+      assert.equal(dingChatIdCmd.status, 200)
+      assert.equal(dingChatIdCmd.json.reason, 'chat_id_replied')
+      assert.equal(dingChatIdCmd.json.externalChatId, 'cid_unbound_group_42')
+      assert.ok(imOutboundHits.length > beforeChatIdNotifs, 'unbound /chatid command must reply with chat ID notification')
+
+      // Disabled IM binding sending /chatid must return binding_disabled without replying.
+      const disabledBind = await reqJson(base, 'POST', '/admin/api/im-bindings', {
+        provider: 'dingtalk',
+        externalChatId: 'cid_disabled_chatid_test',
+        targetKind: 'service_job',
+        targetUserId: aliceId,
+        targetJobId: imJobRes.json.id,
+        enabled: false,
+      }, { cookie: adminCookie })
+      assert.equal(disabledBind.status, 201)
+      const disabledChatIdCmd = await reqJson(base, 'POST', `${API.imWebhookBase}/dingtalk/webhook`, {
+        conversationId: 'cid_disabled_chatid_test',
+        senderStaffId: 'ding_sender_any',
+        msgId: 'ding-msg-chatid-disabled',
+        text: { content: '/chatid' },
+      }, { timestamp: dingTs, sign: dingSig })
+      assert.equal(disabledChatIdCmd.status, 200)
+      assert.equal(disabledChatIdCmd.json.reason, 'binding_disabled', 'disabled binding must return binding_disabled instead of chat_id_replied')
+
+      // Creating a service_job IM binding with empty targetUserId auto-resolves the service account owner (aliceId),
+      // and rejects with 400 service_account_owner_required when the service account has no active human owner.
+      const bindAutoOwner = await reqJson(base, 'POST', '/admin/api/im-bindings', {
+        provider: 'dingtalk',
+        externalChatId: 'cid_ding_auto_owner',
+        targetKind: 'service_job',
+        targetUserId: '',
+        targetJobId: imJobRes.json.id,
+        enabled: true,
+      }, { cookie: adminCookie })
+      assert.equal(bindAutoOwner.status, 201, `service_job IM binding without targetUserId should auto-resolve owner: ${JSON.stringify(bindAutoOwner.json)}`)
+      assert.equal(bindAutoOwner.json.targetUserId, aliceId, 'auto-resolved targetUserId must equal service account owner')
+
+      const orphanSvcRes = await reqJson(base, 'POST', '/admin/api/service-accounts', {
+        name: 'Orphan Svc For IM',
+        ownerUserId: aliceId,
+      }, { cookie: adminCookie })
+      assert.equal(orphanSvcRes.status, 201)
+      const orphanJobRes = await reqJson(base, 'POST', '/admin/api/schedules', {
+        name: 'Orphan Svc Job',
+        ownerUserId: orphanSvcRes.json.id,
+        prompt: 'orphan check',
+        scheduleKind: 'daily',
+        scheduleExpr: '10:00',
+        timeZone: 'UTC',
+      }, { cookie: adminCookie })
+      assert.equal(orphanJobRes.status, 201)
+      await db.run('UPDATE users SET owner_user_id = NULL WHERE tenant_id = $1 AND id = $2', ['phase3-org', orphanSvcRes.json.id])
+      const bindNoOwner = await reqJson(base, 'POST', '/admin/api/im-bindings', {
+        provider: 'dingtalk',
+        externalChatId: 'cid_ding_no_owner',
+        targetKind: 'service_job',
+        targetUserId: '',
+        targetJobId: orphanJobRes.json.id,
+        enabled: true,
+      }, { cookie: adminCookie })
+      assert.equal(bindNoOwner.status, 400)
+      assert.equal(bindNoOwner.json.error, 'service_account_owner_required')
+
+      // Trigger a service-account run via admin (triggered_by !== aliceId) + attach an artifact, then verify Alice (owner) vs Bob (non-owner).
+      const adminTrigSvc = await reqJson(base, 'POST', `/admin/api/schedules/${encodeURIComponent(imJobRes.json.id)}/trigger`, {}, { cookie: adminCookie })
+      assert.equal(adminTrigSvc.status, 201)
+      const adminTrigRunId = adminTrigSvc.json.id
+      const ownerArtBlob = await putArtifactBlobFromBuffer(db, 'phase3-org', cfg.artifactsDir, Buffer.from('owner-svc-artifact-data', 'utf8'))
+      const ownerArtId = 'art-own-' + randomBytes(4).toString('hex')
+      await db.run(
+        `INSERT INTO task_run_artifacts (id, tenant_id, run_id, rel_path, sha256, size_bytes, mime_type, created_at)
+         VALUES ($1, 'phase3-org', $2, 'out/owner-report.txt', $3, $4, 'text/plain', $5)`,
+        [ownerArtId, adminTrigRunId, ownerArtBlob.sha256, ownerArtBlob.sizeBytes, Date.now()],
+      )
+      // Create a delegated approval on adminTrigRunId assigned exclusively to Bob to verify Alice's GET /v1/runs/:id does not leak it.
+      const delegatedBobApr = await app.approvalStore.createApproval(svcAccRes.json.id, {
+        runId: adminTrigRunId,
+        approverUserId: bobId,
+        kind: 'tool_approval',
+        toolName: 'exec_delegated_only',
+        reason: 'Delegated solely to Bob',
+        payload: {},
+        timeoutSeconds: 120,
+      })
+
+      // Service account owner (Alice) can view ownedServiceJobs, disjoint ownedServiceRuns, run detail, artifacts, cancel, and pool approvals; Bob remains forbidden.
+      const aliceSchedulesRes = await aliceVdV16.call('GET', API.schedules)
+      assert.equal(aliceSchedulesRes.status, 200)
+      assert.ok(aliceSchedulesRes.json.ownedServiceJobs?.some((j) => j.id === imJobRes.json.id), 'service account owner must see ownedServiceJobs in GET /v1/schedules')
+      const bobSchedulesRes = await bobClient.call('GET', API.schedules)
+      assert.equal(bobSchedulesRes.status, 200)
+      assert.equal(bobSchedulesRes.json.ownedServiceJobs?.length ?? 0, 0, 'non-owner member must see 0 ownedServiceJobs')
+
+      const aliceRunsRes = await aliceVdV16.call('GET', API.runs)
+      assert.equal(aliceRunsRes.status, 200)
+      const ownedSvcIds = new Set((aliceRunsRes.json.ownedServiceRuns ?? []).map((r) => r.id))
+      assert.equal(
+        (aliceRunsRes.json.runs ?? []).some((r) => ownedSvcIds.has(r.id)),
+        false,
+        'GET /v1/runs must keep runs and ownedServiceRuns strictly disjoint',
+      )
+      const ownedSvcRun = aliceRunsRes.json.ownedServiceRuns?.find((r) => r.id === adminTrigRunId)
+      assert.ok(ownedSvcRun, 'service account owner must see admin-triggered service run in ownedServiceRuns')
+      assert.equal(ownedSvcRun.serviceAccountId, svcAccRes.json.id)
+      const bobRunsRes = await bobClient.call('GET', API.runs)
+      assert.equal(bobRunsRes.status, 200)
+      assert.equal(bobRunsRes.json.ownedServiceRuns?.length ?? 0, 0, 'non-owner member must see 0 ownedServiceRuns')
+
+      const aliceOwnedDetail = await aliceVdV16.call('GET', `${API.runs}/${encodeURIComponent(adminTrigRunId)}`)
+      assert.equal(aliceOwnedDetail.status, 200, 'service account owner must be able to view owned service-account run detail')
+      assert.equal(
+        (aliceOwnedDetail.json.approvals ?? []).some((a) => a.id === delegatedBobApr.id),
+        false,
+        'GET /v1/runs/:id must not leak an approval delegated solely to another approver',
+      )
+      const bobOwnedDetail = await bobClient.call('GET', `${API.runs}/${encodeURIComponent(adminTrigRunId)}`)
+      assert.equal(bobOwnedDetail.status, 403, 'non-owner member must receive 403 on service-account run detail')
+
+      // Owner can request download ticket and download artifact of admin-triggered service run; Bob receives 403.
+      const bobArtTicket = await bobClient.call('POST', `${API.artifacts}/${encodeURIComponent(ownerArtId)}/download-ticket`, {})
+      assert.equal(bobArtTicket.status, 403, 'non-owner must receive 403 on service-account artifact download-ticket')
+      const bobArtDirect = await bobClient.call('GET', `${API.artifacts}/${encodeURIComponent(ownerArtId)}`)
+      assert.equal(bobArtDirect.status, 403, 'non-owner must receive 403 on direct service-account artifact download')
+      const aliceArtTicket = await aliceVdV16.call('POST', `${API.artifacts}/${encodeURIComponent(ownerArtId)}/download-ticket`, {})
+      assert.equal(aliceArtTicket.status, 200, 'service account owner must be able to mint download-ticket for owned service run artifact')
+      const aliceArtFetch = await fetch(aliceArtTicket.json.url)
+      assert.equal(aliceArtFetch.status, 200)
+      assert.equal(await aliceArtFetch.text(), 'owner-svc-artifact-data')
+
+      // Owner can cancel owned service-account run; Bob receives 403.
+      const bobCancelOwned = await bobClient.call('POST', `${API.runs}/${encodeURIComponent(adminTrigRunId)}/cancel`, { reason: 'unauthorized' })
+      assert.equal(bobCancelOwned.status, 403, 'non-owner must receive 403 cancelling service-account run')
+      const aliceCancelOwned = await aliceVdV16.call('POST', `${API.runs}/${encodeURIComponent(adminTrigRunId)}/cancel`, { reason: 'owner_cancelled' })
+      assert.equal(aliceCancelOwned.status, 200, 'service account owner must be able to cancel owned service-account run')
+      assert.equal(aliceCancelOwned.json.status, 'cancelled')
+
+      // Construct an unassigned (approver_user_id IS NULL) service-account approval to truly exercise ownedServiceAccountIds authorization.
+      const svcOwnerApproval = await app.approvalStore.createApproval(svcAccRes.json.id, {
+        runId: dingSvcOk.json.runId,
+        approverUserId: null,
+        kind: 'tool_approval',
+        toolName: 'exec_finance_export',
+        reason: 'Owner workbench pool approval check',
+        payload: { command: 'export --month 2026-12' },
+        timeoutSeconds: 120,
+      })
+      await db.run('UPDATE approval_requests SET approver_user_id = NULL WHERE tenant_id = $1 AND id = $2', ['phase3-org', svcOwnerApproval.id])
+      const aliceAppsRes = await aliceVdV16.call('GET', `${API.approvals}?status=pending`)
+      assert.equal(aliceAppsRes.status, 200)
+      assert.ok(aliceAppsRes.json.approvals?.some((a) => a.id === svcOwnerApproval.id && a.canDecide === true), 'service account owner must see and be allowed to decide unassigned service-account approval via ownedServiceAccountIds')
+      const bobAppsRes = await bobClient.call('GET', `${API.approvals}?status=pending`)
+      assert.equal(bobAppsRes.status, 200)
+      assert.equal(bobAppsRes.json.approvals?.some((a) => a.id === svcOwnerApproval.id), false, 'non-owner must not see service-account approval')
+      const bobDecideSvc = await bobClient.call('POST', `${API.approvals}/${encodeURIComponent(svcOwnerApproval.id)}/decision`, { action: 'approve' })
+      assert.equal(bobDecideSvc.status, 403, 'non-owner must be forbidden from deciding service-account approval')
+      const aliceDecideSvc = await aliceVdV16.call('POST', `${API.approvals}/${encodeURIComponent(svcOwnerApproval.id)}/decision`, { action: 'approve', note: 'Approved by owner' })
+      assert.equal(aliceDecideSvc.status, 200)
+      assert.equal(aliceDecideSvc.json.status, 'approved')
+
       // Issue #11: web_workspace first-time IM dispatch (workspace exists with device_id=NULL) must NOT mint a fake device_id;
       // it queues with target_workspace_id so container bootstrap registers real Ed25519 device and atomically binds queued runs.
       await db.run(
@@ -1321,6 +1488,17 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
       assert.equal(adminSvcArt.status, 200, 'admin must be able to download service-account task artifact')
       const secSvcArt = await fetch(`${base}${API.artifacts}/${encodeURIComponent(svcArtId)}`, { headers: { cookie: secCookie } })
       assert.equal(secSvcArt.status, 403, 'secadmin must remain blocked from downloading service-account task artifact')
+      // secadmin and auditor cannot be assigned as service account owner.
+      const secOwnerReject = await reqJson(base, 'POST', '/admin/api/service-accounts', {
+        name: 'SecAdmin Owned Svc',
+        ownerUserId: secRes.json.id,
+      }, { cookie: adminCookie })
+      assert.equal(secOwnerReject.status, 400, 'secadmin must not be allowed as service account owner')
+      assert.equal(secOwnerReject.json.error, 'invalid_owner_user')
+      // Changing an active service account owner's role to secadmin must be rejected with 409.
+      const demoteOwnerToSec = await reqJson(base, 'PATCH', `/admin/api/users/${encodeURIComponent(aliceId)}`, { role: 'secadmin' }, { cookie: adminCookie })
+      assert.equal(demoteOwnerToSec.status, 409, 'user owning active service account must not be switched to secadmin')
+      assert.equal(demoteOwnerToSec.json.error, 'owner_has_active_service_accounts')
 
       const svcAprId = 'apr-svc-' + randomBytes(4).toString('hex')
       await db.run(
@@ -1337,6 +1515,11 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
       assert.equal(sysSvcShot.status, 200, 'sysadmin must be able to view service-account approval screenshot')
       const secSvcShot = await fetch(`${base}/admin/api/approvals/${encodeURIComponent(svcAprId)}/screenshot`, { headers: { cookie: secCookie } })
       assert.equal(secSvcShot.status, 403, 'secadmin must be blocked from viewing service-account approval screenshot')
+      // Even if approver_user_id points directly to secadmin, secadmin must still be blocked from viewing service-account screenshots.
+      await db.run('UPDATE approval_requests SET approver_user_id = $1 WHERE tenant_id = $2 AND id = $3', [secRes.json.id, 'phase3-org', svcAprId])
+      const secAssignedSvcShot = await fetch(`${base}/admin/api/approvals/${encodeURIComponent(svcAprId)}/screenshot`, { headers: { cookie: secCookie } })
+      assert.equal(secAssignedSvcShot.status, 403, 'secadmin assigned as approver_user_id must still be blocked from viewing service-account screenshot')
+      await db.run('UPDATE approval_requests SET approver_user_id = NULL WHERE tenant_id = $1 AND id = $2', ['phase3-org', svcAprId])
       const secDecideSvcTool = await reqJson(base, 'POST', `/admin/api/approvals/${encodeURIComponent(svcAprId)}/decision`, { action: 'approve', note: 'sec ok' }, { cookie: secCookie })
       assert.equal(secDecideSvcTool.status, 200, 'secadmin must be able to decide service-account tool_approval')
 

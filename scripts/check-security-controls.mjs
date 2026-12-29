@@ -481,6 +481,9 @@ try {
     body: new URLSearchParams({ flow: initFlow, email: 'bob@sec.example', password: 'InitPass123' }),
   })
   assert.equal(mustChangeRes.status, 200)
+  const mustChangeHtml = await mustChangeRes.text()
+  assert.ok(mustChangeHtml.includes('<!--email_off-->') && mustChangeHtml.includes('<!--/email_off-->'), 'auth pages must disable CDN email obfuscation under strict CSP')
+  assert.ok(mustChangeHtml.includes('bob&#64;sec.example') && !mustChangeHtml.includes('bob@sec.example'), 'forced password change page must entity-encode @ to prevent CDN [email protected] links')
   for (const [np, cp] of [['BobSecret99', 'BobSecret00'], ['short1', 'short1'], ['InitPass123', 'InitPass123']]) {
     const retryChange = await fetch(base + '/v1/auth/password/change', {
       method: 'POST', redirect: 'manual', headers: { cookie: initCookie },

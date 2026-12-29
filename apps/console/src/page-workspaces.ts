@@ -36,6 +36,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   if (ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) return
 
   const workspaces = Array.isArray(resp.workspaces) ? resp.workspaces : []
+  const basePublicUrl = (resp.publicUrl ?? ctx.me.publicUrl ?? location.origin).replace(/\/+$/u, '')
   const orchestratorConfigured = resp.orchestratorConfigured === true
   const virtualDesktopConfigured = resp.virtualDesktopConfigured === true
   const diskQuotaAdvisory = orchestratorConfigured && resp.diskQuotaEnforced === false
@@ -257,7 +258,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         label: t('工作区地址'),
         cell: (row) => {
           const pathLabel = `/app/${row.id}/`
-          const fullUrl = `${location.origin}${pathLabel}`
+          const fullUrl = `${basePublicUrl}${pathLabel}`
           return h('div', {},
             h('div', { class: 'workspace-url-cell' },
               h('code', { class: 'mono workspace-url-code', 'data-tooltip': fullUrl }, pathLabel),
@@ -354,6 +355,8 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         h('div', { class: 'kpi-value num' }, tf('{n} 分钟', { n: resp.vdIdleDemoteMinutes ?? 15 }))))
     : null
 
+  const memberPortalUrl = `${basePublicUrl}/app/`
+
   ctx.render([{ label: t('云端工作区') }], [
     pageHead({
       title: t('云端工作区'),
@@ -362,6 +365,12 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         : [],
     }),
     tierKpis,
+    orchestratorConfigured
+      ? h('div', { class: 'portal-inline-status' },
+        h('span', {}, t('成员云端工作区统一访问入口：')),
+        h('code', { class: 'mono' }, memberPortalUrl),
+        copyButton(memberPortalUrl))
+      : null,
     !orchestratorConfigured
       ? callout('warn', t('尚未连接独立容器编排服务（DSMATRIX_ORCHESTRATOR_URL），云端工作区自动唤醒与休眠编排暂不可用'))
       : null,

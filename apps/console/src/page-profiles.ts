@@ -1750,6 +1750,7 @@ function pluginPolicySelect(
   onChange: (next: PluginInstallPolicy) => void,
   writable: boolean,
   label = t('分发策略'),
+  className?: string,
 ): HTMLSelectElement {
   const el = select([
     ['exact', pluginPolicyLabel('exact')],
@@ -1758,7 +1759,7 @@ function pluginPolicySelect(
     ['manual', pluginPolicyLabel('manual')],
   ], value ?? 'exact', (next) => {
     if (isPluginInstallPolicy(next)) onChange(next)
-  }, label)
+  }, label, className)
   el.disabled = !writable
   return el
 }
@@ -1813,7 +1814,7 @@ function extensionsTab(
               if (nextPolicy === 'exact') delete plugin.policy
               else plugin.policy = nextPolicy
               redraw()
-            }, writable) },
+            }, writable, t('分发策略'), 'small') },
             { label: '', className: 'right', cell: plugin => writable && button('', { kind: 'ghost icon-only small', iconName: 'x', title: tf('移除 {name}', { name: plugin.name }), onclick: () => {
               if (!spec.plugins?.required) return
               spec.plugins.required = spec.plugins.required.filter(item => item !== plugin)

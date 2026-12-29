@@ -606,8 +606,9 @@ export function select(
   value: string,
   onchange: (value: string) => void,
   label?: string,
+  className?: string,
 ): HTMLSelectElement {
-  return h('select', { onchange: (event: Event) => onchange((event.target as HTMLSelectElement).value), 'aria-label': label },
+  return h('select', { class: className || null, onchange: (event: Event) => onchange((event.target as HTMLSelectElement).value), 'aria-label': label },
     h('button', {}, h('selectedcontent')),
     options.map(([optionValue, text]) => h('option', { value: optionValue, selected: optionValue === value ? true : null }, text)))
 }

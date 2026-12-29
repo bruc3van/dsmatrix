@@ -1,12 +1,13 @@
 import { api, approvalKindLabel, approvalStatusMeta, errorMessage, handleUnauthorized, isAbortError, mapApiError } from './api.ts'
-import { t } from './i18n.ts'
+import { t, tf } from './i18n.ts'
 import {
-  badge, busy, button, checkboxCard, empty, field, h, openDialog, pageHead, panel, pill, readOnlyBanner, select, setFieldError, table, timestamp, toast,
+  badge, busy, button, checkboxCard, empty, field, h, hasOpenDialog, openDialog, pageHead, panel, pill, readOnlyBanner, select, setFieldError, table, timestamp, toast,
 } from './ui.ts'
 import type { ConsoleApprovalRecord, ConsoleContext } from './types.ts'
 
 const VALID_STATUSES = new Set(['all', 'pending', 'approved', 'denied', 'answered', 'expired', 'cancelled'])
 const VALID_KINDS = new Set(['', 'tool_approval', 'user_question', 'desktop_takeover'])
+const HIGHLIGHT_PAYLOAD_KEYS = ['command', 'cmd', 'path', 'file', 'url', 'endpoint', 'tool', 'server', 'method']
 
 interface ParsedQuestion {
   id: string
@@ -58,6 +59,32 @@ function decisionTitle(action: 'approve' | 'deny' | 'answer' | 'resume' | 'cance
   }
 }
 
+function expiryCountdownBadge(expiresAtIso: string, now = Date.now()): HTMLSpanElement | null {
+  const expMs = Date.parse(expiresAtIso)
+  if (!Number.isFinite(expMs)) return null
+  const diffSec = Math.round((expMs - now) / 1000)
+  if (diffSec <= 0) return badge(t('已过期'), 'plain')
+  if (diffSec < 60) return badge(tf('剩余 {n} 秒', { n: diffSec }), 'bad')
+  const mins = Math.ceil(diffSec / 60)
+  if (mins < 5) return badge(tf('剩余 {n} 分钟', { n: mins }), 'bad')
+  if (mins < 30) return badge(tf('剩余 {n} 分钟', { n: mins }), 'warn')
+  if (mins < 120) return badge(tf('剩余 {n} 分钟', { n: mins }), 'plain')
+  const hours = Math.round(mins / 60)
+  return badge(tf('剩余 {n} 小时', { n: hours }), 'plain')
+}
+
+function orderPayloadKeys(keys: readonly string[]): string[] {
+  const priority = HIGHLIGHT_PAYLOAD_KEYS.filter((k) => keys.includes(k))
+  const rest = keys.filter((k) => !priority.includes(k))
+  return [...priority, ...rest]
+}
+
+function isEditableElementFocused(): boolean {
+  const active = document.activeElement
+  if (!(active instanceof HTMLElement)) return false
+  return active.tagName === 'INPUT' || active.tagName === 'SELECT' || active.tagName === 'TEXTAREA' || active.isContentEditable
+}
+
 export async function render(ctx: ConsoleContext): Promise<void> {
   const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const isAuditor = ctx.me.role === 'auditor'
@@ -75,7 +102,18 @@ export async function render(ctx: ConsoleContext): Promise<void> {
 
   const resp = await api<{ approvals: ConsoleApprovalRecord[] }>('GET', `/admin/api/approvals?${params.toString()}`, undefined, reqOpts)
   if (ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) return
-  const approvals = Array.isArray(resp.approvals) ? resp.approvals : []
+
+  const parseExpiryTs = (iso: string): number => {
+    const ts = Date.parse(iso)
+    return Number.isFinite(ts) ? ts : Number.MAX_SAFE_INTEGER
+  }
+  const sortApprovals = (items: ConsoleApprovalRecord[]): ConsoleApprovalRecord[] => (
+    activeStatus === 'pending'
+      ? [...items].sort((a, b) => parseExpiryTs(a.expiresAt) - parseExpiryTs(b.expiresAt))
+      : items
+  )
+  const openRawIds = new Set<string>()
+  let pendingActions = 0
 
   const updateFilter = (nextStatus: string, nextKind: string): void => {
     const q = new URLSearchParams()
@@ -88,27 +126,33 @@ export async function render(ctx: ConsoleContext): Promise<void> {
 
   const openScreenshotModal = async (row: ConsoleApprovalRecord, btn: HTMLButtonElement): Promise<void> => {
     await busy(btn, async () => {
-      const path = `/admin/api/approvals/${encodeURIComponent(row.id)}/screenshot`
-      let response: Response
+      pendingActions += 1
+      let blob: Blob
       try {
-        response = await fetch(path, { credentials: 'same-origin', ...(ctx.signal ? { signal: ctx.signal } : {}) })
-      } catch (err) {
-        if (isAbortError(err)) return
-        toast(errorMessage(err), 'bad')
-        return
-      }
-      if (!response.ok) {
-        const data: unknown = await response.json().catch(() => null)
-        const payload = data !== null && typeof data === 'object' ? data as { error?: unknown } : null
-        const code = typeof payload?.error === 'string' ? payload.error : undefined
-        if (response.status === 401) {
-          handleUnauthorized(path, code)
+        const path = `/admin/api/approvals/${encodeURIComponent(row.id)}/screenshot`
+        let response: Response
+        try {
+          response = await fetch(path, { credentials: 'same-origin', ...(ctx.signal ? { signal: ctx.signal } : {}) })
+        } catch (err) {
+          if (isAbortError(err)) return
+          toast(errorMessage(err), 'bad')
           return
         }
-        toast(mapApiError(data, response.status).message, 'bad')
-        return
+        if (!response.ok) {
+          const data: unknown = await response.json().catch(() => null)
+          const payload = data !== null && typeof data === 'object' ? data as { error?: unknown } : null
+          const code = typeof payload?.error === 'string' ? payload.error : undefined
+          if (response.status === 401) {
+            handleUnauthorized(path, code)
+            return
+          }
+          toast(mapApiError(data, response.status).message, 'bad')
+          return
+        }
+        blob = await response.blob()
+      } finally {
+        pendingActions = Math.max(0, pendingActions - 1)
       }
-      const blob = await response.blob()
       if (ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) return
       const objectUrl = URL.createObjectURL(blob)
       try {
@@ -250,6 +294,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     })
     if (!submitted) return
     await busy(btn, async () => {
+      pendingActions += 1
       try {
         await api('POST', `/admin/api/approvals/${encodeURIComponent(row.id)}/decision`, {
           action,
@@ -260,6 +305,8 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         await ctx.refresh()
       } catch (err) {
         toast(errorMessage(err), 'bad')
+      } finally {
+        pendingActions = Math.max(0, pendingActions - 1)
       }
     })
   }
@@ -289,167 +336,233 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     filterBar,
     select(kindOptions, activeKind, (val) => updateFilter(activeStatus, val), t('筛选类型')))
 
-  const approvalsTable = table<ConsoleApprovalRecord>(
-    [
-      {
-        label: t('类型 / 发起人'),
-        cell: (row) => h('div', {},
-          h('div', { class: 'title-line' },
-            badge(approvalKindLabel(row.kind), row.kind === 'desktop_takeover' ? 'warn' : 'plain'),
-            row.toolName ? h('span', { class: 'mono approval-tool-clip', 'data-tooltip': row.toolName }, row.toolName) : null),
-          h('div', { class: 'cell-sub' }, row.userName ?? row.userId)),
-      },
-      {
-        label: t('申请原因与参数详情'),
-        className: 'wrap approval-reason-cell',
-        cell: (row) => {
-          const payload = row.payload ?? {}
-          const payloadKeys = Object.keys(payload)
-          const questions = row.kind === 'user_question' ? parseQuestions(payload) : []
-          let summaryNode: HTMLElement | null = null
-          if (questions.length > 0) {
-            summaryNode = h('div', { class: 'approval-summary' },
-              questions.map((q) => h('div', { class: 'approval-summary-item' },
-                h('div', { class: 'cell-sub' }, q.question),
-                q.options.length > 0
-                  ? h('div', { class: 'approval-options' }, q.options.map((opt) => badge(opt, 'plain')))
-                  : null)))
-          } else if (payloadKeys.length > 0) {
-            summaryNode = h('dl', { class: 'approval-kv' },
-              payloadKeys.slice(0, 6).flatMap((k) => {
-                const rawVal = payload[k]
-                const text = typeof rawVal === 'string' ? rawVal : JSON.stringify(rawVal)
-                return [
-                  h('dt', { class: 'mono' }, k),
-                  h('dd', { class: 'mono' }, text.length > 120 ? text.slice(0, 117) + '…' : text),
-                ]
-              }))
-          }
-          return h('div', {},
-            h('div', { class: 'cell-title' },
-              row.reason,
-              row.status === 'pending' && row.approverUserId === null ? ' ' : null,
-              row.status === 'pending' && row.approverUserId === null ? badge(t('公共待审池'), 'warn') : null),
-            summaryNode,
-            payloadKeys.length > 0
-              ? h('details', { class: 'approval-raw' },
+  const tableHost = h('div')
+  const urgencyBadge = badge(t('按临期优先排序'), 'plain')
+
+  const drawApprovalsTable = (rawItems: ConsoleApprovalRecord[]): boolean => {
+    const approvals = sortApprovals(rawItems)
+    const hasPending = approvals.some((a) => a.status === 'pending')
+    urgencyBadge.classList.toggle('hidden', !(activeStatus === 'pending' && hasPending))
+    const node = table<ConsoleApprovalRecord>(
+      [
+        {
+          label: t('类型 / 发起人'),
+          cell: (row) => h('div', {},
+            h('div', { class: 'title-line' },
+              badge(approvalKindLabel(row.kind), row.kind === 'desktop_takeover' ? 'warn' : 'plain'),
+              row.toolName ? h('span', { class: 'mono approval-tool-clip', 'data-tooltip': row.toolName }, row.toolName) : null),
+            h('div', { class: 'cell-sub' }, row.userName ?? row.userId)),
+        },
+        {
+          label: t('申请原因与参数详情'),
+          className: 'wrap approval-reason-cell',
+          cell: (row) => {
+            const payload = row.payload ?? {}
+            const payloadKeys = orderPayloadKeys(Object.keys(payload))
+            const questions = row.kind === 'user_question' ? parseQuestions(payload) : []
+            let summaryNode: HTMLElement | null = null
+            if (questions.length > 0) {
+              summaryNode = h('div', { class: 'approval-summary' },
+                questions.map((q) => h('div', { class: 'approval-summary-item' },
+                  h('div', { class: 'cell-sub' }, q.question),
+                  q.options.length > 0
+                    ? h('div', { class: 'approval-options' }, q.options.map((opt) => badge(opt, 'plain')))
+                    : null)))
+            } else if (payloadKeys.length > 0) {
+              summaryNode = h('dl', { class: 'approval-kv' },
+                payloadKeys.slice(0, 6).flatMap((k) => {
+                  const rawVal = payload[k]
+                  const text = typeof rawVal === 'string' ? rawVal : JSON.stringify(rawVal)
+                  return [
+                    h('dt', { class: 'mono' }, k),
+                    h('dd', { class: 'mono' }, text.length > 120 ? text.slice(0, 117) + '…' : text),
+                  ]
+                }))
+            }
+            const takeoverHint = row.kind === 'desktop_takeover' && row.status === 'pending' && row.canDecide === true
+              ? h('div', { class: 'approval-takeover-steps' },
+                row.canOpenVnc === true && row.vncAvailable === true && row.deviceId !== null
+                  ? t('接管流程：1. 点击「限时远程接管」完成登录或验证 → 2. 关闭远程窗口回到本页 → 3. 点击「恢复执行」继续任务')
+                  : t('接管流程：1. 在目标物理机完成登录或验证 → 2. 回到本页点击「恢复执行」继续任务'))
+              : null
+            return h('div', {},
+              h('div', { class: 'cell-title' },
+                row.reason,
+                row.status === 'pending' && row.approverUserId === null ? ' ' : null,
+                row.status === 'pending' && row.approverUserId === null ? badge(t('公共待审池'), 'warn') : null),
+              takeoverHint,
+              summaryNode,
+              payloadKeys.length > 0
+                ? h('details', {
+                  class: 'approval-raw',
+                  ...(openRawIds.has(row.id) ? { open: '' } : {}),
+                  ontoggle: (ev: Event) => {
+                    const target = ev.currentTarget as HTMLDetailsElement
+                    if (target.open) openRawIds.add(row.id)
+                    else openRawIds.delete(row.id)
+                  },
+                },
                 h('summary', {}, t('完整参数（已脱敏）')),
                 h('pre', { class: 'code approval-payload' }, JSON.stringify(payload, null, 2)))
-              : null,
-            row.canViewScreenshot === true
-              ? h('div', { class: 'approval-shot-btn' }, button(t('查看截图'), {
-                kind: 'small',
-                iconName: 'image',
-                onclick: (ev) => { void openScreenshotModal(row, ev.currentTarget as HTMLButtonElement) },
-              }))
-              : null)
+                : null,
+              row.canViewScreenshot === true
+                ? h('div', { class: 'approval-shot-btn' }, button(t('查看截图'), {
+                  kind: 'small',
+                  iconName: 'image',
+                  onclick: (ev) => { void openScreenshotModal(row, ev.currentTarget as HTMLButtonElement) },
+                }))
+                : null)
+          },
         },
-      },
-      {
-        label: t('状态'),
-        cell: (row) => {
-          const meta = approvalStatusMeta(row.status)
-          return badge(meta.label, meta.tone)
+        {
+          label: t('状态'),
+          cell: (row) => {
+            const meta = approvalStatusMeta(row.status)
+            const countdown = row.status === 'pending' ? expiryCountdownBadge(row.expiresAt) : null
+            return h('div', { class: 'title-line' }, badge(meta.label, meta.tone), countdown)
+          },
         },
-      },
+        {
+          label: t('关联运行'),
+          cell: (row) => h('div', { class: 'title-line' },
+            row.runId
+              ? h('a', { class: 'mono run-id-clip', href: `#/runs/${encodeURIComponent(row.runId)}`, 'data-tooltip': row.runId }, row.runId)
+              : '—',
+            ctx.canViewAudit()
+              ? h('a', { class: 'cell-sub', href: `#/audit?q=${encodeURIComponent(row.id)}&days=` }, t('审计'))
+              : null),
+        },
+        {
+          label: t('发起 / 过期'),
+          className: 'num',
+          cell: (row) => h('div', {},
+            h('div', {}, timestamp(row.createdAt)),
+            h('div', { class: 'cell-sub' }, timestamp(row.expiresAt))),
+        },
+        {
+          label: t('操作'),
+          className: 'right',
+          cell: (row) => {
+            if (row.status !== 'pending' || row.canDecide !== true) return '—'
+            const allowedSet = new Set(row.allowedActions ?? [])
+            const controls: Array<HTMLElement> = []
+            if (row.kind === 'desktop_takeover') {
+              if (row.canOpenVnc === true && row.vncAvailable === true && row.deviceId !== null) {
+                controls.push(h('a', {
+                  class: 'btn small',
+                  href: `/v1/computer-nodes/${encodeURIComponent(row.deviceId)}/vnc?approvalId=${encodeURIComponent(row.id)}`,
+                  target: '_blank',
+                  rel: 'noopener noreferrer',
+                }, t('限时远程接管')))
+              }
+              if (allowedSet.has('resume')) {
+                controls.push(button(t('恢复执行'), {
+                  kind: 'small',
+                  onclick: (ev) => { void submitDecision(row, 'resume', ev.currentTarget as HTMLButtonElement) },
+                }))
+              }
+              if (allowedSet.has('cancel')) {
+                controls.push(button(t('终止'), {
+                  kind: 'small danger-outline',
+                  onclick: (ev) => { void submitDecision(row, 'cancel', ev.currentTarget as HTMLButtonElement) },
+                }))
+              }
+            } else if (row.kind === 'user_question') {
+              if (allowedSet.has('answer')) {
+                controls.push(button(t('回复'), {
+                  kind: 'small',
+                  onclick: (ev) => { void submitDecision(row, 'answer', ev.currentTarget as HTMLButtonElement) },
+                }))
+              }
+              if (allowedSet.has('deny')) {
+                controls.push(button(t('拒绝'), {
+                  kind: 'small danger-outline',
+                  onclick: (ev) => { void submitDecision(row, 'deny', ev.currentTarget as HTMLButtonElement) },
+                }))
+              }
+              if (allowedSet.has('cancel') && !allowedSet.has('deny')) {
+                controls.push(button(t('终止'), {
+                  kind: 'small danger-outline',
+                  onclick: (ev) => { void submitDecision(row, 'cancel', ev.currentTarget as HTMLButtonElement) },
+                }))
+              }
+            } else {
+              if (allowedSet.has('approve')) {
+                controls.push(button(t('批准'), {
+                  kind: 'small',
+                  onclick: (ev) => { void submitDecision(row, 'approve', ev.currentTarget as HTMLButtonElement) },
+                }))
+              }
+              if (allowedSet.has('deny')) {
+                controls.push(button(t('拒绝'), {
+                  kind: 'small danger-outline',
+                  onclick: (ev) => { void submitDecision(row, 'deny', ev.currentTarget as HTMLButtonElement) },
+                }))
+              }
+              if (allowedSet.has('cancel') && !allowedSet.has('deny')) {
+                controls.push(button(t('终止'), {
+                  kind: 'small danger-outline',
+                  onclick: (ev) => { void submitDecision(row, 'cancel', ev.currentTarget as HTMLButtonElement) },
+                }))
+              }
+            }
+            return controls.length > 0 ? h('div', { class: 'row-actions' }, controls) : '—'
+          },
+        },
+      ],
+      approvals,
       {
-        label: t('关联运行'),
-        cell: (row) => row.runId
-          ? h('a', { class: 'mono run-id-clip', href: `#/runs/${encodeURIComponent(row.runId)}`, 'data-tooltip': row.runId }, row.runId)
-          : '—',
+        emptyState: empty({
+          iconName: 'shield',
+          title: t('暂无审批与接管记录'),
+          text: activeStatus !== 'all' || activeKind !== ''
+            ? t('当前筛选条件下没有匹配的记录')
+            : t('当电脑节点或云端工作区触发高风险操作审批、交互询问或人工接管时，将显示在此处'),
+          action: activeStatus !== 'all' || activeKind !== ''
+            ? button(t('清空筛选'), { kind: 'small', onclick: () => updateFilter('all', '') })
+            : null,
+        }),
       },
-      {
-        label: t('发起 / 过期'),
-        className: 'num',
-        cell: (row) => h('div', {},
-          h('div', {}, timestamp(row.createdAt)),
-          h('div', { class: 'cell-sub' }, timestamp(row.expiresAt))),
-      },
-      {
-        label: t('操作'),
-        className: 'right',
-        cell: (row) => {
-          if (row.status !== 'pending' || row.canDecide !== true) return '—'
-          const allowedSet = new Set(row.allowedActions ?? [])
-          const controls: Array<HTMLElement> = []
-          if (row.kind === 'desktop_takeover') {
-            if (row.canOpenVnc === true && row.vncAvailable === true && row.deviceId !== null) {
-              controls.push(h('a', {
-                class: 'btn small',
-                href: `/v1/computer-nodes/${encodeURIComponent(row.deviceId)}/vnc?approvalId=${encodeURIComponent(row.id)}`,
-                target: '_blank',
-                rel: 'noopener noreferrer',
-              }, t('限时远程接管')))
-            }
-            if (allowedSet.has('resume')) {
-              controls.push(button(t('恢复执行'), {
-                kind: 'small',
-                onclick: (ev) => { void submitDecision(row, 'resume', ev.currentTarget as HTMLButtonElement) },
-              }))
-            }
-            if (allowedSet.has('cancel')) {
-              controls.push(button(t('终止'), {
-                kind: 'small danger-outline',
-                onclick: (ev) => { void submitDecision(row, 'cancel', ev.currentTarget as HTMLButtonElement) },
-              }))
-            }
-          } else if (row.kind === 'user_question') {
-            if (allowedSet.has('answer')) {
-              controls.push(button(t('回复'), {
-                kind: 'small',
-                onclick: (ev) => { void submitDecision(row, 'answer', ev.currentTarget as HTMLButtonElement) },
-              }))
-            }
-            if (allowedSet.has('deny')) {
-              controls.push(button(t('拒绝'), {
-                kind: 'small danger-outline',
-                onclick: (ev) => { void submitDecision(row, 'deny', ev.currentTarget as HTMLButtonElement) },
-              }))
-            }
-            if (allowedSet.has('cancel') && !allowedSet.has('deny')) {
-              controls.push(button(t('终止'), {
-                kind: 'small danger-outline',
-                onclick: (ev) => { void submitDecision(row, 'cancel', ev.currentTarget as HTMLButtonElement) },
-              }))
-            }
-          } else {
-            if (allowedSet.has('approve')) {
-              controls.push(button(t('批准'), {
-                kind: 'small',
-                onclick: (ev) => { void submitDecision(row, 'approve', ev.currentTarget as HTMLButtonElement) },
-              }))
-            }
-            if (allowedSet.has('deny')) {
-              controls.push(button(t('拒绝'), {
-                kind: 'small danger-outline',
-                onclick: (ev) => { void submitDecision(row, 'deny', ev.currentTarget as HTMLButtonElement) },
-              }))
-            }
-            if (allowedSet.has('cancel') && !allowedSet.has('deny')) {
-              controls.push(button(t('终止'), {
-                kind: 'small danger-outline',
-                onclick: (ev) => { void submitDecision(row, 'cancel', ev.currentTarget as HTMLButtonElement) },
-              }))
-            }
+    )
+    if (node instanceof Node) tableHost.replaceChildren(node)
+    return hasPending
+  }
+
+  const initialHasPending = drawApprovalsTable(Array.isArray(resp.approvals) ? resp.approvals : [])
+  if (initialHasPending) {
+    let polling = false
+    const stopPoll = (): void => {
+      clearInterval(timer)
+      ctx.signal?.removeEventListener('abort', stopPoll)
+    }
+    const timer = setInterval(() => {
+      if (polling) return
+      if (ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) {
+        stopPoll()
+        return
+      }
+      if (document.visibilityState === 'hidden' || hasOpenDialog() || isEditableElementFocused() || pendingActions > 0) return
+      polling = true
+      void api<{ approvals: ConsoleApprovalRecord[] }>('GET', `/admin/api/approvals?${params.toString()}`, undefined, reqOpts)
+        .then((nextResp) => {
+          if (ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) {
+            stopPoll()
+            return
           }
-          return controls.length > 0 ? h('div', { class: 'row-actions' }, controls) : '—'
-        },
-      },
-    ],
-    approvals,
-    {
-      emptyState: empty({
-        iconName: 'shield',
-        title: t('暂无审批与接管记录'),
-        text: activeStatus !== 'all' || activeKind !== ''
-          ? t('当前筛选条件下没有匹配的记录')
-          : t('当电脑节点或云端工作区触发高风险操作审批、交互询问或人工接管时，将显示在此处'),
-        action: activeStatus !== 'all' || activeKind !== ''
-          ? button(t('清空筛选'), { kind: 'small', onclick: () => updateFilter('all', '') })
-          : null,
-      }),
-    },
-  )
+          if (hasOpenDialog() || pendingActions > 0) return
+          const stillPending = drawApprovalsTable(Array.isArray(nextResp.approvals) ? nextResp.approvals : [])
+          if (!stillPending) stopPoll()
+        }, () => {
+          // Ignore transient poll error; next tick retries.
+        })
+        .finally(() => {
+          polling = false
+        })
+    }, 10_000)
+    if (ctx.signal) {
+      ctx.signal.addEventListener('abort', stopPoll, { once: true })
+    }
+  }
 
   const roleBanner = isAuditor
     ? readOnlyBanner(t('安全审计员仅可只读查看审批与人工接管记录，不能执行审批决定或打开远程接管会话'))
@@ -460,13 +573,14 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   ctx.render([{ label: t('审批与接管') }], [
     pageHead({
       title: t('审批与接管'),
+      badges: [urgencyBadge],
       actions: [button(t('刷新'), { iconName: 'refresh', onclick: () => { void ctx.refresh() } })],
     }),
     roleBanner,
     panel({
       title: t('审批列表'),
       description: t('仅展示企业服务账号自动化审批、本人作为审批人的请求，以及成员离职后转入的公共待审池；在职员工的个人任务审批由本人在工作台处理'),
-      body: [toolbar, approvalsTable],
+      body: [toolbar, tableHost],
       flush: true,
     }),
   ].filter(Boolean))

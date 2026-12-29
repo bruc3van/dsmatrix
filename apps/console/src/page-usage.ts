@@ -251,7 +251,7 @@ export async function render(ctx: UsagePageContext): Promise<void> {
       : { type: 'tenant', id: '' }
 
   const rangeLinks = RANGES.map(([value, label]) => h('a', { href: here({ range: value }), class: value === range ? 'active' : null, 'aria-current': value === range ? 'true' : null }, label))
-  const clearLink = filtered ? h('a', { class: 'btn ghost small', href: here({ user: '', department: '', model: '', status: '' }) }, icon('x'), t('清除筛选')) : null
+  const clearLink = filtered ? h('a', { class: 'btn ghost', href: here({ user: '', department: '', model: '', status: '' }) }, icon('x'), t('清除筛选')) : null
   const modelOptions: [string, string][] = [
     ['', t('全部模型')],
     ...[...new Set([
@@ -474,7 +474,7 @@ function detailFilterControls(
   const currentUserId = ctx.query.get('user') ?? ''
   const currentUser = currentUserId ? people.get(currentUserId) ?? null : null
   const controls: Child[] = [
-    select(statusOptions, status, value => { go({ status: value }) }, t('状态')),
+    select(statusOptions, status, value => { go({ status: value }) }, t('状态'), 'small'),
   ]
   if (currentUser) {
     controls.push(button(tf('成员：{name}', { name: currentUser.name }), {
@@ -630,7 +630,7 @@ export async function renderMcp(ctx: UsagePageContext): Promise<void> {
       : { type: 'tenant', id: '' }
 
   const rangeLinks = RANGES.map(([value, label]) => h('a', { href: here({ range: value }), class: value === range ? 'active' : null, 'aria-current': value === range ? 'true' : null }, label))
-  const clearLink = filtered ? h('a', { class: 'btn ghost small', href: here({ user: '', department: '', mcp: '', status: '' }) }, icon('x'), t('清除筛选')) : null
+  const clearLink = filtered ? h('a', { class: 'btn ghost', href: here({ user: '', department: '', mcp: '', status: '' }) }, icon('x'), t('清除筛选')) : null
   const mcpOptions: [string, string][] = [
     ['', t('全部 MCP')],
     ...[...new Set([

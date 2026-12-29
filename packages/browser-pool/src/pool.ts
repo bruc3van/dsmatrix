@@ -22,6 +22,11 @@ const DEFAULT_MAX_SESSIONS = 10
 const DEFAULT_SESSION_TTL_MS = 120_000
 const DEFAULT_IDLE_TIMEOUT_MS = 60_000
 const DEFAULT_NAV_TIMEOUT_MS = 30_000
+const CONTEXT_CLOSE_TIMEOUT_MS = 5_000
+const SCREENSHOT_TIMEOUT_MS = 20_000
+const MAX_FULLPAGE_HEIGHT_PX = 16_384
+const BROWSER_RECYCLE_SESSION_THRESHOLD = 200
+const BROWSER_RECYCLE_IDLE_MS = 15 * 60_000
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
 
 export class BrowserPoolServiceError extends Error {
@@ -55,6 +60,7 @@ export interface PoolNavigateInput {
   waitUntil?: 'load' | 'domcontentloaded' | 'networkidle'
   timeoutMs?: number
   egressPolicy?: NetworkEgressPolicy
+  signal?: AbortSignal
 }
 
 export interface PoolNavigateResult {
@@ -64,6 +70,8 @@ export interface PoolNavigateResult {
   textSummary: string
   interactiveElements: BrowserPoolInteractiveElement[]
   blockedEvents: EgressBlockedEvent[]
+  expiresAt: number
+  sessionExpiresAt: number
 }
 
 export interface PoolInteractInput {
@@ -74,6 +82,7 @@ export interface PoolInteractInput {
   key?: string
   deltaY?: number
   timeoutMs?: number
+  signal?: AbortSignal
 }
 
 export interface PoolInteractResult {
@@ -82,11 +91,14 @@ export interface PoolInteractResult {
   title: string
   textSummary: string
   blockedEvents: EgressBlockedEvent[]
+  expiresAt: number
+  sessionExpiresAt: number
 }
 
 export interface PoolScreenshotInput {
   sessionId: string
   fullPage?: boolean
+  signal?: AbortSignal
 }
 
 export interface PoolScreenshotResult {
@@ -98,6 +110,8 @@ export interface PoolScreenshotResult {
   finalUrl: string
   title: string
   blockedEvents: EgressBlockedEvent[]
+  expiresAt: number
+  sessionExpiresAt: number
 }
 
 interface ActivePoolSession {
@@ -112,6 +126,8 @@ interface ActivePoolSession {
 
 export interface BrowserPoolManager {
   readonly maxSessions: number
+  readonly sessionTtlMs: number
+  readonly idleTimeoutMs: number
   activeSessionCount(): number
   navigate(input: PoolNavigateInput): Promise<PoolNavigateResult>
   interact(input: PoolInteractInput): Promise<PoolInteractResult>
@@ -253,7 +269,26 @@ export async function createBrowserPoolManager(options: BrowserPoolOptions = {})
   let browserPromise: Promise<Browser> | null = null
   let closed = false
   let pendingCreates = 0
+  let closingSessions = 0
+  let totalSessionsCreated = 0
+  let lastSessionActivityAt = Date.now()
   const sessions = new Map<string, ActivePoolSession>()
+  const inFlightDestroys = new Set<Promise<void>>()
+  const inFlightBrowserCloses = new Set<Promise<void>>()
+
+  const trackPromise = (set: Set<Promise<void>>, promise: Promise<void>): Promise<void> => {
+    set.add(promise)
+    void promise.finally(() => {
+      set.delete(promise)
+    })
+    return promise
+  }
+
+  const sessionExpiry = (session: ActivePoolSession): { expiresAt: number; sessionExpiresAt: number } => {
+    const sessionExpiresAt = session.createdAt + sessionTtlMs
+    const expiresAt = Math.min(session.lastActiveAt + idleTimeoutMs, sessionExpiresAt)
+    return { expiresAt, sessionExpiresAt }
+  }
 
   const destroySession = async (sessionId: string): Promise<boolean> => {
     const entry = sessions.get(sessionId)
@@ -262,22 +297,42 @@ export async function createBrowserPoolManager(options: BrowserPoolOptions = {})
     entry.closing = true
     sessions.delete(sessionId)
     egressProxy.unregisterSession(sessionId)
-    try {
-      await entry.context.close()
-    } catch (_ctxCloseErr) {
-      // Context may already be closed when browser restarts or session expires.
-    }
+    closingSessions += 1
+    const destroyWork = (async (): Promise<void> => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          entry.context.close(),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, CONTEXT_CLOSE_TIMEOUT_MS)
+            timer.unref()
+          }),
+        ])
+      } catch (_ctxCloseErr) {
+        // Context may already be closed when browser restarts or session expires.
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
+        closingSessions = Math.max(0, closingSessions - 1)
+        lastSessionActivityAt = Date.now()
+      }
+    })()
+    await trackPromise(inFlightDestroys, destroyWork)
     return true
   }
 
   const getBrowser = async (): Promise<Browser> => {
-    if (closed) throw new BrowserPoolServiceError(503, 'browser_pool_closed', 'Browser pool is shut down')
-    if (browserPromise !== null) {
-      const existing = await browserPromise.catch(() => null)
-      if (existing !== null && existing.isConnected()) return existing
-      browserPromise = null
-    }
-    if (browserPromise === null) {
+    while (true) {
+      if (closed) throw new BrowserPoolServiceError(503, 'browser_pool_closed', 'Browser pool is shut down')
+      const current = browserPromise
+      if (current !== null) {
+        const existing = await current.catch(() => null)
+        if (existing !== null && existing.isConnected()) return existing
+        // Guard against concurrent callers clearing a freshly launched browserPromise.
+        if (browserPromise === current) {
+          browserPromise = null
+        }
+        continue
+      }
       const executablePath = resolveChromiumExecutablePath(options.executablePath)
       const launchArgs = [
         `--proxy-server=${egressProxy.proxyUrl}`,
@@ -299,6 +354,10 @@ export async function createBrowserPoolManager(options: BrowserPoolOptions = {})
         proxy: { server: egressProxy.proxyUrl },
         args: launchArgs,
       }).then((browser) => {
+        if (closed) {
+          void trackPromise(inFlightBrowserCloses, browser.close().catch(() => undefined))
+          throw new BrowserPoolServiceError(503, 'browser_pool_closed', 'Browser pool is shut down')
+        }
         browser.once('disconnected', () => {
           if (browserPromise === launchedPromise) {
             browserPromise = null
@@ -315,8 +374,8 @@ export async function createBrowserPoolManager(options: BrowserPoolOptions = {})
         throw err
       })
       browserPromise = launchedPromise
+      return launchedPromise
     }
-    return browserPromise
   }
 
   const reapExpired = async (): Promise<void> => {
@@ -330,6 +389,25 @@ export async function createBrowserPoolManager(options: BrowserPoolOptions = {})
     for (const id of expiredIds) {
       await destroySession(id)
     }
+    if (
+      !closed
+      && browserPromise !== null
+      && sessions.size === 0
+      && pendingCreates === 0
+      && closingSessions === 0
+      && (totalSessionsCreated >= BROWSER_RECYCLE_SESSION_THRESHOLD || now - lastSessionActivityAt >= BROWSER_RECYCLE_IDLE_MS)
+    ) {
+      const stalePromise = browserPromise
+      browserPromise = null
+      totalSessionsCreated = 0
+      const recycleWork = (async (): Promise<void> => {
+        const browser = await stalePromise.catch(() => null)
+        if (browser !== null && browser.isConnected()) {
+          await browser.close().catch(() => undefined)
+        }
+      })()
+      await trackPromise(inFlightBrowserCloses, recycleWork)
+    }
   }
 
   const reaperTimer = setInterval(() => {
@@ -337,13 +415,16 @@ export async function createBrowserPoolManager(options: BrowserPoolOptions = {})
   }, 5_000)
   reaperTimer.unref()
 
-  const createSession = async (egressPolicy?: NetworkEgressPolicy): Promise<ActivePoolSession> => {
+  const createSession = async (egressPolicy?: NetworkEgressPolicy, signal?: AbortSignal): Promise<ActivePoolSession> => {
     if (closed) {
       throw new BrowserPoolServiceError(503, 'browser_pool_closed', 'Browser pool is shut down')
     }
-    if (sessions.size + pendingCreates >= maxSessions) {
+    if (signal?.aborted) {
+      throw new BrowserPoolServiceError(499, 'request_aborted', 'Request aborted before session creation')
+    }
+    if (sessions.size + pendingCreates + closingSessions >= maxSessions) {
       await reapExpired()
-      if (sessions.size + pendingCreates >= maxSessions) {
+      if (sessions.size + pendingCreates + closingSessions >= maxSessions) {
         throw new BrowserPoolServiceError(429, 'browser_pool_capacity_exceeded', 'Browser pool max concurrent sessions reached')
       }
     }
@@ -355,6 +436,9 @@ export async function createBrowserPoolManager(options: BrowserPoolOptions = {})
       const browser = await getBrowser()
       if (closed) {
         throw new BrowserPoolServiceError(503, 'browser_pool_closed', 'Browser pool is shut down')
+      }
+      if (signal?.aborted) {
+        throw new BrowserPoolServiceError(499, 'request_aborted', 'Request aborted during browser launch')
       }
       egressProxy.registerSession(sessionId, proxySecret, egressPolicy)
       context = await browser.newContext({
@@ -388,6 +472,9 @@ export async function createBrowserPoolManager(options: BrowserPoolOptions = {})
       if (closed) {
         throw new BrowserPoolServiceError(503, 'browser_pool_closed', 'Browser pool is shut down')
       }
+      if (signal?.aborted) {
+        throw new BrowserPoolServiceError(499, 'request_aborted', 'Request aborted during session setup')
+      }
       const now = Date.now()
       const session: ActivePoolSession = {
         id: sessionId,
@@ -399,11 +486,13 @@ export async function createBrowserPoolManager(options: BrowserPoolOptions = {})
         opChain: Promise.resolve(),
       }
       sessions.set(sessionId, session)
+      totalSessionsCreated += 1
+      lastSessionActivityAt = now
       return session
     } catch (err) {
       egressProxy.unregisterSession(sessionId)
       if (context !== undefined) {
-        await context.close().catch(() => undefined)
+        await trackPromise(inFlightDestroys, context.close().catch(() => undefined))
       }
       throw err
     } finally {
@@ -433,60 +522,97 @@ export async function createBrowserPoolManager(options: BrowserPoolOptions = {})
 
   return {
     maxSessions,
+    sessionTtlMs,
+    idleTimeoutMs,
     activeSessionCount() {
       return sessions.size
     },
     async navigate(input: PoolNavigateInput): Promise<PoolNavigateResult> {
+      if (input.signal?.aborted) {
+        throw new BrowserPoolServiceError(499, 'request_aborted', 'Request aborted')
+      }
       if (!isAllowedNavigationScheme(input.url)) {
         throw new BrowserPoolServiceError(403, 'browser_egress_blocked', 'Only http:// and https:// URLs are allowed')
       }
       const requestedId = input.sessionId?.trim() ?? ''
       const createdNew = requestedId === ''
       const session = createdNew
-        ? await createSession(input.egressPolicy)
+        ? await createSession(input.egressPolicy, input.signal)
         : requireSession(requestedId)
-      return runSerialized(session, async () => {
-        if (!createdNew && input.egressPolicy !== undefined) {
-          egressProxy.updateSessionPolicy(session.id, input.egressPolicy)
-        }
-        // Clear stale blocked events before this operation.
-        egressProxy.takeBlockedEvents(session.id)
-
-        const timeout = Math.max(1_000, Math.min(60_000, input.timeoutMs ?? DEFAULT_NAV_TIMEOUT_MS))
-        const waitUntil = input.waitUntil ?? 'domcontentloaded'
-        try {
-          const resp = await session.page.goto(input.url, { waitUntil, timeout })
-          session.lastActiveAt = Date.now()
-          const blocked = egressProxy.takeBlockedEvents(session.id)
-          const responseRule = resp?.headers()['x-dsmatrix-egress-rule']
-          if ((resp !== null && resp.status() === 403 && responseRule !== undefined) || (resp === null && blocked.length > 0)) {
-            const primaryReason = blocked[0]?.reason ?? `Blocked by egress policy (${responseRule ?? 'egress_denied'})`
+      const onAbort = (): void => {
+        if (createdNew) void destroySession(session.id)
+      }
+      input.signal?.addEventListener('abort', onAbort, { once: true })
+      try {
+        return await runSerialized(session, async () => {
+          if (input.signal?.aborted) {
             if (createdNew) await destroySession(session.id)
-            throw new BrowserPoolServiceError(403, 'browser_egress_blocked', primaryReason, blocked)
+            throw new BrowserPoolServiceError(499, 'request_aborted', 'Request aborted')
           }
-          const snap = await extractPageSnapshot(session.page)
-          return {
-            browserSessionId: session.id,
-            finalUrl: snap.finalUrl,
-            title: snap.title,
-            textSummary: snap.textSummary,
-            interactiveElements: snap.interactiveElements,
-            blockedEvents: blocked,
+          if (!createdNew && input.egressPolicy !== undefined) {
+            egressProxy.updateSessionPolicy(session.id, input.egressPolicy)
           }
-        } catch (err) {
-          if (err instanceof BrowserPoolServiceError) throw err
-          const blocked = egressProxy.takeBlockedEvents(session.id)
-          if (createdNew) await destroySession(session.id)
-          if (blocked.length > 0) {
-            throw new BrowserPoolServiceError(403, 'browser_egress_blocked', blocked[0]?.reason ?? 'Blocked by egress proxy', blocked)
+          // Clear stale blocked events before this operation.
+          egressProxy.takeBlockedEvents(session.id)
+
+          const timeout = Math.max(1_000, Math.min(60_000, input.timeoutMs ?? DEFAULT_NAV_TIMEOUT_MS))
+          const waitUntil = input.waitUntil ?? 'domcontentloaded'
+          try {
+            const resp = await session.page.goto(input.url, { waitUntil, timeout })
+            if (input.signal?.aborted) {
+              if (createdNew) await destroySession(session.id)
+              throw new BrowserPoolServiceError(499, 'request_aborted', 'Request aborted')
+            }
+            const now = Date.now()
+            session.lastActiveAt = now
+            lastSessionActivityAt = now
+            const blocked = egressProxy.takeBlockedEvents(session.id)
+            const responseRule = resp?.headers()['x-dsmatrix-egress-rule']
+            if ((resp !== null && resp.status() === 403 && responseRule !== undefined) || (resp === null && blocked.length > 0)) {
+              const primaryReason = blocked[0]?.reason ?? `Blocked by egress policy (${responseRule ?? 'egress_denied'})`
+              if (createdNew) await destroySession(session.id)
+              throw new BrowserPoolServiceError(403, 'browser_egress_blocked', primaryReason, blocked)
+            }
+            const snap = await extractPageSnapshot(session.page)
+            if (input.signal?.aborted) {
+              if (createdNew) await destroySession(session.id)
+              throw new BrowserPoolServiceError(499, 'request_aborted', 'Request aborted')
+            }
+            return {
+              browserSessionId: session.id,
+              finalUrl: snap.finalUrl,
+              title: snap.title,
+              textSummary: snap.textSummary,
+              interactiveElements: snap.interactiveElements,
+              blockedEvents: blocked,
+              ...sessionExpiry(session),
+            }
+          } catch (err) {
+            if (err instanceof BrowserPoolServiceError) throw err
+            const blocked = egressProxy.takeBlockedEvents(session.id)
+            if (createdNew) await destroySession(session.id)
+            if (input.signal?.aborted) {
+              throw new BrowserPoolServiceError(499, 'request_aborted', 'Request aborted')
+            }
+            if (blocked.length > 0) {
+              throw new BrowserPoolServiceError(403, 'browser_egress_blocked', blocked[0]?.reason ?? 'Blocked by egress proxy', blocked)
+            }
+            throw new BrowserPoolServiceError(502, 'browser_navigation_failed', err instanceof Error ? err.message : String(err))
           }
-          throw new BrowserPoolServiceError(502, 'browser_navigation_failed', err instanceof Error ? err.message : String(err))
-        }
-      })
+        })
+      } finally {
+        input.signal?.removeEventListener('abort', onAbort)
+      }
     },
     async interact(input: PoolInteractInput): Promise<PoolInteractResult> {
+      if (input.signal?.aborted) {
+        throw new BrowserPoolServiceError(499, 'request_aborted', 'Request aborted')
+      }
       const session = requireSession(input.sessionId)
       return runSerialized(session, async () => {
+        if (input.signal?.aborted) {
+          throw new BrowserPoolServiceError(499, 'request_aborted', 'Request aborted')
+        }
         egressProxy.takeBlockedEvents(session.id)
         const timeout = Math.max(1_000, Math.min(30_000, input.timeoutMs ?? 15_000))
         try {
@@ -530,7 +656,9 @@ export async function createBrowserPoolManager(options: BrowserPoolOptions = {})
               throw new BrowserPoolServiceError(400, 'invalid_action', `Unsupported action: ${String(exhaustive)}`)
             }
           }
-          session.lastActiveAt = Date.now()
+          const now = Date.now()
+          session.lastActiveAt = now
+          lastSessionActivityAt = now
           const blocked = egressProxy.takeBlockedEvents(session.id)
           const snap = await extractPageSnapshot(session.page)
           return {
@@ -539,6 +667,7 @@ export async function createBrowserPoolManager(options: BrowserPoolOptions = {})
             title: snap.title,
             textSummary: snap.textSummary,
             blockedEvents: blocked,
+            ...sessionExpiry(session),
           }
         } catch (err) {
           if (err instanceof BrowserPoolServiceError) throw err
@@ -551,10 +680,38 @@ export async function createBrowserPoolManager(options: BrowserPoolOptions = {})
       })
     },
     async screenshot(input: PoolScreenshotInput): Promise<PoolScreenshotResult> {
+      if (input.signal?.aborted) {
+        throw new BrowserPoolServiceError(499, 'request_aborted', 'Request aborted')
+      }
       const session = requireSession(input.sessionId)
       return runSerialized(session, async () => {
-        const buf = await session.page.screenshot({ type: 'png', fullPage: input.fullPage === true })
-        session.lastActiveAt = Date.now()
+        if (input.signal?.aborted) {
+          throw new BrowserPoolServiceError(499, 'request_aborted', 'Request aborted')
+        }
+        let screenshotOpts: Parameters<Page['screenshot']>[0] = {
+          type: 'png',
+          timeout: SCREENSHOT_TIMEOUT_MS,
+          fullPage: input.fullPage === true,
+        }
+        if (input.fullPage === true) {
+          let docHeight = 0
+          try {
+            docHeight = await session.page.evaluate(() => Math.max(document.documentElement?.scrollHeight ?? 0, document.body?.scrollHeight ?? 0))
+          } catch (_heightErr) {
+            // Fall back to viewport-bounded fullPage behavior if height evaluation fails.
+          }
+          if (docHeight > MAX_FULLPAGE_HEIGHT_PX) {
+            screenshotOpts = {
+              type: 'png',
+              timeout: SCREENSHOT_TIMEOUT_MS,
+              clip: { x: 0, y: 0, width: 1280, height: MAX_FULLPAGE_HEIGHT_PX },
+            }
+          }
+        }
+        const buf = await session.page.screenshot(screenshotOpts)
+        const now = Date.now()
+        session.lastActiveAt = now
+        lastSessionActivityAt = now
         if (buf.byteLength > MAX_SCREENSHOT_BYTES) {
           throw new BrowserPoolServiceError(413, 'screenshot_too_large', `Screenshot exceeded ${String(MAX_SCREENSHOT_BYTES)} bytes`)
         }
@@ -576,6 +733,7 @@ export async function createBrowserPoolManager(options: BrowserPoolOptions = {})
           finalUrl,
           title,
           blockedEvents: blocked,
+          ...sessionExpiry(session),
         }
       })
     },
@@ -589,11 +747,18 @@ export async function createBrowserPoolManager(options: BrowserPoolOptions = {})
         await destroySession(id)
       }
       if (browserPromise !== null) {
-        const browser = await browserPromise.catch(() => null)
+        const currentBrowserPromise = browserPromise
         browserPromise = null
-        if (browser !== null) {
-          await browser.close().catch(() => undefined)
-        }
+        const closeWork = (async (): Promise<void> => {
+          const browser = await currentBrowserPromise.catch(() => null)
+          if (browser !== null) {
+            await browser.close().catch(() => undefined)
+          }
+        })()
+        await trackPromise(inFlightBrowserCloses, closeWork)
+      }
+      while (inFlightDestroys.size > 0 || inFlightBrowserCloses.size > 0) {
+        await Promise.allSettled([...inFlightDestroys, ...inFlightBrowserCloses])
       }
       await egressProxy.close()
     },

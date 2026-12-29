@@ -136,6 +136,27 @@ export function cleanupRunDirectory(runDir: string): void {
   }
 }
 
+export function pruneStaleRunDirectories(
+  runRoot: string,
+  options?: { activeRunIds?: ReadonlySet<string> },
+): number {
+  if (!existsSync(runRoot)) return 0
+  let entries: string[]
+  try {
+    entries = readdirSync(runRoot)
+  } catch (_readDirErr) {
+    // Run root disappeared or is unreadable during startup sweep.
+    return 0
+  }
+  let removed = 0
+  for (const name of entries) {
+    if (options?.activeRunIds?.has(name) === true) continue
+    cleanupRunDirectory(join(runRoot, name))
+    removed += 1
+  }
+  return removed
+}
+
 function writeSignedPluginPolicyFile(
   filePath: string,
   state: DesiredState,

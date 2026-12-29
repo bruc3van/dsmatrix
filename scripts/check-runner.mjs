@@ -7,9 +7,10 @@
 
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { generateKeyPairSync, randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createHmac, generateKeyPairSync, randomBytes } from 'node:crypto'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { describe, test } from 'node:test'
@@ -22,17 +23,22 @@ import {
   createLeaseMonitor,
   executeDeviceLeasedRun,
   executeLeasedRun,
+  pruneSkillBundleCache,
+  pruneStaleRunDirectories,
   readSealedState,
   registerRunnerNode,
   resolveMasterKey,
   resolveRecordedSessionCwd,
+  resolveWebHostSession,
   runRunnerDaemon,
   sealJson,
   startUserControlBridge,
   unsealJson,
   UserSessionClient,
   writeSealedState,
+  writeUserSealedState,
 } from '../packages/runner/src/index.ts'
+import { startAuthenticatedVncBridge, VNC_TICKET_HEADER } from '../packages/runner/src/vnc-bridge.ts'
 import { attachHostSessionRunnerModule } from '../packages/enterprise-host-plugin/src/host-session-runner.ts'
 import { rebaseDesiredStateServerOrigin } from '../packages/runner/src/server-origin-rebase.ts'
 
@@ -1611,6 +1617,375 @@ setInterval(() => {}, 1000)
     } finally {
       stubBridge.closeAllConnections?.()
       await new Promise((ok) => stubBridge.close(ok))
+    }
+  })
+
+  test('CLI run --once auto-registers on first run with DSMATRIX_RUNNER_TOKEN and reuses sealed state on restart', async () => {
+    const work = mkdtempSync(join(tmpdir(), 'dsmatrix-runner-autoreg-'))
+    const registerBodies = []
+    const pollRequests = []
+    const { publicKey: orgPub } = generateKeyPairSync('ed25519')
+    const orgPubB64 = orgPub.export({ type: 'spki', format: 'der' }).toString('base64')
+    const stubServer = createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const chunks = []
+      for await (const ch of req) chunks.push(ch)
+      const body = Buffer.concat(chunks).toString('utf8')
+      if (req.method === 'POST' && url.pathname === API.runnerRegister) {
+        const parsed = JSON.parse(body)
+        registerBodies.push(parsed)
+        res.writeHead(201, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          runnerId: 'runr_auto_01',
+          tenantId: 't_auto',
+          departmentId: null,
+          name: parsed.name,
+          labels: parsed.labels ?? [],
+          maxConcurrency: parsed.maxConcurrency ?? 1,
+          serverUrl: `http://127.0.0.1:${String(stubServer.address().port)}`,
+          organization: { id: 't_auto', name: '迪思矩阵科技有限公司' },
+          keys: [{ keyId: 'k1', publicKey: orgPubB64 }],
+        }))
+        return
+      }
+      if (req.method === 'POST' && url.pathname === API.runnerPoll) {
+        pollRequests.push({
+          runnerId: req.headers['x-dsmatrix-runner-id'],
+          proof: req.headers['x-dsmatrix-runner-proof'],
+        })
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ run: null, pollIntervalMs: 1000 }))
+        return
+      }
+      res.writeHead(404, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: 'not_found' }))
+    })
+    await new Promise((ok) => stubServer.listen(0, '127.0.0.1', ok))
+    const base = `http://127.0.0.1:${String(stubServer.address().port)}`
+    try {
+      const statePath = join(work, 'runner-state.enc.json')
+      const cliPath = resolve(ROOT_DIR, 'packages/runner/src/cli.ts')
+      const masterKey = randomBytes(32).toString('hex')
+      const baseEnv = {
+        ...process.env,
+        DSMATRIX_RUNNER_MASTER_KEY: masterKey,
+        DSMATRIX_SERVER_URL: base,
+        DSMATRIX_RUNNER_TOKEN: 'dsmrt_auto_test_token',
+        DSMATRIX_RUNNER_NAME: 'auto-runner-01',
+        DSMATRIX_RUNNER_LABELS: 'linux,office',
+      }
+      const runCliOnce = (targetStatePath, runEnv = baseEnv) => new Promise((resolveRun, rejectRun) => {
+        const child = spawn(process.execPath, [cliPath, 'run', '--once', '--state', targetStatePath, '--run-root', join(work, 'runs'), '--cache-dir', join(work, 'cache')], {
+          env: runEnv,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        })
+        let stdout = ''
+        let stderr = ''
+        let settled = false
+        const timer = setTimeout(() => {
+          if (settled) return
+          settled = true
+          child.kill('SIGKILL')
+          rejectRun(new Error(`runner CLI timed out after 20s\nstderr=${stderr}\nstdout=${stdout}`))
+        }, 20_000)
+        child.stdout.on('data', (d) => { stdout += String(d) })
+        child.stderr.on('data', (d) => { stderr += String(d) })
+        child.on('error', (err) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          child.kill('SIGKILL')
+          rejectRun(err)
+        })
+        child.on('close', (code) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          resolveRun({ status: code, stdout, stderr })
+        })
+      })
+      const first = await runCliOnce(statePath)
+      assert.equal(first.status, 0, `first auto-register run failed: ${first.stderr}\n${first.stdout}`)
+      assert.equal(registerBodies.length, 1, 'first run without state file must auto-register exactly once')
+      assert.equal(registerBodies[0].token, 'dsmrt_auto_test_token')
+      assert.equal(registerBodies[0].name, 'auto-runner-01')
+      assert.deepEqual(registerBodies[0].labels, ['linux', 'office'])
+      assert.equal(pollRequests.length, 1, 'first run must immediately poll after auto-registration')
+      assert.equal(existsSync(statePath), true, 'auto-registration must write sealed runner state file')
+
+      const second = await runCliOnce(statePath)
+      assert.equal(second.status, 0, `second run failed: ${second.stderr}\n${second.stdout}`)
+      assert.equal(registerBodies.length, 1, 'subsequent run with existing state file must NOT re-register or re-consume token')
+      assert.equal(pollRequests.length, 2, 'subsequent run must reuse sealed credentials to poll')
+      assert.equal(pollRequests[1].runnerId, 'runr_auto_01', 'subsequent poll must send registered runnerId header')
+      assert.ok(typeof pollRequests[1].proof === 'string' && pollRequests[1].proof.length > 20, 'subsequent poll must send Ed25519 signature proof header')
+
+      const noTokenEnv = { ...baseEnv }
+      delete noTokenEnv.DSMATRIX_RUNNER_TOKEN
+      const missingTok = await runCliOnce(join(work, 'missing-token-state.enc.json'), noTokenEnv)
+      assert.notEqual(missingTok.status, 0, 'CLI run without state file and without DSMATRIX_RUNNER_TOKEN must fail')
+      console.log('✓ CLI run --once first-run auto-registration, signed poll reuse, and missing-token failure verified')
+    } finally {
+      stubServer.closeAllConnections?.()
+      await new Promise((ok) => stubServer.close(ok))
+      rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  })
+
+  test('resource lifecycle hardening: stale run sweep, skill cache LRU, vnc-bridge timeout/cap, managed bootstrap override', async () => {
+    const work = mkdtempSync(join(tmpdir(), 'dsmatrix-runner-hardening-'))
+    try {
+      // 1. pruneStaleRunDirectories sweeps crash-orphaned run dirs (including read-only files & symlinks) while preserving active runs.
+      const runRoot = join(work, 'runs')
+      const staleDir1 = join(runRoot, 'run_stale_1')
+      const staleDir2 = join(runRoot, 'run_stale_2')
+      const activeDir = join(runRoot, 'run_active_1')
+      const outsideDir = join(work, 'outside-do-not-delete')
+      const outsideFile = join(outsideDir, 'keep-me.txt')
+      mkdirSync(join(staleDir1, 'nested'), { recursive: true })
+      mkdirSync(staleDir2, { recursive: true })
+      mkdirSync(activeDir, { recursive: true })
+      mkdirSync(outsideDir, { recursive: true })
+      writeFileSync(outsideFile, 'keep-me')
+      const roFile = join(staleDir1, 'nested', 'ro.txt')
+      writeFileSync(roFile, 'readonly')
+      chmodSync(roFile, 0o400)
+      symlinkSync(outsideDir, join(staleDir2, 'escape-link'), process.platform === 'win32' ? 'junction' : 'dir')
+      if (process.platform !== 'win32') {
+        symlinkSync(outsideFile, join(staleDir2, 'escape-file-link'))
+      }
+      writeFileSync(join(activeDir, 'marker.txt'), 'active')
+
+      const swept = pruneStaleRunDirectories(runRoot, { activeRunIds: new Set(['run_active_1']) })
+      assert.equal(swept, 2, 'must sweep 2 stale run directories')
+      assert.equal(existsSync(staleDir1), false)
+      assert.equal(existsSync(staleDir2), false)
+      assert.equal(existsSync(activeDir), true, 'active run directory must be preserved')
+      assert.equal(existsSync(outsideDir), true, 'symlink/junction target dir outside run dir must not be touched')
+      assert.equal(existsSync(outsideFile), true, 'symlink/junction target file outside run dir must not be touched')
+
+      // 2. pruneSkillBundleCache evicts LRU entries past maxFiles while keeping keepDigests and sweeping stale .tmp files.
+      const cacheDir = join(work, 'skill-bundles')
+      mkdirSync(cacheDir, { recursive: true })
+      const now = Date.now()
+      const digests = ['a', 'b', 'c', 'd'].map((ch) => ch.repeat(64))
+      digests.forEach((d, idx) => {
+        const p = join(cacheDir, `${d}.json`)
+        writeFileSync(p, JSON.stringify({ 'SKILL.md': 'x'.repeat(200) }), { mode: 0o400 })
+        const ts = new Date(now - (4 - idx) * 60_000)
+        utimesSync(p, ts, ts)
+      })
+      const staleTmp = join(cacheDir, 'leftover.tmp')
+      writeFileSync(staleTmp, 'partial')
+      const oldDate = new Date(now - 2 * 3_600_000)
+      utimesSync(staleTmp, oldDate, oldDate)
+
+      const pruneRes = pruneSkillBundleCache(cacheDir, {
+        maxFiles: 2,
+        maxBytes: 100_000,
+        keepDigests: new Set([digests[0]]),
+        now,
+      })
+      assert.equal(pruneRes.removedFiles, 3, 'must remove 1 stale tmp + 2 LRU bundles')
+      assert.equal(existsSync(staleTmp), false)
+      assert.equal(existsSync(join(cacheDir, `${digests[0]}.json`)), true, 'keepDigests entry must survive LRU eviction')
+      assert.equal(existsSync(join(cacheDir, `${digests[1]}.json`)), false, 'oldest unprotected entry must be evicted')
+      assert.equal(existsSync(join(cacheDir, `${digests[2]}.json`)), false, 'second oldest unprotected entry must be evicted')
+      assert.equal(existsSync(join(cacheDir, `${digests[3]}.json`)), true, 'newest entry must survive')
+
+      // 3. vnc-bridge enforces handshake timeout and rejects oversized pre-passthrough buffers.
+      const fakeRfbServer = net.createServer((sock) => {
+        // Stall immediately without sending RFB version to exercise bridge handshake timeout.
+        sock.on('error', () => undefined)
+      })
+      await new Promise((ok) => fakeRfbServer.listen(0, '127.0.0.1', ok))
+      const fakeRfbPort = fakeRfbServer.address().port
+      const ticketSecret = 'vnc-bridge-test-secret-0123456789abcdef'
+      const makeTicket = () => {
+        const encoded = Buffer.from(JSON.stringify({
+          v: 1,
+          tenantId: 't_vnc',
+          workspaceId: 'ws_vnc',
+          approvalId: 'apr_1',
+          iat: Date.now(),
+          exp: Date.now() + 60_000,
+        }), 'utf8').toString('base64url')
+        const sig = createHmac('sha256', ticketSecret).update(encoded).digest('base64url')
+        return `${encoded}.${sig}`
+      }
+      const vncBridge = await startAuthenticatedVncBridge({
+        bindHost: '127.0.0.1',
+        port: 0,
+        ticketSecret,
+        expectedTenantId: 't_vnc',
+        expectedWorkspaceId: 'ws_vnc',
+        vncHost: '127.0.0.1',
+        vncPort: fakeRfbPort,
+        handshakeTimeoutMs: 250,
+        getVncPassword: () => 'pass1234',
+      })
+      try {
+        // 3a. Stalled handshake must auto-close shortly after 250ms.
+        const closedOnTimeout = await new Promise((resolveDone) => {
+          const sock = net.connect(vncBridge.port, '127.0.0.1', () => {
+            sock.write([
+              'GET / HTTP/1.1',
+              `Host: 127.0.0.1:${String(vncBridge.port)}`,
+              'Upgrade: websocket',
+              'Connection: Upgrade',
+              `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}`,
+              'Sec-WebSocket-Version: 13',
+              `${VNC_TICKET_HEADER}: ${makeTicket()}`,
+              '',
+              '',
+            ].join('\r\n'))
+          })
+          const guard = setTimeout(() => { sock.destroy(); resolveDone(false) }, 3_000)
+          sock.resume()
+          sock.once('close', () => { clearTimeout(guard); resolveDone(true) })
+          sock.once('error', () => undefined)
+        })
+        assert.equal(closedOnTimeout, true, 'stalled VNC handshake must be terminated by handshake timeout')
+        assert.equal(vncBridge.activeConnectionCount(), 0, 'timed-out VNC connection must be removed from activeConnections')
+
+        // 3b. Oversized client handshake payload (> 64 KiB) must be dropped immediately.
+        const closedOnOversize = await new Promise((resolveDone) => {
+          const sock = net.connect(vncBridge.port, '127.0.0.1', () => {
+            sock.write([
+              'GET / HTTP/1.1',
+              `Host: 127.0.0.1:${String(vncBridge.port)}`,
+              'Upgrade: websocket',
+              'Connection: Upgrade',
+              `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}`,
+              'Sec-WebSocket-Version: 13',
+              `${VNC_TICKET_HEADER}: ${makeTicket()}`,
+              '',
+              '',
+            ].join('\r\n'))
+          })
+          let upgraded = false
+          sock.on('data', (chunk) => {
+            if (!upgraded && chunk.toString('latin1').includes('101 Switching Protocols')) {
+              upgraded = true
+              // Send two 40 KiB binary WebSocket frames (80 KiB > 64 KiB handshake cap).
+              const payload = Buffer.alloc(40 * 1024, 0x41)
+              const hdr = Buffer.alloc(4)
+              hdr[0] = 0x82
+              hdr[1] = 126
+              hdr.writeUInt16BE(payload.byteLength, 2)
+              sock.write(Buffer.concat([hdr, payload, hdr, payload]))
+            }
+          })
+          const guard = setTimeout(() => { sock.destroy(); resolveDone(false) }, 3_000)
+          sock.resume()
+          sock.once('close', () => { clearTimeout(guard); resolveDone(true) })
+          sock.once('error', () => undefined)
+        })
+        assert.equal(closedOnOversize, true, 'oversized pre-passthrough RFB payload must close the VNC bridge socket')
+        assert.equal(vncBridge.activeConnectionCount(), 0)
+      } finally {
+        await vncBridge.close()
+        fakeRfbServer.closeAllConnections?.()
+        await new Promise((ok) => fakeRfbServer.close(ok))
+      }
+
+      // 4. resolveWebHostSession prioritizes fresh managed bootstrapToken over stale/revoked user-state.enc.json.
+      const stateFile = join(work, 'user-state.enc.json')
+      const masterKey = randomBytes(32)
+      const oldPair = generateKeyPairSync('ed25519')
+      writeUserSealedState(stateFile, {
+        serverUrl: 'http://127.0.0.1:1',
+        deviceId: 'dev_revoked_old',
+        deviceKind: 'web_managed',
+        refreshToken: 'ref_revoked',
+        user: { id: 'u_1', name: 'Alice', email: 'alice@example.com' },
+        organization: { id: 't_1', name: '迪思矩阵科技有限公司' },
+        keys: [{ keyId: 'k1', publicKey: oldPair.publicKey.export({ type: 'spki', format: 'der' }).toString('base64') }],
+        privateKeyPem: oldPair.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+        publicKeyPem: oldPair.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+      }, masterKey)
+
+      let bootstrapHits = 0
+      const bootstrapServer = createServer(async (req, res) => {
+        const chunks = []
+        for await (const c of req) chunks.push(c)
+        const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+        if (req.method === 'POST' && url.pathname === API.webWorkspaceBootstrap) {
+          bootstrapHits += 1
+          if (bootstrapHits === 1) {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({
+              deviceId: 'dev_fresh_new',
+              access_token: 'acc_fresh',
+              refresh_token: 'ref_fresh',
+              expires_in: 3600,
+              token_type: 'Bearer',
+              user: { id: 'u_1', name: 'Alice', email: 'alice@example.com' },
+              organization: { id: 't_1', name: '迪思矩阵科技有限公司' },
+              keys: [{ keyId: 'k1', publicKey: oldPair.publicKey.export({ type: 'spki', format: 'der' }).toString('base64') }],
+            }))
+            return
+          }
+          if (bootstrapHits === 2) {
+            res.writeHead(401, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ error: 'invalid_bootstrap_token' }))
+            return
+          }
+          res.writeHead(500, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: 'internal_error' }))
+          return
+        }
+        res.writeHead(404)
+        res.end()
+      })
+      await new Promise((ok) => bootstrapServer.listen(0, '127.0.0.1', ok))
+      const bootstrapBase = `http://127.0.0.1:${String(bootstrapServer.address().port)}`
+      try {
+        const session = await resolveWebHostSession({
+          webManaged: true,
+          userStateFile: stateFile,
+          masterKey,
+          workspaceId: 'ws_rebootstrap',
+          bootstrapToken: 'fresh-bootstrap-token-123',
+          serverUrl: bootstrapBase,
+        })
+        assert.equal(bootstrapHits, 1, 'managed startup with bootstrapToken must re-bootstrap over existing revoked state')
+        assert.equal(session.currentState().deviceId, 'dev_fresh_new')
+
+        // Simulate in-place container restart with the already-consumed static env bootstrap token:
+        // must fall back to persisted sealed state instead of crash-looping.
+        const restartedSession = await resolveWebHostSession({
+          webManaged: true,
+          userStateFile: stateFile,
+          masterKey,
+          workspaceId: 'ws_rebootstrap',
+          bootstrapToken: 'fresh-bootstrap-token-123',
+          serverUrl: bootstrapBase,
+        })
+        assert.equal(bootstrapHits, 2)
+        assert.equal(restartedSession.currentState().deviceId, 'dev_fresh_new', 'consumed bootstrap token must fall back to persisted state')
+
+        // Non-token-consumption server errors (5xx) must still surface rather than silently falling back.
+        await assert.rejects(
+          resolveWebHostSession({
+            webManaged: true,
+            userStateFile: stateFile,
+            masterKey,
+            workspaceId: 'ws_rebootstrap',
+            bootstrapToken: 'fresh-bootstrap-token-123',
+            serverUrl: bootstrapBase,
+          }),
+          /500/,
+        )
+        assert.equal(bootstrapHits, 3)
+      } finally {
+        bootstrapServer.closeAllConnections?.()
+        await new Promise((ok) => bootstrapServer.close(ok))
+      }
+
+      console.log('✓ runner resource lifecycle hardening verified (stale run sweep, LRU skill cache, VNC bridge timeout/cap, bootstrap override)')
+    } finally {
+      rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
   })
 })

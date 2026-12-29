@@ -109,7 +109,7 @@ export function buildOrgTree(
     if (cached !== undefined) return cached
     if (stack.has(deptId)) return 0
     stack.add(deptId)
-    let sum = (directUsersByDept.get(deptId) ?? []).length
+    let sum = (directUsersByDept.get(deptId) ?? []).filter(user => user.account_kind !== 'service').length
     for (const child of childrenByParent.get(deptId) ?? []) {
       sum += totalUserCount(child.id, stack)
     }
@@ -119,7 +119,7 @@ export function buildOrgTree(
   }
 
   const effectiveReach = (targets: readonly TargetRef[] = []): number => {
-    const activeUsers = filteredUsers.filter(user => user.status === 'active')
+    const activeUsers = filteredUsers.filter(user => user.status === 'active' && user.account_kind !== 'service')
     if (targets.some(item => item.type === 'tenant')) return activeUsers.length
     const deptScope = new Set<string>()
     const userScope = new Set<string>()
@@ -508,6 +508,8 @@ export function orgTreePicker({
 
     const rootDepts = (tree.childrenByParent.get('') ?? []).filter(dep => !filter || filter.visibleDepts.has(dep.id))
     const unassignedVisible = allowUser ? tree.unassignedUsers.filter(user => !filter || filter.visibleUsers.has(user.id)) : []
+    const humanTotalCount = tree.allUsers.filter(u => u.account_kind !== 'service').length
+    const unassignedHumanCount = unassignedVisible.filter(u => u.account_kind !== 'service').length
     const rootHasChildren = rootDepts.length > 0 || unassignedVisible.length > 0
     const rootExpanded = activeExpanded.has(ROOT_KEY)
 
@@ -528,13 +530,13 @@ export function orgTreePicker({
         icon('building'),
         h('span', { class: 'org-picker-label' }, t('全员')),
         h('span', { class: 'org-picker-sub' }, displayOrg),
-        hasUsers && h('span', { class: 'org-picker-count' }, tf('{n} 人', { n: tree.allUsers.length }))))
+        hasUsers && h('span', { class: 'org-picker-count' }, tf('{n} 人', { n: humanTotalCount }))))
       }
     } else if (q === '' || rootHasChildren) {
       rows.push(h('div', { class: 'org-picker-header' },
         icon('building'),
         h('span', { class: 'org-picker-header-title' }, displayOrg),
-        hasUsers && h('span', { class: 'org-picker-count' }, tf('{n} 人', { n: tree.allUsers.length }))))
+        hasUsers && h('span', { class: 'org-picker-count' }, tf('{n} 人', { n: humanTotalCount }))))
     }
 
     if (!allowTenant || rootExpanded) {
@@ -563,7 +565,7 @@ export function orgTreePicker({
         makeToggle(UNASSIGNED_KEY, true, isExpanded),
         icon('people'),
         h('span', { class: 'org-picker-label muted' }, t('未分配部门')),
-        h('span', { class: 'org-picker-count' }, tf('{n} 人', { n: unassignedVisible.length }))))
+        h('span', { class: 'org-picker-count' }, tf('{n} 人', { n: unassignedHumanCount }))))
 
         if (isExpanded) {
           const selectedUnassigned = unassignedVisible.filter(u => isSelected('user', u.id))

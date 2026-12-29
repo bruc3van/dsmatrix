@@ -440,6 +440,7 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
       stoppedAt?: number | null
       expectedStatus?: WebWorkspaceStatus
       requireNoPendingEscalation?: boolean
+      requireUnlocked?: boolean
     },
     now = Date.now(),
   ): Promise<WebWorkspaceRow | undefined> {
@@ -474,6 +475,9 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
     }
     if (patch.requireNoPendingEscalation === true) {
       whereExtra += ' AND pending_workspace_kind IS NULL'
+    }
+    if (patch.requireUnlocked === true) {
+      whereExtra += ' AND kind_locked_by_admin = 0'
     }
     const updated = await db.run(
       `UPDATE web_workspaces
@@ -541,7 +545,7 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
     )
   }
 
-  async function listWorkspaces(options: { status?: WebWorkspaceStatus; limit?: number; offset?: number } = {}): Promise<WebWorkspaceRecord[]> {
+  async function listWorkspaces(options: { status?: WebWorkspaceStatus; userId?: string; limit?: number; offset?: number } = {}): Promise<WebWorkspaceRecord[]> {
     const limit = Math.max(1, Math.min(500, options.limit ?? 100))
     const offset = Math.max(0, options.offset ?? 0)
     const params: Param[] = [tenantId]
@@ -549,6 +553,10 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
     if (options.status !== undefined) {
       params.push(options.status)
       where += ` AND w.status = $${String(params.length)}`
+    }
+    if (options.userId !== undefined && options.userId !== '') {
+      params.push(options.userId)
+      where += ` AND w.user_id = $${String(params.length)}`
     }
     params.push(limit, offset)
     const rows = await db.all<WebWorkspaceRow & { user_name: string | null; user_email: string | null }>(
@@ -653,6 +661,24 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
     )
   }
 
+  async function claimStalePendingEscalation(
+    id: string,
+    staleBeforeMs: number,
+    now = Date.now(),
+  ): Promise<WebWorkspaceRow | undefined> {
+    const updated = await db.run(
+      `UPDATE web_workspaces
+       SET pending_workspace_kind = NULL, updated_at = $1
+       WHERE tenant_id = $2
+         AND id = $3
+         AND pending_workspace_kind IS NOT NULL
+         AND updated_at <= $4`,
+      [now, tenantId, id, staleBeforeMs],
+    )
+    if (updated !== 1) return undefined
+    return getWorkspace(id)
+  }
+
   async function listIdleRunningWorkspaces(idleBeforeMs: number, now = Date.now()): Promise<WebWorkspaceRow[]> {
     return db.all<WebWorkspaceRow>(
       `SELECT w.* FROM web_workspaces w
@@ -675,8 +701,36 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
              AND a.expires_at > $3
          )
        ORDER BY COALESCE(w.last_active_at, w.updated_at) ASC
-       LIMIT 50`,
+       LIMIT 500`,
       [tenantId, idleBeforeMs, now],
+    )
+  }
+
+  async function listAllWorkspacesForReconcile(): Promise<Array<WebWorkspaceRow & { user_status: string | null }>> {
+    return db.all<WebWorkspaceRow & { user_status: string | null }>(
+      `SELECT w.*, u.status AS user_status
+       FROM web_workspaces w
+       LEFT JOIN users u ON u.tenant_id = w.tenant_id AND u.id = w.user_id
+       WHERE w.tenant_id = $1
+       ORDER BY w.updated_at ASC`,
+      [tenantId],
+    )
+  }
+
+  async function listOffboardedWorkspacesForPurge(cutoffMs: number): Promise<WebWorkspaceRow[]> {
+    return db.all<WebWorkspaceRow>(
+      `SELECT w.*
+       FROM web_workspaces w
+       LEFT JOIN users u ON u.tenant_id = w.tenant_id AND u.id = w.user_id
+       WHERE w.tenant_id = $1
+         AND (u.id IS NULL OR u.status <> 'active')
+         AND COALESCE(w.stopped_at, 0) <= $2
+         AND w.updated_at <= $2
+         AND (u.id IS NULL OR u.updated_at <= $2)
+         AND w.status NOT IN ('running', 'starting')
+       ORDER BY COALESCE(w.stopped_at, w.updated_at) ASC
+       LIMIT 200`,
+      [tenantId, cutoffMs],
     )
   }
 
@@ -726,7 +780,10 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
     listRunningVirtualDesktopsForDemotion,
     isWorkspaceStillIdle,
     listStalePendingEscalations,
+    claimStalePendingEscalation,
     listIdleRunningWorkspaces,
+    listAllWorkspacesForReconcile,
+    listOffboardedWorkspacesForPurge,
     listSleepingWorkspacesDueForSchedule,
   }
 }

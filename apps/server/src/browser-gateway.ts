@@ -9,7 +9,12 @@ import type { SecurityStore } from './security-store.ts'
 import type { Store, User } from './store.ts'
 
 const MAX_SCREENSHOT_BYTES = 4 * 1024 * 1024
-const SESSION_BINDING_TTL_MS = 120_000
+const DEFAULT_IDLE_TIMEOUT_MS = 60_000
+const DEFAULT_SESSION_TTL_MS = 120_000
+const MAX_NAVIGATE_TIMEOUT_MS = 55_000
+const POOL_CLIENT_TIMEOUT_MS = 70_000
+const PRUNE_INTERVAL_MS = 15_000
+const MAX_REVOCATION_GENERATIONS = 4096
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
 const VALID_ACTIONS = new Set<BrowserPoolInteractAction>([
   'click',
@@ -73,6 +78,7 @@ interface SessionOwnership {
   readonly deviceId: string | null
   readonly runnerId: string | null
   readonly runId: string | null
+  readonly createdAt: number
   expiresAt: number
 }
 
@@ -89,14 +95,30 @@ export function createBrowserGateway(deps: BrowserGatewayDeps) {
   const poolCfg = config.browserPool
   const client: BrowserPoolClient | undefined = deps.client ?? (
     poolCfg !== undefined
-      ? createBrowserPoolClient({ baseUrl: poolCfg.url, token: poolCfg.token, timeoutMs: 40_000 })
+      ? createBrowserPoolClient({ baseUrl: poolCfg.url, token: poolCfg.token, timeoutMs: POOL_CLIENT_TIMEOUT_MS })
       : undefined
   )
   const maxSessions = poolCfg?.maxSessions ?? 10
   const maxPerUser = poolCfg?.maxPerUser ?? 2
+  const idleTimeoutMs = poolCfg?.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS
+  const sessionTtlMs = poolCfg?.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS
   const bindings = new Map<string, SessionOwnership>()
   let pendingGlobal = 0
   const pendingByOwner = new Map<string, number>()
+  let shuttingDown = false
+  const inFlightCreates = new Set<Promise<void>>()
+  let revocationEpoch = 0
+  const revocationGenerations = new Map<string, number>()
+
+  const bumpRevocation = (key: string): void => {
+    revocationEpoch += 1
+    revocationGenerations.delete(key)
+    revocationGenerations.set(key, revocationEpoch)
+    if (revocationGenerations.size > MAX_REVOCATION_GENERATIONS) {
+      const oldestKey = revocationGenerations.keys().next().value
+      if (oldestKey !== undefined) revocationGenerations.delete(oldestKey)
+    }
+  }
 
   const pruneExpired = (now = Date.now()): void => {
     for (const [sid, entry] of bindings.entries()) {
@@ -104,7 +126,39 @@ export function createBrowserGateway(deps: BrowserGatewayDeps) {
     }
   }
 
+  const pruneTimer = setInterval(() => {
+    pruneExpired()
+  }, PRUNE_INTERVAL_MS)
+  pruneTimer.unref()
+
+  const computeEffectiveExpiry = (createdAt: number, now: number, poolExpiresAt?: number, poolSessionExpiresAt?: number): number => {
+    const hardCap = poolSessionExpiresAt !== undefined && Number.isFinite(poolSessionExpiresAt)
+      ? Math.min(createdAt + sessionTtlMs, poolSessionExpiresAt)
+      : createdAt + sessionTtlMs
+    const localIdle = now + idleTimeoutMs
+    const candidate = poolExpiresAt !== undefined && Number.isFinite(poolExpiresAt)
+      ? Math.min(localIdle, poolExpiresAt)
+      : localIdle
+    return Math.min(candidate, hardCap)
+  }
+
+  const closeMatchingBindings = async (predicate: (entry: SessionOwnership) => boolean): Promise<number> => {
+    const matchedIds: string[] = []
+    for (const [sid, entry] of bindings.entries()) {
+      if (predicate(entry)) matchedIds.push(sid)
+    }
+    if (matchedIds.length === 0) return 0
+    for (const sid of matchedIds) bindings.delete(sid)
+    if (client !== undefined) {
+      await Promise.allSettled(matchedIds.map((sid) => client.closeSession(sid)))
+    }
+    return matchedIds.length
+  }
+
   const assertConfigured = (): BrowserPoolClient => {
+    if (shuttingDown) {
+      throw new HttpError(503, 'server_shutting_down', 'Managed browser gateway is shutting down')
+    }
     if (client === undefined) {
       throw new HttpError(503, 'browser_pool_not_configured', 'Managed browser pool is not configured on this server')
     }
@@ -135,10 +189,10 @@ export function createBrowserGateway(deps: BrowserGatewayDeps) {
     return entry
   }
 
-  const refreshSessionTtl = (sessionId: string): void => {
+  const refreshSessionTtl = (sessionId: string, poolExpiresAt?: number, poolSessionExpiresAt?: number): void => {
     const entry = bindings.get(sessionId)
     if (entry !== undefined) {
-      entry.expiresAt = Date.now() + SESSION_BINDING_TTL_MS
+      entry.expiresAt = computeEffectiveExpiry(entry.createdAt, Date.now(), poolExpiresAt, poolSessionExpiresAt)
     }
   }
 
@@ -263,10 +317,20 @@ export function createBrowserGateway(deps: BrowserGatewayDeps) {
         ? body['browserSessionId'].trim()
         : undefined
       let releaseReservation: (() => void) | undefined
+      let revocationSnapshot: ReadonlyArray<readonly [string, number]> | undefined
       if (requestedSessionId !== undefined) {
         assertSessionOwnership(requestedSessionId, caller)
       } else {
         releaseReservation = reserveQuotaSlot(caller)
+        const revKeys: string[] = [`user:${caller.person.id}`]
+        if (caller.deviceId !== null) revKeys.push(`device:${caller.deviceId}`)
+        if (caller.runId !== null) revKeys.push(`run:${caller.runId}`)
+        revocationSnapshot = revKeys.map((k) => [k, revocationGenerations.get(k) ?? 0] as const)
+      }
+      const isCreateRevokedOrShuttingDown = (): boolean => {
+        if (shuttingDown) return true
+        if (revocationSnapshot === undefined) return false
+        return revocationSnapshot.some(([k, prevGen]) => (revocationGenerations.get(k) ?? 0) !== prevGen)
       }
 
       try {
@@ -298,35 +362,70 @@ export function createBrowserGateway(deps: BrowserGatewayDeps) {
           ? waitUntilRaw
           : undefined
         const timeoutMs = typeof body['timeoutMs'] === 'number' && Number.isFinite(body['timeoutMs'])
-          ? body['timeoutMs']
+          ? Math.max(1_000, Math.min(MAX_NAVIGATE_TIMEOUT_MS, Math.floor(body['timeoutMs'])))
           : undefined
 
         let result: Awaited<ReturnType<BrowserPoolClient['navigate']>>
-        try {
-          result = await poolClient.navigate({
-            ...(requestedSessionId !== undefined ? { browserSessionId: requestedSessionId } : {}),
-            url: targetUrl,
-            ...(waitUntil !== undefined ? { waitUntil } : {}),
-            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-            ...(egressPolicy !== undefined ? { egressPolicy } : {}),
-          })
-        } catch (err) {
-          await handlePoolError(caller, err, requestedSessionId)
-          throw err
-        }
-
         if (requestedSessionId === undefined) {
-          bindings.set(result.browserSessionId, {
-            tenantId: store.tenantId,
-            ownerKey: caller.ownerKey,
-            userId: caller.person.id,
-            deviceId: caller.deviceId,
-            runnerId: caller.runnerId,
-            runId: caller.runId,
-            expiresAt: Date.now() + SESSION_BINDING_TTL_MS,
-          })
+          if (isCreateRevokedOrShuttingDown()) {
+            throw new HttpError(
+              shuttingDown ? 503 : 403,
+              shuttingDown ? 'server_shutting_down' : 'browser_session_revoked',
+              shuttingDown ? 'Managed browser gateway is shutting down' : 'Caller session was revoked while opening browser session',
+            )
+          }
+          let settleTracked!: () => void
+          const tracked = new Promise<void>((resolve) => { settleTracked = resolve })
+          inFlightCreates.add(tracked)
+          try {
+            try {
+              result = await poolClient.navigate({
+                url: targetUrl,
+                ...(waitUntil !== undefined ? { waitUntil } : {}),
+                ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+                ...(egressPolicy !== undefined ? { egressPolicy } : {}),
+              })
+            } catch (err) {
+              await handlePoolError(caller, err, undefined)
+              throw err
+            }
+            if (isCreateRevokedOrShuttingDown()) {
+              await poolClient.closeSession(result.browserSessionId).catch(() => undefined)
+              throw new HttpError(
+                shuttingDown ? 503 : 403,
+                shuttingDown ? 'server_shutting_down' : 'browser_session_revoked',
+                shuttingDown ? 'Managed browser gateway is shutting down' : 'Caller session was revoked while opening browser session',
+              )
+            }
+            const now = Date.now()
+            bindings.set(result.browserSessionId, {
+              tenantId: store.tenantId,
+              ownerKey: caller.ownerKey,
+              userId: caller.person.id,
+              deviceId: caller.deviceId,
+              runnerId: caller.runnerId,
+              runId: caller.runId,
+              createdAt: now,
+              expiresAt: computeEffectiveExpiry(now, now, result.expiresAt, result.sessionExpiresAt),
+            })
+          } finally {
+            inFlightCreates.delete(tracked)
+            settleTracked()
+          }
         } else {
-          refreshSessionTtl(result.browserSessionId)
+          try {
+            result = await poolClient.navigate({
+              browserSessionId: requestedSessionId,
+              url: targetUrl,
+              ...(waitUntil !== undefined ? { waitUntil } : {}),
+              ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+              ...(egressPolicy !== undefined ? { egressPolicy } : {}),
+            })
+          } catch (err) {
+            await handlePoolError(caller, err, requestedSessionId)
+            throw err
+          }
+          refreshSessionTtl(result.browserSessionId, result.expiresAt, result.sessionExpiresAt)
         }
         await auditBlockedEvents(caller, result.blockedEvents)
 
@@ -450,7 +549,7 @@ export function createBrowserGateway(deps: BrowserGatewayDeps) {
         await handlePoolError(caller, err, sessionId)
         throw err
       }
-      refreshSessionTtl(sessionId)
+      refreshSessionTtl(sessionId, result.expiresAt, result.sessionExpiresAt)
       await auditBlockedEvents(caller, result.blockedEvents)
 
       let finalUrl = result.finalUrl
@@ -491,7 +590,7 @@ export function createBrowserGateway(deps: BrowserGatewayDeps) {
         await handlePoolError(caller, err, sessionId)
         throw err
       }
-      refreshSessionTtl(sessionId)
+      refreshSessionTtl(sessionId, result.expiresAt, result.sessionExpiresAt)
       await auditBlockedEvents(caller, result.blockedEvents)
 
       const pngBuf = Buffer.from(result.pngBase64, 'base64')
@@ -537,6 +636,28 @@ export function createBrowserGateway(deps: BrowserGatewayDeps) {
         await handlePoolError(caller, err, sessionId)
         throw err
       }
+    },
+    closeByUser(userId: string): Promise<number> {
+      bumpRevocation(`user:${userId}`)
+      return closeMatchingBindings((entry) => entry.userId === userId)
+    },
+    closeByDevice(deviceId: string): Promise<number> {
+      bumpRevocation(`device:${deviceId}`)
+      return closeMatchingBindings((entry) => entry.deviceId === deviceId)
+    },
+    closeByRun(runId: string): Promise<number> {
+      bumpRevocation(`run:${runId}`)
+      return closeMatchingBindings((entry) => entry.runId === runId)
+    },
+    async shutdown(): Promise<void> {
+      shuttingDown = true
+      clearInterval(pruneTimer)
+      await closeMatchingBindings(() => true)
+      while (inFlightCreates.size > 0) {
+        await Promise.allSettled([...inFlightCreates])
+      }
+      await closeMatchingBindings(() => true)
+      bindings.clear()
     },
   }
 }

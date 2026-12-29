@@ -451,13 +451,50 @@ describe('console full-route browser smoke (24 page modules)', () => {
         await page.getByText('客户端品牌白标', { exact: true }).waitFor()
       })
 
-      // 19-22. Phase 1 automation views
+      // 19-22. Phase 1 automation views + IA group verification
+      const navSnapshot = await page.evaluate(() => {
+        const groups = [...document.querySelectorAll('aside.sidebar nav.nav .nav-group')].map((groupEl) => ({
+          label: (groupEl.querySelector('.nav-group-label')?.textContent ?? '').trim(),
+          hrefs: [...groupEl.querySelectorAll('a[href]')].map((a) => a.getAttribute('href') ?? ''),
+        }))
+        return { groups }
+      })
+      const orgGroup = navSnapshot.groups.find((g) => g.label === '组织与终端')
+      const autoGroup = navSnapshot.groups.find((g) => g.label === '自动执行')
+      assert.ok(orgGroup?.hrefs.includes('#/workspaces'), 'Cloud workspaces must live under 组织与终端 group')
+      assert.equal(autoGroup?.hrefs[0], '#/schedules', '自动执行 group must lead with 定时任务')
+      assert.equal(autoGroup?.hrefs.includes('#/workspaces'), false, 'Cloud workspaces must no longer live under 自动执行')
+
       await navigateAndVerify('#/service-accounts', '服务账号', async () => {
         await page.getByText('自动化巡检账号', { exact: true }).waitFor()
+        // Open 360° service account detail drawer and verify capability snapshot + audit link.
+        await page.locator('tbody tr', { hasText: '自动化巡检账号' }).getByRole('button', { name: '详情', exact: true }).click()
+        const svcDrawer = page.locator('dialog[open]')
+        await svcDrawer.waitFor()
+        await svcDrawer.getByText('生效场景包与能力快照', { exact: true }).waitFor()
+        await svcDrawer.getByText('可用执行节点', { exact: true }).waitFor()
+        await page.keyboard.press('Escape')
+        await svcDrawer.waitFor({ state: 'detached' })
       })
       await navigateAndVerify('#/runners', '执行节点', async () => {
         await page.getByText('runner-demo-01', { exact: true }).waitFor()
         await page.getByText('研发节点注册令牌', { exact: true }).waitFor()
+        await page.getByText('在线执行节点', { exact: true }).waitFor()
+        // Create a runner token via UI and verify install-guide modal opens and switches deploy modes.
+        await page.getByRole('button', { name: '签发注册令牌', exact: true }).click()
+        const createDlg = page.getByRole('dialog', { name: '签发节点注册令牌' })
+        await createDlg.waitFor()
+        await createDlg.getByPlaceholder('例如：研发 Linux 节点令牌').fill('UI 联调节点令牌')
+        await createDlg.getByPlaceholder('例如：linux, office').fill('linux')
+        await createDlg.getByRole('button', { name: '创建令牌', exact: true }).click()
+        const guideDlg = page.getByRole('dialog', { name: '接入执行节点' })
+        await guideDlg.waitFor()
+        await guideDlg.getByRole('button', { name: '独立 Docker', exact: true }).click()
+        await guideDlg.getByText('一键注册并启动（独立 Docker）', { exact: true }).waitFor()
+        await guideDlg.getByRole('button', { name: 'Linux 主机', exact: true }).click()
+        await guideDlg.getByText('第 1 步：注册执行节点', { exact: true }).waitFor()
+        await guideDlg.getByRole('button', { name: '稍后接入', exact: true }).click()
+        await guideDlg.waitFor({ state: 'detached' })
       })
       await navigateAndVerify('#/schedules', '定时任务', async () => {
         await page.getByText('每日研发巡检', { exact: true }).waitFor()
@@ -471,6 +508,13 @@ describe('console full-route browser smoke (24 page modules)', () => {
         const pendingText = await pendingRow.innerText()
         assert.ok(pendingText.includes('李明'), 'personal_synced schedule must display human owner name')
         assert.ok(pendingText.includes('待端侧停用'), 'admin_disable_requested must display 待端侧停用 badge')
+        // Verify source filter pills isolate enterprise vs personal_synced schedules.
+        await page.locator('.filter-pills').getByRole('button', { name: /^企业定时任务/u }).click()
+        await page.locator('tbody tr', { hasText: '个人待停用日程' }).waitFor({ state: 'detached' })
+        await page.locator('tbody tr', { hasText: '每日研发巡检' }).waitFor()
+        assert.equal(await page.locator('tbody tr', { hasText: '个人待停用日程' }).count(), 0, 'enterprise filter must hide personal_synced schedules')
+        await page.locator('.filter-pills').getByRole('button', { name: /^全部/u }).click()
+        await page.locator('tbody tr', { hasText: '个人待停用日程' }).waitFor()
         const schedApi = await apiJson(base, adminCookie, 'GET', '/admin/api/schedules')
         assert.equal(schedApi.status, 200)
         const syncedItem = schedApi.json.find((j) => j.id === 'sch-pers-active')
@@ -479,9 +523,24 @@ describe('console full-route browser smoke (24 page modules)', () => {
       })
       await navigateAndVerify('#/runs', '运行记录', async () => {
         await page.getByText(seededRunId, { exact: true }).waitFor()
+        const deniedBtn = page.getByRole('button', { name: '仅看策略拦截', exact: true })
+        await deniedBtn.click()
+        await page.waitForFunction(() => location.hash.includes('denied=1'))
+        await page.getByRole('button', { name: '仅看策略拦截', exact: true }).click()
+        await page.getByText(seededRunId, { exact: true }).waitFor()
       })
       await navigateAndVerify(`#/runs/${seededRunId}`, seededRunId, async () => {
         await page.getByText('运行摘要', { exact: true }).waitFor()
+        await page.getByRole('button', { name: '时间线', exact: true }).waitFor()
+        await page.getByRole('link', { name: '查看审计日志', exact: true }).waitFor()
+      })
+      await navigateAndVerify(`#/audit?q=${encodeURIComponent(seededRunId)}`, '审计日志', async () => {
+        const auditSearch = page.getByRole('searchbox', { name: '按关键词、对象或详情搜索', exact: true })
+        const searchVal = await auditSearch.inputValue()
+        assert.equal(searchVal, seededRunId, '#/audit?q= must initialize search box from query parameter')
+        await page.locator('main').getByText('正在读取…').waitFor({ state: 'detached' })
+        const auditResultText = await page.locator('main .result').innerText()
+        assert.match(auditResultText, /\d+\s*条/u, '#/audit?q= must finish loading filtered results')
       })
       await navigateAndVerify(`#/runs/${humanRunId}`, humanRunId, async () => {
         const detailText = await page.locator('main').innerText()

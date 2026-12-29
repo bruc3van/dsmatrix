@@ -545,6 +545,132 @@ describe('upstream Cordis seams contract probe', () => {
           assert.equal(proxyEnv.providers[0].authenticate({ headers: { cookie: preAllPair } }), undefined, 'revokedAllBefore must reject cookie minted before global revocation')
           await proxyEnv.authCtx.dispose()
 
+          // Short-lived proxy ticket expiry must NOT dispose or blacklist the admitted sessionId;
+          // natural session cookie expiry must dispose the Peer without blacklisting sessionId for renewed tickets.
+          const ttlEnv = makeAuthCtx()
+          hostPlugin.apply(ttlEnv.authCtx, {
+            auth: {
+              enabled: true,
+              mode: 'proxy-ticket',
+              ticketSecret,
+              expectedTenantId: 'org-1',
+              expectedUserId: 'u-1',
+              expectedWorkspaceId: 'ws-1',
+              cookieMaxAgeSeconds: 3600,
+              logoutCloseTimeoutMs: 50,
+            },
+          })
+          const shortTicket = signTicket({
+            v: 1,
+            tenantId: 'org-1',
+            userId: 'u-1',
+            workspaceId: 'ws-1',
+            sessionId: 'sess-short-ticket',
+            iat: Date.now() - 10,
+            exp: Date.now() + 180,
+          })
+          const ttlCookies = []
+          const ttlRes = makeFakeRes(ttlCookies)
+          await ttlEnv.reqHandlers[0](
+            { url: '/', method: 'GET', headers: { 'x-dsmatrix-ticket': shortTicket } },
+            ttlRes,
+            async () => { ttlRes.writeHead(200).end() },
+          )
+          const ttlPeer1 = ttlEnv.providers[0].authenticate({ headers: { 'x-dsmatrix-ticket': shortTicket } })
+          assert.ok(ttlPeer1 !== undefined, 'short-lived proxy ticket must admit session')
+          const ttlCookiePair = ttlCookies[0].split(';')[0]
+          await new Promise((r) => setTimeout(r, 230))
+          assert.equal(ttlPeer1.disposed, false, 'short-lived proxy ticket TTL expiry must NOT dispose the active session Peer')
+          assert.equal(
+            ttlEnv.providers[0].authenticate({ headers: { 'x-dsmatrix-ticket': shortTicket } }),
+            undefined,
+            'expired proxy ticket must be rejected after TTL elapses',
+          )
+          const ttlPeerAfterCookie = ttlEnv.providers[0].authenticate({ headers: { cookie: ttlCookiePair } })
+          assert.equal(ttlPeerAfterCookie, ttlPeer1, 'session cookie must keep reusing the same live Peer after first-hop ticket TTL elapses')
+          const renewedTicket = signTicket({
+            v: 1,
+            tenantId: 'org-1',
+            userId: 'u-1',
+            workspaceId: 'ws-1',
+            sessionId: 'sess-short-ticket',
+            iat: Date.now(),
+            exp: Date.now() + 60_000,
+          })
+          assert.equal(
+            ttlEnv.providers[0].authenticate({ headers: { 'x-dsmatrix-ticket': renewedTicket } }),
+            ttlPeer1,
+            'renewed proxy ticket with same sessionId must NOT be rejected after initial ticket TTL elapses',
+          )
+          await ttlEnv.authCtx.dispose()
+
+          const naturalExpEnv = makeAuthCtx()
+          hostPlugin.apply(naturalExpEnv.authCtx, {
+            auth: {
+              enabled: true,
+              mode: 'proxy-ticket',
+              ticketSecret,
+              expectedTenantId: 'org-1',
+              expectedUserId: 'u-1',
+              expectedWorkspaceId: 'ws-1',
+              cookieMaxAgeSeconds: 0.06,
+              logoutCloseTimeoutMs: 50,
+            },
+          })
+          const expTicket1 = signTicket({
+            v: 1,
+            tenantId: 'org-1',
+            userId: 'u-1',
+            workspaceId: 'ws-1',
+            sessionId: 'sess-natural-expiry',
+            iat: Date.now(),
+            exp: Date.now() + 60_000,
+          })
+          const expPeer1 = naturalExpEnv.providers[0].authenticate({ headers: { 'x-dsmatrix-ticket': expTicket1 } })
+          assert.ok(expPeer1 !== undefined)
+          for (let i = 0; i < 40 && !expPeer1.disposed; i += 1) {
+            await new Promise((r) => setTimeout(r, 15))
+          }
+          assert.equal(expPeer1.disposed, true, 'natural session expiry must dispose expired Peer')
+          const expTicket2 = signTicket({
+            v: 1,
+            tenantId: 'org-1',
+            userId: 'u-1',
+            workspaceId: 'ws-1',
+            sessionId: 'sess-natural-expiry',
+            iat: Date.now(),
+            exp: Date.now() + 60_000,
+          })
+          const expPeer2 = naturalExpEnv.providers[0].authenticate({ headers: { 'x-dsmatrix-ticket': expTicket2 } })
+          assert.ok(expPeer2 !== undefined && expPeer2 !== expPeer1, 'natural expiry must NOT blacklist sessionId so fresh proxy ticket can re-admit')
+          await naturalExpEnv.authCtx.dispose()
+
+          // Non-positive cookieMaxAgeSeconds (expMs <= now) must be rejected immediately without admitting a zombie Peer.
+          const zeroExpEnv = makeAuthCtx()
+          hostPlugin.apply(zeroExpEnv.authCtx, {
+            auth: {
+              enabled: true,
+              mode: 'proxy-ticket',
+              ticketSecret,
+              expectedTenantId: 'org-1',
+              expectedUserId: 'u-1',
+              expectedWorkspaceId: 'ws-1',
+              cookieMaxAgeSeconds: 0,
+            },
+          })
+          const zeroExpTicket = signTicket({
+            v: 1,
+            tenantId: 'org-1',
+            userId: 'u-1',
+            workspaceId: 'ws-1',
+            sessionId: 'sess-zero-exp',
+            iat: Date.now(),
+            exp: Date.now() + 60_000,
+          })
+          assert.equal(zeroExpEnv.providers[0].authenticate({ headers: { 'x-dsmatrix-ticket': zeroExpTicket } }), undefined, 'already-expired expMs must be rejected')
+          assert.equal(zeroExpEnv.peers.length, 0, 'rejected expired admission must not allocate a zombie Peer')
+          await zeroExpEnv.authCtx.dispose()
+
           const cliEnv = makeAuthCtx()
           hostPlugin.apply(cliEnv.authCtx, {
             auth: { enabled: true, mode: 'cli-local', ticketSecret },
