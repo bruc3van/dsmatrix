@@ -324,20 +324,82 @@ describe('console full-route browser smoke (24 page modules)', () => {
         await page.getByText('研发标准场景包', { exact: true }).waitFor()
       })
       await assertPersistentShellIntact('#/profiles')
-      await navigateAndVerify(`#/profiles/${profileId}`, '研发标准场景包')
+      await navigateAndVerify(`#/profiles/${profileId}`, '研发标准场景包', async () => {
+        const nameEditBtn = page.getByRole('button', { name: '编辑名称', exact: true })
+        await nameEditBtn.click()
+        const dlg = page.getByRole('dialog', { name: '编辑名称与说明' })
+        await dlg.waitFor()
+        const nameInput = dlg.getByLabel('名称', { exact: true })
+        const prevName = await nameInput.inputValue()
+        await nameInput.fill(prevName + '（草稿）')
+        await dlg.getByRole('button', { name: '确定', exact: true }).click()
+        await dlg.waitFor({ state: 'detached' })
+        const savebar = page.locator('.savebar')
+        await savebar.waitFor({ state: 'visible' })
+        const dockMetrics = await savebar.evaluate((el) => {
+          const rect = el.getBoundingClientRect()
+          const sidebarRight = document.querySelector('aside.sidebar')?.getBoundingClientRect().right ?? 0
+          return { width: rect.width, bottomGap: window.innerHeight - rect.bottom, sidebarRight, innerWidth: window.innerWidth }
+        })
+        assert.ok(dockMetrics.bottomGap >= 8, `savebar must float above viewport bottom, got gap=${dockMetrics.bottomGap}`)
+        assert.ok(dockMetrics.width < dockMetrics.innerWidth - dockMetrics.sidebarRight, `savebar must be compact floating dock, got width=${dockMetrics.width}`)
+        await page.locator('.page-head .badge', { hasText: '未保存' }).waitFor({ state: 'visible' })
+        await savebar.getByRole('button', { name: '放弃修改', exact: true }).click()
+        await savebar.waitFor({ state: 'hidden' })
+      })
       await assertPersistentShellIntact('#/profiles/:id')
 
       // 3. page-scene-packs.ts
       await navigateAndVerify('#/profiles/templates', '场景模板')
 
       // 4. page-models.ts
-      await navigateAndVerify('#/models', '模型与网关')
+      await navigateAndVerify('#/models', '模型与网关', async () => {
+        await page.locator('.kb-quota-strip').getByText('生效额度', { exact: true }).waitFor()
+        await page.locator('.kb-quota-strip a[href="#/quotas"]', { hasText: '额度管控' }).waitFor()
+      })
       await assertPersistentShellIntact('#/models')
 
-      // 5. page-skills.ts (list + detail)
+      // 5. page-skills.ts (list + detail + tab stability)
       await navigateAndVerify('#/skills', '能力中心', async () => {
         await page.getByText('企业编码规范指南', { exact: true }).waitFor()
       })
+      const skillsTabMetrics = await page.evaluate(() => {
+        const htmlStyle = getComputedStyle(document.documentElement)
+        const headRect = document.querySelector('.page-head')?.getBoundingClientRect()
+        const tabsLink = document.querySelector('.tabs a.active')
+        const inactiveLink = document.querySelector('.tabs a:not(.active)')
+        const segActive = document.querySelector('.segmented a.active')
+        const segInactive = document.querySelector('.segmented a:not(.active)')
+        const tabsRect = document.querySelector('.tabs')?.getBoundingClientRect()
+        const segRect = document.querySelector('.segmented')?.getBoundingClientRect()
+        return {
+          scrollbarGutter: htmlStyle.scrollbarGutter,
+          headHeight: headRect ? Math.round(headRect.height) : 0,
+          tabActiveWeight: tabsLink ? getComputedStyle(tabsLink).fontWeight : '',
+          tabInactiveWeight: inactiveLink ? getComputedStyle(inactiveLink).fontWeight : '',
+          segActiveWeight: segActive ? getComputedStyle(segActive).fontWeight : '',
+          segInactiveWeight: segInactive ? getComputedStyle(segInactive).fontWeight : '',
+          tabsWidth: tabsRect ? Math.round(tabsRect.width) : 0,
+          segWidth: segRect ? Math.round(segRect.width) : 0,
+        }
+      })
+      assert.equal(skillsTabMetrics.scrollbarGutter, 'stable', 'html must reserve stable scrollbar gutter')
+      assert.ok(skillsTabMetrics.headHeight >= 36, `page-head must stay >= 36px, got ${skillsTabMetrics.headHeight}`)
+      assert.equal(skillsTabMetrics.tabActiveWeight, '500', 'active tab font-weight must be 500')
+      assert.equal(skillsTabMetrics.tabInactiveWeight, '500', 'inactive tab font-weight must be 500')
+      assert.equal(skillsTabMetrics.segActiveWeight, '500', 'active segmented item font-weight must be 500')
+      assert.equal(skillsTabMetrics.segInactiveWeight, '500', 'inactive segmented item font-weight must be 500')
+      await navigateAndVerify('#/skills?tab=submissions', '能力中心', async () => {
+        await page.getByText('暂无员工投稿', { exact: true }).waitFor()
+      })
+      const submissionsTabMetrics = await page.evaluate(() => ({
+        headHeight: Math.round(document.querySelector('.page-head')?.getBoundingClientRect().height ?? 0),
+        tabsWidth: Math.round(document.querySelector('.tabs')?.getBoundingClientRect().width ?? 0),
+        segWidth: Math.round(document.querySelector('.segmented')?.getBoundingClientRect().width ?? 0),
+      }))
+      assert.equal(submissionsTabMetrics.headHeight, skillsTabMetrics.headHeight, 'page-head height must not jump when switching skill sub-tabs')
+      assert.equal(submissionsTabMetrics.tabsWidth, skillsTabMetrics.tabsWidth, 'tabs width must not jump when switching skill sub-tabs')
+      assert.equal(submissionsTabMetrics.segWidth, skillsTabMetrics.segWidth, 'segmented width must not jump when switching skill sub-tabs')
       await navigateAndVerify('#/skills/corp-coding-guide', '企业编码规范指南')
 
       // 6. page-mcps.ts
@@ -459,10 +521,58 @@ describe('console full-route browser smoke (24 page modules)', () => {
         }))
         return { groups }
       })
+      const workspaceGroup = navSnapshot.groups.find((g) => g.label === '工作区')
+      const securityGroup = navSnapshot.groups.find((g) => g.label === '安全与合规')
       const orgGroup = navSnapshot.groups.find((g) => g.label === '组织与终端')
       const autoGroup = navSnapshot.groups.find((g) => g.label === '自动执行')
+      assert.deepEqual(workspaceGroup?.hrefs, ['#/profiles', '#/models', '#/usage', '#/skills', '#/knowledge'], '工作区 group must place 用量与额度 right after 模型与网关')
+      assert.deepEqual(securityGroup?.hrefs, ['#/security', '#/audit'], '安全与合规 group must contain 安全防护 and 审计日志')
       assert.deepEqual(orgGroup?.hrefs, ['#/members', '#/devices'], '组织与终端 group must converge to 成员与身份 + 设备与分发 (with 云端工作区 as a sub-tab)')
       assert.deepEqual(autoGroup?.hrefs, ['#/schedules', '#/im-bindings', '#/runners'], '自动执行 group must converge to 任务与审批, IM 机器人, 执行资源')
+
+      // Verify member quota override prefill & interaction hint using a temporary member_default rule.
+      const tempQuotaResp = await apiJson(base, adminCookie, 'POST', '/admin/api/quotas', {
+        targetType: 'llm',
+        scopeType: 'member_default',
+        period: 'day',
+        metric: 'tokens',
+        amount: 80000,
+        action: 'block',
+      })
+      assert.equal(tempQuotaResp.status, 200, 'creating temporary member_default quota must succeed')
+      const tempQuotaId = tempQuotaResp.json?.id
+      assert.ok(tempQuotaId)
+      try {
+        await navigateAndVerify(`#/members/${memberId}/usage`, '李明', async () => {
+          const overrideBtn = page.getByRole('button', { name: '单独覆盖', exact: true })
+          await overrideBtn.waitFor()
+          await overrideBtn.click()
+          const dlg = page.getByRole('dialog', { name: '新建额度' })
+          await dlg.waitFor()
+          const activeTag = await page.evaluate(() => {
+            const el = document.activeElement
+            return el instanceof HTMLInputElement ? el.type : ''
+          })
+          assert.equal(activeTag, 'number', 'override dialog must focus the amount input initially')
+          const scopeVal = await dlg.getByLabel('适用范围').inputValue()
+          const periodSelect = dlg.getByLabel('统计周期')
+          const periodVal = await periodSelect.inputValue()
+          const metricVal = await dlg.getByLabel('统计指标').inputValue()
+          assert.equal(scopeVal, 'user', 'override dialog must prefill scopeType=user')
+          assert.equal(periodVal, 'day', 'override dialog must prefill period=day')
+          assert.equal(metricVal, 'tokens', 'override dialog must prefill metric=tokens')
+          await dlg.getByText(/保存后将覆盖「.*每位成员（默认）.*」，仅对该成员生效/u).waitFor()
+          await periodSelect.focus()
+          await periodSelect.selectOption('month')
+          await dlg.getByText(/仍同时受「.*每位成员（默认）.*」约束/u).waitFor()
+          const periodFocusedAfterChange = await periodSelect.evaluate((el) => document.activeElement === el)
+          assert.equal(periodFocusedAfterChange, true, 'changing period must preserve focus without rebuilding the dialog form')
+          await dlg.getByRole('button', { name: '取消', exact: true }).click()
+          await dlg.waitFor({ state: 'detached' })
+        })
+      } finally {
+        await apiJson(base, adminCookie, 'DELETE', `/admin/api/quotas/${encodeURIComponent(tempQuotaId)}`)
+      }
 
       const meResp = await apiJson(base, adminCookie, 'GET', '/admin/api/me')
       assert.equal(meResp.status, 200)

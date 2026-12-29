@@ -36,7 +36,7 @@ const {
 } = await import('../apps/console/src/page-branding.ts')
 const { isAllowedOidcIssuer } = await import('../apps/console/src/page-identity.ts')
 const { actionTone, apiDownload, createRequestSignal, deviceState, setUnauthorizedHandler, verifiedDownload } = await import('../apps/console/src/api.ts')
-const { resetText } = await import('../apps/console/src/page-quotas.ts')
+const { analyzeUserQuotaInteractions, countQuotaAlerts, resetText } = await import('../apps/console/src/page-quotas.ts')
 const {
   chunkSkillBatch, deriveSkillId, discoverSkillFolders, isIgnoredSkillPath, normalizeSkillId, parseSkillFrontmatter,
 } = await import('../apps/console/src/skill-import.ts')
@@ -1059,7 +1059,43 @@ test('skill folder discovery, frontmatter, knowledge helpers, markdown blocks, p
   const futureMs = Date.parse('2026-05-01T00:00:00Z')
   assert.ok(resetText(futureMs, 'Asia/Shanghai').length > 0)
   assert.ok(resetText(futureMs, 'Invalid/Zone').length > 0)
-  console.log('✓ timeout EN copy, absolute() year format, createRequestSignal and resetText timezone fallback verified')
+
+  // countQuotaAlerts prefers server totalPeople over truncated people array and covers tenant/department/user at >= 80%.
+  assert.equal(countQuotaAlerts([
+    { quota: { id: 'q1', scopeType: 'member_default', scopeId: null, period: 'day', metric: 'tokens', amount: 80000, action: 'block', fallbackModel: null }, used: null, reset: null, people: [{ userId: 'u1', used: 90000 }], totalPeople: 150 },
+    { quota: { id: 'q2', scopeType: 'tenant', scopeId: null, period: 'month', metric: 'cost', amount: 1000, action: 'block', fallbackModel: null }, used: 800, reset: null, people: [] },
+    { quota: { id: 'q3', scopeType: 'department', scopeId: 'd1', period: 'month', metric: 'cost', amount: 1000, action: 'block', fallbackModel: null }, used: 799, reset: null, people: [] },
+    { quota: { id: 'q4', scopeType: 'user', scopeId: 'u1', period: 'month', metric: 'cost', amount: 0, action: 'block', fallbackModel: null }, used: 10, reset: null, people: [] },
+  ]), 151)
+
+  // analyzeUserQuotaInteractions mirrors backend metering.quotasFor semantics.
+  const qDepts = [
+    { id: 'root', parent_id: null },
+    { id: 'child', parent_id: 'root' },
+    { id: 'other', parent_id: null },
+  ]
+  const qUsers = [{ id: 'u1', department_id: 'child' }]
+  const qExisting = [
+    { id: 'def_day_1', targetType: 'llm', targetId: null, scopeType: 'member_default', scopeId: null, period: 'day', metric: 'tokens', amount: 80000, action: 'block', fallbackModel: null },
+    { id: 'def_day_2', targetType: 'llm', targetId: null, scopeType: 'member_default', scopeId: null, period: 'day', metric: 'tokens', amount: 50000, action: 'fallback', fallbackModel: 'cheap' },
+    { id: 'def_month_cost', targetType: 'llm', targetId: null, scopeType: 'member_default', scopeId: null, period: 'month', metric: 'cost', amount: 100000000, action: 'block', fallbackModel: null },
+    { id: 'own_month_cost', targetType: 'llm', targetId: null, scopeType: 'user', scopeId: 'u1', period: 'month', metric: 'cost', amount: 500000000, action: 'block', fallbackModel: null },
+    { id: 'own_day_tokens', targetType: 'llm', targetId: null, scopeType: 'user', scopeId: 'u1', period: 'day', metric: 'tokens', amount: 900000, action: 'block', fallbackModel: null },
+    { id: 'dept_root', targetType: 'llm', targetId: null, scopeType: 'department', scopeId: 'root', period: 'month', metric: 'cost', amount: 1000000000, action: 'block', fallbackModel: null },
+    { id: 'dept_child', targetType: 'llm', targetId: null, scopeType: 'department', scopeId: 'child', period: 'month', metric: 'cost', amount: 500000000, action: 'block', fallbackModel: null },
+    { id: 'dept_other', targetType: 'llm', targetId: null, scopeType: 'department', scopeId: 'other', period: 'month', metric: 'cost', amount: 500000000, action: 'block', fallbackModel: null },
+    { id: 'tenant_cap', targetType: 'llm', targetId: null, scopeType: 'tenant', scopeId: null, period: 'month', metric: 'cost', amount: 5000000000, action: 'block', fallbackModel: null },
+  ]
+  const interCreate = analyzeUserQuotaInteractions(
+    { targetType: 'llm', targetId: null, scopeType: 'user', scopeId: 'u1', period: 'day', metric: 'tokens' },
+    'own_day_tokens',
+    qUsers,
+    qDepts,
+    qExisting,
+  )
+  assert.deepEqual(interCreate.sameDefaults.map(q => q.id), ['def_day_1', 'def_day_2'])
+  assert.deepEqual(interCreate.otherRules.map(q => q.id), ['own_month_cost', 'dept_root', 'dept_child', 'tenant_cap'])
+  console.log('✓ timeout EN copy, absolute() year format, createRequestSignal, resetText, countQuotaAlerts and analyzeUserQuotaInteractions verified')
 }
 })
 

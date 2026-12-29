@@ -10,6 +10,7 @@ import {
   type ProviderPreset, type ProviderPresetRegion,
 } from './presets.ts'
 import { openAssetProfilesDialog } from './asset-profiles.ts'
+import { countQuotaAlerts, type QuotaOverviewItem } from './page-quotas.ts'
 import {
   badge, busy, button, callout, confirmAction, copyButton, empty, field, h, openDialog, pageHead, panel, pill, readOnlyBanner, searchBox, select, setFieldError, switchControl, table, toast,
   type Child,
@@ -123,12 +124,15 @@ function findReasoningLevel(value: string): ModelReasoningLevel | undefined {
 
 export async function render(ctx: ModelsPageContext): Promise<void> {
   const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
-  const [catalog, profileList, bindings, users, departments] = await Promise.all([
+  const [catalog, profileList, bindings, users, departments, quotas] = await Promise.all([
     api<PageCatalogData>('GET', '/admin/api/catalog', undefined, reqOpts),
     api<ProfileRecord[]>('GET', '/admin/api/profiles', undefined, reqOpts),
     api<BindingRecord[]>('GET', '/admin/api/bindings', undefined, reqOpts),
     api<ConsoleUserRecord[]>('GET', '/admin/api/users', undefined, reqOpts),
     api<DepartmentRecord[]>('GET', '/admin/api/departments', undefined, reqOpts),
+    ctx.me.gateway === 'direct'
+      ? api<QuotaOverviewItem[]>('GET', '/admin/api/quotas', undefined, reqOpts).catch((): QuotaOverviewItem[] | null => null)
+      : Promise.resolve<QuotaOverviewItem[] | null>(null),
   ])
   const specs = new Map(profileList.map(profile => [profile.id, profile.spec]))
   const referencedBy = new Map<string, ProfileRecord[]>()
@@ -229,6 +233,7 @@ export async function render(ctx: ModelsPageContext): Promise<void> {
 
   const hasProviders = catalog.upstreams.length > 0
   const unlinkedEnabled = catalog.models.filter(m => m.enabled && (referencedBy.get(m.id)?.length ?? 0) === 0)
+  const quotaAlertCount = quotas ? countQuotaAlerts(quotas) : 0
   const gatewayStrip = ctx.me.gateway === 'direct'
     ? h('section', { class: 'kb-quota-strip', 'aria-label': t('内置网关状态') },
       h('div', { class: 'kb-quota-strip-head' },
@@ -242,8 +247,14 @@ export async function render(ctx: ModelsPageContext): Promise<void> {
           h('span', { class: 'kb-quota-metric-value mono' }, ctx.me.gatewayCredential)),
         h('div', { class: 'kb-quota-metric' },
           h('span', { class: 'kb-quota-metric-label' }, t('已启用模型')),
-          h('span', { class: 'kb-quota-metric-value num' }, tf('{n} 个', { n: catalog.models.filter(m => m.enabled).length })))),
-      ctx.me.gatewayUrl && h('div', { class: 'kb-quota-strip-action' }, copyButton(ctx.me.gatewayUrl, { iconOnly: true })))
+          h('span', { class: 'kb-quota-metric-value num' }, tf('{n} 个', { n: catalog.models.filter(m => m.enabled).length }))),
+        h('div', { class: 'kb-quota-metric' },
+          h('span', { class: 'kb-quota-metric-label' }, t('生效额度')),
+          h('a', { class: 'kb-quota-metric-value num', href: '#/quotas' }, quotas === null ? '—' : quotas.length === 0 ? t('未设置') : tf('{n} 条', { n: quotas.length })),
+          quotaAlertCount > 0 && badge(tf('{n} 项预警', { n: quotaAlertCount }), 'plain warn'))),
+      h('div', { class: 'kb-quota-strip-action' },
+        h('a', { class: 'btn small ghost', href: '#/quotas' }, t('额度管控')),
+        ctx.me.gatewayUrl && copyButton(ctx.me.gatewayUrl, { iconOnly: true })))
     : null
 
   ctx.render([{ label: t('模型与网关') }], [

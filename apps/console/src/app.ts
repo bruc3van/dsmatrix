@@ -170,6 +170,7 @@ const NAV: readonly NavGroup[] = [
     items: [
       { href: '#/profiles', label: t('场景包'), icon: 'layers', count: () => counts.profiles },
       { href: '#/models', label: t('模型与网关'), icon: 'cpu' },
+      { href: '#/usage', match: ['#/usage', '#/usage/mcp', '#/quotas'], label: t('用量与额度'), icon: 'chart' },
       { href: '#/skills', match: ['#/capabilities', '#/extensions', '#/skills', '#/mcps', '#/market'], label: t('能力中心'), icon: 'store', warnCount: () => counts.skillPendingSubmissions },
       { href: '#/knowledge', label: t('知识库'), icon: 'folder', warnCount: () => counts.kbPendingSubmissions },
     ],
@@ -193,7 +194,6 @@ const NAV: readonly NavGroup[] = [
     group: t('安全与合规'),
     items: [
       { href: '#/security', label: t('安全防护'), icon: 'shield' },
-      { href: '#/usage', match: ['#/usage', '#/usage/mcp', '#/quotas'], label: t('用量与额度'), icon: 'chart' },
       { href: '#/audit', label: t('审计日志'), icon: 'history' },
     ],
   },

@@ -921,8 +921,10 @@ export async function renderDetail(ctx: ProfilePageContext, id: string, tab = 'c
       validateController?.abort()
     }, { once: true })
   }
+  const dirtyBadge = badge(t('未保存'), 'warn')
+  dirtyBadge.classList.add('hidden')
   const savebar = h('div', { class: 'savebar hidden', role: 'region', 'aria-label': t('未保存的修改') },
-    h('span', { class: 'savebar-dot', 'aria-hidden': 'true' }), h('span', {}, t('有未保存的修改')), validity, h('span', { class: 'spacer' }), saveNote,
+    h('span', { class: 'savebar-dot', 'aria-hidden': 'true' }), h('span', { class: 'savebar-msg' }, t('有未保存的修改')), validity, h('span', { class: 'spacer' }), saveNote,
     button(t('放弃修改'), { onclick: () => { drafts.delete(id); clearStoredDraft(id); ctx.setDirty(false); void ctx.refresh() } }),
     button(tf('保存为 v{n}', { n: profile.current_version + 1 }), { kind: 'primary', onclick: (event) => {
       const btn = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null
@@ -987,6 +989,7 @@ export async function renderDetail(ctx: ProfilePageContext, id: string, tab = 'c
     if (value) saveStoredDraft(id, draft)
     else clearStoredDraft(id)
     savebar.classList.toggle('hidden', !value || !editable)
+    dirtyBadge.classList.toggle('hidden', !value || !editable)
     ctx.setDirty(value, scope)
     if (secTierNode) secTierNode.textContent = secTierLabelFor(draft.spec.securityProfile)
     drawTabs()
@@ -1002,11 +1005,11 @@ export async function renderDetail(ctx: ProfilePageContext, id: string, tab = 'c
           const result = await api<ValidateProfileResponse>('POST', '/admin/api/profiles/validate', draft.spec, { signal: controller.signal })
           if (seq !== validateSeq || !savebar.isConnected || controller.signal.aborted) return
           validity.textContent = result.ok ? '' : tf('有问题：{path} {reason}', { path: result.path, reason: result.reason })
-          validity.className = result.ok ? 'muted' : 'error'
+          validity.className = result.ok ? 'muted' : 'bad-text'
         } catch (error) {
           if (seq !== validateSeq || isAbortError(error) || !savebar.isConnected || (isApiError(error) && error.status === 401)) return
           validity.textContent = tf('有问题：{path} {reason}', { path: '', reason: errorMessage(error) })
-          validity.className = 'error'
+          validity.className = 'bad-text'
         } finally {
           if (validateController === controller) validateController = undefined
         }
@@ -1072,6 +1075,7 @@ export async function renderDetail(ctx: ProfilePageContext, id: string, tab = 'c
     badges: [
       badge('v' + String(profile.current_version), 'plain'),
       archived ? badge(t('已归档'), 'warn') : mine.length === 0 ? badge(t('未分配'), 'warn') : badge(tf('覆盖 {n} 人', { n: reach.size }), 'plain'),
+      dirtyBadge,
     ],
     actions: writable
       ? (archived

@@ -1,6 +1,7 @@
 import { t, tf } from './i18n.ts'
 import { actionLabel, actionTone, api, deviceState } from './api.ts'
 import { createProfileResolver } from './page-profiles.ts'
+import { countQuotaAlerts, type QuotaOverviewItem } from './page-quotas.ts'
 import { dlpActionLabel, profileTierLabel } from './page-security.ts'
 import { rolloutPanel, tally } from './rollout.ts'
 import {
@@ -168,16 +169,6 @@ interface UsageSummaryResponse {
     refused?: number
     unpriced?: number
   }
-}
-
-interface OverviewQuotaItem {
-  quota: {
-    scopeType: string
-    amount: number
-    metric: string
-  }
-  used: number | null
-  people?: unknown[]
 }
 
 interface OverviewSecurityPolicyResponse {
@@ -444,7 +435,7 @@ export async function render(ctx: OverviewPageContext): Promise<void> {
     api<OverviewMcpRecord[]>('GET', '/admin/api/mcps', undefined, reqOpts).catch((): OverviewMcpRecord[] => []),
     api<OverviewKbSpaceRecord[]>('GET', '/admin/api/kb/spaces?includeArchived=1', undefined, reqOpts).catch((): OverviewKbSpaceRecord[] => []),
     isDirect ? api<UsageSummaryResponse>('GET', '/admin/api/usage/summary?' + new URLSearchParams({ from: shiftDay(today, -29), to: today, topN: '20' }).toString(), undefined, reqOpts).catch(() => null) : Promise.resolve(null),
-    isDirect ? api<OverviewQuotaItem[]>('GET', '/admin/api/quotas', undefined, reqOpts).catch((): OverviewQuotaItem[] => []) : Promise.resolve<OverviewQuotaItem[]>([]),
+    isDirect ? api<QuotaOverviewItem[]>('GET', '/admin/api/quotas', undefined, reqOpts).catch((): QuotaOverviewItem[] => []) : Promise.resolve<QuotaOverviewItem[]>([]),
     isSecadmin || isAuditor ? api<OverviewSecurityPolicyResponse>('GET', '/admin/api/security/policy', undefined, reqOpts).catch(() => null) : Promise.resolve(null),
     isSecadmin || isAuditor ? api<OverviewDlpStatsResponse>('GET', '/admin/api/security/dlp-stats?days=7', undefined, reqOpts).catch(() => null) : Promise.resolve(null),
   ])
@@ -472,14 +463,7 @@ export async function render(ctx: OverviewPageContext): Promise<void> {
   }
   const unassignedActive = activeUsers.length - coveredActive
 
-  const quotaAlerts: unknown[] = []
-  for (const item of quotas) {
-    if (item.quota.scopeType === 'member_default') {
-      for (const person of item.people ?? []) quotaAlerts.push(person)
-    } else if (item.used !== null && item.quota.amount > 0 && item.used >= item.quota.amount * 0.8) {
-      quotaAlerts.push(item)
-    }
-  }
+  const quotaAlertCount = countQuotaAlerts(quotas)
   const hasCostQuota = quotas.some(item => item.quota.metric === 'cost')
 
   const health: OverviewAuthHealth = identity?.authHealth ?? ctx.me.authHealth ?? {}
@@ -626,10 +610,10 @@ export async function render(ctx: OverviewPageContext): Promise<void> {
       time: relative(lastSync.startedAt),
     })
   }
-  if (quotaAlerts.length > 0) {
+  if (quotaAlertCount > 0) {
     issues.push({
       tone: 'warn',
-      title: tf('{n} 项额度接近或达到上限', { n: quotaAlerts.length }),
+      title: tf('{n} 项额度接近或达到上限', { n: quotaAlertCount }),
       sub: t('用量已达 80% 及以上，超限后将按规则拦截或切换备用模型'),
       href: '#/quotas',
       actionLabel: t('查看额度'),

@@ -409,6 +409,14 @@ export function executionResourcesNavTabs(active: 'runners' | 'service-accounts'
   ], active)
 }
 
+export function usageNavTabs(active: 'usage' | 'mcp' | 'quotas', alertCount = 0): HTMLElement {
+  return tabs([
+    { id: 'usage', label: t('模型用量'), href: '#/usage' },
+    { id: 'mcp', label: t('MCP 用量'), href: '#/usage/mcp' },
+    { id: 'quotas', label: t('额度管控'), href: '#/quotas', warnCount: alertCount },
+  ], active)
+}
+
 export function saveBar({
   message,
   noteInput,

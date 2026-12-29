@@ -362,7 +362,7 @@ export async function renderList(ctx: MembersPageContext): Promise<void> {
       items.push({
         label: depLimits.length > 0 ? t('编辑额度') : t('设置额度'),
         iconName: 'gauge',
-        onclick: () => { void quotaDialog(ctx, { users, departments, catalog, mcps }, depLimits[0], { scopeType: 'department', scopeId: dep.id }) },
+        onclick: () => { void quotaDialog(ctx, { users, departments, catalog, mcps, existingQuotas: quotas.map(item => item.quota) }, depLimits[0], { scopeType: 'department', scopeId: dep.id }) },
       })
     }
     openFloatingMenu(anchor, items)
@@ -556,11 +556,11 @@ export async function renderList(ctx: MembersPageContext): Promise<void> {
           type: 'button',
           class: 'badge-btn',
           'data-tooltip': t('编辑部门额度'),
-          onclick: () => { if (writable) void quotaDialog(ctx, { users, departments, catalog, mcps }, q, { scopeType: 'department', scopeId: dep.id }) },
+          onclick: () => { if (writable) void quotaDialog(ctx, { users, departments, catalog, mcps, existingQuotas: quotas.map(item => item.quota) }, q, { scopeType: 'department', scopeId: dep.id }) },
         }, badge((q.targetType === 'mcp' ? quotaTargetLabel(q, mcpName) + ' · ' : '') + (PERIOD_LABEL[q.period] ?? q.period) + ' ' + quotaAmount(q.metric, q.amount), 'plain')))),
       writable && h('div', { class: 'org-context-actions' },
         button(t('分配场景包'), { kind: 'small', iconName: 'layers', onclick: () => { void assignTargetProfilesDialog(ctx, { targetType: 'department', targetId: dep.id, targetName: dep.name }) } }),
-        ctx.me.gateway === 'direct' && button(depLimits.length > 0 ? t('编辑额度') : t('设置额度'), { kind: 'small', iconName: 'gauge', onclick: () => { void quotaDialog(ctx, { users, departments, catalog, mcps }, depLimits[0], { scopeType: 'department', scopeId: dep.id }) } }),
+        ctx.me.gateway === 'direct' && button(depLimits.length > 0 ? t('编辑额度') : t('设置额度'), { kind: 'small', iconName: 'gauge', onclick: () => { void quotaDialog(ctx, { users, departments, catalog, mcps, existingQuotas: quotas.map(item => item.quota) }, depLimits[0], { scopeType: 'department', scopeId: dep.id }) } }),
         button(t('新建子部门'), { kind: 'small', iconName: 'plus', onclick: () => { void departmentDialog(ctx, dep) } }))))
   }
 
@@ -1749,11 +1749,12 @@ async function loadMemberUsage(
   reqOpts: { signal: AbortSignal } | undefined,
 ): Promise<{ summary: MemberUsageSummary; node: HTMLDivElement }> {
   const to = ctx.me.today ?? new Date().toISOString().slice(0, 10)
-  const [summary, status, catalog, mcps] = await Promise.all([
+  const [summary, status, catalog, mcps, allQuotas] = await Promise.all([
     summaryPromise ?? api<MemberUsageSummary>('GET', '/admin/api/usage/summary?' + new URLSearchParams({ from: shiftDay(to, -29), to, user: person.id }).toString(), undefined, reqOpts),
     api<MemberQuotaStatusItem[]>('GET', '/admin/api/users/' + person.id + '/quotas', undefined, reqOpts),
     api<ModelCatalogData>('GET', '/admin/api/catalog', undefined, reqOpts),
     api<QuotaMcpItem[]>('GET', '/admin/api/mcps', undefined, reqOpts),
+    api<QuotaOverviewItem[]>('GET', '/admin/api/quotas', undefined, reqOpts).catch((): QuotaOverviewItem[] | null => null),
   ])
   const modelName = new Map(catalog.models.map(model => [model.id, model.name ?? model.id]))
   const mcpName = new Map(mcps.map(item => [item.id, item.title]))
@@ -1781,20 +1782,60 @@ async function loadMemberUsage(
     ],
   })
 
+  const existingQuotas = allQuotas !== null ? allQuotas.map(item => item.quota) : status.map(item => item.quota)
+  const buildQuotaRowAction = (item: MemberQuotaStatusItem): HTMLElement | null => {
+    if (!ctx.canWrite()) return null
+    if (item.quota.scopeType === 'user') {
+      return button(t('编辑'), {
+        kind: 'small ghost',
+        onclick: () => { void quotaDialog(ctx, { users, departments, catalog, mcps, existingQuotas }, item.quota, { scopeType: 'user', scopeId: person.id }) },
+      })
+    }
+    if (item.quota.scopeType === 'member_default') {
+      return button(t('单独覆盖'), {
+        kind: 'small ghost',
+        onclick: () => {
+          void quotaDialog(ctx, { users, departments, catalog, mcps, existingQuotas }, undefined, {
+            targetType: item.quota.targetType ?? 'llm',
+            targetId: item.quota.targetId ?? null,
+            scopeType: 'user',
+            scopeId: person.id,
+            period: item.quota.period,
+            metric: item.quota.metric,
+            amount: '',
+            action: item.quota.action,
+            fallbackModel: item.quota.fallbackModel,
+          })
+        },
+      })
+    }
+    return h('a', { class: 'btn small ghost', href: '#/quotas' }, t('管理规则'))
+  }
   const quotaPanel = panel({
     title: t('生效的额度'),
-    actions: ctx.canWrite()
-      ? [button(t('设置个人额度'), { kind: 'small', iconName: 'plus', onclick: () => { void quotaDialog(ctx, { users, departments, catalog, mcps }, undefined, { scopeType: 'user', scopeId: person.id }) } })]
-      : [],
+    actions: [
+      h('a', { class: 'btn small ghost', href: '#/quotas' }, t('全局额度规则')),
+      ...(ctx.canWrite()
+        ? [button(t('设置个人额度'), { kind: 'small', iconName: 'plus', onclick: () => { void quotaDialog(ctx, { users, departments, catalog, mcps, existingQuotas }, undefined, { scopeType: 'user', scopeId: person.id }) } })]
+        : []),
+    ],
     body: status.length === 0
       ? h('p', { class: 'muted' }, t('当前没有针对该成员的额度限制'))
       : h('ul', { class: 'quota-lines' }, status.map(item => {
         const fallback = item.quota.fallbackModel ?? ''
+        const usageText = quotaAmount(item.quota.metric, item.used)
+        const limitText = quotaAmount(item.quota.metric, item.quota.amount)
+        const rowAction = buildQuotaRowAction(item)
         return h('li', {},
-          h('div', { class: 'quota-head' }, h('span', { class: 'title-line' }, badge(quotaTargetLabel(item.quota, mcpName), item.quota.targetType === 'mcp' ? 'ok' : 'plain'), h('span', {}, scopeName(item.quota, people, deptName) + ' / ' + (PERIOD_LABEL[item.quota.period] ?? item.quota.period) + ' ' + quotaAmount(item.quota.metric, item.quota.amount))),
+          h('div', { class: 'quota-head' }, h('span', { class: 'title-line' }, badge(quotaTargetLabel(item.quota, mcpName), item.quota.targetType === 'mcp' ? 'ok' : 'plain'), h('span', {}, scopeName(item.quota, people, deptName) + ' / ' + (PERIOD_LABEL[item.quota.period] ?? item.quota.period) + ' ' + limitText)),
             h('span', { class: 'title-line' },
-              h('span', { class: item.spent ? 'bad-text' : 'faint' }, item.spent ? (item.quota.action === 'fallback' ? tf('已达上限，切换至 {m}', { m: modelName.get(fallback) ?? fallback }) : t('已达上限')) : quotaAmount(item.quota.metric, item.used)),
-              ctx.canWrite() && item.quota.scopeType === 'user' && button(t('编辑'), { kind: 'small ghost', onclick: () => { void quotaDialog(ctx, { users, departments, catalog, mcps }, item.quota, { scopeType: 'user', scopeId: person.id }) } }))),
+              item.spent
+                ? [
+                  h('span', { class: 'faint num' }, usageText + ' / ' + limitText),
+                  h('span', { class: 'bad-text' }, item.quota.action === 'fallback' ? tf('已降级至 {m}', { m: modelName.get(fallback) ?? fallback }) : t('已达上限')),
+                ]
+                : h('span', { class: 'faint num' }, usageText),
+              rowAction)),
           meter(item.used, item.quota.amount),
           h('div', { class: 'cell-sub' }, resetText(item.reset)))
       })),

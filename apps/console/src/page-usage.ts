@@ -2,9 +2,10 @@
 import { t, tf } from './i18n.ts'
 import { api, apiDownload, guardDownload, isApiError } from './api.ts'
 import { compact, duration, full, percent, shareBar, shiftDay, yuan } from './format.ts'
-import { badge, busy, button, empty, h, icon, orgDisplayName, pageHead, panel, select, table, tableRow, tabs, timestampCell, toast } from './ui.ts'
+import { badge, busy, button, empty, h, icon, orgDisplayName, pageHead, panel, select, table, tableRow, tabs, timestampCell, toast, usageNavTabs } from './ui.ts'
 import type { Child, TableColumn } from './ui.ts'
 import { orgTreePopover } from './org-tree.ts'
+import { countQuotaAlerts, type QuotaOverviewItem } from './page-quotas.ts'
 import type { ConsoleUserRecord, DepartmentRecord, ModelCatalogData, TargetRef } from './types.ts'
 
 export interface UsageQueryContext {
@@ -178,14 +179,6 @@ function cursorOf(list: readonly { started_at: number; id: string }[]): string {
   return last === undefined ? '' : String(last.started_at) + ':' + last.id
 }
 
-export function usageNavTabs(active: string): HTMLElement {
-  return tabs([
-    { id: 'usage', label: t('模型用量'), href: '#/usage' },
-    { id: 'mcp', label: t('MCP 用量'), href: '#/usage/mcp' },
-    { id: 'quotas', label: t('额度管控'), href: '#/quotas' },
-  ], active)
-}
-
 /** The usage filter from the page's query: range plus optional person, department, model and outcome. */
 export function usageQuery(ctx: UsageQueryContext): { range: string; params: URLSearchParams } {
   const rawRange = ctx.query.get('range')
@@ -202,24 +195,24 @@ export function usageQuery(ctx: UsageQueryContext): { range: string; params: URL
 }
 
 export async function render(ctx: UsagePageContext): Promise<void> {
-  const usageTabs = usageNavTabs('usage')
-
   if (ctx.me.gateway !== 'direct') {
     ctx.render([{ label: t('用量与额度') }], [
       pageHead({ title: t('用量与额度') }),
-      usageTabs,
+      usageNavTabs('usage'),
       panel({ body: empty({ iconName: 'chart', title: t('需要启用服务端内置托管'), text: t('在服务端启用内置托管（DSMATRIX_GATEWAY=direct）后，所有模型请求与费用将记录在此。若使用 LiteLLM，请在 LiteLLM 控制台查看用量'), action: h('a', { class: 'btn', href: '#/models?section=gateway' }, t('查看配置')) }) }),
     ])
     return
   }
   const { range, params } = usageQuery(ctx)
   const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
-  const [summary, users, departments, catalog] = await Promise.all([
+  const [summary, users, departments, catalog, quotas] = await Promise.all([
     api<ModelUsageSummary>('GET', '/admin/api/usage/summary?' + params.toString(), undefined, reqOpts),
     api<ConsoleUserRecord[]>('GET', '/admin/api/users', undefined, reqOpts),
     api<DepartmentRecord[]>('GET', '/admin/api/departments', undefined, reqOpts),
     api<ModelCatalogData>('GET', '/admin/api/catalog', undefined, reqOpts),
+    api<QuotaOverviewItem[]>('GET', '/admin/api/quotas', undefined, reqOpts).catch((): QuotaOverviewItem[] => []),
   ])
+  const usageTabs = usageNavTabs('usage', countQuotaAlerts(quotas))
   const people = new Map(users.map(user => [user.id, user]))
   const deptName = new Map(departments.map(dep => [dep.id, dep.name]))
   const modelName = new Map<string, string>(
@@ -585,23 +578,24 @@ function mcpUsageQuery(ctx: UsageQueryContext): { range: string; params: URLSear
 }
 
 export async function renderMcp(ctx: UsagePageContext): Promise<void> {
-  const usageTabs = usageNavTabs('mcp')
   if (ctx.me.gateway !== 'direct') {
     ctx.render([{ label: t('用量与额度') }], [
       pageHead({ title: t('用量与额度') }),
-      usageTabs,
+      usageNavTabs('mcp'),
       panel({ body: empty({ iconName: 'chart', title: t('需要启用服务端内置托管'), text: t('在服务端启用内置托管（DSMATRIX_GATEWAY=direct）并为 MCP 开启服务端代理后，工具调用次数、耗时与成功率将记录在此'), action: h('a', { class: 'btn', href: '#/mcps' }, t('前往 MCP 库')) }) }),
     ])
     return
   }
   const { range, params } = mcpUsageQuery(ctx)
   const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
-  const [summary, users, departments, mcps] = await Promise.all([
+  const [summary, users, departments, mcps, quotas] = await Promise.all([
     api<McpUsageSummary>('GET', '/admin/api/usage/mcp/summary?' + params.toString(), undefined, reqOpts),
     api<ConsoleUserRecord[]>('GET', '/admin/api/users', undefined, reqOpts),
     api<DepartmentRecord[]>('GET', '/admin/api/departments', undefined, reqOpts),
     api<McpDirectoryEntry[]>('GET', '/admin/api/mcps', undefined, reqOpts),
+    api<QuotaOverviewItem[]>('GET', '/admin/api/quotas', undefined, reqOpts).catch((): QuotaOverviewItem[] => []),
   ])
+  const usageTabs = usageNavTabs('mcp', countQuotaAlerts(quotas))
   const people = new Map(users.map(user => [user.id, user]))
   const deptName = new Map(departments.map(dep => [dep.id, dep.name]))
   const mcpTitle = new Map<string, string>(

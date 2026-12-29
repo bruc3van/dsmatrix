@@ -4,7 +4,7 @@ import { api, apiBinary, isApiError } from './api.ts'
 import { loc, type LocalizedText } from './localized.ts'
 import { full } from './format.ts'
 import {
-  badge, busy, button, callout, cardGrid, checkboxCard, confirmAction, empty, extensionNavTabs, field, h, icon, openDialog, panel, readOnlyBanner, resourceCard, safeHttpUrl, searchBox, segmentedControl, select, setFieldError, switchControl, timeCell, toast, type Child,
+  badge, busy, button, callout, cardGrid, checkboxCard, confirmAction, empty, extensionNavTabs, field, h, icon, openDialog, pageHead, panel, readOnlyBanner, resourceCard, safeHttpUrl, searchBox, segmentedControl, select, setFieldError, switchControl, timeCell, toast, type Child,
 } from './ui.ts'
 import type { ConsoleUserRecord, ProfileRecord } from './types.ts'
 
@@ -605,10 +605,10 @@ export async function render(ctx: MarketContext, section = 'approved'): Promise<
   drawSecadminGuide()
   drawList()
 
+  const head = pageHead({ title: t('能力中心') })
+  head.append(headActionsHost)
   ctx.render([{ label: t('能力中心') }], [
-    h('div', { class: 'page-head' },
-      h('div', {}, h('div', { class: 'title-line' }, h('h1', {}, t('能力中心')))),
-      headActionsHost),
+    head,
     extensionNavTabs('market', ctx.counts),
     secadminGuideHost,
     isConfigSubView
