@@ -2,6 +2,38 @@
 
 本文件记录 **DSMatrix（DS矩阵）企业管理控制台与服务端**（`apps/console`、`apps/server`，发布 tag 前缀为 `console-v*`；`1.9.1` 及更早版本原名为 DSH Desktop Pro）的独立版本变更。桌面客户端的更新记录请查看 [客户端更新日志](../../CHANGELOG.md)（`v*`）。
 
+## [2.3.0-rc.6] - 2026-12-29
+
+### 新功能
+
+#### 渠道与网关
+
+- **独立隔离 IM 长连接传输网关（`dsmatrix-im-gateway`）**：新增零第三方运行时依赖的协议驱动包 `@dsmatrix/im-adapters` 与独立常驻网关服务 `@dsmatrix/im-gateway`（默认端口 `8093`、仅挂载 `dsmatrix-im-net` 隔离网络、非 root 只读根文件系统），通过期望态对账（20 秒周期与 `/gateway/wake` 即时唤醒）及数据库单活租约托管多平台长连接，并纳入双架构镜像发布流程。
+- **四平台官方协议原生接入**：支持微信 iLink 扫码与长轮询、企业微信智能机器人 WSS 长连接（累计流式回复与主动推送降级）、飞书与 Lark WebSocket 二进制长连接（支持复用身份源应用凭据、`app/registration` 设备流扫码与品牌自动切换、Interactive 卡片原地更新、话题内回复与群列表拉取）及钉钉 Stream 长连接（支持复用身份源、`senderStaffId` 回退 `unionId` 缓存映射、AI Card、`sessionWebhook` 与开放平台主动推送三级投递）。
+- **多轮串行队列、持久 Outbox 与全动作短码审批（`Migration 41`）**：新增 `im_channel_accounts`、`im_user_links`、`im_chat_sessions`、`im_session_queue`、`im_bind_codes`、`im_outbound_deliveries` 数据表；将既有 Webhook 与长连接归一至统一入站状态机，在途期间新消息串行入队不阻断云端虚拟桌面升档；出站统一经完整 DLP（内建规则与租户自定义规则）脱敏后写入持久 Outbox 重试，微信 `context_token` 过期转为 `waiting_context` 待续签补发；设备与无头 Runner 审批统一推送原会话并支持 `/approve`、`/reject`、`/answer`、`/resume`、`/cancel` 全动作短码与卡片按钮双轨决策。
+
+#### 控制台界面
+
+- **「IM 渠道绑定」三平台管理与场景包三态策略**：重构控制台「IM 渠道绑定」页，新增飞书/Lark（复用身份源、本地纯 SVG 扫码创建、手工录入）、钉钉 Stream（复用身份源、手工录入与 AI Card 模板 ID）、企业微信 AI Bot 独立接入与编辑弹窗，提供在线 `doctor` 诊断报告弹窗、群绑定码生成、支持 `listGroups` 平台的机器人所在群下拉直选与个人微信账号配额/吊销管理；在场景包「工具与安全」页新增 `ProfileSpec.im` 三项三态策略（个人私聊调度、个人微信扫码绑定、回复正文模式）。
+
+#### 其他
+
+- **部署编排清单**：`deploy/docker-compose.yml` 与 `deploy/offline/compose.yaml` 新增可选 `im` Profile 与 `dsmatrix-im-net` 双节点隔离网络；`deploy/k8s/` 补充 `dsmatrix-im-gateway` 部署（`strategy: Recreate`、资源配额、存活/就绪探针与固定 `DSMATRIX_IM_GATEWAY_INSTANCE_ID`）及 `im-gateway-isolation` `NetworkPolicy`（附内网正向代理与双栈 IPv6 出站规则模板）。
+
+### 安全加固
+
+- **三员隔离与端点防篡改保护**：复用身份源创建的 IM 通道锁定端点配置随身份源只读同步（禁止 `PUT` 覆盖端点），非复用通道修改端点时强制重新提交密钥；入站建号与扫码接口强制校验平台作用域与必填凭据，拒绝创建租户级微信账号；飞书扫码拦截协议相对 URL 劫持。
+- **身份解析与群聊门禁防绕过**：飞书与钉钉入站携带 `unionId` 时优先匹配权威 `external_identities` 并刷新 `staff_map`，防止回收复用 `staffId` 造成身份冒用；飞书话题群（`chat_type: 'topic'`）与钉钉缺省 `isInAtList` 统一执行 fail-closed 群聊门禁；群绑定 `service_job` 默认锁定任务固定提示词（`allow_prompt_override = 0`），绑定 `computer_node` 强制要求成员或部门白名单；代理回环绕过收紧为精确 IPv4/IPv6 回环判断，WebSocket 续传帧与飞书 Protobuf 分片均增加实时累计字节上限。
+
+### 改进
+
+- **长连接可靠性与离线自检完善**：飞书与钉钉驱动补齐指数退避重连、心跳/空闲超时 watchdog、Token 失效自动刷新重试与断连资源清理；`AccountReconciler` 增加持久断开条目兜底回收；`/gateway/doctor` 对飞书与钉钉始终执行真实平台权限/事件/回调自检。
+- **高密度二维码容量与扫码容错提升**：`@dsmatrix/protocol/qr-matrix` 扩展至 Version 1..20（ECC Level M，单字节容量 666 字节），补齐掩码 Penalty Rule 3 并将默认静区调整至 4 模块。
+
+### 升级兼容性说明
+
+本版本为预发布候选版本（`console-v2.3.0-rc.6`），配套桌面客户端版本为 `v2.3.0-rc.6`。协议版本保持 `PROTOCOL_VERSION = 18` 不变，新增增量数据库迁移 **Migration 41**（兼容 PostgreSQL 与 SQLite 可移植子集，存量 `im_channel_bindings` 自动补 `account_id = ''` 并重建唯一索引），无需重建既有数据库。新增可选环境变量 `DSMATRIX_IM_GATEWAY_URL`、`DSMATRIX_IM_GATEWAY_TOKEN`（启用时必填，不少于 32 字节）、`DSMATRIX_IM_GATEWAY_POOL_TAG`、`DSMATRIX_IM_GATEWAY_INSTANCE_ID`、`DSMATRIX_IM_SERVER_CALLBACK_URL`、`DSMATRIX_IM_MAX_PERSONAL_ACCOUNTS`（默认 `100`）与 `DSMATRIX_IM_GATEWAY_IMAGE`。企业部署请先升级管理服务端与控制台镜像完成在线迁移，再按需通过 `--profile im`（Compose）或配套 Secret（`dsmatrix-im-gateway-secrets`、`dsmatrix-browser-pool-secrets`）启用 `dsmatrix-im-gateway` 服务；未配置 `DSMATRIX_IM_GATEWAY_URL` 时原有 `/v1/im/:provider/webhook` 入口保持可用并自动获得完整 DLP、全动作短码与群白名单保护。
+
 ## [2.3.0-rc.5] - 2026-12-28
 
 ### 新功能
