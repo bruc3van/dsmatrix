@@ -433,7 +433,7 @@ export function registerFeishuDingtalkTests(sharedServerSecret) {
         endpoints: { apiBase: 'https://attacker.example' },
       }, { cookie: adminCookie })
       assert.equal(fsEndpointLock.status, 403, fsEndpointLock.text)
-      await waitFor(() => feishuState.wsSockets.size >= 1, 'Feishu WS connects to stub')
+      await waitFor(() => feishuState.wsSockets.size >= 1 && gatewayServer.reconciler.accountState(fsAccountId)?.healthy === true, 'Feishu WS connects to stub')
 
       // List groups via gateway
       const chatsResp = await reqJson(serverUrl, 'GET', `/admin/api/im-channels/${encodeURIComponent(fsAccountId)}/chats`, undefined, { cookie: adminCookie })
@@ -622,7 +622,7 @@ export function registerFeishuDingtalkTests(sharedServerSecret) {
       }, { cookie: adminCookie })
       assert.equal(dtClearTpl.status, 200, dtClearTpl.text)
       assert.equal(dtClearTpl.json.cardTemplateId, null)
-      await waitFor(() => dtState.wsSockets.size >= 1, 'DingTalk Stream WS connects to stub')
+      await waitFor(() => dtState.wsSockets.size >= 1 && gatewayServer.reconciler.accountState(dtAccountId)?.healthy === true, 'DingTalk Stream WS connects to stub')
 
       // Verify SYSTEM ping ACK
       for (const sock of dtState.wsSockets) {
