@@ -1399,6 +1399,7 @@ async function uploadBatchFiles(
   let uploaded = 0
   const failures: string[] = []
   let needsCommit = false
+  let commitFailed = false
   try {
     for (let i = 0; i < fileItems.length; i += 1) {
       const item = fileItems[i]
@@ -1425,14 +1426,19 @@ async function uploadBatchFiles(
     }
   } finally {
     if (needsCommit) {
-      await api('POST', '/admin/api/kb/spaces/' + encodeURIComponent(spaceId) + '/commit', {}).catch(() => undefined)
+      try {
+        await api('POST', '/admin/api/kb/spaces/' + encodeURIComponent(spaceId) + '/commit', {})
+      } catch (commitError) {
+        commitFailed = true
+        toast(tf('文档已上传，但同步版本发布失败：{detail}', { detail: errorMessage(commitError) }), 'bad')
+      }
     }
     onProgress?.(fileItems.length, fileItems.length)
     if (uploaded > 0) onDone()
   }
   if (failures.length > 0) {
     toast(tf('已上传 {ok} 个，失败 {fail} 个：{detail}', { ok: uploaded, fail: failures.length, detail: failures.slice(0, 3).join('; ') }), 'bad')
-  } else {
+  } else if (!commitFailed) {
     toast(tf('已上传 {n} 个文档', { n: uploaded }))
   }
 }

@@ -555,7 +555,10 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
         setErrorMsg(remoteErrorMessage(staged.error, t('browse.openFail'), t))
         return
       }
-      const allowDirectOpen = staged.value.safeDirectOpen && isSafeDirectOpenExtension(staged.value.fileName)
+      const stagedBaseName = staged.value.path.split(/[\\/]/).at(-1) ?? ''
+      const allowDirectOpen = staged.value.safeDirectOpen
+        && stagedBaseName !== ''
+        && isSafeDirectOpenExtension(stagedBaseName)
       const opened = allowDirectOpen
         ? await desktopFiles.open({ path: staged.value.path })
         : await desktopFiles.open({ path: staged.value.path, action: 'reveal' })

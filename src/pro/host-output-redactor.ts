@@ -24,6 +24,22 @@ export interface HostOutputRedactor {
   end(): string
 }
 
+const EXTRA_SECRET_RES: Array<[RegExp, string]> = [
+  [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/giu, '$1 [redacted]'],
+  [/\b(?:sk|kb)-dsmatrix-[A-Za-z0-9._-]{4,}/gu, '[redacted]'],
+  [/(["']?\b(?:Set-)?Cookie|X-DSMatrix-(?:Device-Proof|Runner-Lease)\b["']?\s*:\s*)(?!\[redacted\]|<REDACTED_SECRET>)(?:"[^"\r\n]{1,512}"|'[^'\r\n]{1,512}'|[^\r\n"}]+)/giu, '$1[redacted]'],
+  [/\b(dsh-(?:desktop-session|auth-[a-z0-9_-]*)=)[^&#\s"'<>)\]},;]+/giu, '$1[redacted]'],
+  [/([a-z][a-z0-9+.-]*:\/\/)(?!\[redacted\]@)[^/\s@?#]+@/giu, '$1[redacted]@'],
+]
+
+function redactExtraSecrets(text: string): string {
+  let out = text
+  for (const [re, replacement] of EXTRA_SECRET_RES) {
+    out = out.replace(re, replacement)
+  }
+  return out
+}
+
 export function createHostOutputRedactor(): HostOutputRedactor {
   let pending = ''
   let state: 'scan' | 'marker' | 'value' = 'scan'
@@ -82,7 +98,7 @@ export function createHostOutputRedactor(): HostOutputRedactor {
       pending = pending.slice(pending.length - held)
       break
     }
-    return output
+    return redactExtraSecrets(output)
   }
 
   return {

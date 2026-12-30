@@ -62,7 +62,7 @@ function home({ patch = TEMPLATE, credentials, bundles = ['@deepseek-ai/dsh-base
   return dir
 }
 const read = (dir, ...path) => readFileSync(join(dir, ...path), 'utf8')
-const base = { schema: 'dsmatrix/desired-state', version: 1, revision: 1, issuedAt: '2026-11-15T00:00:00Z', organization: { id: 'acme', name: 'Acme' } }
+const base = { schema: 'dsmatrix/desired-state', version: 1, revision: 1, issuedAt: new Date().toISOString(), organization: { id: 'acme', name: 'Acme' } }
 const state = {
   ...base,
   models: { providers: { gw: { api: 'openai-completions', baseURL: 'https://gw.acme.example/v1', credential: 'DSMATRIX_ORG_KEY', models: [{ id: 'm' }] } } },
@@ -735,8 +735,9 @@ describe('enterprise reconcile and controller', () => {
     const renameManaged = join(work, 'rename-managed')
     mkdirSync(renameEnt, { recursive: true })
     mkdirSync(renameManaged, { recursive: true })
-    writeFileSync(join(renameManaged, 'enrollment.json'), JSON.stringify({ schema: 'dsmatrix/enrollment', version: 1, server: 'https://dsh.acme.example', organization: { id: 'acme', name: 'Old Org' }, keys: [generateOrganizationKey().record] }))
-    writeFileSync(join(renameEnt, 'state.json'), JSON.stringify({ receivedAt: Date.now(), source: 'server', state: capState }))
+    const renameOrgKey = generateOrganizationKey()
+    writeFileSync(join(renameManaged, 'enrollment.json'), JSON.stringify({ schema: 'dsmatrix/enrollment', version: 1, server: 'https://dsh.acme.example', organization: { id: 'acme', name: 'Old Org' }, keys: [renameOrgKey.record] }))
+    writeFileSync(join(renameEnt, 'state.json'), JSON.stringify({ receivedAt: Date.now(), source: 'server', state: capState, envelope: signDocument(capState, renameOrgKey.privateKeyPem, renameOrgKey.record.keyId) }))
     const renameCtrl = createEnterpriseController({
       clientHome: renameClient, managedDir: renameManaged, clientVersion: '1.0.0', chinese: () => true,
       policyPluginAvailable: () => true, secrets: () => PLAIN_CODEC, openBrowser: async () => {},
@@ -744,6 +745,12 @@ describe('enterprise reconcile and controller', () => {
     })
     assert.equal(renameCtrl.status().organization, 'Acme Renamed', 'status() reads latest organization name from cached DesiredState')
     assert.equal(renameCtrl.personalOption(), 'Acme Renamed', 'personalOption() reads latest organization name from cached DesiredState')
+    // Tampering with envelope signature or replacing state with unsigned content must be rejected by readCache().
+    writeFileSync(join(renameEnt, 'state.json'), JSON.stringify({ receivedAt: Date.now(), source: 'server', state: capState }))
+    assert.equal(renameCtrl.currentDesiredState(), undefined, 'unsigned server state.json must be rejected by readCache()')
+    const badSigned = signDocument({ ...capState, organization: { id: 'acme', name: 'Tampered Org' } }, generateOrganizationKey().privateKeyPem)
+    writeFileSync(join(renameEnt, 'state.json'), JSON.stringify({ receivedAt: Date.now(), source: 'server', state: capState, envelope: badSigned }))
+    assert.equal(renameCtrl.currentDesiredState(), undefined, 'server state.json signed by untrusted key must be rejected by readCache()')
     renameCtrl.stop()
     console.log('✓ aligned model capabilities reconcile into dsh-llm-pi-ai and org rename syncs in status()')
   })
@@ -2760,6 +2767,7 @@ describe('enterprise reconcile and controller', () => {
       receivedAt: Date.now(),
       source: 'server',
       state: desiredPayload.payload,
+      envelope: desiredPayload,
     }))
     const missingCtrl = createEnterpriseController({
       clientHome: missingHome,
@@ -4698,16 +4706,18 @@ describe('enterprise reconcile and controller', () => {
         user: { id: 'u-vdi', email: 'vdi@example.test', name: 'VDI User' },
         sealed: 'NEW_DPAPI_SESSION',
       }))
+      const vdiCachedState = {
+        schema: 'dsmatrix/desired-state',
+        version: 1,
+        revision: 1,
+        issuedAt: new Date().toISOString(),
+        organization: { id: 'vdi-org', name: 'VDI Org' },
+      }
       writeFileSync(join(entWatch, 'state.json'), JSON.stringify({
         receivedAt: Date.now(),
         source: 'server',
-        state: {
-          schema: 'dsmatrix/desired-state',
-          version: 1,
-          revision: 1,
-          issuedAt: new Date().toISOString(),
-          organization: { id: 'vdi-org', name: 'VDI Org' },
-        },
+        state: vdiCachedState,
+        envelope: signDocument(vdiCachedState, org.privateKeyPem),
       }))
       const ctrlWatch = createEnterpriseController({
         clientHome: clientWatch,

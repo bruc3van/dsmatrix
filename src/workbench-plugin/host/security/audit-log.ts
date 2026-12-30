@@ -18,6 +18,35 @@ const MAX_DAILY_LOG_BYTES = 2 * 1024 * 1024
 const RETENTION_DAYS = 30
 const MAX_ENTERPRISE_QUEUE_LINES = 500
 const KEEP_ENTERPRISE_QUEUE_LINES = 400
+const QUEUE_LOCK_STALE_MS = 10_000
+const QUEUE_LOCK_WAIT_ARRAY = new Int32Array(new SharedArrayBuffer(4))
+
+function withQueueFileLock<T>(queueFilePath: string, fn: () => T): T {
+  const lockPath = `${queueFilePath}.lock`
+  const deadline = Date.now() + 2_000
+  let acquired = false
+  while (Date.now() < deadline) {
+    try {
+      writeFileSync(lockPath, String(process.pid), { flag: 'wx', mode: 0o600 })
+      acquired = true
+      break
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code !== 'EEXIST') throw err
+      const st = safeStat(lockPath)
+      if (st !== undefined && Date.now() - Number(st.mtimeMs) > QUEUE_LOCK_STALE_MS) {
+        safeRemoveFile(lockPath)
+        continue
+      }
+      Atomics.wait(QUEUE_LOCK_WAIT_ARRAY, 0, 0, 15)
+    }
+  }
+  try {
+    return fn()
+  } finally {
+    if (acquired) safeRemoveFile(lockPath)
+  }
+}
 
 function todayKey(now = new Date()): string {
   const y = now.getFullYear()
@@ -98,60 +127,62 @@ function writeEnterpriseQueueEntry(
   },
 ): void {
   mkdirSync(dirname(queueFilePath), { recursive: true })
-  let lines: string[] = []
-  if (existsSync(queueFilePath)) {
-    lines = readFileSync(queueFilePath, 'utf8').split('\n').filter(Boolean)
-  }
-  if (lines.length >= MAX_ENTERPRISE_QUEUE_LINES) {
-    const dropCount = lines.length - KEEP_ENTERPRISE_QUEUE_LINES + 1
-    const dropped = lines.slice(0, dropCount)
-    const kept = lines.slice(dropCount)
-    let firstDroppedAt = entry.at
-    let lastDroppedAt = entry.at
-    let existingDroppedCount = 0
-    const parsedKept: string[] = []
+  withQueueFileLock(queueFilePath, () => {
+    let lines: string[] = []
+    if (existsSync(queueFilePath)) {
+      lines = readFileSync(queueFilePath, 'utf8').split('\n').filter(Boolean)
+    }
+    if (lines.length >= MAX_ENTERPRISE_QUEUE_LINES) {
+      const dropCount = lines.length - KEEP_ENTERPRISE_QUEUE_LINES + 1
+      const dropped = lines.slice(0, dropCount)
+      const kept = lines.slice(dropCount)
+      let firstDroppedAt = entry.at
+      let lastDroppedAt = entry.at
+      let existingDroppedCount = 0
+      const parsedKept: string[] = []
 
-    for (const line of dropped) {
-      try {
-        const obj = JSON.parse(line) as { at?: unknown; action?: unknown; detail?: { droppedCount?: unknown; firstDroppedAt?: unknown } }
-        if (obj.action === 'security.queue_dropped' && typeof obj.detail?.droppedCount === 'number') {
-          existingDroppedCount += obj.detail.droppedCount
-          if (typeof obj.detail.firstDroppedAt === 'string') firstDroppedAt = obj.detail.firstDroppedAt
-        } else {
-          existingDroppedCount += 1
-          if (typeof obj.at === 'string') {
-            if (firstDroppedAt === entry.at) firstDroppedAt = obj.at
-            lastDroppedAt = obj.at
+      for (const line of dropped) {
+        try {
+          const obj = JSON.parse(line) as { at?: unknown; action?: unknown; detail?: { droppedCount?: unknown; firstDroppedAt?: unknown } }
+          if (obj.action === 'security.queue_dropped' && typeof obj.detail?.droppedCount === 'number') {
+            existingDroppedCount += obj.detail.droppedCount
+            if (typeof obj.detail.firstDroppedAt === 'string') firstDroppedAt = obj.detail.firstDroppedAt
+          } else {
+            existingDroppedCount += 1
+            if (typeof obj.at === 'string') {
+              if (firstDroppedAt === entry.at) firstDroppedAt = obj.at
+              lastDroppedAt = obj.at
+            }
           }
+        } catch (_corruptLineErr) {
+          existingDroppedCount += 1
         }
-      } catch (_corruptLineErr) {
-        existingDroppedCount += 1
       }
-    }
-    for (const line of kept) parsedKept.push(line)
+      for (const line of kept) parsedKept.push(line)
 
-    const summaryLine = JSON.stringify({
-      at: new Date().toISOString(),
-      action: 'security.queue_dropped',
-      target: 'client-security-queue',
-      detail: {
-        droppedCount: existingDroppedCount,
-        firstDroppedAt,
-        lastDroppedAt,
-      },
-    })
-    const nextContent = [summaryLine, ...parsedKept, JSON.stringify(entry)].join('\n') + '\n'
-    const tmp = `${queueFilePath}.${String(process.pid)}.${randomBytes(6).toString('hex')}.tmp`
-    writeFileSync(tmp, nextContent, { flag: 'wx', mode: 0o600 })
-    try {
-      renameSync(tmp, queueFilePath)
-    } catch (renameErr) {
-      safeRemoveFile(tmp)
-      throw renameErr
+      const summaryLine = JSON.stringify({
+        at: new Date().toISOString(),
+        action: 'security.queue_dropped',
+        target: 'client-security-queue',
+        detail: {
+          droppedCount: existingDroppedCount,
+          firstDroppedAt,
+          lastDroppedAt,
+        },
+      })
+      const nextContent = [summaryLine, ...parsedKept, JSON.stringify(entry)].join('\n') + '\n'
+      const tmp = `${queueFilePath}.${String(process.pid)}.${randomBytes(6).toString('hex')}.tmp`
+      writeFileSync(tmp, nextContent, { flag: 'wx', mode: 0o600 })
+      try {
+        renameSync(tmp, queueFilePath)
+      } catch (renameErr) {
+        safeRemoveFile(tmp)
+        throw renameErr
+      }
+      return
     }
-    return
-  }
-  appendFileSync(queueFilePath, JSON.stringify(entry) + '\n', { mode: 0o600 })
+    appendFileSync(queueFilePath, JSON.stringify(entry) + '\n', { mode: 0o600 })
+  })
 }
 
 export function appendEnterpriseQueueEvent(
@@ -165,8 +196,9 @@ export function appendEnterpriseQueueEvent(
 ): void {
   try {
     writeEnterpriseQueueEntry(queueFilePath, entry)
-  } catch (_queueWriteErr) {
-    // Never fail tool guard if disk log is unavailable.
+  } catch (queueWriteErr) {
+    // Never fail tool guard if disk log is unavailable, but emit a single diagnostic warning.
+    console.warn('[security-audit] failed to append enterprise queue event:', queueWriteErr instanceof Error ? queueWriteErr.message : String(queueWriteErr))
   }
 }
 

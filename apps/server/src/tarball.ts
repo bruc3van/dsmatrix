@@ -214,14 +214,35 @@ async function walkTarStream(raw: Buffer, maxDecompressedBytes: number): Promise
     return out
   }
 
+  let zeroBlocks = 0
+  let seenTrailerNonZero = false
+  const seenLowerPaths = new Set<string>()
+  const validateCandidatePath = (raw: string): string => {
+    const cleaned = normalizeArchivePath(raw)
+    if (cleaned !== '' && (cleaned.startsWith('/') || cleaned.includes('\0'))) {
+      throw new HttpError(422, 'invalid_package', 'unsafe tar entry path')
+    }
+    return cleaned
+  }
+
   const processBuffer = (): void => {
-    while (!doneArchive) {
+    while (true) {
       if (state.kind === 'header') {
         if (pendingLen < 512) return
         const header = consumeBytes(512)
-        if (header.every(byte => byte === 0)) {
+        const isZeroBlock = header.every(byte => byte === 0)
+        if (doneArchive) {
+          if (!isZeroBlock) {
+            seenTrailerNonZero = true
+            throw new HttpError(422, 'invalid_package', 'unexpected data after tar EOF marker')
+          }
+          zeroBlocks += 1
+          continue
+        }
+        if (isZeroBlock) {
+          zeroBlocks += 1
           doneArchive = true
-          return
+          continue
         }
         if (!verifyTarChecksum(header)) {
           throw new HttpError(422, 'invalid_package', 'corrupted tar header checksum')
@@ -236,7 +257,12 @@ async function walkTarStream(raw: Buffer, maxDecompressedBytes: number): Promise
         const combined = rawPrefix !== '' ? rawPrefix + '/' + rawName : rawName
         let size = readTarOctal(header, 124, 12)
         const paxSize = nextPax['size'] ?? globalPax['size']
-        if (paxSize !== undefined && /^\d+$/.test(paxSize)) size = Number(paxSize)
+        if (paxSize !== undefined) {
+          if (!/^\d+$/.test(paxSize)) {
+            throw new HttpError(422, 'invalid_package', 'invalid PAX entry size')
+          }
+          size = Number(paxSize)
+        }
         if (!Number.isSafeInteger(size) || size < 0) {
           throw new HttpError(422, 'invalid_package', 'invalid tar entry size')
         }
@@ -250,18 +276,44 @@ async function walkTarStream(raw: Buffer, maxDecompressedBytes: number): Promise
           continue
         }
 
-        const candidatePath = nextLongName ?? nextPax['path'] ?? globalPax['path'] ?? combined
+        const longNameVal = nextLongName
+        const paxPathVal = nextPax['path']
+        const globalPaxPathVal = globalPax['path']
         nextLongName = undefined
         nextPax = {}
         if (typeFlag === 'V' || typeFlag === 'D') {
           state = { kind: 'skip', remaining: size + padding }
           continue
         }
-        const cleanPath = normalizeArchivePath(candidatePath)
+        // Validate every supplied path header to prevent parser-differential Tar Slip across extractors.
+        const hasOverrideHeader = longNameVal !== undefined || paxPathVal !== undefined || globalPaxPathVal !== undefined
+        const ustarTruncated = rawName.length >= 100 && hasOverrideHeader
+        const cleanUstar = ustarTruncated ? '' : validateCandidatePath(combined)
+        if (ustarTruncated && combined.split(/[\\/]+/u).includes('..')) {
+          throw new HttpError(422, 'invalid_package', 'unsafe USTAR path traversal')
+        }
+        const cleanLong = longNameVal !== undefined ? validateCandidatePath(longNameVal) : undefined
+        const cleanPax = paxPathVal !== undefined ? validateCandidatePath(paxPathVal) : undefined
+        const cleanGlobalPax = globalPaxPathVal !== undefined ? validateCandidatePath(globalPaxPathVal) : undefined
+        if (cleanLong !== undefined && cleanPax !== undefined && cleanLong !== cleanPax) {
+          throw new HttpError(422, 'invalid_package', 'conflicting GNU LongName and PAX path headers')
+        }
+        if (cleanGlobalPax !== undefined && cleanLong !== undefined && cleanGlobalPax !== cleanLong) {
+          throw new HttpError(422, 'invalid_package', 'conflicting global PAX and GNU LongName path headers')
+        }
+        if (cleanGlobalPax !== undefined && cleanPax !== undefined && cleanGlobalPax !== cleanPax) {
+          throw new HttpError(422, 'invalid_package', 'conflicting global PAX and PAX path headers')
+        }
+        const cleanPath = cleanPax ?? cleanGlobalPax ?? cleanLong ?? cleanUstar
         if (cleanPath === '') {
           state = { kind: 'skip', remaining: size + padding }
           continue
         }
+        const lowerPath = cleanPath.toLowerCase()
+        if (seenLowerPaths.has(lowerPath)) {
+          throw new HttpError(422, 'invalid_package', 'duplicate entry path in tar archive')
+        }
+        seenLowerPaths.add(lowerPath)
         if (entries.length >= MAX_TAR_ENTRIES) {
           throw new HttpError(413, 'tarball_too_many_entries', `tar archive exceeds maximum entry count (${String(MAX_TAR_ENTRIES)})`)
         }
@@ -300,7 +352,7 @@ async function walkTarStream(raw: Buffer, maxDecompressedBytes: number): Promise
 
       const content = state.chunks.length === 0 ? Buffer.alloc(0) : (state.chunks.length === 1 ? (state.chunks[0] as Buffer) : Buffer.concat(state.chunks, state.size))
       if (state.typeFlag === 'L') {
-        nextLongName = content.toString('utf8').replace(/\0.*$/, '')
+        nextLongName = content.toString('utf8').replace(/\0+$/, '')
       } else if (state.typeFlag === 'x') {
         nextPax = parsePaxRecords(content)
       } else if (state.typeFlag === 'g') {
@@ -319,7 +371,7 @@ async function walkTarStream(raw: Buffer, maxDecompressedBytes: number): Promise
       if (totalBytes > maxDecompressedBytes) {
         throw new HttpError(413, 'package_too_large', 'decompressed package exceeds size limit')
       }
-      if (!doneArchive && buf.length > 0) {
+      if (buf.length > 0) {
         pending.push(buf)
         pendingLen += buf.length
         processBuffer()
@@ -335,8 +387,8 @@ async function walkTarStream(raw: Buffer, maxDecompressedBytes: number): Promise
   if (totalBytes === 0 || totalBytes % 512 !== 0) {
     throw new HttpError(422, 'invalid_package', 'invalid tar archive alignment')
   }
-  if (!doneArchive && (state.kind !== 'header' || pendingLen > 0)) {
-    throw new HttpError(422, 'invalid_package', 'truncated tar entry')
+  if (seenTrailerNonZero || !doneArchive || zeroBlocks < 2) {
+    throw new HttpError(422, 'invalid_package', 'invalid tar EOF marker')
   }
   return { entries, files }
 }

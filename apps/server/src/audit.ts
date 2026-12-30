@@ -81,6 +81,13 @@ async function writeAuditBatch(tx: Db, tenantId: string, inputs: readonly Prepar
   await lockAuditChain(tx, tenantId)
   const tip = await tx.get<{ seq: number; hash: string }>(
     'SELECT seq, hash FROM audit_events WHERE tenant_id = $1 ORDER BY seq DESC LIMIT 1', [tenantId])
+  if (tip === undefined) {
+    const checkpoint = await tx.get<{ seq: number; hash: string }>(
+      'SELECT seq, hash FROM audit_checkpoints WHERE tenant_id = $1', [tenantId])
+    if (checkpoint !== undefined) {
+      throw new Error('audit_chain_truncated_after_checkpoint: refusing to restart audit sequence from 1')
+    }
+  }
   let prevSeq = tip?.seq ?? 0
   let prevHash = tip?.hash ?? GENESIS
   const receivedAt = Date.now()
@@ -274,6 +281,9 @@ export async function verifyAudit(db: Db, tenantId: string): Promise<{ ok: true;
         seen += 1
       }
       if (rows.length < VERIFY_AUDIT_BATCH_SIZE) break
+    }
+    if (checkpoint !== undefined && seen === 0) {
+      return { ok: false, brokenAt: checkpoint.seq + 1, events: 0 }
     }
     return { ok: true, events: seen }
   }, { isolation: 'repeatable_read_ro' })

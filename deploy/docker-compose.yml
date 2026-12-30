@@ -132,7 +132,7 @@ services:
     volumes:
       - ./litellm.yaml:/app/config.yaml:ro
     ports:
-      - "${LITELLM_PORT:-4000}:4000"
+      - "127.0.0.1:${LITELLM_PORT:-4000}:4000"
     depends_on:
       postgres:
         condition: service_healthy

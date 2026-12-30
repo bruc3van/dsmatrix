@@ -13,7 +13,7 @@
  * @module @dsmatrix/server/identity/sync
  */
 
-import { appendAuditInTransaction } from '../audit.ts'
+import { appendAuditInTransaction, lockAuditChain } from '../audit.ts'
 import { newId } from '../crypto.ts'
 import { leaderLockId, retryTransaction, type Db } from '../db.ts'
 import { HttpError } from '../http.ts'
@@ -195,6 +195,7 @@ export function createDirectorySync(options: DirectorySyncOptions) {
 
   async function apply(planned: SyncPlan): Promise<void> {
     const disabled = await retryTransaction(db, async (tx) => {
+      await lockAuditChain(tx, tenantId)
       const now = Date.now()
       const departmentId = new Map((await tx.all<{ id: string; external_id: string }>('SELECT id, external_id FROM departments WHERE tenant_id = $1 AND source = $2', [tenantId, source])).map(dep => [dep.external_id, dep.id]))
       for (const dep of planned.departments.create) {
@@ -277,7 +278,7 @@ export function createDirectorySync(options: DirectorySyncOptions) {
       }
       await store.bumpConfigAndKbRevision(tx)
       return planned.users.disable.map(person => person.id)
-    })
+    }, { isolation: 'read_committed' })
     store.invalidateCache()
     if (options.onTopologyChanged !== undefined && (planned.departments.remove.length > 0 || planned.users.update.some(u => u.fields.includes('department')))) {
       await options.onTopologyChanged()

@@ -24,6 +24,7 @@ import type { ServerConfig } from './config.ts'
 import { newId, randomToken, safeEqual, sha256, type Sealer } from './crypto.ts'
 import { retryTransaction, type Db } from './db.ts'
 import { cancelResponseBody, HttpError } from './http.ts'
+import { safeOutboundFetch } from './outbound-guard.ts'
 import type { User } from './store.ts'
 import { parsePluginTarball } from './tarball.ts'
 
@@ -473,8 +474,21 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
   async function download(url: string): Promise<{ raw: string; doc: SourceDocument }> {
     let response: Response
     try {
-      response = await fetchImpl(url, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(30_000) })
+      response = await safeOutboundFetch(
+        url,
+        {
+          headers: { accept: 'application/json' },
+          redirect: 'error',
+          signal: AbortSignal.timeout(30_000),
+        },
+        {
+          allowedProtocols: ['https:', 'http:'],
+          allowPrivateEndpoints: config.allowPrivateEndpoints === true,
+        },
+        fetchImpl,
+      )
     } catch (error) {
+      if (error instanceof HttpError) throw error
       throw new HttpError(502, 'index_unreachable', error instanceof Error ? error.message : String(error))
     }
     if (!response.ok) {

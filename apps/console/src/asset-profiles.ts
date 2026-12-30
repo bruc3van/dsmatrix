@@ -1,6 +1,6 @@
 // Shared dialog for linking a library asset (skill, MCP, or catalog model) to one or more profiles in place.
 import { t, tf } from './i18n.ts'
-import { api, isApiError } from './api.ts'
+import { api, errorMessage, isApiError } from './api.ts'
 import { companyModelRoute, isCatalogRoute, modelEntryFromCatalog } from './page-profiles.ts'
 import { badge, busy, button, callout, checkboxCard, empty, h, openDialog, toast } from './ui.ts'
 import type {
@@ -206,18 +206,25 @@ export function openAssetProfilesDialog(
                     ? tf('关联 {name}', { name: titleLabel })
                     : tf('移除 {name}', { name: titleLabel }),
                 })
+                profile.current_version = (profile.current_version ?? 0) + 1
+                if (include) initialSelected.add(profile.id)
+                else initialSelected.delete(profile.id)
                 updatedCount += 1
               } catch (error) {
+                const savedPrefix = updatedCount > 0
+                  ? tf('已先更新 {n} 个场景包；', { n: updatedCount })
+                  : ''
                 if (isApiError(error) && error.code === 'profile_conflict') {
-                  toast(tf('场景包「{name}」已被其他管理员更新，请刷新后重试', { name: profile.name }), 'bad')
-                  if (updatedCount > 0) {
-                    close(true)
-                    if (typeof onSaved === 'function') await onSaved()
-                    else await ctx.refresh()
-                  }
-                  return
+                  toast(savedPrefix + tf('场景包「{name}」已被其他管理员更新，请刷新后重试', { name: profile.name }), 'bad')
+                } else {
+                  toast(savedPrefix + tf('更新场景包「{name}」失败：{detail}', { name: profile.name, detail: errorMessage(error) }), 'bad')
                 }
-                throw error
+                if (updatedCount > 0) {
+                  close(true)
+                  if (typeof onSaved === 'function') await onSaved()
+                  else await ctx.refresh()
+                }
+                return
               }
             }
             toast(tf('已更新 {n} 个场景包的关联配置', { n: updatedCount }))

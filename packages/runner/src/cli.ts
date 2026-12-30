@@ -220,21 +220,35 @@ async function main(): Promise<void> {
     const userStateFile = getStringFlag(flags, 'state') ?? join(dataDir, 'user-state.enc.json')
     const workspaceId = getStringFlag(flags, 'workspace-id') ?? process.env['DSMATRIX_WORKSPACE_ID']?.trim()
     const ticketSecret = process.env['DSMATRIX_WEB_TICKET_SECRET']?.trim()
+    delete process.env['DSMATRIX_WEB_TICKET_SECRET']
+    const stateKey = process.env['DSMATRIX_WEB_STATE_KEY']?.trim()
+    delete process.env['DSMATRIX_WEB_STATE_KEY']
     const bootstrapToken = process.env['DSMATRIX_WEB_BOOTSTRAP_TOKEN']?.trim()
     delete process.env['DSMATRIX_WEB_BOOTSTRAP_TOKEN']
+    const hasExplicitMasterKey = Boolean(process.env['DSMATRIX_RUNNER_MASTER_KEY']?.trim() || process.env['DSMATRIX_RUNNER_MASTER_KEY_FILE']?.trim())
     const masterKey = webManaged
-      ? (process.env['DSMATRIX_RUNNER_MASTER_KEY']?.trim() || process.env['DSMATRIX_RUNNER_MASTER_KEY_FILE']?.trim()
+      ? (hasExplicitMasterKey
           ? resolveUserMasterKey()
-          : (ticketSecret !== undefined && ticketSecret !== '' && workspaceId !== undefined && workspaceId !== ''
-              ? deriveManagedMasterKey(ticketSecret, workspaceId)
-              : resolveUserMasterKey()))
+          : (stateKey !== undefined && stateKey !== '' && workspaceId !== undefined && workspaceId !== ''
+              ? deriveManagedMasterKey(stateKey, workspaceId)
+              : (ticketSecret !== undefined && ticketSecret !== '' && workspaceId !== undefined && workspaceId !== ''
+                  ? deriveManagedMasterKey(ticketSecret, workspaceId)
+                  : resolveUserMasterKey())))
       : resolveUserMasterKey()
+    const legacyMasterKey = webManaged && !hasExplicitMasterKey
+      && stateKey !== undefined && stateKey !== ''
+      && ticketSecret !== undefined && ticketSecret !== ''
+      && workspaceId !== undefined && workspaceId !== ''
+      && stateKey !== ticketSecret
+      ? deriveManagedMasterKey(ticketSecret, workspaceId)
+      : undefined
     delete process.env['DSMATRIX_RUNNER_MASTER_KEY']
 
     const session = await resolveWebHostSession({
       webManaged,
       userStateFile,
       masterKey,
+      ...(legacyMasterKey !== undefined ? { legacyMasterKey } : {}),
       ...(workspaceId !== undefined ? { workspaceId } : {}),
       ...(bootstrapToken !== undefined ? { bootstrapToken } : {}),
       serverUrl: process.env['DSMATRIX_SERVER_URL']?.trim(),

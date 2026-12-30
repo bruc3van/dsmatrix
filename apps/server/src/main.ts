@@ -28,6 +28,17 @@ if (process.argv[2] === 'recover-admin') {
   } finally {
     await db.close()
   }
+} else if (process.argv[2] === 'disable-three-admin') {
+  try {
+    await migrate(db)
+    const store = createStore(db, config.tenant.id, createSealer(config.secret))
+    const changed = await store.disableThreeAdminMode()
+    console.log(changed
+      ? 'Three-admin separation mode has been disabled.'
+      : 'Three-admin separation mode was already disabled.')
+  } finally {
+    await db.close()
+  }
 } else {
   const app = await createApp({ config, db })
   const address = await app.listen()

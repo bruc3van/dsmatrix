@@ -446,7 +446,7 @@ function parseSkillFilesObject(raw: unknown, at: string): Record<string, string>
   let totalBytes = 0
   const encoder = new TextEncoder()
   for (const [file, content] of fileEntries) {
-    if (FORBIDDEN_SKILL_KEYS.has(file) || file.split('/').some(part => FORBIDDEN_SKILL_KEYS.has(part))) {
+    if (FORBIDDEN_SKILL_KEYS.has(file.toLowerCase()) || file.split('/').some(part => FORBIDDEN_SKILL_KEYS.has(part.toLowerCase()))) {
       fail(at + '.' + file, 'uses a reserved file name')
     }
     skillPath(file, at + '.' + file)
@@ -865,7 +865,51 @@ function parseSecurity(value: unknown, path: string): DesiredSecurityPolicy {
       if (e['intranetSuffixes'] !== undefined) egress.intranetSuffixes = stringArray(e['intranetSuffixes'], path + '.network.egress.intranetSuffixes', { max: 128 })
       if (e['remoteHttpEffect'] !== undefined) egress.remoteHttpEffect = parseRuleEffect(e['remoteHttpEffect'], path + '.network.egress.remoteHttpEffect')
       if (e['onNonInteractive'] !== undefined) egress.onNonInteractive = parseNonInteractive(e['onNonInteractive'], path + '.network.egress.onNonInteractive')
-      if (e['allowedCidrs'] !== undefined) egress.allowedCidrs = stringArray(e['allowedCidrs'], path + '.network.egress.allowedCidrs', { max: 64 })
+      if (e['allowedCidrs'] !== undefined) {
+        const isStrictIpv4 = (addr: string): boolean => {
+          const octets = addr.split('.')
+          return octets.length === 4 && octets.every(part => /^(?:0|[1-9]\d{0,2})$/u.test(part) && Number(part) <= 255)
+        }
+        const isStrictIpv6 = (addr: string): boolean => {
+          if (addr === '' || addr.includes('%')) return false
+          const halves = addr.split('::')
+          if (halves.length > 2) return false
+          const parseSide = (side: string): number | undefined => {
+            if (side === '') return 0
+            const tokens = side.split(':')
+            let groups = 0
+            for (let i = 0; i < tokens.length; i += 1) {
+              const tok = tokens[i] ?? ''
+              if (tok.includes('.')) {
+                if (i !== tokens.length - 1 || !isStrictIpv4(tok)) return undefined
+                groups += 2
+              } else {
+                if (!/^[0-9a-f]{1,4}$/iu.test(tok)) return undefined
+                groups += 1
+              }
+            }
+            return groups
+          }
+          const left = parseSide(halves[0] ?? '')
+          if (left === undefined) return false
+          if (halves.length === 1) return left === 8
+          const right = parseSide(halves[1] ?? '')
+          return right !== undefined && left + right < 8
+        }
+        const cidrs = stringArray(e['allowedCidrs'], path + '.network.egress.allowedCidrs', { max: 64 })
+        for (const cidr of cidrs) {
+          const slash = cidr.indexOf('/')
+          const prefixRaw = slash > 0 && slash === cidr.lastIndexOf('/') ? cidr.slice(slash + 1).trim() : ''
+          const netPart = slash > 0 ? cidr.slice(0, slash).trim() : ''
+          const validPrefix = /^(?:0|[1-9]\d{0,2})$/u.test(prefixRaw)
+          const isIpv4Cidr = validPrefix && isStrictIpv4(netPart) && Number(prefixRaw) <= 32
+          const isIpv6Cidr = validPrefix && netPart.includes(':') && isStrictIpv6(netPart) && Number(prefixRaw) <= 128
+          if (!isIpv4Cidr && !isIpv6Cidr) {
+            fail(path + '.network.egress.allowedCidrs', 'contains invalid CIDR: ' + cidr)
+          }
+        }
+        egress.allowedCidrs = cidrs
+      }
       if (e['hostnameAllowlist'] !== undefined) egress.hostnameAllowlist = stringArray(e['hostnameAllowlist'], path + '.network.egress.hostnameAllowlist', { max: 255 })
       out.network = { egress }
     }

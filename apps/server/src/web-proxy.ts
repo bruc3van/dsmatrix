@@ -76,6 +76,8 @@ export interface VncLaunchTicketPayload {
 
 export interface UpstreamVncTicketPayload {
   v: 1
+  purpose: 'vnc'
+  jti: string
   tenantId: string
   workspaceId: string
   approvalId: string
@@ -143,8 +145,14 @@ export function verifyVncLaunchTicket(
 
 export function signUpstreamVncTicket(secret: string, payload: UpstreamVncTicketPayload): string {
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')
-  const sig = createHmac('sha256', secret).update(encoded).digest('base64url')
+  const sig = createHmac('sha256', secret).update(`vnc:${encoded}`).digest('base64url')
   return `${encoded}.${sig}`
+}
+
+export function deriveWorkspaceStateKey(serverSecret: string, workspaceId: string): string {
+  return createHmac('sha256', serverSecret)
+    .update(`dsmatrix:web-workspace-state-key:${workspaceId}`)
+    .digest('hex')
 }
 
 export function deriveWorkspaceTicketSecret(serverSecret: string, workspaceId: string): string {
@@ -255,8 +263,8 @@ export interface WebProxyDeps {
   sessionSweepIntervalMs?: number
 }
 
-function writeMaskedWsBinaryFrame(socket: Duplex, payload: Buffer): void {
-  if (socket.destroyed || payload.byteLength === 0) return
+function writeMaskedWsBinaryFrame(socket: Duplex, payload: Buffer): boolean {
+  if (socket.destroyed || payload.byteLength === 0) return true
   const len = payload.byteLength
   let headerLen = 2
   if (len >= 65_536) headerLen = 10
@@ -278,14 +286,32 @@ function writeMaskedWsBinaryFrame(socket: Duplex, payload: Buffer): void {
   for (let i = 0; i < len; i += 1) {
     frame[payloadOffset + i] = (payload[i] ?? 0) ^ (mask[i & 3] ?? 0)
   }
-  socket.write(frame)
+  return socket.write(frame)
 }
+
+const MAX_READONLY_VNC_BACKLOG_BYTES = 4 * 1024 * 1024
 
 function createReadOnlyRfbClientFilter(
   upstreamSocket: Duplex,
   onProtocolError: () => void,
   onForwardedFrame?: () => void,
+  clientSocket?: Duplex,
 ): (chunk: Buffer) => void {
+  let drainAttached = false
+  const handleBackpressure = (ok: boolean): void => {
+    if (upstreamSocket.writableLength > MAX_READONLY_VNC_BACKLOG_BYTES) {
+      fail()
+      return
+    }
+    if (!ok && clientSocket !== undefined && !clientSocket.destroyed && !drainAttached) {
+      drainAttached = true
+      clientSocket.pause()
+      upstreamSocket.once('drain', () => {
+        drainAttached = false
+        if (!failed && !clientSocket.destroyed) clientSocket.resume()
+      })
+    }
+  }
   let wsQueue: Buffer[] = []
   let wsQueueBytes = 0
   let rfbBuf: Buffer = Buffer.alloc(0)
@@ -350,7 +376,7 @@ function createReadOnlyRfbClientFilter(
   }
 
   const forwardRfb = (msg: Buffer): void => {
-    writeMaskedWsBinaryFrame(upstreamSocket, msg)
+    handleBackpressure(writeMaskedWsBinaryFrame(upstreamSocket, msg))
     onForwardedFrame?.()
   }
 
@@ -504,7 +530,7 @@ function createReadOnlyRfbClientFilter(
       const frame = takeWsBytes(frameLen)
 
       if (opcode >= 8) {
-        if (!upstreamSocket.destroyed) upstreamSocket.write(frame)
+        if (!upstreamSocket.destroyed) handleBackpressure(upstreamSocket.write(frame))
         continue
       }
       const mask0 = frame[offset] ?? 0
@@ -758,6 +784,7 @@ export function createWebProxy(deps: WebProxyDeps) {
               DSMATRIX_USER_ID: current.user_id,
               DSMATRIX_WORKSPACE_ID: current.id,
               DSMATRIX_WEB_TICKET_SECRET: ticketSecret,
+              DSMATRIX_WEB_STATE_KEY: deriveWorkspaceStateKey(config.secret, current.id),
               ...(isVirtualDesktop ? { DSMATRIX_VIRTUAL_DESKTOP: '1', DSMATRIX_VNC_PORT: String(tierSpec.vncPort ?? 6080) } : {}),
               ...(deviceId !== null ? { DSMATRIX_DEVICE_ID: deviceId } : {}),
               ...(bootstrapToken !== undefined ? { DSMATRIX_WEB_BOOTSTRAP_TOKEN: bootstrapToken } : {}),
@@ -857,6 +884,7 @@ export function createWebProxy(deps: WebProxyDeps) {
             DSMATRIX_USER_ID: workspace.user_id,
             DSMATRIX_WORKSPACE_ID: workspace.id,
             DSMATRIX_WEB_TICKET_SECRET: ticketSecret,
+            DSMATRIX_WEB_STATE_KEY: deriveWorkspaceStateKey(config.secret, workspace.id),
             ...(isVirtualDesktop ? { DSMATRIX_VIRTUAL_DESKTOP: '1', DSMATRIX_VNC_PORT: String(tierSpec.vncPort ?? 6080) } : {}),
             ...(deviceId !== null ? { DSMATRIX_DEVICE_ID: deviceId } : {}),
             ...(bootstrapToken !== undefined ? { DSMATRIX_WEB_BOOTSTRAP_TOKEN: bootstrapToken } : {}),
@@ -1960,6 +1988,8 @@ export function createWebProxy(deps: WebProxyDeps) {
       deriveWorkspaceTicketSecret(config.secret, workspace.id),
       {
         v: 1,
+        purpose: 'vnc',
+        jti: randomBytes(16).toString('base64url'),
         tenantId: store.tenantId,
         workspaceId: workspace.id,
         approvalId: approval.id,
@@ -2038,13 +2068,15 @@ export function createWebProxy(deps: WebProxyDeps) {
           if (canDecide) {
             clientSocket.on('data', touchGui)
             clientSocket.pipe(upstreamSocket)
+            upstreamSocket.resume()
+            clientSocket.resume()
           } else {
-            const filterClientChunk = createReadOnlyRfbClientFilter(upstreamSocket, cleanup, touchGui)
-            if (head.byteLength > 0) filterClientChunk(head)
+            const filterClientChunk = createReadOnlyRfbClientFilter(upstreamSocket, cleanup, touchGui, clientSocket)
             clientSocket.on('data', filterClientChunk)
+            upstreamSocket.resume()
+            clientSocket.resume()
+            if (head.byteLength > 0) filterClientChunk(head)
           }
-          upstreamSocket.resume()
-          clientSocket.resume()
         }, () => {
           cleanup()
         })

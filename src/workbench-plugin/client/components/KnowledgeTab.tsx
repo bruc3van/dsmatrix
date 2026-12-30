@@ -459,7 +459,9 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
     | null
   >(null)
   const [deleteDialog, setDeleteDialog] = useState<{ kind: 'doc'; docId: string; name: string } | { kind: 'folder'; path: string; recursive: boolean } | null>(null)
-  const [sharersDialog, setSharersDialog] = useState<{ pathPrefix: string; members: WorkbenchKnowledgeSpaceMember[]; selectedIds: Set<string>; query: string; loading: boolean } | null>(null)
+  const [sharersDialog, setSharersDialog] = useState<{ spaceId: string; pathPrefix: string; members: WorkbenchKnowledgeSpaceMember[]; selectedIds: Set<string>; query: string; loading: boolean } | null>(null)
+  const sharersRequestIdRef = useRef(0)
+  const activeSpaceIdRef = useRef<string | null>(null)
   const [spaceModal, setSpaceModal] = useState<WorkbenchKbSpaceModal | null>(null)
   const [dialogBusy, setDialogBusy] = useState(false)
   const [modalError, setModalError] = useState<string | null>(null)
@@ -517,6 +519,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
 
   const activeSpace = spaces.find(s => s.id === selectedSpaceId) ?? spaces[0] ?? null
   const activeSpaceId = activeSpace?.id ?? null
+  activeSpaceIdRef.current = activeSpaceId
   const activeSpaceStatus = activeSpace?.status ?? null
   const hasAuthError = authError !== null || activeSpaceStatus === 'auth_error'
   const activeSpaceContentKey = activeSpace === null || hasAuthError || activeSpace.status === 'syncing'
@@ -551,6 +554,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
       setRenameDialog(null)
       setMoveDialog(null)
       setDeleteDialog(null)
+      sharersRequestIdRef.current = (sharersRequestIdRef.current ?? 0) + 1
       setSharersDialog(null)
       shouldInitExpandRef.current = true
       closePreview()
@@ -743,7 +747,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
         setNewFolderOpen(false)
         setRenameDialog(null)
         setDeleteDialog(null)
-        setSharersDialog(null)
+        closeSharersDialog()
         return
       }
       if (event.key !== 'Tab' || typeof document === 'undefined') return
@@ -1187,15 +1191,23 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
     }
   }
 
+  const closeSharersDialog = () => {
+    sharersRequestIdRef.current = (sharersRequestIdRef.current ?? 0) + 1
+    setSharersDialog(null)
+  }
+
   const openSharersDialog = async (pathPrefix: string) => {
     if (activeSpace === null || actions?.listSpaceMembers === undefined || actions?.listFolderPermissions === undefined) return
-    setSharersDialog({ pathPrefix, members: [], selectedIds: new Set<string>(), query: '', loading: true })
+    const reqId = (sharersRequestIdRef.current ?? 0) + 1
+    sharersRequestIdRef.current = reqId
+    const requestSpaceId = activeSpace.id
+    setSharersDialog({ spaceId: requestSpaceId, pathPrefix, members: [], selectedIds: new Set<string>(), query: '', loading: true })
     try {
       const [membersRes, permsRes] = await Promise.all([
-        actions.listSpaceMembers(activeSpace.id),
-        actions.listFolderPermissions(activeSpace.id),
+        actions.listSpaceMembers(requestSpaceId),
+        actions.listFolderPermissions(requestSpaceId),
       ])
-      if (!mountedRef.current) return
+      if (!mountedRef.current || reqId !== sharersRequestIdRef.current || activeSpaceIdRef.current !== requestSpaceId) return
       if (!membersRes.ok || !permsRes.ok) {
         setSharersDialog(null)
         setFeedback({ text: membersRes.error ?? permsRes.error ?? t('wb.kb.sharersLoadFail'), isError: true })
@@ -1211,6 +1223,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
         }
       }
       setSharersDialog({
+        spaceId: requestSpaceId,
         pathPrefix,
         members: membersRes.members ?? [],
         selectedIds,
@@ -1218,24 +1231,25 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
         loading: false,
       })
     } catch (err) {
-      if (!mountedRef.current) return
+      if (!mountedRef.current || reqId !== sharersRequestIdRef.current || activeSpaceIdRef.current !== requestSpaceId) return
       setSharersDialog(null)
       setFeedback({ text: err instanceof Error ? err.message : t('wb.kb.sharersLoadFail'), isError: true })
     }
   }
 
   const handleSaveSharers = async () => {
-    if (sharersDialog === null || activeSpace === null || actions?.setFolderSharers === undefined || dialogBusy) return
+    if (sharersDialog === null || actions?.setFolderSharers === undefined || dialogBusy) return
     setDialogBusy(true)
     setModalError(null)
     setFeedback(null)
     try {
-      const res = await actions.setFolderSharers(activeSpace.id, sharersDialog.pathPrefix, [...sharersDialog.selectedIds])
+      const res = await actions.setFolderSharers(sharersDialog.spaceId, sharersDialog.pathPrefix, [...sharersDialog.selectedIds])
       if (!mountedRef.current) return
       if (!res.ok) {
         setModalError(res.error ?? t('wb.kb.opFail'))
         return
       }
+      sharersRequestIdRef.current = (sharersRequestIdRef.current ?? 0) + 1
       setSharersDialog(null)
       setModalError(null)
       setSyncEpoch(n => n + 1)
@@ -2356,7 +2370,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
       )}
 
       {sharersDialog !== null && (
-        <div className="dsh_wb_modalBackdrop" role="presentation" onClick={() => { if (!dialogBusy) setSharersDialog(null) }}>
+        <div className="dsh_wb_modalBackdrop" role="presentation" onClick={() => { if (!dialogBusy) closeSharersDialog() }}>
           <div ref={manageModalRef} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="dsh-wb-kb-sharers-title" className="dsh_wb_modalCard dsh_wb_kb_dialog is-wide" onClick={(e) => { e.stopPropagation() }}>
             <div className="dsh_wb_modalHeader dsh_wb_kb_modalHead">
               <div className="dsh_wb_kb_modalTitleWrap">
@@ -2364,7 +2378,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
                 <span className="dsh_wb_kb_modalSub dsh_wb_mono">{sharersDialog.pathPrefix}</span>
               </div>
               <Tooltip label={t('wb.kb.close')}>
-                <button type="button" className="dsh_wb_kb_iconClose" aria-label={t('wb.kb.close')} onClick={() => { if (!dialogBusy) setSharersDialog(null) }}>
+                <button type="button" className="dsh_wb_kb_iconClose" aria-label={t('wb.kb.close')} onClick={() => { if (!dialogBusy) closeSharersDialog() }}>
                   <CloseGlyph />
                 </button>
               </Tooltip>
@@ -2441,7 +2455,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
               )}
             </div>
             <div className="dsh_wb_modalActions">
-              <button type="button" className="dsh_wb_btn" disabled={dialogBusy} onClick={() => { setSharersDialog(null) }}>
+              <button type="button" className="dsh_wb_btn" disabled={dialogBusy} onClick={() => { closeSharersDialog() }}>
                 {t('wb.kb.cancel')}
               </button>
               <button type="button" className="dsh_wb_btn is-primary" disabled={dialogBusy || sharersDialog.loading} onClick={() => { void handleSaveSharers() }}>

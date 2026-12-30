@@ -902,7 +902,18 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
             Init: true,
             Runtime: effectiveRuntime,
             NetworkMode: execNetwork,
-            ExtraHosts: ['host.docker.internal:host-gateway'],
+            ...(() => {
+              const rawServerUrl = req.env?.['DSMATRIX_SERVER_URL']
+              if (typeof rawServerUrl !== 'string' || rawServerUrl.trim() === '') return {}
+              try {
+                if (new URL(rawServerUrl.trim()).hostname.toLowerCase() === 'host.docker.internal') {
+                  return { ExtraHosts: ['host.docker.internal:host-gateway'] }
+                }
+              } catch (_invalidServerUrl) {
+                // Invalid server URL does not receive host-gateway mapping.
+              }
+              return {}
+            })(),
             Binds: [`${req.volumeRef}:/data/workspace`],
             NanoCpus: Math.round(req.cpus * 1e9),
             Memory: req.memoryLimitBytes,

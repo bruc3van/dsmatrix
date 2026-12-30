@@ -576,9 +576,11 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
     const hasEnterpriseHostPlugin = options.builtinPlugins?.enterpriseHost !== undefined
       && options.builtinPlugins.enterpriseHost !== ''
       && existsSync(options.builtinPlugins.enterpriseHost)
-    const needsRemoteApproval = (effectiveState.remoteApproval?.enabled === true
-      || effectiveState.cua?.mode === 'approval-required')
-      && (hasEnterpriseHostPlugin || options.spawnSpec !== undefined)
+    const needsRemoteApproval = effectiveState.remoteApproval?.enabled === true
+      || effectiveState.cua?.mode === 'approval-required'
+    if (needsRemoteApproval && !hasEnterpriseHostPlugin && options.spawnSpec === undefined) {
+      return await failEarly('enterprise_host_plugin_missing', 'Remote approval or CUA approval-required mode requires @dsmatrix/plugin-enterprise-host.')
+    }
     const reconcileResult = applyDesiredState(effectiveState, {
       targetProfile: 'headless',
       dshHome,
@@ -780,6 +782,14 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
     }
 
     const closeOutcome = await new Promise<{ code: number | null; signal: string | null }>((resolveClose) => {
+      child.once('exit', () => {
+        const exitedPid = activeChildPid
+        activeChildPid = undefined
+        if (process.platform !== 'win32' && exitedPid !== undefined) {
+          // Clean up same-group grandchildren immediately on exit before PGID can be reused.
+          killProcessTree(exitedPid, 'SIGKILL')
+        }
+      })
       child.once('error', (err) => {
         errorSummary = redactErrorSummary(err.message)
         resolveClose({ code: 1, signal: null })

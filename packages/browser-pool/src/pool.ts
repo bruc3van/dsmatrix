@@ -347,11 +347,23 @@ export async function createBrowserPoolManager(options: BrowserPoolOptions = {})
         '--metrics-recording-only',
         '--no-first-run',
         '--disable-gpu',
-        ...(process.platform === 'linux' ? ['--no-sandbox'] : []),
+        ...(process.platform === 'linux' && process.env['DSMATRIX_BROWSER_ENABLE_SANDBOX'] !== '1' ? ['--no-sandbox'] : []),
       ]
+      const minimalBrowserEnv: Record<string, string> = {}
+      const allowedEnvKeys = [
+        'PATH', 'HOME', 'LANG', 'LC_ALL', 'TZ', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME',
+        ...(process.platform === 'win32'
+          ? ['SystemRoot', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA']
+          : []),
+      ]
+      for (const envKey of allowedEnvKeys) {
+        const val = process.env[envKey]
+        if (val !== undefined && val !== '') minimalBrowserEnv[envKey] = val
+      }
       const launchedPromise = chromium.launch({
         headless: true,
         ...(executablePath !== undefined ? { executablePath } : {}),
+        env: minimalBrowserEnv,
         proxy: { server: egressProxy.proxyUrl },
         args: launchArgs,
       }).then((browser) => {

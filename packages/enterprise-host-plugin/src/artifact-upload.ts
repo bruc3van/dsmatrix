@@ -20,6 +20,7 @@ export const FORBIDDEN_ARTIFACT_BASENAMES = new Set([
   'runner-state.enc.json',
   'user-state.enc.json',
   'plugin-policy.json',
+  '.dsmatrix-plugin-policy.json',
   'cordis.patch.yml',
   'enterprise-locked.patch.yml',
   'id_rsa',
@@ -91,6 +92,7 @@ export function isSensitiveArtifactName(filePath: string): boolean {
   const base = basename(filePath).toLowerCase()
   if (FORBIDDEN_ARTIFACT_BASENAMES.has(base)) return true
   if (base.startsWith('.env.')) return true
+  if (base.startsWith('.vnc-pass-')) return true
   if (base.startsWith('.dsmatrix-managed') && base.endsWith('.json')) return true
   if (
     base.endsWith('.pem')

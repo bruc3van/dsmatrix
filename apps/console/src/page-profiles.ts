@@ -609,16 +609,32 @@ export async function createProfileDialog(ctx: ProfilePageContext, options: Crea
             throw error
           }
           if (assignMode === 'assign' && assignTargets.length > 0) {
+            let boundCount = 0
+            let bindError: unknown
             for (const target of assignTargets) {
-              await api('POST', '/admin/api/bindings', {
-                profileId: created.id,
-                targetType: target.type,
-                targetId: target.type === 'tenant' ? '' : target.id,
-              })
+              try {
+                await api('POST', '/admin/api/bindings', {
+                  profileId: created.id,
+                  targetType: target.type,
+                  targetId: target.type === 'tenant' ? '' : target.id,
+                })
+                boundCount += 1
+              } catch (error) {
+                bindError = error
+                break
+              }
             }
-            toast(assignTargets.length === 1 && assignTargets[0]?.type === 'tenant'
-              ? t('已新建并分配给全员')
-              : tf('已新建并分配给 {n} 个对象', { n: assignTargets.length }))
+            if (bindError !== undefined) {
+              toast(tf('场景包已创建，但部分分配失败（成功 {ok}/{total}）：{detail}', {
+                ok: boundCount,
+                total: assignTargets.length,
+                detail: errorMessage(bindError),
+              }), 'bad')
+            } else {
+              toast(assignTargets.length === 1 && assignTargets[0]?.type === 'tenant'
+                ? t('已新建并分配给全员')
+                : tf('已新建并分配给 {n} 个对象', { n: assignTargets.length }))
+            }
           }
           close(created)
           if (options.stay) await ctx.refresh()

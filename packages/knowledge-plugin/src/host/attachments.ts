@@ -28,8 +28,37 @@ interface SessionPromptState {
   pendingNoticeItems: Map<string, string>
 }
 
+const FORBIDDEN_ATTACHMENT_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function isSafeBucketKey(key: string): boolean {
+  return key !== '' && !FORBIDDEN_ATTACHMENT_KEYS.has(key)
+}
+
+function toNullProtoBucket(raw: unknown): Record<string, KnowledgeAttachmentRef[]> {
+  const out = Object.create(null) as Record<string, KnowledgeAttachmentRef[]>
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return out
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!isSafeBucketKey(k) || !Array.isArray(v)) continue
+    out[k] = v as KnowledgeAttachmentRef[]
+  }
+  return out
+}
+
+function cloneNullProtoBucket(src: Record<string, KnowledgeAttachmentRef[]>): Record<string, KnowledgeAttachmentRef[]> {
+  const out = Object.create(null) as Record<string, KnowledgeAttachmentRef[]>
+  for (const k of Object.keys(src)) {
+    if (!isSafeBucketKey(k) || !Object.hasOwn(src, k)) continue
+    const list = src[k]
+    if (Array.isArray(list)) out[k] = list
+  }
+  return out
+}
 function emptyDoc(): AttachmentsDocument {
-  return { version: 1, byWorkspace: {}, bySession: {} }
+  return {
+    version: 1,
+    byWorkspace: Object.create(null) as Record<string, KnowledgeAttachmentRef[]>,
+    bySession: Object.create(null) as Record<string, KnowledgeAttachmentRef[]>,
+  }
 }
 
 function normalizeWorkspaceKey(raw: string): string {
@@ -76,8 +105,8 @@ export class KnowledgeAttachmentsStore {
     if (this.cache !== undefined && this.cache.key === key) {
       return {
         version: 1,
-        byWorkspace: { ...this.cache.doc.byWorkspace },
-        bySession: { ...this.cache.doc.bySession },
+        byWorkspace: cloneNullProtoBucket(this.cache.doc.byWorkspace),
+        bySession: cloneNullProtoBucket(this.cache.doc.bySession),
         ...(this.cache.doc.sessionOrder !== undefined ? { sessionOrder: [...this.cache.doc.sessionOrder] } : {}),
       }
     }
@@ -89,15 +118,15 @@ export class KnowledgeAttachmentsStore {
       }
       const doc: AttachmentsDocument = {
         version: 1,
-        byWorkspace: { ...parsed.byWorkspace },
-        bySession: { ...parsed.bySession },
-        ...(Array.isArray(parsed.sessionOrder) ? { sessionOrder: parsed.sessionOrder.filter((k): k is string => typeof k === 'string') } : {}),
+        byWorkspace: toNullProtoBucket(parsed.byWorkspace),
+        bySession: toNullProtoBucket(parsed.bySession),
+        ...(Array.isArray(parsed.sessionOrder) ? { sessionOrder: parsed.sessionOrder.filter((k): k is string => typeof k === 'string' && isSafeBucketKey(k)) } : {}),
       }
       this.cache = { key, doc }
       return {
         version: 1,
-        byWorkspace: { ...doc.byWorkspace },
-        bySession: { ...doc.bySession },
+        byWorkspace: cloneNullProtoBucket(doc.byWorkspace),
+        bySession: cloneNullProtoBucket(doc.bySession),
         ...(doc.sessionOrder !== undefined ? { sessionOrder: [...doc.sessionOrder] } : {}),
       }
     } catch {
@@ -121,8 +150,8 @@ export class KnowledgeAttachmentsStore {
               key: `${String(info.ino)}:${String(info.mtimeNs)}:${String(info.size)}`,
               doc: {
                 version: 1,
-                byWorkspace: { ...doc.byWorkspace },
-                bySession: { ...doc.bySession },
+                byWorkspace: cloneNullProtoBucket(doc.byWorkspace),
+                bySession: cloneNullProtoBucket(doc.bySession),
                 ...(doc.sessionOrder !== undefined ? { sessionOrder: [...doc.sessionOrder] } : {}),
               },
             }
@@ -160,8 +189,12 @@ export class KnowledgeAttachmentsStore {
   } {
     const doc = this.readSync()
     const wsKey = workspacePath !== undefined && workspacePath !== '' ? normalizeWorkspaceKey(workspacePath) : undefined
-    const workspace = wsKey !== undefined ? (doc.byWorkspace[wsKey] ?? []) : []
-    const session = sessionId !== undefined && sessionId !== '' ? (doc.bySession[sessionId] ?? []) : []
+    const workspace = wsKey !== undefined && isSafeBucketKey(wsKey) && Object.hasOwn(doc.byWorkspace, wsKey)
+      ? (doc.byWorkspace[wsKey] ?? [])
+      : []
+    const session = sessionId !== undefined && sessionId !== '' && isSafeBucketKey(sessionId) && Object.hasOwn(doc.bySession, sessionId)
+      ? (doc.bySession[sessionId] ?? [])
+      : []
     return {
       workspace: this.filterExisting(workspace),
       session: this.filterExisting(session),
@@ -171,6 +204,9 @@ export class KnowledgeAttachmentsStore {
 
   async setForScope(scope: 'workspace' | 'session', key: string, items: ReadonlyArray<KnowledgeAttachmentRef>): Promise<KnowledgeAttachmentRef[]> {
     const normalizedKey = scope === 'workspace' ? normalizeWorkspaceKey(key) : key
+    if (!isSafeBucketKey(normalizedKey)) {
+      throw new Error('invalid attachment scope key')
+    }
     const cleaned = dedupeAttachments(items)
     await this.mutate((doc) => {
       const bucket = scope === 'workspace' ? doc.byWorkspace : doc.bySession

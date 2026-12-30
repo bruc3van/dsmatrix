@@ -1259,8 +1259,11 @@ try {
     assert.ok(scopedSummary, 'prefix-scoped member must see space in resolveUserSpaces')
     assert.equal(scopedSummary.manifestHash, scopedManifest.manifestHash, 'resolveUserSpaces manifestHash must match buildManifest for prefix-scoped space')
 
-    // secadmin disables three-admin mode cleanly.
-    assert.equal((await callAs(secCookie, 'PATCH', '/admin/api/organization', { threeAdminMode: false })).status, 200)
+    // Single secadmin must NOT be able to disable three-admin mode over HTTP; only offline CLI can.
+    const disableRefused = await callAs(secCookie, 'PATCH', '/admin/api/organization', { threeAdminMode: false })
+    assert.equal(disableRefused.status, 403, 'single secadmin must be refused when disabling three-admin mode over HTTP')
+    assert.equal(disableRefused.body.error, 'three_admin_disable_requires_cli')
+    assert.equal(await app.store.disableThreeAdminMode(), true)
 
     // ---- Dual space model (department vs project), client folder governance, sharers, submission preview & withdraw ----
     const projRes = await adminCall('POST', '/admin/api/kb/spaces', {
@@ -2428,7 +2431,8 @@ try {
     })
     assert.equal(deptOnlyPickerRes.status, 403, 'user managing only a department space without create permission must not access org-picker')
 
-    assert.equal((await callAs(secCookie, 'PATCH', '/admin/api/organization', { threeAdminMode: false })).status, 200)
+    assert.equal((await callAs(secCookie, 'PATCH', '/admin/api/organization', { threeAdminMode: false })).status, 403)
+    assert.equal(await app.store.disableThreeAdminMode(), true)
 
     // 2.10 Empty-folder path collision guard, admin folder create, and cross-space document & folder moves
     {

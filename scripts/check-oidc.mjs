@@ -92,6 +92,7 @@ const config = loadConfig({
   OIDC_ISSUER: issuer, OIDC_CLIENT_ID: 'dsh-console', OIDC_CLIENT_SECRET: 'secret',
   OIDC_SCOPES: 'openid profile email employee',
   OIDC_CLAIM_MAPPINGS: 'employee_id=employeeNumber,dept_code=ext.deptCode',
+  DSMATRIX_ALLOW_PRIVATE_ENDPOINTS: '1',
 })
 // DSMATRIX_CHECK_DATABASE_URL=postgres://… runs the same checks against PostgreSQL (an empty database).
 const app = await createApp({ config, db: await openDb(process.env.DSMATRIX_CHECK_DATABASE_URL ?? 'sqlite:' + join(work, 'server.sqlite')) })
@@ -286,10 +287,17 @@ try {
   assert.equal(oidcTestBody.ok, true)
   assert.match(oidcTestBody.summary, /Discovery 与 JWKS 连通性验证通过/)
   assert.match(oidcTestBody.summaries?.en ?? '', /OIDC Discovery and JWKS connectivity verified/)
-  const oidcTestFail = await fetch(base + '/admin/api/identity/oidc/test', {
+  const oidcChangedTarget = await fetch(base + '/admin/api/identity/oidc/test', {
     method: 'POST',
     headers: { cookie, 'content-type': 'application/json' },
     body: JSON.stringify({ issuer: 'http://127.0.0.1:1', clientId: 'dsh-console' }),
+  })
+  assert.equal(oidcChangedTarget.status, 400)
+  assert.equal((await oidcChangedTarget.json()).error, 'oidc_credentials_changed_target')
+  const oidcTestFail = await fetch(base + '/admin/api/identity/oidc/test', {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ issuer: 'http://127.0.0.1:1', clientId: 'dsh-console', clientSecret: 'new-secret' }),
   })
   assert.equal(oidcTestFail.status, 502)
   assert.equal((await oidcTestFail.json()).error, 'idp_unreachable')
@@ -335,7 +343,7 @@ try {
     label: 'TrailingSlash',
     trustEmail: true,
     fetchUserInfo: false,
-  })
+  }, fetch, { allowPrivateEndpoints: true })
   next = { sub: 'slash-user', email: 'slash@acme.example', email_verified: true }
   const slashVerifier = 'v-slash'
   const slashChallenge = createHash('sha256').update(slashVerifier).digest('base64url')
@@ -411,7 +419,7 @@ try {
       }), { status: 200, headers: { 'content-type': 'application/json' } })
     }
     return new Response('<html>not json</html>', { status: 200, headers: { 'content-type': 'text/html' } })
-  })
+  }, { allowPrivateEndpoints: true })
   await assert.rejects(
     () => badJsonTokenOidc.complete(new URLSearchParams('code=abc'), { nonce: 'n', verifier: 'v', redirectUri: 'http://127.0.0.1/cb' }),
     err => err instanceof IdentityError && err.code === 'idp_token' && err.status === 502,
@@ -438,7 +446,7 @@ try {
       return new Response(JSON.stringify({ id_token: 'not.a.valid.jwt' }), { status: 200, headers: { 'content-type': 'application/json' } })
     }
     return new Response(JSON.stringify({ keys: [jwk] }), { status: 200, headers: { 'content-type': 'application/json' } })
-  })
+  }, { allowPrivateEndpoints: true })
   await assert.rejects(
     () => badJwtOidc.complete(new URLSearchParams('code=abc'), { nonce: 'n', verifier: 'v', redirectUri: 'http://127.0.0.1/cb' }),
     err => err instanceof IdentityError && err.code === 'idp_token' && err.status === 502,

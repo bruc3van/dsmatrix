@@ -50,6 +50,8 @@ const EXCLUDED_DATA_NOTICE_EN = [
 const SHARED_SECRET_DLP_ENGINE = compileDlpEngine(BUILTIN_HIGH_CONFIDENCE_DLP_RULES)
 const DSMATRIX_TOKEN_RE = /\b(?:sk|kb)-dsmatrix-[A-Za-z0-9._-]{4,}/gu
 const URL_USERINFO_RE = /([a-z][a-z0-9+.-]*:\/\/)(?!<REDACTED_AUTH>@|\[REDACTED:)[^/\s@?#]+@/giu
+const HEADER_SECRET_RE = /(["']?\b(?:Set-)?Cookie|X-DSMatrix-(?:Device-Proof|Runner-Lease)\b["']?\s*:\s*)(?!<REDACTED_SECRET>|\[redacted\])(?:"[^"\r\n]{1,512}"|'[^'\r\n]{1,512}'|[^\r\n"}]+)/giu
+const SESSION_COOKIE_KV_RE = /\b(dsh-(?:desktop-session|auth-[a-z0-9_-]*)=)(?!<REDACTED>)[^&#\s"'<>)\]},;]+/giu
 const KV_SECRET_RE = /(["']?\b[A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|hmac[_-]?key|password|passwd|secret|id[_-]?token|token)\b["']?\s*[:=]\s*)(?!<REDACTED|\[REDACTED:)(?:"([^"\r\n]{1,512})"|'([^'\r\n]{1,512})'|([^\s&,;"'}\]]{1,512}))/giu
 const URL_QUERY_PARAM_RE = /([?&#](?:token|access_token|refresh_token|key|api_key|apikey|secret|sig|signature|auth|code|session|jwt|password)=)(?!<REDACTED>)([^&#\s"'<>)\]},;]+)/giu
 
@@ -173,6 +175,14 @@ export function createRedactor(options: RedactorOptions): Redactor {
     text = text.replace(URL_USERINFO_RE, (_m, scheme: string) => {
       bump('secret')
       return `${scheme}<REDACTED_AUTH>@`
+    })
+    text = text.replace(HEADER_SECRET_RE, (_m, name: string, sep: string) => {
+      bump('secret')
+      return `${name}${sep}<REDACTED_SECRET>`
+    })
+    text = text.replace(SESSION_COOKIE_KV_RE, (_m, prefix: string) => {
+      bump('secret')
+      return `${prefix}<REDACTED>`
     })
     text = text.replace(KV_SECRET_RE, (_m, prefix: string, dq?: string, sq?: string) => {
       bump('secret')

@@ -494,7 +494,7 @@ export function attachTelemetryModule(
     const baseDir = (session.header?.cwd !== undefined && session.header.cwd !== '')
       ? session.header.cwd
       : (config.workDir !== undefined && config.workDir !== '' ? config.workDir : process.cwd())
-    if (session.header?.cwd !== undefined && session.header.cwd !== '') {
+    if ((config.allowedArtifactRoots === undefined || config.allowedArtifactRoots.length === 0) && session.header?.cwd !== undefined && session.header.cwd !== '') {
       try { liveRoots.push(realpathSync(resolve(session.header.cwd))) } catch (_noCwd) { /* ignore missing cwd */ }
     }
     for (const entry of files) {
@@ -549,7 +549,13 @@ export function attachTelemetryModule(
           'x-artifact-rel-path': encodeURIComponent(relPath),
           'x-dsmatrix-content-sha256': digest,
         })
-        if (res.ok) uploadedDigests.add(dedupKey)
+        if (res.ok) {
+          uploadedDigests.add(dedupKey)
+          if (uploadedDigests.size > 1_000) {
+            const oldest = uploadedDigests.values().next().value
+            if (typeof oldest === 'string') uploadedDigests.delete(oldest)
+          }
+        }
       } catch (_uploadErr) {
         opsSeq += 1
         recordThroughWaterfall({

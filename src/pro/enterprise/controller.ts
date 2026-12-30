@@ -19,7 +19,7 @@
 import { createHash, randomBytes, type X509Certificate } from 'node:crypto'
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
-import { API, canonicalJson, ENROLLMENT_SCHEMA, isLoopbackHost, keyFingerprint, MAX_SKILL_BUNDLE_BYTES, normalizeKeyFingerprint, parseAndValidateCaPem, validateDesiredState, verifyEnterpriseTlsCaBundle, type ApprovalRequestRecord, type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanyPluginItem, type CompanySkill, type ComputerNodeRecord, type CreateApprovalRequestInput, type CreateMemberRunRequest, type DecideApprovalRequestInput, type DesiredState, type DeviceAgentRuntimeReport, type EnterpriseBranding, type PersonalScheduleSyncRequest, type PersonalScheduleSyncResponse, type PublicKeyRecord, type QuotaListResponse, type SessionCatalogEntry, type SessionCatalogEntryInput, type StatusReport, type UserPreferencesPayload, type UserPreferencesResponse } from '@dsmatrix/protocol'
+import { API, canonicalJson, ENROLLMENT_SCHEMA, isLoopbackHost, keyFingerprint, MAX_SKILL_BUNDLE_BYTES, normalizeKeyFingerprint, parseAndValidateCaPem, validateDesiredState, verifyDocument, verifyEnterpriseTlsCaBundle, type ApprovalRequestRecord, type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanyPluginItem, type CompanySkill, type ComputerNodeRecord, type CreateApprovalRequestInput, type CreateMemberRunRequest, type DecideApprovalRequestInput, type DesiredState, type DeviceAgentRuntimeReport, type EnterpriseBranding, type PersonalScheduleSyncRequest, type PersonalScheduleSyncResponse, type PublicKeyRecord, type QuotaListResponse, type SessionCatalogEntry, type SessionCatalogEntryInput, type StatusReport, type UserPreferencesPayload, type UserPreferencesResponse } from '@dsmatrix/protocol'
 import { writeAtomicFile } from '../atomic-file.ts'
 import { PLUGIN_MARKET_BUNDLE } from '../bundled-market/index.ts'
 import type { ClientSettings } from '../client-settings.ts'
@@ -88,7 +88,7 @@ export type Readiness =
   | { kind: 'sign-in'; organization: string; server: string; personalAllowed: boolean; reason?: string; reasonKind?: 'retired' | 'sign-in-required'; reasonCode?: string }
   | { kind: 'blocked'; title: string; reason: string; personalAllowed?: boolean; recoverableDeviceKey?: boolean }
 
-interface CachedState { receivedAt: number; source: 'file' | 'server'; state: DesiredState; contentHash?: string }
+interface CachedState { receivedAt: number; source: 'file' | 'server'; state: DesiredState; contentHash?: string; envelope?: unknown }
 
 type SyncOutcome = 'unavailable' | 'failed' | 'unchanged' | 'applied' | 'partial'
 
@@ -445,6 +445,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     getCachedRevision: () => readCache()?.state.revision,
     isOffline: () => offlineBackoff.isOffline(),
     hasUsableServerCache: (now) => hasUsableServerCache(now),
+    zh,
     triggerMissingSession: () => triggerMissingSession(),
     onDeviceKeyDecryptionError: (error) => triggerDeviceKeyDecryptionError(error),
     onBackOnline: () => { backOnline() },
@@ -705,30 +706,65 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     }
     try {
       const cached = JSON.parse(readFileSync(statePath, 'utf8')) as Partial<CachedState>
-      const state = validateDesiredState(cached.state)
-      if (!state.ok || typeof cached.receivedAt !== 'number' || (cached.source !== 'file' && cached.source !== 'server')) return undefined
+      if (typeof cached.receivedAt !== 'number' || (cached.source !== 'file' && cached.source !== 'server')) {
+        cacheMemo = undefined
+        return undefined
+      }
+      if (source.kind === 'server' && cached.source !== 'server') {
+        cacheMemo = undefined
+        return undefined
+      }
+      let rawState: unknown = cached.state
+      let verifiedEnvelope: unknown
+      if (source.kind === 'server') {
+        const verified = verifyDocument(cached.envelope, source.enrollment.keys)
+        if (!verified.ok) {
+          cacheMemo = undefined
+          return undefined
+        }
+        verifiedEnvelope = cached.envelope
+        rawState = verified.value
+      }
+      const state = validateDesiredState(rawState)
+      if (!state.ok) {
+        cacheMemo = undefined
+        return undefined
+      }
+      if (source.kind === 'server' && state.value.organization.id !== source.enrollment.organization.id) {
+        cacheMemo = undefined
+        return undefined
+      }
       const value: CachedState = {
         receivedAt: cached.receivedAt,
         source: cached.source,
         state: state.value,
         ...(typeof cached.contentHash === 'string' ? { contentHash: cached.contentHash } : {}),
+        ...(verifiedEnvelope !== undefined ? { envelope: verifiedEnvelope } : {}),
       }
       cacheMemo = { stamp, value }
       return value
     } catch {
+      cacheMemo = undefined
       return undefined
     }
   }
 
-  function writeCache(state: DesiredState, from: 'file' | 'server', contentHash: string): void {
+  function writeCache(state: DesiredState, from: 'file' | 'server', contentHash: string, envelope?: unknown): void {
     mkdirSync(root, { recursive: true, mode: 0o700 })
     const temporary = statePath + '.' + String(process.pid) + '.tmp'
     const receivedAt = Date.now()
+    const payload: CachedState = {
+      receivedAt,
+      source: from,
+      state,
+      contentHash,
+      ...(from === 'server' && envelope !== undefined ? { envelope } : {}),
+    }
     // The document can carry credentials; the cache is private to this user.
-    writeFileSync(temporary, JSON.stringify({ receivedAt, source: from, state, contentHash } satisfies CachedState) + '\n', { mode: 0o600 })
+    writeFileSync(temporary, JSON.stringify(payload) + '\n', { mode: 0o600 })
     renameSync(temporary, statePath)
     const stamp = stateFileStamp()
-    cacheMemo = stamp !== undefined ? { stamp, value: { receivedAt, source: from, state, contentHash } } : undefined
+    cacheMemo = stamp !== undefined ? { stamp, value: payload } : undefined
   }
 
   /**
@@ -736,7 +772,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
    * holds. `ignored` means the cache was left alone — callers must not apply
    * the rejected document to disk.
    */
-  function accept(state: DesiredState, from: 'file' | 'server'): 'accepted' | 'unchanged' | 'ignored' {
+  function accept(state: DesiredState, from: 'file' | 'server', envelope?: unknown): 'accepted' | 'unchanged' | 'ignored' {
     const cached = readCache()
     if (cached !== undefined && cached.source === from && cached.state.organization.id === state.organization.id
       && state.revision < cached.state.revision) {
@@ -752,8 +788,8 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     }
     const changed = cached === undefined || cachedHash !== incomingHash
     const now = Date.now()
-    if (changed || cached === undefined || cached.source !== from || now - cached.receivedAt >= 5 * 60_000) {
-      writeCache(state, from, incomingHash)
+    if (changed || cached === undefined || cached.source !== from || now - cached.receivedAt >= 5 * 60_000 || (from === 'server' && envelope !== undefined && cached.envelope === undefined)) {
+      writeCache(state, from, incomingHash, envelope)
     }
     if (state.allowPersonal === false) rmSync(personalChoicePath, { force: true })
     return changed ? 'accepted' : 'unchanged'
@@ -973,14 +1009,14 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         }
       }
       try {
-        const state = await current.fetchDesiredState(signal)
+        const { state, envelope } = await current.fetchSignedDesiredState(signal)
         lastCheckedAt = Date.now()
         if (state.wipe === true) {
           const reason = zh('你的账号或这台设备已被管理员停用，请联系 IT。', 'Your account or this device has been disabled by your administrator. Please contact IT.')
           await wipe('the server retired this device', { reason, kind: 'retired' })
           return { kind: 'blocked', title: zh('此设备已停用', 'This device was retired'), reason }
         }
-        accept(state, 'server')
+        accept(state, 'server', envelope)
         await ensureSkillBundles(state)
         clearRetiredNotice()
         await syncEnterpriseTlsCa(source.enrollment.server, source.enrollment.keys)
@@ -1073,7 +1109,11 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       clientHome: options.clientHome,
       statePath,
       lockedOverlayPath: lockedOverlayFile,
-      ...source.kind === 'server' && { serverUrl: source.enrollment.server },
+      ...source.kind === 'server' && {
+        serverUrl: source.enrollment.server,
+        enrollmentKeys: source.enrollment.keys,
+        organizationId: source.enrollment.organization.id,
+      },
       ...policyPluginAvailable && { policyPluginAvailable: true },
     }
     return JSON.stringify(request)
@@ -1513,14 +1553,38 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     let batchLines: string[] = []
     if (hasFile) {
       const candidate = `${file}.${String(process.pid)}.${randomBytes(6).toString('hex')}.sending`
+      const lockPath = `${file}.lock`
+      let lockAcquired = false
+      const lockDeadline = Date.now() + 2_000
+      while (Date.now() < lockDeadline) {
+        try {
+          writeFileSync(lockPath, String(process.pid), { flag: 'wx', mode: 0o600 })
+          lockAcquired = true
+          break
+        } catch (lockErr) {
+          if ((lockErr as NodeJS.ErrnoException).code !== 'EEXIST') break
+          try {
+            if (Date.now() - statSync(lockPath).mtimeMs > 10_000) rmSync(lockPath, { force: true })
+          } catch (_staleLockErr) {
+            // Lock vanished between EEXIST and stat; retry immediately.
+          }
+          await new Promise((resolveWait) => setTimeout(resolveWait, 15))
+        }
+      }
       let renamed = false
       try {
-        renameSync(file, candidate)
-        renamed = true
-      } catch (renameErr) {
-        if ((renameErr as NodeJS.ErrnoException).code !== 'ENOENT') {
-          options.log('[enterprise] denial batch rename skipped: ' + errorDetail(renameErr))
+        if (lockAcquired) {
+          try {
+            renameSync(file, candidate)
+            renamed = true
+          } catch (renameErr) {
+            if ((renameErr as NodeJS.ErrnoException).code !== 'ENOENT') {
+              options.log('[enterprise] denial batch rename skipped: ' + errorDetail(renameErr))
+            }
+          }
         }
+      } finally {
+        if (lockAcquired) rmSync(lockPath, { force: true })
       }
       if (renamed) {
         sendingFiles.push(candidate)
@@ -1728,7 +1792,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
         resetPluginRetryBudget()
       }
       try {
-        const state = await current.fetchDesiredState()
+        const { state, envelope } = await current.fetchSignedDesiredState()
         if (stopped || isRetiredOrRetiring()) {
           await awaitRetiringIfAny()
           return 'unavailable'
@@ -1745,7 +1809,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
           emitSync('applied', { revision: state.revision })
           return 'applied'
         }
-        const outcome = accept(state, 'server')
+        const outcome = accept(state, 'server', envelope)
         if (!tlsCaSynced || outcome === 'accepted') {
           await syncEnterpriseTlsCa(source.kind === 'server' ? source.enrollment.server : '', source.kind === 'server' ? source.enrollment.keys : [])
         }
@@ -1784,6 +1848,18 @@ export function createEnterpriseController(options: EnterpriseOptions) {
           await triggerDeviceKeyDecryptionError(error)
         } else if (error instanceof SessionError && (error.kind === 'device-revoked' || error.kind === 'sign-in-required' || (error.code === 'clock_skew' && !hasUsableServerCache(clockSkewNow)))) {
           await handleTerminalSessionError(error)
+        } else if (
+          error instanceof SessionError
+          && error.kind === 'network'
+          && error.code !== 'clock_skew'
+          && offlineBackoff.isOffline()
+          && !hasUsableServerCache(Date.now())
+        ) {
+          await handleTerminalSessionError(new SessionError(
+            'sign-in-required',
+            zh('离线宽限期已过期，请重新连接组织服务器。', 'Offline grace period expired; reconnect to the organisation server.'),
+            { code: 'offline_expired' },
+          ))
         } else {
           wentOffline(error)
           options.log('[enterprise] refresh failed: ' + (error instanceof Error ? error.message : String(error)))

@@ -351,20 +351,33 @@ export class AccountReconciler {
             if (entry.stopped || this.closed) return
             entry.status = status
             entry.lastError = detail ?? null
-            if (status === 'connected' || status === 'connecting') {
+            if (status === 'connected') {
               if (entry.evictTimer !== undefined) {
                 clearTimeout(entry.evictTimer)
                 entry.evictTimer = undefined
               }
-            } else if (status === 'disconnected' && entry.evictTimer === undefined) {
-              // Evict persistently disconnected entries so periodic reconcile re-acquires and restarts them.
+            } else if (status === 'error' && detail !== undefined && /auth|token|unauthorized|forbidden|invalid_credential|kicked/iu.test(detail)) {
+              if (entry.evictTimer !== undefined) {
+                clearTimeout(entry.evictTimer)
+                entry.evictTimer = undefined
+              }
               entry.evictTimer = setTimeout(() => {
                 entry.evictTimer = undefined
                 if (entry.stopped || this.closed) return
-                if (entry.status === 'disconnected' && this.running.get(spec.accountId) === entry) {
+                if (entry.status === 'error' && this.running.get(spec.accountId) === entry) {
                   this.trackStop(this.stopAccount(spec.accountId, entry))
                 }
-              }, 10_000)
+              }, 5_000)
+              entry.evictTimer.unref?.()
+            } else if (status === 'disconnected' && entry.evictTimer === undefined) {
+              // Evict persistently disconnected entries without cutting off the driver's 60s backoff prematurely.
+              entry.evictTimer = setTimeout(() => {
+                entry.evictTimer = undefined
+                if (entry.stopped || this.closed) return
+                if ((entry.status === 'disconnected' || entry.status === 'error') && this.running.get(spec.accountId) === entry) {
+                  this.trackStop(this.stopAccount(spec.accountId, entry))
+                }
+              }, 90_000)
               entry.evictTimer.unref?.()
             }
             this.queueStatus(spec.accountId, { status, lastError: entry.lastError })
@@ -378,10 +391,15 @@ export class AccountReconciler {
       entry.conn = conn
     } catch (err) {
       if (entry.stopped || this.closed) return
+      entry.stopped = true
       const message = err instanceof Error ? err.message : String(err)
       if (entry.leaseTimer !== undefined) {
         clearTimeout(entry.leaseTimer)
         entry.leaseTimer = undefined
+      }
+      if (entry.evictTimer !== undefined) {
+        clearTimeout(entry.evictTimer)
+        entry.evictTimer = undefined
       }
       // Remove failed entry so subsequent reconciles can retry instead of pinning the lease slot.
       this.running.delete(spec.accountId)

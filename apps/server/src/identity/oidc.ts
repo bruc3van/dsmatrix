@@ -8,10 +8,13 @@
  * @module @dsmatrix/server/identity/oidc
  */
 
-import { createRemoteJWKSet, jwtVerify } from 'jose'
+import net from 'node:net'
+import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from 'jose'
+import { isBlockedIpAddress } from '@dsmatrix/im-adapters'
 import { ATTRIBUTE_KEY_RE, CONTROL_CHARS_RE, MAX_ATTRIBUTE_VALUE_LEN, MAX_USER_ATTRIBUTES } from '../attributes.ts'
 import type { OidcConfig } from '../config.ts'
 import { cancelResponseBody, readBoundedText } from '../http.ts'
+import { safeOutboundFetch } from '../outbound-guard.ts'
 import { callJson, IdentityError, type SignInConnector } from './types.ts'
 
 const MAX_OIDC_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -57,7 +60,15 @@ function scalarClaim(value: unknown): string | undefined {
   return undefined
 }
 
-function validateEndpointUrl(raw: unknown, key: string): string {
+function isPrivateOrLoopbackHost(rawHostname: string): boolean {
+  const host = rawHostname.trim().toLowerCase().replace(/^\[|\]$/gu, '').replace(/\.+$/u, '')
+  if (host === '' || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+    return true
+  }
+  return net.isIP(host) !== 0 && isBlockedIpAddress(host)
+}
+
+function validateEndpointUrl(raw: unknown, key: string, allowPrivateEndpoints = false): string {
   if (typeof raw !== 'string' || raw.trim() === '') {
     throw new IdentityError('idp_error', 'OIDC discovery returned invalid URL for ' + key, 502)
   }
@@ -67,14 +78,21 @@ function validateEndpointUrl(raw: unknown, key: string): string {
   } catch {
     throw new IdentityError('idp_error', 'OIDC discovery returned invalid URL for ' + key, 502)
   }
-  const loopback = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]'
-  if (parsed.username !== '' || parsed.password !== '' || (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && loopback))) {
+  const cleanHost = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/gu, '').replace(/\.+$/u, '')
+  const loopback = cleanHost === 'localhost' || cleanHost === '127.0.0.1' || cleanHost === '::1'
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new IdentityError('idp_error', 'OIDC discovery endpoint must not embed credentials: ' + key, 502)
+  }
+  if (parsed.protocol !== 'https:' && !(allowPrivateEndpoints && parsed.protocol === 'http:' && loopback)) {
     throw new IdentityError('idp_error', 'OIDC discovery endpoint must use HTTPS: ' + key, 502)
+  }
+  if (!allowPrivateEndpoints && isPrivateOrLoopbackHost(cleanHost)) {
+    throw new IdentityError('idp_error', 'OIDC discovery endpoint must not point to a private or loopback address: ' + key, 502)
   }
   return raw
 }
 
-function validateMetadata(found: Metadata, configuredIssuer: string): Metadata {
+function validateMetadata(found: Metadata, configuredIssuer: string, allowPrivateEndpoints = false): Metadata {
   for (const key of ['issuer', 'authorization_endpoint', 'token_endpoint', 'jwks_uri'] as const) {
     if (typeof found[key] !== 'string' || found[key].trim() === '') {
       throw new IdentityError('idp_error', 'OIDC discovery missing required field: ' + key, 502)
@@ -83,23 +101,64 @@ function validateMetadata(found: Metadata, configuredIssuer: string): Metadata {
   if (found.issuer.replace(/\/+$/, '') !== configuredIssuer.replace(/\/+$/, '')) {
     throw new IdentityError('idp_error', 'OIDC discovery issuer does not match configured issuer', 502)
   }
-  validateEndpointUrl(found.authorization_endpoint, 'authorization_endpoint')
-  validateEndpointUrl(found.token_endpoint, 'token_endpoint')
-  validateEndpointUrl(found.jwks_uri, 'jwks_uri')
+  validateEndpointUrl(found.authorization_endpoint, 'authorization_endpoint', allowPrivateEndpoints)
+  validateEndpointUrl(found.token_endpoint, 'token_endpoint', allowPrivateEndpoints)
+  validateEndpointUrl(found.jwks_uri, 'jwks_uri', allowPrivateEndpoints)
   if (found.userinfo_endpoint !== undefined && found.userinfo_endpoint !== null && found.userinfo_endpoint !== '') {
-    validateEndpointUrl(found.userinfo_endpoint, 'userinfo_endpoint')
+    validateEndpointUrl(found.userinfo_endpoint, 'userinfo_endpoint', allowPrivateEndpoints)
   }
   return found
 }
 
-export function createOidc(config: OidcConfig, fetchImpl: typeof fetch = fetch): SignInConnector {
+export function createOidc(
+  config: OidcConfig,
+  fetchImpl: typeof fetch = fetch,
+  options?: { allowPrivateEndpoints?: boolean },
+): SignInConnector {
   let metadata: Promise<Metadata> | undefined
-  let jwks: ReturnType<typeof createRemoteJWKSet> | undefined
+  let cachedJwks: { at: number; set: ReturnType<typeof createLocalJWKSet> } | undefined
+  const allowPrivate = options?.allowPrivateEndpoints === true
+  const JWKS_CACHE_TTL_MS = 5 * 60_000
+  const JWKS_MIN_REFETCH_MS = 30_000
+
+  const guardedFetch: typeof fetch = (input, init) => {
+    const rawUrl = typeof input === 'string' ? input : (input instanceof URL ? input.href : input.url)
+    return safeOutboundFetch(
+      rawUrl,
+      { ...init, redirect: 'error' },
+      {
+        allowedProtocols: allowPrivate ? ['https:', 'http:'] : ['https:'],
+        allowPrivateEndpoints: allowPrivate,
+      },
+      fetchImpl,
+    )
+  }
+
+  async function loadJwks(jwksUri: string, forceRefresh = false): Promise<ReturnType<typeof createLocalJWKSet>> {
+    const now = Date.now()
+    if (!forceRefresh && cachedJwks !== undefined && now - cachedJwks.at < JWKS_CACHE_TTL_MS) {
+      return cachedJwks.set
+    }
+    if (forceRefresh && cachedJwks !== undefined && now - cachedJwks.at < JWKS_MIN_REFETCH_MS) {
+      return cachedJwks.set
+    }
+    const jwksBody = await callJson<JSONWebKeySet>(guardedFetch, jwksUri, { what: 'OIDC JWKS', redirect: 'error' })
+    if (!Array.isArray(jwksBody.keys)) {
+      throw new IdentityError('idp_error', 'OIDC JWKS did not return a keys array', 502)
+    }
+    const local = createLocalJWKSet(jwksBody)
+    cachedJwks = { at: now, set: local }
+    return local
+  }
 
   function discover(): Promise<Metadata> {
-    metadata ??= callJson<Metadata>(fetchImpl, config.issuer.replace(/\/$/, '') + '/.well-known/openid-configuration', { what: 'OIDC discovery' })
-      .then(found => validateMetadata(found, config.issuer))
-      .catch((error: unknown) => { metadata = undefined; throw error })
+    if (metadata === undefined) {
+      metadata = (async () => {
+        validateEndpointUrl(config.issuer, 'issuer', allowPrivate)
+        const found = await callJson<Metadata>(guardedFetch, config.issuer.replace(/\/$/, '') + '/.well-known/openid-configuration', { what: 'OIDC discovery', redirect: 'error' })
+        return validateMetadata(found, config.issuer, allowPrivate)
+      })().catch((error: unknown) => { metadata = undefined; throw error })
+    }
     return metadata
   }
 
@@ -108,7 +167,7 @@ export function createOidc(config: OidcConfig, fetchImpl: typeof fetch = fetch):
     label: { zh: config.label, en: config.label },
     clearCache() {
       metadata = undefined
-      jwks = undefined
+      cachedJwks = undefined
     },
     async authorizeUrl(input) {
       const url = new URL((await discover()).authorization_endpoint)
@@ -132,7 +191,7 @@ export function createOidc(config: OidcConfig, fetchImpl: typeof fetch = fetch):
       })
       let response: Response
       try {
-        response = await fetchImpl(found.token_endpoint, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body, signal: AbortSignal.timeout(15_000) })
+        response = await guardedFetch(found.token_endpoint, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body, redirect: 'error', signal: AbortSignal.timeout(15_000) })
       } catch (error) {
         throw new IdentityError('idp_unreachable', 'The identity provider is unreachable: ' + (error instanceof Error ? error.message : String(error)), 502)
       }
@@ -157,11 +216,18 @@ export function createOidc(config: OidcConfig, fetchImpl: typeof fetch = fetch):
         throw new IdentityError('idp_token', 'The identity provider returned invalid JSON in the token response: ' + (error instanceof Error ? error.message : String(error)), 502)
       }
       if (typeof tokens.id_token !== 'string') throw new IdentityError('idp_token', 'The identity provider returned no ID token', 502)
-      jwks ??= createRemoteJWKSet(new URL(found.jwks_uri))
       let payload: Record<string, unknown>
       try {
-        const verified = await jwtVerify(tokens.id_token, jwks, { issuer: found.issuer, audience: config.clientId })
-        payload = verified.payload as Record<string, unknown>
+        const jwksSet = await loadJwks(found.jwks_uri)
+        try {
+          const verified = await jwtVerify(tokens.id_token, jwksSet, { issuer: found.issuer, audience: config.clientId })
+          payload = verified.payload as Record<string, unknown>
+        } catch (verifyErr) {
+          const refreshed = await loadJwks(found.jwks_uri, true)
+          if (refreshed === jwksSet) throw verifyErr
+          const verified = await jwtVerify(tokens.id_token, refreshed, { issuer: found.issuer, audience: config.clientId })
+          payload = verified.payload as Record<string, unknown>
+        }
       } catch (error) {
         throw new IdentityError('idp_token', 'The identity provider returned an invalid ID token: ' + (error instanceof Error ? error.message : String(error)), 502)
       }
@@ -172,8 +238,9 @@ export function createOidc(config: OidcConfig, fetchImpl: typeof fetch = fetch):
       let userInfoClaims: Record<string, unknown> = {}
       if (config.fetchUserInfo !== false && typeof found.userinfo_endpoint === 'string' && typeof tokens.access_token === 'string' && tokens.access_token !== '') {
         try {
-          const uiRes = await fetchImpl(found.userinfo_endpoint, {
+          const uiRes = await guardedFetch(found.userinfo_endpoint, {
             headers: { authorization: 'Bearer ' + tokens.access_token, accept: 'application/json' },
+            redirect: 'error',
             signal: AbortSignal.timeout(10_000),
           })
           if (uiRes.ok) {
@@ -265,9 +332,9 @@ export function createOidc(config: OidcConfig, fetchImpl: typeof fetch = fetch):
     },
     async test() {
       metadata = undefined
-      jwks = undefined
+      cachedJwks = undefined
       const found = await discover()
-      const jwksBody = await callJson<{ keys?: unknown }>(fetchImpl, found.jwks_uri, { what: 'OIDC JWKS' })
+      const jwksBody = await callJson<{ keys?: unknown }>(guardedFetch, found.jwks_uri, { what: 'OIDC JWKS', redirect: 'error' })
       if (!Array.isArray(jwksBody.keys)) {
         throw new IdentityError('idp_error', 'OIDC JWKS did not return a keys array', 502)
       }

@@ -11,7 +11,7 @@ import http from 'node:http'
 import https from 'node:https'
 import net from 'node:net'
 import tls from 'node:tls'
-import { createSafeDnsLookup } from './endpoint-guard.ts'
+import { createSafeDnsLookup, isImEndpointHostAllowlisted } from './endpoint-guard.ts'
 
 const MAX_HTTP_BODY_BYTES = 8 * 1024 * 1024
 const MAX_WS_FRAME_BYTES = 8 * 1024 * 1024
@@ -171,6 +171,36 @@ export interface AdapterHttpResponse {
   json(): Record<string, unknown>
 }
 
+function preflightProxyTargetHost(target: URL, signal?: AbortSignal): Promise<string | undefined> {
+  if (isImEndpointHostAllowlisted(target)) return Promise.resolve(undefined)
+  const cleanHost = stripIpv6Brackets(target.hostname)
+  const safeLookup = createSafeDnsLookup(target)
+  return new Promise((resolveHost, rejectHost) => {
+    if (signal?.aborted === true) {
+      rejectHost(new Error('request_aborted'))
+      return
+    }
+    let settled = false
+    const onAbort = (): void => {
+      if (settled) return
+      settled = true
+      rejectHost(new Error('request_aborted'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    safeLookup(cleanHost, { all: true }, (err, addresses) => {
+      if (settled) return
+      settled = true
+      signal?.removeEventListener('abort', onAbort)
+      if (err !== null) {
+        rejectHost(err)
+        return
+      }
+      const first = Array.isArray(addresses) ? addresses[0]?.address : (typeof addresses === 'string' ? addresses : undefined)
+      resolveHost(first)
+    })
+  })
+}
+
 export async function adapterHttpRequest(
   urlStr: string,
   options: {
@@ -193,8 +223,15 @@ export async function adapterHttpRequest(
   const cleanHost = stripIpv6Brackets(target.hostname)
 
   let tunnelSocket: net.Socket | undefined
+  let resolvedProxyIp: string | undefined
+  if (proxyUrl !== undefined) {
+    resolvedProxyIp = await preflightProxyTargetHost(target, options.signal)
+  }
   if (proxyUrl !== undefined && isHttps) {
-    tunnelSocket = await openConnectTunnel(proxyUrl, target.hostname, port, timeoutMs, options.signal)
+    const connectHost = resolvedProxyIp !== undefined
+      ? (net.isIPv6(resolvedProxyIp) ? `[${resolvedProxyIp}]` : resolvedProxyIp)
+      : target.hostname
+    tunnelSocket = await openConnectTunnel(proxyUrl, connectHost, port, timeoutMs, options.signal)
     if (isSignalAborted(options.signal)) {
       tunnelSocket.destroy()
       throw new Error('request_aborted')
@@ -448,8 +485,15 @@ export async function connectAdapterWebSocket(
   const extraCa = isSecure ? loadExtraCaPem() : undefined
   const cleanHost = stripIpv6Brackets(target.hostname)
 
+  let resolvedProxyIp: string | undefined
+  if (proxyUrl !== undefined) {
+    resolvedProxyIp = await preflightProxyTargetHost(target, options.signal)
+  }
+  const connectHost = resolvedProxyIp !== undefined
+    ? (net.isIPv6(resolvedProxyIp) ? `[${resolvedProxyIp}]` : resolvedProxyIp)
+    : target.hostname
   const baseSocket: net.Socket = proxyUrl !== undefined
-    ? await openConnectTunnel(proxyUrl, target.hostname, port, timeoutMs, options.signal)
+    ? await openConnectTunnel(proxyUrl, connectHost, port, timeoutMs, options.signal)
     : await new Promise<net.Socket>((resolveSock, rejectSock) => {
         if (options.signal?.aborted === true) {
           rejectSock(new Error('ws_aborted'))

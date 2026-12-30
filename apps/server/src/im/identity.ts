@@ -52,11 +52,13 @@ export function createImIdentityResolver(store: Store, imStore: ImStore) {
           return undefined
         }
       }
-      if (boundExternalUserId !== '') {
-        const senderExternalId = event.sender.externalUserId.trim()
-        if (senderExternalId === '' || senderExternalId !== boundExternalUserId) {
-          return undefined
-        }
+      if (boundExternalUserId === '') {
+        // Fail closed when a personal IM account lacks a bound external sender identity.
+        return undefined
+      }
+      const senderExternalId = event.sender.externalUserId.trim()
+      if (senderExternalId === '' || senderExternalId !== boundExternalUserId) {
+        return undefined
       }
       const owner = await store.user(account.owner_user_id)
       return isEligibleImMember(owner)

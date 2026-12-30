@@ -74,11 +74,28 @@ function ipv6InCidr(ipVal: bigint, networkIp: string, prefixLen: number): boolea
   return (ipVal >> shift) === (net >> shift)
 }
 
+const CIDR_PREFIX_RE = /^(?:0|[1-9]\d{0,2})$/u
+
+export function isValidCidr(cidr: string): boolean {
+  const slash = cidr.indexOf('/')
+  if (slash <= 0 || slash !== cidr.lastIndexOf('/')) return false
+  const netPart = cidr.slice(0, slash).trim()
+  const prefixRaw = cidr.slice(slash + 1).trim()
+  if (!CIDR_PREFIX_RE.test(prefixRaw)) return false
+  const prefixLen = Number(prefixRaw)
+  const netVer = isIP(netPart)
+  if (netVer === 4) return prefixLen >= 0 && prefixLen <= 32
+  if (netVer === 6) return prefixLen >= 0 && prefixLen <= 128
+  return false
+}
+
 export function matchCidr(rawIp: string, cidr: string): boolean {
   const slash = cidr.indexOf('/')
-  if (slash < 0) return false
+  if (slash <= 0 || slash !== cidr.lastIndexOf('/')) return false
   const netPart = cidr.slice(0, slash).trim()
-  const prefixLen = Number(cidr.slice(slash + 1).trim())
+  const prefixRaw = cidr.slice(slash + 1).trim()
+  if (!CIDR_PREFIX_RE.test(prefixRaw)) return false
+  const prefixLen = Number(prefixRaw)
   if (!Number.isInteger(prefixLen)) return false
 
   const bareIp = rawIp.trim().replace(/^\[|\]$/gu, '')
@@ -252,8 +269,20 @@ export function evaluateBrowserPoolEgressHostname(
   allowedPorts: ReadonlySet<number> = DEFAULT_BROWSER_POOL_PORTS,
 ): NetworkEvaluationResult {
   const protocol = rawProtocol.trim().toLowerCase()
-  const hostname = rawHostname.trim().toLowerCase().replace(/^\[|\]$/gu, '').replace(/\.+$/u, '')
-  const addressClass = classifyIpAddress(hostname)
+  const trimmedHost = rawHostname.trim()
+  let hostname = ''
+  if (trimmedHost !== '' && !/[\s/?#@\\]/u.test(trimmedHost)) {
+    const bracketed = trimmedHost.includes(':') && !trimmedHost.startsWith('[') ? `[${trimmedHost}]` : trimmedHost
+    try {
+      const parsed = new URL(`http://${bracketed}/`)
+      if (parsed.port === '' && parsed.pathname === '/' && parsed.username === '' && parsed.password === '') {
+        hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/gu, '').replace(/\.+$/u, '')
+      }
+    } catch (_invalidHost) {
+      hostname = ''
+    }
+  }
+  const addressClass = hostname !== '' ? classifyIpAddress(hostname) : undefined
 
   if (hostname === '') {
     return {

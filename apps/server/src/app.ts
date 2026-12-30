@@ -28,7 +28,7 @@ import {
   type TenantSecurityPolicyDoc,
 } from '@dsmatrix/security-policy'
 import { createApprovalStore, type ApprovalActor, type ApprovalStore } from './approval-store.ts'
-import { appendAuditInTransaction, flushAudit, queryAudit, verifyAudit } from './audit.ts'
+import { appendAuditInTransaction, flushAudit, lockAuditChain, queryAudit, verifyAudit } from './audit.ts'
 import { ATTRIBUTE_KEY_RE, CLAIM_PATH_RE, hasRequiredEmailIdentityHeader, normalizeUserAttributes, parseClaimMappings, validateIdentityHeaders } from './attributes.ts'
 import { createAuth, isLoopbackRedirect, type Auth } from './auth.ts'
 import { openArtifactStream, putArtifactBlobFromBuffer, putArtifactBlobFromStream, runAutomationRetention } from './artifacts.ts'
@@ -52,7 +52,8 @@ import {
 } from './im/index.ts'
 import { startAutomationScheduler, type SchedulerHandle } from './scheduler.ts'
 import { AUTH_PAGES_CSS, changePasswordPage, detectVisitorPlatform, deviceConfirmPage, deviceVerifyPage, DOWNLOAD_PORTAL_CSS, DOWNLOAD_PORTAL_SCRIPT, downloadPortalPage, messagePage, pageLanguage, signInPage, WORKSPACE_WAKE_CSS, WORKSPACE_WAKE_POLL_SCRIPT, type MessageAction, type PageLanguage } from './pages.ts'
-import { generateInitialPassword, hashPassword, validatePasswordStrength } from './password.ts'
+import { safeOutboundFetch } from './outbound-guard.ts'
+import { generateInitialPassword, hashPassword, PasswordQueueFullError, validatePasswordStrength } from './password.ts'
 import { createComposer, GATEWAY_KEY_RENEW_BEFORE_MS, resolveComposeCapabilities, resolveKnowledgeCreationPolicy, type Composer } from './compose.ts'
 import { DEFAULT_VD_IDLE_DEMOTE_MINUTES, DEFAULT_WEB_MAX_ACTIVE_PER_TENANT, type DirectoryConfig, type OidcConfig, type ServerConfig } from './config.ts'
 import { createSealer, newId, safeEqual, sha256 } from './crypto.ts'
@@ -1481,6 +1482,34 @@ export async function createApp(options: AppOptions): Promise<App> {
    * Sec-Fetch-Site); a write that another site's page sent is refused even
    * when SameSite let the cookie through. Scripts send neither header.
    */
+  const authLoginIpHits = new Map<string, { count: number; resetAt: number }>()
+  const authLoginRateLimitPerMin = (() => {
+    const raw = Number.parseInt(process.env['DSMATRIX_AUTH_RATE_LIMIT_PER_MIN'] ?? '', 10)
+    return Number.isSafeInteger(raw) && raw > 0 ? raw : 120
+  })()
+  function checkAuthLoginRateLimit(req: { socket?: { remoteAddress?: string } }): void {
+    const ip = req.socket?.remoteAddress ?? 'unknown'
+    const now = Date.now()
+    const windowMs = 60_000
+    const entry = authLoginIpHits.get(ip)
+    if (entry === undefined || entry.resetAt <= now) {
+      if (authLoginIpHits.size > 10_000) {
+        for (const [k, v] of authLoginIpHits) {
+          if (v.resetAt <= now) authLoginIpHits.delete(k)
+        }
+        if (authLoginIpHits.size > 10_000) {
+          const oldest = authLoginIpHits.keys().next().value
+          if (oldest !== undefined) authLoginIpHits.delete(oldest)
+        }
+      }
+      authLoginIpHits.set(ip, { count: 1, resetAt: now + windowMs })
+      return
+    }
+    entry.count += 1
+    if (entry.count > authLoginRateLimitPerMin) {
+      throw new HttpError(429, 'rate_limited', 'Too many authentication attempts from this IP.')
+    }
+  }
   const AUTH_POST_PATHS = new Set(['/v1/auth/password', '/v1/auth/password/change', '/v1/auth/dev', '/v1/auth/device', '/v1/auth/device/decision', '/v1/auth/web-logout'])
   const deviceCodeIpHits = new Map<string, { count: number; resetAt: number }>()
   function checkDeviceCodeRateLimit(req: { socket?: { remoteAddress?: string } }): void {
@@ -1987,12 +2016,26 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.post('/v1/auth/password', async (ctx) => {
+    checkAuthLoginRateLimit(ctx.req)
     const form = await readForm(ctx.req)
     const flowId = form.get('flow') ?? ''
     assertFlowCookie(ctx, flowId)
     const email = form.get('email') ?? ''
     const password = form.get('password') ?? ''
-    const result = await auth.passwordLogin(flowId, email, password)
+    let result: Awaited<ReturnType<Auth['passwordLogin']>>
+    const ac = new AbortController()
+    const onClose = (): void => { if (!ctx.res.writableEnded) ac.abort() }
+    ctx.req.once('close', onClose)
+    try {
+      result = await auth.passwordLogin(flowId, email, password, ac.signal)
+    } catch (error) {
+      if (error instanceof PasswordQueueFullError) {
+        throw new HttpError(503, 'password_auth_overloaded', 'Too many concurrent sign-in requests. Please try again shortly.')
+      }
+      throw error
+    } finally {
+      ctx.req.off('close', onClose)
+    }
     const lang = requestLang(ctx.req, ctx.url)
     if (result.kind === 'retry') {
       const tenant = await store.tenant()
@@ -2593,7 +2636,17 @@ export async function createApp(options: AppOptions): Promise<App> {
       wakeSleep = wake
       activeWatchWakers.add(wake)
     })
-    let previous: { revision: number; kbRevision: number; marketBucket: number; keyCreatedAt: number | null; kbTokenHash: string | null; skillTokenHash: string | null; fingerprint: string | undefined } | undefined
+    let previous: {
+      revision: number
+      kbRevision: number
+      marketBucket: number
+      deviceKind: string | null
+      remoteDispatchEnabled: number
+      keyCreatedAt: number | null
+      kbTokenHash: string | null
+      skillTokenHash: string | null
+      fingerprint: string | undefined
+    } | undefined
     const trackKb = protocol >= 9
     ctx.res.on('close', onClose)
     try {
@@ -2606,6 +2659,8 @@ export async function createApp(options: AppOptions): Promise<App> {
           idle_timeout_enabled: number
           idle_timeout_minutes: number
           device_status: string | null
+          device_kind: string | null
+          remote_dispatch_enabled: number | null
           served_fingerprint: string | null
           person_status: string | null
           key_created_at: number | null
@@ -2622,7 +2677,7 @@ export async function createApp(options: AppOptions): Promise<App> {
           session_last_active_at: number | null
         }>(
           `SELECT t.config_revision AS revision, t.kb_revision AS kb_revision, t.idle_timeout_enabled, t.idle_timeout_minutes,
-            d.status AS device_status, d.served_fingerprint,
+            d.status AS device_status, d.device_kind AS device_kind, d.remote_dispatch_enabled AS remote_dispatch_enabled, d.served_fingerprint,
             u.status AS person_status, k.created_at AS key_created_at, k.expires_at AS key_expires_at,
             kt.token_hash AS kb_token_hash, kt.created_at AS kb_token_created_at, kt.expires_at AS kb_token_expires_at,
             st.token_hash AS skill_token_hash, st.created_at AS skill_token_created_at, st.expires_at AS skill_token_expires_at,
@@ -2671,11 +2726,15 @@ export async function createApp(options: AppOptions): Promise<App> {
           const keyCreatedAt = keyFresh ? row.key_created_at : null
           const kbTokenHash = kbTokenFresh ? row.kb_token_hash : null
           const skillTokenHash = skillTokenFresh ? row.skill_token_hash : null
+          const deviceKind = row.device_kind ?? null
+          const remoteDispatchEnabled = Number(row.remote_dispatch_enabled ?? 0)
           if (
             previous === undefined
             || previous.revision !== revision
             || previous.kbRevision !== kbRevision
             || previous.marketBucket !== marketBucket
+            || previous.deviceKind !== deviceKind
+            || previous.remoteDispatchEnabled !== remoteDispatchEnabled
             || previous.keyCreatedAt !== keyCreatedAt
             || previous.kbTokenHash !== kbTokenHash
             || previous.skillTokenHash !== skillTokenHash
@@ -2688,6 +2747,8 @@ export async function createApp(options: AppOptions): Promise<App> {
               id: deviceId,
               user_id: person.id,
               protocol,
+              device_kind: deviceKind,
+              remote_dispatch_enabled: remoteDispatchEnabled,
               prefetched: {
                 ...(!revisionChanged ? { person } : {}),
                 keyCreatedAt,
@@ -2700,7 +2761,7 @@ export async function createApp(options: AppOptions): Promise<App> {
                   : undefined,
               },
             }])
-            previous = { revision, kbRevision, marketBucket, keyCreatedAt, kbTokenHash, skillTokenHash, fingerprint: expected.get(deviceId) }
+            previous = { revision, kbRevision, marketBucket, deviceKind, remoteDispatchEnabled, keyCreatedAt, kbTokenHash, skillTokenHash, fingerprint: expected.get(deviceId) }
           }
           changed = previous.fingerprint !== row.served_fingerprint
         }
@@ -3169,6 +3230,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   }
 
   router.post('/admin/api/login/password', async (ctx) => {
+    checkAuthLoginRateLimit(ctx.req)
     const body = await readJsonObject(ctx.req)
     const email = typeof body['email'] === 'string' ? body['email'] : ''
     const password = typeof body['password'] === 'string' ? body['password'] : ''
@@ -3182,11 +3244,19 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
     const flow = await auth.startFlow('console')
     let result: Awaited<ReturnType<Auth['passwordLogin']>>
+    const ac = new AbortController()
+    const onClose = (): void => { if (!ctx.res.writableEnded) ac.abort() }
+    ctx.req.once('close', onClose)
     try {
-      result = await auth.passwordLogin(flow.id, email, password)
+      result = await auth.passwordLogin(flow.id, email, password, ac.signal)
     } catch (error) {
       await discardLoginFlow(flow.id)
+      if (error instanceof PasswordQueueFullError) {
+        throw new HttpError(503, 'password_auth_overloaded', 'Too many concurrent sign-in requests. Please try again shortly.')
+      }
       throw error
+    } finally {
+      ctx.req.off('close', onClose)
     }
     if (result.kind === 'retry') {
       await discardLoginFlow(flow.id)
@@ -3257,6 +3327,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
 
   router.post('/admin/api/session', async ({ req, res }) => {
+    checkAuthLoginRateLimit(req)
     // The bootstrap token is only for the first administrator.
     const body = await readJsonObject(req)
     const session = await auth.bootstrapSession(typeof body['token'] === 'string' ? body['token'] : '')
@@ -3495,6 +3566,16 @@ export async function createApp(options: AppOptions): Promise<App> {
     const applyTenantPatch = async () => {
       if (body.threeAdminMode !== undefined && typeof body.threeAdminMode !== 'boolean') {
         throw new HttpError(400, 'invalid_three_admin_mode')
+      }
+      if (body.threeAdminMode === false) {
+        const currentTenant = await store.tenant()
+        if (currentTenant.three_admin_mode !== 0) {
+          throw new HttpError(
+            403,
+            'three_admin_disable_requires_cli',
+            'Three-admin separation mode cannot be disabled over HTTP by a single role. Use the server CLI command `disable-three-admin`.',
+          )
+        }
       }
       if (body.threeAdminMode === true) {
         if (me.role === 'admin') {
@@ -6694,7 +6775,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         whereSql += ` AND (LOWER(COALESCE(d.hostname, '')) LIKE ${p} ESCAPE '!' OR LOWER(COALESCE(u.name, '')) LIKE ${p} ESCAPE '!' OR LOWER(COALESCE(u.email, '')) LIKE ${p} ESCAPE '!')`
       }
     }
-    const baseSelect = 'SELECT d.id AS id, d.user_id AS user_id, u.name AS user_name, d.platform AS platform, d.arch AS arch, d.hostname AS hostname, d.client_version AS client_version, d.dsh_version AS dsh_version, d.status AS status, d.applied_revision AS applied_revision, d.applied_result AS applied_result, d.applied_problems AS applied_problems, d.applied_at AS applied_at, d.served_revision AS served_revision, d.last_seen_at AS last_seen_at, d.created_at AS created_at, d.mode AS mode, d.protocol AS protocol, d.agent_runtime AS agent_runtime, d.applied_fingerprint AS applied_fingerprint FROM devices d LEFT JOIN users u ON u.id = d.user_id AND u.tenant_id = d.tenant_id WHERE ' + whereSql
+    const baseSelect = 'SELECT d.id AS id, d.user_id AS user_id, u.name AS user_name, d.platform AS platform, d.arch AS arch, d.hostname AS hostname, d.client_version AS client_version, d.dsh_version AS dsh_version, d.status AS status, d.applied_revision AS applied_revision, d.applied_result AS applied_result, d.applied_problems AS applied_problems, d.applied_at AS applied_at, d.served_revision AS served_revision, d.last_seen_at AS last_seen_at, d.created_at AS created_at, d.mode AS mode, d.protocol AS protocol, d.device_kind AS device_kind, d.remote_dispatch_enabled AS remote_dispatch_enabled, d.agent_runtime AS agent_runtime, d.applied_fingerprint AS applied_fingerprint FROM devices d LEFT JOIN users u ON u.id = d.user_id AND u.tenant_id = d.tenant_id WHERE ' + whereSql
     let rawRows: Array<Record<string, unknown>>
     let totalCount = 0
     let precomputedExpected: Map<string, string> | undefined
@@ -6704,6 +6785,8 @@ export async function createApp(options: AppOptions): Promise<App> {
         id: String(row['id']),
         user_id: String(row['user_id']),
         protocol: row['protocol'] === null || row['protocol'] === undefined ? null : Number(row['protocol']),
+        device_kind: row['device_kind'] === null || row['device_kind'] === undefined ? null : String(row['device_kind']),
+        remote_dispatch_enabled: row['remote_dispatch_enabled'] === null || row['remote_dispatch_enabled'] === undefined ? 0 : Number(row['remote_dispatch_enabled']),
         applied_fingerprint: row['applied_fingerprint'] === null || row['applied_fingerprint'] === undefined ? null : String(row['applied_fingerprint']),
       }))
       precomputedExpected = await composer.expected(fpInputs)
@@ -6728,13 +6811,13 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
     const computeRolloutSummary = async () => {
       const activeRows = await db.all<{
-        id: string; user_id: string; mode: string | null; protocol: number | null; applied_result: string | null; applied_fingerprint: string | null; last_seen_at: number
+        id: string; user_id: string; mode: string | null; protocol: number | null; device_kind: string | null; remote_dispatch_enabled: number | null; applied_result: string | null; applied_fingerprint: string | null; last_seen_at: number
       }>(
-        "SELECT id, user_id, mode, protocol, applied_result, applied_fingerprint, last_seen_at FROM devices WHERE tenant_id = $1 AND status = 'active'",
+        "SELECT id, user_id, mode, protocol, device_kind, remote_dispatch_enabled, applied_result, applied_fingerprint, last_seen_at FROM devices WHERE tenant_id = $1 AND status = 'active'",
         [store.tenantId],
       )
       const summary = { current: 0, pending: 0, attention: 0, offline: 0, personal: 0 }
-      const onlineCandidates: Array<{ id: string; user_id: string; protocol: number | null; applied_result: string | null; applied_fingerprint: string | null }> = []
+      const onlineCandidates: Array<{ id: string; user_id: string; protocol: number | null; device_kind: string | null; remote_dispatch_enabled: number | null; applied_result: string | null; applied_fingerprint: string | null }> = []
       for (const row of activeRows) {
         if (row.mode === 'personal') { summary.personal += 1; continue }
         if (row.applied_result === 'failed' || row.applied_result === 'partial') { summary.attention += 1; continue }
@@ -6759,6 +6842,8 @@ export async function createApp(options: AppOptions): Promise<App> {
         id: String(row['id']),
         user_id: String(row['user_id']),
         protocol: row['protocol'] === null || row['protocol'] === undefined ? null : Number(row['protocol']),
+        device_kind: row['device_kind'] === null || row['device_kind'] === undefined ? null : String(row['device_kind']),
+        remote_dispatch_enabled: row['remote_dispatch_enabled'] === null || row['remote_dispatch_enabled'] === undefined ? 0 : Number(row['remote_dispatch_enabled']),
         applied_fingerprint: row['applied_fingerprint'] === null || row['applied_fingerprint'] === undefined ? null : String(row['applied_fingerprint']),
       }))
     const rows = rawRows.map(({ applied_fingerprint: _fp, ...rest }) => rest)
@@ -7118,6 +7203,9 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (issuer === undefined) throw new HttpError(400, 'invalid_oidc_issuer')
     if (clientId === '') throw new HttpError(400, 'invalid_identity_config', 'Client ID is required')
     const clientSecretRaw = typeof body['clientSecret'] === 'string' ? body['clientSecret'].trim() : ''
+    if (prev !== undefined && prev.clientSecret !== undefined && prev.clientSecret !== '' && clientSecretRaw === '' && prev.issuer.replace(/\/+$/, '') !== issuer.replace(/\/+$/, '')) {
+      throw new HttpError(400, 'oidc_credentials_changed_target', 'Changing OIDC issuer requires re-entering the client secret.')
+    }
     const clientSecret = clientSecretRaw !== '' ? clientSecretRaw : prev?.clientSecret
     const label = typeof body['label'] === 'string' && body['label'].trim() !== '' ? body['label'].trim().slice(0, 60) : 'Company SSO'
     const rawScopes = typeof body['scopes'] === 'string' && body['scopes'].trim() !== '' ? body['scopes'].trim() : 'openid profile email'
@@ -7467,7 +7555,24 @@ export async function createApp(options: AppOptions): Promise<App> {
   async function probeUpstream(ctx: Context, target: { url: string; key?: string }) {
     const started = Date.now()
     try {
-      const response = await fetchImpl(target.url + '/models', { headers: target.key === undefined ? {} : { authorization: 'Bearer ' + target.key }, signal: AbortSignal.timeout(10_000) })
+      const response = await safeOutboundFetch(
+        target.url + '/models',
+        {
+          headers: target.key === undefined ? {} : { authorization: 'Bearer ' + target.key },
+          redirect: 'manual',
+          signal: AbortSignal.timeout(10_000),
+        },
+        {
+          allowedProtocols: ['https:', 'http:'],
+          allowPrivateEndpoints: config.allowPrivateEndpoints === true,
+        },
+        fetchImpl,
+      )
+      if (response.status >= 300 && response.status < 400) {
+        await cancelResponseBody(response)
+        sendJson(ctx.res, 200, { ok: false, status: response.status, ms: Date.now() - started, models: [], error: 'upstream_redirect_rejected' })
+        return
+      }
       let body: { data?: Array<{ id?: unknown }> } | null = null
       try {
         const raw = await readBoundedText(response, 2 * 1024 * 1024, 'Upstream /models')
@@ -8311,6 +8416,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     }
     const cascade = ctx.url.searchParams.get('cascade') === '1'
     const outcome = await retryTransaction(db, async (tx) => {
+      await lockAuditChain(tx, store.tenantId)
       const previous = await tx.get<{ status: string }>(
         'SELECT status FROM market_plugins WHERE tenant_id = $1 AND name = $2',
         [store.tenantId, name],
@@ -8372,7 +8478,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         ...updated.length > 0 && { detail: { cascadedProfiles: updated.map(profile => profile.id) } },
       })
       return { updated }
-    })
+    }, { isolation: 'read_committed' })
     store.invalidateCache()
     sendJson(ctx.res, 200, cascade ? { ok: true, removedFromProfiles: outcome.updated } : { ok: true })
   })
@@ -8946,6 +9052,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
   async function seedOfficeSkills(actor: string): Promise<{ created: string[]; skipped: string[] }> {
     const result = await retryTransaction(db, async transaction => {
+      await lockAuditChain(transaction, store.tenantId)
       const txMarket = createMarket(transaction, store.tenantId, config, fetchImpl, sealer)
       const existing = new Set((await transaction.all<{ id: string }>('SELECT id FROM market_skills WHERE tenant_id = $1', [store.tenantId])).map(item => item.id))
       const created: string[] = []
@@ -8962,7 +9069,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         } })
       }
       return { created, skipped }
-    })
+    }, { isolation: 'read_committed' })
     store.invalidateCache()
     return result
   }
@@ -9029,6 +9136,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       distribution = input['distribution'] as SkillDistribution
     }
     const { created, skipped } = await retryTransaction(db, async (transaction) => {
+      await lockAuditChain(transaction, store.tenantId)
       const txMarket = createMarket(transaction, store.tenantId, config, fetchImpl, sealer)
       const existing = new Set((await transaction.all<{ id: string }>('SELECT id FROM market_skills WHERE tenant_id = $1', [store.tenantId])).map(item => item.id))
       const createdIds: string[] = []
@@ -9060,7 +9168,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         })
       }
       return { created: createdIds, skipped: skippedIds }
-    })
+    }, { isolation: 'read_committed' })
     store.invalidateCache()
     await sendJsonCompressed(ctx.req, ctx.res, 200, { created, skipped, ...(await presetCatalogPayload()) })
   })
@@ -9074,6 +9182,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const input = await readJsonObject(ctx.req, 25_000_000)
     const batch = market.validateSkillBatch(input)
     const result = await retryTransaction(db, async (transaction) => {
+      await lockAuditChain(transaction, store.tenantId)
       const outcome = await market.importSkillBatchInTx(transaction, batch.items, me.id)
       if (outcome.created.length > 0 || outcome.updated.length > 0) {
         await store.bumpRevision(transaction)
@@ -9091,7 +9200,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         })
       }
       return outcome
-    })
+    }, { isolation: 'read_committed' })
     store.invalidateCache()
     sendJson(ctx.res, 200, result)
   })
@@ -10770,7 +10879,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const runner = await authenticateRunnerRequest(ctx, bodyText)
     const runId = ctx.params['id'] ?? ''
     const leaseToken = typeof ctx.req.headers[RUNNER_LEASE_HEADER] === 'string' ? ctx.req.headers[RUNNER_LEASE_HEADER] : undefined
-    await automationStore.verifyActiveLeaseForArtifact(runId, runner.id, leaseToken, 'approval.json')
+    await automationStore.requireActiveLease(runId, runner.id, leaseToken)
     const run = await automationStore.getRun(runId)
     if (run === undefined) throw new HttpError(404, 'run_not_found')
     let rec: Record<string, unknown> = {}
@@ -10806,6 +10915,8 @@ export async function createApp(options: AppOptions): Promise<App> {
     const runner = await authenticateRunnerRequest(ctx, '')
     const runId = ctx.params['id'] ?? ''
     const approvalId = ctx.params['approvalId'] ?? ''
+    const leaseToken = typeof ctx.req.headers[RUNNER_LEASE_HEADER] === 'string' ? ctx.req.headers[RUNNER_LEASE_HEADER] : undefined
+    await automationStore.requireActiveLease(runId, runner.id, leaseToken)
     const row = await approvalStore.getApprovalRow(approvalId)
     if (row === undefined || row.run_id !== runId || row.runner_id !== runner.id) {
       throw new HttpError(404, 'approval_not_found')
@@ -10835,6 +10946,8 @@ export async function createApp(options: AppOptions): Promise<App> {
     const runner = await authenticateRunnerRequest(ctx, bodyText)
     const runId = ctx.params['id'] ?? ''
     const approvalId = ctx.params['approvalId'] ?? ''
+    const leaseToken = typeof ctx.req.headers[RUNNER_LEASE_HEADER] === 'string' ? ctx.req.headers[RUNNER_LEASE_HEADER] : undefined
+    await automationStore.requireActiveLease(runId, runner.id, leaseToken)
     const row = await approvalStore.getApprovalRow(approvalId)
     if (row === undefined || row.run_id !== runId || row.runner_id !== runner.id) {
       throw new HttpError(404, 'approval_not_found')
@@ -10847,9 +10960,16 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (rec['action'] !== 'cancel') {
       throw new HttpError(403, 'forbidden', 'runners may only cancel pending approvals')
     }
-    const decided = await approvalStore.decideApproval(approvalId, { userId: row.user_id }, {
+    const decided = await approvalStore.decideApproval(approvalId, { userId: `runner:${runner.id}`, runnerId: runner.id }, {
       action: 'cancel',
       ...(typeof rec['note'] === 'string' ? { note: rec['note'] } : {}),
+    })
+    await store.audit({
+      actorType: 'system',
+      actorId: runner.id,
+      action: 'approval.decided',
+      target: approvalId,
+      detail: { action: 'cancel', runId, runnerId: runner.id },
     })
     sendJson(ctx.res, 200, decided)
   })
@@ -12993,7 +13113,13 @@ export async function createApp(options: AppOptions): Promise<App> {
       if (res.headersSent) {
         const code = (error as NodeJS.ErrnoException)?.code
         if (!res.destroyed && !res.closed && code !== 'ERR_STREAM_PREMATURE_CLOSE') {
-          console.error('[server]', error)
+          if (error instanceof PasswordQueueFullError) {
+        if (!res.headersSent && !res.destroyed) {
+          sendJson(res, 503, { error: 'password_auth_overloaded', message: 'Too many concurrent password operations. Please try again shortly.' })
+        }
+        return
+      }
+      console.error('[server]', error)
         }
         if (!res.writableEnded && !res.destroyed) res.destroy()
         return
@@ -13076,6 +13202,12 @@ export async function createApp(options: AppOptions): Promise<App> {
           if (!res.headersSent && !res.destroyed) {
             sendJson(res, error.status, { error: error.code, message: error.message, ...error.detail })
           }
+        }
+        return
+      }
+      if (error instanceof PasswordQueueFullError) {
+        if (!res.headersSent && !res.destroyed) {
+          sendJson(res, 503, { error: 'password_auth_overloaded', message: 'Too many concurrent password operations. Please try again shortly.' })
         }
         return
       }

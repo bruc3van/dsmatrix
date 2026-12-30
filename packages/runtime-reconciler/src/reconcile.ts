@@ -811,6 +811,8 @@ export function managedPatchEntries(
   const lockedIdSet = new Set([
     ...LOCKED_PATCH_IDS,
     ...(isHeadless ? ['mcp-manager', 'session-persistence-jsonl', 'attachment-local'] : []),
+    ...(isWeb && options.webManaged === true ? ['ui-plugin-manager'] : []),
+    ...(state.mcpPolicy?.allowUserDefined === false ? ['mcp-manager'] : []),
     ...(webUserHomeDir !== undefined ? ['working-directory', 'workspace-controller'] : []),
     ...extraBrowserUseIds,
   ])
@@ -1161,6 +1163,8 @@ function reconcilePatch(
   const effectiveLockedIds: ReadonlySet<string> = new Set([
     ...LOCKED_PATCH_IDS,
     ...(targetProfile === 'headless' ? ['mcp-manager', 'session-persistence-jsonl', 'attachment-local'] : []),
+    ...(targetProfile === 'web' && options.webManaged === true ? ['ui-plugin-manager'] : []),
+    ...(state?.mcpPolicy?.allowUserDefined === false ? ['mcp-manager'] : []),
     ...webManagedHomeIds,
     ...extraBrowserUseIds,
   ])
@@ -1187,11 +1191,18 @@ function reconcilePatch(
     if (effectiveLockedOverlayPath === undefined) return
   }
 
+  const allKnownHomeManagedIds: ReadonlySet<string> = new Set([
+    ...MANAGED_PATCH_IDS,
+    ...LOCKED_PATCH_IDS,
+    ...effectiveLockedIds,
+    'ui-plugin-manager',
+    'mcp-manager',
+  ])
   if (effectiveLockedOverlayPath !== undefined) {
     const editHome = homeEntries.length > 0 || homeSource.includes(MANAGED_BLOCK_START)
     const homePatchExists = existsSync(homePatch)
     const validatedHomePatch = homePatchExists && homeSource.trim() !== ''
-      ? patchWithManagedBlock(homeSource, homeEntries, effectiveLockedIds)
+      ? patchWithManagedBlock(homeSource, homeEntries, allKnownHomeManagedIds)
       : homeSource
     let resetCorruptedHome = false
     if (validatedHomePatch === undefined) {
@@ -1219,7 +1230,7 @@ function reconcilePatch(
     if (editProfile && next !== undefined && writeAtomic(file, next)) result.changed = true
   } else {
     const editHome = locked.length > 0 || homeEntries.length > 0 || homeSource.includes(MANAGED_BLOCK_START)
-    const nextHomePatch = editHome ? patchWithManagedBlock(homeSource, [...homeEntries, ...locked], LOCKED_PATCH_IDS) : homeSource
+    const nextHomePatch = editHome ? patchWithManagedBlock(homeSource, [...homeEntries, ...locked], allKnownHomeManagedIds) : homeSource
     if (nextHomePatch === undefined) throw new Error('the home patch layer is not a YAML list')
     if (editHome && writeAtomic(homePatch, nextHomePatch)) result.changed = true
     if (editProfile && next !== undefined && writeAtomic(file, next)) result.changed = true
@@ -1393,7 +1404,7 @@ function skillContent(dir: string): Record<string, string> | undefined {
         if (aborted) return
         continue
       }
-      if (path === SKILL_MARKER) continue
+      if (path.toLowerCase() === SKILL_MARKER.toLowerCase()) continue
       if (!entry.isFile()) {
         aborted = true
         return
@@ -1507,8 +1518,37 @@ function reconcileSkills(
     }
     if (unsafePath) continue
     writeFileSync(join(staging, SKILL_MARKER), 'dsmatrix managed skill; replaced on every sync\n')
-    rmSync(dir, { recursive: true, force: true })
-    renameSync(staging, dir)
+    const renameDirWithRetry = (src: string, dst: string): void => {
+      const delays = [10, 20, 40, 80]
+      for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+        try {
+          renameSync(src, dst)
+          return
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code
+          if (process.platform !== 'win32' || (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') || attempt === delays.length) {
+            throw err
+          }
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delays[attempt] ?? 10)
+        }
+      }
+    }
+    const backup = join(root, '.' + name + '.' + String(process.pid) + '.bak')
+    rmSync(backup, { recursive: true, force: true })
+    const hadExisting = existsSync(dir)
+    try {
+      if (hadExisting) {
+        renameDirWithRetry(dir, backup)
+      }
+      renameDirWithRetry(staging, dir)
+    } catch (swapErr) {
+      if (hadExisting && existsSync(backup) && !existsSync(dir)) {
+        try { renameDirWithRetry(backup, dir) } catch (_rollbackErr) { /* best-effort rollback */ }
+      }
+      rmSync(staging, { recursive: true, force: true })
+      throw swapErr
+    }
+    if (hadExisting) rmSync(backup, { recursive: true, force: true })
     result.changed = true
   }
 }

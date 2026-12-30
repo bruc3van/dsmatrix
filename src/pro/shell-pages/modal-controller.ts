@@ -273,7 +273,7 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
         const currentEnterprise = deps.getActiveShellEnterprise()
         const trimmed = typeof serverInput === 'string' ? serverInput.trim() : ''
         if (deps.enterprise.active() && (trimmed === '' || trimmed === currentEnterprise.serverUrl)) {
-          const retryOnly = currentEnterprise.reasonCode === 'clock_skew'
+          const retryOnly = currentEnterprise.reasonCode === 'clock_skew' || currentEnterprise.reasonCode === 'offline_expired'
           const nextReadiness = await deps.enterprise.prepare(true, ac.signal, retryOnly ? { retryOnly: true } : undefined)
           if (activeSession !== session || session.win.isDestroyed() || ac.signal.aborted) {
             return { ok: false, cancelled: true }

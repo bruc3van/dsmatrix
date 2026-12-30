@@ -121,7 +121,9 @@ export function safeDownloadFileName(fileName: string): string {
 export function compareVersions(a: string, b: string): number {
   const pa = parseSemver(a.replace(/^v/iu, ''))
   const pb = parseSemver(b.replace(/^v/iu, ''))
-  if (!pa || !pb) return a.localeCompare(b)
+  if (!pa || !pb) {
+    throw new Error(`invalid semver version: ${a} vs ${b}`)
+  }
   if (gt(pa, pb)) return 1
   if (gte(pa, pb)) return 0
   return -1
@@ -168,7 +170,12 @@ export function isMandatoryUpdate(policy: ManagedUpdatePolicy | undefined, curre
     const m = parseSemver(policy.minVersion.replace(/^v/iu, ''))
     if (c && m && gt(m, c)) return true
   }
-  return policy.force === true && availableVersion !== undefined && compareVersions(availableVersion, currentVersion) > 0
+  if (policy.force === true && availableVersion !== undefined) {
+    const c = parseSemver(currentVersion.replace(/^v/iu, ''))
+    const a = parseSemver(availableVersion.replace(/^v/iu, ''))
+    if (c && a && gt(a, c)) return true
+  }
+  return false
 }
 
 export function formatUpdateMenuLabel(

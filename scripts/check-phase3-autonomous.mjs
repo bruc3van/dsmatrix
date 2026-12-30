@@ -1026,8 +1026,14 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
       assert.ok(typeof feishuJson.runId === 'string' && feishuJson.runId.length > 0)
 
       // DingTalk HMAC-SHA256 webhook + tampered signature + expired timestamp + replay 409 + external_user_id mismatch.
-      const dingTs = String(Date.now())
-      const dingSig = createHmac('sha256', dingtalkSecret).update(`${dingTs}\n${dingtalkSecret}`).digest('base64')
+      let dingClockOffsetMs = 1
+      const makeDingHeaders = () => {
+        const ts = String(Date.now() + dingClockOffsetMs)
+        dingClockOffsetMs += 1
+        const sign = createHmac('sha256', dingtalkSecret).update(`${ts}\n${dingtalkSecret}`).digest('base64')
+        return { timestamp: ts, sign }
+      }
+      const { timestamp: dingTs, sign: dingSig } = makeDingHeaders()
       const dingBad = await reqJson(base, 'POST', `${API.imWebhookBase}/dingtalk/webhook`, {
         conversationId: 'cid_ding_chat_1',
         msgId: 'ding-msg-bad-1',
@@ -1109,7 +1115,7 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
         senderStaffId: 'ding_sender_intruder',
         msgId: 'ding-msg-wrong-sender',
         text: { content: 'Run service job' },
-      }, { timestamp: dingTs, sign: dingSig })
+      }, makeDingHeaders())
       assert.equal(dingWrongSender.status, 200)
       assert.equal(dingWrongSender.json.dispatched, false)
       assert.equal(dingWrongSender.json.reason, 'sender_not_allowed', 'sender mismatch on external_user_id-pinned binding must be blocked')
@@ -1118,7 +1124,7 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
         senderStaffId: 'ding_sender_alice',
         msgId: 'ding-msg-svc-ok',
         text: { content: 'Run service job' },
-      }, { timestamp: dingTs, sign: dingSig })
+      }, makeDingHeaders())
       assert.equal(dingSvcOk.status, 200)
       assert.equal(dingSvcOk.json.dispatched, true, 'service_job IM binding must dispatch run')
 
@@ -1129,7 +1135,7 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
         senderStaffId: 'ding_sender_any',
         msgId: 'ding-msg-chatid-42',
         text: { content: '@DSMatrix /chatid' },
-      }, { timestamp: dingTs, sign: dingSig })
+      }, makeDingHeaders())
       assert.equal(dingChatIdCmd.status, 200)
       assert.equal(dingChatIdCmd.json.reason, 'chat_id_replied')
       assert.equal(dingChatIdCmd.json.externalChatId, 'cid_unbound_group_42')
@@ -1150,7 +1156,7 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
         senderStaffId: 'ding_sender_any',
         msgId: 'ding-msg-chatid-disabled',
         text: { content: '/chatid' },
-      }, { timestamp: dingTs, sign: dingSig })
+      }, makeDingHeaders())
       assert.equal(disabledChatIdCmd.status, 200)
       assert.equal(disabledChatIdCmd.json.reason, 'binding_disabled', 'disabled binding must return binding_disabled instead of chat_id_replied')
 
@@ -1311,7 +1317,7 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
         conversationId: 'cid_ding_web_ws',
         msgId: 'ding-msg-ws-first',
         text: { content: 'First-time web_workspace dispatch' },
-      }, { timestamp: dingTs, sign: dingSig })
+      }, makeDingHeaders())
       assert.equal(dingWsOk.status, 200)
       assert.equal(dingWsOk.json.dispatched, true, 'web_workspace IM binding must dispatch even on first-time workspace')
       const bobWsBeforeBoot = await db.get('SELECT device_id FROM web_workspaces WHERE tenant_id = $1 AND id = $2', ['phase3-org', 'ws-bob-first'])

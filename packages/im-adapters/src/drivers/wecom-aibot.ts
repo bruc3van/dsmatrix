@@ -178,6 +178,7 @@ export const wecomAibotDriver: ImChannelDriver = {
     let activeAbort = new AbortController()
     let establishTask: Promise<void> | undefined
     let heartbeatTimer: ReturnType<typeof setInterval> | undefined
+    let pongTimer: ReturnType<typeof setTimeout> | undefined
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined
     let backoffMs = 2_000
     const pendingAcks = new Map<string, PendingAck>()
@@ -299,6 +300,10 @@ export const wecomAibotDriver: ImChannelDriver = {
         clearInterval(heartbeatTimer)
         heartbeatTimer = undefined
       }
+      if (pongTimer !== undefined) {
+        clearTimeout(pongTimer)
+        pongTimer = undefined
+      }
     }
 
     const establish = async (): Promise<void> => {
@@ -329,7 +334,13 @@ export const wecomAibotDriver: ImChannelDriver = {
                 ? frame['headers'] as Record<string, unknown>
                 : {}
               const reqId = typeof headers['req_id'] === 'string' ? headers['req_id'] : ''
-              if (cmd === 'pong') return
+              if (cmd === 'pong') {
+                if (pongTimer !== undefined) {
+                  clearTimeout(pongTimer)
+                  pongTimer = undefined
+                }
+                return
+              }
               if (cmd === 'aibot_msg_callback' || cmd === 'aibot_event_callback') {
                 const event = parseInboundWeComCallback(account.accountId, frame)
                 if (event !== undefined) void handlers.onInbound(event).catch(() => undefined)
@@ -389,7 +400,16 @@ export const wecomAibotDriver: ImChannelDriver = {
         clearHeartbeat()
         heartbeatTimer = setInterval(() => {
           if (ws === undefined || stopped) return
-          ws.sendText(JSON.stringify({ cmd: 'ping', headers: { req_id: makeReqId('ping') } }))
+          const currentWs = ws
+          if (pongTimer !== undefined) clearTimeout(pongTimer)
+          pongTimer = setTimeout(() => {
+            pongTimer = undefined
+            if (ws === currentWs && !stopped) {
+              currentWs.close(1001, 'pong_timeout')
+            }
+          }, 15_000)
+          pongTimer.unref?.()
+          currentWs.sendText(JSON.stringify({ cmd: 'ping', headers: { req_id: makeReqId('ping') } }))
         }, HEARTBEAT_INTERVAL_MS)
         heartbeatTimer.unref?.()
       } catch (err) {
@@ -744,13 +764,18 @@ export const wecomAibotDriver: ImChannelDriver = {
     try {
       const result = await new Promise<DoctorReport>((resolveReport, rejectReport) => {
         const subReqId = makeReqId('doc')
+        const ac = new AbortController()
+        let settled = false
         let socketRef: AdapterWebSocket | undefined
         const timer = setTimeout(() => {
+          settled = true
+          ac.abort()
           socketRef?.close(1000, 'doctor_timeout')
           rejectReport(new Error('doctor_timeout'))
         }, 8_000)
         void connectAdapterWebSocket(wsUrl, {
           onText(raw) {
+            if (settled) return
             let frame: Record<string, unknown>
             try {
               const parsed: unknown = JSON.parse(raw)
@@ -764,6 +789,7 @@ export const wecomAibotDriver: ImChannelDriver = {
               ? frame['headers'] as Record<string, unknown>
               : {}
             if (headers['req_id'] !== subReqId) return
+            settled = true
             clearTimeout(timer)
             const errCode = typeof frame['errcode'] === 'number' ? frame['errcode'] : 0
             socketRef?.close(1000, 'doctor_done')
@@ -777,14 +803,22 @@ export const wecomAibotDriver: ImChannelDriver = {
             }
           },
           onClose() {
+            if (settled) return
+            settled = true
             clearTimeout(timer)
             rejectReport(new Error('ws_closed_before_subscribe_ack'))
           },
           onError(err) {
+            if (settled) return
+            settled = true
             clearTimeout(timer)
             rejectReport(err)
           },
-        }).then((sock) => {
+        }, { signal: ac.signal }).then((sock) => {
+          if (settled) {
+            sock.close(1000, 'doctor_aborted')
+            return
+          }
           socketRef = sock
           sock.sendText(JSON.stringify({
             cmd: 'aibot_subscribe',
@@ -792,6 +826,8 @@ export const wecomAibotDriver: ImChannelDriver = {
             body: { bot_id: botId, secret },
           }))
         }).catch((err) => {
+          if (settled) return
+          settled = true
           clearTimeout(timer)
           rejectReport(err)
         })

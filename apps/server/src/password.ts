@@ -10,33 +10,59 @@ const SCRYPT_R = 8
 const SCRYPT_P = 1
 const SCRYPT_KEYLEN = 64
 const MAX_CONCURRENT_SCRYPT = 8
+const MAX_SCRYPT_QUEUE = 64
 const DUMMY_SALT = Buffer.from('dsmatrix-dummy-salt-0000', 'utf8')
 const DUMMY_DERIVED = Buffer.alloc(SCRYPT_KEYLEN)
 
-let activeScrypt = 0
-const scryptWaiters: Array<() => void> = []
+export class PasswordQueueFullError extends Error {
+  readonly code = 'password_auth_overloaded'
+  constructor() {
+    super('password authentication queue capacity reached')
+    this.name = 'PasswordQueueFullError'
+  }
+}
 
-function acquireScryptSlot(): Promise<void> {
+let activeScrypt = 0
+const scryptWaiters: Array<{ run: () => void; cancel: () => void }> = []
+
+function acquireScryptSlot(signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted === true) {
+    return Promise.reject(new Error('password verification aborted'))
+  }
   if (activeScrypt < MAX_CONCURRENT_SCRYPT) {
     activeScrypt += 1
     return Promise.resolve()
   }
-  return new Promise<void>(resolve => {
-    scryptWaiters.push(() => {
-      activeScrypt += 1
-      resolve()
-    })
+  if (scryptWaiters.length >= MAX_SCRYPT_QUEUE) {
+    return Promise.reject(new PasswordQueueFullError())
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      const idx = scryptWaiters.indexOf(entry)
+      if (idx >= 0) scryptWaiters.splice(idx, 1)
+      reject(new Error('password verification aborted'))
+    }
+    const entry = {
+      run: () => {
+        signal?.removeEventListener('abort', onAbort)
+        activeScrypt += 1
+        resolve()
+      },
+      cancel: onAbort,
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    scryptWaiters.push(entry)
   })
 }
 
 function releaseScryptSlot(): void {
   activeScrypt = Math.max(0, activeScrypt - 1)
   const next = scryptWaiters.shift()
-  if (next !== undefined) next()
+  if (next !== undefined) next.run()
 }
 
-async function deriveScrypt(password: string, salt: Buffer, n = SCRYPT_N, r = SCRYPT_R, p = SCRYPT_P): Promise<Buffer> {
-  await acquireScryptSlot()
+async function deriveScrypt(password: string, salt: Buffer, n = SCRYPT_N, r = SCRYPT_R, p = SCRYPT_P, signal?: AbortSignal): Promise<Buffer> {
+  await acquireScryptSlot(signal)
   try {
     return await new Promise<Buffer>((resolve, reject) => {
       scryptCallback(password, salt, SCRYPT_KEYLEN, { N: n, r, p, maxmem: 64 * 1024 * 1024 }, (error, key) => {
@@ -84,26 +110,26 @@ export function generateInitialPassword(length = 12): string {
   return chars.join('')
 }
 
-export async function hashPassword(password: string): Promise<string> {
+export async function hashPassword(password: string, signal?: AbortSignal): Promise<string> {
   const salt = randomBytes(16)
-  const derived = await deriveScrypt(password, salt)
+  const derived = await deriveScrypt(password, salt, SCRYPT_N, SCRYPT_R, SCRYPT_P, signal)
   return `scrypt$${String(SCRYPT_N)}$${String(SCRYPT_R)}$${String(SCRYPT_P)}$${salt.toString('base64')}$${derived.toString('base64')}`
 }
 
-export async function verifyPassword(password: string, storedHash: string | null): Promise<boolean> {
+export async function verifyPassword(password: string, storedHash: string | null, signal?: AbortSignal): Promise<boolean> {
   if (password.length > PASSWORD_MAX_LENGTH) {
-    await deriveScrypt('dsmatrix-dummy-overlong-password', DUMMY_SALT)
+    await deriveScrypt('dsmatrix-dummy-overlong-password', DUMMY_SALT, SCRYPT_N, SCRYPT_R, SCRYPT_P, signal)
     timingSafeEqual(DUMMY_DERIVED, DUMMY_DERIVED)
     return false
   }
   if (typeof storedHash !== 'string' || storedHash === '') {
-    await deriveScrypt(password, DUMMY_SALT)
+    await deriveScrypt(password, DUMMY_SALT, SCRYPT_N, SCRYPT_R, SCRYPT_P, signal)
     timingSafeEqual(DUMMY_DERIVED, DUMMY_DERIVED)
     return false
   }
   const parts = storedHash.split('$')
   if (parts.length !== 6 || parts[0] !== 'scrypt') {
-    await deriveScrypt(password, DUMMY_SALT)
+    await deriveScrypt(password, DUMMY_SALT, SCRYPT_N, SCRYPT_R, SCRYPT_P, signal)
     return false
   }
   const n = Number(parts[1])

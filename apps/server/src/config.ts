@@ -214,6 +214,8 @@ export interface ServerConfig {
   }
   /** Lifetime (seconds) of short-lived HMAC `X-DSMatrix-Ticket` headers injected by `/app/:workspaceId/*`. */
   webTicketTtlSeconds: number
+  /** Allow outbound market/OIDC/upstream-probe requests to loopback/private IPs (disabled by default in production). */
+  allowPrivateEndpoints?: boolean
 }
 
 function directoryFrom(env: NodeJS.ProcessEnv): DirectoryConfig | undefined {
@@ -583,6 +585,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     } catch (err) {
       throw new Error(`DSMATRIX_TLS_CA_FILE is invalid (${tlsCaFile}): ${err instanceof Error ? err.message : String(err)}`)
     }
+  }
+  if (flag(env['DSMATRIX_ALLOW_PRIVATE_ENDPOINTS']) || config.devLogin) {
+    config.allowPrivateEndpoints = true
   }
   return config
 }

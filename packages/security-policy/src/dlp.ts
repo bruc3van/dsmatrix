@@ -322,7 +322,7 @@ const TEMPLATE_INTERPOLATION_RE = /^\$\{[^}]+\}$|^\{\{[^}]+\}\}$|^<[^<>]+>$|^%[A
 const BASE64_DATA_URI_PREFIX_RE = /^data:([^;,\s]+)((?:;[^;,\s]+)*);base64,([\s\S]*)$/iu
 const STRICT_BASE64_COMPACT_RE = /^[A-Za-z0-9+/]+={0,2}$/u
 const HORIZONTAL_WHITESPACE_RE = /[ \t\f\v]/u
-const INLINE_BINARY_DATA_URL_RE = /data:(?:image\/(?!svg\+xml(?:[;,\s]|$))[a-z0-9.+-]+|(?:audio|video)\/[a-z0-9.+-]+)(?:;[^;,\s]+)*;base64,[A-Za-z0-9+/=]{64,}|data:application\/(?:pdf|zip|x-zip-compressed|msword|vnd\.ms-[a-z0-9.+-]+|vnd\.openxmlformats-officedocument\.[a-z0-9.+-]+)(?:;[^;,\s]+)*;base64,[A-Za-z0-9+/=]{64,}/giu
+const INLINE_BINARY_DATA_URL_RE = /data:(?:image\/(?!svg\+xml(?:[;,\s]|$))[a-z0-9.+-]+|(?:audio|video)\/[a-z0-9.+-]+)(?:;[^;,\s]+)*;base64,[A-Za-z0-9+/]{64,}={0,2}(?=$|[^A-Za-z0-9+/=_-])|data:application\/(?:pdf|zip|x-zip-compressed|msword|vnd\.ms-[a-z0-9.+-]+|vnd\.openxmlformats-officedocument\.[a-z0-9.+-]+)(?:;[^;,\s]+)*;base64,[A-Za-z0-9+/]{64,}={0,2}(?=$|[^A-Za-z0-9+/=_-])/giu
 const SIMPLE_SEQ_SAMPLES = ['0123456789', '9876543210', 'abcdefghijklmnopqrstuvwxyz', 'zyxwvutsrqponmlkjihgfedcba', 'qwertyuiopasdfghjklzxcvbnm']
 const COMMON_NON_SECRETS = new Set(['password', 'password123', 'passw0rd', 'changeme', '12345678', '123456789', '1234567890', 'qwertyui', 'abcdefgh', 'your_password', 'secret_key', 'undefined', 'null'])
 
@@ -702,9 +702,9 @@ function collectSkippedRanges(text: string): Array<[number, number]> {
   return ranges
 }
 
-function overlapsSkipped(start: number, end: number, skipped: readonly [number, number][]): boolean {
+function isInsideSkipped(start: number, end: number, skipped: readonly [number, number][]): boolean {
   for (const [s, e] of skipped) {
-    if (start < e && end > s) return true
+    if (start >= s && end <= e) return true
   }
   return false
 }
@@ -857,7 +857,7 @@ export function compileDlpEngine(rules: readonly DlpRule[]): CompiledDlpEngine {
             const secretStart = absStart + extracted.offsetInMatch
             const secretEnd = secretStart + secretValue.length
 
-            if (overlapsSkipped(secretStart, secretEnd, skippedRanges)) continue
+            if (isInsideSkipped(secretStart, secretEnd, skippedRanges)) continue
             if (excludePublicExamples && isPublicExampleSecret(secretValue, { ruleId: entry.rule.id, fullMatch: match[0] })) continue
 
             const allIgnore = [...entry.ignoreRegexes, ...extraIgnore]

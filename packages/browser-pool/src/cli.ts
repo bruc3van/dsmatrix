@@ -14,6 +14,7 @@ function envInt(name: string, fallback: number, min: number, max: number): numbe
 
 async function main(): Promise<void> {
   const token = process.env['DSMATRIX_BROWSER_POOL_TOKEN']?.trim() ?? ''
+  delete process.env['DSMATRIX_BROWSER_POOL_TOKEN']
   if (Buffer.byteLength(token, 'utf8') < 32) {
     throw new Error('DSMATRIX_BROWSER_POOL_TOKEN (>= 32 bytes) is required')
   }

@@ -1821,16 +1821,19 @@ setInterval(() => {}, 1000)
       await new Promise((ok) => fakeRfbServer.listen(0, '127.0.0.1', ok))
       const fakeRfbPort = fakeRfbServer.address().port
       const ticketSecret = 'vnc-bridge-test-secret-0123456789abcdef'
-      const makeTicket = () => {
+      const makeTicket = (opts = {}) => {
         const encoded = Buffer.from(JSON.stringify({
           v: 1,
+          purpose: opts.legacy ? undefined : 'vnc',
+          jti: opts.legacy ? undefined : (opts.jti ?? randomBytes(12).toString('base64url')),
           tenantId: 't_vnc',
           workspaceId: 'ws_vnc',
           approvalId: 'apr_1',
           iat: Date.now(),
           exp: Date.now() + 60_000,
         }), 'utf8').toString('base64url')
-        const sig = createHmac('sha256', ticketSecret).update(encoded).digest('base64url')
+        const sigInput = opts.legacy ? encoded : `vnc:${encoded}`
+        const sig = createHmac('sha256', ticketSecret).update(sigInput).digest('base64url')
         return `${encoded}.${sig}`
       }
       const vncBridge = await startAuthenticatedVncBridge({
@@ -1845,8 +1848,44 @@ setInterval(() => {}, 1000)
         getVncPassword: () => 'pass1234',
       })
       try {
-        // 3a. Stalled handshake must auto-close shortly after 250ms.
-        const closedOnTimeout = await new Promise((resolveDone) => {
+        // 3.0 Legacy non-domain-separated ticket must be refused with 403, and replayed jti must be refused with 403.
+        const sendUpgradeRaw = (ticket) => new Promise((resolveRes) => {
+          const sock = net.connect(vncBridge.port, '127.0.0.1', () => {
+            sock.write([
+              'GET / HTTP/1.1',
+              `Host: 127.0.0.1:${String(vncBridge.port)}`,
+              'Upgrade: websocket',
+              'Connection: Upgrade',
+              `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}`,
+              'Sec-WebSocket-Version: 13',
+              `${VNC_TICKET_HEADER}: ${ticket}`,
+              '',
+              '',
+            ].join('\r\n'))
+          })
+          let head = ''
+          const guard = setTimeout(() => { sock.destroy(); resolveRes(head) }, 1_000)
+          sock.on('data', (chunk) => {
+            head += chunk.toString('latin1')
+            if (head.includes('\r\n\r\n')) {
+              clearTimeout(guard)
+              sock.destroy()
+              resolveRes(head)
+            }
+          })
+          sock.once('close', () => { clearTimeout(guard); resolveRes(head) })
+          sock.once('error', () => undefined)
+        })
+        const legacyHead = await sendUpgradeRaw(makeTicket({ legacy: true }))
+        assert.match(legacyHead, /403 Forbidden/, 'legacy ticket without vnc: domain prefix / purpose / jti must be rejected')
+        const sharedJti = randomBytes(12).toString('base64url')
+        const firstHead = await sendUpgradeRaw(makeTicket({ jti: sharedJti }))
+        assert.match(firstHead, /101 Switching Protocols/, 'valid domain-separated VNC ticket must upgrade')
+        const replayHead = await sendUpgradeRaw(makeTicket({ jti: sharedJti }))
+        assert.match(replayHead, /403 Forbidden/, 'replayed VNC ticket jti must be rejected')
+
+        // 3a. Stalled handshake must upgrade with 101 first, then auto-close shortly after 250ms.
+        const outcome3a = await new Promise((resolveDone) => {
           const sock = net.connect(vncBridge.port, '127.0.0.1', () => {
             sock.write([
               'GET / HTTP/1.1',
@@ -1860,16 +1899,20 @@ setInterval(() => {}, 1000)
               '',
             ].join('\r\n'))
           })
-          const guard = setTimeout(() => { sock.destroy(); resolveDone(false) }, 3_000)
-          sock.resume()
-          sock.once('close', () => { clearTimeout(guard); resolveDone(true) })
+          let upgraded = false
+          sock.on('data', (chunk) => {
+            if (chunk.toString('latin1').includes('101 Switching Protocols')) upgraded = true
+          })
+          const guard = setTimeout(() => { sock.destroy(); resolveDone({ upgraded, closed: false }) }, 3_000)
+          sock.once('close', () => { clearTimeout(guard); resolveDone({ upgraded, closed: true }) })
           sock.once('error', () => undefined)
         })
-        assert.equal(closedOnTimeout, true, 'stalled VNC handshake must be terminated by handshake timeout')
+        assert.equal(outcome3a.upgraded, true, '3a must complete 101 upgrade before testing handshake timeout')
+        assert.equal(outcome3a.closed, true, 'stalled VNC handshake must be terminated by handshake timeout')
         assert.equal(vncBridge.activeConnectionCount(), 0, 'timed-out VNC connection must be removed from activeConnections')
 
-        // 3b. Oversized client handshake payload (> 64 KiB) must be dropped immediately.
-        const closedOnOversize = await new Promise((resolveDone) => {
+        // 3b. Oversized client handshake payload (> 64 KiB) must be dropped immediately after 101 upgrade.
+        const outcome3b = await new Promise((resolveDone) => {
           const sock = net.connect(vncBridge.port, '127.0.0.1', () => {
             sock.write([
               'GET / HTTP/1.1',
@@ -1896,12 +1939,12 @@ setInterval(() => {}, 1000)
               sock.write(Buffer.concat([hdr, payload, hdr, payload]))
             }
           })
-          const guard = setTimeout(() => { sock.destroy(); resolveDone(false) }, 3_000)
-          sock.resume()
-          sock.once('close', () => { clearTimeout(guard); resolveDone(true) })
+          const guard = setTimeout(() => { sock.destroy(); resolveDone({ upgraded, closed: false }) }, 3_000)
+          sock.once('close', () => { clearTimeout(guard); resolveDone({ upgraded, closed: true }) })
           sock.once('error', () => undefined)
         })
-        assert.equal(closedOnOversize, true, 'oversized pre-passthrough RFB payload must close the VNC bridge socket')
+        assert.equal(outcome3b.upgraded, true, '3b must complete 101 upgrade before sending oversized payload')
+        assert.equal(outcome3b.closed, true, 'oversized pre-passthrough RFB payload must close the VNC bridge socket')
         assert.equal(vncBridge.activeConnectionCount(), 0)
       } finally {
         await vncBridge.close()

@@ -568,10 +568,12 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
               requests: {
                 cpu: `${String(Math.min(cpuMillis, 500))}m`,
                 memory: `${String(Math.min(memMi, 512))}Mi`,
+                'ephemeral-storage': '256Mi',
               },
               limits: {
                 cpu: `${String(cpuMillis)}m`,
                 memory: `${String(memMi)}Mi`,
+                'ephemeral-storage': '2Gi',
               },
             },
             securityContext: {

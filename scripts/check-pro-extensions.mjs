@@ -1642,8 +1642,9 @@ try {
           // 7. Managed feed must never touch mirror.
           resetCounters()
           const managedServer = createHttpServer((_req, res) => {
+            const signedManaged = signClientUpdateFeed({ version: '2.0.5', platforms: {} }, orgKey.privateKeyPem, orgKey.record.keyId)
             res.writeHead(200, { 'content-type': 'application/json' })
-            res.end(JSON.stringify({ version: '2.0.5', platforms: {} }))
+            res.end(JSON.stringify(signedManaged))
           })
           await new Promise((resolve) => managedServer.listen(0, '127.0.0.1', resolve))
           try {

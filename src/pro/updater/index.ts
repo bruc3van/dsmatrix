@@ -840,9 +840,12 @@ export class ProUpdater {
       }
     }
     const mirrorEntry = mirrorParsed.platforms[platformKey]
-    const mirrorMeetsMinVersion = minVersion === undefined || compareVersions(mirrorParsed.version, minVersion) >= 0
+    const mirrorSemver = parseSemver(mirrorParsed.version.replace(/^v/iu, ''))
+    const minSemver = minVersion !== undefined ? parseSemver(minVersion.replace(/^v/iu, '')) : null
+    const mirrorMeetsMinVersion = minVersion === undefined || (mirrorSemver !== null && minSemver !== null && compareVersions(mirrorParsed.version, minVersion) >= 0)
     const mirrorHasUsableUpdate =
-      compareVersions(mirrorParsed.version, this.options.currentVersion) > 0
+      mirrorSemver !== null
+      && compareVersions(mirrorParsed.version, this.options.currentVersion) > 0
       && mirrorMeetsMinVersion
       && mirrorEntry !== undefined
       && isValidSha256(mirrorEntry.sha256)
@@ -851,9 +854,12 @@ export class ProUpdater {
     }
     const ghParsed = await this.fetchFeed(validatedGithubFeedUrl, 'github').catch(() => undefined)
     const ghEntry = ghParsed?.platforms[platformKey]
+    const ghSemver = ghParsed !== undefined ? parseSemver(ghParsed.version.replace(/^v/iu, '')) : null
     if (
       ghParsed !== undefined
-      && (compareVersions(ghParsed.version, mirrorParsed.version) > 0
+      && ghSemver !== null
+      && (mirrorSemver === null
+        || compareVersions(ghParsed.version, mirrorParsed.version) > 0
         || (mirrorEntry === undefined && ghEntry !== undefined)
         || (compareVersions(ghParsed.version, mirrorParsed.version) === 0
           && !isValidSha256(mirrorEntry?.sha256)
@@ -956,8 +962,8 @@ export class ProUpdater {
             this.lastVerifiedFeedRevision = verified.revision
           }
         }
-        let verifiedByOrgSignature = false
-        if (policyUsesIntranetHttp || feedUsesIntranetHttp) {
+        const isIntranetHttp = policyUsesIntranetHttp || feedUsesIntranetHttp
+        if (isIntranetHttp || sameAsOrgServer) {
           const chinese = this.options.chinese()
           if (trust === undefined || !sameAsOrgServer) {
             throw new Error(chinese
@@ -967,41 +973,40 @@ export class ProUpdater {
           const check = verifyClientUpdateFeed(rawBody, trust.keys)
           if (!check.ok) {
             throw new Error(chinese
-              ? `企业更新清单签名校验失败（${check.path}: ${check.reason}），请升级服务端或改用 HTTPS。`
+              ? (isIntranetHttp
+                  ? `企业更新清单签名校验失败（${check.path}: ${check.reason}），请升级服务端或改用 HTTPS。`
+                  : `企业更新清单签名校验失败（${check.path}: ${check.reason}）。`)
               : `Enterprise update feed signature verification failed (${check.path}: ${check.reason}).`)
           }
           const verified = check.value
-          assertSignedFeedBinding(verified, true)
+          assertSignedFeedBinding(verified, isIntranetHttp)
+          const normalizedVersion = verified.version.replace(/^v/iu, '')
+          if (parseSemver(normalizedVersion) === null) {
+            throw new Error(`invalid semver version in enterprise update feed: ${verified.version}`)
+          }
           return {
-            version: verified.version.replace(/^v/iu, ''),
+            version: normalizedVersion,
             notes: verified.notes,
             pubDate: verified.pubDate,
             platforms: verified.platforms,
             verifiedByOrgSignature: true,
           }
         }
-        if (sameAsOrgServer && Object.hasOwn(body, 'signature')) {
-          const check = verifyClientUpdateFeed(rawBody, trust.keys)
-          if (!check.ok) {
-            const chinese = this.options.chinese()
-            throw new Error(chinese
-              ? `企业更新清单签名校验失败（${check.path}: ${check.reason}）。`
-              : `Enterprise update feed signature verification failed (${check.path}: ${check.reason}).`)
-          }
-          assertSignedFeedBinding(check.value)
-          verifiedByOrgSignature = true
-        }
         if (typeof body.version === 'string' && body.platforms) {
+          const normalizedVersion = body.version.replace(/^v/iu, '')
+          if (parseSemver(normalizedVersion) === null) {
+            throw new Error(`invalid semver version in update feed: ${body.version}`)
+          }
           const platforms: Record<string, { url: string; sha256?: string }> = {}
           for (const [k, v] of Object.entries(body.platforms)) {
             if (v && typeof v.url === 'string') platforms[k] = { url: v.url, sha256: v.sha256 }
           }
           return {
-            version: body.version.replace(/^v/iu, ''),
+            version: normalizedVersion,
             notes: typeof body.notes === 'string' ? body.notes.slice(0, 65_536) : undefined,
             pubDate: body.pubDate,
             platforms,
-            verifiedByOrgSignature,
+            verifiedByOrgSignature: false,
           }
         }
       }
@@ -1383,6 +1388,14 @@ export class ProUpdater {
           locked = true
         }
       }
+      if (process.platform === 'win32') {
+        if (!installerFile.toLowerCase().endsWith('.exe')) {
+          throw new Error(chinese ? 'Windows 安装包必须为 .exe 文件。' : 'Windows installer must be an .exe file.')
+        }
+        if (!isValidSha256(info.sha256) || (await sha256File(installerFile)) !== info.sha256.trim().toLowerCase()) {
+          throw new Error(chinese ? '安装包 SHA-256 复核失败，已拒绝执行。' : 'Installer SHA-256 re-verification failed; refusing to run.')
+        }
+      }
       await this.options.stopRuntimeForUpdate()
       stopped = true
       if (process.platform === 'win32') {
@@ -1469,16 +1482,21 @@ export class ProUpdater {
       }
       const nextApp = join(stageDir, 'next.app')
       await runExec('/usr/bin/ditto', [sourceApp, nextApp], { timeout: 180_000 })
-      await runExec('/usr/bin/codesign', ['--verify', '--strict', nextApp], { timeout: 60_000 })
-      const readCertLeaf = async (bundlePath: string): Promise<string | undefined> => {
+      await runExec('/usr/bin/codesign', ['--verify', '--deep', '--strict', nextApp], { timeout: 60_000 })
+      const readCertLeaf = async (bundlePath: string): Promise<{ leaf?: string; adhoc: boolean }> => {
         const res = await runExec('/usr/bin/codesign', ['-d', '-r-', bundlePath], { timeout: 30_000 })
-        const match = /certificate leaf = H"([0-9a-f]{40})"/iu.exec(`${res.stdout}\n${res.stderr}`)
-        return match?.[1]?.toLowerCase()
+        const out = `${res.stdout}\n${res.stderr}`
+        const match = /certificate leaf = H"([0-9a-f]{40})"/iu.exec(out)
+        if (match?.[1] !== undefined) return { leaf: match[1].toLowerCase(), adhoc: false }
+        return { adhoc: /designated\s*=>\s*cdhash\b/iu.test(out) }
       }
-      const currentLeaf = await readCertLeaf(targetApp).catch(() => undefined)
-      if (currentLeaf !== undefined) {
-        const nextLeaf = await readCertLeaf(nextApp).catch(() => undefined)
-        if (nextLeaf !== currentLeaf) {
+      const currentCert = await readCertLeaf(targetApp).catch(() => undefined)
+      if (currentCert === undefined && app.isPackaged) {
+        throw new Error('unable to read signing requirement of the running application')
+      }
+      if (currentCert?.leaf !== undefined) {
+        const nextCert = await readCertLeaf(nextApp).catch(() => undefined)
+        if (nextCert?.leaf !== currentCert.leaf) {
           throw new Error('update app signing certificate does not match the running application')
         }
       }

@@ -73,6 +73,7 @@ export interface ApprovalRequestRow {
 
 export interface ApprovalActor {
   readonly userId: string
+  readonly runnerId?: string
   readonly isAdmin?: boolean
   readonly isAuditor?: boolean
   readonly canManageSystem?: boolean
@@ -667,11 +668,14 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
   }
 
   function canDecideApproval(
-    row: Pick<ApprovalRequestRow, 'user_id' | 'approver_user_id' | 'kind'>,
+    row: Pick<ApprovalRequestRow, 'user_id' | 'approver_user_id' | 'runner_id' | 'kind'>,
     subjectAccountKind: 'human' | 'service',
     actor: ApprovalActor,
     action?: DecideApprovalRequestInput['action'],
   ): boolean {
+    if (actor.runnerId !== undefined) {
+      return row.runner_id !== null && actor.runnerId === row.runner_id && action === 'cancel'
+    }
     if (actor.isAuditor === true) return false
     const isPureSecAdmin = actor.isAdmin === true && actor.canManageSecurity === true && actor.canManageSystem !== true
     if (isPureSecAdmin && subjectAccountKind === 'service') {
@@ -747,6 +751,7 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
         expires_at: Date.parse(item.expiresAt) || 0,
         user_id: item.userId,
         approver_user_id: item.approverUserId,
+        runner_id: item.runnerId,
       }
       const allowedActions = item.status === 'pending'
         ? actionsForKind(item.kind).filter((a) => canDecideApproval(pseudoRow, subjectAccountKind, actor, a))

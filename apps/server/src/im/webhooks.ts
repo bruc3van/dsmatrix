@@ -492,13 +492,14 @@ export function verifyDingTalkWebhook(
   const messageId = typeof payload['msgId'] === 'string' && payload['msgId'].trim() !== ''
     ? payload['msgId'].trim()
     : null
-  const approvalCallback = parseApprovalCallbackValue(payload['approvalCallback'])
+  // DingTalk legacy robot signature only covers timestamp+secret, never rawBody:
+  // disallow synthetic approvalCallback injection over unsigned webhook bodies.
   const textObj = payload['text'] !== null && typeof payload['text'] === 'object' && !Array.isArray(payload['text'])
     ? payload['text'] as Record<string, unknown>
     : undefined
   const text = typeof textObj?.['content'] === 'string' ? textObj['content'].trim() : ''
-  const bodyHash = createHash('sha256').update(rawBody, 'utf8').digest('hex').slice(0, 16)
-  const dedupKey = messageId ?? `${tsRaw}:${bodyHash}`
+  const sigFingerprint = createHash('sha256').update(`${tsRaw}:${signRaw}:${rawBody}`, 'utf8').digest('hex').slice(0, 16)
+  const dedupKey = messageId !== null ? `dt:${messageId}` : `dt_sig:${sigFingerprint}`
   const convType = String(payload['conversationType'] ?? '').trim().toLowerCase()
   const chatType: 'p2p' | 'group' = convType === '2' || convType === 'group' ? 'group' : 'p2p'
   return {
@@ -510,7 +511,6 @@ export function verifyDingTalkWebhook(
     messageId,
     dedupKey,
     text,
-    ...(approvalCallback !== undefined ? { approvalCallback } : {}),
   }
 }
 
@@ -593,7 +593,7 @@ export function webhookToCanonicalEvent(msg: VerifiedWebhookMessage): CanonicalI
       externalUserId: msg.externalUserId ?? '',
       ...(msg.externalUnionId !== undefined ? { unionId: msg.externalUnionId } : {}),
     },
-    messageId: msg.dedupKey ?? msg.messageId ?? `wh_${Date.now()}`,
+    messageId: msg.dedupKey ?? msg.messageId ?? '',
     text: msg.text,
     mentionedBot: true,
     ...(msg.approvalCallback !== undefined ? { cardAction: msg.approvalCallback } : {}),

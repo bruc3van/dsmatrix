@@ -29,7 +29,7 @@ import type { Auth } from './auth.ts'
 import type { ServerConfig } from './config.ts'
 import { sha256 } from './crypto.ts'
 import { bearer, cancelResponseBody, readText, type Context, type Router } from './http.ts'
-import { createResponseDlpObserver, extractLlmSlots, inspectGatewaySlots } from './gateway-dlp.ts'
+import { createResponseDlpObserver, extractLlmSlotsWithMeta, inspectGatewaySlots } from './gateway-dlp.ts'
 import { costOf, tokensFrom, type DailyUsageDelta, type Metering, type RequestRecord } from './metering.ts'
 import type { EffectiveGatewayDlp, SecurityStore } from './security-store.ts'
 import { toUser, USER_COLUMNS, type Store, type User, type UserRow } from './store.ts'
@@ -251,9 +251,9 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
   /** Requests in a row whose record could not be written. */
   let unrecorded = 0
   const UNRECORDED_LIMIT = 3
-  const recorded = async (entry: RequestRecord, daily?: DailyUsageDelta): Promise<boolean> => {
+  const recorded = async (entry: RequestRecord, daily?: DailyUsageDelta, onCommitted?: () => void): Promise<boolean> => {
     try {
-      await metering.recordWithDaily(entry, daily)
+      await metering.recordWithDaily(entry, daily, onCommitted)
       unrecorded = 0
       return true
     } catch (error) {
@@ -350,9 +350,19 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
         if (receivedBytes <= reservedBytes) return true
         return adjustBytes(receivedBytes)
       }
+      let releaseQuota: (() => void) | undefined
+      let releaseNonStreamMeter: (() => void) | undefined
       try {
-        await forward(ctx, path, found, from.deviceId, startedAt, reserveChunk, adjustBytes, releaseBytes, from.runId, from.allowedModels ?? null)
+        await forward(
+          ctx, path, found, from.deviceId, startedAt, reserveChunk, adjustBytes, releaseBytes,
+          (fn) => { releaseQuota = fn },
+          (fn) => { releaseNonStreamMeter = fn },
+          () => { releaseQuota?.() },
+          from.runId, from.allowedModels ?? null,
+        )
       } finally {
+        releaseQuota?.()
+        releaseNonStreamMeter?.()
         releaseBytes()
         budget.totalInFlight = Math.max(0, budget.totalInFlight - 1)
         const left = (inFlight.get(found.id) ?? 1) - 1
@@ -373,6 +383,9 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
     reserveChunk: (chunkBytes: number) => boolean,
     adjustBytes: (actualBytes: number) => boolean,
     releaseBytes: () => void,
+    setQuotaRelease: (fn: () => void) => void,
+    setNonStreamMeterRelease: (fn: () => void) => void,
+    triggerQuotaRelease: () => void,
     runId?: string,
     runAllowedModels?: readonly string[] | null,
   ): Promise<void> {
@@ -460,7 +473,7 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
       if (securityStore !== undefined) {
         activeDlp = await securityStore.effectiveGatewayDlp(found)
         if (activeDlp.enabled) {
-          const slots = extractLlmSlots(path, body)
+          const extracted = extractLlmSlotsWithMeta(path, body)
           const dlpOutcome = await inspectGatewaySlots({
             store,
             securityStore,
@@ -469,7 +482,8 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
             deviceId,
             ...(runId !== undefined ? { runId } : {}),
             endpoint: PROXY_PREFIX + '/' + path,
-            slots,
+            slots: extracted.slots,
+            ...(extracted.depthTruncated ? { preTruncated: true } : {}),
           })
           if (dlpOutcome.verdict === 'block') {
             await refuse(
@@ -524,6 +538,8 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
         })
         return
       }
+      const releaseQuota = verdict.release
+      setQuotaRelease(releaseQuota)
       if (verdict.kind === 'fallback' && verdict.model !== asked) {
         if (runModelSet !== undefined && !runModelSet.has(verdict.model)) {
           const quota = verdict.quota
@@ -559,6 +575,7 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
       const upstreamId = entry?.upstreamId ?? 'default'
       const target = await metering.upstreamTarget(upstreamId)
       if (target === undefined) {
+        releaseQuota()
         await refuse(502, 'no_upstream', 'No model service is configured for "' + model + '". Ask your organisation to add it to the model catalog.')
         return
       }
@@ -657,10 +674,26 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
       ctx.res.writeHead(upstream.status, { 'content-type': type, 'cache-control': 'no-store', ...fallbackFrom !== null && { 'x-dsmatrix-fallback-model': model } })
       // Pass bytes through as they arrive; keep only the trailing ~24KB buffers to decode once at stream end.
       const TAIL_LIMIT_BYTES = 24_000
+      const NON_STREAM_JSON_METERING_LIMIT = 4 * 1024 * 1024
       const tailChunks: Buffer[] = []
       let tailBytes = 0
+      const nonStreamMeterChunks: Buffer[] = []
+      let nonStreamMeterBytes = 0
+      let nonStreamMeterOverflow = false
+      const releaseNonStreamMeterBytes = (): void => {
+        if (nonStreamMeterBytes > 0) {
+          budget.totalBufferedBytes = Math.max(0, budget.totalBufferedBytes - nonStreamMeterBytes)
+          nonStreamMeterBytes = 0
+        }
+        nonStreamMeterChunks.length = 0
+      }
+      setNonStreamMeterRelease(releaseNonStreamMeterBytes)
       let streamedBytes = 0
       let streamedTextBytes = 0
+      let liveSseUsage: Record<string, unknown> | undefined
+      let liveSseModel: string | undefined
+      let liveSseStop: string | undefined
+      let liveSseDone = false
       const isEventStream = stream && type.toLowerCase().includes('event-stream')
       const sseDecoder = isEventStream ? new StringDecoder('utf8') : undefined
       const observeEnabled = securityStore !== undefined && activeDlp !== undefined && activeDlp.enabled && activeDlp.config.observeResponses === true
@@ -829,18 +862,28 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
       const accumulateSseDataLine = (rawLine: string): void => {
         const line = rawLine.trim()
         if (!line.startsWith('data:')) return
+        if (line === 'data: [DONE]') {
+          liveSseDone = true
+          return
+        }
         const payload = line.slice(5).trim()
-        if (payload === '' || payload === '[DONE]') return
+        if (payload === '' || payload === '[DONE]') {
+          if (payload === '[DONE]') liveSseDone = true
+          return
+        }
         let parsed: {
           type?: unknown
           item_id?: unknown
           output_index?: unknown
           delta?: unknown
           item?: unknown
-          response?: { output?: unknown; output_text?: unknown }
+          model?: unknown
+          usage?: unknown
+          response?: { output?: unknown; output_text?: unknown; usage?: unknown; model?: unknown; status?: unknown }
           choices?: Array<{
             index?: unknown
             text?: unknown
+            finish_reason?: unknown
             delta?: {
               content?: unknown
               reasoning_content?: unknown
@@ -853,6 +896,22 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
         } catch (_parseErr) {
           // Ignore partial or non-JSON SSE lines.
           return
+        }
+        const u = parsed.usage ?? parsed.response?.usage
+        if (u !== null && typeof u === 'object' && !Array.isArray(u) && Object.keys(u).length > 0) {
+          liveSseUsage = u as Record<string, unknown>
+        }
+        if (liveSseModel === undefined) {
+          const m = typeof parsed.model === 'string' ? parsed.model : (typeof parsed.response?.model === 'string' ? parsed.response.model : undefined)
+          if (m !== undefined) liveSseModel = m
+        }
+        if (parsed.type === 'response.completed' || parsed.type === 'response.done') {
+          liveSseDone = true
+          if (liveSseStop === undefined && typeof parsed.response?.status === 'string') liveSseStop = parsed.response.status
+        }
+        if (liveSseStop === undefined && Array.isArray(parsed.choices)) {
+          const fr = parsed.choices.find(c => typeof c.finish_reason === 'string')?.finish_reason
+          if (typeof fr === 'string') liveSseStop = fr
         }
         if (typeof parsed.delta === 'string') {
           streamedTextBytes += Buffer.byteLength(parsed.delta, 'utf8')
@@ -971,6 +1030,16 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
                 pushObserved('raw', responseTextDecoder.write(buf))
               }
             }
+            if (!isEventStream && !nonStreamMeterOverflow) {
+              if (nonStreamMeterBytes + buf.length <= NON_STREAM_JSON_METERING_LIMIT && budget.totalBufferedBytes + buf.length <= budget.maxTotalBufferBytes) {
+                nonStreamMeterChunks.push(buf)
+                nonStreamMeterBytes += buf.length
+                budget.totalBufferedBytes += buf.length
+              } else {
+                nonStreamMeterOverflow = true
+                releaseNonStreamMeterBytes()
+              }
+            }
             tailChunks.push(buf)
             tailBytes += buf.length
             while (tailChunks.length > 1 && tailBytes - (tailChunks[0]?.length ?? 0) >= TAIL_LIMIT_BYTES) {
@@ -1029,6 +1098,15 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
         responseBodyChunks.length = 0
         releaseObservedBytes()
       }
+      let nonStreamFullReply: { usage?: Record<string, unknown>; model?: string; stop?: string; error?: string; done: boolean } | undefined
+      try {
+        if (!isEventStream && nonStreamMeterChunks.length > 0) {
+          const fullBuf = nonStreamMeterChunks.length === 1 ? (nonStreamMeterChunks[0] as Buffer) : Buffer.concat(nonStreamMeterChunks, nonStreamMeterBytes)
+          nonStreamFullReply = readReply(fullBuf.toString('utf8'), type)
+        }
+      } finally {
+        releaseNonStreamMeterBytes()
+      }
       const joinedTail = tailChunks.length === 0 ? Buffer.alloc(0) : (tailChunks.length === 1 ? (tailChunks[0] as Buffer) : Buffer.concat(tailChunks, tailBytes))
       let tailSlice = joinedTail.length > TAIL_LIMIT_BYTES ? joinedTail.subarray(joinedTail.length - TAIL_LIMIT_BYTES) : joinedTail
       if (joinedTail.length > TAIL_LIMIT_BYTES) {
@@ -1037,10 +1115,17 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
         if (start > 0) tailSlice = tailSlice.subarray(start)
       }
       const tail = tailSlice.toString('utf8')
-      const reply = readReply(tail, type)
+      const baseReply = nonStreamFullReply ?? readReply(tail, type)
+      const reply = {
+        usage: liveSseUsage ?? baseReply.usage,
+        model: liveSseModel ?? baseReply.model,
+        stop: liveSseStop ?? baseReply.stop,
+        error: baseReply.error,
+        done: liveSseDone || baseReply.done,
+      }
       const interrupted = cut && !reply.done
       let tokens = tokensFrom(reply.usage)
-      if (stream && upstream.ok && reply.usage === undefined && (streamedTextBytes > 0 || (interrupted && streamedBytes > 0))) {
+      if (upstream.ok && reply.usage === undefined && (stream ? (streamedTextBytes > 0 || (interrupted && streamedBytes > 0)) : streamedBytes > 0)) {
         const estimatedOutput = streamedTextBytes > 0
           ? Math.max(1, Math.ceil(streamedTextBytes / 4))
           : Math.max(1, Math.ceil(streamedBytes / 16))
@@ -1062,7 +1147,8 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
           cacheRead: entry.prices.cacheRead === null ? null : Math.round(entry.prices.cacheRead * 1_000_000),
         }),
         ttftMs: stream ? ttftMs : null, durationMs: Date.now() - startedAt,
-      }, countUsage ? { userId: found.id, promptTokens: tokens.input + tokens.cacheRead, completionTokens: tokens.output } : undefined)
+      }, countUsage ? { userId: found.id, promptTokens: tokens.input + tokens.cacheRead, completionTokens: tokens.output } : undefined, triggerQuotaRelease)
+      triggerQuotaRelease()
       // Ended only after the request is recorded, so the next request already sees it against the limits.
       if (!ctx.res.writableEnded) ctx.res.end()
     }

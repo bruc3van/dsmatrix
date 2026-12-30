@@ -3118,15 +3118,25 @@ export class KnowledgeSyncEngine {
         }
         continue
       }
-      const isSynced = this.isDocumentSyncedLocally(hit.spaceId, hit.relPath)
+      if (!isValidSlug(hit.spaceSlug)) continue
+      let safeRelPath: string
+      try {
+        safeRelPath = this.normalizeSafeRelPath(hit.relPath)
+      } catch (_unsafeHitPath) {
+        continue
+      }
+      if (safeRelPath === '') continue
+      const absCandidate = join(this.knowledgeDir, hit.spaceSlug, safeRelPath)
+      if (!isInsideDir(this.knowledgeDir, absCandidate)) continue
+      const isSynced = this.isDocumentSyncedLocally(hit.spaceId, safeRelPath)
       const entry: KnowledgeEntryItem = {
         kind: 'file',
         id: hit.documentId,
         spaceId: hit.spaceId,
         slug: hit.spaceSlug,
-        relPath: hit.relPath,
-        absPath: normalizePosixPath(join(this.knowledgeDir, hit.spaceSlug, hit.relPath)),
-        name: hit.relPath.split('/').at(-1) ?? hit.relPath,
+        relPath: safeRelPath,
+        absPath: normalizePosixPath(absCandidate),
+        name: safeRelPath.split('/').at(-1) ?? safeRelPath,
         sizeBytes: hit.sizeBytes,
         version: hit.version,
         mimeType: hit.mimeType,
@@ -4034,8 +4044,15 @@ export class KnowledgeSyncEngine {
     if (!res.ok) throw new Error(await extractErrorMessage(res, 'download submission failed'))
     const relPath = decodeHeaderValue(res.headers.get('x-kb-rel-path')) ?? submissionId
     const rawFileName = relPath.split('/').at(-1) ?? 'submission.bin'
-    const safeDirectOpen = isSafeDirectOpenExtension(rawFileName)
-    const baseFileName = rawFileName.replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff]/g, '_').slice(0, 120) || 'submission.bin'
+    const sanitizedRaw = rawFileName.replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff]/g, '_') || 'submission.bin'
+    const lastDot = sanitizedRaw.lastIndexOf('.')
+    const hasExt = lastDot > 0 && lastDot < sanitizedRaw.length - 1 && (sanitizedRaw.length - lastDot) <= 24
+    const ext = hasExt ? sanitizedRaw.slice(lastDot) : ''
+    const stemLimit = Math.max(1, 120 - ext.length)
+    const baseFileName = hasExt
+      ? `${sanitizedRaw.slice(0, lastDot).slice(0, stemLimit)}${ext}`
+      : sanitizedRaw.slice(0, 120)
+    const safeDirectOpen = isSafeDirectOpenExtension(baseFileName) && isSafeDirectOpenExtension(rawFileName)
     const safeFileName = safeDirectOpen ? baseFileName : `${baseFileName}.download`
     const bytes = await readBinaryCapped(res, this.maxFileBytes)
     mkdirSync(this.reviewCacheDir, { recursive: true, mode: 0o700 })

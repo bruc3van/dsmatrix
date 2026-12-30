@@ -70,13 +70,9 @@ async function main() {
     })
     assert.deepEqual(applied.problems, [])
 
-    const profilePatch = parseYaml(readFileSync(join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml'), 'utf8'))
-    const mcpRows = profilePatch.filter(r => r && r.id === 'mcp-manager')
-    const lastMcpRow = mcpRows[mcpRows.length - 1]
-    assert.deepEqual(lastMcpRow.config.servers, {}, 'allowUserDefined=false clears unmanaged personal MCPs even when managed mcp list is empty')
-
     const lockedPatch = parseYaml(readFileSync(lockedOverlayPath, 'utf8'))
     const byId = new Map(lockedPatch.map(r => [r.id, r]))
+    assert.deepEqual(byId.get('mcp-manager')?.config?.servers, {}, 'allowUserDefined=false locks empty servers in enterprise-locked.patch.yml to override unmanaged personal MCPs')
     assert.equal(byId.get('ui-cua')?.disabled, true, 'desktop-automation capability disables ui-cua')
     assert.equal(byId.get('cua-runtime')?.disabled, true, 'desktop-automation capability disables cua-runtime')
     assert.equal(byId.get('ptc-runtime')?.config?.disableNodeApi, true, 'ptc-runtime disables Node APIs')

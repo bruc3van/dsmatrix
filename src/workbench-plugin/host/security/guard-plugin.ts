@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
+import { isAbsolute, resolve } from 'node:path'
 import {
   buildBuiltinFileRules,
   buildEffectiveDlpRules,
@@ -9,9 +10,11 @@ import {
   evaluateFileAccess,
   evaluateNetworkUrl,
   extractFileOperationsFromToolCall,
+  extractLeadingCommand,
   formatBlockNotice,
   isProtectedSearchResultPath,
   isToolDeniedByCompiled,
+  tokenizeShellSegments,
   type CompiledDlpEngine,
   type DesiredSecurityPolicy,
   type FileAccessRule,
@@ -178,20 +181,50 @@ function redactContentBlocks(
   let hmacFingerprint: string | undefined
 
   const nextContent = content.map((block) => {
-    if (block.type !== 'text' || typeof block.text !== 'string' || block.text.length === 0) return block
-    const scan = engine.scanText(block.text, { hmacKey, excludePublicExamples })
-    if (scan.matches.length === 0) return block
-    matchCount += scan.matches.length
-    const first = scan.matches[0]
-    if (hitRuleId === undefined && first !== undefined) {
-      hitRuleId = first.ruleId
-      hitRuleName = first.ruleName
-      hmacFingerprint = first.hmacFingerprint
+    const scanField = (text: string): string => {
+      if (text.length === 0) return text
+      const scan = engine.scanText(text, { hmacKey, excludePublicExamples })
+      if (scan.matches.length === 0) return text
+      matchCount += scan.matches.length
+      const first = scan.matches[0]
+      if (hitRuleId === undefined && first !== undefined) {
+        hitRuleId = first.ruleId
+        hitRuleName = first.ruleName
+        hmacFingerprint = first.hmacFingerprint
+      }
+      if (scan.blockedRuleIds.length > 0) blocked = true
+      if (scan.redactedText !== text) {
+        changed = true
+        return scan.redactedText
+      }
+      return text
     }
-    if (scan.blockedRuleIds.length > 0) blocked = true
-    if (scan.redactedText !== block.text) {
-      changed = true
-      return { ...block, text: scan.redactedText }
+    if (block.type === 'text' && typeof block.text === 'string') {
+      const cleaned = scanField(block.text)
+      return cleaned !== block.text ? { ...block, text: cleaned } : block
+    }
+    if (block.type === 'resource' && block['resource'] !== null && typeof block['resource'] === 'object' && !Array.isArray(block['resource'])) {
+      const resObj = block['resource'] as Record<string, unknown>
+      let resChanged = false
+      const nextRes = { ...resObj }
+      for (const field of ['text', 'uri'] as const) {
+        if (typeof nextRes[field] === 'string') {
+          const cleaned = scanField(nextRes[field])
+          if (cleaned !== nextRes[field]) { nextRes[field] = cleaned; resChanged = true }
+        }
+      }
+      return resChanged ? { ...block, resource: nextRes } : block
+    }
+    if (block.type === 'resource_link') {
+      let linkChanged = false
+      const nextBlock = { ...block }
+      for (const field of ['uri', 'name', 'description'] as const) {
+        if (typeof nextBlock[field] === 'string') {
+          const cleaned = scanField(nextBlock[field])
+          if (cleaned !== nextBlock[field]) { nextBlock[field] = cleaned; linkChanged = true }
+        }
+      }
+      return linkChanged ? nextBlock : block
     }
     return block
   })
@@ -396,8 +429,19 @@ export function applySecurityGuard(
   }
   compileRuntimeState()
   const unsubPolicy = policyStore.onChange(() => compileRuntimeState())
+  const terminalSessions = new Map<string, { cwd: string; pendingLine: string; dirUnknown: boolean }>()
+  const MAX_TERMINAL_SESSIONS = 128
+  const trackTerminalSession = (id: string, entry: { cwd: string; pendingLine: string; dirUnknown: boolean }): void => {
+    if (terminalSessions.has(id)) terminalSessions.delete(id)
+    terminalSessions.set(id, entry)
+    if (terminalSessions.size > MAX_TERMINAL_SESSIONS) {
+      const oldest = terminalSessions.keys().next().value
+      if (oldest !== undefined) terminalSessions.delete(oldest)
+    }
+  }
   ctx.effect?.(() => () => {
     unsubPolicy()
+    terminalSessions.clear()
     policyStore.dispose()
   })
 
@@ -672,30 +716,135 @@ export function applySecurityGuard(
           })
           if (cwdMapped !== undefined) return cwdMapped
         }
+        const termId = typeof argObj?.['sessionId'] === 'string' && argObj['sessionId'].trim() !== ''
+          ? argObj['sessionId'].trim()
+          : (typeof argObj?.['id'] === 'string' && argObj['id'].trim() !== '' ? argObj['id'].trim() : undefined)
+        if (termId !== undefined) {
+          trackTerminalSession(termId, {
+            cwd: rawCwd !== undefined ? resolve(workspaceDir, rawCwd) : workspaceDir,
+            pendingLine: '',
+            dirUnknown: false,
+          })
+        }
       } else if (exec.name === 'terminal_send') {
         const argObj = exec.arguments !== null && typeof exec.arguments === 'object' && !Array.isArray(exec.arguments)
           ? exec.arguments as Record<string, unknown>
           : undefined
+        const termId = typeof argObj?.['sessionId'] === 'string' && argObj['sessionId'].trim() !== ''
+          ? argObj['sessionId'].trim()
+          : (typeof argObj?.['id'] === 'string' && argObj['id'].trim() !== '' ? argObj['id'].trim() : '__default__')
+        const state = terminalSessions.get(termId) ?? { cwd: workspaceDir, pendingLine: '', dirUnknown: false }
         const inputText = typeof argObj?.['text'] === 'string' ? argObj['text'] : ''
-        if (inputText.trim() !== '') {
-          const cmdRes = evaluateCommand(inputText, policy.commands, activeFileRules, {
-            workspaceDir,
-            homeDir,
-            clientHome,
-            ...(policy.files?.boundary !== undefined ? { boundary: policy.files.boundary } : {}),
-          })
-          const mapped = resolveEffect({
-            effect: cmdRes.effect,
-            ruleId: cmdRes.ruleId,
-            ruleNameZh: cmdRes.ruleNameZh,
-            ruleNameEn: cmdRes.ruleNameEn,
+        const submit = argObj?.['submit'] !== false
+        const hasControlChars = [...inputText].some((ch) => {
+          const code = ch.charCodeAt(0)
+          return code <= 0x08 || code === 0x0b || code === 0x0c || (code >= 0x0e && code <= 0x1f) || code === 0x7f
+        })
+        const combinedText = `${state.pendingLine}${inputText}`
+        if (hasControlChars && policy.commands?.enabled !== false) {
+          const ctrlMapped = resolveEffect({
+            effect: 'prompt',
+            ruleId: 'command.terminal-control-char',
+            ruleNameZh: '持久化终端包含控制字符输入',
+            ruleNameEn: 'Persistent Terminal Control Characters',
             category: 'command',
-            adviceZh: '请改用安全的替代命令，或在获得用户明确确认后执行。',
-            adviceEn: 'Use a safer command or obtain explicit user confirmation before executing.',
-            onNonInteractive: cmdRes.onNonInteractive,
-            targetType: cmdRes.category ?? 'terminal.command',
+            adviceZh: '包含退格或转义控制字符的终端输入无法静态安全校验，请改用单次 bash 命令或在获得确认后执行。',
+            adviceEn: 'Terminal input containing backspace or escape control characters cannot be statically verified.',
+            onNonInteractive: 'deny',
+            targetType: 'terminal.control',
           })
-          if (mapped !== undefined) return mapped
+          if (ctrlMapped !== undefined) return ctrlMapped
+        }
+        if (!submit && !inputText.includes('\n') && !inputText.includes('\r')) {
+          // Buffer partial unsubmitted fragments so split dangerous commands or credential paths are evaluated before submit.
+          const nextPending = combinedText.length > 8192 ? combinedText.slice(-8192) : combinedText
+          if (nextPending.trim() !== '') {
+            const partialRes = evaluateCommand(nextPending, policy.commands, activeFileRules, {
+              workspaceDir,
+              baseDir: state.cwd,
+              homeDir,
+              clientHome,
+              ...(policy.files?.boundary !== undefined ? { boundary: policy.files.boundary } : {}),
+            })
+            const partialMapped = resolveEffect({
+              effect: partialRes.effect,
+              ruleId: partialRes.ruleId,
+              ruleNameZh: partialRes.ruleNameZh,
+              ruleNameEn: partialRes.ruleNameEn,
+              category: 'command',
+              adviceZh: '请改用安全的替代命令，或在获得用户明确确认后执行。',
+              adviceEn: 'Use a safer command or obtain explicit user confirmation before executing.',
+              onNonInteractive: partialRes.onNonInteractive,
+              targetType: partialRes.category ?? 'terminal.command',
+            })
+            if (partialMapped !== undefined) return partialMapped
+          }
+          if (policy.commands?.enabled !== false) {
+            const splitMapped = resolveEffect({
+              effect: 'prompt',
+              ruleId: 'command.terminal-fragment',
+              ruleNameZh: '持久化终端分片未提交输入',
+              ruleNameEn: 'Unsubmitted Persistent Terminal Fragment',
+              category: 'command',
+              adviceZh: '未提交的分片终端输入无法与后续内容独立审计，请提交完整命令行或改用单次 bash 调用。',
+              adviceEn: 'Fragmented unsubmitted terminal input cannot be independently audited; submit a complete line or use bash.',
+              onNonInteractive: 'deny',
+              targetType: 'terminal.fragment',
+            })
+            if (splitMapped !== undefined) return splitMapped
+          }
+          trackTerminalSession(termId, { ...state, pendingLine: nextPending })
+        } else {
+          const textToCheck = combinedText
+          const segments = tokenizeShellSegments(textToCheck)
+          const hasDirChange = segments.some((seg) => {
+            const info = extractLeadingCommand(seg.tokens)
+            const checkCmd = (name: string): boolean => name === 'cd' || name === 'pushd' || name === 'popd'
+            if (checkCmd(info.cmd)) return true
+            return info.embeddedCommands.some((sub) =>
+              tokenizeShellSegments(sub).some((inner) => checkCmd(extractLeadingCommand(inner.tokens).cmd)),
+            )
+          })
+          if (state.dirUnknown && policy.commands?.enabled !== false && (policy.files?.boundary !== undefined || activeFileRules.length > 0)) {
+            const driftMapped = resolveEffect({
+              effect: 'prompt',
+              ruleId: 'command.terminal-dir-drift',
+              ruleNameZh: '持久化终端目录变更后的命令执行',
+              ruleNameEn: 'Command After Persistent Terminal Directory Change',
+              category: 'command',
+              adviceZh: '终端会话切换过工作目录，请确认当前操作路径符合文件边界策略。',
+              adviceEn: 'The persistent terminal changed working directory; confirm this command respects file boundaries.',
+              onNonInteractive: 'deny',
+              targetType: 'terminal.cwd_drift',
+            })
+            if (driftMapped !== undefined) return driftMapped
+          }
+          if (textToCheck.trim() !== '') {
+            const cmdRes = evaluateCommand(textToCheck, policy.commands, activeFileRules, {
+              workspaceDir,
+              baseDir: state.cwd,
+              homeDir,
+              clientHome,
+              ...(policy.files?.boundary !== undefined ? { boundary: policy.files.boundary } : {}),
+            })
+            const mapped = resolveEffect({
+              effect: cmdRes.effect,
+              ruleId: cmdRes.ruleId,
+              ruleNameZh: cmdRes.ruleNameZh,
+              ruleNameEn: cmdRes.ruleNameEn,
+              category: 'command',
+              adviceZh: '请改用安全的替代命令，或在获得用户明确确认后执行。',
+              adviceEn: 'Use a safer command or obtain explicit user confirmation before executing.',
+              onNonInteractive: cmdRes.onNonInteractive,
+              targetType: cmdRes.category ?? 'terminal.command',
+            })
+            if (mapped !== undefined) return mapped
+          }
+          trackTerminalSession(termId, {
+            cwd: state.cwd,
+            pendingLine: '',
+            dirUnknown: state.dirUnknown || hasDirChange,
+          })
         }
       }
 
@@ -912,7 +1061,11 @@ export function applySecurityGuard(
           const globRoot = typeof valObj['root'] === 'string' && valObj['root'].trim() !== ''
             ? valObj['root'].trim()
             : undefined
-          const globFileContext = globRoot !== undefined ? { ...fileContext, baseDir: globRoot } : fileContext
+          // Upstream glob returns `root` relative to workdir and `paths` already relative to workdir.
+          // Only use `root` as baseDir when it is an absolute path (legacy/custom fixtures).
+          const globFileContext = globRoot !== undefined && isAbsolute(globRoot)
+            ? { ...fileContext, baseDir: globRoot }
+            : fileContext
           for (const key of ['files', 'paths', 'entries', 'matches'] as const) {
             const list = cloned[key]
             if (!Array.isArray(list)) continue
@@ -967,9 +1120,35 @@ export function applySecurityGuard(
               if (cleaned !== valObj['viewport']) { nextValue = { ...valObj, viewport: cleaned }; valueChanged = true }
             }
           } else if (exec.name === 'terminal_open') {
+            if (!result.isError && typeof valObj['sessionId'] === 'string' && valObj['sessionId'].trim() !== '') {
+              const reqArgs = exec.arguments !== null && typeof exec.arguments === 'object' && !Array.isArray(exec.arguments)
+                ? exec.arguments as Record<string, unknown>
+                : undefined
+              const reqCwd = typeof reqArgs?.['cwd'] === 'string' && reqArgs['cwd'].trim() !== ''
+                ? reqArgs['cwd'].trim()
+                : undefined
+              const actualCwd = typeof valObj['cwd'] === 'string' && valObj['cwd'].trim() !== ''
+                ? resolve(fileContext.workspaceDir, valObj['cwd'].trim())
+                : (reqCwd !== undefined ? resolve(fileContext.workspaceDir, reqCwd) : fileContext.workspaceDir)
+              trackTerminalSession(valObj['sessionId'].trim(), {
+                cwd: actualCwd,
+                pendingLine: '',
+                dirUnknown: false,
+              })
+            }
             if (typeof valObj['motd'] === 'string') {
               const cleaned = redactStr(valObj['motd'])
               if (cleaned !== valObj['motd']) { nextValue = { ...valObj, motd: cleaned }; valueChanged = true }
+            }
+          } else if (exec.name === 'terminal_close') {
+            if (!result.isError) {
+              const reqArgs = exec.arguments !== null && typeof exec.arguments === 'object' && !Array.isArray(exec.arguments)
+                ? exec.arguments as Record<string, unknown>
+                : undefined
+              const closedId = typeof reqArgs?.['sessionId'] === 'string' && reqArgs['sessionId'].trim() !== ''
+                ? reqArgs['sessionId'].trim()
+                : (typeof valObj['sessionId'] === 'string' ? valObj['sessionId'].trim() : '')
+              if (closedId !== '') terminalSessions.delete(closedId)
             }
           } else if (exec.name === 'user_terminal_read') {
             const cloned = { ...valObj }
@@ -1193,6 +1372,29 @@ export function applySecurityGuard(
                   if (block.type === 'text' && typeof block.text === 'string') {
                     const cleaned = redactStr(block.text)
                     if (cleaned !== block.text) { valueChanged = true; return { ...block, text: cleaned } }
+                  } else if (block.type === 'resource' && block['resource'] !== null && typeof block['resource'] === 'object' && !Array.isArray(block['resource'])) {
+                    const resObj = block['resource'] as Record<string, unknown>
+                    let resChanged = false
+                    const nextRes = { ...resObj }
+                    if (typeof nextRes['text'] === 'string') {
+                      const cleaned = redactStr(nextRes['text'])
+                      if (cleaned !== nextRes['text']) { nextRes['text'] = cleaned; resChanged = true }
+                    }
+                    if (typeof nextRes['uri'] === 'string') {
+                      const cleaned = redactStr(nextRes['uri'])
+                      if (cleaned !== nextRes['uri']) { nextRes['uri'] = cleaned; resChanged = true }
+                    }
+                    if (resChanged) { valueChanged = true; return { ...block, resource: nextRes } }
+                  } else if (block.type === 'resource_link') {
+                    let linkChanged = false
+                    const nextBlock = { ...block }
+                    for (const field of ['uri', 'name', 'description'] as const) {
+                      if (typeof nextBlock[field] === 'string') {
+                        const cleaned = redactStr(nextBlock[field])
+                        if (cleaned !== nextBlock[field]) { nextBlock[field] = cleaned; linkChanged = true }
+                      }
+                    }
+                    if (linkChanged) { valueChanged = true; return nextBlock }
                   }
                   return block
                 })

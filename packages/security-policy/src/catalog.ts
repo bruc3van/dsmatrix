@@ -896,26 +896,6 @@ function unionStrings(a: readonly string[] | undefined, b: readonly string[] | u
   return out
 }
 
-function tightenAllowlistStrings(a: readonly string[] | undefined, b: readonly string[] | undefined): string[] | undefined {
-  if (a === undefined && b === undefined) return undefined
-  const listA = (a ?? []).map(s => s.trim()).filter(Boolean)
-  const listB = (b ?? []).map(s => s.trim()).filter(Boolean)
-  if (listA.length === 0 && listB.length === 0) return a !== undefined || b !== undefined ? [] : undefined
-  if (listA.length === 0) return [...new Set(listB)]
-  if (listB.length === 0) return [...new Set(listA)]
-  const setB = new Set(listB.map(s => s.toLowerCase()))
-  const intersected: string[] = []
-  const seen = new Set<string>()
-  for (const item of listA) {
-    const key = item.toLowerCase()
-    if (setB.has(key) && !seen.has(key)) {
-      seen.add(key)
-      intersected.push(item)
-    }
-  }
-  return intersected
-}
-
 function tightenOptionalStringSet(a: readonly string[] | undefined, b: readonly string[] | undefined): string[] | undefined {
   if (a === undefined) return b === undefined ? undefined : [...new Set(b)]
   if (b === undefined) return [...new Set(a)]
@@ -1039,19 +1019,37 @@ export function mergeDesiredSecurityPolicies(
 
   const baseEgress = base.network?.egress
   const extraEgress = extra.network?.egress
-  const mergedAllowDomains = tightenAllowlistStrings(baseEgress?.allowDomains, extraEgress?.allowDomains)
+  const collectHostnames = (egress: NetworkEgressPolicy | undefined, hasAny: boolean): string[] | undefined => {
+    if (egress === undefined) return undefined
+    const hosts = unionStrings(egress.allowDomains, egress.hostnameAllowlist)
+    if (hosts !== undefined && hosts.length > 0) return hosts
+    return hasAny ? [] : undefined
+  }
+  const hasAnyAllowlist = (egress: NetworkEgressPolicy | undefined): boolean =>
+    egress !== undefined && (
+      (egress.allowDomains ?? []).some(item => item.trim() !== '')
+      || (egress.hostnameAllowlist ?? []).some(item => item.trim() !== '')
+      || (egress.allowedCidrs ?? []).some(item => item.trim() !== '')
+    )
+  const baseHasAnyAllow = hasAnyAllowlist(baseEgress)
+  const extraHasAnyAllow = hasAnyAllowlist(extraEgress)
+  const baseHosts = collectHostnames(baseEgress, baseHasAnyAllow)
+  const extraHosts = collectHostnames(extraEgress, extraHasAnyAllow)
+  const baseCidrs = baseEgress?.allowedCidrs !== undefined && baseEgress.allowedCidrs.some(item => item.trim() !== '')
+    ? baseEgress.allowedCidrs
+    : (baseHasAnyAllow ? [] : undefined)
+  const extraCidrs = extraEgress?.allowedCidrs !== undefined && extraEgress.allowedCidrs.some(item => item.trim() !== '')
+    ? extraEgress.allowedCidrs
+    : (extraHasAnyAllow ? [] : undefined)
+  const mergedCombinedHosts = intersectExplicitStrings(baseHosts, extraHosts)
+  const mergedAllowDomains = mergedCombinedHosts
   const mergedDenyDomains = unionStrings(baseEgress?.denyDomains, extraEgress?.denyDomains)
   const mergedIntranetSuffixes = tightenOptionalStringSet(baseEgress?.intranetSuffixes, extraEgress?.intranetSuffixes)
-  const mergedAllowedCidrs = tightenAllowlistStrings(baseEgress?.allowedCidrs, extraEgress?.allowedCidrs)
-  const mergedHostnameAllowlist = tightenAllowlistStrings(baseEgress?.hostnameAllowlist, extraEgress?.hostnameAllowlist)
-  const hadNonEmptyAllowlist = [
-    baseEgress?.allowDomains,
-    extraEgress?.allowDomains,
-    baseEgress?.allowedCidrs,
-    extraEgress?.allowedCidrs,
-    baseEgress?.hostnameAllowlist,
-    extraEgress?.hostnameAllowlist,
-  ].some(list => (list ?? []).some(item => item.trim() !== ''))
+  const mergedAllowedCidrs = intersectExplicitStrings(baseCidrs, extraCidrs)
+  const mergedHostnameAllowlist = mergedCombinedHosts !== undefined && (baseEgress?.hostnameAllowlist !== undefined || extraEgress?.hostnameAllowlist !== undefined)
+    ? mergedCombinedHosts
+    : undefined
+  const hadNonEmptyAllowlist = baseHasAnyAllow || extraHasAnyAllow
   const hasRemainingAllowlist = (mergedAllowDomains?.length ?? 0) > 0
     || (mergedAllowedCidrs?.length ?? 0) > 0
     || (mergedHostnameAllowlist?.length ?? 0) > 0
@@ -1108,10 +1106,18 @@ export function mergeDesiredSecurityPolicies(
       ? {
           files: {
             ...(base.files?.protectSensitiveRead !== undefined || extra.files?.protectSensitiveRead !== undefined
-              ? { protectSensitiveRead: base.files?.protectSensitiveRead === true || extra.files?.protectSensitiveRead === true }
+              ? {
+                  protectSensitiveRead:
+                    (base.files !== undefined ? base.files.protectSensitiveRead !== false : false)
+                    || (extra.files !== undefined ? extra.files.protectSensitiveRead !== false : false),
+                }
               : {}),
             ...(base.files?.protectEnvFiles !== undefined || extra.files?.protectEnvFiles !== undefined
-              ? { protectEnvFiles: base.files?.protectEnvFiles === true || extra.files?.protectEnvFiles === true }
+              ? {
+                  protectEnvFiles:
+                    (base.files !== undefined ? base.files.protectEnvFiles !== false : false)
+                    || (extra.files !== undefined ? extra.files.protectEnvFiles !== false : false),
+                }
               : {}),
             ...(mergedBoundary !== undefined ? { boundary: mergedBoundary } : {}),
             ...(fileRules.length > 0 ? { rules: fileRules } : {}),
@@ -1122,7 +1128,11 @@ export function mergeDesiredSecurityPolicies(
       ? {
           commands: {
             ...(base.commands?.enabled !== undefined || extra.commands?.enabled !== undefined
-              ? { enabled: base.commands?.enabled === true || extra.commands?.enabled === true }
+              ? {
+                  enabled:
+                    (base.commands !== undefined ? base.commands.enabled !== false : false)
+                    || (extra.commands !== undefined ? extra.commands.enabled !== false : false),
+                }
               : {}),
             ...(Object.keys(mergedCategories).length > 0 ? { categories: mergedCategories } : {}),
             ...(optionalHardening !== undefined ? { optionalHardening } : {}),

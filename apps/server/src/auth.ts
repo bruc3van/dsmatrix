@@ -174,10 +174,10 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
 
   async function expireIdleSession(sessionId: string, userId: string, kind: string): Promise<void> {
     const changed = await store.db.run(
-      "UPDATE sessions SET revoked = 1, revoked_reason = 'idle_timeout' WHERE id = $1 AND revoked = 0",
-      [sessionId],
+      "UPDATE sessions SET revoked = 1, revoked_reason = 'idle_timeout' WHERE tenant_id = $1 AND id = $2 AND revoked = 0",
+      [store.tenantId, sessionId],
     )
-    await store.db.run('DELETE FROM access_tokens WHERE session_id = $1', [sessionId])
+    await store.db.run('DELETE FROM access_tokens WHERE tenant_id = $1 AND session_id = $2', [store.tenantId, sessionId])
     if (changed === 1) {
       hooks.onSessionRevoked?.({ sessionId, userId, reason: 'idle_timeout' })
       await store.audit({ actorType: 'system', actorId: userId, action: 'session.idle_expired', target: sessionId, detail: { kind } })
@@ -186,7 +186,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
 
   async function touchSession(sessionId: string, lastActiveAt: number | null, now = Date.now()): Promise<void> {
     if (lastActiveAt !== null && lastActiveAt !== undefined && now - Number(lastActiveAt) < IDLE_TOUCH_THROTTLE_MS) return
-    await store.db.run('UPDATE sessions SET last_active_at = $1 WHERE id = $2 AND revoked = 0', [now, sessionId])
+    await store.db.run('UPDATE sessions SET last_active_at = $1 WHERE tenant_id = $2 AND id = $3 AND revoked = 0', [now, store.tenantId, sessionId])
   }
 
   async function touchDeviceSession(deviceId: string, userId?: string, now = Date.now()): Promise<'ok' | 'idle_expired' | 'no_session'> {
@@ -293,7 +293,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
       client_redirect: client?.redirect ?? null, client_state: client?.state ?? null, code_challenge: client?.challenge ?? null,
       idp: null, idp_nonce: null, idp_verifier: null, pending_user_id: null,
     }
-    await store.db.run('DELETE FROM login_flows WHERE expires_at < $1', [Date.now()])
+    await store.db.run('DELETE FROM login_flows WHERE tenant_id = $1 AND expires_at < $2', [store.tenantId, Date.now()])
     await store.db.run('INSERT INTO login_flows (id, tenant_id, kind, client_redirect, client_state, code_challenge, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7)',
       [flow.id, store.tenantId, kind, flow.client_redirect, flow.client_state, flow.code_challenge, Date.now() + FLOW_TTL_MS])
     return flow
@@ -317,7 +317,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     const source = connector(idp)
     const verifier = randomToken(32)
     const nonce = randomToken(16)
-    await store.db.run('UPDATE login_flows SET idp = $1, idp_nonce = $2, idp_verifier = $3, pending_user_id = NULL WHERE id = $4', [idp, nonce, verifier, current.id])
+    await store.db.run('UPDATE login_flows SET idp = $1, idp_nonce = $2, idp_verifier = $3, pending_user_id = NULL WHERE tenant_id = $4 AND id = $5', [idp, nonce, verifier, store.tenantId, current.id])
     return source.authorizeUrl({ state: current.id, nonce, challenge: pkceChallenge(verifier), redirectUri: callbackUrl(idp) })
   }
 
@@ -489,7 +489,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     }
   }
 
-  async function passwordLogin(flowId: string, rawEmail: string, password: string): Promise<PasswordLoginResult> {
+  async function passwordLogin(flowId: string, rawEmail: string, password: string, signal?: AbortSignal): Promise<PasswordLoginResult> {
     const tenant = await store.tenant()
     const mode = passwordLoginModeOf(tenant)
     if (mode === 'off') throw new HttpError(403, 'password_login_disabled', 'Password sign-in is disabled for this organisation.')
@@ -513,7 +513,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
         await store.audit({ actorType: 'system', action: 'login.refused', target: record.user.id, detail: { provider: 'password', reason: 'account_locked' } })
         return { kind: 'retry', flow: current, errorCode: 'account_locked', email, lockedMinutes }
       }
-      const matched = await verifyPassword(password, record?.password_hash ?? null)
+      const matched = await verifyPassword(password, record?.password_hash ?? null, signal)
       if (!matched || record === undefined) {
         if (record !== undefined && record.password_hash !== null) {
           const failure = await store.recordPasswordFailure(record.user.id, now)
@@ -553,7 +553,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
         throw new HttpError(403, 'password_login_disabled', 'Password sign-in is restricted to administrators.')
       }
       if (record.must_change_password !== 0) {
-        await store.db.run('UPDATE login_flows SET pending_user_id = $1, expires_at = $2 WHERE id = $3', [record.user.id, now + FLOW_TTL_MS, current.id])
+        await store.db.run('UPDATE login_flows SET pending_user_id = $1, expires_at = $2 WHERE tenant_id = $3 AND id = $4', [record.user.id, now + FLOW_TTL_MS, store.tenantId, current.id])
         return { kind: 'must_change_password', flow: { ...current, pending_user_id: record.user.id }, person: record.user }
       }
       return { kind: 'ok', flow: current, person: record.user }
@@ -685,7 +685,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
 
   async function issueAccess(sessionId: string, userId: string): Promise<string> {
     const token = randomToken(32)
-    await store.db.run('DELETE FROM access_tokens WHERE expires_at < $1', [Date.now()])
+    await store.db.run('DELETE FROM access_tokens WHERE tenant_id = $1 AND expires_at < $2', [store.tenantId, Date.now()])
     await store.db.run('INSERT INTO access_tokens (token_hash, tenant_id, session_id, user_id, expires_at) VALUES ($1, $2, $3, $4, $5)',
       [sha256(token), store.tenantId, sessionId, userId, Date.now() + config.accessTokenSeconds * 1000])
     return token
@@ -846,11 +846,11 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
 
   async function revokeSession(sessionId: string, reason?: string): Promise<void> {
     if (reason !== undefined) {
-      await store.db.run('UPDATE sessions SET revoked = 1, revoked_reason = $1 WHERE id = $2 AND revoked = 0', [reason, sessionId])
+      await store.db.run('UPDATE sessions SET revoked = 1, revoked_reason = $1 WHERE tenant_id = $2 AND id = $3 AND revoked = 0', [reason, store.tenantId, sessionId])
     } else {
-      await store.db.run('UPDATE sessions SET revoked = 1 WHERE id = $1 AND revoked = 0', [sessionId])
+      await store.db.run('UPDATE sessions SET revoked = 1 WHERE tenant_id = $1 AND id = $2 AND revoked = 0', [store.tenantId, sessionId])
     }
-    await store.db.run('DELETE FROM access_tokens WHERE session_id = $1', [sessionId])
+    await store.db.run('DELETE FROM access_tokens WHERE tenant_id = $1 AND session_id = $2', [store.tenantId, sessionId])
     hooks.onSessionRevoked?.({ sessionId, ...(reason !== undefined ? { reason } : {}) })
   }
 
@@ -868,7 +868,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
       [reason, store.tenantId, deviceId],
     )
     for (const row of rows) {
-      await store.db.run('DELETE FROM access_tokens WHERE session_id = $1', [row.id])
+      await store.db.run('DELETE FROM access_tokens WHERE tenant_id = $1 AND session_id = $2', [store.tenantId, row.id])
       hooks.onSessionRevoked?.({ sessionId: row.id, userId: row.user_id, reason })
     }
   }
@@ -884,7 +884,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
     )
     const deviceIds = new Set<string>()
     for (const row of rows) {
-      await store.db.run('DELETE FROM access_tokens WHERE session_id = $1', [row.id])
+      await store.db.run('DELETE FROM access_tokens WHERE tenant_id = $1 AND session_id = $2', [store.tenantId, row.id])
       hooks.onSessionRevoked?.({ sessionId: row.id, userId, reason })
       if (row.device_id !== null && row.device_id !== '') deviceIds.add(row.device_id)
     }
@@ -909,7 +909,7 @@ export function createAuth(store: Store, config: ServerConfig, initialConnectors
       'SELECT user_id, session_id, expires_at FROM access_tokens WHERE token_hash = $1 AND tenant_id = $2', [sha256(accessToken), store.tenantId])
     if (row === undefined || Number(row.expires_at) < now) return { status: 'invalid', code: 'unauthorized' }
     const session = await store.db.get<{ expires_at: number; revoked: number; revoked_reason: string | null; device_id: string | null; created_at: number; last_active_at: number | null }>(
-      'SELECT expires_at, revoked, revoked_reason, device_id, created_at, last_active_at FROM sessions WHERE id = $1', [row.session_id])
+      'SELECT expires_at, revoked, revoked_reason, device_id, created_at, last_active_at FROM sessions WHERE tenant_id = $1 AND id = $2', [store.tenantId, row.session_id])
     if (session === undefined) return { status: 'invalid', code: 'unauthorized' }
     if (Number(session.revoked) !== 0) {
       if (session.revoked_reason === 'user_disabled') return { status: 'invalid', code: 'user_disabled' }

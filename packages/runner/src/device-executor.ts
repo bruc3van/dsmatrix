@@ -407,6 +407,7 @@ async function startDeviceRunBridge(params: {
     rmSync(socketPath, { force: true })
   }
 
+  const createdApprovalIds = new Set<string>()
   const server = http.createServer((req, res) => {
     void (async () => {
       if (!constantTimeBearer(req.headers.authorization, token)) {
@@ -551,7 +552,11 @@ async function startDeviceRunBridge(params: {
           return
         }
         const body = JSON.parse((await readRawBody(req, 256 * 1024)).toString('utf8')) as CreateApprovalRequestInput
-        sendJson(res, 201, await params.callbacks.createApproval({ ...body, runId: params.runId }))
+        const created = await params.callbacks.createApproval({ ...body, runId: params.runId })
+        if (created !== null && typeof created === 'object' && typeof (created as { id?: unknown }).id === 'string') {
+          createdApprovalIds.add((created as { id: string }).id)
+        }
+        sendJson(res, 201, created)
         return
       }
       const aprDecide = /^\/approvals\/([^/]+)\/decision$/u.exec(path)
@@ -561,8 +566,18 @@ async function startDeviceRunBridge(params: {
           sendJson(res, 501, { error: 'not_supported' })
           return
         }
-        const body = JSON.parse((await readRawBody(req, 64 * 1024)).toString('utf8')) as DecideApprovalRequestInput
-        sendJson(res, 200, await params.callbacks.decideApproval(safeDecode(aprDecide[1] ?? ''), body))
+        const approvalId = safeDecode(aprDecide[1] ?? '')
+        const body = await readJsonObjectBody(req, 64 * 1024)
+        // Headless child processes may only cancel approvals created by this run, never approve or resume them.
+        if (body['action'] !== 'cancel' || !createdApprovalIds.has(approvalId)) {
+          sendJson(res, 403, { error: 'approval_decision_forbidden' })
+          return
+        }
+        const cancelInput: DecideApprovalRequestInput = {
+          action: 'cancel',
+          ...(typeof body['note'] === 'string' ? { note: body['note'] } : {}),
+        }
+        sendJson(res, 200, await params.callbacks.decideApproval(approvalId, cancelInput))
         return
       }
       const aprGet = /^\/approvals\/([^/]+)$/u.exec(path)
@@ -1428,6 +1443,14 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
     }
 
     const closeOutcome = await new Promise<{ code: number | null; signal: string | null }>((resolveClose) => {
+      child.once('exit', () => {
+        const exitedPid = activeChildPid
+        activeChildPid = undefined
+        if (process.platform !== 'win32' && exitedPid !== undefined) {
+          // Clean up same-group grandchildren immediately on exit before PGID can be reused.
+          killProcessTree(exitedPid, 'SIGKILL')
+        }
+      })
       child.once('error', (err) => {
         errorSummary = redactErrorSummary(err.message)
         resolveClose({ code: 1, signal: null })

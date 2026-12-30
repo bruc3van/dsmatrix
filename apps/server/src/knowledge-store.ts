@@ -4283,13 +4283,17 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     const tokenHash = sha256(token)
     const now = Date.now()
     const spaceJson = JSON.stringify([...new Set(allowedSpaceIds)])
-    await db.run(
+    const changed = await db.run(
       `INSERT INTO kb_run_tokens (run_id, tenant_id, user_id, token_hash, allowed_space_ids_json, created_at, expires_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7)
        ON CONFLICT (run_id) DO UPDATE SET
-         tenant_id = $2, user_id = $3, token_hash = $4, allowed_space_ids_json = $5, created_at = $6, expires_at = $7`,
+         user_id = $3, token_hash = $4, allowed_space_ids_json = $5, created_at = $6, expires_at = $7
+       WHERE kb_run_tokens.tenant_id = $2`,
       [runId, tenantId, userId, tokenHash, spaceJson, now, expiresAt],
     )
+    if (changed === 0) {
+      throw new HttpError(409, 'kb_run_token_tenant_conflict', 'run token conflicts with another tenant')
+    }
     return { token, tokenHash }
   }
 

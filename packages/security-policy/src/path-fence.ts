@@ -1,5 +1,5 @@
 import { lstatSync, mkdirSync, readlinkSync, realpathSync, statSync } from 'node:fs'
-import { dirname, isAbsolute, join, normalize, parse, posix, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, parse, posix, relative, resolve, sep } from 'node:path'
 
 export type PathPlatform = NodeJS.Platform
 
@@ -113,107 +113,142 @@ export function resolvePathWithNonExistentTail(
     expanded = join(options.clientHome, expanded.slice('<clientHome>/'.length))
   }
 
-  const absCandidate = isAbsolute(expanded) || /^[A-Za-z]:[\\/]/u.test(expanded)
-    ? normalize(expanded)
-    : resolve(baseDir, expanded)
+  const hasExplicitRoot = isAbsolute(expanded) || /^[A-Za-z]:[\\/]/u.test(expanded)
+  const splitTarget = (raw: string): { root: string; segments: string[] } => {
+    const parsed = parse(raw)
+    const rest = raw.slice(parsed.root.length)
+    return {
+      root: parsed.root,
+      segments: rest.split(/[\\/]+/u).filter(Boolean),
+    }
+  }
+  const splitRelative = (raw: string): string[] => raw.split(/[\\/]+/u).filter(Boolean)
 
-  const missingSegments: string[] = []
-  let probe = absCandidate
   let crossedSymlink = false
-  let parsedRoot = parse(absCandidate).root
   let symlinkHops = 0
   const MAX_SYMLINK_HOPS = 40
+  let current = ''
+  let currentRoot = ''
+  let queue: string[] = []
+  const missingTail: string[] = []
 
-  while (true) {
+  const initFromBase = (): void => {
+    if (hasExplicitRoot) {
+      const { root, segments } = splitTarget(expanded)
+      current = root
+      currentRoot = root
+      queue = segments
+      return
+    }
+    const baseClean = platform === 'win32' ? stripWindowsExtendedPrefix(baseDir) : baseDir
+    const baseResolved = resolve(baseClean)
+    const { root, segments } = splitTarget(baseResolved)
+    current = root
+    currentRoot = root
+    queue = [...segments, ...splitRelative(expanded)]
+  }
+  initFromBase()
+
+  const parentOf = (dir: string, root: string): string => {
+    if (dir === root || dir === '') return root
+    const parent = dirname(dir)
+    if (parent === dir) return root
+    return parent
+  }
+
+  while (queue.length > 0) {
+    const seg = queue.shift() as string
+    if (seg === '' || seg === '.') continue
+    if (seg === '..') {
+      if (missingTail.length > 0) {
+        missingTail.pop()
+      } else {
+        current = parentOf(current, currentRoot)
+      }
+      continue
+    }
+    if (missingTail.length > 0) {
+      missingTail.push(seg)
+      continue
+    }
+    const candidate = current === currentRoot ? `${currentRoot}${seg}` : join(current, seg)
     try {
-      const stat = lstatSync(probe)
+      const stat = lstatSync(candidate)
       if (stat.isSymbolicLink()) {
-        crossedSymlink = true
         try {
-          const realBase = realpathNative(probe)
-          if (platform === 'win32' && isUnmappableWindowsVolumePath(realBase)) {
+          const realTarget = realpathNative(candidate)
+          if (platform === 'win32' && isUnmappableWindowsVolumePath(realTarget)) {
             return { ok: false, reason: 'invalid_path' }
           }
-          const cleanRealBase = platform === 'win32' ? stripWindowsExtendedPrefix(realBase) : realBase
-          const reconstructed = missingSegments.length === 0
-            ? cleanRealBase
-            : join(cleanRealBase, ...missingSegments.reverse())
-          return {
-            ok: true,
-            resolved: reconstructed,
-            normalizedForCompare: normalizePathForCompare(reconstructed, platform),
-            crossedSymlink: true,
+          const cleanReal = platform === 'win32' ? stripWindowsExtendedPrefix(realTarget) : realTarget
+          if (normalizePathForCompare(cleanReal, platform) !== normalizePathForCompare(candidate, platform)) {
+            crossedSymlink = true
           }
+          current = cleanReal
+          currentRoot = parse(cleanReal).root
+          continue
         } catch (symErr) {
+          crossedSymlink = true
           const symCode = (symErr as NodeJS.ErrnoException).code
           if (symCode !== 'ENOENT' && symCode !== 'ENOTDIR') {
             return { ok: false, reason: 'invalid_path' }
           }
-          // Dangling symlink: resolve target via readlinkSync so writes cannot escape via non-existent link targets.
           symlinkHops += 1
           if (symlinkHops > MAX_SYMLINK_HOPS) {
             return { ok: false, reason: 'invalid_path' }
           }
           let linkTarget: string
           try {
-            linkTarget = readlinkSync(probe)
+            linkTarget = readlinkSync(candidate)
           } catch {
             return { ok: false, reason: 'invalid_path' }
           }
           if (linkTarget === '' || linkTarget.includes('\0') || hasEmbeddedDriveLetter(linkTarget)) {
             return { ok: false, reason: 'invalid_path' }
           }
-          const resolvedLinkTarget = isAbsolute(linkTarget) || /^[A-Za-z]:[\\/]/u.test(linkTarget)
-            ? normalize(linkTarget)
-            : resolve(dirname(probe), linkTarget)
-          const nextCandidate = missingSegments.length === 0
-            ? resolvedLinkTarget
-            : join(resolvedLinkTarget, ...missingSegments.reverse())
-          missingSegments.length = 0
-          probe = nextCandidate
-          parsedRoot = parse(nextCandidate).root
+          if (platform === 'win32' && (isUnmappableWindowsVolumePath(linkTarget) || hasWindowsInvalidColon(linkTarget))) {
+            return { ok: false, reason: 'invalid_path' }
+          }
+          const cleanLinkTarget = platform === 'win32' ? stripWindowsExtendedPrefix(linkTarget) : linkTarget
+          if (isAbsolute(cleanLinkTarget) || /^[A-Za-z]:[\\/]/u.test(cleanLinkTarget)) {
+            const parsedLink = splitTarget(cleanLinkTarget)
+            current = parsedLink.root
+            currentRoot = parsedLink.root
+            queue = [...parsedLink.segments, ...queue]
+          } else {
+            queue = [...splitRelative(cleanLinkTarget), ...queue]
+          }
           continue
         }
       }
-      const realBase = realpathNative(probe)
-      if (platform === 'win32' && isUnmappableWindowsVolumePath(realBase)) {
+      const realCurrent = realpathNative(candidate)
+      if (platform === 'win32' && isUnmappableWindowsVolumePath(realCurrent)) {
         return { ok: false, reason: 'invalid_path' }
       }
-      const cleanRealBase = platform === 'win32' ? stripWindowsExtendedPrefix(realBase) : realBase
-      if (normalizePathForCompare(cleanRealBase, platform) !== normalizePathForCompare(probe, platform)) {
+      const cleanRealCurrent = platform === 'win32' ? stripWindowsExtendedPrefix(realCurrent) : realCurrent
+      if (normalizePathForCompare(cleanRealCurrent, platform) !== normalizePathForCompare(candidate, platform)) {
         crossedSymlink = true
       }
-      const reconstructed = missingSegments.length === 0
-        ? cleanRealBase
-        : join(cleanRealBase, ...missingSegments.reverse())
-      return {
-        ok: true,
-        resolved: reconstructed,
-        normalizedForCompare: normalizePathForCompare(reconstructed, platform),
-        crossedSymlink,
-      }
+      current = cleanRealCurrent
+      currentRoot = parse(cleanRealCurrent).root
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
       if (code !== 'ENOENT' && code !== 'ENOTDIR') {
         // Fail closed on ELOOP, EACCES, EPERM, EINVAL, ENAMETOOLONG, etc.
         return { ok: false, reason: 'invalid_path' }
       }
-      const parent = dirname(probe)
-      if (parent === probe || probe === parsedRoot) {
-        const reconstructed = missingSegments.length === 0
-          ? probe
-          : join(probe, ...missingSegments.reverse())
-        return {
-          ok: true,
-          resolved: reconstructed,
-          normalizedForCompare: normalizePathForCompare(reconstructed, platform),
-          crossedSymlink,
-        }
-      }
-      const segment = probe.slice(parent.length).replace(/^[\\/]+/u, '')
-      if (segment !== '') missingSegments.push(segment)
-      probe = parent
+      missingTail.push(seg)
     }
+  }
+
+  const reconstructed = missingTail.length === 0
+    ? (current === '' ? currentRoot : current)
+    : join(current === '' ? currentRoot : current, ...missingTail)
+  return {
+    ok: true,
+    resolved: reconstructed,
+    normalizedForCompare: normalizePathForCompare(reconstructed, platform),
+    crossedSymlink,
   }
 }
 

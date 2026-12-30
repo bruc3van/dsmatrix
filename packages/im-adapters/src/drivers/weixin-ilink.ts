@@ -271,6 +271,7 @@ export function createWeixinIlinkDriver(): ImChannelDriver {
           : entry.apiBase
         provisionSessions.delete(sessionId)
         if (botToken === '') return { status: 'denied', reason: 'missing_bot_token' }
+        if (ilinkUserId === '') return { status: 'denied', reason: 'missing_ilink_user_id' }
         return {
           status: 'confirmed',
           credentials: {

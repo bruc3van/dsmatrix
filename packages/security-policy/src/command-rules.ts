@@ -34,6 +34,8 @@ export interface ParsedCommandSegment {
   redirectionTargets: string[]
   inputRedirectionTargets: string[]
   redirectionSubstitutions: string[]
+  hereStrings?: string[]
+  unterminatedQuote?: boolean
   operatorAfter?: string
   raw: string
 }
@@ -152,6 +154,8 @@ export function tokenizeShellSegments(command: string, platform: NodeJS.Platform
   let redirectionTargets: string[] = []
   let inputRedirectionTargets: string[] = []
   let redirectionSubstitutions: string[] = []
+  let hereStrings: string[] = []
+  let segUnterminatedQuote = false
   let segStart = 0
 
   let curValue = ''
@@ -160,7 +164,7 @@ export function tokenizeShellSegments(command: string, platform: NodeJS.Platform
   let hasNonSingle = false
   let hasSubstitution = false
   let substitutions: string[] = []
-  let expectRedirectMode: 'none' | 'output' | 'input' = 'none'
+  let expectRedirectMode: 'none' | 'output' | 'input' | 'herestring' = 'none'
 
   const flushToken = (): void => {
     if (!hasToken) return
@@ -177,6 +181,10 @@ export function tokenizeShellSegments(command: string, platform: NodeJS.Platform
       expectRedirectMode = 'none'
     } else if (expectRedirectMode === 'input') {
       inputRedirectionTargets.push(tok.value)
+      if (tok.substitutions.length > 0) redirectionSubstitutions.push(...tok.substitutions)
+      expectRedirectMode = 'none'
+    } else if (expectRedirectMode === 'herestring') {
+      hereStrings.push(tok.value)
       if (tok.substitutions.length > 0) redirectionSubstitutions.push(...tok.substitutions)
       expectRedirectMode = 'none'
     } else {
@@ -197,12 +205,16 @@ export function tokenizeShellSegments(command: string, platform: NodeJS.Platform
       || redirectionTargets.length > 0
       || inputRedirectionTargets.length > 0
       || redirectionSubstitutions.length > 0
+      || hereStrings.length > 0
+      || segUnterminatedQuote
     ) {
       segments.push({
         tokens,
         redirectionTargets,
         inputRedirectionTargets,
         redirectionSubstitutions,
+        ...(hereStrings.length > 0 ? { hereStrings } : {}),
+        ...(segUnterminatedQuote ? { unterminatedQuote: true } : {}),
         ...(operatorAfter !== undefined ? { operatorAfter } : {}),
         raw: command.slice(segStart, endIdx).trim(),
       })
@@ -211,6 +223,8 @@ export function tokenizeShellSegments(command: string, platform: NodeJS.Platform
     redirectionTargets = []
     inputRedirectionTargets = []
     redirectionSubstitutions = []
+    hereStrings = []
+    segUnterminatedQuote = false
     expectRedirectMode = 'none'
     segStart = endIdx
   }
@@ -223,6 +237,12 @@ export function tokenizeShellSegments(command: string, platform: NodeJS.Platform
     if (ch === ' ' || ch === '\t' || ch === '\r') {
       flushToken()
       i += 1
+      continue
+    }
+
+    if (ch === '#' && !hasToken) {
+      // POSIX shell comment runs until newline (preserving `\n` so the next line starts a new segment).
+      while (i < command.length && command[i] !== '\n') i += 1
       continue
     }
 
@@ -297,8 +317,13 @@ export function tokenizeShellSegments(command: string, platform: NodeJS.Platform
         continue
       }
       if (command[i + 1] === '<') {
-        // Here-doc `<<` or here-string `<<<`: consume operator without treating delimiter/string as file path.
-        i += command[i + 2] === '<' ? 3 : 2
+        if (command[i + 2] === '<') {
+          i += 3
+          expectRedirectMode = 'herestring'
+        } else {
+          // Here-doc `<<`: consume operator without treating delimiter as file path.
+          i += 2
+        }
       } else {
         i += 1
         expectRedirectMode = 'input'
@@ -315,6 +340,7 @@ export function tokenizeShellSegments(command: string, platform: NodeJS.Platform
         i += 1
       }
       if (i < command.length) i += 1
+      else segUnterminatedQuote = true
       continue
     }
 
@@ -358,6 +384,7 @@ export function tokenizeShellSegments(command: string, platform: NodeJS.Platform
         i += 1
       }
       if (i < command.length) i += 1
+      else segUnterminatedQuote = true
       continue
     }
 
@@ -515,7 +542,7 @@ interface LeadingCommandInfo {
   embeddedCommands: string[]
 }
 
-function extractLeadingCommand(tokens: readonly ShellToken[]): LeadingCommandInfo {
+export function extractLeadingCommand(tokens: readonly ShellToken[]): LeadingCommandInfo {
   let idx = 0
   const wrappers: string[] = []
   const embeddedCommands: string[] = []
@@ -566,7 +593,7 @@ function extractLeadingCommand(tokens: readonly ShellToken[]): LeadingCommandInf
       }
       continue
     }
-    if (first === 'command' || first === 'nohup' || first === 'time') {
+    if (first === 'command' || first === 'nohup' || first === 'time' || first === 'builtin' || first === 'setsid') {
       wrappers.push(first)
       idx += 1
       while (idx < tokens.length) {
@@ -577,6 +604,85 @@ function extractLeadingCommand(tokens: readonly ShellToken[]): LeadingCommandInf
           break
         }
         if (current.value.startsWith('-')) {
+          idx += 1
+          continue
+        }
+        break
+      }
+      continue
+    }
+    if (first === 'exec') {
+      wrappers.push(first)
+      idx += 1
+      while (idx < tokens.length) {
+        const current = tokens[idx]
+        if (current === undefined) break
+        if (current.value === '--') {
+          idx += 1
+          break
+        }
+        if (current.value === '-a') {
+          idx += 2
+          continue
+        }
+        if (current.value.startsWith('-')) {
+          idx += 1
+          continue
+        }
+        break
+      }
+      continue
+    }
+    if (first === 'timeout') {
+      wrappers.push(first)
+      idx += 1
+      let sawDuration = false
+      while (idx < tokens.length) {
+        const current = tokens[idx]
+        if (current === undefined) break
+        const val = current.value
+        if (val === '--') {
+          idx += 1
+          if (!sawDuration) idx += 1
+          break
+        }
+        if (val === '-s' || val === '--signal' || val === '-k' || val === '--kill-after') {
+          idx += 2
+          continue
+        }
+        if (val.startsWith('-')) {
+          idx += 1
+          continue
+        }
+        if (!sawDuration) {
+          sawDuration = true
+          idx += 1
+          continue
+        }
+        break
+      }
+      continue
+    }
+    if (first === 'nice' || first === 'ionice' || first === 'stdbuf') {
+      wrappers.push(first)
+      idx += 1
+      while (idx < tokens.length) {
+        const current = tokens[idx]
+        if (current === undefined) break
+        const val = current.value
+        if (val === '--') {
+          idx += 1
+          break
+        }
+        if (
+          (first === 'nice' && (val === '-n' || val === '--adjustment'))
+          || (first === 'ionice' && (val === '-c' || val === '--class' || val === '-n' || val === '--classdata' || val === '-p' || val === '--pid'))
+          || (first === 'stdbuf' && (val === '-i' || val === '-o' || val === '-e' || val === '--input' || val === '--output' || val === '--error'))
+        ) {
+          idx += 2
+          continue
+        }
+        if (val.startsWith('-')) {
           idx += 1
           continue
         }
@@ -802,6 +908,15 @@ function extractPathCandidatesFromToken(rawToken: string): string[] {
     candidates.push(volumeMatch[1])
   }
   candidates.push(body)
+  // Strip curl/httpie-style leading `@`/`@+`/`<` file-upload prefixes and glued short flags such as `-i~/.ssh/id_rsa`.
+  const strippedPrefix = body.replace(/^@?\+|^[<@]/u, '')
+  if (strippedPrefix !== body && strippedPrefix !== '') candidates.push(strippedPrefix)
+  if (/^-[A-Za-z](?:@?\+|[<@]|[~/\\$%.])/u.test(body)) {
+    const afterFlag = body.slice(2)
+    candidates.push(afterFlag)
+    const strippedAfterFlag = afterFlag.replace(/^@?\+|^[<@]/u, '')
+    if (strippedAfterFlag !== afterFlag && strippedAfterFlag !== '') candidates.push(strippedAfterFlag)
+  }
   return candidates
 }
 
@@ -999,6 +1114,20 @@ function evaluateSingleLevel(
       const nested = evaluateSingleLevel(embedded, config, fileRules, fileContext, depth + 1, currentCwd)
       if (nested !== undefined) worst = stricterResult(worst, nested)
     }
+    if (seg.hereStrings !== undefined && SHELL_INTERPRETERS.has(cmd)) {
+      for (const hereStr of seg.hereStrings) {
+        const nested = evaluateSingleLevel(hereStr, config, fileRules, fileContext, depth + 1, currentCwd)
+        if (nested !== undefined) worst = stricterResult(worst, nested)
+      }
+    }
+    if (seg.unterminatedQuote === true && seg.raw.includes('\n')) {
+      for (const line of seg.raw.split('\n').slice(1)) {
+        const trimmedLine = line.trim()
+        if (trimmedLine === '') continue
+        const nested = evaluateSingleLevel(trimmedLine, config, fileRules, fileContext, depth + 1, currentCwd)
+        if (nested !== undefined) worst = stricterResult(worst, nested)
+      }
+    }
 
     // 2. Track `cd [flags] [dir]` across chained segments (bare `cd` switches to homeDir).
     if (cmd === 'cd') {
@@ -1059,8 +1188,7 @@ function evaluateSingleLevel(
     // 5. Destructive filesystem checks
     if (cmd === 'rm') {
       const recursive = args.some(a => /^-[a-zA-Z]*[rR]/.test(a.value) || /^--?recurse$/iu.test(a.value) || /^--recursive$/iu.test(a.value))
-      const force = args.some(a => /^-[a-zA-Z]*[fF]/.test(a.value) || /^--?force$/iu.test(a.value))
-      if (recursive && force) {
+      if (recursive) {
         const targets = args.filter(a => !a.value.startsWith('-'))
         if (targets.some(t => isDangerousRmTarget(t.value, currentCwd, fileContext))) {
           worst = stricterResult(worst, pickCategoryDecision('destructive-fs', config, seg.raw))
@@ -1080,12 +1208,28 @@ function evaluateSingleLevel(
       worst = stricterResult(worst, pickCategoryDecision('destructive-fs', config, seg.raw))
     } else if (cmd === 'dd' && args.some(a => /^of=\/dev\//u.test(a.value))) {
       worst = stricterResult(worst, pickCategoryDecision('destructive-fs', config, seg.raw))
-    } else if (cmd === 'git' && args[0]?.value === 'clean') {
-      const flags = args.slice(1).filter(a => a.value.startsWith('-')).map(a => a.value)
-      const paths = args.slice(1).filter(a => !a.value.startsWith('-'))
-      const hasForceDirIgnored = flags.some(f => /^-[a-zA-Z]*f/.test(f)) && flags.some(f => /^-[a-zA-Z]*d/.test(f)) && flags.some(f => /^-[a-zA-Z]*x/.test(f))
-      if (hasForceDirIgnored && paths.length === 0) {
-        worst = stricterResult(worst, pickCategoryDecision('destructive-fs', config, seg.raw))
+    } else if (cmd === 'git') {
+      let gitIdx = 0
+      while (gitIdx < args.length) {
+        const v = args[gitIdx]?.value ?? ''
+        if (v === '-C' || v === '-c' || v === '--git-dir' || v === '--work-tree' || v === '--namespace' || v === '--exec-path') {
+          gitIdx += 2
+          continue
+        }
+        if (v.startsWith('-')) {
+          gitIdx += 1
+          continue
+        }
+        break
+      }
+      if (args[gitIdx]?.value === 'clean') {
+        const cleanArgs = args.slice(gitIdx + 1)
+        const flags = cleanArgs.filter(a => a.value.startsWith('-')).map(a => a.value)
+        const paths = cleanArgs.filter(a => !a.value.startsWith('-'))
+        const hasForceDirIgnored = flags.some(f => /^-[a-zA-Z]*f/.test(f)) && flags.some(f => /^-[a-zA-Z]*d/.test(f)) && flags.some(f => /^-[a-zA-Z]*x/.test(f))
+        if (hasForceDirIgnored && paths.length === 0) {
+          worst = stricterResult(worst, pickCategoryDecision('destructive-fs', config, seg.raw))
+        }
       }
     }
 

@@ -147,7 +147,7 @@ export async function callJson<T>(fetchImpl: typeof fetch, url: string, init: Re
   let response: Response
   for (let attempt = 0; ; attempt += 1) {
     try {
-      response = await fetchImpl(url, { ...requestInit, signal: AbortSignal.timeout(20_000) })
+      response = await fetchImpl(url, { ...requestInit, redirect: requestInit.redirect ?? 'error', signal: AbortSignal.timeout(20_000) })
     } catch (error) {
       throw new IdentityError('idp_unreachable', what + ' is unreachable: ' + (error instanceof Error ? error.message : String(error)), 502)
     }

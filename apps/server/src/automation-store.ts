@@ -432,6 +432,11 @@ function findNextCronMs(
   afterMs: number,
   budget?: { remaining: number },
 ): number | null {
+  const candidateLocalKey = (ms: number): string => {
+    const p = localParts(ms, timeZone)
+    return `${String(p.year)}-${String(p.month)}-${String(p.day)} ${String(p.hour)}:${String(p.minute)}`
+  }
+  const afterLocalKey = candidateLocalKey(afterMs)
   const cron = parseCron(cronExpr)
   // Start at the next whole minute strictly after `afterMs`.
   let candidate = (Math.floor(afterMs / 60_000) + 1) * 60_000
@@ -463,7 +468,16 @@ function findNextCronMs(
       candidate += (60 - parts.minute) * 60_000
       continue
     }
-    if (matchesCron(cron, parts)) return candidate
+    // Skip repeated wall-clock minute during autumn DST fallback so cron fires once per local wall time.
+    const isFallbackSecondOccurrence = (): boolean => {
+      const sameWall = (probeMs: number): boolean => {
+        const prev = localParts(probeMs, timeZone)
+        return prev.year === parts.year && prev.month === parts.month && prev.day === parts.day && prev.hour === parts.hour && prev.minute === parts.minute
+      }
+      return sameWall(candidate - 3_600_000) || sameWall(candidate - 1_800_000)
+    }
+    const localKey = `${String(parts.year)}-${String(parts.month)}-${String(parts.day)} ${String(parts.hour)}:${String(parts.minute)}`
+    if (matchesCron(cron, parts) && localKey !== afterLocalKey && !isFallbackSecondOccurrence()) return candidate
     candidate += 60_000
   }
   return null
@@ -941,6 +955,7 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
   const REVOKE_RETRY_BASE_BACKOFF_MS = 60_000
   const REVOKE_RETRY_MAX_BACKOFF_MS = 15 * 60_000
   const revokeRetryState = new Map<string, { attempts: number; nextRetryAt: number }>()
+  const schedulerJobFailures = new Map<string, number>()
 
   const emitRunTerminal = (run: TaskRunRow | undefined): void => {
     if (onRunTerminal === undefined || run === undefined) return
@@ -1712,6 +1727,12 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
 
     for (let attemptIdx = 0; attemptIdx < 3; attemptIdx += 1) {
       const leased = await retryTransaction(db, async (tx) => {
+        // Lock the runner row under READ COMMITTED so concurrent polls cannot exceed max_concurrency or lease after revocation.
+        const lockedRunner = await tx.run(
+          "UPDATE runners SET last_seen_at = last_seen_at WHERE tenant_id = $1 AND id = $2 AND status = 'active'",
+          [tenantId, runner.id],
+        )
+        if (lockedRunner !== 1) return null
         const runnerActive = await tx.get<{ n: number }>(
           "SELECT COUNT(*) AS n FROM task_runs WHERE tenant_id = $1 AND runner_id = $2 AND status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')",
           [tenantId, runner.id],
@@ -3316,8 +3337,44 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
 
         if (outcome === 'enqueue') enqueued += 1
         else if (outcome === 'skip') skipped += 1
+        schedulerJobFailures.delete(job.id)
       } catch (jobErr) {
         console.warn('[automation] schedulerTick failed for job', job.id, jobErr)
+        // Push failing job forward with bounded backoff so poisoned jobs cannot starve LIMIT 50.
+        const failures = (schedulerJobFailures.get(job.id) ?? 0) + 1
+        schedulerJobFailures.set(job.id, failures)
+        if (schedulerJobFailures.size > 1_000) {
+          const oldest = schedulerJobFailures.keys().next().value
+          if (oldest !== undefined) schedulerJobFailures.delete(oldest)
+        }
+        try {
+          if (failures >= 5) {
+            const disabled = await retryTransaction(db, async (tx) => {
+              const updated = await tx.run(
+                'UPDATE scheduled_jobs SET enabled = 0, next_run_at = NULL, updated_at = $1 WHERE tenant_id = $2 AND id = $3 AND enabled = 1 AND next_run_at = $4',
+                [now, tenantId, job.id, job.next_run_at],
+              )
+              if (updated === 1) {
+                await appendAuditInTransaction(tx, tenantId, {
+                  actorType: 'system',
+                  action: 'schedule.auto_disabled',
+                  target: job.id,
+                  detail: { failures, reason: jobErr instanceof Error ? jobErr.message.slice(0, 200) : String(jobErr).slice(0, 200) },
+                })
+              }
+              return updated
+            }, { isolation: 'read_committed' })
+            if (disabled === 1) schedulerJobFailures.delete(job.id)
+          } else {
+            const backoffMs = Math.min(3_600_000, 60_000 * (2 ** (failures - 1)))
+            await db.run(
+              'UPDATE scheduled_jobs SET next_run_at = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4 AND next_run_at = $5',
+              [now + backoffMs, now, tenantId, job.id, job.next_run_at],
+            )
+          }
+        } catch (_backoffErr) {
+          // Best-effort backoff update; error already logged above.
+        }
       }
     }
 
@@ -4175,6 +4232,7 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     pollNextDeviceRun,
     heartbeatRun,
     ingestRunEvents,
+    requireActiveLease,
     verifyActiveLeaseForArtifact,
     attachRunArtifact,
     completeRun,

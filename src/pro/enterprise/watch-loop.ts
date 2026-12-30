@@ -22,6 +22,7 @@ export function createWatchLoopRunner(deps: {
   readonly getCachedRevision: () => number | undefined
   readonly isOffline: () => boolean
   readonly hasUsableServerCache: (now?: number) => boolean
+  readonly zh?: (chinese: string, english: string) => string
   readonly triggerMissingSession: () => Promise<void>
   readonly onDeviceKeyDecryptionError?: (error: DeviceKeyDecryptionError) => Promise<void>
   readonly onBackOnline: () => void
@@ -131,6 +132,21 @@ export function createWatchLoopRunner(deps: {
           }
           const unsupportedWatch = error instanceof SessionError && (error.httpStatus === 404 || /HTTP 404\b/.test(error.message))
           const serverBusy = error instanceof SessionError && error.httpStatus === 503 && error.retryAfterMs !== undefined
+          if (
+            error instanceof SessionError
+            && error.kind === 'network'
+            && error.code !== 'clock_skew'
+            && !unsupportedWatch
+            && !serverBusy
+            && (deps.isOffline() || failures >= 2)
+            && !deps.hasUsableServerCache(Date.now())
+          ) {
+            const msg = deps.zh !== undefined
+              ? deps.zh('离线宽限期已过期，请重新连接组织服务器。', 'Offline grace period expired; reconnect to the organisation server.')
+              : 'Offline grace period expired; reconnect to the organisation server.'
+            await onTerminalError(new SessionError('sign-in-required', msg, { code: 'offline_expired' }))
+            return
+          }
           if (!unsupportedWatch && !serverBusy) deps.onWentOffline(error)
           const base = deps.offlineRetryBaseMs ?? DEFAULT_OFFLINE_RETRY_BASE_MS
           const max = deps.offlineRetryMaxMs ?? DEFAULT_OFFLINE_RETRY_MAX_MS

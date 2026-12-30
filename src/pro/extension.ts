@@ -721,7 +721,7 @@ export function createProExtension(): ProExtensionHooks {
     decryptString: (cipher) => safeStorage.decryptString(cipher),
     applicationName: app.isPackaged ? app.getName() : 'Electron',
     chinese: isChineseLocale,
-    allowPlaintextFallback: process.env.DSH_DESKTOP_ALLOW_PLAINTEXT_SECRETS === '1',
+    allowPlaintextFallback: !app.isPackaged && process.env.DSH_DESKTOP_ALLOW_PLAINTEXT_SECRETS === '1',
     openKeychain: () => defaultOpenMacKeychain(resolveKeychainRuntimeRoot(activeRuntimeAnchor)),
     confirmAuthorization: async (opts) => {
       const res = await showNativePermissionBox({
@@ -817,9 +817,10 @@ export function createProExtension(): ProExtensionHooks {
       pathLabel = rawUrl.split('?')[0] ?? rawUrl
     }
     try {
+      const fetchInit: RequestInit = init?.credentials !== undefined ? init : { ...init, credentials: 'omit' }
       const response = typeof net?.fetch === 'function'
-        ? await net.fetch(typeof Request !== 'undefined' && input instanceof Request ? input : String(input), init)
-        : await fetch(input, init)
+        ? await net.fetch(typeof Request !== 'undefined' && input instanceof Request ? input : String(input), fetchInit)
+        : await fetch(input, fetchInit)
       const requestId = response.headers.get('x-request-id') ?? response.headers.get('x-correlation-id') ?? response.headers.get('cf-ray') ?? undefined
       if (requestId !== undefined && requestId.trim() !== '') {
         diagnosticsRecorder.noteRequestId(requestId)
@@ -966,6 +967,9 @@ export function createProExtension(): ProExtensionHooks {
       DSH_HOME: targetHome,
       DSH_TELEMETRY_DISABLED: '1',
     }
+    const guardPath = resolvePluginManagerGuardPath(import.meta.url, process.resourcesPath, app.isPackaged)
+    if (guardPath !== undefined) baseEnv['DSH_PRO_PLUGIN_MANAGER_GUARD'] = guardPath
+    else Reflect.deleteProperty(baseEnv, 'DSH_PRO_PLUGIN_MANAGER_GUARD')
     const netEnv = runtimeNetworkEnv({
       proxyMode: settings.networkProxyMode ?? 'system',
       proxyUrl: settings.networkProxyUrl,

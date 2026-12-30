@@ -1,6 +1,6 @@
 // MCP library: company MCP servers synced to employees' DSH mcp-manager (official presets + mcpServers JSON smart paste).
 import { lang, t, tf } from './i18n.ts'
-import { api, isApiError } from './api.ts'
+import { api, errorMessage, isApiError } from './api.ts'
 import { loc } from './localized.ts'
 import { mcpJsonErrorText, parseMcpJsonDetailed, type ParsedMcpEntry, type ParseMcpJsonResult } from './mcp-json.ts'
 import { full } from './format.ts'
@@ -375,6 +375,7 @@ function batchPasteSaveDialog(ctx: McpPageContext, entries: readonly ParsedMcpEn
             const chosen = entries.filter(e => selected.has(e.name))
             let importedCount = 0
             const skippedConflicts: string[] = []
+            const failedEntries: string[] = []
             for (const entry of chosen) {
               const allowOverwrite = conflicts.has(entry.name)
               try {
@@ -391,8 +392,22 @@ function batchPasteSaveDialog(ctx: McpPageContext, entries: readonly ParsedMcpEn
                   skippedConflicts.push(entry.name)
                   continue
                 }
-                throw error
+                failedEntries.push(`${entry.name} (${errorMessage(error)})`)
               }
+            }
+            if (importedCount > 0) void ctx.refresh()
+            if (failedEntries.length > 0) {
+              const skippedSuffix = skippedConflicts.length > 0
+                ? tf('，{skipped} 个因 ID 已存在被跳过', { skipped: skippedConflicts.length })
+                : ''
+              toast(tf('已导入 {n} 个 MCP 服务{skippedSuffix}，{failed} 个失败：{names}', {
+                n: importedCount,
+                skippedSuffix,
+                failed: failedEntries.length,
+                names: failedEntries.slice(0, 3).join('、'),
+              }), 'bad')
+              if (importedCount > 0) close(true)
+              return
             }
             if (skippedConflicts.length > 0) {
               toast(tf('已导入 {n} 个 MCP 服务，{skipped} 个因 ID 已存在被跳过：{names}', {
@@ -404,7 +419,6 @@ function batchPasteSaveDialog(ctx: McpPageContext, entries: readonly ParsedMcpEn
               toast(tf('已导入 {n} 个 MCP 服务', { n: importedCount }))
             }
             close(true)
-            void ctx.refresh()
           })
         },
       })

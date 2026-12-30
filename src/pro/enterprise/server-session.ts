@@ -1099,8 +1099,8 @@ export class ServerSession {
     return files
   }
 
-  /** The current signed document, verified against the pinned keys. */
-  async fetchDesiredState(signal?: AbortSignal): Promise<DesiredState> {
+  /** The current signed document and its verified envelope, verified against the pinned keys. */
+  async fetchSignedDesiredState(signal?: AbortSignal): Promise<{ state: DesiredState; envelope: unknown }> {
     let raw: unknown
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const response = await this.call('GET', API.desiredState, undefined, { signal })
@@ -1134,7 +1134,13 @@ export class ServerSession {
     if (state.value.organization.id !== this.options.enrollment.organization.id) {
       throw new SessionError('invalid-response', desiredStateRejectedMessage(this.options.chinese, 'desired state is for another organisation'))
     }
-    return state.value
+    return { state: state.value, envelope: raw }
+  }
+
+  /** The current signed document, verified against the pinned keys. */
+  async fetchDesiredState(signal?: AbortSignal): Promise<DesiredState> {
+    const { state } = await this.fetchSignedDesiredState(signal)
+    return state
   }
 
   async reportStatus(report: StatusReport): Promise<void> {
@@ -1716,13 +1722,49 @@ export class ServerSession {
         body: rawBody,
         signal: signal !== undefined ? AbortSignal.any([AbortSignal.timeout(20_000), signal]) : AbortSignal.timeout(20_000),
       })
-      if (res.status === 401 && attempt === 0) {
-        await drainResponse(res)
-        if (this.accessToken === usedToken) {
-          this.accessToken = undefined
-          this.accessExpiresAt = 0
+      if (res.status === 401) {
+        const reason = await readJsonCapped<{ error?: string; serverTime?: number }>(res, 64 * 1024, 'error response').catch(() => ({} as { error?: string; serverTime?: number }))
+        const code = typeof reason.error === 'string' && reason.error !== '' ? reason.error : undefined
+        if (code === 'clock_skew') {
+          const serverTime = typeof reason.serverTime === 'number' && Number.isFinite(reason.serverTime) ? reason.serverTime : undefined
+          throw new SessionError('network', clockSkewMessage(this.options.chinese, serverTime), {
+            httpStatus: 401,
+            code: 'clock_skew',
+            ...serverTime !== undefined && { serverTime },
+          })
         }
-        continue
+        if (code === 'replayed_device_proof') {
+          if (attempt === 0) continue
+          throw new SessionError('network', serverUnavailableMessage(this.options.chinese, 'replayed_device_proof'), { httpStatus: 401, code: 'replayed_device_proof' })
+        }
+        if (attempt === 0) {
+          if (this.accessToken === usedToken) {
+            this.accessToken = undefined
+            this.accessExpiresAt = 0
+          }
+          continue
+        }
+        if (code === 'unknown_device' || code === 'session_device_mismatch') {
+          this.forgetDevice()
+          throw new SessionError('sign-in-required', deviceMismatchMessage(this.options.chinese, code), { httpStatus: 401, code })
+        }
+        this.forgetSession()
+        if (code !== undefined && TERMINAL_SESSION_ERROR_CODES.has(code)) {
+          throw terminalSessionError(this.options.chinese, code, 401)
+        }
+        throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, code ?? 'unauthorized'), { httpStatus: 401, code: code ?? 'unauthorized' })
+      }
+      if (res.status === 403) {
+        const cloned = res.clone()
+        const reason = await readJsonCapped<{ error?: string }>(cloned, 64 * 1024, 'error response').catch(() => ({} as { error?: string }))
+        const code = typeof reason.error === 'string' && reason.error !== '' ? reason.error : undefined
+        if (code === 'device_revoked' || code === 'user_disabled') {
+          throw new SessionError('device-revoked', retiredMessage(this.options.chinese, code), { httpStatus: 403, code })
+        }
+        if (code === 'session_revoked' || code === 'token_revoked' || code === 'invalid_device_proof') {
+          this.forgetSession()
+          throw terminalSessionError(this.options.chinese, code, 403)
+        }
       }
       return res
     }

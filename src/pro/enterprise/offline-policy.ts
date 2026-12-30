@@ -30,7 +30,11 @@ export function isServerCacheUsableOffline<T extends CachedDesiredStateLike>(
   if (now + CLOCK_ROLLBACK_TOLERANCE_MS < cached.receivedAt) return false
   const issuedAtMs = Date.parse(cached.state.issuedAt)
   if (Number.isFinite(issuedAtMs) && now + CLOCK_ROLLBACK_TOLERANCE_MS < issuedAtMs) return false
-  return usableOffline(cached.state, cached.receivedAt, now)
+  // Anchor offline grace to the signed issuedAt so tampering with local receivedAt cannot extend it indefinitely.
+  const effectiveAnchor = Number.isFinite(issuedAtMs)
+    ? Math.min(cached.receivedAt, issuedAtMs + CLOCK_ROLLBACK_TOLERANCE_MS)
+    : cached.receivedAt
+  return usableOffline(cached.state, effectiveAnchor, now)
 }
 
 /** Session errors are already employee-facing; anything else needs a safe explanation around its technical detail. */

@@ -1655,7 +1655,7 @@ export async function render(ctx: SecurityContext, rawTab = 'overview'): Promise
         description: t('开启后强制实施系统管理员、安全保密管理员与安全审计员三权分立互斥，禁用全权普通管理员角色'),
         actions: [
           badge(threeAdminMode ? t('已开启') : t('传统单管理员模式'), threeAdminMode ? 'ok plain' : 'plain'),
-          canEdit ? (!threeAdminMode
+          canEdit && !threeAdminMode
             ? button(t('开启三员分立'), {
               kind: 'small primary',
               onclick: () => {
@@ -1665,19 +1665,7 @@ export async function render(ctx: SecurityContext, rawTab = 'overview'): Promise
                 })()
               },
             })
-            : button(t('关闭三员分立'), {
-              kind: 'small',
-              onclick: (event) => {
-                void busy(buttonTarget(event), async () => {
-                  if (!await confirmDiscardPolicyIfDirty()) return
-                  if (!await confirmAction({ title: t('关闭三员分立模式？'), text: t('关闭后将恢复传统模式，现有三员角色账号保持不变，可重新指定普通管理员'), confirmLabel: t('确定关闭') })) return
-                  await api('PATCH', '/admin/api/organization', { threeAdminMode: false })
-                  toast(t('已关闭三员分立模式'))
-                  clearDirty()
-                  void ctx.refresh()
-                })
-              },
-            })) : null,
+            : null,
         ].filter(Boolean),
         body: [
           h('dl', { class: 'props' },
@@ -1686,7 +1674,9 @@ export async function render(ctx: SecurityContext, rawTab = 'overview'): Promise
             h('dt', {}, t('在职安全审计员')), h('dd', { class: 'num' }, tf('{n} 人', { n: roleCount.auditor })),
             roleCount.admin > 0 ? h('dt', {}, t('在职普通管理员')) : null,
             roleCount.admin > 0 ? h('dd', { class: 'num' }, tf('{n} 人', { n: roleCount.admin })) : null),
-          !threeAdminMode ? callout('info', t('开启前须先在「成员与身份」中确保至少各有 1 位在职系统管理员、安全保密管理员和安全审计员。若当前账号为普通管理员，开启时可选择转换为系统管理员或安全保密管理员。')) : null,
+          threeAdminMode
+            ? callout('info', t('三员分立开启后不可通过控制台单人关闭。如需停用，请由维护人员在服务端离线执行 dsmatrix-server disable-three-admin。'))
+            : callout('info', t('开启前须先在「成员与身份」中确保至少各有 1 位在职系统管理员、安全保密管理员和安全审计员。若当前账号为普通管理员，开启时可选择转换为系统管理员或安全保密管理员。')),
         ].filter(Boolean),
       }),
       panel({

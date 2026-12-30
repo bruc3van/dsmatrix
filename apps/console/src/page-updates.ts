@@ -1043,6 +1043,11 @@ export async function render(ctx: UpdatesPageContext): Promise<void> {
             kind: 'small danger ghost',
             onclick: (event) => {
               void busy(event.currentTarget as HTMLButtonElement, async () => {
+                if (!await confirmAction({
+                  title: t('确认删除托管运行时包？'),
+                  text: tf('将删除版本 {version}（{platform}）的托管运行时包文件。', { version: p.runtimeVersion, platform: p.platform }),
+                  confirmLabel: t('删除'),
+                })) return
                 try {
                   await api('DELETE', '/admin/api/runtime-packs/' + p.sha256)
                   toast(t('已删除托管运行时包'))

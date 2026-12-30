@@ -275,8 +275,8 @@ function quotaFromRow(row: QuotaRow): Quota {
 
 /** The SQL aggregate for one metric over `gateway_requests`, including interrupted or timed-out streams that already consumed tokens. */
 function metricSql(metric: Metric): string {
-  if (metric === 'tokens') return "SUM(CASE WHEN status = 'ok' OR error IN ('stream_interrupted', 'upstream_timeout') THEN input_tokens + cache_read_tokens + output_tokens ELSE 0 END)"
-  if (metric === 'cost') return "SUM(CASE WHEN status = 'ok' OR error IN ('stream_interrupted', 'upstream_timeout') THEN COALESCE(cost_micros, 0) ELSE 0 END)"
+  if (metric === 'tokens') return "SUM(CASE WHEN status = 'ok' OR error IN ('stream_interrupted', 'upstream_timeout', 'client_aborted') THEN input_tokens + cache_read_tokens + output_tokens ELSE 0 END)"
+  if (metric === 'cost') return "SUM(CASE WHEN status = 'ok' OR error IN ('stream_interrupted', 'upstream_timeout', 'client_aborted') THEN COALESCE(cost_micros, 0) ELSE 0 END)"
   return "SUM(CASE WHEN status <> 'refused' THEN 1 ELSE 0 END)"
 }
 
@@ -290,6 +290,7 @@ interface PendingGatewayRecord {
   entry: RequestRecord
   day: string
   daily?: DailyUsageDelta
+  onCommitted?: () => void
   resolve: () => void
   reject: (error: unknown) => void
 }
@@ -313,6 +314,78 @@ export function createMetering(
   let modelsCache: { at: number; list: CatalogModel[]; byId: Map<string, CatalogModel> } | undefined
   let quotasCache: { at: number; list: Quota[] } | undefined
   const upstreamTargetsCache = new Map<string, { at: number; value: { url: string; key?: string } }>()
+  let inFlightLlmTotal = 0
+  const inFlightLlmByUser = new Map<string, number>()
+  const inFlightLlmByDept = new Map<string, number>()
+  let inFlightMcpTotal = 0
+  const inFlightMcpByUser = new Map<string, number>()
+  const inFlightMcpByDept = new Map<string, number>()
+  const inFlightMcpById = new Map<string, number>()
+  const inFlightMcpByIdUser = new Map<string, number>()
+  const inFlightMcpByIdDept = new Map<string, number>()
+
+  function addCount(map: Map<string, number>, key: string, delta: number): void {
+    const next = (map.get(key) ?? 0) + delta
+    if (next <= 0) map.delete(key)
+    else map.set(key, next)
+  }
+
+  function inFlightForQuota(quota: Quota, personId: string, mcpId?: string): number {
+    if (quota.targetType === 'mcp') {
+      const targetId = mcpId ?? quota.targetId
+      if (quota.targetId !== null && targetId !== null) {
+        if (quota.scopeType === 'tenant') return inFlightMcpById.get(targetId) ?? 0
+        if (quota.scopeType === 'department' && quota.scopeId !== null) return inFlightMcpByIdDept.get(targetId + '|' + quota.scopeId) ?? 0
+        return inFlightMcpByIdUser.get(targetId + '|' + personId) ?? 0
+      }
+      if (quota.scopeType === 'tenant') return inFlightMcpTotal
+      if (quota.scopeType === 'department' && quota.scopeId !== null) return inFlightMcpByDept.get(quota.scopeId) ?? 0
+      return inFlightMcpByUser.get(personId) ?? 0
+    }
+    if (quota.metric !== 'requests') return 0
+    if (quota.scopeType === 'tenant') return inFlightLlmTotal
+    if (quota.scopeType === 'department' && quota.scopeId !== null) return inFlightLlmByDept.get(quota.scopeId) ?? 0
+    return inFlightLlmByUser.get(personId) ?? 0
+  }
+
+  function reserveLlmInFlight(person: { id: string; department_id: string | null }, deptAncestors: readonly string[]): () => void {
+    let released = false
+    inFlightLlmTotal += 1
+    addCount(inFlightLlmByUser, person.id, 1)
+    for (const deptId of deptAncestors) addCount(inFlightLlmByDept, deptId, 1)
+    return () => {
+      if (released) return
+      released = true
+      inFlightLlmTotal = Math.max(0, inFlightLlmTotal - 1)
+      addCount(inFlightLlmByUser, person.id, -1)
+      for (const deptId of deptAncestors) addCount(inFlightLlmByDept, deptId, -1)
+    }
+  }
+
+  function reserveMcpInFlight(person: { id: string; department_id: string | null }, mcpId: string, count: number, deptAncestors: readonly string[]): () => void {
+    if (count <= 0) return () => undefined
+    let released = false
+    inFlightMcpTotal += count
+    addCount(inFlightMcpByUser, person.id, count)
+    addCount(inFlightMcpById, mcpId, count)
+    addCount(inFlightMcpByIdUser, mcpId + '|' + person.id, count)
+    for (const deptId of deptAncestors) {
+      addCount(inFlightMcpByDept, deptId, count)
+      addCount(inFlightMcpByIdDept, mcpId + '|' + deptId, count)
+    }
+    return () => {
+      if (released) return
+      released = true
+      inFlightMcpTotal = Math.max(0, inFlightMcpTotal - count)
+      addCount(inFlightMcpByUser, person.id, -count)
+      addCount(inFlightMcpById, mcpId, -count)
+      addCount(inFlightMcpByIdUser, mcpId + '|' + person.id, -count)
+      for (const deptId of deptAncestors) {
+        addCount(inFlightMcpByDept, deptId, -count)
+        addCount(inFlightMcpByIdDept, mcpId + '|' + deptId, -count)
+      }
+    }
+  }
 
   function invalidateCache(): void {
     cacheVersion += 1
@@ -383,10 +456,14 @@ export function createMetering(
         [created, tenantId, name, baseUrl(input.baseUrl), key ?? null, now])
       id = created
     } else {
-      const existing = await db.get('SELECT id FROM upstreams WHERE tenant_id = $1 AND id = $2', [tenantId, id])
+      const existing = await db.get<{ id: string; base_url: string; key_sealed: string | null }>('SELECT id, base_url, key_sealed FROM upstreams WHERE tenant_id = $1 AND id = $2', [tenantId, id])
       if (existing === undefined) throw new HttpError(404, 'upstream_not_found')
+      const nextBaseUrl = input.baseUrl !== undefined ? baseUrl(input.baseUrl) : undefined
+      if (nextBaseUrl !== undefined && nextBaseUrl !== existing.base_url && existing.key_sealed !== null && key === undefined) {
+        throw new HttpError(400, 'upstream_credentials_changed_target', 'Changing upstream baseUrl requires re-entering the API key.')
+      }
       if (name !== undefined) await db.run('UPDATE upstreams SET name = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4', [name, now, tenantId, id])
-      if (input.baseUrl !== undefined) await db.run('UPDATE upstreams SET base_url = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4', [baseUrl(input.baseUrl), now, tenantId, id])
+      if (nextBaseUrl !== undefined) await db.run('UPDATE upstreams SET base_url = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4', [nextBaseUrl, now, tenantId, id])
       if (key !== undefined) await db.run('UPDATE upstreams SET key_sealed = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4', [key, now, tenantId, id])
     }
     invalidateCache()
@@ -613,7 +690,10 @@ export function createMetering(
         const batch = pendingRecords.splice(0, GATEWAY_RECORD_BATCH_LIMIT)
         try {
           await writeRecordBatch(batch)
-          for (const item of batch) item.resolve()
+          for (const item of batch) {
+            item.onCommitted?.()
+            item.resolve()
+          }
         } catch (batchError) {
           if (batch.length === 1) {
             batch[0]?.reject(batchError)
@@ -623,6 +703,7 @@ export function createMetering(
           for (const item of batch) {
             try {
               await writeRecordBatch([item])
+              item.onCommitted?.()
               item.resolve()
             } catch (itemError) {
               item.reject(itemError)
@@ -644,13 +725,13 @@ export function createMetering(
 
   const PENDING_RECORDS_LIMIT = 10_000
 
-  function recordWithDaily(entry: RequestRecord, daily?: DailyUsageDelta): Promise<void> {
+  function recordWithDaily(entry: RequestRecord, daily?: DailyUsageDelta, onCommitted?: () => void): Promise<void> {
     if (pendingRecords.length >= PENDING_RECORDS_LIMIT) {
       return Promise.reject(new Error('metering queue capacity reached (' + String(PENDING_RECORDS_LIMIT) + ')'))
     }
     const day = localDay(entry.startedAt, timeZone)
     return new Promise<void>((resolve, reject) => {
-      pendingRecords.push({ entry, day, daily, resolve, reject })
+      pendingRecords.push({ entry, day, daily, onCommitted, resolve, reject })
       if (!flushingRecords) {
         void runRecordFlush()
       }
@@ -793,7 +874,7 @@ export function createMetering(
 
   // ---------- mcp requests ----------
 
-  async function recordMcpBatch(entries: readonly McpRequestRecord[]): Promise<void> {
+  async function recordMcpBatch(entries: readonly McpRequestRecord[], onCommitted?: () => void): Promise<void> {
     if (entries.length === 0) return
     const BATCH_SIZE = 200
     for (let offset = 0; offset < entries.length; offset += BATCH_SIZE) {
@@ -818,6 +899,7 @@ export function createMetering(
         params,
       )
     }
+    onCommitted?.()
   }
 
   async function recordMcp(entry: McpRequestRecord): Promise<void> {
@@ -1160,25 +1242,39 @@ export function createMetering(
    */
   async function check(person: { id: string; department_id: string | null; account_kind?: 'human' | 'service' }, now = Date.now()) {
     const applicable = await quotasFor(person, { targetType: 'llm' })
-    if (applicable.length === 0) return { kind: 'ok' as const }
-    const measured = await usageForApplicable(applicable, person.id, now)
-    const status = measured.map(item => ({ ...item, spent: item.used >= item.quota.amount }))
+    if (applicable.length === 0) return { kind: 'ok' as const, release: () => undefined }
+    const [measured, deptAncestors] = await Promise.all([
+      usageForApplicable(applicable, person.id, now),
+      ancestors(person.department_id),
+    ])
+    const status = measured.map(item => {
+      const effectiveUsed = item.used + inFlightForQuota(item.quota, person.id)
+      return { ...item, used: effectiveUsed, spent: effectiveUsed >= item.quota.amount }
+    })
     const blocking = status.filter(item => item.spent && item.quota.action === 'block').sort((a, b) => (b.reset ?? Infinity) - (a.reset ?? Infinity))[0]
     if (blocking !== undefined) return { kind: 'blocked' as const, ...blocking }
     const fallback = status.find(item => item.spent && item.quota.action === 'fallback' && item.quota.fallbackModel !== null)
-    if (fallback !== undefined) return { kind: 'fallback' as const, model: fallback.quota.fallbackModel as string, ...fallback }
-    return { kind: 'ok' as const }
+    const release = reserveLlmInFlight(person, deptAncestors)
+    if (fallback !== undefined) return { kind: 'fallback' as const, model: fallback.quota.fallbackModel as string, release, ...fallback }
+    return { kind: 'ok' as const, release }
   }
 
   /** Whether an MCP tool call batch of `count` calls may go ahead. */
   async function checkMcp(person: { id: string; department_id: string | null; account_kind?: 'human' | 'service' }, mcpId: string, now = Date.now(), count = 1) {
     const applicable = await quotasFor(person, { targetType: 'mcp', targetId: mcpId })
-    if (applicable.length === 0) return { kind: 'ok' as const }
-    const measured = await usageForApplicable(applicable, person.id, now)
-    const status = measured.map(item => ({ ...item, spent: item.used + count > item.quota.amount }))
+    if (applicable.length === 0) return { kind: 'ok' as const, release: () => undefined }
+    const [measured, deptAncestors] = await Promise.all([
+      usageForApplicable(applicable, person.id, now),
+      ancestors(person.department_id),
+    ])
+    const status = measured.map(item => {
+      const effectiveUsed = item.used + inFlightForQuota(item.quota, person.id, mcpId)
+      return { ...item, used: effectiveUsed, spent: effectiveUsed + count > item.quota.amount }
+    })
     const blocking = status.filter(item => item.spent && item.quota.action === 'block').sort((a, b) => (b.reset ?? Infinity) - (a.reset ?? Infinity))[0]
     if (blocking !== undefined) return { kind: 'blocked' as const, ...blocking }
-    return { kind: 'ok' as const }
+    const release = reserveMcpInFlight(person, mcpId, count, deptAncestors)
+    return { kind: 'ok' as const, release }
   }
 
   /** Each limit with how much of it is used; per-person limits list the people at 80% or more. */

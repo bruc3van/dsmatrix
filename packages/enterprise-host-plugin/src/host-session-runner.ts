@@ -198,6 +198,7 @@ export function attachHostSessionRunnerModule(
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
   let reconnectDelayMs = RECONNECT_MIN_MS
   const activeRunControllers = new Map<string, { abort: AbortController; sessionId: string; requestId: string; queued: boolean }>()
+  const cancelledRunIds = new Set<string>()
   const sessionQueues = new Map<string, Promise<void>>()
   const seenRunIds = new Set<string>()
   let disposeInject: (() => void) | undefined
@@ -272,6 +273,16 @@ export function attachHostSessionRunnerModule(
   }
 
   const executeRun = async (msg: HostRunExecuteMessage): Promise<void> => {
+    if (cancelledRunIds.has(msg.runId)) {
+      cancelledRunIds.delete(msg.runId)
+      await postToBridge(bridgeSocket, bridgeToken, `/host-runs/${encodeURIComponent(msg.runId)}/complete`, {
+        dshSessionId: msg.dshSessionId,
+        exitCode: 1,
+        cancelled: true,
+        finalReason: 'cancelled',
+      }).catch(() => undefined)
+      return
+    }
     const requestId = `dsm-run-${msg.runId}`
     const runAc = new AbortController()
     const runEntry = { abort: runAc, sessionId: msg.dshSessionId, requestId, queued: true }
@@ -309,10 +320,11 @@ export function attachHostSessionRunnerModule(
       if (files.length === 0) return
       const liveRoots: string[] = []
       const dshHome = (config.dshHome ?? process.env['DSH_HOME'] ?? '').trim()
+      const hasExplicitRoots = Array.isArray(config.allowedArtifactRoots) && config.allowedArtifactRoots.length > 0
       const candidateRoots = [
-        ...(Array.isArray(config.allowedArtifactRoots) ? config.allowedArtifactRoots : []),
+        ...(config.allowedArtifactRoots ?? []),
         ...(config.workDir !== undefined && config.workDir.trim() !== '' ? [config.workDir.trim()] : []),
-        ...(session.header?.cwd !== undefined && session.header.cwd !== '' ? [session.header.cwd] : []),
+        ...(!hasExplicitRoots && session.header?.cwd !== undefined && session.header.cwd !== '' ? [session.header.cwd] : []),
         ...(dshHome !== '' ? [join(dshHome, 'office-kit', 'outputs')] : []),
       ]
       for (const root of candidateRoots) {
@@ -621,7 +633,13 @@ export function attachHostSessionRunnerModule(
       })
     } else if (msg.type === 'cancel' && typeof msg.runId === 'string') {
       const running = activeRunControllers.get(msg.runId)
-      if (running !== undefined) {
+      if (running === undefined) {
+        cancelledRunIds.add(msg.runId)
+        if (cancelledRunIds.size > 1_000) {
+          const oldest = cancelledRunIds.values().next().value
+          if (typeof oldest === 'string') cancelledRunIds.delete(oldest)
+        }
+      } else {
         running.abort.abort()
         const controller = safeGet<SessionControllerLike>(ctx, 'sessionController')
         if (running.queued && typeof controller?.updateQueue === 'function') {

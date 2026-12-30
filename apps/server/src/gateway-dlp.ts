@@ -385,8 +385,14 @@ function collectMultimodalContentSlots(
   }
 }
 
-export function extractLlmSlots(endpoint: string, body: Record<string, unknown>): GatewayDlpTextSlot[] {
+export interface LlmSlotsExtraction {
+  slots: GatewayDlpTextSlot[]
+  depthTruncated: boolean
+}
+
+export function extractLlmSlotsWithMeta(endpoint: string, body: Record<string, unknown>): LlmSlotsExtraction {
   const slots: GatewayDlpTextSlot[] = []
+  let depthTruncated = false
 
   if (endpoint === 'chat/completions') {
     const messages = body['messages']
@@ -438,9 +444,32 @@ export function extractLlmSlots(endpoint: string, body: Record<string, unknown>)
             targetType: 'chat.function_call.arguments',
           })
         }
+        if (typeof rec['name'] === 'string' && rec['name'] !== '') {
+          slots.push({
+            get: () => String(rec['name'] ?? ''),
+            set: (next) => { rec['name'] = next },
+            isHistorical,
+            targetType: 'chat.message.name',
+          })
+        }
       }
     }
-    return slots
+    const extraState = { depthTruncated: false }
+    for (const extraKey of ['tools', 'functions', 'prediction', 'response_format', 'metadata', 'user'] as const) {
+      const val = body[extraKey]
+      if (typeof val === 'string') {
+        slots.push({
+          get: () => String(body[extraKey] ?? ''),
+          set: (next) => { body[extraKey] = next },
+          isHistorical: false,
+          targetType: `chat.${extraKey}`,
+        })
+      } else if (val !== null && typeof val === 'object') {
+        walkJsonStringSlots(val, `chat.${extraKey}`, slots, extraState, false)
+      }
+    }
+    if (extraState.depthTruncated) depthTruncated = true
+    return { slots, depthTruncated }
   }
 
   if (endpoint === 'responses') {
@@ -453,6 +482,7 @@ export function extractLlmSlots(endpoint: string, body: Record<string, unknown>)
       })
     }
     const input = body['input']
+    const extraRespState = { depthTruncated: false }
     if (typeof input === 'string') {
       slots.push({
         get: () => String(body['input'] ?? ''),
@@ -460,9 +490,7 @@ export function extractLlmSlots(endpoint: string, body: Record<string, unknown>)
         isHistorical: false,
         targetType: 'responses.input',
       })
-      return slots
-    }
-    if (Array.isArray(input)) {
+    } else if (Array.isArray(input)) {
       let lastModelIdx = -1
       for (let i = 0; i < input.length; i += 1) {
         const item = input[i]
@@ -528,10 +556,29 @@ export function extractLlmSlots(endpoint: string, body: Record<string, unknown>)
             isHistorical,
             targetType: `responses.${type}.input`,
           })
+        } else if (rec['input'] !== null && typeof rec['input'] === 'object') {
+          walkJsonStringSlots(rec['input'], `responses.${type}.input`, slots, extraRespState, isHistorical)
+        }
+        if (rec['arguments'] !== null && typeof rec['arguments'] === 'object') {
+          walkJsonStringSlots(rec['arguments'], `responses.${type}.arguments`, slots, extraRespState, isHistorical)
         }
       }
     }
-    return slots
+    for (const extraKey of ['tools', 'text', 'metadata', 'user'] as const) {
+      const val = body[extraKey]
+      if (typeof val === 'string') {
+        slots.push({
+          get: () => String(body[extraKey] ?? ''),
+          set: (next) => { body[extraKey] = next },
+          isHistorical: false,
+          targetType: `responses.${extraKey}`,
+        })
+      } else if (val !== null && typeof val === 'object') {
+        walkJsonStringSlots(val, `responses.${extraKey}`, slots, extraRespState, false)
+      }
+    }
+    if (extraRespState.depthTruncated) depthTruncated = true
+    return { slots, depthTruncated }
   }
 
   if (endpoint === 'completions' || endpoint === 'embeddings') {
@@ -559,7 +606,11 @@ export function extractLlmSlots(endpoint: string, body: Record<string, unknown>)
     }
   }
 
-  return slots
+  return { slots, depthTruncated }
+}
+
+export function extractLlmSlots(endpoint: string, body: Record<string, unknown>): GatewayDlpTextSlot[] {
+  return extractLlmSlotsWithMeta(endpoint, body).slots
 }
 
 function walkJsonStringSlots(
@@ -567,6 +618,7 @@ function walkJsonStringSlots(
   targetType: string,
   slots: GatewayDlpTextSlot[],
   state: { depthTruncated: boolean },
+  isHistorical = false,
   depth = 0,
 ): void {
   if (container === null || typeof container !== 'object') return
@@ -582,11 +634,11 @@ function walkJsonStringSlots(
         slots.push({
           get: () => String(container[idx] ?? ''),
           set: (next) => { container[idx] = next },
-          isHistorical: false,
+          isHistorical,
           targetType,
         })
       } else {
-        walkJsonStringSlots(val, targetType, slots, state, depth + 1)
+        walkJsonStringSlots(val, targetType, slots, state, isHistorical, depth + 1)
       }
     }
     return
@@ -597,17 +649,17 @@ function walkJsonStringSlots(
     const val = obj[key]
     if (typeof val === 'string') {
       if ((key === 'blob' || key === 'data') && siblingMime !== undefined) {
-        addAttachmentDataSlot(obj, key, false, `${targetType}.${key}`, slots, { mimeType: siblingMime })
+        addAttachmentDataSlot(obj, key, isHistorical, `${targetType}.${key}`, slots, { mimeType: siblingMime })
         continue
       }
       slots.push({
         get: () => String(obj[key] ?? ''),
         set: (next) => { obj[key] = next },
-        isHistorical: false,
+        isHistorical,
         targetType: `${targetType}.${key}`,
       })
     } else {
-      walkJsonStringSlots(val, `${targetType}.${key}`, slots, state, depth + 1)
+      walkJsonStringSlots(val, `${targetType}.${key}`, slots, state, isHistorical, depth + 1)
     }
   }
 }

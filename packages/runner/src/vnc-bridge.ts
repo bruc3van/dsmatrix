@@ -138,6 +138,7 @@ function verifyUpstreamVncTicket(
   secret: string,
   expectedTenantId: string,
   expectedWorkspaceId: string,
+  usedJtis?: Map<string, number>,
   now = Date.now(),
 ): boolean {
   if (typeof ticketHeader !== 'string' || ticketHeader === '') return false
@@ -145,7 +146,8 @@ function verifyUpstreamVncTicket(
   if (dot <= 0 || dot >= ticketHeader.length - 1) return false
   const encoded = ticketHeader.slice(0, dot)
   const sig = ticketHeader.slice(dot + 1)
-  const expected = createHmac('sha256', secret).update(encoded).digest('base64url')
+  // Domain-separated HMAC prefix prevents ordinary HTTP workspace tickets from upgrading VNC.
+  const expected = createHmac('sha256', secret).update(`vnc:${encoded}`).digest('base64url')
   const a = Buffer.from(sig, 'utf8')
   const b = Buffer.from(expected, 'utf8')
   if (a.byteLength !== b.byteLength || !timingSafeEqual(a, b)) return false
@@ -157,11 +159,30 @@ function verifyUpstreamVncTicket(
   }
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false
   const rec = parsed as Record<string, unknown>
-  return rec['v'] === 1
-    && rec['tenantId'] === expectedTenantId
-    && rec['workspaceId'] === expectedWorkspaceId
-    && typeof rec['exp'] === 'number'
-    && rec['exp'] > now
+  if (
+    rec['v'] !== 1
+    || rec['purpose'] !== 'vnc'
+    || typeof rec['approvalId'] !== 'string' || rec['approvalId'].trim() === ''
+    || typeof rec['jti'] !== 'string' || rec['jti'].trim() === ''
+    || rec['tenantId'] !== expectedTenantId
+    || rec['workspaceId'] !== expectedWorkspaceId
+    || typeof rec['exp'] !== 'number'
+    || rec['exp'] <= now
+  ) {
+    return false
+  }
+  if (usedJtis !== undefined) {
+    for (const [k, expAt] of usedJtis) {
+      if (expAt <= now) usedJtis.delete(k)
+    }
+    if (usedJtis.has(rec['jti'])) return false
+    if (usedJtis.size >= 10_000) {
+      const oldest = usedJtis.keys().next().value
+      if (oldest !== undefined) usedJtis.delete(oldest)
+    }
+    usedJtis.set(rec['jti'], rec['exp'])
+  }
+  return true
 }
 
 function encodeWsBinaryFrame(payload: Buffer): Buffer {
@@ -202,6 +223,7 @@ export interface StartVncBridgeOptions {
   readonly vncPort?: number
   readonly handshakeTimeoutMs?: number
   readonly getVncPassword: () => string | undefined
+  readonly usedJtis?: Map<string, number>
 }
 
 export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions): Promise<VncBridgeHandle> {
@@ -215,6 +237,7 @@ export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions
     res.end('Upgrade Required')
   })
 
+  const usedJtis = options.usedJtis ?? new Map<string, number>()
   server.on('upgrade', (req: IncomingMessage, clientSocket: Duplex, head: Buffer) => {
     const rawTicket = Array.isArray(req.headers[VNC_TICKET_HEADER])
       ? req.headers[VNC_TICKET_HEADER][0]
@@ -224,7 +247,7 @@ export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions
     if (
       wsKey === ''
       || password === undefined
-      || !verifyUpstreamVncTicket(rawTicket, options.ticketSecret, options.expectedTenantId, options.expectedWorkspaceId)
+      || !verifyUpstreamVncTicket(rawTicket, options.ticketSecret, options.expectedTenantId, options.expectedWorkspaceId, usedJtis)
     ) {
       clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
       clientSocket.destroy()

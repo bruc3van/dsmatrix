@@ -9,7 +9,7 @@
 
 import { createPrivateKey, type KeyObject } from 'node:crypto'
 import { CLIENT_VERSION_RE, generateOrganizationKey, validateProfileSpec, validateSafeLogoSvg, type AccountKind, type EnterpriseBranding, type ProfileSpec, type PublicKeyRecord } from '@dsmatrix/protocol'
-import { appendAudit, appendAuditBatch, appendAuditInTransaction, type AuditInput } from './audit.ts'
+import { appendAudit, appendAuditBatch, appendAuditInTransaction, lockAuditChain, type AuditInput } from './audit.ts'
 import { MAX_USER_ATTRIBUTES, normalizeUserAttributes, parseStoredAttributes } from './attributes.ts'
 import { newId, type Sealer } from './crypto.ts'
 import { retryTransaction, type Db, type Param } from './db.ts'
@@ -818,8 +818,28 @@ export function createStore(
     return out
   }
 
+  async function disableThreeAdminMode(): Promise<boolean> {
+    const changed = await retryTransaction(db, async tx => {
+      await lockAuditChain(tx, tenantId)
+      const tenantRow = await tx.get<{ three_admin_mode: number }>('SELECT three_admin_mode FROM tenants WHERE id = $1', [tenantId])
+      if (Number(tenantRow?.three_admin_mode ?? 0) === 0) return false
+      await tx.run('UPDATE tenants SET three_admin_mode = 0 WHERE id = $1', [tenantId])
+      await bumpRevision(tx)
+      await appendAuditInTransaction(tx, tenantId, {
+        actorType: 'system',
+        action: 'organization.three_admin_updated',
+        target: tenantId,
+        detail: { threeAdminMode: false, source: 'cli' },
+      })
+      return true
+    }, { isolation: 'read_committed' })
+    invalidateCache()
+    return changed
+  }
+
   async function recoverAdmin(id: string, targetRole?: 'admin' | 'sysadmin' | 'secadmin'): Promise<Role> {
     const granted = await retryTransaction(db, async tx => {
+      await lockAuditChain(tx, tenantId)
       const tenantRow = await tx.get<{ three_admin_mode: number }>('SELECT three_admin_mode FROM tenants WHERE id = $1', [tenantId])
       const three = Number(tenantRow?.three_admin_mode ?? 0) !== 0
       if (three) {
@@ -853,7 +873,7 @@ export function createStore(
       if (changed !== 1) throw new HttpError(404, 'active_member_not_found', 'Choose an active member of this organisation.')
       await appendAuditInTransaction(tx, tenantId, { actorType: 'system', action: 'user.admin-recovered', target: id, detail: { role: roleToGrant, threeAdminMode: false } })
       return roleToGrant
-    })
+    }, { isolation: 'read_committed' })
     invalidateCache()
     return granted
   }
@@ -1626,24 +1646,27 @@ export function createStore(
 
   async function bind(input: { profileId: string; targetType: Binding['target_type']; targetId: string; priority?: number }, actor?: string): Promise<Binding> {
     const binding = await retryTransaction(db, async tx => {
+      if (actor !== undefined) await lockAuditChain(tx, tenantId)
       const { binding, created } = await addBinding(tx, input.profileId, { type: input.targetType, id: input.targetId }, input.priority ?? 0, actor)
       if (created) await bumpRevision(tx)
       return binding
-    })
+    }, { isolation: 'read_committed' })
     invalidateCache()
     return binding
   }
 
   async function unbind(id: string, actor?: string): Promise<void> {
     await retryTransaction(db, async tx => {
+      if (actor !== undefined) await lockAuditChain(tx, tenantId)
       await deleteBinding(tx, id, actor)
       await bumpRevision(tx)
-    })
+    }, { isolation: 'read_committed' })
     invalidateCache()
   }
 
   async function replaceBindings(selection: BindingSelection, baseIds: string[], actor: string): Promise<void> {
     await retryTransaction(db, async tx => {
+      await lockAuditChain(tx, tenantId)
       const desired = new Map<string, { profileId: string; target: BindingTarget }>()
       let current: Binding[]
       if ('profileId' in selection) {
@@ -1664,7 +1687,7 @@ export function createStore(
       for (const { profileId, target } of desired.values()) await addBinding(tx, profileId, target, 0, actor)
       for (const binding of removed) await deleteBinding(tx, binding.id, actor)
       await bumpRevision(tx)
-    })
+    }, { isolation: 'read_committed' })
     invalidateCache()
   }
 
@@ -1690,7 +1713,7 @@ export function createStore(
   return {
     db, tenantId, invalidateCache, invalidateTenantCache, invalidateTenantCacheIfStale, cacheVersion, audit, auditBatch, bumpRevision, bumpKbRevision, bumpConfigAndKbRevision, ensureTenant, updateTenant, updateTenantName, tenant, signingKey, publicKeys,
     users, usersPaged, usersByIds, user, userByEmail, userAuthRecord, userAuthRecordByEmail, setUserPassword, clearUserPassword, recordPasswordFailure, clearPasswordFailuresIfUnlocked, unlockUser,
-    userByIdentity, userByAttribute, hasIdentity, hasAnyIdentity, attributeKeys, linkIdentity, createUser, updateUser, syncUserAttributes, recoverAdmin,
+    userByIdentity, userByAttribute, hasIdentity, hasAnyIdentity, attributeKeys, linkIdentity, createUser, updateUser, syncUserAttributes, recoverAdmin, disableThreeAdminMode,
     listServiceAccounts, listServiceAccountsByOwner, createServiceAccount, updateServiceAccount, pauseServiceAccountsByOwner,
     departments, createDepartment, findDepartmentByPath, departmentByPath, departmentPath, departmentChain,
     profiles, profile, profileVersions, createProfile, updateProfile, archiveProfile, restoreProfile, bindings, bind, unbind, replaceBindings, profilesFor,

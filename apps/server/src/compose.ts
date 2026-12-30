@@ -284,6 +284,8 @@ export interface ExpectedDeviceInput {
   id: string
   user_id: string
   protocol?: number | null
+  device_kind?: string | null
+  remote_dispatch_enabled?: number | boolean | null
   prefetched?: {
     person?: User
     keyCreatedAt: number | null
@@ -958,6 +960,21 @@ export function createComposer(
     return sha256(configuration.fingerprint + '|' + gatewayPart + (kbPart === '' ? '' : '|' + kbPart) + (skillPart === '' ? '' : '|s:' + skillPart) + deviceModeTag)
   }
 
+  function computeDeviceModeTag(
+    cuaModeSupported: boolean,
+    deviceKind: string | null | undefined,
+    remoteDispatchEnabled: number | boolean | null | undefined,
+    stateCua: DesiredState['cua'],
+  ): string {
+    if (!cuaModeSupported) return ''
+    const isEverydayDesktopRemote = (deviceKind ?? 'desktop') === 'desktop'
+      && (remoteDispatchEnabled === true || Number(remoteDispatchEnabled ?? 0) === 1)
+    if (isEverydayDesktopRemote && stateCua?.disabled !== true && stateCua?.mode !== 'disabled') {
+      return '|d_cua:ar'
+    }
+    return ''
+  }
+
   async function buildState(person: User, deviceId: string | undefined, capabilities: ComposeCapabilities = {}): Promise<{ state: DesiredState; configuration: Content; keyCreatedAt: number | undefined; kbToken: { created_at: number; token_hash?: string } | undefined; skillToken: { created_at: number; token_hash?: string } | undefined; deviceModeTag: string }> {
     const resolvedCaps = normalizeComposeCapabilities(capabilities)
     const configuration = await content(person, resolvedCaps)
@@ -969,11 +986,9 @@ export function createComposer(
         'SELECT device_kind, remote_dispatch_enabled FROM devices WHERE tenant_id = $1 AND id = $2',
         [store.tenantId, deviceId],
       )
-      const isEverydayDesktopRemote = (devMeta?.device_kind ?? 'desktop') === 'desktop'
-        && Number(devMeta?.remote_dispatch_enabled ?? 0) === 1
-      if (isEverydayDesktopRemote && state.cua?.disabled !== true && state.cua?.mode !== 'disabled') {
+      deviceModeTag = computeDeviceModeTag(true, devMeta?.device_kind, devMeta?.remote_dispatch_enabled, state.cua)
+      if (deviceModeTag === '|d_cua:ar') {
         state.cua = { disabled: false, mode: 'approval-required' }
-        deviceModeTag = '|d_cua:ar'
       }
     }
     if (resolvedCaps.skillBlobs && state.skills !== undefined) {
@@ -1436,8 +1451,13 @@ export function createComposer(
         }
         return rows
       }
-      const [keys, kbTokens, skillTokens, peopleRows] = deviceIds.length === 0 && userIds.length === 0
-        ? [[], [], [], []]
+      const missingDeviceMetaIds = [...new Set(
+        devices
+          .filter(d => d.device_kind === undefined || d.remote_dispatch_enabled === undefined)
+          .map(d => d.id),
+      )]
+      const [keys, kbTokens, skillTokens, peopleRows, deviceMetaRows] = deviceIds.length === 0 && userIds.length === 0 && missingDeviceMetaIds.length === 0
+        ? [[], [], [], [], []]
         : await Promise.all([
             deviceIds.length === 0 || gateway === undefined ? Promise.resolve([]) : queryBatched(deviceIds, slice => store.db.all<{ device_id: string; created_at: number; expires_at: number | null }>(
               'SELECT device_id, created_at, expires_at FROM device_keys WHERE tenant_id = $1 AND gateway = $2 AND device_id IN (' +
@@ -1452,7 +1472,12 @@ export function createComposer(
                 slice.map((_, index) => '$' + String(index + 2)).join(', ') + ')',
               [store.tenantId, ...slice])),
             userIds.length === 0 ? Promise.resolve([]) : store.usersByIds(userIds),
+            missingDeviceMetaIds.length === 0 ? Promise.resolve([]) : queryBatched(missingDeviceMetaIds, slice => store.db.all<{ id: string; device_kind: string | null; remote_dispatch_enabled: number | null }>(
+              'SELECT id, device_kind, remote_dispatch_enabled FROM devices WHERE tenant_id = $1 AND id IN (' +
+                slice.map((_, index) => '$' + String(index + 2)).join(', ') + ')',
+              [store.tenantId, ...slice])),
           ])
+      const deviceMetaOf = new Map(deviceMetaRows.map(row => [row.id, row]))
       const now = Date.now()
       const freshByExpiry = <T extends { expires_at?: number | null }>(row: T | undefined, renewBeforeMs: number, allowNullExpiry: boolean): T | undefined => {
         if (row === undefined) return undefined
@@ -1509,6 +1534,13 @@ export function createComposer(
           const skillRowForDevice = pre !== undefined
             ? freshByExpiry(pre.skillToken, SKILL_DEVICE_TOKEN_RENEW_BEFORE_MS, false)
             : skillTokenOf.get(device.id)
+          const devMeta = deviceMetaOf.get(device.id)
+          const deviceModeTag = computeDeviceModeTag(
+            resolveComposeCapabilities(proto).cuaMode === true,
+            device.device_kind ?? devMeta?.device_kind,
+            device.remote_dispatch_enabled ?? devMeta?.remote_dispatch_enabled,
+            resolved.state.cua,
+          )
           out.set(
             device.id,
             deviceFingerprint(
@@ -1516,6 +1548,7 @@ export function createComposer(
               keyRowForDevice,
               proto >= 9 ? kbRowForDevice : undefined,
               skillRowForDevice,
+              deviceModeTag,
             ),
           )
         }

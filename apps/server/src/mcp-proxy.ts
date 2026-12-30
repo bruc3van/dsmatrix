@@ -1242,10 +1242,10 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
     }
   }
 
-  const recordedBatch = async (entries: readonly McpRequestRecord[]): Promise<boolean> => {
+  const recordedBatch = async (entries: readonly McpRequestRecord[], onCommitted?: () => void): Promise<boolean> => {
     if (entries.length === 0) return true
     try {
-      await metering.recordMcpBatch(entries)
+      await metering.recordMcpBatch(entries, onCommitted)
       unrecorded = 0
       return true
     } catch (error) {
@@ -1495,6 +1495,7 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
       return true
     }
     class BufferBudgetExceededError extends Error {}
+    let releaseMcpQuota: (() => void) | undefined
     try {
       let text: string | undefined
       try {
@@ -1538,7 +1539,7 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
           userId: person.id, deviceId, ...(runId !== undefined ? { runId } : {}), departmentId: person.department_id, startedAt,
           mcpId, method: 'tools/call', toolName: call.toolName || null, client,
           status, httpStatus, error, durationMs,
-        })))
+        })), () => { releaseMcpQuota?.() })
       }
 
       let rewroteByDlp = false
@@ -1662,6 +1663,7 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
           sendToolQuotaRefusal(ctx.res, parsed, message, retry)
           return
         }
+        releaseMcpQuota = verdict.release
       }
 
       const needsDept = item.identityHeaders.some(rule => NEEDS_DEPARTMENT_PATH_RE.test(rule.value))
@@ -1778,6 +1780,7 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
       streamed.sendResponse?.()
       if (!ctx.res.writableEnded) ctx.res.end()
     } finally {
+      releaseMcpQuota?.()
       releaseBytes()
       budget.totalInFlight = Math.max(0, budget.totalInFlight - 1)
       const left = (inFlight.get(person.id) ?? 1) - 1

@@ -44,7 +44,7 @@ export { remapLegacyManagedHomePath }
 import { rebaseDesiredStateServerOrigin } from './server-origin-rebase.ts'
 import { ensureSkillBundlesInDir } from './skill-cache.ts'
 import { startUserControlBridge, type UserControlBridgeHandle } from './user-control-bridge.ts'
-import { bootstrapManagedWorkspaceSession, readUserSealedState, UserSessionClient } from './user-session.ts'
+import { bootstrapManagedWorkspaceSession, readUserSealedState, UserSessionClient, writeUserSealedState } from './user-session.ts'
 import { startAuthenticatedVncBridge, type VncBridgeHandle } from './vnc-bridge.ts'
 
 export interface RunWebHostOptions {
@@ -131,6 +131,7 @@ export async function resolveWebHostSession(params: {
   webManaged: boolean
   userStateFile: string
   masterKey: Buffer
+  legacyMasterKey?: Buffer
   workspaceId?: string
   bootstrapToken?: string
   serverUrl?: string
@@ -176,7 +177,16 @@ export async function resolveWebHostSession(params: {
     }
   }
   if (existsSync(params.userStateFile)) {
-    const saved = readUserSealedState(params.userStateFile, params.masterKey)
+    let saved
+    try {
+      saved = readUserSealedState(params.userStateFile, params.masterKey)
+    } catch (primaryErr) {
+      if (params.legacyMasterKey === undefined || params.legacyMasterKey.equals(params.masterKey)) {
+        throw primaryErr
+      }
+      saved = readUserSealedState(params.userStateFile, params.legacyMasterKey)
+      writeUserSealedState(params.userStateFile, saved, params.masterKey)
+    }
     return new UserSessionClient({
       state: saved,
       stateFile: params.userStateFile,
@@ -572,7 +582,7 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
   const virtualDesktop = options.virtualDesktop === true || process.env['DSMATRIX_VIRTUAL_DESKTOP'] === '1'
   const vncPort = options.vncPort ?? (Number(process.env['DSMATRIX_VNC_PORT'] ?? '6080') || 6080)
   const displayName = process.env['DISPLAY']?.trim() || ':99'
-  const cuaDriverCommand = options.cuaDriverCommand ?? process.env['DSMATRIX_CUA_DRIVER_CMD']?.trim() ?? '/usr/local/bin/cua-driver'
+  const cuaDriverCommand = options.cuaDriverCommand ?? '/usr/local/bin/cua-driver'
   const cuaDriverMcpEntry = options.cuaDriverMcpEntry ?? process.env['DSMATRIX_CUA_DRIVER_MCP_ENTRY']?.trim()
 
   // Start virtual display (Xvfb + fluxbox) before launching dsh in virtual desktop containers.
@@ -597,7 +607,13 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
       if (existsSync(x11Lock)) {
         try { unlinkSync(x11Lock) } catch (_unlinkLockErr) { /* stale lock file may not exist */ }
       }
+      const desktopEnv: Record<string, string> = {}
+      for (const envKey of ['PATH', 'HOME', 'DISPLAY', 'LANG', 'LC_ALL', 'TZ', 'TMPDIR', 'XDG_RUNTIME_DIR']) {
+        const val = process.env[envKey]
+        if (val !== undefined && val !== '') desktopEnv[envKey] = val
+      }
       xvfbChild = spawn('Xvfb', [displayName, '-screen', '0', '1280x800x24', '-nolisten', 'tcp'], {
+        env: desktopEnv,
         stdio: 'ignore',
       })
       xvfbChild.on('error', () => { xvfbChild = undefined })
@@ -607,8 +623,13 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
         await new Promise((r) => setTimeout(r, 100))
       }
     }
+    const fluxboxEnv: Record<string, string> = {}
+    for (const envKey of ['PATH', 'LANG', 'LC_ALL', 'TZ', 'TMPDIR', 'XDG_RUNTIME_DIR']) {
+      const val = process.env[envKey]
+      if (val !== undefined && val !== '') fluxboxEnv[envKey] = val
+    }
     fluxboxChild = spawn('fluxbox', [], {
-      env: { ...process.env, HOME: hostDirs.childHome, DISPLAY: displayName },
+      env: { ...fluxboxEnv, HOME: hostDirs.childHome, DISPLAY: displayName },
       stdio: 'ignore',
     })
     fluxboxChild.on('error', () => { fluxboxChild = undefined })
@@ -618,6 +639,7 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
   let vncBridge: VncBridgeHandle | undefined
   let vncPasswordFile: string | undefined
   let vncPassword: string | undefined
+  const vncUsedJtis = new Map<string, number>()
   const vncLeases = new Set<symbol>()
   const bridgeVncLeases: symbol[] = []
   let vncLastActivityAt = 0
@@ -684,6 +706,11 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
     try {
       writeFileSync(vncPasswordFile, `${vncPassword}\n`, { mode: 0o600 })
       chmodSync(vncPasswordFile, 0o600)
+      const vncEnv: Record<string, string> = {}
+      for (const envKey of ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TZ', 'TMPDIR', 'XDG_RUNTIME_DIR']) {
+        const val = process.env[envKey]
+        if (val !== undefined && val !== '') vncEnv[envKey] = val
+      }
       vncChild = spawn('x11vnc', [
         '-display', displayName,
         '-localhost',
@@ -692,6 +719,7 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
         '-forever',
         '-rfbport', '5900',
       ], {
+        env: { ...vncEnv, DISPLAY: displayName },
         stdio: 'ignore',
       })
       vncChild.on('error', () => { vncChild = undefined })
@@ -709,6 +737,7 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
         vncHost: '127.0.0.1',
         vncPort: 5900,
         getVncPassword: () => vncPassword,
+        usedJtis: vncUsedJtis,
       })
       vncLeases.add(lease)
       clearVncWatchdog()
