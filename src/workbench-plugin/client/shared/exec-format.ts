@@ -126,13 +126,40 @@ const RUN_EVENT_TYPE_KEYS: Readonly<Record<string, string>> = {
   running: 'wb.exec.event.running',
   tool_call: 'wb.exec.event.tool_call',
   tool_result: 'wb.exec.event.tool_result',
+  tool_ptc_dispatch_start: 'wb.exec.event.tool_call',
+  tool_ptc_dispatch: 'wb.exec.event.tool_result',
+  assistant_message: 'wb.exec.event.assistant_message',
+  step_start: 'wb.exec.event.step_start',
+  step_end: 'wb.exec.event.step_end',
+  turn_start: 'wb.exec.event.turn_start',
+  turn_end: 'wb.exec.event.turn_end',
+  job_registered: 'wb.exec.event.job_registered',
+  job_settled: 'wb.exec.event.job_settled',
+  deliverables_presented: 'wb.exec.event.deliverables_presented',
   approval_requested: 'wb.exec.event.approval_requested',
   approval_resolved: 'wb.exec.event.approval_resolved',
+  approval_asked: 'wb.exec.event.approval_requested',
+  approval_decided: 'wb.exec.event.approval_resolved',
   takeover_requested: 'wb.exec.event.takeover_requested',
   takeover_resumed: 'wb.exec.event.takeover_resumed',
   escalation_requested: 'wb.exec.event.escalation_requested',
   handed_off: 'wb.exec.event.handed_off',
   artifact_uploaded: 'wb.exec.event.artifact_uploaded',
+  artifact_blocked_outside_fence: 'wb.exec.event.artifact_blocked',
+  artifact_upload_failed: 'wb.exec.event.artifact_upload_failed',
+  schedule_change: 'wb.exec.event.schedule_change',
+  todo_write: 'wb.exec.event.todo_write',
+  compaction_summary: 'wb.exec.event.compaction_summary',
+  llm_retry: 'wb.exec.event.llm_retry',
+  llm_retry_started: 'wb.exec.event.llm_retry',
+  command_run: 'wb.exec.event.command_run',
+  command_done: 'wb.exec.event.command_done',
+  session_created: 'wb.exec.event.session_created',
+  agent_error: 'wb.exec.event.agent_error',
+  tool_denied: 'wb.exec.event.tool_denied',
+  security_blocked: 'wb.exec.event.security_blocked',
+  archive_skipped: 'wb.exec.event.archive_skipped',
+  telemetry_event_dropped: 'wb.exec.event.telemetry_dropped',
   succeeded: 'wb.exec.event.succeeded',
   completed: 'wb.exec.event.succeeded',
   failed: 'wb.exec.event.failed',
@@ -141,7 +168,11 @@ const RUN_EVENT_TYPE_KEYS: Readonly<Record<string, string>> = {
 }
 
 export function formatRunEventType(eventType: string, t: TranslateFn): string {
-  const normalized = eventType.trim().toLowerCase().replace(/^run[.:]/u, '')
+  const normalized = eventType
+    .trim()
+    .toLowerCase()
+    .replace(/^run[.:]/u, '')
+    .replace(/[/.-]+/gu, '_')
   const key = RUN_EVENT_TYPE_KEYS[normalized]
   if (key !== undefined) {
     const translated = t(key)

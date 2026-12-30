@@ -862,7 +862,8 @@ try {
   assert.ok(remoteKb && typeof remoteKb.abortUpload === 'function')
   await assert.rejects(() => remoteKb.reviewSubmission('x', 'approve'), /expected 3 business argument/)
   await assert.rejects(() => remoteKb.searchFiles('readme'), /expected 3 business argument/)
-  await assert.rejects(() => remoteKb.moveDocument(space.id, 'doc-x', 'a.md'), /expected 4 business argument/)
+  await assert.rejects(() => remoteKb.deleteDocument(space.id, 'doc-x'), /expected 3 business argument/)
+  await assert.rejects(() => remoteKb.moveDocument(space.id, 'doc-x', 'a.md'), /expected 5 business argument/)
   await assert.rejects(() => remoteKb.renameFolder(space.id, 'a', 'b'), /expected 4 business argument/)
   const gwTree = await remoteKb.listSpaceTree(space.id)
   assert.ok(gwTree.ok && Array.isArray(gwTree.value.documents) && Array.isArray(gwTree.value.folders), 'remoteKb.listSpaceTree must return documents and folders via real Gateway')
@@ -870,6 +871,33 @@ try {
   assert.ok(filteredSearch.ok && filteredSearch.value.length >= 1, 'searchFiles filters matching spaceId')
   const emptySpaceSearch = await remoteKb.searchFiles('readme', 50, 'no-such-space')
   assert.ok(emptySpaceSearch.ok && emptySpaceSearch.value.length === 0, 'searchFiles excludes non-matching spaces')
+
+  // Review Issue 02: deleteDocument via real Typert Gateway forwards expectedVersion/expectedRevision and surfaces kb_version_conflict
+  {
+    const delDocV1 = (await adminCall('POST', `/admin/api/kb/spaces/${space.id}/documents`, Buffer.from('v1 body'), {
+      'x-kb-rel-path': 'conflict-delete.md',
+      'content-type': 'text/markdown',
+    })).body
+    assert.equal(delDocV1.currentVersion, 1)
+    const delDocV2 = (await adminCall('POST', `/admin/api/kb/spaces/${space.id}/documents`, Buffer.from('v2 body'), {
+      'x-kb-rel-path': 'conflict-delete.md',
+      'content-type': 'text/markdown',
+    })).body
+    assert.equal(delDocV2.currentVersion, 2)
+
+    const staleDelRes = await remoteKb.deleteDocument(space.id, delDocV1.id, { expectedVersion: 1, expectedRevision: delDocV1.docRevision })
+    assert.equal(staleDelRes.ok, false, 'Issue 02: stale expectedVersion delete via Gateway must fail')
+    assert.match(String(staleDelRes.error?.message ?? ''), /kb_version_conflict/)
+
+    const stillExists = await adminCall('GET', `/admin/api/kb/documents/${delDocV1.id}`)
+    assert.equal(stillExists.status, 200)
+    assert.equal(stillExists.body.currentVersion, 2)
+    assert.equal(stillExists.body.deletedAt, null)
+
+    const freshDelRes = await remoteKb.deleteDocument(space.id, delDocV1.id, { expectedVersion: 2, expectedRevision: delDocV2.docRevision })
+    assert.equal(freshDelRes.ok, true, 'Issue 02: matching expectedVersion/expectedRevision delete via Gateway must succeed')
+    console.log('✓ Review Issue 02: Gateway deleteDocument concurrency guard verified')
+  }
 
   // Verify fused server FTS search + dsmatrix_kb_search / dsmatrix_kb_read across unsubscribed optional space
   const optSpace = (await adminCall('POST', '/admin/api/kb/spaces', { name: 'Optional OnDemand', slug: 'opt-ondemand', syncPolicy: 'optional' })).body
@@ -2828,6 +2856,63 @@ app.whenReady().then(() => {
       dirtyEngine?.dispose()
       dirtyServer.closeAllConnections?.()
       await new Promise(resolveFn => dirtyServer.close(resolveFn))
+    }
+  }
+
+  // Review Issues 24 & 25: multi-instance attachment lock exclusivity and temporary local missing preservation
+  {
+    const { rename: fsRename } = await import('node:fs/promises')
+    const attachDir = join(work, 'kb-attach-concurrency')
+    mkdirSync(join(attachDir, 'alpha-space'), { recursive: true })
+    writeFileSync(join(attachDir, 'alpha-space', 'doc.md'), '# hello')
+    const storeA = new KnowledgeAttachmentsStore(attachDir)
+    const storeB = new KnowledgeAttachmentsStore(attachDir)
+    try {
+      const refAlpha = { spaceId: 'kbs_alpha', slug: 'alpha-space', relPath: 'doc.md', kind: 'file' }
+      await Promise.all([
+        storeA.setForScope('session', 's1', [refAlpha]),
+        storeB.setForScope('session', 's2', [refAlpha]),
+      ])
+      await storeA.setForScope('session', 's3', [refAlpha])
+      const persisted = JSON.parse(readFileSync(join(attachDir, '.attachments.json'), 'utf8'))
+      assert.deepEqual(Object.keys(persisted.bySession).sort(), ['s1', 's2', 's3'], 'Issue 24: concurrent + interleaved multi-instance writes must preserve all 3 sessions')
+      assert.equal(storeA.getForScope('s2').session.length, 1)
+      assert.equal(storeB.getForScope('s3').session.length, 1)
+
+      // Issue 25: temporarily moving local directory away must NOT permanently prune attachments while space remains authorized
+      const movedAway = join(work, 'kb-attach-moved-away')
+      await fsRename(join(attachDir, 'alpha-space'), movedAway)
+      await storeA.pruneRemovedSpaces(new Set(['kbs_alpha']))
+      assert.equal(storeA.getForScope('s1').session.length, 0, 'Issue 25: missing local copy is hidden on read')
+      const persistedWhileMissing = JSON.parse(readFileSync(join(attachDir, '.attachments.json'), 'utf8'))
+      assert.equal(persistedWhileMissing.bySession.s1?.length, 1, 'Issue 25: authorized attachment stays persisted while local copy is temporarily absent')
+
+      await fsRename(movedAway, join(attachDir, 'alpha-space'))
+      assert.equal(storeA.getForScope('s1').session.length, 1, 'Issue 25: restoring local directory automatically restores visible attachment')
+
+      // Authoritative revocation DOES permanently remove attachment
+      await storeA.pruneRemovedSpaces(new Set())
+      const persistedAfterRevoke = JSON.parse(readFileSync(join(attachDir, '.attachments.json'), 'utf8'))
+      assert.equal(Object.keys(persistedAfterRevoke.bySession).length, 0, 'Issue 25: revoking space permanently prunes attachment')
+
+      // Blind #20: corrupt .attachments.json must throw on mutate instead of silently overwriting with empty doc
+      writeFileSync(join(attachDir, '.attachments.json'), '{broken-json', 'utf8')
+      await assert.rejects(
+        () => storeA.setForScope('session', 's_corrupt_test', [refAlpha]),
+        'Blind #20: mutate() must refuse to overwrite corrupt .attachments.json',
+      )
+      assert.equal(readFileSync(join(attachDir, '.attachments.json'), 'utf8'), '{broken-json', 'Blind #20: corrupt .attachments.json content must remain intact on failed mutate')
+
+      // Blind #10: dead-PID stale .attachments.json.lock is reclaimed safely
+      writeFileSync(join(attachDir, '.attachments.json'), JSON.stringify({ version: 1, byWorkspace: {}, bySession: {} }), 'utf8')
+      writeFileSync(join(attachDir, '.attachments.json.lock'), JSON.stringify({ pid: 99999999, token: 'dead', acquiredAt: Date.now() }), 'utf8')
+      await storeA.setForScope('session', 's_reclaim', [refAlpha])
+      assert.equal(storeA.getForScope('s_reclaim').session.length, 1, 'Blind #10: dead-PID lock must be reclaimed and write must succeed')
+
+      console.log('✓ Review Issues 24 & 25 & blind-review regressions (#10, #20) verified')
+    } finally {
+      await storeA.close()
+      await storeB.close()
     }
   }
 } finally {

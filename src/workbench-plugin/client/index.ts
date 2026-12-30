@@ -471,6 +471,15 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
     user_not_found: 'wb.kb.err.userNotFound',
     read_only: 'wb.kb.err.readOnly',
     kb_run_read_only: 'wb.kb.err.runReadOnly',
+    kb_version_conflict: 'wb.kb.err.versionConflict',
+  }
+
+  const extractRemoteErrorCode = (error: { message?: string; code?: string } | undefined): string | undefined => {
+    const code = error?.code?.trim() ?? ''
+    if (code !== '' && code in knownKbErrorMap) return code
+    const msg = error?.message?.trim() ?? ''
+    if (msg !== '' && msg in knownKbErrorMap) return msg
+    return code !== '' ? code : undefined
   }
 
   const formatRemoteError = (error: { message?: string; code?: string } | undefined): string => {
@@ -547,13 +556,13 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
       if (liveKnowledgeActions?.uploadFile === undefined) return { ok: false, error: 'Knowledge service unavailable' }
       try { return await liveKnowledgeActions.uploadFile(spaceId, relPath, file) } catch (error) { return { ok: false, error: knowledgeError(error) } }
     },
-    async deleteDocument(spaceId, docId) {
+    async deleteDocument(spaceId, docId, expected) {
       if (liveKnowledgeActions?.deleteDocument === undefined) return { ok: false, error: 'Knowledge service unavailable' }
-      try { return await liveKnowledgeActions.deleteDocument(spaceId, docId) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+      try { return await liveKnowledgeActions.deleteDocument(spaceId, docId, expected) } catch (error) { return { ok: false, error: knowledgeError(error) } }
     },
-    async moveDocument(spaceId, docId, nextRelPath, targetSpaceId) {
+    async moveDocument(spaceId, docId, nextRelPath, targetSpaceId, expected) {
       if (liveKnowledgeActions?.moveDocument === undefined) return { ok: false, error: 'Knowledge service unavailable' }
-      try { return await liveKnowledgeActions.moveDocument(spaceId, docId, nextRelPath, targetSpaceId) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+      try { return await liveKnowledgeActions.moveDocument(spaceId, docId, nextRelPath, targetSpaceId, expected) } catch (error) { return { ok: false, error: knowledgeError(error) } }
     },
     async createFolder(spaceId, path) {
       if (liveKnowledgeActions?.createFolder === undefined) return { ok: false, error: 'Knowledge service unavailable' }
@@ -698,16 +707,16 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
           return { ok: false, error: knowledgeError(error) }
         }
       },
-      async deleteDocument(spaceId, docId) {
+      async deleteDocument(spaceId, docId, expected) {
         if (typeof remoteKnowledge.deleteDocument !== 'function') return { ok: false, error: 'Unsupported' }
-        const res = await remoteKnowledge.deleteDocument(spaceId, docId)
-        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+        const res = await remoteKnowledge.deleteDocument(spaceId, docId, expected)
+        if (!res.ok) return { ok: false, error: formatRemoteError(res.error), errorCode: extractRemoteErrorCode(res.error) }
         return { ok: true }
       },
-      async moveDocument(spaceId, docId, nextRelPath, targetSpaceId) {
+      async moveDocument(spaceId, docId, nextRelPath, targetSpaceId, expected) {
         if (typeof remoteKnowledge.moveDocument !== 'function') return { ok: false, error: 'Unsupported' }
-        const res = await remoteKnowledge.moveDocument(spaceId, docId, nextRelPath, targetSpaceId)
-        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
+        const res = await remoteKnowledge.moveDocument(spaceId, docId, nextRelPath, targetSpaceId, expected)
+        if (!res.ok) return { ok: false, error: formatRemoteError(res.error), errorCode: extractRemoteErrorCode(res.error) }
         return { ok: true }
       },
       async createFolder(spaceId, path) {

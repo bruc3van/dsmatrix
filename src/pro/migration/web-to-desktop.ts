@@ -7,9 +7,15 @@ export type WebToDesktopMigrationMode = 'personal-isolated' | 'enterprise'
 
 export interface WebToDesktopMigrationResult {
   readonly migrated: boolean
-  readonly reason: 'migrated' | 'no-web-profile' | 'already-migrated'
+  readonly reason:
+    | 'migrated'
+    | 'no-web-profile'
+    | 'already-migrated'
+    | 'invalid-desktop-package-json'
+    | 'invalid-web-package-json'
   readonly copiedEntries: readonly string[]
   readonly mergedDependencies: readonly string[]
+  readonly error?: string
 }
 
 export const DEFAULT_DESKTOP_CORE_BUNDLES = [
@@ -50,21 +56,28 @@ interface ProfilePackageJson {
   [key: string]: unknown
 }
 
+type JsonObjectReadState =
+  | { readonly status: 'missing' }
+  | { readonly status: 'ok'; readonly value: ProfilePackageJson }
+  | { readonly status: 'invalid'; readonly error: string }
+
 function writeAtomicJson(filePath: string, data: unknown): void {
   mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 })
   writeAtomicFile(filePath, `${JSON.stringify(data, null, 2)}\n`)
 }
 
-function readJsonObject(filePath: string): ProfilePackageJson | undefined {
-  if (!existsSync(filePath)) return undefined
+function readJsonObjectState(filePath: string): JsonObjectReadState {
+  if (!existsSync(filePath)) return { status: 'missing' }
+  let parsed: unknown
   try {
-    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as unknown
-    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as ProfilePackageJson)
-      : undefined
-  } catch {
-    return undefined
+    parsed = JSON.parse(readFileSync(filePath, 'utf8'))
+  } catch (parseErr) {
+    return { status: 'invalid', error: parseErr instanceof Error ? parseErr.message : String(parseErr) }
   }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { status: 'invalid', error: 'package.json root must be a JSON object' }
+  }
+  return { status: 'ok', value: parsed as ProfilePackageJson }
 }
 
 function isEmptyPatchContent(source: string): boolean {
@@ -79,7 +92,8 @@ function isEmptyPatchContent(source: string): boolean {
 function isEmptyPatchTemplate(filePath: string): boolean {
   try {
     return isEmptyPatchContent(readFileSync(filePath, 'utf8'))
-  } catch {
+  } catch (_readPatchErr) {
+    // Unreadable patch template is treated as non-empty so existing user files are preserved.
     return false
   }
 }
@@ -87,7 +101,8 @@ function isEmptyPatchTemplate(filePath: string): boolean {
 function isValidPatchList(source: string): boolean {
   try {
     return Array.isArray(parsePatch(source))
-  } catch {
+  } catch (_invalidPatchErr) {
+    // Invalid legacy YAML patch is skipped safely.
     return false
   }
 }
@@ -105,6 +120,29 @@ export function migrateWebProfileToDesktop(options: {
   }
   if (existsSync(markerPath)) {
     return { migrated: false, reason: 'already-migrated', copiedEntries: [], mergedDependencies: [] }
+  }
+
+  // Validate both package.json manifests BEFORE mutating or copying any files or writing the marker.
+  const desktopPkgPath = join(desktopDir, 'package.json')
+  const desktopPkgState = readJsonObjectState(desktopPkgPath)
+  if (desktopPkgState.status === 'invalid') {
+    return {
+      migrated: false,
+      reason: 'invalid-desktop-package-json',
+      copiedEntries: [],
+      mergedDependencies: [],
+      error: desktopPkgState.error,
+    }
+  }
+  const webPkgState = readJsonObjectState(join(webDir, 'package.json'))
+  if (webPkgState.status === 'invalid') {
+    return {
+      migrated: false,
+      reason: 'invalid-web-package-json',
+      copiedEntries: [],
+      mergedDependencies: [],
+      error: webPkgState.error,
+    }
   }
 
   mkdirSync(desktopDir, { recursive: true, mode: 0o700 })
@@ -132,27 +170,49 @@ export function migrateWebProfileToDesktop(options: {
     copiedEntries.push(entry.name)
   }
 
-  const webPkg = readJsonObject(join(webDir, 'package.json'))
-  const desktopPkgPath = join(desktopDir, 'package.json')
-  const desktopPkg: ProfilePackageJson = readJsonObject(desktopPkgPath) ?? {
-    name: 'dsmatrix-profile',
-    private: true,
-    version: '0.0.0',
-    dsh: { profile: { bundles: [...DEFAULT_DESKTOP_CORE_BUNDLES] } },
-  }
+  const webPkg = webPkgState.status === 'ok' ? webPkgState.value : undefined
+  const desktopPkg: ProfilePackageJson = desktopPkgState.status === 'ok'
+    ? desktopPkgState.value
+    : {
+        name: 'dsmatrix-profile',
+        private: true,
+        version: '0.0.0',
+        dsh: { profile: { bundles: [...DEFAULT_DESKTOP_CORE_BUNDLES] } },
+      }
 
   const mergedDependencies: string[] = []
-  if (webPkg?.dependencies) {
-    const nextDeps: Record<string, string> = { ...(desktopPkg.dependencies ?? {}) }
+  const existingDesktopDeps = desktopPkg.dependencies !== null && typeof desktopPkg.dependencies === 'object' && !Array.isArray(desktopPkg.dependencies)
+    ? desktopPkg.dependencies
+    : {}
+  const existingDesktopOptDeps = desktopPkg.optionalDependencies !== null && typeof desktopPkg.optionalDependencies === 'object' && !Array.isArray(desktopPkg.optionalDependencies)
+    ? desktopPkg.optionalDependencies
+    : {}
+  const nextDeps: Record<string, string> = { ...existingDesktopDeps }
+  const nextOptDeps: Record<string, string> = { ...existingDesktopOptDeps }
+
+  if (webPkg?.dependencies !== undefined && webPkg.dependencies !== null && typeof webPkg.dependencies === 'object' && !Array.isArray(webPkg.dependencies)) {
     for (const [pkgName, spec] of Object.entries(webPkg.dependencies)) {
       if (pkgName.startsWith('@deepseek-ai/')) continue
-      if (typeof spec === 'string' && !Object.hasOwn(nextDeps, pkgName)) {
+      if (typeof spec === 'string' && !Object.hasOwn(nextDeps, pkgName) && !Object.hasOwn(nextOptDeps, pkgName)) {
         nextDeps[pkgName] = spec
         mergedDependencies.push(pkgName)
       }
     }
     if (Object.keys(nextDeps).length > 0) {
       desktopPkg.dependencies = nextDeps
+    }
+  }
+
+  if (webPkg?.optionalDependencies !== undefined && webPkg.optionalDependencies !== null && typeof webPkg.optionalDependencies === 'object' && !Array.isArray(webPkg.optionalDependencies)) {
+    for (const [pkgName, spec] of Object.entries(webPkg.optionalDependencies)) {
+      if (pkgName.startsWith('@deepseek-ai/')) continue
+      if (typeof spec === 'string' && !Object.hasOwn(nextDeps, pkgName) && !Object.hasOwn(nextOptDeps, pkgName)) {
+        nextOptDeps[pkgName] = spec
+        mergedDependencies.push(pkgName)
+      }
+    }
+    if (Object.keys(nextOptDeps).length > 0) {
+      desktopPkg.optionalDependencies = nextOptDeps
     }
   }
 

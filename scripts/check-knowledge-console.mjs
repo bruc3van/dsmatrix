@@ -9,12 +9,78 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
 import { captureConsoleFailureArtifacts, launchConsoleWindow } from './lib/console-e2e-harness.mjs'
+
+export const KNOWLEDGE_CONSOLE_SECTIONS = [
+  'core-preview',
+  'folder-tree',
+  'permissions-settings',
+  'governance-audit',
+  'scoped-manager',
+  'project-space',
+  'move-dialog',
+  'auditor-readonly',
+]
+
+const SECTION_DEPENDENCIES = {
+  'core-preview': [],
+  'folder-tree': ['core-preview'],
+  'permissions-settings': ['core-preview'],
+  'governance-audit': ['core-preview'],
+  'scoped-manager': ['core-preview', 'permissions-settings'],
+  'project-space': ['core-preview', 'permissions-settings'],
+  'move-dialog': ['core-preview', 'folder-tree', 'project-space'],
+  'auditor-readonly': ['core-preview', 'permissions-settings', 'scoped-manager'],
+}
+
+export function parseKnowledgeConsoleArgs(argv = process.argv.slice(2)) {
+  const requested = []
+  let listSections = false
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]
+    if (arg === '--list-sections') {
+      listSections = true
+    } else if (arg === '--section') {
+      const value = argv[++i] ?? ''
+      requested.push(...value.split(',').map((s) => s.trim()).filter(Boolean))
+    } else if (arg.startsWith('--section=')) {
+      requested.push(...arg.slice('--section='.length).split(',').map((s) => s.trim()).filter(Boolean))
+    } else {
+      throw new Error(`check-knowledge-console: unknown argument ${JSON.stringify(arg)}`)
+    }
+  }
+  const allowed = new Set(KNOWLEDGE_CONSOLE_SECTIONS)
+  for (const name of requested) {
+    if (!allowed.has(name)) {
+      throw new Error(
+        `check-knowledge-console: unknown section ${JSON.stringify(name)} (expected one of: ${KNOWLEDGE_CONSOLE_SECTIONS.join(', ')})`,
+      )
+    }
+  }
+  if (requested.length === 0) {
+    return { listSections, sections: new Set(KNOWLEDGE_CONSOLE_SECTIONS) }
+  }
+  const expanded = new Set()
+  const addWithDeps = (name) => {
+    if (expanded.has(name)) return
+    for (const dep of SECTION_DEPENDENCIES[name] ?? []) addWithDeps(dep)
+    expanded.add(name)
+  }
+  for (const name of requested) addWithDeps(name)
+  return { listSections, sections: expanded }
+}
+
+async function main() {
+  const { listSections, sections } = parseKnowledgeConsoleArgs(process.argv.slice(2))
+  if (listSections) {
+    console.log(KNOWLEDGE_CONSOLE_SECTIONS.join('\n'))
+    return
+  }
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const work = mkdtempSync(join(tmpdir(), 'dsmatrix-kb-console-e2e-'))
@@ -24,6 +90,8 @@ let browser
 let page
 let pageErrors = []
 let consoleErrors = []
+let profRes = null
+let projId = ''
 
 try {
   const cfg = loadConfig({
@@ -141,6 +209,7 @@ try {
   assert.equal(xssTriggered, false, 'HTML preview must not execute script')
   await closeDlg()
 
+  if (sections.has('folder-tree')) {
   // Verify nested folder tree creation, breadcrumbs, expand/collapse, and uploading into a nested folder
   await page.locator('.kb-tree-sidebar').getByRole('button', { name: /新建文件夹|New folder/ }).click()
   const folderDlg = page.locator('dialog[open]')
@@ -190,7 +259,9 @@ try {
   await page.locator('.kb-tree-row.kb-tree-leaf', { hasText: 'release-notes.md' }).waitFor()
   assert.equal(await page.locator('.kb-tree-row.kb-tree-leaf', { hasText: 'release-notes.md' }).count(), 1)
   console.log('✓ nested knowledge base folder tree, breadcrumbs, collapse/expand, and subtree upload verified')
+  }
 
+  if (sections.has('permissions-settings')) {
   // Create auditor user & member user, then assign permission via orgTreePicker UI and save
   await page.evaluate(async () => {
     await fetch('/admin/api/users', {
@@ -208,7 +279,7 @@ try {
   await page.getByText(/已保存权限设置|Permissions saved/).waitFor()
 
   // Profile links space -> archive button shows profile name in toast
-  const profRes = await page.evaluate(async (sid) => {
+  profRes = await page.evaluate(async (sid) => {
     const res = await fetch('/admin/api/profiles', {
       method: 'POST',
       credentials: 'same-origin',
@@ -248,7 +319,9 @@ try {
       body: JSON.stringify({ permissions: [{ targetType: 'user', targetId: member.id, permission: 'read' }] }),
     })
   }, spaceId)
+  }
 
+  if (sections.has('governance-audit')) {
   // Verify overview, volume free metric, governance panels under Security -> Access & governance, and audit pages
   await page.locator('aside.sidebar nav a[href="#/knowledge"]').click()
   await page.locator('.kb-quota-strip').getByText(/挂载卷余量|Volume free/).waitFor()
@@ -286,7 +359,9 @@ try {
   await page.locator('main.content').getByRole('heading', { level: 1, name: /概览|Overview/ }).waitFor()
   await page.locator('nav a[href="#/audit"]').click()
   await page.locator('main.content tbody tr', { hasText: /创建了知识空间|Created a knowledge space/ }).waitFor()
+  }
 
+  if (sections.has('scoped-manager')) {
   // Verify scoped space manager login only sees Knowledge base nav item
   const mgrLoginStatus = await page.evaluate(async (sid) => {
     const uRes = await fetch('/admin/api/users', {
@@ -347,9 +422,11 @@ try {
   // Verify permissions page shows read-only folder sharers section
   await page.goto(`${base}/console/#/knowledge/${spaceId}/permissions`)
   await page.getByText(/文件夹分享人授权（只读）|Folder sharers \(read-only\)/).waitFor()
+  }
 
+  if (sections.has('project-space')) {
   // Verify project space creation, user-only permission model, and exclusion from profile KB picker
-  const projId = await page.evaluate(async () => {
+  projId = await page.evaluate(async () => {
     const res = await fetch('/admin/api/session', {
       method: 'POST',
       credentials: 'same-origin',
@@ -417,7 +494,9 @@ try {
   await disabledProjectCard.getByText(/项目空间仅通过成员池授权，不支持绑定到场景包|Project spaces use explicit member pools only and cannot be linked to profiles/).waitFor()
   await kbPickerDialog.locator('.dialog-foot').getByRole('button', { name: /取消|Cancel/ }).click()
   await kbPickerDialog.waitFor({ state: 'hidden' })
+  }
 
+  if (sections.has('move-dialog')) {
   // Verify Move-to directory tree dialog (same-space move into nested folder + cross-space move into Project X)
   await page.goto(`${base}/console/#/knowledge/${spaceId}/documents`)
   await page.reload()
@@ -450,7 +529,9 @@ try {
   await page.reload()
   await page.locator('tbody tr', { hasText: 'readme.md' }).waitFor()
   console.log('✓ console knowledge directory-tree move dialog (same-space and cross-space) verified')
+  }
 
+  if (sections.has('auditor-readonly')) {
   // Verify auditor sees read-only permissions view even if inheriting space manage via department
   const audStatus = await page.evaluate(async () => {
     const res = await fetch('/admin/api/login/dev', {
@@ -467,9 +548,10 @@ try {
   await page.locator('.tabs a[aria-current="page"]', { hasText: /访问与维护权限|Permissions/ }).waitFor()
   assert.equal(await page.locator('.org-picker').count(), 0, 'auditor must not see interactive orgTreePicker')
   assert.equal(await page.getByRole('button', { name: /保存权限设置|Save permissions/ }).count(), 0, 'auditor must not see save permissions button')
+  }
 
   assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.map(String).join('; ')}`)
-  console.log('✓ enterprise knowledge base console E2E passed (filechooser, PDF/PNG/MD/CSV/HTML preview, XSS guard, orgTree save, profile 409 name, auditor read-only, overview, audit)')
+  console.log(`✓ enterprise knowledge base console E2E passed (sections=${[...sections].join(',')})`)
 } catch (error) {
   await captureConsoleFailureArtifacts('knowledge-console', { page, pageErrors, consoleErrors, rootDir: root })
   throw error
@@ -478,4 +560,9 @@ try {
   if (server !== undefined) await server.close().catch(() => undefined)
   else if (db !== undefined) await db.close().catch(() => undefined)
   rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+}
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
+  await main()
 }

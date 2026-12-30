@@ -537,6 +537,8 @@ export interface TaskRunRecord {
   cancelled: boolean
   final_reason: string | null
   error_summary: string | null
+  prompt?: string | null
+  final_reply_text?: string | null
   queued_at: number
   started_at: number | null
   finished_at: number | null
@@ -559,8 +561,20 @@ export interface TaskRunEventRecord {
   event_type: string
   severity: TaskRunEventSeverity
   payload: unknown
+  payloadBytes?: number
+  payloadTruncated?: boolean
   occurred_at: number
   received_at: number
+}
+
+export interface TaskRunEventsMeta {
+  order: 'asc' | 'desc'
+  returnedCount: number
+  totalCount: number
+  truncatedCount?: number
+  hasMore: boolean
+  nextCursor: string | null
+  truncatedByBytes: boolean
 }
 
 export interface TaskRunArtifactRecord {
@@ -629,6 +643,7 @@ export interface ConsoleImBindingRecord {
 export interface TaskRunDetailResponse {
   run: TaskRunRecord
   events: TaskRunEventRecord[]
+  eventsMeta?: TaskRunEventsMeta
   artifacts: TaskRunArtifactRecord[]
   artifactCount?: number
   approvals?: ConsoleApprovalRecord[]

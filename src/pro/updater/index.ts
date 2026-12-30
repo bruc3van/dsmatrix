@@ -262,6 +262,7 @@ export interface ProUpdaterOptions {
   managedUpdateTrust?: () => ManagedUpdateTrust | undefined
   hostControl?: () => HostUpdateControl | undefined
   stopRuntimeForUpdate: () => Promise<void>
+  recoverRuntimeAfterUpdateFailure?: () => Promise<void>
   quitForUpdate?: () => void
   chinese: () => boolean
   resourcesPath?: string
@@ -1329,15 +1330,29 @@ export class ProUpdater {
     // Lock against concurrent check/download/install calls while the user answers the confirmation dialog.
     this.transitionEpoch += 1
     this.machine = { phase: 'confirmingInstall', info, dismissed: stateDismissed(this.machine), downloadedFile: installerFile }
-    let locked = false
-    let stopped = false
+    let lockAttempted = false
+    let stopAttempted = false
     let macStaged: { readonly stageDir: string; readonly scriptPath: string; readonly targetApp: string } | undefined
     let host: ReturnType<NonNullable<ProUpdaterOptions['hostControl']>> | undefined
+    const spawnDetachedAndVerify = async (command: string, args: readonly string[]): Promise<void> => {
+      const child = spawn(command, args, { detached: true, stdio: 'ignore' })
+      await new Promise<void>((resolveSpawn, rejectSpawn) => {
+        const cleanup = (): void => {
+          child.off('spawn', onSpawn)
+          child.off('error', onError)
+        }
+        const onSpawn = (): void => { cleanup(); resolveSpawn() }
+        const onError = (err: Error): void => { cleanup(); rejectSpawn(err) }
+        child.once('spawn', onSpawn)
+        child.once('error', onError)
+      })
+      child.unref()
+    }
     try {
       host = this.options.hostControl?.()
       let activeAtInspect = false
       if (host?.updateTasks) {
-        activeAtInspect = await host.updateTasks('inspect').catch(() => false)
+        activeAtInspect = await host.updateTasks('inspect')
         if (activeAtInspect) {
           const { response } = await dialog.showMessageBox({
             type: 'warning',
@@ -1360,11 +1375,11 @@ export class ProUpdater {
         macStaged = await this.stageMacDmg(installerFile, version, chinese)
       }
       if (host?.updateTasks) {
-        const activeAtLock = await host.updateTasks('lock').catch(() => false)
-        locked = true
+        lockAttempted = true
+        const activeAtLock = await host.updateTasks('lock')
         if (activeAtLock && !activeAtInspect) {
           await host.updateTasks('unlock').catch(() => false)
-          locked = false
+          lockAttempted = false
           const { response } = await dialog.showMessageBox({
             type: 'warning',
             title: chinese ? '确认安装更新' : 'Confirm Update Installation',
@@ -1384,8 +1399,8 @@ export class ProUpdater {
             this.transition({ phase: 'downloaded', info, dismissed: stateDismissed(this.machine), downloadedFile: installerFile })
             return
           }
-          await host.updateTasks('lock').catch(() => false)
-          locked = true
+          lockAttempted = true
+          await host.updateTasks('lock')
         }
       }
       if (process.platform === 'win32') {
@@ -1396,8 +1411,8 @@ export class ProUpdater {
           throw new Error(chinese ? '安装包 SHA-256 复核失败，已拒绝执行。' : 'Installer SHA-256 re-verification failed; refusing to run.')
         }
       }
+      stopAttempted = true
       await this.options.stopRuntimeForUpdate()
-      stopped = true
       if (process.platform === 'win32') {
         writePendingInstall(this.options.downloadDir, {
           targetVersion: version,
@@ -1406,31 +1421,18 @@ export class ProUpdater {
           fileName: info.fileName,
           startedAt: Date.now(),
         })
-        let child: ReturnType<typeof spawn>
         try {
-          child = spawn(installerFile, ['/S', '--updated', '--force-run'], { detached: true, stdio: 'ignore' })
-          await new Promise<void>((resolveSpawn, rejectSpawn) => {
-            const cleanup = (): void => {
-              child.off('spawn', onSpawn)
-              child.off('error', onError)
-            }
-            const onSpawn = (): void => { cleanup(); resolveSpawn() }
-            const onError = (err: Error): void => { cleanup(); rejectSpawn(err) }
-            child.once('spawn', onSpawn)
-            child.once('error', onError)
-          })
+          await spawnDetachedAndVerify(installerFile, ['/S', '--updated', '--force-run'])
         } catch (spawnErr) {
           clearPendingInstall(this.options.downloadDir)
           throw spawnErr
         }
-        child.unref()
         if (this.options.quitForUpdate) this.options.quitForUpdate()
         else app.quit()
         return
       }
       if (process.platform === 'darwin' && macStaged !== undefined) {
-        const child = spawn('/bin/sh', [macStaged.scriptPath, macStaged.stageDir, macStaged.targetApp, String(process.pid)], { detached: true, stdio: 'ignore' })
-        child.unref()
+        await spawnDetachedAndVerify('/bin/sh', [macStaged.scriptPath, macStaged.stageDir, macStaged.targetApp, String(process.pid)])
         if (this.options.quitForUpdate) this.options.quitForUpdate()
         else app.quit()
       }
@@ -1438,8 +1440,15 @@ export class ProUpdater {
       if (macStaged !== undefined) {
         try { rmSync(macStaged.stageDir, { recursive: true, force: true }) } catch { /* noop */ }
       }
-      if (locked && !stopped) {
+      if (lockAttempted && !stopAttempted) {
         await host?.updateTasks?.('unlock').catch(() => false)
+      }
+      if (stopAttempted && this.options.recoverRuntimeAfterUpdateFailure !== undefined) {
+        try {
+          await this.options.recoverRuntimeAfterUpdateFailure()
+        } catch (recoverErr) {
+          console.error('[updater] recoverRuntimeAfterUpdateFailure failed:', recoverErr)
+        }
       }
       this.transition({
         phase: 'error',

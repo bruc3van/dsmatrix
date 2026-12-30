@@ -404,8 +404,13 @@ export function createKnowledgeRemoteService(
       }
     },
 
-    async deleteDocument(spaceId: string, docId: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
-      return sync.deleteDocument(spaceId, docId, signal)
+    async deleteDocument(
+      spaceId: string,
+      docId: string,
+      expected?: { expectedVersion?: number; expectedRevision?: number },
+      signal?: AbortSignal,
+    ): Promise<{ ok: boolean }> {
+      return sync.deleteDocument(spaceId, docId, expected, signal)
     },
 
     async listSubmissions(spaceId?: string, signal?: AbortSignal): Promise<KnowledgeSubmissionView[]> {
@@ -445,8 +450,15 @@ export function createKnowledgeRemoteService(
       return sync.deleteFolder(spaceId, path, recursive ?? false, signal)
     },
 
-    async moveDocument(spaceId: string, docId: string, nextRelPath: string, targetSpaceId?: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
-      return sync.moveDocument(spaceId, docId, nextRelPath, targetSpaceId, signal)
+    async moveDocument(
+      spaceId: string,
+      docId: string,
+      nextRelPath: string,
+      targetSpaceId?: string,
+      expected?: { expectedVersion?: number; expectedRevision?: number },
+      signal?: AbortSignal,
+    ): Promise<{ ok: boolean }> {
+      return sync.moveDocument(spaceId, docId, nextRelPath, targetSpaceId, expected, signal)
     },
 
     async listSpaceMembers(spaceId: string, signal?: AbortSignal): Promise<KnowledgeSpaceMemberItem[]> {

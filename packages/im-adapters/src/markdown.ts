@@ -119,7 +119,9 @@ export function renderEnvelopeAsMarkdown(envelope: SemanticOutboundEnvelope): st
       return lines.join('\n\n')
     }
     case 'run_result': {
-      const lines = [`**${envelope.title}**`, envelope.body]
+      const lines: string[] = []
+      if (envelope.title !== '') lines.push(`**${envelope.title}**`)
+      if (envelope.body !== '') lines.push(envelope.body)
       if (envelope.actionUrl !== '') lines.push(envelope.actionUrl)
       return lines.join('\n\n')
     }

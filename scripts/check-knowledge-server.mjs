@@ -2829,6 +2829,96 @@ try {
       console.log('✓ empty-folder collision guard, admin folder create, cross-space document/folder moves, active-file 404, upward move, and profile rewrite guards verified')
     }
 
+    // Review Issue 01 & 32: unified doc_revision concurrency, expectedSpaceId 409 guard, and rollback MIME recomputation.
+    {
+      const revSpaceA = (await adminCall('POST', '/admin/api/kb/spaces', { name: 'Rev Space A', slug: 'rev-space-a', syncPolicy: 'auto' })).body
+      const revSpaceB = (await adminCall('POST', '/admin/api/kb/spaces', { name: 'Rev Space B', slug: 'rev-space-b', syncPolicy: 'auto' })).body
+      const created = await adminCall('POST', `/admin/api/kb/spaces/${revSpaceA.id}/documents`, Buffer.from('# v1 markdown\n'), {
+        'x-kb-rel-path': 'notes/text.md',
+        'content-type': 'text/markdown',
+      })
+      assert.equal(created.status, 201)
+      assert.equal(created.body.currentVersion, 1)
+      assert.equal(created.body.docRevision, 1)
+
+      // Stale page rename conflict: two concurrent pages both holding docRevision=1
+      const rename1 = await adminCall('PATCH', `/admin/api/kb/documents/${created.body.id}`, {
+        relPath: 'notes/text-renamed.md',
+        expectedSpaceId: revSpaceA.id,
+        expectedVersion: 1,
+        expectedRevision: 1,
+      })
+      assert.equal(rename1.status, 200)
+      assert.equal(rename1.body.currentVersion, 1)
+      assert.equal(rename1.body.docRevision, 2)
+
+      const staleRename = await adminCall('PATCH', `/admin/api/kb/documents/${created.body.id}`, {
+        relPath: 'notes/text-stale.md',
+        expectedSpaceId: revSpaceA.id,
+        expectedVersion: 1,
+        expectedRevision: 1,
+      })
+      assert.equal(staleRename.status, 409, 'Issue 01: stale docRevision rename must return 409')
+      assert.equal(staleRename.body.error, 'kb_version_conflict')
+
+      // Upload v2, move doc from A -> B, then stale page holding space A + v2 attempts delete -> 409 and B doc stays intact
+      const v2 = await adminCall('POST', `/admin/api/kb/spaces/${revSpaceA.id}/documents`, Buffer.from('# v2 markdown\n'), {
+        'x-kb-rel-path': 'notes/text-renamed.md',
+        'content-type': 'text/markdown',
+      })
+      assert.equal(v2.status, 200)
+      assert.equal(v2.body.currentVersion, 2)
+      const movedRevBefore = v2.body.docRevision
+
+      const movedToB = await adminCall('PATCH', `/admin/api/kb/documents/${created.body.id}`, {
+        targetSpaceId: revSpaceB.id,
+        relPath: 'notes/text.txt',
+        expectedSpaceId: revSpaceA.id,
+        expectedVersion: 2,
+        expectedRevision: movedRevBefore,
+      })
+      assert.equal(movedToB.status, 200)
+      assert.equal(movedToB.body.spaceId, revSpaceB.id)
+      assert.equal(movedToB.body.mimeType, 'text/plain')
+      assert.equal(movedToB.body.docRevision, movedRevBefore + 1)
+
+      const staleDeleteFromA = await adminCall(
+        'DELETE',
+        `/admin/api/kb/documents/${created.body.id}?expectedSpaceId=${encodeURIComponent(revSpaceA.id)}&expectedVersion=2`,
+      )
+      assert.equal(staleDeleteFromA.status, 409, 'Issue 01: stale space delete after cross-space move must return 409')
+      assert.equal(staleDeleteFromA.body.error, 'kb_version_conflict')
+
+      const stillInB = await adminCall('GET', `/admin/api/kb/documents/${created.body.id}`)
+      assert.equal(stillInB.status, 200)
+      assert.equal(stillInB.body.spaceId, revSpaceB.id)
+      assert.equal(stillInB.body.deletedAt, null)
+
+      // Issue 32: rollback text.txt (originally text.md v1) must keep text/plain matching current .txt extension
+      const rolled = await adminCall('POST', `/admin/api/kb/documents/${created.body.id}/rollback`, {
+        version: 1,
+        expectedSpaceId: revSpaceB.id,
+        expectedVersion: 2,
+        expectedRevision: movedToB.body.docRevision,
+      })
+      assert.equal(rolled.status, 200)
+      assert.equal(rolled.body.relPath, 'notes/text.txt')
+      assert.equal(rolled.body.mimeType, 'text/plain', 'Issue 32: rollback must re-infer MIME type from current relPath')
+      assert.equal(rolled.body.currentVersion, 3)
+
+      const rolledDetail = await adminCall('GET', `/admin/api/kb/documents/${created.body.id}`)
+      assert.equal(rolledDetail.status, 200)
+      assert.equal(rolledDetail.body.versions[0].mimeType, 'text/plain', 'Issue 32: rollback version row must also store text/plain')
+
+      const dlRes = await fetch(base + `/admin/api/kb/documents/${created.body.id}/download`, {
+        headers: { cookie },
+      })
+      assert.equal(dlRes.status, 200)
+      assert.ok((dlRes.headers.get('content-type') ?? '').startsWith('text/plain'), 'Issue 32: download content-type must match text/plain')
+      await dlRes.arrayBuffer()
+      console.log('✓ Review Issues 01 & 32: unified doc_revision, expectedSpaceId 409 guard, and rollback MIME recomputation verified')
+    }
+
     assert.equal((await verifyAudit(db, tenantId)).ok, true)
   } finally {
     await app.close()

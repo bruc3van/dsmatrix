@@ -18,7 +18,6 @@ export class RunnerHttpError extends Error {
   }
 }
 
-const DEFAULT_FALLBACK_LEASE_TTL_MS = 120_000
 const TERMINAL_LEASE_STATUSES = new Set([401, 403, 404, 409])
 const TERMINAL_LEASE_CODES = new Set([
   'lease_expired_or_mismatch',
@@ -152,14 +151,18 @@ export function createLeaseMonitor(options: LeaseMonitorOptions): LeaseMonitorHa
 
   const computeInitialDeadlineMono = (): number => {
     const acquiredMono = options.leaseAcquiredMono ?? monoNow()
-    if (typeof options.initialLeaseTtlMs === 'number' && Number.isFinite(options.initialLeaseTtlMs) && options.initialLeaseTtlMs > 0) {
-      return acquiredMono + options.initialLeaseTtlMs
+    if (options.initialLeaseTtlMs !== undefined) {
+      if (typeof options.initialLeaseTtlMs === 'number' && Number.isFinite(options.initialLeaseTtlMs) && options.initialLeaseTtlMs > 0) {
+        return acquiredMono + options.initialLeaseTtlMs
+      }
+      // Explicit zero/negative/NaN leaseTtlMs means no remaining lease window (fail-closed).
+      return acquiredMono
     }
     if (Number.isFinite(currentLeaseExpiresAt) && currentLeaseExpiresAt > 0) {
       return monoNow() + Math.max(0, currentLeaseExpiresAt - nowFn())
     }
-    // Fail-closed: never run without a bounded lease deadline when server metadata is missing/invalid.
-    return acquiredMono + DEFAULT_FALLBACK_LEASE_TTL_MS
+    // Fail-closed: missing/invalid lease TTL and expiresAt must not grant an unverified execution window.
+    return acquiredMono
   }
 
   let deadlineMono = computeInitialDeadlineMono()

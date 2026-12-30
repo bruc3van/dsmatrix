@@ -338,14 +338,24 @@ export function createWorkbenchRemoteService(config: WorkbenchRpcConfig) {
       }
       return { ok: false, nodes: [], error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
     },
-    async listSchedules(signal?: AbortSignal): Promise<unknown> {
-      const res = await callLocalControlBridge('GET', '/schedules', undefined, signal)
+    async listSchedules(options?: unknown, signal?: AbortSignal): Promise<unknown> {
+      const raw = options !== null && typeof options === 'object' ? options as Record<string, unknown> : undefined
+      const params = new URLSearchParams()
+      if (typeof raw?.['cursor'] === 'string' && raw['cursor'].trim() !== '') params.set('cursor', raw['cursor'].trim())
+      if (typeof raw?.['sourceDeviceId'] === 'string' && raw['sourceDeviceId'].trim() !== '') params.set('sourceDeviceId', raw['sourceDeviceId'].trim())
+      if (typeof raw?.['limit'] === 'number' && Number.isFinite(raw['limit'])) params.set('limit', String(Math.floor(raw['limit'])))
+      const qs = params.toString()
+      const res = await callLocalControlBridge('GET', qs !== '' ? `/schedules?${qs}` : '/schedules', undefined, signal)
       if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
         const rec = res.data as Record<string, unknown>
         return {
           ok: true,
           schedules: Array.isArray(rec['schedules']) ? rec['schedules'] : [],
           ownedServiceJobs: Array.isArray(rec['ownedServiceJobs']) ? rec['ownedServiceJobs'] : [],
+          ...(typeof rec['hasMore'] === 'boolean' ? { hasMore: rec['hasMore'] } : {}),
+          ...(typeof rec['nextCursor'] === 'string' || rec['nextCursor'] === null ? { nextCursor: rec['nextCursor'] } : {}),
+          ...(typeof rec['totalCount'] === 'number' ? { totalCount: rec['totalCount'] } : {}),
+          ...(Array.isArray(rec['sourceDevices']) ? { sourceDevices: rec['sourceDevices'] } : {}),
         }
       }
       return { ok: false, schedules: [], ownedServiceJobs: [], error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
@@ -363,8 +373,15 @@ export function createWorkbenchRemoteService(config: WorkbenchRpcConfig) {
       }
       return { ok: false, runs: [], ownedServiceRuns: [], error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
     },
-    async getRunDetail(runId: string, signal?: AbortSignal): Promise<unknown> {
-      const res = await callLocalControlBridge('GET', `/runs/${encodeURIComponent(runId)}`, undefined, signal)
+    async getRunDetail(runId: string, options?: unknown, signal?: AbortSignal): Promise<unknown> {
+      const raw = options !== null && typeof options === 'object' ? options as Record<string, unknown> : undefined
+      const params = new URLSearchParams()
+      if (raw?.['eventOrder'] === 'asc' || raw?.['eventOrder'] === 'desc') params.set('eventOrder', raw['eventOrder'])
+      if (typeof raw?.['eventCursor'] === 'string' && raw['eventCursor'].trim() !== '') params.set('eventCursor', raw['eventCursor'].trim())
+      if (typeof raw?.['eventLimit'] === 'number' && Number.isFinite(raw['eventLimit'])) params.set('eventLimit', String(Math.floor(raw['eventLimit'])))
+      if (typeof raw?.['channel'] === 'string' && raw['channel'].trim() !== '') params.set('channel', raw['channel'].trim())
+      const qs = params.toString()
+      const res = await callLocalControlBridge('GET', `/runs/${encodeURIComponent(runId)}${qs !== '' ? `?${qs}` : ''}`, undefined, signal)
       if (res.status >= 200 && res.status < 300) return { ok: true, detail: res.data }
       return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
     },

@@ -1505,6 +1505,7 @@ pre.notice-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: no
 .run-timeline-item { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md); background: var(--console-canvas); }
 .run-timeline-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .run-timeline-summary { font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+.run-summary-pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow-y: auto; }
 .run-timeline .run-event-payload { max-width: none; max-height: 280px; }
 .approval-takeover-steps { margin-top: 6px; padding: 6px 10px; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); background: var(--console-canvas); font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
 .im-webhook-row { display: flex; flex-direction: column; gap: 4px; }

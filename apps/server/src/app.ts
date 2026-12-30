@@ -15,7 +15,7 @@ import {
   API, APPROVAL_REQUEST_KINDS, APPROVAL_REQUEST_STATUSES, DEVICE_ID_HEADER, DEVICE_KINDS, DEVICE_PROOF_HEADER, DEVICE_PROOF_WINDOW_MS, ENROLLMENT_SCHEMA, IM_PROVIDERS, isLoopbackHost, isScriptPath, KB_RUN_TOKEN_PREFIX, keyFingerprint, mergeProfiles, OAUTH_CLIENT_ID, ON_DEMAND_CLOUD_WORKSPACE_NODE_ID, PROTOCOL_HEADER, PROTOCOL_VERSION,
   RUNNER_ID_HEADER, RUNNER_LEASE_HEADER, RUNNER_PROOF_HEADER, SCHEDULE_KINDS,
   signClientUpdateFeed, signDocument, TLS_CA_SCHEMA, verifyDeviceProof,
-  validateProfileSpec, type ApprovalRequestKind, type ApprovalRequestStatus, type AuditBatch, type ClientAccountOverview, type ClientSkillSubmission, type CompanyPluginItem, type ComputerNodeRecord, type CreateApprovalRequestInput, type DecideApprovalRequestInput, type DeviceAgentRuntimeReport, type DeviceKind, type DiscoveryResponse, type EnterpriseTlsCaDocument, type ImBindingTargetKind, type ImProvider, type ManagedMcpServer, type McpListResponse, type MemberWorkspaceSummary, type PersonalScheduleSyncRequest, type PluginInstallPolicy, type PluginListResponse, type ProfileSpec, type QuotaListResponse, type RunnerCompleteRequest, type RunnerEventInput, type ScheduleKind, type SessionCatalogSyncRequest, type SkillListResponse, type SkillSubmissionListResponse, type Enrollment, type EnrollRequest, type StatusReport, type TaskRunPermissionMode, type WatchResponse, type WebWorkspaceKind, type WebWorkspaceStatus,
+  validateProfileSpec, type ApprovalRequestKind, type ApprovalRequestStatus, type AuditBatch, type ClientAccountOverview, type ClientSkillSubmission, type CompanyPluginItem, type ComputerNodeRecord, type CreateApprovalRequestInput, type DecideApprovalRequestInput, type DeviceAgentRuntimeReport, type DeviceKind, type DiscoveryResponse, type EnterpriseTlsCaDocument, type ImBindingTargetKind, type ImProvider, type ManagedMcpServer, type McpListResponse, type MemberWorkspaceSummary, type PersonalScheduleSyncChunkRequest, type PersonalScheduleSyncRequest, type PluginInstallPolicy, type PluginListResponse, type ProfileSpec, type QuotaListResponse, type RunnerCompleteRequest, type RunnerEventInput, type ScheduleKind, type SessionCatalogSyncRequest, type SkillListResponse, type SkillSubmissionListResponse, type Enrollment, type EnrollRequest, type StatusReport, type TaskRunPermissionMode, type WatchResponse, type WebWorkspaceKind, type WebWorkspaceStatus,
 } from '@dsmatrix/protocol'
 import {
   BUILTIN_DLP_RULES,
@@ -32,7 +32,15 @@ import { appendAuditInTransaction, flushAudit, lockAuditChain, queryAudit, verif
 import { ATTRIBUTE_KEY_RE, CLAIM_PATH_RE, hasRequiredEmailIdentityHeader, normalizeUserAttributes, parseClaimMappings, validateIdentityHeaders } from './attributes.ts'
 import { createAuth, isLoopbackRedirect, type Auth } from './auth.ts'
 import { openArtifactStream, putArtifactBlobFromBuffer, putArtifactBlobFromStream, runAutomationRetention } from './artifacts.ts'
-import { createAutomationStore, isRunnerOnline, previewScheduleRuns, RUNNER_ONLINE_WINDOW_MS, type AutomationStore } from './automation-store.ts'
+import { createAutomationStore, isRunnerOnline, isSafeScheduleEpochMs, previewScheduleRunsDetailed, RUNNER_ONLINE_WINDOW_MS, toSafeIsoString, type AutomationStore } from './automation-store.ts'
+import {
+  decodeRunEventCursor,
+  DEFAULT_INLINE_EVENT_PAYLOAD_MAX_BYTES,
+  DEFAULT_RUN_DETAIL_EVENTS_MAX_BYTES,
+  DEFAULT_RUN_EVENTS_PAGE_MAX_BYTES,
+  projectRunEvent,
+  projectRunEventsPage,
+} from './run-events-view.ts'
 import { createImGatewayClient, type ImGatewayClient } from '@dsmatrix/im-gateway/client'
 import { assertSafeImEndpointUrl, getImChannelDriver, listImChannelCapabilities, type CanonicalInboundEvent, type ReplyHandle } from '@dsmatrix/im-adapters'
 import {
@@ -496,6 +504,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     webWorkspaceStore,
   )
   const browserGateway = createBrowserGateway({
+    db,
     config,
     store,
     securityStore,
@@ -602,11 +611,16 @@ export async function createApp(options: AppOptions): Promise<App> {
     sealer,
     approvalStore,
     queueTimeoutMs: config.retention.runQueueTimeoutMinutes * 60_000,
-    onRunTerminal: async (run) => {
-      await browserGateway.closeByRun(run.id).catch(() => undefined)
+    onCloseRunBrowser: async (runId) => {
+      await browserGateway.closeByRun(runId).catch(() => undefined)
+    },
+    onNotifyRunTerminal: async (run) => {
       if (run.status === 'handed_off') return
-      await imOutboundRef.current?.notifyRunTerminal(run).catch(() => undefined)
-      await imDispatchRef.current?.onSessionRunTerminal(run).catch(() => undefined)
+      await imOutboundRef.current?.notifyRunTerminal(run)
+    },
+    onAdvanceImSession: async (run) => {
+      if (run.status === 'handed_off') return
+      await imDispatchRef.current?.onSessionRunTerminal(run)
     },
     onRunEvents: async (run, events) => {
       await imOutboundRef.current?.notifyRunProgress(run, events).catch(() => undefined)
@@ -4007,6 +4021,33 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 200, { ok: true, ...result })
   })
 
+  router.put(API.schedulesSyncChunks, async (ctx) => {
+    const { person, deviceId, body } = await device(ctx, { touchActivity: true })
+    const payload = body as Partial<PersonalScheduleSyncChunkRequest>
+    const sourceDeviceId = typeof payload.sourceDeviceId === 'string' && payload.sourceDeviceId.trim() !== ''
+      ? payload.sourceDeviceId.trim()
+      : deviceId
+    if (sourceDeviceId !== deviceId) {
+      throw new HttpError(403, 'device_forbidden', 'sourceDeviceId must match the authenticated device')
+    }
+    if (
+      typeof payload.syncId !== 'string'
+      || typeof payload.chunkIndex !== 'number'
+      || typeof payload.totalChunks !== 'number'
+      || !Array.isArray(payload.entries)
+    ) {
+      throw new HttpError(400, 'invalid_personal_schedules')
+    }
+    const result = await automationStore.syncPersonalScheduleChunk(person.id, deviceId, {
+      syncId: payload.syncId,
+      chunkIndex: payload.chunkIndex,
+      totalChunks: payload.totalChunks,
+      entries: payload.entries,
+      ...(Array.isArray(payload.disableResults) ? { disableResults: payload.disableResults } : {}),
+    })
+    sendJson(ctx.res, 200, { ok: true, ...result })
+  })
+
   // Phase 3: Member computer nodes, remote task dispatch, personal schedules, remote approvals & IM webhooks.
   router.get(API.computerNodes, async (ctx) => {
     const { person } = await device(ctx)
@@ -4347,14 +4388,69 @@ export async function createApp(options: AppOptions): Promise<App> {
     ctx.res.end(html)
   })
 
+  const encodeTsIdCursor = (ts: number, id: string): string =>
+    Buffer.from(JSON.stringify({ t: ts, i: id }), 'utf8').toString('base64url')
+
+  const decodeTsIdCursor = (raw: string | null | undefined): { ts: number; id: string } | undefined => {
+    if (raw === null || raw === undefined) return undefined
+    const trimmed = raw.trim()
+    if (trimmed === '') return undefined
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(Buffer.from(trimmed, 'base64url').toString('utf8'))
+    } catch (_badCursor) {
+      throw new HttpError(400, 'invalid_cursor', 'malformed pagination cursor')
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new HttpError(400, 'invalid_cursor', 'malformed pagination cursor')
+    }
+    const rec = parsed as Record<string, unknown>
+    const t = rec['t'] ?? rec['q']
+    const i = rec['i'] ?? rec['id']
+    if (
+      typeof t !== 'number' || !Number.isSafeInteger(t)
+      || typeof i !== 'string' || i.trim() === '' || i.length > 128
+    ) {
+      throw new HttpError(400, 'invalid_cursor', 'invalid pagination cursor fields')
+    }
+    return { ts: t, id: i }
+  }
+
+  const PERSONAL_SCHEDULES_RESPONSE_MAX_BYTES = 384 * 1024
+
   router.get(API.schedules, async (ctx) => {
     const { person } = await device(ctx)
-    const [own, ownedServiceJobs] = await Promise.all([
-      automationStore.listPersonalJobsByOwner(person.id),
+    const limit = parseBoundedInt(ctx.url.searchParams.get('limit'), 200, 1, 200)
+    const cursor = decodeTsIdCursor(ctx.url.searchParams.get('cursor'))
+    const sourceDeviceId = ctx.url.searchParams.get('sourceDeviceId')?.trim() || undefined
+    const [ownRaw, ownedServiceJobs, summary] = await Promise.all([
+      automationStore.listPersonalJobsByOwner(person.id, {
+        ...(sourceDeviceId !== undefined ? { sourceDeviceId } : {}),
+        ...(cursor !== undefined ? { cursor: { updatedAt: cursor.ts, id: cursor.id } } : {}),
+        limit: limit + 1,
+      }),
       automationStore.listManagedJobsByServiceOwner(person.id),
+      automationStore.summarizePersonalJobDevices(person.id),
     ])
-    sendJson(ctx.res, 200, {
-      schedules: own.map((j) => ({
+    const hasMoreFromDb = ownRaw.length > limit
+    const candidateRows = ownRaw.slice(0, limit)
+    const schedules: Array<{
+      id: string
+      name: string
+      sourceDeviceId: string | null
+      externalScheduleId: string | null
+      scheduleKind: ScheduleKind
+      scheduleExpr: string
+      timeZone: string
+      enabled: boolean
+      nextRunAt: string | null
+      lastRunStatus: string | null
+    }> = []
+    let usedBytes = 0
+    let truncatedByBytes = false
+    let lastIncludedRow: (typeof candidateRows)[number] | undefined
+    for (const j of candidateRows) {
+      const item = {
         id: j.id,
         name: j.name,
         sourceDeviceId: j.source_device_id,
@@ -4363,9 +4459,24 @@ export async function createApp(options: AppOptions): Promise<App> {
         scheduleExpr: j.schedule_expr,
         timeZone: j.time_zone,
         enabled: j.enabled === 1,
-        nextRunAt: j.next_run_at !== null ? new Date(Number(j.next_run_at)).toISOString() : null,
+        nextRunAt: toSafeIsoString(j.next_run_at),
         lastRunStatus: j.last_run_status,
-      })),
+      }
+      const itemBytes = Buffer.byteLength(JSON.stringify(item), 'utf8') + 2
+      if (schedules.length > 0 && usedBytes + itemBytes > PERSONAL_SCHEDULES_RESPONSE_MAX_BYTES) {
+        truncatedByBytes = true
+        break
+      }
+      schedules.push(item)
+      usedBytes += itemBytes
+      lastIncludedRow = j
+    }
+    const hasMore = hasMoreFromDb || truncatedByBytes || schedules.length < candidateRows.length
+    const nextCursor = hasMore && lastIncludedRow !== undefined
+      ? encodeTsIdCursor(Number(lastIncludedRow.updated_at), lastIncludedRow.id)
+      : null
+    sendJson(ctx.res, 200, {
+      schedules,
       ownedServiceJobs: ownedServiceJobs.map((j) => ({
         id: j.id,
         name: j.name,
@@ -4375,9 +4486,13 @@ export async function createApp(options: AppOptions): Promise<App> {
         scheduleExpr: j.schedule_expr,
         timeZone: j.time_zone,
         enabled: j.enabled === 1,
-        nextRunAt: j.next_run_at !== null ? new Date(Number(j.next_run_at)).toISOString() : null,
+        nextRunAt: toSafeIsoString(j.next_run_at),
         lastRunStatus: j.last_run_status,
       })),
+      hasMore,
+      nextCursor,
+      totalCount: summary.totalCount,
+      sourceDevices: summary.sourceDevices,
     })
   })
 
@@ -4725,6 +4840,35 @@ export async function createApp(options: AppOptions): Promise<App> {
     sendJson(ctx.res, 201, formatMemberRunBase(run, protocol))
   })
 
+  const ACTIVE_DETAIL_USAGE_STATUSES = new Set(['leased', 'running', 'awaiting_approval', 'awaiting_takeover'])
+  const shouldFetchLiveRunUsage = (r: { status: string; input_tokens: number; cache_read_tokens: number; output_tokens: number }): boolean => (
+    r.status !== 'queued'
+    && (
+      ACTIVE_DETAIL_USAGE_STATUSES.has(r.status)
+      || (Number(r.input_tokens) === 0 && Number(r.cache_read_tokens) === 0 && Number(r.output_tokens) === 0)
+    )
+  )
+  const overlayLiveRunUsage = <T extends {
+    input_tokens: number
+    cache_read_tokens: number
+    output_tokens: number
+    cost_micros: number
+    mcp_calls: number
+  }>(
+    runObj: T,
+    usage: { inputTokens: number; cacheReadTokens: number; outputTokens: number; costMicros: number; mcpCalls: number } | undefined,
+  ): T => {
+    if (usage === undefined) return runObj
+    return {
+      ...runObj,
+      input_tokens: Math.max(Number(runObj.input_tokens ?? 0), usage.inputTokens),
+      cache_read_tokens: Math.max(Number(runObj.cache_read_tokens ?? 0), usage.cacheReadTokens),
+      output_tokens: Math.max(Number(runObj.output_tokens ?? 0), usage.outputTokens),
+      cost_micros: Math.max(Number(runObj.cost_micros ?? 0), usage.costMicros),
+      mcp_calls: Math.max(Number(runObj.mcp_calls ?? 0), usage.mcpCalls),
+    }
+  }
+
   router.get(API.runs + '/:id', async (ctx) => {
     const { person, protocol } = await device(ctx)
     const runId = ctx.params['id'] ?? ''
@@ -4736,9 +4880,25 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (run.user_id !== person.id && run.triggered_by !== person.id && !isOwnedService) {
       throw new HttpError(403, 'forbidden')
     }
+    const channel = ctx.url.searchParams.get('channel') ?? undefined
+    const eventOrder: 'asc' | 'desc' = (ctx.url.searchParams.get('eventOrder') ?? ctx.url.searchParams.get('order')) === 'desc' ? 'desc' : 'asc'
+    const eventLimit = parseBoundedInt(
+      ctx.url.searchParams.get('eventLimit') ?? ctx.url.searchParams.get('limit'),
+      200,
+      1,
+      500,
+    )
+    const eventCursor = decodeRunEventCursor(ctx.url.searchParams.get('eventCursor'))
+    const includePayload = ctx.url.searchParams.get('includePayload') === '1'
     const actor = await resolvePersonApprovalActor(person)
-    const [events, artifacts, approvals, queueDiagByRun] = await Promise.all([
-      automationStore.listRunEvents(runId, { channel: ctx.url.searchParams.get('channel') ?? undefined }),
+    const [rawEvents, totalEventCount, artifacts, approvals, queueDiagByRun, liveUsage] = await Promise.all([
+      automationStore.listRunEvents(runId, {
+        ...(channel !== undefined ? { channel } : {}),
+        order: eventOrder,
+        ...(eventCursor !== undefined ? { cursor: eventCursor } : {}),
+        limit: eventLimit + 1,
+      }),
+      automationStore.countRunEvents(runId, channel),
       automationStore.listRunArtifacts(runId),
       approvalStore.listApprovals({
         runId,
@@ -4748,20 +4908,25 @@ export async function createApp(options: AppOptions): Promise<App> {
         limit: 50,
       }),
       automationStore.diagnoseQueuedRuns([run]),
+      shouldFetchLiveRunUsage(run) ? automationStore.summarizeRunUsage(run.id) : Promise.resolve(undefined),
     ])
+    const { events, eventsMeta } = projectRunEventsPage(rawEvents, {
+      limit: eventLimit,
+      totalCount: totalEventCount,
+      order: eventOrder,
+      maxBytes: DEFAULT_RUN_DETAIL_EVENTS_MAX_BYTES,
+      inlinePayloadMaxBytes: DEFAULT_INLINE_EVENT_PAYLOAD_MAX_BYTES,
+      includePayload,
+    })
     sendJson(ctx.res, 200, {
       run: {
-        ...formatMemberRunBase(run, protocol),
+        ...overlayLiveRunUsage(formatMemberRunBase(run, protocol), liveUsage),
         queueDiagnostic: queueDiagByRun.get(run.id) ?? null,
         timedOut: run.timed_out === 1,
         cancelled: run.cancelled === 1,
       },
-      events: events.map((e) => ({
-        ...e,
-        payload: ((): unknown => {
-          try { return JSON.parse(e.payload_json) } catch { return {} }
-        })(),
-      })),
+      events,
+      eventsMeta,
       artifacts: artifacts.map((a) => ({
         ...a,
         sizeBytes: Number(a.size_bytes),
@@ -4769,6 +4934,59 @@ export async function createApp(options: AppOptions): Promise<App> {
       })),
       approvals,
     })
+  })
+
+  router.get(API.runs + '/:id/events', async (ctx) => {
+    const { person } = await device(ctx)
+    const runId = ctx.params['id'] ?? ''
+    const run = await automationStore.getRun(runId)
+    if (run === undefined) throw new HttpError(404, 'run_not_found')
+    const isOwnedService = run.user_id !== person.id && run.triggered_by !== person.id
+      ? await automationStore.isServiceAccountOwnedBy(run.user_id, person.id)
+      : false
+    if (run.user_id !== person.id && run.triggered_by !== person.id && !isOwnedService) {
+      throw new HttpError(403, 'forbidden')
+    }
+    const channel = ctx.url.searchParams.get('channel') ?? undefined
+    const order: 'asc' | 'desc' = ctx.url.searchParams.get('order') === 'desc' ? 'desc' : 'asc'
+    const limit = parseBoundedInt(ctx.url.searchParams.get('limit'), 200, 1, 500)
+    const cursor = decodeRunEventCursor(ctx.url.searchParams.get('cursor'))
+    const includePayload = ctx.url.searchParams.get('includePayload') === '1'
+    const [rawEvents, totalEventCount] = await Promise.all([
+      automationStore.listRunEvents(runId, {
+        ...(channel !== undefined ? { channel } : {}),
+        order,
+        ...(cursor !== undefined ? { cursor } : {}),
+        limit: limit + 1,
+      }),
+      automationStore.countRunEvents(runId, channel),
+    ])
+    const page = projectRunEventsPage(rawEvents, {
+      limit,
+      totalCount: totalEventCount,
+      order,
+      maxBytes: DEFAULT_RUN_EVENTS_PAGE_MAX_BYTES,
+      inlinePayloadMaxBytes: DEFAULT_INLINE_EVENT_PAYLOAD_MAX_BYTES,
+      includePayload,
+    })
+    sendJson(ctx.res, 200, page)
+  })
+
+  router.get(API.runs + '/:id/events/:eventId', async (ctx) => {
+    const { person } = await device(ctx)
+    const runId = ctx.params['id'] ?? ''
+    const eventId = ctx.params['eventId'] ?? ''
+    const run = await automationStore.getRun(runId)
+    if (run === undefined) throw new HttpError(404, 'run_not_found')
+    const isOwnedService = run.user_id !== person.id && run.triggered_by !== person.id
+      ? await automationStore.isServiceAccountOwnedBy(run.user_id, person.id)
+      : false
+    if (run.user_id !== person.id && run.triggered_by !== person.id && !isOwnedService) {
+      throw new HttpError(403, 'forbidden')
+    }
+    const row = await automationStore.getRunEventById(runId, eventId)
+    if (row === undefined) throw new HttpError(404, 'event_not_found')
+    sendJson(ctx.res, 200, { event: projectRunEvent(row, { includePayload: true }) })
   })
 
   router.post(API.runs + '/:id/cancel', async (ctx) => {
@@ -4953,6 +5171,7 @@ export async function createApp(options: AppOptions): Promise<App> {
           im_account_id: string | null
           im_thread_id: string | null
           im_session_id: string | null
+          im_session_version: number | null
           im_reply_handle_json: string | null
           required_labels_json: string
           allowed_models_json: string | null
@@ -4968,7 +5187,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         if (currentRunId !== null) {
           parentRun = await tx.get(
             `SELECT id, job_id, triggered_by, user_id, device_id, parent_run_id, status, cancelled, gateway_key_sealed, im_provider, im_chat_id,
-                    im_account_id, im_thread_id, im_session_id, im_reply_handle_json,
+                    im_account_id, im_thread_id, im_session_id, im_session_version, im_reply_handle_json,
                     required_labels_json, allowed_models_json, default_model, allowed_mcp_ids_json,
                     allowed_skill_ids_json, allowed_kb_space_ids_json, kb_preload_files,
                     security_profile, permission_mode, timeout_seconds
@@ -5037,12 +5256,12 @@ export async function createApp(options: AppOptions): Promise<App> {
         await tx.run(
           `INSERT INTO task_runs (
              id, tenant_id, job_id, trigger_kind, triggered_by, user_id, runner_id, device_id, target_workspace_id,
-             parent_run_id, handed_off_to_run_id, im_provider, im_chat_id, im_account_id, im_thread_id, im_session_id, im_reply_handle_json,
+             parent_run_id, handed_off_to_run_id, im_provider, im_chat_id, im_account_id, im_thread_id, im_session_id, im_session_version, im_reply_handle_json,
              required_labels_json, allowed_models_json, default_model, allowed_mcp_ids_json,
              allowed_skill_ids_json, allowed_kb_space_ids_json, kb_preload_files,
              security_profile, permission_mode, timeout_seconds, gateway_key_sealed, gateway_key_hash, dsh_session_id,
              prompt, status, attempt, max_attempts, queued_at
-           ) VALUES ($1, $2, $3, 'escalation_resume', $4, $5, NULL, $6, $7, $8, NULL, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, NULL, NULL, $25, $26, 'queued', 0, 1, $27)`,
+           ) VALUES ($1, $2, $3, 'escalation_resume', $4, $5, NULL, $6, $7, $8, NULL, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, NULL, NULL, $26, $27, 'queued', 0, 1, $28)`,
           [
             resumeRunId,
             store.tenantId,
@@ -5057,6 +5276,7 @@ export async function createApp(options: AppOptions): Promise<App> {
             parentRun?.im_account_id ?? null,
             parentRun?.im_thread_id ?? null,
             parentRun?.im_session_id ?? null,
+            parentRun?.im_session_version ?? null,
             parentRun?.im_reply_handle_json ?? null,
             parentRun?.required_labels_json ?? '[]',
             parentRun?.allowed_models_json ?? null,
@@ -5076,8 +5296,8 @@ export async function createApp(options: AppOptions): Promise<App> {
 
         if (parentRun?.im_session_id !== undefined && parentRun.im_session_id !== null && parentRun.im_session_id !== '') {
           await tx.run(
-            'UPDATE im_chat_sessions SET active_run_id = $1, last_run_id = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4',
-            [resumeRunId, now, store.tenantId, parentRun.im_session_id],
+            'UPDATE im_chat_sessions SET active_run_id = $1, last_run_id = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4 AND active_run_id = $5',
+            [resumeRunId, now, store.tenantId, parentRun.im_session_id, parentRun.id],
           )
         }
 
@@ -5321,6 +5541,12 @@ export async function createApp(options: AppOptions): Promise<App> {
       ? rawStatus as ApprovalRequestStatus
       : undefined
     const runId = ctx.url.searchParams.get('runId') ?? undefined
+    const rawSort = ctx.url.searchParams.get('sort')
+    const sort: 'expires_asc' | 'created_desc' = rawSort === 'expires_asc' || rawSort === 'created_desc'
+      ? rawSort
+      : (status === 'pending' ? 'expires_asc' : 'created_desc')
+    const limit = parseBoundedInt(ctx.url.searchParams.get('limit'), 100, 1, 200)
+    const cursor = decodeTsIdCursor(ctx.url.searchParams.get('cursor'))
     const actor = await resolvePersonApprovalActor(person)
     const rawApprovals = await approvalStore.listApprovals({
       userId: person.id,
@@ -5328,10 +5554,21 @@ export async function createApp(options: AppOptions): Promise<App> {
       ownedServiceAccountIds: actor.ownedServiceAccountIds,
       ...(status !== undefined ? { status } : {}),
       ...(runId !== undefined ? { runId } : {}),
-      limit: parseBoundedInt(ctx.url.searchParams.get('limit'), 100, 1, 200),
+      sort,
+      ...(cursor !== undefined ? { cursor } : {}),
+      limit: limit + 1,
     })
-    const approvals = await approvalStore.attachActorCapabilities(rawApprovals, actor)
-    sendJson(ctx.res, 200, { approvals })
+    const hasMore = rawApprovals.length > limit
+    const pageRows = rawApprovals.slice(0, limit)
+    const approvals = await approvalStore.attachActorCapabilities(pageRows, actor)
+    const last = approvals.length > 0 ? approvals[approvals.length - 1] : undefined
+    const nextCursor = hasMore && last !== undefined
+      ? encodeTsIdCursor(
+          sort === 'expires_asc' ? Date.parse(last.expiresAt) : Date.parse(last.createdAt),
+          last.id,
+        )
+      : null
+    sendJson(ctx.res, 200, { approvals, hasMore, nextCursor })
   })
 
   router.post(API.approvals + '/screenshot', async (ctx) => {
@@ -5403,7 +5640,10 @@ export async function createApp(options: AppOptions): Promise<App> {
       screenshotSha256: typeof rec['screenshotSha256'] === 'string' ? rec['screenshotSha256'] : null,
       ...(typeof rec['timeoutSeconds'] === 'number' ? { timeoutSeconds: rec['timeoutSeconds'] } : {}),
     }
-    const created = await approvalStore.createApproval(person.id, input, Date.now(), { uploadedBy: person.id })
+    const created = await approvalStore.createApproval(person.id, input, Date.now(), {
+      uploadedBy: person.id,
+      requireActiveExecution: true,
+    })
     await store.audit({
       actorType: 'device',
       actorId: person.id,
@@ -9579,6 +9819,39 @@ export async function createApp(options: AppOptions): Promise<App> {
     return parsed
   }
 
+  function parseExpectedRevisionHeader(ctx: Context): number | undefined {
+    const raw = decodeKbHeader(ctx.req.headers['x-kb-expected-revision']) ?? ctx.url.searchParams.get('expectedRevision') ?? undefined
+    if (raw === undefined || raw.trim() === '') return undefined
+    const trimmed = raw.trim()
+    if (!/^\d+$/.test(trimmed)) throw new HttpError(400, 'invalid_expected_revision')
+    const parsed = Number(trimmed)
+    if (!Number.isSafeInteger(parsed) || parsed < 0) throw new HttpError(400, 'invalid_expected_revision')
+    return parsed
+  }
+
+  function parseExpectedSpaceIdHeader(ctx: Context): string | undefined {
+    const raw = decodeKbHeader(ctx.req.headers['x-kb-expected-space-id']) ?? ctx.url.searchParams.get('expectedSpaceId') ?? undefined
+    if (raw === undefined) return undefined
+    const trimmed = raw.trim()
+    return trimmed === '' ? undefined : trimmed
+  }
+
+  function parseOptionalSafeIntBody(value: unknown, code: string): number | undefined {
+    if (value === undefined) return undefined
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+      throw new HttpError(400, code)
+    }
+    return value
+  }
+
+  function parseOptionalNonEmptyStringBody(value: unknown, code: string): string | undefined {
+    if (value === undefined) return undefined
+    if (typeof value !== 'string' || value.trim() === '') {
+      throw new HttpError(400, code)
+    }
+    return value.trim()
+  }
+
   function parseTagsHeader(ctx: Context): string[] | undefined {
     const raw = decodeKbHeader(ctx.req.headers['x-kb-tags'])
     if (raw === undefined) return undefined
@@ -9610,7 +9883,7 @@ export async function createApp(options: AppOptions): Promise<App> {
 
   function formatDocAdmin(doc: {
     id: string; space_id: string; rel_path: string; title: string; mime_type: string; sha256: string;
-    size_bytes: number; current_version: number; tags: string; summary: string | null;
+    size_bytes: number; current_version: number; doc_revision?: number; tags: string; summary: string | null;
     created_by: string | null; updated_by: string | null; created_at: number; updated_at: number; deleted_at: number | null;
   }) {
     return {
@@ -9622,6 +9895,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       sha256: doc.sha256,
       sizeBytes: Number(doc.size_bytes),
       currentVersion: Number(doc.current_version),
+      docRevision: Number(doc.doc_revision ?? doc.current_version),
       tags: knowledgeStore.parseTags(doc.tags),
       summary: doc.summary,
       createdBy: doc.created_by,
@@ -10001,6 +10275,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const summary = decodeKbHeader(ctx.req.headers['x-kb-summary']) ?? undefined
     const tags = parseTagsHeader(ctx)
     const expectedVersion = parseExpectedVersionHeader(ctx)
+    const expectedRevision = parseExpectedRevisionHeader(ctx)
     const staged = await knowledgeStore.stageStreamToTemp(ctx.req, { spaceId, relPath })
     try {
       const { document, created } = await knowledgeStore.saveUploadedDocument({
@@ -10011,6 +10286,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         ...(summary !== undefined ? { summary } : {}),
         ...(tags !== undefined ? { tags } : {}),
         ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
         staged,
         actorId: person.id,
         bumpRevision: true,
@@ -10051,9 +10327,8 @@ export async function createApp(options: AppOptions): Promise<App> {
       await store.audit({ actorType: 'user', actorId: person.id, action: 'kb.access.denied', target: truncateAuditTarget(crossSpace ? targetSpaceId : spaceId), detail: { reason: 'maintain_required' } })
       throw error
     }
-    const expectedVersion = typeof body['expectedVersion'] === 'number' && Number.isSafeInteger(body['expectedVersion']) && body['expectedVersion'] >= 0
-      ? body['expectedVersion']
-      : undefined
+    const expectedVersion = parseOptionalSafeIntBody(body['expectedVersion'], 'invalid_expected_version')
+    const expectedRevision = parseOptionalSafeIntBody(body['expectedRevision'], 'invalid_expected_revision')
     const { document, moved } = await knowledgeStore.updateDocument({
       docId,
       spaceId,
@@ -10063,6 +10338,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       ...(body['tags'] !== undefined ? { tags: body['tags'] } : {}),
       ...(body['summary'] !== undefined ? { summary: body['summary'] } : {}),
       ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+      ...(expectedRevision !== undefined ? { expectedRevision } : {}),
       actorId: person.id,
     })
     await store.audit({
@@ -10092,7 +10368,13 @@ export async function createApp(options: AppOptions): Promise<App> {
       throw error
     }
     const expectedVersion = parseExpectedVersionHeader(ctx)
-    const deleted = await knowledgeStore.deleteDocument(docId, spaceId, expectedVersion)
+    const expectedRevision = parseExpectedRevisionHeader(ctx)
+    const deleted = await knowledgeStore.deleteDocument(
+      docId,
+      spaceId,
+      expectedVersion,
+      expectedRevision !== undefined ? { expectedRevision } : undefined,
+    )
     await store.audit({
       actorType: 'user',
       actorId: person.id,
@@ -10898,7 +11180,12 @@ export async function createApp(options: AppOptions): Promise<App> {
         : {},
       screenshotSha256: typeof rec['screenshotSha256'] === 'string' ? rec['screenshotSha256'] : null,
       ...(typeof rec['timeoutSeconds'] === 'number' ? { timeoutSeconds: rec['timeoutSeconds'] } : {}),
-    }, Date.now(), { uploadedBy: `runner:${runner.id}` })
+    }, Date.now(), {
+      uploadedBy: `runner:${runner.id}`,
+      requireActiveExecution: true,
+      expectedRunnerId: runner.id,
+      ...(leaseToken !== undefined ? { expectedLeaseToken: leaseToken } : {}),
+    })
     await store.audit({
       actorType: 'system',
       actorId: runner.id,
@@ -11186,8 +11473,16 @@ export async function createApp(options: AppOptions): Promise<App> {
 
   const formatAdminScheduleBase = (j: Awaited<ReturnType<typeof automationStore.listJobs>>[number]) => {
     const isPersonal = j.source_kind === 'personal_synced'
+    const safeNextRunAt = j.next_run_at !== null && isSafeScheduleEpochMs(Number(j.next_run_at))
+      ? Number(j.next_run_at)
+      : null
+    const safeLastRunAt = j.last_run_at !== null && isSafeScheduleEpochMs(Number(j.last_run_at))
+      ? Number(j.last_run_at)
+      : null
     return {
       ...j,
+      next_run_at: safeNextRunAt,
+      last_run_at: safeLastRunAt,
       prompt: isPersonal ? '' : j.prompt,
       promptPrivate: isPersonal,
       enabled: j.enabled === 1,
@@ -11354,9 +11649,12 @@ export async function createApp(options: AppOptions): Promise<App> {
     let valid = false
     let error: string | undefined
     let nextRuns: number[] = []
+    let noFutureRunReason: string | undefined
     if ((SCHEDULE_KINDS as readonly string[]).includes(scheduleKindRaw) && scheduleExpr !== '') {
       try {
-        nextRuns = previewScheduleRuns(scheduleKindRaw as ScheduleKind, scheduleExpr, timeZone, 3)
+        const preview = previewScheduleRunsDetailed(scheduleKindRaw as ScheduleKind, scheduleExpr, timeZone, 3)
+        nextRuns = preview.runs
+        noFutureRunReason = preview.noFutureRunReason
         valid = true
       } catch (err) {
         error = err instanceof Error ? err.message : String(err)
@@ -11385,6 +11683,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       valid,
       ...(error !== undefined ? { error } : {}),
       nextRuns,
+      ...(noFutureRunReason !== undefined ? { noFutureRunReason } : {}),
       ...(dispatch !== undefined ? { dispatch } : {}),
       ...(archivePermissionOk !== undefined ? { archivePermissionOk } : {}),
     })
@@ -11626,14 +11925,25 @@ export async function createApp(options: AppOptions): Promise<App> {
 
   router.get('/admin/api/runs', async (ctx) => {
     await requireFullRead(ctx)
-    const runs = await automationStore.listRuns({
+    const limit = parseBoundedInt(ctx.url.searchParams.get('limit'), 100, 1, 200)
+    const rawCursor = ctx.url.searchParams.get('cursor')
+    const cursor = decodeTsIdCursor(rawCursor)
+    const paginated = ctx.url.searchParams.get('paginated') === '1' || (rawCursor !== null && rawCursor.trim() !== '')
+    const rawRuns = await automationStore.listRuns({
       status: ctx.url.searchParams.get('status') ?? undefined,
       jobId: ctx.url.searchParams.get('jobId') ?? undefined,
       userId: ctx.url.searchParams.get('userId') ?? undefined,
       runnerId: ctx.url.searchParams.get('runnerId') ?? undefined,
       deniedOnly: ctx.url.searchParams.get('deniedOnly') === '1',
-      limit: parseBoundedInt(ctx.url.searchParams.get('limit'), 100, 1, 200),
+      ...(cursor !== undefined ? { cursor: { queuedAt: cursor.ts, id: cursor.id } } : {}),
+      limit: limit + 1,
     })
+    const hasMore = rawRuns.length > limit
+    const runs = rawRuns.slice(0, limit)
+    const last = runs.length > 0 ? runs[runs.length - 1] : undefined
+    const nextCursor = hasMore && last !== undefined
+      ? encodeTsIdCursor(Number(last.queued_at), last.id)
+      : null
     const deviceIds = [...new Set(runs.map((r) => r.device_id).filter((v): v is string => v !== null))]
     const [jobs, runners, accounts, deviceRows, queueDiagByRun] = await Promise.all([
       automationStore.listJobs(),
@@ -11652,7 +11962,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const userById = new Map(accounts.map(u => [u.id, u.name]))
     const accountKindById = new Map(accounts.map(u => [u.id, u.account_kind === 'service' ? 'service' as const : 'human' as const]))
     const deviceById = new Map(deviceRows.map(d => [d.id, d.hostname ?? d.id]))
-    sendJson(ctx.res, 200, runs.map(r => {
+    const mapped = runs.map(r => {
       const subjectAccountKind = accountKindById.get(r.user_id) ?? 'human'
       return {
         ...formatAdminRunBase(r, subjectAccountKind),
@@ -11663,7 +11973,14 @@ export async function createApp(options: AppOptions): Promise<App> {
         kbPreloadFiles: r.kb_preload_files === 1,
         queueDiagnostic: queueDiagByRun.get(r.id) ?? null,
       }
-    }))
+    })
+    ctx.res.setHeader('x-has-more', hasMore ? '1' : '0')
+    if (nextCursor !== null) ctx.res.setHeader('x-next-cursor', nextCursor)
+    if (paginated) {
+      sendJson(ctx.res, 200, { runs: mapped, hasMore, nextCursor })
+      return
+    }
+    sendJson(ctx.res, 200, mapped)
   })
 
   router.get('/admin/api/runs/:id', async (ctx) => {
@@ -11679,6 +11996,16 @@ export async function createApp(options: AppOptions): Promise<App> {
       canManageSystem: caps.canManageSystem,
       canManageSecurity: caps.canManageSecurity,
     }
+    const channel = ctx.url.searchParams.get('channel') ?? undefined
+    const eventOrder: 'asc' | 'desc' = (ctx.url.searchParams.get('eventOrder') ?? ctx.url.searchParams.get('order')) === 'desc' ? 'desc' : 'asc'
+    const eventLimit = parseBoundedInt(
+      ctx.url.searchParams.get('eventLimit') ?? ctx.url.searchParams.get('limit'),
+      200,
+      1,
+      500,
+    )
+    const eventCursor = decodeRunEventCursor(ctx.url.searchParams.get('eventCursor'))
+    const includePayload = ctx.url.searchParams.get('includePayload') === '1'
     const [user, job, runner, devRow, queueDiagByRun] = await Promise.all([
       store.user(run.user_id),
       run.job_id !== null ? automationStore.getJob(run.job_id) : Promise.resolve(undefined),
@@ -11691,15 +12018,19 @@ export async function createApp(options: AppOptions): Promise<App> {
     const queueDiagnostic = queueDiagByRun.get(run.id) ?? null
     const subjectAccountKind: 'human' | 'service' = user?.account_kind === 'service' ? 'service' : 'human'
     const isPrivateMemberRun = subjectAccountKind !== 'service'
+    const liveUsagePromise = shouldFetchLiveRunUsage(run)
+      ? automationStore.summarizeRunUsage(run.id)
+      : Promise.resolve(undefined)
     if (isPrivateMemberRun) {
-      const [artifactCountRow, rawApprovals] = await Promise.all([
+      const [artifactCountRow, rawApprovals, liveUsage] = await Promise.all([
         db.get<{ n: number }>('SELECT COUNT(*) AS n FROM task_run_artifacts WHERE tenant_id = $1 AND run_id = $2', [store.tenantId, id]),
         approvalStore.listApprovals({ runId: id, adminScopeForUserId: me.id, limit: 50 }),
+        liveUsagePromise,
       ])
       const approvals = await approvalStore.attachActorCapabilities(rawApprovals, actor)
       sendJson(ctx.res, 200, {
         run: {
-          ...formatAdminRunBase(run, subjectAccountKind),
+          ...overlayLiveRunUsage(formatAdminRunBase(run, subjectAccountKind), liveUsage),
           userName: user?.name ?? run.user_id,
           jobName: job?.name ?? null,
           runnerName: runner?.name ?? null,
@@ -11707,33 +12038,53 @@ export async function createApp(options: AppOptions): Promise<App> {
           queueDiagnostic,
         },
         events: [],
+        eventsMeta: {
+          totalCount: 0,
+          returnedCount: 0,
+          truncatedCount: 0,
+          hasMore: false,
+          nextCursor: null,
+          order: eventOrder,
+          truncatedByBytes: false,
+        },
         artifacts: [],
         artifactCount: Number(artifactCountRow?.n ?? 0),
         approvals,
       })
       return
     }
-    const [events, artifacts, rawApprovals] = await Promise.all([
-      automationStore.listRunEvents(id, { channel: ctx.url.searchParams.get('channel') ?? undefined }),
+    const [rawEvents, totalEventCount, artifacts, rawApprovals, liveUsage] = await Promise.all([
+      automationStore.listRunEvents(id, {
+        ...(channel !== undefined ? { channel } : {}),
+        order: eventOrder,
+        ...(eventCursor !== undefined ? { cursor: eventCursor } : {}),
+        limit: eventLimit + 1,
+      }),
+      automationStore.countRunEvents(id, channel),
       automationStore.listRunArtifacts(id),
       approvalStore.listApprovals({ runId: id, adminScopeForUserId: me.id, limit: 50 }),
+      liveUsagePromise,
     ])
+    const { events, eventsMeta } = projectRunEventsPage(rawEvents, {
+      limit: eventLimit,
+      totalCount: totalEventCount,
+      order: eventOrder,
+      maxBytes: DEFAULT_RUN_DETAIL_EVENTS_MAX_BYTES,
+      inlinePayloadMaxBytes: DEFAULT_INLINE_EVENT_PAYLOAD_MAX_BYTES,
+      includePayload,
+    })
     const approvals = await approvalStore.attachActorCapabilities(rawApprovals, actor)
     sendJson(ctx.res, 200, {
       run: {
-        ...formatAdminRunBase(run, subjectAccountKind),
+        ...overlayLiveRunUsage(formatAdminRunBase(run, subjectAccountKind), liveUsage),
         userName: user?.name ?? run.user_id,
         jobName: job?.name ?? null,
         runnerName: runner?.name ?? null,
         deviceName: run.device_id !== null ? (devRow?.hostname ?? run.device_id) : null,
         queueDiagnostic,
       },
-      events: events.map(e => ({
-        ...e,
-        payload: ((): unknown => {
-          try { return JSON.parse(e.payload_json) } catch { return {} }
-        })(),
-      })),
+      events,
+      eventsMeta,
       artifacts: artifacts.map(a => ({
         ...a,
         sizeBytes: Number(a.size_bytes),
@@ -11742,6 +12093,71 @@ export async function createApp(options: AppOptions): Promise<App> {
       artifactCount: artifacts.length,
       approvals,
     })
+  })
+
+  router.get('/admin/api/runs/:id/events', async (ctx) => {
+    const { caps } = await requireConsoleSession(ctx)
+    if (caps.consoleScope !== 'full') throw new HttpError(403, 'kb_manager_scope_only')
+    const id = ctx.params['id'] ?? ''
+    const run = await automationStore.getRun(id)
+    if (run === undefined) throw new HttpError(404, 'run_not_found')
+    const user = await store.user(run.user_id)
+    const subjectAccountKind: 'human' | 'service' = user?.account_kind === 'service' ? 'service' : 'human'
+    const order: 'asc' | 'desc' = ctx.url.searchParams.get('order') === 'desc' ? 'desc' : 'asc'
+    if (subjectAccountKind !== 'service') {
+      sendJson(ctx.res, 200, {
+        events: [],
+        eventsMeta: {
+          totalCount: 0,
+          returnedCount: 0,
+          truncatedCount: 0,
+          hasMore: false,
+          nextCursor: null,
+          order,
+          truncatedByBytes: false,
+        },
+      })
+      return
+    }
+    const channel = ctx.url.searchParams.get('channel') ?? undefined
+    const limit = parseBoundedInt(ctx.url.searchParams.get('limit'), 200, 1, 500)
+    const cursor = decodeRunEventCursor(ctx.url.searchParams.get('cursor'))
+    const includePayload = ctx.url.searchParams.get('includePayload') === '1'
+    const [rawEvents, totalEventCount] = await Promise.all([
+      automationStore.listRunEvents(id, {
+        ...(channel !== undefined ? { channel } : {}),
+        order,
+        ...(cursor !== undefined ? { cursor } : {}),
+        limit: limit + 1,
+      }),
+      automationStore.countRunEvents(id, channel),
+    ])
+    const page = projectRunEventsPage(rawEvents, {
+      limit,
+      totalCount: totalEventCount,
+      order,
+      maxBytes: DEFAULT_RUN_EVENTS_PAGE_MAX_BYTES,
+      inlinePayloadMaxBytes: DEFAULT_INLINE_EVENT_PAYLOAD_MAX_BYTES,
+      includePayload,
+    })
+    sendJson(ctx.res, 200, page)
+  })
+
+  router.get('/admin/api/runs/:id/events/:eventId', async (ctx) => {
+    const { caps } = await requireConsoleSession(ctx)
+    if (caps.consoleScope !== 'full') throw new HttpError(403, 'kb_manager_scope_only')
+    const id = ctx.params['id'] ?? ''
+    const eventId = ctx.params['eventId'] ?? ''
+    const run = await automationStore.getRun(id)
+    if (run === undefined) throw new HttpError(404, 'run_not_found')
+    const user = await store.user(run.user_id)
+    const subjectAccountKind: 'human' | 'service' = user?.account_kind === 'service' ? 'service' : 'human'
+    if (subjectAccountKind !== 'service') {
+      throw new HttpError(403, 'member_content_private', 'member task events are private to the owning member')
+    }
+    const row = await automationStore.getRunEventById(id, eventId)
+    if (row === undefined) throw new HttpError(404, 'event_not_found')
+    sendJson(ctx.res, 200, { event: projectRunEvent(row, { includePayload: true }) })
   })
 
   router.post('/admin/api/runs/:id/cancel', async (ctx) => {
@@ -11769,12 +12185,22 @@ export async function createApp(options: AppOptions): Promise<App> {
     const kind = rawKind !== undefined && (APPROVAL_REQUEST_KINDS as readonly string[]).includes(rawKind)
       ? rawKind as ApprovalRequestKind
       : undefined
+    const rawSort = ctx.url.searchParams.get('sort')
+    const sort: 'expires_asc' | 'created_desc' = rawSort === 'expires_asc' || rawSort === 'created_desc'
+      ? rawSort
+      : (status === 'pending' ? 'expires_asc' : 'created_desc')
+    const limit = parseBoundedInt(ctx.url.searchParams.get('limit'), 100, 1, 200)
+    const cursor = decodeTsIdCursor(ctx.url.searchParams.get('cursor'))
     const rawApprovals = await approvalStore.listApprovals({
       adminScopeForUserId: me.id,
       ...(status !== undefined ? { status } : {}),
       ...(kind !== undefined ? { kind } : {}),
-      limit: parseBoundedInt(ctx.url.searchParams.get('limit'), 100, 1, 200),
+      sort,
+      ...(cursor !== undefined ? { cursor } : {}),
+      limit: limit + 1,
     })
+    const hasMore = rawApprovals.length > limit
+    const pageRows = rawApprovals.slice(0, limit)
     const actor: ApprovalActor = {
       userId: me.id,
       isAdmin: true,
@@ -11782,8 +12208,15 @@ export async function createApp(options: AppOptions): Promise<App> {
       canManageSystem: caps.canManageSystem,
       canManageSecurity: caps.canManageSecurity,
     }
-    const approvals = await approvalStore.attachActorCapabilities(rawApprovals, actor)
-    sendJson(ctx.res, 200, { approvals })
+    const approvals = await approvalStore.attachActorCapabilities(pageRows, actor)
+    const last = approvals.length > 0 ? approvals[approvals.length - 1] : undefined
+    const nextCursor = hasMore && last !== undefined
+      ? encodeTsIdCursor(
+          sort === 'expires_asc' ? Date.parse(last.expiresAt) : Date.parse(last.createdAt),
+          last.id,
+        )
+      : null
+    sendJson(ctx.res, 200, { approvals, hasMore, nextCursor })
   })
 
   router.get('/admin/api/approvals/:id', async (ctx) => {
@@ -12774,6 +13207,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     const summary = decodeKbHeader(ctx.req.headers['x-kb-summary']) ?? undefined
     const tags = parseTagsHeader(ctx)
     const expectedVersion = parseExpectedVersionHeader(ctx)
+    const expectedRevision = parseExpectedRevisionHeader(ctx)
     const batchCommit = ctx.url.searchParams.get('batchCommit')
     const bumpRevision = batchCommit !== '0'
     const staged = await knowledgeStore.stageStreamToTemp(ctx.req, { spaceId, relPath })
@@ -12786,6 +13220,7 @@ export async function createApp(options: AppOptions): Promise<App> {
         ...(summary !== undefined ? { summary } : {}),
         ...(tags !== undefined ? { tags } : {}),
         ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
         staged,
         actorId: me.id,
         bumpRevision,
@@ -12829,12 +13264,19 @@ export async function createApp(options: AppOptions): Promise<App> {
     const { me, caps } = await requireConsoleSession(ctx)
     if (me.role === 'auditor') throw new HttpError(403, 'read_only')
     const docId = ctx.params['docId'] ?? ''
+    const body = await readJsonObject(ctx.req)
+    const expectedSpaceId = parseOptionalNonEmptyStringBody(body['expectedSpaceId'], 'invalid_kb_space')
+    if (expectedSpaceId !== undefined && !canManageKbSpaceContent(me, caps, expectedSpaceId)) {
+      throw new HttpError(403, 'kb_forbidden', 'manage permission required')
+    }
     const existing = await knowledgeStore.getDocument(docId)
     if (existing === undefined || existing.document.deleted_at !== null) throw new HttpError(404, 'kb_document_not_found', 'document not found')
+    if (expectedSpaceId !== undefined && existing.document.space_id !== expectedSpaceId) {
+      throw new HttpError(409, 'kb_version_conflict', 'document moved or space mismatch')
+    }
     if (!canManageKbSpaceContent(me, caps, existing.document.space_id)) {
       throw new HttpError(403, 'kb_forbidden', 'manage permission required')
     }
-    const body = await readJsonObject(ctx.req)
     const rawTargetSpaceId = body['targetSpaceId']
     if (rawTargetSpaceId !== undefined && (typeof rawTargetSpaceId !== 'string' || rawTargetSpaceId.trim() === '')) {
       throw new HttpError(400, 'invalid_kb_space', 'targetSpaceId must be a non-empty string')
@@ -12844,18 +13286,18 @@ export async function createApp(options: AppOptions): Promise<App> {
     if (crossSpace && !canManageKbSpaceContent(me, caps, targetSpaceId)) {
       throw new HttpError(403, 'kb_forbidden', 'manage permission required for target space')
     }
-    const expectedVersion = typeof body['expectedVersion'] === 'number' && Number.isInteger(body['expectedVersion'])
-      ? body['expectedVersion']
-      : undefined
+    const expectedVersion = parseOptionalSafeIntBody(body['expectedVersion'], 'invalid_expected_version')
+    const expectedRevision = parseOptionalSafeIntBody(body['expectedRevision'], 'invalid_expected_revision')
     const { document, moved } = await knowledgeStore.updateDocument({
       docId,
-      spaceId: existing.document.space_id,
+      ...(expectedSpaceId !== undefined ? { expectedSpaceId } : { spaceId: existing.document.space_id }),
       ...(crossSpace ? { targetSpaceId } : {}),
       ...(body['relPath'] !== undefined ? { relPath: body['relPath'] } : {}),
       ...(body['title'] !== undefined ? { title: body['title'] } : {}),
       ...(body['tags'] !== undefined ? { tags: body['tags'] } : {}),
       ...(body['summary'] !== undefined ? { summary: body['summary'] } : {}),
       ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+      ...(expectedRevision !== undefined ? { expectedRevision } : {}),
       actorId: me.id,
     })
     await store.audit({
@@ -12876,13 +13318,29 @@ export async function createApp(options: AppOptions): Promise<App> {
     const { me, caps } = await requireConsoleSession(ctx)
     if (me.role === 'auditor') throw new HttpError(403, 'read_only')
     const docId = ctx.params['docId'] ?? ''
+    const expectedSpaceId = parseExpectedSpaceIdHeader(ctx)
+    if (expectedSpaceId !== undefined && !canManageKbSpaceContent(me, caps, expectedSpaceId)) {
+      throw new HttpError(403, 'kb_forbidden', 'manage permission required')
+    }
     const existing = await knowledgeStore.getDocument(docId)
     if (existing === undefined || existing.document.deleted_at !== null) throw new HttpError(404, 'kb_document_not_found', 'document not found')
+    if (expectedSpaceId !== undefined && existing.document.space_id !== expectedSpaceId) {
+      throw new HttpError(409, 'kb_version_conflict', 'document moved or space mismatch')
+    }
     if (!canManageKbSpaceContent(me, caps, existing.document.space_id)) {
       throw new HttpError(403, 'kb_forbidden', 'manage permission required')
     }
     const expectedVersion = parseExpectedVersionHeader(ctx)
-    const deleted = await knowledgeStore.deleteDocument(docId, existing.document.space_id, expectedVersion)
+    const expectedRevision = parseExpectedRevisionHeader(ctx)
+    const deleted = await knowledgeStore.deleteDocument(
+      docId,
+      expectedSpaceId !== undefined ? undefined : existing.document.space_id,
+      expectedVersion,
+      {
+        ...(expectedSpaceId !== undefined ? { expectedSpaceId } : {}),
+        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+      },
+    )
     await store.audit({
       actorType: 'admin',
       actorId: me.id,
@@ -12925,20 +13383,36 @@ export async function createApp(options: AppOptions): Promise<App> {
     const { me, caps } = await requireConsoleSession(ctx)
     if (me.role === 'auditor') throw new HttpError(403, 'read_only')
     const docId = ctx.params['docId'] ?? ''
+    const body = await readJsonObject(ctx.req)
+    const expectedSpaceId = parseOptionalNonEmptyStringBody(body['expectedSpaceId'], 'invalid_kb_space')
+    if (expectedSpaceId !== undefined && !canManageKbSpaceContent(me, caps, expectedSpaceId)) {
+      throw new HttpError(403, 'kb_forbidden', 'manage permission required')
+    }
     const existing = await knowledgeStore.getDocument(docId)
     if (existing === undefined || existing.document.deleted_at !== null) throw new HttpError(404, 'kb_document_not_found', 'document not found')
+    if (expectedSpaceId !== undefined && existing.document.space_id !== expectedSpaceId) {
+      throw new HttpError(409, 'kb_version_conflict', 'document moved or space mismatch')
+    }
     if (!canManageKbSpaceContent(me, caps, existing.document.space_id)) {
       throw new HttpError(403, 'kb_forbidden', 'manage permission required')
     }
-    const body = await readJsonObject(ctx.req)
     const targetVersion = body['version']
     if (typeof targetVersion !== 'number' || !Number.isInteger(targetVersion) || targetVersion < 1) {
       throw new HttpError(400, 'invalid_version', 'version must be a positive integer')
     }
-    const expectedVersion = typeof body['expectedVersion'] === 'number' && Number.isInteger(body['expectedVersion'])
-      ? body['expectedVersion']
-      : undefined
-    const updated = await knowledgeStore.rollbackDocument(docId, targetVersion, expectedVersion, me.id, existing.document.space_id)
+    const expectedVersion = parseOptionalSafeIntBody(body['expectedVersion'], 'invalid_expected_version')
+    const expectedRevision = parseOptionalSafeIntBody(body['expectedRevision'], 'invalid_expected_revision')
+    const updated = await knowledgeStore.rollbackDocument(
+      docId,
+      targetVersion,
+      expectedVersion,
+      me.id,
+      expectedSpaceId !== undefined ? undefined : existing.document.space_id,
+      {
+        ...(expectedSpaceId !== undefined ? { expectedSpaceId } : {}),
+        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+      },
+    )
     await store.audit({
       actorType: 'admin',
       actorId: me.id,

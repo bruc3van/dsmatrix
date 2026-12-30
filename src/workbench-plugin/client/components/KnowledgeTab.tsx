@@ -455,10 +455,14 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
   const [newFolderName, setNewFolderName] = useState('')
   const [renameDialog, setRenameDialog] = useState<
     | { kind: 'folder'; fromPath: string; parentPath: string; originalName: string; value: string }
-    | { kind: 'doc'; docId: string; fromPath: string; parentPath: string; originalName: string; value: string }
+    | { kind: 'doc'; docId: string; fromPath: string; parentPath: string; originalName: string; value: string; expectedVersion: number; expectedRevision?: number }
     | null
   >(null)
-  const [deleteDialog, setDeleteDialog] = useState<{ kind: 'doc'; docId: string; name: string } | { kind: 'folder'; path: string; recursive: boolean } | null>(null)
+  const [deleteDialog, setDeleteDialog] = useState<
+    | { kind: 'doc'; docId: string; name: string; expectedVersion: number; expectedRevision?: number }
+    | { kind: 'folder'; path: string; recursive: boolean }
+    | null
+  >(null)
   const [sharersDialog, setSharersDialog] = useState<{ spaceId: string; pathPrefix: string; members: WorkbenchKnowledgeSpaceMember[]; selectedIds: Set<string>; query: string; loading: boolean } | null>(null)
   const sharersRequestIdRef = useRef(0)
   const activeSpaceIdRef = useRef<string | null>(null)
@@ -1135,9 +1139,22 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
     try {
       const res = renameDialog.kind === 'folder'
         ? await actions?.renameFolder?.(activeSpace.id, renameDialog.fromPath, nextPath)
-        : await actions?.moveDocument?.(activeSpace.id, renameDialog.docId, nextPath)
+        : await actions?.moveDocument?.(activeSpace.id, renameDialog.docId, nextPath, undefined, {
+            expectedVersion: renameDialog.expectedVersion,
+            ...(renameDialog.expectedRevision !== undefined ? { expectedRevision: renameDialog.expectedRevision } : {}),
+          })
       if (!mountedRef.current) return
       if (res === undefined || !res.ok) {
+        if (res?.errorCode === 'kb_version_conflict') {
+          await actions?.syncNow()
+          if (!mountedRef.current) return
+          setRenameDialog(null)
+          setModalError(null)
+          loadedSpaceKeyRef.current = ''
+          setSyncEpoch(n => n + 1)
+          setFeedback({ text: res.error ?? t('wb.kb.err.versionConflict'), isError: true })
+          return
+        }
         setModalError(res?.error ?? t('wb.kb.opFail'))
         return
       }
@@ -1167,10 +1184,23 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
     setFeedback(null)
     try {
       const res = deleteDialog.kind === 'doc'
-        ? await actions?.deleteDocument?.(activeSpace.id, deleteDialog.docId)
+        ? await actions?.deleteDocument?.(activeSpace.id, deleteDialog.docId, {
+            expectedVersion: deleteDialog.expectedVersion,
+            ...(deleteDialog.expectedRevision !== undefined ? { expectedRevision: deleteDialog.expectedRevision } : {}),
+          })
         : await actions?.deleteFolder?.(activeSpace.id, deleteDialog.path, deleteDialog.recursive)
       if (!mountedRef.current) return
       if (res === undefined || !res.ok) {
+        if (res?.errorCode === 'kb_version_conflict') {
+          await actions?.syncNow()
+          if (!mountedRef.current) return
+          setDeleteDialog(null)
+          setModalError(null)
+          loadedSpaceKeyRef.current = ''
+          setSyncEpoch(n => n + 1)
+          setFeedback({ text: res.error ?? t('wb.kb.err.versionConflict'), isError: true })
+          return
+        }
         setModalError(res?.error ?? t('wb.kb.opFail'))
         return
       }
@@ -1473,6 +1503,12 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
   }, [t])
   const handleCloseMoveModal = useCallback(() => {
     setMoveDialog(null)
+  }, [])
+  const handleMoveConflict = useCallback((message: string) => {
+    setMoveDialog(null)
+    loadedSpaceKeyRef.current = ''
+    setSyncEpoch(n => n + 1)
+    setFeedback({ text: message, isError: true })
   }, [])
   const handleMovedItem = useCallback((result: WorkbenchKbMoveResult) => {
     setMoveDialog(null)
@@ -1961,7 +1997,16 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
                                 onClick={() => {
                                   const parentPath = doc.relPath.includes('/') ? doc.relPath.slice(0, doc.relPath.lastIndexOf('/')) : ''
                                   const fileName = doc.relPath.split('/').at(-1) ?? doc.name
-                                  setRenameDialog({ kind: 'doc', docId: doc.id, fromPath: doc.relPath, parentPath, originalName: fileName, value: fileName })
+                                  setRenameDialog({
+                                    kind: 'doc',
+                                    docId: doc.id,
+                                    fromPath: doc.relPath,
+                                    parentPath,
+                                    originalName: fileName,
+                                    value: fileName,
+                                    expectedVersion: doc.version,
+                                    ...(doc.docRevision !== undefined ? { expectedRevision: doc.docRevision } : {}),
+                                  })
                                 }}
                               >
                                 {t('wb.kb.rename')}
@@ -1971,7 +2016,14 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
                                 className="dsh_wb_btn"
                                 onClick={() => {
                                   const fileName = doc.relPath.split('/').at(-1) ?? doc.name
-                                  setMoveDialog({ kind: 'doc', docId: doc.id, fromPath: doc.relPath, name: fileName })
+                                  setMoveDialog({
+                                    kind: 'doc',
+                                    docId: doc.id,
+                                    fromPath: doc.relPath,
+                                    name: fileName,
+                                    expectedVersion: doc.version,
+                                    ...(doc.docRevision !== undefined ? { expectedRevision: doc.docRevision } : {}),
+                                  })
                                 }}
                               >
                                 {t('wb.kb.move')}
@@ -1982,7 +2034,15 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
                             <button
                               type="button"
                               className="dsh_wb_btn is-danger"
-                              onClick={() => { setDeleteDialog({ kind: 'doc', docId: doc.id, name: doc.relPath }) }}
+                              onClick={() => {
+                                setDeleteDialog({
+                                  kind: 'doc',
+                                  docId: doc.id,
+                                  name: doc.relPath,
+                                  expectedVersion: doc.version,
+                                  ...(doc.docRevision !== undefined ? { expectedRevision: doc.docRevision } : {}),
+                                })
+                              }}
                             >
                               {t('wb.kb.delete')}
                             </button>
@@ -2475,6 +2535,7 @@ export function KnowledgeTab({ available, syncing, authError, spaces, creationPo
         t={t}
         onClose={handleCloseMoveModal}
         onMoved={handleMovedItem}
+        onConflict={handleMoveConflict}
       />
 
       {spaceManageModals}

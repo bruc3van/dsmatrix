@@ -915,15 +915,16 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
       listSessions: () => options.session.listSessions(),
       syncSessions: (payload) => options.session.syncSessions(payload),
       syncPersonalSchedules: (payload) => options.session.syncPersonalSchedules(payload),
+      syncPersonalScheduleChunk: (payload) => options.session.syncPersonalScheduleChunk(payload),
       syncNow: () => syncAndReconcile(),
       enterpriseAction: async (action) => {
         if (action === 'sync') return syncAndReconcile()
         return { ok: false, error: `unsupported_action:${action}` }
       },
       listComputerNodes: () => options.session.listComputerNodes(),
-      listSchedules: () => options.session.listSchedules(),
+      listSchedules: (opts) => options.session.listSchedules(opts),
       listRuns: (status) => options.session.listRuns(status),
-      getRunDetail: (runId) => options.session.getRunDetail(runId),
+      getRunDetail: (runId, opts) => options.session.getRunDetail(runId, opts),
       createRun: (payload) => options.session.createRun(payload),
       cancelRun: (runId, reason) => options.session.cancelRun(runId, reason),
       listApprovals: (status) => options.session.listApprovals(status),
@@ -1058,12 +1059,13 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
   // Single-slot serial device-run poller for web_managed / virtual_desktop nodes,
   // delegating to the unified device run executor (signedDesiredState verification,
   // per-run isolated headless execution, lease monitoring, and Host session continuation).
-  const executeLeasedDeviceRun = async (leased: RunnerLeasedRun): Promise<void> => {
+  const executeLeasedDeviceRun = async (leased: RunnerLeasedRun, leasedAtMono: number): Promise<void> => {
     const stateSnapshot = options.session.currentState()
     const runVncLeases: symbol[] = []
     try {
       const runResult = await executeDeviceLeasedRun({
         run: leased,
+        leasedAtMono,
         deviceId: stateSnapshot.deviceId,
         serverUrl: stateSnapshot.serverUrl,
         trustedKeys: stateSnapshot.keys,
@@ -1156,10 +1158,11 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
     while (!isWatchAborted()) {
       let pollDelayMs = 3_000
       try {
+        const pollStartedMono = performance.now()
         const polled = await options.session.pollDeviceRun(watchAbort.signal)
         pollDelayMs = Math.max(500, Math.min(15_000, polled.pollIntervalMs || 3_000))
         if (polled.run !== null && !isWatchAborted()) {
-          await executeLeasedDeviceRun(polled.run)
+          await executeLeasedDeviceRun(polled.run, pollStartedMono)
           continue
         }
       } catch (_pollErr) {

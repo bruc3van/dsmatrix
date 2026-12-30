@@ -31,6 +31,8 @@ import {
   type DeviceCodeStartResponse,
   type DeviceKind,
   type DeviceRunPollResponse,
+  type PersonalScheduleSyncChunkRequest,
+  type PersonalScheduleSyncChunkResponse,
   type PersonalScheduleSyncRequest,
   type PersonalScheduleSyncResponse,
   type PublicKeyRecord,
@@ -658,6 +660,10 @@ export class UserSessionClient {
     return this.requestJson<PersonalScheduleSyncResponse>('PUT', API.schedulesSync, payload)
   }
 
+  syncPersonalScheduleChunk(payload: PersonalScheduleSyncChunkRequest): Promise<PersonalScheduleSyncChunkResponse> {
+    return this.requestJson<PersonalScheduleSyncChunkResponse>('PUT', API.schedulesSyncChunks, payload)
+  }
+
   listComputerNodes(): Promise<{ nodes: ComputerNodeRecord[] }> {
     return this.requestJson<{ nodes: ComputerNodeRecord[] }>('GET', API.computerNodes)
   }
@@ -666,8 +672,20 @@ export class UserSessionClient {
     return this.requestJson('PATCH', `${API.computerNodes}/${encodeURIComponent(deviceId)}`, patch)
   }
 
-  listSchedules(): Promise<{ schedules: unknown[]; ownedServiceJobs?: unknown[] }> {
-    return this.requestJson<{ schedules: unknown[]; ownedServiceJobs?: unknown[] }>('GET', API.schedules)
+  listSchedules(options?: { cursor?: string; limit?: number; sourceDeviceId?: string }): Promise<{
+    schedules: unknown[]
+    ownedServiceJobs?: unknown[]
+    hasMore?: boolean
+    nextCursor?: string | null
+    totalCount?: number
+    sourceDevices?: unknown[]
+  }> {
+    const params = new URLSearchParams()
+    if (options?.cursor !== undefined && options.cursor !== '') params.set('cursor', options.cursor)
+    if (options?.sourceDeviceId !== undefined && options.sourceDeviceId !== '') params.set('sourceDeviceId', options.sourceDeviceId)
+    if (options?.limit !== undefined && Number.isFinite(options.limit)) params.set('limit', String(Math.floor(options.limit)))
+    const qs = params.toString()
+    return this.requestJson('GET', qs !== '' ? `${API.schedules}?${qs}` : API.schedules)
   }
 
   requestVncTicket(approvalId: string): Promise<{ ticket: string; url: string; expiresAt: string }> {
@@ -737,8 +755,17 @@ export class UserSessionClient {
     return this.requestJson<{ runs: unknown[]; ownedServiceRuns?: unknown[] }>('GET', API.runs + query)
   }
 
-  getRunDetail(runId: string): Promise<unknown> {
-    return this.requestJson('GET', `${API.runs}/${encodeURIComponent(runId)}`)
+  getRunDetail(
+    runId: string,
+    options?: { eventOrder?: 'asc' | 'desc'; eventCursor?: string; eventLimit?: number; channel?: string },
+  ): Promise<unknown> {
+    const params = new URLSearchParams()
+    if (options?.eventOrder !== undefined) params.set('eventOrder', options.eventOrder)
+    if (options?.eventCursor !== undefined && options.eventCursor !== '') params.set('eventCursor', options.eventCursor)
+    if (options?.eventLimit !== undefined && Number.isFinite(options.eventLimit)) params.set('eventLimit', String(Math.floor(options.eventLimit)))
+    if (options?.channel !== undefined && options.channel !== '') params.set('channel', options.channel)
+    const qs = params.toString()
+    return this.requestJson('GET', `${API.runs}/${encodeURIComponent(runId)}${qs !== '' ? `?${qs}` : ''}`)
   }
 
   createRun(payload: CreateMemberRunRequest): Promise<unknown> {

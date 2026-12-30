@@ -72,9 +72,6 @@
     "19de7ba7a0b4b928ad7a0f162fb9b829768ef80339fd807dff527f0eed31fd29": 1,
     "3cdfecc27b25fdd93c64eeeef3bb7bba6fdb2c3b165e927e0b70c33d6ab748b2": 1
   },
-  "src/pro/migration/web-to-desktop.ts": {
-    "e7a318ca496a69de3fa310bf3588be6f6cf3da52f1a13e03e60e29bc184e39e6": 1
-  },
   "src/pro/updater/index.ts": {
     "8127740ed07530871c208d3ce681b83e389198f7fe889f41826e8c9c733ec30c": 1,
     "b00596494a455a54d0b35b45173a75864f9da3367334eb0193b7e4a0046680e5": 2

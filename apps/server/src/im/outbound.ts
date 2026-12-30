@@ -26,6 +26,7 @@ import type { TaskRunArtifactRecord } from '../artifacts.ts'
 import type { AutomationStore, TaskRunRow } from '../automation-store.ts'
 import type { ServerConfig } from '../config.ts'
 import type { Role, Store, User } from '../store.ts'
+import { classifyUnrecoverableSessionResumeError } from './dispatch.ts'
 import { parseReplyHandle, type ImOutboundDeliveryRow, type ImStore } from './store.ts'
 import type { WebhookSender } from './webhooks.ts'
 
@@ -581,9 +582,10 @@ export function createImOutbound(deps: ImOutboundDeps) {
     sessionId?: string | null
     envelope: SemanticOutboundEnvelope
     replyHandle?: ReplyHandle
+    dedupKey?: string
     ttlMs?: number
     tryImmediate?: boolean
-  }): Promise<{ deliveryId: string; delivered: boolean }> {
+  }): Promise<{ deliveryId: string; delivered: boolean; alreadyExisted?: boolean }> {
     const safeEnvelope = await redactEnvelope(input.envelope)
     // Never persist raw attachment blobs in DB outbox rows when artifactId is present.
     const storedEnvelope: SemanticOutboundEnvelope = safeEnvelope.kind === 'attachment' && safeEnvelope.artifactId !== undefined
@@ -616,10 +618,14 @@ export function createImOutbound(deps: ImOutboundDeps) {
       ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
       envelope: storedEnvelope,
       ...(resolvedHandle !== undefined ? { replyHandle: resolvedHandle } : {}),
+      ...(input.dedupKey !== undefined ? { dedupKey: input.dedupKey } : {}),
       ...(effectiveTtlMs !== undefined ? { ttlMs: effectiveTtlMs } : {}),
       ...(input.tryImmediate !== false ? { nextAttemptAt: now + initialLeaseMs } : {}),
       now,
     })
+    if (row.alreadyExisted) {
+      return { deliveryId: row.id, delivered: row.status === 'sent', alreadyExisted: true }
+    }
     if (input.tryImmediate === false) {
       return { deliveryId: row.id, delivered: false }
     }
@@ -922,57 +928,91 @@ export function createImOutbound(deps: ImOutboundDeps) {
       ? `DSMatrix 任务${statusLabel}${jobName !== undefined ? ` · ${jobName}` : ''}`
       : `DSMatrix 任务已完成${jobName !== undefined ? ` · ${jobName}` : ''}`
     const publicBase = config.publicUrl.replace(/\/+$/u, '')
-    const readableError = run.error_summary !== null && run.error_summary !== ''
-      ? deps.formatErrorSummary(run.error_summary)
-      : ''
+    const sessionResumeFailure = classifyUnrecoverableSessionResumeError(run)
+    const hasImSession = run.im_session_id !== null && run.im_session_id !== ''
+    const readableError = sessionResumeFailure === 'corrupt'
+      ? (hasImSession
+        ? '历史会话日志校验失败，已自动重置当前对话上下文，请直接重新发送消息。'
+        : '历史会话日志校验失败，无法恢复，请开启新会话后重试。')
+      : sessionResumeFailure === 'not_found'
+        ? (hasImSession
+          ? '原会话已不存在，已自动重置当前对话上下文，请直接重新发送消息。'
+          : '目标历史会话不存在，请开启新会话后重试。')
+        : (run.error_summary !== null && run.error_summary !== ''
+          ? deps.formatErrorSummary(run.error_summary)
+          : '')
     const streamKey = `run:${run.parent_run_id ?? run.id}`
     const runReplyHandle = await resolveRunReplyHandle(run)
 
-    for (const target of targets.values()) {
+    for (const [targetKey, target] of targets.entries()) {
       const recipient = await store.user(target.targetUserId)
       const isAdminTarget = recipient !== undefined && isAdminRole(recipient.role)
       const imPolicy = recipient !== undefined ? await resolveImPolicy(recipient) : { personalDmEnabled: false, personalWeixinEnabled: false, replyBodyMode: 'status_only' as const }
       const lines: string[] = []
+      const trimmedReply = typeof run.final_reply_text === 'string' ? run.final_reply_text.trim() : ''
       const canIncludeReply = run.status === 'succeeded'
         && imPolicy.replyBodyMode === 'summary'
-        && typeof run.final_reply_text === 'string'
-        && run.final_reply_text.trim() !== ''
-      if (canIncludeReply) {
-        const trimmedReply = (run.final_reply_text as string).trim()
-        lines.push(
-          trimmedReply.length > MAX_REPLY_SUMMARY_CHARS
-            ? `${trimmedReply.slice(0, MAX_REPLY_SUMMARY_CHARS)}…\n（内容已截断，完整结果请点击下方链接查看）`
-            : trimmedReply,
-        )
-        lines.push('')
-      }
-      lines.push(`状态：${statusLabel}`)
-      if (durationSec !== undefined) lines.push(`耗时：${String(durationSec)} 秒`)
-      if (isAdminTarget && run.job_id !== null) {
-        lines.push(`Token：输入 ${String(run.input_tokens)} / 输出 ${String(run.output_tokens)}`)
-      }
-      if (artifacts.length > 0) lines.push(`输出文件：${String(artifacts.length)} 个`)
-      if (readableError !== '') lines.push(`说明：${readableError}`)
+        && trimmedReply !== ''
+      const isReplyTruncated = canIncludeReply && trimmedReply.length > MAX_REPLY_SUMMARY_CHARS
+      const canDeliverAttachments = canIncludeReply && (target.accountId !== '' || target.provider === 'feishu')
+      const deliveredAttachmentCount = canDeliverAttachments ? eligibleAttachments.length : 0
+      const hasUndeliveredArtifacts = artifacts.length > deliveredAttachmentCount
+      const isDirectConversationalReply = run.status === 'succeeded'
+        && run.job_id === null
+        && canIncludeReply
       const actionUrl = isAdminTarget
         ? `${publicBase}/console/#/runs/${encodeURIComponent(run.id)}`
         : `${publicBase}/app/`
+      let envelopeTitle = title
+      let envelopeActionUrl = actionUrl
+
+      if (isDirectConversationalReply) {
+        lines.push(
+          isReplyTruncated
+            ? `${trimmedReply.slice(0, MAX_REPLY_SUMMARY_CHARS)}…\n（内容已截断，完整结果请点击下方链接查看）`
+            : trimmedReply,
+        )
+        if (hasUndeliveredArtifacts) {
+          lines.push('')
+          lines.push(`输出文件：${String(artifacts.length)} 个`)
+        }
+        envelopeTitle = ''
+        envelopeActionUrl = (isReplyTruncated || hasUndeliveredArtifacts) ? actionUrl : ''
+      } else {
+        if (canIncludeReply) {
+          lines.push(
+            isReplyTruncated
+              ? `${trimmedReply.slice(0, MAX_REPLY_SUMMARY_CHARS)}…\n（内容已截断，完整结果请点击下方链接查看）`
+              : trimmedReply,
+          )
+          lines.push('')
+        }
+        lines.push(`状态：${statusLabel}`)
+        if (durationSec !== undefined) lines.push(`耗时：${String(durationSec)} 秒`)
+        if (isAdminTarget && run.job_id !== null) {
+          lines.push(`Token：输入 ${String(run.input_tokens)} / 输出 ${String(run.output_tokens)}`)
+        }
+        if (artifacts.length > 0) lines.push(`输出文件：${String(artifacts.length)} 个`)
+        if (readableError !== '') lines.push(`说明：${readableError}`)
+      }
       const isPinnedTriggerTarget = run.im_provider === target.provider
         && run.im_chat_id === target.externalChatId
         && (run.im_account_id ?? '') === target.accountId
       const targetChatType: 'p2p' | 'group' = target.sessionId !== null ? 'p2p' : 'group'
-      const { delivered } = await enqueueAndTryDeliver({
+      const { delivered, alreadyExisted } = await enqueueAndTryDeliver({
         accountId: target.accountId,
         provider: target.provider,
         externalChatId: target.externalChatId,
         threadId: target.threadId,
         chatType: targetChatType,
         sessionId: target.sessionId,
+        dedupKey: `run_result:${run.id}:${targetKey}`,
         ...(isPinnedTriggerTarget && runReplyHandle !== undefined ? { replyHandle: runReplyHandle } : {}),
         envelope: {
           kind: 'run_result',
-          title,
+          title: envelopeTitle,
           body: lines.join('\n'),
-          actionUrl,
+          actionUrl: envelopeActionUrl,
           status: run.status,
           streamKey,
         },
@@ -990,6 +1030,7 @@ export function createImOutbound(deps: ImOutboundDeps) {
             threadId: target.threadId,
             chatType: targetChatType,
             sessionId: target.sessionId,
+            dedupKey: `run_att:${run.id}:${targetKey}:${item.art.id}`,
             ...(isPinnedTriggerTarget && runReplyHandle !== undefined ? { replyHandle: runReplyHandle } : {}),
             envelope: {
               kind: 'attachment',
@@ -1002,18 +1043,20 @@ export function createImOutbound(deps: ImOutboundDeps) {
           }).catch(() => undefined)
         }
       }
-      await store.audit({
-        actorType: 'system',
-        action: 'im_webhook.result_notified',
-        target: run.id,
-        detail: {
-          provider: target.provider,
-          accountId: target.accountId,
-          externalChatId: target.externalChatId,
-          status: run.status,
-          delivered,
-        },
-      }).catch(() => undefined)
+      if (!alreadyExisted) {
+        await store.audit({
+          actorType: 'system',
+          action: 'im_webhook.result_notified',
+          target: run.id,
+          detail: {
+            provider: target.provider,
+            accountId: target.accountId,
+            externalChatId: target.externalChatId,
+            status: run.status,
+            delivered,
+          },
+        }).catch(() => undefined)
+      }
     }
   }
 

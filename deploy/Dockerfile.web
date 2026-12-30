@@ -1,14 +1,57 @@
 # DSMatrix managed Web workspace runtime image (glibc Linux for libreoffice-kit & native/system).
 # Build from the repository root (with upstream/deepseek-harness submodule initialized):
 #   docker build -f deploy/Dockerfile.web -t dsmatrix-web:latest .
-FROM node:24-bookworm-slim AS builder
+FROM node:24-bookworm-slim AS agent-python-builder
+RUN rm -f /etc/apt/apt.conf.d/docker-clean \
+    && echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends ca-certificates
+COPY --from=ghcr.io/astral-sh/uv:0.7.12 /uv /usr/local/bin/uv
+COPY runtime-packs/agent/requirements.lock /tmp/requirements.lock
+RUN --mount=type=cache,id=dsmatrix-uv-cache,target=/root/.cache/uv \
+    UV_PYTHON_INSTALL_DIR=/opt/dsmatrix-python uv python install 3.12 \
+    && UV_PYTHON_INSTALL_DIR=/opt/dsmatrix-python uv venv --python 3.12 /opt/dsmatrix-venv \
+    && uv pip install --python /opt/dsmatrix-venv/bin/python --require-hashes -r /tmp/requirements.lock \
+    && rm -f /tmp/requirements.lock
+
+FROM node:24-bookworm-slim AS agent-node-builder
+ENV CI=true COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+RUN corepack enable && corepack prepare pnpm@11.16.0 --activate
+WORKDIR /opt/dsmatrix-node-libs
+COPY runtime-packs/agent/package.json runtime-packs/agent/pnpm-lock.yaml runtime-packs/agent/pnpm-workspace.yaml ./
+RUN --mount=type=cache,id=dsmatrix-pnpm-store,target=/pnpm/store \
+    pnpm install --frozen-lockfile --prod --store-dir=/pnpm/store
+
+FROM node:24-bookworm-slim AS upstream-builder
 WORKDIR /repo
 ENV CI=true COREPACK_ENABLE_DOWNLOAD_PROMPT=0 DSH_TYPESCRIPT_COMPILER=typescript6
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl git make g++ musl-tools pkg-config \
-    && rm -rf /var/lib/apt/lists/*
+RUN rm -f /etc/apt/apt.conf.d/docker-clean \
+    && echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl git make g++ musl-tools pkg-config
 RUN corepack enable
-COPY --from=ghcr.io/astral-sh/uv:0.7.12 /uv /usr/local/bin/uv
+COPY .git/modules/upstream/deepseek-harness .git/modules/upstream/deepseek-harness
+COPY upstream/deepseek-harness upstream/deepseek-harness
+COPY upstream-patches upstream-patches
+COPY scripts/upstream-apply.mjs scripts/upstream-check.mjs scripts/check-architecture-boundaries.mjs scripts/
+RUN --mount=type=cache,id=dsmatrix-pnpm-store,target=/pnpm/store \
+    node scripts/upstream-apply.mjs \
+    && node scripts/upstream-check.mjs \
+    && (cd upstream/deepseek-harness && corepack pnpm install --frozen-lockfile --store-dir=/pnpm/store \
+        && corepack pnpm exec tsx scripts/compile-referenced-projects.ts host-libraries \
+        && corepack pnpm --filter @deepseek-ai/dsh-typert-registry run bundle \
+        && corepack pnpm --filter @deepseek-ai/dsh-api-gateway run bundle \
+        && corepack pnpm run build:lib:client \
+        && corepack pnpm run build:web \
+        && corepack pnpm --dir native/system run build:native)
+
+FROM node:24-bookworm-slim AS pro-builder
+WORKDIR /repo
+ENV CI=true COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+RUN corepack enable
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY packages/protocol/package.json packages/protocol/package.json
 COPY packages/security-policy/package.json packages/security-policy/package.json
@@ -22,44 +65,34 @@ COPY packages/im-adapters/package.json packages/im-adapters/package.json
 COPY packages/im-gateway/package.json packages/im-gateway/package.json
 COPY apps/server/package.json apps/server/package.json
 COPY apps/console/package.json apps/console/package.json
-RUN pnpm install --frozen-lockfile
-COPY . .
-RUN node scripts/upstream-apply.mjs \
-    && node scripts/upstream-check.mjs \
-    && (cd upstream/deepseek-harness && corepack pnpm install --frozen-lockfile \
-        && corepack pnpm exec tsx scripts/compile-referenced-projects.ts host-libraries \
-        && corepack pnpm --filter @deepseek-ai/dsh-typert-registry run bundle \
-        && corepack pnpm --filter @deepseek-ai/dsh-api-gateway run bundle \
-        && corepack pnpm run build:lib:client \
-        && corepack pnpm run build:web \
-        && corepack pnpm --dir native/system run build:native) \
-    && node scripts/build-pro.mjs \
-    && UV_PYTHON_INSTALL_DIR=/opt/dsmatrix-python uv python install 3.12 \
-    && UV_PYTHON_INSTALL_DIR=/opt/dsmatrix-python uv venv --python 3.12 /opt/dsmatrix-venv \
-    && uv pip install --python /opt/dsmatrix-venv/bin/python --no-cache --require-hashes -r runtime-packs/agent/requirements.lock \
-    && mkdir -p /opt/dsmatrix-node-libs \
-    && cp runtime-packs/agent/package.json runtime-packs/agent/pnpm-lock.yaml runtime-packs/agent/pnpm-workspace.yaml /opt/dsmatrix-node-libs/ \
-    && (cd /opt/dsmatrix-node-libs && pnpm install --frozen-lockfile --prod)
+RUN --mount=type=cache,id=dsmatrix-pnpm-store,target=/pnpm/store \
+    pnpm install --frozen-lockfile --store-dir=/pnpm/store
+COPY LICENSE NOTICE ./
+COPY src src
+COPY packages packages
+COPY scripts/build-pro.mjs scripts/build-workbench-plugin.mjs scripts/build-knowledge-plugin.mjs scripts/build-enterprise-host-plugin.mjs scripts/
+RUN node scripts/build-pro.mjs
 
 FROM node:24-bookworm-slim
 LABEL org.opencontainers.image.title="DSMatrix Managed Web Workspace" \
   org.opencontainers.image.description="Isolated per-user managed Web workspace container for DSMatrix." \
   org.opencontainers.image.source="https://github.com/bruc3van/dsmatrix" \
   org.opencontainers.image.licenses="LicenseRef-DSMatrix-Open-Source-License"
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates tini bubblewrap libreoffice poppler-utils fonts-noto-cjk \
-    && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 dsmatrix && useradd --system --uid 10001 --gid 10001 --home-dir /data/workspace/home --no-create-home dsmatrix \
     && mkdir -p /data/workspace /data/workspace/home && chown -R 10001:10001 /data/workspace
 WORKDIR /repo
-COPY --from=builder /repo/node_modules /repo/node_modules
-COPY --from=builder /repo/package.json /repo/pnpm-workspace.yaml /repo/LICENSE /repo/NOTICE ./
-COPY --from=builder /repo/packages /repo/packages
-COPY --from=builder /repo/.build /repo/.build
-COPY --from=builder /repo/upstream/deepseek-harness /repo/upstream/deepseek-harness
-COPY --from=builder /opt/dsmatrix-python /opt/dsmatrix-python
-COPY --from=builder /opt/dsmatrix-venv /opt/dsmatrix-venv
-COPY --from=builder /opt/dsmatrix-node-libs /opt/dsmatrix-node-libs
+COPY --from=pro-builder /repo/node_modules /repo/node_modules
+COPY --from=pro-builder /repo/package.json /repo/pnpm-workspace.yaml /repo/LICENSE /repo/NOTICE ./
+COPY --from=pro-builder /repo/packages /repo/packages
+COPY --from=pro-builder /repo/.build /repo/.build
+COPY --from=upstream-builder /repo/upstream/deepseek-harness /repo/upstream/deepseek-harness
+COPY --from=agent-python-builder /opt/dsmatrix-python /opt/dsmatrix-python
+COPY --from=agent-python-builder /opt/dsmatrix-venv /opt/dsmatrix-venv
+COPY --from=agent-node-builder /opt/dsmatrix-node-libs /opt/dsmatrix-node-libs
 ENV NODE_ENV=production \
   HOME=/data/workspace/home \
   PATH="/opt/dsmatrix-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \

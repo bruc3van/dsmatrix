@@ -363,96 +363,170 @@ try {
   console.log('✓ B3-BUG-02: OIDC jwtVerify succeeds when config.issuer and metadata issuer differ only by trailing slash')
 
   // M8-5: Runtime discover() validates issuer & userinfo_endpoint; complete() wraps JSON.parse and jwtVerify errors as 502 IdentityError.
-  const badIssuerOidc = createOidc({
-    issuer: 'https://expected.example',
-    clientId: 'cid',
-    scopes: 'openid',
-    label: 'Bad',
-    trustEmail: false,
-    fetchUserInfo: true,
-  }, async () => new Response(JSON.stringify({
-    issuer: 'https://attacker.example',
-    authorization_endpoint: 'https://expected.example/auth',
-    token_endpoint: 'https://expected.example/token',
-    jwks_uri: 'https://expected.example/jwks',
-  }), { status: 200, headers: { 'content-type': 'application/json' } }))
-  await assert.rejects(
-    () => badIssuerOidc.authorizeUrl({ state: 's', nonce: 'n', challenge: 'c', redirectUri: 'http://127.0.0.1/cb' }),
-    err => err instanceof IdentityError && err.code === 'idp_error' && err.status === 502,
-    'mismatched discovery issuer must be rejected at runtime',
-  )
-
-  const badUserinfoOidc = createOidc({
-    issuer: 'https://expected.example',
-    clientId: 'cid',
-    scopes: 'openid',
-    label: 'BadUI',
-    trustEmail: false,
-    fetchUserInfo: true,
-  }, async () => new Response(JSON.stringify({
-    issuer: 'https://expected.example',
-    authorization_endpoint: 'https://expected.example/auth',
-    token_endpoint: 'https://expected.example/token',
-    jwks_uri: 'https://expected.example/jwks',
-    userinfo_endpoint: 'http://internal.corp/userinfo',
-  }), { status: 200, headers: { 'content-type': 'application/json' } }))
-  await assert.rejects(
-    () => badUserinfoOidc.authorizeUrl({ state: 's', nonce: 'n', challenge: 'c', redirectUri: 'http://127.0.0.1/cb' }),
-    err => err instanceof IdentityError && err.code === 'idp_error' && err.status === 502,
-    'non-HTTPS non-loopback userinfo_endpoint must be rejected',
-  )
-
-  const badJsonTokenOidc = createOidc({
-    issuer,
-    clientId: 'dsh-console',
-    scopes: 'openid',
-    label: 'BadJson',
-    trustEmail: false,
-    fetchUserInfo: false,
-  }, async (url) => {
-    if (String(url).endsWith('/.well-known/openid-configuration')) {
-      return new Response(JSON.stringify({
-        issuer,
-        authorization_endpoint: issuer + '/authorize',
-        token_endpoint: issuer + '/token',
-        jwks_uri: issuer + '/jwks',
-      }), { status: 200, headers: { 'content-type': 'application/json' } })
+  // Use a real local HTTP server so outbound-guard DNS/SSRF checks remain intact and each failure mode is exercised directly.
+  const faultIdp = createServer((req, res) => {
+    const reqUrl = new URL(req.url ?? '/', faultBase)
+    if (reqUrl.pathname === '/bad-issuer/.well-known/openid-configuration') {
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+        issuer: 'https://attacker.example',
+        authorization_endpoint: faultBase + '/bad-issuer/auth',
+        token_endpoint: faultBase + '/bad-issuer/token',
+        jwks_uri: faultBase + '/bad-issuer/jwks',
+      }))
+      return
     }
-    return new Response('<html>not json</html>', { status: 200, headers: { 'content-type': 'text/html' } })
-  }, { allowPrivateEndpoints: true })
-  await assert.rejects(
-    () => badJsonTokenOidc.complete(new URLSearchParams('code=abc'), { nonce: 'n', verifier: 'v', redirectUri: 'http://127.0.0.1/cb' }),
-    err => err instanceof IdentityError && err.code === 'idp_token' && err.status === 502,
-    'non-JSON HTTP 200 token response must convert to 502 idp_token',
-  )
+    if (reqUrl.pathname === '/bad-userinfo/.well-known/openid-configuration') {
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+        issuer: faultBase + '/bad-userinfo',
+        authorization_endpoint: faultBase + '/bad-userinfo/auth',
+        token_endpoint: faultBase + '/bad-userinfo/token',
+        jwks_uri: faultBase + '/bad-userinfo/jwks',
+        userinfo_endpoint: 'http://internal.corp/userinfo',
+      }))
+      return
+    }
+    if (reqUrl.pathname === '/bad-json-token/.well-known/openid-configuration') {
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+        issuer: faultBase + '/bad-json-token',
+        authorization_endpoint: faultBase + '/bad-json-token/authorize',
+        token_endpoint: faultBase + '/bad-json-token/token',
+        jwks_uri: faultBase + '/bad-json-token/jwks',
+      }))
+      return
+    }
+    if (reqUrl.pathname === '/bad-json-token/token') {
+      res.writeHead(200, { 'content-type': 'text/html' }).end('<html>not json</html>')
+      return
+    }
+    if (reqUrl.pathname === '/bad-jwt/.well-known/openid-configuration') {
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+        issuer: faultBase + '/bad-jwt',
+        authorization_endpoint: faultBase + '/bad-jwt/authorize',
+        token_endpoint: faultBase + '/bad-jwt/token',
+        jwks_uri: faultBase + '/bad-jwt/jwks',
+      }))
+      return
+    }
+    if (reqUrl.pathname === '/bad-jwt/token') {
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ id_token: 'not.a.valid.jwt' }))
+      return
+    }
+    if (reqUrl.pathname === '/bad-jwt/jwks') {
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ keys: [jwk] }))
+      return
+    }
+    res.writeHead(404).end()
+  })
+  await new Promise(resolve => faultIdp.listen(0, '127.0.0.1', resolve))
+  const faultBase = 'http://127.0.0.1:' + String(faultIdp.address().port)
+  try {
+    const badIssuerOidc = createOidc({
+      issuer: faultBase + '/bad-issuer',
+      clientId: 'cid',
+      scopes: 'openid',
+      label: 'Bad',
+      trustEmail: false,
+      fetchUserInfo: true,
+    }, fetch, { allowPrivateEndpoints: true })
+    await assert.rejects(
+      () => badIssuerOidc.authorizeUrl({ state: 's', nonce: 'n', challenge: 'c', redirectUri: 'http://127.0.0.1/cb' }),
+      err => err instanceof IdentityError && err.code === 'idp_error' && err.status === 502,
+      'mismatched discovery issuer must be rejected at runtime with idp_error',
+    )
 
-  const badJwtOidc = createOidc({
-    issuer,
-    clientId: 'dsh-console',
-    scopes: 'openid',
-    label: 'BadJwt',
-    trustEmail: false,
-    fetchUserInfo: false,
-  }, async (url) => {
-    if (String(url).endsWith('/.well-known/openid-configuration')) {
-      return new Response(JSON.stringify({
-        issuer,
-        authorization_endpoint: issuer + '/authorize',
-        token_endpoint: issuer + '/token',
-        jwks_uri: issuer + '/jwks',
-      }), { status: 200, headers: { 'content-type': 'application/json' } })
-    }
-    if (String(url).endsWith('/token')) {
-      return new Response(JSON.stringify({ id_token: 'not.a.valid.jwt' }), { status: 200, headers: { 'content-type': 'application/json' } })
-    }
-    return new Response(JSON.stringify({ keys: [jwk] }), { status: 200, headers: { 'content-type': 'application/json' } })
-  }, { allowPrivateEndpoints: true })
-  await assert.rejects(
-    () => badJwtOidc.complete(new URLSearchParams('code=abc'), { nonce: 'n', verifier: 'v', redirectUri: 'http://127.0.0.1/cb' }),
-    err => err instanceof IdentityError && err.code === 'idp_token' && err.status === 502,
-    'invalid ID token must convert to 502 idp_token',
-  )
-  console.log('✓ M8-5: runtime discovery validation and structured 502 idp_token error conversion verified')
+    const badUserinfoOidc = createOidc({
+      issuer: faultBase + '/bad-userinfo',
+      clientId: 'cid',
+      scopes: 'openid',
+      label: 'BadUI',
+      trustEmail: false,
+      fetchUserInfo: true,
+    }, fetch, { allowPrivateEndpoints: true })
+    await assert.rejects(
+      () => badUserinfoOidc.authorizeUrl({ state: 's', nonce: 'n', challenge: 'c', redirectUri: 'http://127.0.0.1/cb' }),
+      err => err instanceof IdentityError && err.code === 'idp_error' && err.status === 502,
+      'non-HTTPS non-loopback userinfo_endpoint must be rejected with idp_error',
+    )
+
+    // Unreachable local port must surface idp_unreachable (502), distinct from idp_error.
+    const closedProbe = createServer((_req, res) => res.end())
+    await new Promise(resolve => closedProbe.listen(0, '127.0.0.1', resolve))
+    const closedPort = closedProbe.address().port
+    await new Promise(resolve => closedProbe.close(resolve))
+    const unreachableOidc = createOidc({
+      issuer: 'http://127.0.0.1:' + String(closedPort),
+      clientId: 'cid',
+      scopes: 'openid',
+      label: 'Unreachable',
+      trustEmail: false,
+      fetchUserInfo: false,
+    }, fetch, { allowPrivateEndpoints: true })
+    await assert.rejects(
+      () => unreachableOidc.authorizeUrl({ state: 's', nonce: 'n', challenge: 'c', redirectUri: 'http://127.0.0.1/cb' }),
+      err => err instanceof IdentityError && err.code === 'idp_unreachable' && err.status === 502,
+      'unreachable discovery endpoint must fail with 502 idp_unreachable',
+    )
+
+    // Production default (allowPrivateEndpoints: false) keeps SSRF/DNS restrictions intact.
+    const privateBlockedOidc = createOidc({
+      issuer: 'https://127.0.0.1:443',
+      clientId: 'cid',
+      scopes: 'openid',
+      label: 'PrivateBlocked',
+      trustEmail: false,
+      fetchUserInfo: false,
+    })
+    await assert.rejects(
+      () => privateBlockedOidc.authorizeUrl({ state: 's', nonce: 'n', challenge: 'c', redirectUri: 'http://127.0.0.1/cb' }),
+      err => err instanceof IdentityError && err.code === 'idp_error' && err.status === 502,
+      'private IP issuer must be rejected when allowPrivateEndpoints is false',
+    )
+
+    const dnsUnreachableOidc = createOidc({
+      issuer: 'https://missing.invalid',
+      clientId: 'cid',
+      scopes: 'openid',
+      label: 'DnsUnreachable',
+      trustEmail: false,
+      fetchUserInfo: false,
+    })
+    await assert.rejects(
+      () => dnsUnreachableOidc.authorizeUrl({ state: 's', nonce: 'n', challenge: 'c', redirectUri: 'http://127.0.0.1/cb' }),
+      err => err instanceof IdentityError && err.code === 'idp_unreachable' && err.status === 502,
+      'unresolvable RFC 6761 .invalid issuer must fail with 502 idp_unreachable',
+    )
+
+    const badJsonTokenOidc = createOidc({
+      issuer: faultBase + '/bad-json-token',
+      clientId: 'dsh-console',
+      scopes: 'openid',
+      label: 'BadJson',
+      trustEmail: false,
+      fetchUserInfo: false,
+    }, fetch, { allowPrivateEndpoints: true })
+    await assert.rejects(
+      () => badJsonTokenOidc.complete(new URLSearchParams('code=abc'), { nonce: 'n', verifier: 'v', redirectUri: 'http://127.0.0.1/cb' }),
+      err => err instanceof IdentityError && err.code === 'idp_token' && err.status === 502,
+      'non-JSON HTTP 200 token response must convert to 502 idp_token',
+    )
+
+    const badJwtOidc = createOidc({
+      issuer: faultBase + '/bad-jwt',
+      clientId: 'dsh-console',
+      scopes: 'openid',
+      label: 'BadJwt',
+      trustEmail: false,
+      fetchUserInfo: false,
+    }, fetch, { allowPrivateEndpoints: true })
+    await assert.rejects(
+      () => badJwtOidc.complete(new URLSearchParams('code=abc'), { nonce: 'n', verifier: 'v', redirectUri: 'http://127.0.0.1/cb' }),
+      err => err instanceof IdentityError && err.code === 'idp_token' && err.status === 502,
+      'invalid ID token must convert to 502 idp_token',
+    )
+    console.log('✓ M8-5: runtime discovery validation, SSRF/DNS guards, and structured 502 error conversion verified')
+  } finally {
+    await new Promise(resolve => faultIdp.close(resolve))
+  }
 
   // M8-7: Delegated KB manager (console-privileged member) cannot be cross-provider claimed via OIDC.
   const kbMgr = await app.store.createUser({ name: 'KbMgr', email: 'kbmgr@acme.example', role: 'member', canCreateKbSpace: true })

@@ -620,13 +620,19 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
     writeSignedPluginPolicyFile(pluginPolicyPath, effectiveState, pluginPolicyKeyHex)
 
     // Verify the lease is still valid right before spawning the child process.
+    const leaseWindowKnown = options.leasedAtMono !== undefined
+      && typeof run.leaseTtlMs === 'number'
+      && Number.isFinite(run.leaseTtlMs)
+      && run.leaseTtlMs > 0
     const prepElapsedMs = performance.now() - leasedAtMono
-    const shouldVerifyBeforeSpawn = prepElapsedMs >= Math.min(heartbeatIntervalMs / 2, (run.leaseTtlMs ?? 120_000) / 3)
+    const shouldVerifyBeforeSpawn = !leaseWindowKnown
+      || prepElapsedMs >= Math.min(heartbeatIntervalMs / 2, (run.leaseTtlMs ?? 120_000) / 3)
       || leaseMonitor.remainingMs() <= Math.max(1_500, heartbeatIntervalMs)
+    let verifiedBeforeSpawn = leaseWindowKnown
     if (shouldVerifyBeforeSpawn && !leaseLost && !cancelled) {
-      await leaseMonitor.verifyNow()
+      verifiedBeforeSpawn = await leaseMonitor.verifyNow()
     }
-    if (leaseLost || leaseMonitor.isLost || leaseMonitor.remainingMs() <= 0) {
+    if (leaseLost || leaseMonitor.isLost || leaseMonitor.remainingMs() <= 0 || (!leaseWindowKnown && !verifiedBeforeSpawn)) {
       await bridge.close()
       bridge = undefined
       return {

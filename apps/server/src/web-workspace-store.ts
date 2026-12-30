@@ -281,7 +281,7 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
     if (!Array.isArray(entries) || entries.length > MAX_SESSION_BATCH) {
       throw new HttpError(400, 'invalid_session_catalog')
     }
-    const validated: Array<{
+    interface ValidatedSessionCatalogItem {
       dshSessionId: string
       title: string
       workspaceLabel: string | null
@@ -289,7 +289,10 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
       turnCount: number
       updatedAt: number
       deletedAt: number | null
-    }> = []
+      syncRevision: number
+      isPlaceholder: boolean
+    }
+    const deduped = new Map<string, ValidatedSessionCatalogItem>()
     for (const entry of entries) {
       if (entry === null || typeof entry !== 'object') throw new HttpError(400, 'invalid_session_catalog')
       const sid = typeof entry.dshSessionId === 'string' ? entry.dshSessionId.trim() : ''
@@ -304,28 +307,83 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
       const turnCount = typeof entry.turnCount === 'number' && Number.isSafeInteger(entry.turnCount) && entry.turnCount >= 0
         ? Math.min(entry.turnCount, 1_000_000)
         : 0
-      const updatedAt = typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt) && entry.updatedAt > 0
-        ? Math.floor(entry.updatedAt)
+      const MAX_CATALOG_TIMESTAMP_MS = 253_402_300_799_999
+      const rawUpdatedAt = typeof entry.updatedAt === 'number' && Number.isSafeInteger(entry.updatedAt) && entry.updatedAt > 0 && entry.updatedAt <= MAX_CATALOG_TIMESTAMP_MS
+        ? entry.updatedAt
         : now
       const deletedAt = entry.deletedAt === null || entry.deletedAt === undefined
         ? null
-        : (typeof entry.deletedAt === 'number' && Number.isFinite(entry.deletedAt) && entry.deletedAt > 0 ? Math.floor(entry.deletedAt) : null)
-      validated.push({ dshSessionId: sid, title, workspaceLabel, preset, turnCount, updatedAt, deletedAt })
+        : (typeof entry.deletedAt === 'number' && Number.isSafeInteger(entry.deletedAt) && entry.deletedAt > 0 && entry.deletedAt <= MAX_CATALOG_TIMESTAMP_MS
+            ? entry.deletedAt
+            : null)
+      const effectiveUpdatedAt = deletedAt !== null ? Math.max(rawUpdatedAt, deletedAt) : rawUpdatedAt
+      const syncRevision = typeof entry.revision === 'number' && Number.isSafeInteger(entry.revision) && entry.revision >= 0
+        ? entry.revision
+        : 0
+      const isPlaceholder = PLACEHOLDER_TITLES.has(title.toLowerCase()) || title === sid
+      const incoming: ValidatedSessionCatalogItem = {
+        dshSessionId: sid,
+        title,
+        workspaceLabel,
+        preset,
+        turnCount,
+        updatedAt: effectiveUpdatedAt,
+        deletedAt,
+        syncRevision,
+        isPlaceholder,
+      }
+      const prev = deduped.get(sid)
+      if (prev === undefined) {
+        deduped.set(sid, incoming)
+        continue
+      }
+      const useRev = incoming.syncRevision > 0 && prev.syncRevision > 0
+      const incomingWins = useRev
+        ? (incoming.syncRevision > prev.syncRevision
+          || (incoming.syncRevision === prev.syncRevision && (incoming.deletedAt !== null || prev.deletedAt === null)))
+        : (incoming.updatedAt > prev.updatedAt
+          || (incoming.updatedAt === prev.updatedAt && (incoming.deletedAt !== null || prev.deletedAt === null)))
+      if (incomingWins) {
+        deduped.set(sid, {
+          ...incoming,
+          title: incoming.isPlaceholder && prev.title !== '' && !prev.isPlaceholder ? prev.title : incoming.title,
+          isPlaceholder: incoming.isPlaceholder && prev.isPlaceholder,
+          workspaceLabel: incoming.workspaceLabel ?? prev.workspaceLabel,
+          preset: incoming.preset ?? prev.preset,
+          turnCount: Math.max(incoming.turnCount, prev.turnCount),
+          updatedAt: Math.max(incoming.updatedAt, prev.updatedAt),
+          syncRevision: Math.max(incoming.syncRevision, prev.syncRevision),
+        })
+      }
     }
+    const validated = [...deduped.values()]
     if (validated.length === 0) return 0
-    await db.transaction(async (tx) => {
+    await retryTransaction(db, async (tx) => {
       for (const item of validated) {
-        const isPlaceholder = PLACEHOLDER_TITLES.has(item.title.toLowerCase()) || item.title === item.dshSessionId
         await tx.run(
-          `INSERT INTO session_catalog (tenant_id, user_id, device_id, dsh_session_id, title, workspace_label, preset, turn_count, updated_at, deleted_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+          `INSERT INTO session_catalog (tenant_id, user_id, device_id, dsh_session_id, title, workspace_label, preset, turn_count, updated_at, deleted_at, sync_revision)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
            ON CONFLICT (tenant_id, user_id, device_id, dsh_session_id) DO UPDATE SET
-             title = CASE WHEN $11 = 1 AND session_catalog.title <> '' THEN session_catalog.title ELSE EXCLUDED.title END,
+             title = CASE WHEN $12 = 1 AND session_catalog.title <> '' THEN session_catalog.title ELSE EXCLUDED.title END,
              workspace_label = COALESCE(EXCLUDED.workspace_label, session_catalog.workspace_label),
              preset = COALESCE(EXCLUDED.preset, session_catalog.preset),
              turn_count = CASE WHEN EXCLUDED.turn_count >= session_catalog.turn_count THEN EXCLUDED.turn_count ELSE session_catalog.turn_count END,
              updated_at = CASE WHEN EXCLUDED.updated_at >= session_catalog.updated_at THEN EXCLUDED.updated_at ELSE session_catalog.updated_at END,
-             deleted_at = EXCLUDED.deleted_at`,
+             deleted_at = EXCLUDED.deleted_at,
+             sync_revision = CASE WHEN EXCLUDED.sync_revision > session_catalog.sync_revision THEN EXCLUDED.sync_revision ELSE session_catalog.sync_revision END
+           WHERE (
+             CASE
+               WHEN EXCLUDED.sync_revision > 0 AND session_catalog.sync_revision > 0 THEN
+                 EXCLUDED.sync_revision > session_catalog.sync_revision
+                 OR (EXCLUDED.sync_revision = session_catalog.sync_revision AND (EXCLUDED.deleted_at IS NOT NULL OR session_catalog.deleted_at IS NULL))
+               ELSE
+                 EXCLUDED.updated_at > (CASE WHEN session_catalog.deleted_at IS NOT NULL AND session_catalog.deleted_at > session_catalog.updated_at THEN session_catalog.deleted_at ELSE session_catalog.updated_at END)
+                 OR (
+                   EXCLUDED.updated_at = (CASE WHEN session_catalog.deleted_at IS NOT NULL AND session_catalog.deleted_at > session_catalog.updated_at THEN session_catalog.deleted_at ELSE session_catalog.updated_at END)
+                   AND (EXCLUDED.deleted_at IS NOT NULL OR session_catalog.deleted_at IS NULL)
+                 )
+             END
+           )`,
           [
             tenantId,
             userId,
@@ -337,11 +395,12 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
             item.turnCount,
             item.updatedAt,
             item.deletedAt,
-            isPlaceholder ? 1 : 0,
+            item.syncRevision,
+            item.isPlaceholder ? 1 : 0,
           ],
         )
       }
-    })
+    }, { isolation: 'read_committed' })
     return validated.length
   }
 
@@ -361,6 +420,12 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
        LIMIT $3`,
       [tenantId, userId, limit],
     )
+    const toSafeCatalogIso = (rawMs: number): string => {
+      const clamped = Number.isFinite(rawMs)
+        ? Math.max(0, Math.min(253_402_300_799_999, Math.floor(rawMs)))
+        : 0
+      return new Date(clamped).toISOString()
+    }
     return rows.map((row) => ({
       dshSessionId: row.dsh_session_id,
       deviceId: row.device_id,
@@ -370,8 +435,8 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
       workspaceLabel: row.workspace_label,
       preset: row.preset,
       turnCount: Number(row.turn_count),
-      updatedAt: new Date(Number(row.updated_at)).toISOString(),
-      deletedAt: row.deleted_at !== null ? new Date(Number(row.deleted_at)).toISOString() : null,
+      updatedAt: toSafeCatalogIso(Number(row.updated_at)),
+      deletedAt: row.deleted_at !== null ? toSafeCatalogIso(Number(row.deleted_at)) : null,
     }))
   }
 

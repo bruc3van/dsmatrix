@@ -5,14 +5,27 @@
 
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
-import { rename, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join, resolve, sep } from 'node:path'
 import { normalizePosixPath, type KnowledgeAttachmentRef } from '../shared/types.ts'
 
 export const ATTACHMENTS_FILENAME = '.attachments.json'
+const ATTACHMENTS_LOCK_FILENAME = '.attachments.json.lock'
+const LOCK_STALE_MS = 10_000
+const LOCK_TIMEOUT_MS = 12_000
+const CORRUPT_LOCK_STALE_MS = 2_000
+const RECLAIM_GUARD_STALE_MS = 5_000
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/
 const RESERVED_SLUGS = new Set(['objects', 'ledger', 'attachments', 'desired-spaces'])
 const MAX_TRACKED_SESSIONS = 500
+
+export interface SyncedSpaceAttachmentsAuthority {
+  slug: string
+  /** Lowercased normalized POSIX relative file paths present on the server. */
+  files: ReadonlySet<string>
+  /** Lowercased normalized POSIX relative directory paths (explicit + ancestors) present on the server. */
+  dirs: ReadonlySet<string>
+}
 
 interface AttachmentsDocument {
   version: 1
@@ -85,12 +98,68 @@ function dedupeAttachments(items: ReadonlyArray<KnowledgeAttachmentRef>): Knowle
 
 export class KnowledgeAttachmentsStore {
   private readonly filePath: string
+  private readonly lockPath: string
   private readonly sessionStates = new Map<string, SessionPromptState>()
   private writeChain: Promise<void> = Promise.resolve()
   private cache: { key: string; doc: AttachmentsDocument } | undefined
 
   constructor(private readonly knowledgeDir: string) {
     this.filePath = join(knowledgeDir, ATTACHMENTS_FILENAME)
+    this.lockPath = join(knowledgeDir, ATTACHMENTS_LOCK_FILENAME)
+  }
+
+  private parseDocumentText(raw: string, strict = false): AttachmentsDocument {
+    const parsed = JSON.parse(raw) as Partial<AttachmentsDocument>
+    if (
+      parsed === null
+      || typeof parsed !== 'object'
+      || Array.isArray(parsed)
+      || parsed.version !== 1
+      || parsed.byWorkspace === null
+      || typeof parsed.byWorkspace !== 'object'
+      || Array.isArray(parsed.byWorkspace)
+      || parsed.bySession === null
+      || typeof parsed.bySession !== 'object'
+      || Array.isArray(parsed.bySession)
+    ) {
+      if (strict) throw new Error('corrupt knowledge attachments document structure')
+      return emptyDoc()
+    }
+    return {
+      version: 1,
+      byWorkspace: toNullProtoBucket(parsed.byWorkspace),
+      bySession: toNullProtoBucket(parsed.bySession),
+      ...(Array.isArray(parsed.sessionOrder) ? { sessionOrder: parsed.sessionOrder.filter((k): k is string => typeof k === 'string' && isSafeBucketKey(k)) } : {}),
+    }
+  }
+
+  private cloneDoc(doc: AttachmentsDocument): AttachmentsDocument {
+    return {
+      version: 1,
+      byWorkspace: cloneNullProtoBucket(doc.byWorkspace),
+      bySession: cloneNullProtoBucket(doc.bySession),
+      ...(doc.sessionOrder !== undefined ? { sessionOrder: [...doc.sessionOrder] } : {}),
+    }
+  }
+
+  private async readFreshLocked(): Promise<AttachmentsDocument> {
+    const delays = [40, 120, 280]
+    for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+      try {
+        const raw = await readFile(this.filePath, 'utf8')
+        return this.parseDocumentText(raw, true)
+      } catch (error) {
+        const code = (error as { code?: unknown } | null)?.code
+        if (code === 'ENOENT') return emptyDoc()
+        const delay = delays[attempt]
+        if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && delay !== undefined) {
+          await new Promise(resolveDelay => setTimeout(resolveDelay, delay))
+          continue
+        }
+        throw error
+      }
+    }
+    throw new Error(`failed to read knowledge attachments file (${this.filePath})`)
   }
 
   private readSync(): AttachmentsDocument {
@@ -98,40 +167,219 @@ export class KnowledgeAttachmentsStore {
     try {
       const info = statSync(this.filePath, { bigint: true })
       key = `${String(info.ino)}:${String(info.mtimeNs)}:${String(info.size)}`
-    } catch {
+    } catch (_statErr) {
+      // Missing or inaccessible file invalidates cache and reads as empty.
       this.cache = undefined
       return emptyDoc()
     }
     if (this.cache !== undefined && this.cache.key === key) {
-      return {
-        version: 1,
-        byWorkspace: cloneNullProtoBucket(this.cache.doc.byWorkspace),
-        bySession: cloneNullProtoBucket(this.cache.doc.bySession),
-        ...(this.cache.doc.sessionOrder !== undefined ? { sessionOrder: [...this.cache.doc.sessionOrder] } : {}),
+      return this.cloneDoc(this.cache.doc)
+    }
+    try {
+      const doc = this.parseDocumentText(readFileSync(this.filePath, 'utf8'))
+      this.cache = { key, doc }
+      return this.cloneDoc(doc)
+    } catch (_parseErr) {
+      // Corrupt JSON resets cache and reads as empty without mutating the file.
+      this.cache = undefined
+      return emptyDoc()
+    }
+  }
+
+  private isLockOwnerAlive(pid: number): boolean {
+    if (!Number.isInteger(pid) || pid <= 0) return false
+    if (pid === process.pid) return true
+    try {
+      process.kill(pid, 0)
+      return true
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code
+      return code === 'EPERM'
+    }
+  }
+
+  private async readLockPayload(): Promise<{ pid?: unknown; token?: unknown; acquiredAt?: unknown } | undefined> {
+    try {
+      const raw = await readFile(this.lockPath, 'utf8')
+      const parsed: unknown = JSON.parse(raw)
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+      return parsed as { pid?: unknown; token?: unknown; acquiredAt?: unknown }
+    } catch (_lockReadErr) {
+      return undefined
+    }
+  }
+
+  private async readLockPayloadWithRetry(): Promise<{ pid?: unknown; token?: unknown; acquiredAt?: unknown } | undefined> {
+    const delays = [25, 75, 150]
+    for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+      try {
+        const raw = await readFile(this.lockPath, 'utf8')
+        const parsed: unknown = JSON.parse(raw)
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+        return parsed as { pid?: unknown; token?: unknown; acquiredAt?: unknown }
+      } catch (error) {
+        const code = (error as { code?: unknown } | null)?.code
+        const delay = delays[attempt]
+        if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && delay !== undefined) {
+          await new Promise(resolveDelay => setTimeout(resolveDelay, delay))
+          continue
+        }
+        return undefined
+      }
+    }
+    return undefined
+  }
+
+  private async isLockSnapshotStale(info: { mtimeMs: number; size: number }): Promise<boolean> {
+    const ageMs = Date.now() - info.mtimeMs
+    if (ageMs >= LOCK_STALE_MS) return true
+    const parsed = await this.readLockPayload()
+    if (parsed !== undefined) {
+      if (typeof parsed.acquiredAt === 'number' && Date.now() - parsed.acquiredAt >= LOCK_STALE_MS) {
+        return true
+      }
+      if (typeof parsed.pid === 'number' && parsed.pid !== process.pid && !this.isLockOwnerAlive(parsed.pid)) {
+        return true
+      }
+      return false
+    }
+    return ageMs >= CORRUPT_LOCK_STALE_MS || (info.size === 0 && ageMs >= CORRUPT_LOCK_STALE_MS)
+  }
+
+  private async tryReclaimStaleLock(): Promise<void> {
+    let info
+    try {
+      info = await stat(this.lockPath, { bigint: true })
+    } catch (_missingLock) {
+      // Lock was released concurrently before inspection.
+      return
+    }
+    if (!(await this.isLockSnapshotStale({ mtimeMs: Number(info.mtimeMs), size: Number(info.size) }))) {
+      return
+    }
+    const reclaimGuardPath = `${this.lockPath}.reclaim`
+    let guardHandle
+    try {
+      guardHandle = await open(reclaimGuardPath, 'wx', 0o600)
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code
+      if (code === 'EEXIST') {
+        let guardInfo
+        try {
+          guardInfo = await stat(reclaimGuardPath)
+        } catch (_guardGone) {
+          // Guard was released concurrently before inspection.
+        }
+        if (guardInfo !== undefined && Date.now() - guardInfo.mtimeMs >= RECLAIM_GUARD_STALE_MS) {
+          await rm(reclaimGuardPath, { force: true }).catch(() => undefined)
+        }
+      }
+      return
+    }
+    try {
+      await guardHandle.close().catch(() => undefined)
+      let currentInfo
+      try {
+        currentInfo = await stat(this.lockPath, { bigint: true })
+      } catch (_lockReleased) {
+        // Lock disappeared after acquiring reclaim guard.
+        return
+      }
+      if (
+        currentInfo.ino !== info.ino
+        || currentInfo.mtimeNs !== info.mtimeNs
+        || currentInfo.size !== info.size
+      ) {
+        return
+      }
+      if (!(await this.isLockSnapshotStale({ mtimeMs: Number(currentInfo.mtimeMs), size: Number(currentInfo.size) }))) {
+        return
+      }
+      const reclaimPath = `${this.lockPath}.stale.${randomBytes(4).toString('hex')}`
+      try {
+        await rename(this.lockPath, reclaimPath)
+      } catch (_reclaimRace) {
+        // Another waiter reclaimed or the holder released the lock first.
+        return
+      }
+      await rm(reclaimPath, { force: true }).catch(() => undefined)
+    } finally {
+      await rm(reclaimGuardPath, { force: true }).catch(() => undefined)
+    }
+  }
+
+  private async releaseLockFileWithRetry(): Promise<void> {
+    const delays = [25, 75, 150]
+    for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+      try {
+        await rm(this.lockPath, { force: true })
+        return
+      } catch (error) {
+        const code = (error as { code?: unknown } | null)?.code
+        if (code === 'ENOENT') return
+        if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') {
+          const movedPath = `${this.lockPath}.done.${randomBytes(4).toString('hex')}`
+          let renamed = true
+          try {
+            await rename(this.lockPath, movedPath)
+          } catch (_renameErr) {
+            renamed = false
+          }
+          if (renamed) {
+            await rm(movedPath, { force: true }).catch(() => undefined)
+            return
+          }
+          const delay = delays[attempt]
+          if (delay !== undefined) {
+            await new Promise(resolveDelay => setTimeout(resolveDelay, delay))
+            continue
+          }
+        }
+        return
+      }
+    }
+  }
+
+  private async withFileLock<T>(fn: () => Promise<T>): Promise<T> {
+    await mkdir(this.knowledgeDir, { recursive: true })
+    const token = randomBytes(8).toString('hex')
+    const deadline = Date.now() + LOCK_TIMEOUT_MS
+    let attempt = 0
+    let acquired = false
+    while (!acquired) {
+      try {
+        const fh = await open(this.lockPath, 'wx', 0o600)
+        let wroteLock = false
+        try {
+          await fh.writeFile(JSON.stringify({ pid: process.pid, token, acquiredAt: Date.now() }), 'utf8')
+          wroteLock = true
+        } finally {
+          await fh.close().catch(() => undefined)
+          if (!wroteLock) {
+            await rm(this.lockPath, { force: true }).catch(() => undefined)
+          }
+        }
+        acquired = true
+      } catch (error) {
+        const code = (error as { code?: unknown } | null)?.code
+        if (code !== 'EEXIST' && code !== 'EPERM' && code !== 'EACCES') throw error
+        await this.tryReclaimStaleLock()
+        if (Date.now() >= deadline) {
+          throw new Error(`timed out waiting for knowledge attachments lock (${this.lockPath})`)
+        }
+        const baseDelay = Math.min(80, 10 * (1 << Math.min(attempt, 3)))
+        const jitter = Math.floor(Math.random() * 15)
+        attempt += 1
+        await new Promise(resolveDelay => setTimeout(resolveDelay, baseDelay + jitter))
       }
     }
     try {
-      const parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as Partial<AttachmentsDocument>
-      if (parsed.version !== 1 || typeof parsed.byWorkspace !== 'object' || typeof parsed.bySession !== 'object') {
-        this.cache = undefined
-        return emptyDoc()
+      return await fn()
+    } finally {
+      const parsed = await this.readLockPayloadWithRetry()
+      if (parsed?.token === token) {
+        await this.releaseLockFileWithRetry()
       }
-      const doc: AttachmentsDocument = {
-        version: 1,
-        byWorkspace: toNullProtoBucket(parsed.byWorkspace),
-        bySession: toNullProtoBucket(parsed.bySession),
-        ...(Array.isArray(parsed.sessionOrder) ? { sessionOrder: parsed.sessionOrder.filter((k): k is string => typeof k === 'string' && isSafeBucketKey(k)) } : {}),
-      }
-      this.cache = { key, doc }
-      return {
-        version: 1,
-        byWorkspace: cloneNullProtoBucket(doc.byWorkspace),
-        bySession: cloneNullProtoBucket(doc.bySession),
-        ...(doc.sessionOrder !== undefined ? { sessionOrder: [...doc.sessionOrder] } : {}),
-      }
-    } catch {
-      this.cache = undefined
-      return emptyDoc()
     }
   }
 
@@ -148,14 +396,10 @@ export class KnowledgeAttachmentsStore {
             const info = await stat(this.filePath, { bigint: true })
             this.cache = {
               key: `${String(info.ino)}:${String(info.mtimeNs)}:${String(info.size)}`,
-              doc: {
-                version: 1,
-                byWorkspace: cloneNullProtoBucket(doc.byWorkspace),
-                bySession: cloneNullProtoBucket(doc.bySession),
-                ...(doc.sessionOrder !== undefined ? { sessionOrder: [...doc.sessionOrder] } : {}),
-              },
+              doc: this.cloneDoc(doc),
             }
-          } catch {
+          } catch (_statAfterWriteErr) {
+            // Leave cache cleared so the next read loads directly from disk.
             this.cache = undefined
           }
           return
@@ -163,20 +407,24 @@ export class KnowledgeAttachmentsStore {
           const code = (error as { code?: unknown } | null)?.code
           const delay = delays[attempt]
           if ((code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') || delay === undefined) throw error
-          await new Promise(resolve => setTimeout(resolve, delay))
+          await new Promise(resolveDelay => setTimeout(resolveDelay, delay))
         }
       }
     } catch (error) {
+      this.cache = undefined
       await rm(tmp, { force: true }).catch(() => undefined)
       throw error
     }
   }
 
-  private mutate(fn: (doc: AttachmentsDocument) => void): Promise<void> {
+  private mutate(fn: (doc: AttachmentsDocument) => boolean | void): Promise<void> {
     const next = this.writeChain.then(async () => {
-      const doc = this.readSync()
-      fn(doc)
-      await this.writeAtomic(doc)
+      await this.withFileLock(async () => {
+        const doc = await this.readFreshLocked()
+        const changed = fn(doc)
+        if (changed === false) return
+        await this.writeAtomic(doc)
+      })
     })
     this.writeChain = next.catch(() => undefined)
     return next
@@ -235,17 +483,59 @@ export class KnowledgeAttachmentsStore {
     return this.filterExisting(cleaned)
   }
 
-  async pruneRemovedSpaces(validSpaceIds: ReadonlySet<string>): Promise<void> {
+  async pruneRemovedSpaces(
+    validSpaceIds: ReadonlySet<string>,
+    options?: { syncedSpaces?: ReadonlyMap<string, SyncedSpaceAttachmentsAuthority> },
+  ): Promise<void> {
+    const syncedSpaces = options?.syncedSpaces
     await this.mutate((doc) => {
+      let changed = false
       const filterBucket = (bucket: Record<string, KnowledgeAttachmentRef[]>) => {
         for (const [k, list] of Object.entries(bucket)) {
-          const kept = this.filterExisting(list.filter(item => validSpaceIds.has(item.spaceId)))
-          if (kept.length === 0) Reflect.deleteProperty(bucket, k)
-          else bucket[k] = kept
+          const kept: KnowledgeAttachmentRef[] = []
+          for (const item of list) {
+            if (!validSpaceIds.has(item.spaceId)) {
+              changed = true
+              continue
+            }
+            const authority = syncedSpaces?.get(item.spaceId)
+            if (authority !== undefined) {
+              const normRelLower = normalizePosixPath(item.relPath).replace(/^\/+|\/+$/g, '').toLowerCase()
+              if (item.kind === 'file' && !authority.files.has(normRelLower)) {
+                changed = true
+                continue
+              }
+              if (item.kind === 'directory' && !authority.dirs.has(normRelLower)) {
+                changed = true
+                continue
+              }
+              if (item.slug !== authority.slug && isValidSpaceSlug(authority.slug)) {
+                kept.push({ ...item, slug: authority.slug })
+                changed = true
+                continue
+              }
+            }
+            kept.push(item)
+          }
+          if (kept.length === 0) {
+            Reflect.deleteProperty(bucket, k)
+            changed = true
+          } else if (kept.length !== list.length || kept.some((it, idx) => it !== list[idx])) {
+            bucket[k] = kept
+            changed = true
+          }
         }
       }
       filterBucket(doc.byWorkspace)
       filterBucket(doc.bySession)
+      if (doc.sessionOrder !== undefined) {
+        const nextOrder = doc.sessionOrder.filter(k => Object.hasOwn(doc.bySession, k))
+        if (nextOrder.length !== doc.sessionOrder.length) {
+          doc.sessionOrder = nextOrder
+          changed = true
+        }
+      }
+      return changed
     })
   }
 

@@ -17,7 +17,7 @@ import { SelectMenu } from './SelectMenu.tsx'
 import { Tooltip } from './Tooltip.tsx'
 
 export type WorkbenchKbMoveTarget =
-  | { kind: 'doc'; docId: string; fromPath: string; name: string }
+  | { kind: 'doc'; docId: string; fromPath: string; name: string; expectedVersion?: number; expectedRevision?: number }
   | { kind: 'folder'; fromPath: string; name: string }
 
 export interface WorkbenchKbMoveResult {
@@ -38,6 +38,7 @@ export interface KnowledgeMoveModalProps {
   t: TranslateFn
   onClose: () => void
   onMoved: (result: WorkbenchKbMoveResult) => void
+  onConflict?: (message: string) => void
 }
 
 export type MoveDestinationBlockReason =
@@ -240,6 +241,7 @@ export function KnowledgeMoveModal({
   t,
   onClose,
   onMoved,
+  onConflict,
 }: KnowledgeMoveModalProps) {
   const writableSpaces = useMemo(
     () => spaces.filter(isWorkbenchSpaceWritable),
@@ -580,11 +582,25 @@ export function KnowledgeMoveModal({
     setErrorMsg(null)
     try {
       const nextTargetSpaceId = targetSpace.id !== sourceSpace.id ? targetSpace.id : undefined
+      const expected = target.kind === 'doc' && (target.expectedVersion !== undefined || target.expectedRevision !== undefined)
+        ? {
+            ...(target.expectedVersion !== undefined ? { expectedVersion: target.expectedVersion } : {}),
+            ...(target.expectedRevision !== undefined ? { expectedRevision: target.expectedRevision } : {}),
+          }
+        : undefined
       const res = target.kind === 'folder'
         ? await actions?.renameFolder?.(sourceSpace.id, target.fromPath, evaluation.destinationPath, nextTargetSpaceId)
-        : await actions?.moveDocument?.(sourceSpace.id, target.docId, evaluation.destinationPath, nextTargetSpaceId)
+        : await actions?.moveDocument?.(sourceSpace.id, target.docId, evaluation.destinationPath, nextTargetSpaceId, expected)
       if (!mountedRef.current || loadSeqRef.current !== seq) return
       if (res === undefined || !res.ok) {
+        if (res?.errorCode === 'kb_version_conflict') {
+          await actions?.syncNow()
+          if (!mountedRef.current || loadSeqRef.current !== seq) return
+          if (onConflict !== undefined) {
+            onConflict(res.error ?? t('wb.kb.err.versionConflict'))
+            return
+          }
+        }
         setErrorMsg(res?.error ?? t('wb.kb.opFail'))
         return
       }

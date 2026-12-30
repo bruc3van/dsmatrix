@@ -50,6 +50,49 @@ export function leaderLockId(tenantId: string, task: string): number {
   return digest.readInt32BE(0)
 }
 
+/**
+ * Acquire a transaction-scoped advisory lock across replicas on PostgreSQL.
+ * SQLite transactions already run under BEGIN IMMEDIATE with in-process serialization.
+ */
+export async function acquireXactAdvisoryLock(tx: Db, lockId: number): Promise<void> {
+  if (tx.engine === 'postgres') {
+    await tx.get('SELECT pg_advisory_xact_lock($1)', [lockId])
+  }
+}
+
+/**
+ * Portable SQL predicate verifying that every element in a JSON string-array column
+ * (case-insensitively) belongs to `normalizedLowerLabels`.
+ */
+export function buildJsonLabelSubsetPredicate(
+  engine: Db['engine'],
+  columnSql: string,
+  normalizedLowerLabels: readonly string[],
+  startParamIndex: number,
+): { sql: string; params: Param[] } {
+  if (normalizedLowerLabels.length === 0) {
+    return { sql: `${columnSql} = '[]'`, params: [] }
+  }
+  const params: Param[] = []
+  const placeholders: string[] = []
+  for (const label of normalizedLowerLabels) {
+    placeholders.push(`$${String(startParamIndex + params.length)}`)
+    params.push(label)
+  }
+  const inClause = placeholders.join(', ')
+  if (engine === 'postgres') {
+    const jsonStringArrayRe = '^\\s*\\[(\\s*"([^"\\\\\\x01-\\x1f]|\\\\(["\\\\/bfnrt]|u([0-9A-Ca-cEeFf][0-9A-Fa-f]{3}|[Dd][0-7][0-9A-Fa-f]{2})))*"\\s*(,\\s*"([^"\\\\\\x01-\\x1f]|\\\\(["\\\\/bfnrt]|u([0-9A-Ca-cEeFf][0-9A-Fa-f]{3}|[Dd][0-7][0-9A-Fa-f]{2})))*"\\s*)*)?\\]\\s*$'
+    return {
+      sql: `(CASE WHEN ${columnSql} = '[]' THEN TRUE WHEN ${columnSql} ~ '${jsonStringArrayRe}' THEN NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(${columnSql}::jsonb) AS elem WHERE LOWER(elem) NOT IN (${inClause})) ELSE FALSE END)`,
+      params,
+    }
+  }
+  return {
+    sql: `(${columnSql} = '[]' OR (json_valid(${columnSql}) = 1 AND json_type(${columnSql}) = 'array' AND NOT EXISTS (SELECT 1 FROM json_each(${columnSql}) WHERE LOWER(CAST(value AS TEXT)) NOT IN (${inClause}))))`,
+    params,
+  }
+}
+
 function postgresErrorCode(error: unknown): string | undefined {
   return typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string' ? error.code : undefined
 }

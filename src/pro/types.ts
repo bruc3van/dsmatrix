@@ -37,6 +37,7 @@ export interface ProBrandingBridgeContext {
   readonly focusPrimaryWindow: () => void
   readonly stopHost: () => Promise<void>
   readonly restartHost: () => Promise<void>
+  readonly recoverHost?: () => Promise<void>
   readonly quitWithoutConfirmation?: () => void
   readonly getHostState: () => {
     readonly url?: string | undefined

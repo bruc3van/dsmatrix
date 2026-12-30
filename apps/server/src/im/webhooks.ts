@@ -817,7 +817,10 @@ export function createWebhookSender(config: ServerConfig, fetchImpl: typeof fetc
           body: JSON.stringify({
             receive_id: externalChatId,
             msg_type: 'interactive',
-            content: JSON.stringify({ header: { title: { tag: 'plain_text', content: title } }, elements }),
+            content: JSON.stringify({
+              ...(title !== '' ? { header: { title: { tag: 'plain_text', content: title } } } : {}),
+              elements,
+            }),
           }),
           redirect: 'error',
           signal: combineWebhookSignal(5_000, signal),
@@ -837,7 +840,7 @@ export function createWebhookSender(config: ServerConfig, fetchImpl: typeof fetc
             openConversationId: externalChatId,
             msgKey: 'sampleMarkdown',
             msgParam: JSON.stringify({
-              title,
+              title: title || 'DSMatrix',
               text: rawBody + (actionUrl !== undefined && actionUrl !== '' ? `\n\n${actionUrl}` : ''),
             }),
           }),
@@ -854,17 +857,18 @@ export function createWebhookSender(config: ServerConfig, fetchImpl: typeof fetc
         const endpoint = isGroupChat
           ? `${imCfg.wecom.apiBase}/cgi-bin/appchat/send${qs}`
           : `${imCfg.wecom.apiBase}/cgi-bin/message/send${qs}`
+        const titlePrefix = title !== '' ? `**${title}**\n` : ''
         const bodyObj = isGroupChat
           ? {
               chatid: externalChatId,
               msgtype: 'markdown',
-              markdown: { content: `**${title}**\n${rawBody}` + (actionUrl !== undefined && actionUrl !== '' ? `\n${actionUrl}` : '') },
+              markdown: { content: `${titlePrefix}${rawBody}` + (actionUrl !== undefined && actionUrl !== '' ? `\n${actionUrl}` : '') },
             }
           : {
               touser: externalChatId,
               agentid: imCfg.wecom.agentId ?? '1000001',
               msgtype: 'markdown',
-              markdown: { content: `**${title}**\n${rawBody}` + (actionUrl !== undefined && actionUrl !== '' ? `\n${actionUrl}` : '') },
+              markdown: { content: `${titlePrefix}${rawBody}` + (actionUrl !== undefined && actionUrl !== '' ? `\n${actionUrl}` : '') },
             }
         const res = await fetchImpl(endpoint, {
           method: 'POST',

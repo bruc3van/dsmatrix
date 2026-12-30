@@ -288,6 +288,7 @@ export function createProExtension(): ProExtensionHooks {
         listSessions: async () => enterprise.listSessionCatalog(),
         syncSessions: async (payload) => enterprise.syncSessionCatalog(payload.entries),
         syncPersonalSchedules: async (payload) => enterprise.syncPersonalSchedules(payload),
+        syncPersonalScheduleChunk: async (payload) => enterprise.syncPersonalScheduleChunk(payload),
         syncNow: async () => {
           await enterprise.checkNow()
           return { ok: true }
@@ -306,9 +307,9 @@ export function createProExtension(): ProExtensionHooks {
         startPersonalWeixinQr: () => enterprise.startPersonalWeixinQr(),
         pollPersonalWeixinQr: (qrId) => enterprise.pollPersonalWeixinQr(qrId),
         unbindPersonalImAccount: (accountId) => enterprise.unbindPersonalImAccount(accountId),
-        listSchedules: () => enterprise.listSchedules(),
+        listSchedules: (opts) => enterprise.listSchedules(opts),
         listRuns: (status) => enterprise.listRuns(status),
-        getRunDetail: (runId) => enterprise.getRunDetail(runId),
+        getRunDetail: (runId, opts) => enterprise.getRunDetail(runId, opts),
         createRun: (payload) => enterprise.createRun(payload),
         cancelRun: (runId, reason) => enterprise.cancelRun(runId, reason),
         listApprovals: (status) => enterprise.listApprovals(status),
@@ -343,7 +344,7 @@ export function createProExtension(): ProExtensionHooks {
       await task.catch(() => undefined)
     }
   }
-  const executeLeasedDesktopRun = async (leased: RunnerLeasedRun, pollSignal: AbortSignal): Promise<void> => {
+  const executeLeasedDesktopRun = async (leased: RunnerLeasedRun, pollSignal: AbortSignal, leasedAtMono: number): Promise<void> => {
     const targetHome = activeDshHome ?? enterprise.dshHome()
     const devId = enterprise.currentDeviceId()
     const srvUrl = enterprise.serverUrl()
@@ -413,6 +414,7 @@ export function createProExtension(): ProExtensionHooks {
       runTask = (async () => {
         const result = await executeDeviceLeasedRun({
           run: leased,
+          leasedAtMono,
           deviceId: devId,
           serverUrl: srvUrl,
           trustedKeys: enterprise.trustedKeys(),
@@ -504,10 +506,11 @@ export function createProExtension(): ProExtensionHooks {
       while (!ac.signal.aborted && generation === deviceRunPollerGeneration) {
         let pollDelayMs = 3_000
         try {
+          const pollStartedMono = performance.now()
           const polled = await enterprise.pollDeviceRun(ac.signal)
           pollDelayMs = Math.max(500, Math.min(15_000, polled.pollIntervalMs || 3_000))
           if (polled.run !== null && !ac.signal.aborted && generation === deviceRunPollerGeneration) {
-            await executeLeasedDesktopRun(polled.run, ac.signal)
+            await executeLeasedDesktopRun(polled.run, ac.signal, pollStartedMono)
             continue
           }
         } catch (_pollErr) {
@@ -1184,10 +1187,15 @@ export function createProExtension(): ProExtensionHooks {
   const restoreWindowsAfterUpdateFailure = (modalWin?: BrowserWindow): void => {
     const mainWin = bridgeContext?.getMainWindow()
     if (mainWin && !mainWin.isDestroyed() && !mainWin.isVisible()) {
-      mainWin.show()
+      if (modalWin && !modalWin.isDestroyed() && typeof mainWin.showInactive === 'function') {
+        mainWin.showInactive()
+      } else {
+        mainWin.show()
+      }
     }
-    if (modalWin && !modalWin.isDestroyed() && !modalWin.isVisible()) {
-      modalWin.show()
+    if (modalWin && !modalWin.isDestroyed()) {
+      if (!modalWin.isVisible()) modalWin.show()
+      modalWin.focus()
     }
   }
 
@@ -1209,13 +1217,43 @@ export function createProExtension(): ProExtensionHooks {
     },
     managedPolicy: () => enterprise.managedUpdates(),
     managedUpdateTrust: () => enterprise.managedUpdateTrust(),
-    hostControl: () => bridgeContext?.setHostUpdateControl,
+    hostControl: () => {
+      const ctrl = bridgeContext?.setHostUpdateControl
+      if (ctrl === undefined) return undefined
+      const hostUpdateTasks = ctrl.updateTasks
+      return {
+        ...(ctrl.inspectQuit !== undefined ? { inspectQuit: ctrl.inspectQuit } : {}),
+        ...(hostUpdateTasks !== undefined
+          ? {
+              updateTasks: async (action: 'inspect' | 'lock' | 'unlock') => {
+                if (action !== 'unlock' && bridgeContext?.getHostState().pid === undefined) {
+                  throw new Error(isChineseLocale()
+                    ? '本地服务未就绪，无法校验进行中的任务，已中止安装更新。'
+                    : 'Local host process is not running; cannot verify active tasks before installing update.')
+                }
+                return await hostUpdateTasks(action)
+              },
+            }
+          : {}),
+      }
+    },
     stopRuntimeForUpdate: async () => {
       const mainWin = bridgeContext?.getMainWindow()
       if (mainWin && !mainWin.isDestroyed()) {
         mainWin.hide()
       }
       await stopHostAndRecord('update')
+    },
+    recoverRuntimeAfterUpdateFailure: async () => {
+      if (typeof bridgeContext?.recoverHost === 'function') {
+        try {
+          await bridgeContext.recoverHost()
+          return
+        } catch (recoverErr) {
+          console.error('[pro] in-place recoverHost after update failure failed; falling back to relaunch:', recoverErr)
+        }
+      }
+      relaunchClient()
     },
     quitForUpdate: quitClient,
     chinese: isChineseLocale,
@@ -3002,10 +3040,16 @@ export function createProExtension(): ProExtensionHooks {
       activeRuntimeAnchor = options.runtimeAnchor
       const settings = settingsStore.loadSettings()
 
-      migrateWebProfileToDesktop({
+      const webMigrationResult = migrateWebProfileToDesktop({
         dshHome: options.dshHome,
         mode: enterprise.active() ? 'enterprise' : 'personal-isolated',
       })
+      if (
+        webMigrationResult.reason === 'invalid-desktop-package-json'
+        || webMigrationResult.reason === 'invalid-web-package-json'
+      ) {
+        console.warn(`[pro] skipped web-to-desktop migration (${webMigrationResult.reason}):`, webMigrationResult.error ?? 'invalid JSON')
+      }
 
       const scope = legacyScope()
       const root = legacyTargetHome(clientHome, scope)

@@ -108,13 +108,32 @@ interface TransportTarget {
   headers: Record<string, string>
 }
 
+const MAX_ERROR_BODY_BYTES = 4 * 1024
+const MAX_BATCH_BODY_BYTES = 1_500_000
+const MAX_SINGLE_EVENT_PAYLOAD_BYTES = 64 * 1024
+
+function parseTelemetryErrorCode(raw: string): string | undefined {
+  try {
+    const decoded: unknown = JSON.parse(raw)
+    if (decoded !== null && typeof decoded === 'object' && !Array.isArray(decoded)) {
+      const errField = (decoded as { error?: unknown }).error
+      if (typeof errField === 'string' && errField.trim() !== '') {
+        return errField.trim()
+      }
+    }
+    return undefined
+  } catch (_parseErr) {
+    return undefined
+  }
+}
+
 function sendHttpRequest(
   target: TransportTarget,
   method: string,
   body: Buffer,
   contentType: string,
   extraHeaders: Record<string, string> = {},
-): Promise<{ ok: boolean; status: number }> {
+): Promise<{ ok: boolean; status: number; errorCode?: string }> {
   return new Promise((resolveReq, rejectReq) => {
     const parsed = new URL(target.url)
     const isHttps = target.socketPath === undefined && parsed.protocol === 'https:'
@@ -137,10 +156,27 @@ function sendHttpRequest(
       reqOpts.port = parsed.port || (isHttps ? 443 : 80)
     }
     const req = client.request(reqOpts, (res) => {
-      res.resume()
+      const status = res.statusCode ?? 0
+      const ok = status >= 200 && status < 300
+      if (ok) {
+        res.resume()
+        res.once('end', () => resolveReq({ ok: true, status }))
+        return
+      }
+      const chunks: Buffer[] = []
+      let collected = 0
+      res.on('data', (chunk: Buffer | string) => {
+        if (collected >= MAX_ERROR_BODY_BYTES) return
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8')
+        const take = Math.min(buf.byteLength, MAX_ERROR_BODY_BYTES - collected)
+        chunks.push(take === buf.byteLength ? buf : buf.subarray(0, take))
+        collected += take
+      })
       res.once('end', () => {
-        const status = res.statusCode ?? 0
-        resolveReq({ ok: status >= 200 && status < 300, status })
+        const errorCode = collected > 0
+          ? parseTelemetryErrorCode(Buffer.concat(chunks).toString('utf8'))
+          : undefined
+        resolveReq({ ok: false, status, ...(errorCode !== undefined ? { errorCode } : {}) })
       })
     })
     req.once('timeout', () => {
@@ -299,16 +335,52 @@ export function attachTelemetryModule(
     return undefined
   }
 
+  const parseSpoolRecord = (line: string): TelemetryEventRecord | undefined => {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line)
+    } catch (_badLine) {
+      // Skip malformed JSONL line from interrupted spool write.
+      return undefined
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+    const rec = parsed as Record<string, unknown>
+    const channel = rec['channel'] === 'ops' ? 'ops' : rec['channel'] === 'ledger' ? 'ledger' : undefined
+    const dshSessionId = typeof rec['dshSessionId'] === 'string' ? rec['dshSessionId'] : undefined
+    const eventType = typeof rec['eventType'] === 'string' && rec['eventType'] !== '' ? rec['eventType'] : undefined
+    const seq = typeof rec['seq'] === 'number' && Number.isSafeInteger(rec['seq']) ? rec['seq'] : undefined
+    const formatVersion = typeof rec['formatVersion'] === 'number' && Number.isSafeInteger(rec['formatVersion']) ? rec['formatVersion'] : 0
+    const occurredAt = typeof rec['occurredAt'] === 'number' && Number.isFinite(rec['occurredAt']) ? rec['occurredAt'] : Date.now()
+    if (channel === undefined || dshSessionId === undefined || eventType === undefined || seq === undefined) return undefined
+    const rawSeverity = rec['severity']
+    const severity: TelemetryEventRecord['severity'] = rawSeverity === 'warn' || rawSeverity === 'error' ? rawSeverity : 'info'
+    const payload = rec['payload'] !== null && typeof rec['payload'] === 'object' && !Array.isArray(rec['payload'])
+      ? rec['payload'] as Record<string, unknown>
+      : {}
+    return {
+      dshSessionId,
+      channel,
+      formatVersion,
+      seq,
+      eventType,
+      severity,
+      payload,
+      occurredAt,
+    }
+  }
+
   const readSpool = (): TelemetryEventRecord[] => {
     if (spoolFile === '' || !existsSync(spoolFile)) return []
     try {
       const lines = readFileSync(spoolFile, 'utf8').split('\n').filter(line => line.trim() !== '')
       const out: TelemetryEventRecord[] = []
       for (const line of lines) {
-        try { out.push(JSON.parse(line) as TelemetryEventRecord) } catch (_badLine) { /* skip malformed line */ }
+        const record = parseSpoolRecord(line)
+        if (record !== undefined) out.push(record)
       }
       return out
-    } catch {
+    } catch (_readSpoolErr) {
+      // Unreadable telemetry spool falls back to empty queue.
       return []
     }
   }
@@ -348,6 +420,38 @@ export function attachTelemetryModule(
   }
 
   let stopRetrying = false
+  const droppedStats = new Map<string, number>()
+
+  const partitionIntoByteBoundedBatches = (items: readonly TelemetryEventRecord[]): TelemetryEventRecord[][] => {
+    const out: TelemetryEventRecord[][] = []
+    let current: TelemetryEventRecord[] = []
+    let currentBytes = 14 // `{"events":[]}` overhead
+    const flushCurrent = (): void => {
+      if (current.length > 0) {
+        out.push(current)
+        current = []
+        currentBytes = 14
+      }
+    }
+    for (const ev of items) {
+      const serializedEv = JSON.stringify(ev) ?? '{}'
+      const evBytes = Buffer.byteLength(serializedEv, 'utf8') + 1
+      const serializedPayload = JSON.stringify(ev.payload ?? {}) ?? '{}'
+      const payloadBytes = Buffer.byteLength(serializedPayload, 'utf8')
+      if (payloadBytes > MAX_SINGLE_EVENT_PAYLOAD_BYTES || evBytes + 14 > MAX_BATCH_BODY_BYTES) {
+        flushCurrent()
+        out.push([ev])
+        continue
+      }
+      if (current.length >= batchSize || (current.length > 0 && currentBytes + evBytes > MAX_BATCH_BODY_BYTES)) {
+        flushCurrent()
+      }
+      current.push(ev)
+      currentBytes += evBytes
+    }
+    flushCurrent()
+    return out
+  }
 
   const flushOnce = async (): Promise<void> => {
     if (stopRetrying) {
@@ -364,9 +468,14 @@ export function attachTelemetryModule(
       writeSpool(batch)
       return
     }
+
+    const workStack: TelemetryEventRecord[][] = partitionIntoByteBoundedBatches(batch).reverse()
     const remaining: TelemetryEventRecord[] = []
-    for (let i = 0; i < batch.length; i += batchSize) {
-      const slice = batch.slice(i, i + batchSize)
+    const droppedInFlush: Array<{ reason: string; eventType: string; channel: 'ledger' | 'ops'; seq: number; dshSessionId: string }> = []
+
+    while (workStack.length > 0) {
+      const slice = workStack.pop()
+      if (slice === undefined || slice.length === 0) continue
       try {
         const body = Buffer.from(JSON.stringify({ events: slice }), 'utf8')
         const res = await sendHttpRequest(target, 'POST', body, 'application/json')
@@ -374,17 +483,92 @@ export function attachTelemetryModule(
         if (res.status === 401 || res.status === 403 || res.status === 409) {
           stopRetrying = true
           remaining.length = 0
+          workStack.length = 0
+          break
+        }
+        if (res.status === 400 && res.errorCode === 'event_limit_exceeded') {
+          droppedStats.set('event_limit_exceeded', (droppedStats.get('event_limit_exceeded') ?? 0) + slice.length)
+          stopRetrying = true
+          remaining.length = 0
+          workStack.length = 0
           break
         }
         if (res.status === 400 || res.status === 413 || res.status === 422) {
-          // Drop permanently malformed / oversized slice instead of poisoning the queue.
+          if (slice.length > 1) {
+            const mid = Math.ceil(slice.length / 2)
+            const left = slice.slice(0, mid)
+            const right = slice.slice(mid)
+            if (right.length > 0) workStack.push(right)
+            if (left.length > 0) workStack.push(left)
+            continue
+          }
+          const bad = slice[0]
+          if (bad !== undefined) {
+            const reason = res.errorCode ?? `http_${String(res.status)}`
+            const statKey = `${reason}:${bad.channel}:${bad.eventType}`
+            droppedStats.set(statKey, (droppedStats.get(statKey) ?? 0) + 1)
+            if (bad.eventType !== 'telemetry.event_dropped') {
+              droppedInFlush.push({
+                reason,
+                eventType: bad.eventType,
+                channel: bad.channel,
+                seq: bad.seq,
+                dshSessionId: bad.dshSessionId,
+              })
+            }
+            console.warn(
+              `[dsmatrix-telemetry] isolated undeliverable event (${reason}, channel=${bad.channel}, type=${bad.eventType}, seq=${String(bad.seq)})`,
+            )
+          }
           continue
         }
-        remaining.push(...batch.slice(i))
+        remaining.push(...slice)
+        while (workStack.length > 0) {
+          const rest = workStack.pop()
+          if (rest !== undefined) remaining.push(...rest)
+        }
         break
       } catch (_sendErr) {
-        remaining.push(...batch.slice(i))
+        remaining.push(...slice)
+        while (workStack.length > 0) {
+          const rest = workStack.pop()
+          if (rest !== undefined) remaining.push(...rest)
+        }
         break
+      }
+    }
+
+    if (!stopRetrying && droppedInFlush.length > 0) {
+      const firstDropped = droppedInFlush[0]
+      if (firstDropped !== undefined) {
+        opsSeq += 1
+        const summaryEvent: TelemetryEventRecord = {
+          dshSessionId: firstDropped.dshSessionId || 'telemetry',
+          channel: 'ops',
+          formatVersion: 0,
+          seq: opsSeq,
+          eventType: 'telemetry.event_dropped',
+          severity: 'warn',
+          payload: {
+            droppedCount: droppedInFlush.length,
+            reasons: [...new Set(droppedInFlush.map(d => d.reason))].slice(0, 10),
+            samples: droppedInFlush.slice(0, 5).map(d => ({
+              reason: d.reason,
+              channel: d.channel,
+              eventType: d.eventType,
+              seq: d.seq,
+            })),
+          },
+          occurredAt: Date.now(),
+        }
+        try {
+          const diagRes = await sendHttpRequest(target, 'POST', Buffer.from(JSON.stringify({ events: [summaryEvent] }), 'utf8'), 'application/json')
+          if (!diagRes.ok && diagRes.status >= 500) {
+            remaining.push(summaryEvent)
+          }
+        } catch (diagErr) {
+          console.warn('[dsmatrix-telemetry] failed to post dropped-event summary:', diagErr instanceof Error ? diagErr.message : String(diagErr))
+        }
       }
     }
     writeSpool(remaining)

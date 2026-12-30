@@ -47,6 +47,7 @@ const KNOWN_KB_ERROR_KEYS: Readonly<Record<string, string>> = {
   user_not_found: 'err.userNotFound',
   read_only: 'err.readOnly',
   kb_run_read_only: 'err.runReadOnly',
+  kb_version_conflict: 'err.versionConflict',
   'create space failed': 'err.createSpaceFailed',
   'update space failed': 'err.updateSpaceFailed',
   'archive space failed': 'err.archiveSpaceFailed',

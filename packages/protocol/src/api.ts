@@ -78,6 +78,8 @@ export const API = {
   sessionsIndex: '/v1/sessions/index',
   /** Personal schedule catalog synchronization (protocol >= 15). */
   schedulesSync: '/v1/schedules/sync',
+  /** Chunked personal schedule catalog synchronization for >512 KiB snapshots. */
+  schedulesSyncChunks: '/v1/schedules/sync/chunks',
   /** Hosted web workspaces status and control (protocol >= 15). */
   webWorkspaces: '/v1/web/workspaces',
   /** One-time bootstrap exchange for managed web workspace containers (protocol >= 15). */
@@ -396,6 +398,7 @@ export interface KnowledgeManifestEntry {
   sha256: string
   sizeBytes: number
   version: number
+  docRevision?: number
   tags: string[]
   summary?: string
   updatedAt: string
@@ -435,6 +438,7 @@ export interface KnowledgeSearchHit {
   sha256: string
   sizeBytes: number
   version: number
+  docRevision?: number
   mimeType: string
   synced: boolean
   updatedAt: string

@@ -29,14 +29,17 @@ import type { WebWorkspaceRow, WebWorkspaceStore } from '../web-workspace-store.
 import { isEligibleImMember, type ImIdentityResolver } from './identity.ts'
 import type { ImOutbound } from './outbound.ts'
 import {
-  PENDING_CLAIM_TTL_MS,
-  PENDING_SESSION_CLAIM_PREFIX,
+  ACTIVE_IM_RUN_STATUSES,
+  classifyUnrecoverableSessionResumeError,
   parseReplyHandle,
   type ImChatSessionRow,
   type ImStore,
+  type UnrecoverableSessionResumeFailure,
 } from './store.ts'
 
-const ACTIVE_RUN_STATUSES = new Set(['queued', 'leased', 'running', 'awaiting_approval', 'awaiting_takeover'])
+const ACTIVE_RUN_STATUSES = ACTIVE_IM_RUN_STATUSES
+
+export { classifyUnrecoverableSessionResumeError, type UnrecoverableSessionResumeFailure }
 
 function safeEqual(a: string, b: string): boolean {
   const ba = Buffer.from(a, 'utf8')
@@ -199,6 +202,18 @@ export function createImDispatch(deps: ImDispatchDeps) {
     return { ok: true }
   }
 
+  async function resolveCurrentRunForQueueRecovery(run: TaskRunRow): Promise<TaskRunRow> {
+    let current = run
+    for (let hops = 0; hops < 4 && current.status === 'handed_off'; hops += 1) {
+      const nextId = current.handed_off_to_run_id
+      if (nextId === undefined || nextId === null || nextId === '') break
+      const child = await automationStore.getRun(nextId)
+      if (child === undefined) break
+      current = child
+    }
+    return current
+  }
+
   async function dispatchWorkspaceRun(input: {
     person: User
     session: ImChatSessionRow
@@ -209,7 +224,15 @@ export function createImDispatch(deps: ImDispatchDeps) {
     threadId: string
     replyHandle?: ReplyHandle
     claimToken?: string
-  }): Promise<{ runId: string | null; cancelledByStop?: boolean; resetNotice?: string; wakingWorkspace?: boolean }> {
+    queueItemId?: string
+  }): Promise<{
+    runId: string | null
+    cancelledByStop?: boolean
+    resetNotice?: string
+    wakingWorkspace?: boolean
+    alreadyAcked?: boolean
+    alreadyTerminalRun?: TaskRunRow
+  }> {
     const wsPolicy = await deps.resolveWorkspacePolicy(input.person)
     if (!wsPolicy.cloudExecutionEnabled) {
       return { runId: null }
@@ -224,9 +247,13 @@ export function createImDispatch(deps: ImDispatchDeps) {
       })
     }
     const targetDev = ws?.device_id ?? null
+    const existingBefore = input.queueItemId !== undefined
+      ? await automationStore.findRunByImQueueItemId(input.queueItemId)
+      : undefined
     let effectiveSessionId: string | undefined
     let resetNotice: string | undefined
-    if (input.session.dsh_session_id !== null && input.session.dsh_session_id !== '') {
+    let currentSessionVersion = Number(input.session.session_version ?? 0)
+    if (existingBefore === undefined && input.session.dsh_session_id !== null && input.session.dsh_session_id !== '') {
       if (targetDev !== null && input.session.device_id === targetDev) {
         const validCat = await db.get<{ dsh_session_id: string }>(
           'SELECT dsh_session_id FROM session_catalog WHERE tenant_id = $1 AND user_id = $2 AND device_id = $3 AND dsh_session_id = $4 AND deleted_at IS NULL',
@@ -235,65 +262,115 @@ export function createImDispatch(deps: ImDispatchDeps) {
         if (validCat !== undefined) {
           effectiveSessionId = input.session.dsh_session_id
         } else {
-          await imStore.updateChatSession(input.session.id, { dshSessionId: null })
+          const resetRes = await imStore.resetChatSessionDshSession(input.session.id, {
+            ...(input.claimToken !== undefined ? { expectedActiveRunId: input.claimToken } : {}),
+          })
+          if (!resetRes.updated) return { runId: null }
+          currentSessionVersion = resetRes.sessionVersion
           resetNotice = '原会话已删除，已自动为您开启新会话。'
         }
       } else {
-        await imStore.updateChatSession(input.session.id, { dshSessionId: null, deviceId: targetDev })
+        const resetRes = await imStore.resetChatSessionDshSession(input.session.id, {
+          ...(input.claimToken !== undefined ? { expectedActiveRunId: input.claimToken } : {}),
+          deviceId: targetDev,
+        })
+        if (!resetRes.updated) return { runId: null }
+        currentSessionVersion = resetRes.sessionVersion
         resetNotice = '工作区设备已更新，已自动为您开启新会话。'
       }
     }
 
     const serializedReplyHandle = input.replyHandle !== undefined ? JSON.stringify(input.replyHandle) : null
-    let run: TaskRunRow | undefined
-    if (targetDev !== null && targetDev !== '') {
-      run = await automationStore.createMemberRun({
-        userId: input.person.id,
-        triggeredBy: input.person.id,
-        targetDeviceId: targetDev,
-        ...(ws !== undefined ? { targetWorkspaceId: ws.id } : {}),
-        ...(effectiveSessionId !== undefined ? { dshSessionId: effectiveSessionId } : {}),
-        prompt: input.prompt,
-        triggerKind: 'im',
-        imProvider: input.provider,
-        imChatId: input.externalChatId,
-        imAccountId: input.accountId,
-        imThreadId: input.threadId,
-        imSessionId: input.session.id,
-        imReplyHandleJson: serializedReplyHandle,
-      })
-    } else if (ws !== undefined && deps.hasOrchestrator()) {
-      run = await automationStore.createMemberRun({
-        userId: input.person.id,
-        triggeredBy: input.person.id,
-        targetWorkspaceId: ws.id,
-        prompt: input.prompt,
-        triggerKind: 'im',
-        imProvider: input.provider,
-        imChatId: input.externalChatId,
-        imAccountId: input.accountId,
-        imThreadId: input.threadId,
-        imSessionId: input.session.id,
-        imReplyHandleJson: serializedReplyHandle,
-      })
+    let run: TaskRunRow | undefined = existingBefore
+    if (run === undefined) {
+      if (targetDev !== null && targetDev !== '') {
+        run = await automationStore.createMemberRun({
+          userId: input.person.id,
+          triggeredBy: input.person.id,
+          targetDeviceId: targetDev,
+          ...(ws !== undefined ? { targetWorkspaceId: ws.id } : {}),
+          ...(effectiveSessionId !== undefined ? { dshSessionId: effectiveSessionId } : {}),
+          prompt: input.prompt,
+          triggerKind: 'im',
+          imProvider: input.provider,
+          imChatId: input.externalChatId,
+          imAccountId: input.accountId,
+          imThreadId: input.threadId,
+          imSessionId: input.session.id,
+          imSessionVersion: currentSessionVersion,
+          ...(input.queueItemId !== undefined ? { imQueueItemId: input.queueItemId } : {}),
+          imReplyHandleJson: serializedReplyHandle,
+        })
+      } else if (ws !== undefined && deps.hasOrchestrator()) {
+        run = await automationStore.createMemberRun({
+          userId: input.person.id,
+          triggeredBy: input.person.id,
+          targetWorkspaceId: ws.id,
+          prompt: input.prompt,
+          triggerKind: 'im',
+          imProvider: input.provider,
+          imChatId: input.externalChatId,
+          imAccountId: input.accountId,
+          imThreadId: input.threadId,
+          imSessionId: input.session.id,
+          imSessionVersion: currentSessionVersion,
+          ...(input.queueItemId !== undefined ? { imQueueItemId: input.queueItemId } : {}),
+          imReplyHandleJson: serializedReplyHandle,
+        })
+      }
     }
     if (run === undefined) return { runId: null }
 
+    const resolvedRun = await resolveCurrentRunForQueueRecovery(run)
+    if (input.queueItemId !== undefined && !ACTIVE_RUN_STATUSES.has(resolvedRun.status)) {
+      if (input.claimToken !== undefined) {
+        await imStore.releaseSessionClaimAndAckQueue(input.session.id, input.claimToken, input.queueItemId, Date.now(), { forceAck: true })
+      } else {
+        await imStore.ackSessionQueueMessage(input.queueItemId)
+      }
+      return { runId: null, alreadyAcked: true, alreadyTerminalRun: resolvedRun }
+    }
+
+    let alreadyAcked = false
     if (input.claimToken !== undefined) {
-      const bound = await imStore.bindClaimedSessionRun(input.session.id, input.claimToken, run.id, {
-        deviceId: targetDev,
-        ...(input.replyHandle !== undefined ? { replyHandle: input.replyHandle } : {}),
-      })
-      if (!bound) {
-        // Concurrent /stop or identity re-bind cleared our pending reservation; cancel the just-created run immediately.
-        await automationStore.cancelRun(run.id, input.person.id, 'cancelled_via_im', 'user').catch(() => undefined)
-        return { runId: null, cancelledByStop: true }
+      if (input.queueItemId !== undefined) {
+        const bindStatus = await imStore.bindClaimedSessionRunAndAckQueue(
+          input.session.id,
+          input.claimToken,
+          resolvedRun.id,
+          input.queueItemId,
+          {
+            deviceId: targetDev,
+            ...(input.replyHandle !== undefined ? { replyHandle: input.replyHandle } : {}),
+          },
+        )
+        if (bindStatus === 'bound') {
+          alreadyAcked = true
+        } else if (bindStatus === 'taken_over') {
+          return { runId: null, alreadyAcked: false }
+        } else {
+          if (existingBefore === undefined) {
+            await automationStore.cancelRun(resolvedRun.id, input.person.id, 'cancelled_via_im', 'user').catch(() => undefined)
+          }
+          return { runId: null, cancelledByStop: true, alreadyAcked: true }
+        }
+      } else {
+        const bound = await imStore.bindClaimedSessionRun(input.session.id, input.claimToken, resolvedRun.id, {
+          deviceId: targetDev,
+          ...(input.replyHandle !== undefined ? { replyHandle: input.replyHandle } : {}),
+        })
+        if (!bound) {
+          if (existingBefore === undefined) {
+            await automationStore.cancelRun(resolvedRun.id, input.person.id, 'cancelled_via_im', 'user').catch(() => undefined)
+          }
+          return { runId: null, cancelledByStop: true, alreadyAcked: false }
+        }
       }
     } else {
       await imStore.updateChatSession(input.session.id, {
         deviceId: targetDev,
-        activeRunId: run.id,
-        lastRunId: run.id,
+        activeRunId: resolvedRun.id,
+        lastRunId: resolvedRun.id,
         ...(input.replyHandle !== undefined ? { replyHandle: input.replyHandle } : {}),
       })
     }
@@ -311,7 +388,7 @@ export function createImDispatch(deps: ImDispatchDeps) {
       )
     ) {
       wakingWorkspace = true
-      const runIdForWake = run.id
+      const runIdForWake = resolvedRun.id
       void deps.ensureWorkspaceRunning(ws, ws.device_id === null ? { forceVerify: true } : undefined)
         .catch(async (err: unknown) => {
           const message = err instanceof Error ? err.message : String(err)
@@ -323,7 +400,8 @@ export function createImDispatch(deps: ImDispatchDeps) {
         })
     }
     return {
-      runId: run.id,
+      runId: resolvedRun.id,
+      ...(alreadyAcked ? { alreadyAcked: true } : {}),
       ...(resetNotice !== undefined ? { resetNotice } : {}),
       ...(wakingWorkspace ? { wakingWorkspace: true } : {}),
     }
@@ -874,20 +952,14 @@ export function createImDispatch(deps: ImDispatchDeps) {
 
     // Handle built-in safe commands.
     if (cmd?.kind === 'new') {
-      if (session.active_run_id !== null) {
-        const isPendingClaim = session.active_run_id.startsWith(PENDING_SESSION_CLAIM_PREFIX)
-          && Date.now() - Number(session.updated_at) < PENDING_CLAIM_TTL_MS
-        if (isPendingClaim) {
-          await replyNotice(event, '当前仍有任务执行中', '请先发送 /stop 中止当前任务，再发送 /new 开启新会话。', session.id)
-          return { ok: true, dispatched: false, reason: 'session_busy' }
-        }
-        const activeRun = await automationStore.getRun(session.active_run_id)
-        if (activeRun !== undefined && ACTIVE_RUN_STATUSES.has(activeRun.status)) {
-          await replyNotice(event, '当前仍有任务执行中', '请先发送 /stop 中止当前任务，再发送 /new 开启新会话。', session.id)
-          return { ok: true, dispatched: false, reason: 'session_busy' }
-        }
+      const resetRes = await imStore.resetChatSessionContext({
+        sessionId: session.id,
+        activeStatuses: ACTIVE_RUN_STATUSES,
+      })
+      if (!resetRes.ok) {
+        await replyNotice(event, '当前仍有任务执行中', '请先发送 /stop 中止当前任务，再发送 /new 开启新会话。', session.id)
+        return { ok: true, dispatched: false, reason: 'session_busy' }
       }
-      await imStore.updateChatSession(session.id, { dshSessionId: null, activeRunId: null })
       await replyNotice(event, '已开启新会话', '下一条消息将在全新的上下文会话中执行。', session.id)
       return { ok: true, dispatched: false, reason: 'session_reset' }
     }
@@ -913,7 +985,7 @@ export function createImDispatch(deps: ImDispatchDeps) {
             // Run may have transitioned to terminal state concurrently.
             return false
           })
-        await imStore.updateChatSession(session.id, { activeRunId: null })
+        await imStore.clearActiveRunIfMatches(session.id, session.active_run_id)
       }
       await replyNotice(event, '已中止当前任务', `在途运行：${cancelled ? '已发送取消指令' : '无'}\n已清空排队消息：${String(cleared)} 条`, session.id)
       return { ok: true, dispatched: false, reason: 'stopped' }
@@ -1062,6 +1134,7 @@ export function createImDispatch(deps: ImDispatchDeps) {
       }
 
       const replyHandle = parseReplyHandle(msg.reply_handle_json) ?? parseReplyHandle(session.reply_handle_json)
+      let queueItemCommitted = false
       try {
         const dispatched = await dispatchWorkspaceRun({
           person: authCheck.person,
@@ -1072,10 +1145,20 @@ export function createImDispatch(deps: ImDispatchDeps) {
           externalChatId: session.external_chat_id,
           threadId: session.thread_id,
           claimToken,
+          queueItemId: msg.id,
           ...(replyHandle !== undefined ? { replyHandle } : {}),
         })
+        queueItemCommitted = dispatched.alreadyAcked === true
+        if (dispatched.alreadyTerminalRun !== undefined) {
+          const nextClaim = await imStore.claimNextDueQueueForIdleSession(session.id, ACTIVE_RUN_STATUSES)
+          if (nextClaim === undefined) return
+          session = nextClaim.session
+          claimToken = nextClaim.claimToken
+          msg = nextClaim.nextMsg
+          continue
+        }
         if (dispatched.cancelledByStop === true) {
-          await imStore.ackSessionQueueMessage(msg.id)
+          if (!queueItemCommitted) await imStore.ackSessionQueueMessage(msg.id)
           return
         }
         if (dispatched.runId === null) {
@@ -1089,9 +1172,12 @@ export function createImDispatch(deps: ImDispatchDeps) {
           }).catch(() => undefined)
           return
         }
-        await imStore.ackSessionQueueMessage(msg.id)
+        if (!queueItemCommitted) {
+          await imStore.ackSessionQueueMessage(msg.id)
+        }
         return
       } catch (err) {
+        if (queueItemCommitted) return
         const errMsg = err instanceof Error ? err.message : String(err)
         await imStore.releaseSessionClaim(session.id, claimToken).catch(() => undefined)
         const attempts = Number(msg.attempts ?? 1)
@@ -1136,26 +1222,62 @@ export function createImDispatch(deps: ImDispatchDeps) {
     if (run.status === 'handed_off') return
     const sessionId = run.im_session_id
     if (sessionId === undefined || sessionId === null || sessionId === '') return
+    const resumeFailure = classifyUnrecoverableSessionResumeError(run)
     const completed = await imStore.completeSessionRunAndClaimNext({
       sessionId,
       runId: run.id,
+      ...(run.im_session_version !== undefined && run.im_session_version !== null
+        ? { expectedSessionVersion: Number(run.im_session_version) }
+        : {}),
       ...(run.status === 'succeeded' && run.dsh_session_id !== null && run.dsh_session_id !== ''
         ? { dshSessionId: run.dsh_session_id, deviceId: run.device_id }
         : {}),
+      ...(resumeFailure !== undefined
+        ? { clearDshSessionId: true, expectedDshSessionId: run.dsh_session_id }
+        : {}),
     })
+    if (resumeFailure !== undefined && completed !== undefined && completed.dshSessionCleared === true) {
+      await store.audit({
+        actorType: 'system',
+        action: 'im_session.auto_reset',
+        target: sessionId,
+        detail: {
+          runId: run.id,
+          reason: resumeFailure,
+          previousDshSessionId: run.dsh_session_id,
+        },
+      }).catch(() => undefined)
+    }
     if (completed === undefined || completed.nextMsg === undefined || completed.claimToken === undefined) return
     await processClaimedQueueMessage(completed.session, completed.claimToken, completed.nextMsg)
   }
 
   /** Sweeps due/stale `im_session_queue` entries on idle sessions so transient dispatch errors self-heal. */
   async function drainIdleSessionQueues(limit = 20, now = Date.now()): Promise<number> {
-    const sessionIds = await imStore.listSessionIdsWithDueQueue(limit, now)
+    const target = Math.max(1, Math.min(100, limit))
+    const MAX_SCAN_PAGES = 5
     let processed = 0
-    for (const sid of sessionIds) {
-      const claimed = await imStore.claimNextDueQueueForIdleSession(sid, ACTIVE_RUN_STATUSES, now)
-      if (claimed === undefined) continue
-      processed += 1
-      await processClaimedQueueMessage(claimed.session, claimed.claimToken, claimed.nextMsg)
+    let cursor: { createdAt: number; sessionId: string } | undefined
+    for (let page = 0; page < MAX_SCAN_PAGES && processed < target; page += 1) {
+      const batchLimit = target - processed
+      const candidates = await imStore.listIdleSessionsWithDueQueue({
+        limit: batchLimit,
+        now,
+        activeStatuses: ACTIVE_RUN_STATUSES,
+        ...(cursor !== undefined ? { cursor } : {}),
+      })
+      if (candidates.length === 0) break
+      for (const candidate of candidates) {
+        const claimed = await imStore.claimNextDueQueueForIdleSession(candidate.sessionId, ACTIVE_RUN_STATUSES, now)
+        if (claimed === undefined) continue
+        processed += 1
+        await processClaimedQueueMessage(claimed.session, claimed.claimToken, claimed.nextMsg)
+        if (processed >= target) break
+      }
+      if (candidates.length < batchLimit) break
+      const last = candidates[candidates.length - 1]
+      if (last === undefined) break
+      cursor = { createdAt: last.headCreatedAt, sessionId: last.sessionId }
     }
     return processed
   }

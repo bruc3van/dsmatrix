@@ -731,7 +731,26 @@ setInterval(() => {}, 1000)
       },
     }
     const controller = {
-      resolveAgent: async (sid) => (sid === 'sess-host-1' ? { agent } : { error: new Error('not_found') }),
+      resolveAgent: async (sid) => {
+        if (sid === 'sess-host-1') return { agent }
+        if (sid === 'sess-host-corrupt') {
+          return {
+            error: Object.assign(
+              new Error('resume failed for session "sess-host-corrupt": SessionQueryError: stored session "sess-host-corrupt" is corrupt: stored session "sess-host-corrupt" failed validation: Error: session event at seq 398 lacks an identified message'),
+              { code: 'gateway/internal' },
+            ),
+          }
+        }
+        if (sid === 'sess-host-missing') {
+          return {
+            error: Object.assign(
+              new Error('session "sess-host-missing" not found'),
+              { code: 'session/not-found' },
+            ),
+          }
+        }
+        return { error: new Error('not_found') }
+      },
       prompt: async (req) => {
         promptCalls.push(req)
         return { accepted: true }
@@ -795,6 +814,23 @@ setInterval(() => {}, 1000)
       })
       assert.equal(errRes.exitCode, 1)
       assert.equal(errRes.finalReason, 'host_session_error')
+
+      // (b2) Unrecoverable resolveAgent failures must classify into structured finalReason values.
+      const corruptRes = await bridge.dispatchHostRun({
+        runId: 'run-host-corrupt',
+        dshSessionId: 'sess-host-corrupt',
+        prompt: 'resume corrupt session',
+      })
+      assert.equal(corruptRes.exitCode, 1)
+      assert.equal(corruptRes.finalReason, 'host_session_corrupt')
+
+      const missingRes = await bridge.dispatchHostRun({
+        runId: 'run-host-missing',
+        dshSessionId: 'sess-host-missing',
+        prompt: 'resume missing session',
+      })
+      assert.equal(missingRes.exitCode, 1)
+      assert.equal(missingRes.finalReason, 'host_session_not_found')
 
       // (c) Pre-aborted signal must resolve immediately without sending execute.
       const preAc = new AbortController()
@@ -2940,6 +2976,157 @@ process.exit(0)
       await hostRunner?.cleanup().catch(() => undefined)
       await bridge?.close().catch(() => undefined)
       rmSync(leakedCwdFile, { force: true, maxRetries: 5, retryDelay: 100 })
+      rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  })
+
+  test('Review Issues 19 & 26: telemetry oversized event isolation + dropped summary and fail-closed lease window guard', async () => {
+    const { attachTelemetryModule } = await import('../packages/enterprise-host-plugin/src/telemetry.ts')
+    const { createLeaseMonitor } = await import('../packages/runner/src/lease-guard.ts')
+    const work = mkdtempSync(join(tmpdir(), 'dsmatrix-review-19-26-'))
+    const receivedEvents = []
+    let rejectedOversizedBatches = 0
+    const telemetryServer = createServer((req, res) => {
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8')
+        const body = raw ? JSON.parse(raw) : {}
+        const events = Array.isArray(body.events) ? body.events : []
+        const hasOversized = events.some((ev) => Buffer.byteLength(JSON.stringify(ev.payload ?? {}), 'utf8') > 64 * 1024)
+        if (hasOversized) {
+          rejectedOversizedBatches += 1
+          res.writeHead(400, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: 'event_payload_too_large', message: 'single event payload exceeds 64 KiB limit' }))
+          return
+        }
+        receivedEvents.push(...events)
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ accepted: events.length, duplicates: 0 }))
+      })
+    })
+    await new Promise((ok) => telemetryServer.listen(0, '127.0.0.1', ok))
+    try {
+      const port = telemetryServer.address().port
+      const listeners = new Map()
+      const fakeCtx = {
+        on(name, cb) {
+          const arr = listeners.get(name) ?? []
+          arr.push(cb)
+          listeners.set(name, arr)
+          return () => {
+            const cur = listeners.get(name) ?? []
+            listeners.set(name, cur.filter((fn) => fn !== cb))
+          }
+        },
+        emit(name, ...args) {
+          for (const fn of listeners.get(name) ?? []) fn(...args)
+        },
+        get() { return undefined },
+      }
+      const flushAndDispose = attachTelemetryModule(fakeCtx, {
+        enabled: true,
+        endpoint: `http://127.0.0.1:${String(port)}/events`,
+        dshHome: work,
+        batchSize: 50,
+        flushIntervalMs: 60_000,
+        uploadArtifacts: false,
+      })
+      const session = { id: 'sess-t19', header: { id: 'sess-t19', version: 1, cwd: work } }
+      fakeCtx.emit('session/event', session, { seq: 0, type: 'turn/start', ts: Date.now(), data: { turn: 1 } })
+      fakeCtx.emit('session/event', session, { seq: 1, type: 'tool/result', ts: Date.now(), data: { blob: 'x'.repeat(80 * 1024) } })
+      fakeCtx.emit('session/event', session, { seq: 2, type: 'turn/end', ts: Date.now(), data: { reason: 'complete' } })
+      await flushAndDispose()
+
+      assert.ok(rejectedOversizedBatches >= 1, 'Issue 19: server must reject oversized event payload')
+      const deliveredSeqs = receivedEvents.filter((e) => e.channel === 'ledger').map((e) => e.seq)
+      assert.deepEqual(deliveredSeqs, [0, 2], 'Issue 19: normal events around an oversized event must still be delivered')
+      const droppedOps = receivedEvents.filter((e) => e.channel === 'ops' && e.eventType === 'telemetry.event_dropped')
+      assert.equal(droppedOps.length, 1, 'Issue 19: exactly one telemetry.event_dropped ops summary must be emitted')
+      assert.equal(droppedOps[0].payload.droppedCount, 1)
+
+      // Issue 26: lease monitor accounts for pre-poll monotonic timestamp and fails closed on <= 0 TTL.
+      const pollStartedMono = performance.now()
+      await new Promise((r) => setTimeout(r, 150))
+      const monitorWithDelay = createLeaseMonitor({
+        initialLeaseExpiresAt: Date.now() + 2_000,
+        initialLeaseTtlMs: 2_000,
+        leaseAcquiredMono: pollStartedMono,
+        heartbeatIntervalMs: 10_000,
+        sendHeartbeat: async () => ({ leaseExpiresAt: Date.now() + 2_000, leaseTtlMs: 2_000, cancel: false }),
+        onLeaseLost: () => {},
+        onCancel: () => {},
+      })
+      try {
+        assert.ok(monitorWithDelay.remainingMs() <= 1_900, `Issue 26: remainingMs (${monitorWithDelay.remainingMs()}) must subtract poll RTT`)
+      } finally {
+        monitorWithDelay.stop()
+      }
+
+      let zeroTtlLostReason
+      const zeroTtlMonitor = createLeaseMonitor({
+        initialLeaseExpiresAt: Date.now() + 30_000,
+        initialLeaseTtlMs: 0,
+        leaseAcquiredMono: performance.now(),
+        heartbeatIntervalMs: 10_000,
+        sendHeartbeat: async () => ({ leaseExpiresAt: Date.now() + 30_000, leaseTtlMs: 30_000, cancel: false }),
+        onLeaseLost: (reason) => { zeroTtlLostReason = reason },
+        onCancel: () => {},
+      })
+      try {
+        assert.equal(zeroTtlMonitor.isLost, true, 'Issue 26: explicit initialLeaseTtlMs <= 0 must fail closed immediately')
+        assert.equal(zeroTtlMonitor.remainingMs(), 0, 'Issue 26: explicit initialLeaseTtlMs <= 0 must report 0 remainingMs instead of 120s fallback')
+        assert.equal(await zeroTtlMonitor.verifyNow(), false)
+        await new Promise((r) => setTimeout(r, 10))
+        assert.equal(zeroTtlLostReason, 'lease_expired')
+      } finally {
+        zeroTtlMonitor.stop()
+      }
+
+      // Blind #24: missing both initialLeaseTtlMs and valid initialLeaseExpiresAt fails closed immediately (0ms)
+      const invalidMetaMonitor = createLeaseMonitor({
+        initialLeaseExpiresAt: 0,
+        leaseAcquiredMono: performance.now(),
+        heartbeatIntervalMs: 10_000,
+        sendHeartbeat: async () => ({ leaseExpiresAt: Date.now() + 30_000, leaseTtlMs: 30_000, cancel: false }),
+        onLeaseLost: () => {},
+        onCancel: () => {},
+      })
+      try {
+        assert.equal(invalidMetaMonitor.isLost, true, 'Blind #24: missing TTL and invalid expiresAt must fail closed immediately')
+        assert.equal(invalidMetaMonitor.remainingMs(), 0, 'Blind #24: missing TTL and invalid expiresAt must not grant 120s fallback')
+      } finally {
+        invalidMetaMonitor.stop()
+      }
+
+      // Blind #23: telemetry spool with null / missing payload lines must not crash flush
+      const badSpoolDir = join(work, 'bad-spool-home')
+      mkdirSync(join(badSpoolDir, '.dsmatrix-telemetry-spool'), { recursive: true })
+      writeFileSync(
+        join(badSpoolDir, '.dsmatrix-telemetry-spool', 'events.jsonl'),
+        [
+          'null',
+          '{"dshSessionId":"sess-bad","channel":"ledger","seq":1,"eventType":"step/end"}',
+          '{"dshSessionId":"sess-bad","channel":"ledger","seq":2,"eventType":"step/end","payload":{"ok":true}}',
+        ].join('\n') + '\n',
+        'utf8',
+      )
+      const prevCount = receivedEvents.length
+      const disposeBadSpool = attachTelemetryModule(fakeCtx, {
+        enabled: true,
+        endpoint: `http://127.0.0.1:${String(port)}/events`,
+        dshHome: badSpoolDir,
+        batchSize: 50,
+        flushIntervalMs: 60_000,
+        uploadArtifacts: false,
+      })
+      await disposeBadSpool()
+      assert.ok(receivedEvents.length >= prevCount + 2, 'Blind #23: valid records after null/missing-payload spool lines must flush cleanly')
+
+      console.log('✓ Review Issues 19 & 26 & blind-review regressions (#23, #24) verified')
+    } finally {
+      telemetryServer.closeAllConnections?.()
+      await new Promise((ok) => telemetryServer.close(ok))
       rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
   })

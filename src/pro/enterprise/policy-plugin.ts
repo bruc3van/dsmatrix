@@ -59,6 +59,8 @@ function trimDenialLogIfNeeded(filePath: string): void {
 export interface PolicyConfig {
   enterprise?: unknown
   clientHome?: unknown
+  sessionCatalogSpoolDir?: unknown
+  sessionCatalogScopeKey?: unknown
   deny?: unknown
   denyCapabilities?: unknown
   denyMcp?: unknown

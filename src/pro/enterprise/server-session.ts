@@ -27,7 +27,7 @@ import { readJsonCapped, readTextCapped, ResponseTooLargeError } from './bounded
 import {
   API, canonicalJson, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, isValidPluginPackageName, isValidPluginRegistryUrl, isValidPluginSpec, MAX_SKILL_BUNDLE_BYTES, OAUTH_CLIENT_ID, pkceChallenge, PLUGIN_INSTALL_POLICIES, PROTOCOL_HEADER, PROTOCOL_VERSION, RUNNER_LEASE_HEADER,
   validateDesiredState, validateEnrollment, validateSkillFiles, verifyDocument,
-  type ApprovalRequestRecord, type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanyPluginItem, type CompanySkill, type ComputerNodeRecord, type CreateApprovalRequestInput, type CreateMemberRunRequest, type DecideApprovalRequestInput, type DesiredState, type DeviceRunPollResponse, type DiscoveryResponse, type Enrollment, type EnrollResponse, type PersonalScheduleSyncRequest, type PersonalScheduleSyncResponse, type PluginInstallPolicy, type QuotaListResponse, type RunnerCompleteRequest, type RunnerEventsBatchRequest, type RunnerHeartbeatRequest, type SessionCatalogEntry, type SessionCatalogEntryInput, type SkillSubmissionListResponse, type StatusReport, type TokenResponse, type UserPreferencesPayload, type UserPreferencesResponse, type WatchResponse,
+  type ApprovalRequestRecord, type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanyPluginItem, type CompanySkill, type ComputerNodeRecord, type CreateApprovalRequestInput, type CreateMemberRunRequest, type DecideApprovalRequestInput, type DesiredState, type DeviceRunPollResponse, type DiscoveryResponse, type Enrollment, type EnrollResponse, type PersonalScheduleSyncChunkRequest, type PersonalScheduleSyncChunkResponse, type PersonalScheduleSyncRequest, type PersonalScheduleSyncResponse, type PluginInstallPolicy, type QuotaListResponse, type RunnerCompleteRequest, type RunnerEventsBatchRequest, type RunnerHeartbeatRequest, type SessionCatalogEntry, type SessionCatalogEntryInput, type SkillSubmissionListResponse, type StatusReport, type TokenResponse, type UserPreferencesPayload, type UserPreferencesResponse, type WatchResponse,
 } from '@dsmatrix/protocol'
 
 export interface SecretCodec {
@@ -1407,6 +1407,22 @@ export class ServerSession {
     }
   }
 
+  /** Sync one chunk of a large (>512 KiB) personal schedule snapshot. */
+  async syncPersonalScheduleChunk(payload: PersonalScheduleSyncChunkRequest): Promise<PersonalScheduleSyncChunkResponse> {
+    const response = await this.call('PUT', API.schedulesSyncChunks, payload, { returnClientError: true })
+    const body = await this.unwrapBusinessJson<Partial<PersonalScheduleSyncChunkResponse>>(response, 512 * 1024, 'schedule sync chunk')
+    return {
+      ok: true,
+      staged: body?.staged === true,
+      receivedChunks: typeof body?.receivedChunks === 'number' ? body.receivedChunks : 0,
+      totalChunks: typeof body?.totalChunks === 'number' ? body.totalChunks : payload.totalChunks,
+      ...(typeof body?.synced === 'number' ? { synced: body.synced } : {}),
+      ...(Array.isArray(body?.disableExternalIds)
+        ? { disableExternalIds: body.disableExternalIds.filter((v): v is string => typeof v === 'string') }
+        : {}),
+    }
+  }
+
   private async unwrapBusinessJson<T>(response: Response, maxBytes: number, label: string): Promise<T> {
     if (!response.ok) {
       const errBody = await readJsonCapped<{ error?: string; message?: string }>(response, 64 * 1024, label).catch(() => ({} as { error?: string; message?: string }))
@@ -1428,12 +1444,36 @@ export class ServerSession {
   }
 
   /** List synced personal schedules and owned service-account jobs for the current member (protocol >= 16). */
-  async listSchedules(): Promise<{ schedules: unknown[]; ownedServiceJobs: unknown[] }> {
-    const response = await this.call('GET', API.schedules, undefined, { returnClientError: true })
-    const body = await this.unwrapBusinessJson<{ schedules?: unknown; ownedServiceJobs?: unknown }>(response, 512 * 1024, 'personal schedules')
+  async listSchedules(options?: { cursor?: string; limit?: number; sourceDeviceId?: string }): Promise<{
+    schedules: unknown[]
+    ownedServiceJobs: unknown[]
+    hasMore?: boolean
+    nextCursor?: string | null
+    totalCount?: number
+    sourceDevices?: unknown[]
+  }> {
+    const params = new URLSearchParams()
+    if (options?.cursor !== undefined && options.cursor !== '') params.set('cursor', options.cursor)
+    if (options?.sourceDeviceId !== undefined && options.sourceDeviceId !== '') params.set('sourceDeviceId', options.sourceDeviceId)
+    if (options?.limit !== undefined && Number.isFinite(options.limit)) params.set('limit', String(Math.floor(options.limit)))
+    const qs = params.toString()
+    const query = qs !== '' ? `?${qs}` : undefined
+    const response = await this.call('GET', API.schedules, undefined, { ...(query !== undefined ? { query } : {}), returnClientError: true })
+    const body = await this.unwrapBusinessJson<{
+      schedules?: unknown
+      ownedServiceJobs?: unknown
+      hasMore?: unknown
+      nextCursor?: unknown
+      totalCount?: unknown
+      sourceDevices?: unknown
+    }>(response, 1024 * 1024, 'personal schedules')
     return {
       schedules: Array.isArray(body?.schedules) ? body.schedules : [],
       ownedServiceJobs: Array.isArray(body?.ownedServiceJobs) ? body.ownedServiceJobs : [],
+      ...(typeof body?.hasMore === 'boolean' ? { hasMore: body.hasMore } : {}),
+      ...(typeof body?.nextCursor === 'string' || body?.nextCursor === null ? { nextCursor: body.nextCursor } : {}),
+      ...(typeof body?.totalCount === 'number' ? { totalCount: body.totalCount } : {}),
+      ...(Array.isArray(body?.sourceDevices) ? { sourceDevices: body.sourceDevices } : {}),
     }
   }
 
@@ -1519,8 +1559,18 @@ export class ServerSession {
   }
 
   /** Fetch detailed run events, artifacts, and linked approvals (protocol >= 16). */
-  async getRunDetail(runId: string): Promise<unknown> {
-    const response = await this.call('GET', `${API.runs}/${encodeURIComponent(runId)}`, undefined, { returnClientError: true })
+  async getRunDetail(
+    runId: string,
+    options?: { eventOrder?: 'asc' | 'desc'; eventCursor?: string; eventLimit?: number; channel?: string },
+  ): Promise<unknown> {
+    const params = new URLSearchParams()
+    if (options?.eventOrder !== undefined) params.set('eventOrder', options.eventOrder)
+    if (options?.eventCursor !== undefined && options.eventCursor !== '') params.set('eventCursor', options.eventCursor)
+    if (options?.eventLimit !== undefined && Number.isFinite(options.eventLimit)) params.set('eventLimit', String(Math.floor(options.eventLimit)))
+    if (options?.channel !== undefined && options.channel !== '') params.set('channel', options.channel)
+    const qs = params.toString()
+    const query = qs !== '' ? `?${qs}` : undefined
+    const response = await this.call('GET', `${API.runs}/${encodeURIComponent(runId)}`, undefined, { ...(query !== undefined ? { query } : {}), returnClientError: true })
     return await this.unwrapBusinessJson<unknown>(response, 2 * 1024 * 1024, 'run detail')
   }
 

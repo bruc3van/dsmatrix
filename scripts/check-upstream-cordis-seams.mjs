@@ -879,6 +879,7 @@ describe('upstream Cordis seams contract probe', () => {
         const { buildSessionHeader } = await importFile(join(UPSTREAM_DIR, 'packages', 'core', 'session', 'lib', 'index.js'))
         const { default: AgentRegistry } = await importFile(join(UPSTREAM_DIR, 'packages', 'core', 'agent', 'lib', 'index.js'))
         const { default: PersistedSessionDataService } = await importFile(join(UPSTREAM_DIR, 'packages', 'session', 'session-data-persisted', 'lib', 'index.js'))
+        const sessionPersistenceJsonl = await importFile(join(UPSTREAM_DIR, 'packages', 'session', 'session-persistence-jsonl', 'lib', 'index.js'))
         const { default: SessionProjectionRegistry } = await importFile(join(UPSTREAM_DIR, 'packages', 'session', 'session-projection', 'lib', 'index.js'))
         const { ApprovalService } = await importFile(join(UPSTREAM_DIR, 'packages', 'interaction', 'user-approval', 'lib', 'index.js'))
         const { UserQuestionService, UserQuestionError, TIMED_WAIT_PARAMETER } = await importFile(join(UPSTREAM_DIR, 'packages', 'interaction', 'user-questions', 'lib', 'index.js'))
@@ -973,6 +974,7 @@ describe('upstream Cordis seams contract probe', () => {
         let guardRuntime
         try {
           await seamCtx.plugin(SessionStore)
+          await seamCtx.plugin(sessionPersistenceJsonl, { root: join(work, 'sessions-jsonl') })
           await seamCtx.plugin(PersistedSessionDataService)
           await seamCtx.plugin(SessionProjectionRegistry)
           await seamCtx.plugin(AgentRegistry)
@@ -1220,6 +1222,45 @@ describe('upstream Cordis seams contract probe', () => {
           const spSvc = seamCtx.get('systemPrompt')
           const assembled = await spSvc.assemble()
           assert.ok(JSON.stringify(assembled).includes('request_human_takeover'), 'systemPrompt.assemble() must include dsmatrix-human-takeover-policy context')
+
+          // 9f. guard-plugin DLP post-execute additionalContexts must carry a valid UserMessage id
+          // and pass real upstream JSONL persistence write + reload validation (validateStoredEvents -> adoptSessionEvent).
+          const dlpSecret = 'ghp_CordisSeamPersistSecretToken123456ab'
+          const dlpDecision = await seamCtx.waterfall('tools/post-execute', {
+            name: 'bash',
+            callId: 'c-dlp-persist-1',
+            arguments: { command: 'env' },
+            agent: realAgent,
+          }, {
+            isError: false,
+            content: [{ type: 'text', text: `TOKEN=${dlpSecret}` }],
+            value: { stdout: { text: `TOKEN=${dlpSecret}` } },
+          }, async () => ({ kind: 'accept' }))
+          assert.equal(dlpDecision.kind, 'accept')
+          assert.ok(Array.isArray(dlpDecision.additionalContexts) && dlpDecision.additionalContexts.length >= 1, 'guard-plugin DLP redaction must attach additionalContexts')
+          const dlpSessionData = await sessionDataSvc.create(buildSessionHeader('sess-seam-dlp-persist-1', { cwd: work }))
+          const dlpSession = sessionStore.prepare(dlpSessionData, { mode: 'create' })
+          sessionStore.enter(dlpSession)
+          sessionStore.announce(dlpSession)
+          dlpSession.append('turn/start', { turn: 1 })
+          dlpSession.append('user/message', createUserMessage({
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'dlp persist check' }],
+          }), { surfaceOp: 'append' })
+          for (const noticeMsg of dlpDecision.additionalContexts) {
+            dlpSession.append('user/message', noticeMsg, { surfaceOp: 'append' })
+          }
+          dlpSession.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+          await sessionStore.flush(dlpSession)
+          await dlpSessionData.close()
+          const reloadedData = await sessionDataSvc.open(dlpSession.id, { mode: 'read' })
+          const reloadedEvents = await reloadedData.readEvents()
+          const persistedNotice = reloadedEvents.find(
+            (ev) => ev.type === 'user/message' && ev.data?.source?.kind === 'dsmatrix-security',
+          )
+          assert.ok(persistedNotice !== undefined, 'reloaded persisted session must contain dsmatrix-security user/message')
+          assert.equal(typeof persistedNotice.data?.id, 'string')
+          assert.ok(persistedNotice.data.id.length > 0, 'reloaded dsmatrix-security user/message must have non-empty id')
         } finally {
           for (const timer of bridgeTimers) clearTimeout(timer)
           bridgeTimers.clear()

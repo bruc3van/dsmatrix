@@ -220,6 +220,7 @@ export interface SessionCatalogEntryInput {
   turnCount?: number
   updatedAt?: number
   deletedAt?: number | null
+  revision?: number
 }
 
 export interface SessionCatalogEntry {
@@ -262,6 +263,8 @@ export interface PersonalScheduleDisableResult {
   error?: string
 }
 
+export const PERSONAL_SCHEDULE_CHUNK_TARGET_BYTES = 512 * 1024
+
 export interface PersonalScheduleSyncRequest {
   sourceDeviceId: string
   entries: PersonalScheduleSyncEntry[]
@@ -272,6 +275,24 @@ export interface PersonalScheduleSyncResponse {
   ok: true
   synced: number
   disableExternalIds: string[]
+}
+
+export interface PersonalScheduleSyncChunkRequest {
+  sourceDeviceId: string
+  syncId: string
+  chunkIndex: number
+  totalChunks: number
+  entries: PersonalScheduleSyncEntry[]
+  disableResults?: PersonalScheduleDisableResult[]
+}
+
+export interface PersonalScheduleSyncChunkResponse {
+  ok: true
+  staged: boolean
+  receivedChunks: number
+  totalChunks: number
+  synced?: number
+  disableExternalIds?: string[]
 }
 
 export const WEB_WORKSPACE_KINDS = ['web', 'virtual_desktop'] as const

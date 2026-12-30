@@ -1050,7 +1050,8 @@ try {
       let fileRequests = 0
       let failDownload = false
       const twoPhaseServer = createHttpServer((req, res) => {
-        if (req.url === '/v1/client-updates/dsmatrix-latest.json') {
+        if (req.url === '/v1/client-updates/dsmatrix-latest.json' || req.url === '/v1/client-updates/dsmatrix-exe.json') {
+          const ext = req.url.endsWith('-exe.json') ? 'exe' : 'bin'
           const twoPhaseFeed = signClientUpdateFeed({
             version: '2.0.6',
             server: `http://127.0.0.1:${String(twoPhaseServer.address().port)}`,
@@ -1058,7 +1059,7 @@ try {
             revision: 7,
             platforms: {
               [platKey]: {
-                url: `http://127.0.0.1:${String(twoPhaseServer.address().port)}/v1/client-updates/files/${installerSha}/dsmatrix-2.0.6.bin`,
+                url: `http://127.0.0.1:${String(twoPhaseServer.address().port)}/v1/client-updates/files/${installerSha}/dsmatrix-2.0.6.${ext}`,
                 sha256: installerSha,
               },
             },
@@ -1129,6 +1130,101 @@ try {
         assert.equal(failState.phase, 'error')
         assert.equal(failState.failure, 'download')
         assert.equal(updaterMod.toDesktopUpdatePresentation(failState).failure, 'download')
+
+        // --- Review Issues 10 & 28: fail-closed updateTasks('inspect'/'lock') & post-stop recoverRuntimeAfterUpdateFailure ---
+        failDownload = false
+        let failClosedStopCalls = 0
+        const failClosedInspectUpdater = new proUpdaterMod.ProUpdater({
+          currentVersion: '2.0.5',
+          downloadDir: join(scratch, 'fail-closed-inspect-updates'),
+          loadPersistence: () => ({}),
+          savePersistence: () => undefined,
+          managedPolicy: () => ({ feedUrl: `${twoPhaseOrigin}/v1/client-updates/dsmatrix-latest.json` }),
+          managedUpdateTrust: () => ({ serverOrigin: twoPhaseOrigin, organizationId: 'acme', keys: [orgKey.record], minRevision: 5 }),
+          hostControl: () => ({
+            updateTasks: async (action) => {
+              if (action === 'inspect') throw new Error('host inspect IPC failed')
+              return false
+            },
+          }),
+          stopRuntimeForUpdate: async () => { failClosedStopCalls += 1 },
+          chinese: () => true,
+          fetchImpl: fetch,
+        })
+        assert.equal((await failClosedInspectUpdater.checkForUpdates(true)).phase, 'available')
+        await failClosedInspectUpdater.downloadInstaller()
+        if (process.platform === 'win32' || process.platform === 'darwin') {
+          await assert.rejects(
+            () => failClosedInspectUpdater.installDownloaded(),
+            /host inspect IPC failed/u,
+            'Issue 10: inspect failure must abort install fail-closed without stopping host',
+          )
+          assert.equal(failClosedStopCalls, 0)
+          assert.equal(failClosedInspectUpdater.getState().phase, 'error')
+          assert.equal(failClosedInspectUpdater.getState().failure, 'install')
+        }
+
+        let lockUnlockCalls = 0
+        let lockStopCalls = 0
+        const failClosedLockUpdater = new proUpdaterMod.ProUpdater({
+          currentVersion: '2.0.5',
+          downloadDir: join(scratch, 'fail-closed-lock-updates'),
+          loadPersistence: () => ({}),
+          savePersistence: () => undefined,
+          managedPolicy: () => ({ feedUrl: `${twoPhaseOrigin}/v1/client-updates/dsmatrix-latest.json` }),
+          managedUpdateTrust: () => ({ serverOrigin: twoPhaseOrigin, organizationId: 'acme', keys: [orgKey.record], minRevision: 5 }),
+          hostControl: () => ({
+            updateTasks: async (action) => {
+              if (action === 'inspect') return false
+              if (action === 'lock') throw new Error('host lock IPC failed')
+              if (action === 'unlock') { lockUnlockCalls += 1; return false }
+              return false
+            },
+          }),
+          stopRuntimeForUpdate: async () => { lockStopCalls += 1 },
+          chinese: () => true,
+          fetchImpl: fetch,
+        })
+        assert.equal((await failClosedLockUpdater.checkForUpdates(true)).phase, 'available')
+        await failClosedLockUpdater.downloadInstaller()
+        if (process.platform === 'win32') {
+          await assert.rejects(
+            () => failClosedLockUpdater.installDownloaded(),
+            /host lock IPC failed/u,
+            'Issue 10: lock failure must abort install fail-closed and attempt unlock',
+          )
+          assert.equal(lockStopCalls, 0)
+          assert.equal(lockUnlockCalls, 1)
+        }
+
+        if (process.platform === 'win32') {
+          let recoverCalls = 0
+          const recoverDir = join(scratch, 'post-stop-recover-updates')
+          const postStopRecoverUpdater = new proUpdaterMod.ProUpdater({
+            currentVersion: '2.0.5',
+            downloadDir: recoverDir,
+            loadPersistence: () => ({}),
+            savePersistence: () => undefined,
+            managedPolicy: () => ({ feedUrl: `${twoPhaseOrigin}/v1/client-updates/dsmatrix-exe.json` }),
+            managedUpdateTrust: () => ({ serverOrigin: twoPhaseOrigin, organizationId: 'acme', keys: [orgKey.record], minRevision: 5 }),
+            hostControl: () => ({ updateTasks: async () => false }),
+            stopRuntimeForUpdate: async () => {
+              // Remove installer right after stop to guarantee spawn ENOENT failure after stopRuntimeForUpdate()
+              const dl = postStopRecoverUpdater.getDownloadedFile()
+              if (dl) rmSync(dl, { force: true })
+            },
+            recoverRuntimeAfterUpdateFailure: async () => { recoverCalls += 1 },
+            chinese: () => true,
+            fetchImpl: fetch,
+          })
+          assert.equal((await postStopRecoverUpdater.checkForUpdates(true)).phase, 'available')
+          await postStopRecoverUpdater.downloadInstaller()
+          await assert.rejects(() => postStopRecoverUpdater.installDownloaded())
+          assert.equal(recoverCalls, 1, 'Issue 28: post-stop installer spawn failure must invoke recoverRuntimeAfterUpdateFailure')
+          assert.equal(proUpdaterMod.readPendingInstall(recoverDir), undefined, 'Issue 28: failed spawn must clear pending-install.json')
+          assert.equal(postStopRecoverUpdater.getState().phase, 'error')
+          assert.equal(postStopRecoverUpdater.getState().failure, 'install')
+        }
       } finally {
         await new Promise((r) => twoPhaseServer.close(r))
       }

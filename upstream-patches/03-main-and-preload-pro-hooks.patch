@@ -56,7 +56,7 @@ index 30842bf9ee..72b4425162 100644
  
  /**
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
-index 5d5d267fdd..a70b565e00 100644
+index 5d5d267fdd..5f82313994 100644
 --- a/apps/desktop/src/main.ts
 +++ b/apps/desktop/src/main.ts
 @@ -28,7 +28,7 @@ import {
@@ -170,17 +170,30 @@ index 5d5d267fdd..a70b565e00 100644
        })
        if (backend.host !== undefined) await openInitialWindow()
        if (backend.host !== undefined) updateJournal?.action('workspace-ready')
-@@ -876,7 +895,22 @@ async function main(): Promise<void> {
+@@ -876,7 +895,35 @@ async function main(): Promise<void> {
      window.once('closed', () => { resolve() })
    })
  
 +  const proBridge = proHooks?.brandingAndBridge({
 +    getMainWindow: () => mainWindow, focusPrimaryWindow: () => { focusPrimaryWindow() }, stopHost: () => backend.stop(),
 +    restartHost: () => { if (!quitting) { app.relaunch(); quitWithoutConfirmation() } return Promise.resolve() },
++    recoverHost: async () => {
++      if (isQuitting()) return
++      const hostReady = backend.start(prepareHostEnvironment)
++      startup = hostReady
++      try {
++        await hostReady
++        if (isQuitting()) return
++        navigation = undefined
++        await navigateMain(applicationUrl)
++      } finally { if (startup === hostReady) startup = undefined }
++    },
 +    quitWithoutConfirmation: () => { quitWithoutConfirmation() },
 +    getHostState: () => ({ url: hostUrl, pid: backend.host !== undefined ? activeHost?.pid : undefined }),
 +    setHostUpdateControl: {
-+      updateTasks: action => backend.host ? backend.host.updateTasks(action).then(work => work !== null) : Promise.resolve(false),
++      updateTasks: action => backend.host
++        ? backend.host.updateTasks(action).then(work => work !== null)
++        : (action === 'unlock' ? Promise.resolve(false) : Promise.reject(new Error('Host update control is unavailable'))),
 +      inspectQuit: () => backend.host?.inspectQuit() ?? Promise.resolve({ activeTasks: false, scheduledTasks: false }),
 +    },
 +    onUpdatePresentation: (p) => {
@@ -193,7 +206,7 @@ index 5d5d267fdd..a70b565e00 100644
      const url = new URL(request.url)
      // Shell-owned documents live in the application bundle and never pass through the Host.
      if (url.hostname === 'shell') return serveWebDocument(request, join(app.getAppPath(),
-@@ -946,20 +980,22 @@ async function main(): Promise<void> {
+@@ -946,20 +993,22 @@ async function main(): Promise<void> {
      return owner
    }
    installFileActions(assertMainApplication, () => hostUrl)
@@ -230,7 +243,7 @@ index 5d5d267fdd..a70b565e00 100644
    // Only the main window may synchronize its palette with the native material.
    ipcMain.on(DESKTOP_IPC.nativeThemeSet, (event, source: unknown) => {
      if (mainWindow === undefined || event.sender !== mainWindow.webContents
-@@ -990,10 +1026,12 @@ async function main(): Promise<void> {
+@@ -990,10 +1039,12 @@ async function main(): Promise<void> {
    })
    ipcMain.handle(DESKTOP_IPC.updatesChannelGet, (event) => {
      assertProductSender(event)
@@ -243,7 +256,7 @@ index 5d5d267fdd..a70b565e00 100644
      if (!isDesktopUpdateChannel(channel)) throw new Error('desktop update: unsupported channel')
      if (channelState === undefined) throw new Error('desktop update: settings are not initialized')
      if (channel === 'nightly' && !channelState.unlocked && !unlock) {
-@@ -1048,7 +1086,7 @@ async function main(): Promise<void> {
+@@ -1048,7 +1099,7 @@ async function main(): Promise<void> {
    })
    ipcMain.handle(DESKTOP_IPC.updatesStatus, (event) => {
      assertProductSender(event)
@@ -252,7 +265,7 @@ index 5d5d267fdd..a70b565e00 100644
    })
    ipcMain.handle(DESKTOP_IPC.deviceInfo, (event) => {
      assertProductSender(event)
-@@ -1133,6 +1171,7 @@ async function main(): Promise<void> {
+@@ -1133,6 +1184,7 @@ async function main(): Promise<void> {
    let policyAuthenticationQueued = false
    /** Present check results only while their captured channel revision remains current. */
    const openUpdatePrompt = (manual = false): Promise<void> => {
@@ -260,7 +273,7 @@ index 5d5d267fdd..a70b565e00 100644
      if (channelState?.error !== undefined) {
        return showConfigurationError()
      }
-@@ -1272,6 +1311,7 @@ async function main(): Promise<void> {
+@@ -1272,6 +1324,7 @@ async function main(): Promise<void> {
    }
  
    const automaticCheck = (): void => {
@@ -268,7 +281,7 @@ index 5d5d267fdd..a70b565e00 100644
      if (!quitting) void mandatoryPolicy?.check('foreground-or-resume').catch((error: unknown) => { console.error(error) })
      if (!quitting) void updateSchedule.check().catch((error: unknown) => { console.error(error) })
    }
-@@ -1284,7 +1324,7 @@ async function main(): Promise<void> {
+@@ -1284,7 +1337,7 @@ async function main(): Promise<void> {
  
    const applicationIconPath = development ? join(app.getAppPath(), 'resources', 'icon-windows.png')
      : join(process.resourcesPath, 'icon.png')
@@ -277,7 +290,7 @@ index 5d5d267fdd..a70b565e00 100644
      applicationName: 'DeepSeek Harness',
      applicationVersion: app.getVersion(),
      // The release has no separate build number; omit Electron's bundle version.
-@@ -1368,29 +1408,33 @@ async function main(): Promise<void> {
+@@ -1368,29 +1421,33 @@ async function main(): Promise<void> {
      { role: 'toggleDevTools', visible: false },
      devToolsF12Shortcut,
    ]
@@ -316,7 +329,7 @@ index 5d5d267fdd..a70b565e00 100644
    const backgroundNotice = process.platform === 'win32'
      ? new DesktopBackgroundNotice({ markerPath: join(app.getPath('userData'), 'background-close-confirmed'),
        locale: () => locale, show: ordinaryMessageBox, focus: () => { updateDialog.focus() } })
-@@ -1434,7 +1478,7 @@ async function main(): Promise<void> {
+@@ -1434,7 +1491,7 @@ async function main(): Promise<void> {
        })
        const { messages } = currentDesktopLocale()
        let items: MenuItemConstructorOptions[]
@@ -325,7 +338,7 @@ index 5d5d267fdd..a70b565e00 100644
        else if (name === 'terminal') {
          // Synthetic editing keys can send control characters to the foreground process.
          items = [
-@@ -1489,16 +1533,16 @@ async function main(): Promise<void> {
+@@ -1489,16 +1546,16 @@ async function main(): Promise<void> {
    const dismissLinuxWindow = (window: BrowserWindow, businessClose: () => boolean): void => {
      if (linuxCloseAllowed(businessClose) || window.isDestroyed()) return
      if (updateDialog.isOpen) { updateDialog.focus(); return }
@@ -345,7 +358,7 @@ index 5d5d267fdd..a70b565e00 100644
        if (pendingLinuxCloses.get(window) !== request) return
        pendingLinuxCloses.delete(window)
        if (linuxCloseAllowed(businessClose) || window.isDestroyed()) return
-@@ -1531,6 +1575,7 @@ async function main(): Promise<void> {
+@@ -1531,6 +1588,7 @@ async function main(): Promise<void> {
    const createMainWindow = (): BrowserWindow => {
      const window = createWindow(appPreload, false, true)
      mainWindow = window
@@ -353,7 +366,7 @@ index 5d5d267fdd..a70b565e00 100644
      browserGuests.bind(window, (guest, name) => shortcuts.attachGuest(window, guest, name))
      shortcuts.attach(window)
      window.on('focus', automaticCheck)
-@@ -1692,14 +1737,14 @@ async function main(): Promise<void> {
+@@ -1692,14 +1750,14 @@ async function main(): Promise<void> {
        await enterWorkspace()
      }
    }
@@ -370,7 +383,7 @@ index 5d5d267fdd..a70b565e00 100644
  
    focusPrimaryWindow = (secondLaunch = false) => {
      if (quitting) return
-@@ -1728,7 +1773,10 @@ async function main(): Promise<void> {
+@@ -1728,7 +1786,10 @@ async function main(): Promise<void> {
      window.focus()
    }
  
@@ -381,7 +394,7 @@ index 5d5d267fdd..a70b565e00 100644
      event.preventDefault()
      if (url === 'dsh://open' || url === 'dsh://open/') focusPrimaryWindow()
    })
-@@ -1747,6 +1795,7 @@ async function main(): Promise<void> {
+@@ -1747,6 +1808,7 @@ async function main(): Promise<void> {
      quitConfirmation.dispose()
      backgroundNotice?.dispose()
      tray?.dispose()
@@ -389,7 +402,7 @@ index 5d5d267fdd..a70b565e00 100644
      stopAccount?.()
      if (welcomeWindow !== undefined && !welcomeWindow.isDestroyed()) welcomeWindow.hide()
      if (mainWindow !== undefined && !mainWindow.isDestroyed()) mainWindow.hide()
-@@ -1770,6 +1819,7 @@ async function main(): Promise<void> {
+@@ -1770,6 +1832,7 @@ async function main(): Promise<void> {
        backgroundNotice?.dispose()
        updateJournal?.action('quit-requested')
        tray?.dispose()
@@ -397,7 +410,7 @@ index 5d5d267fdd..a70b565e00 100644
        updateDialog.dispose()
        mandatoryUI?.dispose()
        // Installation preparation already awaited Platform storage cleanup.
-@@ -1794,7 +1844,7 @@ async function main(): Promise<void> {
+@@ -1794,7 +1857,7 @@ async function main(): Promise<void> {
    const policyInput: unknown = app.isPackaged
      ? ('dshMandatoryUpdatePolicy' in manifest ? manifest.dshMandatoryUpdatePolicy : undefined)
      : developmentPolicy === undefined ? undefined : JSON.parse(developmentPolicy) as unknown
@@ -406,7 +419,7 @@ index 5d5d267fdd..a70b565e00 100644
    if (policyConfig !== undefined) {
      if (policyConfig.authentication === 'feishu-test') {
        policyAuth = new DesktopPolicyTestAuth(policyConfig.origin, policyConfig.allowedAuthOrigins, locale,
-@@ -1844,9 +1894,10 @@ async function main(): Promise<void> {
+@@ -1844,9 +1907,10 @@ async function main(): Promise<void> {
    if (window !== undefined && development && process.env.DSH_DESKTOP_OPEN_DEVTOOLS !== '0') {
      window.webContents.openDevTools({ mode: 'detach' })
    }
@@ -418,7 +431,7 @@ index 5d5d267fdd..a70b565e00 100644
  const launchIdentity = process.platform === 'linux' && app.isPackaged && process.env.APPIMAGE
    ? { appImagePath: process.env.APPIMAGE, appVersion: app.getVersion() } : undefined
  const ownsDesktopInstance = claimDesktopSingleInstance(app, (data) => {
-@@ -1860,7 +1911,11 @@ const ownsDesktopInstance = claimDesktopSingleInstance(app, (data) => {
+@@ -1860,7 +1924,11 @@ const ownsDesktopInstance = claimDesktopSingleInstance(app, (data) => {
      console.warn('Could not update the moved AppImage path.', error)
    })
    void appImageWork.then(() => { focusPrimaryWindow(true) })
@@ -432,7 +445,7 @@ index 5d5d267fdd..a70b565e00 100644
  if (ownsDesktopInstance) void app.whenReady().then(main).catch(async (error: unknown) => {
    const message = error instanceof Error ? error.message : String(error)
 diff --git a/apps/desktop/src/paths.ts b/apps/desktop/src/paths.ts
-index cf03e38c36..58d95171ff 100644
+index cf03e38c36..13fcc865f4 100644
 --- a/apps/desktop/src/paths.ts
 +++ b/apps/desktop/src/paths.ts
 @@ -1,7 +1,13 @@
@@ -449,7 +462,7 @@ index cf03e38c36..58d95171ff 100644
  
  /** Stable desktop installation paths under the shared Harness home. */
  export interface DesktopPaths {
-@@ -20,3 +26,86 @@ export function resolveDesktopPaths(dshHome: string = resolveDshHome()): Desktop
+@@ -20,3 +26,87 @@ export function resolveDesktopPaths(dshHome: string = resolveDshHome()): Desktop
      lock: join(dshHome, 'profiles', 'desktop', 'lock'),
    }
  }
@@ -481,6 +494,7 @@ index cf03e38c36..58d95171ff 100644
 +    readonly focusPrimaryWindow: () => void
 +    readonly stopHost: () => Promise<void>
 +    readonly restartHost: () => Promise<void>
++    readonly recoverHost?: () => Promise<void>
 +    readonly quitWithoutConfirmation?: () => void
 +    readonly getHostState: () => ProHostState
 +    readonly setHostUpdateControl: {

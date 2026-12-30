@@ -1783,6 +1783,63 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
       const sysDecidePool = await reqJson(base, 'POST', `/admin/api/approvals/${encodeURIComponent(physTakeover.json.id)}/decision`, { action: 'cancel', note: 'offboard cleanup' }, { cookie: sysCookie })
       assert.equal(sysDecidePool.status, 200, 'sysadmin must be able to cancel admin-pool approval after user offboard')
 
+      // Review Issue 20: concurrent mixed-kind approvals (desktop_takeover + tool_approval) in both creation orders.
+      const mixedRunId = 'run_issue20_mixed_' + randomBytes(4).toString('hex')
+      await db.run(
+        `INSERT INTO task_runs (
+           id, tenant_id, job_id, trigger_kind, triggered_by, user_id, runner_id, device_id,
+           required_labels_json, allowed_models_json, default_model, allowed_mcp_ids_json,
+           allowed_skill_ids_json, allowed_kb_space_ids_json, kb_preload_files,
+           security_profile, permission_mode, timeout_seconds, prompt, status, attempt, max_attempts, queued_at
+         ) VALUES ($1, 'phase3-org', NULL, 'remote', $2, $2, NULL, $3, '[]', NULL, NULL, '[]', NULL, '[]', 0, 'strict', 'workspace-write', 600, 'mixed approval state', 'running', 1, 1, $4)`,
+        [mixedRunId, svcAccRes.json.id, aliceVd.deviceId, Date.now()],
+      )
+      const adminActor = { userId: sysRes.json.id, isAdmin: true, canManageSystem: true, canManageSecurity: true }
+      // Order A: desktop_takeover first, then tool_approval -> must stay awaiting_takeover; decide takeover -> awaiting_approval; decide tool -> running.
+      const aprTakeoverA = await app.approvalStore.createApproval(svcAccRes.json.id, {
+        runId: mixedRunId,
+        kind: 'desktop_takeover',
+        toolName: 'request_human_takeover',
+        reason: 'Issue 20 order A takeover',
+        timeoutSeconds: 120,
+      })
+      assert.equal((await app.automationStore.getRun(mixedRunId))?.status, 'awaiting_takeover')
+      const aprToolA = await app.approvalStore.createApproval(svcAccRes.json.id, {
+        runId: mixedRunId,
+        kind: 'tool_approval',
+        toolName: 'bash',
+        reason: 'Issue 20 order A tool',
+        timeoutSeconds: 120,
+      })
+      assert.equal((await app.automationStore.getRun(mixedRunId))?.status, 'awaiting_takeover', 'Issue 20: creating tool_approval while desktop_takeover is pending must not downgrade run status')
+      await app.approvalStore.decideApproval(aprTakeoverA.id, adminActor, { action: 'resume' })
+      assert.equal((await app.automationStore.getRun(mixedRunId))?.status, 'awaiting_approval', 'Issue 20: resolving takeover with pending tool_approval must transition to awaiting_approval')
+      await app.approvalStore.decideApproval(aprToolA.id, adminActor, { action: 'approve' })
+      assert.equal((await app.automationStore.getRun(mixedRunId))?.status, 'running', 'Issue 20: resolving last pending approval must restore running')
+
+      // Order B: tool_approval first, then desktop_takeover -> awaiting_takeover; decide tool -> stays awaiting_takeover; expire takeover -> running.
+      const aprToolB = await app.approvalStore.createApproval(svcAccRes.json.id, {
+        runId: mixedRunId,
+        kind: 'tool_approval',
+        toolName: 'bash',
+        reason: 'Issue 20 order B tool',
+        timeoutSeconds: 120,
+      })
+      assert.equal((await app.automationStore.getRun(mixedRunId))?.status, 'awaiting_approval')
+      const aprTakeoverB = await app.approvalStore.createApproval(svcAccRes.json.id, {
+        runId: mixedRunId,
+        kind: 'desktop_takeover',
+        toolName: 'request_human_takeover',
+        reason: 'Issue 20 order B takeover',
+        timeoutSeconds: 120,
+      })
+      assert.equal((await app.automationStore.getRun(mixedRunId))?.status, 'awaiting_takeover')
+      await app.approvalStore.decideApproval(aprToolB.id, adminActor, { action: 'approve' })
+      assert.equal((await app.automationStore.getRun(mixedRunId))?.status, 'awaiting_takeover', 'Issue 20: resolving tool_approval while takeover is pending must stay awaiting_takeover')
+      await db.run('UPDATE approval_requests SET expires_at = $1 WHERE tenant_id = $2 AND id = $3', [Date.now() - 1000, 'phase3-org', aprTakeoverB.id])
+      await app.approvalStore.expirePendingApprovals(Date.now())
+      assert.equal((await app.automationStore.getRun(mixedRunId))?.status, 'running', 'Issue 20: expiring last pending takeover must restore running')
+
       // Verify full hash-chain audit integrity & Phase 3 audit actions.
       const chain = await verifyAudit(db, 'phase3-org')
       assert.equal(chain.ok, true, `audit hash-chain must stay intact: ${JSON.stringify(chain)}`)

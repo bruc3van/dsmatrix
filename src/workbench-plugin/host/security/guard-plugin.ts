@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { isAbsolute, resolve } from 'node:path'
 import {
@@ -96,6 +96,7 @@ function newSecurityEventId(): string {
 
 function buildAdditionalContextNotice(summary: string, text: string): Record<string, unknown> {
   return {
+    id: randomUUID(),
     role: 'user',
     content: [{ type: 'text', text }],
     source: {
@@ -103,7 +104,6 @@ function buildAdditionalContextNotice(summary: string, text: string): Record<str
       form: 'notice',
       summary,
     },
-    timestamp: Date.now(),
   }
 }
 

@@ -168,11 +168,17 @@ export interface KnowledgeEntryItem {
   name: string
   sizeBytes: number
   version?: number
+  docRevision?: number
   mimeType?: string
   sha256?: string
   mtimeMs?: number
   snippet?: string
   synced?: boolean
+}
+
+export interface KnowledgeDocConcurrencyExpectation {
+  expectedVersion?: number
+  expectedRevision?: number
 }
 
 export interface KnowledgeAttachmentRef {
@@ -209,6 +215,7 @@ export interface KnowledgeDocumentItem {
   title: string
   sizeBytes: number
   version: number
+  docRevision?: number
   mimeType: string
   sha256: string
   updatedAt: string
@@ -546,6 +553,23 @@ const updateSpaceInputSchema = makeSchema<UpdateKnowledgeSpaceInput>((value) => 
   return out
 })
 
+const docConcurrencySchema = makeSchema<KnowledgeDocConcurrencyExpectation>((value) => {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('expected object')
+  const row = value as Record<string, unknown>
+  const out: KnowledgeDocConcurrencyExpectation = {}
+  if (row['expectedVersion'] !== undefined) {
+    const v = numSchema.parse(row['expectedVersion'])
+    if (!Number.isSafeInteger(v) || v < 0) throw new TypeError('expected non-negative safe integer expectedVersion')
+    out.expectedVersion = v
+  }
+  if (row['expectedRevision'] !== undefined) {
+    const r = numSchema.parse(row['expectedRevision'])
+    if (!Number.isSafeInteger(r) || r < 0) throw new TypeError('expected non-negative safe integer expectedRevision')
+    out.expectedRevision = r
+  }
+  return out
+})
+
 function strictCodec<T>(typeSymbol: string, schema: SimpleSchema<T>, jsonSchema: Record<string, unknown>) {
   return {
     mode: 'strict' as const,
@@ -611,6 +635,11 @@ function pUpdateSpace(name: string): ParamDef {
   return { name, source: 'json', codec, strictCodec: codec }
 }
 
+function pDocConcurrency(name: string, optional = false): ParamDef {
+  const codec = strictCodec(`kb:${name}:docConcurrency`, optional ? docConcurrencySchema.optional() : docConcurrencySchema, { type: 'object' })
+  return { name, source: 'json', ...(optional ? { acceptsUndefined: true } : {}), codec, strictCodec: codec }
+}
+
 const METHOD_DEFS: Readonly<Record<string, MethodDef>> = {
   getSnapshot: { mode: 'direct', parameters: [], hasSignal: true, resultSymbol: 'kb:Snapshot' },
   watch: { mode: 'stream', parameters: [], hasSignal: true, resultSymbol: 'kb:Snapshot' },
@@ -651,7 +680,7 @@ const METHOD_DEFS: Readonly<Record<string, MethodDef>> = {
   },
   deleteDocument: {
     mode: 'direct',
-    parameters: [pStr('spaceId'), pStr('docId')],
+    parameters: [pStr('spaceId'), pStr('docId'), pDocConcurrency('expected', true)],
     hasSignal: true,
     resultSymbol: 'kb:Ok',
   },
@@ -711,7 +740,7 @@ const METHOD_DEFS: Readonly<Record<string, MethodDef>> = {
   },
   moveDocument: {
     mode: 'direct',
-    parameters: [pStr('spaceId'), pStr('docId'), pStr('nextRelPath'), pStr('targetSpaceId', true)],
+    parameters: [pStr('spaceId'), pStr('docId'), pStr('nextRelPath'), pStr('targetSpaceId', true), pDocConcurrency('expected', true)],
     hasSignal: true,
     resultSymbol: 'kb:Ok',
   },

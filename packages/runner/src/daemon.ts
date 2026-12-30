@@ -251,6 +251,7 @@ export async function runRunnerDaemon(options: DaemonOptions): Promise<ExecuteRu
         continue
       }
       let polled: RunnerPollResponse
+      const pollStartedMono = performance.now()
       try {
         polled = await pollOnceForRun({
           state,
@@ -273,10 +274,9 @@ export async function runRunnerDaemon(options: DaemonOptions): Promise<ExecuteRu
       if (stopping) break
       if (polled.run !== null) {
         const leased = polled.run
-        const leasedAtMono = performance.now()
         const task = executeLeasedRun({
           run: leased,
-          leasedAtMono,
+          leasedAtMono: pollStartedMono,
           runnerId: state.runnerId,
           privateKeyPem: state.privateKeyPem,
           serverUrl: state.serverUrl,

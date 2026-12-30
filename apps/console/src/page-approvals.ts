@@ -95,13 +95,29 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   const rawKind = ctx.query.get('kind') ?? ''
   const activeKind = VALID_KINDS.has(rawKind) ? rawKind : ''
 
-  const params = new URLSearchParams()
-  if (activeStatus !== 'all') params.set('status', activeStatus)
-  if (activeKind !== '') params.set('kind', activeKind)
-  params.set('limit', '100')
+  const buildQueryParams = (cursor: string | null): URLSearchParams => {
+    const p = new URLSearchParams()
+    if (activeStatus !== 'all') p.set('status', activeStatus)
+    if (activeKind !== '') p.set('kind', activeKind)
+    p.set('limit', '100')
+    if (cursor !== null && cursor !== '') p.set('cursor', cursor)
+    return p
+  }
 
-  const resp = await api<{ approvals: ConsoleApprovalRecord[] }>('GET', `/admin/api/approvals?${params.toString()}`, undefined, reqOpts)
+  interface ApprovalsPageResponse {
+    approvals: ConsoleApprovalRecord[]
+    hasMore?: boolean
+    nextCursor?: string | null
+  }
+
+  const resp = await api<ApprovalsPageResponse>('GET', `/admin/api/approvals?${buildQueryParams(null).toString()}`, undefined, reqOpts)
   if (ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) return
+
+  const cursorStack: Array<string | null> = [null]
+  let pageIndex = 0
+  let currentHasMore = resp.hasMore === true
+  let currentNextCursor: string | null = typeof resp.nextCursor === 'string' && resp.nextCursor !== '' ? resp.nextCursor : null
+  let pageLoading = false
 
   const parseExpiryTs = (iso: string): number => {
     const ts = Date.parse(iso)
@@ -337,6 +353,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     select(kindOptions, activeKind, (val) => updateFilter(activeStatus, val), t('筛选类型')))
 
   const tableHost = h('div')
+  const pagerHost = h('div', { class: 'title-line' })
   const urgencyBadge = badge(t('按临期优先排序'), 'plain')
 
   const drawApprovalsTable = (rawItems: ConsoleApprovalRecord[]): boolean => {
@@ -528,30 +545,83 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     return hasPending
   }
 
+  const loadApprovalPage = async (targetIndex: number): Promise<void> => {
+    if (pageLoading || targetIndex < 0 || targetIndex >= cursorStack.length) return
+    pageLoading = true
+    drawPager()
+    try {
+      const targetCursor = cursorStack[targetIndex] ?? null
+      const nextResp = await api<ApprovalsPageResponse>('GET', `/admin/api/approvals?${buildQueryParams(targetCursor).toString()}`, undefined, reqOpts)
+      if (ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) return
+      pageIndex = targetIndex
+      currentHasMore = nextResp.hasMore === true
+      currentNextCursor = typeof nextResp.nextCursor === 'string' && nextResp.nextCursor !== '' ? nextResp.nextCursor : null
+      drawApprovalsTable(Array.isArray(nextResp.approvals) ? nextResp.approvals : [])
+    } catch (err) {
+      if (!isAbortError(err)) toast(errorMessage(err), 'bad')
+    } finally {
+      pageLoading = false
+      drawPager()
+    }
+  }
+
+  const drawPager = (): void => {
+    const showPager = pageIndex > 0 || currentHasMore
+    pagerHost.classList.toggle('hidden', !showPager)
+    if (!showPager) {
+      pagerHost.replaceChildren()
+      return
+    }
+    pagerHost.replaceChildren(
+      button(t('上一页'), {
+        kind: 'small',
+        disabled: pageLoading || pageIndex <= 0,
+        onclick: () => { void loadApprovalPage(pageIndex - 1) },
+      }),
+      h('span', { class: 'cell-sub num' }, tf('第 {page} 页', { page: pageIndex + 1 })),
+      button(t('下一页'), {
+        kind: 'small',
+        disabled: pageLoading || !currentHasMore || currentNextCursor === null,
+        onclick: () => {
+          if (currentNextCursor === null) return
+          cursorStack.splice(pageIndex + 1, cursorStack.length - (pageIndex + 1), currentNextCursor)
+          void loadApprovalPage(pageIndex + 1)
+        },
+      }),
+    )
+  }
+
   const initialHasPending = drawApprovalsTable(Array.isArray(resp.approvals) ? resp.approvals : [])
-  if (initialHasPending) {
+  drawPager()
+  const shouldPollStatus = activeStatus === 'pending' || activeStatus === 'all'
+  if (shouldPollStatus && (initialHasPending || currentHasMore)) {
     let polling = false
     const stopPoll = (): void => {
       clearInterval(timer)
       ctx.signal?.removeEventListener('abort', stopPoll)
     }
     const timer = setInterval(() => {
-      if (polling) return
+      if (polling || pageLoading) return
       if (ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) {
         stopPoll()
         return
       }
       if (document.visibilityState === 'hidden' || hasOpenDialog() || isEditableElementFocused() || pendingActions > 0) return
       polling = true
-      void api<{ approvals: ConsoleApprovalRecord[] }>('GET', `/admin/api/approvals?${params.toString()}`, undefined, reqOpts)
+      const activeCursor = cursorStack[pageIndex] ?? null
+      void api<ApprovalsPageResponse>('GET', `/admin/api/approvals?${buildQueryParams(activeCursor).toString()}`, undefined, reqOpts)
         .then((nextResp) => {
           if (ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) {
             stopPoll()
             return
           }
-          if (hasOpenDialog() || pendingActions > 0) return
+          if (hasOpenDialog() || pendingActions > 0 || pageLoading) return
+          if ((cursorStack[pageIndex] ?? null) !== activeCursor) return
+          currentHasMore = nextResp.hasMore === true
+          currentNextCursor = typeof nextResp.nextCursor === 'string' && nextResp.nextCursor !== '' ? nextResp.nextCursor : null
           const stillPending = drawApprovalsTable(Array.isArray(nextResp.approvals) ? nextResp.approvals : [])
-          if (!stillPending) stopPoll()
+          drawPager()
+          if (!stillPending && !currentHasMore && pageIndex === 0) stopPoll()
         }, () => {
           // Ignore transient poll error; next tick retries.
         })
@@ -582,6 +652,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       title: t('审批列表'),
       description: t('仅展示企业服务账号自动化审批、本人作为审批人的请求，以及成员离职后转入的公共待审池；在职员工的个人任务审批由本人在工作台处理'),
       body: [toolbar, tableHost],
+      foot: pagerHost,
       flush: true,
     }),
   ].filter(Boolean))

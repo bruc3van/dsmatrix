@@ -14,6 +14,17 @@ import {
   resolveImGroupDisplayMeta,
   type RunSourceFilter,
 } from '../shared/exec-format.ts'
+import {
+  formatClockTime,
+  formatDurationCompact,
+  formatRunDuration,
+  formatRunFinalReason,
+  formatTokenCount,
+  parseRunDetailResponse,
+  projectRunTimeline,
+  summarizeRawEvent,
+  type RunDetailSnapshot,
+} from '../shared/run-detail-format.ts'
 import { ConfirmModal } from './ConfirmModal.tsx'
 import { DEFAULT_EMERGENCY_STOP_SHORTCUT, LocalExecutionModeSection } from './LocalExecutionModeSection.tsx'
 import { PersonalImSection } from './PersonalImSection.tsx'
@@ -28,6 +39,7 @@ import type {
   MemberRunItem,
   OwnedServiceJobItem,
   PersonalScheduleItem,
+  PersonalScheduleSourceDeviceSummary,
   TranslateFn,
 } from '../types.ts'
 
@@ -239,6 +251,12 @@ export function ExecutionApprovalsTab({
   }, [onSelectSubTab])
   const [nodes, setNodes] = useState<ComputerNodeItem[]>([])
   const [schedules, setSchedules] = useState<PersonalScheduleItem[]>([])
+  const [schedulesHasMore, setSchedulesHasMore] = useState<boolean>(false)
+  const [schedulesNextCursor, setSchedulesNextCursor] = useState<string | null>(null)
+  const [schedulesTotalCount, setSchedulesTotalCount] = useState<number>(0)
+  const [scheduleSourceDevices, setScheduleSourceDevices] = useState<PersonalScheduleSourceDeviceSummary[]>([])
+  const [scheduleDeviceFilter, setScheduleDeviceFilter] = useState<string>('')
+  const [loadingMoreSchedules, setLoadingMoreSchedules] = useState<boolean>(false)
   const [ownedServiceJobs, setOwnedServiceJobs] = useState<OwnedServiceJobItem[]>([])
   const [approvals, setApprovals] = useState<ApprovalItem[]>([])
   const [runs, setRuns] = useState<MemberRunItem[]>([])
@@ -251,7 +269,10 @@ export function ExecutionApprovalsTab({
   const [cardErrors, setCardErrors] = useState<Record<string, string>>({})
   const [expandedRunIds, setExpandedRunIds] = useState<Record<string, boolean>>({})
   const [expandedImGroupKeys, setExpandedImGroupKeys] = useState<Record<string, boolean>>({})
-  const [runDetails, setRunDetails] = useState<Record<string, { loading: boolean; status?: string; error?: string; inputTokens?: number; outputTokens?: number; events: Array<{ id?: string; eventType: string; severity: string; occurredAt?: string | number }> }>>({})
+  const [runDetails, setRunDetails] = useState<Record<string, RunDetailSnapshot>>({})
+  const [loadingMoreEventsByRun, setLoadingMoreEventsByRun] = useState<Record<string, boolean>>({})
+  const [rawEventsOpenByRun, setRawEventsOpenByRun] = useState<Record<string, boolean>>({})
+  const [showAllStepsByRun, setShowAllStepsByRun] = useState<Record<string, boolean>>({})
   const [loading, setLoading] = useState<boolean>(true)
   const [runFilter, setRunFilter] = useState<RunSemanticFilter>('all')
   const [runSourceFilter, setRunSourceFilter] = useState<RunSourceFilter>('all')
@@ -270,6 +291,7 @@ export function ExecutionApprovalsTab({
   const requestEpochRef = useRef<number>(0)
   const inFlightRefreshRef = useRef<{
     filter: RunSemanticFilter
+    scheduleDevice: string
     token: object
     promise: Promise<void>
     donePromise: Promise<void>
@@ -283,9 +305,20 @@ export function ExecutionApprovalsTab({
   selectedNodeIdRef.current = selectedNodeId
   const focusedRunIdRef = useRef<string | null>(focusedRunId)
   focusedRunIdRef.current = focusedRunId
+  const expandedRunIdsRef = useRef<Record<string, boolean>>(expandedRunIds)
+  expandedRunIdsRef.current = expandedRunIds
+  const runDetailsRef = useRef<Record<string, RunDetailSnapshot>>(runDetails)
+  runDetailsRef.current = runDetails
   const activeObservedRunsRef = useRef<Set<string>>(new Set())
   const detailRequestSeqRef = useRef<Map<string, number>>(new Map())
   const inFlightDetailRef = useRef<Set<string>>(new Set())
+  const loadedEarlierEventsByRunRef = useRef<Set<string>>(new Set())
+  const scheduleDeviceFilterRef = useRef<string>(scheduleDeviceFilter)
+  scheduleDeviceFilterRef.current = scheduleDeviceFilter
+  const schedulesCountRef = useRef<number>(schedules.length)
+  schedulesCountRef.current = schedules.length
+  const loadingMoreSchedulesRef = useRef<boolean>(loadingMoreSchedules)
+  loadingMoreSchedulesRef.current = loadingMoreSchedules
   const followedHandoffsRef = useRef<Map<string, string>>(new Map())
   const loadRunDetailRef = useRef<((runId: string, opts?: { background?: boolean }) => Promise<void>) | null>(null)
 
@@ -335,7 +368,7 @@ export function ExecutionApprovalsTab({
 
   const refreshAll = useCallback(async (opts?: { background?: boolean }) => {
     const existing = inFlightRefreshRef.current
-    if (existing !== null && existing.filter === runFilter) {
+    if (existing !== null && existing.filter === runFilter && existing.scheduleDevice === scheduleDeviceFilter) {
       if (opts?.background === true) {
         await existing.promise
         return
@@ -349,11 +382,23 @@ export function ExecutionApprovalsTab({
     pendingManualRefreshRef.current = false
     const workToken = {}
     const serverRunStatus = runFilter === 'all' ? undefined : (runFilter === 'succeeded' ? 'completed' : runFilter)
+    const scheduleQuery = scheduleDeviceFilter !== ''
+      ? { limit: 200, sourceDeviceId: scheduleDeviceFilter }
+      : { limit: 200 }
     const runWork = async (): Promise<void> => {
       try {
         const [nodesRes, schedRes, appRes, runsRes] = await Promise.all([
           bridge.connection.enterpriseComputerNodes?.().catch((err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err), nodes: [] })),
-          bridge.connection.enterpriseSchedules?.().catch((err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err), schedules: [], ownedServiceJobs: [] })),
+          bridge.connection.enterpriseSchedules?.(scheduleQuery).catch((err: unknown) => ({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+            schedules: [] as PersonalScheduleItem[],
+            ownedServiceJobs: [] as OwnedServiceJobItem[],
+            hasMore: false,
+            nextCursor: null as string | null,
+            totalCount: 0,
+            sourceDevices: [] as PersonalScheduleSourceDeviceSummary[],
+          })),
           bridge.connection.enterpriseApprovals?.('pending').catch((err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err), approvals: [] })),
           bridge.connection.enterpriseRuns?.(serverRunStatus).catch((err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err), runs: [], ownedServiceRuns: [] })),
         ])
@@ -394,7 +439,34 @@ export function ExecutionApprovalsTab({
         } else {
           schedOk = schedRes !== undefined
           setSchedulesError(null)
-          setSchedules(Array.isArray(schedRes?.schedules) ? schedRes.schedules : [])
+          const nextSchedules = Array.isArray(schedRes?.schedules) ? schedRes.schedules : []
+          const nextSourceDevices = Array.isArray(schedRes?.sourceDevices) ? schedRes.sourceDevices : []
+          const preserveLoadedPages = opts?.background === true
+            && ((schedulesCountRef.current ?? 0) > 200 || loadingMoreSchedulesRef.current === true)
+            && scheduleDeviceFilterRef.current === scheduleDeviceFilter
+          if (preserveLoadedPages) {
+            const updatedById = new Map(nextSchedules.map((item) => [item.id, item]))
+            setSchedules((prev) => {
+              const existingIds = new Set(prev.map((item) => item.id))
+              const merged = prev.map((item) => updatedById.get(item.id) ?? item)
+              const newlyAdded = nextSchedules.filter((item) => !existingIds.has(item.id))
+              return newlyAdded.length > 0 ? [...newlyAdded, ...merged] : merged
+            })
+          } else {
+            setSchedules(nextSchedules)
+            setSchedulesHasMore(schedRes?.hasMore === true)
+            setSchedulesNextCursor(typeof schedRes?.nextCursor === 'string' && schedRes.nextCursor !== '' ? schedRes.nextCursor : null)
+          }
+          setSchedulesTotalCount(typeof schedRes?.totalCount === 'number' ? schedRes.totalCount : nextSchedules.length)
+          setScheduleSourceDevices(nextSourceDevices)
+          if (
+            scheduleDeviceFilter !== ''
+            && schedOk
+            && nextSourceDevices.length > 0
+            && !nextSourceDevices.some((dev) => dev.deviceId === scheduleDeviceFilter)
+          ) {
+            setScheduleDeviceFilter('')
+          }
           const nextOwnedJobs = Array.isArray(schedRes?.ownedServiceJobs) ? schedRes.ownedServiceJobs : []
           nextOwnedJobsCount = nextOwnedJobs.length
           setOwnedServiceJobs(nextOwnedJobs)
@@ -425,6 +497,20 @@ export function ExecutionApprovalsTab({
           setRuns(nextRuns)
           setOwnedServiceRuns(nextOwnedServiceRuns)
           if (nextOwnedServiceRuns.length > 0) setHasAnyOwnedService(true)
+          const expandedMap = expandedRunIdsRef.current ?? {}
+          const detailsMap = runDetailsRef.current ?? {}
+          for (const run of [...nextRuns, ...nextOwnedServiceRuns]) {
+            const cachedDetail = detailsMap[run.id]
+            if (
+              expandedMap[run.id] === true
+              && cachedDetail !== undefined
+              && !cachedDetail.loading
+              && cachedDetail.status !== undefined
+              && cachedDetail.status !== run.status
+            ) {
+              void loadRunDetailRef.current?.(run.id, { background: true })
+            }
+          }
           // Automatically follow escalated child run once when the currently focused run is handed_off.
           for (const run of nextRuns) {
             if (isActiveRunStatus(run.status)) {
@@ -465,9 +551,45 @@ export function ExecutionApprovalsTab({
         await refreshAll()
       }
     })()
-    inFlightRefreshRef.current = { filter: runFilter, token: workToken, promise: work, donePromise }
+    inFlightRefreshRef.current = { filter: runFilter, scheduleDevice: scheduleDeviceFilter, token: workToken, promise: work, donePromise }
     await donePromise
-  }, [applyPendingDraft, bridge.connection, onFocusRun, onPendingApprovalsChange, runFilter, t])
+  }, [applyPendingDraft, bridge.connection, onFocusRun, onPendingApprovalsChange, runFilter, scheduleDeviceFilter, t])
+
+  const handleLoadMoreSchedules = useCallback(async () => {
+    if (loadingMoreSchedules || !schedulesHasMore || schedulesNextCursor === null) return
+    if (typeof bridge.connection.enterpriseSchedules !== 'function') return
+    setLoadingMoreSchedules(true)
+    const activeDevice = scheduleDeviceFilter
+    try {
+      const res = await bridge.connection.enterpriseSchedules({
+        cursor: schedulesNextCursor,
+        limit: 200,
+        ...(activeDevice !== '' ? { sourceDeviceId: activeDevice } : {}),
+      })
+      if (!mountedRef.current || activeDevice !== scheduleDeviceFilterRef.current) return
+      if (!res.ok) {
+        setSchedulesError(formatWorkbenchError(res.error, t, 'wb.exec.loadFail'))
+        return
+      }
+      setSchedulesError(null)
+      const incoming = Array.isArray(res.schedules) ? res.schedules : []
+      setSchedules((prev) => {
+        const seen = new Set(prev.map((item) => item.id))
+        const uniqueIncoming = incoming.filter((item) => !seen.has(item.id))
+        return [...prev, ...uniqueIncoming]
+      })
+      setSchedulesHasMore(res.hasMore === true)
+      setSchedulesNextCursor(typeof res.nextCursor === 'string' && res.nextCursor !== '' ? res.nextCursor : null)
+      if (typeof res.totalCount === 'number') setSchedulesTotalCount(res.totalCount)
+      if (Array.isArray(res.sourceDevices)) setScheduleSourceDevices(res.sourceDevices)
+    } catch (error) {
+      if (mountedRef.current) {
+        setSchedulesError(formatWorkbenchError(error instanceof Error ? error.message : String(error), t, 'wb.exec.loadFail'))
+      }
+    } finally {
+      if (mountedRef.current) setLoadingMoreSchedules(false)
+    }
+  }, [bridge.connection, loadingMoreSchedules, scheduleDeviceFilter, schedulesHasMore, schedulesNextCursor, t])
 
   useEffect(() => {
     void refreshAll()
@@ -510,6 +632,7 @@ export function ExecutionApprovalsTab({
     seqMap?.set(runId, seq)
     inFlightDetailRef.current?.add(runId)
     if (opts?.background !== true) {
+      loadedEarlierEventsByRunRef.current?.delete(runId)
       setRunDetails((prev) => {
         const existing = prev[runId]
         if (existing !== undefined && existing.error === undefined && !existing.loading) return prev
@@ -518,46 +641,75 @@ export function ExecutionApprovalsTab({
           [runId]: {
             loading: true,
             ...(existing?.status !== undefined ? { status: existing.status } : {}),
+            inputTokens: existing?.inputTokens ?? 0,
+            cacheReadTokens: existing?.cacheReadTokens ?? 0,
+            outputTokens: existing?.outputTokens ?? 0,
+            denialCount: existing?.denialCount ?? 0,
             events: existing?.events ?? [],
+            artifacts: existing?.artifacts ?? [],
+            approvals: existing?.approvals ?? [],
           },
         }
       })
     }
     try {
-      const res = await bridge.connection.enterpriseRunDetail(runId)
+      const res = await bridge.connection.enterpriseRunDetail(runId, { eventOrder: 'desc', eventLimit: 200 })
       if (!mountedRef.current || detailRequestSeqRef.current?.get(runId) !== seq) return
       if (!res.ok || res.detail === null || typeof res.detail !== 'object') {
-        setRunDetails((prev) => ({ ...prev, [runId]: { loading: false, error: formatWorkbenchError(res.error, t, 'wb.exec.opFail'), events: [] } }))
+        setRunDetails((prev) => ({
+          ...prev,
+          [runId]: {
+            loading: false,
+            error: formatWorkbenchError(res.error, t, 'wb.exec.opFail'),
+            inputTokens: 0,
+            cacheReadTokens: 0,
+            outputTokens: 0,
+            denialCount: 0,
+            events: [],
+            artifacts: [],
+            approvals: [],
+          },
+        }))
         return
       }
       const detail = res.detail as Record<string, unknown>
       const runObj = detail['run'] !== null && typeof detail['run'] === 'object' ? detail['run'] as Record<string, unknown> : detail
-      const rawEvents = Array.isArray(detail['events']) ? detail['events'] : []
-      const parsedEvents = rawEvents.map((ev) => {
-        const rec = (ev !== null && typeof ev === 'object' ? ev : {}) as Record<string, unknown>
-        return {
-          ...(typeof rec['id'] === 'string' ? { id: rec['id'] } : {}),
-          eventType: String(rec['event_type'] ?? rec['eventType'] ?? 'event'),
-          severity: String(rec['severity'] ?? 'info'),
-          ...(typeof rec['occurred_at'] === 'number' || typeof rec['occurred_at'] === 'string' ? { occurredAt: rec['occurred_at'] } : {}),
-        }
-      })
-      const inputTokens = Number(runObj['input_tokens'] ?? runObj['inputTokens'] ?? 0)
-      const outputTokens = Number(runObj['output_tokens'] ?? runObj['outputTokens'] ?? 0)
-      const statusVal = typeof runObj['status'] === 'string' ? runObj['status'] : ''
+      const parsed = parseRunDetailResponse(res.detail)
+      const statusVal = parsed.status ?? ''
       if (isActiveRunStatus(statusVal)) {
         activeObservedRunsRef.current?.add(runId)
       }
-      setRunDetails((prev) => ({
-        ...prev,
-        [runId]: {
-          loading: false,
-          ...(statusVal !== '' ? { status: statusVal } : {}),
-          inputTokens,
-          outputTokens,
-          events: parsedEvents,
-        },
-      }))
+      setRunDetails((prev) => {
+        const existing = prev[runId]
+        // Keep earlier pages when background polling refreshes a run that loaded older pages.
+        if (opts?.background === true && existing !== undefined && loadedEarlierEventsByRunRef.current?.has(runId) === true) {
+          const eventKey = (ev: typeof parsed.events[number]): string => (
+            ev.id ?? `${ev.channel ?? ''}:${String(ev.seq ?? '')}:${ev.eventType}:${String(ev.occurredAt ?? '')}`
+          )
+          const existingKeys = new Set(existing.events.map(eventKey))
+          const newlyAdded = parsed.events.filter((ev) => !existingKeys.has(eventKey(ev)))
+          const mergedEvents = newlyAdded.length > 0 ? [...existing.events, ...newlyAdded] : existing.events
+          const mergedMeta = existing.eventsMeta !== undefined && parsed.eventsMeta !== undefined
+            ? { ...existing.eventsMeta, totalCount: parsed.eventsMeta.totalCount }
+            : (existing.eventsMeta ?? parsed.eventsMeta)
+          return {
+            ...prev,
+            [runId]: {
+              loading: false,
+              ...parsed,
+              events: mergedEvents,
+              ...(mergedMeta !== undefined ? { eventsMeta: mergedMeta } : {}),
+            },
+          }
+        }
+        return {
+          ...prev,
+          [runId]: {
+            loading: false,
+            ...parsed,
+          },
+        }
+      })
       const handedOffTo = typeof runObj['handedOffToRunId'] === 'string'
         ? runObj['handedOffToRunId']
         : typeof runObj['handed_off_to_run_id'] === 'string'
@@ -581,7 +733,17 @@ export function ExecutionApprovalsTab({
       if (!mountedRef.current || detailRequestSeqRef.current?.get(runId) !== seq) return
       setRunDetails((prev) => ({
         ...prev,
-        [runId]: { loading: false, error: error instanceof Error ? error.message : String(error), events: [] },
+        [runId]: {
+          loading: false,
+          error: error instanceof Error ? error.message : String(error),
+          inputTokens: 0,
+          cacheReadTokens: 0,
+          outputTokens: 0,
+          denialCount: 0,
+          events: [],
+          artifacts: [],
+          approvals: [],
+        },
       }))
     } finally {
       if (detailRequestSeqRef.current?.get(runId) === seq) {
@@ -591,24 +753,92 @@ export function ExecutionApprovalsTab({
   }, [bridge.connection, onFocusRun, t])
   loadRunDetailRef.current = loadRunDetail
 
+  const handleLoadMoreRunEvents = useCallback(async (runId: string) => {
+    if (typeof bridge.connection.enterpriseRunDetail !== 'function') return
+    const existing = runDetailsRef.current?.[runId]
+    const nextCursor = existing?.eventsMeta?.nextCursor ?? null
+    if (!existing?.eventsMeta?.hasMore || nextCursor === null) return
+    if (loadingMoreEventsByRun[runId] === true) return
+    const seqMap = detailRequestSeqRef.current
+    const seq = (seqMap?.get(runId) ?? 0) + 1
+    seqMap?.set(runId, seq)
+    inFlightDetailRef.current?.add(runId)
+    setLoadingMoreEventsByRun((prev) => ({ ...prev, [runId]: true }))
+    try {
+      const res = await bridge.connection.enterpriseRunDetail(runId, {
+        eventOrder: 'desc',
+        eventCursor: nextCursor,
+        eventLimit: 200,
+      })
+      if (!mountedRef.current || detailRequestSeqRef.current?.get(runId) !== seq) return
+      if (!res.ok || res.detail === null || typeof res.detail !== 'object') {
+        setNotice({ text: formatWorkbenchError(res.error, t, 'wb.exec.loadFail'), isError: true })
+        return
+      }
+      const parsed = parseRunDetailResponse(res.detail)
+      loadedEarlierEventsByRunRef.current?.add(runId)
+      setRunDetails((prev) => {
+        const current = prev[runId]
+        if (current === undefined) return prev
+        const eventKey = (ev: typeof parsed.events[number]): string => (
+          ev.id ?? `${ev.channel ?? ''}:${String(ev.seq ?? '')}:${ev.eventType}:${String(ev.occurredAt ?? '')}`
+        )
+        const currentKeys = new Set(current.events.map(eventKey))
+        const earlierUnique = parsed.events.filter((ev) => !currentKeys.has(eventKey(ev)))
+        return {
+          ...prev,
+          [runId]: {
+            ...current,
+            events: [...earlierUnique, ...current.events],
+            ...(parsed.eventsMeta !== undefined ? { eventsMeta: parsed.eventsMeta } : {}),
+          },
+        }
+      })
+    } catch (error) {
+      if (mountedRef.current && detailRequestSeqRef.current?.get(runId) === seq) {
+        setNotice({ text: formatWorkbenchError(error instanceof Error ? error.message : String(error), t, 'wb.exec.loadFail'), isError: true })
+      }
+    } finally {
+      if (detailRequestSeqRef.current?.get(runId) === seq) {
+        inFlightDetailRef.current?.delete(runId)
+      }
+      if (mountedRef.current) {
+        setLoadingMoreEventsByRun((prev) => ({ ...prev, [runId]: false }))
+      }
+    }
+  }, [bridge.connection, loadingMoreEventsByRun, t])
+
   useEffect(() => {
     if (focusedRunId === null || focusedRunId === '') return
     setExpandedRunIds((prev) => ({ ...prev, [focusedRunId]: true }))
     void loadRunDetail(focusedRunId)
   }, [focusedRunId, loadRunDetail])
 
-  const focusedDetail = focusedRunId !== null && focusedRunId !== '' ? runDetails[focusedRunId] : undefined
-  const focusedListStatus = focusedRunId !== null && focusedRunId !== ''
-    ? runs.find((r) => r.id === focusedRunId)?.status
-    : undefined
-  const effectiveFocusedStatus = focusedListStatus ?? focusedDetail?.status
-  const focusedHasDetailError = focusedDetail?.error !== undefined
+  const activePolledDetailIds = useMemo(() => {
+    const ids = new Set<string>()
+    const statusById = new Map<string, string>()
+    for (const r of runs) statusById.set(r.id, r.status)
+    for (const r of ownedServiceRuns) statusById.set(r.id, r.status)
+    if (focusedRunId !== null && focusedRunId !== '') ids.add(focusedRunId)
+    for (const [id, open] of Object.entries(expandedRunIds)) {
+      if (open) ids.add(id)
+    }
+    const active: string[] = []
+    for (const id of ids) {
+      const detail = runDetails[id]
+      if (detail?.error !== undefined) continue
+      const effStatus = statusById.get(id) ?? detail?.status
+      if (effStatus === undefined || isActiveRunStatus(effStatus)) {
+        active.push(id)
+      }
+    }
+    return active.sort()
+  }, [expandedRunIds, focusedRunId, ownedServiceRuns, runDetails, runs])
+  const activePolledDetailKey = activePolledDetailIds.join(',')
 
   useEffect(() => {
-    if (focusedRunId === null || focusedRunId === '') return
-    if (focusedHasDetailError) return
-    const isActive = effectiveFocusedStatus === undefined || isActiveRunStatus(effectiveFocusedStatus)
-    if (!isActive) return
+    if (activePolledDetailKey === '') return
+    const targetIds = activePolledDetailKey.split(',').filter(Boolean)
     let stopped = false
     let timer: ReturnType<typeof setTimeout> | undefined
     const schedule = (): void => {
@@ -620,7 +850,7 @@ export function ExecutionApprovalsTab({
           schedule()
           return
         }
-        void loadRunDetail(focusedRunId, { background: true }).finally(() => {
+        void Promise.all(targetIds.map((id) => loadRunDetail(id, { background: true }))).finally(() => {
           schedule()
         })
       }, 5_000)
@@ -630,17 +860,22 @@ export function ExecutionApprovalsTab({
       stopped = true
       if (timer !== undefined) clearTimeout(timer)
     }
-  }, [effectiveFocusedStatus, focusedHasDetailError, focusedRunId, loadRunDetail])
+  }, [activePolledDetailKey, loadRunDetail])
 
-  const handleToggleRunDetail = async (runId: string) => {
+  const handleToggleRunDetail = async (runId: string, currentStatus?: string) => {
     const nextOpen = expandedRunIds[runId] !== true
     setExpandedRunIds((prev) => ({ ...prev, [runId]: nextOpen }))
     if (!nextOpen) {
       if (focusedRunId === runId) onClearFocusedRun?.(runId)
       return
     }
-    if (runDetails[runId] && !runDetails[runId].error) return
-    await loadRunDetail(runId)
+    const existing = runDetails[runId]
+    const shouldReload = existing === undefined
+      || existing.error !== undefined
+      || isActiveRunStatus(currentStatus ?? existing.status)
+      || (currentStatus !== undefined && existing.status !== currentStatus)
+    if (!shouldReload) return
+    await loadRunDetail(runId, { background: existing !== undefined && existing.error === undefined })
   }
 
   const handleEmergencyStop = async () => {
@@ -1203,6 +1438,274 @@ export function ExecutionApprovalsTab({
   const filteredRuns = runs.filter((r) => matchesRunSemanticFilter(r.status, runFilter))
   const filteredOwnedServiceRuns = ownedServiceRuns.filter((r) => matchesRunSemanticFilter(r.status, runFilter))
 
+  const renderRunDetailBox = (run: MemberRunItem) => {
+    const detail = runDetails[run.id]
+    const effStatus = detail?.status ?? run.status
+    const runActive = isActiveRunStatus(effStatus)
+    const sessionId = detail?.dshSessionId ?? run.dshSessionId ?? run.dsh_session_id ?? null
+    const startedTime = formatClockTime(detail?.startedAt ?? run.startedAt ?? undefined)
+    const durationText = formatRunDuration(detail?.startedAt, detail?.finishedAt)
+    const inputTokens = detail?.inputTokens ?? 0
+    const cacheReadTokens = detail?.cacheReadTokens ?? 0
+    const outputTokens = detail?.outputTokens ?? 0
+    const denialCount = detail?.denialCount ?? 0
+    const finalReplyText = !runActive ? (detail?.finalReplyText ?? null) : null
+    const finalReasonLabel = detail?.finalReason && detail.finalReason !== 'completed'
+      ? formatRunFinalReason(detail.finalReason, t)
+      : null
+    const errorSummary = detail?.errorSummary ?? run.errorSummary ?? run.error_summary ?? null
+    const hasAbnormalOutcome = !runActive && (
+      effStatus === 'failed'
+      || effStatus === 'timed_out'
+      || effStatus === 'cancelled'
+      || effStatus === 'handed_off'
+      || (errorSummary !== null && errorSummary !== '')
+    )
+    const rawEvents = detail?.events ?? []
+    const { steps } = projectRunTimeline(rawEvents, { runActive, finalReplyText, t })
+    const rawOpen = rawEventsOpenByRun[run.id] === true
+    const showAllSteps = showAllStepsByRun[run.id] === true
+    const hiddenEarlierCount = !showAllSteps && steps.length > 30 ? steps.length - 30 : 0
+    const visibleSteps = hiddenEarlierCount > 0 ? steps.slice(-30) : steps
+    const approvalsList = detail?.approvals ?? []
+
+    return (
+      <div className="dsh_wb_execDetailBox">
+        {detail === undefined || detail.loading ? (
+          <div
+            className="dsh_wb_execSkeletonGroup"
+            aria-busy="true"
+            aria-label={t('wb.exec.runDetailLoading')}
+          >
+            <div className="dsh_wb_execSkeletonLine" />
+            <div className="dsh_wb_execSkeletonLine is-short" />
+          </div>
+        ) : detail.error ? (
+          <div className="dsh_wb_execErrorRow">
+            <span className="dsh_wb_caption is-err" role="alert">{detail.error}</span>
+            <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { void loadRunDetail(run.id) }}>
+              {t('wb.exec.retryBtn')}
+            </button>
+          </div>
+        ) : (
+          <>
+            <div className="dsh_wb_execDetailMetrics">
+              {startedTime !== null && (
+                <span>{t('wb.exec.runDetailStartedAt', { time: startedTime })}</span>
+              )}
+              {durationText !== null && (
+                <span>· {t('wb.exec.runDetailDuration', { duration: durationText })}</span>
+              )}
+              <span>
+                {startedTime !== null || durationText !== null ? '· ' : ''}
+                {cacheReadTokens > 0
+                  ? t('wb.exec.runDetailTokensCached', {
+                      input: formatTokenCount(inputTokens),
+                      cached: formatTokenCount(cacheReadTokens),
+                      output: formatTokenCount(outputTokens),
+                    })
+                  : t('wb.exec.runDetailTokens', {
+                      input: formatTokenCount(inputTokens),
+                      output: formatTokenCount(outputTokens),
+                    })}
+              </span>
+              {denialCount > 0 && (
+                <span className="dsh_wb_tag is-err">{t('wb.exec.runDetailDenials', { count: denialCount })}</span>
+              )}
+              {sessionId !== null && sessionId !== '' && (
+                <span className="dsh_wb_mono">· {t('wb.exec.sessionIdLabel', { id: sessionId.slice(0, 12) })}</span>
+              )}
+            </div>
+
+            {hasAbnormalOutcome && (finalReasonLabel !== null || (errorSummary !== null && errorSummary !== '')) && (
+              <div className={`dsh_wb_execResultCard ${effStatus === 'handed_off' ? 'is-warn' : 'is-err'}`}>
+                <div className="dsh_wb_execResultHead">{t('wb.exec.runDetailErrorTitle')}</div>
+                <div className="dsh_wb_execResultBody">
+                  {[finalReasonLabel, errorSummary].filter((x): x is string => x !== null && x !== '').join('：')}
+                </div>
+              </div>
+            )}
+
+            {finalReplyText !== null && finalReplyText !== '' && (
+              <div className="dsh_wb_execResultCard">
+                <div className="dsh_wb_execResultHead">{t('wb.exec.runDetailResultTitle')}</div>
+                <div className="dsh_wb_execResultBody">{finalReplyText}</div>
+              </div>
+            )}
+
+            {approvalsList.length > 0 && (
+              <div className="dsh_wb_execApprovalMiniList">
+                <div className="dsh_wb_execResultHead">{t('wb.exec.runDetailApprovalsTitle')}</div>
+                {approvalsList.map((ap) => (
+                  <div key={ap.id} className="dsh_wb_execApprovalMiniRow">
+                    <span className="dsh_wb_tag">{t(`wb.exec.kind.${ap.kind}`)}</span>
+                    {ap.toolName !== null && ap.toolName !== '' && (
+                      <span className="dsh_wb_mono">{ap.toolName}</span>
+                    )}
+                    {ap.reason !== '' && <span className="dsh_wb_execStepSummary">{ap.reason}</span>}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {(steps.length > 0 || rawEvents.length > 0 || finalReplyText === null) && (
+              <div className="dsh_wb_execTimelineSection">
+                <div className="dsh_wb_execTimelineHead">
+                  <span className="dsh_wb_execResultHead">
+                    {steps.length > 0
+                      ? t('wb.exec.runDetailStepsTitle', { count: steps.length })
+                      : t('wb.exec.runDetailStepsHeading')}
+                  </span>
+                  {detail.eventsMeta !== undefined && detail.eventsMeta.totalCount > rawEvents.length && (
+                    <span className="dsh_wb_caption dsh_wb_captionFlat">
+                      {t('wb.exec.runDetailEventsLoaded', { shown: rawEvents.length, total: detail.eventsMeta.totalCount })}
+                    </span>
+                  )}
+                  {detail.eventsMeta?.hasMore === true && detail.eventsMeta.nextCursor !== null && (
+                    <button
+                      type="button"
+                      className="dsh_wb_btn is-ghost dsh_wb_execCompactBtn"
+                      disabled={busy || loadingMoreEventsByRun[run.id] === true}
+                      onClick={() => { void handleLoadMoreRunEvents(run.id) }}
+                    >
+                      {loadingMoreEventsByRun[run.id] === true
+                        ? t('wb.exec.runDetailLoadingMoreEvents')
+                        : t('wb.exec.runDetailLoadMoreEvents')}
+                    </button>
+                  )}
+                  {rawEvents.length > 0 && (
+                    <button
+                      type="button"
+                      className="dsh_wb_btn is-ghost dsh_wb_execCompactBtn"
+                      onClick={() => {
+                        setRawEventsOpenByRun((prev) => ({ ...prev, [run.id]: !rawOpen }))
+                      }}
+                    >
+                      {rawOpen
+                        ? t('wb.exec.runDetailHideRaw')
+                        : t('wb.exec.runDetailShowRaw', { count: rawEvents.length })}
+                    </button>
+                  )}
+                </div>
+
+                {rawOpen ? (
+                  <div className="dsh_wb_execRawList">
+                    {rawEvents.map((ev, idx) => {
+                      const clock = formatClockTime(ev.occurredAt)
+                      const evSummary = summarizeRawEvent(ev, t)
+                      const rawJson = ev.payload !== undefined && Object.keys(ev.payload).length > 0
+                        ? JSON.stringify(ev.payload, null, 2)
+                        : ''
+                      const isWarnOrErr = ev.severity === 'warn' || ev.severity === 'warning' || ev.severity === 'error'
+                      return (
+                        <div key={ev.id ?? `${run.id}-raw-${String(idx)}`} className="dsh_wb_execRawItem">
+                          <div className="dsh_wb_execStepHead">
+                            <span className="dsh_wb_execStepTitleGroup">
+                              <span className="dsh_wb_execStepTitle">{formatRunEventType(ev.eventType, t)}</span>
+                              <span className="dsh_wb_mono dsh_wb_execStepSubMono">{ev.eventType}</span>
+                              {isWarnOrErr && (
+                                <span className={`dsh_wb_tag ${ev.severity === 'error' ? 'is-err' : 'is-warn'}`}>
+                                  {formatEventSeverity(ev.severity, t)}
+                                </span>
+                              )}
+                              {ev.payloadTruncated === true && (
+                                <span className="dsh_wb_tag is-warn">{t('wb.exec.runDetailPayloadTruncated')}</span>
+                              )}
+                            </span>
+                            {clock !== null && <span className="dsh_wb_execStepTime">{clock}</span>}
+                          </div>
+                          {evSummary !== '' && <div className="dsh_wb_execStepSummary">{evSummary}</div>}
+                          {rawJson !== '' && (
+                            <details className="dsh_wb_execStepDetails">
+                              <summary className="dsh_wb_execStepDetailsSummary">{t('wb.exec.runDetailRawPayload')}</summary>
+                              <pre className="dsh_wb_execStepPre" tabIndex={0}>{rawJson}</pre>
+                            </details>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                ) : steps.length === 0 ? (
+                  finalReplyText === null ? (
+                    <span className="dsh_wb_caption">
+                      {runActive && rawEvents.length > 0 ? t('wb.exec.runDetailStarting') : t('wb.exec.runDetailEmpty')}
+                    </span>
+                  ) : null
+                ) : (
+                  <div className="dsh_wb_execTimeline">
+                    {hiddenEarlierCount > 0 && (
+                      <button
+                        type="button"
+                        className="dsh_wb_btn is-ghost dsh_wb_execCompactBtn"
+                        onClick={() => {
+                          setShowAllStepsByRun((prev) => ({ ...prev, [run.id]: true }))
+                        }}
+                      >
+                        {t('wb.exec.runDetailShowEarlier', { count: hiddenEarlierCount })}
+                      </button>
+                    )}
+                    {visibleSteps.map((step) => {
+                      const clock = formatClockTime(step.occurredAt)
+                      const dur = formatDurationCompact(step.durationMs)
+                      const hasDetails = (step.detailInput !== undefined && step.detailInput !== '')
+                        || (step.detailOutput !== undefined && step.detailOutput !== '')
+                      return (
+                        <div key={step.key} className="dsh_wb_execStepRow">
+                          <span className={`dsh_wb_execStepDot is-${step.status}`} aria-hidden="true" />
+                          <div className="dsh_wb_execStepBody">
+                            <div className="dsh_wb_execStepHead">
+                              <span className="dsh_wb_execStepTitleGroup">
+                                <span className="dsh_wb_execStepTitle">{step.title}</span>
+                                {step.status === 'running' && (
+                                  <span className="dsh_wb_tag is-warn">{t('wb.exec.runDetailStepRunning')}</span>
+                                )}
+                                {step.status === 'error' && (
+                                  <span className="dsh_wb_tag is-err">{t('wb.exec.runDetailStepFailed')}</span>
+                                )}
+                                {step.status === 'warn' && (
+                                  <span className="dsh_wb_tag is-warn">{formatEventSeverity('warn', t)}</span>
+                                )}
+                              </span>
+                              {(dur !== null || clock !== null) && (
+                                <span className="dsh_wb_execStepTime">
+                                  {[dur, clock].filter((x): x is string => x !== null).join(' · ')}
+                                </span>
+                              )}
+                            </div>
+                            {step.summary !== undefined && step.summary !== '' && (
+                              <div className="dsh_wb_execStepSummary">{step.summary}</div>
+                            )}
+                            {hasDetails && (
+                              <details className="dsh_wb_execStepDetails">
+                                <summary className="dsh_wb_execStepDetailsSummary">{t('wb.exec.runDetailStepArgsOutput')}</summary>
+                                {step.detailInput !== undefined && step.detailInput !== '' && (
+                                  <div className="dsh_wb_execStepPreBlock">
+                                    <div className="dsh_wb_execStepPreLabel">{t('wb.exec.runDetailStepArgs')}</div>
+                                    <pre className="dsh_wb_execStepPre" tabIndex={0}>{step.detailInput}</pre>
+                                  </div>
+                                )}
+                                {step.detailOutput !== undefined && step.detailOutput !== '' && (
+                                  <div className="dsh_wb_execStepPreBlock">
+                                    <div className="dsh_wb_execStepPreLabel">{t('wb.exec.runDetailStepOutput')}</div>
+                                    <pre className="dsh_wb_execStepPre" tabIndex={0}>{step.detailOutput}</pre>
+                                  </div>
+                                )}
+                              </details>
+                            )}
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    )
+  }
+
   const subTabs: Array<{ id: ExecutionSubTab; label: string; count?: number }> = [
     { id: 'tasks', label: t('wb.exec.subTab.tasks'), ...(approvals.length > 0 ? { count: approvals.length } : {}) },
     { id: 'nodes', label: t('wb.exec.subTab.nodes') },
@@ -1474,50 +1977,6 @@ export function ExecutionApprovalsTab({
                 return <p className="dsh_wb_caption">{t('wb.exec.runsEmpty')}</p>
               }
 
-              const renderRunDetailBox = (run: MemberRunItem) => (
-                <div className="dsh_wb_execDetailBox">
-                  {runDetails[run.id]?.loading ? (
-                    <div
-                      className="dsh_wb_execSkeletonGroup"
-                      aria-busy="true"
-                      aria-label={t('wb.exec.runDetailLoading')}
-                    >
-                      <div className="dsh_wb_execSkeletonLine" />
-                      <div className="dsh_wb_execSkeletonLine is-short" />
-                    </div>
-                  ) : runDetails[run.id]?.error ? (
-                    <div className="dsh_wb_execErrorRow">
-                      <span className="dsh_wb_caption is-err" role="alert">{runDetails[run.id]?.error}</span>
-                      <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { void loadRunDetail(run.id) }}>
-                        {t('wb.exec.retryBtn')}
-                      </button>
-                    </div>
-                  ) : (
-                    <>
-                      <div className="dsh_wb_execMetaRow">
-                        <span>{t('wb.exec.runDetailTokens', {
-                          input: runDetails[run.id]?.inputTokens ?? 0,
-                          output: runDetails[run.id]?.outputTokens ?? 0,
-                        })}</span>
-                        {(run.dshSessionId ?? run.dsh_session_id) && (
-                          <span className="dsh_wb_mono">· {t('wb.exec.sessionIdLabel', { id: String(run.dshSessionId ?? run.dsh_session_id).slice(0, 12) })}</span>
-                        )}
-                      </div>
-                      {(runDetails[run.id]?.events.length ?? 0) === 0 ? (
-                        <span className="dsh_wb_caption">{t('wb.exec.runDetailEmpty')}</span>
-                      ) : (
-                        runDetails[run.id]?.events.slice(-20).map((ev, idx) => (
-                          <div key={ev.id ?? `${run.id}-ev-${String(idx)}`} className="dsh_wb_execEventRow">
-                            <span>{formatRunEventType(ev.eventType, t)}</span>
-                            <span>{formatEventSeverity(ev.severity, t)}</span>
-                          </div>
-                        ))
-                      )}
-                    </>
-                  )}
-                </div>
-              )
-
               const renderArtifactsButtons = (runId: string, safeArtifacts: readonly MemberRunArtifactItem[]) => (
                 safeArtifacts.map((art) => (
                   typeof bridge.connection.downloadEnterpriseRunArtifact === 'function' ? (
@@ -1650,7 +2109,7 @@ export function ExecutionApprovalsTab({
                             </button>
                           ) : (
                             typeof bridge.connection.enterpriseRunDetail === 'function' && (
-                              <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { void handleToggleRunDetail(latestRun.id) }}>
+                              <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { void handleToggleRunDetail(latestRun.id, latestRun.status) }}>
                                 {expandedRunIds[latestRun.id] ? t('wb.exec.runDetailHide') : t('wb.exec.runDetailShow')}
                               </button>
                             )
@@ -1743,7 +2202,7 @@ export function ExecutionApprovalsTab({
                                   )}
                                   <div className="dsh_wb_actionRow">
                                     {typeof bridge.connection.enterpriseRunDetail === 'function' && (
-                                      <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { void handleToggleRunDetail(turnRun.id) }}>
+                                      <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { void handleToggleRunDetail(turnRun.id, turnRun.status) }}>
                                         {expandedRunIds[turnRun.id] ? t('wb.exec.runDetailHide') : t('wb.exec.runDetailShow')}
                                       </button>
                                     )}
@@ -1775,7 +2234,48 @@ export function ExecutionApprovalsTab({
 
           {/* Personal schedules */}
           <section className="dsh_wb_card">
-            <h2 className="dsh_wb_subhead">{t('wb.exec.schedulesTitle')}</h2>
+            <div className="dsh_wb_flatRow">
+              <h2 className="dsh_wb_subhead">{t('wb.exec.schedulesTitle')}</h2>
+              {(() => {
+                const filteredSchedulesTotal = scheduleDeviceFilter !== ''
+                  ? (scheduleSourceDevices.find((dev) => dev.deviceId === scheduleDeviceFilter)?.count ?? schedules.length)
+                  : schedulesTotalCount
+                return filteredSchedulesTotal > schedules.length ? (
+                  <span className="dsh_wb_caption dsh_wb_captionFlat">
+                    {t('wb.exec.schedulesTotalCount', { shown: schedules.length, total: filteredSchedulesTotal })}
+                  </span>
+                ) : null
+              })()}
+            </div>
+            {(scheduleSourceDevices.length > 1 || scheduleDeviceFilter !== '') && (
+              <div className="dsh_wb_filters" role="group" aria-label={t('wb.exec.schedulesTitle')}>
+                <button
+                  type="button"
+                  aria-pressed={scheduleDeviceFilter === '' ? 'true' : 'false'}
+                  className={`dsh_wb_filterPill${scheduleDeviceFilter === '' ? ' is-active' : ''}`}
+                  disabled={busy || loadingMoreSchedules}
+                  onClick={() => { setScheduleDeviceFilter('') }}
+                >
+                  {t('wb.exec.schedulesAllDevices', { count: schedulesTotalCount })}
+                </button>
+                {scheduleSourceDevices.map((dev) => {
+                  const devLabel = dev.hostname ?? nodeById.get(dev.deviceId)?.hostname ?? dev.deviceId
+                  const active = scheduleDeviceFilter === dev.deviceId
+                  return (
+                    <button
+                      key={dev.deviceId}
+                      type="button"
+                      aria-pressed={active ? 'true' : 'false'}
+                      className={`dsh_wb_filterPill${active ? ' is-active' : ''}`}
+                      disabled={busy || loadingMoreSchedules}
+                      onClick={() => { setScheduleDeviceFilter(dev.deviceId) }}
+                    >
+                      {`${devLabel} (${String(dev.count)})`}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
             {!loading && schedulesError !== null && schedules.length > 0 && renderErrorBar(schedulesError)}
             {loading ? (
               renderSkeletonRows(1)
@@ -1784,32 +2284,46 @@ export function ExecutionApprovalsTab({
             ) : schedules.length === 0 ? (
               <p className="dsh_wb_caption">{t('wb.exec.schedulesEmpty')}</p>
             ) : (
-              <div className="dsh_wb_execRunList">
-                {schedules.map((job) => {
-                  const expr = job.scheduleExpr ?? job.schedule_expr ?? ''
-                  const kind = job.scheduleKind ?? job.schedule_kind ?? ''
-                  const tz = job.timeZone ?? job.time_zone ?? ''
-                  const enabled = job.enabled === true || job.enabled === 1 || job.status === 'active'
-                  const targetDev = job.targetDeviceId ?? job.target_device_id ?? null
-                  const targetName = targetDev !== null ? (nodeById.get(targetDev)?.hostname ?? targetDev) : null
-                  return (
-                    <div key={job.id} className="dsh_wb_execRunRow">
-                      <div className="dsh_wb_flatRow">
-                        <span className="dsh_wb_execItemTitle">{job.name}</span>
-                        <span className={`dsh_wb_tag ${enabled ? 'is-ok' : ''}`}>
-                          {enabled ? t('wb.exec.scheduleEnabled') : t('wb.exec.schedulePaused')}
-                        </span>
+              <>
+                <div className="dsh_wb_execRunList">
+                  {schedules.map((job) => {
+                    const expr = job.scheduleExpr ?? job.schedule_expr ?? ''
+                    const kind = job.scheduleKind ?? job.schedule_kind ?? ''
+                    const tz = job.timeZone ?? job.time_zone ?? ''
+                    const enabled = job.enabled === true || job.enabled === 1 || job.status === 'active'
+                    const sourceDev = job.sourceDeviceId ?? job.source_device_id ?? job.targetDeviceId ?? job.target_device_id ?? null
+                    const sourceDevName = sourceDev !== null ? (nodeById.get(sourceDev)?.hostname ?? sourceDev) : null
+                    return (
+                      <div key={job.id} className="dsh_wb_execRunRow">
+                        <div className="dsh_wb_flatRow">
+                          <span className="dsh_wb_execItemTitle">{job.name}</span>
+                          <span className={`dsh_wb_tag ${enabled ? 'is-ok' : ''}`}>
+                            {enabled ? t('wb.exec.scheduleEnabled') : t('wb.exec.schedulePaused')}
+                          </span>
+                        </div>
+                        <div className="dsh_wb_execMetaRow">
+                          {kind !== '' && <span>{formatScheduleKind(kind, t)}</span>}
+                          {expr !== '' && <span className="dsh_wb_mono">{expr}</span>}
+                          {tz !== '' && <span>· {tz}</span>}
+                          {sourceDevName !== null && <span>· {sourceDevName}</span>}
+                        </div>
                       </div>
-                      <div className="dsh_wb_execMetaRow">
-                        {kind !== '' && <span>{formatScheduleKind(kind, t)}</span>}
-                        {expr !== '' && <span className="dsh_wb_mono">{expr}</span>}
-                        {tz !== '' && <span>· {tz}</span>}
-                        {targetName !== null && <span>· {targetName}</span>}
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
+                    )
+                  })}
+                </div>
+                {schedulesHasMore && schedulesNextCursor !== null && (
+                  <div className="dsh_wb_actionRow">
+                    <button
+                      type="button"
+                      className="dsh_wb_btn"
+                      disabled={busy || loadingMoreSchedules}
+                      onClick={() => { void handleLoadMoreSchedules() }}
+                    >
+                      {loadingMoreSchedules ? t('wb.exec.schedulesLoadingMore') : t('wb.exec.schedulesLoadMore')}
+                    </button>
+                  </div>
+                )}
+              </>
             )}
           </section>
 
@@ -1893,7 +2407,7 @@ export function ExecutionApprovalsTab({
                         )}
                         <div className="dsh_wb_actionRow">
                           {typeof bridge.connection.enterpriseRunDetail === 'function' && (
-                            <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { void handleToggleRunDetail(run.id) }}>
+                            <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { void handleToggleRunDetail(run.id, run.status) }}>
                               {expandedRunIds[run.id] ? t('wb.exec.runDetailHide') : t('wb.exec.runDetailShow')}
                             </button>
                           )}
@@ -1931,42 +2445,7 @@ export function ExecutionApprovalsTab({
                             )
                           ))}
                         </div>
-                        {expandedRunIds[run.id] && (
-                          <div className="dsh_wb_execDetailBox">
-                            {runDetails[run.id]?.loading ? (
-                              <div className="dsh_wb_execSkeletonGroup" aria-busy="true" aria-label={t('wb.exec.runDetailLoading')}>
-                                <div className="dsh_wb_execSkeletonLine" />
-                                <div className="dsh_wb_execSkeletonLine is-short" />
-                              </div>
-                            ) : runDetails[run.id]?.error ? (
-                              <div className="dsh_wb_execErrorRow">
-                                <span className="dsh_wb_caption is-err" role="alert">{runDetails[run.id]?.error}</span>
-                                <button type="button" className="dsh_wb_btn" disabled={busy} onClick={() => { void loadRunDetail(run.id) }}>
-                                  {t('wb.exec.retryBtn')}
-                                </button>
-                              </div>
-                            ) : (
-                              <>
-                                <div className="dsh_wb_execMetaRow">
-                                  <span>{t('wb.exec.runDetailTokens', {
-                                    input: runDetails[run.id]?.inputTokens ?? 0,
-                                    output: runDetails[run.id]?.outputTokens ?? 0,
-                                  })}</span>
-                                </div>
-                                {(runDetails[run.id]?.events.length ?? 0) === 0 ? (
-                                  <span className="dsh_wb_caption">{t('wb.exec.runDetailEmpty')}</span>
-                                ) : (
-                                  runDetails[run.id]?.events.slice(-20).map((ev, idx) => (
-                                    <div key={ev.id ?? `${run.id}-ev-${String(idx)}`} className="dsh_wb_execEventRow">
-                                      <span>{formatRunEventType(ev.eventType, t)}</span>
-                                      <span>{formatEventSeverity(ev.severity, t)}</span>
-                                    </div>
-                                  ))
-                                )}
-                              </>
-                            )}
-                          </div>
-                        )}
+                        {expandedRunIds[run.id] && renderRunDetailBox(run)}
                       </div>
                     )
                   })}

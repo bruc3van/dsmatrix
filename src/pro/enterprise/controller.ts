@@ -19,7 +19,7 @@
 import { createHash, randomBytes, type X509Certificate } from 'node:crypto'
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
-import { API, canonicalJson, ENROLLMENT_SCHEMA, isLoopbackHost, keyFingerprint, MAX_SKILL_BUNDLE_BYTES, normalizeKeyFingerprint, parseAndValidateCaPem, validateDesiredState, verifyDocument, verifyEnterpriseTlsCaBundle, type ApprovalRequestRecord, type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanyPluginItem, type CompanySkill, type ComputerNodeRecord, type CreateApprovalRequestInput, type CreateMemberRunRequest, type DecideApprovalRequestInput, type DesiredState, type DeviceAgentRuntimeReport, type EnterpriseBranding, type PersonalScheduleSyncRequest, type PersonalScheduleSyncResponse, type PublicKeyRecord, type QuotaListResponse, type SessionCatalogEntry, type SessionCatalogEntryInput, type StatusReport, type UserPreferencesPayload, type UserPreferencesResponse } from '@dsmatrix/protocol'
+import { API, canonicalJson, ENROLLMENT_SCHEMA, isLoopbackHost, keyFingerprint, MAX_SKILL_BUNDLE_BYTES, normalizeKeyFingerprint, parseAndValidateCaPem, validateDesiredState, verifyDocument, verifyEnterpriseTlsCaBundle, type ApprovalRequestRecord, type AuditEventInput, type ClientAccountOverview, type ClientSkillSubmission, type CompanyMcpServer, type CompanyPluginItem, type CompanySkill, type ComputerNodeRecord, type CreateApprovalRequestInput, type CreateMemberRunRequest, type DecideApprovalRequestInput, type DesiredState, type DeviceAgentRuntimeReport, type EnterpriseBranding, type PersonalScheduleSyncChunkRequest, type PersonalScheduleSyncChunkResponse, type PersonalScheduleSyncRequest, type PersonalScheduleSyncResponse, type PublicKeyRecord, type QuotaListResponse, type SessionCatalogEntry, type SessionCatalogEntryInput, type StatusReport, type UserPreferencesPayload, type UserPreferencesResponse } from '@dsmatrix/protocol'
 import { writeAtomicFile } from '../atomic-file.ts'
 import { PLUGIN_MARKET_BUNDLE } from '../bundled-market/index.ts'
 import type { ClientSettings } from '../client-settings.ts'
@@ -840,6 +840,20 @@ export function createEnterpriseController(options: EnterpriseOptions) {
       removeManagedConfiguration({ dshHome: dshHome(), targetProfile: DESKTOP_PROFILE, lockedOverlayPath: lockedOverlayFile })
       rmSync(join(dshHome(), DENIAL_LOG_FILE), { force: true })
       rmSync(join(dshHome(), DENIAL_LOG_FILE + '.sending'), { force: true })
+      for (const spoolDir of [dshHome(), options.clientHome]) {
+        rmSync(join(spoolDir, 'session-catalog-pending.json'), { force: true })
+        if (existsSync(spoolDir)) {
+          try {
+            for (const entry of readdirSync(spoolDir)) {
+              if (entry.startsWith('.session-catalog-pending.') && entry.endsWith('.tmp')) {
+                rmSync(join(spoolDir, entry), { force: true })
+              }
+            }
+          } catch (_cleanupSpoolErr) {
+            // Best-effort cleanup of leftover session catalog temp spool files.
+          }
+        }
+      }
       rmSync(statePath, { force: true })
       rmSync(skillBlobsDir, { recursive: true, force: true })
       cacheMemo = undefined
@@ -1195,7 +1209,10 @@ export function createEnterpriseController(options: EnterpriseOptions) {
           enabled: true,
         },
       },
-      ...source.kind === 'server' && { serverUrl: source.enrollment.server },
+      ...source.kind === 'server' && {
+        serverUrl: source.enrollment.server,
+        organizationId: source.enrollment.organization.id,
+      },
       chinese: options.chinese,
     })
   }
@@ -2995,6 +3012,13 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     )
   }
 
+  async function syncPersonalScheduleChunk(payload: PersonalScheduleSyncChunkRequest): Promise<PersonalScheduleSyncChunkResponse> {
+    return runAuthenticatedSessionCall(
+      zh('登录企业账号后才能同步个人定时任务', 'Sign in to your organisation to sync personal schedules'),
+      current => current.syncPersonalScheduleChunk(payload),
+    )
+  }
+
   async function listComputerNodes(): Promise<{ nodes: ComputerNodeRecord[] }> {
     return runAuthenticatedSessionCall(
       zh('登录企业账号后才能查看可用电脑节点', 'Sign in to your organisation to view computer nodes'),
@@ -3002,10 +3026,17 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     )
   }
 
-  async function listSchedules(): Promise<{ schedules: unknown[]; ownedServiceJobs: unknown[] }> {
+  async function listSchedules(options?: { cursor?: string; limit?: number; sourceDeviceId?: string }): Promise<{
+    schedules: unknown[]
+    ownedServiceJobs: unknown[]
+    hasMore?: boolean
+    nextCursor?: string | null
+    totalCount?: number
+    sourceDevices?: unknown[]
+  }> {
     return runAuthenticatedSessionCall(
       zh('登录企业账号后才能查看个人定时任务', 'Sign in to your organisation to view personal schedules'),
-      current => current.listSchedules(),
+      current => current.listSchedules(options),
     )
   }
 
@@ -3065,10 +3096,13 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     )
   }
 
-  async function getRunDetail(runId: string): Promise<unknown> {
+  async function getRunDetail(
+    runId: string,
+    options?: { eventOrder?: 'asc' | 'desc'; eventCursor?: string; eventLimit?: number; channel?: string },
+  ): Promise<unknown> {
     return runAuthenticatedSessionCall(
       zh('登录企业账号后才能查看任务详情', 'Sign in to your organisation to view run details'),
-      current => current.getRunDetail(runId),
+      current => current.getRunDetail(runId, options),
     )
   }
 
@@ -3291,7 +3325,7 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     noteUserActivity, setScreenLocked, setSuspended,
     overlaySettings, status, diagnostics, signOut, previewJoinOrganisation, joinOrganisation, companySkills, setCompanySkill, companyMcps, setCompanyMcp, companyPlugins, installCompanyPlugin, removeCompanyPlugin, installAllPendingPlugins, companyQuotas,
     companyAccount, revokeOwnDevice, changeOwnPassword, companySkillSubmissions, submitCompanySkill, withdrawCompanySkillSubmission,
-    getPreferences, updatePreferences, listSessionCatalog, syncSessionCatalog, syncPersonalSchedules,
+    getPreferences, updatePreferences, listSessionCatalog, syncSessionCatalog, syncPersonalSchedules, syncPersonalScheduleChunk,
     listComputerNodes, listSchedules, updateComputerNode, getWorkspace,
     getPersonalIm, createPersonalImBindCode, startPersonalWeixinQr, pollPersonalWeixinQr, unbindPersonalImAccount,
     listRuns, getRunDetail, createRun, cancelRun, emergencyStopDeviceRuns,

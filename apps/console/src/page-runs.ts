@@ -14,6 +14,7 @@ import type {
   TaskRunArtifactRecord,
   TaskRunDetailResponse,
   TaskRunEventRecord,
+  TaskRunEventsMeta,
   TaskRunRecord,
 } from './types.ts'
 
@@ -52,33 +53,229 @@ function finalReasonLabel(reason: string | null): string {
     case 'handed_off_to_virtual_desktop': return t('已转交虚拟桌面继续执行')
     case 'workspace_escalation_failed': return t('升级至虚拟桌面失败')
     case 'workspace_wake_failed': return t('云端工作区唤醒失败')
+    case 'host_session_corrupt': return t('历史会话日志损坏')
+    case 'host_session_not_found': return t('历史会话不存在')
     default: return reason
   }
 }
 
+const CONSOLE_TIMELINE_NOISE_TYPES = new Set([
+  'step/start',
+  'step/end',
+  'turn/start',
+  'user/message',
+  'system/message',
+  'developer/message',
+  'request/header',
+  'request/context',
+  'session/end-seed',
+  'session.created',
+  'session/title',
+  'session/title-llm-request',
+  'session-log-deepseek/delivery-accepted',
+  'assistant/attempt',
+  'agent/inbox/spliced',
+  'agent-preset/selected',
+  'model/selection',
+  'permission/preset',
+  'sandbox/mode',
+  'approval/policy',
+  'working-directory/change',
+  'workspace-root/change',
+  'environment/change',
+  'subagent/catalog',
+  'subagent/descriptor',
+  'subagent/model-selection-policy',
+  'image/offload',
+  'compaction/start',
+  'compaction/end',
+  'compaction/prune',
+  'hook/invoked',
+  'action-cards/decision',
+  'feedback/message-delete',
+  'feedback/message-put',
+  'feedback/record',
+])
+
+function asObj(val: unknown): Record<string, unknown> | undefined {
+  if (val === null || val === undefined || typeof val !== 'object' || Array.isArray(val)) return undefined
+  return val as Record<string, unknown>
+}
+
+function compactText(text: string, maxChars = 160): string {
+  const first = text.replace(/\r\n/gu, '\n').trim().split('\n').map((l) => l.trim()).find((l) => l !== '') ?? ''
+  if (first.length <= maxChars) return first
+  return `${first.slice(0, maxChars - 1)}…`
+}
+
+function extractBlocksText(content: unknown): string {
+  if (typeof content === 'string') return content.trim()
+  if (!Array.isArray(content)) return ''
+  const parts: string[] = []
+  for (const item of content) {
+    const rec = asObj(item)
+    if (rec?.['type'] === 'text' && typeof rec['text'] === 'string' && rec['text'].trim() !== '') {
+      parts.push(rec['text'])
+    }
+  }
+  return parts.join('\n').trim()
+}
+
 function eventFriendlyTitle(eventType: string): string {
-  const key = eventType.toLowerCase()
+  const key = eventType.trim().toLowerCase()
+  switch (key) {
+    case 'tool/call':
+    case 'tool_call':
+    case 'tool/ptc-dispatch-start':
+      return t('工具调用')
+    case 'tool/result':
+    case 'tool_result':
+    case 'tool/ptc-dispatch':
+      return t('工具返回结果')
+    case 'assistant/message':
+      return t('助手回复')
+    case 'job/registered':
+      return t('后台任务启动')
+    case 'job/settled':
+      return t('后台任务结束')
+    case 'deliverables/presented':
+      return t('产出交付物')
+    case 'schedule/change':
+      return t('定时任务变更')
+    case 'todo/write':
+      return t('更新执行清单')
+    case 'compaction/summary':
+      return t('上下文压缩')
+    case 'llm/retry':
+    case 'llm/retry-started':
+      return t('模型请求重试')
+    case 'step/start':
+      return t('步骤开始')
+    case 'step/end':
+      return t('步骤结束')
+    case 'turn/start':
+      return t('回合开始')
+    case 'turn/end':
+      return t('回合结束')
+    case 'session.created':
+      return t('创建会话')
+    case 'command/run':
+    case 'command/done':
+      return t('快捷命令')
+    default:
+      break
+  }
   if (key.includes('denied') || key.includes('blocked')) return t('策略拦截')
   if (key.includes('approval') || key.includes('takeover')) return t('审批与接管')
   if (key.includes('deliverable') || key.includes('artifact') || key.includes('present')) return t('产出交付物')
   if (key.includes('tool')) return t('工具调用')
   if (key.includes('error') || key.includes('fail')) return t('执行异常')
   if (key.includes('complete') || key.includes('finish')) return t('任务结束')
-  if (key.includes('start') || key.includes('lease')) return t('任务启动')
+  if (key.includes('lease') || key === 'started' || key === 'run.started') return t('任务启动')
   return eventType
 }
 
-function summarizeEventPayload(payload: unknown): string {
-  if (payload === null || payload === undefined || typeof payload !== 'object' || Array.isArray(payload)) {
-    return ''
+function summarizeEventPayload(eventType: string, payload: unknown): string {
+  const rec = asObj(payload)
+  if (rec === undefined) return ''
+  if (rec['_truncated'] === true && typeof rec['preview'] === 'string' && rec['preview'].trim() !== '') {
+    return compactText(rec['preview'], 120)
   }
-  const rec = payload as Record<string, unknown>
+  const key = eventType.trim().toLowerCase()
+
+  if (key === 'tool/call' || key === 'tool_call' || key === 'tool/ptc-dispatch-start') {
+    const toolName = typeof rec['name'] === 'string'
+      ? rec['name']
+      : typeof rec['toolName'] === 'string'
+        ? rec['toolName']
+        : typeof rec['tool'] === 'string'
+          ? rec['tool']
+          : ''
+    let argHint = ''
+    const rawArgs = rec['arguments']
+    let argsObj = asObj(rawArgs)
+    if (argsObj === undefined && typeof rawArgs === 'string' && rawArgs.trim() !== '') {
+      try {
+        argsObj = asObj(JSON.parse(rawArgs))
+      } catch (_badToolArgs) {
+        // Non-JSON tool arguments fall back to raw string snippet.
+        argHint = compactText(rawArgs, 120)
+      }
+    }
+    if (argsObj !== undefined) {
+      for (const k of ['query', 'url', 'command', 'cmd', 'path', 'file_path', 'filePath', 'description', 'name', 'prompt', 'action']) {
+        const v = argsObj[k]
+        if (typeof v === 'string' && v.trim() !== '') {
+          argHint = compactText(v, 120)
+          break
+        }
+      }
+    }
+    return [toolName !== '' ? `${t('工具')}: ${toolName}` : '', argHint].filter(Boolean).join(' · ')
+  }
+
+  if (key === 'tool/result' || key === 'tool_result' || key === 'tool/ptc-dispatch') {
+    const msg = asObj(rec['message'])
+    const errObj = asObj(rec['error'])
+    const errReason = typeof errObj?.['reason'] === 'string' && errObj['reason'].trim() !== ''
+      ? compactText(errObj['reason'])
+      : typeof errObj?.['message'] === 'string' && errObj['message'].trim() !== ''
+        ? compactText(errObj['message'])
+        : ''
+    const contentText = extractBlocksText(msg?.['content'] ?? rec['content'])
+    const snippet = contentText !== '' ? compactText(contentText) : ''
+    return [errReason, snippet].filter(Boolean).join(' · ')
+  }
+
+  if (key === 'assistant/message') {
+    const msg = asObj(rec['message'])
+    const text = extractBlocksText(msg?.['content'])
+    return text !== '' ? compactText(text) : ''
+  }
+
+  if (key === 'deliverables/presented') {
+    const files = Array.isArray(rec['files']) ? rec['files'] : []
+    const paths = files
+      .map((f) => {
+        const fObj = asObj(f)
+        return typeof fObj?.['path'] === 'string' ? fObj['path'].trim() : ''
+      })
+      .filter(Boolean)
+    if (paths.length > 0) return `${t('文件')}: ${compactText(paths.join('、'))}`
+  }
+
+  if (key === 'job/registered' || key === 'job/settled') {
+    const label = typeof rec['label'] === 'string' ? compactText(rec['label'], 100) : ''
+    const status = typeof rec['status'] === 'string' ? rec['status'] : ''
+    const detail = typeof rec['detail'] === 'string' ? compactText(rec['detail'], 100) : ''
+    return [label, status, detail].filter(Boolean).join(' · ')
+  }
+
+  if (key === 'turn/end') {
+    const reasonObj = asObj(rec['reason'])
+    const kind = typeof reasonObj?.['kind'] === 'string' ? reasonObj['kind'] : ''
+    const errObj = asObj(reasonObj?.['error'])
+    const errMsg = typeof errObj?.['message'] === 'string' ? compactText(errObj['message']) : ''
+    return [kind, errMsg].filter(Boolean).join(' · ')
+  }
+
+  if (key === 'todo/write') {
+    const todos = Array.isArray(rec['todos']) ? rec['todos'] : []
+    if (todos.length > 0) {
+      const done = todos.filter((item) => {
+        const st = asObj(item)?.['status']
+        return st === 'completed' || st === 'done'
+      }).length
+      return tf('已完成 {done}/{total} 项', { done, total: todos.length })
+    }
+  }
+
   const parts: string[] = []
   const pick = (keys: readonly string[], prefix?: string): void => {
     for (const k of keys) {
       const val = rec[k]
       if (typeof val === 'string' && val.trim() !== '') {
-        const text = val.trim().length > 160 ? val.trim().slice(0, 157) + '…' : val.trim()
+        const text = compactText(val)
         parts.push(prefix ? `${prefix}: ${text}` : text)
         return
       }
@@ -87,8 +284,80 @@ function summarizeEventPayload(payload: unknown): string {
   pick(['toolName', 'tool', 'name'], t('工具'))
   pick(['rule', 'ruleId', 'policy'], t('规则'))
   pick(['relPath', 'path', 'file'], t('文件'))
-  pick(['reason', 'message', 'error', 'summary'])
+  pick(['reason', 'message', 'error', 'summary', 'outcome'])
   return parts.join(' · ')
+}
+
+function filterConsoleTimelineEvents(
+  events: readonly TaskRunEventRecord[],
+  resolvePayload?: (e: TaskRunEventRecord) => { payload: unknown; truncated: boolean },
+): {
+  visible: TaskRunEventRecord[]
+  hiddenCount: number
+} {
+  const resolveOne = resolvePayload ?? ((e: TaskRunEventRecord) => ({ payload: e.payload, truncated: e.payloadTruncated === true }))
+  const toolCallIds = new Set<string>()
+  for (const e of events) {
+    if (e.event_type === 'tool/call' || e.event_type === 'tool_call') {
+      const cid = asObj(resolveOne(e).payload)?.['callId']
+      if (typeof cid === 'string' && cid !== '') toolCallIds.add(cid)
+    }
+  }
+  const visible: TaskRunEventRecord[] = []
+  let hiddenCount = 0
+  for (const e of events) {
+    const type = e.event_type
+    const resolved = resolveOne(e)
+    const rec = asObj(resolved.payload)
+    const isTruncated = resolved.truncated || rec?.['_truncated'] === true
+    if (CONSOLE_TIMELINE_NOISE_TYPES.has(type)) {
+      hiddenCount += 1
+      continue
+    }
+    if (type === 'turn/end') {
+      if (!isTruncated) {
+        const kind = asObj(rec?.['reason'])?.['kind']
+        if (kind === undefined || kind === 'completed') {
+          hiddenCount += 1
+          continue
+        }
+      }
+    }
+    if (type === 'assistant/message') {
+      if (!isTruncated) {
+        const text = extractBlocksText(asObj(rec?.['message'])?.['content'])
+        if (text === '') {
+          hiddenCount += 1
+          continue
+        }
+      }
+    }
+    if (type === 'job/registered' || type === 'job/settled') {
+      if (!isTruncated) {
+        const tc = asObj(rec?.['toolCall'])
+        const callId = typeof tc?.['callId'] === 'string' ? tc['callId'] : ''
+        const rootCallId = typeof tc?.['rootCallId'] === 'string' ? tc['rootCallId'] : ''
+        if ((callId !== '' && toolCallIds.has(callId)) || (rootCallId !== '' && toolCallIds.has(rootCallId))) {
+          hiddenCount += 1
+          continue
+        }
+      }
+    }
+    visible.push(e)
+  }
+  if (visible.length === 0 && events.length > 0) {
+    return { visible: [...events], hiddenCount: 0 }
+  }
+  return { visible, hiddenCount }
+}
+
+function encodeRunEventCursorClient(ev: TaskRunEventRecord): string {
+  const bytes = new TextEncoder().encode(JSON.stringify({ t: Number(ev.occurred_at), s: Number(ev.seq), i: ev.id }))
+  let bin = ''
+  for (let i = 0; i < bytes.length; i += 1) {
+    bin += String.fromCharCode(bytes[i] ?? 0)
+  }
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/u, '')
 }
 
 function isEditableElementFocused(): boolean {
@@ -141,19 +410,46 @@ export async function renderList(ctx: ConsoleContext): Promise<void> {
   const runnerFilter = ctx.query.get('runnerId') ?? ''
   const onlyDenied = ctx.query.get('denied') === '1'
 
-  const params = new URLSearchParams()
-  if (statusFilter) params.set('status', statusFilter)
-  if (jobFilter) params.set('jobId', jobFilter)
-  if (runnerFilter) params.set('runnerId', runnerFilter)
-  if (onlyDenied) params.set('deniedOnly', '1')
-  params.set('limit', '100')
+  const buildRunParams = (cursor: string | null): URLSearchParams => {
+    const p = new URLSearchParams()
+    if (statusFilter) p.set('status', statusFilter)
+    if (jobFilter) p.set('jobId', jobFilter)
+    if (runnerFilter) p.set('runnerId', runnerFilter)
+    if (onlyDenied) p.set('deniedOnly', '1')
+    p.set('limit', '100')
+    p.set('paginated', '1')
+    if (cursor !== null && cursor !== '') p.set('cursor', cursor)
+    return p
+  }
 
-  const [initialRuns, jobs, runnerResp] = await Promise.all([
-    api<TaskRunRecord[]>('GET', `/admin/api/runs?${params.toString()}`, undefined, reqOpts),
+  interface RunsPageResponse {
+    runs: TaskRunRecord[]
+    hasMore?: boolean
+    nextCursor?: string | null
+  }
+
+  const [initialRunsResp, jobs, runnerResp] = await Promise.all([
+    api<RunsPageResponse | TaskRunRecord[]>('GET', `/admin/api/runs?${buildRunParams(null).toString()}`, undefined, reqOpts),
     api<ScheduledJobRecord[]>('GET', '/admin/api/schedules', undefined, reqOpts).catch(() => [] as ScheduledJobRecord[]),
     api<{ runners: RunnerRecord[] }>('GET', '/admin/api/runners', undefined, reqOpts).catch(() => ({ runners: [] as RunnerRecord[] })),
   ])
   if (ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) return
+
+  const unpackRunsResp = (res: RunsPageResponse | TaskRunRecord[]): { runs: TaskRunRecord[]; hasMore: boolean; nextCursor: string | null } => {
+    if (Array.isArray(res)) return { runs: res, hasMore: false, nextCursor: null }
+    return {
+      runs: Array.isArray(res.runs) ? res.runs : [],
+      hasMore: res.hasMore === true,
+      nextCursor: typeof res.nextCursor === 'string' && res.nextCursor !== '' ? res.nextCursor : null,
+    }
+  }
+  const initialPage = unpackRunsResp(initialRunsResp)
+  const initialRuns = initialPage.runs
+  const cursorStack: Array<string | null> = [null]
+  let pageIndex = 0
+  let currentHasMore = initialPage.hasMore
+  let currentNextCursor = initialPage.nextCursor
+  let pageLoading = false
 
   const updateFilter = (key: string, value: string): void => {
     const next = new URLSearchParams(ctx.query)
@@ -209,6 +505,7 @@ export async function renderList(ctx: ConsoleContext): Promise<void> {
     }))
 
   const tableHost = h('div')
+  const pagerHost = h('div', { class: 'title-line' })
   const autoRefreshBadge = badge(t('自动刷新中'), 'accent')
 
   const drawRunsTable = (runs: TaskRunRecord[]): boolean => {
@@ -284,14 +581,70 @@ export async function renderList(ctx: ConsoleContext): Promise<void> {
     return hasActive
   }
 
+  const loadRunsPage = async (targetIndex: number): Promise<void> => {
+    if (pageLoading || targetIndex < 0 || targetIndex >= cursorStack.length) return
+    pageLoading = true
+    drawPager()
+    try {
+      const targetCursor = cursorStack[targetIndex] ?? null
+      const res = await api<RunsPageResponse | TaskRunRecord[]>('GET', `/admin/api/runs?${buildRunParams(targetCursor).toString()}`, undefined, reqOpts)
+      if (ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) return
+      const page = unpackRunsResp(res)
+      pageIndex = targetIndex
+      currentHasMore = page.hasMore
+      currentNextCursor = page.nextCursor
+      drawRunsTable(page.runs)
+    } catch (error) {
+      toast(errorMessage(error), 'bad')
+    } finally {
+      pageLoading = false
+      drawPager()
+    }
+  }
+
+  const drawPager = (): void => {
+    const showPager = pageIndex > 0 || currentHasMore
+    pagerHost.classList.toggle('hidden', !showPager)
+    if (!showPager) {
+      pagerHost.replaceChildren()
+      return
+    }
+    pagerHost.replaceChildren(
+      button(t('上一页'), {
+        kind: 'small',
+        disabled: pageLoading || pageIndex <= 0,
+        onclick: () => { void loadRunsPage(pageIndex - 1) },
+      }),
+      h('span', { class: 'cell-sub num' }, tf('第 {page} 页', { page: pageIndex + 1 })),
+      button(t('下一页'), {
+        kind: 'small',
+        disabled: pageLoading || !currentHasMore || currentNextCursor === null,
+        onclick: () => {
+          if (currentNextCursor === null) return
+          cursorStack.splice(pageIndex + 1, cursorStack.length - (pageIndex + 1), currentNextCursor)
+          void loadRunsPage(pageIndex + 1)
+        },
+      }),
+    )
+  }
+
   const initialHasActive = drawRunsTable(initialRuns)
-  if (initialHasActive) {
+  drawPager()
+  if (initialHasActive || currentHasMore) {
     startIncrementalPoll(ctx, 4_000, async () => {
-      const latestRuns = await api<TaskRunRecord[]>('GET', `/admin/api/runs?${params.toString()}`, undefined, reqOpts)
+      const activeCursor = cursorStack[pageIndex] ?? null
+      const latestResp = await api<RunsPageResponse | TaskRunRecord[]>('GET', `/admin/api/runs?${buildRunParams(activeCursor).toString()}`, undefined, reqOpts)
       if (ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) return false
-      if (pendingActions > 0) return true
-      return drawRunsTable(latestRuns)
-    }, () => pendingActions > 0)
+      if (pendingActions > 0 || pageLoading || (cursorStack[pageIndex] ?? null) !== activeCursor) return true
+      const page = unpackRunsResp(latestResp)
+      currentHasMore = page.hasMore
+      currentNextCursor = page.nextCursor
+      drawPager()
+      const pageHasActive = drawRunsTable(page.runs)
+      const keepPolling = pageHasActive || pageIndex > 0
+      autoRefreshBadge.classList.toggle('hidden', !keepPolling)
+      return keepPolling
+    }, () => pendingActions > 0 || pageLoading)
   }
 
   ctx.render([{ label: t('任务与审批') }], [
@@ -302,7 +655,7 @@ export async function renderList(ctx: ConsoleContext): Promise<void> {
     }),
     automationNavTabs('runs', ctx.counts),
     !canCancel ? readOnlyBanner(t('当前角色仅可只读查看运行记录、事件与输出文件')) : null,
-    panel({ title: t('执行历史'), body: [toolbar, tableHost], flush: true }),
+    panel({ title: t('执行历史'), body: [toolbar, tableHost], foot: pagerHost, flush: true }),
   ].filter(Boolean))
 }
 
@@ -317,12 +670,18 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
   let currentArtifacts = initialDetail.artifacts
   let currentApprovals: ConsoleApprovalRecord[] = Array.isArray(initialDetail.approvals) ? initialDetail.approvals : []
   let currentEvents: TaskRunEventRecord[] = initialDetail.events
+  let currentEventsMeta: TaskRunEventsMeta | null = initialDetail.eventsMeta ?? null
   const isPrivateMemberRun = currentRun.contentPrivate === true
   let channelFilter = 'all'
+  let eventOrder: 'asc' | 'desc' = initialDetail.eventsMeta?.order ?? 'asc'
   let eventViewMode: 'timeline' | 'table' = 'timeline'
   let loadSeq = 0
   let pendingActions = 0
-  const openEventSeqs = new Set<number>()
+  let extraPagesLoaded = false
+  let loadingMoreEvents = false
+  const openEventIds = new Set<string>()
+  const loadedFullPayloads = new Map<string, unknown>()
+  const loadingFullPayloadIds = new Set<string>()
 
   const headStatusHost = h('span')
   const autoRefreshBadge = badge(t('自动刷新中'), 'accent')
@@ -333,6 +692,7 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
   const approvalsPanelHost = h('div')
   const artifactsHost = h('div')
   const eventsHost = h('div')
+  const eventsFootHost = h('div', { class: 'title-line' })
   const filterHost = h('div', { class: 'title-line' })
 
   const downloadArtifact = async (art: TaskRunArtifactRecord, btn: HTMLButtonElement): Promise<void> => {
@@ -371,41 +731,162 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
     }
   }
 
+  const loadFullEventPayload = async (eventId: string, btn: HTMLButtonElement): Promise<void> => {
+    if (loadingFullPayloadIds.has(eventId)) return
+    loadingFullPayloadIds.add(eventId)
+    await busy(btn, async () => {
+      try {
+        const res = await api<{ event?: TaskRunEventRecord; payload?: unknown }>(
+          'GET',
+          `/admin/api/runs/${encodeURIComponent(runId)}/events/${encodeURIComponent(eventId)}`,
+          undefined,
+          reqOpts,
+        )
+        if (ctx.signal?.aborted) return
+        const fullPayload = res.event !== undefined ? res.event.payload : res.payload
+        loadedFullPayloads.set(eventId, fullPayload ?? {})
+        openEventIds.add(eventId)
+        drawEvents()
+      } catch (error) {
+        toast(errorMessage(error), 'bad')
+      } finally {
+        loadingFullPayloadIds.delete(eventId)
+      }
+    })
+  }
+
+  const loadMoreEvents = async (): Promise<void> => {
+    if (loadingMoreEvents || !currentEventsMeta?.hasMore || !currentEventsMeta.nextCursor) return
+    loadingMoreEvents = true
+    drawEventsFoot()
+    const mySeq = ++loadSeq
+    const params = new URLSearchParams()
+    params.set('order', eventOrder)
+    params.set('cursor', currentEventsMeta.nextCursor)
+    params.set('limit', '200')
+    if (channelFilter !== 'all') params.set('channel', channelFilter)
+    try {
+      const res = await api<{ events: TaskRunEventRecord[]; eventsMeta?: TaskRunEventsMeta }>(
+        'GET',
+        `/admin/api/runs/${encodeURIComponent(runId)}/events?${params.toString()}`,
+        undefined,
+        reqOpts,
+      )
+      if (mySeq !== loadSeq || ctx.signal?.aborted) return
+      const existingIds = new Set(currentEvents.map((ev) => ev.id))
+      const appended = (Array.isArray(res.events) ? res.events : []).filter((ev) => !existingIds.has(ev.id))
+      currentEvents = [...currentEvents, ...appended]
+      if (res.eventsMeta !== undefined) {
+        currentEventsMeta = res.eventsMeta
+      } else {
+        currentEventsMeta = {
+          order: eventOrder,
+          returnedCount: appended.length,
+          totalCount: currentEvents.length,
+          hasMore: false,
+          nextCursor: null,
+          truncatedByBytes: false,
+        }
+      }
+      extraPagesLoaded = true
+      drawEvents()
+    } catch (error) {
+      if (mySeq === loadSeq && !ctx.signal?.aborted) toast(errorMessage(error), 'bad')
+    } finally {
+      loadingMoreEvents = false
+      drawEventsFoot()
+    }
+  }
+
+  const drawEventsFoot = (): void => {
+    if (isPrivateMemberRun || (currentEvents.length === 0 && !currentEventsMeta?.hasMore)) {
+      eventsFootHost.classList.add('hidden')
+      eventsFootHost.replaceChildren()
+      return
+    }
+    const total = currentEventsMeta?.totalCount ?? currentEvents.length
+    const hasMore = currentEventsMeta?.hasMore === true && currentEventsMeta.nextCursor !== null
+    const showFoot = hasMore || total > currentEvents.length || currentEventsMeta?.truncatedByBytes === true
+    eventsFootHost.classList.toggle('hidden', !showFoot)
+    if (!showFoot) {
+      eventsFootHost.replaceChildren()
+      return
+    }
+    const statusText = total > 0
+      ? tf('已展示 {shown} / {total} 条事件', { shown: currentEvents.length, total })
+      : tf('已展示 {shown} 条事件', { shown: currentEvents.length })
+    const footNodes: Node[] = [h('span', { class: 'cell-sub num' }, statusText)]
+    if (currentEventsMeta?.truncatedByBytes === true) {
+      footNodes.push(badge(t('当前响应受体积上限裁剪，可继续分页加载'), 'warn'))
+    }
+    if (hasMore) {
+      footNodes.push(button(t('加载更多事件'), {
+        kind: 'small',
+        disabled: loadingMoreEvents,
+        onclick: () => { void loadMoreEvents() },
+      }))
+    }
+    eventsFootHost.replaceChildren(...footNodes)
+  }
+
+  const resolveEventPayload = (e: TaskRunEventRecord): { payload: unknown; truncated: boolean } => {
+    if (loadedFullPayloads.has(e.id)) {
+      return { payload: loadedFullPayloads.get(e.id), truncated: false }
+    }
+    return { payload: e.payload, truncated: e.payloadTruncated === true }
+  }
+
   const drawEvents = (): void => {
+    drawEventsFoot()
     if (eventViewMode === 'timeline') {
       if (currentEvents.length === 0) {
         eventsHost.replaceChildren(empty({ iconName: 'history', title: t('暂无事件记录') }))
         return
       }
-      eventsHost.replaceChildren(h('div', { class: 'run-timeline' }, currentEvents.map((e) => {
-        const sev = eventSeverityMeta(e.severity)
-        const summaryText = summarizeEventPayload(e.payload)
-        const rawJson = JSON.stringify(e.payload ?? {}, null, 2)
-        const detailsEl = rawJson !== '{}'
-          ? h('details', {
-            class: 'approval-raw',
-            ...(openEventSeqs.has(e.seq) ? { open: '' } : {}),
-            ontoggle: (ev: Event) => {
-              const target = ev.currentTarget as HTMLDetailsElement
-              if (target.open) openEventSeqs.add(e.seq)
-              else openEventSeqs.delete(e.seq)
+      const { visible, hiddenCount } = filterConsoleTimelineEvents(currentEvents, resolveEventPayload)
+      eventsHost.replaceChildren(h('div', { class: 'run-timeline' }, [
+        ...visible.map((e) => {
+          const sev = eventSeverityMeta(e.severity)
+          const resolved = resolveEventPayload(e)
+          const summaryText = summarizeEventPayload(e.event_type, resolved.payload)
+          const rawJson = JSON.stringify(resolved.payload ?? {}, null, 2)
+          const loadFullBtn = resolved.truncated
+            ? button(t('加载完整载荷'), {
+              kind: 'small',
+              onclick: (ev) => { void loadFullEventPayload(e.id, ev.currentTarget as HTMLButtonElement) },
+            })
+            : null
+          const detailsEl = rawJson !== '{}' || resolved.truncated
+            ? h('details', {
+              class: 'approval-raw',
+              ...(openEventIds.has(e.id) ? { open: '' } : {}),
+              ontoggle: (ev: Event) => {
+                const target = ev.currentTarget as HTMLDetailsElement
+                if (target.open) openEventIds.add(e.id)
+                else openEventIds.delete(e.id)
+              },
             },
-          },
-          h('summary', {}, t('原始载荷')),
-          h('pre', { class: 'code run-event-payload' }, rawJson))
-          : null
-        const friendly = eventFriendlyTitle(e.event_type)
-        return h('div', { class: 'run-timeline-item' },
-          h('div', { class: 'run-timeline-head' },
-            h('div', { class: 'title-line' },
-              badge(eventChannelLabel(e.channel), e.channel === 'ops' ? 'warn' : 'plain'),
-              badge(sev.label, sev.tone),
-              h('span', { class: 'cell-title' }, friendly),
-              friendly !== e.event_type ? h('span', { class: 'cell-sub mono' }, e.event_type) : null),
-            h('div', { class: 'cell-sub num' }, `#${String(e.seq)} · ${timestamp(e.occurred_at)}`)),
-          summaryText !== '' ? h('div', { class: 'run-timeline-summary' }, summaryText) : null,
-          detailsEl)
-      })))
+            h('summary', {}, t('原始载荷')),
+            loadFullBtn ? h('div', { class: 'row-actions' }, loadFullBtn) : null,
+            h('pre', { class: 'code run-event-payload' }, rawJson))
+            : null
+          const friendly = eventFriendlyTitle(e.event_type)
+          return h('div', { class: 'run-timeline-item' },
+            h('div', { class: 'run-timeline-head' },
+              h('div', { class: 'title-line' },
+                badge(eventChannelLabel(e.channel), e.channel === 'ops' ? 'warn' : 'plain'),
+                e.severity !== 'info' ? badge(sev.label, sev.tone) : null,
+                resolved.truncated ? badge(t('载荷已截断'), 'warn') : null,
+                h('span', { class: 'cell-title' }, friendly),
+                friendly !== e.event_type ? h('span', { class: 'cell-sub mono' }, e.event_type) : null),
+              h('div', { class: 'cell-sub num' }, `#${String(e.seq)} · ${timestamp(e.occurred_at)}`)),
+            summaryText !== '' ? h('div', { class: 'run-timeline-summary' }, summaryText) : null,
+            detailsEl)
+        }),
+        hiddenCount > 0
+          ? h('div', { class: 'cell-sub' }, tf('已过滤 {n} 条内部协议事件，切换至「原始表格」可查看全部', { n: hiddenCount }))
+          : null,
+      ].filter(Boolean)))
       return
     }
     const node = table<TaskRunEventRecord>(
@@ -421,7 +902,22 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
           },
         },
         { label: t('发生时间'), className: 'num', cell: (e) => timestamp(e.occurred_at) },
-        { label: t('事件详情'), cell: (e) => h('pre', { class: 'code run-event-payload' }, JSON.stringify(e.payload ?? {}, null, 0)) },
+        {
+          label: t('事件详情'),
+          cell: (e) => {
+            const resolved = resolveEventPayload(e)
+            return h('div', {},
+              resolved.truncated
+                ? h('div', { class: 'title-line' },
+                  badge(t('载荷已截断'), 'warn'),
+                  button(t('加载完整载荷'), {
+                    kind: 'small',
+                    onclick: (ev) => { void loadFullEventPayload(e.id, ev.currentTarget as HTMLButtonElement) },
+                  }))
+                : null,
+              h('pre', { class: 'code run-event-payload' }, JSON.stringify(resolved.payload ?? {}, null, 0)))
+          },
+        },
       ],
       currentEvents,
       { emptyState: empty({ iconName: 'history', title: t('暂无事件记录') }) },
@@ -429,11 +925,40 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
     if (node instanceof Node) eventsHost.replaceChildren(node)
   }
 
-  const drawDetailSections = (detail: TaskRunDetailResponse): boolean => {
+  const drawDetailSections = (
+    detail: TaskRunDetailResponse,
+    opts?: { fromPoll?: boolean; appendedTail?: { events: TaskRunEventRecord[]; eventsMeta?: TaskRunEventsMeta } },
+  ): boolean => {
     currentRun = detail.run
     currentArtifacts = detail.artifacts
     currentApprovals = Array.isArray(detail.approvals) ? detail.approvals : []
-    currentEvents = detail.events
+    if (opts?.fromPoll === true && extraPagesLoaded) {
+      const existingById = new Map(currentEvents.map((ev) => [ev.id, ev]))
+      if (eventOrder === 'asc' && opts.appendedTail !== undefined) {
+        const freshTail = opts.appendedTail.events.filter((ev) => !existingById.has(ev.id))
+        if (freshTail.length > 0) {
+          currentEvents = [...currentEvents, ...freshTail]
+        }
+        if (opts.appendedTail.eventsMeta !== undefined) {
+          currentEventsMeta = opts.appendedTail.eventsMeta
+        } else if (detail.eventsMeta !== undefined && currentEventsMeta !== null) {
+          currentEventsMeta = { ...currentEventsMeta, totalCount: detail.eventsMeta.totalCount }
+        }
+      } else {
+        const freshItems = detail.events.filter((ev) => !existingById.has(ev.id))
+        if (freshItems.length > 0) {
+          currentEvents = eventOrder === 'desc'
+            ? [...freshItems, ...currentEvents]
+            : [...currentEvents, ...freshItems]
+        }
+        if (detail.eventsMeta !== undefined && currentEventsMeta !== null) {
+          currentEventsMeta = { ...currentEventsMeta, totalCount: detail.eventsMeta.totalCount }
+        }
+      }
+    } else {
+      currentEvents = detail.events
+      currentEventsMeta = detail.eventsMeta ?? null
+    }
     const run = currentRun
     const isActive = ACTIVE_STATUSES.has(run.status)
 
@@ -482,7 +1007,13 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
         h('dt', {}, t('退出码 / 信号')), h('dd', { class: 'mono' }, `${run.exit_code ?? '—'} / ${run.exit_signal ?? '—'}`),
         h('dt', {}, t('超时 / 取消')), h('dd', {}, `${run.timedOut ? t('是') : t('否')} / ${run.cancelled ? t('是') : t('否')}`),
         h('dt', {}, t('结束原因')), h('dd', {}, finalReasonLabel(run.final_reason)),
-        h('dt', {}, t('错误摘要')), h('dd', {}, isPrivateMemberRun ? t('按隐私策略隐藏') : (run.error_summary ?? '—'))),
+        h('dt', {}, t('错误摘要')), h('dd', {}, isPrivateMemberRun ? t('按隐私策略隐藏') : (run.error_summary ?? '—')),
+        ...(!isPrivateMemberRun && typeof run.prompt === 'string' && run.prompt.trim() !== ''
+          ? [h('dt', {}, t('任务指令')), h('dd', { class: 'run-summary-pre' }, run.prompt)]
+          : []),
+        ...(!isPrivateMemberRun && typeof run.final_reply_text === 'string' && run.final_reply_text.trim() !== ''
+          ? [h('dt', {}, t('执行结果')), h('dd', { class: 'run-summary-pre' }, run.final_reply_text)]
+          : [])),
     }))
 
     if (currentApprovals.length > 0) {
@@ -541,9 +1072,17 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
     return isActive
   }
 
-  const loadChannelEvents = async (channel: string): Promise<void> => {
+  const buildDetailQuery = (channel: string, order: 'asc' | 'desc'): string => {
+    const p = new URLSearchParams()
+    if (channel !== 'all') p.set('channel', channel)
+    p.set('eventOrder', order)
+    return `?${p.toString()}`
+  }
+
+  const loadFilteredEvents = async (channel: string, order: 'asc' | 'desc'): Promise<void> => {
     const mySeq = ++loadSeq
-    const query = channel === 'all' ? '' : `?channel=${encodeURIComponent(channel)}`
+    extraPagesLoaded = false
+    const query = buildDetailQuery(channel, order)
     try {
       const next = await api<TaskRunDetailResponse>('GET', `/admin/api/runs/${encodeURIComponent(runId)}${query}`, undefined, reqOpts)
       if (mySeq !== loadSeq || ctx.signal?.aborted) return
@@ -554,7 +1093,7 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
     }
   }
 
-  const drawFilter = (restoreFocus?: 'channel' | 'view'): void => {
+  const drawFilter = (restoreFocus?: 'channel' | 'order' | 'view'): void => {
     const channelCtrl = segmentedControl(
       [
         { id: 'all', label: t('全部') },
@@ -568,7 +1107,23 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
         onchange: (val) => {
           channelFilter = val
           drawFilter('channel')
-          void loadChannelEvents(val)
+          void loadFilteredEvents(val, eventOrder)
+        },
+      },
+    )
+    const orderCtrl = segmentedControl(
+      [
+        { id: 'asc', label: t('最早优先') },
+        { id: 'desc', label: t('最新优先') },
+      ],
+      eventOrder,
+      {
+        small: true,
+        ariaLabel: t('事件排序'),
+        onchange: (val) => {
+          eventOrder = val === 'desc' ? 'desc' : 'asc'
+          drawFilter('order')
+          void loadFilteredEvents(channelFilter, eventOrder)
         },
       },
     )
@@ -588,9 +1143,11 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
         },
       },
     )
-    filterHost.replaceChildren(channelCtrl, viewCtrl)
+    filterHost.replaceChildren(channelCtrl, orderCtrl, viewCtrl)
     if (restoreFocus === 'channel') {
       channelCtrl.querySelector<HTMLButtonElement>('[aria-pressed="true"], [aria-checked="true"]')?.focus()
+    } else if (restoreFocus === 'order') {
+      orderCtrl.querySelector<HTMLButtonElement>('[aria-pressed="true"], [aria-checked="true"]')?.focus()
     } else if (restoreFocus === 'view') {
       viewCtrl.querySelector<HTMLButtonElement>('[aria-pressed="true"], [aria-checked="true"]')?.focus()
     }
@@ -603,12 +1160,35 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
   if (initialActive) {
     startIncrementalPoll(ctx, 4_000, async () => {
       const mySeq = ++loadSeq
-      const query = channelFilter === 'all' ? '' : `?channel=${encodeURIComponent(channelFilter)}`
-      const next = await api<TaskRunDetailResponse>('GET', `/admin/api/runs/${encodeURIComponent(runId)}${query}`, undefined, reqOpts)
+      const query = buildDetailQuery(channelFilter, eventOrder)
+      const tailCursor = extraPagesLoaded && eventOrder === 'asc' && currentEvents.length > 0
+        ? (currentEventsMeta?.hasMore === true && currentEventsMeta.nextCursor !== null
+            ? currentEventsMeta.nextCursor
+            : encodeRunEventCursorClient(currentEvents[currentEvents.length - 1] as TaskRunEventRecord))
+        : null
+      const tailPromise = tailCursor !== null && !isPrivateMemberRun
+        ? (() => {
+            const tp = new URLSearchParams()
+            tp.set('order', 'asc')
+            tp.set('cursor', tailCursor)
+            tp.set('limit', '200')
+            if (channelFilter !== 'all') tp.set('channel', channelFilter)
+            return api<{ events: TaskRunEventRecord[]; eventsMeta?: TaskRunEventsMeta }>(
+              'GET',
+              `/admin/api/runs/${encodeURIComponent(runId)}/events?${tp.toString()}`,
+              undefined,
+              reqOpts,
+            )
+          })()
+        : Promise.resolve(undefined)
+      const [next, appendedTail] = await Promise.all([
+        api<TaskRunDetailResponse>('GET', `/admin/api/runs/${encodeURIComponent(runId)}${query}`, undefined, reqOpts),
+        tailPromise,
+      ])
       if (ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) return false
-      if (mySeq !== loadSeq || pendingActions > 0) return ACTIVE_STATUSES.has(currentRun.status)
-      return drawDetailSections(next)
-    }, () => pendingActions > 0)
+      if (mySeq !== loadSeq || pendingActions > 0 || loadingMoreEvents) return ACTIVE_STATUSES.has(currentRun.status)
+      return drawDetailSections(next, { fromPoll: true, ...(appendedTail !== undefined ? { appendedTail } : {}) })
+    }, () => pendingActions > 0 || loadingMoreEvents)
   }
 
   ctx.render(
@@ -643,7 +1223,7 @@ export async function renderDetail(ctx: ConsoleContext, runId: string): Promise<
           }),
           flush: true,
         })
-        : panel({ title: t('运行事件'), actions: [filterHost], body: eventsHost, flush: true }),
+        : panel({ title: t('运行事件'), actions: [filterHost], body: eventsHost, foot: eventsFootHost, flush: true }),
     ].filter(Boolean),
   )
 }

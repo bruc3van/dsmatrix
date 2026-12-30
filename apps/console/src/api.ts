@@ -403,6 +403,7 @@ const KNOWN_ERRORS: Record<string, string> = {
   schedule_not_found: t('未找到该定时任务'),
   invalid_schedule_kind: t('不支持的调度类型'),
   invalid_schedule_expr: t('调度表达式格式无效，请检查后重试'),
+  schedule_no_future_run: t('该启用规则没有未来触发时间，请调整规则或先停用后再保存'),
   invalid_time_zone: t('时区标识无效，请填写有效的 IANA 时区名称'),
   invalid_prompt: t('任务指令须为 1–64000 个字符'),
   invalid_permission_mode: t('权限模式无效，或严格安全等级下禁止完全访问'),

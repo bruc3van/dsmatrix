@@ -438,7 +438,7 @@ function buildFeishuCard(envelope: SemanticOutboundEnvelope): Record<string, unk
       const template = envelope.status === 'succeeded' ? 'green' : envelope.status === 'failed' ? 'red' : 'grey'
       return {
         config: { wide_screen_mode: true },
-        header: { template, title: { tag: 'plain_text', content: envelope.title } },
+        ...(envelope.title !== '' ? { header: { template, title: { tag: 'plain_text', content: envelope.title } } } : {}),
         elements,
       }
     }
@@ -1410,7 +1410,7 @@ export const feishuWsDriver: ImChannelDriver = {
             for (let i = 0; i < chunks.length; i += 1) {
               lastOutcome = await sendCard(buildFeishuCard({
                 ...envelope,
-                title: i === 0 ? envelope.title : `${envelope.title} (${String(i + 1)}/${String(chunks.length)})`,
+                title: envelope.title === '' ? '' : (i === 0 ? envelope.title : `${envelope.title} (${String(i + 1)}/${String(chunks.length)})`),
                 body: chunks[i] ?? '',
                 actionUrl: i === chunks.length - 1 ? envelope.actionUrl : '',
               }))

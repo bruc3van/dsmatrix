@@ -688,9 +688,16 @@ async function startDeviceRunBridge(params: {
         : typeof (err as { httpStatus?: unknown })?.httpStatus === 'number'
           ? (err as { httpStatus: number }).httpStatus
           : 502
+      const errCode = typeof (err as { code?: unknown })?.code === 'string' && (err as { code: string }).code.trim() !== ''
+        ? (err as { code: string }).code.trim()
+        : undefined
       const message = err instanceof Error ? err.message : String(err)
-      if (!res.headersSent) sendJson(res, status, { error: message })
-      else res.end()
+      if (!res.headersSent) {
+        if (status === 413) res.setHeader('connection', 'close')
+        sendJson(res, status, { error: errCode ?? message })
+      } else {
+        res.end()
+      }
     })
   })
 
@@ -820,6 +827,10 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
   const hasPreset = run.sessionPreset !== undefined && run.sessionPreset !== null && run.sessionPreset !== ''
   const requireHost = options.requireHostSessionForContinuations === true
   const mustUseHostSession = hasSessionId && (hasPreset || requireHost)
+  let effectiveLeasedAtMono = leasedAtMono
+  let effectiveLeaseTtlMs = run.leaseTtlMs
+  let effectiveLeaseExpiresAt = run.leaseExpiresAt
+  let leaseVerifiedDuringWait = false
   let hostRunnerReady = callbacks.dispatchHostRun !== undefined && callbacks.hasHostSessionRunner?.() === true
   if (mustUseHostSession && !hostRunnerReady && callbacks.waitForHostSessionRunner !== undefined && options.signal?.aborted !== true) {
     const waitAbort = new AbortController()
@@ -841,8 +852,16 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
     try {
       ready = await callbacks.waitForHostSessionRunner(options.hostSessionReadyTimeoutMs ?? 30_000, waitAbort.signal)
     } finally {
+      const remainingAfterWait = waitLeaseMonitor.remainingMs()
+      const expiresAfterWait = waitLeaseMonitor.leaseExpiresAt
       waitLeaseMonitor.stop()
       options.signal?.removeEventListener('abort', onParentWaitAbort)
+      if (!waitLeaseLost && !waitLeaseMonitor.isLost) {
+        effectiveLeasedAtMono = performance.now()
+        effectiveLeaseTtlMs = remainingAfterWait
+        effectiveLeaseExpiresAt = expiresAfterWait
+        if (expiresAfterWait > run.leaseExpiresAt) leaseVerifiedDuringWait = true
+      }
     }
     if (waitLeaseLost) {
       return {
@@ -899,9 +918,9 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
     const timeoutTimer = setTimeout(() => triggerAbort('timeout'), Math.max(1, run.timeoutSeconds) * 1000)
     timeoutTimer.unref?.()
     const leaseMonitor = createLeaseMonitor({
-      initialLeaseExpiresAt: run.leaseExpiresAt,
-      ...(run.leaseTtlMs !== undefined ? { initialLeaseTtlMs: run.leaseTtlMs } : {}),
-      leaseAcquiredMono: leasedAtMono,
+      initialLeaseExpiresAt: effectiveLeaseExpiresAt,
+      ...(effectiveLeaseTtlMs !== undefined ? { initialLeaseTtlMs: effectiveLeaseTtlMs } : {}),
+      leaseAcquiredMono: effectiveLeasedAtMono,
       heartbeatIntervalMs,
       sendHeartbeat: (hbSignal) => callbacks.heartbeat(run.runId, run.leaseToken, { dshSessionId: run.dshSessionId }, hbSignal),
       onCancel: () => triggerAbort('cancel'),
@@ -915,12 +934,22 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
 
     let outcome: HostRunCompletePayload
     try {
-      if (leaseMonitor.remainingMs() > 0 && !leaseLost && !leaseMonitor.isLost) {
-        if (performance.now() - leasedAtMono >= Math.min(heartbeatIntervalMs / 2, (run.leaseTtlMs ?? 120_000) / 3)) {
-          await leaseMonitor.verifyNow()
+      const leaseWindowKnown = (
+        options.leasedAtMono !== undefined
+        && typeof run.leaseTtlMs === 'number'
+        && Number.isFinite(run.leaseTtlMs)
+        && run.leaseTtlMs > 0
+      ) || leaseVerifiedDuringWait
+      let verifiedBeforeDispatch = leaseWindowKnown
+      if (!leaseLost && !leaseMonitor.isLost) {
+        const shouldVerifyBeforeDispatch = !leaseWindowKnown
+          || performance.now() - effectiveLeasedAtMono >= Math.min(heartbeatIntervalMs / 2, (effectiveLeaseTtlMs ?? 120_000) / 3)
+          || leaseMonitor.remainingMs() <= Math.max(1_500, heartbeatIntervalMs)
+        if (shouldVerifyBeforeDispatch) {
+          verifiedBeforeDispatch = await leaseMonitor.verifyNow()
         }
       }
-      if (leaseLost || leaseMonitor.isLost || leaseMonitor.remainingMs() <= 0) {
+      if (leaseLost || leaseMonitor.isLost || leaseMonitor.remainingMs() <= 0 || (!leaseWindowKnown && !verifiedBeforeDispatch)) {
         leaseLost = true
         cancelled = true
         leaseLostReason = leaseMonitor.lostReason ?? 'lease_expired'
@@ -1128,9 +1157,9 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
   }
 
   const headlessLeaseMonitor: LeaseMonitorHandle = createLeaseMonitor({
-    initialLeaseExpiresAt: run.leaseExpiresAt,
-    ...(run.leaseTtlMs !== undefined ? { initialLeaseTtlMs: run.leaseTtlMs } : {}),
-    leaseAcquiredMono: leasedAtMono,
+    initialLeaseExpiresAt: effectiveLeaseExpiresAt,
+    ...(effectiveLeaseTtlMs !== undefined ? { initialLeaseTtlMs: effectiveLeaseTtlMs } : {}),
+    leaseAcquiredMono: effectiveLeasedAtMono,
     heartbeatIntervalMs,
     sendHeartbeat: (hbSignal) => callbacks.heartbeat(run.runId, run.leaseToken, {
       ...(dshSessionId !== undefined ? { dshSessionId } : {}),
@@ -1268,13 +1297,21 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
 
     writeSignedPluginPolicyFile(pluginPolicyPath, effectiveState, pluginPolicyKeyHex)
 
-    const prepElapsedMs = performance.now() - leasedAtMono
-    const shouldVerifyBeforeSpawn = prepElapsedMs >= Math.min(heartbeatIntervalMs / 2, (run.leaseTtlMs ?? 120_000) / 3)
+    const leaseWindowKnown = (
+      options.leasedAtMono !== undefined
+      && typeof run.leaseTtlMs === 'number'
+      && Number.isFinite(run.leaseTtlMs)
+      && run.leaseTtlMs > 0
+    ) || leaseVerifiedDuringWait
+    const prepElapsedMs = performance.now() - effectiveLeasedAtMono
+    const shouldVerifyBeforeSpawn = !leaseWindowKnown
+      || prepElapsedMs >= Math.min(heartbeatIntervalMs / 2, (effectiveLeaseTtlMs ?? 120_000) / 3)
       || headlessLeaseMonitor.remainingMs() <= Math.max(1_500, heartbeatIntervalMs)
+    let verifiedBeforeSpawn = leaseWindowKnown
     if (shouldVerifyBeforeSpawn && !leaseLost && !cancelled && !handedOff) {
-      await headlessLeaseMonitor.verifyNow()
+      verifiedBeforeSpawn = await headlessLeaseMonitor.verifyNow()
     }
-    if (leaseLost || headlessLeaseMonitor.isLost || headlessLeaseMonitor.remainingMs() <= 0) {
+    if (leaseLost || headlessLeaseMonitor.isLost || headlessLeaseMonitor.remainingMs() <= 0 || (!leaseWindowKnown && !verifiedBeforeSpawn)) {
       await runBridge.close()
       runBridge = undefined
       return {

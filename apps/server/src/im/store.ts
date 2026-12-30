@@ -31,8 +31,39 @@ const BIND_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
 const DAY_MS = 86_400_000
 export const PENDING_SESSION_CLAIM_PREFIX = 'pending:'
 export const PENDING_CLAIM_TTL_MS = 30_000
+export const ACTIVE_IM_RUN_STATUSES: ReadonlySet<string> = new Set([
+  'queued',
+  'leased',
+  'running',
+  'awaiting_approval',
+  'awaiting_takeover',
+])
 const INBOUND_DEDUP_PROCESSING_TTL_MS = 30_000
 const QUEUE_DISPATCH_CLAIM_TTL_MS = 30_000
+const IM_POST_ACTION_ADVANCE_GRACE_MS = 5_000
+const CORRUPT_SESSION_RESUME_RE = /resume failed for session "[^"]+":\s*(?:SessionQueryError:\s*(?:stored session "[^"]+" is corrupt|failed to project session "[^"]+")|SessionPersistenceCorruptionError|SessionFormatUnsupportedError)/u
+const MISSING_SESSION_RESUME_RE = /^session "[^"]+" not found$/u
+
+export type UnrecoverableSessionResumeFailure = 'corrupt' | 'not_found'
+
+export function classifyUnrecoverableSessionResumeError(run: {
+  readonly status: string
+  readonly final_reason?: string | null
+  readonly error_summary?: string | null
+}): UnrecoverableSessionResumeFailure | undefined {
+  if (run.status !== 'failed') return undefined
+  if (run.final_reason === 'host_session_corrupt') return 'corrupt'
+  if (run.final_reason === 'host_session_not_found') return 'not_found'
+  const summary = (run.error_summary ?? '').trim()
+  if (summary === '') return undefined
+  if (CORRUPT_SESSION_RESUME_RE.test(summary) || summary.includes('SESSION_QUERY_CORRUPT_SESSION')) {
+    return 'corrupt'
+  }
+  if (run.final_reason === 'host_session_error' && MISSING_SESSION_RESUME_RE.test(summary)) {
+    return 'not_found'
+  }
+  return undefined
+}
 
 export interface SealerLike {
   seal(plain: string): string
@@ -77,6 +108,7 @@ export interface ImChatSessionRow {
   dsh_session_id: string | null
   active_run_id: string | null
   last_run_id: string | null
+  session_version?: number
   reply_handle_json: string | null
   reply_handle_expires_at: number | null
   updated_at: number
@@ -132,6 +164,7 @@ export interface ImOutboundDeliveryRow {
   kind: SemanticOutboundEnvelope['kind']
   envelope_json: string
   reply_handle_json: string | null
+  dedup_key?: string | null
   status: OutboundDeliveryStatus
   attempts: number
   next_attempt_at: number
@@ -902,6 +935,7 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
       activeRunId?: string | null
       lastRunId?: string | null
       replyHandle?: ReplyHandle | null
+      bumpSessionVersion?: boolean
     },
     now = Date.now(),
   ): Promise<void> {
@@ -928,6 +962,9 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
       sets.push(`reply_handle_json = $${String(params.length)}`)
       params.push(patch.replyHandle?.expiresAt ?? null)
       sets.push(`reply_handle_expires_at = $${String(params.length)}`)
+    }
+    if (patch.bumpSessionVersion === true) {
+      sets.push('session_version = session_version + 1')
     }
     params.push(tenantId, sessionId)
     await db.run(
@@ -1025,6 +1062,13 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
     return removed
   }
 
+  function isQueueHeadDue(head: ImSessionQueueRow, now: number, staleClaimCutoff: number): boolean {
+    const state = head.state ?? 'queued'
+    if (state === 'queued') return Number(head.next_retry_at ?? 0) <= now
+    if (state === 'dispatching') return head.claimed_at === null || head.claimed_at === undefined || Number(head.claimed_at) <= staleClaimCutoff
+    return false
+  }
+
   async function bindClaimedSessionRun(
     sessionId: string,
     claimToken: string,
@@ -1052,6 +1096,204 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
     return updated === 1
   }
 
+  async function bindClaimedSessionRunAndAckQueue(
+    sessionId: string,
+    claimToken: string,
+    runId: string,
+    queueItemId: string,
+    patch: { deviceId?: string | null; replyHandle?: ReplyHandle },
+    now = Date.now(),
+  ): Promise<'bound' | 'taken_over' | 'stopped'> {
+    return retryTransaction(db, async (tx) => {
+      await tx.run(
+        'UPDATE im_chat_sessions SET updated_at = updated_at WHERE tenant_id = $1 AND id = $2',
+        [tenantId, sessionId],
+      )
+      const sets = ['active_run_id = $1', 'last_run_id = $1', 'updated_at = $2']
+      const params: Param[] = [runId, now]
+      if (patch.deviceId !== undefined) {
+        params.push(patch.deviceId)
+        sets.push(`device_id = $${String(params.length)}`)
+      }
+      if (patch.replyHandle !== undefined) {
+        params.push(JSON.stringify(patch.replyHandle))
+        sets.push(`reply_handle_json = $${String(params.length)}`)
+        params.push(patch.replyHandle.expiresAt ?? null)
+        sets.push(`reply_handle_expires_at = $${String(params.length)}`)
+      }
+      params.push(tenantId, sessionId, claimToken)
+      const updated = await tx.run(
+        `UPDATE im_chat_sessions SET ${sets.join(', ')} WHERE tenant_id = $${String(params.length - 2)} AND id = $${String(params.length - 1)} AND active_run_id = $${String(params.length)}`,
+        params,
+      )
+      if (updated === 1) {
+        await tx.run('DELETE FROM im_session_queue WHERE tenant_id = $1 AND id = $2', [tenantId, queueItemId])
+        return 'bound'
+      }
+      const curSession = await tx.get<{ active_run_id: string | null }>(
+        'SELECT active_run_id FROM im_chat_sessions WHERE tenant_id = $1 AND id = $2',
+        [tenantId, sessionId],
+      )
+      if (curSession?.active_run_id === runId) {
+        await tx.run('DELETE FROM im_session_queue WHERE tenant_id = $1 AND id = $2', [tenantId, queueItemId])
+        return 'bound'
+      }
+      const queueStillPresent = await tx.get<{ id: string }>(
+        'SELECT id FROM im_session_queue WHERE tenant_id = $1 AND id = $2',
+        [tenantId, queueItemId],
+      )
+      if ((curSession?.active_run_id !== null && curSession?.active_run_id !== undefined) || queueStillPresent !== undefined) {
+        return 'taken_over'
+      }
+      return 'stopped'
+    }, { isolation: 'read_committed' })
+  }
+
+  async function releaseSessionClaimAndAckQueue(
+    sessionId: string,
+    claimToken: string,
+    queueItemId: string,
+    now = Date.now(),
+    options?: { forceAck?: boolean },
+  ): Promise<boolean> {
+    return retryTransaction(db, async (tx) => {
+      await tx.run(
+        'UPDATE im_chat_sessions SET updated_at = updated_at WHERE tenant_id = $1 AND id = $2',
+        [tenantId, sessionId],
+      )
+      const updated = await tx.run(
+        'UPDATE im_chat_sessions SET active_run_id = NULL, updated_at = $1 WHERE tenant_id = $2 AND id = $3 AND active_run_id = $4',
+        [now, tenantId, sessionId, claimToken],
+      )
+      if (updated === 1 || options?.forceAck === true) {
+        await tx.run('DELETE FROM im_session_queue WHERE tenant_id = $1 AND id = $2', [tenantId, queueItemId])
+      }
+      return updated === 1
+    }, { isolation: 'read_committed' })
+  }
+
+  async function resetChatSessionDshSession(
+    sessionId: string,
+    input: { expectedActiveRunId?: string; deviceId?: string | null; now?: number } = {},
+  ): Promise<{ updated: boolean; sessionVersion: number }> {
+    const now = input.now ?? Date.now()
+    return retryTransaction(db, async (tx) => {
+      const sets = ['dsh_session_id = NULL', 'session_version = session_version + 1', 'updated_at = $1']
+      const params: Param[] = [now]
+      if (input.deviceId !== undefined) {
+        params.push(input.deviceId)
+        sets.push(`device_id = $${String(params.length)}`)
+      }
+      params.push(tenantId, sessionId)
+      let whereSql = `tenant_id = $${String(params.length - 1)} AND id = $${String(params.length)}`
+      if (input.expectedActiveRunId !== undefined) {
+        params.push(input.expectedActiveRunId)
+        whereSql += ` AND active_run_id = $${String(params.length)}`
+      }
+      const updated = await tx.run(`UPDATE im_chat_sessions SET ${sets.join(', ')} WHERE ${whereSql}`, params)
+      const row = await tx.get<{ session_version: number }>(
+        'SELECT session_version FROM im_chat_sessions WHERE tenant_id = $1 AND id = $2',
+        [tenantId, sessionId],
+      )
+      return { updated: updated === 1, sessionVersion: Number(row?.session_version ?? 0) }
+    }, { isolation: 'read_committed' })
+  }
+
+  interface TerminalRunConvergencePatch {
+    clearDshSessionId?: boolean
+    dshSessionId?: string
+    deviceId?: string
+  }
+
+  async function resolveTerminalRunSessionPatchInTx(
+    tx: Db,
+    session: ImChatSessionRow,
+    staleRunId: string,
+  ): Promise<TerminalRunConvergencePatch> {
+    const runRow = await tx.get<{
+      status: string
+      dsh_session_id: string | null
+      device_id: string | null
+      final_reason: string | null
+      error_summary: string | null
+      im_session_version: number | null
+    }>(
+      'SELECT status, dsh_session_id, device_id, final_reason, error_summary, im_session_version FROM task_runs WHERE tenant_id = $1 AND id = $2',
+      [tenantId, staleRunId],
+    )
+    if (runRow === undefined || runRow.status === 'handed_off') return {}
+    const currentVersion = Number(session.session_version ?? 0)
+    if (runRow.im_session_version !== null && Number(runRow.im_session_version) !== currentVersion) {
+      return {}
+    }
+    const resumeFailure = classifyUnrecoverableSessionResumeError(runRow)
+    if (
+      resumeFailure !== undefined
+      && (runRow.dsh_session_id === null || runRow.dsh_session_id === '' || session.dsh_session_id === runRow.dsh_session_id)
+    ) {
+      return { clearDshSessionId: true }
+    }
+    if (runRow.status === 'succeeded' && runRow.dsh_session_id !== null && runRow.dsh_session_id !== '') {
+      return {
+        dshSessionId: runRow.dsh_session_id,
+        ...(runRow.device_id !== null ? { deviceId: runRow.device_id } : {}),
+      }
+    }
+    return {}
+  }
+
+  async function claimSessionWithOptionalConvergenceInTx(
+    tx: Db,
+    session: ImChatSessionRow,
+    claimToken: string,
+    staleActiveRunId: string | null,
+    convergence: TerminalRunConvergencePatch,
+    now: number,
+  ): Promise<{ claimed: boolean; session: ImChatSessionRow }> {
+    const sets = ['active_run_id = $1', 'updated_at = $2']
+    const params: Param[] = [claimToken, now]
+    let nextDshSessionId = session.dsh_session_id
+    let nextDeviceId = session.device_id
+    let nextVersion = Number(session.session_version ?? 0)
+
+    if (convergence.clearDshSessionId === true) {
+      sets.push('dsh_session_id = NULL', 'session_version = session_version + 1')
+      nextDshSessionId = null
+      nextVersion += 1
+    } else if (convergence.dshSessionId !== undefined) {
+      params.push(convergence.dshSessionId)
+      sets.push(`dsh_session_id = $${String(params.length)}`)
+      nextDshSessionId = convergence.dshSessionId
+      if (convergence.deviceId !== undefined) {
+        params.push(convergence.deviceId)
+        sets.push(`device_id = $${String(params.length)}`)
+        nextDeviceId = convergence.deviceId
+      }
+    }
+
+    params.push(tenantId, session.id)
+    let whereSql = `tenant_id = $${String(params.length - 1)} AND id = $${String(params.length)}`
+    if (staleActiveRunId === null) {
+      whereSql += ' AND active_run_id IS NULL'
+    } else {
+      params.push(staleActiveRunId)
+      whereSql += ` AND active_run_id = $${String(params.length)}`
+    }
+    const updated = await tx.run(`UPDATE im_chat_sessions SET ${sets.join(', ')} WHERE ${whereSql}`, params)
+    if (updated !== 1) return { claimed: false, session }
+    return {
+      claimed: true,
+      session: {
+        ...session,
+        active_run_id: claimToken,
+        dsh_session_id: nextDshSessionId,
+        device_id: nextDeviceId,
+        session_version: nextVersion,
+        updated_at: now,
+      },
+    }
+  }
+
   async function releaseSessionClaim(sessionId: string, claimToken: string, now = Date.now()): Promise<boolean> {
     const updated = await db.run(
       'UPDATE im_chat_sessions SET active_run_id = NULL, updated_at = $1 WHERE tenant_id = $2 AND id = $3 AND active_run_id = $4',
@@ -1060,10 +1302,64 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
     return updated === 1
   }
 
+  async function clearActiveRunIfMatches(sessionId: string, expectedActiveRunId: string, now = Date.now()): Promise<boolean> {
+    const updated = await db.run(
+      'UPDATE im_chat_sessions SET active_run_id = NULL, updated_at = $1 WHERE tenant_id = $2 AND id = $3 AND active_run_id = $4',
+      [now, tenantId, sessionId, expectedActiveRunId],
+    )
+    return updated === 1
+  }
+
+  async function resetChatSessionContext(input: {
+    sessionId: string
+    activeStatuses?: ReadonlySet<string>
+    now?: number
+  }): Promise<{ ok: true; session: ImChatSessionRow } | { ok: false; reason: 'not_found' | 'session_busy' }> {
+    const now = input.now ?? Date.now()
+    const activeStatuses = input.activeStatuses ?? ACTIVE_IM_RUN_STATUSES
+    return retryTransaction(db, async (tx) => {
+      const locked = await tx.run(
+        'UPDATE im_chat_sessions SET updated_at = updated_at WHERE tenant_id = $1 AND id = $2',
+        [tenantId, input.sessionId],
+      )
+      if (locked !== 1) return { ok: false, reason: 'not_found' }
+      const session = await tx.get<ImChatSessionRow>(
+        'SELECT * FROM im_chat_sessions WHERE tenant_id = $1 AND id = $2',
+        [tenantId, input.sessionId],
+      )
+      if (session === undefined) return { ok: false, reason: 'not_found' }
+      if (session.active_run_id !== null) {
+        if (session.active_run_id.startsWith(PENDING_SESSION_CLAIM_PREFIX)) {
+          if (now - Number(session.updated_at) < PENDING_CLAIM_TTL_MS) {
+            return { ok: false, reason: 'session_busy' }
+          }
+        } else {
+          const runRow = await tx.get<{ status: string }>(
+            'SELECT status FROM task_runs WHERE tenant_id = $1 AND id = $2',
+            [tenantId, session.active_run_id],
+          )
+          if (runRow !== undefined && activeStatuses.has(runRow.status)) {
+            return { ok: false, reason: 'session_busy' }
+          }
+        }
+      }
+      await tx.run(
+        'UPDATE im_chat_sessions SET dsh_session_id = NULL, active_run_id = NULL, session_version = session_version + 1, updated_at = $1 WHERE tenant_id = $2 AND id = $3',
+        [now, tenantId, session.id],
+      )
+      const refreshed = await tx.get<ImChatSessionRow>(
+        'SELECT * FROM im_chat_sessions WHERE tenant_id = $1 AND id = $2',
+        [tenantId, session.id],
+      )
+      if (refreshed === undefined) return { ok: false, reason: 'not_found' }
+      return { ok: true, session: refreshed }
+    }, { isolation: 'read_committed' })
+  }
+
   /**
-   * Atomically either queues a P2P message when a run or pending dispatch claim is active
+   * Atomically either queues a P2P message when a run, pending dispatch claim, or queued backlog exists
    * on the session, or reserves the slot with a unique `pending:*` claim token via CAS UPDATE
-   * so concurrent inbound bursts never create duplicate runs.
+   * so concurrent inbound bursts preserve strict FIFO ordering and never create duplicate runs.
    */
   async function checkOrQueueSessionMessage(input: {
     sessionId: string
@@ -1081,12 +1377,15 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
     const now = input.now ?? Date.now()
     return retryTransaction(db, async (tx) => {
       const enqueueInTx = async (session: ImChatSessionRow): Promise<{ kind: 'queued'; position: number } | { kind: 'queue_full' }> => {
-        const countRow = await tx.get<{ n: number }>(
-          'SELECT COUNT(*) AS n FROM im_session_queue WHERE tenant_id = $1 AND session_id = $2',
+        const statsRow = await tx.get<{ n: number; max_created_at: number | null }>(
+          'SELECT COUNT(*) AS n, MAX(created_at) AS max_created_at FROM im_session_queue WHERE tenant_id = $1 AND session_id = $2',
           [tenantId, session.id],
         )
-        const existing = Number(countRow?.n ?? 0)
+        const existing = Number(statsRow?.n ?? 0)
         if (existing >= MAX_SESSION_QUEUE_DEPTH) return { kind: 'queue_full' }
+        const monotonicCreatedAt = existing > 0 && statsRow?.max_created_at !== null && statsRow?.max_created_at !== undefined
+          ? Math.max(now, Number(statsRow.max_created_at) + 1)
+          : now
         await tx.run(
           `INSERT INTO im_session_queue (
              id, tenant_id, session_id, message_id, prompt, reply_handle_json,
@@ -1099,20 +1398,34 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
             input.messageId,
             input.prompt,
             input.replyHandle !== undefined ? JSON.stringify(input.replyHandle) : null,
-            now,
+            monotonicCreatedAt,
             input.userId ?? session.user_id,
           ],
         )
         return { kind: 'queued', position: existing + 1 }
       }
 
+      const locked = await tx.run(
+        'UPDATE im_chat_sessions SET updated_at = updated_at WHERE tenant_id = $1 AND id = $2',
+        [tenantId, input.sessionId],
+      )
+      if (locked !== 1) throw new Error('im_chat_session_not_found')
       const session = await tx.get<ImChatSessionRow>(
         'SELECT * FROM im_chat_sessions WHERE tenant_id = $1 AND id = $2',
         [tenantId, input.sessionId],
       )
       if (session === undefined) throw new Error('im_chat_session_not_found')
 
+      const backlogHead = await tx.get<{ id: string }>(
+        'SELECT id FROM im_session_queue WHERE tenant_id = $1 AND session_id = $2 LIMIT 1',
+        [tenantId, session.id],
+      )
+      if (backlogHead !== undefined) {
+        return enqueueInTx(session)
+      }
+
       let staleActiveRunId: string | null = null
+      let convergence: TerminalRunConvergencePatch = {}
       if (session.active_run_id !== null) {
         if (session.active_run_id.startsWith(PENDING_SESSION_CLAIM_PREFIX)) {
           if (now - Number(session.updated_at) < PENDING_CLAIM_TTL_MS) {
@@ -1128,21 +1441,20 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
             return enqueueInTx(session)
           }
           staleActiveRunId = session.active_run_id
+          convergence = await resolveTerminalRunSessionPatchInTx(tx, session, staleActiveRunId)
         }
       }
 
       const claimToken = `${PENDING_SESSION_CLAIM_PREFIX}${newId('imc')}`
-      const claimed = staleActiveRunId === null
-        ? await tx.run(
-            'UPDATE im_chat_sessions SET active_run_id = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4 AND active_run_id IS NULL',
-            [claimToken, now, tenantId, session.id],
-          )
-        : await tx.run(
-            'UPDATE im_chat_sessions SET active_run_id = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4 AND active_run_id = $5',
-            [claimToken, now, tenantId, session.id, staleActiveRunId],
-          )
-      if (claimed !== 1) {
-        // Another concurrent transaction reserved the slot first; queue behind it.
+      const claimResult = await claimSessionWithOptionalConvergenceInTx(
+        tx,
+        session,
+        claimToken,
+        staleActiveRunId,
+        convergence,
+        now,
+      )
+      if (!claimResult.claimed) {
         const latest = await tx.get<ImChatSessionRow>(
           'SELECT * FROM im_chat_sessions WHERE tenant_id = $1 AND id = $2',
           [tenantId, input.sessionId],
@@ -1150,43 +1462,70 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
         if (latest === undefined) throw new Error('im_chat_session_not_found')
         return enqueueInTx(latest)
       }
-      return { kind: 'ready', session: { ...session, active_run_id: claimToken, updated_at: now }, claimToken }
+      return { kind: 'ready', session: claimResult.session, claimToken }
     }, { isolation: 'read_committed' })
   }
 
   /**
-   * Atomically finishes the active run on a session and claims (without deleting) the next
-   * due FIFO message, reserving `active_run_id` with a `pending:*` claim token until dispatch commits.
+   * Atomically finishes the active run on a session (only when active_run_id and session_version match)
+   * and claims the absolute FIFO head if due without skipping a backed-off head message.
    */
   async function completeSessionRunAndClaimNext(input: {
     sessionId: string
     runId: string
+    expectedSessionVersion?: number | null
     dshSessionId?: string | null
+    clearDshSessionId?: boolean
+    expectedDshSessionId?: string | null
     deviceId?: string | null
     now?: number
-  }): Promise<{ session: ImChatSessionRow; nextMsg?: ImSessionQueueRow; claimToken?: string } | undefined> {
+  }): Promise<{ session: ImChatSessionRow; nextMsg?: ImSessionQueueRow; claimToken?: string; dshSessionCleared?: boolean } | undefined> {
     const now = input.now ?? Date.now()
     const staleClaimCutoff = now - QUEUE_DISPATCH_CLAIM_TTL_MS
     return retryTransaction(db, async (tx) => {
+      const locked = await tx.run(
+        'UPDATE im_chat_sessions SET updated_at = updated_at WHERE tenant_id = $1 AND id = $2',
+        [tenantId, input.sessionId],
+      )
+      if (locked !== 1) return undefined
       const session = await tx.get<ImChatSessionRow>(
         'SELECT * FROM im_chat_sessions WHERE tenant_id = $1 AND id = $2',
         [tenantId, input.sessionId],
       )
       if (session === undefined) return undefined
-      if (session.active_run_id !== null && session.active_run_id !== input.runId) return undefined
+      if (session.active_run_id !== input.runId) return undefined
+      const currentVersion = Number(session.session_version ?? 0)
+      if (
+        input.expectedSessionVersion !== undefined
+        && input.expectedSessionVersion !== null
+        && currentVersion !== input.expectedSessionVersion
+      ) {
+        return undefined
+      }
 
-      const next = await tx.get<ImSessionQueueRow>(
+      const head = await tx.get<ImSessionQueueRow>(
         `SELECT * FROM im_session_queue
          WHERE tenant_id = $1 AND session_id = $2
-           AND ((state = 'queued' AND next_retry_at <= $3) OR (state = 'dispatching' AND (claimed_at IS NULL OR claimed_at <= $4)))
          ORDER BY created_at ASC, id ASC
          LIMIT 1`,
-        [tenantId, session.id, now, staleClaimCutoff],
+        [tenantId, session.id],
       )
+      const next = head !== undefined && isQueueHeadDue(head, now, staleClaimCutoff) ? head : undefined
       const claimToken = next !== undefined ? `${PENDING_SESSION_CLAIM_PREFIX}${newId('imc')}` : null
       const sets = ['active_run_id = $1', 'last_run_id = $2', 'updated_at = $3']
       const params: Param[] = [claimToken, input.runId, now]
-      if (input.dshSessionId !== undefined && input.dshSessionId !== null && input.dshSessionId !== '') {
+      let willClearDshSession = false
+      if (input.clearDshSessionId === true) {
+        const curDsh = session.dsh_session_id
+        const matchesExpected = input.expectedDshSessionId === undefined
+          || input.expectedDshSessionId === null
+          || input.expectedDshSessionId === ''
+          || curDsh === input.expectedDshSessionId
+        if (curDsh !== null && curDsh !== '' && matchesExpected) {
+          willClearDshSession = true
+          sets.push('dsh_session_id = NULL', 'session_version = session_version + 1')
+        }
+      } else if (input.dshSessionId !== undefined && input.dshSessionId !== null && input.dshSessionId !== '') {
         params.push(input.dshSessionId)
         sets.push(`dsh_session_id = $${String(params.length)}`)
       }
@@ -1195,8 +1534,17 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
         sets.push(`device_id = $${String(params.length)}`)
       }
       params.push(tenantId, session.id)
+      const whereParts = [
+        `tenant_id = $${String(params.length - 1)}`,
+        `id = $${String(params.length)}`,
+        'active_run_id = $2',
+      ]
+      if (input.expectedSessionVersion !== undefined && input.expectedSessionVersion !== null) {
+        params.push(input.expectedSessionVersion)
+        whereParts.push(`session_version = $${String(params.length)}`)
+      }
       const updated = await tx.run(
-        `UPDATE im_chat_sessions SET ${sets.join(', ')} WHERE tenant_id = $${String(params.length - 1)} AND id = $${String(params.length)} AND (active_run_id IS NULL OR active_run_id = $2)`,
+        `UPDATE im_chat_sessions SET ${sets.join(', ')} WHERE ${whereParts.join(' AND ')}`,
         params,
       )
       if (updated === 0) return undefined
@@ -1226,6 +1574,7 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
       if (refreshed === undefined) return undefined
       return {
         session: refreshed,
+        ...(willClearDshSession ? { dshSessionCleared: true } : {}),
         ...(claimedMsg !== undefined && claimToken !== null ? { nextMsg: claimedMsg, claimToken } : {}),
       }
     }, { isolation: 'read_committed' })
@@ -1238,12 +1587,18 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
   ): Promise<{ session: ImChatSessionRow; nextMsg: ImSessionQueueRow; claimToken: string } | undefined> {
     const staleClaimCutoff = now - QUEUE_DISPATCH_CLAIM_TTL_MS
     return retryTransaction(db, async (tx) => {
+      const locked = await tx.run(
+        'UPDATE im_chat_sessions SET updated_at = updated_at WHERE tenant_id = $1 AND id = $2',
+        [tenantId, sessionId],
+      )
+      if (locked !== 1) return undefined
       const session = await tx.get<ImChatSessionRow>(
         'SELECT * FROM im_chat_sessions WHERE tenant_id = $1 AND id = $2',
         [tenantId, sessionId],
       )
       if (session === undefined) return undefined
       let staleActive: string | null = null
+      let convergence: TerminalRunConvergencePatch = {}
       if (session.active_run_id !== null) {
         if (session.active_run_id.startsWith(PENDING_SESSION_CLAIM_PREFIX)) {
           if (now - Number(session.updated_at) < PENDING_CLAIM_TTL_MS) return undefined
@@ -1255,34 +1610,33 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
           )
           if (runRow !== undefined && activeStatuses.has(runRow.status)) return undefined
           staleActive = session.active_run_id
+          convergence = await resolveTerminalRunSessionPatchInTx(tx, session, staleActive)
         }
       }
-      const next = await tx.get<ImSessionQueueRow>(
+      const head = await tx.get<ImSessionQueueRow>(
         `SELECT * FROM im_session_queue
          WHERE tenant_id = $1 AND session_id = $2
-           AND ((state = 'queued' AND next_retry_at <= $3) OR (state = 'dispatching' AND (claimed_at IS NULL OR claimed_at <= $4)))
          ORDER BY created_at ASC, id ASC
          LIMIT 1`,
-        [tenantId, session.id, now, staleClaimCutoff],
+        [tenantId, session.id],
       )
-      if (next === undefined) return undefined
+      if (head === undefined || !isQueueHeadDue(head, now, staleClaimCutoff)) return undefined
       const claimToken = `${PENDING_SESSION_CLAIM_PREFIX}${newId('imc')}`
-      const reserved = staleActive === null
-        ? await tx.run(
-            'UPDATE im_chat_sessions SET active_run_id = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4 AND active_run_id IS NULL',
-            [claimToken, now, tenantId, session.id],
-          )
-        : await tx.run(
-            'UPDATE im_chat_sessions SET active_run_id = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4 AND active_run_id = $5',
-            [claimToken, now, tenantId, session.id, staleActive],
-          )
-      if (reserved !== 1) return undefined
+      const claimResult = await claimSessionWithOptionalConvergenceInTx(
+        tx,
+        session,
+        claimToken,
+        staleActive,
+        convergence,
+        now,
+      )
+      if (!claimResult.claimed) return undefined
       const claimed = await tx.run(
         `UPDATE im_session_queue
          SET state = 'dispatching', claimed_at = $1, attempts = attempts + 1
          WHERE tenant_id = $2 AND id = $3
            AND ((state = 'queued' AND next_retry_at <= $1) OR (state = 'dispatching' AND (claimed_at IS NULL OR claimed_at <= $4)))`,
-        [now, tenantId, next.id, staleClaimCutoff],
+        [now, tenantId, head.id, staleClaimCutoff],
       )
       if (claimed !== 1) {
         await tx.run(
@@ -1292,8 +1646,8 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
         return undefined
       }
       return {
-        session: { ...session, active_run_id: claimToken, updated_at: now },
-        nextMsg: { ...next, state: 'dispatching', claimed_at: now, attempts: Number(next.attempts ?? 0) + 1 },
+        session: claimResult.session,
+        nextMsg: { ...head, state: 'dispatching', claimed_at: now, attempts: Number(head.attempts ?? 0) + 1 },
         claimToken,
       }
     }, { isolation: 'read_committed' })
@@ -1312,16 +1666,81 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
     )
   }
 
-  async function listSessionIdsWithDueQueue(limit = 20, now = Date.now()): Promise<string[]> {
+  async function listIdleSessionsWithDueQueue(input: {
+    limit?: number
+    now?: number
+    activeStatuses?: ReadonlySet<string>
+    cursor?: { createdAt: number; sessionId: string }
+  } = {}): Promise<Array<{ sessionId: string; headCreatedAt: number }>> {
+    const now = input.now ?? Date.now()
     const staleClaimCutoff = now - QUEUE_DISPATCH_CLAIM_TTL_MS
-    const rows = await db.all<{ session_id: string }>(
-      `SELECT DISTINCT session_id FROM im_session_queue
-       WHERE tenant_id = $1
-         AND ((state = 'queued' AND next_retry_at <= $2) OR (state = 'dispatching' AND (claimed_at IS NULL OR claimed_at <= $3)))
-       LIMIT ${String(Math.max(1, Math.min(100, limit)))}`,
-      [tenantId, now, staleClaimCutoff],
+    const stalePendingCutoff = now - PENDING_CLAIM_TTL_MS
+    const postActionGraceCutoff = now - IM_POST_ACTION_ADVANCE_GRACE_MS
+    const cap = Math.max(1, Math.min(100, input.limit ?? 20))
+    const activeList = [...(input.activeStatuses ?? ACTIVE_IM_RUN_STATUSES)]
+    const params: Param[] = [tenantId, now, staleClaimCutoff, PENDING_SESSION_CLAIM_PREFIX, stalePendingCutoff, postActionGraceCutoff]
+    let nonPendingIdleClause = 'r.id IS NULL'
+    if (activeList.length > 0) {
+      const phs = activeList.map((st) => {
+        params.push(st)
+        return `$${String(params.length)}`
+      }).join(', ')
+      nonPendingIdleClause = `(r.id IS NULL OR r.status NOT IN (${phs}))`
+    }
+    let cursorClause = ''
+    if (input.cursor !== undefined) {
+      params.push(input.cursor.createdAt, input.cursor.sessionId)
+      const cIdx = String(params.length - 1)
+      const sIdx = String(params.length)
+      cursorClause = ` AND (q.created_at > $${cIdx} OR (q.created_at = $${cIdx} AND q.session_id > $${sIdx}))`
+    }
+    const rows = await db.all<{ session_id: string; head_created_at: number }>(
+      `SELECT q.session_id, q.created_at AS head_created_at
+       FROM im_session_queue q
+       INNER JOIN im_chat_sessions s
+         ON s.tenant_id = q.tenant_id AND s.id = q.session_id
+       LEFT JOIN task_runs r
+         ON r.tenant_id = s.tenant_id AND r.id = s.active_run_id
+       WHERE q.tenant_id = $1
+         AND (
+           (q.state = 'queued' AND q.next_retry_at <= $2)
+           OR (q.state = 'dispatching' AND (q.claimed_at IS NULL OR q.claimed_at <= $3))
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM im_session_queue q_prev
+           WHERE q_prev.tenant_id = q.tenant_id
+             AND q_prev.session_id = q.session_id
+             AND (
+               q_prev.created_at < q.created_at
+               OR (q_prev.created_at = q.created_at AND q_prev.id < q.id)
+             )
+         )
+         AND (
+           s.active_run_id IS NULL
+           OR (SUBSTR(s.active_run_id, 1, 8) = $4 AND s.updated_at <= $5)
+           OR (
+             SUBSTR(s.active_run_id, 1, 8) <> $4
+             AND ${nonPendingIdleClause}
+             AND NOT EXISTS (
+               SELECT 1 FROM task_run_post_actions pa
+               WHERE pa.tenant_id = s.tenant_id
+                 AND pa.run_id = s.active_run_id
+                 AND pa.action_kind = 'im_session_advance'
+                 AND pa.status = 'pending'
+                 AND pa.created_at > $6
+             )
+           )
+         )${cursorClause}
+       ORDER BY q.created_at ASC, q.session_id ASC
+       LIMIT ${String(cap)}`,
+      params,
     )
-    return rows.map((r) => r.session_id)
+    return rows.map((r) => ({ sessionId: r.session_id, headCreatedAt: Number(r.head_created_at) }))
+  }
+
+  async function listSessionIdsWithDueQueue(limit = 20, now = Date.now()): Promise<string[]> {
+    const rows = await listIdleSessionsWithDueQueue({ limit, now })
+    return rows.map((r) => r.sessionId)
   }
 
   async function deleteSessionsForUser(userId: string): Promise<void> {
@@ -1439,20 +1858,28 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
     sessionId?: string | null
     envelope: SemanticOutboundEnvelope
     replyHandle?: ReplyHandle
+    dedupKey?: string
     ttlMs?: number
     nextAttemptAt?: number
     now?: number
-  }): Promise<ImOutboundDeliveryRow> {
+  }): Promise<ImOutboundDeliveryRow & { alreadyExisted: boolean }> {
     const now = input.now ?? Date.now()
     const nextAttemptAt = input.nextAttemptAt ?? now
     const id = newId('imo')
     const expiresAt = now + (input.ttlMs ?? DAY_MS)
-    await db.run(
+    const rawDedup = typeof input.dedupKey === 'string' ? input.dedupKey.trim() : ''
+    const dedupKey = rawDedup === ''
+      ? null
+      : (rawDedup.length <= 256
+          ? rawDedup
+          : `${rawDedup.slice(0, 180)}:${createHash('sha256').update(rawDedup, 'utf8').digest('hex')}`)
+    const inserted = await db.run(
       `INSERT INTO im_outbound_deliveries (
          id, tenant_id, account_id, provider, external_chat_id, thread_id, chat_type, session_id,
-         kind, envelope_json, reply_handle_json, status, attempts, next_attempt_at,
+         kind, envelope_json, reply_handle_json, dedup_key, status, attempts, next_attempt_at,
          last_error, created_at, expires_at, sent_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'pending', 0, $12, NULL, $13, $14, NULL)`,
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'pending', 0, $13, NULL, $14, $15, NULL)
+       ON CONFLICT (tenant_id, dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING`,
       [
         id,
         tenantId,
@@ -1465,17 +1892,27 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
         input.envelope.kind,
         JSON.stringify(input.envelope),
         input.replyHandle !== undefined ? JSON.stringify(input.replyHandle) : null,
+        dedupKey,
         nextAttemptAt,
         now,
         expiresAt,
       ],
     )
+    if (inserted === 0 && dedupKey !== null) {
+      const existing = await db.get<ImOutboundDeliveryRow>(
+        'SELECT * FROM im_outbound_deliveries WHERE tenant_id = $1 AND dedup_key = $2',
+        [tenantId, dedupKey],
+      )
+      if (existing !== undefined) {
+        return { ...existing, alreadyExisted: true }
+      }
+    }
     const created = await db.get<ImOutboundDeliveryRow>(
       'SELECT * FROM im_outbound_deliveries WHERE tenant_id = $1 AND id = $2',
       [tenantId, id],
     )
     if (created === undefined) throw new Error('failed to load enqueued im outbound delivery')
-    return created
+    return { ...created, alreadyExisted: false }
   }
 
   async function claimOutboundDelivery(id: string, leaseMs = 30_000, now = Date.now()): Promise<boolean> {
@@ -2003,7 +2440,12 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
     getOrCreateChatSession,
     updateChatSession,
     bindClaimedSessionRun,
+    bindClaimedSessionRunAndAckQueue,
     releaseSessionClaim,
+    releaseSessionClaimAndAckQueue,
+    resetChatSessionDshSession,
+    clearActiveRunIfMatches,
+    resetChatSessionContext,
     enqueueSessionMessage,
     dequeueSessionMessage,
     countSessionQueue,
@@ -2015,6 +2457,7 @@ export function createImStore(db: Db, tenantId: string, sealer: SealerLike) {
     claimNextDueQueueForIdleSession,
     ackSessionQueueMessage,
     requeueSessionQueueMessage,
+    listIdleSessionsWithDueQueue,
     listSessionIdsWithDueQueue,
     deleteSessionsForUser,
     createBindCode,

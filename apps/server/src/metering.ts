@@ -798,16 +798,21 @@ export function createMetering(
     return row === undefined ? null : Number(row.v)
   }
 
+  const compareNullableKey = (a: string | null, b: string | null): number => (
+    a === b ? 0 : a === null ? 1 : b === null ? -1 : (a < b ? -1 : 1)
+  )
+
   async function summary(filter: UsageFilter, topN = 50) {
     const cap = Math.max(1, Math.min(Math.floor(topN) || 50, 200))
     const clause = where(filter)
     const group = async (column: string, limit?: number) => {
       const limitSql = limit === undefined
         ? ''
-        : ' ORDER BY COALESCE(SUM(cost_micros), 0) DESC, COALESCE(SUM(input_tokens + cache_read_tokens + output_tokens + reasoning_tokens), 0) DESC, COUNT(*) DESC LIMIT ' + String(limit)
+        : ' ORDER BY COALESCE(SUM(cost_micros), 0) DESC, COALESCE(SUM(input_tokens + cache_read_tokens + output_tokens), 0) DESC, COUNT(*) DESC, CASE WHEN '
+          + column + ' IS NULL THEN 1 ELSE 0 END ASC, ' + column + ' ASC LIMIT ' + String(limit)
       return (await db.all<Record<string, unknown>>('SELECT ' + column + ' AS k, ' + SUMS + ' FROM gateway_requests WHERE ' + clause.sql
         + ' GROUP BY ' + column + limitSql, clause.params)).map(row => ({ key: row['k'] === null || row['k'] === undefined ? null : String(row['k']), ...sums(row) }))
-        .sort((a, b) => b.costMicros - a.costMicros || b.tokens - a.tokens || b.requests - a.requests)
+        .sort((a, b) => b.costMicros - a.costMicros || b.tokens - a.tokens || b.requests - a.requests || compareNullableKey(a.key, b.key))
     }
     const [totalsRow, seriesRows, byUser, byDepartment, byModel, byClient, byStatus] = await Promise.all([
       db.get<Record<string, unknown>>(
@@ -939,11 +944,12 @@ export function createMetering(
     const group = async (column: string, extraSql = '', limit?: number) => {
       const limitSql = limit === undefined
         ? ''
-        : " ORDER BY COUNT(*) DESC, SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) DESC LIMIT " + String(limit)
+        : " ORDER BY COUNT(*) DESC, SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) DESC, CASE WHEN "
+          + column + ' IS NULL THEN 1 ELSE 0 END ASC, ' + column + ' ASC LIMIT ' + String(limit)
       return (await db.all<Record<string, unknown>>(
         'SELECT ' + column + ' AS k, ' + MCP_SUMS + ' FROM mcp_requests WHERE ' + clause.sql + extraSql + ' GROUP BY ' + column + limitSql, clause.params))
         .map(row => ({ key: row['k'] === null || row['k'] === undefined ? null : String(row['k']), ...mcpSums(row) }))
-        .sort((a, b) => b.calls - a.calls || b.ok - a.ok)
+        .sort((a, b) => b.calls - a.calls || b.ok - a.ok || compareNullableKey(a.key, b.key))
     }
     const [totalsRow, toolRows, seriesRows, byMcp, byUser, byDepartment, byError] = await Promise.all([
       db.get<Record<string, unknown>>(
@@ -953,7 +959,9 @@ export function createMetering(
         clause.params,
       ),
       db.all<Record<string, unknown>>(
-        'SELECT mcp_id, tool_name, ' + MCP_SUMS + ' FROM mcp_requests WHERE ' + clause.sql + ' AND tool_name IS NOT NULL GROUP BY mcp_id, tool_name ORDER BY COUNT(*) DESC LIMIT ' + String(cap), clause.params),
+        'SELECT mcp_id, tool_name, ' + MCP_SUMS + ' FROM mcp_requests WHERE ' + clause.sql
+        + " AND tool_name IS NOT NULL GROUP BY mcp_id, tool_name ORDER BY COUNT(*) DESC, SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) DESC, mcp_id ASC, tool_name ASC LIMIT "
+        + String(cap), clause.params),
       group('day'),
       group('mcp_id', '', cap),
       group('user_id', '', cap),
@@ -972,7 +980,7 @@ export function createMetering(
       const mcpId = String(row['mcp_id'])
       const toolName = String(row['tool_name'])
       return { key: mcpId + '/' + toolName, mcpId, toolName, ...mcpSums(row) }
-    }).sort((a, b) => b.calls - a.calls || b.ok - a.ok)
+    }).sort((a, b) => b.calls - a.calls || b.ok - a.ok || compareNullableKey(a.mcpId, b.mcpId) || compareNullableKey(a.toolName, b.toolName))
     return {
       from: filter.from,
       to: filter.to,

@@ -62,11 +62,13 @@ export interface KbPermissionRule {
 
 export interface KbDocumentSummary {
   id: string
+  spaceId?: string
   relPath: string
   title: string
   sizeBytes?: number
   mimeType?: string | null
   currentVersion: number
+  docRevision?: number
   tags?: readonly string[] | null
   updatedAt?: number | null
 }
@@ -1443,7 +1445,7 @@ async function uploadBatchFiles(
   }
 }
 
-function openDocumentMetaDialog(doc: KbDocumentSummary, onDone: () => void): void {
+function openDocumentMetaDialog(spaceId: string, doc: KbDocumentSummary, onDone: () => void): void {
   const parentPath = parentDirOfPath(doc.relPath)
   const currentFileName = fileNameOf(doc.relPath)
   const initialTags = (doc.tags ?? []).join(', ')
@@ -1469,15 +1471,25 @@ function openDocumentMetaDialog(doc: KbDocumentSummary, onDone: () => void): voi
             }
             const nextFileName = fileNameInput.value.trim()
             const nextRelPath = parentPath === '' ? nextFileName : parentPath + '/' + nextFileName
-            await api('PATCH', '/admin/api/kb/documents/' + encodeURIComponent(doc.id), {
-              relPath: nextRelPath,
-              title: titleInput.value.trim(),
-              tags: tagsInput.value.split(',').map(s => s.trim()).filter(Boolean),
-              expectedVersion: doc.currentVersion,
-            })
-            toast(t('已更新文档信息'))
-            close(true)
-            onDone()
+            try {
+              await api('PATCH', '/admin/api/kb/documents/' + encodeURIComponent(doc.id), {
+                relPath: nextRelPath,
+                title: titleInput.value.trim(),
+                tags: tagsInput.value.split(',').map(s => s.trim()).filter(Boolean),
+                expectedSpaceId: doc.spaceId ?? spaceId,
+                expectedVersion: doc.currentVersion,
+                ...(doc.docRevision !== undefined ? { expectedRevision: doc.docRevision } : {}),
+              })
+              toast(t('已更新文档信息'))
+              close(true)
+              onDone()
+            } catch (error) {
+              if (isApiError(error) && error.status === 409 && error.code === 'kb_version_conflict') {
+                close(false)
+                onDone()
+              }
+              throw error
+            }
           })
         },
       })
@@ -1645,11 +1657,22 @@ function openMoveTargetDialog(options: {
             if (!evalRes.canSubmit) return
             const nextTargetSpaceId = evalRes.crossSpace ? targetSpaceId : undefined
             if (target.kind === 'doc') {
-              await api('PATCH', '/admin/api/kb/documents/' + encodeURIComponent(target.doc.id), {
-                relPath: evalRes.destinationPath,
-                expectedVersion: target.doc.currentVersion,
-                ...(nextTargetSpaceId !== undefined ? { targetSpaceId: nextTargetSpaceId } : {}),
-              })
+              try {
+                await api('PATCH', '/admin/api/kb/documents/' + encodeURIComponent(target.doc.id), {
+                  relPath: evalRes.destinationPath,
+                  expectedSpaceId: target.doc.spaceId ?? sourceSpaceId,
+                  expectedVersion: target.doc.currentVersion,
+                  ...(target.doc.docRevision !== undefined ? { expectedRevision: target.doc.docRevision } : {}),
+                  ...(nextTargetSpaceId !== undefined ? { targetSpaceId: nextTargetSpaceId } : {}),
+                })
+              } catch (error) {
+                if (isApiError(error) && error.status === 409 && error.code === 'kb_version_conflict') {
+                  moved = true
+                  if (!dialogClosed) close(false)
+                  onDone()
+                }
+                throw error
+              }
               toast(evalRes.crossSpace
                 ? tf('已移动到「{space}」：{path}', { space: currentSpaceName(), path: evalRes.destinationPath })
                 : t('已移动文档'))
@@ -2017,7 +2040,7 @@ function openMoveTargetDialog(options: {
   })
 }
 
-async function openVersionsDrawer(doc: KbDocumentSummary, writable: boolean, onDone: () => void): Promise<void> {
+async function openVersionsDrawer(spaceId: string, doc: KbDocumentSummary, writable: boolean, onDone: () => void): Promise<void> {
   const detail = await api<KbDocumentDetail>('GET', '/admin/api/kb/documents/' + encodeURIComponent(doc.id))
   void openDialog<boolean>({
     title: tf('版本历史：{title}', { title: doc.title }),
@@ -2036,13 +2059,23 @@ async function openVersionsDrawer(doc: KbDocumentSummary, writable: boolean, onD
             onclick: (event: MouseEvent) => {
               const btn = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null
               void busy(btn, async () => {
-                await api('POST', '/admin/api/kb/documents/' + encodeURIComponent(doc.id) + '/rollback', {
-                  version: v.version,
-                  expectedVersion: detail.currentVersion,
-                })
-                toast(tf('已回滚至 v{n}', { n: v.version }))
-                close(true)
-                onDone()
+                try {
+                  await api('POST', '/admin/api/kb/documents/' + encodeURIComponent(doc.id) + '/rollback', {
+                    version: v.version,
+                    expectedSpaceId: detail.spaceId ?? doc.spaceId ?? spaceId,
+                    expectedVersion: detail.currentVersion,
+                    ...(detail.docRevision !== undefined ? { expectedRevision: detail.docRevision } : {}),
+                  })
+                  toast(tf('已回滚至 v{n}', { n: v.version }))
+                  close(true)
+                  onDone()
+                } catch (error) {
+                  if (isApiError(error) && error.status === 409) {
+                    close(false)
+                    onDone()
+                  }
+                  throw error
+                }
               })
             },
           }) },
@@ -2282,7 +2315,7 @@ export async function renderDetail(ctx: KnowledgeRouteContext, spaceId: string, 
           label: t('版本历史'),
           iconName: 'history',
           onclick: () => {
-            void openVersionsDrawer(doc, writable, () => { void ctx.refresh() }).catch((error: unknown) => toast(errorMessage(error) || t('加载失败'), 'bad'))
+            void openVersionsDrawer(space.id, doc, writable, () => { void ctx.refresh() }).catch((error: unknown) => toast(errorMessage(error) || t('加载失败'), 'bad'))
           },
         },
       ]
@@ -2303,7 +2336,7 @@ export async function renderDetail(ctx: KnowledgeRouteContext, spaceId: string, 
           {
             label: t('重命名 / 编辑信息'),
             iconName: 'edit',
-            onclick: () => openDocumentMetaDialog(doc, () => { void ctx.refresh() }),
+            onclick: () => openDocumentMetaDialog(space.id, doc, () => { void ctx.refresh() }),
           },
           'divider',
           {
@@ -2314,11 +2347,17 @@ export async function renderDetail(ctx: KnowledgeRouteContext, spaceId: string, 
               void (async () => {
                 if (!await confirmAction({ title: tf('删除「{name}」？', { name: doc.title }), text: t('文档将进入软删除保留期，客户端下次同步时自动移除'), confirmLabel: t('删除') })) return
                 try {
-                  await api('DELETE', '/admin/api/kb/documents/' + encodeURIComponent(doc.id) + '?expectedVersion=' + encodeURIComponent(String(doc.currentVersion)), undefined)
+                  const params = new URLSearchParams({
+                    expectedSpaceId: doc.spaceId ?? space.id,
+                    expectedVersion: String(doc.currentVersion),
+                  })
+                  if (doc.docRevision !== undefined) params.set('expectedRevision', String(doc.docRevision))
+                  await api('DELETE', '/admin/api/kb/documents/' + encodeURIComponent(doc.id) + '?' + params.toString(), undefined)
                   toast(t('已删除文档'))
                   void ctx.refresh()
                 } catch (error) {
                   toast(errorMessage(error) || t('删除失败'), 'bad')
+                  if (isApiError(error) && error.status === 409) void ctx.refresh()
                 }
               })()
             },

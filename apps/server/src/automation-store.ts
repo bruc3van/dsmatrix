@@ -36,12 +36,35 @@ import { appendAuditInTransaction } from './audit.ts'
 import { MAX_ARTIFACTS_PER_RUN, normalizeArtifactRelPath, openArtifactStream, recordRunArtifact, type StoredArtifactBlob, type TaskRunArtifactRecord } from './artifacts.ts'
 import type { Composer } from './compose.ts'
 import { newId, randomToken, sha256, type Sealer } from './crypto.ts'
-import { retryTransaction, type Db, type Param } from './db.ts'
+import { acquireXactAdvisoryLock, buildJsonLabelSubsetPredicate, leaderLockId, retryTransaction, type Db, type Param } from './db.ts'
 import type { GatewayAdapter } from './gateway.ts'
 import { HttpError } from './http.ts'
 import type { KnowledgeStore } from './knowledge-store.ts'
 import type { Metering } from './metering.ts'
+import {
+  computeNextRunAfterFire,
+  computeNextRunAt,
+  isSafeScheduleEpochMs,
+  previewScheduleRuns,
+  previewScheduleRunsDetailed,
+  resolveNextRunAt,
+  toSafeIsoString,
+  validateScheduleExpr,
+  validateTimeZone,
+} from './schedule-calendar.ts'
 import { toUser, USER_COLUMNS, type Store, type User, type UserRow } from './store.ts'
+
+export {
+  computeNextRunAfterFire,
+  computeNextRunAt,
+  isSafeScheduleEpochMs,
+  previewScheduleRuns,
+  previewScheduleRunsDetailed,
+  resolveNextRunAt,
+  toSafeIsoString,
+  validateScheduleExpr,
+  validateTimeZone,
+}
 
 export const DEFAULT_LEASE_TTL_MS = 120_000
 export const RUNNER_ONLINE_WINDOW_MS = 120_000
@@ -149,6 +172,8 @@ export interface TaskRunRow {
   im_account_id?: string | null
   im_thread_id?: string | null
   im_session_id?: string | null
+  im_session_version?: number | null
+  im_queue_item_id?: string | null
   im_reply_handle_json?: string | null
   final_reply_text?: string | null
   required_labels_json: string
@@ -247,528 +272,6 @@ function normalizeOptionalStringArray(raw: unknown, field: string, maxItems = 20
   return [...out]
 }
 
-function validateTimeZone(tz: string): string {
-  const trimmed = tz.trim() || 'Asia/Shanghai'
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone: trimmed })
-  } catch {
-    throw new HttpError(400, 'invalid_time_zone', 'invalid IANA time zone: ' + trimmed)
-  }
-  return trimmed
-}
-
-const INT_RE = /^\d+$/
-const DURATION_RE = /^(\d+)\s*(ms|s|m|h|d)$/i
-const DAILY_TIME_RE = /^(\d{1,2}):(\d{2})$/
-const WEEKLY_EXPR_RE = /^([A-Za-z0-7,\s]+?)\s+(\d{1,2}):(\d{2})$/
-const DAY_NAME_MAP: Record<string, number> = {
-  sun: 0, su: 0, '0': 0, '7': 0,
-  mon: 1, mo: 1, '1': 1,
-  tue: 2, tu: 2, '2': 2,
-  wed: 3, we: 3, '3': 3,
-  thu: 4, th: 4, '4': 4,
-  fri: 5, fr: 5, '5': 5,
-  sat: 6, sa: 6, '6': 6,
-}
-const MAX_DAYS_BY_MONTH: Record<number, number> = {
-  1: 31, 2: 29, 3: 31, 4: 30, 5: 31, 6: 30,
-  7: 31, 8: 31, 9: 30, 10: 31, 11: 30, 12: 31,
-}
-const DATE_FORMATTER_CACHE = new Map<string, Intl.DateTimeFormat>()
-
-function getDateFormatter(timeZone: string): Intl.DateTimeFormat {
-  let fmt = DATE_FORMATTER_CACHE.get(timeZone)
-  if (fmt === undefined) {
-    fmt = new Intl.DateTimeFormat('en-US', {
-      timeZone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      weekday: 'short',
-      hour12: false,
-    })
-    DATE_FORMATTER_CACHE.set(timeZone, fmt)
-  }
-  return fmt
-}
-
-function parseStrictInt(raw: string): number {
-  if (!INT_RE.test(raw)) throw new HttpError(400, 'invalid_schedule_expr', 'cron value must be integer')
-  return Number.parseInt(raw, 10)
-}
-
-function parseDurationMs(raw: string): number | null {
-  const trimmed = raw.trim()
-  if (INT_RE.test(trimmed)) {
-    const n = Number(trimmed)
-    return Number.isSafeInteger(n) ? n : null
-  }
-  const m = DURATION_RE.exec(trimmed)
-  if (m === null) return null
-  const amount = Number.parseInt(m[1] ?? '', 10)
-  const unit = (m[2] ?? '').toLowerCase()
-  const factor = unit === 'ms' ? 1 : unit === 's' ? 1000 : unit === 'm' ? 60_000 : unit === 'h' ? 3_600_000 : 86_400_000
-  const result = amount * factor
-  return Number.isSafeInteger(result) ? result : null
-}
-
-function parseCronField(field: string, min: number, max: number, allowSevenAsZero = false): Set<number> {
-  const values = new Set<number>()
-  const effectiveMax = allowSevenAsZero ? 7 : max
-  for (const rawPart of field.split(',')) {
-    const part = rawPart.trim()
-    if (part === '') throw new HttpError(400, 'invalid_schedule_expr', 'empty cron field segment')
-    const stepSplit = part.split('/')
-    if (stepSplit.length > 2) throw new HttpError(400, 'invalid_schedule_expr', 'invalid cron step')
-    const rangeExpr = stepSplit[0] ?? ''
-    const step = stepSplit[1] === undefined ? 1 : parseStrictInt(stepSplit[1].trim())
-    if (!Number.isSafeInteger(step) || step < 1 || step > effectiveMax - min + 1) {
-      throw new HttpError(400, 'invalid_schedule_expr', 'invalid cron step value')
-    }
-    let start: number
-    let end: number
-    if (rangeExpr === '*') {
-      start = min
-      end = max
-    } else if (rangeExpr.includes('-')) {
-      const bounds = rangeExpr.split('-')
-      if (bounds.length !== 2) throw new HttpError(400, 'invalid_schedule_expr', 'invalid cron range')
-      start = parseStrictInt((bounds[0] ?? '').trim())
-      end = parseStrictInt((bounds[1] ?? '').trim())
-    } else {
-      start = parseStrictInt(rangeExpr.trim())
-      end = start
-    }
-    if (start < min || end > effectiveMax || start > end) {
-      throw new HttpError(400, 'invalid_schedule_expr', 'cron value out of range')
-    }
-    for (let v = start; v <= end; v += step) {
-      values.add(allowSevenAsZero && v === 7 ? 0 : v)
-    }
-  }
-  if (values.size === 0) throw new HttpError(400, 'invalid_schedule_expr', 'cron field matched no values')
-  return values
-}
-
-interface ParsedCron {
-  minutes: Set<number>
-  hours: Set<number>
-  daysOfMonth: Set<number>
-  months: Set<number>
-  daysOfWeek: Set<number>
-  domAny: boolean
-  dowAny: boolean
-}
-
-function parseCron(expr: string): ParsedCron {
-  const parts = expr.trim().split(/\s+/u)
-  if (parts.length !== 5) {
-    throw new HttpError(400, 'invalid_schedule_expr', 'cron expression must have 5 fields')
-  }
-  const [m, h, dom, mon, dow] = parts as [string, string, string, string, string]
-  const parsed: ParsedCron = {
-    minutes: parseCronField(m, 0, 59),
-    hours: parseCronField(h, 0, 23),
-    daysOfMonth: parseCronField(dom, 1, 31),
-    months: parseCronField(mon, 1, 12),
-    daysOfWeek: parseCronField(dow, 0, 6, true),
-    domAny: dom.trim() === '*',
-    dowAny: dow.trim() === '*',
-  }
-  if (!parsed.domAny && parsed.dowAny) {
-    let hasValidCalendarDay = false
-    for (const month of parsed.months) {
-      const maxDay = MAX_DAYS_BY_MONTH[month] ?? 31
-      for (const day of parsed.daysOfMonth) {
-        if (day <= maxDay) {
-          hasValidCalendarDay = true
-          break
-        }
-      }
-      if (hasValidCalendarDay) break
-    }
-    if (!hasValidCalendarDay) {
-      throw new HttpError(400, 'invalid_schedule_expr', 'cron month/day combination never occurs on calendar')
-    }
-  }
-  return parsed
-}
-
-const WEEKDAY_INDEX: Record<string, number> = {
-  Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6,
-}
-
-function localParts(ms: number, timeZone: string): { year: number; month: number; day: number; hour: number; minute: number; weekday: number } {
-  const parts = getDateFormatter(timeZone).formatToParts(new Date(ms))
-  const get = (type: string): string => parts.find(p => p.type === type)?.value ?? ''
-  const rawHour = Number.parseInt(get('hour'), 10)
-  return {
-    year: Number.parseInt(get('year'), 10),
-    month: Number.parseInt(get('month'), 10),
-    day: Number.parseInt(get('day'), 10),
-    hour: rawHour === 24 ? 0 : rawHour,
-    minute: Number.parseInt(get('minute'), 10),
-    weekday: WEEKDAY_INDEX[get('weekday')] ?? 0,
-  }
-}
-
-function matchesCron(cron: ParsedCron, parts: ReturnType<typeof localParts>): boolean {
-  if (!cron.months.has(parts.month) || !cron.hours.has(parts.hour) || !cron.minutes.has(parts.minute)) {
-    return false
-  }
-  const domMatch = cron.daysOfMonth.has(parts.day)
-  const dowMatch = cron.daysOfWeek.has(parts.weekday)
-  if (cron.domAny && cron.dowAny) return true
-  if (cron.domAny) return dowMatch
-  if (cron.dowAny) return domMatch
-  return domMatch || dowMatch
-}
-
-function findNextCronMs(
-  cronExpr: string,
-  timeZone: string,
-  afterMs: number,
-  budget?: { remaining: number },
-): number | null {
-  const candidateLocalKey = (ms: number): string => {
-    const p = localParts(ms, timeZone)
-    return `${String(p.year)}-${String(p.month)}-${String(p.day)} ${String(p.hour)}:${String(p.minute)}`
-  }
-  const afterLocalKey = candidateLocalKey(afterMs)
-  const cron = parseCron(cronExpr)
-  // Start at the next whole minute strictly after `afterMs`.
-  let candidate = (Math.floor(afterMs / 60_000) + 1) * 60_000
-  // Cover at least 4 full years + 2 days so leap-year Feb 29 schedules always resolve.
-  const limitMs = afterMs + (4 * 366 + 2) * 86_400_000
-  const maxIterations = 25_000
-  for (let i = 0; i < maxIterations && candidate <= limitMs; i += 1) {
-    if (budget !== undefined) {
-      if (budget.remaining <= 0) return null
-      budget.remaining -= 1
-    }
-    const parts = localParts(candidate, timeZone)
-    if (!cron.months.has(parts.month)) {
-      // Advance in DST-safe multi-hour jumps across non-matching dates.
-      const jumpMinutes = parts.hour < 22 ? (22 - parts.hour) * 60 - parts.minute : 60 - parts.minute
-      candidate += jumpMinutes * 60_000
-      continue
-    }
-    const dayOk = (cron.domAny && cron.dowAny)
-      || (cron.domAny && cron.daysOfWeek.has(parts.weekday))
-      || (cron.dowAny && cron.daysOfMonth.has(parts.day))
-      || (!cron.domAny && !cron.dowAny && (cron.daysOfMonth.has(parts.day) || cron.daysOfWeek.has(parts.weekday)))
-    if (!dayOk) {
-      const jumpMinutes = parts.hour < 22 ? (22 - parts.hour) * 60 - parts.minute : 60 - parts.minute
-      candidate += jumpMinutes * 60_000
-      continue
-    }
-    if (!cron.hours.has(parts.hour)) {
-      candidate += (60 - parts.minute) * 60_000
-      continue
-    }
-    // Skip repeated wall-clock minute during autumn DST fallback so cron fires once per local wall time.
-    const isFallbackSecondOccurrence = (): boolean => {
-      const sameWall = (probeMs: number): boolean => {
-        const prev = localParts(probeMs, timeZone)
-        return prev.year === parts.year && prev.month === parts.month && prev.day === parts.day && prev.hour === parts.hour && prev.minute === parts.minute
-      }
-      return sameWall(candidate - 3_600_000) || sameWall(candidate - 1_800_000)
-    }
-    const localKey = `${String(parts.year)}-${String(parts.month)}-${String(parts.day)} ${String(parts.hour)}:${String(parts.minute)}`
-    if (matchesCron(cron, parts) && localKey !== afterLocalKey && !isFallbackSecondOccurrence()) return candidate
-    candidate += 60_000
-  }
-  return null
-}
-
-function parseJsonObjectSafe(raw: string): Record<string, unknown> | undefined {
-  try {
-    const parsed: unknown = JSON.parse(raw)
-    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? parsed as Record<string, unknown>
-      : undefined
-  } catch {
-    return undefined
-  }
-}
-
-function parseDailyExpr(trimmed: string): { hour: number; minute: number } {
-  const obj = parseJsonObjectSafe(trimmed)
-  if (obj !== undefined) {
-    if (typeof obj['hour'] !== 'number' || typeof obj['minute'] !== 'number' || !Number.isInteger(obj['hour']) || !Number.isInteger(obj['minute'])) {
-      throw new HttpError(400, 'invalid_schedule_expr', 'daily JSON requires integer hour and minute')
-    }
-    if (obj['hour'] < 0 || obj['hour'] > 23 || obj['minute'] < 0 || obj['minute'] > 59) {
-      throw new HttpError(400, 'invalid_schedule_expr', 'daily hour/minute out of range')
-    }
-    return { hour: obj['hour'], minute: obj['minute'] }
-  }
-  const m = DAILY_TIME_RE.exec(trimmed)
-  if (m === null) {
-    throw new HttpError(400, 'invalid_schedule_expr', 'daily schedule must be HH:mm or {"hour":H,"minute":M}')
-  }
-  const hour = Number.parseInt(m[1] ?? '', 10)
-  const minute = Number.parseInt(m[2] ?? '', 10)
-  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
-    throw new HttpError(400, 'invalid_schedule_expr', 'daily hour/minute out of range')
-  }
-  return { hour, minute }
-}
-
-function parseWeeklyExpr(trimmed: string): { hour: number; minute: number; daysOfWeek: number[] } {
-  const obj = parseJsonObjectSafe(trimmed)
-  if (obj !== undefined) {
-    if (typeof obj['hour'] !== 'number' || typeof obj['minute'] !== 'number' || !Number.isInteger(obj['hour']) || !Number.isInteger(obj['minute'])) {
-      throw new HttpError(400, 'invalid_schedule_expr', 'weekly JSON requires integer hour and minute')
-    }
-    if (obj['hour'] < 0 || obj['hour'] > 23 || obj['minute'] < 0 || obj['minute'] > 59) {
-      throw new HttpError(400, 'invalid_schedule_expr', 'weekly hour/minute out of range')
-    }
-    if (!Array.isArray(obj['daysOfWeek']) || obj['daysOfWeek'].length === 0) {
-      throw new HttpError(400, 'invalid_schedule_expr', 'weekly JSON requires non-empty daysOfWeek array')
-    }
-    const days = new Set<number>()
-    for (const d of obj['daysOfWeek']) {
-      if (typeof d === 'number' && Number.isInteger(d) && d >= 0 && d <= 7) {
-        days.add(d === 7 ? 0 : d)
-      } else if (typeof d === 'string') {
-        const mapped = DAY_NAME_MAP[d.trim().toLowerCase()]
-        if (mapped === undefined) throw new HttpError(400, 'invalid_schedule_expr', 'invalid weekday: ' + d)
-        days.add(mapped)
-      } else {
-        throw new HttpError(400, 'invalid_schedule_expr', 'invalid weekday in daysOfWeek')
-      }
-    }
-    return { hour: obj['hour'], minute: obj['minute'], daysOfWeek: [...days].sort((a, b) => a - b) }
-  }
-  const m = WEEKLY_EXPR_RE.exec(trimmed)
-  if (m === null) {
-    throw new HttpError(400, 'invalid_schedule_expr', 'weekly schedule must be "MON,WED 09:00" or JSON')
-  }
-  const dayTokens = (m[1] ?? '').split(',').map(s => s.trim()).filter(Boolean)
-  if (dayTokens.length === 0) throw new HttpError(400, 'invalid_schedule_expr', 'weekly schedule requires at least one weekday')
-  const days = new Set<number>()
-  for (const tok of dayTokens) {
-    const mapped = DAY_NAME_MAP[tok.toLowerCase()]
-    if (mapped === undefined) throw new HttpError(400, 'invalid_schedule_expr', 'invalid weekday: ' + tok)
-    days.add(mapped)
-  }
-  const hour = Number.parseInt(m[2] ?? '', 10)
-  const minute = Number.parseInt(m[3] ?? '', 10)
-  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
-    throw new HttpError(400, 'invalid_schedule_expr', 'weekly hour/minute out of range')
-  }
-  return { hour, minute, daysOfWeek: [...days].sort((a, b) => a - b) }
-}
-
-interface ParsedRRule {
-  freq: 'DAILY' | 'WEEKLY' | 'MONTHLY'
-  interval: number
-  byHour: Set<number>
-  byMinute: Set<number>
-  byDay: Set<number> | null
-  byMonthDay: Set<number> | null
-  untilMs: number | null
-}
-
-function parseRRuleUntil(raw: string): number {
-  const basic = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/i.exec(raw.trim())
-  if (basic !== null) {
-    const iso = `${basic[1]}-${basic[2]}-${basic[3]}T${basic[4]}:${basic[5]}:${basic[6]}Z`
-    const ms = Date.parse(iso)
-    if (Number.isFinite(ms)) return ms
-  }
-  const ms = Date.parse(raw.trim())
-  if (!Number.isFinite(ms)) throw new HttpError(400, 'invalid_schedule_expr', 'invalid RRULE UNTIL timestamp')
-  return ms
-}
-
-function parseRRule(trimmed: string): ParsedRRule {
-  const body = trimmed.replace(/^RRULE:/i, '').trim()
-  if (body === '') throw new HttpError(400, 'invalid_schedule_expr', 'empty RRULE expression')
-  const kv = new Map<string, string>()
-  for (const seg of body.split(';')) {
-    const s = seg.trim()
-    if (s === '') continue
-    const eq = s.indexOf('=')
-    if (eq <= 0) throw new HttpError(400, 'invalid_schedule_expr', 'invalid RRULE segment: ' + s)
-    const k = s.slice(0, eq).trim().toUpperCase()
-    const v = s.slice(eq + 1).trim()
-    if (v === '') throw new HttpError(400, 'invalid_schedule_expr', 'empty RRULE value for ' + k)
-    kv.set(k, v)
-  }
-  const freqRaw = (kv.get('FREQ') ?? '').toUpperCase()
-  if (freqRaw !== 'DAILY' && freqRaw !== 'WEEKLY' && freqRaw !== 'MONTHLY') {
-    throw new HttpError(400, 'invalid_schedule_expr', 'RRULE FREQ must be DAILY, WEEKLY, or MONTHLY')
-  }
-  const allowedKeys = new Set(['FREQ', 'INTERVAL', 'BYHOUR', 'BYMINUTE', 'BYDAY', 'BYMONTHDAY', 'UNTIL'])
-  for (const k of kv.keys()) {
-    if (!allowedKeys.has(k)) throw new HttpError(400, 'invalid_schedule_expr', 'unsupported RRULE parameter: ' + k)
-  }
-  const intervalRaw = kv.get('INTERVAL')
-  const interval = intervalRaw === undefined ? 1 : parseStrictInt(intervalRaw)
-  if (interval < 1 || interval > 366) throw new HttpError(400, 'invalid_schedule_expr', 'RRULE INTERVAL out of range')
-  const byHour = kv.has('BYHOUR') ? parseCronField(kv.get('BYHOUR') as string, 0, 23) : new Set([0])
-  const byMinute = kv.has('BYMINUTE') ? parseCronField(kv.get('BYMINUTE') as string, 0, 59) : new Set([0])
-  let byDay: Set<number> | null = null
-  if (kv.has('BYDAY')) {
-    byDay = new Set<number>()
-    for (const tok of (kv.get('BYDAY') as string).split(',')) {
-      const mapped = DAY_NAME_MAP[tok.trim().toLowerCase()]
-      if (mapped === undefined) throw new HttpError(400, 'invalid_schedule_expr', 'invalid RRULE BYDAY: ' + tok)
-      byDay.add(mapped)
-    }
-    if (byDay.size === 0) throw new HttpError(400, 'invalid_schedule_expr', 'empty RRULE BYDAY')
-  }
-  let byMonthDay: Set<number> | null = null
-  if (kv.has('BYMONTHDAY')) {
-    byMonthDay = parseCronField(kv.get('BYMONTHDAY') as string, 1, 31)
-  }
-  const untilMs = kv.has('UNTIL') ? parseRRuleUntil(kv.get('UNTIL') as string) : null
-  return { freq: freqRaw, interval, byHour, byMinute, byDay, byMonthDay, untilMs }
-}
-
-function findNextRRuleMs(
-  rruleExpr: string,
-  timeZone: string,
-  afterMs: number,
-  budget?: { remaining: number },
-): number | null {
-  const rule = parseRRule(rruleExpr)
-  if (rule.untilMs !== null && afterMs >= rule.untilMs) return null
-  const anchor = localParts(afterMs, timeZone)
-  const anchorDayOrdinal = Math.floor(Date.UTC(anchor.year, anchor.month - 1, anchor.day) / 86_400_000)
-  const anchorWeekOrdinal = Math.floor((anchorDayOrdinal - anchor.weekday) / 7)
-  const anchorMonthOrdinal = anchor.year * 12 + (anchor.month - 1)
-
-  let candidate = (Math.floor(afterMs / 60_000) + 1) * 60_000
-  const maxLimit = rule.untilMs !== null ? Math.min(rule.untilMs, afterMs + (4 * 366 + 2) * 86_400_000) : afterMs + (4 * 366 + 2) * 86_400_000
-  const maxIterations = 25_000
-  for (let i = 0; i < maxIterations && candidate <= maxLimit; i += 1) {
-    if (budget !== undefined) {
-      if (budget.remaining <= 0) return null
-      budget.remaining -= 1
-    }
-    const parts = localParts(candidate, timeZone)
-    const dayOrdinal = Math.floor(Date.UTC(parts.year, parts.month - 1, parts.day) / 86_400_000)
-    let freqDayOk = true
-    if (rule.freq === 'DAILY') {
-      freqDayOk = ((dayOrdinal - anchorDayOrdinal) % rule.interval) === 0
-    } else if (rule.freq === 'WEEKLY') {
-      const weekOrdinal = Math.floor((dayOrdinal - parts.weekday) / 7)
-      freqDayOk = ((weekOrdinal - anchorWeekOrdinal) % rule.interval) === 0
-        && (rule.byDay !== null ? rule.byDay.has(parts.weekday) : parts.weekday === anchor.weekday)
-    } else {
-      const monthOrdinal = parts.year * 12 + (parts.month - 1)
-      freqDayOk = ((monthOrdinal - anchorMonthOrdinal) % rule.interval) === 0
-        && (rule.byMonthDay !== null ? rule.byMonthDay.has(parts.day) : parts.day === anchor.day)
-    }
-    if (freqDayOk && rule.byDay !== null && rule.freq !== 'WEEKLY' && !rule.byDay.has(parts.weekday)) {
-      freqDayOk = false
-    }
-    if (freqDayOk && rule.byMonthDay !== null && rule.freq !== 'MONTHLY' && !rule.byMonthDay.has(parts.day)) {
-      freqDayOk = false
-    }
-    if (!freqDayOk) {
-      const jumpMinutes = parts.hour < 22 ? (22 - parts.hour) * 60 - parts.minute : 60 - parts.minute
-      candidate += jumpMinutes * 60_000
-      continue
-    }
-    if (!rule.byHour.has(parts.hour)) {
-      candidate += (60 - parts.minute) * 60_000
-      continue
-    }
-    if (rule.byMinute.has(parts.minute)) return candidate
-    candidate += 60_000
-  }
-  return null
-}
-
-const LOCAL_AT_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/u
-
-function parseAtExprMs(trimmed: string, timeZone: string): number {
-  if (INT_RE.test(trimmed)) return Number(trimmed)
-  const localMatch = LOCAL_AT_RE.exec(trimmed)
-  if (localMatch !== null) {
-    const year = Number(localMatch[1])
-    const month = Number(localMatch[2])
-    const day = Number(localMatch[3])
-    const hour = Number(localMatch[4])
-    const minute = Number(localMatch[5])
-    const second = Number(localMatch[6] ?? '0')
-    if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
-      return Number.NaN
-    }
-    const targetWallMs = Date.UTC(year, month - 1, day, hour, minute, second)
-    let guess = targetWallMs
-    for (let i = 0; i < 4; i += 1) {
-      const p = localParts(guess, timeZone)
-      const wallMs = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, second)
-      const diff = targetWallMs - wallMs
-      if (diff === 0) break
-      guess += diff
-    }
-    const verified = localParts(guess, timeZone)
-    if (verified.year !== year || verified.month !== month || verified.day !== day || verified.hour !== hour || verified.minute !== minute) {
-      return Number.NaN
-    }
-    return guess
-  }
-  return Date.parse(trimmed)
-}
-
-export function validateScheduleExpr(kind: ScheduleKind, expr: string, timeZone: string): void {
-  const trimmed = expr.trim()
-  if (trimmed === '' || trimmed.length > 512) {
-    throw new HttpError(400, 'invalid_schedule_expr', 'schedule expression is required')
-  }
-  validateTimeZone(timeZone)
-  if (kind === 'cron') {
-    parseCron(trimmed)
-    return
-  }
-  if (kind === 'at') {
-    const parsedMs = parseAtExprMs(trimmed, timeZone)
-    if (!Number.isFinite(parsedMs)) throw new HttpError(400, 'invalid_schedule_expr', 'invalid timestamp for at schedule')
-    return
-  }
-  if (kind === 'every') {
-    const obj = parseJsonObjectSafe(trimmed)
-    const intervalMs = obj !== undefined && typeof obj['intervalMs'] === 'number'
-      ? obj['intervalMs']
-      : parseDurationMs(trimmed)
-    if (intervalMs === null || !Number.isFinite(intervalMs) || intervalMs < 60_000) {
-      throw new HttpError(400, 'invalid_schedule_expr', 'every schedule interval must be at least 60 seconds')
-    }
-    return
-  }
-  if (kind === 'after') {
-    const obj = parseJsonObjectSafe(trimmed)
-    const delayMs = obj !== undefined && typeof obj['delayMs'] === 'number'
-      ? obj['delayMs']
-      : parseDurationMs(trimmed)
-    if (delayMs === null || !Number.isFinite(delayMs) || delayMs < 1_000 || delayMs > 365 * 86_400_000) {
-      throw new HttpError(400, 'invalid_schedule_expr', 'after schedule delay must be 1s to 365d')
-    }
-    return
-  }
-  if (kind === 'daily') {
-    parseDailyExpr(trimmed)
-    return
-  }
-  if (kind === 'weekly') {
-    parseWeeklyExpr(trimmed)
-    return
-  }
-  if (kind === 'rrule') {
-    parseRRule(trimmed)
-  }
-}
-
-const ONE_SHOT_SCHEDULE_KINDS: ReadonlySet<ScheduleKind> = new Set(['at', 'after'])
-
 const PERMISSION_RANK: Record<TaskRunPermissionMode, number> = {
   'read-only': 0,
   'workspace-write': 1,
@@ -806,52 +309,6 @@ function resolveEffectiveTimeoutSeconds(queued?: number | null, jobTimeout?: num
   return 1800
 }
 
-export function computeNextRunAfterFire(kind: ScheduleKind, expr: string, timeZone: string, firedAtMs = Date.now()): number | null {
-  if (ONE_SHOT_SCHEDULE_KINDS.has(kind)) return null
-  return computeNextRunAt(kind, expr, timeZone, firedAtMs)
-}
-
-export function computeNextRunAt(
-  kind: ScheduleKind,
-  expr: string,
-  timeZone: string,
-  afterMs = Date.now(),
-  budget?: { remaining: number },
-): number | null {
-  const trimmed = expr.trim()
-  if (kind === 'cron') return findNextCronMs(trimmed, timeZone, afterMs, budget)
-  if (kind === 'every') {
-    const obj = parseJsonObjectSafe(trimmed)
-    const intervalMs = obj !== undefined && typeof obj['intervalMs'] === 'number'
-      ? obj['intervalMs']
-      : parseDurationMs(trimmed)
-    return intervalMs !== null && Number.isFinite(intervalMs) && intervalMs >= 60_000 ? afterMs + Math.floor(intervalMs) : null
-  }
-  if (kind === 'at') {
-    const ms = parseAtExprMs(trimmed, timeZone)
-    return Number.isFinite(ms) && ms > afterMs ? ms : null
-  }
-  if (kind === 'after') {
-    const obj = parseJsonObjectSafe(trimmed)
-    const delayMs = obj !== undefined && typeof obj['delayMs'] === 'number'
-      ? obj['delayMs']
-      : parseDurationMs(trimmed)
-    return delayMs !== null && Number.isFinite(delayMs) && delayMs >= 1_000 ? afterMs + Math.floor(delayMs) : null
-  }
-  if (kind === 'daily') {
-    const parsed = parseDailyExpr(trimmed)
-    return findNextCronMs(`${parsed.minute} ${parsed.hour} * * *`, timeZone, afterMs, budget)
-  }
-  if (kind === 'weekly') {
-    const parsed = parseWeeklyExpr(trimmed)
-    return findNextCronMs(`${parsed.minute} ${parsed.hour} * * ${parsed.daysOfWeek.join(',')}`, timeZone, afterMs, budget)
-  }
-  if (kind === 'rrule') {
-    return findNextRRuleMs(trimmed, timeZone, afterMs, budget)
-  }
-  return null
-}
-
 export function isRunnerOnline(
   runner: Pick<RunnerRow, 'status' | 'last_seen_at'>,
   now = Date.now(),
@@ -859,27 +316,6 @@ export function isRunnerOnline(
   return runner.status === 'active'
     && runner.last_seen_at !== null
     && (now - Number(runner.last_seen_at)) <= RUNNER_ONLINE_WINDOW_MS
-}
-
-export function previewScheduleRuns(
-  kind: ScheduleKind,
-  expr: string,
-  timeZone: string,
-  count = 3,
-  now = Date.now(),
-): number[] {
-  validateScheduleExpr(kind, expr, timeZone)
-  const limit = ONE_SHOT_SCHEDULE_KINDS.has(kind) ? 1 : Math.max(1, Math.min(10, Math.floor(count)))
-  const out: number[] = []
-  const budget = { remaining: 25_000 }
-  let cursor = now
-  for (let i = 0; i < limit && budget.remaining > 0; i += 1) {
-    const next = computeNextRunAt(kind, expr, timeZone, cursor, budget)
-    if (next === null || !Number.isFinite(next) || next <= cursor) break
-    out.push(next)
-    cursor = next
-  }
-  return out
 }
 
 function parseEd25519Spki(base64Key: string): { key: KeyObject; canonicalBase64: string } {
@@ -920,6 +356,9 @@ export interface AutomationStoreDeps {
   leaseTtlMs?: number
   queueTimeoutMs?: number
   onRunTerminal?: (run: TaskRunRow) => Promise<void> | void
+  onCloseRunBrowser?: (runId: string) => Promise<void> | void
+  onNotifyRunTerminal?: (run: TaskRunRow) => Promise<void> | void
+  onAdvanceImSession?: (run: TaskRunRow) => Promise<void> | void
   onRunEvents?: (
     run: TaskRunRow,
     events: ReadonlyArray<{ readonly eventType: string; readonly severity: string; readonly payload: Record<string, unknown> }>,
@@ -946,7 +385,23 @@ function expandRunStatusFilter(raw: string): string[] {
 }
 
 export function createAutomationStore(deps: AutomationStoreDeps) {
-  const { db, tenantId, artifactsDir, store, composer, metering, knowledgeStore, gateway, sealer, approvalStore, onRunTerminal, onRunEvents } = deps
+  const {
+    db,
+    tenantId,
+    artifactsDir,
+    store,
+    composer,
+    metering,
+    knowledgeStore,
+    gateway,
+    sealer,
+    approvalStore,
+    onRunTerminal,
+    onCloseRunBrowser,
+    onNotifyRunTerminal,
+    onAdvanceImSession,
+    onRunEvents,
+  } = deps
   const leaseTtlMs = deps.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS
   const queueTimeoutMs = deps.queueTimeoutMs ?? (24 * 60 * 60_000)
   const MAX_REVOKE_RETRIES_PER_TICK = 5
@@ -954,12 +409,66 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
   const MAX_REVOKE_RETRY_STATE_ENTRIES = 2000
   const REVOKE_RETRY_BASE_BACKOFF_MS = 60_000
   const REVOKE_RETRY_MAX_BACKOFF_MS = 15 * 60_000
+  const MAX_POLL_CURSORS = 1_000
+  const MAX_POST_ACTION_ATTEMPTS = 8
+  const POST_ACTION_CLAIM_LEASE_MS = 30_000
   const revokeRetryState = new Map<string, { attempts: number; nextRetryAt: number }>()
   const schedulerJobFailures = new Map<string, number>()
+  const runnerPollCursors = new Map<string, { queuedAt: number; id: string }>()
+  const devicePollCursors = new Map<string, { queuedAt: number; id: string }>()
+
+  type PostActionKind = 'kb_archive' | 'im_notify' | 'im_session_advance' | 'litellm_revoke'
+  interface TaskRunPostActionRow {
+    id: string
+    tenant_id: string
+    run_id: string
+    action_kind: PostActionKind
+    status: 'pending' | 'done' | 'failed'
+    attempts: number
+    next_attempt_at: number
+    last_error: string | null
+    result_json: string | null
+    created_at: number
+    updated_at: number
+    finished_at: number | null
+  }
+
+  function rememberPollCursor(
+    map: Map<string, { queuedAt: number; id: string }>,
+    key: string,
+    cursor: { queuedAt: number; id: string } | undefined,
+  ): void {
+    map.delete(key)
+    if (cursor === undefined) return
+    map.set(key, cursor)
+    if (map.size > MAX_POLL_CURSORS) {
+      const oldest = map.keys().next().value
+      if (oldest !== undefined) map.delete(oldest)
+    }
+  }
 
   const emitRunTerminal = (run: TaskRunRow | undefined): void => {
-    if (onRunTerminal === undefined || run === undefined) return
-    void Promise.resolve().then(() => onRunTerminal(run)).catch((err: unknown) => {
+    if (run === undefined) return
+    const hasSplit = onCloseRunBrowser !== undefined || onNotifyRunTerminal !== undefined || onAdvanceImSession !== undefined
+    if (!hasSplit && onRunTerminal === undefined) return
+    void Promise.resolve().then(async () => {
+      if (hasSplit) {
+        if (onCloseRunBrowser !== undefined) {
+          await Promise.resolve(onCloseRunBrowser(run.id)).catch(() => undefined)
+        }
+        if (run.status === 'handed_off') return
+        if (onNotifyRunTerminal !== undefined) {
+          await Promise.resolve(onNotifyRunTerminal(run)).catch(() => undefined)
+        }
+        if (onAdvanceImSession !== undefined) {
+          await Promise.resolve(onAdvanceImSession(run)).catch(() => undefined)
+        }
+        return
+      }
+      if (onRunTerminal !== undefined) {
+        await onRunTerminal(run)
+      }
+    }).catch((err: unknown) => {
       console.warn('[automation] onRunTerminal callback failed:', run.id, err instanceof Error ? err.message : String(err))
     })
   }
@@ -1028,34 +537,76 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     }
     if (clearSealed) {
       await db.run('UPDATE task_runs SET gateway_key_sealed = NULL WHERE tenant_id = $1 AND id = $2', [tenantId, runId])
+      await db.run(
+        `UPDATE task_run_post_actions
+         SET status = 'done', last_error = NULL, updated_at = $1, finished_at = $1
+         WHERE tenant_id = $2 AND run_id = $3 AND action_kind = 'litellm_revoke' AND status = 'pending'`,
+        [Date.now(), tenantId, runId],
+      )
       revokeRetryState.delete(runId)
     }
     return clearSealed
   }
 
-  async function summarizeRunUsage(runId: string): Promise<{ inputTokens: number; cacheReadTokens: number; outputTokens: number; costMicros: number; mcpCalls: number }> {
-    await metering.flush()
-    const [llm, mcp] = await Promise.all([
-      db.get<{ input_tokens: number; cache_read_tokens: number; output_tokens: number; cost_micros: number }>(
-        `SELECT COALESCE(SUM(input_tokens), 0) AS input_tokens,
-                COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-                COALESCE(SUM(output_tokens), 0) AS output_tokens,
-                COALESCE(SUM(COALESCE(cost_micros, 0)), 0) AS cost_micros
-         FROM gateway_requests WHERE tenant_id = $1 AND run_id = $2`,
+  async function summarizeRunUsageInTx(
+    tx: Pick<Db, 'get' | 'all'>,
+    runId: string,
+  ): Promise<{ inputTokens: number; cacheReadTokens: number; outputTokens: number; costMicros: number; mcpCalls: number }> {
+    const llm = await tx.get<{ input_tokens: number; cache_read_tokens: number; output_tokens: number; cost_micros: number }>(
+      `SELECT COALESCE(SUM(input_tokens), 0) AS input_tokens,
+              COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+              COALESCE(SUM(output_tokens), 0) AS output_tokens,
+              COALESCE(SUM(COALESCE(cost_micros, 0)), 0) AS cost_micros
+       FROM gateway_requests WHERE tenant_id = $1 AND run_id = $2`,
+      [tenantId, runId],
+    )
+    const mcp = await tx.get<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM mcp_requests WHERE tenant_id = $1 AND run_id = $2 AND method = 'tools/call'",
+      [tenantId, runId],
+    )
+    let inputTokens = Number(llm?.input_tokens ?? 0)
+    let cacheReadTokens = Number(llm?.cache_read_tokens ?? 0)
+    let outputTokens = Number(llm?.output_tokens ?? 0)
+    if (inputTokens === 0 && cacheReadTokens === 0 && outputTokens === 0) {
+      const nonNegInt = (val: unknown): number => {
+        const n = typeof val === 'number' ? val : Number(val)
+        return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
+      }
+      const usageRows = await tx.all<{ payload_json: string }>(
+        `SELECT payload_json FROM task_run_events
+         WHERE tenant_id = $1 AND run_id = $2 AND channel = 'ledger'
+           AND event_type IN ('assistant/message', 'compaction/summary')`,
         [tenantId, runId],
-      ),
-      db.get<{ n: number }>(
-        "SELECT COUNT(*) AS n FROM mcp_requests WHERE tenant_id = $1 AND run_id = $2 AND method = 'tools/call'",
-        [tenantId, runId],
-      ),
-    ])
+      )
+      for (const row of usageRows) {
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(row.payload_json)
+        } catch (_malformedUsagePayload) {
+          // Malformed event payload JSON is ignored during fallback token aggregation.
+          continue
+        }
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+        const usageObj = (parsed as Record<string, unknown>)['usage']
+        if (usageObj === null || typeof usageObj !== 'object' || Array.isArray(usageObj)) continue
+        const rec = usageObj as Record<string, unknown>
+        inputTokens += nonNegInt(rec['inputTokens'] ?? rec['input_tokens'])
+        cacheReadTokens += nonNegInt(rec['cacheReadTokens'] ?? rec['cache_read_tokens'])
+        outputTokens += nonNegInt(rec['outputTokens'] ?? rec['output_tokens'])
+      }
+    }
     return {
-      inputTokens: Number(llm?.input_tokens ?? 0),
-      cacheReadTokens: Number(llm?.cache_read_tokens ?? 0),
-      outputTokens: Number(llm?.output_tokens ?? 0),
+      inputTokens,
+      cacheReadTokens,
+      outputTokens,
       costMicros: Number(llm?.cost_micros ?? 0),
       mcpCalls: Number(mcp?.n ?? 0),
     }
+  }
+
+  async function summarizeRunUsage(runId: string): Promise<{ inputTokens: number; cacheReadTokens: number; outputTokens: number; costMicros: number; mcpCalls: number }> {
+    await metering.flush()
+    return summarizeRunUsageInTx(db, runId)
   }
 
   // ---------- runner tokens & runners ----------
@@ -1471,11 +1022,27 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
       || existing.schedule_expr !== scheduleExpr
       || existing.time_zone !== timeZone
       || (existing.enabled === 0 && enabled)
-    const nextRunAt = !enabled
-      ? null
-      : (existing !== undefined && !scheduleChanged
-          ? existing.next_run_at
-          : computeNextRunAt(scheduleKind, scheduleExpr, timeZone, now))
+    let nextRunAt: number | null = null
+    if (enabled) {
+      if (existing !== undefined && !scheduleChanged) {
+        nextRunAt = existing.next_run_at !== null && isSafeScheduleEpochMs(Number(existing.next_run_at))
+          ? Number(existing.next_run_at)
+          : null
+        if (nextRunAt === null) {
+          const resolved = resolveNextRunAt(scheduleKind, scheduleExpr, timeZone, now)
+          if (resolved.status !== 'ok') {
+            throw new HttpError(400, 'schedule_no_future_run', 'enabled schedule has no future trigger time', { reason: resolved.reason })
+          }
+          nextRunAt = resolved.nextRunAt
+        }
+      } else {
+        const resolved = resolveNextRunAt(scheduleKind, scheduleExpr, timeZone, now)
+        if (resolved.status !== 'ok') {
+          throw new HttpError(400, 'schedule_no_future_run', 'enabled schedule has no future trigger time', { reason: resolved.reason })
+        }
+        nextRunAt = resolved.nextRunAt
+      }
+    }
     const jobId = existing?.id ?? newId('job')
     if (existing === undefined) {
       await db.run(
@@ -1613,11 +1180,64 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     return db.get<TaskRunRow>('SELECT * FROM task_runs WHERE tenant_id = $1 AND id = $2', [tenantId, id])
   }
 
-  async function listPersonalJobsByOwner(ownerUserId: string): Promise<ScheduledJobRow[]> {
+  async function listPersonalJobsByOwner(
+    ownerUserId: string,
+    options: {
+      sourceDeviceId?: string
+      cursor?: { updatedAt: number; id: string }
+      limit?: number
+    } = {},
+  ): Promise<ScheduledJobRow[]> {
+    const limit = Math.max(1, Math.min(201, Math.floor(options.limit ?? 200)))
+    const params: Param[] = [tenantId, ownerUserId]
+    const clauses: string[] = [
+      'tenant_id = $1',
+      'owner_user_id = $2',
+      "source_kind = 'personal_synced'",
+    ]
+    if (options.sourceDeviceId !== undefined && options.sourceDeviceId.trim() !== '') {
+      params.push(options.sourceDeviceId.trim())
+      clauses.push(`source_device_id = $${String(params.length)}`)
+    }
+    if (options.cursor !== undefined) {
+      params.push(options.cursor.updatedAt, options.cursor.id)
+      const uIdx = String(params.length - 1)
+      const idIdx = String(params.length)
+      clauses.push(`(updated_at < $${uIdx} OR (updated_at = $${uIdx} AND id < $${idIdx}))`)
+    }
+    params.push(limit)
     return db.all<ScheduledJobRow>(
-      "SELECT * FROM scheduled_jobs WHERE tenant_id = $1 AND owner_user_id = $2 AND source_kind = 'personal_synced' ORDER BY updated_at DESC LIMIT 200",
+      `SELECT * FROM scheduled_jobs
+       WHERE ${clauses.join(' AND ')}
+       ORDER BY updated_at DESC, id DESC
+       LIMIT $${String(params.length)}`,
+      params,
+    )
+  }
+
+  async function summarizePersonalJobDevices(ownerUserId: string): Promise<{
+    totalCount: number
+    sourceDevices: Array<{ deviceId: string; hostname: string | null; count: number }>
+  }> {
+    const rows = await db.all<{ source_device_id: string | null; hostname: string | null; n: number }>(
+      `SELECT sj.source_device_id, d.hostname, COUNT(*) AS n
+       FROM scheduled_jobs sj
+       LEFT JOIN devices d ON d.tenant_id = sj.tenant_id AND d.id = sj.source_device_id
+       WHERE sj.tenant_id = $1 AND sj.owner_user_id = $2 AND sj.source_kind = 'personal_synced'
+       GROUP BY sj.source_device_id, d.hostname
+       ORDER BY COUNT(*) DESC, sj.source_device_id ASC`,
       [tenantId, ownerUserId],
     )
+    let totalCount = 0
+    const sourceDevices: Array<{ deviceId: string; hostname: string | null; count: number }> = []
+    for (const row of rows) {
+      const count = Number(row.n ?? 0)
+      totalCount += count
+      if (row.source_device_id !== null && row.source_device_id !== '') {
+        sourceDevices.push({ deviceId: row.source_device_id, hostname: row.hostname ?? null, count })
+      }
+    }
+    return { totalCount, sourceDevices }
   }
 
   async function listRuns(filter: {
@@ -1693,17 +1313,59 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     )
   }
 
-  async function listRunEvents(runId: string, options?: { channel?: string; limit?: number }): Promise<TaskRunEventRow[]> {
+  async function listRunEvents(
+    runId: string,
+    options?: {
+      channel?: string
+      order?: 'asc' | 'desc'
+      cursor?: { occurredAt: number; seq: number; id: string }
+      limit?: number
+    },
+  ): Promise<TaskRunEventRow[]> {
     const params: Param[] = [tenantId, runId]
-    let where = 'tenant_id = $1 AND run_id = $2'
+    const clauses: string[] = ['tenant_id = $1', 'run_id = $2']
     if (options?.channel === 'ledger' || options?.channel === 'ops') {
       params.push(options.channel)
-      where += ' AND channel = $' + String(params.length)
+      clauses.push('channel = $' + String(params.length))
     }
-    const limit = Math.max(1, Math.min(1000, Math.floor(options?.limit ?? 500)))
+    const order: 'asc' | 'desc' = options?.order === 'desc' ? 'desc' : 'asc'
+    if (options?.cursor !== undefined) {
+      params.push(options.cursor.occurredAt, options.cursor.seq, options.cursor.id)
+      const tIdx = String(params.length - 2)
+      const sIdx = String(params.length - 1)
+      const iIdx = String(params.length)
+      if (order === 'desc') {
+        clauses.push(`(occurred_at < $${tIdx} OR (occurred_at = $${tIdx} AND (seq < $${sIdx} OR (seq = $${sIdx} AND id < $${iIdx}))))`)
+      } else {
+        clauses.push(`(occurred_at > $${tIdx} OR (occurred_at = $${tIdx} AND (seq > $${sIdx} OR (seq = $${sIdx} AND id > $${iIdx}))))`)
+      }
+    }
+    const limit = Math.max(1, Math.min(501, Math.floor(options?.limit ?? 500)))
+    const dir = order === 'desc' ? 'DESC' : 'ASC'
     return db.all<TaskRunEventRow>(
-      `SELECT * FROM task_run_events WHERE ${where} ORDER BY occurred_at ASC, seq ASC LIMIT ${String(limit)}`,
+      `SELECT * FROM task_run_events
+       WHERE ${clauses.join(' AND ')}
+       ORDER BY occurred_at ${dir}, seq ${dir}, id ${dir}
+       LIMIT ${String(limit)}`,
       params,
+    )
+  }
+
+  async function countRunEvents(runId: string, channel?: string): Promise<number> {
+    const params: Param[] = [tenantId, runId]
+    let where = 'tenant_id = $1 AND run_id = $2'
+    if (channel === 'ledger' || channel === 'ops') {
+      params.push(channel)
+      where += ' AND channel = $3'
+    }
+    const row = await db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM task_run_events WHERE ${where}`, params)
+    return Number(row?.n ?? 0)
+  }
+
+  async function getRunEventById(runId: string, eventId: string): Promise<TaskRunEventRow | undefined> {
+    return db.get<TaskRunEventRow>(
+      'SELECT * FROM task_run_events WHERE tenant_id = $1 AND run_id = $2 AND id = $3',
+      [tenantId, runId, eventId],
     )
   }
 
@@ -1722,67 +1384,143 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
   }
 
   async function pollNextRun(runner: RunnerRow, options?: { skillBlobs?: boolean; protocol?: number }): Promise<RunnerLeasedRun | null> {
-    const runnerLabels = new Set(parseJsonStringArray(runner.labels_json) ?? [])
+    const runnerLabelsLower = [...new Set((parseJsonStringArray(runner.labels_json) ?? []).map((l) => l.toLowerCase()))]
+    const runnerLabels = new Set(runnerLabelsLower)
     const now = Date.now()
 
     for (let attemptIdx = 0; attemptIdx < 3; attemptIdx += 1) {
-      const leased = await retryTransaction(db, async (tx) => {
+      const startCursor = runnerPollCursors.get(runner.id)
+      const leasedOutcome = await retryTransaction(db, async (tx) => {
         // Lock the runner row under READ COMMITTED so concurrent polls cannot exceed max_concurrency or lease after revocation.
         const lockedRunner = await tx.run(
           "UPDATE runners SET last_seen_at = last_seen_at WHERE tenant_id = $1 AND id = $2 AND status = 'active'",
           [tenantId, runner.id],
         )
-        if (lockedRunner !== 1) return null
+        if (lockedRunner !== 1) return { kind: 'empty' as const }
         const runnerActive = await tx.get<{ n: number }>(
           "SELECT COUNT(*) AS n FROM task_runs WHERE tenant_id = $1 AND runner_id = $2 AND status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')",
           [tenantId, runner.id],
         )
-        if (Number(runnerActive?.n ?? 0) >= Number(runner.max_concurrency)) return null
+        if (Number(runnerActive?.n ?? 0) >= Number(runner.max_concurrency)) return { kind: 'empty' as const }
 
-        const deptRows = runner.department_id !== null && runner.department_id !== ''
-          ? await tx.all<{ id: string; parent_id: string | null }>('SELECT id, parent_id FROM departments WHERE tenant_id = $1', [tenantId])
-          : []
-        const deptParent = new Map(deptRows.map(d => [d.id, d.parent_id]))
-        const inRunnerDept = (userDeptId: string | null): boolean => {
-          if (runner.department_id === null || runner.department_id === '') return true
-          if (userDeptId === null || userDeptId === '') return false
-          const seen = new Set<string>()
-          let cur: string | null = userDeptId
-          while (cur !== null && !seen.has(cur)) {
-            if (cur === runner.department_id) return true
-            seen.add(cur)
-            cur = deptParent.get(cur) ?? null
+        let allowedDeptIds: string[] | undefined
+        if (runner.department_id !== null && runner.department_id !== '') {
+          const deptRows = await tx.all<{ id: string; parent_id: string | null }>(
+            'SELECT id, parent_id FROM departments WHERE tenant_id = $1',
+            [tenantId],
+          )
+          const childrenByParent = new Map<string, string[]>()
+          for (const d of deptRows) {
+            if (d.parent_id !== null) {
+              const list = childrenByParent.get(d.parent_id) ?? []
+              list.push(d.id)
+              childrenByParent.set(d.parent_id, list)
+            }
           }
-          return false
+          const subtree = new Set<string>([runner.department_id])
+          const stack = [runner.department_id]
+          while (stack.length > 0) {
+            const cur = stack.pop()
+            if (cur === undefined) continue
+            for (const childId of childrenByParent.get(cur) ?? []) {
+              if (!subtree.has(childId)) {
+                subtree.add(childId)
+                stack.push(childId)
+              }
+            }
+          }
+          allowedDeptIds = [...subtree]
+        }
+        const allowedDeptSet = allowedDeptIds !== undefined ? new Set(allowedDeptIds) : undefined
+
+        const saturatedRows = await tx.all<{ job_id: string }>(
+          `SELECT tr.job_id
+           FROM task_runs tr
+           INNER JOIN scheduled_jobs sj ON sj.tenant_id = tr.tenant_id AND sj.id = tr.job_id
+           WHERE tr.tenant_id = $1
+             AND tr.job_id IS NOT NULL
+             AND tr.status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')
+           GROUP BY tr.job_id, sj.max_concurrency
+           HAVING COUNT(*) >= sj.max_concurrency`,
+          [tenantId],
+        )
+        const saturatedJobIds = saturatedRows.map((row) => row.job_id).slice(0, 500)
+
+        const fetchPage = async (
+          after: { queuedAt: number; id: string } | undefined,
+          before: { queuedAt: number; id: string } | undefined,
+        ): Promise<TaskRunRow[]> => {
+          const params: Param[] = [tenantId]
+          const clauses: string[] = [
+            'r.tenant_id = $1',
+            "r.status = 'queued'",
+            'r.cancelled = 0',
+            'r.device_id IS NULL',
+            'r.target_workspace_id IS NULL',
+          ]
+          const labelPred = buildJsonLabelSubsetPredicate(tx.engine, 'r.required_labels_json', runnerLabelsLower, params.length + 1)
+          clauses.push(labelPred.sql)
+          params.push(...labelPred.params)
+          if (allowedDeptIds !== undefined && allowedDeptIds.length > 0 && allowedDeptIds.length <= 500) {
+            const ph = allowedDeptIds.map((deptId) => {
+              params.push(deptId)
+              return '$' + String(params.length)
+            }).join(', ')
+            clauses.push(`u.department_id IN (${ph})`)
+          }
+          if (saturatedJobIds.length > 0) {
+            const ph = saturatedJobIds.map((jobId) => {
+              params.push(jobId)
+              return '$' + String(params.length)
+            }).join(', ')
+            clauses.push(`(r.job_id IS NULL OR r.job_id NOT IN (${ph}))`)
+          }
+          if (after !== undefined) {
+            params.push(after.queuedAt, after.id)
+            const qIdx = String(params.length - 1)
+            const idIdx = String(params.length)
+            clauses.push(`(r.queued_at > $${qIdx} OR (r.queued_at = $${qIdx} AND r.id > $${idIdx}))`)
+          }
+          if (before !== undefined) {
+            params.push(before.queuedAt, before.id)
+            const qIdx = String(params.length - 1)
+            const idIdx = String(params.length)
+            clauses.push(`(r.queued_at < $${qIdx} OR (r.queued_at = $${qIdx} AND r.id <= $${idIdx}))`)
+          }
+          return tx.all<TaskRunRow>(
+            `SELECT r.*
+             FROM task_runs r
+             INNER JOIN users u ON u.tenant_id = r.tenant_id AND u.id = r.user_id AND u.status = 'active'
+             WHERE ${clauses.join(' AND ')}
+             ORDER BY r.queued_at ASC, r.id ASC
+             LIMIT ${String(POLL_CANDIDATE_LIMIT)}`,
+            params,
+          )
         }
 
-        let cursorQueuedAt: number | null = null
-        let cursorId: string | null = null
-        for (let page = 0; page < POLL_MAX_PAGES; page += 1) {
-          const candidates: TaskRunRow[] = cursorQueuedAt === null || cursorId === null
-            ? await tx.all<TaskRunRow>(
-                `SELECT * FROM task_runs
-                 WHERE tenant_id = $1 AND status = 'queued' AND cancelled = 0 AND device_id IS NULL AND target_workspace_id IS NULL
-                 ORDER BY queued_at ASC, id ASC
-                 LIMIT ${String(POLL_CANDIDATE_LIMIT)}`,
-                [tenantId],
-              )
-            : await tx.all<TaskRunRow>(
-                `SELECT * FROM task_runs
-                 WHERE tenant_id = $1 AND status = 'queued' AND cancelled = 0 AND device_id IS NULL AND target_workspace_id IS NULL
-                   AND (queued_at > $2 OR (queued_at = $2 AND id > $3))
-                 ORDER BY queued_at ASC, id ASC
-                 LIMIT ${String(POLL_CANDIDATE_LIMIT)}`,
-                [tenantId, cursorQueuedAt, cursorId],
-              )
-          if (candidates.length === 0) break
-          const lastCandidate: TaskRunRow | undefined = candidates[candidates.length - 1]
-          cursorQueuedAt = lastCandidate !== undefined ? Number(lastCandidate.queued_at) : null
-          cursorId = lastCandidate?.id ?? null
+        let pagesRemaining = POLL_MAX_PAGES
+        let cursor = startCursor
+        let wrapped = false
+        let exhausted = false
+
+        while (pagesRemaining > 0) {
+          pagesRemaining -= 1
+          const candidates = await fetchPage(cursor, wrapped ? startCursor : undefined)
+          if (candidates.length === 0) {
+            if (!wrapped && startCursor !== undefined) {
+              wrapped = true
+              cursor = undefined
+              continue
+            }
+            exhausted = true
+            break
+          }
+          const lastCandidate = candidates[candidates.length - 1]
+          cursor = lastCandidate !== undefined ? { queuedAt: Number(lastCandidate.queued_at), id: lastCandidate.id } : undefined
 
           for (const candidate of candidates) {
             const required = parseJsonStringArray(candidate.required_labels_json) ?? []
-            if (!required.every(label => runnerLabels.has(label))) continue
+            if (!required.every((label) => runnerLabels.has(label.toLowerCase()))) continue
             const personRow = await tx.get<UserRow>(
               'SELECT ' + USER_COLUMNS + ' FROM users WHERE tenant_id = $1 AND id = $2',
               [tenantId, candidate.user_id],
@@ -1790,7 +1528,7 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
             if (personRow === undefined) continue
             const person = toUser(personRow)
             if (person.status !== 'active') continue
-            if (!inRunnerDept(person.department_id)) continue
+            if (allowedDeptSet !== undefined && (person.department_id === null || !allowedDeptSet.has(person.department_id))) continue
 
             if (candidate.job_id !== null) {
               await tx.run(
@@ -1818,16 +1556,34 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
               [runner.id, leaseToken, leaseExpiresAt, now, tenantId, candidate.id],
             )
             if (updated !== 1) continue
-            return { run: { ...candidate, runner_id: runner.id, lease_token: leaseToken, lease_expires_at: leaseExpiresAt, attempt: candidate.attempt + 1 }, person, leaseToken, leaseExpiresAt }
+            return {
+              kind: 'leased' as const,
+              run: { ...candidate, runner_id: runner.id, lease_token: leaseToken, lease_expires_at: leaseExpiresAt, attempt: candidate.attempt + 1 },
+              person,
+              leaseToken,
+              leaseExpiresAt,
+            }
           }
-          if (candidates.length < POLL_CANDIDATE_LIMIT) break
+          if (candidates.length < POLL_CANDIDATE_LIMIT) {
+            if (!wrapped && startCursor !== undefined) {
+              wrapped = true
+              cursor = undefined
+              continue
+            }
+            exhausted = true
+            break
+          }
         }
-        return null
+        return { kind: 'empty' as const, nextCursor: exhausted ? undefined : cursor }
       }, { isolation: 'read_committed' })
 
-      if (leased === null) return null
+      if (leasedOutcome.kind === 'empty') {
+        rememberPollCursor(runnerPollCursors, runner.id, leasedOutcome.nextCursor)
+        return null
+      }
+      rememberPollCursor(runnerPollCursors, runner.id, undefined)
 
-      const { run, person, leaseToken, leaseExpiresAt } = leased
+      const { run, person, leaseToken, leaseExpiresAt } = leasedOutcome
       const job = run.job_id !== null ? await getJob(run.job_id) : undefined
       const effectiveTimeoutSeconds = resolveEffectiveTimeoutSeconds(run.timeout_seconds, job?.timeout_seconds)
       let issuedGatewayKey: string | undefined
@@ -1928,12 +1684,24 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
         continue
       }
 
-      // Re-verify the lease was not cancelled or reclaimed while composeForRun was in flight.
+      // Re-verify the lease was not cancelled, reclaimed, or nearly expired while composeForRun was in flight.
+      const postComposeNow = Date.now()
       const stillValid = await db.get<{ id: string }>(
-        "SELECT id FROM task_runs WHERE tenant_id = $1 AND id = $2 AND status = 'leased' AND cancelled = 0 AND lease_token = $3",
-        [tenantId, run.id, leaseToken],
+        "SELECT id FROM task_runs WHERE tenant_id = $1 AND id = $2 AND status = 'leased' AND cancelled = 0 AND lease_token = $3 AND lease_expires_at > $4",
+        [tenantId, run.id, leaseToken, postComposeNow],
       )
-      if (stillValid === undefined) {
+      const remainingLeaseMs = leaseExpiresAt - postComposeNow
+      if (stillValid === undefined || remainingLeaseMs <= 1_000) {
+        if (stillValid !== undefined) {
+          await db.run(
+            `UPDATE task_runs
+             SET status = 'queued', runner_id = NULL, lease_token = NULL, lease_expires_at = NULL,
+                 attempt = CASE WHEN attempt > 0 THEN attempt - 1 ELSE 0 END,
+                 started_at = NULL
+             WHERE tenant_id = $1 AND id = $2 AND status = 'leased' AND cancelled = 0 AND lease_token = $3`,
+            [tenantId, run.id, leaseToken],
+          )
+        }
         await cleanupIssuedCredentials()
         continue
       }
@@ -1951,7 +1719,7 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
         userId: run.user_id,
         leaseToken,
         leaseExpiresAt,
-        leaseTtlMs: Math.max(1_000, leaseExpiresAt - now),
+        leaseTtlMs: Math.max(0, leaseExpiresAt - Date.now()),
         attempt: run.attempt,
         maxAttempts: run.max_attempts,
         timeoutSeconds: effectiveTimeoutSeconds,
@@ -1965,6 +1733,15 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
       }
     }
     return null
+  }
+
+  async function findRunByImQueueItemId(queueItemId: string): Promise<TaskRunRow | undefined> {
+    const clean = queueItemId.trim()
+    if (clean === '') return undefined
+    return db.get<TaskRunRow>(
+      'SELECT * FROM task_runs WHERE tenant_id = $1 AND im_queue_item_id = $2',
+      [tenantId, clean],
+    )
   }
 
   async function createMemberRun(input: {
@@ -1984,9 +1761,18 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     imAccountId?: string | null
     imThreadId?: string | null
     imSessionId?: string | null
+    imSessionVersion?: number | null
+    imQueueItemId?: string | null
     imReplyHandleJson?: string | null
     now?: number
   }): Promise<TaskRunRow> {
+    const normalizedImQueueItemId = typeof input.imQueueItemId === 'string' && input.imQueueItemId.trim() !== ''
+      ? input.imQueueItemId.trim()
+      : null
+    if (normalizedImQueueItemId !== null) {
+      const existingByQueue = await findRunByImQueueItemId(normalizedImQueueItemId)
+      if (existingByQueue !== undefined) return existingByQueue
+    }
     const prompt = input.prompt.trim()
     if (prompt === '' || prompt.length > 32_000) {
       throw new HttpError(400, 'invalid_prompt', 'prompt must be 1..32000 characters')
@@ -2069,6 +1855,11 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
       throw new HttpError(404, 'session_not_found_on_target_device', 'selected session does not exist on the target execution node')
     }
 
+    const imSessionVersion = typeof input.imSessionVersion === 'number' && Number.isSafeInteger(input.imSessionVersion)
+      ? input.imSessionVersion
+      : null
+    let insertedChanges = 0
+
     if (targetDeviceId === '' && targetWorkspaceId !== '') {
       await retryTransaction(db, async (tx) => {
         const locked = await tx.run(
@@ -2091,15 +1882,17 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
         resolvedWorkspaceId = ws.id
         resolvedDeviceId = ws.device_id
         const dshSessionId = await validateSessionOnDevice(tx, resolvedDeviceId)
-        await tx.run(
+        insertedChanges = await tx.run(
           `INSERT INTO task_runs (
              id, tenant_id, job_id, trigger_kind, triggered_by, user_id, runner_id, device_id, target_workspace_id,
-             parent_run_id, handed_off_to_run_id, im_provider, im_chat_id, im_account_id, im_thread_id, im_session_id, im_reply_handle_json,
+             parent_run_id, handed_off_to_run_id, im_provider, im_chat_id, im_account_id, im_thread_id, im_session_id,
+             im_session_version, im_queue_item_id, im_reply_handle_json,
              required_labels_json, allowed_models_json, default_model, allowed_mcp_ids_json,
              allowed_skill_ids_json, allowed_kb_space_ids_json, kb_preload_files,
              security_profile, permission_mode, timeout_seconds, gateway_key_sealed, gateway_key_hash, dsh_session_id,
              prompt, status, attempt, max_attempts, queued_at
-           ) VALUES ($1, $2, NULL, $3, $4, $5, NULL, $6, $7, $8, NULL, $9, $10, $11, $12, $13, $14, '[]', NULL, NULL, NULL, NULL, NULL, 0, $15, $16, $17, NULL, NULL, $18, $19, 'queued', 0, 1, $20)`,
+           ) VALUES ($1, $2, NULL, $3, $4, $5, NULL, $6, $7, $8, NULL, $9, $10, $11, $12, $13, $14, $15, $16, '[]', NULL, NULL, NULL, NULL, NULL, 0, $17, $18, $19, NULL, NULL, $20, $21, 'queued', 0, 1, $22)
+           ON CONFLICT (tenant_id, im_queue_item_id) DO NOTHING`,
           [
             id,
             tenantId,
@@ -2114,6 +1907,8 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
             input.imAccountId ?? null,
             input.imThreadId ?? null,
             input.imSessionId ?? null,
+            imSessionVersion,
+            normalizedImQueueItemId,
             input.imReplyHandleJson ?? null,
             secProfile,
             permMode,
@@ -2126,15 +1921,17 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
       })
     } else {
       const dshSessionId = await validateSessionOnDevice(db, resolvedDeviceId)
-      await db.run(
+      insertedChanges = await db.run(
         `INSERT INTO task_runs (
            id, tenant_id, job_id, trigger_kind, triggered_by, user_id, runner_id, device_id, target_workspace_id,
-           parent_run_id, handed_off_to_run_id, im_provider, im_chat_id, im_account_id, im_thread_id, im_session_id, im_reply_handle_json,
+           parent_run_id, handed_off_to_run_id, im_provider, im_chat_id, im_account_id, im_thread_id, im_session_id,
+           im_session_version, im_queue_item_id, im_reply_handle_json,
            required_labels_json, allowed_models_json, default_model, allowed_mcp_ids_json,
            allowed_skill_ids_json, allowed_kb_space_ids_json, kb_preload_files,
            security_profile, permission_mode, timeout_seconds, gateway_key_sealed, gateway_key_hash, dsh_session_id,
            prompt, status, attempt, max_attempts, queued_at
-         ) VALUES ($1, $2, NULL, $3, $4, $5, NULL, $6, $7, $8, NULL, $9, $10, $11, $12, $13, $14, '[]', NULL, NULL, NULL, NULL, NULL, 0, $15, $16, $17, NULL, NULL, $18, $19, 'queued', 0, 1, $20)`,
+         ) VALUES ($1, $2, NULL, $3, $4, $5, NULL, $6, $7, $8, NULL, $9, $10, $11, $12, $13, $14, $15, $16, '[]', NULL, NULL, NULL, NULL, NULL, 0, $17, $18, $19, NULL, NULL, $20, $21, 'queued', 0, 1, $22)
+         ON CONFLICT (tenant_id, im_queue_item_id) DO NOTHING`,
         [
           id,
           tenantId,
@@ -2149,6 +1946,8 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
           input.imAccountId ?? null,
           input.imThreadId ?? null,
           input.imSessionId ?? null,
+          imSessionVersion,
+          normalizedImQueueItemId,
           input.imReplyHandleJson ?? null,
           secProfile,
           permMode,
@@ -2158,6 +1957,10 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
           now,
         ],
       )
+    }
+    if (insertedChanges === 0 && normalizedImQueueItemId !== null) {
+      const existingByQueue = await findRunByImQueueItemId(normalizedImQueueItemId)
+      if (existingByQueue !== undefined) return existingByQueue
     }
     await store.audit({
       actorType: input.triggerKind === 'im' ? 'system' : 'user',
@@ -2233,14 +2036,15 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     const leaseToken = randomToken()
     const leaseExpiresAt = now + leaseTtlMs
 
-    const claimed = await retryTransaction(db, async (tx) => {
+    const startCursor = devicePollCursors.get(deviceId)
+    const claimedOutcome = await retryTransaction(db, async (tx) => {
       // Acquire row-level write lock on the active device row so PostgreSQL READ COMMITTED
       // transactions strictly serialize GUI mutual exclusion per device.
       const locked = await tx.run(
         "UPDATE devices SET last_seen_at = last_seen_at WHERE tenant_id = $1 AND id = $2 AND status = 'active'",
         [tenantId, deviceId],
       )
-      if (locked !== 1) return null
+      if (locked !== 1) return { kind: 'empty' as const }
 
       // Block polling during workspace tier escalation or non-running state so the old web container
       // can never claim an escalation_resume child run while draining before container swap.
@@ -2249,35 +2053,89 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
         [tenantId, deviceId],
       )
       if (wsRow !== undefined && (wsRow.pending_workspace_kind !== null || wsRow.status !== 'running')) {
-        return null
+        return { kind: 'empty' as const }
       }
 
       const busy = await tx.get<{ n: number }>(
         "SELECT COUNT(*) AS n FROM task_runs WHERE tenant_id = $1 AND device_id = $2 AND status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')",
         [tenantId, deviceId],
       )
-      if (Number(busy?.n ?? 0) > 0) return null
+      if (Number(busy?.n ?? 0) > 0) return { kind: 'empty' as const }
 
-      let cursorQueuedAt: number | null = null
-      let cursorId = ''
-      for (let page = 0; page < POLL_MAX_PAGES; page += 1) {
-        const candidates: TaskRunRow[] = cursorQueuedAt === null
-          ? await tx.all<TaskRunRow>(
-              `SELECT * FROM task_runs
-               WHERE tenant_id = $1 AND device_id = $2 AND status = 'queued' AND cancelled = 0
-               ORDER BY queued_at ASC, id ASC
-               LIMIT ${String(POLL_CANDIDATE_LIMIT)}`,
-              [tenantId, deviceId],
-            )
-          : await tx.all<TaskRunRow>(
-              `SELECT * FROM task_runs
-               WHERE tenant_id = $1 AND device_id = $2 AND status = 'queued' AND cancelled = 0
-                 AND (queued_at > $3 OR (queued_at = $3 AND id > $4))
-               ORDER BY queued_at ASC, id ASC
-               LIMIT ${String(POLL_CANDIDATE_LIMIT)}`,
-              [tenantId, deviceId, cursorQueuedAt, cursorId],
-            )
-        if (candidates.length === 0) return null
+      const saturatedRows = await tx.all<{ job_id: string }>(
+        `SELECT tr.job_id
+         FROM task_runs tr
+         INNER JOIN scheduled_jobs sj ON sj.tenant_id = tr.tenant_id AND sj.id = tr.job_id
+         WHERE tr.tenant_id = $1
+           AND tr.job_id IS NOT NULL
+           AND tr.status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')
+         GROUP BY tr.job_id, sj.max_concurrency
+         HAVING COUNT(*) >= sj.max_concurrency`,
+        [tenantId],
+      )
+      const saturatedJobIds = saturatedRows.map((row) => row.job_id).slice(0, 500)
+
+      const fetchPage = async (
+        after: { queuedAt: number; id: string } | undefined,
+        before: { queuedAt: number; id: string } | undefined,
+      ): Promise<TaskRunRow[]> => {
+        const params: Param[] = [tenantId, deviceId, userId]
+        const clauses: string[] = [
+          'r.tenant_id = $1',
+          'r.device_id = $2',
+          'r.user_id = $3',
+          "r.status = 'queued'",
+          'r.cancelled = 0',
+        ]
+        if (saturatedJobIds.length > 0) {
+          const ph = saturatedJobIds.map((jobId) => {
+            params.push(jobId)
+            return '$' + String(params.length)
+          }).join(', ')
+          clauses.push(`(r.job_id IS NULL OR r.job_id NOT IN (${ph}))`)
+        }
+        if (after !== undefined) {
+          params.push(after.queuedAt, after.id)
+          const qIdx = String(params.length - 1)
+          const idIdx = String(params.length)
+          clauses.push(`(r.queued_at > $${qIdx} OR (r.queued_at = $${qIdx} AND r.id > $${idIdx}))`)
+        }
+        if (before !== undefined) {
+          params.push(before.queuedAt, before.id)
+          const qIdx = String(params.length - 1)
+          const idIdx = String(params.length)
+          clauses.push(`(r.queued_at < $${qIdx} OR (r.queued_at = $${qIdx} AND r.id <= $${idIdx}))`)
+        }
+        return tx.all<TaskRunRow>(
+          `SELECT r.*
+           FROM task_runs r
+           INNER JOIN users u ON u.tenant_id = r.tenant_id AND u.id = r.user_id AND u.status = 'active'
+           WHERE ${clauses.join(' AND ')}
+           ORDER BY r.queued_at ASC, r.id ASC
+           LIMIT ${String(POLL_CANDIDATE_LIMIT)}`,
+          params,
+        )
+      }
+
+      let pagesRemaining = POLL_MAX_PAGES
+      let cursor = startCursor
+      let wrapped = false
+      let exhausted = false
+
+      while (pagesRemaining > 0) {
+        pagesRemaining -= 1
+        const candidates = await fetchPage(cursor, wrapped ? startCursor : undefined)
+        if (candidates.length === 0) {
+          if (!wrapped && startCursor !== undefined) {
+            wrapped = true
+            cursor = undefined
+            continue
+          }
+          exhausted = true
+          break
+        }
+        const tail = candidates[candidates.length - 1]
+        cursor = tail !== undefined ? { queuedAt: Number(tail.queued_at), id: tail.id } : undefined
         for (const candidate of candidates) {
           if (candidate.user_id !== userId) continue
           const personRow = await tx.get<UserRow>(
@@ -2309,6 +2167,7 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
           )
           if (updated !== 1) continue
           return {
+            kind: 'leased' as const,
             run: {
               ...candidate,
               status: 'leased' as const,
@@ -2321,16 +2180,25 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
             person,
           }
         }
-        const tail = candidates[candidates.length - 1]
-        if (tail === undefined || candidates.length < POLL_CANDIDATE_LIMIT) break
-        cursorQueuedAt = Number(tail.queued_at)
-        cursorId = tail.id
+        if (candidates.length < POLL_CANDIDATE_LIMIT) {
+          if (!wrapped && startCursor !== undefined) {
+            wrapped = true
+            cursor = undefined
+            continue
+          }
+          exhausted = true
+          break
+        }
       }
-      return null
+      return { kind: 'empty' as const, nextCursor: exhausted ? undefined : cursor }
     }, { isolation: 'read_committed' })
 
-    if (claimed === null) return null
-    const { run, person } = claimed
+    if (claimedOutcome.kind === 'empty') {
+      rememberPollCursor(devicePollCursors, deviceId, claimedOutcome.nextCursor)
+      return null
+    }
+    rememberPollCursor(devicePollCursors, deviceId, undefined)
+    const { run, person } = claimedOutcome
     const job = run.job_id !== null ? await getJob(run.job_id) : undefined
     let issuedGatewayKey: string | undefined
     let issuedKbRunToken: string | undefined
@@ -2422,11 +2290,23 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
       if (failedUpdated === 1) emitRunTerminal(await getRun(run.id))
       return null
     }
+    const postComposeNow = Date.now()
     const stillValid = await db.get<{ id: string }>(
-      "SELECT id FROM task_runs WHERE tenant_id = $1 AND id = $2 AND status = 'leased' AND cancelled = 0 AND lease_token = $3",
-      [tenantId, run.id, leaseToken],
+      "SELECT id FROM task_runs WHERE tenant_id = $1 AND id = $2 AND status = 'leased' AND cancelled = 0 AND lease_token = $3 AND lease_expires_at > $4",
+      [tenantId, run.id, leaseToken, postComposeNow],
     )
-    if (stillValid === undefined) {
+    const remainingLeaseMs = leaseExpiresAt - postComposeNow
+    if (stillValid === undefined || remainingLeaseMs <= 1_000) {
+      if (stillValid !== undefined) {
+        await db.run(
+          `UPDATE task_runs
+           SET status = 'queued', runner_id = NULL, lease_token = NULL, lease_expires_at = NULL,
+               attempt = CASE WHEN attempt > 0 THEN attempt - 1 ELSE 0 END,
+               started_at = NULL
+           WHERE tenant_id = $1 AND id = $2 AND status = 'leased' AND cancelled = 0 AND lease_token = $3`,
+          [tenantId, run.id, leaseToken],
+        )
+      }
       await cleanupIssuedCredentials()
       return null
     }
@@ -2450,7 +2330,7 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
       userId: run.user_id,
       leaseToken,
       leaseExpiresAt,
-      leaseTtlMs: Math.max(1_000, leaseExpiresAt - now),
+      leaseTtlMs: Math.max(0, leaseExpiresAt - Date.now()),
       attempt: run.attempt,
       maxAttempts: run.max_attempts,
       timeoutSeconds: effectiveTimeoutSeconds,
@@ -2531,7 +2411,11 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
       'SELECT cancelled FROM task_runs WHERE tenant_id = $1 AND id = $2',
       [tenantId, runId],
     )
-    return { ok: true, leaseExpiresAt: nextExpires, leaseTtlMs: Math.max(1_000, nextExpires - now), cancel: Number(latest?.cancelled ?? 0) === 1 }
+    const remainingLeaseMs = nextExpires - Date.now()
+    if (remainingLeaseMs <= 0) {
+      throw new HttpError(409, 'lease_expired_or_mismatch', 'lease expired during heartbeat')
+    }
+    return { ok: true, leaseExpiresAt: nextExpires, leaseTtlMs: remainingLeaseMs, cancel: Number(latest?.cancelled ?? 0) === 1 }
   }
 
   async function ingestRunEvents(
@@ -2600,20 +2484,101 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     }
     if (validated.length === 0) return { accepted: 0, duplicates: 0 }
 
+    const holder = normalizeLeaseHolder(holderInput)
+    const holderCol = holder.kind === 'runner' ? 'runner_id = $4' : 'device_id = $4 AND runner_id IS NULL'
+    const uniqueValidated: ValidatedEvent[] = []
+    const seenBatchKeys = new Set<string>()
+    let inBatchDuplicates = 0
+    for (const ev of validated) {
+      const key = `${ev.dshSessionId}\0${ev.channel}\0${String(ev.formatVersion)}\0${String(ev.seq)}`
+      if (seenBatchKeys.has(key)) {
+        inBatchDuplicates += 1
+        continue
+      }
+      seenBatchKeys.add(key)
+      uniqueValidated.push(ev)
+    }
+
+    const hasLedgerEvent = uniqueValidated.some((ev) => ev.channel === 'ledger')
+    const firstLedgerSessionId = uniqueValidated.find((ev) => (
+      ev.channel === 'ledger'
+      && ev.dshSessionId !== ''
+      && ev.dshSessionId !== 'telemetry'
+      && !ev.dshSessionId.startsWith('run:')
+      && !ev.dshSessionId.startsWith('server:')
+    ))?.dshSessionId ?? null
+
     const txOutcome = await retryTransaction(db, async (tx) => {
+      const txNow = Date.now()
+      const lockedRun = await tx.run(
+        `UPDATE task_runs
+         SET status = CASE WHEN status = 'leased' AND $6 = 1 THEN 'running' ELSE status END,
+             dsh_session_id = COALESCE(dsh_session_id, $7),
+             lease_heartbeat_at = lease_heartbeat_at
+         WHERE tenant_id = $1 AND id = $2 AND lease_token = $3 AND ${holderCol}
+           AND status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')
+           AND lease_expires_at > $5`,
+        [tenantId, runId, leaseToken as string, holder.id, txNow, hasLedgerEvent ? 1 : 0, firstLedgerSessionId],
+      )
+      if (lockedRun !== 1) {
+        throw new HttpError(409, 'lease_expired_or_mismatch', 'run lease expired or does not match')
+      }
+
       const existingRow = await tx.get<{ n: number }>(
         'SELECT COUNT(*) AS n FROM task_run_events WHERE tenant_id = $1 AND run_id = $2',
         [tenantId, runId],
       )
-      let totalEvents = Number(existingRow?.n ?? 0)
+      const totalEvents = Number(existingRow?.n ?? 0)
       let accepted = 0
-      let duplicates = 0
+      let dbDuplicates = 0
       let denialIncrements = 0
       const acceptedLedger: Array<{ eventType: string; severity: string; payload: Record<string, unknown> }> = []
-      for (const ev of validated) {
-        if (totalEvents >= MAX_EVENTS_PER_RUN) {
+
+      let toInsert = uniqueValidated
+      if (totalEvents + uniqueValidated.length > MAX_EVENTS_PER_RUN) {
+        const groups = new Map<string, { dshSessionId: string; channel: 'ledger' | 'ops'; formatVersion: number; seqs: number[] }>()
+        for (const ev of uniqueValidated) {
+          const gKey = `${ev.dshSessionId}\0${ev.channel}\0${String(ev.formatVersion)}`
+          const g = groups.get(gKey)
+          if (g !== undefined) {
+            g.seqs.push(ev.seq)
+          } else {
+            groups.set(gKey, { dshSessionId: ev.dshSessionId, channel: ev.channel, formatVersion: ev.formatVersion, seqs: [ev.seq] })
+          }
+        }
+        const existingKeys = new Set<string>()
+        for (const g of groups.values()) {
+          const params: Param[] = [tenantId, runId, g.dshSessionId, g.channel, g.formatVersion]
+          const ph = g.seqs.map((s) => {
+            params.push(s)
+            return '$' + String(params.length)
+          }).join(', ')
+          const rows = await tx.all<{ seq: number }>(
+            `SELECT seq FROM task_run_events
+             WHERE tenant_id = $1 AND run_id = $2 AND dsh_session_id = $3 AND channel = $4 AND format_version = $5
+               AND seq IN (${ph})`,
+            params,
+          )
+          for (const r of rows) {
+            existingKeys.add(`${g.dshSessionId}\0${g.channel}\0${String(g.formatVersion)}\0${String(Number(r.seq))}`)
+          }
+        }
+        const netNew: ValidatedEvent[] = []
+        for (const ev of uniqueValidated) {
+          const key = `${ev.dshSessionId}\0${ev.channel}\0${String(ev.formatVersion)}\0${String(ev.seq)}`
+          if (existingKeys.has(key)) {
+            dbDuplicates += 1
+          } else {
+            netNew.push(ev)
+          }
+        }
+        if (totalEvents + netNew.length > MAX_EVENTS_PER_RUN) {
           throw new HttpError(400, 'event_limit_exceeded', 'run exceeded maximum 10000 events')
         }
+        toInsert = netNew
+      }
+
+      for (const ev of toInsert) {
         const inserted = await tx.run(
           `INSERT INTO task_run_events (
             id, tenant_id, run_id, dsh_session_id, channel, format_version, seq, event_type, severity, payload_json, occurred_at, received_at
@@ -2623,7 +2588,6 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
         )
         if (inserted === 1) {
           accepted += 1
-          totalEvents += 1
           if (ev.channel === 'ledger') {
             acceptedLedger.push({ eventType: ev.eventType, severity: ev.severity, payload: ev.payload })
           }
@@ -2631,7 +2595,7 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
             denialIncrements += 1
           }
         } else {
-          duplicates += 1
+          dbDuplicates += 1
         }
       }
       if (denialIncrements > 0) {
@@ -2640,7 +2604,7 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
           [denialIncrements, tenantId, runId],
         )
       }
-      return { accepted, duplicates, acceptedLedger }
+      return { accepted, duplicates: inBatchDuplicates + dbDuplicates, acceptedLedger }
     }, { isolation: 'read_committed' })
     if (onRunEvents !== undefined && txOutcome.acceptedLedger.length > 0) {
       void Promise.resolve().then(() => onRunEvents(activeRun, txOutcome.acceptedLedger)).catch(() => undefined)
@@ -2707,6 +2671,262 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     return recordRunArtifact(db, tenantId, { runId, relPath, blob, mimeType })
   }
 
+  function parseArchiveResultJson(raw: string | null): { archivedCount: number; archiveWarning?: string } {
+    if (raw === null || raw.trim() === '') return { archivedCount: 0 }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch (_badJson) {
+      // Malformed post-action result_json defaults to zero archivedCount.
+      return { archivedCount: 0 }
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return { archivedCount: 0 }
+    const rec = parsed as Record<string, unknown>
+    const archivedCount = typeof rec['archivedCount'] === 'number' && Number.isFinite(rec['archivedCount'])
+      ? Math.max(0, Math.floor(rec['archivedCount']))
+      : 0
+    const archiveWarning = typeof rec['archiveWarning'] === 'string' && rec['archiveWarning'] !== ''
+      ? rec['archiveWarning']
+      : undefined
+    return { archivedCount, ...(archiveWarning !== undefined ? { archiveWarning } : {}) }
+  }
+
+  async function executeKbArchiveForRun(
+    run: TaskRunRow,
+    now: number,
+  ): Promise<{ archivedCount: number; archiveWarning?: string }> {
+    let archivedCount = 0
+    let archiveWarning: string | undefined
+    if (run.status !== 'succeeded' || run.job_id === null) {
+      return { archivedCount: 0 }
+    }
+    const job = await getJob(run.job_id)
+    if (job?.archive_kb_space_id === null || job?.archive_kb_space_id === undefined || job.archive_kb_space_id === '') {
+      return { archivedCount: 0 }
+    }
+    const execUser = await store.user(run.user_id)
+    const ownerUser = execUser?.account_kind === 'service' && execUser.owner_user_id !== null
+      ? await store.user(execUser.owner_user_id)
+      : execUser
+    const accountActive = execUser?.status === 'active'
+      && (execUser.account_kind !== 'service' || ownerUser?.status === 'active')
+    const prefix = (job.archive_kb_prefix ?? '').replace(/^\/+|\/+$/g, '')
+    const probePath = prefix !== '' ? prefix + '/.archive-probe' : '.archive-probe'
+    let canArchive = false
+    if (accountActive && execUser !== undefined) {
+      try {
+        await knowledgeStore.assertPathPermission(execUser, job.archive_kb_space_id, probePath, 'maintain')
+        canArchive = true
+      } catch (_permErr) {
+        // Maintain permission was revoked before run completion; skip archiving.
+        canArchive = false
+      }
+    }
+    if (!accountActive || execUser === undefined || !canArchive) {
+      archiveWarning = !accountActive ? 'archive_account_inactive' : 'archive_permission_revoked'
+      await store.audit({
+        actorType: 'system',
+        action: 'run.archive_skipped',
+        target: run.id,
+        detail: { spaceId: job.archive_kb_space_id, reason: archiveWarning },
+      })
+      await recordServerOpsEvent(run.id, run.dsh_session_id, 'run.archive_skipped', 'warn', {
+        spaceId: job.archive_kb_space_id,
+        reason: archiveWarning,
+      }, now)
+      return { archivedCount: 0, archiveWarning }
+    }
+    const artifacts = await listRunArtifacts(run.id)
+    const archiveStamp = run.finished_at !== null ? Number(run.finished_at) : now
+    for (const art of artifacts) {
+      if (art.kb_document_id !== null && art.kb_document_id !== '') {
+        archivedCount += 1
+        continue
+      }
+      const targetRelPath = [prefix, datePrefix(archiveStamp), run.id, art.rel_path].filter(Boolean).join('/')
+      const existingDoc = await db.get<{ id: string; sha256: string }>(
+        'SELECT id, sha256 FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND rel_path = $3 AND deleted_at IS NULL',
+        [tenantId, job.archive_kb_space_id, targetRelPath],
+      )
+      if (existingDoc !== undefined && existingDoc.sha256 === art.sha256) {
+        await db.run(
+          'UPDATE task_run_artifacts SET kb_space_id = $1, kb_document_id = $2 WHERE tenant_id = $3 AND id = $4',
+          [job.archive_kb_space_id, existingDoc.id, tenantId, art.id],
+        )
+        archivedCount += 1
+        continue
+      }
+      const opened = await openArtifactStream(db, tenantId, artifactsDir, art.sha256)
+      if (opened === undefined) continue
+      try {
+        const staged = await knowledgeStore.stageStreamToTemp(opened.stream, {
+          spaceId: job.archive_kb_space_id,
+          relPath: targetRelPath,
+        })
+        try {
+          const saved = await knowledgeStore.saveUploadedDocument({
+            spaceId: job.archive_kb_space_id,
+            relPath: targetRelPath,
+            title: art.rel_path.split('/').at(-1) ?? art.rel_path,
+            staged,
+            actorId: execUser.id,
+            tags: ['auto-run', run.id],
+            summary: `自动任务输出文件（${run.id}）`,
+            bumpRevision: true,
+          })
+          await db.run(
+            'UPDATE task_run_artifacts SET kb_space_id = $1, kb_document_id = $2 WHERE tenant_id = $3 AND id = $4',
+            [job.archive_kb_space_id, saved.document.id, tenantId, art.id],
+          )
+          archivedCount += 1
+        } finally {
+          await knowledgeStore.cleanupStagedBlob(staged)
+        }
+      } catch (err) {
+        archiveWarning = err instanceof Error ? err.message : String(err)
+        await store.audit({
+          actorType: 'system',
+          action: 'run.archive_skipped',
+          target: run.id,
+          detail: { spaceId: job.archive_kb_space_id, artifactId: art.id, reason: archiveWarning },
+        })
+        await recordServerOpsEvent(run.id, run.dsh_session_id, 'run.archive_skipped', 'warn', {
+          spaceId: job.archive_kb_space_id,
+          artifactId: art.id,
+          relPath: art.rel_path,
+          reason: archiveWarning,
+        }, now)
+      }
+    }
+    return { archivedCount, ...(archiveWarning !== undefined ? { archiveWarning } : {}) }
+  }
+
+  async function insertPostActionInTx(tx: Db, runId: string, actionKind: PostActionKind, now: number): Promise<void> {
+    await tx.run(
+      `INSERT INTO task_run_post_actions (
+         id, tenant_id, run_id, action_kind, status, attempts, next_attempt_at,
+         last_error, result_json, created_at, updated_at, finished_at
+       ) VALUES ($1, $2, $3, $4, 'pending', 0, $5, NULL, NULL, $5, $5, NULL)
+       ON CONFLICT (tenant_id, run_id, action_kind) DO NOTHING`,
+      [newId('rpa'), tenantId, runId, actionKind, now],
+    )
+  }
+
+  async function claimAndExecutePostAction(
+    runId: string,
+    actionKind: PostActionKind,
+    now = Date.now(),
+  ): Promise<{ done: boolean; resultJson: string | null }> {
+    const row = await db.get<TaskRunPostActionRow>(
+      'SELECT * FROM task_run_post_actions WHERE tenant_id = $1 AND run_id = $2 AND action_kind = $3',
+      [tenantId, runId, actionKind],
+    )
+    if (row === undefined) return { done: true, resultJson: null }
+    if (row.status === 'done' || row.status === 'failed') {
+      return { done: true, resultJson: row.result_json }
+    }
+    const claimUntil = now + POST_ACTION_CLAIM_LEASE_MS
+    const claimed = await db.run(
+      `UPDATE task_run_post_actions
+       SET next_attempt_at = $1, attempts = attempts + 1, updated_at = $2
+       WHERE tenant_id = $3 AND id = $4 AND status = 'pending' AND next_attempt_at <= $2`,
+      [claimUntil, now, tenantId, row.id],
+    )
+    if (claimed !== 1) return { done: false, resultJson: row.result_json }
+    const nextAttempts = Number(row.attempts) + 1
+    try {
+      const freshRun = await getRun(runId)
+      let resultJson: string | null = null
+      if (freshRun !== undefined) {
+        if (actionKind === 'kb_archive') {
+          const archived = await executeKbArchiveForRun(freshRun, now)
+          resultJson = JSON.stringify(archived)
+        } else if (actionKind === 'im_notify') {
+          if (freshRun.status !== 'handed_off') {
+            if (onNotifyRunTerminal !== undefined) {
+              await onNotifyRunTerminal(freshRun)
+            } else if (onAdvanceImSession === undefined && onRunTerminal !== undefined) {
+              await onRunTerminal(freshRun)
+            }
+          }
+        } else if (actionKind === 'im_session_advance') {
+          if (freshRun.status !== 'handed_off' && onAdvanceImSession !== undefined) {
+            await onAdvanceImSession(freshRun)
+          }
+        } else if (actionKind === 'litellm_revoke') {
+          if (freshRun.gateway_key_sealed !== null && freshRun.gateway_key_sealed !== '') {
+            const shouldAudit = nextAttempts === 1
+              || nextAttempts === 3
+              || nextAttempts === 5
+              || (nextAttempts >= 10 && nextAttempts % 10 === 0)
+            const ok = await revokeRunCredentials(freshRun.id, freshRun.gateway_key_sealed, {
+              auditFailure: shouldAudit,
+              attempt: nextAttempts,
+            })
+            if (!ok) throw new Error('litellm_revoke_failed')
+          }
+        }
+      }
+      const doneAt = Date.now()
+      const markedDone = await db.run(
+        `UPDATE task_run_post_actions
+         SET status = 'done', result_json = $1, last_error = NULL, updated_at = $2, finished_at = $2
+         WHERE tenant_id = $3 AND id = $4 AND status = 'pending' AND next_attempt_at = $5 AND attempts = $6`,
+        [resultJson, doneAt, tenantId, row.id, claimUntil, nextAttempts],
+      )
+      return { done: markedDone === 1, resultJson }
+    } catch (err: unknown) {
+      const errMsg = (err instanceof Error ? err.message : String(err)).slice(0, 500)
+      const failAt = Date.now()
+      if (nextAttempts >= MAX_POST_ACTION_ATTEMPTS) {
+        const markedFailed = await db.run(
+          `UPDATE task_run_post_actions
+           SET status = 'failed', last_error = $1, updated_at = $2, finished_at = $2
+           WHERE tenant_id = $3 AND id = $4 AND status = 'pending' AND next_attempt_at = $5 AND attempts = $6`,
+          [errMsg, failAt, tenantId, row.id, claimUntil, nextAttempts],
+        )
+        if (markedFailed === 1) {
+          await store.audit({
+            actorType: 'system',
+            action: 'run.post_action_failed',
+            target: runId,
+            detail: { actionKind, attempts: nextAttempts, error: errMsg },
+          }).catch(() => undefined)
+        }
+      } else {
+        const backoffMs = Math.min(15 * 60_000, 5_000 * (2 ** Math.min(nextAttempts - 1, 8)))
+        await db.run(
+          `UPDATE task_run_post_actions
+           SET next_attempt_at = $1, last_error = $2, updated_at = $3
+           WHERE tenant_id = $4 AND id = $5 AND status = 'pending' AND next_attempt_at = $6 AND attempts = $7`,
+          [failAt + backoffMs, errMsg, failAt, tenantId, row.id, claimUntil, nextAttempts],
+        )
+      }
+      return { done: false, resultJson: null }
+    }
+  }
+
+  function kickAsyncPostActions(runId: string, kinds: readonly PostActionKind[]): void {
+    for (const kind of kinds) {
+      void claimAndExecutePostAction(runId, kind).catch((err: unknown) => {
+        console.warn('[automation] async post action failed:', runId, kind, err instanceof Error ? err.message : String(err))
+      })
+    }
+  }
+
+  async function resolveIdempotentArchiveResult(runId: string): Promise<{ archivedCount: number; archiveWarning?: string }> {
+    const res = await claimAndExecutePostAction(runId, 'kb_archive')
+    if (res.resultJson !== null) return parseArchiveResultJson(res.resultJson)
+    const row = await db.get<TaskRunPostActionRow>(
+      "SELECT * FROM task_run_post_actions WHERE tenant_id = $1 AND run_id = $2 AND action_kind = 'kb_archive'",
+      [tenantId, runId],
+    )
+    if (row?.result_json !== null && row?.result_json !== undefined) {
+      return parseArchiveResultJson(row.result_json)
+    }
+    return { archivedCount: 0 }
+  }
+
   async function completeRun(
     runId: string,
     holderInput: LeaseHolder,
@@ -2731,233 +2951,265 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
         && preCheck.completed_lease_hash === leaseHash
         && holderMatchesRow(preCheck)
       ) {
-        return { ok: true, status: preCheck.status, archivedCount: 0 }
+        const archiveRes = await resolveIdempotentArchiveResult(runId)
+        kickAsyncPostActions(runId, ['im_notify', 'im_session_advance', 'litellm_revoke'])
+        return { ok: true, status: preCheck.status, ...archiveRes }
       }
     }
-    const run = await requireActiveLease(runId, holder, leaseToken)
+    await requireActiveLease(runId, holder, leaseToken)
+    // Flush metering outside the SQLite/PG transaction to avoid nested transactions on SQLite.
+    await metering.flush()
     const now = Date.now()
-    let cancelled = body.cancelled === true || run.cancelled === 1
-    const timedOut = body.timedOut === true
-    let status: TaskRunStatus
-    if (cancelled) status = 'cancelled'
-    else if (timedOut) status = 'timed_out'
-    else if (body.exitCode === 0 && (body.errorSummary === undefined || body.errorSummary === '')) status = 'succeeded'
-    else status = 'failed'
-
-    // Atomic lease-guarded transition with cancelled CAS check so concurrent cancelRun cannot be clobbered.
     const cappedReply = typeof body.assistantReplyText === 'string' && body.assistantReplyText.trim() !== ''
       ? body.assistantReplyText.trim().slice(0, 16_384)
       : null
     const holderCol = holder.kind === 'runner' ? 'runner_id = $15' : 'device_id = $15 AND runner_id IS NULL'
-    const runAtomicComplete = (targetStatus: TaskRunStatus, targetCancelled: boolean, requireCancelledVal: 0 | 1 | null): Promise<number> => {
-      const cancelGuard = requireCancelledVal === null ? '' : ` AND cancelled = ${String(requireCancelledVal)}`
-      const errorExpr = targetCancelled ? 'COALESCE(error_summary, $8)' : '$8'
-      return db.run(
-        `UPDATE task_runs
-         SET status = $1,
-             dsh_session_id = COALESCE($2, dsh_session_id),
-             exit_code = $3,
-             exit_signal = $4,
-             timed_out = $5,
-             cancelled = $6,
-             final_reason = $7,
-             error_summary = ${errorExpr},
-             final_reply_text = COALESCE($9, final_reply_text),
-             finished_at = $10,
-             completed_lease_hash = $11,
-             lease_token = NULL,
-             lease_expires_at = NULL
-         WHERE tenant_id = $12 AND id = $13 AND lease_token = $14 AND ${holderCol}
-           AND status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')${cancelGuard}`,
-        [
-          targetStatus,
-          body.dshSessionId ?? null,
-          body.exitCode ?? null,
-          body.exitSignal ?? null,
-          timedOut ? 1 : 0,
-          targetCancelled ? 1 : 0,
-          body.finalReason?.slice(0, 128) ?? null,
-          body.errorSummary?.slice(0, 4000) ?? null,
-          cappedReply,
-          now,
-          leaseHash,
-          tenantId,
-          runId,
-          leaseToken as string,
-          holder.id,
-        ],
-      )
-    }
+    const hasSplitCallbacks = onCloseRunBrowser !== undefined || onNotifyRunTerminal !== undefined || onAdvanceImSession !== undefined
+    const shouldEnqueueImNotify = hasSplitCallbacks ? onNotifyRunTerminal !== undefined : onRunTerminal !== undefined
 
-    let updated = await runAtomicComplete(status, cancelled, cancelled ? null : 0)
-    if (updated !== 1) {
-      const fresh = await getRun(runId)
-      if (fresh !== undefined && fresh.status === 'handed_off') {
-        return { ok: true, status: 'handed_off', archivedCount: 0 }
+    const txResult = await retryTransaction(db, async (tx) => {
+      const fresh = await tx.get<TaskRunRow>(
+        'SELECT * FROM task_runs WHERE tenant_id = $1 AND id = $2',
+        [tenantId, runId],
+      )
+      if (fresh === undefined) throw new HttpError(404, 'run_not_found')
+      if (fresh.status === 'handed_off') {
+        return { kind: 'handed_off' as const }
       }
       if (
-        fresh !== undefined
-        && !ACTIVE_STATUS_SET.has(fresh.status)
+        !ACTIVE_STATUS_SET.has(fresh.status)
         && leaseHash !== null
         && fresh.completed_lease_hash === leaseHash
         && holderMatchesRow(fresh)
       ) {
-        return { ok: true, status: fresh.status, archivedCount: 0 }
+        return { kind: 'idempotent' as const, status: fresh.status }
       }
       if (
-        !cancelled
-        && fresh !== undefined
-        && holderMatchesRow(fresh)
-        && fresh.lease_token === leaseToken
-        && ACTIVE_STATUS_SET.has(fresh.status)
-        && Number(fresh.cancelled) === 1
+        !holderMatchesRow(fresh)
+        || fresh.lease_token !== leaseToken
+        || !ACTIVE_STATUS_SET.has(fresh.status)
+        || fresh.lease_expires_at === null
+        || Number(fresh.lease_expires_at) <= now
       ) {
-        cancelled = true
-        status = 'cancelled'
-        updated = await runAtomicComplete('cancelled', true, 1)
+        throw new HttpError(409, 'lease_expired_or_mismatch', 'run lease expired or does not match')
       }
-    }
-    if (updated !== 1) throw new HttpError(409, 'lease_expired_or_mismatch', 'lease lost during completion')
 
-    await revokeRunCredentials(runId, run.gateway_key_sealed)
-    if (approvalStore !== undefined) {
-      await approvalStore.cancelPendingApprovalsForRun(runId, `run_${status}`, now)
-    }
-    const usage = await summarizeRunUsage(runId)
-    await db.run(
-      `UPDATE task_runs
-       SET input_tokens = $1, cache_read_tokens = $2, output_tokens = $3, cost_micros = $4, mcp_calls = $5
-       WHERE tenant_id = $6 AND id = $7`,
-      [usage.inputTokens, usage.cacheReadTokens, usage.outputTokens, usage.costMicros, usage.mcpCalls, tenantId, runId],
-    )
+      let cancelled = body.cancelled === true || Number(fresh.cancelled) === 1
+      const timedOut = body.timedOut === true
+      let status: TaskRunStatus
+      if (cancelled) status = 'cancelled'
+      else if (timedOut) status = 'timed_out'
+      else if (body.exitCode === 0 && (body.errorSummary === undefined || body.errorSummary === '')) status = 'succeeded'
+      else status = 'failed'
 
-    if (run.job_id !== null) {
-      await db.run(
-        'UPDATE scheduled_jobs SET last_run_at = $1, last_run_status = $2, updated_at = $1 WHERE tenant_id = $3 AND id = $4',
-        [now, status, tenantId, run.job_id],
+      const keepSealedForLitellm = gateway?.kind === 'litellm'
+        && fresh.gateway_key_sealed !== null
+        && fresh.gateway_key_sealed !== ''
+
+      const runAtomicCompleteInTx = (
+        targetStatus: TaskRunStatus,
+        targetCancelled: boolean,
+        requireCancelledVal: 0 | 1 | null,
+      ): Promise<number> => {
+        const cancelGuard = requireCancelledVal === null ? '' : ` AND cancelled = ${String(requireCancelledVal)}`
+        const errorExpr = targetCancelled ? 'COALESCE(error_summary, $8)' : '$8'
+        return tx.run(
+          `UPDATE task_runs
+           SET status = $1,
+               dsh_session_id = COALESCE($2, dsh_session_id),
+               exit_code = $3,
+               exit_signal = $4,
+               timed_out = $5,
+               cancelled = $6,
+               final_reason = $7,
+               error_summary = ${errorExpr},
+               final_reply_text = COALESCE($9, final_reply_text),
+               finished_at = $10,
+               completed_lease_hash = $11,
+               lease_token = NULL,
+               lease_expires_at = NULL,
+               gateway_key_hash = NULL,
+               gateway_key_sealed = CASE WHEN $16 = 1 THEN gateway_key_sealed ELSE NULL END
+           WHERE tenant_id = $12 AND id = $13 AND lease_token = $14 AND ${holderCol}
+             AND status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')${cancelGuard}`,
+          [
+            targetStatus,
+            body.dshSessionId ?? null,
+            body.exitCode ?? null,
+            body.exitSignal ?? null,
+            timedOut ? 1 : 0,
+            targetCancelled ? 1 : 0,
+            body.finalReason?.slice(0, 128) ?? null,
+            body.errorSummary?.slice(0, 4000) ?? null,
+            cappedReply,
+            now,
+            leaseHash,
+            tenantId,
+            runId,
+            leaseToken as string,
+            holder.id,
+            keepSealedForLitellm ? 1 : 0,
+          ],
+        )
+      }
+
+      let updated = await runAtomicCompleteInTx(status, cancelled, cancelled ? null : 0)
+      if (updated !== 1 && !cancelled) {
+        const recheck = await tx.get<TaskRunRow>(
+          'SELECT * FROM task_runs WHERE tenant_id = $1 AND id = $2',
+          [tenantId, runId],
+        )
+        if (recheck !== undefined && recheck.status === 'handed_off') {
+          return { kind: 'handed_off' as const }
+        }
+        if (
+          recheck !== undefined
+          && !ACTIVE_STATUS_SET.has(recheck.status)
+          && leaseHash !== null
+          && recheck.completed_lease_hash === leaseHash
+          && holderMatchesRow(recheck)
+        ) {
+          return { kind: 'idempotent' as const, status: recheck.status }
+        }
+        if (
+          recheck !== undefined
+          && holderMatchesRow(recheck)
+          && recheck.lease_token === leaseToken
+          && ACTIVE_STATUS_SET.has(recheck.status)
+          && Number(recheck.cancelled) === 1
+        ) {
+          cancelled = true
+          status = 'cancelled'
+          updated = await runAtomicCompleteInTx('cancelled', true, 1)
+        }
+      }
+      if (updated !== 1) {
+        throw new HttpError(409, 'lease_expired_or_mismatch', 'lease lost during completion')
+      }
+
+      const usage = await summarizeRunUsageInTx(tx, runId)
+      await tx.run(
+        `UPDATE task_runs
+         SET input_tokens = $1, cache_read_tokens = $2, output_tokens = $3, cost_micros = $4, mcp_calls = $5
+         WHERE tenant_id = $6 AND id = $7`,
+        [usage.inputTokens, usage.cacheReadTokens, usage.outputTokens, usage.costMicros, usage.mcpCalls, tenantId, runId],
       )
+
+      await tx.run('DELETE FROM proxy_keys WHERE tenant_id = $1 AND run_id = $2', [tenantId, runId])
+      await tx.run('DELETE FROM kb_run_tokens WHERE tenant_id = $1 AND run_id = $2', [tenantId, runId])
+
+      const cancelledApprovals = approvalStore !== undefined
+        ? await approvalStore.cancelPendingApprovalsForRunInTx(tx, runId, `run_${status}`, now)
+        : []
+
+      let hasArchiveSpace = false
+      if (fresh.job_id !== null) {
+        await tx.run(
+          'UPDATE scheduled_jobs SET last_run_at = $1, last_run_status = $2, updated_at = $1 WHERE tenant_id = $3 AND id = $4',
+          [now, status, tenantId, fresh.job_id],
+        )
+        if (status === 'succeeded') {
+          const jobArch = await tx.get<{ archive_kb_space_id: string | null }>(
+            'SELECT archive_kb_space_id FROM scheduled_jobs WHERE tenant_id = $1 AND id = $2',
+            [tenantId, fresh.job_id],
+          )
+          hasArchiveSpace = jobArch?.archive_kb_space_id !== null
+            && jobArch?.archive_kb_space_id !== undefined
+            && jobArch.archive_kb_space_id !== ''
+        }
+      }
+
+      const effectiveSessionId = body.dshSessionId ?? fresh.dsh_session_id
+      if (
+        status === 'succeeded'
+        && fresh.device_id !== null
+        && fresh.runner_id === null
+        && effectiveSessionId !== null
+        && effectiveSessionId !== ''
+        && /^[A-Za-z0-9._:-]{1,128}$/u.test(effectiveSessionId)
+      ) {
+        const title = fresh.prompt.trim().replace(/\s+/gu, ' ').slice(0, 80) || effectiveSessionId
+        await tx.run(
+          `INSERT INTO session_catalog (tenant_id, user_id, device_id, dsh_session_id, title, workspace_label, preset, turn_count, updated_at, deleted_at)
+           VALUES ($1, $2, $3, $4, $5, NULL, NULL, 1, $6, NULL)
+           ON CONFLICT (tenant_id, user_id, device_id, dsh_session_id) DO UPDATE SET
+             turn_count = session_catalog.turn_count + 1,
+             updated_at = CASE WHEN $6 >= session_catalog.updated_at THEN $6 ELSE session_catalog.updated_at END
+           WHERE session_catalog.deleted_at IS NULL`,
+          [tenantId, fresh.user_id, fresh.device_id, effectiveSessionId, title, now],
+        )
+      }
+
+      const asyncActions: PostActionKind[] = []
+      if (hasArchiveSpace) {
+        await insertPostActionInTx(tx, runId, 'kb_archive', now)
+      }
+      if (shouldEnqueueImNotify) {
+        await insertPostActionInTx(tx, runId, 'im_notify', now)
+        asyncActions.push('im_notify')
+      }
+      if (onAdvanceImSession !== undefined && fresh.im_session_id !== null && fresh.im_session_id !== '') {
+        await insertPostActionInTx(tx, runId, 'im_session_advance', now)
+        asyncActions.push('im_session_advance')
+      }
+      if (keepSealedForLitellm) {
+        await insertPostActionInTx(tx, runId, 'litellm_revoke', now)
+      }
+
+      await appendAuditInTransaction(tx, tenantId, {
+        actorType: 'system',
+        action: status === 'succeeded' ? 'run.succeeded' : 'run.finished',
+        target: runId,
+        detail: {
+          status,
+          exitCode: body.exitCode ?? undefined,
+          timedOut,
+          cancelled,
+          ...(holder.kind === 'runner' ? { runnerId: holder.id } : { deviceId: holder.id }),
+        },
+      })
+
+      return {
+        kind: 'completed' as const,
+        status,
+        cancelledApprovals,
+        hasArchiveSpace,
+        hasLitellmRevoke: keepSealedForLitellm,
+        asyncActions,
+      }
+    }, { isolation: 'read_committed' })
+
+    if (txResult.kind === 'handed_off') {
+      return { ok: true, status: 'handed_off', archivedCount: 0 }
+    }
+    if (txResult.kind === 'idempotent') {
+      const archiveRes = await resolveIdempotentArchiveResult(runId)
+      kickAsyncPostActions(runId, ['im_notify', 'im_session_advance', 'litellm_revoke'])
+      return { ok: true, status: txResult.status, ...archiveRes }
     }
 
+    if (approvalStore !== undefined && txResult.cancelledApprovals.length > 0) {
+      approvalStore.emitCancelledApprovals(txResult.cancelledApprovals)
+    }
+    if (onCloseRunBrowser !== undefined) {
+      void Promise.resolve().then(() => onCloseRunBrowser(runId)).catch(() => undefined)
+    }
+
+    if (txResult.hasLitellmRevoke) {
+      await claimAndExecutePostAction(runId, 'litellm_revoke').catch(() => undefined)
+    }
     let archivedCount = 0
     let archiveWarning: string | undefined
-    const effectiveSessionId = body.dshSessionId ?? run.dsh_session_id
-    if (
-      status === 'succeeded'
-      && run.device_id !== null
-      && run.runner_id === null
-      && effectiveSessionId !== null
-      && effectiveSessionId !== ''
-      && /^[A-Za-z0-9._:-]{1,128}$/u.test(effectiveSessionId)
-    ) {
-      const title = run.prompt.trim().replace(/\s+/gu, ' ').slice(0, 80) || effectiveSessionId
-      await db.run(
-        `INSERT INTO session_catalog (tenant_id, user_id, device_id, dsh_session_id, title, workspace_label, preset, turn_count, updated_at, deleted_at)
-         VALUES ($1, $2, $3, $4, $5, NULL, NULL, 1, $6, NULL)
-         ON CONFLICT (tenant_id, user_id, device_id, dsh_session_id) DO UPDATE SET
-           turn_count = session_catalog.turn_count + 1,
-           updated_at = $6
-         WHERE session_catalog.deleted_at IS NULL`,
-        [tenantId, run.user_id, run.device_id, effectiveSessionId, title, now],
-      )
+    if (txResult.hasArchiveSpace) {
+      const archiveRes = await resolveIdempotentArchiveResult(runId)
+      archivedCount = archiveRes.archivedCount
+      archiveWarning = archiveRes.archiveWarning
     }
-    if (status === 'succeeded' && run.job_id !== null) {
-      const job = await getJob(run.job_id)
-      if (job?.archive_kb_space_id !== null && job?.archive_kb_space_id !== undefined && job.archive_kb_space_id !== '') {
-        const execUser = await store.user(run.user_id)
-        const ownerUser = execUser?.account_kind === 'service' && execUser.owner_user_id !== null
-          ? await store.user(execUser.owner_user_id)
-          : execUser
-        const accountActive = execUser?.status === 'active'
-          && (execUser.account_kind !== 'service' || ownerUser?.status === 'active')
-        const prefix = (job.archive_kb_prefix ?? '').replace(/^\/+|\/+$/g, '')
-        const probePath = prefix !== '' ? prefix + '/.archive-probe' : '.archive-probe'
-        let canArchive = false
-        if (accountActive && execUser !== undefined) {
-          try {
-            await knowledgeStore.assertPathPermission(execUser, job.archive_kb_space_id, probePath, 'maintain')
-            canArchive = true
-          } catch (_permErr) {
-            // Maintain permission was revoked before run completion; skip archiving.
-            canArchive = false
-          }
-        }
-        if (!accountActive || execUser === undefined || !canArchive) {
-          archiveWarning = !accountActive ? 'archive_account_inactive' : 'archive_permission_revoked'
-          await store.audit({
-            actorType: 'system',
-            action: 'run.archive_skipped',
-            target: runId,
-            detail: { spaceId: job.archive_kb_space_id, reason: archiveWarning },
-          })
-          await recordServerOpsEvent(runId, effectiveSessionId, 'run.archive_skipped', 'warn', {
-            spaceId: job.archive_kb_space_id,
-            reason: archiveWarning,
-          }, now)
-        } else {
-          const artifacts = await listRunArtifacts(runId)
-          for (const art of artifacts) {
-            const opened = await openArtifactStream(db, tenantId, artifactsDir, art.sha256)
-            if (opened === undefined) continue
-            const targetRelPath = [prefix, datePrefix(now), runId, art.rel_path].filter(Boolean).join('/')
-            try {
-              const staged = await knowledgeStore.stageStreamToTemp(opened.stream, {
-                spaceId: job.archive_kb_space_id,
-                relPath: targetRelPath,
-              })
-              try {
-                const saved = await knowledgeStore.saveUploadedDocument({
-                  spaceId: job.archive_kb_space_id,
-                  relPath: targetRelPath,
-                  title: art.rel_path.split('/').at(-1) ?? art.rel_path,
-                  staged,
-                  actorId: execUser.id,
-                  tags: ['auto-run', runId],
-                  summary: `自动任务输出文件（${runId}）`,
-                  bumpRevision: true,
-                })
-                await db.run(
-                  'UPDATE task_run_artifacts SET kb_space_id = $1, kb_document_id = $2 WHERE tenant_id = $3 AND id = $4',
-                  [job.archive_kb_space_id, saved.document.id, tenantId, art.id],
-                )
-                archivedCount += 1
-              } finally {
-                await knowledgeStore.cleanupStagedBlob(staged)
-              }
-            } catch (err) {
-              archiveWarning = err instanceof Error ? err.message : String(err)
-              await store.audit({
-                actorType: 'system',
-                action: 'run.archive_skipped',
-                target: runId,
-                detail: { spaceId: job.archive_kb_space_id, artifactId: art.id, reason: archiveWarning },
-              })
-              await recordServerOpsEvent(runId, effectiveSessionId, 'run.archive_skipped', 'warn', {
-                spaceId: job.archive_kb_space_id,
-                artifactId: art.id,
-                relPath: art.rel_path,
-                reason: archiveWarning,
-              }, now)
-            }
-          }
-        }
-      }
+    if (txResult.asyncActions.length > 0) {
+      kickAsyncPostActions(runId, txResult.asyncActions)
     }
 
-    await store.audit({
-      actorType: 'system',
-      action: status === 'succeeded' ? 'run.succeeded' : 'run.finished',
-      target: runId,
-      detail: {
-        status,
-        exitCode: body.exitCode ?? undefined,
-        timedOut,
-        cancelled,
-        ...(holder.kind === 'runner' ? { runnerId: holder.id } : { deviceId: holder.id }),
-      },
-    })
-    emitRunTerminal(await getRun(runId))
-
-    return { ok: true, status, archivedCount, ...(archiveWarning !== undefined ? { archiveWarning } : {}) }
+    return { ok: true, status: txResult.status, archivedCount, ...(archiveWarning !== undefined ? { archiveWarning } : {}) }
   }
 
   async function cancelRun(
@@ -3284,9 +3536,10 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
               [tenantId, job.id],
             )
             if (Number(active?.n ?? 0) >= job.max_concurrency) {
+              const nextEnabled = nextAt === null ? 0 : 1
               const skippedClaim = await tx.run(
-                'UPDATE scheduled_jobs SET next_run_at = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4 AND enabled = 1 AND next_run_at = $5',
-                [nextAt, now, tenantId, job.id, job.next_run_at],
+                'UPDATE scheduled_jobs SET enabled = $1, next_run_at = $2, updated_at = $3 WHERE tenant_id = $4 AND id = $5 AND enabled = 1 AND next_run_at = $6',
+                [nextEnabled, nextAt, now, tenantId, job.id, job.next_run_at],
               )
               if (skippedClaim !== 1) return 'race' as const
               await appendAuditInTransaction(tx, tenantId, {
@@ -3298,9 +3551,10 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
               return 'skip' as const
             }
           }
+          const nextEnabled = nextAt === null ? 0 : 1
           const claimed = await tx.run(
-            'UPDATE scheduled_jobs SET next_run_at = $1, last_run_at = $2, updated_at = $2 WHERE tenant_id = $3 AND id = $4 AND enabled = 1 AND next_run_at = $5',
-            [nextAt, now, tenantId, job.id, job.next_run_at],
+            'UPDATE scheduled_jobs SET enabled = $1, next_run_at = $2, last_run_at = $3, updated_at = $3 WHERE tenant_id = $4 AND id = $5 AND enabled = 1 AND next_run_at = $6',
+            [nextEnabled, nextAt, now, tenantId, job.id, job.next_run_at],
           )
           if (claimed !== 1) return 'race' as const
           const runId = newId('run')
@@ -3589,13 +3843,19 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
       }
     }
 
-    // 4. Retry LiteLLM virtual key revocations that previously failed on terminal runs.
+    // 4. Retry legacy LiteLLM virtual key revocations without a task_run_post_actions row.
     if (gateway !== undefined && gateway.kind === 'litellm') {
       const pendingRevokes = await db.all<{ id: string; gateway_key_sealed: string | null }>(
         `SELECT id, gateway_key_sealed FROM task_runs
          WHERE tenant_id = $1
            AND gateway_key_sealed IS NOT NULL
            AND status IN ('succeeded', 'failed', 'cancelled', 'timed_out', 'handed_off')
+           AND NOT EXISTS (
+             SELECT 1 FROM task_run_post_actions pa
+             WHERE pa.tenant_id = task_runs.tenant_id
+               AND pa.run_id = task_runs.id
+               AND pa.action_kind = 'litellm_revoke'
+           )
          ORDER BY finished_at ASC
          LIMIT 50`,
         [tenantId],
@@ -3639,6 +3899,33 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
       }
     }
 
+    // 5. Recover pending terminal post-actions (KB archive, IM notify, IM session advance, LiteLLM revoke).
+    const duePostActions = await db.all<{ run_id: string; action_kind: PostActionKind }>(
+      `SELECT run_id, action_kind FROM task_run_post_actions
+       WHERE tenant_id = $1 AND status = 'pending' AND next_attempt_at <= $2
+       ORDER BY next_attempt_at ASC, created_at ASC
+       LIMIT 50`,
+      [tenantId, now],
+    )
+    let postActionRevokesAttempted = 0
+    const postActionRevokeStartMs = Date.now()
+    for (const item of duePostActions) {
+      if (item.action_kind === 'litellm_revoke') {
+        if (postActionRevokesAttempted >= MAX_REVOKE_RETRIES_PER_TICK) continue
+        if (postActionRevokesAttempted > 0 && Date.now() - postActionRevokeStartMs >= MAX_REVOKE_RETRY_BUDGET_MS) continue
+        postActionRevokesAttempted += 1
+      }
+      await claimAndExecutePostAction(item.run_id, item.action_kind, now).catch((paErr: unknown) => {
+        console.warn('[automation] schedulerTick post-action failed:', item.run_id, item.action_kind, paErr)
+      })
+    }
+
+    // 6. Clean up expired staged personal schedule sync chunks.
+    await db.run(
+      'DELETE FROM personal_schedule_sync_chunks WHERE tenant_id = $1 AND expires_at <= $2',
+      [tenantId, now],
+    )
+
     return { enqueued, skipped, reclaimed, timedOut }
   }
 
@@ -3650,39 +3937,25 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     return files !== undefined
   }
 
-  async function syncPersonalSchedules(
-    userId: string,
-    sourceDeviceId: string,
+  interface NormalizedPersonalScheduleEntry {
+    externalScheduleId: string
+    name: string
+    prompt: string
+    scheduleKind: ScheduleKind
+    scheduleExpr: string
+    timeZone: string
+    enabled: number
+    nextRunAt: number | null
+    lastRunAt: number | null
+  }
+
+  function normalizePersonalScheduleEntries(
     entries: readonly PersonalScheduleSyncEntry[],
-    disableResults?: readonly PersonalScheduleDisableResult[],
-    now = Date.now(),
-  ): Promise<{ synced: number; disableExternalIds: string[] }> {
-    const trimmedDeviceId = sourceDeviceId.trim()
-    if (trimmedDeviceId === '') throw new HttpError(400, 'invalid_source_device_id')
+  ): { normalizedEntries: NormalizedPersonalScheduleEntry[]; seenExt: Set<string> } {
     if (!Array.isArray(entries) || entries.length > 500) {
       throw new HttpError(400, 'invalid_personal_schedules')
     }
-
-    const dev = await db.get<{ user_id: string; status: string }>(
-      'SELECT user_id, status FROM devices WHERE tenant_id = $1 AND id = $2',
-      [tenantId, trimmedDeviceId],
-    )
-    if (dev === undefined || dev.user_id !== userId || dev.status !== 'active') {
-      throw new HttpError(403, 'device_forbidden')
-    }
-
-    const normalizedEntries: Array<{
-      externalScheduleId: string
-      name: string
-      prompt: string
-      scheduleKind: ScheduleKind
-      scheduleExpr: string
-      timeZone: string
-      enabled: number
-      nextRunAt: number | null
-      lastRunAt: number | null
-    }> = []
-
+    const normalizedEntries: NormalizedPersonalScheduleEntry[] = []
     const seenExt = new Set<string>()
     for (const entry of entries) {
       if (entry === null || typeof entry !== 'object') throw new HttpError(400, 'invalid_personal_schedules')
@@ -3703,9 +3976,9 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
         : 'UTC'
       const isActive = entry.status === 'active'
       const parsedNext = isActive && typeof entry.scheduledAt === 'string' ? Date.parse(entry.scheduledAt) : Number.NaN
-      const nextRunAt = isActive && Number.isFinite(parsedNext) ? parsedNext : null
+      const nextRunAt = isActive && isSafeScheduleEpochMs(parsedNext) ? parsedNext : null
       const parsedLast = typeof entry.lastDeliveryAt === 'string' ? Date.parse(entry.lastDeliveryAt) : Number.NaN
-      const lastRunAt = Number.isFinite(parsedLast) ? parsedLast : null
+      const lastRunAt = isSafeScheduleEpochMs(parsedLast) ? parsedLast : null
       seenExt.add(extId)
       normalizedEntries.push({
         externalScheduleId: extId,
@@ -3719,120 +3992,339 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
         lastRunAt,
       })
     }
+    return { normalizedEntries, seenExt }
+  }
 
-    if (Array.isArray(disableResults) && disableResults.length > 0) {
-      for (const result of disableResults) {
-        if (result === null || typeof result !== 'object' || typeof result.externalScheduleId !== 'string') continue
-        const extId = result.externalScheduleId.trim()
-        if (extId === '') continue
-        await db.run(
-          `UPDATE scheduled_jobs
-           SET last_run_status = $1, updated_at = $2
-           WHERE tenant_id = $3 AND owner_user_id = $4 AND source_kind = 'personal_synced'
-             AND source_device_id = $5 AND external_schedule_id = $6`,
-          [result.ok ? 'admin_disabled' : `admin_disable_failed:${result.code ?? 'error'}`, now, tenantId, userId, trimmedDeviceId, extId],
-        )
-        await store.audit({
-          actorType: 'device',
-          actorId: userId,
-          action: result.ok ? 'schedule.personal_disabled_confirmed' : 'schedule.personal_disable_failed',
-          target: extId,
-          detail: {
-            sourceDeviceId: trimmedDeviceId,
-            ok: result.ok,
-            ...(result.code !== undefined ? { code: result.code } : {}),
-            ...(result.error !== undefined ? { error: result.error.slice(0, 300) } : {}),
-          },
-        })
+  function filterValidDisableResults(
+    disableResults: readonly PersonalScheduleDisableResult[] | undefined,
+  ): PersonalScheduleDisableResult[] {
+    if (!Array.isArray(disableResults)) return []
+    return disableResults.filter(
+      (r): r is PersonalScheduleDisableResult =>
+        r !== null && typeof r === 'object' && typeof r.externalScheduleId === 'string' && r.externalScheduleId.trim() !== '',
+    )
+  }
+
+  function decodePersonalScheduleChunkPayload(rawJson: string): {
+    entries: PersonalScheduleSyncEntry[]
+    disableResults: PersonalScheduleDisableResult[]
+  } {
+    const parsed: unknown = JSON.parse(rawJson)
+    if (Array.isArray(parsed)) {
+      return { entries: parsed as PersonalScheduleSyncEntry[], disableResults: [] }
+    }
+    if (parsed !== null && typeof parsed === 'object') {
+      const rec = parsed as Record<string, unknown>
+      if (Array.isArray(rec['entries'])) {
+        return {
+          entries: rec['entries'] as PersonalScheduleSyncEntry[],
+          disableResults: filterValidDisableResults(rec['disableResults'] as PersonalScheduleDisableResult[] | undefined),
+        }
+      }
+    }
+    throw new HttpError(400, 'invalid_personal_schedules')
+  }
+
+  async function applyDisableResultsAndSnapshotInTx(
+    tx: Db,
+    userId: string,
+    trimmedDeviceId: string,
+    normalizedEntries: readonly NormalizedPersonalScheduleEntry[],
+    seenExt: ReadonlySet<string>,
+    validDisableResults: readonly PersonalScheduleDisableResult[],
+    now: number,
+  ): Promise<{ synced: number; disableExternalIds: string[] }> {
+    const disableExternalIds: string[] = []
+    for (const result of validDisableResults) {
+      const extId = result.externalScheduleId.trim()
+      await tx.run(
+        `UPDATE scheduled_jobs
+         SET last_run_status = $1, updated_at = $2
+         WHERE tenant_id = $3 AND owner_user_id = $4 AND source_kind = 'personal_synced'
+           AND source_device_id = $5 AND external_schedule_id = $6`,
+        [result.ok ? 'admin_disabled' : `admin_disable_failed:${result.code ?? 'error'}`, now, tenantId, userId, trimmedDeviceId, extId],
+      )
+      await appendAuditInTransaction(tx, tenantId, {
+        actorType: 'device',
+        actorId: userId,
+        action: result.ok ? 'schedule.personal_disabled_confirmed' : 'schedule.personal_disable_failed',
+        target: extId,
+        detail: {
+          sourceDeviceId: trimmedDeviceId,
+          ok: result.ok,
+          ...(result.code !== undefined ? { code: result.code } : {}),
+          ...(result.error !== undefined ? { error: result.error.slice(0, 300) } : {}),
+        },
+      })
+    }
+
+    const existingRows = await tx.all<{
+      id: string
+      external_schedule_id: string | null
+      last_run_status: string | null
+    }>(
+      `SELECT id, external_schedule_id, last_run_status
+       FROM scheduled_jobs
+       WHERE tenant_id = $1 AND owner_user_id = $2 AND source_kind = 'personal_synced' AND source_device_id = $3`,
+      [tenantId, userId, trimmedDeviceId],
+    )
+    const byExt = new Map<string, { id: string; last_run_status: string | null }>()
+    for (const row of existingRows) {
+      if (row.external_schedule_id !== null) {
+        byExt.set(row.external_schedule_id, { id: row.id, last_run_status: row.last_run_status })
       }
     }
 
-    const disableExternalIds: string[] = []
-    await db.transaction(async (tx) => {
-      const existingRows = await tx.all<{
-        id: string
-        external_schedule_id: string | null
-        last_run_status: string | null
-      }>(
-        `SELECT id, external_schedule_id, last_run_status
-         FROM scheduled_jobs
-         WHERE tenant_id = $1 AND owner_user_id = $2 AND source_kind = 'personal_synced' AND source_device_id = $3`,
-        [tenantId, userId, trimmedDeviceId],
-      )
-      const byExt = new Map<string, { id: string; last_run_status: string | null }>()
-      for (const row of existingRows) {
-        if (row.external_schedule_id !== null) {
-          byExt.set(row.external_schedule_id, { id: row.id, last_run_status: row.last_run_status })
+    for (const item of normalizedEntries) {
+      const existing = byExt.get(item.externalScheduleId)
+      if (existing !== undefined) {
+        const pendingAdminDisable = existing.last_run_status === 'admin_disable_requested'
+        if (pendingAdminDisable && item.enabled === 1) {
+          disableExternalIds.push(item.externalScheduleId)
         }
+        await tx.run(
+          `UPDATE scheduled_jobs
+           SET name = $1, prompt = $2, schedule_kind = $3, schedule_expr = $4, time_zone = $5,
+               enabled = $6, next_run_at = $7, last_run_at = COALESCE($8, last_run_at),
+               last_run_status = CASE WHEN $9 = 1 AND $10 = 0 THEN 'admin_disabled' ELSE last_run_status END,
+               updated_at = $11
+           WHERE tenant_id = $12 AND id = $13`,
+          [
+            item.name,
+            item.prompt,
+            item.scheduleKind,
+            item.scheduleExpr,
+            item.timeZone,
+            pendingAdminDisable ? 0 : item.enabled,
+            pendingAdminDisable ? null : item.nextRunAt,
+            item.lastRunAt,
+            pendingAdminDisable ? 1 : 0,
+            item.enabled,
+            now,
+            tenantId,
+            existing.id,
+          ],
+        )
+      } else {
+        const id = newId('job')
+        await tx.run(
+          `INSERT INTO scheduled_jobs (
+             id, tenant_id, name, source_kind, owner_user_id, source_device_id, external_schedule_id,
+             prompt, schedule_kind, schedule_expr, time_zone, target_device_id, runner_labels_json,
+             allowed_models_json, default_model, allowed_mcp_ids_json, allowed_skill_ids_json,
+             allowed_kb_space_ids_json, kb_preload_files, security_profile, permission_mode,
+             max_concurrency, overlap_policy, max_attempts, timeout_seconds, archive_kb_space_id,
+             archive_kb_prefix, notify_policy, enabled, next_run_at, last_run_at, last_run_status,
+             created_by, created_at, updated_at
+           ) VALUES (
+             $1, $2, $3, 'personal_synced', $4, $5, $6,
+             $7, $8, $9, $10, $5, '[]',
+             NULL, NULL, '[]', NULL,
+             '[]', 0, 'standard', 'workspace-write',
+             1, 'skip', 1, 1800, NULL,
+             NULL, 'on_failure', $11, $12, $13, NULL,
+             $4, $14, $14
+           )`,
+          [
+            id, tenantId, item.name, userId, trimmedDeviceId, item.externalScheduleId,
+            item.prompt, item.scheduleKind, item.scheduleExpr, item.timeZone,
+            item.enabled, item.nextRunAt, item.lastRunAt, now,
+          ],
+        )
       }
+    }
 
-      for (const item of normalizedEntries) {
-        const existing = byExt.get(item.externalScheduleId)
-        if (existing !== undefined) {
-          const pendingAdminDisable = existing.last_run_status === 'admin_disable_requested'
-          if (pendingAdminDisable && item.enabled === 1) {
-            disableExternalIds.push(item.externalScheduleId)
-          }
-          await tx.run(
-            `UPDATE scheduled_jobs
-             SET name = $1, prompt = $2, schedule_kind = $3, schedule_expr = $4, time_zone = $5,
-                 enabled = $6, next_run_at = $7, last_run_at = COALESCE($8, last_run_at),
-                 last_run_status = CASE WHEN $9 = 1 AND $10 = 0 THEN 'admin_disabled' ELSE last_run_status END,
-                 updated_at = $11
-             WHERE tenant_id = $12 AND id = $13`,
-            [
-              item.name,
-              item.prompt,
-              item.scheduleKind,
-              item.scheduleExpr,
-              item.timeZone,
-              pendingAdminDisable ? 0 : item.enabled,
-              pendingAdminDisable ? null : item.nextRunAt,
-              item.lastRunAt,
-              pendingAdminDisable ? 1 : 0,
-              item.enabled,
-              now,
-              tenantId,
-              existing.id,
-            ],
-          )
-        } else {
-          const id = newId('job')
-          await tx.run(
-            `INSERT INTO scheduled_jobs (
-               id, tenant_id, name, source_kind, owner_user_id, source_device_id, external_schedule_id,
-               prompt, schedule_kind, schedule_expr, time_zone, target_device_id, runner_labels_json,
-               allowed_models_json, default_model, allowed_mcp_ids_json, allowed_skill_ids_json,
-               allowed_kb_space_ids_json, kb_preload_files, security_profile, permission_mode,
-               max_concurrency, overlap_policy, max_attempts, timeout_seconds, archive_kb_space_id,
-               archive_kb_prefix, notify_policy, enabled, next_run_at, last_run_at, last_run_status,
-               created_by, created_at, updated_at
-             ) VALUES (
-               $1, $2, $3, 'personal_synced', $4, $5, $6,
-               $7, $8, $9, $10, $5, '[]',
-               NULL, NULL, '[]', NULL,
-               '[]', 0, 'standard', 'workspace-write',
-               1, 'skip', 1, 1800, NULL,
-               NULL, 'on_failure', $11, $12, $13, NULL,
-               $4, $14, $14
-             )`,
-            [
-              id, tenantId, item.name, userId, trimmedDeviceId, item.externalScheduleId,
-              item.prompt, item.scheduleKind, item.scheduleExpr, item.timeZone,
-              item.enabled, item.nextRunAt, item.lastRunAt, now,
-            ],
-          )
-        }
+    for (const [extId, row] of byExt.entries()) {
+      if (!seenExt.has(extId)) {
+        await tx.run('DELETE FROM scheduled_jobs WHERE tenant_id = $1 AND id = $2', [tenantId, row.id])
       }
-
-      for (const [extId, row] of byExt.entries()) {
-        if (!seenExt.has(extId)) {
-          await tx.run('DELETE FROM scheduled_jobs WHERE tenant_id = $1 AND id = $2', [tenantId, row.id])
-        }
-      }
-    })
+    }
 
     return { synced: normalizedEntries.length, disableExternalIds }
+  }
+
+  async function applyDisableResultsAndSnapshot(
+    userId: string,
+    trimmedDeviceId: string,
+    normalizedEntries: readonly NormalizedPersonalScheduleEntry[],
+    seenExt: ReadonlySet<string>,
+    disableResults: readonly PersonalScheduleDisableResult[] | undefined,
+    now: number,
+  ): Promise<{ synced: number; disableExternalIds: string[] }> {
+    const validDisableResults = filterValidDisableResults(disableResults)
+    const deviceLockId = leaderLockId(tenantId, 'personal_sched:' + trimmedDeviceId)
+    return retryTransaction(db, async (tx) => {
+      await acquireXactAdvisoryLock(tx, deviceLockId)
+      const devLock = await tx.run(
+        "UPDATE devices SET last_seen_at = last_seen_at WHERE tenant_id = $1 AND id = $2 AND user_id = $3 AND status = 'active'",
+        [tenantId, trimmedDeviceId, userId],
+      )
+      if (devLock !== 1) throw new HttpError(403, 'device_forbidden')
+      return applyDisableResultsAndSnapshotInTx(
+        tx,
+        userId,
+        trimmedDeviceId,
+        normalizedEntries,
+        seenExt,
+        validDisableResults,
+        now,
+      )
+    }, { isolation: 'read_committed' })
+  }
+
+  async function syncPersonalSchedules(
+    userId: string,
+    sourceDeviceId: string,
+    entries: readonly PersonalScheduleSyncEntry[],
+    disableResults?: readonly PersonalScheduleDisableResult[],
+    now = Date.now(),
+  ): Promise<{ synced: number; disableExternalIds: string[] }> {
+    const trimmedDeviceId = sourceDeviceId.trim()
+    if (trimmedDeviceId === '') throw new HttpError(400, 'invalid_source_device_id')
+
+    const dev = await db.get<{ user_id: string; status: string }>(
+      'SELECT user_id, status FROM devices WHERE tenant_id = $1 AND id = $2',
+      [tenantId, trimmedDeviceId],
+    )
+    if (dev === undefined || dev.user_id !== userId || dev.status !== 'active') {
+      throw new HttpError(403, 'device_forbidden')
+    }
+
+    const { normalizedEntries, seenExt } = normalizePersonalScheduleEntries(entries)
+    return applyDisableResultsAndSnapshot(userId, trimmedDeviceId, normalizedEntries, seenExt, disableResults, now)
+  }
+
+  async function syncPersonalScheduleChunk(
+    userId: string,
+    sourceDeviceId: string,
+    input: {
+      syncId: string
+      chunkIndex: number
+      totalChunks: number
+      entries: readonly PersonalScheduleSyncEntry[]
+      disableResults?: readonly PersonalScheduleDisableResult[]
+    },
+    now = Date.now(),
+  ): Promise<{
+    staged: boolean
+    receivedChunks: number
+    totalChunks: number
+    synced?: number
+    disableExternalIds?: string[]
+  }> {
+    const trimmedDeviceId = sourceDeviceId.trim()
+    if (trimmedDeviceId === '') throw new HttpError(400, 'invalid_source_device_id')
+    const syncId = typeof input.syncId === 'string' ? input.syncId.trim() : ''
+    if (!/^[A-Za-z0-9._:-]{1,64}$/u.test(syncId)) {
+      throw new HttpError(400, 'invalid_sync_id', 'syncId must be 1..64 safe characters')
+    }
+    if (!Number.isSafeInteger(input.totalChunks) || input.totalChunks < 1 || input.totalChunks > 64) {
+      throw new HttpError(400, 'invalid_chunk_count', 'totalChunks must be 1..64')
+    }
+    if (!Number.isSafeInteger(input.chunkIndex) || input.chunkIndex < 0 || input.chunkIndex >= input.totalChunks) {
+      throw new HttpError(400, 'invalid_chunk_index', 'chunkIndex out of range')
+    }
+
+    const dev = await db.get<{ user_id: string; status: string }>(
+      'SELECT user_id, status FROM devices WHERE tenant_id = $1 AND id = $2',
+      [tenantId, trimmedDeviceId],
+    )
+    if (dev === undefined || dev.user_id !== userId || dev.status !== 'active') {
+      throw new HttpError(403, 'device_forbidden')
+    }
+
+    normalizePersonalScheduleEntries(input.entries)
+    const validChunkDisableResults = filterValidDisableResults(input.disableResults)
+    const expiresAt = now + 5 * 60_000
+    const entriesJson = JSON.stringify({
+      v: 2,
+      entries: input.entries,
+      ...(validChunkDisableResults.length > 0 ? { disableResults: validChunkDisableResults } : {}),
+    })
+    const deviceLockId = leaderLockId(tenantId, 'personal_sched:' + trimmedDeviceId)
+
+    try {
+      return await retryTransaction(db, async (tx) => {
+        await acquireXactAdvisoryLock(tx, deviceLockId)
+        const devLock = await tx.run(
+          "UPDATE devices SET last_seen_at = last_seen_at WHERE tenant_id = $1 AND id = $2 AND user_id = $3 AND status = 'active'",
+          [tenantId, trimmedDeviceId, userId],
+        )
+        if (devLock !== 1) throw new HttpError(403, 'device_forbidden')
+
+        await tx.run(
+          `INSERT INTO personal_schedule_sync_chunks (
+             tenant_id, user_id, source_device_id, sync_id, chunk_index, total_chunks,
+             entries_json, created_at, expires_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+           ON CONFLICT (tenant_id, user_id, source_device_id, sync_id, chunk_index) DO UPDATE SET
+             total_chunks = EXCLUDED.total_chunks,
+             entries_json = EXCLUDED.entries_json,
+             expires_at = EXCLUDED.expires_at`,
+          [tenantId, userId, trimmedDeviceId, syncId, input.chunkIndex, input.totalChunks, entriesJson, now, expiresAt],
+        )
+        const stagedState = await tx.all<{ chunk_index: number; total_chunks: number; entries_json: string }>(
+          `SELECT chunk_index, total_chunks, entries_json
+           FROM personal_schedule_sync_chunks
+           WHERE tenant_id = $1 AND user_id = $2 AND source_device_id = $3 AND sync_id = $4
+           ORDER BY chunk_index ASC`,
+          [tenantId, userId, trimmedDeviceId, syncId],
+        )
+        if (stagedState.some((r) => Number(r.total_chunks) !== input.totalChunks)) {
+          throw new HttpError(400, 'inconsistent_chunk_count', 'conflicting totalChunks for syncId')
+        }
+        if (stagedState.length < input.totalChunks) {
+          return { staged: true, receivedChunks: stagedState.length, totalChunks: input.totalChunks }
+        }
+        for (let i = 0; i < input.totalChunks; i += 1) {
+          if (Number(stagedState[i]?.chunk_index) !== i) {
+            return { staged: true, receivedChunks: stagedState.length, totalChunks: input.totalChunks }
+          }
+        }
+
+        const assembledEntries: PersonalScheduleSyncEntry[] = []
+        const mergedDisableByExt = new Map<string, PersonalScheduleDisableResult>()
+        for (const chunk of stagedState) {
+          const decoded = decodePersonalScheduleChunkPayload(chunk.entries_json)
+          for (const item of decoded.entries) assembledEntries.push(item)
+          for (const res of decoded.disableResults) {
+            mergedDisableByExt.set(res.externalScheduleId.trim(), res)
+          }
+        }
+        const { normalizedEntries, seenExt } = normalizePersonalScheduleEntries(assembledEntries)
+        const deletedChunks = await tx.run(
+          'DELETE FROM personal_schedule_sync_chunks WHERE tenant_id = $1 AND user_id = $2 AND source_device_id = $3 AND sync_id = $4',
+          [tenantId, userId, trimmedDeviceId, syncId],
+        )
+        if (deletedChunks !== input.totalChunks) {
+          return { staged: true, receivedChunks: 0, totalChunks: input.totalChunks }
+        }
+        const committed = await applyDisableResultsAndSnapshotInTx(
+          tx,
+          userId,
+          trimmedDeviceId,
+          normalizedEntries,
+          seenExt,
+          [...mergedDisableByExt.values()],
+          now,
+        )
+        return {
+          staged: false,
+          receivedChunks: input.totalChunks,
+          totalChunks: input.totalChunks,
+          synced: committed.synced,
+          disableExternalIds: committed.disableExternalIds,
+        }
+      }, { isolation: 'read_committed' })
+    } catch (err) {
+      if (err instanceof HttpError && (err.code === 'inconsistent_chunk_count' || err.code === 'invalid_personal_schedules' || err.code === 'too_many_personal_schedules')) {
+        await db.run(
+          'DELETE FROM personal_schedule_sync_chunks WHERE tenant_id = $1 AND user_id = $2 AND source_device_id = $3 AND sync_id = $4',
+          [tenantId, userId, trimmedDeviceId, syncId],
+        ).catch(() => undefined)
+      }
+      throw err
+    }
   }
 
   async function requestDisablePersonalSchedule(jobId: string, actorId: string, now = Date.now()): Promise<ScheduledJobRow> {
@@ -4215,10 +4707,12 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     updateRunnerStatus,
     listJobs,
     listPersonalJobsByOwner,
+    summarizePersonalJobDevices,
     getJob,
     saveJob,
     deleteJob,
     enqueueRunForJob,
+    findRunByImQueueItemId,
     createMemberRun,
     markQueuedRunFailed,
     finalizeHandedOffParentRun,
@@ -4226,8 +4720,11 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     getRun,
     listRuns,
     listRunEvents,
+    countRunEvents,
+    getRunEventById,
     listRunArtifacts,
     getRunArtifactById,
+    summarizeRunUsage,
     pollNextRun,
     pollNextDeviceRun,
     heartbeatRun,
@@ -4243,6 +4740,7 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     schedulerTick,
     isSkillDigestAllowedForRun,
     syncPersonalSchedules,
+    syncPersonalScheduleChunk,
     requestDisablePersonalSchedule,
   }
 }

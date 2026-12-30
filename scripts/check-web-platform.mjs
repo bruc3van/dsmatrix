@@ -3816,6 +3816,7 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
       })
       app = await createApp({ db, config })
       gw = createBrowserGateway({
+        db,
         config,
         store: app.store,
         securityStore: app.securityStore,
@@ -4287,6 +4288,7 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
       // Issue 20: real createBrowserGateway propagates tightened and cleared (null) egressPolicy on interact
       const { createBrowserGateway } = await import('../apps/server/src/browser-gateway.ts')
       const testGw = createBrowserGateway({
+        db,
         config,
         store: app.store,
         securityStore: app.securityStore,
@@ -4462,7 +4464,174 @@ describe('Phase 2 web platform, orchestrator, reverse proxy, and cross-surface s
         await new Promise((ok) => wsUpstream.close(ok))
       }
 
-      console.log('✓ 2.3.0-rc.7 web-platform, orchestrator, K8s & browser-pool regressions verified (Issues 15-18, 20-21, 30 + blind-review 3, 6, 7)')
+      // --- Review Issue 05: session_catalog whole-row conditional precedence (no stale resurrection, delete-wins ties, revision ordering) ---
+      const scUser = (await (await fetch(`${base}/admin/api/users`, {
+        method: 'POST',
+        headers: { cookie: adminCookie, 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'Catalog用户', email: 'catalog-i05@rc7.test' }),
+      })).json())
+      const scDeviceId = 'dev_sc_i05'
+      const tBase = Date.now()
+      await app.webWorkspaceStore.upsertSessionCatalog(scUser.id, scDeviceId, [{
+        dshSessionId: 'sess_i05_1',
+        title: '重要分析会话',
+        workspaceLabel: 'repo-a',
+        preset: 'default',
+        turnCount: 3,
+        updatedAt: tBase + 100,
+        deletedAt: null,
+        revision: 10,
+      }])
+      // Newer delete arrives (revision 20)
+      await app.webWorkspaceStore.upsertSessionCatalog(scUser.id, scDeviceId, [{
+        dshSessionId: 'sess_i05_1',
+        title: 'Untitled',
+        turnCount: 3,
+        updatedAt: tBase + 100,
+        deletedAt: tBase + 200,
+        revision: 20,
+      }])
+      // Stale older live write (revision 15) must NOT resurrect deleted session
+      await app.webWorkspaceStore.upsertSessionCatalog(scUser.id, scDeviceId, [{
+        dshSessionId: 'sess_i05_1',
+        title: '旧标题回写',
+        turnCount: 4,
+        updatedAt: tBase + 150,
+        deletedAt: null,
+        revision: 15,
+      }])
+      const afterStale = await app.webWorkspaceStore.listSessionCatalog(scUser.id, { includeDeleted: true })
+      const scRow1 = afterStale.find((s) => s.dshSessionId === 'sess_i05_1')
+      assert.ok(scRow1?.deletedAt !== null, 'Issue 05: stale live write must not resurrect newer delete')
+      assert.equal(scRow1?.title, '重要分析会话', 'Issue 05: placeholder title on delete must not overwrite real title')
+      assert.equal(scRow1?.turnCount, 3, 'Issue 05: stale rejected write must not mutate turn_count')
+
+      // Newer live re-create (revision 30) restores session
+      await app.webWorkspaceStore.upsertSessionCatalog(scUser.id, scDeviceId, [{
+        dshSessionId: 'sess_i05_1',
+        title: '恢复后的会话',
+        turnCount: 5,
+        updatedAt: tBase + 300,
+        deletedAt: null,
+        revision: 30,
+      }])
+      const afterRestore = await app.webWorkspaceStore.listSessionCatalog(scUser.id, { includeDeleted: false })
+      const scRow1Restored = afterRestore.find((s) => s.dshSessionId === 'sess_i05_1')
+      assert.equal(scRow1Restored?.title, '恢复后的会话')
+      assert.equal(scRow1Restored?.turnCount, 5)
+
+      // Legacy clients without revision (revision=0): same-ms delete beats live write, and same-ms live write cannot resurrect delete
+      await app.webWorkspaceStore.upsertSessionCatalog(scUser.id, scDeviceId, [{
+        dshSessionId: 'sess_i05_tie',
+        title: '同毫秒测试',
+        turnCount: 1,
+        updatedAt: tBase + 500,
+        deletedAt: null,
+      }])
+      await app.webWorkspaceStore.upsertSessionCatalog(scUser.id, scDeviceId, [{
+        dshSessionId: 'sess_i05_tie',
+        title: '同毫秒测试',
+        turnCount: 1,
+        updatedAt: tBase + 500,
+        deletedAt: tBase + 500,
+      }])
+      await app.webWorkspaceStore.upsertSessionCatalog(scUser.id, scDeviceId, [{
+        dshSessionId: 'sess_i05_tie',
+        title: '同毫秒回写',
+        turnCount: 2,
+        updatedAt: tBase + 500,
+        deletedAt: null,
+      }])
+      const afterTie = await app.webWorkspaceStore.listSessionCatalog(scUser.id, { includeDeleted: true })
+      const tieRow = afterTie.find((s) => s.dshSessionId === 'sess_i05_tie')
+      assert.ok(tieRow?.deletedAt !== null, 'Issue 05: same-ms delete must win and resist same-ms live resurrection')
+
+      // --- Review Issue 33: DB-backed multi-replica browser_sessions (cross-replica ownership, shared quota, cross-replica closeByUser, rolling-restart shutdown) ---
+      {
+        const replicaConfig = {
+          ...config,
+          browserPool: {
+            ...config.browserPool,
+            maxSessions: 2,
+            maxPerUser: 1,
+            idleTimeoutMs: 30_000,
+            sessionTtlMs: 60_000,
+          },
+        }
+        const closedOnPool = []
+        let nextPoolSid = 1
+        let holdNavigateResolve
+        const sharedPoolClient = {
+          navigate: async (req) => {
+            if (req.url === 'https://hold.example/') {
+              await new Promise((r) => { holdNavigateResolve = r })
+            }
+            const sid = req.browserSessionId ?? `bs_replica_${String(nextPoolSid++)}`
+            return {
+              browserSessionId: sid,
+              finalUrl: req.url,
+              title: 'Replica Page',
+              textSummary: 'ok',
+              interactiveElements: [],
+              expiresAt: Date.now() + 30_000,
+              sessionExpiresAt: Date.now() + 60_000,
+            }
+          },
+          interact: async (req) => ({
+            browserSessionId: req.browserSessionId,
+            finalUrl: 'https://a.example/after',
+            title: 'After',
+            textSummary: 'clicked',
+            expiresAt: Date.now() + 30_000,
+            sessionExpiresAt: Date.now() + 60_000,
+          }),
+          screenshot: async () => ({ browserSessionId: 'unused', pngBase64: '', width: 1, height: 1, finalUrl: '', title: '' }),
+          closeSession: async (sid) => { closedOnPool.push(sid); return { closed: true } },
+        }
+        const gwA = createBrowserGateway({ db, config: replicaConfig, store: app.store, securityStore: app.securityStore, composer: app.composer, client: sharedPoolClient })
+        const gwB = createBrowserGateway({ db, config: replicaConfig, store: app.store, securityStore: app.securityStore, composer: app.composer, client: sharedPoolClient })
+        const repCaller = { ...caller, person: { ...caller.person, id: scUser.id }, actorId: scUser.id, deviceId: 'dev_replica_1', ownerKey: `user:${scUser.id}` }
+        const openedOnA = await gwA.navigate(repCaller, { url: 'https://a.example/' })
+        // Replica B must recognize session created on Replica A
+        const interactedOnB = await gwB.interact(repCaller, { browserSessionId: openedOnA.browserSessionId, action: 'click', selector: '#ok' })
+        assert.equal(interactedOnB.browserSessionId, openedOnA.browserSessionId, 'Issue 33: Replica B must interact with session opened on Replica A')
+        // Shared maxPerUser=1 enforced across replicas
+        await assert.rejects(
+          () => gwB.navigate(repCaller, { url: 'https://a.example/second' }),
+          (err) => err?.status === 429 && err?.code === 'browser_pool_quota_exceeded',
+          'Issue 33: Replica B must enforce shared DB maxPerUser quota',
+        )
+        // Rolling restart of Replica A must preserve active session for Replica B
+        await gwA.shutdown()
+        const afterShutdownB = await gwB.interact(repCaller, { browserSessionId: openedOnA.browserSessionId, action: 'click', selector: '#still-alive' })
+        assert.equal(afterShutdownB.browserSessionId, openedOnA.browserSessionId, 'Issue 33: Replica A shutdown must not destroy active DB sessions served by Replica B')
+        // Cross-replica closeByUser revokes active session
+        const gwC = createBrowserGateway({ db, config: replicaConfig, store: app.store, securityStore: app.securityStore, composer: app.composer, client: sharedPoolClient })
+        assert.equal(await gwC.closeByUser(scUser.id), 1)
+        assert.ok(closedOnPool.includes(openedOnA.browserSessionId))
+        await assert.rejects(
+          () => gwB.interact(repCaller, { browserSessionId: openedOnA.browserSessionId, action: 'click', selector: '#gone' }),
+          (err) => err?.status === 403 && err?.code === 'browser_session_forbidden',
+        )
+        // Cross-replica closeByUser revokes an in-flight pending reservation before promotion
+        const inFlightPromise = gwB.navigate(repCaller, { url: 'https://hold.example/' })
+        const waitHoldEnd = Date.now() + 2_000
+        while (holdNavigateResolve === undefined && Date.now() < waitHoldEnd) {
+          await new Promise((r) => setTimeout(r, 10))
+        }
+        assert.ok(holdNavigateResolve !== undefined, 'expected in-flight navigate to reach pool')
+        await gwC.closeByUser(scUser.id)
+        holdNavigateResolve()
+        await assert.rejects(
+          () => inFlightPromise,
+          (err) => err?.status === 403 && err?.code === 'browser_session_revoked',
+          'Issue 33: cross-replica closeByUser must revoke in-flight pending reservation and close newly created pool session',
+        )
+        await gwB.shutdown()
+        await gwC.shutdown()
+      }
+
+      console.log('✓ 2.3.0-rc.7 web-platform, orchestrator, K8s & browser-pool regressions verified (Issues 15-18, 20-21, 30 + blind-review 3, 6, 7 + Review Issues 05, 33)')
     } finally {
       if (app !== undefined) await app.close().catch(() => undefined)
       else if (db !== undefined) await db.close().catch(() => undefined)

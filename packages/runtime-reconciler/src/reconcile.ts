@@ -99,6 +99,7 @@ export interface ReconcileOptions {
   policyPluginAvailable?: boolean
   builtinPlugins?: BuiltinPluginEntries
   serverUrl?: string
+  organizationId?: string
   skillBlobsDir?: string
   kbPreloadFiles?: boolean
   webManaged?: boolean
@@ -367,6 +368,7 @@ export function managedPatchEntries(
     dshHome?: string
     clientHome?: string
     serverUrl?: string
+    organizationId?: string
     kbPreloadFiles?: boolean
     webManaged?: boolean
     workspaceKind?: WebWorkspaceKind
@@ -843,6 +845,21 @@ export function managedPatchEntries(
       ? [{ server: 'cua-driver-mcp' }]
       : []),
   ]
+  const enterpriseHostScheduleCfg = options.enterpriseHostConfig?.['scheduleSync']
+  const sourceDeviceId = enterpriseHostScheduleCfg !== null
+    && typeof enterpriseHostScheduleCfg === 'object'
+    && !Array.isArray(enterpriseHostScheduleCfg)
+    && typeof (enterpriseHostScheduleCfg as Record<string, unknown>)['sourceDeviceId'] === 'string'
+    ? String((enterpriseHostScheduleCfg as Record<string, unknown>)['sourceDeviceId']).trim()
+    : ''
+  const scopeParts = [
+    options.serverUrl?.trim() ?? '',
+    options.organizationId?.trim() ?? '',
+    sourceDeviceId,
+  ]
+  const sessionCatalogScopeKey = scopeParts.some((p) => p !== '')
+    ? createHash('sha256').update(scopeParts.join('|'), 'utf8').digest('hex').slice(0, 32)
+    : undefined
   if (policyAvailable) {
     entries.push({
       id: WORKBENCH_PLUGIN_ID,
@@ -852,6 +869,8 @@ export function managedPatchEntries(
         ...options.webManaged === true && { webManaged: true },
         ...targetProfile !== DESKTOP_PROFILE && { targetProfile },
         ...options.clientHome !== undefined && { clientHome: options.clientHome },
+        ...options.dshHome !== undefined && { sessionCatalogSpoolDir: options.dshHome },
+        ...sessionCatalogScopeKey !== undefined && { sessionCatalogScopeKey },
         deny,
         ...denyCapabilities.length > 0 && { denyCapabilities },
         ...effectiveDenyMcp.length > 0 && { denyMcp: effectiveDenyMcp },
@@ -1132,6 +1151,7 @@ function reconcilePatch(
         dshHome,
         ...(options.clientHome !== undefined ? { clientHome: options.clientHome } : {}),
         ...(options.serverUrl !== undefined ? { serverUrl: options.serverUrl } : {}),
+        ...(options.organizationId !== undefined ? { organizationId: options.organizationId } : {}),
         ...(options.kbPreloadFiles !== undefined ? { kbPreloadFiles: options.kbPreloadFiles } : {}),
         ...(options.webManaged !== undefined ? { webManaged: options.webManaged } : {}),
         ...(options.webUserHomeDir !== undefined ? { webUserHomeDir: options.webUserHomeDir } : {}),

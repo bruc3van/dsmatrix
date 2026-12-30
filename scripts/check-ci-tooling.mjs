@@ -15,16 +15,20 @@ import {
   collectPostgresDatabases,
   collectRegisteredCheckScripts,
   normalizePgBaseUrl,
+  orderTasksByWeight,
   parseCliArgs as parseRunCiArgs,
   parsePgConnectionTemplate,
   POSTGRES_TASK_SPECS,
+  resolveDefaultConcurrency,
   resolvePgAdminCandidates,
   runTask,
+  selectAffectedTasks,
   SERVER_ONLY_CHECK_SCRIPTS,
   SERVER_TASKS,
   STANDALONE_CHECK_SCRIPTS,
   STATIC_TASKS,
 } from './run-ci-checks.mjs'
+import { resolveConsoleBrowserEngine } from './lib/console-e2e-harness.mjs'
 import { parseDockerSmokeArgs, parseDockerMappedPort } from './smoke-server-docker.mjs'
 import { assertMachOArch, assertProOverlayDisabledEntries, readAsarHeader, readAsarText, resolveSmokeTarget, resolveSmokeTargetArch } from './smoke-upstream-desktop.mjs'
 import { resolveSignatureTargetArgs } from './check-mac-signature.mjs'
@@ -166,6 +170,91 @@ const ROOT_DIR = resolve(import.meta.dirname, '..')
   assert.equal(CLIENT_TASKS[0].name, 'check:enterprise', 'heaviest client task should start first')
   assert.equal(SERVER_TASKS[0].name, 'check:server', 'heaviest server task should start first')
   assert.equal(parseRunCiArgs(['--suite', 'static', '--task-timeout-ms=45000']).taskTimeoutMs, 45_000)
+
+  // Verify global LPT task weighting, smart concurrency resolution, and --affected/--filter/--cache CLI parsing.
+  const combinedOrdered = orderTasksByWeight([...CLIENT_TASKS, ...SERVER_TASKS])
+  assert.equal(combinedOrdered[0].name, 'check:knowledge-console', 'global LPT ordering must schedule heaviest task first')
+  assert.equal(combinedOrdered[1].name, 'check:console-security', 'second heaviest task must follow immediately')
+  assert.equal(resolveDefaultConcurrency(14, {}), 12, 'local 14-thread workstation should default to 12 workers')
+  assert.equal(resolveDefaultConcurrency(4, {}), 4, 'local 4-thread host should keep floor of 4 workers')
+  assert.equal(resolveDefaultConcurrency(16, { CI: 'true' }), 6, 'CI environment should cap default concurrency at 6')
+  assert.equal(resolveDefaultConcurrency(14, { DSMATRIX_CI_CONCURRENCY: '7' }), 7, 'explicit DSMATRIX_CI_CONCURRENCY must override default')
+
+  const parsedAffected = parseRunCiArgs([
+    '--suite', 'all', '--affected', '--base=HEAD~1', '--head', 'HEAD', '--filter=console,knowledge', '--cache', '--browser-concurrency=3',
+  ])
+  assert.equal(parsedAffected.affected, true)
+  assert.equal(parsedAffected.base, 'HEAD~1')
+  assert.equal(parsedAffected.head, 'HEAD')
+  assert.deepEqual(parsedAffected.filters, ['console', 'knowledge'])
+  assert.equal(parsedAffected.cache, true)
+  assert.equal(parsedAffected.browserConcurrency, 3)
+
+  const docsAffected = selectAffectedTasks(['docs/roadmap.md', 'AGENTS.md'], 'all')
+  assert.equal(docsAffected.full, false)
+  assert.equal(docsAffected.docsOnly, true)
+  assert.equal(docsAffected.contractTaskNames.size, 0)
+
+  const consoleAffected = selectAffectedTasks(['apps/console/src/page-knowledge.ts'], 'all')
+  assert.equal(consoleAffected.full, false)
+  assert.equal(consoleAffected.needsConsoleBuild, true)
+  assert.equal(consoleAffected.needsProBuild, false)
+  assert.ok(consoleAffected.contractTaskNames.has('check:knowledge-console'))
+  assert.ok(consoleAffected.staticTaskNames.has('typecheck+unbound:console'))
+  assert.equal(consoleAffected.contractTaskNames.has('check:enterprise'), false)
+
+  const serverKbAffected = selectAffectedTasks(['apps/server/src/knowledge-store.ts'], 'all')
+  assert.equal(serverKbAffected.full, false)
+  assert.ok(serverKbAffected.contractTaskNames.has('check:knowledge-server'))
+  assert.ok(serverKbAffected.contractTaskNames.has('check:knowledge-console'))
+  assert.ok(serverKbAffected.contractTaskNames.has('check:knowledge-plugin'))
+
+  const deployAffected = selectAffectedTasks(['deploy/Dockerfile.web'], 'all')
+  assert.equal(deployAffected.full, false)
+  assert.ok(deployAffected.contractTaskNames.has('check:web-platform'))
+  assert.equal(deployAffected.needsProBuild, false)
+
+  assert.equal(selectAffectedTasks(['package.json'], 'all').full, true, 'root config must fail-closed to full suite')
+  assert.equal(selectAffectedTasks(['unknown-root-file.xyz'], 'all').full, true, 'unrecognized file must fail-closed to full suite')
+
+  // Verify console E2E browser engine resolution.
+  assert.deepEqual(
+    resolveConsoleBrowserEngine({ env: { DSMATRIX_CONSOLE_E2E_ENGINE: 'electron' }, pathExists: () => true }),
+    { mode: 'electron', engine: 'electron' },
+  )
+  assert.deepEqual(
+    resolveConsoleBrowserEngine({
+      env: { DSMATRIX_CONSOLE_E2E_ENGINE: 'auto', DSMATRIX_CONSOLE_E2E_WS_ENDPOINT: 'ws://127.0.0.1:9222/abc' },
+      pathExists: () => false,
+    }),
+    { mode: 'ws', engine: 'auto', wsEndpoint: 'ws://127.0.0.1:9222/abc' },
+  )
+  assert.deepEqual(
+    resolveConsoleBrowserEngine({
+      env: { DSMATRIX_CONSOLE_E2E_ENGINE: 'auto' },
+      platform: 'linux',
+      playwrightChromiumPath: '',
+      pathExists: (p) => p === '/usr/bin/google-chrome',
+    }),
+    { mode: 'chromium', engine: 'auto', executablePath: '/usr/bin/google-chrome' },
+  )
+  assert.deepEqual(
+    resolveConsoleBrowserEngine({
+      env: { DSMATRIX_CONSOLE_E2E_ENGINE: 'auto' },
+      platform: 'linux',
+      playwrightChromiumPath: '',
+      pathExists: () => false,
+    }),
+    { mode: 'electron', engine: 'auto' },
+  )
+  assert.throws(
+    () => resolveConsoleBrowserEngine({ env: { DSMATRIX_CONSOLE_E2E_ENGINE: 'chromium' }, platform: 'linux', playwrightChromiumPath: '', pathExists: () => false }),
+    /no Chromium\/Chrome\/Edge binary was found/u,
+  )
+  assert.throws(
+    () => resolveConsoleBrowserEngine({ env: { DSMATRIX_CONSOLE_E2E_ENGINE: 'safari' } }),
+    /invalid DSMATRIX_CONSOLE_E2E_ENGINE/u,
+  )
 }
 
 // 2. Verify runTask orthogonal timeout reporting preserves buffered output and terminates process trees cleanly.
@@ -947,6 +1036,12 @@ assert backfill_del == ['desktop/v2.0.7/aaaaaaaaaaaaaaaa/v207.dmg'], backfill_de
       content.includes('ENTRYPOINT ["/usr/bin/tini", "--", "node", "/repo/packages/runner/src/cli.ts"]'),
       `${rel} must use /usr/bin/tini as PID 1 entrypoint`,
     )
+    for (const stage of ['agent-python-builder', 'agent-node-builder', 'upstream-builder', 'pro-builder']) {
+      assert.ok(content.includes(`AS ${stage}`), `${rel} must isolate ${stage} stage for BuildKit layer caching`)
+    }
+    assert.equal(/^\s*COPY\s+\.\s+\.\s*$/mu.test(content), false, `${rel} must not use broad COPY . . before heavy build stages`)
+    assert.equal(content.includes('uv pip install') && content.includes('--no-cache'), false, `${rel} must not pass --no-cache to uv pip install`)
+    assert.ok(content.includes('--mount=type=cache'), `${rel} must configure BuildKit --mount=type=cache`)
   }
   for (const rel of ['docker-compose.yml', 'offline/compose.yaml']) {
     const composeText = readFileSync(join(ROOT_DIR, 'deploy', rel), 'utf8')

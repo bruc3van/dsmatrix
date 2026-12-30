@@ -892,11 +892,27 @@ export function registerProIpcHandlers(deps: ProIpcHandlerDeps): void {
       return { ok: false, error: error instanceof Error ? error.message : String(error) }
     }
   })
-  ipcMain.handle(PRO_IPC.enterpriseSchedules, async (event) => {
+  ipcMain.handle(PRO_IPC.enterpriseSchedules, async (event, options: unknown) => {
     deps.assertProductSender(event)
+    const raw = options !== null && typeof options === 'object' ? options as Record<string, unknown> : undefined
+    const opts = raw !== undefined
+      ? {
+          ...(typeof raw['cursor'] === 'string' && raw['cursor'].trim() !== '' ? { cursor: raw['cursor'].trim() } : {}),
+          ...(typeof raw['sourceDeviceId'] === 'string' && raw['sourceDeviceId'].trim() !== '' ? { sourceDeviceId: raw['sourceDeviceId'].trim() } : {}),
+          ...(typeof raw['limit'] === 'number' && Number.isFinite(raw['limit']) ? { limit: Math.floor(raw['limit']) } : {}),
+        }
+      : undefined
     try {
-      const res = await deps.enterprise.listSchedules()
-      return { ok: true, schedules: res.schedules, ownedServiceJobs: res.ownedServiceJobs }
+      const res = await deps.enterprise.listSchedules(opts)
+      return {
+        ok: true,
+        schedules: res.schedules,
+        ownedServiceJobs: res.ownedServiceJobs,
+        ...(typeof res.hasMore === 'boolean' ? { hasMore: res.hasMore } : {}),
+        ...(res.nextCursor !== undefined ? { nextCursor: res.nextCursor } : {}),
+        ...(typeof res.totalCount === 'number' ? { totalCount: res.totalCount } : {}),
+        ...(Array.isArray(res.sourceDevices) ? { sourceDevices: res.sourceDevices } : {}),
+      }
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) }
     }
@@ -1060,11 +1076,25 @@ export function registerProIpcHandlers(deps: ProIpcHandlerDeps): void {
       return { ok: false, error: error instanceof Error ? error.message : String(error) }
     }
   })
-  ipcMain.handle(PRO_IPC.enterpriseRunDetail, async (event, runId: unknown) => {
+  ipcMain.handle(PRO_IPC.enterpriseRunDetail, async (event, runId: unknown, options: unknown) => {
     deps.assertProductSender(event)
     if (typeof runId !== 'string' || runId.trim() === '') return { ok: false, error: 'invalid_run_id' }
+    const raw = options !== null && typeof options === 'object' ? options as Record<string, unknown> : undefined
+    const eventOrder: 'asc' | 'desc' | undefined = raw?.['eventOrder'] === 'asc'
+      ? 'asc'
+      : raw?.['eventOrder'] === 'desc'
+        ? 'desc'
+        : undefined
+    const opts = raw !== undefined
+      ? {
+          ...(eventOrder !== undefined ? { eventOrder } : {}),
+          ...(typeof raw['eventCursor'] === 'string' && raw['eventCursor'].trim() !== '' ? { eventCursor: raw['eventCursor'].trim() } : {}),
+          ...(typeof raw['eventLimit'] === 'number' && Number.isFinite(raw['eventLimit']) ? { eventLimit: Math.floor(raw['eventLimit']) } : {}),
+          ...(typeof raw['channel'] === 'string' && raw['channel'].trim() !== '' ? { channel: raw['channel'].trim() } : {}),
+        }
+      : undefined
     try {
-      const detail = await deps.enterprise.getRunDetail(runId.trim())
+      const detail = await deps.enterprise.getRunDetail(runId.trim(), opts)
       return { ok: true, detail }
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) }

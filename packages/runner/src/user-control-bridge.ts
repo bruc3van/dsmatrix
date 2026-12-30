@@ -25,6 +25,8 @@ import type {
   CreateApprovalRequestInput,
   CreateMemberRunRequest,
   DecideApprovalRequestInput,
+  PersonalScheduleSyncChunkRequest,
+  PersonalScheduleSyncChunkResponse,
   PersonalScheduleSyncRequest,
   PersonalScheduleSyncResponse,
   SessionCatalogEntry,
@@ -53,12 +55,20 @@ export interface UserControlBridgeBackend {
   listSessions(): Promise<{ sessions: SessionCatalogEntry[] }>
   syncSessions(payload: SessionCatalogSyncRequest): Promise<{ ok: true; synced: number }>
   syncPersonalSchedules(payload: PersonalScheduleSyncRequest): Promise<PersonalScheduleSyncResponse>
+  syncPersonalScheduleChunk?: (payload: PersonalScheduleSyncChunkRequest) => Promise<PersonalScheduleSyncChunkResponse>
   syncNow(): Promise<{ ok: boolean; error?: string }>
   enterpriseAction(action: string): Promise<{ ok: boolean; error?: string }>
   listComputerNodes?: () => Promise<{ nodes: ComputerNodeRecord[] }>
-  listSchedules?: () => Promise<{ schedules: unknown[]; ownedServiceJobs?: unknown[] }>
+  listSchedules?: (options?: { cursor?: string; limit?: number; sourceDeviceId?: string }) => Promise<{
+    schedules: unknown[]
+    ownedServiceJobs?: unknown[]
+    hasMore?: boolean
+    nextCursor?: string | null
+    totalCount?: number
+    sourceDevices?: unknown[]
+  }>
   listRuns?: (status?: string) => Promise<{ runs: unknown[]; ownedServiceRuns?: unknown[] }>
-  getRunDetail?: (runId: string) => Promise<unknown>
+  getRunDetail?: (runId: string, options?: { eventOrder?: 'asc' | 'desc'; eventCursor?: string; eventLimit?: number; channel?: string }) => Promise<unknown>
   createRun?: (payload: CreateMemberRunRequest) => Promise<unknown>
   cancelRun?: (runId: string, reason?: string) => Promise<unknown>
   listApprovals?: (status?: string) => Promise<{ approvals: ApprovalRequestRecord[] }>
@@ -689,6 +699,30 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
         }))
         return
       }
+      if (method === 'PUT' && path === '/schedules/sync/chunks') {
+        if (options.backend.syncPersonalScheduleChunk === undefined) {
+          sendJson(res, 404, { ok: false, error: 'not_supported' })
+          return
+        }
+        const body = await readJson(req)
+        const sourceDeviceId = typeof body['sourceDeviceId'] === 'string' ? body['sourceDeviceId'] : ''
+        const syncId = typeof body['syncId'] === 'string' ? body['syncId'] : ''
+        const chunkIndex = typeof body['chunkIndex'] === 'number' ? body['chunkIndex'] : -1
+        const totalChunks = typeof body['totalChunks'] === 'number' ? body['totalChunks'] : 0
+        const entries = Array.isArray(body['entries']) ? body['entries'] as PersonalScheduleSyncChunkRequest['entries'] : []
+        const disableResults = Array.isArray(body['disableResults'])
+          ? body['disableResults'] as NonNullable<PersonalScheduleSyncChunkRequest['disableResults']>
+          : undefined
+        sendJson(res, 200, await options.backend.syncPersonalScheduleChunk({
+          sourceDeviceId,
+          syncId,
+          chunkIndex,
+          totalChunks,
+          entries,
+          ...(disableResults !== undefined ? { disableResults } : {}),
+        }))
+        return
+      }
       if (method === 'POST' && path === '/sync') {
         sendJson(res, 200, await options.backend.syncNow())
         return
@@ -716,7 +750,17 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
           sendJson(res, 200, { schedules: [], ownedServiceJobs: [] })
           return
         }
-        sendJson(res, 200, await options.backend.listSchedules())
+        const cursor = url.searchParams.get('cursor')?.trim() || undefined
+        const sourceDeviceId = url.searchParams.get('sourceDeviceId')?.trim() || undefined
+        const rawLimit = url.searchParams.get('limit')?.trim() ?? ''
+        const parsedLimit = rawLimit !== '' ? Number(rawLimit) : Number.NaN
+        const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.floor(parsedLimit) : undefined
+        const hasOpts = cursor !== undefined || sourceDeviceId !== undefined || limit !== undefined
+        sendJson(res, 200, await options.backend.listSchedules(hasOpts ? {
+          ...(cursor !== undefined ? { cursor } : {}),
+          ...(sourceDeviceId !== undefined ? { sourceDeviceId } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        } : undefined))
         return
       }
       if (method === 'GET' && path === '/runs') {
@@ -760,7 +804,23 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
           sendJson(res, 501, { ok: false, error: 'not_supported' })
           return
         }
-        sendJson(res, 200, await options.backend.getRunDetail(safeDecodeParam(runDetailMatch[1] ?? '')))
+        const rawOrder = url.searchParams.get('eventOrder')
+        const eventOrder = rawOrder === 'desc' || rawOrder === 'asc' ? rawOrder : undefined
+        const eventCursor = url.searchParams.get('eventCursor')?.trim() || undefined
+        const rawEventLimit = url.searchParams.get('eventLimit')?.trim() ?? ''
+        const parsedEventLimit = rawEventLimit !== '' ? Number(rawEventLimit) : Number.NaN
+        const eventLimit = Number.isFinite(parsedEventLimit) && parsedEventLimit > 0 ? Math.floor(parsedEventLimit) : undefined
+        const channel = url.searchParams.get('channel')?.trim() || undefined
+        const hasOpts = eventOrder !== undefined || eventCursor !== undefined || eventLimit !== undefined || channel !== undefined
+        sendJson(res, 200, await options.backend.getRunDetail(
+          safeDecodeParam(runDetailMatch[1] ?? ''),
+          hasOpts ? {
+            ...(eventOrder !== undefined ? { eventOrder } : {}),
+            ...(eventCursor !== undefined ? { eventCursor } : {}),
+            ...(eventLimit !== undefined ? { eventLimit } : {}),
+            ...(channel !== undefined ? { channel } : {}),
+          } : undefined,
+        ))
         return
       }
       if (method === 'GET' && path === '/approvals') {

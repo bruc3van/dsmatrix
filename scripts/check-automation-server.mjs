@@ -34,9 +34,10 @@ import {
 } from '@dsmatrix/protocol'
 import { createApp } from '../apps/server/src/app.ts'
 import { putArtifactBlobFromBuffer, runAutomationRetention } from '../apps/server/src/artifacts.ts'
-import { computeNextRunAt, validateScheduleExpr } from '../apps/server/src/automation-store.ts'
+import { computeNextRunAt, previewScheduleRunsDetailed, resolveNextRunAt, validateScheduleExpr } from '../apps/server/src/automation-store.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
+import { attachScheduleSyncModule } from '../packages/enterprise-host-plugin/src/schedule-sync.ts'
 
 async function reqJson(base, method, path, body, headers = {}) {
   const rawBody = body === undefined ? '' : JSON.stringify(body)
@@ -836,9 +837,12 @@ describe('automation server (phase 1)', () => {
       assert.ok(afterFailRevoke?.gateway_key_sealed !== null, 'failed LiteLLM revoke must retain gateway_key_sealed for retry')
       assert.equal(deleteAttempts, 1)
 
-      // 2. Restore LiteLLM /key/delete and run schedulerTick -> retry revokes key and clears gateway_key_sealed.
+      // 2. Restore LiteLLM /key/delete: immediate tick respects post-action 5s backoff (Blind #12: no Step 4 double-retry),
+      //    and tick after backoff retries once and clears gateway_key_sealed.
       failNextDelete = false
       await app.automationStore.schedulerTick(Date.now())
+      assert.equal(deleteAttempts, 1, 'Blind #12: schedulerTick must not double-retry litellm_revoke before post-action backoff expires')
+      await app.automationStore.schedulerTick(Date.now() + 6_000)
       const afterRetryRevoke = await app.automationStore.getRun(trig1.id)
       assert.equal(afterRetryRevoke?.gateway_key_sealed, null, 'schedulerTick must retry and clear gateway_key_sealed')
       assert.equal(deleteAttempts, 2)
@@ -1108,7 +1112,816 @@ describe('automation server (phase 1)', () => {
       const badCursorRes = await curSigned('GET', `${API.runs}?limit=2&cursor=${encodeURIComponent(badFloatCursor)}`)
       assert.equal(badCursorRes.status, 400, 'non-integer cursor queuedAt must be rejected with 400')
 
-      console.log('✓ 2.3.0-rc.7 automation server regressions verified (Issues 7, 8, 27, 28 + blind-review 4)')
+      // --- Review Issue 03: completeRun atomic rollback on mid-tx fault + retry + post_actions ---
+      await app.automationStore.cancelRun(newerSvc1.id, 'sys', 'cleanup_before_review_tests')
+      await app.automationStore.cancelRun(newerSvc2.id, 'sys', 'cleanup_before_review_tests')
+      const atomicTrig = (await reqJson(base, 'POST', `/admin/api/schedules/${job.id}/trigger`, {}, adminHdr)).json
+      const atomicLeased = (await reqJson(base, 'POST', API.runnerPoll, JSON.parse(pollBody),
+        signedRunnerHeaders(rReg.runnerId, rKey.privateKey, 'POST', API.runnerPoll, pollBody))).json.run
+      assert.equal(atomicLeased.runId, atomicTrig.id)
+      const atomicApr = await app.approvalStore.createApproval(svc.id, {
+        runId: atomicTrig.id,
+        runnerId: rReg.runnerId,
+        kind: 'tool_approval',
+        toolName: 'bash',
+        reason: 'atomic rollback test',
+      })
+      assert.equal((await app.automationStore.getRun(atomicTrig.id))?.status, 'awaiting_approval')
+      if (db.engine === 'sqlite') {
+        await db.run(
+          `CREATE TRIGGER IF NOT EXISTS fail_atomic_complete_usage
+           BEFORE UPDATE OF input_tokens ON task_runs
+           WHEN NEW.id = '${atomicTrig.id}'
+           BEGIN
+             SELECT RAISE(ABORT, 'simulated_usage_update_crash');
+           END`,
+        )
+        let injectedErr
+        try {
+          await app.automationStore.completeRun(atomicTrig.id, rReg.runnerId, atomicLeased.leaseToken, {
+            exitCode: 0,
+            exitSignal: null,
+            timedOut: false,
+            cancelled: false,
+          })
+        } catch (err) {
+          injectedErr = err
+        } finally {
+          await db.run('DROP TRIGGER IF EXISTS fail_atomic_complete_usage')
+        }
+        assert.ok(injectedErr !== undefined, 'Issue 03: injected fault must fail completeRun')
+        const afterFaultRun = await app.automationStore.getRun(atomicTrig.id)
+        assert.equal(afterFaultRun?.status, 'awaiting_approval', 'Issue 03: failed completeRun must roll back task_runs status')
+        assert.equal(afterFaultRun?.lease_token, atomicLeased.leaseToken, 'Issue 03: failed completeRun must preserve active lease_token for retry')
+        const afterFaultApr = await app.approvalStore.getApprovalRow(atomicApr.id)
+        assert.equal(afterFaultApr?.status, 'pending', 'Issue 03: failed completeRun must roll back approval cancellation')
+      }
+      const atomicRetry = await app.automationStore.completeRun(atomicTrig.id, rReg.runnerId, atomicLeased.leaseToken, {
+        exitCode: 0,
+        exitSignal: null,
+        timedOut: false,
+        cancelled: false,
+      })
+      assert.equal(atomicRetry.status, 'succeeded', 'Issue 03: retrying completeRun after transient fault must succeed')
+      const afterAtomicApr = await app.approvalStore.getApprovalRow(atomicApr.id)
+      assert.equal(afterAtomicApr?.status, 'cancelled', 'Issue 03: committed completeRun must cancel pending approvals')
+      const afterAtomicJob = await app.automationStore.getJob(job.id)
+      assert.equal(afterAtomicJob?.last_run_status, 'succeeded', 'Issue 03: committed completeRun must update scheduled_jobs.last_run_status')
+      const atomicReplay = await app.automationStore.completeRun(atomicTrig.id, rReg.runnerId, atomicLeased.leaseToken, {
+        exitCode: 0,
+        exitSignal: null,
+        timedOut: false,
+        cancelled: false,
+      })
+      assert.equal(atomicReplay.status, 'succeeded', 'Issue 03: idempotent replay after atomic commit must succeed')
+
+      // --- Review Issue 18: ingestRunEvents idempotent full-batch retry at 10,000-event cap ---
+      const evTrig = (await reqJson(base, 'POST', `/admin/api/schedules/${job.id}/trigger`, {}, adminHdr)).json
+      const evLeased = (await reqJson(base, 'POST', API.runnerPoll, JSON.parse(pollBody),
+        signedRunnerHeaders(rReg.runnerId, rKey.privateKey, 'POST', API.runnerPoll, pollBody))).json.run
+      assert.equal(evLeased.runId, evTrig.id)
+      const evNow = Date.now()
+      await db.transaction(async (tx) => {
+        for (let i = 0; i < 9500; i += 1) {
+          await tx.run(
+            `INSERT INTO task_run_events (id, tenant_id, run_id, dsh_session_id, channel, format_version, seq, event_type, severity, payload_json, occurred_at, received_at)
+             VALUES ($1, $2, $3, 'sess-cap', 'ledger', 1, $4, 'tool/call', 'info', '{}', $5, $5)`,
+            [`evt_pre_${String(i)}`, tenantId, evTrig.id, i, evNow + i],
+          )
+        }
+      })
+      const lastBatch = Array.from({ length: 500 }, (_, idx) => ({
+        dshSessionId: 'sess-cap',
+        channel: 'ledger',
+        formatVersion: 1,
+        seq: 9500 + idx,
+        eventType: 'tool/call',
+        severity: 'info',
+        payload: { idx },
+        occurredAt: evNow + 9500 + idx,
+      }))
+      const capFirst = await app.automationStore.ingestRunEvents(evTrig.id, rReg.runnerId, evLeased.leaseToken, lastBatch)
+      assert.deepEqual(capFirst, { accepted: 500, duplicates: 0 }, 'Issue 18: filling run to exactly 10,000 events must succeed')
+      const capReplay = await app.automationStore.ingestRunEvents(evTrig.id, rReg.runnerId, evLeased.leaseToken, lastBatch)
+      assert.deepEqual(capReplay, { accepted: 0, duplicates: 500 }, 'Issue 18: replaying the last 500-event batch at cap must return duplicates without 400')
+      let capOverflowErr
+      try {
+        await app.automationStore.ingestRunEvents(evTrig.id, rReg.runnerId, evLeased.leaseToken, [{
+          dshSessionId: 'sess-cap',
+          channel: 'ledger',
+          formatVersion: 1,
+          seq: 10_000,
+          eventType: 'tool/call',
+          severity: 'info',
+          payload: {},
+          occurredAt: evNow + 10_000,
+        }])
+      } catch (err) {
+        capOverflowErr = err
+      }
+      assert.equal(capOverflowErr?.code, 'event_limit_exceeded', 'Issue 18: 10,001st distinct event must still be rejected')
+      await app.automationStore.completeRun(evTrig.id, rReg.runnerId, evLeased.leaseToken, {
+        exitCode: 0,
+        exitSignal: null,
+        timedOut: false,
+        cancelled: false,
+      })
+
+      // --- Review Issue 09: 1,005 unmatchable queued runs must not starve a matching runner ---
+      const holBaseTs = Date.now() - 10_000_000
+      await db.transaction(async (tx) => {
+        for (let i = 0; i < 1005; i += 1) {
+          await tx.run(
+            `INSERT INTO task_runs (
+               id, tenant_id, job_id, trigger_kind, triggered_by, user_id, runner_id, device_id,
+               required_labels_json, allowed_models_json, default_model, allowed_mcp_ids_json,
+               allowed_skill_ids_json, allowed_kb_space_ids_json, kb_preload_files,
+               security_profile, permission_mode, timeout_seconds, prompt, status, attempt, max_attempts, queued_at
+             ) VALUES ($1, $2, NULL, 'manual', NULL, $3, NULL, NULL, '["windows"]', NULL, NULL, '[]', NULL, '[]', 0, 'strict', 'workspace-write', 600, 'win task', 'queued', 0, 1, $4)`,
+            [`run_hol_win_${String(i).padStart(4, '0')}`, tenantId, svc.id, holBaseTs + i],
+          )
+        }
+      })
+      const linuxTargetId = 'run_hol_reg_target'
+      await db.run(
+        `INSERT INTO task_runs (
+           id, tenant_id, job_id, trigger_kind, triggered_by, user_id, runner_id, device_id,
+           required_labels_json, allowed_models_json, default_model, allowed_mcp_ids_json,
+           allowed_skill_ids_json, allowed_kb_space_ids_json, kb_preload_files,
+           security_profile, permission_mode, timeout_seconds, prompt, status, attempt, max_attempts, queued_at
+         ) VALUES ($1, $2, NULL, 'manual', NULL, $3, NULL, NULL, '["reg"]', NULL, NULL, '[]', NULL, '[]', 0, 'strict', 'workspace-write', 600, 'reg task', 'queued', 0, 1, $4)`,
+        [linuxTargetId, tenantId, svc.id, holBaseTs + 2000],
+      )
+      const holLeased = (await reqJson(base, 'POST', API.runnerPoll, JSON.parse(pollBody),
+        signedRunnerHeaders(rReg.runnerId, rKey.privateKey, 'POST', API.runnerPoll, pollBody))).json.run
+      assert.equal(holLeased?.runId, linuxTargetId, 'Issue 09: matching runner must bypass 1,005 unmatchable queued runs on first poll')
+      assert.ok(typeof holLeased.leaseTtlMs === 'number' && holLeased.leaseTtlMs > 0, 'Issue 26: leased run returns positive leaseTtlMs')
+
+      // --- Run detail live status transition & token fallback from ledger events ---
+      assert.equal((await app.automationStore.getRun(linuxTargetId))?.status, 'leased')
+      const liveNow = Date.now()
+      await app.automationStore.ingestRunEvents(linuxTargetId, rReg.runnerId, holLeased.leaseToken, [
+        {
+          dshSessionId: 'sess_live_usage',
+          channel: 'ledger',
+          formatVersion: 4,
+          seq: 1,
+          eventType: 'assistant/message',
+          severity: 'info',
+          payload: {
+            turn: 1,
+            step: 1,
+            message: { role: 'assistant', content: [{ type: 'text', text: '正在拉取天河区天气' }] },
+            usage: { inputTokens: 1200, cacheReadTokens: 3400, outputTokens: 250 },
+          },
+          occurredAt: liveNow,
+        },
+      ])
+      const afterIngestRun = await app.automationStore.getRun(linuxTargetId)
+      assert.equal(afterIngestRun?.status, 'running', 'ingestRunEvents with ledger event must transition leased -> running')
+      assert.equal(afterIngestRun?.dsh_session_id, 'sess_live_usage', 'ingestRunEvents must backfill dsh_session_id from ledger event')
+
+      const adminLiveDetail = await reqJson(base, 'GET', `/admin/api/runs/${encodeURIComponent(linuxTargetId)}`, undefined, adminHdr)
+      assert.equal(adminLiveDetail.status, 200, adminLiveDetail.text)
+      assert.equal(adminLiveDetail.json.run.status, 'running')
+      assert.equal(adminLiveDetail.json.run.input_tokens, 1200, 'GET /admin/api/runs/:id must return live input_tokens from ledger usage')
+      assert.equal(adminLiveDetail.json.run.cache_read_tokens, 3400, 'GET /admin/api/runs/:id must return live cache_read_tokens from ledger usage')
+      assert.equal(adminLiveDetail.json.run.output_tokens, 250, 'GET /admin/api/runs/:id must return live output_tokens from ledger usage')
+
+      await db.run("UPDATE task_runs SET status = 'awaiting_approval' WHERE tenant_id = $1 AND id = $2", [tenantId, linuxTargetId])
+      await app.automationStore.ingestRunEvents(linuxTargetId, rReg.runnerId, holLeased.leaseToken, [
+        {
+          dshSessionId: 'sess_live_usage',
+          channel: 'ledger',
+          formatVersion: 4,
+          seq: 2,
+          eventType: 'step/end',
+          severity: 'info',
+          payload: { turn: 1, step: 1 },
+          occurredAt: liveNow + 100,
+        },
+      ])
+      assert.equal((await app.automationStore.getRun(linuxTargetId))?.status, 'awaiting_approval', 'ingestRunEvents must preserve awaiting_approval status')
+
+      const memberPolled = await app.automationStore.pollNextDeviceRun(curDevId, curUser.id, { skillBlobs: false })
+      assert.equal(memberPolled?.runId, olderPersonal.id)
+      await app.automationStore.ingestRunEvents(olderPersonal.id, { kind: 'device', id: curDevId }, memberPolled.leaseToken, [
+        {
+          dshSessionId: 'sess_member_live',
+          channel: 'ledger',
+          formatVersion: 4,
+          seq: 1,
+          eventType: 'assistant/message',
+          severity: 'info',
+          payload: {
+            turn: 1,
+            step: 1,
+            message: { role: 'assistant', content: [{ type: 'text', text: '成员实时回复' }] },
+            usage: { inputTokens: 640, cacheReadTokens: 1280, outputTokens: 192 },
+          },
+          occurredAt: liveNow + 200,
+        },
+      ])
+      const memberLiveDetail = await curSigned('GET', `${API.runs}/${encodeURIComponent(olderPersonal.id)}`)
+      assert.equal(memberLiveDetail.status, 200, memberLiveDetail.text)
+      assert.equal(memberLiveDetail.json.run.status, 'running')
+      assert.equal(memberLiveDetail.json.run.input_tokens, 640, 'GET /v1/runs/:id must return live input_tokens during active run')
+      assert.equal(memberLiveDetail.json.run.cache_read_tokens, 1280)
+      assert.equal(memberLiveDetail.json.run.output_tokens, 192)
+
+      console.log('✓ 2.3.0-rc.7 + Review Issues 03, 09, 18, 26 + live run detail status/token regressions verified')
+    } finally {
+      await app?.close().catch(() => undefined)
+      if (!app && db) await db.close().catch(() => undefined)
+      rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  })
+
+  test('Review Issues 07, 11, 12, 13, 14, 15, 16, 17: schedules, RRULE, chunked sync, pagination & run detail bounds', async () => {
+    // --- Issue 07 & 12 & 13: Pure calendar / RRULE / stepping checks ---
+    assert.throws(() => validateScheduleExpr('at', '2027-02-30T10:00:00Z', 'UTC'), 'Issue 07: invalid Feb 30 date rejected')
+    assert.throws(() => validateScheduleExpr('at', '99999999999999999999', 'UTC'), 'Issue 07: out-of-range epoch rejected')
+    assert.doesNotThrow(() => validateScheduleExpr('at', '2028-02-29T10:00:00Z', 'UTC'), 'Issue 07: leap year Feb 29 accepted')
+
+    const mon2026 = Date.parse('2026-01-05T09:00:00Z')
+    const monthlyMondays = previewScheduleRunsDetailed('rrule', 'FREQ=MONTHLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0', 'UTC', 3, mon2026)
+    assert.deepEqual(
+      monthlyMondays.runs.map((ms) => new Date(ms).toISOString()),
+      ['2026-01-12T09:00:00.000Z', '2026-01-19T09:00:00.000Z', '2026-01-26T09:00:00.000Z'],
+      'Issue 12: MONTHLY BYDAY=MO must return every Monday in the month',
+    )
+    const fri13 = previewScheduleRunsDetailed('rrule', 'FREQ=MONTHLY;BYDAY=FR;BYMONTHDAY=13;BYHOUR=9;BYMINUTE=0', 'UTC', 2, Date.parse('2026-01-01T00:00:00Z'))
+    assert.deepEqual(
+      fri13.runs.map((ms) => new Date(ms).toISOString()),
+      ['2026-02-13T09:00:00.000Z', '2026-03-13T09:00:00.000Z'],
+      'Issue 12: MONTHLY BYDAY + BYMONTHDAY must intersect',
+    )
+    const every5Years = resolveNextRunAt('rrule', 'FREQ=MONTHLY;INTERVAL=60;BYMONTHDAY=1;BYHOUR=0;BYMINUTE=0', 'UTC', Date.parse('2026-01-01T00:00:00Z'))
+    assert.equal(every5Years.status, 'ok')
+    assert.equal(new Date(every5Years.nextRunAt).toISOString(), '2031-01-01T00:00:00.000Z', 'Issue 13: INTERVAL=60 MONTHLY must jump directly to 2031')
+
+    const work = mkdtempSync(join(tmpdir(), 'dsmatrix-auto-p5-'))
+    let db
+    let app
+    try {
+      const dbUrl = process.env['DSMATRIX_CHECK_DATABASE_URL'] || `sqlite:${join(work, 'p5.db')}`
+      const cfg = loadConfig({
+        HOST: '127.0.0.1',
+        PORT: '0',
+        DATABASE_URL: dbUrl,
+        DSMATRIX_SERVER_SECRET: 's'.repeat(48),
+        DSMATRIX_PUBLIC_URL: 'https://dsmatrix.auto-p5.local',
+        DSMATRIX_TENANT_ID: `t_auto_p5_${randomBytes(3).toString('hex')}`,
+        DSMATRIX_TENANT_NAME: '迪思矩阵科技有限公司',
+        DSMATRIX_BOOTSTRAP_TOKEN: 'boot-auto-p5-token-0123456789abcdef',
+        DSMATRIX_GATEWAY: 'none',
+        DSMATRIX_ARTIFACTS_DIR: join(work, 'artifacts'),
+      })
+      db = await openDb(cfg.databaseUrl)
+      app = await createApp({ db, config: cfg })
+      const base = await app.listen()
+      cfg.publicUrl = base
+      const boot = await reqJson(base, 'POST', '/admin/api/session', { token: 'boot-auto-p5-token-0123456789abcdef' })
+      assert.equal(boot.status, 200, boot.text)
+      const adminHdr = { cookie: boot.setCookie.map((c) => c.split(';')[0]).join('; ') }
+
+      const human = (await reqJson(base, 'POST', '/admin/api/users', { name: 'P5 Member', email: 'p5-member@example.com' }, adminHdr)).json
+      const svcRes = await reqJson(base, 'POST', '/admin/api/service-accounts', { name: 'p5-svc', ownerUserId: human.id }, adminHdr)
+      assert.equal(svcRes.status, 201, svcRes.text)
+      const svc = svcRes.json
+      await reqJson(base, 'PATCH', '/admin/api/organization', { maxDevicesPerUser: 5 }, adminHdr)
+      const enrollDevice = async (hostname) => {
+        const kp = generateKeyPairSync('ed25519')
+        const tok = await app.auth.issueWorkspaceBootstrapToken(human.id, `ws_${hostname}`)
+        const consumed = await app.auth.consumeWorkspaceBootstrapToken(tok, `ws_${hostname}`)
+        const res = await reqJson(base, 'POST', API.devices, {
+          publicKey: kp.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+          deviceKind: 'desktop',
+          platform: 'linux',
+          arch: 'x64',
+          hostname,
+          clientVersion: '2.3.0',
+          remoteDispatchEnabled: true,
+        }, { authorization: `Bearer ${consumed.accessToken}` })
+        assert.ok(res.status === 200 || res.status === 201, res.text)
+        const deviceId = res.json.deviceId
+        const signed = async (method, pathWithQuery, body) => {
+          const raw = body === undefined ? '' : JSON.stringify(body)
+          const pathname = new URL(pathWithQuery, 'http://localhost').pathname
+          const proof = createDeviceProof(kp.privateKey, method, pathname, Date.now(), raw)
+          return reqJson(base, method, pathWithQuery, body, {
+            authorization: `Bearer ${consumed.accessToken}`,
+            [DEVICE_ID_HEADER]: deviceId,
+            [DEVICE_PROOF_HEADER]: proof,
+            [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
+          })
+        }
+        return { deviceId, signed }
+      }
+      const dev1 = await enrollDevice('p5-laptop-1')
+      const dev2 = await enrollDevice('p5-laptop-2')
+      const enroll1 = { deviceId: dev1.deviceId }
+      const enroll2 = { deviceId: dev2.deviceId }
+      const dev1Key = { privateKey: null }
+      const dev2Key = { privateKey: null }
+      const signedDev = async (deviceId, _privateKey, method, pathWithQuery, body) => (
+        deviceId === dev1.deviceId ? dev1.signed(method, pathWithQuery, body) : dev2.signed(method, pathWithQuery, body)
+      )
+
+      // --- Issue 07 & 13: API validation + schedule_no_future_run + schedulerTick auto-disable ---
+      const badDateJob = await reqJson(base, 'POST', '/admin/api/schedules', {
+        name: 'bad-feb-30',
+        ownerUserId: svc.id,
+        prompt: 'check',
+        scheduleKind: 'at',
+        scheduleExpr: '2027-02-30T10:00:00Z',
+        timeZone: 'UTC',
+      }, adminHdr)
+      assert.equal(badDateJob.status, 400, badDateJob.text)
+
+      const leapJob = await reqJson(base, 'POST', '/admin/api/schedules', {
+        name: 'leap-feb-29',
+        ownerUserId: svc.id,
+        prompt: 'check',
+        scheduleKind: 'at',
+        scheduleExpr: '2028-02-29T10:00:00Z',
+        timeZone: 'UTC',
+      }, adminHdr)
+      assert.equal(leapJob.status, 201, leapJob.text)
+
+      const pastAtJob = await reqJson(base, 'POST', '/admin/api/schedules', {
+        name: 'past-at',
+        ownerUserId: svc.id,
+        prompt: 'check',
+        scheduleKind: 'at',
+        scheduleExpr: '2020-01-01T00:00:00Z',
+        timeZone: 'UTC',
+        enabled: true,
+      }, adminHdr)
+      assert.equal(pastAtJob.status, 400)
+      assert.equal(pastAtJob.json?.error, 'schedule_no_future_run', pastAtJob.text)
+
+      const pastUntilJob = await reqJson(base, 'POST', '/admin/api/schedules', {
+        name: 'past-until',
+        ownerUserId: svc.id,
+        prompt: 'check',
+        scheduleKind: 'rrule',
+        scheduleExpr: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0;UNTIL=20200101T000000Z',
+        timeZone: 'UTC',
+        enabled: true,
+      }, adminHdr)
+      assert.equal(pastUntilJob.status, 400)
+      assert.equal(pastUntilJob.json?.error, 'schedule_no_future_run', pastUntilJob.text)
+
+      const previewPast = await reqJson(base, 'POST', '/admin/api/schedules/preview', {
+        scheduleKind: 'at',
+        scheduleExpr: '2020-01-01T00:00:00Z',
+        timeZone: 'UTC',
+      }, adminHdr)
+      assert.equal(previewPast.status, 200)
+      assert.equal(previewPast.json.noFutureRunReason, 'past_at')
+
+      // Legacy out-of-range next_run_at row (safe JS integer beyond Date max ±8.64e15) must not 500 admin or member schedules endpoints
+      await db.run(
+        'UPDATE scheduled_jobs SET next_run_at = $1 WHERE id = $2',
+        [8_640_000_000_000_001, leapJob.json.id],
+      )
+      const adminSchedSafe = await reqJson(base, 'GET', '/admin/api/schedules', undefined, adminHdr)
+      assert.equal(adminSchedSafe.status, 200, adminSchedSafe.text)
+      const badRowView = adminSchedSafe.json.find((j) => j.id === leapJob.json.id)
+      assert.equal(badRowView?.next_run_at, null, 'Issue 07: out-of-range next_run_at sanitized to null on admin endpoint')
+
+      const syncSeed = await signedDev(enroll1.deviceId, dev1Key.privateKey, 'PUT', API.schedulesSync, {
+        entries: [{
+          externalScheduleId: 'ext_bad_ts',
+          name: 'bad-ts-personal',
+          prompt: 'ping',
+          scheduleKind: 'daily',
+          scheduleExpr: '09:00',
+          timeZone: 'UTC',
+          status: 'active',
+        }],
+      })
+      assert.equal(syncSeed.status, 200, syncSeed.text)
+      await db.run(
+        "UPDATE scheduled_jobs SET next_run_at = $1 WHERE owner_user_id = $2 AND external_schedule_id = 'ext_bad_ts'",
+        [8_640_000_000_000_001, human.id],
+      )
+      const memberSchedSafe = await signedDev(enroll1.deviceId, dev1Key.privateKey, 'GET', API.schedules)
+      assert.equal(memberSchedSafe.status, 200, memberSchedSafe.text)
+      const badMemberRow = memberSchedSafe.json.schedules.find((s) => s.externalScheduleId === 'ext_bad_ts')
+      assert.equal(badMemberRow?.nextRunAt, null, 'Issue 07: out-of-range next_run_at sanitized to null on member /v1/schedules')
+
+      // schedulerTick must auto-disable a due one-shot schedule with no subsequent trigger
+      const duePastAt = Date.now() - 5_000
+      const dueOnceRes = await reqJson(base, 'POST', '/admin/api/schedules', {
+        name: 'one-shot-auto-disable',
+        ownerUserId: svc.id,
+        prompt: 'run once',
+        scheduleKind: 'at',
+        scheduleExpr: new Date(Date.now() + 60_000).toISOString(),
+        timeZone: 'UTC',
+      }, adminHdr)
+      assert.equal(dueOnceRes.status, 201, dueOnceRes.text)
+      await db.run(
+        'UPDATE scheduled_jobs SET schedule_expr = $1, next_run_at = $2 WHERE id = $3',
+        [new Date(duePastAt).toISOString(), duePastAt, dueOnceRes.json.id],
+      )
+      await app.automationStore.schedulerTick(Date.now())
+      const afterTickJob = await app.automationStore.getJob(dueOnceRes.json.id)
+      assert.equal(Number(afterTickJob?.enabled), 0, 'Issue 13: schedulerTick must disable completed one-shot job when nextAt is null')
+      assert.equal(afterTickJob?.next_run_at, null)
+
+      // --- Issue 11: Approvals earliest-expiry sort + cursor pagination (201 items) & Runs cursor pagination (201 items) ---
+      const nowMs = Date.now()
+      const urgentApprovalId = 'apr_p5_urgent'
+      await db.transaction(async (tx) => {
+        await tx.run(
+          `INSERT INTO approval_requests (
+             id, tenant_id, run_id, user_id, approver_user_id, device_id, runner_id, kind,
+             tool_name, reason, payload_json, status, created_at, expires_at
+           ) VALUES ($1, $2, NULL, $3, NULL, NULL, NULL, 'tool_approval', 'bash', 'urgent expiring soon', '{}', 'pending', $4, $5)`,
+          [urgentApprovalId, app.store.tenantId, svc.id, nowMs - 1000, nowMs + 60_000],
+        )
+        for (let i = 0; i < 200; i += 1) {
+          await tx.run(
+            `INSERT INTO approval_requests (
+               id, tenant_id, run_id, user_id, approver_user_id, device_id, runner_id, kind,
+               tool_name, reason, payload_json, status, created_at, expires_at
+             ) VALUES ($1, $2, NULL, $3, NULL, NULL, NULL, 'tool_approval', 'bash', $4, '{}', 'pending', $5, $6)`,
+            [`apr_p5_${String(i).padStart(3, '0')}`, app.store.tenantId, svc.id, `pending #${String(i)}`, nowMs + i, nowMs + 3_600_000 + i * 1000],
+          )
+        }
+      })
+      const seenApprovalIds = new Set()
+      let aprCursor = null
+      let aprPages = 0
+      while (true) {
+        const qs = new URLSearchParams({ status: 'pending', limit: '80' })
+        if (aprCursor) qs.set('cursor', aprCursor)
+        const pageRes = await reqJson(base, 'GET', `/admin/api/approvals?${qs.toString()}`, undefined, adminHdr)
+        assert.equal(pageRes.status, 200, pageRes.text)
+        if (aprPages === 0) {
+          assert.equal(pageRes.json.approvals[0]?.id, urgentApprovalId, 'Issue 11: earliest-expiring pending approval must appear first on page 1')
+        }
+        for (const item of pageRes.json.approvals) {
+          assert.ok(!seenApprovalIds.has(item.id), `duplicate approval id ${item.id}`)
+          seenApprovalIds.add(item.id)
+        }
+        aprPages += 1
+        if (!pageRes.json.hasMore) break
+        aprCursor = pageRes.json.nextCursor
+        assert.ok(typeof aprCursor === 'string' && aprCursor !== '')
+      }
+      assert.equal(seenApprovalIds.size, 201, 'Issue 11: cursor pagination must traverse all 201 approvals with 0 duplicates')
+
+      // 201 runs pagination + raw array default backwards compatibility
+      const existingRunsCount = (await reqJson(base, 'GET', '/admin/api/runs?limit=500', undefined, adminHdr)).json.length
+      await db.transaction(async (tx) => {
+        for (let i = 0; i < 201; i += 1) {
+          await tx.run(
+            `INSERT INTO task_runs (
+               id, tenant_id, job_id, trigger_kind, triggered_by, user_id, runner_id, device_id,
+               required_labels_json, allowed_models_json, default_model, allowed_mcp_ids_json,
+               allowed_skill_ids_json, allowed_kb_space_ids_json, kb_preload_files,
+               security_profile, permission_mode, timeout_seconds, prompt, status, attempt, max_attempts, queued_at
+             ) VALUES ($1, $2, NULL, 'manual', NULL, $3, NULL, NULL, '[]', NULL, NULL, '[]', NULL, '[]', 0, 'strict', 'workspace-write', 600, $4, 'succeeded', 1, 1, $5)`,
+            [`run_p5_${String(i).padStart(3, '0')}`, app.store.tenantId, svc.id, `prompt ${String(i)}`, nowMs + i],
+          )
+        }
+      })
+      const defaultRunsRes = await fetch(base + '/admin/api/runs?limit=50', { headers: adminHdr })
+      assert.equal(defaultRunsRes.status, 200)
+      const defaultRunsBody = await defaultRunsRes.json()
+      assert.ok(Array.isArray(defaultRunsBody), 'Issue 11: default GET /admin/api/runs remains a raw JSON array')
+      assert.equal(defaultRunsRes.headers.get('x-has-more'), '1')
+      assert.ok(defaultRunsRes.headers.get('x-next-cursor'))
+
+      const seenRunIds = new Set()
+      let runCursor = null
+      while (true) {
+        const qs = new URLSearchParams({ paginated: '1', limit: '75' })
+        if (runCursor) qs.set('cursor', runCursor)
+        const pageRes = await reqJson(base, 'GET', `/admin/api/runs?${qs.toString()}`, undefined, adminHdr)
+        assert.equal(pageRes.status, 200, pageRes.text)
+        for (const r of pageRes.json.runs) {
+          assert.ok(!seenRunIds.has(r.id), `duplicate run id ${r.id}`)
+          seenRunIds.add(r.id)
+        }
+        if (!pageRes.json.hasMore) break
+        runCursor = pageRes.json.nextCursor
+      }
+      assert.equal(seenRunIds.size, 201 + existingRunsCount, 'Issue 11: paginated runs cursor must traverse every run with 0 duplicates')
+
+      // --- Issue 14: Chunked personal schedule sync (>1 MiB payload, 22 x 16,000 CJK chars) + incomplete chunk preservation ---
+      const cjkPrompt = '中'.repeat(16_000)
+      const largeCatalog = Array.from({ length: 22 }, (_, i) => ({
+        id: `ext_large_${String(i)}`,
+        title: `大型个人任务 ${String(i)}`,
+        prompt: cjkPrompt,
+        kind: 'daily',
+        daily: { hour: 9, minute: 0 },
+        timeZone: 'Asia/Shanghai',
+        status: 'active',
+        scheduledAt: null,
+        lastDeliveryAt: null,
+      }))
+      assert.ok(Buffer.byteLength(JSON.stringify({ entries: largeCatalog }), 'utf8') > 1_048_576, 'test payload must exceed 1 MiB')
+
+      let chunkRequestsSeen = 0
+      const syncBridgeServer = createServer((req, res) => {
+        const chunks = []
+        req.on('data', (c) => chunks.push(c))
+        req.on('end', async () => {
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+            const upstreamPath = req.url === '/schedules/sync/chunks' ? API.schedulesSyncChunks : API.schedulesSync
+            if (req.url === '/schedules/sync/chunks') chunkRequestsSeen += 1
+            const fwd = await signedDev(enroll1.deviceId, dev1Key.privateKey, 'PUT', upstreamPath, parsed)
+            res.writeHead(fwd.status, { 'content-type': 'application/json' })
+            res.end(fwd.text)
+          } catch (err) {
+            res.writeHead(500, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ error: String(err) }))
+          }
+        })
+      })
+      await new Promise((resolve) => syncBridgeServer.listen(0, '127.0.0.1', resolve))
+      const syncBridgeAddr = syncBridgeServer.address()
+      const syncBridgeUrl = `http://127.0.0.1:${String(syncBridgeAddr.port)}/schedules/sync`
+      const fakeCtx = {
+        get: (name) => name === 'schedule'
+          ? {
+              catalog: async () => largeCatalog,
+              edit: async () => ({}),
+            }
+          : undefined,
+        on: () => () => undefined,
+        effect: () => () => undefined,
+      }
+      const syncMod = attachScheduleSyncModule(fakeCtx, {
+        sourceDeviceId: enroll1.deviceId,
+        syncEndpoint: syncBridgeUrl,
+        periodicSyncMs: 0,
+      })
+      try {
+        const syncOutcome = await syncMod.syncNow()
+        assert.equal(syncOutcome.synced, 22, 'Issue 14: syncNow must report 22 synced schedules')
+        assert.ok(chunkRequestsSeen >= 2, `Issue 14: expected >= 2 chunk uploads, saw ${String(chunkRequestsSeen)}`)
+      } finally {
+        await syncMod.cleanup()
+        await new Promise((resolve) => syncBridgeServer.close(resolve))
+      }
+      const afterLargeSync = await signedDev(enroll1.deviceId, dev1Key.privateKey, 'GET', `${API.schedules}?sourceDeviceId=${encodeURIComponent(enroll1.deviceId)}`)
+      assert.equal(afterLargeSync.status, 200, afterLargeSync.text)
+      assert.equal(afterLargeSync.json.totalCount, 22, 'Issue 14: all 22 large CJK schedules must commit via chunked sync')
+
+      // Partial chunk upload (chunk 0 of 2) must preserve prior 22 schedules until chunk 1 commits
+      const partialSyncId = 'sync_partial_p5'
+      const chunk0Res = await signedDev(enroll1.deviceId, dev1Key.privateKey, 'PUT', API.schedulesSyncChunks, {
+        syncId: partialSyncId,
+        chunkIndex: 0,
+        totalChunks: 2,
+        entries: [{
+          externalScheduleId: 'ext_new_0',
+          name: 'new-0',
+          prompt: 'hello',
+          scheduleKind: 'daily',
+          scheduleExpr: '10:00',
+          timeZone: 'UTC',
+          status: 'active',
+        }],
+      })
+      assert.equal(chunk0Res.status, 200, chunk0Res.text)
+      assert.equal(chunk0Res.json.staged, true)
+      const duringPartial = await signedDev(enroll1.deviceId, dev1Key.privateKey, 'GET', `${API.schedules}?sourceDeviceId=${encodeURIComponent(enroll1.deviceId)}`)
+      assert.equal(duringPartial.json.totalCount, 22, 'Issue 14: incomplete chunked sync must preserve previous snapshot')
+
+      const chunk1Res = await signedDev(enroll1.deviceId, dev1Key.privateKey, 'PUT', API.schedulesSyncChunks, {
+        syncId: partialSyncId,
+        chunkIndex: 1,
+        totalChunks: 2,
+        entries: [{
+          externalScheduleId: 'ext_new_1',
+          name: 'new-1',
+          prompt: 'world',
+          scheduleKind: 'daily',
+          scheduleExpr: '11:00',
+          timeZone: 'UTC',
+          status: 'active',
+        }],
+      })
+      assert.equal(chunk1Res.status, 200, chunk1Res.text)
+      assert.equal(chunk1Res.json.staged, false)
+      assert.equal(chunk1Res.json.synced, 2)
+
+      // --- Issue 15: 2 devices x 500 personal schedules = 1,000 total, cursor pagination & device filter ---
+      const make500 = (prefix) => Array.from({ length: 500 }, (_, i) => ({
+        externalScheduleId: `${prefix}_${String(i).padStart(3, '0')}`,
+        name: `${prefix} job ${String(i)}`,
+        prompt: `run ${prefix} ${String(i)}`,
+        scheduleKind: 'daily',
+        scheduleExpr: '08:30',
+        timeZone: 'UTC',
+        status: 'active',
+      }))
+      const syncDev1 = await signedDev(enroll1.deviceId, dev1Key.privateKey, 'PUT', API.schedulesSync, { entries: make500('d1') })
+      assert.equal(syncDev1.status, 200, syncDev1.text)
+      const syncDev2 = await signedDev(enroll2.deviceId, dev2Key.privateKey, 'PUT', API.schedulesSync, { entries: make500('d2') })
+      assert.equal(syncDev2.status, 200, syncDev2.text)
+
+      const seenSchedIds = new Set()
+      let schedCursor = null
+      let firstSchedMeta = null
+      while (true) {
+        const qs = new URLSearchParams({ limit: '250' })
+        if (schedCursor) qs.set('cursor', schedCursor)
+        const pageRes = await signedDev(enroll1.deviceId, dev1Key.privateKey, 'GET', `${API.schedules}?${qs.toString()}`)
+        assert.equal(pageRes.status, 200, pageRes.text)
+        if (!firstSchedMeta) firstSchedMeta = pageRes.json
+        for (const s of pageRes.json.schedules) {
+          assert.ok(!seenSchedIds.has(s.id), `duplicate schedule id ${s.id}`)
+          seenSchedIds.add(s.id)
+        }
+        if (!pageRes.json.hasMore) break
+        schedCursor = pageRes.json.nextCursor
+      }
+      assert.equal(firstSchedMeta.totalCount, 1000, 'Issue 15: totalCount reports 1000 across 2 devices')
+      assert.equal(firstSchedMeta.sourceDevices.length, 2, 'Issue 15: sourceDevices lists both devices')
+      assert.equal(seenSchedIds.size, 1000, 'Issue 15: cursor traverses all 1000 personal schedules with 0 duplicates')
+
+      const dev2OnlyIds = new Set()
+      let dev2Cursor = null
+      while (true) {
+        const qs = new URLSearchParams({ sourceDeviceId: enroll2.deviceId, limit: '200' })
+        if (dev2Cursor) qs.set('cursor', dev2Cursor)
+        const pageRes = await signedDev(enroll1.deviceId, dev1Key.privateKey, 'GET', `${API.schedules}?${qs.toString()}`)
+        assert.equal(pageRes.status, 200, pageRes.text)
+        for (const s of pageRes.json.schedules) {
+          assert.equal(s.sourceDeviceId, enroll2.deviceId)
+          dev2OnlyIds.add(s.id)
+        }
+        if (!pageRes.json.hasMore) break
+        dev2Cursor = pageRes.json.nextCursor
+      }
+      assert.equal(dev2OnlyIds.size, 500, 'Issue 15: sourceDeviceId filter returns exactly 500 schedules')
+
+      // --- Issues 16 & 17: Run detail payload budget, truncation, on-demand event fetch, desc order & privacy ---
+      const bigRunId = 'run_p5_big_events'
+      const humanRunId = 'run_p5_human_private'
+      const manyRunId = 'run_p5_many_events'
+      await db.transaction(async (tx) => {
+        for (const [rId, uId] of [[bigRunId, human.id], [humanRunId, human.id], [manyRunId, human.id]]) {
+          await tx.run(
+            `INSERT INTO task_runs (
+               id, tenant_id, job_id, trigger_kind, triggered_by, user_id, runner_id, device_id,
+               required_labels_json, allowed_models_json, default_model, allowed_mcp_ids_json,
+               allowed_skill_ids_json, allowed_kb_space_ids_json, kb_preload_files,
+               security_profile, permission_mode, timeout_seconds, prompt, status, attempt, max_attempts, queued_at
+             ) VALUES ($1, $2, NULL, 'manual', NULL, $3, NULL, $4, '[]', NULL, NULL, '[]', NULL, '[]', 0, 'strict', 'workspace-write', 600, 'inspect', 'succeeded', 1, 1, $5)`,
+            [rId, app.store.tenantId, uId, enroll1.deviceId, nowMs],
+          )
+        }
+        const bigText = 'A'.repeat(56 * 1024)
+        for (let i = 0; i < 20; i += 1) {
+          await tx.run(
+            `INSERT INTO task_run_events (id, tenant_id, run_id, dsh_session_id, channel, format_version, seq, event_type, severity, payload_json, occurred_at, received_at)
+             VALUES ($1, $2, $3, 'sess-big', 'ledger', 4, $4, 'tool/result', 'info', $5, $6, $6)`,
+            [`evt_big_${String(i)}`, app.store.tenantId, bigRunId, i, JSON.stringify({ content: bigText, idx: i }), nowMs + i],
+          )
+        }
+        await tx.run(
+          `INSERT INTO task_run_events (id, tenant_id, run_id, dsh_session_id, channel, format_version, seq, event_type, severity, payload_json, occurred_at, received_at)
+           VALUES ('evt_priv_0', $1, $2, 'sess-priv', 'ledger', 4, 0, 'assistant/message', 'info', '{"secret":"private"}', $3, $3)`,
+          [app.store.tenantId, humanRunId, nowMs],
+        )
+        for (let i = 0; i < 501; i += 1) {
+          await tx.run(
+            `INSERT INTO task_run_events (id, tenant_id, run_id, dsh_session_id, channel, format_version, seq, event_type, severity, payload_json, occurred_at, received_at)
+             VALUES ($1, $2, $3, 'sess-many', 'ledger', 4, $4, 'step/end', 'info', $5, $6, $6)`,
+            [`evt_many_${String(i).padStart(3, '0')}`, app.store.tenantId, manyRunId, i, JSON.stringify({ step: i }), nowMs + i],
+          )
+        }
+      })
+
+      const bigDetail = await signedDev(enroll1.deviceId, dev1Key.privateKey, 'GET', `${API.runs}/${encodeURIComponent(bigRunId)}`)
+      assert.equal(bigDetail.status, 200, bigDetail.text)
+      assert.ok(Buffer.byteLength(bigDetail.text, 'utf8') < 2 * 1024 * 1024, 'Issue 16: /v1/runs/:id stays under 2 MiB')
+      assert.equal('payload_json' in bigDetail.json.events[0], false, 'Issue 16: payload_json stripped from response')
+      assert.equal(bigDetail.json.events[0].payloadTruncated, true, 'Issue 16: oversized inline payload marked truncated')
+      assert.equal(bigDetail.json.eventsMeta?.totalCount, 20, 'Blind #1: eventsMeta.totalCount must equal total event count')
+      assert.equal(bigDetail.json.eventsMeta?.returnedCount, bigDetail.json.events.length, 'Blind #1: eventsMeta.returnedCount must match returned events')
+      assert.equal(bigDetail.json.eventsMeta?.truncatedCount, bigDetail.json.events.length, 'Blind #1: eventsMeta.truncatedCount must count truncated inline payloads')
+      assert.equal(typeof bigDetail.json.eventsMeta?.truncatedByBytes, 'boolean', 'Blind #1: eventsMeta.truncatedByBytes must be boolean')
+
+      // Blind #2: detail endpoint accepts both eventOrder=desc and legacy order=desc
+      const orderAliasDetail = await signedDev(enroll1.deviceId, dev1Key.privateKey, 'GET', `${API.runs}/${encodeURIComponent(manyRunId)}?order=desc&eventLimit=5`)
+      assert.equal(orderAliasDetail.status, 200, orderAliasDetail.text)
+      assert.equal(orderAliasDetail.json.events[0]?.seq, 500, 'Blind #2: order=desc alias must sort descending')
+      assert.equal(orderAliasDetail.json.eventsMeta?.order, 'desc')
+      const fullEvtRes = await signedDev(
+        enroll1.deviceId,
+        dev1Key.privateKey,
+        'GET',
+        `${API.runs}/${encodeURIComponent(bigRunId)}/events/evt_big_0`,
+      )
+      assert.equal(fullEvtRes.status, 200, fullEvtRes.text)
+      assert.equal(fullEvtRes.json.event.payload.content.length, 56 * 1024, 'Issue 16: single-event endpoint returns complete 56 KiB payload')
+
+      // 501 events traversed in desc order starting at seq 500
+      const seenManyIds = new Set()
+      let evtCursor = null
+      let firstSeqDesc = null
+      while (true) {
+        const qs = new URLSearchParams({ order: 'desc', limit: '200' })
+        if (evtCursor) qs.set('cursor', evtCursor)
+        const path = evtCursor === null
+          ? `${API.runs}/${encodeURIComponent(manyRunId)}?eventOrder=desc&eventLimit=200`
+          : `${API.runs}/${encodeURIComponent(manyRunId)}/events?${qs.toString()}`
+        const res = await signedDev(enroll1.deviceId, dev1Key.privateKey, 'GET', path)
+        assert.equal(res.status, 200, res.text)
+        if (firstSeqDesc === null) firstSeqDesc = res.json.events[0]?.seq
+        for (const ev of res.json.events) {
+          assert.ok(!seenManyIds.has(ev.id), `duplicate event id ${ev.id}`)
+          seenManyIds.add(ev.id)
+        }
+        if (!res.json.eventsMeta?.hasMore) break
+        evtCursor = res.json.eventsMeta.nextCursor
+      }
+      assert.equal(firstSeqDesc, 500, 'Issue 17: eventOrder=desc returns latest event seq 500 first')
+      assert.equal(seenManyIds.size, 501, 'Issue 17: cursor traverses all 501 events with 0 duplicates')
+
+      // Admin privacy isolation on human member run events
+      const adminPrivList = await reqJson(base, 'GET', `/admin/api/runs/${encodeURIComponent(humanRunId)}/events`, undefined, adminHdr)
+      assert.equal(adminPrivList.status, 200, adminPrivList.text)
+      assert.deepEqual(adminPrivList.json.events, [], 'Issue 16/17: admin events list is empty for human member run')
+      assert.equal(adminPrivList.json.eventsMeta?.truncatedCount, 0)
+      const adminPrivSingle = await reqJson(base, 'GET', `/admin/api/runs/${encodeURIComponent(humanRunId)}/events/evt_priv_0`, undefined, adminHdr)
+      assert.equal(adminPrivSingle.status, 403, adminPrivSingle.text)
+      assert.equal(adminPrivSingle.json?.error, 'member_content_private')
+
+      // --- Blind-review regressions (#4, #5, #13, #14) ---
+      // #4: createApproval rejects terminal / cancelled runs atomically with 409 run_not_active
+      await assert.rejects(
+        () => app.approvalStore.createApproval(human.id, {
+          runId: bigRunId,
+          deviceId: enroll1.deviceId,
+          kind: 'tool_approval',
+          toolName: 'bash',
+          reason: 'terminal run must fail',
+        }),
+        (err) => err?.status === 409 && err?.code === 'run_not_active',
+        'Blind #4: createApproval must reject terminal run with 409 run_not_active',
+      )
+
+      // #5 & #13: out-of-order chunked personal schedule sync preserves disableResults from non-final chunks
+      await app.automationStore.syncPersonalSchedules(human.id, enroll1.deviceId, [
+        { externalScheduleId: 'ext_ooo_1', name: 'OOO 1', prompt: 'p1', scheduleKind: 'cron', scheduleExpr: '0 9 * * *', timeZone: 'UTC', status: 'active' },
+        { externalScheduleId: 'ext_ooo_2', name: 'OOO 2', prompt: 'p2', scheduleKind: 'cron', scheduleExpr: '0 10 * * *', timeZone: 'UTC', status: 'active' },
+      ])
+      const oooRow = await db.get(
+        "SELECT id FROM scheduled_jobs WHERE tenant_id = $1 AND external_schedule_id = 'ext_ooo_1'",
+        [app.store.tenantId],
+      )
+      assert.ok(oooRow?.id)
+      await app.automationStore.requestDisablePersonalSchedule(oooRow.id, 'admin_test')
+      const oooSyncId = 'sync_ooo_' + randomBytes(4).toString('hex')
+      // Send chunk 1 (with disableResults) first, then chunk 0 (without disableResults) to commit
+      const oooChunk1 = await app.automationStore.syncPersonalScheduleChunk(human.id, enroll1.deviceId, {
+        syncId: oooSyncId,
+        chunkIndex: 1,
+        totalChunks: 2,
+        entries: [
+          { externalScheduleId: 'ext_ooo_2', name: 'OOO 2', prompt: 'p2', scheduleKind: 'cron', scheduleExpr: '0 10 * * *', timeZone: 'UTC', status: 'active' },
+        ],
+        disableResults: [{ externalScheduleId: 'ext_ooo_1', ok: true }],
+      })
+      assert.equal(oooChunk1.staged, true)
+      const oooChunk0 = await app.automationStore.syncPersonalScheduleChunk(human.id, enroll1.deviceId, {
+        syncId: oooSyncId,
+        chunkIndex: 0,
+        totalChunks: 2,
+        entries: [
+          { externalScheduleId: 'ext_ooo_1', name: 'OOO 1', prompt: 'p1', scheduleKind: 'cron', scheduleExpr: '0 9 * * *', timeZone: 'UTC', status: 'paused' },
+        ],
+      })
+      assert.equal(oooChunk0.staged, false)
+      assert.equal(oooChunk0.synced, 2)
+      const oooAfter = await db.get(
+        "SELECT last_run_status FROM scheduled_jobs WHERE tenant_id = $1 AND external_schedule_id = 'ext_ooo_1'",
+        [app.store.tenantId],
+      )
+      assert.equal(oooAfter?.last_run_status, 'admin_disabled', 'Blind #13: disableResults from non-final chunk must be applied on commit')
+
+      // #14: resolveNextRunAt & previewScheduleRunsDetailed normalize padded timezone and handle DST transitions
+      const { resolveNextRunAt, previewScheduleRunsDetailed } = await import('../apps/server/src/schedule-calendar.ts')
+      const dstBase = Date.parse('2026-03-07T06:00:00Z')
+      const paddedPreview = previewScheduleRunsDetailed('daily', '09:30', '  America/New_York  ', 3, dstBase)
+      assert.equal(paddedPreview.runs.length, 3, 'Blind #14: padded timezone must resolve 3 runs across DST spring-forward')
+      const paddedNext = resolveNextRunAt('cron', '30 9 * * *', '  America/New_York  ', dstBase)
+      assert.equal(paddedNext.status, 'ok', 'Blind #14: resolveNextRunAt must trim timezone before Intl formatting')
+
+      console.log('✓ Review Issues 07, 11, 12, 13, 14, 15, 16, 17 & blind-review regressions verified')
     } finally {
       await app?.close().catch(() => undefined)
       if (!app && db) await db.close().catch(() => undefined)

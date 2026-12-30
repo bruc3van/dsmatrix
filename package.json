@@ -41,6 +41,7 @@
     "lint": "pnpm run lint:own && pnpm run lint:upstream",
     "check:ci-tooling": "node scripts/check-ci-tooling.mjs",
     "check:ci": "node scripts/run-ci-checks.mjs --suite all",
+    "check:ci:affected": "node scripts/run-ci-checks.mjs --suite all --affected --cache",
     "check:ci:static": "node scripts/run-ci-checks.mjs --suite static",
     "check:ci:client": "node scripts/run-ci-checks.mjs --suite client",
     "check:ci:server": "node scripts/run-ci-checks.mjs --suite server",

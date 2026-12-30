@@ -35,7 +35,25 @@ export function apply(ctx?: WorkbenchHostContext, config?: WorkbenchHostConfig):
   applySecurityGuard(ctx, config)
   if (config?.enterprise === true) {
     registerWorkbenchRemoteService(ctx as Parameters<typeof registerWorkbenchRemoteService>[0], config)
-    attachSessionCatalogSync(ctx as Parameters<typeof attachSessionCatalogSync>[0])
+    const spoolDir = typeof config.sessionCatalogSpoolDir === 'string' && config.sessionCatalogSpoolDir.trim() !== ''
+      ? config.sessionCatalogSpoolDir.trim()
+      : undefined
+    const clientHome = typeof config.clientHome === 'string' && config.clientHome.trim() !== ''
+      ? config.clientHome.trim()
+      : undefined
+    const scopeKey = typeof config.sessionCatalogScopeKey === 'string' && config.sessionCatalogScopeKey.trim() !== ''
+      ? config.sessionCatalogScopeKey.trim()
+      : undefined
+    attachSessionCatalogSync(
+      ctx as Parameters<typeof attachSessionCatalogSync>[0],
+      spoolDir !== undefined || clientHome !== undefined || scopeKey !== undefined
+        ? {
+            ...(spoolDir !== undefined ? { spoolDir } : {}),
+            ...(clientHome !== undefined ? { clientHome } : {}),
+            ...(scopeKey !== undefined ? { scopeKey } : {}),
+          }
+        : undefined,
+    )
     const skillSubmit = parseSkillSubmitConfig(config.skillSubmit)
     if (skillSubmit !== undefined) {
       registerCompanySkillAssistant(ctx as Parameters<typeof registerCompanySkillAssistant>[0], skillSubmit)

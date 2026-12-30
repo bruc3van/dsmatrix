@@ -59,6 +59,34 @@ const RECONNECT_MAX_MS = 15_000
 const DEFAULT_DLP_ENGINE = compileDlpEngine(buildEffectiveDlpRules({ enabled: true, action: 'redact' }))
 const DEFAULT_DLP_HMAC_KEY = randomBytes(32)
 
+function classifyResolveAgentError(
+  error: unknown,
+): 'host_session_corrupt' | 'host_session_not_found' | 'host_session_error' {
+  const code = typeof error === 'object' && error !== null
+    ? Reflect.get(error, 'code')
+    : undefined
+  if (code === 'session/not-found') {
+    return 'host_session_not_found'
+  }
+  const message = error instanceof Error ? error.message : String(error)
+  if (
+    message.includes('SessionPersistenceCorruptionError')
+    || message.includes('SessionFormatUnsupportedError')
+    || message.includes('SESSION_QUERY_CORRUPT_SESSION')
+    || (
+      message.includes('SessionQueryError')
+      && (
+        message.includes('is corrupt')
+        || message.includes('failed validation')
+        || message.includes('failed to project session')
+      )
+    )
+  ) {
+    return 'host_session_corrupt'
+  }
+  return 'host_session_error'
+}
+
 function truncateUtf8Bytes(text: string, maxBytes: number): string {
   if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
   let out = ''
@@ -405,15 +433,18 @@ export function attachHostSessionRunnerModule(
       }
     }
 
+    let resolvingAgent = false
     try {
       const controller = safeGet<SessionControllerLike>(ctx, 'sessionController')
       if (controller === undefined || typeof controller.resolveAgent !== 'function' || typeof controller.prompt !== 'function') {
         throw new Error('sessionController service is unavailable in host')
       }
+      resolvingAgent = true
       const resolved = await controller.resolveAgent(msg.dshSessionId)
       if ('error' in resolved) {
         throw resolved.error
       }
+      resolvingAgent = false
       const agent = resolved.agent
       if (msg.permissionMode !== undefined && msg.permissionMode !== '') {
         const presets = safeGet<PermissionPresetsLike>(ctx, 'permissionPresets')
@@ -555,7 +586,7 @@ export function attachHostSessionRunnerModule(
         markAbortedOutcome()
       } else {
         exitCode = 1
-        finalReason = 'host_session_error'
+        finalReason = resolvingAgent ? classifyResolveAgentError(err) : 'host_session_error'
         errorSummary = err instanceof Error ? err.message : String(err)
       }
     } finally {

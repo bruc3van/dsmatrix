@@ -857,6 +857,79 @@ try {
       const trickleRow = (await idleAdmin('GET', '/admin/api/usage/requests?limit=1')).body[0]
       assert.deepEqual([trickleRow.status, trickleRow.error], ['ok', null])
       console.log('✓ gateway stream idle timeout enforces header and chunk stalls, releases concurrency slots, and resets on activity')
+
+      // --- Review Issue 27: metering summary() SQL/JS token parity (no reasoning double-count) & deterministic tie-breaking ---
+      {
+        const tieDay = '2026-06-15'
+        const tieAt = Date.parse('2026-06-15T12:00:00Z')
+        // Model A: 0 cost, 500 billable tokens (input 200 + output 300), 0 reasoning
+        // Model B: 0 cost, 400 billable tokens (input 100 + output 300), 2000 reasoning (must NOT beat Model A in topN=1)
+        // Models C & D: exact tie on cost/tokens/requests -> lexicographical tie-break ('model-c' before 'model-d')
+        await idleApp.metering.record({
+          userId: bob.id, departmentId: null, startedAt: tieAt, endpoint: 'chat/completions', model: 'model-a',
+          stream: false, status: 'ok', httpStatus: 200, tokens: { input: 200, cacheRead: 0, output: 300, reasoning: 0 }, costMicros: 0, durationMs: 10,
+        })
+        await idleApp.metering.record({
+          userId: bob.id, departmentId: null, startedAt: tieAt + 1, endpoint: 'chat/completions', model: 'model-b',
+          stream: false, status: 'ok', httpStatus: 200, tokens: { input: 100, cacheRead: 0, output: 300, reasoning: 2000 }, costMicros: 0, durationMs: 10,
+        })
+        await idleApp.metering.record({
+          userId: bob.id, departmentId: null, startedAt: tieAt + 2, endpoint: 'chat/completions', model: 'model-d',
+          stream: false, status: 'ok', httpStatus: 200, tokens: { input: 50, cacheRead: 0, output: 50, reasoning: 0 }, costMicros: 0, durationMs: 10,
+        })
+        await idleApp.metering.record({
+          userId: bob.id, departmentId: null, startedAt: tieAt + 3, endpoint: 'chat/completions', model: 'model-c',
+          stream: false, status: 'ok', httpStatus: 200, tokens: { input: 50, cacheRead: 0, output: 50, reasoning: 0 }, costMicros: 0, durationMs: 10,
+        })
+        await idleApp.metering.flush()
+        const top1 = await idleApp.metering.summary({ from: tieDay, to: tieDay }, 1)
+        assert.equal(top1.byModel.length, 1)
+        assert.equal(top1.byModel[0]?.key, 'model-a', 'Issue 27: reasoning_tokens must not inflate SQL ORDER BY rank over higher billable tokens')
+        const top4 = await idleApp.metering.summary({ from: tieDay, to: tieDay }, 4)
+        assert.deepEqual(
+          top4.byModel.map((m) => m.key),
+          ['model-a', 'model-b', 'model-c', 'model-d'],
+          'Issue 27: summary() byModel must break ties deterministically by key ASC',
+        )
+
+        // MCP summary deterministic tie-breaking on equal calls & ok counts
+        await idleApp.metering.recordMcp({
+          userId: bob.id, departmentId: null, startedAt: tieAt, mcpId: 'mcp-z', method: 'tools/call', toolName: 'tool-z',
+          status: 'ok', httpStatus: 200, durationMs: 5,
+        })
+        await idleApp.metering.recordMcp({
+          userId: bob.id, departmentId: null, startedAt: tieAt + 1, mcpId: 'mcp-a', method: 'tools/call', toolName: 'tool-a',
+          status: 'ok', httpStatus: 200, durationMs: 5,
+        })
+        const mcpTop1 = await idleApp.metering.mcpSummary({ from: tieDay, to: tieDay }, 1)
+        assert.equal(mcpTop1.byMcp[0]?.key, 'mcp-a', 'Issue 27: mcpSummary byMcp tie-breaks deterministically by key ASC')
+        assert.equal(mcpTop1.byTool[0]?.key, 'mcp-a/tool-a', 'Issue 27: mcpSummary byTool tie-breaks deterministically by mcp_id, tool_name ASC')
+        // Blind #17: code-point sort parity (uppercase vs lowercase & hyphenated mcp_id/tool_name)
+        await idleApp.metering.recordMcp({
+          userId: bob.id, departmentId: null, startedAt: tieAt + 2, mcpId: 'a-b', method: 'tools/call', toolName: 'z',
+          status: 'ok', httpStatus: 200, durationMs: 5,
+        })
+        await idleApp.metering.recordMcp({
+          userId: bob.id, departmentId: null, startedAt: tieAt + 3, mcpId: 'a', method: 'tools/call', toolName: 'b',
+          status: 'ok', httpStatus: 200, durationMs: 5,
+        })
+        const mcpTopAll = await idleApp.metering.mcpSummary({ from: tieDay, to: tieDay }, 10)
+        const aIdx = mcpTopAll.byTool.findIndex((t) => t.key === 'a/b')
+        const abIdx = mcpTopAll.byTool.findIndex((t) => t.key === 'a-b/z')
+        assert.ok(aIdx >= 0 && abIdx >= 0 && aIdx < abIdx, `Blind #17: byTool must sort by (mcpId, toolName) matching SQL, got a/b=${aIdx}, a-b/z=${abIdx}`)
+
+        // Blind #18: upsertSessionCatalog rejects/clamps out-of-range timestamps without breaking listSessionCatalog
+        const idleDevs = (await idleAdmin('GET', '/admin/api/devices')).body
+        const devId18 = (Array.isArray(idleDevs) ? idleDevs[0]?.id : undefined) ?? 'dev_cat_18'
+        await idleApp.webWorkspaceStore.upsertSessionCatalog(bob.id, devId18, [
+          { dshSessionId: 'sess_huge_ts_18', title: 'Huge TS', turnCount: 1, updatedAt: 9e15, deletedAt: 9e15, revision: 1 },
+        ])
+        const listed18 = await idleApp.webWorkspaceStore.listSessionCatalog(bob.id, { includeDeleted: true })
+        const hugeRow = listed18.find((r) => r.dshSessionId === 'sess_huge_ts_18')
+        assert.ok(hugeRow !== undefined && !Number.isNaN(Date.parse(hugeRow.updatedAt)), 'Blind #18: listSessionCatalog must return valid ISO timestamp even for out-of-range input')
+
+        console.log('✓ Review Issue 27 & blind-review regressions (#17, #18) verified')
+      }
     } finally {
       await idleApp.close()
       idleUpstream.closeAllConnections()

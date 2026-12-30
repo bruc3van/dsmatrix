@@ -22,6 +22,7 @@ interface KbSpaceLite {
 interface SchedulePreviewResponse {
   valid: boolean
   error?: string
+  noFutureRunReason?: string
   nextRuns: number[]
   dispatch?: QueueDiagnostic
   archivePermissionOk?: boolean
@@ -361,7 +362,14 @@ export async function render(ctx: ConsoleContext): Promise<void> {
                 ...res.nextRuns.map((ms) => badge(timestamp(ms, tzVal), 'plain'))),
             )
           } else {
-            nextRunsPreviewHost.replaceChildren(h('div', { class: 'cell-sub' }, t('该规则未来无后续触发时间')))
+            const noFutureText = res.noFutureRunReason === 'past_at'
+              ? t('指定时间早于当前时间，不会再触发')
+              : res.noFutureRunReason === 'past_until'
+                ? t('截止时间（UNTIL）早于当前时间，不会再触发')
+                : res.noFutureRunReason === 'beyond_max_date'
+                  ? t('下次触发时间超出系统支持的最大日期范围')
+                  : t('该规则未来无后续触发时间')
+            nextRunsPreviewHost.replaceChildren(h('div', { class: 'cell-sub' }, noFutureText))
           }
 
           if (res.dispatch !== undefined) {

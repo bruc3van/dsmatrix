@@ -450,11 +450,21 @@ async function main() {
     assert.equal(grepRes.value.matches[0].line.includes(SECRET_GH), false, 'remaining grep line DLP-redacted')
     assert.match(grepRes.value.matches[0].line, /\[REDACTED:github-token:[0-9a-f]{8}\]/u)
     assert.ok((grepRes.additionalContexts?.length ?? 0) >= 1, 'additionalContexts anti-retry notice attached')
+    const grepNotice = grepRes.additionalContexts[0]
+    assert.equal(typeof grepNotice?.id, 'string', 'security notice UserMessage must carry a string id')
+    assert.ok(grepNotice.id.length > 0, 'security notice UserMessage id must be non-empty')
+    assert.equal(grepNotice.role, 'user')
+    assert.equal(grepNotice.source?.kind, 'dsmatrix-security')
+    assert.equal(Array.isArray(grepNotice.content), true)
+    assert.equal(grepNotice.timestamp, undefined, 'security notice UserMessage must omit non-standard timestamp')
 
     // 3b. bash foreground & promoted branches both redact output cleanly without schema failure
     const bashFg = await execOne(toolsSvc, { callId: 'c_bash1', name: 'bash', arguments: { command: 'echo hello' } })
     assert.equal(bashFg.isError, false)
     assert.equal(bashFg.value.stdout.text.includes(SECRET_GH), false)
+    assert.ok((bashFg.additionalContexts?.length ?? 0) >= 1)
+    assert.equal(typeof bashFg.additionalContexts[0]?.id, 'string')
+    assert.notEqual(bashFg.additionalContexts[0].id, grepNotice.id, 'distinct security notices must carry unique message ids')
     const bashPromoted = await execOne(toolsSvc, { callId: 'c_bash2', name: 'bash', arguments: { command: 'echo promoted' } })
     assert.equal(bashPromoted.isError, false)
     assert.equal(bashPromoted.value.output.includes(SECRET_GH), false)

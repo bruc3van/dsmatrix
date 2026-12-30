@@ -203,7 +203,91 @@ try {
     ], `canonical order violated for ${label}`)
   }
 
-  console.log('✓ check-web-to-desktop-migration ok (personal, enterprise, template-replace, corrupt-skip, core-bundles, idempotent)')
+  // 8. Review Issue 06: invalid desktop/package.json or web/package.json aborts cleanly BEFORE copying files or writing marker.
+  {
+    const home = join(scratch, 'home-corrupt-desktop-pkg')
+    const webDir = join(home, 'profiles', 'web')
+    const desktopDir = join(home, 'profiles', 'desktop')
+    mkdirSync(webDir, { recursive: true })
+    mkdirSync(desktopDir, { recursive: true })
+    writeFileSync(join(webDir, 'user-data.txt'), 'important', 'utf8')
+    writeFileSync(join(webDir, 'package.json'), JSON.stringify({ name: 'web', dependencies: { 'plug-a': '^1.0.0' } }), 'utf8')
+    writeFileSync(join(desktopDir, 'package.json'), '{not valid json', 'utf8')
+
+    const aborted = migrateWebProfileToDesktop({ dshHome: home, mode: 'personal-isolated' })
+    assert.equal(aborted.migrated, false)
+    assert.equal(aborted.reason, 'invalid-desktop-package-json')
+    assert.equal(existsSync(join(desktopDir, 'user-data.txt')), false, 'Issue 06: no files copied when desktop/package.json is corrupt')
+    assert.equal(existsSync(join(desktopDir, '.dsmatrix-migrated-from-web.json')), false, 'Issue 06: marker must not be written on abort')
+    assert.equal(readFileSync(join(desktopDir, 'package.json'), 'utf8'), '{not valid json', 'Issue 06: corrupt desktop/package.json must not be overwritten')
+
+    // Fixing desktop/package.json allows retry to succeed cleanly.
+    writeFileSync(join(desktopDir, 'package.json'), JSON.stringify({ name: 'desktop', dependencies: { 'desktop-keep': '^2.0.0' } }), 'utf8')
+    const retried = migrateWebProfileToDesktop({ dshHome: home, mode: 'personal-isolated' })
+    assert.equal(retried.migrated, true)
+    assert.equal(retried.reason, 'migrated')
+    assert.equal(existsSync(join(desktopDir, 'user-data.txt')), true)
+    const fixedPkg = JSON.parse(readFileSync(join(desktopDir, 'package.json'), 'utf8'))
+    assert.equal(fixedPkg.dependencies['desktop-keep'], '^2.0.0')
+    assert.equal(fixedPkg.dependencies['plug-a'], '^1.0.0')
+  }
+
+  {
+    const home = join(scratch, 'home-corrupt-web-pkg')
+    const webDir = join(home, 'profiles', 'web')
+    const desktopDir = join(home, 'profiles', 'desktop')
+    mkdirSync(webDir, { recursive: true })
+    writeFileSync(join(webDir, 'user-data.txt'), 'important', 'utf8')
+    writeFileSync(join(webDir, 'package.json'), '[1, 2, 3]', 'utf8')
+
+    const aborted = migrateWebProfileToDesktop({ dshHome: home, mode: 'enterprise' })
+    assert.equal(aborted.migrated, false)
+    assert.equal(aborted.reason, 'invalid-web-package-json')
+    assert.equal(existsSync(desktopDir), false, 'Issue 06: desktop directory must not be created when web/package.json is invalid')
+  }
+
+  // 9. Review Issue 29: optionalDependencies are merged with desktop precedence and web dependencies > optionalDependencies.
+  {
+    const home = join(scratch, 'home-optional-deps')
+    const webDir = join(home, 'profiles', 'web')
+    const desktopDir = join(home, 'profiles', 'desktop')
+    mkdirSync(webDir, { recursive: true })
+    mkdirSync(desktopDir, { recursive: true })
+    writeFileSync(join(webDir, 'package.json'), JSON.stringify({
+      name: 'web-profile',
+      dependencies: {
+        'shared-dep': '^1.0.0',
+        'web-both': '^2.0.0',
+      },
+      optionalDependencies: {
+        '@deepseek-ai/dsh-optional': '0.1.0',
+        'web-both': '^1.0.0',
+        'desktop-wins-opt': '^1.0.0',
+        'web-opt-plugin': '^3.2.0',
+      },
+    }), 'utf8')
+    writeFileSync(join(desktopDir, 'package.json'), JSON.stringify({
+      name: 'desktop-profile',
+      dependencies: {
+        'shared-dep': '^9.0.0',
+      },
+      optionalDependencies: {
+        'desktop-wins-opt': '^8.0.0',
+      },
+    }), 'utf8')
+    const res = migrateWebProfileToDesktop({ dshHome: home, mode: 'personal-isolated' })
+    assert.equal(res.migrated, true)
+    const mergedPkg = JSON.parse(readFileSync(join(desktopDir, 'package.json'), 'utf8'))
+    assert.equal(mergedPkg.dependencies['shared-dep'], '^9.0.0', 'Issue 29: desktop dependency takes precedence')
+    assert.equal(mergedPkg.dependencies['web-both'], '^2.0.0', 'Issue 29: web dependency takes precedence over web optionalDependency')
+    assert.equal(mergedPkg.optionalDependencies['web-both'], undefined, 'Issue 29: package already in dependencies is not duplicated in optionalDependencies')
+    assert.equal(mergedPkg.optionalDependencies['desktop-wins-opt'], '^8.0.0', 'Issue 29: desktop optionalDependency takes precedence')
+    assert.equal(mergedPkg.optionalDependencies['web-opt-plugin'], '^3.2.0', 'Issue 29: web optionalDependency is migrated')
+    assert.equal(mergedPkg.optionalDependencies['@deepseek-ai/dsh-optional'], undefined, 'Issue 29: @deepseek-ai/* optionalDependency is filtered out')
+    assert.ok(res.mergedDependencies.includes('web-opt-plugin'))
+  }
+
+  console.log('✓ check-web-to-desktop-migration ok (personal, enterprise, template-replace, corrupt-skip, core-bundles, idempotent, Review Issues 06 & 29)')
 } finally {
   rmSync(scratch, { recursive: true, force: true })
 }

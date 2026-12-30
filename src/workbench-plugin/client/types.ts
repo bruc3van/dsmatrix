@@ -179,6 +179,12 @@ export interface MemberRunArtifactItem {
   downloadUrl: string
 }
 
+export interface PersonalScheduleSourceDeviceSummary {
+  deviceId: string
+  hostname: string | null
+  count: number
+}
+
 export interface PersonalScheduleItem {
   id: string
   name: string
@@ -191,6 +197,8 @@ export interface PersonalScheduleItem {
   time_zone?: string
   enabled?: boolean | number
   status?: string
+  sourceDeviceId?: string | null
+  source_device_id?: string | null
   targetDeviceId?: string | null
   target_device_id?: string | null
   sourceKind?: string
@@ -360,9 +368,9 @@ export interface RemoteWorkbenchApi {
   enterpriseAction(action: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; cancelled?: boolean; error?: string }>>
   getSecurityState(signal?: AbortSignal): Promise<RemoteWorkbenchResult<SecurityGuardStateView>>
   listComputerNodes?(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; nodes?: ComputerNodeItem[]; error?: string }>>
-  listSchedules?(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; schedules?: PersonalScheduleItem[]; ownedServiceJobs?: OwnedServiceJobItem[]; error?: string }>>
+  listSchedules?(options?: { cursor?: string; limit?: number; sourceDeviceId?: string }, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; schedules?: PersonalScheduleItem[]; ownedServiceJobs?: OwnedServiceJobItem[]; hasMore?: boolean; nextCursor?: string | null; totalCount?: number; sourceDevices?: PersonalScheduleSourceDeviceSummary[]; error?: string }>>
   listRuns?(status?: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; runs?: MemberRunItem[]; ownedServiceRuns?: MemberRunItem[]; error?: string }>>
-  getRunDetail?(runId: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; detail?: unknown; error?: string }>>
+  getRunDetail?(runId: string, options?: { eventOrder?: 'asc' | 'desc'; eventCursor?: string; eventLimit?: number; channel?: string }, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; detail?: unknown; error?: string }>>
   createRun?(payload: { targetDeviceId?: string; targetCloudWorkspace?: boolean; prompt: string; dshSessionId?: string; timeoutSeconds?: number }, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; run?: MemberRunItem; error?: string }>>
   cancelRun?(runId: string, reason?: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; result?: unknown; error?: string }>>
   listApprovals?(status?: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; approvals?: ApprovalItem[]; error?: string }>>
@@ -583,10 +591,16 @@ export interface WorkbenchKnowledgeDocument {
   title: string
   sizeBytes: number
   version: number
+  docRevision?: number
   mimeType: string
   sha256: string
   updatedAt: string
   tags: string[]
+}
+
+export interface WorkbenchKnowledgeDocConcurrency {
+  expectedVersion?: number
+  expectedRevision?: number
 }
 
 export interface WorkbenchKnowledgePreview {
@@ -627,11 +641,11 @@ export interface WorkbenchKnowledgeActions {
   previewDocument(spaceId: string, relPath: string): Promise<{ ok: boolean; preview?: WorkbenchKnowledgePreview; error?: string }>
   downloadDocument(spaceId: string, relPath: string): Promise<{ ok: boolean; file?: WorkbenchKnowledgeDownload; error?: string }>
   uploadFile?(spaceId: string, relPath: string, file: File): Promise<{ ok: boolean; error?: string }>
-  deleteDocument?(spaceId: string, docId: string): Promise<{ ok: boolean; error?: string }>
-  moveDocument?(spaceId: string, docId: string, nextRelPath: string, targetSpaceId?: string): Promise<{ ok: boolean; error?: string }>
+  deleteDocument?(spaceId: string, docId: string, expected?: WorkbenchKnowledgeDocConcurrency): Promise<{ ok: boolean; error?: string; errorCode?: string }>
+  moveDocument?(spaceId: string, docId: string, nextRelPath: string, targetSpaceId?: string, expected?: WorkbenchKnowledgeDocConcurrency): Promise<{ ok: boolean; error?: string; errorCode?: string }>
   createFolder?(spaceId: string, path: string): Promise<{ ok: boolean; path?: string; error?: string }>
-  renameFolder?(spaceId: string, fromPrefix: string, toPrefix: string, targetSpaceId?: string): Promise<{ ok: boolean; error?: string }>
-  deleteFolder?(spaceId: string, path: string, recursive?: boolean): Promise<{ ok: boolean; error?: string }>
+  renameFolder?(spaceId: string, fromPrefix: string, toPrefix: string, targetSpaceId?: string): Promise<{ ok: boolean; error?: string; errorCode?: string }>
+  deleteFolder?(spaceId: string, path: string, recursive?: boolean): Promise<{ ok: boolean; error?: string; errorCode?: string }>
   listSpaceMembers?(spaceId: string): Promise<{ ok: boolean; members?: WorkbenchKnowledgeSpaceMember[]; error?: string }>
   listFolderPermissions?(spaceId: string): Promise<{ ok: boolean; permissions?: WorkbenchKnowledgeFolderPermission[]; error?: string }>
   setFolderSharers?(spaceId: string, pathPrefix: string, userIds: string[]): Promise<{ ok: boolean; error?: string }>
@@ -770,7 +784,7 @@ export interface DesktopBridge {
     submitEnterpriseSkill?(payload: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }): Promise<{ ok: boolean; submissions?: CompanySkillSubmissionItem[]; error?: string }>
     withdrawEnterpriseSkillSubmission?(id: string): Promise<{ ok: boolean; submissions?: CompanySkillSubmissionItem[]; error?: string }>
     enterpriseComputerNodes?(): Promise<{ ok: boolean; nodes?: ComputerNodeItem[]; error?: string }>
-    enterpriseSchedules?(): Promise<{ ok: boolean; schedules?: PersonalScheduleItem[]; ownedServiceJobs?: OwnedServiceJobItem[]; error?: string }>
+    enterpriseSchedules?(options?: { cursor?: string; limit?: number; sourceDeviceId?: string }): Promise<{ ok: boolean; schedules?: PersonalScheduleItem[]; ownedServiceJobs?: OwnedServiceJobItem[]; hasMore?: boolean; nextCursor?: string | null; totalCount?: number; sourceDevices?: PersonalScheduleSourceDeviceSummary[]; error?: string }>
     setEnterpriseNodeMode?(payload: { computerNodeMode?: boolean; allowRemoteDispatch?: boolean; emergencyStopShortcut?: string }): Promise<{ ok: boolean; computerNodeMode?: boolean; allowRemoteDispatch?: boolean; emergencyStopShortcut?: string; restartRequired?: boolean; error?: string }>
     enterpriseWorkspace?(): Promise<{ ok: boolean; workspace?: MemberWorkspaceSummaryView | null; error?: string }>
     enterprisePersonalIm?(): Promise<{ ok: boolean; im?: PersonalImStatusView; error?: string }>
@@ -779,7 +793,7 @@ export interface DesktopBridge {
     pollEnterpriseWeixinQr?(qrId: string): Promise<{ ok: boolean; result?: PersonalWeixinQrPollView; error?: string }>
     unbindEnterpriseImAccount?(accountId: string): Promise<{ ok: boolean; error?: string }>
     enterpriseRuns?(status?: string): Promise<{ ok: boolean; runs?: MemberRunItem[]; ownedServiceRuns?: MemberRunItem[]; error?: string }>
-    enterpriseRunDetail?(runId: string): Promise<{ ok: boolean; detail?: unknown; error?: string }>
+    enterpriseRunDetail?(runId: string, options?: { eventOrder?: 'asc' | 'desc'; eventCursor?: string; eventLimit?: number; channel?: string }): Promise<{ ok: boolean; detail?: unknown; error?: string }>
     createEnterpriseRun?(payload: { targetDeviceId?: string; targetCloudWorkspace?: boolean; prompt: string; dshSessionId?: string; timeoutSeconds?: number }): Promise<{ ok: boolean; run?: MemberRunItem; error?: string }>
     cancelEnterpriseRun?(runId: string, reason?: string): Promise<{ ok: boolean; result?: unknown; error?: string }>
     enterpriseApprovals?(status?: string): Promise<{ ok: boolean; approvals?: ApprovalItem[]; error?: string }>
@@ -903,8 +917,8 @@ export interface CordisClientContext {
       appendUploadChunk?(uploadId: string, chunkBase64: string, signal?: AbortSignal): Promise<{ ok: true; value: { ok: boolean } } | { ok: false; error: { message?: string; code?: string } }>
       finishUpload?(uploadId: string, signal?: AbortSignal): Promise<{ ok: true; value: { ok: boolean; id: string } } | { ok: false; error: { message?: string; code?: string } }>
       abortUpload?(uploadId: string, signal?: AbortSignal): Promise<{ ok: true; value: { ok: boolean } } | { ok: false; error: { message?: string; code?: string } }>
-      deleteDocument?(spaceId: string, docId: string, signal?: AbortSignal): Promise<{ ok: true; value: { ok: boolean } } | { ok: false; error: { message?: string; code?: string } }>
-      moveDocument?(spaceId: string, docId: string, nextRelPath: string, targetSpaceId: string | undefined, signal?: AbortSignal): Promise<{ ok: true; value: { ok: boolean } } | { ok: false; error: { message?: string; code?: string } }>
+      deleteDocument?(spaceId: string, docId: string, expected: WorkbenchKnowledgeDocConcurrency | undefined, signal?: AbortSignal): Promise<{ ok: true; value: { ok: boolean } } | { ok: false; error: { message?: string; code?: string } }>
+      moveDocument?(spaceId: string, docId: string, nextRelPath: string, targetSpaceId: string | undefined, expected: WorkbenchKnowledgeDocConcurrency | undefined, signal?: AbortSignal): Promise<{ ok: true; value: { ok: boolean } } | { ok: false; error: { message?: string; code?: string } }>
       createFolder?(spaceId: string, path: string, signal?: AbortSignal): Promise<{ ok: true; value: { path: string; created: boolean } } | { ok: false; error: { message?: string; code?: string } }>
       renameFolder?(spaceId: string, fromPrefix: string, toPrefix: string, targetSpaceId: string | undefined, signal?: AbortSignal): Promise<{ ok: true; value: { fromPrefix: string; toPrefix: string; targetSpaceId?: string; movedDocuments: number } } | { ok: false; error: { message?: string; code?: string } }>
       deleteFolder?(spaceId: string, path: string, recursive?: boolean, signal?: AbortSignal): Promise<{ ok: true; value: { path: string; deletedDocuments: number; deletedFolders: number } } | { ok: false; error: { message?: string; code?: string } }>

@@ -19,7 +19,7 @@ import {
 } from '@dsmatrix/protocol'
 import { BUILTIN_HIGH_CONFIDENCE_DLP_RULES, compileDlpEngine, type CompiledDlpEngine } from '@dsmatrix/security-policy'
 import { newId } from './crypto.ts'
-import type { Db, Param } from './db.ts'
+import { retryTransaction, type Db, type Param } from './db.ts'
 import { HttpError } from './http.ts'
 
 const MAX_PAYLOAD_BYTES = 32 * 1024
@@ -218,6 +218,14 @@ function isActionAllowedForKind(kind: ApprovalRequestKind, action: DecideApprova
   }
 }
 
+export function deriveRunStatusFromPendingKinds(
+  kinds: readonly string[],
+): 'running' | 'awaiting_approval' | 'awaiting_takeover' {
+  if (kinds.length === 0) return 'running'
+  if (kinds.includes('desktop_takeover')) return 'awaiting_takeover'
+  return 'awaiting_approval'
+}
+
 export function createApprovalStore(db: Db, tenantId: string, options: ApprovalStoreOptions = {}) {
   const events = new EventEmitter()
   events.setMaxListeners(512)
@@ -264,18 +272,26 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
     )
   }
 
-  async function restoreRunIfNoPendingApprovals(runId: string): Promise<void> {
-    const remaining = await db.get<{ n: number }>(
-      "SELECT COUNT(*) AS n FROM approval_requests WHERE tenant_id = $1 AND run_id = $2 AND status = 'pending'",
+  async function syncRunStatusFromPendingApprovals(tx: Db, runId: string): Promise<void> {
+    const locked = await tx.run(
+      `UPDATE task_runs
+       SET status = status
+       WHERE tenant_id = $1 AND id = $2 AND cancelled = 0
+         AND status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')`,
       [tenantId, runId],
     )
-    if (Number(remaining?.n ?? 0) > 0) return
-    await db.run(
-      `UPDATE task_runs
-       SET status = 'running'
-       WHERE tenant_id = $1 AND id = $2 AND cancelled = 0
-         AND status IN ('awaiting_approval', 'awaiting_takeover')`,
+    if (locked !== 1) return
+    const pendingKinds = await tx.all<{ kind: string }>(
+      "SELECT DISTINCT kind FROM approval_requests WHERE tenant_id = $1 AND run_id = $2 AND status = 'pending'",
       [tenantId, runId],
+    )
+    const nextStatus = deriveRunStatusFromPendingKinds(pendingKinds.map((r) => r.kind))
+    await tx.run(
+      `UPDATE task_runs
+       SET status = $1
+       WHERE tenant_id = $2 AND id = $3 AND cancelled = 0
+         AND status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')`,
+      [nextStatus, tenantId, runId],
     )
   }
 
@@ -399,7 +415,12 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
     userId: string,
     input: CreateApprovalRequestInput,
     now = Date.now(),
-    extra: { uploadedBy?: string } = {},
+    extra: {
+      uploadedBy?: string
+      requireActiveExecution?: boolean
+      expectedRunnerId?: string
+      expectedLeaseToken?: string
+    } = {},
   ): Promise<ApprovalRequestRecord> {
     if (!(APPROVAL_REQUEST_KINDS as readonly string[]).includes(input.kind)) {
       throw new HttpError(400, 'invalid_approval_kind', 'invalid approval request kind')
@@ -482,34 +503,65 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
       }
     }
 
+    const normalizedRunId = input.runId !== undefined && input.runId !== null && input.runId !== ''
+      ? input.runId
+      : null
     let shortCode = generateShortCode(6)
     let inserted = false
     for (let attempt = 0; attempt < 8; attempt += 1) {
       try {
-        await db.run(
-          `INSERT INTO approval_requests (
-             id, tenant_id, short_code, run_id, user_id, approver_user_id, device_id, runner_id,
-             kind, tool_name, reason, payload_json, screenshot_sha256,
-             status, decision_json, decided_by, created_at, expires_at, decided_at
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'pending', NULL, NULL, $14, $15, NULL)`,
-          [
-            id,
-            tenantId,
-            shortCode,
-            input.runId ?? null,
-            userId,
-            approverUserId,
-            input.deviceId ?? null,
-            input.runnerId ?? null,
-            input.kind,
-            toolName,
-            reason,
-            JSON.stringify(payload),
-            screenshotSha256,
-            now,
-            expiresAt,
-          ],
-        )
+        await retryTransaction(db, async (tx) => {
+          if (normalizedRunId !== null) {
+            // Lock task_runs before approval_requests to maintain consistent lock order with completeRun/decideApproval,
+            // and reject terminal, cancelled, or unleased runs atomically inside the locked transaction.
+            const allowedStatusesSql = extra.requireActiveExecution === true
+              ? "('leased', 'running', 'awaiting_approval', 'awaiting_takeover')"
+              : "('queued', 'leased', 'running', 'awaiting_approval', 'awaiting_takeover')"
+            const lockParams: Param[] = [tenantId, normalizedRunId]
+            let lockSql = `UPDATE task_runs SET status = status WHERE tenant_id = $1 AND id = $2 AND cancelled = 0 AND status IN ${allowedStatusesSql}`
+            if (extra.expectedRunnerId !== undefined) {
+              lockParams.push(extra.expectedRunnerId)
+              lockSql += ` AND runner_id = $${String(lockParams.length)}`
+            }
+            if (extra.expectedLeaseToken !== undefined) {
+              lockParams.push(extra.expectedLeaseToken)
+              lockSql += ` AND lease_token = $${String(lockParams.length)}`
+              lockParams.push(now)
+              lockSql += ` AND (lease_expires_at IS NULL OR lease_expires_at > $${String(lockParams.length)})`
+            }
+            const lockedRun = await tx.run(lockSql, lockParams)
+            if (lockedRun !== 1) {
+              throw new HttpError(409, 'run_not_active', 'cannot create approval for inactive, cancelled, or unleased run')
+            }
+          }
+          await tx.run(
+            `INSERT INTO approval_requests (
+               id, tenant_id, short_code, run_id, user_id, approver_user_id, device_id, runner_id,
+               kind, tool_name, reason, payload_json, screenshot_sha256,
+               status, decision_json, decided_by, created_at, expires_at, decided_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'pending', NULL, NULL, $14, $15, NULL)`,
+            [
+              id,
+              tenantId,
+              shortCode,
+              normalizedRunId,
+              userId,
+              approverUserId,
+              input.deviceId ?? null,
+              input.runnerId ?? null,
+              input.kind,
+              toolName,
+              reason,
+              JSON.stringify(payload),
+              screenshotSha256,
+              now,
+              expiresAt,
+            ],
+          )
+          if (normalizedRunId !== null) {
+            await syncRunStatusFromPendingApprovals(tx, normalizedRunId)
+          }
+        }, { isolation: 'read_committed' })
         inserted = true
         break
       } catch (err) {
@@ -522,16 +574,6 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
     }
     if (!inserted) {
       throw new Error('failed to allocate unique approval short code')
-    }
-
-    if (input.runId !== undefined && input.runId !== null && input.runId !== '') {
-      const nextRunStatus = input.kind === 'desktop_takeover' ? 'awaiting_takeover' : 'awaiting_approval'
-      await db.run(
-        `UPDATE task_runs
-         SET status = $1
-         WHERE tenant_id = $2 AND id = $3 AND cancelled = 0 AND status IN ('leased', 'running', 'awaiting_approval', 'awaiting_takeover')`,
-        [nextRunStatus, tenantId, input.runId],
-      )
     }
 
     const created = await getApproval(id)
@@ -556,9 +598,12 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
     adminScopeForUserId?: string
     runId?: string
     kind?: ApprovalRequestKind
+    sort?: 'expires_asc' | 'created_desc'
+    cursor?: { ts: number; id: string }
     limit?: number
   } = {}): Promise<ApprovalRequestRecord[]> {
-    const limit = Math.max(1, Math.min(200, filter.limit ?? 100))
+    const limit = Math.max(1, Math.min(201, filter.limit ?? 100))
+    const sortMode: 'expires_asc' | 'created_desc' = filter.sort ?? (filter.status === 'pending' ? 'expires_asc' : 'created_desc')
     const params: Param[] = [tenantId]
     const clauses: string[] = ['ar.tenant_id = $1']
     let joinSql = ''
@@ -609,12 +654,25 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
         clauses.push(`ar.approver_user_id = $${String(params.length)}`)
       }
     }
+    if (filter.cursor !== undefined) {
+      params.push(filter.cursor.ts, filter.cursor.id)
+      const tsIdx = String(params.length - 1)
+      const idIdx = String(params.length)
+      if (sortMode === 'expires_asc') {
+        clauses.push(`(ar.expires_at > $${tsIdx} OR (ar.expires_at = $${tsIdx} AND ar.id > $${idIdx}))`)
+      } else {
+        clauses.push(`(ar.created_at < $${tsIdx} OR (ar.created_at = $${tsIdx} AND ar.id < $${idIdx}))`)
+      }
+    }
+    const orderBy = sortMode === 'expires_asc'
+      ? 'ORDER BY ar.expires_at ASC, ar.id ASC'
+      : 'ORDER BY ar.created_at DESC, ar.id DESC'
     params.push(limit)
     const rows = await db.all<ApprovalRequestRow>(
       `SELECT ar.* FROM approval_requests ar
        ${joinSql}
        WHERE ${clauses.join(' AND ')}
-       ORDER BY ar.created_at DESC
+       ${orderBy}
        LIMIT $${String(params.length)}`,
       params,
     )
@@ -791,20 +849,6 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
     if (existing.status !== 'pending') {
       throw new HttpError(409, 'approval_already_decided', `approval is already ${existing.status}`)
     }
-    if (Number(existing.expires_at) <= now) {
-      const expired = await db.run(
-        "UPDATE approval_requests SET status = 'expired', decided_at = $1 WHERE tenant_id = $2 AND id = $3 AND status = 'pending'",
-        [now, tenantId, id],
-      )
-      if (expired === 1) {
-        if (existing.run_id !== null) await restoreRunIfNoPendingApprovals(existing.run_id)
-        const nextRow: ApprovalRequestRow = { ...existing, status: 'expired', decided_at: now }
-        notifyLocalWake(id)
-        options.onBroadcastWake?.(id)
-        options.onExpired?.(nextRow)
-      }
-      throw new HttpError(409, 'approval_expired', 'approval request has expired')
-    }
 
     let nextStatus: ApprovalRequestStatus
     switch (input.action) {
@@ -830,25 +874,72 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
       ...(typeof input.note === 'string' && input.note.trim() !== '' ? { note: input.note.trim().slice(0, 1000) } : {}),
       ...(Array.isArray(input.answers) ? { answers: input.answers } : {}),
     }
+    const decisionJson = JSON.stringify(decisionObj)
 
-    const updated = await db.run(
-      `UPDATE approval_requests
-       SET status = $1, decision_json = $2, decided_by = $3, decided_at = $4
-       WHERE tenant_id = $5 AND id = $6 AND status = 'pending' AND expires_at > $7`,
-      [nextStatus, JSON.stringify(decisionObj), actor.userId, now, tenantId, id, now],
-    )
-    if (updated !== 1) {
-      throw new HttpError(409, 'approval_already_decided', 'approval state changed concurrently')
+    const txResult = await retryTransaction(db, async (tx) => {
+      if (existing.run_id !== null) {
+        await tx.run(
+          'UPDATE task_runs SET status = status WHERE tenant_id = $1 AND id = $2',
+          [tenantId, existing.run_id],
+        )
+      }
+      const cur = await tx.get<ApprovalRequestRow>(
+        'SELECT * FROM approval_requests WHERE tenant_id = $1 AND id = $2',
+        [tenantId, id],
+      )
+      if (cur === undefined) throw new HttpError(404, 'approval_not_found')
+      if (cur.status !== 'pending') {
+        throw new HttpError(409, 'approval_already_decided', `approval is already ${cur.status}`)
+      }
+      if (Number(cur.expires_at) <= now) {
+        const expired = await tx.run(
+          "UPDATE approval_requests SET status = 'expired', decided_at = $1 WHERE tenant_id = $2 AND id = $3 AND status = 'pending'",
+          [now, tenantId, id],
+        )
+        if (expired === 1 && cur.run_id !== null) {
+          await syncRunStatusFromPendingApprovals(tx, cur.run_id)
+        }
+        return {
+          outcome: 'expired' as const,
+          row: expired === 1 ? { ...cur, status: 'expired' as const, decided_at: now } : undefined,
+        }
+      }
+      const updated = await tx.run(
+        `UPDATE approval_requests
+         SET status = $1, decision_json = $2, decided_by = $3, decided_at = $4
+         WHERE tenant_id = $5 AND id = $6 AND status = 'pending' AND expires_at > $7`,
+        [nextStatus, decisionJson, actor.userId, now, tenantId, id, now],
+      )
+      if (updated !== 1) {
+        throw new HttpError(409, 'approval_already_decided', 'approval state changed concurrently')
+      }
+      if (cur.run_id !== null) {
+        await syncRunStatusFromPendingApprovals(tx, cur.run_id)
+      }
+      return {
+        outcome: 'decided' as const,
+        row: {
+          ...cur,
+          status: nextStatus,
+          decision_json: decisionJson,
+          decided_by: actor.userId,
+          decided_at: now,
+        },
+      }
+    }, { isolation: 'read_committed' })
+
+    if (txResult.outcome === 'expired') {
+      if (txResult.row !== undefined) {
+        notifyLocalWake(id)
+        options.onBroadcastWake?.(id)
+        options.onExpired?.(txResult.row)
+      }
+      throw new HttpError(409, 'approval_expired', 'approval request has expired')
     }
 
-    if (existing.run_id !== null) {
-      await restoreRunIfNoPendingApprovals(existing.run_id)
-    }
-
-    const latestRow = await getApprovalRow(id)
     notifyLocalWake(id)
     options.onBroadcastWake?.(id)
-    if (latestRow !== undefined) options.onDecision?.(latestRow)
+    options.onDecision?.(txResult.row)
 
     const hydrated = await getApproval(id)
     if (hydrated === undefined) throw new Error('failed to load decided approval')
@@ -890,16 +981,27 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
     const current = await getApprovalRow(id)
     if (current === undefined) return undefined
     if (current.status === 'pending' && Number(current.expires_at) <= now) {
-      const expired = await db.run(
-        "UPDATE approval_requests SET status = 'expired', decided_at = $1 WHERE tenant_id = $2 AND id = $3 AND status = 'pending' AND expires_at <= $1",
-        [now, tenantId, id],
-      )
-      if (expired === 1) {
-        if (current.run_id !== null) await restoreRunIfNoPendingApprovals(current.run_id)
-        const latest = await getApprovalRow(id)
+      const expiredRow = await retryTransaction(db, async (tx) => {
+        if (current.run_id !== null) {
+          await tx.run(
+            'UPDATE task_runs SET status = status WHERE tenant_id = $1 AND id = $2',
+            [tenantId, current.run_id],
+          )
+        }
+        const expired = await tx.run(
+          "UPDATE approval_requests SET status = 'expired', decided_at = $1 WHERE tenant_id = $2 AND id = $3 AND status = 'pending' AND expires_at <= $1",
+          [now, tenantId, id],
+        )
+        if (expired !== 1) return undefined
+        if (current.run_id !== null) {
+          await syncRunStatusFromPendingApprovals(tx, current.run_id)
+        }
+        return { ...current, status: 'expired' as const, decided_at: now }
+      }, { isolation: 'read_committed' })
+      if (expiredRow !== undefined) {
         notifyLocalWake(id)
         options.onBroadcastWake?.(id)
-        if (latest !== undefined) options.onExpired?.(latest)
+        options.onExpired?.(expiredRow)
       }
     }
     return getApproval(id)
@@ -912,13 +1014,24 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
     )
     const expiredRows: ApprovalRequestRow[] = []
     for (const row of overdue) {
-      const updated = await db.run(
-        "UPDATE approval_requests SET status = 'expired', decided_at = $1 WHERE tenant_id = $2 AND id = $3 AND status = 'pending' AND expires_at <= $1",
-        [now, tenantId, row.id],
-      )
-      if (updated === 1) {
-        if (row.run_id !== null) await restoreRunIfNoPendingApprovals(row.run_id)
-        const nextRow: ApprovalRequestRow = { ...row, status: 'expired', decided_at: now }
+      const nextRow = await retryTransaction(db, async (tx) => {
+        if (row.run_id !== null) {
+          await tx.run(
+            'UPDATE task_runs SET status = status WHERE tenant_id = $1 AND id = $2',
+            [tenantId, row.run_id],
+          )
+        }
+        const updated = await tx.run(
+          "UPDATE approval_requests SET status = 'expired', decided_at = $1 WHERE tenant_id = $2 AND id = $3 AND status = 'pending' AND expires_at <= $1",
+          [now, tenantId, row.id],
+        )
+        if (updated !== 1) return undefined
+        if (row.run_id !== null) {
+          await syncRunStatusFromPendingApprovals(tx, row.run_id)
+        }
+        return { ...row, status: 'expired' as const, decided_at: now }
+      }, { isolation: 'read_committed' })
+      if (nextRow !== undefined) {
         expiredRows.push(nextRow)
         notifyLocalWake(row.id)
         options.onBroadcastWake?.(row.id)
@@ -928,26 +1041,45 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
     return expiredRows
   }
 
-  async function cancelPendingApprovalsForRun(runId: string, reason = 'run_ended', now = Date.now()): Promise<ApprovalRequestRow[]> {
-    const pending = await db.all<ApprovalRequestRow>(
+  async function cancelPendingApprovalsForRunInTx(
+    tx: Db,
+    runId: string,
+    reason = 'run_ended',
+    now = Date.now(),
+  ): Promise<ApprovalRequestRow[]> {
+    const pending = await tx.all<ApprovalRequestRow>(
       "SELECT * FROM approval_requests WHERE tenant_id = $1 AND run_id = $2 AND status = 'pending'",
       [tenantId, runId],
     )
     const cancelled: ApprovalRequestRow[] = []
     const decisionJson = JSON.stringify({ action: 'cancel', note: reason })
     for (const row of pending) {
-      const updated = await db.run(
+      const updated = await tx.run(
         "UPDATE approval_requests SET status = 'cancelled', decision_json = $1, decided_at = $2 WHERE tenant_id = $3 AND id = $4 AND status = 'pending'",
         [decisionJson, now, tenantId, row.id],
       )
       if (updated === 1) {
-        const nextRow: ApprovalRequestRow = { ...row, status: 'cancelled', decision_json: decisionJson, decided_at: now }
-        cancelled.push(nextRow)
-        notifyLocalWake(row.id)
-        options.onBroadcastWake?.(row.id)
-        options.onDecision?.(nextRow)
+        cancelled.push({ ...row, status: 'cancelled', decision_json: decisionJson, decided_at: now })
       }
     }
+    return cancelled
+  }
+
+  function emitCancelledApprovals(rows: readonly ApprovalRequestRow[]): void {
+    for (const row of rows) {
+      notifyLocalWake(row.id)
+      options.onBroadcastWake?.(row.id)
+      options.onDecision?.(row)
+    }
+  }
+
+  async function cancelPendingApprovalsForRun(runId: string, reason = 'run_ended', now = Date.now()): Promise<ApprovalRequestRow[]> {
+    const cancelled = await retryTransaction(
+      db,
+      (tx) => cancelPendingApprovalsForRunInTx(tx, runId, reason, now),
+      { isolation: 'read_committed' },
+    )
+    emitCancelledApprovals(cancelled)
     return cancelled
   }
 
@@ -1006,6 +1138,8 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
     decideApproval,
     waitForDecision,
     expirePendingApprovals,
+    cancelPendingApprovalsForRunInTx,
+    emitCancelledApprovals,
     cancelPendingApprovalsForRun,
     reassignApprovalsForOffboard,
     findActiveTakeoverForDevice,

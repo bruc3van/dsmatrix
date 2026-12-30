@@ -119,7 +119,12 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [uploading, setUploading] = useState(false)
   const [uploadProgress, setUploadProgress] = useState('')
-  const [pendingDeleteKey, setPendingDeleteKey] = useState<string | null>(null)
+  const [pendingDelete, setPendingDelete] = useState<{
+    rowKey: string
+    docId: string
+    expectedVersion?: number
+    expectedRevision?: number
+  } | null>(null)
   const [fallbackEntry, setFallbackEntry] = useState<KnowledgeEntryItem | null>(null)
   const [dropTargetPrefix, setDropTargetPrefix] = useState<string | null>(null)
   const [panelDragActive, setPanelDragActive] = useState(false)
@@ -840,12 +845,24 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
   const handleDeleteDocument = async (entry: KnowledgeEntryItem) => {
     const remote = ctx.remote.knowledge
     if (remote === undefined || activeSpace === undefined || entry.id === undefined) return
+    const frozen = pendingDelete !== null && pendingDelete.docId === entry.id ? pendingDelete : undefined
+    const expectedVersion = frozen?.expectedVersion ?? entry.version
+    const expectedRevision = frozen?.expectedRevision ?? entry.docRevision
+    const expected = expectedVersion !== undefined || expectedRevision !== undefined
+      ? {
+          ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+          ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+        }
+      : undefined
     setErrorMsg(null)
-    setPendingDeleteKey(null)
+    setPendingDelete(null)
     try {
-      const res = await remote.deleteDocument(activeSpace.id, entry.id)
+      const res = await remote.deleteDocument(activeSpace.id, entry.id, expected)
       if (!res.ok) {
         setErrorMsg(remoteErrorMessage(res.error, t('browse.deleteFail'), t))
+        if (res.error.code === 'kb_version_conflict' || res.error.message?.trim() === 'kb_version_conflict') {
+          await remote.syncNow()
+        }
         return
       }
       const synced = await remote.syncNow()
@@ -907,7 +924,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
     setSearch('')
     setSearchResults([])
     setFallbackEntry(null)
-    setPendingDeleteKey(null)
+    setPendingDelete(null)
     setShowReviews(false)
     setCreatingFolder(false)
     setPreviewingSubId(null)
@@ -1094,7 +1111,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
       const isMixed = checkState === 'indeterminate'
       const canUploadDir = entry.kind === 'directory' && activeSpaceSynced && canUploadToKnowledgePrefix(space, entry.relPath, activeKnownFilePaths)
       const canDelete = entry.kind === 'file' && entry.id !== undefined && canMaintainKnowledgePath(space, entry.relPath, activeKnownFilePaths)
-      const confirmingDelete = pendingDeleteKey === rowKey
+      const confirmingDelete = pendingDelete?.rowKey === rowKey
 
       if (entry.kind === 'directory') {
         const canManageSharers = space.isManager === true && typeof ctx.remote.knowledge?.setFolderSharers === 'function'
@@ -1244,7 +1261,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
                 className="dsh_kb_confirmBtn"
                 onClick={(e) => {
                   e.stopPropagation()
-                  setPendingDeleteKey(null)
+                  setPendingDelete(null)
                 }}
               >
                 {t('attach.cancel')}
@@ -1285,7 +1302,14 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
                       aria-label={`${t('browse.delete')}: ${entry.name}`}
                       onClick={(e) => {
                         e.stopPropagation()
-                        setPendingDeleteKey(rowKey)
+                        if (entry.id !== undefined) {
+                          setPendingDelete({
+                            rowKey,
+                            docId: entry.id,
+                            ...(entry.version !== undefined ? { expectedVersion: entry.version } : {}),
+                            ...(entry.docRevision !== undefined ? { expectedRevision: entry.docRevision } : {}),
+                          })
+                        }
                       }}
                     >
                       <TrashIcon size={13} />
@@ -1502,7 +1526,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
             const isUnsynced = entry.synced === false
             const canDelete = !isUnsynced && entry.id !== undefined && canMaintainKnowledgePath(activeSpace, entry.relPath, activeKnownFilePaths)
             const canPin = activeSessionId !== undefined && !isUnsynced
-            const confirmingDelete = pendingDeleteKey === rowKey
+            const confirmingDelete = pendingDelete?.rowKey === rowKey
             return (
               <div
                 key={rowKey}
@@ -1545,7 +1569,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
                       className="dsh_kb_confirmBtn"
                       onClick={(e) => {
                         e.stopPropagation()
-                        setPendingDeleteKey(null)
+                        setPendingDelete(null)
                       }}
                     >
                       {t('attach.cancel')}
@@ -1586,7 +1610,14 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
                               aria-label={`${t('browse.delete')}: ${entry.name}`}
                               onClick={(e) => {
                                 e.stopPropagation()
-                                setPendingDeleteKey(rowKey)
+                                if (entry.id !== undefined) {
+                                  setPendingDelete({
+                                    rowKey,
+                                    docId: entry.id,
+                                    ...(entry.version !== undefined ? { expectedVersion: entry.version } : {}),
+                                    ...(entry.docRevision !== undefined ? { expectedRevision: entry.docRevision } : {}),
+                                  })
+                                }
                               }}
                             >
                               <TrashIcon size={13} />

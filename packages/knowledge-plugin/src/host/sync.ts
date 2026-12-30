@@ -33,7 +33,7 @@ import {
   type KnowledgeSubmissionView,
   type UpdateKnowledgeSpaceInput,
 } from '../shared/types.ts'
-import type { KnowledgeAttachmentsStore } from './attachments.ts'
+import type { KnowledgeAttachmentsStore, SyncedSpaceAttachmentsAuthority } from './attachments.ts'
 
 export const DESIRED_SPACES_FILENAME = '.desired-spaces.json'
 export const LEDGER_FILENAME = '.ledger.json'
@@ -333,6 +333,7 @@ interface LedgerFileEntry {
   id: string
   relPath: string
   version: number
+  docRevision?: number
   sha256: string
   sizeBytes: number
   mtimeMs: number
@@ -364,6 +365,7 @@ interface ManifestDocumentEntry {
   sha256: string
   sizeBytes: number
   version: number
+  docRevision?: number
   tags: string[]
   updatedAt: string
 }
@@ -402,6 +404,7 @@ export interface KnowledgeServerSearchHit {
   sha256: string
   sizeBytes: number
   version: number
+  docRevision?: number
   mimeType: string
   synced: boolean
   updatedAt: string
@@ -1073,12 +1076,14 @@ export class KnowledgeSyncEngine {
     })
   }
 
-  private readDesiredCatalogFromDisk(): { hash: string; spaces: DesiredSpaceSummary[]; creationPolicy?: KnowledgeCreationPolicy } {
+  private readDesiredCatalogFromDisk(): { hash: string; spaces: DesiredSpaceSummary[]; creationPolicy?: KnowledgeCreationPolicy; parseError?: string } {
     let raw: string
     try {
       raw = readFileSync(this.desiredFile, 'utf8')
-    } catch {
-      return { hash: 'missing', spaces: [] }
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code
+      if (code === 'ENOENT') return { hash: 'missing', spaces: [] }
+      return { hash: 'error', spaces: [], parseError: error instanceof Error ? error.message : String(error) }
     }
     const hash = createHash('sha256').update(raw, 'utf8').digest('hex')
     try {
@@ -1087,18 +1092,18 @@ export class KnowledgeSyncEngine {
       const creationPolicy = !Array.isArray(parsed) && parsed !== null && typeof parsed === 'object'
         ? parsed.creationPolicy
         : undefined
-      if (!Array.isArray(list)) return { hash, spaces: [], ...(creationPolicy !== undefined ? { creationPolicy } : {}) }
+      if (!Array.isArray(list)) return { hash, spaces: [], parseError: 'invalid desired-spaces structure', ...(creationPolicy !== undefined ? { creationPolicy } : {}) }
       return {
         hash,
         spaces: list,
         ...(creationPolicy !== undefined ? { creationPolicy } : {}),
       }
-    } catch {
-      return { hash, spaces: [] }
+    } catch (error) {
+      return { hash, spaces: [], parseError: error instanceof Error ? error.message : String(error) }
     }
   }
 
-  private readDesiredCatalog(): { spaces: DesiredSpaceSummary[]; creationPolicy?: KnowledgeCreationPolicy } {
+  private readDesiredCatalog(): { spaces: DesiredSpaceSummary[]; creationPolicy?: KnowledgeCreationPolicy; parseError?: string } {
     const disk = this.readDesiredCatalogFromDisk()
     if (this.serverCatalogOverlay !== undefined) {
       if (this.serverCatalogOverlay.baseDesiredHash === disk.hash) {
@@ -1112,6 +1117,7 @@ export class KnowledgeSyncEngine {
     return {
       spaces: this.applySubscriptionOverrides(disk.spaces),
       ...(disk.creationPolicy !== undefined ? { creationPolicy: disk.creationPolicy } : {}),
+      ...(disk.parseError !== undefined ? { parseError: disk.parseError } : {}),
     }
   }
 
@@ -1441,8 +1447,8 @@ export class KnowledgeSyncEngine {
     return next
   }
 
-  private refreshSpacesFromDesired(): DesiredSpaceSummary[] {
-    const { spaces: desired, creationPolicy } = this.readDesiredCatalog()
+  private refreshSpacesFromDesiredCatalog(): { spaces: DesiredSpaceSummary[]; parseError?: string } {
+    const { spaces: desired, creationPolicy, parseError } = this.readDesiredCatalog()
     const ledger = this.readLedgerSync()
     const prevById = new Map(this.snapshot.spaces.map(s => [s.id, s]))
     const nextSpaces: KnowledgeSpaceState[] = desired.map((space) => {
@@ -1481,7 +1487,11 @@ export class KnowledgeSyncEngine {
     }
     this.snapshot = nextSnapshot
     this.emit()
-    return desired
+    return { spaces: desired, ...(parseError !== undefined ? { parseError } : {}) }
+  }
+
+  private refreshSpacesFromDesired(): DesiredSpaceSummary[] {
+    return this.refreshSpacesFromDesiredCatalog().spaces
   }
 
   private objectPath(sha256: string): string {
@@ -2279,8 +2289,9 @@ export class KnowledgeSyncEngine {
     const reprotectShas = new Set<string>()
 
     try {
+      const diskCatalog = this.readDesiredCatalogFromDisk()
       const overlayStaleVsDisk = this.serverCatalogOverlay !== undefined
-        && this.readDesiredCatalogFromDisk().hash !== this.serverCatalogOverlay.baseDesiredHash
+        && diskCatalog.hash !== this.serverCatalogOverlay.baseDesiredHash
       const shouldRefreshCatalog = this.config.onDemandOnly !== true
         && !skipCatalogRefresh
         && (forceManifest || overlayStaleVsDisk)
@@ -2296,7 +2307,14 @@ export class KnowledgeSyncEngine {
           invalidCatalogError = catalogRefresh.error ?? 'invalid knowledge spaces payload'
         }
       }
-      const desired = this.refreshSpacesFromDesired()
+      if (invalidCatalogError === undefined && this.serverCatalogOverlay === undefined && diskCatalog.parseError !== undefined) {
+        invalidCatalogError = diskCatalog.parseError
+      }
+      const refreshed = this.refreshSpacesFromDesiredCatalog()
+      const desired = refreshed.spaces
+      if (invalidCatalogError === undefined && refreshed.parseError !== undefined) {
+        invalidCatalogError = refreshed.parseError
+      }
       if (invalidCatalogError !== undefined) {
         this.snapshot = { ...this.snapshot, catalogError: invalidCatalogError }
         if (desired.length === 0) {
@@ -2353,6 +2371,31 @@ export class KnowledgeSyncEngine {
       const accountedSpaces = new Map<string, LedgerSpaceEntry>()
       for (const [spaceId, entry] of Object.entries(ledger.spaces)) {
         accountedSpaces.set(spaceId, entry)
+      }
+      const syncedSpaces = new Map<string, SyncedSpaceAttachmentsAuthority>()
+      const recordSyncedSpaceAuthority = (
+        spaceId: string,
+        slug: string,
+        filePaths: Iterable<string>,
+        folders: Iterable<string>,
+      ): void => {
+        const files = new Set<string>()
+        const dirs = new Set<string>()
+        const addDirAndAncestors = (rawDir: string) => {
+          const clean = normalizePosixPath(rawDir).replace(/^\/+|\/+$/g, '').toLowerCase()
+          if (clean === '') return
+          const parts = clean.split('/')
+          for (let i = 1; i <= parts.length; i += 1) dirs.add(parts.slice(0, i).join('/'))
+        }
+        for (const rawFile of filePaths) {
+          const clean = normalizePosixPath(rawFile).replace(/^\/+|\/+$/g, '').toLowerCase()
+          if (clean === '') continue
+          files.add(clean)
+          const slash = clean.lastIndexOf('/')
+          if (slash > 0) addDirAndAncestors(clean.slice(0, slash))
+        }
+        for (const folder of folders) addDirAndAncestors(folder)
+        syncedSpaces.set(spaceId, { slug, files, dirs })
       }
       for (const space of desired) {
         if (abort.signal.aborted || this.disposed) break
@@ -2411,6 +2454,7 @@ export class KnowledgeSyncEngine {
 
           if (canSkipWalk) {
             accountedSpaces.set(space.id, led)
+            recordSyncedSpaceAuthority(space.id, space.slug, Object.keys(led.files), led.folders ?? [])
             const files = Object.values(led.files)
             const spaceBytes = files.reduce((s, f) => s + f.sizeBytes, 0)
             this.updateSpaceState(space.id, {
@@ -2515,6 +2559,7 @@ export class KnowledgeSyncEngine {
               }
             }
             accountedSpaces.set(space.id, led)
+            recordSyncedSpaceAuthority(space.id, space.slug, Object.keys(led.files), ledFolders)
             const prevState = this.snapshot.spaces.find(s => s.id === space.id)
             const nextStatus: KnowledgeSpaceState['status'] = mergedFailed.length > 0 ? 'error' : (mergedLocked.length > 0 ? 'locked' : 'synced')
             const nextLocked = mergedLocked.length > 0 ? mergedLocked.slice(0, MAX_REPORTED_LOCKED_FILES) : undefined
@@ -2606,6 +2651,7 @@ export class KnowledgeSyncEngine {
               sha256: prev.sha256,
               sizeBytes: prev.sizeBytes,
               version: prev.version,
+              ...(prev.docRevision !== undefined ? { docRevision: prev.docRevision } : {}),
               tags: [],
               updatedAt: new Date(prev.mtimeMs).toISOString(),
             })
@@ -2771,6 +2817,7 @@ export class KnowledgeSyncEngine {
                     id: doc.id,
                     relPath: doc.relPath,
                     version: doc.version,
+                    ...(doc.docRevision !== undefined ? { docRevision: doc.docRevision } : {}),
                     sha256: doc.sha256,
                     sizeBytes: doc.sizeBytes,
                     mtimeMs: info.mtimeMs,
@@ -2789,6 +2836,7 @@ export class KnowledgeSyncEngine {
               id: doc.id,
               relPath: doc.relPath,
               version: doc.version,
+              ...(doc.docRevision !== undefined ? { docRevision: doc.docRevision } : {}),
               sha256: doc.sha256,
               sizeBytes: doc.sizeBytes,
               mtimeMs: info.mtimeMs,
@@ -2862,6 +2910,7 @@ export class KnowledgeSyncEngine {
           // Leave cleanGen unset after writes so the next sync performs one verification pass once watcher events settle.
           this.spaceCleanGen.delete(space.id)
         }
+        recordSyncedSpaceAuthority(space.id, space.slug, targetDocs.map(d => d.relPath), manifestFolders)
         this.updateSpaceState(space.id, {
           status: nextStatus,
           manifestRevision,
@@ -2915,7 +2964,7 @@ export class KnowledgeSyncEngine {
             await makeReadOnly(this.objectPath(sha))
           }
         }
-        await this.attachments.pruneRemovedSpaces(activeIds)
+        await this.attachments.pruneRemovedSpaces(activeIds, { syncedSpaces })
       }
     } finally {
       this.syncRunning = false
@@ -2972,6 +3021,7 @@ export class KnowledgeSyncEngine {
           name: rest,
           sizeBytes: file.sizeBytes,
           version: file.version,
+          ...(file.docRevision !== undefined ? { docRevision: file.docRevision } : {}),
           mimeType: file.mimeType,
           sha256: file.sha256,
           mtimeMs: file.mtimeMs,
@@ -3048,6 +3098,7 @@ export class KnowledgeSyncEngine {
           name: file.relPath.split('/').at(-1) ?? file.relPath,
           sizeBytes: file.sizeBytes,
           version: file.version,
+          ...(file.docRevision !== undefined ? { docRevision: file.docRevision } : {}),
           mimeType: file.mimeType,
           sha256: file.sha256,
           mtimeMs: file.mtimeMs,
@@ -3107,6 +3158,7 @@ export class KnowledgeSyncEngine {
     for (const item of localHits) {
       byKey.set(`${item.spaceId}\0${item.relPath.toLowerCase()}`, item)
     }
+    const ledger = this.readLedgerSync()
     const mergedSynced: KnowledgeEntryItem[] = [...localHits]
     const mergedUnsynced: KnowledgeEntryItem[] = []
     for (const hit of serverHits) {
@@ -3115,6 +3167,9 @@ export class KnowledgeSyncEngine {
       if (existing !== undefined) {
         if (hit.snippet !== '' && existing.snippet === undefined) {
           existing.snippet = hit.snippet
+        }
+        if (existing.docRevision === undefined && typeof hit.docRevision === 'number') {
+          existing.docRevision = hit.docRevision
         }
         continue
       }
@@ -3129,6 +3184,13 @@ export class KnowledgeSyncEngine {
       const absCandidate = join(this.knowledgeDir, hit.spaceSlug, safeRelPath)
       if (!isInsideDir(this.knowledgeDir, absCandidate)) continue
       const isSynced = this.isDocumentSyncedLocally(hit.spaceId, safeRelPath)
+      const ledgerSpace = ledger.spaces[hit.spaceId]
+      const ledgerFile = ledgerSpace !== undefined
+        ? Object.values(ledgerSpace.files).find((f) => f.id === hit.documentId || f.relPath.toLowerCase() === safeRelPath.toLowerCase())
+        : undefined
+      const resolvedDocRevision = typeof hit.docRevision === 'number'
+        ? hit.docRevision
+        : ledgerFile?.docRevision
       const entry: KnowledgeEntryItem = {
         kind: 'file',
         id: hit.documentId,
@@ -3139,6 +3201,7 @@ export class KnowledgeSyncEngine {
         name: safeRelPath.split('/').at(-1) ?? safeRelPath,
         sizeBytes: hit.sizeBytes,
         version: hit.version,
+        ...(resolvedDocRevision !== undefined ? { docRevision: resolvedDocRevision } : {}),
         mimeType: hit.mimeType,
         sha256: hit.sha256,
         ...(hit.snippet !== '' ? { snippet: hit.snippet } : {}),
@@ -3577,6 +3640,7 @@ export class KnowledgeSyncEngine {
           title: doc.title || (doc.relPath.split('/').at(-1) ?? doc.relPath),
           sizeBytes: doc.sizeBytes,
           version: doc.version,
+          ...(doc.docRevision !== undefined ? { docRevision: doc.docRevision } : {}),
           mimeType: doc.mimeType,
           sha256: doc.sha256,
           updatedAt: doc.updatedAt,
@@ -3601,6 +3665,7 @@ export class KnowledgeSyncEngine {
             title: file.relPath.split('/').at(-1) ?? file.relPath,
             sizeBytes: file.sizeBytes,
             version: file.version,
+            ...(file.docRevision !== undefined ? { docRevision: file.docRevision } : {}),
             mimeType: file.mimeType,
             sha256: file.sha256,
             updatedAt: Number.isFinite(file.mtimeMs) ? new Date(file.mtimeMs).toISOString() : new Date(0).toISOString(),
@@ -3872,14 +3937,22 @@ export class KnowledgeSyncEngine {
     }
   }
 
-  async deleteDocument(spaceId: string, docId: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
+  async deleteDocument(
+    spaceId: string,
+    docId: string,
+    expected?: { expectedVersion?: number; expectedRevision?: number },
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean }> {
+    const headers: Record<string, string> = {}
+    if (expected?.expectedVersion !== undefined) headers['x-kb-expected-version'] = String(expected.expectedVersion)
+    if (expected?.expectedRevision !== undefined) headers['x-kb-expected-revision'] = String(expected.expectedRevision)
     const res = await this.fetchWithAuth(
       `/v1/knowledge/spaces/${encodeURIComponent(spaceId)}/documents/${encodeURIComponent(docId)}`,
-      { method: 'DELETE' },
+      { method: 'DELETE', ...(Object.keys(headers).length > 0 ? { headers } : {}) },
       signal,
     )
+    if (!res.ok) throw new Error(await extractErrorMessage(res, 'delete failed'))
     await this.cancelBody(res)
-    if (!res.ok) throw new Error(`delete failed (${res.status})`)
     await this.removeOnDemandSpaceCache(spaceId)
     void this.syncNow({ forceManifest: true })
     return { ok: true }
@@ -4179,6 +4252,7 @@ export class KnowledgeSyncEngine {
     docId: string,
     nextRelPath: string,
     targetSpaceId?: string,
+    expected?: { expectedVersion?: number; expectedRevision?: number },
     signal?: AbortSignal,
   ): Promise<{ ok: boolean }> {
     this.assertAccessibleSpaceId(spaceId)
@@ -4193,7 +4267,12 @@ export class KnowledgeSyncEngine {
       {
         method: 'PATCH',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ relPath: cleanRelPath, ...(cleanTarget !== undefined ? { targetSpaceId: cleanTarget } : {}) }),
+        body: JSON.stringify({
+          relPath: cleanRelPath,
+          ...(cleanTarget !== undefined ? { targetSpaceId: cleanTarget } : {}),
+          ...(expected?.expectedVersion !== undefined ? { expectedVersion: expected.expectedVersion } : {}),
+          ...(expected?.expectedRevision !== undefined ? { expectedRevision: expected.expectedRevision } : {}),
+        }),
       },
       signal,
     )

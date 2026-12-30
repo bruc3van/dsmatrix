@@ -212,6 +212,7 @@ export interface KbDocumentRow {
   sha256: string
   size_bytes: number
   current_version: number
+  doc_revision: number
   tags: string
   summary: string | null
   created_by: string | null
@@ -2908,7 +2909,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       const nextRev = await nextSpaceRevision(tx, spaceId)
       for (const doc of matchedDocs) {
         await tx.run(
-          'UPDATE kb_documents SET deleted_at = $1, deleted_flag_key = $2, updated_at = $1, change_revision = $3 WHERE tenant_id = $4 AND id = $5',
+          'UPDATE kb_documents SET deleted_at = $1, deleted_flag_key = $2, updated_at = $1, change_revision = $3, doc_revision = doc_revision + 1 WHERE tenant_id = $4 AND id = $5',
           [now, doc.id, nextRev, tenantId, doc.id],
         )
         await deleteKbDocumentSearch(tx, tenantId, doc.id)
@@ -3043,7 +3044,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         const nextLower = nextPath.toLowerCase()
         await assertNoPathCollision(tx, destSpaceId, nextLower, crossSpace ? undefined : sourceDocIdSet)
         await tx.run(
-          'UPDATE kb_documents SET space_id = $1, rel_path = $2, rel_path_lower = $3, updated_at = $4, change_revision = $5 WHERE tenant_id = $6 AND id = $7',
+          'UPDATE kb_documents SET space_id = $1, rel_path = $2, rel_path_lower = $3, updated_at = $4, change_revision = $5, doc_revision = doc_revision + 1 WHERE tenant_id = $6 AND id = $7',
           [destSpaceId, nextPath, nextLower, now, destNextRev, tenantId, doc.id],
         )
         const prevSearch = await tx.get<{ body_text: string; indexed_sha256: string }>(
@@ -3365,6 +3366,23 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     return { document, versions }
   }
 
+  function assertDocumentConcurrency(
+    existing: KbDocumentRow,
+    expected: { expectedSpaceId?: string; expectedRevision?: number; expectedVersion?: number },
+  ): void {
+    if (expected.expectedSpaceId !== undefined && existing.space_id !== expected.expectedSpaceId) {
+      throw new HttpError(409, 'kb_version_conflict', 'document moved or space mismatch')
+    }
+    const currentVersion = Number(existing.current_version)
+    const currentRevision = Number(existing.doc_revision ?? existing.current_version)
+    if (expected.expectedRevision !== undefined && currentRevision !== expected.expectedRevision) {
+      throw new HttpError(409, 'kb_version_conflict', 'document revision conflict', { currentVersion, currentRevision })
+    }
+    if (expected.expectedVersion !== undefined && currentVersion !== expected.expectedVersion) {
+      throw new HttpError(409, 'kb_version_conflict', 'document version conflict', { currentVersion, currentRevision })
+    }
+  }
+
   async function upsertDocumentInTx(
     tx: Db,
     input: {
@@ -3379,6 +3397,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       summary?: string | null
       changeNote?: string | null
       expectedVersion?: number
+      expectedRevision?: number
       bodyText?: string
       changeRevision?: number
       actorId: string
@@ -3395,9 +3414,10 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     )
     const nextRev = input.changeRevision ?? await nextSpaceRevision(tx, input.spaceId)
     if (existing !== undefined) {
-      if (input.expectedVersion !== undefined && Number(existing.current_version) !== input.expectedVersion) {
-        throw new HttpError(409, 'kb_version_conflict', 'document version conflict', { currentVersion: Number(existing.current_version) })
-      }
+      assertDocumentConcurrency(existing, {
+        ...(input.expectedRevision !== undefined ? { expectedRevision: input.expectedRevision } : {}),
+        ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
+      })
       if (space.quota_bytes !== null && space.quota_bytes !== undefined) {
         const usage = await tx.get<{ total: number }>(
           'SELECT COALESCE(SUM(size_bytes), 0) AS total FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
@@ -3413,7 +3433,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       const summary = input.summary !== undefined ? input.summary : existing.summary
       await tx.run(
         `UPDATE kb_documents
-         SET rel_path = $1, title = $2, mime_type = $3, sha256 = $4, size_bytes = $5, current_version = $6, tags = $7, summary = $8, updated_by = $9, updated_at = $10, change_revision = $11
+         SET rel_path = $1, title = $2, mime_type = $3, sha256 = $4, size_bytes = $5, current_version = $6, doc_revision = doc_revision + 1, tags = $7, summary = $8, updated_by = $9, updated_at = $10, change_revision = $11
          WHERE tenant_id = $12 AND id = $13`,
         [input.relPath, input.title, input.mimeType, input.digest, input.sizeBytes, nextVersion, tagsJson, summary, input.actorId, input.now, nextRev, tenantId, existing.id],
       )
@@ -3440,8 +3460,9 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       if (doc === undefined) throw new Error('failed to load updated document')
       return { document: doc, created: false }
     }
-    if (input.expectedVersion !== undefined && input.expectedVersion !== 0) {
-      throw new HttpError(409, 'kb_version_conflict', 'document does not exist at expectedVersion', { currentVersion: 0 })
+    if ((input.expectedVersion !== undefined && input.expectedVersion !== 0)
+      || (input.expectedRevision !== undefined && input.expectedRevision !== 0)) {
+      throw new HttpError(409, 'kb_version_conflict', 'document does not exist at expected version or revision', { currentVersion: 0, currentRevision: 0 })
     }
     const countRow = await tx.get<{ n: number }>(
       'SELECT COUNT(*) AS n FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
@@ -3463,8 +3484,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     const id = newId('kbd')
     const tagsJson = JSON.stringify(input.tags ?? [])
     await tx.run(
-      `INSERT INTO kb_documents (id, tenant_id, space_id, rel_path, rel_path_lower, title, mime_type, sha256, size_bytes, current_version, tags, summary, created_by, updated_by, created_at, updated_at, deleted_at, deleted_flag_key, change_revision)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, $10, $11, $12, $12, $13, $13, NULL, 'active', $14)`,
+      `INSERT INTO kb_documents (id, tenant_id, space_id, rel_path, rel_path_lower, title, mime_type, sha256, size_bytes, current_version, doc_revision, tags, summary, created_by, updated_by, created_at, updated_at, deleted_at, deleted_flag_key, change_revision)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, 1, $10, $11, $12, $12, $13, $13, NULL, 'active', $14)`,
       [id, tenantId, input.spaceId, input.relPath, input.relPathLower, input.title, input.mimeType, input.digest, input.sizeBytes, tagsJson, input.summary ?? null, input.actorId, input.now, nextRev],
     )
     await tx.run(
@@ -3499,6 +3520,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     changeNote?: string | null
     mimeHint?: string
     expectedVersion?: number
+    expectedRevision?: number
     digest?: string
     sizeBytes?: number
     staged?: StagedBlob
@@ -3536,6 +3558,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         ...(summary !== undefined ? { summary } : {}),
         changeNote,
         ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
+        ...(input.expectedRevision !== undefined ? { expectedRevision: input.expectedRevision } : {}),
         bodyText,
         actorId: input.actorId,
         now,
@@ -3557,12 +3580,14 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
   async function updateDocument(input: {
     docId: string
     spaceId?: string
+    expectedSpaceId?: string
     targetSpaceId?: string
     relPath?: unknown
     title?: unknown
     tags?: unknown
     summary?: unknown
     expectedVersion?: number
+    expectedRevision?: number
     actorId: string
   }): Promise<{ document: KbDocumentRow; moved: boolean }> {
     const now = Date.now()
@@ -3572,6 +3597,9 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       if (target === undefined) throw new HttpError(404, 'kb_document_not_found', 'document not found')
       if (input.spaceId !== undefined && target.space_id !== input.spaceId) {
         throw new HttpError(404, 'kb_document_not_found', 'document does not belong to specified space')
+      }
+      if (input.expectedSpaceId !== undefined && target.space_id !== input.expectedSpaceId) {
+        throw new HttpError(409, 'kb_version_conflict', 'document moved or space mismatch')
       }
       const sourceSpaceId = target.space_id
       const destSpaceId = typeof input.targetSpaceId === 'string' && input.targetSpaceId.trim() !== ''
@@ -3585,10 +3613,18 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       await assertSpaceActiveForWrite(tx, sourceSpaceId)
       const destSpace = crossSpace ? await assertSpaceActiveForWrite(tx, destSpaceId) : undefined
       const existing = await tx.get<KbDocumentRow>('SELECT * FROM kb_documents WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL', [tenantId, input.docId])
-      if (existing === undefined || existing.space_id !== sourceSpaceId) throw new HttpError(404, 'kb_document_not_found', 'document not found')
-      if (input.expectedVersion !== undefined && Number(existing.current_version) !== input.expectedVersion) {
-        throw new HttpError(409, 'kb_version_conflict', 'document version conflict', { currentVersion: Number(existing.current_version) })
+      if (existing === undefined) throw new HttpError(404, 'kb_document_not_found', 'document not found')
+      if (existing.space_id !== sourceSpaceId) {
+        if (input.expectedSpaceId !== undefined || input.expectedRevision !== undefined) {
+          throw new HttpError(409, 'kb_version_conflict', 'document moved or space mismatch')
+        }
+        throw new HttpError(404, 'kb_document_not_found', 'document not found')
       }
+      assertDocumentConcurrency(existing, {
+        ...(input.expectedSpaceId !== undefined ? { expectedSpaceId: input.expectedSpaceId } : {}),
+        ...(input.expectedRevision !== undefined ? { expectedRevision: input.expectedRevision } : {}),
+        ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
+      })
       const nextPath = input.relPath === undefined ? { relPath: existing.rel_path, relPathLower: existing.rel_path_lower } : normalizeRelPath(input.relPath)
       const pathMoved = nextPath.relPathLower !== existing.rel_path_lower
       const moved = crossSpace || pathMoved
@@ -3632,7 +3668,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       if (destNextRev !== undefined) {
         await tx.run(
           `UPDATE kb_documents
-           SET space_id = $1, rel_path = $2, rel_path_lower = $3, title = $4, mime_type = $5, tags = $6, summary = $7, updated_by = $8, updated_at = $9, change_revision = $10
+           SET space_id = $1, rel_path = $2, rel_path_lower = $3, title = $4, mime_type = $5, tags = $6, summary = $7, updated_by = $8, updated_at = $9, change_revision = $10, doc_revision = doc_revision + 1
            WHERE tenant_id = $11 AND id = $12`,
           [destSpaceId, nextPath.relPath, nextPath.relPathLower, rawTitle, mimeType, tags, rawSummary, input.actorId, now, destNextRev, tenantId, existing.id],
         )
@@ -3717,7 +3753,12 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     return { document: result.document, moved: result.moved }
   }
 
-  async function deleteDocument(docId: string, spaceId?: string, expectedVersion?: number): Promise<KbDocumentRow> {
+  async function deleteDocument(
+    docId: string,
+    spaceId?: string,
+    expectedVersion?: number,
+    options?: { expectedSpaceId?: string; expectedRevision?: number },
+  ): Promise<KbDocumentRow> {
     const now = Date.now()
     const result = await db.transaction(async (tx) => {
       const target = await tx.get<KbDocumentRow>('SELECT * FROM kb_documents WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL', [tenantId, docId])
@@ -3725,18 +3766,29 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       if (spaceId !== undefined && target.space_id !== spaceId) {
         throw new HttpError(404, 'kb_document_not_found', 'document does not belong to specified space')
       }
+      if (options?.expectedSpaceId !== undefined && target.space_id !== options.expectedSpaceId) {
+        throw new HttpError(409, 'kb_version_conflict', 'document moved or space mismatch')
+      }
       await lockSpace(tx, tenantId, target.space_id)
       await assertSpaceActiveForWrite(tx, target.space_id)
       const existing = await tx.get<KbDocumentRow>('SELECT * FROM kb_documents WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL', [tenantId, docId])
-      if (existing === undefined || existing.space_id !== target.space_id) {
+      if (existing === undefined) {
         throw new HttpError(404, 'kb_document_not_found', 'document not found')
       }
-      if (expectedVersion !== undefined && Number(existing.current_version) !== expectedVersion) {
-        throw new HttpError(409, 'kb_version_conflict', 'document version conflict', { currentVersion: Number(existing.current_version) })
+      if (existing.space_id !== target.space_id) {
+        if (options?.expectedSpaceId !== undefined || options?.expectedRevision !== undefined) {
+          throw new HttpError(409, 'kb_version_conflict', 'document moved or space mismatch')
+        }
+        throw new HttpError(404, 'kb_document_not_found', 'document not found')
       }
+      assertDocumentConcurrency(existing, {
+        ...(options?.expectedSpaceId !== undefined ? { expectedSpaceId: options.expectedSpaceId } : {}),
+        ...(options?.expectedRevision !== undefined ? { expectedRevision: options.expectedRevision } : {}),
+        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+      })
       const nextRev = await nextSpaceRevision(tx, existing.space_id)
       await tx.run(
-        'UPDATE kb_documents SET deleted_at = $1, deleted_flag_key = id, updated_at = $1, change_revision = $2 WHERE tenant_id = $3 AND id = $4',
+        'UPDATE kb_documents SET deleted_at = $1, deleted_flag_key = id, updated_at = $1, change_revision = $2, doc_revision = doc_revision + 1 WHERE tenant_id = $3 AND id = $4',
         [now, nextRev, tenantId, docId],
       )
       await deleteKbDocumentSearch(tx, tenantId, docId)
@@ -3754,7 +3806,14 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     return result.document
   }
 
-  async function rollbackDocument(docId: string, targetVersion: number, expectedVersion: number | undefined, actorId: string, spaceId?: string): Promise<KbDocumentRow> {
+  async function rollbackDocument(
+    docId: string,
+    targetVersion: number,
+    expectedVersion: number | undefined,
+    actorId: string,
+    spaceId?: string,
+    options?: { expectedSpaceId?: string; expectedRevision?: number },
+  ): Promise<KbDocumentRow> {
     const preDoc = await db.get<KbDocumentRow>('SELECT * FROM kb_documents WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL', [tenantId, docId])
     const preSnapshot = preDoc === undefined
       ? undefined
@@ -3772,15 +3831,26 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       if (spaceId !== undefined && target.space_id !== spaceId) {
         throw new HttpError(404, 'kb_document_not_found', 'document does not belong to specified space')
       }
+      if (options?.expectedSpaceId !== undefined && target.space_id !== options.expectedSpaceId) {
+        throw new HttpError(409, 'kb_version_conflict', 'document moved or space mismatch')
+      }
       await lockSpace(tx, tenantId, target.space_id)
       const space = await assertSpaceActiveForWrite(tx, target.space_id)
       const existing = await tx.get<KbDocumentRow>('SELECT * FROM kb_documents WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL', [tenantId, docId])
-      if (existing === undefined || existing.space_id !== target.space_id) {
+      if (existing === undefined) {
         throw new HttpError(404, 'kb_document_not_found', 'document not found')
       }
-      if (expectedVersion !== undefined && Number(existing.current_version) !== expectedVersion) {
-        throw new HttpError(409, 'kb_version_conflict', 'document version conflict', { currentVersion: Number(existing.current_version) })
+      if (existing.space_id !== target.space_id) {
+        if (options?.expectedSpaceId !== undefined || options?.expectedRevision !== undefined) {
+          throw new HttpError(409, 'kb_version_conflict', 'document moved or space mismatch')
+        }
+        throw new HttpError(404, 'kb_document_not_found', 'document not found')
       }
+      assertDocumentConcurrency(existing, {
+        ...(options?.expectedSpaceId !== undefined ? { expectedSpaceId: options.expectedSpaceId } : {}),
+        ...(options?.expectedRevision !== undefined ? { expectedRevision: options.expectedRevision } : {}),
+        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+      })
       const snapshot = await tx.get<KbDocumentVersionRow>(
         'SELECT * FROM kb_document_versions WHERE tenant_id = $1 AND document_id = $2 AND version = $3',
         [tenantId, docId, targetVersion],
@@ -3798,15 +3868,23 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       }
       const nextVersion = Number(existing.current_version) + 1
       const nextRev = await nextSpaceRevision(tx, existing.space_id)
+      const fallbackMimeHint = existing.mime_type !== '' && existing.mime_type !== 'application/octet-stream'
+        ? existing.mime_type
+        : snapshot.mime_type
+      const nextMimeType = inferMimeType(existing.rel_path, fallbackMimeHint)
       await tx.run(
-        'UPDATE kb_documents SET sha256 = $1, size_bytes = $2, mime_type = $3, current_version = $4, updated_by = $5, updated_at = $6, change_revision = $7 WHERE tenant_id = $8 AND id = $9',
-        [snapshot.sha256, snapshot.size_bytes, snapshot.mime_type, nextVersion, actorId, now, nextRev, tenantId, docId],
+        'UPDATE kb_documents SET sha256 = $1, size_bytes = $2, mime_type = $3, current_version = $4, doc_revision = doc_revision + 1, updated_by = $5, updated_at = $6, change_revision = $7 WHERE tenant_id = $8 AND id = $9',
+        [snapshot.sha256, snapshot.size_bytes, nextMimeType, nextVersion, actorId, now, nextRev, tenantId, docId],
       )
       await tx.run(
         `INSERT INTO kb_document_versions (tenant_id, document_id, version, sha256, size_bytes, mime_type, change_note, created_by, created_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-        [tenantId, docId, nextVersion, snapshot.sha256, snapshot.size_bytes, snapshot.mime_type, `rollback to v${targetVersion}`, actorId, now],
+        [tenantId, docId, nextVersion, snapshot.sha256, snapshot.size_bytes, nextMimeType, `rollback to v${targetVersion}`, actorId, now],
       )
+      const preExtMatches = preDoc !== undefined
+        && preSnapshot !== undefined
+        && preSnapshot.sha256 === snapshot.sha256
+        && extname(existing.rel_path).toLowerCase() === extname(preDoc.rel_path).toLowerCase()
       await upsertKbDocumentSearch(tx, {
         tenantId,
         documentId: docId,
@@ -3815,8 +3893,8 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         title: existing.title,
         tagsText: parseTags(existing.tags).join(' '),
         summaryText: existing.summary ?? '',
-        bodyText,
-        indexedSha256: snapshot.sha256,
+        bodyText: preExtMatches ? bodyText : '',
+        indexedSha256: preExtMatches ? snapshot.sha256 : '',
         updatedAt: now,
       })
       await tx.run('UPDATE kb_blobs SET last_referenced_at = $1 WHERE tenant_id = $2 AND sha256 = $3', [now, tenantId, snapshot.sha256])
@@ -3866,6 +3944,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
       sha256: doc.sha256,
       sizeBytes: Number(doc.size_bytes),
       version: Number(doc.current_version),
+      docRevision: Number(doc.doc_revision ?? doc.current_version),
       tags: parseTags(doc.tags),
       ...(doc.summary !== null && doc.summary !== '' ? { summary: doc.summary } : {}),
       updatedAt: isIsoDate(Number(doc.updated_at)),
@@ -4487,7 +4566,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
           for (const idChunk of chunkItems(expiring.map(doc => doc.id))) {
             const placeholders = idChunk.map((_, i) => '$' + String(i + 5)).join(', ')
             removed += await tx.run(
-              `UPDATE kb_documents SET deleted_at = $1, deleted_flag_key = id, updated_at = $1, change_revision = $2 WHERE tenant_id = $3 AND space_id = $4 AND deleted_at IS NULL AND id IN (${placeholders})`,
+              `UPDATE kb_documents SET deleted_at = $1, deleted_flag_key = id, updated_at = $1, change_revision = $2, doc_revision = doc_revision + 1 WHERE tenant_id = $3 AND space_id = $4 AND deleted_at IS NULL AND id IN (${placeholders})`,
               [now, nextRev, tenantId, space.id, ...idChunk],
             )
             for (const docId of idChunk) {
@@ -4831,6 +4910,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         sha256: doc.sha256,
         sizeBytes: Number(doc.size_bytes),
         version: Number(doc.current_version),
+        docRevision: Number(doc.doc_revision ?? doc.current_version),
         tags: parseTags(doc.tags),
         ...(doc.summary !== null && doc.summary !== '' ? { summary: doc.summary } : {}),
         updatedAt: isIsoDate(Number(doc.updated_at)),
@@ -4997,6 +5077,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
         sha256: doc.sha256,
         sizeBytes: Number(doc.size_bytes),
         version: Number(doc.current_version),
+        docRevision: Number(doc.doc_revision ?? 1),
         mimeType: doc.mime_type,
         synced: space.subscribed || space.effectiveSyncMode === 'auto',
         updatedAt: isIsoDate(Number(doc.updated_at)),

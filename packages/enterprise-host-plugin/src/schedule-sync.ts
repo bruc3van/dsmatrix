@@ -10,6 +10,7 @@
  * `ScheduleInputError` / `schedule_not_found` / `schedule_conflict` outcomes.
  */
 
+import { randomUUID } from 'node:crypto'
 import http from 'node:http'
 import https from 'node:https'
 import type {
@@ -45,6 +46,29 @@ export interface ScheduleSyncHandle {
 
 const DEFAULT_DEBOUNCE_MS = 500
 const DEFAULT_PERIODIC_MS = 60_000
+const CHUNK_TARGET_BYTES = 512 * 1024
+
+function partitionScheduleEntries(
+  entries: readonly MappedPersonalSchedule[],
+  maxChunkBytes = CHUNK_TARGET_BYTES,
+): MappedPersonalSchedule[][] {
+  if (entries.length === 0) return [[]]
+  const chunks: MappedPersonalSchedule[][] = []
+  let current: MappedPersonalSchedule[] = []
+  let currentBytes = 2
+  for (const entry of entries) {
+    const entryBytes = Buffer.byteLength(JSON.stringify(entry), 'utf8') + 1
+    if (current.length > 0 && currentBytes + entryBytes > maxChunkBytes) {
+      chunks.push(current)
+      current = []
+      currentBytes = 2
+    }
+    current.push(entry)
+    currentBytes += entryBytes
+  }
+  if (current.length > 0) chunks.push(current)
+  return chunks
+}
 
 function isValidTimeZone(zone: string): boolean {
   try {
@@ -131,6 +155,7 @@ async function sendJsonViaBridgeOrHttp(
   endpoint: string,
   payload: unknown,
   bridgeToken?: string,
+  socketPathOverride?: string,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const jsonText = JSON.stringify(payload)
   const headers: Record<string, string> = {
@@ -157,7 +182,7 @@ async function sendJsonViaBridgeOrHttp(
         })()
       : {
           socketPath: endpoint,
-          path: '/schedules/sync',
+          path: socketPathOverride ?? '/schedules/sync',
           method: 'PUT',
           headers,
         }
@@ -227,6 +252,62 @@ export function attachScheduleSyncModule(
     return undefined
   }
 
+  const isCommittedSyncResponse = (res: { status: number; body: Record<string, unknown> } | undefined): boolean => (
+    res !== undefined
+    && res.status >= 200
+    && res.status < 300
+    && res.body['staged'] !== true
+    && typeof res.body['synced'] === 'number'
+  )
+
+  const sendSnapshot = async (
+    target: { endpoint: string; token?: string },
+    entries: readonly MappedPersonalSchedule[],
+    disableResults: readonly DisableDirectiveOutcome[],
+  ): Promise<{ status: number; body: Record<string, unknown> }> => {
+    const singlePayload = {
+      sourceDeviceId,
+      entries,
+      ...(disableResults.length > 0 ? { disableResults } : {}),
+    }
+    const singlePayloadBytes = Buffer.byteLength(JSON.stringify(singlePayload), 'utf8')
+    if (entries.length === 0 || singlePayloadBytes <= CHUNK_TARGET_BYTES) {
+      return sendJsonViaBridgeOrHttp(target.endpoint, singlePayload, target.token, '/schedules/sync')
+    }
+    const chunks = partitionScheduleEntries(entries, CHUNK_TARGET_BYTES)
+    const syncId = randomUUID()
+    const isHttp = target.endpoint.startsWith('http://') || target.endpoint.startsWith('https://')
+    const chunkEndpoint = isHttp
+      ? (target.endpoint.endsWith('/schedules/sync')
+          ? `${target.endpoint}/chunks`
+          : new URL('/schedules/sync/chunks', target.endpoint).href)
+      : target.endpoint
+    let lastRes: { status: number; body: Record<string, unknown> } = { status: 200, body: {} }
+    for (let i = 0; i < chunks.length; i += 1) {
+      const isLast = i === chunks.length - 1
+      lastRes = await sendJsonViaBridgeOrHttp(
+        chunkEndpoint,
+        {
+          sourceDeviceId,
+          syncId,
+          chunkIndex: i,
+          totalChunks: chunks.length,
+          entries: chunks[i],
+          ...(isLast && disableResults.length > 0 ? { disableResults } : {}),
+        },
+        target.token,
+        '/schedules/sync/chunks',
+      )
+      if (i === 0 && lastRes.status === 404 && singlePayloadBytes <= 950_000) {
+        return sendJsonViaBridgeOrHttp(target.endpoint, singlePayload, target.token, '/schedules/sync')
+      }
+      if (lastRes.status < 200 || lastRes.status >= 300) {
+        return lastRes
+      }
+    }
+    return lastRes
+  }
+
   const runSync = async (): Promise<{ synced: number; disableOutcomes: DisableDirectiveOutcome[] }> => {
     const scheduleSvc = liveSchedule ?? safeGet<ScheduleServiceLike>(ctx, 'schedule')
     const target = resolveEndpoint()
@@ -240,20 +321,12 @@ export function attachScheduleSyncModule(
 
     let res: { status: number; body: Record<string, unknown> }
     try {
-      res = await sendJsonViaBridgeOrHttp(
-        target.endpoint,
-        {
-          sourceDeviceId,
-          entries: mapped,
-          ...(outcomesToSend.length > 0 ? { disableResults: outcomesToSend } : {}),
-        },
-        target.token,
-      )
+      res = await sendSnapshot(target, mapped, outcomesToSend)
     } catch (err) {
       pendingDisableOutcomes = [...outcomesToSend, ...pendingDisableOutcomes]
       throw err
     }
-    if (res.status < 200 || res.status >= 300) {
+    if (!isCommittedSyncResponse(res)) {
       pendingDisableOutcomes = [...outcomesToSend, ...pendingDisableOutcomes]
       return { synced: 0, disableOutcomes: [] }
     }
@@ -298,12 +371,8 @@ export function attachScheduleSyncModule(
       pendingDisableOutcomes.push(...roundOutcomes)
       currentEntries = await scheduleSvc.catalog()
       const refreshed = currentEntries.map(mapScheduleCatalogEntry)
-      const ack = await sendJsonViaBridgeOrHttp(
-        target.endpoint,
-        { sourceDeviceId, entries: refreshed, disableResults: pendingDisableOutcomes },
-        target.token,
-      ).catch(() => undefined)
-      if (ack !== undefined && ack.status >= 200 && ack.status < 300) {
+      const ack = await sendSnapshot(target, refreshed, pendingDisableOutcomes).catch(() => undefined)
+      if (isCommittedSyncResponse(ack) && ack !== undefined) {
         pendingDisableOutcomes = []
         nextDisableIds = Array.isArray(ack.body['disableExternalIds'])
           ? ack.body['disableExternalIds'].filter((item): item is string => typeof item === 'string' && item !== '')
