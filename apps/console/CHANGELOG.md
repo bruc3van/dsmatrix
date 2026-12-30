@@ -2,6 +2,49 @@
 
 本文件记录 **DSMatrix（DS矩阵）企业管理控制台与服务端**（`apps/console`、`apps/server`，发布 tag 前缀为 `console-v*`；`1.9.1` 及更早版本原名为 DSH Desktop Pro）的独立版本变更。桌面客户端的更新记录请查看 [客户端更新日志](../../CHANGELOG.md)（`v*`）。
 
+## [2.3.0-rc.11] - 2026-12-30
+
+### 新功能
+
+#### 知识库
+
+- **支持租户级与空间级「自动同步单文件上限」配置（`Migration 45`、协议 `PROTOCOL_VERSION = 20`）**：新增 `Migration 45` 为租户与知识空间增加 `autoSyncMaxFileBytes` 字段，管理控制台配额弹窗与空间设置页支持独立配置自动同步单文件阈值；服务端通过 `ComposeCapabilities.knowledgeDeliveryLimits` 按协议能力门控下发，并在 `GET /v1/knowledge/spaces` 返回实时 `limits`。
+- **新增短时签发下载与预览票据端点**：新增 `POST /v1/knowledge/documents/:docId/ticket`、`POST /v1/knowledge/submissions/:id/ticket` 与 `GET|HEAD /v1/knowledge/ticket/:token`，使用 120 秒 HMAC 短时票据支持 HTTP Range 断点流式下载与大文件预览，并在每次访问时实时校验用户权限、设备/会话状态与运行租约范围。
+- **新增可续传分片上传协议与内容寻址秒传**：新增 `/v1/knowledge/uploads` 与 `/admin/api/kb/uploads` 系列分片上传端点（支持 256 KB–16 MB 分片、幂等分片重试、整包 SHA-256 校验、权限二次复检、24 小时会话过期自动清理与基于当前用户可读权限校验的 CAS 秒传）；管理控制台对大于 8 MB 的文档自动启用分片上传，在文档工具栏展示单文件上限、逐文件上传百分比并提供「取消上传」按钮及上传前体积校验。
+
+#### 渠道与网关
+
+- **支持 IM 入站图片与多媒体附件接入（`Migration 46`）**：新增 `Migration 46` 创建 `run_input_attachments` 表及索引，支持飞书 `image`/`post`、钉钉 `picture`、企业微信 AES-256-CBC 与个人微信 iLink AES-128-ECB 入站图片下载、校验与会话排队重绑，并在缺少飞书 `im:message:readonly` 权限或附件下载失败时向用户返回明确提示。
+
+### 改进
+
+#### 知识库
+
+- **解除 OpenXML 检索提取 32 MB 体积限制并支持 ZIP64**：移除服务端 `.docx` / `.xlsx` / `.pptx` 检索文本提取的 32 MB 外层体积上限并补齐 ZIP64 中央目录解析，大体积含图片文档仍可正常提取正文 XML 文本建立轻量检索索引。
+- **解耦端侧缓存容量与投稿配额联动、统一大文件预览策略**：新增 `DSMATRIX_KNOWLEDGE_CLIENT_MAX_LOCAL_GB`（默认 `10` GB）与 `DSMATRIX_KNOWLEDGE_AUTO_SYNC_MAX_FILE_MB` 环境变量，避免单端本地缓存上限直接跟随租户存储配额无限膨胀；单用户待审核投稿总容量上限按 `max(500 MB, maxFileBytes × 3)` 动态联动，且单文件超限统一返回 `413 kb_file_too_large`；在线预览统一为纯文本超 1 MB 时按 UTF-8 字符边界安全截断前 1 MB（附带 `x-kb-preview-truncated: 1` 与提示条）、图片上限 20 MB、PDF 上限 50 MB（超限返回 `413 kb_preview_too_large`）。
+
+#### 控制台界面
+
+- **IM 机器人通道状态自动刷新与就绪徽标展示**：管理控制台「IM 机器人」页签新增各平台通道就绪状态徽标，并在通道处于连接中或未就绪状态时自动轮询刷新状态（打开编辑弹窗期间自动暂停不消耗轮询配额）。
+
+#### 部署与运维
+
+- **云端工作区与虚拟桌面镜像内置独立 `pnpm` 与 `git`**：`deploy/Dockerfile.web` 与 `deploy/Dockerfile.virtual-desktop` 内置独立 `pnpm`（`/opt/dsmatrix-pnpm`）与 `git`，确保容器化工作区内的受管插件安装与更新不依赖外网临时下载工具链。
+
+### 安全加固
+
+#### 知识库
+
+- **收紧目录分享人删除与移动文件夹的父目录权限边界**：客户端目录重命名/移动（`POST /v1/knowledge/spaces/:spaceId/folders/rename`）与删除目录（`DELETE /v1/knowledge/spaces/:spaceId/folders`）统一校验源与目标父目录的维护权限，禁止仅获授权某子目录维护权的成员删除或跨空间移走授权边界目录本身，同时保留其在该授权目录内部新建、重命名、移动和删除子目录的正常权限。
+
+#### 服务端与网关
+
+- **加固托管市场仓库地址解析的 Host 头校验**：市场仓库地址推导（`registryUrlForRequest`）新增 `orchestrator.internalServerUrl` 白名单校验与 Host 头伪造防护，防止非信任请求头污染插件仓库索引地址。
+
+### 升级兼容性说明
+
+本版本为预发布候选版本（`console-v2.3.0-rc.11`），配套桌面客户端版本为 `v2.3.0-rc.11`。本变更包含数据库结构新增（`Migration 45` 为 `tenants` 与 `kb_spaces` 新增可空列并创建 `kb_upload_sessions` 表；`Migration 46` 创建 `run_input_attachments` 表及索引，均兼容 PostgreSQL 与 SQLite，服务端启动时自动幂等执行）及协议升级（`PROTOCOL_VERSION = 20`）。升级顺序建议先滚动升级管理服务端与控制台，再升级桌面客户端；服务端通过能力门控对 `protocol <= 19` 的旧版客户端自动裁剪 `autoSyncMaxFileBytes` 字段并保留原有单请求上传及 RPC 下载接口，现有桌面客户端可平滑继续使用。新增可选环境变量 `DSMATRIX_KNOWLEDGE_CLIENT_MAX_LOCAL_GB`（默认 `10`）与 `DSMATRIX_KNOWLEDGE_AUTO_SYNC_MAX_FILE_MB`（默认 `50`），未配置时沿用默认值。
+
 ## [2.3.0-rc.10] - 2026-12-29
 
 ### 改进
