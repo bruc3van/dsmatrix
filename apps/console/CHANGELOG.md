@@ -2,6 +2,42 @@
 
 本文件记录 **DSMatrix（DS矩阵）企业管理控制台与服务端**（`apps/console`、`apps/server`，发布 tag 前缀为 `console-v*`；`1.9.1` 及更早版本原名为 DSH Desktop Pro）的独立版本变更。桌面客户端的更新记录请查看 [客户端更新日志](../../CHANGELOG.md)（`v*`）。
 
+## [2.3.0-rc.12] - 2026-12-31
+
+### 新功能
+
+#### 渠道与网关
+
+- **支持 IM 入站白名单文档与纯文本附件（复用 `Migration 46` `run_input_attachments`，无新增迁移）**：覆盖飞书、钉钉、企业微信与个人微信 iLink，支持 PDF、DOCX、XLSX、PPTX、TXT、MD、CSV、TSV、JSON、YAML、XML 附件（单文件上限 10 MB，单消息合计上限 16 MB）；支持 RFC 5987 带语言标签 `Content-Disposition` 文件名解析、中文与超长文件名后缀保留，以及图片以文件形式发送时自动识别归类。
+
+#### 执行资源与控制台
+
+- **新增已删除部门残留绑定检测与执行节点作用域重绑**：在管理控制台执行节点、注册令牌与服务账号列表及详情页标示已失效的部门绑定并按角色权限区分引导文案；支持通过「调整作用域」弹窗与 `PATCH /admin/api/runners/:id` 原子重绑执行节点部门（含 `runner.department_updated` 事务审计，并禁止吊销与改绑并发或组合提交）。
+
+### 改进
+
+#### 部署与运维
+
+- **离线服务端打包脚本支持按 Profile 组合打包与 Bash 3.2 兼容**：`scripts/package-offline-server.sh` 新增 `--profiles core|web|runner|browser|im|all` 参数与预发布语义版本号显式校验，修复 macOS Bash 3.2 下正则校验失效与空数组展开报错；补齐 `deploy/offline/compose.yaml`、`deploy/offline/.env.example`、`deploy/.env.example` 与 `deploy/offline/README.zh.md` 的容器运行时类、云端虚拟桌面、浏览器池、IM 网关与安全网关应急旁路配置项。
+
+#### 控制台界面
+
+- **补全执行节点与服务账号错误码映射及交互细节**：新增 `department_not_found`、`invalid_runner_patch`、`invalid_department_id` 与 `runner_token_department_missing` 错误码文案，存在失效部门注册令牌时默认展开令牌折叠区，并在部门列表拉取失败时保留当前有效部门选项避免下拉错位。
+
+### 安全加固
+
+#### 渠道与网关
+
+- **强化 OOXML/PDF/UTF-8 入站文档校验与解密错误处理**：新增零依赖 ZIP EOCD/ZIP64 与中央目录校验器（验证 `[Content_Types].xml` 及对应主文档入口，拦截伪造后缀、宏部件 `vbaProject.bin`/`vbaData.xml`、加密条目、Zip Slip 与高压缩比 ZIP 炸弹）；收紧 PDF 版本头格式校验与 UTF-8 严格解码；修复飞书 HTTP 200 JSON 错误体冒充 `.json` 文档、Token 过期跳过刷新及缺 `file_name` 误杀问题；兼容企业微信 16/32 字节 PKCS#7 解密并为企微/微信返回结构化解密失败码，阻断底层异常原文向终端用户透出；各驱动按剩余总配额收紧单次下载字节上限。
+
+#### 执行资源
+
+- **已删除部门绑定统一实施 fail-closed 阻断**：拒绝使用绑定已删部门的注册令牌继续注册新节点（`400 runner_token_department_missing` 且不递增 `used_count`）；执行节点调度诊断（`diagnoseRunnerDispatch`）与 `pollNextRun` 均不匹配已删部门；`department_not_found` 状态码统一为 `404`。
+
+### 升级兼容性说明
+
+本版本为预发布候选版本（`console-v2.3.0-rc.12`），配套桌面客户端版本为 `v2.3.0-rc.12`。无新增数据库迁移（保持至 `Migration 46`），协议版本保持 `PROTOCOL_VERSION = 20` 不变，可从 `console-v2.3.0-rc.11` 直接滚动升级。使用 IM 入站文档附件建议同步将桌面客户端与执行面镜像升级至 `2.3.0-rc.12`，避免旧版执行端将文档附件提示为图片。离线模板 `deploy/offline/compose.yaml` 中 `DSMATRIX_ORCHESTRATOR_ALLOWED_RUNTIME_CLASSES` 默认改为空值，未显式覆盖时自动跟随 `DSMATRIX_CONTAINER_RUNTIME`（支持 `runsc`）。
+
 ## [2.3.0-rc.11] - 2026-12-30
 
 ### 新功能
