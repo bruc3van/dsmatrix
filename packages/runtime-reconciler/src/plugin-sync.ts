@@ -1,9 +1,9 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { DesiredState, PluginInstallPolicy, RequiredPlugin } from '@dsmatrix/protocol'
+import type { CompanyPluginItem, DesiredState, PluginInstallPolicy, RequiredPlugin } from '@dsmatrix/protocol'
 import { writeAtomic } from './atomic-file.ts'
 import { hasBundledSeat, removeBundledSeat } from './bundled-seat.ts'
-import { BUNDLED_PLUGIN_NAME } from './patch-yaml.ts'
+import { BUNDLED_PLUGIN_NAME, PLUGIN_MARKET_BUNDLE } from './patch-yaml.ts'
 import {
   DESKTOP_PROFILE,
   profileDir,
@@ -260,6 +260,64 @@ export function pluginRegistries(state: DesiredState): string[] {
     if (typeof url === 'string' && url !== '' && !out.includes(url)) out.push(url)
   }
   return out
+}
+
+export function allowedRegistriesForPluginItem(
+  item: Pick<CompanyPluginItem, 'sourceType' | 'registry'>,
+  state: DesiredState | undefined,
+): string[] {
+  if (item.sourceType === 'hosted') {
+    // Self-hosted packages must never fall back to public registries to prevent dependency confusion and misleading 404s.
+    if (typeof item.registry === 'string' && item.registry !== '') return [item.registry]
+    const marketRegistry = state?.plugins?.registry
+    if (typeof marketRegistry === 'string' && marketRegistry.includes('/v1/market/')) return [marketRegistry]
+    return []
+  }
+  const out: string[] = []
+  if (typeof item.registry === 'string' && item.registry !== '') out.push(item.registry)
+  if (state !== undefined) {
+    for (const url of pluginRegistries(state)) {
+      if (!out.includes(url)) out.push(url)
+    }
+  }
+  return out
+}
+
+export function fallbackCompanyPluginItems(state: DesiredState | undefined): CompanyPluginItem[] {
+  if (state === undefined) return []
+  const blocked = new Set(state.plugins?.blocked ?? [])
+  return (state.plugins?.required ?? [])
+    .filter(entry => !blocked.has(entry.name))
+    .map((entry) => {
+      const exactVersion = entry.spec.startsWith(entry.name + '@') ? entry.spec.slice(entry.name.length + 1) : undefined
+      const isGit = /^git\+/i.test(entry.spec)
+      const version = exactVersion ?? (isGit ? (entry.spec.split('#')[1]?.split('&')[0]?.slice(0, 7) ?? '') : '')
+      return {
+        name: entry.name,
+        title: entry.name,
+        version,
+        spec: entry.spec,
+        distribution: entry.policy ?? 'exact',
+        sourceType: isGit ? 'git' : 'npm',
+      }
+    })
+}
+
+export function protectedPluginRemovalReason(
+  name: string,
+  target: Pick<CompanyPluginItem, 'distribution'> | undefined,
+  state: DesiredState | undefined,
+  marketBundleName: string = PLUGIN_MARKET_BUNDLE,
+): 'required' | 'market_policy' | undefined {
+  const cachedReq = state?.plugins?.required?.find(item => item.name === name)
+  const cachedEnforced = cachedReq !== undefined && (cachedReq.policy === undefined || cachedReq.policy === 'exact' || cachedReq.policy === 'min')
+  if (cachedEnforced || target?.distribution === 'exact' || target?.distribution === 'min') {
+    return 'required'
+  }
+  if ((state?.plugins?.indexes?.length ?? 0) > 0 && name === marketBundleName) {
+    return 'market_policy'
+  }
+  return undefined
 }
 
 export function redactMarketTokens(text: string): string {

@@ -11,8 +11,10 @@ import { createCipheriv, createHash, randomBytes } from 'node:crypto'
 import { assertSafeImEndpointUrl, isSafeWeixinBaseUrl, isSafeWeixinCdnUrl } from '../endpoint-guard.ts'
 import { formatMarkdownForProvider, renderEnvelopeAsMarkdown } from '../markdown.ts'
 import { adapterHttpRequest } from '../transport.ts'
+import { downloadWeixinInboundImages, extractWeixinInboundImages, isMediaDownloadAborted } from './inbound-driver-media.ts'
 import type {
   AccountConnection,
+  CanonicalInboundAttachment,
   CanonicalInboundEvent,
   DeliveryOutcome,
   DoctorReport,
@@ -556,10 +558,36 @@ export function createWeixinIlinkDriver(): ImChannelDriver {
                 ? msg['message_id'].trim()
                 : `wxm_${String(msg['seq'] ?? Date.now())}`
               const text = extractInboundText(msg)
-              if (fromUserId === '' || text === '') continue
+              const imageSpecs = extractWeixinInboundImages(msg)
+              if (fromUserId === '' || (text === '' && imageSpecs.length === 0)) continue
               if (boundIlinkUserId !== '' && fromUserId !== boundIlinkUserId) {
                 console.warn(`[weixin-ilink] ignoring inbound message from unexpected sender for account ${account.accountId}`)
                 continue
+              }
+              if (stopped || abortController.signal.aborted) {
+                batchDelivered = false
+                break
+              }
+              let attachments: CanonicalInboundAttachment[] = []
+              if (imageSpecs.length > 0) {
+                try {
+                  attachments = await downloadWeixinInboundImages({
+                    images: imageSpecs,
+                    apiBase,
+                    cdnBase,
+                    signal: abortController.signal,
+                  })
+                } catch (dlErr) {
+                  if (stopped || isMediaDownloadAborted(dlErr, abortController.signal)) {
+                    batchDelivered = false
+                    break
+                  }
+                  throw dlErr
+                }
+                if (stopped || abortController.signal.aborted) {
+                  batchDelivered = false
+                  break
+                }
               }
               const event: CanonicalInboundEvent = {
                 provider: 'weixin',
@@ -573,6 +601,7 @@ export function createWeixinIlinkDriver(): ImChannelDriver {
                 messageId,
                 text,
                 mentionedBot: true,
+                ...(attachments.length > 0 ? { attachments } : {}),
                 ...(contextToken !== '' ? { replyHandle: { kind: 'context_token', value: contextToken } } : {}),
                 occurredAt: typeof msg['create_time_ms'] === 'number' ? msg['create_time_ms'] : Date.now(),
               }
@@ -585,6 +614,7 @@ export function createWeixinIlinkDriver(): ImChannelDriver {
               }
             }
             if (!batchDelivered) {
+              if (stopped || abortController.signal.aborted) break
               // Keep previous cursor so the server retries delivery on next poll (deduped downstream).
               await sleepAbortable(backoffMs, abortController.signal)
               backoffMs = Math.min(30_000, backoffMs * 2)

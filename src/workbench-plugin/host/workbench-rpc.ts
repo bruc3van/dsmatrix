@@ -56,6 +56,7 @@ export function callLocalControlBridge(
   path: string,
   body?: unknown,
   signal?: AbortSignal,
+  timeoutMs = 25_000,
 ): Promise<{ status: number; data: unknown }> {
   if (signal?.aborted === true) {
     return Promise.resolve({ status: 499, data: { ok: false, error: 'request_aborted' } })
@@ -135,7 +136,7 @@ export function callLocalControlBridge(
       finish({ status: 499, data: { ok: false, error: 'request_aborted' } })
     }
     signal?.addEventListener('abort', onAbort, { once: true })
-    req.setTimeout(25_000, () => {
+    req.setTimeout(timeoutMs, () => {
       req.destroy()
       finish({ status: 504, data: { ok: false, error: 'control_bridge_timeout' } })
     })
@@ -163,7 +164,26 @@ function disposeResource(resource: unknown): void {
   }
 }
 
-export function createWorkbenchRemoteService(config: WorkbenchRpcConfig) {
+interface HmrServiceLike {
+  runExclusive?<T>(fn: () => Promise<T>): Promise<T>
+  reconcileProfile?(): Promise<unknown>
+}
+
+async function triggerHmrProfileReconcile(targetCtx: TypertHostContextLike | undefined): Promise<void> {
+  if (targetCtx === undefined) return
+  const hmr = safeGet<HmrServiceLike>(targetCtx, 'hmr')
+  if (typeof hmr?.runExclusive !== 'function' || typeof hmr?.reconcileProfile !== 'function') return
+  try {
+    await hmr.runExclusive(() => hmr.reconcileProfile?.() ?? Promise.resolve())
+  } catch (_hmrReconcileErr) {
+    // Best-effort live reload; installed bundle state remains persisted for subsequent reloads.
+  }
+}
+
+export function createWorkbenchRemoteService(
+  config: WorkbenchRpcConfig,
+  getCtx?: () => TypertHostContextLike | undefined,
+) {
   const service: Record<string, unknown> = {
     async getStatus(signal?: AbortSignal): Promise<unknown> {
       const res = await callLocalControlBridge('GET', '/status', undefined, signal)
@@ -246,6 +266,40 @@ export function createWorkbenchRemoteService(config: WorkbenchRpcConfig) {
       }
       return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
     },
+    async installPlugin(name: string, signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('POST', '/plugins/install', { name }, signal, 210_000)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        const rec = res.data as Record<string, unknown>
+        if (rec['installed'] === true) {
+          await triggerHmrProfileReconcile(getCtx?.())
+        }
+        return rec
+      }
+      return { installed: false, error: String((res.data as { error?: unknown })?.error ?? 'failed') }
+    },
+    async removePlugin(name: string, signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('POST', '/plugins/remove', { name }, signal, 120_000)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        const rec = res.data as Record<string, unknown>
+        if (rec['removed'] === true) {
+          await triggerHmrProfileReconcile(getCtx?.())
+        }
+        return rec
+      }
+      return { removed: false, error: String((res.data as { error?: unknown })?.error ?? 'failed') }
+    },
+    async installAllPlugins(signal?: AbortSignal): Promise<unknown> {
+      const res = await callLocalControlBridge('POST', '/plugins/install-all', {}, signal, 360_000)
+      if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        const rec = res.data as Record<string, unknown>
+        if (Number(rec['succeeded'] ?? 0) > 0) {
+          await triggerHmrProfileReconcile(getCtx?.())
+        }
+        return rec
+      }
+      const err = String((res.data as { error?: unknown })?.error ?? 'failed')
+      return { ok: false, attempted: 0, succeeded: 0, failed: 0, errors: [err] }
+    },
     async getQuotas(signal?: AbortSignal): Promise<unknown> {
       const res = await callLocalControlBridge('GET', '/quotas', undefined, signal)
       if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
@@ -297,8 +351,12 @@ export function createWorkbenchRemoteService(config: WorkbenchRpcConfig) {
       if (config.webManaged === true && (action === 'use-personal' || action === 'sign-out' || action === 'sign-out-confirmed' || action === 'leave-organisation')) {
         return { ok: false, error: 'web_managed_locked' }
       }
-      const res = await callLocalControlBridge('POST', '/enterprise-action', { action }, signal)
+      const timeoutMs = action === 'sync' ? 90_000 : 25_000
+      const res = await callLocalControlBridge('POST', '/enterprise-action', { action }, signal, timeoutMs)
       if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
+        if (action === 'sync' && (res.data as { ok?: unknown }).ok === true) {
+          await triggerHmrProfileReconcile(getCtx?.())
+        }
         return res.data
       }
       return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'failed') }
@@ -486,8 +544,10 @@ export function createWorkbenchRemoteService(config: WorkbenchRpcConfig) {
 }
 
 export function registerWorkbenchRemoteService(ctx: TypertHostContextLike, config: WorkbenchRpcConfig): void {
-  const service = createWorkbenchRemoteService(config)
+  let activeCtx: TypertHostContextLike | undefined = ctx
+  const service = createWorkbenchRemoteService(config, () => activeCtx)
   const register = (targetCtx: TypertHostContextLike): (() => void) => {
+    activeCtx = targetCtx
     const disposers: Array<() => void> = []
     if (targetCtx.reflect?.provide !== undefined) {
       disposers.push(targetCtx.reflect.provide(WORKBENCH_SERVICE_KEY, service))
@@ -503,6 +563,7 @@ export function registerWorkbenchRemoteService(ctx: TypertHostContextLike, confi
       }))
     }
     return () => {
+      if (activeCtx === targetCtx) activeCtx = undefined
       for (const dispose of disposers.reverse()) dispose()
     }
   }

@@ -1,9 +1,17 @@
-import { encodeQrMatrix, qrMatrixToSvgPath } from '@dsmatrix/protocol/qr-matrix'
 import { api, errorMessage, isLoopbackOriginUrl } from './api.ts'
 import { t, tf } from './i18n.ts'
+import {
+  accountStatusBadge,
+  isSafeExternalUrl,
+  providerLabel,
+  renderLocalQrSvg,
+  startImChannelStatusAutoRefresh,
+  summarizeProviderChannelBadge,
+  targetKindLabel,
+} from './im-bindings-helpers.ts'
 import { orgTreePicker, type ExtraSelectedTarget } from './org-tree.ts'
 import {
-  badge, busy, button, callout, checkboxCard, confirmAction, copyButton, empty, field, h, openDialog, pageHead, panel, readOnlyBanner, segmentedControl, select, setFieldError, switchControl, table, timestamp, toast,
+  badge, busy, button, callout, checkboxCard, confirmAction, copyButton, empty, field, h, hasOpenDialog, openDialog, pageHead, panel, readOnlyBanner, segmentedControl, select, setFieldError, switchControl, table, timestamp, toast,
 } from './ui.ts'
 import type {
   ConsoleContext,
@@ -68,61 +76,6 @@ interface ProvisionPollResponse {
   status: 'pending' | 'scanned' | 'confirmed' | 'expired' | 'denied'
   reason?: string
   account?: ImChannelAccountRecord
-}
-
-function providerLabel(provider: string): string {
-  switch (provider) {
-    case 'feishu': return t('飞书')
-    case 'dingtalk': return t('钉钉')
-    case 'wecom': return t('企业微信')
-    case 'weixin': return t('微信')
-    default: return provider
-  }
-}
-
-function targetKindLabel(kind: string): string {
-  switch (kind) {
-    case 'service_job': return t('企业定时任务')
-    case 'web_workspace': return t('云端工作区')
-    case 'computer_node': return t('电脑节点')
-    default: return kind
-  }
-}
-
-function accountStatusBadge(status: string): HTMLSpanElement {
-  switch (status) {
-    case 'connected': return badge(t('已连接'), 'ok')
-    case 'connecting': return badge(t('连接中'), 'warn')
-    case 'error': return badge(t('连接异常'), 'bad')
-    case 'disconnected': return badge(t('已断开'), 'plain')
-    default: return badge(t('待初始化'), 'plain')
-  }
-}
-
-function renderLocalQrSvg(content: string): SVGSVGElement {
-  const matrix = encodeQrMatrix(content)
-  const { size, pathData } = qrMatrixToSvgPath(matrix)
-  const svgNs = 'http://www.w3.org/2000/svg'
-  const svg = document.createElementNS(svgNs, 'svg')
-  svg.setAttribute('viewBox', `0 0 ${String(size)} ${String(size)}`)
-  svg.setAttribute('role', 'img')
-  svg.setAttribute('aria-label', t('扫码二维码'))
-  svg.classList.add('im-qr-svg')
-  const path = document.createElementNS(svgNs, 'path')
-  path.setAttribute('d', pathData)
-  path.setAttribute('fill', 'currentColor')
-  svg.appendChild(path)
-  return svg
-}
-
-function isSafeExternalUrl(raw: string): boolean {
-  try {
-    const parsed = new URL(raw)
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:'
-  } catch (_badUrl) {
-    // Reject non-HTTP(S) links inside diagnostic dialogs.
-    return false
-  }
 }
 
 export async function render(ctx: ConsoleContext): Promise<void> {
@@ -1105,6 +1058,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         const issues = Array.isArray(report.issues) ? report.issues : []
         if (report.status === 'ready' && issues.length === 0) {
           toast(t('连接诊断通过'))
+          await ctx.refresh()
           return
         }
         void openDialog({
@@ -1124,6 +1078,10 @@ export async function render(ctx: ConsoleContext): Promise<void> {
             ],
             actions: [button(t('关闭'), { kind: 'primary', autofocus: true, onclick: () => close() })],
           }),
+        }).finally(() => {
+          if (!ctx.signal?.aborted && (!ctx.isCurrent || ctx.isCurrent())) {
+            void ctx.refresh()
+          }
         })
       } catch (err) {
         toast(errorMessage(err), 'bad')
@@ -1797,8 +1755,18 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     },
   )
 
-  const hasActiveTenantFeishu = tenantAccounts.some((a) => a.provider === 'feishu' && a.enabled)
-  const hasActiveTenantDingTalk = tenantAccounts.some((a) => a.provider === 'dingtalk' && a.enabled)
+  const feishuSummary = summarizeProviderChannelBadge(
+    'feishu',
+    tenantAccounts,
+    reusable.feishu?.configured === true,
+    configured.feishu === true,
+  )
+  const dingtalkSummary = summarizeProviderChannelBadge(
+    'dingtalk',
+    tenantAccounts,
+    reusable.dingtalk?.configured === true,
+    configured.dingtalk === true,
+  )
   const hasAnyActiveTenantBot = tenantAccounts.some((a) => a.enabled)
   const channelsPanel = panel({
     title: t('机器人通道与状态'),
@@ -1814,26 +1782,8 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         : null,
       h('div', { class: 'im-channel-summary-row' },
         badge(tf('个人微信额度：{used} / {max}', { used: channelsResp.activePersonalAccounts, max: channelsResp.maxPersonalAccounts }), 'plain'),
-        badge(
-          hasActiveTenantFeishu
-            ? t('飞书：长连接已接入')
-            : reusable.feishu?.configured === true
-              ? t('飞书：可复用身份源')
-              : configured.feishu === true
-                ? t('飞书：Webhook 已配置')
-                : t('飞书：待配置'),
-          hasActiveTenantFeishu || reusable.feishu?.configured === true || configured.feishu === true ? 'ok' : 'plain',
-        ),
-        badge(
-          hasActiveTenantDingTalk
-            ? t('钉钉：长连接已接入')
-            : reusable.dingtalk?.configured === true
-              ? t('钉钉：可复用身份源')
-              : configured.dingtalk === true
-                ? t('钉钉：Webhook 已配置')
-                : t('钉钉：待配置'),
-          hasActiveTenantDingTalk || reusable.dingtalk?.configured === true || configured.dingtalk === true ? 'ok' : 'plain',
-        )),
+        badge(t(feishuSummary.label), feishuSummary.tone),
+        badge(t(dingtalkSummary.label), dingtalkSummary.tone)),
       tenantAccountsTable,
       personalAccounts.length > 0 || channelsResp.gatewayConfigured ? h('div', { class: 'im-sub-section' },
         h('div', { class: 'schedule-section-head' }, t('个人微信已接入账号')),
@@ -1983,4 +1933,14 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     viewSwitchHost,
     viewBodyHost,
   ].filter(Boolean))
+
+  startImChannelStatusAutoRefresh({
+    accounts,
+    gatewayConfigured: channelsResp.gatewayConfigured,
+    ...(ctx.signal ? { signal: ctx.signal } : {}),
+    isCurrent: () => (ctx.isCurrent ? ctx.isCurrent() : true),
+    hasOpenDialog,
+    fetchChannels: () => api<ImChannelsResponse>('GET', '/admin/api/im-channels', undefined, reqOpts),
+    onChanged: () => { void ctx.refresh() },
+  })
 }

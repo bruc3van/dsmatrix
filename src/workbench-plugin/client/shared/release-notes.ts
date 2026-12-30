@@ -171,7 +171,7 @@ export function releaseNotesCss(selector: string, tokens: ReleaseNotesTokens): s
     each('ul', 'ol') + '{margin:0 0 8px;padding-left:18px}',
     each('li') + '{margin:2px 0}',
     each('strong') + '{font-weight:500;color:' + tokens.strong + '}',
-    each('a') + '{color:var(--dsw-alias-link,rgb(56,106,214));font-weight:500;text-decoration:none}',
+    each('a') + '{color:var(--dsw-alias-link,var(--dsw-alias-state-business-primary));font-weight:500;text-decoration:none}',
     '@media(hover:hover){' + each('a:hover') + '{text-decoration:underline dotted;text-underline-offset:3px}}',
     each('a:focus-visible') + '{text-decoration:underline dotted;text-underline-offset:3px}',
     each('code') + '{font-family:var(--ds-font-family-code,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace);font-size:12px;background:' + tokens.surface + ';border-radius:var(--dsw-radius-xs,4px);padding:1px 4px}',

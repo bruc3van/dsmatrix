@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import { sessionFileAddress, type KnowledgeAttachmentRef } from '../../shared/types.ts'
+import { formatUnknownError } from '../format.ts'
 import { BookIcon, CloseIcon, FileIcon, FolderIcon, SlidersIcon } from '../icons.tsx'
 import { attachmentKey, normalizeRelPath } from '../selection.ts'
 import {
@@ -105,7 +106,7 @@ export function SessionKnowledgeSection({
       const ok = await detachAttachmentFromSession(ctx, store, sessionId, item)
       if (!ok) setErrorMsg(t('browse.saveFail'))
     } catch (error) {
-      setErrorMsg(error instanceof Error ? error.message : t('browse.saveFail'))
+      setErrorMsg(formatUnknownError(error, t('browse.saveFail'), t))
     }
   }
 

@@ -17,6 +17,8 @@ import { gzipSync } from 'node:zlib'
 import { assertSafeImEndpointUrl } from '../endpoint-guard.ts'
 import { formatApprovalShortCodeHints, formatMarkdownForProvider } from '../markdown.ts'
 import { adapterHttpRequest, buildMultipartFormData, connectAdapterWebSocket, type AdapterWebSocket } from '../transport.ts'
+import { downloadFeishuInboundImages, extractFeishuMessageContent, tryParseFeishuObject as tryParseJsonObject } from './feishu-media.ts'
+import { isMediaDownloadAborted } from './inbound-driver-media.ts'
 import {
   assertNever,
   type AccountConnection,
@@ -46,8 +48,14 @@ const REQUIRED_SCOPES = [
   'im:message.group_at_msg:readonly',
   'im:resource',
 ]
+const RESOURCE_READ_SCOPES = [
+  'im:message:readonly',
+  'im:message',
+  'im:message.history:readonly',
+]
 const REQUESTED_SCOPES = [
   ...REQUIRED_SCOPES,
+  'im:message:readonly',
   'application:application.app_version:readonly',
   'im:chat:read',
   'im:message.reactions:write_only',
@@ -326,40 +334,6 @@ function launcherUrl(openBase: string, appId: string, items: { scopes: string[];
   return url.href
 }
 
-function tryParseJsonObject(raw: string): Record<string, unknown> {
-  try {
-    const parsed: unknown = JSON.parse(raw)
-    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? parsed as Record<string, unknown>
-      : {}
-  } catch (_badJson) {
-    // Malformed upstream JSON payload treated as empty object.
-    return {}
-  }
-}
-
-function extractTextFromFeishuContent(msgType: string, rawContent: string): string {
-  const obj = tryParseJsonObject(rawContent)
-  if (msgType === 'text') {
-    return typeof obj['text'] === 'string' ? obj['text'] : ''
-  }
-  if (msgType === 'post') {
-    const chunks: string[] = []
-    if (typeof obj['title'] === 'string' && obj['title'].trim() !== '') chunks.push(obj['title'].trim())
-    const contentRows = Array.isArray(obj['content']) ? obj['content'] : []
-    for (const row of contentRows) {
-      if (!Array.isArray(row)) continue
-      for (const el of row) {
-        if (el !== null && typeof el === 'object' && typeof (el as Record<string, unknown>)['text'] === 'string') {
-          chunks.push(String((el as Record<string, unknown>)['text']))
-        }
-      }
-    }
-    return chunks.join(' ')
-  }
-  return ''
-}
-
 function actionLabel(action: ApprovalActionName): string {
   switch (action) {
     case 'approve': return '批准'
@@ -603,10 +577,10 @@ function parseReceiveMessageEvent(
   const message = event['message'] !== null && typeof event['message'] === 'object' ? event['message'] as Record<string, unknown> : {}
   const msgType = typeof message['message_type'] === 'string' ? message['message_type'] : ''
   const rawContent = typeof message['content'] === 'string' ? message['content'] : ''
-  const rawText = extractTextFromFeishuContent(msgType, rawContent)
+  const { text: rawText, imageKeys } = extractFeishuMessageContent(msgType, rawContent)
   const cleanedText = rawText.replace(/<at[^>]*>[\s\S]*?<\/at>/giu, ' ').replace(/\s+/gu, ' ').trim()
   const finalText = cleanedText.replace(/@_user_\d+\s*/gu, '').trim()
-  if (finalText === '') return undefined
+  if (finalText === '' && imageKeys.length === 0) return undefined
 
   // Fail-closed: only explicit `p2p` maps to private DM; `group` and `topic` stay group-gated.
   const chatType: 'p2p' | 'group' = message['chat_type'] === 'p2p' ? 'p2p' : 'group'
@@ -654,6 +628,7 @@ function parseReceiveMessageEvent(
     text: finalText,
     mentionedBot,
     replyHandle: { kind: 'message_id', value: messageId },
+    ...(imageKeys.length > 0 ? { attachments: imageKeys.map((ref) => ({ kind: 'image' as const, ref })) } : {}),
     occurredAt,
   }
 }
@@ -1118,9 +1093,25 @@ export const feishuWsDriver: ImChannelDriver = {
           }
         })
       }
+      let inboundToSend = inbound
+      if (inbound.attachments !== undefined && inbound.attachments.length > 0) {
+        const downloadSignal = activeAbort.signal
+        if (stopped || ws !== sock || downloadSignal.aborted) return
+        try {
+          const downloaded = await downloadFeishuInboundImages({
+            apiBase, messageId: inbound.messageId, imageKeys: inbound.attachments.map((a) => a.ref),
+            getToken, isTokenExpiredCode, signal: downloadSignal,
+          })
+          if (stopped || ws !== sock || downloadSignal.aborted) return
+          inboundToSend = { ...inbound, attachments: downloaded }
+        } catch (dlErr) {
+          if (stopped || ws !== sock || isMediaDownloadAborted(dlErr, downloadSignal)) return
+          throw dlErr
+        }
+      }
       let accepted = false
       try {
-        accepted = await handlers.onInbound(inbound).then(() => true)
+        accepted = await handlers.onInbound(inboundToSend).then(() => true)
       } catch (_dispatchErr) {
         // Leave ACK unsent when control-plane intake fails so Feishu can redeliver.
       }
@@ -1207,18 +1198,18 @@ export const feishuWsDriver: ImChannelDriver = {
               })
             },
             onClose: (code, reason) => {
-              if (ws === nextWs) {
-                ws = undefined
-                clearHeartbeats()
-                fragments.clear()
-                connAbort.abort()
-              }
+              if (ws !== nextWs) return
+              ws = undefined
+              clearHeartbeats()
+              fragments.clear()
+              connAbort.abort()
               if (!stopped) {
                 scheduleReconnect(`ws_closed:${String(code)}:${reason}`)
               }
             },
             onError: (err) => {
-              if (!stopped) handlers.onStatus('error', err.message)
+              if (ws !== nextWs || stopped) return
+              handlers.onStatus('error', err.message)
             },
           },
           { timeoutMs: 12_000, signal: connAbort.signal },
@@ -1572,6 +1563,13 @@ export const feishuWsDriver: ImChannelDriver = {
               code: 'scopes',
               message: `缺少必需租户权限：${missingScopes.join('、')}`,
               fixUrl: launcherUrl(apiBase, appId, { scopes: missingScopes, events: [], callbacks: [] }),
+            })
+          }
+          if (!RESOURCE_READ_SCOPES.some((s) => grantedScopes.has(s))) {
+            issues.push({
+              code: 'image_receive_scope',
+              message: '缺少消息资源读取权限（im:message:readonly），机器人将无法接收用户发送的图片',
+              fixUrl: launcherUrl(apiBase, appId, { scopes: ['im:message:readonly'], events: [], callbacks: [] }),
             })
           }
           const eventInfos = Array.isArray(published['event_infos']) ? published['event_infos'] : []

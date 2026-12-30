@@ -158,6 +158,36 @@ export function WorkbenchPage({
 
   const entMode = status?.enterprise?.mode
   const entUser = status?.enterprise?.user
+  const pluginsListForPoll = Array.isArray(plugins) ? plugins : []
+  const hasRetryablePendingPlugin = pluginsListForPoll.some(
+    p => isPluginActionRequired(p) && !(p.lastError !== undefined && p.retryable === false),
+  )
+  const onLoadPluginsRef = useRef<(() => Promise<void>) | null>(onLoadPlugins ?? null)
+  onLoadPluginsRef.current = onLoadPlugins ?? null
+  const onRefreshStatusRef = useRef<(() => Promise<void>) | null>(onRefreshStatus)
+  onRefreshStatusRef.current = onRefreshStatus
+
+  useEffect(() => {
+    if (bridge.platform !== 'web' || entMode !== 'server' || entUser === undefined || !hasRetryablePendingPlugin) return
+    let active = true
+    let inFlight = false
+    const timer = setInterval(() => {
+      if (!active || inFlight) return
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      inFlight = true
+      void Promise.all([
+        onLoadPluginsRef.current?.(),
+        onRefreshStatusRef.current?.(),
+      ]).catch(() => undefined).finally(() => {
+        inFlight = false
+      })
+    }, 5_000)
+    return () => {
+      active = false
+      clearInterval(timer)
+    }
+  }, [bridge.platform, entMode, entUser, hasRetryablePendingPlugin])
+
   useEffect(() => {
     if (entMode !== 'server' || entUser === undefined) return
     if (activeTabRef.current === 'overview' || activeTabRef.current === 'quotas') {

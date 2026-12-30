@@ -8,7 +8,7 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { realpathSync } from 'node:fs'
+import { readFileSync, realpathSync, statSync } from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
 import { isAbsolute, join, relative, resolve } from 'node:path'
@@ -27,11 +27,18 @@ import type {
   SessionControllerLike,
   SessionEventLike,
   SessionLike,
+  SessionPromptContentPartLike,
   SessionTelemetryRecordLike,
 } from './types.ts'
 
 export interface HostSessionRunnerHandle {
   cleanup(): Promise<void>
+}
+
+interface HostInputImageRef {
+  fileName: string
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
+  filePath: string
 }
 
 interface HostRunExecuteMessage {
@@ -40,6 +47,7 @@ interface HostRunExecuteMessage {
   dshSessionId: string
   prompt: string
   permissionMode?: string
+  inputImages?: HostInputImageRef[]
 }
 
 interface HostRunCancelMessage {
@@ -53,6 +61,8 @@ const MAX_SSE_BUFFER_BYTES = 1024 * 1024
 const MAX_EVENT_PAYLOAD_BYTES = 60 * 1024
 const MAX_ASSISTANT_REPLY_BYTES = 16 * 1024
 const MAX_PRESENTED_ARTIFACTS_PER_RUN = 100
+const MAX_INPUT_IMAGE_BYTES = 10 * 1024 * 1024
+const VALID_INPUT_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 const RECONNECT_MIN_MS = 1_000
 const RECONNECT_MAX_MS = 15_000
 
@@ -204,6 +214,27 @@ function postToBridge(
     req.once('error', rejectPost)
     req.end(payload)
   })
+}
+
+function readAllowedHostInputImage(
+  img: unknown,
+  allowedRoots: readonly string[],
+): SessionPromptContentPartLike | undefined {
+  if (allowedRoots.length === 0 || img === null || typeof img !== 'object') return undefined
+  const rec = img as { mimeType?: unknown; filePath?: unknown; fileName?: unknown }
+  if (typeof rec.mimeType !== 'string' || !VALID_INPUT_IMAGE_MIMES.has(rec.mimeType)) return undefined
+  if (typeof rec.filePath !== 'string' || rec.filePath.trim() === '') return undefined
+  const realImg = realpathSync(resolve(rec.filePath))
+  if (!allowedRoots.some((root) => isPathInsideRoot(realImg, root))) return undefined
+  const st = statSync(realImg)
+  if (!st.isFile() || st.size === 0 || st.size > MAX_INPUT_IMAGE_BYTES) return undefined
+  const buf = readFileSync(realImg)
+  return {
+    type: 'image',
+    mediaType: rec.mimeType as 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif',
+    data: buf.toString('base64'),
+    name: typeof rec.fileName === 'string' && rec.fileName.trim() !== '' ? rec.fileName.trim() : 'image',
+  }
 }
 
 export function attachHostSessionRunnerModule(
@@ -519,12 +550,68 @@ export function attachHostSessionRunnerModule(
       if (runAc.signal.aborted) {
         markAbortedOutcome()
       } else {
-        await controller.prompt({
-          sessionId: msg.dshSessionId,
-          requestId,
-          content: [{ type: 'text', text: msg.prompt }],
-          mode: 'queue',
-        }, runAc.signal)
+        const promptContent: SessionPromptContentPartLike[] = [{ type: 'text', text: msg.prompt }]
+        if (Array.isArray(msg.inputImages) && msg.inputImages.length > 0) {
+          const allowedRoots: string[] = []
+          const rawRoots = [
+            ...(config.allowedArtifactRoots ?? []),
+            ...(config.workDir !== undefined && config.workDir.trim() !== '' ? [config.workDir.trim()] : []),
+            ...(agent.session.header?.cwd !== undefined && agent.session.header.cwd !== '' ? [agent.session.header.cwd] : []),
+          ]
+          for (const root of rawRoots) {
+            let resolved: string | undefined
+            try {
+              resolved = realpathSync(resolve(root))
+            } catch (_missingRoot) {
+              // Skip roots that do not exist yet.
+            }
+            if (resolved !== undefined && !allowedRoots.includes(resolved)) allowedRoots.push(resolved)
+          }
+          for (const img of msg.inputImages.slice(0, 4)) {
+            let part: SessionPromptContentPartLike | undefined
+            try {
+              part = readAllowedHostInputImage(img, allowedRoots)
+            } catch (_unreadableImg) {
+              // Skip unreadable image file so text prompt still proceeds.
+            }
+            if (part !== undefined) promptContent.push(part)
+          }
+        }
+        try {
+          await controller.prompt({
+            sessionId: msg.dshSessionId,
+            requestId,
+            content: promptContent,
+            mode: 'queue',
+          }, runAc.signal)
+        } catch (promptErr) {
+          const errMsg = promptErr instanceof Error ? promptErr.message : String(promptErr)
+          const detailVal = typeof promptErr === 'object' && promptErr !== null ? Reflect.get(promptErr, 'detail') : undefined
+          const detailReason = detailVal !== null && typeof detailVal === 'object'
+            ? String(Reflect.get(detailVal, 'reason') ?? '')
+            : typeof detailVal === 'string'
+              ? detailVal
+              : ''
+          const errCode = typeof promptErr === 'object' && promptErr !== null ? String(Reflect.get(promptErr, 'code') ?? '') : ''
+          const unsupportedImages = promptContent.length > 1 && (
+            errMsg.includes('MODEL_DOES_NOT_SUPPORT_IMAGES')
+            || errMsg.includes('does not support image input')
+            || detailReason.includes('MODEL_DOES_NOT_SUPPORT_IMAGES')
+            || errCode.includes('MODEL_DOES_NOT_SUPPORT_IMAGES')
+          )
+          if (!unsupportedImages) throw promptErr
+          const fallbackRequestId = `${requestId}-text-fallback`
+          runEntry.requestId = fallbackRequestId
+          await controller.prompt({
+            sessionId: msg.dshSessionId,
+            requestId: fallbackRequestId,
+            content: [{
+              type: 'text',
+              text: `${msg.prompt}\n\n[系统提示：当前会话模型不支持原生图片视觉输入，上述图片已保存在工作区路径中，请向用户说明当前模型不支持直接查看图片并告知保存路径。]`,
+            }],
+            mode: 'queue',
+          }, runAc.signal)
+        }
 
         const waitIdleWithAbort = (): Promise<void> => new Promise<void>((resolveWait) => {
           if (runAc.signal.aborted) {
@@ -661,6 +748,7 @@ export function attachHostSessionRunnerModule(
         dshSessionId: msg.dshSessionId,
         prompt: msg.prompt,
         ...(typeof msg.permissionMode === 'string' ? { permissionMode: msg.permissionMode } : {}),
+        ...(Array.isArray(msg.inputImages) && msg.inputImages.length > 0 ? { inputImages: msg.inputImages } : {}),
       })
     } else if (msg.type === 'cancel' && typeof msg.runId === 'string') {
       const running = activeRunControllers.get(msg.runId)

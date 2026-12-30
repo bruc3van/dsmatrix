@@ -27,6 +27,7 @@ import { HttpError } from '../http.ts'
 import type { Role, Store, User } from '../store.ts'
 import type { WebWorkspaceRow, WebWorkspaceStore } from '../web-workspace-store.ts'
 import { isEligibleImMember, type ImIdentityResolver } from './identity.ts'
+import { attachInputAttachmentsToQueueItem, attachInputAttachmentsToRun, bindQueuedInputAttachmentsToRun, prepareAuthorizedInboundAttachments, type StoredInboundAttachment } from './inbound-attachments.ts'
 import type { ImOutbound } from './outbound.ts'
 import {
   ACTIVE_IM_RUN_STATUSES,
@@ -225,6 +226,7 @@ export function createImDispatch(deps: ImDispatchDeps) {
     replyHandle?: ReplyHandle
     claimToken?: string
     queueItemId?: string
+    storedAttachments?: readonly StoredInboundAttachment[]
   }): Promise<{
     runId: string | null
     cancelledByStop?: boolean
@@ -281,15 +283,21 @@ export function createImDispatch(deps: ImDispatchDeps) {
     }
 
     const serializedReplyHandle = input.replyHandle !== undefined ? JSON.stringify(input.replyHandle) : null
+    const onInsertedInTx = input.queueItemId !== undefined
+      ? (tx: Db, runId: string) => bindQueuedInputAttachmentsToRun(tx, tenantId, input.queueItemId as string, runId).then(() => undefined)
+      : (input.storedAttachments !== undefined && input.storedAttachments.length > 0
+          ? (tx: Db, runId: string, now: number) => attachInputAttachmentsToRun(tx, tenantId, runId, input.storedAttachments as readonly StoredInboundAttachment[], now)
+          : undefined)
     let run: TaskRunRow | undefined = existingBefore
     if (run === undefined) {
-      if (targetDev !== null && targetDev !== '') {
+      const hasDev = targetDev !== null && targetDev !== ''
+      if (hasDev || (ws !== undefined && deps.hasOrchestrator())) {
         run = await automationStore.createMemberRun({
           userId: input.person.id,
           triggeredBy: input.person.id,
-          targetDeviceId: targetDev,
+          ...(hasDev ? { targetDeviceId: targetDev } : {}),
           ...(ws !== undefined ? { targetWorkspaceId: ws.id } : {}),
-          ...(effectiveSessionId !== undefined ? { dshSessionId: effectiveSessionId } : {}),
+          ...(hasDev && effectiveSessionId !== undefined ? { dshSessionId: effectiveSessionId } : {}),
           prompt: input.prompt,
           triggerKind: 'im',
           imProvider: input.provider,
@@ -300,26 +308,14 @@ export function createImDispatch(deps: ImDispatchDeps) {
           imSessionVersion: currentSessionVersion,
           ...(input.queueItemId !== undefined ? { imQueueItemId: input.queueItemId } : {}),
           imReplyHandleJson: serializedReplyHandle,
-        })
-      } else if (ws !== undefined && deps.hasOrchestrator()) {
-        run = await automationStore.createMemberRun({
-          userId: input.person.id,
-          triggeredBy: input.person.id,
-          targetWorkspaceId: ws.id,
-          prompt: input.prompt,
-          triggerKind: 'im',
-          imProvider: input.provider,
-          imChatId: input.externalChatId,
-          imAccountId: input.accountId,
-          imThreadId: input.threadId,
-          imSessionId: input.session.id,
-          imSessionVersion: currentSessionVersion,
-          ...(input.queueItemId !== undefined ? { imQueueItemId: input.queueItemId } : {}),
-          imReplyHandleJson: serializedReplyHandle,
+          ...(onInsertedInTx !== undefined ? { onInsertedInTx } : {}),
         })
       }
     }
     if (run === undefined) return { runId: null }
+    if (existingBefore !== undefined && input.queueItemId !== undefined) {
+      await bindQueuedInputAttachmentsToRun(db, tenantId, input.queueItemId, run.id)
+    }
 
     const resolvedRun = await resolveCurrentRunForQueueRecovery(run)
     if (input.queueItemId !== undefined && !ACTIVE_RUN_STATUSES.has(resolvedRun.status)) {
@@ -593,7 +589,7 @@ export function createImDispatch(deps: ImDispatchDeps) {
   }
 
   async function handleInboundCore(event: CanonicalInboundEvent, provider: ImProvider): Promise<ImDispatchResult> {
-    if (event.externalChatId === '' || (event.text === '' && event.cardAction === undefined)) {
+    if (event.externalChatId === '' || (event.text === '' && event.cardAction === undefined && (event.attachments?.length ?? 0) === 0)) {
       return { ok: true, dispatched: false, ignored: true }
     }
 
@@ -839,29 +835,28 @@ export function createImDispatch(deps: ImDispatchDeps) {
         if (jobOwner === undefined || jobOwner.status !== 'active') {
           return { ok: true, dispatched: false, reason: 'job_owner_inactive' }
         }
-        const cleanedText = event.text.replace(/^(?:@[^\s]+\s+)+/u, '').trim()
-        const wantsAppend = Number(binding.allow_prompt_override ?? 0) === 1 && cleanedText !== ''
+        const allowAppend = Number(binding.allow_prompt_override ?? 0) === 1
+        const prepared = allowAppend
+          ? await prepareAuthorizedInboundAttachments({ db, tenantId, artifactsDir: config.artifactsDir, provider, text: event.text, attachments: event.attachments })
+          : { abort: false as const, stored: [], failed: [], effectiveText: event.text }
+        if (prepared.abort) {
+          await replyNotice(event, '图片接收失败', prepared.notice)
+          return { ok: true, dispatched: false, reason: prepared.reason }
+        }
+        const cleanedText = prepared.effectiveText.replace(/^(?:@[^\s]+\s+)+/u, '').trim()
+        const wantsAppend = allowAppend && cleanedText !== ''
         if (wantsAppend && cleanedText.length > MAX_IM_PROMPT_APPEND_CHARS) {
-          await replyNotice(
-            event,
-            '附加说明超过长度限制',
-            `群聊附加说明最多支持 ${String(MAX_IM_PROMPT_APPEND_CHARS)} 字符，请精简后重试。`,
-          )
+          await replyNotice(event, '附加说明超过长度限制', `群聊附加说明最多支持 ${String(MAX_IM_PROMPT_APPEND_CHARS)} 字符，请精简后重试。`)
           return { ok: true, dispatched: false, reason: 'prompt_append_too_long' }
         }
         const run = await automationStore.enqueueRunForJob(job, 'im', verifiedSender.id, Date.now(), {
-          imProvider: provider,
-          imChatId: event.externalChatId,
-          imAccountId: event.accountId,
-          imThreadId: event.threadId,
+          imProvider: provider, imChatId: event.externalChatId, imAccountId: event.accountId, imThreadId: event.threadId,
           imReplyHandleJson: event.replyHandle !== undefined ? JSON.stringify(event.replyHandle) : null,
           ...(wantsAppend ? { promptAppend: cleanedText, promptAppendHeader: 'IM 群聊附加上下文' } : {}),
+          ...(prepared.stored.length > 0 ? { onInsertedInTx: (tx, runId, now) => attachInputAttachmentsToRun(tx, tenantId, runId, prepared.stored, now) } : {}),
         })
         await store.audit({
-          actorType: 'user',
-          actorId: verifiedSender.id,
-          action: 'im_gateway.dispatched',
-          target: binding.id,
+          actorType: 'user', actorId: verifiedSender.id, action: 'im_gateway.dispatched', target: binding.id,
           detail: { provider, accountId: event.accountId, externalChatId: event.externalChatId, targetKind: 'service_job', runId: run.id },
         }).catch(() => undefined)
         await replyAck(event, `已触发企业定时任务「${job.name}」，完成后将回推结果。`, undefined, `run:${run.id}`)
@@ -870,34 +865,24 @@ export function createImDispatch(deps: ImDispatchDeps) {
 
       if (binding.target_kind === 'computer_node' && binding.target_device_id !== null) {
         const targetPerson = await store.user(binding.target_user_id)
-        if (!isEligibleImMember(targetPerson)) {
-          return { ok: true, dispatched: false, reason: 'target_user_inactive' }
+        if (!isEligibleImMember(targetPerson)) return { ok: true, dispatched: false, reason: 'target_user_inactive' }
+        const devRow = await db.get<{ status: string }>('SELECT status FROM devices WHERE tenant_id = $1 AND id = $2', [tenantId, binding.target_device_id])
+        if (devRow === undefined || devRow.status !== 'active') return { ok: true, dispatched: false, reason: 'target_device_inactive' }
+        const prepared = await prepareAuthorizedInboundAttachments({ db, tenantId, artifactsDir: config.artifactsDir, provider, text: event.text, attachments: event.attachments })
+        if (prepared.abort) {
+          await replyNotice(event, '图片接收失败', prepared.notice)
+          return { ok: true, dispatched: false, reason: prepared.reason }
         }
-        const devRow = await db.get<{ status: string }>(
-          'SELECT status FROM devices WHERE tenant_id = $1 AND id = $2',
-          [tenantId, binding.target_device_id],
-        )
-        if (devRow === undefined || devRow.status !== 'active') {
-          return { ok: true, dispatched: false, reason: 'target_device_inactive' }
-        }
-        const cleanedText = event.text.replace(/^(?:@[^\s]+\s+)+/u, '').trim()
+        const cleanedText = prepared.effectiveText.replace(/^(?:@[^\s]+\s+)+/u, '').trim()
         const run = await automationStore.createMemberRun({
-          userId: binding.target_user_id,
-          triggeredBy: verifiedSender.id,
-          targetDeviceId: binding.target_device_id,
-          prompt: cleanedText || event.text,
-          triggerKind: 'im',
-          imProvider: provider,
-          imChatId: event.externalChatId,
-          imAccountId: event.accountId,
-          imThreadId: event.threadId,
+          userId: binding.target_user_id, triggeredBy: verifiedSender.id, targetDeviceId: binding.target_device_id,
+          prompt: cleanedText || prepared.effectiveText, triggerKind: 'im',
+          imProvider: provider, imChatId: event.externalChatId, imAccountId: event.accountId, imThreadId: event.threadId,
           imReplyHandleJson: event.replyHandle !== undefined ? JSON.stringify(event.replyHandle) : null,
+          ...(prepared.stored.length > 0 ? { onInsertedInTx: (tx, runId, now) => attachInputAttachmentsToRun(tx, tenantId, runId, prepared.stored, now) } : {}),
         })
         await store.audit({
-          actorType: 'user',
-          actorId: verifiedSender.id,
-          action: 'im_gateway.dispatched',
-          target: binding.id,
+          actorType: 'user', actorId: verifiedSender.id, action: 'im_gateway.dispatched', target: binding.id,
           detail: { provider, accountId: event.accountId, externalChatId: event.externalChatId, targetKind: 'computer_node', runId: run.id },
         }).catch(() => undefined)
         await replyAck(event, '任务已派发至受控电脑节点，完成后将回推结果。', undefined, `run:${run.id}`)
@@ -991,14 +976,18 @@ export function createImDispatch(deps: ImDispatchDeps) {
       return { ok: true, dispatched: false, reason: 'stopped' }
     }
 
-    // Atomically reserve active slot or enqueue message into FIFO session queue.
+    const prepared = await prepareAuthorizedInboundAttachments({ db, tenantId, artifactsDir: config.artifactsDir, provider, text: event.text, attachments: event.attachments })
+    if (prepared.abort) {
+      await replyNotice(event, '图片接收失败', prepared.notice, session.id)
+      return { ok: true, dispatched: false, reason: prepared.reason }
+    }
+    const effectivePrompt = prepared.effectiveText
+    // Atomically reserve active slot or enqueue message (with attachments) into FIFO session queue.
     const slot = await imStore.checkOrQueueSessionMessage({
-      sessionId: session.id,
-      activeStatuses: ACTIVE_RUN_STATUSES,
-      messageId: event.messageId,
-      prompt: event.text,
-      userId: senderPerson.id,
+      sessionId: session.id, activeStatuses: ACTIVE_RUN_STATUSES,
+      messageId: event.messageId, prompt: effectivePrompt, userId: senderPerson.id,
       ...(event.replyHandle !== undefined ? { replyHandle: event.replyHandle } : {}),
+      ...(prepared.stored.length > 0 ? { onQueuedInTx: (tx, queueItemId, now) => attachInputAttachmentsToQueueItem(tx, tenantId, queueItemId, prepared.stored, now) } : {}),
     })
     if (slot.kind === 'queue_full') {
       await replyNotice(event, '排队已满', '当前会话已有 10 条待执行消息，请等待执行完成或发送 /stop。', session.id)
@@ -1008,18 +997,13 @@ export function createImDispatch(deps: ImDispatchDeps) {
       await replyNotice(event, '已加入任务队列', `当前任务执行中，已加入排队（第 ${String(slot.position)} 位）。`, session.id)
       return { ok: true, dispatched: false, queued: true, queuePosition: slot.position }
     }
-
     let result: { runId: string | null; cancelledByStop?: boolean; resetNotice?: string; wakingWorkspace?: boolean }
     try {
       result = await dispatchWorkspaceRun({
-        person: senderPerson,
-        session: slot.session,
-        prompt: event.text,
-        provider,
-        accountId: event.accountId,
-        externalChatId: event.externalChatId,
-        threadId: event.threadId,
+        person: senderPerson, session: slot.session, prompt: effectivePrompt,
+        provider, accountId: event.accountId, externalChatId: event.externalChatId, threadId: event.threadId,
         claimToken: slot.claimToken,
+        ...(prepared.stored.length > 0 ? { storedAttachments: prepared.stored } : {}),
         ...(event.replyHandle !== undefined ? { replyHandle: event.replyHandle } : {}),
       })
     } catch (dispatchErr) {

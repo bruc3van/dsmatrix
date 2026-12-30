@@ -279,8 +279,13 @@ export async function createImGatewayServer(options: ImGatewayServerOptions): Pr
         const body = await readJsonBody(req)
         const accountId = typeof body['accountId'] === 'string' ? body['accountId'].trim() : ''
         const provider = typeof body['provider'] === 'string' ? body['provider'].trim() : ''
+        const enabled = body['enabled'] !== false
+        if (accountId !== '' && enabled && reconciler.accountState(accountId) === undefined) {
+          await reconciler.reconcileNow().catch(() => undefined)
+        }
         // Only short-circuit providers where an extra live probe would kick the active connection or poll stream.
         if (accountId !== '' && (provider === 'wecom' || provider === 'weixin') && reconciler.hasHealthyConnection(accountId)) {
+          await reconciler.syncAccountStatusNow(accountId).catch(() => undefined)
           sendJson(res, 200, { status: 'ready', issues: [] })
           return
         }
@@ -296,6 +301,25 @@ export async function createImGatewayServer(options: ImGatewayServerOptions): Pr
           ? body['endpoints'] as Record<string, string>
           : undefined
         const report = await driver.doctor(credentials, endpoints)
+        if (accountId !== '' && enabled) {
+          const live = reconciler.accountState(accountId)
+          if (live?.healthy === true) {
+            await reconciler.syncAccountStatusNow(accountId).catch(() => undefined)
+          } else {
+            const detail = live?.lastError
+              ? `IM 网关长连接未就绪（${live.status}）：${live.lastError}`
+              : `IM 网关长连接尚未建立（当前状态：${live?.status ?? 'disconnected'}），请检查 im-gateway 容器日志及回调地址 DSMATRIX_IM_SERVER_CALLBACK_URL`
+            const issues = [
+              ...report.issues,
+              { code: 'gateway_disconnected', message: detail },
+            ]
+            sendJson(res, 200, {
+              status: report.status === 'error' ? 'error' : 'incomplete',
+              issues,
+            })
+            return
+          }
+        }
         sendJson(res, 200, report)
         return
       }

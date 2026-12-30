@@ -9,6 +9,7 @@
     ".": "./src/index.ts",
     "./patch-yaml": "./src/patch-yaml.ts",
     "./bundled-seat": "./src/bundled-seat.ts",
+    "./plugin-scheduler": "./src/plugin-scheduler.ts",
     "./plugin-sync": "./src/plugin-sync.ts",
     "./reconcile": "./src/reconcile.ts"
   },

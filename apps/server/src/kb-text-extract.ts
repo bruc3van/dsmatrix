@@ -14,13 +14,14 @@ import { inflateRaw } from 'node:zlib'
 const inflateRawAsync = promisify(inflateRaw)
 
 export const MAX_SEARCH_BODY_BYTES = 512 * 1024
-const MAX_OPENXML_FILE_BYTES = 32 * 1024 * 1024
-const MAX_OPENXML_ENTRIES = 500
+const MAX_OPENXML_ENTRIES = 2000
 const MAX_OPENXML_CD_BYTES = 4 * 1024 * 1024
 const MAX_OPENXML_UNCOMPRESSED_TOTAL = 4 * 1024 * 1024
 const MAX_OPENXML_ENTRY_BYTES = 2 * 1024 * 1024
 
 const EOCD_SIG = 0x06054b50
+const ZIP64_EOCD_LOCATOR_SIG = 0x07064b50
+const ZIP64_EOCD_SIG = 0x06064b50
 const CD_SIG = 0x02014b50
 const LFH_SIG = 0x04034b50
 
@@ -125,19 +126,24 @@ function stripXmlToText(xml: string): string {
 }
 
 function stripIncompleteTrailingUtf8(buf: Buffer): Buffer {
-  let end = buf.length
-  while (end > 0 && ((buf[end - 1] ?? 0) & 0xc0) === 0x80) end -= 1
-  if (end > 0) {
-    const lead = buf[end - 1] ?? 0
-    if ((lead & 0x80) !== 0) {
-      let seqLen = 1
-      if ((lead & 0xe0) === 0xc0) seqLen = 2
-      else if ((lead & 0xf0) === 0xe0) seqLen = 3
-      else if ((lead & 0xf8) === 0xf0) seqLen = 4
-      if (end - 1 + seqLen > buf.length) end -= 1
+  let leadIdx = buf.length
+  let cont = 0
+  while (leadIdx > 0 && cont < 3 && ((buf[leadIdx - 1] ?? 0) & 0xc0) === 0x80) {
+    leadIdx -= 1
+    cont += 1
+  }
+  if (leadIdx > 0) {
+    const lead = buf[leadIdx - 1] ?? 0
+    const seqLen = (lead & 0x80) === 0 ? 1
+      : (lead & 0xe0) === 0xc0 ? 2
+        : (lead & 0xf0) === 0xe0 ? 3
+          : (lead & 0xf8) === 0xf0 ? 4
+            : 0
+    if (seqLen > 1 && cont + 1 < seqLen) {
+      return buf.subarray(0, leadIdx - 1)
     }
   }
-  return buf.subarray(0, end)
+  return buf
 }
 
 function truncateUtf8(text: string, maxBytes: number): string {
@@ -181,9 +187,57 @@ async function readHandleSlice(fh: FileHandle, offset: number, length: number): 
   return buf.subarray(0, pos)
 }
 
+function toSafeZipInt(value: bigint): number | undefined {
+  if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) return undefined
+  return Number(value)
+}
+
+function parseZip64ExtraField(
+  extraBuf: Buffer,
+  needUncomp: boolean,
+  needComp: boolean,
+  needLfhOff: boolean,
+): { uncompSize?: number; compSize?: number; lfhOff?: number } | undefined {
+  let cursor = 0
+  while (cursor + 4 <= extraBuf.length) {
+    const headerId = extraBuf.readUInt16LE(cursor)
+    const dataSize = extraBuf.readUInt16LE(cursor + 2)
+    const fieldStart = cursor + 4
+    const fieldEnd = fieldStart + dataSize
+    if (fieldEnd > extraBuf.length) return undefined
+    if (headerId === 0x0001) {
+      let off = fieldStart
+      const out: { uncompSize?: number; compSize?: number; lfhOff?: number } = {}
+      if (needUncomp) {
+        if (off + 8 > fieldEnd) return undefined
+        const parsed = toSafeZipInt(extraBuf.readBigUInt64LE(off))
+        if (parsed === undefined) return undefined
+        out.uncompSize = parsed
+        off += 8
+      }
+      if (needComp) {
+        if (off + 8 > fieldEnd) return undefined
+        const parsed = toSafeZipInt(extraBuf.readBigUInt64LE(off))
+        if (parsed === undefined) return undefined
+        out.compSize = parsed
+        off += 8
+      }
+      if (needLfhOff) {
+        if (off + 8 > fieldEnd) return undefined
+        const parsed = toSafeZipInt(extraBuf.readBigUInt64LE(off))
+        if (parsed === undefined) return undefined
+        out.lfhOff = parsed
+      }
+      return out
+    }
+    cursor = fieldEnd
+  }
+  return undefined
+}
+
 async function extractOpenXmlFromReader(reader: RandomAccessReader, ext: string): Promise<string> {
   const totalSize = reader.size
-  if (totalSize < 22 || totalSize > MAX_OPENXML_FILE_BYTES) return ''
+  if (totalSize < 22) return ''
 
   const tailLen = Math.min(totalSize, 65_557)
   const tailStart = totalSize - tailLen
@@ -198,12 +252,34 @@ async function extractOpenXmlFromReader(reader: RandomAccessReader, ext: string)
     }
   }
   if (eocdRel < 0) return ''
-  if (tailBuf.readUInt16LE(eocdRel + 4) !== 0 || tailBuf.readUInt16LE(eocdRel + 6) !== 0) return ''
+  const eocdAbs = tailStart + eocdRel
 
-  const totalEntries = tailBuf.readUInt16LE(eocdRel + 10)
-  const cdSize = tailBuf.readUInt32LE(eocdRel + 12)
-  const cdOffset = tailBuf.readUInt32LE(eocdRel + 16)
-  if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) return ''
+  let diskNo = tailBuf.readUInt16LE(eocdRel + 4)
+  let cdDiskNo = tailBuf.readUInt16LE(eocdRel + 6)
+  let totalEntries = tailBuf.readUInt16LE(eocdRel + 10)
+  let cdSize = tailBuf.readUInt32LE(eocdRel + 12)
+  let cdOffset = tailBuf.readUInt32LE(eocdRel + 16)
+
+  if (diskNo === 0xffff || cdDiskNo === 0xffff || totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    if (eocdAbs < 20) return ''
+    const locatorBuf = await reader.readSlice(eocdAbs - 20, 20)
+    if (locatorBuf.length < 20 || locatorBuf.readUInt32LE(0) !== ZIP64_EOCD_LOCATOR_SIG) return ''
+    if (locatorBuf.readUInt32LE(4) !== 0 || locatorBuf.readUInt32LE(16) > 1) return ''
+    const eocd64Offset = toSafeZipInt(locatorBuf.readBigUInt64LE(8))
+    if (eocd64Offset === undefined || eocd64Offset + 56 > eocdAbs - 20) return ''
+    const eocd64Buf = await reader.readSlice(eocd64Offset, 56)
+    if (eocd64Buf.length < 56 || eocd64Buf.readUInt32LE(0) !== ZIP64_EOCD_SIG) return ''
+    diskNo = eocd64Buf.readUInt32LE(16)
+    cdDiskNo = eocd64Buf.readUInt32LE(20)
+    const entries64 = toSafeZipInt(eocd64Buf.readBigUInt64LE(32))
+    const cdSize64 = toSafeZipInt(eocd64Buf.readBigUInt64LE(40))
+    const cdOffset64 = toSafeZipInt(eocd64Buf.readBigUInt64LE(48))
+    if (entries64 === undefined || cdSize64 === undefined || cdOffset64 === undefined) return ''
+    totalEntries = entries64
+    cdSize = cdSize64
+    cdOffset = cdOffset64
+  }
+  if (diskNo !== 0 || cdDiskNo !== 0) return ''
   if (totalEntries > MAX_OPENXML_ENTRIES || cdSize > MAX_OPENXML_CD_BYTES || cdOffset + cdSize > totalSize) return ''
 
   const cdBuf = await reader.readSlice(cdOffset, cdSize)
@@ -215,19 +291,36 @@ async function extractOpenXmlFromReader(reader: RandomAccessReader, ext: string)
     if (cdBuf.readUInt32LE(pos) !== CD_SIG) return ''
     const flags = cdBuf.readUInt16LE(pos + 8)
     const method = cdBuf.readUInt16LE(pos + 10)
-    const compSize = cdBuf.readUInt32LE(pos + 20)
-    const uncompSize = cdBuf.readUInt32LE(pos + 24)
+    let compSize = cdBuf.readUInt32LE(pos + 20)
+    let uncompSize = cdBuf.readUInt32LE(pos + 24)
     const nameLen = cdBuf.readUInt16LE(pos + 28)
     const extraLen = cdBuf.readUInt16LE(pos + 30)
     const commentLen = cdBuf.readUInt16LE(pos + 32)
-    const lfhOff = cdBuf.readUInt32LE(pos + 42)
+    let lfhOff = cdBuf.readUInt32LE(pos + 42)
     const headerEnd = pos + 46 + nameLen + extraLen + commentLen
     if (headerEnd > cdSize) return ''
     if ((flags & 0x0001) === 0) {
       const nameBuf = cdBuf.subarray(pos + 46, pos + 46 + nameLen)
       const name = (flags & 0x0800) !== 0 ? nameBuf.toString('utf8') : nameBuf.toString('latin1')
-      if (wantsOpenXmlEntry(ext, name) && uncompSize <= MAX_OPENXML_ENTRY_BYTES && compSize <= MAX_OPENXML_ENTRY_BYTES) {
-        matched.push({ name, method, compSize, uncompSize, lfhOff })
+      if (wantsOpenXmlEntry(ext, name)) {
+        const needUncomp = uncompSize === 0xffffffff
+        const needComp = compSize === 0xffffffff
+        const needLfhOff = lfhOff === 0xffffffff
+        let zip64Ok = true
+        if (needUncomp || needComp || needLfhOff) {
+          const extraBuf = cdBuf.subarray(pos + 46 + nameLen, pos + 46 + nameLen + extraLen)
+          const z64 = parseZip64ExtraField(extraBuf, needUncomp, needComp, needLfhOff)
+          if (z64 === undefined) {
+            zip64Ok = false
+          } else {
+            if (z64.uncompSize !== undefined) uncompSize = z64.uncompSize
+            if (z64.compSize !== undefined) compSize = z64.compSize
+            if (z64.lfhOff !== undefined) lfhOff = z64.lfhOff
+          }
+        }
+        if (zip64Ok && uncompSize <= MAX_OPENXML_ENTRY_BYTES && compSize <= MAX_OPENXML_ENTRY_BYTES) {
+          matched.push({ name, method, compSize, uncompSize, lfhOff })
+        }
       }
     }
     pos = headerEnd
@@ -313,7 +406,6 @@ export async function extractSearchableText(filePath: string, relPath: string): 
     const info = await stat(filePath)
     if (!info.isFile() || info.size === 0) return ''
     if (OPENXML_EXTENSIONS.has(ext)) {
-      if (info.size > MAX_OPENXML_FILE_BYTES) return ''
       const fh = await open(filePath, 'r')
       try {
         return await extractOpenXmlFromReader({

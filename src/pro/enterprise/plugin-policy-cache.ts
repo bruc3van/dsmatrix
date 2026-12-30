@@ -3,7 +3,7 @@ import { readFileSync, statSync } from 'node:fs'
 import { validateDesiredState, verifyDocument, type DesiredState, type PublicKeyRecord } from '@dsmatrix/protocol'
 import { writeAtomicFile } from '../atomic-file.ts'
 import { PLUGIN_MARKET_BUNDLE } from '../bundled-market/index.ts'
-import { LOCKED_PATCH_IDS } from './reconcile.ts'
+import { isCuaEffectivelyDisabled, LOCKED_PATCH_IDS } from './reconcile.ts'
 
 export const DESKTOP_PLUGIN_POLICY_ENV = 'DSH_DESKTOP_PLUGIN_POLICY'
 export const DESKTOP_PLUGIN_POLICY_KEY_ENV = 'DSH_DESKTOP_PLUGIN_POLICY_KEY'
@@ -56,7 +56,10 @@ export function verifyDesktopPluginPolicyHmac(
   return actualBuf.length === expectedBuf.length && timingSafeEqual(actualBuf, expectedBuf)
 }
 
-export function serializeDesktopPluginPolicy(state: DesiredState | undefined): SerializedDesktopPluginPolicy {
+export function serializeDesktopPluginPolicy(
+  state: DesiredState | undefined,
+  options?: { readonly enterpriseHostAvailable?: boolean; readonly forceCuaApprovalRequired?: boolean },
+): SerializedDesktopPluginPolicy {
   if (state === undefined) {
     return {
       available: false,
@@ -65,7 +68,10 @@ export function serializeDesktopPluginPolicy(state: DesiredState | undefined): S
       lockedIds: [...LOCKED_PATCH_IDS],
     }
   }
-  const lockedIds = [...LOCKED_PATCH_IDS]
+  const cuaDisabled = isCuaEffectivelyDisabled(state, options)
+  const lockedIds = cuaDisabled
+    ? [...LOCKED_PATCH_IDS]
+    : [...LOCKED_PATCH_IDS].filter(id => id !== 'ui-cua')
   if ((state.mcp?.length ?? 0) > 0 && !lockedIds.includes('mcp-manager')) {
     lockedIds.push('mcp-manager')
   }

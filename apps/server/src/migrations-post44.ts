@@ -1,0 +1,55 @@
+import type { Migration } from './migrations.ts'
+
+export const MIGRATIONS_POST44: readonly Migration[] = [
+  {
+    id: 45,
+    statements: [
+      'ALTER TABLE tenants ADD COLUMN kb_auto_sync_max_file_bytes BIGINT',
+      'ALTER TABLE kb_spaces ADD COLUMN auto_sync_max_file_bytes BIGINT',
+      `CREATE TABLE IF NOT EXISTS kb_upload_sessions (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        actor_type TEXT NOT NULL,
+        target_kind TEXT NOT NULL,
+        space_id TEXT NOT NULL,
+        rel_path TEXT NOT NULL,
+        title TEXT,
+        note TEXT,
+        summary TEXT,
+        tags_json TEXT,
+        expected_version BIGINT,
+        expected_revision BIGINT,
+        batch_commit INTEGER NOT NULL DEFAULT 1,
+        total_bytes BIGINT NOT NULL,
+        part_size_bytes INTEGER NOT NULL,
+        total_parts INTEGER NOT NULL,
+        expected_sha256 TEXT,
+        parts_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'uploading',
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL,
+        expires_at BIGINT NOT NULL)`,
+      'CREATE INDEX IF NOT EXISTS kb_upload_sessions_tenant_exp ON kb_upload_sessions (tenant_id, expires_at)',
+      'CREATE INDEX IF NOT EXISTS kb_upload_sessions_actor_status ON kb_upload_sessions (tenant_id, user_id, actor_type, status)',
+    ],
+  },
+  {
+    id: 46,
+    statements: [
+      `CREATE TABLE IF NOT EXISTS run_input_attachments (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        run_id TEXT,
+        queue_item_id TEXT,
+        file_name TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        size_bytes BIGINT NOT NULL,
+        created_at BIGINT NOT NULL)`,
+      'CREATE INDEX IF NOT EXISTS run_input_attachments_run ON run_input_attachments (tenant_id, run_id)',
+      'CREATE INDEX IF NOT EXISTS run_input_attachments_queue ON run_input_attachments (tenant_id, queue_item_id)',
+      'CREATE INDEX IF NOT EXISTS run_input_attachments_sha ON run_input_attachments (tenant_id, sha256)',
+    ],
+  },
+]

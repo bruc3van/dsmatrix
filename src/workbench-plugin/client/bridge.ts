@@ -240,6 +240,33 @@ export function createRemoteWorkbenchBridge(remote: RemoteWorkbenchApi): Desktop
       enterpriseMcps: async () => unwrapRemoteResult(await remote.getMcps()),
       setEnterpriseMcp: async ({ id, installed }) => unwrapRemoteResult(await remote.setMcpSubscription(id, installed)),
       enterprisePlugins: async () => unwrapRemoteResult(await remote.getPlugins()),
+      ...(typeof remote.installPlugin === 'function'
+        ? {
+            installEnterprisePlugin: async ({ name }) => (
+              typeof remote.installPlugin === 'function'
+                ? unwrapRemoteResult(await remote.installPlugin(name))
+                : { installed: false, error: 'unsupported' }
+            ),
+          }
+        : {}),
+      ...(typeof remote.removePlugin === 'function'
+        ? {
+            removeEnterprisePlugin: async ({ name }) => (
+              typeof remote.removePlugin === 'function'
+                ? unwrapRemoteResult(await remote.removePlugin(name))
+                : { removed: false, error: 'unsupported' }
+            ),
+          }
+        : {}),
+      ...(typeof remote.installAllPlugins === 'function'
+        ? {
+            installAllEnterprisePlugins: async () => (
+              typeof remote.installAllPlugins === 'function'
+                ? unwrapRemoteResult(await remote.installAllPlugins())
+                : { ok: false, attempted: 0, succeeded: 0, failed: 0, errors: ['unsupported'] }
+            ),
+          }
+        : {}),
       enterpriseQuotas: async () => unwrapRemoteResult(await remote.getQuotas()),
       enterpriseAccount: async () => unwrapRemoteResult(await remote.getAccount()),
       enterpriseSessions: async () => unwrapRemoteResult(await remote.listSessions()),
@@ -806,10 +833,27 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     }
   }
 
+  const refreshAfterReconnect = async (): Promise<void> => {
+    statusLoader.invalidate()
+    skillsLoader.invalidate()
+    submissionsLoader.invalidate()
+    mcpsLoader.invalidate()
+    pluginsLoader.invalidate()
+    quotasLoader.invalidate()
+    accountLoader.invalidate()
+    workspaceLoader.invalidate()
+    sessionsLoader.invalidate()
+    const status = await refreshStatus()
+    if (status?.enterprise !== undefined && status.enterprise.mode !== 'personal') {
+      await loadEnterpriseResources()
+    }
+  }
+
   return {
     bridge,
     store,
     init,
+    refreshAfterReconnect,
     refreshStatus,
     refreshUpdate,
     loadSkills,

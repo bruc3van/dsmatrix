@@ -62,6 +62,7 @@ import {
 import { resolveFencedManagedHomeDir } from '@dsmatrix/security-policy'
 import { buildEffectiveDlpRules, compileDlpEngine } from '@dsmatrix/security-policy/dlp'
 import { cleanupRunDirectory, type SpawnSpec } from './executor.ts'
+import { prepareDeviceRunInputMedia } from './input-attachments.ts'
 import { ensureSkillBundlesInDir } from './skill-cache.ts'
 import { rebaseDesiredStateServerOrigin } from './server-origin-rebase.ts'
 import { createLeaseMonitor, isTerminalLeaseError, submitCompletionWithRetry, type LeaseMonitorHandle } from './lease-guard.ts'
@@ -89,6 +90,7 @@ export interface DeviceRunCallbacks {
   postEvents(runId: string, leaseToken: string, body: RunnerEventsBatchRequest): Promise<{ accepted: number; duplicates: number }>
   complete(runId: string, leaseToken: string, body: RunnerCompleteRequest, signal?: AbortSignal): Promise<unknown>
   uploadArtifact?: (runId: string, leaseToken: string, relPath: string, data: Buffer, contentType: string) => Promise<unknown>
+  downloadInputAttachment?: (runId: string, leaseToken: string, attachmentId: string, expectedSha256: string, signal?: AbortSignal) => Promise<Buffer>
   fetchSkillBundle?: (sha256: string, signal?: AbortSignal) => Promise<Record<string, string>>
   createApproval?: (input: CreateApprovalRequestInput) => Promise<ApprovalRequestRecord>
   getApproval?: (id: string, waitMs?: number, signal?: AbortSignal) => Promise<ApprovalRequestRecord>
@@ -881,6 +883,10 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
     }
     hostRunnerReady = ready && callbacks.dispatchHostRun !== undefined && callbacks.hasHostSessionRunner?.() === true
   }
+  const persistentSessionsRoot = join(options.deviceDshHome, 'sessions')
+  const effectiveWorkDir = hasSessionId
+    ? (resolveRecordedSessionCwd(persistentSessionsRoot, run.dshSessionId, options.workingDirectoryMigration) ?? options.workDir)
+    : options.workDir
   const wantsHostSession = hasSessionId && (hasPreset || requireHost || hostRunnerReady)
 
   if (wantsHostSession) {
@@ -953,20 +959,12 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
         leaseLost = true
         cancelled = true
         leaseLostReason = leaseMonitor.lostReason ?? 'lease_expired'
-        outcome = {
-          dshSessionId: run.dshSessionId,
-          exitCode: 1,
-          cancelled: true,
-          finalReason: 'lease_lost',
-          errorSummary: `lease_lost:${leaseLostReason}`,
-        }
+        outcome = { dshSessionId: run.dshSessionId, exitCode: 1, cancelled: true, finalReason: 'lease_lost', errorSummary: `lease_lost:${leaseLostReason}` }
       } else {
-        const uploadArtifact = callbacks.uploadArtifact
+        const media = await prepareDeviceRunInputMedia({ run, workDir: effectiveWorkDir, downloadInputAttachment: callbacks.downloadInputAttachment, signal: runAbort.signal })
         outcome = await callbacks.dispatchHostRun({
-          runId: run.runId,
-          dshSessionId: run.dshSessionId as string,
-          prompt: run.prompt,
-          permissionMode: run.permissionMode,
+          runId: run.runId, dshSessionId: run.dshSessionId as string, prompt: media.prompt, permissionMode: run.permissionMode,
+          ...(media.inputImages.length > 0 ? { inputImages: media.inputImages } : {}),
         }, {
           signal: runAbort.signal,
           killGraceMs,
@@ -974,10 +972,10 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
             if (events.length === 0) return
             await callbacks.postEvents(run.runId, run.leaseToken, { events }).catch(() => undefined)
           },
-          ...(uploadArtifact !== undefined
+          ...(callbacks.uploadArtifact !== undefined
             ? {
                 onArtifact: async (relPath: string, data: Buffer, contentType: string) => {
-                  await uploadArtifact(run.runId, run.leaseToken, relPath, data, contentType)
+                  await callbacks.uploadArtifact?.(run.runId, run.leaseToken, relPath, data, contentType)
                 },
               }
             : {}),
@@ -1078,10 +1076,6 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
   const lockedOverlayPath = join(runDir, LOCKED_OVERLAY_FILENAME)
   const pluginPolicyPath = join(runDir, 'plugin-policy.json')
   const pluginPolicyKeyHex = randomBytes(32).toString('hex')
-  const persistentSessionsRoot = join(options.deviceDshHome, 'sessions')
-  const effectiveWorkDir = hasSessionId
-    ? (resolveRecordedSessionCwd(persistentSessionsRoot, run.dshSessionId, options.workingDirectoryMigration) ?? options.workDir)
-    : options.workDir
 
   mkdirSync(runDshHome, { recursive: true, mode: 0o700 })
   mkdirSync(runClientHome, { recursive: true, mode: 0o700 })
@@ -1120,6 +1114,7 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
   let executionFinished = false
   let activeChildPid: number | undefined
   let terminating = false
+  let timeoutTimer: ReturnType<typeof setTimeout> | undefined
   let killTimer: ReturnType<typeof setTimeout> | undefined
   const prepAbort = new AbortController()
 
@@ -1168,6 +1163,18 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
     onLeaseLost: (reason) => triggerTerminate('lease_lost', reason),
   })
   activeLeaseMonitor = headlessLeaseMonitor
+  const buildLeaseLostHeadlessResult = (): ExecuteDeviceRunResult => ({
+    runId: run.runId,
+    ...(dshSessionId !== undefined ? { dshSessionId } : {}),
+    exitCode: null,
+    exitSignal: null,
+    timedOut: false,
+    cancelled: true,
+    finalReason: 'lease_lost',
+    errorSummary: errorSummary ?? `lease_lost:${headlessLeaseMonitor.lostReason ?? 'lease_expired'}`,
+    completionStatus: 'lease_lost',
+    mode: 'headless',
+  })
 
   try {
     const prepSignal = options.signal !== undefined
@@ -1190,18 +1197,7 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
       }
     } catch (prefetchErr) {
       if (leaseLost || headlessLeaseMonitor.isLost || headlessLeaseMonitor.remainingMs() <= 0) {
-        return {
-          runId: run.runId,
-          ...(dshSessionId !== undefined ? { dshSessionId } : {}),
-          exitCode: null,
-          exitSignal: null,
-          timedOut: false,
-          cancelled: true,
-          finalReason: 'lease_lost',
-          errorSummary: errorSummary ?? `lease_lost:${headlessLeaseMonitor.lostReason ?? 'lease_expired'}`,
-          completionStatus: 'lease_lost',
-          mode: 'headless',
-        }
+        return buildLeaseLostHeadlessResult()
       }
       if (cancelled || isAborted(options.signal)) {
         return await failEarly('cancelled', 'execution cancelled during device skill prefetch')
@@ -1210,18 +1206,7 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
     }
 
     if (leaseLost || headlessLeaseMonitor.isLost || headlessLeaseMonitor.remainingMs() <= 0) {
-      return {
-        runId: run.runId,
-        ...(dshSessionId !== undefined ? { dshSessionId } : {}),
-        exitCode: null,
-        exitSignal: null,
-        timedOut: false,
-        cancelled: true,
-        finalReason: 'lease_lost',
-        errorSummary: errorSummary ?? `lease_lost:${headlessLeaseMonitor.lostReason ?? 'lease_expired'}`,
-        completionStatus: 'lease_lost',
-        mode: 'headless',
-      }
+      return buildLeaseLostHeadlessResult()
     }
 
     runBridge = await startDeviceRunBridge({
@@ -1297,6 +1282,8 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
 
     writeSignedPluginPolicyFile(pluginPolicyPath, effectiveState, pluginPolicyKeyHex)
 
+    const headlessMedia = await prepareDeviceRunInputMedia({ run, workDir: effectiveWorkDir, downloadInputAttachment: callbacks.downloadInputAttachment, signal: prepSignal })
+
     const leaseWindowKnown = (
       options.leasedAtMono !== undefined
       && typeof run.leaseTtlMs === 'number'
@@ -1314,18 +1301,7 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
     if (leaseLost || headlessLeaseMonitor.isLost || headlessLeaseMonitor.remainingMs() <= 0 || (!leaseWindowKnown && !verifiedBeforeSpawn)) {
       await runBridge.close()
       runBridge = undefined
-      return {
-        runId: run.runId,
-        ...(dshSessionId !== undefined ? { dshSessionId } : {}),
-        exitCode: null,
-        exitSignal: null,
-        timedOut: false,
-        cancelled: true,
-        finalReason: 'lease_lost',
-        errorSummary: errorSummary ?? `lease_lost:${headlessLeaseMonitor.lostReason ?? 'lease_expired'}`,
-        completionStatus: 'lease_lost',
-        mode: 'headless',
-      }
+      return buildLeaseLostHeadlessResult()
     }
     if (cancelled || isAborted(options.signal)) {
       await runBridge.close()
@@ -1407,7 +1383,7 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
     })
     activeChildPid = child.pid
 
-    const timeoutTimer = setTimeout(() => triggerTerminate('timeout'), Math.max(1, run.timeoutSeconds) * 1000)
+    timeoutTimer = setTimeout(() => triggerTerminate('timeout'), Math.max(1, run.timeoutSeconds) * 1000)
     timeoutTimer.unref?.()
 
     if (handedOff) headlessLeaseMonitor.stop()
@@ -1475,7 +1451,7 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
 
     if (child.stdin !== null) {
       child.stdin.on('error', () => undefined)
-      child.stdin.write(run.prompt, 'utf8')
+      child.stdin.write(headlessMedia.prompt, 'utf8')
       child.stdin.end()
     }
 
@@ -1504,9 +1480,13 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
     }
 
     clearTimeout(timeoutTimer)
+    timeoutTimer = undefined
     executionFinished = true
     activeChildPid = undefined
-    if (killTimer !== undefined) clearTimeout(killTimer)
+    if (killTimer !== undefined) {
+      clearTimeout(killTimer)
+      killTimer = undefined
+    }
     if (options.signal !== undefined) options.signal.removeEventListener('abort', onParentAbort)
 
     await runBridge.close()
@@ -1573,9 +1553,18 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
       await runBridge.close().catch(() => undefined)
       runBridge = undefined
     }
+    if (leaseLost || headlessLeaseMonitor.isLost || headlessLeaseMonitor.remainingMs() <= 0) {
+      return buildLeaseLostHeadlessResult()
+    }
+    if (cancelled || isAborted(options.signal)) {
+      return await failEarly('cancelled', 'execution cancelled during device run preparation')
+    }
     const message = prepErr instanceof Error ? prepErr.message : String(prepErr)
     return await failEarly('device_prepare_failed', message)
   } finally {
+    if (timeoutTimer !== undefined) { clearTimeout(timeoutTimer); timeoutTimer = undefined }
+    if (killTimer !== undefined) { clearTimeout(killTimer); killTimer = undefined }
+    if (activeChildPid !== undefined) { killProcessTree(activeChildPid, 'SIGKILL'); activeChildPid = undefined }
     headlessLeaseMonitor?.stop()
     if (options.signal !== undefined) options.signal.removeEventListener('abort', onParentAbort)
     if (runBridge !== undefined) await runBridge.close().catch(() => undefined)

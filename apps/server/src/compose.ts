@@ -24,6 +24,7 @@ import {
   type DesiredKnowledgeCreationPolicy, type DesiredState, type DesiredWorkspacePolicy, type EffectiveImPolicy, type ManagedMcpServer, type ManagedSkill, type ModelEntry, type ProfileSpec, type ProfileWorkspacePolicySpec, type SignedDocument, type TaskRunPermissionMode, type WebWorkspaceKind,
 } from '@dsmatrix/protocol'
 import { expandCapabilities, looksLikeSecretMcpEntry } from '@dsmatrix/security-policy'
+import { buildDesiredKnowledgeConfig } from './compose-knowledge.ts'
 import type { ServerConfig } from './config.ts'
 import { sha256, type Sealer } from './crypto.ts'
 import type { GatewayAdapter } from './gateway.ts'
@@ -140,6 +141,7 @@ export interface ComposeCapabilities {
   knowledge?: boolean
   knowledgeWorkspace?: boolean
   knowledgeSelfService?: boolean
+  knowledgeDeliveryLimits?: boolean
   skillBlobs?: boolean
   securityPolicy?: boolean
   telemetry?: boolean
@@ -162,6 +164,7 @@ export interface ResolvedComposeCapabilities {
   readonly knowledge: boolean
   readonly knowledgeWorkspace: boolean
   readonly knowledgeSelfService: boolean
+  readonly knowledgeDeliveryLimits: boolean
   readonly skillBlobs: boolean
   readonly securityPolicy: boolean
   readonly telemetry: boolean
@@ -185,6 +188,7 @@ export function resolveComposeCapabilities(protocol: number): ResolvedComposeCap
     knowledge: protocol >= 9,
     knowledgeWorkspace: protocol >= 12,
     knowledgeSelfService: protocol >= 17,
+    knowledgeDeliveryLimits: protocol >= 20,
     skillBlobs: protocol >= 10,
     securityPolicy: protocol >= 11,
     telemetry: protocol >= 14,
@@ -209,6 +213,7 @@ function normalizeComposeCapabilities(capabilities: ComposeCapabilities = {}): R
     knowledge: capabilities.knowledge === true,
     knowledgeWorkspace: capabilities.knowledgeWorkspace === true,
     knowledgeSelfService: capabilities.knowledgeSelfService === true,
+    knowledgeDeliveryLimits: capabilities.knowledgeDeliveryLimits === true,
     skillBlobs: capabilities.skillBlobs === true,
     securityPolicy: capabilities.securityPolicy === true,
     telemetry: capabilities.telemetry === true,
@@ -232,6 +237,7 @@ function capabilitiesCacheTag(caps: ResolvedComposeCapabilities): string {
     + (caps.knowledge ? 'k' : '-')
     + (caps.knowledgeWorkspace ? 'w' : '-')
     + (caps.knowledgeSelfService ? 'P' : '-')
+    + (caps.knowledgeDeliveryLimits ? 'L' : '-')
     + (caps.securityPolicy ? 's' : '-')
     + (caps.telemetry ? 't' : '-')
     + (caps.preferences ? 'f' : '-')
@@ -798,28 +804,17 @@ export function createComposer(
         creationPolicy = resolveKnowledgeCreationPolicy(person, tenant, createdCount)
       }
       if (userSpaces.length > 0 || (includeKnowledgeSelfService && creationPolicy?.enabled === true)) {
-        const maxFileBytes = tenant.kb_max_file_bytes ?? config.knowledgeMaxFileBytes
-        const maxLocalBytes = Math.min(107_374_182_400, Math.max(maxFileBytes, tenant.kb_storage_quota_bytes ?? config.knowledgeDefaultQuotaBytes))
-        const managedSpaces = knowledgeStore.toManagedSpaces(userSpaces).map((space) => {
-          if (includeKnowledgeWorkspace && includeKnowledgeSelfService) return space
-          const next = { ...space }
-          if (!includeKnowledgeWorkspace) {
-            Reflect.deleteProperty(next, 'spaceType')
-            Reflect.deleteProperty(next, 'isManager')
-          }
-          if (!includeKnowledgeSelfService) {
-            Reflect.deleteProperty(next, 'description')
-          }
-          return next
+        state.knowledge = buildDesiredKnowledgeConfig({
+          publicBase,
+          tenant,
+          config,
+          userSpaces,
+          toManagedSpaces: knowledgeStore.toManagedSpaces,
+          ...(creationPolicy !== undefined ? { creationPolicy } : {}),
+          includeKnowledgeWorkspace,
+          includeKnowledgeSelfService,
+          includeDeliveryLimits: caps.knowledgeDeliveryLimits,
         })
-        state.knowledge = {
-          serverUrl: publicBase,
-          credential: KB_TOKEN_CREDENTIAL_REF,
-          spaces: managedSpaces,
-          maxFileBytes,
-          maxLocalBytes,
-          ...(includeKnowledgeSelfService && creationPolicy !== undefined ? { creationPolicy } : {}),
-        }
         needsKnowledgeToken = true
       }
     }

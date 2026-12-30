@@ -171,6 +171,23 @@ export interface AdapterHttpResponse {
   json(): Record<string, unknown>
 }
 
+export interface AdapterHttpBinaryResponse {
+  readonly status: number
+  readonly ok: boolean
+  readonly headers: Record<string, string | string[] | undefined>
+  readonly body: Buffer
+  json(): Record<string, unknown>
+}
+
+export interface AdapterHttpRequestOptions {
+  method?: string
+  headers?: Record<string, string>
+  body?: string | Buffer | Uint8Array
+  timeoutMs?: number
+  maxBytes?: number
+  signal?: AbortSignal
+}
+
 function preflightProxyTargetHost(target: URL, signal?: AbortSignal): Promise<string | undefined> {
   if (isImEndpointHostAllowlisted(target)) return Promise.resolve(undefined)
   const cleanHost = stripIpv6Brackets(target.hostname)
@@ -201,16 +218,10 @@ function preflightProxyTargetHost(target: URL, signal?: AbortSignal): Promise<st
   })
 }
 
-export async function adapterHttpRequest(
+async function adapterHttpRequestRaw(
   urlStr: string,
-  options: {
-    method?: string
-    headers?: Record<string, string>
-    body?: string | Buffer | Uint8Array
-    timeoutMs?: number
-    signal?: AbortSignal
-  } = {},
-): Promise<AdapterHttpResponse> {
+  options: AdapterHttpRequestOptions = {},
+): Promise<AdapterHttpBinaryResponse> {
   if (options.signal?.aborted === true) {
     throw new Error('request_aborted')
   }
@@ -218,6 +229,7 @@ export async function adapterHttpRequest(
   const isHttps = target.protocol === 'https:'
   const port = Number(target.port) || (isHttps ? 443 : 80)
   const timeoutMs = options.timeoutMs ?? 15_000
+  const maxBytes = options.maxBytes ?? MAX_HTTP_BODY_BYTES
   const proxyUrl = resolveProxyForUrl(target)
   const extraCa = isHttps ? loadExtraCaPem() : undefined
   const cleanHost = stripIpv6Brackets(target.hostname)
@@ -241,7 +253,7 @@ export async function adapterHttpRequest(
   return new Promise((resolveRes, rejectRes) => {
     let settled = false
     let totalTimer: ReturnType<typeof setTimeout> | undefined
-    const finish = (err?: Error, res?: AdapterHttpResponse): void => {
+    const finish = (err?: Error, res?: AdapterHttpBinaryResponse): void => {
       if (settled) return
       settled = true
       if (totalTimer !== undefined) {
@@ -253,7 +265,7 @@ export async function adapterHttpRequest(
         tunnelSocket?.destroy()
         rejectRes(err)
       } else {
-        resolveRes(res as AdapterHttpResponse)
+        resolveRes(res as AdapterHttpBinaryResponse)
       }
     }
 
@@ -311,7 +323,7 @@ export async function adapterHttpRequest(
       let total = 0
       res.on('data', (chunk: Buffer) => {
         total += chunk.byteLength
-        if (total > MAX_HTTP_BODY_BYTES) {
+        if (total > maxBytes) {
           req.destroy(new Error('response_too_large'))
           return
         }
@@ -319,7 +331,7 @@ export async function adapterHttpRequest(
       })
       res.once('error', (err) => finish(err))
       res.once('end', () => {
-        const body = Buffer.concat(chunks).toString('utf8')
+        const body = Buffer.concat(chunks)
         const status = res.statusCode ?? 0
         finish(undefined, {
           status,
@@ -327,8 +339,9 @@ export async function adapterHttpRequest(
           headers: res.headers,
           body,
           json() {
-            if (body.trim() === '') return {}
-            const parsed: unknown = JSON.parse(body)
+            const text = body.toString('utf8')
+            if (text.trim() === '') return {}
+            const parsed: unknown = JSON.parse(text)
             return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
               ? parsed as Record<string, unknown>
               : {}
@@ -357,6 +370,34 @@ export async function adapterHttpRequest(
     totalTimer.unref?.()
     if (bodyBuf !== undefined) req.write(bodyBuf)
     req.end()
+  })
+}
+
+export async function adapterHttpRequest(
+  urlStr: string,
+  options: AdapterHttpRequestOptions = {},
+): Promise<AdapterHttpResponse> {
+  const res = await adapterHttpRequestRaw(urlStr, {
+    ...options,
+    maxBytes: options.maxBytes ?? MAX_HTTP_BODY_BYTES,
+  })
+  const text = res.body.toString('utf8')
+  return {
+    status: res.status,
+    ok: res.ok,
+    headers: res.headers,
+    body: text,
+    json: () => res.json(),
+  }
+}
+
+export async function adapterHttpRequestBuffer(
+  urlStr: string,
+  options: AdapterHttpRequestOptions = {},
+): Promise<AdapterHttpBinaryResponse> {
+  return adapterHttpRequestRaw(urlStr, {
+    ...options,
+    maxBytes: options.maxBytes ?? 10 * 1024 * 1024,
   })
 }
 

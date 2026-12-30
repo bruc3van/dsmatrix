@@ -1,12 +1,10 @@
 /**
  * Schema migrations, applied in order and recorded in `schema_migrations`.
- * Every table carries `tenant_id` from the first version, even though a
- * deployment serves one organisation today: adding it later would mean
- * rewriting every query and every unique key.
  * @module @dsmatrix/server/migrations
  */
 
 import { leaderLockId, type Db } from './db.ts'
+import { MIGRATIONS_POST44 } from './migrations-post44.ts'
 
 export interface Migration {
   readonly id: number
@@ -15,7 +13,7 @@ export interface Migration {
   readonly postgresStatements?: readonly string[]
 }
 
-const MIGRATIONS: readonly Migration[] = [
+const MIGRATIONS_BASE: readonly Migration[] = [
   {
     id: 1,
     statements: [
@@ -1246,6 +1244,8 @@ const MIGRATIONS: readonly Migration[] = [
     ],
   },
 ]
+
+const MIGRATIONS: readonly Migration[] = [...MIGRATIONS_BASE, ...MIGRATIONS_POST44]
 
 async function applyMigrations(db: Db): Promise<void> {
   await db.run('CREATE TABLE IF NOT EXISTS schema_migrations (id INTEGER PRIMARY KEY, applied_at BIGINT NOT NULL)')

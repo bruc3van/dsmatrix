@@ -101,6 +101,14 @@ export interface RunnerPollRequest {
   skillBlobs?: boolean
 }
 
+export interface RunnerInputAttachment {
+  id: string
+  fileName: string
+  mimeType: string
+  sha256: string
+  sizeBytes: number
+}
+
 export interface RunnerLeasedRun {
   runId: string
   jobId: string | null
@@ -115,6 +123,7 @@ export interface RunnerLeasedRun {
   securityProfile: 'relaxed' | 'standard' | 'strict'
   kbPreloadFiles: boolean
   prompt: string
+  inputAttachments?: RunnerInputAttachment[]
   dshSessionId?: string
   sessionPreset?: string | null
   signedDesiredState: unknown

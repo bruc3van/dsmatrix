@@ -21,7 +21,10 @@ RUN corepack enable && corepack prepare pnpm@11.16.0 --activate
 WORKDIR /opt/dsmatrix-node-libs
 COPY runtime-packs/agent/package.json runtime-packs/agent/pnpm-lock.yaml runtime-packs/agent/pnpm-workspace.yaml ./
 RUN --mount=type=cache,id=dsmatrix-pnpm-store,target=/pnpm/store \
-    pnpm install --frozen-lockfile --prod --store-dir=/pnpm/store
+    pnpm install --frozen-lockfile --prod --store-dir=/pnpm/store \
+    && npm install --global --prefix /opt/dsmatrix-pnpm pnpm@11.16.0 \
+    && chmod -R a+rX /opt/dsmatrix-pnpm \
+    && /opt/dsmatrix-pnpm/bin/pnpm --version
 
 FROM node:24-bookworm-slim AS upstream-builder
 WORKDIR /repo
@@ -81,7 +84,7 @@ LABEL org.opencontainers.image.title="DSMatrix Managed Web Workspace" \
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates tini bubblewrap libreoffice poppler-utils fonts-noto-cjk \
+      ca-certificates tini bubblewrap git libreoffice poppler-utils fonts-noto-cjk \
     && groupadd --system --gid 10001 dsmatrix && useradd --system --uid 10001 --gid 10001 --home-dir /data/workspace/home --no-create-home dsmatrix \
     && mkdir -p /data/workspace /data/workspace/home && chown -R 10001:10001 /data/workspace
 WORKDIR /repo
@@ -93,9 +96,11 @@ COPY --from=upstream-builder /repo/upstream/deepseek-harness /repo/upstream/deep
 COPY --from=agent-python-builder /opt/dsmatrix-python /opt/dsmatrix-python
 COPY --from=agent-python-builder /opt/dsmatrix-venv /opt/dsmatrix-venv
 COPY --from=agent-node-builder /opt/dsmatrix-node-libs /opt/dsmatrix-node-libs
+COPY --from=agent-node-builder /opt/dsmatrix-pnpm /opt/dsmatrix-pnpm
+RUN /opt/dsmatrix-pnpm/bin/pnpm --version
 ENV NODE_ENV=production \
   HOME=/data/workspace/home \
-  PATH="/opt/dsmatrix-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+  PATH="/opt/dsmatrix-venv/bin:/opt/dsmatrix-pnpm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
   VIRTUAL_ENV=/opt/dsmatrix-venv \
   NODE_PATH=/opt/dsmatrix-node-libs/node_modules \
   DSMATRIX_WEB_DATA_DIR=/data/workspace \

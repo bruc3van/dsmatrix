@@ -52,6 +52,7 @@
     "check:architecture": "node scripts/check-architecture-boundaries.mjs",
     "check:empty-catch": "node scripts/check-empty-catch.mjs",
     "check:no-unknown-casts": "node scripts/check-no-unknown-casts.mjs",
+    "check:file-size": "node scripts/check-file-size.mjs",
     "check:web-to-desktop-migration": "node scripts/check-web-to-desktop-migration.mjs",
     "check:legacy-import": "node scripts/check-legacy-import.mjs",
     "check:legacy-update-feed": "node scripts/check-legacy-update-feed.mjs",

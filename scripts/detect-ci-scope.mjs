@@ -128,7 +128,17 @@ function isDocsFile(p) {
 }
 
 function isServerOrConsoleOnlyFile(p) {
-  if (CROSS_BOUNDARY_SERVER_FILES.has(p)) return false
+  if (
+    CROSS_BOUNDARY_SERVER_FILES.has(p) ||
+    p.startsWith('apps/server/src/knowledge/') ||
+    p.startsWith('apps/server/src/routes/knowledge')
+  ) {
+    return false
+  }
+  const checksMatch = /^scripts\/checks\/([a-z0-9-]+)\//u.exec(p)
+  if (checksMatch) {
+    return SERVER_CONSOLE_ONLY_FILES.has(`scripts/check-${checksMatch[1]}.mjs`)
+  }
   return (
     p.startsWith('apps/server/') ||
     p.startsWith('apps/console/') ||

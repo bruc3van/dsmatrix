@@ -197,6 +197,8 @@ const LEGACY_SCAN_ALLOWLIST = new Set([
   'apps/console/CHANGELOG.md',
   'scripts/check-legacy-import.mjs',
   'scripts/check-server.mjs',
+  'scripts/checks/server/legacy-migration.mjs',
+  'scripts/checks/server/lifecycle-releases.mjs',
   'scripts/check-identity.mjs',
   'scripts/check-protocol.mjs',
   'scripts/write-release-notes.mjs',

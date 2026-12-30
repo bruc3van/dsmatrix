@@ -38,6 +38,9 @@ export interface KnowledgeRemoteClient {
   listSpaceTree?(spaceId: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeSpaceTree>>
   previewDocument(spaceId: string, relPath: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeDocumentPreview>>
   downloadDocument(spaceId: string, relPath: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeDocumentDownload>>
+  requestDocumentTicket?(spaceId: string, relPath: string, mode?: string, signal?: AbortSignal): Promise<RemoteOutcome<{ url: string; expiresAt: string; fileName: string; sizeBytes: number; mimeType: string; mode: 'download' | 'preview' } | { unsupported: true }>>
+  requestSubmissionTicket?(submissionId: string, mode?: string, signal?: AbortSignal): Promise<RemoteOutcome<{ url: string; expiresAt: string; fileName: string; sizeBytes: number; mimeType: string; mode: 'download' | 'preview' } | { unsupported: true }>>
+  materializeDocument?(spaceId: string, relPath: string, signal?: AbortSignal): Promise<RemoteOutcome<{ localPath: string; fileName: string; relPath: string; sizeBytes: number; mimeType: string; safeDirectOpen: boolean; synced: boolean }>>
   searchFiles(query: string, limit?: number, spaceId?: string, signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeEntryItem[]>>
   syncNow(signal?: AbortSignal): Promise<RemoteOutcome<KnowledgeSnapshot>>
   abortUpload(uploadId: string, signal?: AbortSignal): Promise<RemoteOutcome<{ ok: boolean }>>

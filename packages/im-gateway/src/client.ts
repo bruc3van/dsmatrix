@@ -50,6 +50,7 @@ export interface ImGatewayClient {
     provider: string
     credentials: Record<string, string>
     endpoints?: Record<string, string>
+    enabled?: boolean
   }): Promise<DoctorReport>
   listGroups(accountId: string): Promise<ReadonlyArray<{ readonly chatId: string; readonly name: string }>>
 }

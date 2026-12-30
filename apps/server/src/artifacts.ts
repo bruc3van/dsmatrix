@@ -371,6 +371,7 @@ export async function runAutomationRetention(
         const placeholders = slice.map((_, idx) => '$' + String(idx + 2)).join(', ')
         await db.run(`DELETE FROM task_run_events WHERE tenant_id = $1 AND run_id IN (${placeholders})`, [tenantId, ...slice])
         await db.run(`DELETE FROM task_run_artifacts WHERE tenant_id = $1 AND run_id IN (${placeholders})`, [tenantId, ...slice])
+        await db.run(`DELETE FROM run_input_attachments WHERE tenant_id = $1 AND run_id IN (${placeholders})`, [tenantId, ...slice])
         await db.run(`DELETE FROM kb_run_tokens WHERE tenant_id = $1 AND run_id IN (${placeholders})`, [tenantId, ...slice])
         await db.run(`DELETE FROM proxy_keys WHERE tenant_id = $1 AND run_id IN (${placeholders})`, [tenantId, ...slice])
         deletedRuns += await db.run(`DELETE FROM task_runs WHERE tenant_id = $1 AND id IN (${placeholders})`, [tenantId, ...slice])
@@ -402,6 +403,16 @@ export async function runAutomationRetention(
       'DELETE FROM im_webhook_dedup WHERE tenant_id = $1 AND expires_at < $2',
       [tenantId, now],
     )
+    await db.run(
+      `DELETE FROM run_input_attachments
+       WHERE tenant_id = $1 AND run_id IS NULL AND queue_item_id IS NOT NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM im_session_queue q
+           WHERE q.tenant_id = run_input_attachments.tenant_id
+             AND q.id = run_input_attachments.queue_item_id
+         )`,
+      [tenantId],
+    )
   }
 
   let deletedBlobs = 0
@@ -416,6 +427,9 @@ export async function runAutomationRetention(
            SELECT 1 FROM task_run_artifacts a WHERE a.tenant_id = b.tenant_id AND a.sha256 = b.sha256
          )
          AND NOT EXISTS (
+           SELECT 1 FROM run_input_attachments ria WHERE ria.tenant_id = b.tenant_id AND ria.sha256 = b.sha256
+         )
+         AND NOT EXISTS (
            SELECT 1 FROM approval_requests ar WHERE ar.tenant_id = b.tenant_id AND ar.screenshot_sha256 = b.sha256
          )
        LIMIT ${String(DELETE_BATCH_SIZE)}`,
@@ -428,6 +442,9 @@ export async function runAutomationRetention(
          WHERE tenant_id = $1 AND sha256 = $2 AND last_referenced_at < $3
            AND NOT EXISTS (
              SELECT 1 FROM task_run_artifacts a WHERE a.tenant_id = $1 AND a.sha256 = $2
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM run_input_attachments ria WHERE ria.tenant_id = $1 AND ria.sha256 = $2
            )
            AND NOT EXISTS (
              SELECT 1 FROM approval_requests ar WHERE ar.tenant_id = $1 AND ar.screenshot_sha256 = $2

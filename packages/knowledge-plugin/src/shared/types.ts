@@ -61,6 +61,30 @@ export interface UpdateKnowledgeSpaceInput {
   allowContributions?: boolean
 }
 
+export interface KnowledgeLimits {
+  maxFileBytes: number
+  autoSyncMaxFileBytes: number
+}
+
+export interface KnowledgeAccessTicket {
+  url: string
+  expiresAt: string
+  fileName: string
+  sizeBytes: number
+  mimeType: string
+  mode: 'download' | 'preview'
+}
+
+export interface KnowledgeMaterializedFile {
+  localPath: string
+  fileName: string
+  relPath: string
+  sizeBytes: number
+  mimeType: string
+  safeDirectOpen: boolean
+  synced: boolean
+}
+
 export interface KnowledgeSpaceState {
   id: string
   slug: string
@@ -74,12 +98,14 @@ export interface KnowledgeSpaceState {
   allowContributions?: boolean
   maintainPrefixes?: string[]
   folders?: string[]
+  autoSyncMaxFileBytes?: number
   manifestRevision?: number
   manifestHash?: string
   status: 'idle' | 'syncing' | 'synced' | 'error' | 'locked' | 'auth_error'
   fileCount: number
   totalBytes: number
   syncedFiles: number
+  onDemandFiles?: number
   lastError?: string
   lockedFiles?: string[]
   lockedFilesCount?: number
@@ -153,6 +179,8 @@ export interface KnowledgeSnapshot {
   syncing: boolean
   authError?: string
   catalogError?: string
+  maxFileBytes?: number
+  limits?: KnowledgeLimits
   spaces: KnowledgeSpaceState[]
   creationPolicy?: KnowledgeCreationPolicy
   updatedAt: number
@@ -232,6 +260,10 @@ export interface KnowledgeDocumentPreview {
   text?: string
   dataUrl?: string
   reason?: 'too_large' | 'binary'
+  previewUrl?: string
+  truncated?: boolean
+  totalBytes?: number
+  localPath?: string
 }
 
 export interface KnowledgeDocumentDownload {
@@ -250,6 +282,7 @@ export interface KnowledgePluginConfig {
   desiredFile?: string
   dshHome?: string
   maxFileBytes?: number
+  autoSyncMaxFileBytes?: number
   maxLocalBytes?: number
   onDemandOnly?: boolean
 }
@@ -396,6 +429,31 @@ export function canMaintainKnowledgePath(
 ): boolean {
   const prefixes = space.maintainPrefixes ?? (space.permission === 'maintain' ? [''] : [])
   return prefixes.some(prefix => matchesKnowledgePathPrefix(relPath, prefix, knownFilePaths))
+}
+
+export function getScopedKnowledgeMaintainPrefixes(
+  space: Pick<KnowledgeSpaceState, 'isManager' | 'permission' | 'maintainPrefixes'> | null | undefined,
+): string[] {
+  if (space === null || space === undefined || space.isManager === true || space.permission !== 'maintain') return []
+  const rawList = space.maintainPrefixes
+  if (!Array.isArray(rawList) || rawList.length === 0) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of rawList) {
+    const clean = normalizePosixPath(raw).replace(/^\/+|\/+$/g, '')
+    if (clean === '') return []
+    const lower = clean.toLowerCase()
+    if (seen.has(lower)) continue
+    seen.add(lower)
+    out.push(clean)
+  }
+  return out
+}
+
+export function isScopedKnowledgeMaintainer(
+  space: Pick<KnowledgeSpaceState, 'isManager' | 'permission' | 'maintainPrefixes'> | null | undefined,
+): boolean {
+  return getScopedKnowledgeMaintainPrefixes(space).length > 0
 }
 
 export function canUploadToKnowledgePrefix(
@@ -648,6 +706,9 @@ const METHOD_DEFS: Readonly<Record<string, MethodDef>> = {
   listSpaceTree: { mode: 'direct', parameters: [pStr('spaceId')], hasSignal: true, resultSymbol: 'kb:SpaceTree' },
   previewDocument: { mode: 'direct', parameters: [pStr('spaceId'), pStr('relPath')], hasSignal: true, resultSymbol: 'kb:DocumentPreview' },
   downloadDocument: { mode: 'direct', parameters: [pStr('spaceId'), pStr('relPath')], hasSignal: true, resultSymbol: 'kb:DocumentDownload' },
+  requestDocumentTicket: { mode: 'direct', parameters: [pStr('spaceId'), pStr('relPath'), pStr('mode', true)], hasSignal: true, resultSymbol: 'kb:AccessTicket' },
+  requestSubmissionTicket: { mode: 'direct', parameters: [pStr('submissionId'), pStr('mode', true)], hasSignal: true, resultSymbol: 'kb:AccessTicket' },
+  materializeDocument: { mode: 'direct', parameters: [pStr('spaceId'), pStr('relPath')], hasSignal: true, resultSymbol: 'kb:MaterializedFile' },
   searchFiles: { mode: 'direct', parameters: [pStr('query'), pNum('limit', true), pStr('spaceId', true)], hasSignal: true, resultSymbol: 'kb:Entries' },
   syncNow: { mode: 'direct', parameters: [], hasSignal: true, resultSymbol: 'kb:Snapshot' },
   abortUpload: { mode: 'direct', parameters: [pStr('uploadId')], hasSignal: true, resultSymbol: 'kb:Ok' },

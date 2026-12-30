@@ -86,7 +86,7 @@ describe('protocol contract', () => {
     assert.equal(PROTOCOL_HEADER, 'x-dsmatrix-protocol')
     assert.equal(validateDesiredState({ ...base, schema: 'dsh-desktop-pro/desired-state' }).ok, false, 'legacy desired-state schema must be rejected')
     assert.equal(validateEnrollment({ ...enrollment, schema: 'dsh-desktop-pro/enrollment' }).ok, false, 'legacy enrollment schema must be rejected')
-    assert.equal(PROTOCOL_VERSION, 19)
+    assert.equal(PROTOCOL_VERSION, 20)
     const v15PrefsDoc = validateDesiredState({
       ...base,
       preferences: {
@@ -278,7 +278,7 @@ describe('protocol contract', () => {
     assert.equal(arMerged.agentRuntime.packages['mac-arm64'].sha256, '2'.repeat(64))
     assert.equal(validateProfileSpec(arMerged).ok, true)
 
-    assert.equal(PROTOCOL_VERSION, 19)
+    assert.equal(PROTOCOL_VERSION, 20)
     const v15PrefsDoc = validateDesiredState({
       ...base,
       preferences: {
@@ -471,6 +471,7 @@ describe('protocol contract', () => {
         serverUrl: 'https://kb.acme.example',
         credential: 'DSMATRIX_KB_TOKEN',
         maxFileBytes: 50 * 1024 * 1024,
+        autoSyncMaxFileBytes: 25 * 1024 * 1024,
         maxLocalBytes: 5 * 1024 * 1024 * 1024,
         spaces: [
           {
@@ -505,6 +506,7 @@ describe('protocol contract', () => {
       ['duplicate space slug', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [{ id: 'kbs_1', slug: 'dup', name: 'A', permission: 'read', syncPolicy: 'auto', subscribed: true }, { id: 'kbs_2', slug: 'dup', name: 'B', permission: 'read', syncPolicy: 'auto', subscribed: true }] }, '$.knowledge.spaces[1].slug'],
       ['uppercase manifestHash', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [{ id: 'kbs_1', slug: 'a', name: 'A', permission: 'read', syncPolicy: 'auto', subscribed: true, manifestHash: 'A'.repeat(64) }] }, '$.knowledge.spaces[0].manifestHash'],
       ['maxFileBytes out of range', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [], maxFileBytes: 524_288_001 }, '$.knowledge.maxFileBytes'],
+      ['autoSyncMaxFileBytes out of range', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [], autoSyncMaxFileBytes: 524_288_001 }, '$.knowledge.autoSyncMaxFileBytes'],
       ['maxLocalBytes out of range', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [], maxLocalBytes: 107_374_182_401 }, '$.knowledge.maxLocalBytes'],
       ['invalid allowContributions type', { serverUrl: 'https://kb.acme.example', credential: 'DSMATRIX_KB_TOKEN', spaces: [{ id: 'kbs_1', slug: 'a', name: 'A', permission: 'read', syncPolicy: 'auto', subscribed: true, allowContributions: 'yes' }] }, '$.knowledge.spaces[0].allowContributions'],
       ['invalid credential ref', { serverUrl: 'https://kb.acme.example', credential: 'lower_ref', spaces: [] }, '$.knowledge.credential'],
@@ -635,7 +637,7 @@ describe('protocol contract', () => {
   })
 
   test('Phase 3 Protocol v16: CuaPolicy.mode, schedule policy, monotonic mergeProfiles, and Phase 3 API paths', () => {
-    assert.equal(PROTOCOL_VERSION, 19)
+    assert.equal(PROTOCOL_VERSION, 20)
     assert.equal(API.knowledgeOrgPicker, '/v1/knowledge/org-picker')
     assert.equal(API.computerNodes, '/v1/computer-nodes')
     assert.equal(API.runs, '/v1/runs')
@@ -797,7 +799,7 @@ describe('protocol contract', () => {
   })
 
   test('Protocol v18: ProfileSpec.workspace three-state merge, static conflicts, DesiredState.workspace, and v18 API paths', () => {
-    assert.equal(PROTOCOL_VERSION, 19)
+    assert.equal(PROTOCOL_VERSION, 20)
     assert.equal(API.workspace, '/v1/workspace')
     assert.equal(API.workspaceEscalate, '/v1/workspace/escalate')
     assert.equal(API.workspaceEscalateAck, '/v1/workspace/escalate-ack')

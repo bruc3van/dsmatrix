@@ -26,6 +26,16 @@ export interface ReplyHandle {
   readonly expiresAt?: number
 }
 
+export interface CanonicalInboundAttachment {
+  readonly kind: 'image' | 'file'
+  readonly ref: string
+  readonly name?: string
+  readonly mimeType?: string
+  readonly sizeBytes?: number
+  readonly dataBase64?: string
+  readonly downloadError?: string
+}
+
 export interface CanonicalInboundEvent {
   readonly provider: string
   readonly accountId: string
@@ -48,12 +58,7 @@ export interface CanonicalInboundEvent {
     readonly action: 'approve' | 'deny' | 'resume' | 'cancel' | 'answer'
     readonly note?: string
   }
-  readonly attachments?: ReadonlyArray<{
-    readonly kind: string
-    readonly ref: string
-    readonly name?: string
-    readonly sizeBytes?: number
-  }>
+  readonly attachments?: readonly CanonicalInboundAttachment[]
   readonly occurredAt: number
 }
 

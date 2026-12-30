@@ -7,7 +7,7 @@
  * third-party model providers and external MCP servers are left untouched.
  */
 
-import type { DesiredState } from '@dsmatrix/protocol'
+import type { CompanyPluginItem, DesiredState } from '@dsmatrix/protocol'
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
 const TELEMETRY_EVENTS_PATH_RE = /^\/v1\/(?:runner|device)\/runs\/[^/]+\/events$/u
@@ -223,4 +223,40 @@ export function rebaseDesiredStateServerOrigin(
     ...(nextKnowledge !== undefined ? { knowledge: nextKnowledge } : {}),
     ...(nextTelemetry !== undefined ? { telemetry: nextTelemetry } : {}),
   }
+}
+
+export function rebaseCompanyPluginItems(
+  items: readonly CompanyPluginItem[],
+  internalServerUrl: string,
+  state?: DesiredState,
+  publicUrlHint?: string,
+): CompanyPluginItem[] {
+  const internalUrl = tryParseUrl(internalServerUrl)
+  if (internalUrl === undefined) return [...items]
+
+  const sourceOrigins = state !== undefined
+    ? collectServerSourceOrigins(state, internalUrl, publicUrlHint)
+    : new Set<string>()
+  const hintOrigin = tryParseUrl(publicUrlHint)?.origin
+  if (hintOrigin !== undefined && hintOrigin !== internalUrl.origin) {
+    sourceOrigins.add(hintOrigin)
+  }
+  for (const item of items) {
+    const parsed = tryParseUrl(item.registry)
+    if (parsed !== undefined && MARKET_REGISTRY_PATH_RE.test(parsed.pathname) && parsed.origin !== internalUrl.origin) {
+      sourceOrigins.add(parsed.origin)
+    }
+  }
+  if (sourceOrigins.size === 0) return [...items]
+
+  const internalOrigin = internalUrl.origin
+  return items.map((item) => {
+    const rawRegistry = item.registry
+    const parsed = tryParseUrl(rawRegistry)
+    if (rawRegistry === undefined || parsed === undefined || !sourceOrigins.has(parsed.origin)) return item
+    const nextRegistry = parsed.pathname === '/' && parsed.search === '' && parsed.hash === '' && !rawRegistry.trim().endsWith('/')
+      ? internalOrigin
+      : `${internalOrigin}${parsed.pathname}${parsed.search}${parsed.hash}`
+    return { ...item, registry: nextRegistry }
+  })
 }

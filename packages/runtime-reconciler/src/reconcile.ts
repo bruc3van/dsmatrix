@@ -359,6 +359,20 @@ export function writeManagedSeededPlugins(
   }
 }
 
+export function isCuaDisabledByPolicy(state: DesiredState): boolean {
+  const denyCapabilities = state.tools?.denyCapabilities ?? []
+  const rawToolDeny = state.tools?.deny ?? []
+  return state.cua?.disabled === true
+    || state.cua?.mode === 'disabled'
+    || denyCapabilities.includes('desktop-automation')
+    || (rawToolDeny.includes('cua') && rawToolDeny.includes('cua_run_code'))
+}
+
+export function isCuaEffectivelyDisabled(state: DesiredState, options?: { enterpriseHostAvailable?: boolean; forceCuaApprovalRequired?: boolean }): boolean {
+  if (isCuaDisabledByPolicy(state)) return true
+  return (options?.forceCuaApprovalRequired === true || state.cua?.mode === 'approval-required') && options?.enterpriseHostAvailable !== true
+}
+
 export function managedPatchEntries(
   state: DesiredState,
   options: {
@@ -543,20 +557,11 @@ export function managedPatchEntries(
     }
   }
   const denyCapabilities = state.tools?.denyCapabilities ?? []
-  const rawToolDeny = state.tools?.deny ?? []
   const hasEnterpriseHostPlugin = options.enterpriseHostAvailable === true
     || (options.builtinPlugins?.enterpriseHost !== undefined && options.builtinPlugins.enterpriseHost !== '')
-  const cuaDisabled = state.cua?.disabled === true
-    || state.cua?.mode === 'disabled'
-    || denyCapabilities.includes('desktop-automation')
-    || (rawToolDeny.includes('cua') && rawToolDeny.includes('cua_run_code'))
-  const requestedApprovalCua = !cuaDisabled && (options.forceCuaApprovalRequired === true || state.cua?.mode === 'approval-required')
   // Fail-closed: if policy requires CUA approval but enterprise-host-plugin is unavailable, disable CUA entirely.
-  const effectiveCuaMode: 'disabled' | 'approval-required' | 'enabled' = cuaDisabled || (requestedApprovalCua && !hasEnterpriseHostPlugin)
-    ? 'disabled'
-    : requestedApprovalCua
-      ? 'approval-required'
-      : 'enabled'
+  const cuaDisabled = isCuaEffectivelyDisabled(state, { enterpriseHostAvailable: hasEnterpriseHostPlugin, forceCuaApprovalRequired: options.forceCuaApprovalRequired })
+  const effectiveCuaMode: 'disabled' | 'approval-required' | 'enabled' = cuaDisabled ? 'disabled' : (options.forceCuaApprovalRequired === true || state.cua?.mode === 'approval-required') ? 'approval-required' : 'enabled'
   const currentWorkspaceKind: WebWorkspaceKind = options.workspaceKind
     ?? (options.virtualDesktopCua !== undefined ? 'virtual_desktop' : 'web')
   const browserPoolEnabled = (options.webManaged === true || options.browserPoolBridgeAvailable === true)
@@ -596,15 +601,10 @@ export function managedPatchEntries(
       }
     }
     entries.push({ insert: vdInsert })
-  } else if (targetProfile === DESKTOP_PROFILE) {
-    if (options.enableCuaAnimations === true) {
-      entries.push(
-        { id: CUA_ANIMATIONS_ID, disabled: false },
-        { id: 'ui-cua', config: { blockAnimations: false, blockSystemInput: true } },
-      )
-    } else {
-      entries.push({ id: 'ui-cua', config: { blockSystemInput: true } })
-    }
+  } else if (targetProfile === DESKTOP_PROFILE && options.enableCuaAnimations === true) {
+    // Keep cua-animations enabled for controlled-window borders without overriding ui-cua.config,
+    // which would cause ConfigEditor to reject all local ui-cua preference edits.
+    entries.push({ id: CUA_ANIMATIONS_ID, disabled: false })
   }
   if (state.models !== undefined && Object.keys(state.models.providers).length > 0) {
     const providers: Record<string, unknown> = {}
@@ -720,7 +720,7 @@ export function managedPatchEntries(
         dshHome: options.dshHome,
         ...(isHeadless ? { onDemandOnly: options.kbPreloadFiles !== true } : {}),
         ...(state.knowledge.maxFileBytes !== undefined ? { maxFileBytes: state.knowledge.maxFileBytes } : {}),
-        ...(state.knowledge.maxLocalBytes !== undefined ? { maxLocalBytes: state.knowledge.maxLocalBytes } : {}),
+        ...(state.knowledge.autoSyncMaxFileBytes !== undefined ? { autoSyncMaxFileBytes: state.knowledge.autoSyncMaxFileBytes } : {}), ...(state.knowledge.maxLocalBytes !== undefined ? { maxLocalBytes: state.knowledge.maxLocalBytes } : {}),
       },
     })
   } else if (options.dshHome !== undefined) {

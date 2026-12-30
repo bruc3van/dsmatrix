@@ -145,6 +145,10 @@ export interface ServerConfig {
   knowledgeDir: string
   /** Maximum single knowledge base file size in bytes. */
   knowledgeMaxFileBytes: number
+  /** Maximum single file size auto-synced eagerly to clients before falling back to on-demand fetch. */
+  knowledgeAutoSyncMaxFileBytes: number
+  /** Maximum local knowledge base cache size per client device in bytes. */
+  knowledgeClientMaxLocalBytes: number
   /** Default tenant knowledge base physical storage quota in bytes. */
   knowledgeDefaultQuotaBytes: number
   /** Retention days for soft-deleted knowledge base documents. */
@@ -426,6 +430,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     clientDownloadTotalRateLimitMbPerSec: boundedInt(env['DSMATRIX_CLIENT_DOWNLOAD_TOTAL_RATE_LIMIT_MBPS'], 0, 0, 10_000, 'DSMATRIX_CLIENT_DOWNLOAD_TOTAL_RATE_LIMIT_MBPS'),
     knowledgeDir: env['DSMATRIX_KNOWLEDGE_DIR']?.trim() || defaultKnowledgeDir,
     knowledgeMaxFileBytes: boundedInt(env['DSMATRIX_KNOWLEDGE_MAX_FILE_MB'], 50, 1, 500, 'DSMATRIX_KNOWLEDGE_MAX_FILE_MB') * 1024 * 1024,
+    knowledgeAutoSyncMaxFileBytes: boundedInt(env['DSMATRIX_KNOWLEDGE_AUTO_SYNC_MAX_FILE_MB'], 50, 1, 500, 'DSMATRIX_KNOWLEDGE_AUTO_SYNC_MAX_FILE_MB') * 1024 * 1024,
+    knowledgeClientMaxLocalBytes: boundedInt(env['DSMATRIX_KNOWLEDGE_CLIENT_MAX_LOCAL_GB'], 10, 1, 100, 'DSMATRIX_KNOWLEDGE_CLIENT_MAX_LOCAL_GB') * 1024 * 1024 * 1024,
     knowledgeDefaultQuotaBytes: boundedInt(env['DSMATRIX_KNOWLEDGE_DEFAULT_QUOTA_GB'], 10, 1, 10_000, 'DSMATRIX_KNOWLEDGE_DEFAULT_QUOTA_GB') * 1024 * 1024 * 1024,
     knowledgeTrashRetentionDays: days(env['DSMATRIX_KNOWLEDGE_TRASH_RETENTION_DAYS'], 30),
     knowledgeMaxVersions: boundedInt(env['DSMATRIX_KNOWLEDGE_MAX_VERSIONS'], 50, 1, 500, 'DSMATRIX_KNOWLEDGE_MAX_VERSIONS'),

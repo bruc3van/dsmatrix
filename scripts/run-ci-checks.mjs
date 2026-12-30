@@ -111,6 +111,7 @@ export const STATIC_TASKS = [
   nodeTask('check:architecture', 'scripts/check-architecture-boundaries.mjs', ['--skip-unbound-methods']),
   nodeTask('check:empty-catch', 'scripts/check-empty-catch.mjs'),
   nodeTask('check:no-unknown-casts', 'scripts/check-no-unknown-casts.mjs'),
+  nodeTask('check:file-size', 'scripts/check-file-size.mjs'),
   nodeTask('check:identity', 'scripts/check-identity.mjs'),
   nodeTask('check:console-tokens', 'scripts/check-console-tokens.mjs'),
   nodeTask('check:ci-tooling', 'scripts/check-ci-tooling.mjs'),
@@ -443,6 +444,7 @@ export function selectAffectedTasks(changedFiles, suite = 'all') {
     'check:architecture',
     'check:empty-catch',
     'check:no-unknown-casts',
+    'check:file-size',
     'check:ci-tooling',
   ])
   const contractTaskNames = new Set()
@@ -472,30 +474,54 @@ export function selectAffectedTasks(changedFiles, suite = 'all') {
       needsConsoleBuild = true
       continue
     }
-    if (rel.startsWith('apps/server/src/knowledge')) {
+    if (rel.startsWith('apps/server/src/knowledge') || rel.startsWith('apps/server/src/routes/knowledge')) {
       staticTaskNames.add('typecheck+unbound:root')
-      addContracts([
-        'check:knowledge-server',
-        'check:knowledge-console',
-        'check:knowledge-plugin',
-        'check:server',
-        'check:security',
-      ])
-      addPostgres(['pg:knowledge-server', 'pg:server'])
+      addContracts(['check:knowledge-server', 'check:knowledge-console', 'check:knowledge-plugin', 'check:automation-server', 'check:console-routes', 'check:directory', 'check:server', 'check:security'])
+      addPostgres(['pg:knowledge-server', 'pg:automation-server', 'pg:directory', 'pg:server'])
       needsProBuild = true
       needsConsoleBuild = true
       continue
     }
-    if (rel.startsWith('apps/server/src/im/')) {
+    if (rel.startsWith('apps/server/src/im/') || rel === 'apps/server/src/routes/im.ts') {
       staticTaskNames.add('typecheck+unbound:root')
-      addContracts(['check:im-gateway', 'check:server'])
-      addPostgres(['pg:im-gateway', 'pg:server'])
+      addContracts(['check:im-gateway', 'check:phase3-autonomous', 'check:console-routes', 'check:server'])
+      addPostgres(['pg:im-gateway', 'pg:phase3-autonomous', 'pg:server'])
+      needsConsoleBuild = true
       continue
     }
-    if (rel.startsWith('apps/server/src/automation')) {
+    if (/^apps\/server\/src\/(?:automation|routes\/(?:automation-admin|runner|member-workspace-nodes|member-runs|member-approvals)\.ts$)/u.test(rel)) {
       staticTaskNames.add('typecheck+unbound:root')
-      addContracts(['check:automation-server', 'check:phase3-autonomous', 'check:web-platform', 'check:server'])
-      addPostgres(['pg:automation-server', 'pg:phase3-autonomous', 'pg:web-platform', 'pg:server'])
+      addContracts(['check:automation-server', 'check:phase3-autonomous', 'check:web-platform', 'check:runner', 'check:im-gateway', 'check:console-routes', 'check:server'])
+      addPostgres(['pg:automation-server', 'pg:phase3-autonomous', 'pg:web-platform', 'pg:runner', 'pg:im-gateway', 'pg:server'])
+      needsConsoleBuild = true
+      continue
+    }
+    if (rel === 'apps/server/src/routes/security.ts') {
+      staticTaskNames.add('typecheck+unbound:root')
+      addContracts(['check:security', 'check:security-policy', 'check:gateway-dlp', 'check:console-security', 'check:console-routes', 'check:im-gateway', 'check:web-platform', 'check:server'])
+      addPostgres(['pg:gateway-dlp', 'pg:im-gateway', 'pg:web-platform', 'pg:server'])
+      needsConsoleBuild = true
+      continue
+    }
+    if (rel === 'apps/server/src/routes/gateway-usage.ts') {
+      staticTaskNames.add('typecheck+unbound:root')
+      addContracts(['check:gateway', 'check:gateway-dlp', 'check:mcp-gateway', 'check:automation-server', 'check:runner', 'check:scale-guards', 'check:security', 'check:console-routes', 'check:server'])
+      addPostgres(['pg:gateway', 'pg:gateway-dlp', 'pg:mcp-gateway', 'pg:automation-server', 'pg:runner', 'pg:scale-guards', 'pg:server'])
+      needsConsoleBuild = true
+      continue
+    }
+    if (rel === 'apps/server/src/routes/market.ts' || rel === 'apps/server/src/routes/skills-mcps.ts') {
+      staticTaskNames.add('typecheck+unbound:root')
+      addContracts(['check:market', 'check:skill-submissions', 'check:office-catalog', 'check:preset-catalog', 'check:console-skills-batch', 'check:gateway', 'check:gateway-dlp', 'check:mcp-gateway', 'check:automation-server', 'check:runner', ...(rel === 'apps/server/src/routes/market.ts' ? ['check:web-platform'] : []), 'check:role-workflows', 'check:scale-guards', 'check:security', 'check:console-routes', 'check:server'])
+      addPostgres(['pg:market', 'pg:skill-submissions', 'pg:office-catalog', 'pg:preset-catalog', 'pg:gateway', 'pg:gateway-dlp', 'pg:mcp-gateway', 'pg:automation-server', 'pg:runner', ...(rel === 'apps/server/src/routes/market.ts' ? ['pg:web-platform'] : []), 'pg:scale-guards', 'pg:server'])
+      needsConsoleBuild = true
+      continue
+    }
+    if (rel === 'apps/server/src/routes/admin-identity.ts') {
+      staticTaskNames.add('typecheck+unbound:root')
+      addContracts(['check:oidc', 'check:directory', 'check:console-routes', 'check:gateway', 'check:gateway-dlp', 'check:knowledge-server', 'check:market', 'check:mcp-gateway', 'check:security', 'check:scale-guards', 'check:role-workflows', 'check:server'])
+      addPostgres(['pg:oidc', 'pg:directory', 'pg:gateway', 'pg:gateway-dlp', 'pg:knowledge-server', 'pg:market', 'pg:mcp-gateway', 'pg:scale-guards', 'pg:server'])
+      needsConsoleBuild = true
       continue
     }
     if (rel.startsWith('apps/server/')) {
@@ -587,10 +613,12 @@ export function selectAffectedTasks(changedFiles, suite = 'all') {
       needsConsoleBuild = true
       continue
     }
-    if (rel.startsWith('scripts/check-') && rel.endsWith('.mjs')) {
-      const matched = allRegisteredTasks.filter((t) => t.relScript === rel)
-      const matchedPg = POSTGRES_TASK_SPECS.filter((s) => s.relScript === rel)
-      if (matched.length === 0 && matchedPg.length === 0 && !STANDALONE_CHECK_SCRIPTS.has(rel)) {
+    const checksMatch = /^scripts\/checks\/([a-z0-9-]+)\//u.exec(rel)
+    const mappedCheckRel = checksMatch ? `scripts/check-${checksMatch[1]}.mjs` : rel
+    if (mappedCheckRel.startsWith('scripts/check-') && mappedCheckRel.endsWith('.mjs')) {
+      const matched = allRegisteredTasks.filter((t) => t.relScript === mappedCheckRel)
+      const matchedPg = POSTGRES_TASK_SPECS.filter((s) => s.relScript === mappedCheckRel)
+      if (matched.length === 0 && matchedPg.length === 0 && !STANDALONE_CHECK_SCRIPTS.has(mappedCheckRel)) {
         return fullResult
       }
       for (const t of matched) {

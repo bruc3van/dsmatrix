@@ -5,6 +5,8 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 import { hasOnePxNeutralBorder, hasTopLevelObjectProp, isHoverHoverMedia, scanConsoleHCalls, scanJsxOpeningTags } from './lib/ui-guard-utils.mjs'
+import { registerDownloadAndPresetsTests } from './checks/console-logic/download-and-presets.mjs'
+import { registerImBindingsHelperTests } from './checks/console-logic/im-bindings-helpers.mjs'
 
 Object.defineProperty(globalThis, 'localStorage', { value: { getItem: () => 'zh', setItem: () => undefined } })
 Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' } })
@@ -786,7 +788,7 @@ test('skill folder discovery, frontmatter, knowledge helpers, markdown blocks, p
     assert.equal(/createElement\s*\(\s*['"`]style['"`]/u.test(text), false, `${label} must not create <style> elements`)
   }
   for (const { rel, url } of collectTsFiles(consoleSrcDir)) {
-    if (rel === 'i18n-en.ts') continue
+    if (rel === 'i18n-en.ts' || rel.startsWith('i18n-en/')) continue
     assertNoInlineStyles(`apps/console/src/${rel}`, readFileSync(url, 'utf8'))
   }
   assert.equal(
@@ -1228,7 +1230,7 @@ test('console design-guide static compliance guard (tokens, borders, radii, hove
 
   const missingEnKeys = []
   for (const { rel, url } of allSrcTsFiles) {
-    if (rel === 'i18n.ts' || rel === 'i18n-en.ts' || rel === 'types.ts') continue
+    if (rel === 'i18n.ts' || rel === 'i18n-en.ts' || rel.startsWith('i18n-en/') || rel === 'types.ts') continue
     const src = readFileSync(url, 'utf8')
     for (const m of src.matchAll(/(?<![.\w])tf?\(\s*(['"])((?:\\.|(?!\1)[^\\])*)\1/g)) {
       const key = unescapeJsLiteral(m[2])
@@ -1237,7 +1239,7 @@ test('console design-guide static compliance guard (tokens, borders, radii, hove
   }
   const nativeTitleViolations = []
   for (const { rel, url } of allSrcTsFiles) {
-    if (rel === 'i18n.ts' || rel === 'i18n-en.ts' || rel === 'types.ts') continue
+    if (rel === 'i18n.ts' || rel === 'i18n-en.ts' || rel.startsWith('i18n-en/') || rel === 'types.ts') continue
     const src = readFileSync(url, 'utf8')
     for (const call of scanConsoleHCalls(src)) {
       if (call.tagName !== 'iframe' && hasTopLevelObjectProp(call.propsText, 'title')) {
@@ -1302,7 +1304,7 @@ test('console design-guide static compliance guard (tokens, borders, radii, hove
   ])
   const undefinedClassViolations = []
   for (const { rel, url } of allSrcTsFiles) {
-    if (rel === 'i18n.ts' || rel === 'i18n-en.ts' || rel === 'types.ts') continue
+    if (rel === 'i18n.ts' || rel === 'i18n-en.ts' || rel.startsWith('i18n-en/') || rel === 'types.ts') continue
     const src = readFileSync(url, 'utf8')
     src.split(/\r?\n/).forEach((line, idx) => {
       for (const m of line.matchAll(/\bclass\s*:\s*['"]([^'"]+)['"]/g)) {
@@ -1357,63 +1359,6 @@ test('console design-guide static compliance guard (tokens, borders, radii, hove
   console.log('✓ console design-guide static guard verified (colors, static tokens, theme selectors, weights, radii, corner-shape, 0.5px borders, hover guard, select, native title, copyButton, EN keys)')
 })
 
-test('apiDownload and verifiedDownload 401 unauthorized routing and auth broadcast', async () => {
-{
-  // apiDownload and verifiedDownload must trigger unauthorizedHandler on 401 without navigating to raw JSON.
-  const origFetch = globalThis.fetch
-  const unauthorizedCalls = []
-  setUnauthorizedHandler((path, code) => { unauthorizedCalls.push({ path, code }) })
-  globalThis.fetch = async (url) => {
-    const href = String(url)
-    if (href.includes('/admin/api/audit/export')) {
-      return new Response(JSON.stringify({ error: 'session_idle_expired' }), { status: 401, headers: { 'content-type': 'application/json' } })
-    }
-    if (href.includes('/admin/api/me')) {
-      return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401, headers: { 'content-type': 'application/json' } })
-    }
-    throw new Error('unexpected fetch: ' + href)
-  }
-  try {
-    await assert.rejects(() => apiDownload('/admin/api/audit/export?format=csv', 'audit.csv'), error => error.status === 401 && error.code === 'session_idle_expired')
-    await assert.rejects(() => verifiedDownload('/admin/api/kb/documents/doc1/download', 'doc.pdf'), error => error.status === 401 && error.code === 'unauthorized')
-    assert.deepEqual(unauthorizedCalls, [
-      { path: '/admin/api/audit/export?format=csv', code: 'session_idle_expired' },
-      { path: '/admin/api/me', code: 'unauthorized' },
-    ])
-  } finally {
-    globalThis.fetch = origFetch
-    setUnauthorizedHandler(null)
-  }
-  console.log('✓ console apiDownload and verifiedDownload route 401 through unauthorizedHandler')
-}
-
-{
-  // Audit export must handle 401 inside busy() rather than chaining .catch() onto busy() (which swallows errors and toasts).
-  const { readFileSync } = await import('node:fs')
-  const consoleSrcDir = new URL('../apps/console/src/', import.meta.url)
-  const auditSource = readFileSync(new URL('page-audit.ts', consoleSrcDir), 'utf8')
-  assert.doesNotMatch(auditSource, /busy\([\s\S]{0,120}apiDownload[\s\S]{0,120}\)\.catch\(/, 'audit export must not chain .catch() on busy(), which double-toasts 401')
-  assert.match(auditSource, /catch \(error\) \{\s*if \((?:!isApiError\(error\) \|\| error\.status !== 401|error\?\.status !== 401)\)/, 'audit export must skip toast on 401 inside busy() callback')
-  const appSource = readFileSync(new URL('app.ts', consoleSrcDir), 'utf8')
-  assert.match(appSource, /handleSelfPasswordReset\(\)(?::\s*void)?[\s\S]{0,400}broadcastAuthInvalid\('password_changed'\)/, 'self password reset must broadcast password_changed rather than password_reset')
-  console.log('✓ audit export 401 suppression and self-password-change broadcast verified')
-}
-
-{
-  // MCP_PRESETS exported from presets.ts must include enterprise RAGFlow and Dify templates with tamper-proof identityHeaders.
-  const ragflow = MCP_PRESETS.find(item => item.id === 'ragflow')
-  const dify = MCP_PRESETS.find(item => item.id === 'dify')
-  assert.ok(ragflow !== undefined, 'MCP_PRESETS must include ragflow preset')
-  assert.ok(dify !== undefined, 'MCP_PRESETS must include dify preset')
-  for (const preset of [ragflow, dify]) {
-    assert.equal(preset.proxy, true, `${preset.id} preset must default proxy=true`)
-    assert.equal(preset.config.transport, 'streamable-http')
-    assert.ok(Array.isArray(preset.identityHeaders) && preset.identityHeaders.length >= 3, `${preset.id} preset must configure identityHeaders`)
-    assert.ok(preset.identityHeaders.some(rule => rule.value === '{{user.id}}' && rule.required === true), `${preset.id} must require {{user.id}} identity header`)
-    assert.ok(preset.identityHeaders.some(rule => rule.value === '{{user.email}}'), `${preset.id} must pass {{user.email}} identity header`)
-    assert.ok(preset.identityHeaders.some(rule => rule.value === '{{user.department}}'), `${preset.id} must pass {{user.department}} identity header`)
-  }
-  console.log('✓ MCP_PRESETS RAGFlow and Dify enterprise RAG presets with identityHeaders verified')
-}
-})
+registerDownloadAndPresetsTests({ apiDownload, setUnauthorizedHandler, verifiedDownload, MCP_PRESETS })
+registerImBindingsHelperTests()
 })

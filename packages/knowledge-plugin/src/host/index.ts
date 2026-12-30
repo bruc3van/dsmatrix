@@ -10,6 +10,7 @@ import {
   type KnowledgePluginConfig,
 } from '../shared/types.ts'
 import { KnowledgeAttachmentsStore } from './attachments.ts'
+import { buildKnowledgeSpacesPrompt } from './prompt-context.ts'
 import { createKnowledgeRemoteService } from './remote.ts'
 import { DESIRED_SPACES_FILENAME, KnowledgeSyncEngine } from './sync.ts'
 import { registerKnowledgeTools, type ToolsServiceLike } from './tools.ts'
@@ -134,6 +135,7 @@ export function apply(ctx: HostContextLike | undefined, config: KnowledgePluginC
       ...(config.dshHome !== undefined ? { dshHome: config.dshHome } : {}),
       knowledgeDir,
       maxFileBytes: config.maxFileBytes ?? 50 * 1024 * 1024,
+      getMaxFileBytes: () => sync.maxFileBytes,
     },
   )
 
@@ -232,7 +234,14 @@ export function apply(ctx: HostContextLike | undefined, config: KnowledgePluginC
         const promptSvc = safeGet<HostContextLike['systemPrompt']>(child, 'systemPrompt')
         const wdSvc = safeGet<HostContextLike['workingDirectory']>(child, 'workingDirectory')
         if (promptSvc?.context === undefined) return
-        return promptSvc.context({
+        const disposeSpaces = promptSvc.context({
+          name: 'dsmatrix:knowledge-spaces',
+          order: 225,
+          required: false,
+          interpolate: false,
+          text: () => buildKnowledgeSpacesPrompt(sync.getSnapshot()),
+        })
+        const disposeAttachments = promptSvc.context({
           name: KNOWLEDGE_CONTEXT_NAME,
           order: 230,
           required: false,
@@ -245,6 +254,10 @@ export function apply(ctx: HostContextLike | undefined, config: KnowledgePluginC
             return attachments.buildPromptText(session.id, cwd, (items) => sync.getAttachmentSignatures(items))
           },
         })
+        return () => {
+          disposeAttachments()
+          disposeSpaces()
+        }
       })
       disposers.push(() => disposeResource(promptFork))
     } else {

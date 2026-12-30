@@ -4,27 +4,17 @@ import { CloudHandoffButton } from './components/CloudHandoffButton.tsx'
 import { EnterpriseStatusFooter } from './components/EnterpriseChrome.tsx'
 import { WorkbenchPage } from './components/WorkbenchPage.tsx'
 import { createTrackedNavIcon, EnterpriseBrandMark, EnterpriseBrandName } from './icons.tsx'
+import { createLiveKnowledgeActions } from './knowledge-actions.ts'
 import { en, zh } from './locales.ts'
 import { stageCompanySkillPrompt, type ChatHandoffServices } from './shared/chat-handoff.ts'
 import { adoptStyles } from './styles.ts'
 import type { ConnectionStatus, CordisClientContext, DesktopBridge, WorkbenchKnowledgeActions, WorkbenchKnowledgeSnapshot } from './types.ts'
+import { installWebManagedProxyGuards } from './web-managed-guards.ts'
 
 const NS = 'dsmatrixWorkbench'
 export const WORKBENCH_PANEL_ID = 'dsmatrix-workbench'
 
 export const inject = ['slots', 'locale', 'layout']
-
-const KB_UPLOAD_CHUNK_BYTES = 256 * 1024
-const KB_BASE64_SLICE = 8192
-
-function bytesToBase64(bytes: Uint8Array): string {
-  const parts: string[] = []
-  for (let i = 0; i < bytes.length; i += KB_BASE64_SLICE) {
-    const slice = bytes.subarray(i, Math.min(bytes.length, i + KB_BASE64_SLICE))
-    parts.push(String.fromCharCode.apply(null, Array.from(slice)))
-  }
-  return btoa(parts.join(''))
-}
 
 function panelIdForEpoch(epoch: number): string {
   return epoch === 0 ? WORKBENCH_PANEL_ID : `${WORKBENCH_PANEL_ID}-${epoch}`
@@ -45,304 +35,25 @@ function isChineseLocale(ctx: CordisClientContext): boolean {
   return true
 }
 
-function extractFetchUrl(input: RequestInfo | URL): string | undefined {
-  if (typeof input === 'string') return input
-  if (input instanceof URL) return input.href
-  if (input !== null && typeof input === 'object') {
-    if ('url' in input && typeof input.url === 'string') return input.url
-    if ('href' in input && typeof input.href === 'string') return input.href
-  }
-  return undefined
-}
-
-function isSameOriginAppFetch(input: RequestInfo | URL): boolean {
-  const rawUrl = extractFetchUrl(input)
-  if (rawUrl === undefined) return false
-  let resolved: URL | undefined
-  try {
-    resolved = new URL(rawUrl, window.location.href)
-  } catch (_badFetchUrl) {
-    // Ignore unparseable fetch URLs.
-  }
-  return resolved !== undefined
-    && resolved.origin === window.location.origin
-    && resolved.pathname.startsWith('/app/')
-}
-
-const WORKSPACE_TRANSITION_COOLDOWN_MS = 2_000
-const RESTORE_SESSION_TTL_MS = 5 * 60_000
-const RESTORE_SESSION_TIMEOUT_MS = 15_000
-
-function isFetchFn(value: unknown): value is typeof window.fetch {
-  return typeof value === 'function'
-}
-
-function readSessionStorage(key: string): string | null {
-  try {
-    return typeof window !== 'undefined' ? window.sessionStorage?.getItem(key) ?? null : null
-  } catch (_storageReadErr) {
-    // Restricted browser contexts may block sessionStorage access.
-    return null
-  }
-}
-
-function writeSessionStorage(key: string, value: string): void {
-  try {
-    window.sessionStorage?.setItem(key, value)
-  } catch (_storageWriteErr) {
-    // Restricted browser contexts may block sessionStorage writes.
-  }
-}
-
-function removeSessionStorage(key: string): void {
-  try {
-    window.sessionStorage?.removeItem(key)
-  } catch (_storageRemoveErr) {
-    // Restricted browser contexts may block sessionStorage deletes.
-  }
-}
-
-function extractManagedWorkspaceId(pathname: string): string | undefined {
-  const match = /^\/app\/([^/]+)(?:\/|$)/u.exec(pathname)
-  if (match === null || match[1] === undefined) return undefined
-  let decoded = ''
-  try {
-    decoded = decodeURIComponent(match[1])
-  } catch (_badWorkspaceId) {
-    // Ignore malformed percent-encoding in pathname.
-  }
-  return decoded !== '' ? decoded : undefined
-}
-
-function parseRestoreSessionPayload(raw: string | null): string | undefined {
-  if (raw === null || raw === '') return undefined
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(raw)
-  } catch (_badJson) {
-    // Ignore corrupted sessionStorage restore entries.
-  }
-  if (parsed === null || typeof parsed !== 'object') return undefined
-  const rec = parsed as { sessionId?: unknown; ts?: unknown }
-  if (typeof rec.sessionId !== 'string' || rec.sessionId === '') return undefined
-  if (typeof rec.ts !== 'number' || !Number.isFinite(rec.ts)) return undefined
-  if (Date.now() - rec.ts > RESTORE_SESSION_TTL_MS) return undefined
-  return rec.sessionId
-}
-
-function installWebManagedProxyGuards(ctx: CordisClientContext): void {
-  if (typeof window === 'undefined' || typeof window.fetch !== 'function') return
-  if (typeof window.location?.pathname !== 'string') return
-  const workspaceId = extractManagedWorkspaceId(window.location.pathname)
-  if (workspaceId === undefined) return
-
-  const transitionCooldownKey = `dsmatrix:ws-transition-ts:${workspaceId}`
-  const restoreSessionKey = `dsmatrix:restore-session:${workspaceId}`
-  let navigating = false
-  let rawFetchRef: typeof window.fetch | undefined
-  let getActiveMainSessionId: () => string | undefined = () => undefined
-
-  const redirectToWebLogin = (): void => {
-    if (navigating) return
-    navigating = true
-    const returnTo = window.location.pathname + window.location.search
-    window.location.assign(`/v1/auth/web-login?returnTo=${encodeURIComponent(returnTo)}`)
-  }
-
-  const transitionToWorkspaceWakePage = (): void => {
-    if (navigating) return
-    const prevRaw = readSessionStorage(transitionCooldownKey)
-    const prevTs = prevRaw !== null ? Number(prevRaw) : Number.NaN
-    if (Number.isFinite(prevTs) && Date.now() - prevTs < WORKSPACE_TRANSITION_COOLDOWN_MS) {
-      return
-    }
-    navigating = true
-    writeSessionStorage(transitionCooldownKey, String(Date.now()))
-    const activeSessionId = getActiveMainSessionId()
-    if (activeSessionId !== undefined && activeSessionId !== '') {
-      writeSessionStorage(restoreSessionKey, JSON.stringify({ sessionId: activeSessionId, ts: Date.now() }))
-    }
-    if (typeof window.location.reload === 'function') {
-      window.location.reload()
-    } else {
-      window.location.assign(window.location.pathname + window.location.search)
-    }
-  }
-
-  ctx.effect(() => {
-    const rawFetch: unknown = Reflect.get(window, 'fetch')
-    if (!isFetchFn(rawFetch)) return () => {}
-    rawFetchRef = rawFetch
-    let active = true
-    const wrappedFetch: typeof window.fetch = async (input, init) => {
-      const response = await rawFetch.call(window, input, init)
-      if (!active || navigating || !isSameOriginAppFetch(input)) return response
-      if (response.status === 401 && response.headers.get('x-dsmatrix-auth-required') === '1') {
-        redirectToWebLogin()
-        return response
-      }
-      if (response.status === 503) {
-        const wsStatus = response.headers.get('x-dsmatrix-workspace-status')
-        if (wsStatus === 'escalating' || wsStatus === 'starting') {
-          transitionToWorkspaceWakePage()
-        }
-      }
-      return response
-    }
-    window.fetch = wrappedFetch
-    return () => {
-      active = false
-      if (rawFetchRef === rawFetch) rawFetchRef = undefined
-      if (Reflect.get(window, 'fetch') === wrappedFetch) {
-        window.fetch = rawFetch
-      }
-    }
-  }, 'dsmatrix-workbench: web-proxy-guards')
-
-  if (typeof ctx.inject === 'function') {
-    ctx.inject(['sessions'], (sessionsCtx) => {
-      getActiveMainSessionId = () => {
-        const byId = sessionsCtx.sessions?.list?.getSnapshot()?.byId
-        if (byId === undefined) return undefined
-        for (const row of Object.values(byId)) {
-          if ((row.retainedBy?.mainView ?? 0) > 0) return row.id
-        }
-        return undefined
-      }
-      return () => {
-        getActiveMainSessionId = () => undefined
-      }
-    })
-
-    ctx.inject(['connection'], (connCtx) => {
-      const stateSource = connCtx.connection?.state
-      if (stateSource === undefined) return
-      let disposed = false
-      let seenConnected = stateSource.getSnapshot() === 'connected'
-      let statusCheckInFlight = false
-      const abort = typeof AbortController === 'function' ? new AbortController() : undefined
-      const statusUrl = `/v1/web/workspaces/${encodeURIComponent(workspaceId)}/status`
-
-      const checkWorkspaceStatus = async (): Promise<void> => {
-        if (disposed || navigating || statusCheckInFlight) return
-        const fallbackFetch: unknown = Reflect.get(window, 'fetch')
-        const fetchFn = rawFetchRef ?? (isFetchFn(fallbackFetch) ? fallbackFetch : undefined)
-        if (fetchFn === undefined) return
-        statusCheckInFlight = true
-        try {
-          let res: Response | undefined
-          try {
-            res = await fetchFn.call(window, statusUrl, {
-              credentials: 'same-origin',
-              cache: 'no-store',
-              ...(abort !== undefined ? { signal: abort.signal } : {}),
-            })
-          } catch (_statusFetchErr) {
-            // Ignore transient status probe failures and let connection retry normally.
-          }
-          if (res === undefined || disposed || navigating) return
-          if (res.status === 401) {
-            redirectToWebLogin()
-            return
-          }
-          if (!res.ok) return
-          let rawData: unknown
-          try {
-            rawData = await res.json()
-          } catch (_statusJsonErr) {
-            // Ignore malformed JSON responses from transient proxy failures.
-          }
-          if (rawData === null || typeof rawData !== 'object' || disposed || navigating) return
-          const data = rawData as {
-            ready?: unknown
-            status?: unknown
-            pendingWorkspaceKind?: unknown
-          }
-          const isTransitioning = data.ready !== true && (
-            data.pendingWorkspaceKind === 'virtual_desktop'
-            || data.pendingWorkspaceKind === 'web'
-            || data.status === 'starting'
-            || data.status === 'sleeping'
-          )
-          if (isTransitioning) {
-            transitionToWorkspaceWakePage()
-          }
-        } finally {
-          statusCheckInFlight = false
-        }
-      }
-
-      const unsubscribe = stateSource.subscribe(() => {
-        if (disposed) return
-        const nextState = stateSource.getSnapshot()
-        if (nextState === 'connected') {
-          seenConnected = true
-          return
-        }
-        if (seenConnected && (nextState === 'connecting' || nextState === 'disconnected')) {
-          void checkWorkspaceStatus()
-        }
-      })
-
-      return () => {
-        disposed = true
-        abort?.abort()
-        unsubscribe()
-      }
-    })
-
-    const savedSessionId = parseRestoreSessionPayload(readSessionStorage(restoreSessionKey))
-    if (savedSessionId !== undefined) {
-      removeSessionStorage(restoreSessionKey)
-      ctx.inject(['sessions', 'uiWorkspace'], (restoreCtx) => {
-        const list = restoreCtx.sessions?.list
-        const uiWorkspace = restoreCtx.uiWorkspace
-        if (list === undefined || typeof uiWorkspace?.openSession !== 'function') return
-        let done = false
-        let unsubscribe: (() => void) | undefined
-        let timeoutId: ReturnType<typeof setTimeout> | undefined
-
-        const cleanup = (): void => {
-          if (done) return
-          done = true
-          if (timeoutId !== undefined) {
-            clearTimeout(timeoutId)
-            timeoutId = undefined
-          }
-          unsubscribe?.()
-          unsubscribe = undefined
-        }
-
-        const tryRestore = (): void => {
-          if (done) return
-          const byId = list.getSnapshot()?.byId
-          const row = byId?.[savedSessionId]
-          if (row === undefined) return
-          cleanup()
-          if ((row.retainedBy?.mainView ?? 0) === 0) {
-            uiWorkspace.openSession?.(savedSessionId)
-          }
-        }
-
-        tryRestore()
-        if (!done && typeof list.subscribe === 'function') {
-          unsubscribe = list.subscribe(tryRestore)
-          timeoutId = setTimeout(cleanup, RESTORE_SESSION_TIMEOUT_MS)
-        }
-        return cleanup
-      })
-    }
-  }
+function readGenerationId(snapshot: unknown): number | undefined {
+  if (snapshot === null || typeof snapshot !== 'object') return undefined
+  const id = (snapshot as { id?: unknown }).id
+  return typeof id === 'number' && Number.isFinite(id) ? id : undefined
 }
 
 export function apply(ctx: CordisClientContext): void {
+  ctx.effect(() => adoptStyles(), 'dsmatrix-workbench: styles')
+  if (typeof ctx.locale?.register === 'function') {
+    ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsmatrix-workbench: dictionaries')
+  }
+
   const desktopBridge = getDesktopBridge()
   if (desktopBridge !== undefined) {
     mountWorkbenchApp(ctx, desktopBridge)
     return
   }
 
-  installWebManagedProxyGuards(ctx)
+  installWebManagedProxyGuards(ctx, NS)
 
   // Non-Electron Web runtime (Linux Web CLI / Centralized Managed Web):
   // mount the Typert client contribution and drive the same workbench UI over
@@ -388,13 +99,14 @@ export function apply(ctx: CordisClientContext): void {
 }
 
 function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): void {
-  ctx.effect(() => adoptStyles(), 'dsmatrix-workbench: styles')
-  ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsmatrix-workbench: dictionaries')
   const t = ctx.locale.bind(NS)
 
   const controller = createWorkbenchController(bridge)
   ctx.effect(() => () => { controller.dispose() }, 'dsmatrix-workbench: controller')
-  void controller.init()
+  let initialized = false
+  void controller.init().finally(() => {
+    initialized = true
+  })
 
   // Unified sidebar entry + main page for both Personal ("桌面设置") and Enterprise ("企业工作台").
   let disposeSidebarPanel: (() => void) | undefined
@@ -433,7 +145,12 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
     }, 60)
   }
 
+  let latestKnowledgeMaxFileBytes: number | undefined
   const applyKnowledgeSnapshot = (snap: WorkbenchKnowledgeSnapshot): void => {
+    const nextMax = snap.limits?.maxFileBytes ?? snap.maxFileBytes
+    latestKnowledgeMaxFileBytes = typeof nextMax === 'number' && Number.isFinite(nextMax) && nextMax > 0
+      ? nextMax
+      : undefined
     controller.store.patch({
       knowledgeAvailable: true,
       knowledgeSyncing: snap.syncing,
@@ -455,23 +172,86 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
     kb_space_limit_reached: 'wb.kb.err.spaceLimitReached',
     kb_cross_dept_forbidden: 'wb.kb.err.crossDeptForbidden',
     kb_manage_delegation_forbidden: 'wb.kb.err.manageDelegationForbidden',
+    kb_self_delegation_forbidden: 'wb.kb.err.selfDelegationForbidden',
     kb_project_space_only: 'wb.kb.err.projectSpaceOnly',
     kb_project_space_user_only: 'wb.kb.err.projectSpaceUserOnly',
     kb_client_project_space_only: 'wb.kb.err.clientProjectSpaceOnly',
+    kb_project_space_profile_forbidden: 'wb.kb.err.projectSpaceProfileForbidden',
+    kb_folder_profile_rewrite_forbidden: 'wb.kb.err.folderProfileRewriteForbidden',
     kb_space_in_use: 'wb.kb.err.spaceInUse',
     kb_space_archived: 'wb.kb.err.spaceArchived',
     kb_space_not_found: 'wb.kb.err.spaceNotFound',
+    kb_space_doc_limit: 'wb.kb.err.spaceDocLimit',
+    kb_document_not_found: 'wb.kb.err.documentNotFound',
+    kb_version_not_found: 'wb.kb.err.versionNotFound',
+    kb_blob_not_found: 'wb.kb.err.blobNotFound',
+    kb_folder_not_found: 'wb.kb.err.folderNotFound',
+    kb_folder_not_empty: 'wb.kb.err.folderNotEmpty',
+    kb_path_conflict: 'wb.kb.err.pathConflict',
+    kb_file_too_large: 'wb.kb.err.fileTooLarge',
+    kb_quota_exceeded: 'wb.kb.err.quotaExceeded',
+    kb_space_quota_exceeded: 'wb.kb.err.spaceQuotaExceeded',
+    kb_storage_full: 'wb.kb.err.storageFull',
+    kb_storage_unwritable: 'wb.kb.err.storageUnwritable',
+    kb_submission_limit: 'wb.kb.err.submissionLimit',
+    kb_contributions_disabled: 'wb.kb.err.contributionsDisabled',
+    kb_submission_already_reviewed: 'wb.kb.err.submissionAlreadyReviewed',
+    kb_submission_not_found: 'wb.kb.err.submissionNotFound',
+    kb_preview_too_large: 'wb.kb.err.previewTooLarge',
+    kb_preview_unsupported: 'wb.kb.err.previewUnsupported',
+    kb_target_not_space_member: 'wb.kb.err.targetNotSpaceMember',
     kb_forbidden: 'wb.kb.err.forbidden',
     invalid_kb_slug: 'wb.kb.err.invalidSlug',
     invalid_kb_name: 'wb.kb.err.invalidName',
     invalid_kb_description: 'wb.kb.err.invalidDescription',
+    invalid_kb_path: 'wb.kb.err.invalidPath',
+    invalid_kb_folder_path: 'wb.kb.err.invalidFolderPath',
+    invalid_kb_folder_rename: 'wb.kb.err.invalidFolderRename',
     invalid_kb_permission: 'wb.kb.err.invalidPermission',
     invalid_kb_update: 'wb.kb.err.invalidUpdate',
     invalid_kb_member: 'wb.kb.err.invalidMember',
+    invalid_kb_tags: 'wb.kb.err.invalidTags',
+    invalid_kb_header: 'wb.kb.err.invalidHeader',
     user_not_found: 'wb.kb.err.userNotFound',
+    department_not_found: 'wb.kb.err.departmentNotFound',
     read_only: 'wb.kb.err.readOnly',
     kb_run_read_only: 'wb.kb.err.runReadOnly',
     kb_version_conflict: 'wb.kb.err.versionConflict',
+    http_413_payload_too_large: 'wb.kb.err.payloadTooLarge',
+    'too many concurrent uploads': 'wb.kb.err.tooManyUploads',
+    'target knowledge space is unavailable': 'wb.kb.err.spaceUnavailable',
+    'upload session not found': 'wb.kb.err.uploadSessionExpired',
+    'upload session closed': 'wb.kb.err.uploadSessionExpired',
+    'invalid base64 chunk': 'wb.kb.err.uploadCorrupted',
+    'only regular files can be shared': 'wb.kb.err.regularFileOnly',
+    'only regular files can be uploaded': 'wb.kb.err.regularFileOnly',
+    'document not found': 'wb.kb.err.documentNotFound',
+    'invalid document path': 'wb.kb.err.invalidPath',
+    'invalid submission filename': 'wb.kb.err.invalidPath',
+    'knowledge sync engine disposed': 'wb.kb.connectionError',
+    'knowledge space not found after update': 'wb.kb.err.spaceNotFound',
+    aborted: 'wb.kb.err.aborted',
+  }
+
+  const formatKbBytes = (bytes: number): string => {
+    if (bytes < 1024) return `${bytes} B`
+    if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
+    const mb = bytes / (1024 * 1024)
+    return Number.isInteger(mb) ? `${mb} MB` : `${mb.toFixed(1)} MB`
+  }
+
+  const parseKbLimitBytes = (raw: string): number | undefined => {
+    const tagged = /^kb_file_too_large:(\d+)$/.exec(raw)
+    if (tagged?.[1] !== undefined) {
+      const n = Number(tagged[1])
+      return Number.isFinite(n) && n > 0 ? n : undefined
+    }
+    const hostMsg = /^(?:file|blob) exceeds limit of (\d+) bytes$/i.exec(raw)
+    if (hostMsg?.[1] !== undefined) {
+      const n = Number(hostMsg[1])
+      return Number.isFinite(n) && n > 0 ? n : undefined
+    }
+    return undefined
   }
 
   const extractRemoteErrorCode = (error: { message?: string; code?: string } | undefined): string | undefined => {
@@ -483,10 +263,45 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
   }
 
   const formatRemoteError = (error: { message?: string; code?: string } | undefined): string => {
-    const code = error?.code ?? ''
-    const message = error?.message ?? ''
-    const mappedKey = knownKbErrorMap[code] ?? knownKbErrorMap[message.trim()]
+    const code = error?.code?.trim() ?? ''
+    const message = error?.message?.trim() ?? ''
+    const mappedKey = knownKbErrorMap[code] ?? knownKbErrorMap[message]
     if (mappedKey !== undefined) return t(mappedKey)
+
+    const limitBytes = parseKbLimitBytes(message) ?? parseKbLimitBytes(code)
+    if (limitBytes !== undefined) {
+      return t('wb.kb.err.fileTooLargeWithLimit', { limit: formatKbBytes(limitBytes) })
+    }
+    const chunkMatch = /^chunk exceeds limit of (\d+) bytes$/i.exec(message)
+    if (chunkMatch?.[1] !== undefined) {
+      const chunkLimit = Number(chunkMatch[1])
+      if (Number.isFinite(chunkLimit) && chunkLimit > 0) {
+        return t('wb.kb.err.chunkTooLarge', { limit: formatKbBytes(chunkLimit) })
+      }
+    }
+    if (/^upload incomplete:/i.test(message)) {
+      return t('wb.kb.err.uploadIncomplete')
+    }
+
+    const embeddedJsonIdx = message.indexOf('{')
+    if (embeddedJsonIdx > 0) {
+      let parsed: { error?: unknown; message?: unknown } | undefined
+      try {
+        parsed = JSON.parse(message.slice(embeddedJsonIdx)) as { error?: unknown; message?: unknown }
+      } catch (_notEmbeddedJson) {
+        // Non-JSON suffix falls through to HTTP status code matching below.
+      }
+      if (parsed !== undefined && typeof parsed.error === 'string' && parsed.error !== '') {
+        if (parsed.error === 'kb_file_too_large' && typeof parsed.message === 'string') {
+          const innerLimit = /\blimit of (\d+) bytes\b/i.exec(parsed.message)
+          if (innerLimit?.[1] !== undefined) {
+            return t('wb.kb.err.fileTooLargeWithLimit', { limit: formatKbBytes(Number(innerLimit[1])) })
+          }
+        }
+        return formatRemoteError({ code: parsed.error, message: typeof parsed.message === 'string' ? parsed.message : '' })
+      }
+    }
+
     if (
       code === 'gateway/carrier-lost'
       || (code === 'gateway/internal' && /failed to fetch|no longer mounted|client api:/i.test(message))
@@ -497,10 +312,19 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
     if (code === 'unauthorized' || /\b401\b|knowledge credential missing|unauthorized/i.test(message)) {
       return t('wb.kb.authError')
     }
-    if (code !== '' && message !== '' && !message.includes(code)) {
-      return `${code}: ${message}`
+
+    const statusMatch = /\((\d{3})\)(?::|$)/.exec(message)
+    if (statusMatch?.[1] !== undefined) {
+      const status = Number(statusMatch[1])
+      if (status === 413) return t('wb.kb.err.payloadTooLarge')
+      if (status === 403) return t('wb.kb.err.forbidden')
+      if (status === 404) return t('wb.kb.err.documentNotFound')
+      if (status === 429) return t('wb.kb.err.submissionLimit')
+      if (status === 507) return t('wb.kb.err.storageFull')
+      if (status >= 500) return t('wb.kb.err.serverStatus', { status })
     }
-    return message || code || 'Request failed'
+
+    return message || code || t('wb.kb.err.requestFailed')
   }
 
   const knowledgeError = (error: unknown): string => {
@@ -552,9 +376,9 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
       if (liveKnowledgeActions === undefined) return { ok: false, error: 'Knowledge service unavailable' }
       try { return await liveKnowledgeActions.downloadDocument(spaceId, relPath) } catch (error) { return { ok: false, error: knowledgeError(error) } }
     },
-    async uploadFile(spaceId, relPath, file) {
+    async uploadFile(spaceId, relPath, file, options) {
       if (liveKnowledgeActions?.uploadFile === undefined) return { ok: false, error: 'Knowledge service unavailable' }
-      try { return await liveKnowledgeActions.uploadFile(spaceId, relPath, file) } catch (error) { return { ok: false, error: knowledgeError(error) } }
+      try { return await liveKnowledgeActions.uploadFile(spaceId, relPath, file, options) } catch (error) { return { ok: false, error: knowledgeError(error) } }
     },
     async deleteDocument(spaceId, docId, expected) {
       if (liveKnowledgeActions?.deleteDocument === undefined) return { ok: false, error: 'Knowledge service unavailable' }
@@ -636,195 +460,16 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
     let stopped = false
     let streamDispose: (() => Promise<void> | void) | undefined
 
-    liveKnowledgeActions = {
-      async syncNow() {
-        const res = await remoteKnowledge.syncNow()
-        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
-        applyKnowledgeSnapshot(res.value)
-        if (typeof res.value.authError === 'string' && res.value.authError !== '') {
-          return { ok: false, error: t('wb.kb.authError') }
-        }
-        return { ok: true }
-      },
-      async setSubscription(spaceId, subscribed) {
-        const res = await remoteKnowledge.setSubscription(spaceId, subscribed)
-        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
-        applyKnowledgeSnapshot(res.value)
-        return { ok: true }
-      },
-      async listSpaceDocuments(spaceId) {
-        const res = await remoteKnowledge.listSpaceDocuments(spaceId)
-        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
-        return { ok: true, documents: res.value }
-      },
-      async listSpaceTree(spaceId) {
-        if (typeof remoteKnowledge.listSpaceTree === 'function') {
-          const res = await remoteKnowledge.listSpaceTree(spaceId)
-          if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
-          return { ok: true, documents: res.value.documents, folders: res.value.folders }
-        }
-        const docsRes = await remoteKnowledge.listSpaceDocuments(spaceId)
-        if (!docsRes.ok) return { ok: false, error: formatRemoteError(docsRes.error) }
-        const space = controller.store.getSnapshot().knowledgeSpaces.find(s => s.id === spaceId)
-        return { ok: true, documents: docsRes.value, folders: space?.folders ?? [] }
-      },
-      async previewDocument(spaceId, relPath) {
-        const res = await remoteKnowledge.previewDocument(spaceId, relPath)
-        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
-        return { ok: true, preview: res.value }
-      },
-      async downloadDocument(spaceId, relPath) {
-        const res = await remoteKnowledge.downloadDocument(spaceId, relPath)
-        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
-        return { ok: true, file: res.value }
-      },
-      async uploadFile(spaceId, relPath, file) {
-        if (
-          typeof remoteKnowledge.beginUpload !== 'function'
-          || typeof remoteKnowledge.appendUploadChunk !== 'function'
-          || typeof remoteKnowledge.finishUpload !== 'function'
-        ) {
-          return { ok: false, error: 'Upload not supported by knowledge plugin' }
-        }
-        const started = await remoteKnowledge.beginUpload(spaceId, relPath, file.name, undefined, file.size)
-        if (!started.ok) return { ok: false, error: formatRemoteError(started.error) }
-        const uploadId = started.value.uploadId
-        try {
-          for (let offset = 0; offset < file.size; offset += KB_UPLOAD_CHUNK_BYTES) {
-            const end = Math.min(file.size, offset + KB_UPLOAD_CHUNK_BYTES)
-            const chunk = new Uint8Array(await file.slice(offset, end).arrayBuffer())
-            const appended = await remoteKnowledge.appendUploadChunk(uploadId, bytesToBase64(chunk))
-            if (!appended.ok) {
-              await remoteKnowledge.abortUpload?.(uploadId)
-              return { ok: false, error: formatRemoteError(appended.error) }
-            }
-          }
-          const finished = await remoteKnowledge.finishUpload(uploadId)
-          if (!finished.ok) return { ok: false, error: formatRemoteError(finished.error) }
-          return { ok: true }
-        } catch (error) {
-          await remoteKnowledge.abortUpload?.(uploadId)
-          return { ok: false, error: knowledgeError(error) }
-        }
-      },
-      async deleteDocument(spaceId, docId, expected) {
-        if (typeof remoteKnowledge.deleteDocument !== 'function') return { ok: false, error: 'Unsupported' }
-        const res = await remoteKnowledge.deleteDocument(spaceId, docId, expected)
-        if (!res.ok) return { ok: false, error: formatRemoteError(res.error), errorCode: extractRemoteErrorCode(res.error) }
-        return { ok: true }
-      },
-      async moveDocument(spaceId, docId, nextRelPath, targetSpaceId, expected) {
-        if (typeof remoteKnowledge.moveDocument !== 'function') return { ok: false, error: 'Unsupported' }
-        const res = await remoteKnowledge.moveDocument(spaceId, docId, nextRelPath, targetSpaceId, expected)
-        if (!res.ok) return { ok: false, error: formatRemoteError(res.error), errorCode: extractRemoteErrorCode(res.error) }
-        return { ok: true }
-      },
-      async createFolder(spaceId, path) {
-        if (typeof remoteKnowledge.createFolder !== 'function') return { ok: false, error: 'Unsupported' }
-        const res = await remoteKnowledge.createFolder(spaceId, path)
-        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
-        return { ok: true, path: res.value.path }
-      },
-      async renameFolder(spaceId, fromPrefix, toPrefix, targetSpaceId) {
-        if (typeof remoteKnowledge.renameFolder !== 'function') return { ok: false, error: 'Unsupported' }
-        const res = await remoteKnowledge.renameFolder(spaceId, fromPrefix, toPrefix, targetSpaceId)
-        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
-        return { ok: true }
-      },
-      async deleteFolder(spaceId, path, recursive) {
-        if (typeof remoteKnowledge.deleteFolder !== 'function') return { ok: false, error: 'Unsupported' }
-        const res = await remoteKnowledge.deleteFolder(spaceId, path, recursive)
-        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
-        return { ok: true }
-      },
-      async listSpaceMembers(spaceId) {
-        if (typeof remoteKnowledge.listSpaceMembers !== 'function') return { ok: false, error: 'Unsupported' }
-        const res = await remoteKnowledge.listSpaceMembers(spaceId)
-        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
-        return { ok: true, members: res.value }
-      },
-      async listFolderPermissions(spaceId) {
-        if (typeof remoteKnowledge.listFolderPermissions !== 'function') return { ok: false, error: 'Unsupported' }
-        const res = await remoteKnowledge.listFolderPermissions(spaceId)
-        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
-        return { ok: true, permissions: res.value }
-      },
-      async setFolderSharers(spaceId, pathPrefix, userIds) {
-        if (typeof remoteKnowledge.setFolderSharers !== 'function') return { ok: false, error: 'Unsupported' }
-        const res = await remoteKnowledge.setFolderSharers(spaceId, pathPrefix, userIds)
-        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
-        return { ok: true }
-      },
-      async listSubmissions(spaceId) {
-        if (typeof remoteKnowledge.listSubmissions !== 'function') return { ok: false, error: 'Unsupported' }
-        const res = await remoteKnowledge.listSubmissions(spaceId)
-        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
-        return { ok: true, submissions: res.value }
-      },
-      async reviewSubmission(submissionId, decision, reviewNote) {
-        if (typeof remoteKnowledge.reviewSubmission !== 'function') return { ok: false, error: 'Unsupported' }
-        const res = await remoteKnowledge.reviewSubmission(submissionId, decision, reviewNote)
-        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
-        return { ok: true }
-      },
-      async previewSubmission(submissionId) {
-        if (typeof remoteKnowledge.previewSubmission !== 'function') return { ok: false, error: 'Unsupported' }
-        const res = await remoteKnowledge.previewSubmission(submissionId)
-        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
-        return { ok: true, preview: res.value }
-      },
-      async downloadSubmission(submissionId) {
-        if (typeof remoteKnowledge.downloadSubmission !== 'function') return { ok: false, error: 'Unsupported' }
-        const res = await remoteKnowledge.downloadSubmission(submissionId)
-        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
-        return { ok: true, file: res.value }
-      },
-      async withdrawSubmission(submissionId) {
-        if (typeof remoteKnowledge.withdrawSubmission !== 'function') return { ok: false, error: 'Unsupported' }
-        const res = await remoteKnowledge.withdrawSubmission(submissionId)
-        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
-        return { ok: true }
-      },
-      async getOrgPicker() {
-        if (typeof remoteKnowledge.getOrgPicker !== 'function') return { ok: false, error: 'Unsupported' }
-        const res = await remoteKnowledge.getOrgPicker()
-        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
-        return { ok: true, data: res.value }
-      },
-      async createSpace(payload) {
-        if (typeof remoteKnowledge.createSpace !== 'function') return { ok: false, error: 'Unsupported' }
-        const res = await remoteKnowledge.createSpace(payload)
-        if (!res.ok) {
-          return {
-            ok: false,
-            error: formatRemoteError(res.error),
-            ...(typeof res.error?.code === 'string' ? { errorCode: res.error.code } : {}),
-          }
-        }
-        applyKnowledgeSnapshot(res.value.snapshot)
-        return { ok: true, space: res.value.space }
-      },
-      async updateSpace(spaceId, patch) {
-        if (typeof remoteKnowledge.updateSpace !== 'function') return { ok: false, error: 'Unsupported' }
-        const res = await remoteKnowledge.updateSpace(spaceId, patch)
-        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
-        applyKnowledgeSnapshot(res.value.snapshot)
-        return { ok: true, space: res.value.space }
-      },
-      async archiveSpace(spaceId) {
-        if (typeof remoteKnowledge.archiveSpace !== 'function') return { ok: false, error: 'Unsupported' }
-        const res = await remoteKnowledge.archiveSpace(spaceId)
-        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
-        applyKnowledgeSnapshot(res.value.snapshot)
-        return { ok: true }
-      },
-      async updateSpaceMembers(spaceId, members) {
-        if (typeof remoteKnowledge.updateSpaceMembers !== 'function') return { ok: false, error: 'Unsupported' }
-        const res = await remoteKnowledge.updateSpaceMembers(spaceId, members)
-        if (!res.ok) return { ok: false, error: formatRemoteError(res.error) }
-        return { ok: true, members: res.value }
-      },
-    }
+    liveKnowledgeActions = createLiveKnowledgeActions({
+      remoteKnowledge,
+      applyKnowledgeSnapshot,
+      getSpaces: () => controller.store.getSnapshot().knowledgeSpaces,
+      getMaxFileBytes: () => latestKnowledgeMaxFileBytes,
+      formatRemoteError,
+      extractRemoteErrorCode,
+      knowledgeError,
+      t,
+    })
 
     controller.store.patch({ knowledgeAvailable: true })
 
@@ -910,6 +555,7 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
       unsubShared = undefined
       liveKnowledgeActions = undefined
       refreshKnowledgeSnapshot = undefined
+      latestKnowledgeMaxFileBytes = undefined
       void streamDispose?.()
       controller.store.patch({
         knowledgeAvailable: false,
@@ -1245,6 +891,19 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
       bridge.workbench?.notifyMounted({ mounted: false, hasSidebar: false })
     }
   }, 'dsmatrix-workbench: dynamic slots')
+
+  if (typeof ctx.on === 'function') {
+    let connectedGen = readGenerationId(ctx.connection?.generation?.getSnapshot())
+    ctx.effect(() => ctx.on?.('connection/reset', () => {
+      const nextGen = readGenerationId(ctx.connection?.generation?.getSnapshot())
+      const genChanged = nextGen !== undefined && connectedGen !== undefined && nextGen !== connectedGen
+      connectedGen = nextGen
+      if (initialized || genChanged) {
+        void controller.refreshAfterReconnect()
+        void refreshKnowledgeSnapshot?.()
+      }
+    }), 'dsmatrix-workbench: reconnect-refresh')
+  }
 
   if (bridge.workbench?.onNavigate !== undefined) {
     ctx.effect(() => bridge.workbench?.onNavigate((payload) => {

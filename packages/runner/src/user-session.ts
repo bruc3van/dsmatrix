@@ -49,6 +49,7 @@ import {
   RUNNER_LEASE_HEADER,
 } from '@dsmatrix/protocol'
 import { resolveMasterKey, sealJson, unsealJson, type SealedEnvelope } from './seal.ts'
+import { downloadDeviceRunInputAttachmentHttp } from './input-attachments.ts'
 
 export interface UserPersistedState {
   serverUrl: string
@@ -696,13 +697,7 @@ export class UserSessionClient {
     )
   }
 
-  async uploadDeviceRunArtifact(
-    runId: string,
-    leaseToken: string,
-    relPath: string,
-    data: Buffer,
-    contentType = 'application/octet-stream',
-  ): Promise<unknown> {
+  async uploadDeviceRunArtifact(runId: string, leaseToken: string, relPath: string, data: Buffer, contentType = 'application/octet-stream'): Promise<unknown> {
     const digest = createHash('sha256').update(data).digest('hex')
     const pathWithQuery = `${API.deviceRuns}/${encodeURIComponent(runId)}/artifacts?relPath=${encodeURIComponent(relPath)}`
     const executeOnce = (token: string): Promise<Response> => {
@@ -748,6 +743,10 @@ export class UserSessionClient {
       )
     }
     return text.trim() === '' ? {} : JSON.parse(text)
+  }
+
+  downloadDeviceRunInputAttachment(runId: string, leaseToken: string, attachmentId: string, expectedSha256: string, signal?: AbortSignal): Promise<Buffer> {
+    return downloadDeviceRunInputAttachmentHttp({ serverUrl: this.state.serverUrl, deviceId: this.state.deviceId, privateKey: this.privateKey, runId, leaseToken, attachmentId, expectedSha256, getAccessToken: () => this.ensureAccessToken(), resetAccessTokenIfMatches: (used) => { if (this.accessToken === used) { this.accessToken = undefined; this.accessExpiresAt = 0 } }, fetchImpl: this.fetchImpl, signal })
   }
 
   listRuns(status?: string): Promise<{ runs: unknown[]; ownedServiceRuns?: unknown[] }> {

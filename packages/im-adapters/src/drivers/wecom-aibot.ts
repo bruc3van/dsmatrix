@@ -10,10 +10,12 @@ import { createHash, randomBytes } from 'node:crypto'
 import { assertSafeImEndpointUrl } from '../endpoint-guard.ts'
 import { formatMarkdownForProvider, renderEnvelopeAsMarkdown } from '../markdown.ts'
 import { connectAdapterWebSocket, type AdapterWebSocket } from '../transport.ts'
+import { downloadWeComInboundImages, extractWeComContent, isMediaDownloadAborted, type WeComInboundImageSpec } from './inbound-driver-media.ts'
 import {
   assertNever,
   type AccountConnection,
   type ApprovalActionName,
+  type CanonicalInboundAttachment,
   type CanonicalInboundEvent,
   type DeliveryOutcome,
   type DoctorReport,
@@ -73,7 +75,10 @@ function isRetryableWeComError(errCode: number): boolean {
   return errCode === -1 || errCode === 45009
 }
 
-function parseInboundWeComCallback(accountId: string, frame: Record<string, unknown>): CanonicalInboundEvent | undefined {
+function parseInboundWeComCallback(
+  accountId: string,
+  frame: Record<string, unknown>,
+): { event: CanonicalInboundEvent; images: WeComInboundImageSpec[] } | undefined {
   const cmd = String(frame['cmd'] ?? '')
   const headers = frame['headers'] !== null && typeof frame['headers'] === 'object' ? frame['headers'] as Record<string, unknown> : {}
   const reqId = typeof headers['req_id'] === 'string' ? headers['req_id'].trim() : ''
@@ -110,20 +115,23 @@ function parseInboundWeComCallback(accountId: string, frame: Record<string, unkn
         const approvalId = parts.slice(1).join(':')
         if (action === 'approve' || action === 'deny' || action === 'resume' || action === 'cancel' || action === 'answer') {
           return {
-            provider: 'wecom',
-            accountId,
-            transportMode: 'gateway',
-            kind: 'card_action',
-            chatType,
-            externalChatId: chatId,
-            threadId: '',
-            sender: { externalUserId: senderUserId },
-            messageId,
-            text: '',
-            mentionedBot: true,
-            ...(reqId !== '' ? { replyHandle: { kind: 'req_id', value: reqId } } : {}),
-            cardAction: { approvalId, action },
-            occurredAt: createTime,
+            event: {
+              provider: 'wecom',
+              accountId,
+              transportMode: 'gateway',
+              kind: 'card_action',
+              chatType,
+              externalChatId: chatId,
+              threadId: '',
+              sender: { externalUserId: senderUserId },
+              messageId,
+              text: '',
+              mentionedBot: true,
+              ...(reqId !== '' ? { replyHandle: { kind: 'req_id', value: reqId } } : {}),
+              cardAction: { approvalId, action },
+              occurredAt: createTime,
+            },
+            images: [],
           }
         }
       }
@@ -132,9 +140,8 @@ function parseInboundWeComCallback(accountId: string, frame: Record<string, unkn
   }
 
   if (cmd !== 'aibot_msg_callback') return undefined
-  const textObj = body['text'] !== null && typeof body['text'] === 'object' ? body['text'] as Record<string, unknown> : {}
-  const text = typeof textObj['content'] === 'string' ? textObj['content'].trim() : ''
-  if (chatId === '' || senderUserId === '' || text === '') return undefined
+  const { text, images } = extractWeComContent(body)
+  if (chatId === '' || senderUserId === '' || (text === '' && images.length === 0)) return undefined
   const mentionedList = Array.isArray(body['mentioned_list'])
     ? body['mentioned_list'].filter((v): v is string => typeof v === 'string')
     : []
@@ -143,19 +150,22 @@ function parseInboundWeComCallback(accountId: string, frame: Record<string, unkn
     || mentionedList.some((v) => v === '@bot' || v === '@all' || v === accountId)
     || /^@(?:bot|机器人|dsmatrix)\b/iu.test(text)
   return {
-    provider: 'wecom',
-    accountId,
-    transportMode: 'gateway',
-    kind: 'message',
-    chatType,
-    externalChatId: chatId,
-    threadId: '',
-    sender: { externalUserId: senderUserId },
-    messageId,
-    text,
-    mentionedBot,
-    ...(reqId !== '' ? { replyHandle: { kind: 'req_id', value: reqId } } : {}),
-    occurredAt: createTime,
+    event: {
+      provider: 'wecom',
+      accountId,
+      transportMode: 'gateway',
+      kind: 'message',
+      chatType,
+      externalChatId: chatId,
+      threadId: '',
+      sender: { externalUserId: senderUserId },
+      messageId,
+      text,
+      mentionedBot,
+      ...(reqId !== '' ? { replyHandle: { kind: 'req_id', value: reqId } } : {}),
+      occurredAt: createTime,
+    },
+    images,
   }
 }
 
@@ -342,8 +352,26 @@ export const wecomAibotDriver: ImChannelDriver = {
                 return
               }
               if (cmd === 'aibot_msg_callback' || cmd === 'aibot_event_callback') {
-                const event = parseInboundWeComCallback(account.accountId, frame)
-                if (event !== undefined) void handlers.onInbound(event).catch(() => undefined)
+                const parsedCb = parseInboundWeComCallback(account.accountId, frame)
+                if (parsedCb !== undefined) {
+                  void (async () => {
+                    if (stopped || ws !== nextWs || connAbort.signal.aborted) return
+                    let attachments: CanonicalInboundAttachment[] = []
+                    if (parsedCb.images.length > 0) {
+                      try {
+                        attachments = await downloadWeComInboundImages(parsedCb.images, connAbort.signal)
+                      } catch (dlErr) {
+                        if (stopped || ws !== nextWs || isMediaDownloadAborted(dlErr, connAbort.signal)) return
+                        throw dlErr
+                      }
+                      if (stopped || ws !== nextWs || connAbort.signal.aborted) return
+                    }
+                    const finalEvent: CanonicalInboundEvent = attachments.length > 0
+                      ? { ...parsedCb.event, attachments }
+                      : parsedCb.event
+                    await handlers.onInbound(finalEvent)
+                  })().catch(() => undefined)
+                }
                 return
               }
               if (reqId !== '' && pendingAcks.has(reqId)) {

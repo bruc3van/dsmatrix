@@ -13,8 +13,8 @@ import { createHash, randomBytes, sign, verify, type KeyObject } from 'node:cryp
 import type { DeviceKind } from './automation.ts'
 import type { DesiredKnowledgeCreationPolicy, EnterpriseBranding, KbPermission, KbSpaceType, KbSyncPolicy, PluginInstallPolicy } from './desired-state.ts'
 
-/** 2: device proofs cover the request body. 3: the client understands managed MCP entries. 4: enterprise branding. 5: model input modalities and reasoning efforts. 6: agent runtime policy. 7: mandatory client updates (updates.force and updates.minVersion). 8: plugin install policies (min/seed/manual) and /v1/plugins. 9: enterprise knowledge base sync config and /v1/knowledge/*. 10: content-addressed skill bundles via /v1/skills/bundles/:sha256. 11: enterprise security guardrails, tool capability policy, and mcpPolicy. 12: knowledge space types (department/project) and client space manager capability. 13: extended four-platform agentRuntime.packages (mac-x64, linux-x64). 14: headless runner telemetry, run-scoped credentials, and /v1/runner/* + /v1/artifacts/*. 15: device-code login, cross-surface user preferences (DesiredState.preferences + /v1/preferences), lightweight session catalog (/v1/sessions/index), personal schedule sync, and hosted web workspaces. 16: autonomous computer nodes, CUA approval mode (DesiredState.cua.mode), personal schedule policy (DesiredState.schedule), member remote runs, remote approvals, timed noVNC takeover, and enterprise IM webhooks. 17: client project knowledge space self-service (DesiredState.knowledge.creationPolicy, spaces[].description, /v1/knowledge/org-picker, space creation/members/settings/archive endpoints). 18: hosted workspace tier governance (DesiredState.workspace, ProfileSpec.workspace), two-phase agent escalation (/v1/workspace*, handed_off/escalation_resume), desktop cloud handoff, and managed isolated browser pool (/v1/browser/*). 19: remote approval capability flag (DesiredState.remoteApproval) gated independently from workspace policy. */
-export const PROTOCOL_VERSION = 19
+/** 2: device proofs cover the request body. 3: the client understands managed MCP entries. 4: enterprise branding. 5: model input modalities and reasoning efforts. 6: agent runtime policy. 7: mandatory client updates (updates.force and updates.minVersion). 8: plugin install policies (min/seed/manual) and /v1/plugins. 9: enterprise knowledge base sync config and /v1/knowledge/*. 10: content-addressed skill bundles via /v1/skills/bundles/:sha256. 11: enterprise security guardrails, tool capability policy, and mcpPolicy. 12: knowledge space types (department/project) and client space manager capability. 13: extended four-platform agentRuntime.packages (mac-x64, linux-x64). 14: headless runner telemetry, run-scoped credentials, and /v1/runner/* + /v1/artifacts/*. 15: device-code login, cross-surface user preferences (DesiredState.preferences + /v1/preferences), lightweight session catalog (/v1/sessions/index), personal schedule sync, and hosted web workspaces. 16: autonomous computer nodes, CUA approval mode (DesiredState.cua.mode), personal schedule policy (DesiredState.schedule), member remote runs, remote approvals, timed noVNC takeover, and enterprise IM webhooks. 17: client project knowledge space self-service (DesiredState.knowledge.creationPolicy, spaces[].description, /v1/knowledge/org-picker, space creation/members/settings/archive endpoints). 18: hosted workspace tier governance (DesiredState.workspace, ProfileSpec.workspace), two-phase agent escalation (/v1/workspace*, handed_off/escalation_resume), desktop cloud handoff, and managed isolated browser pool (/v1/browser/*). 19: remote approval capability flag (DesiredState.remoteApproval) gated independently from workspace policy. 20: knowledge base autoSyncMaxFileBytes delivery limits, short-lived download/preview tickets, chunked resumable uploads, and agent local materialization. */
+export const PROTOCOL_VERSION = 20
 
 export const API = {
   authorize: '/v1/auth/authorize',
@@ -62,6 +62,12 @@ export const API = {
   knowledgeSearch: '/v1/knowledge/search',
   /** Enterprise knowledge base content-addressed blob downloads. */
   knowledgeBlobs: '/v1/knowledge/blobs',
+  /** Enterprise knowledge base document actions such as short-lived download/preview tickets (protocol >= 20). */
+  knowledgeDocuments: '/v1/knowledge/documents',
+  /** Enterprise knowledge base short-lived download/preview ticket redemption endpoint (protocol >= 20). */
+  knowledgeTickets: '/v1/knowledge/ticket',
+  /** Enterprise knowledge base chunked resumable upload endpoint (protocol >= 20). */
+  knowledgeUploads: '/v1/knowledge/uploads',
   /** Enterprise knowledge base employee submissions. */
   knowledgeSubmissions: '/v1/knowledge/submissions',
   /** Headless runner registration endpoint (protocol >= 14). */
@@ -337,11 +343,18 @@ export interface KnowledgeSpaceSummary {
   readPrefixes?: string[]
   maintainPrefixes?: string[]
   folders?: string[]
+  autoSyncMaxFileBytes?: number
+}
+
+export interface KnowledgeLimitsSummary {
+  maxFileBytes: number
+  autoSyncMaxFileBytes: number
 }
 
 export interface KnowledgeSpaceListResponse {
   spaces: KnowledgeSpaceSummary[]
   creationPolicy?: DesiredKnowledgeCreationPolicy
+  limits?: KnowledgeLimitsSummary
 }
 
 export interface KnowledgeOrgPickerDepartment {

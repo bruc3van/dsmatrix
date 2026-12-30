@@ -27,14 +27,12 @@ import {
 } from '@dsmatrix/protocol'
 import {
   applyDesiredState,
-  isPluginPolicySatisfied,
   LOCKED_OVERLAY_FILENAME,
   LOCKED_PATCH_IDS,
   profileDir,
-  readLocalInstalledPlugins,
-  readManagedSeededPlugins,
   writeAtomic,
   type BuiltinPluginEntries,
+  type PluginCommandRunner,
 } from '@dsmatrix/runtime-reconciler'
 import { remapLegacyManagedHomePath, resolveFencedManagedHomeDir } from '@dsmatrix/security-policy'
 import { executeDeviceLeasedRun } from './device-executor.ts'
@@ -46,6 +44,16 @@ import { ensureSkillBundlesInDir } from './skill-cache.ts'
 import { startUserControlBridge, type UserControlBridgeHandle } from './user-control-bridge.ts'
 import { bootstrapManagedWorkspaceSession, readUserSealedState, UserSessionClient, writeUserSealedState } from './user-session.ts'
 import { startAuthenticatedVncBridge, type VncBridgeHandle } from './vnc-bridge.ts'
+import {
+  createWebPluginCommandRunner,
+  createWebPluginOps,
+  decorateWebCompanyPlugins,
+  killPluginChildTree,
+  summarizeEnterprisePolicy,
+  type WebCompanyPluginView,
+} from './web-plugin-ops.ts'
+
+export { decorateWebCompanyPlugins, summarizeEnterprisePolicy, type WebCompanyPluginView }
 
 export interface RunWebHostOptions {
   session: UserSessionClient
@@ -65,6 +73,7 @@ export interface RunWebHostOptions {
   personalScheduleEnabled?: boolean
   dshBin?: string
   pluginManagerGuardPath?: string
+  runPluginCommand?: PluginCommandRunner
   signal?: AbortSignal
   onEntryUrl?: (url: string) => void
   onLog?: (line: string) => void
@@ -215,39 +224,34 @@ function isUnixSocketReachable(socketPath: string, timeoutMs = 500): Promise<boo
   })
 }
 
-function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
-  const pid = child.pid
-  if (pid === undefined || pid <= 0) {
-    child.kill(signal)
-    return
-  }
-  const send = (): void => {
-    if (process.platform !== 'win32') process.kill(-pid, signal)
-    else child.kill(signal)
-  }
-  try {
-    send()
-  } catch (_killErr) {
-    // Process group may have exited or not be a leader; fall back to direct child signal.
-    try { child.kill(signal) } catch (_directErr) { /* child already exited */ }
-  }
-}
-
-async function waitForTcpPort(host: string, port: number, timeoutMs = 5_000): Promise<boolean> {
+async function waitForTcpPort(host: string, port: number, timeoutMs = 5_000, signal?: AbortSignal): Promise<boolean> {
+  const aborted = (): boolean => signal?.aborted === true
   const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
+  while (Date.now() < deadline && !aborted()) {
     const ok = await new Promise<boolean>((resolveProbe) => {
       const sock = net.connect(port, host)
+      let settled = false
       const finish = (v: boolean): void => {
+        if (settled) return
+        settled = true
+        signal?.removeEventListener('abort', onAbort)
         sock.destroy()
         resolveProbe(v)
       }
+      const onAbort = (): void => finish(false)
+      signal?.addEventListener('abort', onAbort, { once: true })
       sock.once('connect', () => finish(true))
       sock.once('error', () => finish(false))
       sock.setTimeout(300, () => finish(false))
     })
     if (ok) return true
-    await new Promise((r) => setTimeout(r, 100))
+    if (aborted()) return false
+    await new Promise<void>((resolveWait) => {
+      const onAbort = (): void => { clearTimeout(timer); resolveWait() }
+      const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolveWait() }, 100)
+      timer.unref?.()
+      signal?.addEventListener('abort', onAbort, { once: true })
+    })
   }
   return false
 }
@@ -344,75 +348,6 @@ function signCliOneShotTicket(secret: string, tenantId: string, userId: string, 
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')
   const sig = createHmac('sha256', secret).update(encoded).digest('base64url')
   return `${encoded}.${sig}`
-}
-
-export interface WebCompanyPluginView extends Omit<CompanyPluginItem, 'registry'> {
-  installed: boolean
-  active: boolean
-  installedVersion?: string
-  satisfied: boolean
-  actionRequired: boolean
-  canUninstall: boolean
-}
-
-export function summarizeEnterprisePolicy(
-  state: DesiredState | undefined,
-): { models: string[]; defaultModel?: string; deniedTools: string[] } | undefined {
-  if (state === undefined) return undefined
-  const models: string[] = []
-  let defaultModel: string | undefined
-  if (state.models !== undefined) {
-    for (const [providerKey, route] of Object.entries(state.models.providers)) {
-      for (const model of route.models) {
-        const label = typeof model.name === 'string' && model.name !== '' ? model.name : model.id
-        if (!models.includes(label)) models.push(label)
-        if (
-          state.models.default !== undefined
-          && state.models.default.provider === providerKey
-          && state.models.default.model === model.id
-        ) {
-          defaultModel = label
-        }
-      }
-    }
-    if (state.models.default !== undefined && defaultModel === undefined) {
-      defaultModel = state.models.default.model
-    }
-  }
-  return {
-    models,
-    ...(defaultModel !== undefined ? { defaultModel } : {}),
-    deniedTools: [...(state.tools?.deny ?? [])],
-  }
-}
-
-export function decorateWebCompanyPlugins(
-  items: readonly CompanyPluginItem[],
-  dshHome: string,
-): WebCompanyPluginView[] {
-  const installedMap = readLocalInstalledPlugins(dshHome, 'web')
-  const seededSet = new Set(readManagedSeededPlugins(dshHome, 'web'))
-  return items.map((item) => {
-    const local = installedMap.get(item.name)
-    const installed = local?.version !== undefined
-    const satisfied = item.distribution === 'optional'
-      ? (installed && local.active)
-      : isPluginPolicySatisfied({ name: item.name, spec: item.spec, policy: item.distribution }, local)
-    const enforced = item.distribution === 'exact'
-      || item.distribution === 'min'
-      || (item.distribution === 'seed' && !seededSet.has(item.name))
-    const actionRequired = enforced && !satisfied
-    const { registry: _omittedRegistry, ...publicItem } = item
-    return {
-      ...publicItem,
-      installed,
-      active: local?.active === true,
-      ...(local?.version !== undefined ? { installedVersion: local.version } : {}),
-      satisfied,
-      actionRequired,
-      canUninstall: false,
-    }
-  })
 }
 
 export const MANAGED_WEB_LEGACY_HOME = '/home/dsmatrix'
@@ -577,7 +512,40 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
 
   let latestState: DesiredState | undefined
   let lastCheckedAt: number | undefined
+  let localReconcileProblems: string[] = []
   let latestProblems: string[] = []
+  const dshBin = options.dshBin ?? 'dsh'
+  const watchAbort = new AbortController()
+  const isWatchAborted = (): boolean => watchAbort.signal.aborted || options.signal?.aborted === true
+  const hostAbortSignal = options.signal !== undefined
+    ? AbortSignal.any([options.signal, watchAbort.signal])
+    : watchAbort.signal
+  const pluginCommandRunner = options.runPluginCommand ?? createWebPluginCommandRunner({
+    dshBin,
+    dshHome,
+    dataDir: options.dataDir,
+    childHome: hostDirs.childHome,
+    passthroughEnvKeys: PASSTHROUGH_ENV_KEYS,
+    signal: hostAbortSignal,
+    ...(options.onLog !== undefined ? { onLog: options.onLog } : {}),
+  })
+  const refreshLatestProblems = (): void => {
+    latestProblems = [...localReconcileProblems, ...webPluginOps.pluginProblems()]
+  }
+  const webPluginOps = createWebPluginOps({
+    dshHome,
+    serverUrl: persisted.serverUrl,
+    ...(options.publicUrl !== undefined ? { publicUrl: options.publicUrl } : {}),
+    getState: () => latestState,
+    fetchCompanyPlugins: async () => {
+      const raw = await options.session.getPlugins() as { plugins?: unknown } | null | undefined
+      return Array.isArray(raw?.plugins) ? raw.plugins as CompanyPluginItem[] : []
+    },
+    runPluginCommand: pluginCommandRunner,
+    chinese: () => (process.env['LANG'] ?? '').toLowerCase().startsWith('zh'),
+    onProblemsChanged: refreshLatestProblems,
+    ...(options.onLog !== undefined ? { onLog: options.onLog } : {}),
+  })
 
   const virtualDesktop = options.virtualDesktop === true || process.env['DSMATRIX_VIRTUAL_DESKTOP'] === '1'
   const vncPort = options.vncPort ?? (Number(process.env['DSMATRIX_VNC_PORT'] ?? '6080') || 6080)
@@ -762,7 +730,9 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
     }
   })
 
-  const syncAndReconcile = async (): Promise<{ ok: boolean; error?: string }> => {
+  const syncAndReconcile = async (
+    syncOpts: { syncPlugins?: boolean; forcePluginSync?: boolean } = {},
+  ): Promise<{ ok: boolean; error?: string }> => {
     try {
       const fetched = await options.session.fetchDesiredState()
       const effectiveState = rebaseDesiredStateServerOrigin(fetched.state, persisted.serverUrl, options.publicUrl)
@@ -807,6 +777,7 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
           },
           hostSessionRunner: {
             enabled: true,
+            workDir: deviceWorkDir,
           },
           ...(hostDirs.userHomeDir !== undefined
             ? {
@@ -824,13 +795,18 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
         policyHmacKey,
         hostDirs.userHomeDir !== undefined ? ['working-directory', 'workspace-controller'] : [],
       )
-      latestProblems = [...reconciled.problems]
-      return reconciled.problems.length > 0
-        ? { ok: true, error: reconciled.problems.join('; ') }
+      localReconcileProblems = [...reconciled.problems]
+      if (syncOpts.syncPlugins === true) {
+        await webPluginOps.syncManagedPlugins(effectiveState, { force: syncOpts.forcePluginSync === true })
+      }
+      refreshLatestProblems()
+      return latestProblems.length > 0
+        ? { ok: true, error: latestProblems.join('; ') }
         : { ok: true }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
-      latestProblems = [message]
+      localReconcileProblems = [message]
+      refreshLatestProblems()
       return { ok: false, error: message }
     }
   }
@@ -838,7 +814,7 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
   let bridge!: UserControlBridgeHandle
   const activeRunHandOffListeners = new Map<string, () => void>()
   try {
-    const initialSync = await syncAndReconcile()
+    const initialSync = await syncAndReconcile({ syncPlugins: false })
     if (!initialSync.ok || latestState === undefined) {
       throw new Error(`Initial organisation policy sync failed: ${initialSync.error ?? 'unknown error'}`)
     }
@@ -894,11 +870,10 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
         await syncAndReconcile()
         return res
       },
-      getPlugins: async () => {
-        const raw = await options.session.getPlugins() as { plugins?: unknown } | null | undefined
-        const items = Array.isArray(raw?.plugins) ? raw.plugins as CompanyPluginItem[] : []
-        return { plugins: decorateWebCompanyPlugins(items, dshHome) }
-      },
+      getPlugins: async () => ({ plugins: await webPluginOps.companyPlugins() }),
+      installPlugin: (name) => webPluginOps.installCompanyPlugin(name),
+      removePlugin: (name) => webPluginOps.removeCompanyPlugin(name),
+      installAllPlugins: () => webPluginOps.installAllPendingPlugins(),
       getQuotas: () => options.session.getQuotas(),
       getAccount: () => options.session.getAccount(),
       revokeDevice: async (deviceId) => {
@@ -916,9 +891,9 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
       syncSessions: (payload) => options.session.syncSessions(payload),
       syncPersonalSchedules: (payload) => options.session.syncPersonalSchedules(payload),
       syncPersonalScheduleChunk: (payload) => options.session.syncPersonalScheduleChunk(payload),
-      syncNow: () => syncAndReconcile(),
+      syncNow: () => syncAndReconcile({ syncPlugins: true, forcePluginSync: true }),
       enterpriseAction: async (action) => {
-        if (action === 'sync') return syncAndReconcile()
+        if (action === 'sync') return syncAndReconcile({ syncPlugins: true, forcePluginSync: true })
         return { ok: false, error: `unsupported_action:${action}` }
       },
       listComputerNodes: () => options.session.listComputerNodes(),
@@ -964,6 +939,7 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
     },
   })
   } catch (initErr) {
+    watchAbort.abort()
     await stopVncServices(true).catch(() => undefined)
     await stopChildGracefully(fluxboxChild, 2_000)
     await stopChildGracefully(xvfbChild, 2_000)
@@ -972,7 +948,6 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
 
   const lockedOverlayPath = join(profileDir(dshHome, 'web'), LOCKED_OVERLAY_FILENAME)
   const policySnapshotPath = join(dshHome, '.dsmatrix-plugin-policy.json')
-  const dshBin = options.dshBin ?? 'dsh'
   const args: string[] = [
     '--profile', 'web',
     '--patch', lockedOverlayPath,
@@ -1023,8 +998,6 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
     emitEntryUrl(options.publicUrl?.trim() || `http://${bindHost}:${String(port)}`)
   }
 
-  const watchAbort = new AbortController()
-  const isWatchAborted = (): boolean => watchAbort.signal.aborted || options.signal?.aborted === true
   const watchLoop = (async (): Promise<void> => {
     let rev = latestState?.revision ?? 0
     while (!isWatchAborted()) {
@@ -1032,7 +1005,7 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
         const res = await options.session.watchDesiredState(rev, watchAbort.signal)
         if (res.changed || res.revision > rev) {
           rev = res.revision
-          await syncAndReconcile()
+          await syncAndReconcile({ syncPlugins: true, forcePluginSync: false })
         }
       } catch (err) {
         if (isWatchAborted()) break
@@ -1103,6 +1076,8 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
           complete: (runId, leaseToken, body) => options.session.completeDeviceRun(runId, leaseToken, body),
           uploadArtifact: (runId, leaseToken, relPath, data, contentType) =>
             options.session.uploadDeviceRunArtifact(runId, leaseToken, relPath, data, contentType),
+          downloadInputAttachment: (runId, leaseToken, attachmentId, expectedSha256, sig) =>
+            options.session.downloadDeviceRunInputAttachment(runId, leaseToken, attachmentId, expectedSha256, sig),
           fetchSkillBundle: (sha256) => options.session.fetchSkillBundle(sha256),
           createApproval: (input) => options.session.createApproval(input),
           getApproval: (id, waitMs, sig) => options.session.getApproval(id, waitMs, sig),
@@ -1182,8 +1157,16 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
     }
   })()
 
+  let initialPluginSyncTask: Promise<void> | undefined
+  let pluginRetryTimer: ReturnType<typeof setInterval> | undefined
+
   const cleanupHostResources = async (): Promise<void> => {
     watchAbort.abort()
+    if (pluginRetryTimer !== undefined) {
+      clearInterval(pluginRetryTimer)
+      pluginRetryTimer = undefined
+    }
+    await initialPluginSyncTask?.catch(() => undefined)
     await deviceRunPollLoop.catch(() => undefined)
     await stopVncServices(true)
     await stopChildGracefully(fluxboxChild, 2_000)
@@ -1204,6 +1187,21 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
     })
+    initialPluginSyncTask = (async (): Promise<void> => {
+      if (port > 0) {
+        await waitForTcpPort(bindHost, port, 15_000, hostAbortSignal)
+      } else {
+        await bridge.waitForHostSessionRunner(10_000, hostAbortSignal)
+      }
+      if (isWatchAborted() || child.exitCode !== null || child.signalCode !== null || latestState === undefined) return
+      await webPluginOps.syncManagedPlugins(latestState)
+      refreshLatestProblems()
+    })().catch(() => undefined)
+    pluginRetryTimer = setInterval(() => {
+      if (isWatchAborted() || latestState === undefined || !webPluginOps.hasDueRetry(Date.now())) return
+      void webPluginOps.syncManagedPlugins(latestState).catch(() => undefined)
+    }, 60_000)
+    pluginRetryTimer.unref()
     let killTimer: ReturnType<typeof setTimeout> | undefined
     const handleOutput = (chunk: Buffer): void => {
       const text = chunk.toString('utf8')
@@ -1217,10 +1215,10 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
     child.stderr?.on('data', handleOutput)
     const onAbort = (): void => {
       if (child.exitCode === null && child.signalCode === null) {
-        killProcessGroup(child, 'SIGTERM')
+        killPluginChildTree(child, 'SIGTERM')
         killTimer = setTimeout(() => {
           if (child.exitCode === null && child.signalCode === null) {
-            killProcessGroup(child, 'SIGKILL')
+            killPluginChildTree(child, 'SIGKILL')
           }
         }, 5_000)
         killTimer.unref()

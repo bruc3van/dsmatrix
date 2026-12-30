@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parseArchitectureCliArgs, parseComposeServices } from './check-architecture-boundaries.mjs'
+import { runFileSizeAndRoutingChecks } from './checks/ci-tooling/file-size-and-routing.mjs'
 import { classifyChangedFiles, CROSS_BOUNDARY_SERVER_FILES, readChangedFiles, SERVER_CONSOLE_ONLY_FILES } from './detect-ci-scope.mjs'
 import { canExtendRuntimeOnHost } from './extend-primary-runtime.mjs'
 import { artifactName, RELEASE_TARGETS } from './release-artifacts.mjs'
@@ -113,12 +114,31 @@ const ROOT_DIR = resolve(import.meta.dirname, '..')
   ])
   for (const relScript of diskCheckFiles) {
     if (STANDALONE_CHECK_SCRIPTS.has(relScript) || relScript === 'scripts/check-ci-tooling.mjs') continue
-    const src = readFileSync(join(ROOT_DIR, relScript), 'utf8')
-    const importsServer = /(?:from\s+['"]\.\.\/apps\/server\/|import\(\s*['"]\.\.\/apps\/server\/)/u.test(src)
+    const sources = [readFileSync(join(ROOT_DIR, relScript), 'utf8')]
+    const suiteName = relScript.slice('scripts/check-'.length, -'.mjs'.length)
+    const suiteDir = join(ROOT_DIR, 'scripts', 'checks', suiteName)
+    if (existsSync(suiteDir)) {
+      for (const entry of readdirSync(suiteDir, { withFileTypes: true })) {
+        if (entry.isFile() && entry.name.endsWith('.mjs')) {
+          sources.push(readFileSync(join(suiteDir, entry.name), 'utf8'))
+        }
+      }
+    }
+    const importsServer = sources.some((src) => /(?:from\s+['"](?:\.\.\/)+apps\/server\/|import\(\s*['"](?:\.\.\/)+apps\/server\/)/u.test(src))
     if (!importsServer) continue
     assert.ok(
       serverAndStaticScripts.has(relScript) || crossBoundaryClientChecks.has(relScript),
-      `${relScript} imports apps/server/ and must be registered in SERVER_TASKS (or covered via CROSS_BOUNDARY_SERVER_FILES)`,
+      `${relScript} (or scripts/checks/${suiteName}/*) imports apps/server/ and must be registered in SERVER_TASKS (or covered via CROSS_BOUNDARY_SERVER_FILES)`,
+    )
+  }
+  const checksSubdirs = readdirSync(join(ROOT_DIR, 'scripts', 'checks'), { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+  for (const dirName of checksSubdirs) {
+    const expectedEntry = `scripts/check-${dirName}.mjs`
+    assert.ok(
+      diskCheckFiles.includes(expectedEntry),
+      `scripts/checks/${dirName}/ must have matching entry script ${expectedEntry} so import-boundary, --affected routing, and CI scope classification stay aligned`,
     )
   }
   for (const crossFile of CROSS_BOUNDARY_SERVER_FILES) {
@@ -208,6 +228,48 @@ const ROOT_DIR = resolve(import.meta.dirname, '..')
   assert.ok(serverKbAffected.contractTaskNames.has('check:knowledge-server'))
   assert.ok(serverKbAffected.contractTaskNames.has('check:knowledge-console'))
   assert.ok(serverKbAffected.contractTaskNames.has('check:knowledge-plugin'))
+
+  const serverRouteKbAffected = selectAffectedTasks(['apps/server/src/routes/knowledge-client.ts'], 'all')
+  assert.equal(serverRouteKbAffected.full, false)
+  assert.ok(serverRouteKbAffected.contractTaskNames.has('check:knowledge-server'))
+  assert.ok(serverRouteKbAffected.postgresTaskNames.has('pg:knowledge-server'))
+  assert.equal(serverRouteKbAffected.contractTaskNames.has('check:im-gateway'), false)
+
+  const serverRouteImAffected = selectAffectedTasks(['apps/server/src/routes/im.ts'], 'all')
+  assert.equal(serverRouteImAffected.full, false)
+  assert.ok(serverRouteImAffected.contractTaskNames.has('check:im-gateway'))
+  assert.ok(serverRouteImAffected.postgresTaskNames.has('pg:im-gateway'))
+  assert.equal(serverRouteImAffected.contractTaskNames.has('check:knowledge-server'), false)
+
+  const serverRouteAutoAffected = selectAffectedTasks(['apps/server/src/routes/automation-admin.ts'], 'all')
+  assert.equal(serverRouteAutoAffected.full, false)
+  assert.ok(serverRouteAutoAffected.contractTaskNames.has('check:automation-server'))
+  assert.ok(serverRouteAutoAffected.contractTaskNames.has('check:runner'))
+  assert.ok(serverRouteAutoAffected.contractTaskNames.has('check:im-gateway'))
+  assert.equal(serverRouteAutoAffected.contractTaskNames.has('check:knowledge-server'), false)
+
+  const serverRouteSecAffected = selectAffectedTasks(['apps/server/src/routes/security.ts'], 'all')
+  assert.equal(serverRouteSecAffected.full, false)
+  assert.equal(serverRouteSecAffected.needsConsoleBuild, true)
+  assert.ok(serverRouteSecAffected.contractTaskNames.has('check:gateway-dlp'))
+  assert.ok(serverRouteSecAffected.contractTaskNames.has('check:console-security'))
+
+  const serverRouteGwAffected = selectAffectedTasks(['apps/server/src/routes/gateway-usage.ts'], 'all')
+  assert.equal(serverRouteGwAffected.full, false)
+  assert.ok(serverRouteGwAffected.contractTaskNames.has('check:gateway'))
+  assert.ok(serverRouteGwAffected.contractTaskNames.has('check:mcp-gateway'))
+
+  const serverRouteMarketAffected = selectAffectedTasks(['apps/server/src/routes/skills-mcps.ts'], 'all')
+  assert.equal(serverRouteMarketAffected.full, false)
+  assert.equal(serverRouteMarketAffected.needsConsoleBuild, true)
+  assert.ok(serverRouteMarketAffected.contractTaskNames.has('check:market'))
+  assert.ok(serverRouteMarketAffected.contractTaskNames.has('check:mcp-gateway'))
+  assert.ok(serverRouteMarketAffected.contractTaskNames.has('check:console-skills-batch'))
+
+  const serverRouteIdAffected = selectAffectedTasks(['apps/server/src/routes/admin-identity.ts'], 'all')
+  assert.equal(serverRouteIdAffected.full, false)
+  assert.ok(serverRouteIdAffected.contractTaskNames.has('check:oidc'))
+  assert.ok(serverRouteIdAffected.contractTaskNames.has('check:directory'))
 
   const deployAffected = selectAffectedTasks(['deploy/Dockerfile.web'], 'all')
   assert.equal(deployAffected.full, false)
@@ -954,6 +1016,9 @@ assert backfill_del == ['desktop/v2.0.7/aaaaaaaaaaaaaaaa/v207.dmg'], backfill_de
     assert.equal(content.includes('WORKDIR /data/workspace/home'), false, `${rel} must not set WORKDIR /data/workspace/home`)
     assert.ok(content.includes('mkdir -p /data/workspace /data/workspace/home'), `${rel} must create /data/workspace/home`)
     assert.equal(content.includes('/home/dsmatrix'), false, `${rel} must not use ephemeral /home/dsmatrix`)
+    assert.ok(content.includes('COPY --from=agent-node-builder /opt/dsmatrix-pnpm /opt/dsmatrix-pnpm'), `${rel} must copy standalone pnpm into runtime stage`)
+    assert.ok(content.includes('/opt/dsmatrix-pnpm/bin'), `${rel} must expose /opt/dsmatrix-pnpm/bin on PATH`)
+    assert.match(content, /apt-get install -y --no-install-recommends[\s\S]*\bgit\b/u, `${rel} must install git in runtime stage for git-sourced plugins`)
   }
 }
 
@@ -1111,5 +1176,7 @@ networks:
     `scripts/check-architecture-boundaries.mjs may only dynamically import 'typescript' (inside checkUnboundMethods), got ${JSON.stringify(dynamicImports)}`,
   )
 }
+
+runFileSizeAndRoutingChecks()
 
 console.log('✓ check-ci-tooling passed')

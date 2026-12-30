@@ -1,0 +1,419 @@
+import assert from 'node:assert/strict'
+import { createHash, generateKeyPairSync } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { API, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, pkceChallenge, PROTOCOL_HEADER, PROTOCOL_VERSION, verifyDocument } from '@dsmatrix/protocol'
+import { createApp } from '../../../apps/server/src/app.ts'
+import { loadConfig } from '../../../apps/server/src/config.ts'
+import { openDb } from '../../../apps/server/src/db.ts'
+import { Context as CordisContext } from '../../../upstream/deepseek-harness/vendor/cordis/lib/index.js'
+import { assertObjectJsonSchema, assertSupportedJsonSchema } from '../../../upstream/deepseek-harness/packages/core/tools/lib/index.js'
+import { pluginDir, work } from './harness.mjs'
+
+function sha256Hex(buf) {
+  return createHash('sha256').update(buf).digest('hex')
+}
+
+async function enrollForKbToken(base, email, keys) {
+  const verifier = 'v'.repeat(48)
+  const start = await fetch(base + `${API.authorize}?response_type=code&client_id=dsmatrix&redirect_uri=${encodeURIComponent('http://127.0.0.1:43219/callback')}&state=st1&code_challenge=${pkceChallenge(verifier)}&code_challenge_method=S256`, { redirect: 'manual' })
+  const flowCookie = start.headers.get('set-cookie')?.split(';')[0] ?? ''
+  const html = await start.text()
+  const flowId = /name="flow" value="([^"]+)"/.exec(html)?.[1] ?? ''
+  assert.ok(flowId !== '')
+  const loginRes = await fetch(base + '/v1/auth/dev', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: flowCookie },
+    body: new URLSearchParams({ flow: flowId, email }),
+    redirect: 'manual',
+  })
+  const code = new URL(loginRes.headers.get('location')).searchParams.get('code')
+  const tokens = await (await fetch(base + API.token, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'authorization_code', code, code_verifier: verifier, redirect_uri: 'http://127.0.0.1:43219/callback', client_id: 'dsmatrix' }),
+  })).json()
+  const kp = generateKeyPairSync('ed25519')
+  const pub = kp.publicKey.export({ type: 'spki', format: 'der' }).toString('base64')
+  const enrolled = await (await fetch(base + API.devices, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + tokens.access_token, [PROTOCOL_HEADER]: String(PROTOCOL_VERSION) },
+    body: JSON.stringify({ publicKey: pub, platform: 'darwin', arch: 'arm64', clientVersion: '2.3.0', hostname: 'dlt-host' }),
+  })).json()
+  const proof = createDeviceProof(kp.privateKey, 'GET', API.desiredState, Date.now(), '')
+  const envelope = await (await fetch(base + API.desiredState, {
+    method: 'GET',
+    headers: {
+      authorization: 'Bearer ' + tokens.access_token,
+      [DEVICE_ID_HEADER]: enrolled.deviceId,
+      [DEVICE_PROOF_HEADER]: proof,
+      [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
+    },
+  })).json()
+  const verified = verifyDocument(envelope, keys)
+  assert.equal(verified.ok, true)
+  const kbToken = verified.value.credentials?.DSMATRIX_KB_TOKEN
+  assert.ok(typeof kbToken === 'string' && kbToken.startsWith('kb-dsmatrix-'))
+  return { kbToken, desired: verified.value }
+}
+
+async function mountKnowledgeHostPlugin(hostMod, options) {
+  const registeredTools = new Map()
+  const promptEntries = new Map()
+  const hostCtx = new CordisContext()
+  hostCtx.provide('credentials', { resolve: async () => options.kbToken })
+  hostCtx.provide('typert', { register: () => () => {} })
+  hostCtx.provide('sessions', { get: (id) => (id === 'sess-dlt' ? { id: 'sess-dlt' } : undefined) })
+  hostCtx.provide('workingDirectory', { get: () => options.workspaceDir })
+  hostCtx.provide('systemPrompt', {
+    context: (entry) => {
+      promptEntries.set(entry.name, entry)
+      return () => { promptEntries.delete(entry.name) }
+    },
+  })
+  hostCtx.provide('tools', {
+    register: (definition) => {
+      assertObjectJsonSchema(definition.parameters)
+      assertSupportedJsonSchema(definition.output.schema)
+      assert.equal(typeof definition.output.render, 'function')
+      registeredTools.set(definition.name, definition)
+      return () => { registeredTools.delete(definition.name) }
+    },
+  })
+  const fiber = hostCtx.plugin(hostMod, {
+    enabled: true,
+    serverUrl: options.serverUrl,
+    credential: 'DSMATRIX_KB_TOKEN',
+    knowledgeDir: options.knowledgeDir,
+    desiredFile: options.desiredFile,
+    dshHome: options.dshHome,
+    ...(options.maxFileBytes !== undefined ? { maxFileBytes: options.maxFileBytes } : {}),
+    ...(options.autoSyncMaxFileBytes !== undefined ? { autoSyncMaxFileBytes: options.autoSyncMaxFileBytes } : {}),
+    ...(options.onDemandOnly === true ? { onDemandOnly: true } : {}),
+  })
+  if (fiber?.ready instanceof Promise) {
+    await fiber.ready
+  }
+  const deadline = Date.now() + 5000
+  let service = hostCtx.get('dsmatrixKnowledge')
+  while (service === undefined && Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 10))
+    service = hostCtx.get('dsmatrixKnowledge')
+  }
+  assert.ok(service, 'Cordis must provide dsmatrixKnowledge service')
+  return { fiber, service, registeredTools, promptEntries }
+}
+
+export async function runDeliveryLimitsAndToolsPhase(_ctx) {
+  const phaseDir = join(work, 'delivery-limits-tools')
+  mkdirSync(phaseDir, { recursive: true })
+  const cfg = loadConfig({
+    DSMATRIX_PUBLIC_URL: 'http://127.0.0.1',
+    DSMATRIX_SERVER_SECRET: 'q'.repeat(40),
+    DATABASE_URL: 'sqlite:' + join(phaseDir, 'server.sqlite'),
+    PORT: '0',
+    HOST: '127.0.0.1',
+    DSMATRIX_TENANT_ID: 'kb-plugin-dlt',
+    DSMATRIX_TENANT_NAME: '迪思矩阵科技有限公司',
+    DSMATRIX_GATEWAY: 'none',
+    DSMATRIX_BOOTSTRAP_TOKEN: 'boot-dlt',
+    DSMATRIX_DEV_LOGIN: '1',
+    DSMATRIX_KNOWLEDGE_DIR: join(phaseDir, 'blobs'),
+  })
+  const hostMod = await import(pathToFileURL(join(pluginDir, 'lib', 'index.js')).href)
+  const fibers = []
+  let db
+  let app
+  let legacyStub
+  try {
+    db = await openDb(cfg.databaseUrl)
+    app = await createApp({ config: cfg, db })
+    const base = await app.listen()
+    cfg.publicUrl = base
+    const login = await fetch(base + '/admin/api/session', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: 'boot-dlt' }),
+    })
+    const cookie = login.headers.get('set-cookie').split(';')[0]
+    const adminCall = async (method, path, body, extraHeaders = {}) => {
+      const isBuf = Buffer.isBuffer(body)
+      const res = await fetch(base + path, {
+        method,
+        headers: {
+          cookie,
+          ...(isBuf ? { 'content-type': 'application/octet-stream' } : body !== undefined ? { 'content-type': 'application/json' } : {}),
+          ...extraHeaders,
+        },
+        ...(body !== undefined ? { body: isBuf ? body : JSON.stringify(body) } : {}),
+      })
+      return { status: res.status, body: await res.json().catch(() => null) }
+    }
+
+    const alice = (await adminCall('POST', '/admin/api/users', { name: 'Alice', email: 'alice@dlt.test', role: 'member' })).body
+    const space = (await adminCall('POST', '/admin/api/kb/spaces', { name: '研发资料', slug: 'eng-docs', syncPolicy: 'auto' })).body
+    await adminCall('PUT', `/admin/api/kb/spaces/${space.id}/permissions`, {
+      permissions: [{ targetType: 'user', targetId: alice.id, permission: 'maintain' }],
+    })
+
+    const smallBuf = Buffer.from('small-guide-content\n'.repeat(3200))
+    const largeLines = Array.from({ length: 8000 }, (_, i) => `LINE_${String(i).padStart(5, '0')}_PAYLOAD_DATA_BLOCK_CONTENT\n`).join('')
+    const largeBuf = Buffer.from(largeLines, 'utf8')
+    assert.ok(largeBuf.length > 250 * 1024)
+    await adminCall('POST', `/admin/api/kb/spaces/${space.id}/documents`, smallBuf, {
+      'X-KB-Rel-Path': encodeURIComponent('guides/small.txt'),
+    })
+    await adminCall('POST', `/admin/api/kb/spaces/${space.id}/documents`, largeBuf, {
+      'X-KB-Rel-Path': encodeURIComponent('reports/large.txt'),
+    })
+
+    // Configure autoSyncMaxFileBytes = 128 KB so small.txt auto-syncs and large.txt is deferred.
+    await adminCall('PATCH', '/admin/api/kb/quota', {
+      maxFileBytes: 5 * 1024 * 1024,
+      autoSyncMaxFileBytes: 128 * 1024,
+    })
+
+    const keys = (await adminCall('GET', '/admin/api/enrollment')).body.keys
+    const { kbToken } = await enrollForKbToken(base, 'alice@dlt.test', keys)
+    const dshHome = join(phaseDir, 'dsh-home')
+    const knowledgeDir = join(dshHome, 'knowledge')
+    const workspaceDir = join(phaseDir, 'workspace')
+    const desiredFile = join(knowledgeDir, '.desired-spaces.json')
+    mkdirSync(knowledgeDir, { recursive: true })
+    mkdirSync(workspaceDir, { recursive: true })
+    writeFileSync(desiredFile, JSON.stringify({
+      spaces: [{
+        id: space.id,
+        slug: space.slug,
+        name: space.name,
+        syncPolicy: 'auto',
+        permission: 'maintain',
+        allowContributions: false,
+      }],
+    }))
+
+    const host1 = await mountKnowledgeHostPlugin(hostMod, {
+      serverUrl: base,
+      kbToken,
+      knowledgeDir,
+      desiredFile,
+      dshHome,
+      workspaceDir,
+      maxFileBytes: 5 * 1024 * 1024,
+      autoSyncMaxFileBytes: 128 * 1024,
+    })
+    fibers.push(host1.fiber)
+
+    // ── Phase 2: autoSyncMaxFileBytes deferral ───────────────────────────
+    const snap1 = await host1.service.syncNow()
+    const s1 = snap1.spaces.find(s => s.id === space.id)
+    assert.ok(s1)
+    assert.equal(s1.status, 'synced', 'space with deferred large files must remain synced')
+    assert.equal(s1.syncedFiles, 1, 'only small.txt should be auto-synced')
+    assert.equal(s1.onDemandFiles, 1, 'large.txt should be deferred on-demand')
+    assert.equal(existsSync(join(knowledgeDir, 'eng-docs', 'guides', 'small.txt')), true)
+    assert.equal(existsSync(join(knowledgeDir, 'eng-docs', 'reports', 'large.txt')), false)
+
+    // ── Phase 2: dsmatrix:knowledge-spaces prompt + dsmatrix_kb_list + dsmatrix_kb_read ─
+    const spacesPromptEntry = host1.promptEntries.get('dsmatrix:knowledge-spaces')
+    assert.ok(spacesPromptEntry, 'dsmatrix:knowledge-spaces prompt context must be registered')
+    const promptText = typeof spacesPromptEntry.text === 'function'
+      ? spacesPromptEntry.text({ agent: { session: { id: 'sess-dlt' } } })
+      : spacesPromptEntry.text
+    assert.ok(promptText.includes('[eng-docs]'))
+    assert.ok(promptText.includes('1 large file(s) on-demand'))
+    assert.ok(promptText.includes('dsmatrix_kb_list'))
+    assert.ok(promptText.includes('materializeOnly: true'))
+
+    const listTool = host1.registeredTools.get('dsmatrix_kb_list')
+    const readTool = host1.registeredTools.get('dsmatrix_kb_read')
+    assert.ok(listTool && readTool, 'dsmatrix_kb_list and dsmatrix_kb_read must be registered')
+
+    const listSpaces = await listTool.execute({}, {})
+    assert.ok(listSpaces.includes('[eng-docs]') && listSpaces.includes('onDemandFiles: 1'))
+    const listRoot = await listTool.execute({ spaceId: 'eng-docs' }, {})
+    assert.ok(listRoot.includes('[dir] reports/'))
+    const listReports = await listTool.execute({ spaceId: 'eng-docs', prefix: 'reports' }, {})
+    assert.ok(listReports.includes('[file] reports/large.txt') && listReports.includes('on-demand'))
+
+    const matText = await readTool.execute({ spaceId: 'eng-docs', relPath: 'reports/large.txt', materializeOnly: true }, {})
+    const matMatch = /^Local Path \(read-only\): (.+)$/m.exec(matText)
+    assert.ok(matMatch?.[1] && existsSync(matMatch[1].trim()), `materializeOnly must return existing localPath, got:\n${matText}`)
+    assert.equal(readFileSync(matMatch[1].trim()).equals(largeBuf), true)
+    assert.equal(matText.includes('LINE_00000_'), false, 'materializeOnly must not inline file text content')
+
+    const offsetTarget = largeBuf.indexOf('LINE_02000_')
+    assert.ok(offsetTarget > 0)
+    const sliceText = await readTool.execute({
+      spaceId: 'eng-docs',
+      relPath: 'reports/large.txt',
+      offsetBytes: offsetTarget,
+      maxChars: 256,
+    }, {})
+    assert.ok(sliceText.includes('Byte Offset: ' + String(offsetTarget)))
+    assert.ok(sliceText.includes('LINE_02000_'), `expected slice at offsetBytes, got:\n${sliceText.slice(0, 300)}`)
+
+    // ── Phase 2: Raising autoSyncMaxFileBytes triggers automatic reclassification ─
+    await adminCall('PATCH', '/admin/api/kb/quota', {
+      maxFileBytes: 5 * 1024 * 1024,
+      autoSyncMaxFileBytes: 1024 * 1024,
+    })
+    const snap2 = await host1.service.syncNow()
+    const s2 = snap2.spaces.find(s => s.id === space.id)
+    assert.equal(s2.status, 'synced')
+    assert.equal(s2.syncedFiles, 2)
+    assert.equal(s2.onDemandFiles ?? 0, 0)
+    assert.equal(existsSync(join(knowledgeDir, 'eng-docs', 'reports', 'large.txt')), true)
+
+    // ── Phase 1: Lowering maxFileBytes below existing doc size does not break sync/materialize ─
+    await adminCall('PATCH', '/admin/api/kb/quota', { maxFileBytes: 100 * 1024 })
+    const freshHome = join(phaseDir, 'fresh-home')
+    const freshKb = join(freshHome, 'knowledge')
+    const freshDesired = join(freshKb, '.desired-spaces.json')
+    mkdirSync(freshKb, { recursive: true })
+    writeFileSync(freshDesired, readFileSync(desiredFile))
+    const hostFresh = await mountKnowledgeHostPlugin(hostMod, {
+      serverUrl: base,
+      kbToken,
+      knowledgeDir: freshKb,
+      desiredFile: freshDesired,
+      dshHome: freshHome,
+      workspaceDir,
+      maxFileBytes: 100 * 1024,
+    })
+    fibers.push(hostFresh.fiber)
+    const freshSnap = await hostFresh.service.syncNow()
+    assert.equal(freshSnap.spaces.find(s => s.id === space.id)?.status, 'synced')
+    const matBig = await hostFresh.service.materializeDocument(space.id, 'reports/large.txt')
+    assert.equal(existsSync(matBig.localPath), true)
+    assert.equal(readFileSync(matBig.localPath).equals(largeBuf), true)
+
+    // ── Phase 3: Host >8 MB uploadFileStream + remote.ts streaming pass-through ─
+    await adminCall('PATCH', '/admin/api/kb/quota', {
+      maxFileBytes: 20 * 1024 * 1024,
+      autoSyncMaxFileBytes: 20 * 1024 * 1024,
+    })
+    const raisedSnap = await host1.service.syncNow()
+    assert.equal(raisedSnap.maxFileBytes, 20 * 1024 * 1024, 'sync must pick up raised maxFileBytes dynamically')
+
+    const nineMbBuf = Buffer.alloc(9 * 1024 * 1024)
+    for (let i = 0; i < nineMbBuf.length; i += 4096) nineMbBuf.writeUInt32LE(i, i)
+    const nineMbPath = join(workspaceDir, 'nine-mb.bin')
+    writeFileSync(nineMbPath, nineMbBuf)
+
+    const uploadedDirect = await host1.service.submitDocumentFromSession(
+      'sess-dlt',
+      nineMbPath,
+      space.id,
+      'big/via-stream.bin',
+      'via-stream.bin',
+    )
+    assert.equal(uploadedDirect.ok, true)
+    assert.ok(uploadedDirect.id)
+    const directMeta = await adminCall('GET', `/admin/api/kb/documents/${encodeURIComponent(uploadedDirect.id)}`)
+    assert.equal(directMeta.body.sha256, sha256Hex(nineMbBuf))
+    assert.equal(directMeta.body.sizeBytes, nineMbBuf.length)
+
+    // Verify remote.ts StreamingServerPartUploader pass-through (>8 MB in 1 MB RPC chunks)
+    const started = await host1.service.beginUpload(space.id, 'big/via-rpc-stream.bin', 'via-rpc-stream.bin', undefined, nineMbBuf.length)
+    assert.ok(started.uploadId)
+    const rpcChunk = 1024 * 1024
+    for (let off = 0; off < nineMbBuf.length; off += rpcChunk) {
+      const chunk = nineMbBuf.subarray(off, Math.min(nineMbBuf.length, off + rpcChunk))
+      await host1.service.appendUploadChunk(started.uploadId, chunk.toString('base64'))
+    }
+    const doneRpc = await host1.service.finishUpload(started.uploadId)
+    assert.equal(doneRpc.ok, true)
+    const rpcMeta = await adminCall('GET', `/admin/api/kb/documents/${encodeURIComponent(doneRpc.id)}`)
+    assert.equal(rpcMeta.status, 200)
+    assert.equal(rpcMeta.body.sha256, sha256Hex(nineMbBuf))
+    assert.equal(rpcMeta.body.sizeBytes, nineMbBuf.length)
+
+    // ── Phase 3: Legacy server 404 fallback on /v1/knowledge/uploads ────
+    let singlePostHits = 0
+    let singlePostLastBytes = 0
+    legacyStub = createServer((req, res) => {
+      if (req.method === 'POST' && req.url === '/v1/knowledge/uploads') {
+        req.resume()
+        res.writeHead(404, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'not_found' }))
+        return
+      }
+      if (req.method === 'POST' && req.url?.startsWith('/v1/knowledge/spaces/')) {
+        let len = 0
+        req.on('data', chunk => { len += chunk.length })
+        req.on('end', () => {
+          singlePostHits += 1
+          singlePostLastBytes = len
+          res.writeHead(201, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ id: 'kbd_legacy_' + singlePostHits }))
+        })
+        return
+      }
+      if (req.method === 'GET' && req.url === '/v1/knowledge/spaces') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ spaces: [] }))
+        return
+      }
+      req.resume()
+      res.writeHead(404, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: 'not_found' }))
+    })
+    await new Promise(resolve => legacyStub.listen(0, '127.0.0.1', resolve))
+    const legacyBase = `http://127.0.0.1:${legacyStub.address().port}`
+    const fbHome = join(phaseDir, 'fb-home')
+    const fbKb = join(fbHome, 'knowledge')
+    const fbDesired = join(fbKb, '.desired-spaces.json')
+    mkdirSync(fbKb, { recursive: true })
+    writeFileSync(fbDesired, JSON.stringify({
+      spaces: [{ id: 'sp_legacy', slug: 'legacy', name: 'Legacy', syncPolicy: 'auto', permission: 'maintain', allowContributions: false }],
+    }))
+    const hostFallback = await mountKnowledgeHostPlugin(hostMod, {
+      serverUrl: legacyBase,
+      kbToken: 'kb-dsmatrix-stub',
+      knowledgeDir: fbKb,
+      desiredFile: fbDesired,
+      dshHome: fbHome,
+      workspaceDir,
+      maxFileBytes: 20 * 1024 * 1024,
+      onDemandOnly: true,
+    })
+    fibers.push(hostFallback.fiber)
+
+    const fbStreamRes = await hostFallback.service.submitDocumentFromSession(
+      'sess-dlt',
+      nineMbPath,
+      'sp_legacy',
+      'legacy/direct.bin',
+    )
+    assert.equal(fbStreamRes.ok, true)
+    assert.equal(singlePostHits, 1, '404 on /v1/knowledge/uploads must fall back to single POST')
+    assert.equal(singlePostLastBytes, nineMbBuf.length)
+
+    const st = await hostFallback.service.beginUpload('sp_legacy', 'legacy/rpc.bin', 'rpc.bin', undefined, nineMbBuf.length)
+    for (let off = 0; off < nineMbBuf.length; off += rpcChunk) {
+      await hostFallback.service.appendUploadChunk(st.uploadId, nineMbBuf.subarray(off, Math.min(nineMbBuf.length, off + rpcChunk)).toString('base64'))
+    }
+    const doneFb = await hostFallback.service.finishUpload(st.uploadId)
+    assert.equal(doneFb.ok, true)
+    assert.equal(singlePostHits, 2, 'remote streaming uploader must fall back to local temp + single POST on 404')
+    assert.equal(singlePostLastBytes, nineMbBuf.length)
+
+    console.log('✓ delivery-limits-and-tools phase passed')
+  } finally {
+    for (const fiber of fibers) {
+      await fiber.dispose().catch(() => undefined)
+    }
+    if (legacyStub !== undefined) {
+      legacyStub.closeAllConnections?.()
+      await new Promise(resolve => legacyStub.close(resolve))
+    }
+    if (app !== undefined) {
+      await app.close()
+    } else if (db !== undefined) {
+      await db.close?.()
+    }
+  }
+}

@@ -1,10 +1,4 @@
 {
-  "apps/server/src/app.ts": {
-    "0456db05aecf81be5db5ff21ea6e48f316ad9275b9e98489d513e6cb29db2da8": 1,
-    "090bfb6acd66dca08c25d00ae68cd3f5248f2a2e33682ba30c15a7e39d6e70ba": 1,
-    "56a6dd16552740e7d09acdb44387d4da26b5c95f92ba3d310c4952ba977508eb": 1,
-    "d3b6dad64b3538d5889bda2b5951b807880cbe039d6128f64c63afc7971b2a42": 2
-  },
   "apps/server/src/attributes.ts": {
     "9048041f5e211d7c5bf2d4e5785b45001caf9bc4109f7f1b3047371403a8b953": 1,
     "d3b6dad64b3538d5889bda2b5951b807880cbe039d6128f64c63afc7971b2a42": 2
@@ -17,9 +11,6 @@
   },
   "apps/server/src/identity/oidc.ts": {
     "f73839e2d2252635f38fd7e9553ac0d23928080131be7874d9a11c96f698eaea": 1
-  },
-  "apps/server/src/knowledge-store.ts": {
-    "d3b6dad64b3538d5889bda2b5951b807880cbe039d6128f64c63afc7971b2a42": 1
   },
   "apps/server/src/mcp-proxy.ts": {
     "499e8c453e8b862451610cbcab289e28d91785a8b0598dd17aa8697a60fe2219": 1,
@@ -42,28 +33,17 @@
   "apps/server/src/tarball.ts": {
     "8104a13c497b1416f86435f6c2dbc5189698b27b4aa643c343f4b61699321021": 1
   },
-  "packages/knowledge-plugin/src/client/components/KnowledgePanel.tsx": {
-    "86ed70566341721f4cabf97dac26a720a7f0cd909d1a2ba7e8f2e59626096e7d": 1,
-    "b68e3d7b5823201f26392b889f2201265a0a17d827f179acf0ac393647c5ff8c": 2,
-    "ddb245f4a967b3b0ee8a3ff4d1615bcbd448a0594e4352b3eaa3470a2ef9d7d0": 2
-  },
   "packages/knowledge-plugin/src/client/components/SessionKnowledgeSection.tsx": {
     "b68e3d7b5823201f26392b889f2201265a0a17d827f179acf0ac393647c5ff8c": 2
   },
   "packages/knowledge-plugin/src/host/remote.ts": {
     "c9da2bbd63d402c70f1ef8ac2bc892a22ad9fda0222c548916ee3399b2642ba4": 1
   },
-  "packages/knowledge-plugin/src/host/sync.ts": {
-    "17784515f0b3eb45a224dfbc069ecda8a9c571e70e365591492c79a202e6692d": 1
-  },
   "packages/protocol/src/client-update-feed.ts": {
     "39f3fed565a9a68d86aea63624ba5f2d3527aefd53eddbd68bc8c906c6edd4e7": 1
   },
   "src/pro/enterprise/managed-source.ts": {
     "968413fbc2e88755c3e0f79f46846f333872186b57f997c7d6bbca1f08e62cab": 1
-  },
-  "src/pro/enterprise/server-session.ts": {
-    "b121cee14635b00f7891217013e4682493cf96f676710be60722fdf8b862aea3": 1
   },
   "src/pro/enterprise/tls-ca.ts": {
     "d83a51c8b211a8fbfd3f3a976cad71e8dc4b48904b08913dde2ba9c080a8f0c7": 1
@@ -81,13 +61,6 @@
   },
   "src/workbench-plugin/client/components/ConfirmModal.tsx": {
     "326597b335539db945b2e3b7c86638d40849d2077c0a5670d064e45486f4e407": 1,
-    "c99d6f5e5825ed43ca93068d7c8dcb2f6cc78c123198367d441b83b4cab40b85": 2,
-    "ed0c46f297884c46b2d6c1b9d24691d4c07ca5f993371993a5100ff34d0a9560": 2
-  },
-  "src/workbench-plugin/client/components/KnowledgeTab.tsx": {
-    "0c3918037f342e130943c2057ef02f574cb1f0309c6652a5cb94609415d69416": 1,
-    "4f518e3f4c988e97b814ff75c943194cde0182db1e7d4be183c4091ce6f63f4c": 1,
-    "b68e3d7b5823201f26392b889f2201265a0a17d827f179acf0ac393647c5ff8c": 3,
     "c99d6f5e5825ed43ca93068d7c8dcb2f6cc78c123198367d441b83b4cab40b85": 2,
     "ed0c46f297884c46b2d6c1b9d24691d4c07ca5f993371993a5100ff34d0a9560": 2
   },

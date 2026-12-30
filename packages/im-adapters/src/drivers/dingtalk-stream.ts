@@ -16,10 +16,12 @@ import { randomBytes } from 'node:crypto'
 import { assertSafeImEndpointUrl, isImEndpointHostAllowlisted } from '../endpoint-guard.ts'
 import { formatApprovalShortCodeHints, formatMarkdownForProvider, renderEnvelopeAsMarkdown } from '../markdown.ts'
 import { adapterHttpRequest, buildMultipartFormData, connectAdapterWebSocket, type AdapterWebSocket } from '../transport.ts'
+import { downloadDingTalkInboundImages, extractDingTalkContent, isMediaDownloadAborted } from './inbound-driver-media.ts'
 import {
   assertNever,
   type AccountConnection,
   type ApprovalActionName,
+  type CanonicalInboundAttachment,
   type CanonicalInboundEvent,
   type DeliveryOutcome,
   type DoctorReport,
@@ -365,8 +367,28 @@ export const dingtalkStreamDriver: ImChannelDriver = {
         const msgId = typeof dataObj['msgId'] === 'string' && dataObj['msgId'].trim() !== ''
           ? dataObj['msgId'].trim()
           : (messageId !== '' ? messageId : `dt_${randomBytes(6).toString('hex')}`)
-        const textObj = dataObj['text'] !== null && typeof dataObj['text'] === 'object' ? dataObj['text'] as Record<string, unknown> : {}
-        const msgText = typeof textObj['content'] === 'string' ? textObj['content'].trim() : ''
+        const { text: msgText, downloadCodes } = extractDingTalkContent(dataObj)
+        if (msgText === '' && downloadCodes.length === 0) {
+          sendStreamAck(sock, messageId, { status: 'SUCCESS' })
+          return
+        }
+        const downloadSignal = activeAbort.signal
+        if (stopped || ws !== sock || downloadSignal.aborted) return
+        let attachments: CanonicalInboundAttachment[] = []
+        if (downloadCodes.length > 0) {
+          try {
+            attachments = await downloadDingTalkInboundImages({
+              downloadCodes,
+              robotCode,
+              callApi: callApiWithRefresh,
+              signal: downloadSignal,
+            })
+          } catch (dlErr) {
+            if (stopped || ws !== sock || isMediaDownloadAborted(dlErr, downloadSignal)) return
+            throw dlErr
+          }
+          if (stopped || ws !== sock || downloadSignal.aborted) return
+        }
         const sessionWebhook = typeof dataObj['sessionWebhook'] === 'string' ? dataObj['sessionWebhook'].trim() : ''
         const webhookExp = Number(dataObj['sessionWebhookExpiredTime'] ?? 0)
         const createAt = Number(dataObj['createAt'] ?? Date.now())
@@ -387,6 +409,7 @@ export const dingtalkStreamDriver: ImChannelDriver = {
           messageId: msgId,
           text: msgText,
           mentionedBot: chatType === 'p2p' || dataObj['isInAtList'] === true,
+          ...(attachments.length > 0 ? { attachments } : {}),
           ...(sessionWebhook !== ''
             ? {
                 replyHandle: {
@@ -517,18 +540,18 @@ export const dingtalkStreamDriver: ImChannelDriver = {
               })
             },
             onClose: (code, reason) => {
-              if (ws === nextWs) {
-                ws = undefined
-                clearTimeout(idleTimer)
-                idleTimer = undefined
-                connAbort.abort()
-              }
+              if (ws !== nextWs) return
+              ws = undefined
+              clearTimeout(idleTimer)
+              idleTimer = undefined
+              connAbort.abort()
               if (!stopped) {
                 scheduleReconnect(`ws_closed:${String(code)}:${reason}`)
               }
             },
             onError: (err) => {
-              if (!stopped) handlers.onStatus('error', err.message)
+              if (ws !== nextWs || stopped) return
+              handlers.onStatus('error', err.message)
             },
           },
           { timeoutMs: 12_000, signal: connAbort.signal },

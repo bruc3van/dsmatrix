@@ -122,13 +122,22 @@ export interface SessionControllerAgentLike {
   whenIdle(): Promise<void>
 }
 
+export type SessionPromptContentPartLike =
+  | { readonly type: 'text'; readonly text: string }
+  | {
+      readonly type: 'image'
+      readonly mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
+      readonly data: string
+      readonly name?: string
+    }
+
 export interface SessionControllerLike {
   resolveAgent(sessionId: string): Promise<{ agent: SessionControllerAgentLike } | { error: Error }>
   prompt(
     request: {
       readonly sessionId: string
       readonly requestId?: string
-      readonly content: ReadonlyArray<{ readonly type: 'text'; readonly text: string }>
+      readonly content: readonly SessionPromptContentPartLike[]
       readonly mode: 'queue' | 'steer'
     },
     signal: AbortSignal,

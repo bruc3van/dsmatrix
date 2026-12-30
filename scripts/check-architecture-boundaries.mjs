@@ -541,7 +541,20 @@ export async function checkArchitectureBoundaries({ skipUnboundMethods = false }
     ...collectSourceFiles(join(ROOT_DIR, 'packages', 'enterprise-host-plugin', 'src')),
     join(ROOT_DIR, 'src', 'pro', 'enterprise', 'policy-plugin.ts'),
   ]
-  const hostForbiddenRe = /(?:(?:from|import|require)\s*(?:\(\s*|\s+)['"]electron['"]|extension\.ts|shell-pages)/u
+  const proElectronMainFiles = readdirSync(join(ROOT_DIR, 'src', 'pro'), { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith('.ts'))
+    .map((entry) => entry.name)
+    .filter((name) => name === 'extension.ts' || readNormalized(join(ROOT_DIR, 'src', 'pro', name))
+      .split('\n')
+      .some((line) => !/^\s*import\s+type\b/u.test(line) && /(?:from|import|require)\s*(?:\(\s*|\s+)['"]electron['"]/u.test(line)))
+  assert.ok(proElectronMainFiles.length >= 8, `expected >= 8 Electron main modules under src/pro/, found ${proElectronMainFiles.length}`)
+  const proMainPattern = proElectronMainFiles
+    .map((name) => name.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'))
+    .join('|')
+  const hostForbiddenRe = new RegExp(
+    `(?:(?:from|import|require)\\s*(?:\\(\\s*|\\s+)['"]electron['"]|(?:from|import|require)\\s*(?:\\(\\s*|\\s+)['"][^'"]*(?:(?:^|\\/)(?:${proMainPattern})|shell-pages))`,
+    'u',
+  )
   const knowledgeHostFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'knowledge-plugin', 'src', 'host'))
   const enterpriseHostFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'enterprise-host-plugin', 'src'))
   const securityPolicyFiles = collectSourceFiles(join(ROOT_DIR, 'packages', 'security-policy', 'src'))
@@ -625,9 +638,11 @@ export async function checkArchitectureBoundaries({ skipUnboundMethods = false }
 
   // 5. In-app confirmation convergence: dialog.showMessageBox stays confined to OS permission prompts,
   // and two-phase join preview + confirmed sign-out + in-page runtime confirm hooks exist.
+  const proRootFiles = readdirSync(join(ROOT_DIR, 'src', 'pro'), { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith('.ts'))
+    .map((entry) => readNormalized(join(ROOT_DIR, 'src', 'pro', entry.name)))
   const extensionSource = [
-    readNormalized(join(ROOT_DIR, 'src', 'pro', 'extension.ts')),
-    readNormalized(join(ROOT_DIR, 'src', 'pro', 'ipc-handlers.ts')),
+    ...proRootFiles,
     readNormalized(join(ROOT_DIR, 'src', 'pro', 'shell-pages', 'modal-controller.ts')),
   ].join('\n')
   const msgBoxMatches = extensionSource.match(/\bdialog\.showMessageBox\b/g) ?? []

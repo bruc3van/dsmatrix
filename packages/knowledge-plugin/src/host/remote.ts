@@ -13,12 +13,14 @@ import {
   canMaintainKnowledgePath,
   normalizePosixPath,
   type CreateKnowledgeSpaceInput,
+  type KnowledgeAccessTicket,
   type KnowledgeAttachmentRef,
   type KnowledgeDocumentDownload,
   type KnowledgeDocumentItem,
   type KnowledgeDocumentPreview,
   type KnowledgeEntryItem,
   type KnowledgeFolderPermissionItem,
+  type KnowledgeMaterializedFile,
   type KnowledgeOrgPickerData,
   type KnowledgeSnapshot,
   type KnowledgeSpaceMemberItem,
@@ -30,6 +32,7 @@ import {
   type UpdateKnowledgeSpaceInput,
 } from '../shared/types.ts'
 import type { KnowledgeAttachmentsStore } from './attachments.ts'
+import { CHUNKED_UPLOAD_THRESHOLD_BYTES, type StreamingServerPartUploader } from './chunked-upload.ts'
 import type { KnowledgeSyncEngine } from './sync.ts'
 
 type UploadSessionPhase = 'receiving' | 'finishing' | 'closed'
@@ -43,6 +46,8 @@ interface UploadSession {
   totalBytes: number
   receivedBytes: number
   tempPath: string
+  streamingUploader?: StreamingServerPartUploader
+  abortController: AbortController
   lastActivityAt: number
   phase: UploadSessionPhase
   writeChain: Promise<void>
@@ -92,6 +97,15 @@ function resolveRealOrAncestor(inputPath: string): string {
   }
 }
 
+function safeRemoveTempFile(filePath: string): void {
+  if (filePath === '') return
+  try {
+    rmSync(filePath, { force: true })
+  } catch (_rmErr) {
+    // Best-effort removal of upload temp file; already deleted or locked.
+  }
+}
+
 export interface SessionWorkspaceLookup {
   getWorkspacePath(sessionId: string, signal?: AbortSignal): string | undefined | Promise<string | undefined>
 }
@@ -109,10 +123,18 @@ export function createKnowledgeRemoteService(
   sync: KnowledgeSyncEngine,
   attachments: KnowledgeAttachmentsStore,
   workspaceLookup: SessionWorkspaceLookup,
-  options: { dshHome?: string; knowledgeDir: string; maxFileBytes: number },
+  options: { dshHome?: string; knowledgeDir: string; maxFileBytes: number; getMaxFileBytes?: () => number },
 ) {
+  const effectiveMaxFileBytes = (): number => options.getMaxFileBytes?.() ?? options.maxFileBytes
   const uploads = new Map<string, UploadSession>()
+  const activeUploadAborts = new Map<string, AbortController>()
+  const finishingUploads = new Set<Promise<unknown>>()
+  let pendingBegins = 0
+  let disposed = false
   const uploadRoot = join(resolve(options.knowledgeDir), '.uploads')
+  const mergeUploadSignal = (controller: AbortController, rpcSignal?: AbortSignal): AbortSignal => (
+    rpcSignal !== undefined ? AbortSignal.any([controller.signal, rpcSignal]) : controller.signal
+  )
   const cleanupUploadDir = () => {
     try {
       if (!existsSync(uploadRoot)) return
@@ -127,8 +149,13 @@ export function createKnowledgeRemoteService(
     for (const [id, session] of uploads.entries()) {
       if (session.phase === 'receiving' && now - session.lastActivityAt > UPLOAD_IDLE_TTL_MS) {
         session.phase = 'closed'
+        session.abortController.abort()
         uploads.delete(id)
-        void session.writeChain.finally(() => { rmSync(session.tempPath, { force: true }) })
+        activeUploadAborts.delete(id)
+        void session.writeChain.finally(async () => {
+          if (session.streamingUploader !== undefined) await session.streamingUploader.abort()
+          safeRemoveTempFile(session.tempPath)
+        })
       }
     }
   }
@@ -204,6 +231,27 @@ export function createKnowledgeRemoteService(
       return sync.downloadDocument(spaceId, relPath, signal)
     },
 
+    async requestDocumentTicket(
+      spaceId: string,
+      relPath: string,
+      mode?: string,
+      signal?: AbortSignal,
+    ): Promise<KnowledgeAccessTicket | { unsupported: true }> {
+      return sync.requestDocumentTicket(spaceId, relPath, mode === 'preview' ? 'preview' : 'download', signal)
+    },
+
+    async requestSubmissionTicket(
+      submissionId: string,
+      mode?: string,
+      signal?: AbortSignal,
+    ): Promise<KnowledgeAccessTicket | { unsupported: true }> {
+      return sync.requestSubmissionTicket(submissionId, mode === 'preview' ? 'preview' : 'download', signal)
+    },
+
+    async materializeDocument(spaceId: string, relPath: string, signal?: AbortSignal): Promise<KnowledgeMaterializedFile> {
+      return sync.materializeDocument(spaceId, relPath, signal)
+    },
+
     async searchFiles(query: string, limit?: number, spaceId?: string, signal?: AbortSignal): Promise<KnowledgeEntryItem[]> {
       return sync.searchFilesFused(query, limit ?? 50, spaceId, signal)
     },
@@ -270,8 +318,9 @@ export function createKnowledgeRemoteService(
       if (!info.isFile()) {
         throw new Error('only regular files can be shared')
       }
-      if (info.size > options.maxFileBytes) {
-        throw new Error(`file exceeds limit of ${options.maxFileBytes} bytes`)
+      const limitBytes = effectiveMaxFileBytes()
+      if (info.size > limitBytes) {
+        throw new Error(`file exceeds limit of ${limitBytes} bytes`)
       }
       const space = sync.getSnapshot().spaces.find(s => s.id === spaceId)
       if (space === undefined) throw new Error('target knowledge space is unavailable')
@@ -289,69 +338,129 @@ export function createKnowledgeRemoteService(
     },
 
     async beginUpload(spaceId: string, relPath: string, title?: string, note?: string, totalBytes = 0, signal?: AbortSignal): Promise<{ uploadId: string }> {
-      void signal
+      if (disposed) throw new Error('knowledge service disposed')
       pruneExpiredUploads()
-      if (!Number.isSafeInteger(totalBytes) || totalBytes < 0 || totalBytes > options.maxFileBytes) {
-        throw new Error(`file exceeds limit of ${options.maxFileBytes} bytes`)
+      const limitBytes = effectiveMaxFileBytes()
+      if (!Number.isSafeInteger(totalBytes) || totalBytes < 0 || totalBytes > limitBytes) {
+        throw new Error(`file exceeds limit of ${limitBytes} bytes`)
       }
       const space = sync.getSnapshot().spaces.find(s => s.id === spaceId)
       if (space === undefined) {
         throw new Error('target knowledge space is unavailable')
       }
-      if (uploads.size >= MAX_ACTIVE_UPLOADS) {
+      if (uploads.size + pendingBegins >= MAX_ACTIVE_UPLOADS) {
         throw new Error('too many concurrent uploads')
       }
-      mkdirSync(uploadRoot, { recursive: true, mode: 0o700 })
+      pendingBegins += 1
       const uploadId = 'kbu_' + randomBytes(12).toString('base64url')
-      const tempPath = join(uploadRoot, uploadId + '.bin')
-      writeFileSync(tempPath, Buffer.alloc(0), { flag: 'wx', mode: 0o600 })
-      uploads.set(uploadId, {
-        id: uploadId,
-        spaceId,
-        relPath,
-        title,
-        note,
-        totalBytes,
-        receivedBytes: 0,
-        tempPath,
-        lastActivityAt: Date.now(),
-        phase: 'receiving',
-        writeChain: Promise.resolve(),
-      })
-      return { uploadId }
+      const abortController = new AbortController()
+      activeUploadAborts.set(uploadId, abortController)
+      let streamingUploader: StreamingServerPartUploader | undefined
+      let tempPath = ''
+      try {
+        mkdirSync(uploadRoot, { recursive: true, mode: 0o700 })
+        const effectiveSignal = mergeUploadSignal(abortController, signal)
+        if (totalBytes > CHUNKED_UPLOAD_THRESHOLD_BYTES) {
+          const knownFilePaths = await resolveKnownFilePathsForUpload(space, relPath, effectiveSignal)
+          const asSubmission = !canMaintainKnowledgePath(space, relPath, knownFilePaths)
+          streamingUploader = await sync.createStreamingUploader({
+            spaceId,
+            relPath,
+            ...(title !== undefined ? { title } : {}),
+            ...(note !== undefined ? { note } : {}),
+            totalBytes,
+            asSubmission,
+            tempDir: uploadRoot,
+            signal: effectiveSignal,
+          })
+        }
+        if (disposed || effectiveSignal.aborted) {
+          if (streamingUploader !== undefined) await streamingUploader.abort()
+          throw new Error(disposed ? 'knowledge service disposed' : 'upload aborted')
+        }
+        if (streamingUploader === undefined) {
+          tempPath = join(uploadRoot, uploadId + '.bin')
+          writeFileSync(tempPath, Buffer.alloc(0), { flag: 'wx', mode: 0o600 })
+        }
+        uploads.set(uploadId, {
+          id: uploadId,
+          spaceId,
+          relPath,
+          title,
+          note,
+          totalBytes,
+          receivedBytes: 0,
+          tempPath,
+          ...(streamingUploader !== undefined ? { streamingUploader } : {}),
+          abortController,
+          lastActivityAt: Date.now(),
+          phase: 'receiving',
+          writeChain: Promise.resolve(),
+        })
+        return { uploadId }
+      } catch (err) {
+        activeUploadAborts.delete(uploadId)
+        if (streamingUploader !== undefined) await streamingUploader.abort()
+        safeRemoveTempFile(tempPath)
+        throw err
+      } finally {
+        pendingBegins -= 1
+      }
     },
 
     async appendUploadChunk(uploadId: string, chunkBase64: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
-      void signal
       pruneExpiredUploads()
       const session = uploads.get(uploadId)
       if (session === undefined || session.phase !== 'receiving') throw new Error('upload session not found')
       const cleaned = chunkBase64.replace(/\s+/g, '')
-      const isSessionClosed = (): boolean => session.phase === 'closed'
+      const isSessionClosed = (): boolean => session.phase === 'closed' || session.abortController.signal.aborted
+      const cleanupSession = async () => {
+        session.phase = 'closed'
+        session.abortController.abort()
+        uploads.delete(uploadId)
+        activeUploadAborts.delete(uploadId)
+        if (session.streamingUploader !== undefined) await session.streamingUploader.abort()
+        safeRemoveTempFile(session.tempPath)
+      }
       const run = session.writeChain.then(async () => {
         if (isSessionClosed()) throw new Error('upload session not found')
         if (!BASE64_RE.test(cleaned)) {
-          session.phase = 'closed'
-          uploads.delete(uploadId)
-          rmSync(session.tempPath, { force: true })
+          await cleanupSession()
           throw new Error('invalid base64 chunk')
         }
         const buf = Buffer.from(cleaned, 'base64')
         if (buf.length > MAX_CHUNK_BYTES) {
-          session.phase = 'closed'
-          uploads.delete(uploadId)
-          rmSync(session.tempPath, { force: true })
+          await cleanupSession()
           throw new Error(`chunk exceeds limit of ${MAX_CHUNK_BYTES} bytes`)
         }
-        if (session.receivedBytes + buf.length > options.maxFileBytes) {
-          session.phase = 'closed'
-          uploads.delete(uploadId)
-          rmSync(session.tempPath, { force: true })
-          throw new Error(`file exceeds limit of ${options.maxFileBytes} bytes`)
+        const limitBytes = effectiveMaxFileBytes()
+        if (session.receivedBytes + buf.length > limitBytes) {
+          await cleanupSession()
+          throw new Error(`file exceeds limit of ${limitBytes} bytes`)
         }
-        await appendFile(session.tempPath, buf)
+        if (session.totalBytes > 0 && session.receivedBytes + buf.length > session.totalBytes) {
+          await cleanupSession()
+          throw new Error(`upload exceeds declared size of ${session.totalBytes} bytes`)
+        }
+        const effectiveSignal = mergeUploadSignal(session.abortController, signal)
+        if (session.streamingUploader !== undefined) {
+          try {
+            await session.streamingUploader.appendChunk(buf, effectiveSignal)
+          } catch (err) {
+            await cleanupSession()
+            throw err
+          }
+        } else {
+          try {
+            await appendFile(session.tempPath, buf)
+          } catch (err) {
+            await cleanupSession()
+            throw err
+          }
+        }
         if (isSessionClosed()) {
-          rmSync(session.tempPath, { force: true })
+          if (session.streamingUploader !== undefined) await session.streamingUploader.abort()
+          safeRemoveTempFile(session.tempPath)
           throw new Error('upload session closed')
         }
         session.receivedBytes += buf.length
@@ -364,12 +473,15 @@ export function createKnowledgeRemoteService(
 
     async abortUpload(uploadId: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
       void signal
+      activeUploadAborts.get(uploadId)?.abort()
       const session = uploads.get(uploadId)
       if (session !== undefined) {
         session.phase = 'closed'
         uploads.delete(uploadId)
+        activeUploadAborts.delete(uploadId)
         await session.writeChain
-        rmSync(session.tempPath, { force: true })
+        if (session.streamingUploader !== undefined) await session.streamingUploader.abort()
+        safeRemoveTempFile(session.tempPath)
       }
       return { ok: true }
     },
@@ -380,28 +492,44 @@ export function createKnowledgeRemoteService(
       if (session === undefined || session.phase !== 'receiving') throw new Error('upload session not found')
       session.phase = 'finishing'
       uploads.delete(uploadId)
-      await session.writeChain
-      try {
-        if (session.totalBytes > 0 && session.receivedBytes !== session.totalBytes) {
-          throw new Error(`upload incomplete: expected ${session.totalBytes} bytes, received ${session.receivedBytes}`)
+      const effectiveSignal = mergeUploadSignal(session.abortController, signal)
+      const runFinish = (async (): Promise<{ ok: boolean; id: string }> => {
+        await session.writeChain
+        try {
+          if (disposed || effectiveSignal.aborted) {
+            throw new Error('upload aborted')
+          }
+          if (session.totalBytes > 0 && session.receivedBytes !== session.totalBytes) {
+            throw new Error(`upload incomplete: expected ${session.totalBytes} bytes, received ${session.receivedBytes}`)
+          }
+          if (session.streamingUploader !== undefined) {
+            return await session.streamingUploader.finish(effectiveSignal)
+          }
+          const space = sync.getSnapshot().spaces.find(s => s.id === session.spaceId)
+          if (space === undefined) throw new Error('target knowledge space is unavailable')
+          const knownFilePaths = await resolveKnownFilePathsForUpload(space, session.relPath, effectiveSignal)
+          const asSubmission = !canMaintainKnowledgePath(space, session.relPath, knownFilePaths)
+          return await sync.uploadFileStream({
+            spaceId: session.spaceId,
+            relPath: session.relPath,
+            ...(session.title !== undefined ? { title: session.title } : {}),
+            ...(session.note !== undefined ? { note: session.note } : {}),
+            filePath: session.tempPath,
+            asSubmission,
+            signal: effectiveSignal,
+          })
+        } catch (err) {
+          if (session.streamingUploader !== undefined) await session.streamingUploader.abort()
+          throw err
+        } finally {
+          session.phase = 'closed'
+          activeUploadAborts.delete(uploadId)
+          safeRemoveTempFile(session.tempPath)
         }
-        const space = sync.getSnapshot().spaces.find(s => s.id === session.spaceId)
-        if (space === undefined) throw new Error('target knowledge space is unavailable')
-        const knownFilePaths = await resolveKnownFilePathsForUpload(space, session.relPath, signal)
-        const asSubmission = !canMaintainKnowledgePath(space, session.relPath, knownFilePaths)
-        return await sync.uploadFileStream({
-          spaceId: session.spaceId,
-          relPath: session.relPath,
-          ...(session.title !== undefined ? { title: session.title } : {}),
-          ...(session.note !== undefined ? { note: session.note } : {}),
-          filePath: session.tempPath,
-          asSubmission,
-          signal,
-        })
-      } finally {
-        session.phase = 'closed'
-        rmSync(session.tempPath, { force: true })
-      }
+      })()
+      finishingUploads.add(runFinish)
+      void runFinish.finally(() => { finishingUploads.delete(runFinish) }).catch(() => undefined)
+      return await runFinish
     },
 
     async deleteDocument(
@@ -494,30 +622,41 @@ export function createKnowledgeRemoteService(
     },
 
     dispose(): void {
+      disposed = true
+      for (const controller of activeUploadAborts.values()) controller.abort()
+      activeUploadAborts.clear()
       const active = [...uploads.values()]
       uploads.clear()
       for (const session of active) {
         session.phase = 'closed'
-        void session.writeChain.finally(() => {
-          rmSync(session.tempPath, { force: true })
+        void session.writeChain.finally(async () => {
+          if (session.streamingUploader !== undefined) await session.streamingUploader.abort()
+          safeRemoveTempFile(session.tempPath)
         })
       }
-      if (active.length === 0) cleanupUploadDir()
+      if (active.length === 0 && finishingUploads.size === 0) cleanupUploadDir()
     },
 
     async close(): Promise<void> {
+      disposed = true
+      for (const controller of activeUploadAborts.values()) controller.abort()
+      activeUploadAborts.clear()
       const active = [...uploads.values()]
       uploads.clear()
       for (const session of active) {
         session.phase = 'closed'
       }
-      await Promise.allSettled(active.map(async (session) => {
-        try {
-          await session.writeChain
-        } finally {
-          rmSync(session.tempPath, { force: true })
-        }
-      }))
+      await Promise.allSettled([
+        ...active.map(async (session) => {
+          try {
+            await session.writeChain
+          } finally {
+            if (session.streamingUploader !== undefined) await session.streamingUploader.abort()
+            safeRemoveTempFile(session.tempPath)
+          }
+        }),
+        ...finishingUploads,
+      ])
       cleanupUploadDir()
     },
   }

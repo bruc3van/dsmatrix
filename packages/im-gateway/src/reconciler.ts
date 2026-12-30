@@ -132,6 +132,23 @@ export class AccountReconciler {
     return this.running.size
   }
 
+  accountState(accountId: string): { status: 'connecting' | 'connected' | 'disconnected' | 'error'; lastError: string | null; healthy: boolean } | undefined {
+    const entry = this.running.get(accountId)
+    if (entry === undefined || entry.stopped) return undefined
+    return {
+      status: entry.status,
+      lastError: entry.lastError,
+      healthy: this.hasHealthyConnection(accountId),
+    }
+  }
+
+  async syncAccountStatusNow(accountId: string): Promise<void> {
+    const entry = this.running.get(accountId)
+    if (entry === undefined || entry.stopped) return
+    this.queueStatus(accountId, { status: entry.status, lastError: entry.lastError })
+    await this.flushStatuses()
+  }
+
   hasHealthyConnection(accountId: string): boolean {
     const entry = this.running.get(accountId)
     return entry !== undefined
@@ -201,12 +218,14 @@ export class AccountReconciler {
         signal: AbortSignal.timeout(8_000),
       })
       if (!res.ok) {
+        console.warn('[im-gateway] status flush failed:', res.status)
         for (const r of reports) {
           if (!this.pendingStatus.has(r.accountId)) this.pendingStatus.set(r.accountId, r)
         }
       }
-    } catch (_flushErr) {
+    } catch (flushErr) {
       // Restore failed status batch for next periodic flush.
+      console.warn('[im-gateway] status flush error:', flushErr instanceof Error ? flushErr.message : String(flushErr))
       for (const r of reports) {
         if (!this.pendingStatus.has(r.accountId)) this.pendingStatus.set(r.accountId, r)
       }
@@ -229,6 +248,9 @@ export class AccountReconciler {
 
   private async postInbound(event: CanonicalInboundEvent, entry: RunningEntry): Promise<void> {
     let lastError: Error | undefined
+    const hasInlineMedia = Array.isArray(event.attachments)
+      && event.attachments.some((a) => typeof a.dataBase64 === 'string' && a.dataBase64 !== '')
+    const timeoutMs = hasInlineMedia ? 30_000 : 15_000
     const body = JSON.stringify({ ...event, instanceId: this.opts.instanceId })
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
@@ -239,7 +261,7 @@ export class AccountReconciler {
             'content-type': 'application/json',
           },
           body,
-          signal: AbortSignal.timeout(15_000),
+          signal: AbortSignal.timeout(timeoutMs),
         })
         if (res.ok) return
         if (res.status === 409) {

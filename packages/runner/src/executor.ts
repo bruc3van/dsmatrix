@@ -47,6 +47,7 @@ import {
 } from '@dsmatrix/runtime-reconciler'
 import { buildEffectiveDlpRules, compileDlpEngine } from '@dsmatrix/security-policy/dlp'
 import { startControlBridge } from './control-bridge.ts'
+import { appendInputAttachmentsToPrompt, downloadRunnerRunInputAttachment, materializeRunInputAttachments } from './input-attachments.ts'
 import { createLeaseMonitor, isTerminalLeaseError, RunnerHttpError, submitCompletionWithRetry, type LeaseMonitorHandle } from './lease-guard.ts'
 import { rebaseDesiredStateServerOrigin } from './server-origin-rebase.ts'
 import { ensureSkillBundlesCached } from './skill-cache.ts'
@@ -410,6 +411,7 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
   const prepAbort = new AbortController()
   let activeChildPid: number | undefined
   let terminating = false
+  let timeoutTimer: ReturnType<typeof setTimeout> | undefined
   let killTimer: ReturnType<typeof setTimeout> | undefined
 
   const triggerTerminate = (reason: 'timeout' | 'cancel' | 'lease_lost', detail?: string): void => {
@@ -619,6 +621,27 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
 
     writeSignedPluginPolicyFile(pluginPolicyPath, effectiveState, pluginPolicyKeyHex)
 
+    const runnerMaterialized = run.inputAttachments !== undefined && run.inputAttachments.length > 0
+      ? await materializeRunInputAttachments({
+          runId: run.runId,
+          workDir,
+          attachments: run.inputAttachments,
+          download: (attId, sha, sig) => downloadRunnerRunInputAttachment({
+            serverUrl: baseUrl,
+            runnerId: options.runnerId,
+            privateKeyPem: options.privateKeyPem,
+            runId: run.runId,
+            leaseToken: run.leaseToken,
+            attachmentId: attId,
+            expectedSha256: sha,
+            fetchImpl: doFetch,
+            signal: sig,
+          }),
+          signal: prepSignal,
+        })
+      : []
+    const effectiveRunnerPrompt = appendInputAttachmentsToPrompt(run.prompt, runnerMaterialized)
+
     // Verify the lease is still valid right before spawning the child process.
     const leaseWindowKnown = options.leasedAtMono !== undefined
       && typeof run.leaseTtlMs === 'number'
@@ -713,7 +736,7 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
     })
     activeChildPid = child.pid
 
-    const timeoutTimer = setTimeout(() => {
+    timeoutTimer = setTimeout(() => {
       triggerTerminate('timeout')
     }, Math.max(1, run.timeoutSeconds) * 1000)
     timeoutTimer.unref?.()
@@ -783,7 +806,7 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
 
     if (child.stdin !== null) {
       child.stdin.on('error', () => undefined)
-      child.stdin.write(run.prompt, 'utf8')
+      child.stdin.write(effectiveRunnerPrompt, 'utf8')
       child.stdin.end()
     }
 
@@ -812,9 +835,13 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
     }
 
     clearTimeout(timeoutTimer)
+    timeoutTimer = undefined
     executionFinished = true
     activeChildPid = undefined
-    if (killTimer !== undefined) clearTimeout(killTimer)
+    if (killTimer !== undefined) {
+      clearTimeout(killTimer)
+      killTimer = undefined
+    }
     if (options.signal !== undefined) options.signal.removeEventListener('abort', onParentAbort)
 
     const bridgeReplyText = bridge.getFinalAssistantReplyText()
@@ -913,6 +940,18 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
     const message = prepErr instanceof Error ? prepErr.message : String(prepErr)
     return await failEarly('runner_prepare_failed', message)
   } finally {
+    if (timeoutTimer !== undefined) {
+      clearTimeout(timeoutTimer)
+      timeoutTimer = undefined
+    }
+    if (killTimer !== undefined) {
+      clearTimeout(killTimer)
+      killTimer = undefined
+    }
+    if (activeChildPid !== undefined) {
+      killProcessTree(activeChildPid, 'SIGKILL')
+      activeChildPid = undefined
+    }
     leaseMonitor?.stop()
     if (options.signal !== undefined) options.signal.removeEventListener('abort', onParentAbort)
     if (bridge !== undefined) await bridge.close().catch(() => undefined)

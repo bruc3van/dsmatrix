@@ -166,14 +166,11 @@ export interface TenantRecord {
   password_login_enabled: number
   admin_password_login_enabled: number
   kb_revision: number
-  kb_storage_quota_bytes: number | null
-  kb_max_file_bytes: number | null
-  kb_space_manager_cross_dept: number
-  kb_max_spaces_per_creator: number
-  three_admin_mode: number
+  kb_storage_quota_bytes: number | null; kb_max_file_bytes: number | null; kb_auto_sync_max_file_bytes: number | null
+  kb_space_manager_cross_dept: number; kb_max_spaces_per_creator: number; three_admin_mode: number
 }
 
-const TENANT_COLUMNS = 'id, name, config_revision, allow_personal, brand_name, workbench_title, brand_logo_svg, plugin_registry, plugin_fallback_registries, client_update_mode, client_update_auto_check, client_update_force, client_update_min_version, client_download_portal_enabled, client_download_portal_show_join, client_download_max_concurrent, client_download_rate_limit_mbps, client_download_total_rate_limit_mbps, max_devices_per_user, device_limit_policy, idle_timeout_enabled, idle_timeout_minutes, password_login_enabled, admin_password_login_enabled, kb_revision, kb_storage_quota_bytes, kb_max_file_bytes, kb_space_manager_cross_dept, kb_max_spaces_per_creator, three_admin_mode'
+const TENANT_COLUMNS = 'id, name, config_revision, allow_personal, brand_name, workbench_title, brand_logo_svg, plugin_registry, plugin_fallback_registries, client_update_mode, client_update_auto_check, client_update_force, client_update_min_version, client_download_portal_enabled, client_download_portal_show_join, client_download_max_concurrent, client_download_rate_limit_mbps, client_download_total_rate_limit_mbps, max_devices_per_user, device_limit_policy, idle_timeout_enabled, idle_timeout_minutes, password_login_enabled, admin_password_login_enabled, kb_revision, kb_storage_quota_bytes, kb_max_file_bytes, kb_auto_sync_max_file_bytes, kb_space_manager_cross_dept, kb_max_spaces_per_creator, three_admin_mode'
 
 export function passwordLoginModeOf(row: Pick<TenantRecord, 'password_login_enabled' | 'admin_password_login_enabled'>): PasswordLoginMode {
   if (Number(row.password_login_enabled ?? 0) !== 0) return 'all'
@@ -208,8 +205,9 @@ function normalizeTenant(row: TenantRecord): TenantRecord {
     password_login_enabled: Number(row.password_login_enabled ?? 0),
     admin_password_login_enabled: Number(row.admin_password_login_enabled ?? 0),
     kb_revision: Number(row.kb_revision ?? 1),
-    kb_storage_quota_bytes: row.kb_storage_quota_bytes === null || row.kb_storage_quota_bytes === undefined ? null : Number(row.kb_storage_quota_bytes),
-    kb_max_file_bytes: row.kb_max_file_bytes === null || row.kb_max_file_bytes === undefined ? null : Number(row.kb_max_file_bytes),
+    kb_storage_quota_bytes: row.kb_storage_quota_bytes == null ? null : Number(row.kb_storage_quota_bytes),
+    kb_max_file_bytes: row.kb_max_file_bytes == null ? null : Number(row.kb_max_file_bytes),
+    kb_auto_sync_max_file_bytes: row.kb_auto_sync_max_file_bytes == null ? null : Number(row.kb_auto_sync_max_file_bytes),
     kb_space_manager_cross_dept: Number(row.kb_space_manager_cross_dept ?? 0),
     kb_max_spaces_per_creator: Math.max(0, Math.min(200, Number(row.kb_max_spaces_per_creator ?? 10))),
     three_admin_mode: Number(row.three_admin_mode ?? 0),

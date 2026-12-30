@@ -10,6 +10,7 @@ import { filterTabbableElements } from './ConfirmModal.tsx'
 import {
   buildWorkbenchKbTree,
   canMaintainWorkbenchPath,
+  canManageWorkbenchFolderEntry,
   normalizeKbPrefix,
   type WorkbenchKbTreeNode,
 } from './KnowledgeTab.tsx'
@@ -144,7 +145,10 @@ export function evaluateMoveDestination(params: {
   }
 
   const knownFilePaths = new Set(params.targetDocs.map(doc => normalizeKbPrefix(doc.relPath)))
-  if (!canMaintainWorkbenchPath(params.targetSpace, destinationPath, knownFilePaths)) {
+  const destWritable = params.target.kind === 'folder'
+    ? canManageWorkbenchFolderEntry(params.targetSpace, destinationPath, knownFilePaths)
+    : canMaintainWorkbenchPath(params.targetSpace, destinationPath, knownFilePaths)
+  if (!destWritable) {
     return { destinationPath, crossSpace, canSubmit: false, reason: 'not_writable' }
   }
 
@@ -516,7 +520,10 @@ export function KnowledgeMoveModal({
       }
     }
     const probe = folderPath === '' ? target.name : `${folderPath}/${target.name}`
-    if (!canMaintainWorkbenchPath(targetSpace, probe, targetKnownFilePaths)) {
+    const destWritable = target.kind === 'folder'
+      ? canManageWorkbenchFolderEntry(targetSpace, probe, targetKnownFilePaths)
+      : canMaintainWorkbenchPath(targetSpace, probe, targetKnownFilePaths)
+    if (!destWritable) {
       return 'readonly'
     }
     return null

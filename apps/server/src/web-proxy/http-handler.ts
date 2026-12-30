@@ -1,0 +1,403 @@
+import http, { type IncomingMessage, type ServerResponse } from 'node:http'
+import { WEB_TICKET_HEADER } from '@dsmatrix/protocol'
+import { cookies, redirect, sendJson } from '../http.ts'
+import { workspaceForbiddenPage, workspaceWakePage } from '../pages.ts'
+import { tenantBranding } from '../store.ts'
+import { resolveWorkspaceTierSpec } from '../web-workspace-store.ts'
+import {
+  acceptsHtml,
+  AUTH_REQUIRED_HEADER,
+  HOP_BY_HOP_HEADERS,
+  HTTP_UPSTREAM_TIMEOUT_MS,
+  requestLang,
+  rewriteSetCookieForWorkspace,
+  stripWorkspaceRequestCookies,
+  WEB_COOKIE,
+  WORKSPACE_STATUS_HEADER,
+  type WebProxyDeps,
+} from './tickets.ts'
+import type { WebProxyWorkspaceOps } from './workspace-ops.ts'
+
+export function createAppHttpHandler(deps: WebProxyDeps, ops: WebProxyWorkspaceOps) {
+  const { config, store, auth, workspaceStore, orchestrator } = deps
+  const {
+    getPublicUrl,
+    appBusinessActivity,
+    parseAppRoute,
+    isCrossOriginRequest,
+    isInvalidHost,
+    ensureWorkspaceRunning,
+    buildTicketFor,
+    sendProxyError,
+  } = ops
+
+  async function handleAppHttpRequest(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
+    const parsed = parseAppRoute(url.pathname)
+    if (parsed === null) {
+      sendJson(res, 400, { error: 'bad_request' })
+      return true
+    }
+
+    const pubUrl = getPublicUrl()
+    const isHttps = pubUrl.protocol === 'https:'
+    const externalHost = pubUrl.host.toLowerCase()
+
+    if (isInvalidHost(req, pubUrl)) {
+      sendJson(res, 400, { error: 'invalid_host' })
+      return true
+    }
+
+    const method = (req.method ?? 'GET').toUpperCase()
+    if (method !== 'GET' && method !== 'HEAD' && isCrossOriginRequest(req, pubUrl)) {
+      sendJson(res, 403, { error: 'cross_site_request' })
+      return true
+    }
+
+    // Rule 2: `/app/:workspaceId` without trailing slash → 308 Permanent Redirect to `/app/:workspaceId/`
+    if (parsed.kind === 'no-slash') {
+      const target = `/app/${encodeURIComponent(parsed.workspaceId)}/${url.search}`
+      res.writeHead(308, { location: target, 'cache-control': 'no-store' })
+      res.end()
+      return true
+    }
+
+    const webCookie = cookies(req)[WEB_COOKIE]
+    const sessionCheck = await auth.authenticateWeb(webCookie, { touch: true })
+    if (sessionCheck.status !== 'ok') {
+      if (acceptsHtml(req)) {
+        const returnTo = url.pathname + url.search
+        redirect(res, `/v1/auth/web-login?returnTo=${encodeURIComponent(returnTo)}`)
+      } else {
+        res.setHeader(AUTH_REQUIRED_HEADER, '1')
+        sendJson(res, 401, { error: sessionCheck.code })
+      }
+      return true
+    }
+
+    const { person, sessionId } = sessionCheck
+    const wsPolicy = deps.resolveWorkspacePolicy !== undefined
+      ? await deps.resolveWorkspacePolicy(person)
+      : undefined
+    if (wsPolicy !== undefined && !wsPolicy.cloudExecutionEnabled) {
+      if (acceptsHtml(req)) {
+        const lang = requestLang(req, url)
+        const tenant = await store.tenant()
+        const branding = tenantBranding(tenant)
+        const html = workspaceForbiddenPage({
+          organization: tenant.name,
+          ...(branding !== undefined ? { branding } : {}),
+          lang,
+          host: pubUrl.host,
+        })
+        const body = Buffer.from(html, 'utf8')
+        res.writeHead(403, {
+          'content-type': 'text/html; charset=utf-8',
+          'content-length': String(body.byteLength),
+          'content-security-policy': "default-src 'none'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'",
+          'cache-control': 'no-store',
+        })
+        res.end(body)
+      } else {
+        sendJson(res, 403, { error: 'cloud_execution_disabled' })
+      }
+      return true
+    }
+    const defaultKind = wsPolicy?.defaultKind ?? 'web'
+    const defaultTierSpec = resolveWorkspaceTierSpec(config, defaultKind)
+
+    if (parsed.kind === 'root') {
+      const ws = await workspaceStore.getOrCreateWorkspace(person.id, {
+        memoryLimitBytes: defaultTierSpec.memoryLimitBytes,
+        diskQuotaBytes: defaultTierSpec.diskQuotaBytes,
+        workspaceKind: defaultKind,
+      })
+      redirect(res, `/app/${encodeURIComponent(ws.id)}/`)
+      return true
+    }
+
+    const workspace = await workspaceStore.getWorkspace(parsed.workspaceId)
+    if (workspace === undefined) {
+      sendProxyError(req, res, url, pubUrl, 404, 'workspace_not_found', {
+        zhTitle: '未找到云端工作区',
+        enTitle: 'Cloud workspace not found',
+        zhMessage: '该云端工作区不存在或已被删除，请重新打开云端工作区入口或联系管理员。',
+        enMessage: 'This cloud workspace does not exist or has been removed. Reopen the cloud workspace portal or contact your administrator.',
+        actions: [{ zhLabel: '返回我的云端工作区', enLabel: 'Open my cloud workspace', href: '/app/', primary: true }],
+      })
+      return true
+    }
+    if (workspace.user_id !== person.id) {
+      sendProxyError(req, res, url, pubUrl, 403, 'workspace_forbidden', {
+        zhTitle: '无权访问该云端工作区',
+        enTitle: 'Access to cloud workspace denied',
+        zhMessage: '该云端工作区属于其他成员。请返回个人云端工作区入口。',
+        enMessage: 'This cloud workspace belongs to another member. Return to your own cloud workspace portal.',
+        actions: [{ zhLabel: '返回我的云端工作区', enLabel: 'Open my cloud workspace', href: '/app/', primary: true }],
+      })
+      return true
+    }
+
+    if (workspace.pending_workspace_kind !== null && workspace.pending_workspace_kind !== undefined) {
+      if (acceptsHtml(req)) {
+        const lang = requestLang(req, url)
+        const tenant = await store.tenant()
+        const branding = tenantBranding(tenant)
+        const html = workspaceWakePage({
+          workspaceId: workspace.id,
+          organization: tenant.name,
+          ...(branding !== undefined ? { branding } : {}),
+          lang,
+          host: pubUrl.host,
+          escalatingTo: workspace.pending_workspace_kind,
+        })
+        const body = Buffer.from(html, 'utf8')
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'content-length': String(body.byteLength),
+          'content-security-policy': "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'",
+          'cache-control': 'no-store',
+        })
+        res.end(body)
+        return true
+      }
+      const containerStillDraining = workspace.status === 'running'
+        && workspace.internal_endpoint !== null
+        && workspace.internal_endpoint !== ''
+      if (!containerStillDraining) {
+        res.setHeader('retry-after', '2')
+        res.setHeader(WORKSPACE_STATUS_HEADER, 'escalating')
+        sendJson(res, 503, { error: 'workspace_escalating', pendingWorkspaceKind: workspace.pending_workspace_kind })
+        return true
+      }
+    }
+
+    if (workspace.status !== 'running' || workspace.internal_endpoint === null || workspace.internal_endpoint === '') {
+      if (orchestrator === undefined) {
+        sendProxyError(req, res, url, pubUrl, 503, 'orchestrator_not_configured', {
+          zhTitle: '云端工作区服务暂不可用',
+          enTitle: 'Cloud workspace service unavailable',
+          zhMessage: '服务端尚未启用云端工作区编排服务，请联系管理员检查配置。',
+          enMessage: 'Cloud workspace orchestration is not configured on this server. Contact your administrator.',
+          actions: [
+            { zhLabel: '重试', enLabel: 'Retry', href: url.pathname + url.search, primary: true },
+            { zhLabel: '前往客户端下载', enLabel: 'Download desktop client', href: '/download' },
+          ],
+        })
+        return true
+      }
+      // Trigger asynchronous wake-up without blocking HTML wake page.
+      void ensureWorkspaceRunning(workspace).catch((err: unknown) => {
+        console.warn('[web-proxy] workspace wake failed:', workspace.id, err)
+      })
+      if (acceptsHtml(req)) {
+        const lang = requestLang(req, url)
+        const tenant = await store.tenant()
+        const branding = tenantBranding(tenant)
+        const html = workspaceWakePage({
+          workspaceId: workspace.id,
+          organization: tenant.name,
+          ...(branding !== undefined ? { branding } : {}),
+          lang,
+          host: pubUrl.host,
+        })
+        const body = Buffer.from(html, 'utf8')
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'content-length': String(body.byteLength),
+          'content-security-policy': "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'",
+          'cache-control': 'no-store',
+        })
+        res.end(body)
+      } else {
+        res.setHeader('retry-after', '2')
+        res.setHeader(WORKSPACE_STATUS_HEADER, 'starting')
+        sendJson(res, 503, { error: 'workspace_starting', status: workspace.status })
+      }
+      return true
+    }
+
+    let endpointUrl: URL
+    let upstreamTarget: URL
+    try {
+      endpointUrl = new URL(workspace.internal_endpoint)
+      upstreamTarget = new URL(parsed.strippedPath + url.search, endpointUrl)
+    } catch {
+      sendProxyError(req, res, url, pubUrl, 502, 'invalid_workspace_endpoint', {
+        zhTitle: '云端工作区连接异常',
+        enTitle: 'Cloud workspace connection error',
+        zhMessage: '云端工作区地址配置异常，请稍后重试或联系管理员。',
+        enMessage: 'The cloud workspace endpoint is invalid. Try again later or contact your administrator.',
+        actions: [
+          { zhLabel: '重试', enLabel: 'Retry', href: url.pathname + url.search, primary: true },
+          { zhLabel: '前往客户端下载', enLabel: 'Download desktop client', href: '/download' },
+        ],
+      })
+      return true
+    }
+    if (upstreamTarget.origin !== endpointUrl.origin) {
+      sendProxyError(req, res, url, pubUrl, 400, 'invalid_workspace_path', {
+        zhTitle: '请求路径无效',
+        enTitle: 'Invalid request path',
+        zhMessage: '当前访问路径无效，请返回云端工作区首页重试。',
+        enMessage: 'The requested path is invalid. Return to your cloud workspace home page and try again.',
+        actions: [{ zhLabel: '返回云端工作区首页', enLabel: 'Return to workspace home', href: '/app/', primary: true }],
+      })
+      return true
+    }
+
+    appBusinessActivity.set(workspace.id, Date.now())
+    void workspaceStore.touchWorkspaceActivity(workspace.id).catch(() => undefined)
+
+    // Rule 1, 3, 6: strip `/app/:workspaceId`, forward Host, strip spoofed ticket & server auth cookies, inject signed ticket, rewrite Set-Cookie.
+    const forwardHeaders: Record<string, string | string[]> = {}
+    for (const [key, value] of Object.entries(req.headers)) {
+      if (value === undefined) continue
+      const lower = key.toLowerCase()
+      if (HOP_BY_HOP_HEADERS.has(lower)) continue
+      if (lower === WEB_TICKET_HEADER) continue
+      if (lower === 'x-forwarded-proto' || lower === 'x-forwarded-prefix' || lower === 'x-forwarded-for') continue
+      if (lower === 'cookie') {
+        const cleaned = stripWorkspaceRequestCookies(value)
+        if (cleaned !== undefined) forwardHeaders['cookie'] = cleaned
+        continue
+      }
+      forwardHeaders[lower] = value
+    }
+    forwardHeaders['host'] = externalHost
+    forwardHeaders[WEB_TICKET_HEADER] = buildTicketFor(workspace.id, person, sessionId)
+    forwardHeaders['x-forwarded-proto'] = isHttps ? 'https' : 'http'
+    forwardHeaders['x-forwarded-prefix'] = `/app/${encodeURIComponent(workspace.id)}`
+
+    await new Promise<void>((resolveProxy) => {
+      let settled = false
+      let handledUpstream401 = false
+      const done = (): void => {
+        if (!settled) {
+          settled = true
+          resolveProxy()
+        }
+      }
+      const upstreamReq = http.request({
+        protocol: upstreamTarget.protocol,
+        hostname: upstreamTarget.hostname,
+        port: upstreamTarget.port,
+        method: req.method,
+        path: upstreamTarget.pathname + upstreamTarget.search,
+        headers: forwardHeaders,
+        timeout: HTTP_UPSTREAM_TIMEOUT_MS,
+      }, (upstreamRes) => {
+        const upstreamStatus = upstreamRes.statusCode ?? 502
+        if (upstreamStatus === 401 && acceptsHtml(req)) {
+          handledUpstream401 = true
+          req.unpipe(upstreamReq)
+          upstreamReq.destroy()
+          upstreamRes.once('error', () => undefined)
+          upstreamRes.destroy()
+          void auth.authenticateWeb(webCookie, { touch: false }).then((recheck) => {
+            if (res.headersSent || res.destroyed) {
+              done()
+              return
+            }
+            if (recheck.status !== 'ok') {
+              const returnTo = url.pathname + url.search
+              redirect(res, `/v1/auth/web-login?returnTo=${encodeURIComponent(returnTo)}`)
+            } else {
+              sendProxyError(req, res, url, pubUrl, 401, 'workspace_unauthorized', {
+                zhTitle: '云端工作区身份校验未通过',
+                enTitle: 'Cloud workspace authentication failed',
+                zhMessage: '当前云端工作区会话凭证未通过校验，请刷新页面或重新登录后重试；如持续出现请联系管理员。',
+                enMessage: 'Your cloud workspace session credentials could not be verified. Refresh or sign in again, or contact your administrator if this persists.',
+                actions: [
+                  { zhLabel: '重新登录', enLabel: 'Sign in again', href: `/v1/auth/web-login?returnTo=${encodeURIComponent(url.pathname + url.search)}`, primary: true },
+                ],
+              })
+            }
+            done()
+          }, () => {
+            if (!res.headersSent && !res.destroyed) {
+              sendProxyError(req, res, url, pubUrl, 401, 'workspace_unauthorized', {
+                zhTitle: '云端工作区身份校验未通过',
+                enTitle: 'Cloud workspace authentication failed',
+                zhMessage: '当前云端工作区会话凭证未通过校验，请刷新页面或重新登录后重试；如持续出现请联系管理员。',
+                enMessage: 'Your cloud workspace session credentials could not be verified. Refresh or sign in again, or contact your administrator if this persists.',
+                actions: [
+                  { zhLabel: '重新登录', enLabel: 'Sign in again', href: `/v1/auth/web-login?returnTo=${encodeURIComponent(url.pathname + url.search)}`, primary: true },
+                ],
+              })
+            }
+            done()
+          })
+          return
+        }
+        const outHeaders: Record<string, string | string[]> = {}
+        for (const [k, v] of Object.entries(upstreamRes.headers)) {
+          if (v === undefined) continue
+          const lower = k.toLowerCase()
+          if (HOP_BY_HOP_HEADERS.has(lower) || lower === AUTH_REQUIRED_HEADER || lower === WORKSPACE_STATUS_HEADER) continue
+          if (lower === 'set-cookie') {
+            const list = Array.isArray(v) ? v : [v]
+            const rewritten = list
+              .map((item) => rewriteSetCookieForWorkspace(item, workspace.id, isHttps))
+              .filter((item): item is string => item !== null)
+            if (rewritten.length > 0) outHeaders['set-cookie'] = rewritten
+          } else {
+            outHeaders[lower] = v
+          }
+        }
+        res.writeHead(upstreamStatus, outHeaders)
+        upstreamRes.pipe(res)
+        upstreamRes.once('end', done)
+        upstreamRes.once('error', () => {
+          if (!res.destroyed) res.destroy()
+          done()
+        })
+      })
+
+      upstreamReq.once('timeout', () => {
+        upstreamReq.destroy(new Error('upstream_timeout'))
+      })
+
+      upstreamReq.on('error', (err: NodeJS.ErrnoException) => {
+        if (handledUpstream401) return
+        if (err.code === 'ECONNREFUSED') {
+          void workspaceStore.updateWorkspace(workspace.id, {
+            status: 'sleeping',
+            internalEndpoint: null,
+            vncInternalEndpoint: null,
+            expectedStatus: 'running',
+            requireNoPendingEscalation: true,
+          }).catch(() => undefined)
+        }
+        if (!res.headersSent) {
+          sendProxyError(req, res, url, pubUrl, 502, 'workspace_unreachable', {
+            zhTitle: '暂时无法连接云端工作区',
+            enTitle: 'Cloud workspace unreachable',
+            zhMessage: '云端工作区正在重启或暂时不可达，请稍候刷新重试；如持续出现请联系管理员。',
+            enMessage: 'Your cloud workspace is restarting or temporarily unreachable. Refresh shortly or contact your administrator if the issue persists.',
+            actions: [
+              { zhLabel: '重试', enLabel: 'Retry', href: url.pathname + url.search, primary: true },
+              { zhLabel: '前往客户端下载', enLabel: 'Download desktop client', href: '/download' },
+            ],
+          })
+        } else if (!res.destroyed) {
+          res.destroy()
+        }
+        done()
+      })
+      req.once('aborted', () => {
+        upstreamReq.destroy()
+        done()
+      })
+      res.once('close', () => {
+        if (!res.writableEnded) {
+          upstreamReq.destroy()
+          done()
+        }
+      })
+      req.pipe(upstreamReq)
+    })
+    return true
+  }
+
+  return { handleAppHttpRequest }
+}
