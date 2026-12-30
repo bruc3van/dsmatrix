@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parseArchitectureCliArgs, parseComposeServices } from './check-architecture-boundaries.mjs'
 import { runFileSizeAndRoutingChecks } from './checks/ci-tooling/file-size-and-routing.mjs'
+import { runOfflineTemplateChecks } from './checks/ci-tooling/offline-templates.mjs'
 import { classifyChangedFiles, CROSS_BOUNDARY_SERVER_FILES, readChangedFiles, SERVER_CONSOLE_ONLY_FILES } from './detect-ci-scope.mjs'
 import { canExtendRuntimeOnHost } from './extend-primary-runtime.mjs'
 import { artifactName, RELEASE_TARGETS } from './release-artifacts.mjs'
@@ -1177,6 +1178,7 @@ networks:
   )
 }
 
+runOfflineTemplateChecks(ROOT_DIR)
 runFileSizeAndRoutingChecks()
 
 console.log('✓ check-ci-tooling passed')

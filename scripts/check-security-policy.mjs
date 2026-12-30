@@ -18,6 +18,7 @@ import {
   isPublicBrowserTargetIp,
   expandCapabilities,
   extractFileOperationsFromToolCall,
+  formatSessionPathAllowanceKey,
   isBinaryAttachmentMime,
   isPathInsideRoot,
   isTextDataUriMime,
@@ -760,5 +761,77 @@ describe('security-policy engine', () => {
     assert.equal(evaluateBrowserPoolEgressHostname('blocked.example.com', 'https:', 443, { denyDomains: ['*.example.com'] }).ruleId, 'network.domain-denied')
     assert.equal(evaluateBrowserPoolEgressHostname('other.org', 'https:', 443, { allowDomains: ['example.com'] }).ruleId, 'network.domain-not-allowlisted')
     assert.equal(evaluateBrowserPoolEgressHostname('example.com', 'http:', 80, { remoteHttpEffect: 'deny' }).ruleId, 'network.plaintext-http')
+  })
+
+  test('session-allowances state file tamper protection and sessionAllowedHosts scoping', () => {
+    const tmpHome = join(tmpdir(), 'dsmatrix-sp-session-home')
+    const tmpClientHome = join(tmpdir(), 'dsmatrix-sp-session-client')
+    const tmpWs = join(tmpdir(), 'dsmatrix-sp-session-ws')
+    const rules = buildBuiltinFileRules({ protectSensitiveRead: false, protectEnvFiles: false })
+    const fileCtx = { workspaceDir: tmpWs, homeDir: tmpHome, clientHome: tmpClientHome }
+    for (const action of ['read', 'write', 'delete']) {
+      const res = evaluateFileAccess(
+        { rawPath: join(tmpClientHome, '.security-session-state.json'), action, toolName: 'read' },
+        rules,
+        fileCtx,
+      )
+      assert.equal(res.effect, 'deny', `session state file ${action} must always be denied`)
+      assert.equal(res.ruleId, 'builtin.dsmatrix.session-allowances')
+      assert.equal(res.allowSessionRemember, false)
+      assert.equal(res.ruleNameZh.includes('会话放行'), true)
+      assert.equal(res.ruleNameEn.includes('Session Allowances'), true)
+    }
+
+    // Read-only session path allowance must never grant write/delete permissions.
+    const awsCreds = join(tmpHome, '.aws', 'credentials')
+    const awsRules = buildBuiltinFileRules({ protectSensitiveRead: true, protectEnvFiles: true })
+    const awsPromptRead = evaluateFileAccess({ rawPath: awsCreds, action: 'read', toolName: 'read' }, awsRules, fileCtx)
+    assert.equal(awsPromptRead.effect, 'prompt')
+    assert.equal(awsPromptRead.allowSessionRemember, true)
+    const awsPromptWrite = evaluateFileAccess({ rawPath: awsCreds, action: 'write', toolName: 'write' }, awsRules, fileCtx)
+    assert.equal(awsPromptWrite.effect, 'prompt')
+    assert.equal(awsPromptWrite.allowSessionRemember, false)
+    const allowedReadOnly = new Set([formatSessionPathAllowanceKey('read', awsPromptRead.normalizedPath)])
+    const allowedReadRes = evaluateFileAccess(
+      { rawPath: awsCreds, action: 'read', toolName: 'read' },
+      awsRules,
+      { ...fileCtx, sessionAllowedPaths: allowedReadOnly },
+    )
+    assert.equal(allowedReadRes.effect, 'allow')
+    assert.equal(allowedReadRes.ruleId, 'builtin.aws.dir.session-allowed')
+    for (const mutatedAction of ['write', 'delete']) {
+      const blocked = evaluateFileAccess(
+        { rawPath: awsCreds, action: mutatedAction, toolName: mutatedAction },
+        awsRules,
+        { ...fileCtx, sessionAllowedPaths: allowedReadOnly },
+      )
+      assert.equal(blocked.effect, 'prompt', `read allowance must not bypass ${mutatedAction} prompt`)
+    }
+    const rawKeyBypass = evaluateFileAccess(
+      { rawPath: awsCreds, action: 'read', toolName: 'read' },
+      awsRules,
+      { ...fileCtx, sessionAllowedPaths: new Set([awsPromptRead.normalizedPath]) },
+    )
+    assert.equal(rawKeyBypass.effect, 'prompt', 'unscoped path key without read: prefix must not match')
+
+    const promptPolicy = { remoteHttpEffect: 'prompt' }
+    const unremembered = evaluateNetworkUrl('http://docs.example.com/a', promptPolicy)
+    assert.equal(unremembered.effect, 'prompt')
+    assert.equal(unremembered.allowSessionRemember, true)
+
+    const allowedHosts = new Set(['docs.example.com'])
+    const remembered = evaluateNetworkUrl('http://docs.example.com/a', promptPolicy, { sessionAllowedHosts: allowedHosts })
+    assert.equal(remembered.effect, 'allow')
+    assert.equal(remembered.ruleId, 'network.plaintext-http.session-allowed')
+
+    // Deny policies and cloud metadata must NEVER be bypassed by sessionAllowedHosts.
+    assert.equal(
+      evaluateNetworkUrl('http://docs.example.com/a', { remoteHttpEffect: 'deny' }, { sessionAllowedHosts: allowedHosts }).effect,
+      'deny',
+    )
+    assert.equal(
+      evaluateNetworkUrl('http://169.254.169.254/latest/meta-data', promptPolicy, { sessionAllowedHosts: new Set(['169.254.169.254']) }).effect,
+      'deny',
+    )
   })
 })

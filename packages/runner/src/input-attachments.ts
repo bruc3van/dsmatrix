@@ -1,11 +1,11 @@
 /**
  * Materialization, SHA-256 verification, and prompt/image projection helpers
- * for run input attachments (e.g., inbound IM images).
+ * for run input attachments (e.g., inbound IM images and documents).
  * @module @dsmatrix/runner/input-attachments
  */
 
-import { createHash, createPrivateKey } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
+import { createHash, createPrivateKey, randomBytes } from 'node:crypto'
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path'
 import {
   API,
@@ -23,6 +23,9 @@ import {
 export const MAX_RUN_INPUT_ATTACHMENT_BYTES = 10 * 1024 * 1024
 const SAFE_RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u
 const SUPPORTED_HOST_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/iu
+const MAX_KEPT_ATTACHMENT_RUN_DIRS = 20
+const MAX_ATTACHMENT_RUN_DIR_AGE_MS = 7 * 24 * 60 * 60 * 1000
 
 export type SupportedHostImageMime = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
 
@@ -41,14 +44,93 @@ export interface HostInputImageRef {
   readonly filePath: string
 }
 
-function sanitizeFileName(raw: string, index: number): string {
+function defaultExtForMime(mimeType?: string): string {
+  const base = (mimeType?.split(';')[0] ?? '').trim().toLowerCase()
+  switch (base) {
+    case 'image/png': return 'png'
+    case 'image/jpeg': return 'jpg'
+    case 'image/webp': return 'webp'
+    case 'image/gif': return 'gif'
+    case 'application/pdf': return 'pdf'
+    case 'application/vnd.openxmlformats-officedocument.wordprocessingml.document': return 'docx'
+    case 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': return 'xlsx'
+    case 'application/vnd.openxmlformats-officedocument.presentationml.presentation': return 'pptx'
+    case 'text/markdown': return 'md'
+    case 'text/csv': return 'csv'
+    case 'text/tab-separated-values': return 'tsv'
+    case 'application/json': return 'json'
+    case 'application/yaml': return 'yaml'
+    case 'application/xml': return 'xml'
+    case 'text/plain': return 'txt'
+    default: return 'bin'
+  }
+}
+
+function sanitizeFileName(raw: string, index: number, mimeType?: string): string {
   const leaf = basename(raw.replaceAll('\\', '/')).trim()
-  const cleaned = leaf
+  const dot = leaf.lastIndexOf('.')
+  const rawStem = dot > 0 ? leaf.slice(0, dot) : leaf
+  const rawExt = dot > 0 && dot < leaf.length - 1 ? leaf.slice(dot + 1).toLowerCase() : ''
+  const safeExt = /^[a-z0-9]{1,10}$/u.test(rawExt) ? rawExt : defaultExtForMime(mimeType)
+  const cleanedStem = rawStem
     .replace(/[^A-Za-z0-9._-]/gu, '_')
     .replace(/\.{2,}/gu, '.')
-    .replace(/^[._]+/u, '')
-    .slice(0, 80)
-  return cleaned !== '' ? cleaned : `im-image-${String(index + 1)}.png`
+    .replace(/^[._-]+/gu, '')
+    .replace(/[._-]+$/gu, '')
+    .slice(0, 64)
+    .replace(/[._-]+$/gu, '')
+  if (cleanedStem !== '' && !WINDOWS_RESERVED_NAME_RE.test(cleanedStem)) {
+    return `${cleanedStem}.${safeExt}`
+  }
+  const prefix = (mimeType ?? '').toLowerCase().startsWith('image/') ? 'im-image' : 'im-attachment'
+  return `${prefix}-${String(index + 1)}.${safeExt}`
+}
+
+function sanitizePromptMime(raw: string): string {
+  let out = ''
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i)
+    if (code >= 0x20 && code !== 0x7f) out += raw[i]
+  }
+  return out.trim().slice(0, 120) || 'application/octet-stream'
+}
+
+function pruneStaleInputAttachmentDirs(attachmentsRoot: string, currentRunId: string): void {
+  let entries
+  try {
+    entries = readdirSync(attachmentsRoot, { withFileTypes: true })
+  } catch (_readDirErr) {
+    // Best-effort pruning must not fail attachment materialization.
+    return
+  }
+  const now = Date.now()
+  const candidates: Array<{ name: string; fullPath: string; mtimeMs: number }> = []
+  for (const entry of entries) {
+    if (entry.name === currentRunId || entry.isSymbolicLink() || !entry.isDirectory()) continue
+    const fullPath = resolve(attachmentsRoot, entry.name)
+    if (!isPathInsideRoot(fullPath, attachmentsRoot)) continue
+    let st
+    try {
+      st = lstatSync(fullPath)
+    } catch (_statErr) {
+      // Skip directories removed concurrently.
+      continue
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) continue
+    candidates.push({ name: entry.name, fullPath, mtimeMs: st.mtimeMs })
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  for (let i = 0; i < candidates.length; i += 1) {
+    const item = candidates[i]
+    if (item === undefined) continue
+    if (i >= MAX_KEPT_ATTACHMENT_RUN_DIRS || now - item.mtimeMs > MAX_ATTACHMENT_RUN_DIR_AGE_MS) {
+      try {
+        rmSync(item.fullPath, { recursive: true, force: true })
+      } catch (_rmErr) {
+        // Ignore busy files while pruning old attachment directories.
+      }
+    }
+  }
 }
 
 function isPathInsideRoot(candidate: string, root: string): boolean {
@@ -108,6 +190,7 @@ export async function materializeRunInputAttachments(params: {
   if (!isPathInsideRoot(realAttachmentsRoot, realWorkRoot)) {
     throw new Error('attachment_dir_outside_workspace')
   }
+  pruneStaleInputAttachmentDirs(realAttachmentsRoot, params.runId)
   const targetDir = resolve(realAttachmentsRoot, params.runId)
   if (!isPathInsideRoot(targetDir, realWorkRoot)) {
     throw new Error('attachment_dir_outside_workspace')
@@ -136,14 +219,26 @@ export async function materializeRunInputAttachments(params: {
     if (actualSha !== expectedSha) {
       throw new Error(`input_attachment_sha256_mismatch:${att.id}`)
     }
-    const safeName = sanitizeFileName(att.fileName, i)
+    const safeName = sanitizeFileName(att.fileName, i, att.mimeType)
     const destName = `${String(i + 1)}-${safeName}`
     const absPath = resolve(realTargetDir, destName)
     if (!isPathInsideRoot(absPath, realTargetDir)) {
       throw new Error('input_attachment_path_escape')
     }
     assertSafeFileOrMissing(absPath, 'input_attachment_symlink_rejected')
-    writeFileSync(absPath, bytes, { mode: 0o600 })
+    const tmpPath = resolve(realTargetDir, `.tmp-${randomBytes(6).toString('hex')}`)
+    try {
+      writeFileSync(tmpPath, bytes, { flag: 'wx', mode: 0o600 })
+      assertSafeFileOrMissing(absPath, 'input_attachment_symlink_rejected')
+      renameSync(tmpPath, absPath)
+    } catch (err) {
+      try {
+        rmSync(tmpPath, { force: true })
+      } catch (_cleanupErr) {
+        // Best-effort cleanup of temp attachment file.
+      }
+      throw err
+    }
     const realFilePath = realpathSync(absPath)
     if (!isPathInsideRoot(realFilePath, realTargetDir)) {
       throw new Error('input_attachment_path_escape')
@@ -169,13 +264,25 @@ export function appendInputAttachmentsToPrompt(
   items: readonly MaterializedInputAttachment[],
 ): string {
   if (items.length === 0) return prompt
-  const lines = [
-    prompt,
-    '',
-    '[用户通过 IM 发送了以下图片附件，已保存到工作区]',
-    ...items.map((item) => `- ${item.relPath} (${item.mimeType}, ${String(item.sizeBytes)} bytes)`),
-    '请优先查看图片内容；如需读取工作区文件请调用 read_image 工具。若当前模型不支持视觉输入，请明确告知用户并附上上述相对路径。',
-  ]
+  const images = items.filter((item) => SUPPORTED_HOST_IMAGE_MIMES.has((item.mimeType.split(';')[0] ?? '').trim().toLowerCase()))
+  const files = items.filter((item) => !SUPPORTED_HOST_IMAGE_MIMES.has((item.mimeType.split(';')[0] ?? '').trim().toLowerCase()))
+  const lines = [prompt]
+  if (images.length > 0) {
+    lines.push(
+      '',
+      '[用户通过 IM 发送了以下图片附件，已保存到工作区]',
+      ...images.map((item) => `- ${item.relPath} (${sanitizePromptMime(item.mimeType)}, ${String(item.sizeBytes)} bytes)`),
+      '请优先查看图片内容；如需读取工作区文件请调用 read_image 工具。若当前模型不支持视觉输入，请明确告知用户并附上上述相对路径。',
+    )
+  }
+  if (files.length > 0) {
+    lines.push(
+      '',
+      '[用户通过 IM 发送了以下文件附件，已保存到工作区]',
+      ...files.map((item) => `- ${item.relPath} (${sanitizePromptMime(item.mimeType)}, ${String(item.sizeBytes)} bytes)`),
+      '请优先使用文件读取或办公文档解析工具查阅上述文件后再回复。',
+    )
+  }
   return lines.join('\n')
 }
 

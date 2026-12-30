@@ -154,6 +154,7 @@ const ACTIONS: Record<string, string> = {
   'runner.token_revoked': t('撤销了执行节点注册令牌'),
   'runner.registered': t('注册了执行节点'),
   'runner.updated': t('更新了执行节点状态'),
+  'runner.department_updated': t('调整了执行节点作用域'),
   'runner.disabled': t('停用了执行节点'),
   'runner.enabled': t('启用了执行节点'),
   'runner.revoked': t('吊销了执行节点'),

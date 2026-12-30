@@ -17,7 +17,7 @@ import { gzipSync } from 'node:zlib'
 import { assertSafeImEndpointUrl } from '../endpoint-guard.ts'
 import { formatApprovalShortCodeHints, formatMarkdownForProvider } from '../markdown.ts'
 import { adapterHttpRequest, buildMultipartFormData, connectAdapterWebSocket, type AdapterWebSocket } from '../transport.ts'
-import { downloadFeishuInboundImages, extractFeishuMessageContent, tryParseFeishuObject as tryParseJsonObject } from './feishu-media.ts'
+import { downloadFeishuInboundMedia, extractFeishuMessageContent, tryParseFeishuObject as tryParseJsonObject } from './feishu-media.ts'
 import { isMediaDownloadAborted } from './inbound-driver-media.ts'
 import {
   assertNever,
@@ -577,10 +577,10 @@ function parseReceiveMessageEvent(
   const message = event['message'] !== null && typeof event['message'] === 'object' ? event['message'] as Record<string, unknown> : {}
   const msgType = typeof message['message_type'] === 'string' ? message['message_type'] : ''
   const rawContent = typeof message['content'] === 'string' ? message['content'] : ''
-  const { text: rawText, imageKeys } = extractFeishuMessageContent(msgType, rawContent)
+  const { text: rawText, imageKeys, files } = extractFeishuMessageContent(msgType, rawContent)
   const cleanedText = rawText.replace(/<at[^>]*>[\s\S]*?<\/at>/giu, ' ').replace(/\s+/gu, ' ').trim()
   const finalText = cleanedText.replace(/@_user_\d+\s*/gu, '').trim()
-  if (finalText === '' && imageKeys.length === 0) return undefined
+  if (finalText === '' && imageKeys.length === 0 && files.length === 0) return undefined
 
   // Fail-closed: only explicit `p2p` maps to private DM; `group` and `topic` stay group-gated.
   const chatType: 'p2p' | 'group' = message['chat_type'] === 'p2p' ? 'p2p' : 'group'
@@ -628,7 +628,7 @@ function parseReceiveMessageEvent(
     text: finalText,
     mentionedBot,
     replyHandle: { kind: 'message_id', value: messageId },
-    ...(imageKeys.length > 0 ? { attachments: imageKeys.map((ref) => ({ kind: 'image' as const, ref })) } : {}),
+    ...((imageKeys.length > 0 || files.length > 0) ? { attachments: [...imageKeys.map((ref) => ({ kind: 'image' as const, ref })), ...files.map((f) => ({ kind: 'file' as const, ref: f.fileKey, ...(f.fileName !== undefined ? { name: f.fileName } : {}) }))] } : {}),
     occurredAt,
   }
 }
@@ -1098,9 +1098,8 @@ export const feishuWsDriver: ImChannelDriver = {
         const downloadSignal = activeAbort.signal
         if (stopped || ws !== sock || downloadSignal.aborted) return
         try {
-          const downloaded = await downloadFeishuInboundImages({
-            apiBase, messageId: inbound.messageId, imageKeys: inbound.attachments.map((a) => a.ref),
-            getToken, isTokenExpiredCode, signal: downloadSignal,
+          const downloaded = await downloadFeishuInboundMedia({
+            apiBase, messageId: inbound.messageId, items: inbound.attachments.map((a) => ({ kind: a.kind, ref: a.ref, ...(a.name !== undefined ? { name: a.name } : {}) })), getToken, isTokenExpiredCode, signal: downloadSignal,
           })
           if (stopped || ws !== sock || downloadSignal.aborted) return
           inboundToSend = { ...inbound, attachments: downloaded }
@@ -1568,7 +1567,7 @@ export const feishuWsDriver: ImChannelDriver = {
           if (!RESOURCE_READ_SCOPES.some((s) => grantedScopes.has(s))) {
             issues.push({
               code: 'image_receive_scope',
-              message: '缺少消息资源读取权限（im:message:readonly），机器人将无法接收用户发送的图片',
+              message: '缺少消息资源读取权限（im:message:readonly），机器人将无法接收用户发送的图片或文件附件',
               fixUrl: launcherUrl(apiBase, appId, { scopes: ['im:message:readonly'], events: [], callbacks: [] }),
             })
           }

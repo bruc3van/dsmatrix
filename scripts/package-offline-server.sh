@@ -1,11 +1,115 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-version=$1
-output=$2
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/package-offline-server.sh [--profiles <list>] <version> <output-dir>
+
+Options:
+  --profiles <list>   Comma-separated profiles to bundle into images.tar
+                      (default: core, or DSMATRIX_OFFLINE_PROFILES env).
+                      Supported values: core, web, runner, browser, im, all.
+  -h, --help          Show this help message and exit.
+
+Examples:
+  scripts/package-offline-server.sh 2.3.0 dist/offline
+  scripts/package-offline-server.sh --profiles all 2.3.0 dist/offline
+  scripts/package-offline-server.sh --profiles web,im 2.3.0-rc.11 dist/offline
+EOF
+}
+
+profiles_raw="${DSMATRIX_OFFLINE_PROFILES:-core}"
+positional=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --profiles)
+      if [[ $# -lt 2 ]]; then
+        echo "Missing value for --profiles" >&2
+        exit 1
+      fi
+      profiles_raw="$2"
+      shift 2
+      ;;
+    --profiles=*)
+      profiles_raw="${1#*=}"
+      shift
+      ;;
+    --)
+      shift
+      while [[ $# -gt 0 ]]; do
+        positional+=("$1")
+        shift
+      done
+      ;;
+    -*)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+    *)
+      positional+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [[ ${#positional[@]} -ne 2 ]]; then
+  usage >&2
+  exit 1
+fi
+
+version="${positional[0]}"
+output="${positional[1]}"
+if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+  echo "Invalid version: $version (expected X.Y.Z or X.Y.Z-prerelease)" >&2
+  exit 1
+fi
+
+include_web=0
+include_runner=0
+include_browser=0
+include_im=0
+profile_tokens=()
+if [[ -n "$profiles_raw" ]]; then
+  IFS=',' read -r -a profile_tokens <<< "$profiles_raw"
+fi
+for raw_tok in ${profile_tokens[@]+"${profile_tokens[@]}"}; do
+  tok="$(echo "$raw_tok" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  case "$tok" in
+    ""|core)
+      ;;
+    web)
+      include_web=1
+      ;;
+    runner)
+      include_runner=1
+      ;;
+    browser)
+      include_browser=1
+      ;;
+    im)
+      include_im=1
+      ;;
+    all)
+      include_web=1
+      include_runner=1
+      include_browser=1
+      include_im=1
+      ;;
+    *)
+      echo "Unsupported offline profile: $tok (allowed: core, web, runner, browser, im, all)" >&2
+      exit 1
+      ;;
+  esac
+done
+
 owner="${GITHUB_REPOSITORY_OWNER:-bruc3van}"
-owner="${owner,,}"
+owner="$(echo "$owner" | tr '[:upper:]' '[:lower:]')"
 server="ghcr.io/${owner}/dsmatrix-server:$version"
 postgres=postgres:16-alpine
 server_tag="dsmatrix-offline/server:$version-amd64"
@@ -16,11 +120,38 @@ bundle_dir="$work/$bundle_name"
 verify_dir="$work/verify/$bundle_name"
 mkdir -p "$output" "$bundle_dir" "$work/verify"
 
+extra_sources=()
+extra_tags=()
+extra_names=()
+add_extra_image() {
+  local name="$1"
+  extra_names+=("$name")
+  extra_sources+=("ghcr.io/${owner}/dsmatrix-${name}:$version")
+  extra_tags+=("dsmatrix-offline/${name}:$version-amd64")
+}
+
+if [[ $include_web -eq 1 ]]; then
+  add_extra_image orchestrator
+  add_extra_image web
+  add_extra_image virtual-desktop
+fi
+if [[ $include_runner -eq 1 ]]; then
+  add_extra_image runner
+fi
+if [[ $include_browser -eq 1 ]]; then
+  add_extra_image browser-pool
+fi
+if [[ $include_im -eq 1 ]]; then
+  add_extra_image im-gateway
+fi
+
+all_tags=("$server_tag" "$postgres_tag" ${extra_tags[@]+"${extra_tags[@]}"})
+
 cleanup() {
   if [[ -f "$verify_dir/.env" && -f "$verify_dir/compose.yaml" ]]; then
     DSMATRIX_CONTAINER_PREFIX=dsmatrix-release-check docker compose --project-name dsmatrix-release-check --env-file "$verify_dir/.env" -f "$verify_dir/compose.yaml" down -v >/dev/null 2>&1 || true
   fi
-  docker rmi -f "$server_tag" "$postgres_tag" >/dev/null 2>&1 || true
+  docker rmi -f "${all_tags[@]}" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -32,11 +163,23 @@ postgres_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$pos
 docker tag "$server" "$server_tag"
 docker tag "$postgres" "$postgres_tag"
 
+extra_digests=()
+if [[ ${#extra_sources[@]} -gt 0 ]]; then
+  for idx in "${!extra_sources[@]}"; do
+    src_ref="${extra_sources[$idx]}"
+    dst_tag="${extra_tags[$idx]}"
+    docker pull --platform linux/amd64 "$src_ref"
+    img_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$src_ref")
+    extra_digests+=("$img_digest")
+    docker tag "$src_ref" "$dst_tag"
+  done
+fi
+
 if docker save --help 2>&1 | grep -q -- '--platform'; then
-  docker save --platform linux/amd64 -o "$bundle_dir/images.tar" "$server_tag" "$postgres_tag" \
-    || docker save -o "$bundle_dir/images.tar" "$server_tag" "$postgres_tag"
+  docker save --platform linux/amd64 -o "$bundle_dir/images.tar" "${all_tags[@]}" \
+    || docker save -o "$bundle_dir/images.tar" "${all_tags[@]}"
 else
-  docker save -o "$bundle_dir/images.tar" "$server_tag" "$postgres_tag"
+  docker save -o "$bundle_dir/images.tar" "${all_tags[@]}"
 fi
 
 sed "s/__VERSION__/$version/g" deploy/offline/compose.yaml > "$bundle_dir/compose.yaml"
@@ -47,11 +190,22 @@ sed \
   -e "s/__POSTGRES_DIGEST__/${postgres_digest##*sha256:}/g" \
   -e 's|\.\./\.\./docs/images/||g' \
   deploy/offline/README.zh.md > "$bundle_dir/README.zh.md"
+
+if [[ ${#extra_names[@]} -gt 0 ]]; then
+  {
+    echo ""
+    echo "## 本归档已包含的扩展镜像"
+    for idx in "${!extra_names[@]}"; do
+      echo "- \`${extra_tags[$idx]}\`（来源：\`${extra_digests[$idx]}\`）"
+    done
+  } >> "$bundle_dir/README.zh.md"
+fi
+
 cp deploy/offline/.env.example docs/images/dsmatrix-deployment.png "$bundle_dir/"
 tar -C "$work" -czf "$output/$bundle_name.tar.gz" "$bundle_name"
 
 # 独立验证归档解压、无本地 tag 条件下的 docker load 与宿主机端口健康检查。
-docker rmi -f "$server_tag" "$postgres_tag"
+docker rmi -f "${all_tags[@]}"
 tar -C "$work/verify" -xzf "$output/$bundle_name.tar.gz"
 cd "$verify_dir"
 test -f dsmatrix-deployment.png
@@ -60,6 +214,11 @@ if grep -Eq '\.\./\.\./docs/images/|__[A-Z0-9_]+__' README.zh.md; then
   exit 1
 fi
 docker load -i images.tar
+if [[ ${#extra_tags[@]} -gt 0 ]]; then
+  for tag in "${extra_tags[@]}"; do
+    docker image inspect "$tag" >/dev/null
+  done
+fi
 check_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
 sed "s/^DSMATRIX_LOCAL_PORT=.*/DSMATRIX_LOCAL_PORT=${check_port}/" .env.example > .env
 printf 'DSMATRIX_SERVER_SECRET=%s\nDSMATRIX_BOOTSTRAP_TOKEN=%s\nPOSTGRES_PASSWORD=%s\n' \

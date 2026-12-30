@@ -1,22 +1,31 @@
 /**
- * Feishu / Lark inbound message content extraction (text, image, post) and
+ * Feishu / Lark inbound message content extraction (text, image, post, file) and
  * authenticated message resource download with token-refresh retry.
  * @module @dsmatrix/im-adapters/drivers/feishu-media
  */
 
 import {
+  extractFilenameFromContentDisposition,
   MAX_INBOUND_ATTACHMENTS_PER_MESSAGE,
+  MAX_INBOUND_FILE_BYTES,
   MAX_INBOUND_IMAGE_BYTES,
   MAX_INBOUND_TOTAL_BYTES,
+  toInboundFileAttachment,
   toInboundImageAttachment,
 } from '../inbound-media.ts'
 import { adapterHttpRequestBuffer } from '../transport.ts'
 import type { CanonicalInboundAttachment } from '../types.ts'
-import { isMediaDownloadAborted } from './inbound-driver-media.ts'
+import { classifyMediaDownloadError, isMediaDownloadAborted } from './inbound-driver-media.ts'
+
+export interface ExtractedFeishuFileRef {
+  readonly fileKey: string
+  readonly fileName?: string
+}
 
 export interface ExtractedFeishuContent {
   readonly text: string
   readonly imageKeys: string[]
+  readonly files: ExtractedFeishuFileRef[]
 }
 
 export function tryParseFeishuObject(raw: string): Record<string, unknown> {
@@ -55,12 +64,21 @@ function pickPostLocaleObject(obj: Record<string, unknown>): Record<string, unkn
 export function extractFeishuMessageContent(msgType: string, rawContent: string): ExtractedFeishuContent {
   const obj = tryParseFeishuObject(rawContent)
   if (msgType === 'text') {
-    return { text: typeof obj['text'] === 'string' ? obj['text'] : '', imageKeys: [] }
+    return { text: typeof obj['text'] === 'string' ? obj['text'] : '', imageKeys: [], files: [] }
   }
   if (msgType === 'image') {
     const imageKeys: string[] = []
     pushUniqueImageKey(imageKeys, obj['image_key'])
-    return { text: '', imageKeys }
+    return { text: '', imageKeys, files: [] }
+  }
+  if (msgType === 'file') {
+    const fileKey = typeof obj['file_key'] === 'string' ? obj['file_key'].trim() : ''
+    const fileName = typeof obj['file_name'] === 'string' && obj['file_name'].trim() !== '' ? obj['file_name'].trim() : undefined
+    return {
+      text: '',
+      imageKeys: [],
+      files: fileKey !== '' ? [{ fileKey, ...(fileName !== undefined ? { fileName } : {}) }] : [],
+    }
   }
   if (msgType === 'post') {
     const post = pickPostLocaleObject(obj)
@@ -82,9 +100,9 @@ export function extractFeishuMessageContent(msgType: string, rawContent: string)
         }
       }
     }
-    return { text: chunks.join(' '), imageKeys }
+    return { text: chunks.join(' '), imageKeys, files: [] }
   }
-  return { text: '', imageKeys: [] }
+  return { text: '', imageKeys: [], files: [] }
 }
 
 function readHeaderLower(headers: Record<string, string | string[] | undefined>, name: string): string {
@@ -92,6 +110,19 @@ function readHeaderLower(headers: Record<string, string | string[] | undefined>,
   if (typeof val === 'string') return val.toLowerCase()
   if (Array.isArray(val) && typeof val[0] === 'string') return val[0].toLowerCase()
   return ''
+}
+
+function isFeishuJsonErrorBody(body: Buffer): boolean {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(body.toString('utf8'))
+  } catch (_nonJsonBody) {
+    // Non-JSON payload is not a Feishu API error envelope.
+    return false
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false
+  const code = (parsed as Record<string, unknown>)['code']
+  return typeof code === 'number' && Number.isFinite(code) && code !== 0
 }
 
 function parseFeishuResourceError(status: number, body: Buffer): { code: number; error: string } {
@@ -113,6 +144,89 @@ function parseFeishuResourceError(status: number, body: Buffer): { code: number;
   return { code, error: `feishu_resource_${String(code !== 0 ? code : status)}` }
 }
 
+export async function downloadFeishuInboundMedia(params: {
+  readonly apiBase: string
+  readonly messageId: string
+  readonly items: readonly { readonly kind: 'image' | 'file'; readonly ref: string; readonly name?: string }[]
+  readonly getToken: (forceRefresh?: boolean, reqSignal?: AbortSignal) => Promise<string>
+  readonly isTokenExpiredCode: (code: number) => boolean
+  readonly signal?: AbortSignal
+}): Promise<CanonicalInboundAttachment[]> {
+  const results: CanonicalInboundAttachment[] = []
+  let totalBytes = 0
+  const list = params.items.slice(0, MAX_INBOUND_ATTACHMENTS_PER_MESSAGE)
+  for (let i = 0; i < list.length; i += 1) {
+    if (params.signal?.aborted === true) throw new Error('request_aborted')
+    const item = list[i]
+    if (item === undefined || item.ref === '') continue
+    const isFile = item.kind === 'file'
+    const resourceType = isFile ? 'file' : 'image'
+    const remaining = MAX_INBOUND_TOTAL_BYTES - totalBytes
+    if (remaining <= 0) {
+      results.push({ kind: item.kind, ref: item.ref, ...(item.name ? { name: item.name } : {}), downloadError: 'total_attachments_too_large' })
+      continue
+    }
+    const maxBytes = Math.min(isFile ? MAX_INBOUND_FILE_BYTES : MAX_INBOUND_IMAGE_BYTES, remaining)
+    try {
+      const fetchOnce = async (forceRefresh: boolean) => {
+        const token = await params.getToken(forceRefresh, params.signal)
+        return adapterHttpRequestBuffer(
+          `${params.apiBase}/open-apis/im/v1/messages/${encodeURIComponent(params.messageId)}/resources/${encodeURIComponent(item.ref)}?type=${resourceType}`,
+          {
+            method: 'GET',
+            headers: { authorization: `Bearer ${token}` },
+            timeoutMs: 20_000,
+            maxBytes,
+            ...(params.signal !== undefined ? { signal: params.signal } : {}),
+          },
+        )
+      }
+      let res = await fetchOnce(false)
+      let ct = readHeaderLower(res.headers, 'content-type')
+      let hasCd = readHeaderLower(res.headers, 'content-disposition').trim() !== ''
+      if (res.status === 401) {
+        res = await fetchOnce(true)
+        ct = readHeaderLower(res.headers, 'content-type')
+        hasCd = readHeaderLower(res.headers, 'content-disposition').trim() !== ''
+      } else if (ct.includes('application/json') && (!res.ok || !isFile || !hasCd)) {
+        const errInfo = parseFeishuResourceError(res.status, res.body)
+        if (errInfo.code !== 0 && params.isTokenExpiredCode(errInfo.code)) {
+          res = await fetchOnce(true)
+          ct = readHeaderLower(res.headers, 'content-type')
+          hasCd = readHeaderLower(res.headers, 'content-disposition').trim() !== ''
+        }
+      }
+      const declaredName = item.name ?? extractFilenameFromContentDisposition(res.headers['content-disposition'])
+      const isJsonResponse = ct.includes('application/json')
+      const isJsonError = isJsonResponse && (!isFile || (!hasCd && (isFeishuJsonErrorBody(res.body) || declaredName?.toLowerCase().endsWith('.json') !== true)))
+      if (!res.ok || isJsonError) {
+        const errInfo = parseFeishuResourceError(res.status, res.body)
+        results.push({ kind: item.kind, ref: item.ref, ...(declaredName ? { name: declaredName } : {}), downloadError: errInfo.error })
+        continue
+      }
+      if (totalBytes + res.body.byteLength > MAX_INBOUND_TOTAL_BYTES) {
+        results.push({ kind: item.kind, ref: item.ref, ...(declaredName ? { name: declaredName } : {}), downloadError: 'total_attachments_too_large' })
+        continue
+      }
+      const att = isFile
+        ? toInboundFileAttachment(item.ref, res.body, i, declaredName, ct)
+        : toInboundImageAttachment(item.ref, res.body, i, declaredName)
+      if (att.sizeBytes !== undefined) totalBytes += att.sizeBytes
+      results.push(att)
+    } catch (err) {
+      if (isMediaDownloadAborted(err, params.signal)) throw err
+      results.push({
+        kind: item.kind,
+        ref: item.ref,
+        ...(item.name ? { name: item.name } : {}),
+        downloadError: classifyMediaDownloadError(err, isFile),
+      })
+    }
+  }
+  if (params.signal?.aborted === true) throw new Error('request_aborted')
+  return results
+}
+
 export async function downloadFeishuInboundImages(params: {
   readonly apiBase: string
   readonly messageId: string
@@ -121,61 +235,12 @@ export async function downloadFeishuInboundImages(params: {
   readonly isTokenExpiredCode: (code: number) => boolean
   readonly signal?: AbortSignal
 }): Promise<CanonicalInboundAttachment[]> {
-  const results: CanonicalInboundAttachment[] = []
-  let totalBytes = 0
-  const keys = params.imageKeys.slice(0, MAX_INBOUND_ATTACHMENTS_PER_MESSAGE)
-  for (let i = 0; i < keys.length; i += 1) {
-    if (params.signal?.aborted === true) throw new Error('request_aborted')
-    const key = keys[i] ?? ''
-    if (key === '') continue
-    try {
-      const fetchOnce = async (forceRefresh: boolean) => {
-        const token = await params.getToken(forceRefresh, params.signal)
-        return adapterHttpRequestBuffer(
-          `${params.apiBase}/open-apis/im/v1/messages/${encodeURIComponent(params.messageId)}/resources/${encodeURIComponent(key)}?type=image`,
-          {
-            method: 'GET',
-            headers: { authorization: `Bearer ${token}` },
-            timeoutMs: 20_000,
-            maxBytes: MAX_INBOUND_IMAGE_BYTES,
-            ...(params.signal !== undefined ? { signal: params.signal } : {}),
-          },
-        )
-      }
-      let res = await fetchOnce(false)
-      let ct = readHeaderLower(res.headers, 'content-type')
-      if (res.status === 401) {
-        res = await fetchOnce(true)
-        ct = readHeaderLower(res.headers, 'content-type')
-      } else if (ct.includes('application/json')) {
-        const errInfo = parseFeishuResourceError(res.status, res.body)
-        if (params.isTokenExpiredCode(errInfo.code)) {
-          res = await fetchOnce(true)
-          ct = readHeaderLower(res.headers, 'content-type')
-        }
-      }
-      if (!res.ok || ct.includes('application/json')) {
-        const errInfo = parseFeishuResourceError(res.status, res.body)
-        results.push({ kind: 'image', ref: key, downloadError: errInfo.error })
-        continue
-      }
-      if (totalBytes + res.body.byteLength > MAX_INBOUND_TOTAL_BYTES) {
-        results.push({ kind: 'image', ref: key, downloadError: 'total_attachments_too_large' })
-        continue
-      }
-      const att = toInboundImageAttachment(key, res.body, i)
-      if (att.sizeBytes !== undefined) totalBytes += att.sizeBytes
-      results.push(att)
-    } catch (err) {
-      if (isMediaDownloadAborted(err, params.signal)) throw err
-      const msg = err instanceof Error ? err.message : String(err)
-      results.push({
-        kind: 'image',
-        ref: key,
-        downloadError: msg.includes('response_too_large') ? 'image_too_large' : msg.slice(0, 80),
-      })
-    }
-  }
-  if (params.signal?.aborted === true) throw new Error('request_aborted')
-  return results
+  return downloadFeishuInboundMedia({
+    apiBase: params.apiBase,
+    messageId: params.messageId,
+    items: params.imageKeys.map((ref) => ({ kind: 'image' as const, ref })),
+    getToken: params.getToken,
+    isTokenExpiredCode: params.isTokenExpiredCode,
+    ...(params.signal !== undefined ? { signal: params.signal } : {}),
+  })
 }

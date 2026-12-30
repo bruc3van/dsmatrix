@@ -16,7 +16,7 @@ import { randomBytes } from 'node:crypto'
 import { assertSafeImEndpointUrl, isImEndpointHostAllowlisted } from '../endpoint-guard.ts'
 import { formatApprovalShortCodeHints, formatMarkdownForProvider, renderEnvelopeAsMarkdown } from '../markdown.ts'
 import { adapterHttpRequest, buildMultipartFormData, connectAdapterWebSocket, type AdapterWebSocket } from '../transport.ts'
-import { downloadDingTalkInboundImages, extractDingTalkContent, isMediaDownloadAborted } from './inbound-driver-media.ts'
+import { downloadDingTalkInboundMedia, extractDingTalkContent, isMediaDownloadAborted } from './inbound-driver-media.ts'
 import {
   assertNever,
   type AccountConnection,
@@ -367,18 +367,18 @@ export const dingtalkStreamDriver: ImChannelDriver = {
         const msgId = typeof dataObj['msgId'] === 'string' && dataObj['msgId'].trim() !== ''
           ? dataObj['msgId'].trim()
           : (messageId !== '' ? messageId : `dt_${randomBytes(6).toString('hex')}`)
-        const { text: msgText, downloadCodes } = extractDingTalkContent(dataObj)
-        if (msgText === '' && downloadCodes.length === 0) {
+        const { text: msgText, mediaItems } = extractDingTalkContent(dataObj)
+        if (msgText === '' && mediaItems.length === 0) {
           sendStreamAck(sock, messageId, { status: 'SUCCESS' })
           return
         }
         const downloadSignal = activeAbort.signal
         if (stopped || ws !== sock || downloadSignal.aborted) return
         let attachments: CanonicalInboundAttachment[] = []
-        if (downloadCodes.length > 0) {
+        if (mediaItems.length > 0) {
           try {
-            attachments = await downloadDingTalkInboundImages({
-              downloadCodes,
+            attachments = await downloadDingTalkInboundMedia({
+              items: mediaItems,
               robotCode,
               callApi: callApiWithRefresh,
               signal: downloadSignal,

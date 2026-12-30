@@ -24,7 +24,7 @@
   "apps/server/src/proxy.ts": 1203,
   "apps/server/src/security-store.ts": 1187,
   "apps/server/src/store.ts": 1721,
-  "packages/im-adapters/src/drivers/feishu-ws.ts": 1635,
+  "packages/im-adapters/src/drivers/feishu-ws.ts": 1634,
   "packages/knowledge-plugin/src/client/components/KnowledgePanel.tsx": 1166,
   "packages/orchestrator/src/docker-driver.ts": 1172,
   "packages/protocol/src/desired-state.ts": 1325,
@@ -35,7 +35,7 @@
   "packages/runtime-reconciler/src/reconcile.ts": 1753,
   "packages/security-policy/src/catalog.ts": 1207,
   "packages/security-policy/src/command-rules.ts": 1389,
-  "scripts/check-automation-server.mjs": 1931,
+  "scripts/check-automation-server.mjs": 1929,
   "scripts/check-console-logic.mjs": 1364,
   "scripts/check-gateway-dlp.mjs": 1596,
   "scripts/check-legacy-import.mjs": 1557,
@@ -44,13 +44,12 @@
   "scripts/check-upstream-cordis-seams.mjs": 1405,
   "scripts/run-ci-checks.mjs": 1538,
   "src/pro/agent-runtime/index.ts": 1463,
-  "src/pro/diagnostics/collector.ts": 1006,
-  "src/pro/ipc-handlers.ts": 1287,
+  "src/pro/ipc-handlers.ts": 1221,
   "src/pro/migration/legacy-import.ts": 1098,
   "src/pro/updater/index.ts": 1537,
   "src/workbench-plugin/client/components/DesktopSettingsTab.tsx": 1339,
   "src/workbench-plugin/client/components/ExecutionApprovalsTab.tsx": 1145,
   "src/workbench-plugin/client/components/KnowledgeTab.tsx": 1359,
   "src/workbench-plugin/client/shared/run-detail-format.ts": 1249,
-  "src/workbench-plugin/host/security/guard-plugin.ts": 1552
+  "src/workbench-plugin/host/security/guard-plugin.ts": 1396
 }

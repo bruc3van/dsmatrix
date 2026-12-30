@@ -115,6 +115,8 @@ export function createAutomationStore(deps: AutomationStoreDeps) {
     registerRunner: runners.registerRunner,
     authenticateRunnerProof: runners.authenticateRunnerProof,
     updateRunnerStatus: runners.updateRunnerStatus,
+    updateRunnerDepartment: runners.updateRunnerDepartment,
+    updateRunnerDepartmentAndStatus: runners.updateRunnerDepartmentAndStatus,
     listJobs: jobs.listJobs,
     listPersonalJobsByOwner: jobs.listPersonalJobsByOwner,
     summarizePersonalJobDevices: jobs.summarizePersonalJobDevices,

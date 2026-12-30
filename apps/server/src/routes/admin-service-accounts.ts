@@ -25,6 +25,7 @@ export function registerAdminServiceAccountsRoutes(router: Router, app: AppConte
       ...acc,
       ownerName: acc.owner_user_id !== null ? humanById.get(acc.owner_user_id)?.name ?? acc.owner_user_id : null,
       departmentName: acc.department_id !== null ? deptById.get(acc.department_id) ?? null : null,
+      departmentMissing: acc.department_id !== null && !deptById.has(acc.department_id),
       jobCount: jobCountByOwner.get(acc.id) ?? 0,
     })))
   })
@@ -196,6 +197,7 @@ export function registerAdminServiceAccountsRoutes(router: Router, app: AppConte
         ...acc,
         ownerName: owner?.name ?? acc.owner_user_id,
         departmentName: acc.department_id !== null ? (deptById.get(acc.department_id)?.name ?? null) : null,
+        departmentMissing: acc.department_id !== null && acc.department_id !== '' && !deptById.has(acc.department_id),
         jobCount: jobs.length,
       },
       effectiveProfiles,

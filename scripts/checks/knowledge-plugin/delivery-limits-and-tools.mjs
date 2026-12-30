@@ -10,6 +10,8 @@ import { loadConfig } from '../../../apps/server/src/config.ts'
 import { openDb } from '../../../apps/server/src/db.ts'
 import { Context as CordisContext } from '../../../upstream/deepseek-harness/vendor/cordis/lib/index.js'
 import { assertObjectJsonSchema, assertSupportedJsonSchema } from '../../../upstream/deepseek-harness/packages/core/tools/lib/index.js'
+import { registerKnowledgeAtSource } from '../../../packages/knowledge-plugin/src/client/at-source.ts'
+import { zh as kbZhLocale } from '../../../packages/knowledge-plugin/src/client/locales.ts'
 import { pluginDir, work } from './harness.mjs'
 
 function sha256Hex(buf) {
@@ -157,16 +159,24 @@ export async function runDeliveryLimitsAndToolsPhase(_ctx) {
     await adminCall('PUT', `/admin/api/kb/spaces/${space.id}/permissions`, {
       permissions: [{ targetType: 'user', targetId: alice.id, permission: 'maintain' }],
     })
+    const optSpace = (await adminCall('POST', '/admin/api/kb/spaces', { name: '选修手册', slug: 'opt-handbook', syncPolicy: 'optional' })).body
+    await adminCall('PUT', `/admin/api/kb/spaces/${optSpace.id}/permissions`, {
+      permissions: [{ targetType: 'user', targetId: alice.id, permission: 'read' }],
+    })
 
     const smallBuf = Buffer.from('small-guide-content\n'.repeat(3200))
     const largeLines = Array.from({ length: 8000 }, (_, i) => `LINE_${String(i).padStart(5, '0')}_PAYLOAD_DATA_BLOCK_CONTENT\n`).join('')
     const largeBuf = Buffer.from(largeLines, 'utf8')
+    const optDocBuf = Buffer.from('optional space unique handbook keyword: ORBITAL_MANUAL_2026\n', 'utf8')
     assert.ok(largeBuf.length > 250 * 1024)
     await adminCall('POST', `/admin/api/kb/spaces/${space.id}/documents`, smallBuf, {
       'X-KB-Rel-Path': encodeURIComponent('guides/small.txt'),
     })
     await adminCall('POST', `/admin/api/kb/spaces/${space.id}/documents`, largeBuf, {
       'X-KB-Rel-Path': encodeURIComponent('reports/large.txt'),
+    })
+    await adminCall('POST', `/admin/api/kb/spaces/${optSpace.id}/documents`, optDocBuf, {
+      'X-KB-Rel-Path': encodeURIComponent('manual/orbital.md'),
     })
 
     // Configure autoSyncMaxFileBytes = 128 KB so small.txt auto-syncs and large.txt is deferred.
@@ -184,14 +194,25 @@ export async function runDeliveryLimitsAndToolsPhase(_ctx) {
     mkdirSync(knowledgeDir, { recursive: true })
     mkdirSync(workspaceDir, { recursive: true })
     writeFileSync(desiredFile, JSON.stringify({
-      spaces: [{
-        id: space.id,
-        slug: space.slug,
-        name: space.name,
-        syncPolicy: 'auto',
-        permission: 'maintain',
-        allowContributions: false,
-      }],
+      spaces: [
+        {
+          id: space.id,
+          slug: space.slug,
+          name: space.name,
+          syncPolicy: 'auto',
+          permission: 'maintain',
+          allowContributions: false,
+        },
+        {
+          id: optSpace.id,
+          slug: optSpace.slug,
+          name: optSpace.name,
+          syncPolicy: 'optional',
+          subscribed: false,
+          permission: 'read',
+          allowContributions: false,
+        },
+      ],
     }))
 
     const host1 = await mountKnowledgeHostPlugin(hostMod, {
@@ -254,6 +275,106 @@ export async function runDeliveryLimitsAndToolsPhase(_ctx) {
     }, {})
     assert.ok(sliceText.includes('Byte Offset: ' + String(offsetTarget)))
     assert.ok(sliceText.includes('LINE_02000_'), `expected slice at offsetBytes, got:\n${sliceText.slice(0, 300)}`)
+
+    // ── Phase 2: @ mention includes deferred large files & unsubscribed optional spaces and materializes on demand ─
+    let atSourceDef
+    const openedResources = []
+    const notified = []
+    let materializeCalls = 0
+    const materializeOverride = { fn: undefined }
+    const atRemote = {
+      async searchFiles(query, limit, targetSpaceId, signal) {
+        return { ok: true, value: await host1.service.searchFiles(query, limit, targetSpaceId, signal) }
+      },
+      async materializeDocument(targetSpaceId, relPath, signal) {
+        materializeCalls += 1
+        if (materializeOverride.fn !== undefined) {
+          return materializeOverride.fn(targetSpaceId, relPath, signal)
+        }
+        try {
+          return { ok: true, value: await host1.service.materializeDocument(targetSpaceId, relPath, signal) }
+        } catch (err) {
+          return { ok: false, error: { message: err instanceof Error ? err.message : String(err) } }
+        }
+      },
+    }
+    let activeMountedSession = 'sess-dlt'
+    const disposeAt = registerKnowledgeAtSource(
+      {
+        inputTriggers: {
+          registerSource(def) {
+            atSourceDef = def
+            return () => {}
+          },
+        },
+        sidebarRight: {
+          mounted: { getSnapshot: () => activeMountedSession },
+          openResource(address) {
+            openedResources.push(address)
+          },
+          openTab() {},
+        },
+        contextMenus: {
+          notify(message, ok) {
+            notified.push({ message, ok })
+          },
+        },
+        remote: { knowledge: atRemote },
+      },
+      (key) => kbZhLocale[key] ?? key,
+    )
+    assert.ok(atSourceDef, '@ mention source must register')
+    const emptyCandidates = await atSourceDef.candidates({}, { query: '' })
+    const largeCand = emptyCandidates.find((c) => c.name === 'large.txt')
+    assert.ok(largeCand, '@ candidates must include deferred large.txt')
+    assert.ok(largeCand.description.includes(kbZhLocale['mention.onDemand']), 'deferred file candidate must show on-demand label')
+    assert.ok(largeCand.value.startsWith('kb-ondemand:'), 'deferred file candidate must use kb-ondemand ref')
+
+    const pickedLarge = atSourceDef.onPick({ candidate: largeCand })
+    assert.equal(pickedLarge.insert.ref, largeCand.value)
+    const serializedLarge = await atSourceDef.codec.serialize(pickedLarge.insert.ref)
+    assert.equal(materializeCalls, 1, 'first serialize must invoke materializeDocument')
+    const matLargePath = serializedLarge.replace(/^@"?|"?$/gu, '')
+    assert.ok(existsSync(matLargePath), `serialized on-demand mention must point to materialized file: ${serializedLarge}`)
+    assert.equal(readFileSync(matLargePath).equals(largeBuf), true)
+
+    // Second serialize re-validates via host (never serves stale/evicted/revoked client cache).
+    const serializedLargeAgain = await atSourceDef.codec.serialize(pickedLarge.insert.ref)
+    assert.equal(serializedLargeAgain, serializedLarge)
+    assert.equal(materializeCalls, 2, 'second serialize must re-check host materializeDocument')
+
+    // AbortSignal must propagate and rethrow rather than degrading to text hint.
+    const abortCtrl = new AbortController()
+    abortCtrl.abort()
+    await assert.rejects(() => atSourceDef.codec.serialize(pickedLarge.insert.ref, abortCtrl.signal), { name: 'AbortError' })
+
+    const optCandidates = await atSourceDef.candidates({}, { query: 'ORBITAL_MANUAL_2026' })
+    const optCand = optCandidates.find((c) => c.name === 'orbital.md')
+    assert.ok(optCand, '@ candidates must include unsubscribed optional space document via server search')
+    assert.ok(optCand.description.includes(kbZhLocale['mention.onDemand']))
+    assert.equal(atSourceDef.openReference({ sessionId: 'sess-dlt' }, { ref: optCand.value, appearance: 'file' }), true)
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.equal(openedResources.length, 1, 'openReference on on-demand ref must materialize and open resource')
+    assert.ok(openedResources[0].startsWith('dsh-resource://file/session/sess-dlt/'))
+
+    // Failure degradation: unknown space must degrade cleanly in serialize and notify in openReference
+    const fallbackSerialized = await atSourceDef.codec.serialize('kb-ondemand:missing-space:doc.txt')
+    assert.ok(fallbackSerialized.includes('missing-space') && fallbackSerialized.includes('doc.txt'))
+    assert.equal(atSourceDef.openReference({ sessionId: 'sess-dlt' }, { ref: 'kb-ondemand:missing-space:doc.txt', appearance: 'file' }), true)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.equal(notified.length, 1, 'openReference failure must notify user')
+    assert.equal(notified[0].ok, false)
+
+    // Session switch during async materialization must suppress stale openResource
+    materializeOverride.fn = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40))
+      return { ok: true, value: { localPath: matLargePath } }
+    }
+    assert.equal(atSourceDef.openReference({ sessionId: 'sess-dlt' }, { ref: optCand.value, appearance: 'file' }), true)
+    activeMountedSession = 'sess-other'
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    assert.equal(openedResources.length, 1, 'openReference must not open file after switching sessions')
+    disposeAt()
 
     // ── Phase 2: Raising autoSyncMaxFileBytes triggers automatic reclassification ─
     await adminCall('PATCH', '/admin/api/kb/quota', {

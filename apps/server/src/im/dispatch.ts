@@ -840,7 +840,7 @@ export function createImDispatch(deps: ImDispatchDeps) {
           ? await prepareAuthorizedInboundAttachments({ db, tenantId, artifactsDir: config.artifactsDir, provider, text: event.text, attachments: event.attachments })
           : { abort: false as const, stored: [], failed: [], effectiveText: event.text }
         if (prepared.abort) {
-          await replyNotice(event, '图片接收失败', prepared.notice)
+          await replyNotice(event, '附件接收失败', prepared.notice)
           return { ok: true, dispatched: false, reason: prepared.reason }
         }
         const cleanedText = prepared.effectiveText.replace(/^(?:@[^\s]+\s+)+/u, '').trim()
@@ -870,7 +870,7 @@ export function createImDispatch(deps: ImDispatchDeps) {
         if (devRow === undefined || devRow.status !== 'active') return { ok: true, dispatched: false, reason: 'target_device_inactive' }
         const prepared = await prepareAuthorizedInboundAttachments({ db, tenantId, artifactsDir: config.artifactsDir, provider, text: event.text, attachments: event.attachments })
         if (prepared.abort) {
-          await replyNotice(event, '图片接收失败', prepared.notice)
+          await replyNotice(event, '附件接收失败', prepared.notice)
           return { ok: true, dispatched: false, reason: prepared.reason }
         }
         const cleanedText = prepared.effectiveText.replace(/^(?:@[^\s]+\s+)+/u, '').trim()
@@ -978,7 +978,7 @@ export function createImDispatch(deps: ImDispatchDeps) {
 
     const prepared = await prepareAuthorizedInboundAttachments({ db, tenantId, artifactsDir: config.artifactsDir, provider, text: event.text, attachments: event.attachments })
     if (prepared.abort) {
-      await replyNotice(event, '图片接收失败', prepared.notice, session.id)
+      await replyNotice(event, '附件接收失败', prepared.notice, session.id)
       return { ok: true, dispatched: false, reason: prepared.reason }
     }
     const effectivePrompt = prepared.effectiveText

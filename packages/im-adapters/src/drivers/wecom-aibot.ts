@@ -10,7 +10,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { assertSafeImEndpointUrl } from '../endpoint-guard.ts'
 import { formatMarkdownForProvider, renderEnvelopeAsMarkdown } from '../markdown.ts'
 import { connectAdapterWebSocket, type AdapterWebSocket } from '../transport.ts'
-import { downloadWeComInboundImages, extractWeComContent, isMediaDownloadAborted, type WeComInboundImageSpec } from './inbound-driver-media.ts'
+import { downloadWeComInboundMedia, extractWeComContent, isMediaDownloadAborted, type WeComInboundMediaSpec } from './inbound-driver-media.ts'
 import {
   assertNever,
   type AccountConnection,
@@ -78,7 +78,7 @@ function isRetryableWeComError(errCode: number): boolean {
 function parseInboundWeComCallback(
   accountId: string,
   frame: Record<string, unknown>,
-): { event: CanonicalInboundEvent; images: WeComInboundImageSpec[] } | undefined {
+): { event: CanonicalInboundEvent; media: WeComInboundMediaSpec[] } | undefined {
   const cmd = String(frame['cmd'] ?? '')
   const headers = frame['headers'] !== null && typeof frame['headers'] === 'object' ? frame['headers'] as Record<string, unknown> : {}
   const reqId = typeof headers['req_id'] === 'string' ? headers['req_id'].trim() : ''
@@ -131,7 +131,7 @@ function parseInboundWeComCallback(
               cardAction: { approvalId, action },
               occurredAt: createTime,
             },
-            images: [],
+            media: [],
           }
         }
       }
@@ -140,8 +140,8 @@ function parseInboundWeComCallback(
   }
 
   if (cmd !== 'aibot_msg_callback') return undefined
-  const { text, images } = extractWeComContent(body)
-  if (chatId === '' || senderUserId === '' || (text === '' && images.length === 0)) return undefined
+  const { text, media } = extractWeComContent(body)
+  if (chatId === '' || senderUserId === '' || (text === '' && media.length === 0)) return undefined
   const mentionedList = Array.isArray(body['mentioned_list'])
     ? body['mentioned_list'].filter((v): v is string => typeof v === 'string')
     : []
@@ -165,7 +165,7 @@ function parseInboundWeComCallback(
       ...(reqId !== '' ? { replyHandle: { kind: 'req_id', value: reqId } } : {}),
       occurredAt: createTime,
     },
-    images,
+    media,
   }
 }
 
@@ -357,9 +357,9 @@ export const wecomAibotDriver: ImChannelDriver = {
                   void (async () => {
                     if (stopped || ws !== nextWs || connAbort.signal.aborted) return
                     let attachments: CanonicalInboundAttachment[] = []
-                    if (parsedCb.images.length > 0) {
+                    if (parsedCb.media.length > 0) {
                       try {
-                        attachments = await downloadWeComInboundImages(parsedCb.images, connAbort.signal)
+                        attachments = await downloadWeComInboundMedia(parsedCb.media, connAbort.signal)
                       } catch (dlErr) {
                         if (stopped || ws !== nextWs || isMediaDownloadAborted(dlErr, connAbort.signal)) return
                         throw dlErr

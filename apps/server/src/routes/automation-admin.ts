@@ -30,6 +30,7 @@ export function registerAutomationAdminRoutes(router: Router, app: AppContext): 
       ...r,
       labels: JSON.parse(r.labels_json) as string[],
       departmentName: r.department_id !== null ? deptById.get(r.department_id) ?? null : null,
+      departmentMissing: r.department_id !== null && r.department_id !== '' && !deptById.has(r.department_id),
       online: isRunnerOnline(r, now),
       activeRuns: activeByRunner.get(r.id) ?? 0,
     }))
@@ -42,6 +43,7 @@ export function registerAutomationAdminRoutes(router: Router, app: AppContext): 
         ...t,
         labels: JSON.parse(t.labels_json) as string[],
         departmentName: t.department_id !== null ? deptById.get(t.department_id) ?? null : null,
+        departmentMissing: t.department_id !== null && t.department_id !== '' && !deptById.has(t.department_id),
       })),
     })
   })
@@ -80,14 +82,45 @@ export function registerAutomationAdminRoutes(router: Router, app: AppContext): 
     if (caps.consoleScope !== 'full') throw new HttpError(403, 'kb_manager_scope_only')
     if (me.role === 'auditor') throw new HttpError(403, 'read_only')
     const body = await readJsonObject(ctx.req)
-    const status = body['status']
-    if (status !== 'active' && status !== 'disabled' && status !== 'revoked') throw new HttpError(400, 'invalid_status')
-    if (status === 'revoked') {
-      if (!caps.canManageSystem && !caps.canManageSecurity) throw new HttpError(403, 'security_role_required')
-    } else if (!caps.canManageSystem) {
-      throw new HttpError(403, 'system_role_required')
+    const hasStatus = body['status'] !== undefined
+    const hasDepartmentId = Object.prototype.hasOwnProperty.call(body, 'departmentId')
+    if (!hasStatus && !hasDepartmentId) {
+      throw new HttpError(400, 'invalid_runner_patch', 'status or departmentId is required')
     }
-    const updated = await automationStore.updateRunnerStatus(ctx.params['id'] ?? '', status, me.id)
+    const runnerId = ctx.params['id'] ?? ''
+    let nextDeptId: string | null | undefined
+    if (hasDepartmentId) {
+      if (!caps.canManageSystem) throw new HttpError(403, 'system_role_required')
+      const rawDept = body['departmentId']
+      if (rawDept !== null && typeof rawDept !== 'string') {
+        throw new HttpError(400, 'invalid_department_id')
+      }
+      nextDeptId = typeof rawDept === 'string' && rawDept.trim() !== '' ? rawDept.trim() : null
+    }
+    let nextStatus: 'active' | 'disabled' | 'revoked' | undefined
+    if (hasStatus) {
+      const status = body['status']
+      if (status !== 'active' && status !== 'disabled' && status !== 'revoked') throw new HttpError(400, 'invalid_status')
+      if (status === 'revoked') {
+        if (!caps.canManageSystem && !caps.canManageSecurity) throw new HttpError(403, 'security_role_required')
+      } else if (!caps.canManageSystem) {
+        throw new HttpError(403, 'system_role_required')
+      }
+      nextStatus = status
+    }
+    if (hasDepartmentId && nextStatus === 'revoked') {
+      throw new HttpError(400, 'invalid_runner_patch', 'cannot reassign department while revoking runner')
+    }
+    let updated: Awaited<ReturnType<typeof automationStore.updateRunnerStatus>>
+    if (hasDepartmentId && nextStatus !== undefined && nextStatus !== 'revoked') {
+      updated = await automationStore.updateRunnerDepartmentAndStatus(runnerId, nextDeptId ?? null, nextStatus, me.id)
+    } else if (hasDepartmentId) {
+      updated = await automationStore.updateRunnerDepartment(runnerId, nextDeptId ?? null, me.id)
+    } else if (nextStatus !== undefined) {
+      updated = await automationStore.updateRunnerStatus(runnerId, nextStatus, me.id)
+    } else {
+      throw new HttpError(400, 'invalid_runner_patch', 'status or departmentId is required')
+    }
     sendJson(ctx.res, 200, updated)
   })
 

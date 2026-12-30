@@ -159,6 +159,15 @@ export function createAutomationRunnerOps(base: AutomationBaseContext, shared: A
       if (tokenLabels.length > 0 && requestedLabels.some(label => !tokenLabels.includes(label))) {
         throw new HttpError(403, 'runner_labels_not_allowed', 'requested runner labels must be a subset of token labels')
       }
+      if (tok.department_id !== null && tok.department_id !== '') {
+        const dept = await tx.get<{ id: string }>(
+          'SELECT id FROM departments WHERE tenant_id = $1 AND id = $2',
+          [tenantId, tok.department_id],
+        )
+        if (dept === undefined) {
+          throw new HttpError(400, 'runner_token_department_missing', 'runner registration token references a deleted department')
+        }
+      }
       const mergedLabels = tokenLabels.length > 0
         ? (requestedLabels.length > 0 ? requestedLabels : tokenLabels)
         : requestedLabels
@@ -257,6 +266,108 @@ export function createAutomationRunnerOps(base: AutomationBaseContext, shared: A
     return (await getRunner(id)) as RunnerRow
   }
 
+  async function updateRunnerDepartment(id: string, departmentId: string | null, actorId: string): Promise<RunnerRow> {
+    await retryTransaction(db, async (tx) => {
+      const existing = await tx.get<RunnerRow>(
+        'SELECT * FROM runners WHERE tenant_id = $1 AND id = $2',
+        [tenantId, id],
+      )
+      if (existing === undefined) throw new HttpError(404, 'runner_not_found')
+      if (existing.status === 'revoked') {
+        throw new HttpError(400, 'runner_already_revoked', 'revoked runners cannot be reassigned')
+      }
+      if (departmentId !== null) {
+        const dept = await tx.get<{ id: string }>(
+          'SELECT id FROM departments WHERE tenant_id = $1 AND id = $2',
+          [tenantId, departmentId],
+        )
+        if (dept === undefined) {
+          throw new HttpError(404, 'department_not_found', 'target department does not exist')
+        }
+      }
+      const updated = await tx.run(
+        "UPDATE runners SET department_id = $1 WHERE tenant_id = $2 AND id = $3 AND status <> 'revoked'",
+        [departmentId, tenantId, id],
+      )
+      if (updated !== 1) {
+        const latest = await tx.get<{ status: string }>(
+          'SELECT status FROM runners WHERE tenant_id = $1 AND id = $2',
+          [tenantId, id],
+        )
+        if (latest === undefined) throw new HttpError(404, 'runner_not_found')
+        throw new HttpError(400, 'runner_already_revoked', 'revoked runners cannot be reassigned')
+      }
+      await appendAuditInTransaction(tx, tenantId, {
+        actorType: 'admin',
+        actorId,
+        action: 'runner.department_updated',
+        target: id,
+        detail: {
+          previousDepartmentId: existing.department_id,
+          departmentId,
+        },
+      })
+    }, { isolation: 'read_committed' })
+    return (await getRunner(id)) as RunnerRow
+  }
+
+  async function updateRunnerDepartmentAndStatus(
+    id: string,
+    departmentId: string | null,
+    status: 'active' | 'disabled',
+    actorId: string,
+  ): Promise<RunnerRow> {
+    await retryTransaction(db, async (tx) => {
+      const existing = await tx.get<RunnerRow>(
+        'SELECT * FROM runners WHERE tenant_id = $1 AND id = $2',
+        [tenantId, id],
+      )
+      if (existing === undefined) throw new HttpError(404, 'runner_not_found')
+      if (existing.status === 'revoked') {
+        throw new HttpError(400, 'runner_already_revoked', 'revoked runners cannot be modified')
+      }
+      if (departmentId !== null) {
+        const dept = await tx.get<{ id: string }>(
+          'SELECT id FROM departments WHERE tenant_id = $1 AND id = $2',
+          [tenantId, departmentId],
+        )
+        if (dept === undefined) {
+          throw new HttpError(404, 'department_not_found', 'target department does not exist')
+        }
+      }
+      const updated = await tx.run(
+        "UPDATE runners SET department_id = $1, status = $2, revoked_at = NULL WHERE tenant_id = $3 AND id = $4 AND status <> 'revoked'",
+        [departmentId, status, tenantId, id],
+      )
+      if (updated !== 1) {
+        const latest = await tx.get<{ status: string }>(
+          'SELECT status FROM runners WHERE tenant_id = $1 AND id = $2',
+          [tenantId, id],
+        )
+        if (latest === undefined) throw new HttpError(404, 'runner_not_found')
+        throw new HttpError(400, 'runner_already_revoked', 'revoked runners cannot be modified')
+      }
+      await appendAuditInTransaction(tx, tenantId, {
+        actorType: 'admin',
+        actorId,
+        action: 'runner.department_updated',
+        target: id,
+        detail: {
+          previousDepartmentId: existing.department_id,
+          departmentId,
+        },
+      })
+      await appendAuditInTransaction(tx, tenantId, {
+        actorType: 'admin',
+        actorId,
+        action: 'runner.updated',
+        target: id,
+        detail: { status },
+      })
+    }, { isolation: 'read_committed' })
+    return (await getRunner(id)) as RunnerRow
+  }
+
   async function listActiveRunCountsByRunner(): Promise<Map<string, number>> {
     const rows = await db.all<{ runner_id: string; n: number }>(
       `SELECT runner_id, COUNT(*) AS n
@@ -273,7 +384,8 @@ export function createAutomationRunnerOps(base: AutomationBaseContext, shared: A
     const parentById = new Map(deptRows.map((d) => [d.id, d.parent_id]))
     return (userDeptId: string | null, runnerDeptId: string | null): boolean => {
       if (runnerDeptId === null || runnerDeptId === '') return true
-      if (userDeptId === null || userDeptId === '') return false
+      if (!parentById.has(runnerDeptId)) return false
+      if (userDeptId === null || userDeptId === '' || !parentById.has(userDeptId)) return false
       const seen = new Set<string>()
       let cur: string | null = userDeptId
       while (cur !== null && !seen.has(cur)) {
@@ -490,6 +602,8 @@ export function createAutomationRunnerOps(base: AutomationBaseContext, shared: A
     registerRunner,
     authenticateRunnerProof,
     updateRunnerStatus,
+    updateRunnerDepartment,
+    updateRunnerDepartmentAndStatus,
     listActiveRunCountsByRunner,
     diagnoseRunnerDispatch,
     diagnoseQueuedRuns,

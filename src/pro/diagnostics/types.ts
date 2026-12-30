@@ -149,6 +149,14 @@ export interface DiagnosticsPluginOpsSummary {
   readonly recent: DiagnosticsPluginOpItem[]
 }
 
+export interface DiagnosticsSecurityAuditSummary {
+  readonly fileCount: number
+  readonly eventCount: number
+  readonly byAction: Record<string, number>
+  readonly latestEventId?: string
+  readonly latestAt?: string
+}
+
 export type RedactionCategory =
   | 'secret'
   | 'path'
@@ -240,6 +248,7 @@ export interface DiagnosticsSnapshot {
   readonly knowledge: DiagnosticsKnowledgeSummary
   readonly agentRuntime: Record<string, unknown> | null
   readonly denialsSummary: Record<string, number>
+  readonly securityAudit?: DiagnosticsSecurityAuditSummary
   readonly permissions: Record<string, string> | null
   readonly performance: DiagnosticsPerformanceSnapshot
   readonly crashes: DiagnosticsCrashSummary

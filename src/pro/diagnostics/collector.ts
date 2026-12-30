@@ -1,13 +1,9 @@
 import {
   accessSync,
-  closeSync,
   constants,
   existsSync,
-  fstatSync,
-  openSync,
   readdirSync,
   readFileSync,
-  readSync,
   statfsSync,
   statSync,
 } from 'node:fs'
@@ -18,6 +14,8 @@ import { readLinuxSandboxFallbackStatus } from './linux-sandbox.ts'
 import { runConnectivityProbes, type ConnectivityProbeTarget } from './probes.ts'
 import { createRedactor, type Redactor } from './redactor.ts'
 import type { DiagnosticsLogHealth, DiagnosticsRecorder } from './ring-buffer.ts'
+import { collectSecurityAuditLogs, formatSecurityAuditMarkdownLine } from './security-audit.ts'
+import { readTailUtf8Safe } from './tail-read.ts'
 import type {
   DiagnosticsCrashSummary,
   DiagnosticsEvent,
@@ -95,6 +93,7 @@ export interface CollectedDiagnosticsBundle {
   readonly crashLogs: Array<{ readonly name: string; readonly content: string }>
   readonly pluginOpsLog: string | null
   readonly recorderLogContents: Array<{ readonly name: string; readonly content: string }>
+  readonly securityAuditLogs: Array<{ readonly name: string; readonly content: string }>
 }
 
 const MAX_DIR_SCAN_ENTRIES = 5_000
@@ -108,30 +107,7 @@ function bytesToMb(bytes: number): number {
 }
 
 function readTailUtf8(filePath: string, maxBytes = MAX_TAIL_BYTES): string {
-  let fd: number | undefined
-  try {
-    fd = openSync(filePath, 'r')
-    const size = fstatSync(fd).size
-    if (size <= 0) return ''
-    const length = Math.min(size, maxBytes)
-    const offset = size - length
-    const buf = Buffer.allocUnsafe(length)
-    const bytesRead = readSync(fd, buf, 0, length, offset)
-    const slice = buf.subarray(0, bytesRead)
-    if (offset > 0) {
-      const newline = slice.indexOf(0x0a)
-      if (newline >= 0 && newline + 1 < slice.length) {
-        return slice.subarray(newline + 1).toString('utf8')
-      }
-    }
-    return slice.toString('utf8')
-  } catch {
-    return ''
-  } finally {
-    if (fd !== undefined) {
-      try { closeSync(fd) } catch { /* ignore */ }
-    }
-  }
+  return readTailUtf8Safe(filePath, maxBytes)
 }
 
 function isDirWritable(targetPath: string): boolean {
@@ -683,6 +659,7 @@ export async function collectDiagnostics(input: CollectDiagnosticsInput): Promis
   const enterprise = sanitizeEnterpriseDiagnostics(input.enterpriseDiagnostics, input.privacyLevel, redactor)
   const { summary: knowledge, dirTotalBytes: knowledgeDirTotalBytes } = await collectKnowledgeSummary(input.dshHome, redactor)
   const denialsSummary = collectDenialsSummary(input.dshHome)
+  const { summary: securityAudit, logs: securityAuditLogs } = collectSecurityAuditLogs(input.clientHome, redactor)
   const { summary: crashes, logs: crashLogs } = collectCrashLogs(input.crashLogsDir, redactor)
   const { summary: pluginOperations, jsonl: pluginOpsLog } = collectPluginOperations(input.pluginOperationsDir, redactor)
   await input.recorder.flush()
@@ -831,6 +808,7 @@ export async function collectDiagnostics(input: CollectDiagnosticsInput): Promis
     knowledge,
     agentRuntime,
     denialsSummary,
+    securityAudit,
     permissions,
     performance,
     crashes,
@@ -847,6 +825,7 @@ export async function collectDiagnostics(input: CollectDiagnosticsInput): Promis
     crashLogs,
     pluginOpsLog,
     recorderLogContents,
+    securityAuditLogs,
   }
 }
 
@@ -963,6 +942,8 @@ export function renderDiagnosticsSummaryMarkdown(snapshot: DiagnosticsSnapshot, 
     lines.push(`  - ${zh('最新错误', 'Latest error')}: ${snapshot.crashes.latestHeadline}`)
   }
   lines.push(`- ${zh('插件操作历史', 'Plugin operations')}: ${String(snapshot.pluginOperations.count)} (${zh('失败', 'failed')} ${String(snapshot.pluginOperations.failedCount)})`)
+  const secAuditLine = formatSecurityAuditMarkdownLine(snapshot.securityAudit, zh)
+  if (secAuditLine !== undefined) lines.push(secAuditLine)
   const eventsTail = snapshot.recentEvents.slice(-15)
   if (eventsTail.length > 0) {
     lines.push(`- ${zh('最近事件', 'Recent events')}:`)
@@ -1001,6 +982,9 @@ export function buildDiagnosticsZipBundle(bundle: CollectedDiagnosticsBundle, ma
   }
   for (const crash of bundle.crashLogs) {
     entries.push({ name: `logs/${crash.name}`, data: crash.content })
+  }
+  for (const secLog of bundle.securityAuditLogs) {
+    entries.push({ name: `logs/security-audit/${secLog.name}`, data: secLog.content })
   }
   return createDeflatedZip(entries, { maxTotalBytes })
 }

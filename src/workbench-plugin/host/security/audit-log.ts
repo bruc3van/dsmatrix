@@ -21,7 +21,8 @@ const KEEP_ENTERPRISE_QUEUE_LINES = 400
 const QUEUE_LOCK_STALE_MS = 10_000
 const QUEUE_LOCK_WAIT_ARRAY = new Int32Array(new SharedArrayBuffer(4))
 
-function withQueueFileLock<T>(queueFilePath: string, fn: () => T): T {
+export function withQueueFileLock<T>(queueFilePath: string, fn: () => T): T {
+  mkdirSync(dirname(queueFilePath), { recursive: true })
   const lockPath = `${queueFilePath}.lock`
   const deadline = Date.now() + 2_000
   let acquired = false

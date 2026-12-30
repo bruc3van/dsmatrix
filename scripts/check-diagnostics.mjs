@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -230,9 +230,34 @@ async function main() {
     const kbDir = join(dshHome, 'knowledge')
     const crashDir = join(tempRoot, 'crashes')
     const opsDir = join(tempRoot, 'plugin-ops')
+    const secAuditDir = join(clientHome, 'security-audit')
     mkdirSync(join(kbDir, '.objects'), { recursive: true })
     mkdirSync(crashDir, { recursive: true })
     mkdirSync(opsDir, { recursive: true })
+    mkdirSync(secAuditDir, { recursive: true })
+    writeFileSync(
+      join(secAuditDir, '2026-12-30.jsonl'),
+      `${JSON.stringify({
+        eventId: 'sec_diag_001',
+        at: '2026-12-30T10:00:00.000Z',
+        action: 'security.blocked',
+        source: 'personal-soft',
+        ruleId: 'builtin.ssh.dir',
+        category: 'file',
+        tool: 'read',
+        note: `blocked /Users/${SECRET_MAC_USER}/.ssh/id_rsa with ${SECRET_DSMATRIX}`,
+      })}\n${JSON.stringify({
+        at: '2026-12-30T10:05:00.000Z',
+        action: 'toString',
+        ruleId: 'malformed',
+      })}\n`,
+    )
+    // Symlinked audit file, directory ending with .jsonl, and single-line >64KB secret must be safely excluded/dropped.
+    const symlinkTarget = join(tempRoot, 'outside-secret.txt')
+    writeFileSync(symlinkTarget, `SYMLINK_SECRET=${SECRET_DSMATRIX}\n`)
+    mkdirSync(join(secAuditDir, '2026-12-29.jsonl'), { recursive: true })
+    writeFileSync(join(secAuditDir, '2026-12-28.jsonl'), `sk-dsmatrix-${'A'.repeat(70 * 1024)}`)
+    symlinkSync(symlinkTarget, join(secAuditDir, '2026-12-31.jsonl'))
 
     writeFileSync(join(kbDir, '.desired-spaces.json'), JSON.stringify({
       version: 1,
@@ -371,6 +396,16 @@ async function main() {
     assert.ok('redaction-report.json' in anonParsed.files)
     assert.ok(Object.keys(anonParsed.files).some(k => k.startsWith('logs/crash-')))
     assert.ok('logs/plugin-operations.jsonl' in anonParsed.files)
+    assert.ok('logs/security-audit/2026-12-30.jsonl' in anonParsed.files, 'diagnostics zip must include security-audit JSONL logs')
+    assert.equal('logs/security-audit/2026-12-31.jsonl' in anonParsed.files, false, 'symlinked audit log must be skipped')
+    assert.equal('logs/security-audit/2026-12-29.jsonl' in anonParsed.files, false, 'directory ending with .jsonl must be skipped')
+    assert.equal('logs/security-audit/2026-12-28.jsonl' in anonParsed.files, false, 'truncated single-line >64KB tail must be dropped')
+    assert.equal(anonBundle.snapshot.securityAudit?.eventCount, 2)
+    assert.equal(anonBundle.snapshot.securityAudit?.latestEventId, undefined, 'newer record without eventId must clear stale latestEventId')
+    assert.equal(anonBundle.snapshot.securityAudit?.byAction['security.blocked'], 1)
+    assert.equal(anonBundle.snapshot.securityAudit?.byAction['unknown'], 1, 'prototype/invalid action names must bucket into unknown')
+    assert.equal(Object.hasOwn(anonBundle.snapshot.securityAudit?.byAction ?? {}, 'toString'), false)
+    assert.equal(anonBundle.summaryMarkdown.includes('sec_diag_001'), false)
 
     const anonAllText = [anonBundle.summaryMarkdown, ...Object.values(anonParsed.files)].join('\n')
     for (const secret of alwaysForbidden) {

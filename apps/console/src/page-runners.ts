@@ -37,6 +37,11 @@ function isTokenExhausted(tok: Pick<RunnerTokenRecord, 'max_uses' | 'used_count'
   return tok.max_uses !== null && tok.used_count >= tok.max_uses
 }
 
+function isMissingDept(row: { department_id: string | null; departmentName?: string | null; departmentMissing?: boolean }): boolean {
+  return row.departmentMissing === true
+    || (row.department_id !== null && row.department_id !== '' && (row.departmentName ?? null) === null)
+}
+
 export async function render(ctx: ConsoleContext): Promise<void> {
   const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const canSys = ctx.canManageSystem()
@@ -310,6 +315,62 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     })
   }
 
+  const openScopeDialog = (runner: RunnerRecord): void => {
+    const missingDept = isMissingDept(runner)
+    const initialDeptId = runner.department_id ?? ''
+    let nextDeptId = initialDeptId
+    let scopeOptions: Array<[string, string]> = deptOptions
+    if (missingDept && runner.department_id !== null) {
+      scopeOptions = [[runner.department_id, tf('{id}（部门已删除，请重新选择）', { id: runner.department_id })], ...deptOptions]
+    } else if (runner.department_id !== null && runner.department_id !== '' && !deptOptions.some(([v]) => v === runner.department_id)) {
+      scopeOptions = [[runner.department_id, runner.departmentName ?? runner.department_id], ...deptOptions]
+    }
+    const deptErr = h('div', { class: 'error', role: 'alert' })
+    const deptSelect = select(scopeOptions, nextDeptId, (val) => {
+      nextDeptId = val
+      setFieldError(deptSelect, deptErr, '')
+    }, t('作用域'))
+    deptSelect.setAttribute('data-modal-autofocus', '')
+
+    void openDialog({
+      title: t('调整节点作用域'),
+      compact: true,
+      isDirty: () => nextDeptId !== initialDeptId,
+      build: (close) => ({
+        body: [
+          missingDept
+            ? callout('warn', tf('该执行节点原绑定的部门（{id}）已被删除，导致无法领取部门任务；请重新选择有效部门或调整为全组织共享。', { id: runner.department_id ?? '' }))
+            : null,
+          h('p', {}, tf('调整执行节点「{name}」的任务作用域。', { name: runner.name })),
+          field(t('作用域'), deptSelect, t('选择全组织共享或绑定至指定部门（含子部门）'), deptErr),
+        ].filter(Boolean),
+        actions: [
+          button(t('取消'), { onclick: () => close() }),
+          button(t('保存'), {
+            kind: 'primary',
+            onclick: (ev) => {
+              if (missingDept && nextDeptId === runner.department_id) {
+                setFieldError(deptSelect, deptErr, t('原部门已删除，请重新选择有效部门或全组织共享'))
+                deptSelect.focus()
+                return
+              }
+              setFieldError(deptSelect, deptErr, '')
+              const btn = ev.currentTarget as HTMLButtonElement
+              void busy(btn, async () => {
+                await api('PATCH', `/admin/api/runners/${encodeURIComponent(runner.id)}`, {
+                  departmentId: nextDeptId || null,
+                })
+                toast(t('节点作用域已更新'))
+                close(true)
+                await ctx.refresh()
+              })
+            },
+          }),
+        ],
+      }),
+    })
+  }
+
   const changeRunnerStatus = async (runner: RunnerRecord, status: 'active' | 'disabled' | 'revoked'): Promise<void> => {
     if (status === 'revoked') {
       const ok = await confirmAction({
@@ -362,6 +423,23 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     h('div', { class: 'kpi' }, h('div', { class: 'kpi-label' }, t('有效注册令牌')), h('div', { class: 'kpi-value num' }, String(validTokensCount))),
     h('div', { class: 'kpi' }, h('div', { class: 'kpi-label' }, t('执行中任务')), h('div', { class: 'kpi-value num' }, String(totalActiveRuns))))
 
+  const renderScopeCell = (row: { department_id: string | null; departmentName?: string | null; departmentMissing?: boolean }): HTMLElement | string => {
+    if (isMissingDept(row)) {
+      return h('div', {},
+        badge(t('部门绑定已失效'), 'bad'),
+        h('div', { class: 'cell-sub mono' }, row.department_id ?? ''))
+    }
+    return row.departmentName ?? t('全组织共享')
+  }
+
+  const missingDeptRunnersCount = activeNonRevoked.filter((r) => isMissingDept(r)).length
+  const missingDeptTokensCount = data.tokens.filter((tok) => (
+    tok.revoked_at === null
+    && !isTokenExhausted(tok)
+    && (tok.expires_at === null || tok.expires_at > Date.now())
+    && isMissingDept(tok)
+  )).length
+
   const runnersTable = table<RunnerRecord>(
     [
       {
@@ -370,7 +448,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           h('div', { class: 'cell-title' }, row.name),
           h('div', { class: 'cell-sub mono' }, row.id)),
       },
-      { label: t('作用域'), cell: (row) => row.departmentName ?? t('全组织共享') },
+      { label: t('作用域'), cell: (row) => renderScopeCell(row) },
       {
         label: t('节点标签'),
         cell: (row) => row.labels.length > 0
@@ -391,6 +469,10 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           if (row.status === 'revoked') return '—'
           const btns = []
           if (canSys) {
+            btns.push(button(t('调整作用域'), {
+              kind: 'small',
+              onclick: () => openScopeDialog(row),
+            }))
             btns.push(button(row.status === 'active' ? t('停用') : t('恢复启用'), {
               kind: 'small',
               onclick: (ev) => {
@@ -424,7 +506,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   const tokensTable = table<RunnerTokenRecord>(
     [
       { label: t('令牌名称'), cell: (row) => row.name },
-      { label: t('作用域'), cell: (row) => row.departmentName ?? t('全组织共享') },
+      { label: t('作用域'), cell: (row) => renderScopeCell(row) },
       {
         label: t('节点标签'),
         cell: (row) => row.labels.length > 0
@@ -478,9 +560,21 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     ? callout('warn', t('已签发有效注册令牌，但当前尚无在线执行节点。定时任务会一直处于排队状态，请在目标主机或 Docker 宿主机运行节点接入命令并确认心跳上线。'))
     : null
 
+  const missingDeptGuidance = missingDeptRunnersCount > 0 || missingDeptTokensCount > 0
+    ? callout('warn', canSys
+      ? tf('检测到 {runners} 台执行节点、{tokens} 个有效注册令牌绑定的部门已删除，关联的部门任务可能静默滞留；请点击「调整作用域」重新归属部门或撤销失效令牌。', {
+        runners: missingDeptRunnersCount,
+        tokens: missingDeptTokensCount,
+      })
+      : tf('检测到 {runners} 台执行节点、{tokens} 个有效注册令牌绑定的部门已删除，关联的部门任务可能静默滞留；请联系系统管理员调整作用域或撤销失效令牌。', {
+        runners: missingDeptRunnersCount,
+        tokens: missingDeptTokensCount,
+      }))
+    : null
+
   const tokensDetails = h('details', {
     class: 'schedule-advanced',
-    ...(validTokensCount > 0 && onlineCount === 0 ? { open: '' } : {}),
+    ...((validTokensCount > 0 && onlineCount === 0) || missingDeptTokensCount > 0 ? { open: '' } : {}),
   },
   h('summary', { class: 'schedule-advanced-summary' }, tf('注册令牌管理（有效 {valid} / 共 {total}）', { valid: validTokensCount, total: data.tokens.length })),
   h('div', { class: 'runner-tokens-body' }, tokensTable))
@@ -495,6 +589,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     }),
     executionResourcesNavTabs('runners'),
     kpis,
+    missingDeptGuidance,
     offlineGuidance,
     roleBanner,
     panel({ title: t('已注册节点'), body: runnersTable, flush: true }),

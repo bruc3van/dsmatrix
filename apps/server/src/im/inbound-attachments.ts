@@ -1,14 +1,17 @@
 /**
- * Persistence and validation helpers for inbound IM image attachments
+ * Persistence and validation helpers for inbound IM image and document attachments
  * stored in `run_input_attachments` and backed by the content-addressed artifact pool.
  * @module @dsmatrix/server/im/inbound-attachments
  */
 
 import {
+  buildSafeInboundFileName,
   buildSafeInboundImageName,
   MAX_INBOUND_ATTACHMENTS_PER_MESSAGE,
+  MAX_INBOUND_FILE_BYTES,
   MAX_INBOUND_IMAGE_BYTES,
   MAX_INBOUND_TOTAL_BYTES,
+  sniffInboundFileMime,
   sniffInboundImageMime,
   type CanonicalInboundAttachment,
 } from '@dsmatrix/im-adapters'
@@ -43,6 +46,17 @@ export interface RunInputAttachmentRow {
   created_at: number
 }
 
+function truncatePreservingExt(rawName: string, maxLen = 128): string {
+  const trimmed = rawName.trim()
+  if (trimmed.length <= maxLen) return trimmed
+  const dot = trimmed.lastIndexOf('.')
+  if (dot > 0 && dot < trimmed.length - 1 && trimmed.length - dot <= 16) {
+    const ext = trimmed.slice(dot)
+    return `${trimmed.slice(0, Math.max(1, maxLen - ext.length))}${ext}`
+  }
+  return trimmed.slice(0, maxLen)
+}
+
 export function parseWireInboundAttachments(raw: unknown): CanonicalInboundAttachment[] {
   if (!Array.isArray(raw)) return []
   const out: CanonicalInboundAttachment[] = []
@@ -53,17 +67,20 @@ export function parseWireInboundAttachments(raw: unknown): CanonicalInboundAttac
     const kind = rec['kind'] === 'file' ? 'file' : rec['kind'] === 'image' ? 'image' : undefined
     const ref = typeof rec['ref'] === 'string' ? rec['ref'].trim().slice(0, 256) : ''
     if (kind === undefined || ref === '') continue
-    const name = typeof rec['name'] === 'string' && rec['name'].trim() !== '' ? rec['name'].trim().slice(0, 128) : undefined
+    const name = typeof rec['name'] === 'string' && rec['name'].trim() !== '' ? truncatePreservingExt(rec['name'], 128) : undefined
     const mimeType = typeof rec['mimeType'] === 'string' && rec['mimeType'].trim() !== '' ? rec['mimeType'].trim().slice(0, 100) : undefined
     const sizeBytes = typeof rec['sizeBytes'] === 'number' && Number.isFinite(rec['sizeBytes']) && rec['sizeBytes'] >= 0
       ? Math.floor(rec['sizeBytes'])
       : undefined
-    const dataBase64 = typeof rec['dataBase64'] === 'string' && rec['dataBase64'].length > 0 && rec['dataBase64'].length <= MAX_WIRE_BASE64_CHARS
-      ? rec['dataBase64']
+    const rawBase64 = rec['dataBase64']
+    const base64TooLarge = typeof rawBase64 === 'string' && rawBase64.length > MAX_WIRE_BASE64_CHARS
+    const dataBase64 = typeof rawBase64 === 'string' && rawBase64.length > 0 && !base64TooLarge
+      ? rawBase64
       : undefined
-    const downloadError = typeof rec['downloadError'] === 'string' && rec['downloadError'].trim() !== ''
+    const rawError = typeof rec['downloadError'] === 'string' && rec['downloadError'].trim() !== ''
       ? rec['downloadError'].trim().slice(0, 160)
       : undefined
+    const downloadError = rawError ?? (base64TooLarge ? (kind === 'file' ? 'file_too_large' : 'image_too_large') : undefined)
     out.push({
       kind,
       ref,
@@ -77,7 +94,7 @@ export function parseWireInboundAttachments(raw: unknown): CanonicalInboundAttac
   return out
 }
 
-export async function ingestInboundImageAttachments(
+export async function ingestInboundAttachments(
   db: Db,
   tenantId: string,
   artifactsDir: string,
@@ -96,29 +113,46 @@ export async function ingestInboundImageAttachments(
       failed.push({ ref: att.ref, error: att.downloadError })
       continue
     }
-    if (att.kind !== 'image' || att.dataBase64 === undefined || att.dataBase64 === '') {
-      failed.push({ ref: att.ref, error: 'missing_image_data' })
+    const isFile = att.kind === 'file'
+    if (att.dataBase64 === undefined || att.dataBase64 === '') {
+      failed.push({ ref: att.ref, error: isFile ? 'missing_file_data' : 'missing_image_data' })
       continue
     }
     const buf = Buffer.from(att.dataBase64, 'base64')
     if (buf.byteLength === 0) {
-      failed.push({ ref: att.ref, error: 'image_empty' })
+      failed.push({ ref: att.ref, error: isFile ? 'file_empty' : 'image_empty' })
       continue
     }
-    if (buf.byteLength > MAX_INBOUND_IMAGE_BYTES) {
-      failed.push({ ref: att.ref, error: 'image_too_large' })
+    const maxSingle = isFile ? MAX_INBOUND_FILE_BYTES : MAX_INBOUND_IMAGE_BYTES
+    if (buf.byteLength > maxSingle) {
+      failed.push({ ref: att.ref, error: isFile ? 'file_too_large' : 'image_too_large' })
       continue
     }
     if (totalBytes + buf.byteLength > MAX_INBOUND_TOTAL_BYTES) {
       failed.push({ ref: att.ref, error: 'total_attachments_too_large' })
       continue
     }
-    const mimeType = sniffInboundImageMime(buf)
-    if (mimeType === undefined) {
-      failed.push({ ref: att.ref, error: 'unsupported_image_format' })
-      continue
+    let mimeType: string
+    let fileName: string
+    if (isFile) {
+      const sniffed = sniffInboundFileMime(buf, att.name, att.mimeType)
+      if (sniffed === undefined) {
+        failed.push({ ref: att.ref, error: 'unsupported_file_format' })
+        continue
+      }
+      mimeType = sniffed.mimeType
+      fileName = sniffed.kind === 'image'
+        ? buildSafeInboundImageName(att.ref, sniffed.mimeType, i, att.name)
+        : buildSafeInboundFileName(att.ref, sniffed.ext, i, att.name)
+    } else {
+      const imgMime = sniffInboundImageMime(buf)
+      if (imgMime === undefined) {
+        failed.push({ ref: att.ref, error: 'unsupported_image_format' })
+        continue
+      }
+      mimeType = imgMime
+      fileName = buildSafeInboundImageName(att.ref, imgMime, i, att.name)
     }
-    const fileName = buildSafeInboundImageName(att.ref, mimeType, i, att.name)
     const blob = await putArtifactBlobFromBuffer(db, tenantId, artifactsDir, buf)
     totalBytes += blob.sizeBytes
     stored.push({
@@ -130,6 +164,8 @@ export async function ingestInboundImageAttachments(
   }
   return { stored, failed }
 }
+
+export const ingestInboundImageAttachments = ingestInboundAttachments
 
 export async function attachInputAttachmentsToRun(
   db: Db,
@@ -235,22 +271,42 @@ export function buildDefaultImagePrompt(count: number): string {
   return `用户发送了 ${String(count)} 张图片，请结合图片内容理解用户意图并回复。`
 }
 
+export function buildDefaultAttachmentPrompt(stored: readonly StoredInboundAttachment[]): string {
+  const imageCount = stored.filter((item) => item.mimeType.startsWith('image/')).length
+  const fileCount = stored.length - imageCount
+  if (fileCount === 0) return buildDefaultImagePrompt(imageCount)
+  if (imageCount === 0) {
+    return `用户发送了 ${String(fileCount)} 个文件附件，请阅读文件内容并结合理解用户意图后回复。`
+  }
+  return `用户发送了 ${String(imageCount)} 张图片和 ${String(fileCount)} 个文件附件，请结合内容理解用户意图并回复。`
+}
+
 export function formatInboundAttachmentFailureNotice(
   provider: ImProvider,
   failed: readonly FailedInboundAttachment[],
 ): string {
   const hasFeishuScope = provider === 'feishu' && failed.some((f) => f.error === 'missing_scope:im:message:readonly')
   if (hasFeishuScope) {
-    return '飞书机器人缺少消息资源读取权限（im:message:readonly），无法下载您发送的图片。请联系管理员在管理控制台「IM 机器人」点击「连接诊断」并补充授权后发布新版本。'
+    return '飞书机器人缺少消息资源读取权限（im:message:readonly），无法下载您发送的附件。请联系管理员在管理控制台「IM 机器人」点击「连接诊断」并补充授权后发布新版本。'
   }
-  if (failed.some((f) => f.error === 'image_too_large' || f.error === 'total_attachments_too_large')) {
-    return '图片体积超过限制（单张最大 10 MB，单条消息合计最大 16 MB），请压缩后重新发送。'
+  if (failed.some((f) => f.error === 'image_too_large' || f.error === 'file_too_large' || f.error === 'total_attachments_too_large')) {
+    return '附件体积超过限制（单个最大 10 MB，单条消息合计最大 16 MB），请压缩或拆分后重新发送。'
+  }
+  if (failed.some((f) => f.error === 'file_empty' || f.error === 'image_empty')) {
+    return '附件为空文件，请检查后重新发送。'
+  }
+  if (failed.some((f) => f.error === 'wecom_decrypt_failed' || f.error === 'weixin_decrypt_failed')) {
+    return '附件解密失败，请检查机器人密钥配置或稍后重试。'
+  }
+  if (failed.some((f) => f.error === 'unsupported_file_format')) {
+    return '暂不支持该文件格式（当前支持图片 PNG/JPEG/WebP/GIF，文档 PDF/DOCX/XLSX/PPTX/TXT/MD/CSV/TSV/JSON/YAML/XML），请转换格式后重试。'
   }
   if (failed.some((f) => f.error === 'unsupported_image_format')) {
     return '暂不支持该图片格式（当前支持 PNG、JPEG、WebP、GIF），请转换格式后重试。'
   }
-  const detail = failed.map((f) => f.error).filter(Boolean).slice(0, 2).join('、')
-  return detail !== '' ? `图片下载失败（${detail}），请稍后重试。` : '图片下载失败，请稍后重试。'
+  const safeCodeRe = /^(?:feishu_resource_[A-Za-z0-9_]+|dingtalk_(?:download_url|file_http|image_http)_\d+|wecom_(?:file_http|image_http)_\d+|weixin_cdn_http_\d+|unsafe_cdn_url|media_download_failed|missing_(?:file|image)_data)$/u
+  const detail = failed.map((f) => f.error).filter((code) => safeCodeRe.test(code)).slice(0, 2).join('、')
+  return detail !== '' ? `附件下载失败（${detail}），请稍后重试。` : '附件下载失败，请稍后重试。'
 }
 
 export async function prepareAuthorizedInboundAttachments(params: {
@@ -268,7 +324,7 @@ export async function prepareAuthorizedInboundAttachments(params: {
   if (params.attachments === undefined || params.attachments.length === 0) {
     return { abort: false, stored: [], failed: [], effectiveText: baseText }
   }
-  const { stored, failed } = await ingestInboundImageAttachments(
+  const { stored, failed } = await ingestInboundAttachments(
     params.db,
     params.tenantId,
     params.artifactsDir,
@@ -281,9 +337,9 @@ export async function prepareAuthorizedInboundAttachments(params: {
       notice: formatInboundAttachmentFailureNotice(params.provider, failed),
     }
   }
-  let effectiveText = baseText !== '' ? baseText : (stored.length > 0 ? buildDefaultImagePrompt(stored.length) : '')
+  let effectiveText = baseText !== '' ? baseText : (stored.length > 0 ? buildDefaultAttachmentPrompt(stored) : '')
   if (failed.length > 0) {
-    effectiveText = `${effectiveText}\n\n[提示：有 ${String(failed.length)} 张图片未能成功下载：${failed.map((f) => f.error).join('、')}]`
+    effectiveText = `${effectiveText}\n\n[提示：有 ${String(failed.length)} 个附件未能成功下载：${failed.map((f) => f.error).join('、')}]`
   }
   return { abort: false, stored, failed, effectiveText }
 }

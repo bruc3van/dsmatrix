@@ -13,6 +13,7 @@ import { registerPrivacyAndRegressionsTests } from './checks/im-gateway/privacy-
 import { registerWechatCdnAndBarriersTests } from './checks/im-gateway/wechat-cdn-and-barriers.mjs'
 import { registerQueueIdempotencyTests } from './checks/im-gateway/queue-idempotency.mjs'
 import { registerInboundImagesTests } from './checks/im-gateway/inbound-images.mjs'
+import { registerInboundDocumentsTests } from './checks/im-gateway/inbound-documents.mjs'
 
 export const IM_GATEWAY_SECTIONS = [
   'weixin-wecom',
@@ -21,6 +22,7 @@ export const IM_GATEWAY_SECTIONS = [
   'wechat-cdn-and-barriers',
   'queue-idempotency',
   'inbound-images',
+  'inbound-documents',
 ]
 
 const { listSections, sections } = parseSectionArgs('check-im-gateway', IM_GATEWAY_SECTIONS)
@@ -35,5 +37,6 @@ if (listSections) {
     if (sections.has('wechat-cdn-and-barriers')) registerWechatCdnAndBarriersTests(sharedServerSecret)
     if (sections.has('queue-idempotency')) registerQueueIdempotencyTests(sharedServerSecret)
     if (sections.has('inbound-images')) registerInboundImagesTests(sharedServerSecret)
+    if (sections.has('inbound-documents')) registerInboundDocumentsTests(sharedServerSecret)
   })
 }

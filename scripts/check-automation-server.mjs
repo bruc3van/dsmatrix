@@ -22,12 +22,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test } from 'node:test'
 import {
-  API,
-  createDeviceProof,
-  DEVICE_ID_HEADER,
-  DEVICE_PROOF_HEADER,
-  PROTOCOL_HEADER,
-  PROTOCOL_VERSION,
+  API, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, PROTOCOL_HEADER, PROTOCOL_VERSION,
   RUNNER_ID_HEADER,
   RUNNER_LEASE_HEADER,
   RUNNER_PROOF_HEADER,
@@ -37,6 +32,7 @@ import { putArtifactBlobFromBuffer, runAutomationRetention } from '../apps/serve
 import { computeNextRunAt, previewScheduleRunsDetailed, resolveNextRunAt, validateScheduleExpr } from '../apps/server/src/automation-store.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
+import { registerDepartmentMissingTests } from './checks/automation-server/department-missing.mjs'
 import { attachScheduleSyncModule } from '../packages/enterprise-host-plugin/src/schedule-sync.ts'
 
 async function reqJson(base, method, path, body, headers = {}) {
@@ -1928,4 +1924,6 @@ describe('automation server (phase 1)', () => {
       rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
   })
+
+  registerDepartmentMissingTests({ reqJson })
 })

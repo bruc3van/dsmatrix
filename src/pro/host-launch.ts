@@ -1,5 +1,7 @@
+import { randomBytes } from 'node:crypto'
 import { app } from 'electron'
 import { CONTROL_BRIDGE_SOCKET_ENV, CONTROL_BRIDGE_TOKEN_ENV } from '@dsmatrix/protocol'
+import { SECURITY_SESSION_NONCE_ENV } from '../workbench-plugin/host/security/session-allowances.ts'
 import type { UserControlBridgeHandle } from '@dsmatrix/runner/user-control-bridge'
 import { DESKTOP_PROFILE, profileDir as resolveProfileDir } from '@dsmatrix/runtime-reconciler'
 import {
@@ -54,6 +56,7 @@ export interface HostLaunchState {
   activeHostEffectivePython: 'bundled' | 'local' | 'missing' | undefined
   activeHostProxySignature: string | undefined
   activeHostRegistrySignature: string | undefined
+  activeSecuritySessionNonce: string | undefined
   nodeModeRestartRequired: boolean
   agentRuntimeRestartPending: boolean
   lastHostBaseEnv: NodeJS.ProcessEnv | undefined
@@ -285,6 +288,14 @@ export function createHostLaunchOps(deps: HostLaunchDeps) {
       env['DSMATRIX_DEVICE_ID'] = activeDevId
     } else {
       Reflect.deleteProperty(env, 'DSMATRIX_DEVICE_ID')
+    }
+    if (!ent().active()) {
+      const nonce = randomBytes(16).toString('hex')
+      shared.activeSecuritySessionNonce = nonce
+      env[SECURITY_SESSION_NONCE_ENV] = nonce
+    } else {
+      shared.activeSecuritySessionNonce = undefined
+      Reflect.deleteProperty(env, SECURITY_SESSION_NONCE_ENV)
     }
     let launchEnv = env
     let runtimePatchFile: string | undefined

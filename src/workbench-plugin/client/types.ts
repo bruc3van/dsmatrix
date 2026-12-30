@@ -766,14 +766,8 @@ export interface SecurityGuardPolicyView {
   }
 }
 
-export interface SecurityGuardStateView {
-  enterprise: boolean
-  locked: boolean
-  localGuardrails: LocalSecurityGuardrailsView
-  effectivePolicy: SecurityGuardPolicyView
-  gatewayDlpSummary: { enabled: boolean; action: 'audit' | 'redact' | 'block' } | null
-  recentEvents: SecurityGuardEventView[]
-}
+import type { SecurityGuardStateView, SecuritySessionActionInput } from './security-types.ts'
+export type { SecurityGuardStateView, SecuritySessionActionInput, SecuritySessionAllowanceEntryView, SecuritySessionAllowancesView } from './security-types.ts'
 
 export interface DesktopBridge {
   platform: string
@@ -872,7 +866,7 @@ export interface DesktopBridge {
   }
   security?: {
     getState(): Promise<SecurityGuardStateView>
-    updateLocal(patch: Partial<LocalSecurityGuardrailsView>): Promise<
+    updateLocal(patch: Partial<LocalSecurityGuardrailsView> & { sessionAction?: SecuritySessionActionInput }): Promise<
       ({ ok: true } & SecurityGuardStateView) | { ok: false; error?: string }
     >
     clearLocalAudit?(): Promise<{ ok: boolean; removed?: number; error?: string }>

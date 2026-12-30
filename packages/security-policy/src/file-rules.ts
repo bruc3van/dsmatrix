@@ -53,6 +53,10 @@ export function isProtectedEnvFilename(fileName: string): boolean {
   return PROTECTED_ENV_BASENAME_RE.test(lower)
 }
 
+export function formatSessionPathAllowanceKey(action: FileAction, normalizedPath: string): string {
+  return `${action}:${normalizedPath}`
+}
+
 export function buildBuiltinFileRules(config: FilePolicyConfig | undefined): FileAccessRule[] {
   const rules: FileAccessRule[] = [
     // DSMatrix managed state protection is always enforced against agent tampering.
@@ -68,6 +72,14 @@ export function buildBuiltinFileRules(config: FilePolicyConfig | undefined): Fil
       id: 'builtin.dsmatrix.guardrails-config',
       pathPattern: '<clientHome>/security-guardrails.json',
       actions: ['write', 'delete'],
+      effect: 'deny',
+      source: 'builtin',
+      onNonInteractive: 'deny',
+    },
+    {
+      id: 'builtin.dsmatrix.session-allowances',
+      pathPattern: '<clientHome>/.security-session-state.json',
+      actions: ['read', 'write', 'delete'],
       effect: 'deny',
       source: 'builtin',
       onNonInteractive: 'deny',
@@ -541,6 +553,7 @@ const CORE_PRIVATE_KEY_RULE_IDS = new Set([
   'builtin.macos.keychains',
   'builtin.windows.crypto',
   'builtin.dsmatrix.hmac-salt',
+  'builtin.dsmatrix.session-allowances',
   'builtin.dsmatrix.enterprise-creds-read',
   'builtin.dsmatrix.enterprise-write',
 ])
@@ -566,6 +579,7 @@ const RULE_LABELS: Record<string, { zh: string; en: string }> = {
   'builtin.env.scoped-local': { zh: '工作区 .env.*.local 凭据防护', en: 'Workspace .env.*.local Protection' },
   'builtin.dsmatrix.hmac-salt': { zh: 'DSMatrix 安全盐值文件防护', en: 'DSMatrix Security Salt Protection' },
   'builtin.dsmatrix.guardrails-config': { zh: 'DSMatrix 安全配置文件防护', en: 'DSMatrix Guardrails Config Protection' },
+  'builtin.dsmatrix.session-allowances': { zh: 'DSMatrix 会话放行状态文件防护', en: 'DSMatrix Session Allowances State Protection' },
   'builtin.dsmatrix.audit-dir': { zh: 'DSMatrix 安全审计日志防护', en: 'DSMatrix Security Audit Log Protection' },
   'builtin.dsmatrix.enterprise-write': { zh: 'DSMatrix 企业受管目录防篡改', en: 'DSMatrix Managed Directory Protection' },
   'builtin.dsmatrix.enterprise-creds-read': { zh: 'DSMatrix 企业受管凭据防读取', en: 'DSMatrix Managed Credentials Protection' },
@@ -774,7 +788,11 @@ export function evaluateFileAccess(
   const winner = topMatch.rule
   const label = labelForFileRule(winner)
 
-  if (winner.effect === 'prompt' && context.sessionAllowedPaths?.has(resolved.normalizedForCompare) === true) {
+  if (
+    winner.effect === 'prompt'
+    && op.action === 'read'
+    && context.sessionAllowedPaths?.has(formatSessionPathAllowanceKey('read', resolved.normalizedForCompare)) === true
+  ) {
     return {
       effect: 'allow',
       ruleId: `${winner.id}.session-allowed`,
@@ -797,7 +815,7 @@ export function evaluateFileAccess(
     normalizedPath: resolved.normalizedForCompare,
     action: op.action,
     onNonInteractive: winner.onNonInteractive ?? 'deny',
-    allowSessionRemember: winner.effect === 'prompt' && !CORE_PRIVATE_KEY_RULE_IDS.has(winner.id),
+    allowSessionRemember: winner.effect === 'prompt' && op.action === 'read' && !CORE_PRIVATE_KEY_RULE_IDS.has(winner.id),
   }
 }
 

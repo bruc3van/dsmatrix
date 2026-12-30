@@ -10,6 +10,7 @@ export interface NetworkEvaluationResult {
   protocol: string
   addressClass?: NetworkAddressClass
   onNonInteractive: 'deny' | 'allow'
+  allowSessionRemember?: boolean
 }
 
 function parseIpv4(ip: string): number | undefined {
@@ -435,6 +436,7 @@ export function evaluateBrowserPoolEgressHostname(
 export function evaluateNetworkUrl(
   rawUrl: string,
   policy: NetworkEgressPolicy | undefined,
+  options?: { readonly sessionAllowedHosts?: ReadonlySet<string> },
 ): NetworkEvaluationResult {
   let parsed: URL
   try {
@@ -564,6 +566,19 @@ export function evaluateNetworkUrl(
 
     const remoteHttpEffect = policy?.remoteHttpEffect ?? 'allow'
     if (remoteHttpEffect !== 'allow') {
+      if (remoteHttpEffect === 'prompt' && options?.sessionAllowedHosts?.has(hostname) === true) {
+        return {
+          effect: 'allow',
+          ruleId: 'network.plaintext-http.session-allowed',
+          ruleNameZh: '远程明文 HTTP 访问限制',
+          ruleNameEn: 'Remote Plaintext HTTP Restriction',
+          hostname,
+          protocol,
+          ...(addressClass !== undefined ? { addressClass } : {}),
+          onNonInteractive: 'allow',
+          allowSessionRemember: true,
+        }
+      }
       return {
         effect: remoteHttpEffect,
         ruleId: 'network.plaintext-http',
@@ -573,6 +588,7 @@ export function evaluateNetworkUrl(
         protocol,
         ...(addressClass !== undefined ? { addressClass } : {}),
         onNonInteractive,
+        allowSessionRemember: remoteHttpEffect === 'prompt',
       }
     }
   }

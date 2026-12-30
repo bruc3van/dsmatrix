@@ -22,10 +22,11 @@ curl --fail http://127.0.0.1:8080/healthz
 
 - DSMatrix 镜像：`ghcr.io/__OWNER__/dsmatrix-server@sha256:__SERVER_DIGEST__`
 - PostgreSQL 镜像：`postgres@sha256:__POSTGRES_DIGEST__`（Linux AMD64）
-- 可选执行面镜像（需按需另行导入并配合 `--profile web` / `--profile runner` / `--profile browser` 启动；启用 `--profile web` 时须在 `.env` 中设置 `DSMATRIX_DOCKER_GID="$(stat -c '%g' /var/run/docker.sock)"` 以便非 root 编排服务访问 Docker socket）：
+- 可选执行面与渠道镜像（可通过 `scripts/package-offline-server.sh --profiles all` 或 `--profiles web,runner,browser,im` 一并打入离线包，或按需另行导入并配合 `--profile web` / `--profile runner` / `--profile browser` / `--profile im` 启动；启用 `--profile web` 时须在 `.env` 中设置 `DSMATRIX_DOCKER_GID="$(stat -c '%g' /var/run/docker.sock)"` 并按需配置 `DSMATRIX_ORCHESTRATOR_ALLOWED_RUNTIME_CLASSES`；启用 `--profile im` 时须配置 `DSMATRIX_IM_GATEWAY_URL` 与不少于 32 字节的 `DSMATRIX_IM_GATEWAY_TOKEN`）：
   - `ghcr.io/__OWNER__/dsmatrix-orchestrator:__VERSION__`（隔离容器编排代理，默认允许 `dsmatrix-offline/web:__VERSION__-amd64` 与 `dsmatrix-offline/virtual-desktop:__VERSION__-amd64`）
   - `ghcr.io/__OWNER__/dsmatrix-runner:__VERSION__`（后台定时任务执行节点，`--profile runner`）
   - `ghcr.io/__OWNER__/dsmatrix-web:__VERSION__`（单用户云端 Web 工作区镜像）
   - `ghcr.io/__OWNER__/dsmatrix-virtual-desktop:__VERSION__`（云端虚拟桌面镜像，对应变量 `DSMATRIX_VIRTUAL_DESKTOP_IMAGE`）
-  - `ghcr.io/__OWNER__/dsmatrix-browser-pool:__VERSION__`（云端隔离浏览器服务镜像，对应变量 `DSMATRIX_BROWSER_POOL_URL`）
+  - `ghcr.io/__OWNER__/dsmatrix-browser-pool:__VERSION__`（云端隔离浏览器服务镜像，对应变量 `DSMATRIX_BROWSER_POOL_URL`、`--profile browser`）
+  - `ghcr.io/__OWNER__/dsmatrix-im-gateway:__VERSION__`（独立隔离 IM 长连接网关镜像，对应变量 `DSMATRIX_IM_GATEWAY_URL`、`DSMATRIX_IM_GATEWAY_TOKEN`、`--profile im`）
 - [DSMatrix 发布说明](https://github.com/__OWNER__/dsmatrix/releases/tag/console-v__VERSION__)

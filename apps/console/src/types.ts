@@ -352,6 +352,7 @@ export interface ServiceAccountRecord {
   status: 'active' | 'disabled'
   department_id: string | null
   departmentName?: string | null
+  departmentMissing?: boolean
   owner_user_id: string | null
   ownerName?: string | null
   jobCount?: number
@@ -363,6 +364,7 @@ export interface RunnerRecord {
   id: string
   department_id: string | null
   departmentName?: string | null
+  departmentMissing?: boolean
   name: string
   labels: string[]
   max_concurrency: number
@@ -411,6 +413,7 @@ export interface ServiceAccountSummaryResponse {
     online: boolean
     departmentId: string | null
     departmentName: string | null
+    departmentMissing?: boolean
     labels: string[]
     maxConcurrency: number
     activeRuns: number
@@ -421,6 +424,7 @@ export interface RunnerTokenRecord {
   id: string
   department_id: string | null
   departmentName?: string | null
+  departmentMissing?: boolean
   name: string
   labels: string[]
   labels_json?: string

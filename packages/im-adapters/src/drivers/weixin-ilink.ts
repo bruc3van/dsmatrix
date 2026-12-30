@@ -11,7 +11,7 @@ import { createCipheriv, createHash, randomBytes } from 'node:crypto'
 import { assertSafeImEndpointUrl, isSafeWeixinBaseUrl, isSafeWeixinCdnUrl } from '../endpoint-guard.ts'
 import { formatMarkdownForProvider, renderEnvelopeAsMarkdown } from '../markdown.ts'
 import { adapterHttpRequest } from '../transport.ts'
-import { downloadWeixinInboundImages, extractWeixinInboundImages, isMediaDownloadAborted } from './inbound-driver-media.ts'
+import { downloadWeixinInboundMedia, extractWeixinInboundMedia, isMediaDownloadAborted } from './inbound-driver-media.ts'
 import type {
   AccountConnection,
   CanonicalInboundAttachment,
@@ -558,8 +558,8 @@ export function createWeixinIlinkDriver(): ImChannelDriver {
                 ? msg['message_id'].trim()
                 : `wxm_${String(msg['seq'] ?? Date.now())}`
               const text = extractInboundText(msg)
-              const imageSpecs = extractWeixinInboundImages(msg)
-              if (fromUserId === '' || (text === '' && imageSpecs.length === 0)) continue
+              const mediaSpecs = extractWeixinInboundMedia(msg)
+              if (fromUserId === '' || (text === '' && mediaSpecs.length === 0)) continue
               if (boundIlinkUserId !== '' && fromUserId !== boundIlinkUserId) {
                 console.warn(`[weixin-ilink] ignoring inbound message from unexpected sender for account ${account.accountId}`)
                 continue
@@ -569,10 +569,10 @@ export function createWeixinIlinkDriver(): ImChannelDriver {
                 break
               }
               let attachments: CanonicalInboundAttachment[] = []
-              if (imageSpecs.length > 0) {
+              if (mediaSpecs.length > 0) {
                 try {
-                  attachments = await downloadWeixinInboundImages({
-                    images: imageSpecs,
+                  attachments = await downloadWeixinInboundMedia({
+                    items: mediaSpecs,
                     apiBase,
                     cdnBase,
                     signal: abortController.signal,

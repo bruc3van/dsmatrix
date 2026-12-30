@@ -5,6 +5,7 @@ import type {
   SecurityGuardEventView,
   SecurityGuardPolicyView,
   SecurityGuardStateView,
+  SecuritySessionActionInput,
   TranslateFn,
 } from '../types.ts'
 
@@ -62,6 +63,17 @@ function boundaryLabel(mode: 'workspace' | 'allowlisted-roots' | 'host' | undefi
   return t('sec.boundary.host')
 }
 
+function sessionErrorMessage(code: string | undefined, t: TranslateFn): string {
+  switch (code) {
+    case 'session_not_active': return t('sec.session.err.notActive')
+    case 'rememberable_event_not_found': return t('sec.session.err.eventNotFound')
+    case 'locked_by_enterprise': return t('sec.session.err.locked')
+    case 'invalid_session_action': return t('sec.session.err.invalid')
+    case 'session_state_write_failed': return t('sec.session.err.writeFailed')
+    default: return t('sec.session.err.generic')
+  }
+}
+
 export function SecurityGuardrailsSection({
   mode,
   chinese,
@@ -75,6 +87,7 @@ export function SecurityGuardrailsSection({
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const [showAllEvents, setShowAllEvents] = useState(false)
   const [switchNotice, setSwitchNotice] = useState<{ text: string; isError: boolean } | null>(null)
+  const [sessionNotice, setSessionNotice] = useState<{ text: string; isError: boolean } | null>(null)
   const [eventsNotice, setEventsNotice] = useState<{ text: string; isError: boolean } | null>(null)
   const [tracker] = useState(() => ({ stateSeq: 0, activeLoads: 0, mounted: true }))
 
@@ -148,12 +161,52 @@ export function SecurityGuardrailsSection({
           effectivePolicy: res.effectivePolicy,
           gatewayDlpSummary: res.gatewayDlpSummary,
           recentEvents: res.recentEvents,
+          ...(res.sessionAllowances !== undefined ? { sessionAllowances: res.sessionAllowances } : {}),
         })
       }
       setSwitchNotice({ text: t('sec.saved'), isError: false })
     } catch (error) {
       if (tracker.mounted) {
         setSwitchNotice({ text: error instanceof Error ? error.message : String(error), isError: true })
+      }
+    } finally {
+      if (tracker.mounted) setBusyKey(null)
+    }
+  }
+
+  const handleSessionAction = async (
+    actionKey: string,
+    sessionAction: SecuritySessionActionInput,
+    successText: string,
+    noticeTarget: 'session' | 'events',
+  ): Promise<void> => {
+    if (busyKey !== null || state === null || state.enterprise || state.locked) return
+    const seq = nextStateSeq()
+    const setNotice = noticeTarget === 'session' ? setSessionNotice : setEventsNotice
+    setBusyKey(actionKey)
+    setNotice(null)
+    try {
+      const res = await securityBridge.updateLocal({ sessionAction })
+      if (!tracker.mounted) return
+      if (!res.ok) {
+        setNotice({ text: sessionErrorMessage(res.error, t), isError: true })
+        return
+      }
+      if (seq === tracker.stateSeq) {
+        setState({
+          enterprise: res.enterprise,
+          locked: res.locked,
+          localGuardrails: res.localGuardrails,
+          effectivePolicy: res.effectivePolicy,
+          gatewayDlpSummary: res.gatewayDlpSummary,
+          recentEvents: res.recentEvents,
+          ...(res.sessionAllowances !== undefined ? { sessionAllowances: res.sessionAllowances } : {}),
+        })
+      }
+      setNotice({ text: successText, isError: false })
+    } catch (_ipcErr) {
+      if (tracker.mounted) {
+        setNotice({ text: t('sec.session.err.generic'), isError: true })
       }
     } finally {
       if (tracker.mounted) setBusyKey(null)
@@ -191,6 +244,12 @@ export function SecurityGuardrailsSection({
   const maxEvents = showAllEvents ? 15 : 5
   const events = allEvents.slice(0, maxEvents)
   const hasMoreEvents = allEvents.length > 5
+  const sessionAllowances = mode === 'personal' ? state?.sessionAllowances : undefined
+  const rememberedPaths = sessionAllowances?.allowedPaths ?? []
+  const rememberedHosts = sessionAllowances?.allowedHosts ?? []
+  const rememberedPathSet = new Set(rememberedPaths.map((item) => item.target))
+  const rememberedHostSet = new Set(rememberedHosts.map((item) => item.target))
+  const rememberableByEventId = sessionAllowances?.rememberableByEventId ?? {}
 
   const loadErrorBanner = loadError !== null ? (
     <div className="dsh_wb_notice is-err is-compact dsh_wb_restartNotice" role="alert">
@@ -245,29 +304,67 @@ export function SecurityGuardrailsSection({
             <div className="dsh_wb_groupHint">{t('sec.events.empty')}</div>
           ) : (
             <div className="dsh_wb_subList">
-              {events.map((ev) => (
-                <div key={ev.eventId} className="dsh_wb_subRow">
-                  <div className="dsh_wb_subRowMain">
-                    <div className="dsh_wb_subRowTitle">
-                      <span className={`dsh_wb_badge ${actionTone(ev.action)}`}>{actionLabel(ev.action, t)}</span>
-                      <span className="dsh_wb_mono">{ev.ruleId}</span>
-                      {ev.tool !== undefined && <span className="dsh_wb_chip">{ev.tool}</span>}
+              {events.map((ev) => {
+                const rememberable = mode === 'personal' && ev.action === 'security.prompted'
+                  ? rememberableByEventId[ev.eventId]
+                  : undefined
+                const alreadyRemembered = rememberable !== undefined && (
+                  rememberable.kind === 'path'
+                    ? rememberedPathSet.has(rememberable.target)
+                    : rememberedHostSet.has(rememberable.target)
+                )
+                return (
+                  <div key={ev.eventId} className="dsh_wb_subRow">
+                    <div className="dsh_wb_subRowMain">
+                      <div className="dsh_wb_subRowTitle">
+                        <span className={`dsh_wb_badge ${actionTone(ev.action)}`}>{actionLabel(ev.action, t)}</span>
+                        <span className="dsh_wb_mono">{ev.ruleId}</span>
+                        {ev.tool !== undefined && <span className="dsh_wb_chip">{ev.tool}</span>}
+                        {alreadyRemembered && (
+                          <span className="dsh_wb_badge is-ok">{t('sec.session.rememberedBadge')}</span>
+                        )}
+                      </div>
+                      <div className="dsh_wb_groupHint">
+                        {formatEventTime(ev.at, chinese)}
+                        {ev.targetType !== undefined ? ` · ${ev.targetType}` : ''}
+                        {` · ${ev.eventId}`}
+                      </div>
+                      {rememberable !== undefined && (
+                        <div className="dsh_wb_groupHint">
+                          {t('sec.session.targetPrefix')}
+                          <span className="dsh_wb_mono">{rememberable.displayTarget}</span>
+                        </div>
+                      )}
                     </div>
-                    <div className="dsh_wb_groupHint">
-                      {formatEventTime(ev.at, chinese)}
-                      {ev.targetType !== undefined ? ` · ${ev.targetType}` : ''}
-                      {` · ${ev.eventId}`}
+                    <div className="dsh_wb_groupControl">
+                      {rememberable !== undefined && !alreadyRemembered && (
+                        <button
+                          type="button"
+                          className="dsh_wb_btn"
+                          disabled={busyKey !== null}
+                          onClick={() => {
+                            void handleSessionAction(
+                              `remember:${ev.eventId}`,
+                              { kind: 'remember', eventId: ev.eventId },
+                              t('sec.session.rememberedOk', { target: rememberable.displayTarget }),
+                              'events',
+                            )
+                          }}
+                        >
+                          {rememberable.kind === 'path' ? t('sec.session.rememberPath') : t('sec.session.rememberHost')}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="dsh_wb_btn"
+                        onClick={() => { void handleCopyEventId(ev.eventId) }}
+                      >
+                        {t('sec.events.copyId')}
+                      </button>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    className="dsh_wb_btn"
-                    onClick={() => { void handleCopyEventId(ev.eventId) }}
-                  >
-                    {t('sec.events.copyId')}
-                  </button>
-                </div>
-              ))}
+                )
+              })}
             </div>
           )}
           {hasMoreEvents && (
@@ -427,6 +524,95 @@ export function SecurityGuardrailsSection({
           </div>
         </div>
       </div>
+      {mode === 'personal' && (rememberedPaths.length > 0 || rememberedHosts.length > 0 || sessionNotice !== null) && (
+        <div className="dsh_wb_group">
+          <div className="dsh_wb_groupTitleRow">
+            <h3 className="dsh_wb_groupTitle">{t('sec.session.title')}</h3>
+            {(rememberedPaths.length > 0 || rememberedHosts.length > 0) && (
+              <div className="dsh_wb_groupControl">
+                <button
+                  type="button"
+                  className="dsh_wb_btn"
+                  disabled={busyKey !== null}
+                  onClick={() => {
+                    void handleSessionAction('session:clear', { kind: 'clear' }, t('sec.session.cleared'), 'session')
+                  }}
+                >
+                  {t('sec.session.clearAll')}
+                </button>
+              </div>
+            )}
+          </div>
+          <div className="dsh_wb_groupCard">
+            <div className="dsh_wb_groupRow is-col">
+              <p className="dsh_wb_caption dsh_wb_captionFlat">{t('sec.session.hint')}</p>
+              {sessionNotice !== null && (
+                <div className={`dsh_wb_notice is-compact ${sessionNotice.isError ? 'is-err' : 'is-ok'}`} role={sessionNotice.isError ? 'alert' : 'status'}>
+                  {sessionNotice.text}
+                </div>
+              )}
+              {(rememberedPaths.length > 0 || rememberedHosts.length > 0) && (
+                <div className="dsh_wb_subList">
+                  {rememberedPaths.map((entry) => (
+                    <div key={`path:${entry.target}`} className="dsh_wb_subRow">
+                      <div className="dsh_wb_subRowMain">
+                        <div className="dsh_wb_subRowTitle">
+                          <span className="dsh_wb_chip">{t('sec.session.pathLabel')}</span>
+                          <span className="dsh_wb_mono">{entry.displayTarget}</span>
+                        </div>
+                      </div>
+                      <div className="dsh_wb_groupControl">
+                        <button
+                          type="button"
+                          className="dsh_wb_btn"
+                          disabled={busyKey !== null}
+                          onClick={() => {
+                            void handleSessionAction(
+                              `forget:path:${entry.target}`,
+                              { kind: 'forget', targetKind: 'path', target: entry.target },
+                              t('sec.session.removedOk', { target: entry.displayTarget }),
+                              'session',
+                            )
+                          }}
+                        >
+                          {t('sec.session.remove')}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                  {rememberedHosts.map((entry) => (
+                    <div key={`host:${entry.target}`} className="dsh_wb_subRow">
+                      <div className="dsh_wb_subRowMain">
+                        <div className="dsh_wb_subRowTitle">
+                          <span className="dsh_wb_chip">{t('sec.session.hostLabel')}</span>
+                          <span className="dsh_wb_mono">{entry.displayTarget}</span>
+                        </div>
+                      </div>
+                      <div className="dsh_wb_groupControl">
+                        <button
+                          type="button"
+                          className="dsh_wb_btn"
+                          disabled={busyKey !== null}
+                          onClick={() => {
+                            void handleSessionAction(
+                              `forget:host:${entry.target}`,
+                              { kind: 'forget', targetKind: 'host', target: entry.target },
+                              t('sec.session.removedOk', { target: entry.displayTarget }),
+                              'session',
+                            )
+                          }}
+                        >
+                          {t('sec.session.remove')}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
       {eventsBlock}
     </>
   )

@@ -6,18 +6,7 @@
 import { randomBytes } from 'node:crypto'
 import { basename, join } from 'node:path'
 import { app, ipcMain, shell, type BrowserWindow, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron'
-import {
-  mergeEnterpriseAndLocalSecurity,
-  type LocalSecurityGuardrails,
-} from '@dsmatrix/security-policy/catalog'
-import {
-  clearLocalSecurityAuditLogs,
-  readRecentLocalSecurityEvents,
-} from '../workbench-plugin/host/security/audit-log.ts'
-import {
-  readLocalSecurityGuardrails,
-  writeLocalSecurityGuardrails,
-} from '../workbench-plugin/host/security/policy-store.ts'
+import { registerSecurityIpcHandlers } from './ipc-security-handlers.ts'
 import { cleanupLegacyAgentRuntime, type AgentRuntimeState } from './agent-runtime/index.ts'
 import {
   clearBundledMarketUninstallRecord,
@@ -189,6 +178,7 @@ export interface ProIpcHandlerDeps {
   readonly getLocalPythonObservation: (state: AgentRuntimeState) => { readonly probe?: { readonly kind: string } }
   readonly getActiveHostEffectivePython: () => 'bundled' | 'local' | 'missing' | undefined
   readonly getActiveHostPrimaryRuntimeDir: () => string | undefined
+  readonly getActiveSecuritySessionNonce?: () => string | undefined
   readonly collectDesktopDiagnostics: (rawOptions?: unknown) => Promise<Awaited<ReturnType<typeof collectDiagnostics>>>
   readonly copyDiagnosticsSummary: (rawOptions?: unknown) => Promise<unknown>
   readonly exportEnterpriseDiagnostics: (rawOptions?: unknown) => Promise<unknown>
@@ -486,63 +476,7 @@ export function registerProIpcHandlers(deps: ProIpcHandlerDeps): void {
     deps.assertProductSender(event)
     return await deps.copyDiagnosticsSummary({ privacyLevel: 'anonymous', includeProbes: false })
   })
-  ipcMain.handle(PRO_IPC.securityGetState, (event) => {
-    deps.assertProductSender(event)
-    const isEnterprise = deps.enterprise.active()
-    const desired = isEnterprise ? deps.enterprise.currentDesiredState() : undefined
-    const enterpriseSecurity = desired?.security
-    const { guardrails: localGuardrails } = readLocalSecurityGuardrails(deps.clientHome)
-    const effectivePolicy = mergeEnterpriseAndLocalSecurity(enterpriseSecurity, localGuardrails)
-    return {
-      enterprise: isEnterprise,
-      locked: isEnterprise && enterpriseSecurity?.locked === true,
-      localGuardrails,
-      effectivePolicy,
-      gatewayDlpSummary: enterpriseSecurity?.gatewayDlpSummary ?? null,
-      recentEvents: readRecentLocalSecurityEvents(deps.clientHome, 30),
-      restartRequired: !isEnterprise && (deps.isLocalSecurityOverlayRestartRequired?.() ?? false),
-    }
-  })
-  ipcMain.handle(PRO_IPC.securityUpdateLocal, (event, rawPatch?: unknown) => {
-    deps.assertProductSender(event)
-    const isEnterprise = deps.enterprise.active()
-    const desired = isEnterprise ? deps.enterprise.currentDesiredState() : undefined
-    if (isEnterprise && desired?.security?.locked === true) {
-      return { ok: false, error: 'locked_by_enterprise' }
-    }
-    const { guardrails: previousGuardrails } = readLocalSecurityGuardrails(deps.clientHome)
-    const patch = rawPatch !== null && typeof rawPatch === 'object' && !Array.isArray(rawPatch)
-      ? rawPatch as Partial<LocalSecurityGuardrails>
-      : {}
-    const localGuardrails = writeLocalSecurityGuardrails(deps.clientHome, patch)
-    const prevDisableNodeApi = previousGuardrails.protectSensitiveRead || previousGuardrails.promptRemotePlaintextHttp
-    const nextDisableNodeApi = localGuardrails.protectSensitiveRead || localGuardrails.promptRemotePlaintextHttp
-    let restartRequired = false
-    if (!isEnterprise) {
-      restartRequired = prevDisableNodeApi !== nextDisableNodeApi
-        ? (deps.syncLocalSecurityOverlay?.() ?? false)
-        : (deps.isLocalSecurityOverlayRestartRequired?.() ?? false)
-      if (prevDisableNodeApi !== nextDisableNodeApi) {
-        deps.broadcastStatus()
-      }
-    }
-    const effectivePolicy = mergeEnterpriseAndLocalSecurity(desired?.security, localGuardrails)
-    return {
-      ok: true,
-      enterprise: isEnterprise,
-      locked: false,
-      localGuardrails,
-      effectivePolicy,
-      gatewayDlpSummary: desired?.security?.gatewayDlpSummary ?? null,
-      recentEvents: readRecentLocalSecurityEvents(deps.clientHome, 30),
-      restartRequired,
-    }
-  })
-  ipcMain.handle(PRO_IPC.securityClearLocalAudit, (event) => {
-    deps.assertProductSender(event)
-    const removed = clearLocalSecurityAuditLogs(deps.clientHome)
-    return { ok: true, removed }
-  })
+  registerSecurityIpcHandlers(deps)
   ipcMain.handle(PRO_IPC.diagnosticsPreview, async (event, rawOptions?: unknown): Promise<DiagnosticsPreviewResult> => {
     deps.assertProductSender(event)
     try {

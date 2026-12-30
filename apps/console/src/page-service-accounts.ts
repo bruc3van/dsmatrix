@@ -48,6 +48,12 @@ function kbPermBadge(permission: 'read' | 'maintain' | 'manage'): HTMLSpanElemen
   return badge(t('访问权限'), 'plain')
 }
 
+function isMissingDept(row: { department_id?: string | null; departmentId?: string | null; departmentName?: string | null; departmentMissing?: boolean }): boolean {
+  const deptId = row.department_id !== undefined ? row.department_id : (row.departmentId ?? null)
+  return row.departmentMissing === true
+    || (deptId !== null && deptId !== '' && (row.departmentName ?? null) === null)
+}
+
 export async function render(ctx: ConsoleContext): Promise<void> {
   const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const canEdit = ctx.canManageSystem()
@@ -87,7 +93,12 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         h('dl', { class: 'props' },
           h('dt', {}, t('账号 ID')), h('dd', { class: 'mono' }, summary.account.id),
           h('dt', {}, t('状态')), h('dd', {}, summary.account.status === 'active' ? badge(t('启用中'), 'ok') : badge(t('已停用'), 'plain')),
-          h('dt', {}, t('所属部门')), h('dd', {}, summary.account.departmentName ?? t('全组织')),
+          h('dt', {}, t('所属部门')),
+          h('dd', {}, isMissingDept(summary.account)
+            ? h('div', { class: 'title-line' },
+              badge(t('部门绑定已失效'), 'bad'),
+              h('span', { class: 'cell-sub mono' }, summary.account.department_id ?? ''))
+            : (summary.account.departmentName ?? t('全组织'))),
           h('dt', {}, t('责任人')), h('dd', {}, summary.account.owner_user_id
             ? h('a', { href: `#/members/${encodeURIComponent(summary.account.owner_user_id)}`, onclick: () => closeDrawer() }, summary.account.ownerName ?? summary.account.owner_user_id)
             : '—'),
@@ -214,14 +225,19 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     const initialName = existing?.name ?? ''
     const initialOwnerId = existing?.owner_user_id ?? (activeHumans[0]?.id ?? '')
     const initialDeptId = existing?.department_id ?? ''
+    const missingDept = existing !== undefined && isMissingDept(existing)
     const initialAttrsText = formatAttributesLines(existing?.attributes)
     let ownerId = initialOwnerId
     let deptId = initialDeptId
     const ownerOptions = buildOwnerOptions(existing?.owner_user_id ?? null, existing?.ownerName ?? null)
+    const editorDeptOptions: Array<[string, string]> = missingDept && existing?.department_id
+      ? [[existing.department_id, tf('{id}（部门已删除，请重新选择）', { id: existing.department_id })], ...deptOptions]
+      : deptOptions
     const noActiveHumans = activeHumans.length === 0
 
     const nameErr = h('div', { class: 'error', role: 'alert' })
     const ownerErr = h('div', { class: 'error', role: 'alert' })
+    const deptErr = h('div', { class: 'error', role: 'alert' })
     const attrsErr = h('div', { class: 'error', role: 'alert' })
     const nameInput = h('input', {
       type: 'text',
@@ -240,6 +256,10 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       ownerId = val
       setFieldError(ownerSelect, ownerErr, '')
     }, t('责任人'))
+    const deptSelect = select(editorDeptOptions, deptId, (val) => {
+      deptId = val
+      setFieldError(deptSelect, deptErr, '')
+    }, t('所属部门'))
 
     const advancedAttrs = h('details', { class: 'schedule-advanced', ...(initialAttrsText !== '' ? { open: '' } : {}) },
       h('summary', { class: 'schedule-advanced-summary' }, t('高级选项：扩展属性（可选）')),
@@ -256,6 +276,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       build: (close) => ({
         body: [
           noActiveHumans ? callout('warn', t('暂无在职成员，请先在「成员与身份」创建或启用成员')) : null,
+          missingDept ? callout('warn', tf('该服务账号原所属部门（{id}）已被删除，请重新选择有效部门或调整为不限定部门。', { id: existing?.department_id ?? '' })) : null,
           field(t('账号名称'), nameInput, t('服务账号仅用于自动化任务执行，无法登录客户端或控制台'), nameErr),
           field(
             t('责任人'),
@@ -263,7 +284,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
             t('责任人离职或停用后，该服务账号及关联定时任务将自动暂停'),
             ownerErr,
           ),
-          field(t('所属部门'), select(deptOptions, deptId, (val) => { deptId = val }, t('所属部门'))),
+          field(t('所属部门'), deptSelect, null, deptErr),
           advancedAttrs,
         ].filter(Boolean),
         actions: [
@@ -275,6 +296,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
               const nameVal = nameInput.value.trim()
               if (setFieldError(nameInput, nameErr, nameVal === '' ? t('请输入服务账号名称') : '')) { nameInput.focus(); return }
               if (setFieldError(ownerSelect, ownerErr, (!ownerId || !activeHumanIds.has(ownerId)) ? t('请选择在职成员作为责任人') : '')) { ownerSelect.focus(); return }
+              if (setFieldError(deptSelect, deptErr, (missingDept && deptId === existing?.department_id) ? t('原部门已删除，请重新选择有效部门或不限定部门') : '')) { deptSelect.focus(); return }
               const parsedAttrs = parseAttributesLines(attrsInput.value)
               if (!parsedAttrs.ok) {
                 advancedAttrs.open = true
@@ -385,7 +407,14 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           h('div', { class: 'cell-title' }, row.name),
           h('div', { class: 'cell-sub mono' }, row.id)),
       },
-      { label: t('所属部门'), cell: (row) => row.departmentName ?? t('全组织') },
+      {
+        label: t('所属部门'),
+        cell: (row) => isMissingDept(row)
+          ? h('div', {},
+            badge(t('部门绑定已失效'), 'bad'),
+            h('div', { class: 'cell-sub mono' }, row.department_id ?? ''))
+          : (row.departmentName ?? t('全组织')),
+      },
       { label: t('责任人'), cell: (row) => row.ownerName ?? row.owner_user_id ?? '—' },
       {
         label: t('关联任务'),
@@ -437,6 +466,8 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     },
   )
 
+  const missingDeptAccountsCount = accounts.filter((acc) => acc.status === 'active' && isMissingDept(acc)).length
+
   ctx.render([{ label: t('执行资源') }], [
     pageHead({
       title: t('执行资源'),
@@ -445,6 +476,11 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         : [],
     }),
     executionResourcesNavTabs('service-accounts'),
+    missingDeptAccountsCount > 0
+      ? callout('warn', canEdit
+        ? tf('检测到 {n} 个启用中的服务账号原所属部门已删除，可能影响部门场景包与私有节点调度；请打开详情并编辑重新归属部门。', { n: missingDeptAccountsCount })
+        : tf('检测到 {n} 个启用中的服务账号原所属部门已删除，可能影响部门场景包与私有节点调度；请联系系统管理员重新归属部门。', { n: missingDeptAccountsCount }))
+      : null,
     !canEdit ? readOnlyBanner(t('当前角色仅可只读查看服务账号；新建、编辑或移交需由系统管理员操作')) : null,
     panel({ title: t('服务账号列表'), body: tableNode, flush: true }),
   ].filter(Boolean))

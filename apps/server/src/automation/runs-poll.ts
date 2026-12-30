@@ -63,6 +63,10 @@ export function createAutomationRunsPollOps(base: AutomationBaseContext, shared:
             'SELECT id, parent_id FROM departments WHERE tenant_id = $1',
             [tenantId],
           )
+          // Fail closed when the runner points to a deleted department so jobs never silently match stale IDs.
+          if (!deptRows.some((d) => d.id === runner.department_id)) {
+            return { kind: 'empty' as const }
+          }
           const childrenByParent = new Map<string, string[]>()
           for (const d of deptRows) {
             if (d.parent_id !== null) {
