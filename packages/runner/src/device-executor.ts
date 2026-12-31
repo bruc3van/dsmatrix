@@ -453,11 +453,7 @@ async function startDeviceRunBridge(params: {
           return
         }
         const relPath = normalizeAndValidateArtifactRelPath((queryRel ?? rawHeaderRel ?? '').trim())
-        if (relPath === undefined) {
-          req.resume()
-          sendJson(res, 400, { error: 'invalid_artifact_path' })
-          return
-        }
+        if (relPath === undefined) { req.resume(); sendJson(res, 400, { error: 'invalid_artifact_path' }); return }
         const tmpFile = join(params.runDir, `.art-${randomBytes(8).toString('hex')}.tmp`)
         const hasher = createHash('sha256')
         let totalBytes = 0

@@ -24,6 +24,14 @@ function normalizeHost(rawHostname: string): string {
   return rawHostname.trim().toLowerCase().replace(/^\[|\]$/gu, '').replace(/\.+$/u, '')
 }
 
+export function assertNoEmbeddedUrlCredentials(url: URL, errorCode: string, message: string): void {
+  if (url.username !== '' || url.password !== '') throw new HttpError(400, errorCode, message)
+}
+
+export function isOutboundBlockedError(error: unknown): boolean {
+  return error instanceof HttpError && (error.code === 'blocked_outbound_host' || error.code === 'invalid_url')
+}
+
 export async function assertSafeOutboundUrl(rawUrl: string, options: OutboundGuardOptions = {}): Promise<URL> {
   const allowedProtocols = options.allowedProtocols ?? ['https:', 'http:']
   let parsed: URL

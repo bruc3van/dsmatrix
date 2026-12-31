@@ -16,6 +16,8 @@ import {
   buildAllowlistedEnvList,
   computeSpecHash as computeSharedSpecHash,
   defaultWorkspaceVolumeRef,
+  isOwnedDockerVolume,
+  isOwnedLegacyContainer,
   stripWorkspaceIdPrefix,
 } from './driver-common.ts'
 import type { ContainerRuntimeDriver, ContainerRuntimeName, EnsureWorkspaceRequest, WorkspaceRuntimeStatus, WorkspaceVolumeInfo } from './types.ts'
@@ -745,21 +747,10 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
           const legacyLabels = legacyConfig?.['Labels'] !== null && typeof legacyConfig?.['Labels'] === 'object' && !Array.isArray(legacyConfig?.['Labels'])
             ? legacyConfig['Labels'] as Record<string, unknown>
             : {}
-          const legacyTenant = typeof legacyLabels['dsmatrix.tenant_id'] === 'string' && legacyLabels['dsmatrix.tenant_id'] !== ''
-            ? legacyLabels['dsmatrix.tenant_id']
-            : undefined
-          if (
-            legacyLabels['dsmatrix.managed'] === '1'
-            && legacyLabels['dsmatrix.workspace_id'] === req.workspaceId
-            && (legacyTenant === undefined || legacyTenant === req.tenantId)
-          ) {
-            if (
-              typeof legacyLabels['dsmatrix.volume_ref'] === 'string'
-              && legacyLabels['dsmatrix.volume_ref'].startsWith('dsm-ws-')
-            ) {
+          if (isOwnedLegacyContainer(legacyLabels, req.workspaceId, req.tenantId)) {
+            if (typeof legacyLabels['dsmatrix.volume_ref'] === 'string' && legacyLabels['dsmatrix.volume_ref'].startsWith('dsm-ws-')) {
               migratedLegacyVolumeRef = legacyLabels['dsmatrix.volume_ref']
             }
-            // Migrate legacy `dsmatrix-ws-*` container name only after confirming DSMatrix ownership labels.
             await dockerRequest('DELETE', `/containers/${encodeURIComponent(legacyName)}?force=true`, undefined, signal)
           }
         }
@@ -1027,11 +1018,7 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
         const volLabels = volData['Labels'] !== null && typeof volData['Labels'] === 'object'
           ? volData['Labels'] as Record<string, unknown>
           : {}
-        const isLegacyVolume = targetVolumeRef.startsWith('dsm-ws-')
-        const managedOk = isLegacyVolume
-          ? (volLabels['dsmatrix.managed'] === undefined || volLabels['dsmatrix.managed'] === '1')
-          : volLabels['dsmatrix.managed'] === '1'
-        if (!managedOk || volLabels['dsmatrix.workspace_id'] !== workspaceId) {
+        if (!isOwnedDockerVolume(targetVolumeRef, volLabels, workspaceId)) {
           throw new Error(`Refusing to delete volume "${targetVolumeRef}": ownership label mismatch`)
         }
         await deleteDockerVolumeWithRetry(targetVolumeRef)

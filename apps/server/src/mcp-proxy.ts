@@ -21,8 +21,8 @@ import { StringDecoder } from 'node:string_decoder'
 import { renderIdentityHeaderValue } from './attributes.ts'
 import type { Auth } from './auth.ts'
 import type { ServerConfig } from './config.ts'
-import { cancelResponseBody, HttpError, readText, type Context, type Router } from './http.ts'
-import { safeOutboundFetch } from './outbound-guard.ts'
+import { cancelResponseBody, readText, type Context, type Router } from './http.ts'
+import { isOutboundBlockedError, safeOutboundFetch } from './outbound-guard.ts'
 import {
   createResponseDlpObserver,
   extractMcpMessageSlots,
@@ -1397,31 +1397,15 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
       try {
         try {
           idle.arm()
-          upstream = await safeOutboundFetch(
-            item.config.url as string,
-            {
-              method,
-              headers: built.headers,
-              redirect: 'manual',
-              signal: abort.signal,
-            },
-            {
-              allowedProtocols: ['https:', 'http:'],
-              allowPrivateEndpoints: config.allowPrivateEndpoints === true,
-            },
-            fetchImpl,
-          )
+          upstream = await safeOutboundFetch(item.config.url as string, { method, headers: built.headers, redirect: 'manual', signal: abort.signal }, { allowedProtocols: ['https:', 'http:'], allowPrivateEndpoints: config.allowPrivateEndpoints === true }, fetchImpl)
         } catch (error) {
           if (idle.hasTimedOut()) {
             sendJsonError(ctx.res, 504, 'upstream_timeout', 'The organisation MCP service timed out after ' + String(gateway.streamIdleTimeoutMs) + 'ms')
             return
           }
           if (ctx.res.destroyed || ctx.res.closed) return
-          if (error instanceof HttpError && (error.code === 'blocked_outbound_host' || error.code === 'invalid_url')) {
-            sendJsonError(ctx.res, 502, 'upstream_blocked', 'The organisation MCP service address was blocked by outbound policy')
-            return
-          }
-          sendJsonError(ctx.res, 502, 'upstream_unreachable', 'The organisation MCP service is unreachable')
+          const blocked = isOutboundBlockedError(error)
+          sendJsonError(ctx.res, 502, blocked ? 'upstream_blocked' : 'upstream_unreachable', blocked ? 'The organisation MCP service address was blocked by outbound policy' : 'The organisation MCP service is unreachable')
           return
         } finally {
           idle.disarm()
@@ -1705,21 +1689,7 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
           ? JSON.stringify(parsed.isBatch ? parsed.messages : parsed.messages[0])
           : text
         text = undefined
-        upstream = await safeOutboundFetch(
-          item.config.url as string,
-          {
-            method: 'POST',
-            headers: built.headers,
-            body: bodyToSend,
-            redirect: 'manual',
-            signal: abort.signal,
-          },
-          {
-            allowedProtocols: ['https:', 'http:'],
-            allowPrivateEndpoints: config.allowPrivateEndpoints === true,
-          },
-          fetchImpl,
-        )
+        upstream = await safeOutboundFetch(item.config.url as string, { method: 'POST', headers: built.headers, body: bodyToSend, redirect: 'manual', signal: abort.signal }, { allowedProtocols: ['https:', 'http:'], allowPrivateEndpoints: config.allowPrivateEndpoints === true }, fetchImpl)
       } catch (error) {
         releaseBytes()
         ctx.res.off('close', onClose)
@@ -1736,13 +1706,10 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
           }
           return
         }
-        if (error instanceof HttpError && (error.code === 'blocked_outbound_host' || error.code === 'invalid_url')) {
-          if (parsed.toolCalls.length > 0) await recordCalls('error', 502, 'upstream_blocked')
-          sendJsonError(ctx.res, 502, 'upstream_blocked', 'The organisation MCP service address was blocked by outbound policy')
-          return
-        }
-        if (parsed.toolCalls.length > 0) await recordCalls('error', 502, 'upstream_unreachable')
-        sendJsonError(ctx.res, 502, 'upstream_unreachable', 'The organisation MCP service is unreachable')
+        const blocked = isOutboundBlockedError(error)
+        const errCode = blocked ? 'upstream_blocked' : 'upstream_unreachable'
+        if (parsed.toolCalls.length > 0) await recordCalls('error', 502, errCode)
+        sendJsonError(ctx.res, 502, errCode, blocked ? 'The organisation MCP service address was blocked by outbound policy' : 'The organisation MCP service is unreachable')
         return
       } finally {
         releaseBytes()

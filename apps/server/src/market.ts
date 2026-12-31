@@ -24,7 +24,7 @@ import type { ServerConfig } from './config.ts'
 import { newId, randomToken, safeEqual, sha256, type Sealer } from './crypto.ts'
 import { retryTransaction, type Db } from './db.ts'
 import { cancelResponseBody, HttpError } from './http.ts'
-import { safeOutboundFetch } from './outbound-guard.ts'
+import { assertNoEmbeddedUrlCredentials, safeOutboundFetch } from './outbound-guard.ts'
 import type { User } from './store.ts'
 import { parsePluginTarball } from './tarball.ts'
 
@@ -1592,9 +1592,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
     const createOnly = options?.createOnly === true
     const { created, configChanged } = await retryTransaction(db, async (tx) => {
       const current = await tx.get<McpRow>('SELECT * FROM market_mcps WHERE tenant_id = $1 AND id = $2', [tenantId, id])
-      if (createOnly && current !== undefined) {
-        throw new HttpError(409, 'mcp_already_exists')
-      }
+      if (createOnly && current !== undefined) throw new HttpError(409, 'mcp_already_exists')
       const proxy = typeof input['proxy'] === 'boolean'
         ? input['proxy']
         : serverConfig.transport === 'stdio'
@@ -1602,12 +1600,7 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
           : current !== undefined
             ? Number(current.proxy) === 1
             : false
-      if (serverConfig.transport === 'streamable-http' && typeof serverConfig.url === 'string') {
-        const parsedMcpUrl = new URL(serverConfig.url)
-        if (parsedMcpUrl.username !== '' || parsedMcpUrl.password !== '') {
-          throw new HttpError(400, 'invalid_mcp', 'mcp.url must not embed credentials')
-        }
-      }
+      if (serverConfig.transport === 'streamable-http' && typeof serverConfig.url === 'string') assertNoEmbeddedUrlCredentials(new URL(serverConfig.url), 'invalid_mcp', 'mcp.url must not embed credentials')
       if (proxy) {
         if (serverConfig.transport !== 'streamable-http') {
           throw new HttpError(400, 'mcp_proxy_requires_http', 'Gateway proxy is only supported for streamable-http MCP servers')

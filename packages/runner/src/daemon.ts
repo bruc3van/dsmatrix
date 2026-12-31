@@ -11,7 +11,6 @@ import {
   PROTOCOL_VERSION,
   RUNNER_ID_HEADER,
   RUNNER_PROOF_HEADER,
-  type PublicKeyRecord,
   type RunnerCompleteRequest,
   type RunnerPollResponse,
   type RunnerRegisterRequest,
@@ -19,6 +18,7 @@ import {
 } from '@dsmatrix/protocol'
 import type { BuiltinPluginEntries } from '@dsmatrix/runtime-reconciler'
 import { executeLeasedRun, postRunnerSignedJson, pruneStaleRunDirectories, redactErrorSummary, type ExecuteRunResult, type SpawnSpec } from './executor.ts'
+import { fetchGuardedEnrollmentKeys } from './key-refresh.ts'
 import { readSealedState, writeSealedState, type RunnerPersistedState } from './seal.ts'
 
 export const RUNNER_VERSION = '0.1.0'
@@ -145,30 +145,6 @@ export async function pollOnceForRun(params: {
   return (await res.json()) as RunnerPollResponse
 }
 
-function isLoopbackServerUrl(rawUrl: string): boolean {
-  try {
-    const parsed = new URL(rawUrl)
-    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/gu, '')
-    return host === '127.0.0.1' || host === 'localhost' || host === '::1'
-  } catch {
-    return false
-  }
-}
-
-function hasKeyContinuity(existing: readonly PublicKeyRecord[], next: readonly PublicKeyRecord[]): boolean {
-  if (existing.length === 0) return true
-  const existingSet = new Set(existing.map((k) => `${k.keyId}:${k.publicKey}`))
-  return next.some((k) => existingSet.has(`${k.keyId}:${k.publicKey}`))
-}
-
-let lastKeyRefreshWarnAt = 0
-function warnKeyRefreshSkipped(reason: string): void {
-  const now = Date.now()
-  if (now - lastKeyRefreshWarnAt < 60_000) return
-  lastKeyRefreshWarnAt = now
-  console.warn(`[dsmatrix-runner] skipping unauthenticated key refresh: ${reason}`)
-}
-
 async function refreshTrustedKeys(params: {
   state: RunnerPersistedState
   stateFile: string
@@ -176,40 +152,17 @@ async function refreshTrustedKeys(params: {
   fetchImpl: typeof fetch
   signal?: AbortSignal
 }): Promise<boolean> {
-  const baseUrl = params.state.serverUrl.replace(/\/+$/, '')
-  const allowInsecure = process.env['DSMATRIX_RUNNER_ALLOW_INSECURE_KEY_REFRESH'] === '1'
-  // Never replace pinned org trust anchors over unauthenticated non-loopback plaintext HTTP.
-  if (!baseUrl.startsWith('https://') && !isLoopbackServerUrl(baseUrl) && !allowInsecure) {
-    warnKeyRefreshSkipped('serverUrl uses plaintext non-loopback HTTP; switch to HTTPS or set DSMATRIX_RUNNER_ALLOW_INSECURE_KEY_REFRESH=1 on a trusted isolated network')
-    return false
-  }
-  const runRefresh = async (): Promise<boolean> => {
-    const reqSignal = params.signal !== undefined
-      ? AbortSignal.any([params.signal, AbortSignal.timeout(15_000)])
-      : AbortSignal.timeout(15_000)
-    const res = await params.fetchImpl(baseUrl + API.enrollment, {
-      method: 'GET',
-      signal: reqSignal,
+  try {
+    const nextKeys = await fetchGuardedEnrollmentKeys({
+      serverUrl: params.state.serverUrl,
+      existingKeys: params.state.keys,
+      fetchImpl: params.fetchImpl,
+      ...(params.signal !== undefined ? { signal: params.signal } : {}),
     })
-    if (!res.ok) return false
-    const body = (await res.json()) as { keys?: unknown }
-    if (!Array.isArray(body.keys) || body.keys.length === 0) return false
-    const nextKeys = body.keys.filter((k): k is PublicKeyRecord =>
-      k !== null && typeof k === 'object'
-      && typeof (k as Record<string, unknown>)['keyId'] === 'string'
-      && typeof (k as Record<string, unknown>)['publicKey'] === 'string',
-    )
-    if (nextKeys.length === 0) return false
-    if (!hasKeyContinuity(params.state.keys, nextKeys) && !allowInsecure) {
-      warnKeyRefreshSkipped('incoming /v1/enrollment key set has no overlap with currently pinned organisation keys')
-      return false
-    }
+    if (nextKeys === undefined) return false
     params.state.keys = nextKeys
     writeSealedState(params.stateFile, params.state, params.masterKey)
     return true
-  }
-  try {
-    return await runRefresh()
   } catch (_refreshFailed) {
     // Key refresh is best-effort; retain currently sealed keys until next poll cycle.
     return false

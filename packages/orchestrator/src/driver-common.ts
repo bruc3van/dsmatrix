@@ -128,3 +128,13 @@ export async function waitForEndpointReady(
   }
   throw new Error(`workspace_ready_timeout:${internalEndpoint}`)
 }
+
+export function isOwnedLegacyContainer(labels: Record<string, unknown>, workspaceId: string, tenantId: string): boolean {
+  const legacyTenant = typeof labels['dsmatrix.tenant_id'] === 'string' && labels['dsmatrix.tenant_id'] !== '' ? labels['dsmatrix.tenant_id'] : undefined
+  return labels['dsmatrix.managed'] === '1' && labels['dsmatrix.workspace_id'] === workspaceId && (legacyTenant === undefined || legacyTenant === tenantId)
+}
+
+export function isOwnedDockerVolume(volumeRef: string, labels: Record<string, unknown>, workspaceId: string): boolean {
+  const managedOk = volumeRef.startsWith('dsm-ws-') ? (labels['dsmatrix.managed'] === undefined || labels['dsmatrix.managed'] === '1') : labels['dsmatrix.managed'] === '1'
+  return managedOk && labels['dsmatrix.workspace_id'] === workspaceId
+}

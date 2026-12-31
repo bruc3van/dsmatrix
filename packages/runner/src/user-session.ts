@@ -8,6 +8,7 @@ import { createHash, createPrivateKey, generateKeyPairSync, hkdfSync, randomByte
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { hostname as osHostname } from 'node:os'
 import { dirname, join } from 'node:path'
+import { fetchGuardedEnrollmentKeys } from './key-refresh.ts'
 import { readVerifiedScreenshotDataUrl } from './screenshot-response.ts'
 import {
   API,
@@ -36,7 +37,6 @@ import {
   type PersonalScheduleSyncChunkResponse,
   type PersonalScheduleSyncRequest,
   type PersonalScheduleSyncResponse,
-  type PublicKeyRecord,
   type RunnerCompleteRequest,
   type RunnerEventsBatchRequest,
   type RunnerHeartbeatRequest,
@@ -419,39 +419,10 @@ export class UserSessionClient {
 
   async refreshEnrollmentKeys(): Promise<boolean> {
     try {
-      const allowInsecure = process.env['DSMATRIX_RUNNER_ALLOW_INSECURE_KEY_REFRESH'] === '1'
-      const parsedOrigin = new URL(this.state.serverUrl)
-      const host = parsedOrigin.hostname.toLowerCase().replace(/^\[|\]$/gu, '')
-      const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1'
-      if (parsedOrigin.protocol !== 'https:' && !isLoopback && !allowInsecure) {
-        console.warn('[dsmatrix-runner] skipping enrollment key refresh over non-loopback plaintext HTTP; use HTTPS or set DSMATRIX_RUNNER_ALLOW_INSECURE_KEY_REFRESH=1 on a trusted isolated network')
-        return false
-      }
-      const res = await this.fetchImpl(this.state.serverUrl + API.enrollment, {
-        method: 'GET',
-        headers: { [PROTOCOL_HEADER]: String(PROTOCOL_VERSION) },
-        signal: AbortSignal.timeout(15_000),
-      })
-      if (!res.ok) return false
-      const body = (await res.json()) as { keys?: unknown }
-      if (!Array.isArray(body.keys) || body.keys.length === 0) return false
-      const nextKeys = body.keys.filter((k): k is PublicKeyRecord =>
-        k !== null && typeof k === 'object'
-        && typeof (k as Record<string, unknown>)['keyId'] === 'string'
-        && typeof (k as Record<string, unknown>)['publicKey'] === 'string',
-      )
-      if (nextKeys.length === 0) return false
-      if (this.state.keys.length > 0 && !allowInsecure) {
-        const pinned = new Set(this.state.keys.map((k) => `${k.keyId}:${k.publicKey}`))
-        if (!nextKeys.some((k) => pinned.has(`${k.keyId}:${k.publicKey}`))) {
-          console.warn('[dsmatrix-runner] skipping enrollment key refresh: incoming key set has no overlap with currently pinned organisation keys')
-          return false
-        }
-      }
+      const nextKeys = await fetchGuardedEnrollmentKeys({ serverUrl: this.state.serverUrl, existingKeys: this.state.keys, fetchImpl: this.fetchImpl, includeProtocolHeader: true })
+      if (nextKeys === undefined) return false
       this.state = { ...this.state, keys: nextKeys }
-      if (this.stateFile !== undefined && this.masterKey !== undefined) {
-        writeUserSealedState(this.stateFile, this.state, this.masterKey)
-      }
+      if (this.stateFile !== undefined && this.masterKey !== undefined) writeUserSealedState(this.stateFile, this.state, this.masterKey)
       return true
     } catch (_refreshKeysErr) {
       // Best-effort refresh; keep existing pinned keys on network error.
