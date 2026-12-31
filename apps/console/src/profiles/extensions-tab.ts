@@ -402,7 +402,7 @@ export function extensionsTab(
       // knowledge library
       panel({
         title: t('知识库'),
-        description: t('命中此场景包的成员自动获得对应知识空间的访问与自动同步权限'),
+        description: t('命中此场景包的成员自动获得对应知识库的访问与自动同步权限'),
         actions: writable ? [
           button(t('从知识库选择'), { kind: 'small', iconName: 'folder', onclick: (event) => {
             const btn = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null
@@ -411,7 +411,7 @@ export function extensionsTab(
         ] : [],
         body: [
           (spec.knowledgeLibrary ?? []).length > 0 && table([
-            { label: t('知识空间 / 目录'), cell: entry => {
+            { label: t('知识库 / 目录'), cell: entry => {
               const ref = typeof entry === 'string' ? { spaceId: entry, pathPrefix: '' } : entry
               const space = kbById.get(ref.spaceId)
               return h('div', {},
@@ -505,7 +505,7 @@ export async function pickKnowledgeFromLibrary(
         const matched = list.filter(item => matchesQuery(item, q))
         const matchedProjects = projectSpaces.filter(item => matchesQuery(item, q))
         if (matched.length === 0 && matchedProjects.length === 0) {
-          listHost.replaceChildren(h('p', { class: 'muted' }, t('没有匹配的知识空间')))
+          listHost.replaceChildren(h('p', { class: 'muted' }, t('没有匹配的知识库')))
           return
         }
         const options = matched.flatMap(item => {
@@ -531,20 +531,20 @@ export async function pickKnowledgeFromLibrary(
           h('div', { class: 'check disabled', 'aria-disabled': 'true' },
             h('input', { type: 'checkbox', disabled: true, checked: false, 'aria-label': item.name }),
             h('div', {},
-              h('div', { class: 'check-title title-line' }, item.name, badge(t('项目空间'), 'accent plain'), badge(t('不可绑定'), 'plain')),
-              h('div', { class: 'check-desc' }, t('项目空间仅通过成员池授权，不支持绑定到场景包')),
+              h('div', { class: 'check-title title-line' }, item.name, badge(t('项目知识库'), 'accent plain'), badge(t('不可绑定'), 'plain')),
+              h('div', { class: 'check-desc' }, t('项目知识库仅通过成员池授权，不支持绑定到场景包')),
               h('div', { class: 'cell-sub mono' }, item.slug + ' / ' + tf('{n} 个文件', { n: item.fileCount })))))
         listHost.replaceChildren(h('div', { class: 'checks' }, [...deptCards, ...projectCards]))
       }
       drawList()
       return {
         body: allList.length === 0
-          ? empty({ iconName: 'folder', title: t('暂无知识空间'), text: t('请先在知识库中创建空间，再在此按场景包关联下发'), action: h('a', { class: 'btn', href: '#/knowledge', onclick: () => { close() } }, t('前往知识库')) })
+          ? empty({ iconName: 'folder', title: t('暂无知识库'), text: t('请先创建知识库，再在此按场景包关联下发'), action: h('a', { class: 'btn', href: '#/knowledge', onclick: () => { close() } }, t('前往知识库')) })
           : [
             list.length === 0 && projectSpaces.length > 0
-              ? callout('info', t('当前仅有项目空间，项目空间仅通过成员池授权，不支持绑定到场景包；如需按场景包自动分发，请先在知识库中创建部门空间'))
-              : h('p', { class: 'muted' }, t('勾选的知识空间将按引用随此场景包自动同步给命中成员（仅支持部门空间，项目空间已灰显且不可绑定）')),
-            h('div', { class: 'preset-picker-bar' }, searchBox(t('搜索知识空间（名称、标识、简介）'), (value) => { query = value; drawList() })),
+              ? callout('info', t('当前仅有项目知识库，项目知识库仅通过成员池授权，不支持绑定到场景包；如需按场景包自动分发，请先创建部门知识库'))
+              : h('p', { class: 'muted' }, t('勾选的知识库将按引用随此场景包自动同步给命中成员（仅支持部门知识库，项目知识库已灰显且不可绑定）')),
+            h('div', { class: 'preset-picker-bar' }, searchBox(t('搜索知识库（名称、标识、简介）'), (value) => { query = value; drawList() })),
             listHost,
           ],
         actions: allList.length === 0

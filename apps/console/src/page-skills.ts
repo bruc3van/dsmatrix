@@ -49,12 +49,6 @@ interface OfficeSkillItem {
 }
 
 interface OfficeSkillsCatalog {
-  catalogVersion: string
-  source: {
-    repository: string
-    commit: string
-    license: string
-  }
   skills: OfficeSkillItem[]
 }
 
@@ -201,16 +195,15 @@ export async function renderList(ctx: SkillsPageContext): Promise<void> {
   }
 
   const missingOffice = office.skills.filter(item => item.status === 'missing')
-  const customizedOffice = office.skills.filter(item => item.status === 'customized')
   const officeStatus: Record<OfficeSkillStatus, [string, string]> = {
     missing: [t('未启用'), 'plain'],
     installed: [t('已启用'), 'ok'],
     customized: [t('同名自定义'), 'warn'],
   }
   let officePanel: HTMLElement | null = null
-  if (missingOffice.length > 0 || customizedOffice.length > 0) {
+  if (missingOffice.length > 0) {
     let seed: HTMLButtonElement | null = null
-    if (missingOffice.length > 0 && writable) {
+    if (writable) {
       seed = button(tf('启用 {n} 个办公 Skill', { n: missingOffice.length }), {
         kind: 'small',
         iconName: 'plus',
@@ -233,27 +226,17 @@ export async function renderList(ctx: SkillsPageContext): Promise<void> {
         },
       })
     }
-    const snapshotUrl = safeHttpUrl(office.source.repository + '/tree/' + office.source.commit)
     officePanel = panel({
       title: t('内置办公安全核心包'),
-      description: tf('Anthropic 官方 Word、Excel、PowerPoint、PDF Skill（快照 {commit}），启用时只创建缺失项，不覆盖同名 Skill', { commit: office.source.commit.slice(0, 8) }),
+      description: t('内置 Word、Excel、PowerPoint、PDF 官方办公 Skill，默认全员下发；仅启用尚未添加的项，不会覆盖已有同名 Skill'),
       actions: seed === null ? [] : [seed],
-      body: [
-        customizedOffice.length > 0 && callout('warn', tf('以下同名 Skill 已存在且与内置快照或默认分发设置不同，seed 不会覆盖：{names}', { names: customizedOffice.map(item => item.id).join('、') })),
-        h('div', { class: 'state-grid' }, office.skills.map(item => h('div', { class: 'state-card' },
-          h('div', { class: 'state-card-head' }, item.title, badge(officeStatus[item.status][0], officeStatus[item.status][1])),
-          h('p', { class: 'muted' }, singleLangDesc(item.description)),
-          h('p', { class: 'muted' }, h('span', { class: 'mono' }, item.id), ' · ', tf('{n} 个文件', { n: full(item.fileCount) }),
-            item.currentDistribution !== undefined && item.currentDistribution !== item.distribution && ' · ' + tf('当前：{distribution}', { distribution: distributionLabel(item.currentDistribution) })),
-        ))),
-        h('p', { class: 'muted' },
-          snapshotUrl && h('a', { href: snapshotUrl, target: '_blank', rel: 'noreferrer' }, t('查看上游快照')),
-          snapshotUrl && ' · ',
-          tf('许可证：{license}', { license: office.source.license }), ' · ', h('span', { class: 'mono' }, office.catalogVersion)),
-      ],
+      body: h('div', { class: 'state-grid' }, office.skills.map(item => h('div', { class: 'state-card' },
+        h('div', { class: 'state-card-head' }, item.title, badge(officeStatus[item.status][0], officeStatus[item.status][1])),
+        h('p', { class: 'muted' }, singleLangDesc(item.description)),
+        h('p', { class: 'muted' }, h('span', { class: 'mono' }, item.id), ' · ', tf('{n} 个文件', { n: full(item.fileCount) }),
+          item.currentDistribution !== undefined && item.currentDistribution !== item.distribution && ' · ' + tf('当前：{distribution}', { distribution: distributionLabel(item.currentDistribution) })),
+      ))),
     })
-  } else if (office.skills.length > 0) {
-    officePanel = callout('ok', tf('内置办公安全核心包（{n} 个办公 Skill）已全部启用', { n: office.skills.length }))
   }
 
   const existingSkillIds = new Set(skills.map(skill => skill.id))

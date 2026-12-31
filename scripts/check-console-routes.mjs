@@ -451,21 +451,66 @@ describe('console full-route browser smoke (24 page modules)', () => {
         await page.getByText('当前生效的登录方式', { exact: true }).waitFor()
       })
 
-      // 11. page-devices.ts
-      await navigateAndVerify('#/devices', '设备与分发', async () => {
-        await page.locator('.tabs a.active[href="#/devices"]').waitFor()
-        await page.getByText('cloud-vd-01', { exact: true }).waitFor()
+      // 11. page-devices.ts (flat 4-tab layout: 本机设备, 云端工作区, 员工接入, 版本与升级; local devices exclude web_managed)
+      await navigateAndVerify('#/devices', '终端与工作区', async () => {
+        const activeTab = page.locator('.tabs a.active[href="#/devices"]')
+        await activeTab.waitFor()
+        assert.equal((await activeTab.innerText()).trim(), '本机设备')
+        await page.locator('.tabs a[href="#/workspaces"]', { hasText: '云端工作区' }).waitFor()
         await page.getByText('macbook-pro-01', { exact: true }).waitFor()
+        assert.equal(await page.getByText('cloud-vd-01', { exact: true }).count(), 0, 'web_managed cloud workspace must not appear in local devices list')
+        assert.equal(await page.locator('.segmented a', { hasText: '云端工作区' }).count(), 0, 'devices page must not render duplicate second-level endpoint switcher')
       })
+      const apiDevicesRes = await apiJson(base, adminCookie, 'GET', '/admin/api/devices')
+      assert.equal(apiDevicesRes.status, 200)
+      assert.equal(
+        apiDevicesRes.json.some((d) => d.device_kind === 'web_managed'),
+        false,
+        '/admin/api/devices must exclude web_managed devices by default',
+      )
+      const apiDevicesInvalidRes = await apiJson(base, adminCookie, 'GET', '/admin/api/devices?deviceKind=invalid')
+      assert.equal(apiDevicesInvalidRes.status, 400, '/admin/api/devices must reject unknown deviceKind values with 400')
+      const apiUpdatesRes = await apiJson(base, adminCookie, 'GET', '/admin/api/client-updates')
+      assert.equal(apiUpdatesRes.status, 200)
+      assert.equal(apiUpdatesRes.json.fleet.total, 1, '/admin/api/client-updates fleet must count desktop devices only and exclude web_managed')
+      const apiWorkspacesRes = await apiJson(base, adminCookie, 'GET', '/admin/api/workspaces')
+      assert.equal(apiWorkspacesRes.status, 200)
+      assert.equal(
+        apiWorkspacesRes.json.workspaces.some((ws) => ws.id === 'ws-svc-vd-01' && ws.userAccountKind === 'service'),
+        true,
+        '/admin/api/workspaces must include userAccountKind=service for service-account workspaces',
+      )
+      assert.ok(
+        apiWorkspacesRes.json.workspaces.some((ws) => ws.id === 'ws-demo-01' && ws.deviceSync?.deviceId === 'dev-vd-demo-01'),
+        '/admin/api/workspaces must include linked deviceSync metadata',
+      )
 
       // 12. page-settings.ts (#/distribution)
-      await navigateAndVerify('#/distribution', '设备与分发', async () => {
+      await navigateAndVerify('#/distribution', '终端与工作区', async () => {
+        await page.locator('.tabs a.active[href="#/distribution"]').waitFor()
+        await page.getByText('客户端下载门户', { exact: true }).waitFor()
         await page.getByText('加入地址', { exact: true }).waitFor()
+        await page.getByText('员工通知模板', { exact: true }).waitFor()
       })
 
       // 13. page-updates.ts
-      await navigateAndVerify('#/updates', '设备与分发', async () => {
+      await navigateAndVerify('#/updates', '终端与工作区', async () => {
+        await page.locator('.tabs a.active[href="#/updates"]').waitFor()
         await page.getByText('服务端托管客户端版本', { exact: true }).waitFor()
+        await page.getByText('客户端升级策略与下载流控', { exact: true }).waitFor()
+        // Dirty policy draft must survive saving download limits inside the same panel without losing savebar or causing a stale dirty lock.
+        await page.getByLabel('自动检查更新', { exact: true }).selectOption('on')
+        const saveBar = page.locator('.savebar')
+        await saveBar.waitFor()
+        const limitsBox = page.locator('details.details-box', { hasText: '下载并发与限速' })
+        await limitsBox.locator('summary').click()
+        await limitsBox.getByLabel('最大并发下载数', { exact: true }).fill('8')
+        await limitsBox.getByRole('button', { name: '保存流控设置', exact: true }).click()
+        await page.locator('.toasts .toast', { hasText: '已保存下载流控设置，实时生效' }).waitFor()
+        assert.equal(await saveBar.isVisible(), true, 'saving download limits must preserve unsaved policy draft savebar')
+        assert.ok((await limitsBox.locator('summary').innerText()).includes('并发 8'), 'limits summary must update in place after save')
+        await saveBar.getByRole('button', { name: '放弃修改', exact: true }).click()
+        await saveBar.waitFor({ state: 'hidden' })
       })
 
       // 14. page-security.ts (all 4 tabs)
@@ -513,22 +558,36 @@ describe('console full-route browser smoke (24 page modules)', () => {
         await page.getByText('客户端品牌白标', { exact: true }).waitFor()
       })
 
-      // 19-22. Phase 1 automation views + IA group verification
+      // 19-22. Phase 1 automation views + IA group verification (Plan A + dynamic warnHref)
       const navSnapshot = await page.evaluate(() => {
         const groups = [...document.querySelectorAll('aside.sidebar nav.nav .nav-group')].map((groupEl) => ({
           label: (groupEl.querySelector('.nav-group-label')?.textContent ?? '').trim(),
+          ids: [...groupEl.querySelectorAll('a[data-nav-id]')].map((a) => a.getAttribute('data-nav-id') ?? ''),
           hrefs: [...groupEl.querySelectorAll('a[href]')].map((a) => a.getAttribute('href') ?? ''),
         }))
         return { groups }
       })
-      const workspaceGroup = navSnapshot.groups.find((g) => g.label === '工作区')
-      const securityGroup = navSnapshot.groups.find((g) => g.label === '安全与合规')
-      const orgGroup = navSnapshot.groups.find((g) => g.label === '组织与终端')
+      const configGroup = navSnapshot.groups.find((g) => g.label === '配置与资产')
+      const orgGroup = navSnapshot.groups.find((g) => g.label === '组织与接入')
       const autoGroup = navSnapshot.groups.find((g) => g.label === '自动执行')
-      assert.deepEqual(workspaceGroup?.hrefs, ['#/profiles', '#/models', '#/usage', '#/skills', '#/knowledge'], '工作区 group must place 用量与额度 right after 模型与网关')
-      assert.deepEqual(securityGroup?.hrefs, ['#/security', '#/audit'], '安全与合规 group must contain 安全防护 and 审计日志')
-      assert.deepEqual(orgGroup?.hrefs, ['#/members', '#/devices'], '组织与终端 group must converge to 成员与身份 + 设备与分发 (with 云端工作区 as a sub-tab)')
-      assert.deepEqual(autoGroup?.hrefs, ['#/schedules', '#/im-bindings', '#/runners'], '自动执行 group must converge to 任务与审批, IM 机器人, 执行资源')
+      const securityGroup = navSnapshot.groups.find((g) => g.label === '安全与合规')
+      assert.deepEqual(configGroup?.ids, ['profiles', 'skills', 'knowledge', 'models', 'usage'], '配置与资产 group must order 场景包, 能力中心, 知识库, 模型与网关, 用量与额度')
+      assert.deepEqual(configGroup?.hrefs, ['#/profiles', '#/skills', '#/knowledge', '#/models', '#/usage'], '配置与资产 hrefs must stay canonical when no pending submissions exist')
+      assert.deepEqual(orgGroup?.ids, ['members', 'devices', 'im-bindings'], '组织与接入 group must contain 成员与身份, 终端与工作区, IM 机器人')
+      assert.deepEqual(orgGroup?.hrefs, ['#/members', '#/devices', '#/im-bindings'], '组织与接入 hrefs must map to #/members, #/devices, #/im-bindings')
+      assert.deepEqual(autoGroup?.ids, ['schedules', 'runners'], '自动执行 group must contain 任务与审批 and 执行资源')
+      assert.deepEqual(autoGroup?.hrefs, ['#/approvals', '#/runners'], '任务与审批 sidebar link must resolve to #/approvals when pendingApprovals > 0')
+      assert.deepEqual(securityGroup?.ids, ['security', 'audit'], '安全与合规 group must contain 安全防护 and 审计日志')
+      assert.deepEqual(securityGroup?.hrefs, ['#/security', '#/audit'], '安全与合规 hrefs must map to #/security and #/audit')
+
+      // Clicking warning-badged 任务与审批 from another route lands directly on #/approvals, and switching to 定时任务 tab does not bounce back.
+      const tasksNavLink = page.locator('aside.sidebar nav.nav a[data-nav-id="schedules"]')
+      await tasksNavLink.click()
+      await page.locator('tbody tr', { hasText: '云端虚拟桌面验证码接管' }).waitFor()
+      assert.equal(await page.evaluate(() => location.hash), '#/approvals', 'clicking badged 任务与审批 must land directly on #/approvals')
+      await page.locator('.tabs a[href="#/schedules"]').click()
+      await page.locator('.tabs a.active[href="#/schedules"]').waitFor()
+      assert.equal(await page.evaluate(() => location.hash), '#/schedules', 'explicitly clicking 定时任务 tab must stay on #/schedules without redirect loop')
 
       // Verify member quota override prefill & interaction hint using a temporary member_default rule.
       const tempQuotaResp = await apiJson(base, adminCookie, 'POST', '/admin/api/quotas', {
@@ -668,13 +727,37 @@ describe('console full-route browser smoke (24 page modules)', () => {
         assert.ok(detailText.includes('内容已按隐私策略隐藏'), 'human personal run detail must render privacy placeholder')
         assert.equal(detailText.includes('机密个人任务提示词'), false, 'human personal run prompt must never appear in console')
       })
-      await navigateAndVerify('#/workspaces', '设备与分发', async () => {
+      await navigateAndVerify('#/workspaces', '终端与工作区', async () => {
+        const activeWsTab = page.locator('.tabs a.active[href="#/workspaces"]')
+        await activeWsTab.waitFor()
+        assert.equal((await activeWsTab.innerText()).trim(), '云端工作区')
+        assert.equal(await page.locator('.segmented a', { hasText: '本机设备' }).count(), 0, 'workspaces page must not render duplicate second-level endpoint switcher')
         const wsRow = page.locator('tbody tr', { hasText: '李明' })
         await wsRow.waitFor()
+        await page.locator('thead th', { hasText: '配置同步' }).waitFor()
+        assert.equal(await wsRow.locator('.row-chevron').count(), 1, 'workspace row must display trailing chevron indicating drawer click target')
         const wsText = await wsRow.innerText()
         assert.match(wsText, /\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/u, 'workspace ISO timestamp must render formatted YYYY-MM-DD HH:MM rather than —')
         assert.ok(wsText.includes('虚拟桌面'), 'virtual_desktop workspace must render 虚拟桌面 badge')
         assert.ok(wsText.includes('仅成员本人可访问'), 'workspace URL cell must note owning member access and avoid direct admin 403 link')
+        // Verify clicking workspace row opens the new detail drawer with runtime quotas + linked config sync.
+        await wsRow.locator('td').first().click()
+        const wsDrawer = page.locator('dialog[open]')
+        await wsDrawer.waitFor()
+        await wsDrawer.getByText('运行状态与配额', { exact: true }).waitFor()
+        await wsDrawer.getByText('配置同步', { exact: true }).waitFor()
+        await page.keyboard.press('Escape')
+        await wsDrawer.waitFor({ state: 'detached' })
+        // Service-account workspace drawer must link owner to #/service-accounts instead of broken #/members/:id.
+        const svcWsRow = page.locator('tbody tr', { hasText: 'ws-svc-vd-01' })
+        await svcWsRow.waitFor()
+        await svcWsRow.locator('td').first().click()
+        const svcWsDrawer = page.locator('dialog[open]')
+        await svcWsDrawer.waitFor()
+        assert.equal(await svcWsDrawer.locator('a[href="#/service-accounts"]').count(), 1, 'service-account workspace drawer must link to #/service-accounts')
+        assert.equal(await svcWsDrawer.locator('a[href^="#/members/"]').count(), 0, 'service-account workspace drawer must not link to #/members/:id')
+        await page.keyboard.press('Escape')
+        await svcWsDrawer.waitFor({ state: 'detached' })
         // Verify compact workspace settings dialog consolidates type + lock controls.
         await wsRow.getByRole('button', { name: '设置', exact: true }).click()
         const wsDlg = page.locator('dialog[open]')
@@ -690,7 +773,9 @@ describe('console full-route browser smoke (24 page modules)', () => {
         await page.locator('tbody tr', { hasText: '李明' }).waitFor()
       })
       await navigateAndVerify('#/approvals', '任务与审批', async () => {
-        const navBadge = await page.locator('aside.sidebar nav.nav a[href="#/schedules"]').innerText()
+        const navLink = page.locator('aside.sidebar nav.nav a[data-nav-id="schedules"]')
+        const navBadge = await navLink.innerText()
+        assert.equal(await navLink.getAttribute('href'), '#/approvals', 'sidebar tasks-and-approvals href must target #/approvals while pending approvals exist')
         assert.ok(navBadge.includes('2'), `sidebar tasks-and-approvals link must show pendingApprovals count badge (2), excluding human private approval, got: ${navBadge}`)
         const vdRow = page.locator('tbody tr', { hasText: '云端虚拟桌面验证码接管' })
         await vdRow.waitFor()
@@ -780,7 +865,9 @@ describe('console full-route browser smoke (24 page modules)', () => {
         ['#/skills', 'Capabilities'],
         ['#/knowledge', 'Knowledge base'],
         ['#/members', 'Members & identity'],
-        ['#/devices', 'Devices & distribution'],
+        ['#/devices', 'Endpoints & workspaces'],
+        ['#/distribution', 'Endpoints & workspaces'],
+        ['#/updates', 'Endpoints & workspaces'],
         ['#/security', 'Security'],
         ['#/usage', 'Usage and limits'],
         ['#/audit', 'Audit log'],
@@ -790,7 +877,7 @@ describe('console full-route browser smoke (24 page modules)', () => {
         ['#/runs', 'Tasks & approvals'],
         ['#/approvals', 'Tasks & approvals'],
         ['#/im-bindings', 'IM bots'],
-        ['#/workspaces', 'Devices & distribution'],
+        ['#/workspaces', 'Endpoints & workspaces'],
         ['#/branding', 'Branding & Customization'],
       ]) {
         await navigateAndVerify(enRoute, enHeading)
@@ -900,7 +987,7 @@ describe('console full-route browser smoke (24 page modules)', () => {
         await page.getByText('安全保密管理员可查看定时任务并向个人定时任务下发远端停用指令；创建、触发或编辑企业定时任务需由系统管理员操作', { exact: true }).waitFor()
         assert.equal(await page.locator('tbody tr', { hasText: '个人活跃日程' }).getByRole('button', { name: '远端停用', exact: true }).count(), 1)
       })
-      await navigateAndVerify('#/workspaces', '设备与分发', async () => {
+      await navigateAndVerify('#/workspaces', '终端与工作区', async () => {
         await page.getByText('安全保密管理员可查看云端工作区并在应急处置时强制休眠；唤醒与删除需由系统管理员操作', { exact: true }).waitFor()
       })
       await navigateAndVerify('#/approvals', '任务与审批', async () => {
@@ -918,6 +1005,11 @@ describe('console full-route browser smoke (24 page modules)', () => {
       await navigateAndVerify('#/schedules', '任务与审批', async () => {
         await page.getByText('当前角色仅可只读查看定时任务；创建、触发或编辑需由系统管理员操作', { exact: true }).waitFor()
         assert.equal(await page.getByRole('button', { name: '远端停用', exact: true }).count(), 0)
+        assert.equal(
+          await page.locator('aside.sidebar nav.nav a[data-nav-id="schedules"]').getAttribute('href'),
+          '#/schedules',
+          'read-only auditor must keep canonical #/schedules nav href even when pending approvals exist',
+        )
       })
       await navigateAndVerify('#/runners', '执行资源', async () => {
         await page.getByText('当前角色仅可只读查看执行节点与注册令牌', { exact: true }).waitFor()
@@ -926,7 +1018,7 @@ describe('console full-route browser smoke (24 page modules)', () => {
       await navigateAndVerify('#/runs', '任务与审批', async () => {
         await page.getByText('当前角色仅可只读查看运行记录、事件与输出文件', { exact: true }).waitFor()
       })
-      await navigateAndVerify('#/workspaces', '设备与分发', async () => {
+      await navigateAndVerify('#/workspaces', '终端与工作区', async () => {
         await page.getByText('当前角色仅可只读查看云端工作区；唤醒或删除需由系统管理员操作，应急休眠可由安全保密管理员操作', { exact: true }).waitFor()
       })
       await navigateAndVerify('#/approvals', '任务与审批', async () => {

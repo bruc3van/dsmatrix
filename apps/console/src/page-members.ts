@@ -1,6 +1,7 @@
 import { SOURCE_LABEL } from './page-identity.ts'
-import { deviceDrawer, type DeviceRecord } from './page-devices.ts'
+import { deviceDrawer, deviceKindBadge, type DeviceRecord } from './page-devices.ts'
 import { assignTargetProfilesDialog, createProfileResolver, effectiveProfilesForUser, toolLabel, type ProfileCrumb } from './page-profiles.ts'
+import { workspaceSyncBadge } from './page-workspaces.ts'
 import { t, tf } from './i18n.ts'
 import { actionLabel, actionTone, api, DEVICE_STATE, deviceState, errorMessage, isAbortError, ROLE_LABEL, workspaceStatusMeta } from './api.ts'
 import { renderEffectiveSecuritySummary, type EffectiveSecurityResponse } from './page-security.ts'
@@ -595,9 +596,9 @@ export async function renderList(ctx: MembersPageContext): Promise<void> {
         if (applied.length > 2) shown.push(badge('+' + String(applied.length - 2), 'plain'))
         return h('div', { class: 'title-line', 'data-tooltip': applied.map(item => item.profile.name + '（' + item.sourceName + '）').join('、') }, shown)
       } },
-      { label: t('角色'), cell: user => h('div', { class: 'title-line' }, roleBadge(user.role), user.can_create_kb_space === true && badge(t('可建空间'), 'accent plain')) },
+      { label: t('角色'), cell: user => h('div', { class: 'title-line' }, roleBadge(user.role), user.can_create_kb_space === true && badge(t('可建知识库'), 'accent plain')) },
       { label: t('状态'), cell: user => statusBadge(user.status) },
-      { label: t('设备'), className: 'right', cell: user => h('span', { class: 'num' }, tf('{n} 台', { n: deviceCount.get(user.id) ?? 0 })) },
+      { label: t('本机设备'), className: 'right', cell: user => h('span', { class: 'num' }, tf('{n} 台', { n: deviceCount.get(user.id) ?? 0 })) },
       { label: t('最后在线'), cell: user => {
         const seenAt = lastSeen.get(user.id)
         return seenAt !== undefined ? timeCell(seenAt) : h('span', { class: 'faint' }, t('从未'))
@@ -820,7 +821,7 @@ function memberDialog(
           field(t('邮箱'), email, emailLockedBySec ? t('仅安全保密管理员可修改已有成员邮箱') : managed !== null ? null : person ? t('修改邮箱后，该成员需使用新邮箱重新登录客户端与控制台') : t('需与企业登录邮箱一致'), emailError),
           field(t('部门'), departmentControl, t('决定适用的部门场景包')),
           field(t('角色'), role, roleLocked ? roleLockReason : t('系统管理员管理配置，安全保密管理员管理策略与权限，安全审计员只读查审计')),
-          h('label', { class: 'check' + (initialCanCreateKb ? ' on' : '') }, canCreateKbCheck, h('div', {}, h('div', { class: 'check-title' }, t('允许自助创建知识空间')), h('div', { class: 'check-desc' }, t('受数量上限约束，创建后自动成为该空间管理员')))),
+          h('label', { class: 'check' + (initialCanCreateKb ? ' on' : '') }, canCreateKbCheck, h('div', {}, h('div', { class: 'check-title' }, t('允许自助创建知识库')), h('div', { class: 'check-desc' }, t('受数量上限约束，创建后自动成为该知识库管理员')))),
           passwordInput && field(t('初始密码（可选）'), passwordInput, t('设置后成员可使用账号密码登录，且首次登录须修改密码'), passwordError),
           field(t('扩展属性（可选）'), attrsInput, attrsLockedBySec ? t('仅安全保密管理员可修改特权成员属性') : t('每行一条，格式为 属性名=属性值（如 employee_id=E10086），可用于 OIDC 同步展示或 MCP 代理透传'), attrsError),
         ].filter(Boolean),
@@ -1358,7 +1359,10 @@ export async function renderDetail(ctx: MembersPageContext, id: string, tab = 'c
   const path = departmentPaths(departments)
   const mine = devices.filter(device => device.user_id === id)
   const activeDevices = mine.filter(device => device.status === 'active')
-  const latestSeen = mine.reduce((max, device) => Math.max(max, device.last_seen_at || 0), 0)
+  const latestSeen = memberWorkspaces.reduce(
+    (max, ws) => Math.max(max, ws.lastActiveAt ? (Date.parse(ws.lastActiveAt) || 0) : 0),
+    mine.reduce((max, device) => Math.max(max, device.last_seen_at || 0), 0),
+  )
   const effectiveProfiles = effectiveProfilesForUser(person, profiles, bindings, departments)
   const writable = ctx.canWrite()
   const secWritable = ctx.canManageSecurity()
@@ -1479,7 +1483,11 @@ export async function renderDetail(ctx: MembersPageContext, id: string, tab = 'c
         h('div', { class: 'member-stat-label' }, t('已接入设备')),
         h('div', { class: 'member-stat-value num' }, tf('{n} 台', { n: activeDevices.length })),
         h('div', { class: 'member-stat-sub' },
-          activeDevices.length > 0 ? tf('含历史记录共 {n} 台', { n: mine.length }) : t('暂无在用设备'))),
+          memberWorkspaces.length > 0
+            ? (activeDevices.length > 0
+                ? tf('含历史共 {n} 台 · {w} 个云端工作区', { n: mine.length, w: memberWorkspaces.length })
+                : tf('含 {w} 个云端工作区', { w: memberWorkspaces.length }))
+            : (activeDevices.length > 0 ? tf('含历史记录共 {n} 台', { n: mine.length }) : t('暂无在用设备')))),
       h('div', { class: 'member-stat' },
         h('div', { class: 'member-stat-label' }, t('最后在线')),
         h('div', { class: 'member-stat-value' }, latestSeen ? timeCell(latestSeen) : t('从未')),
@@ -1497,7 +1505,7 @@ export async function renderDetail(ctx: MembersPageContext, id: string, tab = 'c
   const tabItems = [
     { id: 'config', label: t('策略与配置'), href: scope },
     { id: 'security', label: t('安全策略'), href: scope + '/security' },
-    { id: 'devices', label: t('设备'), href: scope + '/devices', count: mine.length },
+    { id: 'devices', label: t('设备'), href: scope + '/devices', count: mine.length + memberWorkspaces.length },
     ...(isDirect ? [{ id: 'usage', label: t('用量与额度'), href: scope + '/usage' }] : []),
     ...(ctx.canViewAudit() ? [{ id: 'activity', label: t('最近活动'), href: scope + '/activity', count: events.length }] : []),
   ]
@@ -1555,7 +1563,7 @@ export async function renderDetail(ctx: MembersPageContext, id: string, tab = 'c
     description: t('该成员名下已接入的客户端设备与配置同步状态'),
     flush: true,
     body: table([
-      { label: t('设备'), cell: device => h('div', {}, h('div', { class: 'cell-title' }, device.hostname || t('未命名设备')), h('div', { class: 'cell-sub' }, platformLabel(device))) },
+      { label: t('设备'), cell: device => h('div', {}, h('div', { class: 'title-line' }, h('span', { class: 'cell-title' }, device.hostname || t('未命名设备')), deviceKindBadge(device.device_kind)), h('div', { class: 'cell-sub' }, platformLabel(device))) },
       { label: t('同步状态'), cell: device => { const state = DEVICE_STATE[deviceState(device)]; return badge(state.label, state.tone) } },
       { label: t('配置版本'), cell: device => h('span', { class: 'num', 'data-tooltip': device.applied_revision == null ? null : 'r' + String(device.applied_revision) }, device.applied_revision == null ? '—' : 'r' + String(device.applied_revision)) },
       { label: t('最后在线'), cell: device => timeCell(device.last_seen_at) },
@@ -1644,28 +1652,11 @@ export async function renderDetail(ctx: MembersPageContext, id: string, tab = 'c
     actions: [h('a', { class: 'btn small ghost', href: '#/workspaces' }, t('管理云端工作区'))],
     flush: true,
     body: table([
-      {
-        label: t('工作区类型'),
-        cell: (ws) => h('div', { class: 'title-line' },
-          badge(ws.workspaceKind === 'virtual_desktop' ? t('云端虚拟桌面') : t('Web 工作区'), 'plain'),
-          ws.kindLockedByAdmin === true ? badge(t('类型已锁定'), 'warn') : null),
-      },
-      {
-        label: t('状态'),
-        cell: (ws) => {
-          const meta = workspaceStatusMeta(ws.status)
-          return badge(meta.label, meta.tone)
-        },
-      },
-      {
-        label: t('工作区地址'),
-        cell: (ws) => h('code', { class: 'mono' }, `/app/${ws.id}/`),
-      },
-      {
-        label: t('最近活跃'),
-        className: 'num',
-        cell: (ws) => ws.lastActiveAt ? timestamp(ws.lastActiveAt) : '—',
-      },
+      { label: t('工作区类型'), cell: (ws) => h('div', { class: 'title-line' }, badge(ws.workspaceKind === 'virtual_desktop' ? t('云端虚拟桌面') : t('Web 工作区'), 'plain'), ws.kindLockedByAdmin === true ? badge(t('类型已锁定'), 'warn') : null) },
+      { label: t('状态'), cell: (ws) => { const meta = workspaceStatusMeta(ws.status); return badge(meta.label, meta.tone) } },
+      { label: t('配置同步'), cell: (ws) => workspaceSyncBadge(ws) },
+      { label: t('工作区地址'), cell: (ws) => h('code', { class: 'mono' }, `/app/${ws.id}/`) },
+      { label: t('最近活跃'), className: 'num', cell: (ws) => ws.lastActiveAt ? timestamp(ws.lastActiveAt) : '—' },
     ], memberWorkspaces, {
       emptyState: empty({
         iconName: 'gateway',

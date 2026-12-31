@@ -1,8 +1,9 @@
 import type { AppContext } from '../app-context.ts'
 import { bindingTarget, parseBoundedInt, parseJsonUnknown, redactProfileSpec, str } from '../app-helpers.ts'
 import { isSerializationFailure } from '../db.ts'
+import { resolveEffectiveProfilesByUserIds } from '../device-profiles.ts'
 import { HttpError, readJson, type Router, sendJson } from '../http.ts'
-import { type ProfileSpec, validateProfileSpec } from '@dsmatrix/protocol'
+import { DEVICE_KINDS, type ProfileSpec, validateProfileSpec } from '@dsmatrix/protocol'
 
 export function registerAdminProfilesDevicesRoutes(router: Router, app: AppContext): void {
   const { db, revisionNotifier, store, auth, market, knowledgeStore, webWorkspaceStore, composer, browserGateway, automationStore, webProxy } = app
@@ -202,11 +203,22 @@ export function registerAdminProfilesDevicesRoutes(router: Router, app: AppConte
     const statusFilter = ctx.url.searchParams.get('status')?.trim() ?? ''
     const stateFilter = ctx.url.searchParams.get('state')?.trim() ?? ''
     const userIdFilter = ctx.url.searchParams.get('userId')?.trim() ?? ''
+    const deviceKindFilter = ctx.url.searchParams.get('deviceKind')?.trim() ?? ''
+    const includeWebManaged = ctx.url.searchParams.get('includeWebManaged') === '1'
     const includeSummary = ctx.url.searchParams.get('includeSummary') === '1'
     const q = ctx.url.searchParams.get('q')?.trim().toLowerCase() ?? ''
     const offlineCutoff = Date.now() - 3 * 86_400_000
     const params: Array<string | number> = [store.tenantId]
     let whereSql = 'd.tenant_id = $1'
+    if (deviceKindFilter !== '') {
+      if (!(DEVICE_KINDS as readonly string[]).includes(deviceKindFilter)) {
+        throw new HttpError(400, 'invalid_device_kind', 'Invalid deviceKind filter')
+      }
+      params.push(deviceKindFilter)
+      whereSql += " AND COALESCE(d.device_kind, 'desktop') = $" + String(params.length)
+    } else if (!includeWebManaged) {
+      whereSql += " AND COALESCE(d.device_kind, 'desktop') <> 'web_managed'"
+    }
     const needsInSyncFilter = paged && (stateFilter === 'current' || stateFilter === 'pending')
     if (paged) {
       if (stateFilter === 'left') {
@@ -278,7 +290,7 @@ export function registerAdminProfilesDevicesRoutes(router: Router, app: AppConte
       const activeRows = await db.all<{
         id: string; user_id: string; mode: string | null; protocol: number | null; device_kind: string | null; remote_dispatch_enabled: number | null; applied_result: string | null; applied_fingerprint: string | null; last_seen_at: number
       }>(
-        "SELECT id, user_id, mode, protocol, device_kind, remote_dispatch_enabled, applied_result, applied_fingerprint, last_seen_at FROM devices WHERE tenant_id = $1 AND status = 'active'",
+        "SELECT id, user_id, mode, protocol, device_kind, remote_dispatch_enabled, applied_result, applied_fingerprint, last_seen_at FROM devices WHERE tenant_id = $1 AND status = 'active' AND COALESCE(device_kind, 'desktop') <> 'web_managed'",
         [store.tenantId],
       )
       const summary = { current: 0, pending: 0, attention: 0, offline: 0, personal: 0 }
@@ -318,59 +330,12 @@ export function registerAdminProfilesDevicesRoutes(router: Router, app: AppConte
         .map(r => String(r['user_id'] ?? ''))
         .filter(Boolean),
     )]
-    const [expected, users, allBindings, allDepartments, profileSummaries, rolloutSummary] = await Promise.all([
+    const [expected, profilesByUser, rolloutSummary] = await Promise.all([
       precomputedExpected !== undefined ? Promise.resolve(precomputedExpected) : composer.expected(fingerprints),
-      paged ? (activeUserIds.length === 0 ? Promise.resolve([]) : store.usersByIds(activeUserIds)) : store.users(),
-      store.bindings(),
-      store.departments(),
-      db.all<{ id: string; name: string; current_version: number }>(
-        'SELECT id, name, current_version FROM profiles WHERE tenant_id = $1 AND archived_at IS NULL', [store.tenantId]),
+      resolveEffectiveProfilesByUserIds(db, store, activeUserIds),
       paged && includeSummary ? computeRolloutSummary() : Promise.resolve(undefined),
     ])
     const inSync = new Map(fingerprints.map(row => [row.id, row.applied_fingerprint !== null && row.applied_fingerprint === expected.get(row.id)]))
-    const userById = new Map(users.map(u => [u.id, u]))
-    const departmentById = new Map(allDepartments.map(d => [d.id, d]))
-    const profileById = new Map(profileSummaries.map(p => [p.id, { id: p.id, name: p.name, version: p.current_version }]))
-    const tenantBindings = allBindings.filter(b => b.target_type === 'tenant')
-    const bindingsByDept = new Map<string, typeof allBindings>()
-    const bindingsByUser = new Map<string, typeof allBindings>()
-    for (const binding of allBindings) {
-      if (binding.target_type === 'department') {
-        const list = bindingsByDept.get(binding.target_id) ?? []
-        list.push(binding)
-        bindingsByDept.set(binding.target_id, list)
-      } else if (binding.target_type === 'user') {
-        const list = bindingsByUser.get(binding.target_id) ?? []
-        list.push(binding)
-        bindingsByUser.set(binding.target_id, list)
-      }
-    }
-    const profilesByUser = new Map<string, Array<{ id: string; name: string; version: number }>>()
-    for (const userId of activeUserIds) {
-      const person = userById.get(userId)
-      if (!person) continue
-      const chain: string[] = []
-      let current = person.department_id
-      while (current !== null && departmentById.has(current) && !chain.includes(current)) {
-        chain.unshift(current)
-        current = departmentById.get(current)?.parent_id ?? null
-      }
-      const ordered = [
-        ...tenantBindings,
-        ...chain.flatMap(dep => bindingsByDept.get(dep) ?? []),
-        ...(bindingsByUser.get(person.id) ?? []),
-      ]
-      const resolved: Array<{ id: string; name: string; version: number }> = []
-      const seen = new Set<string>()
-      for (const binding of ordered) {
-        if (seen.has(binding.profile_id)) continue
-        const entry = profileById.get(binding.profile_id)
-        if (entry === undefined) continue
-        seen.add(binding.profile_id)
-        resolved.push(entry)
-      }
-      profilesByUser.set(userId, resolved)
-    }
     const formatted = rows.map(row => ({
       ...row,
       applied_problems: typeof row['applied_problems'] === 'string' ? parseJsonUnknown(row['applied_problems']) : [],

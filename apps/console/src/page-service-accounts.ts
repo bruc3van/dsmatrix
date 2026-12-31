@@ -43,7 +43,7 @@ function parseAttributesLines(raw: string): { ok: true; value: Record<string, st
 }
 
 function kbPermBadge(permission: 'read' | 'maintain' | 'manage'): HTMLSpanElement {
-  if (permission === 'manage') return badge(t('空间管理员'), 'accent')
+  if (permission === 'manage') return badge(t('知识库管理员'), 'accent')
   if (permission === 'maintain') return badge(t('维护权限'), 'ok')
   return badge(t('访问权限'), 'plain')
 }
@@ -163,13 +163,13 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           ],
         }),
         panel({
-          title: t('授权知识空间'),
+          title: t('授权知识库'),
           actions: [h('a', { class: 'btn small ghost', href: '#/knowledge', onclick: () => closeDrawer() }, t('前往知识库'))],
           body: summary.kbSpaces.length > 0
             ? h('div', { class: 'svc-kb-list' }, summary.kbSpaces.map((sp) => h('div', { class: 'svc-kb-item' },
               h('a', { href: `#/knowledge/${encodeURIComponent(sp.id)}/permissions`, onclick: () => closeDrawer() }, sp.name),
               kbPermBadge(sp.permission))))
-            : h('p', { class: 'cell-sub' }, t('当前无可访问的知识空间；如需将定时任务产出归档至知识库，请在对应知识空间的「维护权限」中勾选该服务账号。')),
+            : h('p', { class: 'cell-sub' }, t('当前无可访问的知识库；如需将定时任务产出归档至知识库，请在对应知识库的「维护权限」中勾选该服务账号。')),
         }),
         panel({
           title: t('关联定时任务'),

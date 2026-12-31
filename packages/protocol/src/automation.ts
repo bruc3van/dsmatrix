@@ -443,6 +443,7 @@ export interface WebWorkspaceRecord {
   userId: string
   userName?: string
   userEmail?: string | null
+  userAccountKind?: 'human' | 'service'
   deviceId: string | null
   workspaceKind?: WebWorkspaceKind
   pendingWorkspaceKind?: WebWorkspaceKind | null

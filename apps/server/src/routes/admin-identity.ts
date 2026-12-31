@@ -5,11 +5,11 @@ import type { DirectoryConfig, OidcConfig } from '../config.ts'
 import { HttpError, readJson, readJsonObject, type Router, sendJson } from '../http.ts'
 import { createIdentitySources } from '../identity/index.ts'
 import { IdentityError } from '../identity/types.ts'
-import { passwordLoginModeOf, tenantClientDownloadPortal } from '../store.ts'
-import { type Enrollment, ENROLLMENT_SCHEMA, keyFingerprint } from '@dsmatrix/protocol'
+import { passwordLoginModeOf, tenantClientDownloadPortal, tenantClientUpdatePolicy } from '../store.ts'
+import { type Enrollment, ENROLLMENT_SCHEMA, isLoopbackHost, keyFingerprint } from '@dsmatrix/protocol'
 
 export function registerAdminIdentityRoutes(router: Router, app: AppContext): void {
-  const { config, db, fetchImpl, store, auth, clientReleases, downloadPortalDefaults } = app
+  const { config, db, fetchImpl, store, auth, clientReleases, downloadPortalDefaults, orchestratorClient } = app
   const { adminWithCaps, requireSecurityWrite, admin, authHealthSummary, assertFormalLoginRemains, assertVerifiedSsoContinuity } = app.guards
   const { activeDirectoryConfig, activeOidcConfig, loadStoredIdentity, mutateIdentity, commitIdentityColumn } = app.identity
 
@@ -335,18 +335,27 @@ export function registerAdminIdentityRoutes(router: Router, app: AppContext): vo
       clientReleases.publishedVersion(),
     ])
     const fingerprint = keyFingerprint(publicKeys)
-    const server = new URL(config.publicUrl).origin
+    const serverUrl = new URL(config.publicUrl)
+    const server = serverUrl.origin
     const portal = tenantClientDownloadPortal(tenant, downloadPortalDefaults)
+    const updatePolicy = tenantClientUpdatePolicy(tenant)
     sendJson(ctx.res, 200, {
       server,
       fingerprint,
       address: server + '/#key=' + fingerprint,
       secure: server.startsWith('https:'),
+      loopback: isLoopbackHost(serverUrl.hostname),
       hasCustomCa: config.tlsCaPem !== undefined,
+      updateMode: updatePolicy.mode,
       downloadPortal: {
         enabled: portal.enabled,
+        showJoinAddress: portal.showJoinAddress,
         url: server + '/download',
         publishedVersion: publishedVer ?? null,
+      },
+      cloudWorkspace: {
+        enabled: orchestratorClient !== undefined,
+        url: server + '/app/',
       },
     })
   })

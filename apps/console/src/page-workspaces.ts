@@ -1,9 +1,49 @@
-import { api, errorMessage, workspaceStatusMeta } from './api.ts'
+import { api, DEVICE_STATE, deviceState, errorMessage, workspaceStatusMeta } from './api.ts'
 import { t, tf } from './i18n.ts'
 import {
-  badge, busy, button, callout, checkboxCard, confirmAction, copyButton, deviceNavTabs, empty, field, h, openDialog, pageHead, panel, pill, readOnlyBanner, segmentedControl, select, setFieldError, table, timestamp, toast,
+  absolute, badge, busy, button, callout, checkboxCard, confirmAction, copyButton, deviceNavTabs, empty, field, h, icon, openDialog, pageHead, panel, pill, readOnlyBanner, segmentedControl, select, setFieldError, table, timestamp, toast,
 } from './ui.ts'
 import type { ConsoleContext, ConsoleUserRecord, WebWorkspaceConsoleRecord, WebWorkspaceListResponse, WebWorkspaceStatus } from './types.ts'
+
+export function workspaceSyncMeta(row: WebWorkspaceConsoleRecord): { label: string; tone: string } {
+  const sync = row.deviceSync ?? null
+  if (!sync) return { label: t('未初始化'), tone: 'plain' }
+  if (sync.status !== 'active') {
+    return DEVICE_STATE[deviceState({
+      status: sync.status,
+      mode: 'organization',
+      applied_result: sync.appliedResult,
+      last_seen_at: sync.lastSeenAt,
+      in_sync: sync.inSync,
+    })]
+  }
+  if (sync.appliedResult === 'failed' || sync.appliedResult === 'partial') {
+    return { label: t('配置异常'), tone: 'bad' }
+  }
+  if (sync.inSync === true) {
+    return { label: t('已生效'), tone: 'ok' }
+  }
+  if (row.status === 'sleeping') {
+    return { label: t('休眠待同步'), tone: 'plain' }
+  }
+  return DEVICE_STATE[deviceState({
+    status: sync.status,
+    mode: 'organization',
+    applied_result: sync.appliedResult,
+    last_seen_at: sync.lastSeenAt,
+    in_sync: sync.inSync,
+  })]
+}
+
+export function workspaceSyncBadge(row: WebWorkspaceConsoleRecord): HTMLSpanElement {
+  const syncMeta = workspaceSyncMeta(row)
+  const problemTip = row.deviceSync && row.deviceSync.appliedProblems.length > 0
+    ? row.deviceSync.appliedProblems.join('；')
+    : null
+  const el = badge(syncMeta.label, syncMeta.tone)
+  if (problemTip) el.setAttribute('data-tooltip', problemTip)
+  return el
+}
 
 function formatBytesGiB(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '—'
@@ -20,6 +60,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   const canSystem = ctx.canManageSystem()
   const canSecurity = ctx.canManageSecurity()
   const canSleep = canSystem || canSecurity
+  const revision = ctx.me.organization?.revision ?? 0
 
   const rawStatus = ctx.query.get('status') ?? 'all'
   const activeFilter: 'all' | WebWorkspaceStatus = VALID_FILTERS.has(rawStatus)
@@ -210,6 +251,103 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     })
   }
 
+  const openWorkspaceDrawer = (row: WebWorkspaceConsoleRecord): void => {
+    const memberLabel = row.userName || row.userEmail || row.userId
+    const statusMeta = workspaceStatusMeta(row.status)
+    const pathLabel = `/app/${row.id}/`
+    const fullUrl = `${basePublicUrl}${pathLabel}`
+    const sync = row.deviceSync ?? null
+    const syncState = sync ? workspaceSyncMeta(row) : null
+    const profileText = sync && sync.profiles.length > 0
+      ? sync.profiles.map(p => `${p.name} v${String(p.version)}`).join('、')
+      : ''
+    const profileDisplay = profileText === ''
+      ? '—'
+      : sync?.inSync === true
+        ? profileText
+        : profileText + t('（待同步）')
+
+    void openDialog({
+      title: tf('{name} 的云端工作区', { name: memberLabel }),
+      drawer: true,
+      build: (close) => {
+        let revokeBtn: HTMLButtonElement | null = null
+        const linkedDeviceId = row.deviceId
+        if (canSecurity && linkedDeviceId !== null && linkedDeviceId !== '' && sync?.status === 'active') {
+          const btnLabel = orchestratorConfigured ? t('重置凭据并休眠') : t('重置凭据')
+          const confirmTitle = orchestratorConfigured
+            ? tf('重置「{name}」云端工作区凭据并休眠？', { name: memberLabel })
+            : tf('重置「{name}」云端工作区凭据？', { name: memberLabel })
+          const confirmText = orchestratorConfigured
+            ? t('将吊销该工作区当前绑定的设备访问密钥并强制休眠；成员下次打开工作区时会自动重新初始化凭据')
+            : t('将吊销该工作区当前绑定的设备访问密钥（容器编排未连接，不会自动休眠容器）；成员下次打开工作区时会自动重新初始化凭据')
+          const doneMsg = orchestratorConfigured ? t('已重置工作区凭据并休眠') : t('已重置工作区凭据')
+          revokeBtn = button(btnLabel, {
+            kind: 'danger-outline',
+            onclick: () => {
+              void (async () => {
+                const ok = await confirmAction({
+                  title: confirmTitle,
+                  text: confirmText,
+                  confirmLabel: t('确认重置'),
+                  danger: true,
+                })
+                if (!ok) return
+                await busy(revokeBtn, async () => {
+                  await api('POST', '/admin/api/devices/' + encodeURIComponent(linkedDeviceId) + '/revoke')
+                  toast(doneMsg)
+                  close(true)
+                  await ctx.refresh()
+                })
+              })()
+            },
+          })
+        }
+        return {
+          body: [
+            sync && sync.appliedProblems.length > 0 && callout('bad', sync.appliedProblems.join('；')),
+            h('div', { class: 'section-title' }, t('运行状态与配额')),
+            h('dl', { class: 'props' },
+              h('dt', {}, t('所属成员')),
+              h('dd', {}, row.userAccountKind === 'service'
+                ? h('div', { class: 'title-line' },
+                    h('a', { href: '#/service-accounts', onclick: () => { close() } }, memberLabel),
+                    badge(t('服务账号'), 'plain'))
+                : h('a', { href: '#/members/' + encodeURIComponent(row.userId), onclick: () => { close() } }, memberLabel)),
+              h('dt', {}, t('运行状态')),
+              h('dd', {}, badge(statusMeta.label, statusMeta.tone)),
+              h('dt', {}, t('工作区类型')),
+              h('dd', {}, h('div', { class: 'title-line' },
+                badge(row.workspaceKind === 'virtual_desktop' ? t('云端虚拟桌面') : t('Web 工作区'), 'plain'),
+                row.kindLockedByAdmin === true ? badge(t('类型已锁定'), 'warn') : null,
+                row.vncAvailable === true ? badge(t('支持远程接管'), 'ok') : null)),
+              h('dt', {}, t('资源配额')),
+              h('dd', { class: 'mono' }, tf('内存 {mem} · 磁盘 {disk}', { mem: formatBytesGiB(row.memoryLimitBytes), disk: formatBytesGiB(row.diskQuotaBytes) })),
+              h('dt', {}, t('工作区地址')),
+              h('dd', {}, h('div', { class: 'title-line' }, h('code', { class: 'mono' }, pathLabel), copyButton(fullUrl, { iconOnly: true }))),
+              h('dt', {}, t('最近活跃')),
+              h('dd', {}, row.lastActiveAt ? timestamp(row.lastActiveAt) : '—'),
+              h('dt', {}, t('数据卷')),
+              h('dd', { class: 'mono' }, row.volumeRef),
+              h('dt', {}, t('工作区 ID')),
+              h('dd', { class: 'mono' }, row.id)),
+            h('div', { class: 'section-title' }, t('配置同步')),
+            sync && syncState
+              ? h('dl', { class: 'props' },
+                  h('dt', {}, t('同步状态')), h('dd', {}, badge(syncState.label, syncState.tone)),
+                  h('dt', {}, t('生效版本')), h('dd', { class: 'num' }, sync.appliedRevision === null ? t('尚未上报') : tf('r{applied}（最新 r{current}）', { applied: sync.appliedRevision, current: revision })),
+                  h('dt', {}, t('已分配场景包')), h('dd', {}, profileDisplay),
+                  h('dt', {}, t('最近拉取')), h('dd', { class: 'num' }, sync.servedRevision === null ? '—' : 'r' + String(sync.servedRevision)),
+                  h('dt', {}, t('上报时间')), h('dd', {}, absolute(sync.appliedAt)),
+                  h('dt', {}, t('绑定设备 ID')), h('dd', { class: 'mono' }, sync.deviceId))
+              : h('p', { class: 'muted' }, t('尚未初始化（成员首次打开工作区后自动同步组织配置）')),
+          ].filter(Boolean),
+          actions: [revokeBtn, button(t('关闭'), { onclick: () => close() })].filter(Boolean),
+        }
+      },
+    })
+  }
+
   const wakeWorkspace = async (row: WebWorkspaceConsoleRecord, btn: HTMLButtonElement): Promise<void> => {
     await busy(btn, async () => {
       try {
@@ -296,6 +434,15 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         },
       },
       {
+        label: t('配置同步'),
+        cell: (row) => {
+          const rev = row.deviceSync?.appliedRevision
+          return h('div', {},
+            workspaceSyncBadge(row),
+            rev !== null && rev !== undefined && h('div', { class: 'cell-sub num' }, 'r' + String(rev)))
+        },
+      },
+      {
         label: t('资源配额'),
         cell: (row) => h('div', {},
           h('div', { class: 'mono' }, tf('内存 {size}', { size: formatBytesGiB(row.memoryLimitBytes) })),
@@ -352,9 +499,11 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           return actions.length > 0 ? h('div', { class: 'row-actions' }, actions) : '—'
         },
       },
+      { label: '', className: 'right', cell: () => h('span', { class: 'row-chevron' }, icon('chevron')) },
     ],
     workspaces,
     {
+      onRow: (row) => { openWorkspaceDrawer(row) },
       emptyState: empty({
         iconName: 'gateway',
         title: t('暂无云端工作区'),
@@ -392,9 +541,9 @@ export async function render(ctx: ConsoleContext): Promise<void> {
 
   const memberPortalUrl = `${basePublicUrl}/app/`
 
-  ctx.render([{ label: t('设备与分发') }], [
+  ctx.render([{ label: t('终端与工作区') }], [
     pageHead({
-      title: t('设备与分发'),
+      title: t('终端与工作区'),
       actions: canSystem && activeHumanUsers.length > 0
         ? [button(t('创建工作区'), { kind: 'primary', iconName: 'plus', onclick: openProvisionDialog })]
         : [],

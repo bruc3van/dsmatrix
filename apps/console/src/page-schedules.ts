@@ -388,13 +388,13 @@ export async function render(ctx: ConsoleContext): Promise<void> {
           if (archiveSpaceId !== '' && res.archivePermissionOk === false) {
             archivePermPreviewHost.replaceChildren(callout('warn', h('div', { class: 'title-line' },
               h('span', {}, canManageSec
-                ? t('当前所选服务账号对该知识空间缺少「维护权限」，保存时将被拦截。')
-                : t('当前所选服务账号对该知识空间缺少「维护权限」，保存时将被拦截，请联系安全保密管理员前往知识库授权。')),
+                ? t('当前所选服务账号对该知识库缺少「维护权限」，保存时将被拦截。')
+                : t('当前所选服务账号对该知识库缺少「维护权限」，保存时将被拦截，请联系安全保密管理员前往知识库授权。')),
               canManageSec
                 ? h('a', { class: 'btn small ghost', href: `#/knowledge/${encodeURIComponent(archiveSpaceId)}/permissions`, target: '_blank', rel: 'noopener noreferrer' }, t('前往授权'))
                 : null)))
           } else if (archiveSpaceId !== '' && res.archivePermissionOk === true) {
-            archivePermPreviewHost.replaceChildren(h('div', { class: 'cell-sub' }, t('已核验：该服务账号具备此知识空间的维护权限')))
+            archivePermPreviewHost.replaceChildren(h('div', { class: 'cell-sub' }, t('已核验：该服务账号具备此知识库的维护权限')))
           } else {
             archivePermPreviewHost.replaceChildren()
           }
@@ -436,7 +436,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     const modelsInput = h('input', { type: 'text', value: initialModels, placeholder: t('留空继承服务账号可用模型') })
     const mcpsInput = h('input', { type: 'text', value: initialMcps, placeholder: t('留空表示不挂载 MCP') })
     const skillsInput = h('input', { type: 'text', value: initialSkills, placeholder: t('留空继承服务账号可用 Skill') })
-    const kbSpacesInput = h('input', { type: 'text', value: initialKbSpaces, placeholder: t('输入知识空间 ID，逗号分隔') })
+    const kbSpacesInput = h('input', { type: 'text', value: initialKbSpaces, placeholder: t('输入知识库 ID，逗号分隔') })
     const maxConcInput = h('input', { type: 'number', min: '1', max: '20', value: initialMaxConc, oninput: () => { setFieldError(maxConcInput, maxConcErr, '') } })
     const maxAttemptsInput = h('input', { type: 'number', min: '1', max: '5', value: initialMaxAttempts, oninput: () => { setFieldError(maxAttemptsInput, maxAttemptsErr, '') } })
     const timeoutInput = h('input', { type: 'number', min: '30', max: '86400', value: initialTimeout, oninput: () => { setFieldError(timeoutInput, timeoutErr, '') } })
@@ -749,7 +749,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       items: kbSpaces.map((s) => ({ id: s.id, label: `${s.name} (${s.id})` })),
       selected: kbSelected,
       input: kbSpacesInput,
-      searchPlaceholder: t('搜索知识空间'),
+      searchPlaceholder: t('搜索知识库'),
     })
 
     const ownerSelectHost = h('div', { class: 'schedule-owner-row' })
@@ -922,7 +922,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     const preloadCard = checkboxCard({
       checked: kbPreloadFiles,
       title: t('启动前预拉取知识库文件'),
-      description: t('关闭时默认按需检索拉取，可减少大型知识空间在后台执行节点的启动耗时'),
+      description: t('关闭时默认按需检索拉取，可减少大型知识库在后台执行节点的启动耗时'),
       onchange: (checked) => { kbPreloadFiles = checked },
     })
 
@@ -954,8 +954,8 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       h('summary', { class: 'schedule-advanced-summary' }, t('输出归档与通知（可选）')),
       h('div', { class: 'schedule-advanced-body' },
         field(
-          t('输出文件归档知识空间'),
-          select(spaceOptions, archiveSpaceId, (v) => { archiveSpaceId = v; schedulePreview() }, t('输出文件归档知识空间')),
+          t('输出文件归档知识库'),
+          select(spaceOptions, archiveSpaceId, (v) => { archiveSpaceId = v; schedulePreview() }, t('输出文件归档知识库')),
           archivePermPreviewHost,
         ),
         field(t('归档路径前缀'), archivePrefixInput),
@@ -991,7 +991,7 @@ export async function render(ctx: ConsoleContext): Promise<void> {
         field(t('允许模型'), modelPicker),
         field(t('允许 MCP'), mcpPicker),
         field(t('允许 Skill'), skillPicker),
-        field(t('允许知识空间'), kbPicker),
+        field(t('允许知识库'), kbPicker),
         field(t('知识库预载'), preloadCard)))
 
     void openDialog({

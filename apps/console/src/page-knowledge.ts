@@ -97,7 +97,7 @@ export async function renderList(ctx: KnowledgeRouteContext): Promise<void> {
   const listTabs = isSecadminOnly
     ? null
     : tabs([
-      { id: 'spaces', label: t('知识空间'), href: '#/knowledge' },
+      { id: 'spaces', label: t('知识库列表'), href: '#/knowledge' },
       { id: 'submissions', label: t('员工共享审核'), href: '#/knowledge?view=submissions', warnCount: pendingCount },
     ], view)
 
@@ -132,8 +132,8 @@ export async function renderList(ctx: KnowledgeRouteContext): Promise<void> {
     const countLabel = h('span', { class: 'result' })
     const typeFilterOptions: ReadonlyArray<readonly [string, string]> = [
       ['all', t('全部')],
-      ['department', t('部门空间')],
-      ['project', t('项目空间')],
+      ['department', t('部门知识库')],
+      ['project', t('项目知识库')],
     ]
     const typeFilterBtns = typeFilterOptions.map(([value, label]) => h('button', {
       type: 'button',
@@ -161,16 +161,16 @@ export async function renderList(ctx: KnowledgeRouteContext): Promise<void> {
           || s.slug.toLowerCase().includes(q)
           || (s.description ?? '').toLowerCase().includes(q)
       })
-      countLabel.textContent = tf('{n} 个空间', { n: filtered.length })
+      countLabel.textContent = tf('{n} 个知识库', { n: filtered.length })
       tableHost.replaceChildren(table([
-        { label: t('空间名称'), cell: (space) => h('div', { class: 'kb-space-cell' },
+        { label: t('知识库名称'), cell: (space) => h('div', { class: 'kb-space-cell' },
           h('span', { class: 'kb-space-icon' }, icon('folder')),
           h('div', { class: 'kb-space-meta' },
             h('a', { class: 'cell-title', href: '#/knowledge/' + encodeURIComponent(space.id) }, space.name),
             h('div', { class: 'cell-sub kb-space-sub' },
               h('span', { class: 'mono' }, space.slug),
               space.description ? [' · ', space.description] : null))) },
-        { label: t('空间类型'), cell: (space) => badge(space.spaceType === 'project' ? t('项目空间') : t('部门空间'), space.spaceType === 'project' ? 'accent plain' : 'plain') },
+        { label: t('知识库类型'), cell: (space) => badge(space.spaceType === 'project' ? t('项目知识库') : t('部门知识库'), space.spaceType === 'project' ? 'accent plain' : 'plain') },
         { label: t('同步策略'), cell: (space) => badge(space.syncPolicy === 'auto' ? t('自动同步') : t('员工自选'), space.syncPolicy === 'auto' ? 'accent plain' : 'plain') },
         { label: t('文件数'), className: 'right num', cell: (space) => full(space.fileCount) },
         { label: t('逻辑容量'), className: 'right num', cell: (space) => space.quotaBytes ? `${bytes(space.logicalBytes)} / ${bytes(space.quotaBytes)}` : bytes(space.logicalBytes) },
@@ -185,25 +185,25 @@ export async function renderList(ctx: KnowledgeRouteContext): Promise<void> {
         emptyState: spaces.length === 0
           ? empty({
             iconName: 'folder',
-            title: t('还没有知识空间'),
-            text: t('创建知识空间后，可上传企业文档并按部门、成员或场景包受控分发'),
-            action: canCreateSpace && button(t('新建知识空间'), { kind: 'primary', iconName: 'plus', onclick: () => openCreateSpaceDialog((created) => { location.hash = '#/knowledge/' + encodeURIComponent(created.id) }, spaces.map(s => s.slug)) }),
+            title: t('还没有知识库'),
+            text: t('创建知识库后，可上传企业文档并按部门、成员或场景包受控分发'),
+            action: canCreateSpace && button(t('新建知识库'), { kind: 'primary', iconName: 'plus', onclick: () => openCreateSpaceDialog((created) => { location.hash = '#/knowledge/' + encodeURIComponent(created.id) }, spaces.map(s => s.slug)) }),
           })
           : empty({
             iconName: 'search',
-            title: t('没有匹配的知识空间'),
+            title: t('没有匹配的知识库'),
             text: t('调整筛选条件或搜索关键词后再试'),
           }),
       }) as Node)
     }
     renderSpaces()
     mainPanel = panel({
-      title: t('知识空间'),
+      title: t('知识库列表'),
       flush: true,
       body: [
         spaces.length > 0 && h('div', { class: 'toolbar' },
-          h('div', { class: 'segmented small', role: 'group', 'aria-label': t('空间类型筛选') }, ...typeFilterBtns),
-          spaces.length > 3 && searchBox(t('搜索知识空间（名称、标识、简介）'), (val) => { spaceSearch = val; renderSpaces() }),
+          h('div', { class: 'segmented small', role: 'group', 'aria-label': t('知识库类型筛选') }, ...typeFilterBtns),
+          spaces.length > 3 && searchBox(t('搜索知识库（名称、标识、简介）'), (val) => { spaceSearch = val; renderSpaces() }),
           h('span', { class: 'spacer' }),
           countLabel),
         tableHost,
@@ -229,7 +229,7 @@ export async function renderList(ctx: KnowledgeRouteContext): Promise<void> {
         { label: t('标题 / 路径'), cell: (sub) => h('div', {},
           h('div', { class: 'cell-title' }, sub.title),
           h('div', { class: 'cell-sub mono' }, sub.relPath)) },
-        { label: t('目标空间'), cell: (sub) => sub.spaceName ?? sub.spaceId },
+        { label: t('目标知识库'), cell: (sub) => sub.spaceName ?? sub.spaceId },
         { label: t('提交人'), cell: (sub) => sub.userName ?? sub.userId },
         { label: t('大小'), cell: (sub) => bytes(sub.sizeBytes) },
         { label: t('状态'), cell: (sub) => {
@@ -258,7 +258,7 @@ export async function renderList(ctx: KnowledgeRouteContext): Promise<void> {
     pageHead({
       title: t('知识库'),
       actions: [
-        canCreateSpace && (view === 'submissions' || spaces.length > 0) && button(t('新建知识空间'), { kind: 'primary', iconName: 'plus', onclick: () => openCreateSpaceDialog((created) => { location.hash = '#/knowledge/' + encodeURIComponent(created.id) }, spaces.map(s => s.slug)) }),
+        canCreateSpace && (view === 'submissions' || spaces.length > 0) && button(t('新建知识库'), { kind: 'primary', iconName: 'plus', onclick: () => openCreateSpaceDialog((created) => { location.hash = '#/knowledge/' + encodeURIComponent(created.id) }, spaces.map(s => s.slug)) }),
       ].filter(Boolean),
     }),
     listTabs,
@@ -306,7 +306,7 @@ export async function renderDetail(ctx: KnowledgeRouteContext, spaceId: string, 
   const navTabs = tabs([
     ...(!isSecadminOnly ? [{ id: 'documents', label: t('文档管理'), href: scope + '/documents', count: space.fileCount }] : []),
     { id: 'permissions', label: t('访问与维护权限'), href: scope + '/permissions' },
-    { id: 'settings', label: t('空间设置'), href: scope + '/settings' },
+    { id: 'settings', label: t('知识库设置'), href: scope + '/settings' },
   ], tab)
 
   const body: Child = tab === 'documents'
@@ -331,7 +331,7 @@ export async function renderDetail(ctx: KnowledgeRouteContext, spaceId: string, 
     pageHead({
       title: space.name,
       badges: [
-        badge(space.spaceType === 'project' ? t('项目空间') : t('部门空间'), space.spaceType === 'project' ? 'accent plain' : 'plain'),
+        badge(space.spaceType === 'project' ? t('项目知识库') : t('部门知识库'), space.spaceType === 'project' ? 'accent plain' : 'plain'),
         badge(space.slug, 'plain'),
         badge(space.syncPolicy === 'auto' ? t('自动同步') : t('员工自选'), space.syncPolicy === 'auto' ? 'accent plain' : 'plain'),
         space.archivedAt !== null && badge(t('已归档'), 'warn plain'),

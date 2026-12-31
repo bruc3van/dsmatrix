@@ -2,6 +2,7 @@
 import { lang, setLang, t, tf } from './i18n.ts'
 import { api, errorMessage, isAbortError, isApiError, ROLE_LABEL, setUnauthorizedHandler } from './api.ts'
 import { sameDirtyScope } from './hash-scope.ts'
+import { navItemMatchesHash, resolveNavItemHref, visibleNav, type NavItem } from './nav-config.ts'
 import { closeFloatingOverlays } from './org-tree.ts'
 import {
   badge, button, callout, closeAllDialogs, confirmAction, empty, field, h, hasOpenDialog, hideTooltip, icon, initials,
@@ -42,21 +43,6 @@ import * as approvals from './page-approvals.ts'
 import * as imBindings from './page-im-bindings.ts'
 
 type ThemePreference = 'system' | 'light' | 'dark'
-
-interface NavItem {
-  href: string
-  match?: readonly string[]
-  label: string
-  icon: string
-  count?: () => number
-  warnCount?: () => number
-}
-
-interface NavGroup {
-  group: string | null
-  system?: boolean
-  items: readonly NavItem[]
-}
 
 interface NavEntryRef {
   item: NavItem
@@ -162,49 +148,6 @@ function applyThemePreference(pref: string): void {
   }
 }
 applyThemePreference(readThemePreference())
-
-const NAV: readonly NavGroup[] = [
-  { group: null, items: [{ href: '#/overview', label: t('概览'), icon: 'overview' }] },
-  {
-    group: t('工作区'),
-    items: [
-      { href: '#/profiles', label: t('场景包'), icon: 'layers', count: () => counts.profiles },
-      { href: '#/models', label: t('模型与网关'), icon: 'cpu' },
-      { href: '#/usage', match: ['#/usage', '#/usage/mcp', '#/quotas'], label: t('用量与额度'), icon: 'chart' },
-      { href: '#/skills', match: ['#/capabilities', '#/extensions', '#/skills', '#/mcps', '#/market'], label: t('能力中心'), icon: 'store', warnCount: () => counts.skillPendingSubmissions },
-      { href: '#/knowledge', label: t('知识库'), icon: 'folder', warnCount: () => counts.kbPendingSubmissions },
-    ],
-  },
-  {
-    group: t('组织与终端'),
-    items: [
-      { href: '#/members', match: ['#/members', '#/departments', '#/identity'], label: t('成员与身份'), icon: 'people', count: () => counts.members },
-      { href: '#/devices', match: ['#/devices', '#/workspaces', '#/distribution', '#/updates'], label: t('设备与分发'), icon: 'device', count: () => counts.devices },
-    ],
-  },
-  {
-    group: t('自动执行'),
-    items: [
-      { href: '#/schedules', match: ['#/schedules', '#/runs', '#/approvals'], label: t('任务与审批'), icon: 'clock', warnCount: () => counts.pendingApprovals },
-      { href: '#/im-bindings', match: ['#/im-bindings'], label: t('IM 机器人'), icon: 'message' },
-      { href: '#/runners', match: ['#/runners', '#/service-accounts'], label: t('执行资源'), icon: 'terminal' },
-    ],
-  },
-  {
-    group: t('安全与合规'),
-    items: [
-      { href: '#/security', label: t('安全防护'), icon: 'shield' },
-      { href: '#/audit', label: t('审计日志'), icon: 'history' },
-    ],
-  },
-  {
-    group: t('系统'),
-    system: true,
-    items: [
-      { href: '#/branding', label: t('品牌与个性化'), icon: 'branding' },
-    ],
-  },
-]
 
 const ROUTES: ReadonlyArray<readonly [RegExp, RouteHandler]> = [
   [/^#\/overview$/, (routeCtx) => overview.render(routeCtx)],
@@ -510,14 +453,15 @@ function mountPersistentShell(): void {
   h('img', { class: 'brand-mark', src: '/console/logo.svg', alt: '' }),
   h('div', { class: 'workspace-meta' }, workspaceNameNode))
 
+  const currentPathHash = (location.hash || '#/overview').split('?')[0] ?? '#/overview'
   const navEntries: NavEntryRef[] = []
   const navNode = h('nav', { class: 'nav', 'aria-label': t('主导航') }, visibleNav(me).map((group) => h('div', { class: 'nav-group' + (group.system ? ' nav-group-system' : '') },
     group.group && h('div', { class: 'nav-group-label' }, group.group),
     group.items.map((item) => {
-      const countNode = item.count ? h('span', { class: 'count' }, item.count()) : null
-      const initialWarn = item.warnCount ? Number(item.warnCount() ?? 0) : 0
+      const countNode = item.count ? h('span', { class: 'count' }, item.count(counts)) : null
+      const initialWarn = item.warnCount ? Number(item.warnCount(counts) ?? 0) : 0
       const warnNode = item.warnCount && initialWarn > 0 ? h('span', { class: 'badge warn plain nav-warn-count' }, String(initialWarn)) : null
-      const link = h('a', { href: item.href, onclick: () => setNavOpen(false) },
+      const link = h('a', { href: resolveNavItemHref(item, counts, { user: me, activePathHash: currentPathHash }), 'data-nav-id': item.id, onclick: () => setNavOpen(false) },
         icon(item.icon),
         item.label,
         countNode,
@@ -586,11 +530,12 @@ function mountPersistentShell(): void {
 function updatePersistentShellActiveNav(hash: string): void {
   if (!persistentShell) return
   for (const entry of persistentShell.navEntries) {
-    const prefixes = entry.item.match ?? [entry.item.href]
-    const active = prefixes.some((prefix) => hash === prefix || hash.startsWith(prefix + '/'))
+    const active = navItemMatchesHash(entry.item, hash)
     entry.link.classList.toggle('active', active)
     if (active) entry.link.setAttribute('aria-current', 'page')
     else entry.link.removeAttribute('aria-current')
+    const nextHref = resolveNavItemHref(entry.item, counts, { user: me, activePathHash: hash })
+    if (entry.link.getAttribute('href') !== nextHref) entry.link.setAttribute('href', nextHref)
   }
 }
 
@@ -616,11 +561,11 @@ function syncPersistentShellMeta(): void {
   }
   for (const entry of persistentShell.navEntries) {
     if (entry.countNode && entry.item.count) {
-      const nextCount = String(entry.item.count())
+      const nextCount = String(entry.item.count(counts))
       if (entry.countNode.textContent !== nextCount) entry.countNode.textContent = nextCount
     }
     if (entry.item.warnCount) {
-      const nextWarn = Number(entry.item.warnCount() ?? 0)
+      const nextWarn = Number(entry.item.warnCount(counts) ?? 0)
       if (nextWarn > 0) {
         if (!entry.warnNode) {
           entry.warnNode = h('span', { class: 'badge warn plain nav-warn-count' }, String(nextWarn))
@@ -633,6 +578,9 @@ function syncPersistentShellMeta(): void {
         entry.warnNode = null
       }
     }
+    const activePathHash = (location.hash || '#/overview').split('?')[0] ?? '#/overview'
+    const nextHref = resolveNavItemHref(entry.item, counts, { user: me, activePathHash })
+    if (entry.link.getAttribute('href') !== nextHref) entry.link.setAttribute('href', nextHref)
   }
   const nextHealthKey = JSON.stringify(me.authHealth ?? null) + '|' + String(makeRoleHelpers(me).canManageSecurity())
   if (nextHealthKey !== persistentShell.lastAuthHealthKey) {
@@ -822,17 +770,6 @@ function languageSwitch(): HTMLDivElement {
 
 function capsOf(user: ConsoleMe | null): ConsoleCapabilities | null {
   return user?.capabilities ?? null
-}
-
-function visibleNav(user: ConsoleMe | null): NavGroup[] {
-  const caps = capsOf(user)
-  if (caps?.consoleScope === 'kb_manager') {
-    return [{ group: t('工作区'), items: [{ href: '#/knowledge', label: t('知识库'), icon: 'folder', warnCount: () => counts.kbPendingSubmissions }] }]
-  }
-  return NAV.map((group) => ({
-    ...group,
-    items: group.items.filter((item) => item.href !== '#/audit' || caps?.canViewAudit !== false),
-  })).filter((group) => group.items.length > 0)
 }
 
 function makeRoleHelpers(user: ConsoleMe | null): RoleHelpers {

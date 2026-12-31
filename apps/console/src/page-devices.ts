@@ -2,7 +2,9 @@ import { t, tf } from './i18n.ts'
 import { api, DEVICE_STATE, deviceState, isAbortError, isApiError } from './api.ts'
 import { rolloutPanel } from './rollout.ts'
 import type { RolloutCounts } from './rollout.ts'
-import { absolute, badge, busy, button, callout, confirmAction, deviceNavTabs, empty, h, icon, openDialog, pageHead, panel, searchBox, select, table, timeCell, toast } from './ui.ts'
+import {
+  absolute, badge, busy, button, callout, confirmAction, deviceNavTabs, empty, h, icon, openDialog, pageHead, panel, searchBox, select, table, timeCell, toast,
+} from './ui.ts'
 import type { Child } from './ui.ts'
 
 export interface DeviceProfileRef {
@@ -28,6 +30,8 @@ export interface DeviceRecord {
   user_email?: string | null
   status: string
   mode?: string | null
+  device_kind?: string | null
+  remote_dispatch_enabled?: number | null
   applied_result?: string | null
   applied_revision?: number | null
   served_revision?: number | null
@@ -78,6 +82,22 @@ interface DeviceDrawerContext {
 }
 
 const OS: Record<string, string> = { darwin: 'macOS', win32: 'Windows', linux: 'Linux' }
+
+const LOCAL_DEVICE_KINDS = new Set(['desktop', 'computer_node', 'web_cli'])
+
+export function deviceKindLabel(kind: string | null | undefined): string {
+  if (kind === 'computer_node') return t('电脑节点')
+  if (kind === 'web_cli') return t('命令行终端')
+  if (kind === 'web_managed') return t('云端工作区')
+  return t('桌面客户端')
+}
+
+export function deviceKindBadge(kind: string | null | undefined): HTMLSpanElement | null {
+  if (kind === 'computer_node') return badge(t('电脑节点'), 'accent plain')
+  if (kind === 'web_cli') return badge(t('命令行'), 'plain')
+  if (kind === 'web_managed') return badge(t('云端工作区'), 'plain')
+  return null
+}
 
 function replaceWithChild(host: Element, ...children: Child[]): void {
   const nodes: (Node | string)[] = []
@@ -137,7 +157,13 @@ export async function render(ctx: DevicesPageContext): Promise<void> {
   const PAGE_SIZE = 100
   const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
   const revision = ctx.me.organization?.revision ?? 0
-  const filters = { text: '', state: ctx.query.get('state') ?? '', user: ctx.query.get('user') ?? '' }
+  const rawKind = ctx.query.get('kind') ?? ''
+  const filters = {
+    text: '',
+    state: ctx.query.get('state') ?? '',
+    kind: LOCAL_DEVICE_KINDS.has(rawKind) ? rawKind : '',
+    user: ctx.query.get('user') ?? '',
+  }
   let offset = 0
   let total = 0
   let items: DeviceRecord[] = []
@@ -170,6 +196,7 @@ export async function render(ctx: DevicesPageContext): Promise<void> {
     } else {
       params.set('status', 'active')
     }
+    if (filters.kind !== '') params.set('deviceKind', filters.kind)
     if (filters.user !== '') params.set('userId', filters.user)
     if (filters.text.trim() !== '') params.set('q', filters.text.trim())
     return params
@@ -190,24 +217,42 @@ export async function render(ctx: DevicesPageContext): Promise<void> {
     }
   }
 
+  const initialRes = await api<DevicesApiResponse>('GET', '/admin/api/devices?' + buildParams(0).toString(), undefined, reqOpts)
+
   const draw = (): void => {
     result.textContent = tf('{n} 台', { n: total })
     const filteredPerson = filters.user ? (items.find(d => d.user_id === filters.user)?.user_name ?? (resolvedUserName || filters.user)) : ''
     userFilterHost.replaceChildren(...(filters.user
       ? [button(tf('成员：{name}', { name: filteredPerson }), { kind: 'small', iconName: 'x', onclick: () => { filters.user = ''; resolvedUserName = ''; void loadPage(0) } })]
       : []))
-    const summaryTotal = rolloutSummary
-      ? (rolloutSummary.current + rolloutSummary.pending + rolloutSummary.attention + rolloutSummary.offline + rolloutSummary.personal)
+    const summary = rolloutSummary
+    const summaryTotal = summary
+      ? (summary.current + summary.pending + summary.attention + summary.offline + summary.personal)
       : 0
-    rolloutHost.replaceChildren(...(rolloutSummary && summaryTotal > 0 && offset === 0 && filters.text === '' && filters.user === ''
-      ? [panel({
-        title: t('全组织配置下发进度'),
+    const showRollout = summary !== null && summaryTotal > 0 && offset === 0 && filters.text === '' && filters.user === '' && filters.kind === ''
+    if (showRollout && summary !== null) {
+      rolloutHost.replaceChildren(panel({
+        title: t('本机配置下发进度'),
         flush: true,
-        body: rolloutPanel(rolloutSummary, revision, { compact: true }),
-      })]
-      : []))
+        body: rolloutPanel(summary, revision, { compact: true }),
+      }))
+    } else {
+      rolloutHost.replaceChildren()
+    }
+
+    const isUnfilteredEmpty = total === 0 && filters.text === '' && filters.state === '' && filters.user === '' && filters.kind === ''
     replaceWithChild(tableHost, table([
-      { label: t('设备'), cell: device => h('div', {}, h('div', { class: 'cell-title' }, device.hostname || t('未命名设备')), h('div', { class: 'cell-sub' }, formatPlatform(device))) },
+      {
+        label: t('设备'),
+        cell: device => {
+          const kindTag = deviceKindBadge(device.device_kind)
+          return h('div', {},
+            h('div', { class: 'title-line' },
+              h('span', { class: 'cell-title' }, device.hostname || t('未命名设备')),
+              kindTag),
+            h('div', { class: 'cell-sub' }, formatPlatform(device)))
+        },
+      },
       { label: t('成员'), cell: device => h('a', { href: '#/members/' + (device.user_id ?? '') }, device.user_name ?? device.user_id ?? '') },
       { label: t('同步状态'), cell: device => { const state = DEVICE_STATE[deviceState(device)]; return badge(state.label, state.tone) } },
       { label: t('配置版本'), cell: device => {
@@ -225,9 +270,10 @@ export async function render(ctx: DevicesPageContext): Promise<void> {
     ], items, {
       onRow: device => { void deviceDrawer(ctx, device, revision) },
       emptyState: empty({
-        iconName: 'device', title: total === 0 && filters.text === '' && filters.state === '' && filters.user === '' ? t('暂无已接入设备') : t('没有符合条件的设备'),
-        text: total === 0 && filters.text === '' && filters.state === '' && filters.user === '' ? t('员工在客户端登录企业账号后，设备将自动显示在此') : t('尝试调整筛选条件'),
-        action: total === 0 && filters.text === '' && filters.state === '' && filters.user === '' ? h('a', { class: 'btn primary', href: '#/distribution' }, t('配置员工接入')) : null,
+        iconName: 'device',
+        title: isUnfilteredEmpty ? t('暂无已接入本机设备') : t('没有符合条件的设备'),
+        text: isUnfilteredEmpty ? t('员工在客户端登录企业账号后，设备将自动显示在此') : t('尝试调整筛选条件'),
+        action: isUnfilteredEmpty ? h('a', { class: 'btn primary', href: '#/distribution' }, t('配置员工接入')) : null,
       }),
     }))
     const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
@@ -291,16 +337,13 @@ export async function render(ctx: DevicesPageContext): Promise<void> {
     }
   }
 
-  const initialRes = await api<DevicesApiResponse>('GET', '/admin/api/devices?' + buildParams(0).toString(), undefined, reqOpts)
   applyResponse(initialRes, 0)
   if (filters.user !== '' && !items.some(d => d.user_id === filters.user)) {
     await resolveFilterUserName()
   }
 
-  ctx.render([{ label: t('设备与分发') }], [
-    pageHead({
-      title: t('设备与分发'),
-    }),
+  ctx.render([{ label: t('终端与工作区') }], [
+    pageHead({ title: t('终端与工作区') }),
     deviceNavTabs('devices'),
     rolloutHost,
     panel({
@@ -316,13 +359,22 @@ export async function render(ctx: DevicesPageContext): Promise<void> {
             filters.state = value
             void loadPage(0)
           }, t('同步状态')),
+          select([
+            ['', t('全部形态')],
+            ['desktop', t('桌面客户端')],
+            ['computer_node', t('电脑节点')],
+            ['web_cli', t('命令行终端')],
+          ], filters.kind, value => {
+            filters.kind = value
+            void loadPage(0)
+          }, t('终端形态')),
           userFilterHost,
           h('span', { class: 'spacer' }), result),
         tableHost,
         pagerHost,
       ],
     }),
-  ])
+  ].filter(Boolean))
   draw()
 }
 
@@ -374,6 +426,7 @@ export function deviceDrawer(ctx: DeviceDrawerContext, device: DeviceRecord, rev
           h('div', { class: 'section-title' }, t('设备与系统')),
           h('dl', { class: 'props' },
             h('dt', {}, t('成员')), h('dd', {}, h('a', { href: '#/members/' + (device.user_id ?? ''), onclick: () => { close() } }, device.user_name ?? device.user_id ?? '')),
+            h('dt', {}, t('终端形态')), h('dd', {}, deviceKindLabel(device.device_kind)),
             h('dt', {}, t('系统')), h('dd', {}, formatPlatform(device)),
             h('dt', {}, t('客户端')), h('dd', {}, device.client_version || '—'),
             h('dt', {}, t('DSH 运行时')), h('dd', {}, device.dsh_version || '—'),

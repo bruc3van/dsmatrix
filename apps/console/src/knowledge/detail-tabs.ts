@@ -95,7 +95,7 @@ export function renderPermissionsOrSettingsTab(params: PermissionsOrSettingsPara
       .map(p => ({ type: p.targetType, id: p.targetType === 'tenant' ? '' : p.targetId }))
     const linkedProfiles = (space.profileIds ?? []).map(pid => allProfiles.find(p => p.id === pid)?.name ?? pid)
     const permBadge = (permission: KbPermissionLevel) => {
-      if (permission === 'manage') return badge(t('空间管理员'), 'accent')
+      if (permission === 'manage') return badge(t('知识库管理员'), 'accent')
       if (permission === 'maintain') return badge(t('维护权限'), 'accent plain')
       return badge(t('访问权限'), 'plain')
     }
@@ -116,13 +116,13 @@ export function renderPermissionsOrSettingsTab(params: PermissionsOrSettingsPara
     if (!canEditPerms) {
       body = [
         callout('info', tf('已授予有效触达总人数：{n} 人', { n: full(space.reachCount ?? 0) })),
-        linkedProfiles.length > 0 && callout('info', tf('该空间同时被以下场景包关联（命中成员自动获得访问与自动同步权限）：{names}', { names: linkedProfiles.join('、') })),
+        linkedProfiles.length > 0 && callout('info', tf('该知识库同时被以下场景包关联（命中成员自动获得访问与自动同步权限）：{names}', { names: linkedProfiles.join('、') })),
         panel({
           title: t('访问与维护权限'),
           body: existing.length === 0
             ? h('p', { class: 'muted' }, t('尚未配置任何授权规则'))
             : table([
-              { label: t('作用域'), cell: (rule) => rule.pathPrefix ? h('span', { class: 'mono' }, rule.pathPrefix) : t('整个空间') },
+              { label: t('作用域'), cell: (rule) => rule.pathPrefix ? h('span', { class: 'mono' }, rule.pathPrefix) : t('整个知识库') },
               { label: t('授权对象'), cell: (rule) => formatRuleLabel(rule) },
               { label: t('权限级别'), cell: (rule) => permBadge(rule.permission) },
             ], existing),
@@ -149,7 +149,7 @@ export function renderPermissionsOrSettingsTab(params: PermissionsOrSettingsPara
           return
         }
         permSaveHost.replaceChildren(saveBar({
-          message: t('空间权限配置有未保存的更改'),
+          message: t('知识库权限配置有未保存的更改'),
           saveLabel: t('保存权限设置'),
           onDiscard: () => { ctx.setDirty(false); void ctx.refresh() },
           onSave: (btn) => {
@@ -213,25 +213,25 @@ export function renderPermissionsOrSettingsTab(params: PermissionsOrSettingsPara
 
       const managePanelNode = managePicker !== null
         ? panel({
-          title: isProjectSpace ? t('空间管理员（成员）') : t('空间管理员（部门 / 成员）'),
-          description: t('获委派的空间管理员可在桌面客户端新建文件夹、管理文档并从空间成员中指定文件夹分享人'),
+          title: isProjectSpace ? t('知识库管理员（成员）') : t('知识库管理员（部门 / 成员）'),
+          description: t('获委派的知识库管理员可在桌面客户端新建文件夹、管理文档并从知识库成员中指定文件夹分享人'),
           body: managePicker.element,
         })
         : panel({
-          title: isProjectSpace ? t('空间管理员（成员）') : t('空间管理员（部门 / 成员）'),
-          description: t('仅安全保密管理员或全局管理员可调整空间管理员'),
+          title: isProjectSpace ? t('知识库管理员（成员）') : t('知识库管理员（部门 / 成员）'),
+          description: t('仅安全保密管理员或全局管理员可调整知识库管理员'),
           body: manageSelected.length > 0
             ? h('div', { class: 'title-line' }, rootRules.filter(p => p.permission === 'manage').map(r => badge(formatRuleLabel(r), 'accent plain')))
-            : h('p', { class: 'muted' }, t('暂未委派空间管理员')),
+            : h('p', { class: 'muted' }, t('暂未委派知识库管理员')),
         })
       const maintainPanelNode = panel({
-        title: isProjectSpace ? t('整空间维护成员') : t('维护权限（部门 / 成员）'),
-        description: t('可上传、覆盖、移动、删除本空间文档，并审核提交至本空间的员工共享投稿'),
+        title: isProjectSpace ? t('整库维护成员') : t('维护权限（部门 / 成员）'),
+        description: t('可上传、覆盖、移动、删除本知识库文档，并审核提交至本知识库的员工共享投稿'),
         body: maintainPicker.element,
       })
       const readPanelNode = panel({
-        title: isProjectSpace ? t('项目空间成员') : t('访问权限（全员 / 部门 / 成员）'),
-        description: t('可同步、预览与在对话中引用本空间文档；空间允许投稿时可提交共享审核'),
+        title: isProjectSpace ? t('项目知识库成员') : t('访问权限（全员 / 部门 / 成员）'),
+        description: t('可同步、预览与在对话中引用本知识库文档；开启投稿时可提交共享审核'),
         body: readPicker.element,
       })
 
@@ -240,11 +240,11 @@ export function renderPermissionsOrSettingsTab(params: PermissionsOrSettingsPara
         const maintainCount = maintainPicker.getSelected().length
         const readCount = readPicker.getSelected().length
         permSwitchHost.replaceChildren(segmentedControl([
-          { id: 'manage', label: tf('空间管理员 ({n})', { n: manageCount }) },
+          { id: 'manage', label: tf('知识库管理员 ({n})', { n: manageCount }) },
           { id: 'maintain', label: tf('维护权限 ({n})', { n: maintainCount }) },
           { id: 'read', label: tf('访问权限 ({n})', { n: readCount }) },
         ], activePermRole, {
-          ariaLabel: t('空间权限角色'),
+          ariaLabel: t('知识库权限角色'),
           onchange: (next) => { activePermRole = next; drawPermRoleSwitch(); drawPermRolePanel() },
         }))
       }
@@ -258,20 +258,20 @@ export function renderPermissionsOrSettingsTab(params: PermissionsOrSettingsPara
 
       body = [
         callout('info', tf('已授予有效触达总人数：{n} 人', { n: full(space.reachCount ?? 0) })),
-        isProjectSpace && callout('info', t('项目空间仅支持显式成员池授权，不支持全员或部门动态继承，也不参与场景包关联；文件夹分区与分享人授权由空间管理员在桌面客户端管理')),
-        !isProjectSpace && callout('info', t('管理后台仅维护空间级授权；文件夹分区与文件夹分享人由空间管理员在桌面客户端管理')),
+        isProjectSpace && callout('info', t('项目知识库仅支持显式成员池授权，不支持全员或部门动态继承，也不参与场景包关联；文件夹分区与分享人授权由知识库管理员在桌面客户端管理')),
+        !isProjectSpace && callout('info', t('管理后台仅维护知识库级授权；文件夹分区与文件夹分享人由知识库管理员在桌面客户端管理')),
         orgPicker.crossDeptAllowed === false && callout('info', t('当前策略仅允许授权给本部门及子部门成员，跨部门或全员授权需联系安全保密管理员')),
         preservedOutOfScopeRoot.length > 0 && panel({
           title: t('其他范围授权（只读）'),
           description: t('以下由安全保密管理员配置的其他范围授权将保持不变'),
           body: h('div', { class: 'title-line' }, preservedOutOfScopeRoot.map(r => badge(`${formatRuleLabel(r)} · ${r.permission === 'maintain' ? t('维护权限') : t('访问权限')}`, 'plain'))),
         }),
-        !isProjectSpace && linkedProfiles.length > 0 && callout('info', tf('该空间同时被以下场景包关联（命中成员自动获得访问与自动同步权限）：{names}', { names: linkedProfiles.join('、') })),
+        !isProjectSpace && linkedProfiles.length > 0 && callout('info', tf('该知识库同时被以下场景包关联（命中成员自动获得访问与自动同步权限）：{names}', { names: linkedProfiles.join('、') })),
         permSwitchHost,
         permTabHost,
         panel({
           title: t('文件夹分享人授权（只读）'),
-          description: t('由空间管理员在桌面客户端按文件夹指定，此处仅用于查账核对'),
+          description: t('由知识库管理员在桌面客户端按文件夹指定，此处仅用于查账核对'),
           body: subRules.length === 0
             ? h('p', { class: 'muted' }, t('暂未在客户端配置文件夹级分享人'))
             : table([
@@ -307,7 +307,7 @@ export function renderPermissionsOrSettingsTab(params: PermissionsOrSettingsPara
         return
       }
       settingsSaveHost.replaceChildren(saveBar({
-        message: t('空间设置有未保存的更改'),
+        message: t('知识库设置有未保存的更改'),
         saveLabel: t('保存设置'),
         onDiscard: () => { ctx.setDirty(false); void ctx.refresh() },
         onSave: (btn) => {
@@ -318,7 +318,7 @@ export function renderPermissionsOrSettingsTab(params: PermissionsOrSettingsPara
             const quotaMbRaw = quotaMbInput.value.trim()
             const quotaBytes = quotaMbRaw === '' ? null : Math.round(Number(quotaMbRaw)) * 1024 * 1024
             if (quotaBytes !== null && (!Number.isSafeInteger(quotaBytes) || quotaBytes < 1024 * 1024)) {
-              setFieldError(quotaMbInput, quotaError, t('空间容量上限至少为 1 MB'))
+              setFieldError(quotaMbInput, quotaError, t('单库容量上限至少为 1 MB'))
               quotaMbInput.focus()
               return
             }
@@ -368,7 +368,7 @@ export function renderPermissionsOrSettingsTab(params: PermissionsOrSettingsPara
               autoSyncMaxFileBytes,
             })
             ctx.setDirty(false)
-            toast(t('已保存空间设置'))
+            toast(t('已保存知识库设置'))
             void ctx.refresh()
           })
         },
@@ -409,8 +409,8 @@ export function renderPermissionsOrSettingsTab(params: PermissionsOrSettingsPara
       ? `${t('留空继承全局设置')} · ${tf('默认 {n}', { n: bytes(globalAutoSyncBytes) })}`
       : t('留空继承全局设置')
     const autoSyncHelp = quota !== undefined
-      ? `${t('留空继承租户全局设置；超过该阈值的文件在自动同步空间中按需拉取')} · ${tf('单文件上限 {size}', { size: bytes(quota.maxFileBytes) })}`
-      : t('留空继承租户全局设置；超过该阈值的文件在自动同步空间中按需拉取')
+      ? `${t('留空继承租户全局设置；超过该阈值的文件在自动同步知识库中按需拉取')} · ${tf('单文件上限 {size}', { size: bytes(quota.maxFileBytes) })}`
+      : t('留空继承租户全局设置；超过该阈值的文件在自动同步知识库中按需拉取')
     const autoSyncMbInput = h('input', {
       type: 'number', min: 1, max: autoSyncMaxMb, step: 1, disabled: !writable,
       value: initialAutoSyncMb,
@@ -426,39 +426,39 @@ export function renderPermissionsOrSettingsTab(params: PermissionsOrSettingsPara
         title: t('基础设置'),
         body: [
           field(
-            t('空间类型'),
+            t('知识库类型'),
             h('div', { class: 'title-line' },
-              badge(space.spaceType === 'project' ? t('项目空间') : t('部门空间'), space.spaceType === 'project' ? 'accent plain' : 'plain'),
+              badge(space.spaceType === 'project' ? t('项目知识库') : t('部门知识库'), space.spaceType === 'project' ? 'accent plain' : 'plain'),
               h('span', { class: 'muted' }, space.spaceType === 'project'
                 ? t('按显式项目成员池授权，不随部门组织变更扩张，不参与场景包关联')
                 : t('按部门/成员/全员只读授权，支持通过场景包按岗位自动分发'))),
-            t('创建后不可更改空间类型'),
+            t('创建后不可更改知识库类型'),
           ),
-          field(t('空间名称'), nameInput),
-          field(t('空间标识'), h('div', { class: 'mono muted' }, space.slug)),
+          field(t('知识库名称'), nameInput),
+          field(t('知识库标识'), h('div', { class: 'mono muted' }, space.slug)),
           field(t('简介'), descInput),
-          field(t('默认同步策略'), syncSel, t('切换为自动同步将清理该空间的员工自选订阅记录')),
-          field(t('空间容量上限（MB，选填）'), quotaMbInput, tf('当前活跃文档逻辑大小：{used}', { used: bytes(space.logicalBytes ?? 0) }), quotaError),
+          field(t('默认同步策略'), syncSel, t('切换为自动同步将清理该知识库的员工自选订阅记录')),
+          field(t('单库容量上限（MB，选填）'), quotaMbInput, tf('当前活跃文档逻辑大小：{used}', { used: bytes(space.logicalBytes ?? 0) }), quotaError),
           field(t('自动同步单文件上限（MB，选填）'), autoSyncMbInput, autoSyncHelp, autoSyncError),
           field(t('文档自动过期天数（选填）'), retentionDaysInput, t('超过指定天数未更新的文档将自动进入软删除保留期'), retentionError),
           h('label', { class: 'check' + (space.allowContributions ? ' on' : '') }, contribCheck, h('div', {}, h('div', { class: 'check-title' }, t('允许获授权成员提交文档共享审核')))),
         ],
       }),
       canArchiveRestore && panel({
-        title: space.archivedAt === null ? t('归档空间') : t('恢复空间'),
+        title: space.archivedAt === null ? t('归档知识库') : t('恢复知识库'),
         description: space.archivedAt === null
-          ? t('归档后空间停止分发但保留历史记录；若被活跃场景包引用需先解除关联')
-          : t('恢复后该空间将重新参与权限分发与客户端同步'),
+          ? t('归档后知识库停止分发但保留历史记录；若被活跃场景包引用需先解除关联')
+          : t('恢复后该知识库将重新参与权限分发与客户端同步'),
         body: space.archivedAt === null
-          ? button(t('归档空间'), {
+          ? button(t('归档知识库'), {
             kind: 'danger-outline',
             onclick: (event: MouseEvent) => {
               const btn = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null
               void busy(btn, async () => {
-                if (!await confirmAction({ title: tf('归档「{name}」？', { name: space.name }), text: t('归档后客户端下次同步将移除该空间本地副本'), confirmLabel: t('归档') })) return
+                if (!await confirmAction({ title: tf('归档「{name}」？', { name: space.name }), text: t('归档后客户端下次同步将移除该知识库本地副本'), confirmLabel: t('归档') })) return
                 try {
                   await api('POST', '/admin/api/kb/spaces/' + encodeURIComponent(space.id) + '/archive', {})
-                  toast(t('已归档知识空间'))
+                  toast(t('已归档知识库'))
                   void ctx.refresh()
                 } catch (error) {
                   if (isApiError(error) && error.code === 'kb_space_in_use' && Array.isArray(error.profiles) && error.profiles.length > 0) {
@@ -478,13 +478,13 @@ export function renderPermissionsOrSettingsTab(params: PermissionsOrSettingsPara
               })
             },
           })
-          : button(t('恢复空间'), {
+          : button(t('恢复知识库'), {
             kind: 'primary',
             onclick: (event: MouseEvent) => {
               const btn = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null
               void busy(btn, async () => {
                 await api('POST', '/admin/api/kb/spaces/' + encodeURIComponent(space.id) + '/restore', {})
-                toast(t('已恢复知识空间'))
+                toast(t('已恢复知识库'))
                 void ctx.refresh()
               })
             },

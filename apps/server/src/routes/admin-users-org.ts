@@ -27,7 +27,7 @@ export function registerAdminUsersOrgRoutes(router: Router, app: AppContext): vo
     const [payload, members, devices, profiles, kbPendingSubmissions, skillPendingSubmissions, pendingApprovals] = await Promise.all([
       adminMe(current, caps),
       isFull ? count("SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND account_kind = 'human' AND status = 'active'") : Promise.resolve(0),
-      isFull ? count("SELECT COUNT(*) AS n FROM devices WHERE tenant_id = $1 AND status = 'active'") : Promise.resolve(0),
+      isFull ? count("SELECT COUNT(*) AS n FROM devices WHERE tenant_id = $1 AND status = 'active' AND COALESCE(device_kind, 'desktop') <> 'web_managed'") : Promise.resolve(0),
       isFull ? count('SELECT COUNT(*) AS n FROM profiles WHERE tenant_id = $1 AND archived_at IS NULL') : Promise.resolve(0),
       current.role === 'secadmin'
         ? Promise.resolve(0)

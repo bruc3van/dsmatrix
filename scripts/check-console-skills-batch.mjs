@@ -94,6 +94,16 @@ try {
   const batchBtn = page.getByRole('button', { name: /批量导入文件夹|Batch import folder/ })
   await batchBtn.waitFor()
 
+  const officePanel = page.locator('section.panel', { has: page.locator('h2', { hasText: /内置办公安全核心包|Built-in safe office core/ }) })
+  await officePanel.waitFor()
+  await officePanel.getByRole('button', { name: /启用 4 个办公 Skill|Enable 4 office skills/ }).waitFor()
+  const officePanelText = await officePanel.innerText()
+  assert.equal(
+    /查看上游快照|View upstream snapshot|许可证：|License:|office-core-|seed 不会覆盖|will not be overwritten/u.test(officePanelText),
+    false,
+    'office panel must not render upstream snapshot/license footer or seed jargon warning',
+  )
+
   const chooserPromise = page.waitForEvent('filechooser')
   await batchBtn.click()
   const chooser = await chooserPromise
@@ -276,6 +286,41 @@ try {
   } finally {
     marketIndexServer.close()
   }
+
+  // Once all built-in office skills exist (even when customized), the onboarding panel and callouts must stay hidden.
+  const officeState = await page.evaluate(async () => {
+    const seedRes = await fetch('/admin/api/office-skills/seed', { method: 'POST', credentials: 'same-origin' })
+    if (!seedRes.ok) throw new Error('office seed failed: ' + seedRes.status)
+    const detailRes = await fetch('/admin/api/skills/docx', { credentials: 'same-origin' })
+    if (!detailRes.ok) throw new Error('fetch docx failed: ' + detailRes.status)
+    const detail = await detailRes.json()
+    const putRes = await fetch('/admin/api/skills/docx', {
+      method: 'PUT',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        title: detail.title,
+        description: detail.description,
+        distribution: 'optional',
+        files: detail.files,
+      }),
+    })
+    if (!putRes.ok) throw new Error('customize docx failed: ' + putRes.status)
+    const catalogRes = await fetch('/admin/api/office-skills', { credentials: 'same-origin' })
+    if (!catalogRes.ok) throw new Error('fetch office catalog failed: ' + catalogRes.status)
+    return catalogRes.json()
+  })
+  assert.equal(officeState.skills.filter(item => item.status === 'missing').length, 0)
+  assert.equal(officeState.skills.find(item => item.id === 'docx')?.status, 'customized')
+
+  await page.evaluate(() => { location.hash = '#/skills' })
+  await page.locator('.resource-grid').getByText('Word 文档', { exact: true }).waitFor()
+  assert.equal(
+    await page.locator('section.panel', { has: page.locator('h2', { hasText: /内置办公安全核心包|Built-in safe office core/ }) }).count(),
+    0,
+    'office onboarding panel must not render when all built-in office skills already exist',
+  )
+  assert.equal(await page.locator('.callout').count(), 0, 'skills library must not render lingering callout banners when all office skills exist')
 
   assert.deepEqual(pageErrors, [], 'console must not emit uncaught page errors')
   console.log('console-skills-batch: PASS')

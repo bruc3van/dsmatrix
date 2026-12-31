@@ -572,8 +572,8 @@ app.whenReady().then(() => {
 
       // Right sidebar KnowledgePanel: verify project space & manager role badges, folder sharer modal, expand 国标, and quick-attach
       const rightbar = page.locator('.host-rightbar')
-      await rightbar.locator('.dsh_kb_spaceMetaBadges .dsh_kb_badge', { hasText: '项目空间' }).waitFor()
-      await rightbar.locator('.dsh_kb_spaceMetaBadges .dsh_kb_badge.is-ok', { hasText: '空间管理员' }).waitFor()
+      await rightbar.locator('.dsh_kb_spaceMetaBadges .dsh_kb_badge', { hasText: '项目知识库' }).waitFor()
+      await rightbar.locator('.dsh_kb_spaceMetaBadges .dsh_kb_badge.is-ok', { hasText: '知识库管理员' }).waitFor()
       const dirSharersBtn = rightbar.getByRole('button', { name: '配置分享人（已指定 2 人）: 国标' })
       await dirSharersBtn.waitFor()
       await dirSharersBtn.click()
@@ -585,7 +585,7 @@ app.whenReady().then(() => {
         'sharers modal must mount into document.body via createPortal outside rightbar stacking context',
       )
       await sharersModal.getByText('王五').waitFor()
-      await sharersModal.locator('.dsh_kb_badge.is-ok', { hasText: '空间管理员' }).waitFor()
+      await sharersModal.locator('.dsh_kb_badge.is-ok', { hasText: '知识库管理员' }).waitFor()
       await sharersModal.locator('.dsh_kb_badge', { hasText: '可维护' }).waitFor()
       assert.equal(
         await sharersModal.locator('.dsh_kb_footerSummary').textContent(),
@@ -648,7 +648,7 @@ app.whenReady().then(() => {
 
       // Verify maintainPrefixes-only read space (sp-2) shows department + read badges, exposes toolbar upload button, and hides folder sharers
       await rightbar.getByRole('tab', { name: '研发规范' }).click()
-      await rightbar.locator('.dsh_kb_spaceMetaBadges .dsh_kb_badge', { hasText: '部门空间' }).waitFor()
+      await rightbar.locator('.dsh_kb_spaceMetaBadges .dsh_kb_badge', { hasText: '部门知识库' }).waitFor()
       await rightbar.locator('.dsh_kb_spaceMetaBadges .dsh_kb_badge', { hasText: '只读' }).waitFor()
       await rightbar.getByRole('button', { name: '上传文档' }).waitFor()
       assert.equal(await rightbar.getByRole('button', { name: /配置分享人/ }).count(), 0, 'non-manager space must not render folder sharers button')
@@ -662,7 +662,7 @@ app.whenReady().then(() => {
 
       // Unsynced optional space (sp-4): inline search must render server hits with unsynced badge and NO Pin button
       await rightbar.getByRole('tab', { name: '云端可选库' }).click()
-      await rightbar.getByText('该可选知识空间尚未同步到本地').waitFor()
+      await rightbar.getByText('该可选知识库尚未同步到本地').waitFor()
       await rightbar.getByRole('button', { name: '搜索文档' }).click()
       await rightbar.getByRole('textbox', { name: '搜索文档…' }).fill('CloudOnlySearchToken')
       const unsyncedRow = rightbar.locator('[data-kb-search-node="sp-4:handbook/cloud-guide.md"]')
@@ -688,8 +688,8 @@ app.whenReady().then(() => {
       await dialog.waitFor({ state: 'hidden' })
 
       // Self-service project space UI flow: dirty close guard -> create -> members load failure guard -> members save -> settings -> archive confirm -> quota tooltip reachability
-      await rightbar.getByRole('button', { name: '新建项目空间' }).click()
-      const createDialog = page.getByRole('dialog', { name: '新建项目空间' })
+      await rightbar.getByRole('button', { name: '新建项目知识库' }).click()
+      const createDialog = page.getByRole('dialog', { name: '新建项目知识库' })
       await createDialog.waitFor()
       await createDialog.getByPlaceholder('例如：Q4 客户交付项目').fill('待放弃草稿')
       await page.keyboard.press('Escape')
@@ -698,21 +698,21 @@ app.whenReady().then(() => {
       await createDialog.getByRole('button', { name: '放弃更改' }).click()
       await createDialog.waitFor({ state: 'hidden' })
 
-      await rightbar.getByRole('button', { name: '新建项目空间' }).click()
+      await rightbar.getByRole('button', { name: '新建项目知识库' }).click()
       await createDialog.waitFor()
       await createDialog.getByPlaceholder('例如：Q4 客户交付项目').fill('客户交付方案')
       assert.equal(await createDialog.getByPlaceholder('小写字母、数字和连字符').count(), 0, 'slug input must stay collapsed under advanced options by default')
       await createDialog.getByRole('button', { name: /高级选项：目录标识与同步策略/u }).click()
       const autoSlugVal = await createDialog.getByPlaceholder('小写字母、数字和连字符').inputValue()
       assert.ok(autoSlugVal.length > 0 && /^[a-z0-9-]+$/.test(autoSlugVal), `expected valid auto slug, got "${autoSlugVal}"`)
-      await createDialog.getByRole('button', { name: '创建项目空间' }).click()
+      await createDialog.getByRole('button', { name: '创建项目知识库' }).click()
       await createDialog.waitFor({ state: 'hidden' })
       assert.equal(await page.evaluate(() => window.__kbRpcCounts.createSpace), 1)
       await rightbar.getByRole('tab', { name: '客户交付方案' }).waitFor()
 
       await page.evaluate(() => window.__kbFailNextListMembers())
-      await rightbar.getByRole('button', { name: '空间成员' }).click()
-      const membersDialog = page.getByRole('dialog', { name: '管理项目空间成员' })
+      await rightbar.getByRole('button', { name: '成员管理' }).click()
+      const membersDialog = page.getByRole('dialog', { name: '管理项目知识库成员' })
       await membersDialog.waitFor()
       await membersDialog.getByRole('alert').waitFor()
       assert.equal(await membersDialog.getByRole('button', { name: '保存' }).isDisabled(), true, 'members Save button must stay disabled when loading members fails')
@@ -720,7 +720,7 @@ app.whenReady().then(() => {
       await membersDialog.getByRole('button', { name: '取消' }).click()
       await membersDialog.waitFor({ state: 'hidden' })
 
-      await rightbar.getByRole('button', { name: '空间成员' }).click()
+      await rightbar.getByRole('button', { name: '成员管理' }).click()
       await membersDialog.waitFor()
       await membersDialog.getByRole('checkbox', { name: '赵六' }).check()
       await membersDialog.getByRole('button', { name: '保存' }).click()
@@ -729,7 +729,7 @@ app.whenReady().then(() => {
       assert.ok((await page.evaluate(() => window.__kbLastUpdateMembersPayload.members)).some(m => m.userId === 'u-new'))
 
       await page.evaluate(() => window.__kbSetMaxSpaces(2))
-      const createQuotaBtn = rightbar.getByRole('button', { name: '新建项目空间' })
+      const createQuotaBtn = rightbar.getByRole('button', { name: '新建项目知识库' })
       assert.equal(await createQuotaBtn.getAttribute('aria-disabled'), 'true')
       assert.equal(await createQuotaBtn.getAttribute('disabled'), null, 'quota-disabled create button must remain hoverable for Tooltip')
       await createQuotaBtn.hover()
@@ -737,10 +737,10 @@ app.whenReady().then(() => {
       await page.mouse.move(10, 10)
       await page.evaluate(() => window.__kbSetMaxSpaces(10))
 
-      await rightbar.getByRole('button', { name: '空间设置' }).click()
-      const settingsDialog = page.getByRole('dialog', { name: '空间设置' })
+      await rightbar.getByRole('button', { name: '知识库设置' }).click()
+      const settingsDialog = page.getByRole('dialog', { name: '知识库设置' })
       await settingsDialog.waitFor()
-      await settingsDialog.getByLabel('空间名称').fill('客户交付方案 v2')
+      await settingsDialog.getByLabel('知识库名称').fill('客户交付方案 v2')
       await settingsDialog.getByPlaceholder('简要说明项目目标或资料范围（最多 500 字）').fill('更新后的说明')
       await settingsDialog.getByRole('button', { name: '保存' }).click()
       await settingsDialog.waitFor({ state: 'hidden' })
@@ -749,10 +749,10 @@ app.whenReady().then(() => {
       assert.equal(await page.evaluate(() => window.__kbLastUpdateSpacePayload.patch.description), '更新后的说明')
       await rightbar.getByRole('tab', { name: '客户交付方案 v2' }).waitFor()
 
-      await rightbar.getByRole('button', { name: '空间设置' }).click()
+      await rightbar.getByRole('button', { name: '知识库设置' }).click()
       await settingsDialog.waitFor()
-      await settingsDialog.getByRole('button', { name: '归档此空间' }).click()
-      const archiveDialog = page.getByRole('dialog', { name: '确认归档知识空间？' })
+      await settingsDialog.getByRole('button', { name: '归档此知识库' }).click()
+      const archiveDialog = page.getByRole('dialog', { name: '确认归档知识库？' })
       await archiveDialog.waitFor()
       await archiveDialog.getByRole('button', { name: '确认归档' }).click()
       await archiveDialog.waitFor({ state: 'hidden' })

@@ -79,7 +79,7 @@ export function openMoveTargetDialog(options: {
         },
       })
       const previewPathEl = h('span', { class: 'mono' })
-      const crossSpaceHint = h('div', { class: 'muted kb-move-note hidden' }, t('跨空间移动后将继承目标空间及目标目录的访问与维护权限'))
+      const crossSpaceHint = h('div', { class: 'muted kb-move-note hidden' }, t('跨知识库移动后将继承目标知识库及目标目录的访问与维护权限'))
       const statusHint = h('div', { class: 'kb-move-status hidden' })
       const createRow = h('div', { class: 'kb-move-create-row hidden' })
       const newFolderErr = h('div', { class: 'error', role: 'alert' })
@@ -104,7 +104,7 @@ export function openMoveTargetDialog(options: {
           return { destinationPath, crossSpace, canSubmit: false, blockText: t('不能将文件夹移动到自身或其子目录下') }
         }
         if (!crossSpace && destLower === fromLower) {
-          return { destinationPath, crossSpace, canSubmit: false, blockText: t('已在当前位置，请选择其他目标目录或空间') }
+          return { destinationPath, crossSpace, canSubmit: false, blockText: t('已在当前位置，请选择其他目标目录或知识库') }
         }
         const state = currentTreeState()
         const folderLowers = new Set<string>()
@@ -351,7 +351,7 @@ export function openMoveTargetDialog(options: {
         } catch (error) {
           if (dialogClosed || seq !== loadSeq || targetSpaceId !== spaceId || isAbortError(error)) return
           loading = false
-          loadErr = errorMessage(error) || t('加载目标空间目录失败')
+          loadErr = errorMessage(error) || t('加载目标知识库目录失败')
           drawTree()
         } finally {
           if (loadAbort === controller) loadAbort = null
@@ -452,8 +452,8 @@ export function openMoveTargetDialog(options: {
       })
 
       const spaceControl = spacesPool.length > 1
-        ? field(t('目标知识空间'), select(
-          spacesPool.map(sp => [sp.id, `${sp.name} (${sp.spaceType === 'project' ? t('项目空间') : t('部门空间')})`]),
+        ? field(t('目标知识库'), select(
+          spacesPool.map(sp => [sp.id, `${sp.name} (${sp.spaceType === 'project' ? t('项目知识库') : t('部门知识库')})`]),
           targetSpaceId,
           (nextId) => {
             if (nextId === targetSpaceId) return
@@ -470,10 +470,10 @@ export function openMoveTargetDialog(options: {
             resetInlineCreate()
             void loadSpace(nextId, false)
           },
-          t('目标知识空间'),
+          t('目标知识库'),
         ))
         : h('div', { class: 'kb-move-readonly' },
-          h('span', { class: 'kb-move-label' }, t('目标知识空间')),
+          h('span', { class: 'kb-move-label' }, t('目标知识库')),
           h('span', { class: 'kb-move-space-name' }, sourceSpace.name))
 
       const newFolderToggle = button(t('新建文件夹'), {

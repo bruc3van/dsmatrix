@@ -131,11 +131,11 @@ try {
   await page.locator('.shell').waitFor()
 
   // Navigate to Knowledge Base
-  await page.locator('aside.sidebar nav a[href="#/knowledge"]').click()
-  await page.getByRole('heading', { name: /知识库|Knowledge base/ }).waitFor()
+  await page.locator('aside.sidebar nav a[data-nav-id="knowledge"]').click()
+  await page.getByRole('heading', { level: 1, name: /知识库|Knowledge base/ }).waitFor()
 
   // Create space via UI (verify auto-generated slug from Chinese name, then manual override)
-  await page.getByRole('button', { name: /新建知识空间|New space/ }).first().click()
+  await page.getByRole('button', { name: /新建知识库|New knowledge base/ }).first().click()
   const dlg = page.locator('dialog[open]')
   await dlg.waitFor()
   await dlg.locator('input').nth(0).fill('研发知识库')
@@ -272,7 +272,7 @@ try {
     })
   })
   await page.locator(`a[href="#/knowledge/${spaceId}/permissions"]`).click()
-  await page.getByRole('group', { name: /空间权限角色|Space permission roles/ }).getByRole('button', { name: /访问权限|Viewers/ }).click()
+  await page.getByRole('group', { name: /知识库权限角色|Knowledge base permission roles/ }).getByRole('button', { name: /访问权限|Viewers/ }).click()
   await page.locator('.org-picker').first().waitFor()
   await page.locator('.org-picker-row.root').click()
   await page.locator('.savebar').getByRole('button', { name: /保存权限设置|Save permissions/ }).click()
@@ -295,11 +295,11 @@ try {
   await descField.waitFor()
   await descField.fill('Updated KB description')
   await page.getByRole('button', { name: /保存设置|Save settings|保存/ }).click()
-  await page.getByText(/已保存空间设置|Space settings saved/).waitFor()
+  await page.getByText(/已保存知识库设置|Knowledge base settings saved/).waitFor()
   await page.reload()
   await page.getByLabel(/简介|Description/).waitFor()
   assert.equal(await page.getByLabel(/简介|Description/).inputValue(), 'Updated KB description', 'updated space settings persist across reload')
-  await page.getByRole('button', { name: /归档空间|Archive space/ }).click()
+  await page.getByRole('button', { name: /归档知识库|Archive knowledge base/ }).click()
   await page.locator('dialog[open]').getByRole('button', { name: /归档|Archive/ }).click()
   await page.getByText(/Eng KB Profile/).first().waitFor()
 
@@ -323,7 +323,7 @@ try {
 
   if (sections.has('governance-audit')) {
   // Verify overview, volume free metric, governance panels under Security -> Access & governance, and audit pages
-  await page.locator('aside.sidebar nav a[href="#/knowledge"]').click()
+  await page.locator('aside.sidebar nav a[data-nav-id="knowledge"]').click()
   await page.locator('.kb-quota-strip').getByText(/挂载卷余量|Volume free/).waitFor()
   await page.locator('aside.sidebar nav a[href="#/devices"]').click()
   await page.locator('.tabs a[href="#/distribution"]').click()
@@ -358,7 +358,7 @@ try {
   await page.locator('nav a[href="#/overview"]').click()
   await page.locator('main.content').getByRole('heading', { level: 1, name: /概览|Overview/ }).waitFor()
   await page.locator('nav a[href="#/audit"]').click()
-  await page.locator('main.content tbody tr', { hasText: /创建了知识空间|Created a knowledge space/ }).waitFor()
+  await page.locator('main.content tbody tr', { hasText: /创建了知识库|Created a knowledge base/ }).waitFor()
   }
 
   if (sections.has('scoped-manager')) {
@@ -413,7 +413,7 @@ try {
   await page.waitForURL(/#\/knowledge/)
   await page.getByText(/知识库管理员|KB manager/).waitFor()
   assert.equal(await page.locator('aside.sidebar nav a').count(), 1, 'scoped manager only sees knowledge base nav')
-  assert.equal(await page.locator('aside.sidebar nav a[href="#/knowledge"]').count(), 1)
+  assert.equal(await page.locator('aside.sidebar nav a[data-nav-id="knowledge"]').count(), 1)
   await page.goto(`${base}/console/#/knowledge/${spaceId}/documents`)
   await page.locator('tbody tr', { hasText: 'guide.pdf' }).getByRole('button', { name: /操作|actions/i }).click()
   assert.equal(await page.getByRole('menuitem', { name: /文档权限|Document permissions/ }).count(), 0, 'console must not expose document/folder permission editing')
@@ -445,21 +445,21 @@ try {
   assert.ok(projId, 'project space should be created')
   await page.goto(`${base}/console/#/knowledge`)
   await page.reload()
-  const typeFilterGroup = page.getByRole('group', { name: /空间类型筛选|Filter by space type/ })
+  const typeFilterGroup = page.getByRole('group', { name: /知识库类型筛选|Filter by knowledge base type/ })
   await typeFilterGroup.waitFor()
-  await typeFilterGroup.getByRole('button', { name: /项目空间|Project space/ }).click()
+  await typeFilterGroup.getByRole('button', { name: /项目知识库|Project KB/ }).click()
   await page.locator('tbody tr', { hasText: 'Project X' }).waitFor()
   assert.equal(await page.locator('tbody tr').count(), 1, 'project type filter shows only project spaces')
-  await typeFilterGroup.getByRole('button', { name: /部门空间|Department space/ }).click()
+  await typeFilterGroup.getByRole('button', { name: /部门知识库|Department KB/ }).click()
   assert.equal(await page.locator('tbody tr', { hasText: 'Project X' }).count(), 0, 'department type filter hides project spaces')
   await typeFilterGroup.getByRole('button', { name: /全部|All/ }).click()
   await page.locator('tbody tr', { hasText: 'Project X' }).waitFor()
 
   await page.goto(`${base}/console/#/knowledge/${projId}/settings`)
-  await page.locator('.field', { hasText: /空间类型|Space type/ }).getByText(/项目空间|Project space/).waitFor()
+  await page.locator('.field', { hasText: /知识库类型|Knowledge base type/ }).getByText(/项目知识库|Project KB/).waitFor()
   await page.goto(`${base}/console/#/knowledge/${projId}/permissions`)
   await page.reload()
-  await page.getByText(/项目空间仅支持显式成员池授权|Project spaces use explicit member pools only/).waitFor()
+  await page.getByText(/项目知识库仅支持显式成员池授权|Project knowledge bases use explicit member pools only/).waitFor()
   await page.getByText(/文件夹分享人授权（只读）|Folder sharers \(read-only\)/).waitFor()
 
   // Verify service accounts appear in knowledge space Maintain permission picker so admins can grant archive permission directly.
@@ -491,7 +491,7 @@ try {
   const disabledProjectCard = kbPickerDialog.locator('.check.disabled', { hasText: 'Project X' })
   await disabledProjectCard.waitFor()
   assert.equal(await disabledProjectCard.locator('input[type="checkbox"]').isDisabled(), true, 'project space checkbox must be disabled in profile KB picker')
-  await disabledProjectCard.getByText(/项目空间仅通过成员池授权，不支持绑定到场景包|Project spaces use explicit member pools only and cannot be linked to profiles/).waitFor()
+  await disabledProjectCard.getByText(/项目知识库仅通过成员池授权，不支持绑定到场景包|Project knowledge bases use explicit member pools only and cannot be linked to profiles/).waitFor()
   await kbPickerDialog.locator('.dialog-foot').getByRole('button', { name: /取消|Cancel/ }).click()
   await kbPickerDialog.waitFor({ state: 'hidden' })
   }

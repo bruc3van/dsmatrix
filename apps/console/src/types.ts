@@ -255,6 +255,8 @@ export interface ConsoleDeviceRecord {
   hostname?: string | null
   platform?: string | null
   arch?: string | null
+  device_kind?: string | null
+  remote_dispatch_enabled?: number | null
   client_version?: string | null
   dsh_version?: string | null
   problems?: string[]
@@ -478,12 +480,33 @@ export interface ScheduledJobRecord {
 
 export type WebWorkspaceStatus = 'sleeping' | 'starting' | 'running' | 'error'
 
+export interface WorkspaceDeviceSyncProfile {
+  id: string
+  name: string
+  version: number
+}
+
+export interface WorkspaceDeviceSyncSummary {
+  deviceId: string
+  status: string
+  appliedRevision: number | null
+  servedRevision: number | null
+  appliedResult: string | null
+  appliedProblems: string[]
+  appliedAt: number | null
+  lastSeenAt: number
+  inSync: boolean
+  profiles: WorkspaceDeviceSyncProfile[]
+}
+
 export interface WebWorkspaceConsoleRecord {
   id: string
   userId: string
   userName?: string
   userEmail?: string | null
+  userAccountKind?: 'human' | 'service'
   deviceId: string | null
+  deviceSync?: WorkspaceDeviceSyncSummary | null
   workspaceKind?: WebWorkspaceKind
   pendingWorkspaceKind?: WebWorkspaceKind | null
   kindLockedByAdmin?: boolean

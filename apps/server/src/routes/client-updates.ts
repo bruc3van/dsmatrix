@@ -249,7 +249,7 @@ export function registerClientUpdatesRoutes(router: Router, app: AppContext): vo
       store.tenant(),
       clientReleases.list(),
       db.all<{ platform: string | null; arch: string | null; client_version: string | null; protocol: number | null }>(
-        "SELECT platform, arch, client_version, protocol FROM devices WHERE tenant_id = $1 AND status = 'active' AND (mode IS NULL OR mode <> 'personal')",
+        "SELECT platform, arch, client_version, protocol FROM devices WHERE tenant_id = $1 AND status = 'active' AND (mode IS NULL OR mode <> 'personal') AND COALESCE(device_kind, 'desktop') IN ('desktop', 'computer_node')",
         [store.tenantId],
       ),
     ])

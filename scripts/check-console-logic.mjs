@@ -7,6 +7,7 @@ import { describe, test } from 'node:test'
 import { hasOnePxNeutralBorder, hasTopLevelObjectProp, isHoverHoverMedia, scanConsoleHCalls, scanJsxOpeningTags } from './lib/ui-guard-utils.mjs'
 import { registerDownloadAndPresetsTests } from './checks/console-logic/download-and-presets.mjs'
 import { registerImBindingsHelperTests } from './checks/console-logic/im-bindings-helpers.mjs'
+import { registerNavConfigTests } from './checks/console-logic/nav-config.mjs'
 
 Object.defineProperty(globalThis, 'localStorage', { value: { getItem: () => 'zh', setItem: () => undefined } })
 Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' } })
@@ -855,7 +856,7 @@ test('skill folder discovery, frontmatter, knowledge helpers, markdown blocks, p
   assert.equal(suggestSpaceSlug('测试知识库', ['test-kb']), 'test-kb-2')
   assert.equal(suggestSpaceSlug('测试知识库', ['test-kb', 'test-kb-2']), 'test-kb-3')
   assert.match(suggestSpaceSlug('!!!@@@'), /^space-[a-z0-9]{4}$/)
-  assert.ok(Object.hasOwn(EN, '根据空间名称自动生成，可手动修改；仅支持小写字母、数字和连字符，创建后不可修改'))
+  assert.ok(Object.hasOwn(EN, '根据知识库名称自动生成，可手动修改；仅支持小写字母、数字和连字符，创建后不可修改'))
 
   for (const key of [
     '尚未填写更新说明',
@@ -1344,21 +1345,20 @@ test('console design-guide static compliance guard (tokens, borders, radii, hove
   const scenePacksSrc = readFileSync(new URL('page-scene-packs.ts', consoleSrcDir), 'utf8')
   assert.match(scenePacksSrc, /safeHttpUrl\(\s*meta\?\.upstream\?\.url\s*\)/, 'page-scene-packs.ts must sanitize upstream URL with safeHttpUrl()')
   assert.ok(Object.hasOwn(EN, '{s} / {m} / {p}'), 'i18n-en.ts must include {s} / {m} / {p}')
+  const navConfigSrc = readFileSync(new URL('nav-config.ts', consoleSrcDir), 'utf8')
   const appNavSrc = readFileSync(new URL('app.ts', consoleSrcDir), 'utf8')
   const brandingSrc = readFileSync(new URL('page-branding.ts', consoleSrcDir), 'utf8')
-  assert.match(appNavSrc, /href:\s*'#\/branding',\s*label:\s*t\('品牌与个性化'\)/, 'app.ts #/branding nav label must match page-branding.ts title')
-  assert.match(brandingSrc, /title:\s*t\('品牌与个性化'\)/, 'page-branding.ts title must match app.ts #/branding nav label')
+  assert.match(navConfigSrc, /href:\s*'#\/branding',\s*label:\s*t\('品牌与个性化'\)/, 'nav-config.ts #/branding nav label must match page-branding.ts title')
+  assert.match(brandingSrc, /title:\s*t\('品牌与个性化'\)/, 'page-branding.ts title must match nav-config.ts #/branding nav label')
   assert.match(appNavSrc, /function displayName\(\)(?::\s*string)?\s*\{\s*if \(!me\) return ''/, 'displayName() must guard null me during session loss')
   assert.match(appNavSrc, /toggleMenu\s*=\s*\(event(?::\s*[^)]+)?\)(?::\s*void)?\s*=>\s*\{\s*event\.stopPropagation\(\)\s*if \(!me\) return/, 'toggleMenu() must guard null me during session loss')
-
   const uiSrc = readFileSync(new URL('ui.ts', consoleSrcDir), 'utf8')
   const copyFnMatch = uiSrc.match(/export function copyButton[\s\S]*?return button\(/)
   assert.ok(copyFnMatch && /\btitle:\s*t\('复制'\)/.test(copyFnMatch[0]), 'copyButton iconOnly mode must pass title to button() for aria-label and data-tooltip')
-
   assert.deepEqual(missingEnKeys, [], 'console Chinese UI keys must have EN translations:\n' + missingEnKeys.join('\n'))
   console.log('✓ console design-guide static guard verified (colors, static tokens, theme selectors, weights, radii, corner-shape, 0.5px borders, hover guard, select, native title, copyButton, EN keys)')
 })
-
 registerDownloadAndPresetsTests({ apiDownload, setUnauthorizedHandler, verifiedDownload, MCP_PRESETS })
 registerImBindingsHelperTests()
+registerNavConfigTests()
 })

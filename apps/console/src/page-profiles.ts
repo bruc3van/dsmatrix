@@ -434,7 +434,7 @@ export async function renderDetail(ctx: ProfilePageContext, id: string, tab = 'c
         h('span', { class: 'kb-quota-metric-label' }, t('覆盖范围')),
         h('a', { class: 'kb-quota-metric-value num', href: scope + '/assign' }, mine.length === 0 ? t('未分配') : tf('{n} 人（{b} 条分配）', { n: reach.size, b: mine.length }))),
       h('div', { class: 'kb-quota-metric' },
-        h('span', { class: 'kb-quota-metric-label' }, t('设备同步')),
+        h('span', { class: 'kb-quota-metric-label' }, t('本机设备同步')),
         h('span', { class: 'kb-quota-metric-value num' }, reachedDevices.length === 0 ? t('暂无在线设备') : tf('{s} / {t} 台已同步', { s: syncedReachedDevices, t: reachedDevices.length }))),
       h('div', { class: 'kb-quota-metric' },
         h('span', { class: 'kb-quota-metric-label' }, t('安全级别')),

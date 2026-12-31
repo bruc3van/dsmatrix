@@ -5,6 +5,7 @@ import { openArtifactStream } from '../artifacts.ts'
 import { isRunnerOnline, isSafeScheduleEpochMs, previewScheduleRunsDetailed, RUNNER_ONLINE_WINDOW_MS } from '../automation-store.ts'
 import { DEFAULT_VD_IDLE_DEMOTE_MINUTES, DEFAULT_WEB_MAX_ACTIVE_PER_TENANT } from '../config.ts'
 import { leaderLockId } from '../db.ts'
+import { attachWorkspaceDeviceSync } from '../device-profiles.ts'
 import { HttpError, readJsonObject, type Router, sendJson } from '../http.ts'
 import { decodeRunEventCursor, DEFAULT_INLINE_EVENT_PAYLOAD_MAX_BYTES, DEFAULT_RUN_DETAIL_EVENTS_MAX_BYTES, DEFAULT_RUN_EVENTS_PAGE_MAX_BYTES, projectRunEvent, projectRunEventsPage } from '../run-events-view.ts'
 import { resolveWorkspaceTierSpec, type WebWorkspaceRow, type WebWorkspaceStore } from '../web-workspace-store.ts'
@@ -12,7 +13,7 @@ import { API, APPROVAL_REQUEST_KINDS, APPROVAL_REQUEST_STATUSES, type ApprovalRe
 import { pipeline } from 'node:stream/promises'
 
 export function registerAutomationAdminRoutes(router: Router, app: AppContext): void {
-  const { config, db, revisionNotifier, store, knowledgeStore, webWorkspaceStore, orchestratorClient, browserGateway, approvalStore, automationStore, imOutbound, webProxy } = app
+  const { config, db, revisionNotifier, store, knowledgeStore, webWorkspaceStore, orchestratorClient, composer, browserGateway, approvalStore, automationStore, imOutbound, webProxy } = app
   const { adminWithCaps, requireConsoleSession, requireFullRead, requireSystemWrite, assertServiceAccountEmailHeadersCompatible } = app.guards
   const { waitInFlightEscalation, cancelPendingEscalationForWorkspace, deleteWorkspaceCompletely } = app.workspace
 
@@ -390,9 +391,10 @@ export function registerAutomationAdminRoutes(router: Router, app: AppContext): 
       getCachedOrchestratorHealth(),
       webWorkspaceStore.countActiveWorkspacesByKind(),
     ])
+    const enrichedWorkspaces = await attachWorkspaceDeviceSync(db, store, composer, workspaces)
     sendJson(ctx.res, 200, {
       publicUrl: config.publicUrl,
-      workspaces,
+      workspaces: enrichedWorkspaces,
       orchestratorConfigured: orchestratorClient !== undefined,
       virtualDesktopConfigured: config.orchestrator?.virtualDesktopImage !== undefined,
       browserPoolConfigured: browserGateway.isConfigured(),

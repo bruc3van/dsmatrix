@@ -301,7 +301,7 @@ function openEnableThreeAdminDialog(ctx: SecurityContext, roleCount: AdminRoleCo
     build: (close) => {
       const selfRoleSel = isLegacyAdmin
         ? select([
-          ['sysadmin', t('系统管理员（负责配置、模型、场景包与知识库空间）')],
+          ['sysadmin', t('系统管理员（负责配置、模型、场景包与知识库）')],
           ['secadmin', t('安全保密管理员（负责角色、安全策略、身份与权限）')],
         ], 'secadmin', () => {}, t('当前账号转换角色'))
         : null
@@ -1514,7 +1514,7 @@ export async function render(ctx: SecurityContext, rawTab = 'overview'): Promise
     const limitInput = h('input', {
       type: 'number', min: 0, max: 200, value: String(maxSpacesPerCreator), class: 'input-w-sm',
       disabled: !canEdit,
-      'aria-label': t('单人自助创建空间上限'),
+      'aria-label': t('单人自助创建知识库上限'),
       oninput: () => { setFieldError(limitInput, limitError, '') },
     })
 
@@ -1681,28 +1681,28 @@ export async function render(ctx: SecurityContext, rawTab = 'overview'): Promise
       }),
       panel({
         title: t('知识库委派治理策略'),
-        description: t('控制获委派的知识库空间管理员权限边界，以及获授权成员可自助创建的空间数量上限'),
+        description: t('控制获委派的知识库管理员权限边界，以及获授权成员可自助创建的知识库数量上限'),
         body: [
           settingRow({
-            title: t('允许空间管理员跨部门授权'),
-            description: t('关闭时委派的知识库空间管理员仅可授权本部门及子部门'),
+            title: t('允许知识库管理员跨部门授权'),
+            description: t('关闭时委派的知识库管理员仅可授权本部门及子部门'),
             controlText: crossDeptAllowed ? t('已允许') : t('仅限本部门'),
             control: switchControl({
               checked: crossDeptAllowed,
               disabled: !canEdit,
-              label: t('允许空间管理员跨部门授权'),
+              label: t('允许知识库管理员跨部门授权'),
               onchange: (next, event, setChecked) => {
                 void updateOrgGovernance(
                   { kbSpaceManagerCrossDept: next },
                   buttonTarget(event),
-                  next ? t('已允许空间管理员跨部门授权') : t('已限制空间管理员仅可授权本部门及子部门'),
+                  next ? t('已允许知识库管理员跨部门授权') : t('已限制知识库管理员仅可授权本部门及子部门'),
                   (updated) => { setChecked(updated.kbSpaceManagerCrossDept === true) },
                 )
               },
             }),
           }),
           h('div', { class: 'field' },
-            h('div', { class: 'label' }, t('单人自助创建知识空间上限')),
+            h('div', { class: 'label' }, t('单人自助创建知识库上限')),
             h('div', { class: 'title-line' },
               limitInput,
               canEdit ? button(t('保存上限'), {
@@ -1716,11 +1716,11 @@ export async function render(ctx: SecurityContext, rawTab = 'overview'): Promise
                     return
                   }
                   setFieldError(limitInput, limitError, '')
-                  void updateOrgGovernance({ kbMaxSpacesPerCreator: val }, buttonTarget(event), t('已更新自助建空间上限'))
+                  void updateOrgGovernance({ kbMaxSpacesPerCreator: val }, buttonTarget(event), t('已更新自助创建知识库上限'))
                 },
               }) : null),
             limitError,
-            h('div', { class: 'help' }, t('设为 0 表示不限制数量。跨部门授权开关仅约束委派的知识库空间管理员，不影响全局安全保密管理员。'))),
+            h('div', { class: 'help' }, t('设为 0 表示不限制数量。跨部门授权开关仅约束委派的知识库管理员，不影响全局安全保密管理员。'))),
         ],
       }),
     ]

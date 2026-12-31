@@ -21,6 +21,7 @@ import type {
   ConsoleUserRecord,
   DepartmentRecord,
   ProfileRecord,
+  WebWorkspaceListResponse,
 } from './types.ts'
 
 export interface OverviewCrumb {
@@ -420,7 +421,7 @@ export async function render(ctx: OverviewPageContext): Promise<void> {
   const isSecadmin = ctx.me.role === 'secadmin'
   const isAuditor = ctx.me.role === 'auditor'
   const today = ctx.me.today ?? new Date().toISOString().slice(0, 10)
-  const [users, departments, devices, profiles, events, catalog, bindings, joining, identity, market, skills, mcps, kbSpaces, usage, quotas, secPolicy, dlpStats] = await Promise.all([
+  const [users, departments, devices, profiles, events, catalog, bindings, joining, identity, market, skills, mcps, kbSpaces, usage, quotas, secPolicy, dlpStats, workspacesResp] = await Promise.all([
     api<ConsoleUserRecord[]>('GET', '/admin/api/users', undefined, reqOpts),
     api<DepartmentRecord[]>('GET', '/admin/api/departments', undefined, reqOpts).catch((): DepartmentRecord[] => []),
     api<OverviewDeviceRecord[]>('GET', '/admin/api/devices', undefined, reqOpts),
@@ -438,7 +439,16 @@ export async function render(ctx: OverviewPageContext): Promise<void> {
     isDirect ? api<QuotaOverviewItem[]>('GET', '/admin/api/quotas', undefined, reqOpts).catch((): QuotaOverviewItem[] => []) : Promise.resolve<QuotaOverviewItem[]>([]),
     isSecadmin || isAuditor ? api<OverviewSecurityPolicyResponse>('GET', '/admin/api/security/policy', undefined, reqOpts).catch(() => null) : Promise.resolve(null),
     isSecadmin || isAuditor ? api<OverviewDlpStatsResponse>('GET', '/admin/api/security/dlp-stats?days=7', undefined, reqOpts).catch(() => null) : Promise.resolve(null),
+    api<WebWorkspaceListResponse>('GET', '/admin/api/workspaces', undefined, reqOpts).catch((): WebWorkspaceListResponse => ({ workspaces: [], orchestratorConfigured: false })),
   ])
+
+  const workspaces = workspacesResp.workspaces ?? []
+  const attentionWorkspaces = workspaces.filter(ws => (
+    ws.deviceSync !== null
+    && ws.deviceSync !== undefined
+    && ws.deviceSync.status === 'active'
+    && (ws.deviceSync.appliedResult === 'failed' || ws.deviceSync.appliedResult === 'partial')
+  ))
 
   const org = ctx.me.organization
   const revision = org?.revision ?? 0
@@ -548,7 +558,7 @@ export async function render(ctx: OverviewPageContext): Promise<void> {
     ...isDirect ? [{ done: catalogModels.length > 0, label: t('添加模型服务商与模型'), href: '#/models' }] : [],
     { done: activeUsers.length > 0, label: t('添加成员或接入企业通讯录'), href: '#/members' },
     { done: profiles.length > 0 && bindings.length > 0, label: t('新建并分配场景包'), href: profiles.length === 0 ? '#/profiles/templates' : profiles.length === 1 && bindings.length === 0 && firstProfile ? '#/profiles/' + firstProfile.id + '/assign' : '#/profiles' },
-    { done: devices.length > 0, label: t('邀请员工接入设备'), href: '#/distribution' },
+    { done: devices.length > 0 || workspaces.length > 0, label: t('邀请员工接入设备'), href: '#/distribution' },
     ...ctx.me.role === 'bootstrap' ? [{ done: false, label: t('交接给正式管理员并关闭初始令牌'), action: readyToSwitch ? () => ctx.signOut() : undefined, href: '#/identity' }] : [],
   ]
   const doneCount = steps.filter(step => step.done).length
@@ -600,6 +610,24 @@ export async function render(ctx: OverviewPageContext): Promise<void> {
       actionLabel: t('查看全部'),
     })
   }
+  for (const ws of attentionWorkspaces.slice(0, 3)) {
+    issues.push({
+      tone: 'bad',
+      title: tf('{user} 的云端工作区配置应用失败', { user: ws.userName || ws.userEmail || ws.userId }),
+      sub: (ws.deviceSync?.appliedProblems ?? []).join('；') || t('部分配置未生效'),
+      href: '#/workspaces',
+      actionLabel: t('查看工作区'),
+      time: relative(ws.deviceSync?.appliedAt),
+    })
+  }
+  if (attentionWorkspaces.length > 3) {
+    issues.push({
+      tone: 'bad',
+      title: tf('另有 {n} 个云端工作区配置异常', { n: attentionWorkspaces.length - 3 }),
+      href: '#/workspaces',
+      actionLabel: t('查看全部'),
+    })
+  }
   if (lastSync && (lastSync.status === 'blocked' || lastSync.status === 'failed')) {
     issues.push({
       tone: lastSync.status === 'failed' ? 'bad' : 'warn',
@@ -644,7 +672,7 @@ export async function render(ctx: OverviewPageContext): Promise<void> {
     issues.push({
       tone: 'warn',
       title: tf('{n} 条知识库投稿待审核', { n: kbPendingCount }),
-      sub: t('员工提交的共享文档审核通过后将同步至对应空间'),
+      sub: t('员工提交的共享文档审核通过后将同步至对应知识库'),
       href: '#/knowledge?view=submissions',
       actionLabel: t('前往审核'),
     })
@@ -825,7 +853,7 @@ export async function render(ctx: OverviewPageContext): Promise<void> {
         unassignedActive > 0 && statRow(t('待分配场景包成员'), tf('{n} 人', { n: full(unassignedActive) }), '#/members'),
         isDirect && statRow(t('已启用模型'), tf('{n} 个', { n: full(enabledModels.length) }), '#/models'),
         statRow(t('能力中心（Skill / MCP / 插件）'), tf('{s} / {m} / {p}', { s: full(skills.length), m: full(mcps.length), p: full(approvedPlugins.length) }), '#/skills'),
-        statRow(t('知识空间'), kbPendingCount > 0 ? tf('{n} 个 · {p} 条待审', { n: full(kbActiveSpaceCount), p: full(kbPendingCount) }) : tf('{n} 个', { n: full(kbActiveSpaceCount) }), '#/knowledge'),
+        statRow(t('知识库'), kbPendingCount > 0 ? tf('{n} 个 · {p} 条待审', { n: full(kbActiveSpaceCount), p: full(kbPendingCount) }) : tf('{n} 个', { n: full(kbActiveSpaceCount) }), '#/knowledge'),
       ].filter(Boolean)),
     })
 

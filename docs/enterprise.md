@@ -254,7 +254,7 @@ DSMatrix does not interoperate with legacy server environment variables, encrypt
 
 ### Delegated Space Managers & Three-Admin Separation Mode
 
-- **Space managers (`manage`) & self-service creation**: security or global administrators can delegate space managers per space under **Knowledge base → Permissions**, or enable **Allow creating knowledge spaces** on individual members under **Members & Organisation**. Delegated members enter a scoped console showing only the Knowledge base module and their managed spaces; cross-department sharing is gated by **Devices & onboarding → Employee onboarding → Knowledge delegation policy**.
+- **KB managers (`manage`) & self-service creation**: security or global administrators can delegate KB managers per knowledge base under **Knowledge base → Permissions**, or enable **Allow self-service knowledge base creation** on individual members under **Members & Organisation**. Delegated members enter a scoped console showing only the Knowledge base module and their managed knowledge bases; cross-department sharing is gated by **Security → Access & governance → Knowledge delegation policy**.
 - **Three-admin separation mode**: before enabling, ensure at least one active **system admin** (`sysadmin`), **security admin** (`secadmin`), and **auditor** (`auditor`) exist with no remaining legacy `admin` accounts. In three-admin mode, duties are strictly separated and only auditors can view or export audit logs.
 
 ### Client Download Portal & Transfer Limits

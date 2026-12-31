@@ -118,7 +118,7 @@ export function advancedTab(
         if (ctx.signal?.aborted) return
         const list = res?.packages ?? []
         if (list.length === 0) {
-          hostedHost.replaceChildren(h('div', { class: 'help' }, t('暂无已上传的运行时包；可前往「设备与分发 → 客户端与运行时」上传官方或企业构建的运行时 zip 后在此一键填入')))
+          hostedHost.replaceChildren(h('div', { class: 'help' }, t('暂无已上传的运行时包；可前往「终端与工作区 → 版本与升级」上传官方或企业构建的运行时 zip 后在此一键填入')))
           return
         }
         const rendered = table([
@@ -237,7 +237,7 @@ export function advancedTab(
   return h('div', {},
     panel({
       title: t('客户端更新与离线策略'),
-      description: t('留空时继承「设备与接入 → 客户端更新」中的组织全局升级策略；仅在需要为特定部门覆盖更新源或灰度强制升级时填写'),
+      description: t('留空时继承「终端与工作区 → 版本与升级」中的组织全局升级策略；仅在需要为特定部门覆盖更新源或灰度强制升级时填写'),
       actions: [h('a', { class: 'btn small ghost', href: '#/updates' }, t('前往组织更新设置'))],
       body: [
         h('div', { class: 'field-row' },

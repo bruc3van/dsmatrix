@@ -386,10 +386,10 @@ export function extensionNavTabs(active: string, counts: Record<string, number> 
 
 export function deviceNavTabs(active: 'devices' | 'workspaces' | 'distribution' | 'updates'): HTMLElement {
   return tabs([
-    { id: 'devices', label: t('已接入设备'), href: '#/devices' },
+    { id: 'devices', label: t('本机设备'), href: '#/devices' },
     { id: 'workspaces', label: t('云端工作区'), href: '#/workspaces' },
     { id: 'distribution', label: t('员工接入'), href: '#/distribution' },
-    { id: 'updates', label: t('客户端与运行时'), href: '#/updates' },
+    { id: 'updates', label: t('版本与升级'), href: '#/updates' },
   ], active)
 }
 

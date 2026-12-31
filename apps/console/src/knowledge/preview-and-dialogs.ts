@@ -177,7 +177,7 @@ export function openPreviewDrawer({ title, relPath, sizeBytes, mimeType, preview
 export function openCreateSpaceDialog(onCreated: (created: KbSpaceSummary) => void, existingSlugs: readonly string[] = []): void {
   let dirty = false
   void openDialog<boolean>({
-    title: t('新建知识空间'),
+    title: t('新建知识库'),
     isDirty: () => dirty,
     build: (close) => {
       let slugTouched = false
@@ -212,12 +212,12 @@ export function openCreateSpaceDialog(onCreated: (created: KbSpaceSummary) => vo
         class: 'active',
         'aria-pressed': 'true',
         onclick: () => setSpaceType('department'),
-      }, t('部门空间'))
+      }, t('部门知识库'))
       const projectTypeBtn = h('button', {
         type: 'button',
         'aria-pressed': 'false',
         onclick: () => setSpaceType('project'),
-      }, t('项目空间'))
+      }, t('项目知识库'))
       const setSpaceType = (next: KbSpaceType) => {
         spaceType = next
         deptTypeBtn.classList.toggle('active', next === 'department')
@@ -229,9 +229,9 @@ export function openCreateSpaceDialog(onCreated: (created: KbSpaceSummary) => vo
           : t('按部门/成员/全员只读授权，支持通过场景包按岗位自动分发')
       }
       const spaceTypeControl = h('div', {},
-        h('div', { class: 'segmented small', role: 'group', 'aria-label': t('空间类型') }, deptTypeBtn, projectTypeBtn),
+        h('div', { class: 'segmented small', role: 'group', 'aria-label': t('知识库类型') }, deptTypeBtn, projectTypeBtn),
         spaceTypeHelp)
-      const descInput = h('textarea', { rows: 2, maxlength: 500, placeholder: t('说明该空间存放哪类企业文档（选填）') })
+      const descInput = h('textarea', { rows: 2, maxlength: 500, placeholder: t('说明该知识库存放哪类企业文档（选填）') })
       const syncSel = select([
         ['auto', t('自动同步（获授权成员自动下载到本地）')],
         ['optional', t('员工自选（员工按需开启本地同步）')],
@@ -248,12 +248,12 @@ export function openCreateSpaceDialog(onCreated: (created: KbSpaceSummary) => vo
       const retentionDaysInput = h('input', { type: 'number', min: 1, max: 3650, placeholder: t('留空表示永久保留（例如 90 天）') })
       return {
         body: [
-          field(t('空间类型'), spaceTypeControl, t('创建后不可更改空间类型')),
-          field(t('空间名称'), nameInput, null, nameErr),
-          field(t('空间标识'), slugInput, t('根据空间名称自动生成，可手动修改；仅支持小写字母、数字和连字符，创建后不可修改'), slugErr),
+          field(t('知识库类型'), spaceTypeControl, t('创建后不可更改知识库类型')),
+          field(t('知识库名称'), nameInput, null, nameErr),
+          field(t('知识库标识'), slugInput, t('根据知识库名称自动生成，可手动修改；仅支持小写字母、数字和连字符，创建后不可修改'), slugErr),
           field(t('简介'), descInput),
           field(t('默认同步策略'), syncSel),
-          field(t('空间容量上限（MB，选填）'), quotaMbInput, t('限制本空间活跃文档逻辑总大小，留空不限')),
+          field(t('单库容量上限（MB，选填）'), quotaMbInput, t('限制本知识库活跃文档逻辑总大小，留空不限')),
           field(t('文档自动过期天数（选填）'), retentionDaysInput, t('超过指定天数未更新的文档将自动软删除清理')),
           h('label', { class: 'check on' }, contribCheck, h('div', {}, h('div', { class: 'check-title' }, t('允许获授权成员提交文档共享审核')))),
         ],
@@ -267,13 +267,13 @@ export function openCreateSpaceDialog(onCreated: (created: KbSpaceSummary) => vo
                 const name = nameInput.value.trim()
                 const slug = slugInput.value.trim().toLowerCase()
                 const slugValid = SLUG_RE.test(slug) && !RESERVED_SLUGS.has(slug)
-                setFieldError(nameInput, nameErr, name === '' ? t('请填写空间名称') : '')
-                setFieldError(slugInput, slugErr, !slugValid ? t('空间标识格式不合法或使用了保留名称') : '')
+                setFieldError(nameInput, nameErr, name === '' ? t('请填写知识库名称') : '')
+                setFieldError(slugInput, slugErr, !slugValid ? t('知识库标识格式不合法或使用了保留名称') : '')
                 if (name === '' || !slugValid) return
                 const quotaMbRaw = quotaMbInput.value.trim()
                 const quotaBytes = quotaMbRaw === '' ? null : Math.round(Number(quotaMbRaw)) * 1024 * 1024
                 if (quotaBytes !== null && (!Number.isSafeInteger(quotaBytes) || quotaBytes < 1024 * 1024)) {
-                  toast(t('空间容量上限至少为 1 MB'), 'bad')
+                  toast(t('单库容量上限至少为 1 MB'), 'bad')
                   return
                 }
                 const retRaw = retentionDaysInput.value.trim()
@@ -292,7 +292,7 @@ export function openCreateSpaceDialog(onCreated: (created: KbSpaceSummary) => vo
                   quotaBytes,
                   retentionDays,
                 })
-                toast(t('已创建知识空间'))
+                toast(t('已创建知识库'))
                 close(true)
                 onCreated(created)
               })
@@ -316,7 +316,7 @@ export function openQuotaDialog(quota: KbQuotaInfo, onSaved: () => void): void {
         body: [
           field(t('租户存储配额上限（GB）'), quotaGb, tf('当前物理去重占用 {used}', { used: bytes(quota.physicalUsedBytes) })),
           field(t('单文件大小上限（MB）'), maxFileMb, t('允许范围 1–500 MB')),
-          field(t('自动同步单文件上限（MB）'), autoSyncMb, t('超过此阈值的文件在自动同步空间中改为按需拉取，不影响上传与读取')),
+          field(t('自动同步单文件上限（MB）'), autoSyncMb, t('超过此阈值的文件在自动同步知识库中改为按需拉取，不影响上传与读取')),
         ],
         actions: [
           button(t('取消'), { onclick: () => { close() } }),
@@ -499,7 +499,7 @@ export function openReviewDialog(sub: KbSubmissionRecord, onDone: () => void): v
         body: [
           h('dl', { class: 'props' },
             h('dt', {}, t('提交人')), h('dd', {}, sub.userName ?? sub.userId),
-            h('dt', {}, t('目标空间')), h('dd', {}, sub.spaceName ?? sub.spaceId),
+            h('dt', {}, t('目标知识库')), h('dd', {}, sub.spaceName ?? sub.spaceId),
             h('dt', {}, t('目标路径')), h('dd', { class: 'mono' }, sub.relPath),
             h('dt', {}, t('文件大小')), h('dd', {}, bytes(sub.sizeBytes)),
             sub.note && h('dt', {}, t('投稿说明')), sub.note && h('dd', {}, sub.note)),
@@ -539,7 +539,7 @@ export function openSubmissionDetailDialog(sub: KbSubmissionRecord): void {
       body: [
         h('dl', { class: 'props' },
           h('dt', {}, t('提交人')), h('dd', {}, sub.userName ?? sub.userId),
-          h('dt', {}, t('目标空间')), h('dd', {}, sub.spaceName ?? sub.spaceId),
+          h('dt', {}, t('目标知识库')), h('dd', {}, sub.spaceName ?? sub.spaceId),
           h('dt', {}, t('目标路径')), h('dd', { class: 'mono' }, sub.relPath),
           h('dt', {}, t('文件大小')), h('dd', {}, bytes(sub.sizeBytes)),
           sub.note && h('dt', {}, t('投稿说明')), sub.note && h('dd', {}, sub.note),

@@ -4,7 +4,7 @@ import { full, percent, shareBar } from './format.ts'
 import { renderMarkdown } from './markdown.ts'
 import {
   absolute, badge, busy, button, callout, checkboxCard, confirmAction, copyButton, deviceNavTabs, empty, field, h, icon, openDialog,
-  pageHead, panel, saveBar, segmentedControl, select, setFieldError, settingRow, skeletonList, switchControl, table,
+  pageHead, panel, saveBar, segmentedControl, select, setFieldError, skeletonList, table,
   timeCell, toast, type Child,
 } from './ui.ts'
 import type { ConsoleContext } from './types.ts'
@@ -130,6 +130,11 @@ interface RuntimePacksResponse {
 }
 
 interface RevisionResponse {
+  revision?: number
+}
+
+interface PortalUpdateResponse {
+  portal?: ClientDownloadPortalState
   revision?: number
 }
 
@@ -401,11 +406,6 @@ export async function render(ctx: UpdatesPageContext): Promise<void> {
 
     const policyNodes: Node[] = [
       h('dl', { class: 'props' },
-        h('dt', {}, t('服务端版本')), h('dd', { class: 'mono' }, 'v' + data.serverVersion),
-        h('dt', {}, t('当前发布客户端')),
-        h('dd', {}, published
-          ? h('span', { class: 'title-line' }, h('span', { class: 'mono' }, 'v' + published.version), badge(tf('{n} 个平台包', { n: published.assets.filter(a => a.filePresent === true).length }), 'ok'))
-          : h('span', { class: 'faint' }, t('未发布（托管模式下客户端不会升级）'))),
         h('dt', {}, t('托管更新源地址')),
         h('dd', {}, h('div', { class: 'title-line' }, h('code', { class: 'mono' }, data.hostedFeedUrl), copyButton(data.hostedFeedUrl)))),
       h('div', { class: 'field' }, h('div', { class: 'label' }, t('更新源模式')), modeCards),
@@ -429,7 +429,7 @@ export async function render(ctx: UpdatesPageContext): Promise<void> {
           t('最低要求版本（可选）'),
           minVerInput,
           draft.mode === 'hosted'
-            ? t('留空时自动跟随下方「当前发布」的客户端版本；每次发布新版本后，在线设备将自动触发强制升级')
+            ? t('留空时自动跟随上方「当前发布」的客户端版本；每次发布新版本后，在线设备将自动触发强制升级')
             : t('留空时只要更新源存在更高版本即强制升级'),
           minVerError,
         ),
@@ -460,8 +460,9 @@ export async function render(ctx: UpdatesPageContext): Promise<void> {
     }
   }
   drawPolicy()
+  ctx.setDirty(false)
 
-  const portalState: ClientDownloadPortalState = data.portal ?? {
+  let portalState: ClientDownloadPortalState = data.portal ?? {
     enabled: false,
     showJoinAddress: true,
     url: new URL('/download', data.hostedFeedUrl).href,
@@ -473,31 +474,41 @@ export async function render(ctx: UpdatesPageContext): Promise<void> {
     customTotalRateLimitMbPerSec: null,
     defaults: { maxConcurrent: 16, rateLimitMbPerSec: 0, totalRateLimitMbPerSec: 0 },
   }
-  const portalDraft = {
-    enabled: portalState.enabled === true,
-    showJoinAddress: portalState.showJoinAddress !== false,
+  const limitsDraft = {
     maxConcurrent: portalState.customMaxConcurrent === null || portalState.customMaxConcurrent === undefined ? '' : String(portalState.customMaxConcurrent),
     rateLimitMbPerSec: portalState.customRateLimitMbPerSec === null || portalState.customRateLimitMbPerSec === undefined ? '' : String(portalState.customRateLimitMbPerSec),
     totalRateLimitMbPerSec: portalState.customTotalRateLimitMbPerSec === null || portalState.customTotalRateLimitMbPerSec === undefined ? '' : String(portalState.customTotalRateLimitMbPerSec),
   }
-  const portalHost = h('div')
-  const portalBadgeHost = h('span')
-  const portalActionHost = h('div', { class: 'title-line' })
   const portalErrMaxConn = h('div', { class: 'error', role: 'alert' })
   const portalErrPerConn = h('div', { class: 'error', role: 'alert' })
   const portalErrTotal = h('div', { class: 'error', role: 'alert' })
 
-  const savePortal = (
+  const formatLimitsSummary = (state: ClientDownloadPortalState): string => tf('下载并发与限速（当前：并发 {c} · 单连接 {p} · 总带宽 {tot}）', {
+    c: state.maxConcurrent === 0 ? t('不限') : String(state.maxConcurrent),
+    p: state.rateLimitMbPerSec === 0 ? t('不限') : String(state.rateLimitMbPerSec) + ' MB/s',
+    tot: state.totalRateLimitMbPerSec === 0 ? t('不限') : String(state.totalRateLimitMbPerSec) + ' MB/s',
+  })
+
+  const limitsSummaryEl = h('summary', {}, formatLimitsSummary(portalState))
+
+  const savePortalLimits = (
     patch: Record<string, unknown>,
     btn: HTMLButtonElement | null | undefined,
     message: string,
-    onCommitted?: () => void,
   ) => busy(btn, async () => {
-    const res = await api<RevisionResponse>('PATCH', '/admin/api/client-updates/portal', patch)
+    const res = await api<PortalUpdateResponse>('PATCH', '/admin/api/client-updates/portal', patch)
     if (ctx.me.organization && res.revision !== undefined) ctx.me.organization.revision = res.revision
-    onCommitted?.()
+    if (res.portal) {
+      portalState = res.portal
+      limitsDraft.maxConcurrent = portalState.customMaxConcurrent === null || portalState.customMaxConcurrent === undefined ? '' : String(portalState.customMaxConcurrent)
+      limitsDraft.rateLimitMbPerSec = portalState.customRateLimitMbPerSec === null || portalState.customRateLimitMbPerSec === undefined ? '' : String(portalState.customRateLimitMbPerSec)
+      limitsDraft.totalRateLimitMbPerSec = portalState.customTotalRateLimitMbPerSec === null || portalState.customTotalRateLimitMbPerSec === undefined ? '' : String(portalState.customTotalRateLimitMbPerSec)
+      maxConnInput.value = limitsDraft.maxConcurrent
+      perConnInput.value = limitsDraft.rateLimitMbPerSec
+      totalInput.value = limitsDraft.totalRateLimitMbPerSec
+      limitsSummaryEl.textContent = formatLimitsSummary(portalState)
+    }
     toast(message)
-    await ctx.refresh()
   })
 
   const parseOptionalBoundedInt = (
@@ -516,136 +527,69 @@ export async function render(ctx: UpdatesPageContext): Promise<void> {
     return { ok: true, value: num }
   }
 
-  const drawPortal = () => {
-    portalBadgeHost.replaceChildren(badge(portalDraft.enabled ? t('已开启') : t('已关闭'), portalDraft.enabled ? 'ok' : 'plain'))
-    const toggleSwitch = writable
-      ? switchControl({
-          checked: portalDraft.enabled,
-          label: t('开启客户端下载门户'),
-          tooltip: portalDraft.enabled ? t('关闭下载门户') : t('开启下载门户'),
-          onchange: (next, event, setChecked) => {
-            void savePortal(
-              { enabled: next },
-              event.currentTarget as HTMLButtonElement,
-              next ? t('已开启客户端下载门户') : t('已关闭客户端下载门户'),
-              () => { portalDraft.enabled = next; setChecked(next) },
-            )
-          },
-        })
-      : null
-    const actionNodes: Node[] = [portalBadgeHost]
-    if (portalDraft.enabled) {
-      actionNodes.push(h('a', { class: 'btn small', href: portalState.url, target: '_blank', rel: 'noreferrer' }, icon('externalLink'), t('打开门户')))
-    }
-    if (toggleSwitch) actionNodes.push(toggleSwitch)
-    portalActionHost.replaceChildren(...actionNodes)
-
-    const maxConnInput = h('input', {
-      type: 'number',
-      min: 0,
-      max: 1000,
-      value: portalDraft.maxConcurrent,
-      disabled: !writable,
-      placeholder: tf('默认 {n}', { n: portalState.defaults.maxConcurrent }),
-      oninput: (event: Event) => { portalDraft.maxConcurrent = (event.target as HTMLInputElement).value; setFieldError(maxConnInput, portalErrMaxConn, '') },
-    })
-    const perConnInput = h('input', {
-      type: 'number',
-      min: 0,
-      max: 10000,
-      value: portalDraft.rateLimitMbPerSec,
-      disabled: !writable,
-      placeholder: tf('默认 {n}（0 不限）', { n: portalState.defaults.rateLimitMbPerSec }),
-      oninput: (event: Event) => { portalDraft.rateLimitMbPerSec = (event.target as HTMLInputElement).value; setFieldError(perConnInput, portalErrPerConn, '') },
-    })
-    const totalInput = h('input', {
-      type: 'number',
-      min: 0,
-      max: 10000,
-      value: portalDraft.totalRateLimitMbPerSec,
-      disabled: !writable,
-      placeholder: tf('默认 {n}（0 不限）', { n: portalState.defaults.totalRateLimitMbPerSec }),
-      oninput: (event: Event) => { portalDraft.totalRateLimitMbPerSec = (event.target as HTMLInputElement).value; setFieldError(totalInput, portalErrTotal, '') },
-    })
-    const saveLimitsBtn = writable ? button(t('保存流控设置'), {
-      kind: 'small',
-      onclick: () => {
-        setFieldError(maxConnInput, portalErrMaxConn, '')
-        setFieldError(perConnInput, portalErrPerConn, '')
-        setFieldError(totalInput, portalErrTotal, '')
-        const pMax = parseOptionalBoundedInt(portalDraft.maxConcurrent, 0, 1000, t('最大并发下载数'))
-        const pPer = parseOptionalBoundedInt(portalDraft.rateLimitMbPerSec, 0, 10000, t('单连接限速'))
-        const pTotal = parseOptionalBoundedInt(portalDraft.totalRateLimitMbPerSec, 0, 10000, t('总带宽上限'))
-        let bad = false
-        if (!pMax.ok) { setFieldError(maxConnInput, portalErrMaxConn, pMax.error); bad = true }
-        if (!pPer.ok) { setFieldError(perConnInput, portalErrPerConn, pPer.error); bad = true }
-        if (!pTotal.ok) { setFieldError(totalInput, portalErrTotal, pTotal.error); bad = true }
-        if (bad || !pMax.ok || !pPer.ok || !pTotal.ok) return
-        void savePortal(
-          {
-            maxConcurrent: pMax.value,
-            rateLimitMbPerSec: pPer.value,
-            totalRateLimitMbPerSec: pTotal.value,
-          },
-          saveLimitsBtn,
-          t('已保存下载流控设置，实时生效'),
-        )
-      },
-    }) : null
-
-    const limitsSection = h('details', { class: 'details-box' },
-      h('summary', {}, tf('下载并发与限速（当前：并发 {c} · 单连接 {p} · 总带宽 {tot}）', {
-        c: portalState.maxConcurrent === 0 ? t('不限') : String(portalState.maxConcurrent),
-        p: portalState.rateLimitMbPerSec === 0 ? t('不限') : String(portalState.rateLimitMbPerSec) + ' MB/s',
-        tot: portalState.totalRateLimitMbPerSec === 0 ? t('不限') : String(portalState.totalRateLimitMbPerSec) + ' MB/s',
-      })),
-      h('p', { class: 'muted' }, t('流控策略实时生效，无需重启服务；同时作用于下载门户与应用内自动更新。设为 0 表示不限制，留空则跟随服务端环境变量默认值。')),
-      h('div', { class: 'field-row' },
-        field(t('最大并发下载数'), maxConnInput, tf('默认值：{n}（0 表示不限）', { n: portalState.defaults.maxConcurrent }), portalErrMaxConn),
-        field(t('单连接限速（MB/s）'), perConnInput, tf('默认值：{n}（0 表示不限）', { n: portalState.defaults.rateLimitMbPerSec }), portalErrPerConn),
-        field(t('总带宽上限（MB/s）'), totalInput, tf('默认值：{n}（0 表示不限）', { n: portalState.defaults.totalRateLimitMbPerSec }), portalErrTotal),
-      ),
-      saveLimitsBtn && h('div', { class: 'inline-add' }, saveLimitsBtn),
-    )
-
-    const portalNodes: Node[] = []
-    if (portalDraft.enabled) {
-      portalNodes.push(
-        h('dl', { class: 'props' },
-          h('dt', {}, t('门户访问地址')),
-          h('dd', {}, h('div', { class: 'title-line' }, h('code', { class: 'mono' }, portalState.url), copyButton(portalState.url)))),
-        settingRow({
-          title: t('在下载门户展示加入地址'),
-          description: t('关闭后门户仅提供安装包下载，不包含组织加入地址'),
-          controlText: portalDraft.showJoinAddress ? t('已展示') : t('已隐藏'),
-          control: switchControl({
-            checked: portalDraft.showJoinAddress,
-            disabled: !writable,
-            label: t('在下载门户展示加入地址'),
-            onchange: (next, event, setChecked) => {
-              void savePortal(
-                { showJoinAddress: next },
-                event.currentTarget as HTMLButtonElement,
-                next ? t('已在下载门户展示首次接入指引') : t('已隐藏下载门户内的加入地址'),
-                () => { portalDraft.showJoinAddress = next; setChecked(next) },
-              )
-            },
-          }),
-        }),
+  const maxConnInput = h('input', {
+    type: 'number',
+    min: 0,
+    max: 1000,
+    value: limitsDraft.maxConcurrent,
+    disabled: !writable,
+    placeholder: tf('默认 {n}', { n: portalState.defaults.maxConcurrent }),
+    oninput: (event: Event) => { limitsDraft.maxConcurrent = (event.target as HTMLInputElement).value; setFieldError(maxConnInput, portalErrMaxConn, '') },
+  })
+  const perConnInput = h('input', {
+    type: 'number',
+    min: 0,
+    max: 10000,
+    value: limitsDraft.rateLimitMbPerSec,
+    disabled: !writable,
+    placeholder: tf('默认 {n}（0 不限）', { n: portalState.defaults.rateLimitMbPerSec }),
+    oninput: (event: Event) => { limitsDraft.rateLimitMbPerSec = (event.target as HTMLInputElement).value; setFieldError(perConnInput, portalErrPerConn, '') },
+  })
+  const totalInput = h('input', {
+    type: 'number',
+    min: 0,
+    max: 10000,
+    value: limitsDraft.totalRateLimitMbPerSec,
+    disabled: !writable,
+    placeholder: tf('默认 {n}（0 不限）', { n: portalState.defaults.totalRateLimitMbPerSec }),
+    oninput: (event: Event) => { limitsDraft.totalRateLimitMbPerSec = (event.target as HTMLInputElement).value; setFieldError(totalInput, portalErrTotal, '') },
+  })
+  const saveLimitsBtn = writable ? button(t('保存流控设置'), {
+    kind: 'small',
+    onclick: () => {
+      setFieldError(maxConnInput, portalErrMaxConn, '')
+      setFieldError(perConnInput, portalErrPerConn, '')
+      setFieldError(totalInput, portalErrTotal, '')
+      const pMax = parseOptionalBoundedInt(limitsDraft.maxConcurrent, 0, 1000, t('最大并发下载数'))
+      const pPer = parseOptionalBoundedInt(limitsDraft.rateLimitMbPerSec, 0, 10000, t('单连接限速'))
+      const pTotal = parseOptionalBoundedInt(limitsDraft.totalRateLimitMbPerSec, 0, 10000, t('总带宽上限'))
+      let bad = false
+      if (!pMax.ok) { setFieldError(maxConnInput, portalErrMaxConn, pMax.error); bad = true }
+      if (!pPer.ok) { setFieldError(perConnInput, portalErrPerConn, pPer.error); bad = true }
+      if (!pTotal.ok) { setFieldError(totalInput, portalErrTotal, pTotal.error); bad = true }
+      if (bad || !pMax.ok || !pPer.ok || !pTotal.ok) return
+      void savePortalLimits(
+        {
+          maxConcurrent: pMax.value,
+          rateLimitMbPerSec: pPer.value,
+          totalRateLimitMbPerSec: pTotal.value,
+        },
+        saveLimitsBtn,
+        t('已保存下载流控设置，实时生效'),
       )
-      if (portalDraft.showJoinAddress && isIntranetHttpFeed) {
-        portalNodes.push(callout('warn', t('当前下载门户通过内网 HTTP 访问。如对页面篡改有安全要求，请关闭「展示加入地址」，并通过企业 IM 或邮件单独发送带校验码的加入地址。')))
-      }
-      if (!published) {
-        portalNodes.push(callout('info', t('当前尚未发布任何客户端版本，门户将显示空态提示。发布版本后门户会自动展示对应平台下载链接。')))
-      }
-    } else {
-      portalNodes.push(h('p', { class: 'muted' }, t('默认关闭。需要进行首次冷安装分发或处理手动覆盖升级时按需开启，用完可随时关闭，不影响已安装设备的应用内自动更新。')))
-    }
-    portalNodes.push(limitsSection)
-    portalHost.replaceChildren(...portalNodes)
-  }
-  drawPortal()
+    },
+  }) : null
+
+  const limitsSection = h('details', { class: 'details-box' },
+    limitsSummaryEl,
+    h('p', { class: 'muted' }, t('流控策略实时生效，无需重启服务；同时作用于下载门户与应用内自动更新。设为 0 表示不限制，留空则跟随服务端环境变量默认值。')),
+    h('div', { class: 'field-row' },
+      field(t('最大并发下载数'), maxConnInput, tf('默认值：{n}（0 表示不限）', { n: portalState.defaults.maxConcurrent }), portalErrMaxConn),
+      field(t('单连接限速（MB/s）'), perConnInput, tf('默认值：{n}（0 表示不限）', { n: portalState.defaults.rateLimitMbPerSec }), portalErrPerConn),
+      field(t('总带宽上限（MB/s）'), totalInput, tf('默认值：{n}（0 表示不限）', { n: portalState.defaults.totalRateLimitMbPerSec }), portalErrTotal),
+    ),
+    saveLimitsBtn && h('div', { class: 'inline-add' }, saveLimitsBtn),
+  )
 
   const markdownNotesField = ({ label, input, hint }: { label: string; input: HTMLTextAreaElement; hint?: string }) => {
     if (input.id === '') input.id = 'updates-md-' + String(notesFieldSerial += 1)
@@ -818,6 +762,39 @@ export async function render(ctx: UpdatesPageContext): Promise<void> {
     })
   }
 
+  const publishedAssetCount = published ? published.assets.filter(a => a.filePresent === true).length : 0
+  const publishedVerNorm = published ? published.version.replace(/^v/i, '') : ''
+  const alignedDesktopCount = published
+    ? (data.fleet.byVersion.find(row => row.version.replace(/^v/i, '') === publishedVerNorm)?.count ?? 0)
+    : 0
+  const summaryKpis = h('div', { class: 'kpis' },
+    h('div', { class: 'kpi' },
+      h('div', { class: 'kpi-label' }, t('当前发布客户端')),
+      h('div', { class: 'kpi-value mono' }, published ? 'v' + published.version : t('未发布')),
+      h('div', { class: 'kpi-sub' }, published
+        ? tf('{n} 个平台包 · 服务端 v{server}', { n: publishedAssetCount, server: data.serverVersion })
+        : tf('服务端 v{server}', { server: data.serverVersion }))),
+    h('div', { class: 'kpi' },
+      h('div', { class: 'kpi-label' }, t('桌面端版本对齐')),
+      h('div', { class: 'kpi-value num' }, data.fleet.total > 0 && published
+        ? tf('{aligned} / {total} 台', { aligned: full(alignedDesktopCount), total: full(data.fleet.total) })
+        : data.fleet.total > 0
+          ? tf('{n} 台在用', { n: full(data.fleet.total) })
+          : '—'),
+      h('div', { class: 'kpi-sub' }, data.fleet.total > 0 && published
+        ? tf('{pct} 已对齐当前发布版本', { pct: percent(alignedDesktopCount, data.fleet.total) })
+        : data.fleet.total > 0
+          ? t('尚未发布托管版本')
+          : t('暂无在用桌面设备'))),
+    h('div', { class: 'kpi' },
+      h('div', { class: 'kpi-label' }, t('更新源模式')),
+      h('div', { class: 'kpi-value' }, data.policy.mode === 'hosted' ? t('服务端托管') : t('官方更新源')),
+      h('div', { class: 'kpi-sub' }, data.policy.force ? t('已开启强制升级') : t('未开启强制升级'))),
+    h('a', { class: 'kpi', href: '#/distribution' },
+      h('div', { class: 'kpi-label' }, t('客户端下载门户')),
+      h('div', { class: 'kpi-value' }, portalState.enabled ? t('已开启') : t('已关闭')),
+      h('div', { class: 'kpi-sub' }, t('前往「员工接入」管理门户与通知'))))
+
   const releasePanels: HTMLElement[] = data.releases.length === 0
     ? [panel({
       title: t('服务端托管客户端版本'),
@@ -978,8 +955,8 @@ export async function render(ctx: UpdatesPageContext): Promise<void> {
     ]
 
   const fleetPanel: HTMLElement | null = data.fleet.total > 0 ? panel({
-    title: t('在用设备版本分布'),
-    description: tf('共 {n} 台企业模式在用设备', { n: full(data.fleet.total) }),
+    title: t('在用桌面端版本分布'),
+    description: tf('共 {n} 台企业模式桌面设备', { n: full(data.fleet.total) }),
     actions: [h('a', { class: 'btn small', href: '#/devices' }, t('查看设备列表'))],
     flush: true,
     body: table<FleetVersionBucket>([
@@ -1123,7 +1100,7 @@ export async function render(ctx: UpdatesPageContext): Promise<void> {
 
   const drawArtifactView = () => {
     artifactSwitchHost.replaceChildren(segmentedControl([
-      { id: 'installers', label: t('客户端安装包与升级') },
+      { id: 'installers', label: t('客户端版本与升级') },
       { id: 'runtime', label: t('Agent 运行时包') },
     ], artifactView, {
       ariaLabel: t('托管内容切换'),
@@ -1138,19 +1115,14 @@ export async function render(ctx: UpdatesPageContext): Promise<void> {
       artifactBodyHost.replaceChildren(runtimePanel)
     } else {
       artifactBodyHost.replaceChildren(
-        panel({
-          title: t('客户端升级策略'),
-          description: t('统一控制企业设备的更新源与强制升级策略，实现客户端版本跟随服务端同步迭代'),
-          body: policyHost,
-        }),
-        panel({
-          title: t('客户端下载门户'),
-          description: t('供员工免登录下载当前发布版本的安装包，用于首次冷安装或手动覆盖升级'),
-          actions: [portalActionHost],
-          body: portalHost,
-        }),
+        summaryKpis,
         ...releasePanels,
         ...(fleetPanel ? [fleetPanel] : []),
+        panel({
+          title: t('客户端升级策略与下载流控'),
+          description: t('统一控制企业设备的更新源、强制升级策略与安装包下载流控'),
+          body: [policyHost, h('div', { class: 'subsection' }, limitsSection)],
+        }),
       )
     }
   }
@@ -1163,8 +1135,8 @@ export async function render(ctx: UpdatesPageContext): Promise<void> {
   drawArtifactView()
   if (artifactView === 'runtime') void refreshRuntimePacks()
 
-  ctx.render([{ label: t('设备与分发') }], [
-    pageHead({ title: t('设备与分发') }),
+  ctx.render([{ label: t('终端与工作区') }], [
+    pageHead({ title: t('终端与工作区') }),
     deviceNavTabs('updates'),
     artifactSwitchHost,
     artifactBodyHost,

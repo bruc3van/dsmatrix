@@ -177,7 +177,7 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
 
   function formatWorkspace(
     row: WebWorkspaceRow,
-    user?: { name?: string; email?: string | null },
+    user?: { name?: string; email?: string | null; accountKind?: 'human' | 'service' },
   ): WebWorkspaceRecord {
     const kind: WebWorkspaceKind = row.workspace_kind === 'virtual_desktop' ? 'virtual_desktop' : 'web'
     const pendingKind: WebWorkspaceKind | null = row.pending_workspace_kind === 'virtual_desktop' || row.pending_workspace_kind === 'web'
@@ -191,6 +191,7 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
       userId: row.user_id,
       ...(user?.name !== undefined ? { userName: user.name } : {}),
       ...(user !== undefined ? { userEmail: user.email ?? null } : {}),
+      ...(user?.accountKind !== undefined ? { userAccountKind: user.accountKind } : {}),
       deviceId: row.device_id,
       workspaceKind: kind,
       pendingWorkspaceKind: pendingKind,
@@ -624,8 +625,8 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
       where += ` AND w.user_id = $${String(params.length)}`
     }
     params.push(limit, offset)
-    const rows = await db.all<WebWorkspaceRow & { user_name: string | null; user_email: string | null }>(
-      `SELECT w.*, u.name AS user_name, u.email AS user_email
+    const rows = await db.all<WebWorkspaceRow & { user_name: string | null; user_email: string | null; user_account_kind: string | null }>(
+      `SELECT w.*, u.name AS user_name, u.email AS user_email, u.account_kind AS user_account_kind
        FROM web_workspaces w
        LEFT JOIN users u ON u.tenant_id = w.tenant_id AND u.id = w.user_id
        ${where}
@@ -636,6 +637,7 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
     return rows.map((row) => formatWorkspace(row, {
       ...(row.user_name !== null ? { name: row.user_name } : {}),
       email: row.user_email,
+      ...(row.user_account_kind === 'service' || row.user_account_kind === 'human' ? { accountKind: row.user_account_kind } : {}),
     }))
   }
 

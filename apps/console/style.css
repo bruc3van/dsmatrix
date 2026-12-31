@@ -173,19 +173,20 @@ svg.icon { width: 16px; height: 16px; flex: none; stroke: currentColor; fill: no
 .tooltip.open, .tooltip[popover]:popover-open { display: block; }
 .tooltip[popover] { inset: auto; }
 .tooltip-wrap { display: inline-flex; }
-
 /* ---------- panels (Cloudflare-style crisp flat bounded modules) ---------- */
 .panel { background: var(--console-surface); border: 0.5px solid var(--dsw-alias-settings-card-stroke); border-radius: var(--dsw-radius-xl); margin-bottom: 20px; overflow: clip; }
 .panel:last-child { margin-bottom: 0; }
 .panel.panel-bare { background: transparent; border: 0; border-radius: 0; overflow: visible; }
 .panel.panel-bare > .panel-head { padding: 0 0 12px; border-bottom: 0; }
-.panel.panel-bare > .panel-body { padding: 0; }
 .panel-head { display: flex; align-items: center; gap: 12px; min-height: 58px; padding: 13px 20px; border-bottom: 0.5px solid var(--dsw-alias-border-l2); }
 .panel-head h2 { font-size: 16px; line-height: 24px; font-weight: 500; margin: 0; color: var(--dsw-alias-label-primary); }
 .panel-head p { margin: 2px 0 0; font-size: 13px; line-height: 20px; color: var(--console-ink-secondary); }
 .panel-head .actions { margin-left: auto; display: flex; gap: 8px; }
 .panel-body { padding: 18px 20px; }
-.panel-body.flush { padding: 0; }
+.panel.panel-bare > .panel-body, .panel-body.flush { padding: 0; }
+.subsection > .title-line:not(:last-child) { margin-bottom: 12px; }
+.panel-body > .title-line > code.mono, .subsection > .title-line > code.mono { overflow-wrap: anywhere; }
+.panel-body > .callout:last-child, .panel-body > .portal-inline-status:last-child { margin-bottom: 0; }
 .panel-foot { padding: 12px 20px; border-top: 0.5px solid var(--dsw-alias-border-l1); display: flex; align-items: center; gap: 8px; }
 .gateway-access:not([open]) > summary { border-bottom: 0; }
 .gateway-access > summary:focus-visible { outline-offset: -2px; }
@@ -203,7 +204,6 @@ svg.icon { width: 16px; height: 16px; flex: none; stroke: currentColor; fill: no
 .grid-2 > .panel, .grid-halves > .panel { margin-bottom: 0; display: flex; flex-direction: column; }
 .grid-2 > .panel > .panel-body, .grid-halves > .panel > .panel-body { flex: 1; display: flex; flex-direction: column; }
 .grid-2 > .panel > .panel-body > .empty, .grid-halves > .panel > .panel-body > .empty { margin-block: auto; }
-
 /* ---------- toolbar & tables ---------- */
 .toolbar { display: flex; align-items: center; gap: 8px; padding: 12px 20px; border-bottom: 0.5px solid var(--dsw-alias-border-l2); flex-wrap: wrap; }
 .toolbar-secondary { display: flex; align-items: center; gap: 8px; padding: 10px 20px; border-bottom: 0.5px solid var(--dsw-alias-border-l2); background: var(--console-canvas); flex-wrap: wrap; }

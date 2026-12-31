@@ -720,7 +720,7 @@ export function renderDocumentsTab(params: DocumentsTabParams): Child {
           title: q !== '' ? t('没有匹配的文档') : t('当前目录暂无文档'),
           text: q !== ''
             ? t('调整搜索关键词或切换目录后再试')
-            : (writable ? t('拖入文件或点击上方「上传文档」添加到此空间') : t('该目录暂无文档')),
+            : (writable ? t('拖入文件或点击上方「上传文档」添加到此知识库') : t('该目录暂无文档')),
         }),
       }) as Node)
       if (totalPages > 1) {
@@ -876,7 +876,7 @@ export function renderDocumentsTab(params: DocumentsTabParams): Child {
         (nextId) => {
           if (nextId && nextId !== space.id) location.hash = '#/knowledge/' + encodeURIComponent(nextId) + '/documents'
         },
-        t('切换知识空间'),
+        t('切换知识库'),
       )
       : null
     if (spaceSelect) spaceSelect.classList.add('small', 'kb-space-select')
