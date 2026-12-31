@@ -2,6 +2,20 @@
 
 本文件记录 **DSMatrix（DS矩阵）企业管理控制台与服务端**（`apps/console`、`apps/server`，发布 tag 前缀为 `console-v*`；`1.9.1` 及更早版本原名为 DSH Desktop Pro）的独立版本变更。桌面客户端的更新记录请查看 [客户端更新日志](../../CHANGELOG.md)（`v*`）。
 
+## [2.3.0-rc.13] - 2026-12-31
+
+### 错误修复
+
+#### 执行面与容器镜像
+
+- **修复云端工作区与虚拟桌面镜像内置插件模块解析与侧栏交互问题**：`dsmatrix-web` 与 `dsmatrix-virtual-desktop` 镜像同步更新内置 `@dsmatrix/workbench-plugin` 与 `@dsmatrix/plugin-knowledge` 构建产物，对齐 DSH Web 平台模块白名单（显式声明 `zod`、`@tanstack/react-virtual` 与 4 个 `@deepseek-ai/dsh-client-*` 平台模块并补齐 `@deepseek-ai/dsh-client-connection` 注入），修复工作台同 ID 侧栏重挂顺序、面板激活状态读取及右侧栏未挂载或已切会话时知识库 `@` 引用误触发打开与无效按需拉取的问题。
+- **修复执行面镜像 Host 会话排队任务取消竞态与 `custom` 权限预设恢复**：`dsmatrix-web`、`dsmatrix-virtual-desktop` 与 `dsmatrix-runner` 镜像同步更新内置 `@dsmatrix/enterprise-host-plugin`，取消排队任务时在未提交阶段避免打断交互轮次、已提交阶段优先按 `requestId` 精准移出队列项并按 `rpcId` 准确跟踪出队状态；任务结束后针对 `custom` 权限预设自动恢复原沙箱与审批参数；移除事件上报冗余顶层 `data` 字段并补充 `parentSession` 子会话浏览器截图产物归属定位。
+- **对齐执行面镜像内置安全护栏错误格式与公司技能工具声明**：`dsmatrix-web` 与 `dsmatrix-virtual-desktop` 镜像同步更新内置安全护栏与公司技能工具，前置与后置拦截统一返回标准 `SecurityPolicyError` 结构化错误对象，公司技能写操作工具声明调整为 `edit` 类型并移除上游不识别的 `minimum`/`maximum` 约束关键字。
+
+### 升级兼容性说明
+
+本版本为预发布候选版本（`console-v2.3.0-rc.13`），配套桌面客户端版本为 `v2.3.0-rc.13`。管理服务端接口与管理控制台界面本身无新增功能或破坏性变更，数据库迁移保持至 `Migration 46`，协议版本保持 `PROTOCOL_VERSION = 20` 不变，本次发布主要同步更新 `dsmatrix-web`、`dsmatrix-virtual-desktop` 与 `dsmatrix-runner` 执行面容器镜像中的内置插件与 Host 会话运行时修复，可从 `console-v2.3.0-rc.12` 直接拉取镜像滚动升级。
+
 ## [2.3.0-rc.12] - 2026-12-31
 
 ### 新功能
