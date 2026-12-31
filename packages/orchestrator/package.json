@@ -1,6 +1,6 @@
 {
   "name": "@dsmatrix/orchestrator",
-  "version": "2.3.0-rc.13",
+  "version": "2.3.0-rc.14",
   "private": true,
   "type": "module",
   "description": "Least-privilege container orchestrator proxy for DSMatrix hosted web workspaces",

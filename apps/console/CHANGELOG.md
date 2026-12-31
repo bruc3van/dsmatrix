@@ -2,6 +2,36 @@
 
 本文件记录 **DSMatrix（DS矩阵）企业管理控制台与服务端**（`apps/console`、`apps/server`，发布 tag 前缀为 `console-v*`；`1.9.1` 及更早版本原名为 DSH Desktop Pro）的独立版本变更。桌面客户端的更新记录请查看 [客户端更新日志](../../CHANGELOG.md)（`v*`）。
 
+## [2.3.0-rc.14] - 2026-12-31
+
+### 改进
+
+#### 控制台界面
+
+- **精简控制台导航并分离本机设备与云端工作区视图**：重构控制台导航配置并按角色门控告警跳转与详情页返回路径，恢复技能库标签链接；在设备接口（`/admin/api/devices`）、更新集群统计、概览、成员、场景包与工作区页面完整区分本机设备与 `web_managed` 云端工作区，新增云端工作区同步可见性、详情抽屉与服务账号归属路由。
+- **调整下载门户入口并统一「知识库」术语**：将下载门户开关移至员工引导配置，将下载限流合并至更新策略面板并保留未保存草稿；全面将「知识空间」术语统一为「知识库」。
+
+#### 执行面与容器镜像
+
+- **同步更新执行面容器内置工作台与 Runner 桥接**：`dsmatrix-web`、`dsmatrix-virtual-desktop` 与 `dsmatrix-runner` 镜像同步升级内置工作台与 Runner 桥接，对齐服务端语义化运行状态、游标分页与有界截图响应校验。
+
+### 性能改进
+
+#### 执行面与容器镜像
+
+- **大幅缩减执行面容器镜像上游运行期依赖体积**：在 `dsmatrix-web`、`dsmatrix-virtual-desktop` 与 `dsmatrix-runner` 构建期对上游运行树执行生产可达闭包裁剪，移除开发期依赖（`electron`、`@openai/codex`、`@anthropic-ai/claude-agent-sdk`、`vite`、`typescript` 等）以及测试、源码映射与类型声明文件，保留运行期必需工作区、`cua-driver-mcp`、内置插件与 Linux 原生二进制；升级不触发缓存重建或数据迁移。
+- 测试条件：Docker BuildKit 本地 `linux/amd64` 实测（`deploy/Dockerfile.web` 与 `deploy/Dockerfile.runner`，基线版本 `console-v2.3.0-rc.13`）。
+
+| 指标 | 优化前（`console-v2.3.0-rc.13`） | 优化后（`console-v2.3.0-rc.14`） | 变化 |
+|---|---:|---:|---:|
+| `dsmatrix-web` 上游单层压缩体积 | 895.8 MB | 214.3 MB | -76.1% |
+| `dsmatrix-web` 镜像层导出耗时 | 110.2 s | 25.9 s | -76.5% |
+| `dsmatrix-runner` 镜像层导出耗时 | 115.4 s | 24.9 s | -78.4% |
+
+### 升级兼容性说明
+
+本版本为预发布候选版本（`console-v2.3.0-rc.14`），配套桌面客户端版本为 `v2.3.0-rc.14`。数据库迁移保持至 `Migration 46`，协议版本保持 `PROTOCOL_VERSION = 20` 不变，无数据结构或持久化数据卷破坏性变更，可从 `console-v2.3.0-rc.13` 直接拉取镜像滚动升级；执行面容器镜像拉取体积大幅下降，升级不触发缓存重建或数据迁移。
+
 ## [2.3.0-rc.13] - 2026-12-31
 
 ### 错误修复
