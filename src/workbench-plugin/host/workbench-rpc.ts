@@ -418,15 +418,25 @@ export function createWorkbenchRemoteService(
       }
       return { ok: false, schedules: [], ownedServiceJobs: [], error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
     },
-    async listRuns(status?: string, signal?: AbortSignal): Promise<unknown> {
-      const q = status !== undefined && status !== '' ? `?status=${encodeURIComponent(status)}` : ''
-      const res = await callLocalControlBridge('GET', `/runs${q}`, undefined, signal)
+    async listRuns(status?: string, options?: unknown, signal?: AbortSignal): Promise<unknown> {
+      const raw = options !== null && typeof options === 'object' ? options as Record<string, unknown> : undefined
+      const params = new URLSearchParams()
+      if (status !== undefined && status !== '') params.set('status', status)
+      if (typeof raw?.['cursor'] === 'string' && raw['cursor'].trim() !== '') params.set('cursor', raw['cursor'].trim())
+      if (typeof raw?.['ownedCursor'] === 'string' && raw['ownedCursor'].trim() !== '') params.set('ownedCursor', raw['ownedCursor'].trim())
+      if (typeof raw?.['limit'] === 'number' && Number.isFinite(raw['limit'])) params.set('limit', String(Math.floor(raw['limit'])))
+      const qs = params.toString()
+      const res = await callLocalControlBridge('GET', qs !== '' ? `/runs?${qs}` : '/runs', undefined, signal)
       if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
         const rec = res.data as Record<string, unknown>
         return {
           ok: true,
           runs: Array.isArray(rec['runs']) ? rec['runs'] : [],
           ownedServiceRuns: Array.isArray(rec['ownedServiceRuns']) ? rec['ownedServiceRuns'] : [],
+          ...(typeof rec['hasMore'] === 'boolean' ? { hasMore: rec['hasMore'] } : {}),
+          ...(typeof rec['nextCursor'] === 'string' || rec['nextCursor'] === null ? { nextCursor: rec['nextCursor'] } : {}),
+          ...(typeof rec['ownedServiceHasMore'] === 'boolean' ? { ownedServiceHasMore: rec['ownedServiceHasMore'] } : {}),
+          ...(typeof rec['ownedServiceNextCursor'] === 'string' || rec['ownedServiceNextCursor'] === null ? { ownedServiceNextCursor: rec['ownedServiceNextCursor'] } : {}),
         }
       }
       return { ok: false, runs: [], ownedServiceRuns: [], error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
@@ -453,12 +463,23 @@ export function createWorkbenchRemoteService(
       if (res.status >= 200 && res.status < 300) return { ok: true, result: res.data }
       return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'failed') }
     },
-    async listApprovals(status?: string, signal?: AbortSignal): Promise<unknown> {
-      const q = status !== undefined && status !== '' ? `?status=${encodeURIComponent(status)}` : ''
-      const res = await callLocalControlBridge('GET', `/approvals${q}`, undefined, signal)
+    async listApprovals(status?: string, options?: unknown, signal?: AbortSignal): Promise<unknown> {
+      const raw = options !== null && typeof options === 'object' ? options as Record<string, unknown> : undefined
+      const params = new URLSearchParams()
+      if (status !== undefined && status !== '') params.set('status', status)
+      if (typeof raw?.['cursor'] === 'string' && raw['cursor'].trim() !== '') params.set('cursor', raw['cursor'].trim())
+      if (typeof raw?.['limit'] === 'number' && Number.isFinite(raw['limit'])) params.set('limit', String(Math.floor(raw['limit'])))
+      if (raw?.['sort'] === 'created_desc' || raw?.['sort'] === 'expires_asc') params.set('sort', raw['sort'])
+      const qs = params.toString()
+      const res = await callLocalControlBridge('GET', qs !== '' ? `/approvals?${qs}` : '/approvals', undefined, signal)
       if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
         const rec = res.data as Record<string, unknown>
-        return { ok: true, approvals: Array.isArray(rec['approvals']) ? rec['approvals'] : [] }
+        return {
+          ok: true,
+          approvals: Array.isArray(rec['approvals']) ? rec['approvals'] : [],
+          ...(typeof rec['hasMore'] === 'boolean' ? { hasMore: rec['hasMore'] } : {}),
+          ...(typeof rec['nextCursor'] === 'string' || rec['nextCursor'] === null ? { nextCursor: rec['nextCursor'] } : {}),
+        }
       }
       return { ok: false, approvals: [], error: String((res.data as { error?: unknown })?.error ?? 'unavailable') }
     },

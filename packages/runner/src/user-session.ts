@@ -8,6 +8,7 @@ import { createHash, createPrivateKey, generateKeyPairSync, hkdfSync, randomByte
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { hostname as osHostname } from 'node:os'
 import { dirname, join } from 'node:path'
+import { readVerifiedScreenshotDataUrl } from './screenshot-response.ts'
 import {
   API,
   canonicalJson,
@@ -749,9 +750,9 @@ export class UserSessionClient {
     return downloadDeviceRunInputAttachmentHttp({ serverUrl: this.state.serverUrl, deviceId: this.state.deviceId, privateKey: this.privateKey, runId, leaseToken, attachmentId, expectedSha256, getAccessToken: () => this.ensureAccessToken(), resetAccessTokenIfMatches: (used) => { if (this.accessToken === used) { this.accessToken = undefined; this.accessExpiresAt = 0 } }, fetchImpl: this.fetchImpl, signal })
   }
 
-  listRuns(status?: string): Promise<{ runs: unknown[]; ownedServiceRuns?: unknown[] }> {
-    const query = status !== undefined && status !== '' ? `?status=${encodeURIComponent(status)}` : ''
-    return this.requestJson<{ runs: unknown[]; ownedServiceRuns?: unknown[] }>('GET', API.runs + query)
+  listRuns(status?: string, options?: { cursor?: string; ownedCursor?: string; limit?: number }): Promise<{ runs: unknown[]; ownedServiceRuns?: unknown[]; hasMore?: boolean; nextCursor?: string | null; ownedServiceHasMore?: boolean; ownedServiceNextCursor?: string | null }> {
+    const p = new URLSearchParams(); if (status) p.set('status', status); if (options?.cursor) p.set('cursor', options.cursor); if (options?.ownedCursor) p.set('ownedCursor', options.ownedCursor); if (options?.limit !== undefined && Number.isFinite(options.limit)) p.set('limit', String(Math.floor(options.limit)))
+    return this.requestJson('GET', API.runs + (p.size > 0 ? `?${p.toString()}` : ''))
   }
 
   getRunDetail(
@@ -791,9 +792,9 @@ export class UserSessionClient {
     return this.requestJsonWithHeaders('POST', `${API.deviceRuns}/${encodeURIComponent(runId)}/complete`, body, { [RUNNER_LEASE_HEADER]: leaseToken })
   }
 
-  listApprovals(status?: string): Promise<{ approvals: ApprovalRequestRecord[] }> {
-    const query = status !== undefined && status !== '' ? `?status=${encodeURIComponent(status)}` : ''
-    return this.requestJson<{ approvals: ApprovalRequestRecord[] }>('GET', API.approvals + query)
+  listApprovals(status?: string, options?: { cursor?: string; limit?: number; sort?: 'created_desc' | 'expires_asc' }): Promise<{ approvals: ApprovalRequestRecord[]; hasMore?: boolean; nextCursor?: string | null }> {
+    const p = new URLSearchParams(); if (status) p.set('status', status); if (options?.cursor) p.set('cursor', options.cursor); if (options?.limit !== undefined && Number.isFinite(options.limit)) p.set('limit', String(Math.floor(options.limit))); if (options?.sort) p.set('sort', options.sort)
+    return this.requestJson('GET', API.approvals + (p.size > 0 ? `?${p.toString()}` : ''))
   }
 
   createApproval(input: CreateApprovalRequestInput): Promise<ApprovalRequestRecord> {
@@ -874,11 +875,7 @@ export class UserSessionClient {
       token = await this.ensureAccessToken()
       res = await executeOnce(token)
     }
-    if (res.status === 404) return null
-    if (!res.ok) throw new Error(`Screenshot fetch failed (${String(res.status)})`)
-    const buf = Buffer.from(await res.arrayBuffer())
-    const mime = res.headers.get('content-type') || 'image/png'
-    return `data:${mime};base64,${buf.toString('base64')}`
+    return readVerifiedScreenshotDataUrl(res)
   }
 
   requestArtifactDownloadTicket(artifactId: string): Promise<{ ticket: string; url: string; expiresAt: string }> {

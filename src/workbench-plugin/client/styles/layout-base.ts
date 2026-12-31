@@ -294,7 +294,7 @@ export const LAYOUT_BASE_CSS = `
   outline-offset: 2px;
 }
 .dsh_wb_content {
-  margin-top: 32px;
+  margin-top: 20px;
   padding-bottom: 32px;
   display: flex;
   flex-direction: column;

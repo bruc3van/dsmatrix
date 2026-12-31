@@ -303,8 +303,11 @@ export class ServerSession {
     return session_api_im_approvals_unbindPersonalImAccount(this.tx, accountId)
   }
 
-  async listApprovals(status?: string): Promise<{ approvals: ApprovalRequestRecord[] }> {
-    return session_api_im_approvals_listApprovals(this.tx, status)
+  async listApprovals(
+    status?: string,
+    options?: { cursor?: string; limit?: number; sort?: 'created_desc' | 'expires_asc' },
+  ): Promise<{ approvals: ApprovalRequestRecord[]; hasMore?: boolean; nextCursor?: string | null }> {
+    return session_api_im_approvals_listApprovals(this.tx, status, options)
   }
 
   async createApproval(input: CreateApprovalRequestInput): Promise<ApprovalRequestRecord> {

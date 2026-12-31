@@ -1,6 +1,8 @@
 import { useCallback, useState } from 'react'
+import { partitionAccountDevices } from '../shared/workbench-helpers.ts'
 import type { ConnectionStatus, DesktopBridge, EnterpriseAccountOverview, TranslateFn } from '../types.ts'
 import { ConfirmModal } from './ConfirmModal.tsx'
+import { LocalExecutionModeSection } from './LocalExecutionModeSection.tsx'
 
 export interface PersonalOrgSectionProps {
   status: ConnectionStatus
@@ -247,6 +249,8 @@ export interface EnterpriseAccountOrgSectionProps {
   chinese: boolean
   t: TranslateFn
   actionBusy: boolean
+  bridge?: DesktopBridge
+  onRefreshStatus?: () => Promise<void>
   onAction: (action: 'use-personal' | 'sign-out' | 'sign-out-confirmed') => Promise<void>
   onRevokeDevice?: (id: string) => Promise<{ ok: boolean; error?: string }>
   onChangePassword?: (payload: { currentPassword: string; newPassword: string }) => Promise<{ ok: boolean; error?: string }>
@@ -274,6 +278,8 @@ export function EnterpriseAccountOrgSection({
   chinese,
   t,
   actionBusy,
+  bridge,
+  onRefreshStatus,
   onAction,
   onRevokeDevice,
   onChangePassword,
@@ -302,7 +308,10 @@ export function EnterpriseAccountOrgSection({
 
   const isWebManaged = ent.webManaged === true || status.runtimeEnvironment === 'web_managed'
   const isWebRuntime = isWebManaged || status.runtimeEnvironment === 'web_cli'
-  const canChangePassword = ent.mode === 'server' && account !== null && account.user?.hasPassword === true && onChangePassword !== undefined
+  const isDesktop = !isWebRuntime
+  const hasAccount = account !== null && account !== undefined
+  const canChangePassword = ent.mode === 'server' && hasAccount && account.user?.hasPassword === true && onChangePassword !== undefined
+  const partitionedDevices = hasAccount && Array.isArray(account.devices) ? partitionAccountDevices(account.devices) : null
 
   const handleRevoke = async (id: string): Promise<void> => {
     if (onRevokeDevice === undefined || revokingId !== null) return
@@ -366,7 +375,7 @@ export function EnterpriseAccountOrgSection({
                 <>
                   <dt>{t('wb.overview.profiles')}</dt>
                   <dd>
-                    {account !== null && account.profiles.length > 0 ? (
+                    {hasAccount && Array.isArray(account.profiles) && account.profiles.length > 0 ? (
                       <div className="dsh_wb_chips">
                         {account.profiles.map(p => (
                           <span key={p.id} className="dsh_wb_chip">{p.name}</span>
@@ -410,13 +419,22 @@ export function EnterpriseAccountOrgSection({
         </div>
       </div>
 
-      {ent.mode === 'server' && account === null && !accountLoading && accountError !== null && (
-        <div className="dsh_wb_notice is-err" role="status">
+      {ent.mode === 'server' && isDesktop && ent.user !== undefined && bridge !== undefined && onRefreshStatus !== undefined && (
+        <LocalExecutionModeSection
+          status={status}
+          t={t}
+          bridge={bridge}
+          onRefreshStatus={onRefreshStatus}
+        />
+      )}
+
+      {ent.mode === 'server' && !hasAccount && !accountLoading && accountError !== null && (
+        <div className="dsh_wb_notice is-err" role="alert">
           {t('wb.overview.accountLoadFailed', { error: accountError })}
         </div>
       )}
 
-      {ent.mode === 'server' && account !== null && (
+      {ent.mode === 'server' && hasAccount && partitionedDevices !== null && (
         <>
           <div className="dsh_wb_group">
             <div className="dsh_wb_groupTitleRow">
@@ -424,50 +442,93 @@ export function EnterpriseAccountOrgSection({
               <span className="dsh_wb_badge">
                 {account.deviceLimit.max > 0
                   ? t('wb.overview.devicesLimit', {
-                      count: account.devices.filter(d => d.deviceKind === undefined || d.deviceKind === 'desktop').length,
+                      count: partitionedDevices.quotaDeviceCount,
                       max: account.deviceLimit.max,
                     })
-                  : t('wb.overview.devicesUnlimited', { count: account.devices.length })}
+                  : t('wb.overview.devicesUnlimited', { count: partitionedDevices.localDevices.length })}
               </span>
             </div>
             <div className="dsh_wb_groupCard">
               <div className="dsh_wb_cardSection">
+                {account.deviceLimit.max > 0 && (
+                  <div className="dsh_wb_groupHint dsh_wb_noticeBottom">{t('wb.overview.devicesQuotaNote')}</div>
+                )}
                 {deviceNote !== null && (
                   <div className={`dsh_wb_notice is-compact dsh_wb_noticeBottom ${deviceNote.isError ? 'is-err' : 'is-ok'}`}>
                     {deviceNote.text}
                   </div>
                 )}
-                <div className="dsh_wb_subList dsh_wb_fullWidth">
-                  {account.devices.map((dev) => (
-                    <div key={dev.id} className="dsh_wb_subRow">
-                      <div className="dsh_wb_subRowMain">
-                        <div className="dsh_wb_subRowTitle">
-                          <span>{dev.hostname || dev.id}</span>
-                          {dev.current && <span className="dsh_wb_badge is-ok">{t('wb.overview.deviceCurrent')}</span>}
+                {partitionedDevices.localDevices.length === 0 ? (
+                  <div className="dsh_wb_groupHint">{t('wb.overview.devicesEmpty')}</div>
+                ) : (
+                  <div className="dsh_wb_subList dsh_wb_fullWidth">
+                    {partitionedDevices.localDevices.map((dev) => {
+                      const kind = dev.deviceKind ?? 'desktop'
+                      return (
+                        <div key={dev.id} className="dsh_wb_subRow">
+                          <div className="dsh_wb_subRowMain">
+                            <div className="dsh_wb_subRowTitle">
+                              <span>{dev.hostname || dev.id}</span>
+                              <span className="dsh_wb_badge">{t(`wb.overview.deviceKind.${kind}`)}</span>
+                              {dev.current && <span className="dsh_wb_badge is-ok">{t('wb.overview.deviceCurrent')}</span>}
+                            </div>
+                            <div className="dsh_wb_groupHint">
+                              {formatPlatform(dev.platform, dev.arch)}
+                              {dev.clientVersion !== '' ? ` · v${dev.clientVersion}` : ''}
+                              {' · '}
+                              {t('wb.overview.deviceLastSeen', { time: formatTime(dev.lastSeenAt, chinese) })}
+                            </div>
+                          </div>
+                          {!dev.current && onRevokeDevice !== undefined && (
+                            <button
+                              type="button"
+                              className="dsh_wb_btn is-danger"
+                              disabled={revokingId !== null}
+                              onClick={() => { void handleRevoke(dev.id) }}
+                            >
+                              {revokingId === dev.id ? t('wb.overview.deviceRevoking') : t('wb.overview.deviceRevoke')}
+                            </button>
+                          )}
                         </div>
-                        <div className="dsh_wb_groupHint">
-                          {formatPlatform(dev.platform, dev.arch)}
-                          {dev.clientVersion !== '' ? ` · v${dev.clientVersion}` : ''}
-                          {' · '}
-                          {t('wb.overview.deviceLastSeen', { time: formatTime(dev.lastSeenAt, chinese) })}
-                        </div>
-                      </div>
-                      {!dev.current && dev.deviceKind !== 'web_managed' && onRevokeDevice !== undefined && (
-                        <button
-                          type="button"
-                          className="dsh_wb_btn is-danger"
-                          disabled={revokingId !== null}
-                          onClick={() => { void handleRevoke(dev.id) }}
-                        >
-                          {revokingId === dev.id ? t('wb.overview.deviceRevoking') : t('wb.overview.deviceRevoke')}
-                        </button>
-                      )}
-                    </div>
-                  ))}
-                </div>
+                      )
+                    })}
+                  </div>
+                )}
               </div>
             </div>
           </div>
+
+          {partitionedDevices.cloudWorkspaces.length > 0 && (
+            <div className="dsh_wb_group">
+              <div className="dsh_wb_groupTitleRow">
+                <h2 className="dsh_wb_groupTitle">{t('wb.overview.cloudWorkspacesCard')}</h2>
+                <span className="dsh_wb_badge">{partitionedDevices.cloudWorkspaces.length}</span>
+              </div>
+              <div className="dsh_wb_groupCard">
+                <div className="dsh_wb_cardSection">
+                  <div className="dsh_wb_subList dsh_wb_fullWidth">
+                    {partitionedDevices.cloudWorkspaces.map((ws) => (
+                      <div key={ws.id} className="dsh_wb_subRow">
+                        <div className="dsh_wb_subRowMain">
+                          <div className="dsh_wb_subRowTitle">
+                            <span>{ws.hostname || ws.id}</span>
+                            <span className="dsh_wb_badge">{t('wb.overview.deviceKind.web_managed')}</span>
+                            {ws.current && <span className="dsh_wb_badge is-ok">{t('wb.overview.deviceCurrent')}</span>}
+                          </div>
+                          <div className="dsh_wb_groupHint">
+                            {formatPlatform(ws.platform, ws.arch)}
+                            {ws.clientVersion !== '' ? ` · v${ws.clientVersion}` : ''}
+                            {' · '}
+                            {t('wb.overview.deviceLastSeen', { time: formatTime(ws.lastSeenAt, chinese) })}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
 
           <div className="dsh_wb_group">
             <h2 className="dsh_wb_groupTitle">{t('wb.password.cardTitle')}</h2>

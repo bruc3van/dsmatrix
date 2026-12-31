@@ -1,7 +1,8 @@
 import {
   formatEventSeverity,
   formatRunEventType,
-  } from '../shared/exec-format.ts'
+} from '../shared/exec-format.ts'
+import { formatApprovalCountdown } from '../shared/workbench-helpers.ts'
 import {
   formatClockTime,
   formatDurationCompact,
@@ -33,6 +34,12 @@ export interface ExecutionApprovalsSectionCtx {
   readonly answersByApproval: Record<string, Record<string, QuestionDraft>>
   readonly approvals: ApprovalItem[]
   readonly approvalsError: string | null
+  readonly approvalsHasMore: boolean
+  readonly approvalsNextCursor: string | null
+  readonly loadingMoreApprovals: boolean
+  readonly handleLoadMoreApprovals: () => Promise<void>
+  readonly chinese: boolean
+  readonly nowMs: number
   readonly bridge: DesktopBridge
   readonly busy: boolean
   readonly cardErrors: Record<string, string>
@@ -66,6 +73,12 @@ export function renderExecutionApprovalsSection(viewCtx: ExecutionApprovalsSecti
     answersByApproval,
     approvals,
     approvalsError,
+    approvalsHasMore,
+    approvalsNextCursor,
+    loadingMoreApprovals,
+    handleLoadMoreApprovals,
+    chinese,
+    nowMs,
     bridge,
     busy,
     cardErrors,
@@ -92,48 +105,60 @@ export function renderExecutionApprovalsSection(viewCtx: ExecutionApprovalsSecti
     t,
     toggleQuestionOption,
   } = viewCtx
-  const approvalsSection = (
+  const approvalsSection = approvals.length === 0 && approvalsError === null ? null : (
     <section className="dsh_wb_card">
-      <h2 className="dsh_wb_subhead">{t('wb.exec.approvalsTitle')}</h2>
+      <div className="dsh_wb_flatRow">
+        <h2 className="dsh_wb_subhead">{t('wb.exec.approvalsTitle')}</h2>
+        {approvals.length > 0 && (
+          <span className="dsh_wb_tag is-warn">
+            {t('wb.exec.approvalCountBadge', { count: approvals.length })}
+          </span>
+        )}
+      </div>
       {!loading && approvalsError !== null && approvals.length > 0 && renderErrorBar(approvalsError)}
       {loading ? (
         renderSkeletonRows(1)
       ) : approvalsError !== null && approvals.length === 0 ? (
         renderErrorBar(approvalsError)
-      ) : approvals.length === 0 ? (
-        <p className="dsh_wb_caption">{t('wb.exec.approvalsEmpty')}</p>
       ) : (
-        <div className="dsh_wb_execApprovalList">
-          {approvals.map((item) => {
-            const targetNode = item.deviceId !== null ? nodeById.get(item.deviceId) : undefined
-            const isCloudVncTakeover = item.kind === 'desktop_takeover'
-              && item.deviceId !== null
-              && item.canOpenVnc !== false
-              && (item.vncAvailable === true || targetNode?.vncAvailable === true)
-            const shotUrl = screenshots[item.id]
-            const questions = item.kind === 'user_question' ? parseApprovalQuestions(item.payload) : []
-            const isApprovalQuestion = questions.length > 0 && questions.every((q) => q.isApprovalIntent)
-            const showQuestionCustomInputs = item.kind === 'user_question'
-              && !isApprovalQuestion
-              && questions.some((q) => !q.isApprovalIntent)
-            const canDecideItem = item.canDecide !== false
-            const payloadEntries = Object.entries(item.payload)
-            const cardError = cardErrors[item.id]
-            return (
-              <div key={item.id} className="dsh_wb_execApprovalCard">
-                <div className="dsh_wb_flatRow">
-                  <span className={`dsh_wb_tag ${item.kind === 'desktop_takeover' ? 'is-warn' : ''}`}>
-                    {t(`wb.exec.kind.${item.kind}`)}
-                  </span>
-                  {item.subjectAccountKind === 'service' && (
-                    <span className="dsh_wb_tag">
-                      {t('wb.exec.serviceAccountBadge', { name: item.userName ?? item.userId })}
+        <>
+          <div className="dsh_wb_execApprovalList">
+            {approvals.map((item) => {
+              const targetNode = item.deviceId !== null ? nodeById.get(item.deviceId) : undefined
+              const isCloudVncTakeover = item.kind === 'desktop_takeover'
+                && item.deviceId !== null
+                && item.canOpenVnc !== false
+                && (item.vncAvailable === true || targetNode?.vncAvailable === true)
+              const shotUrl = screenshots[item.id]
+              const questions = item.kind === 'user_question' ? parseApprovalQuestions(item.payload) : []
+              const isApprovalQuestion = questions.length > 0 && questions.every((q) => q.isApprovalIntent)
+              const showQuestionCustomInputs = item.kind === 'user_question'
+                && !isApprovalQuestion
+                && questions.some((q) => !q.isApprovalIntent)
+              const canDecideItem = item.canDecide !== false
+              const payloadEntries = Object.entries(item.payload)
+              const cardError = cardErrors[item.id]
+              const countdown = formatApprovalCountdown(item.expiresAt, nowMs, chinese)
+              return (
+                <div key={item.id} className="dsh_wb_execApprovalCard">
+                  <div className="dsh_wb_flatRow">
+                    <span className={`dsh_wb_tag ${item.kind === 'desktop_takeover' ? 'is-warn' : ''}`}>
+                      {t(`wb.exec.kind.${item.kind}`)}
                     </span>
-                  )}
-                  {item.toolName !== null && (
-                    <span className="dsh_wb_caption dsh_wb_captionFlat dsh_wb_mono">{item.toolName}</span>
-                  )}
-                </div>
+                    {item.subjectAccountKind === 'service' && (
+                      <span className="dsh_wb_tag">
+                        {t('wb.exec.serviceAccountBadge', { name: item.userName ?? item.userId })}
+                      </span>
+                    )}
+                    {item.toolName !== null && (
+                      <span className="dsh_wb_caption dsh_wb_captionFlat dsh_wb_mono">{item.toolName}</span>
+                    )}
+                    {countdown !== null && (
+                      <span className={`dsh_wb_countdownTag ${countdown.urgent ? 'is-urgent' : ''}`}>
+                        {countdown.expired ? countdown.text : `${t('wb.exec.approvalCountdownPrefix')}${countdown.text}`}
+                      </span>
+                    )}
+                  </div>
                 <p className="dsh_wb_execApprovalReason">{item.reason}</p>
                 {questions.length > 0 ? (
                   <div className="dsh_wb_execQuestions">
@@ -320,7 +345,20 @@ export function renderExecutionApprovalsSection(viewCtx: ExecutionApprovalsSecti
               </div>
             )
           })}
-        </div>
+          </div>
+          {approvalsHasMore && approvalsNextCursor !== null && (
+            <div className="dsh_wb_loadMoreRow">
+              <button
+                type="button"
+                className="dsh_wb_btn"
+                disabled={busy || loadingMoreApprovals}
+                onClick={() => { void handleLoadMoreApprovals() }}
+              >
+                {loadingMoreApprovals ? t('wb.exec.runsLoadingMore') : t('wb.exec.approvalsLoadMore')}
+              </button>
+            </div>
+          )}
+        </>
       )}
     </section>
   )

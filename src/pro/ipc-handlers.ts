@@ -216,7 +216,7 @@ export interface ProIpcHandlerDeps {
 const DEFAULT_EMERGENCY_STOP_SHORTCUT = 'CommandOrControl+Alt+Shift+Escape'
 const VALID_RUN_STATUSES = new Set([
   'queued', 'leased', 'running', 'awaiting_approval', 'awaiting_takeover',
-  'succeeded', 'failed', 'cancelled', 'timed_out', 'handed_off',
+  'succeeded', 'failed', 'cancelled', 'timed_out', 'handed_off', 'active', 'completed', 'abnormal',
 ])
 const VALID_APPROVAL_STATUSES = new Set([
   'pending', 'approved', 'denied', 'answered', 'expired', 'cancelled',
@@ -995,7 +995,7 @@ export function registerProIpcHandlers(deps: ProIpcHandlerDeps): void {
       return { ok: false, error: typeof code === 'string' && code.trim() !== '' ? code.trim() : error instanceof Error ? error.message : String(error) }
     }
   })
-  ipcMain.handle(PRO_IPC.enterpriseRuns, async (event, status?: unknown) => {
+  ipcMain.handle(PRO_IPC.enterpriseRuns, async (event, status?: unknown, options?: unknown) => {
     deps.assertProductSender(event)
     let validStatus: string | undefined
     if (typeof status === 'string' && status.trim() !== '') {
@@ -1003,12 +1003,12 @@ export function registerProIpcHandlers(deps: ProIpcHandlerDeps): void {
       if (!VALID_RUN_STATUSES.has(normalized)) return { ok: false, error: 'invalid_run_status' }
       validStatus = normalized
     }
+    const raw = options !== null && typeof options === 'object' ? options as Record<string, unknown> : undefined
+    const opts = raw !== undefined ? { ...(typeof raw['cursor'] === 'string' && raw['cursor'].trim() !== '' ? { cursor: raw['cursor'].trim() } : {}), ...(typeof raw['ownedCursor'] === 'string' && raw['ownedCursor'].trim() !== '' ? { ownedCursor: raw['ownedCursor'].trim() } : {}), ...(typeof raw['limit'] === 'number' && Number.isFinite(raw['limit']) && raw['limit'] >= 1 && raw['limit'] <= 200 ? { limit: Math.floor(raw['limit']) } : {}) } : undefined
     try {
-      const res = await deps.enterprise.listRuns(validStatus)
-      return { ok: true, runs: res.runs, ownedServiceRuns: res.ownedServiceRuns }
-    } catch (error) {
-      return { ok: false, error: error instanceof Error ? error.message : String(error) }
-    }
+      const res = await deps.enterprise.listRuns(validStatus, opts)
+      return { ok: true, ...res }
+    } catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) } }
   })
   ipcMain.handle(PRO_IPC.enterpriseRunDetail, async (event, runId: unknown, options: unknown) => {
     deps.assertProductSender(event)
@@ -1087,7 +1087,7 @@ export function registerProIpcHandlers(deps: ProIpcHandlerDeps): void {
       return { ok: false, error: error instanceof Error ? error.message : String(error) }
     }
   })
-  ipcMain.handle(PRO_IPC.enterpriseApprovals, async (event, status?: unknown) => {
+  ipcMain.handle(PRO_IPC.enterpriseApprovals, async (event, status?: unknown, options?: unknown) => {
     deps.assertProductSender(event)
     let validStatus: string | undefined
     if (typeof status === 'string' && status.trim() !== '') {
@@ -1095,12 +1095,12 @@ export function registerProIpcHandlers(deps: ProIpcHandlerDeps): void {
       if (!VALID_APPROVAL_STATUSES.has(normalized)) return { ok: false, error: 'invalid_approval_status' }
       validStatus = normalized
     }
+    const raw = options !== null && typeof options === 'object' ? options as Record<string, unknown> : undefined
+    const sort: 'created_desc' | 'expires_asc' | undefined = raw?.['sort'] === 'expires_asc' ? 'expires_asc' : raw?.['sort'] === 'created_desc' ? 'created_desc' : undefined
+    const opts = raw !== undefined ? { ...(typeof raw['cursor'] === 'string' && raw['cursor'].trim() !== '' ? { cursor: raw['cursor'].trim() } : {}), ...(typeof raw['limit'] === 'number' && Number.isFinite(raw['limit']) && raw['limit'] >= 1 && raw['limit'] <= 200 ? { limit: Math.floor(raw['limit']) } : {}), ...(sort !== undefined ? { sort } : {}) } : undefined
     try {
-      const res = await deps.enterprise.listApprovals(validStatus)
-      return { ok: true, approvals: res.approvals }
-    } catch (error) {
-      return { ok: false, error: error instanceof Error ? error.message : String(error) }
-    }
+      return { ok: true, ...(await deps.enterprise.listApprovals(validStatus, opts)) }
+    } catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) } }
   })
   ipcMain.handle(PRO_IPC.enterpriseDecideApproval, async (event, id: unknown, payload: unknown) => {
     deps.assertProductSender(event)
@@ -1174,7 +1174,7 @@ export function registerProIpcHandlers(deps: ProIpcHandlerDeps): void {
       const serverOrigin = new URL(deps.enterprise.source.enrollment.server).origin
       const ticket = await deps.enterprise.requestVncTicket(approvalId.trim())
       const resolved = new URL(ticket.url, serverOrigin)
-      if ((resolved.protocol !== 'https:' && resolved.protocol !== 'http:') || resolved.origin !== serverOrigin) {
+      if ((resolved.protocol !== 'https:' && resolved.protocol !== 'http:') || resolved.origin !== serverOrigin || !resolved.pathname.startsWith('/v1/computer-nodes/')) {
         return { ok: false, error: 'invalid_vnc_url' }
       }
       await shell.openExternal(resolved.toString())

@@ -290,7 +290,7 @@ export function PersonalImSection({ bridge, t }: PersonalImSectionProps) {
   const qrSvgSize = qrRendered.size
 
   const weixinAccounts = (data?.personalAccounts ?? []).filter((a) => a.provider === 'weixin')
-  const anyEnabled = data !== null && (data.personalDmEnabled || data.personalWeixinEnabled)
+  const anyEnabled = data !== null && (data.personalDmEnabled || data.personalWeixinEnabled || weixinAccounts.length > 0)
 
   return (
     <section className="dsh_wb_card">
@@ -389,18 +389,20 @@ export function PersonalImSection({ bridge, t }: PersonalImSectionProps) {
             </div>
           )}
 
-          {data.personalWeixinEnabled && (
+          {(data.personalWeixinEnabled || weixinAccounts.length > 0) && (
             <div className="dsh_wb_imGroup">
               <div className="dsh_wb_flatRow">
                 <h3 className="dsh_wb_subhead">{t('wb.im.weixinTitle')}</h3>
-                <button
-                  type="button"
-                  className="dsh_wb_btn"
-                  disabled={busy}
-                  onClick={() => { void handleStartWeixinQr() }}
-                >
-                  {weixinAccounts.length > 0 ? t('wb.im.weixinRebind') : t('wb.im.weixinStart')}
-                </button>
+                {data.personalWeixinEnabled && (
+                  <button
+                    type="button"
+                    className="dsh_wb_btn"
+                    disabled={busy}
+                    onClick={() => { void handleStartWeixinQr() }}
+                  >
+                    {weixinAccounts.length > 0 ? t('wb.im.weixinRebind') : t('wb.im.weixinStart')}
+                  </button>
+                )}
               </div>
               {weixinAccounts.length === 0 ? (
                 <p className="dsh_wb_caption dsh_wb_captionFlat">{t('wb.im.weixinEmpty')}</p>

@@ -85,11 +85,11 @@ export interface UserControlBridgeBackend {
     totalCount?: number
     sourceDevices?: unknown[]
   }>
-  listRuns?: (status?: string) => Promise<{ runs: unknown[]; ownedServiceRuns?: unknown[] }>
+  listRuns?: (status?: string, options?: { cursor?: string; ownedCursor?: string; limit?: number }) => Promise<{ runs: unknown[]; ownedServiceRuns?: unknown[]; hasMore?: boolean; nextCursor?: string | null; ownedServiceHasMore?: boolean; ownedServiceNextCursor?: string | null }>
   getRunDetail?: (runId: string, options?: { eventOrder?: 'asc' | 'desc'; eventCursor?: string; eventLimit?: number; channel?: string }) => Promise<unknown>
   createRun?: (payload: CreateMemberRunRequest) => Promise<unknown>
   cancelRun?: (runId: string, reason?: string) => Promise<unknown>
-  listApprovals?: (status?: string) => Promise<{ approvals: ApprovalRequestRecord[] }>
+  listApprovals?: (status?: string, options?: { cursor?: string; limit?: number; sort?: 'created_desc' | 'expires_asc' }) => Promise<{ approvals: ApprovalRequestRecord[]; hasMore?: boolean; nextCursor?: string | null }>
   createApproval?: (input: CreateApprovalRequestInput) => Promise<ApprovalRequestRecord>
   getApproval?: (id: string, waitMs?: number, signal?: AbortSignal) => Promise<ApprovalRequestRecord>
   decideApproval?: (id: string, input: DecideApprovalRequestInput) => Promise<ApprovalRequestRecord>
@@ -656,11 +656,7 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
         return
       }
       if (method === 'GET' && path === '/computer-nodes') {
-        if (options.backend.listComputerNodes === undefined) {
-          sendJson(res, 200, { nodes: [] })
-          return
-        }
-        sendJson(res, 200, await options.backend.listComputerNodes())
+        sendJson(res, 200, options.backend.listComputerNodes === undefined ? { nodes: [] } : await options.backend.listComputerNodes())
         return
       }
       if (method === 'GET' && path === '/schedules') {
@@ -682,11 +678,11 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
         return
       }
       if (method === 'GET' && path === '/runs') {
-        if (options.backend.listRuns === undefined) {
-          sendJson(res, 200, { runs: [], ownedServiceRuns: [] })
-          return
-        }
-        sendJson(res, 200, await options.backend.listRuns(url.searchParams.get('status') ?? undefined))
+        if (options.backend.listRuns === undefined) { sendJson(res, 200, { runs: [], ownedServiceRuns: [] }); return }
+        const cursor = url.searchParams.get('cursor')?.trim() || undefined; const ownedCursor = url.searchParams.get('ownedCursor')?.trim() || undefined
+        const rawLim = Number(url.searchParams.get('limit')?.trim() ?? ''); const limit = Number.isFinite(rawLim) && rawLim > 0 ? Math.floor(rawLim) : undefined
+        const opts = (cursor !== undefined || ownedCursor !== undefined || limit !== undefined) ? { ...(cursor !== undefined ? { cursor } : {}), ...(ownedCursor !== undefined ? { ownedCursor } : {}), ...(limit !== undefined ? { limit } : {}) } : undefined
+        sendJson(res, 200, await options.backend.listRuns(url.searchParams.get('status') ?? undefined, opts))
         return
       }
       if (method === 'POST' && path === '/runs') {
@@ -742,11 +738,12 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
         return
       }
       if (method === 'GET' && path === '/approvals') {
-        if (options.backend.listApprovals === undefined) {
-          sendJson(res, 200, { approvals: [] })
-          return
-        }
-        sendJson(res, 200, await options.backend.listApprovals(url.searchParams.get('status') ?? undefined))
+        if (options.backend.listApprovals === undefined) { sendJson(res, 200, { approvals: [] }); return }
+        const cursor = url.searchParams.get('cursor')?.trim() || undefined; const rawSort = url.searchParams.get('sort')
+        const sort: 'created_desc' | 'expires_asc' | undefined = rawSort === 'expires_asc' ? 'expires_asc' : rawSort === 'created_desc' ? 'created_desc' : undefined
+        const rawLim = Number(url.searchParams.get('limit')?.trim() ?? ''); const limit = Number.isFinite(rawLim) && rawLim > 0 ? Math.floor(rawLim) : undefined
+        const opts = (cursor !== undefined || limit !== undefined || sort !== undefined) ? { ...(cursor !== undefined ? { cursor } : {}), ...(limit !== undefined ? { limit } : {}), ...(sort !== undefined ? { sort } : {}) } : undefined
+        sendJson(res, 200, await options.backend.listApprovals(url.searchParams.get('status') ?? undefined, opts))
         return
       }
       if (method === 'POST' && path === '/approvals/screenshot') {

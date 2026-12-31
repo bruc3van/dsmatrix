@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { describeAgentRuntime } from '../shared/agent-runtime-copy.ts'
 import { formatMarketInstallationStatus } from '../shared/market-status-copy.ts'
 import { renderReleaseNotes } from '../shared/release-notes.ts'
+import { shouldShowImSection } from '../shared/workbench-helpers.ts'
 import {
   resolveSettingsSectionFromTab,
   type SettingsSectionId,
@@ -16,7 +17,7 @@ import { EnterpriseAccountOrgSection, PersonalOrgSection } from './AccountOrgSec
 import { AgentRuntimeSection } from './AgentRuntimeSection.tsx'
 import { ConfirmModal } from './ConfirmModal.tsx'
 import { DiagnosticsSection } from './DiagnosticsSection.tsx'
-import { LocalExecutionModeSection } from './LocalExecutionModeSection.tsx'
+import { PersonalImSection } from './PersonalImSection.tsx'
 import { SecurityGuardrailsSection } from './SecurityGuardrailsSection.tsx'
 import { SettingsShell, type SettingsNavItem } from './SettingsShell.tsx'
 
@@ -918,13 +919,16 @@ function LegacyDataImportSection({ status, t, bridge, onRefreshStatus }: {
   )
 }
 
-function hasGeneralAttention(status: ConnectionStatus): boolean {
+export function hasGeneralAttention(status: ConnectionStatus): boolean {
   return status.networkProxyRestartRequired === true
     || status.pluginRegistryRestartRequired === true
-    || status.nodeModeRestartRequired === true
     || (status.legacyImport !== undefined && status.legacyImport !== null)
     || (status.legacyImportRemovedPluginDetails?.length ?? 0) > 0
     || (status.legacyImportPendingPlugins?.length ?? 0) > 0
+}
+
+export function hasAccountAttention(status: ConnectionStatus): boolean {
+  return status.nodeModeRestartRequired === true
 }
 
 export function hasUpdateAttention(update: UpdateState | null): boolean {
@@ -951,6 +955,8 @@ export function EnterpriseClientSettingsTab({
   const account = useWorkbench(s => s.account)
   const accountLoading = useWorkbench(s => s.accountLoading)
   const accountError = useWorkbench(s => s.accountError)
+  const personalIm = useWorkbench(s => s.personalIm) ?? null
+  const personalImLoaded = useWorkbench(s => s.personalImLoaded) === true
   const storeSection = useWorkbench(s => s.settingsSection)
   const [localSection, setLocalSection] = useState<SettingsSectionId>(activeSection ?? storeSection ?? 'general')
   const chinese = isChinese()
@@ -969,45 +975,27 @@ export function EnterpriseClientSettingsTab({
   const isDesktop = status.runtimeEnvironment === undefined || status.runtimeEnvironment === 'desktop'
   const runtimeAttention = isDesktop && status.agentRuntime !== undefined
     && describeAgentRuntime(status.agentRuntime, chinese).attention
+  const showIm = shouldShowImSection({
+    mode: ent?.mode,
+    signedIn: ent?.user !== undefined,
+    cloudExecutionEnabled: ent?.workspace?.cloudExecutionEnabled,
+    personalIm,
+    personalImLoaded,
+  })
   const navItems: SettingsNavItem[] = isDesktop
     ? [
-        {
-          id: 'general',
-          label: t('set.nav.general'),
-          ...(hasGeneralAttention(status) ? { attention: 'info' as const } : {}),
-        },
-        {
-          id: 'security',
-          label: t('set.nav.security'),
-        },
-        {
-          id: 'runtime',
-          label: t('set.nav.runtime'),
-          ...(runtimeAttention ? { attention: 'warn' as const } : {}),
-        },
-        {
-          id: 'account',
-          label: t('set.nav.account'),
-        },
-        {
-          id: 'diagnostics',
-          label: t('set.nav.diagnostics'),
-        },
-        {
-          id: 'updates',
-          label: t('set.nav.updates'),
-          ...(hasUpdateAttention(update) ? { attention: 'info' as const } : {}),
-        },
+        { id: 'account', label: t('set.nav.account'), ...(hasAccountAttention(status) ? { attention: 'info' as const } : {}) },
+        ...(showIm ? [{ id: 'im' as const, label: t('set.nav.im') }] : []),
+        { id: 'general', label: t('set.nav.general'), ...(hasGeneralAttention(status) ? { attention: 'info' as const } : {}) },
+        { id: 'security', label: t('set.nav.security') },
+        { id: 'runtime', label: t('set.nav.runtime'), ...(runtimeAttention ? { attention: 'warn' as const } : {}) },
+        { id: 'diagnostics', label: t('set.nav.diagnostics') },
+        { id: 'updates', label: t('set.nav.updates'), ...(hasUpdateAttention(update) ? { attention: 'info' as const } : {}) },
       ]
     : [
-        {
-          id: 'account',
-          label: t('set.nav.account'),
-        },
-        {
-          id: 'security',
-          label: t('set.nav.security'),
-        },
+        { id: 'account', label: t('set.nav.account') },
+        ...(showIm ? [{ id: 'im' as const, label: t('set.nav.im') }] : []),
+        { id: 'security', label: t('set.nav.security') },
       ]
 
   const effectiveSection: SettingsSectionId = navItems.some(item => item.id === currentSection)
@@ -1017,7 +1005,7 @@ export function EnterpriseClientSettingsTab({
   return (
     <div className="dsh_wb_inner">
       <SettingsShell
-        variant="pills"
+        variant="underline"
         navLabel={t('set.client.sectionNav')}
         items={navItems}
         activeSection={effectiveSection}
@@ -1026,13 +1014,16 @@ export function EnterpriseClientSettingsTab({
       {isDesktop && effectiveSection === 'general' && (
         <div className="dsh_wb_settingsInner">
           <TrayIconSection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
-          {ent?.mode === 'server' && ent.user !== undefined && (
-            <LocalExecutionModeSection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
-          )}
           <NetworkProxySection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
           {(ent?.mode === 'file' || ent?.mode === 'server') && (
             <LegacyDataImportSection status={status} t={t} bridge={bridge} onRefreshStatus={onRefreshStatus} />
           )}
+        </div>
+      )}
+
+      {effectiveSection === 'im' && showIm && (
+        <div className="dsh_wb_settingsInner">
+          <PersonalImSection bridge={bridge} t={t} />
         </div>
       )}
 
@@ -1067,6 +1058,8 @@ export function EnterpriseClientSettingsTab({
             chinese={chinese}
             t={t}
             actionBusy={actionBusy}
+            bridge={bridge}
+            onRefreshStatus={onRefreshStatus}
             onAction={onAction}
             onRevokeDevice={onRevokeDevice}
             onChangePassword={onChangePassword}
@@ -1131,17 +1124,16 @@ export function PersonalDesktopPage({
     }
   }, [bridge, returnOrgBusy])
 
-  const resolvedSection = resolveSettingsSectionFromTab(
-    activeTab,
-    settingsSection ?? storeSection ?? localSection,
-  )
+  const candidateSection = onSelectSection === undefined && onSelectTab === undefined
+    ? localSection
+    : resolveSettingsSectionFromTab(activeTab, settingsSection ?? storeSection ?? localSection)
 
   const handleSelectSection = useCallback((next: SettingsSectionId) => {
     setLocalSection(next)
     if (onSelectSection !== undefined) {
       onSelectSection(next)
     } else {
-      onSelectTab(next)
+      onSelectTab?.(next)
     }
   }, [onSelectSection, onSelectTab])
 
@@ -1172,34 +1164,16 @@ export function PersonalDesktopPage({
     : t('set.data.isolatedNote')
 
   const navItems: SettingsNavItem[] = [
-    {
-      id: 'general',
-      label: t('set.nav.general'),
-      ...(hasGeneralAttention(status) ? { attention: 'info' as const } : {}),
-    },
-    {
-      id: 'security',
-      label: t('set.nav.security'),
-    },
-    {
-      id: 'runtime',
-      label: t('set.nav.runtime'),
-      ...(runtimeAttention ? { attention: 'warn' as const } : {}),
-    },
-    {
-      id: 'account',
-      label: t('set.nav.organization'),
-    },
-    {
-      id: 'diagnostics',
-      label: t('set.nav.diagnostics'),
-    },
-    {
-      id: 'updates',
-      label: t('set.nav.updates'),
-      ...(hasUpdateAttention(update) ? { attention: 'info' as const } : {}),
-    },
+    { id: 'general', label: t('set.nav.general'), ...(hasGeneralAttention(status) ? { attention: 'info' as const } : {}) },
+    { id: 'security', label: t('set.nav.security') },
+    { id: 'runtime', label: t('set.nav.runtime'), ...(runtimeAttention ? { attention: 'warn' as const } : {}) },
+    { id: 'account', label: t('set.nav.organization') },
+    { id: 'diagnostics', label: t('set.nav.diagnostics') },
+    { id: 'updates', label: t('set.nav.updates'), ...(hasUpdateAttention(update) ? { attention: 'info' as const } : {}) },
   ]
+  const resolvedSection: SettingsSectionId = navItems.some(item => item.id === candidateSection)
+    ? candidateSection
+    : 'general'
 
   return (
     <div className="dsh_wb_page">

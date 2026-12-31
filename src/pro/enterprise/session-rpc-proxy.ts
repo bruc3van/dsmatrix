@@ -235,10 +235,20 @@ export function createEnterpriseSessionRpc(deps: SessionRpcDeps) {
     )
   }
 
-  async function listRuns(status?: string): Promise<{ runs: unknown[]; ownedServiceRuns: unknown[] }> {
+  async function listRuns(
+    status?: string,
+    options?: { cursor?: string; ownedCursor?: string; limit?: number },
+  ): Promise<{
+    runs: unknown[]
+    ownedServiceRuns: unknown[]
+    hasMore?: boolean
+    nextCursor?: string | null
+    ownedServiceHasMore?: boolean
+    ownedServiceNextCursor?: string | null
+  }> {
     return runAuthenticatedSessionCall(
       zh('登录企业账号后才能查看任务记录', 'Sign in to your organisation to view task runs'),
-      current => current.listRuns(status),
+      current => current.listRuns(status, options),
     )
   }
 
@@ -354,10 +364,13 @@ export function createEnterpriseSessionRpc(deps: SessionRpcDeps) {
     )
   }
 
-  async function listApprovals(status?: string): Promise<{ approvals: ApprovalRequestRecord[] }> {
+  async function listApprovals(
+    status?: string,
+    options?: { cursor?: string; limit?: number; sort?: 'created_desc' | 'expires_asc' },
+  ): Promise<{ approvals: ApprovalRequestRecord[]; hasMore?: boolean; nextCursor?: string | null }> {
     return runAuthenticatedSessionCall(
       zh('登录企业账号后才能查看审批列表', 'Sign in to your organisation to view approvals'),
-      current => current.listApprovals(status),
+      current => current.listApprovals(status, options),
     )
   }
 

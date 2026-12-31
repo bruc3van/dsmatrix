@@ -185,7 +185,7 @@ export async function runUiGuardrailsAndTabsPhase(ctx) {
         const nodesRes = await remote.workbench.listComputerNodes()
         assert.equal(nodesRes.ok, true)
         assert.equal(nodesRes.value.nodes[0]?.workspaceKind, 'virtual_desktop')
-        const approvalsRes = await remote.workbench.listApprovals('pending')
+        const approvalsRes = await remote.workbench.listApprovals('pending', undefined)
         assert.equal(approvalsRes.ok, true)
         assert.equal(approvalsRes.value.approvals[0]?.kind, 'desktop_takeover')
         const wsRes = await remote.workbench.getWorkspace()
@@ -198,7 +198,7 @@ export async function runUiGuardrailsAndTabsPhase(ctx) {
         assert.equal(schedulesRes.ok, true)
         assert.equal(schedulesRes.value.schedules?.length, 1)
         assert.equal(schedulesRes.value.ownedServiceJobs?.[0]?.id, 'sch-svc-1', 'Typert listSchedules must propagate ownedServiceJobs')
-        const runsRes = await remote.workbench.listRuns(undefined)
+        const runsRes = await remote.workbench.listRuns(undefined, undefined)
         assert.equal(runsRes.ok, true)
         assert.deepEqual(runsRes.value.runs, [])
         assert.equal(runsRes.value.ownedServiceRuns?.[0]?.id, 'run-svc-1', 'Typert listRuns must propagate ownedServiceRuns')
@@ -238,14 +238,17 @@ export async function runUiGuardrailsAndTabsPhase(ctx) {
       await clientCtx.stop?.()
       await hostCtx.stop?.()
 
-      // Verify Phase 3 ExecutionApprovalsTab + LocalExecutionModeSection use segmented 3-mode local execution selector, mirror it in DesktopSettingsTab, delegate VNC/artifact actions to bridge.connection, keep schedules section, and maintain zh/en parity.
+      // Verify ExecutionApprovalsTab + AccountOrgSection keep LocalExecutionModeSection as a single source of truth under Account & devices, delegate VNC/artifact actions to bridge.connection, keep schedules section, and maintain zh/en parity.
       const execTabSrc = [
         readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'ExecutionApprovalsTab.tsx'), 'utf8'),
         readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'execution-tab-helpers.tsx'), 'utf8'),
         readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'execution-tab-approvals-view.tsx'), 'utf8'),
         readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'execution-tab-main-view.tsx'), 'utf8'),
+        readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'ExecutionDispatchModal.tsx'), 'utf8'),
+        readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'ExecutionRunDrawer.tsx'), 'utf8'),
       ].join('\n')
       const localModeSrc = readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'LocalExecutionModeSection.tsx'), 'utf8')
+      const accountOrgSrc = readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'AccountOrgSection.tsx'), 'utf8')
       const desktopSettingsSrc = readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'DesktopSettingsTab.tsx'), 'utf8')
       const kbMoveSrc = readFileSync(join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'KnowledgeMoveModal.tsx'), 'utf8')
       const kbTabSrc = [
@@ -259,9 +262,10 @@ export async function runUiGuardrailsAndTabsPhase(ctx) {
       assert.equal(execTabSrc.includes('__on_demand_cloud_workspace__'), false, 'ExecutionApprovalsTab must not use legacy __on_demand_cloud_workspace__ sentinel')
       assert.ok(execTabSrc.includes('cloud-workspace:on-demand'), 'ExecutionApprovalsTab must use canonical cloud-workspace:on-demand sentinel')
       assert.ok(execTabSrc.includes('wb.exec.nodeOnDemandTitle'), 'ExecutionApprovalsTab must localize on-demand cloud workspace node title')
-      assert.ok(execTabSrc.includes('LocalExecutionModeSection'), 'ExecutionApprovalsTab must embed LocalExecutionModeSection')
+      assert.equal(execTabSrc.includes('<LocalExecutionModeSection'), false, 'ExecutionApprovalsTab must not duplicate LocalExecutionModeSection')
+      assert.equal(desktopSettingsSrc.includes('<LocalExecutionModeSection'), false, 'DesktopSettingsTab general section must not duplicate LocalExecutionModeSection')
+      assert.ok(accountOrgSrc.includes('<LocalExecutionModeSection'), 'AccountOrgSection must host LocalExecutionModeSection as single source of truth')
       assert.ok(localModeSrc.includes('dsh_wb_seg') && localModeSrc.includes('emergencyStopShortcut'), 'LocalExecutionModeSection must provide 3-mode segmented selector and shortcut editing')
-      assert.ok(desktopSettingsSrc.includes('LocalExecutionModeSection'), 'DesktopSettingsTab must mirror LocalExecutionModeSection under general settings')
       assert.equal(kbMoveSrc.includes('wb.kb.rootFolder'), false, 'KnowledgeMoveModal must not reference missing wb.kb.rootFolder key')
       assert.equal(kbTabSrc.includes('wb.kb.rootFolder'), false, 'KnowledgeTab must not reference missing wb.kb.rootFolder key')
       assert.ok(execTabSrc.includes('openEnterpriseTakeoverVnc'), 'ExecutionApprovalsTab must delegate takeover VNC open to bridge.connection')
@@ -455,6 +459,242 @@ export async function runUiGuardrailsAndTabsPhase(ctx) {
       assert.ok(typeof localeDictionaries.zh['wb.exec.emergencyStopRetryBtn'] === 'string' && localeDictionaries.zh['wb.exec.emergencyStopRetryBtn'].length > 0)
       assert.ok(typeof localeDictionaries.en['wb.exec.emergencyStopRetryBtn'] === 'string' && localeDictionaries.en['wb.exec.emergencyStopRetryBtn'].length > 0)
       assert.ok(execTabPollingSrc.includes('emergencyStopLatched') && execTabPollingSrc.includes('wb.exec.emergencyStopLatchedWarn'), 'Issue 10: ExecutionApprovalsTab must surface latched emergency-stop state')
+
+      // Verify shared workbench-helpers pure functions (permission gating, device quota partitioning, default dispatch target, countdowns, cancelling state).
+      {
+        const helpersOut = join(tempDir, 'workbench-helpers.mjs')
+        await build({
+          entryPoints: [join(APP_DIR, 'src', 'workbench-plugin', 'client', 'shared', 'workbench-helpers.ts')],
+          bundle: true,
+          format: 'esm',
+          platform: 'node',
+          outfile: helpersOut,
+          logLevel: 'silent',
+        })
+        const helpers = await import(pathToFileURL(helpersOut).href)
+
+        const partitioned = helpers.partitionAccountDevices([
+          { id: 'd1', hostname: 'Mac', platform: 'darwin', arch: 'arm64', clientVersion: '2.0.0', deviceKind: 'desktop', createdAt: '', lastSeenAt: '', current: true },
+          { id: 'd2', hostname: 'Node', platform: 'linux', arch: 'x64', clientVersion: '2.0.0', deviceKind: 'computer_node', createdAt: '', lastSeenAt: '', current: false },
+          { id: 'd3', hostname: 'CLI', platform: 'linux', arch: 'x64', clientVersion: '2.0.0', deviceKind: 'web_cli', createdAt: '', lastSeenAt: '', current: false },
+          { id: 'd4', hostname: 'CloudWS', platform: 'linux', arch: 'x64', clientVersion: '2.0.0', deviceKind: 'web_managed', createdAt: '', lastSeenAt: '', current: false },
+        ])
+        assert.equal(partitioned.localDevices.length, 3, 'partitionAccountDevices separates non-web_managed devices')
+        assert.equal(partitioned.cloudWorkspaces.length, 1, 'partitionAccountDevices isolates web_managed cloud workspaces')
+        assert.equal(partitioned.quotaDeviceCount, 2, 'quotaDeviceCount includes desktop + computer_node only')
+
+        assert.equal(helpers.shouldShowKnowledgeTab({ mode: 'server', signedIn: false, knowledgeEnabled: undefined, knowledgeAvailable: true, knowledgeAuthError: null, knowledgeSpacesCount: 0, canCreateSpace: false }), false)
+        assert.equal(helpers.shouldShowKnowledgeTab({ mode: 'server', knowledgeEnabled: false, knowledgeAvailable: true, knowledgeAuthError: null, knowledgeSpacesCount: 0, canCreateSpace: false }), false)
+        assert.equal(helpers.shouldShowKnowledgeTab({ mode: 'server', knowledgeEnabled: false, knowledgeAvailable: false, knowledgeAuthError: 'HTTP 401', knowledgeSpacesCount: 0, canCreateSpace: false }), true)
+        assert.equal(helpers.shouldShowKnowledgeTab({ mode: 'server', knowledgeEnabled: false, knowledgeAvailable: false, knowledgeAuthError: null, knowledgeSpacesCount: 1, canCreateSpace: false }), true)
+        assert.equal(helpers.shouldShowKnowledgeTab({ mode: 'server', knowledgeEnabled: true, knowledgeAvailable: false, knowledgeAuthError: null, knowledgeSpacesCount: 0, canCreateSpace: false }), true)
+
+        assert.equal(helpers.shouldShowTasksTab({ mode: 'server', signedIn: true, cloudExecutionEnabled: false, remoteNodesCount: 0, hasRuns: false, hasApprovals: false, hasOwnedService: false, hasSchedules: false, personalScheduleEnabled: false }), false)
+        assert.equal(helpers.shouldShowTasksTab({ mode: 'server', signedIn: true, cloudExecutionEnabled: false, remoteNodesCount: 1, hasRuns: false, hasApprovals: false, hasOwnedService: false, hasSchedules: false, personalScheduleEnabled: false }), true)
+        assert.equal(helpers.shouldShowTasksTab({ mode: 'server', signedIn: true, cloudExecutionEnabled: false, remoteNodesCount: 0, hasRuns: true, hasApprovals: false, hasOwnedService: false, hasSchedules: false, personalScheduleEnabled: false }), true)
+        assert.equal(helpers.shouldShowTasksTab({ mode: 'server', signedIn: true, cloudExecutionEnabled: true, remoteNodesCount: 0, hasRuns: false, hasApprovals: false, hasOwnedService: false, hasSchedules: false, personalScheduleEnabled: false }), true)
+
+        assert.equal(helpers.shouldShowSchedulesSubTab({ personalScheduleEnabled: false, schedulesCount: 0 }), false)
+        assert.equal(helpers.shouldShowSchedulesSubTab({ personalScheduleEnabled: false, schedulesCount: 2 }), true)
+        assert.equal(helpers.shouldShowSchedulesSubTab({ personalScheduleEnabled: true, schedulesCount: 0 }), true)
+
+        assert.equal(helpers.shouldShowImSection({ mode: 'server', signedIn: true, cloudExecutionEnabled: false, personalIm: { gatewayConfigured: false, personalDmEnabled: false, personalWeixinEnabled: false, replyBodyMode: 'summary', tenantBots: [], personalAccounts: [] }, personalImLoaded: true }), false)
+        assert.equal(helpers.shouldShowImSection({ mode: 'server', signedIn: true, cloudExecutionEnabled: true, personalIm: { gatewayConfigured: true, personalDmEnabled: false, personalWeixinEnabled: false, replyBodyMode: 'summary', tenantBots: [{ id: 'b1', provider: 'wecom', label: 'Bot', status: 'active', identityMatched: false }], personalAccounts: [] }, personalImLoaded: true }), false, 'tenantBots alone without personalDmEnabled must not expose IM section')
+        assert.equal(helpers.shouldShowImSection({ mode: 'server', signedIn: true, cloudExecutionEnabled: false, personalIm: { gatewayConfigured: true, personalDmEnabled: false, personalWeixinEnabled: false, replyBodyMode: 'summary', tenantBots: [], personalAccounts: [{ id: 'a1', provider: 'weixin', label: 'wx', externalBotId: null, status: 'connected', lastConnectedAt: null, lastError: null, updatedAt: '' }] }, personalImLoaded: true }), true)
+        assert.equal(helpers.shouldShowImSection({ mode: 'server', signedIn: true, cloudExecutionEnabled: true, personalIm: { gatewayConfigured: true, personalDmEnabled: true, personalWeixinEnabled: false, replyBodyMode: 'summary', tenantBots: [], personalAccounts: [] }, personalImLoaded: true }), true)
+
+        assert.equal(helpers.isNodeDispatchable({ deviceId: 'ws-starting', hostname: 'Cloud', platform: 'linux', arch: 'x64', deviceKind: 'web_managed', workspaceId: 'ws-1', workspaceKind: 'web', workspaceStatus: 'starting', vncAvailable: false, remoteDispatchEnabled: true, online: false, lastSeenAt: '' }), true)
+        assert.equal(helpers.isNodeDispatchable({ deviceId: 'ws-error', hostname: 'Cloud', platform: 'linux', arch: 'x64', deviceKind: 'web_managed', workspaceId: 'ws-1', workspaceKind: 'web', workspaceStatus: 'error', vncAvailable: false, remoteDispatchEnabled: true, online: false, lastSeenAt: '' }), true)
+
+        assert.equal(helpers.pickDefaultDispatchNodeId([
+          { deviceId: 'local-1', hostname: 'Local', platform: 'win32', arch: 'x64', deviceKind: 'desktop', workspaceId: null, workspaceKind: null, vncAvailable: false, remoteDispatchEnabled: true, online: true, lastSeenAt: '' },
+          { deviceId: 'cloud-1', hostname: 'Cloud', platform: 'linux', arch: 'x64', deviceKind: 'web_managed', workspaceId: 'ws-1', workspaceKind: 'web', workspaceStatus: 'sleeping', vncAvailable: false, remoteDispatchEnabled: true, online: false, lastSeenAt: '' },
+        ], 'local-1'), 'cloud-1', 'pickDefaultDispatchNodeId prioritizes wakeable cloud workspace over local desktop')
+        assert.equal(helpers.pickDefaultDispatchNodeId([
+          { deviceId: 'local-1', hostname: 'Local', platform: 'win32', arch: 'x64', deviceKind: 'desktop', workspaceId: null, workspaceKind: null, vncAvailable: false, remoteDispatchEnabled: true, online: true, lastSeenAt: '' },
+          { deviceId: 'cloud-workspace:on-demand', hostname: 'OnDemand', platform: 'linux', arch: 'x64', deviceKind: 'web_managed', workspaceId: null, workspaceKind: 'web', workspaceProvisioning: 'on_demand', vncAvailable: false, remoteDispatchEnabled: true, online: true, lastSeenAt: '' },
+        ], 'local-1'), 'cloud-workspace:on-demand', 'pickDefaultDispatchNodeId selects server-provided on-demand cloud workspace over local desktop')
+        assert.equal(helpers.pickDefaultDispatchNodeId([
+          { deviceId: 'local-1', hostname: 'Local', platform: 'win32', arch: 'x64', deviceKind: 'desktop', workspaceId: null, workspaceKind: null, vncAvailable: false, remoteDispatchEnabled: true, online: true, lastSeenAt: '' },
+        ], 'local-1'), 'local-1', 'pickDefaultDispatchNodeId never synthesizes absent on-demand sentinel; falls back to local desktop')
+
+        assert.equal(helpers.isRunCancelling({ status: 'running', cancelled: true }), true)
+        assert.equal(helpers.isRunCancelling({ status: 'cancelled', cancelled: true }), false)
+        assert.equal(helpers.isRunCancelling({ status: 'running', cancelled: false }), false)
+        const now = 1_750_000_000_000
+        const cdUrgent = helpers.formatApprovalCountdown(now + 120_000, now, true)
+        assert.equal(cdUrgent?.urgent, true)
+        assert.equal(cdUrgent?.expired, false)
+        const cdSubSec = helpers.formatApprovalCountdown(now + 500, now, true)
+        assert.equal(cdSubSec?.expired, false, 'sub-second remaining approval must not report expired early')
+        const cdExpired = helpers.formatApprovalCountdown(now - 1_000, now, false)
+        assert.equal(cdExpired?.expired, true)
+        assert.equal(helpers.formatRelativeRunTime(0, now, true), '', 'zero timestamp must be treated as invalid')
+        assert.equal(helpers.formatRelativeRunTime(now - 30_000, now, true), '刚刚')
+        assert.equal(helpers.formatRelativeRunTime(now - 180_000, now, false), '3m ago')
+
+        // Verify reconcileFirstPage drops removed page-1 items, preserves deeper pages, and maintains sort order.
+        const inspectorOut = join(tempDir, 'run-detail-inspector.mjs')
+        await build({
+          entryPoints: [join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'use-run-detail-inspector.ts')],
+          bundle: true,
+          format: 'esm',
+          platform: 'node',
+          plugins: [{
+            name: 'stub-react-inspector',
+            setup(pluginBuild) {
+              pluginBuild.onResolve({ filter: /^react$/ }, (args) => ({ path: args.path, namespace: 'stub-react-inspector' }))
+              pluginBuild.onLoad({ filter: /.*/, namespace: 'stub-react-inspector' }, () => ({
+                contents: 'export const useCallback = (fn) => fn; export const useEffect = () => {}; export const useMemo = (fn) => fn(); export const useRef = (v) => ({ current: v }); export const useState = (v) => [typeof v === "function" ? v() : v, () => {}];',
+                loader: 'js',
+              }))
+            },
+          }],
+          outfile: inspectorOut,
+          logLevel: 'silent',
+        })
+        const { reconcileFirstPage } = await import(pathToFileURL(inspectorOut).href)
+        const reconciled = reconcileFirstPage(
+          [{ id: 'a1', exp: 10 }, { id: 'a2', exp: 20 }, { id: 'a3', exp: 30 }],
+          [{ id: 'a4', exp: 5 }, { id: 'a2', exp: 20 }],
+          2,
+          (a, b) => a.exp - b.exp,
+        )
+        assert.deepEqual(reconciled.map((x) => x.id), ['a4', 'a2', 'a3'], 'reconcileFirstPage must drop decided page-1 item a1, keep page-2 item a3, and preserve sort')
+
+        // Verify Desktop IPC status allowlist includes semantic filters and desktop-runner-bridge forwards pagination opts.
+        const ipcSrc = readFileSync(join(APP_DIR, 'src', 'pro', 'ipc-handlers.ts'), 'utf8')
+        assert.ok(ipcSrc.includes("'active', 'completed', 'abnormal'"), 'Desktop IPC VALID_RUN_STATUSES must accept semantic status filters')
+        const desktopBridgeSrc = readFileSync(join(APP_DIR, 'src', 'pro', 'desktop-runner-bridge.ts'), 'utf8')
+        assert.ok(desktopBridgeSrc.includes('listRuns: (status, opts) => ent().listRuns(status, opts)'), 'desktop-runner-bridge must forward pagination opts for listRuns')
+        assert.ok(desktopBridgeSrc.includes('listApprovals: (status, opts) => ent().listApprovals(status, opts)'), 'desktop-runner-bridge must forward pagination opts for listApprovals')
+
+        // Stateful hook regression test: verify ExecutionApprovalsTab mount + state updates trigger refreshAll exactly once (no infinite fetch loop).
+        const execMountOut = join(tempDir, 'exec-tab-mount.mjs')
+        await build({
+          entryPoints: [join(APP_DIR, 'src', 'workbench-plugin', 'client', 'components', 'ExecutionApprovalsTab.tsx')],
+          bundle: true,
+          format: 'esm',
+          platform: 'node',
+          jsx: 'automatic',
+          plugins: [{
+            name: 'stateful-react-exec-mount',
+            setup(pluginBuild) {
+              pluginBuild.onResolve({ filter: /^react(?:-dom|\/jsx-runtime)?$/ }, (args) => ({ path: args.path, namespace: 'stateful-react-exec' }))
+              pluginBuild.onLoad({ filter: /.*/, namespace: 'stateful-react-exec' }, (args) => ({
+                contents: args.path === 'react/jsx-runtime'
+                  ? 'export const jsx = (type, props) => ({ type, props }); export const jsxs = (type, props) => ({ type, props }); export const Fragment = Symbol("Fragment");'
+                  : args.path === 'react-dom'
+                    ? 'export const createPortal = (node) => node;'
+                    : `
+                      const hookState = () => globalThis.__execHookRuntime;
+                      const depsChanged = (prev, next) => !prev || !next || prev.length !== next.length || prev.some((v, i) => !Object.is(v, next[i]));
+                      export const useState = (init) => {
+                        const rt = hookState(); const idx = rt.cursor++;
+                        if (!(idx in rt.slots)) {
+                          const slot = {
+                            value: typeof init === 'function' ? init() : init,
+                            setter: (val) => {
+                              const nextVal = typeof val === 'function' ? val(slot.value) : val;
+                              if (!Object.is(slot.value, nextVal)) { slot.value = nextVal; rt.scheduleRender(); }
+                            },
+                          };
+                          rt.slots[idx] = slot;
+                        }
+                        return [rt.slots[idx].value, rt.slots[idx].setter];
+                      };
+                      export const useRef = (init) => {
+                        const rt = hookState(); const idx = rt.cursor++;
+                        if (!(idx in rt.slots)) rt.slots[idx] = { current: init };
+                        return rt.slots[idx];
+                      };
+                      export const useMemo = (fn, deps) => {
+                        const rt = hookState(); const idx = rt.cursor++;
+                        const prev = rt.slots[idx];
+                        if (!prev || depsChanged(prev.deps, deps)) rt.slots[idx] = { value: fn(), deps };
+                        return rt.slots[idx].value;
+                      };
+                      export const useCallback = (fn, deps) => useMemo(() => fn, deps);
+                      export const useEffect = (fn, deps) => {
+                        const rt = hookState(); const idx = rt.cursor++;
+                        const prev = rt.slots[idx];
+                        if (!prev || depsChanged(prev.deps, deps)) {
+                          rt.slots[idx] = { deps, cleanup: prev?.cleanup };
+                          rt.pendingEffects.push({ idx, fn });
+                        }
+                      };
+                    `,
+                loader: 'js',
+              }))
+            },
+          }],
+          outfile: execMountOut,
+          logLevel: 'silent',
+        })
+        const { ExecutionApprovalsTab } = await import(pathToFileURL(execMountOut).href)
+        let runsFetchCount = 0
+        let approvalsFetchCount = 0
+        let renderCount = 0
+        const mockProps = {
+          status: { mode: 'enterprise', runtimeEnvironment: 'desktop', targetUrl: '', desktopVersion: '2.3.0', dshVersion: '0.3.0', canSwitch: false, enterprise: { mode: 'server', user: 'alice@example.com' } },
+          sessionsCatalog: [],
+          t: (k) => k,
+          onRefreshStatus: async () => {},
+          onPendingApprovalsChange: () => {},
+          onExecutionPresenceChange: () => {},
+          bridge: {
+            platform: 'win32',
+            versions: { electron: '', chrome: '', node: '' },
+            connection: {
+              enterpriseComputerNodes: async () => ({ ok: true, nodes: [] }),
+              enterpriseSchedules: async () => ({ ok: true, schedules: [], ownedServiceJobs: [] }),
+              enterpriseApprovals: async () => { approvalsFetchCount += 1; return { ok: true, approvals: [] } },
+              enterpriseRuns: async () => { runsFetchCount += 1; return { ok: true, runs: [{ id: 'run-1', status: 'succeeded', prompt: 'Hello' }], ownedServiceRuns: [] } },
+            },
+            update: { getStatus: async () => ({}), check: async () => ({ hasUpdate: false }), install: async () => ({ started: false }), dismiss: async () => {} },
+          },
+        }
+        const rt = {
+          slots: [],
+          cursor: 0,
+          pendingEffects: [],
+          scheduled: false,
+          render() {
+            if (renderCount >= 20) return
+            renderCount += 1
+            rt.cursor = 0
+            rt.pendingEffects = []
+            ExecutionApprovalsTab({ ...mockProps })
+            const effects = rt.pendingEffects.splice(0)
+            for (const eff of effects) {
+              rt.slots[eff.idx]?.cleanup?.()
+              const nextCleanup = eff.fn()
+              if (typeof nextCleanup === 'function') rt.slots[eff.idx].cleanup = nextCleanup
+            }
+          },
+          scheduleRender() {
+            if (rt.scheduled) return
+            rt.scheduled = true
+            queueMicrotask(() => {
+              rt.scheduled = false
+              rt.render()
+            })
+          },
+          unmount() {
+            for (const slot of rt.slots) slot?.cleanup?.()
+          },
+        }
+        globalThis.__execHookRuntime = rt
+        try {
+          rt.render()
+          await new Promise((r) => setTimeout(r, 80))
+          assert.equal(runsFetchCount, 1, `ExecutionApprovalsTab must fetch runs exactly once on mount, got ${String(runsFetchCount)} (renders=${String(renderCount)})`)
+          assert.equal(approvalsFetchCount, 1, `ExecutionApprovalsTab must fetch approvals exactly once on mount, got ${String(approvalsFetchCount)}`)
+        } finally {
+          rt.unmount()
+          delete globalThis.__execHookRuntime
+        }
+      }
 
       // Workbench UI design-guide static compliance guard (docs/ui-design-guide.md)
       {

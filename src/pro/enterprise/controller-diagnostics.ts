@@ -83,6 +83,8 @@ export function createControllerDiagnostics(deps: ControllerDiagnosticsDeps) {
       ...ctrl.joined && { joined: true },
       ...policy !== undefined && { policy },
       ...cached?.state.workspace !== undefined && { workspace: cached.state.workspace },
+      ...cached?.state.schedule !== undefined && { schedule: cached.state.schedule },
+      ...cached !== undefined && { knowledgeEnabled: cached.state.knowledge !== undefined },
       ...cached?.state.branding !== undefined && { branding: cached.state.branding },
       ...cached?.state.updates !== undefined && { updates: {
         feedManaged: cached.state.updates.feedUrl !== undefined,

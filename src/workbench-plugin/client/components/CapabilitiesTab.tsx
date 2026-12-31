@@ -80,6 +80,7 @@ export function CapabilitiesTab({
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const [batchBusy, setBatchBusy] = useState(false)
   const [feedback, setFeedback] = useState<{ text: string; isError: boolean } | null>(null)
+  const [openSubmitEpoch, setOpenSubmitEpoch] = useState<number>(0)
 
   const readOnly = mode !== 'server'
   const pendingPlugins = useMemo(() => plugins.filter(isPluginActionRequired), [plugins])
@@ -206,11 +207,14 @@ export function CapabilitiesTab({
     }
   }
 
+  const showMcpsSubTab = !mcpsLoaded || mcps.length > 0 || mcpsError !== null || subTab === 'mcps'
+  const showPluginsSubTab = !pluginsLoaded || plugins.length > 0 || pluginsError !== null || subTab === 'plugins'
+
   const subTabs: Array<{ id: CapabilitiesSubTab; label: string; count?: number; attention?: boolean }> = [
     { id: 'all', label: t('wb.filter.all'), count: anyLoaded ? totalCount : undefined },
     { id: 'skills', label: t('wb.cap.skills'), count: skillsLoaded ? skills.length : undefined },
-    { id: 'mcps', label: t('wb.cap.mcps'), count: mcpsLoaded ? mcps.length : undefined },
-    { id: 'plugins', label: t('wb.cap.plugins'), count: pluginsLoaded ? plugins.length : undefined, attention: pluginsAttention },
+    ...(showMcpsSubTab ? [{ id: 'mcps' as const, label: t('wb.cap.mcps'), count: mcpsLoaded ? mcps.length : undefined }] : []),
+    ...(showPluginsSubTab ? [{ id: 'plugins' as const, label: t('wb.cap.plugins'), count: pluginsLoaded ? plugins.length : undefined, attention: pluginsAttention }] : []),
   ]
 
   const handleSubTabKeyDown = (index: number, event: KeyboardEvent<HTMLButtonElement>): void => {
@@ -247,42 +251,63 @@ export function CapabilitiesTab({
         </div>
       )}
 
-      <div className="dsh_wb_capBar">
-        <div className="dsh_wb_searchWrap">
-          <span className="dsh_wb_searchIcon"><SearchIcon /></span>
-          <input
-            type="search"
-            className="dsh_wb_input has-icon"
-            value={query}
-            aria-label={t('wb.cap.searchPlaceholder')}
-            placeholder={t('wb.cap.searchPlaceholder')}
-            onChange={(event) => { setQuery(event.target.value) }}
-          />
+      <div className="dsh_wb_subTabsRow">
+        <div className="dsh_wb_subTabs" role="tablist" aria-label={t('wb.tab.capabilities')}>
+          {subTabs.map((item, index) => {
+            const selected = subTab === item.id
+            return (
+              <button
+                key={item.id}
+                id={`dsh-wb-cap-tab-${item.id}`}
+                type="button"
+                role="tab"
+                tabIndex={selected ? 0 : -1}
+                aria-selected={selected ? 'true' : 'false'}
+                aria-controls={selected ? activePanelId : undefined}
+                className={`dsh_wb_subTab ${selected ? 'is-active' : ''}`}
+                onClick={() => { onSelectSubTab(item.id) }}
+                onKeyDown={(event) => { handleSubTabKeyDown(index, event) }}
+              >
+                <span>{item.label}</span>
+                {item.count !== undefined && <span className="dsh_wb_tabCount">{item.count}</span>}
+                {item.attention === true && <span className="dsh_wb_tabDot" aria-hidden="true" />}
+              </button>
+            )
+          })}
         </div>
-        <div className="dsh_wb_capBarRight">
-          <div className="dsh_wb_seg" role="tablist" aria-label={t('wb.tab.capabilities')}>
-            {subTabs.map((item, index) => {
-              const selected = subTab === item.id
-              return (
-                <button
-                  key={item.id}
-                  id={`dsh-wb-cap-tab-${item.id}`}
-                  type="button"
-                  role="tab"
-                  tabIndex={selected ? 0 : -1}
-                  aria-selected={selected ? 'true' : 'false'}
-                  aria-controls={selected ? activePanelId : undefined}
-                  className={`dsh_wb_segBtn ${selected ? 'is-selected' : ''}`}
-                  onClick={() => { onSelectSubTab(item.id) }}
-                  onKeyDown={(event) => { handleSubTabKeyDown(index, event) }}
-                >
-                  <span>{item.label}</span>
-                  {item.count !== undefined && <span className="dsh_wb_segCount">{item.count}</span>}
-                  {item.attention === true && <span className="dsh_wb_tabDot" aria-hidden="true" />}
-                </button>
-              )
-            })}
-          </div>
+        <div className="dsh_wb_subTabActions">
+          {subTab === 'all' && mode === 'server' && onOpenSkillChat !== undefined && (
+            <button
+              type="button"
+              className="dsh_wb_btn"
+              onClick={() => {
+                void onOpenSkillChat().then((res) => {
+                  if (!res.ok) {
+                    const text = res.reason === 'draft-exists'
+                      ? t('wb.skills.chatDraftExists')
+                      : res.reason === 'unavailable'
+                        ? t('wb.skills.chatUnavailable')
+                        : (res.message ?? t('wb.skills.chatUnavailable'))
+                    setFeedback({ text, isError: res.reason === 'failed' })
+                  }
+                })
+              }}
+            >
+              {t('wb.skills.chatSubmitBtn')}
+            </button>
+          )}
+          {subTab === 'all' && mode === 'server' && onSubmitSkill !== undefined && (
+            <button
+              type="button"
+              className="dsh_wb_btn"
+              onClick={() => {
+                setOpenSubmitEpoch((n) => n + 1)
+                onSelectSubTab('skills')
+              }}
+            >
+              {t('wb.skills.submitBtn')}
+            </button>
+          )}
           <Tooltip label={t('wb.refresh')}>
             <button
               type="button"
@@ -294,6 +319,20 @@ export function CapabilitiesTab({
               <RefreshIcon size={15} />
             </button>
           </Tooltip>
+        </div>
+      </div>
+
+      <div className="dsh_wb_capBar">
+        <div className="dsh_wb_searchWrap">
+          <span className="dsh_wb_searchIcon"><SearchIcon /></span>
+          <input
+            type="search"
+            className="dsh_wb_input has-icon"
+            value={query}
+            aria-label={t('wb.cap.searchPlaceholder')}
+            placeholder={t('wb.cap.searchPlaceholder')}
+            onChange={(event) => { setQuery(event.target.value) }}
+          />
         </div>
       </div>
 
@@ -533,6 +572,7 @@ export function CapabilitiesTab({
           t={t}
           embedded
           externalQuery={query}
+          openSubmitEpoch={openSubmitEpoch}
           onRefresh={onRefreshSkills}
           onToggleSkill={onToggleSkill}
           onSubmitSkill={onSubmitSkill}

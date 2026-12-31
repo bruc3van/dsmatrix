@@ -8,7 +8,7 @@ export interface SettingsNavItem {
 }
 
 export interface SettingsShellProps {
-  variant: 'tabs' | 'pills'
+  variant: 'tabs' | 'pills' | 'underline'
   navLabel: string
   items: readonly SettingsNavItem[]
   activeSection: SettingsSectionId
@@ -51,12 +51,16 @@ export function SettingsShell({
   const activeTabId = `dsh-wb-settings-tab-${activeSection}`
   const panelId = `dsh-wb-settings-panel-${activeSection}`
   const isTabs = variant === 'tabs'
+  const isUnderline = variant === 'underline'
+  const rowClass = isTabs ? 'dsh_wb_tabsRow' : isUnderline ? 'dsh_wb_subTabsRow' : 'dsh_wb_settingsPillsRow'
+  const listClass = isTabs ? 'dsh_wb_tabs' : isUnderline ? 'dsh_wb_subTabs' : 'dsh_wb_settingsPills'
+  const itemClass = isTabs ? 'dsh_wb_tab' : isUnderline ? 'dsh_wb_subTab' : 'dsh_wb_filterPill'
 
   return (
     <>
-      <div className={isTabs ? 'dsh_wb_tabsRow' : 'dsh_wb_settingsPillsRow'}>
+      <div className={rowClass}>
         <div
-          className={isTabs ? 'dsh_wb_tabs' : 'dsh_wb_settingsPills'}
+          className={listClass}
           role="tablist"
           aria-label={navLabel}
         >
@@ -72,7 +76,7 @@ export function SettingsShell({
                 tabIndex={selected ? 0 : -1}
                 aria-selected={selected ? 'true' : 'false'}
                 aria-controls={selected ? panelId : undefined}
-                className={`${isTabs ? 'dsh_wb_tab' : 'dsh_wb_filterPill'} ${selected ? 'is-active' : ''}`}
+                className={`${itemClass} ${selected ? 'is-active' : ''}`}
                 onClick={() => { onSelectSection(item.id) }}
                 onKeyDown={(event) => { handleKeyDown(index, event) }}
               >

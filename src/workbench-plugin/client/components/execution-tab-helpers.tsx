@@ -1,3 +1,4 @@
+import { isNodeDispatchable } from '../shared/workbench-helpers.ts'
 import type { ApprovalItem, ComputerNodeItem, MemberRunArtifactItem, TranslateFn } from '../types.ts'
 
 export const ON_DEMAND_CLOUD_NODE_ID = 'cloud-workspace:on-demand'
@@ -6,12 +7,7 @@ export function isOnDemandCloudNode(node: ComputerNodeItem): boolean {
   return node.workspaceProvisioning === 'on_demand' || node.deviceId === ON_DEMAND_CLOUD_NODE_ID
 }
 
-export function isDispatchableNode(node: ComputerNodeItem): boolean {
-  return node.remoteDispatchEnabled && (
-    node.online
-    || (node.deviceKind === 'web_managed' && node.workspaceStatus === 'sleeping')
-  )
-}
+export { isNodeDispatchable as isDispatchableNode }
 
 export function formatNodeDisplayName(node: ComputerNodeItem, t: TranslateFn): string {
   return isOnDemandCloudNode(node) ? t('wb.exec.nodeOnDemandTitle') : node.hostname
@@ -56,6 +52,7 @@ export interface QuestionDraft {
 export type PendingConfirm =
   | { kind: 'cancel_run'; runId: string }
   | { kind: 'cancel_takeover'; item: ApprovalItem }
+  | { kind: 'emergency_stop' }
 
 export type RunSemanticFilter = 'all' | 'active' | 'succeeded' | 'abnormal'
 

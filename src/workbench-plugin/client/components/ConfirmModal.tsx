@@ -21,8 +21,8 @@ export interface ConfirmModalProps {
 }
 
 interface EventTargetWindow {
-  addEventListener?: (type: string, listener: (event: KeyboardEventLike) => void) => void
-  removeEventListener?: (type: string, listener: (event: KeyboardEventLike) => void) => void
+  addEventListener?: (type: string, listener: (event: KeyboardEventLike) => void, capture?: boolean) => void
+  removeEventListener?: (type: string, listener: (event: KeyboardEventLike) => void, capture?: boolean) => void
 }
 
 interface KeyboardEventLike {
@@ -30,6 +30,7 @@ interface KeyboardEventLike {
   shiftKey?: boolean
   preventDefault?: () => void
   stopPropagation?: () => void
+  stopImmediatePropagation?: () => void
 }
 
 interface FocusableElementLike {
@@ -146,6 +147,7 @@ export function ConfirmModal({
       if (event.key === 'Escape') {
         event.preventDefault?.()
         event.stopPropagation?.()
+        event.stopImmediatePropagation?.()
         if (!busy) onCancel()
         return
       }
@@ -173,9 +175,9 @@ export function ConfirmModal({
         first?.focus?.()
       }
     }
-    target.addEventListener('keydown', handleKeyDown)
+    target.addEventListener('keydown', handleKeyDown, true)
     return () => {
-      target.removeEventListener?.('keydown', handleKeyDown)
+      target.removeEventListener?.('keydown', handleKeyDown, true)
     }
   }, [open, busy, onCancel])
 
@@ -185,7 +187,7 @@ export function ConfirmModal({
 
   const modalNode = (
     <div
-      className="dsh_wb_modalBackdrop"
+      className="dsh_wb_modalBackdrop is-confirm"
       role="presentation"
       onPointerDown={(event) => {
         backdropPointerDownRef.current = event !== undefined && event.target === event.currentTarget

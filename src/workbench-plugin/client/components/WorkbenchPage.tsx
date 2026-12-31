@@ -1,18 +1,20 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { describeAgentRuntime } from '../shared/agent-runtime-copy.ts'
+import { shouldShowKnowledgeTab, shouldShowTasksTab } from '../shared/workbench-helpers.ts'
 import {
   isSettingsSectionTab,
   resolveSettingsSectionFromTab,
   type CapabilitiesSubTab,
   type ExecutionDispatchDraft,
+  type ExecutionPresenceSnapshot,
   type ExecutionSubTab,
   type SettingsSectionId,
   type WorkbenchTabId,
 } from '../bridge.ts'
-import { PinIcon, type UseWorkbenchHook } from '../icons.tsx'
+import { PinIcon, SettingsGearIcon, type UseWorkbenchHook } from '../icons.tsx'
 import type { CompanyMcpItem, CompanyPluginItemView, CompanySkillItem, DesktopBridge, TranslateFn, WorkbenchKnowledgeActions } from '../types.ts'
 import { CapabilitiesTab } from './CapabilitiesTab.tsx'
-import { EnterpriseClientSettingsTab, PersonalDesktopPage, WorkbenchFooter } from './DesktopSettingsTab.tsx'
+import { EnterpriseClientSettingsTab, hasAccountAttention, hasGeneralAttention, hasUpdateAttention, PersonalDesktopPage, WorkbenchFooter } from './DesktopSettingsTab.tsx'
 import { ExecutionApprovalsTab } from './ExecutionApprovalsTab.tsx'
 import { KnowledgeTab } from './KnowledgeTab.tsx'
 import { OverviewTab } from './OverviewTab.tsx'
@@ -33,6 +35,9 @@ export interface WorkbenchPageProps {
   onClearQuotaHighlight?: (epoch?: number) => void
   onFocusRun?: (runId: string) => void
   onClearFocusedRun?: (runId?: string) => void
+  onSetExecutionPresence?: (presence: ExecutionPresenceSnapshot) => void
+  onUpdatePendingApprovalsCount?: (count: number) => void
+  onReloadEnterpriseExtras?: () => Promise<void>
   onRefreshStatus: () => Promise<void>
   onRepinToSidebar: () => void
   onLoadSkills: () => Promise<void>
@@ -64,11 +69,13 @@ export function WorkbenchPage({
   onSelectSettingsSection,
   onSelectCapabilitiesSubTab,
   onSelectExecutionSubTab,
-  onOpenExecutionDispatch,
   onClearExecutionDispatchDraft,
   onClearQuotaHighlight,
   onFocusRun,
   onClearFocusedRun,
+  onSetExecutionPresence,
+  onUpdatePendingApprovalsCount,
+  onReloadEnterpriseExtras,
   onRefreshStatus,
   onRepinToSidebar,
   onLoadSkills,
@@ -100,6 +107,7 @@ export function WorkbenchPage({
   const quotaHighlightEpoch = useWorkbench(s => s.quotaHighlightEpoch)
   const status = useWorkbench(s => s.status)
   const statusError = useWorkbench(s => s.statusError)
+  const update = useWorkbench(s => s.update)
   const sidebarPinned = useWorkbench(s => s.sidebarPinned)
   const skills = useWorkbench(s => s.skills)
   const skillsLoaded = useWorkbench(s => s.skillsLoaded)
@@ -123,6 +131,8 @@ export function WorkbenchPage({
   const accountError = useWorkbench(s => s.accountError)
   const workspaceSummary = useWorkbench(s => s.workspaceSummary)
   const sessionsCatalog = useWorkbench(s => s.sessionsCatalog)
+  const computerNodes = useWorkbench(s => s.computerNodes)
+  const executionPresence = useWorkbench(s => s.executionPresence)
   const knowledgeAvailable = useWorkbench(s => s.knowledgeAvailable)
   const knowledgeSyncing = useWorkbench(s => s.knowledgeSyncing)
   const knowledgeAuthError = useWorkbench(s => s.knowledgeAuthError)
@@ -133,11 +143,14 @@ export function WorkbenchPage({
   const [busyAction, setBusyAction] = useState<'sync' | 'use-personal' | 'sign-out' | 'sign-out-confirmed' | null>(null)
   const [banner, setBanner] = useState<{ text: string; isError: boolean } | null>(null)
   const [execSyncEpoch, setExecSyncEpoch] = useState<number>(0)
-  const [pendingApprovalsCount, setPendingApprovalsCount] = useState<number>(0)
+  const [polledApprovalsCount, setPolledApprovalsCount] = useState<number | null>(null)
   const approvalsSeqRef = useRef<number>(0)
+  const onUpdatePendingApprovalsCountRef = useRef(onUpdatePendingApprovalsCount)
+  onUpdatePendingApprovalsCountRef.current = onUpdatePendingApprovalsCount
   const handlePendingApprovalsChange = useCallback((count: number) => {
     approvalsSeqRef.current = (approvalsSeqRef.current ?? 0) + 1
-    setPendingApprovalsCount(count)
+    setPolledApprovalsCount(count)
+    onUpdatePendingApprovalsCountRef.current?.(count)
   }, [])
   const mountedRef = useRef(true)
   const syncTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -203,12 +216,13 @@ export function WorkbenchPage({
       approvalsSeqRef.current = seq
       let res: Awaited<ReturnType<NonNullable<typeof bridge.connection.enterpriseApprovals>>> | null = null
       try {
-        res = await bridge.connection.enterpriseApprovals?.('pending') ?? null
+        res = await bridge.connection.enterpriseApprovals?.('pending', { limit: 20, sort: 'expires_asc' }) ?? null
       } catch (_ignorePollErr) {
         // Keep previous badge count when transient poll fails.
       }
-      if (active && seq === approvalsSeqRef.current && res && Array.isArray(res.approvals)) {
-        setPendingApprovalsCount(res.approvals.length)
+      if (active && seq === approvalsSeqRef.current && res !== null && res.ok !== false && Array.isArray(res.approvals)) {
+        setPolledApprovalsCount(res.approvals.length)
+        onUpdatePendingApprovalsCountRef.current?.(res.approvals.length)
       }
     }
     void pollPending()
@@ -246,13 +260,14 @@ export function WorkbenchPage({
                 error: err instanceof Error ? err.message : String(err),
               }))
             : Promise.resolve(undefined)
-          const [, , , , , , kbRes] = await Promise.all([
+          const [, , , , , , , kbRes] = await Promise.all([
             onLoadSkills(),
             onLoadMcps(),
             onLoadPlugins?.(),
             onLoadQuotas(),
             onLoadAccount?.(),
             onLoadSessions?.(),
+            onReloadEnterpriseExtras?.(),
             kbSyncPromise,
           ])
           return {
@@ -322,6 +337,7 @@ export function WorkbenchPage({
     onLoadSessions,
     onLoadSkills,
     onRefreshStatus,
+    onReloadEnterpriseExtras,
     t,
   ])
 
@@ -335,6 +351,10 @@ export function WorkbenchPage({
 
   const handleOpenAbout = useCallback(() => {
     handleSelectSettingsSection('updates')
+  }, [handleSelectSettingsSection])
+
+  const handleOpenDeviceSettings = useCallback(() => {
+    handleSelectSettingsSection('account')
   }, [handleSelectSettingsSection])
 
   const handleSelectCapabilitiesSubTab = useCallback((subTab: CapabilitiesSubTab) => {
@@ -377,12 +397,44 @@ export function WorkbenchPage({
     )
   }
 
+  const showKnowledgeTab = shouldShowKnowledgeTab({
+    mode: ent.mode,
+    signedIn: ent.user !== undefined,
+    knowledgeEnabled: ent.knowledgeEnabled,
+    knowledgeAvailable,
+    knowledgeAuthError,
+    knowledgeSpacesCount: knowledgeSpaces.length,
+    canCreateSpace: knowledgeCreationPolicy?.enabled === true,
+  })
+  const nodesList = Array.isArray(computerNodes) ? computerNodes : []
+  const presence = executionPresence ?? {
+    loaded: false,
+    pendingApprovals: 0,
+    totalRuns: 0,
+    totalOwnedServiceRuns: 0,
+    totalSchedules: 0,
+    totalOwnedServiceJobs: 0,
+  }
+  const effectivePendingApprovals = polledApprovalsCount ?? presence.pendingApprovals
+  const localRemoteEnabled = status.allowRemoteDispatch === true || status.computerNodeMode === true
+  const showTasksTab = shouldShowTasksTab({
+    mode: ent.mode,
+    signedIn: ent.user !== undefined,
+    cloudExecutionEnabled: ent.workspace?.cloudExecutionEnabled,
+    remoteNodesCount: nodesList.filter(n => n.remoteDispatchEnabled).length + (localRemoteEnabled ? 1 : 0),
+    hasRuns: presence.totalRuns > 0,
+    hasApprovals: effectivePendingApprovals > 0,
+    hasOwnedService: presence.totalOwnedServiceRuns > 0 || presence.totalOwnedServiceJobs > 0,
+    hasSchedules: presence.totalSchedules > 0,
+    personalScheduleEnabled: ent.schedule?.personalEnabled,
+  })
+
   const activeEnterpriseTab: 'overview' | 'capabilities' | 'knowledge' | 'execution' | 'client' =
     activeTab === 'capabilities' || activeTab === 'skills' || activeTab === 'mcps' || activeTab === 'plugins'
       ? 'capabilities'
-      : activeTab === 'knowledge' && ent.mode === 'server'
+      : activeTab === 'knowledge' && showKnowledgeTab
         ? 'knowledge'
-        : activeTab === 'execution' && ent.mode === 'server'
+        : activeTab === 'execution' && showTasksTab
           ? 'execution'
           : activeTab === 'client' || isSettingsSectionTab(activeTab)
             ? 'client'
@@ -395,7 +447,7 @@ export function WorkbenchPage({
 
   const effectiveSettingsSection: SettingsSectionId = resolveSettingsSectionFromTab(
     activeTab,
-    settingsSection ?? 'general',
+    settingsSection ?? 'account',
   )
 
   const problems = ent.problems ?? []
@@ -420,32 +472,53 @@ export function WorkbenchPage({
 
   const runtimeAttention = status.agentRuntime !== undefined
     && describeAgentRuntime(status.agentRuntime, chinese).attention
+  const isDesktopEnv = status.runtimeEnvironment === undefined || status.runtimeEnvironment === 'desktop'
+  const settingsAttention = isDesktopEnv && (
+    runtimeAttention
+    || hasUpdateAttention(update)
+    || hasGeneralAttention(status)
+    || hasAccountAttention(status)
+  )
   const pluginsList = Array.isArray(plugins) ? plugins : []
   const capabilitiesAttention = pluginsList.some(p => p.lastError !== undefined || isPluginActionRequired(p))
-  const capabilitiesLoaded = skillsLoaded || mcpsLoaded || pluginsLoaded
-  const capabilitiesCount = (skillsLoaded ? skills.length : 0) + (mcpsLoaded ? mcps.length : 0) + (pluginsLoaded ? pluginsList.length : 0)
 
-  const tabs: Array<{ id: 'overview' | 'capabilities' | 'knowledge' | 'execution' | 'client'; label: string; count?: number; countTone?: 'warn'; attention?: boolean }> = [
+  const tabs: Array<{ id: 'overview' | 'capabilities' | 'knowledge' | 'execution'; label: string; count?: number; countTone?: 'warn'; attention?: boolean }> = [
     { id: 'overview', label: t('wb.tab.overview') },
-    { id: 'capabilities', label: t('wb.tab.capabilities'), count: capabilitiesLoaded ? capabilitiesCount : undefined, attention: capabilitiesAttention },
-    ...(ent.mode === 'server'
-      ? [
-          { id: 'knowledge' as const, label: t('wb.tab.knowledge'), count: knowledgeAvailable ? knowledgeSpaces.length : undefined },
-          {
-            id: 'execution' as const,
-            label: t('wb.tab.execution'),
-            count: pendingApprovalsCount > 0 ? pendingApprovalsCount : undefined,
-            countTone: pendingApprovalsCount > 0 ? 'warn' as const : undefined,
-          },
-        ]
+    ...(showTasksTab
+      ? [{
+          id: 'execution' as const,
+          label: t('wb.tab.execution'),
+          count: effectivePendingApprovals > 0 ? effectivePendingApprovals : undefined,
+          countTone: effectivePendingApprovals > 0 ? 'warn' as const : undefined,
+        }]
       : []),
-    { id: 'client', label: t('wb.tab.client'), attention: runtimeAttention },
+    ...(showKnowledgeTab
+      ? [{ id: 'knowledge' as const, label: t('wb.tab.knowledge') }]
+      : []),
+    { id: 'capabilities', label: t('wb.tab.capabilities'), attention: capabilitiesAttention },
   ]
+
+  const handleTopTabKeyDown = (index: number, event: KeyboardEvent<HTMLButtonElement>): void => {
+    const count = tabs.length
+    if (count === 0) return
+    let nextIndex: number | null = null
+    if (event.key === 'ArrowRight') nextIndex = (index + 1) % count
+    else if (event.key === 'ArrowLeft') nextIndex = (index - 1 + count) % count
+    else if (event.key === 'Home') nextIndex = 0
+    else if (event.key === 'End') nextIndex = count - 1
+    if (nextIndex === null) return
+    const nextTab = tabs[nextIndex]
+    if (nextTab === undefined) return
+    event.preventDefault()
+    onSelectTab(nextTab.id)
+    const buttons = event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]')
+    buttons?.[nextIndex]?.focus()
+  }
 
   return (
     <div className="dsh_wb_page">
       <div className="dsh_wb_scroll">
-        <div className="dsh_wb_container">
+        <div className={`dsh_wb_container${activeEnterpriseTab === 'knowledge' ? ' is-wide' : ''}`}>
           <header className="dsh_wb_header" data-window-drag>
             <div className="dsh_wb_heading">
               <h1 className="dsh_wb_title">{headerTitle}</h1>
@@ -482,26 +555,39 @@ export function WorkbenchPage({
               {ent.mode === 'server' && (
                 <button
                   type="button"
-                  className={`dsh_wb_btn ${activeEnterpriseTab === 'overview' ? 'is-primary' : ''}`}
+                  className={`dsh_wb_btn ${activeEnterpriseTab === 'overview' && effectivePendingApprovals === 0 ? 'is-primary' : ''}`}
                   disabled={busyAction !== null}
                   onClick={() => { void handleAction('sync') }}
                 >
                   {busyAction === 'sync' ? t('wb.syncing') : t('wb.syncNow')}
                 </button>
               )}
+              <button
+                type="button"
+                aria-label={t('wb.settingsAria')}
+                aria-current={activeEnterpriseTab === 'client' ? 'page' : undefined}
+                className={`dsh_wb_btn dsh_wb_settingsBtn${activeEnterpriseTab === 'client' ? ' is-active' : ''}`}
+                onClick={() => { onSelectTab('client') }}
+              >
+                <SettingsGearIcon size={15} />
+                <span>{t('wb.settingsBtn')}</span>
+                {settingsAttention && <span className="dsh_wb_tabDot" aria-hidden="true" />}
+              </button>
             </div>
           </header>
 
           <div className="dsh_wb_tabsRow">
             <div className="dsh_wb_tabs" role="tablist">
-              {tabs.map(tab => (
+              {tabs.map((tab, index) => (
                 <button
                   key={tab.id}
                   type="button"
                   role="tab"
+                  tabIndex={activeEnterpriseTab === tab.id || (activeEnterpriseTab === 'client' && index === 0) ? 0 : -1}
                   aria-selected={activeEnterpriseTab === tab.id ? 'true' : 'false'}
                   className={`dsh_wb_tab ${activeEnterpriseTab === tab.id ? 'is-active' : ''}`}
                   onClick={() => { onSelectTab(tab.id) }}
+                  onKeyDown={(event) => { handleTopTabKeyDown(index, event) }}
                 >
                   <span>{tab.label}</span>
                   {tab.count !== undefined && (
@@ -532,14 +618,12 @@ export function WorkbenchPage({
                 accountLoading={accountLoading}
                 accountError={accountError}
                 workspaceSummary={workspaceSummary}
-                sessionsCatalog={sessionsCatalog}
+                pendingApprovalsCount={effectivePendingApprovals}
                 chinese={chinese}
                 t={t}
                 onSelectTab={onSelectTab}
                 onSelectSettingsSection={handleSelectSettingsSection}
-                onDispatchSession={onOpenExecutionDispatch}
                 onRefreshQuotas={onLoadQuotas}
-                onRefreshSessions={onLoadSessions}
                 onClearQuotaHighlight={onClearQuotaHighlight}
                 bridge={bridge}
               />
@@ -576,7 +660,7 @@ export function WorkbenchPage({
                 onOpenSkillChat={onOpenSkillChat}
               />
             )}
-            {activeEnterpriseTab === 'knowledge' && ent.mode === 'server' && (
+            {activeEnterpriseTab === 'knowledge' && showKnowledgeTab && (
               <KnowledgeTab
                 available={knowledgeAvailable}
                 syncing={knowledgeSyncing}
@@ -588,13 +672,16 @@ export function WorkbenchPage({
                 t={t}
               />
             )}
-            {activeEnterpriseTab === 'execution' && ent.mode === 'server' && (
+            {activeEnterpriseTab === 'execution' && showTasksTab && (
               <ExecutionApprovalsTab
                 status={status}
                 sessionsCatalog={sessionsCatalog}
+                currentDeviceId={account?.currentDeviceId}
+                chinese={chinese}
                 syncEpoch={execSyncEpoch}
                 subTab={executionSubTab}
                 onSelectSubTab={onSelectExecutionSubTab}
+                onOpenDeviceSettings={handleOpenDeviceSettings}
                 dispatchDraft={dispatchDraft}
                 onClearDispatchDraft={onClearExecutionDispatchDraft}
                 focusedRunId={focusedRunId}
@@ -604,6 +691,7 @@ export function WorkbenchPage({
                 bridge={bridge}
                 onRefreshStatus={onRefreshStatus}
                 onPendingApprovalsChange={handlePendingApprovalsChange}
+                onExecutionPresenceChange={onSetExecutionPresence}
               />
             )}
             {activeEnterpriseTab === 'client' && (

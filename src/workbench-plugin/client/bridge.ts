@@ -1,149 +1,40 @@
+import {
+  createInitialWorkbenchState,
+  createStore,
+  isSettingsSectionTab,
+  resolveSettingsSectionFromTab,
+  type CapabilitiesSubTab,
+  type ExecutionDispatchDraft,
+  type ExecutionPresenceSnapshot,
+  type ExecutionSubTab,
+  type SettingsSectionId,
+  type WorkbenchStoreState,
+  type WorkbenchTabId,
+} from './bridge-state.ts'
 import type {
-  CompanyMcpItem,
   CompanyPluginItemView,
-  CompanyQuotaItem,
-  CompanySkillItem,
-  CompanySkillSubmissionItem,
+  ComputerNodeItem,
   ConnectionStatus,
   CrossDeviceSessionItem,
   DesktopBridge,
-  EnterpriseAccountOverview,
   MemberWorkspaceSummaryView,
+  PersonalImStatusView,
   RemoteWorkbenchApi,
   RemoteWorkbenchResult,
   SecurityGuardStateView,
-  SnapshotSource,
   UpdateState,
-  WorkbenchKnowledgeCreationPolicy,
-  WorkbenchKnowledgeSpace,
 } from './types.ts'
 
-export type SettingsSectionId = 'general' | 'security' | 'runtime' | 'account' | 'diagnostics' | 'updates'
-
-export type CapabilitiesSubTab = 'all' | 'skills' | 'mcps' | 'plugins'
-
-export type ExecutionSubTab = 'tasks' | 'nodes' | 'im'
-
-export interface ExecutionDispatchDraft {
-  deviceId: string
-  sessionId: string
-}
-
-export type WorkbenchTabId =
-  | 'overview'
-  | 'capabilities'
-  | 'skills'
-  | 'mcps'
-  | 'plugins'
-  | 'knowledge'
-  | 'execution'
-  | 'quotas'
-  | 'client'
-  | 'connection'
-  | 'general'
-  | 'security'
-  | 'runtime'
-  | 'account'
-  | 'enterprise'
-  | 'diagnostics'
-  | 'updates'
-
-export function resolveSettingsSectionFromTab(tab: WorkbenchTabId, fallback: SettingsSectionId): SettingsSectionId {
-  switch (tab) {
-    case 'connection':
-    case 'general':
-      return 'general'
-    case 'security':
-      return 'security'
-    case 'runtime':
-      return 'runtime'
-    case 'enterprise':
-    case 'account':
-      return 'account'
-    case 'diagnostics':
-      return 'diagnostics'
-    case 'updates':
-      return 'updates'
-    default:
-      return fallback
-  }
-}
-
-export function isSettingsSectionTab(tab: WorkbenchTabId): boolean {
-  return tab === 'connection'
-    || tab === 'general'
-    || tab === 'security'
-    || tab === 'runtime'
-    || tab === 'enterprise'
-    || tab === 'account'
-    || tab === 'diagnostics'
-    || tab === 'updates'
-}
-
-export interface WorkbenchStoreState {
-  status: ConnectionStatus | null
-  statusError: string | null
-  update: UpdateState | null
-  activeTab: WorkbenchTabId
-  settingsSection: SettingsSectionId
-  capabilitiesSubTab: CapabilitiesSubTab
-  executionSubTab: ExecutionSubTab
-  dispatchDraft: ExecutionDispatchDraft | null
-  focusedRunId: string | null
-  quotaHighlightEpoch: number
-  sidebarPinned: boolean
-  skills: CompanySkillItem[]
-  skillsLoading: boolean
-  skillsLoaded: boolean
-  skillsError: string | null
-  skillSubmissions: CompanySkillSubmissionItem[]
-  skillSubmissionsLoaded: boolean
-  mcps: CompanyMcpItem[]
-  mcpsLoading: boolean
-  mcpsLoaded: boolean
-  mcpsError: string | null
-  plugins: CompanyPluginItemView[]
-  pluginsLoading: boolean
-  pluginsLoaded: boolean
-  pluginsError: string | null
-  quotas: CompanyQuotaItem[]
-  quotasTimeZone: string
-  quotasLoading: boolean
-  quotasLoaded: boolean
-  quotasError: string | null
-  account: EnterpriseAccountOverview | null
-  accountLoading: boolean
-  accountError: string | null
-  workspaceSummary: MemberWorkspaceSummaryView | null
-  sessionsCatalog: CrossDeviceSessionItem[]
-  sessionsCatalogLoading: boolean
-  sessionsCatalogLoaded: boolean
-  knowledgeAvailable: boolean
-  knowledgeSyncing: boolean
-  knowledgeAuthError: string | null
-  knowledgeSpaces: WorkbenchKnowledgeSpace[]
-  knowledgeCreationPolicy: WorkbenchKnowledgeCreationPolicy | null
-}
-
-function createStore<T>(initial: T): SnapshotSource<T> & { set(next: T): void; patch(partial: Partial<T>): void } {
-  let value = initial
-  const listeners = new Set<() => void>()
-  const set = (next: T): void => {
-    if (Object.is(value, next)) return
-    value = next
-    for (const listener of [...listeners]) listener()
-  }
-  return {
-    getSnapshot: () => value,
-    subscribe: (listener) => {
-      listeners.add(listener)
-      return () => { listeners.delete(listener) }
-    },
-    set,
-    patch: (partial) => {
-      set({ ...value, ...partial })
-    },
-  }
+export {
+  isSettingsSectionTab,
+  resolveSettingsSectionFromTab,
+  type CapabilitiesSubTab,
+  type ExecutionDispatchDraft,
+  type ExecutionPresenceSnapshot,
+  type ExecutionSubTab,
+  type SettingsSectionId,
+  type WorkbenchStoreState,
+  type WorkbenchTabId,
 }
 
 export function getDesktopBridge(): DesktopBridge | undefined {
@@ -281,11 +172,11 @@ export function createRemoteWorkbenchBridge(remote: RemoteWorkbenchApi): Desktop
       pollEnterpriseWeixinQr: async (qrId) => remote.pollPersonalWeixinQr ? unwrapRemoteResult(await remote.pollPersonalWeixinQr(qrId)) : { ok: false, error: 'unsupported' },
       unbindEnterpriseImAccount: async (accountId) => remote.unbindPersonalImAccount ? unwrapRemoteResult(await remote.unbindPersonalImAccount(accountId)) : { ok: false, error: 'unsupported' },
       enterpriseSchedules: async (options) => remote.listSchedules ? unwrapRemoteResult(await remote.listSchedules(options)) : { ok: true, schedules: [], ownedServiceJobs: [] },
-      enterpriseRuns: async (status) => remote.listRuns ? unwrapRemoteResult(await remote.listRuns(status)) : { ok: true, runs: [], ownedServiceRuns: [] },
+      enterpriseRuns: async (status, options) => remote.listRuns ? unwrapRemoteResult(await remote.listRuns(status, options)) : { ok: true, runs: [], ownedServiceRuns: [] },
       enterpriseRunDetail: async (runId, options) => remote.getRunDetail ? unwrapRemoteResult(await remote.getRunDetail(runId, options)) : { ok: false, error: 'unsupported' },
       createEnterpriseRun: async (payload) => remote.createRun ? unwrapRemoteResult(await remote.createRun(payload)) : { ok: false, error: 'unsupported' },
       cancelEnterpriseRun: async (runId, reason) => remote.cancelRun ? unwrapRemoteResult(await remote.cancelRun(runId, reason)) : { ok: false, error: 'unsupported' },
-      enterpriseApprovals: async (status) => remote.listApprovals ? unwrapRemoteResult(await remote.listApprovals(status)) : { ok: true, approvals: [] },
+      enterpriseApprovals: async (status, options) => remote.listApprovals ? unwrapRemoteResult(await remote.listApprovals(status, options)) : { ok: true, approvals: [] },
       decideEnterpriseApproval: async (id, payload) => remote.decideApproval ? unwrapRemoteResult(await remote.decideApproval(id, payload)) : { ok: false, error: 'unsupported' },
       enterpriseApprovalScreenshot: async (id) => remote.getApprovalScreenshot ? unwrapRemoteResult(await remote.getApprovalScreenshot(id)) : { ok: true, dataUrl: null },
       openEnterpriseTakeoverVnc: async (approvalId) => {
@@ -342,53 +233,11 @@ export function createRemoteWorkbenchBridge(remote: RemoteWorkbenchApi): Desktop
 }
 
 export function createWorkbenchController(bridge: DesktopBridge) {
-  const store = createStore<WorkbenchStoreState>({
-    status: null,
-    statusError: null,
-    update: null,
-    activeTab: 'overview',
-    settingsSection: 'general',
-    capabilitiesSubTab: 'all',
-    executionSubTab: 'tasks',
-    dispatchDraft: null,
-    focusedRunId: null,
-    quotaHighlightEpoch: 0,
-    sidebarPinned: true,
-    skills: [],
-    skillsLoading: false,
-    skillsLoaded: false,
-    skillsError: null,
-    skillSubmissions: [],
-    skillSubmissionsLoaded: false,
-    mcps: [],
-    mcpsLoading: false,
-    mcpsLoaded: false,
-    mcpsError: null,
-    plugins: [],
-    pluginsLoading: false,
-    pluginsLoaded: false,
-    pluginsError: null,
-    quotas: [],
-    quotasTimeZone: 'UTC',
-    quotasLoading: false,
-    quotasLoaded: false,
-    quotasError: null,
-    account: null,
-    accountLoading: false,
-    accountError: null,
-    workspaceSummary: null,
-    sessionsCatalog: [],
-    sessionsCatalogLoading: false,
-    sessionsCatalogLoaded: false,
-    knowledgeAvailable: false,
-    knowledgeSyncing: false,
-    knowledgeAuthError: null,
-    knowledgeSpaces: [],
-    knowledgeCreationPolicy: null,
-  })
+  const store = createStore<WorkbenchStoreState>(createInitialWorkbenchState())
 
   let disposed = false
   let updateGeneration = 0
+  let settingsSectionUserSelected = false
 
   interface ResourceLoader<T> {
     run(work: (isCurrent: () => boolean) => Promise<T>): Promise<T>
@@ -424,8 +273,11 @@ export function createWorkbenchController(bridge: DesktopBridge) {
   const accountLoader = createResourceLoader<void>()
   const workspaceLoader = createResourceLoader<void>()
   const sessionsLoader = createResourceLoader<void>()
+  const nodesLoader = createResourceLoader<void>()
+  const personalImLoader = createResourceLoader<void>()
+  const executionPresenceLoader = createResourceLoader<void>()
 
-  const resetEnterpriseResourceCache = (): void => {
+  const invalidateEnterpriseLoaders = (): void => {
     skillsLoader.invalidate()
     submissionsLoader.invalidate()
     mcpsLoader.invalidate()
@@ -434,7 +286,18 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     accountLoader.invalidate()
     workspaceLoader.invalidate()
     sessionsLoader.invalidate()
+    nodesLoader.invalidate()
+    personalImLoader.invalidate()
+    executionPresenceLoader.invalidate()
+  }
+
+  const resetEnterpriseResourceCache = (): void => {
+    invalidateEnterpriseLoaders()
+    settingsSectionUserSelected = false
     store.patch({
+      settingsSection: 'general',
+      dispatchDraft: null,
+      focusedRunId: null,
       skills: [], skillsLoading: false, skillsLoaded: false, skillsError: null,
       mcps: [], mcpsLoading: false, mcpsLoaded: false, mcpsError: null,
       plugins: [], pluginsLoading: false, pluginsLoaded: false, pluginsError: null,
@@ -442,6 +305,16 @@ export function createWorkbenchController(bridge: DesktopBridge) {
       account: null, accountLoading: false, accountError: null,
       workspaceSummary: null,
       sessionsCatalog: [], sessionsCatalogLoading: false, sessionsCatalogLoaded: false,
+      computerNodes: [], computerNodesLoaded: false,
+      personalIm: null, personalImLoaded: false,
+      executionPresence: {
+        loaded: false,
+        pendingApprovals: 0,
+        totalRuns: 0,
+        totalOwnedServiceRuns: 0,
+        totalSchedules: 0,
+        totalOwnedServiceJobs: 0,
+      },
       skillSubmissions: [], skillSubmissionsLoaded: false,
       knowledgeSyncing: false, knowledgeAuthError: null, knowledgeSpaces: [], knowledgeCreationPolicy: null,
     })
@@ -629,6 +502,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
       || snap?.runtimeEnvironment !== 'web_managed'
       || typeof bridge.connection.enterpriseWorkspace !== 'function'
     ) {
+      workspaceLoader.invalidate()
       if (store.getSnapshot().workspaceSummary !== null) {
         store.patch({ workspaceSummary: null })
       }
@@ -649,6 +523,106 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     })
   }
 
+  const loadComputerNodes = async (): Promise<void> => {
+    if (typeof bridge.connection.enterpriseComputerNodes !== 'function') {
+      store.patch({ computerNodes: [], computerNodesLoaded: true })
+      return
+    }
+    return nodesLoader.run(async (isCurrent) => {
+      let res: { ok: boolean; nodes?: ComputerNodeItem[]; error?: string } | undefined
+      try {
+        res = await bridge.connection.enterpriseComputerNodes?.()
+      } catch (_nodesUnavailable) {
+        // Computer nodes stay optional on older servers.
+        if (isCurrent()) store.patch({ computerNodesLoaded: true })
+        return
+      }
+      if (res === undefined || !isCurrent()) return
+      store.patch({
+        computerNodes: res.ok && Array.isArray(res.nodes) ? res.nodes : [],
+        computerNodesLoaded: true,
+      })
+    })
+  }
+
+  const loadPersonalIm = async (): Promise<void> => {
+    if (typeof bridge.connection.enterprisePersonalIm !== 'function') {
+      personalImLoader.invalidate()
+      store.patch({ personalIm: null, personalImLoaded: true })
+      return
+    }
+    return personalImLoader.run(async (isCurrent) => {
+      let res: { ok: boolean; im?: PersonalImStatusView; error?: string } | undefined
+      try {
+        res = await bridge.connection.enterprisePersonalIm?.()
+      } catch (_imUnavailable) {
+        // Personal IM status stays optional when disabled or unsupported.
+        if (isCurrent()) store.patch({ personalIm: null, personalImLoaded: true })
+        return
+      }
+      if (res === undefined || !isCurrent()) return
+      store.patch({
+        personalIm: res.ok && res.im !== undefined ? res.im : null,
+        personalImLoaded: true,
+      })
+    })
+  }
+
+  const loadExecutionPresence = async (): Promise<void> => {
+    const ent = store.getSnapshot().status?.enterprise
+    if (ent?.mode !== 'server' || ent.user === undefined) return
+    return executionPresenceLoader.run(async (isCurrent) => {
+      const [runsRes, approvalsRes, schedRes] = await Promise.all([
+        typeof bridge.connection.enterpriseRuns === 'function'
+          ? bridge.connection.enterpriseRuns(undefined, { limit: 1 }).catch(() => ({ ok: false as const }))
+          : Promise.resolve({ ok: false as const }),
+        typeof bridge.connection.enterpriseApprovals === 'function'
+          ? bridge.connection.enterpriseApprovals('pending', { limit: 20, sort: 'expires_asc' }).catch(() => ({ ok: false as const }))
+          : Promise.resolve({ ok: false as const }),
+        typeof bridge.connection.enterpriseSchedules === 'function'
+          ? bridge.connection.enterpriseSchedules({ limit: 1 }).catch(() => ({ ok: false as const }))
+          : Promise.resolve({ ok: false as const }),
+      ])
+      if (!isCurrent()) return
+      const prev = store.getSnapshot().executionPresence
+      const anyOk = runsRes.ok || approvalsRes.ok || schedRes.ok
+      store.patch({
+        executionPresence: {
+          loaded: prev.loaded || anyOk,
+          pendingApprovals: approvalsRes.ok && Array.isArray(approvalsRes.approvals) ? approvalsRes.approvals.length : prev.pendingApprovals,
+          totalRuns: runsRes.ok && Array.isArray(runsRes.runs) ? runsRes.runs.length : prev.totalRuns,
+          totalOwnedServiceRuns: runsRes.ok && Array.isArray(runsRes.ownedServiceRuns) ? runsRes.ownedServiceRuns.length : prev.totalOwnedServiceRuns,
+          totalSchedules: schedRes.ok && Array.isArray(schedRes.schedules) ? schedRes.schedules.length : prev.totalSchedules,
+          totalOwnedServiceJobs: schedRes.ok && Array.isArray(schedRes.ownedServiceJobs) ? schedRes.ownedServiceJobs.length : prev.totalOwnedServiceJobs,
+        },
+      })
+    })
+  }
+
+  const setExecutionPresence = (next: ExecutionPresenceSnapshot): void => {
+    executionPresenceLoader.invalidate()
+    store.patch({ executionPresence: next })
+  }
+
+  const updatePendingApprovalsCount = (count: number): void => {
+    executionPresenceLoader.invalidate()
+    const prev = store.getSnapshot().executionPresence
+    store.patch({ executionPresence: { ...prev, loaded: true, pendingApprovals: count } })
+  }
+
+  const reloadEnterpriseExtras = async (): Promise<void> => {
+    nodesLoader.invalidate()
+    personalImLoader.invalidate()
+    workspaceLoader.invalidate()
+    executionPresenceLoader.invalidate()
+    await Promise.all([
+      loadComputerNodes(),
+      loadPersonalIm(),
+      loadWorkspaceSummary(),
+      loadExecutionPresence(),
+    ])
+  }
+
   const loadEnterpriseResources = async (): Promise<void> => {
     const snap = store.getSnapshot().status
     const ent = snap?.enterprise
@@ -667,6 +641,9 @@ export function createWorkbenchController(bridge: DesktopBridge) {
         loadWorkspaceSummary(),
         loadSkillSubmissions(),
         loadSessionsCatalog(),
+        loadComputerNodes(),
+        loadPersonalIm(),
+        loadExecutionPresence(),
       ])
     }
   }
@@ -693,6 +670,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     }
     if (isSettingsSectionTab(tab)) {
       const nextSection = resolveSettingsSectionFromTab(tab, snap.settingsSection)
+      settingsSectionUserSelected = true
       store.patch({
         activeTab: isEnterprise ? 'client' : nextSection,
         settingsSection: nextSection,
@@ -700,16 +678,22 @@ export function createWorkbenchController(bridge: DesktopBridge) {
       })
       return
     }
+    if (tab === 'client' && isEnterprise && !settingsSectionUserSelected) {
+      store.patch({ activeTab: 'client', settingsSection: 'account', quotaHighlightEpoch: 0 })
+      return
+    }
     store.patch({ activeTab: tab, quotaHighlightEpoch: 0 })
     if (tab === 'overview') {
       void loadQuotas()
       void loadWorkspaceSummary()
+      void loadExecutionPresence()
     }
   }
 
   const setSettingsSection = (section: SettingsSectionId): void => {
     const ent = store.getSnapshot().status?.enterprise
     const isEnterprise = ent !== undefined && ent.mode !== 'personal'
+    settingsSectionUserSelected = true
     store.patch({
       settingsSection: section,
       activeTab: isEnterprise ? 'client' : section,
@@ -775,10 +759,20 @@ export function createWorkbenchController(bridge: DesktopBridge) {
   const unsubStatus = bridge.connection.subscribe?.((next) => {
     if (disposed) return
     statusLoader.invalidate()
-    const prevEnt = store.getSnapshot().status?.enterprise
+    const prevStatus = store.getSnapshot().status
+    const prevEnt = prevStatus?.enterprise
     const prevRevision = prevEnt?.revision
     const nextEnt = next.enterprise
-    store.patch({ status: next, statusError: null })
+    const enteringEnterprise = (prevEnt === undefined || prevEnt.mode === 'personal')
+      && nextEnt !== undefined && nextEnt.mode !== 'personal'
+    if (enteringEnterprise) {
+      settingsSectionUserSelected = false
+    }
+    store.patch({
+      status: next,
+      statusError: null,
+      ...(enteringEnterprise && !isSettingsSectionTab(store.getSnapshot().activeTab) ? { settingsSection: 'account' } : {}),
+    })
     if (nextEnt === undefined || nextEnt.mode === 'personal') {
       if (prevEnt !== undefined && prevEnt.mode !== 'personal') {
         resetEnterpriseResourceCache()
@@ -793,16 +787,35 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     }
     const modeChanged = prevEnt?.mode !== nextEnt.mode
     const userChanged = prevEnt?.user !== nextEnt.user
+    const revisionChanged = nextEnt.revision !== prevRevision
     const problemsChanged = JSON.stringify(prevEnt?.problems ?? []) !== JSON.stringify(nextEnt.problems ?? [])
+    const nodeModeChanged = prevStatus?.allowRemoteDispatch !== next.allowRemoteDispatch
+      || prevStatus?.computerNodeMode !== next.computerNodeMode
     if (nextEnt.mode === 'file') {
-      if (modeChanged || nextEnt.revision !== prevRevision) void loadEnterpriseResources()
-      else if (problemsChanged) void loadPlugins()
+      if (modeChanged || revisionChanged) {
+        invalidateEnterpriseLoaders()
+        void loadEnterpriseResources()
+      } else if (problemsChanged) {
+        pluginsLoader.invalidate()
+        void loadPlugins()
+      }
     } else if (nextEnt.mode === 'server' && nextEnt.user !== undefined) {
       if (userChanged && prevEnt?.user !== undefined) {
         resetEnterpriseResourceCache()
       }
-      if (modeChanged || userChanged || nextEnt.revision !== prevRevision) void loadEnterpriseResources()
-      else if (problemsChanged) void loadPlugins()
+      if (modeChanged || userChanged || revisionChanged) {
+        invalidateEnterpriseLoaders()
+        void loadEnterpriseResources()
+      } else {
+        if (problemsChanged) {
+          pluginsLoader.invalidate()
+          void loadPlugins()
+        }
+        if (nodeModeChanged) {
+          nodesLoader.invalidate()
+          void loadComputerNodes()
+        }
+      }
     }
   })
 
@@ -835,14 +848,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
 
   const refreshAfterReconnect = async (): Promise<void> => {
     statusLoader.invalidate()
-    skillsLoader.invalidate()
-    submissionsLoader.invalidate()
-    mcpsLoader.invalidate()
-    pluginsLoader.invalidate()
-    quotasLoader.invalidate()
-    accountLoader.invalidate()
-    workspaceLoader.invalidate()
-    sessionsLoader.invalidate()
+    invalidateEnterpriseLoaders()
     const status = await refreshStatus()
     if (status?.enterprise !== undefined && status.enterprise.mode !== 'personal') {
       await loadEnterpriseResources()
@@ -865,6 +871,12 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     loadAccount,
     loadWorkspaceSummary,
     loadSessionsCatalog,
+    loadComputerNodes,
+    loadPersonalIm,
+    loadExecutionPresence,
+    setExecutionPresence,
+    updatePendingApprovalsCount,
+    reloadEnterpriseExtras,
     loadEnterpriseResources,
     setActiveTab,
     setSettingsSection,
@@ -879,14 +891,7 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     dispose: (): void => {
       disposed = true
       statusLoader.invalidate()
-      skillsLoader.invalidate()
-      submissionsLoader.invalidate()
-      mcpsLoader.invalidate()
-      pluginsLoader.invalidate()
-      quotasLoader.invalidate()
-      accountLoader.invalidate()
-      workspaceLoader.invalidate()
-      sessionsLoader.invalidate()
+      invalidateEnterpriseLoaders()
       unsubStatus?.()
       unsubUpdate?.()
     },

@@ -259,6 +259,7 @@ export interface MemberRunItem {
   started_at?: number | string | null
   finishedAt?: number | string | null
   finished_at?: number | string | null
+  cancelled?: boolean | number
   errorSummary?: string | null
   error_summary?: string | null
   artifacts?: MemberRunArtifactItem[]
@@ -372,11 +373,11 @@ export interface RemoteWorkbenchApi {
   getSecurityState(signal?: AbortSignal): Promise<RemoteWorkbenchResult<SecurityGuardStateView>>
   listComputerNodes?(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; nodes?: ComputerNodeItem[]; error?: string }>>
   listSchedules?(options?: { cursor?: string; limit?: number; sourceDeviceId?: string }, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; schedules?: PersonalScheduleItem[]; ownedServiceJobs?: OwnedServiceJobItem[]; hasMore?: boolean; nextCursor?: string | null; totalCount?: number; sourceDevices?: PersonalScheduleSourceDeviceSummary[]; error?: string }>>
-  listRuns?(status?: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; runs?: MemberRunItem[]; ownedServiceRuns?: MemberRunItem[]; error?: string }>>
+  listRuns?(status?: string, options?: { cursor?: string; ownedCursor?: string; limit?: number }, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; runs?: MemberRunItem[]; ownedServiceRuns?: MemberRunItem[]; hasMore?: boolean; nextCursor?: string | null; ownedServiceHasMore?: boolean; ownedServiceNextCursor?: string | null; error?: string }>>
   getRunDetail?(runId: string, options?: { eventOrder?: 'asc' | 'desc'; eventCursor?: string; eventLimit?: number; channel?: string }, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; detail?: unknown; error?: string }>>
   createRun?(payload: { targetDeviceId?: string; targetCloudWorkspace?: boolean; prompt: string; dshSessionId?: string; timeoutSeconds?: number }, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; run?: MemberRunItem; error?: string }>>
   cancelRun?(runId: string, reason?: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; result?: unknown; error?: string }>>
-  listApprovals?(status?: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; approvals?: ApprovalItem[]; error?: string }>>
+  listApprovals?(status?: string, options?: { cursor?: string; limit?: number; sort?: 'created_desc' | 'expires_asc' }, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; approvals?: ApprovalItem[]; hasMore?: boolean; nextCursor?: string | null; error?: string }>>
   decideApproval?(id: string, payload: { action: 'approve' | 'deny' | 'answer' | 'resume' | 'cancel'; note?: string; answers?: Array<{ id: string; selected: string[]; custom?: string }> }, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; approval?: ApprovalItem; error?: string }>>
   requestVncTicket?(id: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; ticket?: string; url?: string; expiresAt?: string; error?: string }>>
   requestArtifactDownloadTicket?(id: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; ticket?: string; url?: string; expiresAt?: string; error?: string }>>
@@ -445,6 +446,8 @@ export interface ConnectionStatus {
     joined?: boolean
     webManaged?: boolean
     workspace?: DesiredWorkspacePolicyView | null
+    schedule?: { personalEnabled?: boolean }
+    knowledgeEnabled?: boolean
     policy?: { models: string[]; defaultModel?: string; deniedTools: string[] }
     branding?: EnterpriseBranding
     problems?: string[]
@@ -682,7 +685,7 @@ export interface WorkbenchKnowledgeActions {
 
 export interface WorkbenchNavigatePayload {
   target: 'workbench' | 'settings'
-  tab?: 'overview' | 'capabilities' | 'skills' | 'mcps' | 'plugins' | 'knowledge' | 'quotas' | 'client' | 'connection' | 'general' | 'security' | 'runtime' | 'account' | 'enterprise' | 'diagnostics' | 'updates'
+  tab?: 'overview' | 'capabilities' | 'skills' | 'mcps' | 'plugins' | 'knowledge' | 'execution' | 'quotas' | 'client' | 'connection' | 'general' | 'security' | 'runtime' | 'account' | 'im' | 'enterprise' | 'diagnostics' | 'updates'
 }
 
 export type DiagnosticsPrivacyLevelView = 'anonymous' | 'enterprise-it'
@@ -805,11 +808,11 @@ export interface DesktopBridge {
     startEnterpriseWeixinQr?(): Promise<{ ok: boolean; session?: PersonalWeixinQrSessionView; error?: string }>
     pollEnterpriseWeixinQr?(qrId: string): Promise<{ ok: boolean; result?: PersonalWeixinQrPollView; error?: string }>
     unbindEnterpriseImAccount?(accountId: string): Promise<{ ok: boolean; error?: string }>
-    enterpriseRuns?(status?: string): Promise<{ ok: boolean; runs?: MemberRunItem[]; ownedServiceRuns?: MemberRunItem[]; error?: string }>
+    enterpriseRuns?(status?: string, options?: { cursor?: string; ownedCursor?: string; limit?: number }): Promise<{ ok: boolean; runs?: MemberRunItem[]; ownedServiceRuns?: MemberRunItem[]; hasMore?: boolean; nextCursor?: string | null; ownedServiceHasMore?: boolean; ownedServiceNextCursor?: string | null; error?: string }>
     enterpriseRunDetail?(runId: string, options?: { eventOrder?: 'asc' | 'desc'; eventCursor?: string; eventLimit?: number; channel?: string }): Promise<{ ok: boolean; detail?: unknown; error?: string }>
     createEnterpriseRun?(payload: { targetDeviceId?: string; targetCloudWorkspace?: boolean; prompt: string; dshSessionId?: string; timeoutSeconds?: number }): Promise<{ ok: boolean; run?: MemberRunItem; error?: string }>
     cancelEnterpriseRun?(runId: string, reason?: string): Promise<{ ok: boolean; result?: unknown; error?: string }>
-    enterpriseApprovals?(status?: string): Promise<{ ok: boolean; approvals?: ApprovalItem[]; error?: string }>
+    enterpriseApprovals?(status?: string, options?: { cursor?: string; limit?: number; sort?: 'created_desc' | 'expires_asc' }): Promise<{ ok: boolean; approvals?: ApprovalItem[]; hasMore?: boolean; nextCursor?: string | null; error?: string }>
     decideEnterpriseApproval?(id: string, payload: { action: 'approve' | 'deny' | 'answer' | 'resume' | 'cancel'; note?: string; answers?: Array<{ id: string; selected: string[]; custom?: string }> }): Promise<{ ok: boolean; approval?: ApprovalItem; error?: string }>
     enterpriseApprovalScreenshot?(id: string): Promise<{ ok: boolean; dataUrl?: string | null; error?: string }>
     openEnterpriseTakeoverVnc?(approvalId: string): Promise<{ ok: boolean; error?: string }>

@@ -112,6 +112,10 @@ export interface EnterpriseStatus {
   policy?: { models: string[]; defaultModel?: string; deniedTools: string[]; agentRuntimePython?: 'bundled' | 'local-first'; agentRuntimePinnedPlatforms?: string[] }
   /** Hosted workspace tier governance & browser pool effective policy (protocol >= 18). */
   workspace?: DesiredState['workspace']
+  /** Personal schedule enablement policy (protocol >= 16). */
+  schedule?: DesiredState['schedule']
+  /** Whether the server authorized any knowledge base access or self-service creation. */
+  knowledgeEnabled?: boolean
   /** Optional organisation branding (app name, workbench title, sanitized SVG logo). */
   branding?: EnterpriseBranding
 }

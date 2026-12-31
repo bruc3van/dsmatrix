@@ -32,6 +32,7 @@ export interface SkillsTabProps {
   t: TranslateFn
   embedded?: boolean
   externalQuery?: string
+  openSubmitEpoch?: number
   onRefresh: () => Promise<void>
   onToggleSkill: (skill: CompanySkillItem, installed: boolean) => Promise<{ saved: boolean; synced?: boolean; error?: string }>
   onSubmitSkill?: (payload: { skillId: string; title: string; description?: string; files: Record<string, string>; note?: string }) => Promise<{ ok: boolean; error?: string }>
@@ -117,6 +118,7 @@ export function SkillsTab({
   t,
   embedded = false,
   externalQuery,
+  openSubmitEpoch = 0,
   onRefresh,
   onToggleSkill,
   onSubmitSkill,
@@ -131,6 +133,14 @@ export function SkillsTab({
   const [feedback, setFeedback] = useState<{ text: string; isError: boolean } | null>(null)
 
   const [submitOpen, setSubmitOpen] = useState(false)
+  const lastSubmitEpochRef = useRef<number>(0)
+  useEffect(() => {
+    if (openSubmitEpoch > 0 && openSubmitEpoch !== lastSubmitEpochRef.current) {
+      lastSubmitEpochRef.current = openSubmitEpoch
+      setSubmitError(null)
+      setSubmitOpen(true)
+    }
+  }, [openSubmitEpoch])
   const [submitMode, setSubmitMode] = useState<SubmitMode>('edit')
   const [skillId, setSkillId] = useState('')
   const [title, setTitle] = useState('')

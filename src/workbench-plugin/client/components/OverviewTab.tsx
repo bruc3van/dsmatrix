@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { describeAgentRuntime } from '../shared/agent-runtime-copy.ts'
-import { formatSessionDisplayTitle } from '../shared/exec-format.ts'
 import { formatQuotaRuleLine } from '../shared/quota-format.ts'
 import { formatDeniedTools } from '../shared/tool-labels.ts'
-import type { ExecutionDispatchDraft, SettingsSectionId, WorkbenchTabId } from '../bridge.ts'
+import { partitionAccountDevices } from '../shared/workbench-helpers.ts'
+import type { SettingsSectionId, WorkbenchTabId } from '../bridge.ts'
 import {
   AccountOrgIcon,
   ChevronRightIcon,
@@ -15,7 +15,6 @@ import type {
   CompanyPluginItemView,
   CompanyQuotaItem,
   ConnectionStatus,
-  CrossDeviceSessionItem,
   DesktopBridge,
   EnterpriseAccountOverview,
   MemberWorkspaceSummaryView,
@@ -37,14 +36,12 @@ export interface OverviewTabProps {
   accountLoading: boolean
   accountError?: string | null
   workspaceSummary?: MemberWorkspaceSummaryView | null
-  sessionsCatalog?: CrossDeviceSessionItem[]
+  pendingApprovalsCount?: number
   chinese: boolean
   t: TranslateFn
   onSelectTab: (tab: WorkbenchTabId) => void
   onSelectSettingsSection?: (section: SettingsSectionId) => void
-  onDispatchSession?: (draft: ExecutionDispatchDraft) => void
   onRefreshQuotas?: () => Promise<void>
-  onRefreshSessions?: () => Promise<void>
   onClearQuotaHighlight?: (epoch?: number) => void
   bridge?: DesktopBridge
 }
@@ -87,20 +84,17 @@ export function OverviewTab({
   accountLoading,
   accountError = null,
   workspaceSummary = null,
-  sessionsCatalog = [],
+  pendingApprovalsCount = 0,
   chinese,
   t,
   onSelectTab,
   onSelectSettingsSection,
-  onDispatchSession,
   onRefreshQuotas,
-  onRefreshSessions,
   onClearQuotaHighlight,
   bridge,
 }: OverviewTabProps) {
   const [quotaFilter, setQuotaFilter] = useState<'all' | 'llm' | 'mcp'>('all')
   const [quotasExpanded, setQuotasExpanded] = useState(false)
-  const [sessionsExpanded, setSessionsExpanded] = useState(false)
   const [quotaHighlighted, setQuotaHighlighted] = useState(false)
   const [secState, setSecState] = useState<SecurityGuardStateView | null>(null)
   const quotaCardRef = useRef<HTMLElement | null>(null)
@@ -193,14 +187,13 @@ export function OverviewTab({
       ? t('wb.overview.secEventCount', { n: recentTotal })
       : t('wb.overview.secNoEvents')
 
-  const currentDevice = account?.devices.find(d => d.current)
-  const desktopDeviceCount = account !== null
-    ? account.devices.filter(d => d.deviceKind === undefined || d.deviceKind === 'desktop').length
-    : 0
-  const deviceSummaryLine = account !== null
+  const hasAccount = account !== null && account !== undefined
+  const currentDevice = hasAccount && Array.isArray(account.devices) ? account.devices.find(d => d.current) : undefined
+  const partitionedDevices = hasAccount && Array.isArray(account.devices) ? partitionAccountDevices(account.devices) : null
+  const deviceSummaryLine = hasAccount && partitionedDevices !== null
     ? (account.deviceLimit.max > 0
-        ? t('wb.overview.devicesLimit', { count: desktopDeviceCount, max: account.deviceLimit.max })
-        : t('wb.overview.devicesUnlimited', { count: account.devices.length }))
+        ? t('wb.overview.devicesLimit', { count: partitionedDevices.quotaDeviceCount, max: account.deviceLimit.max })
+        : t('wb.overview.devicesUnlimited', { count: partitionedDevices.localDevices.length }))
     : accountLoading
       ? t('wb.kpi.loading')
       : ent.user ?? t('wb.defaultOrg')
@@ -211,6 +204,26 @@ export function OverviewTab({
       {problems.length > 0 && (
         <div className="dsh_wb_notice is-err" role="alert">
           {problems.join(chinese ? '；' : '; ')}
+        </div>
+      )}
+
+      {ent.mode === 'server' && pendingApprovalsCount > 0 && (
+        <div className="dsh_wb_approvalBanner" role="status">
+          <div className="dsh_wb_execEmergencyText">
+            <span className="dsh_wb_execEmergencyTitle">
+              {t('wb.overview.pendingApprovalsTitle', { count: pendingApprovalsCount })}
+            </span>
+            <span className="dsh_wb_execEmergencyHint">
+              {t('wb.overview.pendingApprovalsDesc')}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="dsh_wb_btn is-primary"
+            onClick={() => { onSelectTab('execution') }}
+          >
+            {t('wb.overview.pendingApprovalsBtn')}
+          </button>
         </div>
       )}
 
@@ -241,7 +254,7 @@ export function OverviewTab({
               <>
                 <dt>{t('wb.overview.profiles')}</dt>
                 <dd>
-                  {account !== null && account.profiles.length > 0 ? (
+                  {hasAccount && Array.isArray(account.profiles) && account.profiles.length > 0 ? (
                     <div className="dsh_wb_chips">
                       {account.profiles.map(p => (
                         <span key={p.id} className="dsh_wb_chip">{p.name}</span>
@@ -509,83 +522,6 @@ export function OverviewTab({
           <div className="dsh_wb_groupHint">{deviceMetaLine}</div>
         </button>
       </div>
-
-      {ent.mode === 'server' && (
-        <section className="dsh_wb_card">
-          <div className="dsh_wb_cardHead">
-            <h2 className="dsh_wb_cardTitle">{t('wb.overview.sessionsCard')}</h2>
-            <div className="dsh_wb_groupControl">
-              <span className="dsh_wb_badge">{sessionsCatalog.length}</span>
-              {onRefreshSessions !== undefined && (
-                <Tooltip label={t('wb.refresh')}>
-                  <button
-                    type="button"
-                    className="dsh_wb_iconBtn"
-                    aria-label={t('wb.refresh')}
-                    onClick={() => { void onRefreshSessions() }}
-                  >
-                    <RefreshIcon size={15} />
-                  </button>
-                </Tooltip>
-              )}
-            </div>
-          </div>
-          {sessionsCatalog.length === 0 ? (
-            <div className="dsh_wb_quotaEmptyInline">
-              <p className="dsh_wb_cardDesc">{t('wb.overview.sessionsEmpty')}</p>
-            </div>
-          ) : (
-            <div className="dsh_wb_subList dsh_wb_fullWidth">
-              {(sessionsExpanded ? sessionsCatalog : sessionsCatalog.slice(0, 8)).map((item) => {
-                const sid = item.dshSessionId ?? item.sessionId ?? ''
-                const host = item.deviceHostname ?? item.deviceName ?? item.deviceId
-                const kind = item.deviceKind ?? 'desktop'
-                const wsLabel = item.workspaceLabel ?? ''
-                return (
-                  <div key={`${item.deviceId}:${sid}`} className="dsh_wb_subRow">
-                    <div className="dsh_wb_subRowMain">
-                      <div className="dsh_wb_subRowTitle">
-                        <span>{formatSessionDisplayTitle(item.title, sid, t)}</span>
-                        <span className="dsh_wb_badge">
-                          {t(`wb.overview.deviceKind.${kind}`)}
-                        </span>
-                      </div>
-                      <div className="dsh_wb_groupHint">
-                        {host}
-                        {wsLabel !== '' ? ` · ${wsLabel}` : ''}
-                        {' · '}
-                        {formatTime(item.updatedAt, chinese)}
-                      </div>
-                    </div>
-                    {onDispatchSession !== undefined && sid !== '' && kind !== 'headless_runner' && (
-                      <button
-                        type="button"
-                        className="dsh_wb_btn"
-                        onClick={() => { onDispatchSession({ deviceId: item.deviceId, sessionId: sid }) }}
-                      >
-                        {t('wb.overview.sessionContinueBtn')}
-                      </button>
-                    )}
-                  </div>
-                )
-              })}
-              {sessionsCatalog.length > 8 && (
-                <div className="dsh_wb_actionRow">
-                  <button
-                    type="button"
-                    className="dsh_wb_btn"
-                    onClick={() => { setSessionsExpanded((prev) => !prev) }}
-                  >
-                    {sessionsExpanded
-                      ? t('wb.overview.sessionsCollapse')
-                      : t('wb.overview.sessionsExpand', { count: sessionsCatalog.length })}
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-        </section>
-      )}
     </div>
   )
 }

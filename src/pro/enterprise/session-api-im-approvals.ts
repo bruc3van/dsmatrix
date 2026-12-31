@@ -32,11 +32,25 @@ import { createHash } from 'node:crypto'
     return { ok: body?.ok !== false }
   }
 
-  export async function listApprovals(tx: SessionTransport, status?: string): Promise<{ approvals: ApprovalRequestRecord[] }> {
-    const query = status !== undefined && status !== '' ? `?status=${encodeURIComponent(status)}` : undefined
+  export async function listApprovals(
+    tx: SessionTransport,
+    status?: string,
+    options?: { cursor?: string; limit?: number; sort?: 'created_desc' | 'expires_asc' },
+  ): Promise<{ approvals: ApprovalRequestRecord[]; hasMore?: boolean; nextCursor?: string | null }> {
+    const params = new URLSearchParams()
+    if (status !== undefined && status !== '') params.set('status', status)
+    if (options?.cursor !== undefined && options.cursor !== '') params.set('cursor', options.cursor)
+    if (options?.limit !== undefined && Number.isFinite(options.limit)) params.set('limit', String(Math.floor(options.limit)))
+    if (options?.sort === 'created_desc' || options?.sort === 'expires_asc') params.set('sort', options.sort)
+    const qs = params.toString()
+    const query = qs !== '' ? `?${qs}` : undefined
     const response = await tx.call('GET', API.approvals, undefined, { ...(query !== undefined ? { query } : {}), returnClientError: true })
-    const body = await tx.unwrapBusinessJson<{ approvals?: unknown }>(response, 1024 * 1024, 'approvals list')
-    return { approvals: Array.isArray(body?.approvals) ? body.approvals as ApprovalRequestRecord[] : [] }
+    const body = await tx.unwrapBusinessJson<{ approvals?: unknown; hasMore?: unknown; nextCursor?: unknown }>(response, 1024 * 1024, 'approvals list')
+    return {
+      approvals: Array.isArray(body?.approvals) ? body.approvals as ApprovalRequestRecord[] : [],
+      ...(typeof body?.hasMore === 'boolean' ? { hasMore: body.hasMore } : {}),
+      ...(typeof body?.nextCursor === 'string' || body?.nextCursor === null ? { nextCursor: body.nextCursor } : {}),
+    }
   }
 
   export async function createApproval(tx: SessionTransport, input: CreateApprovalRequestInput): Promise<ApprovalRequestRecord> {
