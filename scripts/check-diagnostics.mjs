@@ -257,7 +257,16 @@ async function main() {
     writeFileSync(symlinkTarget, `SYMLINK_SECRET=${SECRET_DSMATRIX}\n`)
     mkdirSync(join(secAuditDir, '2026-12-29.jsonl'), { recursive: true })
     writeFileSync(join(secAuditDir, '2026-12-28.jsonl'), `sk-dsmatrix-${'A'.repeat(70 * 1024)}`)
-    symlinkSync(symlinkTarget, join(secAuditDir, '2026-12-31.jsonl'))
+    const symlinkPath = join(secAuditDir, '2026-12-31.jsonl')
+    try {
+      symlinkSync(symlinkTarget, symlinkPath)
+    } catch (error) {
+      if (process.platform !== 'win32' || error?.code !== 'EPERM') throw error
+      // Unprivileged Windows environments without Developer Mode cannot create file symlinks; a junction still triggers lstat().isSymbolicLink().
+      const symlinkDirTarget = join(tempRoot, 'outside-secret-dir')
+      mkdirSync(symlinkDirTarget, { recursive: true })
+      symlinkSync(symlinkDirTarget, symlinkPath, 'junction')
+    }
 
     writeFileSync(join(kbDir, '.desired-spaces.json'), JSON.stringify({
       version: 1,
