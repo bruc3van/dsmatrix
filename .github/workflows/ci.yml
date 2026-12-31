@@ -625,6 +625,9 @@ jobs:
           )
           if [[ "$SAME_REPO" == "true" ]]; then
             BUILD_ARGS+=(--cache-from "type=registry,ref=$CACHE_REPO:$TARGET_NAME-amd64")
+            if [[ "$TARGET_NAME" == "runner" || "$TARGET_NAME" == "web" || "$TARGET_NAME" == "virtual-desktop" ]]; then
+              BUILD_ARGS+=(--cache-from "type=registry,ref=$CACHE_REPO:exec-base-amd64")
+            fi
             if [[ "$TARGET_NAME" == "virtual-desktop" || "$TARGET_NAME" == "runner" ]]; then
               BUILD_ARGS+=(--cache-from "type=registry,ref=$CACHE_REPO:web-amd64")
             fi
@@ -633,4 +636,15 @@ jobs:
             fi
           fi
           docker buildx build "${BUILD_ARGS[@]}" .
+          if [[ "$SAME_REPO" == "true" && "$WRITE_CACHE" == "true" && "$TARGET_NAME" == "web" ]]; then
+            docker buildx build \
+              --platform linux/amd64 \
+              --target exec-cache-seed \
+              --cache-from "type=registry,ref=$CACHE_REPO:exec-base-amd64" \
+              --cache-from "type=registry,ref=$CACHE_REPO:web-amd64" \
+              --cache-to "type=registry,ref=$CACHE_REPO:exec-base-amd64,mode=max,ignore-error=true" \
+              --output type=cacheonly \
+              -f deploy/Dockerfile.web \
+              .
+          fi
           node scripts/smoke-execution-docker.mjs --target "$TARGET_NAME" --image "$SMOKE_IMAGE"

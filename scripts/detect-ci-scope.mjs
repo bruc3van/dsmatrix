@@ -115,6 +115,8 @@ const EXECUTION_DOCKER_TRIGGER_FILES = new Set([
   'deploy/Dockerfile.im-gateway',
   'deploy/Dockerfile.im-gateway.dockerignore',
   'deploy/Dockerfile.orchestrator',
+  'scripts/upstream-apply.mjs',
+  'scripts/prune-upstream-container-tree.mjs',
   'scripts/smoke-execution-docker.mjs',
   'upstream/deepseek-harness',
 ])

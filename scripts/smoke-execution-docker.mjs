@@ -122,6 +122,85 @@ async function smokeOrchestrator(image) {
   }
 }
 
+function buildRuntimeModuleProbeLines({ includeWeb = false, includeHeadless = false, includeCuaMcp = false } = {}) {
+  const modules = [
+    '/repo/upstream/deepseek-harness/packages/boot/app-boot/lib/index.js',
+    '/repo/upstream/deepseek-harness/packages/boot/plugin-manager/lib/index.js',
+    '/repo/upstream/deepseek-harness/packages/mcp/mcp-manager/lib/index.js',
+    '/repo/upstream/deepseek-harness/packages/host/webserver/lib/index.js',
+    ...(includeHeadless
+      ? [
+          '/repo/upstream/deepseek-harness/packages/bundle/headless/lib/index.js',
+          '/repo/upstream/deepseek-harness/packages/document/office-kit/lib/index.js',
+          '/repo/upstream/deepseek-harness/packages/document/tool-document/lib/index.js',
+          '/repo/upstream/deepseek-harness/native/system/packages/entry/lib/flock.js',
+          '/repo/upstream/deepseek-harness/native/system/packages/entry/lib/index.js',
+        ]
+      : []),
+    ...(includeWeb ? ['/repo/upstream/deepseek-harness/packages/bundle/web-app/lib/startup.js'] : []),
+  ]
+  return [
+    "node --input-type=module <<'DSH_RUNTIME_IMPORTS_EOF'",
+    "import { createRequire } from 'node:module'",
+    'const req = createRequire(import.meta.url)',
+    'req(process.env.DSH_PRO_PLUGIN_MANAGER_GUARD)',
+    `for (const p of ${JSON.stringify(modules)}) { await import(p) }`,
+    "for (const envKey of ['DSMATRIX_WORKBENCH_PLUGIN', 'DSMATRIX_KNOWLEDGE_PLUGIN', 'DSMATRIX_ENTERPRISE_HOST_PLUGIN']) {",
+    '  const p = process.env[envKey]',
+    "  if (!p) throw new Error('missing env ' + envKey)",
+    '  await import(p)',
+    '}',
+    ...(includeCuaMcp
+      ? [
+          'const cua = await import(process.env.DSMATRIX_CUA_DRIVER_MCP_ENTRY)',
+          "if (cua.name !== 'experimental-computer-use-cua-driver-mcp' || typeof cua.apply !== 'function') throw new Error('invalid cua-driver-mcp exports')",
+          "console.log('CUA_DRIVER_MCP_IMPORT_OK')",
+        ]
+      : []),
+    "console.log('RUNTIME_IMPORTS_OK')",
+    'DSH_RUNTIME_IMPORTS_EOF',
+  ]
+}
+
+function buildDshWebBootProbeLines() {
+  return [
+    'mkdir -p /tmp/dsh-web-smoke',
+    'DSH_HOME=/tmp/dsh-web-smoke node "$DSH_BIN" web --host 127.0.0.1 --port 13080 --no-open >/tmp/dsh-web.log 2>&1 & WPID=$!',
+    "if ! DSH_WEB_PID=\"$WPID\" node --input-type=module <<'DSH_WEB_SMOKE_EOF'",
+    "import { readFileSync } from 'node:fs'",
+    'const wpid = Number(process.env.DSH_WEB_PID)',
+    'const deadline = Date.now() + 25000',
+    'while (Date.now() < deadline) {',
+    '  try { process.kill(wpid, 0) } catch (_exited) { process.exit(1) }',
+    '  try {',
+    "    const log = readFileSync('/tmp/dsh-web.log', 'utf8')",
+    "    const idx = log.indexOf('http://127.0.0.1:13080/?token=')",
+    '    if (idx !== -1) {',
+    '      const entryUrl = log.slice(idx).trim().split(/\\s/u)[0]',
+    "      const authRes = await fetch(entryUrl, { redirect: 'manual', signal: AbortSignal.timeout(2000) })",
+    "      const cookie = (authRes.headers.get('set-cookie') ?? '').split(';')[0]",
+    "      const pageRes = await fetch('http://127.0.0.1:13080/', {",
+    '        headers: cookie ? { cookie } : {},',
+    '        signal: AbortSignal.timeout(2000),',
+    '      })',
+    '      if (pageRes.status === 200) {',
+    '        const html = await pageRes.text()',
+    "        if (/<html/iu.test(html)) { console.log('DSH_WEB_BOOT_OK'); process.exit(0) }",
+    '      }',
+    '    }',
+    '  } catch (_booting) {',
+    '    // Waiting for dsh web server to accept connections.',
+    '  }',
+    '  await new Promise((res) => setTimeout(res, 250))',
+    '}',
+    'process.exit(1)',
+    'DSH_WEB_SMOKE_EOF',
+    'then { echo "--- dsh web log ---"; cat /tmp/dsh-web.log || true; } >&2; kill "$WPID" 2>/dev/null || true; exit 1; fi',
+    'kill "$WPID" 2>/dev/null || true',
+    'wait "$WPID" 2>/dev/null || true',
+  ]
+}
+
 function smokeRunner(image) {
   const out = runInContainer(
     image,
@@ -129,6 +208,9 @@ function smokeRunner(image) {
       'test "$(id -u)" != "0"',
       'node /repo/packages/runner/src/cli.ts --help >/dev/null',
       'node "$DSH_BIN" --version',
+      'node "$DSH_BIN" --help >/dev/null',
+      'mkdir -p /tmp/dsh-runner-smoke',
+      'DSH_HOME=/tmp/dsh-runner-smoke node "$DSH_BIN" --profile headless --dump-config >/dev/null',
       'python3 --version',
       'libreoffice --version',
       'pdftoppm -v 2>&1 | head -n 1',
@@ -136,9 +218,11 @@ function smokeRunner(image) {
       'test -f "$DSMATRIX_KNOWLEDGE_PLUGIN"',
       'test -f "$DSMATRIX_ENTERPRISE_HOST_PLUGIN"',
       'test -f "$DSH_PRO_PLUGIN_MANAGER_GUARD"',
+      ...buildRuntimeModuleProbeLines({ includeHeadless: true }),
       'echo RUNNER_SMOKE_OK',
     ].join('\n'),
   )
+  assert.ok(out.includes('RUNTIME_IMPORTS_OK'), `runner runtime imports smoke failed:\n${out}`)
   assert.ok(out.includes('RUNNER_SMOKE_OK'), `runner smoke failed:\n${out}`)
   console.log(`✓ smoke-execution-docker: runner ok\n${out}`)
 }
@@ -161,9 +245,14 @@ function smokeWeb(image) {
       'test -f "$DSMATRIX_ENTERPRISE_HOST_PLUGIN"',
       'test -f "$DSH_PRO_PLUGIN_MANAGER_GUARD"',
       'test -f /repo/upstream/deepseek-harness/apps/web/dist/index.html',
+      'test -f /repo/upstream/deepseek-harness/packages/client/ui-primitives/lib/client.js',
+      ...buildRuntimeModuleProbeLines({ includeWeb: true }),
+      ...buildDshWebBootProbeLines(),
       'echo WEB_SMOKE_OK',
     ].join('\n'),
   )
+  assert.ok(out.includes('RUNTIME_IMPORTS_OK'), `web runtime imports smoke failed:\n${out}`)
+  assert.ok(out.includes('DSH_WEB_BOOT_OK'), `web live dsh web boot smoke failed:\n${out}`)
   assert.ok(out.includes('WEB_SMOKE_OK'), `web smoke failed:\n${out}`)
 
   // Verify pre-existing persistent volume without `home/` allows non-root dsmatrix to create & write `/data/workspace/home`.
@@ -213,6 +302,9 @@ function smokeVirtualDesktop(image) {
       'test -f "$DSMATRIX_KNOWLEDGE_PLUGIN"',
       'test -f "$DSMATRIX_ENTERPRISE_HOST_PLUGIN"',
       'test -f "$DSH_PRO_PLUGIN_MANAGER_GUARD"',
+      'test -f /repo/upstream/deepseek-harness/apps/web/dist/index.html',
+      ...buildRuntimeModuleProbeLines({ includeWeb: true, includeCuaMcp: true }),
+      ...buildDshWebBootProbeLines(),
       'chromium --version',
       'fluxbox -version | head -n 1',
       'Xvfb :99 -screen 0 1024x768x24 >/tmp/xvfb.log 2>&1 & XPID=$!',
@@ -224,6 +316,9 @@ function smokeVirtualDesktop(image) {
       'echo VD_SMOKE_OK',
     ].join('\n'),
   )
+  assert.ok(out.includes('RUNTIME_IMPORTS_OK'), `virtual-desktop runtime imports smoke failed:\n${out}`)
+  assert.ok(out.includes('CUA_DRIVER_MCP_IMPORT_OK'), `virtual-desktop cua-driver-mcp import smoke failed:\n${out}`)
+  assert.ok(out.includes('DSH_WEB_BOOT_OK'), `virtual-desktop live dsh web boot smoke failed:\n${out}`)
   assert.ok(out.includes('RFB_BANNER=RFB 003.'), `virtual-desktop RFB handshake failed:\n${out}`)
   assert.ok(out.includes('VD_SMOKE_OK'), `virtual-desktop smoke failed:\n${out}`)
   console.log(`✓ smoke-execution-docker: virtual-desktop ok\n${out}`)
@@ -386,7 +481,7 @@ export async function runExecutionDockerSmoke(argv = process.argv.slice(2)) {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
   runExecutionDockerSmoke().catch((err) => {
     console.error(err instanceof Error ? err.message : String(err))
     process.exit(1)

@@ -1,7 +1,7 @@
 # DSMatrix 桌面打包与执行面容器构建性能优化实施方案
 
 - 日期：2026-12-31
-- 状态：已按代码核验修订，按 4 批次推进（当前：批次 1 B1+B2+B3）
+- 状态：已按代码核验修订，按 4 批次推进（批次 1–3 已完成，待推进批次 4）
 - 基线版本：`v2.3.0-rc.13` / `console-v2.3.0-rc.13`（提交 `54505f3`，上游子模块 `dsh-v0.4.0-rc.2` / `29eacede0b`；本方案保持 `PROTOCOL_VERSION = 20` 与 `Migration 46` 不变，无运行期产品功能、接口契约与数据结构变更）
 - 关联文档：[桌面扩展架构](desktop-client-architecture.zh.md)、[开发与构建指南](development.zh.md)、[Agent 运行时扩展包](agent-runtime-pack.md)、[核心编码规范](core-guidelines.md)、[防御性编程模式](defensive-patterns.md)、[ADR-0010](adr/0010-agent-runtime-pack.md)
 
@@ -68,7 +68,7 @@
 | **A1** | 执行面镜像移除 `.git` 缓存失效并改为容器内定点打补丁 | 采纳（已修正） | 第一阶段（批次 2） | 上游未变时单路镜像由 16–19m 降至 3–5m | 保留容器内自包含打补丁；`.dockerignore` 统一使用 `**/.git` 排除；`upstream-apply.mjs --no-git --only=01,02,06` 归一化 CRLF 后先以 `git apply --reverse --check -` 判重幂等跳过，未应用再执行 `git apply` + 反向校验 + 版本契约核对；同步补入 `detect-ci-scope.mjs` |
 | **A2** | 执行面 3 份 Dockerfile 切换 `typescript7`（`7.1.2`） | 采纳（盲审新增） | 第一阶段（批次 2） | 容器冷编 `upstream-builder` 由 5.3m 降至 1–1.5m | 3 份 Dockerfile 均不跑 `host aggregate check`，无标准 runner OOM 风险 |
 | **A3** | 三执行面镜像公共重 stage 字节统一 + BuildKit 共享缓存预热 | 采纳（已修正） | 第一阶段（批次 2） | 上游冷编总算力减约 60% | 不改写为外部 `FROM` 基础镜像；拆出薄 stage `agent-pnpm-builder` 与 `upstream-web-builder`；仅 `{runner, web, virtual-desktop}` 依赖 `cache-exec-base`，`{browser-pool, im-gateway}` 保持直接依赖 `validate` 并行构建；同步维持 `scripts/check-ci-tooling.mjs` 静态门禁 |
-| **A4** | 执行面镜像 `/repo/upstream/deepseek-harness` 生产闭包瘦身 | 采纳（已修正） | 第一阶段（批次 3） | 上游单层由 895.8 MB 压缩减约 500–650+ MB，导出/推送/拉取同步加速 | 采用 `pnpm deploy --prod --config.allow-unused-patches=true`（或 376 包闭包可达性裁剪，避免根级 `pnpm prune --prod` 遗留 ~630 MB 非 CLI workspace `dependencies`）；显式保留 `@deepseek-ai/dsh-experimental-computer-use-cua-driver-mcp` 完整依赖闭包及运行期静态/原生资源；补强 `smoke-execution-docker.mjs` |
+| **A4** | 执行面镜像 `/repo/upstream/deepseek-harness` 生产闭包瘦身 | 采纳（已修正） | 第一阶段（批次 3） | 上游单层由 895.8 MB 压缩减约 500–650+ MB，导出/推送/拉取同步加速 | 采用工作区包 ↔ `node_modules/.pnpm` 联合不动点可达性裁剪（保留 396/399 个 workspace 包，`runner` / `web` 实测分别裁掉 82/79 个非运行期 workspace 包（共 478 个）与 1180/1508 个 `.pnpm` 条目，避免根级 `pnpm prune --prod` 遗留 ~630 MB 非 CLI workspace `dependencies`）；显式保留 `@deepseek-ai/dsh-experimental-computer-use-cua-driver-mcp` 完整依赖闭包及运行期静态/原生资源；补强 `smoke-execution-docker.mjs` |
 | **B1** | `extend-primary-runtime.mjs` 复用桌面缓存 `pnpm-store` | 采纳（盲审新增） | 第一阶段（批次 1） | 消除桌面打包期间公网重复拉取 Office Node 依赖，省 15–40s | 零上游补丁；读取 `DSH_DESKTOP_PACKAGE_CACHE_DIR` 透传 `--config.store-dir` 与 `--config.package-import-method=copy` |
 | **B2** | 预发布版（`-rc`）macOS DMG 采用 `UDZO` + 覆盖开关 | 采纳（附约束） | 第一阶段（批次 1） | `macOS Intel` 减 1.5–2.5m、`macOS arm64` 减 0.5–1m | 改 `scripts/pro-builder-overlay.mjs` 并于 `release.yml` 暴露 `workflow_dispatch` `dmg_format` 输入透传 `DSH_DMG_FORMAT`；在正式版发布前的候选 RC 验证一次 `ULMO` |
 | **B3** | 精准收窄 `upstream-host-cache` 补丁指纹 | 采纳（缩窄范围） | 第一阶段（批次 1） | 仅修改 `04`/`05` 时免 2–4m 上游 Host 冷编 | 仅排除 `04` 与 `05`（保留 `01`/`02`/`03`/`06`/`07`）；抽取 `resolveUpstreamHostCompiler()` 同源解析；升级 `schema: 4`（含编译器名）与全部 5 处排除式 workflow key，并在 `scripts/checks/ci-tooling/build-optimization.mjs` 校验一致性 |
@@ -148,9 +148,9 @@
      - 将 `web` 与 `virtual-desktop` 专有的 `corepack pnpm run build:web` 从 `upstream-builder` 拆为紧随其后的薄 stage `upstream-web-builder`（`FROM upstream-builder AS upstream-web-builder`，约 5 秒）。
      - 统一后，`web`、`runner`、`virtual-desktop` 三份 Dockerfile 的 `agent-python-builder`、`agent-node-builder`、`upstream-builder`、`pro-builder` 四个重 stage 指令、环境变量与 `COPY` 顺序达到字节级一致。
   2. **增加按架构的 BuildKit 共享缓存预热作业（轻重镜像解耦调度）**：
-     - 在 `.github/workflows/release-console.yml` 增加 `cache-exec-base` 作业（`needs: validate`，矩阵 `amd64` / `arm64`），使用 `deploy/Dockerfile.web` 仅构建 `--target upstream-builder`（或轻量聚合 target `exec-cache-seed` 覆盖 `agent-python-builder`/`agent-node-builder`/`upstream-builder`），同时 `--cache-from` `:exec-base-$TARGET_ARCH` 与 `:web-$TARGET_ARCH`，并将缓存写入 `ghcr.io/<owner>/dsmatrix-buildcache:exec-base-$TARGET_ARCH`（`mode=max,ignore-error=true`）。
-     - 将执行面镜像作业拆分调度：仅 `{runner, web, virtual-desktop}` 依赖 `needs: [validate, cache-exec-base]` 并追加 `--cache-from type=registry,ref=$CACHE_REPO:exec-base-$TARGET_ARCH`，各具体镜像自身 `--cache-to` 降级为 `mode=min,ignore-error=true`（避免 6 路重复上传 GB 级中间构建层缓存）；`{browser-pool, im-gateway}` 不依赖 `upstream-builder`，保持直接 `needs: validate` 并行构建，消除 2–3 分钟无效等待。
-     - `ci.yml` 的 `execution-docker` 同步增加 `--cache-from ...:exec-base-amd64`，并在 `main` 分支 `web` 目标构建时同步回写 `:exec-base-amd64`（带 `ignore-error=true`）打通 CI 与 Release 缓存预热；同步维持 `scripts/check-ci-tooling.mjs` 对 `--cache-to ...ignore-error=true` 与 `agent-pnpm-builder` 拷贝源的静态断言。
+     - 在 `.github/workflows/release-console.yml` 增加 `cache-exec-base` 作业（`needs: validate`，矩阵 `amd64` / `arm64`），使用 `deploy/Dockerfile.web` 构建聚合目标 `--target exec-cache-seed`（覆盖 `agent-python-builder`、`agent-node-builder`、`upstream-builder`、`pro-builder` 四个共享重 stage），同时 `--cache-from` `:exec-base-$TARGET_ARCH` 与 `:web-$TARGET_ARCH`，并将缓存写入 `ghcr.io/<owner>/dsmatrix-buildcache:exec-base-$TARGET_ARCH`（`mode=max,ignore-error=true`）。
+     - 将执行面镜像作业拆分调度：仅 `{runner, web, virtual-desktop}` 依赖 `needs: [validate, cache-exec-base]` 并追加 `--cache-from type=registry,ref=$CACHE_REPO:exec-base-$TARGET_ARCH`，且三份 Dockerfile 的最终运行阶段统一将低变更率层（`cua-driver-builder`、`agent-*-builder`、`upstream-runtime-pruned`）置于高变更率 `pro-builder` 之前；`runner`/`web`/`virtual-desktop` 保留 `--cache-to ...mode=max,ignore-error=true`，依托 GHCR OCI blob 去重保留各自专有中间阶段（如 `cua-driver-builder` 与 `runner` 裁剪阶段）缓存；`{browser-pool, im-gateway}` 不依赖 `upstream-builder`，保持直接 `needs: validate` 并行构建，消除 2–3 分钟无效等待。
+     - `ci.yml` 的 `execution-docker` 同步增加 `--cache-from ...:exec-base-amd64`，并在 `main` 分支 `web` 目标构建时携带 `--cache-from ...:exec-base-amd64` 与 `--cache-from ...:web-amd64` 回写 `:exec-base-amd64`（带 `mode=max,ignore-error=true`）打通 CI 与 Release 缓存预热；同步维持 `scripts/check-ci-tooling.mjs` 对 `--cache-to ...ignore-error=true` 与 `agent-pnpm-builder` 拷贝源的静态断言。
 
 #### 工作流 A4：执行面镜像 `/repo/upstream/deepseek-harness` 生产闭包瘦身与冒烟加固
 
@@ -159,19 +159,20 @@
   - `scripts/prune-upstream-container-tree.mjs`（新增纯 Node 清理与裁剪脚本，便于本地与容器复用并接受单元测试校验）
   - `scripts/smoke-execution-docker.mjs`
 - **实施细节**：
-  1. **构建期清理无用源目录与中间文件**：在 `upstream-builder`（及 `upstream-web-builder`）构建完成后执行 `node /repo/scripts/prune-upstream-container-tree.mjs --profile <runner|web|virtual-desktop>`，删除运行期无关内容：
-     - 目录：`.agents`、`docs`、`snapshots`、`website`、`benchmarks`、`scripts`、`apps/desktop`、`apps/desktop-host`、`apps/desktop-publisher`、`**/tests`、`**/__tests__`、`**/__snapshots__`、`**/test-fixtures`。
-     - 文件：`*.map`、`*.tsbuildinfo`、`*.d.ts`、`*.d.mts`、`*.d.cts`（排除 `node_modules` 内已被运行期依赖的 JSON/资产，仅清理工作区包编译产物）。
+  1. **独立瘦身薄 stage（保持 `upstream-builder` 共享缓存且不破坏 `build:web`）**：因 `upstream-web-builder` 执行 `corepack pnpm run build:web` 依赖 `vite` 等开发依赖，裁剪不在 `upstream-builder` 内执行，而是在其后增加薄 stage `upstream-runtime-pruned`（`runner` 基于 `upstream-builder` 传 `--profile runner`；`web` 与 `virtual-desktop` 均基于 `upstream-web-builder` 传 `--profile web` 并保持字节级一致以共享 BuildKit 缓存），调用 `node /repo/scripts/prune-upstream-container-tree.mjs` 删除运行期无关内容：
+     - 顶层目录：`.agents`、`.claude`、`.dsh-build`、`.github`、`benchmarks`、`docs`（不触碰 `apps/cli/docs`）、`patches`、`python`、`scripts`、`snapshots`、`website`；
+     - 非运行期 workspace 包（如 `apps/desktop*`、`packages/subagent/subagent-codex`、`packages/subagent/subagent-claude-code`、`packages/test-support/*` 等）；
+     - 保留 workspace 包内的测试与编译辅助产物：`tests`、`__tests__`、`__snapshots__`、`test-fixtures` 目录及 `*.map`、`*.tsbuildinfo`、`*.d.ts`、`*.d.mts`、`*.d.cts` 文件（不触碰 `node_modules` 内部文件，保留 `src/` 静态资源）。
   2. **生产依赖闭包裁剪（核心减重 500–650+ MB）**：
-     - 实测上游 484 个 workspace 包中，`@openai/codex`（377.4 MB，位于 `packages/subagent/subagent-codex`）、`@anthropic-ai/claude-agent-sdk`（208.6 MB，位于 `packages/subagent/subagent-claude-code`）、`lucide-static`（44.6 MB，位于 `scripts/review-workbench`）及 `typescript`（位于 `packages/typert/{api-extractor,generator}`）均声明在 **`dependencies`**。因此仓库根目录执行 `corepack pnpm prune --prod` 会保留全部 484 个 workspace 包的 `dependencies`，遗留约 630+ MB 依赖。
-     - 实测 `@deepseek-ai/dsh` 与 `@deepseek-ai/dsh-experimental-computer-use-cua-driver-mcp` 的生产依赖闭包仅含 376 个 workspace 包且完全不含上述重依赖。注意上游 `pnpm-workspace.yaml` 未启用 `inject-workspace-packages: true`，若采用上游 `scripts/build-exe-for-ssh-helper.ts` 中的 **`pnpm deploy --legacy --prod --config.allow-unused-patches=true`**（适配 `pnpm-workspace.yaml` 中 12 项构建期 `patchedDependencies`），必须显式携带 `--legacy` 并在结束后恢复工作区 `.modules.yaml`，同时 `virtual-desktop` 需覆盖 `@deepseek-ai/dsh` 与 `@deepseek-ai/dsh-experimental-computer-use-cua-driver-mcp` 两个根包；替代方案是由 `scripts/prune-upstream-container-tree.mjs` 基于锁文件与该 376 包闭包执行工作区与 `node_modules/.pnpm` 可达性裁剪。两者均彻底剔除 `electron`、`@openai/codex`、`@anthropic-ai/claude-agent-sdk`、`mermaid`、`chrome-devtools-frontend`、`lucide-static`、`typescript6`/`typescript7`/`tsrs`/`@rolldown/binding`、`oxlint`/`vitest`/`playwright` 等非运行期包。
+     - 实测上游 483 个 workspace 包中，`@openai/codex`（377.4 MB，位于 `packages/subagent/subagent-codex`）、`@anthropic-ai/claude-agent-sdk`（208.6 MB，位于 `packages/subagent/subagent-claude-code`）、`lucide-static`（44.6 MB，位于 `scripts/review-workbench`）及 `typescript`（位于 `packages/typert/{api-extractor,generator}`）均声明在 **`dependencies`**。根级 `pnpm prune --prod` 会保留全部非 CLI workspace 包的 `dependencies`，遗留约 630+ MB；而上游 `pnpm deploy --legacy` 仅支持单根包并会改写工作区 `.modules.yaml`。
+     - 最终由 `scripts/prune-upstream-container-tree.mjs` 执行**工作区包 ↔ `node_modules/.pnpm` 联合不动点可达性闭包裁剪**（种子包含 `@deepseek-ai/dsh`、`dsh-typert-registry`、`dsh-api-gateway`、`dsh-mcp-manager`、`dsh-computer-use`、`cua-driver-mcp`、`native/system`；`web`/`virtual-desktop` 额外包含 `dsh-web-frontend` 与全部 `packages/client/*`），原位保留原有路径结构，删除全部不可达 `.pnpm` 条目（本地实测裁掉 1204/1531 项约 2.34 GB 未压缩体积）及开发期/悬空符号链接，并在退出前执行 fail-closed 必留文件与无悬空链接自检。
      - **强制保留白名单（不可删除）**：
        - `apps/cli/lib/bin.js` 及 `@deepseek-ai/dsh` 全部运行期工作区包与依赖；
        - `packages/host/webserver`、`packages/boot/app-boot`、`packages/boot/plugin-manager`、`packages/bundle/web-app`、`packages/typert/registry`、`packages/api/gateway` 等全部 Host/Cordis 依赖；
        - `apps/web/dist/**` 与 `packages/client/*/lib/**`（`web` 与 `virtual-desktop` 必需）；
        - `packages/experimental/computer-use-cua-driver-mcp/lib/index.js` 及其完整运行期依赖闭包（`virtual-desktop` 必需，该包在上游根 `package.json` 位于 `devDependencies`）；
        - `native/system/packages/linux-*/bin/**`、`@deepseek-ai/libreoffice-kit-linux-*`、`**/locale/*.json`、`*.patch.yml`、`packages/client/*/lib/assets/**`。
-  3. **补强容器冒烟校验**：在 `scripts/smoke-execution-docker.mjs` 中为 `virtual-desktop` 增加实际通过 Node 导入/解析 `DSMATRIX_CUA_DRIVER_MCP_ENTRY` 入口及依赖的检查，为 `web`/`runner` 验证 `dsh web` 真实引导、内置插件（`workbench-plugin`、`knowledge-plugin`、`enterprise-host-plugin`）与 `dsh` CLI 正常启动，确保裁剪不会引入任何缺包回归。
+  3. **补强容器冒烟校验**：在 `scripts/smoke-execution-docker.mjs` 中为 `virtual-desktop` 增加实际通过 Node 导入/解析 `DSMATRIX_CUA_DRIVER_MCP_ENTRY` 入口及依赖的检查，为 `web` 验证 `dsh web` 真实引导、鉴权跳转与内置插件（`workbench-plugin`、`knowledge-plugin`、`enterprise-host-plugin`）加载，为 `runner` 验证 `dsh --profile headless --dump-config` 与 `headless`/`office-kit`/`tool-document`/`native/system` 运行期模块导入，确保裁剪不会引入任何缺包回归。
 
 #### 工作流 B1：`scripts/extend-primary-runtime.mjs` 复用桌面缓存 `pnpm-store`
 

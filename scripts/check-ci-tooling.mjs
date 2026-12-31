@@ -1018,7 +1018,7 @@ assert backfill_del == ['desktop/v2.0.7/aaaaaaaaaaaaaaaa/v207.dmg'], backfill_de
     assert.equal(content.includes('WORKDIR /data/workspace/home'), false, `${rel} must not set WORKDIR /data/workspace/home`)
     assert.ok(content.includes('mkdir -p /data/workspace /data/workspace/home'), `${rel} must create /data/workspace/home`)
     assert.equal(content.includes('/home/dsmatrix'), false, `${rel} must not use ephemeral /home/dsmatrix`)
-    assert.ok(content.includes('COPY --from=agent-node-builder /opt/dsmatrix-pnpm /opt/dsmatrix-pnpm'), `${rel} must copy standalone pnpm into runtime stage`)
+    assert.ok(content.includes('COPY --from=agent-pnpm-builder /opt/dsmatrix-pnpm /opt/dsmatrix-pnpm'), `${rel} must copy standalone pnpm into runtime stage`)
     assert.ok(content.includes('/opt/dsmatrix-pnpm/bin'), `${rel} must expose /opt/dsmatrix-pnpm/bin on PATH`)
     assert.match(content, /apt-get install -y --no-install-recommends[\s\S]*\bgit\b/u, `${rel} must install git in runtime stage for git-sourced plugins`)
   }
