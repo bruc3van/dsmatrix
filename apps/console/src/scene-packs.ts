@@ -1,32 +1,35 @@
 // Built-in scene-pack templates following common department, role, and IM platform splits in mainland China.
 // Pure data and helpers only (no DOM, no i18n import), so console logic checks can import it directly.
+import type { ProtocolToolCapability } from '@dsmatrix/protocol/desired-state'
+import { applyPermissionMode, getPermissionModeTemplate, type PermissionModeId } from './profiles/policy-model.ts'
 import type { CatalogModelRecord, DepartmentRecord, ModelRoute, ProfileSpec, TargetRef } from './types.ts'
 
-const SHELL_TOOLS = ['bash', 'pwsh', 'terminal_open', 'terminal_send', 'terminal_read', 'terminal_signal', 'terminal_close', 'terminal_list']
-
-export type ScenePolicyId = 'standard' | 'office' | 'strict'
+export type ScenePolicyId = PermissionModeId
 
 export interface ScenePolicyDef {
   label: string
   desc: string
-  deny: string[]
+  denyCapabilities: readonly ProtocolToolCapability[]
+  deny: readonly string[]
   message?: string
 }
 
+function policyFromCatalog(id: ScenePolicyId): ScenePolicyDef {
+  const tpl = getPermissionModeTemplate(id)
+  return {
+    label: tpl.labelZh,
+    desc: tpl.descriptionZh,
+    denyCapabilities: tpl.denyCapabilities,
+    deny: tpl.deny,
+  }
+}
+
 export const SCENE_POLICIES: Record<ScenePolicyId, ScenePolicyDef> = {
-  standard: { label: '不限制工具', desc: '保留命令行、代码执行与联网，适合技术与 IM CLI 联动场景', deny: [] },
-  office: {
-    label: '办公安全',
-    desc: '禁用命令行与终端，保留运行代码以生成 Word、Excel、PPT 等文件',
-    deny: SHELL_TOOLS,
-    message: '管理员已为该岗位禁用命令行与终端工具，如需执行命令请联系 IT。',
-  },
-  strict: {
-    label: '严格管控',
-    desc: '禁用命令行、终端与代码执行，仅保留阅读、写作与检索',
-    deny: [...SHELL_TOOLS, 'run_code'],
-    message: '管理员已为该岗位禁用命令行与代码执行工具，仅保留阅读、写作与检索。',
-  },
+  unrestricted: policyFromCatalog('unrestricted'),
+  'readonly-qa': policyFromCatalog('readonly-qa'),
+  'text-office': policyFromCatalog('text-office'),
+  'doc-analysis-office': policyFromCatalog('doc-analysis-office'),
+  engineering: policyFromCatalog('engineering'),
 }
 
 export interface SceneCategory {
@@ -62,7 +65,7 @@ export const SCENE_PACKS: ScenePackTemplate[] = [
     id: 'all-staff',
     category: 'base',
     target: 'tenant',
-    policy: 'standard',
+    policy: 'unrestricted',
     name: '全员基础包',
     description: '项目状态汇报、跨源信息综合、企业内部沟通与中文去 AI 味润色，分配给全员，不限制工具',
     keywords: [],
@@ -74,12 +77,12 @@ export const SCENE_PACKS: ScenePackTemplate[] = [
     category: 'im',
     target: 'tenant',
     imSource: 'feishu',
-    policy: 'standard',
+    policy: 'unrestricted',
     name: '飞书办公联动',
     description: '飞书官方 lark-cli 开源技能套件（MIT）：消息卡片、云文档、多维表格、日历、会议妙记、任务、审批与知识库',
     keywords: [],
     modelTags: [],
-    cliNote: '配套飞书官方开源 CLI（@larksuite/cli，MIT 协议），员工端完成授权后即可使用。注意：命令行联动依赖终端工具；由于多场景包权限取并集，若成员同时命中了「办公安全」或「严格管控」部门包，将被禁止调用命令行，可按需放开该部门终端权限。',
+    cliNote: '配套飞书官方开源 CLI（@larksuite/cli，MIT 协议），员工端完成授权后即可使用。注意：命令行联动依赖终端工具；若成员同时命中禁用命令行的场景包（如「纯文字办公」或「只读问答」），将被禁止调用命令行。',
     skillIds: [
       'lark-shared',
       'lark-im',
@@ -99,12 +102,12 @@ export const SCENE_PACKS: ScenePackTemplate[] = [
     category: 'im',
     target: 'tenant',
     imSource: 'dingtalk',
-    policy: 'standard',
+    policy: 'unrestricted',
     name: '钉钉办公联动',
     description: '钉钉官方 dingtalk-workspace-cli (dws) 开源技能套件（Apache-2.0）：群聊消息、文档、AI 表格、日程、妙记、待办与通讯录',
     keywords: [],
     modelTags: [],
-    cliNote: '配套钉钉官方开源 CLI（DingTalk-Real-AI/dingtalk-workspace-cli / dws，Apache-2.0 协议）。注意：命令行联动依赖终端工具，与「办公安全」「严格管控」部门策略互斥。',
+    cliNote: '配套钉钉官方开源 CLI（DingTalk-Real-AI/dingtalk-workspace-cli / dws，Apache-2.0 协议）。注意：命令行联动依赖终端工具，与禁用命令行的「纯文字办公」「只读问答」策略互斥。',
     skillIds: [
       'dingtalk-shared',
       'dingtalk-chat',
@@ -122,12 +125,12 @@ export const SCENE_PACKS: ScenePackTemplate[] = [
     category: 'im',
     target: 'tenant',
     imSource: 'wecom',
-    policy: 'standard',
+    policy: 'unrestricted',
     name: '企业微信办公联动',
     description: '企业微信官方 wecom-cli 开源技能套件（MIT）：消息推送、文档、智能表格、日程、预约会议、待办、微盘与通讯录',
     keywords: [],
     modelTags: [],
-    cliNote: '配套企业微信官方开源 CLI（WecomTeam/wecom-cli / @wecom/cli，MIT 协议）。注意：命令行联动依赖终端工具，与「办公安全」「严格管控」部门策略互斥。',
+    cliNote: '配套企业微信官方开源 CLI（WecomTeam/wecom-cli / @wecom/cli，MIT 协议）。注意：命令行联动依赖终端工具，与禁用命令行的「纯文字办公」「只读问答」策略互斥。',
     skillIds: [
       'wecomcli-shared',
       'wecomcli-message',
@@ -143,7 +146,7 @@ export const SCENE_PACKS: ScenePackTemplate[] = [
   {
     id: 'admin',
     category: 'function',
-    policy: 'office',
+    policy: 'doc-analysis-office',
     name: '行政办公',
     description: 'GB/T 9704 国标公文与红头文件排版，以及企业制度与标准流程文档编写',
     keywords: ['行政', '总经办', '综合管理', '综合部', '办公室', '后勤', '董事会办公室', '党群'],
@@ -153,7 +156,7 @@ export const SCENE_PACKS: ScenePackTemplate[] = [
   {
     id: 'hr',
     category: 'function',
-    policy: 'office',
+    policy: 'doc-analysis-office',
     name: '人力资源',
     description: '招聘管线推进、结构化面试评估设计，以及基于证据的绩效评语与发展面谈',
     keywords: ['人力', '人事', 'HR', 'HRBP', '招聘', '薪酬', '组织发展', '培训', '人才'],
@@ -163,7 +166,7 @@ export const SCENE_PACKS: ScenePackTemplate[] = [
   {
     id: 'finance',
     category: 'function',
-    policy: 'office',
+    policy: 'doc-analysis-office',
     name: '财务会计',
     description: '三大财务报表分析、预算执行差异拆解，以及总账/流水账目核对与勾稽排查',
     keywords: ['财务', '会计', '出纳', '资金', '税务', '财经', '核算', '结算中心'],
@@ -173,9 +176,9 @@ export const SCENE_PACKS: ScenePackTemplate[] = [
   {
     id: 'legal',
     category: 'function',
-    policy: 'strict',
+    policy: 'text-office',
     name: '法务合规',
-    description: '商业合同红线审查、保密协议 (NDA) 快速初审与合规风险排查，严格管控工具',
+    description: '商业合同红线审查、保密协议 (NDA) 快速初审与合规风险排查，纯文字办公模式',
     keywords: ['法务', '法律', '合规', '风控', '内控', '审计', '风险管理'],
     modelTags: ['reasoning', 'long'],
     skillIds: ['legal-contract-review', 'legal-triage-nda', 'legal-compliance-check'],
@@ -183,7 +186,7 @@ export const SCENE_PACKS: ScenePackTemplate[] = [
   {
     id: 'procurement',
     category: 'function',
-    policy: 'office',
+    policy: 'doc-analysis-office',
     name: '采购供应链',
     description: '供应商准入与 SLA 履约评审，以及供应链与业务连续性风险评估矩阵',
     keywords: ['采购', '供应链', '物流', '仓储', '招标', '供应商', '物资'],
@@ -193,7 +196,7 @@ export const SCENE_PACKS: ScenePackTemplate[] = [
   {
     id: 'sales',
     category: 'business',
-    policy: 'office',
+    policy: 'doc-analysis-office',
     name: '销售商务',
     description: '大客户拜访前背景调研与提问清单、销售异议应答与成单推进',
     keywords: ['销售', '商务', '大客户', '渠道', 'BD', 'KA', '业务拓展', '营业部', '区域'],
@@ -203,7 +206,7 @@ export const SCENE_PACKS: ScenePackTemplate[] = [
   {
     id: 'marketing',
     category: 'business',
-    policy: 'office',
+    policy: 'doc-analysis-office',
     name: '市场品牌',
     description: '高转化营销文案撰写、品牌内容矩阵规划与技术/内容 SEO 增长诊断',
     keywords: ['市场', '品牌', '公关', '营销', '推广', '新媒体', '内容', '传播'],
@@ -213,9 +216,9 @@ export const SCENE_PACKS: ScenePackTemplate[] = [
   {
     id: 'service',
     category: 'business',
-    policy: 'strict',
+    policy: 'text-office',
     name: '客户服务',
-    description: '客户工单分级与升级路由、高共情合规客服答复起草，严格管控工具',
+    description: '客户工单分级与升级路由、高共情合规客服答复起草，纯文字办公模式',
     keywords: ['客服', '客户服务', '售后', '客户成功', '呼叫中心', '服务中心', '客户体验'],
     modelTags: ['fast'],
     skillIds: ['support-ticket-triage', 'support-draft-response'],
@@ -223,7 +226,7 @@ export const SCENE_PACKS: ScenePackTemplate[] = [
   {
     id: 'operations',
     category: 'business',
-    policy: 'office',
+    policy: 'doc-analysis-office',
     name: '运营增长',
     description: '产品与活动上线攻略、增长 A/B 测试实验设计，以及跨团队业务流程优化',
     keywords: ['运营', '电商', '用户增长', '增长', '社群', '活动', '直播'],
@@ -233,7 +236,7 @@ export const SCENE_PACKS: ScenePackTemplate[] = [
   {
     id: 'product',
     category: 'tech',
-    policy: 'office',
+    policy: 'doc-analysis-office',
     name: '产品经理',
     description: '结构化 PRD 与验收标准编写，配套 Mermaid 业务流程图与时序图生成',
     keywords: ['产品'],
@@ -243,7 +246,7 @@ export const SCENE_PACKS: ScenePackTemplate[] = [
   {
     id: 'design',
     category: 'tech',
-    policy: 'office',
+    policy: 'doc-analysis-office',
     name: '设计创意',
     description: 'UI/UX Pro Max 设计系统与无障碍规范，以及高品质生产级前端视觉实现',
     keywords: ['设计', 'UI', 'UX', '视觉', '创意', '交互', '美术'],
@@ -253,9 +256,9 @@ export const SCENE_PACKS: ScenePackTemplate[] = [
   {
     id: 'engineering',
     category: 'tech',
-    policy: 'standard',
+    policy: 'engineering',
     name: '研发工程',
-    description: 'PR 代码评审、系统化根因调试、OWASP 安全加固与架构图绘制，不限制工具',
+    description: 'PR 代码评审、系统化根因调试、OWASP 安全加固与架构图绘制，保留完整开发工具',
     keywords: ['研发', '开发', '技术', '工程', '软件', '前端', '后端', '架构', '平台', '移动端', '算法'],
     modelTags: ['code', 'reasoning'],
     skillIds: ['requesting-code-review', 'systematic-debugging', 'security-and-hardening', 'mermaid-diagrams'],
@@ -263,7 +266,7 @@ export const SCENE_PACKS: ScenePackTemplate[] = [
   {
     id: 'qa',
     category: 'tech',
-    policy: 'standard',
+    policy: 'engineering',
     name: '测试质量',
     description: '官方 playwright-cli 浏览器自动化测试、Web 应用测试与 TDD 测试驱动规范',
     keywords: ['测试', 'QA', '质量保障', '质量保证'],
@@ -273,7 +276,7 @@ export const SCENE_PACKS: ScenePackTemplate[] = [
   {
     id: 'it-ops',
     category: 'tech',
-    policy: 'standard',
+    policy: 'engineering',
     name: '运维与 IT 支持',
     description: '标准运维手册与变更 SOP 编写、线上故障分级止损与无责复盘',
     keywords: ['运维', 'IT', '信息中心', '信息技术', '信息化', '网络', '安全', 'SRE', '基础架构', 'DevOps'],
@@ -283,7 +286,7 @@ export const SCENE_PACKS: ScenePackTemplate[] = [
   {
     id: 'data',
     category: 'tech',
-    policy: 'standard',
+    policy: 'engineering',
     name: '数据分析',
     description: '严谨口径数据分析简报，以及 SQL 性能调优与执行计划治理',
     keywords: ['数据', 'BI', '分析', '商业智能', '数仓'],
@@ -363,18 +366,14 @@ export function buildPackSpec(
   {
     modelRoute,
     catalogModels = [],
-    translate = (s: string) => s,
   }: {
     modelRoute?: { key: string; route: ModelRoute }
     catalogModels?: readonly CatalogModelRecord[]
-    translate?: (s: string) => string
   } = {},
 ): ProfileSpec {
   const spec: ProfileSpec = {}
-  const policy = SCENE_POLICIES[pack.policy] ?? SCENE_POLICIES.standard
-  if (policy.deny.length > 0) {
-    spec.tools = { deny: [...policy.deny], ...(policy.message ? { message: translate(policy.message) } : {}) }
-  }
+  const policyId: ScenePolicyId = Object.hasOwn(SCENE_POLICIES, pack.policy) ? pack.policy : 'unrestricted'
+  applyPermissionMode(spec, policyId)
   const skillIds = [...new Set(pack.skillIds ?? [])]
   if (skillIds.length > 0) spec.skillLibrary = skillIds
   if (modelRoute && modelRoute.route.models.length > 0) {

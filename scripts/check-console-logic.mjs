@@ -8,11 +8,10 @@ import { hasOnePxNeutralBorder, hasTopLevelObjectProp, isHoverHoverMedia, scanCo
 import { registerDownloadAndPresetsTests } from './checks/console-logic/download-and-presets.mjs'
 import { registerImBindingsHelperTests } from './checks/console-logic/im-bindings-helpers.mjs'
 import { registerNavConfigTests } from './checks/console-logic/nav-config.mjs'
-
+import { registerProfilePolicyModelTests } from './checks/console-logic/profile-policy-model.mjs'
 Object.defineProperty(globalThis, 'localStorage', { value: { getItem: () => 'zh', setItem: () => undefined } })
 Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' } })
 Object.defineProperty(globalThis, 'document', { value: { documentElement: {}, cookie: '' } })
-
 const { parsePastedConfig } = await import('../apps/console/src/paste.ts')
 const { mcpJsonErrorText, parseMcpJson, parseMcpJsonDetailed } = await import('../apps/console/src/mcp-json.ts')
 const { loc } = await import('../apps/console/src/localized.ts')
@@ -331,7 +330,7 @@ for (const key of [
   '若场景包同时禁用了 bash / pwsh 等命令行工具，Python 脚本将无法执行',
   '加固 {ver}', '内置 {ver}', '本机 {ver}', '本机 {ver} · 部分就绪', '本机 {ver} · 缺办公库',
   '策略模式', '内置运行时优先', '自动（本机 Python 优先）', '办公与数据分析库', '部分就绪', '不可用', '前往场景包配置',
-  '该设备当前使用本机 Python 且缺少办公与数据分析依赖。可在场景包「版本与运维 → Python 运行环境」切换为内置运行时：', 'Agent 运行时完整性异常：{reason}', '部署与信任', '加固部署（只读系统目录）',
+  '该设备当前使用本机 Python 且缺少办公与数据分析依赖。可在场景包「版本与运维 → Python 运行环境」切换为内置运行时：', 'Python 运行环境（默认：内置运行时优先）', 'Agent 运行时完整性异常：{reason}', '部署与信任', '加固部署（只读系统目录）',
   '服务端托管运行时包', '上传运行时包 (.zip)', '填入当前策略', '确认强制删除正在使用的运行时包？',
 ]) {
   assert.ok(Object.hasOwn(EN, key), 'missing EN translation for console Agent runtime key: ' + key)
@@ -1353,4 +1352,5 @@ test('console design-guide static compliance guard (tokens, borders, radii, hove
 registerDownloadAndPresetsTests({ apiDownload, setUnauthorizedHandler, verifiedDownload, MCP_PRESETS })
 registerImBindingsHelperTests()
 registerNavConfigTests()
+registerProfilePolicyModelTests()
 })

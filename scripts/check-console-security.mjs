@@ -220,17 +220,51 @@ try {
   await inspectDialog.locator('.dialog-foot').getByRole('button', { name: '关闭' }).click()
   await inspectDialog.waitFor({ state: 'hidden' })
 
-  // 5. Profile editor quick templates & offline Python warning callout
+  // 5. Profile editor unified permission modes, offline Python warning, security tier card & fine-tool linkage
   await page.evaluate((id) => { location.hash = '#/profiles/' + id + '/tools' }, profileId)
   await page.getByRole('heading', { name: '安全测试场景包' }).waitFor()
-  await page.getByRole('button', { name: '只读问答' }).click()
+  const readonlyModeBtn = page.getByRole('button', { name: /只读问答/ })
+  await readonlyModeBtn.click()
+  assert.equal(await readonlyModeBtn.getAttribute('aria-pressed'), 'true', 'selected permission mode card must set aria-pressed=true')
   await page.getByText('禁用命令行与代码执行后，依赖离线 Python 运行时的文档和表格处理技能将无法执行脚本').waitFor()
-  await page.getByRole('button', { name: '文档分析与办公' }).click()
+  // Fine-grained tool details stay collapsed by default; opening shows domain-covered lock badges.
+  const fineDetails = page.locator('details.schedule-advanced', { hasText: '精细工具例外与拦截提示' })
+  assert.equal(await fineDetails.getAttribute('open'), null, 'fine-grained tool exceptions must be collapsed by default')
+  await fineDetails.locator('summary').click()
+  const lockedBashCard = fineDetails.locator('label.check', { hasText: '禁用运行终端命令' })
+  await lockedBashCard.getByText('已由能力域禁用', { exact: true }).waitFor()
+  assert.equal(await lockedBashCard.locator('input[type="checkbox"]').isDisabled(), true, 'domain-covered tool checkbox must be locked disabled')
+  // Independent security tier card reflects tenant default (strict saved in step 3).
+  await page.getByRole('group', { name: '客户端安全防护级别' }).getByRole('button', { name: '沿用默认（严格）' }).waitFor()
+  const docOfficeModeBtn = page.getByRole('button', { name: /文档分析与办公/ })
+  await docOfficeModeBtn.click()
+  assert.equal(await docOfficeModeBtn.getAttribute('aria-pressed'), 'true', 'switching mode card must update aria-pressed')
   assert.equal(
     await page.getByText('禁用命令行与代码执行后，依赖离线 Python 运行时的文档和表格处理技能将无法执行脚本').count(),
     0,
     'offline Python warning callout must hide when terminal capability is allowed',
   )
+  // Filesystem partial state allows clicking '允许读写' directly to recover.
+  await fineDetails.locator('label.check', { hasText: '禁用写入文件' }).locator('input[type="checkbox"]').click()
+  await page.locator('.setting-row', { hasText: '文件系统与文档' }).getByText('部分受限', { exact: true }).waitFor()
+  await page.getByRole('group', { name: '文件系统与文档' }).getByRole('button', { name: '允许读写', exact: true }).click()
+  assert.equal(await page.locator('.setting-row', { hasText: '文件系统与文档' }).getByText('部分受限', { exact: true }).count(), 0)
+  // CUA approval-required resets cleanly via '重置为不限制'.
+  await page.getByRole('group', { name: '桌面操控策略' }).getByRole('button', { name: '需审批', exact: true }).click()
+  await page.getByRole('button', { name: '重置为不限制', exact: true }).click()
+  assert.equal(
+    await page.getByRole('group', { name: '桌面操控策略' }).getByRole('button', { name: '允许', exact: true }).getAttribute('aria-pressed'),
+    'true',
+    'reset to unrestricted must clear cua approval-required back to enabled',
+  )
+  // Narrow viewport (390px) must stack setting rows without horizontal overflow.
+  await page.setViewportSize({ width: 390, height: 844 })
+  const narrowOverflow = await page.evaluate(() => {
+    const main = document.querySelector('main.main') ?? document.documentElement
+    return main.scrollWidth - main.clientWidth
+  })
+  assert.ok(narrowOverflow <= 2, `narrow 390px profile tools view must not overflow horizontally, got ${narrowOverflow}px`)
+  await page.setViewportSize({ width: 1280, height: 800 })
   // Discard unsaved profile draft before switching accounts
   await page.getByRole('button', { name: '放弃修改' }).click()
 

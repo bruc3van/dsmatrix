@@ -987,7 +987,7 @@ export async function render(ctx: UpdatesPageContext): Promise<void> {
         runtimePacksHost.replaceChildren(empty({
           iconName: 'upload',
           title: t('暂无托管的 Agent 运行时包'),
-          text: t('上传官方或企业构建的 Python 运行时 zip 包后，可在各场景包「版本与高级」中直接选用'),
+          text: t('上传官方或企业构建的 Python 运行时 zip 包后，可在各场景包「版本与运维」中直接选用'),
           action: writable ? button(t('上传运行时包 (.zip)'), { kind: 'primary', iconName: 'upload', onclick: () => { runtimeFileInput.click() } }) : null,
         }))
         return
@@ -1093,7 +1093,7 @@ export async function render(ctx: UpdatesPageContext): Promise<void> {
 
   const runtimePanel = panel({
     title: t('服务端托管 Agent 运行时包'),
-    description: t('集中托管离线 Python 运行时 zip 包；上传后可在任意场景包的「版本与高级」中直接引用'),
+    description: t('集中托管离线 Python 运行时 zip 包；上传后可在任意场景包的「版本与运维」中直接引用'),
     actions: [runtimeUploadBtn, runtimeFileInput].filter(Boolean),
     body: runtimePacksHost,
   })

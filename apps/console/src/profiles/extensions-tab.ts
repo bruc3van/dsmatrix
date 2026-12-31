@@ -200,6 +200,9 @@ export function extensionsTab(
   const mcpLibraryRef = { items: libraryMcps }
   const kbLibraryRef = { items: libraryKbSpaces }
   let defaultPolicy: PluginInstallPolicy = 'seed'
+  let pluginAdvancedOpen = false
+  let globalSkillsOpen = false
+  let globalMcpsOpen = false
   const host = h('div')
   const redraw = () => { changed(); host.replaceChildren(...sections()) }
   const sections = (): HTMLElement[] => {
@@ -212,194 +215,16 @@ export function extensionsTab(
       ...(spec.mcpLibrary ?? []).map((name): McpTableRow => ({ library: true, name })),
       ...(spec.mcp ?? []).map((server): McpTableRow => ({ library: false, name: server.name, server })),
     ]
+    const pluginAdvCount = (spec.plugins?.indexes?.length ?? 0)
+      + (spec.plugins?.blocked?.length ?? 0)
+      + (spec.plugins?.registry ? 1 : 0)
+      + (Array.isArray(spec.plugins?.fallbackRegistries) ? 1 : 0)
+    const pluginAdvSummary = pluginAdvCount > 0
+      ? tf('源设置与高级插件策略（已覆盖 {n} 项）', { n: pluginAdvCount })
+      : t('源设置与高级插件策略（默认继承组织设置）')
+
     return [
-      // plugins
-      panel({
-        title: t('插件'),
-        body: [
-          h('div', { class: 'section-title' }, t('插件索引')),
-          h('p', { class: 'section-desc' }, t('添加到员工「发现」页的额外插件索引；公司插件市场会自动置顶，无需重复填写')),
-          chips(spec.plugins?.indexes ?? [], (url) => {
-            if (!spec.plugins?.indexes) return
-            spec.plugins.indexes = spec.plugins.indexes.filter(item => item !== url)
-            redraw()
-          }, writable),
-          addRow('https://example.com/index.json', (url) => { spec.plugins ??= {}; spec.plugins.indexes = [...new Set([...(spec.plugins.indexes ?? []), url])]; redraw() }, writable,
-            value => (/^https?:\/\/[^\s#]+$/.test(value) ? undefined : t('请填写以 http:// 或 https:// 开头的完整地址'))),
-          h('div', { class: 'section-title split' }, t('场景包插件分发'), writable && button(t('从插件市场选择'), { kind: 'small', iconName: 'store', onclick: () => { void pickFromMarket(spec, redraw, defaultPolicy) } })),
-          h('p', { class: 'section-desc' }, t('支持按插件设置分发策略：强制锁定版本、最低版本必装（允许员工升级）、首次预装（仅装一次，允许员工升级与卸载）或工作台按需安装')),
-          unhostedWarnings.length > 0 && callout('warn', tf('当前配置了私有 npm 源且禁止回退公网；请确认私服已镜像以下非托管插件：{names}，否则客户端将报 404。建议在「插件市场」上传 .tgz 由服务端内置源托管。', { names: unhostedWarnings.join('、') })),
-          table([
-            { label: t('插件'), cell: plugin => h('span', { class: 'mono' }, plugin.name) },
-            { label: t('版本'), cell: plugin => h('span', { class: 'mono' }, formatPluginSpecVersion(plugin)) },
-            { label: t('分发策略'), cell: plugin => pluginPolicySelect(plugin.policy, (nextPolicy) => {
-              if (nextPolicy === 'exact') delete plugin.policy
-              else plugin.policy = nextPolicy
-              redraw()
-            }, writable, t('分发策略'), 'small') },
-            { label: '', className: 'right', cell: plugin => writable && button('', { kind: 'ghost icon-only small', iconName: 'x', title: tf('移除 {name}', { name: plugin.name }), onclick: () => {
-              if (!spec.plugins?.required) return
-              spec.plugins.required = spec.plugins.required.filter(item => item !== plugin)
-              redraw()
-            } }) },
-          ], spec.plugins?.required ?? [], { emptyState: h('p', { class: 'faint' }, t('暂未配置场景包插件')) }),
-          writable && field(t('新添加插件的默认策略'), pluginPolicySelect(defaultPolicy, (next) => { defaultPolicy = next }, writable, t('新添加插件的默认策略'))),
-          addRow(t('例如：dsh-im@1.2.3'), (value) => {
-            const at = value.lastIndexOf('@')
-            const pkgName = value.slice(0, at)
-            spec.plugins ??= {}
-            const entry: RequiredPlugin = { name: pkgName, spec: value, ...(defaultPolicy !== 'exact' ? { policy: defaultPolicy } : {}) }
-            spec.plugins.required = [...(spec.plugins.required ?? []).filter(item => item.name !== pkgName), entry]
-            redraw()
-          }, writable, value => (/^(@[a-z0-9._-]+\/)?[a-z0-9._-]+@\d+\.\d+\.\d+(-[\w.-]+)?$/i.test(value) ? undefined : t('请按「插件名@完整版本号」格式填写，例如 dsh-im@1.2.3（Git 仓库请在 JSON 中配置）'))),
-          h('div', { class: 'section-title' }, t('禁止的插件')),
-          h('p', { class: 'section-desc' }, t('已安装的将自动卸载，且禁止员工再次安装')),
-          chips(spec.plugins?.blocked ?? [], (name) => {
-            if (!spec.plugins?.blocked) return
-            spec.plugins.blocked = spec.plugins.blocked.filter(item => item !== name)
-            redraw()
-          }, writable),
-          addRow(t('插件名'), (name) => { spec.plugins ??= {}; spec.plugins.blocked = [...new Set([...(spec.plugins.blocked ?? []), name])]; redraw() }, writable),
-          h('div', { class: 'section-title' }, t('npm 源')),
-          h('p', { class: 'section-desc' }, t('留空则继承「插件市场 → 镜像与源设置」中的组织默认源')),
-          h('input', { value: spec.plugins?.registry ?? '', disabled: !writable, placeholder: 'https://npm.example.com/', oninput: (event: Event) => {
-            const target = event.target as HTMLInputElement
-            spec.plugins ??= {}
-            if (target.value === '') delete spec.plugins.registry; else spec.plugins.registry = target.value
-            changed()
-          } }),
-          h('div', { class: 'section-title' }, t('备用镜像源')),
-          h('p', { class: 'section-desc' }, t('主 npm 源不可用时按顺序尝试；如需继承组织设置请保持未覆盖')),
-          h('label', { class: 'check' + (Array.isArray(spec.plugins?.fallbackRegistries) ? ' on' : '') },
-            h('input', {
-              type: 'checkbox',
-              checked: Array.isArray(spec.plugins?.fallbackRegistries),
-              disabled: !writable,
-              onchange: (event: Event) => {
-                const target = event.target as HTMLInputElement
-                spec.plugins ??= {}
-                if (target.checked) spec.plugins.fallbackRegistries ??= []
-                else delete spec.plugins.fallbackRegistries
-                if (Object.keys(spec.plugins).length === 0) delete spec.plugins
-                redraw()
-              },
-            }),
-            t('覆盖组织默认备用镜像（留空列表将严格禁止回退）')),
-          Array.isArray(spec.plugins?.fallbackRegistries)
-            ? [
-                chips(spec.plugins.fallbackRegistries, (url) => {
-                  if (!spec.plugins?.fallbackRegistries) return
-                  spec.plugins.fallbackRegistries = spec.plugins.fallbackRegistries.filter(item => item !== url)
-                  redraw()
-                }, writable),
-                addRow('https://registry.npmmirror.com/', (url) => {
-                  spec.plugins ??= {}
-                  spec.plugins.fallbackRegistries = [...new Set([...(spec.plugins.fallbackRegistries ?? []), url])]
-                  redraw()
-                }, writable, value => (/^https?:\/\/[^\s#]+$/.test(value) ? undefined : t('请填写以 http:// 或 https:// 开头的完整地址'))),
-              ]
-            : h('p', { class: 'faint' }, t('当前继承「插件市场 → 镜像与源设置」中的组织默认备用源')),
-        ],
-      }),
-      // skills
-      panel({
-        title: 'Skill',
-        description: t('随场景包自动下发至员工电脑，不会覆盖员工同名的个人 Skill'),
-        actions: writable ? [
-          button(t('从 Skill 库选择'), { kind: 'small', iconName: 'book', onclick: (event) => {
-            const btn = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null
-            void busy(btn, () => pickSkillFromLibrary(spec, libraryRef, redraw))
-          } }),
-          button(t('新建内嵌 Skill'), { kind: 'small', iconName: 'plus', onclick: () => {
-            spec.skills ??= []
-            let name = 'new-skill'
-            for (let n = 2; spec.skills.some(skill => skill.name === name); n += 1) name = 'new-skill-' + String(n)
-            spec.skills.push({ name, files: { 'SKILL.md': tf('---\nname: {name}\ndescription: 一句话说明什么时候用它\n---\n\n', { name }) } })
-            redraw()
-          } }),
-        ] : [],
-        body: [
-          globalSkills.length > 0 && callout('info', h('span', {},
-            tf('以下 {n} 个 Skill 已在 Skill 库中设为「全员下发」：', { n: globalSkills.length }),
-            ...globalSkills.flatMap((item, index) => [index > 0 && '、', h('a', { href: '#/skills/' + encodeURIComponent(item.id) }, item.title)]),
-            ' ',
-            h('a', { href: '#/skills' }, t('前往 Skill 库调整')))),
-          (spec.skillLibrary ?? []).length > 0 && table([
-            { label: 'Skill', cell: id => h('div', {},
-              h('a', { class: 'cell-title', href: '#/skills/' + encodeURIComponent(id) }, skillById.get(id)?.title ?? id),
-              h('div', { class: 'cell-sub mono' }, id)) },
-            { label: t('来源'), cell: id => {
-              const libSkill = skillById.get(id)
-              return badge(libSkill ? t('Skill 库 · v{n}').replace('{n}', String(libSkill.version)) : t('库中已删除'), libSkill ? 'plain' : 'warn')
-            } },
-            { label: '', className: 'right', cell: id => writable && button('', { kind: 'ghost icon-only small', iconName: 'x', title: tf('移除 {name}', { name: id }), onclick: () => {
-              if (!spec.skillLibrary) return
-              spec.skillLibrary = spec.skillLibrary.filter(item => item !== id)
-              if (spec.skillLibrary.length === 0) delete spec.skillLibrary
-              redraw()
-            } }) },
-          ], spec.skillLibrary ?? []),
-          ...(spec.skills ?? []).map(skill => {
-            const skillFiles = skill.files ?? {}
-            return h('div', { class: 'subsection' },
-              h('div', { class: 'subsection-head' }, icon('book'),
-                h('input', { value: skill.name, disabled: !writable, 'aria-label': t('Skill 名称'), class: 'mono', oninput: (event: Event) => { skill.name = (event.target as HTMLInputElement).value; changed() } }),
-                Object.keys(skillFiles).length > 1 && h('span', { class: 'faint' }, tf('另含 {n} 个附带文件，可在「高级与历史 → JSON」中编辑', { n: Object.keys(skillFiles).length - 1 })),
-                writable && button(t('转入 Skill 库'), { kind: 'small ghost', onclick: (event) => {
-                  const btn = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null
-                  void busy(btn, () => promoteInlineSkill(skill, spec, libraryRef, redraw))
-                } }),
-                writable && button(t('移除'), { kind: 'small ghost', onclick: () => {
-                  spec.skills = (spec.skills ?? []).filter(item => item !== skill)
-                  if (spec.skills.length === 0) delete spec.skills
-                  redraw()
-                } })),
-              h('textarea', { class: 'skill', disabled: !writable, 'aria-label': tf('{name} 的 SKILL.md', { name: skill.name }), value: skillFiles['SKILL.md'] ?? '', oninput: (event: Event) => {
-                skill.files ??= {}
-                skill.files['SKILL.md'] = (event.target as HTMLTextAreaElement).value
-                changed()
-              } }))
-          }),
-          (spec.skillLibrary ?? []).length === 0 && (spec.skills ?? []).length === 0 && h('p', { class: 'muted' }, t('暂无场景包专属 Skill')),
-        ],
-      }),
-      // mcp
-      panel({
-        title: 'MCP',
-        description: t('随场景包自动同步到员工客户端；若与 MCP 库同名，以场景包配置为准'),
-        actions: writable ? [
-          button(t('从 MCP 库选择'), { kind: 'small', iconName: 'plug', onclick: (event) => {
-            const btn = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null
-            void busy(btn, () => pickMcpFromLibrary(spec, mcpLibraryRef, redraw))
-          } }),
-          button(t('粘贴 JSON'), { kind: 'small', iconName: 'copy', onclick: () => { void pasteMcpToProfile(spec, redraw) } }),
-        ] : [],
-        body: [
-          globalMcps.length > 0 && callout('info', h('span', {},
-            tf('以下 {n} 个 MCP 已在 MCP 库中设为「全员下发」：', { n: globalMcps.length }),
-            ...globalMcps.flatMap((item, index) => [index > 0 && '、', item.title || item.id]),
-            ' ',
-            h('a', { href: '#/mcps' }, t('前往 MCP 库调整')))),
-          table([
-            { label: 'MCP', cell: row => h('span', { class: 'mono cell-title' }, row.name) },
-            { label: t('协议'), cell: row => badge(row.library ? t('MCP 库') : row.server.transport === 'streamable-http' ? 'Streamable HTTP' : 'Stdio', 'plain') },
-            { label: t('服务地址 / 命令'), className: 'wrap', cell: row => row.library
-              ? h('a', { href: '#/mcps' }, t('同步自 MCP 库'))
-              : h('span', { class: 'mono' }, row.server.transport === 'streamable-http' ? (row.server.url ?? '') : [row.server.command ?? '', ...(row.server.args ?? [])].join(' ')) },
-            { label: '', className: 'right', cell: row => writable && button('', { kind: 'ghost icon-only small', iconName: 'x', title: tf('移除 {name}', { name: row.name }), onclick: () => {
-              if (row.library) {
-                spec.mcpLibrary = (spec.mcpLibrary ?? []).filter(id => id !== row.name)
-                if (spec.mcpLibrary.length === 0) delete spec.mcpLibrary
-              } else {
-                spec.mcp = (spec.mcp ?? []).filter(item => item !== row.server)
-                if (spec.mcp.length === 0) delete spec.mcp
-              }
-              redraw()
-            } }) },
-          ], mcpRows, { emptyState: h('p', { class: 'faint' }, t('暂无场景包专属 MCP')) }),
-        ].filter(Boolean),
-      }),
-      // knowledge library
+      // 1. knowledge library (highest daily frequency after models)
       panel({
         title: t('知识库'),
         description: t('命中此场景包的成员自动获得对应知识库的访问与自动同步权限'),
@@ -433,6 +258,223 @@ export function extensionsTab(
             } }) },
           ], spec.knowledgeLibrary ?? []),
           (spec.knowledgeLibrary ?? []).length === 0 && h('p', { class: 'muted' }, t('暂无场景包关联知识库')),
+        ],
+      }),
+      // 2. skills
+      panel({
+        title: 'Skill',
+        description: t('随场景包自动下发至员工电脑，不会覆盖员工同名的个人 Skill'),
+        actions: writable ? [
+          button(t('从 Skill 库选择'), { kind: 'small', iconName: 'book', onclick: (event) => {
+            const btn = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null
+            void busy(btn, () => pickSkillFromLibrary(spec, libraryRef, redraw))
+          } }),
+          button(t('新建内嵌 Skill'), { kind: 'small ghost', iconName: 'plus', onclick: () => {
+            spec.skills ??= []
+            let name = 'new-skill'
+            for (let n = 2; spec.skills.some(skill => skill.name === name); n += 1) name = 'new-skill-' + String(n)
+            spec.skills.push({ name, files: { 'SKILL.md': tf('---\nname: {name}\ndescription: 一句话说明什么时候用它\n---\n\n', { name }) } })
+            redraw()
+          } }),
+        ] : [],
+        body: [
+          (spec.skillLibrary ?? []).length > 0 && table([
+            { label: 'Skill', cell: id => h('div', {},
+              h('a', { class: 'cell-title', href: '#/skills/' + encodeURIComponent(id) }, skillById.get(id)?.title ?? id),
+              h('div', { class: 'cell-sub mono' }, id)) },
+            { label: t('来源'), cell: id => {
+              const libSkill = skillById.get(id)
+              return badge(libSkill ? t('Skill 库 · v{n}').replace('{n}', String(libSkill.version)) : t('库中已删除'), libSkill ? 'plain' : 'warn')
+            } },
+            { label: '', className: 'right', cell: id => writable && button('', { kind: 'ghost icon-only small', iconName: 'x', title: tf('移除 {name}', { name: id }), onclick: () => {
+              if (!spec.skillLibrary) return
+              spec.skillLibrary = spec.skillLibrary.filter(item => item !== id)
+              if (spec.skillLibrary.length === 0) delete spec.skillLibrary
+              redraw()
+            } }) },
+          ], spec.skillLibrary ?? []),
+          ...(spec.skills ?? []).map(skill => {
+            const skillFiles = skill.files ?? {}
+            return h('div', { class: 'subsection' },
+              h('div', { class: 'subsection-head' }, icon('book'),
+                h('input', { value: skill.name, disabled: !writable, 'aria-label': t('Skill 名称'), class: 'mono', oninput: (event: Event) => { skill.name = (event.target as HTMLInputElement).value; changed() } }),
+                Object.keys(skillFiles).length > 1 && h('span', { class: 'faint' }, tf('另含 {n} 个附带文件，可在「版本与运维 → JSON」中编辑', { n: Object.keys(skillFiles).length - 1 })),
+                writable && button(t('转入 Skill 库'), { kind: 'small ghost', onclick: (event) => {
+                  const btn = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null
+                  void busy(btn, () => promoteInlineSkill(skill, spec, libraryRef, redraw))
+                } }),
+                writable && button(t('移除'), { kind: 'small ghost', onclick: () => {
+                  spec.skills = (spec.skills ?? []).filter(item => item !== skill)
+                  if (spec.skills.length === 0) delete spec.skills
+                  redraw()
+                } })),
+              h('textarea', { class: 'skill', disabled: !writable, 'aria-label': tf('{name} 的 SKILL.md', { name: skill.name }), value: skillFiles['SKILL.md'] ?? '', oninput: (event: Event) => {
+                skill.files ??= {}
+                skill.files['SKILL.md'] = (event.target as HTMLTextAreaElement).value
+                changed()
+              } }))
+          }),
+          (spec.skillLibrary ?? []).length === 0 && (spec.skills ?? []).length === 0 && h('p', { class: 'muted' }, t('暂无场景包专属 Skill')),
+          globalSkills.length > 0 && h('details', {
+            class: 'schedule-advanced',
+            ...(globalSkillsOpen ? { open: '' } : {}),
+            ontoggle: (ev: Event) => { globalSkillsOpen = (ev.currentTarget as HTMLDetailsElement).open },
+          },
+            h('summary', { class: 'schedule-advanced-summary' }, tf('另有 {n} 个 Skill 已设为全员下发（查看）', { n: globalSkills.length })),
+            h('div', { class: 'schedule-advanced-body' },
+              h('p', { class: 'muted' },
+                ...globalSkills.flatMap((item, index) => [index > 0 && '、', h('a', { href: '#/skills/' + encodeURIComponent(item.id) }, item.title)]),
+                ' · ',
+                h('a', { href: '#/skills' }, t('前往 Skill 库调整'))))),
+        ],
+      }),
+      // 3. mcp
+      panel({
+        title: 'MCP',
+        description: t('随场景包自动同步到员工客户端；若与 MCP 库同名，以场景包配置为准'),
+        actions: writable ? [
+          button(t('从 MCP 库选择'), { kind: 'small', iconName: 'plug', onclick: (event) => {
+            const btn = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null
+            void busy(btn, () => pickMcpFromLibrary(spec, mcpLibraryRef, redraw))
+          } }),
+          button(t('粘贴 JSON'), { kind: 'small ghost', iconName: 'copy', onclick: () => { void pasteMcpToProfile(spec, redraw) } }),
+        ] : [],
+        body: [
+          table([
+            { label: 'MCP', cell: row => h('span', { class: 'mono cell-title' }, row.name) },
+            { label: t('协议'), cell: row => badge(row.library ? t('MCP 库') : row.server.transport === 'streamable-http' ? 'Streamable HTTP' : 'Stdio', 'plain') },
+            { label: t('服务地址 / 命令'), className: 'wrap', cell: row => row.library
+              ? h('a', { href: '#/mcps' }, t('同步自 MCP 库'))
+              : h('span', { class: 'mono' }, row.server.transport === 'streamable-http' ? (row.server.url ?? '') : [row.server.command ?? '', ...(row.server.args ?? [])].join(' ')) },
+            { label: '', className: 'right', cell: row => writable && button('', { kind: 'ghost icon-only small', iconName: 'x', title: tf('移除 {name}', { name: row.name }), onclick: () => {
+              if (row.library) {
+                spec.mcpLibrary = (spec.mcpLibrary ?? []).filter(id => id !== row.name)
+                if (spec.mcpLibrary.length === 0) delete spec.mcpLibrary
+              } else {
+                spec.mcp = (spec.mcp ?? []).filter(item => item !== row.server)
+                if (spec.mcp.length === 0) delete spec.mcp
+              }
+              redraw()
+            } }) },
+          ], mcpRows, { emptyState: h('p', { class: 'muted' }, t('暂无场景包专属 MCP')) }),
+          globalMcps.length > 0 && h('details', {
+            class: 'schedule-advanced',
+            ...(globalMcpsOpen ? { open: '' } : {}),
+            ontoggle: (ev: Event) => { globalMcpsOpen = (ev.currentTarget as HTMLDetailsElement).open },
+          },
+            h('summary', { class: 'schedule-advanced-summary' }, tf('另有 {n} 个 MCP 已设为全员下发（查看）', { n: globalMcps.length })),
+            h('div', { class: 'schedule-advanced-body' },
+              h('p', { class: 'muted' },
+                ...globalMcps.flatMap((item, index) => [index > 0 && '、', item.title || item.id]),
+                ' · ',
+                h('a', { href: '#/mcps' }, t('前往 MCP 库调整'))))),
+        ].filter(Boolean),
+      }),
+      // 4. plugins (low-frequency registry/blocked/index controls tucked into collapsible section)
+      panel({
+        title: t('插件'),
+        description: t('按场景包分发插件并设置版本策略；未覆盖源设置时自动继承插件市场组织配置'),
+        actions: writable ? [
+          button(t('从插件市场选择'), { kind: 'small', iconName: 'store', onclick: () => { void pickFromMarket(spec, redraw, defaultPolicy) } }),
+        ] : [],
+        body: [
+          unhostedWarnings.length > 0 && callout('warn', tf('当前配置了私有 npm 源且禁止回退公网；请确认私服已镜像以下非托管插件：{names}，否则客户端将报 404。建议在「插件市场」上传 .tgz 由服务端内置源托管。', { names: unhostedWarnings.join('、') })),
+          table([
+            { label: t('插件'), cell: plugin => h('span', { class: 'mono' }, plugin.name) },
+            { label: t('版本'), cell: plugin => h('span', { class: 'mono' }, formatPluginSpecVersion(plugin)) },
+            { label: t('分发策略'), cell: plugin => pluginPolicySelect(plugin.policy, (nextPolicy) => {
+              if (nextPolicy === 'exact') delete plugin.policy
+              else plugin.policy = nextPolicy
+              redraw()
+            }, writable, t('分发策略'), 'small') },
+            { label: '', className: 'right', cell: plugin => writable && button('', { kind: 'ghost icon-only small', iconName: 'x', title: tf('移除 {name}', { name: plugin.name }), onclick: () => {
+              if (!spec.plugins?.required) return
+              spec.plugins.required = spec.plugins.required.filter(item => item !== plugin)
+              if (spec.plugins.required.length === 0) delete spec.plugins.required
+              if (Object.keys(spec.plugins).length === 0) delete spec.plugins
+              redraw()
+            } }) },
+          ], spec.plugins?.required ?? [], { emptyState: h('p', { class: 'muted' }, t('暂未配置场景包插件')) }),
+          h('details', {
+            class: 'schedule-advanced',
+            ...(pluginAdvancedOpen ? { open: '' } : {}),
+            ontoggle: (ev: Event) => {
+              pluginAdvancedOpen = (ev.currentTarget as HTMLDetailsElement).open
+            },
+          },
+          h('summary', { class: 'schedule-advanced-summary' }, pluginAdvSummary),
+          h('div', { class: 'schedule-advanced-body' },
+            writable && field(t('手动指定插件包与默认策略'), h('div', { class: 'schedule-field-stack' },
+              pluginPolicySelect(defaultPolicy, (next) => { defaultPolicy = next }, writable, t('新添加插件的默认策略')),
+              addRow(t('例如：dsh-im@1.2.3'), (value) => {
+                const at = value.lastIndexOf('@')
+                const pkgName = value.slice(0, at)
+                spec.plugins ??= {}
+                const entry: RequiredPlugin = { name: pkgName, spec: value, ...(defaultPolicy !== 'exact' ? { policy: defaultPolicy } : {}) }
+                spec.plugins.required = [...(spec.plugins.required ?? []).filter(item => item.name !== pkgName), entry]
+                redraw()
+              }, writable, value => (/^(@[a-z0-9._-]+\/)?[a-z0-9._-]+@\d+\.\d+\.\d+(-[\w.-]+)?$/i.test(value) ? undefined : t('请按「插件名@完整版本号」格式填写，例如 dsh-im@1.2.3（Git 仓库请在 JSON 中配置）'))))),
+            h('div', { class: 'section-title' }, t('插件索引')),
+            h('p', { class: 'section-desc' }, t('添加到员工「发现」页的额外插件索引；公司插件市场会自动置顶，无需重复填写')),
+            chips(spec.plugins?.indexes ?? [], (url) => {
+              if (!spec.plugins?.indexes) return
+              spec.plugins.indexes = spec.plugins.indexes.filter(item => item !== url)
+              if (spec.plugins.indexes.length === 0) delete spec.plugins.indexes
+              if (Object.keys(spec.plugins).length === 0) delete spec.plugins
+              redraw()
+            }, writable),
+            addRow('https://example.com/index.json', (url) => { spec.plugins ??= {}; spec.plugins.indexes = [...new Set([...(spec.plugins.indexes ?? []), url])]; redraw() }, writable,
+              value => (/^https?:\/\/[^\s#]+$/.test(value) ? undefined : t('请填写以 http:// 或 https:// 开头的完整地址'))),
+            h('div', { class: 'section-title' }, t('禁止的插件')),
+            h('p', { class: 'section-desc' }, t('已安装的将自动卸载，且禁止员工再次安装')),
+            chips(spec.plugins?.blocked ?? [], (name) => {
+              if (!spec.plugins?.blocked) return
+              spec.plugins.blocked = spec.plugins.blocked.filter(item => item !== name)
+              if (spec.plugins.blocked.length === 0) delete spec.plugins.blocked
+              if (Object.keys(spec.plugins).length === 0) delete spec.plugins
+              redraw()
+            }, writable),
+            addRow(t('插件名'), (name) => { spec.plugins ??= {}; spec.plugins.blocked = [...new Set([...(spec.plugins.blocked ?? []), name])]; redraw() }, writable),
+            h('div', { class: 'section-title' }, t('npm 源')),
+            h('p', { class: 'section-desc' }, t('留空则继承「插件市场 → 镜像与源设置」中的组织默认源')),
+            h('input', { value: spec.plugins?.registry ?? '', disabled: !writable, placeholder: 'https://npm.example.com/', oninput: (event: Event) => {
+              const target = event.target as HTMLInputElement
+              spec.plugins ??= {}
+              if (target.value === '') delete spec.plugins.registry; else spec.plugins.registry = target.value
+              if (Object.keys(spec.plugins).length === 0) delete spec.plugins
+              changed()
+            } }),
+            h('div', { class: 'section-title' }, t('备用镜像源')),
+            h('p', { class: 'section-desc' }, t('主 npm 源不可用时按顺序尝试；如需继承组织设置请保持未覆盖')),
+            h('label', { class: 'check' + (Array.isArray(spec.plugins?.fallbackRegistries) ? ' on' : '') },
+              h('input', {
+                type: 'checkbox',
+                checked: Array.isArray(spec.plugins?.fallbackRegistries),
+                disabled: !writable,
+                onchange: (event: Event) => {
+                  const target = event.target as HTMLInputElement
+                  spec.plugins ??= {}
+                  if (target.checked) spec.plugins.fallbackRegistries ??= []
+                  else delete spec.plugins.fallbackRegistries
+                  if (Object.keys(spec.plugins).length === 0) delete spec.plugins
+                  redraw()
+                },
+              }),
+              t('覆盖组织默认备用镜像（留空列表将严格禁止回退）')),
+            Array.isArray(spec.plugins?.fallbackRegistries)
+              ? [
+                  chips(spec.plugins.fallbackRegistries, (url) => {
+                    if (!spec.plugins?.fallbackRegistries) return
+                    spec.plugins.fallbackRegistries = spec.plugins.fallbackRegistries.filter(item => item !== url)
+                    redraw()
+                  }, writable),
+                  addRow('https://registry.npmmirror.com/', (url) => {
+                    spec.plugins ??= {}
+                    spec.plugins.fallbackRegistries = [...new Set([...(spec.plugins.fallbackRegistries ?? []), url])]
+                    redraw()
+                  }, writable, value => (/^https?:\/\/[^\s#]+$/.test(value) ? undefined : t('请填写以 http:// 或 https:// 开头的完整地址'))),
+                ]
+              : h('p', { class: 'faint' }, t('当前继承「插件市场 → 镜像与源设置」中的组织默认备用源')))),
         ],
       }),
     ]

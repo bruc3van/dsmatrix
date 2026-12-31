@@ -3,6 +3,8 @@ import { lang, t, tf } from './i18n.ts'
 import { api } from './api.ts'
 import { companyModelRoute, toolLabel } from './page-profiles.ts'
 import type { CompanyModelRouteResult } from './page-profiles.ts'
+import { isShellRestrictedSpec } from './profiles/policy-model.ts'
+import { CAPABILITY_DOMAINS } from './profiles/resolver.ts'
 import { orgTreePicker, targetKey } from './org-tree.ts'
 import {
   SCENE_CATEGORIES, SCENE_PACKS, SCENE_POLICIES, buildPackSpec, defaultTargets, pickDefaultModel, shouldAutoSelectPack,
@@ -103,7 +105,8 @@ interface InitOptions {
 
 function policyBadge(pack: ScenePackTemplate): HTMLSpanElement {
   const policy = SCENE_POLICIES[pack.policy]
-  return badge(t(policy.label), pack.policy === 'standard' ? 'plain' : 'warn plain')
+  const restricted = pack.policy === 'text-office' || pack.policy === 'readonly-qa'
+  return badge(t(policy.label), restricted ? 'warn plain' : 'plain')
 }
 
 export function presetTitle(item: Pick<PresetSkillItem, 'title' | 'titleEn'> | null | undefined): string {
@@ -138,7 +141,10 @@ function previewDrawer(
   { presetById = new Map<string, PresetSkillItem>(), modelRoute, catalogModels = [], useModels = false }: PreviewDrawerOptions = {},
 ): Promise<unknown> {
   const policy = SCENE_POLICIES[pack.policy]
-  const denied = [...new Set(policy.deny.map(toolLabel))]
+  const capLabelById = new Map(CAPABILITY_DOMAINS.map(cap => [cap.id, cap.label]))
+  const deniedCaps = policy.denyCapabilities.map(id => capLabelById.get(id) ?? id)
+  const deniedTools = [...new Set(policy.deny.map(toolLabel))]
+  const denied = [...new Set([...deniedCaps, ...deniedTools])]
   const routeIds = modelRoute ? new Set(modelRoute.route.models.map(model => model.id)) : null
   const defaultModel = useModels && modelRoute && routeIds
     ? pickDefaultModel(pack, catalogModels.filter(model => routeIds.has(model.id)))
@@ -267,8 +273,7 @@ export async function render(ctx: ScenePacksPageContext): Promise<void> {
   const presetById = new Map((presetCatalog.skills ?? []).map(item => [item.id, item]))
   const existingNames = new Set(profiles.map(profile => profile.name))
   const exists = (pack: ScenePackTemplate): boolean => existingNames.has(pack.name) || existingNames.has(t(pack.name))
-  const shellToolSet = new Set(SCENE_POLICIES.office.deny)
-  const hasExistingRestricted = profiles.some(profile => !profile.archived && (profile.spec.tools?.deny ?? []).some(tool => shellToolSet.has(tool)))
+  const hasExistingRestricted = profiles.some(profile => !profile.archived && isShellRestrictedSpec(profile.spec))
   const modelRoute = companyModelRoute(ctx, catalog, profiles)
   const missingOffice = (office?.skills ?? []).filter(item => item.status === 'missing')
   const directorySource = identity?.directory?.source ?? identity?.configured?.directory?.kind ?? null
@@ -300,8 +305,8 @@ export async function render(ctx: ScenePacksPageContext): Promise<void> {
     createLabel.textContent = chosen.length === 0 ? t('创建场景包') : tf('创建 {n} 个场景包', { n: chosen.length })
     createButton.disabled = !writable || chosen.length === 0
     const hasIm = chosen.some(pack => Boolean(pack.imSource))
-    const hasRestricted = hasExistingRestricted || chosen.some(pack => pack.policy !== 'standard')
-    const conflictText = t('已勾选办公 IM 联动包，且当前选择或已有场景包中包含「办公安全 / 严格管控」等禁用终端命令的策略：多场景包权限取并集，命中受控部门的成员将无法执行 IM CLI 终端命令。如需为这些部门开放 IM 联动，请在创建后调整其部门工具权限。')
+    const hasRestricted = hasExistingRestricted || chosen.some(pack => pack.policy === 'text-office' || pack.policy === 'readonly-qa')
+    const conflictText = t('已勾选办公 IM 联动包，且当前选择或已有场景包中包含禁用终端命令的策略（如「纯文字办公 / 只读问答」）：多场景包权限取并集，命中受控部门的成员将无法执行 IM CLI 终端命令。如需为这些部门开放 IM 联动，请在创建后调整其部门权限模式。')
     imConflictHost.replaceChildren(hasIm && hasRestricted ? callout('warn', conflictText) : '')
   }
 
@@ -412,7 +417,7 @@ export async function render(ctx: ScenePacksPageContext): Promise<void> {
         for (const [index, pack] of chosen.entries()) {
           createLabel.textContent = tf('正在创建 {i} / {n}', { i: index + 1, n: chosen.length })
           try {
-            const spec = buildPackSpec(pack, options.models ? { modelRoute, catalogModels: catalog.models, translate: t } : { translate: t })
+            const spec = buildPackSpec(pack, options.models ? { modelRoute, catalogModels: catalog.models } : {})
             const profile = await api<ProfileRecord>('POST', '/admin/api/profiles', { name: t(pack.name), description: t(pack.description), spec })
             created.push(profile)
             const list = targets.get(pack.id) ?? []

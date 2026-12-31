@@ -1,7 +1,7 @@
 import { t, tf } from '../i18n.ts'
 import { contextTokens } from '../format.ts'
 import {
-  badge, busy, button, callout, empty, field, h, openDialog, panel, select, table, } from '../ui.ts'
+  badge, busy, button, callout, empty, h, openDialog, panel, table, } from '../ui.ts'
 import type { ModelEntry, ModelRoute } from '@dsmatrix/protocol/desired-state'
 import type { ProfileSpec } from '@dsmatrix/protocol/profile'
 import type { CatalogModelRecord, ModelCatalogData } from '../types.ts'
@@ -26,7 +26,11 @@ export function modelsTab(
   const gatewayCredential = ctx.me.gatewayCredential ?? 'DSMATRIX_ORG_GATEWAY_KEY'
   const catalogById = new Map<string, ProfileCatalogModel>(catalog.models.map(model => [model.id, model as ProfileCatalogModel]))
   const providerNames = catalogProviderNames(catalog)
-  const redraw = () => { changed(); host.replaceChildren(content()) }
+  const redraw = (focusSelector?: string) => {
+    changed()
+    host.replaceChildren(content())
+    if (focusSelector !== undefined) host.querySelector<HTMLElement>(focusSelector)?.focus()
+  }
 
   const content = () => {
     const rows = Object.entries(spec.models?.providers ?? {}).flatMap(([key, route]) => route.models.map(model => {
@@ -34,29 +38,9 @@ export function modelsTab(
       return { key, route, model, entry }
     }))
     const defaultValue = spec.models?.default
-    const defaultOptions: [string, string][] = [
-      ['', t('不指定')],
-      ...rows.map(({ key, route, model, entry }): [string, string] => {
-        const providerLabel = (entry?.upstreamId !== undefined ? providerNames.get(entry.upstreamId) : undefined) ?? route.displayName ?? key
-        return [key + '\u0000' + model.id, providerLabel + '：' + (entry?.name ?? model.name ?? model.id)]
-      }),
-    ]
-    const defaultInput = select(
-      defaultOptions,
-      defaultValue ? defaultValue.provider + '\u0000' + defaultValue.model : '',
-      value => {
-        if (!spec.models) return
-        if (value === '') delete spec.models.default
-        else {
-          const [provider, model] = value.split('\u0000')
-          if (provider !== undefined && model !== undefined) spec.models.default = { provider, model }
-        }
-        changed()
-      }, t('默认模型'))
-    defaultInput.disabled = !writable
     return panel({
       title: t('模型'),
-      description: t('从服务商目录选择员工可用的模型，并设置新会话默认模型'),
+      description: t('选择员工可用的模型，并可在列表中直接指定新会话默认模型'),
       actions: writable && ctx.me.gateway === 'direct'
         ? [button(t('选择模型'), { kind: 'small', iconName: 'cpu', onclick: () => { void busy(null, () => pickFromCatalog(ctx, spec, gatewayCredential, catalog, redraw)) } })]
         : [],
@@ -64,15 +48,16 @@ export function modelsTab(
         ctx.me.gateway !== 'direct' && callout('info', t('从模型库选择模型需启用服务端内置托管（DSMATRIX_GATEWAY=direct）；现有模型配置仍可查看或移除')),
         rows.length === 0
           ? h('p', { class: 'muted' }, t('未指定模型。员工需在客户端自行配置模型与 API Key'))
-          : [
-            table([
-              { label: t('模型'), cell: ({ model, entry }) => {
+          : table([
+              { label: t('模型'), cell: ({ key, model, entry }) => {
                 const effective = entry ?? model
                 const input = effective.input ?? []
                 const hasReasoning = effective.reasoningEfforts != null && effective.reasoningEfforts !== false
+                const isDefault = defaultValue?.provider === key && defaultValue?.model === model.id
                 return h('div', {},
                   h('div', { class: 'title-line' },
                     effective.name ?? model.id,
+                    isDefault && badge(t('默认'), 'ok'),
                     input.includes('image') && badge(t('图片'), 'plain'),
                     hasReasoning && badge(t('推理'), 'plain')),
                   h('div', { class: 'cell-sub mono' }, model.id))
@@ -86,14 +71,35 @@ export function modelsTab(
                   effective.contextWindow ? contextTokens(effective.contextWindow) : '—',
                   effective.maxTokens ? h('div', { class: 'cell-sub' }, tf('输出 {n}', { n: contextTokens(effective.maxTokens) })) : null)
               } },
-              { label: '', className: 'right', cell: ({ key, model }) => writable && button(t('移除'), { kind: 'small ghost', onclick: () => {
-                const currentModels = spec.models?.providers[key]?.models ?? []
-                replaceRouteModels(spec, key, currentModels.filter(item => item.id !== model.id))
-                redraw()
-              } }) },
+              { label: '', className: 'right', cell: ({ key, model }) => {
+                if (!writable) return null
+                const isDefault = defaultValue?.provider === key && defaultValue?.model === model.id
+                const defKey = `${key}:${model.id}`
+                const toggleBtn = isDefault
+                  ? button(t('取消默认'), {
+                      kind: 'small ghost',
+                      onclick: () => {
+                        if (spec.models) delete spec.models.default
+                        redraw(`[data-model-default="${CSS.escape(defKey)}"]`)
+                      },
+                    })
+                  : button(t('设为默认'), {
+                      kind: 'small ghost',
+                      onclick: () => {
+                        if (spec.models) spec.models.default = { provider: key, model: model.id }
+                        redraw(`[data-model-default="${CSS.escape(defKey)}"]`)
+                      },
+                    })
+                toggleBtn.setAttribute('data-model-default', defKey)
+                return h('div', { class: 'row-actions' },
+                  toggleBtn,
+                  button(t('移除'), { kind: 'small ghost', onclick: () => {
+                    const currentModels = spec.models?.providers[key]?.models ?? []
+                    replaceRouteModels(spec, key, currentModels.filter(item => item.id !== model.id))
+                    redraw()
+                  } }))
+              } },
             ], rows),
-            h('div', { class: 'subsection' }, field(t('新会话默认模型'), defaultInput)),
-          ],
       ],
     })
   }

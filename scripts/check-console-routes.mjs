@@ -17,6 +17,7 @@ import { createApp } from '../apps/server/src/app.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
 import { apiJson, captureConsoleFailureArtifacts, launchConsoleWindow } from './lib/console-e2e-harness.mjs'
+import { verifyProfileCloneApi, verifyProfileDetailPage } from './checks/console-routes/profiles-flow.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 
@@ -262,6 +263,8 @@ describe('console full-route browser smoke (24 page modules)', () => {
         ['sch-pers-active', 'dsmatrix-demo', '个人活跃日程', memberId, nowMs + 3_600_000, nowMs, 'sch-pers-pending', '个人待停用日程'],
       )
 
+      const { unassignedProfileId } = await verifyProfileCloneApi({ apiJson, base, adminCookie, memberId })
+
       const launched = await launchConsoleWindow({
         work,
         consoleUrl: base + '/console/',
@@ -327,34 +330,13 @@ describe('console full-route browser smoke (24 page modules)', () => {
       await navigateAndVerify('#/overview', '概览')
       await assertPersistentShellIntact('#/overview')
 
-      // 2. page-profiles.ts (list + detail)
+      // 2. page-profiles.ts (list + detail 4-tab layout, change summary, member preview, version-first ops, copy)
       await navigateAndVerify('#/profiles', '场景包', async () => {
         await page.getByText('研发标准场景包', { exact: true }).waitFor()
+        await page.locator('tbody tr', { hasText: '研发标准场景包' }).getByRole('button', { name: '复制', exact: true }).waitFor()
       })
       await assertPersistentShellIntact('#/profiles')
-      await navigateAndVerify(`#/profiles/${profileId}`, '研发标准场景包', async () => {
-        const nameEditBtn = page.getByRole('button', { name: '编辑名称', exact: true })
-        await nameEditBtn.click()
-        const dlg = page.getByRole('dialog', { name: '编辑名称与说明' })
-        await dlg.waitFor()
-        const nameInput = dlg.getByLabel('名称', { exact: true })
-        const prevName = await nameInput.inputValue()
-        await nameInput.fill(prevName + '（草稿）')
-        await dlg.getByRole('button', { name: '确定', exact: true }).click()
-        await dlg.waitFor({ state: 'detached' })
-        const savebar = page.locator('.savebar')
-        await savebar.waitFor({ state: 'visible' })
-        const dockMetrics = await savebar.evaluate((el) => {
-          const rect = el.getBoundingClientRect()
-          const sidebarRight = document.querySelector('aside.sidebar')?.getBoundingClientRect().right ?? 0
-          return { width: rect.width, bottomGap: window.innerHeight - rect.bottom, sidebarRight, innerWidth: window.innerWidth }
-        })
-        assert.ok(dockMetrics.bottomGap >= 8, `savebar must float above viewport bottom, got gap=${dockMetrics.bottomGap}`)
-        assert.ok(dockMetrics.width < dockMetrics.innerWidth - dockMetrics.sidebarRight, `savebar must be compact floating dock, got width=${dockMetrics.width}`)
-        await page.locator('.page-head .badge', { hasText: '未保存' }).waitFor({ state: 'visible' })
-        await savebar.getByRole('button', { name: '放弃修改', exact: true }).click()
-        await savebar.waitFor({ state: 'hidden' })
-      })
+      await navigateAndVerify(`#/profiles/${profileId}`, '研发标准场景包', () => verifyProfileDetailPage({ page, svcId, unassignedProfileId }))
       await assertPersistentShellIntact('#/profiles/:id')
 
       // 3. page-scene-packs.ts
@@ -474,6 +456,7 @@ describe('console full-route browser smoke (24 page modules)', () => {
         await devDrawer.getByText('自动（本机 Python 优先）', { exact: true }).waitFor()
         await devDrawer.getByText('部分就绪', { exact: true }).waitFor()
         await devDrawer.getByRole('link', { name: '前往场景包配置' }).click()
+        await page.locator('summary', { hasText: 'Python 运行环境（默认：内置运行时优先）' }).click()
         await page.getByText('Python 运行时策略', { exact: true }).waitFor()
         assert.equal(await page.evaluate(() => location.hash), `#/profiles/${profileId}/advanced`)
       })

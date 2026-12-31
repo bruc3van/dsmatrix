@@ -3,6 +3,7 @@ import { bindingTarget, parseBoundedInt, parseJsonUnknown, redactProfileSpec, st
 import { isSerializationFailure } from '../db.ts'
 import { resolveEffectiveProfilesByUserIds } from '../device-profiles.ts'
 import { HttpError, readJson, type Router, sendJson } from '../http.ts'
+import { hasMaskedMcpSecrets } from '../mcp-credentials.ts'
 import { DEVICE_KINDS, type ProfileSpec, validateProfileSpec } from '@dsmatrix/protocol'
 
 export function registerAdminProfilesDevicesRoutes(router: Router, app: AppContext): void {
@@ -21,11 +22,33 @@ export function registerAdminProfilesDevicesRoutes(router: Router, app: AppConte
     const body = await readJson(ctx.req) as { name?: unknown; description?: unknown; spec?: unknown }
     if (body.spec !== undefined && typeof body.spec === 'object' && body.spec !== null && !Array.isArray(body.spec)) {
       const checked = validateProfileSpec(body.spec)
-      if (checked.ok) await knowledgeStore.assertProfileKnowledgeAllowed(checked.value.knowledgeLibrary)
+      if (checked.ok) {
+        if (checked.value.mcp?.some(hasMaskedMcpSecrets)) {
+          throw new HttpError(400, 'masked_mcp_secret', 'Inline MCP credentials cannot contain masked placeholders on creation')
+        }
+        await knowledgeStore.assertProfileKnowledgeAllowed(checked.value.knowledgeLibrary)
+      }
     }
     const profile = await store.createProfile({ name: str(body.name, 'name'), ...typeof body.description === 'string' && { description: body.description }, spec: body.spec ?? {} }, me.id)
     await store.audit({ actorType: 'admin', actorId: me.id, action: 'profile.created', target: profile.id })
     sendJson(ctx.res, 200, profile)
+  })
+
+  router.post('/admin/api/profiles/:id/clone', async (ctx) => {
+    const me = await admin(ctx)
+    const sourceId = ctx.params['id'] ?? ''
+    const source = await store.profile(sourceId)
+    const sourceSpec = source === undefined ? undefined : await currentProfileSpec(sourceId)
+    if (source === undefined || sourceSpec === undefined) throw new HttpError(404, 'profile_not_found')
+    const body = await readJson(ctx.req) as { name?: unknown; description?: unknown }
+    await knowledgeStore.assertProfileKnowledgeAllowed(sourceSpec.knowledgeLibrary)
+    const created = await store.createProfile({
+      name: str(body.name, 'name'),
+      ...typeof body.description === 'string' && { description: body.description },
+      spec: structuredClone(sourceSpec),
+    }, me.id)
+    await store.audit({ actorType: 'admin', actorId: me.id, action: 'profile.created', target: created.id, detail: { clonedFrom: sourceId } })
+    sendJson(ctx.res, 200, created)
   })
 
   router.get('/admin/api/profiles/:id', async (ctx) => {

@@ -45,7 +45,7 @@ export async function createProfileDialog(ctx: ProfilePageContext, options: Crea
   const nameError = h('div', { class: 'error', role: 'alert' })
   const name = h('input', { value: options.initialName ?? '', autocomplete: 'off', placeholder: t('例如：通用办公、财务部'), oninput: () => { setFieldError(name, nameError, '') } })
   const description = h('input', { autocomplete: 'off', placeholder: t('一句话说明给谁用') })
-  let template: ProfileTemplate = TEMPLATES[1]
+  let template: ProfileTemplate = TEMPLATES[0]
   let assignMode: 'assign' | 'none' = options.initialTarget ? 'assign' : 'none'
   let assignTargets: TargetRef[] = options.initialTarget
     ? [{ type: options.initialTarget.type, id: options.initialTarget.type === 'tenant' ? '' : (options.initialTarget.id ?? '') }]
@@ -54,14 +54,14 @@ export async function createProfileDialog(ctx: ProfilePageContext, options: Crea
   const drawChoices = () => {
     choices.replaceChildren(...TEMPLATES.map(item => h('label', { class: 'check' + (item === template ? ' on' : '') },
       h('input', { type: 'radio', name: 'template', checked: item === template, onchange: () => { template = item; drawChoices() } }),
-      h('div', {}, h('div', { class: 'check-title' }, item.label), h('div', { class: 'check-desc' }, item.desc)))))
+      h('div', {}, h('div', { class: 'check-title title-line' }, item.label, item.id === 'doc-analysis-office' && badge(t('推荐'), 'plain')), h('div', { class: 'check-desc' }, item.desc)))))
   }
   drawChoices()
   let submitting = false
   return openDialog<ProfileRecord>({
     title: t('新建场景包'),
     wide: true,
-    isDirty: () => name.value !== (options.initialName ?? '') || description.value !== '' || template !== TEMPLATES[1],
+    isDirty: () => name.value !== (options.initialName ?? '') || description.value !== '' || template !== TEMPLATES[0],
     build: (close) => {
       const save = button(assignMode === 'none' ? t('新建并编辑') : t('新建并分配'), { kind: 'primary', onclick: () => {
         if (submitting) return
@@ -155,7 +155,7 @@ export async function createProfileDialog(ctx: ProfilePageContext, options: Crea
         body: [
           options.extraSummary && callout('info', options.extraSummary),
           h('div', { class: 'field-row' }, field(t('名称'), name, null, nameError), field(t('说明'), description)),
-          h('div', { class: 'field' }, h('div', { class: 'label' }, t('工具权限模板')), choices),
+          h('div', { class: 'field' }, h('div', { class: 'label' }, t('权限模式')), choices),
           h('div', { class: 'field' }, h('div', { class: 'label' }, t('分配范围')), assignHost),
         ].filter(Boolean),
         actions: [
@@ -298,6 +298,75 @@ export function renameDialog(draft: ProfileDraft, onUpdate: () => void): Promise
   })
 }
 
+export function copyProfileDialog(
+  ctx: ProfilePageContext,
+  source: Pick<ProfileRecord, 'id' | 'name' | 'description'>,
+  options: { hasUnsavedDraft?: boolean; version?: number } = {},
+): Promise<ProfileRecord | undefined> {
+  const nameError = h('div', { class: 'error', role: 'alert' })
+  const defaultName = tf('{name}（副本）', { name: source.name })
+  const name = h('input', { value: defaultName, autocomplete: 'off', oninput: () => { setFieldError(name, nameError, '') } })
+  const description = h('input', { value: source.description ?? '', autocomplete: 'off', placeholder: t('一句话说明给谁用') })
+  const hasDraft = options.hasUnsavedDraft === true
+  let submitting = false
+  return openDialog<ProfileRecord>({
+    title: tf('复制场景包「{name}」', { name: source.name }),
+    compact: true,
+    isDirty: () => name.value !== defaultName || description.value !== (source.description ?? ''),
+    build: (close) => {
+      const save = button(t('创建副本'), {
+        kind: 'primary',
+        onclick: () => {
+          if (submitting) return
+          submitting = true
+          void busy(save, async () => {
+            const trimmed = name.value.trim()
+            if (setFieldError(name, nameError, trimmed === '' ? t('请填写场景包名称') : '')) {
+              name.focus()
+              return
+            }
+            let created: ProfileRecord
+            try {
+              created = await api<ProfileRecord>('POST', '/admin/api/profiles/' + encodeURIComponent(source.id) + '/clone', {
+                name: trimmed,
+                description: description.value.trim(),
+              })
+            } catch (error) {
+              if (isApiError(error) && error.code === 'profile_name_taken') {
+                setFieldError(name, nameError, error.message)
+                name.focus()
+                return
+              }
+              throw error
+            }
+            close(created)
+            if (hasDraft) {
+              toast(
+                tf('已基于已保存版本创建副本「{name}」', { name: created.name }),
+                '',
+                { label: t('打开副本'), href: '#/profiles/' + created.id },
+              )
+            } else {
+              toast(tf('已复制场景包「{name}」', { name: created.name }))
+              location.hash = '#/profiles/' + created.id
+            }
+          }).finally(() => { submitting = false })
+        },
+      })
+      name.addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); save.click() } })
+      return {
+        body: [
+          hasDraft && callout('info', tf('当前页面存在未保存草稿，副本将基于已保存版本 v{n} 创建', { n: options.version ?? 1 })),
+          h('p', { class: 'muted' }, t('将完整复制当前场景包的模型、能力、权限与运维配置，不会复制已有分配关系')),
+          field(t('新场景包名称'), name, null, nameError),
+          field(t('说明'), description),
+        ].filter(Boolean),
+        actions: [button(t('取消'), { onclick: () => { close() } }), save],
+      }
+    },
+  })
+}
+
 export function assignTab(
   ctx: ProfilePageContext,
   profile: ProfileDetailRecord,
@@ -307,6 +376,7 @@ export function assignTab(
   serviceAccountIds: ReadonlySet<string>,
   devices: readonly ConsoleDeviceRecord[],
   reach: Set<string>,
+  onPreview?: () => void,
 ): HTMLDivElement {
   const writable = ctx.canWrite() && !profile.archived_at
   const activeUsers = users.filter(user => user.status === 'active')
@@ -327,8 +397,11 @@ export function assignTab(
     activeUsers.length === 0 && callout('info', h('span', {}, t('当前尚无在职成员，需先'), ' ', h('a', { href: '#/members' }, t('添加成员或接入企业通讯录')), t('后配置才会下发'))),
     panel({
       title: t('分配范围'),
-      description: t('下级部门将自动继承上级部门的场景包'),
-      actions: writable ? [button(mine.length > 0 ? t('编辑分配') : t('添加分配'), { kind: 'primary small', iconName: 'plus', onclick: () => { void assignDialog(ctx, profile, departments, users, mine) } })] : [],
+      description: t('下级部门将自动继承上级部门的场景包；分配变更立即生效，不生成新配置版本'),
+      actions: [
+        onPreview && activeUsers.length > 0 && button(t('预览成员生效'), { kind: 'small', iconName: 'eye', onclick: onPreview }),
+        writable && button(mine.length > 0 ? t('编辑分配') : t('添加分配'), { kind: 'primary small', iconName: 'plus', onclick: () => { void assignDialog(ctx, profile, departments, users, mine) } }),
+      ].filter(Boolean),
       flush: true,
       body: table([
         { label: t('对象'), cell: binding => h('div', { class: 'title-line' }, icon(binding.target_type === 'tenant' ? 'overview' : binding.target_type === 'department' ? 'tree' : 'user'), renderTarget(binding)) },
@@ -456,6 +529,7 @@ export function historyTab(
   ctx: ProfilePageContext,
   profile: ProfileDetailRecord,
   users: readonly ConsoleUserRecord[],
+  options: { hasUnsavedDraft?: () => boolean; onAfterRollback?: () => void } = {},
 ): HTMLElement {
   const writable = ctx.canWrite() && !profile.archived_at
   const names = new Map<string, string>(users.map(user => [user.id, user.name]))
@@ -475,13 +549,17 @@ export function historyTab(
           const btn = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null
           void (async () => {
             const nextVersion = profile.current_version + 1
+            const dirtyNow = options.hasUnsavedDraft?.() === true
             if (!await confirmAction({
               title: tf('回滚至 v{n}？', { n: version.version }),
-              text: tf('将基于 v{from} 的内容保存为新版本 v{to}，在线设备将自动同步', { from: version.version, to: nextVersion }),
+              text: dirtyNow
+                ? tf('将基于 v{from} 的内容保存为新版本 v{to}，并放弃当前未保存的草稿，在线设备将自动同步', { from: version.version, to: nextVersion })
+                : tf('将基于 v{from} 的内容保存为新版本 v{to}，在线设备将自动同步', { from: version.version, to: nextVersion }),
               confirmLabel: t('回滚'),
             })) return
             await busy(btn, async () => {
               await api('POST', '/admin/api/profiles/' + profile.id + '/rollback', { version: version.version })
+              options.onAfterRollback?.()
               toast(tf('已回滚至 v{from}（生成 v{to}）', { from: version.version, to: nextVersion }))
               await ctx.refresh()
             })
@@ -514,10 +592,15 @@ export function jsonTab(
   changed: () => void,
   writable: boolean,
   signal: AbortSignal | undefined,
+  registerSync?: (syncFn: () => void) => void,
 ): HTMLDivElement {
   const editor = h('textarea', { class: 'code', spellcheck: 'false', disabled: !writable, 'aria-label': t('场景包 JSON') })
-  editor.value = JSON.stringify(draft.spec, null, 2)
-  const status = h('div', { class: 'help' }, t('模型与工具权限请在对应页签中编辑；此处可用于调整其余高级字段'))
+  const syncEditor = () => {
+    editor.value = JSON.stringify(draft.spec, null, 2)
+  }
+  syncEditor()
+  registerSync?.(syncEditor)
+  const status = h('div', { class: 'help' }, t('模型与权限配置请在「能力配置」或「权限与安全」页签中编辑；此处可用于调整其余高级字段'))
   let timer: ReturnType<typeof setTimeout> | null = null
   if (signal) {
     signal.addEventListener('abort', () => {
@@ -543,7 +626,7 @@ export function jsonTab(
         const nextSpec = next as ProfileSpec
         if (stableJson(nextSpec.models) !== stableJson(draft.spec.models) || stableJson(nextSpec.tools) !== stableJson(draft.spec.tools)) {
           status.className = 'error'
-          status.textContent = t('请在「模型」或「工具权限」页签中修改对应配置')
+          status.textContent = t('请在「能力配置」或「权限与安全」页签中修改对应配置')
           return
         }
         draft.spec = nextSpec

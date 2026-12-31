@@ -2,7 +2,9 @@ import type {
   AgentRuntimePlatform,
   ManagedMcpServer,
   ModelRoute,
+  ProtocolSecurityProfileTier,
 } from '@dsmatrix/protocol/desired-state'
+import type { DesiredSecurityPolicy } from '@dsmatrix/security-policy/catalog'
 import type { LocalizedText } from '../localized.ts'
 import type { Child } from '../ui.ts'
 import type { ProfileSpec } from '@dsmatrix/protocol/profile'
@@ -222,3 +224,8 @@ export interface ServiceAccountSummary {
 export type McpTableRow =
   | { library: true; name: string }
   | { library: false; name: string; server: ManagedMcpServer }
+
+export interface ProfileSecurityContext {
+  tenantDefaultTier?: ProtocolSecurityProfileTier
+  profilePresets?: Partial<Record<ProtocolSecurityProfileTier, DesiredSecurityPolicy>>
+}

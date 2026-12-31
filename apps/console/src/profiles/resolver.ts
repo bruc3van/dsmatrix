@@ -7,6 +7,13 @@ import type {
   ProtocolToolCapability,
 } from '@dsmatrix/protocol/desired-state'
 import type { ProfileSpec } from '@dsmatrix/protocol/profile'
+import {
+  applyPermissionMode,
+  detectPermissionMode,
+  getPermissionModeTemplate,
+  permissionModeLabelKey,
+  type PermissionModeId,
+} from './policy-model.ts'
 import type {
   BindingRecord,
   ConsoleUserRecord,
@@ -36,22 +43,6 @@ export const CAPABILITY_DOMAINS: readonly CapabilityDomainDef[] = [
   { id: 'mcp', label: t('MCP 工具与资源'), desc: t('外部 MCP 服务资源读取与动态挂载工具') },
 ]
 
-interface ToolQuickPreset {
-  id: string
-  label: string
-  denyCapabilities: readonly ProtocolToolCapability[]
-  deny: readonly string[]
-  affectsPython: boolean
-}
-
-export const TOOL_QUICK_PRESETS: readonly ToolQuickPreset[] = [
-  { id: 'unrestricted', label: t('不限制'), denyCapabilities: [], deny: [], affectsPython: false },
-  { id: 'readonly-qa', label: t('只读问答'), denyCapabilities: ['terminal', 'network', 'desktop-automation', 'host-control'], deny: ['write', 'edit', 'str_replace_editor', 'apply_patch', 'enter_worktree', 'exit_worktree'], affectsPython: true },
-  { id: 'text-office', label: t('纯文字办公'), denyCapabilities: ['terminal', 'desktop-automation', 'host-control'], deny: [], affectsPython: true },
-  { id: 'doc-analysis-office', label: t('文档分析与办公'), denyCapabilities: ['desktop-automation'], deny: ['plugin_manager', 'plugin_market', 'cordis_inspect', 'change_host'], affectsPython: false },
-  { id: 'engineering', label: t('研发编程'), denyCapabilities: ['desktop-automation'], deny: ['plugin_manager'], affectsPython: false },
-]
-
 interface ToolGroupDef {
   title: string
   tools: readonly { id: readonly string[]; label: string; desc: string }[]
@@ -68,6 +59,7 @@ export const TOOL_GROUPS: readonly ToolGroupDef[] = [
     { id: ['write'], label: t('写入文件'), desc: t('新建或覆盖文件') },
     { id: ['edit', 'str_replace_editor'], label: t('编辑文件'), desc: t('修改已有文件内容') },
     { id: ['apply_patch'], label: t('修改代码文件'), desc: t('通过补丁批量修改代码文件') },
+    { id: ['enter_worktree', 'exit_worktree'], label: t('切换隔离工作树'), desc: t('创建或退出 Git 隔离工作树目录') },
   ] },
   { title: t('联网'), tools: [
     { id: ['web_fetch'], label: t('打开网页'), desc: t('读取指定网址的内容') },
@@ -78,6 +70,7 @@ export const TOOL_GROUPS: readonly ToolGroupDef[] = [
   ] },
   { title: t('宿主管理与计划任务'), tools: [
     { id: ['plugin_manager', 'plugin_market', 'cordis_inspect'], label: t('插件管理'), desc: t('安装、卸载或检查宿主插件') },
+    { id: ['load_workspace_dependencies'], label: t('加载工作区依赖'), desc: t('自动安装或加载工作区插件依赖') },
     { id: ['schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit'], label: t('计划任务'), desc: t('创建或修改定时持久化任务') },
     { id: ['change_host', 'list_host'], label: t('执行宿主切换'), desc: t('查看或切换远程执行宿主') },
   ] },
@@ -87,6 +80,9 @@ export const TOOL_GROUPS: readonly ToolGroupDef[] = [
   ] },
 ]
 export const KNOWN_TOOLS = new Set<string>(TOOL_GROUPS.flatMap(group => group.tools.flatMap(tool => tool.id)))
+export const FINE_TOOL_GROUPS: readonly ToolGroupDef[] = TOOL_GROUPS.filter(
+  group => !group.tools.every(tool => tool.id.includes('cua')),
+)
 export const TOOL_LABEL = new Map<string, string>(TOOL_GROUPS.flatMap(group => group.tools.flatMap(tool => tool.id.map((id): [string, string] => [id, tool.label]))))
 
 export function toolLabel(id: string): string {
@@ -114,39 +110,63 @@ export function formatVersionNote(note: string | null | undefined): string | nul
 }
 
 export interface ProfileTemplate {
-  id: string
+  id: PermissionModeId
   label: string
   desc: string
   spec: ProfileSpec
 }
 
-export const TEMPLATES: readonly [ProfileTemplate, ProfileTemplate, ProfileTemplate] = [
-  { id: 'blank', label: t('空白'), desc: t('从零开始配置'), spec: {} },
-  { id: 'office', label: t('通用办公'), desc: t('禁用命令行、代码执行和终端，适合非技术岗位'), spec: { tools: { deny: ['bash', 'pwsh', 'run_code', 'terminal_open', 'terminal_send', 'terminal_read', 'terminal_signal', 'terminal_close', 'terminal_list'], message: t('管理员已禁用命令行和代码执行工具。') } } },
-  { id: 'readonly', label: t('只读助理'), desc: t('在通用办公基础上再禁用修改文件和联网，仅保留阅读与分析'), spec: { tools: { deny: ['bash', 'pwsh', 'run_code', 'terminal_open', 'terminal_send', 'terminal_read', 'terminal_signal', 'terminal_close', 'terminal_list', 'write', 'edit', 'str_replace_editor', 'apply_patch', 'web_fetch', 'web_search'], message: t('管理员仅允许读取和分析，已禁用文件修改和联网工具。') } } },
+function makeTemplate(id: PermissionModeId): ProfileTemplate {
+  const tpl = getPermissionModeTemplate(id)
+  const spec: ProfileSpec = {}
+  applyPermissionMode(spec, id)
+  return { id, label: t(tpl.labelZh), desc: t(tpl.descriptionZh), spec }
+}
+
+export const TEMPLATES: readonly [ProfileTemplate, ProfileTemplate, ProfileTemplate, ProfileTemplate, ProfileTemplate] = [
+  makeTemplate('doc-analysis-office'),
+  makeTemplate('text-office'),
+  makeTemplate('readonly-qa'),
+  makeTemplate('engineering'),
+  makeTemplate('unrestricted'),
 ]
 
-export function contentSummary(spec: ProfileSpec): HTMLElement {
-  const parts: HTMLElement[] = []
-  const routes = Object.keys(spec.models?.providers ?? {}).length
-  if (routes) parts.push(badge(tf('{n} 个模型路由', { n: routes }), 'plain'))
-  const plugins = (spec.plugins?.required?.length ?? 0) + (spec.plugins?.indexes?.length ?? 0)
-  if (plugins) parts.push(badge(tf('插件 {n}', { n: plugins }), 'plain'))
-  const skillCount = (spec.skills?.length ?? 0) + (spec.skillLibrary?.length ?? 0)
-  if (skillCount) parts.push(badge('Skill ' + String(skillCount), 'plain'))
-  const mcpCount = (spec.mcp?.length ?? 0) + (spec.mcpLibrary?.length ?? 0)
-  if (mcpCount) parts.push(badge('MCP ' + String(mcpCount), 'plain'))
+export function assetCountSummaryText(spec: ProfileSpec): string {
+  const parts: string[] = []
+  const modelCount = Object.values(spec.models?.providers ?? {}).reduce((sum, route) => sum + route.models.length, 0)
+  if (modelCount > 0) parts.push(tf('模型 {n}', { n: modelCount }))
   const kbCount = spec.knowledgeLibrary?.length ?? 0
-  if (kbCount) parts.push(badge(tf('知识库 {n}', { n: kbCount }), 'plain'))
-  if (spec.agentRuntime) parts.push(badge(t('运行环境'), 'plain'))
-  if (spec.cua?.mode === 'disabled' || spec.cua?.disabled === true) parts.push(badge(t('桌面操控：禁止'), 'warn plain'))
-  else if (spec.cua?.mode === 'approval-required') parts.push(badge(t('桌面操控：需审批'), 'plain'))
-  if (spec.schedule?.personalEnabled === false) parts.push(badge(t('个人定时任务：禁止'), 'warn plain'))
-  if (spec.workspace?.cloudExecutionEnabled === false) parts.push(badge(t('云端执行：禁止'), 'warn plain'))
-  else if (spec.workspace?.browserPoolMode === 'enabled') parts.push(badge(t('云端隔离浏览器'), 'plain'))
-  if (spec.im?.personalDmMode === 'enabled' || spec.im?.personalWeixinMode === 'enabled') parts.push(badge(t('IM 个人调度'), 'plain'))
-  if (spec.tools?.deny?.length) parts.push(badge(tf('禁用 {n} 个工具', { n: spec.tools.deny.length }), 'warn plain'))
-  return parts.length === 0 ? h('span', { class: 'faint' }, t('空')) : h('div', { class: 'title-line' }, parts)
+  if (kbCount > 0) parts.push(tf('知识库 {n}', { n: kbCount }))
+  const skillCount = (spec.skills?.length ?? 0) + (spec.skillLibrary?.length ?? 0)
+  if (skillCount > 0) parts.push('Skill ' + String(skillCount))
+  const mcpCount = (spec.mcp?.length ?? 0) + (spec.mcpLibrary?.length ?? 0)
+  if (mcpCount > 0) parts.push('MCP ' + String(mcpCount))
+  const pluginCount = (spec.plugins?.required?.length ?? 0) + (spec.plugins?.indexes?.length ?? 0)
+  if (pluginCount > 0) parts.push(tf('插件 {n}', { n: pluginCount }))
+  return parts.join(' · ')
+}
+
+export function contentSummary(spec: ProfileSpec): HTMLElement {
+  const assetText = assetCountSummaryText(spec)
+  const detected = detectPermissionMode(spec)
+  const badges: HTMLElement[] = []
+  if (detected.mode !== 'unrestricted') {
+    const restricted = detected.mode === 'readonly-qa' || detected.mode === 'text-office' || detected.mode === 'custom'
+    badges.push(badge(t(permissionModeLabelKey(detected.mode)), restricted ? 'warn plain' : 'plain'))
+  }
+  if (spec.securityProfile) {
+    const tierText = spec.securityProfile === 'strict' ? t('严格') : spec.securityProfile === 'relaxed' ? t('宽松') : t('标准')
+    badges.push(badge(tf('安全：{tier}', { tier: tierText }), spec.securityProfile === 'strict' ? 'warn plain' : 'plain'))
+  }
+  if (spec.workspace?.cloudExecutionEnabled === false) {
+    badges.push(badge(t('禁止云端执行'), 'warn plain'))
+  }
+  if (assetText === '' && badges.length === 0) {
+    return h('span', { class: 'faint' }, t('未配置'))
+  }
+  return h('div', { class: 'title-line' },
+    assetText !== '' && h('span', { class: 'muted' }, assetText),
+    ...badges)
 }
 
 export function targetLabel(binding: BindingRecord, departments: readonly DepartmentRecord[], users: readonly ConsoleUserRecord[]): string {
