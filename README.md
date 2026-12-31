@@ -17,7 +17,7 @@
 
 <img src="docs/images/wechat-group-qr.jpg" alt="DSMatrix 微信交流群" width="220" />
 
-> 二维码 7 天内有效（12 月 31 日前）；如已过期，请提交 [GitHub Issue](https://github.com/bruc3van/dsmatrix/issues) 或发送邮件至 [brucevan@foxmail.com](mailto:brucevan@foxmail.com) 获取最新入群二维码。
+> 二维码 7 天内有效（1 月 7 日前）；如已过期，请提交 [GitHub Issue](https://github.com/bruc3van/dsmatrix/issues) 或发送邮件至 [brucevan@foxmail.com](mailto:brucevan@foxmail.com) 获取最新入群二维码。
 
 ---
 

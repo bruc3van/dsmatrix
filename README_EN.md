@@ -17,7 +17,7 @@ Scan the QR code in WeChat to join the **DSMatrix Community Group** for self-hos
 
 <img src="docs/images/wechat-group-qr.jpg" alt="DSMatrix WeChat Group" width="220" />
 
-> WeChat group QR codes are valid for 7 days (until Dec 31). If expired, open a [GitHub Issue](https://github.com/bruc3van/dsmatrix/issues) or email [brucevan@foxmail.com](mailto:brucevan@foxmail.com) for a fresh invite.
+> WeChat group QR codes are valid for 7 days (until Jan 7). If expired, open a [GitHub Issue](https://github.com/bruc3van/dsmatrix/issues) or email [brucevan@foxmail.com](mailto:brucevan@foxmail.com) for a fresh invite.
 
 ---
 
