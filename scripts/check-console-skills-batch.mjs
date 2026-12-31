@@ -28,6 +28,7 @@ const config = loadConfig({
   DSMATRIX_GATEWAY: 'none',
   DSMATRIX_BOOTSTRAP_TOKEN: 'boot-skills-batch',
   DSMATRIX_DEV_LOGIN: '1',
+  DSMATRIX_ALLOW_PRIVATE_ENDPOINTS: '1',
 })
 const server = await createApp({ config, db: await openDb('sqlite:' + join(work, 'server.sqlite')) })
 let browser
