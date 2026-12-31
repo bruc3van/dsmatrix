@@ -24,6 +24,7 @@ export function createAutomationSchedulerTick(base: AutomationBaseContext, share
     getRun,
     revokeRunCredentials,
     summarizeRunUsage,
+    updateJobLastRunStatus,
   } = shared
 
   async function schedulerTick(now = Date.now()): Promise<{ enqueued: number; skipped: number; reclaimed: number; timedOut: number }> {
@@ -47,7 +48,7 @@ export function createAutomationSchedulerTick(base: AutomationBaseContext, share
           )
           if (ownerRow?.status !== 'active') {
             await tx.run(
-              'UPDATE scheduled_jobs SET enabled = 0, next_run_at = NULL, updated_at = $1 WHERE tenant_id = $2 AND id = $3 AND enabled = 1 AND next_run_at = $4',
+              'UPDATE scheduled_jobs SET enabled = 0, next_run_at = NULL, schedule_version = schedule_version + 1, updated_at = $1 WHERE tenant_id = $2 AND id = $3 AND enabled = 1 AND next_run_at = $4',
               [now, tenantId, job.id, job.next_run_at],
             )
             return 'skip' as const
@@ -60,7 +61,7 @@ export function createAutomationSchedulerTick(base: AutomationBaseContext, share
             if (Number(active?.n ?? 0) >= job.max_concurrency) {
               const nextEnabled = nextAt === null ? 0 : 1
               const skippedClaim = await tx.run(
-                'UPDATE scheduled_jobs SET enabled = $1, next_run_at = $2, updated_at = $3 WHERE tenant_id = $4 AND id = $5 AND enabled = 1 AND next_run_at = $6',
+                'UPDATE scheduled_jobs SET enabled = $1, next_run_at = $2, schedule_version = schedule_version + 1, updated_at = $3 WHERE tenant_id = $4 AND id = $5 AND enabled = 1 AND next_run_at = $6',
                 [nextEnabled, nextAt, now, tenantId, job.id, job.next_run_at],
               )
               if (skippedClaim !== 1) return 'race' as const
@@ -75,7 +76,7 @@ export function createAutomationSchedulerTick(base: AutomationBaseContext, share
           }
           const nextEnabled = nextAt === null ? 0 : 1
           const claimed = await tx.run(
-            'UPDATE scheduled_jobs SET enabled = $1, next_run_at = $2, last_run_at = $3, updated_at = $3 WHERE tenant_id = $4 AND id = $5 AND enabled = 1 AND next_run_at = $6',
+            'UPDATE scheduled_jobs SET enabled = $1, next_run_at = $2, last_run_at = $3, schedule_version = schedule_version + 1, updated_at = $3 WHERE tenant_id = $4 AND id = $5 AND enabled = 1 AND next_run_at = $6',
             [nextEnabled, nextAt, now, tenantId, job.id, job.next_run_at],
           )
           if (claimed !== 1) return 'race' as const
@@ -85,26 +86,26 @@ export function createAutomationSchedulerTick(base: AutomationBaseContext, share
               id, tenant_id, job_id, trigger_kind, triggered_by, user_id, runner_id, device_id,
               required_labels_json, allowed_models_json, default_model, allowed_mcp_ids_json,
               allowed_skill_ids_json, allowed_kb_space_ids_json, kb_preload_files, security_profile,
-              permission_mode, timeout_seconds,
+              permission_mode, timeout_seconds, archive_kb_space_id, archive_kb_prefix,
               gateway_key_sealed, gateway_key_hash, dsh_session_id, prompt, status, attempt, max_attempts,
               lease_token, lease_expires_at, lease_heartbeat_at, exit_code, exit_signal,
-              timed_out, cancelled, final_reason, error_summary, queued_at, started_at, finished_at,
+              timed_out, cancelled, final_reason, error_summary, queued_at, queue_entered_at, started_at, finished_at,
               input_tokens, cache_read_tokens, output_tokens, cost_micros, mcp_calls, denial_count
             ) VALUES (
               $1, $2, $3, 'schedule', NULL, $4, NULL, $5,
               $6, $7, $8, $9,
               $10, $11, $12, $13,
-              $14, $15,
-              NULL, NULL, NULL, $16, 'queued', 0, $17,
+              $14, $15, $16, $17,
+              NULL, NULL, NULL, $18, 'queued', 0, $19,
               NULL, NULL, NULL, NULL, NULL,
-              0, 0, NULL, NULL, $18, NULL, NULL,
+              0, 0, NULL, NULL, $20, $20, NULL, NULL,
               0, 0, 0, 0, 0, 0
             )`,
             [
               runId, tenantId, job.id, job.owner_user_id, job.target_device_id,
               job.runner_labels_json, job.allowed_models_json, job.default_model, job.allowed_mcp_ids_json,
               job.allowed_skill_ids_json, job.allowed_kb_space_ids_json, job.kb_preload_files, job.security_profile,
-              job.permission_mode, job.timeout_seconds,
+              job.permission_mode, job.timeout_seconds, job.archive_kb_space_id, job.archive_kb_prefix,
               job.prompt, job.max_attempts, now,
             ],
           )
@@ -127,7 +128,7 @@ export function createAutomationSchedulerTick(base: AutomationBaseContext, share
           if (failures >= 5) {
             const disabled = await retryTransaction(db, async (tx) => {
               const updated = await tx.run(
-                'UPDATE scheduled_jobs SET enabled = 0, next_run_at = NULL, updated_at = $1 WHERE tenant_id = $2 AND id = $3 AND enabled = 1 AND next_run_at = $4',
+                'UPDATE scheduled_jobs SET enabled = 0, next_run_at = NULL, schedule_version = schedule_version + 1, updated_at = $1 WHERE tenant_id = $2 AND id = $3 AND enabled = 1 AND next_run_at = $4',
                 [now, tenantId, job.id, job.next_run_at],
               )
               if (updated === 1) {
@@ -144,7 +145,7 @@ export function createAutomationSchedulerTick(base: AutomationBaseContext, share
           } else {
             const backoffMs = Math.min(3_600_000, 60_000 * (2 ** (failures - 1)))
             await db.run(
-              'UPDATE scheduled_jobs SET next_run_at = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4 AND next_run_at = $5',
+              'UPDATE scheduled_jobs SET next_run_at = $1, schedule_version = schedule_version + 1, updated_at = $2 WHERE tenant_id = $3 AND id = $4 AND next_run_at = $5',
               [now + backoffMs, now, tenantId, job.id, job.next_run_at],
             )
           }
@@ -187,9 +188,9 @@ export function createAutomationSchedulerTick(base: AutomationBaseContext, share
           }
           const requeued = await db.run(
             `UPDATE task_runs
-             SET status = 'queued', runner_id = NULL, lease_token = NULL, lease_expires_at = NULL, lease_heartbeat_at = NULL
-             WHERE tenant_id = $1 AND id = $2 AND lease_token = $3 AND cancelled = 0`,
-            [tenantId, zombie.id, reclaimToken],
+             SET status = 'queued', queue_entered_at = $1, runner_id = NULL, lease_token = NULL, lease_expires_at = NULL, lease_heartbeat_at = NULL
+             WHERE tenant_id = $2 AND id = $3 AND lease_token = $4 AND cancelled = 0`,
+            [now, tenantId, zombie.id, reclaimToken],
           )
           if (requeued !== 1) {
             await db.run(
@@ -242,10 +243,7 @@ export function createAutomationSchedulerTick(base: AutomationBaseContext, share
             [usage.inputTokens, usage.cacheReadTokens, usage.outputTokens, usage.costMicros, usage.mcpCalls, tenantId, zombie.id],
           )
           if (zombie.job_id !== null) {
-            await db.run(
-              'UPDATE scheduled_jobs SET last_run_at = $1, last_run_status = $2, updated_at = $1 WHERE tenant_id = $3 AND id = $4',
-              [now, finalStatus, tenantId, zombie.job_id],
-            )
+            await updateJobLastRunStatus(db, zombie.job_id, zombie, finalStatus, now)
           }
           if (!isCancelled) timedOut += 1
           await store.audit({
@@ -306,10 +304,7 @@ export function createAutomationSchedulerTick(base: AutomationBaseContext, share
           await approvalStore.cancelPendingApprovalsForRun(run.id, 'target_unavailable', now)
         }
         if (run.job_id !== null) {
-          await db.run(
-            "UPDATE scheduled_jobs SET last_run_at = $1, last_run_status = 'failed', updated_at = $1 WHERE tenant_id = $2 AND id = $3",
-            [now, tenantId, run.job_id],
-          )
+          await updateJobLastRunStatus(db, run.job_id, run, 'failed', now)
         }
         await store.audit({
           actorType: 'system',
@@ -326,7 +321,7 @@ export function createAutomationSchedulerTick(base: AutomationBaseContext, share
     const queueCutoff = now - queueTimeoutMs
     const staleQueued = await db.all<TaskRunRow>(
       `SELECT * FROM task_runs
-       WHERE tenant_id = $1 AND status = 'queued' AND queued_at <= $2
+       WHERE tenant_id = $1 AND status = 'queued' AND COALESCE(queue_entered_at, queued_at) <= $2
        LIMIT 100`,
       [tenantId, queueCutoff],
     )
@@ -347,10 +342,7 @@ export function createAutomationSchedulerTick(base: AutomationBaseContext, share
           await approvalStore.cancelPendingApprovalsForRun(run.id, 'queue_timeout', now)
         }
         if (run.job_id !== null) {
-          await db.run(
-            "UPDATE scheduled_jobs SET last_run_at = $1, last_run_status = 'timed_out', updated_at = $1 WHERE tenant_id = $2 AND id = $3",
-            [now, tenantId, run.job_id],
-          )
+          await updateJobLastRunStatus(db, run.job_id, run, 'timed_out', now)
         }
         timedOut += 1
         await store.audit({

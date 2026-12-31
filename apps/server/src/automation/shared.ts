@@ -288,17 +288,40 @@ export function createAutomationSharedOps(base: AutomationBaseContext) {
     return { archivedCount, ...(archiveWarning !== undefined ? { archiveWarning } : {}) }
   }
 
+  async function updateJobLastRunStatus(
+    conn: Db,
+    jobId: string,
+    run: Pick<TaskRunRow, 'id' | 'queued_at'>,
+    status: string,
+    now: number,
+  ): Promise<void> {
+    await conn.run(
+      `UPDATE scheduled_jobs
+       SET last_run_at = $1, last_run_status = $2, updated_at = $1
+       WHERE tenant_id = $3 AND id = $4
+         AND NOT EXISTS (
+           SELECT 1 FROM task_runs newer
+           WHERE newer.tenant_id = scheduled_jobs.tenant_id
+             AND newer.job_id = scheduled_jobs.id
+             AND newer.id <> $5
+             AND newer.status IN ('succeeded', 'failed', 'cancelled', 'timed_out')
+             AND (newer.queued_at > $6 OR (newer.queued_at = $6 AND newer.id > $5))
+         )`,
+      [now, status, tenantId, jobId, run.id, Number(run.queued_at)],
+    )
+  }
+
   async function executeKbArchiveForRun(
     run: TaskRunRow,
     now: number,
   ): Promise<{ archivedCount: number; archiveWarning?: string }> {
     let archivedCount = 0
     let archiveWarning: string | undefined
-    if (run.status !== 'succeeded' || run.job_id === null) {
+    if (run.status !== 'succeeded') {
       return { archivedCount: 0 }
     }
-    const job = await getJob(run.job_id)
-    if (job?.archive_kb_space_id === null || job?.archive_kb_space_id === undefined || job.archive_kb_space_id === '') {
+    const targetSpaceId = run.archive_kb_space_id ?? null
+    if (targetSpaceId === null || targetSpaceId === '') {
       return { archivedCount: 0 }
     }
     const execUser = await store.user(run.user_id)
@@ -307,12 +330,12 @@ export function createAutomationSharedOps(base: AutomationBaseContext) {
       : execUser
     const accountActive = execUser?.status === 'active'
       && (execUser.account_kind !== 'service' || ownerUser?.status === 'active')
-    const prefix = (job.archive_kb_prefix ?? '').replace(/^\/+|\/+$/g, '')
+    const prefix = (run.archive_kb_prefix ?? '').replace(/^\/+|\/+$/g, '')
     const probePath = prefix !== '' ? prefix + '/.archive-probe' : '.archive-probe'
     let canArchive = false
     if (accountActive && execUser !== undefined) {
       try {
-        await knowledgeStore.assertPathPermission(execUser, job.archive_kb_space_id, probePath, 'maintain')
+        await knowledgeStore.assertPathPermission(execUser, targetSpaceId, probePath, 'maintain')
         canArchive = true
       } catch (_permErr) {
         // Maintain permission was revoked before run completion; skip archiving.
@@ -325,16 +348,17 @@ export function createAutomationSharedOps(base: AutomationBaseContext) {
         actorType: 'system',
         action: 'run.archive_skipped',
         target: run.id,
-        detail: { spaceId: job.archive_kb_space_id, reason: archiveWarning },
+        detail: { spaceId: targetSpaceId, reason: archiveWarning },
       })
       await recordServerOpsEvent(run.id, run.dsh_session_id, 'run.archive_skipped', 'warn', {
-        spaceId: job.archive_kb_space_id,
+        spaceId: targetSpaceId,
         reason: archiveWarning,
       }, now)
       return { archivedCount: 0, archiveWarning }
     }
     const artifacts = await listRunArtifacts(run.id)
     const archiveStamp = run.finished_at !== null ? Number(run.finished_at) : now
+    const retryableErrors: string[] = []
     for (const art of artifacts) {
       if (art.kb_document_id !== null && art.kb_document_id !== '') {
         archivedCount += 1
@@ -343,26 +367,36 @@ export function createAutomationSharedOps(base: AutomationBaseContext) {
       const targetRelPath = [prefix, datePrefix(archiveStamp), run.id, art.rel_path].filter(Boolean).join('/')
       const existingDoc = await db.get<{ id: string; sha256: string }>(
         'SELECT id, sha256 FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND rel_path = $3 AND deleted_at IS NULL',
-        [tenantId, job.archive_kb_space_id, targetRelPath],
+        [tenantId, targetSpaceId, targetRelPath],
       )
       if (existingDoc !== undefined && existingDoc.sha256 === art.sha256) {
         await db.run(
           'UPDATE task_run_artifacts SET kb_space_id = $1, kb_document_id = $2 WHERE tenant_id = $3 AND id = $4',
-          [job.archive_kb_space_id, existingDoc.id, tenantId, art.id],
+          [targetSpaceId, existingDoc.id, tenantId, art.id],
         )
         archivedCount += 1
         continue
       }
       const opened = await openArtifactStream(db, tenantId, artifactsDir, art.sha256)
-      if (opened === undefined) continue
+      if (opened === undefined) {
+        const missingReason = `artifact_missing:${art.rel_path}`
+        retryableErrors.push(missingReason)
+        await recordServerOpsEvent(run.id, run.dsh_session_id, 'run.archive_retry_pending', 'warn', {
+          spaceId: targetSpaceId,
+          artifactId: art.id,
+          relPath: art.rel_path,
+          reason: missingReason,
+        }, now)
+        continue
+      }
       try {
         const staged = await knowledgeStore.stageStreamToTemp(opened.stream, {
-          spaceId: job.archive_kb_space_id,
+          spaceId: targetSpaceId,
           relPath: targetRelPath,
         })
         try {
           const saved = await knowledgeStore.saveUploadedDocument({
-            spaceId: job.archive_kb_space_id,
+            spaceId: targetSpaceId,
             relPath: targetRelPath,
             title: art.rel_path.split('/').at(-1) ?? art.rel_path,
             staged,
@@ -373,27 +407,45 @@ export function createAutomationSharedOps(base: AutomationBaseContext) {
           })
           await db.run(
             'UPDATE task_run_artifacts SET kb_space_id = $1, kb_document_id = $2 WHERE tenant_id = $3 AND id = $4',
-            [job.archive_kb_space_id, saved.document.id, tenantId, art.id],
+            [targetSpaceId, saved.document.id, tenantId, art.id],
           )
           archivedCount += 1
         } finally {
           await knowledgeStore.cleanupStagedBlob(staged)
         }
       } catch (err) {
-        archiveWarning = err instanceof Error ? err.message : String(err)
-        await store.audit({
-          actorType: 'system',
-          action: 'run.archive_skipped',
-          target: run.id,
-          detail: { spaceId: job.archive_kb_space_id, artifactId: art.id, reason: archiveWarning },
-        })
-        await recordServerOpsEvent(run.id, run.dsh_session_id, 'run.archive_skipped', 'warn', {
-          spaceId: job.archive_kb_space_id,
-          artifactId: art.id,
-          relPath: art.rel_path,
-          reason: archiveWarning,
-        }, now)
+        const reason = err instanceof Error ? err.message : String(err)
+        if (err instanceof HttpError && err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 429) {
+          archiveWarning = reason
+          await store.audit({
+            actorType: 'system',
+            action: 'run.archive_skipped',
+            target: run.id,
+            detail: { spaceId: targetSpaceId, artifactId: art.id, reason },
+          })
+          await recordServerOpsEvent(run.id, run.dsh_session_id, 'run.archive_skipped', 'warn', {
+            spaceId: targetSpaceId,
+            artifactId: art.id,
+            relPath: art.rel_path,
+            reason,
+          }, now)
+        } else {
+          retryableErrors.push(reason)
+          await recordServerOpsEvent(run.id, run.dsh_session_id, 'run.archive_retry_pending', 'warn', {
+            spaceId: targetSpaceId,
+            artifactId: art.id,
+            relPath: art.rel_path,
+            reason,
+          }, now)
+        }
       }
+    }
+    if (retryableErrors.length > 0) {
+      const retryErr = Object.assign(
+        new Error(`archive_retry_pending: ${retryableErrors.slice(0, 3).join('; ')}`),
+        { archivedCount, retryableErrors },
+      )
+      throw retryErr
     }
     return { archivedCount, ...(archiveWarning !== undefined ? { archiveWarning } : {}) }
   }
@@ -475,12 +527,18 @@ export function createAutomationSharedOps(base: AutomationBaseContext) {
     } catch (err: unknown) {
       const errMsg = (err instanceof Error ? err.message : String(err)).slice(0, 500)
       const failAt = Date.now()
+      const partialArchived = typeof err === 'object' && err !== null && 'archivedCount' in err && typeof (err as { archivedCount?: unknown }).archivedCount === 'number'
+        ? Math.max(0, Math.floor((err as { archivedCount: number }).archivedCount))
+        : undefined
+      const partialResultJson = actionKind === 'kb_archive'
+        ? JSON.stringify({ archivedCount: partialArchived ?? 0, archiveWarning: errMsg })
+        : null
       if (nextAttempts >= MAX_POST_ACTION_ATTEMPTS) {
         const markedFailed = await db.run(
           `UPDATE task_run_post_actions
-           SET status = 'failed', last_error = $1, updated_at = $2, finished_at = $2
-           WHERE tenant_id = $3 AND id = $4 AND status = 'pending' AND next_attempt_at = $5 AND attempts = $6`,
-          [errMsg, failAt, tenantId, row.id, claimUntil, nextAttempts],
+           SET status = 'failed', result_json = COALESCE($1, result_json), last_error = $2, updated_at = $3, finished_at = $3
+           WHERE tenant_id = $4 AND id = $5 AND status = 'pending' AND next_attempt_at = $6 AND attempts = $7`,
+          [partialResultJson, errMsg, failAt, tenantId, row.id, claimUntil, nextAttempts],
         )
         if (markedFailed === 1) {
           await store.audit({
@@ -494,12 +552,12 @@ export function createAutomationSharedOps(base: AutomationBaseContext) {
         const backoffMs = Math.min(15 * 60_000, 5_000 * (2 ** Math.min(nextAttempts - 1, 8)))
         await db.run(
           `UPDATE task_run_post_actions
-           SET next_attempt_at = $1, last_error = $2, updated_at = $3
-           WHERE tenant_id = $4 AND id = $5 AND status = 'pending' AND next_attempt_at = $6 AND attempts = $7`,
-          [failAt + backoffMs, errMsg, failAt, tenantId, row.id, claimUntil, nextAttempts],
+           SET next_attempt_at = $1, result_json = COALESCE($2, result_json), last_error = $3, updated_at = $4
+           WHERE tenant_id = $5 AND id = $6 AND status = 'pending' AND next_attempt_at = $7 AND attempts = $8`,
+          [failAt + backoffMs, partialResultJson, errMsg, failAt, tenantId, row.id, claimUntil, nextAttempts],
         )
       }
-      return { done: false, resultJson: null }
+      return { done: false, resultJson: partialResultJson }
     }
   }
 
@@ -520,6 +578,9 @@ export function createAutomationSharedOps(base: AutomationBaseContext) {
     )
     if (row?.result_json !== null && row?.result_json !== undefined) {
       return parseArchiveResultJson(row.result_json)
+    }
+    if (row?.last_error !== null && row?.last_error !== undefined && row.last_error !== '') {
+      return { archivedCount: 0, archiveWarning: row.last_error }
     }
     return { archivedCount: 0 }
   }
@@ -595,6 +656,7 @@ export function createAutomationSharedOps(base: AutomationBaseContext) {
     listRunArtifacts,
     recordServerOpsEvent,
     parseArchiveResultJson,
+    updateJobLastRunStatus,
     executeKbArchiveForRun,
     insertPostActionInTx,
     claimAndExecutePostAction,

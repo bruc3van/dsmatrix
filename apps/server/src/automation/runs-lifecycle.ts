@@ -487,19 +487,12 @@ export function createAutomationRunsLifecycleOps(
 
       let hasArchiveSpace = false
       if (fresh.job_id !== null) {
-        await tx.run(
-          'UPDATE scheduled_jobs SET last_run_at = $1, last_run_status = $2, updated_at = $1 WHERE tenant_id = $3 AND id = $4',
-          [now, status, tenantId, fresh.job_id],
-        )
-        if (status === 'succeeded') {
-          const jobArch = await tx.get<{ archive_kb_space_id: string | null }>(
-            'SELECT archive_kb_space_id FROM scheduled_jobs WHERE tenant_id = $1 AND id = $2',
-            [tenantId, fresh.job_id],
-          )
-          hasArchiveSpace = jobArch?.archive_kb_space_id !== null
-            && jobArch?.archive_kb_space_id !== undefined
-            && jobArch.archive_kb_space_id !== ''
-        }
+        await shared.updateJobLastRunStatus(tx, fresh.job_id, fresh, status, now)
+      }
+      if (status === 'succeeded') {
+        hasArchiveSpace = fresh.archive_kb_space_id !== null
+          && fresh.archive_kb_space_id !== undefined
+          && fresh.archive_kb_space_id !== ''
       }
 
       const effectiveSessionId = body.dshSessionId ?? fresh.dsh_session_id
@@ -512,14 +505,18 @@ export function createAutomationRunsLifecycleOps(
         && /^[A-Za-z0-9._:-]{1,128}$/u.test(effectiveSessionId)
       ) {
         const title = fresh.prompt.trim().replace(/\s+/gu, ' ').slice(0, 80) || effectiveSessionId
+        const runStartAnchor = Number(fresh.started_at ?? fresh.queued_at)
         await tx.run(
-          `INSERT INTO session_catalog (tenant_id, user_id, device_id, dsh_session_id, title, workspace_label, preset, turn_count, updated_at, deleted_at)
-           VALUES ($1, $2, $3, $4, $5, NULL, NULL, 1, $6, NULL)
+          `INSERT INTO session_catalog (tenant_id, user_id, device_id, dsh_session_id, title, workspace_label, preset, turn_count, updated_at, deleted_at, sync_revision)
+           VALUES ($1, $2, $3, $4, $5, NULL, NULL, 1, $6, NULL, 0)
            ON CONFLICT (tenant_id, user_id, device_id, dsh_session_id) DO UPDATE SET
-             turn_count = session_catalog.turn_count + 1,
+             turn_count = CASE
+               WHEN session_catalog.sync_revision > 0 AND session_catalog.updated_at >= $7 THEN session_catalog.turn_count
+               ELSE session_catalog.turn_count + 1
+             END,
              updated_at = CASE WHEN $6 >= session_catalog.updated_at THEN $6 ELSE session_catalog.updated_at END
            WHERE session_catalog.deleted_at IS NULL`,
-          [tenantId, fresh.user_id, fresh.device_id, effectiveSessionId, title, now],
+          [tenantId, fresh.user_id, fresh.device_id, effectiveSessionId, title, now, runStartAnchor],
         )
       }
 

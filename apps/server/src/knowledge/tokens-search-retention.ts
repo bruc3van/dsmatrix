@@ -9,7 +9,7 @@ import {
 import { randomToken, sha256 } from '../crypto.ts'
 import { deleteKbDocumentSearch, searchKbDocuments, upsertKbDocumentSearch } from '../db.ts'
 import { HttpError } from '../http.ts'
-import { extractSearchableText } from '../kb-text-extract.ts'
+import { extractSearchableTextDetailed } from '../kb-text-extract.ts'
 import type { User } from '../store.ts'
 import type { KnowledgeCoreHelpers } from './core-helpers.ts'
 import { isIsoDate, lockQuota, lockSpace, matchPathPrefix, parseTags } from './path-mime.ts'
@@ -541,8 +541,15 @@ export function createKnowledgeTokenSearchRetentionOps(
     return { query, results }
   }
 
+  const backfillReadCooldown = new Map<string, number>()
+
   async function backfillSearchIndexBatch(limit = 50): Promise<number> {
     const batchSize = Math.max(1, Math.min(200, Math.floor(limit)))
+    const now = Date.now()
+    for (const [docId, retryAfter] of backfillReadCooldown) {
+      if (retryAfter <= now) backfillReadCooldown.delete(docId)
+    }
+    const fetchLimit = Math.min(400, batchSize + backfillReadCooldown.size)
     const pending = await db.all<Pick<KbDocumentRow, 'id' | 'space_id' | 'rel_path' | 'title' | 'tags' | 'summary' | 'sha256' | 'updated_at'>>(
       `SELECT d.id, d.space_id, d.rel_path, d.title, d.tags, d.summary, d.sha256, d.updated_at
        FROM kb_documents d
@@ -550,14 +557,33 @@ export function createKnowledgeTokenSearchRetentionOps(
        WHERE d.tenant_id = $1 AND d.deleted_at IS NULL
          AND (s.document_id IS NULL OR s.indexed_sha256 = '' OR s.indexed_sha256 <> d.sha256)
        ORDER BY d.updated_at DESC, d.id ASC
-       LIMIT ${String(batchSize)}`,
+       LIMIT ${String(fetchLimit)}`,
       [tenantId],
     )
-    let updated = 0
+    const freshPending: typeof pending = []
+    const deferredPending: typeof pending = []
     for (const doc of pending) {
-      const bodyText = SHA256_RE.test(doc.sha256)
-        ? await extractSearchableText(blobPath(doc.sha256), doc.rel_path)
-        : ''
+      const cooldownUntil = backfillReadCooldown.get(doc.id)
+      if (cooldownUntil !== undefined && cooldownUntil > now) deferredPending.push(doc)
+      else freshPending.push(doc)
+    }
+    const ordered = [...freshPending, ...deferredPending].slice(0, batchSize)
+    let updated = 0
+    for (const doc of ordered) {
+      const extracted = SHA256_RE.test(doc.sha256)
+        ? await extractSearchableTextDetailed(blobPath(doc.sha256), doc.rel_path)
+        : ({ status: 'unsupported' } as const)
+      if (extracted.status === 'read_error') {
+        backfillReadCooldown.delete(doc.id)
+        backfillReadCooldown.set(doc.id, now + 300_000)
+        if (backfillReadCooldown.size > 2_000) {
+          const oldest = backfillReadCooldown.keys().next().value
+          if (oldest !== undefined) backfillReadCooldown.delete(oldest)
+        }
+        continue
+      }
+      backfillReadCooldown.delete(doc.id)
+      const bodyText = extracted.status === 'ok' ? extracted.text : ''
       const didUpdate = await db.transaction(async (tx) => {
         await lockSpace(tx, tenantId, doc.space_id)
         const live = await tx.get<Pick<KbDocumentRow, 'id' | 'space_id' | 'rel_path' | 'title' | 'tags' | 'summary' | 'sha256' | 'updated_at'>>(

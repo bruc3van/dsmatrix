@@ -106,7 +106,7 @@ export function registerRunnerRoutes(router: Router, app: AppContext): void {
 
     if (isRunner) {
       const bodyText = await readText(ctx.req, 2 * 1024 * 1024)
-      const runner = await authenticateRunnerRequest(ctx, bodyText)
+      const runner = await authenticateRunnerRequest(ctx, bodyText, { allowDisabled: true })
       const leaseToken = typeof ctx.req.headers[RUNNER_LEASE_HEADER] === 'string' ? ctx.req.headers[RUNNER_LEASE_HEADER].trim() : ''
       if (leaseToken === '') throw new HttpError(401, 'missing_lease_token', 'active runner lease token is required')
       const runRow = await db.get<{
@@ -215,7 +215,7 @@ export function registerRunnerRoutes(router: Router, app: AppContext): void {
   router.post(API.runnerRuns + '/:id/heartbeat', async (ctx) => {
     assertRunnerProofHeadersPresent(ctx)
     const bodyText = await readText(ctx.req, 64_000)
-    const runner = await authenticateRunnerRequest(ctx, bodyText)
+    const runner = await authenticateRunnerRequest(ctx, bodyText, { allowDisabled: true })
     const leaseToken = typeof ctx.req.headers[RUNNER_LEASE_HEADER] === 'string' ? ctx.req.headers[RUNNER_LEASE_HEADER] : undefined
     let body: Record<string, unknown> = {}
     if (bodyText.trim() !== '') {
@@ -231,7 +231,7 @@ export function registerRunnerRoutes(router: Router, app: AppContext): void {
   router.post(API.runnerRuns + '/:id/events', async (ctx) => {
     assertRunnerProofHeadersPresent(ctx)
     const bodyText = await readText(ctx.req, 4 * 1024 * 1024)
-    const runner = await authenticateRunnerRequest(ctx, bodyText)
+    const runner = await authenticateRunnerRequest(ctx, bodyText, { allowDisabled: true })
     const leaseToken = typeof ctx.req.headers[RUNNER_LEASE_HEADER] === 'string' ? ctx.req.headers[RUNNER_LEASE_HEADER] : undefined
     let body: { events?: unknown }
     try { body = JSON.parse(bodyText) as { events?: unknown } } catch { throw new HttpError(400, 'invalid_json') }
@@ -266,6 +266,8 @@ export function registerRunnerRoutes(router: Router, app: AppContext): void {
         ctx.method,
         ctx.url.pathname + ctx.url.search,
         expectedSha256,
+        Date.now(),
+        { allowDisabled: true },
       )
     } catch (err) {
       ctx.req.resume()
@@ -296,7 +298,7 @@ export function registerRunnerRoutes(router: Router, app: AppContext): void {
 
   router.get(API.runnerRuns + '/:id/input-attachments/:attachmentId', async (ctx) => {
     assertRunnerProofHeadersPresent(ctx)
-    const runner = await authenticateRunnerRequest(ctx, '')
+    const runner = await authenticateRunnerRequest(ctx, '', { allowDisabled: true })
     const leaseToken = typeof ctx.req.headers[RUNNER_LEASE_HEADER] === 'string' ? ctx.req.headers[RUNNER_LEASE_HEADER] : undefined
     const runId = ctx.params['id'] ?? ''
     const attachmentId = ctx.params['attachmentId'] ?? ''
@@ -325,7 +327,7 @@ export function registerRunnerRoutes(router: Router, app: AppContext): void {
   router.post(API.runnerRuns + '/:id/complete', async (ctx) => {
     assertRunnerProofHeadersPresent(ctx)
     const bodyText = await readText(ctx.req, 256_000)
-    const runner = await authenticateRunnerRequest(ctx, bodyText)
+    const runner = await authenticateRunnerRequest(ctx, bodyText, { allowDisabled: true })
     const leaseToken = typeof ctx.req.headers[RUNNER_LEASE_HEADER] === 'string' ? ctx.req.headers[RUNNER_LEASE_HEADER] : undefined
     let body: Record<string, unknown>
     try { body = JSON.parse(bodyText) as Record<string, unknown> } catch { throw new HttpError(400, 'invalid_json') }
@@ -356,7 +358,7 @@ export function registerRunnerRoutes(router: Router, app: AppContext): void {
     const runId = ctx.params['id'] ?? ''
     const leaseToken = typeof ctx.req.headers[RUNNER_LEASE_HEADER] === 'string' ? ctx.req.headers[RUNNER_LEASE_HEADER] : undefined
     try {
-      const runner = await authenticateRunnerRequest(ctx, expectedSha256)
+      const runner = await authenticateRunnerRequest(ctx, expectedSha256, { allowDisabled: true })
       runnerId = runner.id
       await automationStore.verifyActiveLeaseForArtifact(runId, runnerId, leaseToken, 'screenshot.png')
     } catch (err) {
@@ -379,7 +381,7 @@ export function registerRunnerRoutes(router: Router, app: AppContext): void {
   router.post(API.runnerRuns + '/:id/approvals', async (ctx) => {
     assertRunnerProofHeadersPresent(ctx)
     const bodyText = await readText(ctx.req, 64_000)
-    const runner = await authenticateRunnerRequest(ctx, bodyText)
+    const runner = await authenticateRunnerRequest(ctx, bodyText, { allowDisabled: true })
     const runId = ctx.params['id'] ?? ''
     const leaseToken = typeof ctx.req.headers[RUNNER_LEASE_HEADER] === 'string' ? ctx.req.headers[RUNNER_LEASE_HEADER] : undefined
     await automationStore.requireActiveLease(runId, runner.id, leaseToken)
@@ -420,7 +422,7 @@ export function registerRunnerRoutes(router: Router, app: AppContext): void {
 
   router.get(API.runnerRuns + '/:id/approvals/:approvalId', async (ctx) => {
     assertRunnerProofHeadersPresent(ctx)
-    const runner = await authenticateRunnerRequest(ctx, '')
+    const runner = await authenticateRunnerRequest(ctx, '', { allowDisabled: true })
     const runId = ctx.params['id'] ?? ''
     const approvalId = ctx.params['approvalId'] ?? ''
     const leaseToken = typeof ctx.req.headers[RUNNER_LEASE_HEADER] === 'string' ? ctx.req.headers[RUNNER_LEASE_HEADER] : undefined
@@ -451,7 +453,7 @@ export function registerRunnerRoutes(router: Router, app: AppContext): void {
   router.post(API.runnerRuns + '/:id/approvals/:approvalId/decision', async (ctx) => {
     assertRunnerProofHeadersPresent(ctx)
     const bodyText = await readText(ctx.req, 16_000)
-    const runner = await authenticateRunnerRequest(ctx, bodyText)
+    const runner = await authenticateRunnerRequest(ctx, bodyText, { allowDisabled: true })
     const runId = ctx.params['id'] ?? ''
     const approvalId = ctx.params['approvalId'] ?? ''
     const leaseToken = typeof ctx.req.headers[RUNNER_LEASE_HEADER] === 'string' ? ctx.req.headers[RUNNER_LEASE_HEADER] : undefined

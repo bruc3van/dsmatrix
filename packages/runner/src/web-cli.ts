@@ -760,7 +760,7 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
             }
           : {}),
         workspaceKind: virtualDesktop ? 'virtual_desktop' : 'web',
-        ...(virtualDesktop ? { remoteApprovalConfig: { enabled: true, deviceId: persisted.deviceId } } : {}),
+        ...(virtualDesktop || webManaged ? { remoteApprovalConfig: { enabled: true, deviceId: persisted.deviceId, ...(!virtualDesktop ? { enableHumanTakeover: false } : {}) } } : {}),
         ...(options.personalScheduleEnabled !== undefined ? { personalScheduleEnabled: options.personalScheduleEnabled } : {}),
         enterpriseHostConfig: {
           auth: {
@@ -887,7 +887,7 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
         await syncAndReconcile()
         return saved
       },
-      listSessions: () => options.session.listSessions(),
+      listSessions: (opts) => options.session.listSessions(opts),
       syncSessions: (payload) => options.session.syncSessions(payload),
       syncPersonalSchedules: (payload) => options.session.syncPersonalSchedules(payload),
       syncPersonalScheduleChunk: (payload) => options.session.syncPersonalScheduleChunk(payload),

@@ -526,6 +526,10 @@ export interface WebWorkspaceConsoleRecord {
 export interface WebWorkspaceListResponse {
   publicUrl?: string
   workspaces: WebWorkspaceConsoleRecord[]
+  total?: number
+  limit?: number
+  offset?: number
+  hasMore?: boolean
   orchestratorConfigured: boolean
   virtualDesktopConfigured?: boolean
   browserPoolConfigured?: boolean

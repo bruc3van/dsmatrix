@@ -32,6 +32,7 @@ import { bearer, cancelResponseBody, readText, type Context, type Router } from 
 import { isOutboundBlockedError, safeOutboundFetch } from './outbound-guard.ts'
 import { createResponseDlpObserver, extractLlmSlotsWithMeta, inspectGatewaySlots } from './gateway-dlp.ts'
 import { costOf, tokensFrom, type DailyUsageDelta, type Metering, type RequestRecord } from './metering.ts'
+import { evaluateGatewayOutcome, extractSseParsedMeta } from './proxy-sse-status.ts'
 import type { EffectiveGatewayDlp, SecurityStore } from './security-store.ts'
 import { toUser, USER_COLUMNS, type Store, type User, type UserRow } from './store.ts'
 
@@ -693,6 +694,7 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
       let liveSseUsage: Record<string, unknown> | undefined
       let liveSseModel: string | undefined
       let liveSseStop: string | undefined
+      let liveSseError: string | undefined
       let liveSseDone = false
       const isEventStream = stream && type.toLowerCase().includes('event-stream')
       const sseDecoder = isEventStream ? new StringDecoder('utf8') : undefined
@@ -905,14 +907,10 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
           const m = typeof parsed.model === 'string' ? parsed.model : (typeof parsed.response?.model === 'string' ? parsed.response.model : undefined)
           if (m !== undefined) liveSseModel = m
         }
-        if (parsed.type === 'response.completed' || parsed.type === 'response.done') {
-          liveSseDone = true
-          if (liveSseStop === undefined && typeof parsed.response?.status === 'string') liveSseStop = parsed.response.status
-        }
-        if (liveSseStop === undefined && Array.isArray(parsed.choices)) {
-          const fr = parsed.choices.find(c => typeof c.finish_reason === 'string')?.finish_reason
-          if (typeof fr === 'string') liveSseStop = fr
-        }
+        const meta = extractSseParsedMeta(parsed as Record<string, unknown>)
+        if (meta.done === true) liveSseDone = true
+        if (liveSseStop === undefined && meta.stop !== undefined) liveSseStop = meta.stop
+        if (liveSseError === undefined && meta.error !== undefined) liveSseError = meta.error
         if (typeof parsed.delta === 'string') {
           streamedTextBytes += Buffer.byteLength(parsed.delta, 'utf8')
           const deltaBucket = typeof parsed.item_id === 'string' && parsed.item_id !== ''
@@ -1120,7 +1118,7 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
         usage: liveSseUsage ?? baseReply.usage,
         model: liveSseModel ?? baseReply.model,
         stop: liveSseStop ?? baseReply.stop,
-        error: baseReply.error,
+        error: liveSseError ?? baseReply.error,
         done: liveSseDone || baseReply.done,
       }
       const interrupted = cut && !reply.done
@@ -1129,25 +1127,22 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
         const estimatedOutput = streamedTextBytes > 0
           ? Math.max(1, Math.ceil(streamedTextBytes / 4))
           : Math.max(1, Math.ceil(streamedBytes / 16))
-        tokens = {
-          input: Math.max(1, Math.ceil(requestByteLength / 4)),
-          cacheRead: 0,
-          output: estimatedOutput,
-          reasoning: 0,
-        }
+        tokens = { input: Math.max(1, Math.ceil(requestByteLength / 4)), cacheRead: 0, output: estimatedOutput, reasoning: 0 }
       }
-      const ok = upstream.ok && !interrupted
-      const countUsage = ok || (interrupted && tokens.input + tokens.cacheRead + tokens.output > 0)
-      const failureReason = idle.hasTimedOut() ? 'upstream_timeout' : interrupted ? 'stream_interrupted' : reply.error ?? 'upstream_' + String(upstream.status)
+      const outcome = evaluateGatewayOutcome({
+        upstreamOk: upstream.ok, upstreamStatus: upstream.status, isEventStream, cut, idleTimedOut: idle.hasTimedOut(),
+        done: reply.done, ...(reply.stop !== undefined ? { stop: reply.stop } : {}), ...(reply.error !== undefined ? { error: reply.error } : {}),
+        totalTokens: tokens.input + tokens.cacheRead + tokens.output,
+      })
       await recorded({
-        ...record, status: ok ? 'ok' : 'error', httpStatus: upstream.status, error: ok ? null : failureReason,
+        ...record, status: outcome.ok ? 'ok' : 'error', httpStatus: upstream.status, error: outcome.failureReason,
         servedModel: reply.model ?? null, stopReason: reply.stop ?? null, tokens, costMicros: entry === undefined ? null : costOf(tokens, {
           input: entry.prices.input === null ? null : Math.round(entry.prices.input * 1_000_000),
           output: entry.prices.output === null ? null : Math.round(entry.prices.output * 1_000_000),
           cacheRead: entry.prices.cacheRead === null ? null : Math.round(entry.prices.cacheRead * 1_000_000),
         }),
         ttftMs: stream ? ttftMs : null, durationMs: Date.now() - startedAt,
-      }, countUsage ? { userId: found.id, promptTokens: tokens.input + tokens.cacheRead, completionTokens: tokens.output } : undefined, triggerQuotaRelease)
+      }, outcome.countUsage ? { userId: found.id, promptTokens: tokens.input + tokens.cacheRead, completionTokens: tokens.output } : undefined, triggerQuotaRelease)
       triggerQuotaRelease()
       // Ended only after the request is recorded, so the next request already sees it against the limits.
       if (!ctx.res.writableEnded) ctx.res.end()

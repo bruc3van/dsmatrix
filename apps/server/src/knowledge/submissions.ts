@@ -1,7 +1,8 @@
 import type { KnowledgeSubmissionItem } from '@dsmatrix/protocol'
 import { newId } from '../crypto.ts'
+import type { Db } from '../db.ts'
 import { HttpError } from '../http.ts'
-import { extractSearchableText } from '../kb-text-extract.ts'
+import { extractSearchableTextDetailed } from '../kb-text-extract.ts'
 import type { User } from '../store.ts'
 import type { KnowledgeBlobOps } from './blob-storage.ts'
 import type { KnowledgeCoreHelpers } from './core-helpers.ts'
@@ -80,6 +81,8 @@ export function createKnowledgeSubmissionOps(
     digest?: string
     sizeBytes?: number
     staged?: StagedBlob
+    beforeCommitInTx?: (tx: Db, now: number) => Promise<void>
+    afterCommitInTx?: (tx: Db, submission: KbSubmissionRow, now: number) => Promise<void>
   }): Promise<KbSubmissionRow> {
     const access = await assertPathPermission(input.person, input.spaceId, input.relPath, 'read')
     if (!access.allowContributions) {
@@ -100,6 +103,7 @@ export function createKnowledgeSubmissionOps(
     const now = Date.now()
     const created = await db.transaction(async (tx) => {
       await lockQuota(tx, tenantId)
+      if (input.beforeCommitInTx !== undefined) await input.beforeCommitInTx(tx, now)
       const userStats = await tx.get<{ cnt: number; total: number }>(
         "SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total FROM kb_submissions WHERE tenant_id = $1 AND user_id = $2 AND status = 'pending'",
         [tenantId, input.person.id],
@@ -118,12 +122,13 @@ export function createKnowledgeSubmissionOps(
         await commitStagedBlobInTx(tx, input.staged, limits.quotaBytes, now)
       }
       await tx.run(
-        `INSERT INTO kb_submissions (id, tenant_id, user_id, space_id, rel_path, title, mime_type, sha256, size_bytes, note, status, review_note, reviewed_by, created_at, reviewed_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', NULL, NULL, $11, NULL)`,
-        [id, tenantId, input.person.id, input.spaceId, normalized.relPath, title, mimeType, digest, sizeBytes, note, now],
+        `INSERT INTO kb_submissions (id, tenant_id, user_id, space_id, rel_path, rel_path_lower, title, mime_type, sha256, size_bytes, note, status, review_note, reviewed_by, created_at, reviewed_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'pending', NULL, NULL, $12, NULL)`,
+        [id, tenantId, input.person.id, input.spaceId, normalized.relPath, normalized.relPathLower, title, mimeType, digest, sizeBytes, note, now],
       )
       const row = await tx.get<KbSubmissionRow>('SELECT * FROM kb_submissions WHERE tenant_id = $1 AND id = $2', [tenantId, id])
       if (row === undefined) throw new Error('failed to load submission')
+      if (input.afterCommitInTx !== undefined) await input.afterCommitInTx(tx, row, now)
       return row
     }, { isolation: 'read_committed' })
     if (input.staged !== undefined) {
@@ -194,7 +199,7 @@ export function createKnowledgeSubmissionOps(
           const exactIndex = params.length
           params.push(likeParam)
           const likeIndex = params.length
-          pathClauses.push(`(LOWER(rel_path) = $${String(exactIndex)} OR LOWER(rel_path) LIKE $${String(likeIndex)} ESCAPE '!')`)
+          pathClauses.push(`(rel_path_lower = $${String(exactIndex)} OR rel_path_lower LIKE $${String(likeIndex)} ESCAPE '!')`)
         }
         clauses.push('(' + pathClauses.join(' OR ') + ')')
       }
@@ -271,10 +276,13 @@ export function createKnowledgeSubmissionOps(
     assertNoNul(input.reviewNote, 'invalid_kb_note')
     const reviewNote = input.reviewNote !== undefined && input.reviewNote.trim() !== '' ? input.reviewNote.trim().slice(0, 1000) : null
     let bodyText = ''
+    let bodyReadFailed = false
     if (input.decision === 'approve') {
       const preSub = await db.get<KbSubmissionRow>('SELECT * FROM kb_submissions WHERE tenant_id = $1 AND id = $2', [tenantId, input.submissionId])
       if (preSub !== undefined && SHA256_RE.test(preSub.sha256)) {
-        bodyText = await extractSearchableText(blobPath(preSub.sha256), preSub.rel_path)
+        const extracted = await extractSearchableTextDetailed(blobPath(preSub.sha256), preSub.rel_path)
+        if (extracted.status === 'ok') bodyText = extracted.text
+        else if (extracted.status === 'read_error') bodyReadFailed = true
       }
     }
     const result = await db.transaction(async (tx) => {
@@ -310,6 +318,7 @@ export function createKnowledgeSubmissionOps(
         sizeBytes: Number(sub.size_bytes),
         changeNote: sub.note ?? 'approved submission',
         bodyText,
+        ...(bodyReadFailed ? { indexedSha256: '' } : {}),
         actorId: input.reviewerId,
         now,
       })

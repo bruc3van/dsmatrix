@@ -97,6 +97,7 @@ export interface ExecutionTabMainViewCtx {
   readonly notice: { text: string; isError: boolean } | null
   readonly nowMs: number
   readonly onOpenDeviceSettings?: () => void
+  readonly ownedRunsError: string | null
   readonly ownedRunsHasMore: boolean
   readonly ownedRunsNextCursor: string | null
   readonly ownedServiceJobs: OwnedServiceJobItem[]
@@ -192,6 +193,7 @@ export function renderExecutionTabMainView(viewCtx: ExecutionTabMainViewCtx) {
     notice,
     nowMs,
     onOpenDeviceSettings,
+    ownedRunsError,
     ownedRunsHasMore,
     ownedRunsNextCursor,
     ownedServiceJobs,
@@ -745,11 +747,11 @@ export function renderExecutionTabMainView(viewCtx: ExecutionTabMainViewCtx) {
                 />
               </div>
             </div>
-            {!loading && runsError !== null && ownedServiceRuns.length > 0 && renderErrorBar(runsError)}
+            {!loading && ownedRunsError !== null && ownedServiceRuns.length > 0 && renderErrorBar(ownedRunsError)}
             {loading ? (
               renderSkeletonRows(2)
-            ) : runsError !== null && ownedServiceRuns.length === 0 ? (
-              renderErrorBar(runsError)
+            ) : ownedRunsError !== null && ownedServiceRuns.length === 0 ? (
+              renderErrorBar(ownedRunsError)
             ) : filteredOwnedServiceRuns.length === 0 ? (
               serviceRunFilter !== 'all' ? (
                 <div className="dsh_wb_execEmptyRow">

@@ -1,3 +1,4 @@
+import { runReviewRc14KnowledgeRegressions } from './review-rc14-regressions.mjs'
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -871,4 +872,5 @@ export async function runDeliveryLimitsAndChunkedUploadsPhase(_ctx) {
     if (app !== undefined) await app.close()
     else if (db !== undefined) await db.close()
   }
+  await runReviewRc14KnowledgeRegressions()
 }

@@ -193,19 +193,23 @@ export function createAutomationJobOps(base: AutomationBaseContext, shared: Auto
     if (!(NOTIFY_VALUES as readonly string[]).includes(rawNotify)) throw new HttpError(400, 'invalid_notify_policy')
     const notifyPolicy = rawNotify as NotifyPolicy
 
-    const enabled = raw['enabled'] !== undefined ? Boolean(raw['enabled']) : (existing !== undefined ? existing.enabled === 1 : true)
+    const hasExplicitEnabled = raw['enabled'] !== undefined
+    const enabled = hasExplicitEnabled ? Boolean(raw['enabled']) : (existing !== undefined ? existing.enabled === 1 : true)
     if (validateOwnerMcps !== undefined) {
       await validateOwnerMcps(owner, allowedMcpIds)
     }
 
     const now = Date.now()
-    const scheduleChanged = existing === undefined
+    const scheduleRuleChanged = existing === undefined
       || existing.schedule_kind !== scheduleKind
       || existing.schedule_expr !== scheduleExpr
       || existing.time_zone !== timeZone
-      || (existing.enabled === 0 && enabled)
+    const shouldTouchScheduleState = existing === undefined
+      || scheduleRuleChanged
+      || hasExplicitEnabled
+    const scheduleChanged = scheduleRuleChanged || (existing !== undefined && existing.enabled === 0 && enabled)
     let nextRunAt: number | null = null
-    if (enabled) {
+    if (shouldTouchScheduleState && enabled) {
       if (existing !== undefined && !scheduleChanged) {
         nextRunAt = existing.next_run_at !== null && isSafeScheduleEpochMs(Number(existing.next_run_at))
           ? Number(existing.next_run_at)
@@ -234,14 +238,14 @@ export function createAutomationJobOps(base: AutomationBaseContext, shared: Auto
           allowed_models_json, default_model, allowed_mcp_ids_json, allowed_skill_ids_json, allowed_kb_space_ids_json,
           kb_preload_files, security_profile, permission_mode, max_concurrency, overlap_policy, max_attempts,
           timeout_seconds, archive_kb_space_id, archive_kb_prefix, notify_policy, enabled, next_run_at,
-          last_run_at, last_run_status, created_by, created_at, updated_at
+          last_run_at, last_run_status, schedule_version, created_by, created_at, updated_at
         ) VALUES (
           $1, $2, $3, $4, $5, $6, $7,
           $8, $9, $10, $11, $12, $13,
           $14, $15, $16, $17, $18,
           $19, $20, $21, $22, $23, $24,
           $25, $26, $27, $28, $29, $30,
-          NULL, NULL, $31, $32, $32
+          NULL, NULL, 1, $31, $32, $32
         )`,
         [
           jobId, tenantId, name, sourceKind, ownerUserId, sourceDeviceId, externalScheduleId,
@@ -256,16 +260,41 @@ export function createAutomationJobOps(base: AutomationBaseContext, shared: Auto
         ],
       )
       await store.audit({ actorType: 'admin', actorId, action: 'schedule.created', target: jobId, detail: { name, ownerUserId, scheduleKind, targetDeviceId: targetDeviceId ?? '', enabled } })
-    } else {
+    } else if (!shouldTouchScheduleState) {
       await db.run(
+        `UPDATE scheduled_jobs SET
+          name = $1, source_kind = $2, owner_user_id = $3, source_device_id = $4, external_schedule_id = $5,
+          prompt = $6, target_device_id = $7, runner_labels_json = $8,
+          allowed_models_json = $9, default_model = $10, allowed_mcp_ids_json = $11, allowed_skill_ids_json = $12, allowed_kb_space_ids_json = $13,
+          kb_preload_files = $14, security_profile = $15, permission_mode = $16, max_concurrency = $17, overlap_policy = $18, max_attempts = $19,
+          timeout_seconds = $20, archive_kb_space_id = $21, archive_kb_prefix = $22, notify_policy = $23,
+          schedule_version = schedule_version + 1, updated_at = $24
+         WHERE tenant_id = $25 AND id = $26`,
+        [
+          name, sourceKind, ownerUserId, sourceDeviceId, externalScheduleId,
+          prompt, targetDeviceId, JSON.stringify(runnerLabels),
+          allowedModels !== null ? JSON.stringify(allowedModels) : null, defaultModel,
+          JSON.stringify(allowedMcpIds),
+          allowedSkillIds !== null ? JSON.stringify(allowedSkillIds) : null,
+          JSON.stringify(allowedKbSpaceIds),
+          kbPreloadFiles ? 1 : 0, securityProfile, permissionMode, maxConcurrency, overlapPolicy, maxAttempts,
+          timeoutSeconds, archiveKbSpaceId, archiveKbPrefix, notifyPolicy,
+          now, tenantId, jobId,
+        ],
+      )
+      const latestAfterEdit = await getJob(jobId)
+      await store.audit({ actorType: 'admin', actorId, action: 'schedule.updated', target: jobId, detail: { name, targetDeviceId: targetDeviceId ?? '', enabled: latestAfterEdit?.enabled === 1 } })
+    } else {
+      const expectedVersion = Number(existing.schedule_version ?? 1)
+      const changed = await db.run(
         `UPDATE scheduled_jobs SET
           name = $1, source_kind = $2, owner_user_id = $3, source_device_id = $4, external_schedule_id = $5,
           prompt = $6, schedule_kind = $7, schedule_expr = $8, time_zone = $9, target_device_id = $10, runner_labels_json = $11,
           allowed_models_json = $12, default_model = $13, allowed_mcp_ids_json = $14, allowed_skill_ids_json = $15, allowed_kb_space_ids_json = $16,
           kb_preload_files = $17, security_profile = $18, permission_mode = $19, max_concurrency = $20, overlap_policy = $21, max_attempts = $22,
           timeout_seconds = $23, archive_kb_space_id = $24, archive_kb_prefix = $25, notify_policy = $26, enabled = $27, next_run_at = $28,
-          updated_at = $29
-         WHERE tenant_id = $30 AND id = $31`,
+          schedule_version = schedule_version + 1, updated_at = $29
+         WHERE tenant_id = $30 AND id = $31 AND schedule_version = $32`,
         [
           name, sourceKind, ownerUserId, sourceDeviceId, externalScheduleId,
           prompt, scheduleKind, scheduleExpr, timeZone, targetDeviceId, JSON.stringify(runnerLabels),
@@ -275,9 +304,12 @@ export function createAutomationJobOps(base: AutomationBaseContext, shared: Auto
           JSON.stringify(allowedKbSpaceIds),
           kbPreloadFiles ? 1 : 0, securityProfile, permissionMode, maxConcurrency, overlapPolicy, maxAttempts,
           timeoutSeconds, archiveKbSpaceId, archiveKbPrefix, notifyPolicy, enabled ? 1 : 0, nextRunAt,
-          now, tenantId, jobId,
+          now, tenantId, jobId, expectedVersion,
         ],
       )
+      if (changed !== 1) {
+        throw new HttpError(409, 'schedule_conflict', 'schedule was modified concurrently; please reload and retry')
+      }
       await store.audit({ actorType: 'admin', actorId, action: 'schedule.updated', target: jobId, detail: { name, targetDeviceId: targetDeviceId ?? '', enabled } })
     }
     return (await getJob(jobId)) as ScheduledJobRow
@@ -330,20 +362,20 @@ export function createAutomationJobOps(base: AutomationBaseContext, shared: Auto
           im_provider, im_chat_id, im_account_id, im_thread_id, im_session_id, im_reply_handle_json,
           required_labels_json, allowed_models_json, default_model, allowed_mcp_ids_json,
           allowed_skill_ids_json, allowed_kb_space_ids_json, kb_preload_files, security_profile,
-          permission_mode, timeout_seconds,
+          permission_mode, timeout_seconds, archive_kb_space_id, archive_kb_prefix,
           gateway_key_sealed, dsh_session_id, prompt, status, attempt, max_attempts,
           lease_token, lease_expires_at, lease_heartbeat_at, exit_code, exit_signal,
-          timed_out, cancelled, final_reason, error_summary, queued_at, started_at, finished_at,
+          timed_out, cancelled, final_reason, error_summary, queued_at, queue_entered_at, started_at, finished_at,
           input_tokens, cache_read_tokens, output_tokens, cost_micros, mcp_calls, denial_count
         ) VALUES (
           $1, $2, $3, $4, $5, $6, NULL, $7,
           $8, $9, $10, $11, $12, $13,
           $14, $15, $16, $17,
           $18, $19, $20, $21,
-          $22, $23,
-          NULL, NULL, $24, 'queued', 0, $25,
+          $22, $23, $24, $25,
+          NULL, NULL, $26, 'queued', 0, $27,
           NULL, NULL, NULL, NULL, NULL,
-          0, 0, NULL, NULL, $26, NULL, NULL,
+          0, 0, NULL, NULL, $28, $28, NULL, NULL,
           0, 0, 0, 0, 0, 0
         )`,
         [
@@ -351,7 +383,7 @@ export function createAutomationJobOps(base: AutomationBaseContext, shared: Auto
           extra?.imProvider ?? null, extra?.imChatId ?? null, extra?.imAccountId ?? null, extra?.imThreadId ?? null, extra?.imSessionId ?? null, extra?.imReplyHandleJson ?? null,
           job.runner_labels_json, job.allowed_models_json, job.default_model, job.allowed_mcp_ids_json,
           job.allowed_skill_ids_json, job.allowed_kb_space_ids_json, job.kb_preload_files, job.security_profile,
-          job.permission_mode, job.timeout_seconds,
+          job.permission_mode, job.timeout_seconds, job.archive_kb_space_id, job.archive_kb_prefix,
           effectivePrompt, job.max_attempts, now,
         ],
       )

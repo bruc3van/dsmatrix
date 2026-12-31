@@ -498,6 +498,46 @@ function parseRRule(trimmed: string, timeZone = 'UTC'): ParsedRRule {
   return { freq: freqRaw, interval, byHour, byMinute, byDay, byMonthDay, untilMs }
 }
 
+function utcOffsetAtMs(ms: number, timeZone: string): number {
+  const p = localParts(ms, timeZone)
+  return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, 0, 0) - Math.floor(ms / 60_000) * 60_000
+}
+
+function lowerBound(arr: readonly number[], target: number): number {
+  let lo = 0
+  let hi = arr.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if ((arr[mid] as number) < target) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
+function constantDayUtcOffset(year: number, month: number, day: number, timeZone: string): number | null {
+  if (!isValidGregorianDate(year, month, day)) return null
+  const startWall = Date.UTC(year, month - 1, day, 0, 0, 0, 0)
+  const endWall = Date.UTC(year, month - 1, day, 23, 59, 0, 0)
+  if (!isSafeScheduleEpochMs(startWall) || !isSafeScheduleEpochMs(endWall)) return null
+  const startOffset = utcOffsetAtMs(startWall, timeZone)
+  const startEpoch = startWall - startOffset
+  const endEpoch = endWall - startOffset
+  if (!isSafeScheduleEpochMs(startEpoch) || !isSafeScheduleEpochMs(endEpoch)) return null
+  // Probe boundaries and ±2h margins to guarantee no DST transition touches this calendar day.
+  const probes = [
+    startEpoch - 7_200_000,
+    startEpoch,
+    startEpoch + 43_200_000,
+    endEpoch,
+    endEpoch + 7_200_000,
+  ]
+  for (const probe of probes) {
+    if (!isSafeScheduleEpochMs(probe)) return null
+    if (utcOffsetAtMs(probe, timeZone) !== startOffset) return null
+  }
+  return startOffset
+}
+
 function findEarliestTimeOnDate(
   year: number,
   month: number,
@@ -507,8 +547,38 @@ function findEarliestTimeOnDate(
   timeZone: string,
   afterMs: number,
   maxMs: number,
+  anchor?: { year: number; month: number; day: number; hour: number; minute: number },
 ): number | null {
-  for (const hour of hours) {
+  if (hours.length === 0 || minutes.length === 0) return null
+  const isAnchorDay = anchor !== undefined && anchor.year === year && anchor.month === month && anchor.day === day
+  const fixedOffset = constantDayUtcOffset(year, month, day, timeZone)
+  if (fixedOffset !== null) {
+    const startHour = isAnchorDay ? anchor.hour : 0
+    const hStart = lowerBound(hours, startHour)
+    for (let hi = hStart; hi < hours.length; hi += 1) {
+      const hour = hours[hi] as number
+      const minMinute = isAnchorDay && hour === anchor.hour ? anchor.minute : 0
+      const mStart = lowerBound(minutes, minMinute)
+      for (let mi = mStart; mi < minutes.length; mi += 1) {
+        const minute = minutes[mi] as number
+        const ms = Date.UTC(year, month - 1, day, hour, minute, 0, 0) - fixedOffset
+        if (ms > maxMs) return null
+        if (ms > afterMs && isSafeScheduleEpochMs(ms)) {
+          const check = localParts(ms, timeZone)
+          if (check.year === year && check.month === month && check.day === day && check.hour === hour && check.minute === minute) {
+            return ms
+          }
+          const exact = resolveLocalWallTimeMs(year, month, day, hour, minute, 0, timeZone)
+          if (exact !== null && exact > afterMs && exact <= maxMs) return exact
+        }
+      }
+    }
+    return null
+  }
+  const minHour = isAnchorDay ? Math.max(0, anchor.hour - 2) : 0
+  const hStart = lowerBound(hours, minHour)
+  for (let hi = hStart; hi < hours.length; hi += 1) {
+    const hour = hours[hi] as number
     for (const minute of minutes) {
       const ms = resolveLocalWallTimeMs(year, month, day, hour, minute, 0, timeZone)
       if (ms !== null && ms > afterMs && ms <= maxMs) {
@@ -546,6 +616,7 @@ function resolveNextCron(cronExpr: string, timeZone: string, afterMs: number): S
           timeZone,
           afterMs,
           MAX_SCHEDULE_EPOCH_MS,
+          anchor,
         )
         if (found !== null) {
           return { status: 'ok', nextRunAt: found }
@@ -580,7 +651,7 @@ function resolveNextRRule(rruleExpr: string, timeZone: string, afterMs: number):
       const weekday = dObj.getUTCDay()
       if (rule.byDay !== null && !rule.byDay.has(weekday)) continue
       if (rule.byMonthDay !== null && !rule.byMonthDay.has(day)) continue
-      const found = findEarliestTimeOnDate(year, month, day, rule.byHour, rule.byMinute, timeZone, afterMs, maxMs)
+      const found = findEarliestTimeOnDate(year, month, day, rule.byHour, rule.byMinute, timeZone, afterMs, maxMs, anchor)
       if (found !== null) return { status: 'ok', nextRunAt: found }
     }
   } else if (rule.freq === 'WEEKLY') {
@@ -600,7 +671,7 @@ function resolveNextRRule(rruleExpr: string, timeZone: string, afterMs: number):
         const month = dObj.getUTCMonth() + 1
         const day = dObj.getUTCDate()
         if (rule.byMonthDay !== null && !rule.byMonthDay.has(day)) continue
-        const found = findEarliestTimeOnDate(year, month, day, rule.byHour, rule.byMinute, timeZone, afterMs, maxMs)
+        const found = findEarliestTimeOnDate(year, month, day, rule.byHour, rule.byMinute, timeZone, afterMs, maxMs, anchor)
         if (found !== null) return { status: 'ok', nextRunAt: found }
       }
     }
@@ -636,7 +707,7 @@ function resolveNextRRule(rruleExpr: string, timeZone: string, afterMs: number):
       }
       for (const day of candidateDays) {
         if (step === 0 && day < anchor.day) continue
-        const found = findEarliestTimeOnDate(year, month, day, rule.byHour, rule.byMinute, timeZone, afterMs, maxMs)
+        const found = findEarliestTimeOnDate(year, month, day, rule.byHour, rule.byMinute, timeZone, afterMs, maxMs, anchor)
         if (found !== null) return { status: 'ok', nextRunAt: found }
       }
     }

@@ -368,7 +368,11 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
              title = CASE WHEN $12 = 1 AND session_catalog.title <> '' THEN session_catalog.title ELSE EXCLUDED.title END,
              workspace_label = COALESCE(EXCLUDED.workspace_label, session_catalog.workspace_label),
              preset = COALESCE(EXCLUDED.preset, session_catalog.preset),
-             turn_count = CASE WHEN EXCLUDED.turn_count >= session_catalog.turn_count THEN EXCLUDED.turn_count ELSE session_catalog.turn_count END,
+             turn_count = CASE
+               WHEN EXCLUDED.sync_revision > session_catalog.sync_revision THEN EXCLUDED.turn_count
+               WHEN EXCLUDED.turn_count >= session_catalog.turn_count THEN EXCLUDED.turn_count
+               ELSE session_catalog.turn_count
+             END,
              updated_at = CASE WHEN EXCLUDED.updated_at >= session_catalog.updated_at THEN EXCLUDED.updated_at ELSE session_catalog.updated_at END,
              deleted_at = EXCLUDED.deleted_at,
              sync_revision = CASE WHEN EXCLUDED.sync_revision > session_catalog.sync_revision THEN EXCLUDED.sync_revision ELSE session_catalog.sync_revision END
@@ -407,19 +411,25 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
 
   async function listSessionCatalog(
     userId: string,
-    options: { limit?: number; includeDeleted?: boolean } = {},
+    options: { limit?: number; includeDeleted?: boolean; deviceId?: string } = {},
   ): Promise<SessionCatalogEntry[]> {
     const limit = Math.max(1, Math.min(200, options.limit ?? 50))
-    const whereDeleted = options.includeDeleted === true ? '' : 'AND s.deleted_at IS NULL'
+    const params: Param[] = [tenantId, userId]
+    let whereExtra = options.includeDeleted === true ? '' : 'AND s.deleted_at IS NULL'
+    if (options.deviceId !== undefined && options.deviceId.trim() !== '') {
+      params.push(options.deviceId.trim())
+      whereExtra += ` AND s.device_id = $${String(params.length)}`
+    }
+    params.push(limit)
     const rows = await db.all<SessionCatalogRow>(
       `SELECT s.dsh_session_id, s.device_id, d.hostname, d.device_kind,
               s.title, s.workspace_label, s.preset, s.turn_count, s.updated_at, s.deleted_at
        FROM session_catalog s
        LEFT JOIN devices d ON d.tenant_id = s.tenant_id AND d.id = s.device_id
-       WHERE s.tenant_id = $1 AND s.user_id = $2 ${whereDeleted}
-       ORDER BY s.updated_at DESC
-       LIMIT $3`,
-      [tenantId, userId, limit],
+       WHERE s.tenant_id = $1 AND s.user_id = $2 ${whereExtra}
+       ORDER BY s.updated_at DESC, s.dsh_session_id DESC
+       LIMIT $${String(params.length)}`,
+      params,
     )
     const toSafeCatalogIso = (rawMs: number): string => {
       const clamped = Number.isFinite(rawMs)
@@ -630,7 +640,7 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
        FROM web_workspaces w
        LEFT JOIN users u ON u.tenant_id = w.tenant_id AND u.id = w.user_id
        ${where}
-       ORDER BY w.updated_at DESC
+       ORDER BY w.updated_at DESC, w.id DESC
        LIMIT $${String(params.length - 1)} OFFSET $${String(params.length)}`,
       params,
     )
@@ -639,6 +649,21 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
       email: row.user_email,
       ...(row.user_account_kind === 'service' || row.user_account_kind === 'human' ? { accountKind: row.user_account_kind } : {}),
     }))
+  }
+
+  async function countWorkspaces(options: { status?: WebWorkspaceStatus; userId?: string } = {}): Promise<number> {
+    const params: Param[] = [tenantId]
+    let where = 'WHERE tenant_id = $1'
+    if (options.status !== undefined) {
+      params.push(options.status)
+      where += ` AND status = $${String(params.length)}`
+    }
+    if (options.userId !== undefined && options.userId !== '') {
+      params.push(options.userId)
+      where += ` AND user_id = $${String(params.length)}`
+    }
+    const row = await db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM web_workspaces ${where}`, params)
+    return Number(row?.n ?? 0)
   }
 
   async function listRunningVirtualDesktopsForDemotion(guiIdleBeforeMs: number, now = Date.now()): Promise<WebWorkspaceRow[]> {
@@ -827,6 +852,68 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
     )
   }
 
+  async function markVolumeRetained(input: {
+    volumeRef: string
+    workspaceId?: string | null
+    userId?: string | null
+    reason: string
+    actorId?: string | null
+    now?: number
+  }): Promise<void> {
+    const now = input.now ?? Date.now()
+    await db.run(
+      `INSERT INTO workspace_volume_gc_state (
+         tenant_id, volume_ref, workspace_id, user_id, state, reason, actor_id, first_seen_at, updated_at
+       ) VALUES ($1, $2, $3, $4, 'retained', $5, $6, $7, $7)
+       ON CONFLICT (tenant_id, volume_ref) DO UPDATE SET
+         workspace_id = COALESCE(EXCLUDED.workspace_id, workspace_volume_gc_state.workspace_id),
+         user_id = COALESCE(EXCLUDED.user_id, workspace_volume_gc_state.user_id),
+         state = 'retained',
+         reason = EXCLUDED.reason,
+         actor_id = EXCLUDED.actor_id,
+         updated_at = EXCLUDED.updated_at`,
+      [tenantId, input.volumeRef, input.workspaceId ?? null, input.userId ?? null, input.reason, input.actorId ?? null, now],
+    )
+  }
+
+  async function recordOrphanVolumeObservation(input: {
+    volumeRef: string
+    workspaceId?: string | null
+    now?: number
+  }): Promise<number> {
+    const now = input.now ?? Date.now()
+    await db.run(
+      `INSERT INTO workspace_volume_gc_state (
+         tenant_id, volume_ref, workspace_id, user_id, state, reason, actor_id, first_seen_at, updated_at
+       ) VALUES ($1, $2, $3, NULL, 'orphan_observed', 'orphan_scan', NULL, $4, $4)
+       ON CONFLICT (tenant_id, volume_ref) DO UPDATE SET
+         workspace_id = COALESCE(EXCLUDED.workspace_id, workspace_volume_gc_state.workspace_id),
+         updated_at = EXCLUDED.updated_at
+       WHERE workspace_volume_gc_state.state = 'orphan_observed'`,
+      [tenantId, input.volumeRef, input.workspaceId ?? null, now],
+    )
+    const row = await db.get<{ first_seen_at: number }>(
+      'SELECT first_seen_at FROM workspace_volume_gc_state WHERE tenant_id = $1 AND volume_ref = $2',
+      [tenantId, input.volumeRef],
+    )
+    return row !== undefined ? Number(row.first_seen_at) : now
+  }
+
+  async function listVolumeGcStates(): Promise<Array<{ volume_ref: string; workspace_id: string | null; state: string; first_seen_at: number }>> {
+    const rows = await db.all<{ volume_ref: string; workspace_id: string | null; state: string; first_seen_at: number }>(
+      'SELECT volume_ref, workspace_id, state, first_seen_at FROM workspace_volume_gc_state WHERE tenant_id = $1',
+      [tenantId],
+    )
+    return rows.map((r) => ({ ...r, first_seen_at: Number(r.first_seen_at) }))
+  }
+
+  async function clearVolumeGcState(volumeRef: string): Promise<void> {
+    await db.run(
+      'DELETE FROM workspace_volume_gc_state WHERE tenant_id = $1 AND volume_ref = $2',
+      [tenantId, volumeRef],
+    )
+  }
+
   return {
     formatWorkspace,
     getPreferences,
@@ -844,6 +931,7 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
     touchWorkspaceActivity,
     touchGuiActivity,
     listWorkspaces,
+    countWorkspaces,
     listRunningVirtualDesktopsForDemotion,
     isWorkspaceStillIdle,
     listStalePendingEscalations,
@@ -852,6 +940,10 @@ export function createWebWorkspaceStore(db: Db, tenantId: string, publicUrl: str
     listAllWorkspacesForReconcile,
     listOffboardedWorkspacesForPurge,
     listSleepingWorkspacesDueForSchedule,
+    markVolumeRetained,
+    recordOrphanVolumeObservation,
+    listVolumeGcStates,
+    clearVolumeGcState,
   }
 }
 

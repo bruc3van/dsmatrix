@@ -308,7 +308,7 @@ export function registerReclamationAndProxyTests() {
         if (req.method === 'GET' && stMatch !== null) {
           const id = decodeURIComponent(stMatch[1])
           const rt = fakeRuntimes.get(id)
-          if (rt === undefined) { json(404, { error: 'not_found' }); return }
+          if (rt === undefined) { json(404, { error: 'workspace_not_found' }); return }
           json(200, rt)
           return
         }
@@ -347,7 +347,7 @@ export function registerReclamationAndProxyTests() {
           json(200, rt)
           return
         }
-        json(404, { error: 'not_found' })
+        json(404, { error: 'route_not_found' })
       })
       await new Promise((ok) => fakeOrchServer.listen(0, '127.0.0.1', ok))
       const fakeOrchBase = `http://127.0.0.1:${String(fakeOrchServer.address().port)}`

@@ -35,6 +35,7 @@ export function createAutomationRunsPollOps(base: AutomationBaseContext, shared:
     getRun,
     rememberPollCursor,
     revokeRunCredentials,
+    updateJobLastRunStatus,
   } = shared
 
   async function pollNextRun(runner: RunnerRow, options?: { skillBlobs?: boolean; protocol?: number }): Promise<RunnerLeasedRun | null> {
@@ -300,17 +301,15 @@ export function createAutomationRunsPollOps(base: AutomationBaseContext, shared:
       } catch (composeErr) {
         await cleanupIssuedCredentials()
         const errMessage = composeErr instanceof Error ? composeErr.message : String(composeErr)
+        const failedAt = Date.now()
         const failedUpdated = await db.run(
           "UPDATE task_runs SET status = 'failed', error_summary = $1, finished_at = $2, lease_token = NULL, lease_expires_at = NULL WHERE tenant_id = $3 AND id = $4 AND lease_token = $5",
-          ['compose_error: ' + errMessage.slice(0, 500), Date.now(), tenantId, run.id, leaseToken],
+          ['compose_error: ' + errMessage.slice(0, 500), failedAt, tenantId, run.id, leaseToken],
         )
-        if (run.job_id !== null) {
-          await db.run(
-            "UPDATE scheduled_jobs SET last_run_at = $1, last_run_status = 'failed', updated_at = $1 WHERE tenant_id = $2 AND id = $3",
-            [Date.now(), tenantId, run.job_id],
-          )
+        if (failedUpdated === 1) {
+          if (run.job_id !== null) await updateJobLastRunStatus(db, run.job_id, run, 'failed', failedAt)
+          emitRunTerminal(await getRun(run.id))
         }
-        if (failedUpdated === 1) emitRunTerminal(await getRun(run.id))
         await store.audit({
           actorType: 'system',
           action: 'run.compose_failed',
@@ -322,17 +321,15 @@ export function createAutomationRunsPollOps(base: AutomationBaseContext, shared:
 
       if (!composed.ok) {
         await cleanupIssuedCredentials()
+        const failedAt = Date.now()
         const failedUpdated = await db.run(
           "UPDATE task_runs SET status = 'failed', error_summary = $1, finished_at = $2, lease_token = NULL, lease_expires_at = NULL WHERE tenant_id = $3 AND id = $4 AND lease_token = $5",
-          [composed.reason + ': ' + composed.message, Date.now(), tenantId, run.id, leaseToken],
+          [composed.reason + ': ' + composed.message, failedAt, tenantId, run.id, leaseToken],
         )
-        if (run.job_id !== null) {
-          await db.run(
-            "UPDATE scheduled_jobs SET last_run_at = $1, last_run_status = 'failed', updated_at = $1 WHERE tenant_id = $2 AND id = $3",
-            [Date.now(), tenantId, run.job_id],
-          )
+        if (failedUpdated === 1) {
+          if (run.job_id !== null) await updateJobLastRunStatus(db, run.job_id, run, 'failed', failedAt)
+          emitRunTerminal(await getRun(run.id))
         }
-        if (failedUpdated === 1) emitRunTerminal(await getRun(run.id))
         await store.audit({
           actorType: 'system',
           action: 'run.compose_failed',
@@ -630,32 +627,28 @@ export function createAutomationRunsPollOps(base: AutomationBaseContext, shared:
     } catch (composeErr) {
       await cleanupIssuedCredentials()
       const errMessage = composeErr instanceof Error ? composeErr.message : String(composeErr)
+      const failedAt = Date.now()
       const failedUpdated = await db.run(
         "UPDATE task_runs SET status = 'failed', error_summary = $1, finished_at = $2, lease_token = NULL, lease_expires_at = NULL WHERE tenant_id = $3 AND id = $4 AND lease_token = $5",
-        ['compose_error: ' + errMessage.slice(0, 500), Date.now(), tenantId, run.id, leaseToken],
+        ['compose_error: ' + errMessage.slice(0, 500), failedAt, tenantId, run.id, leaseToken],
       )
-      if (run.job_id !== null) {
-        await db.run(
-          "UPDATE scheduled_jobs SET last_run_status = 'failed', updated_at = $1 WHERE tenant_id = $2 AND id = $3",
-          [Date.now(), tenantId, run.job_id],
-        )
+      if (failedUpdated === 1) {
+        if (run.job_id !== null) await updateJobLastRunStatus(db, run.job_id, run, 'failed', failedAt)
+        emitRunTerminal(await getRun(run.id))
       }
-      if (failedUpdated === 1) emitRunTerminal(await getRun(run.id))
       return null
     }
     if (!composed.ok) {
       await cleanupIssuedCredentials()
+      const failedAt = Date.now()
       const failedUpdated = await db.run(
         "UPDATE task_runs SET status = 'failed', error_summary = $1, finished_at = $2, lease_token = NULL, lease_expires_at = NULL WHERE tenant_id = $3 AND id = $4 AND lease_token = $5",
-        [composed.reason + ': ' + composed.message, Date.now(), tenantId, run.id, leaseToken],
+        [composed.reason + ': ' + composed.message, failedAt, tenantId, run.id, leaseToken],
       )
-      if (run.job_id !== null) {
-        await db.run(
-          "UPDATE scheduled_jobs SET last_run_status = 'failed', updated_at = $1 WHERE tenant_id = $2 AND id = $3",
-          [Date.now(), tenantId, run.job_id],
-        )
+      if (failedUpdated === 1) {
+        if (run.job_id !== null) await updateJobLastRunStatus(db, run.job_id, run, 'failed', failedAt)
+        emitRunTerminal(await getRun(run.id))
       }
-      if (failedUpdated === 1) emitRunTerminal(await getRun(run.id))
       return null
     }
     const postComposeNow = Date.now()

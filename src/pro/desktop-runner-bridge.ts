@@ -90,7 +90,7 @@ export function createDesktopRunnerBridge(deps: DesktopRunnerBridgeDeps) {
           },
           getPreferences: async () => ent().getPreferences(),
           updatePreferences: async (patch) => ent().updatePreferences(patch),
-          listSessions: async () => ent().listSessionCatalog(),
+          listSessions: async (options) => ent().listSessionCatalog(options),
           syncSessions: async (payload) => ent().syncSessionCatalog(payload.entries),
           syncPersonalSchedules: async (payload) => ent().syncPersonalSchedules(payload),
           syncPersonalScheduleChunk: async (payload) => ent().syncPersonalScheduleChunk(payload),

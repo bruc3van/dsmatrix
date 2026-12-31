@@ -11,6 +11,7 @@ export interface Migration {
   readonly statements: readonly string[]
   readonly sqliteStatements?: readonly string[]
   readonly postgresStatements?: readonly string[]
+  readonly postApply?: (tx: Db) => Promise<void>
 }
 
 const MIGRATIONS_BASE: readonly Migration[] = [
@@ -1256,9 +1257,8 @@ async function applyMigrations(db: Db): Promise<void> {
       if (tx.engine === 'postgres') await tx.run('SET LOCAL statement_timeout = 0')
       for (const statement of migration.statements) await tx.run(statement)
       const dialectStatements = tx.engine === 'postgres' ? migration.postgresStatements : migration.sqliteStatements
-      if (dialectStatements !== undefined) {
-        for (const statement of dialectStatements) await tx.run(statement)
-      }
+      for (const statement of dialectStatements ?? []) await tx.run(statement)
+      if (migration.postApply !== undefined) await migration.postApply(tx)
       const appliedAt = Date.now()
       if (migration.id === 13) await tx.run('UPDATE audit_events SET received_at = $1 WHERE received_at IS NULL', [appliedAt])
       await tx.run('INSERT INTO schema_migrations (id, applied_at) VALUES ($1, $2)', [migration.id, appliedAt])

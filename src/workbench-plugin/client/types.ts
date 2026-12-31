@@ -368,7 +368,7 @@ export interface RemoteWorkbenchApi {
   changePassword(payload: { currentPassword: string; newPassword: string }, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; error?: string }>>
   getPreferences(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; preferences?: unknown; error?: string }>>
   updatePreferences(patch: unknown, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; preferences?: unknown; error?: string }>>
-  listSessions(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; sessions?: CrossDeviceSessionItem[]; error?: string }>>
+  listSessions(options?: { deviceId?: string; limit?: number }, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; sessions?: CrossDeviceSessionItem[]; error?: string }>>
   enterpriseAction(action: string, signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; cancelled?: boolean; error?: string }>>
   getSecurityState(signal?: AbortSignal): Promise<RemoteWorkbenchResult<SecurityGuardStateView>>
   listComputerNodes?(signal?: AbortSignal): Promise<RemoteWorkbenchResult<{ ok: boolean; nodes?: ComputerNodeItem[]; error?: string }>>
@@ -792,7 +792,7 @@ export interface DesktopBridge {
     installAllEnterprisePlugins?(): Promise<{ ok?: boolean; plugins?: CompanyPluginItemView[]; attempted: number; succeeded: number; failed: number; errors: string[] }>
     enterpriseQuotas(): Promise<{ ok: boolean; timeZone?: string; quotas?: CompanyQuotaItem[]; error?: string }>
     enterpriseAccount?(): Promise<{ ok: boolean; account?: EnterpriseAccountOverview; error?: string }>
-    enterpriseSessions?(): Promise<{ ok: boolean; sessions?: CrossDeviceSessionItem[]; error?: string }>
+    enterpriseSessions?(options?: { deviceId?: string; limit?: number }): Promise<{ ok: boolean; sessions?: CrossDeviceSessionItem[]; error?: string }>
     enterprisePreferences?(): Promise<{ ok: boolean; preferences?: unknown; error?: string }>
     revokeEnterpriseDevice?(id: string): Promise<{ ok: boolean; account?: EnterpriseAccountOverview; error?: string }>
     changeEnterprisePassword?(payload: { currentPassword: string; newPassword: string }): Promise<{ ok: boolean; error?: string }>

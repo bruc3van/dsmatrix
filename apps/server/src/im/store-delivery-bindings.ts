@@ -403,19 +403,29 @@ export function createImDeliveryBindingsOps(
       return retryInsert === 1 ? { kind: 'claimed', claimToken } : { kind: 'in_progress' }
     }
     if (existing.status === 'completed') {
-      let cachedResult: Record<string, unknown> | undefined
-      if (existing.result_json !== null && existing.result_json.trim() !== '') {
-        let parsed: unknown
-        try {
-          parsed = JSON.parse(existing.result_json)
-        } catch (_badDedupJson) {
-          // Malformed cached dedup result falls back to standard duplicate response.
+      if (Number(existing.expires_at) > now) {
+        let cachedResult: Record<string, unknown> | undefined
+        if (existing.result_json !== null && existing.result_json.trim() !== '') {
+          let parsed: unknown
+          try {
+            parsed = JSON.parse(existing.result_json)
+          } catch (_badDedupJson) {
+            // Malformed cached dedup result falls back to standard duplicate response.
+          }
+          if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            cachedResult = parsed as Record<string, unknown>
+          }
         }
-        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          cachedResult = parsed as Record<string, unknown>
-        }
+        return { kind: 'duplicate', ...(cachedResult !== undefined ? { cachedResult } : {}) }
       }
-      return { kind: 'duplicate', ...(cachedResult !== undefined ? { cachedResult } : {}) }
+      const replaced = await db.run(
+        `UPDATE im_webhook_dedup
+         SET status = 'processing', expires_at = $1, result_json = $2, updated_at = $3
+         WHERE tenant_id = $4 AND provider = $5 AND dedup_key = $6
+           AND status = 'completed' AND expires_at <= $3`,
+        [expiresAt, claimMarker, now, tenantId, provider, normalized],
+      )
+      return replaced === 1 ? { kind: 'claimed', claimToken } : { kind: 'in_progress' }
     }
     if (now - Number(existing.updated_at) >= INBOUND_DEDUP_PROCESSING_TTL_MS || Number(existing.expires_at) <= now) {
       const reclaimed = await db.run(

@@ -43,6 +43,7 @@ export interface RunInputAttachmentRow {
   mime_type: string
   sha256: string
   size_bytes: number
+  sort_order?: number
   created_at: number
 }
 
@@ -174,12 +175,22 @@ export async function attachInputAttachmentsToRun(
   items: readonly StoredInboundAttachment[],
   now = Date.now(),
 ): Promise<void> {
-  for (const item of items) {
+  if (items.length === 0) return
+  const existingMax = await db.get<{ max_order: number | null }>(
+    'SELECT MAX(sort_order) AS max_order FROM run_input_attachments WHERE tenant_id = $1 AND run_id = $2',
+    [tenantId, runId],
+  )
+  const baseOrder = existingMax?.max_order !== null && existingMax?.max_order !== undefined
+    ? Number(existingMax.max_order) + 1
+    : 0
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]
+    if (item === undefined) continue
     await db.run(
       `INSERT INTO run_input_attachments (
-         id, tenant_id, run_id, queue_item_id, file_name, mime_type, sha256, size_bytes, created_at
-       ) VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8)`,
-      [newId('ria'), tenantId, runId, item.fileName, item.mimeType, item.sha256, item.sizeBytes, now],
+         id, tenant_id, run_id, queue_item_id, file_name, mime_type, sha256, size_bytes, sort_order, created_at
+       ) VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8, $9)`,
+      [newId('ria'), tenantId, runId, item.fileName, item.mimeType, item.sha256, item.sizeBytes, baseOrder + i, now],
     )
   }
 }
@@ -191,12 +202,22 @@ export async function attachInputAttachmentsToQueueItem(
   items: readonly StoredInboundAttachment[],
   now = Date.now(),
 ): Promise<void> {
-  for (const item of items) {
+  if (items.length === 0) return
+  const existingMax = await db.get<{ max_order: number | null }>(
+    'SELECT MAX(sort_order) AS max_order FROM run_input_attachments WHERE tenant_id = $1 AND queue_item_id = $2',
+    [tenantId, queueItemId],
+  )
+  const baseOrder = existingMax?.max_order !== null && existingMax?.max_order !== undefined
+    ? Number(existingMax.max_order) + 1
+    : 0
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]
+    if (item === undefined) continue
     await db.run(
       `INSERT INTO run_input_attachments (
-         id, tenant_id, run_id, queue_item_id, file_name, mime_type, sha256, size_bytes, created_at
-       ) VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, $8)`,
-      [newId('ria'), tenantId, queueItemId, item.fileName, item.mimeType, item.sha256, item.sizeBytes, now],
+         id, tenant_id, run_id, queue_item_id, file_name, mime_type, sha256, size_bytes, sort_order, created_at
+       ) VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, $8, $9)`,
+      [newId('ria'), tenantId, queueItemId, item.fileName, item.mimeType, item.sha256, item.sizeBytes, baseOrder + i, now],
     )
   }
 }
@@ -223,15 +244,17 @@ export async function copyRunInputAttachments(
   now = Date.now(),
 ): Promise<number> {
   const rows = await db.all<RunInputAttachmentRow>(
-    'SELECT * FROM run_input_attachments WHERE tenant_id = $1 AND run_id = $2 ORDER BY created_at ASC, id ASC',
+    'SELECT * FROM run_input_attachments WHERE tenant_id = $1 AND run_id = $2 ORDER BY sort_order ASC, created_at ASC, id ASC',
     [tenantId, fromRunId],
   )
-  for (const row of rows) {
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]
+    if (row === undefined) continue
     await db.run(
       `INSERT INTO run_input_attachments (
-         id, tenant_id, run_id, queue_item_id, file_name, mime_type, sha256, size_bytes, created_at
-       ) VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8)`,
-      [newId('ria'), tenantId, toRunId, row.file_name, row.mime_type, row.sha256, Number(row.size_bytes), now],
+         id, tenant_id, run_id, queue_item_id, file_name, mime_type, sha256, size_bytes, sort_order, created_at
+       ) VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8, $9)`,
+      [newId('ria'), tenantId, toRunId, row.file_name, row.mime_type, row.sha256, Number(row.size_bytes), i, now],
     )
   }
   return rows.length
@@ -243,7 +266,7 @@ export async function listRunInputAttachments(
   runId: string,
 ): Promise<RunnerInputAttachment[]> {
   const rows = await db.all<RunInputAttachmentRow>(
-    'SELECT * FROM run_input_attachments WHERE tenant_id = $1 AND run_id = $2 ORDER BY created_at ASC, id ASC',
+    'SELECT * FROM run_input_attachments WHERE tenant_id = $1 AND run_id = $2 ORDER BY sort_order ASC, created_at ASC, id ASC',
     [tenantId, runId],
   )
   return rows.map((row) => ({

@@ -189,7 +189,20 @@ export function createWorkspaceLifecycle(deps: WorkspaceLifecycleDeps) {
         void revisionNotifier.notify('device_revoked')
       }
     }
+    if (!opts.removeVolume) {
+      await webWorkspaceStore.markVolumeRetained({
+        volumeRef: ws.volume_ref,
+        workspaceId: ws.id,
+        userId: ws.user_id,
+        reason: opts.reason,
+        actorId: opts.actorId ?? null,
+        now,
+      })
+    }
     await webProxy.removeWorkspace(ws, opts.removeVolume)
+    if (opts.removeVolume) {
+      await webWorkspaceStore.clearVolumeGcState(ws.volume_ref).catch(() => undefined)
+    }
     await store.audit({
       actorType: opts.actorType,
       ...(opts.actorId !== undefined ? { actorId: opts.actorId } : {}),
@@ -387,7 +400,9 @@ export function createWorkspaceLifecycle(deps: WorkspaceLifecycleDeps) {
         }
         return
       }
-      if (row.status === 'running' && row.pending_workspace_kind === null && !runtimeByWsId.has(row.id)) {
+      const rt = runtimeByWsId.get(row.id)
+      const runtimeInactive = rt === undefined || rt.status === 'sleeping' || rt.status === 'error'
+      if (row.status === 'running' && row.pending_workspace_kind === null && runtimeInactive) {
         const startedAnchor = Number(row.started_at ?? row.updated_at)
         if (now - startedAnchor < graceMs) return
         let confirmed: Awaited<ReturnType<typeof orchestratorClient.status>> | undefined
@@ -470,28 +485,46 @@ export function createWorkspaceLifecycle(deps: WorkspaceLifecycleDeps) {
           return { purgedOffboarded, purgedOrphanVolumes }
         }
         const allRows = await webWorkspaceStore.listAllWorkspacesForReconcile()
+        const gcStates = await webWorkspaceStore.listVolumeGcStates()
+        const retainedVolumeRefs = new Set(gcStates.filter((s) => s.state === 'retained').map((s) => s.volume_ref))
+        const orphanFirstSeenByRef = new Map(
+          gcStates.filter((s) => s.state === 'orphan_observed').map((s) => [s.volume_ref, s.first_seen_at]),
+        )
         const knownVolumeRefs = new Set(allRows.map((r) => r.volume_ref))
         const knownWorkspaceIds = new Set(allRows.map((r) => r.id))
         const activeWorkspaceIds = new Set(liveRuntimes.map((r) => r.workspaceId))
+        const seenVolumeRefs = new Set<string>()
         for (const vol of volumes) {
           if (vol.tenantId !== store.tenantId) continue
-          if (knownVolumeRefs.has(vol.volumeRef)) continue
-          if (
-            vol.workspaceId !== undefined
-            && (knownWorkspaceIds.has(vol.workspaceId) || activeWorkspaceIds.has(vol.workspaceId) || webProxy.hasInFlightOp(vol.workspaceId))
-          ) {
+          seenVolumeRefs.add(vol.volumeRef)
+          if (retainedVolumeRefs.has(vol.volumeRef)) continue
+          const referenced = knownVolumeRefs.has(vol.volumeRef)
+            || (
+              vol.workspaceId !== undefined
+              && (knownWorkspaceIds.has(vol.workspaceId) || activeWorkspaceIds.has(vol.workspaceId) || webProxy.hasInFlightOp(vol.workspaceId))
+            )
+          if (referenced) {
+            if (orphanFirstSeenByRef.has(vol.volumeRef)) {
+              await webWorkspaceStore.clearVolumeGcState(vol.volumeRef).catch(() => undefined)
+            }
             continue
           }
-          if (vol.createdAt === undefined) {
-            console.warn('[retention] skipping orphan volume without createdAt timestamp:', vol.volumeRef)
+          const existingFirstSeen = orphanFirstSeenByRef.get(vol.volumeRef)
+          if (existingFirstSeen === undefined) {
+            await webWorkspaceStore.recordOrphanVolumeObservation({
+              volumeRef: vol.volumeRef,
+              workspaceId: vol.workspaceId ?? null,
+              now,
+            })
             continue
           }
-          if (now - vol.createdAt < orphanVolumeGraceMs) continue
+          if (now - existingFirstSeen < orphanVolumeGraceMs) continue
           try {
             await orchestratorClient.removeVolume(vol.volumeRef, {
               ...(vol.workspaceId !== undefined ? { workspaceId: vol.workspaceId } : {}),
               tenantId: store.tenantId,
             })
+            await webWorkspaceStore.clearVolumeGcState(vol.volumeRef).catch(() => undefined)
             purgedOrphanVolumes += 1
             await store.audit({
               actorType: 'system',
@@ -501,6 +534,11 @@ export function createWorkspaceLifecycle(deps: WorkspaceLifecycleDeps) {
             }).catch(() => undefined)
           } catch (err) {
             console.warn('[retention] failed to purge orphan volume:', vol.volumeRef, err)
+          }
+        }
+        for (const observedRef of orphanFirstSeenByRef.keys()) {
+          if (!seenVolumeRefs.has(observedRef)) {
+            await webWorkspaceStore.clearVolumeGcState(observedRef).catch(() => undefined)
           }
         }
       }

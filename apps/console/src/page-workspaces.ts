@@ -54,6 +54,7 @@ function formatBytesGiB(bytes: number): string {
 }
 
 const VALID_FILTERS = new Set<string>(['running', 'starting', 'sleeping', 'error'])
+const PAGE_SIZE = 100
 
 export async function render(ctx: ConsoleContext): Promise<void> {
   const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined
@@ -66,17 +67,47 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   const activeFilter: 'all' | WebWorkspaceStatus = VALID_FILTERS.has(rawStatus)
     ? rawStatus as WebWorkspaceStatus
     : 'all'
+  const rawPage = Number.parseInt(ctx.query.get('page') ?? '1', 10)
+  let currentPage = Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1
 
-  const query = activeFilter === 'all' ? '' : `?status=${encodeURIComponent(activeFilter)}`
-  const [resp, users] = await Promise.all([
-    api<WebWorkspaceListResponse>('GET', `/admin/api/workspaces${query}`, undefined, reqOpts),
+  const buildQuery = (pageNum: number): string => {
+    const params = new URLSearchParams()
+    if (activeFilter !== 'all') params.set('status', activeFilter)
+    params.set('limit', String(PAGE_SIZE))
+    const offset = (pageNum - 1) * PAGE_SIZE
+    if (offset > 0) params.set('offset', String(offset))
+    return '?' + params.toString()
+  }
+  const buildHash = (filterVal: 'all' | WebWorkspaceStatus, pageNum: number): string => {
+    const params = new URLSearchParams()
+    if (filterVal !== 'all') params.set('status', filterVal)
+    if (pageNum > 1) params.set('page', String(pageNum))
+    const qs = params.toString()
+    return qs !== '' ? `#/workspaces?${qs}` : '#/workspaces'
+  }
+
+  const [initialResp, users] = await Promise.all([
+    api<WebWorkspaceListResponse>('GET', `/admin/api/workspaces${buildQuery(currentPage)}`, undefined, reqOpts),
     canSystem
       ? api<ConsoleUserRecord[]>('GET', '/admin/api/users', undefined, reqOpts).catch(() => [] as ConsoleUserRecord[])
       : Promise.resolve([] as ConsoleUserRecord[]),
   ])
+  let resp = initialResp
   if (ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) return
 
-  const workspaces = Array.isArray(resp.workspaces) ? resp.workspaces : []
+  let workspaces = Array.isArray(resp.workspaces) ? resp.workspaces : []
+  let totalCount = typeof resp.total === 'number' && Number.isFinite(resp.total) ? resp.total : workspaces.length
+  const totalPagesInitial = Math.max(1, Math.ceil(totalCount / PAGE_SIZE))
+  if (currentPage > totalPagesInitial && totalCount > 0) {
+    currentPage = totalPagesInitial
+    ctx.replaceHash(buildHash(activeFilter, currentPage))
+    resp = await api<WebWorkspaceListResponse>('GET', `/admin/api/workspaces${buildQuery(currentPage)}`, undefined, reqOpts)
+    if (ctx.signal?.aborted || (ctx.isCurrent && !ctx.isCurrent())) return
+    workspaces = Array.isArray(resp.workspaces) ? resp.workspaces : []
+    totalCount = typeof resp.total === 'number' && Number.isFinite(resp.total) ? resp.total : workspaces.length
+  }
+  const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE))
+  const hasMore = resp.hasMore === true || currentPage < totalPages
   const basePublicUrl = (resp.publicUrl ?? ctx.me.publicUrl ?? location.origin).replace(/\/+$/u, '')
   const orchestratorConfigured = resp.orchestratorConfigured === true
   const virtualDesktopConfigured = resp.virtualDesktopConfigured === true
@@ -86,8 +117,13 @@ export async function render(ctx: ConsoleContext): Promise<void> {
   const activeHumanUsers = users.filter((u) => u.status === 'active')
 
   const setFilter = (next: 'all' | WebWorkspaceStatus): void => {
-    const hash = next === 'all' ? '#/workspaces' : `#/workspaces?status=${encodeURIComponent(next)}`
-    ctx.replaceHash(hash)
+    ctx.replaceHash(buildHash(next, 1))
+    void ctx.refresh()
+  }
+  const setPage = (nextPage: number): void => {
+    const clamped = Math.max(1, Math.min(totalPages, nextPage))
+    if (clamped === currentPage) return
+    ctx.replaceHash(buildHash(activeFilter, clamped))
     void ctx.refresh()
   }
 
@@ -541,6 +577,14 @@ export async function render(ctx: ConsoleContext): Promise<void> {
 
   const memberPortalUrl = `${basePublicUrl}/app/`
 
+  const pager = totalPages > 1
+    ? h('div', { class: 'toolbar' },
+      h('span', { class: 'muted' }, tf('第 {page} / {total} 页（共 {n} 项）', { page: currentPage, total: totalPages, n: totalCount })),
+      h('span', { class: 'spacer' }),
+      button(t('上一页'), { kind: 'small', disabled: currentPage <= 1, onclick: () => setPage(currentPage - 1) }),
+      button(t('下一页'), { kind: 'small', disabled: !hasMore, onclick: () => setPage(currentPage + 1) }))
+    : null
+
   ctx.render([{ label: t('终端与工作区') }], [
     pageHead({
       title: t('终端与工作区'),
@@ -563,6 +607,6 @@ export async function render(ctx: ConsoleContext): Promise<void> {
       ? callout('info', t('当前默认本地存储卷不强制限制磁盘上限，列表中的磁盘配额仅作容量规划参考；如需硬配额限制，请改用 Kubernetes 持久卷或配置支持容量配额的存储驱动'))
       : null,
     readOnlyNote,
-    panel({ title: t('工作区列表'), body: [h('div', { class: 'toolbar' }, filterBar), wsTable], flush: true }),
+    panel({ title: t('工作区列表'), body: [h('div', { class: 'toolbar' }, filterBar), wsTable, pager].filter(Boolean), flush: true }),
   ].filter(Boolean))
 }

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { registerReviewRc14WebPlatformTests } from './review-rc14-regressions.mjs'
 import { createHash, randomBytes } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -725,4 +726,6 @@ export function registerRegressionsTests() {
       rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
   })
+
+  registerReviewRc14WebPlatformTests()
 }

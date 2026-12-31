@@ -6,7 +6,13 @@ import { type SelectMenuOption } from './SelectMenu.tsx'
 import { renderExecutionApprovalsSection } from './execution-tab-approvals-view.tsx'
 import { renderExecutionTabMainView } from './execution-tab-main-view.tsx'
 import { APPROVALS_PAGE_SIZE, RUNS_PAGE_SIZE, toServerRunStatus, useExecutionLoadMore } from './execution-tab-pagination.ts'
-import { reconcileFirstPage, useRunDetailInspector } from './use-run-detail-inspector.ts'
+import {
+  applyFirstPageRefresh,
+  createEmptyPaginatedList,
+  resolveRunsRefreshOutcome,
+  useRunDetailInspector,
+  type PaginatedListState,
+} from './use-run-detail-inspector.ts'
 import type {
   ApprovalItem,
   ComputerNodeItem,
@@ -85,34 +91,33 @@ export function ExecutionApprovalsTab({
   }, [onSelectSubTab])
 
   const [nodes, setNodes] = useState<ComputerNodeItem[]>([])
-  const [schedules, setSchedules] = useState<PersonalScheduleItem[]>([])
-  const [schedulesHasMore, setSchedulesHasMore] = useState<boolean>(false)
-  const [schedulesNextCursor, setSchedulesNextCursor] = useState<string | null>(null)
+  const [schedulesState, setSchedulesState] = useState<PaginatedListState<PersonalScheduleItem>>(createEmptyPaginatedList)
+  const { items: schedules, hasMore: schedulesHasMore, nextCursor: schedulesNextCursor } = schedulesState
   const [schedulesTotalCount, setSchedulesTotalCount] = useState<number>(0)
   const [scheduleSourceDevices, setScheduleSourceDevices] = useState<PersonalScheduleSourceDeviceSummary[]>([])
   const [scheduleDeviceFilter, setScheduleDeviceFilter] = useState<string>('')
   const [loadingMoreSchedules, setLoadingMoreSchedules] = useState<boolean>(false)
   const [ownedServiceJobs, setOwnedServiceJobs] = useState<OwnedServiceJobItem[]>([])
 
-  const [approvals, setApprovals] = useState<ApprovalItem[]>([])
-  const [approvalsHasMore, setApprovalsHasMore] = useState<boolean>(false)
-  const [approvalsNextCursor, setApprovalsNextCursor] = useState<string | null>(null)
+  const [approvalsState, setApprovalsState] = useState<PaginatedListState<ApprovalItem>>(createEmptyPaginatedList)
+  const { items: approvals, hasMore: approvalsHasMore, nextCursor: approvalsNextCursor } = approvalsState
   const [loadingMoreApprovals, setLoadingMoreApprovals] = useState<boolean>(false)
 
-  const [runs, setRuns] = useState<MemberRunItem[]>([])
-  const [runsHasMore, setRunsHasMore] = useState<boolean>(false)
-  const [runsNextCursor, setRunsNextCursor] = useState<string | null>(null)
+  const [runsState, setRunsState] = useState<PaginatedListState<MemberRunItem>>(createEmptyPaginatedList)
+  const { items: runs, hasMore: runsHasMore, nextCursor: runsNextCursor } = runsState
   const [loadingMoreRuns, setLoadingMoreRuns] = useState<boolean>(false)
 
-  const [ownedServiceRuns, setOwnedServiceRuns] = useState<MemberRunItem[]>([])
-  const [ownedRunsHasMore, setOwnedRunsHasMore] = useState<boolean>(false)
-  const [ownedRunsNextCursor, setOwnedRunsNextCursor] = useState<string | null>(null)
+  const [ownedRunsState, setOwnedRunsState] = useState<PaginatedListState<MemberRunItem>>(createEmptyPaginatedList)
+  const { items: ownedServiceRuns, hasMore: ownedRunsHasMore, nextCursor: ownedRunsNextCursor } = ownedRunsState
   const [loadingMoreOwnedRuns, setLoadingMoreOwnedRuns] = useState<boolean>(false)
 
   const [hasAnyOwnedService, setHasAnyOwnedService] = useState<boolean>(false)
   const [schedulesError, setSchedulesError] = useState<string | null>(null)
   const [approvalsError, setApprovalsError] = useState<string | null>(null)
   const [runsError, setRunsError] = useState<string | null>(null)
+  const [ownedRunsError, setOwnedRunsError] = useState<string | null>(null)
+  const [deviceSessionsById, setDeviceSessionsById] = useState<Record<string, CrossDeviceSessionItem[]>>({})
+  const [deviceSessionsRefreshSeq, setDeviceSessionsRefreshSeq] = useState<number>(0)
   const [cardErrors, setCardErrors] = useState<Record<string, string>>({})
 
   const [loading, setLoading] = useState<boolean>(true)
@@ -135,6 +140,7 @@ export function ExecutionApprovalsTab({
 
   const mountedRef = useRef<boolean>(true)
   const requestEpochRef = useRef<number>(0)
+  const filterEpochRef = useRef<number>(0)
   const inFlightRefreshRef = useRef<{
     filter: RunSemanticFilter
     serviceFilter: RunSemanticFilter
@@ -164,22 +170,10 @@ export function ExecutionApprovalsTab({
   onPendingApprovalsChangeRef.current = onPendingApprovalsChange
   const onExecutionPresenceChangeRef = useRef(onExecutionPresenceChange)
   onExecutionPresenceChangeRef.current = onExecutionPresenceChange
-  const schedulesCountRef = useRef<number>(schedules.length)
-  schedulesCountRef.current = schedules.length
-  const loadingMoreSchedulesRef = useRef<boolean>(loadingMoreSchedules)
-  loadingMoreSchedulesRef.current = loadingMoreSchedules
-  const runsCountRef = useRef<number>(runs.length)
-  runsCountRef.current = runs.length
-  const loadingMoreRunsRef = useRef<boolean>(loadingMoreRuns)
-  loadingMoreRunsRef.current = loadingMoreRuns
-  const ownedRunsCountRef = useRef<number>(ownedServiceRuns.length)
-  ownedRunsCountRef.current = ownedServiceRuns.length
-  const loadingMoreOwnedRunsRef = useRef<boolean>(loadingMoreOwnedRuns)
-  loadingMoreOwnedRunsRef.current = loadingMoreOwnedRuns
-  const approvalsCountRef = useRef<number>(approvals.length)
-  approvalsCountRef.current = approvals.length
-  const loadingMoreApprovalsRef = useRef<boolean>(loadingMoreApprovals)
-  loadingMoreApprovalsRef.current = loadingMoreApprovals
+  const loadingMoreSchedulesRef = useRef(false)
+  const loadingMoreRunsRef = useRef(false)
+  const loadingMoreOwnedRunsRef = useRef(false)
+  const loadingMoreApprovalsRef = useRef(false)
   const unfilteredPresenceRef = useRef({ runs: 0, ownedRuns: 0, schedules: 0, ownedJobs: 0 })
 
   const inspector = useRunDetailInspector({
@@ -276,6 +270,10 @@ export function ExecutionApprovalsTab({
     }
     const epoch = (requestEpochRef.current ?? 0) + 1
     requestEpochRef.current = epoch
+    if (opts?.background !== true) {
+      filterEpochRef.current = (filterEpochRef.current ?? 0) + 1
+      setDeviceSessionsRefreshSeq((n) => n + 1)
+    }
     pendingManualRefreshRef.current = false
     const workToken = {}
     const serverRunStatus = toServerRunStatus(runFilter)
@@ -346,16 +344,16 @@ export function ExecutionApprovalsTab({
           const nextSchedules = Array.isArray(schedRes?.schedules) ? schedRes.schedules : []
           nextSchedulesCount = nextSchedules.length
           const nextSourceDevices = Array.isArray(schedRes?.sourceDevices) ? schedRes.sourceDevices : []
-          const preserveSchedules = opts?.background === true
-            && ((schedulesCountRef.current ?? 0) > 200 || loadingMoreSchedulesRef.current === true)
-            && scheduleDeviceFilterRef.current === scheduleDeviceFilter
-          if (preserveSchedules) {
-            setSchedules((prev) => reconcileFirstPage(prev, nextSchedules, 200))
-          } else {
-            setSchedules(nextSchedules)
-            setSchedulesHasMore(schedRes?.hasMore === true)
-            setSchedulesNextCursor(typeof schedRes?.nextCursor === 'string' && schedRes.nextCursor !== '' ? schedRes.nextCursor : null)
-          }
+          const nextSchedCursor = typeof schedRes?.nextCursor === 'string' && schedRes.nextCursor !== '' ? schedRes.nextCursor : null
+          const isBackgroundSchedules = opts?.background === true && scheduleDeviceFilterRef.current === scheduleDeviceFilter
+          setSchedulesState((prev) => applyFirstPageRefresh(
+            prev,
+            nextSchedules,
+            schedRes?.hasMore === true,
+            nextSchedCursor,
+            200,
+            { background: isBackgroundSchedules, loadingMore: loadingMoreSchedulesRef.current === true },
+          ))
           setSchedulesTotalCount(typeof schedRes?.totalCount === 'number' ? schedRes.totalCount : nextSchedules.length)
           setScheduleSourceDevices(nextSourceDevices)
           if (scheduleDeviceFilter !== '' && schedOk && nextSourceDevices.length > 0 && !nextSourceDevices.some((dev) => dev.deviceId === scheduleDeviceFilter)) {
@@ -374,65 +372,38 @@ export function ExecutionApprovalsTab({
           setApprovalsError(null)
           const nextApprovals = Array.isArray(appRes?.approvals) ? appRes.approvals : []
           nextPendingApprovalsCount = nextApprovals.length
-          const preserveApprovals = opts?.background === true
-            && ((approvalsCountRef.current ?? 0) > APPROVALS_PAGE_SIZE || loadingMoreApprovalsRef.current === true)
-          if (preserveApprovals) {
-            setApprovals((prev) => reconcileFirstPage(prev, nextApprovals, APPROVALS_PAGE_SIZE, compareApprovalExpiry))
-          } else {
-            setApprovals(nextApprovals)
-            setApprovalsHasMore(appRes?.hasMore === true)
-            setApprovalsNextCursor(typeof appRes?.nextCursor === 'string' && appRes.nextCursor !== '' ? appRes.nextCursor : null)
-          }
+          const nextAppCursor = typeof appRes?.nextCursor === 'string' && appRes.nextCursor !== '' ? appRes.nextCursor : null
+          setApprovalsState((prev) => applyFirstPageRefresh(
+            prev,
+            nextApprovals,
+            appRes?.hasMore === true,
+            nextAppCursor,
+            APPROVALS_PAGE_SIZE,
+            { background: opts?.background === true, loadingMore: loadingMoreApprovalsRef.current === true, sortCompare: compareApprovalExpiry },
+          ))
           onPendingApprovalsChangeRef.current?.(nextApprovals.length)
         }
 
-        let runsOk = false
-        let nextRunsCount = 0
-        let nextOwnedServiceRunsCount = 0
-        const effectiveSvcRes = separateServiceFetch ? svcRunsRes : runsRes
-        if (runsRes !== undefined && !runsRes.ok) {
-          setRunsError(formatWorkbenchError(runsRes.error, t, 'wb.exec.loadFail'))
+        const runsOutcome = resolveRunsRefreshOutcome({ runsRes, svcRunsRes, separateServiceFetch, t })
+        const { runsOk, ownedRunsOk, nextRuns, nextOwnedServiceRuns } = runsOutcome
+        const nextRunsCount = nextRuns.length
+        const nextOwnedServiceRunsCount = nextOwnedServiceRuns.length
+        const changedRunsForDetail: MemberRunItem[] = []
+
+        if (runsOutcome.runsError !== null) {
+          setRunsError(runsOutcome.runsError)
         } else {
-          runsOk = runsRes !== undefined
           setRunsError(null)
-          const rawNextRuns = Array.isArray(runsRes?.runs) ? runsRes.runs : []
-          const rawOwnedForDedupe = Array.isArray(runsRes?.ownedServiceRuns) ? runsRes.ownedServiceRuns : []
-          const nextOwnedServiceRuns = Array.isArray(effectiveSvcRes?.ownedServiceRuns) ? effectiveSvcRes.ownedServiceRuns : []
-          nextOwnedServiceRunsCount = nextOwnedServiceRuns.length
-          const ownedSvcRunIds = new Set([...rawOwnedForDedupe, ...nextOwnedServiceRuns].map((r) => r.id))
-          const nextRuns = rawNextRuns.filter((r) => !ownedSvcRunIds.has(r.id))
-          nextRunsCount = nextRuns.length
+          changedRunsForDetail.push(...nextRuns)
+          setRunsState((prev) => applyFirstPageRefresh(
+            prev,
+            nextRuns,
+            runsOutcome.nextRunsHasMore,
+            runsOutcome.nextRunsCursor,
+            RUNS_PAGE_SIZE,
+            { background: opts?.background === true, loadingMore: loadingMoreRunsRef.current === true },
+          ))
 
-          const preserveRuns = opts?.background === true
-            && ((runsCountRef.current ?? 0) > RUNS_PAGE_SIZE || loadingMoreRunsRef.current === true)
-          if (preserveRuns) {
-            setRuns((prev) => reconcileFirstPage(prev, nextRuns, RUNS_PAGE_SIZE))
-          } else {
-            setRuns(nextRuns)
-            setRunsHasMore(runsRes?.hasMore === true)
-            setRunsNextCursor(typeof runsRes?.nextCursor === 'string' && runsRes.nextCursor !== '' ? runsRes.nextCursor : null)
-          }
-
-          const preserveOwned = opts?.background === true
-            && ((ownedRunsCountRef.current ?? 0) > RUNS_PAGE_SIZE || loadingMoreOwnedRunsRef.current === true)
-          if (preserveOwned) {
-            setOwnedServiceRuns((prev) => reconcileFirstPage(prev, nextOwnedServiceRuns, RUNS_PAGE_SIZE))
-          } else {
-            setOwnedServiceRuns(nextOwnedServiceRuns)
-            setOwnedRunsHasMore(effectiveSvcRes?.ownedServiceHasMore === true)
-            setOwnedRunsNextCursor(typeof effectiveSvcRes?.ownedServiceNextCursor === 'string' && effectiveSvcRes.ownedServiceNextCursor !== '' ? effectiveSvcRes.ownedServiceNextCursor : null)
-          }
-
-          if (nextOwnedServiceRuns.length > 0) setHasAnyOwnedService(true)
-
-          const expandedMap = expandedRunIdsRef.current ?? {}
-          const detailsMap = runDetailsRef.current ?? {}
-          for (const run of [...nextRuns, ...nextOwnedServiceRuns]) {
-            const cachedDetail = detailsMap[run.id]
-            if (expandedMap[run.id] === true && cachedDetail !== undefined && !cachedDetail.loading && cachedDetail.status !== undefined && cachedDetail.status !== run.status) {
-              void loadRunDetailRef.current?.(run.id, { background: true })
-            }
-          }
           for (const run of nextRuns) {
             const nextId = run.handedOffToRunId ?? run.handed_off_to_run_id ?? null
             if (
@@ -452,15 +423,43 @@ export function ExecutionApprovalsTab({
           }
         }
 
-        if (runFilter === 'all' && serviceRunFilter === 'all' && schedOk && runsOk && nextOwnedJobsCount === 0 && nextOwnedServiceRunsCount === 0) {
+        if (runsOutcome.ownedRunsError !== null) {
+          setOwnedRunsError(runsOutcome.ownedRunsError)
+        } else {
+          setOwnedRunsError(null)
+          changedRunsForDetail.push(...nextOwnedServiceRuns)
+          setOwnedRunsState((prev) => applyFirstPageRefresh(
+            prev,
+            nextOwnedServiceRuns,
+            runsOutcome.nextOwnedHasMore,
+            runsOutcome.nextOwnedCursor,
+            RUNS_PAGE_SIZE,
+            { background: opts?.background === true, loadingMore: loadingMoreOwnedRunsRef.current === true },
+          ))
+
+          if (nextOwnedServiceRuns.length > 0) setHasAnyOwnedService(true)
+        }
+
+        if (changedRunsForDetail.length > 0) {
+          const expandedMap = expandedRunIdsRef.current ?? {}
+          const detailsMap = runDetailsRef.current ?? {}
+          for (const run of changedRunsForDetail) {
+            const cachedDetail = detailsMap[run.id]
+            if (expandedMap[run.id] === true && cachedDetail !== undefined && !cachedDetail.loading && cachedDetail.status !== undefined && cachedDetail.status !== run.status) {
+              void loadRunDetailRef.current?.(run.id, { background: true })
+            }
+          }
+        }
+
+        if (runFilter === 'all' && serviceRunFilter === 'all' && schedOk && runsOk && ownedRunsOk && nextOwnedJobsCount === 0 && nextOwnedServiceRunsCount === 0) {
           setHasAnyOwnedService(false)
         }
         const prevUnfiltered = unfilteredPresenceRef.current ?? { runs: 0, ownedRuns: 0, schedules: 0, ownedJobs: 0 }
         const nextUnfiltered = {
-          runs: runFilter === 'all' ? nextRunsCount : prevUnfiltered.runs,
-          ownedRuns: serviceRunFilter === 'all' ? nextOwnedServiceRunsCount : prevUnfiltered.ownedRuns,
-          schedules: scheduleDeviceFilter === '' ? nextSchedulesCount : prevUnfiltered.schedules,
-          ownedJobs: nextOwnedJobsCount,
+          runs: runFilter === 'all' && runsOk ? nextRunsCount : prevUnfiltered.runs,
+          ownedRuns: serviceRunFilter === 'all' && ownedRunsOk ? nextOwnedServiceRunsCount : prevUnfiltered.ownedRuns,
+          schedules: scheduleDeviceFilter === '' && schedOk ? nextSchedulesCount : prevUnfiltered.schedules,
+          ownedJobs: schedOk ? nextOwnedJobsCount : prevUnfiltered.ownedJobs,
         }
         unfilteredPresenceRef.current = nextUnfiltered
         onExecutionPresenceChangeRef.current?.({
@@ -501,12 +500,12 @@ export function ExecutionApprovalsTab({
     handleLoadMoreRuns,
     handleLoadMoreSchedules,
   } = useExecutionLoadMore({
-    bridge, mountedRef, requestEpochRef, t,
+    bridge, mountedRef, filterEpochRef, t,
     runFilter, runFilterRef, serviceRunFilter, serviceRunFilterRef, scheduleDeviceFilter, scheduleDeviceFilterRef,
-    runsHasMore, runsNextCursor, loadingMoreRuns, setLoadingMoreRuns, setRuns, setRunsHasMore, setRunsNextCursor, setRunsError,
-    ownedRunsHasMore, ownedRunsNextCursor, loadingMoreOwnedRuns, setLoadingMoreOwnedRuns, setOwnedServiceRuns, setOwnedRunsHasMore, setOwnedRunsNextCursor,
-    approvalsHasMore, approvalsNextCursor, loadingMoreApprovals, setLoadingMoreApprovals, setApprovals, setApprovalsHasMore, setApprovalsNextCursor, setApprovalsError,
-    schedulesHasMore, schedulesNextCursor, loadingMoreSchedules, setLoadingMoreSchedules, setSchedules, setSchedulesHasMore, setSchedulesNextCursor, setSchedulesTotalCount, setScheduleSourceDevices, setSchedulesError,
+    runsHasMore, runsNextCursor, loadingMoreRunsRef, setLoadingMoreRuns, setRunsState, setRunsError,
+    ownedRunsHasMore, ownedRunsNextCursor, loadingMoreOwnedRunsRef, setLoadingMoreOwnedRuns, setOwnedRunsState, setOwnedRunsError,
+    approvalsHasMore, approvalsNextCursor, loadingMoreApprovalsRef, setLoadingMoreApprovals, setApprovalsState, setApprovalsError,
+    schedulesHasMore, schedulesNextCursor, loadingMoreSchedulesRef, setLoadingMoreSchedules, setSchedulesState, setSchedulesTotalCount, setScheduleSourceDevices, setSchedulesError,
   })
 
   useEffect(() => {
@@ -589,10 +588,30 @@ export function ExecutionApprovalsTab({
   const dispatchableNodes = useMemo(() => nodes.filter(isDispatchableNode), [nodes])
   const selectedNodeObj = nodeById.get(selectedNodeId)
   const selectedIsOnDemand = selectedNodeId === ON_DEMAND_CLOUD_NODE_ID || selectedNodeObj?.workspaceProvisioning === 'on_demand'
-  const sessionsForSelectedNode = useMemo(
-    () => (selectedIsOnDemand ? [] : sessionsCatalog.filter((item) => selectedNodeId !== '' && item.deviceId === selectedNodeId)),
-    [selectedIsOnDemand, selectedNodeId, sessionsCatalog],
-  )
+  const accountCacheKey = `${status.enterprise?.organization ?? ''}|${status.enterprise?.user ?? ''}|${String(syncEpoch)}`
+  useEffect(() => {
+    setDeviceSessionsById({})
+  }, [accountCacheKey])
+  useEffect(() => {
+    if (dispatchModalOpen) setDeviceSessionsRefreshSeq((n) => n + 1)
+  }, [dispatchModalOpen])
+  useEffect(() => {
+    if (selectedIsOnDemand || selectedNodeId === '' || typeof bridge.connection.enterpriseSessions !== 'function') return
+    let cancelled = false
+    const targetId = selectedNodeId
+    void bridge.connection.enterpriseSessions({ deviceId: targetId, limit: 50 }).then((res) => {
+      if (cancelled || !mountedRef.current || !res.ok || !Array.isArray(res.sessions)) return
+      const scoped = res.sessions.filter((item) => item.deviceId === targetId)
+      setDeviceSessionsById((prev) => ({ ...prev, [targetId]: scoped }))
+    }).catch(() => undefined)
+    return () => { cancelled = true }
+  }, [accountCacheKey, bridge.connection, deviceSessionsRefreshSeq, selectedIsOnDemand, selectedNodeId])
+  const sessionsForSelectedNode = useMemo(() => {
+    if (selectedIsOnDemand || selectedNodeId === '') return []
+    const scoped = deviceSessionsById[selectedNodeId]
+    if (scoped !== undefined) return scoped
+    return sessionsCatalog.filter((item) => item.deviceId === selectedNodeId)
+  }, [deviceSessionsById, selectedIsOnDemand, selectedNodeId, sessionsCatalog])
   const effectiveSessionId = sessionsForSelectedNode.some((item) => (item.dshSessionId ?? item.sessionId ?? '') === selectedSessionId)
     ? selectedSessionId
     : ''
@@ -887,7 +906,7 @@ export function ExecutionApprovalsTab({
     handleToggleTurnDetail: inspector.handleToggleTurnDetail,
     hasAnyOwnedService, isDesktop, loading, loadingMoreOwnedRuns, loadingMoreRuns, loadingMoreSchedules,
     localActiveRunsCount, nodeById, nodeOptions, notice, nowMs, onOpenDeviceSettings,
-    ownedRunsHasMore, ownedRunsNextCursor, ownedServiceJobs, ownedServiceRuns, pendingConfirm,
+    ownedRunsError, ownedRunsHasMore, ownedRunsNextCursor, ownedServiceJobs, ownedServiceRuns, pendingConfirm,
     promptText, refreshAll, renderErrorBar, renderRunDetailBox,
     runFilter, runs, runsError, runsHasMore, runsNextCursor, runSourceFilter,
     scheduleDeviceFilter, schedules, schedulesError, schedulesHasMore, schedulesNextCursor,

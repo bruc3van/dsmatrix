@@ -370,8 +370,15 @@ async function pluginList(response: Response, chinese?: () => boolean): Promise<
     return normalizePreferencesResponse(tx, body)
   }
 
-  export async function listSessionCatalog(tx: SessionTransport): Promise<{ sessions: SessionCatalogEntry[] }> {
-    const response = await tx.call('GET', API.sessionsIndex)
+  export async function listSessionCatalog(
+    tx: SessionTransport,
+    options?: { deviceId?: string; limit?: number },
+  ): Promise<{ sessions: SessionCatalogEntry[] }> {
+    const params = new URLSearchParams()
+    if (options?.deviceId !== undefined && options.deviceId.trim() !== '') params.set('deviceId', options.deviceId.trim())
+    if (typeof options?.limit === 'number' && Number.isFinite(options.limit)) params.set('limit', String(Math.floor(options.limit)))
+    const qs = params.toString()
+    const response = await tx.call('GET', qs !== '' ? `${API.sessionsIndex}?${qs}` : API.sessionsIndex)
     const body = await readJsonCapped<{ sessions?: unknown }>(response, 1024 * 1024, 'session catalog').catch(() => undefined)
     if (!Array.isArray(body?.sessions)) {
       throw new SessionError('invalid-response', malformedServerMessage(tx.options.chinese, 'the session catalog is malformed'))

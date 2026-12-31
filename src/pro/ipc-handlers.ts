@@ -748,11 +748,11 @@ export function registerProIpcHandlers(deps: ProIpcHandlerDeps): void {
       return { ok: false, error: error instanceof Error ? error.message : String(error) }
     }
   })
-  ipcMain.handle(PRO_IPC.enterpriseSessions, async (event) => {
+  ipcMain.handle(PRO_IPC.enterpriseSessions, async (event, rawOpts?: unknown) => {
     deps.assertProductSender(event)
     try {
-      const res = await deps.enterprise.listSessionCatalog()
-      return { ok: true, sessions: res.sessions }
+      const o = rawOpts !== null && typeof rawOpts === 'object' && !Array.isArray(rawOpts) ? rawOpts as Record<string, unknown> : undefined
+      return { ok: true, sessions: (await deps.enterprise.listSessionCatalog(o ? { ...(typeof o['deviceId'] === 'string' ? { deviceId: o['deviceId'] } : {}), ...(typeof o['limit'] === 'number' ? { limit: o['limit'] } : {}) } : undefined)).sessions }
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) }
     }

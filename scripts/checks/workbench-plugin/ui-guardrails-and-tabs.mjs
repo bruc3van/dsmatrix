@@ -173,7 +173,7 @@ export async function runUiGuardrailsAndTabsPhase(ctx) {
         const statusRes = await remote.workbench.getStatus()
         assert.equal(statusRes.ok, true)
         assert.equal(statusRes.value.runtimeEnvironment, 'web_managed')
-        const sessionsRes = await remote.workbench.listSessions()
+        const sessionsRes = await remote.workbench.listSessions(undefined)
         assert.equal(sessionsRes.ok, true)
         assert.equal(sessionsRes.value.sessions[0]?.title, 'Typert 联调会话')
         const prefsRes = await remote.workbench.getPreferences()

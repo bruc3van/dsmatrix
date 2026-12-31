@@ -165,8 +165,8 @@ export class ServerSession {
     return session_api_account_updatePreferences(this.tx, patch)
   }
 
-  async listSessionCatalog(): Promise<{ sessions: SessionCatalogEntry[] }> {
-    return session_api_account_listSessionCatalog(this.tx)
+  async listSessionCatalog(options?: { deviceId?: string; limit?: number }): Promise<{ sessions: SessionCatalogEntry[] }> {
+    return session_api_account_listSessionCatalog(this.tx, options)
   }
 
   async syncSessionCatalog(entries: SessionCatalogEntryInput[]): Promise<{ ok: true; synced: number }> {

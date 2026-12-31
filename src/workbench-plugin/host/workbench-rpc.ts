@@ -339,8 +339,19 @@ export function createWorkbenchRemoteService(
       if (res.status >= 200 && res.status < 300) return { ok: true, preferences: res.data }
       return { ok: false, error: String((res.data as { error?: unknown })?.error ?? 'failed') }
     },
-    async listSessions(signal?: AbortSignal): Promise<unknown> {
-      const res = await callLocalControlBridge('GET', '/sessions/index', undefined, signal)
+    async listSessions(options?: unknown, signal?: AbortSignal): Promise<unknown> {
+      const optRec = options !== null && typeof options === 'object' && !Array.isArray(options)
+        ? options as Record<string, unknown>
+        : undefined
+      const params = new URLSearchParams()
+      if (typeof optRec?.['deviceId'] === 'string' && optRec['deviceId'].trim() !== '') {
+        params.set('deviceId', optRec['deviceId'].trim())
+      }
+      if (typeof optRec?.['limit'] === 'number' && Number.isFinite(optRec['limit'])) {
+        params.set('limit', String(Math.floor(optRec['limit'])))
+      }
+      const qs = params.toString()
+      const res = await callLocalControlBridge('GET', qs !== '' ? `/sessions/index?${qs}` : '/sessions/index', undefined, signal)
       if (res.status >= 200 && res.status < 300 && res.data !== null && typeof res.data === 'object') {
         const rec = res.data as Record<string, unknown>
         return { ok: true, sessions: rec['sessions'] ?? [] }

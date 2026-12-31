@@ -866,7 +866,7 @@ export function createAppAuthGuards(deps: AppAuthGuardsDeps) {
     }
   }
 
-  async function authenticateRunnerRequest(ctx: Context, bodyText = '') {
+  async function authenticateRunnerRequest(ctx: Context, bodyText = '', options?: { allowDisabled?: boolean }) {
     const runnerId = ctx.req.headers[RUNNER_ID_HEADER]
     const proof = ctx.req.headers[RUNNER_PROOF_HEADER]
     const pathWithQuery = ctx.url.pathname + ctx.url.search
@@ -876,6 +876,8 @@ export function createAppAuthGuards(deps: AppAuthGuardsDeps) {
       ctx.method,
       pathWithQuery,
       bodyText,
+      Date.now(),
+      options,
     )
   }
 

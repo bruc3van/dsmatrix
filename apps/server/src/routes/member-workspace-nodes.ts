@@ -580,6 +580,8 @@ export function registerMemberWorkspaceNodesRoutes(router: Router, app: AppConte
           security_profile: string
           permission_mode: string
           timeout_seconds: number
+          archive_kb_space_id: string | null
+          archive_kb_prefix: string | null
         } | undefined
         if (currentRunId !== null) {
           parentRun = await tx.get(
@@ -587,7 +589,7 @@ export function registerMemberWorkspaceNodesRoutes(router: Router, app: AppConte
                     im_account_id, im_thread_id, im_session_id, im_session_version, im_reply_handle_json,
                     required_labels_json, allowed_models_json, default_model, allowed_mcp_ids_json,
                     allowed_skill_ids_json, allowed_kb_space_ids_json, kb_preload_files,
-                    security_profile, permission_mode, timeout_seconds
+                    security_profile, permission_mode, timeout_seconds, archive_kb_space_id, archive_kb_prefix
              FROM task_runs WHERE tenant_id = $1 AND id = $2`,
             [store.tenantId, currentRunId],
           )
@@ -656,9 +658,10 @@ export function registerMemberWorkspaceNodesRoutes(router: Router, app: AppConte
              parent_run_id, handed_off_to_run_id, im_provider, im_chat_id, im_account_id, im_thread_id, im_session_id, im_session_version, im_reply_handle_json,
              required_labels_json, allowed_models_json, default_model, allowed_mcp_ids_json,
              allowed_skill_ids_json, allowed_kb_space_ids_json, kb_preload_files,
-             security_profile, permission_mode, timeout_seconds, gateway_key_sealed, gateway_key_hash, dsh_session_id,
-             prompt, status, attempt, max_attempts, queued_at
-           ) VALUES ($1, $2, $3, 'escalation_resume', $4, $5, NULL, $6, $7, $8, NULL, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, NULL, NULL, $26, $27, 'queued', 0, 1, $28)`,
+             security_profile, permission_mode, timeout_seconds, archive_kb_space_id, archive_kb_prefix,
+             gateway_key_sealed, gateway_key_hash, dsh_session_id,
+             prompt, status, attempt, max_attempts, queued_at, queue_entered_at
+           ) VALUES ($1, $2, $3, 'escalation_resume', $4, $5, NULL, $6, $7, $8, NULL, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, NULL, NULL, $28, $29, 'queued', 0, 1, $30, $30)`,
           [
             resumeRunId,
             store.tenantId,
@@ -685,6 +688,8 @@ export function registerMemberWorkspaceNodesRoutes(router: Router, app: AppConte
             parentRun?.security_profile ?? 'strict',
             parentRun?.permission_mode ?? 'workspace-write',
             parentRun?.timeout_seconds ?? 1800,
+            parentRun?.archive_kb_space_id ?? null,
+            parentRun?.archive_kb_prefix ?? null,
             sessionId,
             resumePrompt,
             now,

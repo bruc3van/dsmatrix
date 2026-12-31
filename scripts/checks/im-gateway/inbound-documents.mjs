@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { registerReviewRc14ImTests } from './review-rc14-regressions.mjs'
 import { createCipheriv, createHash, generateKeyPairSync, randomBytes } from 'node:crypto'
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, existsSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -641,4 +642,6 @@ export function registerInboundDocumentsTests(sharedServerSecret) {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
   })
+
+  registerReviewRc14ImTests()
 }

@@ -636,8 +636,12 @@ export class UserSessionClient {
     return this.requestJson<UserPreferencesResponse>('PUT', API.preferences, patch)
   }
 
-  listSessions(): Promise<{ sessions: SessionCatalogEntry[] }> {
-    return this.requestJson<{ sessions: SessionCatalogEntry[] }>('GET', API.sessionsIndex)
+  listSessions(options?: { deviceId?: string; limit?: number }): Promise<{ sessions: SessionCatalogEntry[] }> {
+    const params = new URLSearchParams()
+    if (options?.deviceId !== undefined && options.deviceId.trim() !== '') params.set('deviceId', options.deviceId.trim())
+    if (typeof options?.limit === 'number' && Number.isFinite(options.limit)) params.set('limit', String(Math.floor(options.limit)))
+    const qs = params.toString()
+    return this.requestJson<{ sessions: SessionCatalogEntry[] }>('GET', qs !== '' ? `${API.sessionsIndex}?${qs}` : API.sessionsIndex)
   }
 
   syncSessions(payload: SessionCatalogSyncRequest): Promise<{ ok: true; synced: number }> {

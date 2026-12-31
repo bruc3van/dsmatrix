@@ -1,20 +1,30 @@
-import { createHash, randomBytes } from 'node:crypto'
-import { createReadStream, createWriteStream } from 'node:fs'
+import { randomBytes } from 'node:crypto'
 import { lstat, mkdir, readdir, rename, rm, stat } from 'node:fs/promises'
 import type { IncomingMessage } from 'node:http'
 import { join, resolve, sep } from 'node:path'
-import type { Readable } from 'node:stream'
+import type { Db } from '../db.ts'
 import { HttpError } from '../http.ts'
 import type { User } from '../store.ts'
 import type { KnowledgeBlobOps } from './blob-storage.ts'
+import {
+  concatPartsToTempFile,
+  expectedPartSize,
+  parseCompletedUploadResult,
+  parsePartsJson,
+  parseStoredTags,
+  streamReadableToFileCapped,
+} from './chunked-upload-helpers.ts'
 import type { KnowledgeCoreHelpers } from './core-helpers.ts'
 import type { KnowledgeDocumentOps } from './documents.ts'
-import { assertNoNul, isStorageWriteError, normalizeRelPath, normalizeTags } from './path-mime.ts'
+import { assertNoNul, isStorageWriteError, lockQuota, lockSpace, normalizeRelPath, normalizeTags } from './path-mime.ts'
 import type { KnowledgePermissionOps } from './permissions.ts'
 import type { KnowledgeSubmissionOps } from './submissions.ts'
 import {
+  effectiveSubmissionUserPendingBytesMax,
   MIN_VOLUME_FREE_BYTES,
   SHA256_RE,
+  SUBMISSION_TENANT_PENDING_MAX,
+  SUBMISSION_USER_PENDING_MAX,
   TMP_ORPHAN_AGE_MS,
   type KbDocumentRow,
   type KbSubmissionRow,
@@ -57,6 +67,7 @@ export interface ChunkedUploadSessionRow {
   expected_sha256: string | null
   parts_json: string
   status: 'uploading' | 'completing' | 'completed' | 'aborted'
+  result_json: string | null
   created_at: number
   updated_at: number
   expires_at: number
@@ -116,207 +127,6 @@ export type ChunkedUploadCompleteResult =
       submission: KbSubmissionRow
       sizeBytes: number
     }
-
-function parsePartsJson(raw: string): number[] {
-  try {
-    const parsed: unknown = JSON.parse(raw)
-    if (!Array.isArray(parsed)) return []
-    const uniq = new Set<number>()
-    for (const item of parsed) {
-      if (typeof item === 'number' && Number.isInteger(item) && item >= 0) uniq.add(item)
-    }
-    return [...uniq].sort((a, b) => a - b)
-  } catch {
-    return []
-  }
-}
-
-function parseStoredTags(raw: string | null): string[] | undefined {
-  if (raw === null || raw === '') return undefined
-  try {
-    const parsed: unknown = JSON.parse(raw)
-    if (!Array.isArray(parsed)) return undefined
-    return normalizeTags(parsed)
-  } catch {
-    return undefined
-  }
-}
-
-function expectedPartSize(totalBytes: number, partSizeBytes: number, totalParts: number, partIndex: number): number {
-  if (partIndex < 0 || partIndex >= totalParts) return 0
-  if (partIndex < totalParts - 1) return partSizeBytes
-  return totalBytes - partSizeBytes * (totalParts - 1)
-}
-
-async function streamReadableToFileCapped(
-  req: Readable & { complete?: boolean; aborted?: boolean },
-  destPath: string,
-  maxBytes: number,
-): Promise<{ sizeBytes: number; sha256: string }> {
-  const ws = createWriteStream(destPath, { mode: 0o600 })
-  const hasher = createHash('sha256')
-  let sizeBytes = 0
-  let wsError: unknown
-  ws.on('error', (err) => { wsError ??= err })
-
-  const waitForDrain = (): Promise<void> => new Promise<void>((resolveFn, rejectFn) => {
-    if (wsError !== undefined) { rejectFn(wsError); return }
-    const cleanup = () => {
-      ws.off('drain', onDrain)
-      ws.off('error', onError)
-      ws.off('close', onClose)
-    }
-    const onDrain = () => { cleanup(); resolveFn() }
-    const onError = (err: unknown) => { cleanup(); rejectFn(err) }
-    const onClose = () => { cleanup(); rejectFn(wsError ?? new Error('write stream closed')) }
-    ws.once('drain', onDrain)
-    ws.once('error', onError)
-    ws.once('close', onClose)
-  })
-
-  const finishWrite = (): Promise<void> => new Promise<void>((resolveFn, rejectFn) => {
-    if (wsError !== undefined) { rejectFn(wsError); return }
-    const cleanup = () => {
-      ws.off('finish', onFinish)
-      ws.off('error', onError)
-    }
-    const onFinish = () => { cleanup(); resolveFn() }
-    const onError = (err: unknown) => { cleanup(); rejectFn(err) }
-    ws.once('finish', onFinish)
-    ws.once('error', onError)
-    ws.end()
-  })
-
-  const closeOnAbort = async (): Promise<void> => {
-    if (ws.closed) return
-    await new Promise<void>((resolveFn) => {
-      ws.once('close', () => resolveFn())
-      ws.destroy()
-    })
-  }
-
-  try {
-    await new Promise<void>((resolveFn, rejectFn) => {
-      let settled = false
-      let ended = false
-      let chain: Promise<void> = Promise.resolve()
-      const finish = (err?: unknown) => {
-        if (settled) return
-        settled = true
-        req.off('data', onData)
-        req.off('end', onEnd)
-        req.off('error', onError)
-        req.off('aborted', onAborted)
-        req.off('close', onClose)
-        if (err !== undefined) {
-          req.resume()
-          rejectFn(err)
-        } else {
-          resolveFn()
-        }
-      }
-      const onData = (raw: Buffer | string) => {
-        if (settled) return
-        req.pause()
-        const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw)
-        chain = chain.then(async () => {
-          if (settled) return
-          if (wsError !== undefined) throw wsError
-          sizeBytes += chunk.byteLength
-          if (sizeBytes > maxBytes) {
-            throw new HttpError(400, 'kb_part_size_mismatch', `part exceeds expected size of ${maxBytes} bytes`)
-          }
-          hasher.update(chunk)
-          if (!ws.write(chunk)) await waitForDrain()
-          if (!settled) req.resume()
-        }).catch((err: unknown) => finish(err))
-      }
-      const onEnd = () => {
-        ended = true
-        void chain.then(() => finish(), (err: unknown) => finish(err))
-      }
-      const onError = (err: unknown) => finish(err)
-      const onAborted = () => finish(new Error('request aborted'))
-      const onClose = () => {
-        if (!ended && (req.complete === false || (req.complete === undefined && !req.readableEnded))) {
-          finish(new Error('request closed prematurely'))
-        }
-      }
-      const isAborted = (): boolean => req.aborted === true || req.destroyed
-      if (isAborted()) { finish(new Error('request aborted')); return }
-      if (req.readableEnded) { onEnd(); return }
-      req.on('data', onData)
-      req.once('end', onEnd)
-      req.once('error', onError)
-      req.once('aborted', onAborted)
-      req.once('close', onClose)
-      req.resume()
-      if (isAborted()) finish(new Error('request aborted'))
-      else if (req.readableEnded) onEnd()
-    })
-    await finishWrite()
-    return { sizeBytes, sha256: hasher.digest('hex') }
-  } catch (err) {
-    await closeOnAbort()
-    await rm(destPath, { force: true }).catch(() => undefined)
-    throw err
-  }
-}
-
-async function concatPartsToTempFile(
-  partPaths: readonly string[],
-  tmpPath: string,
-): Promise<{ sizeBytes: number; sha256: string }> {
-  const ws = createWriteStream(tmpPath, { mode: 0o600 })
-  const hasher = createHash('sha256')
-  let sizeBytes = 0
-  let wsError: unknown
-  ws.on('error', (err) => { wsError ??= err })
-
-  const waitForDrain = (): Promise<void> => new Promise<void>((resolveFn, rejectFn) => {
-    if (wsError !== undefined) { rejectFn(wsError); return }
-    const cleanup = () => {
-      ws.off('drain', onDrain)
-      ws.off('error', onError)
-      ws.off('close', onClose)
-    }
-    const onDrain = () => { cleanup(); resolveFn() }
-    const onError = (err: unknown) => { cleanup(); rejectFn(err) }
-    const onClose = () => { cleanup(); rejectFn(wsError ?? new Error('write stream closed')) }
-    ws.once('drain', onDrain)
-    ws.once('error', onError)
-    ws.once('close', onClose)
-  })
-
-  try {
-    for (const partPath of partPaths) {
-      const rs = createReadStream(partPath)
-      for await (const raw of rs) {
-        if (wsError !== undefined) throw wsError
-        const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw)
-        sizeBytes += chunk.byteLength
-        hasher.update(chunk)
-        if (!ws.write(chunk)) await waitForDrain()
-      }
-    }
-    await new Promise<void>((resolveFn, rejectFn) => {
-      if (wsError !== undefined) { rejectFn(wsError); return }
-      ws.once('finish', () => resolveFn())
-      ws.once('error', (err) => rejectFn(err))
-      ws.end()
-    })
-    return { sizeBytes, sha256: hasher.digest('hex') }
-  } catch (err) {
-    if (!ws.closed) {
-      await new Promise<void>((resolveFn) => {
-        ws.once('close', () => resolveFn())
-        ws.destroy()
-      })
-    }
-    await rm(tmpPath, { force: true }).catch(() => undefined)
-    throw err
-  }
-}
 
 export function createKnowledgeChunkedUploadOps(
   base: KnowledgeBaseContext,
@@ -435,36 +245,66 @@ export function createKnowledgeChunkedUploadOps(
       if (input.person === undefined) {
         throw new HttpError(400, 'invalid_actor', 'submission requires a user actor')
       }
-      const [{ remainingUserBytes }, activeUserSubRow] = await Promise.all([
-        submissions.precheckSubmission(input.person, input.spaceId, normalized.relPath),
-        db.get<{ total: number }>(
-          "SELECT COALESCE(SUM(total_bytes), 0) AS total FROM kb_upload_sessions WHERE tenant_id = $1 AND user_id = $2 AND target_kind = 'submission' AND status IN ('uploading', 'completing') AND expires_at > $3",
-          [tenantId, input.person.id, now],
-        ),
-      ])
-      const inFlightSubBytes = Number(activeUserSubRow?.total ?? 0) + (reserveState.inFlightUserSubmissionBytes.get(input.person.id) ?? 0)
-      if (input.totalBytes > Math.max(0, remainingUserBytes - inFlightSubBytes)) {
-        throw new HttpError(429, 'kb_submission_limit', 'pending submission limit exceeded for user')
+      const access = await perms.assertPathPermission(input.person, input.spaceId, normalized.relPath, 'read')
+      if (!access.allowContributions) {
+        throw new HttpError(403, 'kb_contributions_disabled', 'contributions are disabled for this space')
       }
-    } else if (space.quota_bytes !== null && space.quota_bytes !== undefined) {
-      const [usage, existing, activeSpaceRow] = await Promise.all([
-        db.get<{ total: number }>(
-          'SELECT COALESCE(SUM(size_bytes), 0) AS total FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
-          [tenantId, input.spaceId],
-        ),
-        db.get<{ size_bytes: number }>(
-          "SELECT size_bytes FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND rel_path_lower = $3 AND deleted_flag_key = 'active'",
-          [tenantId, input.spaceId, normalized.relPathLower],
-        ),
-        db.get<{ total: number }>(
-          "SELECT COALESCE(SUM(total_bytes), 0) AS total FROM kb_upload_sessions WHERE tenant_id = $1 AND space_id = $2 AND target_kind = 'document' AND status IN ('uploading', 'completing') AND expires_at > $3",
-          [tenantId, input.spaceId, now],
-        ),
-      ])
-      const inFlightSpaceBytes = Number(activeSpaceRow?.total ?? 0) + (reserveState.inFlightSpaceBytes.get(input.spaceId) ?? 0)
-      const projected = Math.max(0, Number(usage?.total ?? 0) - Number(existing?.size_bytes ?? 0)) + inFlightSpaceBytes + input.totalBytes
-      if (projected > Number(space.quota_bytes)) {
-        throw new HttpError(413, 'kb_space_quota_exceeded', 'knowledge space storage quota exceeded')
+    }
+
+    const checkSpaceOrSubmissionQuota = async (conn: Db): Promise<void> => {
+      if (input.targetKind === 'submission') {
+        if (input.person === undefined) {
+          throw new HttpError(400, 'invalid_actor', 'submission requires a user actor')
+        }
+        const [userStats, tenantStats, activeUserSubRow] = await Promise.all([
+          conn.get<{ cnt: number; total: number }>(
+            "SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total FROM kb_submissions WHERE tenant_id = $1 AND user_id = $2 AND status = 'pending'",
+            [tenantId, input.person.id],
+          ),
+          conn.get<{ cnt: number }>(
+            "SELECT COUNT(*) AS cnt FROM kb_submissions WHERE tenant_id = $1 AND status = 'pending'",
+            [tenantId],
+          ),
+          conn.get<{ total: number }>(
+            "SELECT COALESCE(SUM(total_bytes), 0) AS total FROM kb_upload_sessions WHERE tenant_id = $1 AND user_id = $2 AND target_kind = 'submission' AND status IN ('uploading', 'completing') AND expires_at > $3",
+            [tenantId, input.person.id, now],
+          ),
+        ])
+        const maxPendingUserBytes = effectiveSubmissionUserPendingBytesMax(limits.maxFileBytes)
+        const userCount = Number(userStats?.cnt ?? 0)
+        const userBytes = Number(userStats?.total ?? 0)
+        const tenantCount = Number(tenantStats?.cnt ?? 0)
+        if (userCount >= SUBMISSION_USER_PENDING_MAX || userBytes >= maxPendingUserBytes) {
+          throw new HttpError(429, 'kb_submission_limit', 'pending submission limit exceeded for user')
+        }
+        if (tenantCount >= SUBMISSION_TENANT_PENDING_MAX) {
+          throw new HttpError(429, 'kb_submission_limit', 'pending submission limit exceeded for organisation')
+        }
+        const remainingUserBytes = Math.max(0, maxPendingUserBytes - userBytes)
+        const inFlightSubBytes = Number(activeUserSubRow?.total ?? 0) + (reserveState.inFlightUserSubmissionBytes.get(input.person.id) ?? 0)
+        if (input.totalBytes > Math.max(0, remainingUserBytes - inFlightSubBytes)) {
+          throw new HttpError(429, 'kb_submission_limit', 'pending submission limit exceeded for user')
+        }
+      } else if (space.quota_bytes !== null && space.quota_bytes !== undefined) {
+        const [usage, existing, activeSpaceRow] = await Promise.all([
+          conn.get<{ total: number }>(
+            'SELECT COALESCE(SUM(size_bytes), 0) AS total FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND deleted_at IS NULL',
+            [tenantId, input.spaceId],
+          ),
+          conn.get<{ size_bytes: number }>(
+            "SELECT size_bytes FROM kb_documents WHERE tenant_id = $1 AND space_id = $2 AND rel_path_lower = $3 AND deleted_flag_key = 'active'",
+            [tenantId, input.spaceId, normalized.relPathLower],
+          ),
+          conn.get<{ total: number }>(
+            "SELECT COALESCE(SUM(total_bytes), 0) AS total FROM kb_upload_sessions WHERE tenant_id = $1 AND space_id = $2 AND target_kind = 'document' AND status IN ('uploading', 'completing') AND expires_at > $3",
+            [tenantId, input.spaceId, now],
+          ),
+        ])
+        const inFlightSpaceBytes = Number(activeSpaceRow?.total ?? 0) + (reserveState.inFlightSpaceBytes.get(input.spaceId) ?? 0)
+        const projected = Math.max(0, Number(usage?.total ?? 0) - Number(existing?.size_bytes ?? 0)) + inFlightSpaceBytes + input.totalBytes
+        if (projected > Number(space.quota_bytes)) {
+          throw new HttpError(413, 'kb_space_quota_exceeded', 'knowledge space storage quota exceeded')
+        }
       }
     }
 
@@ -473,6 +313,7 @@ export function createKnowledgeChunkedUploadOps(
       ...(input.allowTenantCasInstant === true ? { allowTenantCasInstant: true } : {}),
       ...(input.person !== undefined ? { person: input.person } : {}),
     })) {
+      await checkSpaceOrSubmissionQuota(db)
       if (input.targetKind === 'submission') {
         if (input.person === undefined) {
           throw new HttpError(400, 'invalid_actor', 'submission requires a user actor')
@@ -514,66 +355,77 @@ export function createKnowledgeChunkedUploadOps(
     const tagsJson = input.tags !== undefined ? JSON.stringify(normalizeTags(input.tags)) : null
 
     await withReserveLock(async () => {
-      const [physicalRow, activeTenantRow, activeCountRow] = await Promise.all([
-        db.get<{ used: number }>('SELECT COALESCE(SUM(size_bytes), 0) AS used FROM kb_blobs WHERE tenant_id = $1', [tenantId]),
-        db.get<{ total: number }>(
-          "SELECT COALESCE(SUM(total_bytes), 0) AS total FROM kb_upload_sessions WHERE tenant_id = $1 AND status IN ('uploading', 'completing') AND expires_at > $2",
-          [tenantId, now],
-        ),
-        db.get<{ cnt: number }>(
-          "SELECT COUNT(*) AS cnt FROM kb_upload_sessions WHERE tenant_id = $1 AND user_id = $2 AND actor_type = $3 AND status IN ('uploading', 'completing') AND expires_at > $4",
-          [tenantId, input.actor.userId, input.actor.actorType, now],
-        ),
-      ])
-      const activeTenantBytes = Number(activeTenantRow?.total ?? 0)
-      if (Number(physicalRow?.used ?? 0) + activeTenantBytes + reserveState.inFlightTenantBytes + input.totalBytes > limits.quotaBytes) {
-        throw new HttpError(413, 'kb_quota_exceeded', 'knowledge base storage quota exceeded')
-      }
-      await assertVolumeSpaceAvailable(input.totalBytes, activeTenantBytes)
-      if (Number(activeCountRow?.cnt ?? 0) >= MAX_ACTIVE_UPLOAD_SESSIONS_PER_ACTOR) {
-        throw new HttpError(429, 'kb_upload_session_limit', 'too many active chunked upload sessions')
-      }
-
+      let dirCreated = false
       try {
-        await mkdir(sessionDir(uploadId), { recursive: true, mode: 0o700 })
-      } catch (error) {
-        if (isStorageWriteError(error)) throw storageUnwritableError(error)
-        throw error
-      }
+        await db.transaction(async (tx) => {
+          if (input.targetKind === 'document') {
+            await lockSpace(tx, tenantId, input.spaceId)
+          }
+          await lockQuota(tx, tenantId)
+          await checkSpaceOrSubmissionQuota(tx)
+          const [physicalRow, activeTenantRow, activeCountRow] = await Promise.all([
+            tx.get<{ used: number }>('SELECT COALESCE(SUM(size_bytes), 0) AS used FROM kb_blobs WHERE tenant_id = $1', [tenantId]),
+            tx.get<{ total: number }>(
+              "SELECT COALESCE(SUM(total_bytes), 0) AS total FROM kb_upload_sessions WHERE tenant_id = $1 AND status IN ('uploading', 'completing') AND expires_at > $2",
+              [tenantId, now],
+            ),
+            tx.get<{ cnt: number }>(
+              "SELECT COUNT(*) AS cnt FROM kb_upload_sessions WHERE tenant_id = $1 AND user_id = $2 AND actor_type = $3 AND status IN ('uploading', 'completing') AND expires_at > $4",
+              [tenantId, input.actor.userId, input.actor.actorType, now],
+            ),
+          ])
+          const activeTenantBytes = Number(activeTenantRow?.total ?? 0)
+          if (Number(physicalRow?.used ?? 0) + activeTenantBytes + reserveState.inFlightTenantBytes + input.totalBytes > limits.quotaBytes) {
+            throw new HttpError(413, 'kb_quota_exceeded', 'knowledge base storage quota exceeded')
+          }
+          await assertVolumeSpaceAvailable(input.totalBytes, activeTenantBytes)
+          if (Number(activeCountRow?.cnt ?? 0) >= MAX_ACTIVE_UPLOAD_SESSIONS_PER_ACTOR) {
+            throw new HttpError(429, 'kb_upload_session_limit', 'too many active chunked upload sessions')
+          }
 
-      try {
-        await db.run(
-          `INSERT INTO kb_upload_sessions (
-            id, tenant_id, user_id, actor_type, target_kind, space_id, rel_path,
-            title, note, summary, tags_json, expected_version, expected_revision,
-            batch_commit, total_bytes, part_size_bytes, total_parts, expected_sha256,
-            parts_json, status, created_at, updated_at, expires_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, '[]', 'uploading', $19, $19, $20)`,
-          [
-            uploadId,
-            tenantId,
-            input.actor.userId,
-            input.actor.actorType,
-            input.targetKind,
-            input.spaceId,
-            normalized.relPath,
-            input.title ?? null,
-            input.note ?? null,
-            input.summary ?? null,
-            tagsJson,
-            input.expectedVersion ?? null,
-            input.expectedRevision ?? null,
-            input.batchCommit === false ? 0 : 1,
-            input.totalBytes,
-            requestedPartSize,
-            totalParts,
-            normalizedSha ?? null,
-            now,
-            expiresAt,
-          ],
-        )
+          try {
+            await mkdir(sessionDir(uploadId), { recursive: true, mode: 0o700 })
+            dirCreated = true
+          } catch (error) {
+            if (isStorageWriteError(error)) throw storageUnwritableError(error)
+            throw error
+          }
+
+          await tx.run(
+            `INSERT INTO kb_upload_sessions (
+              id, tenant_id, user_id, actor_type, target_kind, space_id, rel_path,
+              title, note, summary, tags_json, expected_version, expected_revision,
+              batch_commit, total_bytes, part_size_bytes, total_parts, expected_sha256,
+              parts_json, status, result_json, created_at, updated_at, expires_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, '[]', 'uploading', NULL, $19, $19, $20)`,
+            [
+              uploadId,
+              tenantId,
+              input.actor.userId,
+              input.actor.actorType,
+              input.targetKind,
+              input.spaceId,
+              normalized.relPath,
+              input.title ?? null,
+              input.note ?? null,
+              input.summary ?? null,
+              tagsJson,
+              input.expectedVersion ?? null,
+              input.expectedRevision ?? null,
+              input.batchCommit === false ? 0 : 1,
+              input.totalBytes,
+              requestedPartSize,
+              totalParts,
+              normalizedSha ?? null,
+              now,
+              expiresAt,
+            ],
+          )
+        }, { isolation: 'read_committed' })
       } catch (error) {
-        await rm(sessionDir(uploadId), { recursive: true, force: true }).catch(() => undefined)
+        if (dirCreated) {
+          await rm(sessionDir(uploadId), { recursive: true, force: true }).catch(() => undefined)
+        }
         throw error
       }
     })
@@ -744,7 +596,7 @@ export function createKnowledgeChunkedUploadOps(
   ): Promise<ChunkedUploadCompleteResult> {
     assertValidUploadId(uploadId)
     const now = Date.now()
-    const row = await db.transaction(async (tx) => {
+    const claimOutcome = await db.transaction(async (tx) => {
       const lockSuffix = tx.engine === 'postgres' ? ' FOR UPDATE' : ''
       const current = await tx.get<ChunkedUploadSessionRow>(
         `SELECT * FROM kb_upload_sessions WHERE tenant_id = $1 AND id = $2${lockSuffix}`,
@@ -755,6 +607,13 @@ export function createKnowledgeChunkedUploadOps(
       }
       if (current.user_id !== actor.userId || current.actor_type !== actor.actorType) {
         throw new HttpError(403, 'kb_forbidden', 'upload session belongs to another actor')
+      }
+      if (current.status === 'completed') {
+        const cached = parseCompletedUploadResult(current.result_json)
+        if (cached !== undefined) {
+          return { kind: 'idempotent' as const, result: cached }
+        }
+        throw new HttpError(409, 'kb_upload_closed', 'upload session is already completed')
       }
       if (current.status !== 'uploading') {
         throw new HttpError(409, 'kb_upload_closed', 'upload session is already completed, completing, or aborted')
@@ -769,8 +628,13 @@ export function createKnowledgeChunkedUploadOps(
       if (claimed === 0) {
         throw new HttpError(409, 'kb_upload_closed', 'upload session is already being completed')
       }
-      return current
+      return { kind: 'claimed' as const, row: current }
     }, { isolation: 'read_committed' })
+
+    if (claimOutcome.kind === 'idempotent') {
+      return claimOutcome.result
+    }
+    const row = claimOutcome.row
 
     const revertToUploading = async (): Promise<void> => {
       await db.run(
@@ -827,12 +691,23 @@ export function createKnowledgeChunkedUploadOps(
         if (row.expected_sha256 !== null && row.expected_sha256 !== '' && assembled.sha256 !== row.expected_sha256.toLowerCase()) {
           throw new HttpError(400, 'kb_checksum_mismatch', 'assembled file sha256 does not match expectedSha256')
         }
-        const liveSession = await db.get<{ status: string }>(
-          'SELECT status FROM kb_upload_sessions WHERE tenant_id = $1 AND id = $2',
-          [tenantId, uploadId],
-        )
-        if (liveSession?.status !== 'completing') {
-          throw new HttpError(409, 'kb_upload_closed', 'upload session was aborted before commit')
+
+        const claimCompletingInTx = async (tx: Db, txNow: number): Promise<void> => {
+          const lockSuffix = tx.engine === 'postgres' ? ' FOR UPDATE' : ''
+          const locked = await tx.get<{ status: string }>(
+            `SELECT status FROM kb_upload_sessions WHERE tenant_id = $1 AND id = $2${lockSuffix}`,
+            [tenantId, uploadId],
+          )
+          if (locked?.status !== 'completing') {
+            throw new HttpError(409, 'kb_upload_closed', 'upload session was aborted before commit')
+          }
+          const updated = await tx.run(
+            "UPDATE kb_upload_sessions SET status = 'completed', updated_at = $1 WHERE tenant_id = $2 AND id = $3 AND status = 'completing'",
+            [txNow, tenantId, uploadId],
+          )
+          if (updated !== 1) {
+            throw new HttpError(409, 'kb_upload_closed', 'upload session was aborted before commit')
+          }
         }
 
         let result: ChunkedUploadCompleteResult
@@ -847,6 +722,14 @@ export function createKnowledgeChunkedUploadOps(
             ...(row.title !== null ? { title: row.title } : {}),
             ...(row.note !== null ? { note: row.note } : {}),
             staged,
+            beforeCommitInTx: claimCompletingInTx,
+            afterCommitInTx: async (tx, savedSub, txNow) => {
+              const payload: ChunkedUploadCompleteResult = { targetKind: 'submission', submission: savedSub, sizeBytes: assembled.sizeBytes }
+              await tx.run(
+                "UPDATE kb_upload_sessions SET result_json = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4 AND status = 'completed'",
+                [JSON.stringify(payload), txNow, tenantId, uploadId],
+              )
+            },
           })
           result = { targetKind: 'submission', submission, sizeBytes: assembled.sizeBytes }
         } else {
@@ -863,14 +746,23 @@ export function createKnowledgeChunkedUploadOps(
             staged,
             actorId: actor.userId,
             bumpRevision: Number(row.batch_commit) !== 0,
+            beforeCommitInTx: claimCompletingInTx,
+            afterCommitInTx: async (tx, savedDoc, txNow) => {
+              const payload: ChunkedUploadCompleteResult = {
+                targetKind: 'document',
+                created: savedDoc.created,
+                document: savedDoc.document,
+                sizeBytes: assembled.sizeBytes,
+              }
+              await tx.run(
+                "UPDATE kb_upload_sessions SET result_json = $1, updated_at = $2 WHERE tenant_id = $3 AND id = $4 AND status = 'completed'",
+                [JSON.stringify(payload), txNow, tenantId, uploadId],
+              )
+            },
           })
           result = { targetKind: 'document', created, document, sizeBytes: assembled.sizeBytes }
         }
 
-        await db.run(
-          "UPDATE kb_upload_sessions SET status = 'completed', updated_at = $1 WHERE tenant_id = $2 AND id = $3",
-          [Date.now(), tenantId, uploadId],
-        )
         await rm(dir, { recursive: true, force: true }).catch(() => undefined)
         return result
       } finally {
@@ -883,11 +775,36 @@ export function createKnowledgeChunkedUploadOps(
   }
 
   async function abortChunkedUpload(uploadId: string, actor: ChunkedUploadActor): Promise<{ ok: boolean }> {
-    await loadOwnedSession(uploadId, actor)
-    await db.run(
-      "UPDATE kb_upload_sessions SET status = 'aborted', updated_at = $1 WHERE tenant_id = $2 AND id = $3 AND status IN ('uploading', 'completing')",
-      [Date.now(), tenantId, uploadId],
-    )
+    assertValidUploadId(uploadId)
+    const now = Date.now()
+    const outcome = await db.transaction(async (tx) => {
+      const lockSuffix = tx.engine === 'postgres' ? ' FOR UPDATE' : ''
+      const current = await tx.get<ChunkedUploadSessionRow>(
+        `SELECT * FROM kb_upload_sessions WHERE tenant_id = $1 AND id = $2${lockSuffix}`,
+        [tenantId, uploadId],
+      )
+      if (current === undefined) {
+        throw new HttpError(404, 'kb_upload_not_found', 'upload session not found')
+      }
+      if (current.user_id !== actor.userId || current.actor_type !== actor.actorType) {
+        throw new HttpError(403, 'kb_forbidden', 'upload session belongs to another actor')
+      }
+      if (current.status === 'aborted') return 'aborted' as const
+      if (current.status === 'completed') return 'completed' as const
+      const updated = await tx.run(
+        "UPDATE kb_upload_sessions SET status = 'aborted', updated_at = $1 WHERE tenant_id = $2 AND id = $3 AND status IN ('uploading', 'completing')",
+        [now, tenantId, uploadId],
+      )
+      if (updated === 1) return 'aborted' as const
+      const latest = await tx.get<{ status: string }>(
+        'SELECT status FROM kb_upload_sessions WHERE tenant_id = $1 AND id = $2',
+        [tenantId, uploadId],
+      )
+      return latest?.status === 'completed' ? ('completed' as const) : ('aborted' as const)
+    }, { isolation: 'read_committed' })
+    if (outcome === 'completed') {
+      throw new HttpError(409, 'kb_upload_already_completed', 'upload session has already completed')
+    }
     await rm(sessionDir(uploadId), { recursive: true, force: true }).catch(() => undefined)
     return { ok: true }
   }

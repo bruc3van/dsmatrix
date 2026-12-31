@@ -752,7 +752,10 @@ export function registerClientDeviceRoutes(router: Router, app: AppContext): voi
       return typeof v === 'string' && v !== '' ? v.slice(0, maxLen) : undefined
     }
     const trust = obj['trust'] === 'official-signed' || obj['trust'] === 'org-pinned' ? obj['trust'] : undefined
-    const officeLibraries = obj['officeLibraries'] === 'ready' || obj['officeLibraries'] === 'unavailable' || obj['officeLibraries'] === 'unknown'
+    const officeLibraries = obj['officeLibraries'] === 'ready'
+      || obj['officeLibraries'] === 'partial'
+      || obj['officeLibraries'] === 'unavailable'
+      || obj['officeLibraries'] === 'unknown'
       ? obj['officeLibraries']
       : undefined
     const pythonVersion = str('pythonVersion', 32)
@@ -909,7 +912,12 @@ export function registerClientDeviceRoutes(router: Router, app: AppContext): voi
     const { person } = await device(ctx)
     const limit = parseBoundedInt(ctx.url.searchParams.get('limit'), 50, 1, 200)
     const includeDeleted = ctx.url.searchParams.get('includeDeleted') === '1'
-    const sessions = await webWorkspaceStore.listSessionCatalog(person.id, { limit, includeDeleted })
+    const deviceId = ctx.url.searchParams.get('deviceId')?.trim() || undefined
+    const sessions = await webWorkspaceStore.listSessionCatalog(person.id, {
+      limit,
+      includeDeleted,
+      ...(deviceId !== undefined ? { deviceId } : {}),
+    })
     sendJson(ctx.res, 200, { sessions })
   })
 

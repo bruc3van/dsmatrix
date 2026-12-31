@@ -113,6 +113,7 @@ export interface ScheduledJobRow {
   next_run_at: number | null
   last_run_at: number | null
   last_run_status: string | null
+  schedule_version?: number
   created_by: string | null
   created_at: number
   updated_at: number
@@ -167,6 +168,9 @@ export interface TaskRunRow {
   final_reason: string | null
   error_summary: string | null
   queued_at: number
+  queue_entered_at?: number | null
+  archive_kb_space_id?: string | null
+  archive_kb_prefix?: string | null
   started_at: number | null
   finished_at: number | null
   input_tokens: number

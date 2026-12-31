@@ -45,7 +45,13 @@ export function createOrchestratorClient(options: OrchestratorClientOptions): Or
   const stopRemoveTimeoutMs = options.timeoutMs ?? 45_000
   const ensureTimeoutMs = options.ensureTimeoutMs ?? options.timeoutMs ?? 150_000
 
-  const callJson = async <T>(method: string, path: string, body?: unknown, reqTimeoutMs = timeoutMs): Promise<{ status: number; data: T }> => {
+  const callJson = async <T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    reqTimeoutMs = timeoutMs,
+    allowNotFound?: (parsed: Record<string, unknown>, contentType: string, headers: Headers) => boolean,
+  ): Promise<{ status: number; data: T }> => {
     const res = await doFetch(baseUrl + path, {
       method,
       headers: {
@@ -56,6 +62,7 @@ export function createOrchestratorClient(options: OrchestratorClientOptions): Or
       signal: AbortSignal.timeout(reqTimeoutMs),
     })
     const text = await res.text()
+    const contentType = res.headers.get('content-type') ?? ''
     let parsed: Record<string, unknown> = {}
     if (text.trim() !== '') {
       let raw: unknown
@@ -68,7 +75,7 @@ export function createOrchestratorClient(options: OrchestratorClientOptions): Or
         parsed = raw as Record<string, unknown>
       }
     }
-    if (res.status === 404) {
+    if (res.status === 404 && allowNotFound !== undefined && allowNotFound(parsed, contentType, res.headers)) {
       return { status: 404, data: parsed as T }
     }
     if (!res.ok) {
@@ -105,7 +112,16 @@ export function createOrchestratorClient(options: OrchestratorClientOptions): Or
       await callJson('DELETE', `/v1/workspaces/${encodeURIComponent(workspaceId)}${qs !== '' ? '?' + qs : ''}`, undefined, stopRemoveTimeoutMs)
     },
     async status(workspaceId: string): Promise<WorkspaceRuntimeStatus | null> {
-      const res = await callJson<WorkspaceRuntimeStatus>('GET', `/v1/workspaces/${encodeURIComponent(workspaceId)}/status`)
+      const res = await callJson<WorkspaceRuntimeStatus>(
+        'GET',
+        `/v1/workspaces/${encodeURIComponent(workspaceId)}/status`,
+        undefined,
+        timeoutMs,
+        (parsed, contentType, headers) =>
+          contentType.toLowerCase().includes('application/json')
+          && (parsed['error'] === 'workspace_not_found'
+            || (parsed['error'] === 'not_found' && headers.get('x-dsmatrix-orchestrator') === '1')),
+      )
       if (res.status === 404) return null
       return res.data
     },
@@ -115,7 +131,6 @@ export function createOrchestratorClient(options: OrchestratorClientOptions): Or
     },
     async listVolumes(): Promise<WorkspaceVolumeInfo[]> {
       const res = await callJson<{ volumes?: WorkspaceVolumeInfo[] }>('GET', '/v1/volumes')
-      if (res.status === 404) return []
       return Array.isArray(res.data.volumes) ? res.data.volumes : []
     },
     async removeVolume(volumeRef: string, opts?: { workspaceId?: string; tenantId?: string }): Promise<void> {

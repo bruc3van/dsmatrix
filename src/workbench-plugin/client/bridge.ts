@@ -160,7 +160,7 @@ export function createRemoteWorkbenchBridge(remote: RemoteWorkbenchApi): Desktop
         : {}),
       enterpriseQuotas: async () => unwrapRemoteResult(await remote.getQuotas()),
       enterpriseAccount: async () => unwrapRemoteResult(await remote.getAccount()),
-      enterpriseSessions: async () => unwrapRemoteResult(await remote.listSessions()),
+      enterpriseSessions: async (options) => unwrapRemoteResult(await remote.listSessions(options)),
       enterprisePreferences: async () => unwrapRemoteResult(await remote.getPreferences()),
       revokeEnterpriseDevice: async (id) => unwrapRemoteResult(await remote.revokeDevice(id)),
       changeEnterprisePassword: async (payload) => unwrapRemoteResult(await remote.changePassword(payload)),

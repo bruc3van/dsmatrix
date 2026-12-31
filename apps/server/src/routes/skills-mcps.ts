@@ -175,7 +175,7 @@ export function registerSkillsMcpsRoutes(router: Router, app: AppContext): void 
     let person: User
     let files: Record<string, string> | undefined
     if (typeof runnerIdHeader === 'string' && runnerIdHeader !== '' && typeof runnerProofHeader === 'string' && runnerProofHeader !== '') {
-      const runner = await authenticateRunnerRequest(ctx, '')
+      const runner = await authenticateRunnerRequest(ctx, '', { allowDisabled: true })
       if (typeof leaseTokenHeader !== 'string' || leaseTokenHeader === '') {
         throw new HttpError(401, 'unauthorized', 'lease token required for runner skill download')
       }

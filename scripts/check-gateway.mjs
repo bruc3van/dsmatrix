@@ -930,6 +930,72 @@ try {
 
         console.log('✓ Review Issue 27 & blind-review regressions (#17, #18) verified')
       }
+
+      // Review rc.14 Issue 07: SSE in-stream error and clean EOF without termination marker must be recorded as error,
+      // while valid finish_reason + clean EOF records ok.
+      let sseCase = 'err'
+      const sseStub = createServer((req, res) => {
+        req.resume()
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        if (sseCase === 'err') {
+          res.end('data: {"error":{"code":"model_unavailable","message":"upstream overloaded"}}\n\ndata: [DONE]\n\n')
+        } else if (sseCase === 'partial') {
+          res.end('data: {"choices":[{"delta":{"content":"half text"}}]}\n\n')
+        } else {
+          res.end('data: {"choices":[{"delta":{"content":"done text"},"finish_reason":"stop"}]}\n\n')
+        }
+      })
+      await new Promise((ok) => sseStub.listen(0, '127.0.0.1', ok))
+      const sseStubUrl = `http://127.0.0.1:${String(sseStub.address().port)}/v1`
+      try {
+        const sseUpstream = (await idleAdmin('POST', '/admin/api/catalog/upstreams', {
+          name: 'sse-rc14',
+          baseUrl: sseStubUrl,
+          apiKey: 'sk-sse-rc14',
+        })).body
+        await idleAdmin('PUT', '/admin/api/catalog/models/sse-rc14-model', {
+          name: 'SSE RC14',
+          upstreamId: sseUpstream.id,
+          upstreamModel: 'sse-rc14-model',
+          enabled: true,
+        })
+        const sseProfile = (await idleAdmin('POST', '/admin/api/profiles', {
+          name: 'sse-rc14-prof',
+          spec: {
+            models: {
+              providers: {
+                gw: { api: 'openai-completions', baseURL: idleBase + '/llm/v1', credential: 'DSMATRIX_ORG_GATEWAY_KEY', models: [{ id: 'sse-rc14-model' }] },
+              },
+              default: { provider: 'gw', model: 'sse-rc14-model' },
+            },
+          },
+        })).body
+        await idleAdmin('POST', '/admin/api/bindings', { profileId: sseProfile.id, targetType: 'user', targetId: bob.id })
+        const runSseCase = async (modeName) => {
+          sseCase = modeName
+          const resp = await fetch(idleBase + '/llm/v1/chat/completions', {
+            method: 'POST',
+            headers: { authorization: 'Bearer ' + bobKey, 'content-type': 'application/json' },
+            body: JSON.stringify({ model: 'sse-rc14-model', stream: true, messages: [{ role: 'user', content: modeName }] }),
+          })
+          assert.equal(resp.status, 200)
+          await resp.text()
+          return (await idleAdmin('GET', '/admin/api/usage/requests?limit=1')).body[0]
+        }
+        const errRow = await runSseCase('err')
+        assert.equal(errRow?.status, 'error', 'Issue 07: SSE in-stream error must record status=error')
+        assert.equal(errRow?.error, 'model_unavailable')
+        const partialRow = await runSseCase('partial')
+        assert.equal(partialRow?.status, 'error', 'Issue 07: truncated SSE without [DONE]/finish_reason must record status=error')
+        assert.equal(partialRow?.error, 'stream_incomplete')
+        const okFinishRow = await runSseCase('finish')
+        assert.equal(okFinishRow?.status, 'ok', 'Issue 07: clean EOF with finish_reason must record status=ok')
+        assert.equal(okFinishRow?.stop_reason, 'stop')
+        console.log('✓ Review rc.14 gateway SSE regression (07) verified')
+      } finally {
+        sseStub.closeAllConnections()
+        await new Promise((ok) => sseStub.close(ok))
+      }
     } finally {
       await idleApp.close()
       idleUpstream.closeAllConnections()

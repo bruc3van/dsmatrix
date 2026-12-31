@@ -137,10 +137,10 @@ export function createEnterpriseSessionRpc(deps: SessionRpcDeps) {
     )
   }
 
-  async function listSessionCatalog(): Promise<{ sessions: SessionCatalogEntry[] }> {
+  async function listSessionCatalog(options?: { deviceId?: string; limit?: number }): Promise<{ sessions: SessionCatalogEntry[] }> {
     return runAuthenticatedSessionCall(
       zh('登录企业账号后才能读取跨端会话目录', 'Sign in to your organisation to view cross-device sessions'),
-      current => current.listSessionCatalog(),
+      current => current.listSessionCatalog(options),
     )
   }
 

@@ -95,7 +95,7 @@ const METHOD_DEFS: Readonly<Record<string, MethodDef>> = {
   changePassword: { parameters: [pUnknown('payload')], hasSignal: true, resultSymbol: 'wb:Ok' },
   getPreferences: { parameters: [], hasSignal: true, resultSymbol: 'wb:Preferences' },
   updatePreferences: { parameters: [pUnknown('patch')], hasSignal: true, resultSymbol: 'wb:Preferences' },
-  listSessions: { parameters: [], hasSignal: true, resultSymbol: 'wb:Sessions' },
+  listSessions: { parameters: [pUnknown('options', true)], hasSignal: true, resultSymbol: 'wb:Sessions' },
   enterpriseAction: { parameters: [pStr('action')], hasSignal: true, resultSymbol: 'wb:ActionResult' },
   getSecurityState: { parameters: [], hasSignal: true, resultSymbol: 'wb:SecurityState' },
   listComputerNodes: { parameters: [], hasSignal: true, resultSymbol: 'wb:ComputerNodes' },

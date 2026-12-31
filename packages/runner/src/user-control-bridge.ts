@@ -70,7 +70,7 @@ export interface UserControlBridgeBackend {
   changePassword(payload: { currentPassword: string; newPassword: string }): Promise<unknown>
   getPreferences(): Promise<UserPreferencesResponse>
   updatePreferences(patch: UserPreferencesPayload): Promise<UserPreferencesResponse>
-  listSessions(): Promise<{ sessions: SessionCatalogEntry[] }>
+  listSessions(options?: { deviceId?: string; limit?: number }): Promise<{ sessions: SessionCatalogEntry[] }>
   syncSessions(payload: SessionCatalogSyncRequest): Promise<{ ok: true; synced: number }>
   syncPersonalSchedules(payload: PersonalScheduleSyncRequest): Promise<PersonalScheduleSyncResponse>
   syncPersonalScheduleChunk?: (payload: PersonalScheduleSyncChunkRequest) => Promise<PersonalScheduleSyncChunkResponse>
@@ -594,8 +594,8 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
         return
       }
       if (method === 'GET' && path === '/sessions/index') {
-        sendJson(res, 200, await options.backend.listSessions())
-        return
+        const d = url.searchParams.get('deviceId')?.trim() || undefined, l = Number(url.searchParams.get('limit'))
+        sendJson(res, 200, await options.backend.listSessions({ ...(d ? { deviceId: d } : {}), ...(Number.isFinite(l) && l > 0 ? { limit: Math.floor(l) } : {}) })); return
       }
       if (method === 'PUT' && path === '/sessions/index') {
         const body = await readJson(req)

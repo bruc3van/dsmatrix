@@ -618,6 +618,7 @@ export interface KbSearchRow {
   readonly documentId: string
   readonly spaceId: string
   readonly relPath: string
+  readonly relPathLower?: string
   readonly title: string
   readonly tagsText: string
   readonly summaryText: string
@@ -688,12 +689,13 @@ function buildSearchSnippet(row: {
 
 export async function upsertKbDocumentSearch(db: Db, row: KbSearchRow): Promise<void> {
   const indexedSha = row.indexedSha256 ?? ''
+  const relPathLower = (row.relPathLower ?? row.relPath).toLowerCase()
   await db.run(
-    `INSERT INTO kb_document_search (tenant_id, document_id, space_id, rel_path, title, tags_text, summary_text, body_text, indexed_sha256, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+    `INSERT INTO kb_document_search (tenant_id, document_id, space_id, rel_path, rel_path_lower, title, tags_text, summary_text, body_text, indexed_sha256, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
      ON CONFLICT (tenant_id, document_id) DO UPDATE SET
-       space_id = $3, rel_path = $4, title = $5, tags_text = $6, summary_text = $7, body_text = $8, indexed_sha256 = $9, updated_at = $10`,
-    [row.tenantId, row.documentId, row.spaceId, row.relPath, row.title, row.tagsText, row.summaryText, row.bodyText, indexedSha, row.updatedAt],
+       space_id = $3, rel_path = $4, rel_path_lower = $5, title = $6, tags_text = $7, summary_text = $8, body_text = $9, indexed_sha256 = $10, updated_at = $11`,
+    [row.tenantId, row.documentId, row.spaceId, row.relPath, relPathLower, row.title, row.tagsText, row.summaryText, row.bodyText, indexedSha, row.updatedAt],
   )
   if (db.engine === 'sqlite') {
     await db.run('DELETE FROM kb_document_search_fts WHERE tenant_id = $1 AND document_id = $2', [row.tenantId, row.documentId])
@@ -767,7 +769,7 @@ export async function searchKbDocuments(
       if (cleanPrefix === '') continue
       const exactParam = pushBase(cleanPrefix)
       const likeParam = pushBase(escapeSqlLike(cleanPrefix) + '/%')
-      prefixParts.push(`(LOWER(s.rel_path) = ${exactParam} OR LOWER(s.rel_path) LIKE ${likeParam} ESCAPE '!')`)
+      prefixParts.push(`(s.rel_path_lower = ${exactParam} OR s.rel_path_lower LIKE ${likeParam} ESCAPE '!')`)
     }
     if (prefixParts.length > 0) {
       scopeClauses.push(`(s.space_id = ${spaceParam} AND (${prefixParts.join(' OR ')}))`)
@@ -781,7 +783,7 @@ export async function searchKbDocuments(
     if (cleanPrefix !== '') {
       const exactP = pushBase(cleanPrefix)
       const likeP = pushBase(escapeSqlLike(cleanPrefix) + '/%')
-      pathFilterSql = ` AND (LOWER(s.rel_path) = ${exactP} OR LOWER(s.rel_path) LIKE ${likeP} ESCAPE '!')`
+      pathFilterSql = ` AND (s.rel_path_lower = ${exactP} OR s.rel_path_lower LIKE ${likeP} ESCAPE '!')`
     }
   }
 

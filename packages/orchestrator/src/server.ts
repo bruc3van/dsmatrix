@@ -39,6 +39,7 @@ function sendJson(res: ServerResponse, status: number, payload: unknown, closeCo
     'content-type': 'application/json',
     'content-length': String(body.byteLength),
     'cache-control': 'no-store',
+    'x-dsmatrix-orchestrator': '1',
     ...(closeConnection ? { connection: 'close' } : {}),
   })
   res.end(body)
@@ -462,7 +463,7 @@ export function createOrchestratorServer(
         }
         const status = await driver.status(workspaceId)
         if (status === null) {
-          sendJson(res, 404, { error: 'not_found' })
+          sendJson(res, 404, { error: 'workspace_not_found' })
           return
         }
         sendJson(res, 200, status)
@@ -485,7 +486,7 @@ export function createOrchestratorServer(
       }
 
       req.resume()
-      sendJson(res, 404, { error: 'not_found' })
+      sendJson(res, 404, { error: 'route_not_found' })
     })().catch((err: unknown) => {
       const status = typeof (err as { status?: unknown })?.status === 'number'
         ? (err as { status: number }).status

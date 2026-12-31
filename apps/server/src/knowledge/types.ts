@@ -143,6 +143,7 @@ export interface KbSubmissionRow {
   user_id: string
   space_id: string
   rel_path: string
+  rel_path_lower?: string
   title: string
   mime_type: string
   sha256: string

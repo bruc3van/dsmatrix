@@ -381,12 +381,16 @@ export function registerAutomationAdminRoutes(router: Router, app: AppContext): 
     const userId = ctx.url.searchParams.get('userId')?.trim() || undefined
     const limit = parseBoundedInt(ctx.url.searchParams.get('limit'), 100, 1, 500)
     const offset = parseBoundedInt(ctx.url.searchParams.get('offset'), 0, 0, 100_000)
-    const [workspaces, orchestratorHealth, counts] = await Promise.all([
+    const [workspaces, total, orchestratorHealth, counts] = await Promise.all([
       webWorkspaceStore.listWorkspaces({
         ...(status !== undefined ? { status } : {}),
         ...(userId !== undefined ? { userId } : {}),
         limit,
         offset,
+      }),
+      webWorkspaceStore.countWorkspaces({
+        ...(status !== undefined ? { status } : {}),
+        ...(userId !== undefined ? { userId } : {}),
       }),
       getCachedOrchestratorHealth(),
       webWorkspaceStore.countActiveWorkspacesByKind(),
@@ -395,6 +399,10 @@ export function registerAutomationAdminRoutes(router: Router, app: AppContext): 
     sendJson(ctx.res, 200, {
       publicUrl: config.publicUrl,
       workspaces: enrichedWorkspaces,
+      total,
+      limit,
+      offset,
+      hasMore: offset + enrichedWorkspaces.length < total,
       orchestratorConfigured: orchestratorClient !== undefined,
       virtualDesktopConfigured: config.orchestrator?.virtualDesktopImage !== undefined,
       browserPoolConfigured: browserGateway.isConfigured(),

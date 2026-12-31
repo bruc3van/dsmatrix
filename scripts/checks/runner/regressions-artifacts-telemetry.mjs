@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { registerReviewRc14RunnerTests } from './review-rc14-regressions.mjs'
 import { generateKeyPairSync, randomBytes } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -419,4 +420,6 @@ export function registerRegressionsArtifactsTelemetryTests() {
       rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
   })
+
+  registerReviewRc14RunnerTests()
 }

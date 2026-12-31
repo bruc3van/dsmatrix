@@ -1,3 +1,4 @@
+import { registerReviewRc14AutomationTests } from './review-rc14-regressions.mjs'
 import assert from 'node:assert/strict'
 import { generateKeyPairSync, randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -177,4 +178,6 @@ export function registerDepartmentMissingTests({ reqJson }) {
       rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
   })
+
+  registerReviewRc14AutomationTests()
 }

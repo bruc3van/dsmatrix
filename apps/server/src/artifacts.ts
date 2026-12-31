@@ -362,6 +362,12 @@ export async function runAutomationRetention(
            AND status IN ('succeeded', 'failed', 'timed_out', 'cancelled', 'handed_off')
            AND finished_at IS NOT NULL
            AND finished_at < $2
+           AND NOT EXISTS (
+             SELECT 1 FROM task_run_post_actions pa
+             WHERE pa.tenant_id = task_runs.tenant_id
+               AND pa.run_id = task_runs.id
+               AND pa.status = 'pending'
+           )
          LIMIT ${String(DELETE_BATCH_SIZE)}`,
         [tenantId, cutoff],
       )
@@ -374,10 +380,22 @@ export async function runAutomationRetention(
         await db.run(`DELETE FROM run_input_attachments WHERE tenant_id = $1 AND run_id IN (${placeholders})`, [tenantId, ...slice])
         await db.run(`DELETE FROM kb_run_tokens WHERE tenant_id = $1 AND run_id IN (${placeholders})`, [tenantId, ...slice])
         await db.run(`DELETE FROM proxy_keys WHERE tenant_id = $1 AND run_id IN (${placeholders})`, [tenantId, ...slice])
+        await db.run(`DELETE FROM task_run_post_actions WHERE tenant_id = $1 AND run_id IN (${placeholders})`, [tenantId, ...slice])
         deletedRuns += await db.run(`DELETE FROM task_runs WHERE tenant_id = $1 AND id IN (${placeholders})`, [tenantId, ...slice])
       }
       if (rows.length < DELETE_BATCH_SIZE) break
     }
+    await db.run(
+      `DELETE FROM task_run_post_actions
+       WHERE tenant_id = $1
+         AND status IN ('done', 'failed')
+         AND NOT EXISTS (
+           SELECT 1 FROM task_runs r
+           WHERE r.tenant_id = task_run_post_actions.tenant_id
+             AND r.id = task_run_post_actions.run_id
+         )`,
+      [tenantId],
+    )
     for (;;) {
       const oldApprovals = await db.all<{ id: string }>(
         `SELECT id FROM approval_requests

@@ -9,19 +9,157 @@ export type ExecutionDrawerSpec =
   | { kind: 'single'; runId: string; fallbackRun?: MemberRunItem }
   | { kind: 'im_group'; key: string; imProvider: string | null; dshSessionId: string | null; runIds: string[]; fallbackRuns: readonly MemberRunItem[] }
 
+export interface PaginatedListState<T> {
+  items: T[]
+  hasMore: boolean
+  nextCursor: string | null
+}
+
+export function createEmptyPaginatedList<T>(): PaginatedListState<T> {
+  return { items: [], hasMore: false, nextCursor: null }
+}
+
+export function reconcileFirstPageWithBoundary<T extends { id: string }>(
+  prev: readonly T[],
+  incoming: readonly T[],
+  pageSize: number,
+  sortCompare?: (a: T, b: T) => number,
+  preserveTail = false,
+): { items: T[]; resetCursor: boolean } {
+  if ((!preserveTail && prev.length <= pageSize) || prev.length === 0 || incoming.length === 0) {
+    const items = [...incoming]
+    if (sortCompare !== undefined) items.sort(sortCompare)
+    return { items, resetCursor: true }
+  }
+  const incomingIds = new Set(incoming.map((item) => item.id))
+  let lastOverlapIdx = -1
+  for (let i = 0; i < prev.length; i += 1) {
+    const item = prev[i]
+    if (item !== undefined && incomingIds.has(item.id)) {
+      lastOverlapIdx = i
+    }
+  }
+  if (lastOverlapIdx < 0) {
+    const items = [...incoming]
+    if (sortCompare !== undefined) items.sort(sortCompare)
+    return { items, resetCursor: true }
+  }
+  const deeper = prev.slice(lastOverlapIdx + 1).filter((item) => !incomingIds.has(item.id))
+  const combined = [...incoming, ...deeper]
+  if (sortCompare !== undefined) {
+    combined.sort(sortCompare)
+  }
+  return { items: combined, resetCursor: false }
+}
+
 export function reconcileFirstPage<T extends { id: string }>(
   prev: readonly T[],
   incoming: readonly T[],
   pageSize: number,
   sortCompare?: (a: T, b: T) => number,
 ): T[] {
-  const incomingIds = new Set(incoming.map((item) => item.id))
-  const deeper = prev.slice(pageSize).filter((item) => !incomingIds.has(item.id))
-  const combined = [...incoming, ...deeper]
-  if (sortCompare !== undefined) {
-    combined.sort(sortCompare)
+  return reconcileFirstPageWithBoundary(prev, incoming, pageSize, sortCompare).items
+}
+
+export function applyFirstPageRefresh<T extends { id: string }>(
+  prev: PaginatedListState<T>,
+  incoming: readonly T[],
+  incomingHasMore: boolean,
+  incomingNextCursor: string | null,
+  pageSize: number,
+  options: { background: boolean; loadingMore: boolean; sortCompare?: (a: T, b: T) => number },
+): PaginatedListState<T> {
+  const shouldPreserve = options.background && (prev.items.length > pageSize || options.loadingMore)
+  if (!shouldPreserve) {
+    const items = [...incoming]
+    if (options.sortCompare !== undefined) items.sort(options.sortCompare)
+    return { items, hasMore: incomingHasMore, nextCursor: incomingNextCursor }
   }
-  return combined
+  const merged = reconcileFirstPageWithBoundary(
+    prev.items,
+    incoming,
+    pageSize,
+    options.sortCompare,
+    options.loadingMore,
+  )
+  if (merged.resetCursor) {
+    // Keep existing items and cursor intact while a cursor-based load-more is still in flight.
+    if (options.loadingMore) return prev
+    return { items: merged.items, hasMore: incomingHasMore, nextCursor: incomingNextCursor }
+  }
+  return { items: merged.items, hasMore: prev.hasMore, nextCursor: prev.nextCursor }
+}
+
+export function applyLoadMorePage<T extends { id: string }>(
+  prev: PaginatedListState<T>,
+  incoming: readonly T[],
+  incomingHasMore: boolean,
+  incomingNextCursor: string | null,
+): PaginatedListState<T> {
+  return {
+    items: appendUniqueById(prev.items, incoming),
+    hasMore: incomingHasMore,
+    nextCursor: incomingNextCursor,
+  }
+}
+
+export interface RunsRefreshResponseLike {
+  ok: boolean
+  error?: string
+  runs?: MemberRunItem[]
+  ownedServiceRuns?: MemberRunItem[]
+  hasMore?: boolean
+  nextCursor?: string | null
+  ownedServiceHasMore?: boolean
+  ownedServiceNextCursor?: string | null
+}
+
+export interface RunsRefreshOutcome {
+  runsOk: boolean
+  ownedRunsOk: boolean
+  runsError: string | null
+  ownedRunsError: string | null
+  nextRuns: MemberRunItem[]
+  nextRunsHasMore: boolean
+  nextRunsCursor: string | null
+  nextOwnedServiceRuns: MemberRunItem[]
+  nextOwnedHasMore: boolean
+  nextOwnedCursor: string | null
+}
+
+export function resolveRunsRefreshOutcome(params: {
+  runsRes: RunsRefreshResponseLike | undefined
+  svcRunsRes: RunsRefreshResponseLike | undefined
+  separateServiceFetch: boolean
+  t: TranslateFn
+}): RunsRefreshOutcome {
+  const { runsRes, svcRunsRes, separateServiceFetch, t } = params
+  const effectiveSvcRes = separateServiceFetch ? svcRunsRes : runsRes
+  const svcFailed = effectiveSvcRes !== undefined && !effectiveSvcRes.ok
+  const runsFailed = runsRes !== undefined && !runsRes.ok
+  const nextOwnedServiceRuns = !svcFailed && Array.isArray(effectiveSvcRes?.ownedServiceRuns)
+    ? effectiveSvcRes.ownedServiceRuns
+    : []
+  const rawOwnedForDedupe = runsRes !== undefined && runsRes.ok && Array.isArray(runsRes.ownedServiceRuns)
+    ? runsRes.ownedServiceRuns
+    : []
+  const ownedSvcRunIds = new Set([...rawOwnedForDedupe, ...nextOwnedServiceRuns].map((r) => r.id))
+  const rawNextRuns = !runsFailed && Array.isArray(runsRes?.runs) ? runsRes.runs : []
+  const nextRuns = rawNextRuns.filter((r) => !ownedSvcRunIds.has(r.id))
+  return {
+    runsOk: runsRes !== undefined && runsRes.ok,
+    ownedRunsOk: effectiveSvcRes !== undefined && effectiveSvcRes.ok,
+    runsError: runsFailed ? formatWorkbenchError(runsRes.error, t, 'wb.exec.loadFail') : null,
+    ownedRunsError: svcFailed ? formatWorkbenchError(effectiveSvcRes.error, t, 'wb.exec.loadFail') : null,
+    nextRuns,
+    nextRunsHasMore: runsRes?.hasMore === true,
+    nextRunsCursor: typeof runsRes?.nextCursor === 'string' && runsRes.nextCursor !== '' ? runsRes.nextCursor : null,
+    nextOwnedServiceRuns,
+    nextOwnedHasMore: effectiveSvcRes?.ownedServiceHasMore === true,
+    nextOwnedCursor: typeof effectiveSvcRes?.ownedServiceNextCursor === 'string' && effectiveSvcRes.ownedServiceNextCursor !== ''
+      ? effectiveSvcRes.ownedServiceNextCursor
+      : null,
+  }
 }
 
 export function appendUniqueById<T extends { id: string }>(prev: readonly T[], incoming: readonly T[]): T[] {

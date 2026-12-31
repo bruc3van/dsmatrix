@@ -33,6 +33,7 @@ export function createAutomationRunsLeaseOps(base: AutomationBaseContext, shared
     listOwnedServiceAccounts,
     revokeRunCredentials,
     summarizeRunUsage,
+    updateJobLastRunStatus,
   } = shared
 
   async function listRuns(filter: {
@@ -515,6 +516,9 @@ export function createAutomationRunsLeaseOps(base: AutomationBaseContext, shared
       )
       if (updated === 1) {
         cancelledDirectly = true
+        if (run.job_id !== null) {
+          await updateJobLastRunStatus(db, run.job_id, run, 'cancelled', now)
+        }
       } else {
         const latest = await getRun(runId)
         if (latest === undefined) throw new HttpError(404, 'run_not_found')
@@ -557,10 +561,7 @@ export function createAutomationRunsLeaseOps(base: AutomationBaseContext, shared
             [usage.inputTokens, usage.cacheReadTokens, usage.outputTokens, usage.costMicros, usage.mcpCalls, tenantId, runId],
           )
           if (run.job_id !== null) {
-            await db.run(
-              "UPDATE scheduled_jobs SET last_run_at = $1, last_run_status = 'cancelled', updated_at = $1 WHERE tenant_id = $2 AND id = $3",
-              [now, tenantId, run.job_id],
-            )
+            await updateJobLastRunStatus(db, run.job_id, run, 'cancelled', now)
           }
         }
       }
@@ -632,10 +633,7 @@ export function createAutomationRunsLeaseOps(base: AutomationBaseContext, shared
           await approvalStore.cancelPendingApprovalsForRun(run.id, reason, now)
         }
         if (run.job_id !== null) {
-          await db.run(
-            "UPDATE scheduled_jobs SET last_run_at = $1, last_run_status = 'cancelled', updated_at = $1 WHERE tenant_id = $2 AND id = $3",
-            [now, tenantId, run.job_id],
-          )
+          await updateJobLastRunStatus(db, run.job_id, run, 'cancelled', now)
         }
         emitRunTerminal(await getRun(run.id))
       } catch (cancelErr) {
@@ -686,10 +684,7 @@ export function createAutomationRunsLeaseOps(base: AutomationBaseContext, shared
           await approvalStore.cancelPendingApprovalsForRun(run.id, normalizedReason, now)
         }
         if (run.job_id !== null) {
-          await db.run(
-            "UPDATE scheduled_jobs SET last_run_at = $1, last_run_status = 'cancelled', updated_at = $1 WHERE tenant_id = $2 AND id = $3",
-            [now, tenantId, run.job_id],
-          )
+          await updateJobLastRunStatus(db, run.job_id, run, 'cancelled', now)
         }
         await store.audit({
           actorType: 'user',
@@ -724,7 +719,7 @@ export function createAutomationRunsLeaseOps(base: AutomationBaseContext, shared
     const placeholders = affectedUserIds.map((_, idx) => '$' + String(idx + 3)).join(', ')
     const now = Date.now()
     const pausedJobs = await db.run(
-      `UPDATE scheduled_jobs SET enabled = 0, next_run_at = NULL, updated_at = $1 WHERE tenant_id = $2 AND owner_user_id IN (${placeholders}) AND enabled = 1`,
+      `UPDATE scheduled_jobs SET enabled = 0, next_run_at = NULL, schedule_version = schedule_version + 1, updated_at = $1 WHERE tenant_id = $2 AND owner_user_id IN (${placeholders}) AND enabled = 1`,
       [now, tenantId, ...affectedUserIds],
     )
     const activeRuns = await db.all<TaskRunRow>(
@@ -740,7 +735,10 @@ export function createAutomationRunsLeaseOps(base: AutomationBaseContext, shared
       if (approvalStore !== undefined) {
         await approvalStore.cancelPendingApprovalsForRun(run.id, 'owner_offboarded', now)
       }
-      if (offboardUpdated === 1) emitRunTerminal(await getRun(run.id))
+      if (offboardUpdated === 1) {
+        if (run.job_id !== null) await updateJobLastRunStatus(db, run.job_id, run, 'cancelled', now)
+        emitRunTerminal(await getRun(run.id))
+      }
     }
     const reassignedIds = approvalStore !== undefined
       ? await approvalStore.reassignApprovalsForOffboard(ownerUserId)

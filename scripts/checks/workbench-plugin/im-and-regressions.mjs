@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { runReviewRc14WorkbenchRegressions } from './review-rc14-regressions.mjs'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -871,4 +872,5 @@ export async function runImAndRegressionsPhase(_ctx) {
 
         console.log('✓ real upstream Cordis Context activation verified for @dsmatrix/workbench-plugin (desktop sibling connection, absent connection, Web mode, and enterprise panel remount)')
       }
+      await runReviewRc14WorkbenchRegressions()
 }

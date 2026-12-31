@@ -196,12 +196,19 @@ export function createAutomationRunnerOps(base: AutomationBaseContext, shared: A
     pathWithQuery: string,
     body: string,
     now = Date.now(),
+    options?: { allowDisabled?: boolean },
   ): Promise<RunnerRow> {
     if (runnerId === undefined || runnerId === '' || proof === undefined || proof === '') {
       throw new HttpError(401, 'unauthorized', 'runner identity and proof headers required')
     }
     const runner = await getRunner(runnerId)
-    if (runner === undefined || runner.status !== 'active') {
+    if (runner === undefined || runner.status === 'revoked') {
+      throw new HttpError(401, 'runner_revoked', 'runner is revoked')
+    }
+    if (runner.status === 'disabled' && options?.allowDisabled !== true) {
+      throw new HttpError(403, 'runner_disabled', 'runner is disabled')
+    }
+    if (runner.status !== 'active' && !(runner.status === 'disabled' && options?.allowDisabled === true)) {
       throw new HttpError(401, 'runner_revoked', 'runner is not active')
     }
     const { key } = parseEd25519Spki(runner.public_key)
@@ -251,6 +258,9 @@ export function createAutomationRunnerOps(base: AutomationBaseContext, shared: A
         if (updated === 1) {
           if (approvalStore !== undefined) {
             await approvalStore.cancelPendingApprovalsForRun(run.id, 'runner_revoked', now)
+          }
+          if (run.job_id !== null) {
+            await shared.updateJobLastRunStatus(db, run.job_id, run, 'cancelled', now)
           }
           emitRunTerminal(await getRun(run.id))
         }

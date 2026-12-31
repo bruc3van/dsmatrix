@@ -252,9 +252,14 @@ export async function runRunnerDaemon(options: DaemonOptions): Promise<ExecuteRu
           throw pollErr
         }
         if (options.once === true) throw pollErr
-        const waitMs = pollBackoffMs
-        pollBackoffMs = Math.min(30_000, pollBackoffMs * 2)
-        console.warn('[dsmatrix-runner] poll failed, retrying in', waitMs, 'ms:', pollErr instanceof Error ? pollErr.message : String(pollErr))
+        const isDisabled = pollErr instanceof RunnerPollHttpError && pollErr.code === 'runner_disabled'
+        const waitMs = isDisabled ? Math.max(pollBackoffMs, 5_000) : pollBackoffMs
+        pollBackoffMs = Math.min(30_000, waitMs * 2)
+        if (isDisabled) {
+          console.warn('[dsmatrix-runner] runner is disabled by administrator; backing off poll for', waitMs, 'ms')
+        } else {
+          console.warn('[dsmatrix-runner] poll failed, retrying in', waitMs, 'ms:', pollErr instanceof Error ? pollErr.message : String(pollErr))
+        }
         await sleep(waitMs)
         continue
       }

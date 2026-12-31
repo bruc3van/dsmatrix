@@ -7,7 +7,7 @@ import type {
 import { newId } from '../crypto.ts'
 import { deleteKbDocumentSearch, upsertKbDocumentSearch, type Db, type Param } from '../db.ts'
 import { HttpError } from '../http.ts'
-import { extractSearchableText } from '../kb-text-extract.ts'
+import { extractSearchableTextDetailed } from '../kb-text-extract.ts'
 import type { User } from '../store.ts'
 import type { KnowledgeBlobOps } from './blob-storage.ts'
 import type { KnowledgeCoreHelpers } from './core-helpers.ts'
@@ -151,6 +151,7 @@ export function createKnowledgeDocumentOps(
       expectedVersion?: number
       expectedRevision?: number
       bodyText?: string
+      indexedSha256?: string
       changeRevision?: number
       actorId: string
       now: number
@@ -199,11 +200,12 @@ export function createKnowledgeDocumentOps(
         documentId: existing.id,
         spaceId: input.spaceId,
         relPath: input.relPath,
+        relPathLower: input.relPathLower,
         title: input.title,
         tagsText: parseTags(tagsJson).join(' '),
         summaryText: summary ?? '',
         bodyText: input.bodyText ?? '',
-        indexedSha256: input.digest,
+        indexedSha256: input.indexedSha256 ?? input.digest,
         updatedAt: input.now,
       })
       await pruneVersions(tx, existing.id)
@@ -250,11 +252,12 @@ export function createKnowledgeDocumentOps(
       documentId: id,
       spaceId: input.spaceId,
       relPath: input.relPath,
+      relPathLower: input.relPathLower,
       title: input.title,
       tagsText: (input.tags ?? []).join(' '),
       summaryText: input.summary ?? '',
       bodyText: input.bodyText ?? '',
-      indexedSha256: input.digest,
+      indexedSha256: input.indexedSha256 ?? input.digest,
       updatedAt: input.now,
     })
     await recomputeSpaceManifest(tx, input.spaceId, input.now, nextRev)
@@ -278,6 +281,8 @@ export function createKnowledgeDocumentOps(
     staged?: StagedBlob
     actorId: string
     bumpRevision?: boolean
+    beforeCommitInTx?: (tx: Db, now: number) => Promise<void>
+    afterCommitInTx?: (tx: Db, saved: { document: KbDocumentRow; created: boolean }, now: number) => Promise<void>
   }): Promise<{ document: KbDocumentRow; created: boolean }> {
     const normalized = normalizeRelPath(input.relPath)
     assertNoNul(input.title, 'invalid_kb_title')
@@ -292,11 +297,14 @@ export function createKnowledgeDocumentOps(
     const sizeBytes = input.staged !== undefined ? input.staged.sizeBytes : (input.sizeBytes ?? 0)
     const extractSource = input.staged !== undefined ? input.staged.tmpPath : (SHA256_RE.test(digest) ? blobPath(digest) : '')
     // Extract text before entering the DB transaction so large/Office documents never hold row locks.
-    const bodyText = extractSource !== '' ? await extractSearchableText(extractSource, normalized.relPath) : ''
+    const extracted = extractSource !== '' ? await extractSearchableTextDetailed(extractSource, normalized.relPath) : { status: 'ok' as const, text: '' }
+    const bodyText = extracted.status === 'ok' ? extracted.text : ''
+    const indexedSha256 = extracted.status === 'read_error' ? '' : digest
     const limits = input.staged !== undefined ? await tenantLimits() : undefined
     const now = Date.now()
     const result = await db.transaction(async (tx) => {
       await lockSpace(tx, tenantId, input.spaceId)
+      if (input.beforeCommitInTx !== undefined) await input.beforeCommitInTx(tx, now)
       await assertSpaceActiveForWrite(tx, input.spaceId)
       const saved = await upsertDocumentInTx(tx, {
         spaceId: input.spaceId,
@@ -312,6 +320,7 @@ export function createKnowledgeDocumentOps(
         ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
         ...(input.expectedRevision !== undefined ? { expectedRevision: input.expectedRevision } : {}),
         bodyText,
+        indexedSha256,
         actorId: input.actorId,
         now,
       })
@@ -319,6 +328,7 @@ export function createKnowledgeDocumentOps(
         await commitStagedBlobInTx(tx, input.staged, limits.quotaBytes, now)
       }
       if (input.bumpRevision !== false) await store.bumpKbRevision(tx)
+      if (input.afterCommitInTx !== undefined) await input.afterCommitInTx(tx, saved, now)
       return saved
     }, { isolation: 'read_committed' })
     if (input.staged !== undefined) {
@@ -573,9 +583,11 @@ export function createKnowledgeDocumentOps(
           'SELECT * FROM kb_document_versions WHERE tenant_id = $1 AND document_id = $2 AND version = $3',
           [tenantId, docId, targetVersion],
         )
-    const bodyText = preDoc !== undefined && preSnapshot !== undefined && SHA256_RE.test(preSnapshot.sha256)
-      ? await extractSearchableText(blobPath(preSnapshot.sha256), preDoc.rel_path)
-      : ''
+    const extracted = preDoc !== undefined && preSnapshot !== undefined && SHA256_RE.test(preSnapshot.sha256)
+      ? await extractSearchableTextDetailed(blobPath(preSnapshot.sha256), preDoc.rel_path)
+      : ({ status: 'ok' as const, text: '' })
+    const bodyText = extracted.status === 'ok' ? extracted.text : ''
+    const extractReadFailed = extracted.status === 'read_error'
     const now = Date.now()
     const updated = await db.transaction(async (tx) => {
       const target = await tx.get<KbDocumentRow>('SELECT * FROM kb_documents WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL', [tenantId, docId])
@@ -646,7 +658,7 @@ export function createKnowledgeDocumentOps(
         tagsText: parseTags(existing.tags).join(' '),
         summaryText: existing.summary ?? '',
         bodyText: preExtMatches ? bodyText : '',
-        indexedSha256: preExtMatches ? snapshot.sha256 : '',
+        indexedSha256: preExtMatches && !extractReadFailed ? snapshot.sha256 : '',
         updatedAt: now,
       })
       await tx.run('UPDATE kb_blobs SET last_referenced_at = $1 WHERE tenant_id = $2 AND sha256 = $3', [now, tenantId, snapshot.sha256])

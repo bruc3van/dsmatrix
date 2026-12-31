@@ -378,6 +378,11 @@ async function extractOpenXmlFromReader(reader: RandomAccessReader, ext: string)
   return truncateUtf8(parts.join('\n'), MAX_SEARCH_BODY_BYTES)
 }
 
+export type ExtractTextResult =
+  | { readonly status: 'ok'; readonly text: string }
+  | { readonly status: 'unsupported' }
+  | { readonly status: 'read_error'; readonly code?: string }
+
 export async function extractSearchableTextFromBuffer(buf: Buffer, relPath: string): Promise<string> {
   const ext = extname(relPath).toLowerCase()
   if (OPENXML_EXTENSIONS.has(ext)) {
@@ -399,33 +404,66 @@ export async function extractSearchableTextFromBuffer(buf: Buffer, relPath: stri
   return truncateUtf8(safeSlice.toString('utf8'), MAX_SEARCH_BODY_BYTES)
 }
 
-export async function extractSearchableText(filePath: string, relPath: string): Promise<string> {
+export async function extractSearchableTextDetailed(filePath: string, relPath: string): Promise<ExtractTextResult> {
   const ext = extname(relPath).toLowerCase()
-  if (!TEXT_EXTENSIONS.has(ext) && !OPENXML_EXTENSIONS.has(ext)) return ''
+  if (!TEXT_EXTENSIONS.has(ext) && !OPENXML_EXTENSIONS.has(ext)) {
+    return { status: 'unsupported' }
+  }
+  let info: Awaited<ReturnType<typeof stat>>
   try {
-    const info = await stat(filePath)
-    if (!info.isFile() || info.size === 0) return ''
+    info = await stat(filePath)
+  } catch (err) {
+    const code = typeof err === 'object' && err !== null && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+      ? (err as { code: string }).code
+      : undefined
+    return { status: 'read_error', ...(code !== undefined ? { code } : {}) }
+  }
+  if (!info.isFile()) return { status: 'read_error', code: 'NOT_A_FILE' }
+  if (info.size === 0) return { status: 'ok', text: '' }
+  let fh: Awaited<ReturnType<typeof open>>
+  try {
+    fh = await open(filePath, 'r')
+  } catch (err) {
+    const code = typeof err === 'object' && err !== null && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+      ? (err as { code: string }).code
+      : undefined
+    return { status: 'read_error', ...(code !== undefined ? { code } : {}) }
+  }
+  try {
     if (OPENXML_EXTENSIONS.has(ext)) {
-      const fh = await open(filePath, 'r')
       try {
-        return await extractOpenXmlFromReader({
+        const text = await extractOpenXmlFromReader({
           size: info.size,
           readSlice: (offset, length) => readHandleSlice(fh, offset, length),
         }, ext)
-      } finally {
-        await fh.close()
+        return { status: 'ok', text }
+      } catch (err) {
+        const code = typeof err === 'object' && err !== null && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+          ? (err as { code: string }).code
+          : undefined
+        if (code !== undefined && /^(?:ENOENT|EACCES|EPERM|EIO|EMFILE|ENFILE|EBUSY|EAGAIN|ESTALE)$/u.test(code)) {
+          return { status: 'read_error', code }
+        }
+        return { status: 'unsupported' }
       }
     }
     const readBytes = Math.min(info.size, MAX_SEARCH_BODY_BYTES + 1)
-    const fh = await open(filePath, 'r')
-    try {
-      const buf = await readHandleSlice(fh, 0, readBytes)
-      return await extractSearchableTextFromBuffer(buf, relPath)
-    } finally {
-      await fh.close()
-    }
-  } catch (_extractFailed) {
-    // Missing or unreadable blob degrades to metadata-only indexing without blocking writes.
-    return ''
+    const buf = await readHandleSlice(fh, 0, readBytes)
+    const clipped = buf.length > MAX_SEARCH_BODY_BYTES ? buf.subarray(0, MAX_SEARCH_BODY_BYTES) : buf
+    if (clipped.includes(0)) return { status: 'unsupported' }
+    const safeSlice = buf.length >= MAX_SEARCH_BODY_BYTES ? stripIncompleteTrailingUtf8(clipped) : clipped
+    return { status: 'ok', text: truncateUtf8(safeSlice.toString('utf8'), MAX_SEARCH_BODY_BYTES) }
+  } catch (err) {
+    const code = typeof err === 'object' && err !== null && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+      ? (err as { code: string }).code
+      : undefined
+    return { status: 'read_error', ...(code !== undefined ? { code } : {}) }
+  } finally {
+    await fh.close().catch(() => undefined)
   }
+}
+
+export async function extractSearchableText(filePath: string, relPath: string): Promise<string> {
+  const res = await extractSearchableTextDetailed(filePath, relPath)
+  return res.status === 'ok' ? res.text : ''
 }
