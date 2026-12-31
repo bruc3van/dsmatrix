@@ -264,16 +264,20 @@ export function registerHostSessionAndExecutorTests() {
       const preSubmitAc = new AbortController()
       const preSubmitPromise = bridge.dispatchHostRun(
         { runId: 'run-host-cancel-before-prompt', dshSessionId: 'sess-host-1', prompt: 'cancel before prompt' },
-        { signal: preSubmitAc.signal, killGraceMs: 250 },
+        { signal: preSubmitAc.signal, killGraceMs: 5_000 },
       )
       await agentResolveEntered
+      const promptCountBeforePreSubmit = promptCalls.length
       preSubmitAc.abort()
-      await new Promise((r) => setImmediate(r))
+      // Traverse at least one full libuv poll phase after writing the SSE cancel frame so host-session-runner receives it before resolveAgent settles.
+      await new Promise((r) => setTimeout(r, 40))
+      await new Promise((r) => setTimeout(r, 40))
       assert.equal(cancelCalls.length, 0, 'cancelling before prompt submission must not interrupt an active interactive turn')
       releaseResolveAgent()
       resolveAgentHook = null
       const preSubmitRes = await preSubmitPromise
       assert.equal(preSubmitRes.cancelled, true)
+      assert.equal(promptCalls.length, promptCountBeforePreSubmit, 'cancelled pre-prompt run must not submit controller.prompt')
       assert.equal(cancelCalls.length, 0, 'pre-prompt cancellation must complete without calling controller.cancel')
 
       // (a3c) Interactive user/message & turn/start for another rpcId must not clear queued removal for our pending inbox item.
