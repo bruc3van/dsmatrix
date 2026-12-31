@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -1065,6 +1065,118 @@ async function main() {
     assert.equal(entAskCount, 1)
     entSessGuard?.dispose()
     await entSessCtx.fiber.dispose()
+
+    // 6. Missing `workingDirectory` service must not throw `cannot get property "workingDirectory" without inject`
+    const noWdHome = join(tempRoot, 'no-wd-personal-home')
+    const noWdSafeFile = join(workspaceDir, 'safe-note.txt')
+    mkdirSync(noWdHome, { recursive: true })
+    writeFileSync(noWdSafeFile, 'safe content without workingDirectory service\n')
+    const noWdCtx = await mountToolsContext()
+    let noWdAskCount = 0
+    await noWdCtx.plugin({
+      name: 'test-no-wd-approval',
+      apply(c) {
+        c.provide('approval', {
+          config: { policy: 'ask' },
+          overrideOf: () => 'ask',
+          request: async () => { noWdAskCount += 1; return 'rejected' },
+        })
+      },
+    }).await()
+    noWdCtx.tools.register({
+      name: 'read',
+      description: 'read file',
+      parameters: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] },
+      output: simpleOutput,
+      execute: async () => ({ ok: true, content: 'safe content' }),
+    })
+    let noWdGuard
+    await noWdCtx.plugin({
+      name: 'test-guard-no-wd',
+      apply(c) {
+        noWdGuard = applySecurityGuard(c, { enterprise: false, clientHome: noWdHome }, { homeDir, pollIntervalMs: 40 })
+      },
+    }).await()
+    const noWdAgent = { ...testAgent, workingDirectory: workspaceDir }
+    const noWdSafeRes = await noWdCtx.tools.execute({
+      calls: [{ callId: 'no_wd_safe_1', name: 'read', arguments: { file_path: noWdSafeFile } }],
+      agent: noWdAgent,
+      signal: testSignal,
+    })
+    assert.equal(noWdSafeRes.results[0].result.isError, false, 'read of safe workspace file must succeed without workingDirectory service')
+    assert.equal(noWdAskCount, 0)
+    const noWdEnvRes = await noWdCtx.tools.execute({
+      calls: [{ callId: 'no_wd_env_1', name: 'read', arguments: { file_path: envFilePath } }],
+      agent: noWdAgent,
+      signal: testSignal,
+    })
+    assert.equal(noWdEnvRes.results[0].result.isError, true, 'read of .env file must still be blocked without workingDirectory service')
+    assert.equal(noWdAskCount, 1)
+
+    // 7. Guard ToolErrorInfo contract & company-skill tool schema/ToolCallKind alignment with upstream tools/PTC.
+    const noWdDenyDecision = await noWdCtx.waterfall('tools/pre-execute', {
+      name: 'read',
+      arguments: { file_path: join(homeDir, '.ssh', 'id_rsa') },
+      agent: noWdAgent,
+      signal: testSignal,
+    }, () => ({ kind: 'allow' }))
+    assert.equal(noWdDenyDecision.kind, 'deny')
+    assert.equal(noWdDenyDecision.info?.name, 'SecurityPolicyError')
+    assert.equal(typeof noWdDenyDecision.info?.code, 'string')
+    assert.ok(noWdDenyDecision.info.code.length > 0)
+    assert.equal(typeof noWdDenyDecision.info?.reason, 'string')
+    const noWdAskDecision = await noWdCtx.waterfall('tools/pre-execute', {
+      name: 'read',
+      arguments: { file_path: envFilePath },
+      agent: noWdAgent,
+      signal: testSignal,
+    }, () => ({ kind: 'allow' }))
+    assert.equal(noWdAskDecision.kind, 'ask')
+    assert.equal('info' in noWdAskDecision, false, 'ask decision must not carry ToolErrorInfo')
+
+    const upstreamRoot = resolve(import.meta.dirname, '..', 'upstream', 'deepseek-harness')
+    const { assertObjectJsonSchema } = await import(pathToFileURL(join(upstreamRoot, 'packages', 'core', 'tools', 'lib', 'index.js')).href)
+    const { jsonSchemaToTs } = await import(pathToFileURL(join(upstreamRoot, 'packages', 'core', 'tool-registry-ptc', 'lib', 'index.js')).href)
+    const skillToolDef = createCompanySkillToolDefinition(() => undefined, { serverUrl: 'http://127.0.0.1:1', credential: 'tok' })
+    assertObjectJsonSchema(skillToolDef.parameters, 'dsmatrix_company_skill')
+    const tsType = jsonSchemaToTs(skillToolDef.parameters)
+    assert.notEqual(tsType.trim(), 'unknown', 'company skill schema must not degrade to unknown in PTC')
+    assert.ok(tsType.includes('action') && tsType.includes('offset') && tsType.includes('limit'))
+    assert.equal(skillToolDef.presentCall({ action: 'submit_skill' }).kind, 'edit')
+    assert.equal(skillToolDef.presentCall({ action: 'list_company_skills' }).kind, 'read')
+
+    // 8. Transient ENOENT during active writer lock preserves in-memory session allowances; missing/stale lock fails closed.
+    const transientHome = join(tempRoot, 'transient-enoent-home')
+    mkdirSync(transientHome, { recursive: true })
+    const transientCtx = await mountToolsContext()
+    const transientGuard = applySecurityGuard(transientCtx, { enterprise: false, clientHome: transientHome }, { homeDir, pollIntervalMs: 500 })
+    const transientStateFile = join(transientHome, '.security-session-state.json')
+    const transientLockFile = `${transientStateFile}.lock`
+    try {
+      transientGuard.rememberPath(envFilePath, envFilePath, 'builtin.env.file')
+      assert.equal(transientGuard.getSessionAllowances().paths.length, 1)
+      writeFileSync(transientLockFile, String(process.pid), { mode: 0o600 })
+      rmSync(transientStateFile, { force: true })
+      transientGuard.reloadSessionAllowances()
+      assert.equal(transientGuard.getSessionAllowances().paths.length, 1, 'active writer lock ENOENT gap must preserve in-memory allowances')
+      const staleDate = new Date(Date.now() - 20_000)
+      utimesSync(transientLockFile, staleDate, staleDate)
+      transientGuard.reloadSessionAllowances()
+      assert.equal(transientGuard.getSessionAllowances().paths.length, 0, 'stale writer lock with missing state file must clear fail-closed')
+      rmSync(transientLockFile, { force: true })
+      transientGuard.rememberPath(envFilePath, envFilePath, 'builtin.env.file')
+      assert.equal(transientGuard.getSessionAllowances().paths.length, 1)
+      rmSync(transientStateFile, { force: true })
+      transientGuard.reloadSessionAllowances()
+      assert.equal(transientGuard.getSessionAllowances().paths.length, 0, 'genuine deletion without lock must clear fail-closed')
+    } finally {
+      rmSync(transientLockFile, { force: true })
+      transientGuard.dispose()
+      await transientCtx.fiber.dispose()
+    }
+
+    noWdGuard?.dispose()
+    await noWdCtx.fiber.dispose()
 
     guardRuntime?.dispose()
     await rootCtx.fiber.dispose()

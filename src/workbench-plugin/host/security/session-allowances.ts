@@ -3,15 +3,64 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
-  renameSync,
   rmSync,
   statSync,
   watch,
-  writeFileSync,
   type FSWatcher,
 } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
+import { writeAtomicFile } from '../../../pro/atomic-file.ts'
 import { withQueueFileLock } from './audit-log.ts'
+
+const TRANSIENT_READ_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
+const TRANSIENT_ENOENT_RETRY_DELAYS_MS = [10, 20, 40] as const
+const ACTIVE_WRITE_LOCK_MAX_AGE_MS = 10_000
+const RETRY_WAIT_ARRAY = new Int32Array(new SharedArrayBuffer(4))
+
+function sleepSync(ms: number): void {
+  Atomics.wait(RETRY_WAIT_ARRAY, 0, 0, ms)
+}
+
+function isFreshWriteLockPresent(filePath: string): boolean {
+  try {
+    const st = statSync(`${filePath}.lock`)
+    return Date.now() - Number(st.mtimeMs) <= ACTIVE_WRITE_LOCK_MAX_AGE_MS
+  } catch (_noLock) {
+    // Lock file absent or inaccessible means no active writer is confirmed.
+    return false
+  }
+}
+
+type RawSessionReadResult =
+  | { readonly kind: 'ok'; readonly raw: string }
+  | { readonly kind: 'transient' }
+  | { readonly kind: 'missing' }
+
+function readRawSessionFile(filePath: string, preserveOnTransientReadError: boolean): RawSessionReadResult {
+  try {
+    return { kind: 'ok', raw: readFileSync(filePath, 'utf8') }
+  } catch (readErr) {
+    const code = (readErr as NodeJS.ErrnoException).code
+    if (!preserveOnTransientReadError) return { kind: 'missing' }
+    if (code !== undefined && TRANSIENT_READ_CODES.has(code)) return { kind: 'transient' }
+    if (code !== 'ENOENT') return { kind: 'missing' }
+    if (process.platform !== 'win32' && !isFreshWriteLockPresent(filePath)) return { kind: 'missing' }
+    for (let attempt = 0; attempt < TRANSIENT_ENOENT_RETRY_DELAYS_MS.length; attempt += 1) {
+      if (attempt > 0 && !isFreshWriteLockPresent(filePath)) break
+      const delayMs = TRANSIENT_ENOENT_RETRY_DELAYS_MS[attempt]
+      if (delayMs !== undefined) sleepSync(delayMs)
+      try {
+        return { kind: 'ok', raw: readFileSync(filePath, 'utf8') }
+      } catch (retryErr) {
+        const retryCode = (retryErr as NodeJS.ErrnoException).code
+        if (retryCode !== undefined && TRANSIENT_READ_CODES.has(retryCode)) return { kind: 'transient' }
+        if (retryCode !== 'ENOENT') return { kind: 'missing' }
+      }
+    }
+    // Preserve in-memory allowances while a writer holding a fresh lock completes replacement.
+    return isFreshWriteLockPresent(filePath) ? { kind: 'transient' } : { kind: 'missing' }
+  }
+}
 
 export const PERSONAL_SESSION_STATE_FILENAME = '.security-session-state.json'
 export const SECURITY_SESSION_NONCE_ENV = 'DSMATRIX_SECURITY_SESSION_NONCE'
@@ -112,19 +161,7 @@ function normalizeSessionHostname(raw: string): string {
 }
 
 function writeAtomicSessionFile(filePath: string, state: PersonalSessionAllowanceState): void {
-  mkdirSync(dirname(filePath), { recursive: true })
-  const tmp = `${filePath}.${String(process.pid)}.${randomBytes(6).toString('hex')}.tmp`
-  try {
-    writeFileSync(tmp, JSON.stringify(state) + '\n', { flag: 'wx', mode: 0o600 })
-    renameSync(tmp, filePath)
-  } catch (err) {
-    try {
-      rmSync(tmp, { force: true })
-    } catch (_cleanupErr) {
-      // Best-effort cleanup of temp session state file.
-    }
-    throw err
-  }
+  writeAtomicFile(filePath, JSON.stringify(state) + '\n')
 }
 
 function normalizeEntries(raw: unknown): SessionAllowanceEntry[] {
@@ -170,17 +207,41 @@ function normalizeRememberables(raw: unknown): RememberablePromptEntry[] {
 
 function readStateUnlocked(
   clientHome: string,
+  options?: {
+    readonly verifyHostAlive?: boolean
+    readonly expectedHostPid?: number
+    readonly expectedSessionNonce?: string
+    readonly preserveOnTransientReadError?: false
+  },
+): PersonalSessionAllowanceState
+function readStateUnlocked(
+  clientHome: string,
   options: {
     readonly verifyHostAlive?: boolean
     readonly expectedHostPid?: number
     readonly expectedSessionNonce?: string
+    readonly preserveOnTransientReadError: true
+  },
+): PersonalSessionAllowanceState | null
+function readStateUnlocked(
+  clientHome: string,
+  options: {
+    readonly verifyHostAlive?: boolean
+    readonly expectedHostPid?: number
+    readonly expectedSessionNonce?: string
+    readonly preserveOnTransientReadError?: boolean
   } = {},
-): PersonalSessionAllowanceState {
+): PersonalSessionAllowanceState | null {
   const filePath = join(clientHome, PERSONAL_SESSION_STATE_FILENAME)
-  if (!existsSync(filePath)) return emptyState(options.expectedHostPid ?? 0, options.expectedSessionNonce)
+  const readResult = readRawSessionFile(filePath, options.preserveOnTransientReadError === true)
+  if (readResult.kind === 'transient') return null
+  if (readResult.kind === 'missing') {
+    return emptyState(options.expectedHostPid ?? 0, options.expectedSessionNonce)
+  }
+  const raw = readResult.raw
   let parsed: unknown
   try {
-    parsed = JSON.parse(readFileSync(filePath, 'utf8'))
+    parsed = JSON.parse(raw)
   } catch (_corruptErr) {
     // Corrupted session state degrades fail-closed to empty allowances.
     return emptyState(options.expectedHostPid ?? 0, options.expectedSessionNonce)
@@ -515,12 +576,15 @@ export function createHostSessionAllowanceTracker(options: {
 
   const reload = (): void => {
     if (disposed) return
+    const sigBefore = fileSignature(filePath)
     const state = readStateUnlocked(clientHome, {
       expectedHostPid: hostPid,
       expectedSessionNonce: sessionNonce,
       verifyHostAlive: false,
+      preserveOnTransientReadError: true,
     })
-    lastSig = fileSignature(filePath)
+    if (state === null) return
+    lastSig = sigBefore
     applyFromState(state)
   }
 

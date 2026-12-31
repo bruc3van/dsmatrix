@@ -473,7 +473,7 @@ export async function runDesktopPanelsTabsPhase(ctx) {
   const diagBridgeStub = {
     platform: 'darwin',
     versions: { electron: '44.7.0', chrome: '132', node: '24' },
-    connection: { enterpriseAction: async () => ({ ok: true }) },
+    connection: { enterpriseAction: async () => ({ ok: true }), restart: async () => ({ started: true }) },
     diagnostics: {
       preview: async () => ({ ok: true, summary: '# ok', privacyLevel: 'anonymous', redaction: { privacyLevel: 'anonymous', totalRedactions: 1, counts: { secret: 1, path: 0, identity: 0, privateHost: 0, urlParam: 0, truncated: 0 }, excludedDataNotice: [] }, probeSummary: { total: 1, ok: 1, failed: 0, skipped: 0 } }),
       copySummary: async () => ({ ok: true, text: '# ok', redactionCount: 1 }),
@@ -507,7 +507,7 @@ export async function runDesktopPanelsTabsPhase(ctx) {
         pluginBuild.onLoad({ filter: /.*/, namespace: 'stub-react-sec' }, args => ({
           contents: args.path === 'react/jsx-runtime'
             ? 'export const jsx = (type, props) => ({ type, props }); export const jsxs = (type, props) => ({ type, props }); export const Fragment = Symbol("Fragment");'
-            : 'export const useState = (v) => [typeof v === "function" ? v() : v, () => {}]; export const useEffect = () => {};',
+            : 'export const useState = (v) => [typeof v === "function" ? v() : v, () => {}]; export const useEffect = () => {}; export const useCallback = (fn) => fn;',
           loader: 'js',
         }))
       },
@@ -519,7 +519,7 @@ export async function runDesktopPanelsTabsPhase(ctx) {
   const secBridgeStub = {
     platform: 'darwin',
     versions: { electron: '44.7.0', chrome: '132', node: '24' },
-    connection: { enterpriseAction: async () => ({ ok: true }) },
+    connection: { enterpriseAction: async () => ({ ok: true }), restart: async () => ({ started: true }) },
     security: {
       getState: async () => ({
         enterprise: false,
@@ -539,12 +539,20 @@ export async function runDesktopPanelsTabsPhase(ctx) {
     },
     update: {},
   }
-  const personalSecJson = JSON.stringify(renderDeep(secMod.SecurityGuardrailsSection({ mode: 'personal', chinese: true, t: (k) => k, bridge: secBridgeStub })))
+  const personalSecJson = JSON.stringify(renderDeep(secMod.SecurityGuardrailsSection({ mode: 'personal', chinese: true, t: (k) => k, bridge: secBridgeStub, restartRequired: false })))
   assert.ok(personalSecJson.includes('sec.personalDesc') && !personalSecJson.includes('sec.sourcePersonalSoft'), 'personal mode renders clean heading without redundant source badge')
   assert.ok(personalSecJson.includes('sec.sw.protectSensitiveRead') && personalSecJson.includes('sec.sw.blockDangerousCommands') && personalSecJson.includes('sec.sw.preventSecretLeakage') && personalSecJson.includes('sec.sw.promptRemotePlaintextHttp'), 'personal mode renders all 4 guardrail switches')
-  const enterpriseSecJson = JSON.stringify(renderDeep(secMod.SecurityGuardrailsSection({ mode: 'enterprise', chinese: true, t: (k) => k, bridge: secBridgeStub })))
+  assert.equal(personalSecJson.includes('sec.restartRequired'), false, 'personal mode must hide restart banner when restartRequired=false')
+  const personalSecRestartJson = JSON.stringify(renderDeep(secMod.SecurityGuardrailsSection({ mode: 'personal', chinese: true, t: (k) => k, bridge: secBridgeStub, restartRequired: true })))
+  assert.ok(personalSecRestartJson.includes('sec.restartRequired') && personalSecRestartJson.includes('set.restartNow'), 'personal mode must render restart banner and restart button when restartRequired=true')
+  const enterpriseSecJson = JSON.stringify(renderDeep(secMod.SecurityGuardrailsSection({ mode: 'enterprise', chinese: true, t: (k) => k, bridge: secBridgeStub, restartRequired: true })))
   assert.ok(enterpriseSecJson.includes('sec.enterpriseDesc') && !enterpriseSecJson.includes('sec.sourceGatewayHard') && !enterpriseSecJson.includes('sec.sourceEnterpriseSoft'), 'enterprise mode omits redundant header badges already shown in policy facts')
   assert.ok(enterpriseSecJson.includes('sec.clearLocalAuditEnterpriseNote') && !enterpriseSecJson.includes('role":"switch"'), 'enterprise mode is read-only and clarifies local log clearing does not affect server audit')
+  assert.equal(enterpriseSecJson.includes('sec.restartRequired'), false, 'enterprise mode must not render personal sandbox restart banner')
+  assert.ok(typeof localeDictionaries.zh['sec.restartRequired'] === 'string' && typeof localeDictionaries.en['sec.restartRequired'] === 'string')
+  assert.ok(typeof localeDictionaries.zh['sec.restartFailed'] === 'string' && typeof localeDictionaries.en['sec.restartFailed'] === 'string')
+  assert.equal('sec.savedRestart' in localeDictionaries.zh, false, 'unused sec.savedRestart key must be removed from zh locale')
+  assert.equal('sec.savedRestart' in localeDictionaries.en, false, 'unused sec.savedRestart key must be removed from en locale')
 
   // M5-9: Enterprise file protection status must remain active when boundary, protectEnvFiles, or custom rules are active even if protectSensitiveRead=false
   assert.equal(

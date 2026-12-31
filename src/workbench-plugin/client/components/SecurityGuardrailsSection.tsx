@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import type {
   DesktopBridge,
   LocalSecurityGuardrailsView,
@@ -14,6 +14,7 @@ export interface SecurityGuardrailsSectionProps {
   chinese: boolean
   t: TranslateFn
   bridge?: DesktopBridge
+  restartRequired?: boolean
 }
 
 function formatEventTime(iso: string, chinese: boolean): string {
@@ -79,6 +80,7 @@ export function SecurityGuardrailsSection({
   chinese,
   t,
   bridge,
+  restartRequired = false,
 }: SecurityGuardrailsSectionProps) {
   const securityBridge = bridge?.security
   const [state, setState] = useState<SecurityGuardStateView | null>(null)
@@ -141,6 +143,30 @@ export function SecurityGuardrailsSection({
     })
   }, [securityBridge, tracker])
 
+  const handleRestartNow = useCallback(async (): Promise<void> => {
+    const connection = bridge?.connection
+    if (connection === undefined || typeof connection.restart !== 'function' || busyKey !== null) return
+    setBusyKey('restart')
+    setSwitchNotice(null)
+    try {
+      const res = await connection.restart()
+      if (!tracker.mounted) return
+      if (!res.started) {
+        setSwitchNotice({ text: res.error ?? t('sec.restartFailed'), isError: true })
+      }
+    } catch (error) {
+      if (tracker.mounted) {
+        setSwitchNotice({ text: error instanceof Error ? error.message : String(error), isError: true })
+      }
+    } finally {
+      if (tracker.mounted) setBusyKey(null)
+    }
+  }, [bridge, busyKey, t, tracker])
+
+  const onRestartClick = useCallback(() => {
+    void handleRestartNow()
+  }, [handleRestartNow])
+
   if (securityBridge === undefined) return null
 
   const handleToggle = async (key: keyof LocalSecurityGuardrailsView): Promise<void> => {
@@ -162,9 +188,15 @@ export function SecurityGuardrailsSection({
           gatewayDlpSummary: res.gatewayDlpSummary,
           recentEvents: res.recentEvents,
           ...(res.sessionAllowances !== undefined ? { sessionAllowances: res.sessionAllowances } : {}),
+          ...(res.restartRequired !== undefined ? { restartRequired: res.restartRequired } : {}),
         })
       }
-      setSwitchNotice({ text: t('sec.saved'), isError: false })
+      const affectsSandboxIsolation = key === 'protectSensitiveRead' || key === 'promptRemotePlaintextHttp'
+      if (res.restartRequired === true && affectsSandboxIsolation) {
+        setSwitchNotice(null)
+      } else {
+        setSwitchNotice({ text: t('sec.saved'), isError: false })
+      }
     } catch (error) {
       if (tracker.mounted) {
         setSwitchNotice({ text: error instanceof Error ? error.message : String(error), isError: true })
@@ -201,6 +233,7 @@ export function SecurityGuardrailsSection({
           gatewayDlpSummary: res.gatewayDlpSummary,
           recentEvents: res.recentEvents,
           ...(res.sessionAllowances !== undefined ? { sessionAllowances: res.sessionAllowances } : {}),
+          ...(res.restartRequired !== undefined ? { restartRequired: res.restartRequired } : {}),
         })
       }
       setNotice({ text: successText, isError: false })
@@ -485,6 +518,8 @@ export function SecurityGuardrailsSection({
     },
   ]
 
+  const needsRestart = mode === 'personal' && (state?.restartRequired ?? restartRequired)
+
   return (
     <>
       <div className="dsh_wb_group">
@@ -519,6 +554,21 @@ export function SecurityGuardrailsSection({
             {switchNotice !== null && (
               <div className={`dsh_wb_notice is-compact ${switchNotice.isError ? 'is-err' : 'is-ok'}`} role={switchNotice.isError ? 'alert' : 'status'}>
                 {switchNotice.text}
+              </div>
+            )}
+            {needsRestart && (
+              <div className="dsh_wb_notice is-warn is-compact dsh_wb_restartNotice" role="status">
+                <span>{t('sec.restartRequired')}</span>
+                {typeof bridge?.connection?.restart === 'function' && (
+                  <button
+                    type="button"
+                    className="dsh_wb_btn"
+                    disabled={busyKey !== null}
+                    onClick={onRestartClick}
+                  >
+                    {t('set.restartNow')}
+                  </button>
+                )}
               </div>
             )}
           </div>

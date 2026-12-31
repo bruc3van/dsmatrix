@@ -41,6 +41,13 @@ function readGenerationId(snapshot: unknown): number | undefined {
   return typeof id === 'number' && Number.isFinite(id) ? id : undefined
 }
 
+function getOptionalConnection(ctx: CordisClientContext): CordisClientContext['connection'] {
+  if (typeof ctx.get === 'function') {
+    return ctx.get('connection') as CordisClientContext['connection']
+  }
+  return ctx.connection
+}
+
 export function apply(ctx: CordisClientContext): void {
   ctx.effect(() => adoptStyles(), 'dsmatrix-workbench: styles')
   if (typeof ctx.locale?.register === 'function') {
@@ -771,12 +778,18 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
     const sidebarKey = isEnterprise ? `ent:${navTitle}` : 'personal'
     const prevDispose = disposeSidebarPanel
     const prevPanelId = currentPanelId
-    const wasSelected = options.keepSelected === true || ctx.layout.panelInfo.getSnapshot().activePanel === prevPanelId
+    const panelInfoSnap = ctx.layout.panelInfo.getSnapshot()
+    const activePanel = panelInfoSnap.activePanelId ?? panelInfoSnap.activePanel ?? null
+    const wasSelected = options.keepSelected === true || activePanel === prevPanelId
 
     if (options.bumpEpoch === true) {
       pinEpoch += 1
     }
     const nextPanelId = panelIdForEpoch(pinEpoch)
+    if (prevDispose !== undefined && nextPanelId === prevPanelId) {
+      disposeSidebarPanel = undefined
+      prevDispose()
+    }
     currentPanelId = nextPanelId
     currentSidebarKey = sidebarKey
 
@@ -803,7 +816,9 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
     if (wasSelected) {
       ctx.layout.selectPanel(nextPanelId)
     }
-    prevDispose?.()
+    if (prevDispose !== undefined && nextPanelId !== prevPanelId) {
+      prevDispose()
+    }
     if (options.bumpEpoch === true) {
       clearPinTimer()
       controller.setSidebarPinned(true)
@@ -893,9 +908,9 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
   }, 'dsmatrix-workbench: dynamic slots')
 
   if (typeof ctx.on === 'function') {
-    let connectedGen = readGenerationId(ctx.connection?.generation?.getSnapshot())
+    let connectedGen = readGenerationId(getOptionalConnection(ctx)?.generation?.getSnapshot())
     ctx.effect(() => ctx.on?.('connection/reset', () => {
-      const nextGen = readGenerationId(ctx.connection?.generation?.getSnapshot())
+      const nextGen = readGenerationId(getOptionalConnection(ctx)?.generation?.getSnapshot())
       const genChanged = nextGen !== undefined && connectedGen !== undefined && nextGen !== connectedGen
       connectedGen = nextGen
       if (initialized || genChanged) {

@@ -369,14 +369,11 @@ export function createCompanySkillToolDefinition(
         },
         offset: {
           type: 'integer',
-          minimum: 0,
-          description: 'Optional pagination offset for list_company_skills (default 0).',
+          description: 'Optional pagination offset for list_company_skills (default 0, >= 0).',
         },
         limit: {
           type: 'integer',
-          minimum: 1,
-          maximum: 200,
-          description: 'Optional page size for list_company_skills (default 100, max 200).',
+          description: 'Optional page size for list_company_skills (default 100, range 1..200).',
         },
       },
       required: ['action'],
@@ -399,7 +396,7 @@ export function createCompanySkillToolDefinition(
       return {
         card: 'generic',
         title: writing ? 'Submit Company Skill' : 'Inspect Company Skills',
-        kind: writing ? 'write' : 'read',
+        kind: writing ? 'edit' : 'read',
         rawInput: rawArgs,
       }
     },

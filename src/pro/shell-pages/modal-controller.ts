@@ -133,6 +133,17 @@ function cleanupStaleShellPages(shellPagesDir: string, keepPath?: string): void 
   }
 }
 
+function lockedServerChangeError(
+  current: ActiveShellEnterpriseState,
+  trimmed: string,
+  chinese: boolean,
+): string | undefined {
+  if (current.lockedServer !== true || trimmed === '' || trimmed === current.serverUrl) return undefined
+  return chinese
+    ? '当前企业服务地址已锁定，无法切换服务器'
+    : 'The organisation server URL is locked and cannot be changed'
+}
+
 export function createShellModalController(deps: ShellModalControllerDeps): ShellModalController {
   let registered = false
   let disposed = false
@@ -272,6 +283,8 @@ export function createShellModalController(deps: ShellModalControllerDeps): Shel
       try {
         const currentEnterprise = deps.getActiveShellEnterprise()
         const trimmed = typeof serverInput === 'string' ? serverInput.trim() : ''
+        const lockedErr = lockedServerChangeError(currentEnterprise, trimmed, deps.isChineseLocale())
+        if (lockedErr !== undefined) return { ok: false, error: lockedErr }
         if (deps.enterprise.active() && (trimmed === '' || trimmed === currentEnterprise.serverUrl)) {
           const retryOnly = currentEnterprise.reasonCode === 'clock_skew' || currentEnterprise.reasonCode === 'offline_expired'
           const nextReadiness = await deps.enterprise.prepare(true, ac.signal, retryOnly ? { retryOnly: true } : undefined)

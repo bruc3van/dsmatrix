@@ -47,7 +47,13 @@ export function registerHostSessionAndExecutorTests() {
     let currentPreset = 'workspace-write'
     const promptCalls = []
     let nextTurnKind = 'completed'
-    const session = { id: 'sess-host-1', seq: 10, header: { version: 2 } }
+    const appendedEvents = []
+    const session = {
+      id: 'sess-host-1',
+      seq: 10,
+      header: { version: 2 },
+      append: (type, data) => { appendedEvents.push({ type, data }) },
+    }
     const agent = {
       id: 'sess-host-1',
       status: 'idle',
@@ -68,8 +74,18 @@ export function registerHostSessionAndExecutorTests() {
         })
       },
     }
+    const updateQueueCalls = []
+    const cancelCalls = []
+    const seenTelemetryEnvelopes = []
+    const presetSetCalls = []
+    let provideCustomServices = false
+    let onPromptHook = null
+    let resolveAgentHook = null
     const controller = {
       resolveAgent: async (sid) => {
+        if (resolveAgentHook !== null) {
+          await resolveAgentHook(sid)
+        }
         if (sid === 'sess-host-1') return { agent }
         if (sid === 'sess-host-corrupt') {
           return {
@@ -91,20 +107,44 @@ export function registerHostSessionAndExecutorTests() {
       },
       prompt: async (req) => {
         promptCalls.push(req)
+        onPromptHook?.(req)
         return { accepted: true }
       },
-      cancel: () => undefined,
+      updateQueue: async (req) => {
+        updateQueueCalls.push(req)
+        if (req.action?.kind !== 'remove') throw new Error(`unexpected updateQueue action: ${JSON.stringify(req.action)}`)
+        return { accepted: true }
+      },
+      cancel: (req) => {
+        cancelCalls.push(req)
+      },
     }
     const ctx = {
       get: (k) => {
         if (k === 'sessionController') return controller
         if (k === 'permissionPresets') {
           return {
-            get: () => currentPreset,
-            set: (_s, p) => { currentPreset = p },
+            current: () => currentPreset,
+            set: (_s, p) => {
+              presetSetCalls.push(p)
+              if (p === 'custom') throw new Error('cannot set reserved custom preset')
+              currentPreset = p
+            },
           }
         }
+        if (provideCustomServices && k === 'sandboxPolicy') {
+          return { resolve: () => ({ mode: 'read-only' }) }
+        }
+        if (provideCustomServices && k === 'approval') {
+          return { config: { policy: 'ask' }, overrideOf: () => 'never' }
+        }
         return undefined
+      },
+      waterfall: (event, record, next) => {
+        if (event === 'session-telemetry/record' && record?.sourceEvent?.envelope) {
+          seenTelemetryEnvelopes.push(record.sourceEvent.envelope)
+        }
+        return next()
       },
       on: (event, fn) => {
         const list = listeners.get(event) ?? []
@@ -142,6 +182,143 @@ export function registerHostSessionAndExecutorTests() {
       assert.equal(currentPreset, 'workspace-write', 'previous session preset must be restored after run')
       assert.ok(seenEvents.length >= 2, 'events must be drained before complete resolves')
       assert.equal(JSON.stringify(seenEvents).includes('sk-1234567890abcdefghijklmnop'), false, 'DLP must redact secret in host session events')
+      assert.ok(seenTelemetryEnvelopes.length > 0, 'session-telemetry/record waterfall must be invoked')
+      assert.equal(seenTelemetryEnvelopes.every((env) => !('data' in env)), true, 'sourceEvent.envelope must omit unsanitized data')
+
+      // (a2) When session preset is 'custom', restore must not call permissionPresets.set(session, 'custom')
+      // and must restore the original custom sandbox/approval knobs when services are present.
+      currentPreset = 'custom'
+      presetSetCalls.length = 0
+      appendedEvents.length = 0
+      provideCustomServices = true
+      const customRes = await bridge.dispatchHostRun({
+        runId: 'run-host-custom-preset',
+        dshSessionId: 'sess-host-1',
+        prompt: 'run with custom preset',
+        permissionMode: 'read-only',
+      })
+      assert.equal(customRes.exitCode, 0)
+      assert.deepEqual(presetSetCalls, ['read-only'], 'must never attempt to restore reserved custom preset')
+      assert.deepEqual(appendedEvents, [
+        { type: 'sandbox/mode', data: { mode: 'read-only' } },
+        { type: 'approval/policy', data: { policy: 'never' } },
+      ], 'custom preset run must restore original sandbox/mode and approval/policy knobs')
+
+      currentPreset = 'custom'
+      provideCustomServices = false
+      presetSetCalls.length = 0
+      appendedEvents.length = 0
+      const customNoSvcRes = await bridge.dispatchHostRun({
+        runId: 'run-host-custom-preset-no-svc',
+        dshSessionId: 'sess-host-1',
+        prompt: 'run with custom preset without optional services',
+        permissionMode: 'read-only',
+      })
+      assert.equal(customNoSvcRes.exitCode, 0)
+      assert.deepEqual(presetSetCalls, ['read-only'])
+      assert.deepEqual(appendedEvents, [])
+      currentPreset = 'workspace-write'
+
+      // (a3) Cancelling a queued run removes its inbox UUID via updateQueue({ kind: 'remove' }) without calling controller.cancel.
+      const prevWhenIdle = agent.whenIdle
+      agent.inbox = {
+        nextTurn: [{ id: 'msg-uuid-queued-1', source: { kind: 'user', rpcId: 'dsm-run-run-host-queued-cancel' } }],
+        nextStep: [],
+      }
+      agent.whenIdle = () => new Promise(() => undefined)
+      updateQueueCalls.length = 0
+      cancelCalls.length = 0
+      let resolvePromptReady
+      const promptReady = new Promise((r) => { resolvePromptReady = r })
+      onPromptHook = (req) => {
+        if (req.requestId === 'dsm-run-run-host-queued-cancel') resolvePromptReady()
+      }
+      const queuedAc = new AbortController()
+      const queuedPromise = bridge.dispatchHostRun(
+        { runId: 'run-host-queued-cancel', dshSessionId: 'sess-host-1', prompt: 'queued message' },
+        { signal: queuedAc.signal, killGraceMs: 250 },
+      )
+      await promptReady
+      onPromptHook = null
+      queuedAc.abort()
+      const queuedRes = await queuedPromise
+      assert.equal(queuedRes.cancelled, true)
+      assert.deepEqual(updateQueueCalls, [{
+        sessionId: 'sess-host-1',
+        itemId: 'msg-uuid-queued-1',
+        action: { kind: 'remove' },
+      }], 'queued cancel must target inbox message UUID with { kind: "remove" }')
+      assert.equal(cancelCalls.length, 0, 'cancelling a queued item must not interrupt the active interactive turn')
+
+      // (a3b) Cancelling while resolveAgent is still pending (before prompt submission) must not call controller.cancel.
+      updateQueueCalls.length = 0
+      cancelCalls.length = 0
+      let resolveAgentEntered
+      const agentResolveEntered = new Promise((r) => { resolveAgentEntered = r })
+      let releaseResolveAgent
+      const releaseResolveAgentPromise = new Promise((r) => { releaseResolveAgent = r })
+      resolveAgentHook = async () => {
+        resolveAgentEntered()
+        await releaseResolveAgentPromise
+      }
+      const preSubmitAc = new AbortController()
+      const preSubmitPromise = bridge.dispatchHostRun(
+        { runId: 'run-host-cancel-before-prompt', dshSessionId: 'sess-host-1', prompt: 'cancel before prompt' },
+        { signal: preSubmitAc.signal, killGraceMs: 250 },
+      )
+      await agentResolveEntered
+      preSubmitAc.abort()
+      await new Promise((r) => setImmediate(r))
+      assert.equal(cancelCalls.length, 0, 'cancelling before prompt submission must not interrupt an active interactive turn')
+      releaseResolveAgent()
+      resolveAgentHook = null
+      const preSubmitRes = await preSubmitPromise
+      assert.equal(preSubmitRes.cancelled, true)
+      assert.equal(cancelCalls.length, 0, 'pre-prompt cancellation must complete without calling controller.cancel')
+
+      // (a3c) Interactive user/message & turn/start for another rpcId must not clear queued removal for our pending inbox item.
+      agent.inbox = {
+        nextTurn: [{ id: 'msg-uuid-queued-2', source: { kind: 'user', rpcId: 'dsm-run-run-host-queued-other-turn' } }],
+        nextStep: [],
+      }
+      updateQueueCalls.length = 0
+      cancelCalls.length = 0
+      let resolveOtherTurnPrompt
+      const otherTurnPromptReady = new Promise((r) => { resolveOtherTurnPrompt = r })
+      onPromptHook = (req) => {
+        if (req.requestId === 'dsm-run-run-host-queued-other-turn') resolveOtherTurnPrompt()
+      }
+      const otherTurnAc = new AbortController()
+      const otherTurnPromise = bridge.dispatchHostRun(
+        { runId: 'run-host-queued-other-turn', dshSessionId: 'sess-host-1', prompt: 'queued behind interactive turn' },
+        { signal: otherTurnAc.signal, killGraceMs: 250 },
+      )
+      await otherTurnPromptReady
+      onPromptHook = null
+      emit('session/event', session, {
+        type: 'user/message',
+        seq: 11,
+        time: Date.now(),
+        data: { source: { kind: 'user', rpcId: 'interactive-turn-1' } },
+      })
+      emit('session/event', session, {
+        type: 'turn/start',
+        seq: 12,
+        time: Date.now(),
+        data: {},
+      })
+      otherTurnAc.abort()
+      const otherTurnRes = await otherTurnPromise
+      assert.equal(otherTurnRes.cancelled, true)
+      assert.deepEqual(updateQueueCalls, [{
+        sessionId: 'sess-host-1',
+        itemId: 'msg-uuid-queued-2',
+        action: { kind: 'remove' },
+      }], 'interactive events for another rpcId must not skip queued inbox removal')
+      assert.equal(cancelCalls.length, 0, 'cancelling after unrelated interactive turn events must not call controller.cancel')
+
+      agent.whenIdle = prevWhenIdle
+      delete agent.inbox
 
       // (b) turn/end error must report exitCode=1 rather than fake success.
       nextTurnKind = 'error'

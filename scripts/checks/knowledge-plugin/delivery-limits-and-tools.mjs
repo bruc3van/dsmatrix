@@ -310,6 +310,9 @@ export async function runDeliveryLimitsAndToolsPhase(_ctx) {
         sidebarRight: {
           mounted: { getSnapshot: () => activeMountedSession },
           openResource(address) {
+            if (activeMountedSession === undefined) {
+              throw new Error('sidebarRight: no session surface is mounted')
+            }
             openedResources.push(address)
           },
           openTab() {},
@@ -374,6 +377,25 @@ export async function runDeliveryLimitsAndToolsPhase(_ctx) {
     activeMountedSession = 'sess-other'
     await new Promise((resolve) => setTimeout(resolve, 80))
     assert.equal(openedResources.length, 1, 'openReference must not open file after switching sessions')
+
+    // Navigating to a global main panel unmounts sidebarRight (mounted === undefined); must not throw or call openResource.
+    activeMountedSession = 'sess-dlt'
+    assert.equal(atSourceDef.openReference({ sessionId: 'sess-dlt' }, { ref: optCand.value, appearance: 'file' }), true)
+    activeMountedSession = undefined
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    assert.equal(openedResources.length, 1, 'async openReference must not call openResource when sidebarRight is unmounted')
+    assert.equal(
+      atSourceDef.openReference({ sessionId: 'sess-dlt' }, { ref: matLargePath, appearance: 'file' }),
+      false,
+      'sync openReference must return false without throwing when sidebarRight is unmounted',
+    )
+    const matCallsBeforeUnmountedOnDemand = materializeCalls
+    assert.equal(
+      atSourceDef.openReference({ sessionId: 'sess-dlt' }, { ref: optCand.value, appearance: 'file' }),
+      false,
+      'on-demand openReference must return false immediately without materializing when sidebarRight is unmounted',
+    )
+    assert.equal(materializeCalls, matCallsBeforeUnmountedOnDemand, 'unmounted on-demand openReference must not invoke materializeDocument')
     disposeAt()
 
     // ── Phase 2: Raising autoSyncMaxFileBytes triggers automatic reclassification ─

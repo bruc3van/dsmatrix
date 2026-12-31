@@ -56,7 +56,7 @@ index 30842bf9ee..72b4425162 100644
  
  /**
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
-index 5d5d267fdd..5f82313994 100644
+index 5d5d267fdd..d0d17c8084 100644
 --- a/apps/desktop/src/main.ts
 +++ b/apps/desktop/src/main.ts
 @@ -28,7 +28,7 @@ import {
@@ -366,7 +366,15 @@ index 5d5d267fdd..5f82313994 100644
      browserGuests.bind(window, (guest, name) => shortcuts.attachGuest(window, guest, name))
      shortcuts.attach(window)
      window.on('focus', automaticCheck)
-@@ -1692,14 +1750,14 @@ async function main(): Promise<void> {
+@@ -1540,6 +1598,7 @@ async function main(): Promise<void> {
+       if (quitting || shellInstallerOwnsQuit || sessionEnding) return
+       event.preventDefault()
+       if (updateDialog.isOpen) { updateDialog.focus(); return }
++      if (proHooks && process.platform === 'win32' && proBridge?.hasActiveTray?.() !== true) { app.quit(); return }
+       const hide = (): void => {
+         if (!quitting && !shellInstallerOwnsQuit && !sessionEnding && !window.isDestroyed()) hideMainWindow(window)
+       }
+@@ -1692,14 +1751,14 @@ async function main(): Promise<void> {
        await enterWorkspace()
      }
    }
@@ -383,7 +391,7 @@ index 5d5d267fdd..5f82313994 100644
  
    focusPrimaryWindow = (secondLaunch = false) => {
      if (quitting) return
-@@ -1728,7 +1786,10 @@ async function main(): Promise<void> {
+@@ -1728,7 +1787,10 @@ async function main(): Promise<void> {
      window.focus()
    }
  
@@ -394,7 +402,7 @@ index 5d5d267fdd..5f82313994 100644
      event.preventDefault()
      if (url === 'dsh://open' || url === 'dsh://open/') focusPrimaryWindow()
    })
-@@ -1747,6 +1808,7 @@ async function main(): Promise<void> {
+@@ -1747,6 +1809,7 @@ async function main(): Promise<void> {
      quitConfirmation.dispose()
      backgroundNotice?.dispose()
      tray?.dispose()
@@ -402,7 +410,7 @@ index 5d5d267fdd..5f82313994 100644
      stopAccount?.()
      if (welcomeWindow !== undefined && !welcomeWindow.isDestroyed()) welcomeWindow.hide()
      if (mainWindow !== undefined && !mainWindow.isDestroyed()) mainWindow.hide()
-@@ -1770,6 +1832,7 @@ async function main(): Promise<void> {
+@@ -1770,6 +1833,7 @@ async function main(): Promise<void> {
        backgroundNotice?.dispose()
        updateJournal?.action('quit-requested')
        tray?.dispose()
@@ -410,7 +418,7 @@ index 5d5d267fdd..5f82313994 100644
        updateDialog.dispose()
        mandatoryUI?.dispose()
        // Installation preparation already awaited Platform storage cleanup.
-@@ -1794,7 +1857,7 @@ async function main(): Promise<void> {
+@@ -1794,7 +1858,7 @@ async function main(): Promise<void> {
    const policyInput: unknown = app.isPackaged
      ? ('dshMandatoryUpdatePolicy' in manifest ? manifest.dshMandatoryUpdatePolicy : undefined)
      : developmentPolicy === undefined ? undefined : JSON.parse(developmentPolicy) as unknown
@@ -419,7 +427,7 @@ index 5d5d267fdd..5f82313994 100644
    if (policyConfig !== undefined) {
      if (policyConfig.authentication === 'feishu-test') {
        policyAuth = new DesktopPolicyTestAuth(policyConfig.origin, policyConfig.allowedAuthOrigins, locale,
-@@ -1844,9 +1907,10 @@ async function main(): Promise<void> {
+@@ -1844,9 +1908,10 @@ async function main(): Promise<void> {
    if (window !== undefined && development && process.env.DSH_DESKTOP_OPEN_DEVTOOLS !== '0') {
      window.webContents.openDevTools({ mode: 'detach' })
    }
@@ -431,7 +439,7 @@ index 5d5d267fdd..5f82313994 100644
  const launchIdentity = process.platform === 'linux' && app.isPackaged && process.env.APPIMAGE
    ? { appImagePath: process.env.APPIMAGE, appVersion: app.getVersion() } : undefined
  const ownsDesktopInstance = claimDesktopSingleInstance(app, (data) => {
-@@ -1860,7 +1924,11 @@ const ownsDesktopInstance = claimDesktopSingleInstance(app, (data) => {
+@@ -1860,7 +1925,11 @@ const ownsDesktopInstance = claimDesktopSingleInstance(app, (data) => {
      console.warn('Could not update the moved AppImage path.', error)
    })
    void appImageWork.then(() => { focusPrimaryWindow(true) })
@@ -551,10 +559,10 @@ index cf03e38c36..13fcc865f4 100644
 +  return hooks
 +}
 diff --git a/apps/desktop/src/preload-app.ts b/apps/desktop/src/preload-app.ts
-index 35415601f6..fa1b4271e8 100644
+index 35415601f6..736b3d96ce 100644
 --- a/apps/desktop/src/preload-app.ts
 +++ b/apps/desktop/src/preload-app.ts
-@@ -1,11 +1,9 @@
+@@ -1,15 +1,12 @@
  import type { FileSaveResult } from '@deepseek-ai/dsh-client-ui-file-actions/types'
  /** Origin-scoped boot, native directory selection, host paths of picked files, and update presentation with native confirmation actions. */
  
@@ -566,7 +574,11 @@ index 35415601f6..fa1b4271e8 100644
  import { markDocumentPlatform, syncWindowFullscreen } from './preload-platform.ts'
  import { syncNativeTheme } from './preload-theme.ts'
  import { installWorkspaceCaption } from './preload-caption.ts'
-@@ -68,16 +66,6 @@ function createProductApi(): DshDesktopProductApi {
+-import { installMandatoryUpdateOverlay } from './preload-mandatory-overlay.ts'
+ import { createDesktopBrowserBridge } from './preload-browser.ts'
+ import type { FileDragHandle } from '@deepseek-ai/dsh-util-file-drag'
+ import { createSharedTextureClientExport } from './shared-texture/preload.ts'
+@@ -68,16 +65,6 @@ function createProductApi(): DshDesktopProductApi {
      },
      textures: createSharedTextureClientExport(ipcRenderer),
      updates: {
@@ -583,7 +595,15 @@ index 35415601f6..fa1b4271e8 100644
        status: () => ipcRenderer.invoke(DESKTOP_IPC.updatesStatus) as Promise<DesktopUpdatePresentation>,
        open: () => ipcRenderer.invoke(DESKTOP_IPC.updatesOpen) as Promise<void>,
        subscribe(listener) {
-@@ -121,11 +109,6 @@ if (location.protocol === `${SCHEME}:` && location.hostname === 'app') {
+@@ -107,7 +94,6 @@ if (location.protocol === `${SCHEME}:` && location.hostname === 'app') {
+     else body.setAttribute('tabindex', previous)
+   })
+   installWorkspaceCaption()
+-  if (process.platform === 'win32') installMandatoryUpdateOverlay()
+   contextBridge.exposeInMainWorld('__DSH_DIRECTORY_PICKER__', {
+     pick: () => ipcRenderer.invoke(DESKTOP_IPC.directoryPick) as Promise<string | null>,
+   })
+@@ -121,11 +107,6 @@ if (location.protocol === `${SCHEME}:` && location.hostname === 'app') {
      ready: () => ipcRenderer.invoke(DESKTOP_IPC.boot) as Promise<unknown>,
      failed: (message: string) => ipcRenderer.invoke(DESKTOP_IPC.bootFailed, message) as Promise<void>,
    })
@@ -595,7 +615,7 @@ index 35415601f6..fa1b4271e8 100644
  }
  
  markDocumentPlatform()
-@@ -133,6 +116,14 @@ syncWindowFullscreen()
+@@ -133,6 +114,14 @@ syncWindowFullscreen()
  syncNativeTheme()
  // Main-process IPC also verifies the owning window and top frame.
  contextBridge.exposeInMainWorld('dshDesktop', location.protocol === `${SCHEME}:` && location.hostname === 'app' && process.isMainFrame ? createProductApi() : { protocolVersion: 1 })
@@ -648,10 +668,44 @@ index 8121f13ad3..0a3564ff4a 100644
    return true
  }
 diff --git a/apps/desktop/tests/preload-app.spec.ts b/apps/desktop/tests/preload-app.spec.ts
-index b1c520fc88..e1f9c54fe6 100644
+index b1c520fc88..ec0a7d279b 100644
 --- a/apps/desktop/tests/preload-app.spec.ts
 +++ b/apps/desktop/tests/preload-app.spec.ts
-@@ -314,32 +314,10 @@ it.each(['dsh-app://app/?next', 'dsh-app://app/#part', 'https://example.com/'])(
+@@ -2,7 +2,6 @@
+ import type { DesktopFileDrag, FileDragHandle, FileDragRequestId } from '@deepseek-ai/dsh-util-file-drag'
+ import { JSDOM } from 'jsdom'
+ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+-import { installMandatoryUpdateOverlay } from '../src/preload-mandatory-overlay.ts'
+ import { installWorkspaceCaption } from '../src/preload-caption.ts'
+ import { DESKTOP_IPC, type DshDesktopProductApi } from '../src/ipc.ts'
+ 
+@@ -16,7 +15,6 @@ vi.mock('electron', () => electron)
+ vi.mock('../src/preload-platform.ts', () => ({ markDocumentPlatform: vi.fn(), syncWindowFullscreen: vi.fn() }))
+ vi.mock('../src/preload-theme.ts', () => ({ syncNativeTheme: vi.fn() }))
+ vi.mock('../src/preload-caption.ts', () => ({ installWorkspaceCaption: vi.fn() }))
+-vi.mock('../src/preload-mandatory-overlay.ts', () => ({ installMandatoryUpdateOverlay: vi.fn() }))
+ 
+ beforeEach(() => {
+   vi.stubGlobal('process', { ...process, isMainFrame: true })
+@@ -173,17 +171,6 @@ it('moves welcome-entry focus to the document without changing keyboard tab orde
+   } finally { dom.window.close() }
+ })
+ 
+-it.each(['win32', 'darwin'] as const)('installs the embedded mandatory UI only in the Windows app document (%s)', async (platform) => {
+-  vi.stubGlobal('process', { ...process, platform })
+-  for (const url of ['dsh-app://app/', 'dsh-app://shell/mandatory-update.html', 'https://example.com/']) {
+-    vi.resetModules()
+-    vi.mocked(installMandatoryUpdateOverlay).mockClear()
+-    vi.stubGlobal('location', new URL(url))
+-    await import('../src/preload-app.ts')
+-    expect(installMandatoryUpdateOverlay).toHaveBeenCalledTimes(platform === 'win32' && url === 'dsh-app://app/' ? 1 : 0)
+-  }
+-})
+-
+ it('exposes constrained shortcut operations and releases configuration subscriptions', async () => {
+   vi.stubGlobal('location', new URL('dsh-app://app/'))
+   await import('../src/preload-app.ts')
+@@ -314,32 +301,10 @@ it.each(['dsh-app://app/?next', 'dsh-app://app/#part', 'https://example.com/'])(
  })
  
  

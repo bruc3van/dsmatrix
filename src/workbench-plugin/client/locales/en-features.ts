@@ -216,6 +216,8 @@ export const EN_FEATURES: Record<string, string> = {
   'set.diag.serviceAddr': 'Local service',
   'set.diag.lastError': 'Last error',
   'sec.saved': 'Security settings saved and applied.',
+  'sec.restartRequired': 'Code sandbox isolation rules changed. Restart the client to apply.',
+  'sec.restartFailed': 'Failed to restart the client. Please restart manually.',
   'wb.overview.sessionsCard': 'Cross-device sessions',
   'wb.overview.sessionsEmpty': 'No synced sessions from other devices yet',
   'wb.overview.untitledSession': 'Untitled session',

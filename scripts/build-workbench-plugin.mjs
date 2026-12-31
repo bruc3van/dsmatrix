@@ -5,7 +5,7 @@
  */
 
 import { build } from 'esbuild'
-import { mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -16,13 +16,19 @@ const LIB_DIR = join(OUT_DIR, 'lib')
 const PLUGIN_PACKAGE_NAME = '@dsmatrix/workbench-plugin'
 const DSH_EXTERNALS = ['@deepseek-ai/cordis', '@deepseek-ai/dsh-*']
 const CLIENT_EXTERNALS = [
-  ...DSH_EXTERNALS,
   'react',
-  'react-dom',
   'react/jsx-runtime',
-  'react/jsx-dev-runtime',
-  'scheduler',
+  'react-dom',
+  'react-dom/client',
+  '@deepseek-ai/cordis',
+  'zod',
+  '@tanstack/react-virtual',
+  '@deepseek-ai/dsh-client-store',
+  '@deepseek-ai/dsh-client-ui-slots',
+  '@deepseek-ai/dsh-client-ui-primitives',
+  '@deepseek-ai/dsh-client-ui-dockkit',
 ]
+const CLIENT_EXTERNAL_SET = new Set(CLIENT_EXTERNALS)
 
 export async function buildWorkbenchPlugin() {
   rmSync(OUT_DIR, { recursive: true, force: true })
@@ -71,6 +77,14 @@ export async function buildWorkbenchPlugin() {
     logLevel: 'warning',
   })
 
+  const builtClientCode = readFileSync(clientOut, 'utf8')
+  const unknownClientRequires = [...builtClientCode.matchAll(/\brequire\(\s*['"]([^'"]+)['"]\s*\)/gu)]
+    .map((m) => m[1])
+    .filter((spec) => !CLIENT_EXTERNAL_SET.has(spec))
+  if (unknownClientRequires.length > 0) {
+    throw new Error(`workbench-plugin client bundle emitted non-platform require(s): ${[...new Set(unknownClientRequires)].join(', ')}`)
+  }
+
   const manifest = {
     name: PLUGIN_PACKAGE_NAME,
     version: '0.1.0',
@@ -88,6 +102,7 @@ export async function buildWorkbenchPlugin() {
         inject: [
           '@deepseek-ai/dsh-api-gateway',
           '@deepseek-ai/dsh-api-remotes',
+          '@deepseek-ai/dsh-client-connection',
           '@deepseek-ai/dsh-client-locale',
           '@deepseek-ai/dsh-client-ui-layout',
           '@deepseek-ai/dsh-client-ui-renderer',

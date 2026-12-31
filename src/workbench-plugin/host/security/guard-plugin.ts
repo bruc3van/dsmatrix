@@ -52,14 +52,15 @@ interface ToolExecutionResultLike {
   readonly value?: unknown
 }
 
+type ToolErrorInfoLike = { name: string; code: string; reason?: string }
 type PreToolDecisionLike =
   | { kind: 'allow' }
-  | { kind: 'deny'; reason: string; info?: Record<string, unknown> }
-  | { kind: 'ask'; reason: string; displayReason?: { en: string; zh?: string }; info?: Record<string, unknown> }
+  | { kind: 'deny'; reason: string; info?: ToolErrorInfoLike }
+  | { kind: 'ask'; reason: string; displayReason?: { en: string; zh?: string } }
 
 type PostToolDecisionLike =
   | { kind: 'accept'; content?: ContentBlock[]; value?: unknown; additionalContexts?: unknown[] }
-  | { kind: 'block'; feedback: ContentBlock[]; info?: Record<string, unknown>; additionalContexts?: unknown[] }
+  | { kind: 'block'; feedback: ContentBlock[]; info?: ToolErrorInfoLike; additionalContexts?: unknown[] }
 
 interface ApprovalServiceLike {
   config?: { policy?: 'ask' | 'never' }
@@ -135,7 +136,7 @@ function parseToolPolicy(config: PolicyConfig | undefined): ToolPolicySpec {
 
 function resolveWorkspaceDir(ctx: SecurityGuardContext, exec: ToolExecutionLike): string {
   const session = exec.agent?.session
-  const wdService = (ctx.get?.('workingDirectory') ?? ctx.workingDirectory) as WorkingDirectoryServiceLike | undefined
+  const wdService = (typeof ctx.get === 'function' ? ctx.get('workingDirectory') : ctx.workingDirectory) as WorkingDirectoryServiceLike | undefined
   const fromService = wdService?.get?.(session) ?? wdService?.resolve?.(session)
   if (typeof fromService === 'string' && fromService.trim() !== '') return fromService
   const fromAgent = exec.agent?.workingDirectory ?? exec.agent?.cwd
@@ -331,7 +332,7 @@ export function applySecurityGuard(
             tool: exec.name,
             ...(decision.targetType !== undefined ? { targetType: decision.targetType } : {}),
           })
-          return { kind: 'deny', reason: notice.combined, info: { eventId, ruleId: decision.ruleId } }
+          return { kind: 'deny', reason: notice.combined, info: { name: 'SecurityPolicyError', code: decision.ruleId, reason: eventId } }
         }
 
         // effect === 'prompt'
@@ -363,7 +364,7 @@ export function applySecurityGuard(
             tool: exec.name,
             ...(decision.targetType !== undefined ? { targetType: decision.targetType } : {}),
           })
-          return { kind: 'deny', reason: notice.combined, info: { eventId, ruleId: decision.ruleId } }
+          return { kind: 'deny', reason: notice.combined, info: { name: 'SecurityPolicyError', code: decision.ruleId, reason: eventId } }
         }
 
         const eventAt = new Date().toISOString()
@@ -394,7 +395,6 @@ export function applySecurityGuard(
           kind: 'ask',
           reason: notice.combined,
           displayReason: { zh: notice.zh, en: notice.en },
-          info: { eventId, ruleId: decision.ruleId },
         }
       }
 
@@ -810,7 +810,7 @@ export function applySecurityGuard(
           return {
             kind: 'block',
             feedback: [{ type: 'text', text: notice.combined }],
-            info: { eventId, ruleId: scan.hitRuleId },
+            info: { name: 'SecurityPolicyError', code: scan.hitRuleId ?? 'dlp.output', reason: eventId },
             additionalContexts: [...(downstream.additionalContexts ?? []), noticeMsg],
           }
         }
@@ -1085,7 +1085,7 @@ export function applySecurityGuard(
                   return {
                     kind: 'block',
                     feedback: [{ type: 'text', text: formatBlockNotice({ source, ruleNameZh: contentScan.hitRuleName ?? 'DLP', ruleNameEn: contentScan.hitRuleName ?? 'DLP', adviceZh: '代码执行输出包含敏感凭据已被拦截。', adviceEn: 'Sensitive credential in code output was blocked.', eventId }).combined }],
-                    info: { eventId, ruleId: contentScan.hitRuleId },
+                    info: { name: 'SecurityPolicyError', code: contentScan.hitRuleId ?? 'dlp.output', reason: eventId },
                     additionalContexts: [...(downstream.additionalContexts ?? []), noticeMsg],
                   }
                 }
@@ -1183,7 +1183,7 @@ export function applySecurityGuard(
                     return {
                       kind: 'block',
                       feedback: [{ type: 'text', text: formatBlockNotice({ source, ruleNameZh: contentScan.hitRuleName ?? 'DLP', ruleNameEn: contentScan.hitRuleName ?? 'DLP', adviceZh: 'MCP 输出包含敏感凭据已被拦截。', adviceEn: 'Sensitive credential in MCP output was blocked.', eventId }).combined }],
-                      info: { eventId, ruleId: contentScan.hitRuleId },
+                      info: { name: 'SecurityPolicyError', code: contentScan.hitRuleId ?? 'dlp.output', reason: eventId },
                       additionalContexts: [...(downstream.additionalContexts ?? []), noticeMsg],
                     }
                   }
@@ -1254,7 +1254,7 @@ export function applySecurityGuard(
                 return {
                   kind: 'block',
                   feedback: [{ type: 'text', text: formatBlockNotice({ source, ruleNameZh: contentScan.hitRuleName ?? 'DLP', ruleNameEn: contentScan.hitRuleName ?? 'DLP', adviceZh: '工具返回包含敏感凭据已被拦截。', adviceEn: 'Sensitive credential in tool output was blocked.', eventId }).combined }],
-                  info: { eventId, ruleId: contentScan.hitRuleId },
+                  info: { name: 'SecurityPolicyError', code: contentScan.hitRuleId ?? 'dlp.output', reason: eventId },
                   additionalContexts: [...(downstream.additionalContexts ?? []), noticeMsg],
                 }
               }
@@ -1298,7 +1298,7 @@ export function applySecurityGuard(
               return {
                 kind: 'block',
                 feedback: [{ type: 'text', text: formatBlockNotice({ source, ruleNameZh: contentScan.hitRuleName ?? 'DLP', ruleNameEn: contentScan.hitRuleName ?? 'DLP', adviceZh: '工具输出包含敏感凭据已被拦截。', adviceEn: 'Sensitive credential in tool output was blocked.', eventId }).combined }],
-                info: { eventId, ruleId: contentScan.hitRuleId },
+                info: { name: 'SecurityPolicyError', code: contentScan.hitRuleId ?? 'dlp.output', reason: eventId },
                 additionalContexts: [...(downstream.additionalContexts ?? []), noticeMsg],
               }
             }
@@ -1345,7 +1345,7 @@ export function applySecurityGuard(
         return {
           kind: 'block',
           feedback: [{ type: 'text', text: formatBlockNotice({ source, ruleNameZh, ruleNameEn, adviceZh: '工具输出包含敏感凭据已被策略拦截。', adviceEn: 'Sensitive credential in tool output was blocked by policy.', eventId }).combined }],
-          info: { eventId, ruleId },
+          info: { name: 'SecurityPolicyError', code: ruleId, reason: eventId },
           additionalContexts: [...(downstream.additionalContexts ?? []), noticeMsg],
         }
       }

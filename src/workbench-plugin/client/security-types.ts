@@ -26,4 +26,5 @@ export interface SecurityGuardStateView {
   gatewayDlpSummary: { enabled: boolean; action: 'audit' | 'redact' | 'block' } | null
   recentEvents: SecurityGuardEventView[]
   sessionAllowances?: SecuritySessionAllowancesView
+  restartRequired?: boolean
 }

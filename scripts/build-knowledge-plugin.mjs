@@ -18,14 +18,18 @@ export const PLUGIN_PACKAGE_NAME = '@dsmatrix/plugin-knowledge'
 
 const CLIENT_EXTERNALS = [
   'react',
+  'react/jsx-runtime',
   'react-dom',
   'react-dom/client',
-  'react/jsx-runtime',
-  'react/jsx-dev-runtime',
-  'scheduler',
   '@deepseek-ai/cordis',
-  '@deepseek-ai/dsh-*',
+  'zod',
+  '@tanstack/react-virtual',
+  '@deepseek-ai/dsh-client-store',
+  '@deepseek-ai/dsh-client-ui-slots',
+  '@deepseek-ai/dsh-client-ui-primitives',
+  '@deepseek-ai/dsh-client-ui-dockkit',
 ]
+const CLIENT_EXTERNAL_SET = new Set(CLIENT_EXTERNALS)
 
 export async function buildKnowledgePlugin() {
   rmSync(OUT_DIR, { recursive: true, force: true })
@@ -71,6 +75,14 @@ export async function buildKnowledgePlugin() {
     },
     logLevel: 'warning',
   })
+
+  const builtClientCode = readFileSync(clientOut, 'utf8')
+  const unknownClientRequires = [...builtClientCode.matchAll(/\brequire\(\s*['"]([^'"]+)['"]\s*\)/gu)]
+    .map((m) => m[1])
+    .filter((spec) => !CLIENT_EXTERNAL_SET.has(spec))
+  if (unknownClientRequires.length > 0) {
+    throw new Error(`knowledge-plugin client bundle emitted non-platform require(s): ${[...new Set(unknownClientRequires)].join(', ')}`)
+  }
 
   const sourceManifest = JSON.parse(readFileSync(join(PKG_DIR, 'package.json'), 'utf8'))
   const manifest = {

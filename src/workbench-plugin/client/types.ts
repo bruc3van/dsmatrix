@@ -414,6 +414,7 @@ export interface ConnectionStatus {
   networkProxyUrl?: string
   resolvedSystemProxy?: string
   networkProxyRestartRequired?: boolean
+  localSecurityRestartRequired?: boolean
   pluginRegistryMode?: 'auto' | 'npmmirror' | 'official' | 'custom'
   pluginRegistryUrl?: string
   pluginRegistryRestartRequired?: boolean
@@ -891,6 +892,7 @@ export interface SnapshotSource<T> {
 }
 
 export interface CordisClientContext {
+  get?(name: string): unknown
   effect(callback: () => void | (() => void), label?: string): () => void
   inject(deps: readonly string[], callback: (ctx: CordisClientContext) => void | (() => void)): () => void
   on?(event: string, listener: (...args: unknown[]) => void): () => void
@@ -902,7 +904,7 @@ export interface CordisClientContext {
   }
   layout: {
     selectPanel(id: string | null): void
-    panelInfo: SnapshotSource<{ activePanel: string | null }>
+    panelInfo: SnapshotSource<{ activePanelId?: string | null; activePanel?: string | null }>
   }
   slots: {
     inject(key: string, callback: () => () => void): () => void

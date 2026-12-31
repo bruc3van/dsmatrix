@@ -55,6 +55,7 @@ function resolveScreenshotArtifactPath(
       const candidates = [
         rec.session?.id,
         rec.session?.header?.id,
+        rec.session?.header?.parentSession,
         rec.session?.parentSessionId,
         rec.session?.header?.parentSessionId,
         rec.session?.header?.parentId,

@@ -119,6 +119,10 @@ export interface SessionControllerAgentLike {
   readonly id?: string
   readonly status?: string
   readonly session: SessionLike
+  readonly inbox?: {
+    readonly nextTurn?: readonly { readonly id?: string; readonly source?: { readonly kind?: string; readonly rpcId?: string } }[]
+    readonly nextStep?: readonly { readonly id?: string; readonly source?: { readonly kind?: string; readonly rpcId?: string } }[]
+  }
   whenIdle(): Promise<void>
 }
 
@@ -145,14 +149,24 @@ export interface SessionControllerLike {
   updateQueue?: (request: {
     readonly sessionId: string
     readonly itemId: string
-    readonly action: 'remove'
+    readonly action: { readonly kind: 'remove' }
   }) => Promise<unknown>
   cancel(request: { readonly sessionId: string }): unknown
 }
 
 export interface PermissionPresetsLike {
+  current?(session: SessionLike): string
   get?(session: SessionLike): string | undefined
   set(session: SessionLike, preset: string): void
+}
+
+export interface SandboxPolicyServiceLike {
+  resolve?(input: { readonly session?: SessionLike }): { readonly mode?: string } | undefined
+}
+
+export interface ApprovalServiceLike {
+  readonly config?: { readonly policy?: 'ask' | 'never' }
+  overrideOf?(session: SessionLike): 'ask' | 'never' | undefined
 }
 
 export type ApprovalOutcomeLike = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'
@@ -344,6 +358,7 @@ export interface SessionLike {
     version?: number
     cwd?: string
     origin?: 'subagent' | 'side' | 'rewind' | string
+    parentSession?: string
     parentSessionId?: string
     parentId?: string
   }

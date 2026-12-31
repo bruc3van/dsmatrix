@@ -50,8 +50,7 @@ const HUMAN_TAKEOVER_PROMPT = [
 
 function safeGet<T>(ctx: HostContextLike, key: string): T | undefined {
   if (typeof ctx.get === 'function') {
-    const val = ctx.get(key)
-    if (val !== undefined) return val as T
+    return ctx.get(key) as T | undefined
   }
   return Reflect.get(ctx, key) as T | undefined
 }

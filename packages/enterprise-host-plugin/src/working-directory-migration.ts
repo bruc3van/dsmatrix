@@ -26,8 +26,7 @@ function isExistingDirectory(path: string): boolean {
 
 function safeGetWorkingDirectory(ctx: HostContextLike): WorkingDirectoryServiceLike | undefined {
   if (typeof ctx.get === 'function') {
-    const svc = ctx.get('workingDirectory')
-    if (svc !== undefined) return svc as WorkingDirectoryServiceLike
+    return ctx.get('workingDirectory') as WorkingDirectoryServiceLike | undefined
   }
   return Reflect.get(ctx, 'workingDirectory') as WorkingDirectoryServiceLike | undefined
 }

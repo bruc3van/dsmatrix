@@ -1287,7 +1287,7 @@ export function PersonalDesktopPage({
 
               {resolvedSection === 'security' && (
                 <div className="dsh_wb_settingsInner">
-                  <SecurityGuardrailsSection mode="personal" chinese={chinese} t={t} bridge={bridge} />
+                  <SecurityGuardrailsSection mode="personal" chinese={chinese} t={t} bridge={bridge} restartRequired={status.localSecurityRestartRequired === true} />
                 </div>
               )}
 

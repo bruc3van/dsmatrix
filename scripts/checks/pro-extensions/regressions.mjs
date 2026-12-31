@@ -33,14 +33,17 @@ export async function runRegressionsPhase(ctx) {
                   this._destroyed = false;
                   this.webContents = Object.assign(new EventEmitter(), {
                     id: globalThis.__modalTestState.createdWindows,
-                    mainFrame: {},
+                    mainFrame: { url: '' },
                     setWindowOpenHandler() {},
                   });
                 }
                 isDestroyed() { return this._destroyed; }
                 removeMenu() {}
                 setContentSize() {}
-                loadURL() { return Promise.resolve(); }
+                loadURL(url) {
+                  this.webContents.mainFrame.url = String(url ?? '');
+                  return Promise.resolve();
+                }
                 close() {
                   if (this._destroyed) return;
                   this._destroyed = true;
@@ -526,5 +529,232 @@ export async function runRegressionsPhase(ctx) {
     } finally {
       legacyServer.closeAllConnections?.()
       await new Promise((r) => legacyServer.close(r))
+    }
+
+    // Regression: behavioral verification of pre-boot enterprise login modal session preservation,
+    // prepare(false) fallback when live session is absent, and lockedServer enforcement in modal-controller.
+    {
+      const shellDialogsMod = await bundleAndImport('src/pro/shell-dialogs.ts', 'shell-dialogs-before-boot', {
+        external: [],
+        plugins: [{
+          name: 'electron-stub-shell-dialogs',
+          setup(buildCtx) {
+            buildCtx.onResolve({ filter: /^electron$/ }, () => ({ path: 'electron', namespace: 'electron-stub-shell-dialogs' }))
+            buildCtx.onLoad({ filter: /.*/, namespace: 'electron-stub-shell-dialogs' }, () => ({
+              contents: `
+                export const app = { isPackaged: false };
+                export const dialog = { async showMessageBox() { return { response: 0 }; } };
+                export const net = {};
+                export const nativeTheme = { shouldUseDarkColors: false };
+                export const shell = { showItemInFolder() {}, openPath: async () => '' };
+                export class BrowserWindow {}
+              `,
+              loader: 'js',
+            }))
+          },
+        }],
+      })
+
+      const runBeforeBootScenario = async (name, scenario) => {
+        const home = join(scratch, `before-boot-${name}`)
+        const dshHome = join(home, 'dsh')
+        mkdirSync(home, { recursive: true })
+        let reloadCalls = 0
+        let prepareCalls = 0
+        let quitCalls = 0
+        const entState = {
+          active: true,
+          user: undefined,
+          deviceId: undefined,
+          desiredState: scenario.initialDesiredState,
+        }
+        const fakeEnterprise = {
+          active: () => entState.active,
+          needsStartupSecrets: () => false,
+          activeEnterpriseCa: () => undefined,
+          reloadManagedSource: () => {
+            reloadCalls += 1
+            entState.user = undefined
+            entState.deviceId = undefined
+          },
+          status: () => ({
+            mode: entState.active ? 'server' : 'personal',
+            problems: [],
+            ...(entState.user !== undefined ? { user: entState.user } : {}),
+          }),
+          currentDeviceId: () => entState.deviceId,
+          currentDesiredState: () => entState.desiredState,
+          agentRuntimePolicy: () => undefined,
+          prepare: async () => {
+            prepareCalls += 1
+            return scenario.onPrepare(prepareCalls, entState)
+          },
+          choosePersonal: async () => {
+            entState.active = false
+            return true
+          },
+          resetLocalCredentials: () => {},
+        }
+        const dialogs = shellDialogsMod.createShellDialogs({
+          clientHome: home,
+          userHome: home,
+          desktopVersion: '2.3.0-rc.12',
+          state: {
+            activeShellError: { message: '' },
+            activeShellEnterprise: {},
+            activeDshHome: undefined,
+            activeBundledDshVersion: '0.4.0-rc.2',
+            activePrimaryRuntimeDir: '',
+            lastEnterpriseRuntimeSig: '',
+            resolvedSystemProxy: undefined,
+            activeEnterpriseCa: undefined,
+            creatingInternalWindow: false,
+            mandatoryUpdateEnforcing: false,
+            enterpriseRetiring: false,
+            signingOut: false,
+            signOutPrompting: false,
+            fatalErrorShowing: false,
+          },
+          isChineseLocale: () => true,
+          resolveBrandName: () => 'DSMatrix',
+          loadSettings: () => ({ onboardingCompleted: true }),
+          patchSettings: () => {},
+          hasSettingsFile: () => true,
+          enterprise: () => fakeEnterprise,
+          updater: { getState: () => ({ phase: 'idle', mandatory: false }) },
+          diagnosticsRecorder: { markMilestone() {} },
+          electronOmitCredsFetch: globalThis.fetch,
+          secretCodec: async () => ({}),
+          showNativePermissionBox: async () => ({ response: 0 }),
+          applyProxyToAllSessions: async () => undefined,
+          applyEnterpriseTlsToAllSessions: () => {},
+          computeEffectiveDshHome: () => dshHome,
+          legacyScope: () => (entState.active ? 'enterprise' : 'personal'),
+          matchesLegacyTarget: () => false,
+          refreshActiveAgentRuntime: () => undefined,
+          enterpriseRuntimeSignature: () => 'sig-1',
+          syncEnterprisePreBootControls: () => {},
+          showBootSplash: () => {},
+          closeBootSplash: () => {},
+          releaseBootKeepAlive: () => {},
+          bringWindowToFront: () => {},
+          restoreWindowsAfterUpdateFailure: () => {},
+          relaunchClient: () => {},
+          quitClient: () => { quitCalls += 1 },
+          getMainWindow: () => undefined,
+          getShellWindow: () => undefined,
+          openShellModal: async (route) => scenario.onModal(route, entState),
+          stopHostAndRecord: async () => {},
+          acquireBootKeepAlive: () => {},
+          syncPolicySnapshot: () => '',
+          syncTray: () => {},
+          broadcastStatus: () => {},
+          unregisterEmergencyStopShortcut: () => {},
+          stopDeviceRunPoller: async () => {},
+        })
+        const result = await dialogs.runBeforeBoot({
+          bundledDshVersion: '0.4.0-rc.2',
+          defaultPrimaryRuntime: join(home, 'runtime'),
+        })
+        return { result, reloadCalls, prepareCalls, quitCalls, dshHome }
+      }
+
+      // Case A: modal returns 'enterprise' with live session + desiredState -> keep session, skip reloadManagedSource & second prepare(false).
+      const caseA = await runBeforeBootScenario('live-session', {
+        initialDesiredState: undefined,
+        onPrepare: () => ({ kind: 'sign-in', server: 'https://ent.example', organization: '迪思矩阵科技有限公司', personalAllowed: true }),
+        onModal: (route, entState) => {
+          assert.equal(route, 'enterprise')
+          entState.user = 'ada@ent.example'
+          entState.deviceId = 'dev-live-1'
+          entState.desiredState = { schema: 'dsmatrix/desired-state', version: 1, revision: 3 }
+          return 'enterprise'
+        },
+      })
+      assert.equal(caseA.reloadCalls, 0, 'enterprise login returning live session must not drop session via reloadManagedSource()')
+      assert.equal(caseA.prepareCalls, 1, 'ready live session after modal must skip redundant prepare(false)')
+      assert.equal(caseA.quitCalls, 0)
+      assert.equal(caseA.result.dshHome, caseA.dshHome)
+
+      // Case B: modal returns 'enterprise' without live session (cached desiredState only) -> must run prepare(false) again.
+      const caseB = await runBeforeBootScenario('missing-live-session', {
+        initialDesiredState: { schema: 'dsmatrix/desired-state', version: 1, revision: 2 },
+        onPrepare: (callNo, entState) => {
+          if (callNo === 1) {
+            return { kind: 'sign-in', server: 'https://ent.example', organization: '迪思矩阵科技有限公司', personalAllowed: true }
+          }
+          entState.user = 'ada@ent.example'
+          entState.deviceId = 'dev-live-2'
+          return { kind: 'ready' }
+        },
+        onModal: () => 'enterprise',
+      })
+      assert.equal(caseB.reloadCalls, 0)
+      assert.equal(caseB.prepareCalls, 2, 'cached desiredState without live session must still invoke prepare(false)')
+      assert.equal(caseB.quitCalls, 0)
+
+      // Case C: modal returns 'personal' -> must reloadManagedSource() and proceed in personal mode.
+      const caseC = await runBeforeBootScenario('switch-personal', {
+        initialDesiredState: undefined,
+        onPrepare: () => ({ kind: 'sign-in', server: 'https://ent.example', organization: '迪思矩阵科技有限公司', personalAllowed: true }),
+        onModal: (_route, entState) => {
+          entState.active = false
+          return 'personal'
+        },
+      })
+      assert.equal(caseC.reloadCalls, 1, 'non-enterprise modal choice must reloadManagedSource()')
+      assert.equal(caseC.prepareCalls, 1)
+      assert.equal(caseC.quitCalls, 0)
+
+      // Case D: modal-controller enforces lockedServer: true on PRO_IPC.shellEnterpriseConnect.
+      const lockedState = { createdWindows: 0, handlers: new Map() }
+      globalThis.__modalTestState = lockedState
+      let joinCalls = 0
+      try {
+        const lockedCtrl = modalMod.createShellModalController({
+          clientHome: join(scratch, 'modal-locked-server-home'),
+          preloadImportMetaUrl: import.meta.url,
+          enterprise: { active: () => true, personalOption: () => undefined, prepare: async () => ({ kind: 'ready' }), choosePersonal: async () => false },
+          updater: { getState: () => ({ phase: 'idle' }), getDownloadedFile: () => undefined, dismiss() {} },
+          isChineseLocale: () => true,
+          resolveBrandName: () => 'DSMatrix',
+          hasBridgeContext: () => true,
+          getMainWindow: () => undefined,
+          acquireBootKeepAlive: () => {},
+          bringWindowToFront: () => {},
+          setCreatingInternalWindow: () => {},
+          renderShellRouteHtml: () => '<html></html>',
+          getActiveShellError: () => ({}),
+          getActiveShellEnterprise: () => ({ serverUrl: 'https://ent.example', lockedServer: true }),
+          setActiveShellEnterprise: () => {},
+          patchSettings: () => {},
+          loadSettings: () => ({}),
+          applyProxyToAllSessions: async () => undefined,
+          setResolvedSystemProxy: () => {},
+          handleJoinOrganisation: async () => { joinCalls += 1; return { saved: true } },
+          disableThirdPartyPluginsSafely: () => {},
+          openShellConfirmModal: async () => 0,
+          exportEnterpriseDiagnostics: async () => ({}),
+          restoreWindowsAfterUpdateFailure: () => {},
+          relaunchClient: () => {},
+          quitClient: () => {},
+        })
+        const openPromise = lockedCtrl.open('enterprise')
+        await new Promise((r) => setImmediate(r))
+        const win = lockedCtrl.getWindow()
+        assert.ok(win !== undefined, 'locked enterprise modal window must be mounted')
+        const connectHandler = lockedState.handlers.get(ipcChannelsMod.PRO_IPC.shellEnterpriseConnect)
+        assert.equal(typeof connectHandler, 'function', 'shellEnterpriseConnect handler must be registered')
+        const rejectedRes = await connectHandler(
+          { sender: win.webContents, senderFrame: win.webContents.mainFrame },
+          'https://other-server.example',
+        )
+        assert.equal(rejectedRes.ok, false, 'lockedServer=true must reject a different server URL')
+        assert.equal(joinCalls, 0, 'lockedServer=true must not invoke handleJoinOrganisation')
+        lockedCtrl.dispose()
+        assert.equal(await openPromise, null)
+      } finally {
+        Reflect.deleteProperty(globalThis, '__modalTestState')
+      }
     }
 }

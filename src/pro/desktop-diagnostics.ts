@@ -108,6 +108,7 @@ export interface DesktopDiagnosticsDeps {
   readonly isEmergencyStopLatched: () => boolean
   readonly getEmergencyStopLastError: () => string | undefined
   readonly isEmergencyStopShortcutRegistered: () => boolean
+  readonly isLocalSecurityOverlayRestartRequired?: () => boolean
 }
 
 export function createDesktopDiagnostics(deps: DesktopDiagnosticsDeps) {
@@ -196,6 +197,7 @@ export function createDesktopDiagnostics(deps: DesktopDiagnosticsDeps) {
       ...(ext.resolvedSystemProxy !== undefined ? { resolvedSystemProxy: ext.resolvedSystemProxy } : {}),
       networkProxyRestartRequired: ext.activeHostProxySignature !== undefined
         && networkProxySignature(normalizeDesktopProxyMode(settings.networkProxyMode), settings.networkProxyUrl, ext.resolvedSystemProxy) !== ext.activeHostProxySignature,
+      localSecurityRestartRequired: !ent().active() && (deps.isLocalSecurityOverlayRestartRequired?.() ?? false),
       pluginRegistryMode: normalizePluginRegistryMode(settings.pluginRegistryMode),
       ...(settings.pluginRegistryUrl !== undefined
         ? { pluginRegistryUrl: redactPluginRegistryUrlForDisplay(settings.pluginRegistryUrl) }

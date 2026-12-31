@@ -643,7 +643,7 @@ export function KnowledgePanel({ ctx, store, t, sessionId: propSessionId, useTab
       return true
     }
     const sidebarRightSvc = safeGetClientService<KnowledgeClientContext['sidebarRight']>(ctx, 'sidebarRight')
-    if (sidebarRightSvc !== undefined) {
+    if (sidebarRightSvc !== undefined && sidebarRightSvc.mounted.getSnapshot() === activeSessionId) {
       sidebarRightSvc.openResource(address)
       return true
     }

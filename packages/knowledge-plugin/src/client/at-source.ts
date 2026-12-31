@@ -212,19 +212,26 @@ export function registerKnowledgeAtSource(ctx: KnowledgeClientContext, t: Transl
     openReference(session: { id?: string; sessionId?: string }, reference: { ref: string; appearance?: string }) {
       if (reference.appearance === 'folder' || reference.ref.endsWith('/')) return false
       const sidebarRight = safeGetClientService<KnowledgeClientContext['sidebarRight']>(ctx, 'sidebarRight')
-      const sessionId = session.sessionId ?? session.id ?? sidebarRight?.mounted.getSnapshot()
-      if (sessionId === undefined || sidebarRight === undefined) return false
+      const activeSessionId = sidebarRight?.mounted.getSnapshot()
+      const sessionId = session.sessionId ?? session.id ?? activeSessionId
+      if (sessionId === undefined || sidebarRight === undefined || activeSessionId === undefined || activeSessionId !== sessionId) {
+        return false
+      }
       const parsedOnDemand = parseOnDemandRef(reference.ref)
       if (parsedOnDemand !== undefined) {
         const seq = ++openSeq
         void resolveOnDemandPath(reference.ref).then((localPath) => {
           if (disposed || seq !== openSeq) return
-          const activeSessionId = sidebarRight.mounted.getSnapshot()
-          if (activeSessionId !== undefined && activeSessionId !== sessionId) return
+          const currentSessionId = sidebarRight.mounted.getSnapshot()
+          if (currentSessionId === undefined || currentSessionId !== sessionId) return
           if (localPath !== undefined) {
             sidebarRight.openResource(sessionFileAddress(sessionId, localPath))
             return
           }
+          const contextMenus = safeGetClientService<KnowledgeClientContext['contextMenus']>(ctx, 'contextMenus')
+          contextMenus?.notify?.(t('mention.openFail'), false)
+        }).catch(() => {
+          if (disposed || seq !== openSeq) return
           const contextMenus = safeGetClientService<KnowledgeClientContext['contextMenus']>(ctx, 'contextMenus')
           contextMenus?.notify?.(t('mention.openFail'), false)
         })

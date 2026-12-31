@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { APP_DIR, tempDir } from './harness.mjs'
+import vm from 'node:vm'
+import { APP_DIR, clientBundle, tempDir } from './harness.mjs'
 
 export async function runImAndRegressionsPhase(_ctx) {
 
@@ -462,5 +463,412 @@ export async function runImAndRegressionsPhase(_ctx) {
           syncBridge.closeAllConnections?.()
           await new Promise((ok) => syncBridge.close(ok))
         }
+      }
+
+      // Real upstream Cordis Context activation regressions:
+      // All services are provided by sibling plugins (matching DSH runtime layout) so Cordis `locate()`
+      // enforces real `inject` checks instead of bypassing them via ancestor root provisions.
+      {
+        const cordisEntry = join(APP_DIR, 'upstream', 'deepseek-harness', 'vendor', 'cordis', 'lib', 'index.js')
+        assert.equal(existsSync(cordisEntry), true, `missing upstream Cordis entry: ${cordisEntry}`)
+        const { Context: CordisContext } = await import(pathToFileURL(cordisEntry).href)
+
+        const createDeferred = () => {
+          let resolve
+          const promise = new Promise((res) => { resolve = res })
+          return { promise, resolve }
+        }
+
+        const waitUntil = async (predicate, label, timeoutMs = 2_000) => {
+          const deadline = Date.now() + timeoutMs
+          while (!predicate()) {
+            if (Date.now() >= deadline) {
+              throw new Error(`timed out waiting for: ${label}`)
+            }
+            await new Promise((res) => setTimeout(res, 5))
+          }
+        }
+
+        const flushTurns = async () => {
+          await new Promise((res) => setImmediate(res))
+          await new Promise((res) => setImmediate(res))
+        }
+
+        const provideAsSibling = async (rootCtx, name, service) => {
+          const f = rootCtx.plugin({
+            name: `test-provider-${name}`,
+            apply(c) { c.provide(name, service) },
+          })
+          await f.await()
+          return f
+        }
+
+        const loadRealClientPlugin = ({ desktop, location, fetchImpl } = {}) => {
+          let loadedModule
+          const styleNodes = new Map()
+          const fakeDocument = {
+            documentElement: { lang: 'zh-CN' },
+            head: {
+              tagName: 'HEAD',
+              appendChild: (el) => { if (el.id) styleNodes.set(el.id, el); return el },
+            },
+            getElementById: (id) => styleNodes.get(id) ?? null,
+            createElement: (tag) => ({
+              tagName: tag.toUpperCase(),
+              id: '',
+              textContent: '',
+              remove() { if (this.id) styleNodes.delete(this.id) },
+            }),
+          }
+          const fakeWindow = {
+            __ModuleLoader__: { load: (entry) => { loadedModule = entry } },
+            document: fakeDocument,
+            ...(desktop !== undefined ? { desktop } : {}),
+            ...(location !== undefined ? { location } : {}),
+            ...(fetchImpl !== undefined ? { fetch: fetchImpl } : {}),
+          }
+          vm.runInNewContext(clientBundle, {
+            window: fakeWindow,
+            globalThis: fakeWindow,
+            document: fakeDocument,
+            console,
+            setTimeout,
+            clearTimeout,
+            URL,
+            AbortController,
+          })
+          assert.ok(loadedModule !== undefined && typeof loadedModule.factory === 'function', 'client bundle must register ModuleLoader factory')
+          const jsxStub = (type, props) => ({ type, props })
+          return loadedModule.factory((id) => {
+            if (id === 'react') {
+              return {
+                useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
+                useEffect: () => {},
+                useMemo: (factory) => factory(),
+                useCallback: (fn) => fn,
+                useRef: (v) => ({ current: v }),
+              }
+            }
+            if (id === 'react-dom') return { createPortal: (node) => node }
+            if (id === 'react/jsx-runtime') return { jsx: jsxStub, jsxs: jsxStub, Fragment: Symbol('Fragment') }
+            return {}
+          })
+        }
+
+        const createCoreServices = () => {
+          const registeredSlots = []
+          let activePanelId = null
+          const selectedPanels = []
+          return {
+            registeredSlots,
+            selectedPanels,
+            setActivePanelId: (id) => { activePanelId = id },
+            locale: {
+              register: () => () => {},
+              bind: () => (key) => key,
+              getSnapshot: () => ({ active: 'zh', revision: 1 }),
+              subscribe: () => () => {},
+            },
+            layout: {
+              selectPanel: (id) => {
+                activePanelId = id
+                selectedPanels.push(id)
+              },
+              panelInfo: {
+                getSnapshot: () => ({ activePanelId }),
+                subscribe: () => () => {},
+              },
+            },
+            slots: {
+              inject: (_key, cb) => cb(),
+              register: (options, component) => {
+                // Mirror upstream SlotCore uniqueness invariants for keyed ('main') and list ('sidebar.panellist') slots.
+                if (options.name === 'main' && options.key !== undefined) {
+                  if (registeredSlots.some((r) => r.options.name === 'main' && r.options.key === options.key)) {
+                    throw new Error(`keyed slot "main" already has an entry for key ${JSON.stringify(options.key)}`)
+                  }
+                }
+                if (options.name === 'sidebar.panellist' && options.id !== undefined) {
+                  if (registeredSlots.some((r) => r.options.name === 'sidebar.panellist' && r.options.id === options.id)) {
+                    throw new Error(`list slot "sidebar.panellist" already has an entry with id ${JSON.stringify(options.id)}`)
+                  }
+                }
+                const rec = { options, component }
+                registeredSlots.push(rec)
+                return () => {
+                  const idx = registeredSlots.indexOf(rec)
+                  if (idx >= 0) registeredSlots.splice(idx, 1)
+                }
+              },
+            },
+          }
+        }
+
+        const createDesktopBridge = (getStatusImpl, onSubscribe) => ({
+          platform: 'win32',
+          versions: { electron: '44', chrome: '130', node: '22' },
+          connection: {
+            getStatus: getStatusImpl,
+            subscribe: (listener) => {
+              onSubscribe?.(listener)
+              return () => {}
+            },
+          },
+          update: {
+            getStatus: async () => ({ phase: 'idle', currentVersion: '2.3.0-rc.12', info: null, progress: null, error: null, dismissed: false }),
+            subscribe: () => () => {},
+          },
+          workbench: {
+            notifyMounted: () => {},
+            onNavigate: () => () => {},
+          },
+        })
+
+        const personalStatus = {
+          mode: 'local',
+          targetUrl: 'http://127.0.0.1:3080',
+          desktopVersion: '2.3.0-rc.12',
+          dshVersion: '0.4.0-rc.2',
+          canSwitch: true,
+          enterprise: { mode: 'personal', problems: [] },
+        }
+
+        // Scenario A: desktop mode + sibling plugin provides `connection` (not listed in plugin `inject`).
+        {
+          let statusCalls = 0
+          let genId = 1
+          const initialDeferred = createDeferred()
+          const exportedClient = loadRealClientPlugin({
+            desktop: createDesktopBridge(() => {
+              statusCalls += 1
+              if (statusCalls === 1) return initialDeferred.promise
+              return Promise.resolve(personalStatus)
+            }),
+          })
+          assert.deepEqual([...exportedClient.inject], ['slots', 'locale', 'layout'])
+          const cordisCtx = new CordisContext()
+          const services = createCoreServices()
+          await provideAsSibling(cordisCtx, 'slots', services.slots)
+          await provideAsSibling(cordisCtx, 'locale', services.locale)
+          await provideAsSibling(cordisCtx, 'layout', services.layout)
+          await provideAsSibling(cordisCtx, 'connection', {
+            generation: {
+              getSnapshot: () => ({ id: genId }),
+              subscribe: () => () => {},
+            },
+            state: {
+              getSnapshot: () => 'connected',
+              subscribe: () => () => {},
+            },
+          })
+          try {
+            const fiber = cordisCtx.plugin(exportedClient)
+            await fiber.await()
+            assert.ok(services.registeredSlots.some((r) => r.options.name === 'sidebar.brand.mark'), 'real Cordis sibling activation must register sidebar.brand.mark')
+            assert.ok(services.registeredSlots.some((r) => r.options.name === 'sidebar.brand.name'), 'real Cordis sibling activation must register sidebar.brand.name')
+            await waitUntil(() => statusCalls === 1, 'initial desktop getStatus call')
+
+            // While init() is still pending (initialized === false), same generation must not trigger refresh.
+            cordisCtx.emit('connection/reset')
+            await flushTurns()
+            assert.equal(statusCalls, 1, 'same generation connection/reset before init completes must not refresh')
+
+            // Advancing generation while initialized === false independently proves getOptionalConnection(ctx) reads it.
+            genId = 2
+            cordisCtx.emit('connection/reset')
+            await waitUntil(() => statusCalls >= 2, 'genChanged refresh while initialized === false')
+
+            // Resolve initial init(), then verify steady-state connection/reset refresh.
+            initialDeferred.resolve(personalStatus)
+            await waitUntil(() => services.registeredSlots.some((r) => r.options.name === 'main'), 'main slot after init resolves')
+            const callsBeforeSteadyReset = statusCalls
+            cordisCtx.emit('connection/reset')
+            await waitUntil(() => statusCalls > callsBeforeSteadyReset, 'steady-state connection/reset refresh')
+
+            // Dispose must remove registered slots and detach connection/reset listener.
+            const callsBeforeDispose = statusCalls
+            await cordisCtx.fiber.dispose()
+            assert.equal(services.registeredSlots.length, 0, 'dispose must clean up all registered slots')
+            cordisCtx.emit('connection/reset')
+            await flushTurns()
+            assert.equal(statusCalls, callsBeforeDispose, 'disposed plugin must not react to connection/reset')
+          } finally {
+            initialDeferred.resolve(personalStatus)
+            await cordisCtx.fiber.dispose()
+          }
+        }
+
+        // Scenario B: desktop mode + `connection` service completely absent.
+        {
+          let statusCalls = 0
+          const exportedClient = loadRealClientPlugin({
+            desktop: createDesktopBridge(async () => {
+              statusCalls += 1
+              return personalStatus
+            }),
+          })
+          const cordisCtx = new CordisContext()
+          const services = createCoreServices()
+          await provideAsSibling(cordisCtx, 'slots', services.slots)
+          await provideAsSibling(cordisCtx, 'locale', services.locale)
+          await provideAsSibling(cordisCtx, 'layout', services.layout)
+          try {
+            const fiber = cordisCtx.plugin(exportedClient)
+            await fiber.await()
+            await waitUntil(() => statusCalls >= 1, 'desktop getStatus without connection service')
+            assert.ok(services.registeredSlots.some((r) => r.options.name === 'sidebar.brand.mark'), 'real Cordis activation without connection must register sidebar.brand.mark')
+            assert.ok(services.registeredSlots.some((r) => r.options.name === 'sidebar.brand.name'), 'real Cordis activation without connection must register sidebar.brand.name')
+          } finally {
+            await cordisCtx.fiber.dispose()
+          }
+          assert.equal(services.registeredSlots.length, 0, 'Scenario B dispose must clean up all registered slots')
+        }
+
+        // Scenario C: non-Electron Web mode + sibling plugins provide `connection`, `remote`, and `remote:workbench`.
+        {
+          let webStatusCalls = 0
+          let genId = 1
+          const webStatus = {
+            mode: 'web',
+            targetUrl: 'http://127.0.0.1:8080',
+            desktopVersion: '2.3.0-rc.12',
+            dshVersion: '0.4.0-rc.2',
+            canSwitch: false,
+            enterprise: { mode: 'server', organization: '迪思矩阵科技有限公司', user: 'ada', revision: 1, problems: [] },
+          }
+          const exportedClient = loadRealClientPlugin({
+            location: {
+              href: 'http://127.0.0.1:8080/app/ws_cordis/',
+              origin: 'http://127.0.0.1:8080',
+              pathname: '/app/ws_cordis/',
+              search: '',
+              assign: () => {},
+              reload: () => {},
+            },
+            fetchImpl: async () => ({
+              ok: true,
+              status: 200,
+              headers: { get: () => null },
+              json: async () => ({ ready: true, status: 'running' }),
+            }),
+          })
+          const cordisCtx = new CordisContext()
+          const services = createCoreServices()
+          await provideAsSibling(cordisCtx, 'slots', services.slots)
+          await provideAsSibling(cordisCtx, 'locale', services.locale)
+          await provideAsSibling(cordisCtx, 'layout', services.layout)
+          await provideAsSibling(cordisCtx, 'connection', {
+            generation: {
+              getSnapshot: () => ({ id: genId }),
+              subscribe: () => () => {},
+            },
+            state: {
+              getSnapshot: () => 'connected',
+              subscribe: () => () => {},
+            },
+            reconnect: () => {},
+          })
+          const remoteProvider = cordisCtx.plugin({
+            name: 'test-provider-remote',
+            apply(c) {
+              c.provide('remote', {
+                $mount: async () => () => {},
+                workbench: {
+                  getStatus: async () => {
+                    webStatusCalls += 1
+                    return { ok: true, value: webStatus }
+                  },
+                  getWorkspace: async () => ({ ok: true, value: { ok: true, workspace: null } }),
+                  getSkills: async () => ({ ok: true, value: { ok: true, skills: [] } }),
+                  getMcps: async () => ({ ok: true, value: { ok: true, mcps: [] } }),
+                  getPlugins: async () => ({ ok: true, value: { ok: true, plugins: [] } }),
+                  getQuotas: async () => ({ ok: true, value: { ok: true, timeZone: 'UTC', quotas: [] } }),
+                  getAccount: async () => ({ ok: true, value: { ok: false } }),
+                  listSessions: async () => ({ ok: true, value: { ok: true, sessions: [] } }),
+                },
+              })
+              c.provide('remote:workbench', true)
+            },
+          })
+          await remoteProvider.await()
+          try {
+            const fiber = cordisCtx.plugin(exportedClient)
+            await fiber.await()
+            await waitUntil(() => webStatusCalls >= 1, 'initial Web mode remote.workbench.getStatus')
+            await waitUntil(
+              () => services.registeredSlots.some((r) => r.options.name === 'sidebar.brand.mark')
+                && services.registeredSlots.some((r) => r.options.name === 'sidebar.brand.name')
+                && services.registeredSlots.some((r) => r.options.name === 'main')
+                && services.registeredSlots.some((r) => r.options.name === 'sidebar.panellist'),
+              'Web mode core slots mounted via real Cordis',
+            )
+            const callsBeforeWebReset = webStatusCalls
+            genId = 2
+            cordisCtx.emit('connection/reset')
+            await waitUntil(() => webStatusCalls > callsBeforeWebReset, 'Web mode connection/reset refresh')
+          } finally {
+            await cordisCtx.fiber.dispose()
+          }
+          assert.equal(services.registeredSlots.length, 0, 'Scenario C dispose must clean up all registered slots')
+        }
+
+        // Scenario D: enterprise branding.workbenchTitle update remounts same panelId cleanly without duplicate key/id
+        // and preserves selection via upstream `panelInfo.activePanelId`.
+        {
+          let statusListener
+          const entStatusInitial = {
+            mode: 'enterprise',
+            targetUrl: 'http://127.0.0.1:3080',
+            desktopVersion: '2.3.0-rc.12',
+            dshVersion: '0.4.0-rc.2',
+            canSwitch: false,
+            enterprise: { mode: 'server', organization: '迪思矩阵科技有限公司', user: 'ada', revision: 1, problems: [], branding: {} },
+          }
+          const entStatusNamed = {
+            ...entStatusInitial,
+            enterprise: {
+              ...entStatusInitial.enterprise,
+              revision: 2,
+              branding: { appName: '迪思矩阵', workbenchTitle: '迪思矩阵工作台' },
+            },
+          }
+          const exportedClient = loadRealClientPlugin({
+            desktop: createDesktopBridge(
+              async () => entStatusInitial,
+              (listener) => { statusListener = listener },
+            ),
+          })
+          const cordisCtx = new CordisContext()
+          const services = createCoreServices()
+          await provideAsSibling(cordisCtx, 'slots', services.slots)
+          await provideAsSibling(cordisCtx, 'locale', services.locale)
+          await provideAsSibling(cordisCtx, 'layout', services.layout)
+          try {
+            const fiber = cordisCtx.plugin(exportedClient)
+            await fiber.await()
+            await waitUntil(
+              () => services.registeredSlots.some((r) => r.options.name === 'sidebar.panellist'),
+              'initial enterprise sidebar.panellist registration',
+            )
+            services.setActivePanelId('dsmatrix-workbench')
+            services.selectedPanels.length = 0
+            assert.equal(typeof statusListener, 'function', 'desktop bridge status listener must be subscribed')
+            statusListener(entStatusNamed)
+            await flushTurns()
+            const navEntry = services.registeredSlots.find((r) => r.options.name === 'sidebar.panellist')
+            assert.ok(navEntry !== undefined, 'remounted enterprise sidebar.panellist must remain registered')
+            assert.equal(navEntry.options.label(), '迪思矩阵工作台', 'remounted enterprise panel label must update to workbenchTitle')
+            assert.equal(
+              services.selectedPanels.includes('dsmatrix-workbench'),
+              true,
+              'remounting active panel must preserve selection via upstream panelInfo.activePanelId',
+            )
+          } finally {
+            await cordisCtx.fiber.dispose()
+          }
+          assert.equal(services.registeredSlots.length, 0, 'Scenario D dispose must clean up all registered slots')
+        }
+
+        console.log('✓ real upstream Cordis Context activation verified for @dsmatrix/workbench-plugin (desktop sibling connection, absent connection, Web mode, and enterprise panel remount)')
       }
 }

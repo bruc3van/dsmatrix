@@ -30,6 +30,7 @@ DSMatrix（DS矩阵）基于 `upstream/deepseek-harness`（`dsh`）构建；桌�
 - **不做正式商业代码签名与公证**：不做 Apple Developer ID / Notarization 公证及 Windows 商业代码签名（禁止引入依赖官方公证或 `hardenedRuntime: true` 的设计假设）。macOS 打包须保持 `DSH_DESKTOP_UNSIGNED=1`、`scripts/mac-signing-cert.sha1` 固定自签名指纹（保留 TCC 目录授权）及 `mac.signIgnore`（保护内嵌预公证 `DSH Computer Use.app` 封条）。
 - **可移植数据库（[ADR-0005](docs/adr/0005-portable-storage-tenant-id.md)）**：`apps/server/src/migrations.ts` 仅追加新迁移；租户域业务表均包含 `tenant_id`（平台级全局表除外）。基础 Schema 与常规查询保持 PostgreSQL 与 SQLite 可移植子集（`BIGINT` 毫秒时间戳、`INTEGER` 0/1 布尔值、JSON 文本列）；高并发队列锁、全文/向量索引等引擎专有能力允许在 `apps/server/src/db.ts` 存储层按方言封装等价双实现。
 - **安全管控（[ADR-0003](docs/adr/0003-signatures-and-device-proof.md)、[ADR-0004](docs/adr/0004-hard-and-soft-controls.md)）**：真实模型与远程 MCP 上游密钥加密留存服务端网关，按单设备/单节点签发 `sk-dsmatrix-*` 密钥；端侧凭据保护、插件策略 HMAC、工作区 `realpathSync` 围栏与 SVG 清洗均执行 fail-closed 默认拒绝；管理变更与拦截事件写入哈希链审计（`apps/server/src/audit.ts`）。
+- **知识库分层与安全不变式**：企业知识库采用「服务端治理分发与轻量定位 + 端侧只读缓存与 Agent 自主规划」分层，内容深度解析与多模态理解交由 Agent 基于本地只读路径自主决策；上传体积限制、自动同步阈值与端侧缓存容量独立管控，收紧上传配额不得阻断存量文件的同步与按需读取；目录结构变更（重命名、移动、删除）须校验父目录维护权限且前后端判定同源；跨阶段写操作在最终提交前复检权限与会话状态，基于内容哈希的秒传或对象复用须校验调用方对目标内容的可读权限。
 
 ## 5. 构建、测试与提交门禁
 

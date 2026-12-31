@@ -7,23 +7,36 @@
  * Zero static imports of `@deepseek-ai/*`, `zod`, or `electron`.
  */
 
-import { randomBytes } from 'node:crypto'
-import { readFileSync, realpathSync, statSync } from 'node:fs'
+import { realpathSync } from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
 import { isAbsolute, join, relative, resolve } from 'node:path'
-import { buildEffectiveDlpRules, compileDlpEngine } from '@dsmatrix/security-policy/dlp'
 import {
   isPathInsideRoot,
   isSensitiveArtifactName,
   readBoundedFileForArtifact,
   uploadBufferToBridgeArtifact,
 } from './artifact-upload.ts'
+import {
+  clampEventPayload,
+  classifyResolveAgentError,
+  DEFAULT_DLP_ENGINE,
+  DEFAULT_DLP_HMAC_KEY,
+  extractAssistantTextFromEventData,
+  findQueuedItemId,
+  postToBridge,
+  readAllowedHostInputImage,
+  restoreCustomPermissionKnobs,
+  safeGet,
+  snapshotCustomPermissionKnobs,
+  type CustomPermissionKnobs,
+} from './host-session-runner-helpers.ts'
 import { redactPayloadStrings } from './telemetry.ts'
 import type {
   EnterpriseHostSessionRunnerConfig,
   HostContextLike,
   PermissionPresetsLike,
+  SessionControllerAgentLike,
   SessionControllerLike,
   SessionEventLike,
   SessionLike,
@@ -58,184 +71,9 @@ interface HostRunCancelMessage {
 type HostRunStreamMessage = HostRunExecuteMessage | HostRunCancelMessage
 
 const MAX_SSE_BUFFER_BYTES = 1024 * 1024
-const MAX_EVENT_PAYLOAD_BYTES = 60 * 1024
-const MAX_ASSISTANT_REPLY_BYTES = 16 * 1024
 const MAX_PRESENTED_ARTIFACTS_PER_RUN = 100
-const MAX_INPUT_IMAGE_BYTES = 10 * 1024 * 1024
-const VALID_INPUT_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 const RECONNECT_MIN_MS = 1_000
 const RECONNECT_MAX_MS = 15_000
-
-const DEFAULT_DLP_ENGINE = compileDlpEngine(buildEffectiveDlpRules({ enabled: true, action: 'redact' }))
-const DEFAULT_DLP_HMAC_KEY = randomBytes(32)
-
-function classifyResolveAgentError(
-  error: unknown,
-): 'host_session_corrupt' | 'host_session_not_found' | 'host_session_error' {
-  const code = typeof error === 'object' && error !== null
-    ? Reflect.get(error, 'code')
-    : undefined
-  if (code === 'session/not-found') {
-    return 'host_session_not_found'
-  }
-  const message = error instanceof Error ? error.message : String(error)
-  if (
-    message.includes('SessionPersistenceCorruptionError')
-    || message.includes('SessionFormatUnsupportedError')
-    || message.includes('SESSION_QUERY_CORRUPT_SESSION')
-    || (
-      message.includes('SessionQueryError')
-      && (
-        message.includes('is corrupt')
-        || message.includes('failed validation')
-        || message.includes('failed to project session')
-      )
-    )
-  ) {
-    return 'host_session_corrupt'
-  }
-  return 'host_session_error'
-}
-
-function truncateUtf8Bytes(text: string, maxBytes: number): string {
-  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
-  let out = ''
-  let bytes = 0
-  for (const ch of text) {
-    const chBytes = Buffer.byteLength(ch, 'utf8')
-    if (bytes + chBytes > maxBytes) break
-    out += ch
-    bytes += chBytes
-  }
-  return out
-}
-
-function extractAssistantTextFromEventData(rawData: unknown): string | undefined {
-  if (rawData === null || typeof rawData !== 'object' || Array.isArray(rawData)) return undefined
-  const data = rawData as Record<string, unknown>
-  const message = data['message']
-  if (message === null || typeof message !== 'object' || Array.isArray(message)) return undefined
-  const content = (message as Record<string, unknown>)['content']
-  if (!Array.isArray(content)) return undefined
-  const parts: string[] = []
-  for (const block of content) {
-    if (block === null || typeof block !== 'object') continue
-    const rec = block as Record<string, unknown>
-    if (rec['type'] === 'text' && typeof rec['text'] === 'string' && rec['text'] !== '') {
-      parts.push(rec['text'])
-    }
-  }
-  const joined = parts.join('\n').trim()
-  if (joined === '') return undefined
-  const scanned = DEFAULT_DLP_ENGINE.scanText(joined, { hmacKey: DEFAULT_DLP_HMAC_KEY, actionOverride: 'redact' })
-  return truncateUtf8Bytes(scanned.redactedText.trim(), MAX_ASSISTANT_REPLY_BYTES)
-}
-
-function safeGet<T>(ctx: HostContextLike, key: string): T | undefined {
-  if (typeof ctx.get === 'function') {
-    const val = ctx.get(key)
-    if (val !== undefined) return val as T
-  }
-  return Reflect.get(ctx, key) as T | undefined
-}
-
-function clampEventPayload(payload: unknown): Record<string, unknown> {
-  const obj = payload !== null && typeof payload === 'object' && !Array.isArray(payload)
-    ? payload as Record<string, unknown>
-    : { value: payload ?? null }
-  const serialized = JSON.stringify(obj)
-  if (Buffer.byteLength(serialized, 'utf8') <= MAX_EVENT_PAYLOAD_BYTES) {
-    return obj
-  }
-  return {
-    truncated: true,
-    originalBytes: Buffer.byteLength(serialized, 'utf8'),
-    preview: serialized.slice(0, 8_192),
-  }
-}
-
-function postToBridge(
-  endpoint: string,
-  token: string,
-  path: string,
-  body: unknown,
-): Promise<void> {
-  const payload = Buffer.from(JSON.stringify(body), 'utf8')
-  const headers: Record<string, string> = {
-    authorization: `Bearer ${token}`,
-    'content-type': 'application/json',
-    'content-length': String(payload.byteLength),
-  }
-  const isHttp = endpoint.startsWith('http://') || endpoint.startsWith('https://')
-  const isHttps = endpoint.startsWith('https://')
-  return new Promise((resolvePost, rejectPost) => {
-    const reqOpts: http.RequestOptions = isHttp
-      ? (() => {
-          const target = new URL(path, endpoint)
-          return {
-            protocol: target.protocol,
-            hostname: target.hostname,
-            port: target.port,
-            path: target.pathname + target.search,
-            method: 'POST',
-            headers,
-            timeout: 15_000,
-          }
-        })()
-      : {
-          socketPath: endpoint,
-          path,
-          method: 'POST',
-          headers,
-          timeout: 15_000,
-        }
-    const requester = isHttps ? https.request : http.request
-    const req = requester(reqOpts, (res) => {
-      const status = res.statusCode ?? 0
-      const chunks: Buffer[] = []
-      let bytes = 0
-      res.on('data', (chunk: Buffer) => {
-        if (bytes < 1024) {
-          chunks.push(chunk)
-          bytes += chunk.byteLength
-        }
-      })
-      res.once('error', rejectPost)
-      res.once('end', () => {
-        if (status >= 200 && status < 300) {
-          resolvePost()
-        } else {
-          const detail = Buffer.concat(chunks).toString('utf8').slice(0, 200)
-          rejectPost(new Error(`bridge_post_failed:${String(status)}:${detail}`))
-        }
-      })
-    })
-    req.once('timeout', () => req.destroy(new Error('bridge_post_timeout')))
-    req.once('error', rejectPost)
-    req.end(payload)
-  })
-}
-
-function readAllowedHostInputImage(
-  img: unknown,
-  allowedRoots: readonly string[],
-): SessionPromptContentPartLike | undefined {
-  if (allowedRoots.length === 0 || img === null || typeof img !== 'object') return undefined
-  const rec = img as { mimeType?: unknown; filePath?: unknown; fileName?: unknown }
-  if (typeof rec.mimeType !== 'string' || !VALID_INPUT_IMAGE_MIMES.has(rec.mimeType)) return undefined
-  if (typeof rec.filePath !== 'string' || rec.filePath.trim() === '') return undefined
-  const realImg = realpathSync(resolve(rec.filePath))
-  if (!allowedRoots.some((root) => isPathInsideRoot(realImg, root))) return undefined
-  const st = statSync(realImg)
-  if (!st.isFile() || st.size === 0 || st.size > MAX_INPUT_IMAGE_BYTES) return undefined
-  const buf = readFileSync(realImg)
-  return {
-    type: 'image',
-    mediaType: rec.mimeType as 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif',
-    data: buf.toString('base64'),
-    name: typeof rec.fileName === 'string' && rec.fileName.trim() !== '' ? rec.fileName.trim() : 'image',
-  }
-}
 
 export function attachHostSessionRunnerModule(
   ctx: HostContextLike,
@@ -256,11 +94,51 @@ export function attachHostSessionRunnerModule(
   let activeSseReq: http.ClientRequest | undefined
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
   let reconnectDelayMs = RECONNECT_MIN_MS
-  const activeRunControllers = new Map<string, { abort: AbortController; sessionId: string; requestId: string; queued: boolean }>()
+  const activeRunControllers = new Map<string, {
+    abort: AbortController
+    sessionId: string
+    requestId: string
+    queued: boolean
+    promptSubmitted: boolean
+    agent?: SessionControllerAgentLike
+  }>()
   const cancelledRunIds = new Set<string>()
   const sessionQueues = new Map<string, Promise<void>>()
   const seenRunIds = new Set<string>()
   let disposeInject: (() => void) | undefined
+
+  const cancelRunInHost = (running: {
+    sessionId: string
+    requestId: string
+    promptSubmitted: boolean
+    agent?: SessionControllerAgentLike
+  }): void => {
+    // Only touch the live session once the prompt has actually been submitted;
+    // before admission, aborting runEntry.abort prevents execution without disrupting interactive turns.
+    if (!running.promptSubmitted) return
+    const controller = safeGet<SessionControllerLike>(ctx, 'sessionController')
+    const cancelActiveTurn = (): void => {
+      if (controller !== undefined && typeof controller.cancel === 'function') {
+        try {
+          controller.cancel({ sessionId: running.sessionId })
+        } catch (_cancelErr) {
+          // Best-effort cancellation when session is already idle.
+        }
+      }
+    }
+    const queuedItemId = findQueuedItemId(running.agent, running.requestId)
+    if (queuedItemId !== undefined && typeof controller?.updateQueue === 'function') {
+      void controller.updateQueue({
+        sessionId: running.sessionId,
+        itemId: queuedItemId,
+        action: { kind: 'remove' },
+      }).catch(() => {
+        cancelActiveTurn()
+      })
+      return
+    }
+    cancelActiveTurn()
+  }
 
   const recordAndSanitizeEvent = (
     dshSessionId: string,
@@ -286,7 +164,6 @@ export function attachHostSessionRunnerModule(
           type: eventType,
           seq,
           time: occurredAt,
-          data: rawData,
         },
       },
       channel: 'ledger',
@@ -344,7 +221,14 @@ export function attachHostSessionRunnerModule(
     }
     const requestId = `dsm-run-${msg.runId}`
     const runAc = new AbortController()
-    const runEntry = { abort: runAc, sessionId: msg.dshSessionId, requestId, queued: true }
+    const runEntry: {
+      abort: AbortController
+      sessionId: string
+      requestId: string
+      queued: boolean
+      promptSubmitted: boolean
+      agent?: SessionControllerAgentLike
+    } = { abort: runAc, sessionId: msg.dshSessionId, requestId, queued: true, promptSubmitted: false }
     activeRunControllers.set(msg.runId, runEntry)
     activeRunsBySession?.set(msg.dshSessionId, msg.runId)
     let cancelled = false
@@ -355,6 +239,7 @@ export function attachHostSessionRunnerModule(
     let disposeEvents: (() => void) | undefined
     let disposeErrors: (() => void) | undefined
     let prevPreset: string | undefined
+    let prevCustomKnobs: CustomPermissionKnobs | undefined
     let presetsService: PermissionPresetsLike | undefined
     let presetSession: SessionLike | undefined
     let presetChanged = false
@@ -477,6 +362,7 @@ export function attachHostSessionRunnerModule(
       }
       resolvingAgent = false
       const agent = resolved.agent
+      runEntry.agent = agent
       if (msg.permissionMode !== undefined && msg.permissionMode !== '') {
         const presets = safeGet<PermissionPresetsLike>(ctx, 'permissionPresets')
         if (presets === undefined || typeof presets.set !== 'function') {
@@ -484,7 +370,17 @@ export function attachHostSessionRunnerModule(
         }
         presetsService = presets
         presetSession = agent.session
-        prevPreset = typeof presets.get === 'function' ? presets.get(agent.session) : undefined
+        const rawPrevPreset = typeof presets.current === 'function'
+          ? presets.current(agent.session)
+          : typeof presets.get === 'function'
+            ? presets.get(agent.session)
+            : undefined
+        prevPreset = typeof rawPrevPreset === 'string' && rawPrevPreset !== '' && rawPrevPreset !== 'custom'
+          ? rawPrevPreset
+          : undefined
+        if (rawPrevPreset === 'custom') {
+          prevCustomKnobs = snapshotCustomPermissionKnobs(ctx, agent.session)
+        }
         presets.set(agent.session, msg.permissionMode)
         presetChanged = true
       }
@@ -508,7 +404,15 @@ export function attachHostSessionRunnerModule(
           if (hasSeq && (ev.seq as number) < firstSeq) return
           const eventType = typeof ev.type === 'string' ? ev.type : 'event'
           const currentSeq = hasSeq ? ev.seq as number : fallbackSeq++
-          if (eventType === 'user/message' || eventType === 'turn/start') {
+          if (eventType === 'user/message') {
+            const msgObj = ev.data !== null && typeof ev.data === 'object'
+              ? ev.data as { source?: { rpcId?: unknown } }
+              : undefined
+            const rpcId = msgObj?.source?.rpcId
+            if (rpcId === undefined || rpcId === runEntry.requestId) {
+              runEntry.queued = false
+            }
+          } else if (eventType === 'turn/start' && findQueuedItemId(agent, runEntry.requestId) === undefined) {
             runEntry.queued = false
           }
           if (eventType === 'assistant/message') {
@@ -612,6 +516,10 @@ export function attachHostSessionRunnerModule(
             mode: 'queue',
           }, runAc.signal)
         }
+        runEntry.promptSubmitted = true
+        if (runAc.signal.aborted) {
+          cancelRunInHost(runEntry)
+        }
 
         const waitIdleWithAbort = (): Promise<void> => new Promise<void>((resolveWait) => {
           if (runAc.signal.aborted) {
@@ -679,11 +587,19 @@ export function attachHostSessionRunnerModule(
     } finally {
       disposeErrors?.()
       disposeEvents?.()
-      if (presetChanged && presetsService !== undefined && presetSession !== undefined && prevPreset !== undefined) {
-        try {
-          presetsService.set(presetSession, prevPreset)
-        } catch (_restoreErr) {
-          // Best-effort restore of previous interactive session preset.
+      if (presetChanged && presetsService !== undefined && presetSession !== undefined) {
+        if (prevPreset !== undefined) {
+          try {
+            presetsService.set(presetSession, prevPreset)
+          } catch (_restoreErr) {
+            // Best-effort restore of previous interactive session preset.
+          }
+        } else if (prevCustomKnobs !== undefined) {
+          try {
+            restoreCustomPermissionKnobs(presetSession, prevCustomKnobs)
+          } catch (_restoreCustomErr) {
+            // Best-effort restore of previous custom sandbox/approval knobs.
+          }
         }
       }
       activeRunControllers.delete(msg.runId)
@@ -760,21 +676,7 @@ export function attachHostSessionRunnerModule(
         }
       } else {
         running.abort.abort()
-        const controller = safeGet<SessionControllerLike>(ctx, 'sessionController')
-        if (running.queued && typeof controller?.updateQueue === 'function') {
-          void controller.updateQueue({
-            sessionId: running.sessionId,
-            itemId: running.requestId,
-            action: 'remove',
-          }).catch(() => undefined)
-        }
-        if (controller !== undefined && typeof controller.cancel === 'function') {
-          try {
-            controller.cancel({ sessionId: running.sessionId })
-          } catch (_cancelErr) {
-            // Best-effort cancellation when session is already idle.
-          }
-        }
+        cancelRunInHost(running)
       }
     }
   }

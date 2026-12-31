@@ -328,6 +328,10 @@ export function createProExtension(): ProExtensionHooks {
     broadcastStatus: () => { windowLifecycle.broadcastStatus() },
     flushRendererErrorSuppressed: () => { windowLifecycle.flushRendererErrorSuppressed() },
     computeEffectiveDshHome,
+    isLocalSecurityOverlayRestartRequired: () => {
+      if (enterprise.active() || launchedLocalSecurityDisableNodeApi === undefined) return false
+      return launchedLocalSecurityDisableNodeApi !== localSecurityDisableNodeApi(clientHome)
+    },
     readDshEnvOverride,
     getMainWindow: () => bridgeContext?.getMainWindow(),
     getHostState: () => bridgeContext?.getHostState() ?? {},

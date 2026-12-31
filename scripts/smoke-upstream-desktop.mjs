@@ -522,6 +522,52 @@ export async function verifyPackagedDesktopWindowBoot({ electronBin, target }) {
     )
 
     await readyWindow.waitForLoadState('domcontentloaded', { timeout: 15_000 })
+    const brandNameLocator = readyWindow.locator('[data-slot="sidebar.brand.name"] .dsh_wb_brandName')
+    try {
+      await brandNameLocator.waitFor({ state: 'visible', timeout: 20_000 })
+    } catch (brandErr) {
+      const slotText = await readyWindow.evaluate(() => ({
+        brandNameSlot: document.querySelector('[data-slot="sidebar.brand.name"]')?.textContent ?? null,
+        hasCopyVersion: Boolean(document.querySelector('[data-copy-version]')),
+        innerWidth: window.innerWidth,
+        hasSidebarToggle: Boolean(document.querySelector('[data-sidebar-toggle]')),
+      })).catch((evalErr) => ({ evalError: String(evalErr?.message ?? evalErr) }))
+      throw new Error(
+        `packaged desktop (${target}) did not render DSMatrix sidebar brand ([data-slot="sidebar.brand.name"] .dsh_wb_brandName): ${String(brandErr?.message ?? brandErr)}; slot=${JSON.stringify(slotText)}; console=${JSON.stringify(consoleErrors)}; pageErrors=${JSON.stringify(pageErrors.map((e) => e.message))}; stderr=${stderr}`,
+        { cause: brandErr },
+      )
+    }
+    const brandState = await readyWindow.evaluate(() => ({
+      brandNameText: document.querySelector('[data-slot="sidebar.brand.name"] .dsh_wb_brandName')?.textContent?.trim() ?? '',
+      brandNameSlotText: document.querySelector('[data-slot="sidebar.brand.name"]')?.textContent ?? '',
+      hasBrandMark: Boolean(document.querySelector('[data-slot="sidebar.brand.mark"] .dsh_wb_brandMark')),
+      hasCopyVersion: Boolean(document.querySelector('[data-copy-version]')),
+    }))
+    assert(
+      brandState.brandNameText === 'DSMatrix',
+      `packaged desktop (${target}) sidebar brand name expected "DSMatrix", got ${JSON.stringify(brandState)}`,
+    )
+    assert(
+      brandState.hasBrandMark,
+      `packaged desktop (${target}) sidebar brand mark (.dsh_wb_brandMark) missing: ${JSON.stringify(brandState)}`,
+    )
+    assert(
+      !brandState.hasCopyVersion && brandState.brandNameSlotText.trim() === 'DSMatrix',
+      `packaged desktop (${target}) fell back to upstream local-build brand: ${JSON.stringify(brandState)}`,
+    )
+    const activationErrors = consoleErrors.filter((entry) => /\bweb boot:\s*(?:warning:|\d+\s+required)|\bentr(?:y|ies) did not activate\b|@dsmatrix\/workbench-plugin:\s*(?:failed|pending|import failed)/iu.test(entry))
+    assert(
+      activationErrors.length === 0,
+      `packaged desktop (${target}) reported web-boot plugin activation failure(s): ${JSON.stringify(activationErrors)}`,
+    )
+    const navIconLocator = readyWindow.locator('nav .dsh_wb_navIconWrap')
+    await navIconLocator.waitFor({ state: 'visible', timeout: 15_000 })
+    await navIconLocator.click({ timeout: 5_000 })
+    await readyWindow.locator('.dsh_wb_page').waitFor({ state: 'visible', timeout: 15_000 })
+    assert(
+      !stderr.includes("No handler registered for 'dsh-desktop:"),
+      `packaged desktop (${target}) emitted unregistered desktop IPC handler error in stderr: ${stderr}`,
+    )
     const savedSettingsPath = join(clientHome, 'settings.json')
     assert(
       existsSync(savedSettingsPath) && JSON.parse(readFileSync(savedSettingsPath, 'utf8')).onboardingCompleted === true,

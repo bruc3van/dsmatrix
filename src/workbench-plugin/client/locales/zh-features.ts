@@ -216,6 +216,8 @@ export const ZH_FEATURES: Record<string, string> = {
   'set.diag.serviceAddr': '本地服务',
   'set.diag.lastError': '最近错误',
   'sec.saved': '安全防护设置已更新并立即生效。',
+  'sec.restartRequired': '代码沙箱网络/文件隔离策略已变更，重启客户端后生效。',
+  'sec.restartFailed': '重启客户端失败，请手动重启。',
   'wb.overview.sessionsCard': '跨端会话目录',
   'wb.overview.sessionsEmpty': '暂无其他终端同步的会话记录',
   'wb.overview.untitledSession': '未命名会话',

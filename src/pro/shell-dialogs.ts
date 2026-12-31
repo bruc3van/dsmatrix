@@ -792,12 +792,15 @@ export function createShellDialogs(deps: ShellDialogsDeps) {
               lockedServer: true,
             }
             const choice = await openShellModal('enterprise')
-            ent().reloadManagedSource()
+            if (choice !== 'enterprise') {
+              ent().reloadManagedSource()
+            }
             syncEnterprisePreBootControls()
             ext.activeEnterpriseCa = ent().activeEnterpriseCa()
             applyEnterpriseTlsToAllSessions()
             if (ent().active()) {
-              readiness = choice === 'enterprise' && ent().currentDesiredState() !== undefined
+              const hasLiveSession = ent().status().user !== undefined && ent().currentDeviceId() !== undefined
+              readiness = choice === 'enterprise' && hasLiveSession && ent().currentDesiredState() !== undefined
                 ? { kind: 'ready' }
                 : await ent().prepare(false)
             }

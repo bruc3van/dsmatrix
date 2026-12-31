@@ -133,6 +133,10 @@ function checkMainHooksIfPatched(patches) {
   if (missingHooks.length > 0) {
     throw new Error(`missing required Pro hook slot(s) in main.ts: ${missingHooks.join(', ')}`)
   }
+  const preloadAppSource = readFileSync(join(UPSTREAM_DIR, 'apps', 'desktop', 'src', 'preload-app.ts'), 'utf8')
+  if (preloadAppSource.includes('installMandatoryUpdateOverlay') || preloadAppSource.includes('dsh-desktop:mandatory-status')) {
+    throw new Error('apps/desktop/src/preload-app.ts must not invoke mandatory update IPC when main.ts disables DesktopMandatoryUpdateWindow under proHooks')
+  }
   return { checked: true, changedLines }
 }
 

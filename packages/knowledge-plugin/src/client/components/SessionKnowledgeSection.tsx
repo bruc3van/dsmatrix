@@ -88,7 +88,7 @@ export function SessionKnowledgeSection({
   const openItem = (item: KnowledgeAttachmentRef, triggerEl?: { focus?: () => void; isConnected?: boolean } | null) => {
     if (item.kind === 'file') {
       const sidebarRight = safeGetClientService<KnowledgeClientContext['sidebarRight']>(ctx, 'sidebarRight')
-      if (sidebarRight !== undefined && snap.knowledgeDir !== '') {
+      if (sidebarRight !== undefined && sidebarRight.mounted.getSnapshot() === sessionId && snap.knowledgeDir !== '') {
         const rel = normalizeRelPath(item.relPath)
         const abs = `${snap.knowledgeDir.replaceAll('\\', '/').replace(/\/+$/, '')}/${item.slug}/${rel}`
         sidebarRight.openResource(sessionFileAddress(sessionId, abs))

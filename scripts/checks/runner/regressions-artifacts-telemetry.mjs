@@ -121,13 +121,12 @@ export function registerRegressionsArtifactsTelemetryTests() {
                 writeFileSync(reportPath, 'report v2 updated', 'utf8')
                 emitEvent('deliverables/presented', { files: [{ path: reportPath }] })
                 await waitUntil(() => uploaded.filter((u) => u.relPath === 'report.md').length === 2, 'report v2 uploaded')
-                // 4. Subagent calls dsmatrix_browser_screenshot -> auto-uploads via parent session's active run (P1 #14).
+                // 4. Subagent calls dsmatrix_browser_screenshot -> auto-uploads via upstream session.header.parentSession (P1 #14).
                 const shotTool = registeredTools.get('dsmatrix_browser_screenshot')
                 assert.ok(shotTool, 'dsmatrix_browser_screenshot tool must be registered')
                 slowUploadDelayMs = 120
                 const subagent = {
-                  session: { id: 'sess_sub_1', header: { id: 'sess_sub_1', parentSessionId: 'sess_art_1' } },
-                  parent: { session: sessionObj },
+                  session: { id: 'sess_sub_1', header: { id: 'sess_sub_1', parentSession: 'sess_art_1' } },
                 }
                 await shotTool.execute({ browserSessionId: 'bs_1' }, { agent: subagent })
                 emitEvent('turn/end', { reason: { kind: 'completed' } })
