@@ -8,6 +8,7 @@ import {
 import type { Child } from './ui.ts'
 
 export interface DeviceProfileRef {
+  id?: string
   name: string
   version: number | string
 }
@@ -19,6 +20,8 @@ export interface AgentRuntimeInfo {
   installedVersion?: string
   pythonVersion?: string
   pythonKind?: string
+  mode?: 'bundled' | 'local-first'
+  officeLibraries?: 'ready' | 'partial' | 'unavailable' | 'unknown'
   belowMinAllowed?: boolean
   trust?: string
 }
@@ -132,7 +135,11 @@ function runtimeSummaryBadge(ar: AgentRuntimeInfo | null | undefined): HTMLSpanE
   if (ar.integrity === 'corrupted') return badge(t('已损坏'), 'bad')
   if (ar.hardened) return badge(tf('加固 {ver}', { ver: ar.installedVersion || ar.pythonVersion || '' }).trim(), ar.belowMinAllowed ? 'warn' : 'ok')
   if (ar.pythonKind === 'bundled') return badge(tf('内置 {ver}', { ver: ar.pythonVersion || ar.installedVersion || '' }).trim(), ar.belowMinAllowed ? 'warn' : 'ok')
-  if (ar.pythonKind === 'local') return badge(tf('本机 {ver}', { ver: ar.pythonVersion || '' }).trim(), 'plain')
+  if (ar.pythonKind === 'local') {
+    if (ar.officeLibraries === 'partial') return badge(tf('本机 {ver} · 部分就绪', { ver: ar.pythonVersion || '' }).trim(), 'warn')
+    if (ar.officeLibraries === 'unavailable') return badge(tf('本机 {ver} · 缺办公库', { ver: ar.pythonVersion || '' }).trim(), 'warn')
+    return badge(tf('本机 {ver}', { ver: ar.pythonVersion || '' }).trim(), 'plain')
+  }
   if (ar.pythonKind === 'installing') return badge(t('安装中'), 'plain')
   if (ar.pythonKind === 'placeholder') return badge(t('仅占位符'), 'warn')
   if (ar.pythonKind === 'missing') return badge(t('未就绪'), 'warn')
@@ -151,6 +158,19 @@ function runtimeIntegrityLabel(ar: AgentRuntimeInfo): string {
   if (ar.integrity === 'corrupted') return t('已损坏')
   if (ar.integrity === 'checking') return t('核对中')
   return t('未安装')
+}
+
+function runtimeModeLabel(mode: AgentRuntimeInfo['mode']): string {
+  if (mode === 'bundled') return t('内置运行时优先')
+  if (mode === 'local-first') return t('自动（本机 Python 优先）')
+  return '—'
+}
+
+function runtimeOfficeBadge(officeLibraries: AgentRuntimeInfo['officeLibraries']): HTMLSpanElement | string {
+  if (officeLibraries === 'ready') return badge(t('已就绪'), 'ok')
+  if (officeLibraries === 'partial') return badge(t('部分就绪'), 'warn')
+  if (officeLibraries === 'unavailable') return badge(t('不可用'), 'warn')
+  return '—'
 }
 
 export async function render(ctx: DevicesPageContext): Promise<void> {
@@ -409,6 +429,14 @@ export function deviceDrawer(ctx: DeviceDrawerContext, device: DeviceRecord, rev
           : profileText + t('（待同步）')
       const appliedProblems = device.applied_problems && device.applied_problems.length > 0 ? device.applied_problems : null
       const runtime = device.agent_runtime ?? null
+      const localMissingOffice = runtime?.pythonKind === 'local'
+        && (runtime.officeLibraries === 'partial' || runtime.officeLibraries === 'unavailable')
+      const targetProfileWithId = Array.isArray(device.profiles)
+        ? [...device.profiles].reverse().find(p => typeof p.id === 'string' && p.id !== '')
+        : undefined
+      const profileHref = targetProfileWithId?.id
+        ? '#/profiles/' + encodeURIComponent(targetProfileWithId.id) + '/advanced'
+        : '#/profiles'
       const hasAppliedRevision = device.applied_revision !== null && device.applied_revision !== undefined
       const hasServedRevision = device.served_revision !== null && device.served_revision !== undefined
       return {
@@ -416,6 +444,12 @@ export function deviceDrawer(ctx: DeviceDrawerContext, device: DeviceRecord, rev
           appliedProblems && callout('bad', appliedProblems.join('；')),
           runtime?.integrity === 'corrupted'
             && callout('bad', tf('Agent 运行时完整性异常：{reason}', { reason: runtime.corruptReason || t('未知原因') })),
+          localMissingOffice
+            && callout('warn', h('span', {},
+              t('该设备当前使用本机 Python 且缺少办公与数据分析依赖。可在场景包「版本与运维 → Python 运行环境」切换为内置运行时：'),
+              ' ',
+              h('a', { href: profileHref, onclick: () => { close() } }, t('前往场景包配置')),
+            )),
           h('div', { class: 'section-title' }, t('配置同步')),
           h('dl', { class: 'props' },
             h('dt', {}, t('同步状态')), h('dd', {}, badge(state.label, state.tone)),
@@ -436,6 +470,10 @@ export function deviceDrawer(ctx: DeviceDrawerContext, device: DeviceRecord, rev
           h('div', { class: 'section-title' }, t('Agent 运行时')),
           h('dl', { class: 'props' },
             h('dt', {}, t('运行时状态')), h('dd', {}, runtimeSummaryBadge(runtime)),
+            runtime && h('dt', {}, t('策略模式')),
+            runtime && h('dd', {}, runtimeModeLabel(runtime.mode)),
+            runtime && h('dt', {}, t('办公与数据分析库')),
+            runtime && h('dd', {}, runtimeOfficeBadge(runtime.officeLibraries)),
             runtime && h('dt', {}, t('运行时包版本')),
             runtime && h('dd', { class: 'num' },
               (runtime.installedVersion || '—')

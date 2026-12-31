@@ -143,6 +143,7 @@ export function AgentRuntimeSection({
         setRestartReason('saved')
         setActionStatus({ text: t('set.runtime.savedRestart'), isError: false })
       } else {
+        setRestartReason(null)
         setActionStatus({
           text: res.needsInstall === true ? t('set.runtime.savedInstalling') : t('set.runtime.saved'),
           isError: false,
@@ -206,6 +207,7 @@ export function AgentRuntimeSection({
         setRestartReason('rechecked')
         setActionStatus({ text: t('set.runtime.recheckedRestart'), isError: false })
       } else {
+        setRestartReason(null)
         setActionStatus({ text: t('set.runtime.rechecked'), isError: false })
       }
     } catch (err) {

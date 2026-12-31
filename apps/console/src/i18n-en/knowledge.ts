@@ -732,7 +732,6 @@ export const EN_KNOWLEDGE: Record<string, string> = {
   '修改代码文件': 'Modify code files',
   '通过补丁批量修改代码文件': 'Batch-edit code files via patches',
   '运行环境': 'Runtime',
-  '控制员工电脑运行 Python 脚本和处理 Word、Excel、PPT、PDF 办公文档时的环境来源；默认优先使用本机 Python 3.10+，未安装时自动使用内置环境': 'Controls the Python and office document environment on employee devices; defaults to local Python 3.10+ with automatic fallback to the built-in runtime',
   '员工可在客户端「企业工作台 → 能力中心 → Skill」或对话（/company-skill）中提交脚本型 Skill，审核通过后发布到公司 Skill 库': 'Employees can submit Skills from Enterprise Workbench → Capabilities → Skills or in chat (/company-skill). Approved Skills are published to the company Skill library.',
   '仅记录（观察）': 'Log only (observe)',
   '仅记录': 'Log only',

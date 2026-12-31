@@ -572,7 +572,7 @@ export function registerOfflineAndSyncTests() {
     }
   })
 
-  test('enterprise pythonMode defaults to local-first and honours explicit bundled policy', async () => {
+  test('enterprise pythonMode defaults to bundled and honours explicit local-first / bundled policy', async () => {
     const modeDirDefault = join(work, 'python-mode-default')
     const modeClientDefault = join(work, 'python-mode-default-client')
     mkdirSync(modeDirDefault, { recursive: true })
@@ -583,8 +583,21 @@ export function registerOfflineAndSyncTests() {
       policyPluginAvailable: () => true, secrets: () => PLAIN_CODEC, openBrowser: async () => {},
       runPluginCommand: async () => ({ ok: true, output: '' }), dshVersion: () => undefined, log: () => {},
     })
-    assert.equal(defaultCtrl.pythonMode(), 'local-first', 'enterprise pythonMode defaults to local-first when unspecified')
+    assert.equal(defaultCtrl.pythonMode(), 'bundled', 'enterprise pythonMode defaults to bundled when unspecified')
     defaultCtrl.stop()
+
+    const modeDirLocalFirst = join(work, 'python-mode-local-first')
+    const modeClientLocalFirst = join(work, 'python-mode-local-first-client')
+    mkdirSync(modeDirLocalFirst, { recursive: true })
+    mkdirSync(modeClientLocalFirst, { recursive: true })
+    writeFileSync(join(modeDirLocalFirst, 'managed.json'), JSON.stringify({ ...state, agentRuntime: { python: 'local-first' } }))
+    const localFirstCtrl = createEnterpriseController({
+      clientHome: modeClientLocalFirst, managedDir: modeDirLocalFirst, clientVersion: '1.0.0', chinese: () => true,
+      policyPluginAvailable: () => true, secrets: () => PLAIN_CODEC, openBrowser: async () => {},
+      runPluginCommand: async () => ({ ok: true, output: '' }), dshVersion: () => undefined, log: () => {},
+    })
+    assert.equal(localFirstCtrl.pythonMode(), 'local-first', 'explicit agentRuntime.python = local-first enables auto mode')
+    localFirstCtrl.stop()
 
     const modeDirBundled = join(work, 'python-mode-bundled')
     const modeClientBundled = join(work, 'python-mode-bundled-client')
@@ -596,9 +609,9 @@ export function registerOfflineAndSyncTests() {
       policyPluginAvailable: () => true, secrets: () => PLAIN_CODEC, openBrowser: async () => {},
       runPluginCommand: async () => ({ ok: true, output: '' }), dshVersion: () => undefined, log: () => {},
     })
-    assert.equal(bundledCtrl.pythonMode(), 'bundled', 'explicit agentRuntime.python = bundled still enforces bundled mode')
+    assert.equal(bundledCtrl.pythonMode(), 'bundled', 'explicit agentRuntime.python = bundled enforces bundled mode')
     bundledCtrl.stop()
-    console.log('✓ enterprise pythonMode defaults to local-first and honours explicit bundled policy')
+    console.log('✓ enterprise pythonMode defaults to bundled and honours explicit local-first / bundled policy')
   })
 
 }

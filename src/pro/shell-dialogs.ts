@@ -410,11 +410,13 @@ export function createShellDialogs(deps: ShellDialogsDeps) {
       if (currentReadiness.kind === 'blocked') {
         const decision = await promptEnterpriseBlockedRecovery(currentReadiness)
         if (decision === 'personal') {
+          settingsStore.patchSettings({}, ['enterpriseAgentPythonSource'])
           await ent().choosePersonal(true)
           relaunchClient()
           return
         }
         if (decision === 'reset-sign-in') {
+          settingsStore.patchSettings({}, ['enterpriseAgentPythonSource'])
           ent().resetLocalCredentials()
           currentReadiness = await ent().prepare(false)
           if (currentReadiness.kind === 'ready') {
@@ -437,6 +439,7 @@ export function createShellDialogs(deps: ShellDialogsDeps) {
         }
         const choice = await openShellModal('enterprise', { replace: true })
         if (choice === 'personal') {
+          settingsStore.patchSettings({}, ['enterpriseAgentPythonSource'])
           relaunchClient()
           return
         }
@@ -647,9 +650,10 @@ export function createShellDialogs(deps: ShellDialogsDeps) {
       ent().stop()
       await stopHostAndRecord('sign_out').catch(() => undefined)
       await ent().signOut()
-      if (leaving) {
-        settingsStore.patchSettings({ onboardingCompleted: false })
-      }
+      settingsStore.patchSettings(
+        leaving ? { onboardingCompleted: false } : {},
+        ['enterpriseAgentPythonSource'],
+      )
       relaunchClient()
       return { ok: true }
     } catch (error) {

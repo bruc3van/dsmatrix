@@ -43,8 +43,10 @@ export interface AgentRuntimeDiagnosticsView {
   personalPythonSource: 'auto' | 'bundled'
   autoImportDisabled: boolean
   python: AgentRuntimePythonStatusView
-  officeLibraries: 'ready' | 'unavailable' | 'unknown'
+  officeLibraries: 'ready' | 'partial' | 'unavailable' | 'unknown'
+  officeSource?: 'bundled' | 'local'
   capabilities?: AgentRuntimeCapabilitiesView
+  localExternallyManaged?: boolean
   bundledVersion?: string
   installedVersion?: string
   installedPythonVersion?: string
@@ -164,6 +166,8 @@ export function describeAgentRuntime(a: AgentRuntimeDiagnosticsView, chinese: bo
   let pythonDetail = ''
   let attention = false
 
+  const officeBackedByBuiltin = py.kind === 'local' && a.officeSource === 'bundled' && a.officeLibraries === 'ready'
+
   if (a.integrity === 'corrupted') {
     pythonTone = 'bad'
     pythonLabel = a.repairing
@@ -176,15 +180,21 @@ export function describeAgentRuntime(a: AgentRuntimeDiagnosticsView, chinese: bo
     pythonLabel = (chinese ? '内置 ' : 'Built-in ') + py.version
     pythonDetail = py.dir ?? ''
   } else if (py.kind === 'local') {
-    const localCaps = a.capabilities
-    const missingAnyCap = localCaps !== undefined
-      ? (!localCaps.word || !localCaps.excel || !localCaps.ppt || !localCaps.pdf || !localCaps.data)
-      : false
-    const missingOffice = a.officeLibraries !== 'ready' || missingAnyCap
-    pythonTone = missingOffice ? 'warn' : 'ok'
-    pythonLabel = (chinese ? '本机 ' : 'Local ') + py.version
-    pythonDetail = py.path ?? ''
-    if (missingOffice) attention = true
+    if (officeBackedByBuiltin) {
+      pythonTone = 'ok'
+      pythonLabel = (chinese ? '本机 ' : 'Local ') + py.version
+      pythonDetail = py.path ?? ''
+    } else {
+      const localCaps = a.capabilities
+      const missingAnyCap = localCaps !== undefined
+        ? (!localCaps.word || !localCaps.excel || !localCaps.ppt || !localCaps.pdf || !localCaps.data)
+        : false
+      const missingOffice = a.officeLibraries !== 'ready' || missingAnyCap
+      pythonTone = missingOffice ? 'warn' : 'ok'
+      pythonLabel = (chinese ? '本机 ' : 'Local ') + py.version
+      pythonDetail = py.path ?? ''
+      if (missingOffice) attention = true
+    }
   } else if (py.kind === 'installing') {
     pythonTone = 'warn'
     pythonLabel = (chinese ? '安装中' : 'Installing') + (py.progress ? ' ' + String(py.progress) + '%' : '')
@@ -247,9 +257,17 @@ export function describeAgentRuntime(a: AgentRuntimeDiagnosticsView, chinese: bo
 
   let officeLabel: string
   let officeTone: AgentRuntimeTone
-  if (a.officeLibraries === 'ready') {
+  if (officeBackedByBuiltin) {
+    officeTone = 'ok'
+    officeLabel = chinese
+      ? ('已就绪（内置' + (a.bundledVersion ? ' ' + a.bundledVersion : '') + '）')
+      : ('Ready (Built-in' + (a.bundledVersion ? ' ' + a.bundledVersion : '') + ')')
+  } else if (a.officeLibraries === 'ready') {
     officeTone = 'ok'
     officeLabel = chinese ? '已就绪' : 'Ready'
+  } else if (a.officeLibraries === 'partial') {
+    officeTone = 'warn'
+    officeLabel = chinese ? '部分就绪' : 'Partial'
   } else if (a.officeLibraries === 'unavailable') {
     officeTone = 'warn'
     officeLabel = chinese ? '不可用' : 'Unavailable'
@@ -287,18 +305,25 @@ export function describeAgentRuntime(a: AgentRuntimeDiagnosticsView, chinese: bo
   const badgeText = a.enterpriseActive ? (chinese ? '由组织管理' : 'Managed') : ''
   const effectiveBundled = a.enterpriseActive ? a.mode === 'bundled' : a.personalPythonSource === 'bundled'
   const effectiveSource: 'auto' | 'bundled' = effectiveBundled ? 'bundled' : 'auto'
-  const sourceLocked = a.enterpriseActive || !a.supportedPlatform
+  const sourceLocked = a.enterpriseEnforced || !a.supportedPlatform
 
   const canUseBuiltinSource = a.supportedPlatform && a.hardened !== true && (a.hasBuiltinPack !== false || a.enterpriseActive)
   const builtinHasOfficeLibs = a.bundledHasOfficeLibraries ?? (a.platform !== undefined)
   const canOfferBuiltinForOffice = canUseBuiltinSource && builtinHasOfficeLibs
 
   let sourceNote: string
-  if (a.enterpriseActive) {
-    sourceNote = (chinese ? '由组织管理：当前策略为 ' : 'Managed by your organisation: ')
-      + (a.mode === 'bundled'
-        ? (chinese ? '强制使用内置运行时' : 'Built-in runtime enforced')
-        : (chinese ? '自动（本机优先，缺少时使用内置运行时）' : 'Auto (local Python first, falls back to built-in)'))
+  if (a.enterpriseActive && a.enterpriseEnforced) {
+    sourceNote = chinese
+      ? '由组织管理：当前策略为 内置运行时优先（环境一致，不回退本机 Python）'
+      : 'Managed by your organisation: Built-in runtime enforced (consistent environment)'
+  } else if (a.enterpriseActive) {
+    sourceNote = a.mode === 'bundled'
+      ? (chinese
+        ? '已按本机偏好切换为「内置优先」（组织策略允许自动模式，可随时切回「自动」）。'
+        : 'Switched to Prefer built-in on this device (your organisation allows Auto; you can switch back any time).')
+      : (chinese
+        ? '组织策略允许自动模式：终端优先使用本机 Python 3.10+，办公与数据分析任务自动使用内置运行时；你也可在本机切换为「内置优先」。'
+        : 'Organisation policy allows Auto: terminal uses local Python 3.10+, office and data tasks use the built-in runtime; you can also switch to Prefer built-in on this device.')
   } else if (!a.supportedPlatform) {
     sourceNote = chinese
       ? '本平台暂不提供内置运行时，使用本机 Python 3.10+'
@@ -312,16 +337,20 @@ export function describeAgentRuntime(a: AgentRuntimeDiagnosticsView, chinese: bo
         ? '始终使用客户端内置 Python 运行脚本，不受电脑本机环境影响。'
         : 'Always use the client\'s built-in Python without relying on local Python.')
   } else {
-    sourceNote = a.managedByUnifiedRuntime === true
+    sourceNote = a.managedByUnifiedRuntime === true && builtinHasOfficeLibs
       ? (chinese
-        ? '优先使用电脑已安装的 Python 3.10+，未安装时自动使用内置环境。'
-        : 'Uses local Python 3.10+ when available, otherwise falls back to the built-in runtime.')
-      : (chinese
-        ? '优先使用电脑已安装的 Python 3.10+，未安装时自动准备内置环境。'
-        : 'Uses local Python 3.10+ when available, otherwise prepares the built-in runtime.')
+        ? '终端优先使用电脑已安装的 Python 3.10+，办公与数据分析任务自动使用内置离线运行时。'
+        : 'Terminal uses local Python 3.10+ when available; office and data tasks use the built-in offline runtime.')
+      : a.managedByUnifiedRuntime === true
+        ? (chinese
+          ? '优先使用电脑已安装的 Python 3.10+，未安装时自动使用内置环境。'
+          : 'Uses local Python 3.10+ when available, otherwise falls back to the built-in runtime.')
+        : (chinese
+          ? '优先使用电脑已安装的 Python 3.10+，未安装时自动准备内置环境。'
+          : 'Uses local Python 3.10+ when available, otherwise prepares the built-in runtime.')
   }
   const caps = a.capabilities ?? (
-    py.kind === 'bundled' && a.officeLibraries === 'ready'
+    (py.kind === 'bundled' || officeBackedByBuiltin) && a.officeLibraries === 'ready'
       ? { word: true, excel: true, ppt: true, pdf: true, data: true }
       : a.officeLibraries === 'ready'
         ? { word: true, excel: true, ppt: true, pdf: false, data: false }
@@ -360,13 +389,40 @@ export function describeAgentRuntime(a: AgentRuntimeDiagnosticsView, chinese: bo
       ? '首次解压校验在后台静默进行，耗时取决于磁盘性能与安全软件扫描，期间可正常浏览或聊天，完成后无需重启即可生效。'
       : 'First-time extraction runs quietly in the background (duration depends on disk speed and antivirus scanning). You can browse or chat normally; it activates automatically with no restart needed.'
   } else if (py.kind === 'bundled') {
-    heroTone = 'ok'
+    const pkgByCapBundled: Record<AgentRuntimeCapabilityPill['key'], string> = {
+      word: 'python-docx',
+      excel: 'openpyxl',
+      ppt: 'python-pptx',
+      pdf: 'pdfplumber',
+      data: 'pandas / numpy / matplotlib',
+    }
     if (a.officeLibraries === 'ready') {
+      heroTone = 'ok'
       heroTitle = chinese ? '环境已就绪，可直接运行 Python 与办公文档任务' : 'Ready for Python scripts and office documents'
       heroSummary = chinese
         ? '已启用离线签名 Python 与完整 Word / Excel / PPT / PDF / 数据分析库，无需联网或手动配置环境。'
         : 'Signed offline Python and full Word / Excel / PPT / PDF / data libraries are active.'
+    } else if (a.officeLibraries === 'partial') {
+      const missingCaps = capabilityItems.filter(item => !item.ready)
+      const missingNames = missingCaps.length > 0
+        ? missingCaps.map(item => item.label).join(chinese ? '、' : ', ')
+        : (chinese ? '办公与数据分析' : 'office & data')
+      const missingPkgs = missingCaps.map(item => pkgByCapBundled[item.key]).join(', ')
+      const pkgSuffix = missingPkgs !== '' ? (chinese ? `（${missingPkgs}）` : ` (${missingPkgs})`) : ''
+      heroTone = 'warn'
+      officeTone = 'warn'
+      officeLabel = chinese ? '部分就绪' : 'Partial'
+      attention = true
+      heroTitle = chinese ? '内置 Python 缺少部分办公与数据分析依赖' : 'Built-in Python is missing some office & data libraries'
+      heroSummary = sourceLocked
+        ? (chinese
+          ? `当前内置 Python 运行时缺少 ${missingNames} 依赖${pkgSuffix}。请联系 IT 更新或替换完整的运行时包。`
+          : `The bundled Python runtime is missing ${missingNames}${pkgSuffix}. Contact IT to publish a complete runtime pack.`)
+        : (chinese
+          ? `当前内置 Python 运行时缺少 ${missingNames} 依赖${pkgSuffix}，运行对应任务时可能会失败。`
+          : `The bundled Python runtime is missing ${missingNames}${pkgSuffix}, so related tasks may fail.`)
     } else {
+      heroTone = 'ok'
       heroTitle = chinese ? '内置 Python 已就绪（未包含离线办公文档库）' : 'Built-in Python is ready (without offline office libraries)'
       heroSummary = sourceLocked
         ? (chinese
@@ -376,55 +432,91 @@ export function describeAgentRuntime(a: AgentRuntimeDiagnosticsView, chinese: bo
           ? '当前正在使用客户端内置 Python 运行脚本，不含离线 Word / Excel / PPT / PDF 处理库；如需处理办公文档，可切回「自动」并在本机 Python 中安装对应库。'
           : 'Using the client\'s built-in Python without offline Word / Excel / PPT / PDF libraries. Switch to Auto and install them in local Python if needed.')
     }
-  } else if (py.kind === 'local' && a.officeLibraries === 'ready') {
+  } else if (officeBackedByBuiltin) {
+    heroTone = 'ok'
+    heroTitle = chinese
+      ? '环境已就绪：终端使用本机 Python，办公任务由内置运行时提供'
+      : 'Ready: local Python for terminal, built-in runtime for office tasks'
+    heroSummary = chinese
+      ? '当前终端命令行使用本机 Python，Word / Excel / PPT / PDF 与数据分析任务由客户端内置离线运行时提供，互不干扰。如需连终端命令也统一使用内置环境，可在下方切换为「内置优先」。'
+      : 'Terminal commands use your local Python while Word / Excel / PPT / PDF and data tasks run with the bundled offline runtime. Switch to Prefer built-in below if you want terminal commands unified as well.'
+  } else if (
+    py.kind === 'local'
+    && (a.officeLibraries === 'partial' || (a.officeLibraries === 'ready' && a.capabilities !== undefined && capabilityItems.some(item => !item.ready)))
+  ) {
     const missingCaps = a.capabilities !== undefined ? capabilityItems.filter(item => !item.ready) : []
-    if (missingCaps.length > 0) {
-      const missingNames = missingCaps.map(item => item.label).join(chinese ? '、' : ', ')
-      heroTone = 'warn'
-      pythonTone = 'warn'
-      officeTone = 'warn'
-      officeLabel = chinese ? '部分就绪' : 'Partial'
-      attention = true
-      heroTitle = chinese ? '本机 Python 缺少部分办公与数据分析依赖' : 'Local Python is missing some office & data libraries'
-      if (canOfferBuiltinForOffice && !a.enterpriseActive) {
-        heroSummary = chinese
-          ? `本机 Python 缺少 ${missingNames} 依赖，而内置离线运行时已预装全部五项能力。点击下方按钮即可一键切换。`
-          : `Local Python is missing ${missingNames}, while the built-in offline runtime includes all five. Switch in one click below.`
-        primaryCta = 'enable-builtin'
-        primaryCtaLabel = chinese ? '一键启用内置运行时' : 'Enable Built-in Runtime'
-      } else if (canOfferBuiltinForOffice && a.enterpriseActive) {
-        heroSummary = chinese
-          ? `当前为组织「自动」策略，本机 Python 缺少 ${missingNames} 依赖。请联系 IT 将策略切换为「内置运行时」，或在本机 Python 中补齐对应依赖。`
-          : `Under your organisation's Auto policy, local Python is missing ${missingNames}. Contact IT to switch to the built-in runtime or install the missing packages locally.`
-      } else {
-        heroSummary = chinese
-          ? `当前本机 Python 缺少 ${missingNames} 依赖，运行相关任务时可能会失败。`
-          : `Local Python is missing ${missingNames}, so related tasks may fail.`
-      }
-    } else {
-      heroTone = 'ok'
-      heroTitle = chinese ? '本机 Python 与办公库均已就绪' : 'Local Python and office libraries are ready'
-      heroSummary = canOfferBuiltinForOffice
-        ? (chinese
-          ? '当前正在使用本机 Python 运行脚本。如需与官方完全一致的离线环境，也可随时切换为「内置优先」。'
-          : 'Using your local Python environment. You can switch to Prefer built-in any time for an isolated offline environment.')
-        : (chinese
-          ? '当前正在使用本机 Python 运行脚本与办公文档任务。'
-          : 'Using your local Python environment for scripts and office documents.')
+    const pkgByCap: Record<AgentRuntimeCapabilityPill['key'], string> = {
+      word: 'python-docx',
+      excel: 'openpyxl',
+      ppt: 'python-pptx',
+      pdf: 'pdfplumber',
+      data: 'pandas / numpy / matplotlib',
     }
-  } else if (py.kind === 'local') {
-    heroTone = 'warn'
-    heroTitle = chinese ? '本机 Python 缺少办公文档处理库' : 'Local Python is missing office document libraries'
-    heroSummary = canOfferBuiltinForOffice && !a.enterpriseActive
+    const missingNames = missingCaps.length > 0
+      ? missingCaps.map(item => item.label).join(chinese ? '、' : ', ')
+      : (chinese ? '办公与数据分析' : 'office & data')
+    const missingPkgs = missingCaps.map(item => pkgByCap[item.key]).join(', ')
+    const pkgSuffix = missingPkgs !== '' ? (chinese ? `（${missingPkgs}）` : ` (${missingPkgs})`) : ''
+    const extManagedNote = a.localExternallyManaged === true
       ? (chinese
-        ? '本机已检测到 Python，但未安装 Word / Excel / PPT 处理库。点击下方按钮一键启用内置离线运行时，免装包、免配置。'
-        : 'Local Python was found without office libraries. Switch to the built-in offline runtime in one click — no pip install needed.')
-      : (chinese
-        ? '当前本机 Python 未安装 openpyxl / python-docx / python-pptx，Agent 处理办公文档时可能会失败。'
-        : 'openpyxl / python-docx / python-pptx are missing from your local Python.')
-    if (canOfferBuiltinForOffice && !a.enterpriseActive) {
+        ? '当前本机 Python 受系统或包管理器（如 Homebrew）托管，不支持直接全局 pip install，建议在虚拟环境中安装所需依赖。'
+        : 'This local Python is externally managed (e.g. Homebrew or OS package manager, PEP 668) and blocks global pip install. Install the required packages in a virtual environment.')
+      : ''
+    heroTone = 'warn'
+    pythonTone = 'warn'
+    officeTone = 'warn'
+    officeLabel = chinese ? '部分就绪' : 'Partial'
+    attention = true
+    heroTitle = chinese ? '本机 Python 缺少部分办公与数据分析依赖' : 'Local Python is missing some office & data libraries'
+    if (canOfferBuiltinForOffice && !sourceLocked) {
+      heroSummary = chinese
+        ? `本机 Python 缺少 ${missingNames} 依赖${pkgSuffix}，而内置离线运行时已预装全部五项能力。点击下方按钮即可一键切换。`
+        : `Local Python is missing ${missingNames}${pkgSuffix}, while the built-in offline runtime includes all five. Switch in one click below.`
       primaryCta = 'enable-builtin'
       primaryCtaLabel = chinese ? '一键启用内置运行时' : 'Enable Built-in Runtime'
+    } else if (canOfferBuiltinForOffice && sourceLocked) {
+      heroSummary = chinese
+        ? `当前组织策略已锁定，本机 Python 缺少 ${missingNames} 依赖${pkgSuffix}。请联系 IT 切换为「内置运行时」，或在虚拟环境中补齐对应依赖。`
+        : `Under your locked organisation policy, local Python is missing ${missingNames}${pkgSuffix}. Contact IT to switch to the built-in runtime or install the missing packages in a virtual environment.`
+    } else {
+      heroSummary = (chinese
+        ? `当前本机 Python 缺少 ${missingNames} 依赖${pkgSuffix}，运行相关任务时可能会失败。`
+        : `Local Python is missing ${missingNames}${pkgSuffix}, so related tasks may fail.`)
+        + (extManagedNote !== '' ? (chinese ? '' : ' ') + extManagedNote : '')
+    }
+  } else if (py.kind === 'local' && a.officeLibraries === 'ready') {
+    heroTone = 'ok'
+    heroTitle = chinese ? '本机 Python 与办公库均已就绪' : 'Local Python and office libraries are ready'
+    heroSummary = canOfferBuiltinForOffice
+      ? (chinese
+        ? '当前正在使用本机 Python 运行脚本。如需与官方完全一致的离线环境，也可随时切换为「内置优先」。'
+        : 'Using your local Python environment. You can switch to Prefer built-in any time for an isolated offline environment.')
+      : (chinese
+        ? '当前正在使用本机 Python 运行脚本与办公文档任务。'
+        : 'Using your local Python environment for scripts and office documents.')
+  } else if (py.kind === 'local') {
+    const extManagedNote = a.localExternallyManaged === true
+      ? (chinese
+        ? '当前本机 Python 受系统或包管理器（如 Homebrew）托管，不支持直接全局 pip install，建议在虚拟环境中安装所需依赖。'
+        : 'This local Python is externally managed (e.g. Homebrew or OS package manager, PEP 668) and blocks global pip install. Install the required packages in a virtual environment.')
+      : ''
+    heroTone = 'warn'
+    heroTitle = chinese ? '本机 Python 缺少办公文档处理库' : 'Local Python is missing office document libraries'
+    if (canOfferBuiltinForOffice && !sourceLocked) {
+      heroSummary = chinese
+        ? '本机已检测到 Python，但未安装 Word / Excel / PPT / PDF 与数据分析处理库。点击下方按钮一键启用内置离线运行时，免装包、免配置。'
+        : 'Local Python was found without office & data libraries. Switch to the built-in offline runtime in one click — no pip install needed.'
+      primaryCta = 'enable-builtin'
+      primaryCtaLabel = chinese ? '一键启用内置运行时' : 'Enable Built-in Runtime'
+    } else if (canOfferBuiltinForOffice && sourceLocked) {
+      heroSummary = chinese
+        ? '当前组织策略已锁定，本机 Python 未安装 python-docx / openpyxl / python-pptx / pdfplumber / pandas。请联系 IT 切换为「内置运行时」，或在虚拟环境中补齐对应依赖。'
+        : 'Under your locked organisation policy, python-docx / openpyxl / python-pptx / pdfplumber / pandas are missing from your local Python. Contact IT to switch to the built-in runtime or install them in a virtual environment.'
+    } else {
+      heroSummary = (chinese
+        ? '当前本机 Python 未安装 python-docx / openpyxl / python-pptx / pdfplumber / pandas，Agent 处理办公与数据分析任务时可能会失败。'
+        : 'python-docx / openpyxl / python-pptx / pdfplumber / pandas are missing from your local Python.')
+        + (extManagedNote !== '' ? (chinese ? '' : ' ') + extManagedNote : '')
     }
   } else if (py.kind === 'placeholder') {
     heroTone = 'warn'

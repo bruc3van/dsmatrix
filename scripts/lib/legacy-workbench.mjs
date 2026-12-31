@@ -64,6 +64,17 @@ export async function checkLegacyWorkbench(appDir, tempDir) {
     jsx: 'automatic', nodePaths: [join(appDir, 'upstream/deepseek-harness/apps/desktop/node_modules')],
     bundle: true, outfile: renderer, define: { 'process.env.NODE_ENV': '"production"' },
   })
+  const stubPrimaryRuntime = join(tempDir, 'primary-runtime')
+  mkdirSync(join(stubPrimaryRuntime, 'dependencies', 'python', 'bin'), { recursive: true })
+  writeFileSync(join(stubPrimaryRuntime, 'dependencies', 'python', 'bin', 'python3'), '#!/bin/sh\n')
+  writeFileSync(join(stubPrimaryRuntime, 'dependencies', 'python', 'python.exe'), 'exe')
+  writeFileSync(join(stubPrimaryRuntime, 'runtime.json'), JSON.stringify({
+    desktopVersion: '1.0.0',
+    platform: process.platform,
+    arch: process.arch,
+    python: '3.12.14',
+    pythonPackages: { 'python-docx': '1.1.2', openpyxl: '3.1.5', 'python-pptx': '1.0.2', pdfplumber: '0.11.0', pandas: '2.2.3' },
+  }))
   writeFileSync(preload, readFileSync(join(appDir, '.build/pro-preload.cjs'), 'utf8') + '\ninstallProPreload()\n')
   writeFileSync(main, `
     import { app, BrowserWindow, protocol } from 'electron'
@@ -80,7 +91,7 @@ export async function checkLegacyWorkbench(appDir, tempDir) {
         : new Response('<meta charset="utf-8"><div class="dsh_wb_page" id="test"></div><script src="/renderer.js"></script>', { headers: { 'content-type': 'text/html' } }))
       const pro = createProExtension()
       if (process.env.TEST_RESTART) {
-        const { dshHome } = await pro.beforeBoot({ defaultPrimaryRuntime: ${JSON.stringify(tempDir)}, bundledDshVersion: '1.0.0' })
+        const { dshHome } = await pro.beforeBoot({ defaultPrimaryRuntime: ${JSON.stringify(stubPrimaryRuntime)}, bundledDshVersion: '1.0.0' })
         await pro.afterApplyRelease({ dshHome, bundledDshVersion: '1.0.0', runtimeAnchor: import.meta.filename })
       }
       const win = new BrowserWindow({ show: false, webPreferences: { preload: ${JSON.stringify(preload)} } })
@@ -164,7 +175,7 @@ export async function checkLegacyWorkbench(appDir, tempDir) {
     application = await launch(true)
     const restarted = await getSettings(application)
     await restarted.locator('.dsh_wb_toastStack').getByText('restricted-addon · 组织已禁用').waitFor()
-    await restarted.locator('.dsh_wb_toastClose').click()
+    await restarted.locator('.dsh_wb_toast').filter({ hasText: 'restricted-addon' }).locator('.dsh_wb_toastClose').click()
     await restarted.getByText('restricted-addon · 组织已禁用').first().waitFor({ state: 'hidden' })
     assert.equal(readPendingLegacyImport(client), null)
     assert.equal(readFileSync(join(enterprise, 'dsh', 'sessions', 'source'), 'utf8'), '1')

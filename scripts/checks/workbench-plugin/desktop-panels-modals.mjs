@@ -288,12 +288,103 @@ export async function runDesktopPanelsModalsPhase(ctx) {
   assert.equal(legacyLocalModel.attention, false)
   assert.equal(legacyLocalModel.primaryCta, 'none')
 
-  const partialEnterprise = helpers.describeAgentRuntime({ ...partialLocalBase, enterpriseActive: true, personalPythonSource: 'auto' }, true)
-  assert.equal(partialEnterprise.heroTone, 'warn')
-  assert.equal(partialEnterprise.officeTone, 'warn')
-  assert.equal(partialEnterprise.attention, true)
-  assert.equal(partialEnterprise.primaryCta, 'none')
-  assert.ok(partialEnterprise.heroSummary.includes('IT'))
+  const partialEnterpriseUnlocked = helpers.describeAgentRuntime({ ...partialLocalBase, enterpriseActive: true, enterpriseEnforced: false, personalPythonSource: 'auto' }, true)
+  assert.equal(partialEnterpriseUnlocked.heroTone, 'warn')
+  assert.equal(partialEnterpriseUnlocked.officeTone, 'warn')
+  assert.equal(partialEnterpriseUnlocked.attention, true)
+  assert.equal(partialEnterpriseUnlocked.sourceLocked, false, 'enterprise local-first mode keeps Python source unlocked for local opt-in to built-in')
+  assert.equal(partialEnterpriseUnlocked.primaryCta, 'enable-builtin')
+
+  const partialEnterpriseLocked = helpers.describeAgentRuntime({ ...partialLocalBase, enterpriseActive: true, enterpriseEnforced: true, personalPythonSource: 'auto' }, true)
+  assert.equal(partialEnterpriseLocked.heroTone, 'warn')
+  assert.equal(partialEnterpriseLocked.officeTone, 'warn')
+  assert.equal(partialEnterpriseLocked.attention, true)
+  assert.equal(partialEnterpriseLocked.sourceLocked, true)
+  assert.equal(partialEnterpriseLocked.primaryCta, 'none')
+  assert.ok(partialEnterpriseLocked.heroSummary.includes('IT'))
+
+  // Option A: local Python for terminal + bundled runtime for office/data tasks is healthy without warning dot.
+  for (const enterpriseFlag of [true, false]) {
+    const optionAModel = helpers.describeAgentRuntime({
+      ...partialLocalBase,
+      enterpriseActive: enterpriseFlag,
+      enterpriseEnforced: false,
+      personalPythonSource: 'auto',
+      officeSource: 'bundled',
+      officeLibraries: 'ready',
+      capabilities: { word: true, excel: true, ppt: true, pdf: true, data: true },
+    }, true)
+    assert.equal(optionAModel.heroTone, 'ok')
+    assert.equal(optionAModel.pythonTone, 'ok')
+    assert.equal(optionAModel.officeTone, 'ok')
+    assert.equal(optionAModel.attention, false)
+    assert.equal(optionAModel.sourceLocked, false)
+    assert.equal(optionAModel.primaryCta, 'none')
+    assert.ok(optionAModel.officeLabel.includes('内置 3.12.14'))
+  }
+
+  // PEP 668 externally-managed local Python without bundled office libs names missing packages and explains managed restriction without recommending built-in runtime.
+  const pep668MissingData = helpers.describeAgentRuntime({
+    ...partialLocalBase,
+    bundledHasOfficeLibraries: false,
+    enterpriseActive: false,
+    enterpriseEnforced: false,
+    personalPythonSource: 'auto',
+    officeSource: 'local',
+    officeLibraries: 'partial',
+    capabilities: { word: true, excel: true, ppt: true, pdf: true, data: false },
+    localExternallyManaged: true,
+  }, true)
+  assert.equal(pep668MissingData.heroTone, 'warn')
+  assert.equal(pep668MissingData.officeLabel, '部分就绪')
+  assert.ok(pep668MissingData.heroSummary.includes('pandas'))
+  assert.ok(pep668MissingData.heroSummary.includes('Homebrew'))
+  assert.ok(pep668MissingData.heroSummary.includes('虚拟环境'))
+  assert.equal(pep668MissingData.heroSummary.includes('内置运行时'), false, 'must not suggest switching to built-in when bundledHasOfficeLibraries is false')
+
+  // B2: Partial bundled runtime surfaces warn + partial status; local + officeSource=bundled with partial officeLibraries must not show green ready.
+  const partialBundledUi = helpers.describeAgentRuntime({
+    ...partialLocalBase,
+    mode: 'bundled',
+    enterpriseActive: true,
+    enterpriseEnforced: true,
+    personalPythonSource: 'bundled',
+    python: { kind: 'bundled', version: '3.12.14', dir: '/opt/runtime' },
+    officeSource: 'bundled',
+    officeLibraries: 'partial',
+    capabilities: { word: true, excel: true, ppt: true, pdf: false, data: true },
+  }, true)
+  assert.equal(partialBundledUi.heroTone, 'warn')
+  assert.equal(partialBundledUi.officeTone, 'warn')
+  assert.equal(partialBundledUi.officeLabel, '部分就绪')
+  assert.equal(partialBundledUi.attention, true)
+  assert.ok(partialBundledUi.heroSummary.includes('pdfplumber'))
+
+  const localPartialNotReady = helpers.describeAgentRuntime({
+    ...partialLocalBase,
+    enterpriseActive: false,
+    enterpriseEnforced: false,
+    personalPythonSource: 'auto',
+    officeSource: 'bundled',
+    officeLibraries: 'partial',
+    capabilities: { word: true, excel: true, ppt: true, pdf: false, data: true },
+  }, true)
+  assert.equal(localPartialNotReady.heroTone, 'warn')
+  assert.equal(localPartialNotReady.attention, true)
+
+  // S3: unavailable + locked enterprise with bundled office libs advises contacting IT.
+  const unavailableLocked = helpers.describeAgentRuntime({
+    ...partialLocalBase,
+    enterpriseActive: true,
+    enterpriseEnforced: true,
+    personalPythonSource: 'auto',
+    officeSource: 'local',
+    officeLibraries: 'unavailable',
+    capabilities: { word: false, excel: false, ppt: false, pdf: false, data: false },
+  }, true)
+  assert.equal(unavailableLocked.heroTone, 'warn')
+  assert.equal(unavailableLocked.primaryCta, 'none')
+  assert.ok(unavailableLocked.heroSummary.includes('IT'))
 
   const fullLocal = helpers.describeAgentRuntime({
     ...partialLocalBase,

@@ -76,6 +76,10 @@ describe('console full-route browser smoke (24 page modules)', () => {
       })
       assert.ok(profileRes.status === 200 || profileRes.status === 201)
       const profileId = profileRes.json.id
+      const bindProfileRes = await apiJson(base, adminCookie, 'POST', '/admin/api/bindings', {
+        profileId, targetType: 'user', targetId: memberId,
+      })
+      assert.ok(bindProfileRes.status === 200 || bindProfileRes.status === 201)
 
       const skillRes = await apiJson(base, adminCookie, 'PUT', '/admin/api/skills/corp-coding-guide', {
         title: '企业编码规范指南',
@@ -152,15 +156,19 @@ describe('console full-route browser smoke (24 page modules)', () => {
 
       // Seed a managed virtual-desktop workspace, physical device, pending takeover approvals, IM binding, and personal_synced schedules.
       const nowMs = Date.now()
+      const physAgentRuntime = JSON.stringify({
+        pythonKind: 'local', pythonVersion: '3.14.4', installedVersion: '3.12.14', bundledVersion: '3.12.14',
+        mode: 'local-first', trust: 'official-signed', integrity: 'ok', officeLibraries: 'partial',
+      })
       await db.run(
         `INSERT INTO devices (
            id, tenant_id, user_id, public_key, platform, arch, client_version, hostname,
-           status, created_at, last_seen_at, device_kind, remote_dispatch_enabled
+           status, created_at, last_seen_at, device_kind, remote_dispatch_enabled, agent_runtime
          ) VALUES
-           ($1, $2, $3, 'pk-vd', 'linux', 'x64', '2.4.0', 'cloud-vd-01', 'active', $4, $4, 'web_managed', 1),
-           ($5, $2, $3, 'pk-phys', 'darwin', 'arm64', '2.4.0', 'macbook-pro-01', 'active', $4, $4, 'desktop', 1),
-           ($6, $2, $7, 'pk-svc-vd', 'linux', 'x64', '2.4.0', 'svc-cloud-vd-01', 'active', $4, $4, 'web_managed', 1)`,
-        ['dev-vd-demo-01', 'dsmatrix-demo', memberId, nowMs, 'dev-phys-demo-01', 'dev-svc-vd-01', svcId],
+           ($1, $2, $3, 'pk-vd', 'linux', 'x64', '2.4.0', 'cloud-vd-01', 'active', $4, $4, 'web_managed', 1, NULL),
+           ($5, $2, $3, 'pk-phys', 'darwin', 'arm64', '2.4.0', 'macbook-pro-01', 'active', $4, $4, 'desktop', 1, $8),
+           ($6, $2, $7, 'pk-svc-vd', 'linux', 'x64', '2.4.0', 'svc-cloud-vd-01', 'active', $4, $4, 'web_managed', 1, NULL)`,
+        ['dev-vd-demo-01', 'dsmatrix-demo', memberId, nowMs, 'dev-phys-demo-01', 'dev-svc-vd-01', svcId, physAgentRuntime],
       )
       await db.run(
         `INSERT INTO web_workspaces (
@@ -458,8 +466,16 @@ describe('console full-route browser smoke (24 page modules)', () => {
         assert.equal((await activeTab.innerText()).trim(), '本机设备')
         await page.locator('.tabs a[href="#/workspaces"]', { hasText: '云端工作区' }).waitFor()
         await page.getByText('macbook-pro-01', { exact: true }).waitFor()
+        await page.locator('tbody tr', { hasText: 'macbook-pro-01' }).getByText('本机 3.14.4 · 部分就绪', { exact: true }).waitFor()
         assert.equal(await page.getByText('cloud-vd-01', { exact: true }).count(), 0, 'web_managed cloud workspace must not appear in local devices list')
         assert.equal(await page.locator('.segmented a', { hasText: '云端工作区' }).count(), 0, 'devices page must not render duplicate second-level endpoint switcher')
+        await page.locator('tbody tr', { hasText: 'macbook-pro-01' }).click()
+        const devDrawer = page.getByRole('dialog', { name: 'macbook-pro-01' })
+        await devDrawer.getByText('自动（本机 Python 优先）', { exact: true }).waitFor()
+        await devDrawer.getByText('部分就绪', { exact: true }).waitFor()
+        await devDrawer.getByRole('link', { name: '前往场景包配置' }).click()
+        await page.getByText('Python 运行时策略', { exact: true }).waitFor()
+        assert.equal(await page.evaluate(() => location.hash), `#/profiles/${profileId}/advanced`)
       })
       const apiDevicesRes = await apiJson(base, adminCookie, 'GET', '/admin/api/devices')
       assert.equal(apiDevicesRes.status, 200)

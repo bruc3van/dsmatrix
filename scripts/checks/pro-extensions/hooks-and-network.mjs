@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
@@ -526,9 +526,16 @@ export async function runHooksAndNetworkPhase(ctx) {
   mkdirSync(join(bundledRuntime, 'dependencies', 'python', 'bin'), { recursive: true })
   writeFileSync(join(bundledRuntime, 'dependencies', 'python', 'bin', 'python3'), '#!/bin/sh\n', 'utf8')
   writeFileSync(join(bundledRuntime, 'dependencies', 'python', 'python.exe'), 'exe', 'utf8')
+  const fullOfficePackages = {
+    'python-docx': '1.1.2',
+    openpyxl: '3.1.5',
+    'python-pptx': '1.0.2',
+    pdfplumber: '0.11.0',
+    pandas: '2.2.3',
+  }
   writeFileSync(
     join(bundledRuntime, 'runtime.json'),
-    JSON.stringify({ desktopVersion: '0.13.1', platform: process.platform, arch: process.arch, python: '3.12.16', pythonPackages: { pdfplumber: '0.11.0' } }),
+    JSON.stringify({ desktopVersion: '0.13.1', platform: process.platform, arch: process.arch, python: '3.12.16', pythonPackages: fullOfficePackages }),
     'utf8',
   )
   const rtState = runtimeMod.resolveEffectiveAgentRuntime({ clientHome, bundledPrimaryRuntime: bundledRuntime })
@@ -600,7 +607,7 @@ export async function runHooksAndNetworkPhase(ctx) {
   writeFileSync(join(winBundledRuntime, 'dependencies', 'python', 'python.exe'), 'exe', 'utf8')
   writeFileSync(
     join(winBundledRuntime, 'runtime.json'),
-    JSON.stringify({ desktopVersion: '0.13.1', platform: 'win32', arch: 'x64', python: '3.12.16', pythonPackages: { pdfplumber: '0.11.0' } }),
+    JSON.stringify({ desktopVersion: '0.13.1', platform: 'win32', arch: 'x64', python: '3.12.16', pythonPackages: fullOfficePackages }),
     'utf8',
   )
   const winState = runtimeMod.resolveEffectiveAgentRuntime({
@@ -654,11 +661,34 @@ export async function runHooksAndNetworkPhase(ctx) {
     assert.equal(resolvedLocalPython[1] === join(bundledBinDir, 'python'), false)
   }
 
-  const localOverlayPath = runtimeMod.syncAgentRuntimeOverlayPatch(clientHome, 'local')
+  // Verify policy precedence: local-first allows user opt-in to bundled; bundled cannot be downgraded.
+  const orgLocalFirstUserBundled = runtimeMod.resolveEffectiveAgentRuntime({
+    clientHome,
+    bundledPrimaryRuntime: bundledRuntime,
+    policy: { python: 'local-first' },
+    preferredMode: 'bundled',
+    platform: 'darwin',
+  })
+  assert.equal(orgLocalFirstUserBundled.mode, 'bundled')
+  const orgBundledCannotDowngrade = runtimeMod.resolveEffectiveAgentRuntime({
+    clientHome,
+    bundledPrimaryRuntime: bundledRuntime,
+    policy: { python: 'bundled' },
+    preferredMode: 'local-first',
+    platform: 'darwin',
+  })
+  assert.equal(orgBundledCannotDowngrade.mode, 'bundled')
+
+  // Option A: local Python + bundled office libs keeps workspace-dependencies active (no disable overlay).
+  const localOverlayPath = runtimeMod.syncAgentRuntimeOverlayPatch(clientHome, 'local', { bundledOfficeAvailable: false })
   assert.ok(localOverlayPath && existsSync(localOverlayPath))
   const localOverlayContent = readFileSync(localOverlayPath, 'utf8')
   assert.ok(localOverlayContent.includes('id: workspace-dependencies') && localOverlayContent.includes('disabled: true'))
   assert.ok(localOverlayContent.includes('id: skill-office') && localOverlayContent.includes('pythonEnvironment: user'))
+
+  assert.equal(runtimeMod.renderAgentRuntimeOverlayPatchYaml('local', { bundledOfficeAvailable: true }), undefined)
+  assert.equal(runtimeMod.syncAgentRuntimeOverlayPatch(clientHome, 'local', { bundledOfficeAvailable: true }), undefined)
+  assert.equal(existsSync(localOverlayPath), false)
 
   const missingOverlayYaml = runtimeMod.renderAgentRuntimeOverlayPatchYaml('missing')
   assert.ok(missingOverlayYaml?.includes('id: workspace-dependencies') && missingOverlayYaml.includes('pythonEnvironment: user'))
@@ -666,8 +696,29 @@ export async function runHooksAndNetworkPhase(ctx) {
   assert.equal(runtimeMod.syncAgentRuntimeOverlayPatch(clientHome, 'bundled'), undefined)
   assert.equal(existsSync(localOverlayPath), false)
 
-  const localDiagnostics = runtimeMod.buildAgentRuntimeDiagnosticsView({
+  // Option A: localFirstState with bundled office libs reports officeSource='bundled' and officeLibraries='ready'.
+  const localOptionADiagnostics = runtimeMod.buildAgentRuntimeDiagnosticsView({
     state: localFirstState,
+    enterpriseActive: true,
+    enterpriseEnforced: false,
+    personalPythonSource: 'auto',
+    autoImportDisabled: false,
+    localPython: localHitLaunch.localPython,
+    localOfficeReady: false,
+  })
+  assert.equal(localOptionADiagnostics.python.kind, 'local')
+  assert.equal(localOptionADiagnostics.python.version, '3.14.4')
+  assert.equal(localOptionADiagnostics.officeSource, 'bundled')
+  assert.equal(localOptionADiagnostics.officeLibraries, 'ready')
+  assert.deepEqual(localOptionADiagnostics.capabilities, { word: true, excel: true, ppt: true, pdf: true, data: true })
+  const localOptionAReport = runtimeMod.buildDeviceAgentRuntimeReport(localFirstState, localHitLaunch.localPython, false)
+  assert.equal(localOptionAReport.pythonKind, 'local')
+  assert.equal(localOptionAReport.officeLibraries, 'ready')
+
+  // Without bundled office libraries, diagnostics & reports reflect local Python office library status precisely.
+  const localFirstNoBundledOfficeState = { ...localFirstState, packages: {} }
+  const localDiagnostics = runtimeMod.buildAgentRuntimeDiagnosticsView({
+    state: localFirstNoBundledOfficeState,
     enterpriseActive: false,
     enterpriseEnforced: false,
     personalPythonSource: 'auto',
@@ -677,36 +728,104 @@ export async function runHooksAndNetworkPhase(ctx) {
   })
   assert.equal(localDiagnostics.python.kind, 'local')
   assert.equal(localDiagnostics.python.version, '3.14.4')
+  assert.equal(localDiagnostics.officeSource, 'local')
   assert.equal(localDiagnostics.officeLibraries, 'unavailable')
 
-  const localReportMissingOffice = runtimeMod.buildDeviceAgentRuntimeReport(localFirstState, localHitLaunch.localPython, false)
+  const localReportMissingOffice = runtimeMod.buildDeviceAgentRuntimeReport(localFirstNoBundledOfficeState, localHitLaunch.localPython, false)
   assert.equal(localReportMissingOffice.pythonKind, 'local')
   assert.equal(localReportMissingOffice.pythonVersion, '3.14.4')
   assert.equal(localReportMissingOffice.officeLibraries, 'unavailable')
-  const localReportReadyOffice = runtimeMod.buildDeviceAgentRuntimeReport(localFirstState, localHitLaunch.localPython, true)
+  const localReportReadyOffice = runtimeMod.buildDeviceAgentRuntimeReport(localFirstNoBundledOfficeState, localHitLaunch.localPython, true)
   assert.equal(localReportReadyOffice.officeLibraries, 'ready')
 
-  // Verify probeLocalOfficeCapabilities parses all 5 capability flags (including noisy multi-line stdout).
+  // Verify summarizeOfficeLibraries and probeLocalOfficeDetails (all 5 capabilities + PEP 668).
+  assert.equal(runtimeMod.summarizeOfficeLibraries({ word: true, excel: true, ppt: true, pdf: true, data: true }), 'ready')
+  assert.equal(runtimeMod.summarizeOfficeLibraries({ word: true, excel: true, ppt: true, pdf: true, data: false }), 'partial')
+  assert.equal(runtimeMod.summarizeOfficeLibraries({ word: false, excel: false, ppt: false, pdf: false, data: false }), 'unavailable')
   if (process.platform !== 'win32') {
     const stubCapsPy = join(scratch, 'stub-caps-python.sh')
-    writeFileSync(stubCapsPy, '#!/bin/sh\necho "sitecustomize banner"\necho "DSMATRIX_CAPS:1,1,1,0,1"\n', { mode: 0o755 })
-    const caps = runtimeMod.probeLocalOfficeCapabilities(stubCapsPy)
-    assert.deepEqual(caps, { word: true, excel: true, ppt: true, pdf: false, data: true })
-    assert.equal(runtimeMod.probeLocalOfficeLibraries(stubCapsPy), true)
+    writeFileSync(stubCapsPy, '#!/bin/sh\necho "sitecustomize banner"\necho "DSMATRIX_CAPS:1,1,1,0,1"\necho "DSMATRIX_PEP668:1"\n', { mode: 0o755 })
+    const details = runtimeMod.probeLocalOfficeDetails(stubCapsPy)
+    assert.deepEqual(details, {
+      capabilities: { word: true, excel: true, ppt: true, pdf: false, data: true },
+      externallyManaged: true,
+    })
+    assert.deepEqual(runtimeMod.probeLocalOfficeCapabilities(stubCapsPy), details.capabilities)
+    assert.equal(runtimeMod.probeLocalOfficeLibraries(stubCapsPy), false, 'partial 4/5 capabilities must not report full office readiness')
+    const stubFullPy = join(scratch, 'stub-caps-full.sh')
+    writeFileSync(stubFullPy, '#!/bin/sh\necho "DSMATRIX_CAPS:1,1,1,1,1"\n', { mode: 0o755 })
+    assert.equal(runtimeMod.probeLocalOfficeLibraries(stubFullPy), true)
+    assert.equal(runtimeMod.probeLocalOfficeDetails(stubFullPy).externallyManaged, false)
     const stubPlainPy = join(scratch, 'stub-caps-plain.sh')
     writeFileSync(stubPlainPy, '#!/bin/sh\necho "1,1,1,0,1"\n', { mode: 0o755 })
-    assert.deepEqual(runtimeMod.probeLocalOfficeCapabilities(stubPlainPy), caps)
+    assert.deepEqual(runtimeMod.probeLocalOfficeCapabilities(stubPlainPy), details.capabilities)
     const partialDiag = runtimeMod.buildAgentRuntimeDiagnosticsView({
-      state: localFirstState,
+      state: localFirstNoBundledOfficeState,
       enterpriseActive: false,
       enterpriseEnforced: false,
       personalPythonSource: 'auto',
       autoImportDisabled: false,
       localPython: localHitLaunch.localPython,
-      localOfficeReady: true,
-      localOfficeCapabilities: caps,
+      localOfficeReady: false,
+      localOfficeCapabilities: details.capabilities,
+      localExternallyManaged: details.externallyManaged,
     })
-    assert.deepEqual(partialDiag.capabilities, caps)
+    assert.equal(partialDiag.officeSource, 'local')
+    assert.equal(partialDiag.officeLibraries, 'partial')
+    assert.equal(partialDiag.localExternallyManaged, true)
+    assert.deepEqual(partialDiag.capabilities, details.capabilities)
+    const partialReport = runtimeMod.buildDeviceAgentRuntimeReport(
+      localFirstNoBundledOfficeState,
+      localHitLaunch.localPython,
+      false,
+      undefined,
+      undefined,
+      details.capabilities,
+    )
+    assert.equal(partialReport.officeLibraries, 'partial')
+  }
+
+  // B2: Verify PEP 503 normalization & partial bundled runtime evaluation.
+  const pep503State = {
+    ...bundledState,
+    packages: { Python_Docx: '1.1', OpenPyXL: '3.1', python_pptx: '1.0', PDFPlumber: '0.11', Pandas: '2.2' },
+  }
+  assert.equal(runtimeMod.hasBundledOfficeLibraries(pep503State), true)
+  assert.equal(runtimeMod.buildDeviceAgentRuntimeReport(pep503State).officeLibraries, 'ready')
+  const partialBundledState = {
+    ...bundledState,
+    packages: { 'python-docx': '1.1', openpyxl: '3.1', 'python-pptx': '1.0', pandas: '2.2' },
+  }
+  assert.equal(runtimeMod.hasBundledOfficeLibraries(partialBundledState), false)
+  const partialBundledReport = runtimeMod.buildDeviceAgentRuntimeReport(partialBundledState)
+  assert.equal(partialBundledReport.officeLibraries, 'partial')
+  const partialBundledLocalView = runtimeMod.buildAgentRuntimeDiagnosticsView({
+    state: { ...partialBundledState, mode: 'local-first' },
+    enterpriseActive: false,
+    enterpriseEnforced: false,
+    personalPythonSource: 'auto',
+    autoImportDisabled: false,
+    localPython: localHitLaunch.localPython,
+    localOfficeReady: false,
+  })
+  assert.equal(partialBundledLocalView.officeSource, 'local')
+  assert.equal(partialBundledLocalView.officeLibraries, 'unavailable')
+
+  // B1 / Gap 3: Real Python + real venv execution of LOCAL_OFFICE_PROBE_SCRIPT must never misreport PEP 668 inside venv.
+  const realPythonProbe = runtimeMod.detectLocalPython({ env: process.env, excludeDirs: [bundledBinDir, systemBinDir, oldBinDir] })
+  if (realPythonProbe.kind === 'found') {
+    const realDetails = runtimeMod.probeLocalOfficeDetails(realPythonProbe.path, process.env)
+    assert.equal(typeof realDetails.externallyManaged, 'boolean')
+    const venvDir = join(scratch, 'real-py-venv')
+    const venvRes = spawnSync(realPythonProbe.path, ['-m', 'venv', '--without-pip', venvDir], { stdio: 'pipe', timeout: 15_000 })
+    if (venvRes.status === 0 && venvRes.error === undefined) {
+      const venvPy = process.platform === 'win32'
+        ? join(venvDir, 'Scripts', 'python.exe')
+        : (existsSync(join(venvDir, 'bin', 'python3')) ? join(venvDir, 'bin', 'python3') : join(venvDir, 'bin', 'python'))
+      assert.equal(existsSync(venvPy), true)
+      const venvDetails = runtimeMod.probeLocalOfficeDetails(venvPy, process.env)
+      assert.equal(venvDetails.externallyManaged, false, 'venv interpreter must never be flagged as PEP 668 externally managed')
+    }
   }
 
   const emptyBinDir = join(scratch, 'empty-bin')

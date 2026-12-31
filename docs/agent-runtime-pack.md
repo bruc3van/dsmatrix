@@ -58,9 +58,10 @@
 
 | 生效模式 | `PATH` 与环境变量处理 | Cordis Overlay（`<clientHome>/desktop-agent-runtime.patch.yml`） |
 | --- | --- | --- |
-| `bundled`（内置或企业自定义） | 将运行时 Python 目录前置到 `PATH` 头部，注入 `PYTHONNOUSERSITE=1`、`PYTHONDONTWRITEBYTECODE=1`、`PYTHONUTF8=1`、`MPLBACKEND=Agg`，并在宿主进程注入 `DSH_PRIMARY_RUNTIME` | 删除该覆盖文件，保持内置 `workspace-dependencies` 与 `skill-office` 默认配置 |
-| `local`（`local-first` 命中本机 Python 3.10+） | 从 `PATH` 移除内置 Python 目录，交由本机 Python 执行 | 原子写入覆盖文件：禁用 `workspace-dependencies`，并将 `skill-office` 配置为 `pythonEnvironment: 'user'` |
-| `missing`（无可用 Python） | 保持原 `PATH` | 同 `local`，并在设置页与状态上报中标记缺失 |
+| `bundled`（企业默认或强制内置 / 自定义） | 将运行时 Python 目录前置到 `PATH` 头部，注入 `PYTHONNOUSERSITE=1`、`PYTHONDONTWRITEBYTECODE=1`、`PYTHONUTF8=1`、`MPLBACKEND=Agg`，并在宿主进程注入 `DSH_PRIMARY_RUNTIME` | 删除该覆盖文件，保持内置 `workspace-dependencies` 与 `skill-office` 默认配置 |
+| `local`（`local-first` 命中本机 Python 3.10+ 且内置含办公库） | 从 `PATH` 移除内置 Python 目录，保留本机终端开发环境 | 删除该覆盖文件，保留 `workspace-dependencies` 与 `skill-office` 使用内置离线 Python 3.12 及全量办公/数据分析库；企业 `local-first` 下允许员工在本机按需切换为「内置优先」 |
+| `local`（`local-first` 命中本机 Python 3.10+ 且无内置办公库） | 从 `PATH` 移除内置 Python 目录，交由本机 Python 执行 | 原子写入覆盖文件：禁用 `workspace-dependencies`，并将 `skill-office` 配置为 `pythonEnvironment: 'user'` |
+| `missing`（无可用 Python） | 保持原 `PATH` | 同无内置办公库的 `local`，并在设置页与状态上报中标记缺失 |
 
 ---
 
@@ -79,7 +80,7 @@
 
 ### 4.3 终端状态上报与旧目录清理
 
-- **状态上报（`buildDeviceAgentRuntimeReport`）**：向服务端上报 `pythonKind`（`bundled` / `local` / `placeholder` / `missing`）、`pythonVersion`、`installedVersion`、`bundledVersion`、`mode`、`trust`（企业自定义包为 `org-pinned`，内置四平台有效包为 `official-signed`）、`integrity`（`ok` / `none`）与 `officeLibraries`（`ready` / `unavailable` / `unknown`）。
+- **状态上报（`buildDeviceAgentRuntimeReport`）**：向服务端上报 `pythonKind`（`bundled` / `local` / `placeholder` / `missing`）、`pythonVersion`、`installedVersion`、`bundledVersion`、`mode`、`trust`（企业自定义包为 `org-pinned`，内置四平台有效包为 `official-signed`）、`integrity`（`ok` / `none`）与 `officeLibraries`（`ready` / `partial` / `unavailable` / `unknown`），并在管理控制台「终端与工作区 → 设备」列表与详情抽屉中呈现运行时策略与办公库状态。
 - **旧版残留清理**：`inspectLegacyAgentRuntime` 与 `cleanupLegacyAgentRuntime` 检测早期版本遗留的 `<clientHome>/runtimes/agent/` 目录，在设置页提供一键清理释放磁盘空间。
 
 ---

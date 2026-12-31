@@ -32,6 +32,7 @@ export interface ClientSettings {
   onboardingCompleted?: boolean
   trayIconEnabled?: boolean
   agentPythonSource?: 'auto' | 'bundled'
+  enterpriseAgentPythonSource?: 'auto' | 'bundled'
   agentRuntimeAutoImportDisabled?: boolean
   networkProxyMode?: DesktopProxyMode
   networkProxyUrl?: string
@@ -73,6 +74,9 @@ function sanitizeClientSettings(raw: Partial<ClientSettings>): ClientSettings {
   if (typeof raw.trayIconEnabled === 'boolean') next.trayIconEnabled = raw.trayIconEnabled
   if (raw.agentPythonSource === 'auto' || raw.agentPythonSource === 'bundled') {
     next.agentPythonSource = raw.agentPythonSource
+  }
+  if (raw.enterpriseAgentPythonSource === 'auto' || raw.enterpriseAgentPythonSource === 'bundled') {
+    next.enterpriseAgentPythonSource = raw.enterpriseAgentPythonSource
   }
   if (typeof raw.agentRuntimeAutoImportDisabled === 'boolean') {
     next.agentRuntimeAutoImportDisabled = raw.agentRuntimeAutoImportDisabled

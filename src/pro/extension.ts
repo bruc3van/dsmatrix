@@ -11,8 +11,8 @@ import {
   type IpcMainEvent,
   type IpcMainInvokeEvent,
 } from 'electron'
-import { isValidPluginPackageName } from '@dsmatrix/protocol'
-import { buildDeviceAgentRuntimeReport, type AgentRuntimeState, type LocalOfficeCapabilities, type LocalPythonProbe } from './agent-runtime/index.ts'
+import { isValidPluginPackageName, type DeviceAgentRuntimeReport } from '@dsmatrix/protocol'
+import { buildDeviceAgentRuntimeReport, type AgentRuntimeState, type CachedLocalPythonObservation } from './agent-runtime/index.ts'
 import { PLUGIN_MARKET_BUNDLE } from './bundled-market/index.ts'
 import { filterApplicationMenuItems } from './application-menu.ts'
 import { createClientSettingsStore, type ClientSettings } from './client-settings.ts'
@@ -136,6 +136,8 @@ export function createProExtension(): ProExtensionHooks {
     activeHostPrimaryRuntimeDir: undefined as string | undefined,
     activeAgentRuntime: undefined as AgentRuntimeState | undefined,
     activeHostEffectivePython: undefined as 'bundled' | 'local' | 'missing' | undefined,
+    activeHostBundledOfficeAvailable: undefined as boolean | undefined,
+    activeHostRuntimeReport: undefined as DeviceAgentRuntimeReport | undefined,
     activeHostProxySignature: undefined as string | undefined,
     activeHostRegistrySignature: undefined as string | undefined,
     activeSecuritySessionNonce: undefined as string | undefined,
@@ -144,7 +146,7 @@ export function createProExtension(): ProExtensionHooks {
     agentRuntimeRestartPending: false,
     liveAgentRuntimeSyncChain: Promise.resolve() as Promise<void>,
     lastHostBaseEnv: undefined as NodeJS.ProcessEnv | undefined,
-    cachedLocalPython: undefined as { pathKey: string; runtimeDir: string; probe: LocalPythonProbe; officeReady?: boolean; officeCapabilities?: LocalOfficeCapabilities } | undefined,
+    cachedLocalPython: undefined as CachedLocalPythonObservation | undefined,
     localPythonWarmingKey: undefined as string | undefined,
     localPythonWarmingPromise: undefined as Promise<void> | undefined,
     creatingBootstrapSession: false,
@@ -428,9 +430,10 @@ export function createProExtension(): ProExtensionHooks {
       try { return powerMonitor.getSystemIdleState(60) === 'locked' } catch { return false }
     },
     agentRuntimeReport: () => {
+      if (shared.agentRuntimeRestartPending && shared.activeHostRuntimeReport !== undefined) return shared.activeHostRuntimeReport
       if (!shared.activeAgentRuntime) return undefined
       const local = diagnostics.getLocalPythonObservation(shared.activeAgentRuntime)
-      return buildDeviceAgentRuntimeReport(shared.activeAgentRuntime, local.probe, local.officeReady)
+      return buildDeviceAgentRuntimeReport(shared.activeAgentRuntime, local.probe, local.officeReady, undefined, undefined, local.officeCapabilities)
     },
     fetchImpl: electronFetch,
     fetchTlsCaUntrusted: fetchTlsCaViaElectronSession,
@@ -696,6 +699,7 @@ export function createProExtension(): ProExtensionHooks {
       getLocalPythonObservation: (state) => diagnostics.getLocalPythonObservation(state),
       getActiveHostEffectivePython: () => shared.activeHostEffectivePython,
       getActiveHostPrimaryRuntimeDir: () => shared.activeHostPrimaryRuntimeDir,
+      getActiveHostBundledOfficeAvailable: () => shared.activeHostBundledOfficeAvailable,
       getActiveSecuritySessionNonce: () => shared.activeSecuritySessionNonce,
       collectDesktopDiagnostics: (rawOptions) => diagnostics.collectDesktopDiagnostics(rawOptions),
       copyDiagnosticsSummary: (rawOptions) => diagnostics.copyDiagnosticsSummary(rawOptions),

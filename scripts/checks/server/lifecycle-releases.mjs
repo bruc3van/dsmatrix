@@ -855,5 +855,42 @@ export async function runLifecycleReleasesPhase(ctx) {
     'singleflight UPSERT stores exactly one key per device',
   )
 
+  // Verify POST /v1/status preserves officeLibraries: 'partial' and mode on GET /admin/api/devices.
+  const statusPayload = JSON.stringify({
+    revision: 1,
+    result: 'applied',
+    problems: [],
+    clientVersion: '2.3.0',
+    appliedAt: new Date().toISOString(),
+    agentRuntime: {
+      pythonKind: 'local',
+      pythonVersion: '3.14.4',
+      installedVersion: '3.12.14',
+      bundledVersion: '3.12.14',
+      mode: 'local-first',
+      trust: 'official-signed',
+      integrity: 'ok',
+      officeLibraries: 'partial',
+    },
+  })
+  const statusAccess = await freshProtoAccess()
+  const statusRes = await fetch(base + API.status, {
+    method: 'POST',
+    headers: {
+      authorization: 'Bearer ' + statusAccess,
+      'content-type': 'application/json',
+      'x-dsmatrix-device-id': protoSession.deviceId(),
+      'x-dsmatrix-device-proof': createDeviceProof(protoKey, 'POST', API.status, Date.now(), statusPayload),
+      'x-dsmatrix-protocol': '20',
+    },
+    body: statusPayload,
+  })
+  assert.equal(statusRes.status, 200, 'POST /v1/status with partial officeLibraries returns 200')
+  const devicesRes = await admin('GET', '/admin/api/devices?userId=' + encodeURIComponent(joUser.id), undefined, adaCookie)
+  assert.equal(devicesRes.status, 200)
+  const reportedDevice = devicesRes.body.find(item => item.id === protoSession.deviceId())
+  assert.equal(reportedDevice?.agent_runtime?.officeLibraries, 'partial', 'GET /admin/api/devices returns partial officeLibraries')
+  assert.equal(reportedDevice?.agent_runtime?.mode, 'local-first', 'GET /admin/api/devices returns runtime mode')
+
   console.log('✓ server-hosted client releases, JSON/mode validation, single-asset delete, HTTP protocol gating, and audit chain verified')
 }

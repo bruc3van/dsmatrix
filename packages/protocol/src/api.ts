@@ -174,7 +174,7 @@ export interface DeviceAgentRuntimeReport {
   trust?: 'official-signed' | 'org-pinned'
   integrity: 'ok' | 'checking' | 'corrupted' | 'none'
   corruptReason?: string
-  officeLibraries?: 'ready' | 'unavailable' | 'unknown'
+  officeLibraries?: 'ready' | 'partial' | 'unavailable' | 'unknown'
   belowMinAllowed?: boolean
   hardened?: boolean
 }

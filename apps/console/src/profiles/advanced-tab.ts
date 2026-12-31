@@ -152,9 +152,9 @@ export function advancedTab(
 
     const pythonRuntimeSelect = select(
       [
-        ['', t('跟随默认（自动：本机优先，缺少时使用内置运行时）')],
-        ['local-first', t('自动（优先使用本机 Python 3.10+，缺少时自动使用内置运行时）')],
-        ['bundled', t('强制使用内置运行时（环境一致，不回退本机 Python）')],
+        ['', t('跟随默认（内置运行时优先，环境一致）')],
+        ['bundled', t('强制使用内置运行时（全链路锁定内置 Python 与办公库）')],
+        ['local-first', t('自动（终端优先本机 Python 3.10+，办公任务使用内置运行时）')],
       ],
       ar.python ?? '',
       (value) => {
@@ -175,7 +175,7 @@ export function advancedTab(
 
     return panel({
       title: t('运行环境'),
-      description: t('控制员工电脑运行 Python 脚本和处理 Word、Excel、PPT、PDF 办公文档时的环境来源；默认优先使用本机 Python 3.10+，未安装时自动使用内置环境'),
+      description: t('控制员工电脑运行 Python 脚本和处理 Word、Excel、PPT、PDF 与数据分析任务时的环境来源；默认使用客户端内置运行时（环境一致），研发场景可按需切换为自动（本机优先）'),
       body: [
         field(
           t('Python 运行时策略'),

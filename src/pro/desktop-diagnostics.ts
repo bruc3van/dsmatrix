@@ -1,21 +1,25 @@
 import { join } from 'node:path'
 import { app, clipboard, dialog, session } from 'electron'
-import { API } from '@dsmatrix/protocol'
+import { API, type DeviceAgentRuntimeReport } from '@dsmatrix/protocol'
 import {
   buildAgentRuntimeDiagnosticsView,
-  buildAgentRuntimeLaunchEnv,
+  computeTargetEffectivePython,
   currentRuntimePlatformKey,
   detectLocalPythonAsync,
+  hasBundledOfficeLibraries,
   inspectLegacyAgentRuntime,
   installEnterpriseCustomRuntime,
+  isAgentRuntimeRestartNeeded,
   lookupAgentRuntimePackage,
-  probeLocalOfficeCapabilitiesAsync,
+  probeLocalOfficeDetailsAsync,
   readPathEnv,
   removePathEntries,
   resolveEffectiveAgentRuntime,
   resolvePythonBinDirs,
+  summarizeOfficeLibraries,
   syncAgentRuntimeOverlayPatch,
   type AgentRuntimeState,
+  type CachedLocalPythonObservation,
   type LocalOfficeCapabilities,
   type LocalPythonProbe,
 } from './agent-runtime/index.ts'
@@ -69,6 +73,8 @@ export interface DesktopDiagnosticsState {
   activeHostPrimaryRuntimeDir: string | undefined
   activeAgentRuntime: AgentRuntimeState | undefined
   activeHostEffectivePython: 'bundled' | 'local' | 'missing' | undefined
+  activeHostBundledOfficeAvailable: boolean | undefined
+  activeHostRuntimeReport: DeviceAgentRuntimeReport | undefined
   activeHostProxySignature: string | undefined
   activeHostRegistrySignature: string | undefined
   nodeModeRestartRequired: boolean
@@ -76,7 +82,7 @@ export interface DesktopDiagnosticsState {
   agentRuntimeRestartPending: boolean
   liveAgentRuntimeSyncChain: Promise<void>
   lastHostBaseEnv: NodeJS.ProcessEnv | undefined
-  cachedLocalPython: { pathKey: string; runtimeDir: string; probe: LocalPythonProbe; officeReady?: boolean; officeCapabilities?: LocalOfficeCapabilities } | undefined
+  cachedLocalPython: CachedLocalPythonObservation | undefined
   localPythonWarmingKey: string | undefined
   localPythonWarmingPromise: Promise<void> | undefined
   activeBundledDshVersion: string
@@ -150,13 +156,14 @@ export function createDesktopDiagnostics(deps: DesktopDiagnosticsDeps) {
       ? buildAgentRuntimeDiagnosticsView({
         state: runtimeState,
         enterpriseActive: ent().active(),
-        enterpriseEnforced: runtimePolicy?.python === 'bundled',
+        enterpriseEnforced: ent().active() && ent().pythonMode() === 'bundled',
         personalPythonSource: settings.agentPythonSource ?? 'auto',
         autoImportDisabled: settings.agentRuntimeAutoImportDisabled === true,
         policy: runtimePolicy,
         ...(localObservation.probe !== undefined ? { localPython: localObservation.probe } : {}),
         ...(localObservation.officeReady !== undefined ? { localOfficeReady: localObservation.officeReady } : {}),
         ...(localObservation.officeCapabilities !== undefined ? { localOfficeCapabilities: localObservation.officeCapabilities } : {}),
+        ...(localObservation.externallyManaged === true ? { localExternallyManaged: true } : {}),
         ...(ext.agentRuntimeRestartPending ? { restartRequired: true } : {}),
       })
       : undefined
@@ -234,9 +241,12 @@ export function createDesktopDiagnostics(deps: DesktopDiagnosticsDeps) {
     }
   }
 
-  const effectiveRuntimePreferredMode = (settings: ClientSettings): 'bundled' | 'local-first' => (
-    ent().active() ? ent().pythonMode() : toPythonMode(settings.agentPythonSource)
-  )
+  const effectiveRuntimePreferredMode = (settings: ClientSettings): 'bundled' | 'local-first' => {
+    if (!ent().active()) return toPythonMode(settings.agentPythonSource)
+    const orgMode = ent().pythonMode()
+    if (orgMode === 'bundled') return 'bundled'
+    return settings.enterpriseAgentPythonSource === 'bundled' ? 'bundled' : 'local-first'
+  }
 
   const refreshActiveAgentRuntime = (
     settings: ClientSettings,
@@ -282,18 +292,25 @@ export function createDesktopDiagnostics(deps: DesktopDiagnosticsDeps) {
         }).catch((err: unknown) => { console.warn('[pro] live custom agent runtime install failed:', err) })
       }
       ext.cachedLocalPython = undefined
+      ext.localPythonWarmingKey = undefined
+      ext.localPythonWarmingPromise = undefined
       const state = refreshActiveAgentRuntime(settingsStore.loadSettings())
       if (state !== undefined) {
-        const runtimeEnv = buildAgentRuntimeLaunchEnv({
-          state,
-          baseEnv: ext.lastHostBaseEnv ?? process.env,
-        })
-        syncAgentRuntimeOverlayPatch(clientHome, runtimeEnv.effectivePython)
+        if (state.mode === 'local-first') {
+          await warmLocalPythonObservation(state)
+        }
+        const obs = getLocalPythonObservation(state)
+        const nextEffective = computeTargetEffectivePython(state, obs.probe)
+        const bundledOfficeAvailable = hasBundledOfficeLibraries(state)
+        syncAgentRuntimeOverlayPatch(clientHome, nextEffective, { bundledOfficeAvailable })
         const hostRunning = deps.getHostState().pid !== undefined
-        ext.agentRuntimeRestartPending = hostRunning && (
-          runtimeEnv.effectivePython !== ext.activeHostEffectivePython
-          || state.effectivePrimaryRuntime !== ext.activeHostPrimaryRuntimeDir
-        )
+        ext.agentRuntimeRestartPending = hostRunning && isAgentRuntimeRestartNeeded({
+          state,
+          localPython: obs.probe,
+          activeHostEffectivePython: ext.activeHostEffectivePython,
+          activeHostPrimaryRuntimeDir: ext.activeHostPrimaryRuntimeDir,
+          activeHostBundledOfficeAvailable: ext.activeHostBundledOfficeAvailable,
+        })
       }
       broadcastStatus()
       ent().reportAgentRuntimeChange()
@@ -308,13 +325,15 @@ export function createDesktopDiagnostics(deps: DesktopDiagnosticsDeps) {
     probeEnv: NodeJS.ProcessEnv,
     pathKey: string,
     runtimeDir: string,
-  ): Promise<{ pathKey: string; runtimeDir: string; probe: LocalPythonProbe; officeReady?: boolean; officeCapabilities?: LocalOfficeCapabilities }> => {
+    skipOfficeProbe: boolean,
+  ): Promise<CachedLocalPythonObservation> => {
     const probe = await detectLocalPythonAsync({ env: baseEnv, excludeDirs })
-    const officeCapabilities = probe.kind === 'found'
-      ? await probeLocalOfficeCapabilitiesAsync(probe.path, probeEnv)
+    const details = !skipOfficeProbe && probe.kind === 'found'
+      ? await probeLocalOfficeDetailsAsync(probe.path, probeEnv)
       : undefined
+    const officeCapabilities = details?.capabilities
     const officeReady = officeCapabilities !== undefined
-      ? officeCapabilities.word && officeCapabilities.excel && officeCapabilities.ppt
+      ? summarizeOfficeLibraries(officeCapabilities) === 'ready'
       : undefined
     return {
       pathKey,
@@ -322,6 +341,7 @@ export function createDesktopDiagnostics(deps: DesktopDiagnosticsDeps) {
       probe,
       ...(officeReady !== undefined ? { officeReady } : {}),
       ...(officeCapabilities !== undefined ? { officeCapabilities } : {}),
+      ...(details?.externallyManaged === true ? { externallyManaged: true } : {}),
     }
   }
 
@@ -336,15 +356,16 @@ export function createDesktopDiagnostics(deps: DesktopDiagnosticsDeps) {
     ext.localPythonWarmingKey = cacheKey
     const excludeDirs = resolvePythonBinDirs(runtimeDir)
     const probeEnv = removePathEntries(baseEnv, excludeDirs)
+    const skipOfficeProbe = hasBundledOfficeLibraries(state)
     const notifyObservation = () => {
       broadcastStatus()
       ent().reportAgentRuntimeChange()
     }
     const taskRef: { current?: Promise<void> } = {}
     const task = (async () => {
-      let observed: { pathKey: string; runtimeDir: string; probe: LocalPythonProbe; officeReady?: boolean; officeCapabilities?: LocalOfficeCapabilities } | undefined
+      let observed: CachedLocalPythonObservation | undefined
       try {
-        observed = await probeLocalPythonObservationOnce(baseEnv, excludeDirs, probeEnv, pathKey, runtimeDir)
+        observed = await probeLocalPythonObservationOnce(baseEnv, excludeDirs, probeEnv, pathKey, runtimeDir, skipOfficeProbe)
       } catch (_probeErr) {
         // Keep cached observation absent on transient probe failure.
       }
@@ -368,7 +389,7 @@ export function createDesktopDiagnostics(deps: DesktopDiagnosticsDeps) {
 
   const getLocalPythonObservation = (
     state: AgentRuntimeState | undefined,
-  ): { readonly probe?: LocalPythonProbe; readonly officeReady?: boolean; readonly officeCapabilities?: LocalOfficeCapabilities } => {
+  ): { readonly probe?: LocalPythonProbe; readonly officeReady?: boolean; readonly officeCapabilities?: LocalOfficeCapabilities; readonly externallyManaged?: boolean } => {
     if (state?.mode !== 'local-first') return {}
     const runtimeDir = state.effectivePrimaryRuntime
     const baseEnv = ext.lastHostBaseEnv ?? process.env
@@ -378,6 +399,7 @@ export function createDesktopDiagnostics(deps: DesktopDiagnosticsDeps) {
         probe: ext.cachedLocalPython.probe,
         ...(ext.cachedLocalPython.officeReady !== undefined ? { officeReady: ext.cachedLocalPython.officeReady } : {}),
         ...(ext.cachedLocalPython.officeCapabilities !== undefined ? { officeCapabilities: ext.cachedLocalPython.officeCapabilities } : {}),
+        ...(ext.cachedLocalPython.externallyManaged === true ? { externallyManaged: true } : {}),
       }
     }
     warmLocalPythonObservation(state)

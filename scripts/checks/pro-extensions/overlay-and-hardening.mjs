@@ -25,8 +25,11 @@ export async function runOverlayAndHardeningPhase(ctx) {
       packages: { pdfplumber: '0.11.0' },
       legacyCleanup: { legacyDir: join(scratch, 'legacy'), present: false },
     }
-    assert.equal(agentRtMod.buildDeviceAgentRuntimeReport(sampleState, undefined, undefined, 'darwin', 'x64').trust, 'official-signed')
-    assert.equal(agentRtMod.buildDeviceAgentRuntimeReport(sampleState, undefined, undefined, 'linux', 'x64').trust, 'official-signed')
+    const darwinReport = agentRtMod.buildDeviceAgentRuntimeReport(sampleState, undefined, undefined, 'darwin', 'x64')
+    const linuxReport = agentRtMod.buildDeviceAgentRuntimeReport(sampleState, undefined, undefined, 'linux', 'x64')
+    assert.equal(darwinReport.trust, 'official-signed')
+    assert.equal(linuxReport.trust, 'official-signed')
+    assert.equal(darwinReport.officeLibraries, 'partial', 'bundled runtime with only 1/5 office packages reports partial')
 
     const linuxSandboxMod = await import(pathToFileURL(join(ROOT_DIR, 'src', 'pro', 'diagnostics', 'linux-sandbox.ts')).href)
     assert.equal(linuxSandboxMod.shouldDisableLinuxAppImageSandbox({

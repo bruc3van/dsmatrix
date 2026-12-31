@@ -857,10 +857,10 @@ export function createEnterpriseController(options: EnterpriseOptions) {
     return source.kind === 'file' ? source.state.agentRuntime : undefined
   }
 
-  /** Both enterprise and personal modes default to auto (local-first). */
+  /** Enterprise mode defaults to bundled for consistent Python and office libraries; personal mode defaults to local-first. */
   function pythonMode(): 'bundled' | 'local-first' {
     if (!active()) return 'local-first'
-    return agentRuntimePolicy()?.python ?? 'local-first'
+    return agentRuntimePolicy()?.python ?? 'bundled'
   }
 
   /** The organisation's name when this machine lets the person opt out to personal mode. */

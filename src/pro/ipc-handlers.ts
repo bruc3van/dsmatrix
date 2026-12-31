@@ -6,8 +6,9 @@
 import { randomBytes } from 'node:crypto'
 import { basename, join } from 'node:path'
 import { app, ipcMain, shell, type BrowserWindow, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron'
+import { registerAgentRuntimeIpcHandlers } from './ipc-agent-runtime-handlers.ts'
 import { registerSecurityIpcHandlers } from './ipc-security-handlers.ts'
-import { cleanupLegacyAgentRuntime, type AgentRuntimeState } from './agent-runtime/index.ts'
+import type { AgentRuntimeState, LocalPythonProbe } from './agent-runtime/index.ts'
 import {
   clearBundledMarketUninstallRecord,
   seatBundledMarketForDesktop,
@@ -175,9 +176,10 @@ export interface ProIpcHandlerDeps {
   readonly getAgentRuntimeRestartPending: () => boolean
   readonly setAgentRuntimeRestartPending: (pending: boolean) => void
   readonly warmLocalPythonObservation: (state: AgentRuntimeState) => Promise<void>
-  readonly getLocalPythonObservation: (state: AgentRuntimeState) => { readonly probe?: { readonly kind: string } }
+  readonly getLocalPythonObservation: (state: AgentRuntimeState) => { readonly probe?: LocalPythonProbe }
   readonly getActiveHostEffectivePython: () => 'bundled' | 'local' | 'missing' | undefined
   readonly getActiveHostPrimaryRuntimeDir: () => string | undefined
+  readonly getActiveHostBundledOfficeAvailable?: () => boolean | undefined
   readonly getActiveSecuritySessionNonce?: () => string | undefined
   readonly collectDesktopDiagnostics: (rawOptions?: unknown) => Promise<Awaited<ReturnType<typeof collectDiagnostics>>>
   readonly copyDiagnosticsSummary: (rawOptions?: unknown) => Promise<unknown>
@@ -386,96 +388,7 @@ export function registerProIpcHandlers(deps: ProIpcHandlerDeps): void {
     deps.broadcastStatus()
     return { ok: true }
   })
-  ipcMain.handle(PRO_IPC.agentRuntimeSetSource, async (event, source: unknown, rawOptions?: unknown) => {
-    deps.assertProductSender(event)
-    if (deps.enterprise.active()) {
-      return {
-        saved: false,
-        error: deps.isChineseLocale()
-          ? '企业模式下由组织策略管理 Python 来源'
-          : 'Python source is managed by your organisation',
-      }
-    }
-    const confirmInPage = (rawOptions !== null && typeof rawOptions === 'object' ? (rawOptions as { confirmInPage?: unknown }).confirmInPage : undefined) === true
-    const previous = deps.loadSettings().agentPythonSource ?? 'auto'
-    const normalized = source === 'auto' ? 'auto' : 'bundled'
-    deps.patchSettings({ agentPythonSource: normalized })
-    deps.refreshActiveAgentRuntime(deps.loadSettings())
-    deps.clearLocalPythonCache()
-    deps.broadcastStatus()
-    let restartRequired = false
-    let activeTasks = false
-    if (previous !== normalized) {
-      const quitState = await deps.inspectQuit().catch(() => undefined)
-      let shouldRestart = true
-      if (quitState?.activeTasks === true) {
-        if (confirmInPage) {
-          shouldRestart = false
-          activeTasks = true
-        } else {
-          const zh = deps.isChineseLocale()
-          const answer = await deps.openShellConfirmModal({
-            title: zh ? '切换 Python 来源' : 'Switch Python source',
-            message: zh ? '立即重启以应用新的 Python 环境？' : 'Restart to apply the new Python environment?',
-            detail: zh
-              ? '当前有正在执行的 Agent 任务，立即重启将会中断这些任务。'
-              : 'An Agent task is currently running. Restarting now will interrupt it.',
-            buttons: [
-              { label: zh ? '稍后重启' : 'Restart later', variant: 'secondary' },
-              { label: zh ? '立即重启' : 'Restart now', variant: 'primary' },
-            ],
-            defaultId: 1,
-            cancelId: 0,
-          })
-          shouldRestart = answer === 1
-        }
-      }
-      if (shouldRestart) {
-        setImmediate(() => { deps.relaunchClient() })
-      } else {
-        restartRequired = true
-        deps.setAgentRuntimeRestartPending(true)
-        deps.broadcastStatus()
-      }
-    }
-    return {
-      saved: true,
-      needsInstall: false,
-      ...(restartRequired ? { restartRequired: true } : {}),
-      ...(activeTasks ? { activeTasks: true } : {}),
-    }
-  })
-  ipcMain.handle(PRO_IPC.agentRuntimeRecheck, async (event) => {
-    deps.assertProductSender(event)
-    deps.clearLocalPythonCache()
-    const state = deps.refreshActiveAgentRuntime(deps.loadSettings())
-    if (state?.mode === 'local-first') {
-      await deps.warmLocalPythonObservation(state)
-    }
-    let restartRequired = deps.getAgentRuntimeRestartPending()
-    const activeHostEffectivePython = deps.getActiveHostEffectivePython()
-    if (state !== undefined && activeHostEffectivePython !== undefined) {
-      const obs = deps.getLocalPythonObservation(state)
-      const nextEffective: 'bundled' | 'local' | 'missing' = state.mode === 'local-first' && obs.probe?.kind === 'found'
-        ? 'local'
-        : (state.bundledReady ? 'bundled' : 'missing')
-      restartRequired = restartRequired || nextEffective !== activeHostEffectivePython || state.effectivePrimaryRuntime !== deps.getActiveHostPrimaryRuntimeDir()
-    }
-    if (restartRequired) deps.setAgentRuntimeRestartPending(true)
-    deps.broadcastStatus()
-    deps.enterprise.reportAgentRuntimeChange()
-    return { ok: true, restartRequired }
-  })
-  ipcMain.handle(PRO_IPC.agentRuntimeCleanupLegacy, (event) => {
-    deps.assertProductSender(event)
-    const removed = cleanupLegacyAgentRuntime(deps.clientHome)
-    deps.broadcastStatus()
-    return { ok: true, removed }
-  })
-  ipcMain.handle(PRO_IPC.agentRuntimeCopyInfo, async (event) => {
-    deps.assertProductSender(event)
-    return await deps.copyDiagnosticsSummary({ privacyLevel: 'anonymous', includeProbes: false })
-  })
+  registerAgentRuntimeIpcHandlers(deps)
   registerSecurityIpcHandlers(deps)
   ipcMain.handle(PRO_IPC.diagnosticsPreview, async (event, rawOptions?: unknown): Promise<DiagnosticsPreviewResult> => {
     deps.assertProductSender(event)
@@ -510,12 +423,6 @@ export function registerProIpcHandlers(deps: ProIpcHandlerDeps): void {
     deps.assertProductSender(event)
     return await deps.exportEnterpriseDiagnostics(rawOptions)
   })
-  for (const unsupported of [PRO_IPC.agentRuntimeImportZip, PRO_IPC.agentRuntimeInstallBuiltin, PRO_IPC.agentRuntimeRepair, PRO_IPC.agentRuntimeRemove]) {
-    ipcMain.handle(unsupported, (event) => {
-      deps.assertProductSender(event)
-      return { ok: false, error: deps.isChineseLocale() ? '当前使用官方内置统一运行时' : 'Managed by the official bundled primary runtime' }
-    })
-  }
   ipcMain.handle(PRO_IPC.updateGetStatus, (event) => {
     deps.assertProductSender(event)
     return deps.updater.getState()

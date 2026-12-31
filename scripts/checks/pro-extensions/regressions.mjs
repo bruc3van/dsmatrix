@@ -5,6 +5,7 @@ import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { ROOT_DIR, scratch, bundleAndImport } from './harness.mjs'
+import { runAgentRuntimeClosureChecks } from './agent-runtime-closure.mjs'
 
 export async function runRegressionsPhase(ctx) {
   const { enterpriseIndexMod, guardMod, ipcChannelsMod, marketMod, policyCacheMod, runtimeMod, updaterHelpers, updaterMod, watchMod } = ctx
@@ -757,4 +758,5 @@ export async function runRegressionsPhase(ctx) {
         Reflect.deleteProperty(globalThis, '__modalTestState')
       }
     }
+  await runAgentRuntimeClosureChecks(ctx)
 }

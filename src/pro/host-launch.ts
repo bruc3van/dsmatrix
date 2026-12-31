@@ -1,19 +1,21 @@
 import { randomBytes } from 'node:crypto'
 import { app } from 'electron'
-import { CONTROL_BRIDGE_SOCKET_ENV, CONTROL_BRIDGE_TOKEN_ENV } from '@dsmatrix/protocol'
+import { CONTROL_BRIDGE_SOCKET_ENV, CONTROL_BRIDGE_TOKEN_ENV, type DeviceAgentRuntimeReport } from '@dsmatrix/protocol'
 import { SECURITY_SESSION_NONCE_ENV } from '../workbench-plugin/host/security/session-allowances.ts'
 import type { UserControlBridgeHandle } from '@dsmatrix/runner/user-control-bridge'
 import { DESKTOP_PROFILE, profileDir as resolveProfileDir } from '@dsmatrix/runtime-reconciler'
 import {
   buildAgentRuntimeLaunchEnv,
-  probeLocalOfficeCapabilities,
+  buildDeviceAgentRuntimeReport,
+  hasBundledOfficeLibraries,
+  probeLocalOfficeDetails,
   readPathEnv,
   removePathEntries,
   resolvePythonBinDirs,
+  summarizeOfficeLibraries,
   syncAgentRuntimeOverlayPatch,
   type AgentRuntimeState,
-  type LocalOfficeCapabilities,
-  type LocalPythonProbe,
+  type CachedLocalPythonObservation,
 } from './agent-runtime/index.ts'
 import { seatBundledMarketForDesktop } from './bundled-market/index.ts'
 import type { ClientSettings } from './client-settings.ts'
@@ -54,13 +56,15 @@ export interface HostLaunchState {
   activeHostPrimaryRuntimeDir: string | undefined
   activeAgentRuntime: AgentRuntimeState | undefined
   activeHostEffectivePython: 'bundled' | 'local' | 'missing' | undefined
+  activeHostBundledOfficeAvailable: boolean | undefined
+  activeHostRuntimeReport: DeviceAgentRuntimeReport | undefined
   activeHostProxySignature: string | undefined
   activeHostRegistrySignature: string | undefined
   activeSecuritySessionNonce: string | undefined
   nodeModeRestartRequired: boolean
   agentRuntimeRestartPending: boolean
   lastHostBaseEnv: NodeJS.ProcessEnv | undefined
-  cachedLocalPython: { pathKey: string; runtimeDir: string; probe: LocalPythonProbe; officeReady?: boolean; officeCapabilities?: LocalOfficeCapabilities } | undefined
+  cachedLocalPython: CachedLocalPythonObservation | undefined
   resolvedSystemProxy: string | undefined
 }
 
@@ -313,8 +317,14 @@ export function createHostLaunchOps(deps: HostLaunchDeps) {
         ...(cachedProbe !== undefined ? { localPython: cachedProbe } : {}),
       })
       launchEnv = runtimeEnv.env
+      const bundledOfficeAvailable = hasBundledOfficeLibraries(shared.activeAgentRuntime)
       shared.activeHostEffectivePython = runtimeEnv.effectivePython
-      runtimePatchFile = syncAgentRuntimeOverlayPatch(clientHome, runtimeEnv.effectivePython)
+      shared.activeHostBundledOfficeAvailable = bundledOfficeAvailable
+      runtimePatchFile = syncAgentRuntimeOverlayPatch(clientHome, runtimeEnv.effectivePython, {
+        bundledOfficeAvailable,
+      })
+      let hostOfficeReady: boolean | undefined
+      let hostOfficeCapabilities: CachedLocalPythonObservation['officeCapabilities']
       if (runtimeEnv.localPython !== undefined) {
         const pathKey = readPathEnv(env)
         const effectiveDir = shared.activeAgentRuntime.effectivePrimaryRuntime
@@ -325,23 +335,40 @@ export function createHostLaunchOps(deps: HostLaunchDeps) {
           && runtimeEnv.localPython.kind === 'found'
           && shared.cachedLocalPython.probe.path === runtimeEnv.localPython.path
         const existingCaps = canReuseOffice ? shared.cachedLocalPython?.officeCapabilities : undefined
+        const existingExternallyManaged = canReuseOffice ? shared.cachedLocalPython?.externallyManaged : undefined
         const probeEnv = removePathEntries(env, resolvePythonBinDirs(effectiveDir))
-        const officeCapabilities = existingCaps ?? (runtimeEnv.localPython.kind === 'found'
-          ? probeLocalOfficeCapabilities(runtimeEnv.localPython.path, probeEnv)
-          : undefined)
-        const officeReady = officeCapabilities !== undefined
-          ? officeCapabilities.word && officeCapabilities.excel && officeCapabilities.ppt
+        // Skip synchronous local office probe when bundled runtime already provides all 5 office/data libraries.
+        const probedDetails = !bundledOfficeAvailable && existingCaps === undefined && runtimeEnv.localPython.kind === 'found'
+          ? probeLocalOfficeDetails(runtimeEnv.localPython.path, probeEnv)
           : undefined
+        const officeCapabilities = existingCaps ?? probedDetails?.capabilities
+        const externallyManaged = existingExternallyManaged ?? probedDetails?.externallyManaged
+        const officeReady = officeCapabilities !== undefined
+          ? summarizeOfficeLibraries(officeCapabilities) === 'ready'
+          : undefined
+        hostOfficeReady = officeReady
+        hostOfficeCapabilities = officeCapabilities
         shared.cachedLocalPython = {
           pathKey,
           runtimeDir: effectiveDir,
           probe: runtimeEnv.localPython,
           ...(officeReady !== undefined ? { officeReady } : {}),
           ...(officeCapabilities !== undefined ? { officeCapabilities } : {}),
+          ...(externallyManaged === true ? { externallyManaged: true } : {}),
         }
       }
+      shared.activeHostRuntimeReport = buildDeviceAgentRuntimeReport(
+        shared.activeAgentRuntime,
+        runtimeEnv.localPython,
+        hostOfficeReady,
+        undefined,
+        undefined,
+        hostOfficeCapabilities,
+      )
     } else {
       shared.activeHostEffectivePython = undefined
+      shared.activeHostBundledOfficeAvailable = undefined
+      shared.activeHostRuntimeReport = undefined
       syncAgentRuntimeOverlayPatch(clientHome, 'missing')
     }
     const overlayInput: AssembleHostOverlaysInput = {
