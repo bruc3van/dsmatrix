@@ -18,6 +18,21 @@ function readProPackageManifest() {
   return manifest
 }
 
+const ALLOWED_DMG_FORMATS = new Set(['ULMO', 'UDZO'])
+
+export function resolveDmgFormat(proVersion, env = process.env) {
+  const override = env.DSH_DMG_FORMAT?.trim()
+  if (override) {
+    if (!ALLOWED_DMG_FORMATS.has(override)) {
+      throw new Error(
+        `pro-builder-overlay: invalid DSH_DMG_FORMAT=${JSON.stringify(override)} (expected ULMO or UDZO)`,
+      )
+    }
+    return override
+  }
+  return proVersion.split('+', 1)[0].includes('-') ? 'UDZO' : 'ULMO'
+}
+
 export function resolveProAppVersion(env = process.env) {
   const fromEnv = env.DSH_PRO_APP_VERSION?.trim()
   if (fromEnv) return fromEnv
@@ -47,6 +62,7 @@ function normalizeExtraEntries(existing) {
 export function applyProBuilderOverlay(baseConfig, env = process.env, { buildDir = BUILD_DIR, requireArtifacts } = {}) {
   const proManifest = readProPackageManifest()
   const proVersion = resolveProAppVersion(env)
+  const dmgFormat = resolveDmgFormat(proVersion, env)
   const unsigned = env.DSH_DESKTOP_UNSIGNED === '1'
   const releaseMode = env.DSH_PRO_RELEASE === '1'
   const shouldRequireArtifacts = requireArtifacts ?? (releaseMode || env.DSH_PRO_REQUIRE_ARTIFACTS === '1')
@@ -222,6 +238,10 @@ export function applyProBuilderOverlay(baseConfig, env = process.env, { buildDir
         ...(baseConfig.mac?.extendInfo ?? {}),
         ...proExtendInfo,
       },
+    },
+    dmg: {
+      ...(baseConfig.dmg ?? {}),
+      format: dmgFormat,
     },
     win: {
       ...(baseConfig.win ?? {}),

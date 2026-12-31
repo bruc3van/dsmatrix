@@ -23,6 +23,17 @@ const ARCHIVE_FILE = join(CACHE_DIR, 'upstream-host.tar.gz')
 // Relative POSIX path keeps Windows tar.exe from treating a drive letter colon as a remote host.
 const ARCHIVE_REL_FROM_UPSTREAM = '../../.build/upstream-host-cache/upstream-host.tar.gz'
 
+export const UPSTREAM_HOST_CACHE_SCHEMA = 4
+export const IGNORED_HOST_CACHE_PATCHES = new Set([
+  '04-packaging-pro-overlay.patch',
+  '05-windows-installer-polish.patch',
+])
+const DEFAULT_UPSTREAM_HOST_COMPILER = 'typescript6'
+
+export function resolveUpstreamHostCompiler(env = process.env) {
+  return env.DSH_TYPESCRIPT_COMPILER?.trim() || DEFAULT_UPSTREAM_HOST_COMPILER
+}
+
 export const REQUIRED_UPSTREAM_OUTPUTS = [
   'packages/boot/app-boot/lib/index.js',
   'packages/boot/plugin-manager/lib/index.js',
@@ -80,27 +91,33 @@ function assertRequiredOutputs(contextLabel) {
   }
 }
 
-export function computeUpstreamHostStamp() {
-  const head = spawnSync('git', ['-C', UPSTREAM_DIR, 'rev-parse', 'HEAD'], {
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-  })
-  if (head.status !== 0) {
-    throw new Error(`prepare-upstream-host: git rev-parse HEAD failed: ${(head.stderr || head.stdout).trim()}`)
+export function computeUpstreamHostStamp({ submoduleCommit, patchesDir = PATCHES_DIR, env = process.env } = {}) {
+  let resolvedCommit = submoduleCommit
+  if (resolvedCommit === undefined) {
+    const head = spawnSync('git', ['-C', UPSTREAM_DIR, 'rev-parse', 'HEAD'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    if (head.status !== 0) {
+      throw new Error(`prepare-upstream-host: git rev-parse HEAD failed: ${(head.stderr || head.stdout).trim()}`)
+    }
+    resolvedCommit = head.stdout.trim()
   }
   const hasher = createHash('sha256')
-  const patchFiles = readdirSync(PATCHES_DIR).sort((a, b) => a.localeCompare(b))
+  const patchFiles = readdirSync(patchesDir).sort((a, b) => a.localeCompare(b))
   for (const name of patchFiles) {
-    const content = readFileSync(join(PATCHES_DIR, name))
+    if (IGNORED_HOST_CACHE_PATCHES.has(name)) continue
+    const content = readFileSync(join(patchesDir, name))
     hasher.update(name)
     hasher.update('\0')
     hasher.update(content)
   }
   return {
-    schema: 3,
+    schema: UPSTREAM_HOST_CACHE_SCHEMA,
+    compiler: resolveUpstreamHostCompiler(env),
     platform: process.platform,
     arch: process.arch,
-    submoduleCommit: head.stdout.trim(),
+    submoduleCommit: resolvedCommit,
     patchesSha256: hasher.digest('hex'),
   }
 }
@@ -114,11 +131,12 @@ function readCachedStamp() {
   }
 }
 
-function stampsEqual(a, b) {
+export function stampsEqual(a, b) {
   return (
     a !== undefined &&
     b !== undefined &&
     a.schema === b.schema &&
+    a.compiler === b.compiler &&
     a.platform === b.platform &&
     a.arch === b.arch &&
     a.submoduleCommit === b.submoduleCommit &&
@@ -189,7 +207,7 @@ function runCorepackPnpm(args) {
       ...process.env,
       CI: process.env.CI ?? 'true',
       COREPACK_ENABLE_DOWNLOAD_PROMPT: '0',
-      DSH_TYPESCRIPT_COMPILER: process.env.DSH_TYPESCRIPT_COMPILER ?? 'typescript6',
+      DSH_TYPESCRIPT_COMPILER: resolveUpstreamHostCompiler(process.env),
     },
     shell: process.platform === 'win32',
     stdio: 'inherit',

@@ -29,6 +29,15 @@ on:
         options:
           - macos-26
           - macos-15
+      dmg_format:
+        description: "可选：覆盖 macOS DMG 压缩格式（auto 表示正式版 ULMO、预发布 UDZO）/ Optional macOS DMG format override"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - ULMO
+          - UDZO
 
 concurrency:
   group: ${{ contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') && 'release-prerelease' || format('release-stable-{0}', github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name) }}
@@ -52,6 +61,7 @@ jobs:
       prerelease: ${{ steps.version.outputs.prerelease }}
       target: ${{ steps.version.outputs.target }}
       matrix: ${{ steps.version.outputs.matrix }}
+      dmg_format: ${{ steps.version.outputs.dmg_format }}
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
@@ -81,6 +91,7 @@ jobs:
         env:
           BUILD_TARGET: ${{ github.event_name == 'workflow_dispatch' && inputs.target || 'all' }}
           MAC_ARM64_RUNNER: ${{ github.event_name == 'workflow_dispatch' && inputs.mac_arm64_runner || 'macos-26' }}
+          DMG_FORMAT_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.dmg_format || 'auto' }}
         run: |
           set -euo pipefail
 
@@ -118,11 +129,24 @@ jobs:
             }
             console.log(JSON.stringify(picked));
           ")"
+          case "$DMG_FORMAT_INPUT" in
+            auto)
+              DMG_FORMAT_RESOLVED=""
+              ;;
+            ULMO|UDZO)
+              DMG_FORMAT_RESOLVED="$DMG_FORMAT_INPUT"
+              ;;
+            *)
+              echo "无效的 macOS DMG 格式 / Invalid macOS DMG format: $DMG_FORMAT_INPUT" >&2
+              exit 1
+              ;;
+          esac
           echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
           echo "target=${BUILD_TARGET:-all}" >> "$GITHUB_OUTPUT"
           echo "matrix=$MATRIX_JSON" >> "$GITHUB_OUTPUT"
+          echo "dmg_format=$DMG_FORMAT_RESOLVED" >> "$GITHUB_OUTPUT"
 
       - name: 计算上游子模块缓存指纹 / Compute upstream cache key
         id: upstream-key
@@ -134,7 +158,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .build/upstream-host-cache
-          key: dsmatrix-upstream-host-${{ runner.os }}-${{ steps.upstream-key.outputs.sha }}-${{ hashFiles('upstream-patches/**', 'scripts/prepare-upstream-host.mjs') }}
+          key: dsmatrix-upstream-host-v4-${{ runner.os }}-${{ runner.arch }}-${{ env.DSH_TYPESCRIPT_COMPILER }}-${{ steps.upstream-key.outputs.sha }}-${{ hashFiles('upstream-patches/**', '!upstream-patches/04-packaging-pro-overlay.patch', '!upstream-patches/05-windows-installer-polish.patch', 'scripts/prepare-upstream-host.mjs') }}
 
       - name: 安装根工作区依赖 / Install root dependencies
         run: pnpm install --frozen-lockfile
@@ -309,6 +333,7 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
           DSH_PRO_RELEASE: "1"
           DSH_PRO_APP_VERSION: ${{ needs.validate.outputs.version }}
+          DSH_DMG_FORMAT: ${{ needs.validate.outputs.dmg_format }}
           DSH_DESKTOP_PACKAGE_CACHE_DIR: ${{ runner.temp }}/dsmatrix-cache
           ELECTRON_BUILDER_CACHE: ${{ runner.temp }}/dsmatrix-cache/electron-builder
           UV_CACHE_DIR: ${{ runner.temp }}/dsmatrix-cache/uv

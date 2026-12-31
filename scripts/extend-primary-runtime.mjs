@@ -131,6 +131,33 @@ function installExtraPythonPackages(runtimeRoot, manifest) {
   return readInstalledPythonDistributions(pythonBin)
 }
 
+export function resolveOfficePnpmStoreDir(env = process.env) {
+  const cacheDir = env.DSH_DESKTOP_PACKAGE_CACHE_DIR?.trim()
+  return cacheDir ? resolve(cacheDir, 'pnpm-store') : undefined
+}
+
+export function buildOfficeNodeInstallArgs({ pnpm, userConfig, env = process.env }) {
+  const args = [
+    '--expose-internals',
+    pnpm,
+    'install',
+    '--prod',
+    '--frozen-lockfile',
+    '--ignore-scripts',
+    '--config.node-linker=hoisted',
+    '--config.ignore-scripts=true',
+    `--config.userconfig=${userConfig}`,
+  ]
+  const storeDir = resolveOfficePnpmStoreDir(env)
+  if (storeDir !== undefined) {
+    args.push(
+      `--config.store-dir=${storeDir}`,
+      '--config.package-import-method=copy',
+    )
+  }
+  return args
+}
+
 function installOfficeNodePackages(runtimeRoot, manifest) {
   const { node, pnpm, nodeModules } = resolveNodeBins(runtimeRoot, manifest)
   if (!existsSync(node) || !existsSync(pnpm)) {
@@ -157,19 +184,13 @@ function installOfficeNodePackages(runtimeRoot, manifest) {
       npm_config_arch: manifest.arch,
       npm_config_platform: manifest.platform,
     }
+    const storeDir = resolveOfficePnpmStoreDir(env)
+    if (storeDir !== undefined) {
+      mkdirSync(storeDir, { recursive: true })
+    }
     execFileSync(
       node,
-      [
-        '--expose-internals',
-        pnpm,
-        'install',
-        '--prod',
-        '--frozen-lockfile',
-        '--ignore-scripts',
-        '--config.node-linker=hoisted',
-        '--config.ignore-scripts=true',
-        `--config.userconfig=${userConfig}`,
-      ],
+      buildOfficeNodeInstallArgs({ pnpm, userConfig, env }),
       { cwd: stageDir, stdio: 'inherit', env },
     )
     rmSync(nodeModules, { recursive: true, force: true })

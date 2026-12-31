@@ -123,5 +123,5 @@ pnpm run check:mac-signature
 
 ## 版本发布
 
-- **桌面客户端（`v*`）**：推送 `v*` 标签将触发 `.github/workflows/release.yml`，自动完成源码校验、四平台（`mac-arm64`、`mac-x64`、`win-x64`、`linux-x64`）`node scripts/package-desktop.mjs <target> --release` 打包、macOS 签名校验与冒烟测试、生成 `SHA256SUMS.txt` 与 `dsmatrix-latest.json` 在线更新清单并发布 GitHub Release。
+- **桌面客户端（`v*`）**：推送 `v*` 标签将触发 `.github/workflows/release.yml`，自动完成源码校验、四平台（`mac-arm64`、`mac-x64`、`win-x64`、`linux-x64`）`node scripts/package-desktop.mjs <target> --release` 打包、macOS 签名校验与冒烟测试、生成 `SHA256SUMS.txt` 与 `dsmatrix-latest.json` 在线更新清单并发布 GitHub Release。macOS 预发布版（`+` 构建元数据前含 `-` 的版本号，如 `-rc`）默认使用 `UDZO` 加速 DMG 打包，正式版默认使用 `ULMO`（除非经 `dmg_format` / `DSH_DMG_FORMAT` 显式覆盖）；正式版发布前的最终候选 RC 须通过 `workflow_dispatch` 选择 `dmg_format=ULMO`（或本地设置 `DSH_DMG_FORMAT=ULMO`）验证一次正式 LZMA DMG 打包。
 - **管理控制台与服务端（`console-v*`）**：保持 `apps/server/package.json` 与 `apps/console/package.json` 版本号一致，推送 `console-v*` 标签将触发 `.github/workflows/release-console.yml`，在真实 PostgreSQL 环境完成服务端与网关校验后，构建冒烟并发布 6 个容器镜像（`dsmatrix-server`、`dsmatrix-orchestrator`、`dsmatrix-runner`、`dsmatrix-web`、`dsmatrix-virtual-desktop`、`dsmatrix-browser-pool`）至 GHCR 与对应 GitHub Release；Kubernetes 部署清单位于 `deploy/k8s/`。

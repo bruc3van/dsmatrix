@@ -117,7 +117,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .build/upstream-host-cache
-          key: dsmatrix-upstream-host-${{ runner.os }}-${{ steps.upstream-key.outputs.sha }}-${{ hashFiles('upstream-patches/**', 'scripts/prepare-upstream-host.mjs') }}
+          key: dsmatrix-upstream-host-v4-${{ runner.os }}-${{ runner.arch }}-${{ env.DSH_TYPESCRIPT_COMPILER }}-${{ steps.upstream-key.outputs.sha }}-${{ hashFiles('upstream-patches/**', '!upstream-patches/04-packaging-pro-overlay.patch', '!upstream-patches/05-windows-installer-polish.patch', 'scripts/prepare-upstream-host.mjs') }}
 
       - name: 安装上游子模块依赖 / Install upstream submodule dependencies
         working-directory: upstream/deepseek-harness
@@ -209,7 +209,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .build/upstream-host-cache
-          key: dsmatrix-upstream-host-${{ runner.os }}-${{ steps.upstream-key.outputs.sha }}-${{ hashFiles('upstream-patches/**', 'scripts/prepare-upstream-host.mjs') }}
+          key: dsmatrix-upstream-host-v4-${{ runner.os }}-${{ runner.arch }}-${{ env.DSH_TYPESCRIPT_COMPILER }}-${{ steps.upstream-key.outputs.sha }}-${{ hashFiles('upstream-patches/**', '!upstream-patches/04-packaging-pro-overlay.patch', '!upstream-patches/05-windows-installer-polish.patch', 'scripts/prepare-upstream-host.mjs') }}
 
       - name: 安装上游子模块依赖 / Install upstream submodule dependencies
         working-directory: upstream/deepseek-harness
@@ -278,7 +278,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .build/upstream-host-cache
-          key: dsmatrix-upstream-host-${{ runner.os }}-${{ runner.os == 'Windows' && steps.upstream-key.outputs.sha || steps.upstream-key-unix.outputs.sha }}-${{ hashFiles('upstream-patches/**', 'scripts/prepare-upstream-host.mjs') }}
+          key: dsmatrix-upstream-host-v4-${{ runner.os }}-${{ runner.arch }}-${{ env.DSH_TYPESCRIPT_COMPILER }}-${{ runner.os == 'Windows' && steps.upstream-key.outputs.sha || steps.upstream-key-unix.outputs.sha }}-${{ hashFiles('upstream-patches/**', '!upstream-patches/04-packaging-pro-overlay.patch', '!upstream-patches/05-windows-installer-polish.patch', 'scripts/prepare-upstream-host.mjs') }}
 
       - name: 安装根工作区依赖 / Install root dependencies
         run: pnpm install --frozen-lockfile

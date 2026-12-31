@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parseArchitectureCliArgs, parseComposeServices } from './check-architecture-boundaries.mjs'
+import { runBuildOptimizationChecks } from './checks/ci-tooling/build-optimization.mjs'
 import { runFileSizeAndRoutingChecks } from './checks/ci-tooling/file-size-and-routing.mjs'
 import { runOfflineTemplateChecks } from './checks/ci-tooling/offline-templates.mjs'
 import { classifyChangedFiles, CROSS_BOUNDARY_SERVER_FILES, readChangedFiles, SERVER_CONSOLE_ONLY_FILES } from './detect-ci-scope.mjs'
@@ -1180,5 +1181,6 @@ networks:
 
 runOfflineTemplateChecks(ROOT_DIR)
 runFileSizeAndRoutingChecks()
+runBuildOptimizationChecks(ROOT_DIR)
 
 console.log('✓ check-ci-tooling passed')
