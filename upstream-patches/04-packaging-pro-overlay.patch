@@ -78,14 +78,15 @@ index 660248fc7c..691f10642d 100644
    const macOSSigning = packagesMacOS && !unsigned ? resolveMacOSSigningEnvironment(env) : undefined
    if (packagesMacOS && !unsigned && !skipNotarization) resolveMacOSNotarizationEnvironment(env)
 diff --git a/apps/desktop/scripts/package-target.ts b/apps/desktop/scripts/package-target.ts
-index ca8893abd8..6044de8436 100644
+index ca8893abd8..598aed5363 100644
 --- a/apps/desktop/scripts/package-target.ts
 +++ b/apps/desktop/scripts/package-target.ts
 @@ -1,7 +1,7 @@
  /** Build one release target with matching Electron and dsh architecture. */
  
- import { spawn } from 'node:child_process'
+-import { spawn } from 'node:child_process'
 -import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
++import { spawn, spawnSync } from 'node:child_process'
 +import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
  import { parseArgs } from 'node:util'
  import { join, resolve } from 'node:path'
@@ -116,7 +117,17 @@ index ca8893abd8..6044de8436 100644
      console.log(`DMG: ${join(output.directory, filename)}`)
    }
  }
-@@ -449,11 +457,19 @@ export async function packageTarget(
+@@ -438,7 +446,8 @@ export async function packageTarget(
+   const journal = target.platform === 'darwin' ? process.env.DSH_DESKTOP_PACKAGING_RUN_DIR : undefined
+   const proxyEvent = (status: string) => { if (journal) recordPackagingEvent(journal, { type: 'notarization-proxy', status }) }
+   const mac = target.platform === 'darwin' ? resolveMacOSPackageSettings(environment) : undefined
+-  const packConcurrency = target.platform === 'win32' ? resolveWindowsPackageSettings(environment).packConcurrency : mac?.packConcurrency
++  const packConcurrency = target.platform === 'win32'
++    ? resolveWindowsPackageSettings(environment).packConcurrency : (mac?.packConcurrency ?? 4)
+   const packArguments = packConcurrency === undefined ? [] : ['--concurrency', String(packConcurrency)]
+   const buildPaths = desktopTargetBuildPaths(target.name, environment)
+   if (!invocation.prepareOnly && !invocation.unsigned && !invocation.skipNotarization) {
+@@ -449,11 +458,19 @@ export async function packageTarget(
    const artifactsRoot = desktopArtifactOutput(buildPaths, invocation).directory
    const buildEnv = withoutWindowsSigningEnvironment(withoutDesktopUploadCredentials(
      desktopElectronBuilderEnvironment(environment, invocation.unsigned)))
@@ -136,31 +147,37 @@ index ca8893abd8..6044de8436 100644
    }
    const downloadEnv = macOSDownloadEnvironment(targetEnv, mac?.downloadProxy)
    const electronBuilderEnv = desktopElectronBuilderEnvironment(downloadEnv, invocation.unsigned)
-@@ -560,6 +576,23 @@ export async function packageTarget(
+@@ -493,8 +510,11 @@ export async function packageTarget(
+     })
+   }
+   // Desktop consumes target-specific helpers, not the build host's source helper.
+-  await execute(invocation.unsigned ? ['run', 'build', '--profile', 'local'] : ['run', 'build:official'],
+-    { ...buildEnv, DSH_SKIP_CUA_HELPER_BUILD: '1' }, REPOSITORY_ROOT)
++  const profile = invocation.unsigned ? 'local' : 'official'
++  const buildArgs = environment.DSH_PACKAGE_SKIP_TYPECHECK === '1'
++    ? ['exec', 'tsx', 'scripts/build.ts', '--scope', 'artifacts', '--profile', profile, '--stage-dsh-docs']
++    : (invocation.unsigned ? ['run', 'build', '--profile', 'local'] : ['run', 'build:official'])
++  await execute(buildArgs, { ...buildEnv, DSH_SKIP_CUA_HELPER_BUILD: '1' }, REPOSITORY_ROOT)
+   if (target.platform === 'darwin' || target.platform === 'win32') await execute(['run', 'build:native', '--arch', target.arch], buildEnv)
+   let preparationFailure: { error: unknown } | undefined
+   const executePreparation = async (args: readonly string[], env: NodeJS.ProcessEnv, cwd?: string): Promise<void> => {
+@@ -560,6 +580,15 @@ export async function packageTarget(
      await pack()
      await prepareRuntime()
    }
 +  if (existsSync(proExtendScript)) {
-+    const extendArgs = [proExtendScript, '--root', join(buildPaths.runtime, 'primary-runtime')]
++    const args = [proExtendScript, '--root', join(buildPaths.runtime, 'primary-runtime')]
 +    await packagingStep(run?.directory, 'pro:extend-primary-runtime', async () => {
-+      if (run !== undefined) {
-+        await run.run('pro:extend-primary-runtime', process.execPath, extendArgs, { cwd: APP_ROOT, env: downloadEnv })
-+        return
-+      }
-+      await new Promise<void>((resolveStep, rejectStep) => {
-+        const child = spawn(process.execPath, extendArgs, { cwd: APP_ROOT, env: downloadEnv, stdio: 'inherit' })
-+        child.once('error', rejectStep)
-+        child.once('close', (code) => {
-+          if (code === 0) resolveStep()
-+          else rejectStep(new Error(`pro:extend-primary-runtime exited with status ${String(code)}`))
-+        })
-+      })
++      if (run !== undefined) return run.run('pro:extend-primary-runtime', process.execPath, args, { cwd: APP_ROOT, env: downloadEnv })
++      const res = spawnSync(process.execPath, args, { cwd: APP_ROOT, env: downloadEnv, stdio: 'inherit' })
++      if (res.error) throw res.error
++      if (res.status !== 0) throw new Error(`pro:extend-primary-runtime exited with status ${String(res.status ?? res.signal)}`)
 +    })
 +  }
    if (signPrimaryRuntime) await execute(['run', 'sign:primary-runtime'], electronBuilderEnv)
    await execute(['run', 'prepare:packages'], targetEnv)
    await execute(['run', 'prepare:dsh', ...(signPrimaryRuntime ? ['--defer-runtime-smoke'] : [])], downloadEnv)
-@@ -585,13 +618,15 @@ export async function packageTarget(
+@@ -585,13 +614,15 @@ export async function packageTarget(
    } else if (target.platform === 'darwin' && !invocation.unsigned && !invocation.skipNotarization) {
      await execute([...desktopElectronBuilderArguments(target, true), '--config.mac.notarize=false'], electronBuilderEnv)
      await execute(['exec', 'tsx', 'scripts/smoke-packaged-runtime.ts'], targetEnv)

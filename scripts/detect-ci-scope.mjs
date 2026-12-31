@@ -31,9 +31,6 @@ export const SERVER_CONSOLE_ONLY_FILES = new Set([
 ])
 
 const DESKTOP_PACKAGE_FILES = new Set([
-  'upstream/deepseek-harness',
-  '.gitmodules',
-  '.github/workflows/ci.yml',
   'NOTICE',
   'package.json',
   'pnpm-lock.yaml',
@@ -50,16 +47,37 @@ const DESKTOP_PACKAGE_FILES = new Set([
   'scripts/build-enterprise-host-plugin.mjs',
   'scripts/prepare-upstream-host.mjs',
   'scripts/lib/verify-sandboxed-preload.mjs',
+])
+
+const DESKTOP_PACKAGE_SHARED_PLATFORM_FILES = new Set([
+  'upstream/deepseek-harness',
+  '.gitmodules',
+  '.github/workflows/ci.yml',
+  'upstream-patches/04-packaging-pro-overlay.patch',
   'scripts/package-desktop.mjs',
   'scripts/pro-builder-overlay.mjs',
   'scripts/extend-primary-runtime.mjs',
   'scripts/stage-bundled-market.mjs',
-  'scripts/stage-macos-cua-helper.mjs',
+  'scripts/smoke-upstream-desktop.mjs',
+  'resources/iconTrayWhite.png',
+  'resources/iconTrayWhite@2x.png',
+])
+
+const DESKTOP_PACKAGE_MACOS_FILES = new Set([
   'scripts/sign-mac.mjs',
   'scripts/check-mac-signature.mjs',
-  'scripts/smoke-upstream-desktop.mjs',
+  'scripts/create-mac-signing-cert.mjs',
   'scripts/mac-signing-cert.sha1',
+  'scripts/stage-macos-cua-helper.mjs',
+  'resources/icon-mac.png',
+  'resources/iconMenuTemplate.png',
+  'resources/iconMenuTemplate@2x.png',
+])
+
+const DESKTOP_PACKAGE_WINDOWS_FILES = new Set([
   'scripts/prepare-pro-windows-installer.ps1',
+  'upstream-patches/05-windows-installer-polish.patch',
+  'resources/icon-win.png',
 ])
 
 export const CROSS_BOUNDARY_SERVER_FILES = new Set([
@@ -159,12 +177,31 @@ function isUpstreamLintTrigger(p) {
   )
 }
 
+function isDesktopPackageMacosTrigger(p) {
+  return (
+    p.startsWith('runtime-packs/') ||
+    DESKTOP_PACKAGE_SHARED_PLATFORM_FILES.has(p) ||
+    DESKTOP_PACKAGE_MACOS_FILES.has(p)
+  )
+}
+
+function isDesktopPackageWindowsTrigger(p) {
+  return (
+    p.startsWith('runtime-packs/') ||
+    /^resources\/iconTray(?:Dark)?-\d+\.png$/u.test(p) ||
+    DESKTOP_PACKAGE_SHARED_PLATFORM_FILES.has(p) ||
+    DESKTOP_PACKAGE_WINDOWS_FILES.has(p)
+  )
+}
+
 function isDesktopPackageTrigger(p) {
   return (
     p.startsWith('upstream-patches/') ||
     p.startsWith('runtime-packs/') ||
     p.startsWith('resources/') ||
-    DESKTOP_PACKAGE_FILES.has(p)
+    DESKTOP_PACKAGE_FILES.has(p) ||
+    isDesktopPackageMacosTrigger(p) ||
+    isDesktopPackageWindowsTrigger(p)
   )
 }
 
@@ -193,6 +230,8 @@ export function classifyChangedFiles(files, { forceFull = false } = {}) {
       run_client_contracts: true,
       run_upstream_lint: true,
       run_desktop_package: true,
+      run_desktop_package_macos: true,
+      run_desktop_package_windows: true,
       changed_count: normalized.length,
     }
   }
@@ -209,6 +248,8 @@ export function classifyChangedFiles(files, { forceFull = false } = {}) {
     run_client_contracts: !docsOnly && !serverOnly,
     run_upstream_lint: !docsOnly && nonDocFiles.some(isUpstreamLintTrigger),
     run_desktop_package: !docsOnly && nonDocFiles.some(isDesktopPackageTrigger),
+    run_desktop_package_macos: !docsOnly && nonDocFiles.some(isDesktopPackageMacosTrigger),
+    run_desktop_package_windows: !docsOnly && nonDocFiles.some(isDesktopPackageWindowsTrigger),
     changed_count: normalized.length,
   }
 }
@@ -305,6 +346,8 @@ if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
       `run_client_contracts=${scope.run_client_contracts}`,
       `run_upstream_lint=${scope.run_upstream_lint}`,
       `run_desktop_package=${scope.run_desktop_package}`,
+      `run_desktop_package_macos=${scope.run_desktop_package_macos}`,
+      `run_desktop_package_windows=${scope.run_desktop_package_windows}`,
     ]
     appendFileSync(process.env.GITHUB_OUTPUT, `${lines.join('\n')}\n`, 'utf8')
   }

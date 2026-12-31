@@ -358,160 +358,41 @@ const ROOT_DIR = resolve(import.meta.dirname, '..')
   assert.match(treeResult.stdout, /parent-started/u)
 }
 
-// 3. Verify detect-ci-scope classification rules (including run_server_docker).
-assert.deepEqual(
-  classifyChangedFiles(['docs/roadmap.md', 'AGENTS.md', 'README.md']),
-  {
-    docs_only: true,
-    run_server: false,
-    run_server_docker: false,
-    run_execution_docker: false,
-    run_client_contracts: false,
-    run_upstream_lint: false,
-    run_desktop_package: false,
-    changed_count: 3,
-  },
-)
+// 3. Verify detect-ci-scope classification rules (including run_server_docker and desktop platform tiering).
+{
+  const expectScope = (files, expected, opts) =>
+    assert.deepEqual(classifyChangedFiles(files, opts), {
+      docs_only: false,
+      run_server: false,
+      run_server_docker: false,
+      run_execution_docker: false,
+      run_client_contracts: false,
+      run_upstream_lint: false,
+      run_desktop_package: false,
+      run_desktop_package_macos: false,
+      run_desktop_package_windows: false,
+      changed_count: files.length,
+      ...expected,
+    })
 
-assert.deepEqual(
-  classifyChangedFiles(['NOTICE']),
-  {
-    docs_only: false,
+  expectScope(['docs/roadmap.md', 'AGENTS.md', 'README.md'], { docs_only: true })
+  expectScope(['NOTICE'], { run_server: true, run_client_contracts: true, run_desktop_package: true })
+  expectScope(['apps/server/src/main.ts', 'apps/console/style.css'], { run_server: true, run_server_docker: true })
+  expectScope(['scripts/build-console.mjs'], { run_server: true, run_server_docker: true })
+  expectScope(['tsconfig.console.json'], { run_server: true })
+  expectScope(['apps/console/src/app.ts'], { run_server: true, run_server_docker: true })
+  expectScope(['packages/runtime-reconciler/src/reconcile.ts'], { run_server: true, run_execution_docker: true, run_client_contracts: true })
+  expectScope(['scripts/check-gateway-dlp.mjs', 'scripts/check-console-security.mjs', 'scripts/check-console-routes.mjs'], { run_server: true })
+  expectScope(['src/pro/extension.ts', 'packages/knowledge-plugin/src/host/index.ts'], { run_server: true, run_client_contracts: true })
+  expectScope(['src/pro/preload-addon.ts'], { run_server: true, run_client_contracts: true, run_desktop_package: true })
+  expectScope(['upstream-patches/03-main-and-preload-pro-hooks.patch'], {
     run_server: true,
-    run_server_docker: false,
-    run_execution_docker: false,
-    run_client_contracts: true,
-    run_upstream_lint: false,
-    run_desktop_package: true,
-    changed_count: 1,
-  },
-)
-
-assert.deepEqual(
-  classifyChangedFiles(['apps/server/src/main.ts', 'apps/console/style.css']),
-  {
-    docs_only: false,
-    run_server: true,
-    run_server_docker: true,
-    run_execution_docker: false,
-    run_client_contracts: false,
-    run_upstream_lint: false,
-    run_desktop_package: false,
-    changed_count: 2,
-  },
-)
-
-assert.deepEqual(
-  classifyChangedFiles(['scripts/build-console.mjs']),
-  {
-    docs_only: false,
-    run_server: true,
-    run_server_docker: true,
-    run_execution_docker: false,
-    run_client_contracts: false,
-    run_upstream_lint: false,
-    run_desktop_package: false,
-    changed_count: 1,
-  },
-)
-
-assert.deepEqual(
-  classifyChangedFiles(['tsconfig.console.json']),
-  {
-    docs_only: false,
-    run_server: true,
-    run_server_docker: false,
-    run_execution_docker: false,
-    run_client_contracts: false,
-    run_upstream_lint: false,
-    run_desktop_package: false,
-    changed_count: 1,
-  },
-)
-
-assert.deepEqual(
-  classifyChangedFiles(['apps/console/src/app.ts']),
-  {
-    docs_only: false,
-    run_server: true,
-    run_server_docker: true,
-    run_execution_docker: false,
-    run_client_contracts: false,
-    run_upstream_lint: false,
-    run_desktop_package: false,
-    changed_count: 1,
-  },
-)
-
-assert.deepEqual(
-  classifyChangedFiles(['packages/runtime-reconciler/src/reconcile.ts']),
-  {
-    docs_only: false,
-    run_server: true,
-    run_server_docker: false,
-    run_execution_docker: true,
-    run_client_contracts: true,
-    run_upstream_lint: false,
-    run_desktop_package: false,
-    changed_count: 1,
-  },
-)
-
-assert.deepEqual(
-  classifyChangedFiles(['scripts/check-gateway-dlp.mjs', 'scripts/check-console-security.mjs', 'scripts/check-console-routes.mjs']),
-  {
-    docs_only: false,
-    run_server: true,
-    run_server_docker: false,
-    run_execution_docker: false,
-    run_client_contracts: false,
-    run_upstream_lint: false,
-    run_desktop_package: false,
-    changed_count: 3,
-  },
-)
-
-assert.deepEqual(
-  classifyChangedFiles(['src/pro/extension.ts', 'packages/knowledge-plugin/src/host/index.ts']),
-  {
-    docs_only: false,
-    run_server: true,
-    run_server_docker: false,
-    run_execution_docker: false,
-    run_client_contracts: true,
-    run_upstream_lint: false,
-    run_desktop_package: false,
-    changed_count: 2,
-  },
-)
-
-assert.deepEqual(
-  classifyChangedFiles(['src/pro/preload-addon.ts']),
-  {
-    docs_only: false,
-    run_server: true,
-    run_server_docker: false,
-    run_execution_docker: false,
-    run_client_contracts: true,
-    run_upstream_lint: false,
-    run_desktop_package: true,
-    changed_count: 1,
-  },
-)
-
-assert.deepEqual(
-  classifyChangedFiles(['upstream-patches/03-main-and-preload-pro-hooks.patch']),
-  {
-    docs_only: false,
-    run_server: true,
-    run_server_docker: false,
     run_execution_docker: true,
     run_client_contracts: true,
     run_upstream_lint: true,
     run_desktop_package: true,
-    changed_count: 1,
-  },
-)
+  })
+}
 
 assert.equal(classifyChangedFiles(['deploy/Dockerfile.runner']).run_execution_docker, true, 'deploy/Dockerfile.runner must trigger run_execution_docker')
 assert.equal(classifyChangedFiles(['packages/orchestrator/src/kubernetes-driver.ts']).run_execution_docker, true, 'packages/orchestrator must trigger run_execution_docker')
@@ -546,6 +427,8 @@ for (const fallbackScope of [
   assert.equal(fallbackScope.run_client_contracts, true)
   assert.equal(fallbackScope.run_upstream_lint, true)
   assert.equal(fallbackScope.run_desktop_package, true)
+  assert.equal(fallbackScope.run_desktop_package_macos, true)
+  assert.equal(fallbackScope.run_desktop_package_windows, true)
 }
 
 // Multi-commit shallow push where explicit `--base` SHA is missing locally or is ZERO_SHA must fail-safe to forceFull, never narrow to HEAD.

@@ -21,7 +21,8 @@ permissions:
   contents: read
 
 env:
-  DSH_TYPESCRIPT_COMPILER: typescript6
+  # Artifact builds and prepare-upstream-host use native typescript7 (7.1.2); upstream host aggregate typecheck overrides to typescript6.
+  DSH_TYPESCRIPT_COMPILER: typescript7
 
 jobs:
   scope:
@@ -36,6 +37,8 @@ jobs:
       run_client_contracts: ${{ steps.detect.outputs.run_client_contracts }}
       run_upstream_lint: ${{ steps.detect.outputs.run_upstream_lint }}
       run_desktop_package: ${{ steps.detect.outputs.run_desktop_package }}
+      run_desktop_package_macos: ${{ steps.detect.outputs.run_desktop_package_macos }}
+      run_desktop_package_windows: ${{ steps.detect.outputs.run_desktop_package_windows }}
     steps:
       - name: 检出 / Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -297,6 +300,13 @@ jobs:
         if: runner.os == 'Linux' && needs.scope.outputs.run_upstream_lint == 'true'
         run: node scripts/lint-upstream-patched.mjs
 
+      - name: 上游宿主聚合类型检查 / Upstream host aggregate typecheck
+        if: runner.os == 'Linux' && needs.scope.outputs.run_upstream_lint == 'true'
+        working-directory: upstream/deepseek-harness
+        env:
+          DSH_TYPESCRIPT_COMPILER: typescript6
+        run: corepack pnpm exec tsc-compat -p tsconfig.host.json
+
       - name: 准备 Linux 图形测试环境 / Prepare Linux display
         if: runner.os == 'Linux'
         shell: bash
@@ -331,7 +341,7 @@ jobs:
   package-linux:
     name: Linux x64 打包冒烟 / Linux package smoke
     needs: scope
-    if: needs.scope.outputs.run_desktop_package == 'true'
+    if: needs.scope.outputs.run_desktop_package == 'true' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:package-all'))
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -377,6 +387,7 @@ jobs:
       - name: 打包未签名 Linux 目录产物 / Package unsigned Linux unpacked directory
         env:
           DSH_DESKTOP_UNSIGNED: "1"
+          DSH_PACKAGE_SKIP_TYPECHECK: "1"
           DSH_DESKTOP_PACKAGE_CACHE_DIR: ${{ runner.temp }}/dsmatrix-cache
           ELECTRON_BUILDER_CACHE: ${{ runner.temp }}/dsmatrix-cache/electron-builder
           UV_CACHE_DIR: ${{ runner.temp }}/dsmatrix-cache/uv
@@ -385,7 +396,9 @@ jobs:
   package-macos:
     name: macOS ${{ matrix.arch }} 打包冒烟 / macOS package smoke
     needs: scope
-    if: needs.scope.outputs.run_desktop_package == 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:package-all'))
+    if: >-
+      (needs.scope.outputs.run_desktop_package_macos == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) ||
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:package-all'))
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -444,7 +457,6 @@ jobs:
         shell: bash
         run: sudo mdutil -a -i off || true
       - name: 生成一次性测试自签名证书 / Generate ephemeral test signing cert
-        if: github.ref == 'refs/heads/main'
         shell: bash
         run: |
           set -euo pipefail
@@ -489,6 +501,7 @@ jobs:
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
           DSH_DESKTOP_UNSIGNED: "1"
+          DSH_PACKAGE_SKIP_TYPECHECK: "1"
           DSH_DESKTOP_PACKAGE_CACHE_DIR: ${{ runner.temp }}/dsmatrix-cache
           ELECTRON_BUILDER_CACHE: ${{ runner.temp }}/dsmatrix-cache/electron-builder
           UV_CACHE_DIR: ${{ runner.temp }}/dsmatrix-cache/uv
@@ -502,7 +515,9 @@ jobs:
   package-windows:
     name: Windows x64 打包冒烟 / Windows package smoke
     needs: scope
-    if: needs.scope.outputs.run_desktop_package == 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:package-all'))
+    if: >-
+      (needs.scope.outputs.run_desktop_package_windows == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) ||
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:package-all'))
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -556,6 +571,7 @@ jobs:
       - name: 打包未签名 Windows 目录产物 / Package unsigned Windows unpacked directory
         env:
           DSH_DESKTOP_UNSIGNED: "1"
+          DSH_PACKAGE_SKIP_TYPECHECK: "1"
           DSH_DESKTOP_PACKAGE_CACHE_DIR: ${{ runner.temp }}/dsmatrix-cache
           ELECTRON_BUILDER_CACHE: ${{ runner.temp }}/dsmatrix-cache/electron-builder
           UV_CACHE_DIR: ${{ runner.temp }}/dsmatrix-cache/uv

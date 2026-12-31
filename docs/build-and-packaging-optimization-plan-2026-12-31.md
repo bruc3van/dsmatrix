@@ -1,7 +1,7 @@
 # DSMatrix 桌面打包与执行面容器构建性能优化实施方案
 
 - 日期：2026-12-31
-- 状态：已按代码核验修订，按 4 批次推进（批次 1–3 已完成，待推进批次 4）
+- 状态：已按代码核验修订，4 批次主方案（B1–B3、A1–A4、C1–C2 与 CI 桌面打包分层）已全部实现并完成盲审修复与本地验证，待推送后复核远端 CI 实测
 - 基线版本：`v2.3.0-rc.13` / `console-v2.3.0-rc.13`（提交 `54505f3`，上游子模块 `dsh-v0.4.0-rc.2` / `29eacede0b`；本方案保持 `PROTOCOL_VERSION = 20` 与 `Migration 46` 不变，无运行期产品功能、接口契约与数据结构变更）
 - 关联文档：[桌面扩展架构](desktop-client-architecture.zh.md)、[开发与构建指南](development.zh.md)、[Agent 运行时扩展包](agent-runtime-pack.md)、[核心编码规范](core-guidelines.md)、[防御性编程模式](defensive-patterns.md)、[ADR-0010](adr/0010-agent-runtime-pack.md)
 
@@ -72,7 +72,7 @@
 | **B1** | `extend-primary-runtime.mjs` 复用桌面缓存 `pnpm-store` | 采纳（盲审新增） | 第一阶段（批次 1） | 消除桌面打包期间公网重复拉取 Office Node 依赖，省 15–40s | 零上游补丁；读取 `DSH_DESKTOP_PACKAGE_CACHE_DIR` 透传 `--config.store-dir` 与 `--config.package-import-method=copy` |
 | **B2** | 预发布版（`-rc`）macOS DMG 采用 `UDZO` + 覆盖开关 | 采纳（附约束） | 第一阶段（批次 1） | `macOS Intel` 减 1.5–2.5m、`macOS arm64` 减 0.5–1m | 改 `scripts/pro-builder-overlay.mjs` 并于 `release.yml` 暴露 `workflow_dispatch` `dmg_format` 输入透传 `DSH_DMG_FORMAT`；在正式版发布前的候选 RC 验证一次 `ULMO` |
 | **B3** | 精准收窄 `upstream-host-cache` 补丁指纹 | 采纳（缩窄范围） | 第一阶段（批次 1） | 仅修改 `04`/`05` 时免 2–4m 上游 Host 冷编 | 仅排除 `04` 与 `05`（保留 `01`/`02`/`03`/`06`/`07`）；抽取 `resolveUpstreamHostCompiler()` 同源解析；升级 `schema: 4`（含编译器名）与全部 5 处排除式 workflow key，并在 `scripts/checks/ci-tooling/build-optimization.mjs` 校验一致性 |
-| **C1** | 桌面打包启用 `--scope artifacts` + `validate` 补跑上游 `host-check` + Linux `packConcurrency=4` | 采纳（已修正） | 第二阶段（批次 4a） | `macOS Intel` 减 4–6m、`macOS arm64` 减 3–4.5m、Win/Linux 减 2–3.5m（同时解锁 C2） | 精简 `04` 补丁中 `package-target.ts:579-595` 并补导 `spawnSync` 净回收约 5–7 行，接入 `--scope artifacts`（+4 行）与 Linux `packConcurrency ?? 4`（+1 行）总计 `63–65/65`；必传 `--profile local --stage-dsh-docs`；`validate` 用 `typescript6` 补跑 `tsc-compat -p tsconfig.host.json` |
+| **C1** | 桌面打包启用 `--scope artifacts` + `validate` 补跑上游 `host-check` + Linux `packConcurrency=4` + CI 桌面打包分层 | 采纳（已修正） | 第二阶段（批次 4a） | `macOS Intel` 减 4–6m、`macOS arm64` 减 3–4.5m、Win/Linux 减 2–3.5m，同时消除日常 `push main` 的 macOS/Windows 排队与消耗（解锁 C2） | 精简 `04` 补丁中 `package-target.ts:579-595` 为 `spawnSync` 回收 7 行后接入 `--scope artifacts` 与 Linux `packConcurrency ?? 4`，实测精确 `65/65` 行；必传 `--profile local\|official --stage-dsh-docs`；`validate`/`contracts` 用 `typescript6` 补跑 `tsc-compat -p tsconfig.host.json`；`ci.yml` 日常 `push main` 仅跑 `package-linux`，`package-macos`/`package-windows` 改为按平台专属文件、子模块升级、`workflow_dispatch` 或 PR `ci:package-all` 标签按需触发 |
 | **C2** | 桌面打包与 `prepare-upstream-host` 切换 `typescript7`（`7.1.2`） | 采纳（强依赖 C1） | 第二阶段（批次 4b） | 桌面冷编再减 6–10m（`macOS Intel` 收益最大） | 强前置 C1；`validate` 的 `host-check` 固定保留 `typescript6` 防 OOM；四平台先在 CI 实测内存峰值与产物一致性 |
 | **D1** | 消除 `cua-animations` 在 macOS/Windows 打包的双重编译 | 可选（待上游/确认） | 第三阶段 | `macOS Intel` 再减约 2.5–3m、Win/macOS arm64 减约 0.7–1m | `scripts/build.ts` 不在当前 `patch-manifest.json` 范围；优先跟进上游增加 `DSH_SKIP_CUA_ANIMATOR_BUILD=1`，必要时经确认后再做最小补丁 |
 | **R1** | 原 3A：Ubuntu 跨平台预构建缓存上游 JS/TS 产物 | 否决 | — | 落地 C1+C2 后墙钟净收益仅 0–1m | 存在 `Desktop bundle` 静默打包过期内联 `pro-preload.cjs`、`.dsh-build/client-build-environment.json` 跨 OS 换行校验失败、漏编 `build:native-system` 与跨作业串行等待问题 |
@@ -201,7 +201,7 @@
   - `scripts/checks/ci-tooling/build-optimization.mjs`、`scripts/check-ci-tooling.mjs`
 - **实施细节**：
   1. 定义唯一的非 Host 编译补丁排除清单：`IGNORED_HOST_CACHE_PATCHES = new Set(['04-packaging-pro-overlay.patch', '05-windows-installer-polish.patch'])`。**保留 `01`、`02`、`03`（产出 `apps/desktop/lib/types/preload-app.js` 被 `check:pro` 消费）、`06`、`07`（进入 `tsconfig.host.json` 编译）、`desktop-ipc-contract.json` 与 `patch-manifest.json`**。
-  2. 抽取共享函数 `resolveUpstreamHostCompiler(env = process.env)`（缺省回退 `'typescript6'`，后续 C2 统一演进），供 `computeUpstreamHostStamp()` 与 `runCorepackPnpm()` 共用，避免本地缺省构建写入 `'default'` 与显式 `'typescript6'` 不一致；`stampsEqual()` 同步比对 `compiler` 字段。
+  2. 抽取共享函数 `resolveUpstreamHostCompiler(env = process.env)`（批次 1 缺省 `'typescript6'`，批次 4b 演进为缺省 `'typescript7'` 并对 `typescript6` / `typescript7` / `tsrs` 白名单 fail-closed 校验），供 `computeUpstreamHostStamp()` 与 `runCorepackPnpm()` 共用，避免本地缺省构建与显式编译器名不一致；`stampsEqual()` 同步比对 `compiler` 字段。
   3. 在 `scripts/prepare-upstream-host.mjs` 的 `computeUpstreamHostStamp({ submoduleCommit, patchesDir, env } = {})` 中：
      - 升级 `UPSTREAM_HOST_CACHE_SCHEMA = 4`；
      - 新增 `compiler: resolveUpstreamHostCompiler(env)`（隔离 TS6 与 TS7 的 `.tsbuildinfo` 与产物）；
@@ -222,7 +222,7 @@
 #### 前置动作：回收 `04-packaging-pro-overlay.patch` 补丁行数预算
 
 - **现状**：`04-packaging-pro-overlay.patch` 当前为 `65/65` 行，其中 `apps/desktop/scripts/package-target.ts:579-595` 中对 `pro:extend-primary-runtime` 的调用包含 17 行手写 `new Promise` + `spawn` 回退逻辑（而在 `package-target.ts` 正常入口 `main()` 中 `run` 始终存在）。
-- **回收方案**：`package-target.ts:579-595` 中手写 `new Promise` + `spawn` 回退仅占 9 行（连同前一行 `return` 共 10 行），且第 3 行尚未导入 `spawnSync`（补导入 +1 行），收敛为 `spawnSync` 实际净回收约 **5–7 行** 新增行预算（`65 -> 58–60`）；接入下方 `C1`（`--scope artifacts` +4 行、Linux `packConcurrency ?? 4` +1 行；已核对 `apps/desktop/scripts/pack-local-packages.ts` 原生支持 `--concurrency`）后，总计 **`63–65/65`** 行，贴近原预算上限，实施时需紧凑编写。
+- **回收方案**：将 `package-target.ts:579-595` 中手写 `new Promise` + `spawn` 回退收敛为 `spawnSync`（补导 `spawnSync` +1 行、块体由 17 行缩为 9 行，净回收 7 行预算：`65 -> 58`）；接入下方 `C1`（`--scope artifacts` +5 行、Linux `packConcurrency ?? 4` +2 行；已核对 `apps/desktop/scripts/pack-local-packages.ts` 原生支持 `--concurrency`）后，实测精确为 **`65/65`** 行，满足原预算上限且未修改 `patch-manifest.json`。
 
 #### 工作流 C1：桌面打包启用 `--scope artifacts` + `validate` 补跑上游 `host-check`
 
@@ -232,7 +232,7 @@
   - `.github/workflows/release.yml`、`.github/workflows/ci.yml`
 - **实施细节**：
   1. **打包跳过重复 `aggregate check` 且保留 `--profile local` 与 `--stage-dsh-docs`**：
-     - 在 `package-target.ts` 第 512 行，当 `process.env.DSH_PACKAGE_SKIP_TYPECHECK === '1'` 时，改为调用：
+     - 在 `package-target.ts` 第 513–516 行，当 `environment.DSH_PACKAGE_SKIP_TYPECHECK === '1'` 时（不直接读取宿主机 `process.env`，保持调用方环境隔离），改为调用：
        ```ts
        ['exec', 'tsx', 'scripts/build.ts', '--scope', 'artifacts', '--profile', invocation.unsigned ? 'local' : 'official', '--stage-dsh-docs']
        ```
@@ -248,8 +248,9 @@
          run: corepack pnpm exec tsc-compat -p tsconfig.host.json
        ```
      - 该步骤固定使用 `typescript6`（携带 `--max-old-space-size=8192`），覆盖 `03`/`04`/`07` 修改的 `apps/desktop/scripts/**/*.ts` 与 `apps/desktop/tests/**/*.ts`，彻底消除跳过打包期 `aggregate check` 带来的任何类型校验缺失。
-  3. **在 CI/Release 打包步骤启用开关**：
-     - 在 `release.yml` 的 `build` 作业与 `ci.yml` 的 `package-linux` / `package-macos` / `package-windows` 作业设置 `DSH_PACKAGE_SKIP_TYPECHECK: "1"`（本地直接运行 `pnpm run package:desktop` 默认保持 `0` 即完整构建，可通过环境变量按需开启）。
+  3. **在 CI/Release 打包步骤启用开关并落地 CI 桌面打包分层**：
+     - 在 `release.yml` 的 `build` 作业与 `ci.yml` 的 `package-linux` / `package-macos` / `package-windows` 作业设置 `DSH_PACKAGE_SKIP_TYPECHECK: "1"`（本地直接运行 `pnpm run package:desktop` 默认保持 `0` 即完整构建，可通过环境变量按需开启；`scripts/package-desktop.mjs` 在前置阶段对 `DSH_PACKAGE_SKIP_TYPECHECK` 与 `DSH_TYPESCRIPT_COMPILER` 执行 fail-closed 校验）。
+     - 在 `scripts/detect-ci-scope.mjs` 新增 `run_desktop_package_macos` 与 `run_desktop_package_windows` 输出，并在 `.github/workflows/ci.yml` 调整触发条件：日常 `push main` 仅运行 `package-linux`（覆盖插件打包模块解析、沙箱 preload 校验、资源解包与主进程启动冒烟）；`package-macos` 与 `package-windows` 仅在命中各自平台专属文件（如 `scripts/sign-mac.mjs`、`scripts/check-mac-signature.mjs`、`scripts/create-mac-signing-cert.mjs`、`scripts/mac-signing-cert.sha1`、`scripts/stage-macos-cua-helper.mjs`、`resources/icon-mac.png`、`resources/iconMenuTemplate*.png`；或 `scripts/prepare-pro-windows-installer.ps1`、`05-windows-installer-polish.patch`、`resources/icon-win.png`、`resources/iconTray*.png`）、共享跨平台打包/运行时文件（`04-packaging-pro-overlay.patch`、`scripts/package-desktop.mjs`、`scripts/pro-builder-overlay.mjs`、`scripts/extend-primary-runtime.mjs`、`scripts/stage-bundled-market.mjs`、`scripts/smoke-upstream-desktop.mjs`、`runtime-packs/**`、`resources/iconTrayWhite*.png`、`.github/workflows/ci.yml`、`upstream/deepseek-harness`、`.gitmodules`）、手动 `workflow_dispatch`（默认 `full_package=true`）或 PR `ci:package-all` 标签时触发（外部 fork PR 的自动触发路径须由维护者打 `ci:package-all` 放行），且 `package-macos` 每次运行均生成本地一次性临时自签名证书并执行 `check-mac-signature.mjs`；`v*` 发版标签仍由 `release.yml` 构建全量四平台。
 
 #### 工作流 C2：非 `host-check` 链路切换 `DSH_TYPESCRIPT_COMPILER=typescript7`（`7.1.2`）
 
@@ -258,12 +259,12 @@
   - `scripts/prepare-upstream-host.mjs`
   - `.github/workflows/release.yml`、`.github/workflows/ci.yml`、`.github/workflows/release-console.yml`
 - **实施细节**：
-  1. **强前置条件**：仅在 C1 合入并验证生效后执行 C2，确保所有切换至 `typescript7` 的作业均不执行 `host aggregate check`。
+  1. **强前置条件**：随 C1 同批落地，确保所有默认切换至 `typescript7` 的打包与预处理链路均不执行 `host aggregate check`；本地直接运行 `pnpm run package:desktop` 且未开启 `DSH_PACKAGE_SKIP_TYPECHECK=1` 时，`resolvePackageDesktopCompiler()` 仍默认回退 `typescript6`（显式传入 `DSH_TYPESCRIPT_COMPILER=typescript7|tsrs` 时按显式值执行）。
   2. **分作用域编译器策略**：
-     - 四平台桌面打包（`release.yml:build`、`ci.yml:package-*`、`scripts/package-desktop.mjs` 默认值）：切换为 `DSH_TYPESCRIPT_COMPILER=typescript7`。
-     - `prepare-upstream-host.mjs`（仅执行 `host-libraries` 与 `build:lib:client`）：先在 `ubuntu-24.04`、`windows-latest`、`macos-26` 三平台 CI 分支实测 `build:lib:client` 峰值内存占用与执行时长，确认稳定后再将默认编译器切至 `typescript7`（同步依赖 B3 中 `schema: 4` 的编译器维度缓存隔离）。
+     - 四平台 CI/Release 桌面打包（`release.yml:build`、`ci.yml:package-*` 及 `DSH_PACKAGE_SKIP_TYPECHECK=1` 模式下的 `scripts/package-desktop.mjs`）：默认使用 `DSH_TYPESCRIPT_COMPILER=typescript7`。
+     - `prepare-upstream-host.mjs` 与三份工作流默认环境（`ci.yml`、`release.yml`、`release-console.yml`）：默认切换至 `typescript7`（依赖 B3 中 `schema: 4` 的编译器维度缓存隔离）；推送后首次远端 CI 运行须核验 `ubuntu-24.04`、`windows-latest`、`macos-26` 三平台 `contracts` 中 `build:lib:client` 的时长与稳定性。
      - `validate` / `contracts` 中的上游 `host-check`（`tsc-compat -p tsconfig.host.json`）：固定显式覆盖 `DSH_TYPESCRIPT_COMPILER=typescript6`，规避上游已记录的标准 GitHub runner 内存上限问题。
-  3. **一键回退能力**：所有脚本与工作流均尊重外部传入的 `DSH_TYPESCRIPT_COMPILER` 环境变量；遇编译器异常时可在 workflow 层切回 `typescript6` 立即恢复。
+  3. **一键回退能力与本地实测记录**：所有脚本与工作流均尊重外部传入的 `DSH_TYPESCRIPT_COMPILER` 环境变量；遇编译器异常时可在 workflow 层切回 `typescript6` 立即恢复。Windows x64 本机实测：`prepare-upstream-host` 默认 `typescript7 7.1.2` 全量冷编通过并写入 `schema: 4` / `compiler: "typescript7"` 缓存印记；随后以 `typescript6` 执行 `tsc-compat -p tsconfig.host.json` 跨编译器消费 `typescript7` 生成的 `.d.ts` 零报错通过；`scripts/build.ts --scope artifacts --profile local --stage-dsh-docs` 在 `typescript7` 下 9 项门禁全绿（`host compiler` 0.82s、`client compiler` 0.69s，生成 560 个客户端产物并完成 `apps/cli/docs` 暂存），`pnpm run check:pro` 全绿。
 
 ---
 

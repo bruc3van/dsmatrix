@@ -45,6 +45,22 @@ function extractFinalDockerfileStage(dockerfileText) {
   return lines.slice(start).join('\n').trim()
 }
 
+function extractWorkflowJob(workflowText, jobName) {
+  const normalized = workflowText.replace(/\r\n/gu, '\n')
+  const lines = normalized.split('\n')
+  const headerRe = new RegExp(`^  ${jobName}:\\s*$`, 'u')
+  const start = lines.findIndex((line) => headerRe.test(line))
+  assert.ok(start >= 0, `missing workflow job ${jobName}`)
+  let end = lines.length
+  for (let i = start + 1; i < lines.length; i += 1) {
+    if (/^  [A-Za-z0-9_-]+:\s*$/u.test(lines[i])) {
+      end = i
+      break
+    }
+  }
+  return lines.slice(start, end).join('\n')
+}
+
 function extractHashFilesArgs(cacheKeyLine) {
   const match = /hashFiles\(([^)]+)\)/u.exec(cacheKeyLine)
   assert.ok(match, `upstream-host cache key must call hashFiles(...): ${cacheKeyLine}`)
@@ -129,9 +145,14 @@ export function runBuildOptimizationChecks(rootDir) {
 
   // B3: upstream-host-cache stamp and all 5 workflow cache keys stay aligned on schema, compiler, and ignored patches.
   {
-    assert.equal(resolveUpstreamHostCompiler({}), 'typescript6')
-    assert.equal(resolveUpstreamHostCompiler({ DSH_TYPESCRIPT_COMPILER: '  ' }), 'typescript6')
-    assert.equal(resolveUpstreamHostCompiler({ DSH_TYPESCRIPT_COMPILER: 'typescript7' }), 'typescript7')
+    assert.equal(resolveUpstreamHostCompiler({}), 'typescript7')
+    assert.equal(resolveUpstreamHostCompiler({ DSH_TYPESCRIPT_COMPILER: '  ' }), 'typescript7')
+    assert.equal(resolveUpstreamHostCompiler({ DSH_TYPESCRIPT_COMPILER: 'typescript6' }), 'typescript6')
+    assert.equal(resolveUpstreamHostCompiler({ DSH_TYPESCRIPT_COMPILER: 'tsrs' }), 'tsrs')
+    assert.throws(
+      () => resolveUpstreamHostCompiler({ DSH_TYPESCRIPT_COMPILER: 'tsc5' }),
+      /invalid DSH_TYPESCRIPT_COMPILER/u,
+    )
 
     const manifest = JSON.parse(
       readFileSync(join(rootDir, 'upstream-patches', 'patch-manifest.json'), 'utf8'),
@@ -157,25 +178,25 @@ export function runBuildOptimizationChecks(rootDir) {
         env: {},
       })
       assert.equal(baseStamp.schema, UPSTREAM_HOST_CACHE_SCHEMA)
-      assert.equal(baseStamp.compiler, 'typescript6')
+      assert.equal(baseStamp.compiler, 'typescript7')
 
       writeFileSync(join(tempPatchesDir, '04-packaging-pro-overlay.patch'), 'patch-04-v2\n', 'utf8')
       writeFileSync(join(tempPatchesDir, '05-windows-installer-polish.patch'), 'patch-05-v2\n', 'utf8')
       const afterIgnoredEdit = computeUpstreamHostStamp({
         submoduleCommit: 'deadbeef',
         patchesDir: tempPatchesDir,
-        env: { DSH_TYPESCRIPT_COMPILER: 'typescript6' },
+        env: { DSH_TYPESCRIPT_COMPILER: 'typescript7' },
       })
       assert.equal(afterIgnoredEdit.patchesSha256, baseStamp.patchesSha256)
       assert.equal(stampsEqual(baseStamp, afterIgnoredEdit), true)
 
-      const ts7Stamp = computeUpstreamHostStamp({
+      const ts6Stamp = computeUpstreamHostStamp({
         submoduleCommit: 'deadbeef',
         patchesDir: tempPatchesDir,
-        env: { DSH_TYPESCRIPT_COMPILER: 'typescript7' },
+        env: { DSH_TYPESCRIPT_COMPILER: 'typescript6' },
       })
-      assert.equal(ts7Stamp.compiler, 'typescript7')
-      assert.equal(stampsEqual(baseStamp, ts7Stamp), false)
+      assert.equal(ts6Stamp.compiler, 'typescript6')
+      assert.equal(stampsEqual(baseStamp, ts6Stamp), false)
 
       writeFileSync(join(tempPatchesDir, '01-desktop-host-pro-hooks.patch'), 'patch-01-v2\n', 'utf8')
       const afterHostPatchEdit = computeUpstreamHostStamp({
@@ -626,6 +647,138 @@ export function runBuildOptimizationChecks(rootDir) {
       )
     } finally {
       rmSync(sandbox, { recursive: true, force: true })
+    }
+  }
+
+  // C1 + C2 + CI desktop packaging tiering: --scope artifacts in CI/Release packaging, upstream host-check in validate/contracts,
+  // typescript7 defaults, and conditional macOS/Windows CI packaging triggers.
+  {
+    const patch04 = readFileSync(join(rootDir, 'upstream-patches', '04-packaging-pro-overlay.patch'), 'utf8').replace(/\r\n/gu, '\n')
+    assert.ok(patch04.includes("environment.DSH_PACKAGE_SKIP_TYPECHECK === '1'"), '04 patch must read environment.DSH_PACKAGE_SKIP_TYPECHECK without leaking process.env')
+    assert.ok(patch04.includes("'--scope', 'artifacts'"), '04 patch must pass --scope artifacts when skipping typecheck')
+    assert.ok(patch04.includes("'--stage-dsh-docs'"), '04 patch must preserve --stage-dsh-docs')
+
+    const releaseYml = readFileSync(join(rootDir, '.github', 'workflows', 'release.yml'), 'utf8').replace(/\r\n/gu, '\n')
+    assert.match(releaseYml, /^\s*DSH_TYPESCRIPT_COMPILER:\s*typescript7\s*$/mu, 'release.yml must default DSH_TYPESCRIPT_COMPILER to typescript7')
+    const releaseValidateJob = extractWorkflowJob(releaseYml, 'validate')
+    assert.match(
+      releaseValidateJob,
+      /working-directory:\s*upstream\/deepseek-harness\s*\n\s*env:\s*\n\s*DSH_TYPESCRIPT_COMPILER:\s*typescript6\s*\n\s*run:\s*corepack pnpm exec tsc-compat -p tsconfig\.host\.json/u,
+      'release.yml validate job must run upstream host aggregate typecheck with typescript6',
+    )
+    const releaseBuildJob = extractWorkflowJob(releaseYml, 'build')
+    assert.ok(releaseBuildJob.includes('node scripts/package-desktop.mjs'), 'release.yml build job must invoke package-desktop.mjs')
+    assert.match(
+      releaseBuildJob,
+      /DSH_PACKAGE_SKIP_TYPECHECK:\s*"1"/u,
+      'release.yml build job must set DSH_PACKAGE_SKIP_TYPECHECK="1"',
+    )
+
+    const releaseConsoleYml = readFileSync(join(rootDir, '.github', 'workflows', 'release-console.yml'), 'utf8').replace(/\r\n/gu, '\n')
+    const releaseConsoleValidateJob = extractWorkflowJob(releaseConsoleYml, 'validate')
+    assert.match(
+      releaseConsoleValidateJob,
+      /^\s*DSH_TYPESCRIPT_COMPILER:\s*typescript7\s*$/mu,
+      'release-console.yml validate job must default DSH_TYPESCRIPT_COMPILER to typescript7',
+    )
+
+    const ciYml = readFileSync(join(rootDir, '.github', 'workflows', 'ci.yml'), 'utf8').replace(/\r\n/gu, '\n')
+    assert.match(ciYml, /^\s*DSH_TYPESCRIPT_COMPILER:\s*typescript7\s*$/mu, 'ci.yml must default DSH_TYPESCRIPT_COMPILER to typescript7')
+    const ciContractsJob = extractWorkflowJob(ciYml, 'contracts')
+    assert.match(
+      ciContractsJob,
+      /if:\s*runner\.os == 'Linux' && needs\.scope\.outputs\.run_upstream_lint == 'true'\s*\n\s*working-directory:\s*upstream\/deepseek-harness\s*\n\s*env:\s*\n\s*DSH_TYPESCRIPT_COMPILER:\s*typescript6\s*\n\s*run:\s*corepack pnpm exec tsc-compat -p tsconfig\.host\.json/u,
+      'ci.yml contracts job must run upstream host aggregate typecheck with typescript6 on Linux when run_upstream_lint is true',
+    )
+    const ciPackageLinux = extractWorkflowJob(ciYml, 'package-linux')
+    const ciPackageMacos = extractWorkflowJob(ciYml, 'package-macos')
+    const ciPackageWindows = extractWorkflowJob(ciYml, 'package-windows')
+    for (const [name, jobText] of [
+      ['package-linux', ciPackageLinux],
+      ['package-macos', ciPackageMacos],
+      ['package-windows', ciPackageWindows],
+    ]) {
+      assert.match(jobText, /DSH_PACKAGE_SKIP_TYPECHECK:\s*"1"/u, `ci.yml ${name} must set DSH_PACKAGE_SKIP_TYPECHECK="1"`)
+    }
+    assert.ok(ciYml.includes('run_desktop_package_macos: ${{ steps.detect.outputs.run_desktop_package_macos }}'))
+    assert.ok(ciYml.includes('run_desktop_package_windows: ${{ steps.detect.outputs.run_desktop_package_windows }}'))
+    assert.match(
+      ciPackageLinux,
+      /if:\s*needs\.scope\.outputs\.run_desktop_package == 'true' \|\| \(github\.event_name == 'pull_request' && contains\(github\.event\.pull_request\.labels\.\*\.name, 'ci:package-all'\)\)/u,
+      'ci.yml package-linux must trigger on run_desktop_package or PR label ci:package-all',
+    )
+    assert.match(
+      ciPackageMacos,
+      /\(needs\.scope\.outputs\.run_desktop_package_macos == 'true' && \(github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.head\.repo\.full_name == github\.repository\)\) \|\|\s*\n\s*\(github\.event_name == 'pull_request' && contains\(github\.event\.pull_request\.labels\.\*\.name, 'ci:package-all'\)\)/u,
+      'ci.yml package-macos must gate auto-trigger on run_desktop_package_macos + same-repo PR, with ci:package-all override',
+    )
+    assert.equal(
+      ciPackageMacos.includes("if: github.ref == 'refs/heads/main'"),
+      false,
+      'ci.yml package-macos ephemeral signing cert step must run on PRs and workflow_dispatch too',
+    )
+    assert.match(
+      ciPackageWindows,
+      /\(needs\.scope\.outputs\.run_desktop_package_windows == 'true' && \(github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.head\.repo\.full_name == github\.repository\)\) \|\|\s*\n\s*\(github\.event_name == 'pull_request' && contains\(github\.event\.pull_request\.labels\.\*\.name, 'ci:package-all'\)\)/u,
+      'ci.yml package-windows must gate auto-trigger on run_desktop_package_windows + same-repo PR, with ci:package-all override',
+    )
+
+    for (const linuxOnlyFile of [
+      'src/pro/preload-addon.ts',
+      'scripts/build-pro.mjs',
+      'upstream-patches/03-main-and-preload-pro-hooks.patch',
+      'resources/deb-after-install.sh',
+    ]) {
+      const s = classifyChangedFiles([linuxOnlyFile])
+      assert.equal(s.run_desktop_package, true, `${linuxOnlyFile} must trigger Linux desktop packaging`)
+      assert.equal(s.run_desktop_package_macos, false, `${linuxOnlyFile} must not trigger macOS packaging on push`)
+      assert.equal(s.run_desktop_package_windows, false, `${linuxOnlyFile} must not trigger Windows packaging on push`)
+    }
+    for (const macOnlyFile of [
+      'scripts/sign-mac.mjs',
+      'scripts/check-mac-signature.mjs',
+      'scripts/create-mac-signing-cert.mjs',
+      'scripts/mac-signing-cert.sha1',
+      'scripts/stage-macos-cua-helper.mjs',
+      'resources/icon-mac.png',
+      'resources/iconMenuTemplate.png',
+      'resources/iconMenuTemplate@2x.png',
+    ]) {
+      const s = classifyChangedFiles([macOnlyFile])
+      assert.equal(s.run_desktop_package, true, `${macOnlyFile} must trigger run_desktop_package`)
+      assert.equal(s.run_desktop_package_macos, true, `${macOnlyFile} must trigger macOS packaging`)
+      assert.equal(s.run_desktop_package_windows, false, `${macOnlyFile} must not trigger Windows packaging`)
+    }
+    for (const winOnlyFile of [
+      'scripts/prepare-pro-windows-installer.ps1',
+      'upstream-patches/05-windows-installer-polish.patch',
+      'resources/icon-win.png',
+      'resources/iconTray-16.png',
+      'resources/iconTrayDark-32.png',
+    ]) {
+      const s = classifyChangedFiles([winOnlyFile])
+      assert.equal(s.run_desktop_package, true, `${winOnlyFile} must trigger run_desktop_package`)
+      assert.equal(s.run_desktop_package_macos, false, `${winOnlyFile} must not trigger macOS packaging`)
+      assert.equal(s.run_desktop_package_windows, true, `${winOnlyFile} must trigger Windows packaging`)
+    }
+    for (const sharedPlatformFile of [
+      'upstream/deepseek-harness',
+      '.gitmodules',
+      '.github/workflows/ci.yml',
+      'upstream-patches/04-packaging-pro-overlay.patch',
+      'scripts/package-desktop.mjs',
+      'scripts/pro-builder-overlay.mjs',
+      'scripts/extend-primary-runtime.mjs',
+      'scripts/stage-bundled-market.mjs',
+      'scripts/smoke-upstream-desktop.mjs',
+      'runtime-packs/agent/requirements.lock',
+      'resources/iconTrayWhite.png',
+      'resources/iconTrayWhite@2x.png',
+    ]) {
+      const s = classifyChangedFiles([sharedPlatformFile])
+      assert.equal(s.run_desktop_package, true, `${sharedPlatformFile} must trigger Linux packaging`)
+      assert.equal(s.run_desktop_package_macos, true, `${sharedPlatformFile} must trigger macOS packaging`)
+      assert.equal(s.run_desktop_package_windows, true, `${sharedPlatformFile} must trigger Windows packaging`)
     }
   }
 }

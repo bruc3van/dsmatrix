@@ -28,10 +28,18 @@ export const IGNORED_HOST_CACHE_PATCHES = new Set([
   '04-packaging-pro-overlay.patch',
   '05-windows-installer-polish.patch',
 ])
-const DEFAULT_UPSTREAM_HOST_COMPILER = 'typescript6'
+const DEFAULT_UPSTREAM_HOST_COMPILER = 'typescript7'
+const ALLOWED_UPSTREAM_HOST_COMPILERS = new Set(['typescript6', 'typescript7', 'tsrs'])
 
 export function resolveUpstreamHostCompiler(env = process.env) {
-  return env.DSH_TYPESCRIPT_COMPILER?.trim() || DEFAULT_UPSTREAM_HOST_COMPILER
+  const raw = env.DSH_TYPESCRIPT_COMPILER?.trim()
+  if (!raw) return DEFAULT_UPSTREAM_HOST_COMPILER
+  if (!ALLOWED_UPSTREAM_HOST_COMPILERS.has(raw)) {
+    throw new Error(
+      `prepare-upstream-host: invalid DSH_TYPESCRIPT_COMPILER ${JSON.stringify(raw)} (expected one of: ${[...ALLOWED_UPSTREAM_HOST_COMPILERS].join(', ')})`,
+    )
+  }
+  return raw
 }
 
 export const REQUIRED_UPSTREAM_OUTPUTS = [

@@ -43,7 +43,7 @@ jobs:
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
       PGPASSWORD: dsmatrix
-      DSH_TYPESCRIPT_COMPILER: typescript6
+      DSH_TYPESCRIPT_COMPILER: typescript7
 
     steps:
       - name: 检出 tag / Checkout tag

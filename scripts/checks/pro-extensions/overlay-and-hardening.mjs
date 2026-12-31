@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -652,6 +653,115 @@ export async function runOverlayAndHardeningPhase(ctx) {
       Reflect.deleteProperty(globalThis, '__b24StartBridge')
     }
 
+
+    // C1 + C2: package-desktop env validation and patched upstream packageTarget skip-typecheck + pack concurrency behavior.
+    const pkgDesktopMod = await import(pathToFileURL(join(ROOT_DIR, 'scripts', 'package-desktop.mjs')).href)
+    assert.equal(pkgDesktopMod.resolvePackageDesktopCompiler({}), 'typescript6')
+    assert.equal(pkgDesktopMod.resolvePackageDesktopCompiler({ DSH_TYPESCRIPT_COMPILER: '  ' }), 'typescript6')
+    assert.equal(pkgDesktopMod.resolvePackageDesktopCompiler({ DSH_PACKAGE_SKIP_TYPECHECK: '1' }), 'typescript7')
+    assert.equal(
+      pkgDesktopMod.resolvePackageDesktopCompiler({ DSH_PACKAGE_SKIP_TYPECHECK: '1', DSH_TYPESCRIPT_COMPILER: '  ' }),
+      'typescript7',
+    )
+    assert.equal(pkgDesktopMod.resolvePackageDesktopCompiler({ DSH_TYPESCRIPT_COMPILER: 'typescript7' }), 'typescript7')
+    assert.equal(
+      pkgDesktopMod.resolvePackageDesktopCompiler({ DSH_PACKAGE_SKIP_TYPECHECK: '1', DSH_TYPESCRIPT_COMPILER: 'typescript6' }),
+      'typescript6',
+    )
+    assert.equal(pkgDesktopMod.resolvePackageDesktopCompiler({ DSH_TYPESCRIPT_COMPILER: 'tsrs' }), 'tsrs')
+    assert.throws(() => pkgDesktopMod.resolvePackageDesktopCompiler({ DSH_TYPESCRIPT_COMPILER: 'tsc5' }), /invalid DSH_TYPESCRIPT_COMPILER/u)
+
+    assert.equal(pkgDesktopMod.resolvePackageDesktopSkipTypecheck({}), false)
+    assert.equal(pkgDesktopMod.resolvePackageDesktopSkipTypecheck({ DSH_PACKAGE_SKIP_TYPECHECK: '  ' }), false)
+    assert.equal(pkgDesktopMod.resolvePackageDesktopSkipTypecheck({ DSH_PACKAGE_SKIP_TYPECHECK: '0' }), false)
+    assert.equal(pkgDesktopMod.resolvePackageDesktopSkipTypecheck({ DSH_PACKAGE_SKIP_TYPECHECK: '1' }), true)
+    assert.throws(() => pkgDesktopMod.resolvePackageDesktopSkipTypecheck({ DSH_PACKAGE_SKIP_TYPECHECK: 'true' }), /invalid DSH_PACKAGE_SKIP_TYPECHECK/u)
+
+    const upstreamNodeModules = join(ROOT_DIR, 'upstream', 'deepseek-harness', 'node_modules')
+    const tsxCli = join(upstreamNodeModules, 'tsx', 'dist', 'cli.mjs')
+    const packageTargetEntry = join(ROOT_DIR, 'upstream', 'deepseek-harness', 'apps', 'desktop', 'scripts', 'package-target.ts')
+    assert.equal(existsSync(packageTargetEntry), true, `missing upstream package-target.ts at ${packageTargetEntry}`)
+    if (existsSync(upstreamNodeModules)) {
+      assert.equal(existsSync(tsxCli), true, `missing upstream tsx CLI at ${tsxCli}`)
+      const probePath = join(scratch, 'c1-package-target-probe.mts')
+      writeFileSync(
+        probePath,
+        `import assert from 'node:assert/strict'
+import { pathToFileURL } from 'node:url'
+
+const mod = await import(pathToFileURL(process.env.TARGET_SCRIPT!).href)
+process.env.npm_execpath = 'fixture-pnpm.cjs'
+
+async function runCase(
+  argv: string[],
+  env: Record<string, string>,
+  hostPlatform: 'linux' | 'darwin' | 'win32' = 'linux',
+  hostArch = 'x64',
+) {
+  const stages: string[] = []
+  const run = {
+    directory: 'fixture-dir',
+    finish() {},
+    async run(stage: string) {
+      stages.push(stage)
+      if (stage.startsWith('run release:pack --family vendor')) {
+        throw new Error('STOP_BEFORE_FS_MUTATION')
+      }
+    },
+  }
+  const invocation = mod.parseDesktopPackageInvocation(argv, hostPlatform, hostArch)
+  await assert.rejects(() => mod.packageTarget(invocation, env, run), /STOP_BEFORE_FS_MUTATION/u)
+  return stages
+}
+
+const skipLocal = await runCase(['linux-x64', '--unsigned'], { DSH_PACKAGE_SKIP_TYPECHECK: '1' })
+assert.equal(skipLocal[0], 'exec tsx scripts/build.ts --scope artifacts --profile local --stage-dsh-docs')
+assert.ok(skipLocal.some((s) => s.startsWith('exec tsx apps/desktop/scripts/pack-local-packages.ts') && s.endsWith('--concurrency 4')))
+assert.ok(skipLocal.some((s) => s.startsWith('run release:pack --family vendor') && s.endsWith('--concurrency 4')))
+
+const skipOfficial = await runCase(['linux-x64', '--prepare-only'], { DSH_PACKAGE_SKIP_TYPECHECK: '1' })
+assert.equal(skipOfficial[0], 'exec tsx scripts/build.ts --scope artifacts --profile official --stage-dsh-docs')
+assert.ok(skipOfficial.some((s) => s.startsWith('run release:pack --family dsh') && s.endsWith('--concurrency 4')))
+
+const fullLocal = await runCase(['linux-x64', '--unsigned'], { DSH_PACKAGE_SKIP_TYPECHECK: '0' })
+assert.equal(fullLocal[0], 'run build --profile local')
+
+const fullOfficial = await runCase(['linux-x64', '--prepare-only'], { DSH_PACKAGE_SKIP_TYPECHECK: '0' })
+assert.equal(fullOfficial[0], 'run build:official')
+
+// B1 regression guard: ambient process.env.DSH_PACKAGE_SKIP_TYPECHECK must not leak into an isolated environment.
+process.env.DSH_PACKAGE_SKIP_TYPECHECK = '1'
+const isolatedLocal = await runCase(['linux-x64', '--unsigned'], {})
+assert.equal(isolatedLocal[0], 'run build --profile local')
+delete process.env.DSH_PACKAGE_SKIP_TYPECHECK
+
+// Explicit macOS pack concurrency override must not be overwritten by Linux ?? 4 fallback.
+const macCustomConcurrency = await runCase(
+  ['mac-arm64', '--prepare-only'],
+  { DSH_DESKTOP_MACOS_PACK_CONCURRENCY: '2', DSH_PACKAGE_SKIP_TYPECHECK: '1' },
+  'darwin',
+  'arm64',
+)
+assert.equal(macCustomConcurrency[0], 'exec tsx scripts/build.ts --scope artifacts --profile official --stage-dsh-docs')
+assert.ok(macCustomConcurrency.some((s) => s.startsWith('run release:pack --family dsh') && s.endsWith('--concurrency 2')))
+assert.ok(macCustomConcurrency.some((s) => s.startsWith('run release:pack --family vendor') && s.endsWith('--concurrency 2')))
+
+console.log('C1_PACKAGE_TARGET_PROBE_OK')
+`,
+        'utf8',
+      )
+      const probeRes = spawnSync(process.execPath, [tsxCli, probePath], {
+        cwd: join(ROOT_DIR, 'upstream', 'deepseek-harness', 'apps', 'desktop'),
+        env: { ...process.env, TARGET_SCRIPT: packageTargetEntry },
+        encoding: 'utf8',
+      })
+      assert.equal(
+        probeRes.status,
+        0,
+        `C1 package-target probe failed (${probeRes.error?.message ?? `status=${String(probeRes.status)}`}):\n${probeRes.stdout}\n${probeRes.stderr}`,
+      )
+      assert.match(probeRes.stdout, /C1_PACKAGE_TARGET_PROBE_OK/u)
+    }
 
   Object.assign(ctx, { guardMod, linkName, updaterHelpers, watchMod })
 }

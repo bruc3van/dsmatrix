@@ -47,8 +47,8 @@ permissions:
   contents: read
 
 env:
-  # Release builds use the stable typescript6 compiler; the experimental typescript7 beta hung the Linux client aggregate check in v2.0.4.
-  DSH_TYPESCRIPT_COMPILER: typescript6
+  # Artifact builds and prepare-upstream-host use native typescript7 (7.1.2); host aggregate typecheck overrides to typescript6 to stay within standard runner memory limits.
+  DSH_TYPESCRIPT_COMPILER: typescript7
 
 jobs:
   validate:
@@ -175,6 +175,12 @@ jobs:
 
       - name: 上游补丁增量 Lint / Lint patched upstream files
         run: node scripts/lint-upstream-patched.mjs
+
+      - name: 上游宿主聚合类型检查 / Upstream host aggregate typecheck
+        working-directory: upstream/deepseek-harness
+        env:
+          DSH_TYPESCRIPT_COMPILER: typescript6
+        run: corepack pnpm exec tsc-compat -p tsconfig.host.json
 
       - name: 准备 Linux 图形测试环境 / Prepare Linux display
         shell: bash
@@ -334,6 +340,7 @@ jobs:
           DSH_PRO_RELEASE: "1"
           DSH_PRO_APP_VERSION: ${{ needs.validate.outputs.version }}
           DSH_DMG_FORMAT: ${{ needs.validate.outputs.dmg_format }}
+          DSH_PACKAGE_SKIP_TYPECHECK: "1"
           DSH_DESKTOP_PACKAGE_CACHE_DIR: ${{ runner.temp }}/dsmatrix-cache
           ELECTRON_BUILDER_CACHE: ${{ runner.temp }}/dsmatrix-cache/electron-builder
           UV_CACHE_DIR: ${{ runner.temp }}/dsmatrix-cache/uv

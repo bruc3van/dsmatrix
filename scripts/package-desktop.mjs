@@ -22,6 +22,30 @@ function readProVersion() {
 
 const ALLOWED_TARGETS = new Set(['mac-arm64', 'mac-x64', 'win-x64', 'linux-x64'])
 const ALLOWED_FLAGS = new Set(['--dir', '--check', '--release'])
+const ALLOWED_TYPESCRIPT_COMPILERS = new Set(['typescript6', 'typescript7', 'tsrs'])
+
+export function resolvePackageDesktopCompiler(
+  env = process.env,
+  skipTypecheck = resolvePackageDesktopSkipTypecheck(env),
+) {
+  const raw = env.DSH_TYPESCRIPT_COMPILER?.trim()
+  if (!raw) return skipTypecheck ? 'typescript7' : 'typescript6'
+  if (!ALLOWED_TYPESCRIPT_COMPILERS.has(raw)) {
+    throw new Error(
+      `package-desktop: invalid DSH_TYPESCRIPT_COMPILER ${JSON.stringify(raw)} (expected one of: ${[...ALLOWED_TYPESCRIPT_COMPILERS].join(', ')})`,
+    )
+  }
+  return raw
+}
+
+export function resolvePackageDesktopSkipTypecheck(env = process.env) {
+  const raw = env.DSH_PACKAGE_SKIP_TYPECHECK?.trim()
+  if (!raw || raw === '0') return false
+  if (raw === '1') return true
+  throw new Error(
+    `package-desktop: invalid DSH_PACKAGE_SKIP_TYPECHECK ${JSON.stringify(raw)} (expected 0 or 1)`,
+  )
+}
 
 export async function packageDesktop(argv = process.argv.slice(2)) {
   for (const arg of argv) {
@@ -41,6 +65,8 @@ export async function packageDesktop(argv = process.argv.slice(2)) {
     throw new Error(`package-desktop: expected at most one target, got ${positionalTargets.join(', ')}`)
   }
   const target = positionalTargets[0] ?? resolveDefaultTarget()
+  const skipTypecheck = resolvePackageDesktopSkipTypecheck(process.env)
+  const compiler = resolvePackageDesktopCompiler(process.env, skipTypecheck)
 
   applyUpstreamPatches()
   await buildProArtifacts()
@@ -55,7 +81,8 @@ export async function packageDesktop(argv = process.argv.slice(2)) {
   const env = {
     ...process.env,
     COREPACK_ENABLE_DOWNLOAD_PROMPT: '0',
-    DSH_TYPESCRIPT_COMPILER: process.env.DSH_TYPESCRIPT_COMPILER ?? 'typescript6',
+    DSH_TYPESCRIPT_COMPILER: compiler,
+    DSH_PACKAGE_SKIP_TYPECHECK: skipTypecheck ? '1' : '0',
     DSH_DESKTOP_TARGET_PLATFORM: targetPlatform,
     DSH_DESKTOP_TARGET_ARCH: targetArch,
     DSH_PRO_ROOT: ROOT_DIR,
