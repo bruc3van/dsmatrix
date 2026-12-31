@@ -295,6 +295,9 @@ export function registerKnowledgeClientRoutes(router: Router, app: AppContext, k
     }
     await knowledgeStore.streamBlob(ctx.req, ctx.res, digest, {
       contentType: 'application/octet-stream',
+      contentDisposition: 'attachment',
+      frameOptions: 'DENY',
+      csp: "default-src 'none'; sandbox",
     })
   })
 
@@ -805,7 +808,8 @@ export function registerKnowledgeClientRoutes(router: Router, app: AppContext, k
   })
 
   router.put(API.knowledgeSpaces + '/:spaceId/folder-permissions', async (ctx) => {
-    const { person } = await authenticateKnowledgeToken(ctx, true, { write: true })
+    const { person, runId } = await authenticateKnowledgeToken(ctx, true, { write: true })
+    assertNotRunKnowledgeToken(runId)
     const spaceId = ctx.params['spaceId'] ?? ''
     await requireClientSpaceManager(person, spaceId)
     const body = await readJsonObject(ctx.req)
@@ -821,9 +825,12 @@ export function registerKnowledgeClientRoutes(router: Router, app: AppContext, k
       permission: 'maintain',
       pathPrefix,
     }))
+    const tenant = await store.tenant()
+    const crossDeptAllowed = isClientGlobalKbAdmin(person, tenant) || tenant.kb_space_manager_cross_dept !== 0
     await knowledgeStore.replacePermissions(spaceId, rules, person.id, pathPrefix, {
       actor: person,
-      isGlobalSecurityAdmin: true,
+      isGlobalSecurityAdmin: false,
+      allowCrossDept: crossDeptAllowed,
       source: 'client_folder',
     })
     await store.audit({

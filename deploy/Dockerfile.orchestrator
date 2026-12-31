@@ -23,8 +23,8 @@ COPY apps/server/package.json apps/server/package.json
 COPY apps/console/package.json apps/console/package.json
 RUN pnpm install --frozen-lockfile --prod --filter "@dsmatrix/orchestrator..."
 COPY LICENSE NOTICE LICENSE.zh.md ./
-COPY packages/protocol packages/protocol
-COPY packages/orchestrator packages/orchestrator
+COPY packages/protocol/src packages/protocol/src
+COPY packages/orchestrator/src packages/orchestrator/src
 ENV NODE_ENV=production \
   DSMATRIX_ORCHESTRATOR_HOST=0.0.0.0 \
   DSMATRIX_ORCHESTRATOR_PORT=8091

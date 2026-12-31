@@ -114,5 +114,7 @@ ENV NODE_ENV=production \
   DSH_BIN=/repo/upstream/deepseek-harness/apps/cli/lib/bin.js
 USER 10001:10001
 WORKDIR /data/runner
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD test -d /data/runner && kill -0 1
 ENTRYPOINT ["/usr/bin/tini", "--", "node", "/repo/packages/runner/src/cli.ts"]
 CMD ["run"]

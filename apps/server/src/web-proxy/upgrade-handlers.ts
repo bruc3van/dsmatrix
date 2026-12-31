@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
 import net from 'node:net'
+import tls from 'node:tls'
 import type { Duplex } from 'node:stream'
 import { WEB_TICKET_HEADER } from '@dsmatrix/protocol'
 import type { ApprovalActor } from '../approval-store.ts'
@@ -159,7 +160,15 @@ export function createUpgradeHandlers(deps: WebProxyDeps, ops: WebProxyWorkspace
     headerLines.push(`x-forwarded-prefix: /app/${encodeURIComponent(workspace.id)}`)
     headerLines.push('', '')
 
-    const upstreamSocket = net.connect(upstreamPort, upstreamTarget.hostname)
+    const rawHost = upstreamTarget.hostname.replace(/^\[|\]$/gu, '')
+    const upstreamSocket = upstreamTarget.protocol === 'https:'
+      ? tls.connect({
+          host: rawHost,
+          port: upstreamPort,
+          ...(net.isIP(rawHost) === 0 ? { servername: rawHost } : {}),
+          ...(deps.config.tlsCaPem !== undefined ? { ca: deps.config.tlsCaPem } : {}),
+        })
+      : net.connect(upstreamPort, rawHost)
     const tunnel: ActiveTunnel = {
       sessionId,
       userId: person.id,
@@ -331,7 +340,7 @@ export function createUpgradeHandlers(deps: WebProxyDeps, ops: WebProxyWorkspace
       return
     }
     const rawReqUrl = req.url ?? '/'
-    if (!rawReqUrl.startsWith('/') || rawReqUrl.startsWith('//')) {
+    if (!rawReqUrl.startsWith('/') || rawReqUrl.startsWith('//') || rawReqUrl.startsWith('/\\')) {
       rejectUpgrade(400, 'Bad Request')
       return
     }
@@ -339,6 +348,10 @@ export function createUpgradeHandlers(deps: WebProxyDeps, ops: WebProxyWorkspace
     try {
       url = new URL(rawReqUrl, pubUrl.origin)
     } catch {
+      rejectUpgrade(400, 'Bad Request')
+      return
+    }
+    if (url.origin !== pubUrl.origin) {
       rejectUpgrade(400, 'Bad Request')
       return
     }

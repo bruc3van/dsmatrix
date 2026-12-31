@@ -11,7 +11,7 @@ import { API, type WebWorkspaceKind } from '@dsmatrix/protocol'
 
 export function registerAuthRoutes(router: Router, app: AppContext): void {
   const { config, revisionNotifier, store, auth, webWorkspaceStore, webProxy, host, secureCookies, finishLogin } = app
-  const { checkAuthLoginRateLimit, checkDeviceCodeRateLimit, assertFlowCookie, hasActiveAdmin, optionalAdmin, discardLoginFlow } = app.guards
+  const { checkAuthLoginRateLimit, checkAuthTokenRateLimit, checkDeviceCodeRateLimit, assertFlowCookie, hasActiveAdmin, optionalAdmin, discardLoginFlow } = app.guards
 
   router.get('/v1/auth/start/:idp', async (ctx) => {
     const flowId = ctx.url.searchParams.get('flow') ?? ''
@@ -61,6 +61,7 @@ export function registerAuthRoutes(router: Router, app: AppContext): void {
   })
 
   router.get('/v1/auth/web-login', async (ctx) => {
+    checkAuthTokenRateLimit(ctx.req)
     const lang = requestLang(ctx.req, ctx.url)
     const returnTo = safeAppReturnTo(ctx.url.searchParams.get('returnTo'))
     const existing = await auth.authenticateWeb(cookies(ctx.req)[WEB_COOKIE], { touch: false })
@@ -132,6 +133,7 @@ export function registerAuthRoutes(router: Router, app: AppContext): void {
   })
 
   router.post('/v1/auth/dev', async (ctx) => {
+    checkAuthLoginRateLimit(ctx.req)
     const form = await readForm(ctx.req)
     await finishLogin(ctx, await auth.devLogin(form.get('flow') ?? '', str(form.get('email'), 'email')), { closeBootstrap: false })
   })
@@ -175,7 +177,7 @@ export function registerAuthRoutes(router: Router, app: AppContext): void {
         host: host(),
         emailValue: result.email,
         errorMessage: passwordFormErrorText(lang, result.errorCode, result.lockedMinutes),
-      }))
+      }), { allowLoopbackFormRedirect: result.flow.kind === 'client' })
       return
     }
     if (result.kind === 'must_change_password') {
@@ -186,7 +188,7 @@ export function registerAuthRoutes(router: Router, app: AppContext): void {
         ...branding !== undefined && { branding },
         lang,
         host: host(),
-      }))
+      }), { allowLoopbackFormRedirect: result.flow.kind === 'client' })
       return
     }
     if (result.kind === 'refused') {
@@ -197,6 +199,7 @@ export function registerAuthRoutes(router: Router, app: AppContext): void {
   })
 
   router.post('/v1/auth/password/change', async (ctx) => {
+    checkAuthLoginRateLimit(ctx.req)
     const form = await readForm(ctx.req)
     const flowId = form.get('flow') ?? ''
     assertFlowCookie(ctx, flowId)
@@ -213,17 +216,19 @@ export function registerAuthRoutes(router: Router, app: AppContext): void {
         lang,
         host: host(),
         errorMessage: passwordFormErrorText(lang, result.errorCode),
-      }))
+      }), { allowLoopbackFormRedirect: result.flow.kind === 'client' })
       return
     }
     await finishLogin(ctx, { flow: result.flow, person: result.person })
   })
 
   router.post(API.token, async ({ req, res }) => {
+    checkAuthTokenRateLimit(req)
     sendJson(res, 200, await auth.token(await readForm(req)))
   })
 
   router.get('/admin/login', async ({ req, res, url }) => {
+    checkAuthTokenRateLimit(req)
     const lang = requestLang(req, url)
     setCookie(res, AUTH_AUDIENCE_COOKIE, 'console', { secure: secureCookies, maxAge: 600 })
     const flow = await auth.startFlow('console')
@@ -323,6 +328,7 @@ export function registerAuthRoutes(router: Router, app: AppContext): void {
   })
 
   router.post('/admin/api/login/password/change', async (ctx) => {
+    checkAuthLoginRateLimit(ctx.req)
     const body = await readJsonObject(ctx.req)
     const flowId = typeof body['flowId'] === 'string' ? body['flowId'] : ''
     assertFlowCookie(ctx, flowId)
@@ -340,6 +346,7 @@ export function registerAuthRoutes(router: Router, app: AppContext): void {
   })
 
   router.post('/admin/api/login/dev', async (ctx) => {
+    checkAuthLoginRateLimit(ctx.req)
     if (!config.devLogin) throw new HttpError(404, 'not_found')
     const body = await readJsonObject(ctx.req)
     const email = str(body['email'], 'email')

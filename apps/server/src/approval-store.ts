@@ -5,7 +5,7 @@
  * @module @dsmatrix/server/approval-store
  */
 
-import { randomInt, createHmac } from 'node:crypto'
+import { randomBytes, randomInt, createHmac } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import {
   APPROVAL_REQUEST_KINDS,
@@ -230,7 +230,7 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
   const events = new EventEmitter()
   events.setMaxListeners(512)
   const defaultTakeoverTimeout = options.defaultTakeoverTimeoutSeconds ?? DEFAULT_APPROVAL_TIMEOUT_SECONDS
-  const derivedHmacKey = createHmac('sha256', options.dlpHmacSecret ?? tenantId)
+  const derivedHmacKey = createHmac('sha256', options.dlpHmacSecret ?? randomBytes(32).toString('hex'))
     .update(`dsmatrix:approval-dlp:${tenantId}`)
     .digest('hex')
 

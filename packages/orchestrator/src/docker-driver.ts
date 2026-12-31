@@ -752,13 +752,16 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
             legacyLabels['dsmatrix.managed'] === '1'
             && legacyLabels['dsmatrix.workspace_id'] === req.workspaceId
             && (legacyTenant === undefined || legacyTenant === req.tenantId)
-            && typeof legacyLabels['dsmatrix.volume_ref'] === 'string'
-            && legacyLabels['dsmatrix.volume_ref'].startsWith('dsm-ws-')
           ) {
-            migratedLegacyVolumeRef = legacyLabels['dsmatrix.volume_ref']
+            if (
+              typeof legacyLabels['dsmatrix.volume_ref'] === 'string'
+              && legacyLabels['dsmatrix.volume_ref'].startsWith('dsm-ws-')
+            ) {
+              migratedLegacyVolumeRef = legacyLabels['dsmatrix.volume_ref']
+            }
+            // Migrate legacy `dsmatrix-ws-*` container name only after confirming DSMatrix ownership labels.
+            await dockerRequest('DELETE', `/containers/${encodeURIComponent(legacyName)}?force=true`, undefined, signal)
           }
-          // Migrate legacy `dsmatrix-ws-*` container name while preserving the persistent named volume.
-          await dockerRequest('DELETE', `/containers/${encodeURIComponent(legacyName)}?force=true`, undefined, signal)
         }
       }
       if (inspectExisting.status === 200) {
@@ -1024,7 +1027,11 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
         const volLabels = volData['Labels'] !== null && typeof volData['Labels'] === 'object'
           ? volData['Labels'] as Record<string, unknown>
           : {}
-        if (volLabels['dsmatrix.workspace_id'] !== workspaceId) {
+        const isLegacyVolume = targetVolumeRef.startsWith('dsm-ws-')
+        const managedOk = isLegacyVolume
+          ? (volLabels['dsmatrix.managed'] === undefined || volLabels['dsmatrix.managed'] === '1')
+          : volLabels['dsmatrix.managed'] === '1'
+        if (!managedOk || volLabels['dsmatrix.workspace_id'] !== workspaceId) {
           throw new Error(`Refusing to delete volume "${targetVolumeRef}": ownership label mismatch`)
         }
         await deleteDockerVolumeWithRetry(targetVolumeRef)

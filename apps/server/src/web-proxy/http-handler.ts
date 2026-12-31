@@ -329,11 +329,26 @@ export function createAppHttpHandler(deps: WebProxyDeps, ops: WebProxyWorkspaceO
           })
           return
         }
+        const STRIPPED_UPSTREAM_RESPONSE_HEADERS = new Set([
+          'x-frame-options',
+          'x-content-type-options',
+          'strict-transport-security',
+          'referrer-policy',
+          'permissions-policy',
+          'cross-origin-opener-policy',
+          'cross-origin-resource-policy',
+          'server',
+          'x-powered-by',
+          'access-control-allow-origin',
+          'access-control-allow-credentials',
+          'access-control-allow-methods',
+          'access-control-allow-headers',
+        ])
         const outHeaders: Record<string, string | string[]> = {}
         for (const [k, v] of Object.entries(upstreamRes.headers)) {
           if (v === undefined) continue
           const lower = k.toLowerCase()
-          if (HOP_BY_HOP_HEADERS.has(lower) || lower === AUTH_REQUIRED_HEADER || lower === WORKSPACE_STATUS_HEADER) continue
+          if (HOP_BY_HOP_HEADERS.has(lower) || lower === AUTH_REQUIRED_HEADER || lower === WORKSPACE_STATUS_HEADER || STRIPPED_UPSTREAM_RESPONSE_HEADERS.has(lower)) continue
           if (lower === 'set-cookie') {
             const list = Array.isArray(v) ? v : [v]
             const rewritten = list
@@ -344,6 +359,14 @@ export function createAppHttpHandler(deps: WebProxyDeps, ops: WebProxyWorkspaceO
             outHeaders[lower] = v
           }
         }
+        // Hosted web workspaces need their own framing/popup/media policies while still blocking external clickjacking.
+        if (outHeaders['content-security-policy'] === undefined) {
+          res.removeHeader('content-security-policy')
+        }
+        res.removeHeader('permissions-policy')
+        res.removeHeader('cross-origin-opener-policy')
+        res.removeHeader('cross-origin-resource-policy')
+        res.setHeader('x-frame-options', 'SAMEORIGIN')
         res.writeHead(upstreamStatus, outHeaders)
         upstreamRes.pipe(res)
         upstreamRes.once('end', done)

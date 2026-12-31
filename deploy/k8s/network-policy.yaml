@@ -59,9 +59,13 @@ spec:
     - Egress
   egress:
     - to:
+        # Standard CoreDNS / kube-dns label; adjust podSelector/namespaceSelector on distros using other DNS labels (e.g. k8s-app: coredns or openshift-dns).
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
       ports:
         - protocol: UDP
           port: 53
@@ -87,6 +91,91 @@ spec:
               - 192.168.0.0/16
               - 100.64.0.0/10
               - 127.0.0.0/8
+      ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 443
+    # Optional: add explicit egress rules below if workspaces need git+ssh (TCP 22), custom package registries, or intranet Git/LLM CIDRs.
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: runner-allow-egress
+  namespace: dsmatrix-workspaces
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: dsmatrix-runner
+      app.kubernetes.io/component: runner
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        # Standard CoreDNS / kube-dns label; adjust podSelector/namespaceSelector on distros using other DNS labels (e.g. k8s-app: coredns or openshift-dns).
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: dsmatrix
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: dsmatrix-server
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+      ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: control-default-deny-ingress
+  namespace: dsmatrix
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: server-allow-ingress
+  namespace: dsmatrix
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: dsmatrix-server
+  policyTypes:
+    - Ingress
+  ingress:
+    # Restrict `from:` to your Ingress controller / load balancer namespace or podSelector in production clusters.
+    - ports:
+        - protocol: TCP
+          port: 8080
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -152,9 +241,13 @@ spec:
           port: 8092
   egress:
     - to:
+        # Standard CoreDNS / kube-dns label; adjust podSelector/namespaceSelector on distros using other DNS labels (e.g. k8s-app: coredns or openshift-dns).
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
       ports:
         - protocol: UDP
           port: 53
@@ -198,9 +291,13 @@ spec:
           port: 8093
   egress:
     - to:
+        # Standard CoreDNS / kube-dns label; adjust podSelector/namespaceSelector on distros using other DNS labels (e.g. k8s-app: coredns or openshift-dns).
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
       ports:
         - protocol: UDP
           port: 53

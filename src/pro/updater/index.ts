@@ -954,13 +954,42 @@ export class ProUpdater {
               : 'Enterprise update feed organization ID does not match the enrolled organization.')
           }
           if (verified.revision !== undefined) {
-            const minRev = Math.max(trust.minRevision ?? 0, this.lastVerifiedFeedRevision ?? 0)
+            const revisionScopeKey = `${trust.organizationId ?? ''}|${trust.serverOrigin}`
+            const revisionFile = join(this.options.downloadDir, 'feed-revision.json')
+            let rawRev: string | undefined
+            try {
+              rawRev = readFileSync(revisionFile, 'utf8')
+            } catch (_missingRevFile) {
+              // First check or unreadable cache falls back to in-memory and desired-state floor.
+            }
+            let parsedRev: { scope?: unknown; revision?: unknown } | undefined
+            if (rawRev !== undefined) {
+              try {
+                parsedRev = JSON.parse(rawRev) as { scope?: unknown; revision?: unknown }
+              } catch (_badRevJson) {
+                // Corrupt cache falls back to in-memory and desired-state floor.
+              }
+            }
+            const persistedRevision = parsedRev?.scope === revisionScopeKey
+              && typeof parsedRev.revision === 'number'
+              && Number.isSafeInteger(parsedRev.revision)
+              && parsedRev.revision >= 0
+              ? parsedRev.revision
+              : 0
+            const minRev = Math.max(trust.minRevision ?? 0, this.lastVerifiedFeedRevision ?? 0, persistedRevision)
             if (verified.revision < minRev) {
               throw new Error(chinese
                 ? `检测到旧版本更新清单重放（revision ${String(verified.revision)} < ${String(minRev)}），已拒绝应用。`
                 : `Rejected replayed enterprise update feed (revision ${String(verified.revision)} < ${String(minRev)}).`)
             }
             this.lastVerifiedFeedRevision = verified.revision
+            if (verified.revision > persistedRevision) {
+              try {
+                writeAtomicFile(revisionFile, JSON.stringify({ scope: revisionScopeKey, revision: verified.revision }))
+              } catch (_persistRevErr) {
+                // In-memory floor remains active if download directory is transiently unwritable.
+              }
+            }
           }
         }
         const isIntranetHttp = policyUsesIntranetHttp || feedUsesIntranetHttp
@@ -1414,6 +1443,10 @@ export class ProUpdater {
       stopAttempted = true
       await this.options.stopRuntimeForUpdate()
       if (process.platform === 'win32') {
+        // Re-verify SHA-256 right before spawning to minimize TOCTOU window after runtime shutdown.
+        if (!isValidSha256(info.sha256) || (await sha256File(installerFile)) !== info.sha256.trim().toLowerCase()) {
+          throw new Error(chinese ? '安装包 SHA-256 复核失败，已拒绝执行。' : 'Installer SHA-256 re-verification failed; refusing to run.')
+        }
         writePendingInstall(this.options.downloadDir, {
           targetVersion: version,
           fromVersion: this.options.currentVersion,
@@ -1474,7 +1507,7 @@ export class ProUpdater {
     accessSync(dirname(targetApp), constants.W_OK)
     const stageDir = join(dirname(targetApp), `.dsmatrix-update-${randomUUID().slice(0, 8)}`)
     const mountDir = join(stageDir, 'image')
-    mkdirSync(stageDir, { recursive: true })
+    mkdirSync(stageDir, { recursive: true, mode: 0o700 })
     let mounted = false
     try {
       await runExec('/usr/bin/hdiutil', ['attach', '-readonly', '-nobrowse', '-mountpoint', mountDir, image], { timeout: 120_000 })

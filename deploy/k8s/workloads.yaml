@@ -75,6 +75,7 @@ spec:
                 name: dsmatrix-server-secrets
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ['ALL']
           readinessProbe:
@@ -92,10 +93,15 @@ spec:
           volumeMounts:
             - name: server-data
               mountPath: /data
+            - name: tmp
+              mountPath: /tmp
       volumes:
         - name: server-data
           persistentVolumeClaim:
             claimName: dsmatrix-server-data
+        - name: tmp
+          emptyDir:
+            sizeLimit: 128Mi
 ---
 apiVersion: v1
 kind: Service
@@ -234,8 +240,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: dsmatrix-runner
-        app.kubernetes.io/managed-by: dsmatrix-orchestrator
-        app.kubernetes.io/component: workspace
+        app.kubernetes.io/component: runner
     spec:
       serviceAccountName: dsmatrix-workspace
       automountServiceAccountToken: false
@@ -268,11 +273,23 @@ spec:
                 name: dsmatrix-runner-secrets
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ['ALL']
+          livenessProbe:
+            exec:
+              command: ['sh', '-c', 'test -d /data/runner && kill -0 1']
+            initialDelaySeconds: 15
+            periodSeconds: 30
           volumeMounts:
             - name: runner-data
               mountPath: /data/runner
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
   volumeClaimTemplates:
     - metadata:
         name: runner-data
@@ -333,6 +350,7 @@ spec:
                   key: token
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ['ALL']
           readinessProbe:
@@ -341,14 +359,25 @@ spec:
               port: http
             initialDelaySeconds: 3
             periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
           volumeMounts:
             - name: dshm
               mountPath: /dev/shm
+            - name: tmp
+              mountPath: /tmp
       volumes:
         - name: dshm
           emptyDir:
             medium: Memory
             sizeLimit: 1Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 512Mi
 ---
 apiVersion: v1
 kind: Service

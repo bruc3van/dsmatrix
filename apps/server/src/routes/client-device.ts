@@ -4,7 +4,7 @@ import { isLoopbackRedirect } from '../auth.ts'
 import { GATEWAY_KEY_RENEW_BEFORE_MS } from '../compose.ts'
 import { newId, sha256 } from '../crypto.ts'
 import { retryTransaction } from '../db.ts'
-import { cookies, HttpError, readForm, readJson, readJsonObject, redirect, type Router, sendHtml, sendJson, sendJsonCompressed, setCookie } from '../http.ts'
+import { cookies, HttpError, readForm, readJson, readJsonObject, redirect, type Router, sendHtml, sendJson, setCookie } from '../http.ts'
 import { KB_DEVICE_TOKEN_RENEW_BEFORE_MS } from '../knowledge-store.ts'
 import { SKILL_DEVICE_TOKEN_RENEW_BEFORE_MS } from '../market.ts'
 import { deviceVerifyPage, messagePage, signInPage } from '../pages.ts'
@@ -62,7 +62,7 @@ export function registerClientDeviceRoutes(router: Router, app: AppContext): voi
     // One real provider and no local password / development login: go straight to it.
     if (methods.length === 1 && methods[0] !== undefined && methods[0].id !== 'dev' && methods[0].id !== 'password') { redirect(res, await auth.redirectTo(methods[0].id, flow)); return }
     const branding = tenantBranding(tenant)
-    sendHtml(res, 200, signInPage({ organization: tenant.name, ...branding !== undefined && { branding }, flowId: flow.id, methods, devLogin: config.devLogin, passwordLogin, audience: 'client', lang, host: host() }))
+    sendHtml(res, 200, signInPage({ organization: tenant.name, ...branding !== undefined && { branding }, flowId: flow.id, methods, devLogin: config.devLogin, passwordLogin, audience: 'client', lang, host: host() }), { allowLoopbackFormRedirect: true })
   })
 
   router.get(API.deviceVerify, async (ctx) => {
@@ -494,7 +494,7 @@ export function registerClientDeviceRoutes(router: Router, app: AppContext): voi
     if (recorded > 0 && served?.served_fingerprint !== fingerprint) {
       await store.audit({ actorType: 'device', actorId: person.id, action: 'desired-state.served', target: deviceId, detail: { revision: signed.payload.revision } })
     }
-    await sendJsonCompressed(ctx.req, ctx.res, 200, signed)
+    sendJson(ctx.res, 200, signed)
   })
 
   router.get(API.watch, async (ctx) => {

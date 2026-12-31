@@ -50,9 +50,9 @@ const EXCLUDED_DATA_NOTICE_EN = [
 const SHARED_SECRET_DLP_ENGINE = compileDlpEngine(BUILTIN_HIGH_CONFIDENCE_DLP_RULES)
 const DSMATRIX_TOKEN_RE = /\b(?:sk|kb)-dsmatrix-[A-Za-z0-9._-]{4,}/gu
 const URL_USERINFO_RE = /([a-z][a-z0-9+.-]*:\/\/)(?!<REDACTED_AUTH>@|\[REDACTED:)[^/\s@?#]+@/giu
-const HEADER_SECRET_RE = /(["']?\b(?:Set-)?Cookie|X-DSMatrix-(?:Device-Proof|Runner-Lease)\b["']?\s*:\s*)(?!<REDACTED_SECRET>|\[redacted\])(?:"[^"\r\n]{1,512}"|'[^'\r\n]{1,512}'|[^\r\n"}]+)/giu
+const HEADER_SECRET_RE = /(["']?\b(?:Authorization|(?:Set-)?Cookie|X-DSMatrix-(?:Device-Proof|Runner-Lease))\b["']?\s*:\s*)(?!<REDACTED_SECRET>|\[redacted\])(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\r\n"}]+)/giu
 const SESSION_COOKIE_KV_RE = /\b(dsh-(?:desktop-session|auth-[a-z0-9_-]*)=)(?!<REDACTED>)[^&#\s"'<>)\]},;]+/giu
-const KV_SECRET_RE = /(["']?\b[A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|hmac[_-]?key|password|passwd|secret|id[_-]?token|token)\b["']?\s*[:=]\s*)(?!<REDACTED|\[REDACTED:)(?:"([^"\r\n]{1,512})"|'([^'\r\n]{1,512})'|([^\s&,;"'}\]]{1,512}))/giu
+const KV_SECRET_RE = /(["']?\b[A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|hmac[_-]?key|password|passwd|secret|id[_-]?token|token)\b["']?\s*[:=]\s*)(?!<REDACTED|\[REDACTED:)(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s&,;"'}\]]+))/giu
 const URL_QUERY_PARAM_RE = /([?&#](?:token|access_token|refresh_token|key|api_key|apikey|secret|sig|signature|auth|code|session|jwt|password)=)(?!<REDACTED>)([^&#\s"'<>)\]},;]+)/giu
 
 const WIN_USER_HOME_RE = /[A-Za-z]:\\{1,2}Users\\{1,2}[^\\/:*?"<>|\s]+/giu
@@ -176,9 +176,9 @@ export function createRedactor(options: RedactorOptions): Redactor {
       bump('secret')
       return `${scheme}<REDACTED_AUTH>@`
     })
-    text = text.replace(HEADER_SECRET_RE, (_m, name: string, sep: string) => {
+    text = text.replace(HEADER_SECRET_RE, (_m, name: string) => {
       bump('secret')
-      return `${name}${sep}<REDACTED_SECRET>`
+      return `${name}<REDACTED_SECRET>`
     })
     text = text.replace(SESSION_COOKIE_KV_RE, (_m, prefix: string) => {
       bump('secret')

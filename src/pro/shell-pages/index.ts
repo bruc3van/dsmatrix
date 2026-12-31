@@ -432,7 +432,7 @@ export function renderEnterpriseLoginHtml(opts: ShellEnterpriseLoginPayload): st
         <div class="actions">
           ${showPersonal ? `<button type="button" id="personal-btn">${zh ? '切换个人模式' : 'Switch to personal'}</button>` : ''}
           <button type="button" id="cancel-btn" hidden>${zh ? '取消等待' : 'Cancel'}</button>
-          <button type="button" class="primary" id="connect-btn">${primaryLabel}</button>
+          <button type="button" class="primary" id="connect-btn">${escapeHtml(primaryLabel)}</button>
         </div>
       </footer>
     </main>
@@ -599,8 +599,8 @@ export function renderUpdateDialogHtml(opts: ShellUpdatePayload): string {
         ${backgroundHint}
         ${downloading ? `<div class="progress"><div id="progress-fill" style="width:${String(Math.max(4, percent))}%"></div></div>` : ''}
         <div class="actions">
-          ${mandatory && !manualInstall ? '' : `<button type="button" id="later-btn"${installing ? ' disabled' : ''}>${laterLabel}</button>`}
-          <button type="button" class="primary" id="install-btn"${busy ? ' disabled' : ''}>${installLabel}</button>
+          ${mandatory && !manualInstall ? '' : `<button type="button" id="later-btn"${installing ? ' disabled' : ''}>${escapeHtml(laterLabel)}</button>`}
+          <button type="button" class="primary" id="install-btn"${busy ? ' disabled' : ''}>${escapeHtml(installLabel)}</button>
         </div>
       </footer>
     </main>

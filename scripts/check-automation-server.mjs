@@ -106,6 +106,7 @@ describe('automation server (phase 1)', () => {
         DSMATRIX_UPSTREAM_KEY: 'fake-upstream-key',
         DSMATRIX_BOOTSTRAP_TOKEN: 'boot-auto-test',
         DSMATRIX_DEV_LOGIN: '1',
+        DSMATRIX_ALLOW_PRIVATE_ENDPOINTS: '1',
         DSMATRIX_KNOWLEDGE_DIR: join(work, 'kb-blobs'),
         DSMATRIX_ARTIFACTS_DIR: join(work, 'artifact-blobs'),
         DSMATRIX_CLIENT_RELEASES_DIR: join(work, 'client-releases'),

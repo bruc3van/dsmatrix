@@ -1,8 +1,9 @@
 diff --git a/apps/desktop/installer/extract-report.h b/apps/desktop/installer/extract-report.h
+index cdfbbad22b..606e86eade 100644
 --- a/apps/desktop/installer/extract-report.h
 +++ b/apps/desktop/installer/extract-report.h
-@@ -114,7 +114,7 @@
-
+@@ -114,7 +114,7 @@ inline std::wstring Headline(int code, const std::wstring& output, const std::ws
+ 
  inline std::wstring Compose(int code, const std::wstring& archive, const std::wstring& destination, const std::wstring& output,
                              const std::wstring& timestamp, const std::wstring& windowsVersion) {
 -    std::wstring report = L"DeepSeek Harness installer: extraction failed\r\n";
@@ -11,9 +12,10 @@ diff --git a/apps/desktop/installer/extract-report.h b/apps/desktop/installer/ex
      report += L"Result: " + DescribeResult(code) + L"\r\n";
      report += L"Archive: " + archive + L"\r\n";
 diff --git a/apps/desktop/installer/pages.nsh b/apps/desktop/installer/pages.nsh
+index 20c1cafbdd..da3ff1f473 100644
 --- a/apps/desktop/installer/pages.nsh
 +++ b/apps/desktop/installer/pages.nsh
-@@ -150,6 +150,7 @@
+@@ -150,6 +150,7 @@ Function InstallerCreate
          System::Call '$PLUGINSDIR\window-frame.dll::InstallerPresentWelcome(p $HWNDPARENT) i.r0 ?c'
      ${EndIf}
      nsDialogs::Show
@@ -21,7 +23,7 @@ diff --git a/apps/desktop/installer/pages.nsh b/apps/desktop/installer/pages.nsh
      ${NSD_KillTimer} InstallerValidateEditedPath
      ${NSD_FreeImage} $InstallerImage
      ${NSD_FreeImage} $InstallerEditFrameBitmap
-@@ -197,6 +198,8 @@
+@@ -197,6 +198,8 @@ Function InstallerFinishLeave
              StrCpy $0 "--updated"
          ${EndIf}
          ClearErrors
@@ -30,7 +32,7 @@ diff --git a/apps/desktop/installer/pages.nsh b/apps/desktop/installer/pages.nsh
          ${If} ${UAC_IsAdmin}
              ; An explicitly elevated installer must still launch through the user's shell.
              ${StdUtils.ExecShellAsUser} $1 "$INSTDIR\${APP_EXECUTABLE_FILENAME}" "open" "$0"
-@@ -332,8 +335,8 @@
+@@ -332,8 +335,8 @@ Function InstallerPaintButton
      ${EndIf}
      ${NSD_GetText} $R0 $R3
      System::Call 'user32::DrawTextW(p R4, w R3, i -1, p R2, i 0x25)'
@@ -42,9 +44,10 @@ diff --git a/apps/desktop/installer/pages.nsh b/apps/desktop/installer/pages.nsh
          System::Call 'user32::DrawFocusRect(p R4, p R2)'
      ${EndIf}
 diff --git a/apps/desktop/installer/restart-banner.h b/apps/desktop/installer/restart-banner.h
+index e9d403b514..83a8c438e9 100644
 --- a/apps/desktop/installer/restart-banner.h
 +++ b/apps/desktop/installer/restart-banner.h
-@@ -113,7 +113,7 @@
+@@ -113,7 +113,7 @@ static void InstallerStyleRestartBanner(HWND window, LPCWSTR text,
          (outer.top + outer.bottom - newHeight) / 2, newWidth, newHeight, SWP_NOACTIVATE | SWP_NOZORDER);
      const HWND title = GetDlgItem(window, restart_banner::titleId);
      SetWindowLongPtrW(title, GWL_STYLE, (GetWindowLongPtrW(title, GWL_STYLE) & ~SS_TYPEMASK) | SS_LEFT | SS_NOPREFIX);
@@ -54,9 +57,10 @@ diff --git a/apps/desktop/installer/restart-banner.h b/apps/desktop/installer/re
      SetWindowPos(title, nullptr, padding + iconSize + gap, (height - textHeight) / 2,
          width - 2 * padding - gap - iconSize, titleHeight, SWP_NOZORDER | SWP_SHOWWINDOW);
 diff --git a/apps/desktop/installer/restart-status.h b/apps/desktop/installer/restart-status.h
+index d19ea79921..8d41ac591d 100644
 --- a/apps/desktop/installer/restart-status.h
 +++ b/apps/desktop/installer/restart-status.h
-@@ -122,7 +122,7 @@
+@@ -122,7 +122,7 @@ extern "C" void CALLBACK ShowRestartStatusW(HWND, HINSTANCE instance, LPWSTR raw
      layout.dialog.cy = 50;
      HWND window = CreateDialogIndirectParamW(instance, &layout.dialog, nullptr, restart_status::Dialog, 0);
      if (!window) return;
@@ -66,10 +70,11 @@ diff --git a/apps/desktop/installer/restart-status.h b/apps/desktop/installer/re
      HWND image = CreateWindowW(L"STATIC", L"", style | SS_ICON, 0,0,0,0, window,
          reinterpret_cast<HMENU>(restart_banner::iconId), instance, nullptr);
 diff --git a/apps/desktop/installer/uninstall-report.h b/apps/desktop/installer/uninstall-report.h
+index 32c685593d..2d077fb6ba 100644
 --- a/apps/desktop/installer/uninstall-report.h
 +++ b/apps/desktop/installer/uninstall-report.h
 @@ -6,7 +6,7 @@
-
+ 
  namespace uninstall_report {
  struct Session {
 -    std::wstring text = L"DeepSeek Harness uninstall report\r\n";
@@ -78,9 +83,10 @@ diff --git a/apps/desktop/installer/uninstall-report.h b/apps/desktop/installer/
      bool issues = false;
      bool mainBlocked = false;
 diff --git a/apps/desktop/installer/uninstall.nsh b/apps/desktop/installer/uninstall.nsh
+index 151d9c7b04..1be44d282b 100644
 --- a/apps/desktop/installer/uninstall.nsh
 +++ b/apps/desktop/installer/uninstall.nsh
-@@ -34,7 +34,7 @@
+@@ -34,7 +34,7 @@ Function un.BeginCleanup
    InitPluginsDir
    File "/oname=$PLUGINSDIR\window-frame.dll" "${INSTALLER_BUILD_DIR}\window-frame.dll"
    System::Call 'kernel32::GetCurrentProcessId() i.r0'
@@ -89,7 +95,7 @@ diff --git a/apps/desktop/installer/uninstall.nsh b/apps/desktop/installer/unins
    System::Call '$PLUGINSDIR\window-frame.dll::UninstallBegin(w "$UnReportPath") p.r0 ?c'
    StrCpy $UnSession $0
    ${If} $UnSession == 0
-@@ -144,10 +144,12 @@
+@@ -144,10 +144,12 @@ FunctionEnd
  ; Upgrade replacement retains integrations; KEEP_APP_DATA controls only user data.
  !define /ifndef DSH_COMMAND_ENVIRONMENT_KEY "Environment"
  !define /ifndef DSH_COMMAND_OWNER_KEY "Software\DeepSeekHarness\Command"
@@ -103,18 +109,17 @@ diff --git a/apps/desktop/installer/uninstall.nsh b/apps/desktop/installer/unins
      Return
    ${EndIf}
    ReadRegStr $0 SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" InstallLocation
-@@ -174,12 +176,22 @@
+@@ -174,12 +176,21 @@ Function un.CleanRegistration
      StrCpy $UnRegistrationEligible 1
  FunctionEnd
-
-+; Remove the old dsh:// handler during an upgrade without touching the new dsmatrix:// handler.
+ 
++; Remove the old dsh:// handler during an upgrade using native NSIS without invoking PowerShell.
 +Function un.CleanLegacyProtocol
-+  InitPluginsDir
-+  File /oname=$PLUGINSDIR\uninstall-registration.ps1 "${__FILEDIR__}\..\scripts\uninstall-registration.ps1"
-+  Delete "$PLUGINSDIR\legacy-protocol-report.txt"
-+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\uninstall-registration.ps1" -Directory "$INSTDIR" -ExecutableName "${APP_EXECUTABLE_FILENAME}" -EnvironmentKey "${DSH_COMMAND_ENVIRONMENT_KEY}" -OwnerKey "${DSH_COMMAND_OWNER_KEY}" -ProtocolKey "${DSH_PROTOCOL_KEY}" -LegacyProtocolKey "${DSH_LEGACY_PROTOCOL_KEY}" -ReportPath "$PLUGINSDIR\legacy-protocol-report.txt" -MutexName "${DSH_COMMAND_MUTEX}" -LegacyProtocolOnly'
-+  Pop $0
-+  Pop $1
++  ReadRegStr $0 HKCU "${DSH_LEGACY_PROTOCOL_KEY}\shell\open\command" ""
++  StrCpy $1 '"$INSTDIR\${APP_EXECUTABLE_FILENAME}" "%1"'
++  ${If} $0 == $1
++    DeleteRegKey HKCU "${DSH_LEGACY_PROTOCOL_KEY}"
++  ${EndIf}
 +FunctionEnd
 +
  Function un.RunRegistrationCleanup
@@ -128,9 +133,10 @@ diff --git a/apps/desktop/installer/uninstall.nsh b/apps/desktop/installer/unins
    Pop $1
    System::Call '$PLUGINSDIR\window-frame.dll::UninstallImport(p $UnSession, w "$PLUGINSDIR\registration-report.txt") ?c'
 diff --git a/apps/desktop/installer/window-frame.cpp b/apps/desktop/installer/window-frame.cpp
+index 210f11b2f9..2b08826e54 100644
 --- a/apps/desktop/installer/window-frame.cpp
 +++ b/apps/desktop/installer/window-frame.cpp
-@@ -294,7 +294,7 @@
+@@ -294,7 +294,7 @@ static LRESULT DrawFinishControl(const ProgressPage& page, NMCUSTOMDRAW& draw) {
      SelectObject(dc,checkbox ? page.launchFont : page.finishFont);
      if (checkbox) rect.left += MulDiv(34,page.dpi,96);
      DrawTextW(dc,caption,-1,&rect,DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | (checkbox ? DT_LEFT : DT_CENTER));
@@ -140,9 +146,10 @@ diff --git a/apps/desktop/installer/window-frame.cpp b/apps/desktop/installer/wi
      return CDRF_SKIPDEFAULT;
  }
 diff --git a/apps/desktop/scripts/uninstall-registration.ps1 b/apps/desktop/scripts/uninstall-registration.ps1
+index 6dd01815d6..ea5d832ab9 100644
 --- a/apps/desktop/scripts/uninstall-registration.ps1
 +++ b/apps/desktop/scripts/uninstall-registration.ps1
-@@ -4,6 +4,7 @@
+@@ -4,6 +4,7 @@ param([Parameter(Mandatory)][string]$Directory,
      [Parameter(Mandatory)][string]$EnvironmentKey,
      [Parameter(Mandatory)][string]$OwnerKey,
      [Parameter(Mandatory)][string]$ProtocolKey,
@@ -150,26 +157,10 @@ diff --git a/apps/desktop/scripts/uninstall-registration.ps1 b/apps/desktop/scri
      [Parameter(Mandatory)][string]$ReportPath,
      [string]$MutexName,
      [switch]$UnownedOnly,
-@@ -12,11 +13,12 @@
-     [string]$StartMenuLink,
-     [string]$UninstallKey,
-     [string]$LegacyUninstallKey,
--    [string]$UninstallerName)
-+    [string]$UninstallerName,
-+    [switch]$LegacyProtocolOnly)
- $ErrorActionPreference = 'Stop'
- . (Join-Path $PSScriptRoot 'command-path.ps1')
- $failures = [Collections.Generic.List[string]]::new()
--try {
-+if (-not $LegacyProtocolOnly) { try {
-     if (-not $MutexName -or $MutexName -eq 'default') {
-         $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-         $MutexName = 'Global\DeepSeekHarness.Command.' + $sid
-@@ -37,19 +39,25 @@
-     }
+@@ -38,17 +39,22 @@ try {
  } catch {
      $failures.Add("[unverified] Remove owned command registration`r`nHKCU\$EnvironmentKey [Path]`r`nHKCU\$OwnerKey`r`nCode: $($_.Exception.HResult)`r`nReason: $($_.Exception.Message)")
--}
+ }
 -if (-not $UnownedOnly) { try {
 -    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($ProtocolKey + '\shell\open\command')
 -    try { $registered = if ($key) { $key.GetValue('') } else { $null } }
@@ -177,14 +168,8 @@ diff --git a/apps/desktop/scripts/uninstall-registration.ps1 b/apps/desktop/scri
 -    $expected = '"' + (Join-Path $Directory $ExecutableName) + '" "%1"'
 -    if ($registered -eq $expected) {
 -        [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($ProtocolKey, $false)
--    }
--} catch {
--    $failures.Add("[unverified] Remove protocol registration`r`nHKCU\$ProtocolKey`r`nCode: $($_.Exception.HResult)`r`nReason: $($_.Exception.Message)")
- } }
--foreach ($uninstallEntry in @($UninstallKey, $LegacyUninstallKey)) {
 +if (-not $UnownedOnly) {
-+    $protocolKeys = if ($LegacyProtocolOnly) { @($LegacyProtocolKey) } else { @($ProtocolKey, $LegacyProtocolKey) }
-+    foreach ($protocolKey in $protocolKeys) {
++    foreach ($protocolKey in @($ProtocolKey, $LegacyProtocolKey)) {
 +        if (-not $protocolKey) { continue }
 +        try {
 +            $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($protocolKey + '\shell\open\command')
@@ -197,29 +182,11 @@ diff --git a/apps/desktop/scripts/uninstall-registration.ps1 b/apps/desktop/scri
 +        } catch {
 +            $failures.Add("[unverified] Remove protocol registration`r`nHKCU\$protocolKey`r`nCode: $($_.Exception.HResult)`r`nReason: $($_.Exception.Message)")
 +        }
-+    }
+     }
+-} catch {
+-    $failures.Add("[unverified] Remove protocol registration`r`nHKCU\$ProtocolKey`r`nCode: $($_.Exception.HResult)`r`nReason: $($_.Exception.Message)")
+-} }
 +}
-+if (-not $LegacyProtocolOnly) { foreach ($uninstallEntry in @($UninstallKey, $LegacyUninstallKey)) {
+ foreach ($uninstallEntry in @($UninstallKey, $LegacyUninstallKey)) {
      if (-not $uninstallEntry) { continue }
      try {
-         $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($uninstallEntry)
-@@ -68,8 +76,8 @@
-     } catch {
-         $failures.Add("[unverified] Inspect or remove uninstall entry`r`nHKCU\$uninstallEntry [UninstallString]`r`nCode: $($_.Exception.HResult)`r`nReason: $($_.Exception.Message)")
-     }
--}
--foreach ($link in @($DesktopLink, $StartMenuLink)) {
-+} }
-+if (-not $LegacyProtocolOnly) { foreach ($link in @($DesktopLink, $StartMenuLink)) {
-     if (-not $link) { continue }
-     try {
-         if ([IO.Path]::GetExtension($link) -ne '.lnk' -or -not (Test-Path -LiteralPath $link -PathType Leaf)) { continue }
-@@ -80,7 +88,7 @@
-     } catch {
-         $failures.Add("[unverified] Remove shortcut: $link`r`nReason: $($_.Exception.Message)")
-     }
--}
-+} }
- if ($failures.Count) {
-     [IO.File]::WriteAllText($ReportPath, ($failures -join "`r`n`r`n"), [Text.UTF8Encoding]::new($true))
-     exit 1

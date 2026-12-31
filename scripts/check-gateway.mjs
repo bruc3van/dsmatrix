@@ -130,7 +130,7 @@ const vendorUrl = 'http://127.0.0.1:' + String(vendor.address().port) + '/v1'
 
 const config = loadConfig({
   DSMATRIX_PUBLIC_URL: 'http://127.0.0.1', DSMATRIX_SERVER_SECRET: 'x'.repeat(40), PORT: '0', HOST: '127.0.0.1',
-  DSMATRIX_TENANT_ID: 'acme', DSMATRIX_TENANT_NAME: 'Acme', DSMATRIX_DEV_LOGIN: '1', DSMATRIX_BOOTSTRAP_TOKEN: 'bootstrap-secret',
+  DSMATRIX_TENANT_ID: 'acme', DSMATRIX_TENANT_NAME: 'Acme', DSMATRIX_DEV_LOGIN: '1', DSMATRIX_ALLOW_PRIVATE_ENDPOINTS: '1', DSMATRIX_BOOTSTRAP_TOKEN: 'bootstrap-secret',
   DSMATRIX_GATEWAY: 'direct', DSMATRIX_UPSTREAM_URL: 'http://127.0.0.1:' + String(upstream.address().port) + '/v1', DSMATRIX_UPSTREAM_KEY: 'sk-real-upstream',
 })
 // DSMATRIX_CHECK_DATABASE_URL=postgres://… runs the same checks against PostgreSQL (an empty database).
@@ -789,7 +789,7 @@ try {
     await new Promise(resolve => idleUpstream.listen(0, '127.0.0.1', resolve))
     const idleConfig = loadConfig({
       DSMATRIX_PUBLIC_URL: 'http://127.0.0.1', DSMATRIX_SERVER_SECRET: 'y'.repeat(40), PORT: '0', HOST: '127.0.0.1',
-      DSMATRIX_TENANT_ID: 'idle-acme', DSMATRIX_TENANT_NAME: 'Idle Acme', DSMATRIX_DEV_LOGIN: '1', DSMATRIX_BOOTSTRAP_TOKEN: 'idle-bootstrap',
+      DSMATRIX_TENANT_ID: 'idle-acme', DSMATRIX_TENANT_NAME: 'Idle Acme', DSMATRIX_DEV_LOGIN: '1', DSMATRIX_ALLOW_PRIVATE_ENDPOINTS: '1', DSMATRIX_BOOTSTRAP_TOKEN: 'idle-bootstrap',
       DSMATRIX_GATEWAY: 'direct', DSMATRIX_GATEWAY_MAX_CONCURRENT: '1', DSMATRIX_GATEWAY_STREAM_IDLE_TIMEOUT_MS: '180',
       DSMATRIX_UPSTREAM_URL: 'http://127.0.0.1:' + String(idleUpstream.address().port) + '/v1', DSMATRIX_UPSTREAM_KEY: 'sk-idle-upstream',
     })

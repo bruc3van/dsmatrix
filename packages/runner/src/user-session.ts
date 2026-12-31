@@ -419,6 +419,14 @@ export class UserSessionClient {
 
   async refreshEnrollmentKeys(): Promise<boolean> {
     try {
+      const allowInsecure = process.env['DSMATRIX_RUNNER_ALLOW_INSECURE_KEY_REFRESH'] === '1'
+      const parsedOrigin = new URL(this.state.serverUrl)
+      const host = parsedOrigin.hostname.toLowerCase().replace(/^\[|\]$/gu, '')
+      const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1'
+      if (parsedOrigin.protocol !== 'https:' && !isLoopback && !allowInsecure) {
+        console.warn('[dsmatrix-runner] skipping enrollment key refresh over non-loopback plaintext HTTP; use HTTPS or set DSMATRIX_RUNNER_ALLOW_INSECURE_KEY_REFRESH=1 on a trusted isolated network')
+        return false
+      }
       const res = await this.fetchImpl(this.state.serverUrl + API.enrollment, {
         method: 'GET',
         headers: { [PROTOCOL_HEADER]: String(PROTOCOL_VERSION) },
@@ -433,6 +441,13 @@ export class UserSessionClient {
         && typeof (k as Record<string, unknown>)['publicKey'] === 'string',
       )
       if (nextKeys.length === 0) return false
+      if (this.state.keys.length > 0 && !allowInsecure) {
+        const pinned = new Set(this.state.keys.map((k) => `${k.keyId}:${k.publicKey}`))
+        if (!nextKeys.some((k) => pinned.has(`${k.keyId}:${k.publicKey}`))) {
+          console.warn('[dsmatrix-runner] skipping enrollment key refresh: incoming key set has no overlap with currently pinned organisation keys')
+          return false
+        }
+      }
       this.state = { ...this.state, keys: nextKeys }
       if (this.stateFile !== undefined && this.masterKey !== undefined) {
         writeUserSealedState(this.stateFile, this.state, this.masterKey)

@@ -144,8 +144,11 @@ export async function safeOutboundFetch(
 
   return new Promise<Response>((resolveRes, rejectRes) => {
     let settled = false
+    let activeRes: http.IncomingMessage | undefined
     const onAbort = (): void => {
-      req.destroy(init.signal?.reason instanceof Error ? init.signal.reason : new Error('request_aborted'))
+      const reason = init.signal?.reason instanceof Error ? init.signal.reason : new Error('request_aborted')
+      req.destroy(reason)
+      activeRes?.destroy(reason)
     }
     const cleanupAbort = (): void => {
       init.signal?.removeEventListener('abort', onAbort)
@@ -159,6 +162,7 @@ export async function safeOutboundFetch(
       lookup: createPinnedSafeLookup(),
       ...(isHttps && net.isIP(cleanHost) === 0 ? { servername: cleanHost } : {}),
     }, (res) => {
+      activeRes = res
       const status = res.statusCode ?? 0
       if (status >= 300 && status < 400 && init.redirect !== 'manual') {
         res.resume()

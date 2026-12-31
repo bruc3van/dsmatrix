@@ -26,6 +26,7 @@ export async function runGatewayAndSetupPhase(ctx) {
       ...(kind === 'direct' ? { DSMATRIX_UPSTREAM_URL: upstream.url + '/v1', DSMATRIX_UPSTREAM_KEY: 'sk-up' } : {}),
       DSMATRIX_BOOTSTRAP_TOKEN: 'boot-kb-' + kind,
       DSMATRIX_DEV_LOGIN: '1',
+      DSMATRIX_ALLOW_PRIVATE_ENDPOINTS: '1',
       DSMATRIX_KNOWLEDGE_DIR: modeDir,
     })
     const modeDb = await openDb(modeDbUrl)

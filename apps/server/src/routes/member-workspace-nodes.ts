@@ -7,7 +7,7 @@ import { newId } from '../crypto.ts'
 import { retryTransaction } from '../db.ts'
 import { cookies, HttpError, redirect, type Router, sendHtml, sendJson, setCookie } from '../http.ts'
 import { AUTH_PAGES_CSS, messagePage, pageLanguage } from '../pages.ts'
-import { renderVncTakeoverPage, VNC_VIEWER_CSP, VNC_VIEWER_CSS, VNC_VIEWER_JS } from '../vnc-page.ts'
+import { buildVncViewerCsp, renderVncTakeoverPage, VNC_VIEWER_CSS, VNC_VIEWER_JS } from '../vnc-page.ts'
 import { signVncLaunchTicket, verifyVncLaunchTicket, VNC_SESSION_COOKIE, type VncLaunchTicketPayload, vncSessionCookieName, WEB_COOKIE } from '../web-proxy.ts'
 import { API, type ComputerNodeRecord, type DeviceKind, ON_DEMAND_CLOUD_WORKSPACE_NODE_ID, type PersonalScheduleSyncChunkRequest, type PersonalScheduleSyncRequest, type ScheduleKind, type WebWorkspaceKind } from '@dsmatrix/protocol'
 
@@ -394,7 +394,7 @@ export function registerMemberWorkspaceNodesRoutes(router: Router, app: AppConte
     ctx.res.writeHead(200, {
       'content-type': 'text/html; charset=utf-8',
       'cache-control': 'no-store',
-      'content-security-policy': VNC_VIEWER_CSP,
+      'content-security-policy': buildVncViewerCsp(config.publicUrl),
       'x-content-type-options': 'nosniff',
       'x-frame-options': 'DENY',
     })

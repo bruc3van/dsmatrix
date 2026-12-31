@@ -47,7 +47,7 @@ COPY packages/im-adapters/package.json packages/im-adapters/package.json
 COPY packages/im-gateway/package.json packages/im-gateway/package.json
 COPY apps/server/package.json apps/server/package.json
 COPY apps/console/package.json apps/console/package.json
-RUN pnpm install --frozen-lockfile --prod --filter "@dsmatrix/server..." \
+RUN pnpm install --frozen-lockfile --prod --no-optional --filter "@dsmatrix/server..." \
   && addgroup -S -g 10001 dsmatrix && adduser -S -u 10001 -G dsmatrix dsmatrix && mkdir -p /data && chown 10001:10001 /data
 COPY LICENSE NOTICE LICENSE.zh.md ./
 COPY packages/protocol packages/protocol

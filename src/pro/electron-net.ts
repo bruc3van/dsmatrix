@@ -296,11 +296,26 @@ export function createElectronNet(deps: ElectronNetDeps) {
       return { ok: false, output: 'bundled dsh CLI entry is unavailable' }
     }
     const settings = settingsStore.loadSettings()
+    const PLUGIN_CMD_ENV_ALLOWLIST = new Set([
+      'PATH', 'PATHEXT', 'SYSTEMROOT', 'SYSTEMDRIVE', 'COMSPEC', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR',
+      'USERPROFILE', 'HOME', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA',
+      'PROGRAMDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMW6432', 'COMMONPROGRAMFILES',
+      'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM', 'USER', 'LOGNAME', 'SHELL',
+      'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS', 'GIT_SSL_CAINFO', 'SSH_AUTH_SOCK', 'PNPM_HOME',
+      'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY',
+      'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR',
+      'DBUS_SESSION_BUS_ADDRESS', 'DISPLAY', 'WAYLAND_DISPLAY',
+    ])
     const baseEnv: NodeJS.ProcessEnv = {
-      ...process.env,
       ELECTRON_RUN_AS_NODE: '1',
       DSH_HOME: targetHome,
       DSH_TELEMETRY_DISABLED: '1',
+    }
+    for (const [k, v] of Object.entries(process.env)) {
+      const upper = k.toUpperCase()
+      if (v !== undefined && (PLUGIN_CMD_ENV_ALLOWLIST.has(upper) || upper.startsWith('NPM_CONFIG_'))) {
+        baseEnv[k] = v
+      }
     }
     const guardPath = resolvePluginManagerGuardPath(import.meta.url, process.resourcesPath, app.isPackaged)
     if (guardPath !== undefined) baseEnv['DSH_PRO_PLUGIN_MANAGER_GUARD'] = guardPath

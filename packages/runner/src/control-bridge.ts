@@ -21,7 +21,20 @@ import {
   RUNNER_LEASE_HEADER,
   RUNNER_PROOF_HEADER,
 } from '@dsmatrix/protocol'
+import { normalizeAndValidateArtifactRelPath } from './control-bridge-http.ts'
 import { extractAssistantReplyFromEventsJson } from './reply-extract.ts'
+
+const SAFE_APPROVAL_ID_RE = /^[A-Za-z0-9._-]{1,128}$/u
+
+function decodeSafeApprovalId(raw: string): string | undefined {
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(raw)
+  } catch {
+    return undefined
+  }
+  return SAFE_APPROVAL_ID_RE.test(decoded) ? decoded : undefined
+}
 
 export interface ControlBridgeOptions {
   runDir: string
@@ -159,6 +172,7 @@ export async function startControlBridge(options: ControlBridgeOptions): Promise
   }
 
   const upstreamSignal = (): AbortSignal => AbortSignal.any([bridgeAbort.signal, AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)])
+  const createdApprovalIds = new Set<string>()
   let finalAssistantReplyText: string | undefined
 
   const server = http.createServer((req, res) => {
@@ -203,8 +217,8 @@ export async function startControlBridge(options: ControlBridgeOptions): Promise
           sendJson(res, 400, { error: 'invalid_artifact_path' })
           return
         }
-        const relPath = (queryRelPath ?? headerRelPath ?? '').trim()
-        if (relPath === '') {
+        const relPath = normalizeAndValidateArtifactRelPath((queryRelPath ?? headerRelPath ?? '').trim())
+        if (relPath === undefined) {
           req.resume()
           sendJson(res, 400, { error: 'invalid_artifact_path' })
           return
@@ -294,17 +308,51 @@ export async function startControlBridge(options: ControlBridgeOptions): Promise
           signal: upstreamSignal(),
         })
         const respText = await upstream.text()
+        if (upstream.ok) {
+          let parsed: { id?: unknown } | undefined
+          try {
+            parsed = JSON.parse(respText) as { id?: unknown }
+          } catch (_invalidRespJson) {
+            // Non-JSON response does not register an approval id.
+          }
+          if (typeof parsed?.id === 'string' && SAFE_APPROVAL_ID_RE.test(parsed.id)) {
+            createdApprovalIds.add(parsed.id)
+          }
+        }
         res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') ?? 'application/json' })
         res.end(respText)
         return
       }
       const aprDecideMatch = /^\/approvals\/([^/]+)\/decision$/u.exec(reqUrl.pathname)
       if (req.method === 'POST' && aprDecideMatch !== null) {
+        const approvalId = decodeSafeApprovalId(aprDecideMatch[1] ?? '')
+        if (approvalId === undefined) {
+          req.resume()
+          sendJson(res, 400, { error: 'invalid_approval_id' })
+          return
+        }
         const raw = await readBody(req, 16 * 1024)
         const text = raw.toString('utf8')
-        const approvalId = aprDecideMatch[1] ?? ''
-        const pathWithQuery = `${API.runnerRuns}/${encodeURIComponent(options.runId)}/approvals/${approvalId}/decision`
-        const proof = createDeviceProof(privateKey, 'POST', pathWithQuery, Date.now(), text)
+        let parsedDecision: Record<string, unknown>
+        try {
+          const val: unknown = JSON.parse(text)
+          if (val === null || typeof val !== 'object' || Array.isArray(val)) throw new Error('bad_json')
+          parsedDecision = val as Record<string, unknown>
+        } catch {
+          sendJson(res, 400, { error: 'invalid_json' })
+          return
+        }
+        // Headless child processes may only cancel approvals created by this run, never approve or resume them.
+        if (parsedDecision['action'] !== 'cancel' || !createdApprovalIds.has(approvalId)) {
+          sendJson(res, 403, { error: 'approval_decision_forbidden' })
+          return
+        }
+        const sanitizedBody = JSON.stringify({
+          action: 'cancel',
+          ...(typeof parsedDecision['note'] === 'string' ? { note: parsedDecision['note'] } : {}),
+        })
+        const pathWithQuery = `${API.runnerRuns}/${encodeURIComponent(options.runId)}/approvals/${encodeURIComponent(approvalId)}/decision`
+        const proof = createDeviceProof(privateKey, 'POST', pathWithQuery, Date.now(), sanitizedBody)
         const upstream = await doFetch(baseUrl + pathWithQuery, {
           method: 'POST',
           headers: {
@@ -314,7 +362,7 @@ export async function startControlBridge(options: ControlBridgeOptions): Promise
             [RUNNER_PROOF_HEADER]: proof,
             [RUNNER_LEASE_HEADER]: options.leaseToken,
           },
-          body: text,
+          body: sanitizedBody,
           signal: upstreamSignal(),
         })
         const respText = await upstream.text()
@@ -324,9 +372,15 @@ export async function startControlBridge(options: ControlBridgeOptions): Promise
       }
       const aprGetMatch = /^\/approvals\/([^/]+)$/u.exec(reqUrl.pathname)
       if (req.method === 'GET' && aprGetMatch !== null) {
-        const approvalId = aprGetMatch[1] ?? ''
-        const qs = reqUrl.search
-        const pathWithQuery = `${API.runnerRuns}/${encodeURIComponent(options.runId)}/approvals/${approvalId}${qs}`
+        const approvalId = decodeSafeApprovalId(aprGetMatch[1] ?? '')
+        if (approvalId === undefined) {
+          sendJson(res, 400, { error: 'invalid_approval_id' })
+          return
+        }
+        const waitMsRaw = reqUrl.searchParams.get('waitMs')
+        const waitMs = waitMsRaw !== null && /^\d+$/u.test(waitMsRaw) ? Number(waitMsRaw) : undefined
+        const qs = waitMs !== undefined && Number.isSafeInteger(waitMs) ? `?waitMs=${String(waitMs)}` : ''
+        const pathWithQuery = `${API.runnerRuns}/${encodeURIComponent(options.runId)}/approvals/${encodeURIComponent(approvalId)}${qs}`
         const proof = createDeviceProof(privateKey, 'GET', pathWithQuery, Date.now(), '')
         const upstream = await doFetch(baseUrl + pathWithQuery, {
           method: 'GET',

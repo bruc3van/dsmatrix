@@ -116,7 +116,7 @@ function safeLogSanitize(text: string): string {
     .replace(/\bsk-[A-Za-z0-9_-]{16,}/gu, '<REDACTED_SECRET>')
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/gu, '<REDACTED_SECRET>')
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/giu, '$1 <REDACTED_SECRET>')
-    .replace(/(["']?\b(?:Set-)?Cookie|X-DSMatrix-(?:Device-Proof|Runner-Lease)\b["']?\s*:\s*)(?!<REDACTED_SECRET>|\[redacted\])(?:"[^"\r\n]{1,512}"|'[^'\r\n]{1,512}'|[^\r\n"}]+)/giu, '$1<REDACTED_SECRET>')
+    .replace(/(["']?\b(?:Authorization|(?:Set-)?Cookie|X-DSMatrix-(?:Device-Proof|Runner-Lease))\b["']?\s*:\s*)(?!<REDACTED_SECRET>|\[redacted\])(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\r\n"}]+)/giu, '$1<REDACTED_SECRET>')
     .replace(/\b(dsh-(?:desktop-session|auth-[a-z0-9_-]*)=)[^&#\s"'<>)\]},;]+/giu, '$1<REDACTED>')
     .replace(/([?&#](?:token|access_token|refresh_token|key|api_key|apikey|secret|sig|signature|auth|code|session|jwt|password)=)[^&#\s"'<>)\]},;]+/giu, '$1<REDACTED>')
     .replace(/\b([A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|hmac[_-]?key|password|passwd|secret|id[_-]?token|token))(\s*[:=]\s*)[^\s&,;"'}\]]+/giu, '$1$2<REDACTED_SECRET>')

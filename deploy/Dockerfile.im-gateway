@@ -31,8 +31,7 @@ COPY packages/im-adapters/src packages/im-adapters/src
 COPY packages/im-gateway/src packages/im-gateway/src
 
 RUN groupadd --system --gid 10001 dsmatrix \
-  && useradd --system --uid 10001 --gid 10001 --home-dir /tmp --no-create-home dsmatrix \
-  && chown -R 10001:10001 /repo
+  && useradd --system --uid 10001 --gid 10001 --home-dir /tmp --no-create-home dsmatrix
 
 USER 10001:10001
 

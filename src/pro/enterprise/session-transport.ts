@@ -32,7 +32,7 @@ import {
   type SessionFile,
 } from './session-helpers.ts'
 import { API, createDeviceProof, DEVICE_ID_HEADER, DEVICE_PROOF_HEADER, type EnrollResponse, OAUTH_CLIENT_ID, pkceChallenge, PROTOCOL_HEADER, PROTOCOL_VERSION, RUNNER_LEASE_HEADER, type TokenResponse } from '@dsmatrix/protocol'
-import { createPrivateKey, generateKeyPairSync, type KeyObject, randomBytes } from 'node:crypto'
+import { createPrivateKey, generateKeyPairSync, type KeyObject, randomBytes, timingSafeEqual } from 'node:crypto'
 import { readFileSync, rmSync, statSync } from 'node:fs'
 import { createServer, type Server, type ServerResponse } from 'node:http'
 import { hostname as osHostname } from 'node:os'
@@ -281,10 +281,36 @@ export class SessionTransport {
             'Waiting for browser sign-in timed out. Return to the client and sign in again; if the organisation sign-in page did not open, check your network or company VPN.'), 'sign-in timed out')))
         }, this.options.signInTimeoutMs ?? 5 * 60_000)
         signal?.addEventListener('abort', abort, { once: true })
+        const callbackHeaders = {
+          'content-type': 'text/html; charset=utf-8',
+          'cache-control': 'no-store',
+          'x-frame-options': 'DENY',
+          'x-content-type-options': 'nosniff',
+          'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+        }
+        const safeStateEqual = (candidate: string | null): boolean => {
+          if (candidate === null) return false
+          const a = Buffer.from(candidate, 'utf8')
+          const b = Buffer.from(state, 'utf8')
+          return a.length === b.length && timingSafeEqual(a, b)
+        }
         server = createServer((req, res) => {
-          const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+          const listenAddr = server?.address()
+          const listenPort = typeof listenAddr === 'object' && listenAddr !== null ? listenAddr.port : 0
+          const reqHost = typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : ''
+          if (reqHost !== '' && reqHost !== `127.0.0.1:${String(listenPort)}` && reqHost !== '127.0.0.1') {
+            res.writeHead(400).end()
+            return
+          }
+          let url: URL
+          try {
+            url = new URL(req.url ?? '/', 'http://127.0.0.1')
+          } catch {
+            res.writeHead(400).end()
+            return
+          }
           if (url.pathname !== '/callback') { res.writeHead(404).end(); return }
-          const stateMatched = url.searchParams.get('state') === state
+          const stateMatched = safeStateEqual(url.searchParams.get('state'))
           const callbackError = stateMatched ? url.searchParams.get('error') : null
           if (callbackError !== null) {
             const errorCode = url.searchParams.get('error_description') ?? callbackError
@@ -297,14 +323,14 @@ export class SessionTransport {
                 : errorCode === 'wrong_organization'
                   ? zh(this.options.chinese, '请使用公司指定的组织账号登录。', 'Please sign in with your organisation account.')
                   : signInRefusedMessage(this.options.chinese, errorCode)
-            res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
+            res.writeHead(200, callbackHeaders)
             res.end(CALLBACK_HTML(false, copy.failed, detail, copy.lang))
             cleanup()
             reject(new SessionError(errorCode === 'user_disabled' ? 'device-revoked' : 'sign-in-required', detail))
             return
           }
           const ok = stateMatched && url.searchParams.get('code') !== null
-          res.writeHead(ok ? 200 : 400, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
+          res.writeHead(ok ? 200 : 400, callbackHeaders)
           if (!ok) {
             res.end(CALLBACK_HTML(false, copy.failed, copy.failedDetail ?? '', copy.lang))
             return

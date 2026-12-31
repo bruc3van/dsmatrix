@@ -441,6 +441,9 @@ export function createMetering(
     let url: URL
     try { url = new URL(value.trim()) } catch { throw new HttpError(400, 'invalid_base_url') }
     if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new HttpError(400, 'invalid_base_url')
+    if (url.username !== '' || url.password !== '') {
+      throw new HttpError(400, 'invalid_base_url', 'Upstream URL must not embed credentials')
+    }
     return url.href.replace(/\/+$/, '')
   }
 

@@ -12,6 +12,8 @@ minimumReleaseAgeExclude:
 overrides:
   "@electron/get": 3.1.0
   koffi: 3.1.6
+  ejs: "^3.1.10"
+  "tiny-async-pool>semver": "^5.7.2"
 
 allowBuilds:
   '@deepseek-ai/dsh-subprocess-local': true

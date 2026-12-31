@@ -14,7 +14,9 @@
   },
   "dependencies": {
     "@dsmatrix/protocol": "workspace:*",
-    "@dsmatrix/security-policy": "workspace:*",
+    "@dsmatrix/security-policy": "workspace:*"
+  },
+  "optionalDependencies": {
     "playwright-core": "^1.49.0"
   },
   "engines": {

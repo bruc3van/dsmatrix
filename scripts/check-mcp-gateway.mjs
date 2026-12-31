@@ -137,7 +137,7 @@ await new Promise(resolve => upstreamLlm.listen(0, '127.0.0.1', resolve))
 
 const config = loadConfig({
   DSMATRIX_PUBLIC_URL: 'http://127.0.0.1', DSMATRIX_SERVER_SECRET: 'y'.repeat(40), PORT: '0', HOST: '127.0.0.1',
-  DSMATRIX_TENANT_ID: 'acme', DSMATRIX_TENANT_NAME: 'Acme', DSMATRIX_DEV_LOGIN: '1', DSMATRIX_BOOTSTRAP_TOKEN: 'bootstrap-secret',
+  DSMATRIX_TENANT_ID: 'acme', DSMATRIX_TENANT_NAME: 'Acme', DSMATRIX_DEV_LOGIN: '1', DSMATRIX_ALLOW_PRIVATE_ENDPOINTS: '1', DSMATRIX_BOOTSTRAP_TOKEN: 'bootstrap-secret',
   DSMATRIX_GATEWAY: 'direct', DSMATRIX_UPSTREAM_URL: 'http://127.0.0.1:' + String(upstreamLlm.address().port) + '/v1', DSMATRIX_UPSTREAM_KEY: 'sk-llm-upstream',
 })
 const app = await createApp({ config, db: await openDb(process.env.DSMATRIX_CHECK_DATABASE_URL ?? 'sqlite:' + join(work, 'server.sqlite')) })
@@ -740,6 +740,7 @@ try {
       DSMATRIX_SERVER_SECRET: 'm'.repeat(40),
       DSMATRIX_TENANT_ID: 'mcp-idle-org',
       DSMATRIX_DEV_LOGIN: '1',
+      DSMATRIX_ALLOW_PRIVATE_ENDPOINTS: '1',
       DSMATRIX_GATEWAY: 'direct',
       DSMATRIX_GATEWAY_MAX_CONCURRENT: '1',
       DSMATRIX_GATEWAY_STREAM_IDLE_TIMEOUT_MS: '250',

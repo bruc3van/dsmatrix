@@ -240,9 +240,12 @@ trap cleanup_tmp EXIT HUP INT TERM
 
   if has_profile litellm; then
     LITELLM_KEY=$(rand_hex_32)
+    LITELLM_DB_PASS=$(rand_hex_32)
     printf '\n# Profile: litellm\n'
     printf 'LITELLM_URL=http://litellm:4000\n'
     printf 'LITELLM_MASTER_KEY=%s\n' "$LITELLM_KEY"
+    printf 'LITELLM_DB_USER=litellm\n'
+    printf 'LITELLM_DB_PASSWORD=%s\n' "$LITELLM_DB_PASS"
   fi
 } > "$TMP_FILE"
 chmod 600 "$TMP_FILE"

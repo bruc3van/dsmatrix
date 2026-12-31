@@ -105,6 +105,34 @@ export function createAppAuthGuards(deps: AppAuthGuardsDeps) {
       throw new HttpError(429, 'rate_limited', 'Too many authentication attempts from this IP.')
     }
   }
+  const authTokenIpHits = new Map<string, { count: number; resetAt: number }>()
+  const authTokenRateLimitPerMin = (() => {
+    const raw = Number.parseInt(process.env['DSMATRIX_AUTH_TOKEN_RATE_LIMIT_PER_MIN'] ?? '', 10)
+    return Number.isSafeInteger(raw) && raw > 0 ? raw : 600
+  })()
+  function checkAuthTokenRateLimit(req: { socket?: { remoteAddress?: string } }): void {
+    const ip = req.socket?.remoteAddress ?? 'unknown'
+    const now = Date.now()
+    const windowMs = 60_000
+    const entry = authTokenIpHits.get(ip)
+    if (entry === undefined || entry.resetAt <= now) {
+      if (authTokenIpHits.size > 10_000) {
+        for (const [k, v] of authTokenIpHits) {
+          if (v.resetAt <= now) authTokenIpHits.delete(k)
+        }
+        if (authTokenIpHits.size > 10_000) {
+          const oldest = authTokenIpHits.keys().next().value
+          if (oldest !== undefined) authTokenIpHits.delete(oldest)
+        }
+      }
+      authTokenIpHits.set(ip, { count: 1, resetAt: now + windowMs })
+      return
+    }
+    entry.count += 1
+    if (entry.count > authTokenRateLimitPerMin) {
+      throw new HttpError(429, 'rate_limited', 'Too many authentication token or login flow requests from this IP.')
+    }
+  }
   const AUTH_POST_PATHS = new Set(['/v1/auth/password', '/v1/auth/password/change', '/v1/auth/dev', '/v1/auth/device', '/v1/auth/device/decision', '/v1/auth/web-logout'])
   const deviceCodeIpHits = new Map<string, { count: number; resetAt: number }>()
   function checkDeviceCodeRateLimit(req: { socket?: { remoteAddress?: string } }): void {
@@ -116,6 +144,10 @@ export function createAppAuthGuards(deps: AppAuthGuardsDeps) {
       if (deviceCodeIpHits.size > 10_000) {
         for (const [k, v] of deviceCodeIpHits) {
           if (v.resetAt <= now) deviceCodeIpHits.delete(k)
+        }
+        if (deviceCodeIpHits.size > 10_000) {
+          const oldest = deviceCodeIpHits.keys().next().value
+          if (oldest !== undefined) deviceCodeIpHits.delete(oldest)
         }
       }
       deviceCodeIpHits.set(ip, { count: 1, resetAt: now + windowMs })
@@ -853,6 +885,7 @@ export function createAppAuthGuards(deps: AppAuthGuardsDeps) {
 
   return {
     checkAuthLoginRateLimit,
+    checkAuthTokenRateLimit,
     checkDeviceCodeRateLimit,
     isJsonContentType,
     crossSiteWrite,

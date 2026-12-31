@@ -236,7 +236,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   function sendDownloadPortalHtml(res: import('node:http').ServerResponse, status: number, html: string): void {
     res.writeHead(status, {
       'content-type': 'text/html; charset=utf-8',
-      'content-security-policy': "default-src 'none'; style-src 'self'; img-src 'self' data:; script-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+      'content-security-policy': "default-src 'none'; style-src 'self'; img-src 'self' data:; script-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'",
       'accept-ch': 'Sec-CH-UA-Platform, Sec-CH-UA-Arch',
     })
     res.end(html)
@@ -713,7 +713,7 @@ export async function createApp(options: AppOptions): Promise<App> {
     return cachedOrigin
   }
   const server = createServer((req, res) => {
-    securityHeaders(res)
+    securityHeaders(res, { isHttps: secureCookies })
     let url: URL
     try {
       const rawUrl = req.url ?? '/'
@@ -761,13 +761,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       if (res.headersSent) {
         const code = (error as NodeJS.ErrnoException)?.code
         if (!res.destroyed && !res.closed && code !== 'ERR_STREAM_PREMATURE_CLOSE') {
-          if (error instanceof PasswordQueueFullError) {
-        if (!res.headersSent && !res.destroyed) {
-          sendJson(res, 503, { error: 'password_auth_overloaded', message: 'Too many concurrent password operations. Please try again shortly.' })
-        }
-        return
-      }
-      console.error('[server]', error)
+          console.error('[server]', error instanceof Error ? `${error.name}: ${error.message}` : String(error))
         }
         if (!res.writableEnded && !res.destroyed) res.destroy()
         return
@@ -848,6 +842,9 @@ export async function createApp(options: AppOptions): Promise<App> {
             }
           }
           if (!res.headersSent && !res.destroyed) {
+            if (error.status === 429 && error.code === 'rate_limited') {
+              res.setHeader('retry-after', '60')
+            }
             sendJson(res, error.status, { error: error.code, message: error.message, ...error.detail })
           }
         }
@@ -886,6 +883,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   server.keepAliveTimeout = 65_000
   server.headersTimeout = 70_000
   server.requestTimeout = 300_000
+  server.maxHeadersCount = 100
 
 
   return {

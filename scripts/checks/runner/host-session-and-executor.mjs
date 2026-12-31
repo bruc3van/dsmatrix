@@ -468,6 +468,7 @@ export function registerHostSessionAndExecutorTests() {
         DSMATRIX_UPSTREAM_KEY: 'sk-upstream-dev-exec',
         DSMATRIX_BOOTSTRAP_TOKEN: 'boot-dev-exec',
         DSMATRIX_DEV_LOGIN: '1',
+        DSMATRIX_ALLOW_PRIVATE_ENDPOINTS: '1',
         DSMATRIX_ARTIFACTS_DIR: join(work, 'artifacts'),
       })
       db = await openDb('sqlite:' + join(work, 'server.sqlite'))

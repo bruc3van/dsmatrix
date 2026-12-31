@@ -8,6 +8,7 @@ import { createImGatewayServer } from './server.ts'
 const host = process.env['DSMATRIX_IM_GATEWAY_HOST']?.trim() || '0.0.0.0'
 const port = Number(process.env['DSMATRIX_IM_GATEWAY_PORT'] ?? '8093')
 const token = process.env['DSMATRIX_IM_GATEWAY_TOKEN']?.trim() ?? ''
+delete process.env['DSMATRIX_IM_GATEWAY_TOKEN']
 const instanceId = process.env['DSMATRIX_IM_GATEWAY_INSTANCE_ID']?.trim() || undefined
 const poolTag = process.env['DSMATRIX_IM_GATEWAY_POOL_TAG']?.trim() || 'default'
 const maxAccounts = Math.max(1, Number(process.env['DSMATRIX_IM_MAX_PERSONAL_ACCOUNTS'] ?? '100') || 100)

@@ -78,6 +78,7 @@ async function main() {
     DSMATRIX_TENANT_ID: 'dlp-org-' + String(Date.now()),
     DSMATRIX_TENANT_NAME: 'DLP Org',
     DSMATRIX_DEV_LOGIN: '1',
+    DSMATRIX_ALLOW_PRIVATE_ENDPOINTS: '1',
     DSMATRIX_BOOTSTRAP_TOKEN: 'boot-dlp-token',
     DSMATRIX_GATEWAY: 'direct',
     DSMATRIX_UPSTREAM_URL: llmUrl,

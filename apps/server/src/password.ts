@@ -1,4 +1,4 @@
-import { randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto'
+import { randomBytes, randomInt, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto'
 
 export const PASSWORD_MIN_LENGTH = 8
 export const PASSWORD_MAX_LENGTH = 128
@@ -102,7 +102,7 @@ export function generateInitialPassword(length = 12): string {
   const chars = [pick(upper), pick(lower), pick(digits)]
   while (chars.length < target) chars.push(pick(all))
   for (let i = chars.length - 1; i > 0; i -= 1) {
-    const j = (randomBytes(1)[0] ?? 0) % (i + 1)
+    const j = randomInt(0, i + 1)
     const tmp = chars[i]
     chars[i] = chars[j] ?? ''
     chars[j] = tmp ?? ''
@@ -137,10 +137,17 @@ export async function verifyPassword(password: string, storedHash: string | null
   const p = Number(parts[3])
   const salt = Buffer.from(parts[4] ?? '', 'base64')
   const expected = Buffer.from(parts[5] ?? '', 'base64')
-  if (!Number.isSafeInteger(n) || n < 1024 || !Number.isSafeInteger(r) || r < 1 || !Number.isSafeInteger(p) || p < 1 || salt.length < 8 || expected.length !== SCRYPT_KEYLEN) {
-    await deriveScrypt(password, DUMMY_SALT)
+  if (
+    !Number.isSafeInteger(n) || n < 1024 || n > (1 << 18) || (n & (n - 1)) !== 0
+    || !Number.isSafeInteger(r) || r < 1 || r > 32
+    || !Number.isSafeInteger(p) || p < 1 || p > 16
+    || 128 * n * r > 64 * 1024 * 1024
+    || salt.length < 8 || expected.length !== SCRYPT_KEYLEN
+  ) {
+    await deriveScrypt(password, DUMMY_SALT, SCRYPT_N, SCRYPT_R, SCRYPT_P, signal)
+    timingSafeEqual(DUMMY_DERIVED, DUMMY_DERIVED)
     return false
   }
-  const derived = await deriveScrypt(password, salt, n, r, p)
+  const derived = await deriveScrypt(password, salt, n, r, p, signal)
   return derived.length === expected.length && timingSafeEqual(derived, expected)
 }

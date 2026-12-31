@@ -88,12 +88,19 @@ export function createRouter() {
 
 export type Router = ReturnType<typeof createRouter>
 
-export function securityHeaders(res: ServerResponse): void {
+export function securityHeaders(res: ServerResponse, options?: { isHttps?: boolean }): void {
   res.setHeader('x-content-type-options', 'nosniff')
   // Same-origin preserves Origin on HTML form POSTs (no-referrer makes browsers send Origin: null).
   res.setHeader('referrer-policy', 'same-origin')
   res.setHeader('x-frame-options', 'DENY')
   res.setHeader('cache-control', 'no-store')
+  res.setHeader('permissions-policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()')
+  res.setHeader('cross-origin-opener-policy', 'same-origin')
+  res.setHeader('cross-origin-resource-policy', 'same-origin')
+  res.setHeader('content-security-policy', "default-src 'none'; frame-ancestors 'none'")
+  if (options?.isHttps === true) {
+    res.setHeader('strict-transport-security', 'max-age=31536000; includeSubDomains')
+  }
 }
 
 export function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -145,10 +152,18 @@ export async function sendJsonCompressed(req: IncomingMessage, res: ServerRespon
   res.end(compressed)
 }
 
-export function sendHtml(res: ServerResponse, status: number, html: string): void {
+export function sendHtml(
+  res: ServerResponse,
+  status: number,
+  html: string,
+  options?: { allowLoopbackFormRedirect?: boolean },
+): void {
+  const formAction = options?.allowLoopbackFormRedirect === true
+    ? "form-action 'self' http://127.0.0.1:*"
+    : "form-action 'self'"
   res.writeHead(status, {
     'content-type': 'text/html; charset=utf-8',
-    'content-security-policy': "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self' http://127.0.0.1:*; base-uri 'none'; frame-ancestors 'none'",
+    'content-security-policy': `default-src 'none'; style-src 'self'; img-src 'self' data:; ${formAction}; base-uri 'none'; frame-ancestors 'none'`,
   })
   res.end(html)
 }

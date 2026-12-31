@@ -308,10 +308,11 @@ export async function readRuntimeManifestFromZip(
   let verifiedRec = rec
   if (isSignedDocument(parsedDoc)) {
     const verified = verifyDocument(parsedDoc, publicKeys)
-    if (verified.ok) {
-      signed = true
-      verifiedRec = verified.value as Record<string, unknown>
+    if (!verified.ok) {
+      throw new HttpError(400, 'invalid_runtime_pack_signature', 'runtime pack signature verification failed')
     }
+    signed = true
+    verifiedRec = verified.value as Record<string, unknown>
   }
   if (verifiedRec['schema'] !== 'dsmatrix/agent-runtime-manifest' || verifiedRec['version'] !== 1) {
     throw new HttpError(400, 'invalid_runtime_pack', 'unsupported runtime manifest schema or version')

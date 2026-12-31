@@ -592,7 +592,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       throw new Error(`DSMATRIX_TLS_CA_FILE is invalid (${tlsCaFile}): ${err instanceof Error ? err.message : String(err)}`)
     }
   }
-  if (flag(env['DSMATRIX_ALLOW_PRIVATE_ENDPOINTS']) || config.devLogin) {
+  if (flag(env['DSMATRIX_ALLOW_PRIVATE_ENDPOINTS'])) {
     config.allowPrivateEndpoints = true
   }
   return config

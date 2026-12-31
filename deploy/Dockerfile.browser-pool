@@ -33,8 +33,7 @@ COPY packages/security-policy/src packages/security-policy/src
 COPY packages/browser-pool/src packages/browser-pool/src
 
 RUN groupadd --system --gid 10001 dsmatrix \
-  && useradd --system --uid 10001 --gid 10001 --home-dir /tmp --no-create-home dsmatrix \
-  && chown -R 10001:10001 /repo
+  && useradd --system --uid 10001 --gid 10001 --home-dir /tmp --no-create-home dsmatrix
 
 USER 10001:10001
 

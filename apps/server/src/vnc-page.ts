@@ -1,7 +1,7 @@
 /**
  * Authenticated HTML5 RFB 3.8 (noVNC-compatible) timed human takeover page
- * and static viewer assets served under strict CSP (`script-src 'self'`,
- * `style-src 'self'`, `connect-src 'self' ws: wss:`).
+ * and static viewer assets served under strict origin-scoped CSP (`script-src 'self'`,
+ * `style-src 'self'`, `connect-src 'self' <ws(s)://publicUrl>`, `form-action 'none'`).
  * @module @dsmatrix/server/vnc-page
  */
 
@@ -20,7 +20,19 @@ export interface VncTakeoverPageParams {
   readonly canDecide: boolean
 }
 
-export const VNC_VIEWER_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'"
+export const VNC_VIEWER_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; form-action 'none'; frame-ancestors 'none'; base-uri 'none'"
+
+export function buildVncViewerCsp(publicUrl: string): string {
+  let wsOrigin = ''
+  try {
+    const parsed = new URL(publicUrl)
+    const wsScheme = parsed.protocol === 'https:' ? 'wss:' : 'ws:'
+    wsOrigin = ` ${wsScheme}//${parsed.host}`
+  } catch {
+    wsOrigin = ''
+  }
+  return `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'${wsOrigin}; img-src 'self' data:; form-action 'none'; frame-ancestors 'none'; base-uri 'none'`
+}
 
 export const VNC_VIEWER_CSS = SHARED_TOKENS_CSS + `
 *{box-sizing:border-box;margin:0;padding:0}

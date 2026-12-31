@@ -382,6 +382,8 @@ export function createKnowledgePermissionManageOps(base: KnowledgeBaseContext, c
           [tenantId, spaceId],
         )
         const memberRoles = await resolveSpaceMemberRoles(tx, space, rootPerms)
+        // Folder sharers are bounded strictly to users already admitted to this space;
+        // cross-department admission is enforced at space-membership time (PUT /members).
         for (const rule of normalized) {
           if (!memberRoles.has(rule.targetId)) {
             throw new HttpError(403, 'kb_target_not_space_member', 'folder sharers must already belong to this knowledge space')

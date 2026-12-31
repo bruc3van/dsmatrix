@@ -145,6 +145,30 @@ export async function pollOnceForRun(params: {
   return (await res.json()) as RunnerPollResponse
 }
 
+function isLoopbackServerUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl)
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/gu, '')
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1'
+  } catch {
+    return false
+  }
+}
+
+function hasKeyContinuity(existing: readonly PublicKeyRecord[], next: readonly PublicKeyRecord[]): boolean {
+  if (existing.length === 0) return true
+  const existingSet = new Set(existing.map((k) => `${k.keyId}:${k.publicKey}`))
+  return next.some((k) => existingSet.has(`${k.keyId}:${k.publicKey}`))
+}
+
+let lastKeyRefreshWarnAt = 0
+function warnKeyRefreshSkipped(reason: string): void {
+  const now = Date.now()
+  if (now - lastKeyRefreshWarnAt < 60_000) return
+  lastKeyRefreshWarnAt = now
+  console.warn(`[dsmatrix-runner] skipping unauthenticated key refresh: ${reason}`)
+}
+
 async function refreshTrustedKeys(params: {
   state: RunnerPersistedState
   stateFile: string
@@ -153,6 +177,12 @@ async function refreshTrustedKeys(params: {
   signal?: AbortSignal
 }): Promise<boolean> {
   const baseUrl = params.state.serverUrl.replace(/\/+$/, '')
+  const allowInsecure = process.env['DSMATRIX_RUNNER_ALLOW_INSECURE_KEY_REFRESH'] === '1'
+  // Never replace pinned org trust anchors over unauthenticated non-loopback plaintext HTTP.
+  if (!baseUrl.startsWith('https://') && !isLoopbackServerUrl(baseUrl) && !allowInsecure) {
+    warnKeyRefreshSkipped('serverUrl uses plaintext non-loopback HTTP; switch to HTTPS or set DSMATRIX_RUNNER_ALLOW_INSECURE_KEY_REFRESH=1 on a trusted isolated network')
+    return false
+  }
   const runRefresh = async (): Promise<boolean> => {
     const reqSignal = params.signal !== undefined
       ? AbortSignal.any([params.signal, AbortSignal.timeout(15_000)])
@@ -170,6 +200,10 @@ async function refreshTrustedKeys(params: {
       && typeof (k as Record<string, unknown>)['publicKey'] === 'string',
     )
     if (nextKeys.length === 0) return false
+    if (!hasKeyContinuity(params.state.keys, nextKeys) && !allowInsecure) {
+      warnKeyRefreshSkipped('incoming /v1/enrollment key set has no overlap with currently pinned organisation keys')
+      return false
+    }
     params.state.keys = nextKeys
     writeSealedState(params.stateFile, params.state, params.masterKey)
     return true

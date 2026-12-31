@@ -5,9 +5,20 @@ import {
   normalizeDesktopProxyUrl,
   normalizePluginRegistryMode,
   normalizePluginRegistryUrl,
+  redactProxyUrlForDisplay,
   type DesktopPluginRegistryMode,
   type DesktopProxyMode,
 } from './network/index.ts'
+
+export interface SyncSecretCodec {
+  isAvailable(): boolean
+  seal(plaintext: string): string
+  open(sealed: string): string
+}
+
+export interface ClientSettingsStoreOptions {
+  readonly proxySecretCodec?: SyncSecretCodec
+}
 
 export const PROTECTED_FOLDERS = ['documents', 'desktop', 'downloads', 'volumes'] as const
 export type ProtectedFolder = typeof PROTECTED_FOLDERS[number]
@@ -24,6 +35,7 @@ export interface ClientSettings {
   agentRuntimeAutoImportDisabled?: boolean
   networkProxyMode?: DesktopProxyMode
   networkProxyUrl?: string
+  networkProxyUrlSealed?: string
   pluginRegistryMode?: DesktopPluginRegistryMode
   pluginRegistryUrl?: string
   computerNodeMode?: boolean
@@ -80,8 +92,18 @@ function sanitizeClientSettings(raw: Partial<ClientSettings>): ClientSettings {
   return next
 }
 
-export function createClientSettingsStore(home: string) {
+function hasEmbeddedUrlCredentials(url: string): boolean {
+  try {
+    const parsed = new URL(url)
+    return parsed.username !== '' || parsed.password !== ''
+  } catch {
+    return false
+  }
+}
+
+export function createClientSettingsStore(home: string, options?: ClientSettingsStoreOptions) {
   const settingsFile = join(home, 'settings.json')
+  const proxyCodec = options?.proxySecretCodec
   let reportedReadFailure = false
 
   function readRawSettings(): Partial<ClientSettings> {
@@ -100,11 +122,42 @@ export function createClientSettingsStore(home: string) {
     }
   }
 
-  function saveSettings(settings: ClientSettings): void {
+  function serializeForDisk(settings: ClientSettings, preservedSealedProxy?: string): ClientSettings {
+    const out: ClientSettings = { ...settings }
+    delete out.networkProxyUrlSealed
+    if (
+      out.networkProxyUrl !== undefined
+      && hasEmbeddedUrlCredentials(out.networkProxyUrl)
+      && proxyCodec?.isAvailable() === true
+    ) {
+      let sealed: string | undefined
+      try {
+        sealed = proxyCodec.seal(out.networkProxyUrl)
+      } catch (_sealErr) {
+        // Retain sanitized settings.json (0o600) only if OS keyring encryption throws unexpectedly.
+      }
+      if (sealed !== undefined) {
+        out.networkProxyUrlSealed = sealed
+        const redacted = redactProxyUrlForDisplay(out.networkProxyUrl)
+        if (redacted !== undefined) out.networkProxyUrl = redacted
+        else delete out.networkProxyUrl
+      }
+    } else if (
+      preservedSealedProxy !== undefined
+      && out.networkProxyUrl !== undefined
+      && !hasEmbeddedUrlCredentials(out.networkProxyUrl)
+    ) {
+      out.networkProxyUrlSealed = preservedSealedProxy
+    }
+    return out
+  }
+
+  function saveSettings(settings: ClientSettings, preservedSealedProxy?: string): void {
     mkdirSync(home, { recursive: true, mode: 0o700 })
     const temporary = `${settingsFile}.${String(process.pid)}.tmp`
     const backup = `${settingsFile}.${String(process.pid)}.bak`
-    writeFileSync(temporary, `${JSON.stringify(settings, null, 2)}\n`, { mode: 0o600 })
+    const diskPayload = serializeForDisk(settings, preservedSealedProxy)
+    writeFileSync(temporary, `${JSON.stringify(diskPayload, null, 2)}\n`, { mode: 0o600 })
     try {
       renameSync(temporary, settingsFile)
     } catch {
@@ -130,16 +183,37 @@ export function createClientSettingsStore(home: string) {
   }
 
   function loadSettings(): ClientSettings {
-    return sanitizeClientSettings(readRawSettings())
+    const raw = readRawSettings()
+    const sanitized = sanitizeClientSettings(raw)
+    if (typeof raw.networkProxyUrlSealed === 'string' && raw.networkProxyUrlSealed !== '' && proxyCodec?.isAvailable() === true) {
+      let rawOpened: string | undefined
+      try {
+        rawOpened = proxyCodec.open(raw.networkProxyUrlSealed)
+      } catch (_openErr) {
+        // Fall back to redacted non-secret proxy URL if sealed blob cannot be decrypted on this machine.
+      }
+      const opened = rawOpened !== undefined ? normalizeDesktopProxyUrl(rawOpened) : undefined
+      if (opened !== undefined) sanitized.networkProxyUrl = opened
+    }
+    return sanitized
   }
 
   function patchSettings(patch: Partial<ClientSettings> = {}, unset: readonly (keyof ClientSettings)[] = []): void {
+    const existingRaw = readRawSettings()
+    const proxyTouched = Object.hasOwn(patch, 'networkProxyUrl')
+      || unset.includes('networkProxyUrl')
+      || unset.includes('networkProxyUrlSealed')
+    const preservedSealedProxy = !proxyTouched
+      && typeof existingRaw.networkProxyUrlSealed === 'string'
+      && existingRaw.networkProxyUrlSealed !== ''
+      ? existingRaw.networkProxyUrlSealed
+      : undefined
     const merged: Partial<ClientSettings> = { ...loadSettings(), ...patch }
     const next = sanitizeClientSettings(merged)
     for (const key of unset) {
       Reflect.deleteProperty(next, key)
     }
-    saveSettings(next)
+    saveSettings(next, preservedSealedProxy)
   }
 
   return {

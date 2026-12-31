@@ -1,7 +1,7 @@
 import type { AppContext } from '../app-context.ts'
 import { SERVER_VERSION } from '../app-helpers.ts'
 import { type Context, HttpError, redirect, type Router, sendJson } from '../http.ts'
-import { readFile } from 'node:fs/promises'
+import { lstat, readFile } from 'node:fs/promises'
 import { extname, join, normalize, resolve, sep } from 'node:path'
 
 export function registerConsoleStaticRoutes(router: Router, app: AppContext): void {
@@ -16,13 +16,19 @@ export function registerConsoleStaticRoutes(router: Router, app: AppContext): vo
     const file = normalize(join(consoleDir, relative))
     if (!file.startsWith(consoleDir + sep)) throw new HttpError(404, 'not_found')
     let body: Buffer
-    try { body = await readFile(file) } catch { throw new HttpError(404, 'not_found') }
+    try {
+      const info = await lstat(file)
+      if (!info.isFile() || info.isSymbolicLink()) throw new HttpError(404, 'not_found')
+      body = await readFile(file)
+    } catch {
+      throw new HttpError(404, 'not_found')
+    }
     ctx.res.writeHead(200, {
       'content-type': types[extname(file)] ?? 'application/octet-stream',
       // Files are re-read from disk per request; without this header browsers
       // heuristically cache them and deployments appear not to take effect.
       'cache-control': 'no-cache',
-      'content-security-policy': "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+      'content-security-policy': "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
     })
     ctx.res.end(body)
   }

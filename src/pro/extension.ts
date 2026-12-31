@@ -5,6 +5,7 @@ import {
   app,
   dialog,
   powerMonitor,
+  safeStorage,
   session,
   shell,
   type IpcMainEvent,
@@ -88,7 +89,16 @@ function isChineseLocale(): boolean {
 export function createProExtension(): ProExtensionHooks {
   const userHome = homedir()
   const clientHome = resolveClientHome(process.env, userHome)
-  const settingsStore = createClientSettingsStore(clientHome)
+  const settingsStore = createClientSettingsStore(clientHome, {
+    proxySecretCodec: {
+      isAvailable: () => safeStorage.isEncryptionAvailable(),
+      seal: (plain) => 'enc:v1:' + safeStorage.encryptString(plain).toString('base64'),
+      open: (sealed) => {
+        if (!sealed.startsWith('enc:v1:')) throw new Error('unsupported sealed proxy format')
+        return safeStorage.decryptString(Buffer.from(sealed.slice(7), 'base64'))
+      },
+    },
+  })
   const trayController = new ProTrayAndDockController()
   const desktopVersion = readPackageVersion()
   const welcomeFetch = createDirectLoopbackFetch()
@@ -633,8 +643,13 @@ export function createProExtension(): ProExtensionHooks {
     if (!win || win.isDestroyed() || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame) {
       throw new Error('pro: rejected IPC from non-primary sender')
     }
-    const url = event.senderFrame.url
-    if (!url.startsWith('dsh-app://app/')) {
+    let parsed: URL
+    try {
+      parsed = new URL(event.senderFrame.url)
+    } catch {
+      throw new Error('pro: rejected IPC from unowned origin')
+    }
+    if (parsed.protocol !== 'dsh-app:' || parsed.hostname !== 'app' || parsed.port !== '') {
       throw new Error('pro: rejected IPC from unowned origin')
     }
   }

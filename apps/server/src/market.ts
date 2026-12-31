@@ -1602,6 +1602,12 @@ export function createMarket(db: Db, tenantId: string, config: ServerConfig, fet
           : current !== undefined
             ? Number(current.proxy) === 1
             : false
+      if (serverConfig.transport === 'streamable-http' && typeof serverConfig.url === 'string') {
+        const parsedMcpUrl = new URL(serverConfig.url)
+        if (parsedMcpUrl.username !== '' || parsedMcpUrl.password !== '') {
+          throw new HttpError(400, 'invalid_mcp', 'mcp.url must not embed credentials')
+        }
+      }
       if (proxy) {
         if (serverConfig.transport !== 'streamable-http') {
           throw new HttpError(400, 'mcp_proxy_requires_http', 'Gateway proxy is only supported for streamable-http MCP servers')

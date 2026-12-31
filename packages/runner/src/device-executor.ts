@@ -61,6 +61,7 @@ import {
 } from '@dsmatrix/runtime-reconciler'
 import { resolveFencedManagedHomeDir } from '@dsmatrix/security-policy'
 import { buildEffectiveDlpRules, compileDlpEngine } from '@dsmatrix/security-policy/dlp'
+import { normalizeAndValidateArtifactRelPath } from './control-bridge-http.ts'
 import { cleanupRunDirectory, type SpawnSpec } from './executor.ts'
 import { prepareDeviceRunInputMedia } from './input-attachments.ts'
 import { ensureSkillBundlesInDir } from './skill-cache.ts'
@@ -451,8 +452,8 @@ async function startDeviceRunBridge(params: {
           sendJson(res, 400, { error: 'artifact_path_mismatch' })
           return
         }
-        const relPath = (queryRel ?? rawHeaderRel ?? '').trim()
-        if (relPath === '') {
+        const relPath = normalizeAndValidateArtifactRelPath((queryRel ?? rawHeaderRel ?? '').trim())
+        if (relPath === undefined) {
           req.resume()
           sendJson(res, 400, { error: 'invalid_artifact_path' })
           return

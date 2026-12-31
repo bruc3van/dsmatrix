@@ -47,6 +47,7 @@ export function registerCoreLifecycleTests() {
         DSMATRIX_UPSTREAM_KEY: 'sk-upstream-test',
         DSMATRIX_BOOTSTRAP_TOKEN: 'boot-runner-e2e',
         DSMATRIX_DEV_LOGIN: '1',
+        DSMATRIX_ALLOW_PRIVATE_ENDPOINTS: '1',
         DSMATRIX_KNOWLEDGE_DIR: join(work, 'kb-blobs'),
         DSMATRIX_ARTIFACTS_DIR: join(work, 'artifact-blobs'),
         DSMATRIX_CLIENT_RELEASES_DIR: join(work, 'releases'),

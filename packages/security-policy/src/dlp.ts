@@ -174,7 +174,7 @@ export const BUILTIN_HIGH_CONFIDENCE_DLP_RULES: readonly DlpRule[] = [
     allowedActions: ['audit', 'redact', 'block'],
     action: 'redact',
     keywords: ['authorization', 'cookie', 'set-cookie'],
-    pattern: '"(?:authorization|cookie|set-cookie)\\s*:\\s*(?!\\[REDACTED:|<REDACTED)([^"\\r\\n]{8,512})"|\'(?:authorization|cookie|set-cookie)\\s*:\\s*(?!\\[REDACTED:|<REDACTED)([^\'\\r\\n]{8,512})\'|\\b(?:authorization|cookie|set-cookie)\\s*:\\s*(?!\\[REDACTED:|<REDACTED)([^\\r\\n]{8,512})',
+    pattern: '"(?:authorization|cookie|set-cookie)\\s*:\\s*(?!\\[REDACTED:|<REDACTED)([^"\\r\\n]{8,4096})"|\'(?:authorization|cookie|set-cookie)\\s*:\\s*(?!\\[REDACTED:|<REDACTED)([^\'\\r\\n]{8,4096})\'|\\b(?:authorization|cookie|set-cookie)\\s*:\\s*(?!\\[REDACTED:|<REDACTED)([^\\r\\n]{8,4096})',
   },
   {
     id: 'auth-bearer-basic',
@@ -185,7 +185,7 @@ export const BUILTIN_HIGH_CONFIDENCE_DLP_RULES: readonly DlpRule[] = [
     allowedActions: ['audit', 'redact', 'block'],
     action: 'redact',
     keywords: ['bearer ', 'basic '],
-    pattern: '\\b(?:Bearer|Basic)\\s+(?!\\[REDACTED:|<REDACTED)([A-Za-z0-9._~+/=-]{12,512})',
+    pattern: '\\b(?:Bearer|Basic)\\s+(?!\\[REDACTED:|<REDACTED)([A-Za-z0-9._~+/=-]{12,4096})',
     secretGroup: 1,
   },
 ] as const

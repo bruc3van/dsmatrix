@@ -28,7 +28,8 @@ import { mergeProfiles } from '@dsmatrix/protocol'
 import type { Auth } from './auth.ts'
 import type { ServerConfig } from './config.ts'
 import { sha256 } from './crypto.ts'
-import { bearer, cancelResponseBody, readText, type Context, type Router } from './http.ts'
+import { bearer, cancelResponseBody, HttpError, readText, type Context, type Router } from './http.ts'
+import { safeOutboundFetch } from './outbound-guard.ts'
 import { createResponseDlpObserver, extractLlmSlotsWithMeta, inspectGatewaySlots } from './gateway-dlp.ts'
 import { costOf, tokensFrom, type DailyUsageDelta, type Metering, type RequestRecord } from './metering.ts'
 import type { EffectiveGatewayDlp, SecurityStore } from './security-store.ts'
@@ -614,13 +615,21 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
         idle.arm()
         const bodyToSend = forwarded
         forwarded = undefined
-        upstream = await fetchImpl(target.url + '/' + path, {
-          method: 'POST',
-          headers: { ...target.key !== undefined && { authorization: 'Bearer ' + target.key }, 'content-type': 'application/json', accept: String(ctx.req.headers.accept ?? '*/*') },
-          body: bodyToSend,
-          redirect: 'manual',
-          signal: abort.signal,
-        })
+        upstream = await safeOutboundFetch(
+          target.url + '/' + path,
+          {
+            method: 'POST',
+            headers: { ...target.key !== undefined && { authorization: 'Bearer ' + target.key }, 'content-type': 'application/json', accept: String(ctx.req.headers.accept ?? '*/*') },
+            body: bodyToSend,
+            redirect: 'manual',
+            signal: abort.signal,
+          },
+          {
+            allowedProtocols: ['https:', 'http:'],
+            allowPrivateEndpoints: config.allowPrivateEndpoints === true,
+          },
+          fetchImpl,
+        )
       } catch (error) {
         releaseBytes()
         ctx.res.off('close', onClose)
@@ -654,9 +663,13 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
           )
           return
         }
-        const message = error instanceof Error ? error.message : String(error)
+        if (error instanceof HttpError && (error.code === 'blocked_outbound_host' || error.code === 'invalid_url')) {
+          await recorded({ ...record, status: 'error', httpStatus: 502, error: 'upstream_blocked', tokens: NO_TOKENS, costMicros: null, durationMs: Date.now() - startedAt })
+          openAiError(ctx.res, 502, 'upstream_blocked', 'The organisation model service address was blocked by outbound policy')
+          return
+        }
         await recorded({ ...record, status: 'error', httpStatus: 502, error: 'upstream_unreachable', tokens: NO_TOKENS, costMicros: null, durationMs: Date.now() - startedAt })
-        openAiError(ctx.res, 502, 'upstream_unreachable', 'The organisation model service is unreachable: ' + message)
+        openAiError(ctx.res, 502, 'upstream_unreachable', 'The organisation model service is unreachable')
         return
       } finally {
         releaseBytes()
