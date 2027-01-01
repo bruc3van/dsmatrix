@@ -2,7 +2,22 @@
 
 本文件记录 **DSMatrix（DS矩阵）企业管理控制台与服务端**（`apps/console`、`apps/server`，发布 tag 前缀为 `console-v*`；`1.9.1` 及更早版本原名为 DSH Desktop Pro）的独立版本变更。桌面客户端的更新记录请查看 [客户端更新日志](../../CHANGELOG.md)（`v*`）。
 
-## [Unreleased]
+## [2.3.0-rc.15] - 2027-01-01
+
+### 新功能
+
+#### 网关与 IM 集成
+
+- **打通全渠道 IM 交互询问（`user_question`）下发与结构化回复闭环**：微信、企业微信、飞书与钉钉统一渲染完整题目与选项说明，保留富文本多行结构；支持单聊直接文本作答与群聊 `/answer` 指令（单条回复上限提升至 4000 字符），解析换行、分号与单行「`1. 答案 2. 答案`」多题格式并兼容单选、多选与跳过；对 CUA 审批意图（`intent.kind === 'approval'`）询问收紧为仅允许显式 `/approve`、`/reject` 或 `/cancel`，阻断普通文本或 `/answer` 绕过。
+
+#### 控制台界面
+
+- **重构策略配置体验并新增策略克隆接口**：新增 `/admin/api/profiles/:id/clone` 克隆接口，优化场景包与策略编辑器的分组策略模型、权限预设预览抽屉及工具/扩展配置交互；采用容器查询（`@container console-main`）优化宽屏三列栅格与资源布局，并在审批列表补齐 CUA 审批意图询问的「批准」操作按钮。
+- **设备详情页展示 Python 运行时策略与办公依赖状态**：在设备管理抽屉新增运行时策略与办公依赖状态行（支持 `partial` 部分缺失状态徽标）以及直达策略高级配置页的快捷跳转。
+
+#### 云端工作区与容器镜像
+
+- **托管 Web 工作区代理与执行面镜像支持注入租户品牌标题与图标**：管理服务端 Web 代理对 `/app/:workspaceId/` HTML 响应动态重写页面标题与 Favicon，`dsmatrix-web` 与 `dsmatrix-virtual-desktop` 镜像构建期默认注入 `DSMatrix` 品牌标题。
 
 ### 改进
 
@@ -21,7 +36,7 @@
 - **优化高频 Cron 与 RRule 日程下一次触发时间计算**：在非夏令时切换日采用常量时区偏移与二分定位快速求解下一触发时刻，在夏令时切换日将回溯窗口缩小至当前小时前 2 小时内，消除晚间高频 Cron 调度逐项枚举当日已过时刻造成的事件循环阻塞；升级不触发缓存重建或数据迁移。
 - 测试条件：macOS arm64、Node.js v26.0.0、SQLite 环境下，配置 50 条每分钟执行（`* * * * *`，UTC）的 Cron 日程，分别在 `00:00` 与 `23:59` 模拟执行 3 轮 `schedulerTick`（每轮均入队 50 条任务）取中位数对比（基线版本 `console-v2.3.0-rc.14`）。
 
-| 指标 | 优化前（`console-v2.3.0-rc.14`） | 优化后（`Unreleased`） | 变化 |
+| 指标 | 优化前（`console-v2.3.0-rc.14`） | 优化后（`console-v2.3.0-rc.15`） | 变化 |
 |---|---:|---:|---:|
 | `00:00` UTC 调度中位数耗时（50 条任务） | 8.4 ms | 9.2 ms | +9.5% |
 | `23:59` UTC 调度中位数耗时（50 条任务） | 578.5 ms | 10.9 ms | -98.1% |
@@ -58,9 +73,15 @@
 - **固定 IM 入站附件顺序**：为 `run_input_attachments` 增加单调 `sort_order` 并在列表与接力复制时按 `sort_order`、创建时间与 ID 稳定排序，消除随机 ID 排序引起的附件顺序变化。
 - **修复 IM 去重窗口过期后需等待定时清理才可重新处理的问题**：去重认领直接校验 `expires_at` 并在过期后原子覆盖已完成记录，窗口到期后立即允许重新处理。
 
+### 安全加固
+
+#### 身份与安全
+
+- **全链路加固服务端、Runner 与容器部署安全基线**：收紧服务端认证与密码校验、模型与 MCP 代理网关、出站 SSRF 防护、VNC 与 Web 工作区代理请求校验及静态资源安全头；加固 Runner 控制桥与用户会话隔离边界；补充 Docker Compose、离线编排、Kubernetes `NetworkPolicy` / `RBAC` 及 PostgreSQL 最小权限角色初始化配置。
+
 ### 升级兼容性说明
 
-本变更属于管理控制台与服务端未发布更新，新增数据库迁移 `Migration 47`（新建 `workspace_volume_gc_state` 表，为 `scheduled_jobs`、`kb_upload_sessions`、`task_runs`、`kb_document_search`、`kb_submissions` 与 `run_input_attachments` 追加兼容列与索引，并自动回填在途与待归档任务的归档目标快照及知识库小写路径，包含 SQLite 非 ASCII 路径标准化；支持 SQLite 与 PostgreSQL 启动时自动原地迁移，无破坏性字段变更）。客户端协议版本保持 `PROTOCOL_VERSION = 20` 不变。升级时建议同步升级服务端、编排器（`dsmatrix-orchestrator`）与 Runner（`dsmatrix-runner`），以完整启用编排器 404 精细区分与 Runner 临时停用平滑排空语义；桌面客户端可保持原版本或独立升级以启用按设备过滤的历史会话查询。
+本版本为预发布候选版本（`console-v2.3.0-rc.15`），配套桌面客户端版本为 `v2.3.0-rc.15`。新增数据库迁移 `Migration 47`（新建 `workspace_volume_gc_state` 表，为 `scheduled_jobs`、`kb_upload_sessions`、`task_runs`、`kb_document_search`、`kb_submissions` 与 `run_input_attachments` 追加兼容列与索引，并自动回填在途与待归档任务的归档目标快照及知识库小写路径，包含 SQLite 非 ASCII 路径标准化；支持 SQLite 与 PostgreSQL 启动时自动原地迁移，无破坏性字段变更）。客户端协议版本保持 `PROTOCOL_VERSION = 20` 不变。升级时建议同步升级服务端、编排器（`dsmatrix-orchestrator`）、IM 网关（`dsmatrix-im-gateway`）与执行面容器镜像（`dsmatrix-web`、`dsmatrix-virtual-desktop`、`dsmatrix-runner`），以完整启用编排器 404 精细区分、Runner 临时停用平滑排空、IM 交互询问与 Web 品牌同步能力；桌面客户端可保持原版本或同步升级至 `v2.3.0-rc.15`。
 
 ## [2.3.0-rc.14] - 2026-12-31
 
