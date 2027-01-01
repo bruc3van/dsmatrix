@@ -90,6 +90,19 @@ case "$PUBLIC_URL" in
     ;;
 esac
 
+if [ -n "$BIND_HOST" ]; then
+  case "$BIND_HOST" in
+    *"$NL"*|*"$CR"*|*" "*|*"	"*|*"$"*|*"#"*|*"'"*|*'"'*|*"\\"*|*"/"*|*"?"*|*[[:cntrl:]]*)
+      echo "Error: --bind-host contains invalid characters" >&2
+      exit 1
+      ;;
+  esac
+  if ! printf '%s' "$BIND_HOST" | grep -Eq '^(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9][A-Za-z0-9.-]*)$'; then
+    echo "Error: --bind-host must be an IPv4 address, hostname, or bracketed IPv6 literal (e.g. 127.0.0.1, 0.0.0.0, [::1])" >&2
+    exit 1
+  fi
+fi
+
 if [ -L "$OUTPUT_FILE" ]; then
   echo "Error: refusing to write through symlink '$OUTPUT_FILE'." >&2
   exit 1
@@ -202,7 +215,20 @@ cleanup_tmp() {
 }
 trap cleanup_tmp EXIT HUP INT TERM
 
-PUBLIC_HOST=$(printf '%s' "$PUBLIC_URL" | sed -E 's#^https?://([^/:]+).*#\1#')
+PUBLIC_AUTHORITY=${PUBLIC_URL#*://}
+PUBLIC_AUTHORITY=${PUBLIC_AUTHORITY%%/*}
+PUBLIC_AUTHORITY=${PUBLIC_AUTHORITY%%\?*}
+PUBLIC_AUTHORITY=${PUBLIC_AUTHORITY%%#*}
+case "$PUBLIC_AUTHORITY" in
+  \[*\]*)
+    PUBLIC_HOST="[${PUBLIC_AUTHORITY#\[}"
+    PUBLIC_HOST="${PUBLIC_HOST%%\]*}]"
+    ;;
+  *)
+    PUBLIC_HOST=${PUBLIC_AUTHORITY%%:*}
+    ;;
+esac
+PUBLIC_HOST=$(printf '%s' "$PUBLIC_HOST" | tr 'A-Z' 'a-z')
 IS_LOOPBACK_PUBLIC=0
 case "$PUBLIC_HOST" in
   localhost|*.localhost|127.*|"[::1]"|::1) IS_LOOPBACK_PUBLIC=1 ;;
@@ -259,7 +285,7 @@ fi
     printf '# DSMATRIX_ORCHESTRATOR_ALLOWED_IMAGES=dsmatrix-web:latest,dsmatrix-virtual-desktop:latest\n'
     printf 'DSMATRIX_CONTAINER_RUNTIME=runc\n'
     printf 'DSMATRIX_EXEC_NETWORK=dsmatrix-exec-net\n'
-    printf 'DSMATRIX_ORCHESTRATOR_MAX_ACTIVE=20\n'
+    printf 'DSMATRIX_ORCHESTRATOR_MAX_ACTIVE=50\n'
   fi
 
   if has_profile browser; then

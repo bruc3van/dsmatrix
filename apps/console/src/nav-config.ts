@@ -70,6 +70,7 @@ export const NAV: readonly NavGroup[] = [
     system: true,
     items: [
       { id: 'branding', href: '#/branding', label: t('品牌与个性化'), icon: 'branding' },
+      { id: 'runtime-config', href: '#/runtime-config', label: t('运行配置'), icon: 'gateway' },
     ],
   },
 ]

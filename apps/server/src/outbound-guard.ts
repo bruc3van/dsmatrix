@@ -27,19 +27,20 @@ import { HttpError } from './http.ts'
 
 export type OutboundPolicyMode = 'public' | 'intranet' | 'allow-all'
 
-export interface OutboundGuardOptions {
-  readonly allowedProtocols?: readonly string[]
-  readonly allowPrivateEndpoints?: boolean
-  readonly outboundPolicy?: OutboundPolicyMode
-  readonly allowedPrivateHosts?: readonly string[]
-  readonly tlsCaPem?: string
-}
-
 export interface OutboundPolicyConfigLike {
   readonly allowPrivateEndpoints?: boolean
   readonly outboundPolicy?: OutboundPolicyMode
   readonly allowedPrivateHosts?: readonly string[]
   readonly tlsCaPem?: string
+  readonly databaseUrl?: string
+  readonly orchestrator?: { readonly url: string; readonly internalServerUrl?: string }
+  readonly browserPool?: { readonly url: string }
+  readonly imGateway?: { readonly url: string }
+}
+
+export interface OutboundGuardOptions extends OutboundPolicyConfigLike {
+  readonly allowedProtocols?: readonly string[]
+  readonly extraControlPlaneHosts?: readonly string[]
 }
 
 const CLOUD_METADATA_IPV4 = new Set([
@@ -148,9 +149,17 @@ function extractEmbeddedIpv4FromIpv6(groups: readonly number[]): string | undefi
   if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
     return groupsToIpv4(g6, g7)
   }
+  // NAT64 local-use prefix (RFC 8215, 64:ff9b:1::/48)
+  if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001) {
+    return groupsToIpv4(g6, g7)
+  }
   // 6to4 (2002:aabb:ccdd::/48)
   if (g0 === 0x2002) {
     return groupsToIpv4(g1, g2)
+  }
+  // Teredo (RFC 4380, 2001:0000::/32; obfuscated IPv4 stored bitwise-inverted in g6/g7)
+  if (g0 === 0x2001 && g1 === 0) {
+    return groupsToIpv4(g6 ^ 0xffff, g7 ^ 0xffff)
   }
   return undefined
 }
@@ -203,8 +212,18 @@ export function isIntranetDisallowedIp(rawIp: string): boolean {
     if (g0 === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0 && groups[6] === 0 && (g7 === 0 || g7 === 1)) {
       return true
     }
-    // Link-local (fe80::/10), multicast (ff00::/8)
-    if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xff00) === 0xff00) return true
+    // Link-local (fe80::/10), deprecated site-local (fec0::/10), multicast (ff00::/8),
+    // discard-only (100::/64), NAT64 local-use (64:ff9b:1::/48), Teredo (2001:0000::/32)
+    if (
+      (g0 & 0xffc0) === 0xfe80
+      || (g0 & 0xffc0) === 0xfec0
+      || (g0 & 0xff00) === 0xff00
+      || (g0 === 0x0100 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0)
+      || (g0 === 0x0064 && groups[1] === 0xff9b && groups[2] === 0x0001)
+      || (g0 === 0x2001 && groups[1] === 0)
+    ) {
+      return true
+    }
     const embedded = extractEmbeddedIpv4FromIpv6(groups)
     if (embedded !== undefined) return isIntranetDisallowedIpv4(embedded)
     return false
@@ -212,9 +231,38 @@ export function isIntranetDisallowedIp(rawIp: string): boolean {
   return true
 }
 
-export function isInternalControlPlaneHost(rawHostname: string): boolean {
+export function isInternalControlPlaneHost(
+  rawHostname: string,
+  extraControlPlaneHosts?: readonly string[],
+): boolean {
   const host = normalizeHost(rawHostname)
   if (host === '' || INTERNAL_CONTROL_PLANE_HOSTS.has(host) || host.endsWith('.localhost')) return true
+  const extraServiceLabels = new Set<string>()
+  if (extraControlPlaneHosts !== undefined) {
+    for (const extra of extraControlPlaneHosts) {
+      const cleanExtra = normalizeHost(extra)
+      if (cleanExtra === '') continue
+      if (host === cleanExtra) return true
+      if (net.isIP(stripZoneId(cleanExtra)) !== 0) continue
+      const extraLabels = cleanExtra.split('.')
+      const extraFirst = extraLabels[0] ?? ''
+      if (
+        extraFirst !== ''
+        && (extraLabels.length <= 2 || cleanExtra.endsWith('.svc') || cleanExtra.endsWith('.svc.cluster.local'))
+      ) {
+        extraServiceLabels.add(extraFirst)
+      }
+    }
+  }
+  const labels = host.split('.')
+  const firstLabel = labels[0] ?? ''
+  if (extraServiceLabels.has(host)) return true
+  if (INTERNAL_CONTROL_PLANE_HOSTS.has(firstLabel) || extraServiceLabels.has(firstLabel)) {
+    // Match Kubernetes service FQDNs (`<svc>.<ns>.svc[.cluster.local]`) and Docker Compose `<svc>.<network>`
+    if (host.endsWith('.svc') || host.endsWith('.svc.cluster.local') || labels.length === 2) {
+      return true
+    }
+  }
   return false
 }
 
@@ -313,16 +361,41 @@ export function isHostInPrivateAllowlist(parsed: URL, allowedPrivateHosts?: read
   return false
 }
 
-function isPrivateOrIntranetHost(cleanHost: string): boolean {
-  const bare = stripZoneId(cleanHost)
+export function isPrivateOrIntranetHost(cleanHost: string): boolean {
+  const bare = stripZoneId(normalizeHost(cleanHost))
   if (net.isIP(bare) !== 0) {
     return isBlockedIpAddress(bare)
   }
-  return cleanHost === 'localhost'
-    || cleanHost.endsWith('.localhost')
-    || cleanHost.endsWith('.local')
-    || cleanHost.endsWith('.internal')
-    || !cleanHost.includes('.')
+  return bare === 'localhost'
+    || bare.endsWith('.localhost')
+    || bare.endsWith('.local')
+    || bare.endsWith('.internal')
+    || !bare.includes('.')
+}
+
+function collectDynamicControlPlaneHosts(config: OutboundPolicyConfigLike): string[] {
+  const urls: Array<string | undefined> = [
+    config.orchestrator?.url,
+    config.orchestrator?.internalServerUrl,
+    config.browserPool?.url,
+    config.imGateway?.url,
+  ]
+  if (typeof config.databaseUrl === 'string' && /^postgres(?:ql)?:\/\//iu.test(config.databaseUrl.trim())) {
+    urls.push(config.databaseUrl.trim())
+  }
+  const out = new Set<string>()
+  for (const raw of urls) {
+    if (raw === undefined || raw === '') continue
+    let parsed: URL | undefined
+    try {
+      parsed = new URL(raw)
+    } catch (_badUrl) {
+      // Ignore unparseable optional URLs.
+    }
+    const host = parsed !== undefined ? normalizeHost(parsed.hostname) : ''
+    if (host !== '') out.add(host)
+  }
+  return [...out]
 }
 
 /**
@@ -337,7 +410,8 @@ export function isPrivateHttpAllowedForUrl(parsed: URL, options: OutboundPolicyC
   if (!isPrivateOrIntranetHost(cleanHost)) return false
   if (mode === 'allow-all') return true
   if (mode === 'intranet') {
-    if (isInternalControlPlaneHost(cleanHost)) return false
+    const extraHosts = collectDynamicControlPlaneHosts(options)
+    if (isInternalControlPlaneHost(cleanHost, extraHosts)) return false
     if (net.isIP(stripZoneId(cleanHost)) !== 0) {
       return !isIntranetDisallowedIp(cleanHost)
     }
@@ -365,6 +439,7 @@ export function outboundGuardOptions(
   allowedProtocols: readonly string[] = ['https:', 'http:'],
 ): OutboundGuardOptions {
   const mode = resolveOutboundPolicyMode(config)
+  const extraControlPlaneHosts = collectDynamicControlPlaneHosts(config)
   return {
     allowedProtocols,
     outboundPolicy: mode,
@@ -373,6 +448,7 @@ export function outboundGuardOptions(
       ? { allowedPrivateHosts: config.allowedPrivateHosts }
       : {}),
     ...(config.tlsCaPem !== undefined && config.tlsCaPem !== '' ? { tlsCaPem: config.tlsCaPem } : {}),
+    ...(extraControlPlaneHosts.length > 0 ? { extraControlPlaneHosts } : {}),
   }
 }
 
@@ -419,7 +495,8 @@ export async function assertSafeOutboundUrl(rawUrl: string, options: OutboundGua
   if (mode === 'allow-all') return parsed
 
   const cleanHost = normalizeHost(parsed.hostname)
-  if (mode === 'intranet' && isInternalControlPlaneHost(cleanHost)) {
+  const extraHosts = options.extraControlPlaneHosts ?? collectDynamicControlPlaneHosts(options)
+  if (mode === 'intranet' && isInternalControlPlaneHost(cleanHost, extraHosts)) {
     throw new HttpError(400, 'blocked_outbound_host', 'Outbound target points to an internal control-plane host')
   }
   if (mode === 'public') {
@@ -481,6 +558,29 @@ function createPinnedLookup(mode: IpCheckMode): net.LookupFunction {
       }
     })
   }
+}
+
+const customCaAgents = new Map<string, https.Agent>()
+
+function getCustomCaAgent(tlsCaPem: string): https.Agent {
+  const existing = customCaAgents.get(tlsCaPem)
+  if (existing !== undefined) return existing
+  const tlsWithGetCa = tls as typeof tls & {
+    getCACertificates?: (type?: 'default' | 'system' | 'bundled' | 'extra') => readonly string[]
+  }
+  const baseCas = typeof tlsWithGetCa.getCACertificates === 'function'
+    ? tlsWithGetCa.getCACertificates('default')
+    : tls.rootCertificates
+  const agent = new https.Agent({ ca: [...baseCas, tlsCaPem], keepAlive: true })
+  if (customCaAgents.size >= 8) {
+    const oldestKey = customCaAgents.keys().next().value
+    if (oldestKey !== undefined) {
+      customCaAgents.get(oldestKey)?.destroy()
+      customCaAgents.delete(oldestKey)
+    }
+  }
+  customCaAgents.set(tlsCaPem, agent)
+  return agent
 }
 
 /**
@@ -546,7 +646,7 @@ export async function safeOutboundFetch(
       headers: reqHeaders,
       ...(mode !== 'allow-all' ? { lookup: createPinnedLookup(mode) } : {}),
       ...(isHttps && net.isIP(stripZoneId(cleanHost)) === 0 ? { servername: cleanHost } : {}),
-      ...(hasCustomCa ? { ca: [...tls.rootCertificates, options.tlsCaPem as string] } : {}),
+      ...(hasCustomCa ? { agent: getCustomCaAgent(options.tlsCaPem as string) } : {}),
     }, (res) => {
       activeRes = res
       const status = res.statusCode ?? 0

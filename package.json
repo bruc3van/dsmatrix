@@ -50,6 +50,7 @@
     "check:pro": "node scripts/check-pro-extensions.mjs",
     "check:diagnostics": "node scripts/check-diagnostics.mjs",
     "check:architecture": "node scripts/check-architecture-boundaries.mjs",
+    "check:env-catalog": "node scripts/check-env-catalog.mjs",
     "check:empty-catch": "node scripts/check-empty-catch.mjs",
     "check:no-unknown-casts": "node scripts/check-no-unknown-casts.mjs",
     "check:file-size": "node scripts/check-file-size.mjs",

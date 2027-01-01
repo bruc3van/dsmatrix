@@ -132,15 +132,20 @@ node scripts/org-key.mjs sign managed.json ./org-keys/organization-key.pem
 
 升级前备份 `.env`、PostgreSQL 数据库和挂载到 `/data` 的文件卷。
 
-### 部署
+### 部署与可选执行平面
 
-从仓库构建服务端时，使用 `deploy/docker-compose.yml`，在启动前填写 `.env`。
+从仓库构建服务端时，推荐使用交互式初始化脚本 `deploy/init-env.sh` 生成 `.env`，再配合 `deploy/docker-compose.yml` 启动：
 
 ```bash
 cd deploy
-cp .env.example .env
+./init-env.sh --profiles core
+# 按需组合云端工作区、隔离浏览器池、IM 长连接网关与无头执行节点：
+# ./init-env.sh --profiles core,web,browser,im,runner
 docker compose up -d --build
 ```
+
+- **可选执行平面 Profile**：默认仅启动 `server` + `postgres`；按需通过 `--profile web`（`dsmatrix-orchestrator` + `dsmatrix-web` + `dsmatrix-virtual-desktop`，含限时 noVNC 接管）、`--profile browser`（`dsmatrix-browser-pool`）、`--profile im`（`dsmatrix-im-gateway`，支持飞书/Lark、钉钉、企微与个人微信长连接）、`--profile runner`（`dsmatrix-runner` 无头执行节点）与 `--profile litellm` 启用对应模块。Kubernetes 生产集群见 [deploy/k8s/README.zh.md](../deploy/k8s/README.zh.md)，离线按需打包支持 `scripts/package-offline-server.sh --profiles core|web|runner|browser|im|all <版本> <目录>`。
+- **内网出站 SSRF 策略**：默认 `DSMATRIX_OUTBOUND_POLICY=public` 拦截私网与云元数据地址（`.env` 中私网 `DSMATRIX_UPSTREAM_URL` / `LITELLM_URL` / `OIDC_ISSUER` 自动放行）；对接少量内网模型/MCP/OIDC 时推荐精确白名单 `DSMATRIX_ALLOWED_PRIVATE_HOSTS=host:port,...`，全内网私有化部署可设 `DSMATRIX_OUTBOUND_POLICY=intranet`（放行 RFC1918 并始终硬拦截云元数据、回环与内部侧车）。完整变量见 [环境变量参考手册](environment-variables.zh.md)，安全基线与合规核对项见 [企业内网安全扫描与合规说明](security-compliance.zh.md)。
 
 `.env` 里至少要填：`DSMATRIX_PUBLIC_URL`（员工电脑访问服务端的地址）、`DSMATRIX_SERVER_SECRET`（32 位以上随机字符，用来加密存储的 Key，**务必备份**）、`POSTGRES_PASSWORD`，以及首次初始化用的 `DSMATRIX_BOOTSTRAP_TOKEN`（或预先配置一种登录方式）。
 
@@ -184,7 +189,7 @@ DSMATRIX_PUBLIC_URL=http://127.0.0.1:8080 DSMATRIX_SERVER_SECRET=$(openssl rand 
 - 控制台里已有的成员，如果邮箱和通讯录里某人相同，第一次同步时会被**认领**：保留角色、设备和历史，之后由通讯录管理。
 - 受通讯录管理的成员，姓名、邮箱、部门只读，在平台里改；角色、停用、场景包仍在控制台改。
 - 离职或从应用的可见范围消失 → 停用，不删除；重新出现会自动恢复。管理员手动停用的人不会被同步恢复。
-- 每 `DSMATRIX_DIRECTORY_SYNC_MINUTES` 分钟（默认 15）全量对一次账，控制台「身份源」页可以预览和立即同步。
+- 每 `DSMATRIX_DIRECTORY_SYNC_MINUTES` 分钟（默认 15）全量对一次账，控制台「成员与身份 → 登录与通讯录」页可以预览和立即同步。
 - **防误停**：一次同步要停用的人超过受管理在职人数的 `DSMATRIX_DIRECTORY_MAX_DISABLE_PERCENT`（默认 20%，至少 3 人），或会停用所有人时，这次同步不执行，等管理员预览后强制执行。常见原因是应用的通讯录范围被改小。
 
 **飞书**（`DSMATRIX_DIRECTORY=feishu`）
@@ -215,7 +220,7 @@ DSMATRIX_PUBLIC_URL=http://127.0.0.1:8080 DSMATRIX_SERVER_SECRET=$(openssl rand 
 
 不管用哪种网关，员工电脑上都只有服务端给他签发的个人 Key，真实的模型 Key 拿不到；员工停用后，个人 Key 立即失效。
 
-**内置网关（`DSMATRIX_GATEWAY=direct`，默认）**：服务端自己做网关，对接任意 OpenAI 兼容接口，比如 DeepSeek、通义千问、Kimi、智谱，或者内网的 vLLM。上游可以在 `.env` 里设一个默认的，也可以在控制台「模型目录」里添加多个：
+**内置网关（`DSMATRIX_GATEWAY=direct`，默认）**：服务端自己做网关，对接任意 OpenAI 兼容接口，比如 DeepSeek、通义千问、Kimi、智谱，或者内网的 vLLM。上游可以在 `.env` 里设一个默认的，也可以在控制台「模型与网关」里添加多个：
 
 ```
 DSMATRIX_GATEWAY=direct
@@ -230,17 +235,17 @@ DSMATRIX_TIMEZONE=Asia/Shanghai
 - 网关只放行这个人的场景包里列出的模型；改了场景包，下一个请求就按新的来。
 - 每个请求都会记录：成员、设备、部门、模型、实际回答的模型、Token（输入、缓存命中、输出、推理）、费用、首字延迟、总耗时、结果和失败原因。**不记录对话内容。** 已产生输出的中断（`stream_interrupted`）和上游超时（`upstream_timeout`）流式请求同样计入 Token 与费用额度，上游 SSE 缺少 `usage` 字段时按流式输出字节估算。MCP 代理网关同步启用流式空闲超时与背压保护。
 - 记账写不进数据库时，网关停止转发并返回 `503`，直到能记账为止：额度建立在记账之上。
-- 每人同时进行的请求数有上限，默认 8（`DSMATRIX_GATEWAY_MAX_CONCURRENT`），超过时返回 `429`。
+- 每人同时进行的请求数有上限，默认 16（`DSMATRIX_GATEWAY_MAX_CONCURRENT`），超过时返回 `429`。
 
-**模型目录**（控制台「模型目录」）：
+**模型与网关**（控制台「模型与网关」）：
 
 - 上游：名称、接口地址和 API Key。Key 加密保存在服务端，控制台和员工都看不到；「测试连接」会列出上游提供的模型。
 - 模型：员工用的模型 ID 和显示名、发往哪个上游、上游认的模型名、价格（元 / 百万 Token，分输入、输出、缓存命中）、上下文长度、标签。换模型版本时只改「上游的模型名」，员工那边不用动。
 - 停用的模型立即不能用。不在目录里的模型发往默认上游，原样转发，不计费用。
 
-**用量分析**（控制台「用量分析」）：按今天、7 天、30 天、90 天查看请求数、Token、缓存命中率、费用、活跃成员、首字延迟和输出速度；按天的趋势图；按成员、部门、模型、客户端排行；逐条请求明细，可按失败、被拦截、已降级筛选；导出 CSV 给财务对账或合规留档（导出本身也记入审计日志）。费用按目录价格估算，没有定价的模型单独标出。
+**用量与额度**（控制台「用量与额度」）：按今天、7 天、30 天、90 天查看请求数、Token、缓存命中率、费用、活跃成员、首字延迟和输出速度；按天的趋势图；按成员、部门、模型、客户端排行；逐条请求明细，可按失败、被拦截、已降级筛选；导出 CSV 给财务对账或合规留档（导出本身也记入审计日志）。费用按目录价格估算，没有定价的模型单独标出。
 
-**额度**（控制台「额度」）：
+**额度**（控制台「用量与额度 → 额度」）：
 
 | 设置 | 可选 |
 |---|---|
@@ -261,19 +266,19 @@ DSMATRIX_TIMEZONE=Asia/Shanghai
 
 浏览器打开 `<DSMATRIX_PUBLIC_URL>/console/`。第一次登录用 `DSMATRIX_BOOTSTRAP_TOKEN`，它换来一个 8 小时的临时初始化会话。按总览页向导配置好正式登录方式（企业 SSO 或账号密码）并建好管理员账号，这位管理员**第一次通过正式方式（SSO 或本地密码）登录控制台后，初始令牌就永久失效**；之后把这个变量从 `.env` 删掉即可。
 
-- **成员**：导入 CSV（`name,email,department,role`，部门用 `/` 分隔层级，比如 `财务部/应付组`）、修改角色、停用或恢复、预览某个人实际会收到的配置。
-- **场景包**：用表单编辑一类人的配置（模型、工具权限、插件、Skill、更新与离线），也可以直接看和改 JSON；每次保存都是一个新版本，可以回滚到任意历史版本；绑定到全员、部门或个人。
-- **设备**：每台设备是否已用上它该有的配置、应用结果、最后在线时间；可以吊销设备，吊销后这台设备的网关 Key 立即失效，这个人的其他设备不受影响。「已生效」按设备算：别的成员或别的部门的修改不会让这台设备变成「等待同步」。
-- **审计**：登录、设备注册、配置下发、应用结果、员工端的工具拦截、所有管理员操作（包括改模型目录、改额度、导出用量）都有记录。下发和应用只在内容或结果变化时记录。日志只追加，并用哈希链串起来，「校验完整性」可以发现任何一条被删改。默认永久保留；设置 `DSMATRIX_AUDIT_RETENTION_DAYS` 后会清理旧事件，并留下检查点，校验仍然有效。
-- **模型目录、用量分析、额度**：见上面「模型网关」。
-- **插件市场、Skill 库**：见下面「插件市场与 Skill 库」。
-- **知识库**：管理知识库与文档、目录及单文件授权、单库配额与自动过期留存期、员工共享审核，以及 `DSMATRIX_KNOWLEDGE_DIR` 挂载卷余量监控。
+- **成员与身份**：导入 CSV（`name,email,department,role`，部门用 `/` 分隔层级，比如 `财务部/应付组`）、管理部门树与登录/通讯录接入、修改角色、停用或恢复、预览某个人实际会收到的配置。
+- **场景包**：用表单编辑一类人的配置（模型、工具与桌面操控 CUA 权限、插件、Skill、更新与离线、Python 运行时），也可以直接看和改 JSON；每次保存都是一个新版本，支持克隆与回滚；绑定到全员、部门或个人。
+- **终端与工作区**：集中管理「本机设备」（配置生效状态、终端运行时与办公库就绪态、吊销设备）、「云端工作区」（在线容器状态与升/降级监控）、「员工接入」与「版本与升级」。「已生效」按设备算：别的成员或别的部门的修改不会让这台设备变成「等待同步」。
+- **任务与审批 / 执行资源 / IM 机器人**：管理组织与个人定时任务、运行记录与交付产物、待审批队列、无头 Runner 与服务账号，以及多平台 IM 机器人绑定。
+- **安全防护与审计日志**：配置云端网关硬 DLP（新初始化租户默认开启仅审计模式）、客户端默认安全规则（企业模式统一强制锁定 `locked: true`）、并发设备上限与静默超时；防篡改 SHA-256 哈希链审计日志支持条件筛选与完整性校验（默认永久保留，可设 `DSMATRIX_AUDIT_RETENTION_DAYS` 留检查点清理）。
+- **模型与网关、用量与额度、能力中心（Skill / MCP / 插件市场）、知识库**：见对应分节。
+- **品牌与个性化 / 运行配置**：在线同步组织品牌与 Logo 至桌面端及 `/app/` 云端工作区；在「系统 → 运行配置」（`#/runtime-config`）只读核对服务端当前生效的环境变量、出站策略、私有 CA 与风险提示。
 - **终端与工作区 → 员工接入**：获取自助加入地址、开启或关闭**客户端下载门户**（默认关闭；开启后员工可免登录访问 `<DSMATRIX_PUBLIC_URL>/download` 或固定平台别名 `/download/latest/<platform>`，页面仅展示当前已发布版本且磁盘存在的文件，支持按系统识别推荐下载、一键复制 SHA-256 与加入地址、HTTP `Range` 断点续传）以及下载 `enrollment.json`（仅含服务地址和组织公钥，不含密钥，可以放心分发）。
-- **终端与工作区 → 版本与升级**：上传并发布客户端版本、管理升级策略与强制升级，并配置下载并发与限速。未发布的草稿包和历史归档包仅允许控制台管理员鉴权下载。
+- **终端与工作区 → 版本与升级**：上传并发布客户端版本、托管四平台自定义 Agent 运行时包、管理升级策略与强制升级，并配置下载并发与限速。未发布的草稿包和历史归档包仅允许控制台管理员鉴权下载。
 
 下载并发与限速配置（同时作用于下载门户与应用内自动更新）：
 - 控制台实时热调整：在「终端与工作区 → 版本与升级 → 客户端升级策略与下载流控」中修改最大并发下载数、单连接限速（MB/s）与总带宽上限（MB/s），无需重启服务；设为 `0` 表示不限制，留空跟随环境变量默认值。
-- 环境变量默认值：`DSMATRIX_CLIENT_DOWNLOAD_MAX_CONCURRENT`（默认 `16`）、`DSMATRIX_CLIENT_DOWNLOAD_RATE_LIMIT_MBPS`（默认 `0`）、`DSMATRIX_CLIENT_DOWNLOAD_TOTAL_RATE_LIMIT_MBPS`（默认 `0`）。
+- 环境变量默认值：`DSMATRIX_CLIENT_DOWNLOAD_MAX_CONCURRENT`（默认 `32`）、`DSMATRIX_CLIENT_DOWNLOAD_RATE_LIMIT_MBPS`（默认 `0`）、`DSMATRIX_CLIENT_DOWNLOAD_TOTAL_RATE_LIMIT_MBPS`（默认 `0`）。
 - 反向代理缓存分流（中大规模内网推荐）：安装包下载响应已带 `Cache-Control: public, max-age=31536000, immutable` 与 `ETag`，前置 Nginx 可开启磁盘缓存与内核态限速，避免大文件流量穿透服务端进程：
 
 ```nginx
@@ -359,8 +364,10 @@ docker compose -f deploy/docker-compose.yml exec server node src/main.ts recover
 | `updates.feedUrl` / `autoCheck` | 内网更新源，或者关闭自动检查更新 |
 | `offline.graceDays` | 断网后继续使用缓存配置的天数 |
 | `allowPersonal` | 允许已接入设备改用个人模式：文件模式在 `managed.json` 中设置（默认 `false`）；服务端模式由控制台「安全防护 → 访问与治理」统一控制并随期望状态实时下发（默认 `true`），MDM `enrollment.json` 中的该字段仅控制首次登录前入口 |
-| `agentRuntime.python` | 离线 Python 策略：`local-first`（默认，优先本机 Python 3.10+，缺少时回退内置运行时）或 `bundled`（强制使用内置运行时） |
-| `agentRuntime.packages` | 可选按平台（`win-x64` / `mac-arm64`）指定 `{ sha256, url? }` 覆盖客户端内置运行时包 |
+| `agentRuntime.python` | 离线 Python 策略：`bundled`（企业默认，使用安装包内置扩展 `primary-runtime`）或 `local-first`（优先本机 Python 3.10+，且允许员工按需切换内置共存） |
+| `agentRuntime.packages` | 可选按四平台（`win-x64` / `mac-arm64` / `mac-x64` / `linux-x64`）指定 `{ sha256, url? }` 覆盖客户端内置运行时包 |
+| `security` / `cua` / `schedule` | 企业安全护栏策略（强制 `locked: true` 单一事实来源）、桌面操控三态策略（`cua.mode`：`disabled` / `approval` / `enabled`）与个人定时任务开关 |
+| `knowledge` / `workspace` / `remoteApproval` | 企业知识库（含 `autoSyncMaxFileBytes` 自动同步阈值、目录/文件 ACL、项目空间策略）、云端工作区与远程审批配置 |
 
 常见的工具名：`bash`、`pwsh`、`run_code`（代码执行）、`terminal_open` 等终端工具、`write` / `edit` / `apply_patch`（写文件）、`web_fetch` / `web_search`。
 
@@ -373,27 +380,22 @@ docker compose -f deploy/docker-compose.yml exec server node src/main.ts recover
 
 ### Agent 离线运行时（Python + 办公库）
 
-- **默认行为**：企业客户端默认采用 `local-first`（优先本机 Python 3.10+，缺少时自动使用内置运行时）；在场景包中设为 `bundled` 时，Windows x64 与 macOS Apple Silicon (arm64) 客户端强制使用内置离线 Python 3.12 及办公库（包含 `defusedxml`、`lxml`、`python-docx`、`openpyxl`、`python-pptx`、`pypdf`、`pdfplumber`、`reportlab`、`Pillow`、`pandas`、`numpy`、`matplotlib`，以及通过 `NODE_PATH` 暴露的 `docx`、`pptxgenjs`、`react`、`react-dom`、`react-icons`、`sharp`、`pdf-lib`），缺失时不回退到本机 Python，而是通过报错入口明确提示员工等待导入或联系 IT。
-- **定位说明（软管控）**：强制内置用于保证团队 Python 与依赖版本一致；运行时解压在用户自己的数据目录下，与 ADR-0004 一致，属于软管控而非安全边界。
-- **自定义分发与离线覆盖（A / B 渠道）**：
-  - **MDM 推送（A）**：把运行时 zip 放到系统托管目录的 `runtimes/` 子目录下（Windows：`%ProgramData%\DSMatrix\runtimes\`；macOS：`/Library/Application Support/DSMatrix/runtimes/`）。系统目录里的包必须带官方发布签名，或匹配期望状态里固定的 `sha256`。
-  - **内网地址下载与控制台托管（B）**：在控制台场景包「高级与历史 → 运行环境」或 `managed.json` 的 `agentRuntime.packages` 中为 `win-x64` / `mac-arm64` 固定 `sha256` 并填写内网 `url`（支持 HTTP/HTTPS，下载不带凭据），客户端走系统代理和证书库下载校验。服务端模式下也可以直接在该面板上传运行时 zip 由管理服务端托管（存储目录由 `DSMATRIX_RUNTIME_PACKS_DIR` 指定，默认随 `DATABASE_URL` SQLite 文件旁边的 `runtime-packs/` 或 `./data/runtime-packs/`；单包上限由 `DSMATRIX_RUNTIME_PACK_MAX_MB` 配置，默认 512 MB），并一键填入下载地址。固定了 `sha256` 的企业自建包可以不带官方发布签名；只有企业固定哈希但低于客户端最低允许版本时仍允许导入（界面、日志和控制台均会提示）。
-- **加固部署（可选，防篡改与系统目录直连）**：IT 将解压校验后的运行时目录放到 `<systemManagedDir>/runtimes/agent/<version>/` 并设为仅管理员可写（普通用户只读），且清单带官方签名或匹配期望状态固定哈希时，客户端验证后直接通过 `current` 指向该目录、不复制到用户数据目录。若当前用户可写该目录则自动忽略并按普通 A 渠道处理；若启动核对发现异常则立即停用并上报控制台，不自动修复。
-- **设备状态上报与白名单核对**：服务端模式下客户端随状态报告向控制台上报每台设备的 Agent Python 运行时状态、版本、信任来源、部署方式（用户目录 / 加固部署）及完整性异常，可在「终端与工作区 → 本机设备」页面查看。运行时包根目录带有 `runtime.json`（含全量文件的大小与 SHA-256），每次发布附带 CycloneDX SBOM（`*.sbom.cdx.json`）及 GitHub 构建证明，可用 `gh attestation verify` 核对。
+- **默认行为与平台覆盖**：全四平台（`win-x64`、`mac-arm64`、`mac-x64`、`linux-x64`）桌面安装包均基于上游 `primary-runtime` 离线集成 `Python 3.12.14`、`Node 24.22.3` 及办公库（Python 侧 `defusedxml`、`lxml`、`python-docx`、`openpyxl`、`python-pptx`、`pypdf`、`pdfplumber`、`reportlab`、`Pillow`、`pandas`、`numpy`、`matplotlib`；Node 侧 `docx`、`pptxgenjs`、`pdf-lib`、`sharp`、`react`、`react-dom`、`react-icons`）。企业模式默认采用 `bundled` 策略保障环境一致性；若场景包设为 `local-first`，优先本机 Python 3.10+ 且允许员工在「工作台设置 → 运行环境」按需启用内置办公库共存。
+- **定位说明（软管控）**：强制内置用于保证团队 Python 与依赖版本一致，属于软管控而非安全边界（见 [ADR-0004](adr/0004-hard-and-soft-controls.md) 与 [agent-runtime-pack.md](agent-runtime-pack.md)）。
+- **四平台自定义运行时托管**：可在控制台「终端与工作区 → 版本与升级」上传 `.zip` 或 `.tar.gz` 自定义运行时归档（`/admin/api/runtime-packs`，默认上限 `512 MiB`，可通过 `DSMATRIX_RUNTIME_PACK_MAX_MB` 调整），并在场景包的 `agentRuntime.packages` 为 `win-x64` / `mac-arm64` / `mac-x64` / `linux-x64` 固定 `sha256` 与下载地址。客户端流式下载后执行哈希、路径穿越与符号链接校验，原子解压至 `<clientHome>/runtimes/custom-agent/<version>-<sha12>/` 并经 `DSH_PRIMARY_RUNTIME` 生效。
+- **设备状态上报**：客户端向控制台上报每台设备的 Python 运行时类型、版本、信任来源（`official-signed` / `org-pinned`）、完整性及 5 项办公依赖就绪状态，可在「终端与工作区 → 本机设备」详情抽屉查看。
 
 ## 已知限制
 
 - 第一次启动时，必装插件要等运行时建好数据目录后才装，会晚一点生效；之后每次启动都在打开窗口前装好。
 - 额度统计涵盖已完成请求，以及已产生输出但中断（`stream_interrupted`）或上游超时（`upstream_timeout`）的流式请求（上游 SSE 未返回 `usage` 时按流式输出字节估算）；同时发出的几个请求可能让用量略微超过上限（每人并发上限限制了超出的幅度）。
 - 逐请求的用量记录默认保留 400 天（`DSMATRIX_REQUEST_RETENTION_DAYS`，0 表示永久）。
-- 设备证明「每个只能用一次」只在同一个服务端实例内成立；多实例部署时请求体绑定和 5 分钟有效期仍然成立。
+- 多实例 PostgreSQL 部署已通过咨询锁、`LISTEN/NOTIFY` 与 `used_device_proofs` 表实现跨实例设备证明防重放与状态同步（使用 PgBouncer 时须避免事务池模式）。
 - 费用是按目录价格的估算，以上游厂商的账单为准。
 - 员工的发现页会缓存插件列表约 10 分钟，上架、下架后可能要等一会儿才显示；禁用和必装随配置几秒内生效。
-- 登录支持标准 OpenID Connect，以及飞书、钉钉、企业微信（含通讯录同步）。通讯录变更事件（飞书长连接、钉钉 Stream、企业微信回调）还没有接入，离职最晚在一个同步周期（默认 15 分钟）内生效。
-- 一人多部门时只取主部门。
-- 飞书、钉钉、企业微信的接入已经按官方文档的接口和返回格式做了自动检查，但只有真实企业的应用能确认平台现在仍是这样返回的；第一次接入请先在控制台「预览」。
+- 登录支持标准 OpenID Connect，以及飞书、钉钉、企业微信（含通讯录同步）。通讯录变更事件还没有接入，离职最晚在一个同步周期（默认 15 分钟）内生效；一人多部门时只取主部门。
 - 灰度发布功能仍在后续版本规划中。
-- **离线运行时已知限制**：未内置 LibreOffice（`soffice`）和 Poppler（`pdftoppm`），Excel 公式重算、PPT 缩略图与 Word 接受修订功能不可用；macOS Intel（x64）与 Linux 安装包不附带离线办公文档 Python 库包；内置运行时期间 `PYTHONNOUSERSITE=1` 与 `PIP_NO_INDEX=1` 会随进程环境一并传给 `dsh` 启动的 stdio MCP 服务（依赖本机用户级 Python 包的 MCP 建议写绝对解释器路径）。
+- **离线运行时已知限制**：桌面端安装包未内置 LibreOffice（`soffice`）和 Poppler（`pdftoppm`），依赖此类二进制的文档转换需宿主机另行安装或改由云端工作区/无头 Runner 容器执行（云端容器已内置）；内置运行时期间 `PYTHONNOUSERSITE=1` 会随进程环境传给 `dsh` 启动的 stdio MCP 服务（依赖本机用户级 Python 包的 MCP 建议写绝对解释器路径）。
 
 ## 存量部署升级（从旧版 DSH Desktop Pro 迁移至 DSMatrix）
 
@@ -422,7 +424,7 @@ DSMatrix 不向后兼容旧版服务端环境变量、加密 salt、旧版客户
 
 ## 2.x 版本间升级与回滚说明
 
-- **常规升级流程**：备份数据库与 `/data` 持久卷后拉取新镜像重启服务端，启动时自动执行增量数据库迁移（例如 Migration 27）；协议版本保持 `PROTOCOL_VERSION = 9` 时，常规 HTTPS 部署下服务端与桌面端可独立升级。若启用内网 HTTP 签名更新或 `DSMATRIX_TLS_CA_FILE`，须先升级服务端，再升级桌面客户端（`v2.0.5` 及更早客户端须手动覆盖升级一次或经 HTTPS 反向代理过渡）。
+- **常规升级流程**：备份数据库与 `/data` 持久卷后拉取新版服务端与执行面镜像重启，启动时自动执行增量数据库迁移（`console-v2.3.0` 包含至 **Migration 47**）。协议版本升级时（如 `2.3.0` 升级至 **`PROTOCOL_VERSION = 20`**），须先升级管理服务端及执行面镜像，再升级桌面客户端；旧版桌面端通过服务端 `ComposeCapabilities` 自动向下兼容裁剪。启用内网 HTTP 签名更新或 `DSMATRIX_TLS_CA_FILE` 时，`v2.0.5` 及更早客户端须手动覆盖升级一次或经 HTTPS 反向代理过渡。
 - **PostgreSQL 单语句超时保护**：PostgreSQL 连接池默认设置 `statement_timeout = 60000` 毫秒（启动迁移事务内自动放宽为无限制），可通过环境变量 `DSMATRIX_DB_STATEMENT_TIMEOUT_MS` 调整阈值或设为 `0` 关闭。若存在超大范围用量汇总、审计链校验或目录同步慢查询，可按需调大该值。
 - **从 `console-v2.0.5` 跨版本升级至 `console-v2.0.6+`**：Docker 镜像与 `deploy/docker-compose.yml` 已将 `DSMATRIX_KNOWLEDGE_DIR` 默认指向 `/data/knowledge-blobs`。如原 PostgreSQL 容器曾将知识库文件写入相对路径 `./data/knowledge-blobs`，升级前须先迁移目录至持久卷挂载路径或显式将 `DSMATRIX_KNOWLEDGE_DIR` 固定为原路径。
 
@@ -447,6 +449,7 @@ DSMatrix 不向后兼容旧版服务端环境变量、加密 salt、旧版客户
 
 ## 排错
 
+- **核对当前生效的环境变量**：完整环境变量清单与默认值见 [环境变量参考手册](environment-variables.zh.md)；部署启动后可在管理控制台「系统 → 运行配置」（`#/runtime-config`）实时只读核对服务端当前生效值（密钥自动脱敏）。
 - **服务端 `/healthz` 不通或启动后反复重启**：先执行 `docker compose logs server` 查看日志。服务端启动时会打印 `[db] connecting to database at <host>:<port>/<db>`（不含密码）；如果日志停在这里或报连接超时/拒绝连接，检查 PostgreSQL 容器是否已就绪、两者是否在同一 Docker Compose 网络下，以及 `DATABASE_URL` 中的主机名与端口是否可达。
 - **单机 SQLite 启动失败**：确认 Node.js 版本满足 `>=24.0.0`（服务端与内置 `node:sqlite` 要求 Node 24+），且 `DATABASE_URL`（未设置时默认为 `sqlite:./data/dsmatrix-server.sqlite`）所在目录有写权限。
 - **客户端提示签名或公钥问题**：在控制台「终端与工作区 → 员工接入」重新核对加入地址校验码或 `enrollment.json` 是否与当前服务端公钥一致；确认 `DSMATRIX_PUBLIC_URL` 与员工实际访问地址一致。

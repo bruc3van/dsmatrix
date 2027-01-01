@@ -113,6 +113,7 @@ export const STATIC_TASKS = [
   nodeTask('check:no-unknown-casts', 'scripts/check-no-unknown-casts.mjs'),
   nodeTask('check:file-size', 'scripts/check-file-size.mjs'),
   nodeTask('check:identity', 'scripts/check-identity.mjs'),
+  nodeTask('check:env-catalog', 'scripts/check-env-catalog.mjs'),
   nodeTask('check:console-tokens', 'scripts/check-console-tokens.mjs'),
   nodeTask('check:ci-tooling', 'scripts/check-ci-tooling.mjs'),
 ]
@@ -431,7 +432,7 @@ export function selectAffectedTasks(changedFiles, suite = 'all') {
     return {
       full: false,
       docsOnly: true,
-      staticTaskNames: new Set(['check:identity', 'check:ci-tooling']),
+      staticTaskNames: new Set(['check:identity', 'check:env-catalog', 'check:ci-tooling']),
       contractTaskNames: new Set(),
       postgresTaskNames: new Set(),
       needsProBuild: false,
@@ -440,12 +441,8 @@ export function selectAffectedTasks(changedFiles, suite = 'all') {
   }
 
   const staticTaskNames = new Set([
-    'lint:own',
-    'check:architecture',
-    'check:empty-catch',
-    'check:no-unknown-casts',
-    'check:file-size',
-    'check:ci-tooling',
+    'lint:own', 'check:architecture', 'check:empty-catch', 'check:no-unknown-casts',
+    'check:file-size', 'check:env-catalog', 'check:ci-tooling',
   ])
   const contractTaskNames = new Set()
   const postgresTaskNames = new Set()

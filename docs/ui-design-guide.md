@@ -1,7 +1,7 @@
-# DSH 插件 UI 设计规范（对齐官方 Desktop / Web 客户端）
+# DSH / DSMatrix 统一 UI 设计规范（对齐官方 Desktop / Web 客户端）
 
-> 用途：指导第三方 DSH 插件的浏览器端（`./client`）UI 重构，使其在视觉、组件、交互上与官方 Desktop UI 保持一致。
-> 来源：基于 `deepseek-harness` 宿主仓库（master @ 2e39e70496，0.2.2-rc.5）源码与官方规范整理，并在本地构建的 Web 客户端中逐项读取计算样式、明暗主题截图核对（见文末[核对记录](#13-渲染核对记录)）。**令牌名是契约，数值仅供理解**——写代码时永远引用令牌，不要抄数值。
+> 用途：指导 DSMatrix 插件浏览器端（`src/workbench-plugin/client/`、`packages/knowledge-plugin/src/client/`）、管理控制台（`apps/console/`）、宿主扩展壳页（`src/pro/shell-pages/`）与服务端直出页面（`apps/server/src/pages.ts`）的 UI 实现，使其在视觉、组件、交互上与官方 Desktop UI 保持一致。
+> 来源：基于 `deepseek-harness` 宿主仓库（现行子模块 `dsh-v0.4.0-rc.2`，初版核对基线 `master @ 2e39e70496`）源码与官方规范整理，并在本地构建的 Web 客户端中逐项读取计算样式、明暗主题截图核对（见文末[核对记录](#13-渲染核对记录)）。**令牌名是契约，数值仅供理解**——写代码时永远引用令牌，不要抄数值。
 
 ---
 
@@ -38,7 +38,7 @@
 
 | 项 | 规定 |
 |---|---|
-| 样式方案 | CSS Modules + `clsx`。**禁止** Tailwind、第三方组件库（AntD/MUI 等）、CSS-in-JS 主题。 |
+| 样式方案 | 端侧插件采用 CSS Modules + `clsx` 或带前缀作用域样式（如 `src/workbench-plugin/client/styles.ts`）；管理控制台采用 `apps/console/tokens.css`（与 `src/pro/shell-pages/tokens.ts` 同源并经 `pnpm run check:console-tokens` 校验）+ `apps/console/style.css` 且严格遵守 `style-src 'self'` CSP。**禁止** Tailwind、第三方成套视觉主题组件库（AntD/MUI 等）、CSS-in-JS 主题。 |
 | 颜色 | 只用 `--dsw-alias-*`（少数场景 `--dsw-specific-*`）。禁止 hex/rgb/`white`/`black`/`--dsw-static-*`。透明度变化用 `color-mix(in srgb, var(--dsw-alias-xxx) 10%, transparent)`。需按明暗切换主题变量时使用标准 CSS `light-dark()`；JS/Canvas/图表判断明暗仅通过 `useTheme` 或 `ctx.theme.getTheme()` 读取 `active.colorScheme`（`'light'`/`'dark'`），不判断 `preference`，禁止读写 `body[data-ds-dark-theme]` 或 `html[data-ds-theme-source]`。 |
 | 选择器性能 | 最右侧复合选择器必须带键（class、id、属性或标签名）；禁止无键的 `:not()`、`:empty`、`:has()`（如 `.row > :not(.nav)`），禁止在祖先元素写 `:has()`（如 `.row:has(.x) .label`）。视觉状态由组件输出为 `data-*` 或 class。 |
 | 内联样式 | 只允许传递组件局部 CSS 自定义属性（如 `style={{ '--progress': '40%' }}`），不允许写主题分支。 |
@@ -117,7 +117,7 @@
 | `--dsw-alias-brand-primary` / `--dsw-alias-button-primary-fill` | 主按钮填充 | **单色**：浅色近黑、深色近白 |
 | `--dsw-alias-button-primary-hover` | 主按钮 hover | |
 | `--dsw-alias-state-business-primary` | 焦点环、info、选中强调、输入框 focus 边 | DeepSeek 蓝 rgb(65,118,230) / rgb(122,170,255) |
-| `--dsw-alias-link` | 可点击链接文字 | 同蓝；`font-weight: 500`，静止无下划线，hover/focus 显示 dotted 下划线（offset 3px） |
+| `--dsw-alias-link` | 可点击链接文字 | 浅色调整为 `rgb(56,106,214)`（满足 WCAG AA 对比度）、深色与 `state-business-primary` 协同；`font-weight: 500`，静止无下划线，hover/focus 显示 dotted 下划线（offset 3px）；控制台与壳页同步补充 `--dsw-alias-border-control`、`--dsw-alias-switch-track-off`、`--dsw-alias-switch-thumb`、`--dsw-alias-state-warn-tertiary` 等控件令牌 |
 | `--dsw-alias-state-success-primary` | 成功 | 绿 |
 | `--dsw-alias-state-warn-primary` / `-label` | 警告 | 琥珀 |
 | `--dsw-alias-state-error-primary` | 错误、危险操作文字 | 红 |

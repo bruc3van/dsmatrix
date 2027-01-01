@@ -372,9 +372,14 @@ try {
   let retiredSignal = null
   ctrl.startPolling((reason) => { retiredCalls += 1; retiredSignal = reason })
   await db.run("UPDATE sessions SET last_active_at = $1 WHERE tenant_id = $2 AND user_id = $3 AND kind = 'client' AND revoked = 0", [Date.now() - 10 * 60_000, 'sec-org', alice.id])
-  await new Promise(resolve => setTimeout(resolve, 200))
-  const ctrlSession = await db.get("SELECT id, last_active_at FROM sessions WHERE tenant_id = $1 AND user_id = $2 AND kind = 'client' AND revoked = 0", ['sec-org', alice.id])
-  assert.ok(Date.now() - Number(ctrlSession.last_active_at) < 5_000, 'active controller reports activity heartbeat')
+  let ctrlSession = null
+  const hbDeadline = Date.now() + 2_000
+  while (Date.now() < hbDeadline) {
+    await new Promise(resolve => setTimeout(resolve, 50))
+    ctrlSession = await db.get("SELECT id, last_active_at FROM sessions WHERE tenant_id = $1 AND user_id = $2 AND kind = 'client' AND revoked = 0", ['sec-org', alice.id])
+    if (ctrlSession && Date.now() - Number(ctrlSession.last_active_at) < 5_000) break
+  }
+  assert.ok(ctrlSession && Date.now() - Number(ctrlSession.last_active_at) < 5_000, 'active controller reports activity heartbeat')
   ctrl.setScreenLocked(true)
   ctrl.setSuspended(true)
   ctrl.setSuspended(false)

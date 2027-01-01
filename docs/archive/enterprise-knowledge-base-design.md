@@ -1,8 +1,9 @@
 # 企业知识库模块技术设计
 
-- 日期：2026-12-20（最近同步：2026-12-27）
-- 状态：已实施并演进至 `v2.2.0`（覆盖协议 v9–v13、Migration 25 / 26 / 33 / 35）
-- 关联文档：[ADR-0002](adr/0002-desired-state-reconciliation.md)、[ADR-0004](adr/0004-hard-and-soft-controls.md)、[ADR-0005](adr/0005-portable-storage-tenant-id.md)、[ADR-0010](adr/0010-agent-runtime-pack.md)、[目录级权限实施计划](archive/enterprise-knowledge-base-folder-permissions-plan.md)、[v2.2 修复与架构优化实施计划](archive/v2.2-remediation-and-optimization-plan.md)、[用户需求提取](user-requirements-2026-12-18.md)
+- 日期：2026-12-20（最近同步：2027-01-01）
+- 状态：已实施并演进至 `v2.3.0`（覆盖协议 v9–v20、`Migration 25 / 26 / 33 / 35 / 44 / 45 / 47`）
+- `v2.3.0` 增量演进摘要：新增 `Migration 44/45/47`（`doc_revision`、`kb_upload_sessions` >8 MB 可续传分片与权限校验 CAS 秒传、租户/空间级 `autoSyncMaxFileBytes` 自动同步上限、`rel_path_lower` 修正 SQLite 非 ASCII 筛选）；新增 120 秒短时票据流式下载（`apps/server/src/routes/knowledge-tickets.ts`）、自助项目空间管理、跨空间移动/原地重命名文件夹、管理端目录分享人接口（`GET/PUT /admin/api/kb/spaces/:id/folder-permissions`）、Agent 工具 `dsmatrix_kb_list`、侧栏与 `@` 引用按需物化、OpenXML >32 MB 与 ZIP64 检索提取；服务端与控制台分别模块化重构至 `apps/server/src/knowledge/*.ts`、`apps/server/src/routes/knowledge-*.ts` 与 TypeScript `apps/console/src/knowledge/`。
+- 关联文档：[ADR-0002](../adr/0002-desired-state-reconciliation.md)、[ADR-0004](../adr/0004-hard-and-soft-controls.md)、[ADR-0005](../adr/0005-portable-storage-tenant-id.md)、[ADR-0010](../adr/0010-agent-runtime-pack.md)、[目录级权限实施计划](enterprise-knowledge-base-folder-permissions-plan.md)、[v2.2 修复与架构优化实施计划](v2.2-remediation-and-optimization-plan.md)、[历史用户需求归档](user-requirements-2026-12-18.md)
 
 ---
 
@@ -12,7 +13,7 @@
 
 1. **管理范式与现有能力对齐**：沿用 Skill 库与场景包的组织树授权（全员 / 部门及子部门 / 成员 / 场景包联动）、分发策略（自动同步 / 员工自选）与员工投稿审核工作流。
 2. **控制面与数据面分离**：`DesiredState` 仅携带当前用户获授权的知识空间摘要与独立设备级访问凭据；文档正文通过服务端内容寻址存储（CAS）与客户端按空间增量同步链路传输。
-3. **轻量原生优先，按需演进可移植全文检索**：基础解析与版式渲染由 DeepSeek Harness 原生文件工具、`tool-document` 及离线 Agent Python 运行时（[ADR-0010](adr/0010-agent-runtime-pack.md)）承担，不引入独立向量数据库或重型检索中间件；自 `v2.2.0`（Migration 35）起，在服务端依托 PostgreSQL GIN 与 SQLite FTS5 原生全文索引补充受 ACL 实时裁剪的跨空间全文检索，并通过 `@dsmatrix/plugin-knowledge` 向 Agent 暴露 `dsmatrix_kb_search` 与 `dsmatrix_kb_read` 只读工具，外部企业 RAG 系统可通过控制台内置 RAGFlow / Dify 代理 MCP 预设接入。
+3. **轻量原生优先，按需演进可移植全文检索**：基础解析与版式渲染由 DeepSeek Harness 原生文件工具、`tool-document` 及离线 Agent Python 运行时（[ADR-0010](../adr/0010-agent-runtime-pack.md)）承担，不引入独立向量数据库或重型检索中间件；自 `v2.2.0`（Migration 35）起，在服务端依托 PostgreSQL GIN 与 SQLite FTS5 原生全文索引补充受 ACL 实时裁剪的跨空间全文检索，并通过 `@dsmatrix/plugin-knowledge` 向 Agent 暴露 `dsmatrix_kb_search` 与 `dsmatrix_kb_read` 只读工具，外部企业 RAG 系统可通过控制台内置 RAGFlow / Dify 代理 MCP 预设接入。
 4. **客户端插件化与低耦合壳体**：客户端同步、工作区挂载、上下文注入、`@` 引用、预览浏览与产出物共享全部收敛在独立标准 DSH 插件 `@dsmatrix/plugin-knowledge`（`packages/knowledge-plugin`），使用 DSH 原生 `TypertRemoteService` 通信与 `ctx.credentials` 凭据机制，不新增 Electron `PRO_IPC` 通道、不修改 `preload-addon.ts`、不增加 `upstream-patches`。
 
 ```mermaid
@@ -118,7 +119,7 @@ flowchart TB
 
 ## 3. 数据库与存储设计
 
-遵循 [ADR-0005](adr/0005-portable-storage-tenant-id.md)：全表携带 `tenant_id`、使用 PostgreSQL 与 SQLite 兼容 SQL 子集、时间使用 `BIGINT` 毫秒时间戳、布尔使用 `INTEGER (0/1)`、结构化数组存 JSON 文本。
+遵循 [ADR-0005](../adr/0005-portable-storage-tenant-id.md)：全表携带 `tenant_id`、使用 PostgreSQL 与 SQLite 兼容 SQL 子集、时间使用 `BIGINT` 毫秒时间戳、布尔使用 `INTEGER (0/1)`、结构化数组存 JSON 文本。
 
 ### 3.1 数据库迁移（Migration 25）
 
@@ -511,7 +512,7 @@ export interface DesiredKnowledgeConfig {
 1. **二进制办公文档解析**：依赖客户端随包内置的离线 Python 办公运行时（Windows x64 / macOS arm64）；macOS x64 与 Linux 平台依赖系统 Python 或 `agentRuntime.packages`。
 2. **客户端内嵌预览阈值**：Harness `WorkspaceFiles` 字节预览默认上限 32 MB、`office-kit` 渲染默认上限 50 MB；超过阈值文件在知识库视图中降级调用系统默认应用打开或复制路径，不影响 Agent 直接通过文件/Python 工具读取。
 3. **超大规模非文本库检索**：当附加目录包含数百个以上二进制 PDF/Office 文件且无明确目标文件时，Agent 逐个遍历读取会消耗较多轮次；该场景后续可在现有插件架构上按需叠加可选检索工具或企业外置 MCP 知识库。
-4. **本机软防泄漏属性**：遵循 [ADR-0004](adr/0004-hard-and-soft-controls.md)，本地同步副本随权限撤销、登出与设备吊销先停机后清除，但无法在操作系统内核层阻止本机管理员手工复制已落盘文件；不可落地的高密级文档适用服务端代理 MCP 知识库方案。
+4. **本机软防泄漏属性**：遵循 [ADR-0004](../adr/0004-hard-and-soft-controls.md)，本地同步副本随权限撤销、登出与设备吊销先停机后清除，但无法在操作系统内核层阻止本机管理员手工复制已落盘文件；不可落地的高密级文档适用服务端代理 MCP 知识库方案。
 
 ---
 
@@ -542,6 +543,6 @@ export interface DesiredKnowledgeConfig {
 
 | 迭代 / 迁移 | 变更内容 |
 | --- | --- |
-| **Migration 26**（目录级授权） | `kb_permissions` 增加 `path_prefix` 与 `path_prefix_lower`，支持按完整目录段边界进行只读与维护权限纯并集授权；`ProfileSpec.knowledgeLibrary` 兼容扩展为 `string \| { spaceId, pathPrefix? }`，支持场景包按子目录分发（详见 [enterprise-knowledge-base-folder-permissions-plan.md](archive/enterprise-knowledge-base-folder-permissions-plan.md)）。 |
+| **Migration 26**（目录级授权） | `kb_permissions` 增加 `path_prefix` 与 `path_prefix_lower`，支持按完整目录段边界进行只读与维护权限纯并集授权；`ProfileSpec.knowledgeLibrary` 兼容扩展为 `string \| { spaceId, pathPrefix? }`，支持场景包按子目录分发（详见 [enterprise-knowledge-base-folder-permissions-plan.md](enterprise-knowledge-base-folder-permissions-plan.md)）。 |
 | **Migration 33**（显式目录与空间类型） | 新增 `kb_folders` 表持久化显式目录与空间类型元信息，支持空目录创建、目录重命名联动权限与场景包更新以及更完整的目录树管理。 |
 | **Migration 35**（增量同步与跨空间全文检索，`v2.2.0`） | 1. **增量变更同步**：`kb_documents` 与 `kb_folders` 增加 `change_revision`（`kb_folders` 补充 `deleted_at`），新增分页增量接口 `GET /v1/knowledge/spaces/:spaceId/changes`（旧版服务端 404 时客户端自动回退 `/manifest`）。<br>2. **客户端去重与异步账本**：`.objects/<sha256>.bin` 落盘后置为只读，工作目录优先同卷硬链接或 CoW 克隆（`COPYFILE_FICLONE`），`maxLocalBytes` 核算真实物理占用；单文件 `.ledger.json` 幂等迁移为分空间 `.ledger/<spaceId>.json` 异步原子写入，巡检改为分批让出事件循环的异步扫描。<br>3. **可移植双引擎全文检索**：新增 `kb_document_search` 表（PostgreSQL 使用 `to_tsvector('simple', ...)` + GIN 索引，SQLite 使用 FTS5 `unicode61` 虚拟表并辅以中英子串匹配），文档上传、回滚及投稿审核入库时提取 UTF-8 文本/代码与 `.docx`/`.xlsx`/`.pptx` 正文，存量文档正文由 `retention.ts` 后台分批回填；开放受实时 ACL 裁剪的 `GET /v1/knowledge/search`。<br>4. **插件检索工具与外部 RAG 预设**：`@dsmatrix/plugin-knowledge` 注册 `dsmatrix_kb_search` 与 `dsmatrix_kb_read` 只读工具，右侧栏搜索与 `@` 引用融合本地与服务端全文检索（覆盖未订阅的 `optional` 空间）；控制台 MCP 库内置带员工身份头透传的 RAGFlow 与 Dify 外部知识库预设模板。 |

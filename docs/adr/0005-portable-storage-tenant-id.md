@@ -21,8 +21,9 @@
 
 数据不再无限增长：逐请求的网关记录默认保留 400 天（`DSMATRIX_REQUEST_RETENTION_DAYS`），过期的登录残留每小时清理；审计日志默认永久保留，设置 `DSMATRIX_AUDIT_RETENTION_DAYS` 后清理旧事件，并把最后一条被删事件的哈希记为检查点，完整性校验从检查点开始，所以不留检查点地截掉开头仍会被发现。
 
-## 修订（2.0）
+## 修订（2.0–2.3）
 
-- 桌面客户端架构迁移至只读子模块 `upstream/deepseek-harness`（`apps/desktop` 与 `apps/desktop-host`），配合 `upstream-patches/` 与 `src/pro/` 扩展层（详见 [桌面客户端架构](../desktop-client-architecture.zh.md)）。
+- 桌面客户端架构迁移至只读子模块 `upstream/deepseek-harness`（`apps/desktop` 与 `apps/desktop-host`），配合 `upstream-patches/` 与 `src/pro/` 扩展层（详见 [桌面客户端架构](../desktop-client-architecture.zh.md)）；`packages/` 扩展为 10 个 workspace 包（含 `protocol`、`security-policy`、`runtime-reconciler`、`knowledge-plugin`、`enterprise-host-plugin`、`runner`、`orchestrator`、`browser-pool`、`im-adapters`、`im-gateway`）。
+- 2.3 起 `apps/console` 迁移至 TypeScript + `esbuild` 构建链路（`scripts/build-console.mjs` -> `apps/console/dist/`）；`apps/server` 保持 Node 24 直跑源码，第三方生产依赖仍保持极简（`pg`、`jose` + 内部 workspace 包）。
 - `tenant_id` 列要求限定于租户域业务表，跨租户平台级全局表除外。
-- 基础 Schema 与常规查询保持 PostgreSQL 与 SQLite 可移植子集；高并发任务队列锁、全文或向量索引等数据库专有能力允许在 `apps/server/src/db.ts` 存储层按方言封装等价双实现。
+- 基础 Schema 与常规查询保持 PostgreSQL 与 SQLite 可移植子集（当前至 `Migration 47`）；高并发任务队列锁、全文或向量索引等数据库专有能力允许在 `apps/server/src/db.ts` 存储层按方言封装等价双实现。

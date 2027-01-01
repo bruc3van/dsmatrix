@@ -330,7 +330,7 @@ const ROOT_DIR = resolve(import.meta.dirname, '..')
       args: ['-e', "console.log('before-hang'); setInterval(() => {}, 1000)"],
       env: {},
     },
-    { timeoutMs: 120, killGraceMs: 250, settleGraceMs: 250 },
+    { timeoutMs: 400, killGraceMs: 250, settleGraceMs: 250 },
   )
   assert.equal(timedOutResult.ok, false)
   assert.equal(timedOutResult.timedOut, true)
@@ -351,7 +351,7 @@ const ROOT_DIR = resolve(import.meta.dirname, '..')
       args: ['-e', grandchildScript],
       env: {},
     },
-    { timeoutMs: 120, killGraceMs: 250, settleGraceMs: 250 },
+    { timeoutMs: 400, killGraceMs: 250, settleGraceMs: 250 },
   )
   assert.equal(treeResult.ok, false)
   assert.equal(treeResult.timedOut, true)

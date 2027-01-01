@@ -2,7 +2,7 @@
 
 - 日期：2026-12-20
 - 状态：已实施
-- 基线文档：[enterprise-knowledge-base-design.md](../enterprise-knowledge-base-design.md)
+- 基线文档：[enterprise-knowledge-base-design.md](enterprise-knowledge-base-design.md)
 
 ---
 

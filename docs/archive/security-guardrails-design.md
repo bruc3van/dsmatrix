@@ -1,9 +1,9 @@
 # 企业安全护栏与网关防泄漏（阶段一）技术设计
 
-- 日期：2026-12-24
-- 状态：修订定稿（已合入上游源码契约核验、PTC 运行时隔离、协议向下兼容与三员分立权限闭环修订项）
-- 基线版本：`PROTOCOL_VERSION = 10`（目标升级至 `11`）、当前最新数据库迁移 `Migration 31`（目标追加 `Migration 32`）
-- 关联文档：[ADR-0002](adr/0002-desired-state-reconciliation.md)、[ADR-0003](adr/0003-signatures-and-device-proof.md)、[ADR-0004](adr/0004-hard-and-soft-controls.md)、[ADR-0005](adr/0005-portable-storage-tenant-id.md)、[desktop-client-architecture.zh.md](desktop-client-architecture.zh.md)、[enterprise.zh.md](enterprise.zh.md)、[ui-design-guide.md](ui-design-guide.md)
+- 日期：2026-12-24（最近同步：2027-01-01）
+- 状态：阶段一已落地并演进至 `v2.3.0`（`PROTOCOL_VERSION = 20`）；阶段二（语义审查、传输层连接绑定 SSRF、完整 Shell AST、本地审计检索 UI 与自定义规则编辑器）待实施（归属 [roadmap.md](../roadmap.md) P1）
+- `v2.3.0` 阶段一增量演进：将 `.env` 读/写/删保护拆分为独立开关 `protectEnvFiles`（`packages/security-policy/src/catalog.ts`）；个人模式新增防篡改跨重启只读白名单 `security-trusted-allowances.json`（`src/workbench-plugin/host/security/trusted-allowances.ts`），企业模式由服务端强制 `locked: true` 单一事实来源；新初始化租户默认开启云端网关 DLP 仅审计模式（`action: 'audit'`）；命令与 DLP 归一化拆出 `command-inline.ts` 与 `dlp-normalize.ts`（覆盖 `xargs`/`find -exec`/`python -c`/`node -e` 与零宽字符拆分）；服务端路由与控制台分别迁至 `apps/server/src/routes/security.ts` 与 TypeScript `apps/console/src/page-security.ts`。
+- 关联文档：[ADR-0002](../adr/0002-desired-state-reconciliation.md)、[ADR-0003](../adr/0003-signatures-and-device-proof.md)、[ADR-0004](../adr/0004-hard-and-soft-controls.md)、[ADR-0005](../adr/0005-portable-storage-tenant-id.md)、[desktop-client-architecture.zh.md](../desktop-client-architecture.zh.md)、[enterprise.zh.md](../enterprise.zh.md)、[security-compliance.zh.md](../security-compliance.zh.md)、[ui-design-guide.md](../ui-design-guide.md)
 
 ---
 
@@ -11,7 +11,7 @@
 
 ### 1.1 DSMatrix 现有安全基线与阶段一范围
 
-DSMatrix 已具备组织 Ed25519 签名与公钥固定、设备请求证明、服务端托管上游真实密钥、单设备虚拟密钥、周期配额并发限流与租户级哈希链审计能力（见 [ADR-0003](adr/0003-signatures-and-device-proof.md) 与 [ADR-0004](adr/0004-hard-and-soft-controls.md)）。上游 DeepSeek Harness（`dsh`）已默认启用基于操作系统的进程写入沙箱（macOS Seatbelt、Linux bwrap/Landlock、Windows ACL）及 `SandboxedFileSystem` 工作区写入围栏，仍存在以下能力缺口：
+DSMatrix 已具备组织 Ed25519 签名与公钥固定、设备请求证明、服务端托管上游真实密钥、单设备虚拟密钥、周期配额并发限流与租户级哈希链审计能力（见 [ADR-0003](../adr/0003-signatures-and-device-proof.md) 与 [ADR-0004](../adr/0004-hard-and-soft-controls.md)）。上游 DeepSeek Harness（`dsh`）已默认启用基于操作系统的进程写入沙箱（macOS Seatbelt、Linux bwrap/Landlock、Windows ACL）及 `SandboxedFileSystem` 工作区写入围栏，仍存在以下能力缺口：
 
 1. 内置模型网关与远程 MCP 代理缺少请求及响应内容级敏感信息检测、脱敏与阻断机制。
 2. 工具策略停留在扁平工具禁用列表（`tools.deny`），缺少覆盖桌面预置全量工具的能力域基线、分组授权、PTC（`run_code`）宿主 Node API 封锁联动与非托管 MCP 禁用闭环。
@@ -24,7 +24,7 @@ DSMatrix 已具备组织 Ed25519 签名与公钥固定、设备请求证明、�
 
 ### 1.2 两类威胁模型与管控边界
 
-依据 [ADR-0004](adr/0004-hard-and-soft-controls.md)，本设计显式区分两类威胁模型与信任边界：
+依据 [ADR-0004](../adr/0004-hard-and-soft-controls.md)，本设计显式区分两类威胁模型与信任边界：
 
 | 威胁模型 | 防护对象 | 强制执行位置 | 失效策略 |
 |---|---|---|---|
@@ -37,13 +37,13 @@ DSMatrix 已具备组织 Ed25519 签名与公钥固定、设备请求证明、�
 
 | 安全能力域 | 对应公开标准与规范 | 对应 DSMatrix 既有架构与文件 |
 |---|---|---|
-| 网关硬 DLP 与响应脱敏 | OWASP Top 10 for LLM Applications (2025) `LLM02: Sensitive Information Disclosure`；NIST SP 800-53 `SI-12` / `SC-28` | [ADR-0004](adr/0004-hard-and-soft-controls.md)；`apps/server/src/proxy.ts`；`apps/server/src/mcp-proxy.ts`；`src/pro/diagnostics/redactor.ts` |
-| 工具能力域与最小权限 | OWASP LLM `LLM06: Excessive Agency`；OWASP Agentic Security Initiative；NIST SP 800-53 `AC-6` | [ADR-0002](adr/0002-desired-state-reconciliation.md)；`src/pro/enterprise/policy-plugin.ts`；`src/pro/enterprise/reconcile.ts` |
-| 命令风险分类与提示注入缓解 | OWASP LLM `LLM01: Prompt Injection`；MITRE ATT&CK（`T1059`、`T1218`、`T1053`、`T1112`、`T1548`、`T1552`） | [ADR-0004](adr/0004-hard-and-soft-controls.md)；上游 `dsh-tools` 拦截流水线与 `dsh-ptc-runtime-node` |
+| 网关硬 DLP 与响应脱敏 | OWASP Top 10 for LLM Applications (2025) `LLM02: Sensitive Information Disclosure`；NIST SP 800-53 `SI-12` / `SC-28` | [ADR-0004](../adr/0004-hard-and-soft-controls.md)；`apps/server/src/proxy.ts`；`apps/server/src/mcp-proxy.ts`；`src/pro/diagnostics/redactor.ts` |
+| 工具能力域与最小权限 | OWASP LLM `LLM06: Excessive Agency`；OWASP Agentic Security Initiative；NIST SP 800-53 `AC-6` | [ADR-0002](../adr/0002-desired-state-reconciliation.md)；`src/pro/enterprise/policy-plugin.ts`；`src/pro/enterprise/reconcile.ts` |
+| 命令风险分类与提示注入缓解 | OWASP LLM `LLM01: Prompt Injection`；MITRE ATT&CK（`T1059`、`T1218`、`T1053`、`T1112`、`T1548`、`T1552`） | [ADR-0004](../adr/0004-hard-and-soft-controls.md)；上游 `dsh-tools` 拦截流水线与 `dsh-ptc-runtime-node` |
 | 文件边界与符号链接防穿越 | CWE-22（Path Traversal）；CWE-59（Improper Link Resolution）；POSIX `lstat` / `realpath` 语义 | `src/workbench-plugin/host/skill-scanner.ts`；上游 `dsh-fs-sandbox` |
 | 出站网络策略与 SSRF 模型 | IETF `RFC 1918`、`RFC 3927`、`RFC 4193`、`RFC 4291`、`RFC 6598`、`RFC 6890`、`RFC 9110`；OWASP SSRF Prevention Cheat Sheet；CWE-918 | `src/pro/diagnostics/redactor.ts`；上游 `dsh-web-fetch-http` |
 | 凭据格式与加密脱敏 | RFC 7468（PEM）；RFC 7519（JWT）；RFC 3986（URI Userinfo）；AWS / GCP / GitHub / Slack / OpenAI / Anthropic / 阿里云 / 腾讯云公开密钥前缀规范 | `src/pro/diagnostics/redactor.ts`；`apps/server/src/compose.ts`（`MCP_SECRET_VALUE`） |
-| 审计防篡改与三员分立 | NIST SP 800-53 `AU-2`、`AU-3`、`AU-9`、`AU-10` | [ADR-0005](adr/0005-portable-storage-tenant-id.md)；`apps/server/src/audit.ts`；`apps/server/src/app.ts`（`canManageSecurity`） |
+| 审计防篡改与三员分立 | NIST SP 800-53 `AU-2`、`AU-3`、`AU-9`、`AU-10` | [ADR-0005](../adr/0005-portable-storage-tenant-id.md)；`apps/server/src/audit.ts`；`apps/server/src/app.ts`（`canManageSecurity`） |
 
 ### 1.4 核心工程约束
 
@@ -108,7 +108,7 @@ flowchart TB
 
 ### 2.2 四层策略叠加与单调收紧不变量
 
-延续 [ADR-0002](adr/0002-desired-state-reconciliation.md) 的非对称合并原则，安全策略自上而下按四层叠加，限制只增不减：
+延续 [ADR-0002](../adr/0002-desired-state-reconciliation.md) 的非对称合并原则，安全策略自上而下按四层叠加，限制只增不减：
 
 1. **租户安全基线（`tenant_security_policies`）**：由租户 `admin` / `secadmin` 统一维护，涵盖服务端网关硬 DLP 与租户默认端侧护栏基线，支持按部门或成员配置分级覆盖（`overrides_json`，例如研发部门网关 DLP 保留 `audit`、其他部门启用 `block`），并定义供场景包引用的 `relaxed` / `standard` / `strict` 安全档位。
 2. **组织 / 部门 / 个人场景包（`profiles.spec_json`）**：按优先级从低到高执行**纯并集单调合并**：
@@ -347,7 +347,7 @@ flowchart TB
 
 ### 4.2 数据库迁移（`Migration 32`）
 
-遵循 [ADR-0005](adr/0005-portable-storage-tenant-id.md)，在 `apps/server/src/migrations.ts` 追加 `id: 32`，采用 PostgreSQL 与 SQLite 可移植子集：
+遵循 [ADR-0005](../adr/0005-portable-storage-tenant-id.md)，在 `apps/server/src/migrations.ts` 追加 `id: 32`，采用 PostgreSQL 与 SQLite 可移植子集：
 
 ```sql
 CREATE TABLE IF NOT EXISTS tenant_security_policies (
@@ -440,7 +440,7 @@ CREATE INDEX IF NOT EXISTS audit_events_action_at
 
 ## 6. 控制台与工作台界面设计
 
-全量界面遵循 [docs/ui-design-guide.md](ui-design-guide.md)：颜色仅用 `--dsw-alias-*`、圆角仅用 `--dsw-radius-*`（全圆与胶囊加 `corner-shape: round`）、中性描边 `0.5px`、浮层 `border: 0` 配 `--dsw-elevation-*`、`:hover` 置于 `@media (hover: hover)` 内、功能字重 `<= 500`、遵守 `style-src 'self'` CSP（零 HTML 内联 `style` 属性），二态立即生效设置使用 `Switch`，2–4 项互斥模式使用 `SegmentedControl`，全量文案提供 `zh` / `en` 双语。
+全量界面遵循 [docs/ui-design-guide.md](../ui-design-guide.md)：颜色仅用 `--dsw-alias-*`、圆角仅用 `--dsw-radius-*`（全圆与胶囊加 `corner-shape: round`）、中性描边 `0.5px`、浮层 `border: 0` 配 `--dsw-elevation-*`、`:hover` 置于 `@media (hover: hover)` 内、功能字重 `<= 500`、遵守 `style-src 'self'` CSP（零 HTML 内联 `style` 属性），二态立即生效设置使用 `Switch`，2–4 项互斥模式使用 `SegmentedControl`，全量文案提供 `zh` / `en` 双语。
 
 ### 6.1 管理控制台（`apps/console/`）
 

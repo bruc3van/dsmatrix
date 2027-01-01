@@ -8,14 +8,7 @@ import {
   badge, button, callout, closeAllDialogs, confirmAction, empty, field, h, hasOpenDialog, hideTooltip, icon, initials,
   openDialog, orgDisplayName, passwordInputWrap, setFieldError, toast, type Child,
 } from './ui.ts'
-import type {
-  ConsoleBootstrapInfo,
-  ConsoleCapabilities,
-  ConsoleContext,
-  ConsoleCrumb,
-  ConsoleMe,
-  ConsoleNavCounts,
-} from './types.ts'
+import type { ConsoleBootstrapInfo, ConsoleCapabilities, ConsoleContext, ConsoleCrumb, ConsoleMe, ConsoleNavCounts } from './types.ts'
 import * as overview from './page-overview.ts'
 import * as members from './page-members.ts'
 import * as profiles from './page-profiles.ts'
@@ -32,6 +25,7 @@ import * as market from './page-market.ts'
 import * as skills from './page-skills.ts'
 import * as mcps from './page-mcps.ts'
 import * as branding from './page-branding.ts'
+import * as runtimeConfig from './page-runtime-config.ts'
 import * as knowledge from './page-knowledge.ts'
 import * as security from './page-security.ts'
 import * as serviceAccounts from './page-service-accounts.ts'
@@ -183,6 +177,7 @@ const ROUTES: ReadonlyArray<readonly [RegExp, RouteHandler]> = [
   [/^#\/workspaces$/, (routeCtx) => workspaces.render(routeCtx)],
   [/^#\/distribution$/, (routeCtx) => settings.renderDistribution(routeCtx)],
   [/^#\/branding$/, (routeCtx) => branding.render(routeCtx)],
+  [/^#\/runtime-config$/, (routeCtx) => runtimeConfig.render(routeCtx)],
 ]
 
 const RETURN_HASH_KEY = 'dsmatrix-console-return-hash'

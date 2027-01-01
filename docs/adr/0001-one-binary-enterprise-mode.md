@@ -24,4 +24,4 @@
 ## 修订
 
 - 0.7.0-beta.4：系统目录里什么都没有时，员工可以在桌面设置里自己加入组织，登记写在客户端自己的目录里，见 [ADR-0009](0009-join-from-settings.md)。系统目录里的配置仍然优先。
-- 2.0.0：客户端品牌升级为 DSMatrix，默认数据根目录迁至 `~/.dsmatrix`（个人模式为 `~/.dsmatrix/dsh`，企业模式为 `~/.dsmatrix/enterprise/dsh`）。
+- 2.0.0：客户端品牌升级为 DSMatrix，默认数据根目录迁至 `~/.dsmatrix`（个人模式为 `~/.dsmatrix/dsh`，企业模式为 `~/.dsmatrix/enterprise/dsh`），控制器代码位于 `src/pro/enterprise/controller.ts`。

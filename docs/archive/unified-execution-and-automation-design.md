@@ -1,9 +1,9 @@
 # 统一执行节点、Web 工作台与自主任务调度技术设计
 
-- 日期：2026-12-24（最近修订：2026-12-27）
-- 状态：已落地（阶段零至阶段三、任务终态 IM 通知回推、Kubernetes 编排驱动与部署清单、离线清单及多镜像 CI/Release 流水线均已实现；代码演进至 `PROTOCOL_VERSION = 16` / `Migration 38`）
-- 基线版本：代码库 `v2.2.0` 基线 `PROTOCOL_VERSION = 13`、`Migration 35`（含安全护栏 `Migration 32`、知识库空间类型与显式目录 `Migration 33`、多实例设备证明防重放 `Migration 34`、知识库增量修订与全文索引 `Migration 35`），本设计按「阶段零（前置基建）→ 阶段一至三」依次演进 `PROTOCOL_VERSION = 14–16` 与 `Migration 36–38`
-- 关联文档：[ADR-0002](adr/0002-desired-state-reconciliation.md)、[ADR-0003](adr/0003-signatures-and-device-proof.md)、[ADR-0004](adr/0004-hard-and-soft-controls.md)、[ADR-0005](adr/0005-portable-storage-tenant-id.md)、[ADR-0010](adr/0010-agent-runtime-pack.md)、[enterprise-knowledge-base-design.md](enterprise-knowledge-base-design.md)、[security-guardrails-design.md](security-guardrails-design.md)、[user-requirements-2026-12-18.md](user-requirements-2026-12-18.md)、[roadmap.md](roadmap.md)
+- 日期：2026-12-24（最近同步：2027-01-01）
+- 状态：已落地并演进至 `v2.3.0`（阶段零至阶段三、工作区弹性档位与池化隔离浏览器、多平台 IM 长连接网关、Kubernetes 驱动与部署清单、离线按需打包及 7 份双架构镜像流水线均已实现；代码演进至 `PROTOCOL_VERSION = 20` / `Migration 47`）
+- `v2.3.0` 增量演进摘要：在初版 `Migration 36–38` 基础上继续演进至 `Migration 47`（涵盖工作区档位与持久化 `browser_sessions`、`task_run_post_actions`、`personal_schedule_sync_chunks`、`run_input_attachments`、`workspace_volume_gc_state`、`scheduled_jobs.schedule_version` 乐观锁）；全链路容器统一非 root `10001:10001`、资源命名统一 `dsmatrix-*`、工作区主目录持久化至 `/data/workspace/home`；新增桌面专职执行节点与急停锁存、Runner 临时停用与作用域重绑；服务端拆分为 `apps/server/src/routes/{automation-admin,member-runs,member-workspace-nodes,runner}.ts`、`automation/` 与 `web-proxy/`。
+- 关联文档：[ADR-0002](../adr/0002-desired-state-reconciliation.md)、[ADR-0003](../adr/0003-signatures-and-device-proof.md)、[ADR-0004](../adr/0004-hard-and-soft-controls.md)、[ADR-0005](../adr/0005-portable-storage-tenant-id.md)、[ADR-0010](../adr/0010-agent-runtime-pack.md)、[enterprise-knowledge-base-design.md](enterprise-knowledge-base-design.md)、[security-guardrails-design.md](security-guardrails-design.md)、[im-agent-dispatch-gateway-design-2026-12-29.md](im-agent-dispatch-gateway-design-2026-12-29.md)、[工作区弹性档位与浏览器池增量归档](workspace-tier-and-browser-pool-design-2026-12-28.md)、[历史用户需求归档](user-requirements-2026-12-18.md)、[roadmap.md](../roadmap.md)
 
 ---
 
@@ -19,7 +19,7 @@
 
 **范围边界说明**：
 
-1. [user-requirements-2026-12-18.md](user-requirements-2026-12-18.md) 第 1 节涉及的商业多租户 SaaS 运营能力（租户级套餐、租户席位授权上限、租户独立管理后台、按部门自定义品牌视觉、额外数据库方言适配）归属独立的多租户治理方案；本设计所有新增数据表均携带 `tenant_id`，并为执行节点预留部门级作用域（`department_id`）以满足集团多科室隔离要求。
+1. [archive/user-requirements-2026-12-18.md](user-requirements-2026-12-18.md) 第 1 节涉及的商业多租户 SaaS 运营能力（租户级套餐、租户席位授权上限、租户独立管理后台、按部门自定义品牌视觉、额外数据库方言适配）归属独立的多租户治理方案；本设计所有新增数据表均携带 `tenant_id`，并为执行节点预留部门级作用域（`department_id`）以满足集团多科室隔离要求。
 2. 面向业务部门结构化表单派单的「专家应用中心」能力（人设目录、`input_schema_json` 表单渲染、输出契约与跨角色委托 RBAC）归属上层应用中心设计；本设计在 `task_runs` 预留 `job_id`、`triggered_by`、单任务并发上限、安全档位与运行级权限交集快照供上层直接调用。
 
 ### 1.2 架构原则
@@ -132,7 +132,7 @@ flowchart TB
 1. **节点注册、轮询与无密钥环凭据密封**：
    - 共享无头 Worker 凭 `runner_tokens` 一次性令牌调用 `/v1/runner/register` 登记节点 Ed25519 公钥并获取 `runner_id`；通过携带 Ed25519 请求证明的 `/v1/runner/poll` 维持心跳并按节点并发槽位（`DSMATRIX_RUNNER_CONCURRENCY`，默认 `1`）领取 `TaskRun`。轮询响应返回已按任务范围交集裁剪的签名 `DesiredState`（默认启用 `skillBlobs: true`，由 Runner 凭本次运行级 `sk-dsmatrix-*` 密钥按白名单拉取 `/v1/skills/bundles/:sha256` 并复用容器级只读 CAS 缓存目录 `<runnerCacheRoot>/skill-bundles/`；`skillBlobs: false` 内联回退路径限制单次响应 Skill 总体积上限 `4 MiB`）、短期运行级 `sk-dsmatrix-*` 网关密钥与可选 `kb_run_tokens`。
    - 单用户 `web` 与虚拟桌面节点登记于 `devices` 表（`device_kind = 'web_cli' | 'web_managed' | 'computer_node'`）。
-   - 无图形密钥环 Linux 环境遵循 [ADR-0003](adr/0003-signatures-and-device-proof.md) fail-closed 原则：容器从挂载 Secret 或环境变量读取 32 字节主密钥，以 AES-256-GCM 密封持久化长期节点私钥；运行级短期凭据仅写入单次运行的 `0o700` 瞬态目录并在运行结束后擦除；Linux 自托管 CLI 支持 `systemd-creds`、`libsecret` 或显式环境变量主密钥。
+   - 无图形密钥环 Linux 环境遵循 [ADR-0003](../adr/0003-signatures-and-device-proof.md) fail-closed 原则：容器从挂载 Secret 或环境变量读取 32 字节主密钥，以 AES-256-GCM 密封持久化长期节点私钥；运行级短期凭据仅写入单次运行的 `0o700` 瞬态目录并在运行结束后擦除；Linux 自托管 CLI 支持 `systemd-creds`、`libsecret` 或显式环境变量主密钥。
 2. **父进程本地控制桥（Local Control Bridge）**：
    - `@dsmatrix/runner` 与 Electron 主进程共用同一本地控制桥协议，仅监听 `127.0.0.1` 随机端口或权限 `0o600` 的 Unix Domain Socket；注入子进程的控制桥环境变量统一命名为 `DSH_PRO_CONTROL_BRIDGE_SOCKET` 与 `DSH_PRO_CONTROL_BRIDGE_TOKEN`（命中补丁 `01` 在 `@deepseek-ai/dsh-subprocess` 中对 `DSH_*` 及 `/KEY|PASSWORD|SECRET|TOKEN/i` 的自动清洗规则，防止凭据泄漏至 `tool-bash` 或第三方 `stdio` MCP 子进程）。
    - 集中代理 `dsmatrix-workbench` 与 `@dsmatrix/plugin-enterprise-host` 的全部控制面请求，统一执行 Ed25519 设备证明签名、串行 OAuth `refresh_token` 轮换（消除父子进程并发刷新触发 `session.refresh_reused` 熔断）、订阅变更即时对账、向 `dsh web` 子进程下推会话实时吊销通知，并在 `device_kind === 'web_managed'` 下于执行点拒绝切换个人模式与离开组织请求。
@@ -260,7 +260,7 @@ flowchart TB
 
 ## 4. 数据模型迁移与协议扩展
 
-数据库迁移严格遵循 [ADR-0005](adr/0005-portable-storage-tenant-id.md)：租户域业务表均含 `tenant_id`，兼容 PostgreSQL 与 SQLite 可移植 SQL 子集（`BIGINT` 毫秒时间戳、`INTEGER` 0/1 布尔值、JSON 文本列），编号顺延在 `v2.2.0` 代码库 `Migration 35` 之后。
+数据库迁移严格遵循 [ADR-0005](../adr/0005-portable-storage-tenant-id.md)：租户域业务表均含 `tenant_id`，兼容 PostgreSQL 与 SQLite 可移植 SQL 子集（`BIGINT` 毫秒时间戳、`INTEGER` 0/1 布尔值、JSON 文本列），编号顺延在 `v2.2.0` 代码库 `Migration 35` 之后。
 
 ### 4.1 Migration 36（阶段一：服务账号、部门作用域执行池、运行级收窄与产物 CAS）
 
@@ -657,7 +657,7 @@ flowchart LR
 
 1. **单用户容器隔离、双层网络围栏与主机资源密度前提**：上游 `@deepseek-ai/dsh-web-app` 单进程绑定单一 `$DSH_HOME` 并具备进程级命令执行能力，多员工共用中心化 Web 工作台时必须按用户隔离容器与持久卷，且管理服务端禁止挂载 `/var/run/docker.sock`。`postgres` 与 `litellm` 须置于 `internal: true` 的后端私网 `dsmatrix-backend-net`；执行容器置于开启 `enable_icc: "false"` 的 `dsmatrix-exec-net` 并通过 `host-gateway` 动态端口映射与 `server` 双向通信，避免同网桥 ICC 规则掐断反向代理流量。单个活跃 Web 容器常驻内存约 `350–700 MiB`，私有化宿主机须按并发在线人数规划内存容量并配置 `packages/orchestrator` 的最大活跃容器阈值与静默休眠时间；持久卷容量硬限制依赖底层 XFS `pquota` 或 Kubernetes PVC 配额；多员工共享宿主机生产环境需启用 `DSMATRIX_CONTAINER_RUNTIME=runsc`（`gVisor`）。
 2. **共享无头节点瞬态目录与非幂等重试边界**：共享 `dsmatrix-runner` 跨多个服务账号执行代码，每次运行必须使用独立的瞬态 `dsh-home`、`client-home` 与 `work` 目录并在退出后先解除符号链接再完整销毁，禁止多任务共用持久 `$DSH_HOME`；无头知识库默认以 `onDemandOnly: true` 按需检索拉取，避免瞬态目录启动期全量下载大型知识空间。对于包含外部系统写操作、消息发送或业务变更的任务，`max_attempts` 必须保持为 `1`，租约异常中断后转由人工确认补跑，避免自动重跑引发外部副作用重复发生。
-3. **Linux glibc 双栈办公环境、完整 Web 构建、`cua-driver` 二进制与无密钥环密封前提**：既有桌面离线运行时包（[ADR-0010](adr/0010-agent-runtime-pack.md)）仅面向桌面打包，且上游 `@deepseek-ai/dsh-office-kit` 依赖 glibc 原生预编译引擎 `@deepseek-ai/libreoffice-kit-linux-<arch>-glibc`。Linux Runner 镜像必须采用 Debian/Ubuntu（glibc）基础镜像，执行 `build:native-system`，复用 `runtime-packs/agent/` 锁定清单安装 `Python 3.12`、Node 办公依赖、上述 `libreoffice-kit` 原生包、系统 `libreoffice`、`poppler-utils` 与中文字体；运行 `dsh --profile web` 的虚拟桌面与 Web 镜像必须额外执行上游 `build:lib:client` 与 `@deepseek-ai/dsh-web-frontend` 构建，并固定源码版本与校验和构建 `/usr/local/bin/cua-driver` 二进制。无图形密钥环的 Linux 服务器与容器必须通过外部注入 32 字节主密钥或 `systemd-creds` 密封长期节点私钥。
+3. **Linux glibc 双栈办公环境、完整 Web 构建、`cua-driver` 二进制与无密钥环密封前提**：既有桌面离线运行时包（[ADR-0010](../adr/0010-agent-runtime-pack.md)）仅面向桌面打包，且上游 `@deepseek-ai/dsh-office-kit` 依赖 glibc 原生预编译引擎 `@deepseek-ai/libreoffice-kit-linux-<arch>-glibc`。Linux Runner 镜像必须采用 Debian/Ubuntu（glibc）基础镜像，执行 `build:native-system`，复用 `runtime-packs/agent/` 锁定清单安装 `Python 3.12`、Node 办公依赖、上述 `libreoffice-kit` 原生包、系统 `libreoffice`、`poppler-utils` 与中文字体；运行 `dsh --profile web` 的虚拟桌面与 Web 镜像必须额外执行上游 `build:lib:client` 与 `@deepseek-ai/dsh-web-frontend` 构建，并固定源码版本与校验和构建 `/usr/local/bin/cua-driver` 二进制。无图形密钥环的 Linux 服务器与容器必须通过外部注入 32 字节主密钥或 `systemd-creds` 密封长期节点私钥。
 4. **GUI 串行互斥、单点前置审批与验证码合规边界**：单个图形桌面同一时刻仅允许单一 CUA 会话操作焦点窗口；安全护栏 `prompt` 规则由 `src/workbench-plugin` 唯一返回 `{ kind: 'ask' }`，`cua-driver-mcp` 与任务级必审 MCP 由 `@dsmatrix/plugin-enterprise-host` 补充返回 `{ kind: 'ask' }`，统一经上游流水线汇入 `'approval/request'` 远程挂起。模型遇到第三方系统登录、双因素认证或任何类型人机验证码时，必须通过 `request_human_takeover` 挂起交由人工处理；noVNC 通道仅在 `awaiting_takeover` 窗口期内对授权操作人开放并全程审计，物理电脑节点不提供任何反向键鼠远控功能。
 5. **双 CAS 存储池隔离与事件容量治理**：运行交付物与审批截图独立存于带 `last_referenced_at` 宽限期保护的 `artifact_blobs`（持久化于 `DSMATRIX_ARTIFACTS_DIR`），与知识库 `kb_blobs` 隔离；遥测采集仅持久化已提交的 `SessionEvent` 与关键 `ops` 事件（过滤流式增量帧），并由服务端 `retention.ts` 按 `DSMATRIX_RUN_RETENTION_DAYS` 定期分批清理历史运行事件与未引用产物，防止数据库与磁盘无界增长。
 6. **鸭子类型契约与上游实验包绝对路径挂载风险**：端侧与宿主插件采用运行时鸭子类型访问 Cordis 服务以维持零静态耦合，且 `computer-use-cua-driver-mcp`、`browser-use-*` 等包位于上游 `packages/experimental/` 目录（不在 `apps/cli` 默认模块解析作用域内），统一在 `@dsmatrix/runtime-reconciler` 单一映射层以构建产物绝对路径写入 `- insert:`，并依赖 `scripts/check-upstream-cordis-seams.mjs` 在每次上游子模块更新时执行真实 Loader 挂载门禁校验。

@@ -28,7 +28,7 @@ DSMatrix 面向对数据安全、成本可控与全员落地有明确要求的�
 | 组织诉求 | DSMatrix 对应方案 |
 |---|---|
 | **已认可 Harness 提效，要求私有化部署与数据不出内网**<br>单位已验证 WorkBuddy、DeepSeek Harness 等工具的办公与研发提效价值，需要将业务提示词、技能库、调用明细与审计日志留存在自有服务器与数据库中 | 核心全栈以 [DSMatrix 开源许可证](LICENSE)（[中文版](LICENSE.zh.md)，基于 Apache-2.0 附加商业条款）开源并支持纯内网私有化部署；管理服务端离线打包 74 个 MIT / Apache-2.0 开源 Skill，支持内网托管桌面安装包、Python 运行时与插件源，运行链路无需访问外部 SaaS。 |
-| **需要面向普通岗位推广，降低逐机配置成本**<br>为非技术员工逐台安装配置 Node.js、Python、办公依赖与 API Key 实施成本高，员工自行搜索下载第三方工具存在安全隐患 | 全员统一分发单一安装包（内置固定版本官方 `@deepseek-ai/dsh` 运行时，Windows x64 / macOS arm64 离线内置签名 `Python 3.12.16` 及办公库），支持企业品牌白标与内网强制升级；员工登录组织账号即进入对应岗位的「企业工作台」。 |
+| **需要面向普通岗位推广，降低逐机配置成本**<br>为非技术员工逐台安装配置 Node.js、Python、办公依赖与 API Key 实施成本高，员工自行搜索下载第三方工具存在安全隐患 | 全员统一分发单一安装包（内置固定版本官方 `@deepseek-ai/dsh` 运行时，全四平台 `win-x64` / `mac-arm64` / `mac-x64` / `linux-x64` 离线内置 `Python 3.12.14`、`Node 24.22.3` 及办公库），支持企业品牌白标与内网强制升级；员工登录组织账号即进入对应岗位的「企业工作台」。 |
 | **担心普通岗位越权操作或 Agent 失控**<br>向非技术岗位下发 Agent 时，需防范误执行命令行、内网扫描、高危脚本或凭据泄露 | 通过场景包按全员、部门与个人叠加配置岗位工具权限（如「办公安全」禁用终端命令、「严格管控」同时拦截代码执行），结合真实上游密钥不出服务端、单人并发设备限制、静默超时退出与防篡改链式审计日志实现集中管控。 |
 | **需要控制总体拥有成本，替代按人头高价订阅产品**<br>WorkBuddy 等商业产品按账号收费成本较高，员工自行充值报销难以核算且离职后密钥难以回收 | 个人模式及单一组织保留 DSMatrix 品牌标识的私有化部署免费不限人数，单位仅按实际算力消耗统一采购上游或私有模型；通过服务端模型/MCP 代理签发单设备密钥，配合四级周期额度（超限可自动降级至高性价比模型）与 UTF-8 CSV 财务对账导出控制预算。 |
 
@@ -56,8 +56,8 @@ DSMatrix 由两个独立发布但协同工作的组件构成：
 | **企业知识库** | 部门/项目知识库与目录树管理、内容寻址去重、跨空间全文检索与 Agent 工具、可续传分片上传与秒传、自动同步单文件上限与按需 `@` 拉取、单库配额与自动过期留存、目录与单文件级 ACL、自助项目空间与跨空间移动 | 使用本地工作区文件 |
 | **云端工作区与自主执行** | `/app/` 云端 Web 工作区、云端虚拟桌面与限时 HTML5 noVNC 接管、隔离浏览器池、部门无头执行节点与桌面专职执行节点、服务账号、7 类定时任务、远程审批与交付产物归档 | 仅在本机交互式运行 |
 | **多平台 IM 联动** | 独立隔离 IM 长连接网关，原生支持飞书/Lark、钉钉、企业微信与个人微信（iLink），支持群聊/私聊派单、入站图片与白名单文档附件、交互询问与全动作短码审批 | 无服务端 IM 网关 |
-| **Python 运行时与更新** | Windows x64 / macOS arm64 离线内置签名 `Python 3.12.16` 及办公库，企业模式默认 `bundled` 并支持 `local-first` 共存切换与内网分发；支持托管客户端安装包、免登录下载门户（断点续传与限速）、Ed25519 签名内网 HTTP 更新与强制升级 | Windows x64 / macOS arm64 离线内置同款 Python 与办公库，支持本机优先 / 内置优先切换 |
-| **额度、安全与审计** | 模型与 MCP 统一四级周期额度、超限拦截或降级、CSV 对账导出；桌面操控（CUA）三态策略、可选三员分立治理、设备并发限制、静默超时退出、应用内企业私有 CA 信任与链式审计日志 | 本机安全护栏与单会话临时放行，无服务端集中额度与审计 |
+| **Python 运行时与更新** | 全四平台离线内置扩展 `primary-runtime`（`Python 3.12.14`、`Node 24.22.3` 及办公库），企业模式默认 `bundled` 并支持 `local-first` 共存切换与四平台自定义运行时内网分发；支持托管客户端安装包、免登录下载门户（断点续传与限速）、Ed25519 签名内网 HTTP 更新与强制升级 | 全四平台离线内置同款 `Python 3.12.14` 与办公库，支持本机优先 / 内置优先切换 |
+| **额度、安全与审计** | 模型与 MCP 统一四级周期额度、超限拦截或降级、CSV 对账导出；桌面操控（CUA）三态策略、可选三员分立治理、设备并发限制、静默超时退出、应用内企业私有 CA 信任与链式审计日志 | 本机安全护栏（含独立 `.env` 保护开关）、单会话临时放行与跨重启只读信任白名单，无服务端集中额度与审计 |
 | **数据目录** | 独立企业目录 `~/.dsmatrix/enterprise/dsh`，受组织「个人模式策略」控制 | 独立个人目录 `~/.dsmatrix/dsh` |
 
 ---
@@ -93,8 +93,8 @@ DSMatrix 由两个独立发布但协同工作的组件构成：
 
 ### 4. 离线 Python 运行时与内网托管更新
 
-- **离线 Python 与办公库运行时**：Windows x64 与 macOS arm64 安装包内离线集成签名 `Python 3.12.16` 及常用办公与数据处理库（`pandas`、`openpyxl`、`python-docx`、`python-pptx`、`pypdf`、`pdfplumber`、`reportlab`、`Pillow`、`matplotlib` 与 Node 侧 `docx`、`pptxgenjs`、`exceljs`、`pdf-lib`），启动时执行文件树完整性校验并支持管理员只读加固部署。
-- **运行时策略下发与托管**：企业模式默认启用 `bundled`（内置 Python 运行时），场景包可按需切换为 `local-first`（优先本机 Python 3.10+，且允许端侧按需启用隔离内置运行时承载办公依赖）；服务端提供 `/admin/api/runtime-packs` 上传与 `/v1/runtime-packs` 认证流式下载，控制台设备详情抽屉实时展示终端运行时策略与 5 项办公依赖就绪状态。
+- **离线 Python 与办公库运行时**：全四平台（`win-x64`、`mac-arm64`、`mac-x64`、`linux-x64`）桌面安装包基于上游 `primary-runtime` 离线集成 `Python 3.12.14`、`Node 24.22.3` 及常用办公与数据处理库（Python 侧 `defusedxml`、`lxml`、`python-docx`、`openpyxl`、`python-pptx`、`pypdf`、`pdfplumber`、`reportlab`、`Pillow`、`pandas`、`numpy`、`matplotlib`，Node 侧 `docx`、`pptxgenjs`、`pdf-lib`、`sharp` 等）；云端工作区与无头执行容器额外内置 LibreOffice 与 Poppler。
+- **运行时策略下发与托管**：企业模式默认启用 `bundled`（内置 Python 运行时），场景包可按需切换为 `local-first`（优先本机 Python 3.10+，且允许端侧按需启用隔离内置运行时承载办公依赖）；服务端提供 `/admin/api/runtime-packs` 上传四平台自定义运行时包与 `/v1/runtime-packs` 认证流式下载，控制台「终端与工作区 → 本机设备」详情抽屉实时展示终端运行时策略与 5 项办公依赖就绪状态。
 - **客户端版本托管、下载门户与强制升级**：控制台支持按平台上传客户端安装包（单包默认上限 `512 MiB`，可配置至 `2048 MiB`）、按 SHA-256 去重、核对设备平台覆盖率并发布或撤回版本。可选开启免登录客户端下载门户（`/download` 及平台别名 `/download/latest/:platform`），支持 HTTP `Range` 断点续传（`206` / `416`）、并发上限保护与单连接/总带宽限速实时热调整；草稿与历史版本安装包仅经管理员鉴权端点下载。组织升级策略支持「服务端托管（纯内网）」与「官方 GitHub 更新源」切换，内网托管更新清单附带 Ed25519 签名校验（`v2.0.6+` 可直接通过同源内网 HTTP 执行自动更新与强制升级），可选更新拆分为两阶段后台下载与独立非模态提醒窗口。
 - **应用内企业私有 CA 信任**：服务端配置 `DSMATRIX_TLS_CA_FILE` 时，员工通过带 `#key=` 校验码的加入地址接入后自动拉取并验签 `/v1/tls-ca`，仅在客户端会话层与 Host/插件子进程信任该 CA，不修改操作系统全局信任库。
 
@@ -279,7 +279,7 @@ docker compose up -d --build
 - **发布与升级顺序**：桌面客户端（`v*`）与管理服务端（`console-v*`）独立发布，变更记录分别见 [客户端更新日志](CHANGELOG.md) 与 [控制台与管理服务端更新日志](apps/console/CHANGELOG.md)。跨版本升级时应先升级管理服务端及配套执行面镜像，再升级桌面客户端（例如 `2.3.0` 将协议演进至 `PROTOCOL_VERSION = 20`、新增 `Migration 36–47` 并将容器固定为非 root `UID 10001:10001`，均要求服务端先行升级）。生产部署请使用正式 Release 标签版本。
 - **离职生效延迟**：在控制台手动停用成员时密钥与会话立即失效；通过飞书 / 钉钉 / 企业微信通讯录同步感知的离职，受同步周期（默认 15 分钟）约束，实时事件推送尚未接入。一人多部门时仅取主部门。
 - **工具禁用边界**：`run_code` 无法从模型工具列表移除，由端侧在调用时拦截并上报；若场景包禁用了 `bash` / `pwsh` 等终端工具，Agent 将无法执行 Python 脚本（与是否配置离线 Python 运行时无关）。
-- **离线 Python 运行时范围**：仅 Windows x64 与 macOS arm64 安装包内置离线 Python 与办公库，macOS Intel（x64）与 Linux 不包含该离线包；未内置 LibreOffice（`soffice`）与 Poppler（`pdftoppm`），Excel 公式重算、PPT 缩略图与 Word 接受修订功能不可用；内置运行时位于用户目录，属于环境一致性软管控。
+- **离线 Python 运行时范围**：全四平台桌面安装包均已内置扩展 `primary-runtime`（`Python 3.12.14`、`Node 24.22.3` 及办公库），但桌面端未内置 LibreOffice（`soffice`）与 Poppler（`pdftoppm`），Excel 公式重算、PPT 缩略图与 Word 接受修订功能需宿主机另行安装或改由云端工作区/Runner 执行；内置运行时位于安装包与应用目录，属于环境一致性软管控。
 - **额度与计费精度**：额度按已完成请求计入，高并发瞬间请求可能略微超出阈值；控制台费用基于目录单价估算，最终结算以上游账单为准。
 - **多实例与基础设施**：正式部署仅支持 PostgreSQL，并需在前面配置 HTTPS 反向代理；多实例部署已支持 PostgreSQL 咨询锁、`LISTEN/NOTIFY` 修订广播与跨实例设备证明防重放（若使用 PgBouncer 须避开事务池模式以保持会话级咨询锁与监听可用）。
 
@@ -289,15 +289,17 @@ docker compose up -d --build
 
 ### 文档索引
 
-- [企业部署指南](docs/enterprise.zh.md)：文件模式、Docker Compose 部署、身份源对接、模型/MCP 网关、离线运行时分发、旧版迁移与排错。
-- [个人使用指南](docs/user-guide.zh.md)：连接方式、数据目录、Linux 安装、后台运行、内置环境与预置订阅。
+- [企业部署指南](docs/enterprise.zh.md)：文件模式、Docker Compose / Kubernetes 部署、身份源对接、模型/MCP 网关、执行平面、离线运行时分发、旧版迁移与排错。
+- [环境变量参考手册](docs/environment-variables.zh.md)：管理服务端、编排器、浏览器池、IM 网关、Runner、Compose 与桌面客户端全部公开环境变量与默认值对照（控制台「系统 → 运行配置」提供在线只读核对）。
+- [企业内网安全扫描与合规说明](docs/security-compliance.zh.md)：安全基线、出站 SSRF 策略（`DSMATRIX_OUTBOUND_POLICY` / `DSMATRIX_ALLOWED_PRIVATE_HOSTS`）、容器沙箱选型与 DAST/SAST/EDR 复核说明。
+- [个人使用指南](docs/user-guide.zh.md)：连接方式、数据目录、Linux 安装、安全护栏、后台运行、内置环境与预置订阅。
 - [客户端更新日志](CHANGELOG.md) · [控制台与管理服务端更新日志](apps/console/CHANGELOG.md)
-- [桌面客户端架构](docs/desktop-client-architecture.zh.md) · [开发指南](docs/development.zh.md) · [架构决策记录（ADR）](docs/adr) · [路线图](docs/roadmap.md) · [参与贡献](CONTRIBUTING.md)
+- [全栈架构总览](docs/architecture.zh.md) · [桌面客户端架构](docs/desktop-client-architecture.zh.md) · [开发指南](docs/development.zh.md) · [架构决策记录（ADR）](docs/adr) · [路线图](docs/roadmap.md) · [参与贡献](CONTRIBUTING.md)
 
 ### 常见问题
 
 - **没有飞书、钉钉、企业微信或 OIDC，能否部署企业版？**  
-  可以。仅配置 `DSMATRIX_BOOTSTRAP_TOKEN` 启动服务端，在控制台「成员与组织 → 登录与通讯录」开启「账号密码登录」（支持仅管理员应急或全员启用），即可在纯内网独立运行，支持强密码规则、连续 5 次错误锁定 15 分钟与首次登录强制改密。
+  可以。仅配置 `DSMATRIX_BOOTSTRAP_TOKEN` 启动服务端，在控制台「成员与身份 → 登录与通讯录」开启「账号密码登录」（支持仅管理员应急或全员启用），即可在纯内网独立运行，支持强密码规则、连续 5 次错误锁定 15 分钟与首次登录强制改密。
 - **企业模式会读取或修改个人数据吗？**  
   不会。企业模式使用独立目录 `~/.dsmatrix/enterprise/dsh`，与个人目录 `~/.dsmatrix/dsh` 及官方 `~/.dsh` 隔离。在组织允许切回个人模式时，原有个人会话与插件保持原样。
 - **如何参与项目贡献？**  

@@ -57,7 +57,7 @@
 
 ## 3. Cordis 插件生命周期与所有权检查
 
-适用于 `src/workbench-plugin/`、`packages/knowledge-plugin/` 及所有加载进上游 `dsh` Host/Client 的插件代码。
+适用于 `src/workbench-plugin/`、`packages/knowledge-plugin/`、`packages/enterprise-host-plugin/` 及所有加载进上游 `dsh` Host/Client 的插件代码。
 
 ### 3.1 插件入口规范
 - 服务插件使用默认导出（`export default class`）；函数插件具名导出 `name`、`inject`、`Config`、`apply` 且禁止同时默认导出（混用会导致 Loader 丢弃函数插件命名空间）。

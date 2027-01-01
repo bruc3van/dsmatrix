@@ -9,7 +9,8 @@
 | 数据访问与注入防护 | 服务端全部 SQL 查询均采用参数化占位符（PostgreSQL / SQLite 可移植子集）；管理控制台前端零 `innerHTML` / `eval` 调用；上传 SVG 经严格白名单解析；知识库 HTML/SVG 预览强制降级为 `text/plain` + `sandbox` CSP；插件 tarball 与压缩包解压执行路径穿越、符号链接及解压体积上限校验。 |
 | 身份认证与会话控制 | 本地密码使用 `scrypt`（`N=16384, r=8, p=1, keylen=64`）+ 并发队列限流 + 恒定时间比对；设备认证采用 Ed25519 签名证明 + 5 分钟时间窗 + 双层防重放；Refresh Token 单次轮换并在复用时吊销关联会话与设备密钥；写操作与文件下载启用 `Origin` / `Sec-Fetch-Site` 跨站拦截。 |
 | 凭据与审计完整性 | 上游模型与远程 MCP 密钥经 HKDF + AES-256-GCM 加密留存服务端网关，按设备/运行实例签发 `sk-dsmatrix-*` 代理密钥；桌面端本地凭据默认 fail-closed 接入系统密钥链（DPAPI / Keychain / libsecret）；管理变更与拦截事件写入 SHA-256 哈希链审计日志。 |
-| 出站 SSRF 与隔离 | 市场源拉取、OIDC 发现、LLM 代理与 MCP 代理统一经 DNS 钉选的 `safeOutboundFetch` 拦截回环、RFC1918 私网、链路本地与云元数据地址；浏览器池内置受控出口代理并在 TCP 连接阶段固定已校验 IP。 |
+| 出站 SSRF 与隔离 | 市场源拉取、OIDC 发现、LLM 代理与 MCP 代理统一经 DNS 钉选的 `safeOutboundFetch` 拦截回环、RFC1918 私网、链路本地、云元数据（含 IPv4-mapped / NAT64 `64:ff9b:1::/48` / Teredo `2001::/32` / 废弃 site-local / 丢弃段）及控制面侧车（数据库、编排器、浏览器池、IM 网关）地址；浏览器池内置受控出口代理并在 TCP 连接阶段固定已校验 IP；IM 适配器对入站附件执行 OOXML/ZIP64 宏与压缩炸弹校验，并对私有化 IM 端点执行 DNS/IP 钉扎。 |
+| 端侧策略与执行边界 | 企业模式由服务端强制置位 `security.locked = true` 单一事实来源（不叠加本地个人护栏或信任白名单），新初始化租户默认开启云端网关 DLP 仅审计模式；个人模式独立管控 `.env` 读/写/删保护，持久化信任白名单（`security-trusted-allowances.json`）严格限定只读并防篡改；自主运行令牌实施模型/MCP/知识库交集围栏，VNC 接管限定 `RFB 003.008` + 单次 HMAC 票据，知识库大文件下载采用 120 秒短时票据鉴权。 |
 | HTTP 响应基线 | 服务端默认输出 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: same-origin`、`Cache-Control: no-store`、`Permissions-Policy`、`Cross-Origin-Opener-Policy: same-origin`、`Cross-Origin-Resource-Policy: same-origin` 及默认 API CSP；当 `DSMATRIX_PUBLIC_URL` 为 HTTPS 时自动启用 `Strict-Transport-Security`。 |
 | 容器运行基线 | 全部核心与侧车镜像默认以非 root 用户 `10001:10001` 运行；Compose 核心服务（`server`/`runner`/`orchestrator`/`browser-pool`/`im-gateway`）默认配置 `cap_drop: [ALL]`、`read_only: true`、`no-new-privileges:true` 与 `pids_limit`，K8s 工作负载默认启用 `runAsNonRoot`、`readOnlyRootFilesystem: true`、`allowPrivilegeEscalation: false` 及 `capabilities.drop: [ALL]`（`postgres`/`litellm` 与一次性数据目录属主初始化容器按组件要求最小化配置）；主服务端镜像通过 `--no-optional` 排除 `playwright-core`。 |
 
@@ -24,8 +25,9 @@
    - 若企业使用内部私有 CA 签发证书，应通过只读卷挂载根 CA 证书并设置 `DSMATRIX_TLS_CA_FILE`；该 CA 同时供管理服务端自身出站 HTTPS 请求（模型上游、MCP、市场源、OIDC）信任与桌面客户端结合带外 `#key=` 指纹完成应用内信任引导。
 2. **禁止在生产环境开启调试开关**
    - 保持 `DSMATRIX_DEV_LOGIN=0`、`DSMATRIX_GATEWAY_DLP_EMERGENCY_BYPASS=0`；
-   - 服务端默认采用 `DSMATRIX_OUTBOUND_POLICY=public` 出站 SSRF 防护，拒绝访问回环、RFC1918、链路本地、CGNAT 及云元数据地址（`.env` 中运维显式填写的 `DSMATRIX_UPSTREAM_URL` / `LITELLM_URL` / `OIDC_ISSUER` 主机端口自动加入白名单）。
-   - 针对公网/混合部署确需访问少量内网服务的场景，**优先配置精确白名单** `DSMATRIX_ALLOWED_PRIVATE_HOSTS=vllm.internal:8000`（逗号分隔 `host` 或 `host:port`）；针对企业内网私有化部署（多内网模型/MCP/OIDC），可设为 `DSMATRIX_OUTBOUND_POLICY=intranet`（离线部署包默认开启），放行 RFC1918 内网目标的同时**始终硬拦截云元数据 IP（含 IPv4-mapped/NAT64/6to4 等 IPv6 形态）、回环地址、链路本地与控制面内部侧车服务名**；仅在完全隔离的纯内网或本机演示环境下按需开启全量开关 `DSMATRIX_ALLOW_PRIVATE_ENDPOINTS=1`；
+   - 服务端默认采用 `DSMATRIX_OUTBOUND_POLICY=public` 出站 SSRF 防护，拒绝访问回环、RFC1918、链路本地、CGNAT 及云元数据地址（`.env` 中运维显式填写且指向私网/内网/回环主机的 `DSMATRIX_UPSTREAM_URL` / `LITELLM_URL` / `OIDC_ISSUER` 主机端口自动加入白名单）。
+   - 针对公网/混合部署确需访问少量内网服务的场景，**优先配置精确白名单** `DSMATRIX_ALLOWED_PRIVATE_HOSTS=vllm.internal:8000`（逗号分隔 `host` 或 `host:port`）；针对企业内网私有化部署（多内网模型/MCP/OIDC），可设为 `DSMATRIX_OUTBOUND_POLICY=intranet`（离线部署包默认开启），放行 RFC1918 内网目标的同时**始终硬拦截云元数据 IP（含 IPv4-mapped / NAT64 `64:ff9b:1::/48` / Teredo `2001::/32` / 6to4 等 IPv6 形态）、回环地址、链路本地及动态推导的控制面内部主机（数据库、编排器、浏览器池、IM 网关）**；仅在完全隔离的纯内网或本机演示环境下按需开启全量开关 `DSMATRIX_ALLOW_PRIVATE_ENDPOINTS=1`；
+   - 部署后可在控制台「系统 → 运行配置」（`#/runtime-config`）只读核对当前生效的出站策略、私有 CA 状态与高危开关告警（完整变量见 [环境变量参考手册](environment-variables.zh.md)）；
    - 完成首位正式管理员初始化后，确认初始引导令牌（`DSMATRIX_BOOTSTRAP_TOKEN`）已自动失效并从部署配置中移除。
 3. **数据库最小权限隔离与限流参数**
    - 启用 LiteLLM 网关（`--profile litellm`）时，应同时配置 `LITELLM_DB_USER` 与 `LITELLM_DB_PASSWORD`（`deploy/init-env.sh` 自动生成），由 `deploy/postgres-init-roles.sh` 创建仅拥有 `litellm` 数据库权限的独立非超级用户角色，禁止与管理服务端复用同一 PostgreSQL 凭据。若从存量已初始化的 `postgres` 数据卷升级启用独立角色，需手工执行以下 SQL 完成建角与赋权后再更新环境变量：

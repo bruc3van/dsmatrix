@@ -18,7 +18,9 @@
    chmod +x ~/Applications/dsmatrix-*-linux-x86_64.AppImage
    ```
 
-缺少 FUSE 2 时，Ubuntu 24.04 可安装 `libfuse2t64`；也可在启动 AppImage 时加上 `--appimage-extract-and-run` 解压运行。若双击后没有窗口，请从终端运行该文件查看错误；遇到用户命名空间或 Chromium 沙箱限制时，按[Linux 安装与系统要求](development.zh.md#linux-x64)配置 AppArmor。客户端要求保留渲染器沙箱。
+缺少 FUSE 2 时，Ubuntu 24.04 可安装 `libfuse2t64`；也可在启动 AppImage 时加上 `--appimage-extract-and-run` 解压运行。`.deb` 安装包会根据内核 AppArmor 用户命名空间限制状态自动配置沙箱；AppImage 检测到内核禁用非特权用户命名空间时会自动启用 `--no-sandbox` 回退，并在诊断视图提供 AppArmor 配置指引（见[Linux 安装与系统要求](development.zh.md#linux-x64)）。
+
+无桌面 Linux 环境还可通过随执行器分发的 CLI 使用托管网页工作台：`dsmatrix login --server <服务端地址>`（设备码授权）与 `dsmatrix web`。
 
 当前验证环境为 WSL 中的 Ubuntu 24.04，已检查 X11 和 WSLg Wayland。其他发行版及完整原生 GNOME/KDE 桌面仍需独立验证；AppImage 格式不代表所有 Linux 系统均已验证兼容。托盘、系统通知和中文输入法的实际表现取决于桌面环境。
 
@@ -28,7 +30,12 @@
 
 客户端固定使用安装包内置的官方 `@deepseek-ai/dsh` 运行时（`desktop-host`），在独立的数据目录 `~/.dsmatrix/dsh` 上以本机回环地址与系统自动分配端口启动，不复用命令行或浏览器在 `~/.dsh` 启动的外部实例，也不需要额外安装 Node.js 或配置端口。
 
-可从托盘菜单、macOS/Linux 应用菜单、左侧边栏「桌面设置」或快捷键打开设置页：macOS 使用 `Cmd+,`，Windows/Linux 使用 `Ctrl+,`。设置页按 **常规与网络**、**安全防护**、**运行环境**、**企业组织**、**诊断与排障**、**更新与关于** 六个分页组织，支持管理个人数据与旧版导入、内置插件市场、网络代理（跟随系统 / 不使用代理 / 自定义）、插件下载源、本机安全防护开关、Python 与办公环境、企业组织加入以及客户端更新。修改网络代理或插件下载源后，如需重启本地运行时使后台服务完全生效，设置页会给出重启提示。
+可从托盘菜单、macOS/Linux 应用菜单、左侧边栏「桌面设置」或快捷键打开设置页：macOS 使用 `Cmd+,`，Windows/Linux 使用 `Ctrl+,`。个人模式设置页按 **常规与网络**、**安全防护**、**运行环境**、**企业组织**、**诊断与排障**、**更新与关于** 六个分页组织；企业模式下通过左侧边栏「企业工作台」访问 **概览**、**能力中心**、**执行与审批**、**知识库**、**工作台设置** 五个一级视图（含账号与设备、消息渠道/个人微信绑定、云端工作区转交、本机专职执行节点开关与全局急停快捷键默认 `CommandOrControl+Alt+Shift+Escape`、项目知识库自助管理与大文件分片上传/按需 `@` 物化，以及两档隐私级别的 `.zip` 诊断包导出）。修改网络代理或插件下载源后，如需重启本地运行时使后台服务完全生效，设置页会给出重启提示。
+
+### 本机安全护栏与信任白名单
+
+- **个人模式（5 项独立开关）**：在 **桌面设置 → 安全防护** 提供 5 项独立护栏开关：敏感系统凭据读取保护（`protectSensitiveRead`）、`.env` 文件保护（`protectEnvFiles`，覆盖读取、写入与删除）、高危命令拦截（`blockDangerousCommands`）、出站凭据防泄漏（`preventSecretLeakage`）与远程明文 HTTP 提醒（`promptRemotePlaintextHttp`）。在安全记录中，可对只读路径、当前工作区 `.env` 读取与明文 HTTP 主机执行**单会话临时放行**或加入**跨重启持久化只读信任白名单**（存于 `<clientHome>/security-trusted-allowances.json` 并受防篡改保护，不放宽写/删拦截）。
+- **企业模式单一事实来源**：企业模式下统一完全执行服务端下发的安全策略（`locked: true`），不再叠加个人模式开关或个人信任白名单；桌面操控（CUA）受场景包三态策略（`禁用` / `需审批` / `启用`）管控。
 
 运行时构建与开发细节见[开发指南](development.zh.md#从源码初始化与构建)。
 
@@ -47,7 +54,7 @@ DSMatrix 使用独立的数据目录 `~/.dsmatrix`（可通过 `DSMATRIX_HOME` �
 1. 退出旧版客户端和正在运行的 `dsh` CLI、Web 及插件安装进程。新客户端检测到活跃锁时会停止导入。
 2. 在新版客户端进入目标模式，点击 **同步旧版数据**。
    - **个人使用** 在 **桌面设置 → 常规与网络 → 个人数据** 操作。需有旧版 `~/.bruc3van-dsh-desktop/settings.json`。可选择旧版独立目录或共享目录，按旧版数据模式默认选中。个人模式合并代理、插件源、Python 来源等通用设置。仅检测到设置文件时，只同步设置。
-   - **企业使用** 先加入组织并登录，再打开 **企业工作台 → 客户端设置**。按顺序列出旧版企业目录、独立目录和共享目录。共享目录仅在有旧版设置文件时列出。同步保留当前客户端设置。
+   - **企业使用** 先加入组织并登录，再打开 **企业工作台 → 工作台设置 → 常规与网络**。按顺序列出旧版企业目录、独立目录和共享目录。共享目录仅在有旧版设置文件时列出。同步保留当前客户端设置。
 3. 核对来源路径和预计占用空间。一次只能选一个目录。点击 **确认同步并重启** 后，客户端自动重启，先备份当前目录再替换其中的数据。旧版来源目录保持不变。个人备份位于 `~/.dsmatrix/dsh.backup-<时间戳>`，企业备份位于 `~/.dsmatrix/enterprise/dsh.backup-<时间戳>`。
 4. 重启后核对会话、自建 Skill 和插件。旧版组织凭据、托管 Skill 和策略会被移除。企业模式按当前组织策略重新配置，跳过禁用和已托管的插件，按组织指定的源重装其他插件。离线时下次启动重试。底部通知和设置页会列出被禁用或重装失败的插件及原因。
 
@@ -90,11 +97,11 @@ Linux 更新会按当前安装格式下载并校验 DEB 或 AppImage，然后打
 - 客户端启动运行时时会清理内部的 `ELECTRON_RUN_AS_NODE` 设置，避免普通 Agent shell 命令误用 Electron 的 Node 模式。
 - 应用未启用 macOS App Sandbox。Electron 窗口沙箱不等同于 Agent 命令沙箱；Agent 操作还受所用运行时的权限策略、沙箱配置和操作系统授权约束。
 - 内置运行时随客户端发布，不能单独升级。
-- **Agent 离线 Python 与办公库（Windows x64 / macOS Apple Silicon）**：
-  - 个人模式下，当本机未检测到可用 Python 3.10+（或仅有 Windows 商店引导、未安装 Xcode 命令行工具的 macOS `/usr/bin/python3`）时，客户端会在窗口显示后自动在后台导入内置 Python 3.12 与办公库；如果本机已有 Python 3.10+ 则默认不导入，若本机缺少办公库，可在 **桌面设置 → 运行环境** 中将「Python 来源」切换为 **内置优先**。
-  - 你可以在 **桌面设置 → 运行环境** 查看当前 Python 路径与状态（内置 / 本机 / 未安装可用 Python / 安装中 / 未安装 / 已损坏 / 本平台暂不提供）、办公库就绪情况，或进行 **导入运行时包**（仅接受官方签名包）、**修复**与 **移除**（同时关闭自动导入）；如需复制完整环境与诊断摘要，可前往 **桌面设置 → 诊断与排障**。
-  - **请勿自行在访达或资源管理器中解压运行时 zip**，否则会带上系统隔离属性（quarantine / MOTW）导致被拦截或校验失败；请统一通过客户端设置页导入。
-  - **已知限制**：未内置 LibreOffice 与 Poppler（Excel 公式重算、PPT 缩略图、Word 接受修订等依赖 `soffice`/`pdftoppm` 的步骤不可用）；沙箱模式下运行时目录只读，Agent 无法执行 `pip install` 临时装包；macOS Intel（x64）与 Linux 安装包不附带离线办公文档库包；首次使用 matplotlib 生成图表时因字体缓存需写入临时目录会略慢几秒。
+- **Agent 离线 Python 与办公库（全四平台：`win-x64` / `mac-arm64` / `mac-x64` / `linux-x64`）**：
+  - 安装包基于上游统一 `primary-runtime` 离线集成 `Python 3.12.14`、`Node 24.22.3` 及常用办公与数据分析库（Python 侧 `defusedxml`、`lxml`、`python-docx`、`openpyxl`、`python-pptx`、`pypdf`、`pdfplumber`、`reportlab`、`Pillow`、`pandas`、`numpy`、`matplotlib`；Node 侧 `docx`、`pptxgenjs`、`pdf-lib`、`sharp` 等），开箱即用，无需首次启动后台解压或额外导入。
+  - **个人模式**：可在 **桌面设置 → 运行环境** 切换「Python 来源」为 **优先本机（`local-first`）**（检测到本机 Python 3.10+ 且非 Windows Store / macOS CLT 占位符时优先本机，同时仍可保留内置办公库）或 **优先内置（`bundled`）**；若本机残留早期版本的 `<clientHome>/runtimes/agent/` 目录，设置页提供一键清理入口。
+  - **企业模式**：默认采用 `bundled` 策略，或在场景包设为 `local-first` 时允许在 **企业工作台 → 工作台设置 → 运行环境** 按需切换至内置办公库共存；企业还可通过控制台下发四平台自定义运行时包（经 SHA-256 与归档安全校验安装至 `<clientHome>/runtimes/custom-agent/`）。
+  - **诊断与已知限制**：可在 **诊断与排障** 导出匿名脱敏或企业 IT 排查 `.zip` 诊断包（自动脱敏包含近 3 天安全护栏记录）。桌面内置运行时未包含 LibreOffice（`soffice`）与 Poppler（`pdftoppm`）（云端工作区与无头 Runner 容器已内置）；沙箱模式下运行时目录只读，无法执行 `pip install`；首次使用 `matplotlib` 绘图时因建立字体缓存会略慢几秒。
 
 实现细节见[桌面客户端架构](desktop-client-architecture.zh.md)和[开发指南](development.zh.md)。
 

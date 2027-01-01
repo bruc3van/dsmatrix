@@ -1,9 +1,9 @@
 # 统一 IM 会话调度网关、扫码建连与多渠道 Agent 协同技术方案
 
-- 日期：2026-12-29
-- 状态：已评审修订，待实施（基于代码基线 `7c226d9` 与平台/社区协议调研定型）
-- 基线版本：`v2.3.0-rc.5` / `console-v2.3.0-rc.5`（当前提交 `7c226d9`，`PROTOCOL_VERSION = 18`、`Migration 40`；本方案保持 `PROTOCOL_VERSION = 18` 不变，增量演进至 `Migration 41`）
-- 关联文档：[统一执行节点、Web 工作台与自主任务调度技术设计](unified-execution-and-automation-design.md)、[托管工作区弹性档位治理、Agent 自主升档与池化隔离浏览器技术方案](workspace-tier-and-browser-pool-design-2026-12-28.md)、[企业安全护栏与网关防泄漏技术设计](security-guardrails-design.md)、[统一前端与 UI 设计规范](ui-design-guide.md)、[ADR-0002](adr/0002-desired-state-reconciliation.md)、[ADR-0003](adr/0003-signatures-and-device-proof.md)、[ADR-0004](adr/0004-hard-and-soft-controls.md)、[ADR-0005](adr/0005-portable-storage-tenant-id.md)
+- 日期：2026-12-29（最近同步：2027-01-01）
+- 状态：已实施（已在 `v2.3.0` 完整落地：`packages/im-adapters`、`packages/im-gateway`、`apps/server/src/im/` 与独立镜像 `dsmatrix-im-gateway`，全链路运行非 root `10001:10001`）
+- `v2.3.0` 实际落地增量：除初版 `Migration 41` 外，陆续补充 `Migration 42–44` 与 `Migration 46–47`（`im_webhook_dedup` 异步状态、`im_session_queue` 重试与 `im_queue_item_id`、`im_chat_sessions.sender_subject`/`session_version`、`task_runs.im_reply_handle_json`、`im_outbound_deliveries.chat_type`、`run_input_attachments`）；新增多题交互询问 `user_question` 往返闭环（`apps/server/src/im/question-reply.ts`、`packages/protocol/src/user-questions.ts`）、入站图片与 11 类白名单办公/文本附件（`inbound-attachments.ts`、`inbound-media.ts`、`ooxml-validate.ts`），以及私有化 IM 端点 DNS 校验与 IP 钉扎防 SSRF（`packages/im-adapters/src/endpoint-guard.ts`）。
+- 关联文档：[统一执行节点、Web 工作台与自主任务调度技术设计](unified-execution-and-automation-design.md)、[托管工作区弹性档位与浏览器池增量归档](workspace-tier-and-browser-pool-design-2026-12-28.md)、[企业安全护栏与网关防泄漏技术设计](security-guardrails-design.md)、[统一前端与 UI 设计规范](../ui-design-guide.md)、[ADR-0002](../adr/0002-desired-state-reconciliation.md)、[ADR-0003](../adr/0003-signatures-and-device-proof.md)、[ADR-0004](../adr/0004-hard-and-soft-controls.md)、[ADR-0005](../adr/0005-portable-storage-tenant-id.md)
 
 ---
 
@@ -42,7 +42,7 @@
 | **企业合规（DLP/审计/离职断连）** | 集中可控（缺租户自定义 DLP） | 凭据落盘本地，绕过控制面审计与 DLP | 需在垫片层二次拦截凭据与外发 | 凭据集中加密存控制面 DB，出站统一经完整 DLP 与持久 Outbox，期望态对账保证离职必断连 |
 | **个人桌面端复用能力** | 无 | 仅限单机 | 桌面端承载垫片较重 | 纯 Node `packages/im-adapters` 可由个人模式薄 Cordis 插件直接复用 |
 
-**选型结论**：采用 **方案 D**。将协议驱动抽离为纯 Node 无状态包 `packages/im-adapters`，在企业模式下由独立常驻传输面服务 `packages/im-gateway` 按期望态对账（[ADR-0002](adr/0002-desired-state-reconciliation.md)）与租约托管长连接和扫码流程；同时消除与控制面既有文件名的混淆，将原 `apps/server/src/im-gateway.ts` 重构为 `apps/server/src/im/{store,identity,webhooks,dispatch,outbound}.ts`，将长连接入站与原生 `/v1/im/:provider/webhook` 归一到同一控制面调度引擎 `dispatch.ts`，避免维护两套并行调度栈。
+**选型结论**：采用 **方案 D**。将协议驱动抽离为纯 Node 无状态包 `packages/im-adapters`，在企业模式下由独立常驻传输面服务 `packages/im-gateway` 按期望态对账（[ADR-0002](../adr/0002-desired-state-reconciliation.md)）与租约托管长连接和扫码流程；同时消除与控制面既有文件名的混淆，将原 `apps/server/src/im-gateway.ts` 重构为 `apps/server/src/im/{store,identity,webhooks,dispatch,outbound}.ts`，将长连接入站与原生 `/v1/im/:provider/webhook` 归一到同一控制面调度引擎 `dispatch.ts`，避免维护两套并行调度栈。
 
 ### 1.4 取舍原则与范围边界
 
@@ -281,7 +281,7 @@ sequenceDiagram
 
 ### 4.2 数据库增量迁移（`apps/server/src/migrations.ts` — Migration 41）
 
-遵循 [ADR-0005](adr/0005-portable-storage-tenant-id.md)，全部语句采用 PostgreSQL 与 SQLite 可移植子集：
+遵循 [ADR-0005](../adr/0005-portable-storage-tenant-id.md)，全部语句采用 PostgreSQL 与 SQLite 可移植子集：
 
 ```sql
 -- Migration 41: 统一 IM 渠道账号与租约、独立身份映射、串行会话队列、持久 Outbox 与安全治理
@@ -683,7 +683,7 @@ export interface ImChannelDriver {
 
 ## 七、管理控制台与员工工作台界面设计
 
-全部前端改造严格遵循 [docs/ui-design-guide.md](ui-design-guide.md) 规范（`--dsw-*` 语义令牌、`0.5px` 中性描边、圆角阶梯、`@media (hover: hover)`、功能字重 `<= 500`、`zh`/`en` 双语、`style-src 'self'` CSP 零内联 `style` 属性），演示及占位示例企业名统一使用「迪思矩阵科技有限公司」。
+全部前端改造严格遵循 [docs/ui-design-guide.md](../ui-design-guide.md) 规范（`--dsw-*` 语义令牌、`0.5px` 中性描边、圆角阶梯、`@media (hover: hover)`、功能字重 `<= 500`、`zh`/`en` 双语、`style-src 'self'` CSP 零内联 `style` 属性），演示及占位示例企业名统一使用「迪思矩阵科技有限公司」。
 
 ### 7.1 管理控制台（`apps/console`）
 

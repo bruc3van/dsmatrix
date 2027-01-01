@@ -1,9 +1,9 @@
 # DSMatrix 桌面打包与执行面容器构建性能优化实施方案
 
 - 日期：2026-12-31
-- 状态：已按代码核验修订，4 批次主方案（B1–B3、A1–A4、C1–C2 与 CI 桌面打包分层）已全部实现并完成盲审修复与本地验证，待推送后复核远端 CI 实测
-- 基线版本：`v2.3.0-rc.13` / `console-v2.3.0-rc.13`（提交 `54505f3`，上游子模块 `dsh-v0.4.0-rc.2` / `29eacede0b`；本方案保持 `PROTOCOL_VERSION = 20` 与 `Migration 46` 不变，无运行期产品功能、接口契约与数据结构变更）
-- 关联文档：[桌面扩展架构](desktop-client-architecture.zh.md)、[开发与构建指南](development.zh.md)、[Agent 运行时扩展包](agent-runtime-pack.md)、[核心编码规范](core-guidelines.md)、[防御性编程模式](defensive-patterns.md)、[ADR-0010](adr/0010-agent-runtime-pack.md)
+- 状态：已完成并归档（4 批次主方案 A1–A4、B1–B3、C1–C2 与 CI 桌面打包分层已全部落地并经远端 CI 实测，成果见 `apps/console/CHANGELOG.md` `2.3.0-rc.16`；仅第三阶段可选挂起项 D1 视上游开关按需推进）
+- 基线版本：`v2.3.0-rc.13` → `v2.3.0-rc.16`（上游子模块 `dsh-v0.4.0-rc.2`）
+- 关联文档：[桌面扩展架构](../desktop-client-architecture.zh.md)、[开发与构建指南](../development.zh.md)、[Agent 运行时扩展包](../agent-runtime-pack.md)、[核心编码规范](../core-guidelines.md)、[防御性编程模式](../defensive-patterns.md)、[ADR-0010](../adr/0010-agent-runtime-pack.md)
 
 ---
 

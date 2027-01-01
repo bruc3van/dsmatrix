@@ -475,6 +475,16 @@ export async function runDeliveryLimitsAndChunkedUploadsPhase(_ctx) {
       sha256: sha256Hex(completeShaPayload),
     })
     assert.equal(validCompleteSha.status, 201)
+    // Idempotent retry on completed session must still verify caller-supplied sha256.
+    const idempotentBadSha = await adminCall('POST', `/admin/api/kb/uploads/${completeShaInit.body.uploadId}/complete`, {
+      sha256: 'e'.repeat(64),
+    })
+    assert.equal(idempotentBadSha.status, 400)
+    assert.equal(idempotentBadSha.body.error, 'kb_checksum_mismatch')
+    const idempotentGoodSha = await adminCall('POST', `/admin/api/kb/uploads/${completeShaInit.body.uploadId}/complete`, {
+      sha256: sha256Hex(completeShaPayload),
+    })
+    assert.equal(idempotentGoodSha.status, 201)
 
     // ── Phase 3: Client chunked submission + permission revocation at complete ─
     const subPayload = Buffer.alloc(300 * 1024, 0x62)

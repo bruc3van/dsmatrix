@@ -4,7 +4,7 @@
 
 [![DSMatrix 离线部署拓扑。员工终端经 HTTPS 反向代理访问本机服务端，Docker Compose 分别挂载 PostgreSQL 数据卷和服务端文件卷。](../../docs/images/dsmatrix-deployment.png)](../../docs/images/dsmatrix-deployment.png)
 
-解包后，在启动服务前将 `.env` 中的 `DSMATRIX_PUBLIC_URL` 设为员工实际访问的 HTTPS 地址。图中的反向代理由管理员在主机上单独配置，转发到 `127.0.0.1:8080`。如已修改 `DSMATRIX_LOCAL_PORT`，请同步修改转发端口。可在 `.env` 中追加其他官方支持的服务端环境变量（如 `DSMATRIX_PASSWORD_LOGIN`、`DSMATRIX_TENANT_NAME`、`DSMATRIX_TIMEZONE`、`DSMATRIX_TLS_CA_FILE`、`DSMATRIX_UPSTREAM_URL`、`OIDC_*`）。
+解包后，在启动服务前将 `.env` 中的 `DSMATRIX_PUBLIC_URL` 设为员工实际访问的 HTTPS 地址。图中的反向代理由管理员在主机上单独配置，转发到 `127.0.0.1:8080`。如已修改 `DSMATRIX_LOCAL_PORT`，请同步修改转发端口。离线包默认开启 `DSMATRIX_OUTBOUND_POLICY=intranet`（放行 RFC1918 内网并硬拦截云元数据与回环地址），可在 `.env` 中追加其他官方环境变量（完整清单见[环境变量参考手册](../../docs/environment-variables.zh.md)，启动后可在控制台「系统 → 运行配置」在线只读核对）。
 
 ```sh
 tar -xzf DSMatrix-Server-__VERSION__-linux-amd64-offline.tar.gz

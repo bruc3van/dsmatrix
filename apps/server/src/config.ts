@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { parseAndValidateCaPem } from '@dsmatrix/protocol'
 import { ATTRIBUTE_KEY_RE, CLAIM_PATH_RE, parseClaimMappings } from './attributes.ts'
-import { extractOutboundHostPort, isCloudMetadataIp, parseAllowedPrivateHosts, parseOutboundPolicyMode, type OutboundPolicyMode } from './outbound-guard.ts'
+import { extractOutboundHostPort, isCloudMetadataIp, isPrivateOrIntranetHost, parseAllowedPrivateHosts, parseOutboundPolicyMode, type OutboundPolicyMode } from './outbound-guard.ts'
 import type { DingTalkConfig } from './identity/dingtalk.ts'
 import type { FeishuConfig } from './identity/feishu.ts'
 import type { DirectorySyncConfig } from './identity/sync.ts'
@@ -604,15 +604,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   }
   const explicitAllowedHosts = parseAllowedPrivateHosts(env['DSMATRIX_ALLOWED_PRIVATE_HOSTS'])
   const mergedAllowedHosts = new Set<string>(explicitAllowedHosts)
-  // Deployment-owned env endpoints (DSMATRIX_UPSTREAM_URL / LITELLM_URL / OIDC_ISSUER) are
-  // operator-configured outside the Web console; implicitly trust their host:port unless metadata.
+  // Deployment-owned private env endpoints (DSMATRIX_UPSTREAM_URL / LITELLM_URL / OIDC_ISSUER)
+  // are operator-configured outside the Web console; implicitly trust their host:port ONLY when
+  // the host is actually private/intranet/loopback (never pollute allowedPrivateHosts with public domains).
   for (const envEndpoint of [config.gateway.upstreamUrl, config.gateway.url, config.oidc?.issuer]) {
     if (envEndpoint === undefined || envEndpoint === '') continue
     const authority = extractOutboundHostPort(envEndpoint)
     if (authority === undefined) continue
     try {
       const hostOnly = new URL(envEndpoint).hostname.trim().toLowerCase().replace(/^\[|\]$/gu, '')
-      if (isCloudMetadataIp(hostOnly)) continue
+      if (!isPrivateOrIntranetHost(hostOnly) || isCloudMetadataIp(hostOnly)) continue
     } catch (_ignore) {
       continue
     }

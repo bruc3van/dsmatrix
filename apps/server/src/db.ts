@@ -275,16 +275,17 @@ export function describePostgresTarget(url: string): string {
   }
 }
 
+export function parseDbStatementTimeoutMs(raw: string | undefined): number | undefined {
+  const parsed = raw === undefined || raw.trim() === ''
+    ? 60_000
+    : Number.parseInt(raw, 10)
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined
+}
+
 async function openPostgres(url: string, options?: { poolMax?: number }): Promise<Db> {
   console.log('[db] connecting to database at ' + describePostgresTarget(url))
   const pg = await import('pg')
-  const rawStatementTimeout = process.env['DSMATRIX_DB_STATEMENT_TIMEOUT_MS']
-  const parsedStatementTimeout = rawStatementTimeout === undefined || rawStatementTimeout.trim() === ''
-    ? 60_000
-    : Number.parseInt(rawStatementTimeout, 10)
-  const statementTimeout = Number.isSafeInteger(parsedStatementTimeout) && parsedStatementTimeout > 0
-    ? parsedStatementTimeout
-    : undefined
+  const statementTimeout = parseDbStatementTimeoutMs(process.env['DSMATRIX_DB_STATEMENT_TIMEOUT_MS'])
   const pool = new pg.default.Pool({
     connectionString: url,
     max: options?.poolMax ?? 25,

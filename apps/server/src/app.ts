@@ -74,6 +74,7 @@ import { registerMemberApprovalsRoutes } from './routes/member-approvals.ts'
 import { registerRunnerRoutes } from './routes/runner.ts'
 import { registerAutomationAdminRoutes } from './routes/automation-admin.ts'
 import { registerImRoutes } from './routes/im.ts'
+import { registerRuntimeConfigRoutes } from './routes/runtime-config.ts'
 import { registerConsoleStaticRoutes } from './routes/console-static.ts'
 
 export { SERVER_VERSION }
@@ -701,6 +702,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   registerRunnerRoutes(router, appCtx)
   registerAutomationAdminRoutes(router, appCtx)
   registerImRoutes(router, appCtx)
+  registerRuntimeConfigRoutes(router, appCtx)
   registerConsoleStaticRoutes(router, appCtx)
 
   let cachedOriginUrl = ''

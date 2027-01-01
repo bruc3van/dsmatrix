@@ -639,6 +639,14 @@ export function createKnowledgeChunkedUploadOps(
     }, { isolation: 'read_committed' })
 
     if (claimOutcome.kind === 'idempotent') {
+      if (completeSha !== undefined) {
+        const persistedSha = claimOutcome.result.targetKind === 'document'
+          ? claimOutcome.result.document.sha256
+          : claimOutcome.result.submission.sha256
+        if (persistedSha.toLowerCase() !== completeSha) {
+          throw new HttpError(400, 'kb_checksum_mismatch', 'assembled file sha256 does not match sha256')
+        }
+      }
       return claimOutcome.result
     }
     const row = claimOutcome.row

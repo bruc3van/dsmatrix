@@ -193,17 +193,44 @@ export function isAllowedOidcIssuer(value: string, outboundPolicy?: OutboundPoli
     return true
   }
   if (outboundPolicy === undefined) return false
-  if (outboundPolicy.allowPrivateEndpoints || outboundPolicy.mode === 'allow-all' || outboundPolicy.mode === 'intranet') {
-    return true
-  }
   const cleanHost = host.replace(/^\[|\]$/gu, '').replace(/\.+$/u, '')
   const formattedHost = cleanHost.includes(':') ? `[${cleanHost}]` : cleanHost
   const port = url.port || '80'
   const hostWithPort = `${formattedHost}:${port}`
-  return outboundPolicy.allowedPrivateHosts.some((raw) => {
+  if (outboundPolicy.allowedPrivateHosts.some((raw) => {
     const allowed = raw.trim().toLowerCase()
     return allowed === formattedHost || allowed === cleanHost || allowed === hostWithPort
-  })
+  })) {
+    return true
+  }
+  const isIpv4 = octets.length === 4 && octets.every(part => /^\d+$/.test(part) && Number(part) >= 0 && Number(part) <= 255)
+  const isPrivateIpv4 = isIpv4 && (
+    Number(octets[0]) === 10
+    || (Number(octets[0]) === 172 && Number(octets[1]) >= 16 && Number(octets[1]) <= 31)
+    || (Number(octets[0]) === 192 && Number(octets[1]) === 168)
+    || (Number(octets[0]) === 100 && Number(octets[1]) >= 64 && Number(octets[1]) <= 127 && !(Number(octets[1]) === 100 && Number(octets[2]) === 100 && Number(octets[3]) === 200))
+  )
+  const isIpv6Ula = cleanHost.includes(':') && /^f[cd][0-9a-f]{2}:/u.test(cleanHost)
+  const isAwsIpv6Imds = cleanHost.includes(':') && /^fd00:0?ec2:(?:0*:)*0?254$/u.test(cleanHost)
+  const isIntranetHostname = !isIpv4 && !cleanHost.includes(':') && (
+    cleanHost.endsWith('.local') || cleanHost.endsWith('.internal') || !cleanHost.includes('.')
+  )
+  const controlPlaneNames = new Set([
+    'postgres', 'dsmatrix-postgres', 'orchestrator', 'dsmatrix-orchestrator',
+    'browser-pool', 'dsmatrix-browser-pool', 'im-gateway', 'dsmatrix-im-gateway',
+    'server', 'dsmatrix-server', 'runner', 'dsmatrix-runner',
+  ])
+  const hostLabels = cleanHost.split('.')
+  const firstLabel = hostLabels[0] ?? ''
+  const isControlPlane = controlPlaneNames.has(cleanHost)
+    || (controlPlaneNames.has(firstLabel) && (cleanHost.endsWith('.svc') || cleanHost.endsWith('.svc.cluster.local') || hostLabels.length === 2))
+  if (outboundPolicy.allowPrivateEndpoints || outboundPolicy.mode === 'allow-all') {
+    return isPrivateIpv4 || isIntranetHostname || isIpv6Ula
+  }
+  if (outboundPolicy.mode === 'intranet') {
+    return !isControlPlane && (isPrivateIpv4 || isIntranetHostname || (isIpv6Ula && !isAwsIpv6Imds))
+  }
+  return false
 }
 
 const IM_PROVIDERS: readonly [ImProviderDef, ImProviderDef, ImProviderDef] = [

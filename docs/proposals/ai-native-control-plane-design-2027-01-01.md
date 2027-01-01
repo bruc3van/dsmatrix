@@ -1,9 +1,9 @@
 # AI-Native 控制面、变更集治理与控制台原生配置整栏技术方案
 
 - 日期：2027-01-01
-- 状态：已通过源码级双盲审修订，待实施（基于代码基线 `7794458`）
-- 基线版本：`v2.3.0-rc.14` / `console-v2.3.0-rc.14`（提交 `7794458`，`PROTOCOL_VERSION = 20`，`Migration 47`；阶段 1 保持 `PROTOCOL_VERSION = 20` 并新增 `Migration 48`，阶段 2 升级至 `PROTOCOL_VERSION = 21` 并新增 `Migration 49`）
-- 关联文档：[统一执行节点、Web 工作台与自主任务调度技术设计](unified-execution-and-automation-design.md)、[企业安全护栏与网关防泄漏技术设计](security-guardrails-design.md)、[企业知识库模块技术设计](enterprise-knowledge-base-design.md)、[统一 IM 会话调度网关、扫码建连与多渠道 Agent 协同技术方案](im-agent-dispatch-gateway-design-2026-12-29.md)、[统一前端与 UI 设计规范](ui-design-guide.md)、[核心编码准则](core-guidelines.md)、[ADR-0002](adr/0002-desired-state-reconciliation.md)、[ADR-0003](adr/0003-signatures-and-device-proof.md)、[ADR-0004](adr/0004-hard-and-soft-controls.md)、[ADR-0005](adr/0005-portable-storage-tenant-id.md)、[ADR-0011](adr/0011-ai-native-control-plane-and-console-copilot.md)
+- 状态：已通过源码级双盲审修订，待实施（归属 [roadmap.md](../roadmap.md) P2；L0 环境变量目录 `env-catalog.ts`、`check-env-catalog.mjs`、`environment-variables.zh.md` 与 L2 只读运行配置 `#/runtime-config` 已在 `2.3.0` 先期落地，其余变更集与 Copilot 整栏待阶段 1 实施）
+- 基线版本：`v2.3.0` / `console-v2.3.0`（`PROTOCOL_VERSION = 20`，`Migration 47`；阶段 1 保持 `PROTOCOL_VERSION = 20` 并新增 `Migration 48`，阶段 2 升级至 `PROTOCOL_VERSION = 21` 并新增 `Migration 49`）
+- 关联文档：[统一执行节点、Web 工作台与自主任务调度技术设计](../archive/unified-execution-and-automation-design.md)、[企业安全护栏与网关防泄漏技术设计](../archive/security-guardrails-design.md)、[企业知识库模块技术设计](../archive/enterprise-knowledge-base-design.md)、[统一 IM 会话调度网关、扫码建连与多渠道 Agent 协同技术方案](../archive/im-agent-dispatch-gateway-design-2026-12-29.md)、[统一前端与 UI 设计规范](../ui-design-guide.md)、[核心编码准则](../core-guidelines.md)、[ADR-0002](../adr/0002-desired-state-reconciliation.md)、[ADR-0003](../adr/0003-signatures-and-device-proof.md)、[ADR-0004](../adr/0004-hard-and-soft-controls.md)、[ADR-0005](../adr/0005-portable-storage-tenant-id.md)、[ADR-0011](../adr/0011-ai-native-control-plane-and-console-copilot.md)
 
 ---
 
@@ -11,33 +11,33 @@
 
 ### 1.1 现网控制面复杂度事实
 
-管理控制台（[nav-config.ts](../apps/console/src/nav-config.ts)、[app.ts](../apps/console/src/app.ts)）在导航表层归并为 6 个分组、13 个侧边栏入口，底层实际涵盖 **32 条 Hash 路由、25 个功能页/多 Tab 编辑器与 18 类核心配置实体**；服务端对应的管理与端侧接口分布在 [apps/server/src/routes/](../apps/server/src/routes) 下的 23 个路由文件中。
+管理控制台（[nav-config.ts](../../apps/console/src/nav-config.ts)、[app.ts](../../apps/console/src/app.ts)）在导航表层归并为 6 个分组、13 个侧边栏入口，底层实际涵盖 **32 条 Hash 路由、25 个功能页/多 Tab 编辑器与 18 类核心配置实体**；服务端对应的管理与端侧接口分布在 [apps/server/src/routes/](../../apps/server/src/routes) 下的 23 个路由文件中。
 
 | 配置链路 | 跨菜单依赖范围 | 现存运维问题 |
 | --- | --- | --- |
 | **基础可用初始化**（登录、模型、策略、接入分发） | 跨 6 个菜单：`#/overview` → `#/identity` → `#/members` → `#/models` → `#/profiles` → `#/distribution` | 依赖关系串行，缺失任一前置项会导致下游能力不可用；缺少统一体检、一次性拓扑校验与单事务落库 |
 | **全套无人值守自动化与 IM 派单** | 跨 10–12 个菜单：叠加 `#/mcps`、`#/skills`、`#/knowledge`、`#/quotas`、`#/security`、`#/service-accounts`、`#/runners`、`#/schedules`、`#/im-bindings` | 隐性约束分散，例如定时任务归档要求服务账号具备目标知识库 `maintain` 权限，代理 MCP 身份头依赖成员扩展属性或 OIDC Claim 映射 |
-| **现有半自动化机制** | 19 个场景模板（[scene-packs.ts](../apps/console/src/scene-packs.ts)）、26 家模型预设（[presets.ts](../apps/console/src/presets.ts)）、资产反向关联（[asset-profiles.ts](../apps/console/src/asset-profiles.ts)）、同步状态条（[rollout.ts](../apps/console/src/rollout.ts)） | 场景模板仅支持首次新建、无法增量修订或合并至已有场景包；反向关联在前端循环调用多次 `PUT`，中途遭遇并发冲突会留下部分生效状态；`rolloutPanel` 仅做只读同步状态统计，缺乏变更前全局影响面推演 |
-| **权限与防锁死约束** | [app-auth-guards.ts](../apps/server/src/app-auth-guards.ts) 中的 `computeCapabilities`、`assertAdminChangeAllowed`、`assertFormalLoginRemains` | 支持传统单管理员、三员分立（`sysadmin`、`secadmin`、`auditor`）与委派 `kb_manager`；字段级写权限、跨员边界及防锁死校验分散在各路由处理器内，人工排查 `403` / `409` 成本高 |
+| **现有半自动化机制** | 19 个场景模板（[scene-packs.ts](../../apps/console/src/scene-packs.ts)）、26 家模型预设（[presets.ts](../../apps/console/src/presets.ts)）、资产反向关联（[asset-profiles.ts](../../apps/console/src/asset-profiles.ts)）、同步状态条（[rollout.ts](../../apps/console/src/rollout.ts)） | 场景模板仅支持首次新建、无法增量修订或合并至已有场景包；反向关联在前端循环调用多次 `PUT`，中途遭遇并发冲突会留下部分生效状态；`rolloutPanel` 仅做只读同步状态统计，缺乏变更前全局影响面推演 |
+| **权限与防锁死约束** | [app-auth-guards.ts](../../apps/server/src/app-auth-guards.ts) 中的 `computeCapabilities`、`assertAdminChangeAllowed`、`assertFormalLoginRemains` | 支持传统单管理员、三员分立（`sysadmin`、`secadmin`、`auditor`）与委派 `kb_manager`；字段级写权限、跨员边界及防锁死校验分散在各路由处理器内，人工排查 `403` / `409` 成本高 |
 
 ### 1.2 服务器部署与源码级约束核验
 
 经对照仓库及 `upstream/deepseek-harness` 源码核验，确认五项直接决定架构边界的技术事实：
 
 1. **无客户端服务器环境诉求**：企业在服务器或受控跳板机完成私有化部署后，运维或管理员通常无法在本机安装桌面客户端，需要直接在浏览器打开管理控制台完成初始化、权限调整、变更预览与签批生效。
-2. **默认部署不含云端工作区容器**：[docker-compose.yml](../deploy/docker-compose.yml) 默认 `docker compose up -d` 仅启动 `server` 与 `postgres`，`@dsmatrix/orchestrator` 与 `dsmatrix-web` 属于可选 `--profile web` 扩展（单工作区容器默认占用 2 CPU / 2 GiB 内存）；首次使用 `DSMATRIX_BOOTSTRAP_TOKEN` 登录阶段尚未创建正式成员与工作区容器。
+2. **默认部署不含云端工作区容器**：[docker-compose.yml](../../deploy/docker-compose.yml) 默认 `docker compose up -d` 仅启动 `server` 与 `postgres`，`@dsmatrix/orchestrator` 与 `dsmatrix-web` 属于可选 `--profile web` 扩展（单工作区容器默认占用 2 CPU / 2 GiB 内存）；首次使用 `DSMATRIX_BOOTSTRAP_TOKEN` 登录阶段尚未创建正式成员与工作区容器。
 3. **同源 `<iframe>` 嵌入托管 DSH Web 击穿安全边界**：
-   - [http.ts](../apps/server/src/http.ts) 默认以 `Path=/` 签发 `dsmatrix_console` 与 `dsmatrix_web` Cookie；[app-auth-guards.ts](../apps/server/src/app-auth-guards.ts) 的 `crossSiteWrite()` 放行 `Sec-Fetch-Site: same-origin` 请求。
+   - [http.ts](../../apps/server/src/http.ts) 默认以 `Path=/` 签发 `dsmatrix_console` 与 `dsmatrix_web` Cookie；[app-auth-guards.ts](../../apps/server/src/app-auth-guards.ts) 的 `crossSiteWrite()` 放行 `Sec-Fetch-Site: same-origin` 请求。
    - 在浏览器同源策略（SOP）下，与 `/console/` 同源的 `/app/:workspaceId/` `<iframe>` 内脚本可直接附带 `dsmatrix_console` Cookie 调用 `/admin/api/*` 写接口与 Commit 接口，亦可读写 `window.parent.document` 监听父窗口密码框并篡改 Diff DOM。
-   - 现网休眠唤醒过渡页（[pages.ts](../apps/server/src/pages.ts)）、`/v1/web/workspaces/:id/status` 轮询接口与错误页均依赖 `Path=/` Cookie 且下发 `frame-ancestors 'none'`；混用 `Path=/app/` 会造成 401 轮询死循环、同名 Cookie 阴影覆盖与登出遗留。
+   - 现网休眠唤醒过渡页（[pages.ts](../../apps/server/src/pages.ts)）、`/v1/web/workspaces/:id/status` 轮询接口与错误页均依赖 `Path=/` Cookie 且下发 `frame-ancestors 'none'`；混用 `Path=/app/` 会造成 401 轮询死循环、同名 Cookie 阴影覆盖与登出遗留。
    - 上游 `upstream/deepseek-harness/packages/client/ui-layout/src/client/AppFrame.tsx` 在容器宽度 `< 768px` 时强制切换至 `drawer` 模式，使用构建期哈希 CSS Modules 类名，并在抽屉打开时向主对话区写入 `inert="inert"`；通过外置 CSS 隐藏侧栏存在交互锁死与随上游升级返工风险。
 4. **POSIX 控制桥与上游 MCP HTTP 传输约束**：
-   - [user-control-bridge.ts](../packages/runner/src/user-control-bridge.ts) 在 macOS 与 Linux（含全部托管 Web 容器）上监听 `0o600` Unix Domain Socket（`socketPath`），上游 `upstream/deepseek-harness/packages/mcp/mcp-client/src/transport.ts` 的 `StreamableHTTPClientTransport` 仅支持标准 HTTP/HTTPS URL。
-   - [catalog.ts](../packages/security-policy/src/catalog.ts) 与 [guard-plugin.ts](../src/workbench-plugin/host/security/guard-plugin.ts) 在 `denyCapabilities: ['mcp']` 时会拦截全部 `mcp__*` 工具，并对全部 `mcp__*` 入参强制执行客户端 DLP 扫描（可能误拦安全策略探测样本）。
+   - [user-control-bridge.ts](../../packages/runner/src/user-control-bridge.ts) 在 macOS 与 Linux（含全部托管 Web 容器）上监听 `0o600` Unix Domain Socket（`socketPath`），上游 `upstream/deepseek-harness/packages/mcp/mcp-client/src/transport.ts` 的 `StreamableHTTPClientTransport` 仅支持标准 HTTP/HTTPS URL。
+   - [catalog.ts](../../packages/security-policy/src/catalog.ts) 与 [guard-plugin.ts](../../src/workbench-plugin/host/security/guard-plugin.ts) 在 `denyCapabilities: ['mcp']` 时会拦截全部 `mcp__*` 工具，并对全部 `mcp__*` 入参强制执行客户端 DLP 扫描（可能误拦安全策略探测样本）。
 5. **存储、网关与文件行数棘轮约束**：
-   - [db.ts](../apps/server/src/db.ts) 在 SQLite 与 PostgreSQL 的事务子句柄均禁止嵌套事务（`nested transactions are not supported`），PostgreSQL 默认 `SERIALIZABLE`；[audit.ts](../apps/server/src/audit.ts) 与全仓 `store.ts` 约定使用 `{ isolation: 'read_committed' }` 并在事务开头调用 `lockAuditChain(tx, tenantId)`。
-   - [gateway.ts](../apps/server/src/gateway.ts) 仅负责虚拟 Key 签发与吊销，实际转发位于 [proxy.ts](../apps/server/src/proxy.ts)（仅 `DSMATRIX_GATEWAY=direct` 启用）；`upstreams` 表无 `api` 协议列，仅转发 OpenAI 风格路径。
-   - [file-size.baseline.json](../scripts/file-size.baseline.json) 对 [app.ts](../apps/console/src/app.ts)（1531/1531）、[page-members.ts](../apps/console/src/page-members.ts)（1949/1949）、[page-security.ts](../apps/console/src/page-security.ts)（1792/1792）、[page-models.ts](../apps/console/src/page-models.ts)（1089/1089）、[style.css](../apps/console/style.css)（1535/1545）及服务端核心文件实施严格行数棘轮。
+   - [db.ts](../../apps/server/src/db.ts) 在 SQLite 与 PostgreSQL 的事务子句柄均禁止嵌套事务（`nested transactions are not supported`），PostgreSQL 默认 `SERIALIZABLE`；[audit.ts](../../apps/server/src/audit.ts) 与全仓 `store.ts` 约定使用 `{ isolation: 'read_committed' }` 并在事务开头调用 `lockAuditChain(tx, tenantId)`。
+   - [gateway.ts](../../apps/server/src/gateway.ts) 仅负责虚拟 Key 签发与吊销，实际转发位于 [proxy.ts](../../apps/server/src/proxy.ts)（仅 `DSMATRIX_GATEWAY=direct` 启用）；`upstreams` 表无 `api` 协议列，仅转发 OpenAI 风格路径。
+   - [file-size.baseline.json](../../scripts/file-size.baseline.json) 对 [app.ts](../../apps/console/src/app.ts)（1531/1531）、[page-members.ts](../../apps/console/src/page-members.ts)（1949/1949）、[page-security.ts](../../apps/console/src/page-security.ts)（1792/1792）、[page-models.ts](../../apps/console/src/page-models.ts)（1089/1089）、[style.css](../../apps/console/style.css)（1535/1545）及服务端核心文件实施严格行数棘轮。
 
 ### 1.3 候选方案对比与 3–5 年演进基线
 
@@ -52,7 +52,7 @@
 **六项长期演进基线**：
 
 1. **Plan 与 Commit 物理分离（ADR-0004）**：AI 对话循环、端侧插件与 `/v1/admin-mcp` 仅拥有只读诊断、无锁仿真与草案起草（Propose）权限；任何生产配置落库必须经由受信任控制台人类签批接口并绑定规范化摘要 `plan_digest`。
-2. **单一真相源领域动作注册表（[core-guidelines.md](core-guidelines.md) `B.2`、`G.4`、`G.6`）**：所有管理写操作收口至与传输层无关的 `Admin Action Facade`，参数契约严格对齐现有协议与路由字段。
+2. **单一真相源领域动作注册表（[core-guidelines.md](../core-guidelines.md) `B.2`、`G.4`、`G.6`）**：所有管理写操作收口至与传输层无关的 `Admin Action Facade`，参数契约严格对齐现有协议与路由字段。
 3. **前移零大模型接触密钥注入（Zero-LLM Secret Ingress）**：防泄漏检查前移至前端发送前与进模型前，所有密钥字段强制匹配 `$secret:<slot>` 占位正则，真实密文由控制台原生密码框直传服务端加密入库。
 4. **单域零同源 `<iframe>` 原则**：托管 DSH Web（`/app/`）回归独立标签页承担大文件分析与复杂工作流编排，产出 ChangeSet ID 后统一回跳控制台签批。
 5. **开放协议向前兼容与零新增上游补丁**：保持 `upstream/deepseek-harness` 只读子模块策略，`/v1/admin-mcp` 首版标注标准 MCP `ToolAnnotations`，并预留 `action_schema_version` 与异步任务句柄演进点。
@@ -112,7 +112,7 @@ flowchart TB
 1. **领域执行层（`apps/server/src/admin-actions/`）**：维护全部控制面写操作的声明式注册表。每个动作对齐既有 `@dsmatrix/protocol` 与 HTTP 路由字段，拆分出不自启事务的纯 SQL 原语 `applyInTx(tx, ...)`、事务外副作用 `postCommitEffects[]`、角色能力判定（`AdminCapabilities`）、不可逆性分类（`reversibility`）与并发键提取。传统 `/admin/api/*` 写路由分阶段替换为薄委托层。
 2. **治理编排层（`apps/server/src/admin-changeset-store.ts`、`admin-changeset-engine.ts`、`routes/admin-changesets.ts`）**：管理 `admin_change_sets`、`admin_change_set_approvals` 与 `admin_step_up_tokens` 生命周期，基于内存只读快照 `ConfigSnapshotReader` 执行无锁 Dry-Run 仿真，输出标准化 RFC 6902 Diff 与影响面报告，并执行 `READ COMMITTED` + 租户变更集咨询锁 + `lockAuditChain` 的单事务提交。
 3. **协议接入层（`apps/server/src/admin-copilot/`、`apps/server/src/admin-mcp/` 与 `apps/server/src/routes/admin-agent.ts`）**：
-   - `admin-copilot/runner.ts` 提供零容器进程内 Tool-Calling 循环，搭配独立的轻量化推理客户端 `admin-copilot/llm-client.ts`（显式适配 `direct`、`litellm` 与 `none` 三类网关部署模式，明确与仅负责签发吊销虚拟 Key 的 [gateway.ts](../apps/server/src/gateway.ts) 职责分离）。
+   - `admin-copilot/runner.ts` 提供零容器进程内 Tool-Calling 循环，搭配独立的轻量化推理客户端 `admin-copilot/llm-client.ts`（显式适配 `direct`、`litellm` 与 `none` 三类网关部署模式，明确与仅负责签发吊销虚拟 Key 的 [gateway.ts](../../apps/server/src/gateway.ts) 职责分离）。
    - `admin-copilot/product-kb.ts` 加载构建期生成的离线知识包 `apps/server/dist/product-kb.json`，提供基于内存 BM25、中文 Bigram 与精确技术符号加权的只读产品文档检索引擎。
    - `/v1/admin-agent/tools/*` 服务 DSMatrix 桌面端与全屏 Web 端的 `UserControlBridge` 设备证明通道（仅 Read / Diagnose / Propose）。
    - `/v1/admin-mcp` 对外提供标准 Streamable HTTP MCP 服务端，专职服务外部标准 MCP 客户端与 `dsh` CLI（强制 OAuth 2.1 + PKCE 与 `session.kind = 'mcp_oauth'` 隔离，严禁读取 Cookie）。
@@ -126,7 +126,7 @@ flowchart TB
 
 ### 3.1 声明式 Domain Action 注册表契约
 
-在 `apps/server/src/admin-actions/types.ts` 定义与传输层无关的领域动作契约，遵循 [core-guidelines.md](core-guidelines.md) `G.2`、`G.8` 与 `B.2`：
+在 `apps/server/src/admin-actions/types.ts` 定义与传输层无关的领域动作契约，遵循 [core-guidelines.md](../core-guidelines.md) `G.2`、`G.8` 与 `B.2`：
 
 ```ts
 export type AdminRequiredRole = 'system' | 'security' | 'kb_global' | 'kb_space_manage'
@@ -173,8 +173,8 @@ export interface AdminDomainAction<TParams, TRollback = Record<string, unknown>>
 ```
 
 **刚性安全与迁移约束**：
-- `applyInTx` 严格限定为不自启内部事务的纯 SQL 原语（避免触发 [db.ts](../apps/server/src/db.ts) 的 `nested transactions are not supported`）；现有 `store.ts`、`metering.ts`、`knowledge-store.ts` 须在阶段 1 拆出对应 `*InTx(tx, ...)` 函数。
-- **永久禁止**在 `AdminActionRegistry` 中注册关闭 `three_admin_mode` 的动作（延续 [admin-users-org.ts](../apps/server/src/routes/admin-users-org.ts) 的 `three_admin_disable_requires_cli` 安全约束）。
+- `applyInTx` 严格限定为不自启内部事务的纯 SQL 原语（避免触发 [db.ts](../../apps/server/src/db.ts) 的 `nested transactions are not supported`）；现有 `store.ts`、`metering.ts`、`knowledge-store.ts` 须在阶段 1 拆出对应 `*InTx(tx, ...)` 函数。
+- **永久禁止**在 `AdminActionRegistry` 中注册关闭 `three_admin_mode` 的动作（延续 [admin-users-org.ts](../../apps/server/src/routes/admin-users-org.ts) 的 `three_admin_disable_requires_cli` 安全约束）。
 - 涉及知识空间内容或目录路径的操作，**禁止**与归属 `secadmin` 职责域的操作合并在同一份变更集内（强制拆单，防止向 `secadmin` 泄露知识库内容元数据）。
 - 所有涉及身份源、管理员角色/状态、密码登录策略或三员开启的动作须标记 `requiresIdentityMutex: true`，Commit 外层统一进入 `identity.mutateIdentity()` 串行互斥区并在提交后执行 `reload_identity` 副作用。
 
@@ -281,7 +281,7 @@ stateDiagram-v2
 ]
 ```
 
-其中 `profile.set_catalog_models` 在服务端确定性编译为 `ProfileSpec.models`（`{ providers: Record<string, ModelRoute>, default?: { provider, model } }`）；`profile.apply_permission_template` 复用 [policy-model.ts](../apps/console/src/profiles/policy-model.ts) 的模板展开规则编译为 `ProfileSpec.tools`（`{ deny, denyCapabilities, message }`）。
+其中 `profile.set_catalog_models` 在服务端确定性编译为 `ProfileSpec.models`（`{ providers: Record<string, ModelRoute>, default?: { provider, model } }`）；`profile.apply_permission_template` 复用 [policy-model.ts](../../apps/console/src/profiles/policy-model.ts) 的模板展开规则编译为 `ProfileSpec.tools`（`{ deny, denyCapabilities, message }`）。
 
 ### 3.4 无锁内存快照 Dry-Run 仿真引擎（`ConfigSnapshotReader`）
 
@@ -297,7 +297,7 @@ stateDiagram-v2
 
 ### 3.5 可移植数据库 Schema（`Migration 48`，遵守 ADR-0005）
 
-在 [migrations-post44.ts](../apps/server/src/migrations-post44.ts) 追加 `id: 48` 迁移，仅使用 PostgreSQL 与 SQLite 公共子集：
+在 [migrations-post44.ts](../../apps/server/src/migrations-post44.ts) 追加 `id: 48` 迁移，仅使用 PostgreSQL 与 SQLite 公共子集：
 
 ```sql
 CREATE TABLE IF NOT EXISTS admin_change_sets (
@@ -407,14 +407,14 @@ CREATE INDEX IF NOT EXISTS admin_step_up_tokens_exp
   ON admin_step_up_tokens (tenant_id, expires_at);
 ```
 
-**配额与留存清理（接入 [retention.ts](../apps/server/src/retention.ts)）**：
+**配额与留存清理（接入 [retention.ts](../../apps/server/src/retention.ts)）**：
 - 单管理员未终态草案（`draft` / `planned` / `awaiting_confirmation` / `partially_approved`）上限 50 条；
 - 单份变更集 `operations_json` 上限 100 项；
 - 过期 `admin_step_up_tokens` 与 `admin_copilot_sessions`（默认空闲 TTL 24 小时）定期清理；
 - 终态变更集的 `simulation_report_json` 默认保留 90 天，到期清空大字段并保留摘要、操作与审计关联字段；
 - `admin_copilot_usage` 独立于 `gateway_requests` 存储，确保 `bootstrap` 虚拟主体与管理员对话开销不计入员工业务配额 `usedBy()` 或默认用量报表 `COUNT(DISTINCT user_id)`。
 
-**事务隔离级别与全局锁序约定（与 [audit.ts](../apps/server/src/audit.ts) 与 `store.ts` 严格对齐）**：
+**事务隔离级别与全局锁序约定（与 [audit.ts](../../apps/server/src/audit.ts) 与 `store.ts` 严格对齐）**：
 1. 若变更集包含任一 `requiresIdentityMutex: true` 的动作，Commit 外层先获取 `identity.mutateIdentity()` 互斥锁。
 2. 数据库事务统一调用 `retryTransaction(db, fn, { isolation: 'read_committed' })`。
 3. 事务内固定按以下顺序执行：
@@ -456,7 +456,7 @@ CREATE INDEX IF NOT EXISTS admin_step_up_tokens_exp
 
 ### 4.3 高内聚领域 Tools 契约（共 13 个，附 MCP `ToolAnnotations`）
 
-遵循 [core-guidelines.md](core-guidelines.md) `P.1`（工具参数约定与约束写入自身 `description` 与 Schema）及 `toolLoading: 'on-demand'` 机制，按调用人实时 `AdminCapabilities` 动态裁剪工具列表；角色或 `three_admin_mode` 变动后，`/v1/admin-mcp` 下发 `notifications/tools/list_changed` 触发客户端原子刷新。
+遵循 [core-guidelines.md](../core-guidelines.md) `P.1`（工具参数约定与约束写入自身 `description` 与 Schema）及 `toolLoading: 'on-demand'` 机制，按调用人实时 `AdminCapabilities` 动态裁剪工具列表；角色或 `three_admin_mode` 变动后，`/v1/admin-mcp` 下发 `notifications/tools/list_changed` 触发客户端原子刷新。
 
 | 工具名称 | 权限门控 | `ToolAnnotations`（RO / Destructive / Idempotent / OpenWorld） | 功能与返回值 |
 | --- | --- | --- | --- |
@@ -482,7 +482,7 @@ CREATE INDEX IF NOT EXISTS admin_step_up_tokens_exp
 
 ### 5.1 单一纯净原生整栏与三网关模式推理适配
 
-管理控制台顶栏右侧（用户头像左侧）常驻「配置助手」开关按钮（快捷键 `Cmd/Ctrl + J`、`aria-expanded` 与待签批角标）。无论是单机 `server + postgres` / SQLite、`bootstrap` 初始化阶段，还是已部署 `--profile web` 的集群环境，右侧整栏统一运行纯净原生 TS/DOM 模块（`apps/console/src/copilot-rail.ts`），复用 [ui.ts](../apps/console/src/ui.ts) 与 `--dsw-*` 语义令牌，**零同源 `<iframe>`**。
+管理控制台顶栏右侧（用户头像左侧）常驻「配置助手」开关按钮（快捷键 `Cmd/Ctrl + J`、`aria-expanded` 与待签批角标）。无论是单机 `server + postgres` / SQLite、`bootstrap` 初始化阶段，还是已部署 `--profile web` 的集群环境，右侧整栏统一运行纯净原生 TS/DOM 模块（`apps/console/src/copilot-rail.ts`），复用 [ui.ts](../../apps/console/src/ui.ts) 与 `--dsw-*` 语义令牌，**零同源 `<iframe>`**。
 
 1. **多副本无粘性会话与断连熔断**：
    - 对话历史持久化于 `admin_copilot_sessions` 表（服务端按 `sessionId + tenant_id + user_id` 读取）；客户端仅提交当前轮用户文本与只读聚焦上下文，**服务端严禁信任客户端回传的历史 `tool` 返回消息**。
@@ -495,7 +495,7 @@ CREATE INDEX IF NOT EXISTS admin_step_up_tokens_exp
      - `litellm`：通过 `LITELLM_URL/v1/chat/completions` 调用（读取 `DSMATRIX_COPILOT_MODEL` 与受控服务端密钥）；
      - `none`：支持通过独立环境变量 `DSMATRIX_COPILOT_LLM_URL`、`DSMATRIX_COPILOT_LLM_KEY`、`DSMATRIX_COPILOT_MODEL` 接入专用辅助模型，未配置时友好引导至手动菜单或补配环境变量。
 3. **Day-0 零模型冷启动闭环**：
-   - `GET /admin/api/copilot/status` 检测到尚无可用模型上游时，在右侧整栏渲染一步模型接入引导卡（复用 [presets.ts](../apps/console/src/presets.ts) 26 家厂商预设与 [paste.ts](../apps/console/src/paste.ts) 解析器，API Key 经原生密码框直传服务端加密保存并测通）。
+   - `GET /admin/api/copilot/status` 检测到尚无可用模型上游时，在右侧整栏渲染一步模型接入引导卡（复用 [presets.ts](../../apps/console/src/presets.ts) 26 家厂商预设与 [paste.ts](../../apps/console/src/paste.ts) 解析器，API Key 经原生密码框直传服务端加密保存并测通）。
    - 首个模型启用后立即切换对话态，自动执行一次 `admin_inspect_workspace` 体检并展示初始化快捷操作芯片。
 4. **托管 DSH Web 独立标签页协同**：
    - 若集群已启用 `--profile web` 且管理员拥有云端工作区权限，右侧整栏顶栏提供「在完整 Web 工作区中深度编排」外链按钮，在新标签页打开 `/app/`（支持拖入大体积 CSV 或合规制度 PDF）。
@@ -508,7 +508,7 @@ CREATE INDEX IF NOT EXISTS admin_step_up_tokens_exp
    - 路由切换时由 `apps/console/src/copilot-shell.ts` 将只读轻量上下文 `{ routeHash, pageId, tab, entityType, entityId, entityLabel }` 同步给右侧整栏，在输入框上方以可移除 `Pill` 芯片呈现（如 `当前聚焦：成员 · 张明`）。严禁采集或发送表单未提交密文。
 2. **右→左：基于标准化 RFC 6902 Diff 的独立预览视图（零侵入存量编辑表单）**：
    - 新增只读接口 `GET /admin/api/change-sets/:id/diff`，返回统一契约：`{ changeSetId, planDigest, riskLevel, approvalMode, reversibility, patches: JsonPatchOp[], groups: EntityDiffGroup[], memberImpacts: MemberImpactSummary[], warnings: string[] }`。
-   - 点击「在左侧预览」后，中部主区由独立只读模块 `apps/console/src/copilot-preview.ts` 接管渲染，顶部固定预览横幅（展示变更集编号、风险徽标、受影响人数/设备数、「退出预览」「确认并正式生效」），主体按实体分组展示语义化 Before → After 对比，并直接复用现有纯展示组件：`renderEffectiveSecuritySummary`（[page-security.ts](../apps/console/src/page-security.ts)）、`summarizeState`（[page-members.ts](../apps/console/src/page-members.ts)）与 `profiles/preview-drawer.ts` 的冲突检测模型。
+   - 点击「在左侧预览」后，中部主区由独立只读模块 `apps/console/src/copilot-preview.ts` 接管渲染，顶部固定预览横幅（展示变更集编号、风险徽标、受影响人数/设备数、「退出预览」「确认并正式生效」），主体按实体分组展示语义化 Before → After 对比，并直接复用现有纯展示组件：`renderEffectiveSecuritySummary`（[page-security.ts](../../apps/console/src/page-security.ts)）、`summarizeState`（[page-members.ts](../../apps/console/src/page-members.ts)）与 `profiles/preview-drawer.ts` 的冲突检测模型。
    - 存量 5 个巨型命令式表单页（`page-members.ts`、`page-security.ts`、`page-profiles.ts`、`page-models.ts`、`page-quotas.ts`）保持原样零双态侵入，杜绝预览态误调写接口风险。
 3. **生效后热刷新与脏表单保护**：
    - Commit 成功后退出预览视图并刷新侧边栏角标（`/admin/api/navigation`）；若管理员原停留页面位于 `affectedRoutes` 且 `dirty === false`，立即重载最新数据；若 `dirty === true`，弹出非阻断 Toast 与「刷新以查看最新配置」按钮保护手工草稿。
@@ -521,10 +521,10 @@ CREATE INDEX IF NOT EXISTS admin_step_up_tokens_exp
 
 - **独立样式表与门禁适配**：新增 `apps/console/copilot.css` 承载三栏 Grid 覆盖、整栏对话流、四断点响应式（`>= 1440px` 三栏并排、`1024px–1439px` 左栏自动缩窄 `56px` 图标轨、`<= 1023px` 右侧浮层抽屉、`<= 767px` 全屏抽屉且输入框字号 `>= 16px`）及预览高亮样式。阶段 1 同步更新：
   - `apps/console/index.html` 引入 `copilot.css`；
-  - [scripts/build-console.mjs](../scripts/build-console.mjs) 静态复制列表增加 `'copilot.css'`；
-  - [scripts/check-console-logic.mjs](../scripts/check-console-logic.mjs) 改为扫描控制台全部非 `tokens.css` 样式表执行令牌/圆角/描边/字重/hover 与未定义类名检查。
-- **0 余量基线文件保护**：新增路由接线与三栏开关逻辑沉淀在独立模块 `apps/console/src/copilot-shell.ts`，仅在 [app.ts](../apps/console/src/app.ts)（基线 `1531/1531`）与 [style.css](../apps/console/style.css)（基线 `1535/1545`）做最小化挂载替换并保证净增行 `<= 0`，严格通过 `pnpm run check:file-size`。
-- **零 CSP 放宽**：[console-static.ts](../apps/server/src/routes/console-static.ts) 维持既有严格策略 `default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`，无需新增 `frame-src`。
+  - [scripts/build-console.mjs](../../scripts/build-console.mjs) 静态复制列表增加 `'copilot.css'`；
+  - [scripts/check-console-logic.mjs](../../scripts/check-console-logic.mjs) 改为扫描控制台全部非 `tokens.css` 样式表执行令牌/圆角/描边/字重/hover 与未定义类名检查。
+- **0 余量基线文件保护**：新增路由接线与三栏开关逻辑沉淀在独立模块 `apps/console/src/copilot-shell.ts`，仅在 [app.ts](../../apps/console/src/app.ts)（基线 `1531/1531`）与 [style.css](../../apps/console/style.css)（基线 `1535/1545`）做最小化挂载替换并保证净增行 `<= 0`，严格通过 `pnpm run check:file-size`。
+- **零 CSP 放宽**：[console-static.ts](../../apps/server/src/routes/console-static.ts) 维持既有严格策略 `default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`，无需新增 `frame-src`。
 
 ---
 
@@ -536,10 +536,10 @@ CREATE INDEX IF NOT EXISTS admin_step_up_tokens_exp
 
 | 层次 | 知识内容 | 权威来源 | 防漂移与防污染机制 |
 | --- | --- | --- | --- |
-| **L0：代码自动派生事实（Code-as-Truth）** | 控制台菜单与路由地图、公开环境变量与默认值、错误码业务解释、岗位权限模板、模型/MCP 预设、内置 DLP 规则目录、领域动作 Schema | [nav-config.ts](../apps/console/src/nav-config.ts)、[app.ts](../apps/console/src/app.ts)（`ROUTES`）、[config.ts](../apps/server/src/config.ts)、[api.ts](../apps/console/src/api.ts)（`KNOWN_ERRORS` / `ALL_ERROR_DESCRIPTIONS`）、[policy-model.ts](../apps/console/src/profiles/policy-model.ts)、[presets.ts](../apps/console/src/presets.ts)、[scene-packs.ts](../apps/console/src/scene-packs.ts)、[dlp.ts](../packages/security-policy/src/dlp.ts)、`admin-actions/` | 构建期由脚本直接从源码元数据抽取生成，新增菜单、环境变量、错误码与动作零人工二次维护 |
-| **L1：随版本封包的正式用户文档（Docs-as-Code）** | 企业部署、SSO 与通讯录接入、模型网关与额度、知识库治理、桌面客户端行为、安全与合规说明、高频排障主题页 | 严格白名单：[enterprise.zh.md](enterprise.zh.md) / [enterprise.md](enterprise.md)、[user-guide.zh.md](user-guide.zh.md) / [user-guide.md](user-guide.md)、[security-compliance.zh.md](security-compliance.zh.md)、状态为「已采纳」的 `docs/adr/*.md`、阶段 2 新增的模块化双语主题库 `docs/product-guide/<topic>.{zh,en}.md` | 物理排除研发中或待实施的 `docs/*-design-*.md`、[roadmap.md](roadmap.md)、`docs/archive/` 以及状态非「已采纳」的 ADR，杜绝将未上线规划当作现网功能输出 |
+| **L0：代码自动派生事实（Code-as-Truth）** | 控制台菜单与路由地图、公开环境变量与默认值、错误码业务解释、岗位权限模板、模型/MCP 预设、内置 DLP 规则目录、领域动作 Schema | [nav-config.ts](../../apps/console/src/nav-config.ts)、[app.ts](../../apps/console/src/app.ts)（`ROUTES`）、[config.ts](../../apps/server/src/config.ts)、[api.ts](../../apps/console/src/api.ts)（`KNOWN_ERRORS` / `ALL_ERROR_DESCRIPTIONS`）、[policy-model.ts](../../apps/console/src/profiles/policy-model.ts)、[presets.ts](../../apps/console/src/presets.ts)、[scene-packs.ts](../../apps/console/src/scene-packs.ts)、[dlp.ts](../../packages/security-policy/src/dlp.ts)、`admin-actions/` | 构建期由脚本直接从源码元数据抽取生成，新增菜单、环境变量、错误码与动作零人工二次维护 |
+| **L1：随版本封包的正式用户文档（Docs-as-Code）** | 企业部署、SSO 与通讯录接入、模型网关与额度、知识库治理、桌面客户端行为、安全与合规说明、高频排障主题页 | 严格白名单：[enterprise.zh.md](../enterprise.zh.md) / [enterprise.md](../enterprise.md)、[user-guide.zh.md](../user-guide.zh.md) / [user-guide.md](../user-guide.md)、[security-compliance.zh.md](../security-compliance.zh.md)、状态为「已采纳」的 `docs/adr/*.md`、阶段 2 新增的模块化双语主题库 `docs/product-guide/<topic>.{zh,en}.md` | 物理排除研发中或待实施的 `docs/*-design-*.md`、[roadmap.md](../roadmap.md)、`docs/archive/` 以及状态非「已采纳」的 ADR，杜绝将未上线规划当作现网功能输出 |
 | **L2：运行态实例上下文（Runtime Grounding）** | 当前 `SERVER_VERSION`、`DSMATRIX_GATEWAY` 模式（`direct`/`litellm`/`none`）、`threeAdminMode` 开关、已启用身份源、`orchestrator` 可用状态、当前管理员 `AdminCapabilities` 与界面语言 | 服务端运行时 `config`、`store.tenant()`、`identity`、`computeCapabilities()` | 每次会话动态注入轻量状态摘要，避免给出与当前实例部署模式或权限不符的操作路径 |
-| **L3：版本变更与升级说明** | 当前运行版本及近 3 个正式版本的新功能、行为变化与 `### 升级兼容性说明` | [CHANGELOG.md](../CHANGELOG.md)、[apps/console/CHANGELOG.md](../apps/console/CHANGELOG.md) | 构建期按 `SERVER_VERSION` 截取对应及近期正式版本段落，精准解答版本差异与升级兼容疑问 |
+| **L3：版本变更与升级说明** | 当前运行版本及近 3 个正式版本的新功能、行为变化与 `### 升级兼容性说明` | [CHANGELOG.md](../../CHANGELOG.md)、[apps/console/CHANGELOG.md](../../apps/console/CHANGELOG.md) | 构建期按 `SERVER_VERSION` 截取对应及近期正式版本段落，精准解答版本差异与升级兼容疑问 |
 
 ### 6.2 构建期离线知识包与三层渐进式注入（零外置向量库）
 
@@ -547,7 +547,7 @@ DSMatrix 面向用户的正式产品文档与代码元数据总量约 150–350 
 
 1. **构建与镜像封包**：
    - 新增 `scripts/build-product-kb.mjs`，按 Markdown `H2`/`H3` 标题切分章节，完整保留代码块、配置表与层级面包屑（如 `企业部署指南 > 身份源 > 飞书`），融合 L0 自动派生事实与 L3 近期 Changelog，输出单一确定性产物 `apps/server/dist/product-kb.json`（含 `schemaVersion`、`serverVersion`、`gitSha`、内容 SHA-256 及各文档条款）。
-   - 在 [apps/server/Dockerfile](../apps/server/Dockerfile) Stage 1 执行 `node scripts/build-product-kb.mjs`（耗时 < 1 秒），Stage 2 仅拷贝 `product-kb.json`（不将内部设计文档打入生产镜像）；本地 `pnpm run server` 同步前置执行该构建步骤。
+   - 在 [apps/server/Dockerfile](../../apps/server/Dockerfile) Stage 1 执行 `node scripts/build-product-kb.mjs`（耗时 < 1 秒），Stage 2 仅拷贝 `product-kb.json`（不将内部设计文档打入生产镜像）；本地 `pnpm run server` 同步前置执行该构建步骤。
 2. **内存检索引擎（`apps/server/src/admin-copilot/product-kb.ts`）**：
    - 结合内存 BM25、中文 Bigram 分词、标题权重加成以及错误码/环境变量/路由精确匹配，对技术符号的召回稳定度高于通用向量检索；支持按 `category` 与 `lang` 过滤并严格排除对当前角色不可见的管理域条目。
 3. **三层渐进式披露（控制 Token 成本与 KV Cache 命中率）**：
@@ -593,7 +593,7 @@ last_verified_commit: 7794458
 **五项自动化保鲜门禁与机制**：
 
 1. **代码锚点硬门禁（`code_anchors`）**：任意文档声明或正文引用的 `route:`、`env:`、`error:`、`action:` 锚点若在源码中重命名或删除，`scripts/check-product-kb.mjs` 直接阻断 CI。
-2. **新增公开面覆盖率门禁（遵循 [core-guidelines.md](core-guidelines.md) `G.3`）**：[nav-config.ts](../apps/console/src/nav-config.ts) 新增菜单项、[app.ts](../apps/console/src/app.ts) 新增主路由、[config.ts](../apps/server/src/config.ts) 新增公开 `DSMATRIX_*` 环境变量或 `admin-actions/` 新增动作时，构建期自动校验其已导出说明元数据并收录至 L0 派生事实包。
+2. **新增公开面覆盖率门禁（遵循 [core-guidelines.md](../core-guidelines.md) `G.3`）**：[nav-config.ts](../../apps/console/src/nav-config.ts) 新增菜单项、[app.ts](../../apps/console/src/app.ts) 新增主路由、[config.ts](../../apps/server/src/config.ts) 新增公开 `DSMATRIX_*` 环境变量或 `admin-actions/` 新增动作时，构建期自动校验其已导出说明元数据并收录至 L0 派生事实包。
 3. **源码-文档联动鲜度检测（`watched_sources`）**：PR CI 比对 `git diff` 触达的文件是否命中主题页 `watched_sources`——触达公开行为、接口契约或错误码变化时要求同步核对文档并更新 `last_verified_commit`；纯内部重构输出非阻断复核提醒清单并汇总至发版前核查。
 4. **版本强锁定交付与 Changelog 解析门禁**：每次 `console-v*` 或 `v*` 发版流水线重新编译 `product-kb.json`，并断言当前发布版本号的 Changelog 段落与 `### 升级兼容性说明` 可正常解析；确保运行 `console-v2.3.x` 的离线环境严格获得 `v2.3.x` 对应知识，升级镜像后自动同步更新。
 5. **离线 Golden QA 检索回归与匿名缺口飞轮**：维护 30–50 题高频真实运维问答测试集（覆盖飞书 `40004`、三员权限边界、防锁死撤除密码应急通道、内网无 HTTPS 与私有 CA、`direct`/`litellm`/`none` 网关差异），随 CI 验证 `admin_search_docs` Top-3 召回率与关键锚点命中；阶段 3 结合匿名「未解决」主题分布持续补齐高频文档缺口。
@@ -605,14 +605,14 @@ last_verified_commit: 7794458
 ### 7.1 协议演进与能力门控（阶段 2：`PROTOCOL_VERSION = 21`）
 
 - 阶段 1 保持 `PROTOCOL_VERSION = 20` 不变。
-- 阶段 2 将 [packages/protocol/src/api.ts](../packages/protocol/src/api.ts) 的 `PROTOCOL_VERSION` 递增至 `21`，在 [packages/protocol/src/desired-state.ts](../packages/protocol/src/desired-state.ts) 新增可选字段 `adminCopilot?: DesiredAdminCopilotPolicy`，并在 [compose.ts](../apps/server/src/compose.ts) 的 `ComposeCapabilities` 新增 `adminCopilot: boolean`（`protocol >= 21`）。普通 `member`（非 `kb_manager`）始终不下发该字段，旧版客户端自动裁剪。
+- 阶段 2 将 [packages/protocol/src/api.ts](../../packages/protocol/src/api.ts) 的 `PROTOCOL_VERSION` 递增至 `21`，在 [packages/protocol/src/desired-state.ts](../../packages/protocol/src/desired-state.ts) 新增可选字段 `adminCopilot?: DesiredAdminCopilotPolicy`，并在 [compose.ts](../../apps/server/src/compose.ts) 的 `ComposeCapabilities` 新增 `adminCopilot: boolean`（`protocol >= 21`）。普通 `member`（非 `kb_manager`）始终不下发该字段，旧版客户端自动裁剪。
 
 ### 7.2 双端自包含插件 `packages/admin-copilot-plugin/`
 
-参照 [packages/knowledge-plugin/](../packages/knowledge-plugin) 工程规范构建（零 `@deepseek-ai/*`、`zod`、`electron` 静态导入，Browser/Node 严格分离）：
+参照 [packages/knowledge-plugin/](../../packages/knowledge-plugin) 工程规范构建（零 `@deepseek-ai/*`、`zod`、`electron` 静态导入，Browser/Node 严格分离）：
 
 1. **Host 侧（`src/host/`）**：
-   - **原生 `ctx.tools` 注册（绕开 POSIX UDS 不兼容与 `denyAllMcp`）**：当 `DesiredState.adminCopilot.enabled === true` 时，通过 `ctx.tools.register` 按需注册 `dsmatrix_admin_*` 工具集，内部复用 [bridge-client.ts](../packages/enterprise-host-plugin/src/bridge-client.ts) 的 `socketPath` 调用 `UserControlBridge` → 服务端 `/v1/admin-agent/tools/*`。权限回收或退出企业模式时经 `ctx.effect()` disposer 自动注销。
+   - **原生 `ctx.tools` 注册（绕开 POSIX UDS 不兼容与 `denyAllMcp`）**：当 `DesiredState.adminCopilot.enabled === true` 时，通过 `ctx.tools.register` 按需注册 `dsmatrix_admin_*` 工具集，内部复用 [bridge-client.ts](../../packages/enterprise-host-plugin/src/bridge-client.ts) 的 `socketPath` 调用 `UserControlBridge` → 服务端 `/v1/admin-agent/tools/*`。权限回收或退出企业模式时经 `ctx.effect()` disposer 自动注销。
    - **Slash 命令与独立 Skill**：通过 `ctx.commands.register({ name: 'admin', ... })` 注册入口，并通过 `ctx.skills.register()` 独立注册运维技能（不挂载在 `actionCards.skillProvider` 下，避免受“个性化推荐”开关误关）。
    - **ActionCard 只读跟踪与跳转**：注册 `action: 'dsmatrix-admin-changeset'`（鸭嘴 `{ safeParse }` 仅收 `{ changeSetId, planDigest }`），`reconcile()` 拉取最新终态并写入回执；**禁用任何端侧 Commit 动作与 `$secret` 载荷传递**。
 2. **Client UI 侧（`src/client/`）**：
@@ -717,7 +717,7 @@ sequenceDiagram
 
 1. **运行态结合答疑**：管理员在 `DSMATRIX_GATEWAY=litellm` 部署下询问：“为什么控制台看不到模型定价页，另外飞书通讯录同步报错 `40004` 怎么处理？”
 2. **检索与精准依据**：右侧整栏结合 L2 运行态特征（`gateway.kind === 'litellm'`）调用 `admin_search_docs({ query: "飞书 40004 litellm 模型目录" })` 与 `admin_read_doc`，依据同版本 `product-kb.json` 明确答复：LiteLLM 模式下模型目录、定价与预算统一由 LiteLLM 管理界面维护；飞书 `40004` 表示通讯录权限范围未设为全部成员导致递归读取根部门失败，并附 `[前往：登录与通讯录 #/identity]` 导航芯片。
-3. **咨询直达配置**：若管理员追问：“开启三员分立后安全管理员还能看知识库文档吗？为迪思矩阵科技有限公司开启三员分立需要准备什么？”右侧依据 [enterprise.zh.md](enterprise.zh.md) 与 L0 权限矩阵说明 `secadmin` 无法访问知识库文档内容，同时自动调用 `admin_inspect_workspace` 体检当前是否已存在活跃的 `sysadmin`、`secadmin` 与 `auditor`；缺角色时输出操作步骤与直达 `#/members` 链接，角色齐备时可直接衔接起草对应变更集并走 L2 Step-Up 确认。
+3. **咨询直达配置**：若管理员追问：“开启三员分立后安全管理员还能看知识库文档吗？为迪思矩阵科技有限公司开启三员分立需要准备什么？”右侧依据 [enterprise.zh.md](../enterprise.zh.md) 与 L0 权限矩阵说明 `secadmin` 无法访问知识库文档内容，同时自动调用 `admin_inspect_workspace` 体检当前是否已存在活跃的 `sysadmin`、`secadmin` 与 `auditor`；缺角色时输出操作步骤与直达 `#/members` 链接，角色齐备时可直接衔接起草对应变更集并走 L2 Step-Up 确认。
 
 ---
 
@@ -752,7 +752,7 @@ sequenceDiagram
 6. **阶段 2 扩展门禁**：
    - `scripts/check-admin-copilot-server.mjs` 追加：`web_managed`/`headless`/`computer_node` 拒签 Commit、`mcp_oauth` Token 调 `POST /v1/devices` 遭拒、`/v1/admin-mcp` 拒收 Cookie 与 `sk-dsmatrix-*`、外部 OAuth 2.1 + PKCE 全流程（含 `/mcp/oauth/callback/*` 与 `dsmatrix://admin/docs/{docId}`）；
    - 新增 `scripts/check-admin-copilot-plugin.mjs`（真实 Loader 树验证 UDS 控制桥工具调用、角色撤销自动注销、`tool.call.toolview` 兜底入口与禁用模型摘要）；
-   - [scripts/check-upstream-cordis-seams.mjs](../scripts/check-upstream-cordis-seams.mjs) 补充 `action-cards` 与 `tool.call.toolview` 契约集成校验。
+   - [scripts/check-upstream-cordis-seams.mjs](../../scripts/check-upstream-cordis-seams.mjs) 补充 `action-cards` 与 `tool.call.toolview` 契约集成校验。
 
 ---
 

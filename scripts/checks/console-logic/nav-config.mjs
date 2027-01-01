@@ -27,7 +27,7 @@ export function registerNavConfigTests() {
       { label: '组织与接入', ids: ['members', 'devices', 'im-bindings'] },
       { label: '自动执行', ids: ['schedules', 'runners'] },
       { label: '安全与合规', ids: ['security', 'audit'] },
-      { label: '系统', ids: ['branding'] },
+      { label: '系统', ids: ['branding', 'runtime-config'] },
     ])
 
     const byId = new Map(NAV.flatMap((g) => g.items).map((item) => [item.id, item]))
@@ -86,5 +86,18 @@ export function registerNavConfigTests() {
     assert.equal(resolveNavItemHref(byId.get('skills'), pendingCounts, { user: sysAdminUser, activePathHash: '#/skills/my-skill' }), '#/skills')
     // On #/approvals (not starting with #/schedules/), warnHref remains #/approvals.
     assert.equal(resolveNavItemHref(byId.get('schedules'), pendingCounts, { user: sysAdminUser, activePathHash: '#/approvals' }), '#/approvals')
+  })
+
+  test('isAllowedOidcIssuer aligns frontend IPv6 ULA, public-domain, and control-plane rules with server policy', async () => {
+    const { isAllowedOidcIssuer } = await import('../../../apps/console/src/page-identity.ts')
+    const intranet = { mode: 'intranet', allowPrivateEndpoints: false, allowedPrivateHosts: [] }
+    const allowAll = { mode: 'allow-all', allowPrivateEndpoints: true, allowedPrivateHosts: [] }
+    assert.equal(isAllowedOidcIssuer('http://fcorp.example.com/oidc', allowAll), false)
+    assert.equal(isAllowedOidcIssuer('http://fdic.gov/oidc', allowAll), false)
+    assert.equal(isAllowedOidcIssuer('http://[fd12:3456:789a::1]:8080/realms/corp', intranet), true)
+    assert.equal(isAllowedOidcIssuer('http://[fd00:ec2::254]/oidc', intranet), false)
+    assert.equal(isAllowedOidcIssuer('http://server.corp.internal:8080/oidc', intranet), true)
+    assert.equal(isAllowedOidcIssuer('http://orchestrator:8091/oidc', intranet), false)
+    assert.equal(isAllowedOidcIssuer('http://dsmatrix-orchestrator.dsmatrix.svc.cluster.local:8091/oidc', intranet), false)
   })
 }

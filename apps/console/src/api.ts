@@ -561,7 +561,7 @@ const ALL_ERROR_DESCRIPTIONS: Record<string, string> = {
   invalid_organization_name: t('请填写 1–120 个字符的组织名称'),
   invalid_allow_personal: t('个人模式设置无效，请刷新页面后重试'),
   invalid_identity_config: t('请完整填写接入所需的必填凭据'),
-  invalid_oidc_issuer: t('OIDC Issuer 须使用 https://；仅本机开发可使用 http:// 回环地址，且不能包含凭据、查询参数或锚点'),
+  invalid_oidc_issuer: t('OIDC Issuer 须使用 https://；仅本机开发或已放行的内网地址可使用 http://，且不能包含凭据、查询参数或锚点'),
   invalid_attributes: t('扩展属性格式有误，键名须以字母开头（仅含字母、数字和 . _ -），单值不超过 256 字符'),
   invalid_oidc_claims: t('OIDC 字段映射配置格式有误，请检查属性名或声明路径'),
   invalid_identity_headers: t('身份头转发规则格式有误，请检查 Header 名称或模板变量'),

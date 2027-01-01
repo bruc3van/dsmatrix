@@ -557,6 +557,12 @@ describe('console full-route browser smoke (24 page modules)', () => {
         await page.getByText('客户端品牌白标', { exact: true }).waitFor()
       })
 
+      // 18b. page-runtime-config.ts (read-only redacted runtime config)
+      await navigateAndVerify('#/runtime-config', '运行配置', async () => {
+        await page.getByText('服务端生效环境变量清单', { exact: true }).waitFor()
+        await page.locator('code.mono', { hasText: 'DSMATRIX_OUTBOUND_POLICY' }).waitFor()
+      })
+
       // 19-22. Phase 1 automation views + IA group verification (Plan A + dynamic warnHref)
       const navSnapshot = await page.evaluate(() => {
         const groups = [...document.querySelectorAll('aside.sidebar nav.nav .nav-group')].map((groupEl) => ({
@@ -878,6 +884,7 @@ describe('console full-route browser smoke (24 page modules)', () => {
         ['#/im-bindings', 'IM bots'],
         ['#/workspaces', 'Endpoints & workspaces'],
         ['#/branding', 'Branding & Customization'],
+        ['#/runtime-config', 'Runtime configuration'],
       ]) {
         await navigateAndVerify(enRoute, enHeading)
       }

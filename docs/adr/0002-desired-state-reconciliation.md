@@ -40,7 +40,7 @@
 
 指纹只在服务端计算和保存，不进签名文档，协议不变。
 
-## 修订（2.0）
+## 修订（2.0–2.3）
 
-- 对账器代码位置迁至 `src/pro/enterprise/reconcile.ts`。
-- 除更新 `cordis.patch.yml` 末尾托管块外，同步生成只读 `enterprise-locked.patch.yml` 覆盖文件以及带会话 HMAC-SHA256 签名的 `DSH_DESKTOP_PLUGIN_POLICY` 插件策略缓存。
+- 2.0：对账器迁至 `src/pro/enterprise/reconcile.ts`，除更新 `cordis.patch.yml` 末尾托管块外，同步生成只读 `enterprise-locked.patch.yml` 覆盖文件以及带会话 HMAC-SHA256 签名的 `DSH_DESKTOP_PLUGIN_POLICY` 插件策略缓存。
+- 2.3：多 Profile 纯 Node 对账核心抽离至独立 workspace 包 `packages/runtime-reconciler/`（`@dsmatrix/runtime-reconciler/reconcile`），由桌面端、`dsmatrix-runner` 与 `dsmatrix-web` 共用，`src/pro/enterprise/reconcile.ts` 保留重导出入口。

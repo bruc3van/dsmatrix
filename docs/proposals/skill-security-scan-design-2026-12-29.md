@@ -1,9 +1,9 @@
 # DSMatrix Skill 安全扫描引擎与供应链准入集成计划
 
-- 日期：2026-12-29
-- 状态：已盲审修订定稿，待分阶段实施（已合入双视角独立盲审与 74 个内置 Skill 实测修订项）
-- 基线版本：`v2.3.0-rc.7`（提交 `495f9d7`，`PROTOCOL_VERSION = 18`、`Migration 43`；本计划 M1–M4 保持 `PROTOCOL_VERSION = 18` 不变，数据库顺延至 `Migration 44`）
-- 关联文档：[企业安全护栏与网关防泄漏技术设计](security-guardrails-design.md)、[企业部署指南](enterprise.zh.md)、[统一前端与 UI 设计规范](ui-design-guide.md)、[ADR-0002](adr/0002-desired-state-reconciliation.md)、[ADR-0003](adr/0003-signatures-and-device-proof.md)、[ADR-0004](adr/0004-hard-and-soft-controls.md)、[ADR-0005](adr/0005-portable-storage-tenant-id.md)
+- 日期：2026-12-29（基线复核：2027-01-01）
+- 状态：已盲审修订定稿，待分阶段实施（尚未实施，归属 [roadmap.md](../roadmap.md) P1）
+- 基线与实施前注意：初版基于 `v2.3.0-rc.7`（`PROTOCOL_VERSION = 18`、`Migration 43`）；当前代码已演进至 `v2.3.0`（`PROTOCOL_VERSION = 20`、`Migration 47`），原预留的 `Migration 44` 已被占用，实施时须顺延至最新可用迁移号，并复核已模块化的 `packages/security-policy/src/{command-inline,dlp-normalize}.ts` 与 `apps/console/src/page-security-helpers.ts`。
+- 关联文档：[企业安全护栏与网关防泄漏技术设计](../archive/security-guardrails-design.md)、[企业部署指南](../enterprise.zh.md)、[统一前端与 UI 设计规范](../ui-design-guide.md)、[ADR-0002](../adr/0002-desired-state-reconciliation.md)、[ADR-0003](../adr/0003-signatures-and-device-proof.md)、[ADR-0004](../adr/0004-hard-and-soft-controls.md)、[ADR-0005](../adr/0005-portable-storage-tenant-id.md)
 
 ---
 
@@ -11,7 +11,7 @@
 
 ### 1.1 DSMatrix 现有 Skill 校验基线与能力缺口
 
-DSMatrix 已建立覆盖服务端网关与端侧工具流水线的运行时安全护栏（见[企业安全护栏与网关防泄漏技术设计](security-guardrails-design.md)），但在 **Skill 供应链准入与全生命周期治理阶段**仍存在缺口。结合 `packages/protocol/src/skill-package.ts`、`apps/server/src/market.ts`、`apps/server/src/compose.ts` 与 `apps/server/src/app.ts` 源码核查，现行实现覆盖范围与短板如下：
+DSMatrix 已建立覆盖服务端网关与端侧工具流水线的运行时安全护栏（见[企业安全护栏与网关防泄漏技术设计](../archive/security-guardrails-design.md)），但在 **Skill 供应链准入与全生命周期治理阶段**仍存在缺口。结合 `packages/protocol/src/skill-package.ts`、`apps/server/src/market.ts`、`apps/server/src/compose.ts` 与 `apps/server/src/app.ts` 源码核查，现行实现覆盖范围与短板如下：
 
 1. **现有入包校验边界（`packages/protocol/src/skill-package.ts`）**：
    - 已具备纯 ES2022 零依赖 ZIP 解包防护（拒绝目录穿越、符号链接、加密压缩包、ZIP 炸弹与非 UTF-8 二进制文件），强制忽略 `.pyc`/`.pyo` 编译产物，单包限制为最多 200 个文件、单文件 512 KiB、总字符数 2,000,000。
@@ -30,7 +30,7 @@ DSMatrix 已建立覆盖服务端网关与端侧工具流水线的运行时安�
    - 全部写入入口：`POST /v1/skills/submissions`（员工投稿）、`PUT /admin/api/skills/:id`（含 `createOnly: true` 走 `createSkill` 分支）、`POST /admin/api/skills/batch`（批量导入）、`POST /admin/api/skill-submissions/:id/approve`（投稿审批上架）、`POST /admin/api/office-skills/seed` 与 `POST /admin/api/preset-skills/seed`（内置库入库同步补录报告）、**`POST/PUT /admin/api/profiles*` 及版本 `rollback`/`restore` 中的场景包内联 `spec.skills[]`**。
    - 下发期闭环：`market.forPerson()`、`compose.ts`、`composeForRun()`、`skillBundleFor()` 及 `GET /v1/skills/bundles/:sha256` 强制过滤处于隔离态（`security_status = 'quarantined'`）的 Skill，并在豁免过期/撤销或重扫转阻断后触发设备侧自动移除。
    - 长期收敛规划：按 `AGENTS.md` G9 分级兼容路径，在后续大版本中逐步废弃场景包内联 `ProfileSpec.skills`，统一收口至 `skillLibrary` 引用。
-2. **端侧信任边界声明（遵循 [ADR-0004](adr/0004-hard-and-soft-controls.md)）**：
+2. **端侧信任边界声明（遵循 [ADR-0004](../adr/0004-hard-and-soft-controls.md)）**：
    - 文件模式 `managed.json`、工作区本地 Skill、本机已有同名非托管 Skill（`packages/runtime-reconciler/src/reconcile.ts` 对账跳过覆盖保留本地副本）及个人模式内置市场不经过管理服务端准入扫描，由端侧运行期软护栏（能力域禁用、敏感路径读保护、MITRE 命令分类、网络出站策略与输出 DLP 清洗）兜底防护。
 3. **现网 `detectSecretFindings` 与新引擎分工**：
    - `apps/server/src/market.ts` 的 `submitSkill` 中保留“敏感文件名（`.env`/`id_rsa` 等）+ PEM 私钥头”作为不可豁免 L0 硬底线（继续返回 `400 sensitive_skill_file` 并保持既有 `scripts/check-skill-submissions.mjs` 兼容性）。
@@ -75,7 +75,7 @@ DSMatrix 已建立覆盖服务端网关与端侧工具流水线的运行时安�
    - 单包 L1 超时硬上限收紧至 **500 ms**（批量导入单批总超时 **10 s**）；小于 `64 KiB` 的单包允许走受限同步快路径，中大型包（`>= 64 KiB`）与批量导入统一调度至有界 `worker_threads` 工作池（默认 `min(2, cpus)` 个 Worker，超时强杀重启），严禁在数据库事务内执行扫描。
    - 单报告硬体积上限：最多保留 **200 条 findings**，单条 `evidenceSnippet <= 240` 字符，`sarif_json <= 512 KiB`（超限截断并置 `truncated: true`）。
 5. **全量出口脱敏防线**：所有类别的 `evidenceSnippet`、消息字段、SARIF `region.snippet.text` 在汇总落库与导出前，以及 L2 语义复核将待审 Skill 发往任何模型上游前，必须统一经 `dlp.ts` 高置信规则脱敏，阻断真实凭据经报告或公有云 LLM 泄漏。
-6. **双库可移植性与三员分立（[ADR-0005](adr/0005-portable-storage-tenant-id.md)）**：新增表全部含 `tenant_id`，使用 PostgreSQL 与 SQLite 可移植子集，所有 `BIGINT` 字段读取统一经 `Number(...)` 转换；策略配置与豁免操作严格以能力位 `canManageSecurity` 鉴权。
+6. **双库可移植性与三员分立（[ADR-0005](../adr/0005-portable-storage-tenant-id.md)）**：新增表全部含 `tenant_id`，使用 PostgreSQL 与 SQLite 可移植子集，所有 `BIGINT` 字段读取统一经 `Number(...)` 转换；策略配置与豁免操作严格以能力位 `canManageSecurity` 鉴权。
 
 ### 2.2 总体架构图
 
@@ -496,7 +496,7 @@ export interface TenantSkillScanPolicy {
 
 ## 五、控制台界面与端侧体验衔接
 
-全部控制台改动严格遵守[统一前端与 UI 设计规范](ui-design-guide.md)（仅用 `--dsw-alias-*` / `--dsw-radius-*` 令牌、中性描边 `0.5px`、零 HTML 内联 `style`、`zh`/`en` 全量双语，使用 `apps/console/src/ui.ts` 真实基元 `badge()`、`switchControl()`、`segmentedControl()`、`select()`，禁用裸 `h('select')` 与原生 `title`，提示使用 `data-tooltip`）：
+全部控制台改动严格遵守[统一前端与 UI 设计规范](../ui-design-guide.md)（仅用 `--dsw-alias-*` / `--dsw-radius-*` 令牌、中性描边 `0.5px`、零 HTML 内联 `style`、`zh`/`en` 全量双语，使用 `apps/console/src/ui.ts` 真实基元 `badge()`、`switchControl()`、`segmentedControl()`、`select()`，禁用裸 `h('select')` 与原生 `title`，提示使用 `data-tooltip`）：
 
 1. **Skill 详情页、投稿审核弹窗与批量导入弹窗（`apps/console/src/page-skills.ts`）**：
    - 挂载点对齐现网结构：Skill 编辑与详情页为独立路由 **`#/skills/:id`（`renderDetail`）**，投稿审核（`reviewSubmissionDialog`）与批量导入（`batchImportSkillsDialog`）为 `<dialog>`（R28）。

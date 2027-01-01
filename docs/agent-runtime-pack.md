@@ -1,7 +1,7 @@
 # Agent 离线运行时（Python + 办公库）架构说明
 
-- 状态：现行实现（对齐 `v2.2.0` / `PROTOCOL_VERSION = 13`）
-- 关联文档：[ADR-0010](adr/0010-agent-runtime-pack.md)、[桌面客户端架构](desktop-client-architecture.zh.md)、[实机手工验收清单](agent-runtime-acceptance.md)
+- 状态：现行实现（对齐 `v2.3.0` / `PROTOCOL_VERSION = 20`，锁定上游 `Python 3.12.14`、`Node 24.22.3`）
+- 关联文档：[ADR-0010](adr/0010-agent-runtime-pack.md)、[全栈架构总览](architecture.zh.md)、[桌面客户端架构](desktop-client-architecture.zh.md)
 
 > **架构演进说明**：[ADR-0010](adr/0010-agent-runtime-pack.md) 早期采用主安装包内附独立运行时 `.zip` 并在首次启动后台解压至 `<clientHome>/runtimes/agent/` 的方案。随着桌面底座迁至 `upstream/deepseek-harness`，内置运行时已收敛为上游统一的 `primary-runtime` 并在打包阶段扩展办公依赖；企业自定义运行时包保留按需下载、SHA-256 校验与 `DSH_PRIMARY_RUNTIME` 覆盖链路。
 
@@ -70,7 +70,7 @@
 ### 4.1 协议与服务端托管
 
 - **协议支持**：`DesiredState.agentRuntime`（`packages/protocol/src/desired-state.ts`）包含 `python: 'bundled' | 'local-first'` 与按平台索引的 `packages`。自 `PROTOCOL_VERSION = 13`（`v2.2.0`）起，`AGENT_RUNTIME_PLATFORMS` 覆盖 `win-x64`、`mac-arm64`、`mac-x64`、`linux-x64` 四平台；向 `protocol <= 12` 的旧版客户端下发时，服务端 [apps/server/src/compose.ts](../apps/server/src/compose.ts) 通过 `ComposeCapabilities.extendedRuntimePlatforms` 自动裁剪 `mac-x64` 与 `linux-x64`。
-- **服务端接口**：管理员在控制台「设备与分发 → 客户端与运行时」通过 `/admin/api/runtime-packs` 上传归档包，客户端经 `/v1/runtime-packs/:sha256/:filename` 拉取。
+- **服务端接口**：管理员在控制台「终端与工作区 → 版本与升级」（`#/updates`）通过 `/admin/api/runtime-packs` 上传归档包（默认单包上限 `512 MiB`，可通过 `DSMATRIX_RUNTIME_PACK_MAX_MB` 配置至 `1024 MiB`），客户端经 `/v1/runtime-packs/:sha256/:filename` 拉取。
 
 ### 4.2 客户端安装与防逃逸校验（`installEnterpriseCustomRuntime`）
 
@@ -80,13 +80,31 @@
 
 ### 4.3 终端状态上报与旧目录清理
 
-- **状态上报（`buildDeviceAgentRuntimeReport`）**：向服务端上报 `pythonKind`（`bundled` / `local` / `placeholder` / `missing`）、`pythonVersion`、`installedVersion`、`bundledVersion`、`mode`、`trust`（企业自定义包为 `org-pinned`，内置四平台有效包为 `official-signed`）、`integrity`（`ok` / `none`）与 `officeLibraries`（`ready` / `partial` / `unavailable` / `unknown`），并在管理控制台「终端与工作区 → 设备」列表与详情抽屉中呈现运行时策略与办公库状态。
+- **状态上报（`buildDeviceAgentRuntimeReport`）**：向服务端上报 `pythonKind`（`bundled` / `local` / `placeholder` / `missing`）、`pythonVersion`、`installedVersion`、`bundledVersion`、`mode`、`trust`（企业自定义包为 `org-pinned`，内置四平台有效包为 `official-signed`）、`integrity`（`ok` / `none`）与 `officeLibraries`（`ready` / `partial` / `unavailable` / `unknown`），并在管理控制台「终端与工作区 → 本机设备」（`#/devices`）列表与详情抽屉中呈现运行时策略与办公库状态。
 - **旧版残留清理**：`inspectLegacyAgentRuntime` 与 `cleanupLegacyAgentRuntime` 检测早期版本遗留的 `<clientHome>/runtimes/agent/` 目录，在设置页提供一键清理释放磁盘空间。
 
 ---
 
 ## 5. 已知边界与维护约束
 
-1. **外部文档转换工具**：运行时不包含 LibreOffice（`soffice`）与 Poppler（`pdftoppm`），依赖此类外部二进制的公式重算或页面转图能力需宿主机另行安装。
+1. **外部文档转换工具**：桌面端 `primary-runtime` 不包含 LibreOffice（`soffice`）与 Poppler（`pdftoppm`），依赖此类外部二进制的公式重算或页面转图能力需宿主机另行安装；云端执行面镜像（`dsmatrix-web`、`dsmatrix-virtual-desktop`、`dsmatrix-runner`）基于独立 `/opt/dsmatrix-venv` 与 `/opt/dsmatrix-node-libs` 构建，已默认内置 LibreOffice 与 `poppler-utils`。
 2. **沙箱只读限制**：在默认 `workspace-write` 沙箱模式下，运行时目录可读可执行但不可写入；Agent 命令无法向内置 `site-packages` 执行 `pip install`，`matplotlib` 首次绘图会在系统临时目录建立字体缓存。
 3. **依赖升级流程**：更新 Python 或 Node 办公库时，修改 `runtime-packs/agent/requirements.in` 或 `package.json`，重新生成 `requirements.lock`（带 `--generate-hashes`）与 `pnpm-lock.yaml`，并执行 `pnpm run check:pro` 与打包冒烟验证。
+
+---
+
+## 6. 发版前实机手工验收清单
+
+用于在正式发版前验证依赖真实操作系统、沙箱令牌、macOS 签名/TCC 与交互会话的边界行为：
+
+1. **通用冒烟（全四平台）**
+   - 在「桌面设置 → 运行环境」（企业模式「企业工作台 → 工作台设置 → 运行环境」）确认显示内置 Python `3.12.14` 且办公库就绪；在会话中核对解释器指向 `primary-runtime/dependencies/python/`（或 `<clientHome>/runtimes/custom-agent/`），且 `PYTHONNOUSERSITE=1`、`PYTHONDONTWRITEBYTECODE=1`、`PYTHONUTF8=1`、`MPLBACKEND=Agg` 均已注入。
+   - 在有本机 Python 3.10+ 的机器上验证个人模式 `local-first` / `bundled` 切换及 `desktop-agent-runtime.patch.yml` 写入/清理；构造 `<clientHome>/runtimes/agent/` 残留目录后验证设置页一键清理。
+2. **企业托管与四平台自定义包**
+   - 在 `win-x64` / `mac-arm64` / `mac-x64` / `linux-x64` 加入服务端（默认 `bundled`），在控制台「终端与工作区 → 本机设备」（`#/devices`）核对 `pythonKind: bundled`、`trust: official-signed`、`integrity: ok` 与 `officeLibraries: ready`；切至 `local-first` 时验证端侧可按需启用内置共存。
+   - 在「终端与工作区 → 版本与升级」（`#/updates`）上传合法 `.zip`/`.tar.gz` 绑定场景包并验证 `<clientHome>/runtimes/custom-agent/` 激活与 `trust: org-pinned`；用错误 SHA-256 或越界路径/符号链接归档执行负向拒绝验证。
+   - 用 `v2.1.3`（`PROTOCOL_VERSION = 12`）客户端连接配置了 `mac-x64` / `linux-x64` 包的 `console-v2.3.0` 服务端，验证向下兼容裁剪无报错。
+3. **分平台环境专项**
+   - **Windows x64（无本机 Python）**：全程不触发 Microsoft Store `python.exe` 弹窗；`Path` 大小写下内置 Python 优先级正确；默认 `workspace-write` 沙箱下用 Python（`pandas`/`openpyxl`/`python-docx`/`reportlab`/`matplotlib`）与 Node（`docx`/`pptxgenjs`/`pdf-lib`/`sharp`）正常落盘且运行时目录只读。
+   - **macOS（未装 Xcode CLT）**：不弹出 CLT 安装框；拖入 `/Applications` 后运行原生扩展不触发 Gatekeeper 拦截，内嵌 `DSH Computer Use.app` 封条与固定自签名完整；授权「文稿」后内置 `python3` 访问 `~/Documents` 不重复弹 TCC 授权框。
+   - **Linux x64（Ubuntu 24.04+，开启 `apparmor_restrict_unprivileged_userns=1`）**：分别验证 `.deb` 与 `AppImage` 启动、办公库运行及控制台上报 `linux-x64` 状态。

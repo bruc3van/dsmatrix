@@ -156,7 +156,8 @@ export function probeWorkspaceHttpOnce(
       ...(trustedHost !== undefined && trustedHost !== '' ? { headers: { host: trustedHost } } : {}),
     }, (res) => {
       const status = res.statusCode ?? 0
-      res.resume()
+      res.once('error', () => undefined)
+      res.destroy()
       finishResolve({ ready: isWorkspaceReadyProbeStatus(status), status })
     })
     if (signal !== undefined) {

@@ -20,3 +20,8 @@
 - Windows x64 与 macOS arm64 安装包体积增加约 100–130 MB，导入后用户数据目录占用约 250–270 MB。
 - macOS x64（Intel）与 Linux x64 不随包附带离线 Python 运行时，继续使用本机 Python（企业可通过期望状态 `agentRuntime.packages` 按需分发自定义包）。
 - 不包含 LibreOffice / Poppler，依赖 `soffice` 或 `pdftoppm` 的公式重算、缩略图渲染与格式转换仍需额外安装系统工具。
+
+## 修订（2.0–2.3）
+
+- **2.0 收敛至统一 `primary-runtime`**：原 `resources/agent-runtime/` 独立 zip + 后台解压至 `<clientHome>/runtimes/agent/` 方案已废弃（旧目录仅保留一键清理）；改为打包期由 `scripts/extend-primary-runtime.mjs` 原地扩展上游 `primary-runtime`（当前锁定 `Python 3.12.14` 与 `Node 24.22.3`）并覆盖全四平台（`win-x64`、`mac-arm64`、`mac-x64`、`linux-x64`）。
+- **2.2–2.3 四平台自定义包与共存切换**：`agentRuntime.packages` 扩展至全部四平台（安全校验后解压至 `<clientHome>/runtimes/custom-agent/`）；企业模式默认 `bundled`，在组织配置 `local-first` 时支持端侧按需启用内置办公库共存；云端工作区与无头 Runner 容器内置独立 `/opt/dsmatrix-venv` 且额外包含 LibreOffice 与 Poppler。现行实现细则见 [agent-runtime-pack.md](../agent-runtime-pack.md)。

@@ -27,7 +27,7 @@
 - **要求**：
   - 语法、导入边界、特定文本模式等无需语义裁决的规则，优先接入 `scripts/run-ci-checks.mjs` 的 `STATIC_TASKS` 或 `.oxlintrc.json`。
   - 基线清单只减不增：常规检查默认拒绝新增违规与残留已消除的过期基线条目（消除存量违规后须运行 `--prune` 收紧基线，仅显式传入 `--allow-stale` 时放行过期条目），审查拒绝向基线新增条目。
-- **现有基线门禁**：`pnpm run check:empty-catch`、`pnpm run check:no-unknown-casts`。
+- **现有基线门禁**：`pnpm run check:empty-catch`、`pnpm run check:no-unknown-casts`、`pnpm run check:file-size`（基线位于 `scripts/file-size.baseline.json`）。
 
 <a id="g4"></a>
 ### G.4：只存储权威状态，通过函数或方法计算派生值

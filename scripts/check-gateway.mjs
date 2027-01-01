@@ -1047,14 +1047,34 @@ try {
     ]) {
       assert.throws(() => parseAllowedPrivateHosts(bad), /DSMATRIX_ALLOWED_PRIVATE_HOSTS/, `must reject invalid entry ${bad}`)
     }
-    for (const metaIp of ['169.254.169.254', '169.254.170.2', '100.100.100.200', 'fd00:0ec2::254%eth0', '0:0:0:0:0:ffff:169.254.169.254', '::ffff:a9fe:a9fe', '64:ff9b::169.254.169.254', '2002:a9fe:a9fe::1']) {
+    for (const metaIp of [
+      '169.254.169.254', '169.254.170.2', '100.100.100.200', 'fd00:0ec2::254%eth0',
+      '0:0:0:0:0:ffff:169.254.169.254', '::ffff:a9fe:a9fe', '64:ff9b::169.254.169.254',
+      '64:ff9b:1::169.254.169.254', '2002:a9fe:a9fe::1', '2001:0:4136:e378:8000:63bf:5601:5601',
+    ]) {
       assert.equal(isCloudMetadataIp(metaIp), true, `must detect metadata IP ${metaIp}`)
     }
-    // intranet mode allows RFC1918 while strictly blocking loopback, cloud metadata, and control-plane sidecars.
+    // intranet mode allows RFC1918 while strictly blocking loopback, cloud metadata, IPv6 transition/deprecated ranges, and control-plane sidecars (including K8s FQDN, Compose net, dynamic config).
     await assert.doesNotReject(() => assertSafeOutboundUrl('http://10.1.2.3:8000/v1', { outboundPolicy: 'intranet' }))
     await assert.rejects(() => assertSafeOutboundUrl('http://127.0.0.1:8080/v1', { outboundPolicy: 'intranet' }), /blocked_outbound_host|blocked address/u)
     await assert.rejects(() => assertSafeOutboundUrl('http://169.254.169.254/latest', { outboundPolicy: 'intranet' }), /blocked_outbound_host|blocked address/u)
+    await assert.rejects(() => assertSafeOutboundUrl('http://[64:ff9b:1::127.0.0.1]:8080/v1', { outboundPolicy: 'intranet' }), /blocked_outbound_host|blocked address/u)
+    await assert.rejects(() => assertSafeOutboundUrl('http://[2001:0:4136:e378:8000:63bf:5601:5601]/latest', { outboundPolicy: 'intranet' }), /blocked_outbound_host|blocked address/u)
+    await assert.rejects(() => assertSafeOutboundUrl('http://[fec0::1]:8080/v1', { outboundPolicy: 'intranet' }), /blocked_outbound_host|blocked address/u)
+    await assert.rejects(() => assertSafeOutboundUrl('http://[100::1]:8080/v1', { outboundPolicy: 'intranet' }), /blocked_outbound_host|blocked address/u)
     await assert.rejects(() => assertSafeOutboundUrl('http://orchestrator:8091/v1', { outboundPolicy: 'intranet' }), /control-plane/u)
+    await assert.rejects(() => assertSafeOutboundUrl('http://dsmatrix-orchestrator.dsmatrix.svc.cluster.local:8091/v1', { outboundPolicy: 'intranet' }), /control-plane/u)
+    await assert.rejects(() => assertSafeOutboundUrl('http://orchestrator.dsmatrix_dsmatrix-app-net:8091/v1', { outboundPolicy: 'intranet' }), /control-plane/u)
+    await assert.rejects(() => assertSafeOutboundUrl('http://acme-pg:5432/', { outboundPolicy: 'intranet', databaseUrl: 'postgres://u:p@acme-pg:5432/db' }), /control-plane/u)
+    await assert.rejects(() => assertSafeOutboundUrl('http://acme-orch.dsmatrix_dsmatrix-app-net:8091/v1', { outboundPolicy: 'intranet', orchestrator: { url: 'http://acme-orch:8091' } }), /control-plane/u)
+    await assert.rejects(() => assertSafeOutboundUrl('http://acme-orch:8091/v1', { outboundPolicy: 'intranet', orchestrator: { url: 'http://acme-orch.dsmatrix.svc.cluster.local:8091' } }), /control-plane/u)
+
+    // Public DSMATRIX_UPSTREAM_URL must NOT pollute allowedPrivateHosts.
+    const pubUpstreamCfg = loadConfig({
+      DSMATRIX_PUBLIC_URL: 'https://dsmatrix.example.com', DSMATRIX_SERVER_SECRET: 'p'.repeat(40),
+      DSMATRIX_GATEWAY: 'direct', DSMATRIX_UPSTREAM_URL: 'https://api.deepseek.com/v1', DSMATRIX_UPSTREAM_KEY: 'sk-pub-test',
+    })
+    assert.equal(pubUpstreamCfg.allowedPrivateHosts, undefined, 'public DSMATRIX_UPSTREAM_URL must not enter allowedPrivateHosts')
 
     const allowedPort = upstream.address().port
     const blockedPort = vendor.address().port
@@ -1081,6 +1101,19 @@ try {
       }
       const cat = (await scopedAdmin('GET', '/admin/api/catalog')).body
       assert.deepEqual(cat.outboundPolicy, { mode: 'public', allowPrivateEndpoints: false, allowedPrivateHosts: [`127.0.0.1:${String(allowedPort)}`] })
+
+      // Verify GET /admin/api/runtime-config returns redacted snapshot with zero secret plaintext.
+      const rtRes = await scopedAdmin('GET', '/admin/api/runtime-config')
+      assert.equal(rtRes.status, 200)
+      assert.equal(rtRes.body.schemaVersion, 1)
+      assert.equal(rtRes.body.summary.outboundPolicy, 'public')
+      assert.equal(rtRes.body.summary.gatewayKind, 'direct')
+      const rtJson = JSON.stringify(rtRes.body)
+      assert.equal(rtJson.includes('z'.repeat(40)), false, 'runtime-config must never leak DSMATRIX_SERVER_SECRET')
+      assert.equal(rtJson.includes('sk-upstream-real'), false, 'runtime-config must never leak DSMATRIX_UPSTREAM_KEY')
+      assert.equal(rtJson.includes('scoped-bootstrap'), false, 'runtime-config must never leak DSMATRIX_BOOTSTRAP_TOKEN')
+      assert.equal(rtRes.body.items.find(i => i.key === 'DSMATRIX_UPSTREAM_KEY')?.effectiveValue, 'configured')
+      assert.equal(rtRes.body.items.find(i => i.key === 'DSMATRIX_ALLOWED_PRIVATE_HOSTS')?.source, 'derived')
 
       const okProbe = (await scopedAdmin('POST', '/admin/api/catalog/upstreams/test', { baseUrl: `http://127.0.0.1:${String(allowedPort)}/v1`, apiKey: 'sk-upstream-real' })).body
       assert.equal(okProbe.ok, true, 'allowlisted host:port probe must succeed')

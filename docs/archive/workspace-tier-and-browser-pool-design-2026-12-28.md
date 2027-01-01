@@ -1,9 +1,9 @@
 # 托管工作区弹性档位治理、Agent 自主升档与池化隔离浏览器技术方案
 
 - 日期：2026-12-28
-- 状态：待实施（经代码基线与上游 dsh-v0.4.0-rc.1 审查修订）
-- 基线版本：`v2.3.0-rc.3` / `console-v2.3.0-rc.3`（当前工作树基线 `0bb4048`，上游 `dsh-v0.4.0-rc.1` / `a27af8b272`，`PROTOCOL_VERSION = 17`、`Migration 39`；本方案演进至 `PROTOCOL_VERSION = 18`、`Migration 40`）
-- 关联文档：[统一执行节点、Web 工作台与自主任务调度技术设计](unified-execution-and-automation-design.md)、[企业安全护栏与网关防泄漏技术设计](security-guardrails-design.md)、[统一前端与 UI 设计规范](ui-design-guide.md)、[ADR-0003](adr/0003-signatures-and-device-proof.md)、[ADR-0004](adr/0004-hard-and-soft-controls.md)、[ADR-0005](adr/0005-portable-storage-tenant-id.md)
+- 状态：已实施并归档（已在 `v2.3.0` 完整落地；现行执行面总览见 [unified-execution-and-automation-design.md](unified-execution-and-automation-design.md)）
+- 实现演进备注：`v2.3.0` 后续在此方案基础上完成了上游升级至 `dsh-v0.4.0-rc.2`、全链路容器非 root `10001:10001` 与 `dsmatrix-*` 命名统一、工作区主目录持久化至 `/data/workspace/home`、`Migration 44` 持久化 `browser_sessions` 表支持多实例、`Migration 47` 孤卷宽限表 `workspace_volume_gc_state` 及 `DSMATRIX_OUTBOUND_POLICY` / `DSMATRIX_ALLOWED_PRIVATE_HOSTS` 细粒度出站控制。
+- 关联文档：[统一执行节点、Web 工作台与自主任务调度技术设计](unified-execution-and-automation-design.md)、[企业安全护栏与网关防泄漏技术设计](security-guardrails-design.md)、[统一前端与 UI 设计规范](../ui-design-guide.md)、[ADR-0003](../adr/0003-signatures-and-device-proof.md)、[ADR-0004](../adr/0004-hard-and-soft-controls.md)、[ADR-0005](../adr/0005-portable-storage-tenant-id.md)
 
 ---
 
@@ -161,7 +161,7 @@ flowchart TB
 
 ### 3.3 数据库增量迁移（`apps/server/src/migrations.ts` — Migration 40）
 
-遵循 [ADR-0005](adr/0005-portable-storage-tenant-id.md)，仅使用 PostgreSQL 与 SQLite 可移植子集：
+遵循 [ADR-0005](../adr/0005-portable-storage-tenant-id.md)，仅使用 PostgreSQL 与 SQLite 可移植子集：
 
 ```sql
 ALTER TABLE web_workspaces ADD COLUMN kind_locked_by_admin INTEGER NOT NULL DEFAULT 0;
@@ -309,7 +309,7 @@ sequenceDiagram
 
 ### 5.2 服务端网关鉴权、会话强绑定与硬 DLP（`apps/server`）
 
-`web` 工作区与无头 `runner` 统一经 `apps/server` 的 `/v1/browser/*` 网关访问浏览器池，采用与 [ADR-0003](adr/0003-signatures-and-device-proof.md) 一致的硬件/进程证明鉴权，消除对组织网关模型密钥（`sk-dsmatrix-*`）是否签发的耦合：
+`web` 工作区与无头 `runner` 统一经 `apps/server` 的 `/v1/browser/*` 网关访问浏览器池，采用与 [ADR-0003](../adr/0003-signatures-and-device-proof.md) 一致的硬件/进程证明鉴权，消除对组织网关模型密钥（`sk-dsmatrix-*`）是否签发的耦合：
 
 1. **双通道强身份鉴权**：
    - **托管工作区与设备运行**：由容器内 `enterprise-host-plugin` 经本地 `ControlBridge`（`UserControlBridge` / `DeviceRunBridge`）携带 Ed25519 设备证明请求服务端 `/v1/browser/*`；
@@ -376,7 +376,7 @@ export interface WorkspaceTierSpec {
 
 ## 七、控制台、网页工作台与桌面客户端界面变更
 
-全部界面严格遵循 [docs/ui-design-guide.md](ui-design-guide.md) 的 `--dsw-*` 语义令牌、控件选型红线（表单待保存项使用 `Checkbox` / `SegmentedControl`，立即生效二态项使用 `Switch`）与 `zh`/`en` 双语规范：
+全部界面严格遵循 [docs/ui-design-guide.md](../ui-design-guide.md) 的 `--dsw-*` 语义令牌、控件选型红线（表单待保存项使用 `Checkbox` / `SegmentedControl`，立即生效二态项使用 `Switch`）与 `zh`/`en` 双语规范：
 
 ### 7.1 管理控制台（`apps/console`）
 

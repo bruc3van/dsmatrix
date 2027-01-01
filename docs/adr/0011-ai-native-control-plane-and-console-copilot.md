@@ -1,11 +1,11 @@
 # 0011：AI-Native 控制面变更集、零模型接触密钥注入与控制台原生配置整栏
 
 日期：2027-01-01
-状态：提议中（已通过源码级双盲审修订）
+状态：提议中（已通过源码级双盲审修订；L0 环境变量目录 `env-catalog.ts`、`check-env-catalog.mjs` 与 L2 只读运行配置 `#/runtime-config` 铺垫已在 `2.3.0` 先期落地，其余变更集与 Copilot 整栏待阶段 1 实施）
 
 ## 背景
 
-管理控制台底层包含 32 条路由、25 个功能页及 18 类配置实体。新部署实例从零到桌面端基础可用需跨 6 个菜单串联配置，跑通无人值守自动化与 IM 派单需跨 10–12 个菜单串联配置。现有半自动化机制缺少跨实体原子事务与变更前影响面推演；同时，企业在服务器部署服务端时往往无法安装桌面客户端，且默认 Docker Compose 部署（`server + postgres`）不含可选的 `@dsmatrix/orchestrator` 云端工作区容器。
+管理控制台底层包含 34 条路由、26 个功能页及 18 类配置实体。新部署实例从零到桌面端基础可用需跨 6 个菜单串联配置，跑通无人值守自动化与 IM 派单需跨 10–12 个菜单串联配置。现有半自动化机制缺少跨实体原子事务与变更前影响面推演；同时，企业在服务器部署服务端时往往无法安装桌面客户端，且默认 Docker Compose 部署（`server + postgres`）不含可选的 `@dsmatrix/orchestrator` 云端工作区容器。
 
 源码级安全与工程核查进一步确认了五项约束：同源 `<iframe>` 在浏览器同源策略（SOP）下会击穿 `dsmatrix_console` Cookie 与父窗口密文隔离；POSIX 环境下 `UserControlBridge` 为 `0o600` Unix Domain Socket 而上游 MCP HTTP 传输不支持 UDS；`store.ts` / `audit.ts` 禁止嵌套事务且要求 `READ COMMITTED` + 先行 `lockAuditChain`；`gateway_requests` 全量聚合不隔离虚拟主体；存量控制台核心文件受 `check:file-size` 棘轮严格锁定。
 
@@ -34,4 +34,4 @@
 - 阶段 1（保持 `PROTOCOL_VERSION = 20`，新增 `Migration 48`）即在单机与集群同构交付纯净原生右侧整栏、`ConfigSnapshotReader` 无锁仿真、RFC 6902 独立预览、`dual_role` 双签、全主体 Step-Up 与三网关模式支持，并同步完成核心 8 域路由薄委托收口。
 - 阶段 2（`PROTOCOL_VERSION = 21`，新增 `Migration 49`）补齐全量 18 类配置域、端侧原生 `ctx.tools` 插件（含打包、锁定与架构边界名单更新）、外部 OAuth 2.1 `/v1/admin-mcp` 及 `im-gateway` 待办提醒，须按先服务端、后桌面客户端顺序发布。
 - 每次新增公开路由、环境变量、错误码或控制面动作时，须同步维护元数据或对应 `docs/product-guide/` 主题页以通过 `check:product-kb` 门禁；服务端镜像体积预计增加约 150–350 KB。
-- 详细架构与验证门禁见 [AI-Native 控制面、变更集治理与控制台原生配置整栏技术方案](../ai-native-control-plane-design-2027-01-01.md)。
+- 详细架构与验证门禁见 [AI-Native 控制面、变更集治理与控制台原生配置整栏技术方案](../proposals/ai-native-control-plane-design-2027-01-01.md)。
