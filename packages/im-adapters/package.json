@@ -1,6 +1,6 @@
 {
   "name": "@dsmatrix/im-adapters",
-  "version": "2.3.0-rc.16",
+  "version": "2.3.0-rc.17",
   "private": true,
   "type": "module",
   "description": "Pure Node stateless IM channel protocol drivers for DSMatrix (Weixin iLink, WeCom AI Bot, Feishu/Lark WS, DingTalk Stream)",
