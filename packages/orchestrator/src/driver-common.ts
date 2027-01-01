@@ -4,6 +4,8 @@
  */
 
 import { createHash } from 'node:crypto'
+import http from 'node:http'
+import https from 'node:https'
 import type { ContainerRuntimeName, EnsureWorkspaceRequest } from './types.ts'
 
 export const ALLOWED_RUNTIMES = new Set<ContainerRuntimeName>(['runc', 'runsc'])
@@ -108,29 +110,109 @@ export function isWorkspaceReadyProbeStatus(status: number): boolean {
   return status === 401 || (status >= 200 && status < 400)
 }
 
+export function probeWorkspaceHttpOnce(
+  endpoint: string,
+  healthCheckPath: string,
+  options?: { trustedHost?: string; signal?: AbortSignal; timeoutMs?: number },
+): Promise<{ ready: boolean; status: number }> {
+  const signal = options?.signal
+  if (signal?.aborted === true) {
+    return Promise.reject(new Error('workspace readiness probe aborted'))
+  }
+  const target = new URL(healthCheckPath, endpoint)
+  const transport = target.protocol === 'https:' ? https : http
+  const trustedHost = options?.trustedHost?.trim()
+  const timeoutMs = options?.timeoutMs ?? 2_000
+  return new Promise((resolveProbe, rejectProbe) => {
+    let settled = false
+    let onAbort: (() => void) | undefined
+    const cleanup = (): void => {
+      if (onAbort !== undefined) {
+        signal?.removeEventListener('abort', onAbort)
+        onAbort = undefined
+      }
+    }
+    const finishResolve = (val: { ready: boolean; status: number }): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolveProbe(val)
+    }
+    const finishReject = (err: Error): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      rejectProbe(err)
+    }
+    // Use node:http(s) rather than fetch so the Host header can carry req.trustedHost;
+    // Fetch treats Host as a forbidden header and would send returnHost (e.g. host.docker.internal),
+    // which upstream dsh web's DNS-rebinding fence rejects with 403.
+    const req = transport.request({
+      protocol: target.protocol,
+      hostname: target.hostname,
+      port: target.port,
+      path: target.pathname + target.search,
+      method: 'GET',
+      ...(trustedHost !== undefined && trustedHost !== '' ? { headers: { host: trustedHost } } : {}),
+    }, (res) => {
+      const status = res.statusCode ?? 0
+      res.resume()
+      finishResolve({ ready: isWorkspaceReadyProbeStatus(status), status })
+    })
+    if (signal !== undefined) {
+      onAbort = (): void => {
+        const err = new Error('workspace readiness probe aborted')
+        req.destroy(err)
+        finishReject(err)
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
+    req.setTimeout(timeoutMs, () => {
+      const err = new Error(`probe timeout after ${String(timeoutMs)}ms`)
+      req.destroy(err)
+      finishReject(err)
+    })
+    req.on('error', (err) => finishReject(err))
+    req.end()
+  })
+}
+
 export async function waitForEndpointReady(
   internalEndpoint: string,
   healthCheckPath: string,
   readyTimeoutMs: number,
   probeReady?: (endpoint: string, signal?: AbortSignal) => Promise<boolean>,
   signal?: AbortSignal,
+  trustedHost?: string,
 ): Promise<void> {
   const deadline = Date.now() + readyTimeoutMs
+  let lastProbe: string | undefined
   while (Date.now() < deadline) {
     if (signal?.aborted) throw new Error('workspace_ensure_aborted')
     const reqSignal = signal !== undefined
       ? AbortSignal.any([signal, AbortSignal.timeout(2_000)])
       : AbortSignal.timeout(2_000)
-    const ok = probeReady !== undefined
-      ? await probeReady(internalEndpoint, reqSignal)
-      : await fetch(`${internalEndpoint}${healthCheckPath}`, {
-          method: 'GET',
+    let ok = false
+    if (probeReady !== undefined) {
+      ok = await probeReady(internalEndpoint, reqSignal)
+    } else {
+      try {
+        const probe = await probeWorkspaceHttpOnce(internalEndpoint, healthCheckPath, {
+          ...(trustedHost !== undefined ? { trustedHost } : {}),
           signal: reqSignal,
-        }).then((r) => r.status >= 200 && r.status < 500).catch(() => false)
+        })
+        ok = probe.ready
+        if (!ok) lastProbe = `HTTP ${String(probe.status)}`
+      } catch (probeErr) {
+        if (signal?.aborted === true) throw new Error('workspace_ensure_aborted')
+        lastProbe = probeErr instanceof Error ? probeErr.message : String(probeErr)
+      }
+    }
     if (ok) return
     await new Promise((r) => setTimeout(r, 250))
   }
-  throw new Error(`workspace_ready_timeout:${internalEndpoint}`)
+  const suffix = lastProbe !== undefined ? ` (${lastProbe})` : ''
+  throw new Error(`workspace_ready_timeout:${internalEndpoint}${suffix}`)
 }
 
 export function isOwnedLegacyContainer(labels: Record<string, unknown>, workspaceId: string, tenantId: string): boolean {

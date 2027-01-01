@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { createDockerDriver, createKubernetesDriver, createOrchestratorClient, createOrchestratorServer } from '@dsmatrix/orchestrator'
-import { defaultWorkspaceVolumeRef, isWorkspaceReadyProbeStatus, VOLUME_REF_RE } from '../../../packages/orchestrator/src/driver-common.ts'
+import { defaultWorkspaceVolumeRef, isWorkspaceReadyProbeStatus, probeWorkspaceHttpOnce, VOLUME_REF_RE } from '../../../packages/orchestrator/src/driver-common.ts'
 import { ORCHESTRATOR_TOKEN } from './harness.mjs'
 
 export function registerOrchestratorDriversTests() {
@@ -651,14 +651,168 @@ export function registerOrchestratorDriversTests() {
     }
   })
 
-  test('isWorkspaceReadyProbeStatus accepts only 2xx/3xx/401 and rejects 404/5xx', () => {
+  test('isWorkspaceReadyProbeStatus accepts only 2xx/3xx/401 and rejects 403/404/5xx', () => {
     assert.equal(isWorkspaceReadyProbeStatus(200), true)
     assert.equal(isWorkspaceReadyProbeStatus(302), true)
     assert.equal(isWorkspaceReadyProbeStatus(401), true)
+    assert.equal(isWorkspaceReadyProbeStatus(403), false)
     assert.equal(isWorkspaceReadyProbeStatus(404), false)
     assert.equal(isWorkspaceReadyProbeStatus(500), false)
     assert.equal(isWorkspaceReadyProbeStatus(502), false)
     assert.equal(isWorkspaceReadyProbeStatus(503), false)
+  })
+
+  test('Docker driver readiness probe sends Host=trustedHost to satisfy dsh web DNS-rebinding fence and reports lastProbe on timeout', async () => {
+    const seenHosts = []
+    const workspaceStub = createServer((req, res) => {
+      const host = String(req.headers.host ?? '')
+      seenHosts.push(host)
+      if (host !== 'dsmatrix.example:8080') {
+        res.writeHead(403, { 'content-type': 'text/plain' })
+        res.end('forbidden')
+        return
+      }
+      res.writeHead(401, { 'content-type': 'text/html' })
+      res.end('<!doctype html>unauthorized')
+    })
+    await new Promise((ok) => workspaceStub.listen(0, '127.0.0.1', ok))
+    const wsPort = workspaceStub.address().port
+    const wsEndpoint = `http://127.0.0.1:${String(wsPort)}`
+
+    const containers = new Map()
+    const volumes = new Map()
+    const dockerStub = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://docker')
+      const method = (req.method ?? 'GET').toUpperCase()
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8').trim()
+        const body = raw !== '' ? JSON.parse(raw) : {}
+        const send = (status, data) => {
+          const out = Buffer.from(JSON.stringify(data), 'utf8')
+          res.writeHead(status, { 'content-type': 'application/json', 'content-length': String(out.byteLength) })
+          res.end(out)
+        }
+        if (method === 'GET' && url.pathname === '/networks/dsmatrix-exec-net') {
+          send(200, { Internal: false, Options: { 'com.docker.network.bridge.enable_icc': 'false' } })
+          return
+        }
+        const volMatch = /^\/volumes\/([^/]+)$/u.exec(url.pathname)
+        if (method === 'GET' && volMatch !== null) {
+          const entry = volumes.get(decodeURIComponent(volMatch[1]))
+          if (entry === undefined) return send(404, { message: 'no such volume' })
+          return send(200, entry)
+        }
+        if (method === 'POST' && url.pathname === '/volumes/create') {
+          volumes.set(body.Name, { Name: body.Name, Labels: body.Labels ?? {} })
+          return send(201, { Name: body.Name })
+        }
+        if (method === 'DELETE' && volMatch !== null) {
+          volumes.delete(decodeURIComponent(volMatch[1]))
+          res.writeHead(204).end()
+          return
+        }
+        const logsMatch = /^\/containers\/([^/]+)\/logs$/u.exec(url.pathname)
+        if (method === 'GET' && logsMatch !== null) {
+          res.writeHead(200, { 'content-type': 'application/vnd.docker.raw-stream' }).end()
+          return
+        }
+        const inspectMatch = /^\/containers\/([^/]+)\/json$/u.exec(url.pathname)
+        if (method === 'GET' && inspectMatch !== null) {
+          const entry = containers.get(decodeURIComponent(inspectMatch[1]))
+          if (entry === undefined) return send(404, { message: 'no such container' })
+          return send(200, {
+            Id: entry.id,
+            Config: { Labels: entry.labels },
+            State: { Running: entry.running, Status: entry.running ? 'running' : 'exited', ExitCode: 0 },
+            NetworkSettings: { Ports: { '3080/tcp': [{ HostIp: '127.0.0.1', HostPort: String(wsPort) }] } },
+          })
+        }
+        if (method === 'POST' && url.pathname === '/containers/create') {
+          const name = url.searchParams.get('name') ?? ''
+          containers.set(name, { id: `ctr_${name}`, name, labels: body.Labels ?? {}, running: false })
+          return send(201, { Id: `ctr_${name}` })
+        }
+        const startMatch = /^\/containers\/([^/]+)\/start$/u.exec(url.pathname)
+        if (method === 'POST' && startMatch !== null) {
+          const entry = containers.get(decodeURIComponent(startMatch[1]))
+          if (entry !== undefined) entry.running = true
+          res.writeHead(204).end()
+          return
+        }
+        const delMatch = /^\/containers\/([^/]+)$/u.exec(url.pathname)
+        if (method === 'DELETE' && delMatch !== null) {
+          containers.delete(decodeURIComponent(delMatch[1]))
+          res.writeHead(204).end()
+          return
+        }
+        send(404, { message: 'unhandled' })
+      })
+    })
+    await new Promise((ok) => dockerStub.listen(0, '127.0.0.1', ok))
+    const dockerUrl = `http://127.0.0.1:${String(dockerStub.address().port)}`
+
+    try {
+      // Without trustedHost, Host defaults to 127.0.0.1:<port> and the Host fence returns 403.
+      const untrusted = await probeWorkspaceHttpOnce(wsEndpoint, '/')
+      assert.equal(untrusted.status, 403)
+      assert.equal(untrusted.ready, false)
+
+      // With trustedHost, Host matches the Host fence and returns 401 (ready).
+      const trusted = await probeWorkspaceHttpOnce(wsEndpoint, '/', { trustedHost: 'dsmatrix.example:8080' })
+      assert.equal(trusted.status, 401)
+      assert.equal(trusted.ready, true)
+
+      const driver = createDockerDriver({
+        httpBaseUrl: dockerUrl,
+        containerRuntime: 'runc',
+        execNetwork: 'dsmatrix-exec-net',
+        returnHost: '127.0.0.1',
+        readyTimeoutMs: 700,
+      })
+
+      const okStatus = await driver.ensure({
+        tenantId: 't1',
+        userId: 'u1',
+        workspaceId: 'ws_probe_ok',
+        volumeRef: 'dsmatrix-workspace-probe-ok',
+        image: 'dsmatrix-web:latest',
+        cpus: 1,
+        memoryLimitBytes: 512 * 1024 * 1024,
+        diskQuotaBytes: 1024 * 1024 * 1024,
+        pidsLimit: 128,
+        publicUrl: 'http://dsmatrix.example:8080/app/ws_probe_ok/',
+        trustedHost: 'dsmatrix.example:8080',
+      })
+      assert.equal(okStatus.status, 'running')
+      assert.equal(okStatus.internalEndpoint, wsEndpoint)
+      assert.ok(seenHosts.includes('dsmatrix.example:8080'))
+
+      await assert.rejects(
+        () => driver.ensure({
+          tenantId: 't1',
+          userId: 'u1',
+          workspaceId: 'ws_probe_403',
+          volumeRef: 'dsmatrix-workspace-probe-403',
+          image: 'dsmatrix-web:latest',
+          cpus: 1,
+          memoryLimitBytes: 512 * 1024 * 1024,
+          diskQuotaBytes: 1024 * 1024 * 1024,
+          pidsLimit: 128,
+          publicUrl: 'http://wrong.example:8080/app/ws_probe_403/',
+          trustedHost: 'wrong.example:8080',
+        }),
+        /lastProbe=HTTP 403/u,
+      )
+    } finally {
+      dockerStub.closeAllConnections?.()
+      workspaceStub.closeAllConnections?.()
+      await Promise.all([
+        new Promise((ok) => dockerStub.close(ok)),
+        new Promise((ok) => workspaceStub.close(ok)),
+      ])
+    }
   })
 
 }

@@ -18,7 +18,7 @@ import {
   defaultWorkspaceVolumeRef,
   isOwnedDockerVolume,
   isOwnedLegacyContainer,
-  isWorkspaceReadyProbeStatus,
+  probeWorkspaceHttpOnce,
   stripWorkspaceIdPrefix,
 } from './driver-common.ts'
 import type { ContainerRuntimeDriver, ContainerRuntimeName, EnsureWorkspaceRequest, WorkspaceRuntimeStatus, WorkspaceVolumeInfo } from './types.ts'
@@ -510,18 +510,6 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
     return typeof hash === 'string' ? hash : undefined
   }
 
-  const probeHttpOnce = async (endpoint: string, signal?: AbortSignal): Promise<boolean> => {
-    const reqSignal = signal !== undefined
-      ? AbortSignal.any([signal, AbortSignal.timeout(2_000)])
-      : AbortSignal.timeout(2_000)
-    const probe = await fetch(endpoint + healthCheckPath, {
-      method: 'GET',
-      signal: reqSignal,
-    })
-    await probe.body?.cancel()
-    return isWorkspaceReadyProbeStatus(probe.status)
-  }
-
   const abortableSleep = (ms: number, signal?: AbortSignal): Promise<void> => new Promise((resolveSleep, rejectSleep) => {
     if (signal?.aborted === true) {
       rejectSleep(new Error('workspace readiness wait aborted'))
@@ -601,9 +589,10 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
     return parts.join(', ')
   }
 
-  const waitUntilReady = async (name: string, internalEndpoint: string, signal?: AbortSignal): Promise<void> => {
+  const waitUntilReady = async (name: string, internalEndpoint: string, trustedHost: string, signal?: AbortSignal): Promise<void> => {
     const deadline = Date.now() + readyTimeoutMs
     let attempt = 0
+    let lastProbeSummary: string | undefined
     while (Date.now() < deadline) {
       if (signal?.aborted === true) throw new Error('workspace readiness wait aborted')
       if (options.probeReady !== undefined) {
@@ -611,9 +600,12 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
       } else {
         let ready = false
         try {
-          ready = await probeHttpOnce(internalEndpoint, signal)
-        } catch (_notReadyYet) {
-          // Retry until container listener binds or deadline expires.
+          const probe = await probeWorkspaceHttpOnce(internalEndpoint, healthCheckPath, { trustedHost, signal })
+          ready = probe.ready
+          if (!ready) lastProbeSummary = `HTTP ${String(probe.status)}`
+        } catch (notReadyErr) {
+          if (isAborted(signal)) throw new Error('workspace readiness wait aborted')
+          lastProbeSummary = notReadyErr instanceof Error ? notReadyErr.message : String(notReadyErr)
         }
         if (ready) return
       }
@@ -630,7 +622,8 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
     }
     if (signal?.aborted === true) throw new Error('workspace readiness wait aborted')
     const detail = await readContainerFailureDetail(name, undefined, signal)
-    const suffix = detail !== '' ? ` (${detail})` : ''
+    const parts = [...(lastProbeSummary !== undefined ? [`lastProbe=${lastProbeSummary}`] : []), ...(detail !== '' ? [detail] : [])]
+    const suffix = parts.length > 0 ? ` (${parts.join(', ')})` : ''
     console.error(`[orchestrator:docker] workspace container ${name} timed out after ${String(readyTimeoutMs)}ms${suffix}`)
     throw new Error(`workspace container did not become ready within ${String(readyTimeoutMs)}ms${suffix}`)
   }
@@ -774,7 +767,7 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
             if (started.internalEndpoint === undefined) {
               throw new Error('Docker container started without mapped port')
             }
-            await waitUntilReady(name, started.internalEndpoint, signal)
+            await waitUntilReady(name, started.internalEndpoint, req.trustedHost, signal)
             return { ...started, startedAt: Date.now() }
           } catch (err) {
             // Stop the restarted container without propagating the aborted signal so it never leaks running.
@@ -932,7 +925,7 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
         if (status.internalEndpoint === undefined) {
           throw new Error('Docker container started without mapped port')
         }
-        await waitUntilReady(name, status.internalEndpoint, signal)
+        await waitUntilReady(name, status.internalEndpoint, req.trustedHost, signal)
         return { ...status, startedAt: Date.now() }
       } catch (err) {
         await dockerRequest('DELETE', `/containers/${encodeURIComponent(name)}?force=true`).catch(() => undefined)

@@ -132,6 +132,6 @@ USER 10001:10001
 WORKDIR /data/workspace
 EXPOSE 3080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:' + (process.env.DSMATRIX_WEB_PORT || '3080') + '/').then(r => process.exit(r.status < 500 ? 0 : 1)).catch(() => process.exit(1))"
+  CMD node -e "const os=require('os');let h=process.env.DSMATRIX_WEB_HOST;if(!h){for(const e of Object.values(os.networkInterfaces()))for(const i of e||[])if(!i.internal&&i.family==='IPv4'){h=i.address;break}if(!h)h='127.0.0.1'}fetch('http://'+h+':'+(process.env.DSMATRIX_WEB_PORT||'3080')+'/').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"
 ENTRYPOINT ["/usr/bin/tini", "--", "node", "/repo/packages/runner/src/cli.ts"]
 CMD ["web", "--managed"]

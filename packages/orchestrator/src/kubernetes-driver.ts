@@ -662,7 +662,7 @@ export function createKubernetesDriver(options: KubernetesDriverOptions = {}): C
         }
         if (!kubeletReady || options.probeReady !== undefined) {
           const remainingMs = Math.max(1_000, readyDeadline - Date.now())
-          await waitForEndpointReady(endpoints.internalEndpoint, healthCheckPath, remainingMs, options.probeReady, signal)
+          await waitForEndpointReady(endpoints.internalEndpoint, healthCheckPath, remainingMs, options.probeReady, signal, req.trustedHost)
         }
       } catch (startErr) {
         const errMsg = startErr instanceof Error ? startErr.message : String(startErr)
