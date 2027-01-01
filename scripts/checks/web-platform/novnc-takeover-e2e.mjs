@@ -314,8 +314,11 @@ export function registerNoVncTakeoverE2eTests() {
         const status = document.getElementById('vnc-status')
         return status !== null && status.classList.contains('ok')
       }, { timeout: 10_000 })
+      const pageLang = await page.locator('#vnc-root').getAttribute('data-lang')
+      const expectedConnected = pageLang === 'en' ? 'Connected' : '已连接'
+      const expectedResumed = pageLang === 'en' ? 'Resumed' : '已恢复'
       const statusText = await page.locator('#vnc-status').textContent()
-      assert.equal(statusText, '已连接')
+      assert.equal(statusText, expectedConnected)
       assert.equal(backendStartCount, 1, 'valid noVNC WS upgrade must lazily start the RFB backend once')
 
       await page.waitForFunction(() => {
@@ -331,10 +334,10 @@ export function registerNoVncTakeoverE2eTests() {
 
       // Complete takeover via UI button; WS closes and subsequent access returns 403.
       await page.locator('#btn-resume').click()
-      await page.waitForFunction(() => {
+      await page.waitForFunction((expected) => {
         const status = document.getElementById('vnc-status')
-        return status !== null && status.textContent === '已恢复'
-      }, { timeout: 10_000 })
+        return status !== null && status.textContent === expected
+      }, expectedResumed, { timeout: 10_000 })
 
       assert.deepEqual(pageErrors.map((e) => e instanceof Error ? e.message : String(e)), [], 'noVNC takeover page must emit zero pageerror events')
       assert.deepEqual(failedUrls, [], 'noVNC takeover page must have zero unexpected 4xx asset/API failures')

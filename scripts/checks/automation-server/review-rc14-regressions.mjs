@@ -267,10 +267,18 @@ export function registerReviewRc14AutomationTests() {
         scheduleExpr: '09:00',
         timeZone: 'UTC',
       }, admin.id, admin)
-      await Promise.all([
+      const [ruleResult, nameResult] = await Promise.allSettled([
         a.saveJob(job6.id, { scheduleKind: 'daily', scheduleExpr: '18:30', timeZone: 'UTC' }, admin.id, admin),
         a.saveJob(job6.id, { name: 'concurrent-rule-job-renamed' }, admin.id, admin),
       ])
+      assert.equal(nameResult.status, 'fulfilled', 'Blind-review #6: name-only edit must succeed')
+      if (ruleResult.status === 'rejected') {
+        // Under async PG interleaving, name-only edit can commit first and bump schedule_version;
+        // the rule edit must fail with 409 schedule_conflict rather than clobbering the new name.
+        assert.equal(ruleResult.reason?.status, 409)
+        assert.equal(ruleResult.reason?.code, 'schedule_conflict')
+        await a.saveJob(job6.id, { scheduleKind: 'daily', scheduleExpr: '18:30', timeZone: 'UTC' }, admin.id, admin)
+      }
       const job6After = await a.getJob(job6.id)
       assert.equal(job6After?.schedule_expr, '18:30', 'Blind-review #6: name-only edit must preserve concurrent schedule_expr update')
       assert.equal(job6After?.name, 'concurrent-rule-job-renamed')
@@ -331,7 +339,7 @@ export function registerReviewRc14AutomationTests() {
 
   test('PUT /admin/api/schedules/:id optimistic locking (expectedScheduleVersion / scheduleVersion) rejects stale sequential edits', async () => {
     const work = mkdtempSync(join(tmpdir(), 'dsmatrix-sched-lock-'))
-    const secret = 'k'.repeat(48)
+    const secret = 's'.repeat(48)
     const dbUrl = process.env['DSMATRIX_CHECK_DATABASE_URL'] || `sqlite:${join(work, 'sched.sqlite')}`
     const tenantId = `sched-lock-${randomBytes(4).toString('hex')}`
     let db
