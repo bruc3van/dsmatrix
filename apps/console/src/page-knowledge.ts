@@ -163,13 +163,16 @@ export async function renderList(ctx: KnowledgeRouteContext): Promise<void> {
       })
       countLabel.textContent = tf('{n} 个知识库', { n: filtered.length })
       tableHost.replaceChildren(table([
-        { label: t('知识库名称'), cell: (space) => h('div', { class: 'kb-space-cell' },
-          h('span', { class: 'kb-space-icon' }, icon('folder')),
-          h('div', { class: 'kb-space-meta' },
-            h('a', { class: 'cell-title', href: '#/knowledge/' + encodeURIComponent(space.id) }, space.name),
-            h('div', { class: 'cell-sub kb-space-sub' },
-              h('span', { class: 'mono' }, space.slug),
-              space.description ? [' · ', space.description] : null))) },
+        { label: t('知识库名称'), cell: (space) => {
+          const subText = space.description ? `${space.slug} · ${space.description}` : space.slug
+          return h('div', { class: 'kb-space-cell' },
+            h('span', { class: 'kb-space-icon' }, icon('folder')),
+            h('div', { class: 'kb-space-meta' },
+              h('a', { class: 'cell-title', href: '#/knowledge/' + encodeURIComponent(space.id) }, space.name),
+              h('div', { class: 'cell-sub kb-space-sub', 'data-tooltip': subText },
+                h('span', { class: 'mono' }, space.slug),
+                space.description ? [' · ', space.description] : null)))
+        } },
         { label: t('知识库类型'), cell: (space) => badge(space.spaceType === 'project' ? t('项目知识库') : t('部门知识库'), space.spaceType === 'project' ? 'accent plain' : 'plain') },
         { label: t('同步策略'), cell: (space) => badge(space.syncPolicy === 'auto' ? t('自动同步') : t('员工自选'), space.syncPolicy === 'auto' ? 'accent plain' : 'plain') },
         { label: t('文件数'), className: 'right num', cell: (space) => full(space.fileCount) },

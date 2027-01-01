@@ -5,6 +5,7 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { gzipSync } from 'node:zlib'
 import { API, DEVICE_CODE_GRANT_TYPE, OAUTH_CLIENT_ID, PROTOCOL_HEADER, PROTOCOL_VERSION, verifyDocument, WEB_TICKET_HEADER } from '@dsmatrix/protocol'
 import { createOrchestratorServer } from '@dsmatrix/orchestrator'
 import { createApp } from '../../../apps/server/src/app.ts'
@@ -30,7 +31,52 @@ export function registerPhase2FlowTests() {
         host: req.headers.host,
         cookie: req.headers.cookie ?? '',
         ticket: req.headers[WEB_TICKET_HEADER],
+        ifNoneMatch: req.headers['if-none-match'] ?? '',
+        acceptEncoding: req.headers['accept-encoding'] ?? '',
       })
+      if (req.url === '/' || req.url === '/index.html' || req.url === '/preview.html') {
+        const etag = '"upstream-html-v1"'
+        if (req.headers['if-none-match'] === etag) {
+          res.writeHead(304, { etag })
+          res.end()
+          return
+        }
+        const html = '<!doctype html><html><head>'
+          + '<link rel="icon" type="image/svg+xml" href="./favicon-dark.svg" media="(prefers-color-scheme: dark)" />'
+          + '<link rel="icon" type="image/svg+xml" href="./favicon.svg" media="(prefers-color-scheme: light)" />'
+          + '<title lang="en">DSH Local Build</title></head><body><div id="root"></div></body></html>'
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', etag, 'last-modified': 'Wed, 01 Jan 2025 00:00:00 GMT' })
+        if (req.method === 'HEAD') {
+          res.end()
+        } else {
+          res.end(html)
+        }
+        return
+      }
+      if (req.url === '/?large=1') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+        const chunk = '<!--' + 'a'.repeat(65_536) + '-->'
+        res.write('<!doctype html><html><head><title>DSH Local Build</title></head><body>')
+        for (let i = 0; i < 5; i += 1) res.write(chunk)
+        res.end('</body></html>')
+        return
+      }
+      if (req.url === '/?gzip=1') {
+        const gz = gzipSync(Buffer.from('<!doctype html><html><head><title>DSH Local Build</title></head><body>gzip-ok</body></html>', 'utf8'))
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'content-encoding': 'gzip',
+          'content-length': String(gz.byteLength),
+        })
+        res.end(gz)
+        return
+      }
+      if (req.url === '/report.html') {
+        const html = '<!doctype html><html><head><title>DSH Local Build</title></head><body>report</body></html>'
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', etag: '"report-v1"' })
+        res.end(html)
+        return
+      }
       if (req.url === '/force-401') {
         res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
         res.end('unauthorized')

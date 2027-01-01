@@ -12,6 +12,7 @@ import { registerHostSessionAndExecutorTests } from './checks/runner/host-sessio
 import { registerReadinessAndHardeningTests } from './checks/runner/readiness-and-hardening.mjs'
 import { registerRegressionsRc7Tests } from './checks/runner/regressions-rc7.mjs'
 import { registerRegressionsArtifactsTelemetryTests } from './checks/runner/regressions-artifacts-telemetry.mjs'
+import { registerRemoteUserQuestionsTests } from './checks/runner/remote-user-questions.mjs'
 
 export const RUNNER_SECTIONS = [
   'core-lifecycle',
@@ -19,6 +20,7 @@ export const RUNNER_SECTIONS = [
   'readiness-and-hardening',
   'regressions-rc7',
   'regressions-artifacts-telemetry',
+  'remote-user-questions',
 ]
 
 const { listSections, sections } = parseSectionArgs('check-runner', RUNNER_SECTIONS)
@@ -31,5 +33,6 @@ if (listSections) {
     if (sections.has('readiness-and-hardening')) registerReadinessAndHardeningTests()
     if (sections.has('regressions-rc7')) registerRegressionsRc7Tests()
     if (sections.has('regressions-artifacts-telemetry')) registerRegressionsArtifactsTelemetryTests()
+    if (sections.has('remote-user-questions')) registerRemoteUserQuestionsTests()
   })
 }

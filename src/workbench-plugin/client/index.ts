@@ -7,6 +7,7 @@ import { createTrackedNavIcon, EnterpriseBrandMark, EnterpriseBrandName } from '
 import { createLiveKnowledgeActions } from './knowledge-actions.ts'
 import { en, zh } from './locales.ts'
 import { stageCompanySkillPrompt, type ChatHandoffServices } from './shared/chat-handoff.ts'
+import { installDocumentBrandSync, type DocumentBrandSyncHandle } from './shared/document-brand.ts'
 import { adoptStyles } from './styles.ts'
 import type { ConnectionStatus, CordisClientContext, DesktopBridge, WorkbenchKnowledgeActions, WorkbenchKnowledgeSnapshot } from './types.ts'
 import { installWebManagedProxyGuards } from './web-managed-guards.ts'
@@ -62,6 +63,18 @@ export function apply(ctx: CordisClientContext): void {
 
   installWebManagedProxyGuards(ctx, NS)
 
+  let documentBrandSync: DocumentBrandSyncHandle | undefined
+  if (typeof document !== 'undefined') {
+    ctx.effect(() => {
+      const handle = installDocumentBrandSync(document, null)
+      documentBrandSync = handle
+      return () => {
+        if (documentBrandSync === handle) documentBrandSync = undefined
+        handle.dispose()
+      }
+    }, 'dsmatrix-workbench: web-document-brand')
+  }
+
   // Non-Electron Web runtime (Linux Web CLI / Centralized Managed Web):
   // mount the Typert client contribution and drive the same workbench UI over
   // `ctx.remote.workbench` (zero direct Electron IPC dependency).
@@ -76,7 +89,7 @@ export function apply(ctx: CordisClientContext): void {
       remoteCtx.inject(['remote', 'remote:workbench'], (wbCtx) => {
         const remoteWorkbench = wbCtx.remote?.workbench
         if (remoteWorkbench === undefined) return
-        mountWorkbenchApp(wbCtx, createRemoteWorkbenchBridge(remoteWorkbench))
+        mountWorkbenchApp(wbCtx, createRemoteWorkbenchBridge(remoteWorkbench), documentBrandSync)
       })
     }
 
@@ -105,7 +118,11 @@ export function apply(ctx: CordisClientContext): void {
   })
 }
 
-function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): void {
+function mountWorkbenchApp(
+  ctx: CordisClientContext,
+  bridge: DesktopBridge,
+  documentBrandSync?: DocumentBrandSyncHandle,
+): void {
   const t = ctx.locale.bind(NS)
 
   const controller = createWorkbenchController(bridge)
@@ -829,6 +846,7 @@ function mountWorkbenchApp(ctx: CordisClientContext, bridge: DesktopBridge): voi
   }
 
   const syncSlotsFromStatus = (status: ConnectionStatus | null): void => {
+    if (status !== null) documentBrandSync?.update(status)
     const ent = status?.enterprise
     const isEnterprise = ent !== undefined && ent.mode !== 'personal'
     const currentMode = ent?.mode

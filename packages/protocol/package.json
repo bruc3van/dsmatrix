@@ -8,11 +8,13 @@
   "exports": {
     ".": "./src/index.ts",
     "./automation": "./src/automation.ts",
+    "./brand-title": "./src/brand-title.ts",
     "./desired-state": "./src/desired-state.ts",
     "./profile": "./src/profile.ts",
     "./qr-matrix": "./src/qr-matrix.ts",
     "./skill-package": "./src/skill-package.ts",
-    "./svg-sanitize": "./src/svg-sanitize.ts"
+    "./svg-sanitize": "./src/svg-sanitize.ts",
+    "./user-questions": "./src/user-questions.ts"
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0"

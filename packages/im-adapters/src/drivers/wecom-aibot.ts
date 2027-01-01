@@ -699,6 +699,12 @@ export const wecomAibotDriver: ImChannelDriver = {
       }
 
       if (envelope.kind === 'approval' || envelope.kind === 'takeover') {
+        const isInteractiveQuestion = envelope.kind === 'approval'
+          && envelope.allowedActions.includes('answer')
+          && !envelope.allowedActions.includes('approve')
+        if (isInteractiveQuestion) {
+          return sendProactiveMarkdown(target.externalChatId, renderEnvelopeAsMarkdown(envelope), signal)
+        }
         const reqIdForCard = makeReqId('card')
         const buttonActions = envelope.allowedActions.filter((a) => a !== 'answer')
         if (buttonActions.length > 0) {

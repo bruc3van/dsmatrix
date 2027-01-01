@@ -288,6 +288,7 @@ export interface ApprovalItem {
   vncAvailable?: boolean
   canDecide?: boolean
   canOpenVnc?: boolean
+  allowedActions?: Array<'approve' | 'deny' | 'answer' | 'resume' | 'cancel'>
 }
 
 export interface PersonalImTenantBotView {

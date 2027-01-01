@@ -1,9 +1,11 @@
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
+import { posix } from 'node:path'
 import { WEB_TICKET_HEADER } from '@dsmatrix/protocol'
 import { cookies, redirect, sendJson } from '../http.ts'
 import { workspaceForbiddenPage, workspaceWakePage } from '../pages.ts'
 import { tenantBranding } from '../store.ts'
 import { resolveWorkspaceTierSpec } from '../web-workspace-store.ts'
+import { rewriteWorkspaceHtmlBranding } from './html-brand.ts'
 import {
   acceptsHtml,
   AUTH_REQUIRED_HEADER,
@@ -249,6 +251,10 @@ export function createAppHttpHandler(deps: WebProxyDeps, ops: WebProxyWorkspaceO
     void workspaceStore.touchWorkspaceActivity(workspace.id).catch(() => undefined)
 
     // Rule 1, 3, 6: strip `/app/:workspaceId`, forward Host, strip spoofed ticket & server auth cookies, inject signed ticket, rewrite Set-Cookie.
+    const normalizedPath = posix.normalize(parsed.strippedPath)
+    const isWorkspaceRootPath = normalizedPath === '/' || normalizedPath === '/index.html' || normalizedPath === '/preview.html'
+    const isWorkspaceRootGet = method === 'GET' && isWorkspaceRootPath
+    const isWorkspaceRootHead = method === 'HEAD' && isWorkspaceRootPath
     const forwardHeaders: Record<string, string | string[]> = {}
     for (const [key, value] of Object.entries(req.headers)) {
       if (value === undefined) continue
@@ -256,12 +262,17 @@ export function createAppHttpHandler(deps: WebProxyDeps, ops: WebProxyWorkspaceO
       if (HOP_BY_HOP_HEADERS.has(lower)) continue
       if (lower === WEB_TICKET_HEADER) continue
       if (lower === 'x-forwarded-proto' || lower === 'x-forwarded-prefix' || lower === 'x-forwarded-for') continue
+      if ((isWorkspaceRootGet || isWorkspaceRootHead) && (lower === 'if-none-match' || lower === 'if-modified-since')) continue
+      if (isWorkspaceRootGet && lower === 'accept-encoding') continue
       if (lower === 'cookie') {
         const cleaned = stripWorkspaceRequestCookies(value)
         if (cleaned !== undefined) forwardHeaders['cookie'] = cleaned
         continue
       }
       forwardHeaders[lower] = value
+    }
+    if (isWorkspaceRootGet) {
+      forwardHeaders['accept-encoding'] = 'identity'
     }
     forwardHeaders['host'] = externalHost
     forwardHeaders[WEB_TICKET_HEADER] = buildTicketFor(workspace.id, person, sessionId)
@@ -367,11 +378,151 @@ export function createAppHttpHandler(deps: WebProxyDeps, ops: WebProxyWorkspaceO
         res.removeHeader('cross-origin-opener-policy')
         res.removeHeader('cross-origin-resource-policy')
         res.setHeader('x-frame-options', 'SAMEORIGIN')
-        res.writeHead(upstreamStatus, outHeaders)
-        upstreamRes.pipe(res)
-        upstreamRes.once('end', done)
+
+        const rawContentType = outHeaders['content-type']
+        const contentTypeStr = Array.isArray(rawContentType) ? rawContentType.join(';') : (rawContentType ?? '')
+        const isHtmlResponse = /\btext\/html\b/iu.test(contentTypeStr)
+        const rawEncoding = outHeaders['content-encoding']
+        const encodingStr = (Array.isArray(rawEncoding) ? rawEncoding.join(',') : (rawEncoding ?? '')).trim().toLowerCase()
+        const MAX_REWRITE_HTML_BYTES = 256 * 1024
+        const rawDeclaredLen = outHeaders['content-length']
+        const declaredLenStr = Array.isArray(rawDeclaredLen) ? rawDeclaredLen[0] : rawDeclaredLen
+        const declaredLen = typeof declaredLenStr === 'string' && /^\d+$/u.test(declaredLenStr.trim())
+          ? Number.parseInt(declaredLenStr.trim(), 10)
+          : undefined
+
+        if (isWorkspaceRootHead && upstreamStatus === 200 && isHtmlResponse) {
+          delete outHeaders['etag']
+          delete outHeaders['last-modified']
+          delete outHeaders['content-length']
+          outHeaders['cache-control'] = 'no-store'
+        }
+
+        const shouldRewriteHtml = isWorkspaceRootGet
+          && upstreamStatus === 200
+          && isHtmlResponse
+          && (encodingStr === '' || encodingStr === 'identity')
+          && (declaredLen === undefined || declaredLen <= MAX_REWRITE_HTML_BYTES)
+
+        if (!shouldRewriteHtml) {
+          if (res.destroyed || res.writableEnded) {
+            upstreamRes.destroy()
+            done()
+            return
+          }
+          res.writeHead(upstreamStatus, outHeaders)
+          upstreamRes.pipe(res)
+          upstreamRes.once('end', done)
+          upstreamRes.once('error', () => {
+            if (!res.writableEnded && !res.destroyed) res.destroy()
+            done()
+          })
+          return
+        }
+
+        const htmlChunks: Buffer[] = []
+        let totalHtmlBytes = 0
+        let switchedToPipe = false
+
+        const onHtmlData = (chunk: Buffer | string): void => {
+          if (res.destroyed || res.writableEnded) {
+            htmlChunks.length = 0
+            upstreamRes.off('data', onHtmlData)
+            upstreamRes.off('end', onHtmlEnd)
+            upstreamRes.destroy()
+            done()
+            return
+          }
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+          totalHtmlBytes += buf.byteLength
+          if (totalHtmlBytes > MAX_REWRITE_HTML_BYTES) {
+            switchedToPipe = true
+            upstreamRes.off('data', onHtmlData)
+            upstreamRes.off('end', onHtmlEnd)
+            htmlChunks.push(buf)
+            const merged = Buffer.concat(htmlChunks)
+            htmlChunks.length = 0
+            res.writeHead(upstreamStatus, outHeaders)
+            const ok = res.write(merged)
+            upstreamRes.once('end', done)
+            if (!ok) {
+              upstreamRes.pause()
+              res.once('drain', () => {
+                if (!res.destroyed && !res.writableEnded) upstreamRes.pipe(res)
+              })
+            } else {
+              upstreamRes.pipe(res)
+            }
+            return
+          }
+          htmlChunks.push(buf)
+        }
+
+        const onHtmlEnd = (): void => {
+          if (switchedToPipe) return
+          if (res.destroyed || res.writableEnded) {
+            htmlChunks.length = 0
+            done()
+            return
+          }
+          void (async () => {
+            if (res.headersSent || res.destroyed || res.writableEnded) return
+            const tenant = await store.tenant()
+            const branding = tenantBranding(tenant)
+            const rewritten = rewriteWorkspaceHtmlBranding(Buffer.concat(htmlChunks).toString('utf8'), branding)
+            const outBuf = Buffer.from(rewritten, 'utf8')
+            delete outHeaders['etag']
+            delete outHeaders['last-modified']
+            outHeaders['cache-control'] = 'no-store'
+            outHeaders['content-length'] = String(outBuf.byteLength)
+            if (res.headersSent || res.destroyed || res.writableEnded) return
+            res.writeHead(upstreamStatus, outHeaders)
+            res.end(outBuf)
+          })().catch(() => {
+            if (!res.headersSent && !res.destroyed && !res.writableEnded) {
+              const fallback = Buffer.concat(htmlChunks)
+              delete outHeaders['etag']
+              delete outHeaders['last-modified']
+              outHeaders['cache-control'] = 'no-store'
+              outHeaders['content-length'] = String(fallback.byteLength)
+              const writeFallback = (): void => {
+                res.writeHead(upstreamStatus, outHeaders)
+                res.end(fallback)
+              }
+              try {
+                writeFallback()
+              } catch (_fallbackWriteErr) {
+                // Socket closed concurrently while writing fallback response.
+              }
+            }
+          }).finally(() => {
+            htmlChunks.length = 0
+            done()
+          })
+        }
+
+        upstreamRes.on('data', onHtmlData)
+        upstreamRes.once('end', onHtmlEnd)
         upstreamRes.once('error', () => {
-          if (!res.destroyed) res.destroy()
+          htmlChunks.length = 0
+          if (res.writableEnded || res.destroyed) {
+            done()
+            return
+          }
+          if (!res.headersSent) {
+            sendProxyError(req, res, url, pubUrl, 502, 'workspace_unreachable', {
+              zhTitle: '暂时无法连接云端工作区',
+              enTitle: 'Cloud workspace unreachable',
+              zhMessage: '云端工作区正在重启或暂时不可达，请稍候刷新重试；如持续出现请联系管理员。',
+              enMessage: 'Your cloud workspace is restarting or temporarily unreachable. Refresh shortly or contact your administrator if the issue persists.',
+              actions: [
+                { zhLabel: '重试', enLabel: 'Retry', href: url.pathname + url.search, primary: true },
+                { zhLabel: '前往客户端下载', enLabel: 'Download desktop client', href: '/download' },
+              ],
+            })
+          } else {
+            res.destroy()
+          }
           done()
         })
       })
@@ -391,7 +542,7 @@ export function createAppHttpHandler(deps: WebProxyDeps, ops: WebProxyWorkspaceO
             requireNoPendingEscalation: true,
           }).catch(() => undefined)
         }
-        if (!res.headersSent) {
+        if (!res.headersSent && !res.destroyed && !res.writableEnded) {
           sendProxyError(req, res, url, pubUrl, 502, 'workspace_unreachable', {
             zhTitle: '暂时无法连接云端工作区',
             enTitle: 'Cloud workspace unreachable',

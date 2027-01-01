@@ -79,11 +79,11 @@ RUN --mount=type=cache,id=dsmatrix-pnpm-store,target=/pnpm/store \
         && corepack pnpm exec tsx scripts/compile-referenced-projects.ts host-libraries \
         && corepack pnpm --filter @deepseek-ai/dsh-typert-registry run bundle \
         && corepack pnpm --filter @deepseek-ai/dsh-api-gateway run bundle \
-        && corepack pnpm run build:lib:client \
+        && DSH_CLIENT_TITLE=DSMatrix corepack pnpm run build:lib:client \
         && corepack pnpm --dir native/system run build:native)
 
 FROM upstream-builder AS upstream-web-builder
-RUN cd /repo/upstream/deepseek-harness && corepack pnpm run build:web
+RUN cd /repo/upstream/deepseek-harness && DSH_CLIENT_TITLE=DSMatrix corepack pnpm run build:web
 
 FROM upstream-web-builder AS upstream-runtime-pruned
 COPY scripts/prune-upstream-container-tree.mjs /repo/scripts/

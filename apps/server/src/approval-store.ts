@@ -8,14 +8,8 @@
 import { randomBytes, randomInt, createHmac } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import {
-  APPROVAL_REQUEST_KINDS,
-  APPROVAL_REQUEST_STATUSES,
-  type ApprovalRequestKind,
-  type ApprovalRequestRecord,
-  type ApprovalRequestStatus,
-  type CreateApprovalRequestInput,
-  type DecideApprovalRequestInput,
-  type DeviceKind,
+  APPROVAL_REQUEST_KINDS, APPROVAL_REQUEST_STATUSES, isApprovalIntentPayload, MAX_DECISION_JSON_BYTES, normalizeDecisionAnswers,
+  type ApprovalRequestKind, type ApprovalRequestRecord, type ApprovalRequestStatus, type CreateApprovalRequestInput, type DecideApprovalRequestInput, type DeviceKind,
 } from '@dsmatrix/protocol'
 import { BUILTIN_HIGH_CONFIDENCE_DLP_RULES, compileDlpEngine, type CompiledDlpEngine } from '@dsmatrix/security-policy'
 import { newId } from './crypto.ts'
@@ -205,16 +199,14 @@ export function redactApprovalPayload(
   return { truncated: true, preview: serialized.slice(0, 4096) }
 }
 
-function isActionAllowedForKind(kind: ApprovalRequestKind, action: DecideApprovalRequestInput['action']): boolean {
+function isActionAllowedForKind(kind: ApprovalRequestKind, action: DecideApprovalRequestInput['action'], payload?: Record<string, unknown>): boolean {
   switch (kind) {
-    case 'tool_approval':
-      return action === 'approve' || action === 'deny' || action === 'cancel'
+    case 'tool_approval': return action === 'approve' || action === 'deny' || action === 'cancel'
     case 'user_question':
+      if (isApprovalIntentPayload(payload)) return action === 'approve' || action === 'deny' || action === 'cancel'
       return action === 'answer' || action === 'approve' || action === 'deny' || action === 'cancel'
-    case 'desktop_takeover':
-      return action === 'resume' || action === 'approve' || action === 'cancel'
-    default:
-      return false
+    case 'desktop_takeover': return action === 'resume' || action === 'approve' || action === 'cancel'
+    default: return false
   }
 }
 
@@ -778,10 +770,10 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
     return false
   }
 
-  function actionsForKind(kind: ApprovalRequestKind): Array<DecideApprovalRequestInput['action']> {
+  function actionsForKind(kind: ApprovalRequestKind, payload?: Record<string, unknown>): Array<DecideApprovalRequestInput['action']> {
     switch (kind) {
       case 'tool_approval': return ['approve', 'deny', 'cancel']
-      case 'user_question': return ['answer', 'deny', 'cancel']
+      case 'user_question': return isApprovalIntentPayload(payload) ? ['approve', 'deny', 'cancel'] : ['answer', 'deny', 'cancel']
       case 'desktop_takeover': return ['resume', 'cancel']
     }
   }
@@ -812,7 +804,7 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
         runner_id: item.runnerId,
       }
       const allowedActions = item.status === 'pending'
-        ? actionsForKind(item.kind).filter((a) => canDecideApproval(pseudoRow, subjectAccountKind, actor, a))
+        ? actionsForKind(item.kind, item.payload).filter((a) => canDecideApproval(pseudoRow, subjectAccountKind, actor, a))
         : []
       const triggeredBy = item.runId !== null ? (runTriggerBy.get(item.runId) ?? null) : null
       const canOpenVnc = item.vncAvailable === true && canAccessTakeoverVnc(pseudoRow, subjectAccountKind, triggeredBy, actor, now)
@@ -839,7 +831,8 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
     }
     const existing = await getApprovalRow(id)
     if (existing === undefined) throw new HttpError(404, 'approval_not_found')
-    if (!isActionAllowedForKind(existing.kind, input.action)) {
+    const existingPayload = parseJsonObject(existing.payload_json)
+    if (!isActionAllowedForKind(existing.kind, input.action, existingPayload)) {
       throw new HttpError(400, 'invalid_decision_action', `action ${String(input.action)} is not valid for ${existing.kind}`)
     }
     const subjectAccountKind = await getSubjectAccountKind(existing.user_id)
@@ -869,12 +862,18 @@ export function createApprovalStore(db: Db, tenantId: string, options: ApprovalS
         throw new HttpError(400, 'invalid_decision_action')
     }
 
+    let normalizedAnswers: ReturnType<typeof normalizeDecisionAnswers> | undefined
+    if (input.answers !== undefined) {
+      normalizedAnswers = normalizeDecisionAnswers(input.answers)
+      if (!normalizedAnswers.ok) throw new HttpError(400, normalizedAnswers.error, 'invalid answers payload')
+    }
     const decisionObj: Record<string, unknown> = {
       action: input.action,
       ...(typeof input.note === 'string' && input.note.trim() !== '' ? { note: input.note.trim().slice(0, 1000) } : {}),
-      ...(Array.isArray(input.answers) ? { answers: input.answers } : {}),
+      ...(normalizedAnswers !== undefined && normalizedAnswers.ok ? { answers: normalizedAnswers.value } : {}),
     }
     const decisionJson = JSON.stringify(decisionObj)
+    if (Buffer.byteLength(decisionJson, 'utf8') > MAX_DECISION_JSON_BYTES) throw new HttpError(400, 'decision_too_large', 'decision payload exceeds limit')
 
     const txResult = await retryTransaction(db, async (tx) => {
       if (existing.run_id !== null) {

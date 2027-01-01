@@ -491,6 +491,12 @@ export async function render(ctx: ConsoleContext): Promise<void> {
                   onclick: (ev) => { void submitDecision(row, 'answer', ev.currentTarget as HTMLButtonElement) },
                 }))
               }
+              if (allowedSet.has('approve')) {
+                controls.push(button(t('批准'), {
+                  kind: 'small',
+                  onclick: (ev) => { void submitDecision(row, 'approve', ev.currentTarget as HTMLButtonElement) },
+                }))
+              }
               if (allowedSet.has('deny')) {
                 controls.push(button(t('拒绝'), {
                   kind: 'small danger-outline',

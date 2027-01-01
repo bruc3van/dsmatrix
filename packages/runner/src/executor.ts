@@ -599,6 +599,7 @@ export async function executeLeasedRun(options: ExecuteRunOptions): Promise<Exec
             remoteApprovalConfig: {
               enabled: true,
               runId: run.runId,
+              enableHumanTakeover: false,
               cuaMode: effectiveState.cua?.mode ?? (effectiveState.cua?.disabled === true ? 'disabled' : 'approval-required'),
             },
           }

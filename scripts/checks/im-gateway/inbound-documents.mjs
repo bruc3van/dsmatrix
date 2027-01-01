@@ -13,7 +13,7 @@ import {
   toInboundFileAttachment,
   MAX_INBOUND_FILE_BYTES,
 } from '@dsmatrix/im-adapters'
-import { extractDingTalkContent } from '../../../packages/im-adapters/src/drivers/inbound-driver-media.ts'
+import { extractDingTalkContent, extractWeComContent } from '../../../packages/im-adapters/src/drivers/inbound-driver-media.ts'
 import {
   appendInputAttachmentsToPrompt,
   materializeRunInputAttachments,
@@ -173,6 +173,23 @@ export function registerInboundDocumentsTests(sharedServerSecret) {
       content: { richText: [{ type: 'picture', downloadCode: 'img1', name: 'clip.tmp' }] },
     })
     assert.equal(dtRich.mediaItems[0]?.kind, 'image')
+
+    // DingTalk richText & WeCom mixed multi-paragraph text preserve newline boundaries
+    const dtMulti = extractDingTalkContent({
+      msgtype: 'richText',
+      content: { richText: [{ text: '1. 选 A' }, { text: '2. 选 B' }] },
+    })
+    assert.equal(dtMulti.text, '1. 选 A\n2. 选 B')
+    const wcMulti = extractWeComContent({
+      msgtype: 'mixed',
+      mixed: {
+        msg_item: [
+          { msgtype: 'text', text: { content: '1. 选 A' } },
+          { msgtype: 'text', text: { content: '2. 选 B' } },
+        ],
+      },
+    })
+    assert.equal(wcMulti.text, '1. 选 A\n2. 选 B')
 
     // Reject dangerous/unsupported extensions
     for (const bad of ['run.sh', 'page.html', 'evil.exe', 'macro.docm', 'vector.svg', 'archive.zip', 'script.js']) {

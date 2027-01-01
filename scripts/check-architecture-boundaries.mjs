@@ -483,11 +483,13 @@ export async function checkArchitectureBoundaries({ skipUnboundMethods = false }
     ...collectSourceFiles(join(ROOT_DIR, 'apps', 'console', 'src')),
     join(ROOT_DIR, 'packages', 'security-policy', 'src', 'catalog.ts'),
     join(ROOT_DIR, 'packages', 'protocol', 'src', 'automation.ts'),
+    join(ROOT_DIR, 'packages', 'protocol', 'src', 'brand-title.ts'),
     join(ROOT_DIR, 'packages', 'protocol', 'src', 'desired-state.ts'),
     join(ROOT_DIR, 'packages', 'protocol', 'src', 'profile.ts'),
     join(ROOT_DIR, 'packages', 'protocol', 'src', 'qr-matrix.ts'),
     join(ROOT_DIR, 'packages', 'protocol', 'src', 'svg-sanitize.ts'),
     join(ROOT_DIR, 'packages', 'protocol', 'src', 'skill-package.ts'),
+    join(ROOT_DIR, 'packages', 'protocol', 'src', 'user-questions.ts'),
     join(ROOT_DIR, 'packages', 'protocol', 'src', 'validation.ts'),
   ]
   const nodeBuiltinRe = /(?:from|import|require)\s*(?:\(\s*|\s+)['"](?:node:|electron['"]|(?:fs|path|child_process|crypto|http|https|os|net|tls|worker_threads)['"]|[^'"\n]*\/pro\/(?!brand-mark\.ts['"]))/u

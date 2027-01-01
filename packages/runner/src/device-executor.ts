@@ -1254,6 +1254,9 @@ export async function executeDeviceLeasedRun(options: ExecuteDeviceRunOptions): 
         enabled: true,
         runId: run.runId,
         deviceId: options.deviceId,
+        ...((options.workspaceKind === 'web' || (options.webManaged === true && options.workspaceKind !== 'virtual_desktop'))
+          ? { enableHumanTakeover: false }
+          : {}),
       },
       enterpriseHostConfig: {
         telemetry: {

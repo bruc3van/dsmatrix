@@ -82,25 +82,28 @@ export function extractFeishuMessageContent(msgType: string, rawContent: string)
   }
   if (msgType === 'post') {
     const post = pickPostLocaleObject(obj)
-    const chunks: string[] = []
+    const lines: string[] = []
     const imageKeys: string[] = []
     if (typeof post['title'] === 'string' && post['title'].trim() !== '') {
-      chunks.push(post['title'].trim())
+      lines.push(post['title'].trim())
     }
     const contentRows = Array.isArray(post['content']) ? post['content'] : []
     for (const row of contentRows) {
       if (!Array.isArray(row)) continue
+      const rowChunks: string[] = []
       for (const el of row) {
         if (el === null || typeof el !== 'object') continue
         const rec = el as Record<string, unknown>
         if (rec['tag'] === 'img') {
           pushUniqueImageKey(imageKeys, rec['image_key'])
         } else if (typeof rec['text'] === 'string') {
-          chunks.push(rec['text'])
+          rowChunks.push(rec['text'])
         }
       }
+      const line = rowChunks.join('').trim()
+      if (line !== '') lines.push(line)
     }
-    return { text: chunks.join(' '), imageKeys, files: [] }
+    return { text: lines.join('\n'), imageKeys, files: [] }
   }
   return { text: '', imageKeys: [], files: [] }
 }

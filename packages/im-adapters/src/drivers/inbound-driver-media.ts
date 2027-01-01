@@ -129,7 +129,7 @@ export function extractDingTalkContent(dataObj: Record<string, unknown>): {
       addItem(rec['downloadCode'], isFileItem ? 'file' : 'image', rawName)
     }
   }
-  return { text: textParts.join(' ').trim(), downloadCodes, mediaItems }
+  return { text: textParts.join('\n').trim(), downloadCodes, mediaItems }
 }
 
 export async function downloadDingTalkInboundMedia(params: {
@@ -264,7 +264,7 @@ export function extractWeComContent(body: Record<string, unknown>): {
       }
     }
   }
-  return { text: textParts.join(' ').trim(), images, media }
+  return { text: textParts.join('\n').trim(), images, media }
 }
 
 function decryptWeComAes256Cbc(buf: Buffer, rawAesKey: string): Buffer {

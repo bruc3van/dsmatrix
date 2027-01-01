@@ -1,7 +1,7 @@
 # DSMatrix（DS矩阵）产品与架构路线图
 
-- 当前基线：`v2.2.0` / `console-v2.2.0`（`PROTOCOL_VERSION = 13`，`Migration 35`，上游子模块锁定 `dsh-v0.3.0-rc.5`）
-- 关联文档：[桌面客户端架构](desktop-client-architecture.zh.md)、[统一执行节点、Web 工作台与自主任务调度技术设计](unified-execution-and-automation-design.md)、[企业安全护栏与网关防泄漏技术设计](security-guardrails-design.md)、[企业知识库模块技术设计](enterprise-knowledge-base-design.md)、[用户需求记录（2026-12-18）](user-requirements-2026-12-18.md)
+- 当前基线：已正式发布 `v2.2.0` / `console-v2.2.0`；当前开发主干 `v2.3.0-rc.14` / `console-v2.3.0-rc.14`（`PROTOCOL_VERSION = 20`，`Migration 47`，上游子模块锁定 `dsh-v0.3.0-rc.5`）
+- 关联文档：[桌面客户端架构](desktop-client-architecture.zh.md)、[统一执行节点、Web 工作台与自主任务调度技术设计](unified-execution-and-automation-design.md)、[企业安全护栏与网关防泄漏技术设计](security-guardrails-design.md)、[企业知识库模块技术设计](enterprise-knowledge-base-design.md)、[AI-Native 控制面、变更集治理与控制台原生配置整栏技术方案](ai-native-control-plane-design-2027-01-01.md)、[用户需求记录（2026-12-18）](user-requirements-2026-12-18.md)
 
 ---
 
@@ -25,6 +25,7 @@
   - **阶段一（`PROTOCOL_VERSION = 14`、`Migration 36`）**：服务账号全路径隔离、部门私有 Runner 池、定时任务与运行级双分支鉴权、独立产物 CAS、`@dsmatrix/runner`、`@dsmatrix/plugin-enterprise-host`（`telemetry`）与 `deploy/Dockerfile.runner`。
   - **阶段二（`PROTOCOL_VERSION = 15`、`Migration 37`）**：设备码登录与无桌面服务器 Web CLI、`packages/orchestrator`（Docker + Kubernetes 双驱动）、`deploy/k8s/` 部署清单、`/app/:workspaceId/*` 反向代理与唤醒过渡页、`scheduleSync` 与跨端 `user_preferences`/`session_catalog` 同步。
   - **阶段三（`PROTOCOL_VERSION = 16–18`、`Migration 38–40`）**：`deploy/Dockerfile.virtual-desktop`、限时鉴权远程接管、桌面客户端专职执行节点模式与紧急停止热键、`remoteApproval` + `request_human_takeover`、工作台「执行与审批」页、企业 IM Webhook 路由与按 `notify_policy` 的终态异步回推、项目知识空间自助管理、云端工作区原地升级与 `dsmatrix-browser-pool` 云端隔离浏览器服务，以及 6 份容器镜像的 CI/Release 流水线与冒烟脚本。
+  - **主干增量演进（`PROTOCOL_VERSION = 19–20`、`Migration 41–47`）**：解耦 IM 调度网关（微信 iLink、企微 AI Bot、飞书与钉钉扫码/长连接）、知识库分片上传与自动同步单文件限额、工作区卷回收状态跟踪及任务输入附件持久化。
 - **待随发版推进**：打标发布前在 `v*` / `console-v*` 正式流程汇总 `[Unreleased]` 变更日志，并评估同步官网（`dsmatrix-web`）部署与特性说明。
 
 ### 2. 企业安全护栏（阶段二）
@@ -52,6 +53,14 @@
 - **服务端多租户运营**：依托现有全表 `tenant_id` 数据隔离基础（[ADR-0005](adr/0005-portable-storage-tenant-id.md)），建设租户级套餐配置、模型授权、终端席位上限、租户独立品牌与管理后台。
 - **集团多部门品牌定制**：支持按组织架构/部门自定义客户端展示名称与视觉识别。
 - **信创生态适配**：推进国产化操作系统与国产数据库方言适配。
+
+### 3. AI-Native 控制面与控制台原生配置整栏
+
+对应设计见 [ai-native-control-plane-design-2027-01-01.md](ai-native-control-plane-design-2027-01-01.md) 与 [ADR-0011](adr/0011-ai-native-control-plane-and-console-copilot.md)（阶段一保持 `PROTOCOL_VERSION = 20` 并新增 `Migration 48`；阶段二演进至 `PROTOCOL_VERSION = 21` 并新增 `Migration 49`）：
+
+- **阶段一（单机与集群同构即刻闭环）**：沉淀 `Admin Action Facade`（`*InTx` 纯 SQL 原语与 `postCommitEffects`）与持久化声明式 `ChangeSet` 状态机（`ConfigSnapshotReader` 无锁仿真、混合乐观锁、分级回滚、`dual_role` 双签、分主体 `step_up_token`、`admin_copilot_usage` 独立计量与哈希链审计）；随镜像构建离线产品知识包（`product-kb.json`）并接入 `admin_search_docs`/`admin_read_doc` 与 `check:product-kb` 持续保鲜 CI 门禁；上线管理控制台右侧纯净原生整栏（独立样式表 `copilot.css`、路由直达芯片、兼容 `direct`/`litellm`/`none` 三网关模式）、前置 DLP 预检与基于 RFC 6902 `/diff` 的独立只读预览视图。
+- **阶段二（端侧原生插件、全域覆盖、文档保鲜与外部标准 MCP）**：通过 `PROTOCOL_VERSION = 21` 门控交付双端插件 `@dsmatrix/plugin-admin-copilot`（原生 `ctx.tools` 经 POSIX UDS `UserControlBridge` + `tool.call.toolview` 跳转兜底），补齐全量 18 类配置域，新增模块化双语 `docs/product-guide/` 与 `watched_sources` PR 鲜度联动，新增 `Migration 49` 隔离 `session.kind = 'mcp_oauth'` 开放外部 OAuth 2.1 + PKCE `/v1/admin-mcp`（含 `dsmatrix://admin/docs/{docId}` Resource），并打通 `im-gateway` 待签批只读提醒。
+- **阶段三（运维智能化、灰度编排与知识缺口闭环）**：上线变更集定向灰度分批下发、配置漂移与安全基线定期巡检、变更集模板复用，以及产品答疑匿名未解答缺口反馈统计。
 
 ---
 

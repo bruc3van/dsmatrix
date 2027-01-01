@@ -14,5 +14,6 @@
 | [0008](0008-identity-sources.md) | 身份源：飞书、钉钉、企业微信、OIDC 的登录与通讯录同步用同一个模型 |
 | [0009](0009-join-from-settings.md) | 员工从客户端设置加入组织：先登录，再拿组织公钥 |
 | [0010](0010-agent-runtime-pack.md) | Agent 离线运行时包（Python + 办公库） |
+| [0011](0011-ai-native-control-plane-and-console-copilot.md) | AI-Native 控制面变更集、零模型接触密钥注入与控制台原生配置整栏（提议中） |
 
 0001–0005、0008、0010 在 2.0 有修订；0006、0007 已停用，见各文说明。

@@ -30,6 +30,10 @@ import { isEligibleImMember, type ImIdentityResolver } from './identity.ts'
 import { attachInputAttachmentsToQueueItem, attachInputAttachmentsToRun, bindQueuedInputAttachmentsToRun, prepareAuthorizedInboundAttachments, type StoredInboundAttachment } from './inbound-attachments.ts'
 import type { ImOutbound } from './outbound.ts'
 import {
+  handleImApprovalAction,
+  tryAnswerPendingP2pQuestion,
+} from './question-reply.ts'
+import {
   ACTIVE_IM_RUN_STATUSES,
   classifyUnrecoverableSessionResumeError,
   parseReplyHandle,
@@ -607,77 +611,30 @@ export function createImDispatch(deps: ImDispatchDeps) {
       return handleBindCode(event, cmd.code, event.accountId, senderPerson)
     }
 
-    // 2. Card button callback or short-code approval command.
-    if (event.cardAction !== undefined || cmd?.kind === 'approval') {
-      let approvalId = event.cardAction?.approvalId ?? ''
-      const action = event.cardAction?.action ?? (cmd?.kind === 'approval' ? cmd.action : undefined)
-      const note = event.cardAction?.note ?? (cmd?.kind === 'approval' ? cmd.note : undefined)
-      if (approvalId === '' && cmd?.kind === 'approval') {
-        const pendingRow = await approvalStore.findPendingApprovalByShortCode(cmd.shortCode)
-        if (pendingRow === undefined) {
-          await replyNotice(event, '审批短码无效', `未找到待处理的审批请求（${cmd.shortCode}）。`)
-          return { ok: true, dispatched: false, reason: 'approval_not_found' }
-        }
-        approvalId = pendingRow.id
-      }
-      if (action === undefined || approvalId === '') {
-        return { ok: true, dispatched: false, reason: 'invalid_approval_action' }
-      }
-
-      // Resolve approving actor: prefer verified sender identity; fallback to sender-pinned legacy webhook binding.
-      let approverPerson = senderPerson
-      if (approverPerson === undefined && event.transportMode === 'webhook') {
-        const legacyBinding = await imStore.resolveBinding(provider, event.externalChatId, '')
-        if (legacyBinding !== undefined) {
-          const targetPerson = await store.user(legacyBinding.target_user_id)
-          if (
-            isEligibleImMember(targetPerson)
-            && legacyBinding.external_user_id !== null
-            && event.sender.externalUserId !== ''
-            && safeEqual(event.sender.externalUserId, legacyBinding.external_user_id)
-          ) {
-            approverPerson = targetPerson
-          }
-        }
-      }
-      if (approverPerson === undefined || !isEligibleImMember(approverPerson)) {
-        if (event.transportMode === 'webhook') {
-          throw new HttpError(403, 'forbidden', 'approval card callback requires a verified active human approver')
-        }
-        await replyNotice(event, '无权操作审批', '未能验证您的企业成员身份或当前角色禁止执行审批操作。')
-        return { ok: true, dispatched: false, reason: 'approver_unauthorized' }
-      }
-      const actor = await deps.resolvePersonApprovalActor(approverPerson)
-      let decided
-      try {
-        decided = await approvalStore.decideApproval(approvalId, actor, {
-          action,
-          ...(note !== undefined ? { note } : {}),
-        })
-      } catch (err) {
-        if (event.transportMode === 'gateway' && err instanceof HttpError) {
-          await replyNotice(event, '审批操作未生效', `原因：${err.code}`)
-          return { ok: true, dispatched: false, reason: err.code }
-        }
-        throw err
-      }
-      await store.audit({
-        actorType: 'user',
-        actorId: approverPerson.id,
-        action: 'approval.decided_via_im',
-        target: decided.id,
-        detail: { provider, accountId: event.accountId, action, status: decided.status },
+    // 2. Card button callback or short-code approval command (require @bot mention in group chats for text commands).
+    const isGroupUnmentionedApprovalCmd = event.cardAction === undefined
+      && cmd?.kind === 'approval'
+      && event.chatType === 'group'
+      && !event.mentionedBot
+    if (!isGroupUnmentionedApprovalCmd && (event.cardAction !== undefined || cmd?.kind === 'approval')) {
+      return handleImApprovalAction({
+        db,
+        tenantId,
+        store,
+        imStore,
+        approvalStore,
+        automationStore,
+        notifyRunResumed: (run, label) => imOutbound.notifyRunResumed(run, label),
+        flushSessionTextOnce: (sid, max, budgetMs) => imOutbound.flushSessionTextOnce(sid, max, budgetMs),
+        resolveImPolicy: (person) => deps.resolveImPolicy(person),
+        resolvePersonApprovalActor: (person) => deps.resolvePersonApprovalActor(person),
+        replyNotice: (ev, title, body, sid) => replyNotice(ev, title, body, sid),
+        event,
+        provider,
+        cmd: cmd?.kind === 'approval' ? cmd : undefined,
+        senderPerson,
+        matchedSubject: resolvedSender?.matchedSubject,
       })
-      if (event.transportMode === 'gateway') {
-        await replyNotice(event, '审批已处理', `请求状态已更新为：${decided.status}。`)
-        if ((action === 'approve' || action === 'resume' || action === 'answer') && decided.runId !== null && decided.runId !== '') {
-          const linkedRun = await automationStore.getRun(decided.runId)
-          if (linkedRun !== undefined) {
-            void imOutbound.notifyRunResumed(linkedRun).catch(() => undefined)
-          }
-        }
-      }
-      return { ok: true, dispatched: false, approvalId: decided.id, status: decided.status }
     }
 
     // 3. Legacy webhook binding path (when transportMode === 'webhook' && accountId === '').
@@ -974,6 +931,17 @@ export function createImDispatch(deps: ImDispatchDeps) {
       }
       await replyNotice(event, '已中止当前任务', `在途运行：${cancelled ? '已发送取消指令' : '无'}\n已清空排队消息：${String(cleared)} 条`, session.id)
       return { ok: true, dispatched: false, reason: 'stopped' }
+    }
+
+    if (session.active_run_id !== null && !session.active_run_id.startsWith('pending:') && (event.attachments?.length ?? 0) === 0 && event.text.trim() !== '') {
+      const answered = await tryAnswerPendingP2pQuestion({
+        db, tenantId, store, approvalStore, automationStore,
+        notifyRunResumed: (run, label) => imOutbound.notifyRunResumed(run, label),
+        resolvePersonApprovalActor: (person) => deps.resolvePersonApprovalActor(person),
+        replyNotice: (ev, title, body, sid) => replyNotice(ev, title, body, sid),
+        event, provider, senderPerson, sessionId: session.id, activeRunId: session.active_run_id,
+      })
+      if (answered !== undefined) return answered
     }
 
     const prepared = await prepareAuthorizedInboundAttachments({ db, tenantId, artifactsDir: config.artifactsDir, provider, text: event.text, attachments: event.attachments })

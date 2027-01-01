@@ -3,11 +3,12 @@ import { randomBytes } from 'node:crypto'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import net from 'node:net'
 import { join } from 'node:path'
-import { API, WEB_TICKET_HEADER } from '@dsmatrix/protocol'
+import { API, rewriteBrandTitle, WEB_TICKET_HEADER } from '@dsmatrix/protocol'
 import { bootstrapManagedWorkspaceSession, buildPluginPolicySnapshot, decorateWebCompanyPlugins, deriveManagedMasterKey, startUserControlBridge, summarizeEnterprisePolicy, UserSessionClient } from '@dsmatrix/runner'
 import { verifyDesktopPluginPolicyHmac } from '../../../src/pro/enterprise/plugin-policy-cache.ts'
 import { verifyWorkspaceTicket } from '../../../packages/enterprise-host-plugin/src/auth.ts'
 import { deriveWorkspaceTicketSecret } from '../../../apps/server/src/web-proxy.ts'
+import { rewriteWorkspaceHtmlBranding } from '../../../apps/server/src/web-proxy/html-brand.ts'
 import { SERVER_SECRET, adminJson, webDevSignIn, encodeWsTextFrame, decodeWsTextFrame, openRawWsTunnel } from './harness.mjs'
 
 export async function runPhase2ProxyAndScheduleFlow(ctx) {
@@ -84,6 +85,110 @@ export async function runPhase2ProxyAndScheduleFlow(ctx) {
         await new Promise((r) => setTimeout(r, 25))
       }
       assert.equal(wsReady, true, 'workspace must become ready after orchestrator ensure completes')
+
+      // Verify root HTML proxy rewrites upstream DSH Local Build title and whale favicons to DSMatrix / tenant branding,
+      // strips conditional cache headers, supports /index.html, /preview.html, HEAD, >256KB streaming passthrough, and resists ReDoS.
+      {
+        const defaultHtmlRes = await fetch(base + `/app/${encodeURIComponent(aliceWsId)}/`, {
+          headers: { cookie: aliceWebCookie, accept: 'text/html', 'if-none-match': '"upstream-html-v1"', 'accept-encoding': 'gzip, br' },
+        })
+        assert.equal(defaultHtmlRes.status, 200, 'proxy must strip If-None-Match so backend does not return stale 304')
+        assert.equal(defaultHtmlRes.headers.get('etag'), null, 'rewritten workspace root HTML must drop stale upstream ETag')
+        assert.equal(defaultHtmlRes.headers.get('last-modified'), null)
+        assert.equal(defaultHtmlRes.headers.get('cache-control'), 'no-store')
+        const rootBackendReq = receivedBackendRequests.at(-1)
+        assert.equal(rootBackendReq?.ifNoneMatch, '', 'proxy must strip If-None-Match on root GET')
+        assert.equal(rootBackendReq?.acceptEncoding, 'identity', 'proxy must force identity encoding on root GET')
+        const defaultHtml = await defaultHtmlRes.text()
+        assert.ok(defaultHtml.includes('<title lang="en">DSMatrix</title>'), `expected default DSMatrix title in proxied HTML: ${defaultHtml}`)
+        assert.equal(defaultHtml.includes('DSH Local Build'), false)
+        assert.ok(defaultHtml.includes('href="/console/logo.svg"'), `expected default DSMatrix favicon in proxied HTML: ${defaultHtml}`)
+        assert.equal(defaultHtml.includes('favicon-dark.svg'), false)
+
+        // Explicit /index.html, /preview.html, and HEAD / must also align headers & branding; non-root /report.html must pass through untouched.
+        for (const rel of ['index.html', 'preview.html']) {
+          const r = await fetch(base + `/app/${encodeURIComponent(aliceWsId)}/${rel}`, {
+            headers: { cookie: aliceWebCookie, accept: 'text/html' },
+          })
+          assert.equal(r.status, 200)
+          const txt = await r.text()
+          assert.ok(txt.includes('>DSMatrix</title>'), `${rel} must be rewritten`)
+        }
+        const headRes = await fetch(base + `/app/${encodeURIComponent(aliceWsId)}/`, {
+          method: 'HEAD',
+          headers: { cookie: aliceWebCookie, 'if-none-match': '"upstream-html-v1"' },
+        })
+        assert.equal(headRes.status, 200)
+        assert.equal(headRes.headers.get('etag'), null)
+        assert.equal(headRes.headers.get('cache-control'), 'no-store')
+
+        const nonRootRes = await fetch(base + `/app/${encodeURIComponent(aliceWsId)}/report.html`, {
+          headers: { cookie: aliceWebCookie, accept: 'text/html' },
+        })
+        assert.equal(nonRootRes.status, 200)
+        assert.equal(nonRootRes.headers.get('etag'), '"report-v1"', 'non-root HTML must preserve upstream ETag')
+        assert.ok((await nonRootRes.text()).includes('<title>DSH Local Build</title>'), 'non-root HTML must pass through untouched')
+
+        // >256KB chunked root HTML must switch cleanly to streaming passthrough without dropping body.
+        const largeHtmlRes = await fetch(base + `/app/${encodeURIComponent(aliceWsId)}/?large=1`, {
+          headers: { cookie: aliceWebCookie, accept: 'text/html' },
+        })
+        assert.equal(largeHtmlRes.status, 200)
+        const largeBody = await largeHtmlRes.text()
+        assert.ok(largeBody.length > 260_000 && largeBody.endsWith('</body></html>'), 'oversized HTML must stream through intact')
+
+        // Upstream gzip-encoded root HTML must pass through intact (check raw bytes via Content-Encoding header).
+        const gzipHtmlRes = await fetch(base + `/app/${encodeURIComponent(aliceWsId)}/?gzip=1`, {
+          headers: { cookie: aliceWebCookie, accept: 'text/html' },
+        })
+        assert.equal(gzipHtmlRes.status, 200)
+        assert.equal(gzipHtmlRes.headers.get('content-encoding'), 'gzip', 'proxy must preserve upstream content-encoding: gzip')
+        const gzipBody = await gzipHtmlRes.text()
+        assert.ok(gzipBody.includes('gzip-ok'), `gzipped upstream response must decode cleanly, got: ${gzipBody}`)
+
+        const customLogoSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" rx="4" fill="#111827"/></svg>'
+        try {
+          const brandPut = await adminJson(base, adminCookie, 'PATCH', '/admin/api/organization', {
+            branding: { appName: '迪思矩阵科技有限公司', logoSvg: customLogoSvg },
+          })
+          assert.equal(brandPut.status, 200)
+          const brandedHtmlRes = await fetch(base + `/app/${encodeURIComponent(aliceWsId)}/`, {
+            headers: { cookie: aliceWebCookie, accept: 'text/html' },
+          })
+          assert.equal(brandedHtmlRes.status, 200)
+          const brandedHtml = await brandedHtmlRes.text()
+          assert.ok(brandedHtml.includes('<title lang="en">迪思矩阵科技有限公司</title>'), `expected custom tenant title in proxied HTML: ${brandedHtml}`)
+          assert.ok(brandedHtml.includes('href="data:image/svg+xml;charset=utf-8,') && brandedHtml.includes('type="image/svg+xml"'), `expected custom safe SVG logo favicon: ${brandedHtml}`)
+        } finally {
+          await adminJson(base, adminCookie, 'PATCH', '/admin/api/organization', { branding: { appName: '', logoSvg: '' } })
+        }
+
+        // Pure html-brand & brand-title hardening checks: non-brand untouched, single-pass entities, prefix-brand session suffix, O(N) ReDoS guard.
+        const nonBrandHtml = '<!doctype html><html><head><title>Safe Public Page</title></head><body>ok</body></html>'
+        assert.equal(rewriteWorkspaceHtmlBranding(nonBrandHtml, { appName: '迪思矩阵科技有限公司' }), nonBrandHtml, 'non-DSH HTML titles must stay untouched')
+        const entityHtml = '<!doctype html><html><head><title>A &amp;lt; B &#x2014; DSH Local Build</title></head><body></body></html>'
+        const rewrittenEntityHtml = rewriteWorkspaceHtmlBranding(entityHtml, { appName: '迪思矩阵科技' })
+        assert.ok(rewrittenEntityHtml.includes('<title>A &amp;lt; B — 迪思矩阵科技</title>'), `single-pass entity decoding must preserve &amp;lt;: ${rewrittenEntityHtml}`)
+        for (const badLogo of [
+          '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+          'javascript:alert(1)',
+        ]) {
+          const downgraded = rewriteWorkspaceHtmlBranding(
+            '<!doctype html><html><head><link rel="icon" href="/favicon.svg"><title>DSH Local Build</title></head><body></body></html>',
+            { appName: 'DSMatrix', logoSvg: badLogo },
+          )
+          assert.ok(downgraded.includes('href="/console/logo.svg"'), `malicious logoSvg must downgrade to default /console/logo.svg: ${downgraded}`)
+          assert.equal(downgraded.includes('javascript:'), false)
+          assert.equal(downgraded.includes('<script'), false)
+        }
+        assert.equal(rewriteBrandTitle('DSMatrix 部署手册 — DSH 本地构建', 'DSMatrix').title, 'DSMatrix 部署手册 — DSMatrix')
+        assert.equal(rewriteBrandTitle('DeepSeek Harness 调研 — DSH 本地构建', '迪思矩阵科技').title, 'DeepSeek Harness 调研 — 迪思矩阵科技')
+
+        const t0 = Date.now()
+        rewriteWorkspaceHtmlBranding('<link '.repeat(40_000) + '</head>', { appName: 'DSMatrix' })
+        const elapsedMs = Date.now() - t0
+        assert.ok(elapsedMs < 200, `rewriteWorkspaceHtmlBranding must run in linear time (<200ms), took ${String(elapsedMs)}ms`)
+      }
 
       // Rules 1, 3, 6: prefix strip, spoofed x-dsmatrix-ticket stripped & replaced with valid HMAC ticket,
       // dsmatrix_* cookie request/response isolation, and Set-Cookie Domain strip + Path rewrite.

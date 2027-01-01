@@ -578,8 +578,8 @@ function parseReceiveMessageEvent(
   const msgType = typeof message['message_type'] === 'string' ? message['message_type'] : ''
   const rawContent = typeof message['content'] === 'string' ? message['content'] : ''
   const { text: rawText, imageKeys, files } = extractFeishuMessageContent(msgType, rawContent)
-  const cleanedText = rawText.replace(/<at[^>]*>[\s\S]*?<\/at>/giu, ' ').replace(/\s+/gu, ' ').trim()
-  const finalText = cleanedText.replace(/@_user_\d+\s*/gu, '').trim()
+  const cleanedText = rawText.replace(/\r\n?/gu, '\n').replace(/<at[^>]*>[\s\S]*?<\/at>/giu, ' ').replace(/@_user_\d+[ \t]*/gu, '')
+  const finalText = cleanedText.split('\n').map((line) => line.replace(/[ \t]+/gu, ' ').trim()).join('\n').trim()
   if (finalText === '' && imageKeys.length === 0 && files.length === 0) return undefined
 
   // Fail-closed: only explicit `p2p` maps to private DM; `group` and `topic` stay group-gated.

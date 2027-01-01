@@ -131,7 +131,12 @@ export function renderExecutionApprovalsSection(viewCtx: ExecutionApprovalsSecti
                 && (item.vncAvailable === true || targetNode?.vncAvailable === true)
               const shotUrl = screenshots[item.id]
               const questions = item.kind === 'user_question' ? parseApprovalQuestions(item.payload) : []
-              const isApprovalQuestion = questions.length > 0 && questions.every((q) => q.isApprovalIntent)
+              const allowedActions = Array.isArray(item.allowedActions) ? item.allowedActions : undefined
+              const isApprovalQuestion = item.kind === 'user_question' && (
+                allowedActions !== undefined
+                  ? allowedActions.includes('approve') && !allowedActions.includes('answer')
+                  : questions.some((q) => q.isApprovalIntent)
+              )
               const showQuestionCustomInputs = item.kind === 'user_question'
                 && !isApprovalQuestion
                 && questions.some((q) => !q.isApprovalIntent)
@@ -170,7 +175,7 @@ export function renderExecutionApprovalsSection(viewCtx: ExecutionApprovalsSecti
                           {q.detail !== undefined && (
                             <p className="dsh_wb_caption dsh_wb_captionFlat">{q.detail}</p>
                           )}
-                          {!q.isApprovalIntent && q.options.length > 0 && (
+                          {!isApprovalQuestion && !q.isApprovalIntent && q.options.length > 0 && (
                             <div
                               className="dsh_wb_checks"
                               role={q.multiSelect ? 'group' : 'radiogroup'}
@@ -219,7 +224,7 @@ export function renderExecutionApprovalsSection(viewCtx: ExecutionApprovalsSecti
                               })}
                             </div>
                           )}
-                          {!q.isApprovalIntent && (
+                          {!isApprovalQuestion && !q.isApprovalIntent && (
                             <div className="dsh_wb_fieldRow dsh_wb_fieldRowFull">
                               <input
                                 type="text"

@@ -230,8 +230,11 @@ export function attachHostSessionRunnerModule(
       agent?: SessionControllerAgentLike
     } = { abort: runAc, sessionId: msg.dshSessionId, requestId, queued: true, promptSubmitted: false }
     activeRunControllers.set(msg.runId, runEntry)
-    activeRunsBySession?.set(msg.dshSessionId, msg.runId)
     let cancelled = false
+    const bindActiveRunForSession = (): void => {
+      if (cancelled || runAc.signal.aborted) return
+      activeRunsBySession?.set(msg.dshSessionId, msg.runId)
+    }
     let finalReason: string | undefined
     let errorSummary: string | undefined
     let exitCode = 1
@@ -406,14 +409,29 @@ export function attachHostSessionRunnerModule(
           const currentSeq = hasSeq ? ev.seq as number : fallbackSeq++
           if (eventType === 'user/message') {
             const msgObj = ev.data !== null && typeof ev.data === 'object'
-              ? ev.data as { source?: { rpcId?: unknown } }
+              ? ev.data as { source?: { kind?: unknown; rpcId?: unknown } }
               : undefined
             const rpcId = msgObj?.source?.rpcId
-            if (rpcId === undefined || rpcId === runEntry.requestId) {
+            const sourceKind = msgObj?.source?.kind
+            if (
+              rpcId === runEntry.requestId
+              || (
+                rpcId === undefined
+                && runEntry.promptSubmitted
+                && (sourceKind === undefined || sourceKind === 'user')
+                && findQueuedItemId(agent, runEntry.requestId) === undefined
+              )
+            ) {
               runEntry.queued = false
+              bindActiveRunForSession()
             }
-          } else if (eventType === 'turn/start' && findQueuedItemId(agent, runEntry.requestId) === undefined) {
+          } else if (
+            eventType === 'turn/start'
+            && runEntry.promptSubmitted
+            && findQueuedItemId(agent, runEntry.requestId) === undefined
+          ) {
             runEntry.queued = false
+            bindActiveRunForSession()
           }
           if (eventType === 'assistant/message') {
             const extracted = extractAssistantTextFromEventData(ev.data)
@@ -454,6 +472,9 @@ export function attachHostSessionRunnerModule(
       if (runAc.signal.aborted) {
         markAbortedOutcome()
       } else {
+        if (agent.status === undefined || agent.status === 'idle') {
+          bindActiveRunForSession()
+        }
         const promptContent: SessionPromptContentPartLike[] = [{ type: 'text', text: msg.prompt }]
         if (Array.isArray(msg.inputImages) && msg.inputImages.length > 0) {
           const allowedRoots: string[] = []

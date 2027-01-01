@@ -57,6 +57,7 @@ export interface EnterpriseHostScheduleSyncConfig {
 
 export interface EnterpriseHostRemoteApprovalConfig {
   enabled?: boolean
+  enableHumanTakeover?: boolean
   cuaMode?: 'disabled' | 'approval-required' | 'enabled'
   requiredApprovalMcpServers?: string[]
   runId?: string
@@ -224,6 +225,7 @@ export interface UserQuestionAnswerLike {
 
 export interface UserQuestionsServiceLike {
   answer(agent: unknown, callId: string, answer: UserQuestionAnswerLike): boolean
+  attachWait?(agent: unknown, callId: string, signal: AbortSignal): AsyncIterable<{ remainingMs: number }>
 }
 
 export interface ToolsServiceLike {

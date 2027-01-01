@@ -4,6 +4,7 @@
  * @module @dsmatrix/im-adapters/markdown
  */
 
+import { MAX_QUESTION_REPLY_CHARS } from '@dsmatrix/protocol'
 import { assertNever, type ApprovalActionName, type SemanticOutboundEnvelope } from './types.ts'
 
 export function stripRichMarkdown(markdown: string): string {
@@ -205,7 +206,7 @@ export function parseImCommand(rawText: string): ParsedImCommand | undefined {
       kind: 'approval',
       action: 'answer',
       shortCode: answerMatch[1].toUpperCase(),
-      note: answerMatch[2].trim().slice(0, 1000),
+      note: answerMatch[2].trim().slice(0, MAX_QUESTION_REPLY_CHARS),
     }
   }
   return undefined

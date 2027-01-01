@@ -9,6 +9,7 @@
 import { basename } from 'node:path'
 import {
   IM_PROVIDERS,
+  isApprovalIntentPayload,
   type ApprovalRequestRecord,
   type EffectiveImPolicy,
   type ImProvider,
@@ -27,6 +28,7 @@ import type { AutomationStore, TaskRunRow } from '../automation-store.ts'
 import type { ServerConfig } from '../config.ts'
 import type { Role, Store, User } from '../store.ts'
 import { classifyUnrecoverableSessionResumeError } from './dispatch.ts'
+import { formatApprovalBodyForIm } from './question-reply.ts'
 import { parseReplyHandle, type ImOutboundDeliveryRow, type ImStore } from './store.ts'
 import type { WebhookSender } from './webhooks.ts'
 
@@ -116,12 +118,13 @@ interface RunProgressState {
   updatedAt: number
 }
 
-function allowedActionsForApproval(kind: ApprovalRequestRecord['kind']): ApprovalActionName[] {
-  switch (kind) {
+function allowedActionsForApproval(created: Pick<ApprovalRequestRecord, 'kind' | 'payload'>): ApprovalActionName[] {
+  switch (created.kind) {
     case 'tool_approval': return ['approve', 'deny', 'cancel']
-    case 'user_question': return ['answer', 'deny', 'cancel']
+    case 'user_question':
+      return isApprovalIntentPayload(created.payload) ? ['approve', 'deny', 'cancel'] : ['answer', 'deny', 'cancel']
     case 'desktop_takeover': return ['resume', 'cancel']
-    default: return assertNever(kind)
+    default: return assertNever(created.kind)
   }
 }
 
@@ -789,7 +792,7 @@ export function createImOutbound(deps: ImOutboundDeps) {
     await deliverEphemeralProgress(run, 'DSMatrix 正在执行任务', body, false)
   }
 
-  async function notifyRunResumed(run: TaskRunRow): Promise<void> {
+  async function notifyRunResumed(run: TaskRunRow, stepLabel = '• 审批已通过，继续执行中…'): Promise<void> {
     if (Number(run.cancelled) === 1 || isTerminalRunStatus(run.status)) return
     const streamKey = `run:${run.parent_run_id ?? run.id}`
     if (isTombstoned(run.id) || isTombstoned(streamKey)) return
@@ -799,7 +802,7 @@ export function createImOutbound(deps: ImOutboundDeps) {
       existing.lastPhaseKey = 'resumed'
       existing.updatedAt = Date.now()
     }
-    await deliverEphemeralProgress(run, 'DSMatrix 正在执行任务', '• 审批已通过，继续执行中…', false)
+    await deliverEphemeralProgress(run, 'DSMatrix 正在执行任务', stepLabel, false)
   }
 
   async function notifyRunTerminal(run: TaskRunRow): Promise<void> {
@@ -1125,7 +1128,7 @@ export function createImOutbound(deps: ImOutboundDeps) {
         : 'DSMatrix 操作审批请求'
     const kind: 'approval' | 'takeover' = created.kind === 'desktop_takeover' ? 'takeover' : 'approval'
     const shortCode = created.shortCode ?? created.id.slice(-6).toUpperCase()
-    const allowedActions = allowedActionsForApproval(created.kind)
+    const allowedActions = allowedActionsForApproval(created)
     const ttlMs = Math.max(60_000, Date.parse(created.expiresAt) - Date.now())
 
     const targets = new Map<string, { accountId: string; provider: ImProvider; externalChatId: string; threadId: string; sessionId: string | null }>()
@@ -1145,22 +1148,12 @@ export function createImOutbound(deps: ImOutboundDeps) {
       if (accountId !== '') {
         const acc = await imStore.getAccountRow(accountId)
         if (acc !== undefined && acc.revoked_at === null && Number(acc.enabled) === 1) {
-          addTarget({
-            accountId,
-            provider,
-            externalChatId: linkedRun.im_chat_id,
-            threadId: linkedRun.im_thread_id ?? '',
-            sessionId: linkedRun.im_session_id ?? null,
-          })
+          addTarget({ accountId, provider, externalChatId: linkedRun.im_chat_id, threadId: linkedRun.im_thread_id ?? '', sessionId: linkedRun.im_session_id ?? null })
         }
       } else {
         const pinnedBinding = await imStore.resolveBinding(provider, linkedRun.im_chat_id, '')
         if (pinnedBinding !== undefined && pinnedBinding.enabled === 1) {
-          addTarget({
-            accountId: pinnedBinding.account_id ?? '',
-            provider: pinnedBinding.provider,
-            externalChatId: pinnedBinding.external_chat_id,
-          })
+          addTarget({ accountId: pinnedBinding.account_id ?? '', provider: pinnedBinding.provider, externalChatId: pinnedBinding.external_chat_id })
         }
       }
     } else if (linkedRun?.job_id !== null && linkedRun?.job_id !== undefined) {
@@ -1179,23 +1172,20 @@ export function createImOutbound(deps: ImOutboundDeps) {
       }
     }
 
-    for (const target of targets.values()) {
+    const runReplyHandle = linkedRun !== undefined ? await resolveRunReplyHandle(linkedRun) : undefined
+    for (const [targetKey, target] of targets.entries()) {
+      const isPinnedTarget = linkedRun !== undefined
+        && linkedRun.im_provider === target.provider
+        && linkedRun.im_chat_id === target.externalChatId
+        && (linkedRun.im_account_id ?? '') === target.accountId
+      const targetChatType: 'p2p' | 'group' = target.sessionId !== null ? 'p2p' : 'group'
+      const body = formatApprovalBodyForIm(created, { directReplySupported: target.sessionId !== null && target.accountId !== '' })
       void enqueueAndTryDeliver({
-        accountId: target.accountId,
-        provider: target.provider,
-        externalChatId: target.externalChatId,
-        threadId: target.threadId,
-        sessionId: target.sessionId,
-        ttlMs,
-        envelope: {
-          kind,
-          approvalId: created.id,
-          shortCode,
-          title,
-          body: created.reason,
-          actionUrl,
-          allowedActions,
-        },
+        accountId: target.accountId, provider: target.provider, externalChatId: target.externalChatId,
+        threadId: target.threadId, chatType: targetChatType, sessionId: target.sessionId,
+        dedupKey: `approval:${created.id}:${targetKey}`, ttlMs,
+        ...(isPinnedTarget && runReplyHandle !== undefined ? { replyHandle: runReplyHandle } : {}),
+        envelope: { kind, approvalId: created.id, shortCode, title, body, actionUrl, allowedActions },
       }).catch(() => undefined)
     }
   }

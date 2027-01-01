@@ -20,6 +20,12 @@
 import http from 'node:http'
 import https from 'node:https'
 import { BUILTIN_HIGH_CONFIDENCE_DLP_RULES, compileDlpEngine } from '@dsmatrix/security-policy'
+import {
+  isApprovalIntentQuestions,
+  mapRemoteDecisionToQuestionAnswer,
+  resolveActiveRunId,
+  serializeQuestionsForApproval,
+} from './remote-approval-questions.ts'
 import type {
   ApprovalOutcomeLike,
   ApprovalRequestEventLike,
@@ -63,7 +69,7 @@ function disposeResource(handle: unknown): void {
   }
 }
 
-function makeUserQuestionError(code: 'ASK_TIMED_OUT' | 'ASK_CANCELLED' | 'NO_PROVIDER', message: string): Error & { code: string } {
+function makeUserQuestionError(code: 'ASK_TIMED_OUT' | 'ASK_CANCELLED' | 'ASK_ABORTED' | 'NO_PROVIDER', message: string): Error & { code: string } {
   const err = new Error(message) as Error & { code: string }
   err.name = 'UserQuestionError'
   err.code = code
@@ -74,6 +80,10 @@ const APPROVAL_DLP_ENGINE = compileDlpEngine(BUILTIN_HIGH_CONFIDENCE_DLP_RULES)
 
 function isAborted(signal?: AbortSignal): boolean {
   return signal?.aborted === true
+}
+
+function isTimedOutAbortReason(reason: unknown): boolean {
+  return typeof reason === 'object' && reason !== null && Reflect.get(reason, 'code') === 'ASK_TIMED_OUT'
 }
 
 function redactArgs(value: unknown, depth = 0): unknown {
@@ -211,6 +221,7 @@ interface BackgroundWaiterEntry {
 export function attachRemoteApprovalModule(
   ctx: HostContextLike,
   config: EnterpriseHostRemoteApprovalConfig,
+  activeRunsBySession?: ReadonlyMap<string, string>,
 ): RemoteApprovalHandle {
   if (config.enabled === false) {
     return { cleanup: async () => undefined }
@@ -352,6 +363,8 @@ export function attachRemoteApprovalModule(
   const createAndPollApproval = async (
     payload: {
       kind: 'tool_approval' | 'user_question' | 'desktop_takeover'
+      runId?: string
+      skipScreenshot?: boolean
       toolName?: string
       reason: string
       payload?: Record<string, unknown>
@@ -359,12 +372,14 @@ export function attachRemoteApprovalModule(
     },
     signal?: AbortSignal,
     maxWaitMs = approvalTimeoutMs,
+    cancelOnTimeout = true,
+    preserveOnTimedAbort = false,
   ): Promise<{ id: string; status: string; decision: Record<string, unknown> | null } | undefined> => {
     const bridge = resolveBridge()
     if (bridge === undefined || disposed || signal?.aborted === true) return undefined
-    const screenshotSha256 = await maybeUploadScreenshot(bridge, signal)
+    const screenshotSha256 = payload.skipScreenshot === true ? undefined : await maybeUploadScreenshot(bridge, signal)
     const createRes = await callControlBridge(bridge.endpoint, bridge.token, 'POST', '/approvals', {
-      runId: config.runId ?? process.env['DSMATRIX_RUN_ID'] ?? null,
+      runId: payload.runId ?? config.runId ?? process.env['DSMATRIX_RUN_ID'] ?? null,
       deviceId: config.deviceId ?? process.env['DSMATRIX_DEVICE_ID'] ?? null,
       kind: payload.kind,
       toolName: payload.toolName ?? null,
@@ -385,6 +400,9 @@ export function attachRemoteApprovalModule(
 
     while (!disposed && status === 'pending' && Date.now() < deadline) {
       if (isAborted(signal)) {
+        if (preserveOnTimedAbort && isTimedOutAbortReason(signal?.reason)) {
+          return { id, status: 'pending', decision: null }
+        }
         cancelRemoteApprovalBestEffort(bridge, id, 'caller_aborted')
         return { id, status: 'cancelled', decision: null }
       }
@@ -399,6 +417,9 @@ export function attachRemoteApprovalModule(
         remaining + 10_000,
       ).catch(() => undefined)
       if (isAborted(signal) || disposed) {
+        if (!disposed && preserveOnTimedAbort && isTimedOutAbortReason(signal?.reason)) {
+          return { id, status: 'pending', decision: null }
+        }
         if (status === 'pending') cancelRemoteApprovalBestEffort(bridge, id, disposed ? 'plugin_disposed' : 'caller_aborted')
         return { id, status: 'cancelled', decision: null }
       }
@@ -413,6 +434,10 @@ export function attachRemoteApprovalModule(
     if (disposed && status === 'pending') {
       cancelRemoteApprovalBestEffort(bridge, id, 'plugin_disposed')
       return { id, status: 'cancelled', decision: null }
+    }
+    if (status === 'pending' && cancelOnTimeout) {
+      cancelRemoteApprovalBestEffort(bridge, id, 'client_timed_out')
+      return { id, status: 'expired', decision: null }
     }
     return { id, status, decision }
   }
@@ -458,7 +483,8 @@ export function attachRemoteApprovalModule(
     })
     if (typeof unsubPre === 'function') disposers.push(unsubPre)
 
-    // 2. approval/request waterfall: strict 4-state ApprovalOutcome mapping.
+    // 2. approval/request waterfall: prepend ahead of api-remotes for active remote/IM runs;
+    // delegate local interactive sessions to native browser/desktop UI via next(), falling back on unavailable.
     const unsubApproval = ctx.on('approval/request', async (...args: unknown[]): Promise<ApprovalOutcomeLike> => {
       const req = args[0] as ApprovalRequestEventLike | undefined
       const next = args[1] as (() => Promise<ApprovalOutcomeLike>) | undefined
@@ -466,14 +492,21 @@ export function attachRemoteApprovalModule(
         return typeof next === 'function' ? next() : 'unavailable'
       }
       if (req.signal?.aborted === true) return 'cancelled'
+      const activeRunId = resolveActiveRunId(config.runId, activeRunsBySession, req.agent)
+      if (activeRunId === undefined && typeof next === 'function') {
+        const localOutcome = await next()
+        if (localOutcome !== 'unavailable') return localOutcome
+      }
       const bridge = resolveBridge()
       if (bridge === undefined) {
-        return typeof next === 'function' ? next() : 'unavailable'
+        if (activeRunId !== undefined && typeof next === 'function') return next()
+        return 'unavailable'
       }
       const redactedArgs = consumeCallArgs(req.callId)
       const displayReason = consumeDisplayReason(req.callId)
       const outcome = await createAndPollApproval({
         kind: 'tool_approval',
+        ...(activeRunId !== undefined ? { runId: activeRunId } : {}),
         toolName: req.toolName,
         reason: displayReason ?? req.reason ?? '该操作需要人工审批后执行',
         payload: {
@@ -488,10 +521,11 @@ export function attachRemoteApprovalModule(
       if (outcome.status === 'denied') return 'rejected'
       if (outcome.status === 'cancelled') return 'cancelled'
       return 'unavailable'
-    })
+    }, { prepend: true })
     if (typeof unsubApproval === 'function') disposers.push(unsubApproval)
 
-    // 3. user-questions/request waterfall: distinguish native CUA approval (no wait) vs askTimed (wait.timed=true).
+    // 3. user-questions/request waterfall: prepend ahead of api-remotes for active remote/IM runs;
+    // delegate local interactive sessions to native browser/desktop UI via next(), falling back on NO_PROVIDER.
     const unsubQuestions = ctx.on('user-questions/request', async (...args: unknown[]): Promise<UserQuestionAnswerLike> => {
       const req = args[0] as UserQuestionRequestEventLike | undefined
       const next = args[1] as (() => Promise<UserQuestionAnswerLike>) | undefined
@@ -500,86 +534,93 @@ export function attachRemoteApprovalModule(
         throw makeUserQuestionError('NO_PROVIDER', 'no user-questions answerer accepted the request')
       }
       if (req.signal?.aborted === true) {
-        throw makeUserQuestionError('ASK_CANCELLED', 'Question request aborted')
+        throw makeUserQuestionError('ASK_ABORTED', 'Question request aborted')
+      }
+      const activeRunId = resolveActiveRunId(config.runId, activeRunsBySession, req.agent)
+      if (activeRunId === undefined && typeof next === 'function') {
+        try {
+          return await next()
+        } catch (nextErr) {
+          const code = typeof nextErr === 'object' && nextErr !== null ? Reflect.get(nextErr, 'code') : undefined
+          if (code !== 'NO_PROVIDER') throw nextErr
+        }
       }
       const bridge = resolveBridge()
       if (bridge === undefined) {
-        if (typeof next === 'function') return next()
+        if (activeRunId !== undefined && typeof next === 'function') return next()
         throw makeUserQuestionError('NO_PROVIDER', 'remote approval bridge is not configured')
       }
       const firstQ = req.questions[0]
       const isTimedWait = req.wait !== undefined && req.wait.timed === true
-      const foregroundCap = isTimedWait ? timedForegroundMs : approvalTimeoutMs
-      const result = await createAndPollApproval({
-        kind: 'user_question',
-        reason: firstQ?.question ?? 'User question requires input',
-        payload: {
-          questions: req.questions.map((q) => ({
-            id: q.id,
-            question: q.question,
-            ...(q.detail !== undefined ? { detail: q.detail } : {}),
-            ...(q.options !== undefined ? { options: q.options } : {}),
-            ...(q.intent !== undefined ? { intent: q.intent } : {}),
-          })),
-          ...(req.wait !== undefined ? { callId: req.wait.callId, timed: req.wait.timed === true } : {}),
-        },
-      }, req.signal, foregroundCap)
+      // For active remote/IM runs, keep blocking within the run lifetime so `completeRun` does not
+      // prematurely cancel the pending IM question after a short 5s timed foreground window.
+      const useTimedBackground = isTimedWait && activeRunId === undefined
+      const foregroundCap = useTimedBackground ? timedForegroundMs : approvalTimeoutMs
 
-      const mapDecisionToAnswer = (
-        status: string,
-        decision: Record<string, unknown> | null,
-      ): UserQuestionAnswerLike | undefined => {
-        if (decision !== null && Array.isArray(decision['answers'])) {
-          const parsed = (decision['answers'] as Array<Record<string, unknown>>).map((a) => ({
-            id: String(a['id'] ?? firstQ?.id ?? ''),
-            selected: Array.isArray(a['selected']) ? a['selected'].map(String) : [],
-            ...(typeof a['custom'] === 'string' && a['custom'] !== '' ? { custom: a['custom'] } : {}),
-          }))
-          return { answers: parsed }
-        }
-        const intent = firstQ?.intent
-        if (intent !== undefined && intent.kind === 'approval') {
-          if (status === 'approved') return { answers: [{ id: firstQ.id, selected: [intent.approve] }] }
-          if (status === 'denied') return { answers: [{ id: firstQ.id, selected: [intent.reject] }] }
-        }
-        if (status === 'approved' || status === 'answered') {
-          const note = typeof decision?.['note'] === 'string' && decision['note'].trim() !== '' ? decision['note'].trim() : ''
-          return {
-            answers: req.questions.map((q) => {
-              const matchingOption = note !== '' ? q.options?.find((opt) => opt.label === note) : undefined
-              if (matchingOption !== undefined) {
-                return { id: q.id, selected: [matchingOption.label] }
-              }
-              if (note !== '') {
-                return { id: q.id, selected: [], custom: note }
-              }
-              const firstLabel = q.options?.[0]?.label
-              return firstLabel !== undefined ? { id: q.id, selected: [firstLabel] } : { id: q.id, selected: [], custom: 'approved' }
-            }),
+      // Hold the upstream TimedQuestionWait claim while blocking for an active remote/IM run so
+      // an unattended upstream timer (< approvalTimeoutMs) does not abort req.signal prematurely.
+      let holdAc: AbortController | undefined
+      let holdIter: AsyncIterator<{ remainingMs: number }> | undefined
+      if (isTimedWait && !useTimedBackground && req.wait !== undefined && req.agent !== undefined) {
+        const uqSvc = safeGet<UserQuestionsServiceLike>(ctx, 'userQuestions')
+        if (typeof uqSvc?.attachWait === 'function') {
+          holdAc = new AbortController()
+          try {
+            holdIter = uqSvc.attachWait(req.agent, req.wait.callId, holdAc.signal)[Symbol.asyncIterator]()
+            await holdIter.next()
+          } catch (_attachErr) {
+            // Fall through safely when attachWait is unavailable or the wait already settled.
+            holdAc.abort()
+            holdAc = undefined
+            holdIter = undefined
           }
         }
-        if (status === 'denied') {
-          const note = typeof decision?.['note'] === 'string' ? decision['note'] : 'denied'
-          return { answers: req.questions.map((q) => ({ id: q.id, selected: [], custom: note })) }
-        }
-        return undefined
       }
 
-      if (isAborted(req.signal) || result?.status === 'cancelled') {
+      let result: { id: string; status: string; decision: Record<string, unknown> | null } | undefined
+      try {
+        result = await createAndPollApproval({
+          kind: 'user_question',
+          ...(activeRunId !== undefined ? { runId: activeRunId } : {}),
+          skipScreenshot: !isApprovalIntentQuestions(req.questions),
+          reason: firstQ?.question ?? 'User question requires input',
+          payload: {
+            questions: serializeQuestionsForApproval(req.questions),
+            ...(req.wait !== undefined ? { callId: req.wait.callId, timed: req.wait.timed === true } : {}),
+          },
+        }, req.signal, foregroundCap, !useTimedBackground, isTimedWait)
+      } finally {
+        if (holdAc !== undefined) {
+          holdAc.abort()
+          void holdIter?.return?.().catch(() => undefined)
+        }
+      }
+
+      const abortedByTimedWait = isTimedWait && isAborted(req.signal) && isTimedOutAbortReason(req.signal?.reason)
+      if (isAborted(req.signal) && !abortedByTimedWait) {
+        throw makeUserQuestionError('ASK_ABORTED', 'Question request aborted')
+      }
+      if (result?.status === 'cancelled') {
         throw makeUserQuestionError('ASK_CANCELLED', 'Question request cancelled')
       }
-      if (result === undefined || result.status === 'unavailable' || result.status === 'expired') {
-        throw makeUserQuestionError('ASK_TIMED_OUT', 'Remote question approval timed out or unavailable')
+      if (result === undefined || result.status === 'unavailable') {
+        throw makeUserQuestionError('NO_PROVIDER', 'Remote question approval bridge is unavailable')
+      }
+      if (result.status === 'expired') {
+        throw makeUserQuestionError('ASK_TIMED_OUT', 'Remote question approval timed out')
       }
       if (result.status !== 'pending') {
-        const mapped = mapDecisionToAnswer(result.status, result.decision)
+        const mapped = mapRemoteDecisionToQuestionAnswer(req.questions, result.status, result.decision)
         if (mapped !== undefined) return mapped
-        throw makeUserQuestionError('ASK_TIMED_OUT', 'Invalid remote question decision')
+        if (result.status === 'denied') {
+          throw makeUserQuestionError('ASK_CANCELLED', 'Question request denied')
+        }
+        throw makeUserQuestionError('ASK_CANCELLED', 'Invalid remote question decision')
       }
 
       // Foreground wait expired while still pending:
-      // For `askTimed` (wait.timed === true), spawn background watcher to inject late reply via ctx.userQuestions.answer().
-      if (isTimedWait && req.wait !== undefined && req.agent !== undefined) {
+      // Spawn a background watcher to inject late remote replies via ctx.userQuestions.answer().
+      if ((useTimedBackground || abortedByTimedWait) && req.wait !== undefined && req.agent !== undefined) {
         const bgAbort = new AbortController()
         const approvalId = result.id
         const waitCallId = req.wait.callId
@@ -608,7 +649,7 @@ export function attachRemoteApprovalModule(
               const dec = pollRes.data['decision'] !== null && typeof pollRes.data['decision'] === 'object'
                 ? pollRes.data['decision'] as Record<string, unknown>
                 : null
-              const lateAnswer = mapDecisionToAnswer(st, dec)
+              const lateAnswer = mapRemoteDecisionToQuestionAnswer(req.questions, st, dec)
               const uqSvc = safeGet<UserQuestionsServiceLike>(ctx, 'userQuestions')
               if (lateAnswer !== undefined && uqSvc !== undefined && typeof uqSvc.answer === 'function') {
                 // Retry briefly in case the remote reply arrived before the session projection marked the call `continued`.
@@ -638,7 +679,7 @@ export function attachRemoteApprovalModule(
         backgroundWaiters.add(entry)
       }
       throw makeUserQuestionError('ASK_TIMED_OUT', 'Question timed out')
-    })
+    }, { prepend: true })
     if (typeof unsubQuestions === 'function') disposers.push(unsubQuestions)
   }
 
@@ -701,7 +742,7 @@ export function attachRemoteApprovalModule(
           return [{ type: 'text', text: `${statusText}${note !== '' ? `: ${note}` : ''}` }]
         },
       },
-      async execute(rawArgs: unknown, exec: { signal?: AbortSignal }): Promise<{ status: 'resumed' | 'cancelled' | 'timed_out'; note: string; approvalId: string }> {
+      async execute(rawArgs: unknown, exec: { signal?: AbortSignal; agent?: unknown }): Promise<{ status: 'resumed' | 'cancelled' | 'timed_out'; note: string; approvalId: string }> {
         const args = rawArgs !== null && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
           ? rawArgs as Record<string, unknown>
           : {}
@@ -720,6 +761,7 @@ export function attachRemoteApprovalModule(
         const timeoutSeconds = typeof args['timeoutSeconds'] === 'number' && Number.isFinite(args['timeoutSeconds'])
           ? Math.max(30, Math.min(3600, Math.round(args['timeoutSeconds'])))
           : undefined
+        const activeRunId = resolveActiveRunId(config.runId, activeRunsBySession, exec.agent)
 
         const bridge = resolveBridge()
         if (bridge !== undefined) {
@@ -729,6 +771,7 @@ export function attachRemoteApprovalModule(
         try {
           const outcome = await createAndPollApproval({
             kind: 'desktop_takeover',
+            ...(activeRunId !== undefined ? { runId: activeRunId } : {}),
             toolName: 'request_human_takeover',
             reason,
             payload: { category, ...(targetUrl !== undefined && targetUrl !== '' ? { targetUrl } : {}) },
@@ -767,14 +810,16 @@ export function attachRemoteApprovalModule(
     })
   }
 
-  if (typeof ctx.inject === 'function') {
-    const toolsFork = ctx.inject(['tools'], (child) => mountTools(child))
-    disposers.push(() => disposeResource(toolsFork))
-    const promptFork = ctx.inject(['systemPrompt'], (child) => mountSystemPrompt(child))
-    disposers.push(() => disposeResource(promptFork))
-  } else {
-    disposers.push(mountTools(ctx))
-    disposers.push(mountSystemPrompt(ctx))
+  if (config.enableHumanTakeover !== false) {
+    if (typeof ctx.inject === 'function') {
+      const toolsFork = ctx.inject(['tools'], (child) => mountTools(child))
+      disposers.push(() => disposeResource(toolsFork))
+      const promptFork = ctx.inject(['systemPrompt'], (child) => mountSystemPrompt(child))
+      disposers.push(() => disposeResource(promptFork))
+    } else {
+      disposers.push(mountTools(ctx))
+      disposers.push(mountSystemPrompt(ctx))
+    }
   }
 
   return {

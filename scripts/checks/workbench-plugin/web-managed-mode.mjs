@@ -793,6 +793,238 @@ export async function runWebManagedModePhase(ctx) {
         assert.equal(wbStore.getSnapshot().workspaceSummary?.workspaceKind, 'virtual_desktop', 'connection/reset must refresh workspaceSummary to virtual_desktop')
         harness.disposeAll()
         console.log('✓ webManaged /app/ in-page workspace transition, reconnect(), sleeping wake, error/retry, release-change fallback, connection/reset workbench refresh, and session restore verified')
+
+        // 10. Built workbench client bundle Web document title & favicon runtime brand sync (end-to-end via apply() in isolated VM, no globalThis mutation).
+        {
+          const headChildren = []
+          const headObservers = []
+          const titleObservers = []
+          const makeEl = (tagName) => {
+            const attrs = new Map()
+            const el = {
+              tagName: tagName.toUpperCase(),
+              parentNode: null,
+              getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+              setAttribute: (k, v) => { attrs.set(k, String(v)) },
+              removeAttribute: (k) => { attrs.delete(k) },
+              remove: () => {
+                const idx = headChildren.indexOf(el)
+                if (idx >= 0) headChildren.splice(idx, 1)
+                el.parentNode = null
+              },
+            }
+            return el
+          }
+          const titleEl = makeEl('title')
+          const serverIcon = makeEl('link')
+          serverIcon.setAttribute('rel', 'icon')
+          serverIcon.setAttribute('href', '/console/logo.svg')
+          serverIcon.setAttribute('type', 'image/svg+xml')
+          serverIcon.setAttribute('data-dsmatrix-favicon', '1')
+          const strayIcon = makeEl('link')
+          strayIcon.setAttribute('rel', 'icon')
+          strayIcon.setAttribute('href', '/favicon.svg')
+
+          const fakeHead = {
+            appendChild: (el) => {
+              if (!headChildren.includes(el)) headChildren.push(el)
+              el.parentNode = fakeHead
+              for (const obs of headObservers) obs.trigger([{ target: fakeHead, addedNodes: [el], removedNodes: [] }])
+              return el
+            },
+            querySelector: (selector) => {
+              if (selector === 'title') return headChildren.find((el) => el.tagName === 'TITLE') ?? null
+              return null
+            },
+            querySelectorAll: (selector) => {
+              if (selector !== 'link[rel~="icon"]') return []
+              return headChildren.filter((el) => el.tagName === 'LINK' && String(el.getAttribute('rel') ?? '').split(/\s+/u).includes('icon'))
+            },
+          }
+          fakeHead.appendChild(titleEl)
+          fakeHead.appendChild(serverIcon)
+          fakeHead.appendChild(strayIcon)
+
+          let titleVal = 'DSH 本地构建'
+          const brandDoc = {
+            head: fakeHead,
+            documentElement: { lang: 'zh-CN' },
+            createElement: (tag) => makeEl(tag),
+            getElementById: (id) => headChildren.find((el) => el.id === id) ?? null,
+            querySelector: () => null,
+            get title() { return titleVal },
+            set title(next) {
+              titleVal = String(next)
+              for (const obs of titleObservers) obs.trigger([{ target: titleEl, addedNodes: [], removedNodes: [] }])
+            },
+          }
+          class SandboxMutationObserver {
+            constructor(cb) {
+              this.cb = cb
+              this.active = false
+            }
+            observe(target) {
+              this.active = true
+              if (target === titleEl) titleObservers.push(this)
+              else headObservers.push(this)
+            }
+            disconnect() {
+              this.active = false
+            }
+            trigger(records) {
+              if (this.active) this.cb(records)
+            }
+          }
+
+          let brandLoadedModule
+          const brandWindow = {
+            __ModuleLoader__: { load: (entry) => { brandLoadedModule = entry } },
+            document: brandDoc,
+            location: { href: 'http://127.0.0.1:8080/console/', origin: 'http://127.0.0.1:8080', pathname: '/console/', search: '' },
+          }
+          vm.runInNewContext(clientBundle, {
+            window: brandWindow,
+            globalThis: brandWindow,
+            document: brandDoc,
+            MutationObserver: SandboxMutationObserver,
+            URL,
+            setTimeout,
+            clearTimeout,
+            AbortController,
+          })
+          const brandExported = brandLoadedModule.factory((id) => {
+            if (id === 'react') return { useState: (init) => [typeof init === 'function' ? init() : init, () => {}], useEffect: () => {}, useRef: () => ({ current: null }), useMemo: (fn) => fn(), useCallback: (fn) => fn, useSyncExternalStore: (sub, get) => get(), createElement: jsxStub, Fragment: 'Fragment' }
+            if (id === 'react/jsx-runtime') return { jsx: jsxStub, jsxs: jsxStub, Fragment: 'Fragment' }
+            return {}
+          })
+
+          const currentRemoteStatus = {
+            enterprise: {
+              mode: 'server',
+              branding: {
+                appName: '迪思矩阵科技有限公司',
+                logoSvg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="#2563eb"/></svg>',
+              },
+            },
+          }
+          let statusResolve
+          const statusGate = new Promise((r) => { statusResolve = r })
+          const brandDisposers = []
+          const brandRegs = []
+          const brandRemoteWb = {
+            ...remoteWorkbench,
+            getStatus: async () => {
+              await statusGate
+              return { ok: true, value: currentRemoteStatus }
+            },
+          }
+          const brandCtx = {
+            effect: (fn) => {
+              const c = fn()
+              if (typeof c === 'function') brandDisposers.push(c)
+              return () => {}
+            },
+            on: () => () => {},
+            locale: { register: () => () => {}, bind: () => (k) => k, getSnapshot: () => ({ active: 'zh', revision: 1 }), subscribe: () => () => {} },
+            layout: { selectPanel: () => {}, panelInfo: { getSnapshot: () => ({ activePanel: null }), subscribe: () => () => {} } },
+            slots: {
+              inject: (_k, cb) => cb(),
+              register: (options, component) => {
+                brandRegs.push({ options, component })
+                return () => {}
+              },
+            },
+            inject: (deps, cb) => {
+              if (deps.includes('remote')) {
+                const sub = { ...brandCtx, remote: { workbench: brandRemoteWb } }
+                const cleanup = cb(sub)
+                if (typeof cleanup === 'function') brandDisposers.push(cleanup)
+              }
+            },
+          }
+
+          brandExported.apply(brandCtx)
+          // Before status resolves: title rewritten to DSMatrix, server-injected favicon preserved without flickering to default, stray icon stripped.
+          assert.equal(brandDoc.title, 'DSMatrix', 'initial DSH 本地构建 title must be rewritten to DSMatrix')
+          let activeIcons = fakeHead.querySelectorAll('link[rel~="icon"]')
+          assert.equal(activeIcons.length, 1, 'stray upstream favicon must be stripped')
+          assert.equal(activeIcons[0], serverIcon, 'server-injected data-dsmatrix-favicon node must be adopted')
+          assert.equal(activeIcons[0].getAttribute('href'), '/console/logo.svg', 'server-injected favicon must not be overwritten before status resolves')
+
+          // Resolve enterprise status: title & SVG favicon update dynamically.
+          statusResolve()
+          await new Promise((r) => setTimeout(r, 30))
+          assert.equal(brandDoc.title, '迪思矩阵科技有限公司')
+          activeIcons = fakeHead.querySelectorAll('link[rel~="icon"]')
+          assert.equal(activeIcons.length, 1)
+          assert.ok(String(activeIcons[0].getAttribute('href') ?? '').startsWith('data:image/svg+xml;charset=utf-8,'))
+          assert.equal(activeIcons[0].getAttribute('type'), 'image/svg+xml')
+
+          // Upstream DocumentTitle updates session title, including titles starting with DSMatrix/brand name.
+          brandDoc.title = 'DSMatrix 部署手册 — DSH 本地构建'
+          assert.equal(brandDoc.title, 'DSMatrix 部署手册 — 迪思矩阵科技有限公司')
+
+          // Non-DSH custom title stays untouched.
+          brandDoc.title = 'Custom Standalone Page'
+          assert.equal(brandDoc.title, 'Custom Standalone Page')
+
+          // Switching branding to raster PNG clears type="image/svg+xml"; clearing appName/logoSvg or switching to personal restores DSMatrix defaults.
+          const brandMainReg = brandRegs.find((r) => r.options.name === 'main')
+          assert.ok(brandMainReg !== undefined, 'brand test must capture main slot registration')
+          const brandWbStore = brandMainReg.options.inject().hooks.workbench
+          const pngLogoUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII='
+          brandWbStore.patch({
+            status: {
+              ...currentRemoteStatus,
+              enterprise: { mode: 'server', branding: { appName: '迪思矩阵科技有限公司', logoSvg: pngLogoUrl } },
+            },
+          })
+          activeIcons = fakeHead.querySelectorAll('link[rel~="icon"]')
+          assert.equal(activeIcons.length, 1)
+          assert.equal(activeIcons[0].getAttribute('href'), pngLogoUrl, 'PNG logo data URL must be applied as favicon href')
+          assert.equal(activeIcons[0].getAttribute('type'), null, 'PNG favicon must remove type="image/svg+xml"')
+
+          brandDoc.title = '周报汇总 — 迪思矩阵科技有限公司'
+          brandWbStore.patch({
+            status: {
+              ...currentRemoteStatus,
+              enterprise: { mode: 'server', branding: { appName: '', logoSvg: '' } },
+            },
+          })
+          assert.equal(brandDoc.title, '周报汇总 — DSMatrix', 'clearing custom appName must restore DSMatrix suffix')
+          activeIcons = fakeHead.querySelectorAll('link[rel~="icon"]')
+          assert.equal(activeIcons.length, 1)
+          assert.ok(String(activeIcons[0].getAttribute('href') ?? '').startsWith('data:image/svg+xml;charset=utf-8,'), 'clearing logoSvg must restore default DSMatrix SVG favicon')
+          assert.equal(activeIcons[0].getAttribute('type'), 'image/svg+xml')
+
+          brandWbStore.patch({ status: currentRemoteStatus })
+          assert.equal(brandDoc.title, '周报汇总 — 迪思矩阵科技有限公司')
+          brandWbStore.patch({
+            status: {
+              ...currentRemoteStatus,
+              enterprise: { mode: 'personal' },
+            },
+          })
+          assert.equal(brandDoc.title, '周报汇总 — DSMatrix', 'switching to personal mode must restore DSMatrix title')
+          activeIcons = fakeHead.querySelectorAll('link[rel~="icon"]')
+          assert.ok(String(activeIcons[0].getAttribute('href') ?? '').startsWith('data:image/svg+xml;charset=utf-8,'), 'switching to personal mode must restore default DSMatrix SVG favicon')
+          assert.equal(activeIcons[0].getAttribute('type'), 'image/svg+xml')
+
+          // Re-injecting an unmanaged upstream icon triggers headObserver cleanup.
+          const reinjected = makeEl('link')
+          reinjected.setAttribute('rel', 'icon')
+          reinjected.setAttribute('href', '/favicon-dark.svg')
+          fakeHead.appendChild(reinjected)
+          assert.equal(fakeHead.querySelectorAll('link[rel~="icon"]').length, 1, 're-injected unmanaged icon must be stripped by MutationObserver')
+
+          // Dispose restores server-injected icon attributes (does not delete it) and stops rewriting titles.
+          for (const d of brandDisposers.splice(0).reverse()) d()
+          assert.equal(serverIcon.parentNode, fakeHead, 'dispose must preserve server-injected favicon node')
+          assert.equal(serverIcon.getAttribute('href'), '/console/logo.svg', 'dispose must restore server-injected favicon href')
+          brandDoc.title = 'DSH 本地构建'
+          assert.equal(brandDoc.title, 'DSH 本地构建', 'disposed brand sync must stop rewriting titles')
+          console.log('✓ built workbench bundle Web document title & favicon runtime brand sync verified end-to-end')
+        }
       } finally {
         webWindow.sessionStorage = prevSessionStorage
       }

@@ -44,7 +44,7 @@ export function apply(ctx: HostContextLike | undefined, config: EnterpriseHostPl
       cleanups.push(() => schedHandle.cleanup())
     }
     if (config?.remoteApproval !== undefined) {
-      const approvalHandle = attachRemoteApprovalModule(ctx, config.remoteApproval)
+      const approvalHandle = attachRemoteApprovalModule(ctx, config.remoteApproval, activeRunsBySession)
       cleanups.push(() => approvalHandle.cleanup())
     }
     if (config?.hostSessionRunner !== undefined) {
