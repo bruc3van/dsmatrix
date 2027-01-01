@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { load as parseYaml } from 'js-yaml'
 import {
   DEFAULT_LOCAL_GUARDRAILS,
+  normalizePathForCompare,
   resolveEffectivePtcNodeApiLock,
   SECURITY_PROFILE_PRESETS,
 } from '@dsmatrix/security-policy'
@@ -178,8 +179,9 @@ export async function runSecurityPolicyRegressions(mountToolsContext) {
     const outOfWsAsk = await first.ctx.tools.execute({ calls: [{ callId: 't1b', name: 'read', arguments: { file_path: siblingEnv } }], agent: tAgent, signal })
     assert.equal(outOfWsAsk.results[0].result.isError, true)
     const sessState = readPersonalSessionState(trustHome, { expectedHostPid: process.pid, verifyHostAlive: false })
-    const realSiblingEnv = realpathSync(siblingEnv)
-    const siblingPrompt = sessState.pendingRememberables.find((e) => e.displayTarget === realSiblingEnv || e.displayTarget === siblingEnv)
+    const realSiblingEnv = typeof realpathSync.native === 'function' ? realpathSync.native(siblingEnv) : realpathSync(siblingEnv)
+    const normSiblingEnv = normalizePathForCompare(realSiblingEnv)
+    const siblingPrompt = sessState.pendingRememberables.find((e) => normalizePathForCompare(e.displayTarget) === normSiblingEnv)
     assert.ok(siblingPrompt, 'out-of-workspace .env prompt must still be recorded as exact path rememberable')
     assert.equal(siblingPrompt.isEnvRule, undefined, 'out-of-workspace .env must not set isEnvRule')
     assert.equal(siblingPrompt.workspaceDir, undefined, 'out-of-workspace .env must not attach current workspaceDir')
