@@ -575,6 +575,7 @@ export function registerUserQuestionsTests(sharedServerSecret) {
         reason: '海报的主题/用途是什么？',
         payload: { questions: POSTER_QUESTIONS },
       })
+      const wxMsgBeforeParaReply = wxState.sendMessages.length
       wxState.inboundQueue.push({
         from_user_id: 'wx_uq_user',
         message_id: 'wx_reply_direct_2',
@@ -582,6 +583,7 @@ export function registerUserQuestionsTests(sharedServerSecret) {
         text: '做一个春季技术沙龙海报，面向开发者，投朋友圈和公众号，竖版科技蓝',
       })
       await waitFor(async () => (await app.approvalStore.getApproval(wxApr2.id))?.status === 'answered', 'WeChat paragraph reply answered')
+      await waitFor(() => wxState.sendMessages.length > wxMsgBeforeParaReply, 'WeChat paragraph reply acknowledgement delivered')
       const decidedWx2 = await app.approvalStore.getApproval(wxApr2.id)
       const paraAnswers = decidedWx2?.decision?.['answers']
       assert.equal(paraAnswers?.length, 4)
