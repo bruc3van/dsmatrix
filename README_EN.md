@@ -49,7 +49,7 @@ In an [intranet deployment](docs/enterprise.md#intranet-architecture), administr
 
 | Dimension | Organisation Mode | Personal Mode |
 |---|---|---|
-| **UI & Branding** | Native sidebar **Enterprise Workbench** (5 top-level views) with custom org name, app title, nav label, and live-synced logo across desktop and `/app/` cloud workspaces | Default **Desktop Settings** panel on top of the official Web UI |
+| **UI & Branding** | Native sidebar **Enterprise Workbench** (Overview, Tasks & Approvals, Knowledge, Capabilities, plus Settings) with custom org name, app title, nav label, and live-synced logo across desktop and `/app/` cloud workspaces | Default **Desktop Settings** panel on top of the official Web UI |
 | **Auth & Onboarding** | Feishu (Lark) / DingTalk / WeCom / OIDC SSO / three-state password policy, device-code login, or signed offline `managed.json` | Enter your own API key, or attach to a local / custom server URL |
 | **Models & MCP** | Central Model Library and remote Streamable HTTP MCP proxy with server-held upstream keys, per-device keys, and gateway hard DLP | Personal API keys and local or custom MCP servers |
 | **Skills & Plugins** | 19 department & office IM templates, 70 curated open-source preset skills, 4 bundled office document skills, batch folder import, multi-file script skill submissions, and in-chat `/company-skill` review; 4-tier plugin policies and internal `.tgz` hosting | Preset curated plugin index subscription and bundled [DSH Market Pro](https://github.com/bruc3van/dsh-market-pro) |
@@ -66,10 +66,10 @@ In an [intranet deployment](docs/enterprise.md#intranet-architecture), administr
 
 ### 1. Native Enterprise Workbench & Live Branding
 
-In organisation mode, both the desktop client and `/app/` cloud Web workspaces mount the **Enterprise Workbench** into the official Web UI sidebar with 5 top-level views (**Overview**, **Capabilities**, **Execution & Approvals**, **Knowledge**, and **Client Settings**), govern Computer Use (CUA) with a three-state scene-pack policy (**Disabled** / **Approval required** / **Enabled**), and hide personal API key onboarding and model editing:
+In organisation mode, both the desktop client and `/app/` cloud Web workspaces mount the **Enterprise Workbench** into the official Web UI sidebar with 4 primary views (**Overview**, **Tasks & Approvals**, **Knowledge**, and **Capabilities**) plus a header **Settings** entry, govern Computer Use (CUA) with a three-state scene-pack policy (**Disabled** / **Approval required** / **Enabled**), and hide personal API key onboarding and model editing:
 
 - **Overview & Self-Service**: Displays assigned profiles, available models, restricted tools, periodic quota progress, cloud workspace status, and 3 quick-jump status cards (**Security**, **Runtime**, **Account & Organisation**) covering active protection rules, signed-in devices (with self-service removal of stale devices), and local password changes.
-- **Capabilities, Execution & Approvals**: Search, browse, and toggle company Skills, MCP servers, and plugins under **Capabilities** (including employee skill submissions); inspect online physical/cloud execution nodes, dispatch remote runs, track cursor-paginated run logs and downloadable outputs, resolve redacted tool approvals / interactive questions / timed takeovers, and manage personal IM bindings under **Execution & Approvals**.
+- **Capabilities, Tasks & Approvals**: Search, browse, and toggle company Skills, MCP servers, and plugins under **Capabilities** (including employee skill submissions); inspect online physical/cloud execution nodes, dispatch remote runs, track cursor-paginated run logs and downloadable outputs, resolve redacted tool approvals / interactive questions / timed takeovers, and manage personal IM bindings under **Tasks & Approvals**.
 - **Status Banner & Branding Hot-Sync**: Displays an actionable footer banner during offline grace periods, config issues, or blocking quota exhaustion. Saving organisation name, app title, nav label, and sanitized logo under **Branding & Personalization** hot-syncs page titles and favicons to online desktop clients and `/app/` cloud Web workspaces without a restart.
 
 ![Desktop client native Enterprise Workbench](docs/images/dsmatrix-workbench.png)
@@ -125,8 +125,9 @@ In organisation mode, both the desktop client and `/app/` cloud Web workspaces m
 |---|---|
 | Branding & Personalization | ![Console Branding & Personalization with live sidebar preview](docs/images/console-branding.png) |
 | Workbench Capabilities Center | ![Enterprise Workbench unified Capabilities center for Skills, MCP, and Plugins](docs/images/dsmatrix-workbench-plugins.png) |
+| Workbench Tasks & Approvals | ![Enterprise Workbench Tasks & Approvals with pending tool approval, cloud workspaces, and run history](docs/images/dsmatrix-workbench-execution.png) |
 | Desktop Settings (Personal Mode) | ![Personal mode Desktop Settings with horizontal navigation tabs](docs/images/dsmatrix-desktop-settings.png) |
-| Desktop Security & Privacy | ![Desktop Security & Privacy controls](docs/images/dsmatrix-security.png) |
+| Desktop Security & Privacy | ![Desktop Security & Privacy controls with standalone .env protection and persistent trusted allowances](docs/images/dsmatrix-security.png) |
 | Console Security & Leak Protection | ![Console Cloud Leak Protection and Default Client Security Rules](docs/images/console-security-policy.png) |
 | 19 Scene-Pack Templates | ![19 preset enterprise department and office IM scene-pack templates](docs/images/console-templates.png) |
 | Skill Library & Office Core | ![Company Skill Library with bundled Safe Office Core](docs/images/console-skills.png) |
@@ -134,13 +135,18 @@ In organisation mode, both the desktop client and `/app/` cloud Web workspaces m
 | MCP Library & Server Proxy | ![MCP library and server proxy configuration](docs/images/console-mcps.png) |
 | MCP Usage & Latency | ![MCP usage analytics and breakdown](docs/images/console-mcp-usage.png) |
 | Unified Quotas | ![Unified model and MCP quota management](docs/images/console-quotas.png) |
-| Devices & Agent Runtime | ![Enrolled devices and endpoint Agent runtime status](docs/images/console-devices.png) |
+| Devices & Agent Runtime | ![Enrolled devices and endpoint Agent runtime status (v2.3.0 / bundled Python 3.12.14)](docs/images/console-devices.png) |
+| Cloud Workspaces & Virtual Desktops | ![Console cloud Web workspaces and virtual desktop session management](docs/images/console-workspaces.png) |
+| Multi-Platform IM Gateway | ![Multi-platform IM long-connection bots and personal WeChat bindings](docs/images/console-im-bindings.png) |
+| Autonomous Scheduled Tasks | ![Enterprise scheduled tasks, triggers, and run status](docs/images/console-schedules.png) |
+| Headless Execution Runners | ![Department headless runner pool, concurrency limits, and label routing](docs/images/console-runners.png) |
 | Enterprise Knowledge Base | ![Enterprise knowledge base folder tree, quotas, and ACLs](docs/images/console-knowledge.png) |
 | Hosted Client Updates | ![Hosted client installers and mandatory upgrade policy](docs/images/console-updates.png) |
 | Client Download Portal | ![Unauthenticated intranet client download portal](docs/images/console-download-portal.png) |
 | Members & Org Tree | ![Members and organisation directory tree](docs/images/console-members.png) |
 | Identity & Password Auth | ![Identity providers and standalone password authentication](docs/images/console-identity.png) |
-| Device Caps & Idle Timeout | ![Per-user device concurrency limit and idle session timeout controls](docs/images/console-security.png) |
+| Device Caps, Idle Timeout & Three-Admin | ![Per-user device concurrency limit, idle session timeout, and three-admin governance](docs/images/console-security.png) |
+| Runtime Config Inspector | ![Read-only server runtime configuration, protocol version, outbound policy, and execution planes](docs/images/console-runtime-config.png) |
 
 </details>
 

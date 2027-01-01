@@ -49,7 +49,7 @@ DSMatrix 由两个独立发布但协同工作的组件构成：
 
 | 能力维度 | 企业模式 | 个人模式 |
 |---|---|---|
-| **入口与品牌** | 侧边栏原生集成「企业工作台」（5 项一级视图），支持自定义组织名、应用名、导航名与 Logo 并在线同步至桌面端与 `/app/` 云端工作区 | 默认「桌面设置」入口，加载官方 Web UI |
+| **入口与品牌** | 侧边栏原生集成「企业工作台」（概览、任务与审批、知识库、能力中心与设置），支持自定义组织名、应用名、导航名与 Logo 并在线同步至桌面端与 `/app/` 云端工作区 | 默认「桌面设置」入口，加载官方 Web UI |
 | **认证与接入** | 飞书 / 钉钉 / 企业微信 / OIDC SSO / 组织级三态账号密码登录、设备码登录，或下发签名 `managed.json` 离线接入 | 填入个人 API Key 即可使用，也可连接本机或自定义服务地址 |
 | **模型与 MCP** | 服务端统一模型目录与远程 Streamable HTTP MCP 代理，真实上游密钥留存服务端，终端仅持单设备密钥，支持网关入出站硬 DLP | 使用个人 API Key 与本地或自定义 MCP |
 | **Skill 与插件** | 19 套部门与办公 IM 场景模板、70 个开源预置 Skill、4 个内置办公文档 Skill、批量导入、多文件脚本型 Skill 投稿与 `/company-skill` 对话内投稿审核；插件四级分发策略与内网 `.tgz` 托管 | 预置精选插件索引订阅，内置 [DSH Market Pro](https://github.com/bruc3van/dsh-market-pro) |
@@ -66,10 +66,10 @@ DSMatrix 由两个独立发布但协同工作的组件构成：
 
 ### 1. 原生「企业工作台」与品牌配置
 
-桌面客户端与 `/app/` 云端 Web 工作区在企业模式下通过官方插件槽位加载侧边栏「企业工作台」，提供 5 项一级视图（`概览`、`能力中心`、`执行与审批`、`知识库`、`客户端设置`），按场景包三态策略管控桌面操控（CUA：`禁用` / `需审批` / `启用`），并移除个人 API Key 引导与模型编辑入口：
+桌面客户端与 `/app/` 云端 Web 工作区在企业模式下通过官方插件槽位加载侧边栏「企业工作台」，提供「概览」「任务与审批」「知识库」「能力中心」4 项主视图及顶部「设置」入口，按场景包三态策略管控桌面操控（CUA：`禁用` / `需审批` / `启用`），并移除个人 API Key 引导与模型编辑入口：
 
 - **概览与自助管理**：展示已分配方案、可用模型、受限工具、额度概览、云端工作区状态，以及底部 3 张状态卡片（`安全防护`、`运行环境`、`账号与组织`），支持查看当前安全防护状态、已登录设备（可自助移除旧设备）与本地密码修改。
-- **能力中心与执行审批**：在「能力中心」统一搜索、浏览并切换公司 Skill、公司 MCP 与公司插件，支持员工向公司 Skill 库投稿待审；在「执行与审批」查看在线物理/云端执行节点、远程派单、按游标分页追踪运行详情与产物下载、处理工具审批/交互询问/限时接管卡片并管理个人 IM 绑定。
+- **能力中心与任务审批**：在「能力中心」统一搜索、浏览并切换公司 Skill、公司 MCP 与公司插件，支持员工向公司 Skill 库投稿待审；在「任务与审批」查看在线物理/云端执行节点、远程派单、按游标分页追踪运行详情与产物下载、处理工具审批/交互询问/限时接管卡片并管理个人 IM 绑定。
 - **状态提示与白标同步**：设备处于离线宽限期、配置异常或阻断型额度耗尽时，底部自动显示提示条；管理员在控制台「品牌与个性化」保存组织名称、应用标题、导航名与经安全清洗的 Logo 后，在线桌面客户端与 `/app/` 云端 Web 工作区无需重启即实时同步页面标题与 Favicon。
 
 ![客户端原生企业工作台](docs/images/dsmatrix-workbench.png)
@@ -125,8 +125,9 @@ DSMatrix 由两个独立发布但协同工作的组件构成：
 |---|---|
 | 品牌与个性化 | ![控制台品牌与个性化实时侧边栏预览](docs/images/console-branding.png) |
 | 企业工作台能力中心 | ![企业工作台统一能力中心（Skill、MCP 与插件）](docs/images/dsmatrix-workbench-plugins.png) |
+| 企业工作台任务与审批 | ![企业工作台任务与审批（待审工具审批、云端工作区与运行历史）](docs/images/dsmatrix-workbench-execution.png) |
 | 桌面设置（个人模式） | ![个人模式桌面设置横向分页视图](docs/images/dsmatrix-desktop-settings.png) |
-| 桌面端安全防护 | ![桌面端安全防护与防泄漏设置](docs/images/dsmatrix-security.png) |
+| 桌面端安全防护 | ![桌面端安全防护（含独立 .env 保护与持久化信任白名单）](docs/images/dsmatrix-security.png) |
 | 控制台安全防护与防泄漏 | ![控制台云端防泄漏与客户端默认安全规则](docs/images/console-security-policy.png) |
 | 19 套预置场景包模板 | ![19 套企业部门与办公 IM 预置场景包模板](docs/images/console-templates.png) |
 | Skill 库与内置办公包 | ![公司 Skill 库与内置办公安全核心包](docs/images/console-skills.png) |
@@ -134,13 +135,18 @@ DSMatrix 由两个独立发布但协同工作的组件构成：
 | MCP 库与服务端代理 | ![MCP 库与服务端代理配置](docs/images/console-mcps.png) |
 | MCP 用量与耗时分析 | ![MCP 调用统计与明细分析](docs/images/console-mcp-usage.png) |
 | 模型与 MCP 统一额度 | ![模型与 MCP 统一额度管控](docs/images/console-quotas.png) |
-| 设备与终端运行时状态 | ![已接入设备与终端 Agent 运行时状态](docs/images/console-devices.png) |
+| 设备与终端运行时状态 | ![已接入设备与终端 Agent 运行时状态（v2.3.0 / 内置 Python 3.12.14）](docs/images/console-devices.png) |
+| 云端工作区与虚拟桌面 | ![控制台云端 Web 工作区与虚拟桌面会话管理](docs/images/console-workspaces.png) |
+| 多平台 IM 长连接网关 | ![多平台 IM 机器人长连接与个人微信绑定管理](docs/images/console-im-bindings.png) |
+| 自主定时任务与调度 | ![企业自主定时任务、触发周期与状态监控](docs/images/console-schedules.png) |
+| 无头执行节点（Runner 池） | ![部门无头执行节点、并发上限与标签调度](docs/images/console-runners.png) |
 | 企业知识库 | ![企业知识库目录树、配额与专项权限](docs/images/console-knowledge.png) |
 | 客户端版本托管与升级 | ![企业客户端托管更新与强制升级策略](docs/images/console-updates.png) |
 | 免登录客户端下载门户 | ![内网免登录客户端下载门户](docs/images/console-download-portal.png) |
 | 成员与组织目录树 | ![成员与组织目录树管理](docs/images/console-members.png) |
 | 登录与通讯录接入 | ![登录与通讯录接入及独立账号密码认证](docs/images/console-identity.png) |
-| 设备并发与静默超时 | ![单人在线设备数管控与静默超时退出策略](docs/images/console-security.png) |
+| 设备并发、静默超时与三员分立 | ![单人在线设备数管控、静默超时退出与三员分立治理](docs/images/console-security.png) |
+| 系统运行配置只读巡检 | ![服务端运行配置、协议版本、出站策略与执行面状态只读巡检](docs/images/console-runtime-config.png) |
 
 </details>
 
