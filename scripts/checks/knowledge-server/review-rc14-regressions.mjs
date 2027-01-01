@@ -11,10 +11,10 @@ import { createSealer } from '../../../apps/server/src/crypto.ts'
 import { openDb } from '../../../apps/server/src/db.ts'
 import { createKnowledgeStore } from '../../../apps/server/src/knowledge-store.ts'
 import { MIGRATIONS_POST44 } from '../../../apps/server/src/migrations-post44.ts'
+import { secret } from './harness.mjs'
 
 export async function runReviewRc14KnowledgeRegressions() {
   const work = mkdtempSync(join(tmpdir(), 'dsmatrix-rc14-kb-'))
-  const secret = randomBytes(32).toString('hex')
   const dbUrl = process.env['DSMATRIX_CHECK_DATABASE_URL'] || `sqlite:${join(work, 'kb.sqlite')}`
   const tenantId = `rc14-kb-${randomBytes(4).toString('hex')}`
   let db

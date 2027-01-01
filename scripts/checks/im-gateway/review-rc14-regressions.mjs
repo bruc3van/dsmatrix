@@ -14,10 +14,10 @@ import {
   listRunInputAttachments,
 } from '../../../apps/server/src/im/inbound-attachments.ts'
 
-export function registerReviewRc14ImTests() {
+export function registerReviewRc14ImTests(sharedServerSecret = randomBytes(32).toString('hex')) {
   test('Review rc.14 IM regressions (14, 25): deterministic attachment sort_order across lease/handoff & strict expires_at dedup window', async () => {
     const work = mkdtempSync(join(tmpdir(), 'dsmatrix-rc14-im-'))
-    const secret = randomBytes(32).toString('hex')
+    const secret = sharedServerSecret
     const dbUrl = process.env['DSMATRIX_CHECK_DATABASE_URL'] || `sqlite:${join(work, 'im.sqlite')}`
     const tenantId = `rc14-im-${randomBytes(4).toString('hex')}`
     let db

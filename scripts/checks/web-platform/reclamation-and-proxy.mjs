@@ -450,11 +450,19 @@ export function registerReclamationAndProxyTests() {
         wsAppSocket.resume()
         assert.equal(app.webProxy.hasActiveAppTunnel(wsAlice.id), true, 'app WS tunnel must be active before idle sleep')
         // Simulate 20 minutes of idle tab (past 10m idle timeout) with no business frames.
+        // Wait for the fire-and-forget WS-connect touchWorkspaceActivity() write to settle on PostgreSQL
+        // before backdating last_active_at, and verify the backdated value was not overwritten.
+        await new Promise((r) => setTimeout(r, 80))
         const idleBackdated = Date.now() - 20 * 60_000
-        await db.run(
-          'UPDATE web_workspaces SET last_active_at = $1, started_at = $1, updated_at = $1 WHERE tenant_id = $2 AND id = $3',
-          [idleBackdated, tenantId, wsAlice.id],
-        )
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          await db.run(
+            'UPDATE web_workspaces SET last_active_at = $1, started_at = $1, updated_at = $1 WHERE tenant_id = $2 AND id = $3',
+            [idleBackdated, tenantId, wsAlice.id],
+          )
+          const rowAfterUpdate = await app.webWorkspaceStore.getWorkspace(wsAlice.id)
+          if (rowAfterUpdate?.last_active_at === idleBackdated) break
+          await new Promise((r) => setTimeout(r, 40))
+        }
         const tickRes = await app.scheduler.tickNow(Date.now())
         assert.ok(tickRes.sleptWorkspaces >= 1, 'Tier 2 idle sleep must sleep workspace with idle app WS tunnel')
         assert.equal((await app.webWorkspaceStore.getWorkspace(wsAlice.id))?.status, 'sleeping')

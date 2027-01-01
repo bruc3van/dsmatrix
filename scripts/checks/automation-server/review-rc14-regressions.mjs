@@ -19,7 +19,7 @@ const SUCCESS = { exitCode: 0, exitSignal: null, timedOut: false, cancelled: fal
 export function registerReviewRc14AutomationTests() {
   test('Review rc.14 automation regressions (02, 04, 09, 10, 16, 20, 24): one-shot race, archive retry, reclaim timeout, archive snapshot, cron perf/DST, cancel status, post-action retention', async () => {
     const work = mkdtempSync(join(tmpdir(), 'dsmatrix-rc14-auto-'))
-    const secret = randomBytes(32).toString('hex')
+    const secret = 's'.repeat(48)
     const dbUrl = process.env['DSMATRIX_CHECK_DATABASE_URL'] || `sqlite:${join(work, 'auto.sqlite')}`
     const tenantId = `rc14-auto-${randomBytes(4).toString('hex')}`
     let db

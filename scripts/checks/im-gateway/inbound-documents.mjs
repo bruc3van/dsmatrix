@@ -660,5 +660,5 @@ export function registerInboundDocumentsTests(sharedServerSecret) {
     }
   })
 
-  registerReviewRc14ImTests()
+  registerReviewRc14ImTests(sharedServerSecret)
 }

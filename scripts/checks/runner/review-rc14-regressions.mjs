@@ -14,7 +14,7 @@ import { registerRunnerNode, runRunnerDaemon } from '../../../packages/runner/sr
 export function registerReviewRc14RunnerTests() {
   test('Review rc.14 runner regression (15): disabled runner returns 403 runner_disabled, backs off without exiting, drains in-flight runs, while revoked exits', async () => {
     const work = mkdtempSync(join(tmpdir(), 'dsmatrix-rc14-runner-'))
-    const secret = randomBytes(32).toString('hex')
+    const secret = 's'.repeat(40)
     const dbUrl = process.env['DSMATRIX_CHECK_DATABASE_URL'] || `sqlite:${join(work, 'runner.sqlite')}`
     const tenantId = `rc14-runner-${randomBytes(4).toString('hex')}`
     let db

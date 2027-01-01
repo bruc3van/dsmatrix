@@ -11,11 +11,12 @@ import { loadConfig } from '../../../apps/server/src/config.ts'
 import { createSealer, sha256 } from '../../../apps/server/src/crypto.ts'
 import { openDb } from '../../../apps/server/src/db.ts'
 import { createKnowledgeStore } from '../../../apps/server/src/knowledge-store.ts'
+import { SERVER_SECRET } from './harness.mjs'
 
 export function registerReviewRc14WebPlatformTests() {
   test('Review rc.14 regressions (01, 05, 08, 17, 18, 23): volume retention, 404 fail-closed, exited docker reconcile, workspace paging, device session filter & turnCount authority', async () => {
     const work = mkdtempSync(join(tmpdir(), 'dsmatrix-rc14-web-'))
-    const secret = randomBytes(32).toString('hex')
+    const secret = SERVER_SECRET
     const boot = randomBytes(24).toString('hex')
     let orchMode = 'ok'
     let runtimes = []
