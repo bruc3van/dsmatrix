@@ -8,7 +8,7 @@
 
 import { createHash, randomBytes } from 'node:crypto'
 import { assertSafeImEndpointUrl } from '../endpoint-guard.ts'
-import { formatMarkdownForProvider, renderEnvelopeAsMarkdown } from '../markdown.ts'
+import { formatActionLinkMarkdown, formatMarkdownForProvider, renderEnvelopeAsMarkdown } from '../markdown.ts'
 import { connectAdapterWebSocket, type AdapterWebSocket } from '../transport.ts'
 import { downloadWeComInboundMedia, extractWeComContent, isMediaDownloadAborted, type WeComInboundMediaSpec } from './inbound-driver-media.ts'
 import {
@@ -73,6 +73,37 @@ function actionLabel(action: ApprovalActionName): string {
 
 function isRetryableWeComError(errCode: number): boolean {
   return errCode === -1 || errCode === 45009
+}
+
+function waitFollowupDelay(delayMs: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted === true) return Promise.resolve(false)
+  if (delayMs <= 0) return Promise.resolve(true)
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve(true)
+    }, delayMs)
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    timer.unref?.()
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function sendFollowupWithLocalRetry(
+  send: () => Promise<DeliveryOutcome>,
+  signal?: AbortSignal,
+): Promise<DeliveryOutcome> {
+  const delaysMs = [0, 250, 750] as const
+  let last: DeliveryOutcome = { outcome: 'retryable', errorCode: 'wecom_followup_aborted' }
+  for (const delay of delaysMs) {
+    if (!(await waitFollowupDelay(delay, signal))) return last
+    last = await send()
+    if (last.outcome !== 'retryable') return last
+  }
+  return last
 }
 
 function parseInboundWeComCallback(
@@ -463,6 +494,32 @@ export const wecomAibotDriver: ImChannelDriver = {
 
     await runEstablish()
 
+    const sendProactiveMarkdownChunk = async (
+      chatId: string,
+      chunk: string,
+      signal?: AbortSignal,
+    ): Promise<DeliveryOutcome> => {
+      const reqId = makeReqId('send')
+      try {
+        const resp = await sendWithAck({
+          cmd: 'aibot_send_msg',
+          headers: { req_id: reqId },
+          body: {
+            chatid: chatId,
+            msgtype: 'markdown',
+            markdown: { content: chunk },
+          },
+        }, reqId, 8_000, signal)
+        const errCode = typeof resp['errcode'] === 'number' ? resp['errcode'] : 0
+        if (errCode !== 0) {
+          return { outcome: isRetryableWeComError(errCode) ? 'retryable' : 'permanent_error', errorCode: `wecom_${String(errCode)}` }
+        }
+        return { outcome: 'sent' }
+      } catch (err) {
+        return { outcome: 'retryable', errorCode: err instanceof Error ? err.message.slice(0, 80) : 'send_error' }
+      }
+    }
+
     const sendProactiveMarkdown = async (
       chatId: string,
       markdown: string,
@@ -470,26 +527,35 @@ export const wecomAibotDriver: ImChannelDriver = {
     ): Promise<DeliveryOutcome> => {
       const chunks = formatMarkdownForProvider('wecom', markdown, WECOM_CAPABILITIES.maxTextBytes)
       for (const chunk of chunks) {
-        const reqId = makeReqId('send')
-        try {
-          const resp = await sendWithAck({
-            cmd: 'aibot_send_msg',
-            headers: { req_id: reqId },
-            body: {
-              chatid: chatId,
-              msgtype: 'markdown',
-              markdown: { content: chunk },
-            },
-          }, reqId, 8_000, signal)
-          const errCode = typeof resp['errcode'] === 'number' ? resp['errcode'] : 0
-          if (errCode !== 0) {
-            return { outcome: isRetryableWeComError(errCode) ? 'retryable' : 'permanent_error', errorCode: `wecom_${String(errCode)}` }
-          }
-        } catch (err) {
-          return { outcome: 'retryable', errorCode: err instanceof Error ? err.message.slice(0, 80) : 'send_error' }
-        }
+        const outcome = await sendProactiveMarkdownChunk(chatId, chunk, signal)
+        if (outcome.outcome !== 'sent') return outcome
       }
       return { outcome: 'sent' }
+    }
+
+    const sendProactiveMarkdownChunksWithRetry = async (
+      chatId: string,
+      chunks: readonly string[],
+      signal?: AbortSignal,
+    ): Promise<DeliveryOutcome> => {
+      for (const chunk of chunks) {
+        const outcome = await sendFollowupWithLocalRetry(
+          () => sendProactiveMarkdownChunk(chatId, chunk, signal),
+          signal,
+        )
+        // Stop on the first failed chunk so already-delivered chunks are never resent.
+        if (outcome.outcome !== 'sent') return outcome
+      }
+      return { outcome: 'sent' }
+    }
+
+    const sendProactiveMarkdownFollowup = async (
+      chatId: string,
+      markdown: string,
+      signal?: AbortSignal,
+    ): Promise<DeliveryOutcome> => {
+      const chunks = formatMarkdownForProvider('wecom', markdown, WECOM_CAPABILITIES.maxTextBytes)
+      return sendProactiveMarkdownChunksWithRetry(chatId, chunks, signal)
     }
 
     const sendStreamRespond = async (
@@ -642,6 +708,7 @@ export const wecomAibotDriver: ImChannelDriver = {
       if (envelope.kind === 'attachment') {
         return deliverAttachment(target.externalChatId, envelope, signal)
       }
+      const deliverySignal = signal !== undefined ? AbortSignal.any([activeAbort.signal, signal]) : activeAbort.signal
       const reqId = target.replyHandle?.kind === 'req_id' ? target.replyHandle.value.trim() : ''
 
       if (envelope.kind === 'ack' && reqId !== '') {
@@ -651,10 +718,10 @@ export const wecomAibotDriver: ImChannelDriver = {
           : `${target.externalChatId}:${reqId}`
         const streamId = target.replyHandle?.streamId ?? makeReqId('str')
         streamBuffers.set(streamKey, { streamId, accumulated: envelope.text, updatedAt: Date.now() })
-        const res = await sendStreamRespond(reqId, streamId, envelope.text, false, signal)
+        const res = await sendStreamRespond(reqId, streamId, envelope.text, false, deliverySignal)
         if (res.outcome === 'sent') return res
         streamBuffers.delete(streamKey)
-        return sendProactiveMarkdown(target.externalChatId, envelope.text, signal)
+        return sendProactiveMarkdown(target.externalChatId, envelope.text, deliverySignal)
       }
 
       if (envelope.kind === 'progress' && reqId !== '') {
@@ -664,17 +731,19 @@ export const wecomAibotDriver: ImChannelDriver = {
           : `${target.externalChatId}:${reqId}`
         const existing = streamBuffers.get(streamKey) ?? streamBuffers.get(`${target.externalChatId}:${reqId}`)
         const streamId = existing?.streamId ?? makeReqId('str')
-        const nextContent = renderEnvelopeAsMarkdown(envelope)
+        const rawProgress = renderEnvelopeAsMarkdown(envelope)
+        const progressChunks = formatMarkdownForProvider('wecom', rawProgress, WECOM_CAPABILITIES.maxTextBytes)
+        const nextContent = progressChunks[0] ?? ''
         if (envelope.done) {
           streamBuffers.delete(streamKey)
           streamBuffers.delete(`${target.externalChatId}:${reqId}`)
         } else {
           streamBuffers.set(streamKey, { streamId, accumulated: nextContent, updatedAt: Date.now() })
         }
-        const res = await sendStreamRespond(reqId, streamId, nextContent, envelope.done, signal)
+        const res = await sendStreamRespond(reqId, streamId, nextContent, envelope.done, deliverySignal)
         if (res.outcome === 'sent') return res
         if (res.outcome === 'context_expired' && envelope.notifyNonStreaming === true) {
-          return sendProactiveMarkdown(target.externalChatId, nextContent, signal)
+          return sendProactiveMarkdown(target.externalChatId, rawProgress, deliverySignal)
         }
         return res
       }
@@ -693,9 +762,17 @@ export const wecomAibotDriver: ImChannelDriver = {
         streamBuffers.delete(primaryKey)
         streamBuffers.delete(fallbackKey)
         const text = renderEnvelopeAsMarkdown(envelope)
-        const res = await sendStreamRespond(reqId, streamId, text, true, signal)
-        if (res.outcome === 'sent') return res
-        return sendProactiveMarkdown(target.externalChatId, text, signal)
+        const chunks = formatMarkdownForProvider('wecom', text, WECOM_CAPABILITIES.maxTextBytes)
+        const firstChunk = chunks[0] ?? ''
+        const res = await sendStreamRespond(reqId, streamId, firstChunk, true, deliverySignal)
+        if (res.outcome === 'sent') {
+          if (chunks.length > 1) {
+            // First chunk already finalized the stream; never bubble retryable to avoid resending chunk 0.
+            await sendProactiveMarkdownChunksWithRetry(target.externalChatId, chunks.slice(1), deliverySignal)
+          }
+          return res
+        }
+        return sendProactiveMarkdown(target.externalChatId, text, deliverySignal)
       }
 
       if (envelope.kind === 'approval' || envelope.kind === 'takeover') {
@@ -703,7 +780,7 @@ export const wecomAibotDriver: ImChannelDriver = {
           && envelope.allowedActions.includes('answer')
           && !envelope.allowedActions.includes('approve')
         if (isInteractiveQuestion) {
-          return sendProactiveMarkdown(target.externalChatId, renderEnvelopeAsMarkdown(envelope), signal)
+          return sendProactiveMarkdown(target.externalChatId, renderEnvelopeAsMarkdown(envelope), deliverySignal)
         }
         const reqIdForCard = makeReqId('card')
         const buttonActions = envelope.allowedActions.filter((a) => a !== 'answer')
@@ -727,7 +804,7 @@ export const wecomAibotDriver: ImChannelDriver = {
                   })),
                 },
               },
-            }, reqIdForCard, 8_000, signal)
+            }, reqIdForCard, 8_000, deliverySignal)
           } catch (_cardFallbackErr) {
             // Fall back to markdown message with short codes when template card send fails.
             resp = undefined
@@ -735,21 +812,29 @@ export const wecomAibotDriver: ImChannelDriver = {
           if (resp !== undefined) {
             const errCode = typeof resp['errcode'] === 'number' ? resp['errcode'] : 0
             if (errCode === 0) {
-              const needsDetailFollowup = envelope.kind === 'takeover'
-                || (envelope.actionUrl !== undefined && envelope.actionUrl !== '')
-                || envelope.allowedActions.includes('answer')
-                || (envelope.shortCode !== undefined && envelope.shortCode !== '')
-              if (needsDetailFollowup) {
-                await sendProactiveMarkdown(target.externalChatId, renderEnvelopeAsMarkdown(envelope), signal)
+              const bodyTruncated = envelope.body.length > 512
+              const hasActionUrl = envelope.actionUrl !== undefined && envelope.actionUrl !== ''
+              if (bodyTruncated) {
+                await sendProactiveMarkdownFollowup(
+                  target.externalChatId,
+                  renderEnvelopeAsMarkdown({ ...envelope, hideShortCodeHints: true }),
+                  deliverySignal,
+                )
+              } else if (hasActionUrl) {
+                await sendProactiveMarkdownFollowup(
+                  target.externalChatId,
+                  formatActionLinkMarkdown(envelope.kind, envelope.actionUrl),
+                  deliverySignal,
+                )
               }
               return { outcome: 'sent', messageId: reqIdForCard }
             }
           }
         }
-        return sendProactiveMarkdown(target.externalChatId, renderEnvelopeAsMarkdown(envelope), signal)
+        return sendProactiveMarkdown(target.externalChatId, renderEnvelopeAsMarkdown(envelope), deliverySignal)
       }
 
-      return sendProactiveMarkdown(target.externalChatId, renderEnvelopeAsMarkdown(envelope), signal)
+      return sendProactiveMarkdown(target.externalChatId, renderEnvelopeAsMarkdown(envelope), deliverySignal)
     }
 
     return {

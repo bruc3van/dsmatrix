@@ -43,7 +43,7 @@ export function registerKnowledgeClientRoutes(router: Router, app: AppContext, k
     const [tenant, createdCount, managed] = await Promise.all([
       store.tenant(),
       knowledgeStore.countActiveSpacesCreatedBy(person.id),
-      knowledgeStore.managedActiveProjectSpaceIds(person),
+      knowledgeStore.managedActiveSpaceIds(person),
     ])
     const creationPolicy = resolveKnowledgeCreationPolicy(person, tenant, createdCount)
     if (!creationPolicy.enabled && managed.size === 0) {

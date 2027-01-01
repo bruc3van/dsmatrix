@@ -48,7 +48,7 @@ export {
 
 export function createWebProxy(deps: WebProxyDeps) {
   const ops = createWebProxyWorkspaceOps(deps)
-  const { handleAppHttpRequest } = createAppHttpHandler(deps, ops)
+  const { handleAppHttpRequest, closeHttpAgents } = createAppHttpHandler(deps, ops)
   const { handleAppUpgrade, handleVncUpgrade } = createUpgradeHandlers(deps, ops)
   const { activeTunnels, appBusinessActivity } = ops
 
@@ -84,7 +84,10 @@ export function createWebProxy(deps: WebProxyDeps) {
     revokeWorkspace: ops.revokeWorkspace,
     closeTakeoverVnc: ops.closeTakeoverVnc,
     sweepExpiredAppSessions: ops.sweepExpiredAppSessions,
-    closeAll: ops.closeAll,
+    closeAll() {
+      closeHttpAgents()
+      ops.closeAll()
+    },
     handleAppHttpRequest,
     handleAppUpgrade,
     handleVncUpgrade,

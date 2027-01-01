@@ -15,14 +15,13 @@
 import { randomBytes } from 'node:crypto'
 import { gzipSync } from 'node:zlib'
 import { assertSafeImEndpointUrl } from '../endpoint-guard.ts'
-import { formatApprovalShortCodeHints, formatMarkdownForProvider } from '../markdown.ts'
+import { formatMarkdownForProvider } from '../markdown.ts'
 import { adapterHttpRequest, buildMultipartFormData, connectAdapterWebSocket, type AdapterWebSocket } from '../transport.ts'
+import { buildFeishuCard } from './feishu-card.ts'
 import { downloadFeishuInboundMedia, extractFeishuMessageContent, tryParseFeishuObject as tryParseJsonObject } from './feishu-media.ts'
 import { isMediaDownloadAborted } from './inbound-driver-media.ts'
 import {
-  assertNever,
   type AccountConnection,
-  type ApprovalActionName,
   type CanonicalInboundEvent,
   type DeliveryOutcome,
   type DoctorIssue,
@@ -332,117 +331,6 @@ function launcherUrl(openBase: string, appId: string, items: { scopes: string[];
   url.searchParams.set('clientID', appId)
   url.searchParams.set('addons', encodeFeishuAddons(items))
   return url.href
-}
-
-function actionLabel(action: ApprovalActionName): string {
-  switch (action) {
-    case 'approve': return '批准'
-    case 'deny': return '拒绝'
-    case 'resume': return '恢复执行'
-    case 'cancel': return '取消'
-    case 'answer': return '回答'
-    default: return assertNever(action)
-  }
-}
-
-function actionButtonType(action: ApprovalActionName): 'primary' | 'danger' | 'default' {
-  if (action === 'approve' || action === 'resume') return 'primary'
-  if (action === 'deny' || action === 'cancel') return 'danger'
-  return 'default'
-}
-
-function buildFeishuCard(envelope: SemanticOutboundEnvelope): Record<string, unknown> {
-  switch (envelope.kind) {
-    case 'ack':
-      return {
-        config: { wide_screen_mode: true },
-        elements: [{ tag: 'markdown', content: envelope.text }],
-      }
-    case 'progress':
-      return {
-        config: { wide_screen_mode: true },
-        ...(envelope.title !== '' ? { header: { template: envelope.done ? 'green' : 'blue', title: { tag: 'plain_text', content: envelope.title } } } : {}),
-        elements: [{ tag: 'markdown', content: envelope.body }],
-      }
-    case 'approval':
-    case 'takeover': {
-      const elements: Record<string, unknown>[] = [{ tag: 'markdown', content: envelope.body }]
-      const actions: Record<string, unknown>[] = []
-      for (const act of envelope.allowedActions) {
-        if (act === 'answer') continue
-        actions.push({
-          tag: 'button',
-          text: { tag: 'plain_text', content: actionLabel(act) },
-          type: actionButtonType(act),
-          value: { approvalId: envelope.approvalId, action: act },
-        })
-      }
-      if (envelope.actionUrl !== '') {
-        actions.push({
-          tag: 'button',
-          text: { tag: 'plain_text', content: envelope.kind === 'takeover' ? '打开远程接管' : '查看详情' },
-          type: 'default',
-          url: envelope.actionUrl,
-        })
-      }
-      if (actions.length > 0) elements.push({ tag: 'action', actions })
-      const hints = formatApprovalShortCodeHints(envelope.shortCode, envelope.allowedActions)
-      if (hints !== '') {
-        elements.push({ tag: 'markdown', content: `快捷回复：${hints}` })
-      }
-      return {
-        config: { wide_screen_mode: true },
-        header: { template: 'orange', title: { tag: 'plain_text', content: envelope.title } },
-        elements,
-      }
-    }
-    case 'run_result': {
-      const elements: Record<string, unknown>[] = [{ tag: 'markdown', content: envelope.body }]
-      if (envelope.actionUrl !== '') {
-        elements.push({
-          tag: 'action',
-          actions: [{
-            tag: 'button',
-            text: { tag: 'plain_text', content: '打开工作台' },
-            type: 'default',
-            url: envelope.actionUrl,
-          }],
-        })
-      }
-      const template = envelope.status === 'succeeded' ? 'green' : envelope.status === 'failed' ? 'red' : 'grey'
-      return {
-        config: { wide_screen_mode: true },
-        ...(envelope.title !== '' ? { header: { template, title: { tag: 'plain_text', content: envelope.title } } } : {}),
-        elements,
-      }
-    }
-    case 'notice': {
-      const elements: Record<string, unknown>[] = [{ tag: 'markdown', content: envelope.body }]
-      if (envelope.actionUrl !== undefined && envelope.actionUrl !== '') {
-        elements.push({
-          tag: 'action',
-          actions: [{
-            tag: 'button',
-            text: { tag: 'plain_text', content: '查看详情' },
-            type: 'default',
-            url: envelope.actionUrl,
-          }],
-        })
-      }
-      return {
-        config: { wide_screen_mode: true },
-        header: { template: 'blue', title: { tag: 'plain_text', content: envelope.title } },
-        elements,
-      }
-    }
-    case 'attachment':
-      return {
-        config: { wide_screen_mode: true },
-        elements: [{ tag: 'markdown', content: envelope.caption ? `${envelope.caption}\n📎 ${envelope.fileName}` : `📎 ${envelope.fileName}` }],
-      }
-    default:
-      return assertNever(envelope)
-  }
 }
 
 function resolveFeishuFileType(fileName: string): string {

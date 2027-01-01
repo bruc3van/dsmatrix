@@ -82,6 +82,7 @@ export type SemanticOutboundEnvelope =
       readonly body: string
       readonly actionUrl: string
       readonly allowedActions: readonly ApprovalActionName[]
+      readonly hideShortCodeHints?: boolean
     }
   | { readonly kind: 'run_result'; readonly title: string; readonly body: string; readonly actionUrl: string; readonly status: string; readonly streamKey?: string }
   | { readonly kind: 'notice'; readonly title: string; readonly body: string; readonly actionUrl?: string }

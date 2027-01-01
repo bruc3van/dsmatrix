@@ -15,6 +15,7 @@ import { registerQueueIdempotencyTests } from './checks/im-gateway/queue-idempot
 import { registerInboundImagesTests } from './checks/im-gateway/inbound-images.mjs'
 import { registerInboundDocumentsTests } from './checks/im-gateway/inbound-documents.mjs'
 import { registerUserQuestionsTests } from './checks/im-gateway/user-questions.mjs'
+import { registerRenderingAndSanitizationTests } from './checks/im-gateway/rendering-and-sanitization.mjs'
 
 export const IM_GATEWAY_SECTIONS = [
   'weixin-wecom',
@@ -25,6 +26,7 @@ export const IM_GATEWAY_SECTIONS = [
   'inbound-images',
   'inbound-documents',
   'user-questions',
+  'rendering-and-sanitization',
 ]
 
 const { listSections, sections } = parseSectionArgs('check-im-gateway', IM_GATEWAY_SECTIONS)
@@ -41,5 +43,6 @@ if (listSections) {
     if (sections.has('inbound-images')) registerInboundImagesTests(sharedServerSecret)
     if (sections.has('inbound-documents')) registerInboundDocumentsTests(sharedServerSecret)
     if (sections.has('user-questions')) registerUserQuestionsTests(sharedServerSecret)
+    if (sections.has('rendering-and-sanitization')) registerRenderingAndSanitizationTests()
   })
 }

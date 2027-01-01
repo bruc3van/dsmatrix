@@ -6,10 +6,10 @@ import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { load as parseYaml } from 'js-yaml'
-import { generateOrganizationKey, signDocument } from '@dsmatrix/protocol'
+import { API, DEVICE_PROOF_HEADER, generateOrganizationKey, signDocument, verifyDeviceProof } from '@dsmatrix/protocol'
 import { applyDesiredState, LEDGER_FILE, MANAGED_BLOCK_START, WORKBENCH_PLUGIN_ID, planPluginSync, removeManagedPlugins, syncManagedPlugins } from '@dsmatrix/runtime-reconciler'
 import { createEnterpriseController } from '../../../src/pro/enterprise/controller.ts'
-import { PLAIN_CODEC } from '../../../src/pro/enterprise/server-session.ts'
+import { PLAIN_CODEC, ServerSession } from '../../../src/pro/enterprise/server-session.ts'
 import { assertManagedMcpEdit, installManagedMcpGuard } from '../../../src/pro/enterprise/policy-plugin.ts'
 import { work, TEMPLATE, home, read, base, state } from './harness.mjs'
 
@@ -612,6 +612,85 @@ export function registerOfflineAndSyncTests() {
     assert.equal(bundledCtrl.pythonMode(), 'bundled', 'explicit agentRuntime.python = bundled enforces bundled mode')
     bundledCtrl.stop()
     console.log('✓ enterprise pythonMode defaults to bundled and honours explicit local-first / bundled policy')
+  })
+
+  test('listSessionCatalog and SessionTransport sign canonical pathname without query string', async () => {
+    const org = generateOrganizationKey()
+    const kp = generateKeyPairSync('ed25519')
+    const seenQueries = []
+    const proofServer = createServer((req, res) => {
+      const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1')
+      if (reqUrl.pathname === API.token) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          access_token: 'at-sess-cat',
+          token_type: 'Bearer',
+          expires_in: 3600,
+          refresh_token: 'rt-sess-cat-2',
+          user: { id: 'u1', email: 'u@example.com', name: 'U' },
+        }))
+        return
+      }
+      if (reqUrl.pathname === API.sessionsIndex) {
+        const proof = String(req.headers[DEVICE_PROOF_HEADER] ?? '')
+        const verified = verifyDeviceProof(kp.publicKey, proof, req.method ?? 'GET', reqUrl.pathname, Date.now(), '')
+        if (!verified.ok) {
+          res.writeHead(401, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: 'invalid_device_proof' }))
+          return
+        }
+        seenQueries.push(reqUrl.search)
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          sessions: [{
+            id: 's1',
+            deviceId: reqUrl.searchParams.get('deviceId') ?? 'dev_1',
+            dshSessionId: 'dsh-s1',
+            title: 'Demo',
+            updatedAt: '2027-01-01T00:00:00.000Z',
+          }],
+        }))
+        return
+      }
+      res.writeHead(404, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: 'not_found' }))
+    })
+    await new Promise(resolve => proofServer.listen(0, '127.0.0.1', resolve))
+    const baseUrl = 'http://127.0.0.1:' + String(proofServer.address().port)
+    const sessionHome = join(work, 'session-catalog-proof')
+    mkdirSync(sessionHome, { recursive: true })
+    writeFileSync(join(sessionHome, 'session.json'), JSON.stringify({
+      server: baseUrl,
+      user: { id: 'u1', email: 'u@example.com', name: 'U' },
+      sealed: PLAIN_CODEC.seal('rt-sess-cat-1'),
+      encrypted: false,
+    }))
+    writeFileSync(join(sessionHome, 'device.json'), JSON.stringify({
+      server: baseUrl,
+      deviceId: 'dev_1',
+      publicKey: kp.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+      privateKey: PLAIN_CODEC.seal(kp.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()),
+    }))
+    const session = new ServerSession({
+      enrollment: { schema: 'dsmatrix/enrollment', version: 1, server: baseUrl, organization: { id: 'acme', name: 'Acme' }, keys: [org.record] },
+      home: sessionHome,
+      secrets: PLAIN_CODEC,
+      openBrowser: async () => {},
+      clientVersion: '2.3.0',
+    })
+    try {
+      const listed = await session.listSessionCatalog({ deviceId: 'dev_1', limit: 50 })
+      assert.equal(listed.sessions.length, 1)
+      assert.equal(listed.sessions[0].deviceId, 'dev_1')
+      const directRes = await session.call('GET', `${API.sessionsIndex}?deviceId=dev_2&limit=10`)
+      assert.equal(directRes.status, 200)
+      assert.deepEqual(seenQueries, ['?deviceId=dev_1&limit=50', '?deviceId=dev_2&limit=10'])
+      assert.equal(existsSync(join(sessionHome, 'session.json')), true, 'valid query requests must not invalidate local session')
+      console.log('✓ listSessionCatalog and SessionTransport sign canonical pathname without query string')
+    } finally {
+      proofServer.closeAllConnections()
+      await new Promise(resolve => proofServer.close(resolve))
+    }
   })
 
 }

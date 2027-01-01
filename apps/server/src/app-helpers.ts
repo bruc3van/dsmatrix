@@ -113,8 +113,20 @@ export function passwordFormErrorText(lang: PageLanguage, code: string, lockedMi
   return zh ? '邮箱或密码错误。' : 'Invalid email or password.'
 }
 
+const IM_ERROR_ANSI_RE = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;?]*[ -/]*[@-~]`, 'gu')
+const IM_ERROR_STACK_LINE_RE = /^\s*(?:at\s+.+\(.+\)|at\s+(?:async\s+)?\S+:\d+:\d+|File\s+"[^"]+",\s+line\s+\d+(?:,\s+in\s+.+)?|Traceback\s+\(most recent call last\):|Node\.js\s+v\d+\.\d+\.\d+)\s*$/u
+const MAX_IM_ERROR_SUMMARY_CHARS = 320
+
+function sliceSurrogateSafe(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text
+  let cut = maxChars
+  const lastCode = text.charCodeAt(cut - 1)
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff && cut > 1) cut -= 1
+  return text.slice(0, cut).trimEnd()
+}
+
 export function formatImErrorSummary(summary: string): string {
-  const trimmed = summary.trim()
+  const trimmed = summary.replace(/\r\n?/gu, '\n').replace(IM_ERROR_ANSI_RE, '').trim()
   if (trimmed === '') return ''
   if (trimmed === 'workspace_wake_failed' || trimmed.startsWith('Cloud workspace failed to start')) {
     return '云端工作区启动失败，请稍后重试或联系管理员。'
@@ -123,9 +135,25 @@ export function formatImErrorSummary(summary: string): string {
     return '升级至云端虚拟桌面失败，请稍后重试或联系管理员。'
   }
   if (trimmed === 'device_offline') return '目标执行设备离线，未能完成执行。'
+  if (trimmed === 'target_unavailable') return '目标执行节点当前不可用，请稍后重试或联系管理员。'
+  if (trimmed === 'queue_timeout') return '任务排队等待超时，未能开始执行，请稍后重试。'
   if (trimmed === 'timeout' || trimmed === 'timed_out') return '任务执行超时已自动中止。'
-  if (trimmed === 'cancelled_by_admin' || trimmed === 'cancelled') return '任务已被取消。'
-  return trimmed
+  if (trimmed === 'cancelled_by_admin' || trimmed === 'cancelled' || trimmed === 'cancelled_via_im') return '任务已被取消。'
+  if (trimmed === 'runner_revoked') return '执行节点已被停用，任务已中止。'
+  if (trimmed === 'owner_offboarded') return '任务所属账号已停用，任务已中止。'
+  if (trimmed === 'lease_lost' || trimmed.startsWith('lease_lost:')) return '执行节点连接中断，任务未能完成，请稍后重试。'
+  if (trimmed === 'turn_error' || trimmed === 'host_session_error') return '对话执行过程中发生异常，请稍后重试。'
+
+  const meaningfulLines = trimmed
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '' && !IM_ERROR_STACK_LINE_RE.test(line))
+  if (meaningfulLines.length === 0) {
+    return '任务执行过程中发生异常，请稍后重试。'
+  }
+  const joined = meaningfulLines.join('\n')
+  if (joined.length <= MAX_IM_ERROR_SUMMARY_CHARS) return joined
+  return `${sliceSurrogateSafe(joined, MAX_IM_ERROR_SUMMARY_CHARS - 1)}…`
 }
 
 export function requestLang(req: { headers: Record<string, string | string[] | undefined> }, url: URL): PageLanguage {

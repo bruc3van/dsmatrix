@@ -282,7 +282,7 @@ export function createImDispatch(deps: ImDispatchDeps) {
         })
         if (!resetRes.updated) return { runId: null }
         currentSessionVersion = resetRes.sessionVersion
-        resetNotice = '工作区设备已更新，已自动为您开启新会话。'
+        resetNotice = '工作区已更新，已自动为您开启新会话。'
       }
     }
 
@@ -426,7 +426,7 @@ export function createImDispatch(deps: ImDispatchDeps) {
     const sent = await replyNotice(
       event,
       'DSMatrix 会话 ID',
-      `当前会话 ID（externalChatId）：\`${event.externalChatId}\`\n请将此 ID 提供给系统管理员，在管理控制台「IM 渠道绑定」中完成配置。`,
+      `当前会话 ID：\`${event.externalChatId}\`\n请将此 ID 提供给系统管理员，在管理控制台「IM 渠道绑定」中完成配置。`,
     )
     return { ok: true, dispatched: false, reason: sent ? 'chat_id_replied' : 'chat_id_reply_failed', externalChatId: event.externalChatId }
   }
@@ -750,7 +750,7 @@ export function createImDispatch(deps: ImDispatchDeps) {
       })
       if (dispatchedRunId !== null) {
         const isAdminTarget = deps.isAdminRole(targetPerson.role)
-        const actionUrl = isAdminTarget
+        const actionUrl = (isAdminTarget && binding.target_kind === 'service_job')
           ? `${config.publicUrl.replace(/\/+$/u, '')}/console/#/runs/${encodeURIComponent(dispatchedRunId)}`
           : `${config.publicUrl.replace(/\/+$/u, '')}/app/`
         void replyNotice(event, 'DSMatrix 已收到你的任务', '任务已开始准备执行，完成后将在此发送结果通知。', undefined, actionUrl).catch(() => undefined)
@@ -929,7 +929,7 @@ export function createImDispatch(deps: ImDispatchDeps) {
           })
         await imStore.clearActiveRunIfMatches(session.id, session.active_run_id)
       }
-      await replyNotice(event, '已中止当前任务', `在途运行：${cancelled ? '已发送取消指令' : '无'}\n已清空排队消息：${String(cleared)} 条`, session.id)
+      await replyNotice(event, '已中止当前任务', `正在执行的任务：${cancelled ? '已中止' : '无'}\n已清空排队消息：${String(cleared)} 条`, session.id)
       return { ok: true, dispatched: false, reason: 'stopped' }
     }
 
@@ -983,7 +983,7 @@ export function createImDispatch(deps: ImDispatchDeps) {
     }
     if (result.runId === null) {
       await imStore.releaseSessionClaim(session.id, slot.claimToken).catch(() => undefined)
-      await replyNotice(event, '云端工作区不可用', '当前账号未开通云端工作区或编排服务未启用。', session.id)
+      await replyNotice(event, '云端工作区不可用', '当前账号暂未开通云端工作区服务，请联系管理员开启。', session.id)
       return { ok: true, dispatched: false, reason: 'cloud_execution_disabled' }
     }
     const streamKey = `run:${result.runId}`

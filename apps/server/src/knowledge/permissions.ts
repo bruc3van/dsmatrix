@@ -346,14 +346,14 @@ export function createKnowledgePermissionOps(base: KnowledgeBaseContext, core: K
     return out
   }
 
-  async function managedActiveProjectSpaceIds(person: User): Promise<Set<string>> {
+  async function managedActiveSpaceIds(person: User): Promise<Set<string>> {
     if (person.account_kind !== 'human' || person.status !== 'active' || person.role === 'secadmin' || person.role === 'auditor') return new Set()
     const [perms, chain] = await Promise.all([
       db.all<{ space_id: string; target_type: string; target_id: string }>(
         `SELECT p.space_id, p.target_type, p.target_id
          FROM kb_permissions p
          INNER JOIN kb_spaces s ON s.id = p.space_id AND s.tenant_id = p.tenant_id
-         WHERE p.tenant_id = $1 AND p.permission = 'manage' AND s.archived_at IS NULL AND s.space_type = 'project'`,
+         WHERE p.tenant_id = $1 AND p.permission = 'manage' AND s.archived_at IS NULL`,
         [tenantId],
       ),
       store.departmentChain(person.department_id),
@@ -520,7 +520,7 @@ export function createKnowledgePermissionOps(base: KnowledgeBaseContext, core: K
     effectiveAccess,
     listEffectiveSpacePermissions,
     managedSpaceIds,
-    managedActiveProjectSpaceIds,
+    managedActiveSpaceIds,
     toManagedSpaces,
     requireSpaceAccess,
     assertPathPermission,

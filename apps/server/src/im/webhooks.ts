@@ -8,7 +8,17 @@
 
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import type { DecideApprovalRequestInput, ImProvider } from '@dsmatrix/protocol'
-import { buildMultipartFormData, formatApprovalShortCodeHints, type CanonicalInboundEvent, type DeliveryOutcome, type SemanticOutboundEnvelope } from '@dsmatrix/im-adapters'
+import {
+  buildMultipartFormData,
+  formatActionLinkMarkdown,
+  formatApprovalShortCodeHints,
+  formatMarkdownForDingTalk,
+  formatMarkdownForFeishu,
+  formatMarkdownForWeCom,
+  type CanonicalInboundEvent,
+  type DeliveryOutcome,
+  type SemanticOutboundEnvelope,
+} from '@dsmatrix/im-adapters'
 import type { ServerConfig } from '../config.ts'
 import { HttpError } from '../http.ts'
 
@@ -779,22 +789,44 @@ export function createWebhookSender(config: ServerConfig, fetchImpl: typeof fetc
       }
       return { outcome: 'permanent_error', errorCode: 'webhook_attachment_unsupported' }
     }
-    const title = envelope.kind === 'ack' ? 'DSMatrix' : envelope.title
+    let title: string
+    if (envelope.kind === 'ack') {
+      title = 'DSMatrix'
+    } else if ((envelope.kind === 'approval' || envelope.kind === 'takeover') && envelope.hideShortCodeHints === true) {
+      title = ''
+    } else {
+      title = envelope.title
+    }
     const actionUrl = envelope.kind === 'ack' || envelope.kind === 'progress' ? undefined : envelope.actionUrl
-    const rawBody = envelope.kind === 'ack'
-      ? envelope.text
-      : envelope.kind === 'approval' || envelope.kind === 'takeover'
-        ? `${envelope.body}\n\n快捷回复：${formatApprovalShortCodeHints(envelope.shortCode, envelope.allowedActions)}`
-        : envelope.body
+    const actionLink = actionUrl !== undefined && actionUrl !== '' && envelope.kind !== 'ack' && envelope.kind !== 'progress'
+      ? formatActionLinkMarkdown(envelope.kind, actionUrl)
+      : ''
+    const isInteractiveQuestion = envelope.kind === 'approval'
+      && envelope.allowedActions.includes('answer')
+      && !envelope.allowedActions.includes('approve')
+    let rawBody: string
+    if (envelope.kind === 'ack') {
+      rawBody = envelope.text
+    } else if (envelope.kind === 'approval' || envelope.kind === 'takeover') {
+      const hints = envelope.hideShortCodeHints === true
+        ? ''
+        : formatApprovalShortCodeHints(envelope.shortCode, envelope.allowedActions)
+      rawBody = hints !== '' ? `${envelope.body}\n\n快捷回复：${hints}` : envelope.body
+    } else {
+      rawBody = envelope.body
+    }
     try {
       if (provider === 'feishu' && imCfg.feishu !== undefined) {
         const token = await getFeishuAccessToken(imCfg.feishu, signal)
         const headers: Record<string, string> = { 'content-type': 'application/json' }
         if (token !== undefined) headers['authorization'] = `Bearer ${token}`
+        const feishuBody = formatMarkdownForFeishu(
+          rawBody + (actionLink !== '' ? `\n\n${actionLink}` : ''),
+        )
         const elements: Array<Record<string, unknown>> = [
-          { tag: 'markdown', content: rawBody + (actionUrl !== undefined && actionUrl !== '' ? `\n\n${actionUrl}` : '') },
+          { tag: 'markdown', content: feishuBody },
         ]
-        if ((envelope.kind === 'approval' || envelope.kind === 'takeover') && envelope.approvalId !== '') {
+        if ((envelope.kind === 'approval' || envelope.kind === 'takeover') && envelope.approvalId !== '' && !isInteractiveQuestion) {
           const btnDefs: Array<Record<string, unknown>> = []
           for (const act of envelope.allowedActions) {
             if (act === 'answer') continue
@@ -832,6 +864,9 @@ export function createWebhookSender(config: ServerConfig, fetchImpl: typeof fetc
         const token = await getDingTalkAccessToken(imCfg.dingtalk, signal)
         const headers: Record<string, string> = { 'content-type': 'application/json' }
         if (token !== undefined) headers['x-acs-dingtalk-access-token'] = token
+        const dingBody = formatMarkdownForDingTalk(
+          rawBody + (actionLink !== '' ? `\n\n${actionLink}` : ''),
+        )
         const res = await fetchImpl(`${imCfg.dingtalk.apiBase}/v1.0/robot/groupMessages/send`, {
           method: 'POST',
           headers,
@@ -841,7 +876,7 @@ export function createWebhookSender(config: ServerConfig, fetchImpl: typeof fetc
             msgKey: 'sampleMarkdown',
             msgParam: JSON.stringify({
               title: title || 'DSMatrix',
-              text: rawBody + (actionUrl !== undefined && actionUrl !== '' ? `\n\n${actionUrl}` : ''),
+              text: dingBody,
             }),
           }),
           redirect: 'error',
@@ -858,17 +893,20 @@ export function createWebhookSender(config: ServerConfig, fetchImpl: typeof fetc
           ? `${imCfg.wecom.apiBase}/cgi-bin/appchat/send${qs}`
           : `${imCfg.wecom.apiBase}/cgi-bin/message/send${qs}`
         const titlePrefix = title !== '' ? `**${title}**\n` : ''
+        const wecomBody = formatMarkdownForWeCom(
+          `${titlePrefix}${rawBody}` + (actionLink !== '' ? `\n\n${actionLink}` : ''),
+        )
         const bodyObj = isGroupChat
           ? {
               chatid: externalChatId,
               msgtype: 'markdown',
-              markdown: { content: `${titlePrefix}${rawBody}` + (actionUrl !== undefined && actionUrl !== '' ? `\n${actionUrl}` : '') },
+              markdown: { content: wecomBody },
             }
           : {
               touser: externalChatId,
               agentid: imCfg.wecom.agentId ?? '1000001',
               msgtype: 'markdown',
-              markdown: { content: `${titlePrefix}${rawBody}` + (actionUrl !== undefined && actionUrl !== '' ? `\n${actionUrl}` : '') },
+              markdown: { content: wecomBody },
             }
         const res = await fetchImpl(endpoint, {
           method: 'POST',

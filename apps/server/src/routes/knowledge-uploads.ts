@@ -26,15 +26,18 @@ function parseOptionalTags(value: unknown, normalize: (raw: unknown) => string[]
   return normalize(value)
 }
 
-async function readOptionalCompleteSha256(req: Context['req']): Promise<string | undefined> {
-  const body = await readJsonObject(req, 64_000)
+function parseOptionalBodySha256(body: Record<string, unknown>): string | undefined {
   const sha = parseOptionalString(body['sha256'], 'invalid_sha256')?.trim().toLowerCase()
   const expectedSha = parseOptionalString(body['expectedSha256'], 'invalid_sha256')?.trim().toLowerCase()
   if (sha !== undefined && sha !== '' && expectedSha !== undefined && expectedSha !== '' && sha !== expectedSha) {
     throw new HttpError(400, 'kb_checksum_mismatch', 'sha256 and expectedSha256 do not match')
   }
-  const chosen = sha !== undefined && sha !== '' ? sha : (expectedSha !== undefined && expectedSha !== '' ? expectedSha : undefined)
-  return chosen
+  return sha !== undefined && sha !== '' ? sha : (expectedSha !== undefined && expectedSha !== '' ? expectedSha : undefined)
+}
+
+async function readOptionalCompleteSha256(req: Context['req']): Promise<string | undefined> {
+  const body = await readJsonObject(req, 64_000)
+  return parseOptionalBodySha256(body)
 }
 
 function canManageKbSpaceContent(me: Admin, caps: AdminCapabilities, spaceId: string): boolean {
@@ -145,7 +148,7 @@ export function registerKnowledgeUploadRoutes(
       throw new HttpError(400, 'invalid_total_bytes', 'totalBytes is required')
     }
     const partSizeBytes = parsePositiveIntOptional(body['partSizeBytes'], 'invalid_part_size')
-    const expectedSha256 = parseOptionalString(body['expectedSha256'], 'invalid_sha256')
+    const expectedSha256 = parseOptionalBodySha256(body)
     const title = parseOptionalString(body['title'], 'invalid_kb_title')
     const note = parseOptionalString(body['note'], 'invalid_kb_note')
     const summary = parseOptionalString(body['summary'], 'invalid_kb_summary')
@@ -326,7 +329,7 @@ export function registerKnowledgeUploadRoutes(
       throw new HttpError(400, 'invalid_total_bytes', 'totalBytes is required')
     }
     const partSizeBytes = parsePositiveIntOptional(body['partSizeBytes'], 'invalid_part_size')
-    const expectedSha256 = parseOptionalString(body['expectedSha256'], 'invalid_sha256')
+    const expectedSha256 = parseOptionalBodySha256(body)
     const title = parseOptionalString(body['title'], 'invalid_kb_title')
     const note = parseOptionalString(body['note'], 'invalid_kb_note')
     const summary = parseOptionalString(body['summary'], 'invalid_kb_summary')

@@ -461,6 +461,10 @@ export function registerUserQuestionsTests(sharedServerSecret) {
       assert.ok(wxOutText.includes('3/4') && wxOutText.includes('（可多选）'), 'WeChat must include Q3 multi-select hint')
       assert.ok(wxOutText.includes('4/4') && wxOutText.includes('还有其他文案或尺寸要求吗？'), 'WeChat must include Q4')
       assert.ok(wxOutText.includes('直接回复本消息即可作答'), 'WeChat P2P must tell user direct reply is supported')
+      assert.equal(wxOutText.includes('快捷回复：'), false, 'WeChat P2P user_question must omit redundant slash-command hints')
+      assert.equal(wxOutText.includes('/answer '), false, 'WeChat P2P user_question must omit /answer command')
+      assert.equal(wxOutText.includes('/console/#/approvals'), false, 'WeChat P2P user_question must not leak admin console URL')
+      assert.equal(wxOutText.includes('/app/'), false, 'WeChat P2P untruncated user_question must omit portal URL')
       await waitFor(() => wxState.sendTypingCalls.some((c) => c.status === 2), 'user_question stops WeChat typing while awaiting reply')
 
       // Direct P2P reply in WeChat (no /answer prefix): numbered + option index + multi-select + skip.
@@ -614,7 +618,10 @@ export function registerUserQuestionsTests(sharedServerSecret) {
       await waitFor(() => wxState.sendMessages.length > wxMsgBeforeCua, 'WeChat received CUA approval notification')
       const cuaOutText = wxState.sendMessages.at(-1)?.msg?.item_list?.[0]?.text_item?.text ?? ''
       assert.ok(cuaOutText.includes(`/approve ${cuaApr.shortCode}`), `CUA approval must advertise /approve, got: ${cuaOutText}`)
+      assert.ok(cuaOutText.includes(`/reject ${cuaApr.shortCode}`), `CUA approval must advertise /reject, got: ${cuaOutText}`)
+      assert.equal(cuaOutText.includes(`/cancel ${cuaApr.shortCode}`), false, 'CUA approval should omit redundant /cancel hint when /reject is shown')
       assert.equal(cuaOutText.includes('/answer '), false, 'CUA approval must NOT advertise /answer')
+      assert.equal(cuaOutText.includes('/console/#/approvals'), false, 'personal CUA approval must not leak admin console URL')
 
       wxState.inboundQueue.push({
         from_user_id: 'wx_uq_user',
@@ -634,6 +641,10 @@ export function registerUserQuestionsTests(sharedServerSecret) {
         text: `/answer ${cuaApr.shortCode} 1`,
       })
       await waitFor(() => wxState.sendMessages.length > wxMsgBeforeBadAnswer, 'WeChat rejects /answer against CUA approval')
+      const badAnswerText = wxState.sendMessages.at(-1)?.msg?.item_list?.[0]?.text_item?.text ?? ''
+      assert.equal(badAnswerText.includes('原因：'), false, 'approval error notice must not leak raw internal error code')
+      assert.equal(/invalid_|approval_/u.test(badAnswerText), false, `approval error notice must be human-readable Chinese: ${badAnswerText}`)
+      assert.ok(badAnswerText.includes('该请求不支持此操作。'), `invalid_decision_action must map to explicit unsupported-action message: ${badAnswerText}`)
       assert.equal((await app.approvalStore.getApproval(cuaApr.id))?.status, 'pending', '/answer must NOT decide CUA approval')
 
       wxState.inboundQueue.push({
@@ -769,6 +780,35 @@ export function registerUserQuestionsTests(sharedServerSecret) {
       assert.equal(wcNewSends[0]?.body?.msgtype, 'markdown')
       const wcMd = wcNewSends[0]?.body?.markdown?.content ?? ''
       assert.ok(wcMd.includes('1/4') && wcMd.includes('4/4') && wcMd.includes('活动宣传'), `WeCom markdown must include all questions: ${wcMd}`)
+      assert.equal(wcMd.includes('快捷回复：'), false, 'WeCom P2P user_question must omit slash-command hints')
+      assert.equal(wcMd.includes('/console/#/approvals'), false, 'WeCom P2P user_question must not leak console URL')
+      assert.equal(wcMd.includes('/app/'), false, 'WeCom P2P untruncated user_question must omit portal URL')
+
+      // Verify WeCom normal short tool_approval sends a single template_card without a duplicate markdown follow-up.
+      const wcToolFramesBefore = wcState.sentFrames.length
+      const wcToolApr = await app.approvalStore.createApproval(user.id, {
+        runId: wcRun.id,
+        deviceId: devId,
+        kind: 'tool_approval',
+        toolName: 'bash',
+        reason: '执行构建检查脚本',
+        payload: {},
+      })
+      await app.imOutbound.notifyApprovalCreated(wcToolApr, wcRun)
+      await waitFor(
+        () => wcState.sentFrames.slice(wcToolFramesBefore).some((f) => f.cmd === 'aibot_send_msg' && f.body?.msgtype === 'template_card'),
+        'WeCom received tool_approval template_card',
+      )
+      await waitFor(async () => {
+        const row = await db.get(
+          "SELECT status FROM im_outbound_deliveries WHERE tenant_id = $1 AND dedup_key LIKE $2",
+          [tenantId, `approval:${wcToolApr.id}:%`],
+        )
+        return row?.status === 'sent'
+      }, 'WeCom tool_approval outbox row marked sent')
+      const wcToolSends = wcState.sentFrames.slice(wcToolFramesBefore).filter((f) => f.cmd === 'aibot_send_msg')
+      assert.equal(wcToolSends.length, 1, 'WeCom short tool_approval with buttons must not send a duplicate markdown message')
+      await app.approvalStore.decideApproval(wcToolApr.id, { userId: user.id, canManageSystem: false }, { action: 'approve' })
 
       for (const sock of wcState.sockets) {
         sock.write(encodeWsTextFrame(JSON.stringify({
@@ -821,8 +861,13 @@ export function registerUserQuestionsTests(sharedServerSecret) {
       await app.imOutbound.notifyApprovalCreated(fsApr, fsRun)
       await waitFor(() => fsState.threadReplies.length >= 1, 'Feishu received thread card for user_question')
       const fsCardStr = fsState.threadReplies[0]?.body?.content ?? ''
+      const fsCardObj = JSON.parse(fsCardStr || '{}')
       assert.equal(fsState.threadReplies[0]?.path, '/open-apis/im/v1/messages/om_fs_origin_1/reply', 'Feishu must preserve thread replyHandle')
       assert.ok(fsCardStr.includes('1/4') && fsCardStr.includes('4/4') && fsCardStr.includes('招聘/招募'), 'Feishu card must render all 4 questions and options')
+      assert.equal(fsCardObj.header, undefined, 'Feishu P2P user_question card must omit ticket header')
+      assert.equal(fsCardStr.includes('"tag":"action"'), false, 'Feishu P2P user_question card must omit danger/portal buttons')
+      assert.equal(fsCardStr.includes('快捷回复：'), false, 'Feishu P2P user_question card must omit slash-command hints')
+      assert.equal(fsCardStr.includes('/console/#/approvals'), false, 'Feishu P2P user_question card must not leak console URL')
 
       const fsInboundFrame = encodePbFrame({
         seqId: 1n,
@@ -932,9 +977,14 @@ export function registerUserQuestionsTests(sharedServerSecret) {
         payload: { questions: POSTER_QUESTIONS },
       })
       await app.imOutbound.notifyApprovalCreated(dtApr, dtRun)
-      await waitFor(() => dtState.webhookCalls.length >= 1, 'DingTalk received sessionWebhook actionCard for user_question')
-      const dtCardText = dtState.webhookCalls[0]?.actionCard?.text ?? ''
-      assert.ok(dtCardText.includes('1/4') && dtCardText.includes('4/4') && dtCardText.includes('节日/问候/个人展示'), 'DingTalk actionCard must include all questions and options')
+      await waitFor(() => dtState.webhookCalls.length >= 1, 'DingTalk received sessionWebhook markdown for user_question')
+      const dtHookPayload = dtState.webhookCalls[0]
+      assert.equal(dtHookPayload?.msgtype, 'markdown', 'DingTalk P2P user_question without actionUrl must use clean markdown instead of actionCard')
+      const dtCardText = dtHookPayload?.markdown?.text ?? ''
+      assert.ok(dtCardText.includes('1/4') && dtCardText.includes('4/4') && dtCardText.includes('节日/问候/个人展示'), 'DingTalk markdown must include all questions and options')
+      assert.equal(dtCardText.includes('快捷回复：'), false, 'DingTalk P2P user_question must omit slash-command hints')
+      assert.equal(JSON.stringify(dtHookPayload).includes('dsmatrix.app'), false, 'DingTalk P2P user_question must not emit bogus dsmatrix.app fallback button')
+      assert.equal(JSON.stringify(dtHookPayload).includes('/console/#/approvals'), false, 'DingTalk P2P user_question must not leak console URL')
 
       for (const sock of dtState.sockets) {
         sock.write(encodeWsTextFrame(JSON.stringify({
@@ -1011,6 +1061,80 @@ export function registerUserQuestionsTests(sharedServerSecret) {
       await waitFor(async () => (await app.imStore.countSessionQueue(dtSess.id)) === 1, 'P2P message with attachment queues instead of answering pending question')
       assert.equal((await app.approvalStore.getApproval(dtAprProactive.id))?.status, 'pending', 'pending user_question must not be consumed by message containing attachments')
       await app.imStore.clearSessionQueue(dtSess.id)
+
+      // --- 5. Admin P2P personal chat must NEVER leak /console/#/approvals or /console/#/runs/ ---
+      const adminUser = await app.store.createUser({ email: 'uq-sysadmin@example.com', name: '系统管理员', role: 'sysadmin' })
+      const adminDevId = `dev_uq_adm_${randomBytes(4).toString('hex')}`
+      await db.run(
+        "INSERT INTO devices (id, tenant_id, user_id, public_key, platform, arch, hostname, device_kind, remote_dispatch_enabled, status, created_at, last_seen_at) VALUES ($1, $2, $3, 'pk', 'linux', 'x64', 'ws-uq-adm', 'web_managed', 1, 'active', $4, $4)",
+        [adminDevId, tenantId, adminUser.id, Date.now()],
+      )
+      const adminWxAcc = await app.imStore.createAccount({
+        provider: 'weixin',
+        scope: 'user',
+        ownerUserId: adminUser.id,
+        label: '个人微信-管理员',
+        transportMode: 'plugin_gateway',
+        credentials: { botToken: 'wx_tok_admin_uq', apiBase: wxBase, ilinkUserId: 'wx_admin_uq_user' },
+        endpoints: { apiBase: wxBase, cdnBase: `${wxBase}/cdn` },
+        enabled: true,
+        createdBy: adminUser.id,
+      })
+      await gatewayServer.reconciler.reconcileNow()
+      await waitFor(() => gatewayServer.reconciler.hasHealthyConnection(adminWxAcc.id), 'Admin WeChat connected')
+      const adminSess = await app.imStore.getOrCreateChatSession({
+        accountId: adminWxAcc.id,
+        provider: 'weixin',
+        externalChatId: 'wx_admin_uq_user',
+        threadId: '',
+        userId: adminUser.id,
+        replyHandle: { kind: 'context_token', value: 'ctx_wx_admin_1' },
+      })
+      const adminRun = await app.automationStore.createMemberRun({
+        userId: adminUser.id,
+        triggeredBy: adminUser.id,
+        targetDeviceId: adminDevId,
+        prompt: '管理员私聊海报',
+        triggerKind: 'im',
+        imProvider: 'weixin',
+        imChatId: 'wx_admin_uq_user',
+        imAccountId: adminWxAcc.id,
+        imSessionId: adminSess.id,
+        imReplyHandleJson: JSON.stringify({ kind: 'context_token', value: 'ctx_wx_admin_1' }),
+      })
+      await db.run("UPDATE task_runs SET status = 'running', started_at = $1 WHERE tenant_id = $2 AND id = $3", [Date.now(), tenantId, adminRun.id])
+      const adminApr = await app.approvalStore.createApproval(adminUser.id, {
+        runId: adminRun.id,
+        deviceId: adminDevId,
+        kind: 'user_question',
+        reason: '海报的主题/用途是什么？',
+        payload: { questions: [POSTER_QUESTIONS[0]] },
+      })
+      const wxBeforeAdminQ = wxState.sendMessages.length
+      await app.imOutbound.notifyApprovalCreated(adminApr, adminRun)
+      await waitFor(() => wxState.sendMessages.length > wxBeforeAdminQ, 'Admin WeChat received user_question')
+      const adminQText = wxState.sendMessages.at(-1)?.msg?.item_list?.[0]?.text_item?.text ?? ''
+      assert.equal(adminQText.includes('/console/#/approvals'), false, 'admin P2P user_question must not leak /console/#/approvals')
+      assert.equal(adminQText.includes('快捷回复：'), false, 'admin P2P user_question must not leak slash-command hints')
+
+      // Truncated personal run_result for admin must link to /app/ (never /console/#/runs/) and strip <think> / ANSI.
+      const wxBeforeAdminReply = wxState.sendMessages.length
+      await db.run(
+        "UPDATE task_runs SET status = 'succeeded', final_reply_text = $1, finished_at = $2 WHERE tenant_id = $3 AND id = $4",
+        [`<think>内部推理不应暴露</think>\n\x1b[32m结论\x1b[0m：${'长'.repeat(4000)}`, Date.now(), tenantId, adminRun.id],
+      )
+      const finishedAdminRun = await app.automationStore.getRun(adminRun.id)
+      await app.imOutbound.notifyRunTerminal(finishedAdminRun)
+      await waitFor(() => wxState.sendMessages.length > wxBeforeAdminReply, 'Admin WeChat received truncated reply')
+      const adminReplyJoined = wxState.sendMessages
+        .slice(wxBeforeAdminReply)
+        .map((m) => m?.msg?.item_list?.[0]?.text_item?.text ?? '')
+        .join('\n')
+      assert.equal(adminReplyJoined.includes('内部推理不应暴露'), false, 'IM reply must strip <think> blocks')
+      assert.equal(adminReplyJoined.includes('\x1b['), false, 'IM reply must strip ANSI escape codes')
+      assert.equal(adminReplyJoined.includes('/console/#/runs/'), false, 'admin personal chat must link to /app/, never /console/#/runs/')
+      assert.ok(adminReplyJoined.includes('/app/'), 'truncated admin personal chat should link to /app/')
+      assert.equal(adminReplyJoined.includes('Token：'), false, 'IM reply must not expose token telemetry')
     } finally {
       for (const sock of wcState.sockets) sock.destroy()
       for (const sock of fsState.sockets) sock.destroy()

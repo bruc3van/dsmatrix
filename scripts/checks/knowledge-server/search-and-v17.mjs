@@ -617,7 +617,8 @@ export async function runSearchAndV17Phase(ctx) {
     assert.equal(badAllowContribRes.status, 400)
     assert.equal((await badAllowContribRes.json()).error, 'invalid_kb_update')
 
-    // Regression (M1): org-picker denies users who only manage archived project spaces or department spaces (without canCreateKbSpace).
+    // Regression (M1 / M03-06): org-picker denies users who only manage archived spaces (without canCreateKbSpace),
+    // while active department space managers are allowed with the same department scoping as project space managers.
     assert.equal((await callAs(sysCookie, 'POST', `/admin/api/kb/spaces/${sysDelegatedSpace.id}/archive`)).status, 200)
     const sysPickerAfterArchive = await fetch(base + API.knowledgeOrgPicker, {
       headers: { authorization: 'Bearer ' + sysKbToken },
@@ -636,7 +637,20 @@ export async function runSearchAndV17Phase(ctx) {
     const deptOnlyPickerRes = await fetch(base + API.knowledgeOrgPicker, {
       headers: { authorization: 'Bearer ' + deptOnlyMgrToken },
     })
-    assert.equal(deptOnlyPickerRes.status, 403, 'user managing only a department space without create permission must not access org-picker')
+    assert.equal(deptOnlyPickerRes.status, 200, 'active department space manager must be allowed to call client org-picker')
+    const deptOnlyPickerBody = await deptOnlyPickerRes.json()
+    assert.equal(deptOnlyPickerBody.crossDeptAllowed, false)
+    assert.equal(deptOnlyPickerBody.selfUserId, deptOnlyMgr.id)
+    assert.equal(deptOnlyPickerBody.users.some(u => u.id === peerDeptB.id), false, 'department space manager org-picker must respect crossDeptAllowed=false')
+    assert.equal(deptOnlyPickerBody.users.some(u => u.id === secUser.id), false, 'secadmin must be excluded from department space manager org-picker')
+    assert.equal(deptOnlyPickerBody.users.some(u => u.id === kbServiceAccount.id), false, 'service accounts must be excluded from department space manager org-picker')
+
+    // Archiving the department space immediately revokes client org-picker access when user manages no other active spaces.
+    assert.equal((await callAs(sysCookie, 'POST', `/admin/api/kb/spaces/${deptSpaceForMgr.id}/archive`)).status, 200)
+    const deptOnlyPickerAfterArchive = await fetch(base + API.knowledgeOrgPicker, {
+      headers: { authorization: 'Bearer ' + deptOnlyMgrToken },
+    })
+    assert.equal(deptOnlyPickerAfterArchive.status, 403, 'user managing only an archived department space must not access org-picker')
 
     assert.equal((await callAs(secCookie, 'PATCH', '/admin/api/organization', { threeAdminMode: false })).status, 403)
     assert.equal(await app.store.disableThreeAdminMode(), true)

@@ -783,6 +783,269 @@ export function registerRegressionsTests() {
     }
   })
 
+  test('M29-05 regression: web-proxy uses non-keep-alive upstream sockets, retries transient GET reset, closes on truncated HTML, and auth gates readiness on loader.await()', async () => {
+    const work = mkdtempSync(join(tmpdir(), 'dsmatrix-web-m29-05-'))
+    let db
+    let app
+    let upstreamServer
+    try {
+      const seenConnections = []
+      let flakyGetCount = 0
+      let mode = 'normal'
+      upstreamServer = createServer((req, res) => {
+        if (req.url?.startsWith('/v1/volumes')) {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ volumes: [] }))
+          return
+        }
+        seenConnections.push({ url: req.url, method: req.method, connection: req.headers['connection'] })
+        if (req.url === '/flaky-get') {
+          flakyGetCount += 1
+          if (flakyGetCount === 1) {
+            req.socket.destroy()
+            return
+          }
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: true, attempt: flakyGetCount }))
+          return
+        }
+        if (req.url === '/' && mode === 'truncate-html') {
+          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-length': '512' })
+          res.write('<html><head><title>DSMatrix</title></head><body>partial')
+          setTimeout(() => { req.socket.destroy() }, 30)
+          return
+        }
+        const chunks = []
+        req.on('data', (c) => chunks.push(c))
+        req.on('end', () => {
+          if (req.url === '/') {
+            res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+            res.end('<!doctype html><html><head><title>DSMatrix</title></head><body>ok</body></html>')
+            return
+          }
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: true, method: req.method, bytes: Buffer.concat(chunks).byteLength }))
+        })
+      })
+      await new Promise((ok) => upstreamServer.listen(0, '127.0.0.1', ok))
+      const upstreamEndpoint = `http://127.0.0.1:${String(upstreamServer.address().port)}`
+
+      db = await openDb(`sqlite:${join(work, 'server.sqlite')}`)
+      const cfg = loadConfig({
+        PORT: '0',
+        DATABASE_URL: `sqlite:${join(work, 'server.sqlite')}`,
+        DSMATRIX_SERVER_SECRET: SERVER_SECRET,
+        DSMATRIX_PUBLIC_URL: 'http://127.0.0.1:0',
+        DSMATRIX_TENANT_ID: 'default',
+        DSMATRIX_DEV_LOGIN: '1',
+        DSMATRIX_ORCHESTRATOR_URL: upstreamEndpoint,
+        DSMATRIX_ORCHESTRATOR_TOKEN: ORCHESTRATOR_TOKEN,
+      })
+      app = await createApp({ db, config: cfg })
+      const base = await app.listen()
+      cfg.publicUrl = base
+
+      const user = await app.store.createUser({ email: 'm29@example.com', name: 'M29 User', role: 'member' })
+      const loginFlow = await fetch(`${base}/v1/auth/web-login?returnTo=${encodeURIComponent('/app/')}`)
+      const loginHtml = await loginFlow.text()
+      const flowMatch = /name="flow"\s+value="([^"]+)"/u.exec(loginHtml)
+      assert.ok(flowMatch?.[1], 'expected web-login flow id')
+      const devResp = await fetch(`${base}/v1/auth/dev`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ flow: flowMatch[1], email: user.email }).toString(),
+        redirect: 'manual',
+      })
+      assert.equal(devResp.status, 302)
+      const webCookie = (devResp.headers.getSetCookie?.() ?? []).map((c) => c.split(';')[0]).find((c) => c.startsWith('dsmatrix_web='))
+      assert.ok(webCookie, 'expected dsmatrix_web cookie')
+
+      const ws = await app.webWorkspaceStore.getOrCreateWorkspace(user.id, {
+        memoryLimitBytes: 512 * 1024 * 1024,
+        diskQuotaBytes: 1024 * 1024 * 1024,
+      })
+      await app.webWorkspaceStore.updateWorkspace(ws.id, {
+        status: 'running',
+        internalEndpoint: upstreamEndpoint,
+      })
+
+      // 1. Upstream requests must use non-keep-alive Connection: close, and bodyless POST (content-length: 0) must not hang.
+      const postZeroRes = await fetch(`${base}/app/${ws.id}/api/workbench/getAccount`, {
+        method: 'POST',
+        headers: { cookie: webCookie, 'content-length': '0' },
+      })
+      assert.equal(postZeroRes.status, 200)
+      assert.deepEqual(await postZeroRes.json(), { ok: true, method: 'POST', bytes: 0 })
+      const postConn = seenConnections.find((c) => c.url === '/api/workbench/getAccount')
+      assert.equal(postConn?.connection, 'close', 'web-proxy must send Connection: close to avoid stale keep-alive FIN races')
+
+      // 1b. Blind-review 2 P2: GET with a non-zero Content-Length must still forward its body instead of closing early.
+      const httpMod = await import('node:http')
+      const getWithBodyResult = await new Promise((resolveReq, rejectReq) => {
+        const bodyBuf = Buffer.from('{"q":1}', 'utf8')
+        const targetUrl = new URL(`${base}/app/${ws.id}/get-with-body`)
+        const req = httpMod.request({
+          hostname: targetUrl.hostname,
+          port: targetUrl.port,
+          path: targetUrl.pathname,
+          method: 'GET',
+          headers: {
+            cookie: webCookie,
+            'content-type': 'application/json',
+            'content-length': String(bodyBuf.byteLength),
+          },
+        }, (res) => {
+          const parts = []
+          res.on('data', (c) => parts.push(c))
+          res.on('end', () => resolveReq({ status: res.statusCode, body: JSON.parse(Buffer.concat(parts).toString('utf8')) }))
+        })
+        req.on('error', rejectReq)
+        req.end(bodyBuf)
+      })
+      assert.equal(getWithBodyResult.status, 200)
+      assert.deepEqual(getWithBodyResult.body, { ok: true, method: 'GET', bytes: 7 })
+
+      // 2. Transient ECONNRESET on bodyless GET retries once and succeeds.
+      const flakyRes = await fetch(`${base}/app/${ws.id}/flaky-get`, {
+        headers: { cookie: webCookie },
+      })
+      assert.equal(flakyRes.status, 200)
+      assert.deepEqual(await flakyRes.json(), { ok: true, attempt: 2 })
+
+      // 3. Truncated HTML upstream close during shouldRewriteHtml must return 502 promptly rather than hanging.
+      mode = 'truncate-html'
+      const tTrunc = Date.now()
+      const truncRes = await fetch(`${base}/app/${ws.id}/`, {
+        headers: { cookie: webCookie, accept: 'text/html' },
+        signal: AbortSignal.timeout(5_000),
+      })
+      assert.equal(truncRes.status, 502, 'truncated upstream HTML must terminate with 502 instead of hanging')
+      assert.ok(Date.now() - tTrunc < 4_000)
+
+      // 4. enterprise-host-plugin proxy-ticket readiness gate returns 503 while loader.await() is pending,
+      // then accepts requests and mints a session cookie via real HTTP server + ctx.inject(['webServer']).
+      const { attachAuthModule } = await import('../../../packages/enterprise-host-plugin/src/auth.ts')
+      const { signWorkspaceTicket } = await import('../../../apps/server/src/web-proxy/tickets.ts')
+      const ticketSecret = 'test-secret-0123456789abcdef'
+      let resolveLoader
+      const loaderPromise = new Promise((r) => { resolveLoader = r })
+      const reqMiddlewares = []
+      const services = new Map([['loader', { await: () => loaderPromise }]])
+      const pendingInjects = []
+      const hostCtx = {
+        get: (key) => services.get(key),
+        on: (event, fn) => {
+          if (event === 'webserver/request') {
+            reqMiddlewares.push(fn)
+            return () => {
+              const idx = reqMiddlewares.indexOf(fn)
+              if (idx >= 0) reqMiddlewares.splice(idx, 1)
+            }
+          }
+          return () => undefined
+        },
+        inject: (deps, cb) => {
+          let activeDisposer
+          const tryMount = () => {
+            if (activeDisposer !== undefined) return
+            if (deps.every((d) => services.has(d))) {
+              activeDisposer = cb(hostCtx)
+            }
+          }
+          pendingInjects.push(tryMount)
+          tryMount()
+          return () => {
+            const idx = pendingInjects.indexOf(tryMount)
+            if (idx >= 0) pendingInjects.splice(idx, 1)
+            if (typeof activeDisposer === 'function') activeDisposer()
+            activeDisposer = undefined
+          }
+        },
+      }
+
+      let downstreamHits = 0
+      const authHttpServer = createServer((req, res) => {
+        const dispatch = async (index) => {
+          if (index < reqMiddlewares.length) {
+            await reqMiddlewares[index](req, res, () => dispatch(index + 1))
+            return
+          }
+          downstreamHits += 1
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: true, hits: downstreamHits }))
+        }
+        void dispatch(0).catch((err) => {
+          if (!res.headersSent) res.writeHead(500)
+          res.end(String(err))
+        })
+      })
+      await new Promise((ok) => authHttpServer.listen(0, '127.0.0.1', ok))
+      const authBase = `http://127.0.0.1:${String(authHttpServer.address().port)}`
+
+      const authHandle = attachAuthModule(hostCtx, {
+        enabled: true,
+        mode: 'proxy-ticket',
+        ticketSecret,
+      })
+      try {
+        // Mount webServer after attachAuthModule so ctx.inject(['webServer']) path is exercised.
+        services.set('webServer', { protocol: 'http:' })
+        for (const tryMount of [...pendingInjects]) tryMount()
+        assert.equal(reqMiddlewares.length, 1, 'ctx.inject([webServer]) must mount webserver/request hook')
+
+        const beforeRes = await fetch(`${authBase}/`)
+        assert.equal(beforeRes.status, 503, 'proxy-ticket auth must return 503 while Cordis loader.await() is pending')
+        assert.equal(beforeRes.headers.get('retry-after'), '1')
+        assert.equal(beforeRes.headers.get('cache-control'), 'no-store')
+        assert.equal(await beforeRes.text(), 'workspace starting')
+        assert.equal(downstreamHits, 0)
+
+        resolveLoader()
+        const validTicket = signWorkspaceTicket(ticketSecret, {
+          v: 1,
+          tenantId: 't_test',
+          userId: 'u_test',
+          workspaceId: 'ws_test',
+          sessionId: 'sid_test_1',
+          iat: Date.now(),
+          exp: Date.now() + 60_000,
+        })
+        let afterRes
+        const deadline = Date.now() + 2_000
+        while (Date.now() < deadline) {
+          const probe = await fetch(`${authBase}/`, {
+            headers: { 'x-dsmatrix-ticket': validTicket },
+          })
+          if (probe.status !== 503) {
+            afterRes = probe
+            break
+          }
+          await new Promise((r) => setTimeout(r, 10))
+        }
+        assert.ok(afterRes !== undefined, 'proxy-ticket auth did not leave 503 after loader.await() settled')
+        assert.equal(afterRes.status, 200, 'proxy-ticket auth must dispatch normally once Cordis loader.await() settles')
+        assert.ok(
+          (afterRes.headers.getSetCookie?.() ?? []).some((c) => c.startsWith('dsh_enterprise_session=')),
+          'proxy-ticket auth must mint session cookie on first ready response',
+        )
+        assert.deepEqual(await afterRes.json(), { ok: true, hits: 1 })
+      } finally {
+        await authHandle.cleanup()
+        assert.equal(reqMiddlewares.length, 0, 'authHandle.cleanup() must dispose injected webserver/request hook')
+        authHttpServer.closeAllConnections?.()
+        await new Promise((ok) => authHttpServer.close(ok))
+      }
+
+      console.log('✓ M29-05 web-proxy non-keep-alive, GET retry, truncated HTML close, and loader readiness gate verified')
+    } finally {
+      if (app !== undefined) await app.close().catch(() => undefined)
+      else if (db !== undefined) await db.close().catch(() => undefined)
+      upstreamServer?.closeAllConnections?.()
+      if (upstreamServer) await new Promise((ok) => upstreamServer.close(ok))
+      rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  })
+
   registerReviewRc14WebPlatformTests()
   registerNoVncTakeoverE2eTests()
 }

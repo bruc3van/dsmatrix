@@ -540,6 +540,8 @@ export class SessionTransport {
       if (body !== undefined) headers['content-type'] = 'application/json'
       // The proof signs these exact bytes, so they are serialised once.
       const text = body === undefined ? undefined : JSON.stringify(body)
+      // Construct the final URL before signing so device proofs always cover the canonical pathname that the server verifies.
+      const requestUrl = new URL(path + (options.query ?? ''), this.server)
       if (options.proof !== false) {
         let device = this.device()
         if (device.record.deviceId === undefined) {
@@ -551,15 +553,14 @@ export class SessionTransport {
           throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, 'this device is not enrolled'))
         }
         headers[DEVICE_ID_HEADER] = device.record.deviceId
-        headers[DEVICE_PROOF_HEADER] = createDeviceProof(device.privateKey, method, path, Date.now(), text ?? '')
+        headers[DEVICE_PROOF_HEADER] = createDeviceProof(device.privateKey, method, requestUrl.pathname, Date.now(), text ?? '')
       }
       let response: Response
       const externalSignal = options.signal
       const timeoutSignal = AbortSignal.timeout(options.timeoutMs ?? 30_000)
       const requestSignal = externalSignal !== undefined ? AbortSignal.any([timeoutSignal, externalSignal]) : timeoutSignal
       try {
-        // The device proof covers the path; a query only tunes the request.
-        response = await this.fetch(new URL(path + (options.query ?? ''), this.server), {
+        response = await this.fetch(requestUrl, {
           method, headers, signal: requestSignal,
           ...text !== undefined && { body: text },
         })
@@ -675,12 +676,13 @@ export class SessionTransport {
       if (dev.record.deviceId === undefined) {
         throw new SessionError('sign-in-required', signInAgainMessage(this.options.chinese, 'device not enrolled'), { httpStatus: 401, code: 'unauthorized' })
       }
-      const proof = createDeviceProof(dev.privateKey, method, path, Date.now(), rawBody)
+      const requestUrl = new URL(path, this.server)
+      const proof = createDeviceProof(dev.privateKey, method, requestUrl.pathname, Date.now(), rawBody)
       let res: Response
       const timeoutSignal = AbortSignal.timeout(20_000)
       const requestSignal = signal !== undefined ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal
       try {
-        res = await this.fetch(new URL(path, this.server), {
+        res = await this.fetch(requestUrl, {
           method,
           headers: {
             authorization: 'Bearer ' + usedToken,

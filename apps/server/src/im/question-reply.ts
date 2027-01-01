@@ -17,7 +17,7 @@ import {
   type ImProvider,
   type SerializedUserQuestionRecord,
 } from '@dsmatrix/protocol'
-import type { CanonicalInboundEvent, ParsedImCommand } from '@dsmatrix/im-adapters'
+import { truncateMarkdownSafely, type CanonicalInboundEvent, type ParsedImCommand } from '@dsmatrix/im-adapters'
 import type { ApprovalActor, ApprovalStore } from '../approval-store.ts'
 import type { AutomationStore, TaskRunRow } from '../automation-store.ts'
 import type { Db } from '../db.ts'
@@ -74,31 +74,38 @@ function buildQuestionReplyGuidance(
   return '直接回复本消息即可作答（可按行或按「1. 答案」顺序回复，也可一段话回答全部问题；跳过某题可写“跳过”）。'
 }
 
-function truncateImBodyWithGuidance(body: string, guidance: string): string {
-  if (body.length <= MAX_IM_APPROVAL_BODY_CHARS) return body
-  const suffix = `\n\n…（内容较长已节选，完整详情请在企业工作台查看）\n\n${guidance}`
-  const budget = Math.max(200, MAX_IM_APPROVAL_BODY_CHARS - suffix.length)
-  return `${body.slice(0, budget).trimEnd()}${suffix}`
+function truncatePlainApprovalText(raw: string): { readonly body: string; readonly truncated: boolean } {
+  const res = truncateMarkdownSafely(raw, MAX_IM_APPROVAL_BODY_CHARS - 20)
+  if (!res.truncated) return { body: res.text, truncated: false }
+  const sep = res.closedFence ? '\n' : ''
+  return { body: `${res.text}${sep}…（详情见工作台）`, truncated: true }
 }
 
-export function formatApprovalBodyForIm(
+function truncateImBodyWithGuidance(contentBody: string, guidance: string): { readonly body: string; readonly truncated: boolean } {
+  if (contentBody.length + 2 + guidance.length <= MAX_IM_APPROVAL_BODY_CHARS) {
+    const balanced = truncateMarkdownSafely(contentBody, MAX_IM_APPROVAL_BODY_CHARS)
+    return { body: `${balanced.text}\n\n${guidance}`, truncated: false }
+  }
+  const suffix = `\n\n…（内容较长已节选，完整详情请在企业工作台查看）\n\n${guidance}`
+  const budget = Math.max(200, MAX_IM_APPROVAL_BODY_CHARS - suffix.length)
+  const clipped = truncateMarkdownSafely(contentBody, budget)
+  return { body: `${clipped.text}${suffix}`, truncated: true }
+}
+
+export function formatApprovalBodyForImWithMeta(
   created: Pick<ApprovalRequestRecord, 'kind' | 'reason' | 'payload'>,
   opts: { readonly directReplySupported?: boolean } = {},
-): string {
+): { readonly body: string; readonly truncated: boolean } {
   if (created.kind !== 'user_question') {
-    return created.reason.length > MAX_IM_APPROVAL_BODY_CHARS
-      ? `${created.reason.slice(0, MAX_IM_APPROVAL_BODY_CHARS - 20)}…（详情见工作台）`
-      : created.reason
+    return truncatePlainApprovalText(created.reason)
   }
   const questions = parseApprovalPayloadQuestions(created.payload)
-  if (questions.length === 0) return created.reason
+  if (questions.length === 0) return truncatePlainApprovalText(created.reason)
 
   if (isApprovalIntentPayload(created.payload)) {
     const first = questions[0]
     const raw = first?.detail !== undefined ? `${created.reason}\n${first.detail}` : created.reason
-    return raw.length > MAX_IM_APPROVAL_BODY_CHARS
-      ? `${raw.slice(0, MAX_IM_APPROVAL_BODY_CHARS - 20)}…（详情见工作台）`
-      : raw
+    return truncatePlainApprovalText(raw)
   }
 
   const total = questions.length
@@ -126,8 +133,14 @@ export function formatApprovalBodyForIm(
   const firstMulti = total === 1 && questions[0]?.multiSelect === true
   const guidance = buildQuestionReplyGuidance(total, firstMulti, opts.directReplySupported === true)
   const contentBody = blocks.join('\n\n')
-  const full = `${contentBody}\n\n${guidance}`
-  return truncateImBodyWithGuidance(full, guidance)
+  return truncateImBodyWithGuidance(contentBody, guidance)
+}
+
+export function formatApprovalBodyForIm(
+  created: Pick<ApprovalRequestRecord, 'kind' | 'reason' | 'payload'>,
+  opts: { readonly directReplySupported?: boolean } = {},
+): string {
+  return formatApprovalBodyForImWithMeta(created, opts).body
 }
 
 export function parseImTextReplyToQuestionAnswers(
@@ -221,7 +234,26 @@ export function formatApprovalDecisionReplyText(
   }
   if (status === 'denied') return '已拒绝该请求。'
   if (status === 'cancelled') return '已取消该请求。'
-  return `请求状态已更新为：${status}。`
+  if (status === 'expired') return '该请求已过期。'
+  return '请求状态已更新。'
+}
+
+export function formatApprovalErrorForIm(code: string): string {
+  switch (code) {
+    case 'approval_already_decided': return '该请求已处理，无需重复操作。'
+    case 'approval_expired': return '该请求已过期。'
+    case 'approval_not_found': return '未找到对应的待处理请求。'
+    case 'forbidden':
+    case 'approver_unauthorized':
+    case 'auditor_readonly': return '您无权操作该请求。'
+    case 'invalid_decision_action':
+    case 'invalid_action':
+    case 'invalid_approval_action':
+    case 'approval_action_not_allowed': return '该请求不支持此操作。'
+    case 'decision_too_large': return '回复内容过长，请精简后重试。'
+    case 'invalid_answers': return '回复格式未能识别，请重新输入。'
+    default: return '操作未能生效，请稍后重试。'
+  }
 }
 
 export async function resolveAnswerPayloadForDecision(
@@ -271,7 +303,7 @@ export async function tryAnswerPendingP2pQuestion(input: {
       if (err.code === 'approval_expired') return undefined
       const msg = err.code === 'approval_already_decided'
         ? '当前询问已处理或已过期；如仍需继续，请重新发送消息。'
-        : `回复未生效（${err.code}），请重试。`
+        : formatApprovalErrorForIm(err.code)
       await input.replyNotice(input.event, '提问已结束', msg, input.sessionId)
       return { ok: true, dispatched: false, reason: err.code }
     }
@@ -379,7 +411,7 @@ export async function handleImApprovalAction(input: {
     })
   } catch (err) {
     if (event.transportMode === 'gateway' && err instanceof HttpError) {
-      await input.replyNotice(event, '审批操作未生效', `原因：${err.code}`)
+      await input.replyNotice(event, '审批操作未生效', formatApprovalErrorForIm(err.code))
       return { ok: true, dispatched: false, reason: err.code }
     }
     throw err

@@ -109,6 +109,7 @@ export function callLocalControlBridge(
             path: target.pathname + target.search,
             method,
             headers,
+            agent: false,
           }
         })()
       : {
@@ -116,6 +117,7 @@ export function callLocalControlBridge(
           path,
           method,
           headers,
+          agent: false,
         }
     const MAX_BRIDGE_RESPONSE_BYTES = 16 * 1024 * 1024
     const requester = isHttps ? https.request : http.request

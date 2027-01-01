@@ -14,7 +14,7 @@
 
 import { randomBytes } from 'node:crypto'
 import { assertSafeImEndpointUrl, isImEndpointHostAllowlisted } from '../endpoint-guard.ts'
-import { formatApprovalShortCodeHints, formatMarkdownForProvider, renderEnvelopeAsMarkdown } from '../markdown.ts'
+import { formatApprovalShortCodeHints, formatMarkdownForDingTalk, formatMarkdownForProvider, renderEnvelopeAsMarkdown } from '../markdown.ts'
 import { adapterHttpRequest, buildMultipartFormData, connectAdapterWebSocket, type AdapterWebSocket } from '../transport.ts'
 import { downloadDingTalkInboundMedia, extractDingTalkContent, isMediaDownloadAborted } from './inbound-driver-media.ts'
 import {
@@ -89,10 +89,10 @@ function actionLabel(action: ApprovalActionName): string {
 function buildAiCardParamMap(envelope: SemanticOutboundEnvelope): Record<string, string> {
   if (envelope.kind === 'approval' || envelope.kind === 'takeover') {
     return {
-      title: envelope.title,
-      content: envelope.body,
+      title: envelope.hideShortCodeHints === true ? 'DSMatrix' : envelope.title,
+      content: formatMarkdownForDingTalk(envelope.body),
       approvalId: envelope.approvalId,
-      shortCode: envelope.shortCode,
+      shortCode: envelope.hideShortCodeHints === true ? '' : envelope.shortCode,
       actionUrl: envelope.actionUrl,
       actionsJson: JSON.stringify(envelope.allowedActions),
     }
@@ -101,10 +101,10 @@ function buildAiCardParamMap(envelope: SemanticOutboundEnvelope): Record<string,
     return { title: 'DSMatrix', content: envelope.text }
   }
   if (envelope.kind === 'run_result') {
-    return { title: envelope.title, content: renderEnvelopeAsMarkdown(envelope) }
+    return { title: envelope.title, content: formatMarkdownForDingTalk(renderEnvelopeAsMarkdown(envelope)) }
   }
   if (envelope.kind === 'progress') {
-    return { title: envelope.title, content: envelope.body }
+    return { title: envelope.title, content: formatMarkdownForDingTalk(envelope.body) }
   }
   return { title: '', content: '' }
 }
@@ -147,23 +147,35 @@ async function fetchAppToken(
 function buildWebhookPayload(envelope: SemanticOutboundEnvelope): Record<string, unknown> {
   if (envelope.kind === 'approval' || envelope.kind === 'takeover') {
     const lines = [envelope.body]
-    const hints = formatApprovalShortCodeHints(envelope.shortCode, envelope.allowedActions)
-    if (hints !== '') lines.push(`快捷回复：${hints}`)
-    const btns: Array<{ title: string; actionURL: string }> = []
+    const effectiveTitle = envelope.hideShortCodeHints === true ? '' : envelope.title
+    if (envelope.hideShortCodeHints !== true) {
+      const hints = formatApprovalShortCodeHints(envelope.shortCode, envelope.allowedActions)
+      if (hints !== '') lines.push(`快捷回复：${hints}`)
+    }
+    const rawBody = effectiveTitle !== ''
+      ? `### ${effectiveTitle}\n\n${lines.join('\n\n')}`
+      : lines.join('\n\n')
+    const formattedText = formatMarkdownForDingTalk(rawBody)
     if (envelope.actionUrl !== '') {
-      btns.push({ title: envelope.kind === 'takeover' ? '打开远程接管' : '查看详情', actionURL: envelope.actionUrl })
+      return {
+        msgtype: 'actionCard',
+        actionCard: {
+          title: effectiveTitle || 'DSMatrix',
+          text: formattedText,
+          btnOrientation: '1',
+          btns: [{ title: envelope.kind === 'takeover' ? '打开远程接管' : '查看详情', actionURL: envelope.actionUrl }],
+        },
+      }
     }
     return {
-      msgtype: 'actionCard',
-      actionCard: {
-        title: envelope.title,
-        text: `### ${envelope.title}\n\n${lines.join('\n\n')}`,
-        btnOrientation: '1',
-        btns: btns.length > 0 ? btns : [{ title: envelope.title, actionURL: envelope.actionUrl || 'https://dsmatrix.app' }],
+      msgtype: 'markdown',
+      markdown: {
+        title: effectiveTitle || 'DSMatrix',
+        text: formattedText,
       },
     }
   }
-  const text = renderEnvelopeAsMarkdown(envelope)
+  const text = formatMarkdownForDingTalk(renderEnvelopeAsMarkdown(envelope))
   const title = envelope.kind === 'ack' || envelope.kind === 'attachment' ? 'DSMatrix' : (envelope.title || 'DSMatrix')
   return {
     msgtype: 'markdown',
@@ -827,7 +839,10 @@ export const dingtalkStreamDriver: ImChannelDriver = {
         try {
           const markdown = renderEnvelopeAsMarkdown(envelope)
           const chunks = formatMarkdownForProvider('dingtalk', markdown, DINGTALK_CAPABILITIES.maxTextBytes)
-          const title = envelope.kind === 'ack' ? 'DSMatrix' : (envelope.title || 'DSMatrix')
+          const title = envelope.kind === 'ack'
+            || ((envelope.kind === 'approval' || envelope.kind === 'takeover') && envelope.hideShortCodeHints === true)
+            ? 'DSMatrix'
+            : (envelope.title || 'DSMatrix')
           for (let i = 0; i < chunks.length; i += 1) {
             const msgParam = JSON.stringify({ title, text: chunks[i] ?? '' })
             const path = isGroup ? '/v1.0/robot/groupMessages/send' : '/v1.0/robot/oToMessages/batchSend'

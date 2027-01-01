@@ -486,6 +486,63 @@ export async function runDeliveryLimitsAndChunkedUploadsPhase(_ctx) {
     })
     assert.equal(idempotentGoodSha.status, 201)
 
+    // P3 regression: init accepts `sha256` alias (not only `expectedSha256`) and rejects conflicting values.
+    const conflictInit = await adminCall('POST', '/admin/api/kb/uploads', {
+      spaceId: spaceA.id,
+      relPath: 'chunked/conflict-sha.bin',
+      totalBytes: 1024,
+      partSizeBytes: partSize,
+      sha256: 'a'.repeat(64),
+      expectedSha256: 'b'.repeat(64),
+    })
+    assert.equal(conflictInit.status, 400)
+    assert.equal(conflictInit.body.error, 'kb_checksum_mismatch')
+
+    const adminAliasInit = await adminCall('POST', '/admin/api/kb/uploads', {
+      spaceId: spaceA.id,
+      relPath: 'chunked/init-sha-alias.bin',
+      totalBytes: 1024,
+      partSizeBytes: partSize,
+      sha256: '0'.repeat(64),
+    })
+    assert.equal(adminAliasInit.status, 201)
+    await adminCall('PUT', `/admin/api/kb/uploads/${adminAliasInit.body.uploadId}/parts/0`, Buffer.alloc(1024, 0x66))
+    const adminAliasComplete = await adminCall('POST', `/admin/api/kb/uploads/${adminAliasInit.body.uploadId}/complete`, {})
+    assert.equal(adminAliasComplete.status, 400)
+    assert.equal(adminAliasComplete.body.error, 'kb_checksum_mismatch')
+    await adminCall('DELETE', `/admin/api/kb/uploads/${adminAliasInit.body.uploadId}`)
+
+    const clientAliasPayload = Buffer.alloc(1024, 0x68)
+    const clientAliasInitRes = await fetch(base + API.knowledgeUploads, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + aliceKbToken, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        spaceId: spaceA.id,
+        relPath: 'chunked/client-init-sha-alias.bin',
+        totalBytes: clientAliasPayload.length,
+        partSizeBytes: partSize,
+        sha256: '1'.repeat(64),
+      }),
+    })
+    assert.equal(clientAliasInitRes.status, 201)
+    const clientAliasInit = await clientAliasInitRes.json()
+    assert.equal((await fetch(base + `${API.knowledgeUploads}/${encodeURIComponent(clientAliasInit.uploadId)}/parts/0`, {
+      method: 'PUT',
+      headers: { authorization: 'Bearer ' + aliceKbToken, 'content-type': 'application/octet-stream' },
+      body: clientAliasPayload,
+    })).status, 200)
+    const clientAliasCompRes = await fetch(base + `${API.knowledgeUploads}/${encodeURIComponent(clientAliasInit.uploadId)}/complete`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + aliceKbToken, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    assert.equal(clientAliasCompRes.status, 400)
+    assert.equal((await clientAliasCompRes.json()).error, 'kb_checksum_mismatch')
+    await fetch(base + `${API.knowledgeUploads}/${encodeURIComponent(clientAliasInit.uploadId)}`, {
+      method: 'DELETE',
+      headers: { authorization: 'Bearer ' + aliceKbToken },
+    })
+
     // ── Phase 3: Client chunked submission + permission revocation at complete ─
     const subPayload = Buffer.alloc(300 * 1024, 0x62)
     const subInitRes = await fetch(base + API.knowledgeUploads, {

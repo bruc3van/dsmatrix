@@ -1003,7 +1003,7 @@ export async function startUserControlBridge(options: UserControlBridgeOptions):
       }
     })
   })
-
+  server.keepAliveTimeout = 65_000; server.headersTimeout = 70_000
   const socketEndpoint = await new Promise<string>((resolveListen, rejectListen) => {
     server.once('error', rejectListen)
     if (socketPath !== undefined) {

@@ -188,7 +188,7 @@ export function createKnowledgeStore(store: Store, config: ServerConfig, sealer:
     effectiveAccess: perms.effectiveAccess,
     listEffectiveSpacePermissions: perms.listEffectiveSpacePermissions,
     managedSpaceIds: perms.managedSpaceIds,
-    managedActiveProjectSpaceIds: perms.managedActiveProjectSpaceIds,
+    managedActiveSpaceIds: perms.managedActiveSpaceIds,
     countActiveSpacesCreatedBy: core.countActiveSpacesCreatedBy,
     toManagedSpaces: perms.toManagedSpaces,
     requireSpaceAccess: perms.requireSpaceAccess,

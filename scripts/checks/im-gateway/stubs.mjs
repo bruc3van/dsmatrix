@@ -318,6 +318,7 @@ export function createWeComWsStub() {
   let expireRespond = false
   let subscribeCount = 0
   let pingCount = 0
+  const sendMsgErrorQueue = []
 
   const server = createServer((_req, res) => {
     res.writeHead(426)
@@ -364,7 +365,13 @@ export function createWeComWsStub() {
             socket.write(encodeWsTextFrame(JSON.stringify({ headers: { req_id: reqId }, errcode: 0, errmsg: 'ok' })))
           }
         } else if (msg.cmd === 'aibot_send_msg') {
-          socket.write(encodeWsTextFrame(JSON.stringify({ headers: { req_id: reqId }, errcode: 0, errmsg: 'ok' })))
+          const matchIdx = sendMsgErrorQueue.findIndex((rule) => rule.predicate(msg))
+          if (matchIdx >= 0) {
+            const [rule] = sendMsgErrorQueue.splice(matchIdx, 1)
+            socket.write(encodeWsTextFrame(JSON.stringify({ headers: { req_id: reqId }, errcode: rule.errcode, errmsg: 'injected_error' })))
+          } else {
+            socket.write(encodeWsTextFrame(JSON.stringify({ headers: { req_id: reqId }, errcode: 0, errmsg: 'ok' })))
+          }
         }
       }
     })
@@ -388,6 +395,9 @@ export function createWeComWsStub() {
     },
     expireNextRespond() {
       expireRespond = true
+    },
+    injectSendErrorOnce(predicate, errcode = -1) {
+      sendMsgErrorQueue.push({ predicate, errcode })
     },
     frames,
     getSubscribeCount: () => subscribeCount,

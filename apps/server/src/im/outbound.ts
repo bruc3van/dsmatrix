@@ -28,7 +28,7 @@ import type { AutomationStore, TaskRunRow } from '../automation-store.ts'
 import type { ServerConfig } from '../config.ts'
 import type { Role, Store, User } from '../store.ts'
 import { classifyUnrecoverableSessionResumeError } from './dispatch.ts'
-import { formatApprovalBodyForIm } from './question-reply.ts'
+import { buildApprovalOutboundEnvelope, buildRunTerminalEnvelope } from './outbound-format.ts'
 import { parseReplyHandle, type ImOutboundDeliveryRow, type ImStore } from './store.ts'
 import type { WebhookSender } from './webhooks.ts'
 
@@ -37,7 +37,6 @@ const OUTBOX_POLL_MS = 1_000
 const CLAIM_LEASE_DEFAULT_MS = 30_000
 const CLAIM_LEASE_ATTACHMENT_MS = 90_000
 const EPHEMERAL_OUTBOX_TTL_MS = 60_000
-const MAX_REPLY_SUMMARY_CHARS = 3_600
 const MAX_IM_ATTACHMENT_BYTES = 10 * 1024 * 1024
 const MAX_TEXT_DLP_ATTACHMENT_BYTES = 2 * 1024 * 1024
 const MAX_IM_ATTACHMENTS_PER_RUN = 5
@@ -951,53 +950,22 @@ export function createImOutbound(deps: ImOutboundDeps) {
       const recipient = await store.user(target.targetUserId)
       const isAdminTarget = recipient !== undefined && isAdminRole(recipient.role)
       const imPolicy = recipient !== undefined ? await resolveImPolicy(recipient) : { personalDmEnabled: false, personalWeixinEnabled: false, replyBodyMode: 'status_only' as const }
-      const lines: string[] = []
-      const trimmedReply = typeof run.final_reply_text === 'string' ? run.final_reply_text.trim() : ''
-      const canIncludeReply = run.status === 'succeeded'
-        && imPolicy.replyBodyMode === 'summary'
-        && trimmedReply !== ''
-      const isReplyTruncated = canIncludeReply && trimmedReply.length > MAX_REPLY_SUMMARY_CHARS
-      const canDeliverAttachments = canIncludeReply && (target.accountId !== '' || target.provider === 'feishu')
-      const deliveredAttachmentCount = canDeliverAttachments ? eligibleAttachments.length : 0
-      const hasUndeliveredArtifacts = artifacts.length > deliveredAttachmentCount
-      const isDirectConversationalReply = run.status === 'succeeded'
-        && run.job_id === null
-        && canIncludeReply
-      const actionUrl = isAdminTarget
-        ? `${publicBase}/console/#/runs/${encodeURIComponent(run.id)}`
-        : `${publicBase}/app/`
-      let envelopeTitle = title
-      let envelopeActionUrl = actionUrl
-
-      if (isDirectConversationalReply) {
-        lines.push(
-          isReplyTruncated
-            ? `${trimmedReply.slice(0, MAX_REPLY_SUMMARY_CHARS)}…\n（内容已截断，完整结果请点击下方链接查看）`
-            : trimmedReply,
-        )
-        if (hasUndeliveredArtifacts) {
-          lines.push('')
-          lines.push(`输出文件：${String(artifacts.length)} 个`)
-        }
-        envelopeTitle = ''
-        envelopeActionUrl = (isReplyTruncated || hasUndeliveredArtifacts) ? actionUrl : ''
-      } else {
-        if (canIncludeReply) {
-          lines.push(
-            isReplyTruncated
-              ? `${trimmedReply.slice(0, MAX_REPLY_SUMMARY_CHARS)}…\n（内容已截断，完整结果请点击下方链接查看）`
-              : trimmedReply,
-          )
-          lines.push('')
-        }
-        lines.push(`状态：${statusLabel}`)
-        if (durationSec !== undefined) lines.push(`耗时：${String(durationSec)} 秒`)
-        if (isAdminTarget && run.job_id !== null) {
-          lines.push(`Token：输入 ${String(run.input_tokens)} / 输出 ${String(run.output_tokens)}`)
-        }
-        if (artifacts.length > 0) lines.push(`输出文件：${String(artifacts.length)} 个`)
-        if (readableError !== '') lines.push(`说明：${readableError}`)
-      }
+      const envelope = buildRunTerminalEnvelope({
+        run,
+        title,
+        statusLabel,
+        durationSec,
+        isFailure,
+        isAdminTarget,
+        imPolicy,
+        publicBase,
+        readableError,
+        artifactCount: artifacts.length,
+        eligibleAttachmentCount: eligibleAttachments.length,
+        targetAccountId: target.accountId,
+        targetProvider: target.provider,
+        streamKey,
+      })
       const isPinnedTriggerTarget = run.im_provider === target.provider
         && run.im_chat_id === target.externalChatId
         && (run.im_account_id ?? '') === target.accountId
@@ -1011,14 +979,7 @@ export function createImOutbound(deps: ImOutboundDeps) {
         sessionId: target.sessionId,
         dedupKey: `run_result:${run.id}:${targetKey}`,
         ...(isPinnedTriggerTarget && runReplyHandle !== undefined ? { replyHandle: runReplyHandle } : {}),
-        envelope: {
-          kind: 'run_result',
-          title: envelopeTitle,
-          body: lines.join('\n'),
-          actionUrl: envelopeActionUrl,
-          status: run.status,
-          streamKey,
-        },
+        envelope,
       })
       if (
         run.status === 'succeeded'
@@ -1115,12 +1076,7 @@ export function createImOutbound(deps: ImOutboundDeps) {
     const publicBase = config.publicUrl.replace(/\/+$/u, '')
     const targetUser = await store.user(notifyUserId)
     const isAdminTarget = targetUser !== undefined && isAdminRole(targetUser.role)
-    // Always use authenticated noVNC path (no pre-signed launch ticket embedded in chat logs).
-    const actionUrl = created.vncPath !== null
-      ? `${publicBase}${created.vncPath}`
-      : isAdminTarget
-        ? `${publicBase}/console/#/approvals`
-        : `${publicBase}/app/`
+    const isServiceJobRun = linkedRun?.job_id !== null && linkedRun?.job_id !== undefined
     const title = created.kind === 'desktop_takeover'
       ? 'DSMatrix 人工接管请求'
       : created.kind === 'user_question'
@@ -1179,13 +1135,23 @@ export function createImOutbound(deps: ImOutboundDeps) {
         && linkedRun.im_chat_id === target.externalChatId
         && (linkedRun.im_account_id ?? '') === target.accountId
       const targetChatType: 'p2p' | 'group' = target.sessionId !== null ? 'p2p' : 'group'
-      const body = formatApprovalBodyForIm(created, { directReplySupported: target.sessionId !== null && target.accountId !== '' })
+      const envelope = buildApprovalOutboundEnvelope({
+        created,
+        kind,
+        shortCode,
+        defaultTitle: title,
+        allowedActions,
+        publicBase,
+        isAdminTarget,
+        isServiceJobRun,
+        directReplySupported: target.sessionId !== null && target.accountId !== '',
+      })
       void enqueueAndTryDeliver({
         accountId: target.accountId, provider: target.provider, externalChatId: target.externalChatId,
         threadId: target.threadId, chatType: targetChatType, sessionId: target.sessionId,
         dedupKey: `approval:${created.id}:${targetKey}`, ttlMs,
         ...(isPinnedTarget && runReplyHandle !== undefined ? { replyHandle: runReplyHandle } : {}),
-        envelope: { kind, approvalId: created.id, shortCode, title, body, actionUrl, allowedActions },
+        envelope,
       }).catch(() => undefined)
     }
   }

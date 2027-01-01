@@ -153,6 +153,7 @@ export function probeWorkspaceHttpOnce(
       port: target.port,
       path: target.pathname + target.search,
       method: 'GET',
+      agent: false,
       ...(trustedHost !== undefined && trustedHost !== '' ? { headers: { host: trustedHost } } : {}),
     }, (res) => {
       const status = res.statusCode ?? 0

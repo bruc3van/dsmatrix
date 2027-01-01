@@ -378,7 +378,8 @@ async function pluginList(response: Response, chinese?: () => boolean): Promise<
     if (options?.deviceId !== undefined && options.deviceId.trim() !== '') params.set('deviceId', options.deviceId.trim())
     if (typeof options?.limit === 'number' && Number.isFinite(options.limit)) params.set('limit', String(Math.floor(options.limit)))
     const qs = params.toString()
-    const response = await tx.call('GET', qs !== '' ? `${API.sessionsIndex}?${qs}` : API.sessionsIndex)
+    const query = qs !== '' ? `?${qs}` : undefined
+    const response = await tx.call('GET', API.sessionsIndex, undefined, query !== undefined ? { query } : {})
     const body = await readJsonCapped<{ sessions?: unknown }>(response, 1024 * 1024, 'session catalog').catch(() => undefined)
     if (!Array.isArray(body?.sessions)) {
       throw new SessionError('invalid-response', malformedServerMessage(tx.options.chinese, 'the session catalog is malformed'))

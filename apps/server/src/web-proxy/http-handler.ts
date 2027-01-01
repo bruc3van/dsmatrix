@@ -1,4 +1,5 @@
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
+import https from 'node:https'
 import { posix } from 'node:path'
 import { WEB_TICKET_HEADER } from '@dsmatrix/protocol'
 import { cookies, redirect, sendJson } from '../http.ts'
@@ -32,6 +33,18 @@ export function createAppHttpHandler(deps: WebProxyDeps, ops: WebProxyWorkspaceO
     buildTicketFor,
     sendProxyError,
   } = ops
+  // Dedicated non-keep-alive upstream agents prevent stale socket FIN races across
+  // Linux docker-proxy / Docker Desktop host-gateway against dsh web's 5s keepAliveTimeout.
+  const upstreamHttpAgent = new http.Agent({ keepAlive: false, maxSockets: 128 })
+  const upstreamHttpsAgent = new https.Agent({
+    keepAlive: false,
+    maxSockets: 128,
+    ...(config.tlsCaPem !== undefined ? { ca: config.tlsCaPem } : {}),
+  })
+  const closeHttpAgents = (): void => {
+    upstreamHttpAgent.destroy()
+    upstreamHttpsAgent.destroy()
+  }
 
   async function handleAppHttpRequest(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
     const parsed = parseAppRoute(url.pathname)
@@ -285,28 +298,84 @@ export function createAppHttpHandler(deps: WebProxyDeps, ops: WebProxyWorkspaceO
       forwardHeaders['accept-encoding'] = 'identity'
     }
     forwardHeaders['host'] = externalHost
+    forwardHeaders['connection'] = 'close'
     forwardHeaders[WEB_TICKET_HEADER] = buildTicketFor(workspace.id, person, sessionId)
     forwardHeaders['x-forwarded-proto'] = isHttps ? 'https' : 'http'
     forwardHeaders['x-forwarded-prefix'] = `/app/${encodeURIComponent(workspace.id)}`
 
+    if (res.destroyed || res.writableEnded) return true
+
+    const hasNoDeclaredBody = req.headers['transfer-encoding'] === undefined
+      && (req.headers['content-length'] === '0'
+        || ((method === 'GET' || method === 'HEAD') && req.headers['content-length'] === undefined))
+    const isBodylessRequest = req.readableEnded || hasNoDeclaredBody
+    const canRetryTransient = (method === 'GET' || method === 'HEAD') && isBodylessRequest
+    const isUpstreamHttps = upstreamTarget.protocol === 'https:'
+    const sendUnreachable502 = (): void => {
+      sendProxyError(req, res, url, pubUrl, 502, 'workspace_unreachable', {
+        zhTitle: '暂时无法连接云端工作区',
+        enTitle: 'Cloud workspace unreachable',
+        zhMessage: '云端工作区正在重启或暂时不可达，请稍候刷新重试；如持续出现请联系管理员。',
+        enMessage: 'Your cloud workspace is restarting or temporarily unreachable. Refresh shortly or contact your administrator if the issue persists.',
+        actions: [
+          { zhLabel: '重试', enLabel: 'Retry', href: url.pathname + url.search, primary: true },
+          { zhLabel: '前往客户端下载', enLabel: 'Download desktop client', href: '/download' },
+        ],
+      })
+    }
+
     await new Promise<void>((resolveProxy) => {
       let settled = false
-      let handledUpstream401 = false
+      let clientAborted = false
+      let retryTimer: ReturnType<typeof setTimeout> | undefined
+      let activeUpstreamReq: http.ClientRequest | undefined
+      const onClientAborted = (): void => {
+        clientAborted = true
+        activeUpstreamReq?.destroy()
+        done()
+      }
+      const onResClose = (): void => {
+        if (!res.writableEnded) {
+          clientAborted = true
+          activeUpstreamReq?.destroy()
+          done()
+        }
+      }
       const done = (): void => {
         if (!settled) {
           settled = true
+          if (retryTimer !== undefined) {
+            clearTimeout(retryTimer)
+            retryTimer = undefined
+          }
+          req.off('aborted', onClientAborted)
+          res.off('close', onResClose)
           resolveProxy()
         }
       }
-      const upstreamReq = http.request({
-        protocol: upstreamTarget.protocol,
-        hostname: upstreamTarget.hostname,
-        port: upstreamTarget.port,
-        method: req.method,
-        path: upstreamTarget.pathname + upstreamTarget.search,
-        headers: forwardHeaders,
-        timeout: HTTP_UPSTREAM_TIMEOUT_MS,
-      }, (upstreamRes) => {
+      req.once('aborted', onClientAborted)
+      res.once('close', onResClose)
+
+      const startUpstreamAttempt = (attempt: number): void => {
+        if (settled || clientAborted || res.destroyed || res.writableEnded) {
+          done()
+          return
+        }
+        let handledUpstream401 = false
+        let responseReceived = false
+        let htmlResponseEnded = false
+        const requestFn = isUpstreamHttps ? https.request : http.request
+        const upstreamReq = requestFn({
+          protocol: upstreamTarget.protocol,
+          hostname: upstreamTarget.hostname,
+          port: upstreamTarget.port,
+          method: req.method,
+          path: upstreamTarget.pathname + upstreamTarget.search,
+          headers: forwardHeaders,
+          agent: isUpstreamHttps ? upstreamHttpsAgent : upstreamHttpAgent,
+          timeout: HTTP_UPSTREAM_TIMEOUT_MS,
+        }, (upstreamRes) => {
+        responseReceived = true
         const upstreamStatus = upstreamRes.statusCode ?? 502
         if (upstreamStatus === 401 && acceptsHtml(req)) {
           handledUpstream401 = true
@@ -420,10 +489,19 @@ export function createAppHttpHandler(deps: WebProxyDeps, ops: WebProxyWorkspaceO
             done()
             return
           }
+          let streamEnded = false
           res.writeHead(upstreamStatus, outHeaders)
           upstreamRes.pipe(res)
-          upstreamRes.once('end', done)
+          upstreamRes.once('end', () => {
+            streamEnded = true
+            done()
+          })
           upstreamRes.once('error', () => {
+            if (!res.writableEnded && !res.destroyed) res.destroy()
+            done()
+          })
+          upstreamRes.once('close', () => {
+            if (streamEnded) return
             if (!res.writableEnded && !res.destroyed) res.destroy()
             done()
           })
@@ -433,6 +511,7 @@ export function createAppHttpHandler(deps: WebProxyDeps, ops: WebProxyWorkspaceO
         const htmlChunks: Buffer[] = []
         let totalHtmlBytes = 0
         let switchedToPipe = false
+        let htmlEnded = false
 
         const onHtmlData = (chunk: Buffer | string): void => {
           if (res.destroyed || res.writableEnded) {
@@ -454,7 +533,10 @@ export function createAppHttpHandler(deps: WebProxyDeps, ops: WebProxyWorkspaceO
             htmlChunks.length = 0
             res.writeHead(upstreamStatus, outHeaders)
             const ok = res.write(merged)
-            upstreamRes.once('end', done)
+            upstreamRes.once('end', () => {
+              htmlEnded = true
+              done()
+            })
             if (!ok) {
               upstreamRes.pause()
               res.once('drain', () => {
@@ -470,6 +552,9 @@ export function createAppHttpHandler(deps: WebProxyDeps, ops: WebProxyWorkspaceO
 
         const onHtmlEnd = (): void => {
           if (switchedToPipe) return
+          htmlEnded = true
+          htmlResponseEnded = true
+          upstreamReq.setTimeout(0)
           if (res.destroyed || res.writableEnded) {
             htmlChunks.length = 0
             done()
@@ -511,82 +596,80 @@ export function createAppHttpHandler(deps: WebProxyDeps, ops: WebProxyWorkspaceO
           })
         }
 
-        upstreamRes.on('data', onHtmlData)
-        upstreamRes.once('end', onHtmlEnd)
-        upstreamRes.once('error', () => {
+        const onHtmlAbort = (): void => {
+          if (htmlEnded) return
           htmlChunks.length = 0
           if (res.writableEnded || res.destroyed) {
             done()
             return
           }
           if (!res.headersSent) {
-            sendProxyError(req, res, url, pubUrl, 502, 'workspace_unreachable', {
-              zhTitle: '暂时无法连接云端工作区',
-              enTitle: 'Cloud workspace unreachable',
-              zhMessage: '云端工作区正在重启或暂时不可达，请稍候刷新重试；如持续出现请联系管理员。',
-              enMessage: 'Your cloud workspace is restarting or temporarily unreachable. Refresh shortly or contact your administrator if the issue persists.',
-              actions: [
-                { zhLabel: '重试', enLabel: 'Retry', href: url.pathname + url.search, primary: true },
-                { zhLabel: '前往客户端下载', enLabel: 'Download desktop client', href: '/download' },
-              ],
-            })
+            sendUnreachable502()
           } else {
             res.destroy()
           }
           done()
+        }
+
+        upstreamRes.on('data', onHtmlData)
+        upstreamRes.once('end', onHtmlEnd)
+        upstreamRes.once('error', onHtmlAbort)
+        upstreamRes.once('close', onHtmlAbort)
         })
-      })
 
-      upstreamReq.once('timeout', () => {
-        upstreamReq.destroy(new Error('upstream_timeout'))
-      })
+        activeUpstreamReq = upstreamReq
 
-      upstreamReq.on('error', (err: NodeJS.ErrnoException) => {
-        if (handledUpstream401) return
-        if (err.code === 'ECONNREFUSED') {
-          void workspaceStore.updateWorkspace(workspace.id, {
-            status: 'sleeping',
-            internalEndpoint: null,
-            vncInternalEndpoint: null,
-            expectedStatus: 'running',
-            requireNoPendingEscalation: true,
-          }).catch(() => undefined)
-        }
-        if (!res.headersSent && !res.destroyed && !res.writableEnded) {
-          sendProxyError(req, res, url, pubUrl, 502, 'workspace_unreachable', {
-            zhTitle: '暂时无法连接云端工作区',
-            enTitle: 'Cloud workspace unreachable',
-            zhMessage: '云端工作区正在重启或暂时不可达，请稍候刷新重试；如持续出现请联系管理员。',
-            enMessage: 'Your cloud workspace is restarting or temporarily unreachable. Refresh shortly or contact your administrator if the issue persists.',
-            actions: [
-              { zhLabel: '重试', enLabel: 'Retry', href: url.pathname + url.search, primary: true },
-              { zhLabel: '前往客户端下载', enLabel: 'Download desktop client', href: '/download' },
-            ],
+        upstreamReq.once('timeout', () => {
+          upstreamReq.destroy(new Error('upstream_timeout'))
+        })
+
+        upstreamReq.on('error', (err: NodeJS.ErrnoException) => {
+          if (handledUpstream401 || settled || htmlResponseEnded) return
+          const isTransientReset = err.code === 'ECONNRESET' || err.code === 'EPIPE'
+          if (canRetryTransient && attempt === 0 && !responseReceived && isTransientReset && !clientAborted && !res.headersSent && !res.destroyed) {
+            retryTimer = setTimeout(() => {
+              retryTimer = undefined
+              startUpstreamAttempt(1)
+            }, 100)
+            retryTimer.unref()
+            return
+          }
+          console.warn('[web-proxy] upstream request failed', {
+            workspaceId: workspace.id,
+            method,
+            path: parsed.strippedPath,
+            code: err.code ?? 'UNKNOWN',
+            message: err.message,
           })
-        } else if (!res.destroyed) {
-          res.destroy()
-        }
-        done()
-      })
-      req.once('aborted', () => {
-        upstreamReq.destroy()
-        done()
-      })
-      res.once('close', () => {
-        if (!res.writableEnded) {
-          upstreamReq.destroy()
+          if (err.code === 'ECONNREFUSED') {
+            void workspaceStore.updateWorkspace(workspace.id, {
+              status: 'sleeping',
+              internalEndpoint: null,
+              vncInternalEndpoint: null,
+              expectedStatus: 'running',
+              requireNoPendingEscalation: true,
+            }).catch(() => undefined)
+          }
+          if (!res.headersSent && !res.destroyed && !res.writableEnded) {
+            sendUnreachable502()
+          } else if (!res.destroyed) {
+            res.destroy()
+          }
           done()
+        })
+
+        if (isBodylessRequest) {
+          req.resume()
+          upstreamReq.end()
+        } else {
+          req.pipe(upstreamReq)
         }
-      })
-      if ((method === 'GET' || method === 'HEAD') && req.headers['content-length'] === undefined && req.headers['transfer-encoding'] === undefined) {
-        req.resume()
-        upstreamReq.end()
-      } else {
-        req.pipe(upstreamReq)
       }
+
+      startUpstreamAttempt(0)
     })
     return true
   }
 
-  return { handleAppHttpRequest }
+  return { handleAppHttpRequest, closeHttpAgents }
 }

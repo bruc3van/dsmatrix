@@ -276,6 +276,28 @@ export function attachAuthModule(ctx: HostContextLike, config: EnterpriseHostAut
   let disposed = false
   let bridgeReq: http.ClientRequest | undefined
   let bridgeReconnectTimer: ReturnType<typeof setTimeout> | undefined
+  let loaderReadyTimer: ReturnType<typeof setTimeout> | undefined
+  let loaderSettled = true
+
+  // In proxy-ticket mode, hold HTTP readiness at 503 until Cordis finishes booting all
+  // initial services (workspace-controller, session, api-gateway, workbench-plugin) so
+  // orchestrator probes do not route browsers onto a half-initialized workspace host.
+  if (config.mode === 'proxy-ticket') {
+    const loader = safeGet<{ await?: () => Promise<void> }>(ctx, 'loader')
+    if (typeof loader?.await === 'function') {
+      loaderSettled = false
+      const markLoaderSettled = (): void => {
+        loaderSettled = true
+        if (loaderReadyTimer !== undefined) {
+          clearTimeout(loaderReadyTimer)
+          loaderReadyTimer = undefined
+        }
+      }
+      loaderReadyTimer = setTimeout(markLoaderSettled, 15_000)
+      loaderReadyTimer.unref()
+      void Promise.resolve(loader.await()).then(markLoaderSettled, markLoaderSettled)
+    }
+  }
 
   const pruneMaps = (now: number): void => {
     for (const [sid, until] of revokedSessions) {
@@ -476,6 +498,17 @@ export function attachAuthModule(ctx: HostContextLike, config: EnterpriseHostAut
         const hostHeader = readHeader(req.headers, 'host')
         const activeCookieName = cookieNameForHost(hostHeader)
         const url = new URL(req.url ?? '/', 'http://dsh.invalid')
+
+        if (config.mode === 'proxy-ticket' && !loaderSettled) {
+          res.writeHead(503, {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'Retry-After': '1',
+            Connection: 'close',
+          })
+          res.end('workspace starting')
+          return
+        }
 
         if (config.mode === 'proxy-ticket') {
           const ticketRaw = readHeader(req.headers, TICKET_HEADER)
@@ -728,6 +761,10 @@ export function attachAuthModule(ctx: HostContextLike, config: EnterpriseHostAut
     revokeSession,
     async cleanup() {
       disposed = true
+      if (loaderReadyTimer !== undefined) {
+        clearTimeout(loaderReadyTimer)
+        loaderReadyTimer = undefined
+      }
       if (bridgeReconnectTimer !== undefined) {
         clearTimeout(bridgeReconnectTimer)
         bridgeReconnectTimer = undefined
