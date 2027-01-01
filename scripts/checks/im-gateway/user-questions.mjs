@@ -89,6 +89,7 @@ export function registerUserQuestionsTests(sharedServerSecret) {
     const dtState = {
       sockets: new Set(),
       webhookCalls: [],
+      expiredWebhookCalls: [],
       proactiveCalls: [],
     }
 
@@ -262,6 +263,11 @@ export function registerUserQuestionsTests(sharedServerSecret) {
           }
           if (url.pathname === '/session-webhook') {
             dtState.webhookCalls.push(JSON.parse(raw || '{}'))
+            send(200, { errcode: 0, errmsg: 'ok' })
+            return
+          }
+          if (url.pathname === '/session-webhook-expired') {
+            dtState.expiredWebhookCalls.push(JSON.parse(raw || '{}'))
             send(200, { errcode: 0, errmsg: 'ok' })
             return
           }
@@ -946,6 +952,10 @@ export function registerUserQuestionsTests(sharedServerSecret) {
         })))
       }
       await waitFor(async () => (await app.approvalStore.getApproval(dtApr.id))?.status === 'answered', 'DingTalk P2P direct reply answered')
+      await waitFor(
+        () => dtState.webhookCalls.some((c) => JSON.stringify(c).includes('已收到回复')),
+        'DingTalk reply acknowledgement delivered via sessionWebhook',
+      )
       const decidedDt = await app.approvalStore.getApproval(dtApr.id)
       assert.deepEqual(decidedDt?.decision?.['answers'], [
         { id: 'topic', selected: ['节日/问候/个人展示'] },
@@ -962,12 +972,13 @@ export function registerUserQuestionsTests(sharedServerSecret) {
         reason: '海报的主题/用途是什么？',
         payload: { questions: [POSTER_QUESTIONS[0]] },
       })
-      const expiredRun = { ...dtRun, im_reply_handle_json: JSON.stringify({ kind: 'session_webhook', value: `${dtBase}/session-webhook`, expiresAt: Date.now() - 10_000 }) }
-      await app.imStore.updateChatSession(dtSess.id, { replyHandle: { kind: 'session_webhook', value: `${dtBase}/session-webhook`, expiresAt: Date.now() - 10_000 } })
+      const expiredRun = { ...dtRun, im_reply_handle_json: JSON.stringify({ kind: 'session_webhook', value: `${dtBase}/session-webhook-expired`, expiresAt: Date.now() - 10_000 }) }
+      await app.imStore.updateChatSession(dtSess.id, { replyHandle: { kind: 'session_webhook', value: `${dtBase}/session-webhook-expired`, expiresAt: Date.now() - 10_000 } })
       const dtWebhookCountBeforeExpired = dtState.webhookCalls.length
       await app.imOutbound.notifyApprovalCreated(dtAprProactive, expiredRun)
       await waitFor(() => dtState.proactiveCalls.length >= 1, 'DingTalk falls back to proactive sampleMarkdown when webhook expired')
-      assert.equal(dtState.webhookCalls.length, dtWebhookCountBeforeExpired, 'expired sessionWebhook must not be called')
+      assert.equal(dtState.expiredWebhookCalls.length, 0, 'expired sessionWebhook must not be called')
+      assert.equal(dtState.webhookCalls.length, dtWebhookCountBeforeExpired, 'sessionWebhook must not receive expired approval push')
       const proactiveText = JSON.parse(dtState.proactiveCalls[0]?.body?.msgParam || '{}').text ?? ''
       assert.ok(proactiveText.includes('【主题】海报的主题/用途是什么？') && proactiveText.includes('1. 活动宣传'), 'DingTalk proactive fallback must include full question and options')
 
