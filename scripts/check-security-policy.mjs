@@ -3,9 +3,12 @@ import { createHash } from 'node:crypto'
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { runCommandInlineBlindReviewRegressions } from './checks/security-policy/command-inline-regressions.mjs'
 import { describe, test } from 'node:test'
 import {
   BUILTIN_DLP_RULES,
+  DEFAULT_LOCAL_GUARDRAILS,
+  SECURITY_PROFILE_PRESETS,
   buildBuiltinFileRules,
   buildEffectiveDlpRules,
   classifyIpAddress,
@@ -23,13 +26,16 @@ import {
   isPathInsideRoot,
   isTextDataUriMime,
   isToolDeniedByCompiled,
+  localGuardrailsRequirePtcLock,
   looksLikeSecretMcpEntry,
   matchCidr,
   mergeDesiredSecurityPolicies,
+  mergeEnterpriseAndLocalSecurity,
   normalizePathForCompare,
   parseApplyPatchTargets,
   parseBase64DataUri,
   publicToolName,
+  resolveEffectivePtcNodeApiLock,
   resolvePathWithNonExistentTail,
   tokenizeShellSegments,
   validateCustomDlpPattern,
@@ -833,5 +839,111 @@ describe('security-policy engine', () => {
       evaluateNetworkUrl('http://169.254.169.254/latest/meta-data', promptPolicy, { sessionAllowedHosts: new Set(['169.254.169.254']) }).effect,
       'deny',
     )
+  })
+
+  test('Option A enterprise truth, shared PTC lock derivation, .env write/delete, trusted workspaces, and adversarial command/DLP regressions', (t) => {
+    // 1. Enterprise Option A: relaxed enterprise policy must never be overwritten by DEFAULT_LOCAL_GUARDRAILS
+    const relaxedEnt = { ...structuredClone(SECURITY_PROFILE_PRESETS.relaxed), locked: false }
+    const effEnt = mergeEnterpriseAndLocalSecurity(relaxedEnt, DEFAULT_LOCAL_GUARDRAILS)
+    assert.equal(effEnt.files?.protectEnvFiles, false)
+    assert.equal(effEnt.dlp?.action, 'audit')
+    assert.equal(effEnt.network?.egress?.remoteHttpEffect, 'allow')
+    assert.equal(effEnt.disablePtcNodeApi, false)
+    const personalSplit = mergeEnterpriseAndLocalSecurity(undefined, { ...DEFAULT_LOCAL_GUARDRAILS, protectSensitiveRead: true, protectEnvFiles: false })
+    assert.equal(personalSplit.files?.protectSensitiveRead, true)
+    assert.equal(personalSplit.files?.protectEnvFiles, false)
+
+    // 2. Shared PTC lock derivation
+    assert.equal(resolveEffectivePtcNodeApiLock({ security: { disablePtcNodeApi: false, files: { protectSensitiveRead: false, protectEnvFiles: false }, network: { egress: { remoteHttpEffect: 'allow' } } } }).enforced, false)
+    const fileImplied = resolveEffectivePtcNodeApiLock({ security: { disablePtcNodeApi: false, files: { protectSensitiveRead: false, protectEnvFiles: true } } })
+    assert.equal(fileImplied.enforced, true)
+    assert.equal(fileImplied.impliedByOtherPolicies, true)
+    assert.deepEqual(fileImplied.reasons, ['file-guardrails'])
+    assert.equal(resolveEffectivePtcNodeApiLock({ security: { disablePtcNodeApi: true }, deniedTools: ['run_code'] }).enforced, false)
+    assert.equal(localGuardrailsRequirePtcLock({ ...DEFAULT_LOCAL_GUARDRAILS, protectSensitiveRead: false, protectEnvFiles: true, promptRemotePlaintextHttp: false }), true)
+    assert.equal(localGuardrailsRequirePtcLock({ ...DEFAULT_LOCAL_GUARDRAILS, protectSensitiveRead: false, protectEnvFiles: false, promptRemotePlaintextHttp: false }), false)
+
+    // 3. Adversarial P2: xargs / find -exec / find -delete & python -c / node -e inline scripts
+    const root = mkdtempSync(join(tmpdir(), 'dsmatrix-adv-'))
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const ws = join(root, 'ws')
+    const siblingWs = join(root, 'ws-secret')
+    const home = join(root, 'home')
+    const clientHome = join(root, 'client')
+    mkdirSync(ws, { recursive: true })
+    mkdirSync(siblingWs, { recursive: true })
+    mkdirSync(join(home, '.ssh'), { recursive: true })
+    mkdirSync(clientHome, { recursive: true })
+    writeFileSync(join(home, '.ssh', 'id_rsa'), 'PRIVATE')
+    writeFileSync(join(ws, '.env'), 'K=1')
+    writeFileSync(join(siblingWs, '.env'), 'K=2')
+    const rules = buildBuiltinFileRules({ protectSensitiveRead: true, protectEnvFiles: true })
+    const fCtx = { workspaceDir: ws, homeDir: home, clientHome }
+    const strictCmd = SECURITY_PROFILE_PRESETS.strict.commands
+
+    for (const dangerous of [
+      'echo / | xargs rm -rf',
+      'echo / | xargs -I{} rm -rf {}',
+      'cat targets.txt | xargs rm -rf',
+      'find / -exec rm -rf {} +',
+      'find / -delete',
+      'find ~/.ssh -exec cat {} ;',
+      "python3 -c \"import os; os.system('rm -rf /')\"",
+      "python3 -c \"import subprocess; subprocess.run(['rm', '-rf', '/'])\"",
+      "python3 -c \"import shutil; shutil.rmtree('/')\"",
+      "node -e \"require('child_process').execSync('rm -rf /')\"",
+      "node -e \"require('fs').rmSync('/', { recursive: true })\"",
+      "python3 -c \"print(open('~/.ssh/id_rsa').read())\"",
+    ]) {
+      assert.equal(evaluateCommand(dangerous, strictCmd, rules, fCtx).effect, 'deny', `must deny: ${dangerous}`)
+    }
+    for (const benign of [
+      'git ls-files | xargs wc -l',
+      "find ./src -name '*.ts' -exec grep foo {} +",
+      'python3 -c "print(1+1)"',
+      'node -e "console.log(1 + 2)"',
+    ]) {
+      assert.equal(evaluateCommand(benign, strictCmd, rules, fCtx).effect, 'allow', `must allow benign: ${benign}`)
+    }
+
+    // 4. Adversarial P3: .env write/delete prompt & trusted workspace read-only scope + trusted-allowances tamper protection
+    for (const action of ['read', 'write', 'delete']) {
+      const envEval = evaluateFileAccess({ rawPath: '.env', action, toolName: action }, rules, fCtx)
+      assert.equal(envEval.effect, 'prompt', `.env ${action} must prompt`)
+      assert.equal(envEval.allowSessionRemember, action === 'read')
+      assert.equal(evaluateFileAccess({ rawPath: '.env.example', action, toolName: action }, rules, fCtx).effect, 'allow')
+      assert.equal(evaluateFileAccess({ rawPath: join(clientHome, 'security-trusted-allowances.json'), action, toolName: action }, rules, fCtx).effect, 'deny')
+    }
+    const trustedCtx = { ...fCtx, trustedEnvWorkspaces: new Set([ws]) }
+    assert.equal(evaluateFileAccess({ rawPath: '.env', action: 'read', toolName: 'read' }, rules, trustedCtx).effect, 'allow')
+    assert.equal(evaluateFileAccess({ rawPath: '.env', action: 'write', toolName: 'write' }, rules, trustedCtx).effect, 'prompt')
+    assert.equal(evaluateFileAccess({ rawPath: '.env', action: 'delete', toolName: 'apply_patch' }, rules, trustedCtx).effect, 'prompt')
+    assert.equal(evaluateFileAccess({ rawPath: join(siblingWs, '.env'), action: 'read', toolName: 'read' }, rules, trustedCtx).effect, 'prompt')
+    assert.equal(evaluateFileAccess({ rawPath: '~/.ssh/id_rsa', action: 'read', toolName: 'read' }, rules, trustedCtx).effect, 'deny')
+
+    // 5. Adversarial P3: DLP underscore-adjacent prefixes and zero-width character splitting
+    const dlp = compileDlpEngine(buildEffectiveDlpRules({ enabled: true, action: 'redact', excludePublicExamples: true }))
+    const awsKey = 'AKIA7M6N5B4V3C2X1Z9L'
+    const ghKey = 'ghp_WorkbenchLiveSecretToken1234567890ab'
+    const underAws = dlp.scanText(`MY_${awsKey}`, { hmacKey: 'k-adv' })
+    assert.equal(underAws.matches.length, 1)
+    assert.equal(underAws.redactedText.startsWith('MY_[REDACTED:aws-access-key:'), true)
+    const underGh = dlp.scanText(`DEV_${ghKey}`, { hmacKey: 'k-adv' })
+    assert.equal(underGh.matches.length, 1)
+    assert.equal(underGh.redactedText.startsWith('DEV_[REDACTED:github-token:'), true)
+    assert.equal(dlp.scanText(`XYZ${awsKey}`, { hmacKey: 'k-adv' }).matches.length, 0, 'alphanumeric prefix must not false-positive')
+    assert.equal(dlp.scanText('MY_AKIAIOSFODNN7EXAMPLE', { hmacKey: 'k-adv' }).matches.length, 0, 'public example with underscore prefix stays excluded')
+
+    const zwAws = dlp.scanText(`key=AKIA\u200B7M6N5B4V3C2X1Z9L end`, { hmacKey: 'k-adv' })
+    const plainAws = dlp.scanText(`key=${awsKey} end`, { hmacKey: 'k-adv' })
+    assert.equal(zwAws.matches.length, 1)
+    assert.equal(zwAws.matches[0]?.hmacFingerprint, plainAws.matches[0]?.hmacFingerprint, 'zero-width split secret shares normalized HMAC fingerprint')
+    assert.equal(zwAws.redactedText, plainAws.redactedText, 'zero-width split secret redacts cleanly to exact placeholder')
+    const zwGh = dlp.scanText(`ghp_\u200BWorkbenchLiveSecretToken1234567890ab`, { hmacKey: 'k-adv' })
+    assert.equal(zwGh.matches.length, 1)
+    assert.equal(zwGh.redactedText.includes('WorkbenchLive'), false)
+
+    // 6. Blind-review regressions (Issues 1-4, 6, 8)
+    runCommandInlineBlindReviewRegressions({ ws, home, clientHome })
   })
 })

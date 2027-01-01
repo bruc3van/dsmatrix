@@ -13,6 +13,7 @@ import {
   extractLeadingCommand,
   formatBlockNotice,
   formatSessionPathAllowanceKey,
+  isPathInsideRoot,
   isProtectedSearchResultPath,
   isToolDeniedByCompiled,
   tokenizeShellSegments,
@@ -29,6 +30,7 @@ import { createLocalSecurityAuditLogger, type LocalSecurityAuditLogger } from '.
 import { deepRedactStrings, mergeDlpStats, redactContentBlocks, redactMultilineTexts, scanObjectForDlp, type ContentBlock, type DlpScanStats } from './dlp-helpers.ts'
 import { createHostSecurityPolicyStore, type HostSecurityPolicyStore } from './policy-store.ts'
 import { createHostSessionAllowanceTracker, type HostSessionAllowanceTracker } from './session-allowances.ts'
+import { createHostTrustedAllowanceTracker, ENV_RULE_IDS, mergeAllowanceSets, type HostTrustedAllowanceTracker } from './trusted-allowances.ts'
 
 interface ToolExecutionLike {
   readonly name: string
@@ -87,31 +89,14 @@ export interface SecurityGuardContext {
 }
 
 const UNMASKABLE = new Set(['run_code'])
-
-function newSecurityEventId(): string {
-  return `sec_${randomBytes(6).toString('hex')}`
-}
-
-function buildAdditionalContextNotice(summary: string, text: string): Record<string, unknown> {
-  return {
-    id: randomUUID(),
-    role: 'user',
-    content: [{ type: 'text', text }],
-    source: {
-      kind: 'dsmatrix-security',
-      form: 'notice',
-      summary,
-    },
-  }
-}
-
+const newSecurityEventId = (): string => `sec_${randomBytes(6).toString('hex')}`
+const buildAdditionalContextNotice = (summary: string, text: string): Record<string, unknown> => ({
+  id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: 'dsmatrix-security', form: 'notice', summary },
+})
 const REDACTION_GUIDANCE_TEXT =
   'Security guardrail notice: One or more sensitive credentials or protected paths were redacted (`[REDACTED:...]`) or filtered from the tool output by policy. '
   + 'Do NOT retry reading the original secret via other tools or commands, and do NOT write any `[REDACTED:...]` placeholder back into local files.'
-
-function parseStringArray(raw: unknown): string[] {
-  return Array.isArray(raw) ? raw.filter((v): v is string => typeof v === 'string' && v !== '') : []
-}
+const parseStringArray = (raw: unknown): string[] => Array.isArray(raw) ? raw.filter((v): v is string => typeof v === 'string' && v !== '') : []
 
 function parseDenyMcp(raw: unknown): McpToolRef[] {
   if (!Array.isArray(raw)) return []
@@ -125,14 +110,13 @@ function parseDenyMcp(raw: unknown): McpToolRef[] {
   return out
 }
 
-function parseToolPolicy(config: PolicyConfig | undefined): ToolPolicySpec {
-  return {
-    deny: parseStringArray(config?.deny),
-    denyCapabilities: parseStringArray(config?.denyCapabilities) as ToolCapability[],
-    denyMcp: parseDenyMcp(config?.denyMcp),
-    ...(typeof config?.message === 'string' && config.message.trim() !== '' ? { message: config.message.trim() } : {}),
-  }
-}
+const parseToolPolicy = (config: PolicyConfig | undefined): ToolPolicySpec => ({
+  deny: parseStringArray(config?.deny),
+  denyCapabilities: parseStringArray(config?.denyCapabilities) as ToolCapability[],
+  denyMcp: parseDenyMcp(config?.denyMcp),
+  ...(typeof config?.message === 'string' && config.message.trim() !== '' ? { message: config.message.trim() } : {}),
+})
+const hasImageBlocks = (content: readonly ContentBlock[] | undefined): boolean => Array.isArray(content) && content.some(block => block.type === 'image')
 
 function resolveWorkspaceDir(ctx: SecurityGuardContext, exec: ToolExecutionLike): string {
   const session = exec.agent?.session
@@ -149,10 +133,6 @@ function resolveEffectiveApproval(ctx: SecurityGuardContext, session: unknown): 
   const override = session !== undefined ? approval?.overrideOf?.(session) : undefined
   if (override === 'ask' || override === 'never') return override
   return approval?.config?.policy === 'never' ? 'never' : 'ask'
-}
-
-function hasImageBlocks(content: readonly ContentBlock[] | undefined): boolean {
-  return Array.isArray(content) && content.some(block => block.type === 'image')
 }
 
 export interface SecurityGuardRuntime {
@@ -196,10 +176,10 @@ export function applySecurityGuard(
     ...(enterpriseLogPath !== undefined ? { enterpriseLogPath } : {}),
   })
   const sessionTracker: HostSessionAllowanceTracker | undefined = !enterprise
-    ? createHostSessionAllowanceTracker({
-      clientHome,
-      ...(options.pollIntervalMs !== undefined ? { pollIntervalMs: options.pollIntervalMs } : {}),
-    })
+    ? createHostSessionAllowanceTracker({ clientHome, ...(options.pollIntervalMs !== undefined ? { pollIntervalMs: options.pollIntervalMs } : {}) })
+    : undefined
+  const trustedTracker: HostTrustedAllowanceTracker | undefined = !enterprise
+    ? createHostTrustedAllowanceTracker({ clientHome, ...(options.pollIntervalMs !== undefined ? { pollIntervalMs: options.pollIntervalMs } : {}) })
     : undefined
 
   const managedMcps = parseStringArray(config?.managedMcps)
@@ -241,6 +221,7 @@ export function applySecurityGuard(
     unsubPolicy()
     terminalSessions.clear()
     sessionTracker?.dispose()
+    trustedTracker?.dispose()
     policyStore.dispose()
   })
 
@@ -306,7 +287,13 @@ export function applySecurityGuard(
         adviceEn: string
         onNonInteractive: 'deny' | 'allow'
         targetType?: string
-        rememberable?: { readonly kind: 'path' | 'host'; readonly target: string; readonly displayTarget: string }
+        rememberable?: {
+          readonly kind: 'path' | 'host'
+          readonly target: string
+          readonly displayTarget: string
+          readonly workspaceDir?: string
+          readonly isEnvRule?: boolean
+        }
       }): PreToolDecisionLike | undefined => {
         if (decision.effect === 'allow') return undefined
         const eventId = newSecurityEventId()
@@ -388,6 +375,8 @@ export function applySecurityGuard(
             displayTarget: decision.rememberable.displayTarget,
             ruleId: decision.ruleId,
             tool: exec.name,
+            ...(decision.rememberable.workspaceDir !== undefined ? { workspaceDir: decision.rememberable.workspaceDir } : {}),
+            ...(decision.rememberable.isEnvRule === true ? { isEnvRule: true } : {}),
             at: eventAt,
           })
         }
@@ -414,6 +403,8 @@ export function applySecurityGuard(
       }
 
       // 3b. File operations & search boundary check
+      const allowedPaths = mergeAllowanceSets(sessionTracker?.allowedPaths, trustedTracker?.trustedPaths)
+      const trustedEnvWorkspaces = trustedTracker?.trustedEnvWorkspaces
       const fileOps = extractFileOperationsFromToolCall(exec.name, exec.arguments, workspaceDir)
       for (const op of fileOps) {
         const evalRes = evaluateFileAccess(op, activeFileRules, {
@@ -421,8 +412,10 @@ export function applySecurityGuard(
           homeDir,
           clientHome,
           ...(policy.files?.boundary !== undefined ? { boundary: policy.files.boundary } : {}),
-          ...(sessionTracker !== undefined ? { sessionAllowedPaths: sessionTracker.allowedPaths } : {}),
+          ...(allowedPaths !== undefined ? { sessionAllowedPaths: allowedPaths } : {}),
+          ...(trustedEnvWorkspaces !== undefined && trustedEnvWorkspaces.size > 0 ? { trustedEnvWorkspaces } : {}),
         })
+        const isEnvRule = ENV_RULE_IDS.has(evalRes.ruleId) && isPathInsideRoot(workspaceDir, evalRes.resolvedPath)
         const mapped = resolveEffect({
           effect: evalRes.effect,
           ruleId: evalRes.ruleId,
@@ -439,6 +432,7 @@ export function applySecurityGuard(
                   kind: 'path' as const,
                   target: formatSessionPathAllowanceKey(op.action, evalRes.normalizedPath),
                   displayTarget: evalRes.resolvedPath,
+                  ...(isEnvRule ? { workspaceDir, isEnvRule: true } : {}),
                 },
               }
             : {}),
@@ -676,10 +670,11 @@ export function applySecurityGuard(
           : undefined
         const rawUrl = typeof argObj?.['url'] === 'string' ? argObj['url'] : ''
         if (rawUrl.trim() !== '') {
+          const allowedHosts = mergeAllowanceSets(sessionTracker?.allowedHosts, trustedTracker?.trustedHosts)
           const netRes = evaluateNetworkUrl(
             rawUrl,
             policy.network?.egress,
-            sessionTracker !== undefined ? { sessionAllowedHosts: sessionTracker.allowedHosts } : undefined,
+            allowedHosts !== undefined ? { sessionAllowedHosts: allowedHosts } : undefined,
           )
           const mapped = resolveEffect({
             effect: netRes.effect,
@@ -766,11 +761,15 @@ export function applySecurityGuard(
 
       const policy = policyStore.getEffectivePolicy()
       const workspaceDir = resolveWorkspaceDir(scope, exec)
+      const postAllowedPaths = mergeAllowanceSets(sessionTracker?.allowedPaths, trustedTracker?.trustedPaths)
+      const postTrustedWorkspaces = trustedTracker?.trustedEnvWorkspaces
       const fileContext = {
         workspaceDir,
         homeDir,
         clientHome,
         ...(policy.files?.boundary !== undefined ? { boundary: policy.files.boundary } : {}),
+        ...(postAllowedPaths !== undefined ? { sessionAllowedPaths: postAllowedPaths } : {}),
+        ...(postTrustedWorkspaces !== undefined && postTrustedWorkspaces.size > 0 ? { trustedEnvWorkspaces: postTrustedWorkspaces } : {}),
       }
       const excludeExamples = policy.dlp?.excludePublicExamples !== false
       const hmacKey = policyStore.deviceHmacSalt
@@ -1384,13 +1383,7 @@ export function applySecurityGuard(
     getSessionAllowances(): { readonly paths: string[]; readonly hosts: string[] } {
       return sessionTracker !== undefined ? sessionTracker.snapshot() : { paths: [], hosts: [] }
     },
-    reloadSessionAllowances(): void {
-      sessionTracker?.reload()
-    },
-    dispose(): void {
-      unsubPolicy()
-      sessionTracker?.dispose()
-      policyStore.dispose()
-    },
+    reloadSessionAllowances(): void { sessionTracker?.reload(); trustedTracker?.reload() },
+    dispose(): void { unsubPolicy(); sessionTracker?.dispose(); trustedTracker?.dispose(); policyStore.dispose() },
   }
 }

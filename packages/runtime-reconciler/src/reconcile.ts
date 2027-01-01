@@ -3,7 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync,
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
 import { canonicalJson, isScriptPath, MAX_SKILL_BUNDLE_BYTES, MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, validateSkillFiles, type DesiredState, type ManagedSkill, type WebWorkspaceKind } from '@dsmatrix/protocol'
-import { compileDeniedTools } from '@dsmatrix/security-policy/catalog'
+import { compileDeniedTools, resolveEffectivePtcNodeApiLock } from '@dsmatrix/security-policy/catalog'
 import { dump, load } from 'js-yaml'
 import { writeAtomic } from './atomic-file.ts'
 import { parsePatch, PLUGIN_MARKET_BUNDLE } from './patch-yaml.ts'
@@ -664,28 +664,14 @@ export function managedPatchEntries(
       : [])
   const deny = [...new Set([...compiledDeny.exact, 'web_search', ...headlessDefaultDeny, ...webDefaultDeny])]
 
-  const hasNetworkRestrictions = (state.security?.network?.egress?.denyDomains?.length ?? 0) > 0
-    || (state.security?.network?.egress?.allowDomains?.length ?? 0) > 0
-    || (state.security?.network?.egress?.hostnameAllowlist?.length ?? 0) > 0
-    || (state.security?.network?.egress?.allowedCidrs?.length ?? 0) > 0
-    || state.security?.network?.egress?.remoteHttpEffect === 'prompt'
-    || state.security?.network?.egress?.remoteHttpEffect === 'deny'
-  const hasExtraToolDenials = deny.some(item => item !== 'web_search')
-  const hasFileRestrictions = state.security !== undefined && (
-    state.security.files?.protectSensitiveRead !== false
-    || state.security.files?.protectEnvFiles !== false
-    || (state.security.files?.rules?.length ?? 0) > 0
-    || (state.security.files?.boundary !== undefined && state.security.files.boundary.mode !== 'host')
-  )
-  const shouldDisablePtcNodeApi = !deny.includes('run_code') && (
-    isHeadless
-    || options.webManaged === true
-    || state.security?.disablePtcNodeApi === true
-    || hasFileRestrictions
-    || hasNetworkRestrictions
-    || hasExtraToolDenials
-  )
-  if (shouldDisablePtcNodeApi) {
+  const ptcLock = resolveEffectivePtcNodeApiLock({
+    security: state.security,
+    deniedTools: deny,
+    denyAllMcp: compiledDeny.denyAllMcp,
+    targetProfile,
+    webManaged: options.webManaged,
+  })
+  if (ptcLock.enforced) {
     entries.push({ id: 'ptc-runtime', disabled: false, config: { disableNodeApi: true } })
   }
 

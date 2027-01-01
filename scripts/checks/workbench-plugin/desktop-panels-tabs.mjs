@@ -526,6 +526,7 @@ export async function runDesktopPanelsTabsPhase(ctx) {
         locked: false,
         localGuardrails: {
           protectSensitiveRead: true,
+          protectEnvFiles: true,
           blockDangerousCommands: true,
           preventSecretLeakage: true,
           promptRemotePlaintextHttp: false,
@@ -541,7 +542,7 @@ export async function runDesktopPanelsTabsPhase(ctx) {
   }
   const personalSecJson = JSON.stringify(renderDeep(secMod.SecurityGuardrailsSection({ mode: 'personal', chinese: true, t: (k) => k, bridge: secBridgeStub, restartRequired: false })))
   assert.ok(personalSecJson.includes('sec.personalDesc') && !personalSecJson.includes('sec.sourcePersonalSoft'), 'personal mode renders clean heading without redundant source badge')
-  assert.ok(personalSecJson.includes('sec.sw.protectSensitiveRead') && personalSecJson.includes('sec.sw.blockDangerousCommands') && personalSecJson.includes('sec.sw.preventSecretLeakage') && personalSecJson.includes('sec.sw.promptRemotePlaintextHttp'), 'personal mode renders all 4 guardrail switches')
+  assert.ok(personalSecJson.includes('sec.sw.protectSensitiveRead') && personalSecJson.includes('sec.sw.protectEnvFiles') && personalSecJson.includes('sec.sw.blockDangerousCommands') && personalSecJson.includes('sec.sw.preventSecretLeakage') && personalSecJson.includes('sec.sw.promptRemotePlaintextHttp'), 'personal mode renders all 5 guardrail switches')
   assert.equal(personalSecJson.includes('sec.restartRequired'), false, 'personal mode must hide restart banner when restartRequired=false')
   const personalSecRestartJson = JSON.stringify(renderDeep(secMod.SecurityGuardrailsSection({ mode: 'personal', chinese: true, t: (k) => k, bridge: secBridgeStub, restartRequired: true })))
   assert.ok(personalSecRestartJson.includes('sec.restartRequired') && personalSecRestartJson.includes('set.restartNow'), 'personal mode must render restart banner and restart button when restartRequired=true')

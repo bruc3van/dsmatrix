@@ -228,7 +228,7 @@ async function main() {
     const initPolicyRes = await reqAdmin('GET', '/admin/api/security/policy', undefined, adminCookie)
     assert.equal(initPolicyRes.status, 200)
     assert.equal(JSON.stringify(initPolicyRes.body).includes('dlp_hmac_key_sealed'), false)
-    assert.equal(initPolicyRes.body.policy.gatewayDlp.enabled, false)
+    assert.deepEqual({ enabled: initPolicyRes.body.policy.gatewayDlp.enabled, action: initPolicyRes.body.policy.gatewayDlp.action }, { enabled: true, action: 'audit' })
 
     // 3. Audit mode + 60s deduplication
     const setAudit = await reqAdmin('PUT', '/admin/api/security/policy', {

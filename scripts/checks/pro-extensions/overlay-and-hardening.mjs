@@ -402,14 +402,17 @@ export async function runOverlayAndHardeningPhase(ctx) {
       workbenchPluginEntry: '/fake/workbench.mjs',
     }
     const overlayTracker = new overlaysMod.HostOverlayTracker()
-    writeLocalSecurityGuardrails(overlayHome, { protectSensitiveRead: false, promptRemotePlaintextHttp: false })
+    writeLocalSecurityGuardrails(overlayHome, { protectSensitiveRead: false, protectEnvFiles: false, promptRemotePlaintextHttp: false })
     const ov1 = overlaysMod.assembleHostOverlays(overlayBaseInput)
     overlayTracker.recordLaunched(ov1.contentHash)
     assert.equal(overlayTracker.needsRestart(ov1.contentHash), false)
     writeLocalSecurityGuardrails(overlayHome, { protectSensitiveRead: true })
     const ov2 = overlaysMod.assembleHostOverlays(overlayBaseInput)
     assert.equal(overlayTracker.needsRestart(ov2.contentHash), true, 'M2-10: toggling protectSensitiveRead must change overlay hash and require restart')
-    writeLocalSecurityGuardrails(overlayHome, { protectSensitiveRead: false })
+    writeLocalSecurityGuardrails(overlayHome, { protectSensitiveRead: false, protectEnvFiles: true })
+    const ov2Env = overlaysMod.assembleHostOverlays(overlayBaseInput)
+    assert.equal(overlayTracker.needsRestart(ov2Env.contentHash), true, 'toggling protectEnvFiles alone must change overlay hash and require restart')
+    writeLocalSecurityGuardrails(overlayHome, { protectSensitiveRead: false, protectEnvFiles: false })
     const ov3 = overlaysMod.assembleHostOverlays(overlayBaseInput)
     assert.equal(overlayTracker.needsRestart(ov3.contentHash), false, 'M2-10: toggling back restores original overlay hash')
 
@@ -427,7 +430,7 @@ export async function runOverlayAndHardeningPhase(ctx) {
       workbenchPluginEntry: '/fake/workbench.mjs',
     })
     assert.equal(readFileSync(netOverlayPath, 'utf8'), '# user-updated-registry\n- id: plugin-manager\n', 'BUG-3: syncDesktopPluginsOverlay must not overwrite desktop-runtime-network.patch.yml')
-    writeLocalSecurityGuardrails(overlayHome, { protectSensitiveRead: false, promptRemotePlaintextHttp: false })
+    writeLocalSecurityGuardrails(overlayHome, { protectSensitiveRead: false, protectEnvFiles: false, promptRemotePlaintextHttp: false })
     const emptyOverlayPath = overlaysMod.syncDesktopPluginsOverlay({
       clientHome: overlayHome,
       dshHome: overlayDsh,

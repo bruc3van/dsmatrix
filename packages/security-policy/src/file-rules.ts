@@ -24,6 +24,7 @@ export interface FileEvaluationContext {
   platform?: PathPlatform
   boundary?: FilesystemBoundary
   sessionAllowedPaths?: ReadonlySet<string>
+  trustedEnvWorkspaces?: ReadonlySet<string>
 }
 
 export interface FileEvaluationResult {
@@ -79,6 +80,14 @@ export function buildBuiltinFileRules(config: FilePolicyConfig | undefined): Fil
     {
       id: 'builtin.dsmatrix.session-allowances',
       pathPattern: '<clientHome>/.security-session-state.json',
+      actions: ['read', 'write', 'delete'],
+      effect: 'deny',
+      source: 'builtin',
+      onNonInteractive: 'deny',
+    },
+    {
+      id: 'builtin.dsmatrix.trusted-allowances',
+      pathPattern: '<clientHome>/security-trusted-allowances.json',
       actions: ['read', 'write', 'delete'],
       effect: 'deny',
       source: 'builtin',
@@ -328,7 +337,7 @@ export function buildBuiltinFileRules(config: FilePolicyConfig | undefined): Fil
       {
         id: 'builtin.env.file',
         pathPattern: '**/.env',
-        actions: ['read'],
+        actions: ['read', 'write', 'delete'],
         effect: 'prompt',
         source: 'builtin',
         onNonInteractive: 'deny',
@@ -336,7 +345,7 @@ export function buildBuiltinFileRules(config: FilePolicyConfig | undefined): Fil
       {
         id: 'builtin.env.local',
         pathPattern: '**/.env.local',
-        actions: ['read'],
+        actions: ['read', 'write', 'delete'],
         effect: 'prompt',
         source: 'builtin',
         onNonInteractive: 'deny',
@@ -344,7 +353,7 @@ export function buildBuiltinFileRules(config: FilePolicyConfig | undefined): Fil
       {
         id: 'builtin.env.scoped-local',
         pathPattern: '**/.env.*.local',
-        actions: ['read'],
+        actions: ['read', 'write', 'delete'],
         effect: 'prompt',
         source: 'builtin',
         onNonInteractive: 'deny',
@@ -352,7 +361,7 @@ export function buildBuiltinFileRules(config: FilePolicyConfig | undefined): Fil
       {
         id: 'builtin.env.example-allow',
         pathPattern: '**/.env.example',
-        actions: ['read'],
+        actions: ['read', 'write', 'delete'],
         effect: 'allow',
         source: 'builtin',
         onNonInteractive: 'allow',
@@ -360,7 +369,7 @@ export function buildBuiltinFileRules(config: FilePolicyConfig | undefined): Fil
       {
         id: 'builtin.env.sample-allow',
         pathPattern: '**/.env.sample',
-        actions: ['read'],
+        actions: ['read', 'write', 'delete'],
         effect: 'allow',
         source: 'builtin',
         onNonInteractive: 'allow',
@@ -368,7 +377,7 @@ export function buildBuiltinFileRules(config: FilePolicyConfig | undefined): Fil
       {
         id: 'builtin.env.template-allow',
         pathPattern: '**/.env.template',
-        actions: ['read'],
+        actions: ['read', 'write', 'delete'],
         effect: 'allow',
         source: 'builtin',
         onNonInteractive: 'allow',
@@ -376,7 +385,7 @@ export function buildBuiltinFileRules(config: FilePolicyConfig | undefined): Fil
       {
         id: 'builtin.env.schema-allow',
         pathPattern: '**/.env.schema',
-        actions: ['read'],
+        actions: ['read', 'write', 'delete'],
         effect: 'allow',
         source: 'builtin',
         onNonInteractive: 'allow',
@@ -580,6 +589,7 @@ const RULE_LABELS: Record<string, { zh: string; en: string }> = {
   'builtin.dsmatrix.hmac-salt': { zh: 'DSMatrix 安全盐值文件防护', en: 'DSMatrix Security Salt Protection' },
   'builtin.dsmatrix.guardrails-config': { zh: 'DSMatrix 安全配置文件防护', en: 'DSMatrix Guardrails Config Protection' },
   'builtin.dsmatrix.session-allowances': { zh: 'DSMatrix 会话放行状态文件防护', en: 'DSMatrix Session Allowances State Protection' },
+  'builtin.dsmatrix.trusted-allowances': { zh: 'DSMatrix 持久化信任白名单防护', en: 'DSMatrix Trusted Allowances Protection' },
   'builtin.dsmatrix.audit-dir': { zh: 'DSMatrix 安全审计日志防护', en: 'DSMatrix Security Audit Log Protection' },
   'builtin.dsmatrix.enterprise-write': { zh: 'DSMatrix 企业受管目录防篡改', en: 'DSMatrix Managed Directory Protection' },
   'builtin.dsmatrix.enterprise-creds-read': { zh: 'DSMatrix 企业受管凭据防读取', en: 'DSMatrix Managed Credentials Protection' },
@@ -788,21 +798,37 @@ export function evaluateFileAccess(
   const winner = topMatch.rule
   const label = labelForFileRule(winner)
 
-  if (
-    winner.effect === 'prompt'
-    && op.action === 'read'
-    && context.sessionAllowedPaths?.has(formatSessionPathAllowanceKey('read', resolved.normalizedForCompare)) === true
-  ) {
-    return {
-      effect: 'allow',
-      ruleId: `${winner.id}.session-allowed`,
-      ruleNameZh: label.zh,
-      ruleNameEn: label.en,
-      resolvedPath: resolved.resolved,
-      normalizedPath: resolved.normalizedForCompare,
-      action: op.action,
-      onNonInteractive: 'allow',
-      allowSessionRemember: true,
+  if (winner.effect === 'prompt' && op.action === 'read') {
+    if (context.sessionAllowedPaths?.has(formatSessionPathAllowanceKey('read', resolved.normalizedForCompare)) === true) {
+      return {
+        effect: 'allow',
+        ruleId: `${winner.id}.session-allowed`,
+        ruleNameZh: label.zh,
+        ruleNameEn: label.en,
+        resolvedPath: resolved.resolved,
+        normalizedPath: resolved.normalizedForCompare,
+        action: op.action,
+        onNonInteractive: 'allow',
+        allowSessionRemember: true,
+      }
+    }
+    if (
+      (winner.id === 'builtin.env.file' || winner.id === 'builtin.env.local' || winner.id === 'builtin.env.scoped-local')
+      && context.trustedEnvWorkspaces !== undefined
+      && context.trustedEnvWorkspaces.size > 0
+      && [...context.trustedEnvWorkspaces].some(root => isPathInsideRoot(root, resolved.resolved, platform))
+    ) {
+      return {
+        effect: 'allow',
+        ruleId: `${winner.id}.trusted-allowed`,
+        ruleNameZh: label.zh,
+        ruleNameEn: label.en,
+        resolvedPath: resolved.resolved,
+        normalizedPath: resolved.normalizedForCompare,
+        action: op.action,
+        onNonInteractive: 'allow',
+        allowSessionRemember: true,
+      }
     }
   }
 

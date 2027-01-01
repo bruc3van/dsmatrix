@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, watc
 import { dirname, join } from 'node:path'
 import {
   DEFAULT_LOCAL_GUARDRAILS,
-  mergeEnterpriseAndLocalSecurity,
+  localGuardrailsToPolicy,
   type DesiredSecurityPolicy,
   type LocalSecurityGuardrails,
 } from '@dsmatrix/security-policy'
@@ -32,8 +32,15 @@ export function normalizeLocalGuardrails(raw: unknown): LocalSecurityGuardrails 
     return { ...DEFAULT_LOCAL_GUARDRAILS }
   }
   const rec = raw as Record<string, unknown>
+  const protectSensitiveRead = typeof rec['protectSensitiveRead'] === 'boolean'
+    ? rec['protectSensitiveRead']
+    : DEFAULT_LOCAL_GUARDRAILS.protectSensitiveRead
+  const protectEnvFiles = typeof rec['protectEnvFiles'] === 'boolean'
+    ? rec['protectEnvFiles']
+    : protectSensitiveRead
   return {
-    protectSensitiveRead: typeof rec['protectSensitiveRead'] === 'boolean' ? rec['protectSensitiveRead'] : DEFAULT_LOCAL_GUARDRAILS.protectSensitiveRead,
+    protectSensitiveRead,
+    protectEnvFiles,
     blockDangerousCommands: typeof rec['blockDangerousCommands'] === 'boolean' ? rec['blockDangerousCommands'] : DEFAULT_LOCAL_GUARDRAILS.blockDangerousCommands,
     preventSecretLeakage: typeof rec['preventSecretLeakage'] === 'boolean' ? rec['preventSecretLeakage'] : DEFAULT_LOCAL_GUARDRAILS.preventSecretLeakage,
     promptRemotePlaintextHttp: typeof rec['promptRemotePlaintextHttp'] === 'boolean' ? rec['promptRemotePlaintextHttp'] : DEFAULT_LOCAL_GUARDRAILS.promptRemotePlaintextHttp,
@@ -124,12 +131,19 @@ export function createHostSecurityPolicyStore(options: {
   let enterprisePolicy: DesiredSecurityPolicy | undefined = options.enterprisePolicy !== undefined
     ? structuredClone(options.enterprisePolicy)
     : undefined
-  let localGuardrails: LocalSecurityGuardrails = readLocalSecurityGuardrails(clientHome).guardrails
-  let effectivePolicy: DesiredSecurityPolicy = enterprise
-    ? mergeEnterpriseAndLocalSecurity(enterprisePolicy, localGuardrails)
-    : mergeEnterpriseAndLocalSecurity(undefined, localGuardrails)
+  let localGuardrails: LocalSecurityGuardrails = enterprise
+    ? { ...DEFAULT_LOCAL_GUARDRAILS }
+    : readLocalSecurityGuardrails(clientHome).guardrails
+  const computeEffective = (): DesiredSecurityPolicy => (
+    enterprise
+      ? (enterprisePolicy !== undefined ? structuredClone(enterprisePolicy) : localGuardrailsToPolicy(DEFAULT_LOCAL_GUARDRAILS))
+      : localGuardrailsToPolicy(localGuardrails)
+  )
+  let effectivePolicy: DesiredSecurityPolicy = computeEffective()
   let lastMtimeMs = 0
-  try { lastMtimeMs = statSync(guardrailsPath).mtimeMs } catch { lastMtimeMs = 0 }
+  if (!enterprise) {
+    try { lastMtimeMs = statSync(guardrailsPath).mtimeMs } catch { lastMtimeMs = 0 }
+  }
 
   const listeners = new Set<() => void>()
   let watcher: FSWatcher | undefined
@@ -148,13 +162,11 @@ export function createHostSecurityPolicyStore(options: {
   }
 
   const recompute = (): void => {
-    effectivePolicy = enterprise
-      ? mergeEnterpriseAndLocalSecurity(enterprisePolicy, localGuardrails)
-      : mergeEnterpriseAndLocalSecurity(undefined, localGuardrails)
+    effectivePolicy = computeEffective()
   }
 
   const reload = (): void => {
-    if (disposed) return
+    if (disposed || enterprise) return
     const prevSerialized = JSON.stringify(localGuardrails)
     const { guardrails, corrupt } = readLocalSecurityGuardrails(clientHome)
     if (corrupt) {
@@ -169,36 +181,38 @@ export function createHostSecurityPolicyStore(options: {
   }
 
   // Watch the parent directory (not the file directly) so atomic rename replacements always fire events.
-  try {
-    mkdirSync(clientHome, { recursive: true })
-    watcher = watch(clientHome, (_eventType, filename) => {
-      if (disposed) return
-      if (filename === null || filename === undefined || String(filename) === LOCAL_GUARDRAILS_FILENAME) {
+  if (!enterprise) {
+    try {
+      mkdirSync(clientHome, { recursive: true })
+      watcher = watch(clientHome, (_eventType, filename) => {
+        if (disposed) return
+        if (filename === null || filename === undefined || String(filename) === LOCAL_GUARDRAILS_FILENAME) {
+          reload()
+        }
+      })
+      watcher.on('error', () => {
+        try {
+          watcher?.close()
+        } catch (_watcherErr) {
+          // Fall back to periodic polling when fs.watch fails.
+        }
+        watcher = undefined
+      })
+      watcher.unref?.()
+    } catch {
+      watcher = undefined
+    }
+
+    const pollMs = options.pollIntervalMs ?? 5_000
+    pollTimer = setInterval(() => {
+      let nextMtime = 0
+      try { nextMtime = statSync(guardrailsPath).mtimeMs } catch { nextMtime = 0 }
+      if (nextMtime !== lastMtimeMs) {
         reload()
       }
-    })
-    watcher.on('error', () => {
-      try {
-        watcher?.close()
-      } catch (_watcherErr) {
-        // Fall back to periodic polling when fs.watch fails.
-      }
-      watcher = undefined
-    })
-    watcher.unref?.()
-  } catch {
-    watcher = undefined
+    }, pollMs)
+    pollTimer.unref()
   }
-
-  const pollMs = options.pollIntervalMs ?? 5_000
-  pollTimer = setInterval(() => {
-    let nextMtime = 0
-    try { nextMtime = statSync(guardrailsPath).mtimeMs } catch { nextMtime = 0 }
-    if (nextMtime !== lastMtimeMs) {
-      reload()
-    }
-  }, pollMs)
-  pollTimer.unref()
 
   return {
     clientHome,
@@ -206,7 +220,7 @@ export function createHostSecurityPolicyStore(options: {
     getLocalGuardrails: () => ({ ...localGuardrails }),
     getEffectivePolicy: () => effectivePolicy,
     isEnterprise: () => enterprise,
-    isLocked: () => enterprise && enterprisePolicy?.locked === true,
+    isLocked: () => enterprise,
     updateEnterprisePolicy(policy: DesiredSecurityPolicy | undefined): void {
       if (disposed) return
       enterprisePolicy = policy !== undefined ? structuredClone(policy) : undefined

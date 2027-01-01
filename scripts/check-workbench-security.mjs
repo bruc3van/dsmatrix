@@ -13,6 +13,7 @@ import { applySecurityGuard } from '../src/workbench-plugin/host/security/guard-
 import { applyPersonalSessionAction, readPersonalSessionState } from '../src/workbench-plugin/host/security/session-allowances.ts'
 import { loadOrCreateDeviceHmacSalt, writeLocalSecurityGuardrails } from '../src/workbench-plugin/host/security/policy-store.ts'
 import { createCompanySkillToolDefinition } from '../src/workbench-plugin/host/skill-assistant.ts'
+import { runSecurityPolicyRegressions } from './checks/workbench-plugin/security-regression.mjs'
 import { Context as CordisContext } from '../upstream/deepseek-harness/vendor/cordis/lib/index.js'
 import PersistedSessionDataService from '../upstream/deepseek-harness/packages/session/session-data-persisted/lib/index.js'
 import SessionProjectionRegistry from '../upstream/deepseek-harness/packages/session/session-projection/lib/index.js'
@@ -1180,6 +1181,7 @@ async function main() {
 
     guardRuntime?.dispose()
     await rootCtx.fiber.dispose()
+    await runSecurityPolicyRegressions(mountToolsContext)
     console.log('✓ real upstream ToolsService + ToolRuntime security guardrails, hot-reload, session allowances, and queue overflow verified')
   } finally {
     rmSync(tempRoot, { recursive: true, force: true })

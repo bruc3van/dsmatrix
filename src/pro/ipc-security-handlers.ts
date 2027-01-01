@@ -3,7 +3,14 @@
  */
 
 import { ipcMain, type IpcMainInvokeEvent } from 'electron'
-import { mergeEnterpriseAndLocalSecurity, type LocalSecurityGuardrails } from '@dsmatrix/security-policy/catalog'
+import {
+  compileDeniedTools,
+  DEFAULT_LOCAL_GUARDRAILS,
+  localGuardrailsRequirePtcLock,
+  localGuardrailsToPolicy,
+  resolveEffectivePtcNodeApiLock,
+  type LocalSecurityGuardrails,
+} from '@dsmatrix/security-policy/catalog'
 import { clearLocalSecurityAuditLogs, readRecentLocalSecurityEvents } from '../workbench-plugin/host/security/audit-log.ts'
 import { readLocalSecurityGuardrails, writeLocalSecurityGuardrails } from '../workbench-plugin/host/security/policy-store.ts'
 import {
@@ -12,6 +19,10 @@ import {
   readPersonalSessionState,
   toPersonalSessionAllowancesView,
 } from '../workbench-plugin/host/security/session-allowances.ts'
+import {
+  readPersonalTrustedState,
+  toPersonalTrustedAllowancesView,
+} from '../workbench-plugin/host/security/trusted-allowances.ts'
 import type { EnterpriseController } from './enterprise/controller.ts'
 import { PRO_IPC } from './ipc-channels.ts'
 
@@ -36,19 +47,42 @@ export function registerSecurityIpcHandlers(deps: SecurityIpcHandlerDeps): void 
     const isEnterprise = deps.enterprise.active()
     const desired = isEnterprise ? deps.enterprise.currentDesiredState() : undefined
     const enterpriseSecurity = desired?.security
-    const { guardrails: localGuardrails } = readLocalSecurityGuardrails(deps.clientHome)
-    const effectivePolicy = mergeEnterpriseAndLocalSecurity(enterpriseSecurity, localGuardrails)
+    const localGuardrails = isEnterprise
+      ? { ...DEFAULT_LOCAL_GUARDRAILS }
+      : readLocalSecurityGuardrails(deps.clientHome).guardrails
+    const effectivePolicy = isEnterprise
+      ? (enterpriseSecurity !== undefined ? structuredClone(enterpriseSecurity) : localGuardrailsToPolicy(DEFAULT_LOCAL_GUARDRAILS))
+      : localGuardrailsToPolicy(localGuardrails)
+    const compiledTools = isEnterprise && desired !== undefined
+      ? compileDeniedTools(desired.tools, (desired.mcp ?? []).map(s => s.name))
+      : undefined
+    const scheduleDeny = isEnterprise && desired?.schedule?.personalEnabled === false
+      ? ['schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit']
+      : []
+    const deniedTools = compiledTools !== undefined
+      ? [...compiledTools.exact, ...scheduleDeny, 'web_search']
+      : undefined
+    const ptcNodeApiLock = resolveEffectivePtcNodeApiLock({
+      security: effectivePolicy,
+      ...(deniedTools !== undefined ? { deniedTools } : {}),
+      ...(compiledTools !== undefined ? { denyAllMcp: compiledTools.denyAllMcp } : {}),
+    })
     const sessionAllowances = !isEnterprise
       ? toPersonalSessionAllowancesView(readPersonalSessionState(deps.clientHome, readSessionOptions(deps)))
       : undefined
+    const trustedAllowances = !isEnterprise
+      ? toPersonalTrustedAllowancesView(readPersonalTrustedState(deps.clientHome))
+      : undefined
     return {
       enterprise: isEnterprise,
-      locked: isEnterprise && enterpriseSecurity?.locked === true,
+      locked: isEnterprise,
       localGuardrails,
       effectivePolicy,
+      ptcNodeApiLock,
       gatewayDlpSummary: enterpriseSecurity?.gatewayDlpSummary ?? null,
       recentEvents: readRecentLocalSecurityEvents(deps.clientHome, 30),
       ...(sessionAllowances !== undefined ? { sessionAllowances } : {}),
+      ...(trustedAllowances !== undefined ? { trustedAllowances } : {}),
       restartRequired: !isEnterprise && (deps.isLocalSecurityOverlayRestartRequired?.() ?? false),
     }
   })
@@ -56,8 +90,7 @@ export function registerSecurityIpcHandlers(deps: SecurityIpcHandlerDeps): void 
   ipcMain.handle(PRO_IPC.securityUpdateLocal, (event, rawPatch?: unknown) => {
     deps.assertProductSender(event)
     const isEnterprise = deps.enterprise.active()
-    const desired = isEnterprise ? deps.enterprise.currentDesiredState() : undefined
-    if (isEnterprise && desired?.security?.locked === true) {
+    if (isEnterprise) {
       return { ok: false, error: 'locked_by_enterprise' }
     }
     const patchRecord = rawPatch !== null && typeof rawPatch === 'object' && !Array.isArray(rawPatch)
@@ -65,7 +98,6 @@ export function registerSecurityIpcHandlers(deps: SecurityIpcHandlerDeps): void 
       : {}
     const rawSessionAction = patchRecord['sessionAction']
     if (rawSessionAction !== undefined) {
-      if (isEnterprise) return { ok: false, error: 'locked_by_enterprise' }
       const parsedAction = parsePersonalSessionAction(rawSessionAction)
       if (parsedAction === undefined) return { ok: false, error: 'invalid_session_action' }
       let actionRes
@@ -80,6 +112,7 @@ export function registerSecurityIpcHandlers(deps: SecurityIpcHandlerDeps): void 
     const { guardrails: previousGuardrails } = readLocalSecurityGuardrails(deps.clientHome)
     const hasGuardrailFields =
       typeof patchRecord['protectSensitiveRead'] === 'boolean'
+      || typeof patchRecord['protectEnvFiles'] === 'boolean'
       || typeof patchRecord['blockDangerousCommands'] === 'boolean'
       || typeof patchRecord['preventSecretLeakage'] === 'boolean'
       || typeof patchRecord['promptRemotePlaintextHttp'] === 'boolean'
@@ -93,30 +126,29 @@ export function registerSecurityIpcHandlers(deps: SecurityIpcHandlerDeps): void 
         return { ok: false, error: 'guardrails_write_failed' }
       }
     }
-    const prevDisableNodeApi = previousGuardrails.protectSensitiveRead || previousGuardrails.promptRemotePlaintextHttp
-    const nextDisableNodeApi = localGuardrails.protectSensitiveRead || localGuardrails.promptRemotePlaintextHttp
-    let restartRequired = false
-    if (!isEnterprise) {
-      restartRequired = prevDisableNodeApi !== nextDisableNodeApi
-        ? (deps.syncLocalSecurityOverlay?.() ?? false)
-        : (deps.isLocalSecurityOverlayRestartRequired?.() ?? false)
-      if (prevDisableNodeApi !== nextDisableNodeApi) {
-        deps.broadcastStatus()
-      }
+    const prevDisableNodeApi = localGuardrailsRequirePtcLock(previousGuardrails)
+    const nextDisableNodeApi = localGuardrailsRequirePtcLock(localGuardrails)
+    const restartRequired = prevDisableNodeApi !== nextDisableNodeApi
+      ? (deps.syncLocalSecurityOverlay?.() ?? false)
+      : (deps.isLocalSecurityOverlayRestartRequired?.() ?? false)
+    if (prevDisableNodeApi !== nextDisableNodeApi) {
+      deps.broadcastStatus()
     }
-    const effectivePolicy = mergeEnterpriseAndLocalSecurity(desired?.security, localGuardrails)
-    const sessionAllowances = !isEnterprise
-      ? toPersonalSessionAllowancesView(readPersonalSessionState(deps.clientHome, readSessionOptions(deps)))
-      : undefined
+    const effectivePolicy = localGuardrailsToPolicy(localGuardrails)
+    const ptcNodeApiLock = resolveEffectivePtcNodeApiLock({ security: effectivePolicy })
+    const sessionAllowances = toPersonalSessionAllowancesView(readPersonalSessionState(deps.clientHome, readSessionOptions(deps)))
+    const trustedAllowances = toPersonalTrustedAllowancesView(readPersonalTrustedState(deps.clientHome))
     return {
       ok: true,
-      enterprise: isEnterprise,
+      enterprise: false,
       locked: false,
       localGuardrails,
       effectivePolicy,
-      gatewayDlpSummary: desired?.security?.gatewayDlpSummary ?? null,
+      ptcNodeApiLock,
+      gatewayDlpSummary: null,
       recentEvents: readRecentLocalSecurityEvents(deps.clientHome, 30),
-      ...(sessionAllowances !== undefined ? { sessionAllowances } : {}),
+      sessionAllowances,
+      trustedAllowances,
       restartRequired,
     }
   })

@@ -91,6 +91,7 @@ export async function runWebManagedModePhase(ctx) {
           locked: true,
           localGuardrails: {
             protectSensitiveRead: true,
+            protectEnvFiles: true,
             blockDangerousCommands: true,
             preventSecretLeakage: true,
             promptRemotePlaintextHttp: true,

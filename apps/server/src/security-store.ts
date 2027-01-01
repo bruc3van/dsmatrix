@@ -723,6 +723,7 @@ export function createSecurityStore(store: Store, sealer: Sealer): SecurityStore
   }
 
   let cached: CachedTenantPolicy | undefined
+  let hmacKeyInFlight: Promise<string> | undefined
   const observeDedup = new Map<string, number>()
 
   async function loadRow(db: Db = store.db): Promise<SecurityPolicyRow | undefined> {
@@ -755,42 +756,38 @@ export function createSecurityStore(store: Store, sealer: Sealer): SecurityStore
   async function ensureHmacKey(): Promise<string> {
     const snap = await loadSnapshot()
     if (snap.hmacKey !== undefined && snap.hmacKey !== '') return snap.hmacKey
-    const generated = randomBytes(32).toString('hex')
-    const sealed = sealer.seal(generated)
-    const now = Date.now()
-    const existing = await loadRow()
-    if (existing === undefined) {
-      const def = DEFAULT_TENANT_SECURITY_POLICY
-      await store.db.run(
-        `INSERT INTO tenant_security_policies (
-          tenant_id, gateway_dlp_enabled, gateway_dlp_action, gateway_dlp_config_json,
-          client_guardrails_json, overrides_json, dlp_hmac_key_sealed, updated_at, updated_by
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        ON CONFLICT (tenant_id) DO UPDATE SET
-          dlp_hmac_key_sealed = COALESCE(tenant_security_policies.dlp_hmac_key_sealed, EXCLUDED.dlp_hmac_key_sealed)`,
-        [
-          store.tenantId,
-          def.gatewayDlp.enabled ? 1 : 0,
-          def.gatewayDlp.action,
-          JSON.stringify(def.gatewayDlp),
-          JSON.stringify(def.clientGuardrails),
-          JSON.stringify({ overrides: def.overrides, mcpAllowUserDefined: def.mcpAllowUserDefined, hmacKeyRotatedAt: now }),
-          sealed,
-          now,
-          'system',
-        ],
-      )
-    } else if (existing.dlp_hmac_key_sealed === null) {
-      await store.db.run(
-        'UPDATE tenant_security_policies SET dlp_hmac_key_sealed = $1 WHERE tenant_id = $2 AND dlp_hmac_key_sealed IS NULL',
-        [sealed, store.tenantId],
-      )
+    if (hmacKeyInFlight !== undefined) return hmacKeyInFlight
+    const task = (async (): Promise<string> => {
+      const generated = randomBytes(32).toString('hex')
+      const sealed = sealer.seal(generated)
+      const now = Date.now()
+      await retryTransaction(store.db, async (tx) => {
+        const existing = await loadRow(tx)
+        if (existing === undefined) {
+          const def = DEFAULT_TENANT_SECURITY_POLICY
+          const ovBlob = JSON.stringify({ overrides: def.overrides, mcpAllowUserDefined: def.mcpAllowUserDefined, hmacKeyRotatedAt: now })
+          await tx.run(
+            `INSERT INTO tenant_security_policies (tenant_id, gateway_dlp_enabled, gateway_dlp_action, gateway_dlp_config_json, client_guardrails_json, overrides_json, dlp_hmac_key_sealed, updated_at, updated_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             ON CONFLICT (tenant_id) DO UPDATE SET dlp_hmac_key_sealed = COALESCE(tenant_security_policies.dlp_hmac_key_sealed, EXCLUDED.dlp_hmac_key_sealed)`,
+            [store.tenantId, def.gatewayDlp.enabled ? 1 : 0, def.gatewayDlp.action, JSON.stringify(def.gatewayDlp), JSON.stringify(def.clientGuardrails), ovBlob, sealed, now, 'system'],
+          )
+        } else if (existing.dlp_hmac_key_sealed === null) {
+          await tx.run('UPDATE tenant_security_policies SET dlp_hmac_key_sealed = $1 WHERE tenant_id = $2 AND dlp_hmac_key_sealed IS NULL', [sealed, store.tenantId])
+        }
+      })
+      cached = undefined
+      const reloaded = await loadRow()
+      return reloaded?.dlp_hmac_key_sealed !== null && reloaded?.dlp_hmac_key_sealed !== undefined
+        ? sealer.open(reloaded.dlp_hmac_key_sealed)
+        : generated
+    })()
+    hmacKeyInFlight = task
+    try {
+      return await task
+    } finally {
+      if (hmacKeyInFlight === task) hmacKeyInFlight = undefined
     }
-    cached = undefined
-    const reloaded = await loadRow()
-    return reloaded?.dlp_hmac_key_sealed !== null && reloaded?.dlp_hmac_key_sealed !== undefined
-      ? sealer.open(reloaded.dlp_hmac_key_sealed)
-      : generated
   }
 
   async function peekHmacKey(): Promise<string | undefined> {
@@ -1084,6 +1081,8 @@ export function createSecurityStore(store: Store, sealer: Sealer): SecurityStore
       value: gwEnabled ? gwAction : 'disabled',
     })
 
+    // Enforce enterprise single-source-of-truth for legacy clients (<= v2.3.0) as well as new clients.
+    merged.locked = true
     const bounded = boundDesiredSecurityPolicy(merged)
     return {
       security: bounded,

@@ -5,7 +5,7 @@ import { isEmergencyDlpBypassEnabled } from '../gateway-dlp.ts'
 import { HttpError, readJsonObject, type Router, sendJson } from '../http.ts'
 import { validateSecurityPolicyUpdate } from '../security-store.ts'
 import { mergeProfiles, PROTOCOL_VERSION } from '@dsmatrix/protocol'
-import { buildEffectiveDlpRules, BUILTIN_DLP_RULES, compileDlpEngine, type DlpPolicyConfig, SECURITY_PROFILE_PRESETS, type TenantSecurityPolicyDoc, TOOL_CAPABILITY_CATALOG, TOOL_QUICK_TEMPLATES } from '@dsmatrix/security-policy'
+import { buildEffectiveDlpRules, BUILTIN_DLP_RULES, compileDeniedTools, compileDlpEngine, type DlpPolicyConfig, resolveEffectivePtcNodeApiLock, SECURITY_PROFILE_PRESETS, type TenantSecurityPolicyDoc, TOOL_CAPABILITY_CATALOG, TOOL_QUICK_TEMPLATES } from '@dsmatrix/security-policy'
 import { randomBytes } from 'node:crypto'
 
 export function registerSecurityRoutes(router: Router, app: AppContext): void {
@@ -103,13 +103,25 @@ export function registerSecurityRoutes(router: Router, app: AppContext): void {
     const effective = await securityStore.effectiveClientSecurity(person, merged.securityProfile)
     const gatewayDlp = await securityStore.effectiveGatewayDlp(person)
     const composed = await composer.compose(person, undefined, resolveComposeCapabilities(PROTOCOL_VERSION))
+    const resolvedSecurity = composed.security ?? effective.security
+    const managedMcps = (composed.mcp ?? []).map(server => server.name)
+    const compiledTools = compileDeniedTools(composed.tools, managedMcps)
+    const scheduleDeny = composed.schedule?.personalEnabled === false
+      ? ['schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit']
+      : []
+    const ptcNodeApiLock = resolveEffectivePtcNodeApiLock({
+      security: resolvedSecurity,
+      deniedTools: [...compiledTools.exact, ...scheduleDeny],
+      denyAllMcp: compiledTools.denyAllMcp,
+    })
     sendJson(ctx.res, 200, {
       user: { id: person.id, name: person.name, email: person.email, departmentId: person.department_id },
       profiles: layers.map(l => ({ id: l.id, name: profileNames.get(l.id) ?? l.id, version: l.version, securityProfile: l.spec.securityProfile ?? null })),
-      security: composed.security ?? effective.security,
+      security: resolvedSecurity,
       tools: composed.tools ?? {},
       mcpPolicy: composed.mcpPolicy ?? { allowUserDefined: effective.mcpAllowUserDefined },
       gatewayDlp: { enabled: gatewayDlp.enabled, action: gatewayDlp.action },
+      ptcNodeApiLock,
       sources: effective.sources,
     })
   })

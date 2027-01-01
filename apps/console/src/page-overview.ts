@@ -811,7 +811,7 @@ export async function render(ctx: OverviewPageContext): Promise<void> {
       kpi(
         t('客户端安全基线'),
         profileTierLabel(secPolicy?.policy?.clientGuardrails?.profile ?? 'standard'),
-        secPolicy?.policy?.clientGuardrails?.locked ? t('已锁定桌面端安全设置') : t('允许员工自行加严'),
+        t('由公司统一管控，桌面端只读'),
         '#/security/client',
       ),
       kpi(

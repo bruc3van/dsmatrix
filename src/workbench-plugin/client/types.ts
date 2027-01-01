@@ -717,62 +717,18 @@ export interface DiagnosticsRequestOptionsView {
   includeProbes?: boolean
 }
 
-export interface LocalSecurityGuardrailsView {
-  protectSensitiveRead: boolean
-  blockDangerousCommands: boolean
-  preventSecretLeakage: boolean
-  promptRemotePlaintextHttp: boolean
-}
-
-export interface SecurityGuardEventView {
-  eventId: string
-  at: string
-  action: 'security.blocked' | 'security.redacted' | 'security.detected' | 'security.prompted' | 'security.queue_dropped'
-  ruleId: string
-  category: 'file' | 'command' | 'dlp' | 'network' | 'tool' | 'mcp' | 'system'
-  source: 'gateway-hard' | 'enterprise-soft' | 'personal-soft' | 'enterprise' | 'personal'
-  tool?: string
-  targetType?: string
-  matchCount?: number
-  hmacFingerprint?: string
-}
-
-export interface SecurityGuardPolicyView {
-  locked?: boolean
-  profile?: 'relaxed' | 'standard' | 'strict'
-  disallowDangerFullAccess?: boolean
-  disablePtcNodeApi?: boolean
-  files?: {
-    protectSensitiveRead?: boolean
-    protectEnvFiles?: boolean
-    boundary?: { mode: 'workspace' | 'allowlisted-roots' | 'host'; roots?: string[] }
-    rules?: unknown[]
-  }
-  commands?: {
-    enabled?: boolean
-    categories?: Record<string, { effect: 'allow' | 'prompt' | 'deny' }>
-    optionalHardening?: { wsl?: boolean; osascript?: boolean }
-  }
-  network?: {
-    egress?: {
-      allowDomains?: string[]
-      denyDomains?: string[]
-      allowIntranetHttp?: boolean
-      remoteHttpEffect?: 'allow' | 'prompt' | 'deny'
-    }
-  }
-  dlp?: {
-    enabled?: boolean
-    action?: 'audit' | 'redact' | 'block'
-  }
-  gatewayDlpSummary?: {
-    enabled: boolean
-    action: 'audit' | 'redact' | 'block'
-  }
-}
-
-import type { SecurityGuardStateView, SecuritySessionActionInput } from './security-types.ts'
-export type { SecurityGuardStateView, SecuritySessionActionInput, SecuritySessionAllowanceEntryView, SecuritySessionAllowancesView } from './security-types.ts'
+import type { LocalSecurityGuardrailsView, SecurityGuardStateView, SecuritySessionActionInput } from './security-types.ts'
+export type {
+  LocalSecurityGuardrailsView,
+  SecurityGuardEventView,
+  SecurityGuardPolicyView,
+  SecurityGuardStateView,
+  SecurityPtcLockView,
+  SecuritySessionActionInput,
+  SecuritySessionAllowanceEntryView,
+  SecuritySessionAllowancesView,
+  SecurityTrustedAllowancesView,
+} from './security-types.ts'
 
 export interface DesktopBridge {
   platform: string

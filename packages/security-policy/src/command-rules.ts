@@ -6,6 +6,14 @@ import type {
   FileAction,
   RuleEffect,
 } from './catalog.ts'
+import {
+  extractEmbeddedScripts,
+  extractFindPlans,
+  extractPipeTargetCandidates,
+  extractXargsPlan,
+  inspectInlineScript,
+  isPassthroughPipeFilter,
+} from './command-inline.ts'
 import { validateSafeRegexPattern } from './dlp.ts'
 import { buildBuiltinFileRules, evaluateFileAccess, type FileEvaluationContext } from './file-rules.ts'
 import { isPathInsideRoot, normalizePathForCompare, resolvePathWithNonExistentTail } from './path-fence.ts'
@@ -726,121 +734,6 @@ export function extractLeadingCommand(tokens: readonly ShellToken[]): LeadingCom
   return { cmd: lastWrapper, cmdIndex: Math.max(0, idx - 1), args: [], wrappers, embeddedCommands }
 }
 
-function isShortFlagContaining(token: string, flagChar: string): boolean {
-  return token.startsWith('-') && !token.startsWith('--') && /^-[a-zA-Z]+$/u.test(token) && token.includes(flagChar)
-}
-
-function extractEmbeddedScripts(cmd: string, args: readonly ShellToken[]): string[] {
-  const scripts: string[] = []
-  if (cmd === 'sh' || cmd === 'bash' || cmd === 'zsh' || cmd === 'dash') {
-    let sawCFlag = false
-    for (let i = 0; i < args.length; i += 1) {
-      const v = args[i]?.value
-      if (v === undefined) break
-      if (v === '--') {
-        const nextScript = args[i + 1]?.value
-        if (sawCFlag && nextScript !== undefined) scripts.push(nextScript)
-        break
-      }
-      if (v === '-o' || v === '+o') {
-        i += 1
-        continue
-      }
-      if (!sawCFlag && isShortFlagContaining(v, 'c')) {
-        sawCFlag = true
-        continue
-      }
-      if (sawCFlag && !v.startsWith('-') && !v.startsWith('+')) {
-        scripts.push(v)
-        break
-      }
-    }
-  } else if (cmd === 'su') {
-    for (let i = 0; i < args.length; i += 1) {
-      const v = args[i]?.value
-      if (v === undefined) break
-      if (v === '--') break
-      if ((v === '--command' || isShortFlagContaining(v, 'c')) && args[i + 1] !== undefined) {
-        const scriptArg = args[i + 1]
-        if (scriptArg !== undefined) scripts.push(scriptArg.value)
-        break
-      }
-      if (v.startsWith('--command=')) {
-        scripts.push(v.slice('--command='.length))
-        break
-      }
-    }
-  } else if (cmd === 'pwsh' || cmd === 'powershell') {
-    for (let i = 0; i < args.length; i += 1) {
-      const lower = (args[i]?.value ?? '').toLowerCase()
-      if ((lower === '-c' || lower === '-command') && args[i + 1] !== undefined) {
-        scripts.push(args.slice(i + 1).map(t => t.value).join(' '))
-        break
-      }
-    }
-  } else if (cmd === 'cmd') {
-    for (let i = 0; i < args.length; i += 1) {
-      const lower = (args[i]?.value ?? '').toLowerCase()
-      if ((lower === '/c' || lower === '/k') && args[i + 1] !== undefined) {
-        scripts.push(args.slice(i + 1).map(t => t.value).join(' '))
-        break
-      }
-    }
-  } else if (cmd === 'eval') {
-    if (args.length > 0) scripts.push(args.map(t => t.value).join(' '))
-  } else if (cmd === 'xargs') {
-    let i = 0
-    while (i < args.length) {
-      const flag = args[i]?.value
-      if (flag === undefined || !flag.startsWith('-')) break
-      i += (flag === '-I' || flag === '-n' || flag === '-L' || flag === '-P' || flag === '-d') ? 2 : 1
-    }
-    if (i < args.length) {
-      scripts.push(args.slice(i).map(t => t.value).join(' '))
-    }
-  } else if (cmd === 'python' || cmd === 'python3') {
-    for (let i = 0; i < args.length; i += 1) {
-      const v = args[i]?.value
-      if (v === undefined || v === '--') break
-      if (v === '-X' || v === '-W') {
-        i += 1
-        continue
-      }
-      if (v === '-c' || (isShortFlagContaining(v, 'c') && v.endsWith('c'))) {
-        const script = args[i + 1]?.value
-        if (script !== undefined) scripts.push(script)
-        break
-      }
-      if (v.startsWith('-c') && v.length > 2) {
-        scripts.push(v.slice(2))
-        break
-      }
-      if (!v.startsWith('-')) break
-    }
-  } else if (cmd === 'node') {
-    const nodeValueFlags = new Set(['-r', '--require', '--import', '--loader', '--conditions', '-C', '--env-file'])
-    for (let i = 0; i < args.length; i += 1) {
-      const v = args[i]?.value
-      if (v === undefined || v === '--') break
-      if (nodeValueFlags.has(v)) {
-        i += 1
-        continue
-      }
-      if (v === '-e' || v === '--eval' || v === '-p' || v === '--print') {
-        const script = args[i + 1]?.value
-        if (script !== undefined) scripts.push(script)
-        break
-      }
-      if (v.startsWith('--eval=') || v.startsWith('--print=')) {
-        scripts.push(v.slice(v.indexOf('=') + 1))
-        break
-      }
-      if (!v.startsWith('-')) break
-    }
-  }
-  return scripts
-}
-
 function isNonExecutingLiteralSlot(cmd: string, args: readonly ShellToken[], argIndex: number): boolean {
   const token = args[argIndex]
   if (token === undefined || token.hasSubstitution) return false
@@ -983,6 +876,7 @@ const WRITE_FILE_COMMANDS = new Set(['tee', 'touch', 'truncate', 'chmod', 'chown
 function actionsForCommandArg(cmd: string, args: readonly ShellToken[], argIndex: number, rawToken: string): FileAction[] {
   if (DELETE_FILE_COMMANDS.has(cmd)) return ['delete']
   if (WRITE_FILE_COMMANDS.has(cmd)) return ['write']
+  if (cmd === 'find' && args.some(a => a.value === '-delete')) return ['read', 'delete']
   if (cmd === 'dd') {
     if (/^of=/iu.test(rawToken)) return ['write']
     return ['read']
@@ -1089,6 +983,7 @@ function evaluateSingleLevel(
   let pipeHasRemoteFetcher = false
   let pipeHasBase64Decode = false
   let pipeOriginRaw = ''
+  let pipeInputTargets: string[] = []
 
   for (let sIdx = 0; sIdx < segments.length; sIdx += 1) {
     const seg = segments[sIdx]
@@ -1153,10 +1048,12 @@ function evaluateSingleLevel(
         pipeHasRemoteFetcher = false
         pipeHasBase64Decode = false
         pipeOriginRaw = ''
+        pipeInputTargets = []
       }
       continue
     }
 
+    const incomingPipeTargets = pipeInputTargets
     // 3. Multi-stage pipe-to-interpreter detection: `curl ... | cat | sh/bash/iex/...` and `base64 -d | ... | sh`
     if (pipeHasRemoteFetcher && SHELL_INTERPRETERS.has(cmd)) {
       worst = stricterResult(worst, pickCategoryDecision('remote-pipe-exec', config, `${pipeOriginRaw} | ${seg.raw}`))
@@ -1173,16 +1070,69 @@ function evaluateSingleLevel(
         pipeHasBase64Decode = true
         pipeOriginRaw = seg.raw
       }
+      const nextPipeTargets = extractPipeTargetCandidates(cmd, args)
+      pipeInputTargets = nextPipeTargets.length > 0
+        ? nextPipeTargets
+        : (isPassthroughPipeFilter(cmd, args) ? incomingPipeTargets : [])
     } else {
       pipeHasRemoteFetcher = false
       pipeHasBase64Decode = false
       pipeOriginRaw = ''
+      pipeInputTargets = []
     }
 
-    // 4. Unwrap embedded scripts (`bash -c`, `pwsh -Command`, `eval`, `xargs`, `python -c`, `node -e`)
+    // 4. Unwrap embedded scripts (`bash -c`, `pwsh -Command`, `eval`, `xargs`, `find -exec`, `python -c`, `node -e`)
+    if (cmd === 'xargs') {
+      const xargsPlan = extractXargsPlan(args, incomingPipeTargets)
+      if (xargsPlan !== undefined) {
+        if (xargsPlan.hasImplicitDynamicDestructive) {
+          worst = stricterResult(worst, pickCategoryDecision('destructive-fs', config, seg.raw))
+        }
+        for (const subCmd of xargsPlan.commands) {
+          const nested = evaluateSingleLevel(subCmd, config, fileRules, fileContext, depth + 1, currentCwd)
+          if (nested !== undefined) worst = stricterResult(worst, nested)
+        }
+      }
+    } else if (cmd === 'find') {
+      const findPlan = extractFindPlans(args)
+      if (findPlan.hasDelete) {
+        if (findPlan.searchRoots.some(r => isDangerousRmTarget(r, currentCwd, fileContext))) {
+          worst = stricterResult(worst, pickCategoryDecision('destructive-fs', config, seg.raw))
+        }
+        for (const root of findPlan.searchRoots) {
+          const delRes = evaluateCommandCredentialPath(root, 'delete', config, fileRules, fileContext, currentCwd, seg.raw)
+          if (delRes !== undefined) worst = stricterResult(worst, delRes)
+        }
+      }
+      for (const execCmd of findPlan.execCommands) {
+        const nested = evaluateSingleLevel(execCmd, config, fileRules, fileContext, depth + 1, currentCwd)
+        if (nested !== undefined) worst = stricterResult(worst, nested)
+      }
+    }
+    const inlineLang = cmd === 'python' || cmd === 'python3' ? 'python' : cmd === 'node' ? 'node' : undefined
     for (const script of extractEmbeddedScripts(cmd, args)) {
       const nested = evaluateSingleLevel(script, config, fileRules, fileContext, depth + 1, currentCwd)
       if (nested !== undefined) worst = stricterResult(worst, nested)
+      if (inlineLang !== undefined) {
+        const inspected = inspectInlineScript(inlineLang, script)
+        for (const subShell of inspected.embeddedShellCommands) {
+          const subRes = evaluateSingleLevel(subShell, config, fileRules, fileContext, depth + 1, currentCwd)
+          if (subRes !== undefined) worst = stricterResult(worst, subRes)
+        }
+        for (const target of inspected.destructiveFsTargets) {
+          if (isDangerousRmTarget(target, currentCwd, fileContext)) {
+            worst = stricterResult(worst, pickCategoryDecision('destructive-fs', config, seg.raw))
+          }
+          const delRes = evaluateCommandCredentialPath(target, 'delete', config, fileRules, fileContext, currentCwd, seg.raw)
+          if (delRes !== undefined) worst = stricterResult(worst, delRes)
+        }
+        for (const fileTarget of inspected.fileTargets) {
+          for (const action of fileTarget.actions) {
+            const credRes = evaluateCommandCredentialPath(fileTarget.path, action, config, fileRules, fileContext, currentCwd, seg.raw)
+            if (credRes !== undefined) worst = stricterResult(worst, credRes)
+          }
+        }
+      }
     }
 
     // 5. Destructive filesystem checks

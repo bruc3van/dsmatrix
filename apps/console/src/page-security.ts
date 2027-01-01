@@ -1,14 +1,24 @@
-import type {
-  CommandRiskCategory,
-  DesiredSecurityPolicy,
-  DlpAction,
-  DlpConfidence,
-  DlpRule,
-  FileAction,
-  RuleEffect,
-  SecurityProfileTier,
-  TenantSecurityPolicyDoc,
+import {
+  resolveEffectivePtcNodeApiLock,
+  type CommandRiskCategory,
+  type DesiredSecurityPolicy,
+  type DlpAction,
+  type DlpConfidence,
+  type DlpRule,
+  type EffectivePtcNodeApiLock,
+  type FileAction,
+  type RuleEffect,
+  type SecurityProfileTier,
+  type TenantSecurityPolicyDoc,
 } from '@dsmatrix/security-policy/catalog'
+import {
+  buildGatewayDlpGuidanceCallout,
+  effectiveFieldLabel,
+  effectiveLayerLabel,
+  formatPtcLockDescription,
+  splitCsvLines,
+  validateDomainRuleList,
+} from './page-security-helpers.ts'
 import { t, tf } from './i18n.ts'
 import { api, errorMessage } from './api.ts'
 import { sameDirtyScope } from './hash-scope.ts'
@@ -48,12 +58,11 @@ export interface EffectiveSecurityResponse {
     enabled?: boolean
     action?: DlpAction
   } | null
-  security?: {
-    profile?: SecurityProfileTier
-  } | null
+  security?: DesiredSecurityPolicy | null
   mcpPolicy?: {
     allowUserDefined?: boolean
   } | null
+  ptcNodeApiLock?: EffectivePtcNodeApiLock | null
   sources?: EffectiveSecuritySource[]
 }
 
@@ -221,51 +230,7 @@ function segmentedGroup<T extends string>(
   )
 }
 
-function splitCsvLines(raw: string | null | undefined): string[] {
-  return String(raw ?? '')
-    .split(/[\r\n,]+/)
-    .map(item => item.trim())
-    .filter(Boolean)
-}
-
 const FILE_RULE_PREFIX_RE = /^(?:~(?:$|[/\\])|<workspace>\/|<clientHome>\/|\*\*\/|\/|[A-Za-z]:[/\\])/
-const HOSTNAME_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i
-
-function validateDomainRuleList(domains: readonly string[] | undefined): string {
-  for (const raw of domains ?? []) {
-    const trimmed = raw.trim()
-    if (trimmed === '') continue
-    if (trimmed.length > 255) {
-      return tf('域名规则「{domain}」长度超过 255 字符', { domain: trimmed })
-    }
-    if (/\s/.test(trimmed) || trimmed.includes('://') || trimmed.includes('/') || trimmed.includes('?') || trimmed.includes('#') || trimmed.includes(':')) {
-      return tf('域名「{domain}」仅填写主机名或 *.domain.com，请勿包含协议头、端口或路径', { domain: trimmed })
-    }
-    const normalized = trimmed.toLowerCase().replace(/\.+$/, '')
-    const body = normalized.startsWith('*.') ? normalized.slice(2) : normalized
-    const labels = body.split('.')
-    if (body.includes('*') || (normalized.startsWith('*.') && labels.length < 2) || !labels.every(label => HOSTNAME_LABEL_RE.test(label))) {
-      return tf('域名「{domain}」格式无效，仅支持精确域名或 *.domain.com 通配', { domain: trimmed })
-    }
-  }
-  return ''
-}
-
-function effectiveFieldLabel(fieldName: string): string {
-  if (fieldName === 'clientGuardrails') return t('客户端安全规则')
-  if (fieldName === 'securityProfile') return t('安全防护级别')
-  if (fieldName === 'gatewayDlp') return t('云端防泄漏')
-  if (fieldName === 'mcpPolicy') return t('自定义 MCP 策略')
-  return fieldName
-}
-
-function effectiveLayerLabel(layer: string): string {
-  if (layer === 'tenant') return t('组织默认')
-  if (layer === 'department') return t('部门覆盖')
-  if (layer === 'user') return t('成员覆盖')
-  if (layer === 'profile') return t('场景包')
-  return layer
-}
 
 function effectiveValueLabel(value: string): string {
   if (value === 'disabled') return t('已关闭')
@@ -280,11 +245,13 @@ function effectiveValueLabel(value: string): string {
 export function renderEffectiveSecuritySummary(inspectData: EffectiveSecurityResponse | null | undefined): HTMLDivElement | null {
   if (!inspectData) return null
   if (inspectData.error) return callout('bad', inspectData.error)
+  const ptcLock = inspectData.ptcNodeApiLock ?? resolveEffectivePtcNodeApiLock({ security: inspectData.security ?? undefined })
   return h('div', { class: 'effective-security-view' },
     h('div', { class: 'title-line effective-security-badges' },
       badge(tf('云端防泄漏：{v}', { v: inspectData.gatewayDlp?.enabled ? dlpActionLabel(inspectData.gatewayDlp.action) : t('关闭') }), inspectData.gatewayDlp?.enabled ? 'accent plain' : 'plain'),
       badge(tf('防护级别：{v}', { v: profileTierLabel(inspectData.security?.profile ?? 'standard') }), 'plain'),
       badge(tf('自定义 MCP：{v}', { v: inspectData.mcpPolicy?.allowUserDefined === false ? t('禁止') : t('允许') }), 'plain'),
+      badge(tf('脚本沙箱隔离：{v}', { v: ptcLock.enforced ? t('已启用') : t('未启用') }), 'plain'),
     ),
     table([
       { label: t('策略项'), cell: s => h('div', {}, h('div', { class: 'cell-title' }, effectiveFieldLabel(s.field)), h('div', { class: 'cell-sub mono' }, s.field)) },
@@ -449,6 +416,7 @@ export async function render(ctx: SecurityContext, rawTab = 'overview'): Promise
       toast(domainErr, 'bad')
       return
     }
+    policy.clientGuardrails.locked = true
     const saved = await api<{ policy: TenantSecurityPolicyDoc }>('PUT', '/admin/api/security/policy', policy)
     savedPolicy = normalizePolicyDoc(saved.policy)
     savedPolicyJson = JSON.stringify(savedPolicy)
@@ -837,7 +805,7 @@ export async function render(ctx: SecurityContext, rawTab = 'overview'): Promise
       kpi(
         t('客户端防护基线'),
         profileTierLabel(cg.profile ?? 'standard'),
-        cg.locked ? t('已锁定客户端设置') : t('允许员工在公司基线上加严'),
+        t('由公司统一管控，桌面端只读'),
         'client',
       ),
       kpi(
@@ -909,7 +877,17 @@ export async function render(ctx: SecurityContext, rawTab = 'overview'): Promise
         )
       : null
 
-    return [autoAlert, summaryCards, statsPanel].filter((node): node is HTMLElement => node !== null)
+    const dlpGuidance = buildGatewayDlpGuidanceCallout({
+      gatewayKind,
+      gw,
+      canEdit,
+      onUpgradeToRedact: () => {
+        gw.action = 'redact'
+        markDirty()
+        switchTab('dlp')
+      },
+    })
+    return [autoAlert, dlpGuidance, summaryCards, statsPanel].filter((node): node is HTMLElement => node !== null)
   }
 
   const buildDlpTab = (): HTMLElement[] => {
@@ -950,6 +928,12 @@ export async function render(ctx: SecurityContext, rawTab = 'overview'): Promise
       body: [
         gatewayKind !== 'direct' ? callout('warn', t('当前服务端未运行在 DSMATRIX_GATEWAY=direct 内置直连网关模式，云端防泄漏仅在直连网关转发路径生效。')) : null,
         emergencyBypass ? callout('bad', t('当前已启用应急旁路开关（DSMATRIX_GATEWAY_DLP_EMERGENCY_BYPASS=1），云端防泄漏临时切换为仅记录不拦截。')) : null,
+        buildGatewayDlpGuidanceCallout({
+          gatewayKind,
+          gw,
+          canEdit,
+          onUpgradeToRedact: () => { gw.action = 'redact'; markDirty(); drawBody() },
+        }),
         settingRow({
           title: t('启用云端防泄漏'),
           description: t('开启后所有经由公司网关的模型请求与远程 MCP 调用都将接受实时敏感信息检测'),
@@ -1224,6 +1208,26 @@ export async function render(ctx: SecurityContext, rawTab = 'overview'): Promise
       })
     }
 
+    const buildPtcRow = (): HTMLElement => {
+      const ptcLock = resolveEffectivePtcNodeApiLock({ security: cg })
+      return settingRow({
+        title: t('禁止脚本直接读写系统'),
+        description: formatPtcLockDescription(ptcLock),
+        control: switchControl({
+          checked: ptcLock.enforced,
+          label: t('禁止脚本直接读写系统'),
+          disabled: !canEdit || ptcLock.impliedByOtherPolicies,
+          onchange: (next, _e, set) => { cg.disablePtcNodeApi = next; set(next); markDirty() },
+        }),
+      })
+    }
+    let ptcRow = buildPtcRow()
+    const refreshPtcRow = (): void => {
+      const next = buildPtcRow()
+      ptcRow.replaceWith(next)
+      ptcRow = next
+    }
+
     const allowDomainsErr = h('div', { class: 'error', role: 'alert' })
     const allowDomainsInput = h('input', {
       value: (egressCfg.allowDomains ?? []).join(', '),
@@ -1234,6 +1238,7 @@ export async function render(ctx: SecurityContext, rawTab = 'overview'): Promise
         egressCfg.allowDomains = splitCsvLines(ev.target.value)
         setFieldError(allowDomainsInput, allowDomainsErr, validateDomainRuleList(egressCfg.allowDomains))
         markDirty()
+        refreshPtcRow()
       },
     })
     setFieldError(allowDomainsInput, allowDomainsErr, validateDomainRuleList(egressCfg.allowDomains))
@@ -1248,6 +1253,7 @@ export async function render(ctx: SecurityContext, rawTab = 'overview'): Promise
         egressCfg.denyDomains = splitCsvLines(ev.target.value)
         setFieldError(denyDomainsInput, denyDomainsErr, validateDomainRuleList(egressCfg.denyDomains))
         markDirty()
+        refreshPtcRow()
       },
     })
     setFieldError(denyDomainsInput, denyDomainsErr, validateDomainRuleList(egressCfg.denyDomains))
@@ -1255,21 +1261,11 @@ export async function render(ctx: SecurityContext, rawTab = 'overview'): Promise
     return [
       panel({
         title: t('客户端默认安全规则'),
-        description: t('下发至员工桌面端自动生效，在读取敏感文件、执行高危命令或访问外部网页时自动拦截或提醒'),
+        description: t('由公司统一管控并下发至员工桌面端直接生效，在读取敏感文件、执行高危命令或访问外部网页时自动拦截或提醒'),
         body: [
           settingRow({
-            title: t('锁定客户端安全设置'),
-            description: t('开启后员工桌面端安全设置改为只读；关闭时员工可在公司规则基础上进一步加严'),
-            control: switchControl({
-              checked: cg.locked === true,
-              label: t('锁定客户端安全设置'),
-              disabled: !canEdit,
-              onchange: (next, _e, set) => { cg.locked = next; set(next); markDirty() },
-            }),
-          }),
-          settingRow({
             title: t('默认防护级别'),
-            description: t('场景包未单独覆盖时使用的默认级别；切换后会同步重置下方对应默认规则（保留锁定状态与自定义域名清单）'),
+            description: t('场景包未单独覆盖时使用的默认级别；切换后会同步重置下方对应默认规则（保留自定义域名清单）'),
             control: segmentedGroup(PROFILE_TIER_OPTIONS, cg.profile ?? 'standard', !canEdit, (next) => {
               applyProfilePresetToClientGuardrails(cg, next)
               markDirty()
@@ -1283,17 +1279,17 @@ export async function render(ctx: SecurityContext, rawTab = 'overview'): Promise
               checked: filesCfg.protectSensitiveRead !== false,
               label: t('保护敏感文件与凭据目录'),
               disabled: !canEdit,
-              onchange: (next, _e, set) => { filesCfg.protectSensitiveRead = next; set(next); markDirty() },
+              onchange: (next, _e, set) => { filesCfg.protectSensitiveRead = next; set(next); markDirty(); refreshPtcRow() },
             }),
           }),
           settingRow({
-            title: t('工作区 .env 环境凭据读取确认'),
-            description: t('读取 .env / .env.local 时提示确认，自动放行 .env.example / .env.sample 等示例模板'),
+            title: t('工作区 .env 环境凭据防护'),
+            description: t('读取、写入或删除 .env / .env.local 时提示确认，自动放行 .env.example / .env.sample 等示例模板'),
             control: switchControl({
               checked: filesCfg.protectEnvFiles !== false,
-              label: t('工作区 .env 环境凭据读取确认'),
+              label: t('工作区 .env 环境凭据防护'),
               disabled: !canEdit,
-              onchange: (next, _e, set) => { filesCfg.protectEnvFiles = next; set(next); markDirty() },
+              onchange: (next, _e, set) => { filesCfg.protectEnvFiles = next; set(next); markDirty(); refreshPtcRow() },
             }),
           }),
           settingRow({
@@ -1316,16 +1312,7 @@ export async function render(ctx: SecurityContext, rawTab = 'overview'): Promise
               onchange: (next, _e, set) => { cg.disallowDangerFullAccess = next; set(next); markDirty() },
             }),
           }),
-          settingRow({
-            title: t('禁止脚本直接读写系统'),
-            description: t('开启后限制代码执行工具直接访问本机文件系统与网络，强制通过受控工具调用'),
-            control: switchControl({
-              checked: cg.disablePtcNodeApi !== false,
-              label: t('禁止脚本直接读写系统'),
-              disabled: !canEdit,
-              onchange: (next, _e, set) => { cg.disablePtcNodeApi = next; set(next); markDirty() },
-            }),
-          }),
+          ptcRow,
         ],
       }),
       panel({
@@ -1416,8 +1403,8 @@ export async function render(ctx: SecurityContext, rawTab = 'overview'): Promise
             }, t('公网远程明文 HTTP 处置')),
           }),
           h('div', { class: 'field-row' },
-            field(t('允许域名白名单'), allowDomainsInput, t('逗号或换行分隔；填 domain.com 仅匹配精确域名，如需包含所有子域名请同时添加 *.domain.com'), allowDomainsErr),
-            field(t('禁止域名黑名单'), denyDomainsInput, t('显式拒绝优先于白名单；填 evil.com 仅匹配精确域名，如需包含所有子域名请同时添加 *.evil.com'), denyDomainsErr),
+            field(t('允许域名白名单'), allowDomainsInput, t('逗号或换行分隔；domain.com 仅匹配裸域、*.domain.com 仅匹配子域名，如需同时覆盖两者请同时填写'), allowDomainsErr),
+            field(t('禁止域名黑名单'), denyDomainsInput, t('显式拒绝优先于白名单；evil.com 仅匹配裸域、*.evil.com 仅匹配子域名，如需同时覆盖两者请同时填写'), denyDomainsErr),
           ),
           settingRow({
             title: t('启用客户端输出与外发参数扫描'),

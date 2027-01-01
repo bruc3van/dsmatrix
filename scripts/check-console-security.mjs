@@ -103,11 +103,20 @@ try {
   await simDialog.locator('.dialog-foot').getByRole('button', { name: '关闭' }).click()
   await simDialog.waitFor({ state: 'hidden' })
 
-  // 3. Toggle Cloud DLP on, set mode to 自动脱敏, verify duplicate custom DLP rule ID guard & dirty scope across hashchange, then save
+  // 3. Verify default Cloud DLP observe-only mode (enabled=true, action=audit), switch to 自动脱敏, verify duplicate custom DLP rule ID guard & dirty scope across hashchange, then save
   const gwEnableSwitch = page.getByRole('switch', { name: '启用云端防泄漏' })
-  assert.equal(await gwEnableSwitch.getAttribute('aria-checked'), 'false')
-  await gwEnableSwitch.click()
-  await page.getByRole('group', { name: '默认处置方式' }).getByRole('button', { name: '自动脱敏' }).click()
+  assert.equal(await gwEnableSwitch.getAttribute('aria-checked'), 'true', 'new tenant must default Cloud DLP to enabled (observe mode)')
+  assert.equal(
+    await page.getByRole('group', { name: '默认处置方式' }).getByRole('button', { name: '仅记录（观察）' }).getAttribute('aria-pressed'),
+    'true',
+    'new tenant Cloud DLP default mode must be audit',
+  )
+  await page.getByRole('button', { name: '切换为自动脱敏' }).click()
+  assert.equal(
+    await page.getByRole('group', { name: '默认处置方式' }).getByRole('button', { name: '自动脱敏' }).getAttribute('aria-pressed'),
+    'true',
+    'guidance CTA must switch draft mode to 自动脱敏',
+  )
 
   // Verify openAddCustomRuleDialog blocks duplicate rule IDs and focuses the ID input (M11-5)
   await page.getByRole('button', { name: '新增自定义规则' }).click()
@@ -142,7 +151,15 @@ try {
 
   await page.locator('.tabs a', { hasText: '客户端规则' }).click()
   await page.getByText('客户端默认安全规则', { exact: true }).waitFor()
-  await page.getByText('显式拒绝优先于白名单；填 evil.com 仅匹配精确域名，如需包含所有子域名请同时添加 *.evil.com', { exact: true }).waitFor()
+  // PTC script isolation switch must be auto-locked enabled when default file/network guardrails are active
+  const ptcSwitch = page.getByRole('switch', { name: '禁止脚本直接读写系统' })
+  assert.equal(await ptcSwitch.getAttribute('aria-checked'), 'true')
+  assert.equal(await ptcSwitch.isDisabled(), true, 'PTC isolation switch must be locked on while file/network guardrails depend on it')
+  await page.getByRole('group', { name: '默认防护级别' }).getByRole('button', { name: '宽松' }).click()
+  await page.getByRole('switch', { name: '保护敏感文件与凭据目录' }).click()
+  assert.equal(await page.getByRole('switch', { name: '禁止脚本直接读写系统' }).isDisabled(), false, 'PTC isolation switch unlocks once file/network guardrails are off')
+  await page.getByRole('group', { name: '默认防护级别' }).getByRole('button', { name: '标准' }).click()
+  await page.getByText('显式拒绝优先于白名单；evil.com 仅匹配裸域、*.evil.com 仅匹配子域名，如需同时覆盖两者请同时填写', { exact: true }).waitFor()
   await page.getByRole('button', { name: '新增文件规则' }).click()
   const fileRuleDialog = page.locator('dialog[open]')
   await fileRuleDialog.waitFor()

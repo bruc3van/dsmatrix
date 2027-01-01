@@ -9,8 +9,15 @@ import {
   type FSWatcher,
 } from 'node:fs'
 import { join } from 'node:path'
+import { isPathInsideRoot } from '@dsmatrix/security-policy'
 import { writeAtomicFile } from '../../../pro/atomic-file.ts'
 import { withQueueFileLock } from './audit-log.ts'
+import {
+  addPersonalTrustedAllowance,
+  clearPersonalTrustedAllowances,
+  normalizeTrustedWorkspaceDir,
+  removePersonalTrustedAllowance,
+} from './trusted-allowances.ts'
 
 const TRANSIENT_READ_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
 const TRANSIENT_ENOENT_RETRY_DELAYS_MS = [10, 20, 40] as const
@@ -83,6 +90,8 @@ export interface RememberablePromptEntry {
   readonly displayTarget: string
   readonly ruleId: string
   readonly tool?: string
+  readonly workspaceDir?: string
+  readonly isEnvRule?: boolean
   readonly at: string
 }
 
@@ -98,13 +107,23 @@ export interface PersonalSessionAllowanceState {
 
 export type PersonalSessionAction =
   | { readonly kind: 'remember'; readonly eventId: string }
+  | { readonly kind: 'trust'; readonly eventId: string; readonly scope?: 'exact' | 'workspace-env' }
   | { readonly kind: 'forget'; readonly targetKind: 'path' | 'host'; readonly target: string }
+  | { readonly kind: 'untrust'; readonly targetKind: 'path' | 'workspace-env' | 'host'; readonly target: string }
   | { readonly kind: 'clear' }
+  | { readonly kind: 'clear-trusted' }
 
 export interface PersonalSessionAllowancesView {
   readonly allowedPaths: SessionAllowanceEntry[]
   readonly allowedHosts: SessionAllowanceEntry[]
-  readonly rememberableByEventId: Record<string, { readonly kind: 'path' | 'host'; readonly target: string; readonly displayTarget: string }>
+  readonly rememberableByEventId: Record<string, {
+    readonly kind: 'path' | 'host'
+    readonly target: string
+    readonly displayTarget: string
+    readonly workspaceDir?: string
+    readonly normalizedWorkspaceDir?: string
+    readonly isEnvRule?: boolean
+  }>
 }
 
 function emptyState(hostPid = 0, sessionNonce?: string): PersonalSessionAllowanceState {
@@ -198,9 +217,21 @@ function normalizeRememberables(raw: unknown): RememberablePromptEntry[] {
     const ruleId = typeof rec['ruleId'] === 'string' ? rec['ruleId'].trim() : ''
     const at = typeof rec['at'] === 'string' ? rec['at'] : new Date().toISOString()
     const tool = typeof rec['tool'] === 'string' && rec['tool'].trim() !== '' ? rec['tool'].trim() : undefined
+    const workspaceDir = typeof rec['workspaceDir'] === 'string' && rec['workspaceDir'].trim() !== '' ? rec['workspaceDir'].trim() : undefined
+    const isEnvRule = rec['isEnvRule'] === true
     if (eventId === '' || kind === undefined || target === '' || seen.has(eventId)) continue
     seen.add(eventId)
-    out.push({ eventId, kind, target, displayTarget, ruleId, ...(tool !== undefined ? { tool } : {}), at })
+    out.push({
+      eventId,
+      kind,
+      target,
+      displayTarget,
+      ruleId,
+      ...(tool !== undefined ? { tool } : {}),
+      ...(workspaceDir !== undefined ? { workspaceDir } : {}),
+      ...(isEnvRule ? { isEnvRule: true } : {}),
+      at,
+    })
   }
   return out
 }
@@ -288,10 +319,16 @@ export function readPersonalSessionState(
 export function toPersonalSessionAllowancesView(state: PersonalSessionAllowanceState): PersonalSessionAllowancesView {
   const rememberableByEventId: PersonalSessionAllowancesView['rememberableByEventId'] = {}
   for (const item of state.pendingRememberables) {
+    const normalizedWorkspaceDir = item.workspaceDir !== undefined
+      ? normalizeTrustedWorkspaceDir(item.workspaceDir)
+      : ''
     rememberableByEventId[item.eventId] = {
       kind: item.kind,
       target: item.target,
       displayTarget: item.displayTarget,
+      ...(item.workspaceDir !== undefined ? { workspaceDir: item.workspaceDir } : {}),
+      ...(normalizedWorkspaceDir !== '' ? { normalizedWorkspaceDir } : {}),
+      ...(item.isEnvRule === true ? { isEnvRule: true } : {}),
     }
   }
   return {
@@ -435,6 +472,30 @@ export function applyPersonalSessionAction(
   action: PersonalSessionAction,
   options: { readonly expectedSessionNonce?: string } = {},
 ): { readonly ok: boolean; readonly error?: string; readonly state: PersonalSessionAllowanceState } {
+  if (action.kind === 'untrust') {
+    removePersonalTrustedAllowance(clientHome, action.targetKind, action.target)
+    return {
+      ok: true,
+      state: readStateUnlocked(clientHome, {
+        verifyHostAlive: true,
+        ...(options.expectedSessionNonce !== undefined && options.expectedSessionNonce !== ''
+          ? { expectedSessionNonce: options.expectedSessionNonce }
+          : {}),
+      }),
+    }
+  }
+  if (action.kind === 'clear-trusted') {
+    clearPersonalTrustedAllowances(clientHome)
+    return {
+      ok: true,
+      state: readStateUnlocked(clientHome, {
+        verifyHostAlive: true,
+        ...(options.expectedSessionNonce !== undefined && options.expectedSessionNonce !== ''
+          ? { expectedSessionNonce: options.expectedSessionNonce }
+          : {}),
+      }),
+    }
+  }
   const filePath = join(clientHome, PERSONAL_SESSION_STATE_FILENAME)
   return withQueueFileLock(filePath, () => {
     const current = readStateUnlocked(clientHome, {
@@ -476,6 +537,39 @@ export function applyPersonalSessionAction(
     if (candidate === undefined) {
       return { ok: false, error: 'rememberable_event_not_found', state: current }
     }
+    if (action.kind === 'trust') {
+      if (action.scope === 'workspace-env') {
+        if (
+          candidate.kind !== 'path'
+          || candidate.isEnvRule !== true
+          || candidate.workspaceDir === undefined
+          || candidate.workspaceDir.trim() === ''
+          || !isPathInsideRoot(candidate.workspaceDir, candidate.displayTarget)
+        ) {
+          return { ok: false, error: 'invalid_session_action', state: current }
+        }
+        addPersonalTrustedAllowance(clientHome, {
+          kind: 'workspace-env',
+          target: candidate.workspaceDir,
+          displayTarget: candidate.workspaceDir,
+          ruleId: candidate.ruleId,
+        })
+        return { ok: true, state: current }
+      }
+      const normalizedTrusted = candidate.kind === 'path'
+        ? normalizePathAllowanceKey(candidate.target)
+        : normalizeSessionHostname(candidate.target)
+      if (normalizedTrusted === '') {
+        return { ok: false, error: 'invalid_session_action', state: current }
+      }
+      addPersonalTrustedAllowance(clientHome, {
+        kind: candidate.kind,
+        target: normalizedTrusted,
+        displayTarget: candidate.displayTarget,
+        ruleId: candidate.ruleId,
+      })
+      return { ok: true, state: current }
+    }
     const nowIso = new Date().toISOString()
     const normalizedTarget = candidate.kind === 'path'
       ? normalizePathAllowanceKey(candidate.target)
@@ -510,8 +604,18 @@ export function parsePersonalSessionAction(raw: unknown): PersonalSessionAction 
   const rec = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : undefined
   if (rec === undefined) return undefined
   if (rec['kind'] === 'clear') return { kind: 'clear' }
+  if (rec['kind'] === 'clear-trusted') return { kind: 'clear-trusted' }
   if (rec['kind'] === 'remember' && typeof rec['eventId'] === 'string' && rec['eventId'].trim() !== '') {
     return { kind: 'remember', eventId: rec['eventId'].trim() }
+  }
+  if (rec['kind'] === 'trust' && typeof rec['eventId'] === 'string' && rec['eventId'].trim() !== '') {
+    const rawScope = rec['scope']
+    if (rawScope !== undefined && rawScope !== 'exact' && rawScope !== 'workspace-env') return undefined
+    return {
+      kind: 'trust',
+      eventId: rec['eventId'].trim(),
+      ...(rawScope !== undefined ? { scope: rawScope } : {}),
+    }
   }
   if (
     rec['kind'] === 'forget'
@@ -520,6 +624,14 @@ export function parsePersonalSessionAction(raw: unknown): PersonalSessionAction 
     && rec['target'].trim() !== ''
   ) {
     return { kind: 'forget', targetKind: rec['targetKind'], target: rec['target'].trim() }
+  }
+  if (
+    rec['kind'] === 'untrust'
+    && (rec['targetKind'] === 'path' || rec['targetKind'] === 'workspace-env' || rec['targetKind'] === 'host')
+    && typeof rec['target'] === 'string'
+    && rec['target'].trim() !== ''
+  ) {
+    return { kind: 'untrust', targetKind: rec['targetKind'], target: rec['target'].trim() }
   }
   return undefined
 }

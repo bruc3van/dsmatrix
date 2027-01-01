@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { resolveEffectivePtcNodeApiLock } from '@dsmatrix/security-policy/catalog'
 import type {
   DesktopBridge,
   LocalSecurityGuardrailsView,
@@ -90,6 +91,7 @@ export function SecurityGuardrailsSection({
   const [showAllEvents, setShowAllEvents] = useState(false)
   const [switchNotice, setSwitchNotice] = useState<{ text: string; isError: boolean } | null>(null)
   const [sessionNotice, setSessionNotice] = useState<{ text: string; isError: boolean } | null>(null)
+  const [trustedNotice, setTrustedNotice] = useState<{ text: string; isError: boolean } | null>(null)
   const [eventsNotice, setEventsNotice] = useState<{ text: string; isError: boolean } | null>(null)
   const [tracker] = useState(() => ({ stateSeq: 0, activeLoads: 0, mounted: true }))
 
@@ -185,13 +187,15 @@ export function SecurityGuardrailsSection({
           locked: res.locked,
           localGuardrails: res.localGuardrails,
           effectivePolicy: res.effectivePolicy,
+          ...(res.ptcNodeApiLock !== undefined ? { ptcNodeApiLock: res.ptcNodeApiLock } : {}),
           gatewayDlpSummary: res.gatewayDlpSummary,
           recentEvents: res.recentEvents,
           ...(res.sessionAllowances !== undefined ? { sessionAllowances: res.sessionAllowances } : {}),
+          ...(res.trustedAllowances !== undefined ? { trustedAllowances: res.trustedAllowances } : {}),
           ...(res.restartRequired !== undefined ? { restartRequired: res.restartRequired } : {}),
         })
       }
-      const affectsSandboxIsolation = key === 'protectSensitiveRead' || key === 'promptRemotePlaintextHttp'
+      const affectsSandboxIsolation = key === 'protectSensitiveRead' || key === 'protectEnvFiles' || key === 'promptRemotePlaintextHttp'
       if (res.restartRequired === true && affectsSandboxIsolation) {
         setSwitchNotice(null)
       } else {
@@ -210,11 +214,15 @@ export function SecurityGuardrailsSection({
     actionKey: string,
     sessionAction: SecuritySessionActionInput,
     successText: string,
-    noticeTarget: 'session' | 'events',
+    noticeTarget: 'session' | 'trusted' | 'events',
   ): Promise<void> => {
     if (busyKey !== null || state === null || state.enterprise || state.locked) return
     const seq = nextStateSeq()
-    const setNotice = noticeTarget === 'session' ? setSessionNotice : setEventsNotice
+    const setNotice = noticeTarget === 'session'
+      ? setSessionNotice
+      : noticeTarget === 'trusted'
+        ? setTrustedNotice
+        : setEventsNotice
     setBusyKey(actionKey)
     setNotice(null)
     try {
@@ -230,9 +238,11 @@ export function SecurityGuardrailsSection({
           locked: res.locked,
           localGuardrails: res.localGuardrails,
           effectivePolicy: res.effectivePolicy,
+          ...(res.ptcNodeApiLock !== undefined ? { ptcNodeApiLock: res.ptcNodeApiLock } : {}),
           gatewayDlpSummary: res.gatewayDlpSummary,
           recentEvents: res.recentEvents,
           ...(res.sessionAllowances !== undefined ? { sessionAllowances: res.sessionAllowances } : {}),
+          ...(res.trustedAllowances !== undefined ? { trustedAllowances: res.trustedAllowances } : {}),
           ...(res.restartRequired !== undefined ? { restartRequired: res.restartRequired } : {}),
         })
       }
@@ -278,10 +288,19 @@ export function SecurityGuardrailsSection({
   const events = allEvents.slice(0, maxEvents)
   const hasMoreEvents = allEvents.length > 5
   const sessionAllowances = mode === 'personal' ? state?.sessionAllowances : undefined
+  const trustedAllowances = mode === 'personal' ? state?.trustedAllowances : undefined
   const rememberedPaths = sessionAllowances?.allowedPaths ?? []
   const rememberedHosts = sessionAllowances?.allowedHosts ?? []
+  const trustedPaths = trustedAllowances?.trustedPaths ?? []
+  const trustedWorkspaceEnvs = trustedAllowances?.trustedWorkspaceEnvs ?? []
+  const trustedHosts = trustedAllowances?.trustedHosts ?? []
   const rememberedPathSet = new Set(rememberedPaths.map((item) => item.target))
   const rememberedHostSet = new Set(rememberedHosts.map((item) => item.target))
+  const trustedPathSet = new Set(trustedPaths.map((item) => item.target))
+  const trustedWorkspaceSet = new Set(
+    trustedWorkspaceEnvs.flatMap((item) => [item.target, item.displayTarget]),
+  )
+  const trustedHostSet = new Set(trustedHosts.map((item) => item.target))
   const rememberableByEventId = sessionAllowances?.rememberableByEventId ?? {}
 
   const loadErrorBanner = loadError !== null ? (
@@ -346,6 +365,17 @@ export function SecurityGuardrailsSection({
                     ? rememberedPathSet.has(rememberable.target)
                     : rememberedHostSet.has(rememberable.target)
                 )
+                const alreadyTrusted = rememberable !== undefined && (
+                  rememberable.kind === 'path'
+                    ? trustedPathSet.has(rememberable.target)
+                    : trustedHostSet.has(rememberable.target)
+                )
+                const alreadyTrustedWorkspace = rememberable !== undefined
+                  && rememberable.isEnvRule === true
+                  && (
+                    (rememberable.normalizedWorkspaceDir !== undefined && trustedWorkspaceSet.has(rememberable.normalizedWorkspaceDir))
+                    || (rememberable.workspaceDir !== undefined && trustedWorkspaceSet.has(rememberable.workspaceDir))
+                  )
                 return (
                   <div key={ev.eventId} className="dsh_wb_subRow">
                     <div className="dsh_wb_subRowMain">
@@ -353,9 +383,11 @@ export function SecurityGuardrailsSection({
                         <span className={`dsh_wb_badge ${actionTone(ev.action)}`}>{actionLabel(ev.action, t)}</span>
                         <span className="dsh_wb_mono">{ev.ruleId}</span>
                         {ev.tool !== undefined && <span className="dsh_wb_chip">{ev.tool}</span>}
-                        {alreadyRemembered && (
+                        {(alreadyTrusted || alreadyTrustedWorkspace) ? (
+                          <span className="dsh_wb_badge is-ok">{t('sec.trusted.trustedBadge')}</span>
+                        ) : alreadyRemembered ? (
                           <span className="dsh_wb_badge is-ok">{t('sec.session.rememberedBadge')}</span>
-                        )}
+                        ) : null}
                       </div>
                       <div className="dsh_wb_groupHint">
                         {formatEventTime(ev.at, chinese)}
@@ -370,7 +402,7 @@ export function SecurityGuardrailsSection({
                       )}
                     </div>
                     <div className="dsh_wb_groupControl">
-                      {rememberable !== undefined && !alreadyRemembered && (
+                      {rememberable !== undefined && !alreadyRemembered && !alreadyTrusted && !alreadyTrustedWorkspace && (
                         <button
                           type="button"
                           className="dsh_wb_btn"
@@ -385,6 +417,40 @@ export function SecurityGuardrailsSection({
                           }}
                         >
                           {rememberable.kind === 'path' ? t('sec.session.rememberPath') : t('sec.session.rememberHost')}
+                        </button>
+                      )}
+                      {rememberable !== undefined && !alreadyTrusted && !alreadyTrustedWorkspace && (
+                        <button
+                          type="button"
+                          className="dsh_wb_btn"
+                          disabled={busyKey !== null}
+                          onClick={() => {
+                            void handleSessionAction(
+                              `trust:${ev.eventId}`,
+                              { kind: 'trust', eventId: ev.eventId, scope: 'exact' },
+                              t('sec.trusted.trustedOk', { target: rememberable.displayTarget }),
+                              'events',
+                            )
+                          }}
+                        >
+                          {rememberable.kind === 'path' ? t('sec.trusted.trustPath') : t('sec.trusted.trustHost')}
+                        </button>
+                      )}
+                      {rememberable !== undefined && rememberable.isEnvRule === true && rememberable.workspaceDir !== undefined && !alreadyTrustedWorkspace && (
+                        <button
+                          type="button"
+                          className="dsh_wb_btn"
+                          disabled={busyKey !== null}
+                          onClick={() => {
+                            void handleSessionAction(
+                              `trust-ws:${ev.eventId}`,
+                              { kind: 'trust', eventId: ev.eventId, scope: 'workspace-env' },
+                              t('sec.trusted.trustedOk', { target: rememberable.workspaceDir ?? rememberable.displayTarget }),
+                              'events',
+                            )
+                          }}
+                        >
+                          {t('sec.trusted.trustWorkspaceEnv')}
                         </button>
                       )}
                       <button
@@ -429,7 +495,9 @@ export function SecurityGuardrailsSection({
       else if (item?.effect === 'prompt') promptedCats += 1
     }
     const lockouts: string[] = []
-    if (policy?.disablePtcNodeApi === true) lockouts.push(t('sec.lockout.ptc'))
+    const ptcEnforced = state?.ptcNodeApiLock?.enforced
+      ?? resolveEffectivePtcNodeApiLock({ security: policy }).enforced
+    if (ptcEnforced) lockouts.push(t('sec.lockout.ptc'))
     if (policy?.disallowDangerFullAccess === true) lockouts.push(t('sec.lockout.dangerFull'))
 
     return (
@@ -500,6 +568,11 @@ export function SecurityGuardrailsSection({
       key: 'protectSensitiveRead',
       labelKey: 'sec.sw.protectSensitiveRead',
       hintKey: 'sec.sw.protectSensitiveReadHint',
+    },
+    {
+      key: 'protectEnvFiles',
+      labelKey: 'sec.sw.protectEnvFiles',
+      hintKey: 'sec.sw.protectEnvFilesHint',
     },
     {
       key: 'blockDangerousCommands',
@@ -649,6 +722,122 @@ export function SecurityGuardrailsSection({
                               { kind: 'forget', targetKind: 'host', target: entry.target },
                               t('sec.session.removedOk', { target: entry.displayTarget }),
                               'session',
+                            )
+                          }}
+                        >
+                          {t('sec.session.remove')}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+      {mode === 'personal' && (trustedPaths.length > 0 || trustedWorkspaceEnvs.length > 0 || trustedHosts.length > 0 || trustedNotice !== null) && (
+        <div className="dsh_wb_group">
+          <div className="dsh_wb_groupTitleRow">
+            <h3 className="dsh_wb_groupTitle">{t('sec.trusted.title')}</h3>
+            {(trustedPaths.length > 0 || trustedWorkspaceEnvs.length > 0 || trustedHosts.length > 0) && (
+              <div className="dsh_wb_groupControl">
+                <button
+                  type="button"
+                  className="dsh_wb_btn"
+                  disabled={busyKey !== null}
+                  onClick={() => {
+                    void handleSessionAction('trusted:clear', { kind: 'clear-trusted' }, t('sec.trusted.cleared'), 'trusted')
+                  }}
+                >
+                  {t('sec.session.clearAll')}
+                </button>
+              </div>
+            )}
+          </div>
+          <div className="dsh_wb_groupCard">
+            <div className="dsh_wb_groupRow is-col">
+              <p className="dsh_wb_caption dsh_wb_captionFlat">{t('sec.trusted.hint')}</p>
+              {trustedNotice !== null && (
+                <div className={`dsh_wb_notice is-compact ${trustedNotice.isError ? 'is-err' : 'is-ok'}`} role={trustedNotice.isError ? 'alert' : 'status'}>
+                  {trustedNotice.text}
+                </div>
+              )}
+              {(trustedPaths.length > 0 || trustedWorkspaceEnvs.length > 0 || trustedHosts.length > 0) && (
+                <div className="dsh_wb_subList">
+                  {trustedWorkspaceEnvs.map((entry) => (
+                    <div key={`trusted-ws:${entry.target}`} className="dsh_wb_subRow">
+                      <div className="dsh_wb_subRowMain">
+                        <div className="dsh_wb_subRowTitle">
+                          <span className="dsh_wb_chip">{t('sec.trusted.workspaceEnvLabel')}</span>
+                          <span className="dsh_wb_mono">{entry.displayTarget}</span>
+                        </div>
+                      </div>
+                      <div className="dsh_wb_groupControl">
+                        <button
+                          type="button"
+                          className="dsh_wb_btn"
+                          disabled={busyKey !== null}
+                          onClick={() => {
+                            void handleSessionAction(
+                              `untrust:ws:${entry.target}`,
+                              { kind: 'untrust', targetKind: 'workspace-env', target: entry.target },
+                              t('sec.trusted.removedOk', { target: entry.displayTarget }),
+                              'trusted',
+                            )
+                          }}
+                        >
+                          {t('sec.session.remove')}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                  {trustedPaths.map((entry) => (
+                    <div key={`trusted-path:${entry.target}`} className="dsh_wb_subRow">
+                      <div className="dsh_wb_subRowMain">
+                        <div className="dsh_wb_subRowTitle">
+                          <span className="dsh_wb_chip">{t('sec.session.pathLabel')}</span>
+                          <span className="dsh_wb_mono">{entry.displayTarget}</span>
+                        </div>
+                      </div>
+                      <div className="dsh_wb_groupControl">
+                        <button
+                          type="button"
+                          className="dsh_wb_btn"
+                          disabled={busyKey !== null}
+                          onClick={() => {
+                            void handleSessionAction(
+                              `untrust:path:${entry.target}`,
+                              { kind: 'untrust', targetKind: 'path', target: entry.target },
+                              t('sec.trusted.removedOk', { target: entry.displayTarget }),
+                              'trusted',
+                            )
+                          }}
+                        >
+                          {t('sec.session.remove')}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                  {trustedHosts.map((entry) => (
+                    <div key={`trusted-host:${entry.target}`} className="dsh_wb_subRow">
+                      <div className="dsh_wb_subRowMain">
+                        <div className="dsh_wb_subRowTitle">
+                          <span className="dsh_wb_chip">{t('sec.session.hostLabel')}</span>
+                          <span className="dsh_wb_mono">{entry.displayTarget}</span>
+                        </div>
+                      </div>
+                      <div className="dsh_wb_groupControl">
+                        <button
+                          type="button"
+                          className="dsh_wb_btn"
+                          disabled={busyKey !== null}
+                          onClick={() => {
+                            void handleSessionAction(
+                              `untrust:host:${entry.target}`,
+                              { kind: 'untrust', targetKind: 'host', target: entry.target },
+                              t('sec.trusted.removedOk', { target: entry.displayTarget }),
+                              'trusted',
                             )
                           }}
                         >

@@ -463,6 +463,7 @@ export interface TenantSecurityPolicyDoc {
 
 export interface LocalSecurityGuardrails {
   protectSensitiveRead: boolean
+  protectEnvFiles: boolean
   blockDangerousCommands: boolean
   preventSecretLeakage: boolean
   promptRemotePlaintextHttp: boolean
@@ -470,6 +471,7 @@ export interface LocalSecurityGuardrails {
 
 export const DEFAULT_LOCAL_GUARDRAILS: Readonly<LocalSecurityGuardrails> = {
   protectSensitiveRead: true,
+  protectEnvFiles: true,
   blockDangerousCommands: true,
   preventSecretLeakage: true,
   promptRemotePlaintextHttp: false,
@@ -580,7 +582,7 @@ export const SECURITY_PROFILE_PRESETS: Readonly<Record<SecurityProfileTier, Desi
 
 export const DEFAULT_TENANT_SECURITY_POLICY: Readonly<TenantSecurityPolicyDoc> = {
   gatewayDlp: {
-    enabled: false,
+    enabled: true,
     action: 'audit',
     blockHistoricalMessages: false,
     observeResponses: false,
@@ -590,7 +592,7 @@ export const DEFAULT_TENANT_SECURITY_POLICY: Readonly<TenantSecurityPolicyDoc> =
     ignorePatterns: [],
   },
   clientGuardrails: {
-    locked: false,
+    locked: true,
     profile: 'standard',
     disallowDangerFullAccess: false,
     disablePtcNodeApi: true,
@@ -1146,62 +1148,4 @@ export function mergeDesiredSecurityPolicies(
   }
 }
 
-export function localGuardrailsToPolicy(local: LocalSecurityGuardrails): DesiredSecurityPolicy {
-  return {
-    locked: false,
-    disablePtcNodeApi: local.protectSensitiveRead || local.promptRemotePlaintextHttp,
-    files: {
-      protectSensitiveRead: local.protectSensitiveRead,
-      protectEnvFiles: local.protectSensitiveRead,
-    },
-    commands: {
-      enabled: local.blockDangerousCommands,
-      categories: local.blockDangerousCommands
-        ? {
-            'destructive-fs': { effect: 'deny', onNonInteractive: 'deny' },
-            'remote-pipe-exec': { effect: 'deny', onNonInteractive: 'deny' },
-            'credential-path-access': { effect: 'prompt', onNonInteractive: 'deny' },
-            'script-proxy-encoded': { effect: 'prompt', onNonInteractive: 'allow' },
-            'persistence-schedule': { effect: 'prompt', onNonInteractive: 'allow' },
-            'privilege-system-config': { effect: 'prompt', onNonInteractive: 'allow' },
-          }
-        : {},
-    },
-    network: {
-      egress: {
-        allowIntranetHttp: true,
-        intranetSuffixes: ['.local', '.internal', '.corp', '.lan', '.intranet'],
-        remoteHttpEffect: local.promptRemotePlaintextHttp ? 'prompt' : 'allow',
-        onNonInteractive: local.promptRemotePlaintextHttp ? 'deny' : 'allow',
-      },
-    },
-    dlp: {
-      enabled: local.preventSecretLeakage,
-      action: 'redact',
-      excludePublicExamples: true,
-    },
-  }
-}
-
-export function mergeEnterpriseAndLocalSecurity(
-  enterprise: DesiredSecurityPolicy | undefined,
-  local: LocalSecurityGuardrails,
-): DesiredSecurityPolicy {
-  const localPolicy = localGuardrailsToPolicy(local)
-  if (enterprise === undefined) return localPolicy
-  if (enterprise.locked === true) return structuredClone(enterprise)
-  // Do not let local hardcoded default intranet suffixes expand or intersect enterprise's explicit configuration.
-  const localForEnterprise: DesiredSecurityPolicy = enterprise.network?.egress?.intranetSuffixes !== undefined && localPolicy.network?.egress !== undefined
-    ? {
-        ...localPolicy,
-        network: {
-          egress: {
-            allowIntranetHttp: localPolicy.network.egress.allowIntranetHttp,
-            remoteHttpEffect: localPolicy.network.egress.remoteHttpEffect,
-            onNonInteractive: localPolicy.network.egress.onNonInteractive,
-          },
-        },
-      }
-    : localPolicy
-  return mergeDesiredSecurityPolicies(enterprise, localForEnterprise)
-}
+export * from './guardrails-effective.ts'

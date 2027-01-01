@@ -9,7 +9,12 @@
 import { readFileSync } from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
-import { mergeEnterpriseAndLocalSecurity, type DesiredSecurityPolicy } from '@dsmatrix/security-policy'
+import {
+  DEFAULT_LOCAL_GUARDRAILS,
+  localGuardrailsToPolicy,
+  resolveEffectivePtcNodeApiLock,
+  type DesiredSecurityPolicy,
+} from '@dsmatrix/security-policy'
 import {
   createWorkbenchRemoteDescriptors,
   WORKBENCH_NAMESPACE,
@@ -57,6 +62,7 @@ export interface WorkbenchRpcConfig {
   enterprise?: boolean
   webManaged?: boolean
   clientHome?: string
+  deny?: unknown
   security?: Record<string, unknown>
 }
 
@@ -383,27 +389,32 @@ export function createWorkbenchRemoteService(
     },
     async getSecurityState(): Promise<unknown> {
       const clientHome = config.clientHome
-      const local = clientHome !== undefined && clientHome !== ''
+      const isEnterprise = config.enterprise === true
+      const local = !isEnterprise && clientHome !== undefined && clientHome !== ''
         ? readLocalSecurityGuardrails(clientHome).guardrails
-        : {
-            protectSensitiveRead: true,
-            blockDangerousCommands: true,
-            preventSecretLeakage: true,
-            promptRemotePlaintextHttp: true,
-          }
+        : { ...DEFAULT_LOCAL_GUARDRAILS }
       const recentEvents = clientHome !== undefined && clientHome !== ''
         ? readRecentLocalSecurityEvents(clientHome, 50)
         : []
       const rawPolicy = config.security as DesiredSecurityPolicy | undefined
-      const effectivePolicy = config.enterprise === true
-        ? mergeEnterpriseAndLocalSecurity(rawPolicy, local)
-        : mergeEnterpriseAndLocalSecurity(undefined, local)
+      const effectivePolicy = isEnterprise
+        ? (rawPolicy !== undefined ? structuredClone(rawPolicy) : localGuardrailsToPolicy(DEFAULT_LOCAL_GUARDRAILS))
+        : localGuardrailsToPolicy(local)
+      const deniedTools = Array.isArray(config.deny)
+        ? config.deny.filter((v): v is string => typeof v === 'string' && v !== '')
+        : undefined
+      const ptcNodeApiLock = resolveEffectivePtcNodeApiLock({
+        security: effectivePolicy,
+        ...(deniedTools !== undefined ? { deniedTools } : {}),
+        ...(config.webManaged === true ? { webManaged: true } : {}),
+      })
       const gwDlp = rawPolicy?.gatewayDlpSummary ?? null
       return {
-        enterprise: config.enterprise === true,
-        locked: rawPolicy?.locked === true,
+        enterprise: isEnterprise,
+        locked: isEnterprise,
         localGuardrails: local,
         effectivePolicy,
+        ptcNodeApiLock,
         gatewayDlpSummary: gwDlp,
         recentEvents,
       }

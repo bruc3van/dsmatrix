@@ -1,4 +1,5 @@
 import { createHmac } from 'node:crypto'
+import { hasZeroWidthChars, mapCleanSpanToOrig, stripZeroWidthWithMap } from './dlp-normalize.ts'
 import {
   tightenDlpAction,
   type DlpAction,
@@ -62,7 +63,7 @@ export const BUILTIN_HIGH_CONFIDENCE_DLP_RULES: readonly DlpRule[] = [
     allowedActions: ['audit', 'redact', 'block'],
     action: 'redact',
     keywords: ['sk-dsmatrix-', 'kb-dsmatrix-'],
-    pattern: '\\b(?:sk|kb)-dsmatrix-[A-Za-z0-9._-]{4,}',
+    pattern: '(?<![A-Za-z0-9])(?:sk|kb)-dsmatrix-[A-Za-z0-9._-]{4,}',
   },
   {
     id: 'aws-access-key',
@@ -73,7 +74,7 @@ export const BUILTIN_HIGH_CONFIDENCE_DLP_RULES: readonly DlpRule[] = [
     allowedActions: ['audit', 'redact', 'block'],
     action: 'redact',
     keywords: ['AKIA', 'ASIA'],
-    pattern: '\\b(?:AKIA|ASIA)[0-9A-Z]{16}\\b',
+    pattern: '(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])',
   },
   {
     id: 'gcp-service-account-key',
@@ -84,7 +85,7 @@ export const BUILTIN_HIGH_CONFIDENCE_DLP_RULES: readonly DlpRule[] = [
     allowedActions: ['audit', 'redact', 'block'],
     action: 'redact',
     keywords: ['AIza', 'private_key'],
-    pattern: '\\bAIza[0-9A-Za-z_-]{35}\\b|"private_key"\\s*:\\s*"(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^"]{16,8192})"',
+    pattern: '(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9])|"private_key"\\s*:\\s*"(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^"]{16,8192})"',
     secretGroup: 1,
   },
   {
@@ -96,7 +97,7 @@ export const BUILTIN_HIGH_CONFIDENCE_DLP_RULES: readonly DlpRule[] = [
     allowedActions: ['audit', 'redact', 'block'],
     action: 'redact',
     keywords: ['ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_', 'github_pat_'],
-    pattern: '\\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|\\bgithub_pat_[A-Za-z0-9_]{22,}',
+    pattern: '(?<![A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{22,}',
   },
   {
     id: 'slack-token',
@@ -107,7 +108,7 @@ export const BUILTIN_HIGH_CONFIDENCE_DLP_RULES: readonly DlpRule[] = [
     allowedActions: ['audit', 'redact', 'block'],
     action: 'redact',
     keywords: ['xox'],
-    pattern: '\\bxox[abprs]-[A-Za-z0-9-]{10,}',
+    pattern: '(?<![A-Za-z0-9])xox[abprs]-[A-Za-z0-9-]{10,}',
   },
   {
     id: 'openai-anthropic-sk',
@@ -118,7 +119,7 @@ export const BUILTIN_HIGH_CONFIDENCE_DLP_RULES: readonly DlpRule[] = [
     allowedActions: ['audit', 'redact', 'block'],
     action: 'redact',
     keywords: ['sk-'],
-    pattern: '\\bsk-(?!dsmatrix-)(?:ant-api\\d{2}-|proj-)?[A-Za-z0-9_-]{16,}',
+    pattern: '(?<![A-Za-z0-9])sk-(?!dsmatrix-)(?:ant-api\\d{2}-|proj-)?[A-Za-z0-9_-]{16,}',
   },
   {
     id: 'aliyun-access-key',
@@ -129,7 +130,7 @@ export const BUILTIN_HIGH_CONFIDENCE_DLP_RULES: readonly DlpRule[] = [
     allowedActions: ['audit', 'redact', 'block'],
     action: 'redact',
     keywords: ['LTAI'],
-    pattern: '\\bLTAI[A-Za-z0-9]{12,24}\\b',
+    pattern: '(?<![A-Za-z0-9])LTAI[A-Za-z0-9]{12,24}(?![A-Za-z0-9])',
   },
   {
     id: 'tencent-secret-id',
@@ -140,7 +141,7 @@ export const BUILTIN_HIGH_CONFIDENCE_DLP_RULES: readonly DlpRule[] = [
     allowedActions: ['audit', 'redact', 'block'],
     action: 'redact',
     keywords: ['AKID'],
-    pattern: '\\bAKID[A-Za-z0-9]{20,40}\\b',
+    pattern: '(?<![A-Za-z0-9])AKID[A-Za-z0-9]{20,40}(?![A-Za-z0-9])',
   },
   {
     id: 'jwt-token',
@@ -151,7 +152,7 @@ export const BUILTIN_HIGH_CONFIDENCE_DLP_RULES: readonly DlpRule[] = [
     allowedActions: ['audit', 'redact', 'block'],
     action: 'redact',
     keywords: ['eyJ'],
-    pattern: '\\beyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\b',
+    pattern: '(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9])',
   },
   {
     id: 'uri-userinfo',
@@ -826,7 +827,10 @@ export function compileDlpEngine(rules: readonly DlpRule[]): CompiledDlpEngine {
           continue
         }
         const slice = text.slice(chunkStart, chunkEnd)
-        const sliceLower = slice.toLowerCase()
+        const normalizedSlice = hasZeroWidthChars(slice) ? stripZeroWidthWithMap(slice) : undefined
+        const scanSlice = normalizedSlice !== undefined ? normalizedSlice.clean : slice
+        const indexMap = normalizedSlice?.toOrigIndex
+        const sliceLower = scanSlice.toLowerCase()
 
         for (const entry of compiled) {
           if (performance.now() - startedAt > maxScanMs) {
@@ -839,7 +843,7 @@ export function compileDlpEngine(rules: readonly DlpRule[]): CompiledDlpEngine {
           const ruleStartedAt = performance.now()
           entry.regex.lastIndex = 0
           let match: RegExpExecArray | null
-          while ((match = entry.regex.exec(slice)) !== null) {
+          while ((match = entry.regex.exec(scanSlice)) !== null) {
             if (performance.now() - ruleStartedAt > maxRuleMs || performance.now() - startedAt > maxScanMs) {
               timedOut = true
               break
@@ -852,10 +856,16 @@ export function compileDlpEngine(rules: readonly DlpRule[]): CompiledDlpEngine {
             if (extracted === undefined || extracted.value.length === 0) continue
 
             const secretValue = extracted.value
-            const absStart = chunkStart + match.index
-            const absEnd = absStart + match[0].length
-            const secretStart = absStart + extracted.offsetInMatch
-            const secretEnd = secretStart + secretValue.length
+            const localAbsStart = match.index
+            const localAbsEnd = localAbsStart + match[0].length
+            const localSecretStart = localAbsStart + extracted.offsetInMatch
+            const localSecretEnd = localSecretStart + secretValue.length
+            const mappedAbs = indexMap !== undefined ? mapCleanSpanToOrig(indexMap, localAbsStart, localAbsEnd, slice.length) : undefined
+            const mappedSecret = indexMap !== undefined ? mapCleanSpanToOrig(indexMap, localSecretStart, localSecretEnd, slice.length) : undefined
+            const absStart = chunkStart + (mappedAbs !== undefined ? mappedAbs.start : localAbsStart)
+            const absEnd = chunkStart + (mappedAbs !== undefined ? mappedAbs.end : localAbsEnd)
+            const secretStart = chunkStart + (mappedSecret !== undefined ? mappedSecret.start : localSecretStart)
+            const secretEnd = chunkStart + (mappedSecret !== undefined ? mappedSecret.end : localSecretEnd)
 
             if (isInsideSkipped(secretStart, secretEnd, skippedRanges)) continue
             if (excludePublicExamples && isPublicExampleSecret(secretValue, { ruleId: entry.rule.id, fullMatch: match[0] })) continue

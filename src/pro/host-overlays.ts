@@ -16,6 +16,7 @@ import {
   KNOWLEDGE_PLUGIN_ID,
   WORKBENCH_PLUGIN_ID,
 } from '@dsmatrix/runtime-reconciler'
+import { localGuardrailsRequirePtcLock } from '@dsmatrix/security-policy/catalog'
 import { dump } from 'js-yaml'
 import { readLocalSecurityGuardrails } from '../workbench-plugin/host/security/policy-store.ts'
 import { writeRuntimeNetworkOverlayPatch, type buildPluginManagerOverlayConfig } from './network/index.ts'
@@ -45,7 +46,7 @@ export interface AssembleHostOverlaysInput extends DesktopPluginsOverlayInput {
 /** Return whether personal-mode local security guardrails require `ptc-runtime` with `disableNodeApi`. */
 export function localSecurityDisableNodeApi(clientHome: string): boolean {
   const { guardrails: localGuardrails } = readLocalSecurityGuardrails(clientHome)
-  return localGuardrails.protectSensitiveRead || localGuardrails.promptRemotePlaintextHttp
+  return localGuardrailsRequirePtcLock(localGuardrails)
 }
 
 /** Write or remove `desktop-plugins-overlay.patch.yml` without touching network or enterprise overlays. */
