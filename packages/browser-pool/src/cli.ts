@@ -21,8 +21,8 @@ async function main(): Promise<void> {
   const host = process.env['DSMATRIX_BROWSER_POOL_HOST']?.trim() || '0.0.0.0'
   const port = envInt('DSMATRIX_BROWSER_POOL_PORT', 8092, 1, 65535)
   const maxSessions = envInt('DSMATRIX_BROWSER_POOL_MAX_SESSIONS', 10, 1, 500)
-  const sessionTtlMs = envInt('DSMATRIX_BROWSER_POOL_SESSION_TTL_MS', 120_000, 10_000, 900_000)
-  const idleTimeoutMs = envInt('DSMATRIX_BROWSER_POOL_IDLE_TIMEOUT_MS', 60_000, 5_000, 600_000)
+  const sessionTtlMs = envInt('DSMATRIX_BROWSER_POOL_SESSION_TTL_MS', 600_000, 10_000, 1_800_000)
+  const idleTimeoutMs = envInt('DSMATRIX_BROWSER_POOL_IDLE_TIMEOUT_MS', 180_000, 5_000, 600_000)
   const executablePath = process.env['DSMATRIX_BROWSER_POOL_CHROMIUM_PATH']?.trim() || undefined
 
   const manager = await createBrowserPoolManager({

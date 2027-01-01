@@ -1,6 +1,7 @@
 import { resolveComposeCapabilities } from './compose.ts'
 import { cookies, HttpError } from './http.ts'
 import { redactMcpConfig } from './mcp-credentials.ts'
+import { isPrivateHttpAllowedForUrl, type OutboundPolicyConfigLike } from './outbound-guard.ts'
 import { pageLanguage, type PageLanguage } from './pages.ts'
 import type { BindingTarget } from './store.ts'
 import { isLoopbackHost, type ManagedMcpServer, type ProfileSpec } from '@dsmatrix/protocol'
@@ -29,11 +30,12 @@ export function redactProfileSpec(spec: ProfileSpec): ProfileSpec {
   return spec.mcp === undefined ? spec : { ...spec, mcp: spec.mcp.map(redactMcpConfig) }
 }
 
-export function normalizeOidcIssuer(value: string): string | undefined {
+export function normalizeOidcIssuer(value: string, outboundPolicy?: OutboundPolicyConfigLike): string | undefined {
   let url: URL
   try { url = new URL(value) } catch { return undefined }
   if (url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '') return undefined
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopbackHost(url.hostname))) return undefined
+  const httpAllowed = url.protocol === 'http:' && (isLoopbackHost(url.hostname) || isPrivateHttpAllowedForUrl(url, outboundPolicy))
+  if (url.protocol !== 'https:' && !httpAllowed) return undefined
   return url.href.replace(/\/$/, '')
 }
 

@@ -593,8 +593,15 @@ export function createKnowledgeChunkedUploadOps(
     actor: ChunkedUploadActor,
     person?: User,
     authorizeCommit?: (session: { spaceId: string; relPath: string; targetKind: 'document' | 'submission' }) => Promise<void>,
+    declaredSha256?: string,
   ): Promise<ChunkedUploadCompleteResult> {
     assertValidUploadId(uploadId)
+    const completeSha = declaredSha256 !== undefined && declaredSha256.trim() !== ''
+      ? declaredSha256.trim().toLowerCase()
+      : undefined
+    if (completeSha !== undefined && !SHA256_RE.test(completeSha)) {
+      throw new HttpError(400, 'invalid_sha256', 'sha256 must be a 64-character hex digest')
+    }
     const now = Date.now()
     const claimOutcome = await db.transaction(async (tx) => {
       const lockSuffix = tx.engine === 'postgres' ? ' FOR UPDATE' : ''
@@ -690,6 +697,9 @@ export function createKnowledgeChunkedUploadOps(
         }
         if (row.expected_sha256 !== null && row.expected_sha256 !== '' && assembled.sha256 !== row.expected_sha256.toLowerCase()) {
           throw new HttpError(400, 'kb_checksum_mismatch', 'assembled file sha256 does not match expectedSha256')
+        }
+        if (completeSha !== undefined && assembled.sha256 !== completeSha) {
+          throw new HttpError(400, 'kb_checksum_mismatch', 'assembled file sha256 does not match sha256')
         }
 
         const claimCompletingInTx = async (tx: Db, txNow: number): Promise<void> => {

@@ -59,7 +59,7 @@ async function main(): Promise<void> {
     maxCpus: envInt('DSMATRIX_ORCHESTRATOR_MAX_CPUS', 8, 1, 64),
     maxDiskQuotaBytes: envInt('DSMATRIX_ORCHESTRATOR_MAX_DISK_MB', 20480, 256, 512000) * 1024 * 1024,
     maxPidsLimit: envInt('DSMATRIX_ORCHESTRATOR_MAX_PIDS', 512, 64, 4096),
-    readyTimeoutMs: envInt('DSMATRIX_ORCHESTRATOR_READY_TIMEOUT_MS', 30000, 1000, 120000),
+    readyTimeoutMs: envInt('DSMATRIX_ORCHESTRATOR_READY_TIMEOUT_MS', 60000, 1000, 180000),
   }
 
   const driverNameRaw = (process.env['DSMATRIX_ORCHESTRATOR_DRIVER']?.trim().toLowerCase() || 'docker') as OrchestratorDriverName

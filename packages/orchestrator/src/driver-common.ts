@@ -149,7 +149,7 @@ export function probeWorkspaceHttpOnce(
     // which upstream dsh web's DNS-rebinding fence rejects with 403.
     const req = transport.request({
       protocol: target.protocol,
-      hostname: target.hostname,
+      hostname: target.hostname.replace(/^\[|\]$/gu, ''),
       port: target.port,
       path: target.pathname + target.search,
       method: 'GET',

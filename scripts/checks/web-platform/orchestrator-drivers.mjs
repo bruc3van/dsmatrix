@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { createDockerDriver, createKubernetesDriver, createOrchestratorClient, createOrchestratorServer } from '@dsmatrix/orchestrator'
-import { defaultWorkspaceVolumeRef, isWorkspaceReadyProbeStatus, probeWorkspaceHttpOnce, VOLUME_REF_RE } from '../../../packages/orchestrator/src/driver-common.ts'
+import { defaultWorkspaceVolumeRef, isWorkspaceReadyProbeStatus, probeWorkspaceHttpOnce, VOLUME_REF_RE, waitForEndpointReady } from '../../../packages/orchestrator/src/driver-common.ts'
 import { ORCHESTRATOR_TOKEN } from './harness.mjs'
 
 export function registerOrchestratorDriversTests() {
@@ -805,6 +805,28 @@ export function registerOrchestratorDriversTests() {
         }),
         /lastProbe=HTTP 403/u,
       )
+
+      // Verify waitForEndpointReady forwards trustedHost and IPv6 endpoints strip brackets before http.request.
+      await waitForEndpointReady(wsEndpoint, '/', 1_000, undefined, undefined, 'dsmatrix.example:8080')
+      const ipv6Stub = createServer((req, res) => {
+        res.writeHead(String(req.headers.host ?? '') === 'dsmatrix.example:8080' ? 401 : 403)
+        res.end()
+      })
+      try {
+        await new Promise((ok, fail) => {
+          ipv6Stub.once('error', fail)
+          ipv6Stub.listen(0, '::1', ok)
+        })
+        const ipv6Endpoint = `http://[::1]:${String(ipv6Stub.address().port)}`
+        const ipv6Probe = await probeWorkspaceHttpOnce(ipv6Endpoint, '/', { trustedHost: 'dsmatrix.example:8080' })
+        assert.equal(ipv6Probe.status, 401)
+        assert.equal(ipv6Probe.ready, true)
+      } catch (ipv6Err) {
+        if (ipv6Err?.code !== 'EADDRNOTAVAIL' && ipv6Err?.code !== 'EAFNOSUPPORT') throw ipv6Err
+      } finally {
+        ipv6Stub.closeAllConnections?.()
+        if (ipv6Stub.listening) await new Promise((ok) => ipv6Stub.close(ok))
+      }
     } finally {
       dockerStub.closeAllConnections?.()
       workspaceStub.closeAllConnections?.()

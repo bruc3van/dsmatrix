@@ -3,7 +3,7 @@ import { parseBoundedInt } from '../app-helpers.ts'
 import { sendCsv } from '../csv.ts'
 import { cancelResponseBody, type Context, HttpError, readBoundedText, readJson, type Router, sendJson } from '../http.ts'
 import { createMetering, localDay, type Metering } from '../metering.ts'
-import { extractOutboundHostPort, isOutboundBlockedError, outboundGuardOptions, safeOutboundFetch } from '../outbound-guard.ts'
+import { extractOutboundHostPort, isOutboundBlockedError, outboundGuardOptions, resolveOutboundPolicyMode, safeOutboundFetch } from '../outbound-guard.ts'
 
 export function registerGatewayUsageRoutes(router: Router, app: AppContext): void {
   const { config, db, fetchImpl, sealer, store, metering } = app
@@ -42,6 +42,7 @@ export function registerGatewayUsageRoutes(router: Router, app: AppContext): voi
       upstreams: await metering.upstreams(),
       models: await metering.models(),
       outboundPolicy: {
+        mode: resolveOutboundPolicyMode(config),
         allowPrivateEndpoints: config.allowPrivateEndpoints === true,
         allowedPrivateHosts: [...(config.allowedPrivateHosts ?? [])],
       },

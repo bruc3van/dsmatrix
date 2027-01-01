@@ -26,6 +26,17 @@ function parseOptionalTags(value: unknown, normalize: (raw: unknown) => string[]
   return normalize(value)
 }
 
+async function readOptionalCompleteSha256(req: Context['req']): Promise<string | undefined> {
+  const body = await readJsonObject(req, 64_000)
+  const sha = parseOptionalString(body['sha256'], 'invalid_sha256')?.trim().toLowerCase()
+  const expectedSha = parseOptionalString(body['expectedSha256'], 'invalid_sha256')?.trim().toLowerCase()
+  if (sha !== undefined && sha !== '' && expectedSha !== undefined && expectedSha !== '' && sha !== expectedSha) {
+    throw new HttpError(400, 'kb_checksum_mismatch', 'sha256 and expectedSha256 do not match')
+  }
+  const chosen = sha !== undefined && sha !== '' ? sha : (expectedSha !== undefined && expectedSha !== '' ? expectedSha : undefined)
+  return chosen
+}
+
 function canManageKbSpaceContent(me: Admin, caps: AdminCapabilities, spaceId: string): boolean {
   return me.role !== 'auditor' && me.role !== 'secadmin' && (caps.canManageKbGlobal || caps.managedSpaceIds.includes(spaceId))
 }
@@ -223,6 +234,7 @@ export function registerKnowledgeUploadRoutes(
     const { person, runId } = await authenticateKnowledgeToken(ctx, true, { write: true })
     assertNotRunKnowledgeToken(runId)
     const uploadId = ctx.params['uploadId'] ?? ''
+    const completeSha256 = await readOptionalCompleteSha256(ctx.req)
     const result = await knowledgeStore.completeChunkedUpload(
       uploadId,
       { actorType: 'user', userId: person.id },
@@ -258,6 +270,7 @@ export function registerKnowledgeUploadRoutes(
           throw error
         }
       },
+      completeSha256,
     )
     if (result.targetKind === 'submission') {
       await store.audit({
@@ -393,6 +406,7 @@ export function registerKnowledgeUploadRoutes(
     const { me, caps } = await requireConsoleSession(ctx)
     if (me.role === 'auditor') throw new HttpError(403, 'read_only')
     const uploadId = ctx.params['uploadId'] ?? ''
+    const completeSha256 = await readOptionalCompleteSha256(ctx.req)
     const result = await knowledgeStore.completeChunkedUpload(
       uploadId,
       { actorType: 'admin', userId: me.id },
@@ -402,6 +416,7 @@ export function registerKnowledgeUploadRoutes(
           throw new HttpError(403, 'kb_forbidden', 'manage permission required')
         }
       },
+      completeSha256,
     )
     if (result.targetKind === 'document') {
       await store.audit({

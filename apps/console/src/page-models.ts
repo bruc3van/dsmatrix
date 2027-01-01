@@ -956,7 +956,7 @@ function modelDialog(
       pickerHelp.data = tf('提供 {n} 个模型，选择后自动填充名称与参考单价', { n: result.models.length })
     } else {
       picker.replaceChildren(pickerButton, h('option', { value: '' }, t('获取失败，可手动填写')))
-      pickerHelp.data = result.ok ? t('服务商未返回模型列表，请手动填写') : tf('无法连接服务商（{reason}），请手动填写', { reason: result.error ?? 'HTTP ' + String(result.status ?? '') })
+      pickerHelp.data = result.ok ? t('服务商未返回模型列表，请手动填写') : tf('无法连接服务商（{reason}），请手动填写', { reason: formatUpstreamProbeError(result) })
     }
   }
   if (draft.upstreamId) void loadOffered()

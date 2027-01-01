@@ -20,7 +20,7 @@ import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
 import { costOf, periodWindow, tokensFrom } from '../apps/server/src/metering.ts'
 import { migrate } from '../apps/server/src/migrations.ts'
-import { parseAllowedPrivateHosts } from '../apps/server/src/outbound-guard.ts'
+import { assertSafeOutboundUrl, isCloudMetadataIp, isHostInPrivateAllowlist, parseAllowedPrivateHosts } from '../apps/server/src/outbound-guard.ts'
 import { PLAIN_CODEC, ServerSession } from '../src/pro/enterprise/server-session.ts'
 
 // Calendar windows follow the organisation's time zone: 2026-11-15 10:00 in Shanghai is a Sunday.
@@ -1030,22 +1030,39 @@ try {
     console.log('✓ usage summary activeMembers excludes disabled accounts while retaining historical totals.people')
   }
 
-  // Verify DSMATRIX_ALLOWED_PRIVATE_HOSTS fine-grained SSRF allowlist (host:port scoping, metadata block, catalog policy, probe diagnostics).
+  // Verify DSMATRIX_ALLOWED_PRIVATE_HOSTS, DSMATRIX_OUTBOUND_POLICY=intranet, IPv6 metadata guards, and .env upstream auto-allowlist.
   {
     assert.deepEqual(
-      parseAllowedPrivateHosts('Host.Docker.Internal:3425, vllm.internal., [::1]:8000, host.docker.internal:3425'),
-      ['host.docker.internal:3425', 'vllm.internal', '[::1]:8000'],
+      parseAllowedPrivateHosts('Host.Docker.Internal:3425, vllm.internal., [::1]:8000, host.docker.internal:3425, a.internal:80, b.internal:443'),
+      ['host.docker.internal:3425', 'vllm.internal', '[::1]:8000', 'a.internal:80', 'b.internal:443'],
     )
-    for (const bad of ['http://foo:8080', 'foo/path', '*.internal', 'user@foo:8080', '169.254.169.254', '169.254.169.254:80', 'foo:99999']) {
+    assert.equal(isHostInPrivateAllowlist(new URL('http://a.internal/v1'), ['a.internal:80']), true)
+    assert.equal(isHostInPrivateAllowlist(new URL('http://a.internal:8080/v1'), ['a.internal:80']), false)
+    assert.equal(isHostInPrivateAllowlist(new URL('https://b.internal/v1'), ['b.internal:443']), true)
+    assert.equal(isHostInPrivateAllowlist(new URL('http://b.internal/v1'), ['b.internal:443']), false)
+    for (const bad of [
+      'http://foo:8080', 'foo/path', 'foo\\bar', 'foo:', '[::1]:', '*.internal', 'user@foo:8080', 'foo:99999',
+      '169.254.169.254', '169.254.169.254:80', '[::ffff:169.254.169.254]', '[::ffff:a9fe:a9fe]',
+      '[::169.254.169.254]', '[::ffff:0:169.254.169.254]', '[64:ff9b::169.254.169.254]', '[2002:a9fe:a9fe::]', '[fd00:0ec2::254]',
+    ]) {
       assert.throws(() => parseAllowedPrivateHosts(bad), /DSMATRIX_ALLOWED_PRIVATE_HOSTS/, `must reject invalid entry ${bad}`)
     }
+    for (const metaIp of ['169.254.169.254', '169.254.170.2', '100.100.100.200', 'fd00:0ec2::254%eth0', '0:0:0:0:0:ffff:169.254.169.254', '::ffff:a9fe:a9fe', '64:ff9b::169.254.169.254', '2002:a9fe:a9fe::1']) {
+      assert.equal(isCloudMetadataIp(metaIp), true, `must detect metadata IP ${metaIp}`)
+    }
+    // intranet mode allows RFC1918 while strictly blocking loopback, cloud metadata, and control-plane sidecars.
+    await assert.doesNotReject(() => assertSafeOutboundUrl('http://10.1.2.3:8000/v1', { outboundPolicy: 'intranet' }))
+    await assert.rejects(() => assertSafeOutboundUrl('http://127.0.0.1:8080/v1', { outboundPolicy: 'intranet' }), /blocked_outbound_host|blocked address/u)
+    await assert.rejects(() => assertSafeOutboundUrl('http://169.254.169.254/latest', { outboundPolicy: 'intranet' }), /blocked_outbound_host|blocked address/u)
+    await assert.rejects(() => assertSafeOutboundUrl('http://orchestrator:8091/v1', { outboundPolicy: 'intranet' }), /control-plane/u)
+
     const allowedPort = upstream.address().port
     const blockedPort = vendor.address().port
+    // .env DSMATRIX_UPSTREAM_URL automatically allowlists its own host:port even without DSMATRIX_ALLOWED_PRIVATE_HOSTS.
     const scopedCfg = loadConfig({
       DSMATRIX_PUBLIC_URL: 'http://127.0.0.1', DSMATRIX_SERVER_SECRET: 'z'.repeat(40), PORT: '0', HOST: '127.0.0.1',
       DSMATRIX_TENANT_ID: 'scoped-acme', DSMATRIX_TENANT_NAME: 'Scoped Acme', DSMATRIX_DEV_LOGIN: '1',
       DSMATRIX_BOOTSTRAP_TOKEN: 'scoped-bootstrap', DSMATRIX_GATEWAY: 'direct',
-      DSMATRIX_ALLOWED_PRIVATE_HOSTS: `127.0.0.1:${String(allowedPort)}`,
       DSMATRIX_UPSTREAM_URL: `http://127.0.0.1:${String(allowedPort)}/v1`, DSMATRIX_UPSTREAM_KEY: 'sk-upstream-real',
     })
     const scopedApp = await createApp({ config: scopedCfg, db: await openDb('sqlite:' + join(work, 'scoped-server.sqlite')) })
@@ -1063,7 +1080,7 @@ try {
         return { status: res.status, body: await res.json() }
       }
       const cat = (await scopedAdmin('GET', '/admin/api/catalog')).body
-      assert.deepEqual(cat.outboundPolicy, { allowPrivateEndpoints: false, allowedPrivateHosts: [`127.0.0.1:${String(allowedPort)}`] })
+      assert.deepEqual(cat.outboundPolicy, { mode: 'public', allowPrivateEndpoints: false, allowedPrivateHosts: [`127.0.0.1:${String(allowedPort)}`] })
 
       const okProbe = (await scopedAdmin('POST', '/admin/api/catalog/upstreams/test', { baseUrl: `http://127.0.0.1:${String(allowedPort)}/v1`, apiKey: 'sk-upstream-real' })).body
       assert.equal(okProbe.ok, true, 'allowlisted host:port probe must succeed')

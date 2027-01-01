@@ -1,5 +1,6 @@
 import type { AppContext } from '../app-context.ts'
 import { normalizeOidcIssuer } from '../app-helpers.ts'
+import { resolveOutboundPolicyMode } from '../outbound-guard.ts'
 import { ATTRIBUTE_KEY_RE, CLAIM_PATH_RE, parseClaimMappings } from '../attributes.ts'
 import type { DirectoryConfig, OidcConfig } from '../config.ts'
 import { HttpError, readJson, readJsonObject, type Router, sendJson } from '../http.ts'
@@ -92,7 +93,7 @@ export function registerAdminIdentityRoutes(router: Router, app: AppContext): vo
   function parseOidcPayload(body: Record<string, unknown>, prev: OidcConfig | undefined): OidcConfig {
     const issuerRaw = typeof body['issuer'] === 'string' ? body['issuer'].trim() : ''
     const clientId = typeof body['clientId'] === 'string' ? body['clientId'].trim() : ''
-    const issuer = normalizeOidcIssuer(issuerRaw)
+    const issuer = normalizeOidcIssuer(issuerRaw, config)
     if (issuer === undefined) throw new HttpError(400, 'invalid_oidc_issuer')
     if (clientId === '') throw new HttpError(400, 'invalid_identity_config', 'Client ID is required')
     const clientSecretRaw = typeof body['clientSecret'] === 'string' ? body['clientSecret'].trim() : ''
@@ -136,6 +137,11 @@ export function registerAdminIdentityRoutes(router: Router, app: AppContext): vo
       passwordLoginEnabled: passwordLoginMode === 'all',
       passwordLoginMode,
       authHealth,
+      outboundPolicy: {
+        mode: resolveOutboundPolicyMode(config),
+        allowPrivateEndpoints: config.allowPrivateEndpoints === true,
+        allowedPrivateHosts: [...(config.allowedPrivateHosts ?? [])],
+      },
       signIn: auth.signInMethods(passwordLoginMode, 'console').map(method => ({ ...method, ...method.id !== 'dev' && method.id !== 'password' && { callbackUrl: auth.callbackUrl(method.id) } })),
       callbacks: {
         feishu: auth.callbackUrl('feishu'),

@@ -45,7 +45,17 @@ export function createAppHttpHandler(deps: WebProxyDeps, ops: WebProxyWorkspaceO
     const externalHost = pubUrl.host.toLowerCase()
 
     if (isInvalidHost(req, pubUrl)) {
-      sendJson(res, 400, { error: 'invalid_host' })
+      if (acceptsHtml(req)) {
+        sendProxyError(req, res, url, pubUrl, 400, 'invalid_host', {
+          zhTitle: '请通过正式访问地址打开',
+          enTitle: 'Open via the configured server address',
+          zhMessage: `当前访问地址与管理员配置的服务端地址（${pubUrl.origin}）不一致，请点击下方按钮前往正式地址访问。`,
+          enMessage: `The requested host does not match the configured server URL (${pubUrl.origin}). Use the official address below.`,
+          actions: [{ zhLabel: '前往正式地址', enLabel: 'Open official address', href: `${pubUrl.origin}${url.pathname}${url.search}`, primary: true }],
+        })
+      } else {
+        sendJson(res, 400, { error: 'invalid_host' })
+      }
       return true
     }
 
@@ -568,7 +578,12 @@ export function createAppHttpHandler(deps: WebProxyDeps, ops: WebProxyWorkspaceO
           done()
         }
       })
-      req.pipe(upstreamReq)
+      if ((method === 'GET' || method === 'HEAD') && req.headers['content-length'] === undefined && req.headers['transfer-encoding'] === undefined) {
+        req.resume()
+        upstreamReq.end()
+      } else {
+        req.pipe(upstreamReq)
+      }
     })
     return true
   }

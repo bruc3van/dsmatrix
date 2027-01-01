@@ -456,6 +456,26 @@ export async function runDeliveryLimitsAndChunkedUploadsPhase(_ctx) {
     assert.equal(badComplete.body.error, 'kb_checksum_mismatch')
     await adminCall('DELETE', `/admin/api/kb/uploads/${badInit.body.uploadId}`)
 
+    // M10-10 regression: sha256 passed in complete body is verified even when init omitted expectedSha256.
+    const completeShaPayload = Buffer.alloc(1024, 0x77)
+    const completeShaInit = await adminCall('POST', '/admin/api/kb/uploads', {
+      spaceId: spaceA.id,
+      relPath: 'chunked/complete-sha-check.bin',
+      totalBytes: completeShaPayload.length,
+      partSizeBytes: partSize,
+    })
+    assert.equal(completeShaInit.status, 201)
+    await adminCall('PUT', `/admin/api/kb/uploads/${completeShaInit.body.uploadId}/parts/0`, completeShaPayload)
+    const wrongCompleteSha = await adminCall('POST', `/admin/api/kb/uploads/${completeShaInit.body.uploadId}/complete`, {
+      sha256: 'f'.repeat(64),
+    })
+    assert.equal(wrongCompleteSha.status, 400)
+    assert.equal(wrongCompleteSha.body.error, 'kb_checksum_mismatch')
+    const validCompleteSha = await adminCall('POST', `/admin/api/kb/uploads/${completeShaInit.body.uploadId}/complete`, {
+      sha256: sha256Hex(completeShaPayload),
+    })
+    assert.equal(validCompleteSha.status, 201)
+
     // ── Phase 3: Client chunked submission + permission revocation at complete ─
     const subPayload = Buffer.alloc(300 * 1024, 0x62)
     const subInitRes = await fetch(base + API.knowledgeUploads, {

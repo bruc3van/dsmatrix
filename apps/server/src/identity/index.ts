@@ -26,7 +26,9 @@ export function createIdentitySources(config: ServerConfig, fetchImpl: typeof fe
     signIn.push({
       ...createOidc(config.oidc, fetchImpl, {
         allowPrivateEndpoints: config.allowPrivateEndpoints === true,
+        ...(config.outboundPolicy !== undefined ? { outboundPolicy: config.outboundPolicy } : {}),
         ...(config.allowedPrivateHosts !== undefined ? { allowedPrivateHosts: config.allowedPrivateHosts } : {}),
+        ...(config.tlsCaPem !== undefined ? { tlsCaPem: config.tlsCaPem } : {}),
       }),
       configFingerprint: identityConfigFingerprint(config.secret, config.oidc),
     })

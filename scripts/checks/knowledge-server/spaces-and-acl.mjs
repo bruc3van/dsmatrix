@@ -629,6 +629,11 @@ export async function runSpacesAndAclPhase(ctx) {
     assert.equal((await mgrCall('GET', '/admin/api/users')).status, 403)
     assert.equal((await mgrCall('GET', '/admin/api/profiles')).status, 403)
     assert.equal((await mgrCall('GET', '/admin/api/audit')).status, 403)
+    // M03-06 regression: user with canCreateKbSpace can call org-picker even before creating their first space.
+    const preCreatePicker = await mgrCall('GET', '/admin/api/kb/org-picker')
+    assert.equal(preCreatePicker.status, 200)
+    assert.equal(preCreatePicker.body.allowTenant, false)
+    assert.equal(preCreatePicker.body.users.some(u => u.id === peerB.id), false)
     const selfSpace = await mgrCall('POST', '/admin/api/kb/spaces', { name: '部门A空间', slug: 'dept-a-space' })
     assert.equal(selfSpace.status, 201)
     const selfSpace2 = await mgrCall('POST', '/admin/api/kb/spaces', { name: '超限空间', slug: 'dept-a-over' })

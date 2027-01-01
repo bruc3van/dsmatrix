@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { parseAndValidateCaPem } from '@dsmatrix/protocol'
 import { ATTRIBUTE_KEY_RE, CLAIM_PATH_RE, parseClaimMappings } from './attributes.ts'
-import { parseAllowedPrivateHosts } from './outbound-guard.ts'
+import { extractOutboundHostPort, isCloudMetadataIp, parseAllowedPrivateHosts, parseOutboundPolicyMode, type OutboundPolicyMode } from './outbound-guard.ts'
 import type { DingTalkConfig } from './identity/dingtalk.ts'
 import type { FeishuConfig } from './identity/feishu.ts'
 import type { DirectorySyncConfig } from './identity/sync.ts'
@@ -221,6 +221,7 @@ export interface ServerConfig {
   webTicketTtlSeconds: number
   /** Allow outbound market/OIDC/upstream-probe requests to loopback/private IPs (disabled by default in production). */
   allowPrivateEndpoints?: boolean
+  outboundPolicy?: OutboundPolicyMode
   allowedPrivateHosts?: readonly string[]
 }
 
@@ -335,7 +336,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   if (Buffer.byteLength(secret) < 32) throw new Error('DSMATRIX_SERVER_SECRET must be at least 32 characters')
   const gatewayKind = env['DSMATRIX_GATEWAY'] ?? 'direct'
   if (gatewayKind !== 'none' && gatewayKind !== 'litellm' && gatewayKind !== 'direct') throw new Error('DSMATRIX_GATEWAY must be none, direct or litellm')
-  const maxConcurrent = Math.max(1, Math.floor(Number(env['DSMATRIX_GATEWAY_MAX_CONCURRENT'] ?? 8)) || 8)
+  const maxConcurrent = Math.max(1, Math.floor(Number(env['DSMATRIX_GATEWAY_MAX_CONCURRENT'] ?? 16)) || 16)
   const gateway: GatewayConfig = {
     kind: gatewayKind,
     credential: env['DSMATRIX_GATEWAY_CREDENTIAL'] ?? 'DSMATRIX_ORG_GATEWAY_KEY',
@@ -427,7 +428,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     runtimePackMaxBytes: Math.min(1024, Math.max(10, days(env['DSMATRIX_RUNTIME_PACK_MAX_MB'], 512) || 512)) * 1024 * 1024,
     clientReleasesDir: env['DSMATRIX_CLIENT_RELEASES_DIR']?.trim() || defaultClientReleasesDir,
     clientReleaseMaxBytes: Math.min(2048, Math.max(10, days(env['DSMATRIX_CLIENT_RELEASE_MAX_MB'], 512) || 512)) * 1024 * 1024,
-    clientDownloadMaxConcurrent: boundedInt(env['DSMATRIX_CLIENT_DOWNLOAD_MAX_CONCURRENT'], 16, 0, 1000, 'DSMATRIX_CLIENT_DOWNLOAD_MAX_CONCURRENT'),
+    clientDownloadMaxConcurrent: boundedInt(env['DSMATRIX_CLIENT_DOWNLOAD_MAX_CONCURRENT'], 32, 0, 1000, 'DSMATRIX_CLIENT_DOWNLOAD_MAX_CONCURRENT'),
     clientDownloadRateLimitMbPerSec: boundedInt(env['DSMATRIX_CLIENT_DOWNLOAD_RATE_LIMIT_MBPS'], 0, 0, 10_000, 'DSMATRIX_CLIENT_DOWNLOAD_RATE_LIMIT_MBPS'),
     clientDownloadTotalRateLimitMbPerSec: boundedInt(env['DSMATRIX_CLIENT_DOWNLOAD_TOTAL_RATE_LIMIT_MBPS'], 0, 0, 10_000, 'DSMATRIX_CLIENT_DOWNLOAD_TOTAL_RATE_LIMIT_MBPS'),
     knowledgeDir: env['DSMATRIX_KNOWLEDGE_DIR']?.trim() || defaultKnowledgeDir,
@@ -459,9 +460,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       ...(virtualDesktopImage !== undefined ? { virtualDesktopImage } : {}),
       virtualDesktopCpus: boundedInt(env['DSMATRIX_VIRTUAL_DESKTOP_CPUS'], 2, 1, 32, 'DSMATRIX_VIRTUAL_DESKTOP_CPUS'),
       virtualDesktopMemoryBytes: boundedInt(env['DSMATRIX_VIRTUAL_DESKTOP_MEMORY_MB'], 4096, 512, 65536, 'DSMATRIX_VIRTUAL_DESKTOP_MEMORY_MB') * 1024 * 1024,
-      vncTakeoverTimeoutSeconds: boundedInt(env['DSMATRIX_VNC_TAKEOVER_TIMEOUT_SECONDS'], 300, 30, 3600, 'DSMATRIX_VNC_TAKEOVER_TIMEOUT_SECONDS'),
+      vncTakeoverTimeoutSeconds: boundedInt(env['DSMATRIX_VNC_TAKEOVER_TIMEOUT_SECONDS'], 600, 30, 3600, 'DSMATRIX_VNC_TAKEOVER_TIMEOUT_SECONDS'),
       defaultMemoryBytes: boundedInt(env['DSMATRIX_WEB_MEMORY_MB'], 2048, 256, 65536, 'DSMATRIX_WEB_MEMORY_MB') * 1024 * 1024,
-      defaultDiskQuotaBytes: boundedInt(env['DSMATRIX_WEB_DISK_QUOTA_MB'], 2048, 256, 512000, 'DSMATRIX_WEB_DISK_QUOTA_MB') * 1024 * 1024,
+      defaultDiskQuotaBytes: boundedInt(env['DSMATRIX_WEB_DISK_QUOTA_MB'], 5120, 256, 512000, 'DSMATRIX_WEB_DISK_QUOTA_MB') * 1024 * 1024,
       defaultCpus: boundedInt(env['DSMATRIX_WEB_CPUS'], 2, 1, 32, 'DSMATRIX_WEB_CPUS'),
       idleTimeoutMinutes: boundedInt(env['DSMATRIX_WEB_IDLE_MINUTES'], 30, 1, 1440, 'DSMATRIX_WEB_IDLE_MINUTES'),
       maxActivePerTenant: boundedInt(env['DSMATRIX_WEB_MAX_ACTIVE'], 50, 1, 1000, 'DSMATRIX_WEB_MAX_ACTIVE'),
@@ -485,8 +486,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       token: browserPoolToken,
       maxSessions: boundedInt(env['DSMATRIX_BROWSER_POOL_MAX_SESSIONS'], 10, 1, 500, 'DSMATRIX_BROWSER_POOL_MAX_SESSIONS'),
       maxPerUser: boundedInt(env['DSMATRIX_BROWSER_POOL_MAX_PER_USER'], 2, 1, 50, 'DSMATRIX_BROWSER_POOL_MAX_PER_USER'),
-      idleTimeoutMs: boundedInt(env['DSMATRIX_BROWSER_POOL_IDLE_TIMEOUT_MS'], 60_000, 5_000, 600_000, 'DSMATRIX_BROWSER_POOL_IDLE_TIMEOUT_MS'),
-      sessionTtlMs: boundedInt(env['DSMATRIX_BROWSER_POOL_SESSION_TTL_MS'], 120_000, 10_000, 900_000, 'DSMATRIX_BROWSER_POOL_SESSION_TTL_MS'),
+      idleTimeoutMs: boundedInt(env['DSMATRIX_BROWSER_POOL_IDLE_TIMEOUT_MS'], 180_000, 5_000, 600_000, 'DSMATRIX_BROWSER_POOL_IDLE_TIMEOUT_MS'),
+      sessionTtlMs: boundedInt(env['DSMATRIX_BROWSER_POOL_SESSION_TTL_MS'], 600_000, 10_000, 1_800_000, 'DSMATRIX_BROWSER_POOL_SESSION_TTL_MS'),
     }
   }
   const imGatewayUrl = env['DSMATRIX_IM_GATEWAY_URL']?.trim()
@@ -594,12 +595,31 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       throw new Error(`DSMATRIX_TLS_CA_FILE is invalid (${tlsCaFile}): ${err instanceof Error ? err.message : String(err)}`)
     }
   }
-  if (flag(env['DSMATRIX_ALLOW_PRIVATE_ENDPOINTS'])) {
+  const outboundPolicy = parseOutboundPolicyMode(env['DSMATRIX_OUTBOUND_POLICY'])
+  if (outboundPolicy !== undefined) {
+    config.outboundPolicy = outboundPolicy
+  }
+  if (flag(env['DSMATRIX_ALLOW_PRIVATE_ENDPOINTS']) || outboundPolicy === 'allow-all') {
     config.allowPrivateEndpoints = true
   }
-  const allowedPrivateHosts = parseAllowedPrivateHosts(env['DSMATRIX_ALLOWED_PRIVATE_HOSTS'])
-  if (allowedPrivateHosts.length > 0) {
-    config.allowedPrivateHosts = allowedPrivateHosts
+  const explicitAllowedHosts = parseAllowedPrivateHosts(env['DSMATRIX_ALLOWED_PRIVATE_HOSTS'])
+  const mergedAllowedHosts = new Set<string>(explicitAllowedHosts)
+  // Deployment-owned env endpoints (DSMATRIX_UPSTREAM_URL / LITELLM_URL / OIDC_ISSUER) are
+  // operator-configured outside the Web console; implicitly trust their host:port unless metadata.
+  for (const envEndpoint of [config.gateway.upstreamUrl, config.gateway.url, config.oidc?.issuer]) {
+    if (envEndpoint === undefined || envEndpoint === '') continue
+    const authority = extractOutboundHostPort(envEndpoint)
+    if (authority === undefined) continue
+    try {
+      const hostOnly = new URL(envEndpoint).hostname.trim().toLowerCase().replace(/^\[|\]$/gu, '')
+      if (isCloudMetadataIp(hostOnly)) continue
+    } catch (_ignore) {
+      continue
+    }
+    mergedAllowedHosts.add(authority)
+  }
+  if (mergedAllowedHosts.size > 0) {
+    config.allowedPrivateHosts = [...mergedAllowedHosts]
   }
   return config
 }

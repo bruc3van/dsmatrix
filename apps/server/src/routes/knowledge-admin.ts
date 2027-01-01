@@ -12,7 +12,7 @@ export function registerKnowledgeAdminRoutes(router: Router, app: AppContext, kb
 
   router.get('/admin/api/kb/org-picker', async (ctx) => {
     const { me, caps } = await requireConsoleSession(ctx)
-    const canPick = caps.canManageSecurity || caps.canManageKbGlobal || caps.managedSpaceIds.length > 0 || caps.consoleScope === 'full'
+    const canPick = caps.canManageSecurity || caps.canManageKbGlobal || caps.canCreateKbSpace || caps.managedSpaceIds.length > 0 || caps.consoleScope === 'full'
     if (!canPick) throw new HttpError(403, 'kb_forbidden', 'not allowed to list organization targets')
     const [allDepts, allUsers, serviceAccounts] = await Promise.all([store.departments(), store.users(), store.listServiceAccounts()])
     const activeUsers = allUsers.filter(u => u.status === 'active')

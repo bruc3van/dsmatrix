@@ -16,6 +16,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createApp } from '../apps/server/src/app.ts'
+import { normalizeOidcIssuer } from '../apps/server/src/app-helpers.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
 import { identityConfigFingerprint } from '../apps/server/src/identity/fingerprint.ts'
@@ -523,7 +524,20 @@ try {
       err => err instanceof IdentityError && err.code === 'idp_token' && err.status === 502,
       'invalid ID token must convert to 502 idp_token',
     )
-    console.log('✓ M8-5: runtime discovery validation, SSRF/DNS guards, and structured 502 error conversion verified')
+    const allowlistedOidc = createOidc({
+      issuer,
+      clientId: 'dsh-console',
+      scopes: 'openid',
+      label: 'AllowlistedPrivate',
+      trustEmail: false,
+      fetchUserInfo: false,
+    }, fetch, { allowedPrivateHosts: [new URL(issuer).host] })
+    const allowlistedAuthUrl = await allowlistedOidc.authorizeUrl({ state: 's1', nonce: 'n1', challenge: 'c1', redirectUri: 'http://127.0.0.1/cb' })
+    assert.ok(allowlistedAuthUrl.startsWith(issuer + '/authorize'), 'OIDC discovery must succeed when issuer host:port is in allowedPrivateHosts without allowPrivateEndpoints')
+    assert.equal(normalizeOidcIssuer('http://10.10.1.20:8080/realms/corp'), undefined)
+    assert.equal(normalizeOidcIssuer('http://10.10.1.20:8080/realms/corp', { outboundPolicy: 'intranet' }), 'http://10.10.1.20:8080/realms/corp')
+    assert.equal(normalizeOidcIssuer('http://10.10.1.20:8080/realms/corp', { allowedPrivateHosts: ['10.10.1.20:8080'] }), 'http://10.10.1.20:8080/realms/corp')
+    console.log('✓ M8-5: runtime discovery validation, SSRF/DNS guards, allowedPrivateHosts/intranet OIDC, and structured 502 error conversion verified')
   } finally {
     await new Promise(resolve => faultIdp.close(resolve))
   }

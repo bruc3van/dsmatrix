@@ -321,6 +321,7 @@ export interface CatalogModelRecord {
 }
 
 export interface OutboundPolicySummary {
+  mode?: 'public' | 'intranet' | 'allow-all'
   allowPrivateEndpoints: boolean
   allowedPrivateHosts: string[]
 }

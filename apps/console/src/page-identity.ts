@@ -6,7 +6,7 @@ import {
   badge, busy, button, callout, confirmAction, copyButton, empty, field, h, openDialog, pageHead, panel,
   setFieldError, skeletonList, table, tabs, timeCell, toast, type Child,
 } from './ui.ts'
-import type { ConsoleContext } from './types.ts'
+import type { ConsoleContext, OutboundPolicySummary } from './types.ts'
 
 export type ImProviderKind = 'feishu' | 'dingtalk' | 'wecom'
 type PasswordLoginMode = 'off' | 'admins_only' | 'all'
@@ -154,6 +154,7 @@ export interface IdentityInfo {
     passwordAdminCount?: number | null
     verifiedSsoAdminCount?: number | null
   } | null
+  outboundPolicy?: OutboundPolicySummary
   signIn: SignInMethodInfo[]
 }
 
@@ -174,7 +175,7 @@ export const SOURCE_LABEL: Record<string, string> = {
   oidc: 'OIDC',
 }
 
-export function isAllowedOidcIssuer(value: string): boolean {
+export function isAllowedOidcIssuer(value: string, outboundPolicy?: OutboundPolicySummary): boolean {
   let url: URL
   try {
     url = new URL(value)
@@ -188,7 +189,21 @@ export function isAllowedOidcIssuer(value: string): boolean {
   const host = url.hostname.toLowerCase()
   if (host === 'localhost' || host.endsWith('.localhost') || host === '[::1]') return true
   const octets = host.split('.')
-  return octets.length === 4 && Number(octets[0]) === 127 && octets.every(part => /^\d+$/.test(part) && Number(part) >= 0 && Number(part) <= 255)
+  if (octets.length === 4 && Number(octets[0]) === 127 && octets.every(part => /^\d+$/.test(part) && Number(part) >= 0 && Number(part) <= 255)) {
+    return true
+  }
+  if (outboundPolicy === undefined) return false
+  if (outboundPolicy.allowPrivateEndpoints || outboundPolicy.mode === 'allow-all' || outboundPolicy.mode === 'intranet') {
+    return true
+  }
+  const cleanHost = host.replace(/^\[|\]$/gu, '').replace(/\.+$/u, '')
+  const formattedHost = cleanHost.includes(':') ? `[${cleanHost}]` : cleanHost
+  const port = url.port || '80'
+  const hostWithPort = `${formattedHost}:${port}`
+  return outboundPolicy.allowedPrivateHosts.some((raw) => {
+    const allowed = raw.trim().toLowerCase()
+    return allowed === formattedHost || allowed === cleanHost || allowed === hostWithPort
+  })
 }
 
 const IM_PROVIDERS: readonly [ImProviderDef, ImProviderDef, ImProviderDef] = [
@@ -659,7 +674,7 @@ export function oidcConfigDialog(ctx: IdentityPageContext, info?: IdentityInfo |
       })
       const validateOidc = (): boolean => {
         let firstInvalid: HTMLInputElement | null = null
-        if (setFieldError(issuerInput, issuerError, !isAllowedOidcIssuer(draft.issuer.trim()) ? t('OIDC Issuer 须使用 https://；仅本机开发可使用 http:// 回环地址，且不能包含凭据、查询参数或锚点') : '')) firstInvalid ??= issuerInput
+        if (setFieldError(issuerInput, issuerError, !isAllowedOidcIssuer(draft.issuer.trim(), info?.outboundPolicy) ? t('OIDC Issuer 须使用 https://；仅本机开发或已放行的内网地址可使用 http://，且不能包含凭据、查询参数或锚点') : '')) firstInvalid ??= issuerInput
         if (setFieldError(clientIdInput, clientIdError, draft.clientId.trim() === '' ? t('请填写 Client ID') : '')) firstInvalid ??= clientIdInput
         if (firstInvalid) { firstInvalid.focus(); return false }
         return true

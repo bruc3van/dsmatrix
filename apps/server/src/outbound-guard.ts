@@ -1,9 +1,17 @@
 /**
  * Shared SSRF guard for server-initiated outbound HTTP requests (model proxy,
  * MCP proxy, market index fetches, OIDC discovery/token/userinfo, and upstream probes).
- * Blocks loopback, RFC1918, link-local, CGNAT, cloud metadata, and IPv4-mapped
- * IPv6 addresses unless explicitly allowed via `DSMATRIX_ALLOWED_PRIVATE_HOSTS`
- * (preferred, host/port-scoped) or `DSMATRIX_ALLOW_PRIVATE_ENDPOINTS=1`.
+ *
+ * Outbound policy modes (`DSMATRIX_OUTBOUND_POLICY`):
+ * - `public` (default): blocks loopback, RFC1918, link-local, CGNAT, cloud metadata,
+ *   and reserved ranges unless explicitly allowlisted via `DSMATRIX_ALLOWED_PRIVATE_HOSTS`.
+ * - `intranet`: allows RFC1918/ULA enterprise intranet targets while strictly blocking
+ *   cloud metadata IPs, loopback, link-local, unspecified addresses, and DSMatrix
+ *   control-plane sidecar hostnames (unless explicitly allowlisted).
+ * - `allow-all` (or `DSMATRIX_ALLOW_PRIVATE_ENDPOINTS=1`): allows private endpoints for
+ *   isolated offline/local-dev environments while still rejecting embedded URL credentials
+ *   and honoring custom enterprise CA (`DSMATRIX_TLS_CA_FILE`).
+ *
  * @module @dsmatrix/server/outbound-guard
  */
 
@@ -13,18 +21,25 @@ import http from 'node:http'
 import https from 'node:https'
 import net from 'node:net'
 import { Readable } from 'node:stream'
+import tls from 'node:tls'
 import { assertSafeImEndpointUrl, isBlockedIpAddress } from '@dsmatrix/im-adapters'
 import { HttpError } from './http.ts'
+
+export type OutboundPolicyMode = 'public' | 'intranet' | 'allow-all'
 
 export interface OutboundGuardOptions {
   readonly allowedProtocols?: readonly string[]
   readonly allowPrivateEndpoints?: boolean
+  readonly outboundPolicy?: OutboundPolicyMode
   readonly allowedPrivateHosts?: readonly string[]
+  readonly tlsCaPem?: string
 }
 
 export interface OutboundPolicyConfigLike {
   readonly allowPrivateEndpoints?: boolean
+  readonly outboundPolicy?: OutboundPolicyMode
   readonly allowedPrivateHosts?: readonly string[]
+  readonly tlsCaPem?: string
 }
 
 const CLOUD_METADATA_IPV4 = new Set([
@@ -33,12 +48,29 @@ const CLOUD_METADATA_IPV4 = new Set([
   '100.100.100.200',
 ])
 
-const CLOUD_METADATA_IPV6 = new Set([
-  'fd00:ec2::254',
+const INTERNAL_CONTROL_PLANE_HOSTS = new Set([
+  'localhost',
+  'postgres',
+  'dsmatrix-postgres',
+  'orchestrator',
+  'dsmatrix-orchestrator',
+  'browser-pool',
+  'dsmatrix-browser-pool',
+  'im-gateway',
+  'dsmatrix-im-gateway',
+  'server',
+  'dsmatrix-server',
+  'runner',
+  'dsmatrix-runner',
 ])
 
 function normalizeHost(rawHostname: string): string {
   return rawHostname.trim().toLowerCase().replace(/^\[|\]$/gu, '').replace(/\.+$/u, '')
+}
+
+function stripZoneId(rawIp: string): string {
+  const zoneIdx = rawIp.indexOf('%')
+  return zoneIdx >= 0 ? rawIp.slice(0, zoneIdx) : rawIp
 }
 
 function formatAuthority(cleanHost: string, port: string): string {
@@ -46,21 +78,163 @@ function formatAuthority(cleanHost: string, port: string): string {
   return port !== '' ? `${formattedHost}:${port}` : formattedHost
 }
 
+function parseIpv4Octets(ip: string): [number, number, number, number] | undefined {
+  const parts = ip.split('.')
+  if (parts.length !== 4) return undefined
+  const nums = parts.map((p) => (/^\d{1,3}$/u.test(p) ? Number(p) : -1))
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return undefined
+  return [nums[0] as number, nums[1] as number, nums[2] as number, nums[3] as number]
+}
+
+function parseIpv6Groups(raw: string): number[] | undefined {
+  const addr = stripZoneId(normalizeHost(raw))
+  const halves = addr.split('::')
+  if (halves.length > 2) return undefined
+  const parseSide = (side: string): number[] | undefined => {
+    if (side === '') return []
+    const tokens = side.split(':')
+    const out: number[] = []
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i] ?? ''
+      if (tok.includes('.')) {
+        if (i !== tokens.length - 1) return undefined
+        const octets = parseIpv4Octets(tok)
+        if (octets === undefined) return undefined
+        out.push((octets[0] << 8) | octets[1])
+        out.push((octets[2] << 8) | octets[3])
+      } else {
+        if (!/^[0-9a-f]{1,4}$/iu.test(tok)) return undefined
+        out.push(Number.parseInt(tok, 16))
+      }
+    }
+    return out
+  }
+  const left = parseSide(halves[0] ?? '')
+  if (left === undefined) return undefined
+  if (halves.length === 1) return left.length === 8 ? left : undefined
+  const right = parseSide(halves[1] ?? '')
+  if (right === undefined) return undefined
+  const missing = 8 - (left.length + right.length)
+  if (missing < 1) return undefined
+  return [...left, ...new Array<number>(missing).fill(0), ...right]
+}
+
+function groupsToIpv4(hi: number, lo: number): string {
+  return `${String((hi >> 8) & 0xff)}.${String(hi & 0xff)}.${String((lo >> 8) & 0xff)}.${String(lo & 0xff)}`
+}
+
+function extractEmbeddedIpv4FromIpv6(groups: readonly number[]): string | undefined {
+  const g0 = groups[0] as number
+  const g1 = groups[1] as number
+  const g2 = groups[2] as number
+  const g3 = groups[3] as number
+  const g4 = groups[4] as number
+  const g5 = groups[5] as number
+  const g6 = groups[6] as number
+  const g7 = groups[7] as number
+  // IPv4-mapped (::ffff:a.b.c.d)
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
+    return groupsToIpv4(g6, g7)
+  }
+  // IPv4-compatible (::a.b.c.d, excluding :: and ::1)
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && (g6 !== 0 || g7 > 1)) {
+    return groupsToIpv4(g6, g7)
+  }
+  // IPv4-translated (::ffff:0:a.b.c.d)
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) {
+    return groupsToIpv4(g6, g7)
+  }
+  // NAT64 well-known prefix (64:ff9b::/96)
+  if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+    return groupsToIpv4(g6, g7)
+  }
+  // 6to4 (2002:aabb:ccdd::/48)
+  if (g0 === 0x2002) {
+    return groupsToIpv4(g1, g2)
+  }
+  return undefined
+}
+
 export function isCloudMetadataIp(rawIp: string): boolean {
-  const ip = normalizeHost(rawIp)
+  const ip = stripZoneId(normalizeHost(rawIp))
   if (CLOUD_METADATA_IPV4.has(ip)) return true
-  if (CLOUD_METADATA_IPV6.has(ip)) return true
-  if (ip.startsWith('::ffff:')) {
-    const mapped = ip.slice('::ffff:'.length)
-    if (CLOUD_METADATA_IPV4.has(mapped)) return true
+  if (net.isIP(ip) === 6) {
+    const groups = parseIpv6Groups(ip)
+    if (groups === undefined) return true
+    // AWS IPv6 IMDS: fd00:ec2::254
+    if (
+      groups[0] === 0xfd00 && groups[1] === 0x0ec2
+      && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0 && groups[6] === 0
+      && groups[7] === 0x0254
+    ) {
+      return true
+    }
+    const embedded = extractEmbeddedIpv4FromIpv6(groups)
+    if (embedded !== undefined && CLOUD_METADATA_IPV4.has(embedded)) return true
   }
   return false
 }
 
+function isIntranetDisallowedIpv4(ip: string): boolean {
+  if (CLOUD_METADATA_IPV4.has(ip)) return true
+  const octets = parseIpv4Octets(ip)
+  if (octets === undefined) return true
+  const [a, b] = octets
+  // Unspecified (0.0.0.0/8), loopback (127.0.0.0/8), link-local (169.254.0.0/16), multicast/reserved (>=224)
+  if (a === 0 || a === 127 || (a === 169 && b === 254) || a >= 224) return true
+  return false
+}
+
+/**
+ * In `intranet` mode, allow RFC1918/ULA/CGNAT private enterprise ranges and public IPs,
+ * while strictly blocking cloud metadata, loopback, unspecified, link-local, and multicast.
+ */
+export function isIntranetDisallowedIp(rawIp: string): boolean {
+  if (isCloudMetadataIp(rawIp)) return true
+  const ip = stripZoneId(normalizeHost(rawIp))
+  const ver = net.isIP(ip)
+  if (ver === 4) return isIntranetDisallowedIpv4(ip)
+  if (ver === 6) {
+    const groups = parseIpv6Groups(ip)
+    if (groups === undefined) return true
+    const g0 = groups[0] as number
+    const g7 = groups[7] as number
+    // Unspecified (::) and loopback (::1)
+    if (g0 === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0 && groups[6] === 0 && (g7 === 0 || g7 === 1)) {
+      return true
+    }
+    // Link-local (fe80::/10), multicast (ff00::/8)
+    if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xff00) === 0xff00) return true
+    const embedded = extractEmbeddedIpv4FromIpv6(groups)
+    if (embedded !== undefined) return isIntranetDisallowedIpv4(embedded)
+    return false
+  }
+  return true
+}
+
+export function isInternalControlPlaneHost(rawHostname: string): boolean {
+  const host = normalizeHost(rawHostname)
+  if (host === '' || INTERNAL_CONTROL_PLANE_HOSTS.has(host) || host.endsWith('.localhost')) return true
+  return false
+}
+
+export function resolveOutboundPolicyMode(config: OutboundPolicyConfigLike): OutboundPolicyMode {
+  if (config.allowPrivateEndpoints === true || config.outboundPolicy === 'allow-all') return 'allow-all'
+  if (config.outboundPolicy === 'intranet') return 'intranet'
+  return 'public'
+}
+
+export function parseOutboundPolicyMode(raw: string | undefined): OutboundPolicyMode | undefined {
+  if (typeof raw !== 'string' || raw.trim() === '') return undefined
+  const lower = raw.trim().toLowerCase()
+  if (lower === 'public' || lower === 'intranet' || lower === 'allow-all') return lower
+  throw new Error(`DSMATRIX_OUTBOUND_POLICY must be public, intranet, or allow-all: ${raw}`)
+}
+
 /**
  * Parse and validate `DSMATRIX_ALLOWED_PRIVATE_HOSTS` (comma-separated `host` or
- * `host:port` entries). Fails closed on malformed entries, schemes, paths,
- * credentials, wildcards, or cloud metadata literals.
+ * `host:port` entries). Fails closed on malformed entries, schemes, paths, backslashes,
+ * trailing empty ports, credentials, wildcards, or cloud metadata literals.
  */
 export function parseAllowedPrivateHosts(raw: string | undefined): string[] {
   if (typeof raw !== 'string' || raw.trim() === '') return []
@@ -72,10 +246,12 @@ export function parseAllowedPrivateHosts(raw: string | undefined): string[] {
     if (
       entry.includes('://')
       || entry.includes('/')
+      || entry.includes('\\')
       || entry.includes('?')
       || entry.includes('#')
       || entry.includes('@')
       || entry.includes('*')
+      || entry.endsWith(':')
       || /\s/u.test(entry)
     ) {
       throw new Error(`DSMATRIX_ALLOWED_PRIVATE_HOSTS contains invalid host entry: ${entry}`)
@@ -93,7 +269,7 @@ export function parseAllowedPrivateHosts(raw: string | undefined): string[] {
     if (cleanHost === '') {
       throw new Error(`DSMATRIX_ALLOWED_PRIVATE_HOSTS contains invalid host entry: ${entry}`)
     }
-    if (net.isIP(cleanHost) !== 0 && isCloudMetadataIp(cleanHost)) {
+    if (net.isIP(stripZoneId(cleanHost)) !== 0 && isCloudMetadataIp(cleanHost)) {
       throw new Error(`DSMATRIX_ALLOWED_PRIVATE_HOSTS must not allow cloud metadata address: ${entry}`)
     }
     // Preserve explicit `:80` (which WHATWG URL strips under http://) by checking under https:// as well.
@@ -137,12 +313,48 @@ export function isHostInPrivateAllowlist(parsed: URL, allowedPrivateHosts?: read
   return false
 }
 
+function isPrivateOrIntranetHost(cleanHost: string): boolean {
+  const bare = stripZoneId(cleanHost)
+  if (net.isIP(bare) !== 0) {
+    return isBlockedIpAddress(bare)
+  }
+  return cleanHost === 'localhost'
+    || cleanHost.endsWith('.localhost')
+    || cleanHost.endsWith('.local')
+    || cleanHost.endsWith('.internal')
+    || !cleanHost.includes('.')
+}
+
+/**
+ * Determine whether a non-loopback `http://` or private-network URL is permitted
+ * by the active outbound policy (used by OIDC issuer/endpoint validation as well as HTTP egress).
+ * Public internet domains still require HTTPS unless explicitly listed in `allowedPrivateHosts`.
+ */
+export function isPrivateHttpAllowedForUrl(parsed: URL, options: OutboundPolicyConfigLike = {}): boolean {
+  if (isHostInPrivateAllowlist(parsed, options.allowedPrivateHosts)) return true
+  const mode = resolveOutboundPolicyMode(options)
+  const cleanHost = normalizeHost(parsed.hostname)
+  if (!isPrivateOrIntranetHost(cleanHost)) return false
+  if (mode === 'allow-all') return true
+  if (mode === 'intranet') {
+    if (isInternalControlPlaneHost(cleanHost)) return false
+    if (net.isIP(stripZoneId(cleanHost)) !== 0) {
+      return !isIntranetDisallowedIp(cleanHost)
+    }
+    return true
+  }
+  return false
+}
+
 export function extractOutboundHostPort(rawUrl: string): string | undefined {
   try {
     const parsed = new URL(rawUrl.trim())
     const cleanHost = normalizeHost(parsed.hostname)
     if (cleanHost === '') return undefined
-    return formatAuthority(cleanHost, parsed.port)
+    const effectivePort = parsed.port !== ''
+      ? parsed.port
+      : (parsed.protocol === 'https:' ? '443' : parsed.protocol === 'http:' ? '80' : '')
+    return formatAuthority(cleanHost, parsed.port !== '' ? parsed.port : effectivePort)
   } catch (_badUrl) {
     return undefined
   }
@@ -152,12 +364,15 @@ export function outboundGuardOptions(
   config: OutboundPolicyConfigLike,
   allowedProtocols: readonly string[] = ['https:', 'http:'],
 ): OutboundGuardOptions {
+  const mode = resolveOutboundPolicyMode(config)
   return {
     allowedProtocols,
-    allowPrivateEndpoints: config.allowPrivateEndpoints === true,
+    outboundPolicy: mode,
+    allowPrivateEndpoints: mode === 'allow-all',
     ...(config.allowedPrivateHosts !== undefined && config.allowedPrivateHosts.length > 0
       ? { allowedPrivateHosts: config.allowedPrivateHosts }
       : {}),
+    ...(config.tlsCaPem !== undefined && config.tlsCaPem !== '' ? { tlsCaPem: config.tlsCaPem } : {}),
   }
 }
 
@@ -167,6 +382,23 @@ export function assertNoEmbeddedUrlCredentials(url: URL, errorCode: string, mess
 
 export function isOutboundBlockedError(error: unknown): boolean {
   return error instanceof HttpError && (error.code === 'blocked_outbound_host' || error.code === 'invalid_url')
+}
+
+type IpCheckMode = 'allow-all' | 'allowlisted' | 'intranet' | 'public'
+
+function isIpRejected(ip: string, mode: IpCheckMode): boolean {
+  if (mode === 'allow-all') return false
+  if (mode === 'allowlisted') return isCloudMetadataIp(ip)
+  if (mode === 'intranet') return isIntranetDisallowedIp(ip)
+  return isBlockedIpAddress(stripZoneId(normalizeHost(ip)))
+}
+
+function effectiveIpCheckMode(parsed: URL, options: OutboundGuardOptions): IpCheckMode {
+  const policy = resolveOutboundPolicyMode(options)
+  if (policy === 'allow-all') return 'allow-all'
+  if (isHostInPrivateAllowlist(parsed, options.allowedPrivateHosts)) return 'allowlisted'
+  if (policy === 'intranet') return 'intranet'
+  return 'public'
 }
 
 export async function assertSafeOutboundUrl(rawUrl: string, options: OutboundGuardOptions = {}): Promise<URL> {
@@ -183,26 +415,25 @@ export async function assertSafeOutboundUrl(rawUrl: string, options: OutboundGua
   if (!allowedProtocols.includes(parsed.protocol.toLowerCase())) {
     throw new HttpError(400, 'invalid_url', `Unsupported outbound protocol: ${parsed.protocol}`)
   }
-  if (options.allowPrivateEndpoints === true) {
-    return parsed
-  }
+  const mode = effectiveIpCheckMode(parsed, options)
+  if (mode === 'allow-all') return parsed
+
   const cleanHost = normalizeHost(parsed.hostname)
-  if (isHostInPrivateAllowlist(parsed, options.allowedPrivateHosts)) {
-    if (net.isIP(cleanHost) !== 0 && isCloudMetadataIp(cleanHost)) {
-      throw new HttpError(400, 'blocked_outbound_host', 'Outbound target resolves to a cloud metadata address')
+  if (mode === 'intranet' && isInternalControlPlaneHost(cleanHost)) {
+    throw new HttpError(400, 'blocked_outbound_host', 'Outbound target points to an internal control-plane host')
+  }
+  if (mode === 'public') {
+    try {
+      // Isolate from IM-specific host allowlist env so generic outbound requests never inherit IM exceptions.
+      assertSafeImEndpointUrl(parsed.href, { allowedProtocols, allowFromEnvList: '' })
+    } catch (err) {
+      const code = err instanceof Error ? err.message : 'blocked_outbound_host'
+      throw new HttpError(400, 'blocked_outbound_host', `Outbound target blocked by SSRF guard: ${code}`)
     }
-    return parsed
   }
-  try {
-    // Isolate from IM-specific host allowlist env so generic outbound requests never inherit IM exceptions.
-    assertSafeImEndpointUrl(parsed.href, { allowedProtocols, allowFromEnvList: '' })
-  } catch (err) {
-    const code = err instanceof Error ? err.message : 'blocked_outbound_host'
-    throw new HttpError(400, 'blocked_outbound_host', `Outbound target blocked by SSRF guard: ${code}`)
-  }
-  if (net.isIP(cleanHost) !== 0) {
-    if (isBlockedIpAddress(cleanHost)) {
-      throw new HttpError(400, 'blocked_outbound_host', 'Outbound target resolves to a private or reserved address')
+  if (net.isIP(stripZoneId(cleanHost)) !== 0) {
+    if (isIpRejected(cleanHost, mode)) {
+      throw new HttpError(400, 'blocked_outbound_host', 'Outbound target resolves to a blocked address')
     }
     return parsed
   }
@@ -216,14 +447,14 @@ export async function assertSafeOutboundUrl(rawUrl: string, options: OutboundGua
     throw new HttpError(400, 'blocked_outbound_host', 'Outbound hostname resolved to no addresses')
   }
   for (const entry of addresses) {
-    if (isBlockedIpAddress(entry.address)) {
-      throw new HttpError(400, 'blocked_outbound_host', 'Outbound hostname resolves to a private or reserved address')
+    if (isIpRejected(entry.address, mode)) {
+      throw new HttpError(400, 'blocked_outbound_host', 'Outbound hostname resolves to a blocked address')
     }
   }
   return parsed
 }
 
-function createPinnedLookup(allowPrivate: boolean): net.LookupFunction {
+function createPinnedLookup(mode: IpCheckMode): net.LookupFunction {
   return (hostname, options, callback) => {
     const cleanHost = normalizeHost(hostname)
     const wantAll = options.all === true
@@ -237,7 +468,7 @@ function createPinnedLookup(allowPrivate: boolean): net.LookupFunction {
         return
       }
       for (const entry of addresses) {
-        if (allowPrivate ? isCloudMetadataIp(entry.address) : isBlockedIpAddress(entry.address)) {
+        if (isIpRejected(entry.address, mode)) {
           callback(new HttpError(400, 'blocked_outbound_host', 'Outbound hostname resolves to a blocked address'), wantAll ? [] : '', 0)
           return
         }
@@ -254,7 +485,8 @@ function createPinnedLookup(allowPrivate: boolean): net.LookupFunction {
 
 /**
  * Outbound HTTP request helper that binds DNS SSRF validation directly to socket
- * connection establishment (no DNS rebinding TOCTOU) and refuses 3xx redirects.
+ * connection establishment (no DNS rebinding TOCTOU), refuses 3xx redirects, and
+ * honors an optional custom enterprise root CA (`tlsCaPem`) on HTTPS targets.
  * When callers pass a custom `fetchImpl` (e.g. local protocol stub in tests), it
  * validates the URL via `assertSafeOutboundUrl` and delegates with `redirect: 'error'`.
  */
@@ -266,15 +498,16 @@ export async function safeOutboundFetch(
 ): Promise<Response> {
   const allowedProtocols = options.allowedProtocols ?? ['https:', 'http:']
   const parsed = await assertSafeOutboundUrl(rawUrl, { ...options, allowedProtocols })
-  if (baseFetch !== fetch || options.allowPrivateEndpoints === true) {
+  const mode = effectiveIpCheckMode(parsed, options)
+  const isHttps = parsed.protocol === 'https:'
+  const hasCustomCa = isHttps && typeof options.tlsCaPem === 'string' && options.tlsCaPem.trim() !== ''
+  if (baseFetch !== fetch || (mode === 'allow-all' && !hasCustomCa)) {
     return baseFetch(parsed.href, { ...init, redirect: init.redirect === 'manual' ? 'manual' : 'error' })
   }
-  const allowlistedPrivate = isHostInPrivateAllowlist(parsed, options.allowedPrivateHosts)
   const cleanHost = normalizeHost(parsed.hostname)
-  if (net.isIP(cleanHost) !== 0 && (allowlistedPrivate ? isCloudMetadataIp(cleanHost) : isBlockedIpAddress(cleanHost))) {
-    throw new HttpError(400, 'blocked_outbound_host', 'Outbound target resolves to a private or reserved address')
+  if (net.isIP(stripZoneId(cleanHost)) !== 0 && isIpRejected(cleanHost, mode)) {
+    throw new HttpError(400, 'blocked_outbound_host', 'Outbound target resolves to a blocked address')
   }
-  const isHttps = parsed.protocol === 'https:'
   const requester = isHttps ? https.request : http.request
   const reqHeaders: Record<string, string> = {}
   if (init.headers !== undefined) {
@@ -311,8 +544,9 @@ export async function safeOutboundFetch(
       path: parsed.pathname + parsed.search,
       method: init.method ?? 'GET',
       headers: reqHeaders,
-      lookup: createPinnedLookup(allowlistedPrivate),
-      ...(isHttps && net.isIP(cleanHost) === 0 ? { servername: cleanHost } : {}),
+      ...(mode !== 'allow-all' ? { lookup: createPinnedLookup(mode) } : {}),
+      ...(isHttps && net.isIP(stripZoneId(cleanHost)) === 0 ? { servername: cleanHost } : {}),
+      ...(hasCustomCa ? { ca: [...tls.rootCertificates, options.tlsCaPem as string] } : {}),
     }, (res) => {
       activeRes = res
       const status = res.statusCode ?? 0
