@@ -304,7 +304,11 @@ export function registerAdminUsersOrgRoutes(router: Router, app: AppContext): vo
     if (me.role === 'auditor') throw new HttpError(403, 'read_only')
     if (!caps.canManageSystem && !caps.canManageSecurity) throw new HttpError(403, 'system_role_required')
     const body = await readJson(ctx.req) as { name?: unknown; email?: unknown; role?: unknown; departmentId?: unknown; attributes?: unknown; password?: unknown; mustChangePassword?: unknown; canCreateKbSpace?: unknown }
-    const role = (ROLES as readonly unknown[]).includes(body.role) ? body.role as Role : 'member'
+    let role: Role = 'member'
+    if (body.role !== undefined && body.role !== null && body.role !== '') {
+      if (!(ROLES as readonly unknown[]).includes(body.role)) throw new HttpError(400, 'invalid_role')
+      role = body.role as Role
+    }
     const canCreateKbSpace = body.canCreateKbSpace === true
     if ((role !== 'member' || canCreateKbSpace || (body.password !== undefined && body.password !== '')) && !caps.canManageSecurity) {
       throw new HttpError(403, 'security_role_required', 'Security administrator permission is required to assign roles, passwords, or space creation privileges.')

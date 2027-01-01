@@ -402,6 +402,7 @@ export const EN_UX_OVERVIEW: Record<string, string> = {
   '已存在同名场景包，请使用其他名称': 'A profile with this name already exists. Choose a different name.',
   '未找到该成员': 'Member not found',
   '邮箱格式不正确，例如 name@example.com': 'Enter a valid email address, such as name@example.com',
+  '成员角色无效，请选择有效的角色': 'Invalid member role. Choose a valid role.',
   '姓名、邮箱和部门由企业通讯录同步，请在企业通讯录中修改': 'Name, email, and department sync from your company directory. Update them there.',
   '尚未接入企业通讯录': 'No company directory is connected',
   '该邮箱已被其他成员使用': 'This email address is already in use by another member',

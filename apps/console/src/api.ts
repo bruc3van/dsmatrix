@@ -505,6 +505,7 @@ const ALL_ERROR_DESCRIPTIONS: Record<string, string> = {
   user_not_found: t('未找到该成员'),
   invalid_name: t('请填写姓名'),
   invalid_email: t('邮箱格式不正确，例如 name@example.com'),
+  invalid_role: t('成员角色无效，请选择有效的角色'),
   managed_by_directory: t('姓名、邮箱和部门由企业通讯录同步，请在企业通讯录中修改'),
   no_directory: t('尚未接入企业通讯录'),
   email_taken: t('该邮箱已被其他成员使用'),

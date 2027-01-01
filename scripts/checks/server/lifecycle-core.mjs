@@ -770,6 +770,38 @@ try {
     assert.equal(newUser?.role, 'member')
     console.log('✓ CSV import preserves existing fields when columns are blank and counts actual changes')
   }
+  // POST /admin/api/users rejects non-empty invalid role values with 400 invalid_role instead of silently downgrading to member.
+  {
+    for (const badRole of ['kb_manager', 'Admin', 'superadmin', ' ', 123, true]) {
+      const badRes = await admin('POST', '/admin/api/users', { name: 'BadRole', email: 'badrole@acme.example', role: badRole }, adaCookie)
+      assert.deepEqual([badRes.status, badRes.body.error], [400, 'invalid_role'], `POST /admin/api/users must reject invalid role ${JSON.stringify(badRole)}`)
+    }
+    assert.equal(await app.store.userByEmail('badrole@acme.example'), undefined, 'invalid role must not create a user')
+
+    const auditorBadRole = await admin('POST', '/admin/api/users', { name: 'AudBad', email: 'audbad@acme.example', role: 'kb_manager' }, auditorCookie)
+    assert.deepEqual([auditorBadRole.status, auditorBadRole.body.error], [403, 'read_only'], 'auditor passing invalid role must still receive 403 read_only before body validation')
+    assert.equal(await app.store.userByEmail('audbad@acme.example'), undefined, 'auditor rejected request must not create a user')
+
+    const sysUser = (await admin('POST', '/admin/api/users', { name: 'SysOnly', email: 'sysonly@acme.example', role: 'sysadmin' }, adaCookie)).body
+    const sysCookie = 'dsmatrix_console=' + await app.auth.consoleSession(await app.store.user(sysUser.id))
+    const sysBadRole = await admin('POST', '/admin/api/users', { name: 'SysBad', email: 'sysbad@acme.example', role: 'kb_manager' }, sysCookie)
+    assert.deepEqual([sysBadRole.status, sysBadRole.body.error], [400, 'invalid_role'], 'sysadmin passing invalid role must get 400 invalid_role instead of silently creating member')
+    assert.equal(await app.store.userByEmail('sysbad@acme.example'), undefined, 'sysadmin invalid role must not create a user')
+
+    const sysPrivRole = await admin('POST', '/admin/api/users', { name: 'SysPriv', email: 'syspriv@acme.example', role: 'secadmin' }, sysCookie)
+    assert.deepEqual([sysPrivRole.status, sysPrivRole.body.error], [403, 'security_role_required'], 'sysadmin assigning valid privileged role must receive 403 security_role_required')
+    assert.equal(await app.store.userByEmail('syspriv@acme.example'), undefined, 'sysadmin privileged role rejection must not create a user')
+
+    const emptyStrRole = await admin('POST', '/admin/api/users', { name: 'EmptyRole', email: 'emptyrole@acme.example', role: '' }, sysCookie)
+    assert.equal(emptyStrRole.status, 200)
+    assert.equal(emptyStrRole.body.role, 'member')
+
+    const nullRole = await admin('POST', '/admin/api/users', { name: 'NullRole', email: 'nullrole@acme.example', role: null }, sysCookie)
+    assert.equal(nullRole.status, 200)
+    assert.equal(nullRole.body.role, 'member')
+    console.log('✓ POST /admin/api/users rejects non-empty invalid roles with 400 invalid_role and defaults omitted/empty role to member')
+  }
+
   // ---- joining from the client's settings, as a new member ----
   assert.equal((await admin('POST', '/admin/api/users', { name: 'Jo', email: 'jo@acme.example' }, adaCookie)).status, 200)
   assert.equal((await admin('PUT', '/admin/api/skills/review', { title: 'Review', distribution: 'optional', files: { 'SKILL.md': '# Review\n' } }, adaCookie)).status, 200)
