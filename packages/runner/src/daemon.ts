@@ -20,8 +20,9 @@ import type { BuiltinPluginEntries } from '@dsmatrix/runtime-reconciler'
 import { executeLeasedRun, postRunnerSignedJson, pruneStaleRunDirectories, redactErrorSummary, type ExecuteRunResult, type SpawnSpec } from './executor.ts'
 import { fetchGuardedEnrollmentKeys } from './key-refresh.ts'
 import { readSealedState, writeSealedState, type RunnerPersistedState } from './seal.ts'
+import { readRunnerVersion } from './version.ts'
 
-export const RUNNER_VERSION = '0.1.0'
+export const RUNNER_VERSION = readRunnerVersion()
 
 const DAEMON_URL_QUERY_RE = /(https?:\/\/[^\s"'<>?#]+)\?[^\s"'<>#]+/giu
 const DAEMON_BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/giu

@@ -1,34 +1,23 @@
 # DSMatrix（DS矩阵）产品与架构路线图
 
-- 当前基线：已正式发布 `v2.2.0` / `console-v2.2.0`；当前开发主干 `v2.3.0-rc.14` / `console-v2.3.0-rc.14`（`PROTOCOL_VERSION = 20`，`Migration 47`，上游子模块锁定 `dsh-v0.3.0-rc.5`）
+- 当前基线：已正式发布 `v2.3.0` / `console-v2.3.0`（`PROTOCOL_VERSION = 20`，`Migration 47`，上游子模块锁定 `dsh-v0.4.0-rc.2`）
 - 关联文档：[桌面客户端架构](desktop-client-architecture.zh.md)、[统一执行节点、Web 工作台与自主任务调度技术设计](unified-execution-and-automation-design.md)、[企业安全护栏与网关防泄漏技术设计](security-guardrails-design.md)、[企业知识库模块技术设计](enterprise-knowledge-base-design.md)、[AI-Native 控制面、变更集治理与控制台原生配置整栏技术方案](ai-native-control-plane-design-2027-01-01.md)、[用户需求记录（2026-12-18）](user-requirements-2026-12-18.md)
 
 ---
 
-## 一、已交付基线（至 v2.2.0）
+## 一、已交付基线（至 v2.3.0）
 
-- **统一桌面底座与双模式隔离**：基于官方 `upstream/deepseek-harness` 桌面外壳与 7 份受控最小补丁，支持单安装包个人模式与企业模式隔离运行。
-- **企业身份治理与网关硬管控**：支持飞书、钉钉、企业微信、OIDC SSO 与账密认证，内置模型网关与远程 MCP 代理网关、入出站硬 DLP 脱敏/阻断、周期配额与并发限流、三员分立权限及租户级哈希链审计。
-- **高可用存储与端侧安全护栏**：支持 PostgreSQL 多实例咨询锁、修订广播与设备证明防重放；内置工具能力域、敏感路径读取防护、命令风险分类与外连域名检查。
-- **企业知识库一体化**：支持空间与目录级权限、员工投稿审核、硬链接/CoW 去重与分页增量同步、PostgreSQL GIN / SQLite FTS5 跨空间全文检索及 `dsmatrix_kb_search` / `dsmatrix_kb_read` 工具。
+- **统一桌面底座与双模式隔离**：基于官方 `upstream/deepseek-harness`（`dsh-v0.4.0-rc.2`）桌面外壳与 7 份受控最小补丁，支持单安装包个人模式与企业模式隔离运行，个人模式支持本地安全护栏单会话临时放行，企业模式默认启用内置 Python 运行时并支持本地优先共存。
+- **企业身份治理与网关硬管控**：支持飞书、钉钉、企业微信、OIDC SSO 与账密认证，内置模型网关与远程 MCP 代理网关、入出站硬 DLP 脱敏/阻断、周期配额与并发限流、三员分立权限及租户级哈希链审计；全链路容器镜像统一固定非 root `10001:10001`。
+- **高可用存储与端侧安全护栏**：支持 PostgreSQL 多实例咨询锁、修订广播与设备证明防重放；内置工具能力域、敏感路径读取防护、命令风险分类与外连域名检查，支持桌面操控（CUA）三态策略。
+- **企业知识库一体化**：支持部门/项目空间与目录级权限、自助项目空间管理、跨空间移动、可续传分片上传与 CAS 秒传、自动同步单文件上限与按需 `@` 物化、短时票据流式下载、硬链接/CoW 去重与分页增量同步、PostgreSQL GIN / SQLite FTS5 跨空间全文检索及 `dsmatrix_kb_search` / `dsmatrix_kb_list` / `dsmatrix_kb_read` 工具。
+- **统一执行节点、云端工作区、自主调度与多平台 IM 网关**：交付 `@dsmatrix/runtime-reconciler`、服务账号与部门私有 Runner 池（`dsmatrix-runner`）、桌面专职执行节点与急停锁存、7 类日程定时任务与产物归档、`@dsmatrix/orchestrator`（Docker + Kubernetes 双驱动）、`/app/:workspaceId/` 云端 Web 工作区（`dsmatrix-web`）、云端虚拟桌面（`dsmatrix-virtual-desktop`）与限时 HTML5 noVNC 接管、云端隔离浏览器池（`dsmatrix-browser-pool`）、独立多平台 IM 长连接网关（`dsmatrix-im-gateway`，支持微信 iLink、企微 AI Bot、飞书/Lark 与钉钉，含串行队列、入站图片与白名单文档附件、交互询问与全动作短码审批），以及 TypeScript + `esbuild` 管理控制台。
 
 ---
 
 ## 二、近期推进（P1）
 
-### 1. 统一执行节点、Web 工作台与自主任务调度（阶段零至阶段三已完成主体与工程收尾）
-
-对应设计见 [unified-execution-and-automation-design.md](unified-execution-and-automation-design.md)（协议演进 `PROTOCOL_VERSION = 14–16`，数据库演进 `Migration 36–38`）：
-
-- **已完成**：
-  - **阶段零（0.1 / 0.2）**：抽离纯 Node 对账包 `packages/runtime-reconciler`；`apps/console` 迁移至 TypeScript + `esbuild` 编译链路。
-  - **阶段一（`PROTOCOL_VERSION = 14`、`Migration 36`）**：服务账号全路径隔离、部门私有 Runner 池、定时任务与运行级双分支鉴权、独立产物 CAS、`@dsmatrix/runner`、`@dsmatrix/plugin-enterprise-host`（`telemetry`）与 `deploy/Dockerfile.runner`。
-  - **阶段二（`PROTOCOL_VERSION = 15`、`Migration 37`）**：设备码登录与无桌面服务器 Web CLI、`packages/orchestrator`（Docker + Kubernetes 双驱动）、`deploy/k8s/` 部署清单、`/app/:workspaceId/*` 反向代理与唤醒过渡页、`scheduleSync` 与跨端 `user_preferences`/`session_catalog` 同步。
-  - **阶段三（`PROTOCOL_VERSION = 16–18`、`Migration 38–40`）**：`deploy/Dockerfile.virtual-desktop`、限时鉴权远程接管、桌面客户端专职执行节点模式与紧急停止热键、`remoteApproval` + `request_human_takeover`、工作台「执行与审批」页、企业 IM Webhook 路由与按 `notify_policy` 的终态异步回推、项目知识空间自助管理、云端工作区原地升级与 `dsmatrix-browser-pool` 云端隔离浏览器服务，以及 6 份容器镜像的 CI/Release 流水线与冒烟脚本。
-  - **主干增量演进（`PROTOCOL_VERSION = 19–20`、`Migration 41–47`）**：解耦 IM 调度网关（微信 iLink、企微 AI Bot、飞书与钉钉扫码/长连接）、知识库分片上传与自动同步单文件限额、工作区卷回收状态跟踪及任务输入附件持久化。
-- **待随发版推进**：打标发布前在 `v*` / `console-v*` 正式流程汇总 `[Unreleased]` 变更日志，并评估同步官网（`dsmatrix-web`）部署与特性说明。
-
-### 2. 企业安全护栏（阶段二）
+### 1. 企业安全护栏（阶段二）
 
 详见 [security-guardrails-design.md](security-guardrails-design.md) 阶段二演进范围：
 

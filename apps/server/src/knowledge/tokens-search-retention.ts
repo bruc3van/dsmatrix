@@ -38,6 +38,14 @@ async function readDirEntriesIfExists(
     if (code === 'ENOENT' || (options?.allowNotDir === true && code === 'ENOTDIR')) {
       return []
     }
+    if (code === 'EACCES' || code === 'EPERM') {
+      console.warn(
+        '[kb-retention] failed to read directory (if upgraded from <= 2.3.0-rc.7, run: chown -R -P -h 10001:10001 /data):',
+        dirPath,
+        err,
+      )
+      return []
+    }
     console.warn('[kb-retention] failed to read directory:', dirPath, err)
     return []
   }

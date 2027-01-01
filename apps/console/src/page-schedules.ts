@@ -1,32 +1,12 @@
-import { api, errorMessage, isAbortError, queueDiagnosticMeta, runStatusMeta, scheduleKindLabel } from './api.ts'
+import { api, errorMessage, isAbortError, isApiError, queueDiagnosticMeta, runStatusMeta, scheduleKindLabel } from './api.ts'
 import { t, tf } from './i18n.ts'
 import {
   automationNavTabs, badge, busy, button, callout, checkboxCard, confirmAction, empty, field, h, openDialog, pageHead, panel, pill, readOnlyBanner, searchBox, segmentedControl, select, setFieldError, switchControl, table, timestamp, toast,
 } from './ui.ts'
-import type {
-  ConsoleContext,
-  ConsoleImBindingRecord,
-  ConsoleUserRecord,
-  ModelCatalogData,
-  QueueDiagnostic,
-  RunnerRecord,
-  ScheduledJobRecord,
-  ServiceAccountRecord,
-} from './types.ts'
+import type { ConsoleContext, ConsoleImBindingRecord, ConsoleUserRecord, ModelCatalogData, QueueDiagnostic, RunnerRecord, ScheduledJobRecord, ServiceAccountRecord } from './types.ts'
 
-interface KbSpaceLite {
-  id: string
-  name: string
-}
-
-interface SchedulePreviewResponse {
-  valid: boolean
-  error?: string
-  noFutureRunReason?: string
-  nextRuns: number[]
-  dispatch?: QueueDiagnostic
-  archivePermissionOk?: boolean
-}
+interface KbSpaceLite { id: string; name: string }
+interface SchedulePreviewResponse { valid: boolean; error?: string; noFutureRunReason?: string; nextRuns: number[]; dispatch?: QueueDiagnostic; archivePermissionOk?: boolean }
 
 function scheduleExprHint(kind: ScheduledJobRecord['schedule_kind']): { placeholder: string; hint: string } {
   switch (kind) {
@@ -1075,12 +1055,25 @@ export async function render(ctx: ConsoleContext): Promise<void> {
               notifyPolicy,
             }
             const btn = ev.currentTarget as HTMLButtonElement
+            const baseVersion = existing !== undefined ? (existing.scheduleVersion ?? existing.schedule_version) : undefined
             void busy(btn, async () => {
               if (isCreate) {
                 await api('POST', '/admin/api/schedules', payload)
                 toast(t('定时任务已创建'))
               } else {
-                await api('PUT', `/admin/api/schedules/${encodeURIComponent(existing.id)}`, payload)
+                const putBody = baseVersion !== undefined ? { ...payload, expectedScheduleVersion: baseVersion } : payload
+                try {
+                  await api('PUT', `/admin/api/schedules/${encodeURIComponent(existing.id)}`, putBody)
+                } catch (error) {
+                  if (isApiError(error) && error.code === 'schedule_conflict') {
+                    toast(errorMessage(error), 'bad')
+                    createdServiceAccountInDialog = false
+                    close(false)
+                    await ctx.refresh()
+                    return
+                  }
+                  throw error
+                }
                 toast(t('定时任务已更新'))
               }
               savedSchedule = true
@@ -1132,12 +1125,14 @@ export async function render(ctx: ConsoleContext): Promise<void> {
     togglingJobIds.add(job.id)
     swEl.disabled = true
     try {
-      await api('PUT', `/admin/api/schedules/${encodeURIComponent(job.id)}`, { enabled: next })
+      const baseVersion = job.scheduleVersion ?? job.schedule_version
+      await api('PUT', `/admin/api/schedules/${encodeURIComponent(job.id)}`, baseVersion !== undefined ? { enabled: next, expectedScheduleVersion: baseVersion } : { enabled: next })
       setVisual(next)
       toast(next ? t('定时任务已启用') : t('定时任务已暂停'))
       await ctx.refresh()
     } catch (error) {
       toast(errorMessage(error), 'bad')
+      if (isApiError(error) && error.code === 'schedule_conflict') void ctx.refresh()
     } finally {
       swEl.disabled = false
       togglingJobIds.delete(job.id)

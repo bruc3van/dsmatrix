@@ -294,6 +294,55 @@ export function registerKnowledgeAdminRoutes(router: Router, app: AppContext, kb
     })))
   })
 
+  router.get('/admin/api/kb/spaces/:id/folder-permissions', async (ctx) => {
+    const { me, caps } = await requireConsoleSession(ctx)
+    const spaceId = ctx.params['id'] ?? ''
+    if (!canReadKbSpaceContent(me, caps, spaceId)) {
+      throw new HttpError(403, 'kb_forbidden', 'access to knowledge space denied')
+    }
+    const space = await knowledgeStore.getSpaceRow(spaceId)
+    if (space === undefined) throw new HttpError(404, 'kb_space_not_found', 'knowledge space not found')
+    const permissions = await knowledgeStore.listFolderPermissions(spaceId, { includeArchived: true })
+    sendJson(ctx.res, 200, { permissions })
+  })
+
+  router.put('/admin/api/kb/spaces/:id/folder-permissions', async (ctx) => {
+    const { me, caps } = await requireConsoleSession(ctx)
+    const spaceId = ctx.params['id'] ?? ''
+    if (me.role === 'auditor') throw new HttpError(403, 'read_only')
+    if (!canManageKbSpaceContent(me, caps, spaceId)) {
+      throw new HttpError(403, 'kb_forbidden', 'manage permission required')
+    }
+    const body = await readJsonObject(ctx.req)
+    const rawPrefix = typeof body['pathPrefix'] === 'string' ? body['pathPrefix'] : ''
+    const pathPrefix = normalizeFolderPrefix(rawPrefix)
+    if (pathPrefix === '') throw new HttpError(400, 'invalid_kb_folder_path', 'pathPrefix is required')
+    if (!Array.isArray(body['userIds']) || !body['userIds'].every((item): item is string => typeof item === 'string')) {
+      throw new HttpError(400, 'invalid_kb_permission', 'userIds must be an array of user ids')
+    }
+    const rules: KbPermissionInput[] = body['userIds'].map(userId => ({
+      targetType: 'user',
+      targetId: userId,
+      permission: 'maintain',
+      pathPrefix,
+    }))
+    await knowledgeStore.replacePermissions(spaceId, rules, me.id, pathPrefix, {
+      actor: me.person,
+      isGlobalSecurityAdmin: false,
+      allowCrossDept: caps.canManageKbGlobal || caps.kbCrossDeptAllowed,
+      source: 'client_folder',
+    })
+    await store.audit({
+      actorType: 'admin',
+      actorId: me.id,
+      action: 'kb.permissions.updated',
+      target: spaceId,
+      detail: { scopePathPrefix: pathPrefix, sharerCount: rules.length, source: 'admin' },
+    })
+    const permissions = await knowledgeStore.listFolderPermissions(spaceId, { includeArchived: true })
+    sendJson(ctx.res, 200, { permissions })
+  })
+
   router.post('/admin/api/kb/spaces/:id/folders', async (ctx) => {
     const { me, caps } = await requireConsoleSession(ctx)
     const spaceId = ctx.params['id'] ?? ''

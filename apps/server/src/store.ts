@@ -7,12 +7,12 @@
  * @module @dsmatrix/server/store
  */
 
-import { createPrivateKey, type KeyObject } from 'node:crypto'
+import { createPrivateKey, randomBytes, type KeyObject } from 'node:crypto'
 import { CLIENT_VERSION_RE, generateOrganizationKey, validateProfileSpec, validateSafeLogoSvg, type AccountKind, type EnterpriseBranding, type ProfileSpec, type PublicKeyRecord } from '@dsmatrix/protocol'
 import { appendAudit, appendAuditBatch, appendAuditInTransaction, lockAuditChain, type AuditInput } from './audit.ts'
 import { MAX_USER_ATTRIBUTES, normalizeUserAttributes, parseStoredAttributes } from './attributes.ts'
 import { newId, type Sealer } from './crypto.ts'
-import { retryTransaction, type Db, type Param } from './db.ts'
+import { formatRevisionChannelPayload, retryTransaction, type Db, type Param } from './db.ts'
 import { HttpError } from './http.ts'
 import { hasMaskedMcpSecrets, restoreMaskedMcpSecrets } from './mcp-credentials.ts'
 import { LOCKOUT_DURATION_MS, MAX_FAILED_LOGIN_ATTEMPTS } from './password.ts'
@@ -332,6 +332,7 @@ export function createStore(
   let version = 0
   let tenantVersion = 0
   let tenantCache: { at: number; value: TenantRecord } | undefined
+  let lastObservedTenant: { config_revision: number; three_admin_mode: number } | undefined
   let signingKeyCache: { at: number; value: { record: PublicKeyRecord; privateKeyPem: string; privateKey: KeyObject } } | undefined
   let departmentsCache: { at: number; value: Department[] } | undefined
   let attributeKeysCache: { at: number; value: string[] } | undefined
@@ -387,7 +388,7 @@ export function createStore(
   async function emitRevisionAfterUpdate(inner: Db, reason: string, invalidate: () => void): Promise<void> {
     if (inner !== db && inner.onCommit !== undefined) {
       if (inner.engine === 'postgres') {
-        const payload = formatRevisionPayload !== undefined ? formatRevisionPayload(reason) : reason.slice(0, 64)
+        const payload = formatRevisionPayload !== undefined ? formatRevisionPayload(reason) : formatRevisionChannelPayload(tenantId, reason, randomBytes(6).toString('hex'))
         await inner.run('SELECT pg_notify($1, $2)', ['dsmatrix_rev', payload])
       }
       inner.onCommit(() => {
@@ -711,17 +712,15 @@ export function createStore(
     return updateTenant({ name: rawName })
   }
 
-  async function tenant(): Promise<TenantRecord> {
+  async function tenant(options?: { fresh?: boolean }): Promise<TenantRecord> {
     const now = Date.now()
-    if (tenantCache !== undefined && now - tenantCache.at < CACHE_TTL_MS) return tenantCache.value
+    if (options?.fresh !== true && tenantCache !== undefined && now - tenantCache.at < CACHE_TTL_MS) return tenantCache.value
     const fetchedTenantVersion = tenantVersion
-    const row = await db.get<TenantRecord>(
-      'SELECT ' + TENANT_COLUMNS + ' FROM tenants WHERE id = $1',
-      [tenantId],
-    )
+    const prev = lastObservedTenant
+    const row = await db.get<TenantRecord>('SELECT ' + TENANT_COLUMNS + ' FROM tenants WHERE id = $1', [tenantId])
     if (row === undefined) throw new Error('tenant missing')
     const normalized = normalizeTenant(row)
-    if (tenantVersion === fetchedTenantVersion) tenantCache = { at: now, value: normalized }
+    if (tenantVersion === fetchedTenantVersion) { if (prev !== undefined && (prev.config_revision !== normalized.config_revision || prev.three_admin_mode !== normalized.three_admin_mode)) invalidateCache(); lastObservedTenant = { config_revision: normalized.config_revision, three_admin_mode: normalized.three_admin_mode }; tenantCache = { at: now, value: normalized } }
     return normalized
   }
 

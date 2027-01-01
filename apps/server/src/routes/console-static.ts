@@ -36,6 +36,33 @@ export function registerConsoleStaticRoutes(router: Router, app: AppContext): vo
   router.get('/console', ({ res }) => { redirect(res, '/console/') })
   router.get('/console/', serveConsole)
   router.get('/console/:file', serveConsole)
+  async function readConsoleLogo(file: string): Promise<Buffer | undefined> {
+    const info = await lstat(file)
+    if (!info.isFile() || info.isSymbolicLink()) return undefined
+    return readFile(file)
+  }
+
+  router.get('/favicon.ico', async ({ res }) => {
+    const file = normalize(join(consoleDir, 'logo.svg'))
+    if (file.startsWith(consoleDir + sep)) {
+      let body: Buffer | undefined
+      try {
+        body = await readConsoleLogo(file)
+      } catch (_missingLogo) {
+        // Fallback to 204 when console assets are not built in minimal test setups.
+      }
+      if (body !== undefined) {
+        res.writeHead(200, {
+          'content-type': 'image/svg+xml',
+          'cache-control': 'public, max-age=3600',
+        })
+        res.end(body)
+        return
+      }
+    }
+    res.writeHead(204, { 'cache-control': 'no-store' })
+    res.end()
+  })
   router.get('/', ({ res }) => { redirect(res, '/console/') })
   router.get('/healthz', async ({ res }) => {
     await db.get('SELECT 1 AS ok')

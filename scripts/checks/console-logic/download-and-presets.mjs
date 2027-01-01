@@ -60,5 +60,24 @@ export function registerDownloadAndPresetsTests({ apiDownload, setUnauthorizedHa
       }
       console.log('✓ MCP_PRESETS RAGFlow and Dify enterprise RAG presets with identityHeaders verified')
     }
+
+    {
+      const { resolveOverviewActiveMemberCounts } = await import('../../../apps/console/src/page-overview.ts')
+      assert.deepEqual(
+        resolveOverviewActiveMemberCounts({ people: 3, activeMembers: 2 }, 2),
+        { active: 2, total: 2, inactiveOrOther: 1 },
+        'overview active member KPI must exclude disabled/other accounts from numerator',
+      )
+      assert.deepEqual(
+        resolveOverviewActiveMemberCounts({ people: 3 }, 2),
+        { active: 2, total: 2, inactiveOrOther: 1 },
+        'fallback against older servers omitting activeMembers must still clamp active <= total',
+      )
+      assert.deepEqual(
+        resolveOverviewActiveMemberCounts({ people: 1, activeMembers: 1 }, 5),
+        { active: 1, total: 5, inactiveOrOther: 0 },
+      )
+      console.log('✓ overview 30-day active member count reconciliation verified')
+    }
   })
 }

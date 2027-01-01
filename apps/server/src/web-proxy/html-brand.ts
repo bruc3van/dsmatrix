@@ -48,34 +48,53 @@ function isUpstreamFaviconLink(tag: string): boolean {
   return UPSTREAM_FAVICON_HREF_RE.test(href.trim())
 }
 
-function rewriteHeadTitle(headPart: string, targetTitle: string): string {
+function rewriteHeadTitle(headPart: string, targetTitle: string): { html: string; matched: boolean } {
   const openMatch = TITLE_OPEN_TAG_RE.exec(headPart)
-  if (openMatch === null) return headPart
+  if (openMatch === null) return { html: headPart, matched: false }
   const contentStart = openMatch.index + openMatch[0].length
   const afterOpen = headPart.slice(contentStart)
   const closeMatch = TITLE_CLOSE_TAG_RE.exec(afterOpen)
-  if (closeMatch === null) return headPart
+  if (closeMatch === null) return { html: headPart, matched: false }
   const rawInner = afterOpen.slice(0, closeMatch.index)
   const decoded = decodeBasicHtmlEntities(rawInner).trim()
   const rewritten = rewriteBrandTitle(decoded, targetTitle)
-  if (!rewritten.matched) return headPart
+  if (!rewritten.matched) return { html: headPart, matched: false }
   const closeEnd = contentStart + closeMatch.index + closeMatch[0].length
-  return `${headPart.slice(0, contentStart)}${escapeHtml(rewritten.title)}${closeMatch[0]}${headPart.slice(closeEnd)}`
+  return {
+    html: `${headPart.slice(0, contentStart)}${escapeHtml(rewritten.title)}${closeMatch[0]}${headPart.slice(closeEnd)}`,
+    matched: true,
+  }
 }
 
-export function rewriteWorkspaceHtmlBranding(html: string, branding?: EnterpriseBranding): string {
+const DEFAULT_ORGANIZATION_NAME = 'My Organisation'
+
+export function resolveWorkspaceBrandTitle(branding?: EnterpriseBranding, organization?: string): string {
+  const appName = branding?.appName?.trim()
+  if (appName) return appName
+  const orgName = organization?.trim()
+  if (orgName && orgName !== DEFAULT_ORGANIZATION_NAME) return orgName
+  return 'DSMatrix'
+}
+
+export function rewriteWorkspaceHtmlBranding(
+  html: string,
+  branding?: EnterpriseBranding,
+  organization?: string,
+  revision?: number,
+): string {
   const headEndIdx = html.search(/<\/head>/iu)
   const splitIdx = headEndIdx >= 0 ? headEndIdx : Math.min(html.length, HEAD_FALLBACK_SCAN_BYTES)
   const headPart = html.slice(0, splitIdx)
   const restPart = html.slice(splitIdx)
 
-  const targetTitle = branding?.appName?.trim() || 'DSMatrix'
+  const targetTitle = resolveWorkspaceBrandTitle(branding, organization)
   const customFavicon = branding?.logoSvg ? logoToSafeImageUrl(branding.logoSvg) : null
   const faviconHref = customFavicon ?? '/console/logo.svg'
   const isSvgFavicon = faviconHref === '/console/logo.svg' || faviconHref.startsWith('data:image/svg+xml')
   const replacementIconTag = `<link rel="icon" href="${escapeHtml(faviconHref)}"${isSvgFavicon ? ' type="image/svg+xml"' : ''} data-dsmatrix-favicon="1" />`
 
-  let nextHead = rewriteHeadTitle(headPart, targetTitle)
+  const titleResult = rewriteHeadTitle(headPart, targetTitle)
+  let nextHead = titleResult.html
 
   let insertedFavicon = false
   LINK_TAG_RE.lastIndex = 0
@@ -86,5 +105,12 @@ export function rewriteWorkspaceHtmlBranding(html: string, branding?: Enterprise
     return replacementIconTag
   })
 
-  return nextHead === headPart ? html : `${nextHead}${restPart}`
+  if (nextHead === headPart) return html
+  if (titleResult.matched && headEndIdx >= 0) {
+    const revMeta = typeof revision === 'number' && Number.isFinite(revision)
+      ? `<meta name="dsmatrix-brand-revision" content="${String(revision)}" />`
+      : ''
+    nextHead = `${nextHead}<meta name="dsmatrix-brand-name" content="${escapeHtml(targetTitle)}" />${revMeta}`
+  }
+  return `${nextHead}${restPart}`
 }

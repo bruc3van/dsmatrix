@@ -279,6 +279,7 @@ try {
   assert.ok(summary.totals.unpriced >= 3, 'calls to models without a price are counted apart, not as free')
   assert.ok(summary.totals.refused >= 1, 'refused calls are recorded too')
   assert.equal(summary.byUser.length, 1)
+  assert.equal(summary.totals.activeMembers, 1)
   const latest = (await admin('GET', '/admin/api/usage/requests?limit=1')).body[0]
   assert.deepEqual([latest.model, latest.served_model, latest.status, latest.stop_reason], ['company-chat', 'vendor-model-v2', 'ok', 'stop'])
   const csv = await (await fetch(base + '/admin/api/usage/export', { headers: { cookie } })).text()
@@ -1001,6 +1002,31 @@ try {
       idleUpstream.closeAllConnections()
       idleUpstream.close()
     }
+  }
+
+  // Verify disabled members who had requests in the last 30 days remain in totals.people
+  // but are excluded from totals.activeMembers so the overview KPI numerator never exceeds active staff.
+  {
+    const bob = (await admin('POST', '/admin/api/users', { name: 'Bob-Active', email: 'bob-active@acme.example' })).body
+    const carol = (await admin('POST', '/admin/api/users', { name: 'Carol-Disabled', email: 'carol-disabled@acme.example' })).body
+    const bobSession = new ServerSession({ enrollment, home: join(work, 'bob-active'), secrets: PLAIN_CODEC, openBrowser: browserFor(bob.email), clientVersion: '1.0.0', signInTimeoutMs: 3000 })
+    const carolSession = new ServerSession({ enrollment, home: join(work, 'carol-disabled'), secrets: PLAIN_CODEC, openBrowser: browserFor(carol.email), clientVersion: '1.0.0', signInTimeoutMs: 3000 })
+    await bobSession.signIn()
+    await carolSession.signIn()
+    const bobKey = (await bobSession.fetchDesiredState()).credentials.DSMATRIX_ORG_GATEWAY_KEY
+    const carolKey = (await carolSession.fetchDesiredState()).credentials.DSMATRIX_ORG_GATEWAY_KEY
+    const beforePeople = (await admin('GET', '/admin/api/usage/summary')).body.totals.people
+    const beforeActive = (await admin('GET', '/admin/api/usage/summary')).body.totals.activeMembers
+    await (await llm(bobKey, 'chat/completions', { model: 'deepseek-chat', messages: [{ role: 'user', content: 'hi' }] })).text()
+    await (await llm(carolKey, 'chat/completions', { model: 'deepseek-chat', messages: [{ role: 'user', content: 'hi' }] })).text()
+    const disableCarol = await admin('PATCH', '/admin/api/users/' + carol.id, { status: 'disabled' })
+    assert.equal(disableCarol.status, 200)
+    const afterDisableSummary = (await admin('GET', '/admin/api/usage/summary')).body
+    assert.equal(afterDisableSummary.totals.people, beforePeople + 2, 'totals.people retains historical count including disabled account')
+    assert.equal(afterDisableSummary.totals.activeMembers, beforeActive + 1, 'totals.activeMembers must exclude disabled account')
+    const activeHumans = (await admin('GET', '/admin/api/users')).body.filter(u => u.status === 'active').length
+    assert.ok(afterDisableSummary.totals.activeMembers <= activeHumans, 'activeMembers must never exceed active human member count')
+    console.log('✓ usage summary activeMembers excludes disabled accounts while retaining historical totals.people')
   }
 } finally {
   await app.close()

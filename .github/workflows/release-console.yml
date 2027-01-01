@@ -92,6 +92,11 @@ jobs:
             echo "apps/console/package.json version ($CONSOLE_VERSION) does not match tag version ($VERSION)" >&2
             exit 1
           fi
+          RUNNER_VERSION="$(node -e "console.log(JSON.parse(require('fs').readFileSync('packages/runner/package.json','utf8')).version)")"
+          if [[ "$RUNNER_VERSION" != "$VERSION" ]]; then
+            echo "packages/runner/package.json version ($RUNNER_VERSION) does not match tag version ($VERSION)" >&2
+            exit 1
+          fi
 
           PRERELEASE=false
           [[ "$VERSION" == *-* ]] && PRERELEASE=true

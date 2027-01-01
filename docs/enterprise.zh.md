@@ -425,6 +425,11 @@ DSMatrix 不向后兼容旧版服务端环境变量、加密 salt、旧版客户
 - **常规升级流程**：备份数据库与 `/data` 持久卷后拉取新镜像重启服务端，启动时自动执行增量数据库迁移（例如 Migration 27）；协议版本保持 `PROTOCOL_VERSION = 9` 时，常规 HTTPS 部署下服务端与桌面端可独立升级。若启用内网 HTTP 签名更新或 `DSMATRIX_TLS_CA_FILE`，须先升级服务端，再升级桌面客户端（`v2.0.5` 及更早客户端须手动覆盖升级一次或经 HTTPS 反向代理过渡）。
 - **PostgreSQL 单语句超时保护**：PostgreSQL 连接池默认设置 `statement_timeout = 60000` 毫秒（启动迁移事务内自动放宽为无限制），可通过环境变量 `DSMATRIX_DB_STATEMENT_TIMEOUT_MS` 调整阈值或设为 `0` 关闭。若存在超大范围用量汇总、审计链校验或目录同步慢查询，可按需调大该值。
 - **从 `console-v2.0.5` 跨版本升级至 `console-v2.0.6+`**：Docker 镜像与 `deploy/docker-compose.yml` 已将 `DSMATRIX_KNOWLEDGE_DIR` 默认指向 `/data/knowledge-blobs`。如原 PostgreSQL 容器曾将知识库文件写入相对路径 `./data/knowledge-blobs`，升级前须先迁移目录至持久卷挂载路径或显式将 `DSMATRIX_KNOWLEDGE_DIR` 固定为原路径。
+
+- **从 `<= console-v2.3.0-rc.7` 原地升级至 UID `10001:10001`**：服务端与全部执行面容器镜像已将运行用户固定为非 root `10001:10001`（历史 Alpine 默认 `adduser -S` 为 `100:101`）。使用官方 `deploy/docker-compose.yml` 或 `deploy/offline/compose.yaml` 升级时，一次性最小权限初始化容器 `server-data-init` 与 `runner-data-init` 会通过 `find ... -xdev \( ! -user 10001 -o ! -group 10001 \) -exec chown -h 10001:10001 {} +` 仅在本地命名卷同一文件系统内完成增量属主迁移（不跟随符号链接、不跨越挂载点）。若在 `/data` 下单独挂载了外挂盘或 NAS 子挂载点，或沿用自定义 Compose、独立 `docker run` 或既有 Kubernetes PVC 原地升级，请先停止旧容器并按挂载点分别执行一次迁移后再启动新版：
+  - Docker Compose（未启用 `server-data-init`）：`docker compose run --rm --user 0:0 --entrypoint sh server -c 'chown -R -P -h 10001:10001 /data'`
+  - 独立容器 / 持久卷：`docker run --rm --user 0:0 -v <volume>:/data --entrypoint sh <server-image> -c 'chown -R -P -h 10001:10001 /data'`
+  - 宿主机绑定目录 / K8s PVC：`chown -R -P -h 10001:10001 <data-dir>`（`runner-data` 同理）
 - **回滚前提**：未开启三员分立模式且未在 `kb_permissions` 中写入 `manage` 权限时，可直接回滚至 `console-v2.0.6`。若已启用上述能力，回滚前须先在数据库中将 `sysadmin` / `secadmin` 角色还原为 `admin`，并清理 `kb_permissions.permission = 'manage'` 记录；若从旧备份恢复数据库导致 `config_revision` 回退，客户端签名更新清单防重放校验会拒绝旧清单，直至服务端修订号追平客户端已见值。
 
 ## 知识库外挂盘 / NAS 部署与三员分立治理

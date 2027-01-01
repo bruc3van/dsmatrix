@@ -83,7 +83,7 @@ export function createAppHttpHandler(deps: WebProxyDeps, ops: WebProxyWorkspaceO
     if (wsPolicy !== undefined && !wsPolicy.cloudExecutionEnabled) {
       if (acceptsHtml(req)) {
         const lang = requestLang(req, url)
-        const tenant = await store.tenant()
+        const tenant = await store.tenant({ fresh: true })
         const branding = tenantBranding(tenant)
         const html = workspaceForbiddenPage({
           organization: tenant.name,
@@ -142,7 +142,7 @@ export function createAppHttpHandler(deps: WebProxyDeps, ops: WebProxyWorkspaceO
     if (workspace.pending_workspace_kind !== null && workspace.pending_workspace_kind !== undefined) {
       if (acceptsHtml(req)) {
         const lang = requestLang(req, url)
-        const tenant = await store.tenant()
+        const tenant = await store.tenant({ fresh: true })
         const branding = tenantBranding(tenant)
         const html = workspaceWakePage({
           workspaceId: workspace.id,
@@ -193,7 +193,7 @@ export function createAppHttpHandler(deps: WebProxyDeps, ops: WebProxyWorkspaceO
       })
       if (acceptsHtml(req)) {
         const lang = requestLang(req, url)
-        const tenant = await store.tenant()
+        const tenant = await store.tenant({ fresh: true })
         const branding = tenantBranding(tenant)
         const html = workspaceWakePage({
           workspaceId: workspace.id,
@@ -467,9 +467,9 @@ export function createAppHttpHandler(deps: WebProxyDeps, ops: WebProxyWorkspaceO
           }
           void (async () => {
             if (res.headersSent || res.destroyed || res.writableEnded) return
-            const tenant = await store.tenant()
+            const tenant = await store.tenant({ fresh: true })
             const branding = tenantBranding(tenant)
-            const rewritten = rewriteWorkspaceHtmlBranding(Buffer.concat(htmlChunks).toString('utf8'), branding)
+            const rewritten = rewriteWorkspaceHtmlBranding(Buffer.concat(htmlChunks).toString('utf8'), branding, tenant.name, tenant.config_revision)
             const outBuf = Buffer.from(rewritten, 'utf8')
             delete outHeaders['etag']
             delete outHeaders['last-modified']

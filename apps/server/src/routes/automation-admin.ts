@@ -133,10 +133,13 @@ export function registerAutomationAdminRoutes(router: Router, app: AppContext): 
     const safeLastRunAt = j.last_run_at !== null && isSafeScheduleEpochMs(Number(j.last_run_at))
       ? Number(j.last_run_at)
       : null
+    const scheduleVersion = Number(j.schedule_version ?? 1)
     return {
       ...j,
       next_run_at: safeNextRunAt,
       last_run_at: safeLastRunAt,
+      schedule_version: scheduleVersion,
+      scheduleVersion,
       prompt: isPersonal ? '' : j.prompt,
       promptPrivate: isPersonal,
       enabled: j.enabled === 1,

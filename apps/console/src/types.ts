@@ -472,6 +472,8 @@ export interface ScheduledJobRecord {
   notify_policy?: 'on_failure' | 'always'
   promptPrivate?: boolean
   enabled: boolean
+  schedule_version?: number
+  scheduleVersion?: number
   next_run_at: number | null
   last_run_at: number | null
   last_run_status: TaskRunStatus | 'admin_disable_requested' | 'admin_disabled' | `admin_disable_failed:${string}` | null

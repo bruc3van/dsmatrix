@@ -328,4 +328,135 @@ export function registerReviewRc14AutomationTests() {
       rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
   })
+
+  test('PUT /admin/api/schedules/:id optimistic locking (expectedScheduleVersion / scheduleVersion) rejects stale sequential edits', async () => {
+    const work = mkdtempSync(join(tmpdir(), 'dsmatrix-sched-lock-'))
+    const secret = 'k'.repeat(48)
+    const dbUrl = process.env['DSMATRIX_CHECK_DATABASE_URL'] || `sqlite:${join(work, 'sched.sqlite')}`
+    const tenantId = `sched-lock-${randomBytes(4).toString('hex')}`
+    let db
+    let app
+    try {
+      db = await openDb(dbUrl)
+      const config = loadConfig({
+        PORT: '0',
+        HOST: '127.0.0.1',
+        DATABASE_URL: dbUrl,
+        DSMATRIX_TENANT_ID: tenantId,
+        DSMATRIX_TENANT_NAME: '迪思矩阵科技有限公司',
+        DSMATRIX_PUBLIC_URL: 'http://127.0.0.1',
+        DSMATRIX_SERVER_SECRET: secret,
+        DSMATRIX_DEV_LOGIN: '1',
+        DSMATRIX_GATEWAY: 'none',
+        DSMATRIX_KNOWLEDGE_DIR: join(work, 'kb'),
+        DSMATRIX_ARTIFACTS_DIR: join(work, 'art'),
+        DSMATRIX_CLIENT_RELEASES_DIR: join(work, 'rel'),
+        DSMATRIX_RUNTIME_PACKS_DIR: join(work, 'pack'),
+      })
+      app = await createApp({ db, config })
+      const base = await app.listen()
+      config.publicUrl = base
+      const admin = await app.store.createUser({ name: 'admin', email: 'admin@sched-lock.example', role: 'admin' })
+      const svc = await app.store.createServiceAccount({ name: 'svc', ownerUserId: admin.id })
+      const adminCookie = 'dsmatrix_console=' + await app.auth.consoleSession(admin)
+
+      const apiCall = async (method, path, body) => {
+        const res = await fetch(base + path, {
+          method,
+          headers: { cookie: adminCookie, origin: base, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        })
+        return { status: res.status, body: await res.json().catch(() => null) }
+      }
+
+      const created = await apiCall('POST', '/admin/api/schedules', {
+        name: 'opt-lock-job',
+        ownerUserId: svc.id,
+        prompt: 'check versions',
+        scheduleKind: 'daily',
+        scheduleExpr: '09:00',
+        timeZone: 'UTC',
+      })
+      assert.equal(created.status, 201)
+      assert.equal(created.body.scheduleVersion, 1)
+      assert.equal(created.body.schedule_version, 1)
+      const jobId = created.body.id
+
+      const listed = await apiCall('GET', '/admin/api/schedules')
+      assert.equal(listed.status, 200)
+      const listedJob = listed.body.find((j) => j.id === jobId)
+      assert.equal(listedJob?.scheduleVersion, 1)
+      assert.equal(listedJob?.schedule_version, 1)
+
+      // Latest expectedScheduleVersion succeeds and increments to 2.
+      const okRuleUpdate = await apiCall('PUT', `/admin/api/schedules/${jobId}`, {
+        scheduleKind: 'daily',
+        scheduleExpr: '10:30',
+        timeZone: 'UTC',
+        expectedScheduleVersion: 1,
+      })
+      assert.equal(okRuleUpdate.status, 200)
+      assert.equal(okRuleUpdate.body.scheduleVersion, 2)
+      assert.equal(okRuleUpdate.body.schedule_version, 2)
+      assert.equal(okRuleUpdate.body.schedule_expr, '10:30')
+
+      // Stale expectedScheduleVersion on schedule rule update returns 409 schedule_conflict.
+      const staleRule = await apiCall('PUT', `/admin/api/schedules/${jobId}`, {
+        scheduleKind: 'daily',
+        scheduleExpr: '12:00',
+        timeZone: 'UTC',
+        expectedScheduleVersion: 1,
+      })
+      assert.equal(staleRule.status, 409)
+      assert.equal(staleRule.body.error, 'schedule_conflict')
+      assert.equal(staleRule.body.currentVersion, 2)
+      assert.equal((await app.automationStore.getJob(jobId))?.schedule_expr, '10:30')
+
+      // Stale scheduleVersion on name-only update (!shouldTouchScheduleState) also returns 409.
+      const staleName = await apiCall('PUT', `/admin/api/schedules/${jobId}`, {
+        name: 'stale-rename',
+        scheduleVersion: 1,
+      })
+      assert.equal(staleName.status, 409)
+      assert.equal(staleName.body.error, 'schedule_conflict')
+      assert.equal(staleName.body.currentVersion, 2)
+      assert.equal((await app.automationStore.getJob(jobId))?.name, 'opt-lock-job')
+
+      // Latest scheduleVersion on name-only update succeeds and increments to 3.
+      const okName = await apiCall('PUT', `/admin/api/schedules/${jobId}`, {
+        name: 'opt-lock-job-v3',
+        scheduleVersion: 2,
+      })
+      assert.equal(okName.status, 200)
+      assert.equal(okName.body.scheduleVersion, 3)
+      assert.equal(okName.body.name, 'opt-lock-job-v3')
+
+      // Omitted version remains backward-compatible and increments to 4.
+      const compatUpdate = await apiCall('PUT', `/admin/api/schedules/${jobId}`, {
+        name: 'opt-lock-job-v4',
+      })
+      assert.equal(compatUpdate.status, 200)
+      assert.equal(compatUpdate.body.scheduleVersion, 4)
+      assert.equal(compatUpdate.body.name, 'opt-lock-job-v4')
+
+      // Invalid version inputs return 400 invalid_schedule_version.
+      for (const badBody of [
+        { name: 'bad', expectedScheduleVersion: 0 },
+        { name: 'bad', expectedScheduleVersion: -1 },
+        { name: 'bad', expectedScheduleVersion: 'abc' },
+        { name: 'bad', expectedScheduleVersion: null },
+        { name: 'bad', expectedScheduleVersion: 4, scheduleVersion: 3 },
+      ]) {
+        const badRes = await apiCall('PUT', `/admin/api/schedules/${jobId}`, badBody)
+        assert.equal(badRes.status, 400, `expected 400 for ${JSON.stringify(badBody)}`)
+        assert.equal(badRes.body.error, 'invalid_schedule_version')
+      }
+
+      console.log('✓ Schedule PUT optimistic locking (expectedScheduleVersion / scheduleVersion) verified')
+    } finally {
+      await app?.close().catch(() => undefined)
+      if (!app && db) await db.close().catch(() => undefined)
+      rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  })
 }

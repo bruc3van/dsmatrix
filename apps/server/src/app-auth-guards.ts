@@ -402,7 +402,7 @@ export function createAppAuthGuards(deps: AppAuthGuardsDeps) {
   }
 
   async function assertAdminChangeAllowed(actorId: string, target: User, nextRole: Role, nextStatus: 'active' | 'disabled'): Promise<void> {
-    const tenant = await store.tenant()
+    const tenant = await store.tenant({ fresh: true })
     const three = tenant.three_admin_mode !== 0
     if (three && nextRole === 'admin' && target.role !== 'admin') {
       throw new HttpError(400, 'admin_role_disabled_in_three_admin_mode', 'The legacy admin role cannot be assigned when three-admin separation mode is enabled.')
@@ -522,7 +522,7 @@ export function createAppAuthGuards(deps: AppAuthGuardsDeps) {
     const { admin: current, errorCode } = await optionalAdmin(ctx, true)
     if (current === undefined) throw new HttpError(401, errorCode ?? 'unauthorized')
     const [tenant, managedSet] = await Promise.all([
-      store.tenant(),
+      store.tenant({ fresh: true }),
       current.person !== undefined ? knowledgeStore.managedSpaceIds(current.person) : Promise.resolve(new Set<string>()),
     ])
     return { me: current, caps: computeCapabilities(current, tenant, [...managedSet]), tenant }
@@ -670,9 +670,9 @@ export function createAppAuthGuards(deps: AppAuthGuardsDeps) {
     }
   }
 
-  async function adminMe(me: Admin, suppliedCaps?: AdminCapabilities) {
+  async function adminMe(me: Admin, suppliedCaps?: AdminCapabilities, suppliedTenant?: TenantRecord) {
     const [tenant, authHealth, managedSet] = await Promise.all([
-      store.tenant(),
+      suppliedTenant !== undefined ? Promise.resolve(suppliedTenant) : store.tenant({ fresh: true }),
       authHealthSummary(),
       suppliedCaps !== undefined
         ? Promise.resolve(new Set(suppliedCaps.managedSpaceIds))

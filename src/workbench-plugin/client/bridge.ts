@@ -61,7 +61,41 @@ function unwrapRemoteResult<T>(res: RemoteWorkbenchResult<T>): T {
   return res as T
 }
 
+export function createConcurrencyLimiter(maxConcurrent: number): <T>(task: () => Promise<T>, priority?: 'high' | 'normal') => Promise<T> {
+  const limit = Math.max(1, Math.floor(maxConcurrent))
+  let active = 0
+  const highQueue: Array<() => void> = []
+  const normalQueue: Array<() => void> = []
+  const runNext = (): void => {
+    if (active >= limit) return
+    const next = highQueue.shift() ?? normalQueue.shift()
+    if (next !== undefined) next()
+  }
+  return <T>(task: () => Promise<T>, priority: 'high' | 'normal' = 'normal'): Promise<T> => new Promise<T>((resolve, reject) => {
+    const start = (): void => {
+      active += 1
+      let result: Promise<T>
+      try {
+        result = Promise.resolve(task())
+      } catch (err) {
+        active -= 1
+        runNext()
+        reject(err)
+        return
+      }
+      result.then(resolve, reject).finally(() => {
+        active -= 1
+        runNext()
+      })
+    }
+    if (active < limit) start()
+    else if (priority === 'high') highQueue.push(start)
+    else normalQueue.push(start)
+  })
+}
+
 export function createRemoteWorkbenchBridge(remote: RemoteWorkbenchApi): DesktopBridge {
+  const scheduleRead = createConcurrencyLimiter(2)
   let lastKnownServerOrigin: string | undefined
   const isAllowedServerUrl = (resolved: URL, requiredPathPrefix: string): boolean => {
     if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') return false
@@ -99,15 +133,15 @@ export function createRemoteWorkbenchBridge(remote: RemoteWorkbenchApi): Desktop
       },
       enterpriseAction: async (action) => unwrapRemoteResult(await remote.enterpriseAction(action)),
       joinOrganisation: async () => ({ saved: false, error: 'unsupported_in_web' }),
-      enterpriseSkills: async () => unwrapRemoteResult(await remote.getSkills()),
+      enterpriseSkills: () => scheduleRead(async () => unwrapRemoteResult(await remote.getSkills())),
       setEnterpriseSkill: async ({ id, installed }) => unwrapRemoteResult(await remote.setSkillSubscription(id, installed)),
       ...(typeof remote.listSkillSubmissions === 'function'
         ? {
-            enterpriseSkillSubmissions: async () => (
+            enterpriseSkillSubmissions: () => scheduleRead(async () => (
               typeof remote.listSkillSubmissions === 'function'
                 ? unwrapRemoteResult(await remote.listSkillSubmissions())
                 : { ok: true, submissions: [] }
-            ),
+            )),
           }
         : {}),
       ...(typeof remote.submitSkill === 'function'
@@ -128,9 +162,9 @@ export function createRemoteWorkbenchBridge(remote: RemoteWorkbenchApi): Desktop
             ),
           }
         : {}),
-      enterpriseMcps: async () => unwrapRemoteResult(await remote.getMcps()),
+      enterpriseMcps: () => scheduleRead(async () => unwrapRemoteResult(await remote.getMcps())),
       setEnterpriseMcp: async ({ id, installed }) => unwrapRemoteResult(await remote.setMcpSubscription(id, installed)),
-      enterprisePlugins: async () => unwrapRemoteResult(await remote.getPlugins()),
+      enterprisePlugins: () => scheduleRead(async () => unwrapRemoteResult(await remote.getPlugins())),
       ...(typeof remote.installPlugin === 'function'
         ? {
             installEnterprisePlugin: async ({ name }) => (
@@ -158,27 +192,27 @@ export function createRemoteWorkbenchBridge(remote: RemoteWorkbenchApi): Desktop
             ),
           }
         : {}),
-      enterpriseQuotas: async () => unwrapRemoteResult(await remote.getQuotas()),
-      enterpriseAccount: async () => unwrapRemoteResult(await remote.getAccount()),
-      enterpriseSessions: async (options) => unwrapRemoteResult(await remote.listSessions(options)),
-      enterprisePreferences: async () => unwrapRemoteResult(await remote.getPreferences()),
+      enterpriseQuotas: () => scheduleRead(async () => unwrapRemoteResult(await remote.getQuotas()), 'normal'),
+      enterpriseAccount: () => scheduleRead(async () => unwrapRemoteResult(await remote.getAccount()), 'normal'),
+      enterpriseSessions: (options) => scheduleRead(async () => unwrapRemoteResult(await remote.listSessions(options)), 'high'),
+      enterprisePreferences: () => scheduleRead(async () => unwrapRemoteResult(await remote.getPreferences()), 'normal'),
       revokeEnterpriseDevice: async (id) => unwrapRemoteResult(await remote.revokeDevice(id)),
       changeEnterprisePassword: async (payload) => unwrapRemoteResult(await remote.changePassword(payload)),
-      enterpriseComputerNodes: async () => remote.listComputerNodes ? unwrapRemoteResult(await remote.listComputerNodes()) : { ok: true, nodes: [] },
-      enterpriseWorkspace: async () => remote.getWorkspace ? unwrapRemoteResult(await remote.getWorkspace()) : { ok: false, error: 'unsupported' },
-      enterprisePersonalIm: async () => remote.getPersonalIm ? unwrapRemoteResult(await remote.getPersonalIm()) : { ok: false, error: 'unsupported' },
+      enterpriseComputerNodes: () => scheduleRead(async () => remote.listComputerNodes ? unwrapRemoteResult(await remote.listComputerNodes()) : { ok: true, nodes: [] }, 'normal'),
+      enterpriseWorkspace: () => scheduleRead(async () => remote.getWorkspace ? unwrapRemoteResult(await remote.getWorkspace()) : { ok: false, error: 'unsupported' }, 'high'),
+      enterprisePersonalIm: () => scheduleRead(async () => remote.getPersonalIm ? unwrapRemoteResult(await remote.getPersonalIm()) : { ok: false, error: 'unsupported' }, 'normal'),
       createEnterpriseImBindCode: async (provider, accountId) => remote.createPersonalImBindCode ? unwrapRemoteResult(await remote.createPersonalImBindCode(provider, accountId)) : { ok: false, error: 'unsupported' },
       startEnterpriseWeixinQr: async () => remote.startPersonalWeixinQr ? unwrapRemoteResult(await remote.startPersonalWeixinQr()) : { ok: false, error: 'unsupported' },
       pollEnterpriseWeixinQr: async (qrId) => remote.pollPersonalWeixinQr ? unwrapRemoteResult(await remote.pollPersonalWeixinQr(qrId)) : { ok: false, error: 'unsupported' },
       unbindEnterpriseImAccount: async (accountId) => remote.unbindPersonalImAccount ? unwrapRemoteResult(await remote.unbindPersonalImAccount(accountId)) : { ok: false, error: 'unsupported' },
-      enterpriseSchedules: async (options) => remote.listSchedules ? unwrapRemoteResult(await remote.listSchedules(options)) : { ok: true, schedules: [], ownedServiceJobs: [] },
-      enterpriseRuns: async (status, options) => remote.listRuns ? unwrapRemoteResult(await remote.listRuns(status, options)) : { ok: true, runs: [], ownedServiceRuns: [] },
-      enterpriseRunDetail: async (runId, options) => remote.getRunDetail ? unwrapRemoteResult(await remote.getRunDetail(runId, options)) : { ok: false, error: 'unsupported' },
+      enterpriseSchedules: (options) => scheduleRead(async () => remote.listSchedules ? unwrapRemoteResult(await remote.listSchedules(options)) : { ok: true, schedules: [], ownedServiceJobs: [] }, 'high'),
+      enterpriseRuns: (status, options) => scheduleRead(async () => remote.listRuns ? unwrapRemoteResult(await remote.listRuns(status, options)) : { ok: true, runs: [], ownedServiceRuns: [] }, 'high'),
+      enterpriseRunDetail: (runId, options) => scheduleRead(async () => remote.getRunDetail ? unwrapRemoteResult(await remote.getRunDetail(runId, options)) : { ok: false, error: 'unsupported' }, 'high'),
       createEnterpriseRun: async (payload) => remote.createRun ? unwrapRemoteResult(await remote.createRun(payload)) : { ok: false, error: 'unsupported' },
       cancelEnterpriseRun: async (runId, reason) => remote.cancelRun ? unwrapRemoteResult(await remote.cancelRun(runId, reason)) : { ok: false, error: 'unsupported' },
-      enterpriseApprovals: async (status, options) => remote.listApprovals ? unwrapRemoteResult(await remote.listApprovals(status, options)) : { ok: true, approvals: [] },
+      enterpriseApprovals: (status, options) => scheduleRead(async () => remote.listApprovals ? unwrapRemoteResult(await remote.listApprovals(status, options)) : { ok: true, approvals: [] }, 'high'),
       decideEnterpriseApproval: async (id, payload) => remote.decideApproval ? unwrapRemoteResult(await remote.decideApproval(id, payload)) : { ok: false, error: 'unsupported' },
-      enterpriseApprovalScreenshot: async (id) => remote.getApprovalScreenshot ? unwrapRemoteResult(await remote.getApprovalScreenshot(id)) : { ok: true, dataUrl: null },
+      enterpriseApprovalScreenshot: (id) => scheduleRead(async () => remote.getApprovalScreenshot ? unwrapRemoteResult(await remote.getApprovalScreenshot(id)) : { ok: true, dataUrl: null }, 'high'),
       openEnterpriseTakeoverVnc: async (approvalId) => {
         if (!remote.requestVncTicket) return { ok: false, error: 'unsupported' }
         const ticket = unwrapRemoteResult(await remote.requestVncTicket(approvalId))
@@ -633,14 +667,14 @@ export function createWorkbenchController(bridge: DesktopBridge) {
     }
     if (ent.mode === 'server' && ent.user !== undefined) {
       await Promise.all([
+        loadWorkspaceSummary(),
+        loadSessionsCatalog(),
         loadSkills(),
         loadMcps(),
         loadPlugins(),
         loadQuotas(),
         loadAccount(),
-        loadWorkspaceSummary(),
         loadSkillSubmissions(),
-        loadSessionsCatalog(),
         loadComputerNodes(),
         loadPersonalIm(),
         loadExecutionPresence(),

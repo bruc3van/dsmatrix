@@ -496,6 +496,8 @@ const ALL_ERROR_DESCRIPTIONS: Record<string, string> = {
   invalid_profile: t('场景包配置格式有误，请检查后重试'),
   invalid_base_version: t('版本信息无效，请刷新页面后重试'),
   profile_conflict: t('该场景包已被其他管理员更新，请刷新核对后再保存'),
+  schedule_conflict: t('该定时任务已被其他操作修改，请刷新后重试'),
+  invalid_schedule_version: t('定时任务版本信息无效，请刷新页面后重试'),
   profile_not_found: t('未找到该场景包'),
   profile_in_use: t('该场景包仍有生效分配，请先在「分配与生效」中移除所有分配后再归档'),
   profile_archived: t('该场景包已归档，请先恢复后再编辑或分配'),

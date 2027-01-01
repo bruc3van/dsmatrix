@@ -163,12 +163,30 @@ interface UsageSummaryResponse {
   series?: UsageSeriesRow[]
   totals: {
     people: number
+    activeMembers?: number
     costMicros: number
     requests: number
     tokens: number
     errors?: number
     refused?: number
     unpriced?: number
+  }
+}
+
+export function resolveOverviewActiveMemberCounts(
+  totals: { people: number; activeMembers?: number },
+  activeTotal: number,
+): { active: number; total: number; inactiveOrOther: number } {
+  const safeTotal = Math.max(0, activeTotal)
+  const rawPeople = Math.max(0, totals.people)
+  const rawActive = typeof totals.activeMembers === 'number' && Number.isFinite(totals.activeMembers)
+    ? Math.max(0, totals.activeMembers)
+    : rawPeople
+  const active = safeTotal > 0 ? Math.min(rawActive, safeTotal) : rawActive
+  return {
+    active,
+    total: safeTotal,
+    inactiveOrOther: Math.max(0, rawPeople - active),
   }
 }
 
@@ -730,11 +748,13 @@ export async function render(ctx: OverviewPageContext): Promise<void> {
       ? kpi(t('配置同步率'), t('仅个人模式'), tf('{n} 台设备处于个人模式', { n: deviceCounts.personal }), '#/devices?state=personal')
       : kpi(t('配置同步率'), '—', t('尚未接入企业设备'), '#/distribution')
 
-  const adoptionKpi = usage
+  const memberCounts = usage ? resolveOverviewActiveMemberCounts(usage.totals, activeUsers.length) : undefined
+  const adoptionKpi = usage && memberCounts
     ? kpi(
       t('30 天活跃成员'),
-      activeUsers.length > 0 ? tf('{active} / {total} 人', { active: full(usage.totals.people), total: full(activeUsers.length) }) : tf('{n} 人', { n: full(usage.totals.people) }),
-      tf('24 小时活跃设备 {n} 台', { n: full(online24h) }),
+      memberCounts.total > 0 ? tf('{active} / {total} 人', { active: full(memberCounts.active), total: full(memberCounts.total) }) : tf('{n} 人', { n: full(memberCounts.active) }),
+      tf('24 小时活跃设备 {n} 台', { n: full(online24h) })
+        + (memberCounts.inactiveOrOther > 0 ? tf('，另有 {n} 个已停用或其他账号有调用', { n: full(memberCounts.inactiveOrOther) }) : ''),
       '#/usage',
     )
     : kpi(

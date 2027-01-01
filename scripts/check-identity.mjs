@@ -147,9 +147,18 @@ export function assertDistributionContract() {
     failures.push('apps/server/Dockerfile or .dockerignore is unreadable: ' + (error instanceof Error ? error.message : String(error)))
   }
 
-  try {
-    const consolePkg = JSON.parse(read('apps/console/package.json'))
-    const serverPkg = JSON.parse(read('apps/server/package.json'))
+  const readPkgJson = (relPath) => {
+    try {
+      return JSON.parse(read(relPath))
+    } catch (error) {
+      failures.push(`${relPath} is unreadable: ` + (error instanceof Error ? error.message : String(error)))
+      return null
+    }
+  }
+  const consolePkg = readPkgJson('apps/console/package.json')
+  const serverPkg = readPkgJson('apps/server/package.json')
+  const runnerPkg = readPkgJson('packages/runner/package.json')
+  if (consolePkg !== null) {
     if (consolePkg.name !== '@dsmatrix/console') {
       failures.push('apps/console/package.json name: ' + String(consolePkg.name))
     }
@@ -163,12 +172,14 @@ export function assertDistributionContract() {
     if (consolePkg.scripts?.build !== 'node ../../scripts/build-console.mjs') {
       failures.push('apps/console/package.json scripts.build must be "node ../../scripts/build-console.mjs"')
     }
-    if (consolePkg.version !== serverPkg.version) {
+    if (serverPkg !== null && consolePkg.version !== serverPkg.version) {
       failures.push('apps/console/package.json version ' + String(consolePkg.version)
         + ' must match apps/server/package.json ' + String(serverPkg.version))
     }
-  } catch (error) {
-    failures.push('apps/console/package.json is unreadable: ' + (error instanceof Error ? error.message : String(error)))
+  }
+  if (runnerPkg !== null && serverPkg !== null && runnerPkg.version !== serverPkg.version) {
+    failures.push('packages/runner/package.json version ' + String(runnerPkg.version)
+      + ' must match apps/server/package.json ' + String(serverPkg.version))
   }
 
   if (failures.length > 0) {

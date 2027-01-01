@@ -88,6 +88,119 @@ async function pollReady(baseUrl, timeoutMs, containerName) {
   )
 }
 
+async function verifyLegacyVolumeOwnershipUpgrade(imageTag, expectedVersion, timeoutMs) {
+  const runSuffix = `upgrade-${String(process.pid)}-${String(Date.now())}`
+  const volumeName = `dsmatrix-legacy-vol-${runSuffix}`
+  const preflightContainer = `dsmatrix-server-preflight-${runSuffix}`
+  const upgradedContainer = `dsmatrix-server-upgraded-${runSuffix}`
+  const serverSecret = 'u'.repeat(48)
+  const commonEnv = [
+    '-e', 'DSMATRIX_PUBLIC_URL=http://127.0.0.1:8080',
+    '-e', `DSMATRIX_SERVER_SECRET=${serverSecret}`,
+    '-e', 'DSMATRIX_BOOTSTRAP_TOKEN=legacy-upgrade-bootstrap-token',
+    '-e', 'DSMATRIX_TENANT_ID=default',
+    '-e', 'DSMATRIX_TENANT_NAME=迪思矩阵科技有限公司',
+  ]
+  try {
+    execFileSync('docker', ['volume', 'create', volumeName], { cwd: ROOT_DIR, stdio: 'pipe' })
+    // Simulate a legacy <= 2.3.0-rc.7 Alpine server-data volume owned by 100:101 with 0700 dirs and depth-3 blob.
+    execFileSync(
+      'docker',
+      [
+        'run', '--rm', '--user', '0:0', '--network', 'none',
+        '-v', `${volumeName}:/data`,
+        '--entrypoint', 'sh',
+        imageTag, '-ec',
+        [
+          'mkdir -p /data/knowledge-blobs/default/aa',
+          'printf "legacy-blob" > /data/knowledge-blobs/default/aa/legacy-blob',
+          'chown -R 100:101 /data',
+          'chmod 700 /data /data/knowledge-blobs /data/knowledge-blobs/default /data/knowledge-blobs/default/aa',
+        ].join(' && '),
+      ],
+      { cwd: ROOT_DIR, stdio: 'pipe' },
+    )
+
+    // 1) Starting server directly against the 100:101 volume must print actionable storage-preflight guidance.
+    spawnSync(
+      'docker',
+      [
+        'run', '--name', preflightContainer,
+        '--read-only', '--tmpfs', '/tmp:rw,noexec,nosuid,size=64m',
+        '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
+        '-v', `${volumeName}:/data`,
+        ...commonEnv,
+        imageTag,
+      ],
+      { cwd: ROOT_DIR, encoding: 'utf8', timeout: 15_000 },
+    )
+    const preflightLogs = readContainerLogs(preflightContainer)
+    assert.ok(preflightLogs.includes('[server:storage-preflight]'), `expected storage preflight warning, got:\n${preflightLogs}`)
+    assert.ok(preflightLogs.includes('EACCES'), `expected EACCES in preflight warning, got:\n${preflightLogs}`)
+    assert.ok(preflightLogs.includes('chown -R -P -h 10001:10001 /data'), `expected chown command in preflight warning, got:\n${preflightLogs}`)
+
+    // 2) Run the exact least-privilege server-data-init reconciliation command from deploy/docker-compose.yml.
+    execFileSync(
+      'docker',
+      [
+        'run', '--rm', '--user', '0:0', '--network', 'none',
+        '--cap-drop', 'ALL', '--cap-add', 'CHOWN', '--cap-add', 'FOWNER', '--cap-add', 'DAC_OVERRIDE',
+        '--security-opt', 'no-new-privileges:true',
+        '-v', `${volumeName}:/data`,
+        '--entrypoint', '/bin/sh',
+        imageTag, '-c',
+        'find /data -xdev \\( ! -user 10001 -o ! -group 10001 \\) -exec chown -h 10001:10001 {} +',
+      ],
+      { cwd: ROOT_DIR, stdio: 'pipe' },
+    )
+
+    // 3) Restart server as default non-root 10001:10001 and verify full read/write & zero preflight/kb-retention errors.
+    execFileSync(
+      'docker',
+      [
+        'run', '-d', '--name', upgradedContainer,
+        '--read-only', '--tmpfs', '/tmp:rw,noexec,nosuid,size=64m',
+        '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
+        '-p', '127.0.0.1::8080',
+        '-v', `${volumeName}:/data`,
+        ...commonEnv,
+        imageTag,
+      ],
+      { cwd: ROOT_DIR, stdio: 'pipe' },
+    )
+    const portRaw = execFileSync('docker', ['port', upgradedContainer, '8080/tcp'], { cwd: ROOT_DIR, encoding: 'utf8' })
+    const baseUrl = `http://127.0.0.1:${String(parseDockerMappedPort(portRaw))}`
+    const health = await pollReady(baseUrl, timeoutMs, upgradedContainer)
+    assert.equal(health.ok, true)
+    assert.equal(health.version, expectedVersion)
+
+    const verifyOut = execFileSync(
+      'docker',
+      [
+        'exec', upgradedContainer, 'sh', '-ec',
+        [
+          'test "$(id -u):$(id -g)" = "10001:10001"',
+          'test "$(stat -c %u:%g /data/knowledge-blobs/default/aa/legacy-blob)" = "10001:10001"',
+          'test "$(cat /data/knowledge-blobs/default/aa/legacy-blob)" = "legacy-blob"',
+          'printf "ok" > /data/knowledge-blobs/default/aa/new-blob',
+          'rm -f /data/knowledge-blobs/default/aa/new-blob',
+          'echo LEGACY_UPGRADE_OK',
+        ].join(' && '),
+      ],
+      { cwd: ROOT_DIR, encoding: 'utf8' },
+    ).trim()
+    assert.ok(verifyOut.includes('LEGACY_UPGRADE_OK'))
+
+    const upgradedLogs = readContainerLogs(upgradedContainer)
+    assert.equal(upgradedLogs.includes('[server:storage-preflight]'), false, `unexpected preflight warning after migration:\n${upgradedLogs}`)
+    assert.equal(upgradedLogs.includes('[kb-retention]'), false, `unexpected kb-retention warning after migration:\n${upgradedLogs}`)
+    console.log(`✓ smoke-server-docker legacy volume upgrade (100:101/0700 -> 10001:10001) passed`)
+  } finally {
+    spawnSync('docker', ['rm', '-f', preflightContainer, upgradedContainer], { stdio: 'ignore' })
+    spawnSync('docker', ['volume', 'rm', '-f', volumeName], { stdio: 'ignore' })
+  }
+}
+
 export async function runDockerSmoke(argv = process.argv.slice(2)) {
   const options = parseDockerSmokeArgs(argv)
   const serverPkg = JSON.parse(readFileSync(join(ROOT_DIR, 'apps', 'server', 'package.json'), 'utf8'))
@@ -174,6 +287,7 @@ export async function runDockerSmoke(argv = process.argv.slice(2)) {
     assert.ok(consoleJs.includes('DSMatrix'), '/console/app.js must serve console application bundle')
 
     console.log(`✓ smoke-server-docker passed (image=${imageTag}, version=${expectedVersion}, uid=${containerUid}, port=${String(hostPort)})`)
+    await verifyLegacyVolumeOwnershipUpgrade(imageTag, expectedVersion, options.timeoutMs)
   } finally {
     spawnSync('docker', ['rm', '-f', containerName], { stdio: 'ignore' })
     if (builtLocally && !options.keepImage) {

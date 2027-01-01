@@ -3,7 +3,7 @@
 [中文](README.md) | English
 
 **Open-source enterprise desktop client and self-hosted management platform based on DeepSeek Harness (`dsh`).**  
-Provides unified identity authentication, server-side LLM and remote MCP proxies, periodic quota governance, an enterprise knowledge base, scene-pack distribution (skills, plugins, and tool policies), an offline Python runtime, optional three-admin separation, intranet update hosting with a download portal, and tamper-evident chained audit logs. On machines without an organisation config, the same installer runs directly as a personal desktop client.
+Provides unified identity authentication, server-side LLM and remote MCP proxies, periodic quota governance, an enterprise knowledge base, scene-pack distribution (skills, plugins, tool and computer-use policies), cloud Web workspaces and virtual desktops, autonomous execution nodes and scheduled tasks, a multi-platform IM long-connection gateway, an offline Python runtime, optional three-admin separation, intranet update hosting with a download portal, and tamper-evident chained audit logs. On machines without an organisation config, the same installer runs directly as a personal desktop client.
 
 [Community Group](#community-group) · [Target Organisations](#target-organisations--use-cases) · [Architecture](#architecture--editions) · [Enterprise Deployment & AI-Assisted Setup](#enterprise-deployment--onboarding) · [Hardware Edition (Pre-order)](#open-source-community-hardware-edition-pre-order) · [Download & Personal Use](#download--personal-use) · [Prerequisites & Known Limitations](#prerequisites--known-limitations) · [Documentation & Support](#documentation--support)
 
@@ -38,8 +38,8 @@ DSMatrix is built for organisations with clear requirements around data security
 
 DSMatrix consists of two independently versioned components that work together:
 
-- **Desktop Client (tags `v*`)**: Built on the upstream `deepseek-harness` official desktop base, bundling a pinned official `@deepseek-ai/dsh` runtime so workstations need no separate Node.js or `dsh` CLI installation, with an isolated data home at `~/.dsmatrix`.
-- **Management Server & Web Console (tags `console-v*`)**: Self-hosted backend (`apps/server`) and single-page admin console (`apps/console`) handling directory sync, policy composition, proxy gateways, metering, package hosting, and audit logging.
+- **Desktop Client (tags `v*`)**: Built on the upstream `deepseek-harness` official desktop base, bundling a pinned official `@deepseek-ai/dsh` runtime so workstations need no separate Node.js or `dsh` CLI installation, with an isolated data home at `~/.dsmatrix`; headless Linux environments also ship with `dsmatrix login` / `dsmatrix web` managed Web CLI commands.
+- **Management Server, Web Console & Execution Containers (tags `console-v*`)**: Self-hosted backend (`apps/server`) and single-page admin console (`apps/console`) handling directory sync, policy composition, proxy gateways, metering, package hosting, and audit logging, accompanied by optional container images for the orchestrator (`dsmatrix-orchestrator`), cloud Web workspaces (`dsmatrix-web`), cloud virtual desktops (`dsmatrix-virtual-desktop`), isolated browser pool (`dsmatrix-browser-pool`), headless runners (`dsmatrix-runner`), and decoupled IM long-connection gateway (`dsmatrix-im-gateway`)—7 dual-arch images in total, all running as non-root `10001:10001`.
 
 In an [intranet deployment](docs/enterprise.md#intranet-architecture), administrators assign models, skills and tools by role. When employees sign in with their work accounts, the desktop client syncs their settings automatically. Employees never need to enter upstream API keys.
 
@@ -49,13 +49,15 @@ In an [intranet deployment](docs/enterprise.md#intranet-architecture), administr
 
 | Dimension | Organisation Mode | Personal Mode |
 |---|---|---|
-| **UI & Branding** | Native sidebar **Enterprise Workbench** with custom org name, app title, nav label, and live-synced logo | Default **Desktop Settings** panel on top of the official Web UI |
-| **Auth & Onboarding** | Feishu (Lark) / DingTalk / WeCom / OIDC SSO / three-state password policy, or signed offline `managed.json` | Enter your own API key, or attach to a local / custom server URL |
-| **Models & MCP** | Central Model Library and remote Streamable HTTP MCP proxy; real upstream keys stay on the server; devices hold single-device keys | Personal API keys and local or custom MCP servers |
+| **UI & Branding** | Native sidebar **Enterprise Workbench** (5 top-level views) with custom org name, app title, nav label, and live-synced logo across desktop and `/app/` cloud workspaces | Default **Desktop Settings** panel on top of the official Web UI |
+| **Auth & Onboarding** | Feishu (Lark) / DingTalk / WeCom / OIDC SSO / three-state password policy, device-code login, or signed offline `managed.json` | Enter your own API key, or attach to a local / custom server URL |
+| **Models & MCP** | Central Model Library and remote Streamable HTTP MCP proxy with server-held upstream keys, per-device keys, and gateway hard DLP | Personal API keys and local or custom MCP servers |
 | **Skills & Plugins** | 19 department & office IM templates, 70 curated open-source preset skills, 4 bundled office document skills, batch folder import, multi-file script skill submissions, and in-chat `/company-skill` review; 4-tier plugin policies and internal `.tgz` hosting | Preset curated plugin index subscription and bundled [DSH Market Pro](https://github.com/bruc3van/dsh-market-pro) |
-| **Knowledge Base** | Spaces and nested folders, content-addressed deduplication, per-space quotas and auto-retention, folder/file ACLs, delegated space managers, client sync, and `@` attachment mentions | Local workspace files |
-| **Python Runtime & Updates** | Signed offline `Python 3.12.16` and office libraries on Windows x64 / macOS arm64 with policy sync and intranet delivery; server-hosted installers, unauthenticated download portal (Range resume and rate limits), Ed25519-signed intranet HTTP updates, and mandatory upgrades | Same offline Python and office libraries on Windows x64 / macOS arm64, with local-first / bundled switching |
-| **Quotas, Security & Audit** | Unified 4-tier periodic quotas for models and MCPs, limit blocking or downgrade, CSV export; optional three-admin separation, device concurrency caps, idle timeout, in-app private CA trust, and chained audit logs | No server quotas or centralized audit |
+| **Knowledge Base** | Department & project spaces, nested folder trees, content-addressed deduplication, cross-space full-text search & Agent tools, resumable chunked upload & CAS instant upload, auto-sync file limits & on-demand `@` fetch, per-space quotas and retention, folder/file ACLs, self-service project spaces, and cross-space move | Local workspace files |
+| **Cloud Workspaces & Execution** | `/app/` cloud Web workspaces, cloud virtual desktops with timed HTML5 noVNC takeover, isolated browser pool, department headless runners & desktop dedicated node mode, service accounts, 7 schedule rule types, remote approvals, and artifact archiving | Interactive local execution only |
+| **Multi-Platform IM** | Isolated IM long-connection gateway for Feishu/Lark, DingTalk, WeCom, and personal WeChat (iLink), supporting group/DM dispatch, inbound image & whitelisted document attachments, interactive questions, and slash-command approvals | No server-side IM gateway |
+| **Python Runtime & Updates** | Signed offline `Python 3.12.16` and office libraries on Windows x64 / macOS arm64 (defaults to `bundled` in org mode with `local-first` coexistence switching and intranet delivery); server-hosted installers, unauthenticated download portal (Range resume and rate limits), Ed25519-signed intranet HTTP updates, and mandatory upgrades | Same offline Python and office libraries on Windows x64 / macOS arm64, with local-first / bundled switching |
+| **Quotas, Security & Audit** | Unified 4-tier periodic quotas for models and MCPs, limit blocking or downgrade, CSV export; three-state CUA policy, optional three-admin separation, device concurrency caps, idle timeout, in-app private CA trust, and chained audit logs | Local security guardrails with single-session temporary allowlist; no centralized quotas or audit |
 | **Data Directory** | Dedicated organisation directory `~/.dsmatrix/enterprise/dsh`, governed by org Personal Mode Policy | Dedicated personal directory `~/.dsmatrix/dsh` |
 
 ---
@@ -64,11 +66,11 @@ In an [intranet deployment](docs/enterprise.md#intranet-architecture), administr
 
 ### 1. Native Enterprise Workbench & Live Branding
 
-In organisation mode, the desktop client mounts the **Enterprise Workbench** into the official Web UI sidebar with 4 streamlined top-level views (**Overview**, **Capabilities**, **Knowledge**, and **Client Settings**), disables Computer Use (CUA) extensions, and hides personal API key onboarding and model editing:
+In organisation mode, both the desktop client and `/app/` cloud Web workspaces mount the **Enterprise Workbench** into the official Web UI sidebar with 5 top-level views (**Overview**, **Capabilities**, **Execution & Approvals**, **Knowledge**, and **Client Settings**), govern Computer Use (CUA) with a three-state scene-pack policy (**Disabled** / **Approval required** / **Enabled**), and hide personal API key onboarding and model editing:
 
-- **Overview & Self-Service**: Displays assigned profiles, available models, restricted tools, periodic quota progress, and 3 quick-jump status cards (**Security**, **Runtime**, **Account & Organisation**) covering active protection rules, signed-in devices (with self-service removal of stale devices), and local password changes.
-- **Unified Capabilities Center**: Search, browse, and toggle company Skills, MCP servers, and plugins in one place, and submit custom skills to the company library for admin review.
-- **Status Banner & Branding Hot-Sync**: Displays an actionable footer banner during offline grace periods, config issues, or blocking quota exhaustion. Saving organisation name, app title, nav label, and sanitized logo under **Branding & Personalization** hot-syncs to online clients without a restart.
+- **Overview & Self-Service**: Displays assigned profiles, available models, restricted tools, periodic quota progress, cloud workspace status, and 3 quick-jump status cards (**Security**, **Runtime**, **Account & Organisation**) covering active protection rules, signed-in devices (with self-service removal of stale devices), and local password changes.
+- **Capabilities, Execution & Approvals**: Search, browse, and toggle company Skills, MCP servers, and plugins under **Capabilities** (including employee skill submissions); inspect online physical/cloud execution nodes, dispatch remote runs, track cursor-paginated run logs and downloadable outputs, resolve redacted tool approvals / interactive questions / timed takeovers, and manage personal IM bindings under **Execution & Approvals**.
+- **Status Banner & Branding Hot-Sync**: Displays an actionable footer banner during offline grace periods, config issues, or blocking quota exhaustion. Saving organisation name, app title, nav label, and sanitized logo under **Branding & Personalization** hot-syncs page titles and favicons to online desktop clients and `/app/` cloud Web workspaces without a restart.
 
 ![Desktop client native Enterprise Workbench](docs/images/dsmatrix-workbench.png)
 
@@ -92,15 +94,16 @@ In organisation mode, the desktop client mounts the **Enterprise Workbench** int
 ### 4. Offline Python Runtime & Hosted Client Updates
 
 - **Offline Python & Office Libraries**: Windows x64 and macOS arm64 installers bundle a signed `Python 3.12.16` pack with office and data libraries (`pandas`, `openpyxl`, `python-docx`, `python-pptx`, `pypdf`, `pdfplumber`, `reportlab`, `Pillow`, `matplotlib`, plus Node `docx`, `pptxgenjs`, `exceljs`, `pdf-lib`), verified on startup with support for read-only admin-hardened deployments.
-- **Runtime Policy & Intranet Hosting**: Profiles choose between `local-first` (default, prefers local Python 3.10+) and `bundled` (forces bundled runtime). The server exposes `/admin/api/runtime-packs` uploads and authenticated `/v1/runtime-packs` streaming downloads, and reports endpoint runtime status in the console.
+- **Runtime Policy & Intranet Hosting**: Organisation mode defaults to `bundled` (built-in Python runtime), while profiles can switch to `local-first` (prefers local Python 3.10+ with optional end-user coexistence for the 5 bundled office libraries). The server exposes `/admin/api/runtime-packs` uploads and authenticated `/v1/runtime-packs` streaming downloads, and reports per-device runtime policy and office dependency readiness in the console.
 - **Hosted Client Releases, Download Portal & Mandatory Upgrades**: Upload installers per platform (default limit `512 MiB`, configurable up to `2048 MiB`), deduplicate by SHA-256, track platform coverage, and publish or roll back versions. Optionally enable the unauthenticated download portal (`/download` and `/download/latest/:platform`) with HTTP `Range` resume (`206` / `416`), concurrency caps, and live-tunable per-connection/total bandwidth rate limits; draft and archived installers require admin authentication. Organisations switch between **Server-hosted (air-gapped intranet)** and **Official GitHub Releases**, with Ed25519-signed manifests enabling verified same-origin intranet HTTP updates and mandatory upgrades for `v2.0.6+`, plus two-stage background download and non-modal optional update windows.
 - **In-App Enterprise Private CA Trust**: When `DSMATRIX_TLS_CA_FILE` is configured on the server, clients joining via `#key=` enrollment links fetch and verify `/v1/tls-ca`, trusting the root CA strictly within the client session and Host/plugin subprocesses without modifying the OS trust store.
 
 ### 5. Enterprise Knowledge Base
 
-- **Knowledge Bases, Folder Trees & Safe Preview**: Create multiple knowledge bases (department and project), manage nested folders (create, rename, move with automatic ACL and profile reference updates), drag-and-drop file/folder uploads, preview Markdown / CSV / PDF / image files safely, and review employee contribution queues. Content is deduplicated on disk (`knowledge-blobs/<tenant>/<sha256>`).
+- **Knowledge Bases, Folder Trees, Cross-Space Move & Safe Preview**: Create department and project knowledge bases, manage nested folders (multi-level creation, inline rename, cross-space move for files and folders with automatic ACL and profile reference updates), drag-and-drop file/folder uploads, unified safe previews (1 MB UTF-8 truncation notice for text, 20 MB images, 50 MB PDFs), and review employee contribution queues. Content is deduplicated on disk (`knowledge-blobs/<tenant>/<sha256>`).
+- **Cross-Space Full-Text Search, Chunked Upload & On-Demand Sync**: Built-in PostgreSQL GIN / SQLite FTS5 cross-space full-text search (extracting UTF-8 text and OpenXML/ZIP64 document bodies) exposed to agents via `dsmatrix_kb_search`, `dsmatrix_kb_list`, and `dsmatrix_kb_read` (with on-demand materialization and byte-range reads); supports resumable chunked uploads for files over 8 MB with permission-checked CAS instant upload, 120-second signed tickets for HTTP Range streaming downloads, and tenant/space-level auto-sync file size thresholds (`autoSyncMaxFileBytes`) so oversized or unsubscribed optional files materialize on demand from the sidebar or `@` mentions.
 - **Quotas, Auto-Retention & Volume Monitoring**: Configure per-knowledge-base storage quotas and document expiration (`1–3650` days with scheduled soft deletion and audit events). The server checks free capacity on the `DSMATRIX_KNOWLEDGE_DIR` mount via `statfs` and raises warnings below 10% or 1 GB.
-- **Folder/File ACLs & Delegated Managers**: Access rules use `path_prefix` to grant `read`, `maintain`, or `manage` permissions across everyone, department trees, users, or profiles down to individual files. Optional self-service knowledge base creation, per-creator limits, and cross-department authorization switches allow delegated KB managers to use a scoped Knowledge Base console. Desktop clients sync authorized knowledge bases with isolated `kb-dsmatrix-*` tokens and reference documents via `@` mentions.
+- **Folder/File ACLs, Self-Service Project Spaces & Unified Permissions**: Access rules use `path_prefix` to grant `read`, `maintain`, or `manage` permissions across everyone, department trees, users, or profiles down to individual files. Supports self-service project knowledge base creation and member management across both client and console, with unified folder-sharer permission endpoints and parent-folder boundary enforcement. Desktop clients sync incrementally with isolated `kb-dsmatrix-*` tokens and local hardlink/CoW deduplication.
 
 ### 6. Identity Auth, Session Controls & Audit
 
@@ -108,6 +111,12 @@ In organisation mode, the desktop client mounts the **Enterprise Workbench** int
 - **Optional Three-Admin Separation**: Enabling `three_admin_mode` splits administrative duties into mutually exclusive System Admin (`sysadmin`), Security Admin (`secadmin`), and Security Auditor (`auditor`) roles. Privileged accounts cannot be auto-claimed across external identity providers, and `admins_only` mode blocks auditors and delegated KB managers from local password sign-in.
 - **Device Concurrency & Idle Timeout**: Cap simultaneous signed-in devices per user (default `1`, configurable `1–100` or unlimited) by evicting the oldest device or rejecting new sign-ins. Configure org-wide idle timeouts (`15–1440` minutes); only real user activity and LLM/MCP requests renew sessions while background polling does not.
 - **Credential Hardening & Chained Audit**: Every enrolled device uses a unique gateway key. macOS probes keychain access silently and halts sign-in on denial; non-macOS platforms fail closed by default; plugin policy caches are integrity-signed. Admin actions and endpoint tool denials are recorded in a tamper-evident hash-chained audit log with read-only auditor views, filtering, and CSV / hash-chained JSON exports.
+
+### 7. Cloud Workspaces, Autonomous Execution Nodes & Multi-Platform IM
+
+- **Cloud Web Workspaces, Virtual Desktops & Isolated Browser Pool**: `@dsmatrix/orchestrator` (supporting both Docker and Kubernetes drivers) provisions isolated `/app/:workspaceId/` cloud Web workspaces on demand with zero desktop installation, supporting one-click handoff from desktop chats to the cloud, in-place auto-escalation to cloud virtual desktops (`dsmatrix-virtual-desktop`) with automatic resume, idle demotion, and an isolated browser pool (`dsmatrix-browser-pool`) behind an SSRF/DLP-enforced egress proxy; login or CAPTCHA interruptions open a CSP-hardened, audited, time-limited HTML5 noVNC takeover session.
+- **Autonomous Execution Nodes, Service Accounts, Schedules & Remote Approvals**: Deploy department-scoped headless runners (`dsmatrix-runner`) or opt desktop workstations into dedicated computer node mode (with everyday workstation `approval-required` protection and a global emergency-stop latch); includes owner-bound service accounts, org and personal scheduled tasks across 7 rule types (with optimistic-lock conflict checks and automatic KB artifact archiving), run-scoped dual-branch gateway isolation, and remote tool approvals/questions with redacted payloads and screenshots.
+- **Multi-Platform IM Long-Connection Gateway & ChatOps**: The isolated `dsmatrix-im-gateway` service (zero third-party protocol dependencies) connects natively to WeChat (iLink QR & long-polling), WeCom AI Bot (WSS), Feishu/Lark (WebSocket), and DingTalk (Stream) while preserving enhanced webhook endpoints; supports serialized group/DM queues, inbound images and 11 whitelisted document formats (PDF/DOCX/XLSX/PPTX/TXT, etc.), structured multi-question replies, dual-track card & slash-command decisions (`/approve`, `/reject`, `/answer`, `/resume`, `/cancel`), and full outbound DLP redaction.
 
 <details>
 <summary>Expand more console and workbench screenshots</summary>
@@ -191,25 +200,24 @@ Recommended for evaluating the full console, scene packs, and client onboarding 
 
 ### Option 3: Production Server Deployment (Docker Compose + PostgreSQL)
 
-For production Linux servers, use [deploy/docker-compose.yml](deploy/docker-compose.yml) with `DSMATRIX_DEV_LOGIN` disabled, `DSMATRIX_PUBLIC_URL` set to your HTTPS reverse-proxy URL, and backups configured for `DSMATRIX_SERVER_SECRET` and the `server-data` / `postgres` volumes:
+For production Linux servers, generate a minimal `.env` with the interactive helper `deploy/init-env.sh` and launch [deploy/docker-compose.yml](deploy/docker-compose.yml) (keep `DSMATRIX_DEV_LOGIN` disabled, point `DSMATRIX_PUBLIC_URL` to your HTTPS reverse proxy, and back up `DSMATRIX_SERVER_SECRET` alongside the `server-data` and `postgres` volumes):
 
 ```bash
 cd deploy
-cp .env.example .env
-# Edit .env and set at least:
-#   DSMATRIX_PUBLIC_URL      HTTPS URL reachable by clients
-#   DSMATRIX_SERVER_SECRET   32+ random characters (encrypts stored secrets; back this up)
-#   POSTGRES_PASSWORD        PostgreSQL password
-#   DSMATRIX_BOOTSTRAP_TOKEN One-time admin token for first-time console setup
+./init-env.sh --profiles core
+# Optionally combine cloud workspaces, isolated browser pool, IM gateway, and headless runners:
+#   ./init-env.sh --profiles core,web,browser,im,runner
 docker compose up -d --build
 ```
 
 Notes:
-- [deploy/docker-compose.yml](deploy/docker-compose.yml) builds from the repository source by default and mounts a `server-data` persistent volume for hosted client installers and runtime packs. Health status is exposed at `/healthz`.
-- To use the prebuilt container image instead, pull the published server image and replace `build:` with `image:` in the `server` service:
+- [deploy/docker-compose.yml](deploy/docker-compose.yml) runs `server` and `postgres` by default, with optional Compose profiles `--profile web`, `--profile browser`, `--profile im`, and `--profile runner` for cloud workspaces, the isolated browser pool, the IM long-connection gateway, and headless runners. Health status is exposed at `/healthz`.
+- To use prebuilt multi-arch images (`linux/amd64` + `linux/arm64`), set `DSMATRIX_IMAGE_PREFIX=ghcr.io/bruc3van/` and `DSMATRIX_IMAGE_TAG=<version>` in `deploy/.env` and start without building:
   ```bash
-  docker pull ghcr.io/bruc3van/dsmatrix-server:latest
+  docker compose pull && docker compose up -d --no-build
   ```
+- Air-gapped deployments can bundle selected profiles with `scripts/package-offline-server.sh --profiles core|web|runner|browser|im|all <version> <output-dir>`, and Kubernetes deployments can use the complete manifests under `deploy/k8s/`.
+- Starting with `2.3.0`, all server and execution-plane container images run as fixed non-root UID `10001:10001`. When upgrading in place from `<= console-v2.2.0` (or `<= console-v2.3.0-rc.7`) with the official Compose files, the `server-data-init` and `runner-data-init` init containers migrate existing volume ownership automatically (manual commands for custom deployments or external NAS mounts are documented in [Enterprise Deployment Guide](docs/enterprise.md#upgrading-and-rolling-back-within-2x)).
 - For Docker-free local development with built-in SQLite (demos and development only), see the [Enterprise Deployment Guide](docs/enterprise.md#server-mode).
 
 ### Rollout Steps
@@ -268,12 +276,12 @@ Without an organisation config, the installer runs directly as a standalone pers
 
 Review the following boundaries before production rollout (full list in [Enterprise Deployment Guide · Known Limitations](docs/enterprise.md#known-limitations)):
 
-- **Independent Releases & Upgrade Order**: The desktop client (`v*`) and management server (`console-v*`) release independently; see [Client CHANGELOG](CHANGELOG.md) and [Console CHANGELOG](apps/console/CHANGELOG.md) (in Chinese). Always upgrade the management server before upgrading desktop clients (for example, `2.0.3` adds random nonces to device proofs and `2.0.5` adds the enterprise knowledge base with protocol v9; both require the server upgrade first). Use tagged releases for production.
+- **Independent Releases & Upgrade Order**: The desktop client (`v*`) and management server (`console-v*`) release independently; see [Client CHANGELOG](CHANGELOG.md) and [Console CHANGELOG](apps/console/CHANGELOG.md) (in Chinese). Always upgrade the management server and execution-plane images before upgrading desktop clients (for example, `2.3.0` advances to `PROTOCOL_VERSION = 20`, adds `Migration 36–47`, and standardizes containers on non-root `UID 10001:10001`, requiring the server upgrade first). Use tagged releases for production.
 - **Offboarding Latency**: Manually disabling a member in the console revokes keys and sessions immediately. Offboarding detected via Feishu / DingTalk / WeCom directory sync takes up to one sync interval (default 15 minutes), as real-time directory push events are not yet integrated. Multi-department users inherit their primary department.
 - **Tool Denial Boundaries**: `run_code` cannot be removed from the model tool list and is intercepted at invocation time with audit logging. Disabling `bash` / `pwsh` terminal tools prevents the agent from executing Python scripts regardless of offline Python runtime settings.
 - **Offline Python Scope**: Bundled offline Python and office libraries ship only in Windows x64 and macOS arm64 installers (excluded from macOS Intel and Linux). LibreOffice (`soffice`) and Poppler (`pdftoppm`) are omitted, so Excel formula recalculation, PPT thumbnail rendering, and Word accept-changes are unavailable. The bundled runtime resides in user data directories as a consistency soft control.
 - **Quota & Cost Precision**: Quotas account for completed requests, so concurrent in-flight bursts may slightly exceed caps. Console cost figures are catalog estimates; upstream provider invoices remain authoritative.
-- **Multi-Instance & Infrastructure**: Single-use device proof replay protection is currently in-memory per server instance (request body binding and the 5-minute window remain active across instances). Production deployments require PostgreSQL and a front-end HTTPS reverse proxy.
+- **Multi-Instance & Infrastructure**: Production deployments require PostgreSQL and a front-end HTTPS reverse proxy. Multi-instance deployments support PostgreSQL advisory locks, `LISTEN/NOTIFY` revision broadcasts, and cross-instance device-proof replay protection (avoid PgBouncer transaction pooling so session-level advisory locks and listeners remain active).
 
 ---
 

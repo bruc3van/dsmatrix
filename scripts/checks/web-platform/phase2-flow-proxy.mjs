@@ -60,6 +60,12 @@ export async function runPhase2ProxyAndScheduleFlow(ctx) {
       assert.equal(wakeHtml.includes('<style>'), false, 'wake page must not contain inline <style>')
       assert.equal(wakeHtml.includes('style="'), false, 'wake page must not contain inline style attribute')
       assert.ok(wakeHtml.includes('/v1/web/wake.css') && wakeHtml.includes('/v1/web/wake-poll.js'))
+      assert.ok(wakeHtml.includes('<link rel="icon"'), 'wake page must include favicon link')
+
+      const faviconRes = await fetch(base + '/favicon.ico')
+      assert.ok(faviconRes.status === 200 || faviconRes.status === 204, `expected /favicon.ico 200 or 204, got ${String(faviconRes.status)}`)
+      const loginHtml = await (await fetch(base + '/v1/auth/web-login')).text()
+      assert.ok(loginHtml.includes('<link rel="icon"'), 'web-login page must include favicon link')
 
       const wakeCss = await fetch(base + '/v1/web/wake.css')
       const wakeJs = await fetch(base + '/v1/web/wake-poll.js')
@@ -100,7 +106,8 @@ export async function runPhase2ProxyAndScheduleFlow(ctx) {
         assert.equal(rootBackendReq?.ifNoneMatch, '', 'proxy must strip If-None-Match on root GET')
         assert.equal(rootBackendReq?.acceptEncoding, 'identity', 'proxy must force identity encoding on root GET')
         const defaultHtml = await defaultHtmlRes.text()
-        assert.ok(defaultHtml.includes('<title lang="en">DSMatrix</title>'), `expected default DSMatrix title in proxied HTML: ${defaultHtml}`)
+        assert.ok(defaultHtml.includes('<title lang="en">迪思矩阵科技有限公司</title>'), `expected tenant org name title in proxied HTML: ${defaultHtml}`)
+        assert.ok(defaultHtml.includes('<meta name="dsmatrix-brand-name" content="迪思矩阵科技有限公司" />'), `expected brand meta tag in proxied HTML: ${defaultHtml}`)
         assert.equal(defaultHtml.includes('DSH Local Build'), false)
         assert.ok(defaultHtml.includes('href="/console/logo.svg"'), `expected default DSMatrix favicon in proxied HTML: ${defaultHtml}`)
         assert.equal(defaultHtml.includes('favicon-dark.svg'), false)
@@ -112,7 +119,7 @@ export async function runPhase2ProxyAndScheduleFlow(ctx) {
           })
           assert.equal(r.status, 200)
           const txt = await r.text()
-          assert.ok(txt.includes('>DSMatrix</title>'), `${rel} must be rewritten`)
+          assert.ok(txt.includes('>迪思矩阵科技有限公司</title>'), `${rel} must be rewritten`)
         }
         const headRes = await fetch(base + `/app/${encodeURIComponent(aliceWsId)}/`, {
           method: 'HEAD',
@@ -159,13 +166,39 @@ export async function runPhase2ProxyAndScheduleFlow(ctx) {
           const brandedHtml = await brandedHtmlRes.text()
           assert.ok(brandedHtml.includes('<title lang="en">迪思矩阵科技有限公司</title>'), `expected custom tenant title in proxied HTML: ${brandedHtml}`)
           assert.ok(brandedHtml.includes('href="data:image/svg+xml;charset=utf-8,') && brandedHtml.includes('type="image/svg+xml"'), `expected custom safe SVG logo favicon: ${brandedHtml}`)
+          assert.ok(brandedHtml.includes('<meta name="dsmatrix-brand-name" content="迪思矩阵科技有限公司" />'), `expected brand meta tag in proxied HTML: ${brandedHtml}`)
         } finally {
           await adminJson(base, adminCookie, 'PATCH', '/admin/api/organization', { branding: { appName: '', logoSvg: '' } })
+        }
+
+        // Updating organization name without branding.appName must immediately reflect in /app/:wsId/ HTML title and meta tag.
+        try {
+          const resetOrg = await adminJson(base, adminCookie, 'PATCH', '/admin/api/organization', { name: 'My Organisation' })
+          assert.equal(resetOrg.status, 200)
+          const defaultOrgHtml = await (await fetch(base + `/app/${encodeURIComponent(aliceWsId)}/`, {
+            headers: { cookie: aliceWebCookie, accept: 'text/html' },
+          })).text()
+          assert.ok(defaultOrgHtml.includes('<title lang="en">DSMatrix</title>'), `expected DSMatrix title for My Organisation: ${defaultOrgHtml}`)
+          const orgPut = await adminJson(base, adminCookie, 'PATCH', '/admin/api/organization', { name: '迪思矩阵科技有限公司' })
+          assert.equal(orgPut.status, 200)
+          const orgHtmlRes = await fetch(base + `/app/${encodeURIComponent(aliceWsId)}/`, {
+            headers: { cookie: aliceWebCookie, accept: 'text/html' },
+          })
+          assert.equal(orgHtmlRes.status, 200)
+          const orgHtml = await orgHtmlRes.text()
+          assert.ok(orgHtml.includes('<title lang="en">迪思矩阵科技有限公司</title>'), `expected org name fallback title in proxied HTML: ${orgHtml}`)
+          assert.ok(orgHtml.includes('<meta name="dsmatrix-brand-name" content="迪思矩阵科技有限公司" />'), `expected org name brand meta tag: ${orgHtml}`)
+          assert.match(orgHtml, /<meta name="dsmatrix-brand-revision" content="\d+" \/>/u, `expected brand revision meta tag: ${orgHtml}`)
+        } finally {
+          await adminJson(base, adminCookie, 'PATCH', '/admin/api/organization', { name: '迪思矩阵科技有限公司' })
         }
 
         // Pure html-brand & brand-title hardening checks: non-brand untouched, single-pass entities, prefix-brand session suffix, O(N) ReDoS guard.
         const nonBrandHtml = '<!doctype html><html><head><title>Safe Public Page</title></head><body>ok</body></html>'
         assert.equal(rewriteWorkspaceHtmlBranding(nonBrandHtml, { appName: '迪思矩阵科技有限公司' }), nonBrandHtml, 'non-DSH HTML titles must stay untouched')
+        const iconOnlyNonBrand = '<!doctype html><html><head><link rel="icon" href="/favicon.svg"><title>Other Page</title></head><body>ok</body></html>'
+        const iconOnlyOut = rewriteWorkspaceHtmlBranding(iconOnlyNonBrand, { appName: '迪思矩阵科技有限公司' }, '迪思矩阵科技有限公司', 42)
+        assert.equal(iconOnlyOut.includes('dsmatrix-brand-name'), false, 'icon-only rewrite on non-DSH title must not inject brand meta tags')
         const entityHtml = '<!doctype html><html><head><title>A &amp;lt; B &#x2014; DSH Local Build</title></head><body></body></html>'
         const rewrittenEntityHtml = rewriteWorkspaceHtmlBranding(entityHtml, { appName: '迪思矩阵科技' })
         assert.ok(rewrittenEntityHtml.includes('<title>A &amp;lt; B — 迪思矩阵科技</title>'), `single-pass entity decoding must preserve &amp;lt;: ${rewrittenEntityHtml}`)

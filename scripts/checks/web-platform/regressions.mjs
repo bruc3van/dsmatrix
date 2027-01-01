@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
+import { registerNoVncTakeoverE2eTests } from './novnc-takeover-e2e.mjs'
 import { registerReviewRc14WebPlatformTests } from './review-rc14-regressions.mjs'
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
@@ -232,6 +233,61 @@ export function registerRegressionsTests() {
         assert.match(yml, /runner-data-init:[\s\S]*network_mode:\s*none[\s\S]*cap_drop:[\s\S]*-\s*ALL[\s\S]*CHOWN[\s\S]*FOWNER[\s\S]*DAC_OVERRIDE[\s\S]*no-new-privileges:true/u, `Issue 7: ${label} must define hardened runner-data-init`)
         assert.match(yml, /server-data-init:\s*\r?\n\s*condition:\s*service_completed_successfully/u, `Issue 7: ${label} server must wait for server-data-init`)
         assert.match(yml, /runner-data-init:\s*\r?\n\s*condition:\s*service_completed_successfully/u, `Issue 7: ${label} runner must wait for runner-data-init`)
+        assert.equal(yml.includes('-maxdepth 2'), false, `${label} init containers must scan full volume tree rather than -maxdepth 2`)
+        assert.match(yml, /find \/data -xdev \\\( ! -user 10001 -o ! -group 10001 \\\) -exec chown -h 10001:10001 \{\} \+/u, `${label} server-data-init must reconcile single filesystem with find -xdev -exec chown -h`)
+        assert.match(yml, /find \/data\/runner -xdev \\\( ! -user 10001 -o ! -group 10001 \\\) -exec chown -h 10001:10001 \{\} \+/u, `${label} runner-data-init must reconcile single filesystem with find -xdev -exec chown -h`)
+      }
+
+      // Verify server startup storage permission preflight surfaces actionable chown guidance on EACCES
+      // including nested sharded directories and non-KB storage roots, while skipping symlinks.
+      if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+        const { symlinkSync } = await import('node:fs')
+        const { checkStoragePermissions, formatStoragePreflightWarning } = await import('../../../apps/server/src/storage-preflight.ts')
+        const preflightDir = join(work, 'preflight-data')
+        const kbDefaultDir = join(preflightDir, 'knowledge-blobs', 'default')
+        const kbDeepShard = join(kbDefaultDir, 'aa', 'bb')
+        const runtimeLockedDir = join(preflightDir, 'runtime-packs', 'agent', 'locked')
+        const externalLockedDir = join(work, 'external-locked-dir')
+        mkdirSync(kbDeepShard, { recursive: true })
+        mkdirSync(runtimeLockedDir, { recursive: true })
+        mkdirSync(externalLockedDir, { recursive: true })
+        symlinkSync(externalLockedDir, join(kbDefaultDir, 'outside-link'))
+        chmodSync(externalLockedDir, 0o000)
+        chmodSync(kbDeepShard, 0o000)
+        chmodSync(runtimeLockedDir, 0o000)
+        try {
+          const preflightCfg = loadConfig({
+            PORT: '0',
+            DATABASE_URL: `sqlite:${join(preflightDir, 'test.sqlite')}`,
+            DSMATRIX_SERVER_SECRET: SERVER_SECRET,
+            DSMATRIX_PUBLIC_URL: 'http://127.0.0.1:8080',
+            DSMATRIX_TENANT_ID: 'default',
+            DSMATRIX_KNOWLEDGE_DIR: join(preflightDir, 'knowledge-blobs'),
+            DSMATRIX_RUNTIME_PACKS_DIR: join(preflightDir, 'runtime-packs'),
+            DSMATRIX_CLIENT_RELEASES_DIR: join(preflightDir, 'client-releases'),
+            DSMATRIX_ARTIFACTS_DIR: join(preflightDir, 'artifact-blobs'),
+          })
+          const deepIssues = checkStoragePermissions(preflightCfg)
+          assert.ok(deepIssues.some((i) => i.path === kbDeepShard && i.code === 'EACCES'), 'preflight must detect deep sharded knowledge directory')
+          assert.ok(deepIssues.some((i) => i.path === runtimeLockedDir && i.code === 'EACCES'), 'preflight must detect unreadable nested runtime-packs directory')
+          assert.equal(deepIssues.some((i) => i.path.includes('outside-link') || i.path === externalLockedDir), false, 'preflight must skip symlinks')
+          chmodSync(kbDeepShard, 0o700)
+          chmodSync(runtimeLockedDir, 0o700)
+          chmodSync(kbDefaultDir, 0o000)
+          const issues = checkStoragePermissions(preflightCfg)
+          assert.ok(issues.some((i) => i.path === kbDefaultDir && i.code === 'EACCES'), 'preflight must detect unreadable knowledge-blobs/default')
+          const warning = formatStoragePreflightWarning(issues)
+          assert.match(warning, /\[server:storage-preflight\]/u)
+          assert.match(warning, /10001:10001/u)
+          assert.match(warning, /chown -R -P -h 10001:10001 \/data/u)
+          chmodSync(kbDefaultDir, 0o700)
+          assert.deepEqual(checkStoragePermissions(preflightCfg), [], 'preflight must pass once directory permissions are restored')
+        } finally {
+          chmodSync(kbDefaultDir, 0o700)
+          chmodSync(kbDeepShard, 0o700)
+          chmodSync(runtimeLockedDir, 0o700)
+          chmodSync(externalLockedDir, 0o700)
+        }
       }
       const litellmSection = composeYml.split(/\r?\n  litellm:\r?\n/u)[1]?.split(/\r?\n  [a-z-]+:\r?\n/u)[0] ?? ''
       assert.equal(litellmSection.includes('server-data-init'), false, 'Issue 7: litellm must not depend on server-data-init')
@@ -728,4 +784,5 @@ export function registerRegressionsTests() {
   })
 
   registerReviewRc14WebPlatformTests()
+  registerNoVncTakeoverE2eTests()
 }

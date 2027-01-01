@@ -85,9 +85,14 @@ export async function buildWorkbenchPlugin() {
     throw new Error(`workbench-plugin client bundle emitted non-platform require(s): ${[...new Set(unknownClientRequires)].join(', ')}`)
   }
 
+  const rootPkg = JSON.parse(readFileSync(join(APP_DIR, 'package.json'), 'utf8'))
+  const releaseVersion = typeof rootPkg.version === 'string' && rootPkg.version.trim() !== ''
+    ? rootPkg.version.trim()
+    : '0.0.0'
+
   const manifest = {
     name: PLUGIN_PACKAGE_NAME,
-    version: '0.1.0',
+    version: releaseVersion,
     private: true,
     type: 'module',
     main: './lib/index.js',

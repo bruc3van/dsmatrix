@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -6,7 +7,9 @@ import { test } from 'node:test'
 import { createApp } from '../../../apps/server/src/app.ts'
 import { verifyAudit } from '../../../apps/server/src/audit.ts'
 import { loadConfig } from '../../../apps/server/src/config.ts'
-import { openDb } from '../../../apps/server/src/db.ts'
+import { createSealer } from '../../../apps/server/src/crypto.ts'
+import { createRevisionNotifier, formatRevisionChannelPayload, openDb } from '../../../apps/server/src/db.ts'
+import { createStore } from '../../../apps/server/src/store.ts'
 
 export function registerTlsAndAuditHardeningTests() {
 test('self-signed HTTPS + DSMATRIX_TLS_CA_FILE end-to-end join, download, and MDM precedence', async () => {
@@ -325,6 +328,143 @@ test('malformed URI/Cookie rejection and multi-batch verifyAudit (>1,000 events)
   } finally {
     await edgeApp.close()
     rmSync(edgeWork, { recursive: true, force: true })
+  }
+})
+
+test('disable-three-admin refreshes running server permissions without stale tenant cache and emits tenant-scoped revision payload', async () => {
+  const work = mkdtempSync(join(tmpdir(), 'dsmatrix-three-admin-cli-'))
+  const dbPath = join(work, 'server.sqlite')
+  const dbUrl = 'sqlite:' + dbPath
+  const secret = 't'.repeat(48)
+  const tenantId = 'ta-cli-test'
+  const db = await openDb(dbUrl)
+  const config = loadConfig({
+    PORT: '0',
+    HOST: '127.0.0.1',
+    DATABASE_URL: dbUrl,
+    DSMATRIX_TENANT_ID: tenantId,
+    DSMATRIX_TENANT_NAME: '迪思矩阵科技有限公司',
+    DSMATRIX_PUBLIC_URL: 'http://127.0.0.1',
+    DSMATRIX_SERVER_SECRET: secret,
+    DSMATRIX_DEV_LOGIN: '1',
+    DSMATRIX_GATEWAY: 'none',
+    DSMATRIX_KNOWLEDGE_DIR: join(work, 'kb'),
+    DSMATRIX_ARTIFACTS_DIR: join(work, 'art'),
+    DSMATRIX_CLIENT_RELEASES_DIR: join(work, 'rel'),
+    DSMATRIX_RUNTIME_PACKS_DIR: join(work, 'pack'),
+  })
+  const app = await createApp({ config, db })
+  try {
+    const base = await app.listen()
+    config.publicUrl = base
+    const notifier = createRevisionNotifier(db, dbUrl, tenantId)
+    const expectedPayload = formatRevisionChannelPayload(tenantId, 'config', notifier.originId)
+    assert.equal(notifier.formatPayload('config'), expectedPayload)
+    assert.equal(expectedPayload.split('|').length, 3, 'revision payload must contain tenantTag|reason|originId')
+    await notifier.close()
+
+    const sys = await app.store.createUser({ name: 'Sys', email: 'sys@ta-cli.example', role: 'sysadmin' })
+    const sec = await app.store.createUser({ name: 'Sec', email: 'sec@ta-cli.example', role: 'secadmin' })
+    const aud = await app.store.createUser({ name: 'Aud', email: 'aud@ta-cli.example', role: 'auditor' })
+    const restored = await app.store.createUser({ name: 'Restored', email: 'restored@ta-cli.example', role: 'member' })
+    assert.ok(sys.id && aud.id)
+
+    const secCookie = 'dsmatrix_console=' + await app.auth.consoleSession(sec)
+    const enableRes = await fetch(base + '/admin/api/organization', {
+      method: 'PATCH',
+      headers: { cookie: secCookie, origin: base, 'content-type': 'application/json' },
+      body: JSON.stringify({ threeAdminMode: true }),
+    })
+    assert.equal(enableRes.status, 200)
+
+    const meBeforeRes = await fetch(base + '/admin/api/me', { headers: { cookie: secCookie } })
+    assert.equal(meBeforeRes.status, 200)
+    const meBefore = await meBeforeRes.json()
+    assert.equal(meBefore.organization.threeAdminMode, true)
+    assert.equal(meBefore.capabilities.threeAdminMode, true)
+
+    const cacheVersionBefore = app.store.cacheVersion()
+    // Simulate an out-of-process CLI store sharing the same DB without calling app.store.invalidateCache().
+    const externalStore = createStore(db, tenantId, createSealer(secret))
+    assert.equal(await externalStore.disableThreeAdminMode(), true)
+    await db.run("UPDATE users SET role = 'admin' WHERE tenant_id = $1 AND id = $2", [tenantId, restored.id])
+    const restoredCookie = 'dsmatrix_console=' + await app.auth.consoleSession(await app.store.user(restored.id))
+
+    // Query immediately inside the 2s tenantCache TTL window.
+    const meAfterRes = await fetch(base + '/admin/api/me', { headers: { cookie: restoredCookie } })
+    assert.equal(meAfterRes.status, 200)
+    const meAfter = await meAfterRes.json()
+    assert.equal(meAfter.organization.threeAdminMode, false, 'GET /admin/api/me must immediately reflect threeAdminMode=false')
+    assert.equal(meAfter.capabilities.threeAdminMode, false)
+    assert.equal(meAfter.capabilities.canManageSystem, true, 'restored admin must immediately regain canManageSystem')
+    assert.equal(meAfter.capabilities.canManageSecurity, true, 'restored admin must immediately regain canManageSecurity')
+    assert.equal(meAfter.capabilities.canManageKbGlobal, true)
+    assert.equal(meAfter.capabilities.canViewAudit, true)
+    assert.ok(app.store.cacheVersion() > cacheVersionBefore, 'fresh tenant read must invalidate stale store caches when DB revision changed')
+
+    const sysWriteRes = await fetch(base + '/admin/api/organization', {
+      method: 'PATCH',
+      headers: { cookie: restoredCookie, origin: base, 'content-type': 'application/json' },
+      body: JSON.stringify({ name: '迪思矩阵科技有限公司-新' }),
+    })
+    assert.equal(sysWriteRes.status, 200, 'restored admin must be able to perform system writes without restart')
+    const secWriteRes = await fetch(base + `/admin/api/users/${aud.id}`, {
+      method: 'PATCH',
+      headers: { cookie: restoredCookie, origin: base, 'content-type': 'application/json' },
+      body: JSON.stringify({ canCreateKbSpace: true }),
+    })
+    assert.equal(secWriteRes.status, 200, 'restored admin must be able to perform security writes without restart')
+
+    // Re-enable in DB and verify actual CLI entrypoint prints completion and restart guidance.
+    await db.run('UPDATE tenants SET three_admin_mode = 1 WHERE id = $1', [tenantId])
+    const cliStdout = execFileSync(process.execPath, [join(import.meta.dirname, '..', '..', '..', 'apps', 'server', 'src', 'main.ts'), 'disable-three-admin'], {
+      env: {
+        ...process.env,
+        DATABASE_URL: dbUrl,
+        DSMATRIX_TENANT_ID: tenantId,
+        DSMATRIX_TENANT_NAME: '迪思矩阵科技有限公司',
+        DSMATRIX_PUBLIC_URL: 'http://127.0.0.1',
+        DSMATRIX_SERVER_SECRET: secret,
+        DSMATRIX_KNOWLEDGE_DIR: join(work, 'kb'),
+        DSMATRIX_ARTIFACTS_DIR: join(work, 'art'),
+        DSMATRIX_CLIENT_RELEASES_DIR: join(work, 'rel'),
+        DSMATRIX_RUNTIME_PACKS_DIR: join(work, 'pack'),
+      },
+      encoding: 'utf8',
+    })
+    assert.match(cliStdout, /Three-admin separation mode has been disabled\./)
+    assert.match(cliStdout, /restart dsmatrix-server/i)
+    const rowAfterCli = await db.get('SELECT three_admin_mode FROM tenants WHERE id = $1', [tenantId])
+    assert.equal(Number(rowAfterCli?.three_admin_mode), 0)
+
+    // Blind-review Issue 1: invalidateTenantCache() (via bumpKbRevision) must not suppress cross-cache invalidation
+    // when an external process subsequently changes config_revision / three_admin_mode.
+    await app.store.departments()
+    await app.store.tenant({ fresh: true })
+    await app.store.bumpKbRevision()
+    const verBeforeExternal = app.store.cacheVersion()
+    await externalStore.bumpRevision()
+    await app.store.tenant({ fresh: true })
+    assert.ok(app.store.cacheVersion() > verBeforeExternal, 'tenant({ fresh: true }) after invalidateTenantCache() must still invalidate non-tenant store caches')
+
+    // Blind-review Issue 14: when running against PostgreSQL, verify real cross-connection pg_notify invalidates cache.
+    if (db.engine === 'postgres') {
+      const { formatRevisionChannelPayload } = await import('../../../apps/server/src/db.ts')
+      const verBeforeNotify = app.store.cacheVersion()
+      await db.run('SELECT pg_notify($1, $2)', [
+        'dsmatrix_rev',
+        formatRevisionChannelPayload(tenantId, 'config', 'ext-cli-test'),
+      ])
+      const deadline = Date.now() + 3_000
+      while (app.store.cacheVersion() === verBeforeNotify && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 30))
+      }
+      assert.ok(app.store.cacheVersion() > verBeforeNotify, 'PostgreSQL LISTEN/NOTIFY must invalidate running server cache across connections')
+    }
+    console.log('✓ disable-three-admin live cache invalidation, tenant-scoped payload, and CLI guidance verified')
+  } finally {
+    await app.close()
+    rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }
 })
 }

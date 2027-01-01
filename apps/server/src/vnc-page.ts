@@ -537,6 +537,7 @@ export function renderVncTakeoverPage(params: VncTakeoverPageParams): string {
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>${escapeHtml(title)}</title>
+<link rel="icon" href="/console/logo.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/v1/assets/vnc-viewer.css">
 </head>
 <body>

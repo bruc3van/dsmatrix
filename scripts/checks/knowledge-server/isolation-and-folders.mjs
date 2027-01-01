@@ -188,6 +188,98 @@ export async function runIsolationAndFoldersPhase(ctx) {
     assert.deepEqual(Buffer.from(await gcDownload.arrayBuffer()), gcPayload)
     assert.equal(existsSync(gcStore.blobPath(gcDigest)), true)
     assert.equal((await callAs(secCookie, 'PATCH', '/admin/api/kb/quota', { maxFileBytes: 20 * 1024 * 1024 })).status, 403)
+
+    // Admin folder-permissions API mirrors client validation, RBAC, audit, ancestor conflict, and cascade rules.
+    const adminFpSpace = (await callAs(sysCookie, 'POST', '/admin/api/kb/spaces', { name: 'AdminFolderPerms', slug: 'admin-folder-perms', syncPolicy: 'auto' })).body
+    assert.equal((await callAs(secCookie, 'PUT', `/admin/api/kb/spaces/${adminFpSpace.id}/permissions`, {
+      permissions: [{ targetType: 'user', targetId: peerA.id, permission: 'read' }],
+    })).status, 200)
+    const fpSeedFile = await fetch(base + `/admin/api/kb/spaces/${adminFpSpace.id}/documents`, {
+      method: 'POST',
+      headers: { cookie: sysCookie, 'content-type': 'application/octet-stream', 'X-KB-Rel-Path': encodeURIComponent('blocking-file') },
+      body: Buffer.from('not-a-directory'),
+    })
+    assert.equal(fpSeedFile.status, 201)
+    assert.equal((await callAs(sysCookie, 'PUT', `/admin/api/kb/spaces/${adminFpSpace.id}/folder-permissions`, {
+      pathPrefix: 'team/sub',
+      userIds: [peerA.id],
+    })).status, 200)
+    const fpReadback = await callAs(sysCookie, 'GET', `/admin/api/kb/spaces/${adminFpSpace.id}/folder-permissions`)
+    assert.equal(fpReadback.status, 200)
+    assert.deepEqual(fpReadback.body.permissions.map(p => ({ pathPrefix: p.pathPrefix, targetId: p.targetId })), [{ pathPrefix: 'team/sub', targetId: peerA.id }])
+    const fpNonMember = await callAs(sysCookie, 'PUT', `/admin/api/kb/spaces/${adminFpSpace.id}/folder-permissions`, {
+      pathPrefix: 'team/sub',
+      userIds: [peerB.id],
+    })
+    assert.equal(fpNonMember.status, 403)
+    assert.equal(fpNonMember.body.error, 'kb_target_not_space_member')
+    assert.equal((await callAs(sysCookie, 'PUT', `/admin/api/kb/spaces/${adminFpSpace.id}/folder-permissions`, {
+      pathPrefix: '',
+      userIds: [peerA.id],
+    })).status, 400)
+    assert.equal((await callAs(sysCookie, 'PUT', `/admin/api/kb/spaces/${adminFpSpace.id}/folder-permissions`, {
+      pathPrefix: 'team/sub',
+      userIds: [123],
+    })).status, 400)
+    assert.equal((await callAs(audCookie2, 'GET', `/admin/api/kb/spaces/${adminFpSpace.id}/folder-permissions`)).status, 200)
+    assert.equal((await callAs(audCookie2, 'PUT', `/admin/api/kb/spaces/${adminFpSpace.id}/folder-permissions`, {
+      pathPrefix: 'team/sub',
+      userIds: [peerA.id],
+    })).status, 403)
+    assert.equal((await callAs(secCookie, 'GET', `/admin/api/kb/spaces/${adminFpSpace.id}/folder-permissions`)).status, 403)
+    assert.equal((await callAs(secCookie, 'PUT', `/admin/api/kb/spaces/${adminFpSpace.id}/folder-permissions`, {
+      pathPrefix: 'team/sub',
+      userIds: [peerA.id],
+    })).status, 403)
+    assert.equal((await callAs(sysCookie, 'PUT', `/admin/api/kb/spaces/${adminFpSpace.id}/folder-permissions`, {
+      pathPrefix: 'blocking-file/child',
+      userIds: [peerA.id],
+    })).status, 409)
+    const fpAudit = await db.get(
+      "SELECT detail FROM audit_events WHERE tenant_id = $1 AND action = 'kb.permissions.updated' AND target = $2 ORDER BY seq DESC LIMIT 1",
+      [tenantId, adminFpSpace.id],
+    )
+    assert.ok(fpAudit !== undefined && JSON.parse(fpAudit.detail).source === 'admin', 'admin folder permission update must audit source=admin')
+    // Grant peerB space manage and peerA read; verify delegated space manager RBAC, clearing with [], archived space consistency, and cascade removal.
+    assert.equal((await callAs(secCookie, 'PUT', `/admin/api/kb/spaces/${adminFpSpace.id}/permissions`, {
+      permissions: [
+        { targetType: 'user', targetId: peerA.id, permission: 'read' },
+        { targetType: 'user', targetId: peerB.id, permission: 'manage' },
+      ],
+    })).status, 200)
+    const fpPeerBPerson = await app.store.user(peerB.id)
+    const peerBCookie = 'dsmatrix_console=' + await app.auth.consoleSession(fpPeerBPerson)
+    assert.equal((await callAs(peerBCookie, 'GET', `/admin/api/kb/spaces/${adminFpSpace.id}/folder-permissions`)).status, 200, 'delegated space manager must read own space folder permissions')
+    assert.equal((await callAs(peerBCookie, 'PUT', `/admin/api/kb/spaces/${adminFpSpace.id}/folder-permissions`, {
+      pathPrefix: 'team/sub',
+      userIds: [peerA.id],
+    })).status, 200, 'delegated space manager must update own space folder permissions')
+    assert.equal((await callAs(peerBCookie, 'GET', `/admin/api/kb/spaces/${spaceA.id}/folder-permissions`)).status, 403, 'delegated space manager must be denied unmanaged space folder permissions')
+    assert.equal((await callAs(peerBCookie, 'PUT', `/admin/api/kb/spaces/${spaceA.id}/folder-permissions`, {
+      pathPrefix: 'team/sub',
+      userIds: [peerA.id],
+    })).status, 403, 'delegated space manager must be denied writing unmanaged space folder permissions')
+    assert.equal((await callAs(peerBCookie, 'PUT', `/admin/api/kb/spaces/${adminFpSpace.id}/folder-permissions`, {
+      pathPrefix: 'team/sub',
+      userIds: [],
+    })).status, 200, 'empty userIds must clear existing folder sharer rules')
+    assert.deepEqual((await callAs(peerBCookie, 'GET', `/admin/api/kb/spaces/${adminFpSpace.id}/folder-permissions`)).body.permissions, [])
+    assert.equal((await callAs(peerBCookie, 'PUT', `/admin/api/kb/spaces/${adminFpSpace.id}/folder-permissions`, {
+      pathPrefix: 'team/sub',
+      userIds: [peerA.id],
+    })).status, 200)
+    assert.equal((await callAs(secCookie, 'PUT', `/admin/api/kb/spaces/${adminFpSpace.id}/permissions`, {
+      permissions: [{ targetType: 'user', targetId: peerB.id, permission: 'manage' }],
+    })).status, 200)
+    const fpAfterCascade = await callAs(sysCookie, 'GET', `/admin/api/kb/spaces/${adminFpSpace.id}/folder-permissions`)
+    assert.equal(fpAfterCascade.status, 200)
+    assert.deepEqual(fpAfterCascade.body.permissions, [], 'removing user from space root must cascade remove folder sharer rule')
+    assert.equal((await callAs(sysCookie, 'POST', `/admin/api/kb/spaces/${adminFpSpace.id}/archive`)).status, 200)
+    assert.equal((await callAs(sysCookie, 'GET', `/admin/api/kb/spaces/${adminFpSpace.id}/folder-permissions`)).status, 200, 'admin GET folder-permissions must allow inspecting archived spaces')
+    assert.equal((await callAs(sysCookie, 'PUT', `/admin/api/kb/spaces/${adminFpSpace.id}/folder-permissions`, {
+      pathPrefix: 'team/sub',
+      userIds: [peerB.id],
+    })).status, 409, 'admin PUT folder-permissions must return 409 on archived space')
     assert.equal((await callAs(secCookie, 'GET', '/admin/api/audit')).status, 403)
     assert.equal((await callAs(secCookie, 'PATCH', `/admin/api/users/${peerB.id}`, { role: 'admin' })).body.error, 'admin_role_disabled_in_three_admin_mode')
     // Last role protection in three-admin mode.

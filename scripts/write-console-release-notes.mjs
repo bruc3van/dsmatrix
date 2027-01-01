@@ -60,11 +60,11 @@ DSMATRIX_IMAGE_TAG=${version}
 docker compose -f deploy/docker-compose.yml pull
 docker compose -f deploy/docker-compose.yml up -d --no-build
 
-# 可选：同时启用云端工作区、隔离浏览器与无头执行节点时额外拉取对应镜像并启动
-docker compose -f deploy/docker-compose.yml --profile web --profile browser --profile runner pull
+# 可选：同时启用云端工作区、隔离浏览器、无头执行节点与 IM 长连接网关时额外拉取对应镜像并启动
+docker compose -f deploy/docker-compose.yml --profile web --profile browser --profile runner --profile im pull
 docker pull ${imagePrefix}dsmatrix-web:${version}
 docker pull ${imagePrefix}dsmatrix-virtual-desktop:${version}
-docker compose -f deploy/docker-compose.yml --profile web --profile browser --profile runner up -d --no-build
+docker compose -f deploy/docker-compose.yml --profile web --profile browser --profile runner --profile im up -d --no-build
 \`\`\`
 
 > 升级服务端不会改动 PostgreSQL 数据卷，启动时会自动执行增量数据库迁移；如未改动桌面端协议，员工无需强制重装客户端。

@@ -41,6 +41,33 @@ import {
   type TaskRunRow,
 } from './types.ts'
 
+function parsePositiveScheduleVersion(value: unknown): number {
+  if (typeof value === 'number') {
+    if (Number.isSafeInteger(value) && value >= 1) return value
+    throw new HttpError(400, 'invalid_schedule_version', 'expectedScheduleVersion must be a positive integer')
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (/^[1-9]\d*$/.test(trimmed)) {
+      const parsed = Number(trimmed)
+      if (Number.isSafeInteger(parsed) && parsed >= 1) return parsed
+    }
+  }
+  throw new HttpError(400, 'invalid_schedule_version', 'expectedScheduleVersion must be a positive integer')
+}
+
+function parseExpectedScheduleVersion(raw: Record<string, unknown>): number | undefined {
+  const hasExpected = raw['expectedScheduleVersion'] !== undefined
+  const hasScheduleVersion = raw['scheduleVersion'] !== undefined
+  if (!hasExpected && !hasScheduleVersion) return undefined
+  const expected = hasExpected ? parsePositiveScheduleVersion(raw['expectedScheduleVersion']) : undefined
+  const version = hasScheduleVersion ? parsePositiveScheduleVersion(raw['scheduleVersion']) : undefined
+  if (expected !== undefined && version !== undefined && expected !== version) {
+    throw new HttpError(400, 'invalid_schedule_version', 'expectedScheduleVersion and scheduleVersion must match when both are provided')
+  }
+  return expected ?? version
+}
+
 export function createAutomationJobOps(base: AutomationBaseContext, shared: AutomationSharedOps) {
   const { db, tenantId, store } = base
   const { assertArchiveMaintainPermission, getJob, getRun, listOwnedServiceAccounts } = shared
@@ -64,6 +91,11 @@ export function createAutomationJobOps(base: AutomationBaseContext, shared: Auto
   ): Promise<ScheduledJobRow> {
     const existing = id !== undefined ? await getJob(id) : undefined
     if (id !== undefined && existing === undefined) throw new HttpError(404, 'schedule_not_found')
+    const clientExpectedVersion = existing !== undefined ? parseExpectedScheduleVersion(raw) : undefined
+    const currentScheduleVersion = existing !== undefined ? Number(existing.schedule_version ?? 1) : 1
+    if (existing !== undefined && clientExpectedVersion !== undefined && clientExpectedVersion !== currentScheduleVersion) {
+      throw new HttpError(409, 'schedule_conflict', 'schedule was modified concurrently; please reload and retry', { currentVersion: currentScheduleVersion })
+    }
 
     const sourceKind: ScheduleSourceKind = existing?.source_kind ?? 'managed'
     if (existing !== undefined && sourceKind === 'personal_synced') {
@@ -261,7 +293,23 @@ export function createAutomationJobOps(base: AutomationBaseContext, shared: Auto
       )
       await store.audit({ actorType: 'admin', actorId, action: 'schedule.created', target: jobId, detail: { name, ownerUserId, scheduleKind, targetDeviceId: targetDeviceId ?? '', enabled } })
     } else if (!shouldTouchScheduleState) {
-      await db.run(
+      const params: Param[] = [
+        name, sourceKind, ownerUserId, sourceDeviceId, externalScheduleId,
+        prompt, targetDeviceId, JSON.stringify(runnerLabels),
+        allowedModels !== null ? JSON.stringify(allowedModels) : null, defaultModel,
+        JSON.stringify(allowedMcpIds),
+        allowedSkillIds !== null ? JSON.stringify(allowedSkillIds) : null,
+        JSON.stringify(allowedKbSpaceIds),
+        kbPreloadFiles ? 1 : 0, securityProfile, permissionMode, maxConcurrency, overlapPolicy, maxAttempts,
+        timeoutSeconds, archiveKbSpaceId, archiveKbPrefix, notifyPolicy,
+        now, tenantId, jobId,
+      ]
+      let whereClause = 'tenant_id = $25 AND id = $26'
+      if (clientExpectedVersion !== undefined) {
+        params.push(clientExpectedVersion)
+        whereClause += ' AND schedule_version = $27'
+      }
+      const changed = await db.run(
         `UPDATE scheduled_jobs SET
           name = $1, source_kind = $2, owner_user_id = $3, source_device_id = $4, external_schedule_id = $5,
           prompt = $6, target_device_id = $7, runner_labels_json = $8,
@@ -269,23 +317,19 @@ export function createAutomationJobOps(base: AutomationBaseContext, shared: Auto
           kb_preload_files = $14, security_profile = $15, permission_mode = $16, max_concurrency = $17, overlap_policy = $18, max_attempts = $19,
           timeout_seconds = $20, archive_kb_space_id = $21, archive_kb_prefix = $22, notify_policy = $23,
           schedule_version = schedule_version + 1, updated_at = $24
-         WHERE tenant_id = $25 AND id = $26`,
-        [
-          name, sourceKind, ownerUserId, sourceDeviceId, externalScheduleId,
-          prompt, targetDeviceId, JSON.stringify(runnerLabels),
-          allowedModels !== null ? JSON.stringify(allowedModels) : null, defaultModel,
-          JSON.stringify(allowedMcpIds),
-          allowedSkillIds !== null ? JSON.stringify(allowedSkillIds) : null,
-          JSON.stringify(allowedKbSpaceIds),
-          kbPreloadFiles ? 1 : 0, securityProfile, permissionMode, maxConcurrency, overlapPolicy, maxAttempts,
-          timeoutSeconds, archiveKbSpaceId, archiveKbPrefix, notifyPolicy,
-          now, tenantId, jobId,
-        ],
+         WHERE ${whereClause}`,
+        params,
       )
+      if (clientExpectedVersion !== undefined && changed !== 1) {
+        const latest = await getJob(jobId)
+        throw new HttpError(409, 'schedule_conflict', 'schedule was modified concurrently; please reload and retry', {
+          currentVersion: Number(latest?.schedule_version ?? currentScheduleVersion),
+        })
+      }
       const latestAfterEdit = await getJob(jobId)
       await store.audit({ actorType: 'admin', actorId, action: 'schedule.updated', target: jobId, detail: { name, targetDeviceId: targetDeviceId ?? '', enabled: latestAfterEdit?.enabled === 1 } })
     } else {
-      const expectedVersion = Number(existing.schedule_version ?? 1)
+      const expectedVersion = clientExpectedVersion ?? currentScheduleVersion
       const changed = await db.run(
         `UPDATE scheduled_jobs SET
           name = $1, source_kind = $2, owner_user_id = $3, source_device_id = $4, external_schedule_id = $5,
@@ -308,7 +352,10 @@ export function createAutomationJobOps(base: AutomationBaseContext, shared: Auto
         ],
       )
       if (changed !== 1) {
-        throw new HttpError(409, 'schedule_conflict', 'schedule was modified concurrently; please reload and retry')
+        const latest = await getJob(jobId)
+        throw new HttpError(409, 'schedule_conflict', 'schedule was modified concurrently; please reload and retry', {
+          currentVersion: Number(latest?.schedule_version ?? expectedVersion),
+        })
       }
       await store.audit({ actorType: 'admin', actorId, action: 'schedule.updated', target: jobId, detail: { name, targetDeviceId: targetDeviceId ?? '', enabled } })
     }

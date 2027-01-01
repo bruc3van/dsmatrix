@@ -8,6 +8,9 @@ import { PLUGIN_DIR, loadHostModule, manifest } from './harness.mjs'
 
 export async function runHostAndAssetsPhase(ctx) {
   assert.equal(manifest.name, '@dsmatrix/workbench-plugin')
+  const rootPkg = JSON.parse(readFileSync(join(PLUGIN_DIR, '..', '..', 'package.json'), 'utf8'))
+  assert.equal(manifest.version, rootPkg.version, 'built workbench-plugin manifest version must match root package.json')
+  assert.notEqual(manifest.version, '0.1.0', 'built workbench-plugin manifest version must not stay hardcoded to 0.1.0')
   assert.equal(manifest.dsh?.client?.platform, 'web')
   assert.equal(manifest.exports?.['./client'], './lib/client.js')
   const hostModule = await loadHostModule()
@@ -156,6 +159,10 @@ console.log('✓ .build/workbench-plugin artifacts and ModuleLoader handshake ve
         },
       },
     })
+    const fallbackRpc = createWorkbenchRemoteService({ enterprise: true, webManaged: true })
+    delete process.env['DSH_PRO_CONTROL_BRIDGE_SOCKET']
+    const fallbackStatus = await fallbackRpc.getStatus()
+    assert.equal(fallbackStatus.desktopVersion, manifest.version, 'workbench-rpc fallback desktopVersion must match release version')
     process.env['DSH_PRO_CONTROL_BRIDGE_SOCKET'] = bridge.socketEndpoint
     process.env['DSH_PRO_CONTROL_BRIDGE_TOKEN'] = bridge.token
     const fakeHmrCtx = {

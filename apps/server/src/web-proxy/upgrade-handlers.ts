@@ -518,7 +518,8 @@ export function createUpgradeHandlers(deps: WebProxyDeps, ops: WebProxyWorkspace
       return
     }
 
-    const upstreamSocket = net.connect(vncPort, vncUrl.hostname)
+    const vncHost = vncUrl.hostname.replace(/^\[|\]$/gu, '')
+    const upstreamSocket = net.connect(vncPort, vncHost)
     tunnel.upstreamSocket = upstreamSocket
 
     const remainingMs = Math.max(100, Number(approval.expires_at) - Date.now())
@@ -544,7 +545,23 @@ export function createUpgradeHandlers(deps: WebProxyDeps, ops: WebProxyWorkspace
     }
     clientSocket.once('close', cleanup)
     upstreamSocket.once('close', cleanup)
-    upstreamSocket.once('error', cleanup)
+    upstreamSocket.once('error', (err: NodeJS.ErrnoException) => {
+      if (!handshakeDone) {
+        console.warn('[web-proxy:vnc-upgrade] upstream connect failed', {
+          workspaceId: workspace.id,
+          host: vncHost,
+          port: vncPort,
+          code: err?.code ?? 'UNKNOWN',
+        })
+        clearTimeout(handshakeTimer)
+        clearTimeout(expireTimer)
+        activeTunnels.delete(tunnel)
+        if (!upstreamSocket.destroyed) upstreamSocket.destroy()
+        writeRawHttpReject(clientSocket, 502, 'Bad Gateway')
+        return
+      }
+      cleanup()
+    })
 
     const nowMs = Date.now()
     const upstreamVncTicket = signUpstreamVncTicket(
@@ -561,11 +578,13 @@ export function createUpgradeHandlers(deps: WebProxyDeps, ops: WebProxyWorkspace
       },
     )
     const headerLines = [
-      `GET / HTTP/1.1`,
+      'GET / HTTP/1.1',
       `Host: ${vncUrl.host}`,
+      'Upgrade: websocket',
+      'Connection: Upgrade',
       `${VNC_TICKET_HEADER}: ${upstreamVncTicket}`,
     ]
-    for (const key of ['upgrade', 'connection', 'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-protocol']) {
+    for (const key of ['sec-websocket-key', 'sec-websocket-version', 'sec-websocket-protocol']) {
       const val = req.headers[key]
       if (typeof val === 'string' && val !== '') headerLines.push(`${key}: ${val}`)
     }

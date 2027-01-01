@@ -227,6 +227,7 @@ export const EN_UX_OVERVIEW: Record<string, string> = {
   '30 天活跃成员': 'Active members (30d)',
   '{active} / {total} 人': '{active} / {total}',
   '24 小时活跃设备 {n} 台': '{n} devices active in 24h',
+  '，另有 {n} 个已停用或其他账号有调用': ', plus {n} disabled or other accounts',
   '在职成员 {n} 人': '{n} active members',
   '{req} 次请求，{tok} Token': '{req} requests, {tok} tokens',
   '近 30 天暂无请求': 'No requests in the last 30 days',

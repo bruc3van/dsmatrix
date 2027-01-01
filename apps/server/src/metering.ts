@@ -817,10 +817,10 @@ export function createMetering(
     const [totalsRow, seriesRows, byUser, byDepartment, byModel, byClient, byStatus] = await Promise.all([
       db.get<Record<string, unknown>>(
         'SELECT ' + SUMS
+        + ", COUNT(DISTINCT CASE WHEN EXISTS (SELECT 1 FROM users u WHERE u.tenant_id = gateway_requests.tenant_id AND u.id = gateway_requests.user_id AND u.status = 'active' AND u.account_kind = 'human') THEN user_id END) AS active_members"
         + ", SUM(CASE WHEN status = 'ok' AND stream = 1 AND ttft_ms IS NOT NULL AND duration_ms - ttft_ms >= 1000 THEN output_tokens ELSE 0 END) AS speed_out"
         + ", SUM(CASE WHEN status = 'ok' AND stream = 1 AND ttft_ms IS NOT NULL AND duration_ms - ttft_ms >= 1000 THEN duration_ms - ttft_ms ELSE 0 END) AS speed_ms"
-        + ', SUM(CASE WHEN ttft_ms IS NOT NULL THEN 1 ELSE 0 END) AS ttft_count'
-        + ' FROM gateway_requests WHERE ' + clause.sql,
+        + ', SUM(CASE WHEN ttft_ms IS NOT NULL THEN 1 ELSE 0 END) AS ttft_count FROM gateway_requests WHERE ' + clause.sql,
         clause.params,
       ),
       group('day'),
@@ -840,21 +840,12 @@ export function createMetering(
         ])
     const speedMs = Number(totalsRow?.['speed_ms'] ?? 0)
     const speedOut = Number(totalsRow?.['speed_out'] ?? 0)
+    const activeMembers = Number(totalsRow?.['active_members'] ?? 0) || 0
     return {
-      from: filter.from,
-      to: filter.to,
-      totals: {
-        ...totals,
-        ttftP50,
-        ttftP95,
-        outputSpeed: speedMs > 0 ? Math.round(speedOut / (speedMs / 1000)) : null,
-      },
+      from: filter.from, to: filter.to,
+      totals: { ...totals, activeMembers, ttftP50, ttftP95, outputSpeed: speedMs > 0 ? Math.round(speedOut / (speedMs / 1000)) : null },
       series: seriesRows.sort((a, b) => String(a.key).localeCompare(String(b.key))),
-      byUser,
-      byDepartment,
-      byModel,
-      byClient,
-      byStatus,
+      byUser, byDepartment, byModel, byClient, byStatus,
     }
   }
 

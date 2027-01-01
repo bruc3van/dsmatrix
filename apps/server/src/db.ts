@@ -435,6 +435,15 @@ export interface RevisionNotifier {
 
 const REVISION_CHANNEL = 'dsmatrix_rev'
 
+export function formatRevisionChannelPayload(tenantId: string | undefined, reason: string, originId: string): string {
+  const tenantTag = tenantId !== undefined && tenantId !== ''
+    ? createHash('sha256').update(tenantId).digest('hex').slice(0, 8)
+    : ''
+  return tenantTag !== ''
+    ? tenantTag + '|' + reason.slice(0, 48) + '|' + originId
+    : reason.slice(0, 48) + '|' + originId
+}
+
 /**
  * Portable revision change broadcaster: in-process listeners on SQLite, plus
  * a single dedicated LISTEN/NOTIFY connection on PostgreSQL with reconnect backoff.
@@ -449,9 +458,7 @@ export function createRevisionNotifier(db: Db, databaseUrl: string, tenantId?: s
   const pendingEvents = new Set<string>()
   let emitScheduled = false
 
-  const formatPayload = (reason: string): string => tenantTag !== ''
-    ? tenantTag + '|' + reason.slice(0, 48) + '|' + originId
-    : reason.slice(0, 48) + '|' + originId
+  const formatPayload = (reason: string): string => formatRevisionChannelPayload(tenantId, reason, originId)
 
   const emitLocal = (reason = 'change', remote = false): void => {
     if (closed) return

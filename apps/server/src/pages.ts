@@ -200,11 +200,19 @@ function escapeHtmlEmailSafe(value: string): string {
   return escapeHtml(value).replaceAll('@', '&#64;')
 }
 
-function page(lang: PageLanguage, title: string, body: string, host: string, options?: { mainClass?: string; scriptSrc?: string }): string {
+function renderFaviconLink(branding?: EnterpriseBranding): string {
+  const customFavicon = branding?.logoSvg ? logoToSafeImageUrl(branding.logoSvg) : null
+  if (customFavicon !== null) {
+    return '<link rel="icon" href="' + escapeHtml(customFavicon) + '">'
+  }
+  return '<link rel="icon" href="/console/logo.svg" type="image/svg+xml">'
+}
+
+function page(lang: PageLanguage, title: string, body: string, host: string, options?: { mainClass?: string; scriptSrc?: string; branding?: EnterpriseBranding }): string {
   const mainAttr = options?.mainClass ? ' class="' + escapeHtml(options.mainClass) + '"' : ''
   const scriptTag = options?.scriptSrc ? '<script src="' + escapeHtml(options.scriptSrc) + '" defer></script>' : ''
   return '<!doctype html><html lang="' + (lang === 'zh' ? 'zh-CN' : 'en') + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-    + '<meta name="color-scheme" content="light dark"><title>' + escapeHtml(title) + '</title><link rel="stylesheet" href="/v1/assets/auth-pages.css"></head><body>'
+    + '<meta name="color-scheme" content="light dark"><title>' + escapeHtml(title) + '</title>' + renderFaviconLink(options?.branding) + '<link rel="stylesheet" href="/v1/assets/auth-pages.css"></head><body>'
     // Disable CDN email obfuscation (e.g. Cloudflare) because strict default-src 'none' CSP blocks injected decoder scripts.
     + '<!--email_off--><main' + mainAttr + '>' + body + '</main><!--/email_off-->'
     + '<footer>' + LOCK + '<span>' + escapeHtml(host !== '' ? host : 'DSMatrix') + '</span></footer>'
@@ -303,7 +311,8 @@ export function signInPage(options: SignInPageOptions): string {
     + '<h1>' + escapeHtml(heading) + '</h1><p class="lead">' + escapeHtml(lead) + '</p>'
     + errorBox
     + content + none + back,
-    options.host)
+    options.host,
+    options.branding !== undefined ? { branding: options.branding } : undefined)
 }
 
 export interface ChangePasswordPageOptions {
@@ -336,7 +345,8 @@ export function changePasswordPage(options: ChangePasswordPageOptions): string {
     '<div class="identity">' + renderCardBrandMark(options.branding) + '</div>'
     + '<h1>' + escapeHtml(heading) + '</h1><p class="lead">' + leadHtml + '</p>'
     + errorBox + form,
-    options.host)
+    options.host,
+    options.branding !== undefined ? { branding: options.branding } : undefined)
 }
 
 export interface MessageAction {
@@ -672,10 +682,7 @@ export function downloadPortalPage(options: DownloadPortalPageOptions): string {
     ? t('无需登录，直接下载当前组织发布的客户端安装包', 'Download the organisation’s published desktop installer directly')
     : orgName
 
-  const customFavicon = options.branding?.logoSvg ? logoToSafeImageUrl(options.branding.logoSvg) : null
-  const faviconLink = customFavicon !== null
-    ? '<link rel="icon" href="' + escapeHtml(customFavicon) + '">'
-    : '<link rel="icon" href="/console/logo.svg" type="image/svg+xml">'
+  const faviconLink = renderFaviconLink(options.branding)
 
   return '<!doctype html><html lang="' + (zh ? 'zh-CN' : 'en') + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
     + '<meta name="color-scheme" content="light dark"><title>' + escapeHtml(heading) + '</title>' + faviconLink + '<link rel="stylesheet" href="/download/portal.css"></head><body>'
@@ -726,7 +733,8 @@ export function deviceVerifyPage(options: DeviceVerifyPageOptions): string {
     '<div class="identity">' + renderCardBrandMark(options.branding) + '</div>'
     + '<h1>' + escapeHtml(heading) + '</h1><p class="lead">' + escapeHtml(lead) + '</p>'
     + errorBox + form,
-    options.host)
+    options.host,
+    options.branding !== undefined ? { branding: options.branding } : undefined)
 }
 
 export interface DeviceConfirmPageOptions {
@@ -759,7 +767,8 @@ export function deviceConfirmPage(options: DeviceConfirmPageOptions): string {
     '<div class="identity">' + renderCardBrandMark(options.branding) + '</div>'
     + '<h1>' + escapeHtml(heading) + '</h1><p class="lead">' + leadHtml + '</p>'
     + form,
-    options.host)
+    options.host,
+    options.branding !== undefined ? { branding: options.branding } : undefined)
 }
 
 export const WORKSPACE_WAKE_CSS = STYLE
@@ -899,7 +908,7 @@ export function workspaceWakePage(options: WorkspaceWakePageOptions): string {
   const retryText = t('重新加载', 'Reload')
   const downloadText = t('前往客户端下载', 'Download desktop client')
   return '<!doctype html><html lang="' + (zh ? 'zh-CN' : 'en') + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-    + '<meta name="color-scheme" content="light dark"><title>' + escapeHtml(heading) + '</title>'
+    + '<meta name="color-scheme" content="light dark"><title>' + escapeHtml(heading) + '</title>' + renderFaviconLink(options.branding)
     + '<link rel="stylesheet" href="/v1/web/wake.css"></head><body>'
     + '<main data-workspace-id="' + escapeHtml(options.workspaceId) + '" data-starting-text="' + escapeHtml(startingText) + '" data-escalating-text="' + escapeHtml(escalatingText) + '" data-sleeping-text="' + escapeHtml(sleepingText) + '" data-elapsed-tpl="' + escapeHtml(elapsedTpl) + '" data-error-text="' + escapeHtml(errorText) + '" data-err-capacity="' + escapeHtml(errCapacityText) + '" data-err-tier-quota="' + escapeHtml(errTierQuotaText) + '">'
     + '<div class="identity">' + renderCardBrandMark(options.branding) + '</div>'
@@ -930,7 +939,7 @@ export function workspaceForbiddenPage(options: {
   )
   const downloadLabel = t('前往下载桌面客户端', 'Download desktop client')
   return '<!doctype html><html lang="' + (zh ? 'zh-CN' : 'en') + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-    + '<meta name="color-scheme" content="light dark"><title>' + escapeHtml(heading) + '</title>'
+    + '<meta name="color-scheme" content="light dark"><title>' + escapeHtml(heading) + '</title>' + renderFaviconLink(options.branding)
     + '<link rel="stylesheet" href="/v1/web/wake.css"></head><body>'
     + '<main>'
     + '<div class="identity">' + renderCardBrandMark(options.branding) + '</div>'

@@ -19,14 +19,23 @@ import {
 import { readRecentLocalSecurityEvents } from './security/audit-log.ts'
 import { readLocalSecurityGuardrails } from './security/policy-store.ts'
 
-const PLUGIN_VERSION: string = (() => {
+const PLACEHOLDER_PLUGIN_VERSIONS = new Set(['', '0.0.0', '0.1.0'])
+
+function readVersionAt(url: URL): string | undefined {
   try {
-    const pkg = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')) as { version?: unknown }
-    return typeof pkg.version === 'string' && pkg.version !== '' ? pkg.version : '0.0.0'
-  } catch {
-    return '0.0.0'
+    const pkg = JSON.parse(readFileSync(url, 'utf8')) as { version?: unknown }
+    if (typeof pkg.version !== 'string') return undefined
+    const trimmed = pkg.version.trim()
+    return PLACEHOLDER_PLUGIN_VERSIONS.has(trimmed) ? undefined : trimmed
+  } catch (_readPkgErr) {
+    // Missing or unreadable package metadata falls through to the next candidate.
+    return undefined
   }
-})()
+}
+
+const PLUGIN_VERSION: string = readVersionAt(new URL('../package.json', import.meta.url))
+  ?? readVersionAt(new URL('../../../package.json', import.meta.url))
+  ?? '0.0.0'
 
 interface TypertHostContextLike {
   get?(name: string): unknown

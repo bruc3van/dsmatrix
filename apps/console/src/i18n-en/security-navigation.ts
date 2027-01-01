@@ -397,6 +397,8 @@ export const EN_SECURITY_NAVIGATION: Record<string, string> = {
   '请输入任务指令': 'Enter a task prompt',
   '定时任务已创建': 'Schedule created',
   '定时任务已更新': 'Schedule updated',
+  '该定时任务已被其他操作修改，请刷新后重试': 'This schedule was modified by another action. Refresh and try again.',
+  '定时任务版本信息无效，请刷新页面后重试': 'Invalid schedule version. Refresh the page and try again.',
   '定时任务已启用': 'Schedule enabled',
   '定时任务已暂停': 'Schedule paused',
   '已触发运行：{id}': 'Triggered run: {id}',

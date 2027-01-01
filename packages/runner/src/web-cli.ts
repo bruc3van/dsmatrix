@@ -14,7 +14,7 @@
 
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createHmac, randomBytes } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import net, { isIP } from 'node:net'
 import { networkInterfaces } from 'node:os'
 import { join, posix, resolve } from 'node:path'
@@ -43,7 +43,8 @@ import { rebaseDesiredStateServerOrigin } from './server-origin-rebase.ts'
 import { ensureSkillBundlesInDir } from './skill-cache.ts'
 import { startUserControlBridge, type UserControlBridgeHandle } from './user-control-bridge.ts'
 import { bootstrapManagedWorkspaceSession, readUserSealedState, UserSessionClient, writeUserSealedState } from './user-session.ts'
-import { startAuthenticatedVncBridge, type VncBridgeHandle } from './vnc-bridge.ts'
+import { readRunnerVersion } from './version.ts'
+import { createVirtualDesktopVncController, type VirtualDesktopVncBackendFactory } from './virtual-desktop-vnc.ts'
 import {
   createWebPluginCommandRunner,
   createWebPluginOps,
@@ -77,15 +78,7 @@ export interface RunWebHostOptions {
   signal?: AbortSignal
   onEntryUrl?: (url: string) => void
   onLog?: (line: string) => void
-}
-
-function readRunnerVersion(): string {
-  try {
-    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version?: unknown }
-    return typeof pkg.version === 'string' && pkg.version !== '' ? pkg.version : '0.0.0'
-  } catch {
-    return '0.0.0'
-  }
+  vncBackendFactory?: VirtualDesktopVncBackendFactory
 }
 
 const PASSTHROUGH_ENV_KEYS = [
@@ -603,131 +596,20 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
     fluxboxChild.on('error', () => { fluxboxChild = undefined })
   }
 
-  let vncChild: ChildProcess | undefined
-  let vncBridge: VncBridgeHandle | undefined
-  let vncPasswordFile: string | undefined
-  let vncPassword: string | undefined
-  const vncUsedJtis = new Map<string, number>()
-  const vncLeases = new Set<symbol>()
   const bridgeVncLeases: symbol[] = []
-  let vncLastActivityAt = 0
-  let vncIdleTimer: ReturnType<typeof setInterval> | undefined
-  let vncOpChain: Promise<unknown> = Promise.resolve()
-  const VNC_IDLE_WATCHDOG_MS = 15 * 60_000
-
-  const enqueueVncOp = <T>(work: () => Promise<T>): Promise<T> => {
-    const next = vncOpChain.catch(() => undefined).then(() => work())
-    vncOpChain = next.catch(() => undefined)
-    return next
-  }
-
-  const clearVncWatchdog = (): void => {
-    if (vncIdleTimer !== undefined) {
-      clearInterval(vncIdleTimer)
-      vncIdleTimer = undefined
-    }
-  }
-
-  const stopVncServicesInternal = async (force = false, lease?: symbol): Promise<void> => {
-    if (!force) {
-      if (lease === undefined) {
-        if (vncLeases.size > 0) return
-      } else {
-        if (!vncLeases.has(lease)) return
-        vncLeases.delete(lease)
-        if (vncLeases.size > 0) return
-      }
-    } else {
-      vncLeases.clear()
-    }
-    clearVncWatchdog()
-    const bridgeToClose = vncBridge
-    vncBridge = undefined
-    const childToStop = vncChild
-    vncChild = undefined
-    const pwFile = vncPasswordFile
-    vncPasswordFile = undefined
-    vncPassword = undefined
-    if (bridgeToClose !== undefined) await bridgeToClose.close().catch(() => undefined)
-    await stopChildGracefully(childToStop)
-    if (pwFile !== undefined) rmSync(pwFile, { force: true })
-  }
-
-  const stopVncServices = (force = false, lease?: symbol): Promise<void> =>
-    enqueueVncOp(() => stopVncServicesInternal(force, lease))
-
-  const startVncServices = (): Promise<symbol | undefined> => enqueueVncOp(async (): Promise<symbol | undefined> => {
-    if (!virtualDesktop) return undefined
-    vncLastActivityAt = Date.now()
-    if (vncChild !== undefined && vncChild.exitCode === null && vncBridge !== undefined) {
-      const lease = Symbol('vnc-lease')
-      vncLeases.add(lease)
-      return lease
-    }
-    // Tear down any half-alive bridge, exited child, or orphaned password file before rebuilding.
-    if (vncBridge !== undefined || vncChild !== undefined || vncPasswordFile !== undefined) {
-      await stopVncServicesInternal(true)
-    }
-    const lease = Symbol('vnc-lease')
-    vncPassword = randomBytes(6).toString('base64url').slice(0, 8)
-    vncPasswordFile = join(clientHome, `.vnc-pass-${randomBytes(6).toString('hex')}`)
-    try {
-      writeFileSync(vncPasswordFile, `${vncPassword}\n`, { mode: 0o600 })
-      chmodSync(vncPasswordFile, 0o600)
-      const vncEnv: Record<string, string> = {}
-      for (const envKey of ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TZ', 'TMPDIR', 'XDG_RUNTIME_DIR']) {
-        const val = process.env[envKey]
-        if (val !== undefined && val !== '') vncEnv[envKey] = val
-      }
-      vncChild = spawn('x11vnc', [
-        '-display', displayName,
-        '-localhost',
-        '-passwdfile', vncPasswordFile,
-        '-noshared',
-        '-forever',
-        '-rfbport', '5900',
-      ], {
-        env: { ...vncEnv, DISPLAY: displayName },
-        stdio: 'ignore',
-      })
-      vncChild.on('error', () => { vncChild = undefined })
-      const rfbReady = await waitForTcpPort('127.0.0.1', 5900, 5_000)
-      if (!rfbReady) {
-        await stopVncServicesInternal(true)
-        return undefined
-      }
-      vncBridge = await startAuthenticatedVncBridge({
-        bindHost,
-        port: vncPort,
-        ticketSecret,
-        expectedTenantId: persisted.organization.id,
-        expectedWorkspaceId: workspaceId,
-        vncHost: '127.0.0.1',
-        vncPort: 5900,
-        getVncPassword: () => vncPassword,
-        usedJtis: vncUsedJtis,
-      })
-      vncLeases.add(lease)
-      clearVncWatchdog()
-      vncIdleTimer = setInterval(() => {
-        if (vncBridge === undefined) {
-          clearVncWatchdog()
-          return
-        }
-        if (vncBridge.activeConnectionCount() > 0) {
-          vncLastActivityAt = Date.now()
-          return
-        }
-        if (Date.now() - vncLastActivityAt >= VNC_IDLE_WATCHDOG_MS) {
-          void stopVncServices(true)
-        }
-      }, 60_000)
-      vncIdleTimer.unref()
-      return lease
-    } catch (vncErr) {
-      await stopVncServicesInternal(true)
-      throw vncErr
-    }
+  const vncController = createVirtualDesktopVncController({
+    enabled: virtualDesktop,
+    bindHost,
+    vncPort,
+    displayName,
+    clientHome,
+    ticketSecret,
+    expectedTenantId: persisted.organization.id,
+    expectedWorkspaceId: workspaceId,
+    stopChildGracefully,
+    waitForTcpPort,
+    ...(options.onLog !== undefined ? { onLog: options.onLog } : {}),
+    ...(options.vncBackendFactory !== undefined ? { backendFactory: options.vncBackendFactory } : {}),
   })
 
   const syncAndReconcile = async (
@@ -817,6 +699,9 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
     const initialSync = await syncAndReconcile({ syncPlugins: false })
     if (!initialSync.ok || latestState === undefined) {
       throw new Error(`Initial organisation policy sync failed: ${initialSync.error ?? 'unknown error'}`)
+    }
+    if (virtualDesktop) {
+      await vncController.startBridge()
     }
 
     bridge = await startUserControlBridge({
@@ -913,15 +798,15 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
       setVncSession: async (action) => {
         void options.session.reportWorkspaceGuiActivity()
         if (action === 'start') {
-          const lease = await startVncServices()
+          const lease = await vncController.acquireLease()
           if (lease !== undefined) bridgeVncLeases.push(lease)
           return { ok: true, active: lease !== undefined }
         }
         const lease = bridgeVncLeases.pop()
         if (lease !== undefined) {
-          await stopVncServices(false, lease)
+          await vncController.releaseLease(lease)
         }
-        return { ok: true, active: vncLeases.size > 0 }
+        return { ok: true, active: vncController.activeLeaseCount() > 0 }
       },
       getWorkspace: () => options.session.getWorkspace(),
       getPersonalIm: () => options.session.getPersonalIm(),
@@ -940,7 +825,7 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
   })
   } catch (initErr) {
     watchAbort.abort()
-    await stopVncServices(true).catch(() => undefined)
+    await vncController.shutdown().catch(() => undefined)
     await stopChildGracefully(fluxboxChild, 2_000)
     await stopChildGracefully(xvfbChild, 2_000)
     throw initErr
@@ -1086,15 +971,15 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
           setVncSession: async (action) => {
             void options.session.reportWorkspaceGuiActivity()
             if (action === 'start') {
-              const lease = await startVncServices()
+              const lease = await vncController.acquireLease()
               if (lease !== undefined) runVncLeases.push(lease)
               return { ok: true, active: lease !== undefined }
             }
             const lease = runVncLeases.pop()
             if (lease !== undefined) {
-              await stopVncServices(false, lease)
+              await vncController.releaseLease(lease)
             }
-            return { ok: true, active: vncLeases.size > 0 }
+            return { ok: true, active: vncController.activeLeaseCount() > 0 }
           },
           escalateWorkspace: (payload, sig) => options.session.escalateWorkspace(payload, sig),
           ackWorkspaceEscalation: (payload, sig) => options.session.ackWorkspaceEscalation(payload, sig),
@@ -1122,7 +1007,7 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
       while (runVncLeases.length > 0) {
         const lease = runVncLeases.pop()
         if (lease !== undefined) {
-          await stopVncServices(false, lease).catch(() => undefined)
+          await vncController.releaseLease(lease).catch(() => undefined)
         }
       }
     }
@@ -1168,7 +1053,7 @@ export async function runWebHost(options: RunWebHostOptions): Promise<{ exitCode
     }
     await initialPluginSyncTask?.catch(() => undefined)
     await deviceRunPollLoop.catch(() => undefined)
-    await stopVncServices(true)
+    await vncController.shutdown()
     await stopChildGracefully(fluxboxChild, 2_000)
     await stopChildGracefully(xvfbChild, 2_000)
     await watchLoop.catch(() => undefined)

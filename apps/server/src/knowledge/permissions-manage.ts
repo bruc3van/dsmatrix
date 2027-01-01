@@ -206,9 +206,11 @@ export function createKnowledgePermissionManageOps(base: KnowledgeBaseContext, c
     return out.sort((a, b) => a.name.localeCompare(b.name, 'zh'))
   }
 
-  async function listFolderPermissions(spaceId: string): Promise<KbFolderPermissionView[]> {
+  async function listFolderPermissions(spaceId: string, options?: { includeArchived?: boolean }): Promise<KbFolderPermissionView[]> {
     const space = await getSpaceRow(spaceId)
-    if (space === undefined || space.archived_at !== null) throw new HttpError(404, 'kb_space_not_found', 'knowledge space not found')
+    if (space === undefined || (options?.includeArchived !== true && space.archived_at !== null)) {
+      throw new HttpError(404, 'kb_space_not_found', 'knowledge space not found')
+    }
     const [perms, allDepts] = await Promise.all([
       db.all<KbPermissionRow>("SELECT * FROM kb_permissions WHERE tenant_id = $1 AND space_id = $2 AND path_prefix_lower <> '' ORDER BY path_prefix_lower ASC, created_at ASC", [tenantId, spaceId]),
       store.departments(),

@@ -38,9 +38,7 @@ services:
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
-        if [ -n "$$(find /data -maxdepth 2 \( ! -user 10001 -o ! -group 10001 \) -print -quit 2>/dev/null)" ]; then
-          chown -R -P -h 10001:10001 /data
-        fi
+        find /data -xdev \( ! -user 10001 -o ! -group 10001 \) -exec chown -h 10001:10001 {} +
     volumes:
       - server-data:/data
 
@@ -183,9 +181,7 @@ services:
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
-        if [ -n "$$(find /data/runner -maxdepth 2 \( ! -user 10001 -o ! -group 10001 \) -print -quit 2>/dev/null)" ]; then
-          chown -R -P -h 10001:10001 /data/runner
-        fi
+        find /data/runner -xdev \( ! -user 10001 -o ! -group 10001 \) -exec chown -h 10001:10001 {} +
     volumes:
       - runner-data:/data/runner
 

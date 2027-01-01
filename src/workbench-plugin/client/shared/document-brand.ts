@@ -5,16 +5,51 @@ import { rewriteBrandTitle } from './brand-title.ts'
 
 const MANAGED_FAVICON_ATTR = 'data-dsmatrix-favicon'
 const DEFAULT_BRAND_NAME = 'DSMatrix'
+const DEFAULT_ORGANIZATION_NAME = 'My Organisation'
 
 let cachedDefaultFaviconDataUrl: string | undefined
 
 export function resolveDocumentBrandName(status: ConnectionStatus | null): string {
   const enterprise = status?.enterprise
-  const isEnterprise = enterprise !== undefined && enterprise.mode !== 'personal'
-  const customName = isEnterprise && typeof enterprise.branding?.appName === 'string'
+  if (enterprise === undefined || enterprise.mode === 'personal') {
+    return DEFAULT_BRAND_NAME
+  }
+  const customName = typeof enterprise.branding?.appName === 'string'
     ? enterprise.branding.appName.trim()
     : ''
-  return customName !== '' ? customName : DEFAULT_BRAND_NAME
+  if (customName !== '') return customName
+  const orgName = typeof enterprise.organization === 'string'
+    ? enterprise.organization.trim()
+    : ''
+  if (orgName !== '' && orgName !== DEFAULT_ORGANIZATION_NAME) return orgName
+  return DEFAULT_BRAND_NAME
+}
+
+function readServerBrandMeta(doc: Document): { name: string; revision: number | undefined } {
+  if (doc.head === null || typeof doc.head.querySelector !== 'function') {
+    return { name: '', revision: undefined }
+  }
+  const nameEl = doc.head.querySelector('meta[name="dsmatrix-brand-name"]')
+  const name = nameEl !== null && typeof nameEl.getAttribute === 'function'
+    ? (nameEl.getAttribute('content') ?? '').trim()
+    : ''
+  const revEl = doc.head.querySelector('meta[name="dsmatrix-brand-revision"]')
+  const rawRev = revEl !== null && typeof revEl.getAttribute === 'function'
+    ? (revEl.getAttribute('content') ?? '').trim()
+    : ''
+  const parsedRev = rawRev !== '' ? Number(rawRev) : Number.NaN
+  const revision = Number.isFinite(parsedRev) ? parsedRev : undefined
+  return { name, revision }
+}
+
+function enterpriseBrandKey(status: ConnectionStatus): string {
+  const ent = status.enterprise
+  return JSON.stringify([
+    ent?.mode ?? '',
+    ent?.revision ?? '',
+    ent?.organization ?? '',
+    ent?.branding?.appName ?? '',
+  ])
 }
 
 export function createDefaultBrandFaviconDataUrl(): string {
@@ -65,8 +100,33 @@ export function installDocumentBrandSync(
   doc: Document,
   initialStatus: ConnectionStatus | null = null,
 ): DocumentBrandSyncHandle {
+  const serverBrandMeta = readServerBrandMeta(doc)
   let currentStatus: ConnectionStatus | null = initialStatus
-  let targetBrandName = resolveDocumentBrandName(initialStatus)
+  let initialEnterpriseKey: string | undefined
+  const resolveTargetBrandName = (status: ConnectionStatus | null): string => {
+    if (status === null) {
+      return serverBrandMeta.name !== '' ? serverBrandMeta.name : DEFAULT_BRAND_NAME
+    }
+    if (status.enterprise?.mode === 'personal') {
+      return DEFAULT_BRAND_NAME
+    }
+    if (serverBrandMeta.name !== '') {
+      if (serverBrandMeta.revision !== undefined) {
+        const statusRev = typeof status.enterprise?.revision === 'number' && Number.isFinite(status.enterprise.revision)
+          ? status.enterprise.revision
+          : undefined
+        if (statusRev === undefined || statusRev <= serverBrandMeta.revision) {
+          return serverBrandMeta.name
+        }
+        return resolveDocumentBrandName(status)
+      }
+      const key = enterpriseBrandKey(status)
+      if (initialEnterpriseKey === undefined) initialEnterpriseKey = key
+      if (key === initialEnterpriseKey) return serverBrandMeta.name
+    }
+    return resolveDocumentBrandName(status)
+  }
+  let targetBrandName = resolveTargetBrandName(initialStatus)
   let lastAppliedBrandName: string | undefined
   let lastAppliedFaviconHref: string | undefined
   let syncingTitle = false
@@ -221,7 +281,7 @@ export function installDocumentBrandSync(
     update(status: ConnectionStatus | null): void {
       if (disposed) return
       currentStatus = status
-      targetBrandName = resolveDocumentBrandName(status)
+      targetBrandName = resolveTargetBrandName(status)
       applyTitle()
       applyFavicon()
     },

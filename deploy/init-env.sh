@@ -20,6 +20,10 @@ Options:
   --output <path>      Output .env file path (default: <script-dir>/.env)
   --force              Overwrite existing output file
   -h, --help           Show this help message
+
+Note: Upgrading an existing <= 2.3.0-rc.7 server-data / runner-data volume without
+the official Compose server-data-init / runner-data-init service requires a one-time:
+  docker compose run --rm --user 0:0 --entrypoint sh server -c 'chown -R -P -h 10001:10001 /data'
 EOF
 }
 
@@ -271,3 +275,6 @@ STEP=$((STEP + 1))
 printf '  %d. Open Admin Console at %s/admin and sign in with DSMATRIX_BOOTSTRAP_TOKEN from %s.\n' "$STEP" "$PUBLIC_URL" "$OUTPUT_FILE"
 STEP=$((STEP + 1))
 printf '  %d. Remove DSMATRIX_BOOTSTRAP_TOKEN from %s after creating a formal administrator.\n' "$STEP" "$OUTPUT_FILE"
+printf 'Upgrade note (from <= 2.3.0-rc.7 volumes owned by 100:101):\n'
+printf '  Official docker-compose.yml runs server-data-init automatically. For custom Compose or standalone volumes, run once before starting:\n'
+printf "    docker compose run --rm --user 0:0 --entrypoint sh server -c 'chown -R -P -h 10001:10001 /data'\n"

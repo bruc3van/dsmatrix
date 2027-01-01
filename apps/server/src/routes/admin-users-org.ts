@@ -16,16 +16,16 @@ export function registerAdminUsersOrgRoutes(router: Router, app: AppContext): vo
   const { activeDirectoryConfig, activeOidcConfig, mutateIdentity } = app.identity
 
   router.get('/admin/api/me', async (ctx) => {
-    const { me, caps } = await requireConsoleSession(ctx)
-    sendJson(ctx.res, 200, await adminMe(me, caps))
+    const { me, caps, tenant } = await requireConsoleSession(ctx)
+    sendJson(ctx.res, 200, await adminMe(me, caps, tenant))
   })
 
   router.get('/admin/api/navigation', async (ctx) => {
-    const { me: current, caps } = await requireConsoleSession(ctx)
+    const { me: current, caps, tenant } = await requireConsoleSession(ctx)
     const count = async (sql: string): Promise<number> => Number((await db.get<{ n: number }>(sql, [store.tenantId]))?.n ?? 0)
     const isFull = caps.consoleScope === 'full'
     const [payload, members, devices, profiles, kbPendingSubmissions, skillPendingSubmissions, pendingApprovals] = await Promise.all([
-      adminMe(current, caps),
+      adminMe(current, caps, tenant),
       isFull ? count("SELECT COUNT(*) AS n FROM users WHERE tenant_id = $1 AND account_kind = 'human' AND status = 'active'") : Promise.resolve(0),
       isFull ? count("SELECT COUNT(*) AS n FROM devices WHERE tenant_id = $1 AND status = 'active' AND COALESCE(device_kind, 'desktop') <> 'web_managed'") : Promise.resolve(0),
       isFull ? count('SELECT COUNT(*) AS n FROM profiles WHERE tenant_id = $1 AND archived_at IS NULL') : Promise.resolve(0),
@@ -89,7 +89,7 @@ export function registerAdminUsersOrgRoutes(router: Router, app: AppContext): vo
         throw new HttpError(400, 'invalid_three_admin_mode')
       }
       if (body.threeAdminMode === false) {
-        const currentTenant = await store.tenant()
+        const currentTenant = await store.tenant({ fresh: true })
         if (currentTenant.three_admin_mode !== 0) {
           throw new HttpError(
             403,
@@ -140,7 +140,7 @@ export function registerAdminUsersOrgRoutes(router: Router, app: AppContext): vo
       } else if (body.passwordLoginEnabled !== undefined) {
         if (typeof body.passwordLoginEnabled !== 'boolean') throw new HttpError(400, 'invalid_password_login_enabled')
         if (!body.passwordLoginEnabled) {
-          const currentMode = passwordLoginModeOf(await store.tenant())
+          const currentMode = passwordLoginModeOf(await store.tenant({ fresh: true }))
           if (currentMode === 'admins_only') {
             throw new HttpError(400, 'password_login_mode_required', 'passwordLoginMode is required when changing the administrators-only password policy.')
           }

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { createDockerDriver, createKubernetesDriver, createOrchestratorClient, createOrchestratorServer } from '@dsmatrix/orchestrator'
-import { defaultWorkspaceVolumeRef, VOLUME_REF_RE } from '../../../packages/orchestrator/src/driver-common.ts'
+import { defaultWorkspaceVolumeRef, isWorkspaceReadyProbeStatus, VOLUME_REF_RE } from '../../../packages/orchestrator/src/driver-common.ts'
 import { ORCHESTRATOR_TOKEN } from './harness.mjs'
 
 export function registerOrchestratorDriversTests() {
@@ -649,6 +649,16 @@ export function registerOrchestratorDriversTests() {
       k8sStub.closeAllConnections?.()
       await new Promise((ok) => k8sStub.close(ok))
     }
+  })
+
+  test('isWorkspaceReadyProbeStatus accepts only 2xx/3xx/401 and rejects 404/5xx', () => {
+    assert.equal(isWorkspaceReadyProbeStatus(200), true)
+    assert.equal(isWorkspaceReadyProbeStatus(302), true)
+    assert.equal(isWorkspaceReadyProbeStatus(401), true)
+    assert.equal(isWorkspaceReadyProbeStatus(404), false)
+    assert.equal(isWorkspaceReadyProbeStatus(500), false)
+    assert.equal(isWorkspaceReadyProbeStatus(502), false)
+    assert.equal(isWorkspaceReadyProbeStatus(503), false)
   })
 
 }

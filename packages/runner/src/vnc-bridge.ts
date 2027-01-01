@@ -213,6 +213,12 @@ export interface VncBridgeHandle {
   close(): Promise<void>
 }
 
+export interface VncBackendEndpoint {
+  readonly host?: string
+  readonly port?: number
+  readonly password: string
+}
+
 export interface StartVncBridgeOptions {
   readonly bindHost: string
   readonly port: number
@@ -222,13 +228,21 @@ export interface StartVncBridgeOptions {
   readonly vncHost?: string
   readonly vncPort?: number
   readonly handshakeTimeoutMs?: number
-  readonly getVncPassword: () => string | undefined
+  readonly getVncPassword?: () => string | undefined
+  readonly ensureVncBackend?: () => Promise<VncBackendEndpoint | undefined>
+  readonly onConnectionClosed?: () => void
   readonly usedJtis?: Map<string, number>
 }
 
+function selectBinarySubprotocol(headerValue: string | string[] | undefined): boolean {
+  const raw = Array.isArray(headerValue) ? headerValue.join(',') : headerValue
+  if (typeof raw !== 'string' || raw.trim() === '') return false
+  return raw.split(',').some((item) => item.trim().toLowerCase() === 'binary')
+}
+
 export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions): Promise<VncBridgeHandle> {
-  const vncHost = options.vncHost ?? '127.0.0.1'
-  const vncPort = options.vncPort ?? 5900
+  const defaultVncHost = options.vncHost ?? '127.0.0.1'
+  const defaultVncPort = options.vncPort ?? 5900
   const handshakeTimeoutMs = Math.max(200, options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS)
   const activeConnections = new Set<{ client: Duplex; tcp: net.Socket }>()
 
@@ -238,26 +252,25 @@ export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions
   })
 
   const usedJtis = options.usedJtis ?? new Map<string, number>()
-  server.on('upgrade', (req: IncomingMessage, clientSocket: Duplex, head: Buffer) => {
-    const rawTicket = Array.isArray(req.headers[VNC_TICKET_HEADER])
-      ? req.headers[VNC_TICKET_HEADER][0]
-      : req.headers[VNC_TICKET_HEADER]
+
+  const openBridgeTunnel = (
+    req: IncomingMessage,
+    clientSocket: Duplex,
+    initialHead: Buffer,
+    vncHost: string,
+    vncPort: number,
+    password: string,
+  ): void => {
     const wsKey = typeof req.headers['sec-websocket-key'] === 'string' ? req.headers['sec-websocket-key'].trim() : ''
-    const password = options.getVncPassword()
-    if (
-      wsKey === ''
-      || password === undefined
-      || !verifyUpstreamVncTicket(rawTicket, options.ticketSecret, options.expectedTenantId, options.expectedWorkspaceId, usedJtis)
-    ) {
-      clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
-      clientSocket.destroy()
-      return
-    }
     const acceptKey = createHash('sha1').update(wsKey + WS_MAGIC).digest('base64')
+    const subprotoHeader = selectBinarySubprotocol(req.headers['sec-websocket-protocol'])
+      ? 'Sec-WebSocket-Protocol: binary\r\n'
+      : ''
     clientSocket.write(
       'HTTP/1.1 101 Switching Protocols\r\n'
       + 'Upgrade: websocket\r\n'
       + 'Connection: Upgrade\r\n'
+      + subprotoHeader
       + `Sec-WebSocket-Accept: ${acceptKey}\r\n\r\n`,
     )
 
@@ -267,6 +280,7 @@ export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions
 
     let closed = false
     let handshakeTimer: ReturnType<typeof setTimeout> | undefined
+    let halfCloseTimer: ReturnType<typeof setTimeout> | undefined
     const cleanup = (): void => {
       if (closed) return
       closed = true
@@ -274,9 +288,19 @@ export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions
         clearTimeout(handshakeTimer)
         handshakeTimer = undefined
       }
+      if (halfCloseTimer !== undefined) {
+        clearTimeout(halfCloseTimer)
+        halfCloseTimer = undefined
+      }
       activeConnections.delete(conn)
       if (!clientSocket.destroyed) clientSocket.destroy()
       if (!tcpSocket.destroyed) tcpSocket.destroy()
+      options.onConnectionClosed?.()
+    }
+    const armHalfCloseTimer = (): void => {
+      if (closed || halfCloseTimer !== undefined) return
+      halfCloseTimer = setTimeout(cleanup, 2_000)
+      halfCloseTimer.unref()
     }
     handshakeTimer = setTimeout(() => {
       if (rfbStage !== 'passthrough' || clientStage !== 'passthrough') {
@@ -286,8 +310,21 @@ export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions
     handshakeTimer.unref()
 
     clientSocket.once('close', cleanup)
+    clientSocket.once('end', () => {
+      if (closed) return
+      if (!tcpSocket.destroyed) tcpSocket.end()
+      armHalfCloseTimer()
+    })
     clientSocket.once('error', cleanup)
     tcpSocket.once('close', cleanup)
+    tcpSocket.once('end', () => {
+      if (closed) return
+      if (!clientSocket.destroyed) {
+        clientSocket.write(Buffer.from([0x88, 0x00]))
+        clientSocket.end()
+      }
+      armHalfCloseTimer()
+    })
     tcpSocket.once('error', cleanup)
 
     // RFB 3.8 server-side proxy state: satisfy VNCAuth (type 2) with x11vnc while presenting None (type 1) to client.
@@ -295,7 +332,7 @@ export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions
     let tcpBuf = Buffer.alloc(0)
     let clientStage: 'cli-ver' | 'cli-sec-choice' | 'passthrough' = 'cli-ver'
     let clientRawBuf = Buffer.alloc(0)
-    let wsFrameBuf = head.byteLength > 0 ? Buffer.from(head) : Buffer.alloc(0)
+    let wsFrameBuf = initialHead.byteLength > 0 ? Buffer.from(initialHead) : Buffer.alloc(0)
     let pendingClientAfterAuth: Buffer[] = []
     let pendingClientBytes = 0
     let tcpPaused = false
@@ -520,6 +557,98 @@ export async function startAuthenticatedVncBridge(options: StartVncBridgeOptions
       return
     }
     if (wsFrameBuf.byteLength > 0) processWsFrames()
+    clientSocket.resume()
+  }
+
+  const writeRawHttpReject = (socket: Duplex, status: number, text: string): void => {
+    if (socket.destroyed) return
+    const body = Buffer.from(text, 'utf8')
+    socket.end([
+      `HTTP/1.1 ${String(status)} ${text}`,
+      'Connection: close',
+      'Content-Type: text/plain; charset=utf-8',
+      `Content-Length: ${String(body.byteLength)}`,
+      '',
+      text,
+    ].join('\r\n'))
+  }
+
+  server.on('upgrade', (req: IncomingMessage, clientSocket: Duplex, head: Buffer) => {
+    const rawTicket = Array.isArray(req.headers[VNC_TICKET_HEADER])
+      ? req.headers[VNC_TICKET_HEADER][0]
+      : req.headers[VNC_TICKET_HEADER]
+    const wsKey = typeof req.headers['sec-websocket-key'] === 'string' ? req.headers['sec-websocket-key'].trim() : ''
+    if (
+      wsKey === ''
+      || !verifyUpstreamVncTicket(rawTicket, options.ticketSecret, options.expectedTenantId, options.expectedWorkspaceId, usedJtis)
+    ) {
+      writeRawHttpReject(clientSocket, 403, 'Forbidden')
+      return
+    }
+
+    if (options.ensureVncBackend !== undefined) {
+      let earlyClosed = false
+      const earlyChunks: Buffer[] = head.byteLength > 0 ? [Buffer.from(head)] : []
+      let earlyBytes = head.byteLength
+      const onEarlyData = (chunk: Buffer): void => {
+        if (earlyClosed) return
+        earlyBytes += chunk.byteLength
+        if (earlyBytes > MAX_WS_FRAME_BUF_BYTES) {
+          earlyClosed = true
+          if (!clientSocket.destroyed) clientSocket.destroy()
+          return
+        }
+        earlyChunks.push(chunk)
+      }
+      const onEarlyEnd = (): void => { earlyClosed = true }
+      const onEarlyClose = (): void => { earlyClosed = true }
+      const onEarlyError = (): void => {
+        earlyClosed = true
+        if (!clientSocket.destroyed) clientSocket.destroy()
+      }
+      clientSocket.on('data', onEarlyData)
+      clientSocket.once('end', onEarlyEnd)
+      clientSocket.once('close', onEarlyClose)
+      clientSocket.once('error', onEarlyError)
+      const detachEarlyListeners = (): void => {
+        clientSocket.off('data', onEarlyData)
+        clientSocket.off('end', onEarlyEnd)
+        clientSocket.off('close', onEarlyClose)
+        clientSocket.off('error', onEarlyError)
+      }
+      void options.ensureVncBackend().then((backend) => {
+        detachEarlyListeners()
+        if (earlyClosed || clientSocket.destroyed) {
+          if (!clientSocket.destroyed) clientSocket.destroy()
+          options.onConnectionClosed?.()
+          return
+        }
+        if (backend === undefined || backend.password === '') {
+          writeRawHttpReject(clientSocket, 503, 'Service Unavailable')
+          options.onConnectionClosed?.()
+          return
+        }
+        const combinedHead = earlyChunks.length > 0 ? Buffer.concat(earlyChunks) : Buffer.alloc(0)
+        openBridgeTunnel(req, clientSocket, combinedHead, backend.host ?? defaultVncHost, backend.port ?? defaultVncPort, backend.password)
+      }, () => {
+        detachEarlyListeners()
+        if (earlyClosed || clientSocket.destroyed) {
+          if (!clientSocket.destroyed) clientSocket.destroy()
+          options.onConnectionClosed?.()
+          return
+        }
+        writeRawHttpReject(clientSocket, 503, 'Service Unavailable')
+        options.onConnectionClosed?.()
+      })
+      return
+    }
+
+    const password = options.getVncPassword?.()
+    if (password === undefined || password === '') {
+      writeRawHttpReject(clientSocket, 503, 'Service Unavailable')
+      return
+    }
+    openBridgeTunnel(req, clientSocket, head, defaultVncHost, defaultVncPort, password)
   })
 
   const boundPort = await new Promise<number>((resolvePort, rejectPort) => {

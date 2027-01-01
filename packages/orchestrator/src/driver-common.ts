@@ -104,6 +104,10 @@ export function buildAllowlistedEnvList(
   return out
 }
 
+export function isWorkspaceReadyProbeStatus(status: number): boolean {
+  return status === 401 || (status >= 200 && status < 400)
+}
+
 export async function waitForEndpointReady(
   internalEndpoint: string,
   healthCheckPath: string,

@@ -308,7 +308,7 @@ export async function createApp(options: AppOptions): Promise<App> {
   })
   const resolvePersonApprovalActor = async (person: User): Promise<ApprovalActor> => {
     const [tenant, ownedSvcRows] = await Promise.all([
-      store.tenant(),
+      store.tenant({ fresh: true }),
       person.account_kind === 'human' && person.status === 'active' && person.role !== 'secadmin' && person.role !== 'auditor'
         ? db.all<{ id: string }>(
             "SELECT id FROM users WHERE tenant_id = $1 AND account_kind = 'service' AND owner_user_id = $2",

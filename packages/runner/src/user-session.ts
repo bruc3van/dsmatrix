@@ -10,6 +10,7 @@ import { hostname as osHostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fetchGuardedEnrollmentKeys } from './key-refresh.ts'
 import { readVerifiedScreenshotDataUrl } from './screenshot-response.ts'
+import { readRunnerVersion } from './version.ts'
 import {
   API,
   canonicalJson,
@@ -73,15 +74,6 @@ export function deriveManagedMasterKey(ticketSecret: string, workspaceId: string
     32,
   )
   return Buffer.from(key)
-}
-
-function readRunnerVersion(): string {
-  try {
-    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version?: unknown }
-    return typeof pkg.version === 'string' && pkg.version !== '' ? pkg.version : '0.0.0'
-  } catch {
-    return '0.0.0'
-  }
 }
 
 export function resolveUserMasterKey(env: NodeJS.ProcessEnv = process.env): Buffer {

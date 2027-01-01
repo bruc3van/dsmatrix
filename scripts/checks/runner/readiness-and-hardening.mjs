@@ -8,7 +8,8 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { API } from '@dsmatrix/protocol'
-import { pruneSkillBundleCache, pruneStaleRunDirectories, resolveWebHostSession, startUserControlBridge, writeUserSealedState } from '../../../packages/runner/src/index.ts'
+import { pruneSkillBundleCache, pruneStaleRunDirectories, resolveWebHostSession, RUNNER_VERSION, startUserControlBridge, writeUserSealedState } from '../../../packages/runner/src/index.ts'
+import { readRunnerVersion } from '../../../packages/runner/src/version.ts'
 import { startAuthenticatedVncBridge, VNC_TICKET_HEADER } from '../../../packages/runner/src/vnc-bridge.ts'
 import { attachHostSessionRunnerModule } from '../../../packages/enterprise-host-plugin/src/host-session-runner.ts'
 import { ROOT_DIR, waitUntil } from './harness.mjs'
@@ -733,6 +734,389 @@ export function registerReadinessAndHardeningTests() {
       console.log('✓ runner resource lifecycle hardening verified (stale run sweep, LRU skill cache, VNC bridge timeout/cap, bootstrap override)')
     } finally {
       rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  })
+
+  test('on-demand VNC bridge rejects invalid tickets before backend start, lazily boots RFB backend on valid ticket, and aligns runner version', async () => {
+    const { readFileSync } = await import('node:fs')
+    const serverPkg = JSON.parse(readFileSync(join(ROOT_DIR, 'apps', 'server', 'package.json'), 'utf8'))
+    assert.equal(readRunnerVersion(), serverPkg.version, 'readRunnerVersion() must match apps/server/package.json version')
+    assert.equal(RUNNER_VERSION, serverPkg.version, 'RUNNER_VERSION must match apps/server/package.json version')
+    assert.notEqual(RUNNER_VERSION, '0.1.0', 'RUNNER_VERSION must not stay hardcoded to 0.1.0')
+
+    const { encryptVncAuthChallenge } = await import('../../../packages/runner/src/vnc-bridge.ts')
+    const ticketSecret = randomBytes(32).toString('hex')
+    const password = 'pw' + randomBytes(3).toString('hex')
+    const challenge = Buffer.from('0123456789abcdef', 'ascii')
+    const expectedAuth = encryptVncAuthChallenge(challenge, password)
+    let ensureCalls = 0
+    let closedCallbacks = 0
+    let rfbServer
+
+    const makeTicket = (jti = randomBytes(12).toString('base64url')) => {
+      const encoded = Buffer.from(JSON.stringify({
+        v: 1,
+        purpose: 'vnc',
+        jti,
+        tenantId: 't_lazy',
+        workspaceId: 'ws_lazy',
+        approvalId: 'apr_lazy',
+        iat: Date.now(),
+        exp: Date.now() + 60_000,
+      }), 'utf8').toString('base64url')
+      const sig = createHmac('sha256', ticketSecret).update(`vnc:${encoded}`).digest('base64url')
+      return `${encoded}.${sig}`
+    }
+
+    const bridge = await startAuthenticatedVncBridge({
+      bindHost: '127.0.0.1',
+      port: 0,
+      ticketSecret,
+      expectedTenantId: 't_lazy',
+      expectedWorkspaceId: 'ws_lazy',
+      ensureVncBackend: async () => {
+        ensureCalls += 1
+        if (rfbServer === undefined) {
+          rfbServer = net.createServer((sock) => {
+            sock.on('error', () => undefined)
+            let step = 'ver'
+            let buf = Buffer.alloc(0)
+            sock.write('RFB 003.008\n')
+            sock.on('data', (chunk) => {
+              buf = Buffer.concat([buf, chunk])
+              if (step === 'ver' && buf.byteLength >= 12) {
+                buf = buf.subarray(12)
+                sock.write(Buffer.from([1, 2]))
+                step = 'sec'
+              }
+              if (step === 'sec' && buf.byteLength >= 1) {
+                buf = buf.subarray(1)
+                sock.write(challenge)
+                step = 'auth'
+              }
+              if (step === 'auth' && buf.byteLength >= 16) {
+                const resp = buf.subarray(0, 16)
+                buf = buf.subarray(16)
+                assert.ok(resp.equals(expectedAuth), 'VNC bridge must answer DES challenge correctly')
+                sock.write(Buffer.alloc(4, 0))
+                step = 'init'
+              }
+              if (step === 'init' && buf.byteLength >= 1) {
+                const init = Buffer.alloc(24 + 4)
+                init.writeUInt16BE(32, 0)
+                init.writeUInt16BE(24, 2)
+                init.writeUInt32BE(4, 20)
+                init.write('test', 24, 'ascii')
+                sock.write(init)
+                step = 'done'
+              }
+            })
+          })
+          await new Promise((ok) => rfbServer.listen(0, '127.0.0.1', ok))
+        }
+        return { host: '127.0.0.1', port: rfbServer.address().port, password }
+      },
+      onConnectionClosed: () => {
+        closedCallbacks += 1
+      },
+    })
+
+    try {
+      // Invalid ticket must be rejected with 403 and NEVER trigger lazy backend startup.
+      const badRes = await new Promise((resolveBad) => {
+        const s = net.connect(bridge.port, '127.0.0.1', () => {
+          s.write([
+            'GET / HTTP/1.1',
+            `Host: 127.0.0.1:${String(bridge.port)}`,
+            'Upgrade: websocket',
+            'Connection: Upgrade',
+            `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}`,
+            'Sec-WebSocket-Version: 13',
+            `${VNC_TICKET_HEADER}: forged.ticket`,
+            '',
+            '',
+          ].join('\r\n'))
+        })
+        let head = ''
+        s.on('data', (c) => { head += c.toString('latin1') })
+        s.once('close', () => resolveBad(head))
+      })
+      assert.match(badRes, /403 Forbidden/)
+      assert.equal(ensureCalls, 0, 'invalid ticket must not start VNC backend')
+
+      // Valid ticket starts RFB backend lazily and negotiates ServerInit (32x24) over RFB 3.8.
+      const sendMasked = (sock, payload) => {
+        const mask = Buffer.from([1, 2, 3, 4])
+        const hdr = Buffer.alloc(2)
+        hdr[0] = 0x82
+        hdr[1] = 0x80 | payload.byteLength
+        const masked = Buffer.from(payload)
+        for (let i = 0; i < masked.byteLength; i += 1) masked[i] = masked[i] ^ mask[i % 4]
+        sock.write(Buffer.concat([hdr, mask, masked]))
+      }
+      const serverInit = await new Promise((resolveInit, rejectInit) => {
+        const s = net.connect(bridge.port, '127.0.0.1', () => {
+          s.write([
+            'GET / HTTP/1.1',
+            `Host: 127.0.0.1:${String(bridge.port)}`,
+            'Upgrade: websocket',
+            'Connection: Upgrade',
+            `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}`,
+            'Sec-WebSocket-Version: 13',
+            'Sec-WebSocket-Protocol: binary',
+            `${VNC_TICKET_HEADER}: ${makeTicket()}`,
+            '',
+            '',
+          ].join('\r\n'))
+        })
+        let upgraded = false
+        let headBuf = Buffer.alloc(0)
+        let wsBuf = Buffer.alloc(0)
+        let rfbBuf = Buffer.alloc(0)
+        let step = 'ver'
+        const timer = setTimeout(() => { s.destroy(); rejectInit(new Error('lazy VNC handshake timed out')) }, 4_000)
+        s.on('error', rejectInit)
+        s.on('data', (chunk) => {
+          if (!upgraded) {
+            headBuf = Buffer.concat([headBuf, chunk])
+            const idx = headBuf.indexOf('\r\n\r\n')
+            if (idx < 0) return
+            const head = headBuf.subarray(0, idx).toString('latin1')
+            assert.match(head, /101 Switching Protocols/)
+            assert.match(head, /Sec-WebSocket-Protocol: binary/i)
+            upgraded = true
+            wsBuf = headBuf.subarray(idx + 4)
+          } else {
+            wsBuf = Buffer.concat([wsBuf, chunk])
+          }
+          while (wsBuf.byteLength >= 2) {
+            const len = wsBuf[1] & 0x7f
+            if (wsBuf.byteLength < 2 + len) break
+            const payload = wsBuf.subarray(2, 2 + len)
+            wsBuf = wsBuf.subarray(2 + len)
+            rfbBuf = Buffer.concat([rfbBuf, payload])
+            if (step === 'ver' && rfbBuf.byteLength >= 12) {
+              rfbBuf = rfbBuf.subarray(12)
+              sendMasked(s, Buffer.from('RFB 003.008\n', 'ascii'))
+              step = 'sec'
+            } else if (step === 'sec' && rfbBuf.byteLength >= 2) {
+              assert.deepEqual([...rfbBuf.subarray(0, 2)], [1, 1])
+              rfbBuf = rfbBuf.subarray(2)
+              sendMasked(s, Buffer.from([1]))
+              step = 'sec-res'
+            } else if (step === 'sec-res' && rfbBuf.byteLength >= 4) {
+              assert.equal(rfbBuf.readUInt32BE(0), 0)
+              rfbBuf = rfbBuf.subarray(4)
+              sendMasked(s, Buffer.from([0]))
+              step = 'init'
+            } else if (step === 'init' && rfbBuf.byteLength >= 28) {
+              clearTimeout(timer)
+              const dims = { w: rfbBuf.readUInt16BE(0), h: rfbBuf.readUInt16BE(2) }
+              s.destroy()
+              resolveInit(dims)
+              return
+            }
+          }
+        })
+      })
+      assert.deepEqual(serverInit, { w: 32, h: 24 })
+      assert.equal(ensureCalls, 1)
+      await waitUntil(() => closedCallbacks === 1, 'onConnectionClosed callback', 2_000)
+      assert.equal(closedCallbacks, 1, 'onConnectionClosed must fire after client disconnect')
+      console.log('✓ on-demand VNC bridge lazy backend startup and runner version alignment verified')
+    } finally {
+      await bridge.close()
+      rfbServer?.closeAllConnections?.()
+      if (rfbServer) await new Promise((ok) => rfbServer.close(ok))
+    }
+  })
+
+  test('VNC bridge early disconnect triggers idle grace stop, 503 flushes cleanly, half-close preserves trailing frame, and idle watchdog stays quiet when inactive', async () => {
+    const { createVirtualDesktopVncController } = await import('../../../packages/runner/src/virtual-desktop-vnc.ts')
+    const secret = 'vnc-hardening-secret-1234567890'
+    const signTicket = () => {
+      const payload = Buffer.from(JSON.stringify({
+        v: 1,
+        purpose: 'vnc',
+        jti: randomBytes(12).toString('base64url'),
+        tenantId: 't1',
+        workspaceId: 'ws_harden',
+        approvalId: 'apr_h',
+        iat: Date.now(),
+        exp: Date.now() + 60_000,
+      })).toString('base64url')
+      const sig = createHmac('sha256', secret).update(`vnc:${payload}`).digest('base64url')
+      return `${payload}.${sig}`
+    }
+
+    // 1. Early disconnect during async ensure() schedules idle grace stop; idle watchdog stays quiet when never started.
+    let ensureCalls = 0
+    let stopCalls = 0
+    let releaseEnsure
+    const ensureGate = new Promise((r) => { releaseEnsure = r })
+    let failNextEnsure = false
+    const controller = createVirtualDesktopVncController({
+      enabled: true,
+      bindHost: '127.0.0.1',
+      vncPort: 0,
+      displayName: ':99',
+      clientHome: tmpdir(),
+      ticketSecret: secret,
+      expectedTenantId: 't1',
+      expectedWorkspaceId: 'ws_harden',
+      stopChildGracefully: async () => {},
+      waitForTcpPort: async () => false,
+      idleGraceMs: 80,
+      idleWatchdogMs: 120,
+      backendFactory: {
+        ensure: async () => {
+          ensureCalls += 1
+          if (failNextEnsure) return undefined
+          await ensureGate
+          return { host: '127.0.0.1', port: 5999, password: 'pw123456' }
+        },
+        stop: async () => { stopCalls += 1 },
+      },
+    })
+    await controller.startBridge()
+    try {
+      const port = controller.bridgePort()
+      assert.ok(port !== undefined && port > 0)
+      // Connect with valid ticket and abort before ensure() resolves.
+      const earlySock = net.connect(port, '127.0.0.1', () => {
+        earlySock.write([
+          'GET / HTTP/1.1',
+          `Host: 127.0.0.1:${String(port)}`,
+          'Upgrade: websocket',
+          'Connection: Upgrade',
+          `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}`,
+          'Sec-WebSocket-Version: 13',
+          `${VNC_TICKET_HEADER}: ${signTicket()}`,
+          '',
+          '',
+        ].join('\r\n'))
+      })
+      await new Promise((r) => setTimeout(r, 30))
+      earlySock.destroy()
+      await new Promise((r) => setTimeout(r, 20))
+      releaseEnsure()
+      await waitUntil(() => stopCalls >= 1, 'early disconnect must trigger idle grace stop', 2_000)
+      assert.ok(ensureCalls >= 1, 'valid ticket must invoke lazy backend ensure before early disconnect')
+      const stopsAfterEarly = stopCalls
+      // Backend failure returns complete HTTP 503 with Content-Length.
+      failNextEnsure = true
+      const raw503 = await new Promise((resolve503) => {
+        const s = net.connect(port, '127.0.0.1', () => {
+          s.write([
+            'GET / HTTP/1.1',
+            `Host: 127.0.0.1:${String(port)}`,
+            'Upgrade: websocket',
+            'Connection: Upgrade',
+            `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}`,
+            'Sec-WebSocket-Version: 13',
+            `${VNC_TICKET_HEADER}: ${signTicket()}`,
+            '',
+            '',
+          ].join('\r\n'))
+        })
+        let text = ''
+        s.on('data', (c) => { text += c.toString('latin1') })
+        s.once('close', () => resolve503(text))
+      })
+      assert.match(raw503, /^HTTP\/1\.1 503 Service Unavailable\r\n/u)
+      assert.match(raw503, /Content-Length: 19\r\n/u)
+      assert.ok(raw503.endsWith('Service Unavailable'))
+      // Wait briefly to confirm idle watchdog does not repeatedly fire stop() once backend is inactive.
+      await new Promise((r) => setTimeout(r, 150))
+      assert.ok(stopCalls <= stopsAfterEarly + 1, 'idle backend must not trigger runaway watchdog stop calls')
+    } finally {
+      await controller.shutdown()
+    }
+
+    // 2. Graceful TCP half-close delivers trailing RFB bytes to WebSocket client without truncation.
+    const trailingServer = net.createServer((sock) => {
+      sock.on('error', () => undefined)
+      let buf = Buffer.alloc(0)
+      let stage = 'ver'
+      sock.write('RFB 003.008\n')
+      sock.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk])
+        if (stage === 'ver' && buf.byteLength >= 12) {
+          buf = buf.subarray(12)
+          sock.write(Buffer.from([1, 1]))
+          stage = 'sec'
+        }
+        if (stage === 'sec' && buf.byteLength >= 1) {
+          buf = buf.subarray(1)
+          sock.write(Buffer.alloc(4, 0))
+          sock.write(Buffer.from('TRAILING_RFB_OK', 'ascii'))
+          sock.end()
+          stage = 'done'
+        }
+      })
+    })
+    await new Promise((ok) => trailingServer.listen(0, '127.0.0.1', ok))
+    const halfCloseBridge = await startAuthenticatedVncBridge({
+      bindHost: '127.0.0.1',
+      port: 0,
+      ticketSecret: secret,
+      expectedTenantId: 't1',
+      expectedWorkspaceId: 'ws_harden',
+      vncHost: '127.0.0.1',
+      vncPort: trailingServer.address().port,
+      getVncPassword: () => 'unused',
+    })
+    try {
+      const receivedText = await new Promise((resolveData, rejectData) => {
+        const s = net.connect(halfCloseBridge.port, '127.0.0.1', () => {
+          s.write([
+            'GET / HTTP/1.1',
+            `Host: 127.0.0.1:${String(halfCloseBridge.port)}`,
+            'Upgrade: websocket',
+            'Connection: Upgrade',
+            `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}`,
+            'Sec-WebSocket-Version: 13',
+            `${VNC_TICKET_HEADER}: ${signTicket()}`,
+            '',
+            '',
+          ].join('\r\n'))
+        })
+        let upgraded = false
+        let headBuf = Buffer.alloc(0)
+        let wsBuf = Buffer.alloc(0)
+        let rfbPayload = Buffer.alloc(0)
+        const timer = setTimeout(() => { s.destroy(); rejectData(new Error('half-close read timed out')) }, 4_000)
+        s.on('error', rejectData)
+        s.on('data', (chunk) => {
+          if (!upgraded) {
+            headBuf = Buffer.concat([headBuf, chunk])
+            const idx = headBuf.indexOf('\r\n\r\n')
+            if (idx < 0) return
+            upgraded = true
+            wsBuf = headBuf.subarray(idx + 4)
+          } else {
+            wsBuf = Buffer.concat([wsBuf, chunk])
+          }
+          while (wsBuf.byteLength >= 2) {
+            const opcode = wsBuf[0] & 0x0f
+            const len = wsBuf[1] & 0x7f
+            if (wsBuf.byteLength < 2 + len) break
+            const frame = wsBuf.subarray(2, 2 + len)
+            wsBuf = wsBuf.subarray(2 + len)
+            if (opcode === 0x2) rfbPayload = Buffer.concat([rfbPayload, frame])
+          }
+        })
+        s.once('close', () => {
+          clearTimeout(timer)
+          resolveData(rfbPayload.toString('latin1'))
+        })
+      })
+      assert.ok(receivedText.includes('TRAILING_RFB_OK'), `trailing bytes before tcp half-close must arrive intact, got: ${JSON.stringify(receivedText)}`)
+      console.log('✓ VNC bridge early-disconnect cleanup, 503 Content-Length flush, half-close trailing bytes, and idle watchdog guard verified')
+    } finally {
+      await halfCloseBridge.close()
+      trailingServer.closeAllConnections?.()
+      await new Promise((ok) => trailingServer.close(ok))
     }
   })
 

@@ -4,16 +4,22 @@ import { join, resolve } from 'node:path'
 import { createApp, SERVER_VERSION } from './app.ts'
 import { loadConfig } from './config.ts'
 import { createSealer } from './crypto.ts'
-import { openDb } from './db.ts'
+import { createRevisionNotifier, openDb } from './db.ts'
 import { migrate } from './migrations.ts'
 import { createStore } from './store.ts'
+import { checkStoragePermissions, formatStoragePreflightWarning } from './storage-preflight.ts'
 
 const config = loadConfig()
+const storageIssues = checkStoragePermissions(config)
+if (storageIssues.length > 0) {
+  console.error(formatStoragePreflightWarning(storageIssues))
+}
 const db = await openDb(config.databaseUrl, { poolMax: config.dbPoolMax })
 if (process.argv[2] === 'recover-admin') {
+  const revisionNotifier = createRevisionNotifier(db, config.databaseUrl, config.tenant.id)
   try {
     await migrate(db)
-    const store = createStore(db, config.tenant.id, createSealer(config.secret))
+    const store = createStore(db, config.tenant.id, createSealer(config.secret), undefined, reason => revisionNotifier.formatPayload(reason))
     const id = process.argv[3]
     const requestedRole = process.argv[4]
     if (id === undefined) {
@@ -23,20 +29,29 @@ if (process.argv[2] === 'recover-admin') {
       throw new Error('Invalid role: ' + requestedRole + '. Expected sysadmin or secadmin (or admin when three-admin mode is off).')
     } else {
       const granted = await store.recoverAdmin(id, requestedRole)
+      await revisionNotifier.notify('admin_recovered')
       console.log('Administrator role (%s) restored for %s. Sign in through the configured identity provider.', granted, id)
     }
   } finally {
+    await revisionNotifier.close()
     await db.close()
   }
 } else if (process.argv[2] === 'disable-three-admin') {
+  const revisionNotifier = createRevisionNotifier(db, config.databaseUrl, config.tenant.id)
   try {
     await migrate(db)
-    const store = createStore(db, config.tenant.id, createSealer(config.secret))
+    const store = createStore(db, config.tenant.id, createSealer(config.secret), undefined, reason => revisionNotifier.formatPayload(reason))
     const changed = await store.disableThreeAdminMode()
-    console.log(changed
-      ? 'Three-admin separation mode has been disabled.'
-      : 'Three-admin separation mode was already disabled.')
+    if (changed) {
+      console.log('Three-admin separation mode has been disabled.')
+      console.log(db.engine === 'postgres'
+        ? 'Cache invalidation has been broadcast to running dsmatrix-server instances via PostgreSQL NOTIFY. Refresh the console, or restart dsmatrix-server if the previous mode still appears.'
+        : 'Running dsmatrix-server instances will refresh admin permissions on the next request; restart dsmatrix-server if you want all background caches reloaded immediately.')
+    } else {
+      console.log('Three-admin separation mode was already disabled.')
+    }
   } finally {
+    await revisionNotifier.close()
     await db.close()
   }
 } else {

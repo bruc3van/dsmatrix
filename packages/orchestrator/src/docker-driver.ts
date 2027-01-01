@@ -18,6 +18,7 @@ import {
   defaultWorkspaceVolumeRef,
   isOwnedDockerVolume,
   isOwnedLegacyContainer,
+  isWorkspaceReadyProbeStatus,
   stripWorkspaceIdPrefix,
 } from './driver-common.ts'
 import type { ContainerRuntimeDriver, ContainerRuntimeName, EnsureWorkspaceRequest, WorkspaceRuntimeStatus, WorkspaceVolumeInfo } from './types.ts'
@@ -518,8 +519,7 @@ export function createDockerDriver(options: DockerDriverOptions = {}): Container
       signal: reqSignal,
     })
     await probe.body?.cancel()
-    // Any HTTP response (including 401 before ticket exchange) proves the web listener is bound.
-    return probe.status > 0
+    return isWorkspaceReadyProbeStatus(probe.status)
   }
 
   const abortableSleep = (ms: number, signal?: AbortSignal): Promise<void> => new Promise((resolveSleep, rejectSleep) => {

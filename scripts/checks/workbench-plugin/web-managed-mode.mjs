@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import vm from 'node:vm'
 import { clientBundle } from './harness.mjs'
+import { runWebBrandAndConcurrencyChecks } from './web-brand-and-concurrency.mjs'
 
 export async function runWebManagedModePhase(ctx) {
   const { fakeDocument, jsxStub, renderDeep } = ctx
@@ -1025,6 +1026,8 @@ export async function runWebManagedModePhase(ctx) {
           assert.equal(brandDoc.title, 'DSH 本地构建', 'disposed brand sync must stop rewriting titles')
           console.log('✓ built workbench bundle Web document title & favicon runtime brand sync verified end-to-end')
         }
+
+        await runWebBrandAndConcurrencyChecks({ jsxStub, remoteWorkbench, webExported })
       } finally {
         webWindow.sessionStorage = prevSessionStorage
       }
