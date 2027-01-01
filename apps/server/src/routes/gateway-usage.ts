@@ -3,7 +3,7 @@ import { parseBoundedInt } from '../app-helpers.ts'
 import { sendCsv } from '../csv.ts'
 import { cancelResponseBody, type Context, HttpError, readBoundedText, readJson, type Router, sendJson } from '../http.ts'
 import { createMetering, localDay, type Metering } from '../metering.ts'
-import { safeOutboundFetch } from '../outbound-guard.ts'
+import { extractOutboundHostPort, isOutboundBlockedError, outboundGuardOptions, safeOutboundFetch } from '../outbound-guard.ts'
 
 export function registerGatewayUsageRoutes(router: Router, app: AppContext): void {
   const { config, db, fetchImpl, sealer, store, metering } = app
@@ -38,7 +38,14 @@ export function registerGatewayUsageRoutes(router: Router, app: AppContext): voi
 
   router.get('/admin/api/catalog', async (ctx) => {
     await admin(ctx, false)
-    sendJson(ctx.res, 200, { upstreams: await metering.upstreams(), models: await metering.models() })
+    sendJson(ctx.res, 200, {
+      upstreams: await metering.upstreams(),
+      models: await metering.models(),
+      outboundPolicy: {
+        allowPrivateEndpoints: config.allowPrivateEndpoints === true,
+        allowedPrivateHosts: [...(config.allowedPrivateHosts ?? [])],
+      },
+    })
   })
 
   router.post('/admin/api/catalog/upstreams', async (ctx) => {
@@ -106,10 +113,7 @@ export function registerGatewayUsageRoutes(router: Router, app: AppContext): voi
           redirect: 'manual',
           signal: AbortSignal.timeout(10_000),
         },
-        {
-          allowedProtocols: ['https:', 'http:'],
-          allowPrivateEndpoints: config.allowPrivateEndpoints === true,
-        },
+        outboundGuardOptions(config),
         fetchImpl,
       )
       if (response.status >= 300 && response.status < 400) {
@@ -127,7 +131,16 @@ export function registerGatewayUsageRoutes(router: Router, app: AppContext): voi
       const models = (body?.data ?? []).map(item => item.id).filter((id): id is string => typeof id === 'string').slice(0, 200)
       sendJson(ctx.res, 200, { ok: response.ok, status: response.status, ms: Date.now() - started, models })
     } catch (error) {
-      sendJson(ctx.res, 200, { ok: false, ms: Date.now() - started, models: [], error: error instanceof Error ? error.message : String(error) })
+      const blocked = isOutboundBlockedError(error)
+      const blockedHost = blocked ? extractOutboundHostPort(target.url) : undefined
+      sendJson(ctx.res, 200, {
+        ok: false,
+        ms: Date.now() - started,
+        models: [],
+        ...(blocked ? { errorCode: 'upstream_blocked' } : {}),
+        ...(blockedHost !== undefined ? { blockedHost } : {}),
+        error: error instanceof Error ? error.message : String(error),
+      })
     }
   }
 

@@ -20,6 +20,7 @@ import { loadConfig } from '../apps/server/src/config.ts'
 import { openDb } from '../apps/server/src/db.ts'
 import { costOf, periodWindow, tokensFrom } from '../apps/server/src/metering.ts'
 import { migrate } from '../apps/server/src/migrations.ts'
+import { parseAllowedPrivateHosts } from '../apps/server/src/outbound-guard.ts'
 import { PLAIN_CODEC, ServerSession } from '../src/pro/enterprise/server-session.ts'
 
 // Calendar windows follow the organisation's time zone: 2026-11-15 10:00 in Shanghai is a Sunday.
@@ -1027,6 +1028,89 @@ try {
     const activeHumans = (await admin('GET', '/admin/api/users')).body.filter(u => u.status === 'active').length
     assert.ok(afterDisableSummary.totals.activeMembers <= activeHumans, 'activeMembers must never exceed active human member count')
     console.log('✓ usage summary activeMembers excludes disabled accounts while retaining historical totals.people')
+  }
+
+  // Verify DSMATRIX_ALLOWED_PRIVATE_HOSTS fine-grained SSRF allowlist (host:port scoping, metadata block, catalog policy, probe diagnostics).
+  {
+    assert.deepEqual(
+      parseAllowedPrivateHosts('Host.Docker.Internal:3425, vllm.internal., [::1]:8000, host.docker.internal:3425'),
+      ['host.docker.internal:3425', 'vllm.internal', '[::1]:8000'],
+    )
+    for (const bad of ['http://foo:8080', 'foo/path', '*.internal', 'user@foo:8080', '169.254.169.254', '169.254.169.254:80', 'foo:99999']) {
+      assert.throws(() => parseAllowedPrivateHosts(bad), /DSMATRIX_ALLOWED_PRIVATE_HOSTS/, `must reject invalid entry ${bad}`)
+    }
+    const allowedPort = upstream.address().port
+    const blockedPort = vendor.address().port
+    const scopedCfg = loadConfig({
+      DSMATRIX_PUBLIC_URL: 'http://127.0.0.1', DSMATRIX_SERVER_SECRET: 'z'.repeat(40), PORT: '0', HOST: '127.0.0.1',
+      DSMATRIX_TENANT_ID: 'scoped-acme', DSMATRIX_TENANT_NAME: 'Scoped Acme', DSMATRIX_DEV_LOGIN: '1',
+      DSMATRIX_BOOTSTRAP_TOKEN: 'scoped-bootstrap', DSMATRIX_GATEWAY: 'direct',
+      DSMATRIX_ALLOWED_PRIVATE_HOSTS: `127.0.0.1:${String(allowedPort)}`,
+      DSMATRIX_UPSTREAM_URL: `http://127.0.0.1:${String(allowedPort)}/v1`, DSMATRIX_UPSTREAM_KEY: 'sk-upstream-real',
+    })
+    const scopedApp = await createApp({ config: scopedCfg, db: await openDb('sqlite:' + join(work, 'scoped-server.sqlite')) })
+    try {
+      const scopedBase = await scopedApp.listen()
+      scopedCfg.publicUrl = scopedBase
+      const scopedLogin = await fetch(scopedBase + '/admin/api/session', { method: 'POST', body: JSON.stringify({ token: 'scoped-bootstrap' }) })
+      const scopedCookie = scopedLogin.headers.get('set-cookie').split(';')[0]
+      const scopedAdmin = async (method, path, body) => {
+        const res = await fetch(scopedBase + path, {
+          method,
+          headers: { cookie: scopedCookie, ...body !== undefined && { 'content-type': 'application/json' } },
+          ...body !== undefined && { body: JSON.stringify(body) },
+        })
+        return { status: res.status, body: await res.json() }
+      }
+      const cat = (await scopedAdmin('GET', '/admin/api/catalog')).body
+      assert.deepEqual(cat.outboundPolicy, { allowPrivateEndpoints: false, allowedPrivateHosts: [`127.0.0.1:${String(allowedPort)}`] })
+
+      const okProbe = (await scopedAdmin('POST', '/admin/api/catalog/upstreams/test', { baseUrl: `http://127.0.0.1:${String(allowedPort)}/v1`, apiKey: 'sk-upstream-real' })).body
+      assert.equal(okProbe.ok, true, 'allowlisted host:port probe must succeed')
+
+      const blockedProbe = (await scopedAdmin('POST', '/admin/api/catalog/upstreams/test', { baseUrl: `http://127.0.0.1:${String(blockedPort)}/v1`, apiKey: 'sk-vendor-real' })).body
+      assert.equal(blockedProbe.ok, false)
+      assert.equal(blockedProbe.errorCode, 'upstream_blocked')
+      assert.equal(blockedProbe.blockedHost, `127.0.0.1:${String(blockedPort)}`)
+
+      const blockedUp = (await scopedAdmin('POST', '/admin/api/catalog/upstreams', { name: 'Blocked', baseUrl: `http://127.0.0.1:${String(blockedPort)}/v1`, apiKey: 'sk-vendor-real' })).body
+      await scopedAdmin('PUT', '/admin/api/catalog/models/allowed-m', { name: 'Allowed', upstreamId: 'default', upstreamModel: 'deepseek-chat', enabled: true })
+      await scopedAdmin('PUT', '/admin/api/catalog/models/blocked-m', { name: 'Blocked', upstreamId: blockedUp.id, upstreamModel: 'vendor-chat', enabled: true })
+      const user = (await scopedAdmin('POST', '/admin/api/users', { name: 'Dana', email: 'dana@acme.example' })).body
+      const prof = (await scopedAdmin('POST', '/admin/api/profiles', {
+        name: 'Scoped',
+        spec: { models: { providers: { company: { api: 'openai-completions', baseURL: scopedBase + '/llm/v1', credential: 'DSMATRIX_ORG_GATEWAY_KEY', models: [{ id: 'allowed-m' }, { id: 'blocked-m' }] } } } },
+      })).body
+      await scopedAdmin('POST', '/admin/api/bindings', { profileId: prof.id, targetType: 'user', targetId: user.id })
+      const scopedEnroll = validateEnrollment((await scopedAdmin('GET', '/admin/api/enrollment')).body).value
+      const danaSess = new ServerSession({
+        enrollment: scopedEnroll, home: join(work, 'dana'), secrets: PLAIN_CODEC, clientVersion: '1.0.0', signInTimeoutMs: 3000,
+        openBrowser: async (url) => {
+          const page = await fetch(url, { redirect: 'manual' })
+          const flow = /name="flow" value="([^"]+)"/.exec(await page.text())?.[1]
+          const submitted = await fetch(scopedBase + '/v1/auth/dev', { method: 'POST', redirect: 'manual', body: new URLSearchParams({ flow, email: 'dana@acme.example' }) })
+          await fetch(submitted.headers.get('location'))
+        },
+      })
+      await danaSess.signIn()
+      const danaKey = (await danaSess.fetchDesiredState()).credentials.DSMATRIX_ORG_GATEWAY_KEY
+      const okCall = await fetch(scopedBase + '/llm/v1/chat/completions', {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + danaKey, 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'allowed-m', messages: [{ role: 'user', content: 'hi' }] }),
+      })
+      assert.equal(okCall.status, 200, 'LLM proxy must allow host:port listed in DSMATRIX_ALLOWED_PRIVATE_HOSTS')
+      const blockedCall = await fetch(scopedBase + '/llm/v1/chat/completions', {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + danaKey, 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'blocked-m', messages: [{ role: 'user', content: 'hi' }] }),
+      })
+      assert.equal(blockedCall.status, 502)
+      assert.equal((await blockedCall.json()).error.code, 'upstream_blocked')
+      console.log('✓ DSMATRIX_ALLOWED_PRIVATE_HOSTS fine-grained allowlist, catalog outboundPolicy, and probe diagnostics verified')
+    } finally {
+      await scopedApp.close()
+    }
   }
 } finally {
   await app.close()

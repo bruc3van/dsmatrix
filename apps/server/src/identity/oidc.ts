@@ -14,7 +14,7 @@ import { isBlockedIpAddress } from '@dsmatrix/im-adapters'
 import { ATTRIBUTE_KEY_RE, CONTROL_CHARS_RE, MAX_ATTRIBUTE_VALUE_LEN, MAX_USER_ATTRIBUTES } from '../attributes.ts'
 import type { OidcConfig } from '../config.ts'
 import { cancelResponseBody, readBoundedText } from '../http.ts'
-import { safeOutboundFetch } from '../outbound-guard.ts'
+import { isHostInPrivateAllowlist, safeOutboundFetch } from '../outbound-guard.ts'
 import { callJson, IdentityError, type SignInConnector } from './types.ts'
 
 const MAX_OIDC_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -68,7 +68,12 @@ function isPrivateOrLoopbackHost(rawHostname: string): boolean {
   return net.isIP(host) !== 0 && isBlockedIpAddress(host)
 }
 
-function validateEndpointUrl(raw: unknown, key: string, allowPrivateEndpoints = false): string {
+function validateEndpointUrl(
+  raw: unknown,
+  key: string,
+  allowPrivateEndpoints = false,
+  allowedPrivateHosts?: readonly string[],
+): string {
   if (typeof raw !== 'string' || raw.trim() === '') {
     throw new IdentityError('idp_error', 'OIDC discovery returned invalid URL for ' + key, 502)
   }
@@ -80,19 +85,25 @@ function validateEndpointUrl(raw: unknown, key: string, allowPrivateEndpoints = 
   }
   const cleanHost = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/gu, '').replace(/\.+$/u, '')
   const loopback = cleanHost === 'localhost' || cleanHost === '127.0.0.1' || cleanHost === '::1'
+  const hostAllowlisted = isHostInPrivateAllowlist(parsed, allowedPrivateHosts)
   if (parsed.username !== '' || parsed.password !== '') {
     throw new IdentityError('idp_error', 'OIDC discovery endpoint must not embed credentials: ' + key, 502)
   }
-  if (parsed.protocol !== 'https:' && !(allowPrivateEndpoints && parsed.protocol === 'http:' && loopback)) {
+  if (parsed.protocol !== 'https:' && !((allowPrivateEndpoints && loopback || hostAllowlisted) && parsed.protocol === 'http:')) {
     throw new IdentityError('idp_error', 'OIDC discovery endpoint must use HTTPS: ' + key, 502)
   }
-  if (!allowPrivateEndpoints && isPrivateOrLoopbackHost(cleanHost)) {
+  if (!allowPrivateEndpoints && !hostAllowlisted && isPrivateOrLoopbackHost(cleanHost)) {
     throw new IdentityError('idp_error', 'OIDC discovery endpoint must not point to a private or loopback address: ' + key, 502)
   }
   return raw
 }
 
-function validateMetadata(found: Metadata, configuredIssuer: string, allowPrivateEndpoints = false): Metadata {
+function validateMetadata(
+  found: Metadata,
+  configuredIssuer: string,
+  allowPrivateEndpoints = false,
+  allowedPrivateHosts?: readonly string[],
+): Metadata {
   for (const key of ['issuer', 'authorization_endpoint', 'token_endpoint', 'jwks_uri'] as const) {
     if (typeof found[key] !== 'string' || found[key].trim() === '') {
       throw new IdentityError('idp_error', 'OIDC discovery missing required field: ' + key, 502)
@@ -101,11 +112,11 @@ function validateMetadata(found: Metadata, configuredIssuer: string, allowPrivat
   if (found.issuer.replace(/\/+$/, '') !== configuredIssuer.replace(/\/+$/, '')) {
     throw new IdentityError('idp_error', 'OIDC discovery issuer does not match configured issuer', 502)
   }
-  validateEndpointUrl(found.authorization_endpoint, 'authorization_endpoint', allowPrivateEndpoints)
-  validateEndpointUrl(found.token_endpoint, 'token_endpoint', allowPrivateEndpoints)
-  validateEndpointUrl(found.jwks_uri, 'jwks_uri', allowPrivateEndpoints)
+  validateEndpointUrl(found.authorization_endpoint, 'authorization_endpoint', allowPrivateEndpoints, allowedPrivateHosts)
+  validateEndpointUrl(found.token_endpoint, 'token_endpoint', allowPrivateEndpoints, allowedPrivateHosts)
+  validateEndpointUrl(found.jwks_uri, 'jwks_uri', allowPrivateEndpoints, allowedPrivateHosts)
   if (found.userinfo_endpoint !== undefined && found.userinfo_endpoint !== null && found.userinfo_endpoint !== '') {
-    validateEndpointUrl(found.userinfo_endpoint, 'userinfo_endpoint', allowPrivateEndpoints)
+    validateEndpointUrl(found.userinfo_endpoint, 'userinfo_endpoint', allowPrivateEndpoints, allowedPrivateHosts)
   }
   return found
 }
@@ -113,22 +124,32 @@ function validateMetadata(found: Metadata, configuredIssuer: string, allowPrivat
 export function createOidc(
   config: OidcConfig,
   fetchImpl: typeof fetch = fetch,
-  options?: { allowPrivateEndpoints?: boolean },
+  options?: { allowPrivateEndpoints?: boolean; allowedPrivateHosts?: readonly string[] },
 ): SignInConnector {
   let metadata: Promise<Metadata> | undefined
   let cachedJwks: { at: number; set: ReturnType<typeof createLocalJWKSet> } | undefined
   const allowPrivate = options?.allowPrivateEndpoints === true
+  const allowedPrivateHosts = options?.allowedPrivateHosts
   const JWKS_CACHE_TTL_MS = 5 * 60_000
   const JWKS_MIN_REFETCH_MS = 30_000
 
   const guardedFetch: typeof fetch = (input, init) => {
     const rawUrl = typeof input === 'string' ? input : (input instanceof URL ? input.href : input.url)
+    let allowHttp = allowPrivate
+    if (!allowHttp && allowedPrivateHosts !== undefined && allowedPrivateHosts.length > 0) {
+      try {
+        allowHttp = isHostInPrivateAllowlist(new URL(rawUrl), allowedPrivateHosts)
+      } catch (_badUrl) {
+        // Defer invalid URL handling to safeOutboundFetch.
+      }
+    }
     return safeOutboundFetch(
       rawUrl,
       { ...init, redirect: 'error' },
       {
-        allowedProtocols: allowPrivate ? ['https:', 'http:'] : ['https:'],
+        allowedProtocols: allowHttp ? ['https:', 'http:'] : ['https:'],
         allowPrivateEndpoints: allowPrivate,
+        ...(allowedPrivateHosts !== undefined ? { allowedPrivateHosts } : {}),
       },
       fetchImpl,
     )
@@ -156,7 +177,7 @@ export function createOidc(
       metadata = (async () => {
         validateEndpointUrl(config.issuer, 'issuer', allowPrivate)
         const found = await callJson<Metadata>(guardedFetch, config.issuer.replace(/\/$/, '') + '/.well-known/openid-configuration', { what: 'OIDC discovery', redirect: 'error' })
-        return validateMetadata(found, config.issuer, allowPrivate)
+        return validateMetadata(found, config.issuer, allowPrivate, allowedPrivateHosts)
       })().catch((error: unknown) => { metadata = undefined; throw error })
     }
     return metadata

@@ -23,7 +23,13 @@ export function createIdentitySources(config: ServerConfig, fetchImpl: typeof fe
     directory = source.directory
   }
   if (config.oidc !== undefined) {
-    signIn.push({ ...createOidc(config.oidc, fetchImpl, { allowPrivateEndpoints: config.allowPrivateEndpoints === true }), configFingerprint: identityConfigFingerprint(config.secret, config.oidc) })
+    signIn.push({
+      ...createOidc(config.oidc, fetchImpl, {
+        allowPrivateEndpoints: config.allowPrivateEndpoints === true,
+        ...(config.allowedPrivateHosts !== undefined ? { allowedPrivateHosts: config.allowedPrivateHosts } : {}),
+      }),
+      configFingerprint: identityConfigFingerprint(config.secret, config.oidc),
+    })
   }
   return { signIn, ...directory !== undefined && { directory } }
 }

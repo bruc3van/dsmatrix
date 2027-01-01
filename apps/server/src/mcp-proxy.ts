@@ -22,7 +22,7 @@ import { renderIdentityHeaderValue } from './attributes.ts'
 import type { Auth } from './auth.ts'
 import type { ServerConfig } from './config.ts'
 import { cancelResponseBody, readText, type Context, type Router } from './http.ts'
-import { isOutboundBlockedError, safeOutboundFetch } from './outbound-guard.ts'
+import { isOutboundBlockedError, outboundGuardOptions, safeOutboundFetch } from './outbound-guard.ts'
 import {
   createResponseDlpObserver,
   extractMcpMessageSlots,
@@ -1397,7 +1397,7 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
       try {
         try {
           idle.arm()
-          upstream = await safeOutboundFetch(item.config.url as string, { method, headers: built.headers, redirect: 'manual', signal: abort.signal }, { allowedProtocols: ['https:', 'http:'], allowPrivateEndpoints: config.allowPrivateEndpoints === true }, fetchImpl)
+          upstream = await safeOutboundFetch(item.config.url as string, { method, headers: built.headers, redirect: 'manual', signal: abort.signal }, outboundGuardOptions(config), fetchImpl)
         } catch (error) {
           if (idle.hasTimedOut()) {
             sendJsonError(ctx.res, 504, 'upstream_timeout', 'The organisation MCP service timed out after ' + String(gateway.streamIdleTimeoutMs) + 'ms')
@@ -1689,7 +1689,7 @@ export function installMcpProxy(router: Router, store: Store, config: ServerConf
           ? JSON.stringify(parsed.isBatch ? parsed.messages : parsed.messages[0])
           : text
         text = undefined
-        upstream = await safeOutboundFetch(item.config.url as string, { method: 'POST', headers: built.headers, body: bodyToSend, redirect: 'manual', signal: abort.signal }, { allowedProtocols: ['https:', 'http:'], allowPrivateEndpoints: config.allowPrivateEndpoints === true }, fetchImpl)
+        upstream = await safeOutboundFetch(item.config.url as string, { method: 'POST', headers: built.headers, body: bodyToSend, redirect: 'manual', signal: abort.signal }, outboundGuardOptions(config), fetchImpl)
       } catch (error) {
         releaseBytes()
         ctx.res.off('close', onClose)

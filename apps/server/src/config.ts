@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { parseAndValidateCaPem } from '@dsmatrix/protocol'
 import { ATTRIBUTE_KEY_RE, CLAIM_PATH_RE, parseClaimMappings } from './attributes.ts'
+import { parseAllowedPrivateHosts } from './outbound-guard.ts'
 import type { DingTalkConfig } from './identity/dingtalk.ts'
 import type { FeishuConfig } from './identity/feishu.ts'
 import type { DirectorySyncConfig } from './identity/sync.ts'
@@ -220,6 +221,7 @@ export interface ServerConfig {
   webTicketTtlSeconds: number
   /** Allow outbound market/OIDC/upstream-probe requests to loopback/private IPs (disabled by default in production). */
   allowPrivateEndpoints?: boolean
+  allowedPrivateHosts?: readonly string[]
 }
 
 function directoryFrom(env: NodeJS.ProcessEnv): DirectoryConfig | undefined {
@@ -594,6 +596,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   }
   if (flag(env['DSMATRIX_ALLOW_PRIVATE_ENDPOINTS'])) {
     config.allowPrivateEndpoints = true
+  }
+  const allowedPrivateHosts = parseAllowedPrivateHosts(env['DSMATRIX_ALLOWED_PRIVATE_HOSTS'])
+  if (allowedPrivateHosts.length > 0) {
+    config.allowedPrivateHosts = allowedPrivateHosts
   }
   return config
 }

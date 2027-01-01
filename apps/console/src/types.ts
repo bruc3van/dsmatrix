@@ -320,9 +320,15 @@ export interface CatalogModelRecord {
   [key: string]: unknown
 }
 
+export interface OutboundPolicySummary {
+  allowPrivateEndpoints: boolean
+  allowedPrivateHosts: string[]
+}
+
 export interface ModelCatalogData {
   upstreams: CatalogUpstreamRecord[]
   models: CatalogModelRecord[]
+  outboundPolicy?: OutboundPolicySummary
 }
 
 export interface AuditEventRecord {

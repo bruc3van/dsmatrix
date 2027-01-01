@@ -24,7 +24,7 @@
    - 若企业使用内部私有 CA 签发证书，应通过只读卷挂载根 CA 证书并设置 `DSMATRIX_TLS_CA_FILE`，供桌面客户端结合带外 `#key=` 指纹完成信任引导。
 2. **禁止在生产环境开启调试开关**
    - 保持 `DSMATRIX_DEV_LOGIN=0`、`DSMATRIX_GATEWAY_DLP_EMERGENCY_BYPASS=0`；
-   - `DSMATRIX_ALLOW_PRIVATE_ENDPOINTS` 默认关闭；仅当企业确需将 LLM 网关或 MCP 代理指向内网自建模型服务（如内网 vLLM / Ollama）时显式开启，并配合企业防火墙限制管理服务端出站访问范围；
+   - 服务端默认启用出站 SSRF 防护，拒绝模型上游、MCP 代理、市场源与 OIDC 访问回环、RFC1918、链路本地、CGNAT 及 `host.docker.internal` 等私网地址。确需访问内网自建模型或 MCP 服务（如内网 vLLM / Ollama）时，**推荐优先配置精确白名单** `DSMATRIX_ALLOWED_PRIVATE_HOSTS=vllm.internal:8000`（逗号分隔 `host` 或 `host:port`，始终保留云元数据地址拦截与 3xx 重定向拒绝）；仅在完全隔离的纯内网受控环境下按需开启全量开关 `DSMATRIX_ALLOW_PRIVATE_ENDPOINTS=1`，并配合企业防火墙限制管理服务端出站访问范围；
    - 完成首位正式管理员初始化后，确认初始引导令牌（`DSMATRIX_BOOTSTRAP_TOKEN`）已自动失效并从部署配置中移除。
 3. **数据库最小权限隔离与限流参数**
    - 启用 LiteLLM 网关（`--profile litellm`）时，应同时配置 `LITELLM_DB_USER` 与 `LITELLM_DB_PASSWORD`（`deploy/init-env.sh` 自动生成），由 `deploy/postgres-init-roles.sh` 创建仅拥有 `litellm` 数据库权限的独立非超级用户角色，禁止与管理服务端复用同一 PostgreSQL 凭据。若从存量已初始化的 `postgres` 数据卷升级启用独立角色，需手工执行以下 SQL 完成建角与赋权后再更新环境变量：

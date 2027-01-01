@@ -29,7 +29,7 @@ import type { Auth } from './auth.ts'
 import type { ServerConfig } from './config.ts'
 import { sha256 } from './crypto.ts'
 import { bearer, cancelResponseBody, readText, type Context, type Router } from './http.ts'
-import { isOutboundBlockedError, safeOutboundFetch } from './outbound-guard.ts'
+import { isOutboundBlockedError, outboundGuardOptions, safeOutboundFetch } from './outbound-guard.ts'
 import { createResponseDlpObserver, extractLlmSlotsWithMeta, inspectGatewaySlots } from './gateway-dlp.ts'
 import { costOf, tokensFrom, type DailyUsageDelta, type Metering, type RequestRecord } from './metering.ts'
 import { evaluateGatewayOutcome, extractSseParsedMeta } from './proxy-sse-status.ts'
@@ -620,7 +620,7 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
           method: 'POST',
           headers: { ...target.key !== undefined && { authorization: 'Bearer ' + target.key }, 'content-type': 'application/json', accept: String(ctx.req.headers.accept ?? '*/*') },
           body: bodyToSend, redirect: 'manual', signal: abort.signal,
-        }, { allowedProtocols: ['https:', 'http:'], allowPrivateEndpoints: config.allowPrivateEndpoints === true }, fetchImpl)
+        }, outboundGuardOptions(config), fetchImpl)
       } catch (error) {
         releaseBytes()
         ctx.res.off('close', onClose)

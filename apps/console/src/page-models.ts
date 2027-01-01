@@ -1,6 +1,7 @@
 // Providers and model catalog: official presets, smart paste import, batch model import and reference pricing.
 import { t, tf } from './i18n.ts'
 import { api, errorMessage } from './api.ts'
+import { formatUpstreamProbeError, renderOutboundPolicyMetric, type UpstreamTestResult } from './models-outbound-policy.ts'
 import { contextTokens, price } from './format.ts'
 import { createProfileResolver } from './page-profiles.ts'
 import { parsePastedConfig, type ParsedPastedConfig } from './paste.ts'
@@ -73,14 +74,6 @@ interface PageCatalogModel extends CatalogModelRecord {
 interface PageCatalogData extends ModelCatalogData {
   upstreams: PageCatalogUpstream[]
   models: PageCatalogModel[]
-}
-
-interface UpstreamTestResult {
-  ok: boolean
-  ms?: number
-  models: string[]
-  error?: string
-  status?: number
 }
 
 interface UpstreamDialogOptions {
@@ -174,7 +167,7 @@ export async function render(ctx: ModelsPageContext): Promise<void> {
     await busy(node, async () => {
       const result = await api<UpstreamTestResult>('POST', '/admin/api/catalog/upstreams/' + encodeURIComponent(upstream.id) + '/test', undefined, { timeoutMs: 120_000 })
       if (result.ok) toast(tf('连接正常，用时 {ms} ms，发现 {n} 个模型', { ms: result.ms, n: result.models.length }))
-      else toast(tf('连接失败：{reason}', { reason: result.error ?? 'HTTP ' + String(result.status ?? '') }), 'bad')
+      else toast(tf('连接失败：{reason}', { reason: formatUpstreamProbeError(result) }), 'bad')
     })
   }
   const removeUpstream = async (upstream: PageCatalogUpstream): Promise<void> => {
@@ -251,7 +244,8 @@ export async function render(ctx: ModelsPageContext): Promise<void> {
         h('div', { class: 'kb-quota-metric' },
           h('span', { class: 'kb-quota-metric-label' }, t('生效额度')),
           h('a', { class: 'kb-quota-metric-value num', href: '#/quotas' }, quotas === null ? '—' : quotas.length === 0 ? t('未设置') : tf('{n} 条', { n: quotas.length })),
-          quotaAlertCount > 0 && badge(tf('{n} 项预警', { n: quotaAlertCount }), 'plain warn'))),
+          quotaAlertCount > 0 && badge(tf('{n} 项预警', { n: quotaAlertCount }), 'plain warn')),
+        renderOutboundPolicyMetric(catalog.outboundPolicy)),
       h('div', { class: 'kb-quota-strip-action' },
         h('a', { class: 'btn small ghost', href: '#/quotas' }, t('额度管控')),
         ctx.me.gatewayUrl && copyButton(ctx.me.gatewayUrl, { iconOnly: true })))
@@ -677,7 +671,11 @@ function upstreamModelPicker(
             status.replaceChildren(callout('bad', tf('API Key 无效或无权限（HTTP {status}），请检查服务商 Key 后重试', { status: result.status })))
             return
           }
-          throw new Error(result.error ?? 'HTTP ' + String(result.status ?? ''))
+          if (result.errorCode === 'upstream_blocked') {
+            status.replaceChildren(callout('bad', formatUpstreamProbeError(result)))
+            return
+          }
+          throw new Error(formatUpstreamProbeError(result))
         }
         for (const id of result.models) if (id.trim()) available.add(id.trim())
         status.replaceChildren(h('p', { class: 'help' }, result.models.length > 0
