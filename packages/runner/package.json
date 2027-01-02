@@ -1,6 +1,6 @@
 {
   "name": "@dsmatrix/runner",
-  "version": "2.3.0",
+  "version": "2.3.1",
   "description": "Isolated headless execution runner daemon and CLI for DSMatrix automated scheduled jobs",
   "private": true,
   "type": "module",
