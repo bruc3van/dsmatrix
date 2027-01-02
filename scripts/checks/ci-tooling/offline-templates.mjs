@@ -9,6 +9,18 @@ export function runOfflineTemplateChecks(rootDir) {
     offlineCompose.includes('DSMATRIX_ORCHESTRATOR_ALLOWED_RUNTIME_CLASSES: ${DSMATRIX_ORCHESTRATOR_ALLOWED_RUNTIME_CLASSES:-}'),
     'deploy/offline/compose.yaml must default DSMATRIX_ORCHESTRATOR_ALLOWED_RUNTIME_CLASSES to empty so runsc works out of the box',
   )
+  for (const requiredComposeLine of [
+    "DSH_TELEMETRY_DISABLED: '1'",
+    'DSMATRIX_ORCHESTRATOR_DRIVER: ${DSMATRIX_ORCHESTRATOR_DRIVER:-docker}',
+    'DSMATRIX_DOCKER_VOLUME_DRIVER: ${DSMATRIX_DOCKER_VOLUME_DRIVER:-}',
+    'DSMATRIX_DOCKER_VOLUME_SIZE_OPT: ${DSMATRIX_DOCKER_VOLUME_SIZE_OPT:-}',
+    'DSMATRIX_DOCKER_STORAGE_OPT_SIZE: ${DSMATRIX_DOCKER_STORAGE_OPT_SIZE:-0}',
+  ]) {
+    assert.ok(
+      offlineCompose.includes(requiredComposeLine),
+      `deploy/offline/compose.yaml must include ${requiredComposeLine}`,
+    )
+  }
   const offlineReadme = readFileSync(join(rootDir, 'deploy', 'offline', 'README.zh.md'), 'utf8')
   assert.ok(offlineReadme.includes('--profile im'), 'deploy/offline/README.zh.md must document --profile im')
   assert.ok(offlineReadme.includes('dsmatrix-im-gateway:__VERSION__'), 'deploy/offline/README.zh.md must document dsmatrix-im-gateway image')
