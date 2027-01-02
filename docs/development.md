@@ -35,7 +35,7 @@ If upstream desktop packages in the submodule need rebuilding after patch change
 ## Repository structure
 
 - `upstream/deepseek-harness`: pinned upstream `deepseek-harness` submodule (`dsh-v0.4.0-rc.2`: `apps/desktop`, `apps/desktop-host`, official runtime packages).
-- `upstream-patches/`: 7 ordered minimal integration patches (`01-desktop-host-pro-hooks.patch` through `07-desktop-welcome-optional-account.patch`) governed by `upstream-patches/patch-manifest.json`, applied by `scripts/upstream-apply.mjs` and verified by `scripts/upstream-check.mjs` (reversibility, IPC contract, allowed targets, per-patch added-line budget, and `<= 190` line diff budget on `apps/desktop/src/main.ts`).
+- `upstream-patches/`: 8 ordered minimal integration patches (`01-desktop-host-pro-hooks.patch` through `08-linux-flock-fast-libc-detect.patch`) governed by `upstream-patches/patch-manifest.json`, applied by `scripts/upstream-apply.mjs` and verified by `scripts/upstream-check.mjs` (reversibility, IPC contract, allowed targets, per-patch added-line budget, and `<= 190` line diff budget on `apps/desktop/src/main.ts`).
 - `src/pro/`: standalone Pro main/preload/enterprise/security/migration extensions compiled with `esbuild` via `scripts/build-pro.mjs` into `.build/`. `src/pro/` never statically imports `upstream/deepseek-harness` or `@deepseek-ai/*` internals.
 - `src/workbench-plugin/`: unified Enterprise Workbench & Desktop Settings UI plugin built via `scripts/build-workbench-plugin.mjs` into `.build/workbench-plugin`.
 - `packages/` (10 workspace packages):

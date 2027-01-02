@@ -4,13 +4,13 @@
 
 ## 概述
 
-`dsmatrix` 基于官方 `upstream/deepseek-harness` 桌面应用（`apps/desktop`）与宿主进程（`apps/desktop-host`）构建，不再自建独立 Electron 外壳或 `dsh web` 反向代理层。企业管控、macOS 钥匙串与文件夹权限加固、独立数据目录、`profiles/web -> profiles/desktop` 迁移、Agent Python 运行时、内置插件市场、应用内更新器、本机执行节点桥接以及托盘/Dock 控制均位于解耦的扩展与共享包层（`src/pro/`、`src/workbench-plugin/`、`packages/runtime-reconciler/`、`packages/security-policy/`、`packages/knowledge-plugin/`、`packages/enterprise-host-plugin/`），并通过七份受审计的最小补丁（`upstream-patches/`）接入官方外壳。
+`dsmatrix` 基于官方 `upstream/deepseek-harness` 桌面应用（`apps/desktop`）与宿主进程（`apps/desktop-host`）构建，不再自建独立 Electron 外壳或 `dsh web` 反向代理层。企业管控、macOS 钥匙串与文件夹权限加固、独立数据目录、`profiles/web -> profiles/desktop` 迁移、Agent Python 运行时、内置插件市场、应用内更新器、本机执行节点桥接以及托盘/Dock 控制均位于解耦的扩展与共享包层（`src/pro/`、`src/workbench-plugin/`、`packages/runtime-reconciler/`、`packages/security-policy/`、`packages/knowledge-plugin/`、`packages/enterprise-host-plugin/`），并通过八份受审计的最小补丁（`upstream-patches/`）接入官方外壳与底层运行时。
 
 客户端与管理服务端、模型网关和 MCP 代理的关系见[内网架构与请求路径](enterprise.zh.md#内网架构与请求路径)。下图展示桌面客户端内部的扩展结构。
 
 ```mermaid
 flowchart LR
-  U["upstream/deepseek-harness (apps/desktop + apps/desktop-host)"] -->|"7 份最小化 upstream-patches/"| H["运行时 Pro 钩子 (.build/pro-extension.mjs)"]
+  U["upstream/deepseek-harness (apps/desktop + apps/desktop-host)"] -->|"8 份最小化 upstream-patches/"| H["运行时 Pro 钩子 (.build/pro-extension.mjs)"]
   H --> P["src/pro/（esbuild 独立编译，零 @deepseek-ai/* 静态导入）"]
   P --> E["@dsmatrix/runtime-reconciler + @dsmatrix/security-policy（状态对账与安全策略）"]
   P --> M["profiles/web -> profiles/desktop 幂等迁移"]
@@ -32,6 +32,7 @@ flowchart LR
    - `05-windows-installer-polish.patch`：优化 Windows NSIS 安装向导编码、布局与重启提示条样式。
    - `06-subprocess-runner-electron-node-mode.patch`：在打包态 Electron Node 模式子进程与 `ptc-runtime-node` worker 中规范化启动逻辑。
    - `07-desktop-welcome-optional-account.patch`：允许未登录 DeepSeek 平台账号的用户跳过引导直接进入本地或企业工作台。
+   - `08-linux-flock-fast-libc-detect.patch`：优化 Linux 下原生文件锁扩展加载时的 C 库识别路径，优先读取 `/proc/self/maps` 可执行段并在异常时回退诊断报告。
 
 3. **独立编译的 Pro 扩展包（`src/pro/`）与端侧共享包**
    - `src/pro/` 通过 `esbuild` 编译为 `.build/pro-extension.mjs`、`.build/pro-preload.cjs`、`.build/pro-shell-preload.cjs` 与 `.build/pro-plugin-manager-guard.cjs`。

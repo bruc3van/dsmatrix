@@ -1,0 +1,51 @@
+diff --git a/native/system/packages/entry/src/flock.ts b/native/system/packages/entry/src/flock.ts
+index fcbf8a9e3c..1e1273e12b 100644
+--- a/native/system/packages/entry/src/flock.ts
++++ b/native/system/packages/entry/src/flock.ts
+@@ -1,4 +1,5 @@
+ /** Lazy POSIX flock entry; importing it does not load a native addon. */
++import { readFileSync } from 'node:fs'
+ import { createRequire } from 'node:module'
+ import { dirname, join } from 'node:path'
+ import { getSystemErrorName } from 'node:util'
+@@ -7,8 +8,29 @@ interface FlockBinding {
+   tryLock(fd: number, callback: (errno: number) => void): void
+ }
+ 
++const MUSL_MAP_RE = /^[0-9a-f]+-[0-9a-f]+\s+[-r][-w]x[ps]\s+.*\/(?:ld-musl|libc\.musl)-[^/\s]+\.so(?:\.\d+)?(?: \(deleted\))?$/mu
++const GLIBC_MAP_RE = /^[0-9a-f]+-[0-9a-f]+\s+[-r][-w]x[ps]\s+.*\/(?:libc\.so\.6|libc-\d+(?:\.\d+)+\.so|ld-linux(?:-[^/\s]+)?\.so\.\d+)(?: \(deleted\))?$/mu
++
+ let binding: FlockBinding | undefined
+ 
++function detectLinuxLibc(): 'glibc' | 'musl' {
++  // Read /proc/self/maps first so first-use locking does not block the event loop
++  // on a synchronous full Node diagnostic report.
++  let maps: string | undefined
++  try {
++    maps = readFileSync('/proc/self/maps', 'utf8')
++  } catch (_procMapsError) {
++    // Fall back to process.report.getReport() when /proc is unavailable or restricted.
++  }
++  if (maps !== undefined) {
++    if (MUSL_MAP_RE.test(maps)) return 'musl'
++    if (GLIBC_MAP_RE.test(maps)) return 'glibc'
++  }
++  // Node's report types omit the libc field supplied by Linux reports.
++  const report = process.report.getReport() as { header: { glibcVersionRuntime?: string } }
++  return report.header.glibcVersionRuntime ? 'glibc' : 'musl'
++}
++
+ function loadBinding(): FlockBinding {
+   if (binding) return binding
+   const { platform, arch } = process
+@@ -21,9 +43,7 @@ function loadBinding(): FlockBinding {
+ 
+   let filename = 'system.node'
+   if (platform === 'linux') {
+-    // Node's report types omit the libc field supplied by Linux reports.
+-    const report = process.report.getReport() as { header: { glibcVersionRuntime?: string } }
+-    filename = join(report.header.glibcVersionRuntime ? 'glibc' : 'musl', filename)
++    filename = join(detectLinuxLibc(), filename)
+   }
+   const require = createRequire(import.meta.url)
+   const manifest = require.resolve(`@deepseek-ai/node-addon-system-${platform}-${arch}/package.json`)

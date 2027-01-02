@@ -4,13 +4,13 @@
 
 ## Overview
 
-`dsmatrix` builds its desktop client on top of the official `upstream/deepseek-harness` Electron shell (`apps/desktop`) and headless daemon host (`apps/desktop-host`), rather than maintaining an independent Electron shell or `dsh web` reverse-proxy wrapper. Enterprise governance, macOS privacy/keychain hardening, custom data paths, profile migration, Agent Python runtime wiring, built-in marketplace, in-app updater, dedicated local node bridging, and tray/dock controls live in a decoupled extension and package layer (`src/pro/`, `src/workbench-plugin/`, `packages/runtime-reconciler/`, `packages/security-policy/`, `packages/knowledge-plugin/`, `packages/enterprise-host-plugin/`) connected through seven minimal, audited upstream patches (`upstream-patches/`).
+`dsmatrix` builds its desktop client on top of the official `upstream/deepseek-harness` Electron shell (`apps/desktop`) and headless daemon host (`apps/desktop-host`), rather than maintaining an independent Electron shell or `dsh web` reverse-proxy wrapper. Enterprise governance, macOS privacy/keychain hardening, custom data paths, profile migration, Agent Python runtime wiring, built-in marketplace, in-app updater, dedicated local node bridging, and tray/dock controls live in a decoupled extension and package layer (`src/pro/`, `src/workbench-plugin/`, `packages/runtime-reconciler/`, `packages/security-policy/`, `packages/knowledge-plugin/`, `packages/enterprise-host-plugin/`) connected through eight minimal, audited upstream patches (`upstream-patches/`).
 
 See [Intranet architecture](enterprise.md#intranet-architecture) for how the client connects to the management server, model gateway and MCP proxy. The diagram below shows the desktop client's internal extension layers.
 
 ```mermaid
 flowchart LR
-  U["upstream/deepseek-harness (apps/desktop + apps/desktop-host)"] -->|"7 minimal upstream-patches/"| H["Runtime Pro Hooks (.build/pro-extension.mjs)"]
+  U["upstream/deepseek-harness (apps/desktop + apps/desktop-host)"] -->|"8 minimal upstream-patches/"| H["Runtime Pro Hooks (.build/pro-extension.mjs)"]
   H --> P["src/pro/ (compiled with esbuild, zero @deepseek-ai/* imports)"]
   P --> E["@dsmatrix/runtime-reconciler + @dsmatrix/security-policy"]
   P --> M["profiles/web -> profiles/desktop Idempotent Migration"]
@@ -32,6 +32,7 @@ flowchart LR
    - `05-windows-installer-polish.patch`: polishes Windows NSIS installer encoding, sizing, and restart banner alignment.
    - `06-subprocess-runner-electron-node-mode.patch`: supports packaged Electron Node mode in `subprocess-local` and `ptc-runtime-node` workers.
    - `07-desktop-welcome-optional-account.patch`: lets users bypass optional DeepSeek platform account sign-in during onboarding to enter local or enterprise workspaces directly.
+   - `08-linux-flock-fast-libc-detect.patch`: detects Linux libc from executable `/proc/self/maps` mappings before falling back to a diagnostic report when lazily loading the POSIX flock native addon.
 
 3. **Compiled Pro Extensions (`src/pro/`) & Client Packages**
    - `src/pro/` is bundled separately with `esbuild` into `.build/pro-extension.mjs`, `.build/pro-preload.cjs`, `.build/pro-shell-preload.cjs`, and `.build/pro-plugin-manager-guard.cjs`.

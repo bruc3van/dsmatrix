@@ -39,10 +39,11 @@ COPY upstream-patches/desktop-ipc-contract.json \
      upstream-patches/01-desktop-host-pro-hooks.patch \
      upstream-patches/02-plugin-manager-and-recovery-enterprise-guard.patch \
      upstream-patches/06-subprocess-runner-electron-node-mode.patch \
+     upstream-patches/08-linux-flock-fast-libc-detect.patch \
      upstream-patches/
 COPY scripts/upstream-apply.mjs scripts/
 RUN --mount=type=cache,id=dsmatrix-pnpm-store,target=/pnpm/store \
-    node scripts/upstream-apply.mjs --no-git --only=01,02,06 \
+    node scripts/upstream-apply.mjs --no-git --only=01,02,06,08 \
     && (cd upstream/deepseek-harness && corepack pnpm install --frozen-lockfile --store-dir=/pnpm/store \
         && corepack pnpm exec tsx scripts/compile-referenced-projects.ts host-libraries \
         && corepack pnpm --filter @deepseek-ai/dsh-typert-registry run bundle \

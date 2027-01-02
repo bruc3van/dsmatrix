@@ -35,7 +35,7 @@ pnpm run build:console
 ## 目录与职责边界
 
 - `upstream/deepseek-harness`：固定 commit 的上游 `deepseek-harness` 子模块（当前 `dsh-v0.4.0-rc.2`，包含 `apps/desktop`、`apps/desktop-host` 及官方运行时包）。
-- `upstream-patches/`：按序号维护的 7 份最小化补丁层（`01-desktop-host-pro-hooks.patch` 至 `07-desktop-welcome-optional-account.patch`），受 `upstream-patches/patch-manifest.json` 管控，由 `scripts/upstream-apply.mjs` 幂等应用，并由 `scripts/upstream-check.mjs` 校验补丁可逆性、IPC 契约、目标文件白名单、单补丁新增行数预算及 `apps/desktop/src/main.ts` 改动上限（`<= 190` 行）。
+- `upstream-patches/`：按序号维护的 8 份最小化补丁层（`01-desktop-host-pro-hooks.patch` 至 `08-linux-flock-fast-libc-detect.patch`），受 `upstream-patches/patch-manifest.json` 管控，由 `scripts/upstream-apply.mjs` 幂等应用，并由 `scripts/upstream-check.mjs` 校验补丁可逆性、IPC 契约、目标文件白名单、单补丁新增行数预算及 `apps/desktop/src/main.ts` 改动上限（`<= 190` 行）。
 - `src/pro/`：独立的 Pro 主进程、Preload、企业模式、安全校验与数据迁移扩展，由 `scripts/build-pro.mjs` 使用 `esbuild` 编译至 `.build/`。`src/pro/` 禁止静态导入 `upstream/deepseek-harness` 或 `@deepseek-ai/*` 模块。
 - `src/workbench-plugin/`：统一的企业工作台与桌面设置插件，由 `scripts/build-workbench-plugin.mjs` 构建至 `.build/workbench-plugin`。
 - `packages/`（10 个 workspace 包）：

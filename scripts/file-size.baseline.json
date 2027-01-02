@@ -41,7 +41,7 @@
   "scripts/check-legacy-import.mjs": 1557,
   "scripts/check-phase3-autonomous.mjs": 1876,
   "scripts/check-security-controls.mjs": 1279,
-  "scripts/check-upstream-cordis-seams.mjs": 1405,
+  "scripts/check-upstream-cordis-seams.mjs": 1362,
   "scripts/run-ci-checks.mjs": 1535,
   "src/pro/ipc-handlers.ts": 1128,
   "src/pro/migration/legacy-import.ts": 1098,

@@ -90,6 +90,15 @@
         "apps/desktop/tests/welcome-host.spec.ts"
       ],
       "maxAddedLines": 79
+    },
+    {
+      "file": "08-linux-flock-fast-libc-detect.patch",
+      "purpose": "Detect Linux libc via /proc/self/maps before falling back to process.report.getReport() when lazily loading the POSIX flock native addon.",
+      "cannotMoveToPluginReason": "@deepseek-ai/node-addon-system/flock is statically imported by upstream session lease modules below the Cordis plugin layer and cannot be intercepted by a plugin.",
+      "allowedTargets": [
+        "native/system/packages/entry/src/flock.ts"
+      ],
+      "maxAddedLines": 24
     }
   ]
 }
