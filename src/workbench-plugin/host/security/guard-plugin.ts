@@ -574,14 +574,14 @@ export function applySecurityGuard(
           })
           if (ctrlMapped !== undefined) return ctrlMapped
         }
-        const persistDecision = (mapped: ReturnType<typeof resolveEffect>, nextState: TerminalSessionState): ReturnType<typeof resolveEffect> => {
-          if (mapped !== undefined && mapped.kind !== 'block') trackTerminalSession(termId, nextState)
+        const persistDecision = (mapped: ReturnType<typeof resolveEffect>, nextState: Parameters<typeof trackTerminalSession>[1]): ReturnType<typeof resolveEffect> => {
+          if (mapped !== undefined && mapped.kind !== 'deny') trackTerminalSession(termId, nextState)
           return mapped
         }
         if (!submit && !inputText.includes('\n') && !inputText.includes('\r')) {
           // Buffer partial unsubmitted fragments so split dangerous commands or credential paths are evaluated before submit.
           const nextPending = combinedText.length > 8192 ? combinedText.slice(-8192) : combinedText
-          const nextFragmentState: TerminalSessionState = { ...state, pendingLine: nextPending }
+          const nextFragmentState = { ...state, pendingLine: nextPending }
           if (nextPending.trim() !== '') {
             const partialRes = evaluateCommand(nextPending, policy.commands, activeFileRules, {
               workspaceDir,
@@ -629,7 +629,7 @@ export function applySecurityGuard(
               tokenizeShellSegments(sub).some((inner) => checkCmd(extractLeadingCommand(inner.tokens).cmd)),
             )
           })
-          const nextSubmitState: TerminalSessionState = { cwd: state.cwd, pendingLine: '', dirUnknown: state.dirUnknown || hasDirChange }
+          const nextSubmitState = { cwd: state.cwd, pendingLine: '', dirUnknown: state.dirUnknown || hasDirChange }
           if (state.dirUnknown && policy.commands?.enabled !== false && (policy.files?.boundary !== undefined || activeFileRules.length > 0)) {
             const driftMapped = persistDecision(resolveEffect({
               effect: 'prompt',

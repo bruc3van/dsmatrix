@@ -436,6 +436,37 @@ export async function runSecurityPolicyRegressions(mountToolsContext) {
     assert.equal(withQueueFileLock(lockTarget, () => 'recovered-remote-expired'), 'recovered-remote-expired')
     assert.equal(existsSync(lockFile), false)
 
+    // Denied unsubmitted terminal_send fragment must NOT persist pendingLine into the next benign command.
+    const termCtx = await mountToolsContext()
+    termCtx.provide('workingDirectory', { get: () => workspaceDir })
+    termCtx.tools.register({
+      name: 'terminal_send',
+      description: 'terminal_send',
+      parameters: { type: 'object', properties: { sessionId: { type: 'string' }, text: { type: 'string' }, submit: { type: 'boolean' } }, required: ['sessionId', 'text'] },
+      output: simpleOutput,
+      execute: async () => ({ ok: true }),
+    })
+    const termDisposer = applySecurityGuard(termCtx, {
+      enterprise: true,
+      clientHome: tamperHome,
+      security: { locked: true, commands: { enabled: true, profile: 'strict' } },
+    }, { homeDir, pollIntervalMs: 50 })
+    const termAgent = { session: { id: 'term-deny-test' }, workingDirectory: workspaceDir, cwd: workspaceDir, ctx: termCtx }
+    const deniedFrag = await termCtx.tools.execute({
+      calls: [{ callId: 'ts_deny_1', name: 'terminal_send', arguments: { sessionId: 's1', text: 'rm -rf /', submit: false } }],
+      agent: termAgent,
+      signal,
+    })
+    assert.equal(deniedFrag.results[0].result.isError, true, 'dangerous unsubmitted terminal_send fragment must be denied')
+    const benignAfter = await termCtx.tools.execute({
+      calls: [{ callId: 'ts_ok_2', name: 'terminal_send', arguments: { sessionId: 's1', text: 'echo safe', submit: true } }],
+      agent: termAgent,
+      signal,
+    })
+    assert.equal(benignAfter.results[0].result.isError, false, 'denied fragment must not pollute pendingLine of next benign terminal_send')
+    termDisposer?.dispose()
+    await termCtx.fiber.dispose()
+
     console.log('✓ enterprise single-source isolation, .env decoupling, persistent trusted allowances, shared PTC lock, and stale lock recovery verified')
   } finally {
     rmSync(tempRoot, { recursive: true, force: true })

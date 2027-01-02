@@ -994,7 +994,7 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
       const feishuPlain = JSON.stringify({
         schema: '2.0',
         header: { token: feishuVerifyToken, event_type: 'im.message.receive_v1' },
-        event: { message: { chat_id: 'oc_feishu_chat_1', content: JSON.stringify({ text: 'Generate Q4 summary' }) } },
+        event: { message: { chat_id: 'oc_feishu_chat_1', chat_type: 'p2p', content: JSON.stringify({ text: 'Generate Q4 summary' }) } },
       })
       const feishuBody = JSON.stringify({ encrypt: encryptFeishu(feishuEncryptKey, feishuPlain) })
       const feishuTs = String(Math.floor(Date.now() / 1000))
@@ -1049,14 +1049,14 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
       }, { timestamp: staleTs, sign: staleSig })
       assert.equal(dingStale.status, 401, 'expired DingTalk timestamp (>300s) must be rejected')
       const dingOk = await reqJson(base, 'POST', `${API.imWebhookBase}/dingtalk/webhook`, {
-        conversationId: 'cid_ding_chat_1',
+        conversationId: 'cid_ding_chat_1', conversationType: '1',
         msgId: 'ding-msg-uniq-1',
         text: { content: 'Check DingTalk task' },
       }, { timestamp: dingTs, sign: dingSig })
       assert.equal(dingOk.status, 200)
       assert.equal(dingOk.json.dispatched, true)
       const dingReplay = await reqJson(base, 'POST', `${API.imWebhookBase}/dingtalk/webhook`, {
-        conversationId: 'cid_ding_chat_1',
+        conversationId: 'cid_ding_chat_1', conversationType: '1',
         msgId: 'ding-msg-uniq-1',
         text: { content: 'Check DingTalk task' },
       }, { timestamp: dingTs, sign: dingSig })
@@ -1314,7 +1314,7 @@ describe('Phase 3 autonomous nodes, approvals, timed noVNC, and IM webhooks', ()
       }, { cookie: adminCookie })
       assert.equal(bindWebWs.status, 201)
       const dingWsOk = await reqJson(base, 'POST', `${API.imWebhookBase}/dingtalk/webhook`, {
-        conversationId: 'cid_ding_web_ws',
+        conversationId: 'cid_ding_web_ws', conversationType: '1',
         msgId: 'ding-msg-ws-first',
         text: { content: 'First-time web_workspace dispatch' },
       }, makeDingHeaders())
