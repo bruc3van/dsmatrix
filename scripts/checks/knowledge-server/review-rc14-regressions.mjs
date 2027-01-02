@@ -274,10 +274,17 @@ export async function runReviewRc14KnowledgeRegressions() {
       totalBytes: 64,
     })
     assert.equal(orphanRaceInit.instant, false)
-    const slowPartStream = new Readable({ read() {} })
+    let signalPartReading
+    const partReadingReady = new Promise(resolveReady => { signalPartReading = resolveReady })
+    const slowPartStream = new Readable({
+      read() {
+        signalPartReading?.()
+        signalPartReading = undefined
+      },
+    })
     Object.assign(slowPartStream, { headers: { 'content-length': '64' } })
     const partPromise = kb.uploadChunkedPart(orphanRaceInit.uploadId, actor, 0, slowPartStream)
-    await new Promise(r => setTimeout(r, 20))
+    await partReadingReady
     await kb.abortChunkedUpload(orphanRaceInit.uploadId, actor)
     slowPartStream.push(Buffer.alloc(64, 0x55))
     slowPartStream.push(null)
