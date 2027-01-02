@@ -423,12 +423,13 @@ export function createImSessionsOps(db: Db, tenantId: string) {
       device_id: string | null
       final_reason: string | null
       error_summary: string | null
+      im_session_id: string | null
       im_session_version: number | null
     }>(
-      'SELECT status, dsh_session_id, device_id, final_reason, error_summary, im_session_version FROM task_runs WHERE tenant_id = $1 AND id = $2',
+      'SELECT status, dsh_session_id, device_id, final_reason, error_summary, im_session_id, im_session_version FROM task_runs WHERE tenant_id = $1 AND id = $2',
       [tenantId, staleRunId],
     )
-    if (runRow === undefined || runRow.status === 'handed_off') return {}
+    if (runRow === undefined || runRow.status === 'handed_off' || (runRow.im_session_id !== null && runRow.im_session_id !== session.id)) return {}
     const currentVersion = Number(session.session_version ?? 0)
     if (runRow.im_session_version !== null && Number(runRow.im_session_version) !== currentVersion) {
       return {}

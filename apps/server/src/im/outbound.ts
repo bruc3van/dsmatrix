@@ -16,6 +16,8 @@ import {
 } from '@dsmatrix/protocol'
 import {
   assertNever,
+  sanitizeImReplyText,
+  stripRichMarkdown,
   type ApprovalActionName,
   type DeliveryOutcome,
   type ReplyHandle,
@@ -373,9 +375,17 @@ export function createImOutbound(deps: ImOutboundDeps) {
 
   async function redactMessageText(text: string): Promise<string> {
     if (text === '') return ''
-    const scan = await redactTextUnlimited(text)
-    if (scan.ok) return scan.text
-    return '（内容触发安全扫描上限，已隐藏，请在网页工作台查看）'
+    const normalized = sanitizeImReplyText(text)
+    if (normalized === '') return ''
+    const scan = await redactTextUnlimited(normalized)
+    if (!scan.ok) return '（内容触发安全扫描上限，已隐藏，请在网页工作台查看）'
+    const plain = stripRichMarkdown(scan.text)
+    if (plain !== '' && plain !== scan.text) {
+      const plainScan = await redactTextUnlimited(plain)
+      if (!plainScan.ok) return '（内容触发安全扫描上限，已隐藏，请在网页工作台查看）'
+      if (plainScan.text !== plain) return plainScan.text
+    }
+    return scan.text
   }
 
   async function resolveRunReplyHandle(run: TaskRunRow): Promise<ReplyHandle | undefined> {
@@ -945,13 +955,18 @@ export function createImOutbound(deps: ImOutboundDeps) {
           : '')
     const streamKey = `run:${run.parent_run_id ?? run.id}`
     const runReplyHandle = await resolveRunReplyHandle(run)
+    // Redact final reply text before truncation so secrets straddling MAX_REPLY_SUMMARY_CHARS never leak prefixes.
+    const redactedFinalReply = typeof run.final_reply_text === 'string' && run.final_reply_text !== ''
+      ? await redactMessageText(run.final_reply_text)
+      : run.final_reply_text
+    const safeRun = redactedFinalReply === run.final_reply_text ? run : { ...run, final_reply_text: redactedFinalReply }
 
     for (const [targetKey, target] of targets.entries()) {
       const recipient = await store.user(target.targetUserId)
       const isAdminTarget = recipient !== undefined && isAdminRole(recipient.role)
       const imPolicy = recipient !== undefined ? await resolveImPolicy(recipient) : { personalDmEnabled: false, personalWeixinEnabled: false, replyBodyMode: 'status_only' as const }
       const envelope = buildRunTerminalEnvelope({
-        run,
+        run: safeRun,
         title,
         statusLabel,
         durationSec,
@@ -1128,6 +1143,8 @@ export function createImOutbound(deps: ImOutboundDeps) {
       }
     }
 
+    const redactedReason = created.reason !== '' ? await redactMessageText(created.reason) : ''
+    const safeCreated = redactedReason === created.reason ? created : { ...created, reason: redactedReason }
     const runReplyHandle = linkedRun !== undefined ? await resolveRunReplyHandle(linkedRun) : undefined
     for (const [targetKey, target] of targets.entries()) {
       const isPinnedTarget = linkedRun !== undefined
@@ -1136,7 +1153,7 @@ export function createImOutbound(deps: ImOutboundDeps) {
         && (linkedRun.im_account_id ?? '') === target.accountId
       const targetChatType: 'p2p' | 'group' = target.sessionId !== null ? 'p2p' : 'group'
       const envelope = buildApprovalOutboundEnvelope({
-        created,
+        created: safeCreated,
         kind,
         shortCode,
         defaultTitle: title,

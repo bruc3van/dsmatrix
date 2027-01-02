@@ -225,6 +225,11 @@ export const dingtalkStreamDriver: ImChannelDriver = {
     let ws: AdapterWebSocket | undefined
     let activeAbort = new AbortController()
     let establishTask: Promise<void> | undefined
+    const inFlightTasks = new Set<Promise<void>>()
+    const trackTask = (task: Promise<void>): void => {
+      inFlightTasks.add(task)
+      void task.finally(() => { inFlightTasks.delete(task) })
+    }
     let idleTimer: ReturnType<typeof setTimeout> | undefined
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined
     let backoffMs = 2_000
@@ -542,17 +547,23 @@ export const dingtalkStreamDriver: ImChannelDriver = {
         const wsBase = assertSafeImEndpointUrl(endpointRaw, { allowedProtocols: ['wss:'] })
         wsBase.searchParams.set('ticket', ticket)
 
+        let sockClosed = false
+        let earlyCloseDetail = ''
         nextWs = await connectAdapterWebSocket(
           wsBase.href,
           {
             onText: (text) => {
               if (nextWs === undefined) return
-              void handleStreamMessage(nextWs, text).catch((err: unknown) => {
+              trackTask(handleStreamMessage(nextWs, text).catch((err: unknown) => {
                 if (!stopped) handlers.onStatus('error', err instanceof Error ? err.message : String(err))
-              })
+              }))
             },
             onClose: (code, reason) => {
-              if (ws !== nextWs) return
+              if (nextWs === undefined || ws !== nextWs) {
+                sockClosed = true
+                earlyCloseDetail = `ws_closed:${String(code)}:${reason}`
+                return
+              }
               ws = undefined
               clearTimeout(idleTimer)
               idleTimer = undefined
@@ -568,8 +579,13 @@ export const dingtalkStreamDriver: ImChannelDriver = {
           },
           { timeoutMs: 12_000, signal: connAbort.signal },
         )
-        if (stopped) {
+        if (stopped || connAbort.signal.aborted) {
           nextWs.close(1000, 'stopped')
+          return
+        }
+        if (sockClosed) {
+          connAbort.abort()
+          scheduleReconnect(earlyCloseDetail || 'ws_closed_early')
           return
         }
         ws = nextWs
@@ -881,6 +897,9 @@ export const dingtalkStreamDriver: ImChannelDriver = {
         ws = undefined
         if (establishTask !== undefined) {
           await establishTask.catch(() => undefined)
+        }
+        if (inFlightTasks.size > 0) {
+          await Promise.allSettled([...inFlightTasks])
         }
         handlers.onStatus('disconnected')
       },

@@ -119,6 +119,10 @@ export async function ingestInboundAttachments(
       failed.push({ ref: att.ref, error: isFile ? 'missing_file_data' : 'missing_image_data' })
       continue
     }
+    if (att.dataBase64.length > MAX_WIRE_BASE64_CHARS) {
+      failed.push({ ref: att.ref, error: isFile ? 'file_too_large' : 'image_too_large' })
+      continue
+    }
     const buf = Buffer.from(att.dataBase64, 'base64')
     if (buf.byteLength === 0) {
       failed.push({ ref: att.ref, error: isFile ? 'file_empty' : 'image_empty' })
@@ -247,6 +251,14 @@ export async function copyRunInputAttachments(
     'SELECT * FROM run_input_attachments WHERE tenant_id = $1 AND run_id = $2 ORDER BY sort_order ASC, created_at ASC, id ASC',
     [tenantId, fromRunId],
   )
+  if (rows.length === 0) return 0
+  const existingMax = await db.get<{ max_order: number | null }>(
+    'SELECT MAX(sort_order) AS max_order FROM run_input_attachments WHERE tenant_id = $1 AND run_id = $2',
+    [tenantId, toRunId],
+  )
+  const baseOrder = existingMax?.max_order !== null && existingMax?.max_order !== undefined
+    ? Number(existingMax.max_order) + 1
+    : 0
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i]
     if (row === undefined) continue
@@ -254,7 +266,7 @@ export async function copyRunInputAttachments(
       `INSERT INTO run_input_attachments (
          id, tenant_id, run_id, queue_item_id, file_name, mime_type, sha256, size_bytes, sort_order, created_at
        ) VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8, $9)`,
-      [newId('ria'), tenantId, toRunId, row.file_name, row.mime_type, row.sha256, Number(row.size_bytes), i, now],
+      [newId('ria'), tenantId, toRunId, row.file_name, row.mime_type, row.sha256, Number(row.size_bytes), baseOrder + i, now],
     )
   }
   return rows.length

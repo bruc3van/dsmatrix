@@ -690,6 +690,10 @@ function balanceCodeFencesAcrossChunks(chunks: string[], maxBytes: number): stri
 
   while (pending.length > 0) {
     const rawChunk = pending.shift() ?? ''
+    if (activeFenceOpen !== undefined && !rawChunk.includes('\n') && isFenceClose(rawChunk, activeFenceOpen)) {
+      activeFenceOpen = undefined
+      continue
+    }
     let prefix = activeFenceOpen !== undefined ? `${activeFenceOpen.reopenMarker}\n` : ''
     let candidate = `${prefix}${rawChunk}`
     let { openFence, maxCloseBytes } = scanChunkFenceState(candidate)

@@ -146,7 +146,7 @@ export function extractFilenameFromContentDisposition(rawHeader: string | string
 
 function declaredExtOf(declaredName?: string): string {
   if (typeof declaredName !== 'string') return ''
-  const leaf = (declaredName.split(/[\\/]/u).at(-1) ?? '').trim()
+  const leaf = (declaredName.split(/[\\/]/u).at(-1) ?? '').trim().replace(/[. ]+$/u, '')
   const dot = leaf.lastIndexOf('.')
   if (dot <= 0 || dot === leaf.length - 1) return ''
   return leaf.slice(dot + 1).toLowerCase()

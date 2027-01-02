@@ -12,23 +12,44 @@ function normalizeHostname(rawHostname: string): string {
   return rawHostname.trim().toLowerCase().replace(/^\[|\]$/gu, '').replace(/\.+$/u, '')
 }
 
+function normalizeAllowlistEntry(raw: string): string[] {
+  const trimmed = raw.trim().toLowerCase()
+  if (trimmed === '') return []
+  const bracketed = /^\[([^\]]+)\](?::(\d+))?$/u.exec(trimmed)
+  if (bracketed?.[1] !== undefined) {
+    const host = bracketed[1].replace(/\.+$/u, '')
+    if (host === '') return []
+    const port = bracketed[2]
+    return port !== undefined ? [`${host}:${port}`, `[${host}]:${port}`] : [host]
+  }
+  const stripped = trimmed.replace(/\.+$/u, '')
+  return stripped !== '' && stripped !== trimmed ? [trimmed, stripped] : [trimmed]
+}
+
 function parseAllowedHosts(envValue: string | undefined): Set<string> {
   const out = new Set<string>()
   if (typeof envValue !== 'string' || envValue.trim() === '') return out
   for (const part of envValue.split(',')) {
-    const trimmed = part.trim().toLowerCase()
-    if (trimmed === '') continue
-    out.add(trimmed)
-    const stripped = trimmed.replace(/\.+$/u, '')
-    if (stripped !== '') out.add(stripped)
+    for (const entry of normalizeAllowlistEntry(part)) {
+      out.add(entry)
+    }
   }
   return out
 }
 
+function defaultPortForProtocol(protocol: string): string {
+  const p = protocol.toLowerCase()
+  if (p === 'https:' || p === 'wss:') return '443'
+  if (p === 'http:' || p === 'ws:') return '80'
+  return ''
+}
+
 function isHostAllowlisted(parsed: URL, allowlist: Set<string>): boolean {
   const host = normalizeHostname(parsed.hostname)
-  const hostPort = parsed.port !== '' ? `${host}:${parsed.port}` : host
-  return allowlist.has(host) || allowlist.has(hostPort)
+  if (allowlist.has(host)) return true
+  const effPort = parsed.port !== '' ? parsed.port : defaultPortForProtocol(parsed.protocol)
+  if (effPort === '') return false
+  return allowlist.has(`${host}:${effPort}`) || (host.includes(':') && allowlist.has(`[${host}]:${effPort}`))
 }
 
 function isBlockedIpv4(ip: string): boolean {
@@ -36,10 +57,13 @@ function isBlockedIpv4(ip: string): boolean {
   if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true
   const a = parts[0] as number
   const b = parts[1] as number
+  const c = parts[2] as number
   if (a === 0 || a === 10 || a === 127) return true
   if (a === 169 && b === 254) return true
   if (a === 172 && b >= 16 && b <= 31) return true
   if (a === 192 && b === 168) return true
+  if (a === 192 && b === 0 && c === 0) return true
+  if (a === 198 && (b === 18 || b === 19)) return true
   if (a === 100 && b >= 64 && b <= 127) return true
   if (a >= 224) return true
   return false
@@ -154,13 +178,15 @@ export function createSafeDnsLookup(allowlistOrUrl?: URL | string): net.LookupFu
   const explicitAllowEnv = typeof allowlistOrUrl === 'string' && parsedArg === undefined
     ? allowlistOrUrl
     : undefined
-  const targetPort = parsedArg?.port ?? ''
+  const targetPort = parsedArg !== undefined
+    ? (parsedArg.port !== '' ? parsedArg.port : defaultPortForProtocol(parsedArg.protocol))
+    : ''
 
   return (hostname, options, callback) => {
     const cleanHost = normalizeHostname(hostname)
     const allowlist = parseAllowedHosts(explicitAllowEnv ?? process.env['DSMATRIX_IM_ALLOWED_ENDPOINT_HOSTS'])
-    const hostPort = targetPort !== '' ? `${cleanHost}:${targetPort}` : cleanHost
-    const allowlisted = allowlist.has(cleanHost) || allowlist.has(hostPort)
+    const allowlisted = allowlist.has(cleanHost)
+      || (targetPort !== '' && (allowlist.has(`${cleanHost}:${targetPort}`) || (cleanHost.includes(':') && allowlist.has(`[${cleanHost}]:${targetPort}`))))
     const wantAll = options.all === true
     const lookupOpts: dns.LookupAllOptions = {
       all: true,

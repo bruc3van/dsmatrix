@@ -275,13 +275,16 @@ async function adapterHttpRequestRaw(
       reqHeaders['content-length'] = String(bodyBuf.byteLength)
     }
     const useHttpProxy = proxyUrl !== undefined && !isHttps
+    const pinnedHttpProxyPath = useHttpProxy && resolvedProxyIp !== undefined
+      ? `http://${net.isIPv6(resolvedProxyIp) ? `[${resolvedProxyIp}]` : resolvedProxyIp}${target.port !== '' ? `:${target.port}` : ''}${target.pathname}${target.search}`
+      : target.href
     const requester = isHttps ? https.request : http.request
     const reqOpts: http.RequestOptions & https.RequestOptions = useHttpProxy
       ? {
           hostname: stripIpv6Brackets(proxyUrl.hostname),
           port: Number(proxyUrl.port) || 80,
           method: options.method ?? 'GET',
-          path: target.href,
+          path: pinnedHttpProxyPath,
           headers: {
             ...reqHeaders,
             host: target.host,
@@ -711,6 +714,10 @@ export async function connectAdapterWebSocket(
         socket.destroy(new Error('ws_frame_too_large'))
         return
       }
+      if ((opcode & 0x08) !== 0 && (!fin || payloadLen > 125)) {
+        socket.destroy(new Error('ws_invalid_control_frame'))
+        return
+      }
       const maskLen = masked ? 4 : 0
       if (buffer.byteLength < offset + maskLen + payloadLen) return
       const maskBytes = masked ? buffer.subarray(offset, offset + 4) : undefined
@@ -788,6 +795,7 @@ export async function connectAdapterWebSocket(
         socket.destroy()
         rejectHandshake(new Error('ws_handshake_timeout'))
       }, timeoutMs)
+      timer.unref?.()
       options.signal?.addEventListener('abort', onAbortHandshake, { once: true })
 
       const onData = (chunk: Buffer): void => {

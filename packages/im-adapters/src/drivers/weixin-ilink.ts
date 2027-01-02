@@ -904,15 +904,20 @@ export function createWeixinIlinkDriver(): ImChannelDriver {
           typingTicketCache.clear()
           typingGeneration.clear()
           abortController.abort()
-          handlers.onStatus('disconnected')
           const inFlightTyping = [...typingChain.values()]
-          await Promise.race([
-            Promise.allSettled([loopTask, ...inFlightTyping]),
-            new Promise<void>((resolveWait) => {
-              const timer = setTimeout(resolveWait, 1_500)
-              timer.unref?.()
-            }),
-          ])
+          let waitTimer: ReturnType<typeof setTimeout> | undefined
+          try {
+            await Promise.race([
+              Promise.allSettled([loopTask, ...inFlightTyping]),
+              new Promise<void>((resolveWait) => {
+                waitTimer = setTimeout(resolveWait, 1_500)
+                waitTimer.unref?.()
+              }),
+            ])
+          } finally {
+            if (waitTimer !== undefined) clearTimeout(waitTimer)
+          }
+          handlers.onStatus('disconnected')
         },
       }
     },

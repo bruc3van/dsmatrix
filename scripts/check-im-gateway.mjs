@@ -16,6 +16,7 @@ import { registerInboundImagesTests } from './checks/im-gateway/inbound-images.m
 import { registerInboundDocumentsTests } from './checks/im-gateway/inbound-documents.mjs'
 import { registerUserQuestionsTests } from './checks/im-gateway/user-questions.mjs'
 import { registerRenderingAndSanitizationTests } from './checks/im-gateway/rendering-and-sanitization.mjs'
+import { registerSecurityAuditRegressionsTests } from './checks/im-gateway/security-audit-regressions.mjs'
 
 export const IM_GATEWAY_SECTIONS = [
   'weixin-wecom',
@@ -27,6 +28,7 @@ export const IM_GATEWAY_SECTIONS = [
   'inbound-documents',
   'user-questions',
   'rendering-and-sanitization',
+  'security-audit-regressions',
 ]
 
 const { listSections, sections } = parseSectionArgs('check-im-gateway', IM_GATEWAY_SECTIONS)
@@ -44,5 +46,6 @@ if (listSections) {
     if (sections.has('inbound-documents')) registerInboundDocumentsTests(sharedServerSecret)
     if (sections.has('user-questions')) registerUserQuestionsTests(sharedServerSecret)
     if (sections.has('rendering-and-sanitization')) registerRenderingAndSanitizationTests()
+    if (sections.has('security-audit-regressions')) registerSecurityAuditRegressionsTests(sharedServerSecret)
   })
 }

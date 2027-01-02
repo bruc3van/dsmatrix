@@ -8,7 +8,7 @@
 
 import { createHash, randomBytes } from 'node:crypto'
 import { assertSafeImEndpointUrl } from '../endpoint-guard.ts'
-import { formatActionLinkMarkdown, formatMarkdownForProvider, renderEnvelopeAsMarkdown } from '../markdown.ts'
+import { formatActionLinkMarkdown, formatMarkdownForProvider, renderEnvelopeAsMarkdown, truncateMarkdownSafely } from '../markdown.ts'
 import { connectAdapterWebSocket, type AdapterWebSocket } from '../transport.ts'
 import { downloadWeComInboundMedia, extractWeComContent, isMediaDownloadAborted, type WeComInboundMediaSpec } from './inbound-driver-media.ts'
 import {
@@ -120,11 +120,12 @@ function parseInboundWeComCallback(
     : typeof body['userid'] === 'string'
       ? body['userid'].trim()
       : ''
-  const rawChatType = String(body['chattype'] ?? body['chat_type'] ?? '').toLowerCase()
-  const chatType: 'p2p' | 'group' = rawChatType === 'group' ? 'group' : 'p2p'
-  const chatId = typeof body['chatid'] === 'string' && body['chatid'].trim() !== ''
-    ? body['chatid'].trim()
-    : senderUserId
+  const rawChatType = String(body['chattype'] ?? body['chat_type'] ?? '').trim().toLowerCase()
+  const rawChatId = typeof body['chatid'] === 'string' ? body['chatid'].trim() : ''
+  const chatType: 'p2p' | 'group' = rawChatType === 'single' || rawChatType === 'p2p'
+    ? 'p2p'
+    : (rawChatType === '' ? (rawChatId !== '' && rawChatId !== senderUserId ? 'group' : 'p2p') : 'group')
+  const chatId = rawChatId !== '' ? rawChatId : senderUserId
   const messageId = typeof body['msgid'] === 'string' && body['msgid'].trim() !== ''
     ? body['msgid'].trim()
     : (reqId !== '' ? reqId : makeReqId('wc'))
@@ -218,6 +219,11 @@ export const wecomAibotDriver: ImChannelDriver = {
     let ws: AdapterWebSocket | undefined
     let activeAbort = new AbortController()
     let establishTask: Promise<void> | undefined
+    const inFlightTasks = new Set<Promise<void>>()
+    const trackTask = (task: Promise<void>): void => {
+      inFlightTasks.add(task)
+      void task.finally(() => { inFlightTasks.delete(task) })
+    }
     let heartbeatTimer: ReturnType<typeof setInterval> | undefined
     let pongTimer: ReturnType<typeof setTimeout> | undefined
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined
@@ -355,6 +361,8 @@ export const wecomAibotDriver: ImChannelDriver = {
       const connAbort = activeAbort
       handlers.onStatus('connecting')
       let nextWs: AdapterWebSocket | undefined
+      let sockClosed = false
+      let earlyCloseReason = ''
       try {
         nextWs = await connectAdapterWebSocket(
           wsUrl,
@@ -385,7 +393,7 @@ export const wecomAibotDriver: ImChannelDriver = {
               if (cmd === 'aibot_msg_callback' || cmd === 'aibot_event_callback') {
                 const parsedCb = parseInboundWeComCallback(account.accountId, frame)
                 if (parsedCb !== undefined) {
-                  void (async () => {
+                  trackTask((async () => {
                     if (stopped || ws !== nextWs || connAbort.signal.aborted) return
                     let attachments: CanonicalInboundAttachment[] = []
                     if (parsedCb.media.length > 0) {
@@ -401,7 +409,7 @@ export const wecomAibotDriver: ImChannelDriver = {
                       ? { ...parsedCb.event, attachments }
                       : parsedCb.event
                     await handlers.onInbound(finalEvent)
-                  })().catch(() => undefined)
+                  })().catch(() => undefined))
                 }
                 return
               }
@@ -413,7 +421,11 @@ export const wecomAibotDriver: ImChannelDriver = {
               }
             },
             onClose(_code, reason) {
-              if (nextWs === undefined || ws !== nextWs) return
+              if (nextWs === undefined || ws !== nextWs) {
+                sockClosed = true
+                earlyCloseReason = reason || 'connection_closed'
+                return
+              }
               clearHeartbeat()
               ws = undefined
               rejectAllPending('wecom_disconnected')
@@ -431,6 +443,11 @@ export const wecomAibotDriver: ImChannelDriver = {
         )
         if (stopped || connAbort.signal.aborted) {
           nextWs.close(1000, 'stopped')
+          return
+        }
+        if (sockClosed) {
+          handlers.onStatus('disconnected', earlyCloseReason)
+          scheduleReconnect(earlyCloseReason)
           return
         }
         ws = nextWs
@@ -796,7 +813,7 @@ export const wecomAibotDriver: ImChannelDriver = {
                 template_card: {
                   card_type: 'button_interaction',
                   main_title: { title: envelope.title },
-                  sub_title_text: envelope.body.slice(0, 512),
+                  sub_title_text: truncateMarkdownSafely(envelope.body, 512).text,
                   button_list: buttonActions.slice(0, 4).map((act) => ({
                     text: actionLabel(act),
                     key: `${act}:${envelope.approvalId}`,
@@ -855,6 +872,9 @@ export const wecomAibotDriver: ImChannelDriver = {
         sock?.close(1000, 'shutdown')
         if (establishTask !== undefined) {
           await establishTask.catch(() => undefined)
+        }
+        if (inFlightTasks.size > 0) {
+          await Promise.allSettled([...inFlightTasks])
         }
         handlers.onStatus('disconnected')
       },
