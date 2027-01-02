@@ -22,9 +22,6 @@
   "packages/knowledge-plugin/src/client/index.ts": {
     "cc6206e1621c02347a7fa9b6204f0a05f18f427dbaad056a6e280c0a45020a73": 1
   },
-  "packages/knowledge-plugin/src/host/remote.ts": {
-    "45708d5585e722269d8f3205dbb2b95e807b5e55afb409bfa2708dd6acd39f6e": 1
-  },
   "scripts/check-preset-catalog.mjs": {
     "49554093bceb43734666ea59266ad6351759049f76594567e6d1611b8c59a01a": 1
   },
