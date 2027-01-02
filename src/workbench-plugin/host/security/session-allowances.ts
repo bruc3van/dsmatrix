@@ -9,9 +9,9 @@ import {
   type FSWatcher,
 } from 'node:fs'
 import { join } from 'node:path'
-import { isPathInsideRoot } from '@dsmatrix/security-policy'
+import { isPathInsideRoot, normalizePathForCompare } from '@dsmatrix/security-policy'
 import { writeAtomicFile } from '../../../pro/atomic-file.ts'
-import { withQueueFileLock } from './audit-log.ts'
+import { isFreshQueueFileLock, withQueueFileLock } from './audit-log.ts'
 import {
   addPersonalTrustedAllowance,
   clearPersonalTrustedAllowances,
@@ -29,13 +29,7 @@ function sleepSync(ms: number): void {
 }
 
 function isFreshWriteLockPresent(filePath: string): boolean {
-  try {
-    const st = statSync(`${filePath}.lock`)
-    return Date.now() - Number(st.mtimeMs) <= ACTIVE_WRITE_LOCK_MAX_AGE_MS
-  } catch (_noLock) {
-    // Lock file absent or inaccessible means no active writer is confirmed.
-    return false
-  }
+  return isFreshQueueFileLock(filePath, ACTIVE_WRITE_LOCK_MAX_AGE_MS)
 }
 
 type RawSessionReadResult =
@@ -162,7 +156,12 @@ function fileSignature(filePath: string): string {
 function normalizePathAllowanceKey(rawTarget: string): string {
   const trimmed = rawTarget.trim()
   if (trimmed === '') return ''
-  return trimmed.startsWith('read:') ? trimmed : `read:${trimmed}`
+  // Session path allowances are strictly read-only; reject write:/delete: prefixes.
+  if (/^(?:write|delete):/iu.test(trimmed)) return ''
+  const body = trimmed.startsWith('read:') ? trimmed.slice('read:'.length).trim() : trimmed
+  if (body === '') return ''
+  const normalized = normalizePathForCompare(body)
+  return normalized === '' ? '' : `read:${normalized}`
 }
 
 function normalizeSessionHostname(raw: string): string {
@@ -183,7 +182,7 @@ function writeAtomicSessionFile(filePath: string, state: PersonalSessionAllowanc
   writeAtomicFile(filePath, JSON.stringify(state) + '\n')
 }
 
-function normalizeEntries(raw: unknown): SessionAllowanceEntry[] {
+function normalizeEntries(raw: unknown, mode: 'path' | 'host' = 'host'): SessionAllowanceEntry[] {
   if (!Array.isArray(raw)) return []
   const out: SessionAllowanceEntry[] = []
   const seen = new Set<string>()
@@ -191,7 +190,14 @@ function normalizeEntries(raw: unknown): SessionAllowanceEntry[] {
     if (out.length >= MAX_ALLOWED_ENTRIES) break
     if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
     const rec = item as Record<string, unknown>
-    const target = typeof rec['target'] === 'string' ? rec['target'].trim() : ''
+    const rawTarget = typeof rec['target'] === 'string' ? rec['target'].trim() : ''
+    let target = rawTarget
+    if (mode === 'path') {
+      if (!rawTarget.startsWith('read:')) continue
+      target = normalizePathAllowanceKey(rawTarget)
+    } else {
+      target = normalizeSessionHostname(rawTarget)
+    }
     const displayTarget = typeof rec['displayTarget'] === 'string' ? rec['displayTarget'].trim() : target
     const ruleId = typeof rec['ruleId'] === 'string' ? rec['ruleId'].trim() : ''
     const addedAt = typeof rec['addedAt'] === 'string' ? rec['addedAt'] : new Date().toISOString()
@@ -299,8 +305,8 @@ function readStateUnlocked(
     hostPid,
     ...(sessionNonce !== undefined ? { sessionNonce } : {}),
     updatedAt: typeof rec['updatedAt'] === 'string' ? rec['updatedAt'] : new Date().toISOString(),
-    allowedPaths: normalizeEntries(rec['allowedPaths']),
-    allowedHosts: normalizeEntries(rec['allowedHosts']),
+    allowedPaths: normalizeEntries(rec['allowedPaths'], 'path'),
+    allowedHosts: normalizeEntries(rec['allowedHosts'], 'host'),
     pendingRememberables: normalizeRememberables(rec['pendingRememberables']),
   }
 }

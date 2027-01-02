@@ -4,9 +4,8 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { gzipSync } from 'node:zlib'
-import {
-  validateDesiredState,
-} from '@dsmatrix/protocol'
+import { validateDesiredState } from '@dsmatrix/protocol'
+import { runGatewayDlpAuditRegressions } from './checks/security-policy/gateway-dlp-audit-regressions.mjs'
 import { createApp } from '../apps/server/src/app.ts'
 import { flushAudit, verifyAudit } from '../apps/server/src/audit.ts'
 import { loadConfig } from '../apps/server/src/config.ts'
@@ -1557,27 +1556,22 @@ async function main() {
     const b3Bug01EncodedRes = await fetch(base + '/llm/v1/responses', {
       method: 'POST',
       headers: { authorization: 'Bearer ' + gwKey, 'content-type': 'application/json' },
-      body: JSON.stringify({
-        model: 'deepseek-chat',
-        input: [{
-          role: 'user',
-          content: [{ type: 'input_file', filename: 'encoded.txt', file_data: b64EncodedAws }],
-        }],
-      }),
+      body: JSON.stringify({ model: 'deepseek-chat', input: [{ role: 'user', content: [{ type: 'input_file', filename: 'encoded.txt', file_data: b64EncodedAws }] }] }),
     })
     assert.equal(b3Bug01EncodedRes.status, 200)
     await b3Bug01EncodedRes.text()
     const b3Bug01EncodedOut = capturedLlmBodies[capturedLlmBodies.length - 1]?.body?.input?.[0]?.content?.[0]?.file_data
-    assert.ok(
-      Buffer.from(String(b3Bug01EncodedOut ?? ''), 'base64').toString('utf8').includes('[REDACTED'),
-      'B3-BUG-01: valid base64-encoded UTF-8 secret in file_data must still be decoded and redacted',
-    )
+    assert.ok(Buffer.from(String(b3Bug01EncodedOut ?? ''), 'base64').toString('utf8').includes('[REDACTED'), 'B3-BUG-01: valid base64-encoded UTF-8 secret in file_data must still be decoded and redacted')
+    const auditRegSecrets = await runGatewayDlpAuditRegressions({
+      base, gwKey, db, tenantId: config.tenant.id, reqAdmin, secCookie, audCookie,
+      setNextLlmResponder: (fn) => { nextLlmResponder = fn }, setNextMcpResponder: (fn) => { nextMcpResponder = fn },
+    })
 
     // 10. Zero plaintext in audit_events & hash chain integrity
     await flushAudit(db, config.tenant.id)
     const allAuditRows = await db.all('SELECT action, target, detail FROM audit_events WHERE tenant_id = $1', [config.tenant.id])
     const serializedAudit = JSON.stringify(allAuditRows)
-    for (const secret of [SECRET_AWS, SECRET_GH, SECRET_OPENAI, turnKeyA, turnKeyB, over2MbKey, arrContentKey, choice0Key]) {
+    for (const secret of [SECRET_AWS, SECRET_GH, SECRET_OPENAI, turnKeyA, turnKeyB, over2MbKey, arrContentKey, choice0Key, ...auditRegSecrets]) {
       assert.equal(serializedAudit.includes(secret), false, `audit_events leaked raw secret: ${secret}`)
     }
     assert.equal((await verifyAudit(db, config.tenant.id)).ok, true, 'audit hash chain remains valid')

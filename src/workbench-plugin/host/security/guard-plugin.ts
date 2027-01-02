@@ -367,7 +367,7 @@ export function applySecurityGuard(
           tool: exec.name,
           ...(decision.targetType !== undefined ? { targetType: decision.targetType } : {}),
         })
-        if (sessionTracker !== undefined && decision.rememberable !== undefined) {
+        if (!enterprise && policy.locked !== true && sessionTracker !== undefined && decision.rememberable !== undefined) {
           sessionTracker.recordPrompt({
             eventId,
             kind: decision.rememberable.kind,
@@ -403,8 +403,9 @@ export function applySecurityGuard(
       }
 
       // 3b. File operations & search boundary check
-      const allowedPaths = mergeAllowanceSets(sessionTracker?.allowedPaths, trustedTracker?.trustedPaths)
-      const trustedEnvWorkspaces = trustedTracker?.trustedEnvWorkspaces
+      const allowPersonalAllowances = !enterprise && policy.locked !== true
+      const allowedPaths = allowPersonalAllowances ? mergeAllowanceSets(sessionTracker?.allowedPaths, trustedTracker?.trustedPaths) : undefined
+      const trustedEnvWorkspaces = allowPersonalAllowances ? trustedTracker?.trustedEnvWorkspaces : undefined
       const fileOps = extractFileOperationsFromToolCall(exec.name, exec.arguments, workspaceDir)
       for (const op of fileOps) {
         const evalRes = evaluateFileAccess(op, activeFileRules, {
@@ -670,7 +671,7 @@ export function applySecurityGuard(
           : undefined
         const rawUrl = typeof argObj?.['url'] === 'string' ? argObj['url'] : ''
         if (rawUrl.trim() !== '') {
-          const allowedHosts = mergeAllowanceSets(sessionTracker?.allowedHosts, trustedTracker?.trustedHosts)
+          const allowedHosts = allowPersonalAllowances ? mergeAllowanceSets(sessionTracker?.allowedHosts, trustedTracker?.trustedHosts) : undefined
           const netRes = evaluateNetworkUrl(
             rawUrl,
             policy.network?.egress,
@@ -761,8 +762,9 @@ export function applySecurityGuard(
 
       const policy = policyStore.getEffectivePolicy()
       const workspaceDir = resolveWorkspaceDir(scope, exec)
-      const postAllowedPaths = mergeAllowanceSets(sessionTracker?.allowedPaths, trustedTracker?.trustedPaths)
-      const postTrustedWorkspaces = trustedTracker?.trustedEnvWorkspaces
+      const allowPersonalPost = !enterprise && policy.locked !== true
+      const postAllowedPaths = allowPersonalPost ? mergeAllowanceSets(sessionTracker?.allowedPaths, trustedTracker?.trustedPaths) : undefined
+      const postTrustedWorkspaces = allowPersonalPost ? trustedTracker?.trustedEnvWorkspaces : undefined
       const fileContext = {
         workspaceDir,
         homeDir,

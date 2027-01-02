@@ -40,11 +40,55 @@ function normalizeCmdBasename(raw: string): string {
     : base
 }
 
+export function decodeAnsiCSingleQuoted(command: string, startIndex: number): { value: string; endIndex: number; unterminated: boolean } {
+  let out = ''
+  let i = startIndex
+  while (i < command.length && command[i] !== "'") {
+    const c = command.charAt(i)
+    if (c === '\\' && i + 1 < command.length) {
+      const esc = command.charAt(i + 1)
+      if (esc === 'x') {
+        const hex = /^[0-9a-fA-F]{1,2}/u.exec(command.slice(i + 2))?.[0]
+        if (hex !== undefined) { out += String.fromCharCode(Number.parseInt(hex, 16)); i += 2 + hex.length; continue }
+      } else if (esc === 'u' || esc === 'U') {
+        const hex = (esc === 'u' ? /^[0-9a-fA-F]{1,4}/u : /^[0-9a-fA-F]{1,8}/u).exec(command.slice(i + 2))?.[0]
+        if (hex !== undefined) {
+          const cp = Number.parseInt(hex, 16)
+          if (cp <= 0x10ffff) out += String.fromCodePoint(cp)
+          i += 2 + hex.length
+          continue
+        }
+      } else if (/[0-7]/u.test(esc)) {
+        const oct = /^[0-7]{1,3}/u.exec(command.slice(i + 1))?.[0] ?? esc
+        out += String.fromCharCode(Number.parseInt(oct, 8) & 0xff)
+        i += 1 + oct.length
+        continue
+      }
+      const map: Record<string, string> = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v', e: '\x1b', E: '\x1b', a: '\x07', "'": "'", '"': '"', '\\': '\\' }
+      out += map[esc] ?? esc
+      i += 2
+      continue
+    }
+    out += c
+    i += 1
+  }
+  const unterminated = i >= command.length
+  return { value: out, endIndex: unterminated ? i : i + 1, unterminated }
+}
+
+export function isPythonCommandName(cmd: string): boolean {
+  return /^python(?:\d+(?:\.\d+)?)?$/u.test(cmd)
+}
+
 function extractFindSearchRoots(args: readonly InlineShellToken[]): string[] {
   const roots: string[] = []
   let i = 0
   while (i < args.length) {
     const val = args[i]?.value ?? ''
+    if (val === '--') {
+      i += 1
+      break
+    }
     if (val === '-H' || val === '-L' || val === '-P' || val.startsWith('-O')) {
       i += 1
       continue
@@ -304,13 +348,14 @@ export function extractXargsPlan(
       break
     }
     if (!flag.startsWith('-')) break
-    if (flag === '-I' || flag === '-J') {
+    if (flag === '-I' || flag === '-J' || /^-[0a-zA-Z]*[IJ]$/u.test(flag)) {
       replaceToken = args[i + 1]?.value ?? '{}'
       i += 2
       continue
     }
-    if ((flag.startsWith('-I') || flag.startsWith('-J')) && flag.length > 2) {
-      replaceToken = flag.slice(2)
+    const combinedReplace = /^-[0a-zA-Z]*[IJ](.+)$/u.exec(flag)
+    if (combinedReplace !== null && combinedReplace[1] !== undefined) {
+      replaceToken = combinedReplace[1]
       i += 1
       continue
     }
@@ -334,7 +379,7 @@ export function extractXargsPlan(
       i += 1
       continue
     }
-    if (XARGS_VALUE_FLAGS.has(flag)) {
+    if (XARGS_VALUE_FLAGS.has(flag) || /^-[0a-zA-Z]*[nLPsdEaRS]$/u.test(flag)) {
       i += 2
       continue
     }
@@ -591,12 +636,14 @@ function looksLikeInlinePath(value: string): boolean {
 const PY_SHELL_CALL_RE = /\b(?:os\.(?:system|popen)|subprocess\.(?:run|Popen|call|check_call|check_output|getoutput|getstatusoutput))\s*\(/gu
 const PY_DESTRUCTIVE_CALL_RE = /\b(?:shutil\.rmtree|os\.(?:remove|unlink|rmdir))\s*\(/gu
 const PY_FILE_OPEN_RE = /\b(?:open|Path)\s*\(/gu
+const PY_COPY_MOVE_RE = /\b(?:shutil\.(?:copy|copy2|copyfile|copytree|move)|os\.(?:rename|replace))\s*\(/gu
 
 const NODE_SHELL_CALL_RE = /\b(?:exec|execSync|spawn|spawnSync|execFile|execFileSync)\s*\(/gu
-const NODE_DESTRUCTIVE_CALL_RE = /(?:(?:\bfs(?:\.promises)?|\))\.(?:rm|rmSync|rmdir|rmdirSync|unlink|unlinkSync)|\b(?:rmSync|rmdirSync|unlinkSync))\s*\(/gu
-const NODE_FILE_READ_RE = /(?:(?:\bfs(?:\.promises)?|\))\.(?:readFile|readFileSync|createReadStream)|\b(?:readFileSync))\s*\(/gu
-const NODE_FILE_WRITE_RE = /(?:(?:\bfs(?:\.promises)?|\))\.(?:writeFile|writeFileSync|appendFile|appendFileSync|truncate|truncateSync|createWriteStream)|\b(?:writeFileSync|appendFileSync|truncateSync))\s*\(/gu
-const NODE_FILE_OPEN_RE = /(?:(?:\bfs(?:\.promises)?|\))\.(?:open|openSync)|\b(?:openSync))\s*\(/gu
+const NODE_DESTRUCTIVE_CALL_RE = /(?:(?:\b[A-Za-z_$][\w$]*(?:\.promises)?|\))\s*\.\s*|\b)(?:rm|rmSync|rmdir|rmdirSync|unlink|unlinkSync)\s*\(/gu
+const NODE_FILE_READ_RE = /(?:(?:\b[A-Za-z_$][\w$]*(?:\.promises)?|\))\s*\.\s*|\b)(?:readFile|readFileSync|createReadStream)\s*\(/gu
+const NODE_FILE_WRITE_RE = /(?:(?:\b[A-Za-z_$][\w$]*(?:\.promises)?|\))\s*\.\s*|\b)(?:writeFile|writeFileSync|appendFile|appendFileSync|truncate|truncateSync|createWriteStream)\s*\(/gu
+const NODE_FILE_OPEN_RE = /(?:(?:\b[A-Za-z_$][\w$]*(?:\.promises)?|\))\s*\.\s*|\b)(?:open|openSync)\s*\(/gu
+const NODE_COPY_MOVE_RE = /(?:(?:\b[A-Za-z_$][\w$]*(?:\.promises)?|\))\s*\.\s*|\b)(?:copyFile|copyFileSync|cp|cpSync|rename|renameSync)\s*\(/gu
 
 export function inspectInlineScript(lang: 'python' | 'node', script: string): InlineScriptInspection {
   const embeddedShellCommands: string[] = []
@@ -639,7 +686,8 @@ export function inspectInlineScript(lang: 'python' | 'node', script: string): In
       if (parsed === undefined || !looksLikeInlinePath(parsed.value)) continue
       const target = parsed.value.trim()
       if (call.matched.trimStart().startsWith('Path')) {
-        const methodMatch = /^\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(/u.exec(call.afterParen)
+        const afterChained = call.afterParen.replace(/^(?:\s*\.\s*(?:expanduser|resolve|absolute)\s*\(\s*\))+/u, '')
+        const methodMatch = /^\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(/u.exec(afterChained)
         const method = methodMatch?.[1]
         if (method === 'unlink' || method === 'rmdir') {
           destructiveFsTargets.push(target)
@@ -648,7 +696,7 @@ export function inspectInlineScript(lang: 'python' | 'node', script: string): In
         } else if (method === 'read_text' || method === 'read_bytes') {
           fileTargets.push({ path: target, actions: ['read'] })
         } else if (method === 'open') {
-          const openCall = extractCallMatches(call.afterParen, /^\s*\.open\s*\(/gu)[0]
+          const openCall = extractCallMatches(afterChained, /^\s*\.open\s*\(/gu)[0]
           const openArgs = openCall?.args.trim() ?? ''
           const actions = openArgs === '' ? ['read'] as const : inferPythonOpenActions(`,${openArgs}`)
           fileTargets.push({ path: target, actions })
@@ -657,6 +705,21 @@ export function inspectInlineScript(lang: 'python' | 'node', script: string): In
         }
       } else {
         fileTargets.push({ path: target, actions: inferPythonOpenActions(parsed.rest) })
+      }
+    }
+    for (const call of extractCallMatches(script, PY_COPY_MOVE_RE)) {
+      const first = extractFirstPathExprWithRest(call.args)
+      const isMove = /\.(?:move|rename|replace)\s*\(/u.test(call.matched)
+      if (first !== undefined && looksLikeInlinePath(first.value)) {
+        fileTargets.push({ path: first.value.trim(), actions: isMove ? ['read', 'write'] : ['read'] })
+        if (isMove) destructiveFsTargets.push(first.value.trim())
+      }
+      const afterComma = first?.rest.trimStart()
+      if (afterComma !== undefined && afterComma.startsWith(',')) {
+        const second = extractFirstPathExpr(afterComma.slice(1))
+        if (second !== undefined && looksLikeInlinePath(second)) {
+          fileTargets.push({ path: second.trim(), actions: ['write'] })
+        }
       }
     }
   } else {
@@ -676,6 +739,21 @@ export function inspectInlineScript(lang: 'python' | 'node', script: string): In
       const parsed = extractFirstPathExprWithRest(call.args)
       if (parsed !== undefined && looksLikeInlinePath(parsed.value)) {
         fileTargets.push({ path: parsed.value.trim(), actions: inferNodeOpenActions(parsed.rest) })
+      }
+    }
+    for (const call of extractCallMatches(script, NODE_COPY_MOVE_RE)) {
+      const first = extractFirstPathExprWithRest(call.args)
+      const isMove = /\brename(?:Sync)?\s*\(/u.test(call.matched)
+      if (first !== undefined && looksLikeInlinePath(first.value)) {
+        fileTargets.push({ path: first.value.trim(), actions: isMove ? ['read', 'write'] : ['read'] })
+        if (isMove) destructiveFsTargets.push(first.value.trim())
+      }
+      const afterComma = first?.rest.trimStart()
+      if (afterComma !== undefined && afterComma.startsWith(',')) {
+        const second = extractFirstPathExpr(afterComma.slice(1))
+        if (second !== undefined && looksLikeInlinePath(second)) {
+          fileTargets.push({ path: second.trim(), actions: ['write'] })
+        }
       }
     }
   }
@@ -745,27 +823,32 @@ export function extractEmbeddedScripts(cmd: string, args: readonly InlineShellTo
     }
   } else if (cmd === 'eval') {
     if (args.length > 0) scripts.push(args.map(t => t.value).join(' '))
-  } else if (cmd === 'python' || cmd === 'python3') {
+  } else if (isPythonCommandName(cmd)) {
+    const pyValueFlags = new Set(['-X', '-W', '--check-hash-based-pycs'])
     for (let i = 0; i < args.length; i += 1) {
       const v = args[i]?.value
       if (v === undefined || v === '--') break
-      if (v === '-X' || v === '-W') {
+      if (pyValueFlags.has(v)) {
         i += 1
         continue
       }
-      if (v === '-c' || (isShortFlagContaining(v, 'c') && v.endsWith('c'))) {
-        const script = args[i + 1]?.value
+      const combinedC = /^-[bBdEhiIOqRsSuvVx]*c([\s\S]*)$/u.exec(v)
+      if (combinedC !== null) {
+        const inlineRest = combinedC[1] ?? ''
+        const script = inlineRest !== '' ? inlineRest : args[i + 1]?.value
         if (script !== undefined) scripts.push(script)
-        break
-      }
-      if (v.startsWith('-c') && v.length > 2) {
-        scripts.push(v.slice(2))
         break
       }
       if (!v.startsWith('-')) break
     }
   } else if (cmd === 'node') {
-    const nodeValueFlags = new Set(['-r', '--require', '--import', '--loader', '--conditions', '-C', '--env-file'])
+    const nodeValueFlags = new Set([
+      '-r', '--require', '--import', '--loader', '--conditions', '-C',
+      '--env-file', '--env-file-if-exists', '--input-type', '--max-old-space-size',
+      '--dns-result-order', '--inspect-brk', '--title', '--redirect-warnings',
+      '--openssl-config', '--icu-data-dir', '--diagnostic-dir', '--report-dir',
+      '--cpu-prof-dir', '--heap-prof-dir',
+    ])
     for (let i = 0; i < args.length; i += 1) {
       const v = args[i]?.value
       if (v === undefined || v === '--') break

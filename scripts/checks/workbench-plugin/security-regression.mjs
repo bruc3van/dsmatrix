@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { load as parseYaml } from 'js-yaml'
@@ -11,6 +11,7 @@ import {
 } from '@dsmatrix/security-policy'
 import { applyDesiredState, LOCKED_OVERLAY_FILENAME } from '../../../src/pro/enterprise/reconcile.ts'
 import { applySecurityGuard } from '../../../src/workbench-plugin/host/security/guard-plugin.ts'
+import { isFreshQueueFileLock, withQueueFileLock } from '../../../src/workbench-plugin/host/security/audit-log.ts'
 import {
   readLocalSecurityGuardrails,
   writeLocalSecurityGuardrails,
@@ -22,6 +23,7 @@ import {
   toPersonalSessionAllowancesView,
 } from '../../../src/workbench-plugin/host/security/session-allowances.ts'
 import {
+  addPersonalTrustedAllowance,
   PERSONAL_TRUSTED_ALLOWANCES_FILENAME,
   readPersonalTrustedState,
 } from '../../../src/workbench-plugin/host/security/trusted-allowances.ts'
@@ -321,7 +323,100 @@ export async function runSecurityPolicyRegressions(mountToolsContext) {
       true,
       'denyCapabilities=["mcp"] must enforce ptc-runtime.disableNodeApi even without managed MCP servers',
     )
-    console.log('✓ enterprise single-source isolation, .env decoupling, persistent trusted allowances, and shared PTC lock verified')
+
+    // 5. Domain 4 audit regressions: symlink/relative/case tamper resistance on trusted-allowances.json,
+    // strict read-only invariant on disk tampering, and cross-process dead-PID / symlink stale lock recovery.
+    const tamperHome = join(tempRoot, 'tamper-home')
+    mkdirSync(tamperHome, { recursive: true })
+    const trustedFile = join(tamperHome, PERSONAL_TRUSTED_ALLOWANCES_FILENAME)
+    // Hand-tampered disk file containing write:/delete: prefixes must be stripped on load.
+    writeFileSync(trustedFile, JSON.stringify({
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      trustedPaths: [
+        { target: `write:${normalizePathForCompare(wsEnv)}`, displayTarget: wsEnv, ruleId: 'builtin.env.file', addedAt: new Date().toISOString() },
+        { target: `delete:${normalizePathForCompare(wsEnv)}`, displayTarget: wsEnv, ruleId: 'builtin.env.file', addedAt: new Date().toISOString() },
+        { target: normalizePathForCompare(wsEnv), displayTarget: wsEnv, ruleId: 'builtin.env.file', addedAt: new Date().toISOString() },
+        { target: `read:${wsEnv}`, displayTarget: wsEnv, ruleId: 'builtin.env.file', addedAt: new Date().toISOString() },
+      ],
+      trustedWorkspaceEnvs: [],
+      trustedHosts: [],
+    }))
+    const sanitizedTrusted = readPersonalTrustedState(tamperHome)
+    assert.equal(sanitizedTrusted.trustedPaths.length, 1, 'only read:-prefixed entries survive disk load')
+    assert.equal(sanitizedTrusted.trustedPaths[0]?.target, `read:${normalizePathForCompare(wsEnv)}`)
+    const rejectedWriteAdd = addPersonalTrustedAllowance(tamperHome, {
+      kind: 'path',
+      target: `write:${wsEnv}`,
+      displayTarget: wsEnv,
+      ruleId: 'builtin.env.file',
+    })
+    assert.equal(rejectedWriteAdd.trustedPaths.some(item => item.target.includes('write:')), false, 'addPersonalTrustedAllowance must reject write: prefix')
+
+    // Symlink, relative traversal, and case-alias access to security-trusted-allowances.json must all deny.
+    const tamperGuardCtx = await mountPersonalWithTools()
+    let tamperGuard
+    await tamperGuardCtx.ctx.plugin({
+      name: 'test-tamper-guard',
+      apply(c) {
+        tamperGuard = applySecurityGuard(c, { enterprise: false, clientHome: tamperHome }, { homeDir, pollIntervalMs: 50 })
+      },
+    }).await()
+    const linkToTrusted = join(workspaceDir, 'trusted-alias.json')
+    try {
+      symlinkSync(trustedFile, linkToTrusted)
+    } catch (_symlinkUnsupported) {
+      // Skip symlink assertion only on restricted Windows setups without symlink privilege.
+    }
+    if (existsSync(linkToTrusted)) {
+      const symRead = await tamperGuardCtx.ctx.tools.execute({ calls: [{ callId: 'sym_tr_r', name: 'read', arguments: { file_path: 'trusted-alias.json' } }], agent: tAgent, signal })
+      assert.equal(symRead.results[0].result.isError, true, 'symlink to security-trusted-allowances.json must be denied on read')
+      const symWrite = await tamperGuardCtx.ctx.tools.execute({ calls: [{ callId: 'sym_tr_w', name: 'write', arguments: { file_path: 'trusted-alias.json', content: '{}' } }], agent: tAgent, signal })
+      assert.equal(symWrite.results[0].result.isError, true, 'symlink to security-trusted-allowances.json must be denied on write')
+    }
+    const relToTrusted = join('..', 'tamper-home', PERSONAL_TRUSTED_ALLOWANCES_FILENAME)
+    const relWrite = await tamperGuardCtx.ctx.tools.execute({ calls: [{ callId: 'rel_tr_w', name: 'write', arguments: { file_path: relToTrusted, content: '{}' } }], agent: tAgent, signal })
+    assert.equal(relWrite.results[0].result.isError, true, 'relative path to security-trusted-allowances.json must be denied')
+    if (process.platform === 'darwin' || process.platform === 'win32') {
+      const upperAlias = join(tamperHome, PERSONAL_TRUSTED_ALLOWANCES_FILENAME.toUpperCase())
+      const upperWrite = await tamperGuardCtx.ctx.tools.execute({ calls: [{ callId: 'up_tr_w', name: 'write', arguments: { file_path: upperAlias, content: '{}' } }], agent: tAgent, signal })
+      assert.equal(upperWrite.results[0].result.isError, true, 'case-insensitive alias to security-trusted-allowances.json must be denied')
+    }
+    tamperGuard?.dispose()
+    await tamperGuardCtx.ctx.fiber.dispose()
+
+    // Cross-process stale lock recovery: dead PID (fresh mtime), expired mtime, and symlink lockfile.
+    const lockTarget = join(tamperHome, 'lock-test.json')
+    const lockFile = `${lockTarget}.lock`
+    writeFileSync(lockFile, '999999999:deadbeef', { mode: 0o600 })
+    assert.equal(isFreshQueueFileLock(lockTarget), false, 'dead PID lock must not be reported as fresh')
+    const deadPidStart = Date.now()
+    const deadPidRan = withQueueFileLock(lockTarget, () => 'recovered-dead-pid')
+    assert.equal(deadPidRan, 'recovered-dead-pid')
+    assert.ok(Date.now() - deadPidStart < 1_000, 'dead PID lock must recover immediately without waiting for 2s deadline')
+    assert.equal(existsSync(lockFile), false, 'lockfile must be cleaned up after recovery')
+
+    writeFileSync(lockFile, `${String(process.pid)}:stale`, { mode: 0o600 })
+    const oldDate = new Date(Date.now() - 20_000)
+    utimesSync(lockFile, oldDate, oldDate)
+    assert.equal(isFreshQueueFileLock(lockTarget), false, 'expired mtime lock must not be reported as fresh')
+    assert.equal(withQueueFileLock(lockTarget, () => 'recovered-expired'), 'recovered-expired')
+    assert.equal(existsSync(lockFile), false)
+
+    const victimFile = join(tamperHome, 'victim.txt')
+    writeFileSync(victimFile, 'keep-me')
+    try {
+      symlinkSync(victimFile, lockFile)
+    } catch (_symlinkUnsupported) {
+      // Skip symlink lock check if symlink creation is unsupported.
+    }
+    if (existsSync(lockFile)) {
+      assert.equal(isFreshQueueFileLock(lockTarget), false, 'symlink lock must not be treated as fresh')
+      assert.equal(withQueueFileLock(lockTarget, () => 'recovered-symlink'), 'recovered-symlink')
+      assert.equal(readFileSync(victimFile, 'utf8'), 'keep-me', 'recovering symlink lock must never modify or delete target')
+    }
+
+    console.log('✓ enterprise single-source isolation, .env decoupling, persistent trusted allowances, shared PTC lock, and stale lock recovery verified')
   } finally {
     rmSync(tempRoot, { recursive: true, force: true })
   }

@@ -2,12 +2,14 @@ import { randomBytes } from 'node:crypto'
 import {
   appendFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   renameSync,
   rmSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -21,22 +23,99 @@ const KEEP_ENTERPRISE_QUEUE_LINES = 400
 const QUEUE_LOCK_STALE_MS = 10_000
 const QUEUE_LOCK_WAIT_ARRAY = new Int32Array(new SharedArrayBuffer(4))
 
+function parseLockOwnerPid(raw: string): number | undefined {
+  const match = /^(\d+)(?::[0-9a-f]+)?$/u.exec(raw.trim())
+  if (match === null || match[1] === undefined) return undefined
+  const pid = Number(match[1])
+  return Number.isInteger(pid) && pid > 0 ? pid : undefined
+}
+
+export function isLockOwnerPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code
+    return code === 'EPERM'
+  }
+}
+
+function safeLstat(targetPath: string): ReturnType<typeof lstatSync> | undefined {
+  try {
+    return lstatSync(targetPath)
+  } catch (_lstatErr) {
+    return undefined
+  }
+}
+
+function safeReadLockContent(lockPath: string): string | undefined {
+  try {
+    return readFileSync(lockPath, 'utf8').trim()
+  } catch (_readLockErr) {
+    return undefined
+  }
+}
+
+function safeUnlinkLock(lockPath: string): boolean {
+  try {
+    unlinkSync(lockPath)
+    return true
+  } catch (_unlinkErr) {
+    return false
+  }
+}
+
+export function isFreshQueueFileLock(queueFilePath: string, maxAgeMs = QUEUE_LOCK_STALE_MS): boolean {
+  const lockPath = `${queueFilePath}.lock`
+  const st = safeLstat(lockPath)
+  if (st === undefined || st.isSymbolicLink() || !st.isFile()) return false
+  if (Date.now() - Number(st.mtimeMs) > maxAgeMs) return false
+  const content = safeReadLockContent(lockPath)
+  if (content !== undefined) {
+    const ownerPid = parseLockOwnerPid(content)
+    if (ownerPid !== undefined && !isLockOwnerPidAlive(ownerPid)) return false
+  }
+  return true
+}
+
 export function withQueueFileLock<T>(queueFilePath: string, fn: () => T): T {
   mkdirSync(dirname(queueFilePath), { recursive: true })
   const lockPath = `${queueFilePath}.lock`
+  const lockToken = `${String(process.pid)}:${randomBytes(6).toString('hex')}`
   const deadline = Date.now() + 2_000
   let acquired = false
   while (Date.now() < deadline) {
     try {
-      writeFileSync(lockPath, String(process.pid), { flag: 'wx', mode: 0o600 })
+      writeFileSync(lockPath, lockToken, { flag: 'wx', mode: 0o600 })
       acquired = true
       break
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code
       if (code !== 'EEXIST') throw err
-      const st = safeStat(lockPath)
-      if (st !== undefined && Date.now() - Number(st.mtimeMs) > QUEUE_LOCK_STALE_MS) {
-        safeRemoveFile(lockPath)
+      const st = safeLstat(lockPath)
+      if (st === undefined) continue
+      if (st.isSymbolicLink()) {
+        safeUnlinkLock(lockPath)
+        continue
+      }
+      const existingContent = safeReadLockContent(lockPath)
+      const ownerPid = existingContent !== undefined ? parseLockOwnerPid(existingContent) : undefined
+      const isExpired = Date.now() - Number(st.mtimeMs) > QUEUE_LOCK_STALE_MS
+      const isDeadOwner = ownerPid !== undefined && !isLockOwnerPidAlive(ownerPid)
+      if (isExpired || isDeadOwner) {
+        // Re-verify lock content before unlinking so two concurrent waiters cannot delete a newly acquired fresh lock.
+        const currentContent = safeReadLockContent(lockPath)
+        const currentStat = safeLstat(lockPath)
+        if (
+          currentStat !== undefined
+          && !currentStat.isSymbolicLink()
+          && currentStat.ino === st.ino
+          && currentStat.mtimeMs === st.mtimeMs
+          && (existingContent === undefined || currentContent === existingContent)
+        ) {
+          safeUnlinkLock(lockPath)
+        }
         continue
       }
       Atomics.wait(QUEUE_LOCK_WAIT_ARRAY, 0, 0, 15)
@@ -45,7 +124,9 @@ export function withQueueFileLock<T>(queueFilePath: string, fn: () => T): T {
   try {
     return fn()
   } finally {
-    if (acquired) safeRemoveFile(lockPath)
+    if (acquired && safeReadLockContent(lockPath) === lockToken) {
+      safeUnlinkLock(lockPath)
+    }
   }
 }
 

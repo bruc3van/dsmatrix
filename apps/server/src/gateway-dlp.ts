@@ -4,6 +4,7 @@ import {
   isStrictBase64Payload,
   isTextDataUriMime,
   parseBase64DataUri,
+  scanCrossChunkBoundary,
   type DlpAction,
   type DlpMatch,
 } from '@dsmatrix/security-policy'
@@ -119,7 +120,7 @@ function hasBinaryMagicHeader(buf: Buffer): boolean {
 
 const FATAL_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true })
 
-function containsBinaryBytes(buf: Buffer): boolean {
+export function containsBinaryBytes(buf: Buffer): boolean {
   if (buf.byteLength === 0) return false
   let controlCount = 0
   for (let i = 0; i < buf.byteLength; i += 1) {
@@ -294,6 +295,21 @@ export function isEmergencyDlpBypassEnabled(): boolean {
   return process.env['DSMATRIX_GATEWAY_DLP_EMERGENCY_BYPASS'] === '1'
 }
 
+function pushPropSlot(
+  container: Record<string, unknown>,
+  key: string,
+  isHistorical: boolean,
+  targetType: string,
+  slots: GatewayDlpTextSlot[],
+): void {
+  slots.push({
+    get: () => String(container[key] ?? ''),
+    set: (next) => { container[key] = next },
+    isHistorical,
+    targetType,
+  })
+}
+
 function collectMultimodalContentSlots(
   container: Record<string, unknown>,
   key: string,
@@ -302,26 +318,13 @@ function collectMultimodalContentSlots(
   slots: GatewayDlpTextSlot[],
 ): void {
   const val = container[key]
-  if (typeof val === 'string') {
-    slots.push({
-      get: () => String(container[key] ?? ''),
-      set: (next) => { container[key] = next },
-      isHistorical,
-      targetType,
-    })
-    return
-  }
+  if (typeof val === 'string') { pushPropSlot(container, key, isHistorical, targetType, slots); return }
   if (!Array.isArray(val)) return
   for (let i = 0; i < val.length; i += 1) {
     const part = val[i]
     if (typeof part === 'string') {
       const idx = i
-      slots.push({
-        get: () => String(val[idx] ?? ''),
-        set: (next) => { val[idx] = next },
-        isHistorical,
-        targetType,
-      })
+      slots.push({ get: () => String(val[idx] ?? ''), set: (next) => { val[idx] = next }, isHistorical, targetType })
       continue
     }
     if (part === null || typeof part !== 'object' || Array.isArray(part)) continue
@@ -331,37 +334,18 @@ function collectMultimodalContentSlots(
       addAttachmentDataSlot(block, 'image_url', isHistorical, `${targetType}.image_url`, slots)
     } else if (block['image_url'] !== null && typeof block['image_url'] === 'object' && !Array.isArray(block['image_url'])) {
       const imgRec = block['image_url'] as Record<string, unknown>
-      if (typeof imgRec['url'] === 'string') {
-        addAttachmentDataSlot(imgRec, 'url', isHistorical, `${targetType}.image_url`, slots)
-      }
+      if (typeof imgRec['url'] === 'string') addAttachmentDataSlot(imgRec, 'url', isHistorical, `${targetType}.image_url`, slots)
     }
     const sourceObj = block['source']
     if (sourceObj !== null && typeof sourceObj === 'object' && !Array.isArray(sourceObj)) {
       const srcRec = sourceObj as Record<string, unknown>
       const mediaType = typeof srcRec['media_type'] === 'string' ? srcRec['media_type'] : undefined
-      if (typeof srcRec['data'] === 'string') {
-        addAttachmentDataSlot(srcRec, 'data', isHistorical, `${targetType}.source.data`, slots, { mimeType: mediaType })
-      }
-      if (typeof srcRec['url'] === 'string') {
-        addAttachmentDataSlot(srcRec, 'url', isHistorical, `${targetType}.source.url`, slots)
-      }
+      if (typeof srcRec['data'] === 'string') addAttachmentDataSlot(srcRec, 'data', isHistorical, `${targetType}.source.data`, slots, { mimeType: mediaType })
+      if (typeof srcRec['url'] === 'string') addAttachmentDataSlot(srcRec, 'url', isHistorical, `${targetType}.source.url`, slots)
     }
-    if (typeof block['text'] === 'string') {
-      slots.push({
-        get: () => String(block['text'] ?? ''),
-        set: (next) => { block['text'] = next },
-        isHistorical,
-        targetType: `${targetType}.${blockType || 'text'}`,
-      })
-    }
-    if (typeof block['input_text'] === 'string') {
-      slots.push({
-        get: () => String(block['input_text'] ?? ''),
-        set: (next) => { block['input_text'] = next },
-        isHistorical,
-        targetType: `${targetType}.input_text`,
-      })
-    }
+    if (typeof block['text'] === 'string') pushPropSlot(block, 'text', isHistorical, `${targetType}.${blockType || 'text'}`, slots)
+    if (typeof block['input_text'] === 'string') pushPropSlot(block, 'input_text', isHistorical, `${targetType}.input_text`, slots)
+    if (typeof block['refusal'] === 'string') pushPropSlot(block, 'refusal', isHistorical, `${targetType}.refusal`, slots)
     const fileObj = block['file']
     if (fileObj !== null && typeof fileObj === 'object' && !Array.isArray(fileObj)) {
       const fileRec = fileObj as Record<string, unknown>
@@ -410,63 +394,30 @@ export function extractLlmSlotsWithMeta(endpoint: string, body: Record<string, u
         const rec = msg as Record<string, unknown>
         const isHistorical = lastAssistantIdx >= 0 && i <= lastAssistantIdx
         collectMultimodalContentSlots(rec, 'content', isHistorical, 'chat.message.content', slots)
-        if (typeof rec['reasoning_content'] === 'string') {
-          slots.push({
-            get: () => String(rec['reasoning_content'] ?? ''),
-            set: (next) => { rec['reasoning_content'] = next },
-            isHistorical,
-            targetType: 'chat.message.reasoning_content',
-          })
-        }
+        if (typeof rec['reasoning_content'] === 'string') pushPropSlot(rec, 'reasoning_content', isHistorical, 'chat.message.reasoning_content', slots)
+        if (typeof rec['refusal'] === 'string') pushPropSlot(rec, 'refusal', isHistorical, 'chat.message.refusal', slots)
         const toolCalls = rec['tool_calls']
         if (Array.isArray(toolCalls)) {
           for (const tc of toolCalls) {
             if (tc === null || typeof tc !== 'object' || Array.isArray(tc)) continue
             const fn = (tc as Record<string, unknown>)['function']
             if (fn !== null && typeof fn === 'object' && !Array.isArray(fn) && typeof (fn as Record<string, unknown>)['arguments'] === 'string') {
-              const fnRec = fn as Record<string, unknown>
-              slots.push({
-                get: () => String(fnRec['arguments'] ?? ''),
-                set: (next) => { fnRec['arguments'] = next },
-                isHistorical,
-                targetType: 'chat.tool_call.arguments',
-              })
+              pushPropSlot(fn as Record<string, unknown>, 'arguments', isHistorical, 'chat.tool_call.arguments', slots)
             }
           }
         }
         const legacyFn = rec['function_call']
         if (legacyFn !== null && typeof legacyFn === 'object' && !Array.isArray(legacyFn) && typeof (legacyFn as Record<string, unknown>)['arguments'] === 'string') {
-          const fnRec = legacyFn as Record<string, unknown>
-          slots.push({
-            get: () => String(fnRec['arguments'] ?? ''),
-            set: (next) => { fnRec['arguments'] = next },
-            isHistorical,
-            targetType: 'chat.function_call.arguments',
-          })
+          pushPropSlot(legacyFn as Record<string, unknown>, 'arguments', isHistorical, 'chat.function_call.arguments', slots)
         }
-        if (typeof rec['name'] === 'string' && rec['name'] !== '') {
-          slots.push({
-            get: () => String(rec['name'] ?? ''),
-            set: (next) => { rec['name'] = next },
-            isHistorical,
-            targetType: 'chat.message.name',
-          })
-        }
+        if (typeof rec['name'] === 'string' && rec['name'] !== '') pushPropSlot(rec, 'name', isHistorical, 'chat.message.name', slots)
       }
     }
     const extraState = { depthTruncated: false }
     for (const extraKey of ['tools', 'functions', 'prediction', 'response_format', 'metadata', 'user'] as const) {
       const val = body[extraKey]
-      if (typeof val === 'string') {
-        slots.push({
-          get: () => String(body[extraKey] ?? ''),
-          set: (next) => { body[extraKey] = next },
-          isHistorical: false,
-          targetType: `chat.${extraKey}`,
-        })
-      } else if (val !== null && typeof val === 'object') {
-        walkJsonStringSlots(val, `chat.${extraKey}`, slots, extraState, false)
-      }
+      if (typeof val === 'string') pushPropSlot(body, extraKey, false, `chat.${extraKey}`, slots)
+      else if (val !== null && typeof val === 'object') walkJsonStringSlots(val, `chat.${extraKey}`, slots, extraState, false)
     }
     if (extraState.depthTruncated) depthTruncated = true
     return { slots, depthTruncated }
@@ -937,6 +888,22 @@ export function extractMcpResponseSlots(payload: unknown): McpExtractedSlots {
   return { slots, depthTruncated: state.depthTruncated }
 }
 
+const CROSS_FRAME_OVERLAP_CHARS = 4096
+const MAX_CROSS_FRAME_BUCKETS = 32
+
+function updateCrossFrameTail(tails: Map<string, string>, key: string, appended: string): void {
+  const prev = tails.get(key) ?? ''
+  const combined = prev + appended
+  const next = combined.length > CROSS_FRAME_OVERLAP_CHARS
+    ? combined.slice(combined.length - CROSS_FRAME_OVERLAP_CHARS)
+    : combined
+  if (!tails.has(key) && tails.size >= MAX_CROSS_FRAME_BUCKETS) {
+    const oldest = tails.keys().next().value
+    if (oldest !== undefined) tails.delete(oldest)
+  }
+  tails.set(key, next)
+}
+
 export async function inspectGatewaySlots(options: {
   store: Store
   securityStore: SecurityStore
@@ -947,8 +914,9 @@ export async function inspectGatewaySlots(options: {
   endpoint: string
   slots: readonly GatewayDlpTextSlot[]
   preTruncated?: boolean
+  crossFrameTails?: Map<string, string>
 }): Promise<GatewayDlpOutcome> {
-  const { store, securityStore, dlp, person, deviceId, runId, endpoint, slots, preTruncated = false } = options
+  const { store, securityStore, dlp, person, deviceId, runId, endpoint, slots, preTruncated = false, crossFrameTails } = options
   const auditScopeKey = deviceId ?? (runId !== undefined ? 'run:' + runId : 'unknown')
   if (!dlp.enabled || (slots.length === 0 && !preTruncated)) {
     return { verdict: 'allow', rewroteBody: false }
@@ -981,7 +949,6 @@ export async function inspectGatewaySlots(options: {
       })
       if (result.timedOut) anyTimedOut = true
       if (result.truncated) anyTruncated = true
-      if (result.matches.length === 0) continue
 
       let slotNeedsRedaction = false
       for (const match of result.matches) {
@@ -999,7 +966,6 @@ export async function inspectGatewaySlots(options: {
       }
 
       if (slotNeedsRedaction && !anyBlocked && slot.preTruncated !== true) {
-        // Apply redactions only for matches whose effective action is redact (low-confidence audit matches stay intact).
         const redactedMatches = result.matches.filter((m) => {
           const eff = emergencyBypass ? 'audit' : (m.action === 'block' && slot.isHistorical && !blockHistorical ? 'redact' : m.action)
           return eff === 'redact'
@@ -1020,6 +986,38 @@ export async function inspectGatewaySlots(options: {
           }
         }
       }
+
+      if (crossFrameTails !== undefined && slot.preTruncated !== true) {
+        const currentText = slot.get()
+        const prevTail = crossFrameTails.get(slot.targetType) ?? ''
+        let boundaryBlocked = false
+        if (prevTail.length > 0 && currentText.length > 0) {
+          const boundary = scanCrossChunkBoundary(dlp.engine, prevTail, currentText, {
+            hmacKey: dlp.hmacKey,
+            excludePublicExamples,
+          })
+          if (boundary.timedOut) anyTimedOut = true
+          for (const item of boundary.matches) {
+            let effectiveAction: DlpAction = emergencyBypass ? 'audit' : item.match.action
+            if (!emergencyBypass && effectiveAction === 'block' && slot.isHistorical && !blockHistorical) {
+              effectiveAction = 'redact'
+            }
+            allMatches.push({ match: item.match, isHistorical: slot.isHistorical, targetType: slot.targetType, effectiveAction })
+            if (effectiveAction === 'block') {
+              anyBlocked = true
+              boundaryBlocked = true
+            } else if (effectiveAction === 'redact') {
+              anyRedacted = true
+              if (!anyBlocked) {
+                slot.set(item.match.placeholder + currentText.slice(item.currentEnd))
+                rewroteBody = true
+              }
+            }
+          }
+        }
+        if (anyBlocked || boundaryBlocked) crossFrameTails.delete(slot.targetType)
+        else updateCrossFrameTail(crossFrameTails, slot.targetType, slot.get())
+      }
     }
   } catch (error) {
     console.error('[gateway-dlp] engine scan error', error)
@@ -1035,17 +1033,24 @@ export async function inspectGatewaySlots(options: {
     return { verdict: 'allow', rewroteBody: false }
   }
 
-  if (anyTimedOut) {
-    const timeoutEventId = newId('dlp')
+  const auditFailClosedLimit = async (
+    actionName: 'gateway.dlp.scan_timeout' | 'gateway.dlp.scan_truncated',
+    ruleId: 'dlp-timeout' | 'dlp-truncated',
+    httpStatus: number,
+    errorCode: 'dlp_scan_timeout' | 'dlp_scan_truncated',
+    msgZh: string,
+    msgEn: string,
+  ): Promise<GatewayDlpOutcome | undefined> => {
+    const limitEventId = newId('dlp')
     try {
       await store.audit({
         actorType: 'user',
         actorId: person.id,
-        action: 'gateway.dlp.scan_timeout',
-        target: 'dlp-timeout',
+        action: actionName,
+        target: ruleId,
         detail: {
-          eventId: timeoutEventId,
-          ruleId: 'dlp-timeout',
+          eventId: limitEventId,
+          ruleId,
           category: 'dlp',
           action: dlp.action,
           endpoint,
@@ -1068,51 +1073,28 @@ export async function inspectGatewaySlots(options: {
       return {
         verdict: 'error_fail_closed',
         rewroteBody: false,
-        httpStatus: 503,
-        errorCode: 'dlp_scan_timeout',
-        blockMessage: `[服务端网关硬管控] 安全扫描超时，已按强制策略中止转发（事件 ID: ${timeoutEventId}）。 / [Server Gateway Hard Control] DLP scan timed out under enforcing policy (Event ID: ${timeoutEventId}).`,
+        httpStatus,
+        errorCode,
+        blockMessage: `[服务端网关硬管控] ${msgZh}（事件 ID: ${limitEventId}）。 / [Server Gateway Hard Control] ${msgEn} (Event ID: ${limitEventId}).`,
       }
     }
+    return undefined
+  }
+
+  if (anyTimedOut) {
+    const failOutcome = await auditFailClosedLimit(
+      'gateway.dlp.scan_timeout', 'dlp-timeout', 503, 'dlp_scan_timeout',
+      '安全扫描超时，已按强制策略中止转发', 'DLP scan timed out under enforcing policy',
+    )
+    if (failOutcome !== undefined) return failOutcome
   }
 
   if (anyTruncated) {
-    const truncatedEventId = newId('dlp')
-    try {
-      await store.audit({
-        actorType: 'user',
-        actorId: person.id,
-        action: 'gateway.dlp.scan_truncated',
-        target: 'dlp-truncated',
-        detail: {
-          eventId: truncatedEventId,
-          ruleId: 'dlp-truncated',
-          category: 'dlp',
-          action: dlp.action,
-          endpoint,
-          deviceId,
-          ...(runId !== undefined ? { runId } : {}),
-        },
-      })
-    } catch {
-      if (enforcing) {
-        return {
-          verdict: 'error_fail_closed',
-          rewroteBody: false,
-          httpStatus: 503,
-          errorCode: 'dlp_audit_unavailable',
-          blockMessage: '[服务端网关硬管控] 安全审计暂不可用，已暂停转发。 / [Server Gateway Hard Control] Security audit unavailable; forwarding paused.',
-        }
-      }
-    }
-    if (enforcing && !anyBlocked) {
-      return {
-        verdict: 'error_fail_closed',
-        rewroteBody: false,
-        httpStatus: 413,
-        errorCode: 'dlp_scan_truncated',
-        blockMessage: `[服务端网关硬管控] 单段文本超过安全扫描长度上限，已按强制策略中止转发（事件 ID: ${truncatedEventId}）。 / [Server Gateway Hard Control] Payload text exceeded DLP scan limit under enforcing policy (Event ID: ${truncatedEventId}).`,
-      }
-    }
+    const failOutcome = await auditFailClosedLimit(
+      'gateway.dlp.scan_truncated', 'dlp-truncated', 413, 'dlp_scan_truncated',
+      '单段文本超过安全扫描长度上限，已按强制策略中止转发', 'Payload text exceeded DLP scan limit under enforcing policy',
+    )
+    if (failOutcome !== undefined) return failOutcome
   }
 
   if (allMatches.length === 0) {

@@ -697,7 +697,7 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
       let liveSseError: string | undefined
       let liveSseDone = false
       const isEventStream = stream && type.toLowerCase().includes('event-stream')
-      const sseDecoder = isEventStream ? new StringDecoder('utf8') : undefined
+      const sseDecoder = type.toLowerCase().includes('event-stream') ? new StringDecoder('utf8') : undefined
       const observeEnabled = securityStore !== undefined && activeDlp !== undefined && activeDlp.enabled && activeDlp.config.observeResponses === true
       const MAX_OBSERVER_BUCKETS = 64
       const MAX_RESPONSE_JSON_OBSERVE_BYTES = 2 * 1024 * 1024
@@ -727,49 +727,20 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
         if (item === null || typeof item !== 'object' || Array.isArray(item)) return false
         const rec = item as Record<string, unknown>
         let observed = false
-        if (typeof rec['arguments'] === 'string') {
-          pushObserved(`${bucketPrefix}:args`, rec['arguments'])
-          observed = true
+        for (const [field, suffix] of [['arguments', 'args'], ['input', 'input'], ['text', 'text']] as const) {
+          if (typeof rec[field] === 'string') { pushObserved(`${bucketPrefix}:${suffix}`, rec[field]); observed = true }
         }
-        if (typeof rec['input'] === 'string') {
-          pushObserved(`${bucketPrefix}:input`, rec['input'])
-          observed = true
-        }
-        if (typeof rec['text'] === 'string') {
-          pushObserved(`${bucketPrefix}:text`, rec['text'])
-          observed = true
-        }
-        if (Array.isArray(rec['content'])) {
-          for (const part of rec['content']) {
-            if (typeof part === 'string') {
-              pushObserved(`${bucketPrefix}:text`, part)
-              observed = true
-              continue
-            }
+        for (const [arrKey, suffix, fields] of [
+          ['content', 'text', ['text', 'output_text']],
+          ['summary', 'summary', ['text']],
+        ] as const) {
+          if (!Array.isArray(rec[arrKey])) continue
+          for (const part of rec[arrKey]) {
+            if (typeof part === 'string') { pushObserved(`${bucketPrefix}:${suffix}`, part); observed = true; continue }
             if (part === null || typeof part !== 'object' || Array.isArray(part)) continue
             const partRec = part as Record<string, unknown>
-            if (typeof partRec['text'] === 'string') {
-              pushObserved(`${bucketPrefix}:text`, partRec['text'])
-              observed = true
-            }
-            if (typeof partRec['output_text'] === 'string') {
-              pushObserved(`${bucketPrefix}:text`, partRec['output_text'])
-              observed = true
-            }
-          }
-        }
-        if (Array.isArray(rec['summary'])) {
-          for (const part of rec['summary']) {
-            if (typeof part === 'string') {
-              pushObserved(`${bucketPrefix}:summary`, part)
-              observed = true
-              continue
-            }
-            if (part === null || typeof part !== 'object' || Array.isArray(part)) continue
-            const partRec = part as Record<string, unknown>
-            if (typeof partRec['text'] === 'string') {
-              pushObserved(`${bucketPrefix}:summary`, partRec['text'])
-              observed = true
+            for (const f of fields) {
+              if (typeof partRec[f] === 'string') { pushObserved(`${bucketPrefix}:${suffix}`, partRec[f]); observed = true }
             }
           }
         }
@@ -844,6 +815,11 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
                   }
                 }
               }
+              const legacyMsgFn = msgRec['function_call']
+              if (legacyMsgFn !== null && typeof legacyMsgFn === 'object' && !Array.isArray(legacyMsgFn) && typeof (legacyMsgFn as Record<string, unknown>)['arguments'] === 'string') {
+                pushObserved(`choice:${String(i)}:fn`, String((legacyMsgFn as Record<string, unknown>)['arguments']))
+                observedAny = true
+              }
             }
           }
         }
@@ -877,6 +853,8 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
           type?: unknown
           item_id?: unknown
           output_index?: unknown
+          content_index?: unknown
+          summary_index?: unknown
           delta?: unknown
           item?: unknown
           model?: unknown
@@ -889,6 +867,7 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
             delta?: {
               content?: unknown
               reasoning_content?: unknown
+              function_call?: { arguments?: unknown }
               tool_calls?: Array<{ index?: unknown; function?: { arguments?: unknown } }>
             }
           }>
@@ -913,12 +892,17 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
         if (liveSseError === undefined && meta.error !== undefined) liveSseError = meta.error
         if (typeof parsed.delta === 'string') {
           streamedTextBytes += Buffer.byteLength(parsed.delta, 'utf8')
-          const deltaBucket = typeof parsed.item_id === 'string' && parsed.item_id !== ''
+          const baseBucket = typeof parsed.item_id === 'string' && parsed.item_id !== ''
             ? 'item:' + parsed.item_id
             : typeof parsed.output_index === 'number'
               ? 'out:' + String(parsed.output_index)
               : 'delta'
-          pushObserved(deltaBucket, parsed.delta)
+          const subIdx = typeof parsed.content_index === 'number'
+            ? ':c' + String(parsed.content_index)
+            : typeof parsed.summary_index === 'number'
+              ? ':s' + String(parsed.summary_index)
+              : ''
+          pushObserved(baseBucket + subIdx, parsed.delta)
         }
         // Scan completed Responses API output items without mutating streamedTextBytes (avoids double-counting delta tokens).
         if (observeEnabled) {
@@ -955,6 +939,10 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
             if (typeof delta.reasoning_content === 'string') {
               streamedTextBytes += Buffer.byteLength(delta.reasoning_content, 'utf8')
               pushObserved(choicePrefix + ':reasoning', delta.reasoning_content)
+            }
+            if (typeof delta.function_call?.arguments === 'string') {
+              streamedTextBytes += Buffer.byteLength(delta.function_call.arguments, 'utf8')
+              pushObserved(choicePrefix + ':fn', delta.function_call.arguments)
             }
             if (Array.isArray(delta.tool_calls)) {
               for (const call of delta.tool_calls) {
@@ -996,17 +984,18 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
             const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
             streamedBytes += buf.length
             if (sseDecoder !== undefined) {
-              const decoded = sseDecoder.write(buf)
-              sseLineBuf += decoded
-              let lineStart = 0
-              let nl = sseLineBuf.indexOf('\n', lineStart)
-              while (nl >= 0) {
-                accumulateSseDataLine(sseLineBuf.slice(lineStart, nl))
-                lineStart = nl + 1
-                nl = sseLineBuf.indexOf('\n', lineStart)
+              sseLineBuf += sseDecoder.write(buf)
+              // Defer trailing CR so CRLF split across TCP chunks is not emitted as two lines.
+              const holdCr = sseLineBuf.endsWith('\r')
+              const scanBuf = holdCr ? sseLineBuf.slice(0, -1) : sseLineBuf
+              const lines = scanBuf.split(/\r\n|\r|\n/u)
+              const remainder = lines.pop() ?? ''
+              for (const line of lines) accumulateSseDataLine(line)
+              sseLineBuf = holdCr ? remainder + '\r' : remainder
+              if (sseLineBuf.length > maxSseLineChars) {
+                if (observeEnabled) pushObserved('raw', sseLineBuf)
+                sseLineBuf = ''
               }
-              sseLineBuf = lineStart > 0 ? sseLineBuf.slice(lineStart) : sseLineBuf
-              if (sseLineBuf.length > maxSseLineChars) sseLineBuf = ''
             } else if (responseTextDecoder !== undefined && observeEnabled) {
               if (!responseBodyOverflow) {
                 const nextRespBytes = responseBodyBytes + buf.length
@@ -1064,16 +1053,10 @@ export function installProxy(router: Router, store: Store, config: ServerConfig,
       }
       try {
         if (sseDecoder !== undefined) {
-          const trailing = sseDecoder.end()
-          sseLineBuf += trailing
-          let lineStart = 0
-          let nl = sseLineBuf.indexOf('\n', lineStart)
-          while (nl >= 0) {
-            accumulateSseDataLine(sseLineBuf.slice(lineStart, nl))
-            lineStart = nl + 1
-            nl = sseLineBuf.indexOf('\n', lineStart)
+          sseLineBuf += sseDecoder.end()
+          for (const line of sseLineBuf.split(/\r\n|\r|\n/u)) {
+            if (line !== '') accumulateSseDataLine(line)
           }
-          if (lineStart < sseLineBuf.length) accumulateSseDataLine(sseLineBuf.slice(lineStart))
         } else if (responseTextDecoder !== undefined && observeEnabled) {
           if (!responseBodyOverflow && responseBodyChunks.length > 0) {
             const fullText = Buffer.concat(responseBodyChunks, responseBodyBytes).toString('utf8')
